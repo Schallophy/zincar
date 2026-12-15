@@ -41,10 +41,12 @@ def check(driver, compiler, assembler):
             ("linux-auto", hosts[0], ["--stack=auto"]),
             ("linux-guard", hosts[0], ["--opt", "--safe", "--stack-guard", "--stack=auto"]),
             ("mac-cas", hosts[1], []),
-            ("windows-cas", hosts[2], []),
+            ("windows-coff", hosts[2], []),
+            ("windows-coff-guard", hosts[2], ["--opt", "--safe", "--stack-guard", "--stack=3MiB"]),
         ]
         for outname, target, flags in dist:
-            shared = target == hosts[0]
+            emit = {hosts[0]: "--emit=elf-asm", hosts[2]: "--emit=coff-asm"}.get(target)
+            shared = emit is not None
             out = work / outname
             args = [driver, cc, az, target]
             tf = "--target=" + target
@@ -52,7 +54,7 @@ def check(driver, compiler, assembler):
             cc_log = json.loads((work / "cc.log").read_text().splitlines()[-1])
             as_log = json.loads((work / "az.log").read_text().splitlines()[-1])
             assert cc_log == ["compute.zcr", tf] + (
-                ["--emit=elf-asm"] if shared else []
+                [emit] if shared else []
             ) + flags, cc_log
             assert as_log[0].endswith(".s" if shared else ".cas") and as_log[1:] == [tf], as_log
             assert not list(work.glob(outname + ".mkexe.*")), "temporary files leaked"
@@ -60,13 +62,19 @@ def check(driver, compiler, assembler):
             legacy = run([compiler, "compute.zcr", tf, *flags], work).stdout
             (work / "comparison.cas").write_bytes(legacy)
             assert out.read_bytes() == run([assembler, "comparison.cas", tf], work).stdout
-            if linux and shared:
+            if linux and target == hosts[0]:
                 payload = run([str(out)], work, expected=42)
                 assert not payload.stdout and not payload.stderr
             saved = out.read_bytes()
             stamp = (work / (outname + ".mkexe")).read_bytes()
             assert stamp[0] == (4 if shared else 3)
             assert b"is up to date" in run(args + ["compute.zcr", outname, *flags], work).stdout
+            if target == hosts[2]:
+                stamp_path = work / (outname + ".mkexe")
+                stamp_path.write_bytes(bytes([3]) + stamp[1:])
+                assert b"is up to date" not in run(args + ["compute.zcr", outname, *flags], work).stdout
+                stamp = stamp_path.read_bytes()
+                assert stamp[0] == 4
             failed = run(args + ["bad.zcr", outname, *flags], work, expected=1)
             assert b"undefined variable missing" in failed.stderr
             assert out.read_bytes() == saved and (work / (outname + ".mkexe")).read_bytes() == stamp

@@ -79,21 +79,21 @@ if not exist "%tools%zincar-as.exe" goto missing
 if defined report goto report
 rem cmd.exe redirection is binary. Never publish a partial PE on failure.
 set "tmp=%out%.%RANDOM%-%RANDOM%"
-if exist "%tmp%.cas" exit /b 1
+if exist "%tmp%.s" exit /b 1
 if exist "%tmp%.exe" exit /b 1
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 %flags% %stack% >"%tmp%.cas"
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm %flags% %stack% >"%tmp%.s"
 if not "%errorlevel%"=="0" goto failed
-"%tools%zincar-as.exe" "%tmp%.cas" --target=windows-x86_64 >"%tmp%.exe"
+"%tools%zincar-as.exe" "%tmp%.s" --target=windows-x86_64 >"%tmp%.exe"
 if not "%errorlevel%"=="0" goto failed
 move /y "%tmp%.exe" "%out%" >nul
 if not "%errorlevel%"=="0" goto failed
-del "%tmp%.cas"
+del "%tmp%.s"
 exit /b 0
 :report
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 %report% %flags% %stack%
 exit /b %errorlevel%
 :failed
-if exist "%tmp%.cas" del "%tmp%.cas"
+if exist "%tmp%.s" del "%tmp%.s"
 if exist "%tmp%.exe" del "%tmp%.exe"
 exit /b 1
 :pin

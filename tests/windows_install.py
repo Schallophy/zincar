@@ -114,6 +114,30 @@ class Publication(unittest.TestCase):
             self.assertFalse(any((root / "bin" / name).exists() for name in TOOLS))
             expected = b'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n'
             self.assertEqual(build(), expected)
+            path = root / hello[-1]
+            published = path.read_bytes()
+            self.assertFalse(list(root.glob(path.name + ".*")))
+
+            # A failing compile must clean up its assembly and preserve the
+            # last runnable image; the normal driver does not need an SDK.
+            (root / "broken.zcr").write_text("fn main() i64 { return missing; }\n")
+            bad = subprocess.run([*cmd, "broken.zcr", "-o", path.name],
+                                 cwd=root, env=env, capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(b"undefined variable missing", bad.stderr)
+            self.assertEqual(path.read_bytes(), published)
+            self.assertFalse(list(root.glob(path.name + ".*")))
+
+            # Match the same published bytes against the explicitly selected
+            # shared assembly route through the freshly installed tool pair.
+            compiler, assembler = (cache / tag / name for name in TOOLS)
+            cp = subprocess.run([compiler, hello[0], "--target=windows-x86_64", "--emit=coff-asm"],
+                                cwd=root, env=env, capture_output=True, check=True)
+            self.assertTrue(cp.stdout.startswith(b".intel_syntax noprefix\n"))
+            (root / "comparison.s").write_bytes(cp.stdout)
+            ap = subprocess.run([assembler, "comparison.s", "--target=windows-x86_64"],
+                                cwd=root, env=env, capture_output=True, check=True)
+            self.assertEqual(published, ap.stdout)
 
             # Validate a real program with a named import, stdin and files
             # using the same installed pair, not a prebuilt Windows kit.

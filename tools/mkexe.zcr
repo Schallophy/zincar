@@ -319,9 +319,9 @@ fn mk_scan(st, src) i64 {
 // Stamp strings are NUL-delimited so different argument lists cannot compare equal.
 // Each string is bounded by MK_PATH before it reaches this function.
 fn mk_key(key, cc, as, target, src, cwd, flags, stack) i64 {
-    // The Linux app pipeline switched text dialects. Invalidate its
-    // previous stamps; other targets still use the version-3 CAS route.
-    let version = 3 + (zcr_strcmp(target, "linux-x86_64") == 0);
+    // Invalidate previous build stamps only for targets using shared text.
+    let version = 3 + (zcr_strcmp(target, "linux-x86_64") == 0 ||
+                       zcr_strcmp(target, "windows-x86_64") == 0);
     put64(key, version | (flags << 8));
     if (sys_stat(cc, key + 8) != 0 || sys_stat(as, key + 8 + MK_STAT) != 0) {
         return 0;
@@ -410,8 +410,9 @@ fn main(hp, sp) i64 {
 
     let pid = sys_getpid();
     let elf_text = zcr_strcmp(target, "linux-x86_64") == 0;
+    let coff_text = zcr_strcmp(target, "windows-x86_64") == 0;
     let asm_text = alloc(MK_PATH);
-    if (elf_text) { mk_temp(asm_text, out, pid, ".s"); }
+    if (elf_text || coff_text) { mk_temp(asm_text, out, pid, ".s"); }
     else { mk_temp(asm_text, out, pid, ".cas"); }
     let newp = alloc(MK_PATH);
     mk_temp(newp, out, pid, ".new");
@@ -425,6 +426,9 @@ fn main(hp, sp) i64 {
     var narg = 3;
     if (elf_text) {
         put64(cargv + narg * 8, "--emit=elf-asm");
+        narg = narg + 1;
+    } else if (coff_text) {
+        put64(cargv + narg * 8, "--emit=coff-asm");
         narg = narg + 1;
     }
     if ((flags & 1) != 0) {
