@@ -490,11 +490,12 @@ fn resolve(g, p, n) {
 
 fn op(g, k, p0, n0) {
     var p = p0; var n = n0;
-    if (!is_pe(g) && !is_macho(g) && n > 7 && same_ci(p, 7, "offset ", 7)) {
+    if (!is_macho(g) && (!is_pe(g) || get64(g + 272) != 0) && n > 7 && same_ci(p, 7, "offset ", 7)) {
         p = p + 7; n = n - 7;
         let w = skip_ws(p, n);
         p = p + w; n = n - w;
     }
+    if (is_pe(g) && get64(g + 272) != 0 && n > 10 && same_ci(p, 10, "qword ptr ", 10)) { p = p + 10; n = n - 10; }
     let slot = OP_SLOT(g, k);
     //     Register
     var r = reg64(p, n);
@@ -965,7 +966,7 @@ fn movzx(g, mp, mn) {
         let s2 = skip_ws(p, n);
         p = p + s2; n = n - s2;
     }
-    if (!is_pe(g) && !is_macho(g) && n > 4 && same_ci(p, 4, "ptr ", 4)) {
+    if (!is_macho(g) && (!is_pe(g) || get64(g + 272) != 0) && n > 4 && same_ci(p, 4, "ptr ", 4)) {
         p = p + 4; n = n - 4;
         let sw = skip_ws(p, n);
         p = p + sw; n = n - sw;
@@ -1150,7 +1151,7 @@ fn ins(g, mp, mn, ip) {
     if (same_ci(mp, mn, "push", 4)) { return pushpop(g, mp, mn, 1); }
     if (same_ci(mp, mn, "pop", 3)) { return pushpop(g, mp, mn, 0); }
 
-    if ((same_ci(mp, mn, "mov", 3) || (!is_pe(g) && !is_macho(g) && same_ci(mp, mn, "movabs", 6)))) { return mov(g, mp, mn); }
+    if ((same_ci(mp, mn, "mov", 3) || (!is_macho(g) && (!is_pe(g) || get64(g + 272) != 0) && same_ci(mp, mn, "movabs", 6)))) { return mov(g, mp, mn); }
     if (same_ci(mp, mn, "movzx", 5)) { return movzx(g, mp, mn); }
     if (same_ci(mp, mn, "lea", 3)) { return lea_ins(g, mp, mn); }
 
@@ -1168,29 +1169,18 @@ fn ins(g, mp, mn, ip) {
     }
     if (same_ci(mp, mn, "callimp", 7)) {
         need(g, mp, mn, 1);
-        if (is_pe(g) == 0) {
-            a_fail(G_LINE(g), "callimp is only available for --target=windows-x86_64");
-        }
-        let cp = get64(OP_SLOT(g, 0));
-        let cn = get64(OP_SLOT(g, 0) + 8);
-        var disp = 0;
-        if (G_MODE(g) == 3) {
-            let slot = pe_slot_find(g, cp, cn);
-            if (slot == 0) {
-                a_fail_tok(G_LINE(g), "callimp refers to an unknown import ", cp, cn);
-            }
-            // FF 15 is a RIP-relative call through the IAT slot; the displacement is relative to
-            // the end of the six-byte instruction.
-            disp = slot - (PE_TEXT_RVA + G_OFF_T(g) + 6);
-        }
-        b8(g, 0xff);
-        b8(g, 0x15);
-        b32(g, disp);
-        return 0;
+        if (!is_pe(g)) { a_fail(G_LINE(g), "callimp is only available for --target=windows-x86_64"); }
+        return pe_import_call(g, get64(OP_SLOT(g, 0)), get64(OP_SLOT(g, 0) + 8));
     }
     if (same_ci(mp, mn, "call", 4)) {
         need(g, mp, mn, 1);
-        let t = resolve(g, get64(OP_SLOT(g, 0)), get64(OP_SLOT(g, 0) + 8));
+        let p = get64(OP_SLOT(g, 0));
+        let n = get64(OP_SLOT(g, 0) + 8);
+        if (is_pe(g) && get64(g + 272) != 0 && n > 24 &&
+            same_ci(p, 23, "qword ptr [rip + __imp_", 23) && get8(p + n - 1) == 93) {
+            return pe_import_call(g, p + 23, n - 24);
+        }
+        let t = resolve(g, p, n);
         b8(g, 0xe8);
         b32(g, t - (ip + 5));
         return 0;
@@ -1273,7 +1263,7 @@ fn numbers(g, p, n, width) {
 }
 
 fn dir(g, op, opn, a, an) {
-    if (!is_pe(g) && !is_macho(g)) {
+    if (!is_macho(g)) {
         if (same_ci(op, opn, ".intel_syntax", 13) && same_ci(a, an, "noprefix", 8)) {
             put64(g + 272, 1); return 0;
         }
@@ -2083,8 +2073,21 @@ fn build_macho(g) {
 // must produce the same bytes from both assemblers (tests/windows.zcr compares them).
 // ---------------------------------------------------------------------------
 
-// Collect `.import <dll> <function>` before the passes. The directive emits no bytes; the table
-// is built once, after the data length is known.
+// FF 15 calls through an IAT slot relative to the end of the six-byte instruction.
+fn pe_import_call(g, name, length) {
+    var disp = 0;
+    if (G_MODE(g) == 3) {
+        let slot = pe_slot_find(g, name, length);
+        if (slot == 0) { a_fail_tok(G_LINE(g), "callimp refers to an unknown import ", name, length); }
+        disp = slot - (PE_TEXT_RVA + G_OFF_T(g) + 6);
+    }
+    b8(g, 0xff);
+    b8(g, 0x15);
+    b32(g, disp);
+    return 0;
+}
+
+// Collect imports before the passes; the table is laid out once the data length is known.
 fn pe_scan(g) {
     let src = G_SRC(g);
     let n = G_SRC_N(g);
@@ -2466,6 +2469,32 @@ fn data_va(g) {
 
 // ---------------------------------------------------------------------------
 
+fn pe_coff_comments(src, n) {
+    if (n < 23 || !same_ci(src, 22, ".intel_syntax noprefix", 22) ||
+        (get8(src + 22) != 10 && get8(src + 22) != 13)) { return 0; }
+    var i = 0;
+    while (i < n) {
+        let e = find_nl(src, i, n);
+        let p = src + i;
+        let m = e - i;
+        let w = skip_ws(p, m);
+        if (w < m && get8(p + w) == 35) {
+            if (m - w > 9 && same_ci(p + w, 9, "# zincar ", 9)) {
+                let q = p + w + 9;
+                let size = m - w - 9;
+                if (!((size > 7 && same_ci(q, 7, ".stack ", 7)) ||
+                    (size > 8 && same_ci(q, 8, ".import ", 8)))) {
+                    a_fail(0, "unsupported Windows shared assembly metadata");
+                }
+                var j = 0;
+                while (j < 9) { put8(p + w + j, 32); j = j + 1; }
+            } else { put8(p + w, 59); }
+        }
+        i = e + 1;
+    }
+    return 0;
+}
+
 fn strip_all(p, n) {
     var i = 0;
     while (i < n) {
@@ -2614,6 +2643,7 @@ fn main(h, sp) {
     put8(src + n, 0);
     put64(g + 8, n);
 
+    if (is_pe(g)) { pe_coff_comments(src, n); }
     strip_all(src, n);
     put64(g + 152, has_gvar_src(src, n));
     if (is_pe(g)) {

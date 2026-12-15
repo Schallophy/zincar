@@ -141,6 +141,10 @@ class Publication(unittest.TestCase):
             scan_smoke = runpy.run_path(str(ROOT / "tests/zscan_smoke.py"))
             scan_smoke["exercise"](scan, root, root, "Windows source installation", env=env)
 
+            if os.environ.get("ZINCAR_TEST_COFF") == "1":
+                coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
+                coff["verify"](root, cache / tag / TOOLS[0], cache / tag / TOOLS[1])
+
             # Retry with a broken text seed. A cached driver must neither
             # mask this error nor lose its last working toolchain.
             (root / "seed/main.zcr").write_bytes(b"fn broken(\n")
