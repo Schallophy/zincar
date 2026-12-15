@@ -65,12 +65,14 @@ def stage_sources(work, windows=False):
     files = [root / name for name in (
         "tools/tool_policy.py",
         "bin/zincar", "zincarc", "bootstrap.lock", "tools/bootstrap.py", "tools/capacity_gate.py",
-        "tools/anchor_audit.py", "tools/bootstrap_anchors.json",
+        "tools/anchor_audit.py", "tools/bootstrap_anchors.json", "tools/bootstrap_seed.json",
         "tools/mkexe.zcr", "tools/sha256.zcr", "tools/stack_gate.py", "tools/frame_gate.py", "tools/guard_gate.py", "tests/bootstrap.zcr",
     )]
     for folder in ("asm0", "cc", "ir", "limits"):
         files.extend((root / folder).rglob("*.py"))
-    for folder in ("seed", "bootstrap", "compiler", "rt", "lib", "tests/lib", "examples"):
+    # Windows stages its own runtime under seed/rt after the audit.
+    files.extend((root / "seed").glob("*.zcr"))
+    for folder in ("bootstrap", "compiler", "rt", "lib", "tests/lib", "examples"):
         files.extend((root / folder).rglob("*.zcr"))
     files.extend((root / "bootstrap").glob("*/PROVENANCE.md"))
     if windows:
@@ -91,6 +93,8 @@ def stage_sources(work, windows=False):
         dest = work / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
+    verify = runpy.run_path(str(work / "tools/anchor_audit.py"))["verify"]
+    verify(work.resolve())
     print(f"Cold bootstrap: {len(files)} text inputs, no cached tools", flush=True)
     print(f"Bootstrap input size: {text_bytes} bytes", file=sys.stderr, flush=True)
 

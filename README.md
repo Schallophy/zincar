@@ -7,6 +7,8 @@ The current compiler and assembler are written in Zincar (`.zcr`); their source 
 Python is used to bootstrap the toolchain from a frozen source seed and for supporting tools and tests.
 Programs compiled by Zincar do not need a Python interpreter to run.
 
+**New to Zincar?** [Install from source and run your first program](docs/quickstart.md).
+
 ## Requirements
 
 | Item | Requirement | Notes |
