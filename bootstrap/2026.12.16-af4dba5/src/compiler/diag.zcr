@@ -1,0 +1,95 @@
+// diag.zcr — position → text. The single place every layer shares.
+//
+// Include expansion splices in dozens or hundreds of lines up front, after which every
+// line number shifts. A layer reports the **expanded** line number, but the user wants the number in the original file.
+//
+// The map is built by loader.zcr (layout documented there); here we only look up and print.
+// map == 0 means nothing was expanded (single-file input), so it is printed as is.
+//
+// Why one shared file: each layer has its own fail, and only fail "knows the line number" — one lookup
+// per layer means two sources of truth, and they will diverge.
+
+include "$RT";
+// The capacity limits live at the bottom layer: nearly every .zcr includes diag.zcr, so a single edge
+// covers all of them — no need to include it separately in seven files.
+include "limits.zcr";
+
+// Prints "<file>:<line>" without a trailing colon — each layer's diagnostic format differs
+// (lexer/parser carry a column, semantics do not), the suffix is left to the caller.
+// Buffer version for runtime trap messages: "<file>:<line>" (no trailing colon).
+// It uses the same original-file map as dg_pos, so an included file reports its own line.
+fn dg_digits(v) i64 {
+    var n = 1;
+    var x = v;
+    if (x < 0) { x = 0 - x; n = n + 1; }
+    while (x >= 10) {
+        x = x / 10;
+        n = n + 1;
+    }
+    return n;
+}
+
+// Exact length of dg_pos_to's output (without the NUL), so callers can allocate once.
+fn dg_pos_len(map, path, line) i64 {
+    var fp = path;
+    var ln = line;
+    if (map != 0 && line >= 1 && line <= get64(map + 16)) {
+        let orig = get64(get64(map + 8) + (line - 1) * 8);
+        if (orig > 0) {
+            fp = get64(get64(map + 0) + (line - 1) * 8);
+            ln = orig;
+        } else {
+            fp = "<expanded>";
+        }
+    }
+    return zcr_strlen(fp) + 1 + dg_digits(ln);
+}
+
+fn dg_pos_to(dst, cap, map, path, line) i64 {
+    var p = 0;
+    var fp = path;
+    var ln = line;
+    if (map != 0 && line >= 1 && line <= get64(map + 16)) {
+        let orig = get64(get64(map + 8) + (line - 1) * 8);
+        if (orig > 0) {
+            fp = get64(get64(map + 0) + (line - 1) * 8);
+            ln = orig;
+        } else {
+            fp = "<expanded>";
+        }
+    }
+    let n = zcr_strlen(fp);
+    var m = n;
+    if (m > cap - 1) { m = cap - 1; }
+    zcr_memcpy(dst, fp, m);
+    p = m;
+    if (p < cap - 1) {
+        put8(dst + p, 58);
+        p = p + 1;
+    }
+    p = zcr_str_put_dec(dst, p, cap - 1, ln);
+    put8(dst + p, 0);
+    return p;
+}
+
+fn dg_pos(map, path, line) {
+    if (map == 0) {
+        zcr_eprint(path);
+        zcr_eprint(":");
+        zcr_eputn(line);
+        return 0;
+    }
+    if (line >= 1 && line <= get64(map + 16)) {
+        let orig = get64(get64(map + 8) + (line - 1) * 8);
+        if (orig > 0) {
+            zcr_eprint(get64(get64(map + 0) + (line - 1) * 8));
+            zcr_eprint(":");
+            zcr_eputn(orig);
+            return 0;
+        }
+    }
+    // When the map has no entry, fall back to the expanded coordinates: the location may be off, but it must not vanish.
+    zcr_eprint("<expanded>:");
+    zcr_eputn(line);
+    return 0;
+}
