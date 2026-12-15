@@ -157,3 +157,28 @@ Each of them depends on a "referee" tool, also under `tools/`:
 | `tools/dumpast.zcr` | AST dump: `(...)` shows structure, one node per line, argument lists in `[...]`, no indentation and no positions (size must be proportional to node count, see `capacity.zcr [4/7]`); line mapping is covered by diagnostics |
 | `tools/lexdiff.py` | lexical random differential (fixed seed) |
 | `tools/parsediff.py` | parsing mutation differential (truncate / delete a section / duplicate a section, fixed seed) |
+
+## Native core acceptance
+
+`core_acceptance.py` is the common inventory for Linux x86-64, macOS arm64
+and Windows x64. Every positive case builds a native executable with the public
+launcher and **runs it on that host**. Cases check exit status and, where
+applicable, the exact stdout and stderr bytes. Python 3.9 remains the floor.
+
+| Test layer | Linux x86-64 | macOS arm64 | Windows x64 |
+| --- | --- | --- | --- |
+| Native core | Public POSIX driver, Python 3.9 | Public POSIX driver, Python 3.12 | Public CMD driver, Python 3.12, source-installed pair |
+| Core checks on all three | Generic functions and enums, local/function/nested records, value semantics, Option/Result, `?` and defer with normal/error file cleanup, `std:io` pipes, native JSONL oracle (plain and optimized), zscan, zcat, CLI usage | Same | Same |
+| Strict/extended | Existing strict/trust suite, negative and IR/LLVM feature tests, named zjq from root and subdirectory, ELF assembly/linker and native C ABI, Intel Mach-O cross-assembly | Existing strict/trust suite, external-project cache/driver, named zjq from root and subdirectory, Mach-O assembly, native Darwin C ABI and Linux C ABI cross-emission | Existing source installation/recovery and cache tests, installed zjq and zjsonlint, COFF and native C ABI; native legacy/cold checks run independently |
+| Independent cold | Python 3.9 plus frozen-input audits; Python 3.12 with isolated interpretation and first-use zscan after cold output disposal | Source-only cold, independent checkout | Source-only cold, independent checkout plus native second/third generation and Windows syscall/stack/directory probes |
+
+The core uses checked optimized language fixtures on POSIX (as in the prior
+macOS probes) and checked unoptimized language fixtures on Windows (as in the
+prior Windows install probes). Linux's richer checks still run their original
+combinations. Linux also runs the JSONL oracle through LLVM as a separate leg.
+The native Intel opt-in gate and conditional Rosetta smoke are not part of the
+three-platform matrix, and their existing conditions are unchanged.
+
+Run `python3 -I -B tests/core_acceptance.py` on POSIX. On Windows run
+`python -I -B tests/windows_install.py` to reuse the freshly source-installed
+tool pair, not a stale global installation or a second bootstrap.

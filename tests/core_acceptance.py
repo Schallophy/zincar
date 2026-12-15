@@ -1,0 +1,142 @@
+"""Native release smoke inventory shared by Linux, macOS arm64 and Windows x64.
+
+Windows invokes run_core with the source-installed compiler in windows_install.py.
+The independent cold bootstrap never consumes that installation.
+"""
+from pathlib import Path
+import os
+import platform
+import runpy
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = Path("tests/fixtures")
+PROJECT = Path("experiments/real-project")
+# name, source, whether the program exercises real file cleanup
+CHECKED = (
+    ("generic-functions", FIXTURES / "generics-first.zcr", False),
+    ("generic-enums", FIXTURES / "generic-enums.zcr", False),
+    ("generic-enum-templates", FIXTURES / "generic-enum-templates.zcr", False),
+    ("record-local", FIXTURES / "record-local.zcr", False),
+    ("record-function", FIXTURES / "record-fn.zcr", False),
+    ("record-nested", FIXTURES / "record-nested.zcr", False),
+    ("value-semantics", FIXTURES / "value-semantics.zcr", False),
+    ("defer", FIXTURES / "defer-first.zcr", True),
+    ("propagation", FIXTURES / "propagation-first.zcr", True),
+)
+STDIO = FIXTURES / "stdio-first.zcr"
+OPTION_RESULT = Path("examples/option-result.zcr")
+JSONL = PROJECT / "zjsonl.zcr"
+ZSCAN = PROJECT / "zscan.zcr"
+ZCAT = Path("examples/zcat.zcr")
+
+
+def windows_sources():
+    """Additional inputs absent from the source-only bootstrap staging list."""
+    return (*[source for _, source, _ in CHECKED], STDIO, JSONL, ZSCAN,
+            PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr")
+
+
+def checkout_output(root, output):
+    # GetTempPath may return an 8.3 alias for ROOT, while resolving the
+    # temporary output directory returns its long spelling. Canonicalize
+    # both existing directories (the executable does not exist yet).
+    parent = output.parent.resolve(strict=True)
+    return (parent / output.name).relative_to(root.resolve(strict=True))
+
+
+def run_core(root, cli, *, env=None):
+    windows = sys.platform == "win32"
+    system = (sys.platform, platform.machine().lower())
+    if system not in {("win32", "amd64"), ("win32", "x86_64"),
+                      ("linux", "x86_64"), ("darwin", "arm64")} or sys.maxsize <= 2**32:
+        raise RuntimeError(f"native core acceptance requires a supported host: {system}")
+    # Existing Windows installation cases checked unoptimized output, while
+    # the macOS smoke checked optimized output. Keep both existing contracts.
+    language_flags = () if windows else ("--opt",)
+    started = time.monotonic()
+
+    def passed(name):
+        print(f"CORE PASS {name} ({time.monotonic() - started:.2f}s elapsed)", flush=True)
+
+    def exercise(module):
+        return runpy.run_path(str(ROOT / "tests" / module))["exercise"]
+
+    with TemporaryDirectory(prefix="core acceptance ", dir=root if windows else None) as directory:
+        work = Path(directory).resolve()
+
+        def build(name, source, *flags):
+            exe = work / (name + (".exe" if windows else ""))
+            output = checkout_output(root, exe) if windows else exe
+            p = subprocess.run([*cli, "build", source, "--safe", *flags, "-o", output],
+                               cwd=root, env=env, capture_output=True, timeout=90)
+            if p.returncode:
+                raise AssertionError(
+                    f"{name}: build failed ({p.returncode}): {p.stdout!r} {p.stderr!r}")
+            if not exe.is_file():
+                raise AssertionError(f"{name}: driver did not produce {exe}")
+            return exe
+
+        def verify(exe, *args, status=42, data=None, output=b"", errors=b""):
+            p = subprocess.run([exe, *args], cwd=work, env=env, input=data,
+                               capture_output=True, timeout=15)
+            actual = (p.returncode, p.stdout, p.stderr)
+            expected = (status, output, errors)
+            if actual != expected:
+                raise AssertionError(f"{exe.name} {args!r}: expected {expected!r}; got {actual!r}")
+
+        full = work / "real ! input"
+        empty = work / "empty file"
+        missing = work / "missing file"
+        full.write_bytes(b")")  # defer fixture expects this byte plus one
+        empty.write_bytes(b"")
+        for name, source, uses_files in CHECKED:
+            exe = build(name, source, *language_flags)
+            verify(exe, *((full, empty, missing) if uses_files else ()))
+            passed(name)
+
+        option_file = work / "optional data"
+        option_file.write_bytes(b"*")
+        overlong = work / "optional oversized"
+        overlong.write_bytes(b"x" * 1025)
+        option = build("option-result", OPTION_RESULT)
+        verify(option, option_file)
+        verify(option, empty, status=0)
+        verify(option, overlong, status=1)
+        verify(option, missing, status=1)
+        verify(option, status=2)
+        passed("option-result")
+
+        stdio = build("std-io", STDIO)
+        for data in (b"", b"input", b"a\0b"):
+            verify(stdio, status=0, data=data, output=data + b"|ok\n", errors=b"note\n")
+        passed("std-io")
+
+        # Linux formerly ran both native modes plus LLVM; the LLVM leg remains
+        # a separate richer/platform-specific gate. Run both native modes here.
+        jsonl = exercise("jsonl_stats.py")
+        for name, flags in (("jsonl", ()), ("jsonl-opt", ("--opt",))):
+            jsonl(build(name, JSONL, *flags))
+            passed(name)
+
+        scan = build("zscan", ZSCAN)
+        exercise("zscan_smoke.py")(scan, root, work, "native core acceptance", env=env)
+        passed("zscan")
+        cat_work = work / "zcat smoke"
+        cat_work.mkdir()
+        exercise("zcat_smoke.py")(build("zcat", ZCAT), cat_work, env=env)
+        passed("zcat")
+
+    # Keep the full platform-aware argument/help contract, not a subset.
+    subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/cli_usage.py"],
+                   check=True, timeout=60)
+    passed("public-cli")
+
+
+if __name__ == "__main__":
+    if sys.platform == "win32":
+        raise SystemExit("Use tests/windows_install.py to test the freshly source-installed pair.")
+    run_core(ROOT, [ROOT / "bin/zincar"])

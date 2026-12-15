@@ -77,10 +77,14 @@ def exercise(exe):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--llvm", action="store_true", help="also run the native-host LLVM build")
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument("--llvm-only", action="store_true", help="run just the extra Linux LLVM leg")
+    modes.add_argument("--llvm", action="store_true", help="also run the native-host LLVM build")
     args = p.parse_args()
     with tempfile.TemporaryDirectory(prefix="zincar-jsonl-") as d:
-        for flags in ([], ["--opt"], *([["--backend=llvm", "--opt"]] if args.llvm else [])):
+        llvm = ["--backend=llvm", "--opt"]
+        modes = [llvm] if args.llvm_only else [[], ["--opt"]] + ([llvm] if args.llvm else [])
+        for flags in modes:
             exe = Path(d) / "zjsonl"
             subprocess.run([ROOT / "bin/zincar", "build", SOURCE, "--safe", *flags,
                             "-o", exe], cwd=ROOT, check=True)

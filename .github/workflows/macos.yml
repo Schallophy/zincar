@@ -30,57 +30,8 @@ jobs:
       - name: Full test suite + trust chain
         run: ./bin/zincar test -j 4 --trust --strict
 
-      - name: Run checked generic functions natively
-        run: |
-          scratch=$(mktemp -d "$RUNNER_TEMP/zincar-generics.XXXXXX")
-          exe="$scratch/checked-generics"
-          ./bin/zincar build tests/fixtures/generics-first.zcr --target=macos-aarch64 --safe --opt -o "$exe"
-          code=0
-          "$exe" || code=$?
-          if [ "$code" -ne 42 ]; then
-            echo "Checked generic functions: expected exit 42, got $code" >&2
-            exit 1
-          fi
-
-      - name: Run closed generic enums natively
-        run: |
-          scratch=$(mktemp -d "$RUNNER_TEMP/zincar-enums.XXXXXX")
-          exe="$scratch/generic-enums"
-          ./bin/zincar build tests/fixtures/generic-enums.zcr --target=macos-aarch64 --safe --opt -o "$exe"
-          code=0
-          "$exe" || code=$?
-          if [ "$code" -ne 42 ]; then
-            echo "Generic enums: expected exit 42, got $code" >&2
-            exit 1
-          fi
-
-      - name: Run local and function struct values natively
-        run: |
-          scratch=$(mktemp -d "$RUNNER_TEMP/zincar-records.XXXXXX")
-          for fixture in record-local record-fn record-nested; do
-            exe="$scratch/$fixture"
-            ./bin/zincar build "tests/fixtures/$fixture.zcr" --target=macos-aarch64 --safe --opt -o "$exe"
-            code=0
-            "$exe" || code=$?
-            if [ "$code" -ne 42 ]; then
-              echo "$fixture: expected exit 42, got $code" >&2
-              exit 1
-            fi
-          done
-
-      - name: Run checked propagation with real file cleanup
-        run: |
-          scratch=$(mktemp -d "$RUNNER_TEMP/zincar-propagation.XXXXXX")
-          exe="$scratch/propagation"
-          ./bin/zincar build tests/fixtures/propagation-first.zcr --target=macos-aarch64 --safe --opt -o "$exe"
-          printf x >"$scratch/input"
-          : >"$scratch/empty"
-          code=0
-          "$exe" "$scratch/input" "$scratch/empty" "$scratch/missing" || code=$?
-          if [ "$code" -ne 42 ]; then
-            echo "Checked propagation: expected exit 42, got $code" >&2
-            exit 1
-          fi
+      - name: Native core acceptance
+        run: python3 -I -B tests/core_acceptance.py
 
       - name: Native external-project module and cache smoke
         # Reuse the driver built by the preceding native test.
@@ -104,17 +55,8 @@ jobs:
       - name: Hosted Darwin arm64 C ABI with native Clang
         run: python3 -B tests/c_abi_macos.py
 
-      - name: Public CLI help and usage
-        run: python3 -I -B tests/cli_usage.py
-
       - name: Named-module JSON CLI smoke
         run: python3 tests/zjq_smoke.py
-
-      - name: Native directory search CLI smoke
-        run: python3 -I -B tests/zscan_smoke.py
-
-      - name: Native binary streaming CLI smoke
-        run: python3 -I -B tests/zcat_smoke.py
 
   macos-arm64-cold:
     name: Source-only cold bootstrap

@@ -76,6 +76,31 @@ class ToolHandoff(unittest.TestCase):
             flags("test.exe", target, wrapped=True, live=True)
 
 
+class CorePaths(unittest.TestCase):
+    def test_output_with_an_alias_checkout_root(self):
+        output = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))["checkout_output"]
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp)
+            checkout = parent / "actual checkout"
+            fixture = checkout / "native acceptance"
+            fixture.mkdir(parents=True)
+            alias = parent / "alias"
+            try:
+                alias.symlink_to(checkout.resolve(), target_is_directory=True)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"directory symlinks unavailable: {exc}")
+            self.assertEqual(output(alias, fixture / "probe.exe"),
+                             Path("native acceptance") / "probe.exe")
+
+    def test_output_outside_checkout_is_rejected(self):
+        output = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))["checkout_output"]
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "checkout"
+            checkout.mkdir()
+            with self.assertRaises(ValueError):
+                output(checkout, checkout.parent / "probe.exe")
+
+
 class Publication(unittest.TestCase):
     def test_commit_and_recovery(self):
         publish = BOOT["publish_windows"]
@@ -265,33 +290,6 @@ class Publication(unittest.TestCase):
                                    env=env)
             smoke["exercise_lint"](lint, root, root, "Windows source installation", env=env)
 
-            # Run the shared generic fixture with the installed Windows pair.
-            # The checked executable must handle both signed and unsigned
-            # specializations, reusing a generic call inside another template.
-            generic_src = "generics-first.zcr"
-            shutil.copyfile(ROOT / "tests/fixtures" / generic_src, root / generic_src)
-            generic = root / "installed generics.exe"
-            smoke["checked_build"](cmd, generic_src, generic.name, root, env=env)
-            ran = subprocess.run([generic], cwd=root, env=env, capture_output=True, timeout=15)
-            self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (42, b"", b""))
-            print("PASS: Windows source installation: checked generic functions exit 42")
-
-            enum_src = "generic-enums.zcr"
-            shutil.copyfile(ROOT / "tests/fixtures" / enum_src, root / enum_src)
-            enum_exe = root / "installed generic enums.exe"
-            smoke["checked_build"](cmd, enum_src, enum_exe.name, root, env=env)
-            ran = subprocess.run([enum_exe], cwd=root, env=env, capture_output=True, timeout=15)
-            self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (42, b"", b""))
-            print("PASS: Windows source installation: checked generic enums exit 42")
-
-            for record_src in ("record-local.zcr", "record-fn.zcr", "record-nested.zcr"):
-                shutil.copyfile(ROOT / "tests/fixtures" / record_src, root / record_src)
-                record_exe = root / ("installed " + Path(record_src).stem + ".exe")
-                smoke["checked_build"](cmd, record_src, record_exe.name, root, env=env)
-                ran = subprocess.run([record_exe], cwd=root, env=env, capture_output=True, timeout=15)
-                self.assertEqual(ran.returncode, 42, (record_src, ran.stderr))
-                print(f"PASS: Windows source installation: {record_src} exit 42")
-
             # The installed cmd resolves logical imports from its kit,
             # even when the project path has spaces and an exclamation mark.
             std_src = root / "logical ! standard.zcr"
@@ -325,49 +323,11 @@ class Publication(unittest.TestCase):
             std_build(False, 42)
             print("PASS: Windows installed logical import cache: consumed library contents checked")
 
-            io_src = "stdio-first.zcr"
-            shutil.copyfile(ROOT / "tests/fixtures" / io_src, root / io_src)
-            io_out = root / "installed std io.exe"
-            smoke["checked_build"](cmd, io_src, io_out.name, root, env=env)
-            for data in (b"", b"input", b"a\x00b"):
-                io = subprocess.run([io_out], cwd=root, env=env, input=data, capture_output=True, timeout=15)
-                self.assertEqual((io.returncode, io.stdout, io.stderr), (0, data + b"|ok\n", b"note\n"))
-            print("PASS: Windows source installation: checked std:io with native streams")
-
-
-            # Reuse the freshly installed compiler, including its logical std
-            # root and checked normal- and error-path file cleanup.
-            prop_src = Path("tests/fixtures/propagation-first.zcr")
-            (root / prop_src).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / prop_src, root / prop_src)
-            prop_exe = root / "installed propagation.exe"
-            smoke["checked_build"](cmd, prop_src.as_posix(), prop_exe.name, root, env=env)
-            file = root / "prop ! input"
-            empty = root / "prop empty"
-            file.write_bytes(b"x")
-            empty.write_bytes(b"")
-            ran = subprocess.run([prop_exe, file, empty, root / "prop missing"],
-                                 cwd=root, env=env, capture_output=True, timeout=15)
-            self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (42, b"", b""))
-            print("PASS: Windows source installation: checked propagation cleanup exit 42")
-
-            # Exercise the same checked directory search as POSIX, using only
-            # the toolchain independently installed in the test checkout.
-            scan_src = example / "zscan.zcr"
-            shutil.copyfile(ROOT / scan_src, root / scan_src)
-            scan = root / "installed zscan.exe"
-            smoke["checked_build"](cmd, scan_src.as_posix(), scan.name, root, env=env)
-            scan_smoke = runpy.run_path(str(ROOT / "tests/zscan_smoke.py"))
-            scan_smoke["exercise"](scan, root, root, "Windows source installation", env=env)
-
-            # Both examples/zcat.zcr and its library inputs are already in
-            # stage_sources; use the installed pair, not a second bootstrap.
-            cat = root / "installed zcat.exe"
-            smoke["checked_build"](cmd, "examples/zcat.zcr", cat.name, root, env=env)
-            cat_smoke = runpy.run_path(str(ROOT / "tests/zcat_smoke.py"))
-            cat_work = root / "zcat smoke"
-            cat_work.mkdir()
-            cat_smoke["exercise"](cat, cat_work, env=env)
+            core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
+            for source in core["windows_sources"]():
+                (root / source).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / source, root / source)
+            core["run_core"](root, cmd[:-1], env=env)
 
             if os.environ.get("ZINCAR_TEST_COFF") == "1":
                 coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
