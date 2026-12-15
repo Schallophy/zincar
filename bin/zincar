@@ -34,8 +34,9 @@ COMPILER_STACK = TOOL_POLICY["COMPILER_STACK"]
 KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64")
 
 
-def usage():
-    sys.stderr.write(
+def usage(success=False):
+    stream = sys.stdout if success else sys.stderr
+    stream.write(
         "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
         "       zincar run   [file] [--target=T] [--opt] -- [args...]\n"
@@ -50,9 +51,10 @@ def usage():
         "       T defaults to the host: linux-x86_64 / macos-x86_64 / macos-aarch64\n"
         "       windows-x86_64 is an output target (PE32+); it is not probed as a host\n"
         "       --bootstrap=auto|self|anchor  auto: previous build, anchor only for cold start/failure\n"
+        "       -h, --help                 show this help without building\n"
         "       zincar rebootstrap            rebuild the tools from the anchor chain\n"
     )
-    sys.exit(2)
+    sys.exit(0 if success else 2)
 
 
 def host_target():
@@ -862,14 +864,16 @@ def main(argv):
     if argv and argv[0] in ("build", "run", "check", "stack-report", "emit-elf-asm", "emit-macho-asm", "test", "rebootstrap"):
         cmd = argv.pop(0)
 
+    if argv and argv[0] in ("-h", "--help"):
+        usage(success=len(argv) == 1)
+
     if cmd == "rebootstrap":
+        if argv:
+            usage()
         run_rebootstrap()
 
     if cmd == "test":
         run_test(argv, bootstrap)
-
-    if argv and argv[0] == "--help":
-        usage()
 
     src = ""
     out = ""
