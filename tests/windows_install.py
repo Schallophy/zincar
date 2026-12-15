@@ -284,7 +284,7 @@ class Publication(unittest.TestCase):
             self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (42, b"", b""))
             print("PASS: Windows source installation: checked generic enums exit 42")
 
-            for record_src in ("record-local.zcr", "record-fn.zcr"):
+            for record_src in ("record-local.zcr", "record-fn.zcr", "record-nested.zcr"):
                 shutil.copyfile(ROOT / "tests/fixtures" / record_src, root / record_src)
                 record_exe = root / ("installed " + Path(record_src).stem + ".exe")
                 smoke["checked_build"](cmd, record_src, record_exe.name, root, env=env)

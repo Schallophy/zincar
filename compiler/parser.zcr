@@ -1720,6 +1720,13 @@ fn parse_struct(p) {
         need_op(p, ":", "(field type)");
         let tc = parse_type(p);
         no_enum(p, ft, tc);
+        if (is_record(tc)) {
+            let child = tc >> 8;
+            if (child >= sid) { param_error(p, ft, "by-value record field forms a layout cycle"); }
+            if (get64(nt + 48) == 2 && (get64(get64(p + 64) + child * 32 + 16) & 1024)) {
+                param_error(p, ft, "public record field cannot expose a private record");
+            }
+        }
         if (at_op(p, ";") || at_op(p, ",")) {
             adv(p);
         } else if (!at_op(p, "}")) {

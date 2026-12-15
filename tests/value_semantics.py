@@ -27,7 +27,7 @@ def check():
             ("enum-return", "enum E { Item(str) } fn f() E { var p:str = 0; unsafe { p = alloc(8); } return E.Item(p); }", "points into this function's own alloc"),
             ("array-argument", "fn f(a:[1]u8) i64 { return a[0]; }", "raw pointer/array"),
             ("struct-argument", "struct S { x:i64 } fn f(s:*S) i64 { return 0; }", "raw pointer/array"),
-            ("nested-struct", "struct S { x:i64 } struct Box { s:S }", "nesting by value"),
+            ("nested-struct", "struct S { x:i64 } struct Box { s:S, text:str }", "nested record values require pointer-free"),
             ("nested-enum", "enum A { Item(i64) } enum B { Item(A) }", "payload"),
             ("mutable-enum", "enum E { Item(i64) } fn f() i64 { var e = E.Item(0); return 0; }", "bindings require let"),
             ("distinct-slice", "fn f(s:[]i16) []u16 { return s; }", "cannot view i16 elements as"),

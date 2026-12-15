@@ -454,9 +454,7 @@ fn tc_elem_type(c) {
 fn field_width(g, tc, line) {
     if (((tc >> 4) & 15) >= 1) { return 8; }        // pointer (including *struct)
     let k = tc & 15;
-    if (k == 10) {
-        g_fail(g, line, "struct fields do not support nesting by value (use *struct)");
-    }
+    if (k == 10) { return n_extra(record_decl(g, tc, line)); }
     if (tc_is_slice(tc)) {
         return 16;                                    // (ptr, len), two 8-byte slots
     }
@@ -519,6 +517,9 @@ fn field_of(g, c, p, n, line) {
     while (f != 0) {
         if (n_kind(f) == 23 && get64(f + 24) == n &&
             zcr_strncmp(get64(f + 16), p, n) == 0) {
+            if (!is_record(c) && is_record(n_extra(f))) {
+                g_fail(g, line, "nested value field requires a value-record root");
+            }
             return f;
         }
         f = n_sib(f);
@@ -626,10 +627,15 @@ fn layout_structs(g, prog) {
     while (s != 0) {
         if (n_kind(s) == 22) {
             var off = 0;
+            var nested = 0;
+            var eligible = n_child(s) != 0;
             var f = n_child(s);
             while (f != 0) {
                 if (n_kind(f) == 23) {
-                    let w = field_width(g, n_extra(f), n_line(f));
+                    let tc = n_extra(f);
+                    if (is_record(tc)) { nested = 1; }
+                    else if (tc < 1 || tc > 9) { eligible = 0; }
+                    let w = field_width(g, tc, n_line(f));
                     // A slice is two 8-byte words; other fields align to their width.
                     var align = w;
                     if (align > 8) { align = 8; }
@@ -639,7 +645,12 @@ fn layout_structs(g, prog) {
                 }
                 f = n_sib(f);
             }
-            put64(s + 48, ((off + 7) / 8) * 8);    // struct size, aligned to 8
+            let bytes = ((off + 7) / 8) * 8;
+            if (nested && (!eligible || bytes > RECORD_VALUE_BYTES)) {
+                g_fail(g, n_line(s), "nested record values require pointer-free fields and at most 32 bytes");
+            }
+            put64(s + 48, bytes);
+            if (eligible && bytes <= RECORD_VALUE_BYTES) { put64(s + 56, n_blob(s) | (1 << 32)); }
         }
         s = n_sib(s);
     }
@@ -2945,6 +2956,7 @@ fn gen_expr(g, e) {
         }
         let off = n_blob(f);
         let ty = n_extra(f);
+        if (is_record(ty)) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
         let w = field_width(g, ty, n_line(e));
         var base = 0;
         if (is_record(bt)) { base = gen_record(g, n_kid(e, 0), bt); }
@@ -3451,15 +3463,11 @@ const RECORD_VALUE_BYTES = 32;
 
 fn record_decl(g, tc, line) {
     let decl = struct_by_id(g, tc >> 8);
-    var field = n_child(decl);
-    if (field == 0 || n_extra(decl) > RECORD_VALUE_BYTES) {
+    if (n_child(decl) == 0 || n_extra(decl) > RECORD_VALUE_BYTES) {
         g_fail(g, line, "a record value requires 1..32 bytes of scalar fields");
     }
-    while (field != 0) {
-        if (n_extra(field) < 1 || n_extra(field) > 9) {
-            g_fail(g, line, "record values only support integer and bool fields");
-        }
-        field = n_sib(field);
+    if (!(n_blob(decl) >> 32)) {
+        g_fail(g, line, "record values only support integer and bool fields or closed records");
     }
     return decl;
 }
@@ -3471,16 +3479,28 @@ fn record_slot(g, size) {
 }
 
 fn copy_record(g, dst, src, size) {
-    // Slots are independent or identical (self-assignment). Partial aliases
-    // are impossible until aggregate fields or source-level addressing exist.
+    // Exact nominal types plus acyclic layout make same-type slots either
+    // disjoint or identical, even for private subrecord projections.
     for (var off = 0; off < size; off = off + 8) {
         emit_store(g, dst, off, enum_word(g, src, off), 8);
     }
     return 0;
 }
 
+fn record_offset(g, base, field) {
+    let off = n_blob(field);
+    if (!off) { return base; }
+    let tmp = new_tmp(g);
+    emit_binop(g, tmp, 1, base, vnew(g, 0, off));
+    return vnew(g, 1, tmp);
+}
+
 fn record_store(g, base, field, expr, line) {
     let want = n_extra(field);
+    if (is_record(want)) {
+        let src = gen_record(g, expr, want);
+        return copy_record(g, record_offset(g, base, field), src, n_extra(record_decl(g, want, line)));
+    }
     let got = expr_type(g, expr);
     if (got < 1 || got > 9) {
         g_fail(g, line, "record field requires an integer or bool expression");
@@ -3502,6 +3522,12 @@ fn gen_record(g, e, tc) {
         return vnew(g, get64(b + 16), get64(b + 24));
     }
     if (n_kind(e) == 18) { return gen_call_sret(g, e, line, n_extra(record_decl(g, tc, line))); }
+    if (n_kind(e) == 24) {
+        let parent = n_child(e);
+        let pt = expr_type(g, parent);
+        let field = field_of(g, pt, n_name(e), n_namelen(e), line);
+        return record_offset(g, gen_record(g, parent, pt), field);
+    }
     if (n_kind(e) != AST_RECORD_VALUE) { g_fail(g, line, "expected record value"); }
     let decl = record_decl(g, tc, line);
     let size = n_extra(decl);
@@ -3527,8 +3553,12 @@ fn gen_record(g, e, tc) {
 }
 
 fn record_store_member(g, record, tc, field, rhs, line) {
-    if (n_kind(record) != 15) { g_fail(g, line, "record field assignment requires a var binding"); }
-    let b = lookup(g, n_name(record), n_namelen(record), line);
+    var root = record;
+    while (n_kind(root) == 24) { root = n_child(root); }
+    if (n_kind(root) != 15 || !is_record(expr_type(g, root))) {
+        g_fail(g, line, "record field assignment requires a var binding");
+    }
+    let b = lookup(g, n_name(root), n_namelen(root), line);
     if (get64(b + 32) <= 0) { g_fail(g, line, "record field assignment requires a var binding"); }
     return record_store(g, gen_record(g, record, tc), field, rhs, line);
 }
