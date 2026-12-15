@@ -3910,6 +3910,7 @@ fn gen_return(g, s) {
 }
 
 fn gen_concrete_fn(g, sig) {
+    let value_mark = get64(g + 152);
     let fnode = get64(sig + 48);
     let f = fn_new(GH(g), get64(sig + 32));
     put64(g + 272, get64(g + 272) + 1);
@@ -3984,6 +3985,9 @@ fn gen_concrete_fn(g, sig) {
         route_return(g, 0);
     }
     emit_defer_tails(g);
+    // Instructions own copied operands, including argv. Deferred-call
+    // operands have now been consumed as well; no scratch value escapes.
+    put64(g + 152, value_mark);
     // The entry anchor: it only means something when another label really exists.
     if (get64(g + 24) > 1) {
         prepend_label(g, str_new(GH(g), "L0", 2));
