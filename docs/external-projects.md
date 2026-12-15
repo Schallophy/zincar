@@ -59,13 +59,12 @@ file still invalidates the executable when its mtime is restored. Old
 stamps are rebuilt. A scan that cannot read the entire closure causes a
 normal build rather than reusing the previous output.
 
-Keep inputs stable while a build is running. The driver skips caching if
-the scans before and after compilation disagree, but the two scans do not
-capture bytes read by the compiler. If an editor changes and then restores
-a file during the build, discard that build result and build to a fresh
-output. A later improvement can have the compiler emit a bounded report of
-resolved paths and digests of the source buffers it actually compiled, then
-publish a stamp only when that report matches the dependency fingerprint.
+Avoid editing during a build if you need the executable to represent one
+consistent source revision. The compiler records the paths and contents of
+the buffers it actually read. The driver writes a cache stamp only if that
+receipt matches its initial dependency scan, regardless of traversal order.
+An absent, incomplete, or mismatched receipt leaves a usable executable
+but no reusable cache entry.
 
 The cache described here is the POSIX native driver's, including when it
 cross-emits Windows output. The native Windows `bin/zincar.cmd` launcher

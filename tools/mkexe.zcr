@@ -26,7 +26,7 @@ include "../lib/source.zcr";
 include "../lib/sha256.zcr";
 
 const MK_PATH = SD_PATH;       // one path buffer
-const MK_FILES = 64;        // recorded files; beyond this the driver rebuilds rather than guess
+const MK_FILES = SD_RECEIPT_FILES;        // recorded files; beyond this the driver rebuilds rather than guess
 const MK_STAT = 32;
 const MK_KEY_HEADER = 136;  // version, tool/output stats, dependency SHA-256
 const MK_KEY_CAP = MK_KEY_HEADER + 5 * MK_PATH + 17;  // plus the optional stack flag
@@ -144,12 +144,13 @@ fn mk_bump(st, sec, ns) i64 {
 // terminated (source paths cannot contain NUL); file bytes are hashed before
 // comment stripping and can contain anything. Include traversal order follows
 // first-seen directives, not addresses or hash-table order.
-fn mk_digest(chain, filename, src, n) {
+fn mk_digest(chain, filename, src, n, digest) {
     let record = alloc(64 + MK_PATH);
     let plen = zcr_strlen(filename) + 1;
     zcr_memcpy(record, chain, 32);
     zcr_memcpy(record + 32, filename, plen);
     sha256(src, n, record + 32 + plen);
+    if (digest != 0) { zcr_memcpy(digest, record + 32 + plen, 32); }
     sha256(record, 64 + plen, chain);
     return 0;
 }
@@ -175,7 +176,7 @@ fn mk_scan(st, src, cwd) i64 {
         unsafe { n = fl_get(p, buf); }
         if (n < 0) { return 1; }
         let bytes = ptr(buf);
-        mk_digest(st + 32, p, bytes, n);
+        mk_digest(st + 32, p, bytes, n, get64(st + 64) + i * 32);
         put64(blk, 0);
         put64(blk + 8, 0);
         let plen = zcr_strlen(p);
@@ -196,11 +197,36 @@ fn mk_scan(st, src, cwd) i64 {
     return 0;
 }
 
+// The scanner uses breadth-first order and the loader uses depth-first order.
+fn mk_receipt_matches(st, receipt: str) i64 {
+    let got: []u8 = alloc(SD_RECEIPT_CAP);
+    let count = get64(st + 8);
+    if (fl_get(receipt, got) != count * SD_RECEIPT_RECORD) { return 0; }
+    let seen = alloc(MK_FILES);
+    zcr_memset(seen, 0, MK_FILES);
+    var i = 0;
+    while (i < count) {
+        let record = ptr(got) + i * SD_RECEIPT_RECORD;
+        var j = 0;
+        while (j < count) {
+            let want = get64(st) + j * MK_PATH;
+            let plen = zcr_strlen(want) + 1;
+            if (mk_same_key(record, want, plen)) { break; }
+            j = j + 1;
+        }
+        if (j == count || get8(seen + j) != 0 ||
+            !mk_same_key(record + SD_PATH, get64(st + 64) + j * 32, 32)) { return 0; }
+        put8(seen + j, 1);
+        i = i + 1;
+    }
+    return 1;
+}
+
 // Stamp strings are NUL-delimited so different argument lists cannot compare equal.
 // Each string is bounded by MK_PATH before it reaches this function.
 fn mk_key(key, cc, as, target, src, cwd, flags, stack, digest) i64 {
-    // Versions 3 and 4 did not track dependency content.
-    let version = 5;
+    // Version 6 requires agreement with the compiler source receipt.
+    let version = 6;
     put64(key, version | (flags << 8));
     if (sys_stat(cc, key + 8) != 0 || sys_stat(as, key + 8 + MK_STAT) != 0) {
         return 0;
@@ -261,7 +287,8 @@ fn main(hp, sp) i64 {
     if (!have_cwd) { put8(ptr(cwd), 0); }
     mk_cat(cwd_arg, "--source-cwd=", ptr(cwd));
 
-    let st = alloc(64);
+    let st = alloc(72);
+    put64(st + 64, alloc(MK_FILES * 32));
     put64(st, alloc(MK_FILES * MK_PATH));
     let complete = mk_scan(st, src, ptr(cwd));
     let key: []u8 = alloc(MK_KEY_CAP);
@@ -299,12 +326,21 @@ fn main(hp, sp) i64 {
     let tf = alloc(256);
     mk_cat(tf, "--target=", target);
 
-    let cargv = alloc(10 * 8);
+    let receipt = alloc(MK_PATH);
+    mk_temp(receipt, out, pid, ".receipt");
+    let receipt_arg = alloc(MK_PATH + 18);
+    mk_cat(receipt_arg, "--source-receipt=", receipt);
+    let cargv = alloc(11 * 8);
     put64(cargv + 0, cc);
     put64(cargv + 8, src);
     put64(cargv + 16, tf);
     put64(cargv + 24, cwd_arg);
     var narg = 4;
+    if (kn > 0) {
+        mk_cleanup(receipt);
+        put64(cargv + narg * 8, receipt_arg);
+        narg = narg + 1;
+    }
     if (elf_text) {
         put64(cargv + narg * 8, "--emit=elf-asm");
         narg = narg + 1;
@@ -334,8 +370,12 @@ fn main(hp, sp) i64 {
     put64(cargv + narg * 8, 0);
     if (mk_run(cc, cargv, asm_text, env) != 0) {
         mk_cleanup(asm_text);
+        mk_cleanup(receipt);
         return mk_fail("compile failed", src);
     }
+
+    let consumed = kn > 0 && mk_receipt_matches(st, receipt) != 0;
+    mk_cleanup(receipt);
 
     let aargv = alloc(4 * 8);
     put64(aargv + 0, as);
@@ -358,12 +398,8 @@ fn main(hp, sp) i64 {
     let stamp_tmp = alloc(MK_PATH);
     mk_temp(stamp_tmp, out, pid, ".stamp");
     var recorded = 0;
-    // If the scans disagree, do not stamp the image. This is a best-effort
-    // check, not a snapshot of what the compiler read: inputs must be stable
-    // during a build, including edits restored between these two scans.
-    if (kn > 0 && mk_scan(st, src, ptr(cwd)) == 0 &&
-        mk_same_key(keyp + 104, st + 32, 32) &&
-        sys_stat(newp, outstat) == 0) {
+    // The receipt is computed from the buffers actually consumed by the loader.
+    if (consumed && sys_stat(newp, outstat) == 0) {
         recorded = fl_put(stamp_tmp, FILE_READ, key[0..kn]) == 0;
     }
     if (fl_move(newp, out) != 0) {

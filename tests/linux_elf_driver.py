@@ -60,7 +60,8 @@ def check(driver, compiler, assembler):
             run(args + ["compute.zcr", outname, *flags], work)
             cc_log = json.loads((work / "cc.log").read_text().splitlines()[-1])
             as_log = json.loads((work / "az.log").read_text().splitlines()[-1])
-            assert cc_log == ["compute.zcr", tf, "--source-cwd=" + str(work.resolve())] + (
+            assert cc_log[3].startswith("--source-receipt=") and cc_log[3].endswith(".receipt")
+            assert cc_log[:3] + cc_log[4:] == ["compute.zcr", tf, "--source-cwd=" + str(work.resolve())] + (
                 [modes[target]] if shared else []
             ) + flags, cc_log
             assert as_log[0].endswith(".s" if shared else ".cas") and as_log[1:] == [tf], as_log
@@ -74,17 +75,17 @@ def check(driver, compiler, assembler):
                 assert not payload.stdout and not payload.stderr
             saved = out.read_bytes()
             stamp = (work / (outname + ".mkexe")).read_bytes()
-            assert stamp[0] == 5
+            assert stamp[0] == 6
             unchanged = run(args + ["compute.zcr", outname, *flags], work)
             assert b"is up to date" in unchanged.stdout
             # Metadata-only artifacts from either old assembly path rebuild.
             stamp_path = work / (outname + ".mkexe")
-            for old_schema in (3, 4):
+            for old_schema in (3, 4, 5):
                 stamp_path.write_bytes(bytes([old_schema]) + stamp[1:])
                 updated = run(args + ["compute.zcr", outname, *flags], work)
                 assert b"is up to date" not in updated.stdout
                 stamp = stamp_path.read_bytes()
-                assert stamp[0] == 5 and out.read_bytes() == saved
+                assert stamp[0] == 6 and out.read_bytes() == saved
             failed = run(args + ["bad.zcr", outname, *flags], work, expected=1)
             assert b"undefined variable missing" in failed.stderr
             assert out.read_bytes() == saved and (work / (outname + ".mkexe")).read_bytes() == stamp
@@ -140,6 +141,57 @@ def check_external(driver, compiler, assembler):
         assert b"is up to date" in run(args, app).stdout
         run([cli, "build", "--safe", "-o", "manifest"], app)
         run(["./manifest"], app, expected=44)
+        # A successful compiler can leave an absent or mismatched receipt.
+        # The executable is still useful; the next build must not reuse it.
+        wrapper = app / "compiler-wrapper"
+        wrapper.write_text(f"""#!{sys.executable}
+import os, pathlib, subprocess, sys
+mode = os.environ["ZINCAR_TEST_RECEIPT"]
+if mode == "edit-restore":
+    source = pathlib.Path("counter.zcr")
+    stamp = source.stat()
+    original = source.read_bytes()
+    try:
+        source.write_bytes(original.replace(b"return 44;", b"return 45;"))
+        code = subprocess.call([{compiler!r}, *sys.argv[1:]])
+    finally:
+        source.write_bytes(original)
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+else:
+    code = subprocess.call([{compiler!r}, *sys.argv[1:]])
+if code == 0 and mode in ("missing", "mismatched"):
+    receipt = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--source-receipt="))
+    path = pathlib.Path(receipt)
+    if mode == "missing":
+        path.unlink()
+    else:
+        data = path.read_bytes()
+        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+raise SystemExit(code)
+""", encoding="utf-8")
+        wrapper.chmod(0o755)
+        wrapped = [driver, str(wrapper), assembler, host, "main.zcr", "uncached", "--safe"]
+        for mode in ("missing", "mismatched"):
+            env = {**os.environ, "ZINCAR_TEST_RECEIPT": mode}
+            for _ in range(2):
+                proc = subprocess.run(wrapped, cwd=app, env=env, capture_output=True, check=True)
+                assert b"is up to date" not in proc.stdout
+                assert not (app / "uncached.mkexe").exists()
+                assert not list(app.glob("uncached.mkexe.*"))
+                run(["./uncached"], app, expected=44)
+        # Deterministically simulate a normal edit followed by undo while
+        # the build runs. The compiler must see the temporary file bytes.
+        env = {**os.environ, "ZINCAR_TEST_RECEIPT": "edit-restore"}
+        subprocess.run(wrapped, cwd=app, env=env, capture_output=True, check=True)
+        run(["./uncached"], app, expected=45)
+        assert not (app / "uncached.mkexe").exists()
+        assert not list(app.glob("uncached.mkexe.*"))
+        env["ZINCAR_TEST_RECEIPT"] = "normal"
+        restored = subprocess.run(wrapped, cwd=app, env=env, capture_output=True, check=True)
+        assert b"is up to date" not in restored.stdout
+        run(["./uncached"], app, expected=44)
+        stable = subprocess.run(wrapped, cwd=app, env=env, capture_output=True, check=True)
+        assert b"is up to date" in stable.stdout
         # "$RT" must not match a filename by substring.
         (app / "x$RTy").write_text("fn helper() i64 { return 40; }\n", encoding="ascii")
         entry.write_text('include "x$RTy";\nfn main() i64 { return helper(); }\n', encoding="ascii")

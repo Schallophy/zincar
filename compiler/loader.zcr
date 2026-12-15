@@ -53,6 +53,7 @@
 
 include "diag.zcr";
 include "../lib/source.zcr";
+include "../lib/sha256.zcr";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -188,6 +189,21 @@ fn ld_inlist(arr, cnt, s, n) {
     return 0;
 }
 
+fn ld_receive(l, pp, pl, src, n) {
+    let receipt = get64(l + 168);
+    if (receipt != 0) {
+        let ri = get64(l + 176);
+        if (ri < SD_RECEIPT_FILES && pl < SD_PATH) {
+            let slot = receipt + ri * SD_RECEIPT_RECORD;
+            zcr_memset(slot, 0, SD_PATH);
+            zcr_memcpy(slot, pp, pl);
+            sha256(src, n, slot + SD_PATH);
+        }
+        put64(l + 176, ri + 1);
+    }
+    return 0;
+}
+
 // pp is the normalized path (a C string in the pool).
 fn ld_file(l, pp, pl, parent, line, column) {
     let dirn = sd_dir_len(pp, pl);
@@ -211,6 +227,8 @@ fn ld_file(l, pp, pl, parent, line, column) {
     if (n > SRC_MAX) {
         ld_fail_src(l, pp, 1, "File too large (limit ");
     }
+
+    ld_receive(l, pp, pl, src, n);
 
     // Block-comment state is per file: comments do not cross an include boundary (crossing means unclosed, an error).
     let st = alloc(16);
@@ -348,6 +366,8 @@ fn ld_init(l, ar) {
     put64(l + 120, p2);
     put64(l + 128, 0);
     put64(l + 160, 0);
+    put64(l + 168, 0);
+    put64(l + 176, 0);
     return 0;
 }
 
