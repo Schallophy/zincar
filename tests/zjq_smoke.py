@@ -49,6 +49,12 @@ def exercise(exe, cwd, temp, label, env=None):
             (1, b"", b"zjq: parse error at offset 7: unexpected end of input\n"),
             f"{label}: malformed JSON preserves offset and message")
     matches(output("-c", stdin=b"null"), b"null\n", f"{label}: JSON null is a successful parse")
+    absent_query = run("-q", stdin=b"{}")
+    matches((absent_query.returncode, absent_query.stdout, absent_query.stderr),
+            (2, b"", b"usage: zjq [-c] [-p] [-q PATH] [FILE]\n"),
+            f"{label}: -q requires a following argument")
+    matches(output("-c", "-q", "", stdin=b"{}"), b"{}\n",
+            f"{label}: an explicitly empty query is not a missing argument")
     missing = run("-c", "-q", ".missing", stdin=b"{}")
     matches((missing.returncode, missing.stdout, missing.stderr),
             (3, b"", b"zjq: path not found: .missing\n"), f"{label}: missing path exits 3")

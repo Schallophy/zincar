@@ -72,8 +72,9 @@ def exercise(exe, cwd, temp, label, env=None):
     assert run(text, root.name, work=temp) == (0, expected, b""), label
     assert run("inexistent", root) == (1, b"", b""), label
     assert run("", root / "alpha") == (0, b"a.txt\ncross.txt\ndata.txt\nno-match.txt\n", b""), label
-    usage = run(text)
-    assert usage == (2, b"", b"usage: zscan TEXT DIR\n"), (label, usage)
+    for args in ((), (text,), (text, ""), (text, root, "extra")):
+        usage = run(*args)
+        assert usage == (2, b"", b"usage: zscan TEXT DIR\n"), (label, args, usage)
     missing = root / "missing"
     error = run(text, missing)
     assert error == (2, b"", b"zscan: cannot open directory: " + str(missing).encode() + b"\n"), (
