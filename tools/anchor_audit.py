@@ -10,6 +10,31 @@ import tempfile
 
 ANCHOR = re.compile(r"\d{4}\.\d{2}\.\d{2}-[a-f0-9]{7,40}")
 PINS = "tools/bootstrap_anchors.json"
+SEED_PINS = "tools/bootstrap_seed.json"
+
+
+def verify_seed(root):
+    """Check the frozen Zincar sources built by Python before the first anchor."""
+    pins = json.loads((root / SEED_PINS).read_text(encoding="utf-8"))
+    if (not isinstance(pins, dict) or not pins or
+            not all(re.fullmatch(r"seed/[a-z0-9_]+\.zcr", name) and
+                    isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest)
+                    for name, digest in pins.items())):
+        raise ValueError("invalid bootstrap seed pin inventory")
+    seed = root / "seed"
+    if not seed.is_dir() or seed.resolve() != seed:
+        raise ValueError("expected regular bootstrap seed directory")
+    actual = {p.relative_to(root).as_posix() for p in seed.glob("*.zcr")}
+    if actual != set(pins):
+        missing = ", ".join(sorted(set(pins) - actual)) or "none"
+        extra = ", ".join(sorted(actual - set(pins))) or "none"
+        raise ValueError(f"bootstrap seed inventory mismatch: missing {missing}; extra {extra}")
+    for name, digest in sorted(pins.items()):
+        path = root / name
+        if not path.is_file() or path.resolve() != path:
+            raise ValueError(f"expected regular bootstrap seed file: {name}")
+        if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise ValueError(f"bootstrap seed pin mismatch: {name}; do not rewrite frozen sources")
 
 
 def describe_anchor(root, name):
@@ -85,6 +110,7 @@ def verify_existing(root, pins):
 
 
 def verify(root):
+    verify_seed(root)
     names, pins = inventory(root)
     if [pin.get("name") for pin in pins] != names:
         raise ValueError("bootstrap anchor inventory/lock order mismatch; append new pins explicitly")
@@ -93,6 +119,7 @@ def verify(root):
 
 
 def append_new(root):
+    verify_seed(root)
     names, pins = inventory(root)
     if not pins or [pin.get("name") for pin in pins] != names[:len(pins)]:
         raise ValueError("existing pins must remain the prefix of the lock chain")
@@ -114,7 +141,7 @@ def append_new(root):
 
 def report(root, stream):
     pins = verify(root)
-    print("Bootstrap anchor audit: chain and source pins verified", file=stream, flush=True)
+    print("Bootstrap source audit: frozen seed and anchor pins verified", file=stream, flush=True)
     for pin in pins:
         print(f"Bootstrap anchor inputs: {pin['name']} {pin['zcr_files']} files, "
               f"{pin['source_bytes']} bytes", file=stream, flush=True)

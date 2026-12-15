@@ -169,9 +169,20 @@ class Publication(unittest.TestCase):
                 coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
                 coff["verify"](root, cache / tag / TOOLS[0], cache / tag / TOOLS[1])
 
-            # Retry with a broken text seed. A cached driver must neither
+            # Reproducibility gate: a benign seed edit fails before any build.
+            seed = root / "seed/main.zcr"
+            original = seed.read_bytes()
+            seed.write_bytes(original + b"\n")
+            rejected = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"bootstrap seed pin mismatch: seed/main.zcr", rejected.stdout)
+            self.assertNotIn(b"Building seed from Python seed", rejected.stdout)
+            self.assertEqual(current.read_text().strip(), tag)
+            seed.write_bytes(original)
+
+            # Retry with a broken current compiler. A cached driver must neither
             # mask this error nor lose its last working toolchain.
-            (root / "seed/main.zcr").write_bytes(b"fn broken(\n")
+            (root / "compiler/main.zcr").write_bytes(b"fn broken(\n")
             failed = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
             self.assertNotEqual(failed.returncode, 0)
             self.assertIn(b"Building seed from Python seed", failed.stdout)

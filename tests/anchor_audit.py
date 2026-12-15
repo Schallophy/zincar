@@ -22,6 +22,24 @@ class AnchorInventory(unittest.TestCase):
         self.pins = self.root / AUDIT["PINS"]
         self.original = AUDIT["verify"](self.root)
 
+    def test_frozen_seed_has_exact_source_names_and_bytes(self):
+        source = self.root / "seed/main.zcr"
+        original = source.read_bytes()
+        source.write_bytes(original + b"\n")
+        with self.assertRaisesRegex(ValueError, "bootstrap seed pin mismatch: seed/main.zcr"):
+            AUDIT["verify"](self.root)
+        source.unlink()
+        with self.assertRaisesRegex(ValueError, "missing seed/main.zcr"):
+            AUDIT["verify"](self.root)
+        source.write_bytes(original)
+
+        extra = self.root / "seed/unlisted.zcr"
+        extra.write_bytes(b"// unlisted source\n")
+        with self.assertRaisesRegex(ValueError, "extra seed/unlisted.zcr"):
+            AUDIT["verify"](self.root)
+        extra.unlink()
+        self.assertEqual(AUDIT["verify"](self.root), self.original)
+
     def test_modified_source_and_reordered_lock(self):
         frozen = sorted((self.root / "bootstrap").glob("*/src/rt/*.zcr"))[0]
         original = frozen.read_bytes()
