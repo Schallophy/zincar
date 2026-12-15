@@ -24,6 +24,34 @@ const SD_SEGMENTS = 512;
 
 fn sd_eq(a, b, n) { return zcr_strncmp(a, b, n) == 0; }
 
+// 0 ordinary path, 1 Option, 2 Result, -1 reserved but unknown.
+fn sd_std_name(p, n) {
+    if (n < 4 || !sd_eq(p, "std:", 4)) { return 0; }
+    if (n == 10 && sd_eq(p, "std:option", 10)) { return 1; }
+    if (n == 10 && sd_eq(p, "std:result", 10)) { return 2; }
+    return 0 - 1;
+}
+
+fn sd_drive(p, n) {
+    if (n < 3) { return 0; }
+    let c = get8(p) | 32;
+    return c >= 97 && c <= 122 && get8(p + 1) == 58 && get8(p + 2) == 47;
+}
+
+fn sd_std_path(dst, cwd, root, tag) {
+    if (root == 0) { return 0 - 1; }
+    let n = zcr_strlen(root);
+    if (n == 0 || n + 11 >= SD_PATH || (get8(root) != 47 && !sd_drive(root, n))) { return 0 - 1; }
+    let raw = alloc(SD_PATH);
+    zcr_memcpy(raw, root, n);
+    var off = n;
+    if (get8(raw + off - 1) != 47) { put8(raw + off, 47); off = off + 1; }
+    var name = "option.zcr";
+    if (tag == 2) { name = "result.zcr"; }
+    zcr_memcpy(raw + off, name, 10);
+    return sd_path(dst, cwd, raw, 0 - 1, raw, off + 10);
+}
+
 fn sd_dir_len(p, n) {
     var i = n;
     while (i > 0 && get8(p + i - 1) != 47) { i = i - 1; }

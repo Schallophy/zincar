@@ -1,0 +1,84 @@
+include "../../lib/sliceio.zcr";
+import "std:option";
+import "std:result";
+
+var trace:i64 = 0;
+var reads:i64 = 0;
+var fd_after_close:i64 = -1;
+var closes:i64 = 0;
+
+fn mark(x:i64) i64 { trace = trace * 10 + x; return x; }
+fn close_fd(fd:i64) i64 {
+    closes = closes + 1;
+    var rc = 0;
+    unsafe { rc = sys_close(fd); }
+    if (rc == 0) { fd_after_close = fd; }
+    return rc;
+}
+
+fn read_one(fd:i64) result::Result<i8,bool> {
+    reads = reads + 1;
+    let scratch:[1]u8 = [];
+    if (io_read(fd, scratch[0..1]) != 1) { return result::Result<i8,bool>.Err(true); }
+    let v:i8 = 41;
+    return result::Result<i8,bool>.Ok(v);
+}
+
+fn read_path(path:str) result::Result<i64,bool> {
+    var fd:i64 = -1;
+    unsafe { fd = sys_open(path, 0); }
+    if (fd < 0) { return result::Result<i64,bool>.Err(false); }
+    defer close_fd(fd);
+    defer mark(1);
+    let value:i8 = read_one(fd)?;
+    defer mark(2);
+    return result::Result<i64,bool>.Ok(value + 1);
+}
+
+fn get_text(use:bool) option::Option<i64> {
+    var mode:bool = use;
+    if (!mode) { return option::Option<i64>.None(); }
+    let text:str = option::Option<str>.Some("yes")?;
+    let n:i8 = option::Option<i8>.Some(42)?;
+    var separate = n;
+    separate = 7;
+    if (n != 42 || separate != 7) { return option::Option<i64>.None(); }
+    if (text == 0) { return option::Option<i64>.None(); }
+    return option::Option<i64>.Some(n);
+}
+
+fn narrow_error() result::Result<i64,i8> {
+    let ignored = result::Result<i8,i8>.Err(-7)?;
+    return result::Result<i64,i8>.Ok(99);
+}
+
+fn main(hp,sp) i64 {
+    var path:str = "";
+    var empty:str = "";
+    var missing:str = "";
+    unsafe {
+        path = zcr_argv(sp, 1);
+        empty = zcr_argv(sp, 2);
+        missing = zcr_argv(sp, 3);
+    }
+    match (read_path(missing)) {
+        case Ok(_) { return 2; }
+        case Err(e) { if (e || closes != 0 || reads != 0) { return 3; } }
+    }
+    match (read_path(empty)) {
+        case Ok(_) { return 4; }
+        case Err(e) { if (!e || closes != 1 || reads != 1 || trace != 1) { return 5; } }
+    }
+    trace = 0;
+    match (read_path(path)) {
+        case Err(_) { return 6; }
+        case Ok(n) { if (n != 42 || closes != 2 || reads != 2 || trace != 21) { return 7; } }
+    }
+    let check:[1]u8 = [];
+    if (io_read(fd_after_close, check[0..1]) >= 0) { return 8; }
+    match (narrow_error()) {
+        case Ok(_) { return 9; }
+        case Err(e) { if (e != -7) { return 10; } }
+    }
+    match (get_text(true)) { case Some(n) { return n; } case None() { return 11; } }
+}

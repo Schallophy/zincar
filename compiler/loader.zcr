@@ -305,6 +305,31 @@ fn ld_read(l, pp, parent, line, column) {
     return block;
 }
 
+fn ld_import_path(l, pp, dirn, line, directive) {
+    let tp = get64(l + 96);
+    let tn = get64(l + 104);
+    let std = sd_std_name(tp, tn);
+    let root = get64(l + LD_STD_ROOT);
+    if (std == 0) {
+        // Only a configured Windows toolchain root changes how a drive
+        // spelling is handled; ordinary POSIX source semantics stay intact.
+        if (root != 0 && sd_drive(root, zcr_strlen(root)) && sd_drive(tp, tn)) {
+            ld_path(l, tp, 0 - 1, tp, tn);
+        } else {
+            ld_path(l, pp, dirn, tp, tn);
+        }
+        return 0;
+    }
+    if (std < 0 || directive != 2) { ld_fail(l, pp, line, "expected import of std:option or std:result"); }
+    let path = alloc(SD_PATH);
+    let len = sd_std_path(path, get64(l + 160), root, std);
+    if (len < 0) { ld_fail(l, pp, line, "standard import requires a configured absolute --stdlib-root"); }
+    put64(l + 96, ld_pstr(l, path, len));
+    put64(l + 104, len);
+    return std;
+}
+
+
 // pp is the normalized path (a C string in the pool).
 fn ld_file(l, pp, pl, parent, line, column) {
     let dirn = sd_dir_len(pp, pl);
@@ -329,8 +354,7 @@ fn ld_file(l, pp, pl, parent, line, column) {
         let directive = sd_match(l + 96, src + i, sl);
         if (directive != 0) {
             let tp = get64(l + 96);
-            let tn = get64(l + 104);
-            ld_path(l, pp, dirn, tp, tn);
+            let std = ld_import_path(l, pp, dirn, ln, directive);
             let cp = get64(l + 96);
             let cn = get64(l + 104);
             if (directive == 2) {
@@ -344,7 +368,7 @@ fn ld_file(l, pp, pl, parent, line, column) {
                 let edge = get64(l + 144) + count * 24;
                 put64(edge, pp);
                 put64(edge + 8, cp);
-                put64(edge + 16, get64(l + 32) + 1);
+                put64(edge + 16, (get64(l + 32) + 1) | (std << 32));
                 put64(l + 152, count + 1);
                 // Leave a token marker at the original position so the frontend
                 // can check that the directive occurred at top level.
@@ -440,6 +464,7 @@ fn ld_init(l, ar) {
     put64(l + 176, 0);
     put64(l + 184, 0);
     put64(l + 192, 0);                   // heap-backed expanded-text capacity
+    put64(l + LD_STD_ROOT, 0);
     return 0;
 }
 

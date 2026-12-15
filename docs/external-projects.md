@@ -72,8 +72,24 @@ generation, tool metadata, build arguments and invocation directory, the
 contents of every file the compiler actually read, and the final PE bytes.
 The image and its optional `.zincar-cache` sidecar are published separately:
 an interrupted build or overlapping writers can leave a cache miss, but
-an unrelated image cannot match the receipt. Old installed tools and
-standalone kits still build without this cache. Windows uses its existing
+an unrelated image cannot match the receipt. A matching launcher and
+standalone toolchain still build without this cache. Reinstall the paired compiler and assembler after upgrading the launcher. Windows uses its existing
 path spelling rules; it does not use the POSIX path anchor. Large inputs
 can bypass caching. The receipt is not an atomic multi-file snapshot; edit
 with the build stopped if you need one coherent source revision.
+
+
+
+### Standard logical imports
+
+`import "std:option";` and `import "std:result";` select the toolchain's
+standard library, not a search in the project or in the environment. The
+launchers take the root from the checkout or kit; direct `zincar1` callers must
+supply an absolute `--stdlib-root`. Each logical import authenticates the
+canonical declaration once, including when the same path was imported
+ordinarily. A relative lookalike alone is only an ordinary nominal enum.
+A build graph containing a logical import bypasses POSIX artifact caching
+until the cache scanner shares this lookup. Other graphs retain caching.
+The installed Windows cache keys the configured absolute standard root
+and verifies content for every file in the framed consumed-source receipt,
+including resolved standard imports. No implicit imports are introduced.

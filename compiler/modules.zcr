@@ -101,7 +101,7 @@ fn mod_headers(h, p, map, count) {
         if (mod_word(t, "import") && mod_op(mod_token(p, i + 1), ";")) {
             let edges = get64(map + 32);
             for (var j = 0; j < get64(map + 40); j = j + 1) {
-                if (get64(edges + j * 24 + 16) == tk_line(t)) {
+                if ((get64(edges + j * 24 + 16) & 0xFFFFFFFF) == tk_line(t)) {
                     if (depth != 0) { mod_error(p, t, "import must be at top level"); }
                     put64(t, 0);
                     put64(mod_token(p, i + 1), 0);
@@ -123,12 +123,14 @@ fn mod_headers(h, p, map, count) {
                     mod_by_path(head, path) != 0) {
                     mod_error(p, name, "duplicate or reserved module name");
                 }
-                let m = halloc(h, 40);
+                let m = halloc(h, 56);
                 put64(m, head);
                 put64(m + 8, path);
                 put64(m + 16, tk_ptr(name));
                 put64(m + 24, tk_len(name));
                 put64(m + 32, 0);
+                put64(m + 40, 0);
+                put64(m + 48, 0);
                 head = m;
                 put64(t, 0);
                 put64(name, 0);
@@ -140,12 +142,16 @@ fn mod_headers(h, p, map, count) {
     let edges = get64(map + 32);
     for (var i = 0; i < get64(map + 40); i = i + 1) {
         let e = edges + i * 24;
-        if (mod_by_path(head, get64(e + 8)) == 0) {
-            dg_pos(map, get64(e), get64(e + 16));
+        let m = mod_by_path(head, get64(e + 8));
+        let source = get64(e + 16);
+        if (m == 0) {
+            dg_pos(map, get64(e), source & 0xFFFFFFFF);
             zcr_eprint(": error: imported file requires a module declaration: ");
             zcr_eprintln(get64(e + 8));
             zcr_exit(1);
         }
+        let standard = source >> 32;
+        if (standard != 0) { put64(m + 40, standard); }
     }
     return head;
 }
@@ -182,11 +188,31 @@ fn mod_declarations(h, p, map, count, head) {
             if (tk_kind(name) != 3 || mod_path(map, name) != mod_path(map, t)) {
                 mod_error(p, t, "expected a module symbol name");
             }
+            let standard = get64(m + 40);
+            var carrier = 0;
+            if ((standard == 1 && mod_word(name, "Option")) ||
+                (standard == 2 && mod_word(name, "Result"))) {
+                if (!public || !tk_is_text(decl, "enum")) {
+                    mod_error(p, name, "standard carrier must be a public enum");
+                }
+                carrier = standard;
+                put64(m + 48, 1);
+            }
             mod_add(h, p, m, name, public);
+            put64(name + 48, get64(name + 48) | (carrier << 8));
             i = pos + 1;
         } else if (public) {
             mod_error(p, t, "pub must precede a function, constant, global, struct or enum");
         }
+    }
+    var m = head;
+    while (m != 0) {
+        if (get64(m + 40) != 0 && get64(m + 48) == 0) {
+            zcr_eprint(get64(m + 8));
+            zcr_eprintln(": error: standard module is missing its public carrier enum");
+            zcr_exit(1);
+        }
+        m = get64(m);
     }
     return 0;
 }

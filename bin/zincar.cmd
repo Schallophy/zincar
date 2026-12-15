@@ -71,6 +71,9 @@ shift /1
 goto options
 :build
 if not defined report if exist "%out%\" goto usage
+rem Use the toolchain repository/kit library, not the project directory.
+for %%I in ("%~dp0..\lib") do set "stdlib=%%~fI"
+set "stdlib=%stdlib:\=/%"
 rem A standalone kit keeps both tools beside this driver.
 set "generation="
 set "tools=%~dp0"
@@ -86,7 +89,7 @@ set "receipt="
 set "enablecache="
 set "stamp=%out%.zincar-cache"
 if not defined generation goto compile
-"%tools%zincar1.exe" --win-cache-check "%out%" "%stamp%" - "%tools%zincar-as.exe" "%generation%" "%CD%." "%src%" %flags% %stack% >nul 2>nul
+"%tools%zincar1.exe" --win-cache-check "%out%" "%stamp%" - "%tools%zincar-as.exe" "%generation%" "%CD%." "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
 if "%errorlevel%"=="0" goto hit
 if "%errorlevel%"=="3" set "enablecache=1"
 :compile
@@ -97,11 +100,11 @@ if exist "%tmp%.exe" exit /b 1
 if exist "%tmp%.receipt" exit /b 1
 if exist "%tmp%.stamp" exit /b 1
 if defined enablecache set receipt="--source-receipt=%tmp%.receipt"
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm %receipt% %flags% %stack% >"%tmp%.s"
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm "--stdlib-root=%stdlib%" %receipt% %flags% %stack% >"%tmp%.s"
 if not "%errorlevel%"=="0" goto failed
 "%tools%zincar-as.exe" "%tmp%.s" --target=windows-x86_64 >"%tmp%.exe"
 if not "%errorlevel%"=="0" goto failed
-if defined enablecache if exist "%tmp%.receipt" "%tools%zincar1.exe" --win-cache-seal "%tmp%.exe" "%tmp%.stamp" "%tmp%.receipt" "%tools%zincar-as.exe" "%generation%" "%CD%." "%src%" %flags% %stack% >nul 2>nul
+if defined enablecache if exist "%tmp%.receipt" "%tools%zincar1.exe" --win-cache-seal "%tmp%.exe" "%tmp%.stamp" "%tmp%.receipt" "%tools%zincar-as.exe" "%generation%" "%CD%." "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
 if not "%errorlevel%"=="0" if exist "%tmp%.stamp" del "%tmp%.stamp"
 move /y "%tmp%.exe" "%out%" >nul
 if not "%errorlevel%"=="0" goto failed
@@ -114,7 +117,7 @@ exit /b 0
 echo "%out%" is up to date
 exit /b 0
 :report
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 %report% %flags% %stack%
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 "--stdlib-root=%stdlib%" %report% %flags% %stack%
 exit /b %errorlevel%
 :failed
 if exist "%tmp%.receipt" del "%tmp%.receipt"

@@ -713,6 +713,8 @@ fn parse_initializer(p, ann) {
     return init;
 }
 
+const AST_TRY_BIND = 48;
+
 fn parse_binding(p) {
     let kw = tk(p, 0);
     var mutable = 0;
@@ -728,9 +730,14 @@ fn parse_binding(p) {
     }
     need_op(p, "=", "(binding must be initialized)");
     let v = parse_initializer(p, tcode);
+    var kind = 5;
+    if (eat_op(p, "?")) {
+        if (mutable) { enum_error(p, kw, "? requires an immutable let binding"); }
+        kind = AST_TRY_BIND;
+    }
     need_op(p, ";", "(end of bind statement)");
 
-    let n = nd_new(p, 5);
+    let n = nd_new(p, kind);
     put64(n + 8, tk_line(kw));
     nd_set_name(n, tk_ptr(nt), tk_len(nt));
     put64(n + 48, mutable);
@@ -798,7 +805,13 @@ fn parse_for(p) {
         adv(p);
         init = for_empty_block(p, line);
     } else {
+        let initializer = tk(p, 0);
         init = parse_stmt(p);            // a binding/assignment, with its own trailing semicolon
+        if (get64(init) == AST_TRY_BIND) {
+            perr_begin(p, tk_line(initializer), tk_col(initializer));
+            w("? is not allowed in a for initializer");
+            perr_end();
+        }
     }
 
     var cond = 0;
@@ -1033,8 +1046,24 @@ fn parse_assign(p, semi) {
     return n;
 }
 
+const AST_DEFER = 47;
+
+// Contextual spelling: an ordinary call, binding or assignment named defer
+// stays ordinary. Qualified call heads have been compacted by mod_resolve.
+fn parse_defer(p) {
+    let t = adv(p);
+    let call = parse_expr(p);
+    if (get64(call) != 18) { enum_error(p, t, "defer requires a direct static call"); }
+    need_op(p, ";", "(end of defer)");
+    let n = nd_new(p, AST_DEFER);
+    put64(n + 8, tk_line(t));
+    nd_child(n, call);
+    return n;
+}
+
 fn parse_stmt(p) {
     let t = tk(p, 0);
+    if (tk_kind(t) == 3 && tk_is_text(t, "defer") && tk_kind(tk(p, 1)) == 3) { return parse_defer(p); }
 
     if (at_kw(p, "unsafe")) {
         let ut = adv(p);
@@ -1716,6 +1745,30 @@ fn enum_fields(p, v, b1, b2) {
     return fields;
 }
 
+// Carrier bits live on the declaration record, not on its spelling.
+fn enum_std_carrier(p, tc) {
+    return (get64(get64(p + 64) + enum_decl_id(tc) * 32 + 16) >> 11) & 3;
+}
+
+fn std_variant(v, name, n, payload) {
+    if (v == 0 || get64(v + 24) != n || zcr_strncmp(get64(v + 16), name, n) != 0) { return 0; }
+    let f = get64(v + 32);
+    if (payload == 0) { return f == 0; }
+    return f != 0 && get64(f + 40) == 0 && get64(f + 48) == payload;
+}
+
+fn std_enum_valid(n, standard, binders, variants) {
+    if (binders != standard || variants != 2) { return 0; }
+    let a = get64(n + 32);
+    let b = get64(a + 40);
+    if (standard == 1) {
+        return (std_variant(a, "None", 4, 0) && std_variant(b, "Some", 4, 12)) ||
+            (std_variant(b, "None", 4, 0) && std_variant(a, "Some", 4, 12));
+    }
+    return (std_variant(a, "Ok", 2, 12) && std_variant(b, "Err", 3, 13)) ||
+        (std_variant(b, "Ok", 2, 12) && std_variant(a, "Err", 3, 13));
+}
+
 fn parse_enum(p) {
     adv(p);
     let t = need_ident(p, "(enum name)");
@@ -1723,7 +1776,8 @@ fn parse_enum(p) {
     let id = struct_add(p, tk_ptr(t), tk_len(t));
     put64(get64(p + 64) + id * 32 + 24, 11);
     let n = named_node(p, 36, t);
-    put64(n + 56, id);
+    let standard = get64(t + 48) >> 8;
+    put64(n + 56, id | (standard << 32));
     var b1 = 0;
     var b2 = 0;
     var count = 0;
@@ -1737,7 +1791,7 @@ fn parse_enum(p) {
             count = 2;
         }
         need_op(p, ">", "(at most two enum type parameters)");
-        put64(get64(p + 64) + id * 32 + 16, id | (count << 8) | ((get64(t + 48) == 1) << 10));
+        put64(get64(p + 64) + id * 32 + 16, id | (count << 8) | (((get64(t + 48) & 3) == 1) << 10) | (standard << 11));
     }
     var used = 0;
     need_op(p, "{", "(enum)");
@@ -1759,6 +1813,9 @@ fn parse_enum(p) {
         if (!eat_op(p, ",")) { break; }
     }
     if (tag == 0) { enum_error(p, t, "empty enum"); }
+    if (standard != 0 && !std_enum_valid(n, standard, count, tag)) {
+        enum_error(p, t, "invalid standard carrier declaration");
+    }
     if (count && used != ((1 << count) - 1)) { enum_error(p, t, "unused enum type parameter"); }
     need_op(p, "}", "(enum)");
     put64(n + 48, size);
@@ -2054,6 +2111,12 @@ fn ast_dump(p, n, nl) {
         dump_type(p, get64(n + 48));
     } else if (k == 40) {
         ob(p, "match");
+    } else if (k == AST_TRY_BIND) {
+        ob(p, "let? ");
+        onb(p, get64(n + 16), get64(n + 24));
+        if (get64(n + 56)) { ob(p, ": "); dump_type(p, get64(n + 56)); }
+    } else if (k == AST_DEFER) {
+        ob(p, "defer");
     } else if (k >= 36) {
         if (k == 36) { ob(p, "enum "); }
         if (k == 37) { ob(p, "variant "); }

@@ -186,6 +186,10 @@ fn mk_scan(st, src, cwd) i64 {
             let e = sd_line_end(bytes, j, n);
             let part = sd_strip(bytes + j, e - j, blk, 1);
             if (sd_match(directive, bytes + j, part) != 0) {
+                // The loader resolves logical std paths using its configured
+                // root. Until this walker takes that same dependency route,
+                // do not publish or reuse a cached executable for this graph.
+                if (sd_std_name(get64(directive), get64(directive + 8)) != 0) { return 1; }
                 let len = sd_path(file, cwd, p, dir, get64(directive), get64(directive + 8));
                 if (len < 0 || mk_push(st, file) != 0) { return 1; }
             }
@@ -257,14 +261,16 @@ fn mk_temp(dst, out, pid, suffix) i64 {
 
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
-    if (argc < 6 || argc > 10) { return mk_usage(); }
+    if (argc < 6 || argc > 11) { return mk_usage(); }
     var flags = 0;
     var stack = "";
+    var stdlib = 0;
     for (var i = 6; i < argc; i = i + 1) {
         let arg = zcr_argv(sp, i);
         if (zcr_strcmp(arg, "--opt") == 0) { flags = flags | 1; }
         else if (zcr_strcmp(arg, "--safe") == 0) { flags = flags | 2; }
         else if (zcr_strcmp(arg, "--stack-guard") == 0) { flags = flags | 4; }
+        else if (stdlib == 0 && zcr_strncmp(arg, "--stdlib-root=", 14) == 0) { stdlib = arg; }
         else if (zcr_strncmp(arg, "--stack=", 8) == 0 && get8(stack) == 0 &&
                  zcr_strlen(arg) <= 16) { stack = arg; }
         else { return mk_usage(); }
@@ -330,12 +336,16 @@ fn main(hp, sp) i64 {
     mk_temp(receipt, out, pid, ".receipt");
     let receipt_arg = alloc(MK_PATH + 18);
     mk_cat(receipt_arg, "--source-receipt=", receipt);
-    let cargv = alloc(11 * 8);
+    let cargv = alloc(12 * 8);
     put64(cargv + 0, cc);
     put64(cargv + 8, src);
     put64(cargv + 16, tf);
     put64(cargv + 24, cwd_arg);
     var narg = 4;
+    if (stdlib != 0) {
+        put64(cargv + narg * 8, stdlib);
+        narg = narg + 1;
+    }
     if (kn > 0) {
         mk_cleanup(receipt);
         put64(cargv + narg * 8, receipt_arg);

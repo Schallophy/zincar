@@ -1,0 +1,144 @@
+// Static cleanup lowering. The linked registration chain is compiler
+// state only. The generated function needs just captured slots and calls.
+const DEFER_HEAD = 304;
+const DEFER_EXIT = 312;
+const DEFER_RESULT = 320;
+const DEFER_STATE_BYTES = 328;
+
+fn defer_reset(g) {
+    put64(g + DEFER_HEAD, 0);
+    put64(g + DEFER_EXIT, 0);
+    put64(g + DEFER_RESULT, 0);
+    return 0;
+}
+
+fn defer_target(g, e, line) {
+    let p = n_name(e);
+    let n = n_namelen(e);
+    let sig = sig_slot(g, p, n);
+    if (!sig || is_builtin(p, n) || n_kind(get64(sig + 48)) != 2 || get64(sig + 40)) {
+        g_fail(g, line, "defer requires a concrete ordinary safe function");
+    }
+    if (!generic_scalar(fn_ret(get64(sig + 48))) || fn_ret(get64(sig + 48)) == STR_TYPE) {
+        g_fail(g, line, "defer target must return an explicit integer or bool");
+    }
+    if (n_kids(e) != get64(sig + 16)) { g_fail(g, line, "defer argument count mismatch"); }
+    return sig;
+}
+
+fn defer_capture(g, e, f, argv) {
+    var a = n_child(e);
+    var p = n_child(f);
+    var i = 0;
+    while (a) {
+        let pt = n_extra(p);
+        let at = expr_type(g, a);
+        if (!generic_scalar(pt) || pt == STR_TYPE || !generic_scalar(at) || at == STR_TYPE) {
+            g_fail(g, n_line(a), "defer accepts only explicit integer or bool captures");
+        }
+        tc_check_arg(g, e, p, a, i);
+        // Capture before evaluating the next argument; a later expression
+        // must not change what this argument observes.
+        let v = narrow_int(g, pt, gen_expr(g, a));
+        let t = new_tmp(g);
+        emit_copy(g, t, v);
+        own_set(g, t);
+        put64(argv + i * 8, vnew(g, 1, t));
+        i = i + 1;
+        p = n_sib(p);
+        a = n_sib(a);
+    }
+    return 0;
+}
+
+// [prior, label, symbol, argc, argv, source-line]. Labels are allocated
+// lazily so registrations on paths without returns emit no tail.
+fn gen_defer(g, s) {
+    if (get64(g + 56) || get64(g + 80) || get64(g + 232) || get64(g + 136) || get64(g + 288)) {
+        g_fail(g, n_line(s), "defer must be a direct statement of an ordinary safe function body");
+    }
+    let e = n_child(s);
+    let sig = defer_target(g, e, n_line(s));
+    let argc = get64(sig + 16);
+    let node = halloc(GH(g), 48 + argc * 8);
+    let argv = node + 48;
+    defer_capture(g, e, get64(sig + 48), argv);
+    put64(node, get64(g + DEFER_HEAD));
+    put64(node + 8, 0);
+    put64(node + 16, get64(sig + 32));
+    put64(node + 24, argc);
+    put64(node + 32, argv);
+    put64(node + 40, n_line(s));
+    put64(g + DEFER_HEAD, node);
+    return 0;
+}
+
+fn defer_enum_address(g, tc) {
+    var v = n_child(struct_by_id(g, enum_decl_id(tc)));
+    while (v) {
+        var f = n_child(v);
+        while (f) {
+            if (tc_addr_like(enum_payload_type(tc, f))) { return 1; }
+            f = n_sib(f);
+        }
+        v = n_sib(v);
+    }
+    return 0;
+}
+
+fn defer_check_return(g, e, rt, line) {
+    if (!get64(g + DEFER_HEAD)) { return 0; }
+    if (tc_addr_like(rt) || is_enum(rt) && defer_enum_address(g, rt)) {
+        g_fail(g, line, "defer cannot return a borrowed or address-bearing value");
+    }
+    if (e && !is_enum(rt)) {
+        let ty = expr_type(g, e);
+        if (!generic_scalar(ty) || ty == STR_TYPE || expr_frame(g, e)) {
+            g_fail(g, line, "defer cannot return a borrowed or address-bearing value");
+        }
+    }
+    return 0;
+}
+
+fn defer_label(g, node) {
+    let slot = node + 8;
+    if (!get64(slot)) { put64(slot, new_lab(g)); }
+    return get64(slot);
+}
+
+fn route_return(g, v) {
+    let head = get64(g + DEFER_HEAD);
+    if (!head) { return emit_ret(g, v); }
+    if (!get64(g + DEFER_EXIT)) {
+        put64(g + DEFER_EXIT, new_lab(g));
+        let ret = new_tmp(g);
+        own_set(g, ret);
+        put64(g + DEFER_RESULT, ret);
+    }
+    var value = v;
+    if (!value) { value = vnew(g, 0, 0); }
+    emit_copy(g, get64(g + DEFER_RESULT), value);
+    emit_jump(g, defer_label(g, head));
+    return 0;
+}
+
+fn emit_defer_tails(g) {
+    let done = get64(g + DEFER_EXIT);
+    if (!done) { return 0; }
+    var node = get64(g + DEFER_HEAD);
+    while (node) {
+        let prev = get64(node);
+        if (get64(node + 8)) {
+            put64(g + 176, get64(node + 40));
+            emit_label(g, get64(node + 8));
+            emit_call(g, 0 - 1, get64(node + 16), get64(node + 32), get64(node + 24));
+            var next = done;
+            if (prev) { next = defer_label(g, prev); }
+            emit_jump(g, next);
+        }
+        node = prev;
+    }
+    emit_label(g, done);
+    emit_ret(g, vnew(g, 1, get64(g + DEFER_RESULT)));
+    return 0;
+}

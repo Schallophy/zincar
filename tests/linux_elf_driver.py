@@ -204,6 +204,46 @@ raise SystemExit(code)
         print("external modules: absolute/relative aliases + $RT + content refresh")
 
 
+def check_standard(compiler):
+    root = pathlib.Path(__file__).resolve().parents[1]
+    cli = str(root / "bin/zincar")
+    if (platform.system(), platform.machine()) not in (("Linux", "x86_64"), ("Darwin", "arm64")):
+        return
+    with tempfile.TemporaryDirectory(prefix="zincar logical std ! ") as raw:
+        app = pathlib.Path(raw).resolve()
+        entry = app / "main.zcr"
+        entry.write_text(
+            'import "std:option";\n'
+            f'import "{root}/lib/option.zcr";\n'
+            'import "std:result";\n'
+            'fn main() i64 { return option::get_or(option::some(42), 0); }\n',
+            encoding="ascii")
+        for _ in range(2):
+            run([cli, "build", "main.zcr", "-o", "app", "--safe"], app)
+            run(["./app"], app, expected=42)
+            assert not (app / "app.mkexe").exists()
+        missing = run([compiler, "main.zcr"], app, expected=1)
+        assert b"configured absolute --stdlib-root" in missing.stderr
+        entry.write_text(
+            'import "std:option";\n'
+            'fn main() i64 { let a: option::Option<i64> = option::Option<i64>.Some(42); '
+            'match (a) { case Some(v) { return v; } case None() { return 0; } } }\n', encoding="ascii")
+        kit = app / "relocated toolchain !"
+        kit.mkdir()
+        option = kit / "option.zcr"
+        option.write_text("module option;\npub enum Option<T> { Some(T), None }\n", encoding="ascii")
+        run([compiler, "main.zcr", "--stdlib-root=" + str(kit), "--emit=ir"], app)
+        option.write_text("module option;\npub enum Option<T> { Other(T), None }\n", encoding="ascii")
+        malformed = run([compiler, "main.zcr", "--stdlib-root=" + str(kit), "--emit=ir"], app, expected=1)
+        assert b"invalid standard carrier declaration" in malformed.stderr
+        (app / "lookalike.zcr").write_bytes(option.read_bytes())
+        entry.write_text('import "lookalike.zcr";\nfn main() i64 { return 42; }\n', encoding="ascii")
+        run([compiler, "main.zcr", "--emit=ir"], app)
+        entry.write_text('include "std:option";\nfn main() i64 { return 42; }\n', encoding="ascii")
+        assert b"expected import of std:option or std:result" in run([compiler, "main.zcr"], app, expected=1).stderr
+        print("logical standard modules: reserved identity, alias, relocated root and cache bypass")
+
+
 def warm_benchmark(old, driver, compiler, assembler):
     """Run manually; CI asserts hits, not machine-sensitive timing thresholds."""
     if platform.system() != "Linux" or platform.machine() != "x86_64":
@@ -248,5 +288,6 @@ if __name__ == "__main__":
     if not a.external_only:
         check(a.driver, a.compiler, a.assembler)
     check_external(a.driver, a.compiler, a.assembler)
+    check_standard(a.compiler)
     if a.compare_driver:
         warm_benchmark(a.compare_driver, a.driver, a.compiler, a.assembler)

@@ -33,6 +33,8 @@ include "parser.zcr";
 include "modules.zcr";
 include "ir.zcr";
 include "generics.zcr";
+include "defer.zcr";
+include "propagate.zcr";
 
 // ---------------------------------------------------------------------------
 // State block g
@@ -467,11 +469,17 @@ fn field_width(g, tc, line) {
 fn struct_by_id(g, sid) {
     var s = n_child(get64(g + 208));                 // program node
     while (s != 0) {
-        if ((n_kind(s) == 22 || n_kind(s) == 36) && n_blob(s) == sid) { return s; }
+        if ((n_kind(s) == 22 || n_kind(s) == 36) && (n_blob(s) & 0xFFFFFFFF) == sid) { return s; }
         s = n_sib(s);
     }
     g_fail(g, 0, "Internal error: struct id out of bounds");
     return 0;
+}
+
+// Used by typed error propagation; ordinary homonymous enums return zero.
+fn enum_carrier(g, tc) {
+    if (!is_enum(tc)) { return 0; }
+    return n_blob(struct_by_id(g, enum_decl_id(tc))) >> 32;
 }
 
 // sizeof(T): the byte count at compile time. The struct size has already been written back to +48 by layout_structs.
@@ -3559,6 +3567,8 @@ fn gen_stmt(g, s) {
     put64(g + 176, n_line(s));
     let k = n_kind(s);
 
+    if (k == AST_DEFER) { return gen_defer(g, s); }
+    if (k == AST_TRY_BIND) { return gen_try_binding(g, s); }
     if (k == 4) {                        // block: a new scope
         scope_enter(g);
         let saved = get64(g + 232);
@@ -3683,60 +3693,7 @@ fn gen_stmt(g, s) {
     if (k == 29) {
         return gen_switch(g, s);
     }
-    if (k == 9) {                        // return
-        let c = n_child(s);
-        let rt = get64(g + 216);
-        if (c == 0 && get64(g + 288)) {
-            g_fail(g, n_line(s), "a generic function must return a value");
-        }
-        if (get64(g + 136)) {
-            if (rt == C_VOID && c) { g_fail(g, n_line(s), "void C export cannot return a value"); }
-            if (rt != C_VOID && (!c || !c_int(expr_type(g, c)))) {
-                g_fail(g, n_line(s), "C export must return a fixed-width integer expression");
-            }
-        }
-        if (c != 0 && get64(g + 224) != 0 && get64(g + 232) == 0 &&
-            expr_frame(g, c) != 0) {
-            g_fail(g, n_line(s),
-                "returning a value that points into this function's own alloc; return caller-owned storage or copy the data out");
-        }
-        if (is_enum(rt)) {
-            if (!c) { g_fail(g, n_line(s), "missing enum return value"); }
-            let src = gen_enum(g, c, rt);
-            let dst = vnew(g, 2, 0);
-            let size = type_size(g, rt, n_line(s));
-            for (var off = 0; off < size; off = off + 8) {
-                emit_store(g, dst, off, enum_word(g, src, off), 8);
-            }
-            emit_ret(g, vnew(g, 0, 0));
-            return 0;
-        }
-        if (tc_is_slice(rt)) {
-            // A slice return: write (ptr, len) into the caller's sret slot p0, then ret 0.
-            var pr = vpair(g, 0, 0, 0, 0);   // return; → a null slice
-            if (c != 0) {
-                pr = gen_slice_as(g, c, n_line(s), rt);
-            }
-            let sp = vnew(g, 2, 0);
-            emit_store(g, sp, 0, vp_a(pr), 8);
-            emit_store(g, sp, 8, vp_b(pr), 8);
-            emit_ret(g, vnew(g, 0, 0));
-            return 0;
-        }
-        if (c == 0) {
-            emit_ret(g, 0);
-            return 0;
-        }
-        if (rt != 0 && is_null_lit(c) == 0) {
-            tc_check_lit(g, n_line(s), rt, c);
-            let it = expr_type(g, c);
-            if (tc_mismatch(rt, it) != 0 && get64(g + 232) == 0) {
-                tc_fail_ret(g, n_line(s), rt, it);
-            }
-        }
-        emit_ret(g, narrow_int(g, rt, gen_expr(g, c)));
-        return 0;
-    }
+    if (k == 9) { return gen_return(g, s); }
     if (k == 10) {                       // break
         if (get64(g + 80) == 0) {
             g_fail(g, n_line(s), "break is not in any loop");
@@ -3781,6 +3738,62 @@ fn gen_stmt(g, s) {
 // Functions and the program
 // ---------------------------------------------------------------------------
 
+fn gen_return(g, s) {
+    let c = n_child(s);
+    let rt = get64(g + 216);
+    defer_check_return(g, c, rt, n_line(s));
+    if (c == 0 && get64(g + 288)) {
+        g_fail(g, n_line(s), "a generic function must return a value");
+    }
+    if (get64(g + 136)) {
+        if (rt == C_VOID && c) { g_fail(g, n_line(s), "void C export cannot return a value"); }
+        if (rt != C_VOID && (!c || !c_int(expr_type(g, c)))) {
+            g_fail(g, n_line(s), "C export must return a fixed-width integer expression");
+        }
+    }
+    if (c != 0 && get64(g + 224) != 0 && get64(g + 232) == 0 &&
+        expr_frame(g, c) != 0) {
+        g_fail(g, n_line(s),
+            "returning a value that points into this function's own alloc; return caller-owned storage or copy the data out");
+    }
+    if (is_enum(rt)) {
+        if (!c) { g_fail(g, n_line(s), "missing enum return value"); }
+        let src = gen_enum(g, c, rt);
+        let dst = vnew(g, 2, 0);
+        let size = type_size(g, rt, n_line(s));
+        for (var off = 0; off < size; off = off + 8) {
+            emit_store(g, dst, off, enum_word(g, src, off), 8);
+        }
+        route_return(g, vnew(g, 0, 0));
+        return 0;
+    }
+    if (tc_is_slice(rt)) {
+        // A slice return: write (ptr, len) into the caller's sret slot p0, then ret 0.
+        var pr = vpair(g, 0, 0, 0, 0);   // return; → a null slice
+        if (c != 0) {
+            pr = gen_slice_as(g, c, n_line(s), rt);
+        }
+        let sp = vnew(g, 2, 0);
+        emit_store(g, sp, 0, vp_a(pr), 8);
+        emit_store(g, sp, 8, vp_b(pr), 8);
+        route_return(g, vnew(g, 0, 0));
+        return 0;
+    }
+    if (c == 0) {
+        route_return(g, 0);
+        return 0;
+    }
+    if (rt != 0 && is_null_lit(c) == 0) {
+        tc_check_lit(g, n_line(s), rt, c);
+        let it = expr_type(g, c);
+        if (tc_mismatch(rt, it) != 0 && get64(g + 232) == 0) {
+            tc_fail_ret(g, n_line(s), rt, it);
+        }
+    }
+    route_return(g, narrow_int(g, rt, gen_expr(g, c)));
+    return 0;
+}
+
 fn gen_concrete_fn(g, sig) {
     let fnode = get64(sig + 48);
     let f = fn_new(GH(g), get64(sig + 32));
@@ -3788,6 +3801,8 @@ fn gen_concrete_fn(g, sig) {
     put64(f + 16, fn_nslots(fnode));     // the IR parameter count: a slice parameter takes two slots
     put64(g + 8, f);
     put64(g + 136, n_kind(fnode) == AST_C_EXPORT);
+    defer_reset(g);
+    prop_reset(g, fnode);
     put64(g + 16, 0);                    // ntmp
     put64(g + 24, 1);                    // nlab: L0 is reserved for the entry
     put64(g + 48, 0);                    // nvar
@@ -3843,8 +3858,9 @@ fn gen_concrete_fn(g, sig) {
             emit_store(g, sp, 0, vnew(g, 0, 0), 8);
             emit_store(g, sp, 8, vnew(g, 0, 0), 8);
         }
-        emit_ret(g, 0);
+        route_return(g, 0);
     }
+    emit_defer_tails(g);
     // The entry anchor: it only means something when another label really exists.
     if (get64(g + 24) > 1) {
         prepend_label(g, str_new(GH(g), "L0", 2));
@@ -4032,7 +4048,7 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     let prog = parse_program(p, c_abi(h) != 0);
 
     // The lowering state (the layout is at the top of this file)
-    let g = alloc(304);              // +216 return type; +224 safe mode; +232 unsafe context
+    let g = alloc(PROP_STATE_BYTES);              // +216 return type; +224 safe mode; +232 unsafe context
     put64(g + 0, h);
     put64(g + 8, 0);
     put64(g + 16, 0);

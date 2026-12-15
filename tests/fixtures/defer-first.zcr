@@ -1,0 +1,59 @@
+include "../../lib/sliceio.zcr";
+
+var trace:i64 = 0;
+var close_count:i64 = 0;
+var closed_fd:i64 = -1;
+
+fn mark(x:i64) i64 {
+    trace = trace * 10 + x;
+    return x;
+}
+fn close_fd(fd:i64) i64 {
+    close_count = close_count + 1;
+    var rc = 0;
+    unsafe { rc = sys_close(fd); }
+    if (rc == 0) { closed_fd = fd; }
+    return rc;
+}
+
+fn sequence(branch:i64) i64 {
+    if (branch == 1) { return 17; }
+    var digit:i64 = 1;
+    defer mark(mark(digit));
+    digit = 7;
+    if (branch == 2) { return trace; }
+    defer mark(mark(2));
+    while (1) { return trace; }
+}
+
+fn file_path(path:str) i64 {
+    var fd:i64 = -1;
+    unsafe { fd = sys_open(path, 0); }
+    if (fd < 0) { return -1; }
+    defer close_fd(fd);
+    let buf:[1]u8 = [];
+    let first = io_read(fd, buf[0..1]);
+    if (first != 1) { return -2; }
+    return buf[0] + 1;
+}
+
+fn main(hp,sp) i64 {
+    if (sequence(1) != 17 || trace != 0) { return 3; }
+    if (sequence(2) != 1 || trace != 11) { return 4; }
+    trace = 0;
+    if (sequence(0) != 12 || trace != 1221) { return 5; }
+    var path:str = "";
+    var empty:str = "";
+    var missing:str = "";
+    unsafe {
+        path = zcr_argv(sp, 1);
+        empty = zcr_argv(sp, 2);
+        missing = zcr_argv(sp, 3);
+    }
+    if (file_path(missing) != -1 || close_count != 0) { return 6; }
+    if (file_path(empty) != -2 || close_count != 1) { return 7; }
+    if (file_path(path) != 42 || close_count != 2) { return 8; }
+    let check:[1]u8 = [];
+    if (io_read(closed_fd, check[0..1]) >= 0) { return 9; }
+    return 42;
+}

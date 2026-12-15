@@ -63,6 +63,20 @@ jobs:
           "$exe" || code=$?
           test "$code" -eq 42
 
+      - name: Run checked propagation with real file cleanup
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/zincar-propagation.XXXXXX")
+          exe="$scratch/propagation"
+          ./bin/zincar build tests/fixtures/propagation-first.zcr --target=macos-aarch64 --safe --opt -o "$exe"
+          printf x >"$scratch/input"
+          : >"$scratch/empty"
+          code=0
+          "$exe" "$scratch/input" "$scratch/empty" "$scratch/missing" || code=$?
+          if [ "$code" -ne 42 ]; then
+            echo "Checked propagation: expected exit 42, got $code" >&2
+            exit 1
+          fi
+
       - name: Native external-project module and cache smoke
         # Reuse the driver built by the preceding native test.
         run: >-

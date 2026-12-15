@@ -1000,8 +1000,10 @@
 (bin *
 (var-ref INC_MAX)
 (int 8)))
-(const LD_STATE
+(const LD_STD_ROOT
 (int 200))
+(const LD_STATE
+(int 208))
 (const IMPORT_BYTES
 (bin *
 (var-ref INC_MAX)
@@ -1409,6 +1411,182 @@
 (var-ref b)
 (var-ref n))
 (int 0)))))
+(fn sd_std_name [p, n]
+(block
+(if
+(bin ||
+(bin <
+(var-ref n)
+(int 4))
+(un !
+(call sd_eq
+(var-ref p)
+(str 4 7374643a)
+(int 4))))
+(block
+(return
+(int 0))))
+(if
+(bin &&
+(bin ==
+(var-ref n)
+(int 10))
+(call sd_eq
+(var-ref p)
+(str 10 7374643a6f7074696f6e)
+(int 10)))
+(block
+(return
+(int 1))))
+(if
+(bin &&
+(bin ==
+(var-ref n)
+(int 10))
+(call sd_eq
+(var-ref p)
+(str 10 7374643a726573756c74)
+(int 10)))
+(block
+(return
+(int 2))))
+(return
+(bin -
+(int 0)
+(int 1)))))
+(fn sd_drive [p, n]
+(block
+(if
+(bin <
+(var-ref n)
+(int 3))
+(block
+(return
+(int 0))))
+(let c
+(bin |
+(call get8
+(var-ref p))
+(int 32)))
+(return
+(bin &&
+(bin &&
+(bin &&
+(bin >=
+(var-ref c)
+(int 97))
+(bin <=
+(var-ref c)
+(int 122)))
+(bin ==
+(call get8
+(bin +
+(var-ref p)
+(int 1)))
+(int 58)))
+(bin ==
+(call get8
+(bin +
+(var-ref p)
+(int 2)))
+(int 47))))))
+(fn sd_std_path [dst, cwd, root, tag]
+(block
+(if
+(bin ==
+(var-ref root)
+(int 0))
+(block
+(return
+(bin -
+(int 0)
+(int 1)))))
+(let n
+(call zcr_strlen
+(var-ref root)))
+(if
+(bin ||
+(bin ||
+(bin ==
+(var-ref n)
+(int 0))
+(bin >=
+(bin +
+(var-ref n)
+(int 11))
+(var-ref SD_PATH)))
+(bin &&
+(bin !=
+(call get8
+(var-ref root))
+(int 47))
+(un !
+(call sd_drive
+(var-ref root)
+(var-ref n)))))
+(block
+(return
+(bin -
+(int 0)
+(int 1)))))
+(let raw
+(call alloc
+(var-ref SD_PATH)))
+(expr
+(call zcr_memcpy
+(var-ref raw)
+(var-ref root)
+(var-ref n)))
+(var off
+(var-ref n))
+(if
+(bin !=
+(call get8
+(bin -
+(bin +
+(var-ref raw)
+(var-ref off))
+(int 1)))
+(int 47))
+(block
+(expr
+(call put8
+(bin +
+(var-ref raw)
+(var-ref off))
+(int 47)))
+(assign off
+(bin +
+(var-ref off)
+(int 1)))))
+(var name
+(str 10 6f7074696f6e2e7a6372))
+(if
+(bin ==
+(var-ref tag)
+(int 2))
+(block
+(assign name
+(str 10 726573756c742e7a6372))))
+(expr
+(call zcr_memcpy
+(bin +
+(var-ref raw)
+(var-ref off))
+(var-ref name)
+(int 10)))
+(return
+(call sd_path
+(var-ref dst)
+(var-ref cwd)
+(var-ref raw)
+(bin -
+(int 0)
+(int 1))
+(var-ref raw)
+(bin +
+(var-ref off)
+(int 10))))))
 (fn sd_dir_len [p, n]
 (block
 (var i
@@ -4407,6 +4585,120 @@
 (var-ref n)))
 (return
 (var-ref block))))
+(fn ld_import_path [l, pp, dirn, line, directive]
+(block
+(let tp
+(call get64
+(bin +
+(var-ref l)
+(int 96))))
+(let tn
+(call get64
+(bin +
+(var-ref l)
+(int 104))))
+(let std
+(call sd_std_name
+(var-ref tp)
+(var-ref tn)))
+(let root
+(call get64
+(bin +
+(var-ref l)
+(var-ref LD_STD_ROOT))))
+(if
+(bin ==
+(var-ref std)
+(int 0))
+(block
+(if
+(bin &&
+(bin &&
+(bin !=
+(var-ref root)
+(int 0))
+(call sd_drive
+(var-ref root)
+(call zcr_strlen
+(var-ref root))))
+(call sd_drive
+(var-ref tp)
+(var-ref tn)))
+(block
+(expr
+(call ld_path
+(var-ref l)
+(var-ref tp)
+(bin -
+(int 0)
+(int 1))
+(var-ref tp)
+(var-ref tn))))
+(block
+(expr
+(call ld_path
+(var-ref l)
+(var-ref pp)
+(var-ref dirn)
+(var-ref tp)
+(var-ref tn)))))
+(return
+(int 0))))
+(if
+(bin ||
+(bin <
+(var-ref std)
+(int 0))
+(bin !=
+(var-ref directive)
+(int 2)))
+(block
+(expr
+(call ld_fail
+(var-ref l)
+(var-ref pp)
+(var-ref line)
+(str 43 657870656374656420696d706f7274206f66207374643a6f7074696f6e206f72207374643a726573756c74)))))
+(let path
+(call alloc
+(var-ref SD_PATH)))
+(let len
+(call sd_std_path
+(var-ref path)
+(call get64
+(bin +
+(var-ref l)
+(int 160)))
+(var-ref root)
+(var-ref std)))
+(if
+(bin <
+(var-ref len)
+(int 0))
+(block
+(expr
+(call ld_fail
+(var-ref l)
+(var-ref pp)
+(var-ref line)
+(str 60 7374616e6461726420696d706f7274207265717569726573206120636f6e66696775726564206162736f6c757465202d2d7374646c69622d726f6f74)))))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(int 96))
+(call ld_pstr
+(var-ref l)
+(var-ref path)
+(var-ref len))))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(int 104))
+(var-ref len)))
+(return
+(var-ref std))))
 (fn ld_file [l, pp, pl, parent, line, column]
 (block
 (let dirn
@@ -4500,18 +4792,13 @@
 (bin +
 (var-ref l)
 (int 96))))
-(let tn
-(call get64
-(bin +
-(var-ref l)
-(int 104))))
-(expr
-(call ld_path
+(let std
+(call ld_import_path
 (var-ref l)
 (var-ref pp)
 (var-ref dirn)
-(var-ref tp)
-(var-ref tn)))
+(var-ref ln)
+(var-ref directive)))
 (let cp
 (call get64
 (bin +
@@ -4580,12 +4867,16 @@
 (bin +
 (var-ref edge)
 (int 16))
+(bin |
 (bin +
 (call get64
 (bin +
 (var-ref l)
 (int 32)))
-(int 1))))
+(int 1))
+(bin <<
+(var-ref std)
+(int 32)))))
 (expr
 (call put64
 (bin +
@@ -4981,6 +5272,12 @@
 (bin +
 (var-ref l)
 (int 192))
+(int 0)))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(var-ref LD_STD_ROOT))
 (int 0)))
 (return
 (int 0))))

@@ -532,10 +532,10 @@ class Tools:
         driver = self.ensure_mkexe()
         args = [driver, self.c1, self.asm, target, src]
         if out != "-":
-            return run(args + [out] + flags, stdout=subprocess.DEVNULL)
+            return run(args + [out, stdlib_arg()] + flags, stdout=subprocess.DEVNULL)
         with tempfile.TemporaryDirectory(prefix="stdout-", dir=CACHE) as scratch:
             output = os.path.join(scratch, "image")
-            rc = run(args + [output] + flags, stdout=subprocess.DEVNULL)
+            rc = run(args + [output, stdlib_arg()] + flags, stdout=subprocess.DEVNULL)
             if rc == 0:
                 with open(output, "rb") as image:
                     shutil.copyfileobj(image, sys.stdout.buffer)
@@ -807,10 +807,14 @@ def run_test(args, bootstrap="auto"):
     sys.exit(rc)
 
 
+def stdlib_arg():
+    return "--stdlib-root=" + os.path.join(ROOT, "lib")
+
+
 def llvm_build(tools, src, out, target, opt, llvm_o, flags):
     ll = os.path.join(CACHE, "tmp.%d.ll" % os.getpid())
     with open(ll, "wb") as fh:
-        rc = run([tools.c1, src, "--backend=llvm", "--target=" + target, "--source-cwd=" + os.getcwd()] + flags, stdout=fh)
+        rc = run([tools.c1, src, "--backend=llvm", "--target=" + target, "--source-cwd=" + os.getcwd(), stdlib_arg()] + flags, stdout=fh)
     if rc != 0:
         os.unlink(ll)
         return 1
@@ -989,7 +993,7 @@ def main(argv):
         tools.ensure_tools()
         mode = "--emit=llvm" if backend == "llvm" else "--emit=elf-asm"
         flags = (["--opt"] if opt else []) + (["--safe"] if safe else [])
-        sys.exit(run([tools.c1, src, "--target=" + target, mode, "--c-abi", source_cwd] + flags))
+        sys.exit(run([tools.c1, src, "--target=" + target, mode, "--c-abi", source_cwd, stdlib_arg()] + flags))
 
     if cmd == "emit-macho-asm" and (target != "macos-aarch64" or backend != "native"):
         sys.stderr.write("zincar: emit-macho-asm requires the macOS ARM64 native target\n")
@@ -1041,19 +1045,19 @@ def main(argv):
 
     if cmd == "emit-macho-asm":
         tools.ensure_tools()
-        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=asm", source_cwd] + flags))
+        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=asm", source_cwd, stdlib_arg()] + flags))
 
     if cmd == "emit-elf-asm":
         tools.ensure_tools()
-        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=elf-asm", source_cwd] + flags))
+        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=elf-asm", source_cwd, stdlib_arg()] + flags))
 
     if cmd == "stack-report":
         tools.ensure_tools()
-        sys.exit(run([tools.c1, src, "--target=" + target, "--stack-report", source_cwd] + flags))
+        sys.exit(run([tools.c1, src, "--target=" + target, "--stack-report", source_cwd, stdlib_arg()] + flags))
 
     if cmd == "check":
         tools.ensure_tools()
-        rc = run([tools.c1, src, "--emit=ir", "--target=" + target, source_cwd] + flags, stdout=subprocess.DEVNULL)
+        rc = run([tools.c1, src, "--emit=ir", "--target=" + target, source_cwd, stdlib_arg()] + flags, stdout=subprocess.DEVNULL)
         sys.exit(rc)
 
     if not out:

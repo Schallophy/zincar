@@ -292,6 +292,55 @@ class Publication(unittest.TestCase):
             self.assertEqual(ran.returncode, 42, ran.stderr)
             print("PASS: Windows source installation: local struct values exit 42")
 
+            # The installed cmd resolves logical imports from its kit,
+            # even when the project path has spaces and an exclamation mark.
+            std_src = root / "logical ! standard.zcr"
+            std_src.write_text(
+                'import "std:option";\nimport "std:result";\n'
+                'fn main() i64 { if (option::is_some(option::some(42))) { return 42; } return 44; }\n',
+                encoding="ascii")
+            std_out = root / "logical ! standard.exe"
+            std_args = [*cmd, std_src.name, "-o", std_out.name, "--safe"]
+
+            def std_build(hit, code):
+                result = subprocess.run(std_args, cwd=root, env=env, capture_output=True, check=True)
+                self.assertEqual(b"is up to date" in result.stdout, hit)
+                self.assertEqual(subprocess.run([std_out], cwd=root, env=env).returncode, code)
+
+            std_build(False, 42)
+            std_build(True, 42)
+            option_src = root / "lib/option.zcr"
+            option_text = option_src.read_bytes()
+            option_stat = option_src.stat()
+            edited = option_text.replace(b"return true;", b"return false;", 1)
+            self.assertNotEqual(option_text, edited)
+            try:
+                option_src.write_bytes(edited)
+                os.utime(option_src, ns=(option_stat.st_atime_ns, option_stat.st_mtime_ns))
+                std_build(False, 44)
+                std_build(True, 44)
+            finally:
+                option_src.write_bytes(option_text)
+                os.utime(option_src, ns=(option_stat.st_atime_ns, option_stat.st_mtime_ns))
+            std_build(False, 42)
+            print("PASS: Windows installed logical import cache: consumed library contents checked")
+
+            # Reuse the freshly installed compiler, including its logical std
+            # root and checked normal- and error-path file cleanup.
+            prop_src = Path("tests/fixtures/propagation-first.zcr")
+            (root / prop_src).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / prop_src, root / prop_src)
+            prop_exe = root / "installed propagation.exe"
+            smoke["checked_build"](cmd, prop_src.as_posix(), prop_exe.name, root, env=env)
+            file = root / "prop ! input"
+            empty = root / "prop empty"
+            file.write_bytes(b"x")
+            empty.write_bytes(b"")
+            ran = subprocess.run([prop_exe, file, empty, root / "prop missing"],
+                                 cwd=root, env=env, capture_output=True, timeout=15)
+            self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (42, b"", b""))
+            print("PASS: Windows source installation: checked propagation cleanup exit 42")
+
             # Exercise the same checked directory search as POSIX, using only
             # the toolchain independently installed in the test checkout.
             scan_src = example / "zscan.zcr"
