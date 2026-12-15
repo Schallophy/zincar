@@ -162,7 +162,7 @@ one `main`. Every library now comes with a shell that only reads files, calls th
 | `loader.zcr` | `flat.zcr` | expand includes → output verbatim (loading referee) |
 | all of the above | `main.zcr` | read → expand → frontend → backend → stdout (the real product) |
 
-[Experimental hosted C interop](spec/c-abi.md): on Linux x86-64,
+[Experimental hosted C interop](spec/c-abi.md): on Linux and Windows x86-64,
 `bin/zincar emit-c-abi` emits a library translation unit with explicit
 `extern "C"` and `export "C"` functions (fixed-width integers, void returns, and scoped integer-pointer parameters).
 Use an external C toolchain to assemble and link it.

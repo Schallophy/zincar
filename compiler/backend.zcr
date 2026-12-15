@@ -180,8 +180,13 @@ fn e_svd(g, dst, reg) {
     bo_end(g);
 }
 
+fn e_win_c(h) { return is_windows(h) && c_abi(h); }
+
 fn e_epi(g) {
-    bo_beg(g); bo(g, "mov rsp, rbp"); bo_end(g);
+    if (e_win_c(get64(g))) {
+        let frame = get64(g + 216);
+        if (frame) { bo_beg(g); bo_num(g, "add rsp, ", frame); bo_end(g); }
+    } else { bo_beg(g); bo(g, "mov rsp, rbp"); bo_end(g); }
     bo_beg(g); bo(g, "pop rbp"); bo_end(g);
     bo_beg(g); bo(g, "ret"); bo_end(g);
 }
@@ -731,7 +736,7 @@ fn e_inst(g, f, x) {
 
     if (k == 12) {                       // Global
         bo_beg(g);
-        if (elf_text(g)) { bo(g, "movabs rax, OFFSET "); }
+        if (elf_text(g) || e_win_c(get64(g))) { bo(g, "movabs rax, OFFSET "); }
         else if (macho_intel_text(g)) { bo(g, "lea rax, [rip + "); }
         else { bo(g, "mov rax, "); }
         bo_sym(g, i_f1(x));
@@ -741,7 +746,11 @@ fn e_inst(g, f, x) {
         return 0;
     }
 
-    if (k == 13) {                       // Syscall
+    if (k == 13) {
+        if (e_win_c(get64(g)) && zcr_strcmp(sdata(i_f1(x)), ".host.trap") == 0) {
+            bo(g, "    ud2\n");
+            return 0;
+        }                       // Syscall
         // g + 0 holds h (be_emit does put64(g, h)), and the target is at h + 136.
         let h = get64(g);
         if (is_windows(h)) { return e_win_sys(g, h, x); }
@@ -854,8 +863,10 @@ fn e_inst(g, f, x) {
             let depth = wpad + X86_RET_BYTES;
             sm_call(g, i_f1(x), depth);
             ng_check(g, depth);
-            e_win_probe(g, wpad);
-            bo_beg(g); bo_num(g, "sub rsp, ", wpad); bo_end(g);
+            if (!e_win_c(h)) {
+                e_win_probe(g, wpad);
+                bo_beg(g); bo_num(g, "sub rsp, ", wpad); bo_end(g);
+            }
             var wsi = 0;
             while (wsi < wns) {
                 let wv = ap + (4 + wsi) * 16;
@@ -870,8 +881,9 @@ fn e_inst(g, f, x) {
                 e_ldv(g, argreg(h, wi), get64(ap + wi * 16), get64(ap + wi * 16 + 8));
                 wi = wi + 1;
             }
-            bo_beg(g); bo(g, "call "); bo_sym(g, i_f1(x)); bo_end(g);
-            bo_beg(g); bo_num(g, "add rsp, ", wpad); bo_end(g);
+            let name = i_f1(x);
+            e_direct_call(g, name, c_abi(h) && be_c_float_sig(c_sig(h, name)));
+            if (!e_win_c(h)) { bo_beg(g); bo_num(g, "add rsp, ", wpad); bo_end(g); }
             if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
             return 0;
         }
@@ -938,10 +950,36 @@ fn is_main(p) {
     return zcr_strncmp(sdata(p), "main", 4) == 0;
 }
 
+// A hosted Win64 body has a fixed RSP, including its outgoing home/overflow area.
+fn e_win_outgoing(f) {
+    var n = 0;
+    var x = fn_head(f);
+    while (x) {
+        if (ik(x) == 9) { n = sm_max(n, 8 * sm_max(4, i_nargs(x))); }
+        x = i_next(x);
+    }
+    return align16(n);
+}
+
+fn e_c_prolog(g, frame) {
+    bo(g, ":\n    push rbp\n");
+    let win = e_win_c(get64(g));
+    if (win) { bo(g, "    .seh_pushreg rbp\n"); }
+    bo(g, "    mov rbp, rsp\n");
+    if (frame) {
+        if (win) { e_win_probe(g, frame); }
+        bo_num(g, "    sub rsp, ", frame); bo(g, "\n");
+        if (win) { bo_num(g, "    .seh_stackalloc ", frame); bo(g, "\n"); }
+    }
+    if (win) { bo(g, "    .seh_endprologue\n"); put64(g + 216, frame); }
+}
+
 fn e_func(g, f) {
     collect_slots(g, f);
     let slots = get64(g + 24);
-    let frame = (slots + calc_extra(f) + 15) / 16 * 16;
+    var frame = align16(slots + calc_extra(f));
+    let win_c = e_win_c(get64(g));
+    if (win_c) { frame = frame + e_win_outgoing(f); }
     if (frame > NATIVE_MAX_FRAME) { be_fail("native stack frame is too large"); }
     let depth = frame + X86_SAVED_BP_BYTES;
     sm_frame(g, f, depth);
@@ -952,14 +990,20 @@ fn e_func(g, f) {
     }
     put64(g + 56, 1);
 
+    if (win_c) {
+        bo(g, ".seh_proc "); e_function_sym(g, fn_name(f)); bo(g, "\n");
+    }
     e_function_sym(g, fn_name(f));
-    bo(g, ":\n");
-    ng_check(g, depth);
-    bo_beg(g); bo(g, "push rbp"); bo_end(g);
-    bo_beg(g); bo(g, "mov rbp, rsp"); bo_end(g);
-    if (frame != 0) {
-        if (is_windows(get64(g))) { e_win_probe(g, frame); }
-        bo_beg(g); bo_num(g, "sub rsp, ", frame); bo_end(g);
+    if (win_c) { e_c_prolog(g, frame); }
+    else {
+        bo(g, ":\n");
+        ng_check(g, depth);
+        bo_beg(g); bo(g, "push rbp"); bo_end(g);
+        bo_beg(g); bo(g, "mov rbp, rsp"); bo_end(g);
+        if (frame != 0) {
+            if (is_windows(get64(g))) { e_win_probe(g, frame); }
+            bo_beg(g); bo_num(g, "sub rsp, ", frame); bo_end(g);
+        }
     }
     // Move the arguments into stack slots. After that the body never touches an ABI
     // register, so problems like "the call clobbers rdi" become impossible.
@@ -1001,6 +1045,7 @@ fn e_func(g, f) {
         bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
         e_epi(g);
     }
+    if (win_c) { bo(g, ".seh_endproc\n"); }
     return 0;
 }
 
@@ -1045,7 +1090,16 @@ fn e_direct_call(g, name, words) {
 // Inside the module every argument is still a GP word. Stage both sides through
 // frame slots to avoid parallel-register move hazards. Location 16+n is the
 // nth overflow slot, in source order regardless of class.
-fn e_c_locations(d, table, words) {
+fn e_c_locations(h, d, table, words) {
+    if (is_windows(h)) {
+        let n = get64(d + 16);
+        for (var i = 0; i < n; i = i + 1) {
+            var loc = i + 12;
+            if (i < 4) { loc = i + 8 * (!words && c_float(c_param(d, i))); }
+            put64(table + 8 * i, loc);
+        }
+        return sm_max(0, n - 4);
+    }
     var gp = 0;
     var fp = 0;
     var stack = 0;
@@ -1080,11 +1134,16 @@ fn e_c_shims(g, first, imported) {
             let n = get64(d + 16);
             let before = alloc(8 * IR_ARGS_MAX);
             let after = alloc(8 * IR_ARGS_MAX);
-            e_c_locations(d, before, imported);
-            let stack = e_c_locations(d, after, !imported);
+            e_c_locations(h, d, before, imported);
+            let stack = e_c_locations(h, d, after, !imported);
+            let home = 32 * is_windows(h);
+            if (home) {
+                bo(g, ".seh_proc ");
+                if (imported) { e_c_words(g, name); } else { bo_sym(g, name); }
+                bo(g, "\n");
+            }
             if (imported) { e_c_words(g, name); } else { bo_sym(g, name); }
-            bo(g, ":\n    push rbp\n    mov rbp, rsp\n");
-            bo_beg(g); bo_num(g, "sub rsp, ", align16(8 * (n + stack))); bo_end(g);
+            e_c_prolog(g, align16(8 * (n + stack) + home));
             for (var i = 0; i < n; i = i + 1) {
                 let loc = get64(before + 8 * i);
                 let tc = c_param(d, i);
@@ -1094,7 +1153,7 @@ fn e_c_shims(g, first, imported) {
                 else {
                     bo_beg(g);
                     bo_num(g, tsel(tc == C_F32, "mov eax, [rbp+", "mov rax, [rbp+"),
-                           16 + 8 * (loc - 16)); bo(g, "]"); bo_end(g);
+                           16 + home + 8 * (loc - 16)); bo(g, "]"); bo_end(g);
                 }
                 bo_beg(g); bo_num(g, "mov [rbp-", 8 * (i + 1)); bo(g, "], rax"); bo_end(g);
             }
@@ -1106,13 +1165,14 @@ fn e_c_shims(g, first, imported) {
                     bo_beg(g); bo(g, "mov "); bo(g, argreg(h, loc)); bo(g, ", rax"); bo_end(g);
                 } else if (loc < 16) { e_c_lane(g, tc, loc - 8, 1); }
                 else {
-                    bo_beg(g); bo_num(g, "mov [rsp+", 8 * (loc - 16));
+                    bo_beg(g); bo_num(g, "mov [rsp+", home + 8 * (loc - 16));
                     bo(g, tsel(imported && tc == C_F32, "], eax", "], rax")); bo_end(g);
                 }
             }
             e_direct_call(g, name, !imported);
             if (c_float(c_ret(d))) { e_c_lane(g, c_ret(d), 0, !imported); }
             e_epi(g);
+            if (home) { bo(g, ".seh_endproc\n"); }
         }
         d = get64(d);
     }
@@ -1144,12 +1204,15 @@ fn be_check(h, guard) {
                 be_fail("--stack-guard requires a resolved module-native direct call");
             }
             if (ik(x) == 13) {
+                if (e_win_c(h) && zcr_strcmp(sdata(i_f1(x)), ".host.trap") != 0) {
+                    be_fail("Windows hosted C ABI does not support freestanding syscalls");
+                }
                 if (is_windows(h)) {
                     if (guard) { be_fail("--stack-guard cannot bound Win32 primitives inside the native stack"); }
                     let nm = i_f1(x);
                     let count = win_sys_arity(sdata(nm));
-                    if (count < 0) { be_fail_win_sys(f, nm); }
-                    if (count != i_nargs(x)) { be_fail("wrong Win64 syscall arity"); }
+                    if (count < 0 && !e_win_c(h)) { be_fail_win_sys(f, nm); }
+                    if (!e_win_c(h) && count != i_nargs(x)) { be_fail("wrong Win64 syscall arity"); }
                 }
                 if (i_nargs(x) > 6) {
                     be_fail3(f, i_nargs(x), " arguments exceed the syscall convention (the kernel provides only 6 read-only registers)");
@@ -1391,7 +1454,7 @@ fn e_data_one(g, h, d) {
 fn e_data(g) {
     let h = get64(g);
     var d = datas(h);
-    let dirs = is_windows(h) && get64(g + 184) != 0;
+    let dirs = is_windows(h) && !c_abi(h) && get64(g + 184) != 0;
     let guard = ng_enabled(g);
     if (d == 0 && !dirs && !guard) {
         return 0;
@@ -1518,7 +1581,7 @@ fn e_c_header(g, h) {
     var d = c_exports(h);
     while (d != 0) {
         bo(g, ".globl "); bo_sym(g, get64(d + 8)); bo_end(g);
-        bo(g, ".type "); bo_sym(g, get64(d + 8)); bo(g, ", @function\n");
+        if (!is_windows(h)) { bo(g, ".type "); bo_sym(g, get64(d + 8)); bo(g, ", @function\n"); }
         d = get64(d);
     }
     d = c_imports(h);
@@ -1529,7 +1592,7 @@ fn e_c_header(g, h) {
 }
 
 fn be_run(h, mainf, stack, model, guard) {
-    let g = alloc(216);
+    let g = alloc(224);
     put64(g, h);
     put64(g + 8, alloc(VAL_BYTES));      // slot table: VAL_MAX x (tag + number)
     put64(g + 16, 0);
@@ -1563,7 +1626,8 @@ fn be_run(h, mainf, stack, model, guard) {
             f = get64(f);
         }
         if (model == 0 && is_windows(h)) {
-            e_win_helpers(g);
+            if (c_abi(h)) { e_win_probe_helper(g); }
+            else { e_win_helpers(g); }
         }
         if (get64(g + 176) != 0) {
             e_gd_helper(g);               // normalized dirents: emitted only when a call used it
@@ -1574,7 +1638,7 @@ fn be_run(h, mainf, stack, model, guard) {
         ng_fatal(g, 1);
     }
     e_data(g);
-    if (c_abi(h)) { bo(g, ".section .note.GNU-stack,\"\",@progbits\n"); }
+    if (c_abi(h) && !is_windows(h)) { bo(g, ".section .note.GNU-stack,\"\",@progbits\n"); }
     bo_flush(g);
     return 0;
 }

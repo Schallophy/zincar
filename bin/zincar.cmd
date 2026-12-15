@@ -4,8 +4,11 @@ rem Run from the checkout or kit root containing rt\.
 if /i "%~1"=="--help" goto global_help
 if /i "%~1"=="-h" goto global_help
 set "report="
+set "cabi="
+set "abimode=--emit=coff-asm"
+if /i "%~1"=="emit-c-abi" set "cabi=1"
 if /i "%~1"=="stack-report" set "report=--stack-report"
-if /i not "%~1"=="build" if not defined report goto usage
+if /i not "%~1"=="build" if not defined report if not defined cabi goto usage
 if /i "%~2"=="--help" goto command_help
 if /i "%~2"=="-h" goto command_help
 if "%~2"=="" goto usage
@@ -19,12 +22,36 @@ shift /1
 shift /1
 :options
 if "%~1"=="" goto build
-if /i "%~1"=="-o" goto output
+if /i "%~1"=="-o" if not defined cabi goto output
 if /i "%~1"=="--opt" goto opt
 if /i "%~1"=="--safe" goto safe
+if defined cabi if /i "%~1"=="--backend" goto abi_backend_value
+if defined cabi if /i "%~1"=="--target" goto abi_target_value
+if defined cabi if /i "%~1"=="--backend=llvm" goto abi_llvm
+if defined cabi if /i "%~1"=="--backend=native" goto abi_native
+if defined cabi if /i "%~1"=="--target=windows-x86_64" goto abi_target
+if defined cabi goto usage
 if /i "%~1"=="--stack-guard" goto guard
 if /i "%~1"=="--stack" goto stack
 goto usage
+:abi_backend_value
+if /i "%~2"=="llvm" set "abimode=--emit=llvm"
+if /i "%~2"=="native" set "abimode=--emit=coff-asm"
+if /i not "%~2"=="llvm" if /i not "%~2"=="native" goto usage
+goto abi_two_tokens
+:abi_target_value
+if /i not "%~2"=="windows-x86_64" goto usage
+:abi_two_tokens
+shift /1
+goto abi_target
+:abi_llvm
+set "abimode=--emit=llvm"
+goto abi_target
+:abi_native
+set "abimode=--emit=coff-asm"
+:abi_target
+shift /1
+goto options
 :opt
 set "flags=%flags% --opt"
 shift /1
@@ -70,7 +97,7 @@ shift /1
 shift /1
 goto options
 :build
-if not defined report if exist "%out%\" goto usage
+if not defined cabi if not defined report if exist "%out%\" goto usage
 rem Use the toolchain repository/kit library, not the project directory.
 for %%I in ("%~dp0..\lib") do set "stdlib=%%~fI"
 set "stdlib=%stdlib:\=/%"
@@ -83,6 +110,7 @@ call :pin || goto missing
 set "tools=%cache%\%generation%\"
 :selected
 if not exist "%tools%zincar1.exe" goto missing
+if defined cabi goto cabi_emit
 if not exist "%tools%zincar-as.exe" goto missing
 if defined report goto report
 set "receipt="
@@ -92,6 +120,10 @@ if not defined generation goto compile
 "%tools%zincar1.exe" --win-cache-check "%out%" "%stamp%" - "%tools%zincar-as.exe" "%generation%" "%CD%." "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
 if "%errorlevel%"=="0" goto hit
 if "%errorlevel%"=="3" set "enablecache=1"
+goto compile
+:cabi_emit
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 %abimode% "--stdlib-root=%stdlib%" --c-abi %flags%
+exit /b %errorlevel%
 :compile
 rem cmd.exe redirection is binary. Never publish a partial PE on failure.
 set "tmp=%out%.%RANDOM%-%RANDOM%"
@@ -160,5 +192,6 @@ exit /b 2
 :print_usage
 echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe] [--stack NMiB or compiler or auto]
 echo Usage: zincar.cmd build source.zcr [-o program.exe] [--opt] [--safe] [--stack-guard] [--stack NMiB or compiler or auto]
+echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--opt] [--safe]
 echo        -h, --help  show this help without building
 exit /b 0

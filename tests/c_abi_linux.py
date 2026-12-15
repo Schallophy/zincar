@@ -375,7 +375,7 @@ def errors(work):
     f.write_text(good)
     run(work, [DRIVER, "check", f], reject=True, message=b"require emit-c-abi")
     run(work, [DRIVER, "emit-elf-asm", f], reject=True, message=b"require emit-c-abi")
-    for flag in ["--target=windows-x86_64", "--target=macos-aarch64", "--stack=auto", "--stack-guard"]:
+    for flag in ["--target=macos-aarch64", "--stack=auto", "--stack-guard"]:
         run(work, [DRIVER, "emit-c-abi", f, flag], reject=True, message=b"emit-c-abi needs")
     print("C declarations, calls and unsupported modes: PASS")
 

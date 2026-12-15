@@ -1,8 +1,8 @@
-# Hosted C interop: experimental Linux x86-64
+# Hosted C interop: experimental x86-64 (Linux and Windows)
 
 Use `bin/zincar emit-c-abi` to compile a **library translation unit**.
 A C program supplies `main`, the C runtime and the stack. The compiler emits
-GNU ELF assembly (default) or LLVM IR (`--backend=llvm`), not a linked binary.
+GNU ELF or COFF assembly, or LLVM IR (`--backend=llvm`), not a linked binary.
 This is independent of ordinary Zincar `build` and of the bundled assembler:
 neither imports C object files. No assembler bridge, alias, symbol rewrite
 or prebuilt Zincar object is needed.
@@ -50,13 +50,38 @@ high bits on register inputs, stack inputs, and returns. The macOS gate runs
 this script with
 `--emit-only` to verify Linux cross-emission; it does not link or run Linux code.
 
+## Windows x86-64
+
+From an installed Windows kit, emit hosted source with the native launcher:
+```bat
+bin\zincar.cmd emit-c-abi calc.zcr --safe > calc.s
+clang --target=x86_64-pc-windows-msvc -c calc.s -o calc.obj
+clang host.c calc.obj -o demo.exe
+```
+Use `--backend llvm` and the `.ll` suffix for the LLVM path. A POSIX
+host can cross-emit using `bin/zincar emit-c-abi --target=windows-x86_64`.
+Zincar emits COFF-compatible assembly or LLVM IR, not an object, and the
+C toolchain owns the executable, CRT, and stack. The bundled standalone PE
+assembler is not the object assembler for this mode.
+
+Windows uses four positional register slots: RCX, RDX, R8, R9 for words,
+or XMM0 through XMM3 at those same positions for floats. Later arguments
+occupy eight-byte stack slots after the 32-byte home area. Native output
+emits SEH unwind records and uses page probing for large frames; LLVM
+emits COFF unwind support through the Windows target. Explicit standalone
+syscalls and runtime-dependent I/O are unsupported in Windows hosted mode.
+Compiler-emitted checked failures trap instead of using standalone syscalls.
+The Windows installation suite assembles, links, and runs C fixtures
+through both backends and optimization modes.
+
 ## Contract
 
-* The output target is always Linux x86-64. An explicit target must be
-  `--target=linux-x86_64`; the project's manifest target does not override
+* The POSIX launcher defaults to Linux x86-64. Explicit targets are
+  `--target=linux-x86_64` or `--target=windows-x86_64`; a manifest does not override
   this verb. The driver still bootstraps on the detected host, so supported
   macOS hosts can cross-emit Linux source without Linux tools. The
-  underlying self-hosted driver accepts `--c-abi --emit=elf-asm` or
+  underlying self-hosted driver accepts `--c-abi` with `--emit=elf-asm`,
+  `--emit=coff-asm`, or
   `--c-abi --emit=llvm`. Ordinary mode, the AST/IR text tools and named
   imports do not support these declarations. No flags for stack analysis,
   stack guards or stack reservation apply to a C-owned stack.
@@ -88,7 +113,7 @@ this script with
 * An object linker checks names, **not C signatures**. Keep the corresponding
   C definitions/prototypes identical; mismatches can cause undefined behavior.
   An unresolved referenced import must fail at link time. This experiment
-  does not guarantee that unused private code is eliminated. Use non-PIE
+  does not guarantee that unused private code is eliminated. On Linux, use non-PIE
   external linking; no shared-library, dynamic loading or PIC guarantee.
 * No ownership, lifetime, error or exception protocol is inferred. Integers
   are copied, never treated as handles to owned storage. Choose a documented
@@ -164,7 +189,7 @@ results cannot be bound to a new variable, cast, or used as general values.
 
 ## Floating values: C transport only
 
-On hosted Linux x86-64, both hosted backends support `f32` / `f64`
+On hosted Linux and Windows x86-64, both backends support `f32` / `f64`
 in explicit C signatures, corresponding to C `float` / `double`.
 They are contextual signature names, not Zincar numeric types. A float
 parameter may pass unchanged to an exact-type C argument or be the exact-type
@@ -210,7 +235,7 @@ of C interoperability on untested targets:
 | Linux x86-64 | rdi, rsi, rdx, rcx, r8, r9 or xmm0–xmm7; overflow on stack; rax or xmm0 result | This experiment, native and LLVM |
 | macOS x86-64 | Same initial six integer registers | No |
 | macOS arm64 | x0–x7; stack thereafter | No |
-| Windows x86-64 | rcx, rdx, r8, r9; 32-byte shadow space, then stack | No |
+| Windows x86-64 | rcx/rdx/r8/r9 or xmm0–xmm3 by position; home area then stack; rax or xmm0 result | This experiment, native and LLVM |
 
 Before enabling another target, repeat the bidirectional host/object tests
 on that platform with its actual linker and calling convention. Introduce

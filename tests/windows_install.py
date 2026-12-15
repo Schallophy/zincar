@@ -362,6 +362,9 @@ class Publication(unittest.TestCase):
             if os.environ.get("ZINCAR_TEST_COFF") == "1":
                 coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
                 coff["verify"](root, cache / tag / TOOLS[0], cache / tag / TOOLS[1])
+                hosted = runpy.run_path(str(ROOT / "tests/c_abi_windows.py"))
+                hosted["verify"](root, ROOT / "tests/fixtures/c-abi",
+                                 [*cmd[:-1], "emit-c-abi"], env)
 
             # Reproducibility gate: a benign seed edit fails before any build.
             seed = root / "seed/main.zcr"
