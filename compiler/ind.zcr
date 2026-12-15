@@ -310,7 +310,20 @@ fn ind_setup(c, f, l, b) {
     return 1;
 }
 
-fn ind_try(h, c, f, l, b) {
+// Native x86-64 keeps IR temporaries in stack slots. A single base + counter
+// already takes just one add and the counter must still advance at the latch.
+// Replacing that add with another stack-resident recurrence saves no arithmetic
+// and adds a loop-carried load/store dependency to loops such as byte searches.
+fn ind_single_add(c) {
+    if (ind_count(c) != 1) { return 0; }
+    let x = ind_node(c, 0);
+    if (ik(x) != 3 || i_f1(x) != 1) { return 0; }
+    let ind = ind_ind(c);
+    return (vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == ind) ||
+           (vtag(x + 32, 1) == 1 && vnum(x + 32, 1) == ind);
+}
+
+fn ind_try(h, c, f, l, b, stack_x64) {
     if (ind_setup(c, f, l, b) == 0) { return 0; }
     let pre = ind_pre(f, l);
     if (pre == 0) { return 0; }
@@ -347,7 +360,7 @@ fn ind_try(h, c, f, l, b) {
                     ind_collect_t(c, f, l, b, base_t, ind);
                     if (ind_count(c) > 0 && ind_uses_ok(f, c, l, b, base_t) != 0) {
                         let delta = coef * ind_step(c);
-                        if (delta != 0) {
+                        if (delta != 0 && (stack_x64 == 0 || ind_single_add(c) == 0)) {
                             var i = 0;
                             var at = after;
                             while (i < ind_count(c)) {
@@ -369,7 +382,7 @@ fn ind_try(h, c, f, l, b) {
     return 0;
 }
 
-fn ind_func(h, c, f, labels) {
+fn ind_func(h, c, f, labels, stack_x64) {
     var budget = 128;
     var changed = 1;
     while (changed != 0 && budget > 0) {
@@ -385,7 +398,7 @@ fn ind_func(h, c, f, labels) {
                 if (l == 0 && k == 8) {
                     l = licm_label_before(labels, f, b, i_imm(b));
                 }
-                if (l != 0 && ind_try(h, c, f, l, b) != 0) {
+                if (l != 0 && ind_try(h, c, f, l, b, stack_x64) != 0) {
                     budget = budget - 1;
                     changed = 1;
                     break;
@@ -398,13 +411,13 @@ fn ind_func(h, c, f, labels) {
     return 0;
 }
 
-fn ind_module(h) {
+fn ind_module(h, stack_x64) {
     let c = alloc(32 + IND_MAX_NODES * 8);
     let labels = alloc(LICM_LABEL_BYTES);
     licm_labels_init(labels);
     var f = fns(h);
     while (f != 0) {
-        ind_func(h, c, f, labels);
+        ind_func(h, c, f, labels, stack_x64);
         f = get64(f);
     }
     return 0;

@@ -261,6 +261,32 @@ fn main(hp, sp) i64 {
 
     // Multiple latches (continue jumps back to the loop header): address induction must give up,
     // otherwise only one latch updates p and the addresses on the other paths stall. The old code only scanned the chosen back edge.
+    // The counter still controls the loop: moving a lone base+i add to the
+    // latch buys no arithmetic reduction on the native x86-64 stack backend.
+    let cheap = alloc(1024);
+    tst_path(cheap, scratch, "cheap.zcr");
+    let cheap_src = "fn sum(a: *u8, n) i64 { var s = 0; var i = 0; while (i < n) { s = s + a[i]; i = i + 1; } return s; }\nfn main() i64 { let b = alloc(16); put8(b, 42); return sum(b, 1); }\n";
+    if (tst_write_str(cheap, cheap_src, env) != 0) {
+        tst_bad(st, "cannot write cheap.zcr");
+        return tst_summary(st, "S15");
+    }
+    let cheap_opt = ind_ir(z1, cheap, "--target=linux-x86_64", env, "--opt", "", 1, ir, IR_CAP - 1);
+    let cheap_off = ind_ir(z1, cheap, "--target=linux-x86_64", env, "--opt", "--no-ind", 2, ir_nol, IR_CAP - 1);
+    if (tst_code(cheap_opt) == 0 && tst_code(cheap_off) == 0 &&
+        tst_eq(ir, tst_len(cheap_opt), ir_nol, tst_len(cheap_off)) != 0) {
+        tst_ok(st, "native x86-64 keeps a lone byte address add in the loop");
+    } else {
+        tst_bad(st, "native x86-64 introduced an unprofitable byte-pointer recurrence");
+    }
+    let cheap_arm = ind_ir(z1, cheap, "--target=macos-aarch64", env, "--opt", "", 1, ir, IR_CAP - 1);
+    let cheap_arm_off = ind_ir(z1, cheap, "--target=macos-aarch64", env, "--opt", "--no-ind", 2, ir_nol, IR_CAP - 1);
+    if (tst_code(cheap_arm) == 0 && tst_code(cheap_arm_off) == 0 &&
+        tst_eq(ir, tst_len(cheap_arm), ir_nol, tst_len(cheap_arm_off)) == 0) {
+        tst_ok(st, "ARM64 still transforms the same byte-address loop");
+    } else {
+        tst_bad(st, "native x86-64 profitability rule affected ARM64");
+    }
+
     let multi_src = "fn oddsum(a: *i64, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        if (i % 2 == 0) { i = i + 1; continue; }\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 {\n    let b = alloc(32);\n    put64(b + 0, 1);\n    put64(b + 8, 2);\n    put64(b + 16, 3);\n    put64(b + 24, 4);\n    return oddsum(b, 4);\n}\n";
     if (tst_write_str(multi, multi_src, env) != 0) {
         tst_bad(st, "cannot write multi.zcr");
