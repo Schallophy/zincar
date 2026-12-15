@@ -284,13 +284,13 @@ class Publication(unittest.TestCase):
             self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (42, b"", b""))
             print("PASS: Windows source installation: checked generic enums exit 42")
 
-            record_src = "record-local.zcr"
-            shutil.copyfile(ROOT / "tests/fixtures" / record_src, root / record_src)
-            record_exe = root / "installed local records.exe"
-            smoke["checked_build"](cmd, record_src, record_exe.name, root, env=env)
-            ran = subprocess.run([record_exe], cwd=root, env=env, capture_output=True, timeout=15)
-            self.assertEqual(ran.returncode, 42, ran.stderr)
-            print("PASS: Windows source installation: local struct values exit 42")
+            for record_src in ("record-local.zcr", "record-fn.zcr"):
+                shutil.copyfile(ROOT / "tests/fixtures" / record_src, root / record_src)
+                record_exe = root / ("installed " + Path(record_src).stem + ".exe")
+                smoke["checked_build"](cmd, record_src, record_exe.name, root, env=env)
+                ran = subprocess.run([record_exe], cwd=root, env=env, capture_output=True, timeout=15)
+                self.assertEqual(ran.returncode, 42, (record_src, ran.stderr))
+                print(f"PASS: Windows source installation: {record_src} exit 42")
 
             # The installed cmd resolves logical imports from its kit,
             # even when the project path has spaces and an exclamation mark.

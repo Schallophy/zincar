@@ -225,6 +225,18 @@ fn main(hp, sp) i64 {
         il_bad_rc(st, "sumto(10) --opt (expected 45)", rc);
     }
 
+    let empty_splice = "fn identity(x:i64) i64 { return x; }\nfn choose(x:i64) i64 { if (x == 1) { identity(x); return 17; } return 25; }\nfn main() i64 { identity(2); return choose(1) + choose(2); }\n";
+    if (tst_write_str(leaf, empty_splice, env) != 0) {
+        tst_bad(st, "cannot write discarded return-only inline fixture");
+        return tst_summary(st, "S13");
+    }
+    rc = il_run(z1, zas, leaf, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    if (rc == 42) {
+        tst_ok(st, "Discarded return-only inline keeps the next block and returns 42");
+    } else {
+        il_bad_rc(st, "discarded return-only inline (expected 42)", rc);
+    }
+
     tst_rm(leaf);
     tst_rm(samelen);
     tst_rm(fib);

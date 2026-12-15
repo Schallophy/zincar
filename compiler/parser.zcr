@@ -1494,9 +1494,6 @@ fn param_error(p, token, msg) {
 fn signature_type(p, binder) {
     let t = tk(p, 0);
     let tc = parse_type(p);
-    if (is_record(tc)) {
-        param_error(p, t, "record values are local only; use a pointer for this signature");
-    }
     if (binder && !enum_instance(tc) && (is_named(tc) || (tc >> 9) || ((tc >> 4) & 15))) {
         param_error(p, t, "generic signatures accept only scalar, slice or applied enum types");
     }
@@ -1505,7 +1502,11 @@ fn signature_type(p, binder) {
 
 // Only declaration-name tokens carry module visibility (set before compaction).
 fn enum_check_public_signature(p, f, tc) {
-    if (get64(f + 48) != 2 || !enum_instance(tc)) { return 0; }
+    if (get64(f + 48) != 2) { return 0; }
+    if (is_record(tc) && (get64(get64(p + 64) + (tc >> 8) * 32 + 16) & 1024)) {
+        param_error(p, f, "public signature cannot expose a private record");
+    }
+    if (!enum_instance(tc)) { return 0; }
     let attrs = get64(get64(p + 64) + enum_decl_id(tc) * 32 + 16);
     if (attrs & 1024) { enum_error(p, f, "public signature cannot expose a private generic enum"); }
     return 0;
@@ -1541,7 +1542,11 @@ fn c_signature_type(p, binder, kind) {
         if (tk_is_text(t, "f32")) { adv(p); return C_F32; }
         if (tk_is_text(t, "f64")) { adv(p); return C_F64; }
     }
-    return signature_type(p, binder);
+    let tc = signature_type(p, binder);
+    if (is_record(tc) && kind != 2) {
+        param_error(p, t, "C ABI does not accept record values");
+    }
+    return tc;
 }
 
 fn parse_fn(p, uns, decl_kind) {
@@ -1685,6 +1690,7 @@ fn parse_struct(p) {
     let kw = adv(p);                               // struct
     let nt = need_ident(p, "(struct name)");
     let sid = struct_add(p, tk_ptr(nt), tk_len(nt));   // register first: this supports `c: *Node`
+    put64(get64(p + 64) + sid * 32 + 16, sid | (((get64(nt + 48) & 3) == 1) << 10));
     need_op(p, "{", "(struct field table)");
 
     let s = nd_new(p, 22);

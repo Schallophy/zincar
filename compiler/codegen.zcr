@@ -539,7 +539,7 @@ fn fn_node_of(g, p, n) {
 fn fn_nslots(fnode) {
     var pn = n_child(fnode);
     var k = 0;
-    if (tc_is_slice(fn_ret(fnode)) || is_enum(fn_ret(fnode))) { k = 1; }
+    if (tc_is_slice(fn_ret(fnode)) || is_enum(fn_ret(fnode)) || is_record(fn_ret(fnode))) { k = 1; }
     while (pn != 0) {
         if (tc_is_slice(n_extra(pn))) {
             k = k + 2;
@@ -1808,7 +1808,15 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
     var pn = n_child(fnode);
     var ai = 0;
     while (a != 0) {
-        if (is_enum(n_extra(pn))) {
+        if (is_record(n_extra(pn))) {
+            let tc = n_extra(pn);
+            let size = n_extra(record_decl(g, tc, n_line(a)));
+            let src = gen_record(g, a, tc);
+            let snapshot = record_slot(g, size);
+            copy_record(g, snapshot, src, size);
+            put64(base + i * 8, snapshot);
+            i = i + 1;
+        } else if (is_enum(n_extra(pn))) {
             put64(base + i * 8, gen_enum(g, a, n_extra(pn)));
             i = i + 1;
         } else if (tc_is_slice(n_extra(pn))) {
@@ -2915,6 +2923,7 @@ fn gen_expr(g, e) {
     if (k == 18) {
         let rt = call_ret_type(g, e);
         if (is_enum(rt)) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
+        if (is_record(rt)) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
         if (tc_is_slice(rt)) {
             g_fail(g, n_line(e), "A function returns a slice, which cannot be used as a single value (bind it to []T first)");
         }
@@ -3250,7 +3259,7 @@ fn gen_if(g, s) {
     emit_label(g, le);
     gen_stmt(g, n_kid(s, 2));
     // An unreachable join would make the enum fall-through check fail.
-    if ((is_enum(get64(g + 216)) || get64(g + 136)) && end_then && terminated(g)) { return 0; }
+    if ((is_enum(get64(g + 216)) || is_record(get64(g + 216)) || get64(g + 136)) && end_then && terminated(g)) { return 0; }
     emit_label(g, lend);
     return 0;
 }
@@ -3492,6 +3501,7 @@ fn gen_record(g, e, tc) {
         let b = lookup(g, n_name(e), n_namelen(e), line);
         return vnew(g, get64(b + 16), get64(b + 24));
     }
+    if (n_kind(e) == 18) { return gen_call_sret(g, e, line, n_extra(record_decl(g, tc, line))); }
     if (n_kind(e) != AST_RECORD_VALUE) { g_fail(g, line, "expected record value"); }
     let decl = record_decl(g, tc, line);
     let size = n_extra(decl);
@@ -3656,6 +3666,9 @@ fn gen_match(g, s) {
 }
 
 fn gen_stmt(g, s) {
+    // Keep validating dead statements, but start a separate IR block so
+    // optimizers never confuse their operations with a terminated live block.
+    if (is_record(get64(g + 216)) && terminated(g)) { emit_label(g, new_lab(g)); }
     put64(g + 176, n_line(s));
     let k = n_kind(s);
 
@@ -3812,6 +3825,8 @@ fn gen_stmt(g, s) {
             let rt = call_ret_type(g, e);
             if (is_enum(rt)) {
                 gen_enum(g, e, rt);
+            } else if (is_record(rt)) {
+                gen_record(g, e, rt);
             } else if (tc_is_slice(rt)) {
                 gen_slice_operand(g, e, n_line(e), tc_elem_width(rt));
             } else {
@@ -3849,6 +3864,12 @@ fn gen_return(g, s) {
         expr_frame(g, c) != 0) {
         g_fail(g, n_line(s),
             "returning a value that points into this function's own alloc; return caller-owned storage or copy the data out");
+    }
+    if (is_record(rt)) {
+        if (!c) { g_fail(g, n_line(s), "missing record return value"); }
+        let src = gen_record(g, c, rt);
+        copy_record(g, vnew(g, 2, 0), src, n_extra(record_decl(g, rt, n_line(s))));
+        return route_return(g, vnew(g, 0, 0));
     }
     if (is_enum(rt)) {
         if (!c) { g_fail(g, n_line(s), "missing enum return value"); }
@@ -3910,7 +3931,7 @@ fn gen_concrete_fn(g, sig) {
     put64(g + 232, fn_is_unsafe(fnode)); // the whole body of an unsafe fn is an unsafe context
     var pn = n_child(fnode);
     var i = 0;
-    if (tc_is_slice(rt) || is_enum(rt)) { i = 1; }      // p0 is the hidden return slot address
+    if (tc_is_slice(rt) || is_enum(rt) || is_record(rt)) { i = 1; }      // p0 is the hidden return slot address
     while (pn != 0) {
         let tc = n_extra(pn);
         if (tc_is_slice(tc)) {
@@ -3941,6 +3962,9 @@ fn gen_concrete_fn(g, sig) {
         s = n_sib(s);
     }
 
+    if (is_record(rt) && generic_flow(blk) != FLOW_RETURN) {
+        g_fail(g, n_line(fnode), "record function may not fall through");
+    }
     if (get64(g + 288) && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "a generic function must return a value on all paths");
     }
@@ -3950,6 +3974,8 @@ fn gen_concrete_fn(g, sig) {
     if (terminated(g) == 0) {
         if (get64(g + 136) && rt != C_VOID) { g_fail(g, n_line(fnode), "C export may not fall through"); }
         if (is_enum(rt)) { g_fail(g, n_line(fnode), "enum function may not fall through"); }
+        // A verified all-return record body may still have a structural join
+        // or emitted dead statements. Keep its unreachable IR tail valid.
         if (tc_is_slice(get64(g + 216))) {
             let sp = vnew(g, 2, 0);          // the fallback returns a null slice
             emit_store(g, sp, 0, vnew(g, 0, 0), 8);
@@ -4036,12 +4062,20 @@ fn gen_program(g, prog) {
         if (kind == 2 || kind == FN_TEMPLATE || kind == AST_C_IMPORT || kind == AST_C_EXPORT) {
             if (name_is(n_name(f), n_namelen(f), "main", 4)) {
                 if (c_abi(GH(g))) { g_fail(g, n_line(f), "C host owns main"); }
+                if (is_record(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return a record"); }
                 if (is_enum(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return an enum"); }
                 var arg = n_child(f);
                 while (arg != 0) {
+                    if (is_record(n_extra(arg))) { g_fail(g, n_line(arg), "main cannot take a record"); }
                     if (is_enum(n_extra(arg))) { g_fail(g, n_line(arg), "main cannot take an enum"); }
                     arg = n_sib(arg);
                 }
+            }
+            if (is_record(fn_ret(f))) { record_decl(g, fn_ret(f), n_line(f)); }
+            var param = n_child(f);
+            while (param != 0) {
+                if (is_record(n_extra(param))) { record_decl(g, n_extra(param), n_line(param)); }
+                param = n_sib(param);
             }
             safe_check_params(g, f);
             sig_add(g, f);

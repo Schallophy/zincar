@@ -54,14 +54,19 @@ jobs:
             exit 1
           fi
 
-      - name: Run local struct values natively
+      - name: Run local and function struct values natively
         run: |
           scratch=$(mktemp -d "$RUNNER_TEMP/zincar-records.XXXXXX")
-          exe="$scratch/record-local"
-          ./bin/zincar build tests/fixtures/record-local.zcr --target=macos-aarch64 --safe --opt -o "$exe"
-          code=0
-          "$exe" || code=$?
-          test "$code" -eq 42
+          for fixture in record-local record-fn; do
+            exe="$scratch/$fixture"
+            ./bin/zincar build "tests/fixtures/$fixture.zcr" --target=macos-aarch64 --safe --opt -o "$exe"
+            code=0
+            "$exe" || code=$?
+            if [ "$code" -ne 42 ]; then
+              echo "$fixture: expected exit 42, got $code" >&2
+              exit 1
+            fi
+          done
 
       - name: Run checked propagation with real file cleanup
         run: |

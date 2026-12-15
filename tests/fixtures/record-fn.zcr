@@ -1,0 +1,34 @@
+struct Row { a:i64, b:i16, ok:bool, wide:i64 }
+var trace:i64 = 0;
+fn identity(x:i64) i64 { return x; }
+fn mark(x:i64) i64 { trace = trace * 10 + x; return x; }
+fn make(x:i64) Row { return Row { a:mark(x), b:-2, ok:true, wide:35 }; }
+fn transform(a:Row, b:Row) Row {
+    defer mark(3);
+    var out = a;
+    out.a = out.a + b.a;
+    out.wide = out.wide + mark(4);
+    return out;
+}
+fn choose(flag:bool, r:Row) Row {
+    if (flag) { return r; identity(97); } else { return Row { a:0, b:0, ok:false, wide:0 }; }
+    mark(99);
+}
+fn dispatch(key:i64, r:Row) Row {
+    switch (key) {
+        case 1 { return choose(true, r); identity(98); break; }
+        default { return choose(false, r); }
+    }
+}
+fn relay(depth:i64, r:Row) Row {
+    if (depth == 0) { return r; }
+    return relay(depth-1, r);
+}
+fn main() i64 {
+    let original = make(1);
+    let got = dispatch(1, transform(original, make(2)));
+    if (trace != 1243 || original.a != 1 || got.a != 3 || got.b != -2 || !got.ok) { return 1; }
+    choose(false, got);
+    let saved = relay(2, got);
+    return saved.a + saved.wide;
+}
