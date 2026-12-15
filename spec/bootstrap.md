@@ -108,10 +108,14 @@ historical ABI conversion confined to the sources that require it.
 
 Run `python3 tools/bootstrap.py --cold` with Python 3.9+ on a supported build host.
 
-The cold check first verifies the ordered, byte-exact anchor inventory against
-`tools/bootstrap_anchors.json` (including provenance and source paths). It
+The cold check verifies the frozen first Zincar seed (`seed/*.zcr`) against
+`tools/bootstrap_seed.json` and the ordered, byte-exact anchor inventory against
+`tools/bootstrap_anchors.json` (including provenance and source paths). It checks
+both the checkout and the staged bytes before compiling them. It
 does not require Git metadata and rejects extra unlisted anchors, a reordered
-chain or an altered snapshot. Git pins frozen files to LF even when the host
+chain, missing or added seed inputs, or altered frozen source bytes. These seed
+pins do not cover the historical `seed0/` demo or the Python driver. Git pins
+frozen files to LF even when the host
 uses `core.autocrlf=true`. The audit reads exact bytes; if an external copy
 or editor rewrites line endings, restore those files from a fresh checkout.
 
@@ -123,7 +127,7 @@ run `python3 tools/anchor_audit.py --append-new`. The command checks the
 existing prefix and appends records for new stages only. Use
 `--describe <new-anchor>` to inspect one proposed record before appending. This
 inventory detects accidental drift, not a deliberate coordinated rewrite of
-both the source and its pins. Review the pins as append-only in Git.
+both the source and its pins. Keep seed pins immutable and anchor pins append-only in Git.
 
 The cold log reports staged source bytes, each frozen anchor's source size,
 and actual elapsed times. POSIX timings for individual anchors are from
