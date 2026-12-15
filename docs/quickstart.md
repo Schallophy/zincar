@@ -34,7 +34,7 @@ python3 tools/bootstrap.py --install
 
 For programs that should report success, return `0` instead. To build and run
 in one command, use `./bin/zincar run first.zcr`. To display usage, use
-`./bin/zincar --help` (the usage command currently exits with status 2).
+`./bin/zincar --help`.
 
 ### Windows x64
 
@@ -48,7 +48,7 @@ $LASTEXITCODE
 ```
 
 Use `python --version` to check the interpreter. If you use the Python launcher
-instead, use `py -3` in place of `python`. The Windows driver supports
+instead, use `py -3` in place of `python`. For usage, run `.\bin\zincar.cmd --help`. The Windows driver supports
 `build` and `stack-report`; run the generated executable directly.
 
 ## Read a compiler diagnostic

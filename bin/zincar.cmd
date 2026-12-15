@@ -1,9 +1,13 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
 rem Run from the checkout or kit root containing rt\.
+if /i "%~1"=="--help" goto global_help
+if /i "%~1"=="-h" goto global_help
 set "report="
 if /i "%~1"=="stack-report" set "report=--stack-report"
 if /i not "%~1"=="build" if not defined report goto usage
+if /i "%~2"=="--help" goto command_help
+if /i "%~2"=="-h" goto command_help
 if "%~2"=="" goto usage
 set "src=%~2"
 rem Include resolution uses forward slashes, even for native builds.
@@ -112,7 +116,19 @@ exit /b 0
 :missing
 echo Run python -I -B tools/bootstrap.py --install from the Windows checkout or use a complete kit. 1>&2
 exit /b 1
+:global_help
+if not "%~2"=="" goto usage
+goto help
+:command_help
+if not "%~3"=="" goto usage
+:help
+call :print_usage
+exit /b 0
 :usage
-echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe] [--stack NMiB or compiler or auto] 1>&2
-echo Usage: zincar.cmd build source.zcr [-o program.exe] [--opt] [--safe] [--stack-guard] [--stack NMiB or compiler or auto] 1>&2
+call :print_usage 1>&2
 exit /b 2
+:print_usage
+echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe] [--stack NMiB or compiler or auto]
+echo Usage: zincar.cmd build source.zcr [-o program.exe] [--opt] [--safe] [--stack-guard] [--stack NMiB or compiler or auto]
+echo        -h, --help  show this help without building
+exit /b 0
