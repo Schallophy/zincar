@@ -19,9 +19,9 @@ def exercise(binary, work, env=None):
     assert (good.returncode, good.stdout, good.stderr) == (0, body + b"\x00tail\r\n", b"")
     missing = run("tail", "missing", "large file", capture_output=True)
     assert missing.returncode == 1 and missing.stdout == b"\x00tail\r\n"
-    assert b"missing" in missing.stderr
+    assert missing.stderr == b"zcat: copy failed:\nmissing\n"
     usage = run(capture_output=True)
-    assert usage.returncode == 2 and b"usage:" in usage.stderr
+    assert usage.returncode == 2 and usage.stderr == b"usage: zcat FILE...\n"
     if os.name != "nt":
         (work / "directory").mkdir()
         failed = run("directory", capture_output=True)
