@@ -1,0 +1,79 @@
+"""Darwin arm64 C ABI: execute on macOS or cross-assemble without claiming execution."""
+import argparse
+import os
+import platform
+import struct
+import tempfile
+from pathlib import Path
+
+from c_abi_linux import DRIVER, SRC, run
+
+
+def macho_external_symbols(path):
+    data = path.read_bytes()
+    magic, cpu, _, kind, commands = struct.unpack_from("<5I", data)
+    assert (magic, cpu, kind) == (0xFEEDFACF, 0x0100000C, 1), path
+    pos = 32
+    result = {}
+    for _ in range(commands):
+        cmd, length = struct.unpack_from("<II", data, pos)
+        if cmd == 2:  # LC_SYMTAB
+            table, count, strings, _ = struct.unpack_from("<IIII", data, pos + 8)
+            for i in range(count):
+                offset, typ, section = struct.unpack_from("<IBB", data, table + i * 16)
+                if typ & 1:  # N_EXT
+                    at = strings + offset
+                    result[data[at:data.index(b"\0", at)].decode()] = section != 0
+        pos += length
+    return result
+
+
+def check(work, clang, emit_only):
+    target = ["-target", "arm64-apple-macos14"]
+    flags = ["--target=macos-aarch64", "--safe"]
+    for backend in ("native", "llvm"):
+        for opt in (False, True):
+            emit = [DRIVER, "emit-c-abi", *flags, "--backend=" + backend]
+            if opt:
+                emit.append("--opt")
+            for stem, public, external in (
+                ("pointers", "_z_forward", "_c_choose"),
+                ("float_bridge", "_z_split", "_c_split"),
+                ("darwin_packed", "_z_packed", "_c_packed"),
+            ):
+                asm = work / (stem + (".s" if backend == "native" else ".ll"))
+                obj = work / (stem + ".o")
+                text = run(work, [*emit, SRC / (stem + ".zcr")])
+                assert b"_start:" not in text and b".note.GNU-stack" not in text
+                if stem == "darwin_packed" and backend == "llvm":
+                    for fragment in (b'define signext i8 @"z_tiny"(i8 signext', b'call signext i8',
+                                     b' i16 zeroext'):
+                        assert fragment in text, text
+                asm.write_bytes(text)
+                level = "-O2" if opt else "-O0"
+                run(work, [clang, *target, level, "-c", asm, "-o", obj])
+                exports = macho_external_symbols(obj)
+                assert exports.get(public) is True and exports.get(external) is False, exports
+                assert "_main" not in exports and "_start" not in exports, exports
+                if emit_only:
+                    if stem != "float_bridge":
+                        run(work, [clang, *target, level, "-ffreestanding", "-c",
+                                   SRC / (stem + ".c"), "-o", stem + "-host.o"])
+                    continue
+                for clevel in ("-O0", "-O2"):
+                    exe = work / stem
+                    run(work, [clang, *target, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                               clevel, SRC / (stem + ".c"), obj, "-o", exe])
+                    run(work, [exe])
+            print(f"Darwin arm64 C ABI {backend} {level}: " +
+                  ("Mach-O cross-object PASS" if emit_only else "native C interop PASS"))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--emit-only", action="store_true")
+    args = parser.parse_args()
+    if not args.emit_only and (platform.system(), platform.machine()) != ("Darwin", "arm64"):
+        parser.error("native execution needs macOS arm64; use --emit-only for cross-object checks")
+    with tempfile.TemporaryDirectory(prefix="zincar-c-abi-darwin-") as d:
+        check(Path(d), os.environ.get("CLANG", "clang"), args.emit_only)

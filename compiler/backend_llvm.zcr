@@ -610,7 +610,8 @@ fn ll_c_extend(g, tc) {
 fn ll_c_signature(g, d, imported) {
     let rt = c_ret(d);
     // Extend exports, consume only defined result bits.
-    if (!imported) { ll_c_extend(g, rt); }
+    let darwin = ll_target(get64(g)) == TGT_ARM;
+    if (!imported || darwin) { ll_c_extend(g, rt); }
     ll_c_ty(g, rt); bo(g, " ");
     ll_name(g, get64(d + 8)); bo(g, "(");
     for (var i = 0; i < get64(d + 16); i = i + 1) {
@@ -618,8 +619,8 @@ fn ll_c_signature(g, d, imported) {
         let tc = c_param(d, i);
         ll_c_ty(g, tc);
         // Extend outgoing inputs for old Clang; GCC callers may leave high bits.
-        if (imported) { bo(g, " "); ll_c_extend(g, tc); }
-        else { bo_num(g, " %c", i); }
+        if (imported || darwin) { bo(g, " "); ll_c_extend(g, tc); }
+        if (!imported) { bo_num(g, " %c", i); }
     }
     bo(g, ")");
 }
@@ -698,7 +699,7 @@ fn ll_c_wrappers(g, h, imported) {
         }
         bo(g, "  ");
         if (!imported || rt != C_VOID) { bo(g, "%r = "); }
-        if (imported) { bo(g, "call "); ll_c_ty(g, rt); bo(g, " "); ll_name(g, sym); }
+        if (imported) { bo(g, "call "); if (ll_target(h) == TGT_ARM) { ll_c_extend(g, rt); } ll_c_ty(g, rt); bo(g, " "); ll_name(g, sym); }
         else { bo(g, "call i64 "); ll_fname(g, h, sym); }
         bo(g, "(");
         for (var i = 0; i < arity; i = i + 1) {

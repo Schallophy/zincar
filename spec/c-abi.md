@@ -1,8 +1,8 @@
-# Hosted C interop: experimental x86-64 (Linux and Windows)
+# Hosted C interop: experimental Linux, Windows and macOS
 
 Use `bin/zincar emit-c-abi` to compile a **library translation unit**.
 A C program supplies `main`, the C runtime and the stack. The compiler emits
-GNU ELF or COFF assembly, or LLVM IR (`--backend=llvm`), not a linked binary.
+GNU ELF, COFF or Mach-O assembly, or LLVM IR (`--backend=llvm`), not a linked binary.
 This is independent of ordinary Zincar `build` and of the bundled assembler:
 neither imports C object files. No assembler bridge, alias, symbol rewrite
 or prebuilt Zincar object is needed.
@@ -46,9 +46,11 @@ calls and targets. For a seven-`i64` call, a test-only prologue-free SysV
 function verifies that entry `rsp % 16` is 8. Both output paths run with
 and without Zincar optimization. The scalar matrix links with both C compilers
 and checks signed and unsigned limits, void calls, and deliberately unspecified
-high bits on register inputs, stack inputs, and returns. The macOS gate runs
-this script with
-`--emit-only` to verify Linux cross-emission; it does not link or run Linux code.
+high bits on register inputs, stack inputs, and returns. On macOS,
+`python3 -B tests/c_abi_macos.py` compiles and links native Mach-O objects
+with Clang and executes the C host. Its `--emit-only` mode verifies arm64
+Mach-O object emission on Linux with a cross-capable Clang; it does not
+execute macOS code.
 
 ## Windows x86-64
 
@@ -76,22 +78,24 @@ through both backends and optimization modes.
 
 ## Contract
 
-* The POSIX launcher defaults to Linux x86-64. Explicit targets are
-  `--target=linux-x86_64` or `--target=windows-x86_64`; a manifest does not override
-  this verb. The driver still bootstraps on the detected host, so supported
-  macOS hosts can cross-emit Linux source without Linux tools. The
-  underlying self-hosted driver accepts `--c-abi` with `--emit=elf-asm`,
-  `--emit=coff-asm`, or
-  `--c-abi --emit=llvm`. Ordinary mode, the AST/IR text tools and named
-  imports do not support these declarations. No flags for stack analysis,
-  stack guards or stack reservation apply to a C-owned stack.
+* The default output target is Linux x86-64. Explicit targets are
+  `--target=linux-x86_64`, `--target=windows-x86_64` and `--target=macos-aarch64`; the manifest target
+  does not override this verb. A supported host can cross-emit assembly
+  or LLVM IR without the target linker. The underlying compiler takes
+  `--c-abi` plus `--emit=elf-asm` for Linux native, `--emit=asm` for
+  macOS arm64 native, `--emit=coff-asm` for Windows native, or `--emit=llvm` for all three. Assemble macOS native
+  output with Clang, then link it with the C host normally (no custom
+  startup). Ordinary mode, AST/IR text tools and named imports do not
+  support these declarations. Stack analysis, guards and reservation flags
+  don't apply to a C-owned stack.
 * `extern "C" fn name(arg: i64, ...) i64;` declares a function with no
   Zincar body. `export "C" fn name(...) i64 { ... }` defines one with external
   linkage. The ellipses here denote a fixed list, possibly empty, **not**
   variadic arguments. At least one export is required; no Zincar `main`.
   Declarations share the ordinary function namespace and arity checks.
   Private helpers stay local to the object. Each public or imported name is
-  its exact source spelling: no implicit decoration. No aliases, overloads,
+  its exact spelling in C source. Mach-O applies the usual single leading
+  underscore at the object-symbol level. No aliases, overloads,
   leading `_`, `zcr_` runtime names or builtin names. Use identifiers valid
   on both sides. A C prototype with no parameters must say `(void)`.
 * Scalar parameters and scalar results are explicit fixed-width integers:
@@ -189,7 +193,7 @@ results cannot be bound to a new variable, cast, or used as general values.
 
 ## Floating values: C transport only
 
-On hosted Linux and Windows x86-64, both backends support `f32` / `f64`
+On all three hosted targets, both backends support `f32` / `f64`
 in explicit C signatures, corresponding to C `float` / `double`.
 They are contextual signature names, not Zincar numeric types. A float
 parameter may pass unchanged to an exact-type C argument or be the exact-type
@@ -200,10 +204,15 @@ are added.
 
 LLVM public signatures and calls use real `float` and `double`. Only the
 private shim bitcasts to/from the internal word convention; it does not
-perform numeric conversions. Native wrappers move the same bits through the
-System V SSE register bank or stack and return via XMM0; GP and SSE arguments
-consume independent register banks. Assemble the native translation unit with
-GNU as; this does not change the ordinary bundled backend. Use separately linked C objects, as for the
+perform numeric conversions. Linux native wrappers move these bits through SysV SSE registers or the
+stack and return them in XMM0. GP and SSE arguments consume independent
+register banks. Assemble the native translation unit with
+GNU as on Linux or Clang on macOS. On Darwin arm64 the eight GP and eight
+SIMD register banks are also independent; overflow slots use the declared
+width and alignment in source order, instead of word-sized C slots. Darwin
+also requires extension of sub-32-bit integer registers at the C boundary.
+Results use X0/W0 or S0/D0 as appropriate. These conventions do not change
+the ordinary bundled backend. Use separately linked C objects, as for the
 integer boundary. The regression covers signed zero, subnormals, infinity,
 quiet-NaN payloads and mixed GP/SSE plus stack arguments.
 
@@ -234,7 +243,7 @@ of C interoperability on untested targets:
 |---|---|---|
 | Linux x86-64 | rdi, rsi, rdx, rcx, r8, r9 or xmm0–xmm7; overflow on stack; rax or xmm0 result | This experiment, native and LLVM |
 | macOS x86-64 | Same initial six integer registers | No |
-| macOS arm64 | x0–x7; stack thereafter | No |
+| macOS arm64 | x0–x7 and v0–v7; naturally aligned packed overflow slots | This experiment, native and LLVM |
 | Windows x86-64 | rcx/rdx/r8/r9 or xmm0–xmm3 by position; home area then stack; rax or xmm0 result | This experiment, native and LLVM |
 
 Before enabling another target, repeat the bidirectional host/object tests
