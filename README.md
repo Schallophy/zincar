@@ -3,6 +3,10 @@
 > **Z**incar **I**s **N**ative, **C**hecked, **A**nd **R**eproducible.
 > A small, auditable, self-hosting systems language: no libc, source seed, native code straight out.
 
+The current compiler and assembler are written in Zincar (`.zcr`); their source lives in [`compiler/`](compiler/).
+Python is used to bootstrap the toolchain from a frozen source seed and for supporting tools and tests.
+Programs compiled by Zincar do not need a Python interpreter to run.
+
 ## Requirements
 
 | Item | Requirement | Notes |
