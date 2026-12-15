@@ -1,0 +1,424 @@
+// json.zcr — a minimal JSON parser (**S5-c: struct**)
+//
+// The same program as `json_v0.zcr` (the v0.2 baseline), written the way it looks after S5-a/b/c:
+//   - `struct Node { tag, a, b, c }`: the node fields have names, so `n.c.tag` is writable directly;
+//   - `struct P { pos, bp, aend, buf, n }`: one pointer is enough for the parse context, so
+//     `parse_*` no longer carries 5 parameters;
+//   - `struct Stats`: the statistic accumulator fields have names, `s.ints = s.ints + 1`;
+//   - the buffer/string still uses `buf[i]` (S5-b).
+//
+// Most locals rely on type inference (`let node = new_node(...)` yields `*Node`,
+// `let s = "abc"` yields `*u8`). Only three places still need an explicit annotation:
+//   - `let p: *Node = st.bp` — st.bp is i64, so no pointer type can be inferred;
+//   - `var last: *Node = 0` — 0 is inferred as i64;
+//   - `var ch: *Node = node.a` — field a is i64 (the same field also holds integers/offsets).
+// These are exactly the places inference fails without a union / cast.
+//
+// Scope: object / array / string / integer (possibly negative) / true / false / null.
+// Not done: floating point, exponents, \uXXXX semantics (strings are stored as bytes, not decoded).
+//
+// Usage: read from stdin, print one line of statistics. The comparison script computes the same numbers with Python's json.
+
+include "../lib/io.zcr";
+
+const BUF_CAP   = 65536;
+const ARENA_CAP = 262144;          // 8192 nodes, 32 bytes each
+const NODE      = 32;
+const P_BYTES   = 40;              // struct P: five i64 fields
+const S_BYTES   = 72;              // struct Stats: nine i64 fields
+
+const T_NULL  = 0;
+const T_FALSE = 1;
+const T_TRUE  = 2;
+const T_INT   = 3;
+const T_STR   = 4;
+const T_ARR   = 5;
+const T_OBJ   = 6;
+
+struct Node {
+    tag: i64,
+    a: i64,
+    b: i64,
+    c: *Node
+}
+
+struct P {
+    pos: i64,
+    bp: i64,
+    aend: i64,
+    buf: *u8,
+    n: i64
+}
+
+struct Stats {
+    obj: i64,
+    arr: i64,
+    str: i64,
+    ints: i64,
+    t: i64,
+    f: i64,
+    nul: i64,
+    depth: i64,
+    sum: i64
+}
+
+// ---------------------------------------------------------------- small helpers
+
+fn adv(st: *P, d: i64) {
+    st.pos = st.pos + d;
+    return 0;
+}
+
+// The byte at the current position; -1 out of bounds (get8/indexing only return 0..255, so -1 cannot collide).
+fn cur(st: *P) i64 {
+    if (st.pos >= st.n) {
+        return 0 - 1;
+    }
+    return st.buf[st.pos];
+}
+
+fn skip_ws(st: *P) {
+    while (1) {
+        let c = cur(st);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            adv(st, 1);
+        } else {
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// Carve a node out of the arena. Returns -1 out of bounds.
+fn new_node(st: *P, tag: i64) *Node {
+    let p: *Node = st.bp;
+    if (p + NODE > st.aend) {
+        return 0 - 1;
+    }
+    st.bp = st.bp + NODE;
+    p.tag = tag;
+    p.a = 0;
+    p.b = 0;
+    p.c = 0;
+    return p;
+}
+
+// Align w[0..wl) with the input; on a match, pos advances. w is the address of a string literal.
+fn match_word(st: *P, w: str, wl: i64) i64 {
+    let i = st.pos;
+    if (i + wl > st.n) {
+        return 0;
+    }
+    var k = 0;
+    while (k < wl) {
+        if (st.buf[i + k] != w[k]) {
+            return 0;
+        }
+        k = k + 1;
+    }
+    st.pos = i + wl;
+    return 1;
+}
+
+// ---------------------------------------------------------------- parsing
+
+fn parse_string(st: *P) *Node {
+    adv(st, 1);                        // skip the opening "
+    let start = st.pos;
+    var i = start;
+    while (i < st.n) {
+        let c = st.buf[i];
+        if (c == 34) {                 // closing quote
+            let end = i;
+            let node = new_node(st, T_STR);
+            if (node == 0 - 1) {
+                return 0 - 1;
+            }
+            node.a = start;
+            node.b = end - start;
+            st.pos = end + 1;
+            return node;
+        }
+        if (c == 92) {                 // backslash: skip the two bytes of the escape
+            i = i + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    return 0 - 1;
+}
+
+fn parse_int(st: *P) *Node {
+    var i = st.pos;
+    var neg = 0;
+    if (st.buf[i] == 45) {
+        neg = 1;
+        i = i + 1;
+    }
+    var v = 0;
+    var d = 0;
+    while (i < st.n) {
+        let c = st.buf[i];
+        if (c < 48 || c > 57) {
+            break;
+        }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+        d = d + 1;
+    }
+    if (d == 0) {
+        return 0 - 1;
+    }
+    if (neg != 0) {
+        v = 0 - v;
+    }
+    let node = new_node(st, T_INT);
+    if (node == 0 - 1) {
+        return 0 - 1;
+    }
+    node.a = v;
+    st.pos = i;
+    return node;
+}
+
+fn parse_lit(st: *P, w: str, wl: i64, tag: i64) *Node {
+    if (match_word(st, w, wl) == 0) {
+        return 0 - 1;
+    }
+    return new_node(st, tag);
+}
+
+fn parse_array(st: *P) *Node {
+    adv(st, 1);                        // skip the [
+    let node = new_node(st, T_ARR);
+    if (node == 0 - 1) {
+        return 0 - 1;
+    }
+    skip_ws(st);
+    if (cur(st) == 93) {               // ]
+        adv(st, 1);
+        return node;
+    }
+    var last: *Node = 0;
+    while (1) {
+        let child = parse_value(st);
+        if (child == 0 - 1) {
+            return 0 - 1;
+        }
+        if (last == 0) {
+            node.a = child;
+        } else {
+            last.c = child;
+        }
+        last = child;
+        node.b = node.b + 1;
+        skip_ws(st);
+        let c = cur(st);
+        if (c == 44) {                 // ,
+            adv(st, 1);
+            continue;
+        }
+        if (c == 93) {                 // ]
+            adv(st, 1);
+            return node;
+        }
+        return 0 - 1;
+    }
+    return node;
+}
+
+fn parse_object(st: *P) *Node {
+    adv(st, 1);                        // skip the {
+    let node = new_node(st, T_OBJ);
+    if (node == 0 - 1) {
+        return 0 - 1;
+    }
+    skip_ws(st);
+    if (cur(st) == 125) {              // }
+        adv(st, 1);
+        return node;
+    }
+    var last: *Node = 0;
+    while (1) {
+        skip_ws(st);
+        if (cur(st) != 34) {
+            return 0 - 1;
+        }
+        let key = parse_string(st);
+        if (key == 0 - 1) {
+            return 0 - 1;
+        }
+        skip_ws(st);
+        if (cur(st) != 58) {           // :
+            return 0 - 1;
+        }
+        adv(st, 1);
+        let val = parse_value(st);
+        if (val == 0 - 1) {
+            return 0 - 1;
+        }
+        if (last == 0) {
+            node.a = key;
+        } else {
+            last.c = key;
+        }
+        key.c = val;
+        last = val;
+        node.b = node.b + 1;
+        skip_ws(st);
+        let c = cur(st);
+        if (c == 44) {                 // ,
+            adv(st, 1);
+            continue;
+        }
+        if (c == 125) {                // }
+            adv(st, 1);
+            return node;
+        }
+        return 0 - 1;
+    }
+    return node;
+}
+
+fn parse_value(st: *P) *Node {
+    skip_ws(st);
+    let c = cur(st);
+    if (c == 0 - 1) { return 0 - 1; }
+    if (c == 123) { return parse_object(st); }   // {
+    if (c == 91)  { return parse_array(st); }    // [
+    if (c == 34)  { return parse_string(st); }   // "
+    if (c == 116) { return parse_lit(st, "true", 4, T_TRUE); }
+    if (c == 102) { return parse_lit(st, "false", 5, T_FALSE); }
+    if (c == 110) { return parse_lit(st, "null", 4, T_NULL); }
+    if (c == 45 || (c >= 48 && c <= 57)) {
+        return parse_int(st);
+    }
+    return 0 - 1;
+}
+
+// ---------------------------------------------------------------- statistics walk
+//
+// Object: node.a = key1, key1.c = val1, val1.c = key2 ...
+// Array: node.a = v1, v1.c = v2 ...
+
+fn stat(node: *Node, depth: i64, s: *Stats) {
+    let tag = node.tag;
+    if (tag == T_INT) {
+        s.ints = s.ints + 1;
+        s.sum = s.sum + node.a;
+    } else if (tag == T_STR) {
+        s.str = s.str + 1;
+    } else if (tag == T_ARR) {
+        s.arr = s.arr + 1;
+        if (depth > s.depth) {
+            s.depth = depth;
+        }
+        var ch: *Node = node.a;
+        while (ch != 0) {
+            stat(ch, depth + 1, s);
+            ch = ch.c;
+        }
+    } else if (tag == T_OBJ) {
+        s.obj = s.obj + 1;
+        if (depth > s.depth) {
+            s.depth = depth;
+        }
+        var k: *Node = node.a;
+        while (k != 0) {
+            stat(k, depth + 1, s);     // the key (a string)
+            let v = k.c;
+            stat(v, depth + 1, s);     // the value
+            k = v.c;
+        }
+    } else if (tag == T_TRUE) {
+        s.t = s.t + 1;
+    } else if (tag == T_FALSE) {
+        s.f = s.f + 1;
+    } else {
+        s.nul = s.nul + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- input / entry
+
+fn read_stdin(buf: *u8, cap: i64) i64 {
+    var total = 0;
+    while (total < cap) {
+        let k = sys_read(0, buf + total, cap - total);
+        if (k < 0) {
+            return k;
+        }
+        if (k == 0) {
+            return total;
+        }
+        total = total + k;
+    }
+    return cap + 1;                    // the buffer is full and there is more, it does not fit
+}
+
+fn main() i64 {
+    let buf: *u8 = alloc(BUF_CAP);
+    let n = read_stdin(buf, BUF_CAP);
+    if (n < 0) {
+        zcr_eprintln("json: failed to read input");
+        return 2;
+    }
+    if (n > BUF_CAP) {
+        zcr_eprintln("json: input too large (limit 64 KiB)");
+        return 2;
+    }
+
+    let arena = alloc(ARENA_CAP);
+    let st: *P = alloc(P_BYTES);
+    st.pos = 0;
+    st.bp = arena;
+    st.aend = arena + ARENA_CAP;
+    st.buf = buf;
+    st.n = n;
+
+    let stats: *Stats = alloc(S_BYTES);
+    stats.obj = 0;
+    stats.arr = 0;
+    stats.str = 0;
+    stats.ints = 0;
+    stats.t = 0;
+    stats.f = 0;
+    stats.nul = 0;
+    stats.depth = 0;
+    stats.sum = 0;
+
+    let root = parse_value(st);
+    if (root == 0 - 1) {
+        zcr_eprintln("json: parse failed");
+        return 1;
+    }
+    skip_ws(st);
+    if (st.pos != n) {
+        zcr_eprintln("json: trailing bytes");
+        return 1;
+    }
+
+    stat(root, 1, stats);
+
+    zcr_print("objects=");
+    zcr_putn(stats.obj);
+    zcr_print(" arrays=");
+    zcr_putn(stats.arr);
+    zcr_print(" strings=");
+    zcr_putn(stats.str);
+    zcr_print(" ints=");
+    zcr_putn(stats.ints);
+    zcr_print(" true=");
+    zcr_putn(stats.t);
+    zcr_print(" false=");
+    zcr_putn(stats.f);
+    zcr_print(" null=");
+    zcr_putn(stats.nul);
+    zcr_print(" depth=");
+    zcr_putn(stats.depth);
+    zcr_print(" sum=");
+    zcr_putn(stats.sum);
+    zcr_println("");
+    return 0;
+}

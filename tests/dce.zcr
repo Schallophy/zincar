@@ -1,0 +1,341 @@
+// dce.zcr — S17: function-level dead code elimination (--opt, --no-dce on its own).
+//
+// Replaces tests/dce.sh. The language has no function pointers and no exported
+// symbols; main is the only entry, so reachability starts at main and follows
+// Call edges. Pins down: --opt removes unreachable functions, --no-dce keeps
+// them, callees left after inlining are collected too, globals and strings
+// referenced only by dead code go with it, and dead temps inside a function are
+// deleted without touching the loop back edge.
+
+include "lib/suite.zcr";
+
+const IR_CAP = 1048576;
+
+// Index of s at the start of a line, or -1.
+fn dc_line(p, n, s) i64 {
+    let m = zcr_strlen(s);
+    var i = 0;
+    while (i + m <= n) {
+        if (i == 0 || get8(p + i - 1) == 10) {
+            var k = 0;
+            while (k < m && get8(p + i + k) == get8(s + k)) { k = k + 1; }
+            if (k == m) { return i; }
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn dc_has(p, n, s) i64 {
+    return dc_line(p, n, s) >= 0;
+}
+
+// The body of fn <hdr>: box+0 is its first line, box+8 the blank line that ends
+// it (or n).
+fn dc_body(p, n, hdr, box) i64 {
+    let s = dc_line(p, n, hdr);
+    if (s < 0) { return 0; }
+    var e = s;
+    while (e + 1 < n && (get8(p + e) != 10 || get8(p + e + 1) != 10)) { e = e + 1; }
+    put64(box, s);
+    put64(box + 8, e);
+    return 1;
+}
+
+// Index of needle inside the body of fn <hdr>, or -1.
+fn dc_in_body(p, n, hdr, box, needle) i64 {
+    if (dc_body(p, n, hdr, box) == 0) { return 0 - 1; }
+    return tst_find_from(p, get64(box), get64(box + 8), needle);
+}
+
+// Run av, capturing stdout into out. Returns the captured length, or -1 after
+// reporting desc as a failure.
+fn dc_run(st, av, env, out, cap, desc) i64 {
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) != 0) {
+        tst_bad(st, desc);
+        return 0 - 1;
+    }
+    return tst_len(r);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: dce.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    tst_out("[1/3] Toolchain\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        tst_ok(st, "Tools ready");
+    } else {
+        tst_bad(st, "Tool build failed");
+        return tst_summary(st, "S17");
+    }
+
+    let deadsrc = "fn dead() i64 { return 99; }\nfn helper() i64 { return dead() + 1; }\nfn live() i64 { return 7; }\nfn main() i64 { return live(); }\n";
+    let datasrc = "var deadg = 7;\nfn dead() i64 { let s: []u8 = \"deadstr\"; return deadg + len(s); }\nvar liveg = 3;\nfn live() i64 { return liveg; }\nfn main() i64 { return live(); }\n";
+    let tmpsrc = "fn f(a: i64) i64 {\n    let x = a * 9;\n    let y = x + 1;\n    let z = 7;\n    return a + 1;\n}\nfn main() i64 { return f(41); }\n";
+    let loopsrc = "fn sum(n: i64) i64 {\n    var i = 0;\n    var s = 0;\n    while (i < n) {\n        s = s + i;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 { return sum(10); }\n";
+
+    let dead = alloc(1024);
+    tst_path(dead, scratch, "dead.zcr");
+    let data = alloc(1024);
+    tst_path(data, scratch, "data.zcr");
+    let tmp = alloc(1024);
+    tst_path(tmp, scratch, "tmp.zcr");
+    let loop = alloc(1024);
+    tst_path(loop, scratch, "loop.zcr");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "x.cas");
+    let bin = alloc(1024);
+    tst_path(bin, scratch, "x.bin");
+
+    if (tst_write_str(dead, deadsrc, env) != 0 ||
+        tst_write_str(data, datasrc, env) != 0 ||
+        tst_write_str(tmp, tmpsrc, env) != 0 ||
+        tst_write_str(loop, loopsrc, env) != 0) {
+        tst_bad(st, "cannot write the fixtures");
+        return tst_summary(st, "S17");
+    }
+
+    let av = alloc(8 * 8);
+    let aav = alloc(4 * 8);
+    let rav = alloc(2 * 8);
+    let box = alloc(16);
+    let ir1 = alloc(IR_CAP);
+    let ir2 = alloc(IR_CAP);
+    let prod = alloc(65536);
+
+    tst_out("[2/3] --opt removes unreachable; --no-dce retains\n");
+
+    put64(av + 0, z1);
+    put64(av + 8, dead);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--emit=ir");
+    put64(av + 40, tflag);
+    put64(av + 48, 0);
+    let n1 = dc_run(st, av, env, ir1, IR_CAP - 1, "--opt --no-inline --emit=ir failed");
+
+    put64(av + 0, z1);
+    put64(av + 8, dead);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--no-dce");
+    put64(av + 40, "--emit=ir");
+    put64(av + 48, tflag);
+    put64(av + 56, 0);
+    let n2 = dc_run(st, av, env, ir2, IR_CAP - 1, "--opt --no-inline --no-dce --emit=ir failed");
+    if (n1 < 0 || n2 < 0) { return tst_summary(st, "S17"); }
+
+    if (dc_has(ir1, n1, "fn dead(") == 0 && dc_has(ir1, n1, "fn helper(") == 0) {
+        tst_ok(st, "DCE removes dead and helpers only called by it");
+    } else {
+        tst_bad(st, "dead/helper still present after DCE");
+    }
+    if (dc_has(ir1, n1, "fn live(") != 0 && dc_has(ir1, n1, "fn main(") != 0) {
+        tst_ok(st, "DCE retains live / main");
+    } else {
+        tst_bad(st, "DCE wrongly deleted live/main");
+    }
+    if (dc_has(ir2, n2, "fn dead(") != 0 && dc_has(ir2, n2, "fn helper(") != 0) {
+        tst_ok(st, "--no-dce keep all functions");
+    } else {
+        tst_bad(st, "--no-dce also removed the function");
+    }
+
+    // After inlining the callee has no callers left; DCE should collect it too.
+    put64(av + 0, z1);
+    put64(av + 8, dead);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--emit=ir");
+    put64(av + 32, tflag);
+    put64(av + 40, 0);
+    let n3 = dc_run(st, av, env, ir1, IR_CAP - 1, "--opt --emit=ir failed");
+    if (n3 < 0) { return tst_summary(st, "S17"); }
+    if (dc_has(ir1, n3, "fn live(") != 0) {
+        tst_bad(st, "after inlining, live remains in the function table (DCE not hooked up)");
+    } else {
+        tst_ok(st, "Inline + DCE: live has been inlined and removed from the function table");
+    }
+
+    // Data DCE: globals/strings referenced by unreachable functions go as well.
+    put64(av + 0, z1);
+    put64(av + 8, data);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--emit=ir");
+    put64(av + 40, tflag);
+    put64(av + 48, 0);
+    let n4 = dc_run(st, av, env, ir1, IR_CAP - 1, "--opt --no-inline --emit=ir failed (data)");
+
+    put64(av + 0, z1);
+    put64(av + 8, data);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--no-dce");
+    put64(av + 40, "--emit=ir");
+    put64(av + 48, tflag);
+    put64(av + 56, 0);
+    let n5 = dc_run(st, av, env, ir2, IR_CAP - 1, "--opt --no-inline --no-dce --emit=ir failed (data)");
+    if (n4 < 0 || n5 < 0) { return tst_summary(st, "S17"); }
+
+    if (dc_has(ir1, n4, "data .g0 ") != 0 || tst_find(ir1, n4, "deadstr") >= 0) {
+        tst_bad(st, "deadg/deadstr still present after data DCE");
+    } else {
+        tst_ok(st, "data DCE removes globals and strings referenced only by dead");
+    }
+    if (dc_has(ir1, n4, "data .g1 ") != 0) {
+        tst_ok(st, "data DCE keeps liveg");
+    } else {
+        tst_bad(st, "data DCE wrongly deleted liveg");
+    }
+    if (dc_has(ir2, n5, "data .g0 ") != 0 && tst_find(ir2, n5, "deadstr") >= 0) {
+        tst_ok(st, "--no-dce keep all symbols in the data section");
+    } else {
+        tst_bad(st, "--no-dce also deleted data");
+    }
+
+    // Dead temps inside a function: pure definitions nobody uses; dead chains go.
+    put64(av + 0, z1);
+    put64(av + 8, tmp);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--emit=ir");
+    put64(av + 40, tflag);
+    put64(av + 48, 0);
+    let n6 = dc_run(st, av, env, ir1, IR_CAP - 1, "--opt --no-inline --emit=ir failed (tmp)");
+    if (n6 < 0) { return tst_summary(st, "S17"); }
+    if (dc_in_body(ir1, n6, "fn f(", box, "* 9") >= 0) {
+        tst_bad(st, "Dead temp (x = a * 9) still present");
+    } else {
+        tst_ok(st, "Delete unused pure definitions (including cascading y = x + 1)");
+    }
+    if (dc_in_body(ir1, n6, "fn f(", box, "= 7") >= 0) {
+        tst_bad(st, "dead constant (z = 7) still present");
+    } else {
+        tst_ok(st, "Remove constant definitions that are not used");
+    }
+    if (dc_in_body(ir1, n6, "fn f(", box, "p0 + 1") >= 0) {
+        tst_ok(st, "Preserve a + 1 used by the return value");
+    } else {
+        tst_bad(st, "Mistakenly deleted the return value expression");
+    }
+
+    // Loop back edge: s = s + i must survive; use counts cannot rely on order.
+    put64(av + 0, z1);
+    put64(av + 8, loop);
+    put64(av + 16, "--opt");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    let n7 = dc_run(st, av, env, prod, 65535, "--opt compile failed (loop)");
+    if (n7 < 0) { return tst_summary(st, "S17"); }
+    let asm = alloc(1024);
+    tst_path(asm, scratch, "loop.s");
+    let lbin = alloc(1024);
+    tst_path(lbin, scratch, "loop.bin");
+    if (tst_write_n(asm, prod, n7, env) != 0) {
+        tst_bad(st, "cannot write loop.s");
+        return tst_summary(st, "S17");
+    }
+    put64(aav + 0, zas);
+    put64(aav + 8, asm);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let n8 = dc_run(st, aav, env, prod, 65535, "assemble failed (loop)");
+    if (n8 < 0) { return tst_summary(st, "S17"); }
+    if (tst_write_n(lbin, prod, n8, env) != 0 || tst_chmod_x(lbin) != 0) {
+        tst_bad(st, "cannot write loop.bin");
+        return tst_summary(st, "S17");
+    }
+    put64(rav + 0, lbin);
+    put64(rav + 8, 0);
+    let rl = tst_run_quiet(rav, env);
+    if (rl == 45) {
+        tst_ok(st, "Read-modify-write preserved in loop (sum(10)=45)");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m Loop result ");
+        tst_putn(rl);
+        tst_out(" (expected 45; dead temp may have removed the back edge value)\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    tst_out("[3/3] behavior unchanged\n");
+
+    put64(av + 0, z1);
+    put64(av + 8, dead);
+    put64(av + 16, "--opt");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    let n9 = dc_run(st, av, env, prod, 65535, "--opt compile failed");
+    if (n9 < 0) { return tst_summary(st, "S17"); }
+    if (tst_write_n(cas, prod, n9, env) != 0) {
+        tst_bad(st, "cannot write the artifact");
+        return tst_summary(st, "S17");
+    }
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let na = dc_run(st, aav, env, prod, 65535, "assemble failed (--opt)");
+    if (na < 0) { return tst_summary(st, "S17"); }
+    if (tst_write_n(bin, prod, na, env) != 0 || tst_chmod_x(bin) != 0) {
+        tst_bad(st, "cannot write the artifact");
+        return tst_summary(st, "S17");
+    }
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    let rd = tst_run_quiet(rav, env);
+
+    put64(av + 0, z1);
+    put64(av + 8, dead);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let n10 = dc_run(st, av, env, prod, 65535, "default compile failed");
+    if (n10 < 0) { return tst_summary(st, "S17"); }
+    if (tst_write_n(cas, prod, n10, env) != 0) {
+        tst_bad(st, "cannot write the artifact");
+        return tst_summary(st, "S17");
+    }
+    let naa = dc_run(st, aav, env, prod, 65535, "assemble failed (default)");
+    if (naa < 0) { return tst_summary(st, "S17"); }
+    if (tst_write_n(bin, prod, naa, env) != 0 || tst_chmod_x(bin) != 0) {
+        tst_bad(st, "cannot write the artifact");
+        return tst_summary(st, "S17");
+    }
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    let rn = tst_run_quiet(rav, env);
+
+    if (rd == 7 && rn == 7) {
+        tst_ok(st, "main returns 7 (--opt / default same)");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m Behavior differs: opt=");
+        tst_putn(rd);
+        tst_out(" default=");
+        tst_putn(rn);
+        tst_out(" (expected 7)\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    return tst_summary(st, "S17");
+}

@@ -1,0 +1,253 @@
+// Compute the three baseline hashes of the current sources in one go.
+//
+//   arm64   default three generations (macos-aarch64)
+//   x86-64  default three generations (macos-x86_64, through Rosetta on Apple Silicon)
+//   opt     --opt self-host three generations (arm64)
+//
+// This is not a test; it refreshes the baselines after the sources changed.
+// Invoke from the repository root:
+//   bin/zincar run tools/baseline_hashes.zcr -- "$PATH" [OUT]
+
+include "../lib/tool.zcr";
+
+const CAP = 4194304;
+
+fn run_write(argv, out, env) i64 {
+    let buf = alloc(CAP);
+    let r = tl_capture(argv, env, buf, CAP - 1);
+    if (tl_code(r) != 0) { return 0; }
+    if (tl_write_n(out, buf, tl_len(r), env) != 0) { return 0; }
+    return 1;
+}
+
+fn hash_of(dst, sha, path, env) i64 {
+    let av = alloc(3 * 8);
+    put64(av + 0, sha);
+    put64(av + 8, path);
+    put64(av + 16, 0);
+    let buf = alloc(1024);
+    let r = tl_capture(av, env, buf, 1023);
+    if (tl_code(r) != 0) { return 0; }
+    var n = tl_len(r);
+    while (n > 0 && (get8(buf + n - 1) == 10 || get8(buf + n - 1) == 13)) { n = n - 1; }
+    zcr_memcpy(dst, buf, n);
+    put8(dst + n, 0);
+    return 1;
+}
+
+fn main(hp, sp) i64 {
+    let envb = alloc(16384);
+    let env = alloc(16);
+    var path = "/usr/bin:/bin:/usr/local/bin";
+    if (zcr_argc(sp) > 1) { path = zcr_argv(sp, 1); }
+    tl_env(envb, env, path);
+
+    let un = alloc(256);
+    let target = tl_host_target(un, env);
+    if (target == 0 || zcr_strncmp(target, "macos-", 6) != 0) {
+        tl_err("Only supports macOS (requires arch -x86_64)\n");
+        return 2;
+    }
+    var arm = "macos-aarch64";
+    var x86 = "macos-x86_64";
+    if (zcr_strcmp(target, "macos-x86_64") == 0) { arm = "macos-x86_64"; }
+
+    var out = alloc(512);
+    if (zcr_argc(sp) > 2) {
+        tl_cat(out, zcr_argv(sp, 2), "");
+    } else {
+        tl_cat(out, ".build/bootstrap/", arm);
+    }
+    tl_mkdir(out);
+
+    let tmp = alloc(256);
+    var q = tl_append(tmp, 0, "/tmp/zcr-baseline-");
+    q = tl_append_dec(tmp, q, sys_getpid());
+    put8(tmp + q, 0);
+    tl_mkdir(tmp);
+
+    let av = alloc(24 * 8);
+
+    tl_out("[1/3] arm64 default three generations\n");
+    put64(av + 0, "./tools/bootstrap.py");
+    put64(av + 8, 0);
+    if (tl_run_quiet(av, env) != 0) {
+        tl_err("bootstrap failed\n");
+        return 1;
+    }
+    let sha = alloc(512);
+    tl_path(sha, out, "sha256");
+    let z1a = alloc(512);
+    tl_path(z1a, out, "zincar1");
+    tl_out("arm64=");
+    let abuf = alloc(1024);
+    hash_of(abuf, sha, z1a, env);
+    tl_out(abuf);
+    tl_out("\n");
+
+    tl_out("[2/3] x86-64 default gen 3 (Rosetta)\n");
+    let x = alloc(16);
+    tl_cat(x, "--target=macos-x86_64", "");
+    let seed1 = alloc(512);
+    tl_path(seed1, tmp, "seed1");
+    let seedas = alloc(512);
+    tl_path(seedas, tmp, "seed-as");
+    let s1av = alloc(8 * 8);
+    put64(s1av + 0, "./zincarc");
+    put64(s1av + 8, "seed/main.zcr");
+    put64(s1av + 16, x);
+    put64(s1av + 24, "-o");
+    put64(s1av + 32, seed1);
+    put64(s1av + 40, 0);
+    if (tl_run_quiet(s1av, env) != 0) { return 1; }
+    put64(s1av + 8, "seed/as.zcr");
+    put64(s1av + 32, seedas);
+    if (tl_run_quiet(s1av, env) != 0) { return 1; }
+    if (tl_chmod_x(seed1) != 0 || tl_chmod_x(seedas) != 0) { return 1; }
+
+    let as_s = alloc(512);
+    tl_path(as_s, tmp, "as.s");
+    let zas = alloc(512);
+    tl_path(zas, tmp, "zincar-as");
+    let aav = alloc(8 * 8);
+    put64(aav + 0, "/usr/bin/arch");
+    put64(aav + 8, "-x86_64");
+    put64(aav + 16, seed1);
+    put64(aav + 24, "compiler/as.zcr");
+    put64(aav + 32, "--target=macos-x86_64");
+    put64(aav + 40, 0);
+    if (run_write(aav, as_s, env) == 0) { return 1; }
+    put64(aav + 16, seedas);
+    put64(aav + 24, as_s);
+    if (run_write(aav, zas, env) == 0) { return 1; }
+    if (tl_chmod_x(zas) != 0) { return 1; }
+
+    let c1s = alloc(512);
+    tl_path(c1s, tmp, "c1.s");
+    let x1 = alloc(512);
+    tl_path(x1, tmp, "zincar1");
+    put64(aav + 16, seed1);
+    put64(aav + 24, "compiler/main.zcr");
+    if (run_write(aav, c1s, env) == 0) { return 1; }
+    put64(aav + 16, zas);
+    put64(aav + 24, c1s);
+    if (run_write(aav, x1, env) == 0) { return 1; }
+    if (tl_chmod_x(x1) != 0) { return 1; }
+
+    let c2s = alloc(512);
+    tl_path(c2s, tmp, "c2.s");
+    let x2 = alloc(512);
+    tl_path(x2, tmp, "zincar2");
+    put64(aav + 16, x1);
+    put64(aav + 24, "compiler/main.zcr");
+    if (run_write(aav, c2s, env) == 0) { return 1; }
+    put64(aav + 16, zas);
+    put64(aav + 24, c2s);
+    if (run_write(aav, x2, env) == 0) { return 1; }
+    if (tl_chmod_x(x2) != 0) { return 1; }
+
+    let c3s = alloc(512);
+    tl_path(c3s, tmp, "c3.s");
+    let x3 = alloc(512);
+    tl_path(x3, tmp, "zincar3");
+    put64(aav + 16, x2);
+    put64(aav + 24, "compiler/main.zcr");
+    if (run_write(aav, c3s, env) == 0) { return 1; }
+    put64(aav + 16, zas);
+    put64(aav + 24, c3s);
+    if (run_write(aav, x3, env) == 0) { return 1; }
+    if (tl_chmod_x(x3) != 0) { return 1; }
+
+    let b1 = alloc(CAP);
+    let b2 = alloc(CAP);
+    let n1 = tl_read(c2s, b1, CAP - 1);
+    let n2 = tl_read(c3s, b2, CAP - 1);
+    if (n1 < 0 || n1 != n2 || tl_eq(b1, n1, b2, n2) == 0) {
+        tl_err("x86-64 second/third generation assembly differs\n");
+        return 1;
+    }
+
+    let shas = alloc(512);
+    tl_path(shas, tmp, "sha256.s");
+    let shab = alloc(512);
+    tl_path(shab, tmp, "sha256");
+    put64(aav + 16, seed1);
+    put64(aav + 24, "tools/sha256.zcr");
+    if (run_write(aav, shas, env) == 0) { return 1; }
+    put64(aav + 16, seedas);
+    put64(aav + 24, shas);
+    if (run_write(aav, shab, env) == 0) { return 1; }
+    if (tl_chmod_x(shab) != 0) { return 1; }
+
+    let hx = alloc(8 * 8);
+    put64(hx + 0, "/usr/bin/arch");
+    put64(hx + 8, "-x86_64");
+    put64(hx + 16, shab);
+    put64(hx + 24, x1);
+    put64(hx + 32, 0);
+    let hbuf = alloc(1024);
+    let hr = tl_capture(hx, env, hbuf, 1023);
+    if (tl_code(hr) != 0) { return 1; }
+    var hn = tl_len(hr);
+    while (hn > 0 && (get8(hbuf + hn - 1) == 10 || get8(hbuf + hn - 1) == 13)) { hn = hn - 1; }
+    put8(hbuf + hn, 0);
+    tl_out("x86-64=");
+    tl_out(hbuf);
+    tl_out("\n");
+
+    tl_out("[3/3] --opt self-host generation 3 (arm64)\n");
+    let oas = alloc(512);
+    tl_path(oas, out, "zincar-as");
+    let oav = alloc(8 * 8);
+    put64(oav + 0, z1a);
+    put64(oav + 8, "compiler/main.zcr");
+    put64(oav + 16, "--opt");
+    put64(oav + 24, "--target=macos-aarch64");
+    put64(oav + 32, 0);
+    let prev = alloc(512);
+    tl_cat(prev, z1a, "");
+    let first = alloc(512);
+    var g = 0;
+    while (g < 3) {
+        let os = alloc(512);
+        tl_path(os, tmp, "o");
+        var qq = zcr_strlen(os);
+        qq = tl_append_dec(os, qq, g + 1);
+        put8(os + qq, 0);
+        tl_cat(os, os, ".s");
+        let ob = alloc(512);
+        tl_path(ob, tmp, "op");
+        qq = zcr_strlen(ob);
+        qq = tl_append_dec(ob, qq, g + 1);
+        put8(ob + qq, 0);
+
+        put64(oav + 0, prev);
+        put64(oav + 8, "compiler/main.zcr");
+        if (run_write(oav, os, env) == 0) { return 1; }
+        put64(oav + 0, oas);
+        put64(oav + 8, os);
+        put64(oav + 16, "--target=macos-aarch64");
+        put64(oav + 24, 0);
+        if (run_write(oav, ob, env) == 0) { return 1; }
+        if (tl_chmod_x(ob) != 0) { return 1; }
+        if (g == 0) { tl_cat(first, ob, ""); }
+        tl_cat(prev, ob, "");
+        g = g + 1;
+    }
+    let o1s = alloc(512);
+    tl_path(o1s, tmp, "o2.s");
+    let o2s = alloc(512);
+    tl_path(o2s, tmp, "o3.s");
+    let q1 = tl_read(o1s, b1, CAP - 1);
+    let q2 = tl_read(o2s, b2, CAP - 1);
+    if (q1 < 0 || q1 != q2 || tl_eq(b1, q1, b2, q2) == 0) {
+        tl_err("--opt differs for second/third-generation assembly\n");
+        return 1;
+    }
+    tl_out("opt=");
+    let obuf = alloc(1024);
+    hash_of(obuf, sha, first, env);
+    tl_out(obuf);
+    tl_out("\n");
+    return 0;
+}

@@ -1,0 +1,217 @@
+// strbuf — a bounded, NUL-terminated string builder.
+//
+// The handle is a []u8 block with a 16-byte header (len, capacity) followed by the bytes.
+// Memory comes from a region, so the backing store is caller-owned; the builder never
+// allocates behind the caller's back. Every append checks capacity and traps on overflow.
+//
+// This is the explicit alternative to string concatenation: one destination, one capacity,
+// many appends, and a single NUL at finish.
+
+include "../rt/zcr.zcr";
+include "region.zcr";
+
+const STRBUF_HDR = 16;
+const STRBUF_MAX = 1000000000;
+
+fn strbuf_fail() i64 {
+    unsafe {
+        zcr_eprintln("zincar: strbuf overflow");
+        zcr_exit(1);
+    }
+    return 0;
+}
+
+fn strbuf_ok(b: []u8) i64 {
+    if (len(b) < STRBUF_HDR + 1) { return 0; }
+    var n = 0;
+    var cap = 0;
+    unsafe {
+        n = get64(ptr(b) + 0);
+        cap = get64(ptr(b) + 8);
+    }
+    if (cap < 1 || cap > len(b) - STRBUF_HDR) { return 0; }
+    if (n < 0 || n >= cap) { return 0; }
+    return 1;
+}
+
+// Carve a builder with room for cap-1 bytes plus the terminating NUL.
+fn strbuf_new(r: []u8, cap: i64) []u8 {
+    if (cap < 1 || cap > STRBUF_MAX) { return region_fail_u8(); }
+    let b = region_alloc(r, STRBUF_HDR + cap);
+    unsafe {
+        put64(ptr(b) + 0, 0);
+        put64(ptr(b) + 8, cap);
+        put8(ptr(b) + STRBUF_HDR, 0);
+    }
+    return b;
+}
+
+// Use a caller-supplied block as the builder (its capacity is len(buf)-HDR).
+fn strbuf_init(buf: []u8) []u8 {
+    if (len(buf) < STRBUF_HDR + 1) { return region_fail_u8(); }
+    unsafe {
+        put64(ptr(buf) + 0, 0);
+        put64(ptr(buf) + 8, len(buf) - STRBUF_HDR);
+        put8(ptr(buf) + STRBUF_HDR, 0);
+    }
+    return buf;
+}
+
+fn strbuf_len(b: []u8) i64 {
+    if (strbuf_ok(b) == 0) { return region_fail_i64(); }
+    unsafe { return get64(ptr(b) + 0); }
+    return 0;
+}
+
+fn strbuf_capacity(b: []u8) i64 {
+    if (strbuf_ok(b) == 0) { return region_fail_i64(); }
+    unsafe { return get64(ptr(b) + 8); }
+    return 0;
+}
+
+fn strbuf_reset(b: []u8) {
+    if (strbuf_ok(b) == 0) {
+        let z = strbuf_fail();
+        return;
+    }
+    unsafe {
+        put64(ptr(b) + 0, 0);
+        put8(ptr(b) + STRBUF_HDR, 0);
+    }
+}
+
+fn strbuf_truncate(b: []u8, n: i64) {
+    if (strbuf_ok(b) == 0) {
+        let z = strbuf_fail();
+        return;
+    }
+    var cur = 0;
+    unsafe { cur = get64(ptr(b) + 0); }
+    if (n < 0 || n > cur) {
+        let z = strbuf_fail();
+        return;
+    }
+    unsafe {
+        put64(ptr(b) + 0, n);
+        put8(ptr(b) + STRBUF_HDR + n, 0);
+    }
+}
+
+fn strbuf_append(b: []u8, s: str) {
+    if (strbuf_ok(b) == 0) {
+        let z = strbuf_fail();
+        return;
+    }
+    if (s == 0) { return; }
+    var n = 0;
+    unsafe { n = zcr_strlen(s); }
+    var cur = 0;
+    var cap = 0;
+    unsafe {
+        cur = get64(ptr(b) + 0);
+        cap = get64(ptr(b) + 8);
+    }
+    if (cur < 0 || n < 0 || cur + n + 1 > cap) {
+        let z = strbuf_fail();
+        return;
+    }
+    unsafe {
+        zcr_memcpy(ptr(b) + STRBUF_HDR + cur, ptr(s), n);
+        put64(ptr(b) + 0, cur + n);
+        put8(ptr(b) + STRBUF_HDR + cur + n, 0);
+    }
+}
+
+fn strbuf_putc(b: []u8, c: i64) {
+    if (strbuf_ok(b) == 0) {
+        let z = strbuf_fail();
+        return;
+    }
+    var cur = 0;
+    var cap = 0;
+    unsafe {
+        cur = get64(ptr(b) + 0);
+        cap = get64(ptr(b) + 8);
+    }
+    if (cur < 0 || cur + 1 >= cap) {
+        let z = strbuf_fail();
+        return;
+    }
+    unsafe {
+        put8(ptr(b) + STRBUF_HDR + cur, c & 255);
+        put64(ptr(b) + 0, cur + 1);
+        put8(ptr(b) + STRBUF_HDR + cur + 1, 0);
+    }
+}
+
+// Signed decimal. Splitting the magnitude without negating v also covers the i64 minimum.
+fn strbuf_put_i64(b: []u8, v: i64) {
+    if (strbuf_ok(b) == 0) {
+        let z = strbuf_fail();
+        return;
+    }
+    var d: *u8 = 0;
+    unsafe { d = alloc(32); }
+    var n = 0;
+    var x = v;
+    if (x < 0) { strbuf_putc(b, 45); }
+    while (x <= 0 - 10 || x >= 10) {
+        var digit = x % 10;
+        if (digit < 0) { digit = 0 - digit; }
+        unsafe { put8(d + n, 48 + digit); }
+        n = n + 1;
+        x = x / 10;
+    }
+    var digit = x;
+    if (digit < 0) { digit = 0 - digit; }
+    unsafe { put8(d + n, 48 + digit); }
+    n = n + 1;
+    while (n > 0) {
+        n = n - 1;
+        var ch = 0;
+        unsafe { ch = get8(d + n); }
+        strbuf_putc(b, ch);
+    }
+}
+
+// 0x plus lowercase hexadecimal digits. Non-negative values drop leading zeros;
+// negative values show the full 16-digit two's-complement form.
+fn strbuf_put_hex(b: []u8, v: i64) {
+    let digits = "0123456789abcdef";
+    strbuf_append(b, "0x");
+    var start = 60;
+    if (v >= 0) {
+        while (start > 0 && ((v >> start) & 15) == 0) {
+            start = start - 4;
+        }
+    }
+    var shift = start;
+    while (shift >= 0) {
+        let nib = (v >> shift) & 15;
+        var ch = 0;
+        unsafe { ch = digits[nib]; }
+        strbuf_putc(b, ch);
+        shift = shift - 4;
+    }
+}
+
+fn strbuf_put_bool(b: []u8, v: i64) {
+    if (v != 0) {
+        strbuf_append(b, "true");
+    } else {
+        strbuf_append(b, "false");
+    }
+}
+
+// Finish the builder: the bytes are already NUL-terminated at data[len].
+fn strbuf_finish(b: []u8) str {
+    if (strbuf_ok(b) == 0) {
+        let z = strbuf_fail();
+        return 0;
+    }
+    unsafe {
+        let s: str = ptr(b) + STRBUF_HDR;
+        return s;
+    }
+    return 0;
+}

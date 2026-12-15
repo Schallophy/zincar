@@ -1,0 +1,384 @@
+// zjq — a JSON query / formatting tool written in zincar.
+//
+// Features: read stdin or a file, parse one JSON document, fetch a value by -q path, and re-emit
+// it pretty (default) or compact (-c). Numbers are emitted as-is; strings are decoded, canonically
+// escaped and re-emitted (guaranteeing semantic round-trip, not byte round-trip).
+//
+// This is the zincar side of experiments/real-project; ref.c is the behavior-reference version.
+// The contract shared by both sides is written in README.md / FINDINGS.md: error text, offsets,
+// exit codes, empty containers and indentation must all match byte-for-byte.
+
+include "../../lib/io.zcr";
+include "../../lib/readfile.zcr";
+import "jsonchars.zcr";
+import "jsonparse.zcr";
+
+const SRC_CAP   = 262144;          // input limit (bytes)
+const ARENA_CAP = 8388608;         // 8 MiB: nodes + decoded strings
+const OUT_CAP   = 8192;            // streaming output buffer
+
+struct Writer {
+    buf: []u8,
+    n: i64,
+    pretty: i64
+}
+
+// ---------------------------------------------------------------- output
+
+fn w_flush(w: *Writer) {
+    if (w.n > 0) {
+        zcr_write_n(1, ptr(w.buf), w.n);
+        w.n = 0;
+    }
+    return 0;
+}
+
+fn w_ch(w: *Writer, c: i64) {
+    if (w.n >= len(w.buf)) {
+        w_flush(w);
+    }
+    w.buf[w.n] = c;
+    w.n = w.n + 1;
+    return 0;
+}
+
+fn w_indent(w: *Writer, depth: i64) {
+    var i = 0;
+    while (i < depth * 2) {
+        w_ch(w, 32);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn w_bytes(w: *Writer, s: []u8) {
+    var i = 0;
+    while (i < len(s)) {
+        w_ch(w, s[i]);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn w_cstr(w: *Writer, s: str) {
+    var i = 0;
+    while (get8(s + i) != 0) {
+        w_ch(w, get8(s + i));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn w_string(w: *Writer, s: []u8) {
+    w_ch(w, 34);
+    var i = 0;
+    while (i < len(s)) {
+        let c = s[i];
+        if (c == 34) {
+            w_ch(w, 92); w_ch(w, 34);
+        } else if (c == 92) {
+            w_ch(w, 92); w_ch(w, 92);
+        } else if (c == 8) {
+            w_ch(w, 92); w_ch(w, 98);
+        } else if (c == 9) {
+            w_ch(w, 92); w_ch(w, 116);
+        } else if (c == 10) {
+            w_ch(w, 92); w_ch(w, 110);
+        } else if (c == 12) {
+            w_ch(w, 92); w_ch(w, 102);
+        } else if (c == 13) {
+            w_ch(w, 92); w_ch(w, 114);
+        } else if (c < 32) {
+            w_ch(w, 92); w_ch(w, 117); w_ch(w, 48); w_ch(w, 48);
+            w_ch(w, jsonchars::hex_digit(c >> 4));
+            w_ch(w, jsonchars::hex_digit(c & 15));
+        } else {
+            w_ch(w, c);
+        }
+        i = i + 1;
+    }
+    w_ch(w, 34);
+    return 0;
+}
+
+fn w_node(w: *Writer, n: *jsonparse::Node, depth: i64) {
+    let tag = n.tag;
+    if (tag == jsonparse::T_NULL)  { w_cstr(w, "null");  return 0; }
+    if (tag == jsonparse::T_FALSE) { w_cstr(w, "false"); return 0; }
+    if (tag == jsonparse::T_TRUE)  { w_cstr(w, "true");  return 0; }
+    if (tag == jsonparse::T_NUM)   { w_bytes(w, n.text); return 0; }
+    if (tag == jsonparse::T_STR)   { w_string(w, n.text); return 0; }
+
+    if (tag == jsonparse::T_ARR) {
+        var child = n.val;
+        if (child == 0) {
+            w_cstr(w, "[]");
+            return 0;
+        }
+        w_ch(w, 91);
+        var first = 1;
+        while (child != 0) {
+            if (first == 0) {
+                if (w.pretty) { w_ch(w, 44); w_ch(w, 10); w_indent(w, depth + 1); }
+                else { w_ch(w, 44); }
+            } else {
+                if (w.pretty) { w_ch(w, 10); w_indent(w, depth + 1); }
+                first = 0;
+            }
+            w_node(w, child, depth + 1);
+            child = child.next;
+        }
+        if (w.pretty) { w_ch(w, 10); w_indent(w, depth); }
+        w_ch(w, 93);
+        return 0;
+    }
+
+    var pair = n.val;
+    if (pair == 0) {
+        w_cstr(w, "{}");
+        return 0;
+    }
+    w_ch(w, 123);
+    var f = 1;
+    while (pair != 0) {
+        if (f == 0) {
+            if (w.pretty) { w_ch(w, 44); w_ch(w, 10); w_indent(w, depth + 1); }
+            else { w_ch(w, 44); }
+        } else {
+            if (w.pretty) { w_ch(w, 10); w_indent(w, depth + 1); }
+            f = 0;
+        }
+        w_string(w, pair.text);
+        if (w.pretty) { w_ch(w, 58); w_ch(w, 32); }
+        else { w_ch(w, 58); }
+        w_node(w, pair.val, depth + 1);
+        pair = pair.next;
+    }
+    if (w.pretty) { w_ch(w, 10); w_indent(w, depth); }
+    w_ch(w, 125);
+    return 0;
+}
+
+// ---------------------------------------------------------------- path queries
+
+fn obj_get(n: *jsonparse::Node, key: *u8, klen: i64) *jsonparse::Node {
+    if (n.tag != jsonparse::T_OBJ) {
+        return 0;
+    }
+    var m = n.val;
+    while (m != 0) {
+        if (len(m.text) == klen) {
+            if (zcr_strncmp(ptr(m.text), key, klen) == 0) {
+                return m.val;
+            }
+        }
+        m = m.next;
+    }
+    return 0;
+}
+
+fn arr_get(n: *jsonparse::Node, idx: i64) *jsonparse::Node {
+    if (n.tag != jsonparse::T_ARR) {
+        return 0;
+    }
+    var i = 0;
+    var c = n.val;
+    while (c != 0) {
+        if (i == idx) {
+            return c;
+        }
+        i = i + 1;
+        c = c.next;
+    }
+    return 0;
+}
+
+// Return: 1 on success (result written to the out slot), 0 if the path is missing, -1 on a path syntax error.
+// A *jsonparse::Node pointer slot carries the result, so a missing path is not confused with "the value found is null".
+fn walk_path(root: *jsonparse::Node, path: *u8, out: **jsonparse::Node) i64 {
+    var pos = 0;
+    if (get8(path) == 46) {
+        pos = 1;
+    }
+    if (get8(path + pos) == 0) {
+        out[0] = root;
+        return 1;
+    }
+    var cur = root;
+    while (1) {
+        let c = get8(path + pos);
+        if (c == 91) {
+            pos = pos + 1;
+            if (jsonchars::is_digit(get8(path + pos)) == 0) {
+                return 0 - 1;
+            }
+            var idx = 0;
+            while (jsonchars::is_digit(get8(path + pos))) {
+                let d = get8(path + pos) - 48;
+                if (idx > 922337203685477580 || (idx == 922337203685477580 && d > 7)) {
+                    return 0 - 1;
+                }
+                idx = idx * 10 + d;
+                pos = pos + 1;
+            }
+            if (get8(path + pos) != 93) {
+                return 0 - 1;
+            }
+            pos = pos + 1;
+            cur = arr_get(cur, idx);
+            if (cur == 0) {
+                return 0;
+            }
+        } else {
+            let start = pos;
+            while (1) {
+                let k = get8(path + pos);
+                if (k == 0 || k == 46 || k == 91) {
+                    break;
+                }
+                pos = pos + 1;
+            }
+            if (pos == start) {
+                return 0 - 1;
+            }
+            cur = obj_get(cur, path + start, pos - start);
+            if (cur == 0) {
+                return 0;
+            }
+        }
+        let t = get8(path + pos);
+        if (t == 0) {
+            out[0] = cur;
+            return 1;
+        }
+        if (t == 46) {
+            pos = pos + 1;
+            if (get8(path + pos) == 0) {
+                return 0 - 1;
+            }
+            continue;
+        }
+        if (t == 91) {
+            continue;
+        }
+        return 0 - 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- input / entry
+
+fn usage() {
+    zcr_eprintln("usage: zjq [-c] [-p] [-q PATH] [FILE]");
+    return 0;
+}
+
+fn main(h, sp) i64 {
+    var compact = 0;
+    var path: *u8 = 0;
+    var file: str = 0;
+    var dashdash = 0;
+
+    let argc = zcr_argc(sp);
+    var ai = 1;
+    while (ai < argc) {
+        let a = zcr_argv(sp, ai);
+        if (dashdash == 0 && get8(a) == 45 && get8(a + 1) != 0) {
+            if (zcr_strcmp(a, "-c") == 0) {
+                compact = 1;
+            } else if (zcr_strcmp(a, "-p") == 0) {
+                compact = 0;
+            } else if (zcr_strcmp(a, "-q") == 0) {
+                ai = ai + 1;
+                if (ai >= argc) {
+                    usage();
+                    return 2;
+                }
+                path = zcr_argv(sp, ai);
+            } else if (zcr_strcmp(a, "--") == 0) {
+                dashdash = 1;
+            } else if (zcr_strcmp(a, "-h") == 0 || zcr_strcmp(a, "--help") == 0) {
+                zcr_println("usage: zjq [-c] [-p] [-q PATH] [FILE]");
+                return 0;
+            } else {
+                usage();
+                return 2;
+            }
+        } else {
+            if (file != 0) {
+                usage();
+                return 2;
+            }
+            unsafe { file = a; }  // argv entries are NUL-terminated
+        }
+        ai = ai + 1;
+    }
+
+    let src: []u8 = alloc(SRC_CAP);
+    var n = 0;
+    var from_stdin = 0;
+    if (file == 0) {
+        from_stdin = 1;
+    } else if (zcr_strcmp(file, "-") == 0) {
+        from_stdin = 1;
+    }
+    if (from_stdin) {
+        n = io_read_all(0, src);
+    } else {
+        n = fl_get(file, src);
+    }
+    if (n == IO_TOO_LARGE) {
+        zcr_eprintln("zjq: input too large (max 262144 bytes)");
+        return 2;
+    }
+
+    if (n < 0) {
+        zcr_eprint("zjq: cannot read ");
+        if (from_stdin) { zcr_eprint("stdin"); } else { zcr_eprint(file); }
+        sys_write(2, "\n", 1);
+        return 2;
+    }
+
+    let arena: []u8 = alloc(ARENA_CAP);
+    match (jsonparse::parse(src[0..n], arena)) {
+        case Ok(root) { return write_query(root, path, compact); }
+        case Err(offset, message) {
+            zcr_eprint("zjq: parse error at offset ");
+            zcr_eputn(offset);
+            zcr_eprint(": ");
+            zcr_eprintln(message);
+            return 1;
+        }
+    }
+}
+
+fn write_query(root: *jsonparse::Node, path: *u8, compact: i64) i64 {
+    var selected = root;
+    if (path != 0) {
+        let slot: **jsonparse::Node = alloc(sizeof(*jsonparse::Node));
+        let ok = walk_path(root, path, slot);
+        if (ok < 0) {
+            zcr_eprint("zjq: invalid path: ");
+            zcr_eprint(path);
+            sys_write(2, "\n", 1);
+            return 2;
+        }
+        if (ok == 0) {
+            zcr_eprint("zjq: path not found: ");
+            zcr_eprint(path);
+            sys_write(2, "\n", 1);
+            return 3;
+        }
+        selected = slot[0];
+    }
+
+    let wbuf: []u8 = alloc(OUT_CAP);
+    let wr: *Writer = alloc(sizeof(Writer));
+    wr.buf = wbuf;
+    wr.n = 0;
+    wr.pretty = 1 - compact;
+    w_node(wr, selected, 0);
+    w_ch(wr, 10);
+    w_flush(wr);
+    return 0;
+}

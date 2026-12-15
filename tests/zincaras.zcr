@@ -1,0 +1,464 @@
+// zincaras.zcr — S6: the assembler, written in zincar itself.
+//
+// Replaces tests/zincaras.sh. Linux-only: the produced ELF has to be executed.
+//
+//   - golden ELF hashes for fixed .cas inputs;
+//   - golden diagnostics for inputs that must be rejected;
+//   - end to end: the generated ELF really runs;
+//   - determinism: the same input twice gives the same bytes.
+
+include "lib/suite.zcr";
+include "../lib/env.zcr";
+
+const CAP = 4194304;
+const HASH_CAP = 256;
+
+fn za_count_nl(buf, n) i64 {
+    var i = 0;
+    var c = 0;
+    while (i < n) {
+        if (get8(buf + i) == 10) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn za_hash(sha, path, out, env) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, sha);
+    put64(av + 8, path);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, HASH_CAP - 1);
+    if (tst_code(r) != 0) { return 0 - 1; }
+    let n = tst_trim_nl(out, tst_len(r));
+    put8(out + n, 0);
+    return n;
+}
+
+fn za_build_sha(z1, zas, tflag, cas, bin, env, buf, cap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, "tools/sha256.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    var r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(cas, buf, tst_len(r), env) != 0) { return 0; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(bin, buf, tst_len(r), env) != 0) { return 0; }
+    if (tst_chmod_x(bin) != 0) { return 0; }
+    return 1;
+}
+
+fn za_cmp_hash(st, label, h, golden, bytes, env, upd, gbuf, gcap) i64 {
+    if (upd == 1) {
+        tst_mkdir_parent(golden);
+        let wb = alloc(256);
+        var wp = tst_append(wb, 0, h);
+        put8(wb + wp, 10);
+        if (tst_write_n(golden, wb, wp + 1, env) != 0) {
+            tst_bad(st, "cannot update the golden");
+            return 0;
+        }
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out(label);
+        tst_out(" (golden updated, ");
+        tst_putn(bytes);
+        tst_out(" bytes)\n");
+        return 0;
+    }
+    var gn = tst_read(golden, gbuf, gcap);
+    gn = tst_trim_nl(gbuf, gn);
+    put8(gbuf + gn, 0);
+    let hn = zcr_strlen(h);
+    if (gn >= 0 && gn == hn && tst_eq(gbuf, gn, h, hn) == 1) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out(label);
+        tst_out(" (");
+        tst_putn(bytes);
+        tst_out(" bytes)\n");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": ELF hash differs (got ");
+        tst_out(h);
+        tst_out(")\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+fn za_cmp_elf(st, zas, sha, src, got, tflag, golden, label, env, buf, cap, rdbuf, gbuf, gcap, upd) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, zas);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": assembly failed: ");
+        tst_outn(buf, tst_first_line(buf, tst_len(r)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    if (tst_write_n(got, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the ELF");
+        return 0;
+    }
+    let bytes = tst_read(got, rdbuf, cap);
+    let h = alloc(HASH_CAP);
+    if (za_hash(sha, got, h, env) != 64) {
+        tst_bad(st, "cannot hash the ELF");
+        return 0;
+    }
+    return za_cmp_hash(st, label, h, golden, bytes, env, upd, gbuf, gcap);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: zincaras.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let osb = alloc(256);
+    let osav = alloc(4 * 8);
+    put64(osav + 0, "/usr/bin/uname");
+    put64(osav + 8, "-s");
+    put64(osav + 16, 0);
+    let osr = tst_capture(osav, env, osb, 255);
+    let osn = tst_trim_nl(osb, tst_len(osr));
+    if (osn != 5 || tst_eq(osb, 5, "Linux", 5) == 0) {
+        tst_out("ZINCARAS SKIP: requires a Linux host to execute x86-64 ELF\n");
+        return 0;
+    }
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+    let lflag = alloc(256);
+    tst_cat(lflag, "--target=", "linux-x86_64");
+    let upd = env_get(sp, "UPDATE") == "1";
+
+    let buf = alloc(CAP);
+    let rbuf = alloc(CAP);
+    let gbuf = alloc(65536);
+    let got = alloc(1024);
+    tst_path(got, scratch, "got.elf");
+    let neg = alloc(1024);
+    tst_path(neg, scratch, "neg.cas");
+    let shacas = alloc(1024);
+    tst_path(shacas, scratch, "sha256.cas");
+    let shabin = alloc(1024);
+    tst_path(shabin, scratch, "sha256.bin");
+    let av = alloc(6 * 8);
+
+    tst_out("[1/6] Building: seed1 / seed-as -> zincar-as\n");
+    var built = 0;
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        built = za_build_sha(z1, zas, tflag, shacas, shabin, env, buf, CAP - 1);
+    }
+    if (built == 0) {
+        tst_bad(st, "Failed to build compiler/as.zcr or the seed tool");
+        return tst_summary(st, "S6");
+    }
+    let asn = tst_read("compiler/as.zcr", buf, CAP - 1);
+    tst_out("  \x1b[32m✓\x1b[0m compiler/as.zcr compiled successfully (");
+    tst_putn(za_count_nl(buf, asn));
+    tst_out(" lines; Python only compiles the seed)\n");
+    put64(st, get64(st) + 1);
+
+    tst_out("[2/6] golden: handwritten test cases for asm0\n");
+    let cases = alloc(4 * 8);
+    put64(cases + 0, "asm0/hello.cas");
+    put64(cases + 8, "asm0/semi.cas");
+    put64(cases + 16, "asm0/sum.cas");
+    var i = 0;
+    while (i < 3) {
+        let src = get64(cases + i * 8);
+        let b = tst_basename(src);
+        var bn = zcr_strlen(b);
+        if (bn > 4) { bn = bn - 4; }
+        let base = alloc(64);
+        zcr_memcpy(base, b, bn);
+        put8(base + bn, 0);
+        let golden = alloc(1024);
+        var g = tst_append(golden, 0, "tests/golden/zincaras/x86_64/elf/");
+        g = tst_append(golden, g, base);
+        g = tst_append(golden, g, ".sha256");
+        put8(golden + g, 0);
+        let label = alloc(64);
+        var lp = tst_append(label, 0, base);
+        lp = tst_append(label, lp, ".cas");
+        put8(label + lp, 0);
+        za_cmp_elf(st, zas, shabin, src, got, lflag, golden, label, env, buf, CAP - 1, rbuf, gbuf, 65535, upd);
+        i = i + 1;
+    }
+
+    tst_out("[3/6] golden: escape / negative offset / large immediate / condition codes\n");
+    let allpy = alloc(1024);
+    tst_path(allpy, scratch, "mkall.py");
+    let allcas = alloc(1024);
+    tst_path(allcas, scratch, "all.cas");
+    let allsrc = "import sys\nbs = \"\".join(\"\\\\x%02x\" % i for i in range(256))\nopen(sys.argv[1], \"w\", encoding=\"latin-1\").write(\n    \"\\n    mov eax, 1\\n    mov edi, 1\\n    mov esi, tab\\n    mov edx, 256\\n\"\n    \"    syscall\\n    mov eax, 60\\n    xor edi, edi\\n    syscall\\n\"\n    '.data\\ntab:\\n    .ascii \"%s\"\\n' % bs)\n";
+    if (tst_write_str(allpy, allsrc, env) != 0) {
+        tst_bad(st, "cannot write the escape-table generator");
+        return tst_summary(st, "S6");
+    }
+    let allav = alloc(4 * 8);
+    put64(allav + 0, py);
+    put64(allav + 8, allpy);
+    put64(allav + 16, allcas);
+    put64(allav + 24, 0);
+    if (tst_run_quiet(allav, env) != 0) {
+        tst_bad(st, "cannot generate all.cas");
+        return tst_summary(st, "S6");
+    }
+    za_cmp_elf(st, zas, shabin, allcas, got, lflag, "tests/golden/zincaras/x86_64/elf/all.sha256", "Escape table: 256 bytes", env, buf, CAP - 1, rbuf, gbuf, 65535, upd);
+
+    let mixcas = alloc(1024);
+    tst_path(mixcas, scratch, "mix.cas");
+    let mix = "    mov rax, 0x7fffffffffffffff\n    mov rbx, -9223372036854775807\n    mov r10, 1234567890123\n    mov r8d, 4294967295\n    mov r9, 1\nL1:\n    add rax, 127\n    sub rax, 128\n    and rbx, -1\n    or rbx, 1\n    xor rbx, 0x1000\n    cmp rax, rbx\n    test rax, rax\n    test rbx, rbx\n    sete al\n    setne al\n    setl al\n    setle al\n    setg al\n    setge al\n    setb al\n    setbe al\n    seta al\n    setae al\n    movzx rcx, byte [rsp + -8]\n    movzx rdx, byte [rbp]\n    lea rsi, [rsp - 128]\n    mov [rsp + -16], rcx\n    mov [rsp + 127], dl\n    mov [rsp], al\n    mov [rsp + 8], -1\n    imul rax, rbx\n    idiv rbx\n    div rbx\n    neg rax\n    not rax\n    inc rax\n    dec rax\n    shl rax, 3\n    shr rax, cl\n    sar rax, 63\n    push rax\n    pop rax\n    jmp L2\nL2:\n    je L2\n    jne L2\n    jl L2\n    jle L2\n    jg L2\n    jge L2\n    call L2\n    cqo\n    syscall\n    ret\n.data\n    .byte 1, -1, 127\n    .long 1, -1, 0x7fffffff\n    .quad 1, -1, 0x7fffffffffffffff\n    .zero 7\n";
+    if (tst_write_str(mixcas, mix, env) != 0) {
+        tst_bad(st, "cannot write mix.cas");
+        return tst_summary(st, "S6");
+    }
+    za_cmp_elf(st, zas, shabin, mixcas, got, lflag, "tests/golden/zincaras/x86_64/elf/mix.sha256", "All instructions / positive and negative immediates / three data widths", env, buf, CAP - 1, rbuf, gbuf, 65535, upd);
+
+    tst_out("[4/6] Scale: compiler compiles itself / assembler assembles itself\n");
+    let maincas = alloc(1024);
+    tst_path(maincas, scratch, "main.cas");
+    put64(av + 0, z1);
+    put64(av + 8, "compiler/main.zcr");
+    put64(av + 16, lflag);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    var r = tst_capture(av, env, buf, CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(maincas, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot compile compiler/main.zcr");
+        return tst_summary(st, "S6");
+    }
+    za_cmp_elf(st, zas, shabin, maincas, got, lflag, "tests/golden/zincaras/x86_64/elf/main.sha256", "main.cas (compiler compiles itself)", env, buf, CAP - 1, rbuf, gbuf, 65535, upd);
+
+    let ascas = alloc(1024);
+    tst_path(ascas, scratch, "as.cas");
+    put64(av + 0, z1);
+    put64(av + 8, "compiler/as.zcr");
+    put64(av + 16, lflag);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    r = tst_capture(av, env, buf, CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(ascas, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot compile compiler/as.zcr");
+        return tst_summary(st, "S6");
+    }
+    za_cmp_elf(st, zas, shabin, ascas, got, lflag, "tests/golden/zincaras/x86_64/elf/as.sha256", "assembly of as.zcr (assembler assembling itself)", env, buf, CAP - 1, rbuf, gbuf, 65535, upd);
+
+    tst_out("[5/6] What should be rejected must be rejected; diagnostics match golden\n");
+    let bodies = alloc(8 * 8);
+    put64(bodies + 0, "    foo rax\n");
+    put64(bodies + 8, "    mov rax, nope\n");
+    put64(bodies + 16, "    mov rax\n");
+    put64(bodies + 24, "    push eax\n");
+    put64(bodies + 32, "    mov rax, [1 + 2]\n");
+    put64(bodies + 40, "    .ascii \"\\q\"\n");
+    put64(bodies + 48, "    .ascii hello\n");
+    put64(bodies + 56, "    add eax, rbx\n");
+    let labels = alloc(8 * 8);
+    put64(labels + 0, "unknown instruction");
+    put64(labels + 8, "undefined symbol");
+    put64(labels + 16, "one operand short");
+    put64(labels + 24, "push accepts only 64-bit");
+    put64(labels + 32, "Memory base must be a register");
+    put64(labels + 40, "Unknown escape");
+    put64(labels + 48, ".ascii has no quotes");
+    put64(labels + 56, "Register width mismatch");
+    let files = alloc(8 * 8);
+    put64(files + 0, "unknown_insn");
+    put64(files + 8, "undefined_symbol");
+    put64(files + 16, "missing_operand");
+    put64(files + 24, "push32");
+    put64(files + 32, "bad_mem");
+    put64(files + 40, "bad_escape");
+    put64(files + 48, "ascii_no_quote");
+    put64(files + 56, "width_mismatch");
+
+    i = 0;
+    while (i < 8) {
+        let label = get64(labels + i * 8);
+        let body = get64(bodies + i * 8);
+        if (tst_write_str(neg, body, env) != 0) {
+            tst_bad(st, "cannot write neg.cas");
+            return tst_summary(st, "S6");
+        }
+        put64(av + 0, zas);
+        put64(av + 8, neg);
+        put64(av + 16, lflag);
+        put64(av + 24, 0);
+        let rr = tst_capture_all(av, env, buf, CAP - 1);
+        let rc = tst_code(rr);
+        let rn = tst_len(rr);
+        let golden = alloc(1024);
+        var g = tst_append(golden, 0, "tests/golden/zincaras/x86_64/err/");
+        g = tst_append(golden, g, get64(files + i * 8));
+        g = tst_append(golden, g, ".err");
+        put8(golden + g, 0);
+        if (rc == 0) {
+            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out(label);
+            tst_out(": accepted\n");
+            put64(st + 8, get64(st + 8) + 1);
+        } else if (upd == 1) {
+            tst_mkdir_parent(golden);
+            if (tst_write_n(golden, buf, rn, env) != 0) {
+                tst_bad(st, "cannot update the golden");
+            } else {
+                put64(st, get64(st) + 1);
+                tst_out("  \x1b[32m✓\x1b[0m ");
+                tst_out(label);
+                tst_out(" (golden diagnostics updated)\n");
+            }
+        } else {
+            let gn = tst_read(golden, gbuf, 65535);
+            if (gn >= 0 && gn == rn && tst_eq(gbuf, gn, buf, rn) == 1) {
+                tst_ok(st, label);
+            } else {
+                tst_out("  \x1b[31m✗\x1b[0m ");
+                tst_out(label);
+                tst_out(": diagnostics differ from golden\n");
+                put64(st + 8, get64(st + 8) + 1);
+            }
+        }
+        i = i + 1;
+    }
+
+    tst_out("[6/6] End-to-end: the generated ELF must actually run\n");
+    let runp = alloc(1024);
+    tst_path(runp, scratch, "sum.elf");
+    put64(av + 0, zas);
+    put64(av + 8, "asm0/sum.cas");
+    put64(av + 16, lflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(runp, buf, tst_len(r), env) != 0 || tst_chmod_x(runp) != 0) {
+        tst_bad(st, "sum.cas: assembly failed");
+    } else {
+        put64(av + 0, runp);
+        put64(av + 8, 0);
+        let rc = tst_run_quiet(av, env);
+        if (rc == 86) {
+            tst_ok(st, "sum.cas exit code=86");
+        } else {
+            tst_out("  \x1b[31m✗\x1b[0m sum.cas exit code ");
+            tst_putn(rc);
+            tst_out(", expected 86\n");
+            put64(st + 8, get64(st + 8) + 1);
+        }
+    }
+
+    let hbin = alloc(1024);
+    tst_path(hbin, scratch, "hello.elf");
+    put64(av + 0, zas);
+    put64(av + 8, "asm0/hello.cas");
+    put64(av + 16, lflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(hbin, buf, tst_len(r), env) != 0 || tst_chmod_x(hbin) != 0) {
+        tst_bad(st, "hello.cas: assembly failed");
+    } else {
+        put64(av + 0, hbin);
+        put64(av + 8, 0);
+        let rr = tst_capture(av, env, buf, CAP - 1);
+        let hn = tst_trim_nl(buf, tst_len(rr));
+        if (tst_eq(buf, hn, "hello, world", 12) == 1) {
+            tst_ok(st, "hello.cas output is byte-for-byte correct");
+        } else {
+            tst_out("  \x1b[31m✗\x1b[0m hello.cas output: ");
+            tst_outn(buf, hn);
+            tst_out("\n");
+            put64(st + 8, get64(st + 8) + 1);
+        }
+    }
+
+    let sbin = alloc(1024);
+    tst_path(sbin, scratch, "semi.elf");
+    put64(av + 0, zas);
+    put64(av + 8, "asm0/semi.cas");
+    put64(av + 16, lflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(sbin, buf, tst_len(r), env) != 0 || tst_chmod_x(sbin) != 0) {
+        tst_bad(st, "semi.cas: assembly failed");
+    } else {
+        put64(av + 0, sbin);
+        put64(av + 8, 0);
+        let rr = tst_capture(av, env, buf, CAP - 1);
+        let sn = tst_trim_nl(buf, tst_len(rr));
+        if (tst_eq(buf, sn, ";!", 2) == 1) {
+            tst_ok(st, "semi.cas: the semicolon inside quotes was not treated as a comment");
+        } else {
+            tst_out("  \x1b[31m✗\x1b[0m semi.cas output: [");
+            tst_outn(buf, sn);
+            tst_out("]\n");
+            put64(st + 8, get64(st + 8) + 1);
+        }
+    }
+
+    tst_out("Additional: determinism (same input twice, bytes must be identical)\n");
+    let d1 = alloc(1024);
+    tst_path(d1, scratch, "d1.elf");
+    let d2 = alloc(1024);
+    tst_path(d2, scratch, "d2.elf");
+    put64(av + 0, zas);
+    put64(av + 8, "asm0/sum.cas");
+    put64(av + 16, lflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, CAP - 1);
+    var det = 0;
+    if (tst_code(r) == 0 && tst_write_n(d1, buf, tst_len(r), env) == 0) { det = 1; }
+    if (det == 1) {
+        put64(av + 0, zas);
+        put64(av + 8, "asm0/sum.cas");
+        put64(av + 16, lflag);
+        put64(av + 24, 0);
+        r = tst_capture(av, env, buf, CAP - 1);
+        if (tst_code(r) != 0 || tst_write_n(d2, buf, tst_len(r), env) != 0) { det = 0; }
+    }
+    if (det == 1) {
+        let na = tst_read(d1, buf, CAP - 1);
+        let nb = tst_read(d2, rbuf, CAP - 1);
+        if (na >= 0 && nb >= 0 && tst_eq(buf, na, rbuf, nb) == 1) {
+            tst_ok(st, "Two builds are byte-for-byte identical");
+        } else {
+            tst_bad(st, "Generated results differ between the two runs");
+        }
+    } else {
+        tst_bad(st, "determinism check could not assemble sum.cas");
+    }
+
+    return tst_summary(st, "S6");
+}

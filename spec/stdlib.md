@@ -1,0 +1,392 @@
+# zincar standard library (v0)
+
+This file answers exactly one question: **what belongs in the standard library, and what does not.**
+
+The criterion is not "is it useful", but "who pays for it".
+
+---
+
+## 1. The cost model: the standard library bears interest in a bootstrap language
+
+C's standard library is shared: `printf` lives in libc, a hundred programs link it, and only one copy is stored on disk.
+zincar has no such thing — **`include` is textual expansion**, equivalent to full static linking, and with no
+dead code elimination and no conditional compilation.
+
+Measured (`tests/stdlib.sh` re-measures it):
+
+| Measure | Value |
+|---|---|
+| A program with only `return 0`, after including rt | **262 lines of IR, 20 functions** |
+| Delete 8 lines from rt (two printlns) | the product loses **18 lines of IR** |
+| Conversion | **1 line of zincar source ≈ 2.25 lines of IR** |
+| In the product of `hello.zcr` (20 lines), the share of rt | **over 90%** |
+
+Conclusion: **every line the standard library adds, every program that includes it pays for in full.** Small programs pay the
+most — the few lines they really use are buried in the hundreds they do not.
+
+This is not a defect, it is the price of freestanding (see the four hard constraints in the README). Since it cannot be avoided,
+do the accounting clearly, then draw the line by the numbers.
+
+---
+
+## 2. Two directories, one rule
+
+| Directory | What it is | Admission bar |
+|---|---|---|
+| `rt/` | the compiler runtime | the compiler itself **has a call site** (or is called by another function inside rt) |
+| `lib/` | the user standard library | the compiler **uses none of it** |
+
+The rule is only one, but it has two directions; missing either one makes it fail:
+
+- A function nobody uses is not allowed to linger in `rt` — otherwise the compiler carries it for nothing.
+- The compiler is not allowed to depend on `lib` — otherwise the layering is reversed, and a change to lib hangs the compiler.
+
+Both are checked automatically in section 2 of `tests/stdlib.zcr`: count the call sites in `compiler/*.zcr`;
+if there are none it reports "it belongs in lib"; conversely it checks whether any function in `lib/*.zcr` is called by the compiler.
+`tests/data.zcr` exercises the data abstractions themselves.
+
+**"Short, so put it in rt" is wrong.** The criterion is who uses it, not how short the code is.
+`zcr_println` is only four lines, but the compiler never outputs "a line ending in a newline" (it outputs a product,
+and the newline is decided by the product format), so it is in `lib`.
+
+Conversely, `lib/io.zcr` currently has only **one function**; that is not being lazy, it is the admission bar doing its job:
+right now only that one function satisfies both "users want it" and "the compiler does not".
+
+---
+
+## 3. Output: four layers, each doing one thing
+
+```
+Layer 0   sys_write(fd, p, n)       the syscall itself, doing nothing
+Layer 1   zcr_write_n(fd, p, n)     range + short-write handling (loop until written)
+Layer 2   zcr_print / zcr_putn / zcr_putc     value → byte, no format string
+Layer 3   consecutive calls          concatenation
+```
+
+The key of layer 2 is **taking values, not format strings**. So each function's implementation length is countable:
+
+| Function | What it does | Size |
+|---|---|---|
+| `zcr_print(s)` | NUL-terminated string | 1 line (`strlen` + `zcr_write_n`) |
+| `zcr_putn(n)` | decimal i64, full range | 30 lines (including `-2^63`) |
+| `zcr_putc(c)` | a single byte | 5 lines |
+
+Forty lines cover 99% of "printing program output".
+
+Layer 3 provides no function. **Concatenation is consecutive calls**:
+
+```c
+zcr_print("sum = ");
+zcr_putn(a + b);
+zcr_println("");
+```
+
+With no format strings, there is no room for bugs like "the format string does not match the arguments" — they are
+checkable by the compiler at compile time, not discovered at runtime.
+
+---
+
+## 4. Why there is no printf
+
+**First, v0 cannot write it.** `printf("%d %d", a, b)` needs variadic arguments, but v0's signature is
+fixed-length — the parameter list is written into the function header, and the callee has no args array to walk. This is not
+"not implemented for now", it does not exist at the language level. (The **number** of arguments has no limit: from the 7th on it goes on the stack,
+and x86-64 SysV supports that anyway. What is missing is "the count is only known at runtime".)
+
+**Second, even if it could be written, it should not be written that way.** printf welds three things into one function:
+
+| What it is doing | Its cost | Where it lands in v0 |
+|---|---|---|
+| Interpret the format string | walk the string once per call | **compile time, disappears** |
+| Walk the variadic arguments | walk the stack at runtime | **disappears** (the signature is the parameter list) |
+| Value → byte | a piece of code per specifier | runtime, one function per type |
+
+The first two account for nine-tenths of printf's complexity. In v0 their cost is zero — not optimized away,
+the language simply gives them no reason to exist.
+
+A normal-sized printf: format-string parsing ~80 lines, specifier dispatch ~50 lines, width/precision/padding
+~80 lines, variadic arguments ~20 lines, floats ~300 lines. And v0 has no floats — **you would pay seven-tenths of the size for a type that does not exist**.
+
+
+**Third, "formatting" is a policy, not a primitive.** To print a `0x` prefix, write `zcr_print("0x")` yourself;
+to pad to a fixed width, compute the digit count yourself. These are application-level decisions; letting the standard library decide for you
+moves a policy explosion into every product.
+
+---
+
+## 5. The writer: caller-owned buffer, one flush path
+
+What really turns "light" into "heavy" is not formatting, but the **syscall**. `zcr_putc` is one allocation + one
+syscall: printing one character takes half a microsecond. For high-frequency output you have to buffer.
+
+`lib/writer.zcr` implements the contract. The handle is a `[]u8` block with a 24-byte header, followed by the data:
+
+```
+w +0    fd
+w +8    capacity
+w +16   length
+w +24   data...
+```
+
+```c
+wr_init(w, fd);      // 0 on success; capacity is len(w)-WR_HDR, must be >= 1
+wr_flush(w);         // write the buffered bytes and reset length; empty flush is a no-op
+wr_byte(w, c);
+wr_bytes(w, s);      // []u8
+wr_str(w, s);
+wr_num(w, n);        // signed i64, including the minimum
+wr_len(w); wr_capacity(w); wr_fd(w);
+```
+
+The why is the same as `region`/`strbuf`: the caller owns the memory, the public functions are safe, and the
+handle is `[]u8` so safe code cannot forge a `*Writer`. There is no zero-capacity/unbuffered mode; a writer with
+no room is a programming error. `wr_flush` delegates the short-write loop to `zcr_write_n`; a failed or partial
+write is fatal instead of silently dropping output.
+
+**Why now:** the second user has appeared (tools/tests that write many small pieces), and the contract was already
+fixed. The backend's specialized `bo_*` buffer stays; replacing 40 hot call sites is a separate optimization, not a
+prerequisite for the user library.
+
+---
+
+## 6. Short writes: it is written only when it is full
+
+`zcr_write_n` must loop writing until all n bytes are written or an error occurs.
+
+The basis is POSIX: `write` allows short writes. Measured: writing 262144 bytes to an unread pipe, the kernel takes
+only 65536 and returns. The compiler's product goes through a pipe exactly (`zincar1 x.zcr | zincaras`), and one short write is
+**silent product truncation** — the assembler mostly still assembles, only a few functions are missing.
+
+This is the same reasoning as `zcr_readfile`'s looping reads. The read half was fixed long ago (A2); the write half
+has had no one to fix it, because "write" looks more like it always succeeds.
+
+**Rule: all output must go through `zcr_write_n`.** The only place that calls `sys_write` directly is
+`zcr_write_n` itself; `wr_flush` in §5 calls it.
+
+---
+
+## 7. Explicitly not done
+
+| Not done | Reason |
+|---|---|
+| Formatting (printf-style) | the compiler does not use it, the examples do not, the only user is "someone in the future"; wait for the third user |
+| The string family (trim / split / search) | same as above. And once they enter rt, the compiler pays for their IR forever |
+| General dynamic arrays / realloc | `lib/vec` and `lib/map` are fixed-capacity region users; resizing and a generic element type wait for a second user |
+| Floating-point formatting | v0 has no floats |
+| Environment mutation (`setenv` / `unsetenv`, a global `environ`) | the entry stack is read-only; replacing entries needs an owned copy, which waits for a real user |
+
+---
+
+## 8. Current state
+
+| File | Lines | Content |
+|---|---|---|
+| `rt/zcr.zcr` | 210 | 17 functions, all with compiler call sites |
+| `rt/str.zcr` | 149 | string concat / equality / order / search |
+| `lib/io.zcr` | 29 | 1 function (`zcr_println`) + include chain (seed-syntax: hello.zcr includes it) |
+| `lib/sliceio.zcr` | 76 | Typed slice I/O, including bounded reads through EOF |
+| `lib/readfile.zcr` | 13 | Read-only file wrapper for bounded reads |
+| `lib/stat.zcr` | 43 | file metadata over the normalized `sys_stat` record |
+| `lib/dir.zcr` | 89 | directory handle over the normalized `sys_getdents` stream |
+| `lib/cwd.zcr` | 39 | current directory over the normalized `sys_getcwd` primitive |
+| `lib/file.zcr` | 94 | whole-file reads/writes and rename over `sys_create`/`sys_open`/`sys_rename` |
+| `lib/region.zcr` | 101 | caller-owned arena; the backing block is allocated in the caller |
+| `lib/vec.zcr` | 140 | fixed-capacity i64 vector on a region |
+| `lib/strbuf.zcr` | 217 | bounded string builder (decimal / hex / bool) |
+| `lib/map.zcr` | 272 | string -> i64 open-addressing map |
+| `lib/path.zcr` | 130 | join / dir / base / ext / absolute checks |
+| `lib/env.zcr` | 96 | environment: count / get / has; borrowed and read-only |
+| `lib/writer.zcr` | 176 | buffered output into a caller-owned []u8 block |
+| `lib/proc.zcr` | 31 | process helpers |
+| `lib/tool.zcr` | 289 | test/tool helpers |
+
+The 17 in `rt`: `zcr_strlen` `zcr_write_n` `zcr_print` `zcr_eprint` `zcr_eprintln`
+`zcr_putn_fd` `zcr_putn` `zcr_eputn` `zcr_putc` `zcr_strncmp` `zcr_memcpy`
+`zcr_memset` `zcr_strcmp` `zcr_readfile` `zcr_exit` `zcr_argc` `zcr_argv`.
+
+Before adding anything, ask two questions, and the order cannot be swapped:
+
+1. **Does the compiler itself need it?** Yes → `rt`.
+2. **Not needed, but users want it?** → `lib`, and it must be a separate file, included on demand.
+
+If both answers are "no", do not write it.
+
+---
+
+## 9. Data abstractions (`lib`)
+
+The first data layer follows one ownership rule: **the backing memory is allocated by the caller**;
+the library only carves bounded blocks out of a `region`. A `region` is itself a `[]u8` with a
+32-byte header (used / capacity). This is not a convenience limit; in v0 `alloc` belongs to the
+function frame, so a library cannot allocate a block and return it safely.
+
+Handles are `[]u8`, never raw pointers, so safe code cannot forge them by passing an integer.
+The library's raw header access is inside `unsafe`; the public functions are ordinary safe
+functions. Capacity is fixed at construction; overflow traps or returns a status (see each API).
+There is no hidden allocation, no realloc, and no destruction: the region owner decides when the
+whole block is reclaimed.
+
+| File | API | Notes |
+|---|---|---|
+| `lib/vec.zcr` | `vec_new`, `vec_push`, `vec_get`, `vec_set`, `vec_pop`, `vec_last`, `vec_clear`, `vec_len`, `vec_capacity` | element type is `i64`; header + `cap*8` bytes |
+| `lib/strbuf.zcr` | `strbuf_new`, `strbuf_init`, `strbuf_append`, `strbuf_putc`, `strbuf_put_i64`, `strbuf_put_hex`, `strbuf_put_bool`, `strbuf_finish`, `strbuf_len`, `strbuf_capacity`, `strbuf_reset`, `strbuf_truncate` | capacity includes the terminating NUL; overflow traps |
+| `lib/map.zcr` | `map_new`, `map_put`, `map_get`, `map_has`, `map_del`, `map_len`, `map_capacity`, `map_clear`, `map_slot_used`, `map_key_at`, `map_val_at`, `map_next` | key is a borrowed `str`; value is `i64`; empty key allowed, null key rejected; open addressing + tombstones; no resize |
+| `lib/path.zcr` | `path_is_abs`, `path_base`, `path_ext`, `path_dir`, `path_join` | pure string operations; functions that produce a new string write into a caller `[]u8` |
+
+Example (the public functions are callable from `--safe` code; only the backing `alloc` is unsafe):
+
+```c
+var r: []u8 = 0;
+unsafe { r = alloc(65536); }
+region_init(r);
+
+let sb = strbuf_new(r, 64);
+strbuf_append(sb, "count=");
+strbuf_put_i64(sb, 42);
+let text = strbuf_finish(sb);       // "count=42"
+
+let m = map_new(r, 16);
+map_put(m, "a", 1);
+let v = map_get(m, "a", 0);        // 1
+```
+
+The map does not copy keys: a key must outlive the map (a literal, a caller buffer, or another
+region block). Iteration is explicit: `map_next(m, start)` returns the next used slot, and
+`map_key_at` / `map_val_at` read it. This avoids function pointers and closures, which v0 does
+not have.
+
+---
+
+## 10. Environment access (`lib/env.zcr`)
+
+The process environment is a **borrowed, read-only** block in the initial stack. The file exposes three functions:
+
+| Function | Returns |
+|---|---|
+| `env_count(sp)` | number of `KEY=VALUE` entries |
+| `env_get(sp, key)` | `str` pointing at the value, or `0` when the key is absent |
+| `env_has(sp, key)` | `1` / `0`; an empty value still counts as present |
+
+`sp` is the second hidden parameter of `main(hp, sp)`. v0 has no global `environ`, so the caller threads
+`sp` explicitly; the layout is the entry stack already used by `zcr_argc` / `zcr_argv`:
+
+```
+[sp]                 argc
+sp + 8 + i * 8       argv[i]
+sp + 16 + argc * 8   envp[0]
+...                  "KEY=VALUE" pointers, terminated by NULL
+```
+
+Nothing is copied or allocated: every returned `str` points into the stack block and lives as long as the
+process. There is no setter, no `setenv`/`unsetenv`, and no ownership to hand back.
+
+The key is the name only, without `=`. A null key returns `0`; an empty key is legal and only matches an
+entry whose first byte is `=`. An empty value (`"KEY="`) is the empty string, distinguishable from a
+missing key (`0`). A value may contain `=`; only the first one separates key from value. `tests/env.zcr`
+pins these boundaries down, including a child process with a crafted `envp`.
+
+`sp` is a raw entry-stack address. `0` and negative values are treated as an empty environment; any other
+invalid address is undefined and may fault. Pass the `sp` that `main(hp, sp)` received.
+
+## 11. Slice I/O (`lib/sliceio.zcr`)
+
+This lives in its own file: `lib/io.zcr` is included by `examples/hello.zcr`, and the frozen
+Python seed compiler only parses the anchor-era syntax (no parameter annotations, no return
+types). The slice API needs typed `[]u8` parameters, so it cannot share that file until the
+seed is rebaselined.
+
+`io_read(fd, buf: []u8)`, `io_write(fd, buf: []u8)` and `io_write_all(fd, buf: []u8)` take the
+slice; the address is derived inside one `unsafe { ... }` block, so a `--safe` program never
+names a pointer. The return value is the syscall's: bytes transferred, or the negative errno.
+
+- `io_read` / `io_write` are one call each; a short write is reported as-is.
+- `io_read_all(fd, buf)` reads through EOF or returns a negative errno. It retries
+  `EINTR`; an exactly full slice succeeds if the next read reaches EOF. If there is
+  another byte, it is consumed into private scratch and the result is `IO_TOO_LARGE`
+  (-34). This probe happens even for an empty slice. The caller still owns the descriptor.
+- `lib/readfile.zcr` exposes `fl_get(path, buf)` on top of the same loop and closes
+  its own descriptor. `lib/file.zcr` still provides `fl_get` through its include.
+- `io_write_all` retries the remaining tail after a short write and retries `EINTR`; any other
+  error stops and returns it.
+- The one-call read/write and `io_write_all` return 0 for an empty slice without a syscall.
+- `examples/io.zcr` is the `--safe` acceptance case: one `unsafe { alloc }` for the buffer,
+  everything else passes `[]u8`. `tests/io.zcr` feeds it a pipe and checks the echo, the short
+  read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
+  negative errno on a closed descriptor.
+
+## 12. File metadata (`lib/stat.zcr`)
+
+`st_mode`, `st_size`, `st_mtime`, `st_nsec`, `is_dir` and `is_file` wrap `sys_stat`.
+The 32-byte record (mode / size / mtime sec / nsec) is the IR contract; the raw call and the
+record stay inside one unsafe block per wrapper, so a `--safe` caller passes a path and gets
+an i64 (negative = errno). `examples/stat.zcr` is the safe acceptance case; `tests/stat.zcr`
+covers a regular file, a directory, a missing path and nanoseconds.
+
+The primitive is the first **normalized** entry in the syscall table: one IR name, while each
+backend copies the four fields out of its own target structure (Linux `stat`, Darwin
+`stat64`).
+
+## 13. Directory listing (`lib/dir.zcr`)
+
+`dr_init(h, path, buf)` opens the directory and stores fd/buffer/capacity in the caller's 48-byte
+handle; `dr_next` refills through `sys_getdents` when the buffer is exhausted and walks the packed
+`[namelen][type][name][NUL]` stream; `dr_name`/`dr_type` describe the current entry, `dr_name_is`
+compares it, and `dr_close` closes the fd. The raw calls and byte reads sit in unsafe blocks, so a
+`--safe` caller only passes slices. Types keep the shared BSD/Linux `DT_*` values (4 directory,
+8 regular file, 10 symlink, 0 unknown). `examples/dir.zcr` is the safe acceptance case;
+`tests/dir.zcr` checks the raw stream on a directory it creates, the handle API and the safe caller.
+
+## 14. Current directory (`lib/cwd.zcr`)
+
+`cw_get(out)` returns the length of the absolute path it wrote into `out` (excluding the NUL), or a
+negative errno; `cw_str(out)` is the `str` view of the same buffer. Both refuse a buffer below
+1024 bytes: macOS' `F_GETPATH` always writes `PATH_MAX`, and the primitive enforces the same
+minimum on every target, so a `--safe` caller never has to know which target it runs on.
+`examples/cwd.zcr` is the safe acceptance case; `tests/cwd.zcr` checks the raw call, the facade
+and the `--safe` caller.
+
+## 15. Whole-file writes (`lib/file.zcr`)
+
+`fl_put(path, mode, data)` creates or truncates `path`, writes every byte, and closes; it returns
+0 when the file is complete and closed, otherwise the first negative errno (a write that ends
+short without an error is `-5`, EIO — the file exists but is not what the caller handed over).
+`fl_put_str` is the same for a string body: a `[]u8` cannot be built from a `str` variable, so
+it walks the bytes with the same retry rule as `io_write_all`. `FILE_READ` (0644) and
+`FILE_RUN` (0755) name the two permission sets the build needs; the umask still applies.
+The primitive is `sys_create(path, mode)`: Linux uses its `creat` syscall, macOS (which has none)
+uses `open(path, O_WRONLY|O_CREAT|O_TRUNC, mode)`. `sys_open` keeps its two arguments and its
+three non-creating flags, so creation has exactly one spelling. `examples/write.zcr` is the safe
+acceptance case; `tests/file.zcr` checks the raw call, truncation, the mode, the failures and
+the `--safe` caller.
+
+`fl_get(path, buf)` is the read side: it fills `buf` and returns the byte count, and a file that
+does not fit returns `-34` (ERANGE) rather than a silently truncated read — a full buffer is
+disambiguated by one extra byte read into a scratch slice. `fl_move(from, to)` is `sys_rename`,
+which is POSIX rename on both targets (Linux 82, Darwin 128): atomic within a filesystem and
+replacing `to` when it exists. `examples/rename.zcr` is the safe acceptance case;
+`tests/fs.zcr` (S5m) checks the move, the replacement, the failures and the read fit rule.
+
+
+## Growable path lists (`lib/pathlist.zcr`)
+
+Pass a zero-initialized `[PATHLIST_CELLS]i64` to `pathlist_push`. The
+collection copies each nonempty, NUL-free byte path and preserves duplicates.
+`pathlist_sort` orders complete paths by unsigned byte order in place.
+`pathlist_len` exposes the number of entries; `pathlist_get` borrows a
+NUL-terminated `str` or returns null for an invalid index.
+
+Storage is two anonymous mappings, one for the packed paths and one for their
+offsets. Both grow geometrically as needed, with overflow checks and a
+negative result for allocation failure. Relocating bytes does not invalidate
+the stored offsets. Borrowed strings cannot be kept across an append or
+release. An append failure leaves the previous entries valid and can still
+have grown either mapping, so take new views even after a failed append.
+Release once through `pathlist_release`; the helper attempts both mappings,
+and a failed OS release leaves the failed mapping recorded for a retry.
+The mappings are demand-backed by the native OS; the tests' IR interpreter
+uses fixed linear memory. In particular, these are not allocations in a
+helper's stack frame or in the existing fixed `region` arena.
+
+Treat the handle as unique storage, not as a copyable record to edit.
+The mapping/address operations therefore use explicit `unsafe` at
+call sites even in a `--safe` application. There is no new ownership system.

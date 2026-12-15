@@ -1,0 +1,449 @@
+// Build the zincar and C versions, run the same corpus, compare stdout, stderr and exit codes.
+//
+//   bin/zincar run experiments/real-project/run_compare.zcr -- --quick
+//
+// Exit codes: 0 all green; 1 differences; 2 build/environment failure.
+
+include "../../lib/tool.zcr";
+
+const CAP = 8388608;
+const MAXFAIL = 512;
+
+// Split on sep into caller-owned token storage (max * 128 bytes): alloc() is per frame,
+// so a token buffer allocated here would be reused by every token.
+fn split_sep(text, sep, out, max, pool) i64 {
+    var n = 0;
+    var start = 0;
+    var i = 0;
+    let tl = zcr_strlen(text);
+    while (i <= tl) {
+        if (i == tl || get8(text + i) == sep) {
+            if (i > start) {
+                let s = pool + n * 128;
+                zcr_memcpy(s, text + start, i - start);
+                put8(s + (i - start), 0);
+                put64(out + n * 8, s);
+                n = n + 1;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn mkname(dst, base, suffix) i64 {
+    tl_cat(dst, base, "/");
+    tl_cat(dst, dst, suffix);
+    return 0;
+}
+
+fn spawn_capture(prog, a0, a1, a2, a3, infile, outp, errp, env) i64 {
+    let av = alloc(8 * 8);
+    put64(av + 0, prog);
+    var n = 1;
+    if (a0 != 0) { put64(av + n * 8, a0); n = n + 1; }
+    if (a1 != 0) { put64(av + n * 8, a1); n = n + 1; }
+    if (a2 != 0) { put64(av + n * 8, a2); n = n + 1; }
+    if (a3 != 0) { put64(av + n * 8, a3); n = n + 1; }
+    put64(av + n * 8, 0);
+
+    let op = alloc(8);
+    let ep = alloc(8);
+    if (sys_pipe(op) != 0 || sys_pipe(ep) != 0) { return 127; }
+    let orfd = get64(op) & 4294967295;
+    let owfd = (get64(op) >> 32) & 4294967295;
+    let erfd = get64(ep) & 4294967295;
+    let ewfd = (get64(ep) >> 32) & 4294967295;
+
+    let otp = zcr_fork();
+    if (otp == 0) {
+        sys_close(owfd);
+        sys_close(erfd);
+        sys_close(ewfd);
+        sys_dup2(orfd, 0);
+        sys_close(orfd);
+        let dn = sys_open("/dev/null", 1);
+        if (dn >= 0) { sys_dup2(dn, 1); if (dn != 1) { sys_close(dn); } }
+        let tav = alloc(3 * 8);
+        put64(tav + 0, "/usr/bin/tee");
+        put64(tav + 8, outp);
+        put64(tav + 16, 0);
+        sys_execve("/usr/bin/tee", tav, env);
+        sys_exit(127);
+    }
+    let etp = zcr_fork();
+    if (etp == 0) {
+        sys_close(orfd);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_dup2(erfd, 0);
+        sys_close(erfd);
+        let dn = sys_open("/dev/null", 1);
+        if (dn >= 0) { sys_dup2(dn, 1); if (dn != 1) { sys_close(dn); } }
+        let tav = alloc(3 * 8);
+        put64(tav + 0, "/usr/bin/tee");
+        put64(tav + 8, errp);
+        put64(tav + 16, 0);
+        sys_execve("/usr/bin/tee", tav, env);
+        sys_exit(127);
+    }
+    let pp = zcr_fork();
+    if (pp == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        if (infile != 0) {
+            let fd = sys_open(infile, 0);
+            if (fd >= 0) {
+                sys_dup2(fd, 0);
+                if (fd != 0) { sys_close(fd); }
+            }
+        } else {
+            let dn = sys_open("/dev/null", 0);
+            if (dn >= 0) { sys_dup2(dn, 0); if (dn != 0) { sys_close(dn); } }
+        }
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(prog, av, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    let rc = tl_wait(pp);
+    tl_wait(otp);
+    tl_wait(etp);
+    return rc;
+}
+
+fn same_file(a, b) i64 {
+    let ba = alloc(CAP);
+    let bb = alloc(CAP);
+    let na = tl_read(a, ba, CAP - 1);
+    let nb = tl_read(b, bb, CAP - 1);
+    if (na < 0 || nb < 0 || na != nb) { return 0; }
+    return tl_eq(ba, na, bb, nb);
+}
+
+fn show_diff(label, ref, got) i64 {
+    let ba = alloc(CAP);
+    let bb = alloc(CAP);
+    let na = tl_read(ref, ba, CAP - 1);
+    let nb = tl_read(got, bb, CAP - 1);
+    if (na == nb && tl_eq(ba, na, bb, nb) != 0) { return 0; }
+    tl_out("  --- ");
+    tl_out(label);
+    tl_out(" (ref vs zcr, first differing lines) ---\n");
+    let la = alloc(4096 * 8);
+    let lb = alloc(4096 * 8);
+    let ca = tl_split_lines(ba, na, la, 4096);
+    let cb = tl_split_lines(bb, nb, lb, 4096);
+    var i = 0;
+    var shown = 0;
+    while (i < ca || i < cb) {
+        var sa = ptr("");
+        var sb = ptr("");
+        if (i < ca) { sa = get64(la + i * 8); }
+        if (i < cb) { sb = get64(lb + i * 8); }
+        if (zcr_strcmp(sa, sb) != 0 && shown < 10) {
+            tl_out("  - ");
+            tl_out(sa);
+            tl_out("\n  + ");
+            tl_out(sb);
+            tl_out("\n");
+            shown = shown + 1;
+        }
+        i = i + 1;
+    }
+    tl_out("  --- end ---\n");
+    return 0;
+}
+
+fn record_fail(st, fails, fbuf, name) i64 {
+    let f = get64(st + 8);
+    put64(st + 8, f + 1);
+    if (f < MAXFAIL) {
+        let dst = fbuf + f * 128;
+        tl_cat(dst, name, "");
+        put64(fails + f * 8, dst);
+    }
+    return 0;
+}
+
+fn check(st, fails, fbuf, name, infile, a0, a1, a2, a3, zjq, ref, env, tmp) i64 {
+    let zo = alloc(512);
+    tl_path(zo, tmp, "z.out");
+    let ze = alloc(512);
+    tl_path(ze, tmp, "z.err");
+    let ro = alloc(512);
+    tl_path(ro, tmp, "r.out");
+    let re = alloc(512);
+    tl_path(re, tmp, "r.err");
+
+    let zrc = spawn_capture(zjq, a0, a1, a2, a3, infile, zo, ze, env);
+    let rrc = spawn_capture(ref, a0, a1, a2, a3, infile, ro, re, env);
+    if (zrc == rrc && same_file(ro, zo) != 0 && same_file(re, ze) != 0) {
+        put64(st, get64(st) + 1);
+        return 0;
+    }
+    record_fail(st, fails, fbuf, name);
+    tl_out("FAIL ");
+    tl_out(name);
+    tl_out(" (exit zcr=");
+    tl_putn(zrc);
+    tl_out(" ref=");
+    tl_putn(rrc);
+    tl_out(")\n");
+    show_diff("stdout", ro, zo);
+    show_diff("stderr", re, ze);
+    return 0;
+}
+
+fn check_plain(st, fails, fbuf, name, a0, a1, a2, a3, zjq, ref, env, tmp) i64 {
+    return check(st, fails, fbuf, name, 0, a0, a1, a2, a3, zjq, ref, env, tmp);
+}
+
+fn main(hp, sp) i64 {
+    var quick = 0;
+    var ai = 1;
+    if (zcr_argc(sp) > 1 && zcr_strcmp(zcr_argv(sp, 1), "--quick") == 0) {
+        quick = 1;
+        ai = 2;
+    }
+
+    let envb = alloc(16384);
+    let env = alloc(16);
+    var path = ptr("/usr/bin:/bin:/usr/local/bin");
+    if (zcr_argc(sp) > ai) { path = zcr_argv(sp, ai); }
+    tl_env(envb, env, path);
+
+    // The corpus paths are relative to the experiment directory.
+    if (sys_chdir("experiments/real-project") != 0) {
+        tl_err("cannot enter experiments/real-project (run from the repository root)\n");
+        return 2;
+    }
+
+    let tmp = alloc(256);
+    var q = tl_append(tmp, 0, "/tmp/zcr-zjq-");
+    q = tl_append_dec(tmp, q, sys_getpid());
+    put8(tmp + q, 0);
+    tl_mkdir(tmp);
+
+    let zjq = alloc(512);
+    tl_path(zjq, tmp, "zjq");
+    let ref = alloc(512);
+    tl_path(ref, tmp, "ref");
+
+    tl_out("[build] zincar -> zjq\n");
+    let bav = alloc(8 * 8);
+    put64(bav + 0, "../../bin/zincar");
+    put64(bav + 8, "zjq.zcr");
+    put64(bav + 16, "-o");
+    put64(bav + 24, zjq);
+    put64(bav + 32, 0);
+    if (tl_run_quiet(bav, env) != 0) {
+        tl_err("[build] FAILED\n");
+        return 2;
+    }
+    tl_out("[build] cc -> ref\n");
+    let cav = alloc(16 * 8);
+    put64(cav + 0, "/usr/bin/cc");
+    put64(cav + 8, "-O2");
+    put64(cav + 16, "-std=c99");
+    put64(cav + 24, "-Wall");
+    put64(cav + 32, "-Wextra");
+    put64(cav + 40, "-o");
+    put64(cav + 48, ref);
+    put64(cav + 56, "ref.c");
+    put64(cav + 64, 0);
+    if (tl_run_quiet(cav, env) != 0) {
+        tl_err("[build] FAILED\n");
+        return 2;
+    }
+
+    let st = alloc(16);
+    put64(st, 0);
+    put64(st + 8, 0);
+    let fails = alloc(MAXFAIL * 8);
+    let fbuf = alloc(MAXFAIL * 128);
+
+    let valid = alloc(64 * 8);
+    let vpool = alloc(64 * 128);
+    let nv = split_sep("array.json big.json deep200.json deep256.json duplicate.json empty.json escapes.json matrix.json nested1123.json numbers.json object.json scalar_false.json scalar_null.json scalar_number.json scalar_string.json scalar_true.json surrogate_pairs.json unicode.json users.json whitespace.json", 32, valid, 64, vpool);
+    let invalid = alloc(64 * 8);
+    let ipool = alloc(64 * 128);
+    let ni = split_sep("bad_escape.json bad_literal.json bad_number.json bad_unicode.json bare_word.json bom.json control_char.json empty.json exponent.json float.json leading_zero.json lone_high_surrogate.json lone_low_surrogate.json missing_colon.json missing_value.json open_array.json open_object.json too_deep.json trailing_comma_array.json trailing_comma_object.json trailing_data.json unquoted_key.json", 32, invalid, 64, ipool);
+
+    tl_out("[cases] valid corpus: default / -c / -p / FILE / - / -c FILE\n");
+    let base = alloc(512);
+    let name = alloc(512);
+    let pathbuf = alloc(512);
+    let wbuf = alloc(512);
+    var i = 0;
+    while (i < nv) {
+        let f = get64(valid + i * 8);
+        if (!(quick != 0 && zcr_strcmp(f, "big.json") == 0)) {
+            tl_cat(base, f, "");
+            tl_cat(pathbuf, "corpus/valid/", f);
+            mkname(name, base, "default");
+            check(st, fails, fbuf, name, pathbuf, 0, 0, 0, 0, zjq, ref, env, tmp);
+            mkname(name, base, "compact");
+            check(st, fails, fbuf, name, pathbuf, "-c", 0, 0, 0, zjq, ref, env, tmp);
+            mkname(name, base, "pretty");
+            check(st, fails, fbuf, name, pathbuf, "-p", 0, 0, 0, zjq, ref, env, tmp);
+            mkname(name, base, "filearg");
+            check_plain(st, fails, fbuf, name, pathbuf, 0, 0, 0, zjq, ref, env, tmp);
+            mkname(name, base, "dash");
+            check(st, fails, fbuf, name, pathbuf, "-", 0, 0, 0, zjq, ref, env, tmp);
+            mkname(name, base, "filearg-compact");
+            check_plain(st, fails, fbuf, name, "-c", pathbuf, 0, 0, zjq, ref, env, tmp);
+        }
+        i = i + 1;
+    }
+
+    tl_out("[cases] invalid corpus: default / -c / FILE\n");
+    i = 0;
+    while (i < ni) {
+        let f = get64(invalid + i * 8);
+        tl_cat(base, f, "");
+        tl_cat(pathbuf, "corpus/invalid/", f);
+        mkname(name, base, "default");
+        check(st, fails, fbuf, name, pathbuf, 0, 0, 0, 0, zjq, ref, env, tmp);
+        mkname(name, base, "compact");
+        check(st, fails, fbuf, name, pathbuf, "-c", 0, 0, 0, zjq, ref, env, tmp);
+        mkname(name, base, "filearg");
+        check_plain(st, fails, fbuf, name, pathbuf, 0, 0, 0, zjq, ref, env, tmp);
+        i = i + 1;
+    }
+
+    tl_out("[cases] path queries\n");
+    let queries = alloc(64 * 8);
+    let users = alloc(512);
+    tl_cat(users, "corpus/valid/users.json", "");
+    let qpool = alloc(64 * 128);
+    let nq = split_sep(".users[1].name|.users[0].tags[2]|.meta.count|.users|.nonexistent|.users[9]|.users[0].name.x|users[0].name|.|.a b|.a b.c.d[0].e|.k", 124, queries, 64, qpool);
+    i = 0;
+    while (i < nq) {
+        let qq = get64(queries + i * 8);
+        tl_cat(name, "users/q:", "");
+        tl_cat(name, name, qq);
+        check(st, fails, fbuf, name, users, "-q", qq, 0, 0, zjq, ref, env, tmp);
+        tl_cat(name, "users/q-c:", "");
+        tl_cat(name, name, qq);
+        check(st, fails, fbuf, name, users, "-c", "-q", qq, 0, zjq, ref, env, tmp);
+        i = i + 1;
+    }
+    check(st, fails, fbuf, "users/q:", users, "-q", "", 0, 0, zjq, ref, env, tmp);
+    check(st, fails, fbuf, "users/q-c:", users, "-c", "-q", "", 0, zjq, ref, env, tmp);
+    let matrix = alloc(512);
+    tl_cat(matrix, "corpus/valid/matrix.json", "");
+    let mq = alloc(8 * 8);
+    let mpool = alloc(8 * 128);
+    let nm = split_sep(".matrix[1][2]|.matrix[0]|.matrix[3]|.label", 124, mq, 8, mpool);
+    i = 0;
+    while (i < nm) {
+        let qq = get64(mq + i * 8);
+        tl_cat(name, "matrix/q:", "");
+        tl_cat(name, name, qq);
+        check(st, fails, fbuf, name, matrix, "-q", qq, 0, 0, zjq, ref, env, tmp);
+        tl_cat(name, "matrix/q-c:", "");
+        tl_cat(name, name, qq);
+        check(st, fails, fbuf, name, matrix, "-c", "-q", qq, 0, zjq, ref, env, tmp);
+        i = i + 1;
+    }
+    let uni = alloc(512);
+    tl_cat(uni, "corpus/valid/unicode.json", "");
+    let uq = alloc(8 * 8);
+    let upool = alloc(8 * 128);
+    let nu = split_sep(".e_acute|.cjk|.emoji|.raw|.copy", 124, uq, 8, upool);
+    i = 0;
+    while (i < nu) {
+        let qq = get64(uq + i * 8);
+        tl_cat(name, "unicode/q:", "");
+        tl_cat(name, name, qq);
+        check(st, fails, fbuf, name, uni, "-q", qq, 0, 0, zjq, ref, env, tmp);
+        i = i + 1;
+    }
+    check(st, fails, fbuf, "dup/q:k", "corpus/valid/duplicate.json", "-q", ".k", 0, 0, zjq, ref, env, tmp);
+    check(st, fails, fbuf, "nested/q", "corpus/valid/nested1123.json", "-q", ".a b.c.d[0].e", 0, 0, zjq, ref, env, tmp);
+    check(st, fails, fbuf, "numbers/q[2]", "corpus/valid/numbers.json", "-q", "[2]", 0, 0, zjq, ref, env, tmp);
+    check(st, fails, fbuf, "empty/q", "corpus/valid/empty.json", "-q", ".obj", 0, 0, zjq, ref, env, tmp);
+    check(st, fails, fbuf, "big/q:last", "corpus/valid/big.json", "-q", ".items[1999]", 0, 0, zjq, ref, env, tmp);
+    check(st, fails, fbuf, "big/q:name", "corpus/valid/big.json", "-q", ".items[1500].name", 0, 0, zjq, ref, env, tmp);
+    check(st, fails, fbuf, "big/q:total", "corpus/valid/big.json", "-q", ".total", 0, 0, zjq, ref, env, tmp);
+
+    tl_out("[cases] invalid paths\n");
+    let bad = alloc(16 * 8);
+    let bpool = alloc(16 * 128);
+    let nb = split_sep("..a|.users[|.users[]|.users[x]|.users[99999999999999999999]|.users[0].|.[|.users[0]]|.users[-1]", 124, bad, 16, bpool);
+    i = 0;
+    while (i < nb) {
+        let qq = get64(bad + i * 8);
+        tl_cat(name, "badpath:", "");
+        tl_cat(name, name, qq);
+        check(st, fails, fbuf, name, users, "-q", qq, 0, 0, zjq, ref, env, tmp);
+        i = i + 1;
+    }
+
+    tl_out("[cases] CLI behavior\n");
+    check_plain(st, fails, fbuf, "cli/help-short", "-h", 0, 0, 0, zjq, ref, env, tmp);
+    check_plain(st, fails, fbuf, "cli/help-long", "--help", 0, 0, 0, zjq, ref, env, tmp);
+    check_plain(st, fails, fbuf, "cli/unknown", "-z", "corpus/valid/object.json", 0, 0, zjq, ref, env, tmp);
+    check_plain(st, fails, fbuf, "cli/missing-q", "-q", 0, 0, 0, zjq, ref, env, tmp);
+    check_plain(st, fails, fbuf, "cli/missing-q-file", "corpus/valid/object.json", "-q", 0, 0, zjq, ref, env, tmp);
+    check_plain(st, fails, fbuf, "cli/extra-file", "corpus/valid/object.json", "corpus/valid/array.json", 0, 0, zjq, ref, env, tmp);
+    check_plain(st, fails, fbuf, "cli/no-file-stdin", 0, 0, 0, 0, zjq, ref, env, tmp);
+    check_plain(st, fails, fbuf, "cli/missing-file", "corpus/valid/does-not-exist.json", 0, 0, 0, zjq, ref, env, tmp);
+    check_plain(st, fails, fbuf, "cli/directory", "corpus", 0, 0, 0, zjq, ref, env, tmp);
+    check_plain(st, fails, fbuf, "cli/dashdash-file", "--", "corpus/valid/object.json", 0, 0, zjq, ref, env, tmp);
+    check(st, fails, fbuf, "cli/compact-then-pretty", users, "-c", "-p", 0, 0, zjq, ref, env, tmp);
+    check(st, fails, fbuf, "cli/pretty-then-compact", users, "-p", "-c", 0, 0, zjq, ref, env, tmp);
+
+    if (quick == 0) {
+        tl_out("[cases] input size boundary (262144 / 262145)\n");
+        let exact = alloc(512);
+        tl_path(exact, tmp, "exact.json");
+        let over = alloc(512);
+        tl_path(over, tmp, "over.json");
+        let big = alloc(300000);
+        put8(big, 34);
+        var z = 1;
+        while (z < 262143) { put8(big + z, 97); z = z + 1; }
+        put8(big + 262143, 34);
+        tl_write_n(exact, big, 262144, env);
+        put8(big + 262143, 97);
+        put8(big + 262144, 34);
+        tl_write_n(over, big, 262145, env);
+        check(st, fails, fbuf, "boundary/exact/default", exact, 0, 0, 0, 0, zjq, ref, env, tmp);
+        check(st, fails, fbuf, "boundary/exact/compact", exact, "-c", 0, 0, 0, zjq, ref, env, tmp);
+        check(st, fails, fbuf, "boundary/over/default", over, 0, 0, 0, 0, zjq, ref, env, tmp);
+        check(st, fails, fbuf, "boundary/over/compact", over, "-c", 0, 0, 0, zjq, ref, env, tmp);
+        tl_out("[cases] large valid document (~141 KiB)\n");
+        check(st, fails, fbuf, "big/default", "corpus/valid/big.json", 0, 0, 0, 0, zjq, ref, env, tmp);
+        check(st, fails, fbuf, "big/compact", "corpus/valid/big.json", "-c", 0, 0, 0, zjq, ref, env, tmp);
+    }
+
+    tl_out("\n");
+    let passed = get64(st);
+    let failed = get64(st + 8);
+    tl_out("zjq compare: ");
+    tl_putn(passed + failed);
+    tl_out(" cases, ");
+    tl_putn(passed);
+    tl_out(" passed, ");
+    tl_putn(failed);
+    tl_out(" failed\n");
+    if (failed != 0) {
+        tl_out("failed cases:\n");
+        var fi = 0;
+        while (fi < failed && fi < MAXFAIL) {
+            tl_out("  ");
+            tl_out(get64(fails + fi * 8));
+            tl_out("\n");
+            fi = fi + 1;
+        }
+        return 1;
+    }
+    return 0;
+}

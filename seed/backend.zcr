@@ -1,0 +1,885 @@
+// backend.zcr — IR → x86-64 assembly text (.cas)
+//
+// The same algorithm as cc/back/x86_64.py, so both sides must produce **byte-identical** output.
+// This layer does no optimization: every parameter and every temp gets its own 8-byte stack
+// slot, and every instruction is "read stack → compute → write stack". The cost is hot loops
+// running 3-10x slower; the payoff is that bugs like "a call clobbered a register" cannot happen at all.
+//
+// Three decisions:
+//
+// 1. Consume ir.zcr's Module directly instead of re-parsing the text — one source of truth.
+// 2. Check every capability limit before emitting anything (argument counts, call arguments,
+//    whether main exists), so a failure writes zero bytes — same as the Python "build the string, then write".
+// 3. Output goes through a 64 KiB buffer. Writing piece by piece would turn 8890 lines of IR into hundreds of thousands of syscalls.
+
+include "ir.zcr";
+
+// ---------------------------------------------------------------- capacity
+//
+// Only the backend uses these two numbers, so they stay in this file and do not go into limits.zcr
+// (whose rule is "cross-layer"). `VAL_MAX` appears four times: the check, the slot table size, the
+// comment, the diagnostic text — they used to be four independent 8192s; change one and you get an out-of-bounds write.
+
+const OUT_BUF   = 65536;      // output buffer: piecewise writes of 8890 lines of IR would be hundreds of thousands of syscalls
+const VAL_MAX   = 8192;       // per-function limit on values (parameters + temps)
+const VAL_BYTES = 8192 * 16;  // slot table: tag + number, 16 bytes each
+
+// ---------------------------------------------------------------- failure
+
+fn be_fail(msg) {
+    zcr_eprint("Backend error: ");
+    zcr_eprintln(msg);
+    zcr_exit(1);
+}
+
+// "backend error: function name: number + suffix" — three capability limits share this wording.
+fn be_fail3(f, n, tail) {
+    zcr_eprint("Backend error: ");
+    zcr_write_n(2, sdata(fn_name(f)), slen(fn_name(f)));
+    zcr_eprint(": ");
+    zcr_eputn(n);
+    zcr_eprintln(tail);
+    zcr_exit(1);
+}
+
+// ---------------------------------------------------------------- output buffer
+
+fn bo_flush(g) {
+    let n = get64(g + 72);
+    if (n > 0) {
+        zcr_write_n(1, get64(g + 64), n);
+        put64(g + 72, 0);
+    }
+}
+
+fn bo_raw(g, p, n) {
+    if (n > OUT_BUF) {                   // larger than the buffer: flush first, then write directly
+        bo_flush(g);
+        zcr_write_n(1, p, n);
+        return 0;
+    }
+    if (get64(g + 72) + n > OUT_BUF) {
+        bo_flush(g);
+    }
+    zcr_memcpy(get64(g + 64) + get64(g + 72), p, n);
+    put64(g + 72, get64(g + 72) + n);
+    return 0;
+}
+
+fn bo(g, s) { bo_raw(g, s, zcr_strlen(s)); }
+
+// Decimal. Do not take the absolute value first — negating the i64 minimum gives itself.
+// So divide and take the absolute value of the remainder as we go; same trick as zcr_putn_fd.
+fn bon(g, n) {
+    let buf = alloc(24);
+    var i = 23;
+    var v = n;
+    while (v != 0) {
+        var d = v % 10;
+        if (d < 0) {
+            d = 0 - d;
+        }
+        i = i - 1;
+        put8(buf + i, 48 + d);
+        v = v / 10;
+    }
+    if (n == 0) {
+        i = i - 1;
+        put8(buf + i, 48);
+    }
+    if (n < 0) {
+        i = i - 1;
+        put8(buf + i, 45);
+    }
+    bo_raw(g, buf + i, 23 - i);
+    return 0;
+}
+
+// A name from the string pool: emit as is, with no quotes
+fn bo_sym(g, p) {
+    bo_raw(g, sdata(p), slen(p));
+    return 0;
+}
+
+fn bo_beg(g) { bo(g, "    "); }
+fn bo_end(g) { bo(g, "\n"); }
+
+// ---------------------------------------------------------------- value slots
+//
+// Slot number = order of first appearance, parameters before temps. Order is the number; no sorting —
+// sorting would bring in a comparison rule, and that rule is another convention to maintain.
+// zincar has no hash table, so scan backwards linearly: the most recent binding wins, and shadowing comes free.
+
+fn kfind(g, tag, num) {
+    let b = get64(g + 8);
+    var i = get64(g + 16) - 1;
+    while (i >= 0) {
+        if (get64(b + i * 16) == tag) {
+            if (get64(b + i * 16 + 8) == num) {
+                return i;
+            }
+        }
+        i = i - 1;
+    }
+    return -1;
+}
+
+fn kadd(g, tag, num) {
+    if (kfind(g, tag, num) >= 0) {
+        return 0;
+    }
+    let n = get64(g + 16);
+    if (n >= VAL_MAX) {
+        be_fail("Too many values per function (max 8192)");
+    }
+    let b = get64(g + 8);
+    put64(b + n * 16, tag);
+    put64(b + n * 16 + 8, num);
+    put64(g + 16, n + 1);
+    return 0;
+}
+
+// Operand into a register. tag 0=immediate, 1=tN, 2=pN
+fn e_ldv(g, reg, tag, num) {
+    bo_beg(g);
+    bo(g, "mov ");
+    bo(g, reg);
+    bo(g, ", ");
+    if (tag == 0) {
+        bon(g, num);
+    } else {
+        bo(g, "[rbp-");
+        bon(g, 8 * (kfind(g, tag, num) + 1));
+        bo(g, "]");
+    }
+    bo_end(g);
+}
+
+fn e_svd(g, dst, reg) {
+    bo_beg(g);
+    bo(g, "mov [rbp-");
+    bon(g, 8 * (kfind(g, 1, dst) + 1));
+    bo(g, "], ");
+    bo(g, reg);
+    bo_end(g);
+}
+
+fn e_epi(g) {
+    bo_beg(g); bo(g, "mov rsp, rbp"); bo_end(g);
+    bo_beg(g); bo(g, "pop rbp"); bo_end(g);
+    bo_beg(g); bo(g, "ret"); bo_end(g);
+}
+
+// ---------------------------------------------------------------- register names
+
+// Number of arguments passed in registers. **This is a hard ABI fact, not a limit of this backend**:
+// the first 6 integer arguments of x86-64 SysV go in registers, and from the 7th on they sit above
+// the return address, reclaimed by the caller.
+const NREG_ARGS = 6;
+
+fn argreg(i) {
+    if (i == 0) { return "rdi"; }
+    if (i == 1) { return "rsi"; }
+    if (i == 2) { return "rdx"; }
+    if (i == 3) { return "rcx"; }
+    if (i == 4) { return "r8"; }
+    return "r9";
+}
+
+// 16-byte aligned. rsp must be 16-byte aligned before a call (the callee's SSE code uses movaps
+// directly and a misalignment is SIGSEGV, not misordered arguments), so the stack argument area rounds up to 16.
+fn align16(n) { return (n + 15) / 16 * 16; }
+
+// ---------------------------------------------------------------- target
+//
+// Target dependence lands here exactly once: all downstream emitting code asks these functions
+// and does not test the target itself — spread-out tests always miss one spot, and the miss shows up
+// as "a Linux number inside a mac artifact" and only explodes at run time.
+//
+// The target lives at h + 136 of the state block (a backend-private slot; 0..135 belong to the IR layer and the frontend).
+// 0 = linux-x86_64 (default), 1 = macos-x86_64.
+
+const TGT_LINUX = 0;
+const TGT_MACOS = 1;
+const TGT_ARM   = 2;
+
+// The selector. **It cannot be called b2**: main.zcr includes both codegen.zcr and backend.zcr,
+// so defining b2 in both files is a duplicate definition (zincar reports "duplicate definition of function b2").
+// The tgt prefix makes it obvious at a glance that this picks one of two targets, not a general utility.
+fn tsel(c, a, b) {
+    if (c != 0) { return a; }
+    return b;
+}
+
+fn is_macos(h) { return get64(h + 136) == TGT_MACOS; }
+fn is_arm_target(h) { return get64(h + 136) == TGT_ARM; }
+
+// Syscall numbers. Five whitelisted names + mmap (mmap is only for _start's stack setup; a user
+// cannot write it — the whitelist constrains the language, not the compiler itself).
+fn sys_num_of(h, p) {
+    if (zcr_strcmp(sdata(p), "read") == 0)  { return tsel(is_macos(h), 0x2000003, 0); }
+    if (zcr_strcmp(sdata(p), "write") == 0) { return tsel(is_macos(h), 0x2000004, 1); }
+    if (zcr_strcmp(sdata(p), "open") == 0)  { return tsel(is_macos(h), 0x2000005, 2); }
+    if (zcr_strcmp(sdata(p), "close") == 0) { return tsel(is_macos(h), 0x2000006, 3); }
+    if (zcr_strcmp(sdata(p), "exit") == 0)  { return tsel(is_macos(h), 0x2000001, 60); }
+    be_fail("Unknown syscall (not caught by IR validation; internal error)");
+    return 0;
+}
+
+// exit number: used at the end of _start. It does not go through sys_num_of — that function treats
+// its argument as an IR string record (sdata reads r + 16), but `"exit"` is a literal in the source,
+// not a record; adding 16 reads bytes from elsewhere. A call site cannot tell "record" from "literal",
+// so each name gets its own function rather than sharing one.
+fn exit_num(h) { return tsel(is_macos(h), 0x2000001, 60); }
+
+// mmap number: likewise two copies, one per target. mmap is only for _start's stack setup; a user cannot write it.
+fn mmap_num(h) { return tsel(is_macos(h), 0x20000C5, 9); }
+
+// The anonymous-mapping flags are **completely different** on the two platforms, not "about the same":
+//
+//     Linux   MAP_PRIVATE 0x02 | MAP_ANONYMOUS 0x20  = 0x22
+//     macOS   MAP_PRIVATE 0x02 | MAP_ANON      0x1000 = 0x1002
+//
+// Copy Linux's 0x22 to macOS and 0x20 is MAP_RESERVED0080 (a historical flag that has not been
+// implemented for ages), so the anonymous mapping is invalid — mmap fails, and after normalization
+// that failure appears as a negative rax, then `add rax, STACK_BYTES` uses it as an address and jumps
+// straight into unmapped memory.
+//
+// Emitted as a hex literal, not decimal: `0x22` and `34` are numerically equal but textually different,
+// and the default artifact must stay byte-identical (pinned by tests/target.sh).
+fn mmap_flags(h) { return tsel(is_macos(h), "0x1002", "0x22"); }
+
+// The 4th syscall argument is r10, not rcx — the syscall instruction itself uses rcx to hold
+// the return address. This is the easiest single character to get wrong on x86-64; a typo reports nothing, it just shifts the arguments.
+fn sysreg(i) {
+    if (i == 0) { return "rdi"; }
+    if (i == 1) { return "rsi"; }
+    if (i == 2) { return "rdx"; }
+    if (i == 3) { return "r10"; }
+    if (i == 4) { return "r8"; }
+    return "r9";
+}
+
+// The number table is the only place the whitelist lands (on the zincar side). There is no sixth name:
+// the old `return 60` fallback silently turned a misspelled name into exit — wrong, and quiet about it.
+// The IR layer (sys_ok in ir.zcr) already rejects unknown names; this is only the final assertion.
+fn sys_num(p) {
+    if (zcr_strcmp(sdata(p), "read") == 0)  { return 0; }
+    if (zcr_strcmp(sdata(p), "write") == 0) { return 1; }
+    if (zcr_strcmp(sdata(p), "open") == 0)  { return 2; }
+    if (zcr_strcmp(sdata(p), "close") == 0) { return 3; }
+    if (zcr_strcmp(sdata(p), "exit") == 0)  { return 60; }
+    be_fail("Unknown syscall (not caught by IR validation; internal error)");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Translates the macOS error convention into the language-level "negative on failure".
+//
+// The error conventions of the two platforms are fundamentally different:
+//
+//     Linux   on failure rax = -4095..-1 (a negative errno), CF is meaningless
+//     macOS   on failure rax = a positive errno, CF = 1
+//
+// spec §3.11 says "negative on failure", and zcr_readfile in rt/zcr.zcr tests `fd < 0` /
+// `n < 0`. Without normalization, a failed open on macOS returns +2 (ENOENT) and gets
+// treated as fd=2 and read anyway — not an error report but a **silently wrong result**.
+//
+// The trick is to multiply rax by (1 - 2*CF): on success times 1 and it returns unchanged, on failure
+// times -1 and becomes -errno. It keys on CF rather than on the value of errno, so even if macOS
+// makes errno 64-bit one day the semantics hold; guessing from the magnitude of errno goes wrong
+// when errno happens to equal some legal return value.
+//
+// These six instructions were **measured**, not derived — the same .cas was run on a real CPU
+// down both the success and failure paths (failure rax=2 → 254, success rax=5 → 5). While deriving it
+// two mistakes were made, one after the other:
+//
+//   - `and rax, rcx` (mask -1) **keeps** the positive errno — bitwise and is not negation
+//   - `setb al` clobbers the low 8 bits of rax — rax is the return value, so an 8-bit register must
+//     be chosen elsewhere (cl is not in SYS_ARGS; the 4th argument register is r10)
+// ---------------------------------------------------------------------------
+
+fn e_norm_sys(g) {
+    bo_beg(g); bo(g, "setb cl"); bo_end(g);
+    bo_beg(g); bo(g, "movzx rcx, cl"); bo_end(g);
+    bo_beg(g); bo(g, "add rcx, rcx"); bo_end(g);
+    bo_beg(g); bo(g, "sub rcx, 1"); bo_end(g);
+    bo_beg(g); bo(g, "neg rcx"); bo_end(g);
+    bo_beg(g); bo(g, "imul rax, rcx"); bo_end(g);
+    return 0;
+}
+
+// ---------------------------------------------------------------- slot collection
+//
+// Parameters are numbered first (p0 at rbp-8), then dst and operands are collected in instruction order.
+// The order must match Python's collect_slots exactly, otherwise the output is not "about the same",
+// it is a different slot number for every value.
+
+fn addval(g, x, slot) {
+    if (vtag(x + 32, slot) == 1) {
+        kadd(g, 1, vnum(x + 32, slot));
+    }
+}
+
+fn collect_slots(g, f) {
+    put64(g + 16, 0);
+    var i = 0;
+    while (i < fn_np(f)) {
+        kadd(g, 2, i);
+        i = i + 1;
+    }
+    var x = fn_head(f);
+    while (x != 0) {
+        let k = ik(x);
+        // Ret uses dst=0 to mean "has a return value" (not a slot number), so it is the only one to skip:
+        // the other instruction kinds without a result already have dst = -1.
+        if (k != 10 && i_dst(x) >= 0) {
+            kadd(g, 1, i_dst(x));
+        }
+        if (k == 2) {
+            addval(g, x, 0);
+        } else if (k == 3) {
+            addval(g, x, 0);
+            addval(g, x, 1);
+        } else if (k == 4) {
+            addval(g, x, 0);
+        } else if (k == 5) {
+            addval(g, x, 0);
+            addval(g, x, 1);
+        } else if (k == 8) {
+            addval(g, x, 0);
+        } else if (k == 9 || k == 13) {
+            var j = 0;
+            let ap = i_argp(x);
+            while (j < i_nargs(x)) {
+                if (get64(ap + j * 16) == 1) {
+                    kadd(g, 1, get64(ap + j * 16 + 8));
+                }
+                j = j + 1;
+            }
+        } else if (k == 10) {
+            if (i_dst(x) != 0 - 1) {
+                addval(g, x, 0);
+            }
+        }
+        x = i_next(x);
+    }
+    put64(g + 24, get64(g + 16) * 8);
+    return 0;
+}
+
+// alloca uses fixed stack slots: the total is computed once at function entry and rsp stays constant
+// through the whole body, so the 16-byte call alignment needs no further care. Running it again in a
+// loop yields the same address — deliberate; see the note in x86_64.py.
+fn calc_extra(f) {
+    var c = 0;
+    var x = fn_head(f);
+    while (x != 0) {
+        if (ik(x) == 11) {
+            var s = i_imm(x);
+            if (s < 1) {
+                s = 1;
+            }
+            c = c + (s + 15) / 16 * 16;
+        }
+        x = i_next(x);
+    }
+    return c;
+}
+
+// ---------------------------------------------------------------- operators
+
+fn e_binop(g, op) {
+    if (op == 1) {
+        bo_beg(g); bo(g, "add rax, rcx"); bo_end(g);
+    } else if (op == 2) {
+        bo_beg(g); bo(g, "sub rax, rcx"); bo_end(g);
+    } else if (op == 3) {
+        bo_beg(g); bo(g, "imul rax, rcx"); bo_end(g);
+    } else if (op == 4) {
+        bo_beg(g); bo(g, "cqo"); bo_end(g);
+        bo_beg(g); bo(g, "idiv rcx"); bo_end(g);
+    } else if (op == 5) {
+        bo_beg(g); bo(g, "cqo"); bo_end(g);
+        bo_beg(g); bo(g, "idiv rcx"); bo_end(g);
+        bo_beg(g); bo(g, "mov rax, rdx"); bo_end(g);
+    } else if (op == 6) {
+        bo_beg(g); bo(g, "and rax, rcx"); bo_end(g);
+    } else if (op == 7) {
+        bo_beg(g); bo(g, "or rax, rcx"); bo_end(g);
+    } else if (op == 8) {
+        bo_beg(g); bo(g, "xor rax, rcx"); bo_end(g);
+    } else if (op == 9) {
+        bo_beg(g); bo(g, "shl rax, cl"); bo_end(g);
+    } else if (op == 10) {
+        bo_beg(g); bo(g, "sar rax, cl"); bo_end(g);
+    } else {
+        bo_beg(g); bo(g, "cmp rax, rcx"); bo_end(g);
+        bo_beg(g); bo(g, "set");
+        if (op == 11) { bo(g, "l"); }
+        else if (op == 12) { bo(g, "le"); }
+        else if (op == 13) { bo(g, "g"); }
+        else if (op == 14) { bo(g, "ge"); }
+        else if (op == 15) { bo(g, "e"); }
+        else { bo(g, "ne"); }
+        bo(g, " al"); bo_end(g);
+        bo_beg(g); bo(g, "movzx rax, al"); bo_end(g);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- instructions
+
+fn e_inst(g, f, x) {
+    let k = ik(x);
+
+    if (k == 6) {                        // Label: function-name_label-name
+        bo_sym(g, fn_name(f));
+        bo(g, "_");
+        bo_sym(g, i_f1(x));
+        bo(g, ":\n");
+        return 0;
+    }
+
+    if (k == 1) {                        // Const
+        bo_beg(g); bo(g, "mov rax, "); bon(g, i_imm(x)); bo_end(g);
+        e_svd(g, i_dst(x), "rax");
+        return 0;
+    }
+
+    if (k == 2) {                        // Copy
+        e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
+        e_svd(g, i_dst(x), "rax");
+        return 0;
+    }
+
+    if (k == 3) {                        // Binop
+        e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
+        e_ldv(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
+        e_binop(g, i_f1(x));
+        e_svd(g, i_dst(x), "rax");
+        return 0;
+    }
+
+    if (k == 4) {                        // Load
+        e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
+        if (i_imm(x) != 0) {
+            bo_beg(g); bo(g, "lea rax, [rax+"); bon(g, i_imm(x)); bo(g, "]"); bo_end(g);
+        }
+        if (i_f1(x) == 8) {
+            bo_beg(g); bo(g, "mov rax, [rax]"); bo_end(g);
+        } else {
+            bo_beg(g); bo(g, "movzx rax, byte [rax]"); bo_end(g);
+        }
+        e_svd(g, i_dst(x), "rax");
+        return 0;
+    }
+
+    if (k == 5) {                        // Store
+        e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
+        e_ldv(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
+        if (i_imm(x) != 0) {
+            bo_beg(g); bo(g, "lea rax, [rax+"); bon(g, i_imm(x)); bo(g, "]"); bo_end(g);
+        }
+        if (i_f1(x) == 8) {
+            bo_beg(g); bo(g, "mov [rax], rcx"); bo_end(g);
+        } else {
+            bo_beg(g); bo(g, "mov [rax], cl"); bo_end(g);   // 88 /r: writes only the lowest byte
+        }
+        return 0;
+    }
+
+    if (k == 11) {                       // Alloca
+        var s = i_imm(x);
+        if (s < 1) {
+            s = 1;
+        }
+        let c = get64(g + 48) + (s + 15) / 16 * 16;
+        put64(g + 48, c);
+        bo_beg(g); bo(g, "lea rax, [rbp-"); bon(g, get64(g + 24) + c); bo(g, "]"); bo_end(g);
+        e_svd(g, i_dst(x), "rax");
+        return 0;
+    }
+
+    if (k == 12) {                       // Global
+        bo_beg(g); bo(g, "mov rax, "); bo_sym(g, i_f1(x)); bo_end(g);
+        e_svd(g, i_dst(x), "rax");
+        return 0;
+    }
+
+    if (k == 13) {                       // Syscall
+        // g + 0 holds h (put64(g, h) in be_emit), and the target is at h + 136.
+        let h = get64(g);
+        var i = 0;
+        let ap = i_argp(x);
+        while (i < i_nargs(x)) {
+            e_ldv(g, sysreg(i), get64(ap + i * 16), get64(ap + i * 16 + 8));
+            i = i + 1;
+        }
+        // macOS open takes three arguments (an extra mode) while sys_open has two: the kernel
+        // reads rdx as the mode. zincar's sys_open never creates a file, so the mode is unused,
+        // but the register must not hold garbage — garbage can be ignored or
+        // can turn into EACCES, depending on the kernel.
+        if (is_macos(h) && zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
+            bo_beg(g); bo(g, "mov rdx, 0"); bo_end(g);
+        }
+        // The number must be read after the arguments: it also uses rax, and the other order lets the last argument clobber it.
+        bo_beg(g); bo(g, "mov rax, "); bon(g, sys_num_of(h, i_f1(x))); bo_end(g);
+        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        // exit does not return: normalizing it is pointless and would add 6 instructions after the
+        // syscall that never run (they take bytes and add a pointless difference to the two-sided baseline).
+        if (is_macos(h) && zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
+            e_norm_sys(g);
+        }
+        if (i_dst(x) != 0 - 1) {
+            e_svd(g, i_dst(x), "rax");
+        }
+        return 0;
+    }
+
+    if (k == 7) {                        // Jump
+        bo_beg(g); bo(g, "jmp "); bo_sym(g, fn_name(f)); bo(g, "_");
+        bo_sym(g, i_f1(x)); bo_end(g);
+        return 0;
+    }
+
+    if (k == 8) {                        // Branch
+        e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
+        bo_beg(g); bo(g, "test rax, rax"); bo_end(g);
+        bo_beg(g); bo(g, "jne "); bo_sym(g, fn_name(f)); bo(g, "_");
+        bo_sym(g, i_f1(x)); bo_end(g);
+        bo_beg(g); bo(g, "jmp "); bo_sym(g, fn_name(f)); bo(g, "_");
+        bo_sym(g, i_imm(x)); bo_end(g);
+        return 0;
+    }
+
+    if (k == 9) {                        // Call
+        let ap = i_argp(x);
+        let na = i_nargs(x);
+        var ns = na - NREG_ARGS;
+        var pad = 0;
+        if (ns > 0) {
+            // From the 7th on they go on the stack. pad rounds to 16: rsp must be 16-byte aligned before a call.
+            // With an odd number of stack arguments, 8 extra bytes are padded in at the **high address**,
+            // so the 7th argument is still at [rsp+0] — matching rbp+16 as read by the callee.
+            pad = align16(8 * ns);
+            bo_beg(g); bo(g, "sub rsp, "); bon(g, pad); bo_end(g);
+            var si = 0;
+            while (si < ns) {
+                let v = ap + (NREG_ARGS + si) * 16;
+                e_ldv(g, "rax", get64(v), get64(v + 8));
+                bo_beg(g); bo(g, "mov [rsp+"); bon(g, 8 * si); bo(g, "], rax"); bo_end(g);
+                si = si + 1;
+            }
+        }
+        // Everything is read from the stack before entering registers: the sources are rbp-relative and never overlap.
+        // rax is not an argument register, so using it above to relay stack arguments clobbers no actual argument.
+        var i = 0;
+        var nr = na;
+        if (nr > NREG_ARGS) {
+            nr = NREG_ARGS;
+        }
+        while (i < nr) {
+            e_ldv(g, argreg(i), get64(ap + i * 16), get64(ap + i * 16 + 8));
+            i = i + 1;
+        }
+        bo_beg(g); bo(g, "call "); bo_sym(g, i_f1(x)); bo_end(g);
+        if (pad > 0) {
+            bo_beg(g); bo(g, "add rsp, "); bon(g, pad); bo_end(g);   // reclaimed by the caller
+        }
+        if (i_dst(x) != 0 - 1) {
+            e_svd(g, i_dst(x), "rax");
+        }
+        return 0;
+    }
+
+    if (k == 10) {                       // Ret
+        if (i_dst(x) != 0 - 1) {
+            e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
+        } else {
+            bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+        }
+        e_epi(g);
+        return 0;
+    }
+
+    be_fail("Unrecognized IR instruction");
+    return 0;
+}
+
+// ---------------------------------------------------------------- functions
+
+fn is_main(p) {
+    if (slen(p) != 4) {
+        return 0;
+    }
+    return zcr_strncmp(sdata(p), "main", 4) == 0;
+}
+
+fn e_func(g, f) {
+    collect_slots(g, f);
+    let slots = get64(g + 24);
+    let frame = (slots + calc_extra(f) + 15) / 16 * 16;
+    put64(g + 48, 0);                    // alloca running cursor
+
+    if (get64(g + 56) != 0) {
+        bo(g, "\n");                     // one blank line between sections
+    }
+    put64(g + 56, 1);
+
+    bo_sym(g, fn_name(f));
+    bo(g, ":\n");
+    bo_beg(g); bo(g, "push rbp"); bo_end(g);
+    bo_beg(g); bo(g, "mov rbp, rsp"); bo_end(g);
+    if (frame != 0) {
+        bo_beg(g); bo(g, "sub rsp, "); bon(g, frame); bo_end(g);
+    }
+    // Arguments move into stack slots. After that move the body never touches ABI registers again,
+    // so problems like "a call clobbered rdi" cannot arise.
+    //
+    // The first 6 come from registers; from the 7th on they are already on the caller's stack, at a fixed ABI spot:
+    // rbp+0 is the saved rbp, rbp+8 is the return address, so the 7th argument is at rbp+16 and
+    // each further one every 8 bytes. A wrong offset reports nothing; it just makes the 7th argument
+    // read the return address — so it is a constant and takes part in no runtime computation.
+    var i = 0;
+    while (i < fn_np(f)) {
+        if (i < NREG_ARGS) {
+            bo_beg(g); bo(g, "mov [rbp-"); bon(g, 8 * (i + 1));
+            bo(g, "], "); bo(g, argreg(i)); bo_end(g);
+        } else {
+            bo_beg(g); bo(g, "mov rax, [rbp+"); bon(g, 16 + 8 * (i - NREG_ARGS));
+            bo(g, "]"); bo_end(g);
+            bo_beg(g); bo(g, "mov [rbp-"); bon(g, 8 * (i + 1));
+            bo(g, "], rax"); bo_end(g);
+        }
+        i = i + 1;
+    }
+
+    var x = fn_head(f);
+    while (x != 0) {
+        e_inst(g, f, x);
+        x = i_next(x);
+    }
+    // Ending with ret is the IR convention; if it is missing, add a fallback so control cannot fall off the end.
+    if (fn_tail(f) == 0) {
+        bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+        e_epi(g);
+    } else if (ik(fn_tail(f)) != 10) {
+        bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+        e_epi(g);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- capability limits
+//
+// All of them are checked before the first byte is written. The Python version builds the whole
+// string and then writes the file, so a failure leaves no half file; here "check first, then write" gives the same property.
+
+fn be_check(h) {
+    var mainf = 0;
+    var f = fns(h);
+    while (f != 0) {
+        if (is_main(fn_name(f))) {
+            mainf = f;
+        }
+        var x = fn_head(f);
+        while (x != 0) {
+            // Only syscalls are checked: function calls can pass arguments on the stack and have no count limit.
+            // A syscall instruction reads only 6 registers and the kernel does not read the user stack — a hard ABI fact.
+            if (ik(x) == 13 && i_nargs(x) > 6) {
+                be_fail3(f, i_nargs(x), " arguments exceed the syscall convention (the kernel provides only 6 read-only registers)");
+            }
+            x = i_next(x);
+        }
+        f = get64(f);
+    }
+    if (mainf == 0) {
+        be_fail("No main function; cannot link into an executable file");
+    }
+    return mainf;
+}
+
+// ---------------------------------------------------------------- entry
+
+fn e_start(g, mainf) {
+    let h = get64(g);
+    let np = fn_np(mainf);
+    bo(g, "_start:\n");
+    // The entry stack pointer must go into a callee-saved register immediately: it points at
+    // [argc][argv0][argv1]..., an mmap happens in between, rsi/rdi both get clobbered, and only r12 is safe.
+    bo_beg(g); bo(g, "mov r12, rsp"); bo_end(g);
+    // Open our own stack: the kernel default is 8 MB and the self-hosted zincarc needs about 12 MB.
+    // The size comes from STACK_BYTES in limits.zcr (= AST_MAX x the per-frame bound) — the tree walk
+    // is a post-order recursion and the stack must hold the full depth for the guardrail to speak.
+    // Anonymous mappings page on demand, and with the old stack pointer in r12 argv stays readable.
+    bo_beg(g); bo(g, "mov eax, "); bon(g, mmap_num(h)); bo_end(g);   // SYS_mmap
+    bo_beg(g); bo(g, "xor edi, edi"); bo_end(g);
+    bo_beg(g); bo(g, "mov esi, "); bon(g, STACK_BYTES); bo_end(g);
+    bo_beg(g); bo(g, "mov edx, 3"); bo_end(g);
+    bo_beg(g); bo(g, "mov r10d, "); bo(g, mmap_flags(h)); bo_end(g);
+    bo_beg(g); bo(g, "mov r8, -1"); bo_end(g);
+    bo_beg(g); bo(g, "xor r9d, r9d"); bo_end(g);
+    bo_beg(g); bo(g, "syscall"); bo_end(g);
+    if (is_macos(h)) {
+        e_norm_sys(g);
+    }
+    bo_beg(g); bo(g, "add rax, "); bon(g, STACK_BYTES); bo_end(g);
+    // macOS keeps 4 KiB, not just the 16 bytes of ABI alignment: on the syscall return path
+    // Rosetta uses a little space above rsp, and with only 16 bytes left the process gets
+    // SIGSEGV at exit (the top of the stack is exactly the end of the mmap). Linux keeps 16; the artifact is unchanged.
+    if (is_macos(h)) {
+        bo_beg(g); bo(g, "lea rsp, [rax-4096]"); bo_end(g);
+    } else {
+        bo_beg(g); bo(g, "lea rsp, [rax-16]"); bo_end(g);
+    }
+    if (np >= 1) {
+        // The first argument of main is by convention the address of a writable block (a v0.1 legacy;
+        // still a ready-made starting point for "give the program a heap").
+        bo_beg(g); bo(g, "mov eax, "); bon(g, mmap_num(h)); bo_end(g);  // SYS_mmap
+        bo_beg(g); bo(g, "xor edi, edi"); bo_end(g);
+        bo_beg(g); bo(g, "mov esi, 65536"); bo_end(g);
+        bo_beg(g); bo(g, "mov edx, 3"); bo_end(g);          // PROT_READ | PROT_WRITE
+        bo_beg(g); bo(g, "mov r10d, "); bo(g, mmap_flags(h)); bo_end(g);
+        bo_beg(g); bo(g, "mov r8, -1"); bo_end(g);
+        bo_beg(g); bo(g, "xor r9d, r9d"); bo_end(g);
+        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        if (is_macos(h)) {
+            e_norm_sys(g);
+        }
+        bo_beg(g); bo(g, "mov rdi, rax"); bo_end(g);
+        var i = 1;
+        var nr = np;
+        if (nr > NREG_ARGS) {
+            nr = NREG_ARGS;
+        }
+        while (i < nr) {
+            bo_beg(g); bo(g, "mov "); bo(g, argreg(i)); bo(g, ", 0"); bo_end(g);
+            i = i + 1;
+        }
+    }
+    if (np >= 2) {
+        bo_beg(g); bo(g, "mov rsi, r12"); bo_end(g);
+        var j = 2;
+        var nr2 = np;
+        if (nr2 > NREG_ARGS) {
+            nr2 = NREG_ARGS;
+        }
+        while (j < nr2) {
+            bo_beg(g); bo(g, "mov "); bo(g, argreg(j)); bo(g, ", 0"); bo_end(g);
+            j = j + 1;
+        }
+    }
+    // The 7th and later arguments of main: no caller placed them, so pad a block of zeros ourselves.
+    // The padding is 16-aligned so the pre-call alignment is not broken.
+    var pad = 0;
+    if (np > NREG_ARGS) {
+        pad = align16(8 * (np - NREG_ARGS));
+        bo_beg(g); bo(g, "sub rsp, "); bon(g, pad); bo_end(g);
+        var s = 0;
+        while (s < np - NREG_ARGS) {
+            bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+            bo_beg(g); bo(g, "mov [rsp+"); bon(g, 8 * s); bo(g, "], rax"); bo_end(g);
+            s = s + 1;
+        }
+    }
+    bo_beg(g); bo(g, "call main"); bo_end(g);
+    if (pad > 0) {
+        bo_beg(g); bo(g, "add rsp, "); bon(g, pad); bo_end(g);
+    }
+    bo_beg(g); bo(g, "mov rdi, rax"); bo_end(g);
+    bo_beg(g); bo(g, "mov eax, "); bon(g, exit_num(h)); bo_end(g);   // SYS_exit
+    bo_beg(g); bo(g, "syscall"); bo_end(g);       // does not return, no normalization needed
+    put64(g + 56, 1);                    // the following sections want a blank line before them
+    return 0;
+}
+
+// ---------------------------------------------------------------- data section
+//
+// The escape table matches escape() in ir/model.py, including lowercase hex:
+// one uppercase letter is one byte-for-byte comparison failure.
+
+fn hex2(g, c) {
+    let buf = alloc(2);
+    put8(buf, 48 + c / 16 + (c / 16 >= 10) * 39);
+    put8(buf + 1, 48 + c % 16 + (c % 16 >= 10) * 39);
+    bo_raw(g, buf, 2);
+    return 0;
+}
+
+fn esc_byte(g, c) {
+    if (c == 92) { bo(g, "\\\\"); return 0; }
+    if (c == 34) { bo(g, "\\\""); return 0; }
+    if (c == 10) { bo(g, "\\n"); return 0; }
+    if (c == 9)  { bo(g, "\\t"); return 0; }
+    if (c == 13) { bo(g, "\\r"); return 0; }
+    if (c >= 32 && c < 127) {
+        // The buffer must live in **this layer's own** frame: if a helper returned a pointer,
+        // that memory would be off the stack after the return and the next call would clobber it.
+        let b = alloc(1);
+        put8(b, c);
+        bo_raw(g, b, 1);
+        return 0;
+    }
+    bo(g, "\\x");
+    hex2(g, c);
+    return 0;
+}
+
+fn e_data(g) {
+    let h = get64(g);
+    var d = datas(h);
+    if (d == 0) {
+        return 0;
+    }
+    if (get64(g + 56) != 0) {
+        bo(g, "\n");
+    }
+    put64(g + 56, 1);
+    // Placing the static data section after .text is the asm0 convention (single PT_LOAD, R+X).
+    bo(g, ".data\n");
+    while (d != 0) {
+        if (is_arm_target(h)) {
+            bo(g, ".p2align 3\n");
+        }
+        bo_sym(g, d_name(d));
+        bo(g, ":\n");
+        bo_beg(g); bo(g, ".ascii \"");
+        var i = 0;
+        while (i < d_len(d)) {
+            esc_byte(g, get8(d_data(d) + i));
+            i = i + 1;
+        }
+        bo(g, "\""); bo_end(g);
+        d = get64(d);
+    }
+    return 0;
+}
+
+// The whole module → stdout. Returns 0; on error it exits directly and never leaves half an output.
+fn be_emit(h) {
+    let g = alloc(192);
+    put64(g, h);
+    put64(g + 8, alloc(VAL_BYTES));      // slot table: VAL_MAX x (tag + number)
+    put64(g + 16, 0);
+    put64(g + 24, 0);
+    put64(g + 48, 0);
+    put64(g + 56, 0);
+    put64(g + 64, alloc(OUT_BUF));       // output buffer
+    put64(g + 72, 0);
+
+    let mainf = be_check(h);
+    if (is_arm_target(h)) {
+        am_emit_module(g, mainf);
+    } else {
+        e_start(g, mainf);
+        var f = fns(h);
+        while (f != 0) {
+            e_func(g, f);
+            f = get64(f);
+        }
+    }
+    e_data(g);
+    bo_flush(g);
+    return 0;
+}

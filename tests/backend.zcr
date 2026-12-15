@@ -1,0 +1,935 @@
+// backend.zcr — S2c: two independent implementations must agree.
+//
+// Replaces tests/backend.sh.
+//
+//   Path A: ir/interp.py       — interpret the IR directly
+//   Path B: zincar-be → zincar-as → run the machine code
+//
+// Both must return the same exit code. The LLVM section (all 13 IR instructions)
+// runs only when clang is installed and skips, counted as a pass, when it is not.
+
+include "lib/suite.zcr";
+
+const IR_CAP = 1048576;
+const OUT_CAP = 65536;
+
+fn bk_str_is(p, lit) i64 {
+    return tst_eq(p, zcr_strlen(p), lit, zcr_strlen(lit));
+}
+
+// Copy the basename of file into dst without the ".ir" suffix.
+fn bk_stem(dst, file) i64 {
+    let b = tst_basename(file);
+    var n = zcr_strlen(b);
+    if (n > 3 && get8(b + n - 3) == 46 && get8(b + n - 2) == 105 && get8(b + n - 1) == 114) {
+        n = n - 3;
+    }
+    zcr_memcpy(dst, b, n);
+    put8(dst + n, 0);
+    return n;
+}
+
+// dst = scratch + "/" + stem + suffix (NUL-terminated).
+fn bk_out(dst, scratch, stem, suffix) i64 {
+    var p = tst_append(dst, 0, scratch);
+    put8(dst + p, 47);
+    p = p + 1;
+    p = tst_append(dst, p, stem);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+fn bk_has(buf, n, needle) i64 {
+    if (tst_find(buf, n, needle) >= 0) { return 1; }
+    return 0;
+}
+
+fn bk_line_start_has(buf, n, needle) i64 {
+    let m = zcr_strlen(needle);
+    var i = 0;
+    while (i + m <= n) {
+        if (get8(buf + i) == get8(needle) && tst_eq(buf + i, m, needle, m) == 1) {
+            if (i == 0 || get8(buf + i - 1) == 10) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn bk_same_file(a, b, ba, bb, cap) i64 {
+    let na = tst_read(a, ba, cap);
+    let nb = tst_read(b, bb, cap);
+    if (na < 0 || nb < 0) { return 0; }
+    return tst_eq(ba, na, bb, nb);
+}
+
+// ---------------------------------------------------------------------------
+// IR fixtures for the stack-argument cases. The shell generated them with an
+// inline Python script; here they are built directly, which also keeps the
+// suite free of a second language.
+
+fn bk_params(buf, start, n, prefix) i64 {
+    var pos = start;
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { pos = tst_append(buf, pos, ", "); }
+        pos = tst_append(buf, pos, prefix);
+        pos = tst_append_dec(buf, pos, i);
+        i = i + 1;
+    }
+    return pos;
+}
+
+// fn <name>(p0..p<n-1>) that adds its parameters.
+fn bk_gen_sum(buf, start, name, n) i64 {
+    var pos = start;
+    pos = tst_append(buf, pos, "fn ");
+    pos = tst_append(buf, pos, name);
+    pos = tst_append(buf, pos, "(");
+    pos = bk_params(buf, pos, n, "p");
+    pos = tst_append(buf, pos, "):\n  t0 = p0\n");
+    var i = 1;
+    while (i < n) {
+        pos = tst_append(buf, pos, "  t");
+        pos = tst_append_dec(buf, pos, i);
+        pos = tst_append(buf, pos, " = t");
+        pos = tst_append_dec(buf, pos, i - 1);
+        pos = tst_append(buf, pos, " + p");
+        pos = tst_append_dec(buf, pos, i);
+        pos = tst_append(buf, pos, "\n");
+        i = i + 1;
+    }
+    pos = tst_append(buf, pos, "  ret t");
+    pos = tst_append_dec(buf, pos, n - 1);
+    pos = tst_append(buf, pos, "\n");
+    return pos;
+}
+
+// fn <name>(p0..p<n-1>): ret p0
+fn bk_gen_ret(buf, start, name, n) i64 {
+    var pos = start;
+    pos = tst_append(buf, pos, "fn ");
+    pos = tst_append(buf, pos, name);
+    pos = tst_append(buf, pos, "(");
+    pos = bk_params(buf, pos, n, "p");
+    pos = tst_append(buf, pos, "):\n  ret p0\n");
+    return pos;
+}
+
+// n copies of lit, separated by ", ".
+fn bk_args(buf, start, n, lit) i64 {
+    var pos = start;
+    var i = 0;
+    while (i < n) {
+        if (i > 0) { pos = tst_append(buf, pos, ", "); }
+        pos = tst_append(buf, pos, lit);
+        i = i + 1;
+    }
+    return pos;
+}
+
+fn bk_gen_call(buf, start, n, vals, count) i64 {
+    var pos = start;
+    pos = bk_gen_sum(buf, pos, "f", n);
+    pos = tst_append(buf, pos, "\nfn main():\n  t9 = call f(");
+    var i = 0;
+    while (i < count) {
+        if (i > 0) { pos = tst_append(buf, pos, ", "); }
+        pos = tst_append_dec(buf, pos, get64(vals + i * 8));
+        i = i + 1;
+    }
+    pos = tst_append(buf, pos, ")\n  ret t9\n");
+    return pos;
+}
+
+fn bk_gen_leak(buf, start, loop) i64 {
+    var pos = start;
+    pos = bk_gen_ret(buf, pos, "f", 200);
+    pos = tst_append(buf, pos, "\nfn main():\n  t0 = 0\nL0:\n  t1 = t0 < ");
+    pos = tst_append_dec(buf, pos, loop);
+    pos = tst_append(buf, pos, "\n  br t1, L1, L2\nL1:\n  t2 = call f(");
+    pos = bk_args(buf, pos, 200, "t0");
+    pos = tst_append(buf, pos, ")\n  t3 = t0 + 1\n  t0 = t3\n  jmp L0\nL2:\n  ret t0\n");
+    return pos;
+}
+
+// ---------------------------------------------------------------------------
+// Machine-code path.
+
+// backend + assembler + run; the exit code must be want. Returns -1 on a build failure.
+fn bk_native(st, tc, scratch, file, want, env, buf, cap, stem, casp, binp) i64 {
+    bk_stem(stem, file);
+    bk_out(casp, scratch, stem, ".cas");
+    bk_out(binp, scratch, stem, ".bin");
+
+    let av = alloc(6 * 8);
+    put64(av + 0, get64(tc + 8));       // zincar-be
+    put64(av + 8, file);
+    put64(av + 16, get64(tc + 24));     // --target
+    put64(av + 24, 0);
+    var r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(stem);
+        tst_out(" backend failed: ");
+        tst_outn(buf, tst_first_line(buf, tst_len(r)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0 - 1;
+    }
+    if (tst_write_n(casp, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the assembly");
+        return 0 - 1;
+    }
+
+    put64(av + 0, get64(tc + 16));      // zincar-as
+    put64(av + 8, casp);
+    put64(av + 16, get64(tc + 24));
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(stem);
+        tst_out(" assembly failed: ");
+        tst_outn(buf, tst_first_line(buf, tst_len(r)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0 - 1;
+    }
+    if (tst_write_n(binp, buf, tst_len(r), env) != 0 || tst_chmod_x(binp) != 0) {
+        tst_bad(st, "cannot write the binary");
+        return 0 - 1;
+    }
+
+    put64(av + 0, binp);
+    put64(av + 8, 0);
+    return tst_run_quiet_ld(av, env);
+}
+
+// Interpreter result == native exit code.
+fn bk_compare(st, tc, scratch, file, arg, want, env, buf, cap, stem, casp, binp) i64 {
+    let av = alloc(6 * 8);
+    put64(av + 0, get64(tc + 0));       // python3
+    put64(av + 8, "ir/interp.py");
+    put64(av + 16, file);
+    var k = 3;
+    if (arg != 0) {
+        put64(av + 24, arg);
+        k = 4;
+    }
+    put64(av + k * 8, 0);
+    let by_interp = tst_run_quiet(av, env);
+    if (by_interp != want) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(tst_basename(file));
+        tst_out(" interpreter exit code ");
+        tst_putn(by_interp);
+        tst_out(", expected ");
+        tst_putn(want);
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+
+    let code = bk_native(st, tc, scratch, file, want, env, buf, cap, stem, casp, binp);
+    if (code < 0) { return 0; }
+    if (code == want) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+    }
+    tst_out(stem);
+    tst_out("  interpreter=");
+    tst_putn(by_interp);
+    tst_out("  program=");
+    tst_putn(code);
+    tst_out("\n");
+    return 0;
+}
+
+// Machine-code only (large cases where interpreting adds no information).
+fn bk_compare_native(st, tc, scratch, file, want, env, buf, cap, stem, casp, binp) i64 {
+    var code = bk_native(st, tc, scratch, file, want, env, buf, cap, stem, casp, binp);
+    if (code < 0) { return 0; }
+    if (code == want) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out(stem);
+        tst_out("  program=");
+        tst_putn(code);
+        tst_out("\n");
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(stem);
+        tst_out("  program = ");
+        tst_putn(code);
+        tst_out(", expected ");
+        tst_putn(want);
+        tst_out("\n");
+    }
+    return 0;
+}
+
+// The LLVM cases spend almost all their wall time in clang. The .ll content is
+// deterministic, so cache the linked executable by a content hash; a compiler change
+// changes the .ll and misses the cache. Bump the version when the flags change.
+const LLVM_CACHE_VERSION = 1;
+
+fn bk_hash(p, n) i64 {
+    var h = 1469598103934665603;
+    h = h ^ LLVM_CACHE_VERSION;
+    var i = 0;
+    while (i < n) {
+        h = ((h ^ get8(p + i)) * 1099511628211) & 9223372036854775807;
+        i = i + 1;
+    }
+    return h;
+}
+
+fn bk_cache_path(dst, h, opt) i64 {
+    var p = tst_append(dst, 0, ".build/llvm-cache/");
+    p = tst_append_dec(dst, p, h);
+    p = tst_append(dst, p, "-");
+    p = tst_append(dst, p, opt);
+    put8(dst + p, 0);
+    return 0;
+}
+
+// clang <opt> [f1 f2 f3] -Wno-override-module <ll> -o <out>; returns (code << 32) | length.
+fn bk_clang(clang, opt, f1, f2, f3, ll, out, env, buf, cap) i64 {
+    let av = alloc(12 * 8);
+    var i = 0;
+    put64(av, clang); i = i + 1;
+    put64(av + i * 8, opt); i = i + 1;
+    if (f1 != 0) { put64(av + i * 8, f1); i = i + 1; }
+    if (f2 != 0) { put64(av + i * 8, f2); i = i + 1; }
+    if (f3 != 0) { put64(av + i * 8, f3); i = i + 1; }
+    put64(av + i * 8, "-Wno-override-module"); i = i + 1;
+    put64(av + i * 8, ll); i = i + 1;
+    put64(av + i * 8, "-o"); i = i + 1;
+    put64(av + i * 8, out); i = i + 1;
+    put64(av + i * 8, 0);
+    return tst_capture_all(av, env, buf, cap);
+}
+
+fn bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, ir, want, opt, tag, env, buf, cap, ldbuf, llp, binp) i64 {
+    let llpath = alloc(1024);
+    bk_out(llpath, scratch, tag, ".ll");
+    let binpath = alloc(1024);
+    bk_out(binpath, scratch, tag, ".bin");
+    let ll = llpath;
+    var bin = binpath;
+
+    let av = alloc(6 * 8);
+    put64(av + 0, get64(tc + 8));       // zincar-be
+    put64(av + 8, ir);
+    put64(av + 16, get64(tc + 24));
+    put64(av + 24, "--backend=llvm");
+    put64(av + 32, 0);
+    let r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(tag);
+        tst_out(": failed to generate .ll: ");
+        tst_outn(buf, tst_first_line(buf, tst_len(r)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    if (tst_write_n(ll, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the .ll");
+        return 0;
+    }
+
+    let ln = tst_read(ll, ldbuf, cap);
+    if (ln < 0 || bk_line_start_has(ldbuf, ln, "target triple") == 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(tag);
+        tst_out(": .ll has no target triple\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+
+    // One cache entry per .ll content and optimization level. The cached file is the
+    // linked executable; the .ll is still regenerated and checked for a target triple.
+    let chash = bk_hash(ldbuf, ln);
+    let cache = alloc(1024);
+    bk_cache_path(cache, chash, opt);
+    if (sys_access(cache, 0) == 0) {
+        bin = cache;
+    } else {
+        let crr = bk_clang(clang, opt, f1, f2, f3, ll, binpath, env, buf, cap);
+        if (tst_code(crr) != 0) {
+            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out(tag);
+            tst_out(": clang ");
+            tst_out(opt);
+            tst_out(" failed: ");
+            tst_outn(buf, tst_first_line(buf, tst_len(crr)));
+            tst_out("\n");
+            put64(st + 8, get64(st + 8) + 1);
+            return 0;
+        }
+        sys_mkdir(".build/llvm-cache", 511);
+        let bn = tst_read(binpath, ldbuf, cap);
+        if (bn >= 0) { tst_write_n(cache, ldbuf, bn, env); }
+    }
+    tst_chmod_x(bin);
+
+    put64(av + 0, bin);
+    put64(av + 8, 0);
+    let got = tst_run_quiet(av, env);
+    if (got == want) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+    }
+    tst_out(tag);
+    tst_out(": LLVM ");
+    tst_out(opt);
+    tst_out(" exited ");
+    tst_putn(got);
+    if (got != want) {
+        tst_out(", expected ");
+        tst_putn(want);
+    }
+    tst_out("\n");
+    return 0;
+}
+
+// One macos-x86_64 case (needs Rosetta on an arm64 host).
+fn bk_x86_ir(st, tc, clang, z1, ir, want, tag, scratch, env, buf, cap) i64 {
+    let ll = alloc(1024);
+    bk_out(ll, scratch, tag, ".ll");
+    let bin = alloc(1024);
+    bk_out(bin, scratch, tag, ".bin");
+
+    let av = alloc(6 * 8);
+    put64(av + 0, get64(tc + 8));       // zincar-be
+    put64(av + 8, ir);
+    put64(av + 16, "--target=macos-x86_64");
+    put64(av + 24, "--backend=llvm");
+    put64(av + 32, 0);
+    let r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0 || tst_write_n(ll, buf, tst_len(r), env) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(tag);
+        tst_out(": failed to generate x86 .ll\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+
+    let cav = alloc(10 * 8);
+    put64(cav + 0, clang);
+    put64(cav + 8, "-arch");
+    put64(cav + 16, "x86_64");
+    put64(cav + 24, "-O2");
+    put64(cav + 32, "-Wno-override-module");
+    put64(cav + 40, ll);
+    put64(cav + 48, "-o");
+    put64(cav + 56, bin);
+    put64(cav + 64, 0);
+    let crr = tst_capture_all(cav, env, buf, cap);
+    if (tst_code(crr) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(tag);
+        tst_out(": clang x86 failed: ");
+        tst_outn(buf, tst_first_line(buf, tst_len(crr)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    tst_chmod_x(bin);
+
+    put64(cav + 0, "/usr/bin/arch");
+    put64(cav + 8, "-x86_64");
+    put64(cav + 16, bin);
+    put64(cav + 24, 0);
+    let got = tst_run_quiet(cav, env);
+    if (got == want) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+    }
+    tst_out(tag);
+    tst_out(": macos-x86_64 exited with ");
+    tst_putn(got);
+    if (got != want) {
+        tst_out(", expected ");
+        tst_putn(want);
+    }
+    tst_out("\n");
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: backend.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zbe = alloc(1024);
+    tst_path(zbe, tools, "zincar-be");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let tc = alloc(32);
+    put64(tc + 0, py);
+    put64(tc + 8, zbe);
+    put64(tc + 16, zas);
+    put64(tc + 24, tflag);
+
+    let stem = alloc(1024);
+    let casp = alloc(1024);
+    let binp = alloc(1024);
+    let srcp = alloc(1024);
+    tst_path(srcp, scratch, "llvm_src.zcr");
+    let mansys = alloc(1024);
+    tst_path(mansys, scratch, "mansys.ir");
+    let nomain = alloc(1024);
+    tst_path(nomain, scratch, "nomain.ir");
+    let a7 = alloc(1024);
+    tst_path(a7, scratch, "args7.ir");
+    let a8 = alloc(1024);
+    tst_path(a8, scratch, "args8.ir");
+    let a12 = alloc(1024);
+    tst_path(a12, scratch, "args12.ir");
+    let nest = alloc(1024);
+    tst_path(nest, scratch, "nest.ir");
+    let leak = alloc(1024);
+    tst_path(leak, scratch, "leak.ir");
+    let leaksem = alloc(1024);
+    tst_path(leaksem, scratch, "leaksem.ir");
+
+    let buf = alloc(IR_CAP);
+    let ldbuf = alloc(IR_CAP);
+    let rdbuf = alloc(IR_CAP);
+    let outb = alloc(OUT_CAP);
+
+    tst_out("[1/4] Differential comparison: interpreter result == native program exit code\n");
+    if (sys_access(z1, 0) != 0 || sys_access(zbe, 0) != 0 || sys_access(zas, 0) != 0) {
+        tst_out("Tool build failed\n");
+        return 1;
+    }
+
+    bk_compare(st, tc, scratch, "examples/fib10.ir", 0, 55, env, buf, IR_CAP - 1, stem, casp, binp);
+    bk_compare(st, tc, scratch, "examples/sum10.ir", 0, 45, env, buf, IR_CAP - 1, stem, casp, binp);
+    bk_compare(st, tc, scratch, "examples/mem.ir", "4096", 66, env, buf, IR_CAP - 1, stem, casp, binp);
+
+    tst_out("[2/4] Stack argument passing: the 7th and subsequent arguments must actually be in place\n");
+    // SysV passes the first 6 integer arguments in registers; from the 7th on they sit above
+    // the return address. A wrong offset raises no error, it only reads the return address,
+    // so the cases have to run. 7 args = one stack slot, 8 = two, 12 = six; nest checks that
+    // reclaiming the inner frame does not clobber the outer frame's own slots.
+    let vals = alloc(12 * 8);
+    var pos = 0;
+    var wrote = 1;
+
+    put64(vals + 0, 1); put64(vals + 8, 2); put64(vals + 16, 3); put64(vals + 24, 4);
+    put64(vals + 32, 5); put64(vals + 40, 6); put64(vals + 48, 70);
+    pos = bk_gen_call(buf, 0, 7, vals, 7);
+    if (tst_write_n(a7, buf, pos, env) != 0) { wrote = 0; }
+
+    put64(vals + 0, 10); put64(vals + 8, 20); put64(vals + 16, 30); put64(vals + 24, 40);
+    put64(vals + 32, 50); put64(vals + 40, 60); put64(vals + 48, 70); put64(vals + 56, 80);
+    pos = bk_gen_call(buf, 0, 8, vals, 8);
+    if (tst_write_n(a8, buf, pos, env) != 0) { wrote = 0; }
+
+    var vi = 0;
+    while (vi < 12) {
+        put64(vals + vi * 8, vi + 1);
+        vi = vi + 1;
+    }
+    pos = bk_gen_call(buf, 0, 12, vals, 12);
+    if (tst_write_n(a12, buf, pos, env) != 0) { wrote = 0; }
+
+    pos = bk_gen_sum(buf, 0, "inner", 7);
+    pos = tst_append(buf, pos, "\nfn outer(p0, p1, p2, p3, p4, p5, p6, p7):\n");
+    pos = tst_append(buf, pos, "  t0 = call inner(p0, p1, p2, p3, p4, p5, p6)\n");
+    pos = tst_append(buf, pos, "  t1 = t0 + p7\n  ret t1\n\nfn main():\n");
+    pos = tst_append(buf, pos, "  t0 = call outer(1, 2, 3, 4, 5, 6, 7, 8)\n  ret t0\n");
+    if (tst_write_n(nest, buf, pos, env) != 0) { wrote = 0; }
+
+    // The big loop runs against machine code only: it wants the accumulated 104 MiB of stack
+    // arguments. semantics are covered by the 10-iteration leaksem case, whose interpreter
+    // run is cheap.
+    pos = bk_gen_leak(buf, 0, 70000);
+    if (tst_write_n(leak, buf, pos, env) != 0) { wrote = 0; }
+    pos = bk_gen_leak(buf, 0, 10);
+    if (tst_write_n(leaksem, buf, pos, env) != 0) { wrote = 0; }
+    if (wrote == 0) {
+        tst_bad(st, "cannot write the stack-argument fixtures");
+        return tst_summary(st, "S2-BACKEND");
+    }
+
+    bk_compare(st, tc, scratch, a7, 0, 91, env, buf, IR_CAP - 1, stem, casp, binp);
+    bk_compare(st, tc, scratch, a8, 0, 104, env, buf, IR_CAP - 1, stem, casp, binp);
+    bk_compare(st, tc, scratch, a12, 0, 78, env, buf, IR_CAP - 1, stem, casp, binp);
+    bk_compare(st, tc, scratch, nest, 0, 36, env, buf, IR_CAP - 1, stem, casp, binp);
+    bk_compare(st, tc, scratch, leaksem, 0, 10, env, buf, IR_CAP - 1, stem, casp, binp);
+    bk_compare_native(st, tc, scratch, leak, 112, env, buf, IR_CAP - 1, stem, casp, binp);
+
+    tst_out("[3/4] The backend must reject input beyond its capabilities\n");
+    if (tst_write_str(mansys, "fn main():\n  t0 = syscall write(1, 2, 3, 4, 5, 6, 7)\n  ret t0\n", env) != 0) {
+        tst_bad(st, "cannot write mansys.ir");
+        return tst_summary(st, "S2-BACKEND");
+    }
+    let av = alloc(6 * 8);
+    put64(av + 0, zbe);
+    put64(av + 8, mansys);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    if (tst_run_quiet(av, env) == 0) {
+        tst_bad(st, "A syscall with 7 arguments unexpectedly passed (the kernel read only 6 registers)");
+    } else {
+        tst_ok(st, "A syscall with 7 arguments was rejected (the syscall instruction does not read the user stack)");
+    }
+
+    if (tst_write_str(nomain, "fn helper(p0):\n  ret p0\n", env) != 0) {
+        tst_bad(st, "cannot write nomain.ir");
+        return tst_summary(st, "S2-BACKEND");
+    }
+    put64(av + 0, zbe);
+    put64(av + 8, nomain);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    if (tst_run_quiet(av, env) == 0) {
+        tst_bad(st, "No main, yet an executable file was generated");
+    } else {
+        tst_ok(st, "missing main was rejected");
+    }
+
+    tst_out("[4/4] LLVM backend (clang execution optional)\n");
+    // Compile the source directly. A trip through text IR normalizes
+    // immediate copies into Const instructions and would hide this bug.
+    let src = "var g: u8 = 7;\nfn work(a: i64, b: i64) i64 {\n    var r = a;\n    var i = 0;\n    while (i < 7) { r = r * 3 + b + g; i = i + 1; }\n    g = r;\n    return r;\n}\nfn main() i64 {\n    let a: [37]u8 = alloc(37);\n    var view: []u8 = 0;\n    view = a;\n    if (len(view) != 37) { return 1; }\n    return work(2, 5) % 251;\n}\n";
+    if (tst_write_str(srcp, src, env) != 0) {
+        tst_bad(st, "cannot write llvm_src.zcr");
+        return tst_summary(st, "S2-BACKEND");
+    }
+
+    put64(av + 0, z1);
+    put64(av + 8, srcp);
+    put64(av + 16, "--backend=llvm");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    let copy_ir = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(copy_ir) == 0 && bk_has(buf, tst_len(copy_ir), "store i64 37, ptr %t") != 0) {
+        tst_ok(st, "LLVM Copy preserves the immediate length when assigning an array to a slice");
+    } else {
+        tst_bad(st, "LLVM dropped the array length in a slice assignment");
+    }
+
+    if (sys_access("/usr/bin/clang", 0) != 0) {
+        tst_ok(st, "Skipping LLVM backend (no clang)");
+        return tst_summary(st, "S2-BACKEND");
+    }
+
+    let clang = alloc(1024);
+    tst_path(clang, "/usr/bin", "clang");
+    var f1: str = 0;
+    var f2: str = 0;
+    var f3: str = 0;
+    if (bk_str_is(target, "macos-aarch64") == 1) {
+        f1 = "-nostartfiles";
+        f2 = "-Wl,-e,_start";
+        f3 = "-Wl,-stack_size,0x1400000";
+    }
+    if (bk_str_is(target, "macos-x86_64") == 1) {
+        f1 = "-arch";
+        f2 = "x86_64";
+        f3 = "-Wl,-stack_size,0x1400000";
+    }
+
+    let llp = alloc(1024);
+    let lbin = alloc(1024);
+    bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, "examples/fib10.ir", 55, "-O0", "fib10_O0", env, buf, IR_CAP - 1, ldbuf, llp, lbin);
+    bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, "examples/fib10.ir", 55, "-O2", "fib10_O2", env, buf, IR_CAP - 1, ldbuf, llp, lbin);
+    bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, "examples/sum10.ir", 45, "-O2", "sum10_O2", env, buf, IR_CAP - 1, ldbuf, llp, lbin);
+    bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, "examples/mem.ir", 66, "-O2", "mem_O2", env, buf, IR_CAP - 1, ldbuf, llp, lbin);
+    bk_llvm_case(st, tc, scratch, clang, f1, f2, f3, "examples/loopalloc.ir", 232, "-O2", "loopalloc_O2", env, buf, IR_CAP - 1, ldbuf, llp, lbin);
+
+    // Data segment + syscall: stdout must be identical to the native run.
+    put64(av + 0, zbe);
+    put64(av + 8, "examples/hello.ir");
+    put64(av + 16, tflag);
+    put64(av + 24, "--backend=llvm");
+    put64(av + 32, 0);
+    let hr = tst_capture(av, env, buf, IR_CAP - 1);
+    let helloll = alloc(1024);
+    tst_path(helloll, scratch, "hello.ll");
+    let hellobin = alloc(1024);
+    tst_path(hellobin, scratch, "hello_llvm.bin");
+    var hello_ok = 0;
+    if (tst_code(hr) == 0 && tst_write_n(helloll, buf, tst_len(hr), env) == 0) {
+        if (tst_code(bk_clang(clang, "-O2", f1, f2, f3, helloll, hellobin, env, buf, IR_CAP - 1)) == 0) {
+            hello_ok = 1;
+        }
+    }
+    if (hello_ok == 1) {
+        tst_chmod_x(hellobin);
+        put64(av + 0, hellobin);
+        put64(av + 8, 0);
+        let rr = tst_capture(av, env, outb, OUT_CAP - 1);
+        let hn = tst_trim_nl(outb, tst_len(rr));
+        if (tst_eq(outb, hn, "hello, zincar", 13) == 1) {
+            tst_ok(st, "hello.ir: string data + write syscall output is correct");
+        } else {
+            tst_out("  \x1b[31m✗\x1b[0m stdout of hello.ir is incorrect: [");
+            tst_outn(outb, hn);
+            tst_out("]\n");
+            put64(st + 8, get64(st + 8) + 1);
+        }
+    } else {
+        tst_bad(st, "LLVM path construction for hello.ir failed");
+    }
+
+    // macos-x86_64: IR -> .ll -> clang -arch x86_64; only runs with Rosetta or a native x86 host.
+    var x86_ok = 0;
+    if (bk_str_is(target, "macos-x86_64") == 1) { x86_ok = 1; }
+    put64(av + 0, "/usr/bin/arch");
+    put64(av + 8, "-x86_64");
+    put64(av + 16, "true");
+    put64(av + 24, 0);
+    if (tst_run_quiet(av, env) == 0) { x86_ok = 1; }
+
+    if (bk_str_is(target, "macos-aarch64") == 1 && x86_ok == 1) {
+        bk_x86_ir(st, tc, clang, z1, "examples/fib10.ir", 55, "fib10_x86", scratch, env, buf, IR_CAP - 1);
+        bk_x86_ir(st, tc, clang, z1, "examples/mem.ir", 66, "mem_x86", scratch, env, buf, IR_CAP - 1);
+
+        // hello through the x86 target.
+        put64(av + 0, zbe);
+        put64(av + 8, "examples/hello.ir");
+        put64(av + 16, "--target=macos-x86_64");
+        put64(av + 24, "--backend=llvm");
+        put64(av + 32, 0);
+        let hxr = tst_capture(av, env, buf, IR_CAP - 1);
+        let hellox = alloc(1024);
+        tst_path(hellox, scratch, "hellox.ll");
+        let helloxb = alloc(1024);
+        tst_path(helloxb, scratch, "hellox.bin");
+        var hx_ok = 0;
+        if (tst_code(hxr) == 0 && tst_write_n(hellox, buf, tst_len(hxr), env) == 0) {
+            let cav = alloc(10 * 8);
+            put64(cav + 0, clang);
+            put64(cav + 8, "-arch");
+            put64(cav + 16, "x86_64");
+            put64(cav + 24, "-O2");
+            put64(cav + 32, "-Wno-override-module");
+            put64(cav + 40, hellox);
+            put64(cav + 48, "-o");
+            put64(cav + 56, helloxb);
+            put64(cav + 64, 0);
+            if (tst_run_quiet(cav, env) == 0) { hx_ok = 1; }
+        }
+        if (hx_ok == 1) {
+            tst_chmod_x(helloxb);
+            put64(av + 0, "/usr/bin/arch");
+            put64(av + 8, "-x86_64");
+            put64(av + 16, helloxb);
+            put64(av + 24, 0);
+            let rr = tst_capture(av, env, outb, OUT_CAP - 1);
+            let hn = tst_trim_nl(outb, tst_len(rr));
+            if (tst_eq(outb, hn, "hello, zincar", 13) == 1) {
+                tst_ok(st, "hello_x86: string + syscall output correct");
+            } else {
+                tst_out("  \x1b[31m✗\x1b[0m hello_x86 stdout is incorrect: [");
+                tst_outn(outb, hn);
+                tst_out("]\n");
+                put64(st + 8, get64(st + 8) + 1);
+            }
+        } else {
+            tst_bad(st, "hello_x86 build failed");
+        }
+
+        // The source path (including global variables) through the libc main wrapper.
+        let xsrc = alloc(1024);
+        tst_path(xsrc, scratch, "srcx.ll");
+        let xsrcb = alloc(1024);
+        tst_path(xsrcb, scratch, "srcx.bin");
+        put64(av + 0, z1);
+        put64(av + 8, srcp);
+        put64(av + 16, "--target=macos-x86_64");
+        put64(av + 24, "--backend=llvm");
+        put64(av + 32, 0);
+        let sxr = tst_capture(av, env, buf, IR_CAP - 1);
+        var sx_ok = 0;
+        if (tst_code(sxr) == 0 && tst_write_n(xsrc, buf, tst_len(sxr), env) == 0) {
+            let cav = alloc(10 * 8);
+            put64(cav + 0, clang);
+            put64(cav + 8, "-arch");
+            put64(cav + 16, "x86_64");
+            put64(cav + 24, "-O2");
+            put64(cav + 32, "-Wno-override-module");
+            put64(cav + 40, xsrc);
+            put64(cav + 48, "-o");
+            put64(cav + 56, xsrcb);
+            put64(cav + 64, 0);
+            if (tst_run_quiet(cav, env) == 0) { sx_ok = 1; }
+        }
+        if (sx_ok == 1) {
+            tst_chmod_x(xsrcb);
+            put64(av + 0, "/usr/bin/arch");
+            put64(av + 8, "-x86_64");
+            put64(av + 16, xsrcb);
+            put64(av + 24, 0);
+            let got = tst_run_quiet(av, env);
+            if (got == 171) {
+                put64(st, get64(st) + 1);
+                tst_out("  \x1b[32m✓\x1b[0m source code -> x86 .ll (including global variables) exit ");
+                tst_putn(got);
+                tst_out("\n");
+            } else {
+                tst_out("  \x1b[31m✗\x1b[0m source -> x86 .ll exits ");
+                tst_putn(got);
+                tst_out(" (expected 171)\n");
+                put64(st + 8, get64(st + 8) + 1);
+            }
+        } else {
+            tst_bad(st, "Source code -> x86 .ll build failed");
+        }
+    } else {
+        tst_ok(st, "macos-x86_64 LLVM skipped (no Rosetta/native x86)");
+    }
+
+    // Without a backend selected, the native output must stay byte-for-byte identical.
+    let nb1 = alloc(1024);
+    tst_path(nb1, scratch, "nb1.cas");
+    let nb2 = alloc(1024);
+    tst_path(nb2, scratch, "nb2.cas");
+    put64(av + 0, zbe);
+    put64(av + 8, "examples/fib10.ir");
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let n1r = tst_capture(av, env, buf, IR_CAP - 1);
+    var nat_ok = 0;
+    if (tst_code(n1r) == 0 && tst_write_n(nb1, buf, tst_len(n1r), env) == 0) {
+        put64(av + 0, zbe);
+        put64(av + 8, "examples/fib10.ir");
+        put64(av + 16, tflag);
+        put64(av + 24, "--backend=native");
+        put64(av + 32, 0);
+        let n2r = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(n2r) == 0 && tst_write_n(nb2, buf, tst_len(n2r), env) == 0) {
+            if (bk_same_file(nb1, nb2, ldbuf, rdbuf, IR_CAP - 1) == 1) { nat_ok = 1; }
+        }
+    }
+    if (nat_ok == 1) {
+        tst_ok(st, "--backend=native produces the same output as the default");
+    } else {
+        tst_bad(st, "--backend=native changed the default output");
+    }
+
+    // linux-x86_64: every host must produce valid IR; with clang, also compile it to an ELF object.
+    let linll = alloc(1024);
+    tst_path(linll, scratch, "lin.ll");
+    let linobj = alloc(1024);
+    tst_path(linobj, scratch, "lin.o");
+    put64(av + 0, zbe);
+    put64(av + 8, "examples/hello.ir");
+    put64(av + 16, "--target=linux-x86_64");
+    put64(av + 24, "--backend=llvm");
+    put64(av + 32, 0);
+    let lr = tst_capture(av, env, buf, IR_CAP - 1);
+    var lin_ok = 0;
+    if (tst_code(lr) == 0 && tst_write_n(linll, buf, tst_len(lr), env) == 0) {
+        let ln = tst_read(linll, ldbuf, IR_CAP - 1);
+        if (ln >= 0) {
+            if (bk_has(ldbuf, ln, "target triple = \"x86_64-unknown-linux-gnu\"") == 1 &&
+                bk_has(ldbuf, ln, "syscall") == 1 &&
+                bk_has(ldbuf, ln, "sbbq") == 0) {
+                lin_ok = 1;
+            }
+        }
+    }
+    if (lin_ok == 1) {
+        let cav = alloc(10 * 8);
+        put64(cav + 0, clang);
+        put64(cav + 8, "--target=x86_64-linux-gnu");
+        put64(cav + 16, "-O2");
+        put64(cav + 24, "-c");
+        put64(cav + 32, linll);
+        put64(cav + 40, "-o");
+        put64(cav + 48, linobj);
+        put64(cav + 56, 0);
+        let ccr = tst_capture_all(cav, env, buf, IR_CAP - 1);
+        let on = tst_read(linobj, ldbuf, IR_CAP - 1);
+        var elf = 0;
+        if (tst_code(ccr) == 0 && on >= 4) {
+            if (get8(ldbuf) == 127 && get8(ldbuf + 1) == 69 && get8(ldbuf + 2) == 76 && get8(ldbuf + 3) == 70) { elf = 1; }
+        }
+        if (elf == 1) {
+            tst_ok(st, "linux-x86_64: valid .ll and ELF object");
+        } else {
+            tst_out("  \x1b[31m✗\x1b[0m linux-x86_64: clang -c failed: ");
+            tst_outn(buf, tst_first_line(buf, tst_len(ccr)));
+            tst_out("\n");
+            put64(st + 8, get64(st + 8) + 1);
+        }
+    } else {
+        tst_bad(st, "linux-x86_64: bad .ll structure");
+    }
+
+    // Source path: front end -> .ll -> clang; global variables must work there too.
+    let srcll = alloc(1024);
+    tst_path(srcll, scratch, "src.ll");
+    let srcbin = alloc(1024);
+    tst_path(srcbin, scratch, "src.bin");
+    put64(av + 0, z1);
+    put64(av + 8, srcp);
+    put64(av + 16, "--backend=llvm");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    let sr = tst_capture(av, env, buf, IR_CAP - 1);
+    var src_ok = 0;
+    if (tst_code(sr) == 0 && tst_write_n(srcll, buf, tst_len(sr), env) == 0) {
+        if (tst_code(bk_clang(clang, "-O2", f1, f2, f3, srcll, srcbin, env, buf, IR_CAP - 1)) == 0) {
+            src_ok = 1;
+        }
+    }
+    if (src_ok == 1) {
+        tst_chmod_x(srcbin);
+        put64(av + 0, srcbin);
+        put64(av + 8, 0);
+        let got = tst_run_quiet(av, env);
+        if (got == 171) {
+            put64(st, get64(st) + 1);
+            tst_out("  \x1b[32m✓\x1b[0m source -> .ll (including global variables) exit ");
+            tst_putn(got);
+            tst_out("\n");
+        } else {
+            tst_out("  \x1b[31m✗\x1b[0m source -> .ll (including global variables) exit ");
+            tst_putn(got);
+            tst_out(" (expected 171)\n");
+            put64(st + 8, get64(st + 8) + 1);
+        }
+    } else {
+        tst_bad(st, "Source code -> .ll path construction failed");
+    }
+
+    return tst_summary(st, "S2-BACKEND");
+}

@@ -1,0 +1,77 @@
+include "../../../lib/io.zcr";
+
+const CAP = 1024;
+
+struct Buf {
+    s: []u8,
+    n: i64
+}
+
+struct Node {
+    tag: i64,
+    text: []u8,
+    val: *Node,
+    next: *Node
+}
+
+fn put(b: *Buf, c: i64) {
+    let i = b.n;
+    let s = b.s;
+    s[i] = c;
+    b.n = i + 1;
+    return 0;
+}
+
+fn tail(s: []u8, n: i64) []u8 {
+    return s[1..n];
+}
+
+fn rec(d: i64) i64 {
+    if (d == 0) { return 0; }
+    return 1 + rec(d - 1);
+}
+
+fn main(h, sp) i64 {
+    var b = alloc(sizeof(Buf));
+    let bb: *Buf = b;
+    let mem: []u8 = alloc(CAP);
+    bb.s = mem;
+    bb.n = 0;
+    put(bb, 65);
+    put(bb, 66);
+    put(bb, 10);
+    zcr_write_n(1, ptr(bb.s), bb.n);
+
+    let src: []u8 = alloc(CAP);
+    src[0] = 120;
+    src[1] = 121;
+    src[2] = 122;
+    let t = tail(src[0..3], 3);
+    zcr_write_n(1, ptr(t), len(t));
+    zcr_write_n(1, "\n", 1);
+
+    let node: *Node = alloc(sizeof(Node));
+    node.tag = 7;
+    node.text = src[0..2];
+    node.val = 0;
+    node.next = 0;
+    zcr_print("tag="); zcr_putn(node.tag);
+    zcr_print(" text="); zcr_write_n(1, ptr(node.text), len(node.text));
+    zcr_print(" len="); zcr_putn(len(node.text));
+    zcr_write_n(1, "\n", 1);
+
+    switch (node.tag) {
+        case 1, 2 { zcr_println("low"); }
+        case 7 { zcr_println("seven"); }
+        default { zcr_println("other"); }
+    }
+
+    zcr_print("rec="); zcr_putn(rec(10));
+    zcr_print(" argc="); zcr_putn(zcr_argc(sp));
+    zcr_println("");
+    if (zcr_argc(sp) > 1) {
+        let a = zcr_argv(sp, 1);
+        zcr_print("argv1="); zcr_print(a); zcr_println("");
+    }
+    return 0;
+}

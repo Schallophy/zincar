@@ -1,0 +1,106 @@
+// lexer.zcr —— command-line shell for the lexer.
+//
+// The real work is lex.zcr (the library); this file only does: read file → scan into
+// tokens → dump in the canonical format. The dump format is the judge, defined in
+// tools/dumplex.zcr:
+//
+//   tokens <n>
+//   <line>:<col> <kind> <detail>
+//
+// detail is dispatched on kind; for str it is "<byte count> <lowercase hex>". Hex is
+// the only unambiguous spelling — the two implementations never have to agree on it.
+
+include "lex.zcr";
+// ---------------------------------------------------------------------------
+// Dump: byte-for-byte identical to the format of tools/dumplex.zcr
+//   tokens <n>
+//   <line>:<col> <kind> <detail>
+// detail is dispatched on kind; for str it is "<byte count> <lowercase hex>".
+// Hex is the only unambiguous spelling — whatever the content holds, the two
+// implementations never have to agree on escaping rules.
+// ---------------------------------------------------------------------------
+
+fn lx_kind_name(k) {
+    if (k == 1) { return "int"; }
+    if (k == 2) { return "str"; }
+    if (k == 3) { return "ident"; }
+    if (k == 4) { return "kw"; }
+    if (k == 5) { return "op"; }
+    return "eof";
+}
+
+fn lx_dump(h) {
+    zcr_print("tokens ");
+    zcr_putn(get64(h + 16));
+    zcr_print("\n");
+
+    var k = 0;
+    while (k < get64(h + 16)) {
+        let t = get64(h + 56) + k * 64;
+        let kind = get64(t + 0);
+        zcr_putn(get64(t + 8));
+        zcr_print(":");
+        zcr_putn(get64(t + 16));
+        zcr_print(" ");
+        zcr_print(lx_kind_name(kind));
+        zcr_print(" ");
+        if (kind == 6) {
+            zcr_print("-");
+        } else if (kind == 1) {
+            zcr_putn(get64(t + 40));
+        } else if (kind == 2) {
+            zcr_putn(get64(t + 56));
+            zcr_print(" ");
+            lx_hexrun(get64(t + 48), get64(t + 56));
+        } else {
+            zcr_write_n(1, get64(t + 24), get64(t + 32));
+        }
+        zcr_print("\n");
+        k = k + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+fn main(heap, sp) {
+    if (zcr_argc(sp) < 2) {
+        zcr_eprint("Usage: zincar-lex <file.zcr>\n");
+        return 2;
+    }
+    let file = zcr_argv(sp, 1);
+
+    let src = alloc(SRC_BUF);
+    let n = zcr_readfile(file, src, SRC_MAX);
+    if (n < 0) {
+        zcr_eprint(file);
+        zcr_eprintln(":1: error: cannot read file");
+        return 1;
+    }
+    if (n > SRC_MAX) {
+        zcr_eprint(file);
+        zcr_eprint(":1: error: file too large (limit ");
+        zcr_eputn(SRC_MAX / 1024);
+        zcr_eprintln(" KiB)");
+        return 1;
+    }
+
+    let h = alloc(128);
+    put64(h + 0, 1);            // line
+    put64(h + 8, 1);            // col
+    put64(h + 16, 0);           // ntok
+    put64(h + 24, file);
+    put64(h + 32, 0);           // i
+    put64(h + 40, src);
+    put64(h + 48, n);
+    put64(h + 56, alloc(TOK_BYTES));
+    put64(h + 64, TOK_MAX);
+    put64(h + 72, alloc(BLOB_MAX));   // string byte pool: unescaping only shrinks, so the source size is the upper bound
+    put64(h + 80, 0);               // line map: single-file input, nothing was expanded
+
+    lex(h);
+    lx_dump(h);
+    return 0;
+}

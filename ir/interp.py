@@ -1,0 +1,605 @@
+"""The IR interpreter — the reference implementation of the IR semantics.
+
+It has three identities, none of them a bonus:
+
+1. **The A implementation of the two-implementations rule.** Without it you cannot prove that the shape of the IR
+   is self-consistent; you only find out after the backend is written that "this instruction cannot be generated".
+2. **A bisection tool.** For the same IR: interpreter right, backend wrong → the bug is in the backend; both
+   wrong → the bug is in the frontend's lowering. Without it you can only guess.
+3. **Immediate feedback when writing IR by hand.** Change one line and see the result, no wait.
+
+The integer semantics are fixed: 64-bit signed, two's complement, division truncating toward zero.
+This has to agree with the rules in spec/ — off by a little and self-hosting grows ghost stories.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from ir.model import (
+    SYS_NAMES,
+    Alloca, Binop, Branch, Call, Const, Copy, Global, Jump, Label, Load,
+    Module, Ret, Store, Syscall, Val,
+)
+
+
+class IRRuntimeError(Exception):
+    """An IR run-time error: out of bounds, division by zero, an undefined symbol."""
+
+
+# The alloca stack grows down from the top of the memory, the data segment grows up from the bottom, and the
+# middle is left unused. The layout has no special meaning — it only keeps the two from colliding.
+DATA_BASE = 0x10000
+MIN_HEAP = 1 << 16
+
+
+MASK = (1 << 64) - 1
+SIGN = 1 << 63
+
+
+def i64(x: int) -> int:
+    """Squeeze Python's arbitrary-precision integer back into 64-bit two's complement."""
+    x &= MASK
+    return x - (1 << 64) if x & SIGN else x
+
+
+class Memory:
+    """Linear memory. 16 MiB by default — enough for the zincar compiler's own source, the token table and the
+    IR, and large enough that an out-of-bounds write most likely hits something else instead of passing silently.
+    """
+
+    def __init__(self, size: int = 16 << 20):
+        self.buf = bytearray(size)
+
+    def _addr(self, base: int, off: int, n: int = 8) -> int:
+        a = base + off
+        if a < 0 or a + n > len(self.buf):
+            raise IRRuntimeError(f"Memory out of bounds: 0x{a:x} (capacity {len(self.buf)})")
+        return a
+
+    def load(self, base: int, off: int, width: int = 8) -> int:
+        a = self._addr(base, off, width)
+        # With width=1 it is zero-extended: the IR's load1 always returns 0..255; the signedness is
+        # handled by the frontend with a sign-extension instruction.
+        return int.from_bytes(self.buf[a:a + width], "little",
+                              signed=(width == 8))
+
+    def store(self, base: int, off: int, v: int, width: int = 8) -> None:
+        a = self._addr(base, off, width)
+        self.buf[a:a + width] = (v & ((1 << (8 * width)) - 1)).to_bytes(width, "little")
+
+    def read(self, addr: int, n: int) -> bytes:
+        a = self._addr(addr, 0, n)
+        return bytes(self.buf[a:a + n])
+
+    def write(self, addr: int, blob: bytes) -> None:
+        a = self._addr(addr, 0, len(blob))
+        self.buf[a:a + len(blob)] = blob
+
+    def cstr(self, addr: int) -> str:
+        """Read up to the 0. The syscall open needs this."""
+        a = self._addr(addr, 0, 1)
+        end = self.buf.find(b"\0", a)
+        if end < 0:
+            raise IRRuntimeError(f"String 0x{a:x} has no terminator")
+        return self.buf[a:end].decode("utf-8", "surrogateescape")
+
+
+def apply_binop(op: str, a: int, b: int) -> int:
+    if op == "+":
+        return i64(a + b)
+    if op == "-":
+        return i64(a - b)
+    if op == "*":
+        return i64(a * b)
+    if op == "/":
+        if b == 0:
+            raise IRRuntimeError("integer division by zero")
+        q = abs(a) // abs(b)
+        return i64(-q if (a < 0) != (b < 0) else q)
+    if op == "%":
+        if b == 0:
+            raise IRRuntimeError("integer modulo zero")
+        r = abs(a) % abs(b)
+        return i64(-r if a < 0 else r)
+    if op == "&":
+        return i64(a & b)
+    if op == "|":
+        return i64(a | b)
+    if op == "^":
+        return i64(a ^ b)
+    if op == "<<":
+        return i64(a << (b & 63))
+    if op == ">>":                      # an arithmetic shift, as C implementations conventionally do
+        return i64(a >> (b & 63))
+    if op == "<":
+        return int(a < b)
+    if op == "<=":
+        return int(a <= b)
+    if op == ">":
+        return int(a > b)
+    if op == ">=":
+        return int(a >= b)
+    if op == "==":
+        return int(a == b)
+    if op == "!=":
+        return int(a != b)
+    raise IRRuntimeError(f"Unknown operator: {op!r}")
+
+
+class ExitRequest(Exception):
+    """syscall exit. It is the only syscall that does not return, so an exception expresses it."""
+
+    def __init__(self, code: int):
+        super().__init__(code)
+        self.code = code
+
+
+class Interp:
+    MAX_DEPTH = 4000
+
+    def __init__(self, mod: Module, mem: Memory | None = None):
+        self.mod = mod
+        self.mem = mem or Memory()
+        self.depth = 0
+        self.sp = len(self.mem.buf)
+
+        # The static data segment: laid out from DATA_BASE upwards, symbol name → absolute address
+        self.globals: dict[str, int] = {}
+        cur = DATA_BASE
+        for sym, blob in mod.data.items():
+            self.mem.write(cur, blob)
+            self.globals[sym] = cur
+            cur += len(blob)
+        self.data_end = cur
+        self.mem_floor = (self.data_end + MIN_HEAP + 15) & ~15
+        self.mem_top = self.mem_floor
+        self.mappings = {}
+
+        # Directory state for getdents: the interpreter mirrors the kernel's fd position with
+        # a scandir iterator per open descriptor, and remembers the path each fd was opened with.
+        self.fd_paths = {}
+        self.dir_iters = {}
+        self.dir_pending = {}
+        self.syscalls = {
+            "read": self._sys_read,
+            "write": self._sys_write,
+            "open": self._sys_open,
+            "close": self._sys_close,
+            "exit": self._sys_exit,
+            "fork": self._sys_fork,
+            "execve": self._sys_execve,
+            "wait4": self._sys_wait4,
+            "pipe": self._sys_pipe,
+            "dup2": self._sys_dup2,
+            "getpid": self._sys_getpid,
+            "stat": self._sys_stat,
+            "getdents": self._sys_getdents,
+            "getcwd": self._sys_getcwd,
+            "create": self._sys_create,
+            "rename": self._sys_rename,
+            "mem_alloc": self._sys_mem_alloc,
+            "mem_free": self._sys_mem_free,
+        }
+
+    # --- syscalls: really executed, not simulated ---
+    #
+    # The interpreter does not run "as if it were a program", it runs a real program. That is what makes the
+    # self-hosting verification meaningful: the same IR can build a compiler in the interpreter and on bare metal.
+
+    def _sys_mem_alloc(self, size: int) -> int:
+        # Simulate anonymously mapped, zeroed memory within the fixed IR address space.
+        if size <= 0:
+            return -22
+        start = self.mem_floor
+        for base, length in sorted(self.mappings.items()):
+            if start + size <= base:
+                break
+            start = (base + length + 15) & ~15
+        if start + size > self.sp:
+            return -12
+        self.mem.buf[start:start + size] = bytes(size)
+        self.mappings[start] = size
+        self.mem_top = max(self.mem_top, start + size)
+        return start
+
+    def _sys_mem_free(self, base: int, size: int) -> int:
+        if self.mappings.get(base) != size:
+            return -22
+        del self.mappings[base]
+        self.mem_top = max((p + n for p, n in self.mappings.items()), default=self.mem_floor)
+        return 0
+
+    def _sys_write(self, fd: int, buf: int, n: int) -> int:
+        if n < 0:
+            return -22                       # EINVAL
+        blob = self.mem.read(buf, n)
+        try:
+            os.write(fd, blob)               # a partial write is legal, report it as it is
+            return len(blob)
+        except OSError as e:
+            return -e.errno
+
+    def _sys_read(self, fd: int, buf: int, n: int) -> int:
+        if n < 0:
+            return -22
+        try:
+            blob = os.read(fd, n)
+        except OSError as e:
+            return -e.errno
+        self.mem.write(buf, blob)
+        return len(blob)
+
+    def _sys_open(self, path: int, flags: int) -> int:
+        try:
+            name = self.mem.cstr(path)
+            fd = os.open(name, flags, 0o644)
+            self.fd_paths[fd] = name
+            return fd
+        except OSError as e:
+            return -e.errno
+
+    def _sys_create(self, path: int, mode: int) -> int:
+        """create-or-truncate, write-only. Returns the fd like sys_open, negative on failure.
+
+        mode is the POSIX permission bits; the process umask applies, exactly as on the targets.
+        """
+        try:
+            name = self.mem.cstr(path)
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            self.fd_paths[fd] = name
+            return fd
+        except OSError as e:
+            return -e.errno
+
+    def _sys_rename(self, src: int, dst: int) -> int:
+        """POSIX rename: atomic within a filesystem, replaces an existing destination."""
+        try:
+            old = self.mem.cstr(src)
+            new = self.mem.cstr(dst)
+            os.rename(old, new)
+        except OSError as e:
+            return -e.errno
+        # An open directory fd follows the moved path.
+        for fd, p in list(self.fd_paths.items()):
+            if p == old:
+                self.fd_paths[fd] = new
+        return 0
+
+    def _sys_stat(self, path: int, out: int) -> int:
+        """The normalized primitive: 32 bytes at `out` (spec §3.11).
+
+        mode u64 (+0), size i64 (+8), mtime sec i64 (+16), mtime nsec i64 (+24).
+        The interpreter is the reference; the backends copy the same four fields out of the
+        target's raw stat structure.
+        """
+        if path == 0 or out == 0:
+            return -14                       # EFAULT
+        try:
+            st = os.stat(self.mem.cstr(path))
+        except OSError as e:
+            return -e.errno
+        ns = st.st_mtime_ns
+        self.mem.store(out, 0, st.st_mode, 8)
+        self.mem.store(out, 8, st.st_size, 8)
+        self.mem.store(out, 16, ns // 1_000_000_000, 8)
+        self.mem.store(out, 24, ns % 1_000_000_000, 8)
+        return 0
+
+    def _sys_close(self, fd: int) -> int:
+        self.fd_paths.pop(fd, None)
+        self.dir_iters.pop(fd, None)
+        self.dir_pending.pop(fd, None)
+        try:
+            os.close(fd)
+            return 0
+        except OSError as e:
+            return -e.errno
+
+    def _sys_exit(self, code: int) -> int:
+        raise ExitRequest(code & 0xFF)
+
+    def _sys_getdents(self, fd: int, buf: int, cap: int) -> int:
+        """The normalized directory stream: [namelen u8][type u8][name bytes][NUL], packed.
+
+        The kernel's own dirents differ per target (and Darwin also needs a writable offset
+        slot); the interpreter reads through os.scandir and writes the same normalized stream
+        the backends produce. A record that does not fit is carried to the next call, so no
+        entry is lost.
+        """
+        if buf == 0:
+            return -14                       # EFAULT
+        if cap <= 0:
+            return 0
+        it = self.dir_iters.get(fd)
+        if it is None:
+            path = self.fd_paths.get(fd)
+            if path is None:
+                return -9                    # EBADF
+            try:
+                it = iter(os.scandir(path))
+            except OSError as e:
+                return -e.errno
+            self.dir_iters[fd] = it
+            self.dir_pending[fd] = None
+        out = 0
+        while out < cap:
+            ent = self.dir_pending.get(fd)
+            if ent is None:
+                try:
+                    ent = next(it)
+                except StopIteration:
+                    return out
+                except OSError as e:
+                    return -e.errno if out == 0 else out
+            raw = ent.name.encode("utf-8", "surrogateescape")
+            if len(raw) > 255:
+                raw = raw[:255]
+            rec = 3 + len(raw)
+            if out + rec > cap:
+                self.dir_pending[fd] = ent
+                break
+            kind = 0
+            try:
+                if ent.is_dir(follow_symlinks=False):
+                    kind = 4
+                elif ent.is_file(follow_symlinks=False):
+                    kind = 8
+                elif ent.is_symlink():
+                    kind = 10
+            except OSError:
+                kind = 0
+            self.mem.store(buf, out, len(raw), 1)
+            self.mem.store(buf, out + 1, kind, 1)
+            self.mem.write(buf + out + 2, raw + b"\0")
+            out += rec
+            self.dir_pending[fd] = None
+        return out
+
+    def _sys_getcwd(self, buf: int, size: int) -> int:
+        """The absolute path and its trailing NUL; 0 on success, negative on failure.
+
+        The buffer rule is target-independent: at least PATH_MAX (1024) bytes and not null.
+        macOS' F_GETPATH always writes 1024 bytes, and both backends enforce the same minimum
+        so the contract (and this implementation) does not depend on the target.
+        """
+        if buf == 0:
+            return -14                       # EFAULT
+        if size < 1024:
+            return -34                       # ERANGE
+        data = os.getcwd().encode() + b"\0"
+        if len(data) > size:
+            return -34
+        self.mem.write(buf, data)
+        return 0
+
+    def _sys_fork(self) -> int:
+        pid = os.fork()
+        if pid == 0:
+            return 0
+        return pid
+
+    def _sys_execve(self, path: int, argv: int, envp: int) -> int:
+        args = self._read_argv(argv)
+        env = self._read_argv(envp)
+        try:
+            os.execve(self.mem.cstr(path), args, env)
+        except OSError as e:
+            return -e.errno
+        return 0
+
+    def _read_argv(self, argv: int) -> list[str]:
+        out = []
+        while True:
+            ptr = self.mem.load(argv, 0, 8)
+            if ptr == 0:
+                break
+            out.append(self.mem.cstr(ptr))
+            argv += 8
+        return out
+
+    def _sys_wait4(self, pid: int, status: int, options: int, rusage: int) -> int:
+        try:
+            wpid, st = os.waitpid(pid, options)
+        except ChildProcessError:
+            return -10          # ECHILD
+        except OSError as e:
+            return -e.errno
+        if status:
+            self.mem.store(status, 0, st, 4)
+        return wpid
+
+    def _sys_pipe(self, fds: int) -> int:
+        r, w = os.pipe()
+        self.mem.store(fds, 0, r, 4)
+        self.mem.store(fds, 4, w, 4)
+        return 0
+
+    def _sys_dup2(self, oldfd: int, newfd: int) -> int:
+        try:
+            os.dup2(oldfd, newfd)
+        except OSError as e:
+            return -e.errno
+        return newfd
+
+    def _sys_getpid(self) -> int:
+        return os.getpid()
+
+    def call(self, name: str, args: list[int]) -> int:
+        f = self.mod.funcs.get(name)
+        if f is None:
+            raise IRRuntimeError(f"Call to undefined function: {name}")
+        if len(args) != f.params:
+            raise IRRuntimeError(
+                f"{name} expects {f.params} arguments, but got {len(args)}")
+
+        self.depth += 1
+        if self.depth > self.MAX_DEPTH:
+            raise IRRuntimeError(f"Call stack exceeds {self.MAX_DEPTH} levels")
+        try:
+            return self._run(f, args)
+        finally:
+            self.depth -= 1
+
+    def _run(self, f, args: list[int]) -> int:
+        env: dict[tuple[str, int], int] = {}
+        for i, a in enumerate(args):
+            env["p", i] = i64(a)
+
+        labels = {ins.name: i for i, ins in enumerate(f.body) if isinstance(ins, Label)}
+        body = f.body
+        pc = 0
+        saved_sp = self.sp
+        # The allocas allocated during this call: pc → address.
+        #
+        # The key is "this call": it lives in a local variable of _run, so every call gets its own copy and the
+        # recursion levels do not interfere; and within one call, the 500th iteration of a loop reaching the same
+        # alloca gets the same address as the 1st.
+        #
+        # This is not laziness — the backend does exactly this (the frame is subtracted once in the prologue).
+        # If sp were decremented every time here, an alloca in a loop would eat the stack until it crashed, while
+        # the same IR on bare metal is perfectly fine. The two implementations must give the same answer.
+        frame_allocas: dict[int, int] = {}
+
+        try:
+            while True:
+                if pc >= len(body):
+                    raise IRRuntimeError(f"Function {f.name} reached the end without ret")
+                ins = body[pc]
+
+                if isinstance(ins, Label):
+                    pc += 1
+                elif isinstance(ins, Const):
+                    env["t", ins.dst] = i64(ins.value)
+                    pc += 1
+                elif isinstance(ins, Copy):
+                    env["t", ins.dst] = self._get(ins.src, env)
+                    pc += 1
+                elif isinstance(ins, Binop):
+                    env["t", ins.dst] = apply_binop(
+                        ins.op, self._get(ins.a, env), self._get(ins.b, env))
+                    pc += 1
+                elif isinstance(ins, Load):
+                    env["t", ins.dst] = self.mem.load(
+                        self._get(ins.base, env), ins.offset, ins.width)
+                    pc += 1
+                elif isinstance(ins, Store):
+                    self.mem.store(self._get(ins.base, env), ins.offset,
+                                   self._get(ins.src, env), ins.width)
+                    pc += 1
+                elif isinstance(ins, Alloca):
+                    addr = frame_allocas.get(pc)
+                    if addr is None:
+                        # 16-byte alignment: the structs and the stack slots require it; once wrong, unfindable
+                        sp = (self.sp - ins.size) & ~15
+                        if sp < self.mem_top:
+                            raise IRRuntimeError(
+                                f"alloca({ins.size}) ran the stack into the data segment (sp=0x{sp:x})")
+                        self.sp = sp
+                        addr = sp
+                        frame_allocas[pc] = addr
+                    env["t", ins.dst] = addr
+                    pc += 1
+                elif isinstance(ins, Global):
+                    try:
+                        env["t", ins.dst] = self.globals[ins.name]
+                    except KeyError:
+                        raise IRRuntimeError(f"Undefined data symbol {ins.name}") from None
+                    pc += 1
+                elif isinstance(ins, Jump):
+                    pc = self._label(labels, ins.target)
+                elif isinstance(ins, Branch):
+                    pc = self._label(labels,
+                                     ins.then_ if self._get(ins.cond, env) else ins.else_)
+                elif isinstance(ins, Call):
+                    argv = [self._get(a, env) for a in ins.args]
+                    r = self.call(ins.fn, argv)
+                    if ins.dst is not None:
+                        env["t", ins.dst] = r
+                    pc += 1
+                elif isinstance(ins, Syscall):
+                    fn = self.syscalls.get(ins.name)
+                    if fn is None:
+                        # model.parse already rejects unknown names; this is only the last assertion.
+                        # The wording matches the IR validation and the backend: the whitelist is a closed set.
+                        raise IRRuntimeError(
+                            f"unknown syscall {ins.name!r}"
+                            f"(only allowed: {', '.join(SYS_NAMES)})")
+                    argv = [self._get(a, env) for a in ins.args]
+                    r = fn(*argv)
+                    if ins.dst is not None:
+                        env["t", ins.dst] = i64(r)
+                    pc += 1
+                elif isinstance(ins, Ret):
+                    return self._get(ins.value, env) if ins.value is not None else 0
+                else:
+                    raise IRRuntimeError(f"Unknown instruction: {type(ins).__name__}")
+        finally:
+            self.sp = saved_sp
+
+    def _get(self, v: Val, env) -> int:
+        if v.kind == "imm":
+            return i64(v.n)
+        key = ("t", v.n) if v.kind == "tmp" else ("p", v.n)
+        try:
+            return env[key]
+        except KeyError:
+            raise IRRuntimeError(f"read of unassigned {v}") from None
+
+    @staticmethod
+    def _label(labels: dict, name: str) -> int:
+        if name not in labels:
+            raise IRRuntimeError(f"Undefined label: {name}")
+        return labels[name]
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print("Usage: interp.py <file.ir> [integer arguments...]", file=sys.stderr)
+        return 2
+
+    path = Path(argv[1])
+    try:
+        args = [int(x, 0) for x in argv[2:]]
+    except ValueError:
+        print(f"argument must be an integer: {argv[2:]}", file=sys.stderr)
+        return 2
+
+    try:
+        from ir.model import parse
+        mod = parse(path.read_text(encoding="utf-8"))
+    except OSError as e:
+        print(f"cannot read {path}: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:
+        print(f"{path}: {e}", file=sys.stderr)
+        return 1
+
+    if "main" not in mod.funcs:
+        print(f"{path}: no main function, cannot run as a program", file=sys.stderr)
+        return 2
+
+    try:
+        r = Interp(mod).call("main", args)
+    except ExitRequest as e:
+        sys.stdout.flush()
+        return e.code
+    except IRRuntimeError as e:
+        print(f"Runtime error: {e}", file=sys.stderr)
+        return 1
+
+    sys.stdout.flush()
+    # The return value of main is the **process exit code**, consistent with the backend's _start (rdi = rax → exit).
+    # This used to be print(r): so "the interpreter's stdout" was the program output plus one extra number, while
+    # the machine code's stdout holds only the program output. The two implementations define the output
+    # differently, so the differential comparison rests on "the test script knows which channel to look at".
+    return r & 0xFF
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,599 @@
+// loader.zcr —— include expansion: splice several files into one and remember where each line came from.
+//
+// A deliberately **minimal** scheme: text expansion, not a module system. A module system would have to solve
+// namespaces, visibility, circular dependencies and build order; self-hosting only needs "bring the runtime in".
+//
+// Four behaviours aligned with cc/front/loader.py (miss one and the expanded result is no longer byte-for-byte identical):
+//
+// 1. Lines are split on '\n' only (not the splitlines family: it knows \x0b, \x85 and friends, zincar does not).
+// 2. A file is expanded only once; on a repeat it **still occupies one blank line** (line numbers are part of the
+//    existing goldens, and one line fewer would shift every error location below).
+// 3. A self-reference is not a cycle: cycle detection only looks at the ancestor stack, not at itself. So
+//    `include "itself"` hits the "already expanded" branch and becomes one blank line — the reference behaviour, copied.
+// 4. Expansion **strips comments** (see ld_strip below). The expanded text is the compiler's real input, and
+//    the capacity limit is measured on the stripped bytes; line numbers and token columns do not change.
+//
+// ## Comment stripping rules (v1: strip everything)
+//
+// Done **line by line** in ld_file, before ld_match/ld_row; there are only these rules:
+//
+//   - `//` to end of line: deleted, the newline is kept.
+//   - `/* ... */` may span lines: a line entirely inside a comment expands to a **blank line**; when code precedes and
+//     follows the comment on the same line, the comment bytes are replaced with **spaces of equal length**, so token columns do not move.
+//   - Comments are not recognised inside strings: per the escape rules (`\"`, `\\`, `\xNN`) the byte after a backslash
+//     is skipped. v0 forbids raw newlines in strings, so the string state resets per line.
+//   - The line count does not change: every original line still produces one expanded line (a blank line counts too).
+//
+// **include only recognises stripped code.** This also fixes a latent bug: a line reading `include "x";` inside a
+// block comment used to be expanded.
+//
+// Stripping happens only in memory; the source files in the repository keep their comments. `--keep-comments` takes
+// the old path (expand verbatim) and is only used for debugging and differential comparison, by zincar-flat.
+//
+// ## Layout of the state block l (alloc 192)
+//
+//   +0   text   the expanded text
+//   +8   len
+//   +16  paths  line → source file (C string pointer)
+//   +24  lines  line → original line number (0 means "a repeated include placeholder")
+//   +32  nrows
+//   +40  pool   path name pool
+//   +48  pcur   bump pointer
+//   +56  pend
+//   +64  seen   path pointers of already expanded files
+//   +72  nseen
+//   +80  stack  ancestor stack (for cycle detection, excluding itself)
+//   +88  depth
+//   +96  scratch  output of ld_match / ld_norm (two values: pointer + length)
+//   +104 scratch_len
+//   +136 keep keep comments when non-zero (old behaviour; only zincar-flat --keep-comments sets it)
+//
+// Why scratch instead of returning a pair: a zincar function returns only one i64. Putting
+// the second value in a fixed slot is cheaper than inventing a "return a struct" convention.
+
+include "diag.zcr";
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+fn ld_fail(l, path, line, msg) {
+    zcr_eprint(path);
+    zcr_eprint(":");
+    zcr_eputn(line);
+    zcr_eprint(": error: ");
+    zcr_eprintln(msg);
+    zcr_exit(1);
+    return 0;
+}
+
+// Capacity errors: the number is printed from SRC_MAX, not hard-coded.
+fn ld_fail_src(l, path, line, head) {
+    zcr_eprint(path);
+    zcr_eprint(":");
+    zcr_eputn(line);
+    zcr_eprint(": error: ");
+    zcr_eprint(head);
+    zcr_eputn(SRC_MAX / 1024);
+    zcr_eprintln(" KiB)");
+    zcr_exit(1);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Small utilities
+// ---------------------------------------------------------------------------
+
+fn ld_ws(b) {
+    if (b == 32 || b == 9) { return 1; }
+    if (b == 13 || b == 12 || b == 11) { return 1; }
+    return 0;
+}
+
+fn ld_nl(p, i, n) {
+    var j = i;
+    while (j < n) {
+        if (get8(p + j) == 10) {
+            return j;
+        }
+        j = j + 1;
+    }
+    return n;
+}
+
+// Path names go into the pool. The pool only grows, never shrinks; paths are short (tens of bytes), so 64 KiB holds hundreds of files.
+fn ld_pstr(l, p, n) {
+    let c = get64(l + 48);
+    if (c + n + 1 > get64(l + 56)) {
+        ld_fail(l, "<loader>", 1, "too many path names (64 KiB pool exhausted)");
+    }
+    zcr_memcpy(c, p, n);
+    put8(c + n, 0);
+    put64(l + 48, c + n + 1);
+    return c;
+}
+
+fn ld_seq(p, q, n) {
+    if (zcr_strncmp(p, q, n) == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+fn ld_same(p, pn, q, qn) {
+    if (pn != qn) {
+        return 0;
+    }
+    return ld_seq(p, q, pn);
+}
+
+// ---------------------------------------------------------------------------
+// Path normalization
+//
+// Only **lexical** handling: drop extra '/' and '.', pop one level for '..'. No getcwd,
+// no symlink resolution — zincar has no getcwd syscall, and widening the whitelist for it
+// is not worth it (the repository has no symlinks, and include never writes absolute paths).
+//
+// The only difference from Python's Path.resolve(): '..' is clamped once it pops to the root, while
+// resolve() really walks into the parent directory. An include leaving the working directory is wrong usage.
+//
+// base is "the directory of the current file (with a trailing '/')"; length 0 means the
+// current directory. The result is written to l+96 / l+104.
+// ---------------------------------------------------------------------------
+
+fn ld_norm(l, base, bl, p, pn) {
+    let buf = alloc(PATH_MAX);
+    var e = 0;
+    var i = 0;
+    if (pn > 0 && get8(p) == 47) {
+        put8(buf, 47);                   // absolute path: the root slash must not be lost
+        e = 1;
+    } else {
+        while (i < bl) {
+            put8(buf + e, get8(base + i));
+            e = e + 1;
+            i = i + 1;
+        }
+    }
+    let stk = alloc(INC_BYTES);          // the start of each path segment, INC_MAX segments
+    var sp = 0;
+    // base's own segments must go on the stack too. Otherwise a ".." in the target can only
+    // pop the target's segments, never base — `examples/` + `../lib/io.zcr` would become
+    // `examples/lib/io.zcr`. The bug is invisible while every include goes "downwards" (there is
+    // no ".." to pop), and shows up the moment a `..` appears; only a real tree catches it.
+    var b0 = 0;
+    while (b0 < e) {
+        if (get8(buf + b0) == 47) {
+            b0 = b0 + 1;
+        } else {
+            var s0 = b0;
+            while (b0 < e && get8(buf + b0) != 47) {
+                b0 = b0 + 1;
+            }
+            if (sp >= INC_MAX) {
+                ld_fail(l, "<loader>", 1, "Path nesting too deep (limit 512 segments)");
+            }
+            put64(stk + sp * 8, s0);
+            sp = sp + 1;
+        }
+    }
+    i = 0;
+    while (i < pn) {
+        if (get8(p + i) == 47) {
+            i = i + 1;
+        } else {
+            var s = i;
+            while (i < pn && get8(p + i) != 47) {
+                i = i + 1;
+            }
+            let n = i - s;
+            if (n == 1 && get8(p + s) == 46) {
+                // "."
+            } else if (n == 2 && get8(p + s) == 46 && get8(p + s + 1) == 46) {
+                if (sp > 0) {
+                    sp = sp - 1;
+                    e = get64(stk + sp * 8);
+                }
+            } else {
+                if (e + n + 2 > PATH_MAX) {
+                    ld_fail(l, "<loader>", 1, "path too long (limit 1 KiB)");
+                }
+                if (sp >= INC_MAX) {
+                    ld_fail(l, "<loader>", 1, "Path nesting too deep (limit 512 segments)");
+                }
+                put64(stk + sp * 8, e);
+                sp = sp + 1;
+                if (e > 0 && get8(buf + e - 1) != 47) {
+                    put8(buf + e, 47);
+                    e = e + 1;
+                }
+                var k = 0;
+                while (k < n) {
+                    put8(buf + e, get8(p + s + k));
+                    e = e + 1;
+                    k = k + 1;
+                }
+            }
+        }
+    }
+    put64(l + 96, ld_pstr(l, buf, e));
+    put64(l + 104, e);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Recognising an include line
+//
+// Corresponds to the regex ^\s*include\s+"([^"]+)"\s*;\s*(?://.*)?$
+// Hand-written rather than table-driven: the rule has one site, and a state machine is far cheaper than a regex engine.
+// A hit returns 1; the target is written to l+96 / l+104 (into the source buffer, not the pool).
+// ---------------------------------------------------------------------------
+
+fn ld_match(l, p, n) {
+    var i = 0;
+    while (i < n && ld_ws(get8(p + i))) {
+        i = i + 1;
+    }
+    if (i + 7 > n) {
+        return 0;
+    }
+    if (!ld_seq(p + i, "include", 7)) {
+        return 0;
+    }
+    i = i + 7;
+    if (i >= n || !ld_ws(get8(p + i))) {
+        return 0;
+    }
+    while (i < n && ld_ws(get8(p + i))) {
+        i = i + 1;
+    }
+    if (i >= n || get8(p + i) != 34) {
+        return 0;
+    }
+    i = i + 1;
+    let s = i;
+    while (i < n && get8(p + i) != 34) {
+        i = i + 1;
+    }
+    if (i >= n || i == s) {              // unclosed, or an empty path
+        return 0;
+    }
+    let len = i - s;
+    i = i + 1;
+    while (i < n && ld_ws(get8(p + i))) {
+        i = i + 1;
+    }
+    if (i >= n || get8(p + i) != 59) {   // ';'
+        return 0;
+    }
+    i = i + 1;
+    while (i < n && ld_ws(get8(p + i))) {
+        i = i + 1;
+    }
+    if (i == n) {
+        put64(l + 96, p + s);
+        put64(l + 104, len);
+        return 1;
+    }
+    if (i + 1 < n && get8(p + i) == 47 && get8(p + i + 1) == 47) {   // "//"
+        put64(l + 96, p + s);
+        put64(l + 104, len);
+        return 1;
+    }
+    return 0;
+}
+
+// $RT is the only path that is "not relative to the current file": it points at the runtime bundled with the project.
+//
+// The Python version uses __file__ to locate the repository root; zincar has no __file__, so
+// rt/zcr.zcr is resolved from the **current directory**. Both are equivalent at the repository
+// root — this is the one known definition difference at this layer, recorded, not hidden.
+fn ld_hasrt(p, n) {
+    var i = 0;
+    while (i + 3 <= n) {
+        if (get8(p + i) == 36 && get8(p + i + 1) == 82 && get8(p + i + 2) == 84) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ld_basename(p, n) {
+    var k = n;
+    while (k > 0 && get8(p + k - 1) != 47) {
+        k = k - 1;
+    }
+    return p + k;
+}
+
+fn ld_base_len(p, n) {
+    var k = n;
+    while (k > 0 && get8(p + k - 1) != 47) {
+        k = k - 1;
+    }
+    return k;
+}
+
+// ---------------------------------------------------------------------------
+// Comment stripping
+//
+// Scanned **line by line, in place**: the output is always left of the input (w <= j), so no second buffer is needed.
+// Returns the stripped byte count; stp is the cross-line state (+0 block-comment flag 1/0, +8 the block's start line).
+//
+// A backslash skips exactly **the next byte**: the `x` of `\xNN` is skipped, and the two hex
+// digits are ordinary string bytes that would never be read as a quote or a slash.
+//
+// Trailing whitespace (including `\r` and the spaces substituted for comments) is not emitted: end records the
+// position after the last **code byte**. This single rule handles three things at once — the `\r` of CRLF, whole-line
+// comments becoming blank lines, and trailing block comments leaving no meaningless spaces. Inline whitespace is kept.
+//
+// Only stripped text participates in include recognition; `include "x";` inside a block comment is not expanded.
+// ---------------------------------------------------------------------------
+
+fn ld_setkeep(l, v) {
+    put64(l + 136, v);
+    return 0;
+}
+
+fn ld_strip(l, p, n, stp, ln) {
+    var j = 0;
+    var w = 0;
+    var end = 0;
+    var blk = get64(stp);
+    var ins = 0;
+    while (j < n) {
+        let b = get8(p + j);
+        if (blk != 0) {
+            if (b == 42 && j + 1 < n && get8(p + j + 1) == 47) {   // "*/"
+                put8(p + w, 32);
+                put8(p + w + 1, 32);
+                w = w + 2;
+                j = j + 2;
+                blk = 0;
+                put64(stp + 8, 0);         // a new block may open later on the same line
+            } else {
+                put8(p + w, 32);
+                w = w + 1;
+                j = j + 1;
+            }
+        } else if (ins != 0) {
+            put8(p + w, b);
+            w = w + 1;
+            if (b == 92) {                                          // '\\'
+                if (j + 1 < n) {
+                    put8(p + w, get8(p + j + 1));
+                    w = w + 1;
+                    j = j + 2;
+                } else {
+                    j = j + 1;
+                }
+            } else {
+                if (b == 34) { ins = 0; }
+                j = j + 1;
+            }
+            end = w;
+        } else if (b == 47 && j + 1 < n && get8(p + j + 1) == 47) {  // "//"
+            j = n;
+        } else if (b == 47 && j + 1 < n && get8(p + j + 1) == 42) {  // "/*"
+            put8(p + w, 32);
+            put8(p + w + 1, 32);
+            w = w + 2;
+            j = j + 2;
+            blk = 1;
+            if (get64(stp + 8) == 0) {
+                put64(stp + 8, ln);
+            }
+        } else if (b == 34) {                                       // start of a string
+            ins = 1;
+            put8(p + w, b);
+            w = w + 1;
+            j = j + 1;
+            end = w;
+        } else {
+            put8(p + w, b);
+            w = w + 1;
+            j = j + 1;
+            if (!ld_ws(b)) {
+                end = w;
+            }
+        }
+    }
+    put64(stp, blk);
+    if (blk == 0) {
+        put64(stp + 8, 0);
+    }
+    return end;
+}
+
+// ---------------------------------------------------------------------------
+// Line records
+//
+// A '\n' is inserted between lines, equivalent to Python's "\n".join(rows): an include
+// line itself occupies no line — its expansion is spliced in directly.
+// ---------------------------------------------------------------------------
+
+fn ld_row(l, p, n, path, line) {
+    let k = get64(l + 32);
+    if (k >= LINES_MAX) {
+        ld_fail(l, path, line, "too many lines after expansion (limit 65536)");
+    }
+    if (k > 0) {
+        if (get64(l + 8) >= SRC_MAX) {
+            ld_fail_src(l, path, line, "Expanded source too large (limit ");
+        }
+        put8(get64(l + 0) + get64(l + 8), 10);
+        put64(l + 8, get64(l + 8) + 1);
+    }
+    if (get64(l + 8) + n > SRC_MAX) {
+        ld_fail_src(l, path, line, "Expanded source too large (limit ");
+    }
+    zcr_memcpy(get64(l + 0) + get64(l + 8), p, n);
+    put64(l + 8, get64(l + 8) + n);
+    put64(get64(l + 16) + k * 8, path);
+    put64(get64(l + 24) + k * 8, line);
+    put64(l + 32, k + 1);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Expansion
+// ---------------------------------------------------------------------------
+
+fn ld_inlist(arr, cnt, s, n) {
+    var i = 0;
+    while (i < cnt) {
+        if (ld_same(get64(arr + i * 8), zcr_strlen(get64(arr + i * 8)), s, n)) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// pp is the normalized path (a C string in the pool).
+fn ld_file(l, pp, pl) {
+    let dirn = ld_base_len(pp, pl);
+
+    // The limit is 256 KiB: the buffer is 262145 bytes, the last byte reserved for zcr_readfile's probe.
+    let src = alloc(SRC_BUF);
+    let n = zcr_readfile(pp, src, SRC_MAX);
+    if (n < 0) {
+        ld_fail(l, pp, 1, "cannot read file");
+    }
+    if (n > SRC_MAX) {
+        ld_fail_src(l, pp, 1, "File too large (limit ");
+    }
+
+    // Block-comment state is per file: comments do not cross an include boundary (crossing means unclosed, an error).
+    let st = alloc(16);
+    put64(st, 0);
+    put64(st + 8, 0);
+
+    var i = 0;
+    var ln = 1;
+    while (i <= n) {
+        let e = ld_nl(src, i, n);
+        var sl = e - i;
+        if (get64(l + 136) == 0) {
+            sl = ld_strip(l, src + i, sl, st, ln);
+        }
+        if (ld_match(l, src + i, sl)) {
+            let tp = get64(l + 96);
+            let tn = get64(l + 104);
+            if (ld_hasrt(tp, tn)) {
+                ld_norm(l, pp, 0, "rt/zcr.zcr", 10);
+            } else {
+                ld_norm(l, pp, dirn, tp, tn);
+            }
+            let cp = get64(l + 96);
+            let cn = get64(l + 104);
+            if (ld_inlist(get64(l + 80), get64(l + 88), cp, cn)) {
+                // The cycle must be stopped before expansion: once inside, seen treats the
+                // back edge as "already expanded" and silently returns empty — a quiet hole.
+                zcr_eprint(pp);
+                zcr_eprint(":");
+                zcr_eputn(ln);
+                zcr_eprint(": error: circular include: ");
+                zcr_eprintln(ld_basename(cp, cn));
+                zcr_exit(1);
+            }
+            if (ld_inlist(get64(l + 64), get64(l + 72), cp, cn)) {
+                // A repeated include still occupies one blank line: line numbers are part of the existing goldens.
+                ld_row(l, "", 0, cp, 0);
+            } else {
+                let ns = get64(l + 72);
+                if (ns >= INC_MAX) {
+                    ld_fail(l, pp, ln, "too many included files (limit 512)");
+                }
+                put64(get64(l + 64) + ns * 8, cp);
+                put64(l + 72, ns + 1);
+                let d = get64(l + 88);
+                if (d >= INC_MAX) {
+                    ld_fail(l, pp, ln, "include nesting too deep (limit 512)");
+                }
+                // The stack holds the **current file**, not the child: so when F includes itself
+                // there is no F on the stack yet (it hits "already expanded" and becomes a blank
+                // line), while A→B→A has A on the stack by the time it reaches B. The reference
+                // implementation relies on this to separate "self-reference" from "a real cycle".
+                put64(get64(l + 80) + d * 8, pp);
+                put64(l + 88, d + 1);
+                ld_file(l, cp, cn);
+                put64(l + 88, d);
+            }
+        } else {
+            ld_row(l, src + i, sl, pp, ln);
+        }
+        i = e + 1;
+        ln = ln + 1;
+    }
+    // An unclosed block comment silently swallows the rest of the file — report it at the line where the block started.
+    if (get64(l + 136) == 0 && get64(st) != 0) {
+        ld_fail(l, pp, get64(st + 8), "Block comment not closed (missing */)");
+    }
+    return 0;
+}
+
+// The buffer is allocated by the **caller**; the library only splits it up.
+//
+// This is not mere tidiness: alloc is "carve a slot in the **current function's** stack frame".
+// If the initialisation function allocated and then returned, the frames those pointers live in
+// would already be gone, and the next call would reuse the same stack as the source buffer —
+// expanded text would suddenly join the file's beginning in the middle (the ctx_byte bug, +1.3 MB).
+//
+// Layout (one arena, six segments, offsets are in order; every name comes from limits.zcr):
+//   0                     text        SRC_MAX
+//   SRC_MAX               line→file   LINES_BYTES
+//   SRC_MAX+LINES_BYTES   line→line   LINES_BYTES
+//   +LINES_BYTES          path pool   PATH_POOL
+//   +PATH_POOL            expanded    INC_BYTES
+//   +INC_BYTES            ancestor    INC_BYTES
+//   +INC_BYTES            total       LD_ARENA
+//
+// Written as additions rather than six literals: the segments are adjacent and must add up to
+// LD_ARENA. Earlier this read 262144 / 786432 / 1310720 / …, so changing a limit meant recomputing five.
+fn ld_init(l, ar) {
+    let p1 = ar + SRC_MAX;
+    let p2 = p1 + LINES_BYTES;
+    let p3 = p2 + LINES_BYTES;
+    let p4 = p3 + PATH_POOL;
+    let p5 = p4 + INC_BYTES;
+    put64(l + 0, ar);
+    put64(l + 8, 0);
+    put64(l + 16, p1);                   // line→file
+    put64(l + 24, p2);                   // line→line
+    put64(l + 32, 0);
+    put64(l + 40, p3);                   // path pool head
+    put64(l + 48, p3);                   // path pool tail (bump)
+    put64(l + 56, p4);                   // expanded-files table head
+    put64(l + 64, p4);                   // expanded-files table tail
+    put64(l + 72, 0);                    // expanded-files count
+    put64(l + 80, p5);                   // ancestor stack
+    put64(l + 88, 0);                    // ancestor stack depth
+    put64(l + 96, 0);
+    put64(l + 104, 0);
+    put64(l + 136, 0);                   // strip comments by default
+    put64(l + 112, p1);                  // descriptor: +0 path +8 line +16 count
+    put64(l + 120, p2);
+    put64(l + 128, 0);
+    return 0;
+}
+
+// The diagnostic-map descriptor lives in l (l itself sits in the caller's frame, outliving ld_load).
+fn ld_map(l) { return l + 112; }
+
+// Expand the root. The caller must ld_init(l, arena) first — the buffer lives in the
+// caller's frame, and the library does not decide its lifetime (see the note above ld_init).
+// The diagnostic-map descriptor is l+112 (layout in diag.zcr).
+fn ld_load(l, root) {
+    ld_norm(l, root, 0, root, zcr_strlen(root));
+    let rp = get64(l + 96);
+    let rn = get64(l + 104);
+    put64(get64(l + 64), rp);            // the root file counts as "expanded", otherwise self-reference recurses forever
+    put64(l + 72, 1);
+    ld_file(l, rp, rn);
+    put64(l + 112, get64(l + 16));
+    put64(l + 120, get64(l + 24));
+    put64(l + 128, get64(l + 32));
+    return 0;
+}

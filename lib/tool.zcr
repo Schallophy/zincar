@@ -1,0 +1,290 @@
+// tool.zcr — helpers shared by the repository's Zincar tools and experiment drivers.
+//
+// These are the same primitives the test suites use (fork/exec/wait/pipe, tee for file
+// creation, path and env building), without the test-reporting shape.
+
+include "proc.zcr";
+
+fn tl_out(s) i64 {
+    zcr_write_n(1, s, zcr_strlen(s));
+    return 0;
+}
+
+fn tl_outn(p, n) i64 {
+    zcr_write_n(1, p, n);
+    return 0;
+}
+
+fn tl_putn(n) i64 {
+    zcr_putn(n);
+    return 0;
+}
+
+fn tl_err(s) i64 {
+    zcr_write_n(2, s, zcr_strlen(s));
+    return 0;
+}
+
+fn tl_append(p, pos, s) i64 {
+    let n = zcr_strlen(s);
+    zcr_memcpy(p + pos, s, n);
+    return pos + n;
+}
+
+fn tl_appendn(p, pos, s, n) i64 {
+    zcr_memcpy(p + pos, s, n);
+    return pos + n;
+}
+
+fn tl_append_dec(p, pos, v) i64 {
+    let b = alloc(24);
+    var i = 23;
+    var x = v;
+    if (x == 0) {
+        put8(p + pos, 48);
+        return pos + 1;
+    }
+    while (x > 0) {
+        put8(b + i, 48 + x % 10);
+        x = x / 10;
+        i = i - 1;
+    }
+    zcr_memcpy(p + pos, b + i + 1, 23 - i);
+    return pos + 23 - i;
+}
+
+fn tl_path(dst, dir, name) i64 {
+    var p = zcr_strlen(dir);
+    zcr_memcpy(dst, dir, p);
+    put8(dst + p, 47);
+    p = p + 1;
+    let m = zcr_strlen(name);
+    zcr_memcpy(dst + p, name, m);
+    p = p + m;
+    put8(dst + p, 0);
+    return p;
+}
+
+fn tl_cat(dst, a, b) i64 {
+    var p = zcr_strlen(a);
+    zcr_memcpy(dst, a, p);
+    let m = zcr_strlen(b);
+    zcr_memcpy(dst + p, b, m);
+    p = p + m;
+    put8(dst + p, 0);
+    return p;
+}
+
+fn tl_find_from(p, start, end, s) i64 {
+    let m = zcr_strlen(s);
+    if (m == 0 || start >= end) { return 0 - 1; }
+    var i = start;
+    while (i + m <= end) {
+        var k = 0;
+        while (k < m && get8(p + i + k) == get8(s + k)) { k = k + 1; }
+        if (k == m) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn tl_find(p, n, s) i64 {
+    return tl_find_from(p, 0, n, s);
+}
+
+fn tl_eq(p, n, q, m) i64 {
+    if (n != m) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) != get8(q + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn tl_atoi(s) i64 {
+    var i = 0;
+    var v = 0;
+    while (get8(s + i) >= 48 && get8(s + i) <= 57) {
+        v = v * 10 + (get8(s + i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn tl_env(envbuf, env, path) i64 {
+    var q = tl_append(envbuf, 0, "PATH=");
+    q = tl_append(envbuf, q, path);
+    put8(envbuf + q, 0);
+    put64(env, envbuf);
+    put64(env + 8, 0);
+    return q + 1;
+}
+
+fn tl_host_target(buf, env) str {
+    let av = alloc(3 * 8);
+    put64(av + 0, "/usr/bin/uname");
+    put64(av + 8, "-sm");
+    put64(av + 16, 0);
+    let r = tl_capture(av, env, buf, 255);
+    if (tl_code(r) != 0) { return 0; }
+    let n = tl_len(r);
+    let sp = tl_find(buf, n, " ");
+    if (sp < 0) { return 0; }
+    let os_n = sp;
+    let mach = buf + sp + 1;
+    var mach_n = n - sp - 1;
+    if (mach_n > 0 && get8(mach + mach_n - 1) == 10) { mach_n = mach_n - 1; }
+    let is_darwin = tl_eq(buf, os_n, "Darwin", 6);
+    let is_linux = tl_eq(buf, os_n, "Linux", 5);
+    if (is_darwin != 0 && tl_eq(mach, mach_n, "arm64", 5) != 0) { return "macos-aarch64"; }
+    if (is_darwin != 0 && tl_eq(mach, mach_n, "x86_64", 6) != 0) { return "macos-x86_64"; }
+    if (is_linux != 0 && tl_eq(mach, mach_n, "x86_64", 6) != 0) { return "linux-x86_64"; }
+    return 0;
+}
+
+fn tl_wait(pid) i64 {
+    let st = alloc(8);
+    put64(st, 0);
+    if (sys_wait4(pid, st, 0, 0) < 0) { return 127; }
+    return zcr_wait_code(get64(st));
+}
+
+fn tl_run(argv, envp) i64 {
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    return tl_wait(pid);
+}
+
+fn tl_run_quiet(argv, envp) i64 {
+    let pid = zcr_fork();
+    if (pid == 0) {
+        let fd = sys_open("/dev/null", 1);
+        if (fd >= 0) {
+            sys_dup2(fd, 1);
+            sys_dup2(fd, 2);
+            if (fd != 1 && fd != 2) { sys_close(fd); }
+        }
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    return tl_wait(pid);
+}
+
+fn tl_capture_fd(argv, envp, buf, cap, merge) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return (127 << 32); }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        sys_dup2(wfd, 1);
+        if (merge != 0) { sys_dup2(wfd, 2); }
+        sys_close(wfd);
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tl_wait(pid) << 32) | total;
+}
+
+fn tl_capture(argv, envp, buf, cap) i64 {
+    return tl_capture_fd(argv, envp, buf, cap, 0);
+}
+
+fn tl_capture_all(argv, envp, buf, cap) i64 {
+    return tl_capture_fd(argv, envp, buf, cap, 1);
+}
+
+fn tl_code(r) i64 {
+    return (r >> 32) & 255;
+}
+
+fn tl_len(r) i64 {
+    return r & 4294967295;
+}
+
+// A fresh inode every time: macOS kills a program whose image was overwritten after it ran.
+fn tl_write_n(path, p, n, envp) i64 {
+    sys_unlink(path);
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return 127; }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(wfd);
+        sys_dup2(rfd, 0);
+        sys_close(rfd);
+        let dn = sys_open("/dev/null", 1);
+        if (dn >= 0) {
+            sys_dup2(dn, 1);
+            if (dn != 1) { sys_close(dn); }
+        }
+        let av = alloc(3 * 8);
+        put64(av + 0, "/usr/bin/tee");
+        put64(av + 8, path);
+        put64(av + 16, 0);
+        sys_execve("/usr/bin/tee", av, envp);
+        sys_exit(127);
+    }
+    sys_close(rfd);
+    var total = 0;
+    while (total < n) {
+        let w = sys_write(wfd, p + total, n - total);
+        if (w <= 0) { break; }
+        total = total + w;
+    }
+    sys_close(wfd);
+    return tl_wait(pid);
+}
+
+fn tl_write_str(path, s, envp) i64 {
+    return tl_write_n(path, s, zcr_strlen(s), envp);
+}
+
+fn tl_chmod_x(path) i64 {
+    return sys_chmod(path, 493);
+}
+
+fn tl_rm(path) i64 {
+    return sys_unlink(path);
+}
+
+fn tl_mkdir(path) i64 {
+    return sys_mkdir(path, 511);
+}
+
+fn tl_read(path, buf, cap) i64 {
+    return zcr_readfile(path, buf, cap);
+}
+
+fn tl_split_lines(buf, n, out, max) i64 {
+    var count = 0;
+    var i = 0;
+    while (i < n && count < max) {
+        put64(out + count * 8, buf + i);
+        count = count + 1;
+        while (i < n && get8(buf + i) != 10) { i = i + 1; }
+        if (i < n) {
+            put8(buf + i, 0);
+            i = i + 1;
+        }
+    }
+    return count;
+}

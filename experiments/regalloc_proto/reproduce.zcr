@@ -1,0 +1,148 @@
+// Rebuild the .ir / .s of the 8 benches, run the two allocations and the emission plan.
+//
+//   PY=python3 tools/bootstrap.py        # once only
+//   bin/zincar run experiments/regalloc_proto/reproduce.zcr -- "$PATH"
+//
+// Optional argv: PATH [IR_OUT] [ASM_OUT] [CASES].
+// Outputs default to /tmp/regalloc-ir and /tmp/regalloc-asm.
+
+include "../../lib/tool.zcr";
+
+const CAP = 4194304;
+
+fn main(hp, sp) i64 {
+    let envb = alloc(16384);
+    let env = alloc(16);
+    var path = "/usr/bin:/bin:/usr/local/bin";
+    if (zcr_argc(sp) > 1) { path = zcr_argv(sp, 1); }
+    tl_env(envb, env, path);
+
+    var ir_out = "/tmp/regalloc-ir";
+    var asm_out = "/tmp/regalloc-asm";
+    var cases_text = "arith bits branch calls fib list matrix strscan";
+    if (zcr_argc(sp) > 2) { ir_out = zcr_argv(sp, 2); }
+    if (zcr_argc(sp) > 3) { asm_out = zcr_argv(sp, 3); }
+    if (zcr_argc(sp) > 4) { cases_text = zcr_argv(sp, 4); }
+
+    let z1 = alloc(512);
+    tl_cat(z1, ".build/bootstrap/macos-aarch64/zincar1", "");
+    if (sys_access(z1, 0) != 0) {
+        tl_err("Missing .build/bootstrap/macos-aarch64/zincar1; run: PY=python3 tools/bootstrap.py first\n");
+        return 2;
+    }
+    let buf = alloc(CAP);
+    let av = alloc(4 * 8);
+
+    tl_mkdir(ir_out);
+    tl_mkdir(asm_out);
+
+    let cbuf = alloc(1024);
+    tl_cat(cbuf, cases_text, "");
+    let cases = alloc(64 * 8);
+    var n = 0;
+    var start = 0;
+    var i = 0;
+    let tl = zcr_strlen(cbuf);
+    while (i <= tl) {
+        if (i == tl || get8(cbuf + i) == 32) {
+            if (i > start) {
+                let s = cbuf + start;
+                put8(s + (i - start), 0);
+                put64(cases + n * 8, s);
+                n = n + 1;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+
+    var k = 0;
+    while (k < n) {
+        let cname = get64(cases + k * 8);
+        let irp = alloc(512);
+        tl_path(irp, ir_out, cname);
+        tl_cat(irp, irp, ".ir");
+        let asmp = alloc(512);
+        tl_path(asmp, asm_out, cname);
+        tl_cat(asmp, asmp, ".s");
+
+        let src = alloc(512);
+        tl_cat(src, "experiments/bench/", cname);
+        tl_cat(src, src, ".zcr");
+
+        put64(av + 0, z1);
+        put64(av + 8, src);
+        put64(av + 16, "--emit=ir");
+        put64(av + 24, 0);
+        var r = tl_capture(av, env, buf, CAP - 1);
+        if (tl_code(r) != 0) { tl_err("IR failed\n"); return 1; }
+        if (tl_write_n(irp, buf, tl_len(r), env) != 0) { return 1; }
+
+        put64(av + 0, z1);
+        put64(av + 8, src);
+        put64(av + 16, "--target=macos-aarch64");
+        put64(av + 24, 0);
+        r = tl_capture(av, env, buf, CAP - 1);
+        if (tl_code(r) != 0) { tl_err("assembly failed\n"); return 1; }
+        if (tl_write_n(asmp, buf, tl_len(r), env) != 0) { return 1; }
+        k = k + 1;
+    }
+
+    // estimate.py/emit_demo.py are analysis tools (Python by decision), not drivers.
+    let py = alloc(64);
+    tl_cat(py, "python3", "");
+    let est = alloc(256);
+    tl_cat(est, "experiments/regalloc_proto/estimate.py", "");
+    let demo = alloc(256);
+    tl_cat(demo, "experiments/regalloc_proto/emit_demo.py", "");
+    let csv = alloc(1024);
+    var q = 0;
+    k = 0;
+    while (k < n) {
+        if (k > 0) { put8(csv + q, 44); q = q + 1; }
+        q = tl_append(csv, q, get64(cases + k * 8));
+        k = k + 1;
+    }
+    put8(csv + q, 0);
+
+    let eav = alloc(16 * 8);
+    put64(eav + 0, "/usr/bin/env");
+    put64(eav + 8, py);
+    put64(eav + 16, est);
+    put64(eav + 24, "--ir");
+    put64(eav + 32, ir_out);
+    put64(eav + 40, "--asm");
+    put64(eav + 48, asm_out);
+    put64(eav + 56, "--regs");
+    put64(eav + 64, "8");
+    put64(eav + 72, "--cases");
+    put64(eav + 80, csv);
+    put64(eav + 88, 0);
+
+    tl_out("== Full-function allocation (full Phase 2 shape), 8 registers\n");
+    if (tl_run(eav, env) != 0) { return 1; }
+
+    tl_out("\n== Leaf function increment (first increment basis), 8 caller-saved registers\n");
+    put64(eav + 72, "--leaf-only");
+    put64(eav + 80, "--cases");
+    put64(eav + 88, csv);
+    put64(eav + 96, 0);
+    if (tl_run(eav, env) != 0) { return 1; }
+
+    tl_out("\n== emission plan of list.walk\n");
+    let dav = alloc(16 * 8);
+    let listir = alloc(512);
+    tl_path(listir, ir_out, "list.ir");
+    put64(dav + 0, "/usr/bin/env");
+    put64(dav + 8, py);
+    put64(dav + 16, demo);
+    put64(dav + 24, listir);
+    put64(dav + 32, "walk");
+    put64(dav + 40, "L1");
+    put64(dav + 48, "--regs");
+    put64(dav + 56, "8");
+    put64(dav + 64, "--pool");
+    put64(dav + 72, "caller");
+    put64(dav + 80, 0);
+    return tl_run(dav, env);
+}

@@ -1,0 +1,37 @@
+zincar runtime benchmark
+  host      : Darwin arm64
+  cpu       : Apple A18 Pro
+  model     : Mac17,5
+  python    : 3.12.13
+  clang     : Apple clang version 21.0.0 (clang-2100.4.1.1)
+  target    : macos-aarch64
+  zincar tools: .build/bootstrap/macos-aarch64/zincar1 + .build/bootstrap/macos-aarch64/zincar-as
+  metric    : user+sys CPU ms (median); wall is affected by external load, not used for comparison
+  load      : 6.88 4.27 4.21
+  rounds    : 15 (median; zincar / zincar-opt / clang-O0 / clang-O2 interleaved)
+
+case       zincar-def zincar-opt  clang-O0  clang-O2   opt/O0   opt/O2  opt/def
+---------- --------- --------- --------- --------- -------- -------- --------
+arith         195.71    129.43    221.65     92.38     0.58     1.40    -33.9%
+bits           58.73     45.73     69.34     27.58     0.66     1.66    -22.1%
+branch         88.83     70.50     87.94     47.21     0.80     1.49    -20.6%
+calls          46.58     24.07     39.80      4.63     0.60     5.20    -48.3%
+fib            56.11     54.63     57.59     29.70     0.95     1.84     -2.6%
+list           65.45     25.95     38.69     10.25     0.67     2.53    -60.3%
+matrix         27.01     16.96     22.36     13.13     0.76     1.29    -37.2%
+strscan        54.01     31.91     33.69     13.30     0.95     2.40    -40.9%
+
+median wall (same runs): 9.84–238.43 ms (including process startup/time scheduled out, for reference only)
+verified: 8 cases, zincar / zincar-opt / zincar-opt-norg == clang -O0/-O1/-O2 (stdout bytes + exit code)
+
+
+Phase 4a notes
+--------------
+This --opt adds `opt_binop` on top of Phase 1a + Phase 2b + Phase 3:
+folding of two immediate operands for + - * & | ^, identity/zero-element simplification, x * 2^k -> x << k.
+Compared with the 15 rounds in RESULTS-inline-2026-12-13.txt (same basis, different load so ratios only):
+  matrix  opt/def -37.2%(inline -35.2%), opt/O2 1.29×(1.32×)
+  arith   opt/def -33.9%(-35.2%), opt/O2 1.40×(1.45×)
+  calls   opt/def -48.3%(-51.8%), opt/O2 5.20×(5.90×)
+matrix's address scaling goes from `mul` to `lsl` (in the IR `* 8` becomes `<< 3`, `* 256` becomes `<< 8`).
+The remaining differences are within noise; the stdout/exit codes of the 8 cases still match clang -O0/-O1/-O2.

@@ -1,0 +1,44 @@
+zincar runtime benchmark
+  host      : Darwin arm64
+  cpu       : Apple A18 Pro
+  model     : Mac17,5
+  python    : 3.12.13
+  clang     : Apple clang version 21.0.0 (clang-2100.4.1.1)
+  target    : macos-aarch64
+  zincar tools: .build/bootstrap/macos-aarch64/zincar1 + .build/bootstrap/macos-aarch64/zincar-as
+  metric    : user+sys CPU ms (median); wall is affected by external load, not used for comparison
+  load      : 6.10 4.54 4.74
+  rounds    : 15 (median; zincar / zincar-opt / clang-O0 / clang-O2 interleaved)
+
+case       zincar-def zincar-opt  clang-O0  clang-O2   opt/O0   opt/O2  opt/def
+---------- --------- --------- --------- --------- -------- -------- --------
+arith         232.92    151.02    254.74    103.85     0.59     1.45    -35.2%
+bits           59.93     46.08     68.98     26.58     0.67     1.73    -23.1%
+branch         96.47     71.65     92.64     47.70     0.77     1.50    -25.7%
+calls          54.77     26.39     45.92      4.47     0.57     5.90    -51.8%
+fib            60.75     58.17     61.75     30.05     0.94     1.94     -4.3%
+list           64.98     25.78     38.38      9.51     0.67     2.71    -60.3%
+matrix         27.09     17.55     22.77     13.28     0.77     1.32    -35.2%
+strscan        51.72     31.23     32.25     12.78     0.97     2.44    -39.6%
+
+median wall (same runs): 9.89–284.94 ms (including process startup/time scheduled out, for reference only)
+verified: 8 cases, zincar / zincar-opt / zincar-opt-norg == clang -O0/-O1/-O2 (stdout bytes + exit code)
+
+Phase 3 notes
+-------------
+This --opt adds `compiler/inline.zcr` on top of Phase 1a + Phase 2b: inline single-basic-block,
+leaf (no Call/Syscall/Alloca), single trailing Ret functions; callee parameters are replaced
+directly by the call arguments, temporaries are shifted into the caller's new numbering range, and the return value is one Copy.
+Budget: callee ≤ 24 instructions, each caller adds ≤ 160, whole module ≤ 2048,
+and VAL_MAX (8192) and TMP_MAX are checked. `--no-inline` turns it off separately.
+
+Compared with `RESULTS-opt-2026-12-13b.txt` on the same basis:
+  case    b opt/def   inline opt/def   b opt/O2   inline opt/O2
+  calls     -27.0%        -51.8%         7.78×       5.90×
+  bits      -15.1%        -23.1%         1.72×       1.73×
+  list      -59.6%        -60.3%         2.88×       2.71×
+  strscan   -36.3%        -39.6%         2.45×       2.44×
+
+`--opt` vs `--opt --no-inline` IR comparison: only calls (call instruction 34→27)
+and bits (30→29) changed; the IR of list/strscan/fib/arith/branch/matrix
+is byte-for-byte identical, so their differences are measurement noise, not an inlining regression.

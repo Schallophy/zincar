@@ -1,0 +1,159 @@
+"""Windows installation contract. Run: python -I -B tests/windows_install.py.
+
+All writes go to disposable directories. Publication fault tests also run
+on POSIX; actual cmd.exe and compiler execution require native Windows x64.
+"""
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+BOOT = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
+TOOLS = ("zincar1.exe", "zincar-as.exe")
+
+
+def key(pair):
+    return hashlib.sha256(b"".join(hashlib.sha256(data).digest() for data in pair)).hexdigest()
+
+
+class ToolHandoff(unittest.TestCase):
+    def test_wrapped_then_native(self):
+        # Exercise the staged handoff even on POSIX. Only record commands;
+        # the Windows checkout test below still runs the actual toolchain.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            BOOT["stage_sources"](root, windows=True)
+            stage = runpy.run_path(str(root / "tools/windows_cold.py"))["native_stage"]
+            target = "--target=windows-x86_64"
+            with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run, \
+                    mock.patch("builtins.print"):
+                wrapped = ("prev.exe", "old-as.exe")
+                first = stage("first", root, "compiler/", wrapped, True)
+                self.assertEqual([c.args[0] for c in run.call_args_list], [
+                    [wrapped[0], "compiler/as.zcr", target],
+                    [wrapped[1], "native-stage.cas", target],
+                    [wrapped[0], "compiler/main.zcr", target],
+                    [first[1], "native-stage.cas", target],
+                ])
+                run.reset_mock()
+                stage("next", root, "compiler/", first, False)
+                self.assertEqual([c.args[0] for c in run.call_args_list if c.args[0][0] == first[0]],
+                                 [[first[0], src, target, "--stack=compiler"] for src in
+                                  ("examples/hello.zcr", "compiler/as.zcr", "compiler/main.zcr")])
+
+    def test_only_usage_exit_selects_legacy(self):
+        flags = runpy.run_path(str(ROOT / "tools/tool_policy.py"))["tool_stack_args"]
+        with mock.patch("subprocess.run") as probe:
+            for code in (2, 1, -9, 126):
+                probe.return_value = subprocess.CompletedProcess(["test.exe"], code)
+                if code == 2:
+                    self.assertEqual(flags("test.exe", "--target=windows-x86_64", wrapped=False), [])
+                else:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        flags("test.exe", "--target=windows-x86_64", wrapped=False)
+
+
+class Publication(unittest.TestCase):
+    def test_commit_and_recovery(self):
+        publish = BOOT["publish_windows"]
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp).resolve() / ".build/windows-x86_64"
+            current = cache / "current"
+            old = (b"compiler A", b"assembler A")
+            new = (b"compiler B", b"assembler B")
+            before = publish(cache, *old)
+            self.assertEqual(before.name, key(old))
+            self.assertEqual(publish(cache, *old), before)
+            # Replacing a locked pointer can fail on Windows. No reader may
+            # observe a mixture, even with a complete new directory present.
+            with mock.patch("os.replace", side_effect=PermissionError("busy")):
+                with self.assertRaises(PermissionError):
+                    publish(cache, *new)
+            self.assertEqual(current.read_text().strip(), key(old))
+            self.assertFalse(list(cache.glob(".current-*")))
+            after = publish(cache, *new)
+            self.assertEqual(current.read_text().strip(), key(new))
+            self.assertEqual(tuple((before / name).read_bytes() for name in TOOLS), old)
+            self.assertEqual(tuple((after / name).read_bytes() for name in TOOLS), new)
+            # Refuse a torn or damaged existing generation instead of
+            # reactivating it just because its path has the right name.
+            (before / TOOLS[1]).write_bytes(b"wrong assembler")
+            with self.assertRaises(ValueError):
+                publish(cache, *old)
+            self.assertEqual(current.read_text().strip(), key(new))
+
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows x64")
+    def test_checkout(self):
+        with tempfile.TemporaryDirectory(prefix="Zincar install ! ") as tmp:
+            root = Path(tmp)
+            BOOT["stage_sources"](root, windows=True)
+            cache = root / ".build/windows-x86_64"
+            current = cache / "current"
+            install = [sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"]
+            system32 = Path(os.environ["SystemRoot"]) / "System32"
+            cmd = [system32 / "cmd.exe", "/d", "/v:off", "/c", r"bin\zincar.cmd", "build"]
+            env = dict(os.environ, PATH=str(system32))
+            hello = ["examples/hello.zcr", "-o", "installed hello.exe"]
+
+            def build():
+                subprocess.run([*cmd, *hello], cwd=root, env=env, check=True)
+                return subprocess.check_output([root / hello[-1]], cwd=root, env=env)
+
+            self.assertFalse(current.exists())
+            subprocess.run(install, cwd=root, check=True)
+            tag = current.read_text().strip()
+            pair = tuple((cache / tag / name).read_bytes() for name in TOOLS)
+            self.assertEqual(key(pair), tag)
+            self.assertFalse(any((root / "bin" / name).exists() for name in TOOLS))
+            expected = b'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n'
+            self.assertEqual(build(), expected)
+
+            # Validate a real program with a named import, stdin and files
+            # using the same installed pair, not a prebuilt Windows kit.
+            example = Path("experiments/real-project")
+            (root / example).mkdir(parents=True)
+            for name in ("zjq.zcr", "zjsonlint.zcr", "jsonparse.zcr", "jsonchars.zcr"):
+                shutil.copyfile(ROOT / example / name, root / example / name)
+            exe = root / "installed zjq.exe"
+            subprocess.run([*cmd, (example / "zjq.zcr").as_posix(), "-o", exe.name],
+                           cwd=root, env=env, check=True)
+            smoke = runpy.run_path(str(ROOT / "tests/zjq_smoke.py"))
+            smoke["exercise"](exe, root, root, "Windows source installation", env=env)
+            lint = root / "installed zjsonlint.exe"
+            smoke["assert_checked_build"](cmd, root, root, "Windows source installation", env=env)
+            smoke["checked_build"](cmd, (example / "zjsonlint.zcr").as_posix(), lint.name, root,
+                                   env=env)
+            smoke["exercise_lint"](lint, root, root, "Windows source installation", env=env)
+
+            # Exercise the same checked directory search as POSIX, using only
+            # the toolchain independently installed in the test checkout.
+            scan_src = example / "zscan.zcr"
+            shutil.copyfile(ROOT / scan_src, root / scan_src)
+            scan = root / "installed zscan.exe"
+            smoke["checked_build"](cmd, scan_src.as_posix(), scan.name, root, env=env)
+            scan_smoke = runpy.run_path(str(ROOT / "tests/zscan_smoke.py"))
+            scan_smoke["exercise"](scan, root, root, "Windows source installation", env=env)
+
+            # Retry with a broken text seed. A cached driver must neither
+            # mask this error nor lose its last working toolchain.
+            (root / "seed/main.zcr").write_bytes(b"fn broken(\n")
+            failed = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(b"Building seed from Python seed", failed.stdout)
+            self.assertEqual(current.read_text().strip(), tag)
+            self.assertEqual(build(), expected)
+            current.write_text("../not-a-generation\n")
+            rejected = subprocess.run([*cmd, *hello], cwd=root, env=env, capture_output=True)
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn(b"--install", rejected.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

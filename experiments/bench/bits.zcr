@@ -1,0 +1,46 @@
+// bits.zcr — bitwise-operation-heavy: a 31-bit LFSR plus a 16-bit popcount.
+//
+// Each round runs one LFSR (two shifts, xor, and, shift left, or) and one 16-bit popcount
+// loop, then folds the result into the accumulator by xor/shift. All values stay in 0..2^31-1,
+// so the shifts never touch the sign bit — keeping C's `<<` and zincar's wraparound semantics in step.
+
+include "../../lib/io.zcr";
+
+const ROUNDS = 4000000;
+
+fn lfsr(x) {
+    let bit = ((x >> 30) ^ (x >> 27)) & 1;
+    return ((x << 1) | bit) & 0x7fffffff;
+}
+
+fn pop16(x) {
+    var c = 0;
+    var v = x & 0xffff;
+    while (v != 0) {
+        c = c + (v & 1);
+        v = v >> 1;
+    }
+    return c;
+}
+
+fn main() i64 {
+    var x = 1;
+    var acc = 0;
+    var pc = 0;
+    var i = 0;
+    while (i < ROUNDS) {
+        x = lfsr(x);
+        pc = pc + pop16(x);
+        acc = acc ^ (x << 3);
+        acc = acc + (acc >> 7);
+        i = i + 1;
+    }
+    zcr_print("bits x=");
+    zcr_putn(x);
+    zcr_print(" acc=");
+    zcr_putn(acc);
+    zcr_print(" pc=");
+    zcr_putn(pc);
+    zcr_println("");
+    return 0;
+}

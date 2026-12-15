@@ -1,0 +1,941 @@
+(program
+(unsafe fn zcr_strlen [s]
+(block
+(if
+(bin ==
+(var-ref s)
+(int 0))
+(block
+(return
+(int 0))))
+(var i
+(int 0))
+(while
+(bin !=
+(call get8
+(bin +
+(var-ref s)
+(var-ref i)))
+(int 0))
+(block
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(return
+(var-ref i))))
+(unsafe fn zcr_write_n [fd, p, n]
+(block
+(var done
+(int 0))
+(while
+(bin <
+(var-ref done)
+(var-ref n))
+(block
+(let w
+(call sys_write
+(var-ref fd)
+(bin +
+(var-ref p)
+(var-ref done))
+(bin -
+(var-ref n)
+(var-ref done))))
+(if
+(bin <=
+(var-ref w)
+(int 0))
+(block
+(return
+(var-ref done))))
+(assign done
+(bin +
+(var-ref done)
+(var-ref w)))))
+(return
+(var-ref done))))
+(unsafe fn zcr_print [s]
+(block
+(expr
+(call zcr_write_n
+(int 1)
+(var-ref s)
+(call zcr_strlen
+(var-ref s))))))
+(unsafe fn zcr_eprint [s]
+(block
+(expr
+(call zcr_write_n
+(int 2)
+(var-ref s)
+(call zcr_strlen
+(var-ref s))))))
+(unsafe fn zcr_eprintln [s]
+(block
+(expr
+(call zcr_eprint
+(var-ref s)))
+(expr
+(call zcr_write_n
+(int 2)
+(str 1 0a)
+(int 1)))))
+(unsafe fn zcr_putn_fd [fd, n]
+(block
+(let buf
+(call alloc
+(int 32)))
+(var i
+(int 32))
+(var neg
+(int 0))
+(if
+(bin <
+(var-ref n)
+(int 0))
+(block
+(assign neg
+(int 1))))
+(var m
+(var-ref n))
+(while
+(bin !=
+(var-ref m)
+(int 0))
+(block
+(var d
+(bin %
+(var-ref m)
+(int 10)))
+(if
+(bin <
+(var-ref d)
+(int 0))
+(block
+(assign d
+(bin -
+(int 0)
+(var-ref d)))))
+(assign i
+(bin -
+(var-ref i)
+(int 1)))
+(expr
+(call put8
+(bin +
+(var-ref buf)
+(var-ref i))
+(bin +
+(int 48)
+(var-ref d))))
+(assign m
+(bin /
+(var-ref m)
+(int 10)))))
+(if
+(bin ==
+(var-ref i)
+(int 32))
+(block
+(assign i
+(bin -
+(var-ref i)
+(int 1)))
+(expr
+(call put8
+(bin +
+(var-ref buf)
+(var-ref i))
+(int 48)))))
+(if
+(var-ref neg)
+(block
+(assign i
+(bin -
+(var-ref i)
+(int 1)))
+(expr
+(call put8
+(bin +
+(var-ref buf)
+(var-ref i))
+(int 45)))))
+(expr
+(call zcr_write_n
+(var-ref fd)
+(bin +
+(var-ref buf)
+(var-ref i))
+(bin -
+(int 32)
+(var-ref i))))))
+(unsafe fn zcr_putn [n]
+(block
+(expr
+(call zcr_putn_fd
+(int 1)
+(var-ref n)))))
+(unsafe fn zcr_eputn [n]
+(block
+(expr
+(call zcr_putn_fd
+(int 2)
+(var-ref n)))))
+(unsafe fn zcr_putc [c]
+(block
+(let b
+(call alloc
+(int 8)))
+(expr
+(call put8
+(var-ref b)
+(var-ref c)))
+(expr
+(call zcr_write_n
+(int 1)
+(var-ref b)
+(int 1)))))
+(unsafe fn zcr_strncmp [a, b, n]
+(block
+(var i
+(int 0))
+(while
+(bin <
+(var-ref i)
+(var-ref n))
+(block
+(let x
+(call get8
+(bin +
+(var-ref a)
+(var-ref i))))
+(let y
+(call get8
+(bin +
+(var-ref b)
+(var-ref i))))
+(if
+(bin !=
+(var-ref x)
+(var-ref y))
+(block
+(return
+(bin -
+(var-ref x)
+(var-ref y)))))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(return
+(int 0))))
+(unsafe fn zcr_memcpy [dst, src, n]
+(block
+(var i
+(int 0))
+(while
+(bin <
+(var-ref i)
+(var-ref n))
+(block
+(expr
+(call put8
+(bin +
+(var-ref dst)
+(var-ref i))
+(call get8
+(bin +
+(var-ref src)
+(var-ref i)))))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))))
+(unsafe fn zcr_memset [dst, byte, n]
+(block
+(var i
+(int 0))
+(while
+(bin <
+(var-ref i)
+(var-ref n))
+(block
+(expr
+(call put8
+(bin +
+(var-ref dst)
+(var-ref i))
+(var-ref byte)))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))))
+(unsafe fn zcr_strcmp [a, b]
+(block
+(var i
+(int 0))
+(while
+(int 1)
+(block
+(let x
+(call get8
+(bin +
+(var-ref a)
+(var-ref i))))
+(let y
+(call get8
+(bin +
+(var-ref b)
+(var-ref i))))
+(if
+(bin !=
+(var-ref x)
+(var-ref y))
+(block
+(return
+(bin -
+(var-ref x)
+(var-ref y)))))
+(if
+(bin ==
+(var-ref x)
+(int 0))
+(block
+(return
+(int 0))))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(return
+(int 0))))
+(unsafe fn zcr_readfile [path, buf, cap]
+(block
+(let fd
+(call sys_open
+(var-ref path)
+(int 0)))
+(if
+(bin <
+(var-ref fd)
+(int 0))
+(block
+(return
+(var-ref fd))))
+(var total
+(int 0))
+(while
+(bin <
+(var-ref total)
+(var-ref cap))
+(block
+(let n
+(call sys_read
+(var-ref fd)
+(bin +
+(var-ref buf)
+(var-ref total))
+(bin -
+(var-ref cap)
+(var-ref total))))
+(if
+(bin <
+(var-ref n)
+(int 0))
+(block
+(expr
+(call sys_close
+(var-ref fd)))
+(return
+(var-ref n))))
+(if
+(bin ==
+(var-ref n)
+(int 0))
+(block
+(expr
+(call sys_close
+(var-ref fd)))
+(return
+(var-ref total))))
+(assign total
+(bin +
+(var-ref total)
+(var-ref n)))))
+(let extra
+(call sys_read
+(var-ref fd)
+(bin +
+(var-ref buf)
+(var-ref cap))
+(int 1)))
+(expr
+(call sys_close
+(var-ref fd)))
+(if
+(bin >
+(var-ref extra)
+(int 0))
+(block
+(return
+(bin +
+(var-ref cap)
+(int 1)))))
+(return
+(var-ref total))))
+(unsafe fn zcr_exit [code]
+(block
+(expr
+(call sys_exit
+(var-ref code)))))
+(unsafe fn zcr_argc [sp]
+(block
+(return
+(call get64
+(var-ref sp)))))
+(unsafe fn zcr_argv [sp, i]
+(block
+(return
+(call get64
+(bin +
+(bin +
+(var-ref sp)
+(int 8))
+(bin *
+(var-ref i)
+(int 8)))))))
+(unsafe fn zcr_str_concat [dst, cap, a, b]
+(block
+(let na
+(call zcr_strlen
+(var-ref a)))
+(let nb
+(call zcr_strlen
+(var-ref b)))
+(let n
+(bin +
+(var-ref na)
+(var-ref nb)))
+(if
+(bin >
+(bin +
+(var-ref n)
+(int 1))
+(var-ref cap))
+(block
+(expr
+(call zcr_eprint
+(str 31 7a696e6361723a20737472696e6720627566666572206f766572666c6f770a)))
+(expr
+(call zcr_exit
+(int 1)))))
+(expr
+(call zcr_memcpy
+(var-ref dst)
+(var-ref a)
+(var-ref na)))
+(expr
+(call zcr_memcpy
+(bin +
+(var-ref dst)
+(var-ref na))
+(var-ref b)
+(var-ref nb)))
+(expr
+(call put8
+(bin +
+(var-ref dst)
+(var-ref n))
+(int 0)))
+(return
+(var-ref n))))
+(unsafe fn zcr_str_concat3 [dst, cap, a, b, c]
+(block
+(let na
+(call zcr_strlen
+(var-ref a)))
+(let nb
+(call zcr_strlen
+(var-ref b)))
+(let nc
+(call zcr_strlen
+(var-ref c)))
+(let n
+(bin +
+(bin +
+(var-ref na)
+(var-ref nb))
+(var-ref nc)))
+(if
+(bin >
+(bin +
+(var-ref n)
+(int 1))
+(var-ref cap))
+(block
+(expr
+(call zcr_eprint
+(str 31 7a696e6361723a20737472696e6720627566666572206f766572666c6f770a)))
+(expr
+(call zcr_exit
+(int 1)))))
+(expr
+(call zcr_memcpy
+(var-ref dst)
+(var-ref a)
+(var-ref na)))
+(expr
+(call zcr_memcpy
+(bin +
+(var-ref dst)
+(var-ref na))
+(var-ref b)
+(var-ref nb)))
+(expr
+(call zcr_memcpy
+(bin +
+(bin +
+(var-ref dst)
+(var-ref na))
+(var-ref nb))
+(var-ref c)
+(var-ref nc)))
+(expr
+(call put8
+(bin +
+(var-ref dst)
+(var-ref n))
+(int 0)))
+(return
+(var-ref n))))
+(unsafe fn zcr_str_append [dst, pos, cap, s]
+(block
+(let n
+(call zcr_strlen
+(var-ref s)))
+(if
+(bin >
+(bin +
+(var-ref pos)
+(var-ref n))
+(var-ref cap))
+(block
+(expr
+(call zcr_eprint
+(str 31 7a696e6361723a20737472696e6720627566666572206f766572666c6f770a)))
+(expr
+(call zcr_exit
+(int 1)))))
+(expr
+(call zcr_memcpy
+(bin +
+(var-ref dst)
+(var-ref pos))
+(var-ref s)
+(var-ref n)))
+(return
+(bin +
+(var-ref pos)
+(var-ref n)))))
+(unsafe fn zcr_str_put_dec [dst, pos, cap, v]
+(block
+(let b
+(call alloc
+(int 24)))
+(var i
+(int 23))
+(var x
+(var-ref v))
+(if
+(bin ==
+(var-ref x)
+(int 0))
+(block
+(if
+(bin >
+(bin +
+(var-ref pos)
+(int 1))
+(var-ref cap))
+(block
+(expr
+(call zcr_eprint
+(str 31 7a696e6361723a20737472696e6720627566666572206f766572666c6f770a)))
+(expr
+(call zcr_exit
+(int 1)))))
+(expr
+(call put8
+(bin +
+(var-ref dst)
+(var-ref pos))
+(int 48)))
+(return
+(bin +
+(var-ref pos)
+(int 1)))))
+(while
+(bin >
+(var-ref x)
+(int 0))
+(block
+(expr
+(call put8
+(bin +
+(var-ref b)
+(var-ref i))
+(bin +
+(int 48)
+(bin %
+(var-ref x)
+(int 10)))))
+(assign x
+(bin /
+(var-ref x)
+(int 10)))
+(assign i
+(bin -
+(var-ref i)
+(int 1)))))
+(let digits
+(bin -
+(int 23)
+(var-ref i)))
+(if
+(bin >
+(bin +
+(var-ref pos)
+(var-ref digits))
+(var-ref cap))
+(block
+(expr
+(call zcr_eprint
+(str 31 7a696e6361723a20737472696e6720627566666572206f766572666c6f770a)))
+(expr
+(call zcr_exit
+(int 1)))))
+(expr
+(call zcr_memcpy
+(bin +
+(var-ref dst)
+(var-ref pos))
+(bin +
+(bin +
+(var-ref b)
+(var-ref i))
+(int 1))
+(var-ref digits)))
+(return
+(bin +
+(var-ref pos)
+(var-ref digits)))))
+(unsafe fn zcr_str_finish [dst, pos]
+(block
+(expr
+(call put8
+(bin +
+(var-ref dst)
+(var-ref pos))
+(int 0)))
+(return
+(var-ref pos))))
+(unsafe fn zcr_str_eq [a, b]
+(block
+(if
+(bin ||
+(bin ==
+(var-ref a)
+(int 0))
+(bin ==
+(var-ref b)
+(int 0)))
+(block
+(if
+(bin &&
+(bin ==
+(var-ref a)
+(int 0))
+(bin ==
+(var-ref b)
+(int 0)))
+(block
+(return
+(int 1))))
+(return
+(int 0))))
+(var i
+(int 0))
+(while
+(int 1)
+(block
+(let ca
+(call get8
+(bin +
+(var-ref a)
+(var-ref i))))
+(let cb
+(call get8
+(bin +
+(var-ref b)
+(var-ref i))))
+(if
+(bin !=
+(var-ref ca)
+(var-ref cb))
+(block
+(return
+(int 0))))
+(if
+(bin ==
+(var-ref ca)
+(int 0))
+(block
+(return
+(int 1))))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(return
+(int 0))))
+(unsafe fn zcr_str_cmp [a, b]
+(block
+(if
+(bin ==
+(var-ref a)
+(int 0))
+(block
+(if
+(bin ==
+(var-ref b)
+(int 0))
+(block
+(return
+(int 0))))
+(return
+(bin -
+(int 0)
+(int 1)))))
+(if
+(bin ==
+(var-ref b)
+(int 0))
+(block
+(return
+(int 1))))
+(var i
+(int 0))
+(while
+(int 1)
+(block
+(let ca
+(call get8
+(bin +
+(var-ref a)
+(var-ref i))))
+(let cb
+(call get8
+(bin +
+(var-ref b)
+(var-ref i))))
+(if
+(bin !=
+(var-ref ca)
+(var-ref cb))
+(block
+(return
+(bin -
+(var-ref ca)
+(var-ref cb)))))
+(if
+(bin ==
+(var-ref ca)
+(int 0))
+(block
+(return
+(int 0))))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(return
+(int 0))))
+(unsafe fn zcr_str_starts [a, prefix]
+(block
+(if
+(bin ==
+(var-ref prefix)
+(int 0))
+(block
+(return
+(int 1))))
+(if
+(bin ==
+(call get8
+(var-ref prefix))
+(int 0))
+(block
+(return
+(int 1))))
+(if
+(bin ==
+(var-ref a)
+(int 0))
+(block
+(return
+(int 0))))
+(var i
+(int 0))
+(while
+(int 1)
+(block
+(let cp
+(call get8
+(bin +
+(var-ref prefix)
+(var-ref i))))
+(if
+(bin ==
+(var-ref cp)
+(int 0))
+(block
+(return
+(int 1))))
+(if
+(bin !=
+(call get8
+(bin +
+(var-ref a)
+(var-ref i)))
+(var-ref cp))
+(block
+(return
+(int 0))))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(return
+(int 0))))
+(unsafe fn zcr_str_find [hay, needle]
+(block
+(if
+(bin ==
+(var-ref needle)
+(int 0))
+(block
+(return
+(int 0))))
+(if
+(bin ==
+(call get8
+(var-ref needle))
+(int 0))
+(block
+(return
+(int 0))))
+(if
+(bin ==
+(var-ref hay)
+(int 0))
+(block
+(return
+(bin -
+(int 0)
+(int 1)))))
+(var i
+(int 0))
+(while
+(bin !=
+(call get8
+(bin +
+(var-ref hay)
+(var-ref i)))
+(int 0))
+(block
+(var k
+(int 0))
+(while
+(int 1)
+(block
+(let cn
+(call get8
+(bin +
+(var-ref needle)
+(var-ref k))))
+(if
+(bin ==
+(var-ref cn)
+(int 0))
+(block
+(return
+(var-ref i))))
+(if
+(bin !=
+(call get8
+(bin +
+(bin +
+(var-ref hay)
+(var-ref i))
+(var-ref k)))
+(var-ref cn))
+(block
+(break)))
+(assign k
+(bin +
+(var-ref k)
+(int 1)))))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(return
+(bin -
+(int 0)
+(int 1)))))
+(unsafe fn zcr_println [s]
+(block
+(expr
+(call zcr_write_n
+(int 1)
+(var-ref s)
+(call zcr_strlen
+(var-ref s))))
+(expr
+(call zcr_write_n
+(int 1)
+(str 1 0a)
+(int 1)))))
+(fn main []
+(block
+(expr
+(call zcr_println
+(str 13 68656c6c6f2c207a696e636172)))
+(expr
+(call zcr_print
+(str 8 31202b2031203d20)))
+(expr
+(call zcr_putn
+(bin +
+(int 1)
+(int 1))))
+(expr
+(call sys_write
+(int 1)
+(str 1 0a)
+(int 1)))
+(expr
+(call zcr_print
+(str 21 7a63725f7374726c656e2822616263642229203d20)))
+(expr
+(call zcr_putn
+(call zcr_strlen
+(str 4 61626364))))
+(expr
+(call sys_write
+(int 1)
+(str 1 0a)
+(int 1)))
+(return
+(int 0)))))

@@ -1,0 +1,225 @@
+"""Exercise and report live capacity with the freshly bootstrapped native pair."""
+import re
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+HISTORICAL_SOURCE_MAX = 393216
+HISTORICAL_LABEL_MAX = 8192
+
+
+def invoke(argv, cwd=None, check=True):
+    result = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=45)
+    if check and result.returncode:
+        raise ValueError(f"{argv}: exit {result.returncode}, stderr: {result.stderr[:512]!r}")
+    return result
+
+
+def padded(main, size):
+    width = 256
+    rows, extra = divmod(size - len(main), width)
+    return (b" " * (width - 1) + b"\n") * rows + b" " * extra + main
+
+
+def parse_usage(stdout):
+    if not re.fullmatch(rb"[0-9]+(?: [0-9]+){7}\r?\n", stdout):
+        raise ValueError(f"invalid live capacity report: {stdout!r}")
+    return list(map(int, stdout.split()))
+
+
+def label_program(branches):
+    # The unoptimized generator assigns three labels to each if/else.
+    # Keep functions small; the only budget this fixture is meant to hit
+    # is module-wide generated labels, not per-function temporaries.
+    head = []
+    body = ["fn main() { var x = 0;"]
+    for first in range(0, branches, 64):
+        name = f"toggle{first // 64}"
+        count = min(branches - first, 64)
+        head.extend([f"fn {name}(seed) {{ var x = seed;",
+                     "if (x) { x = 0; } else { x = 1; }\n" * count,
+                     "return x; }"])
+        body.append(f"x = {name}(x);")
+    body.append(f"return 42 + x - {branches % 2}; }}")
+    return "\n".join(head + body).encode("ascii")
+
+
+def parse_report(output, kind):
+    lines = output.decode("ascii").splitlines()
+    if not lines or lines.pop(0) != f"zincar-{kind}-capacity-v1":
+        raise ValueError(f"invalid {kind} capacity report header")
+    result = {}
+    for line in lines:
+        row = re.fullmatch(r"([a-z_]+) ([0-9]+) ([0-9]+|-)", line)
+        if not row or row[1] in result:
+            raise ValueError(f"invalid {kind} capacity row: {line!r}")
+        used, cap = int(row[2]), None if row[3] == "-" else int(row[3])
+        if cap is not None and used > cap:
+            raise ValueError(f"{kind} exceeded {row[1]}: {used}/{cap}")
+        result[row[1]] = (used, cap)
+    return result
+
+
+def assembler_usage(assembler, cas, flag, cwd):
+    argv = [assembler, cas.name, flag]
+    info = parse_report(invoke([*argv, "--capacity-report"], cwd=cwd).stdout, "assembler")
+    if info["input_bytes"][0] != cas.stat().st_size:
+        raise ValueError("assembler report did not count all raw input bytes")
+    # Independent fixture check: every distinct definition is stored in one
+    # symbol slot. The compiler-generated CAS has no aliases/redefinitions.
+    labels = {m[1] for line in cas.read_bytes().splitlines()
+              if (m := re.fullmatch(rb"([A-Za-z_.][A-Za-z0-9_.]*):", line.strip()))}
+    if not labels or info["symbol_slots"][0] != len(labels):
+        raise ValueError(f"assembler symbol occupancy does not match definitions: {flag}")
+    image = invoke(argv, cwd=cwd).stdout
+    if info["image_bytes"][0] != len(image):
+        raise ValueError("assembler reports an image size different from the emitted binary")
+    if ("import_slots" in info) != (flag == "--target=windows-x86_64"):
+        raise ValueError("expected PE-only import metrics only for Windows")
+    return info
+
+
+def verify(target, compiler, assembler):
+    flag = f"--target={target}"
+    result = invoke([compiler, "compiler/main.zcr", flag, "--capacity-usage"])
+    stats = parse_usage(result.stdout)
+    cap = stats[1]
+    label_cap = stats[7]
+    if label_cap <= HISTORICAL_LABEL_MAX:
+        raise ValueError("live generated label limit did not advance past the historical 8192")
+    if cap <= HISTORICAL_SOURCE_MAX:
+        raise ValueError("live source limit did not advance past the historical 384 KiB")
+    for name, used, maximum in zip(("source bytes", "lexer tokens", "AST nodes", "generated IR labels"),
+                                   stats[::2], stats[1::2]):
+        if not 0 < used < maximum:
+            raise ValueError(f"compiler {name}: no usable headroom ({used}/{maximum})")
+        percent = used * 100.0 / maximum
+        print(f"Compiler capacity: {name} {used}/{maximum} ({percent:.1f}% used, {maximum-used} free)",
+              flush=True)
+        if maximum - used < maximum // 10:
+            raise ValueError(f"compiler {name}: less than 10% headroom; add a rebuildable source stage")
+
+    ir_argv = [compiler, "compiler/main.zcr", flag, "--ir-arena-usage"]
+    ir = parse_report(invoke(ir_argv).stdout, "ir")
+    used, budget = ir["lowering_arena_bytes"]
+    if not 0 < used < budget or used % 8:
+        raise ValueError(f"invalid aligned compiler IR watermark: {used}/{budget}")
+    print(f"Compiler capacity: IR lowering arena {used}/{budget} bytes", flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="zincar-capacity-", dir=".") as tmp:
+        work = Path(tmp)
+        main = b"fn main() i64 { return 42; }"
+        (work / "report.zcr").write_bytes(main)
+        tiny = parse_report(invoke([compiler, "report.zcr", flag, "--ir-arena-usage"],
+                                   cwd=work).stdout, "ir")
+        if not 0 < tiny["lowering_arena_bytes"][0] < used:
+            raise ValueError("IR report did not distinguish a tiny module from the compiler")
+        for name in ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64"):
+            tflag = f"--target={name}"
+            cas = work / "report.cas"
+            cas.write_bytes(invoke([compiler, "report.zcr", tflag], cwd=work).stdout)
+            assembler_usage(assembler, cas, tflag, work)
+        bad = work / "invalid.cas"
+        bad.write_text("_start:\n  not_an_instruction\n", encoding="ascii")
+        failure = invoke([assembler, bad.name, flag, "--capacity-report"], cwd=work, check=False)
+        if not failure.returncode or failure.stdout:
+            raise ValueError("invalid CAS did not fail without reporting partial metrics")
+
+        cas = work / "self.cas"
+        # Keep the source root relative to the repository cwd, as for ir_argv.
+        # Native Windows include resolution expects the same relative form.
+        self_cas = invoke([compiler, "compiler/main.zcr", flag]).stdout
+        cas.write_bytes(self_cas)
+        info = assembler_usage(assembler, cas, flag, work)
+        for key, (count, limit) in info.items():
+            print(f"Assembler capacity ({target}): {key} {count}/{limit if limit is not None else '-'}",
+                  flush=True)
+
+        exact = padded(main, cap)
+        (work / "at-limit.zcr").write_bytes(exact)
+        (work / "over-limit.zcr").write_bytes(exact + b"\n")
+        # Nonempty numeric-expression lines retain their indentation after
+        # include expansion without exhausting the string literal byte pool.
+        row = b" " * 240 + b"0;\n"
+
+        def fragments(size):
+            body = row * (size // (2 * len(row)) + 1)
+            (work / "first.zcr").write_bytes(b"fn first() {\n" + body + b"}\n")
+            (work / "second.zcr").write_bytes(b"fn second() {\n" + body + b"}\n")
+            (work / "expanded.zcr").write_bytes(
+                b'include "first.zcr";\ninclude "second.zcr";\n' + main)
+
+        def run_fixture(source):
+            # Absolute tool paths; fixture sources remain relative to their cwd.
+            cas = work / "program.cas"
+            cas.write_bytes(invoke([compiler, source, flag], cwd=work).stdout)
+            exe = work / ("program.exe" if target == "windows-x86_64" else "program")
+            exe.write_bytes(invoke([assembler, cas.name, flag], cwd=work).stdout)
+            exe.chmod(0o755)
+            run = invoke([exe.resolve()], cwd=work, check=False)
+            if (run.returncode, run.stdout, run.stderr) != (42, b"", b""):
+                raise ValueError(f"{source}: capacity executable did not return 42: {run!r}")
+
+        # Deliberately leave room for additional downstream assembler symbols.
+        # Exceeding the old compiler label limit is not a promise that the new
+        # label maximum can be assembled together with function/data symbols.
+        branches = 2850
+        labels = 3 * branches
+        source = "many-labels.zcr"
+        (work / source).write_bytes(label_program(branches))
+        usage = parse_usage(invoke([compiler, source, flag, "--capacity-usage"], cwd=work).stdout)
+        if not HISTORICAL_LABEL_MAX < usage[6] == labels < label_cap:
+            raise ValueError(f"expected {labels} generated labels, got {usage[6]} / {label_cap}")
+        ir = invoke([compiler, source, flag, "--emit=ir"], cwd=work).stdout
+        # IR label identifiers are function-local. Compare scoped
+        # definitions and ignore the reserved L0 function entry.
+        ids = []
+        fn = None
+        for line in ir.splitlines():
+            decl = re.match(rb"fn ([a-z0-9_]+)\(", line)
+            label = re.fullmatch(rb"L([1-9][0-9]*):", line)
+            if decl:
+                fn = decl[1]
+            elif label:
+                ids.append((fn, int(label[1])))
+        if len(ids) != labels or len(set(ids)) != labels or any(fn is None for fn, _ in ids):
+            raise ValueError("lowered label definitions were lost, duplicated, or unscoped")
+        run_fixture(source)
+        print(f"Capacity fixture: {labels} distinct IR labels crossed the old limit and assembled; "
+              "native execution returned 42 (assembler symbols are a separate limit)",
+              flush=True)
+        (work / source).write_bytes(label_program(label_cap // 3 + 1))
+        failed = invoke([compiler, source, flag, "--emit=ir"], cwd=work, check=False)
+        diagnostic = f"too many generated labels (limit {label_cap})".encode()
+        if failed.returncode != 1 or failed.stdout or diagnostic not in failed.stderr:
+            raise ValueError(f"label overflow did not report {diagnostic!r}: "
+                             f"exit {failed.returncode}, stderr {failed.stderr[:512]!r}")
+        print(f"Capacity fixture: generated label overflow above {label_cap} rejected during lowering",
+              flush=True)
+
+        run_fixture("at-limit.zcr")
+        print(f"Capacity fixture: native execution at {cap} bytes returned 42", flush=True)
+        fragments(420 * 1024)
+        expanded = invoke([compiler, "expanded.zcr", flag, "--capacity-usage"], cwd=work)
+        expanded_bytes = int(expanded.stdout.split()[0])
+        if not HISTORICAL_SOURCE_MAX < expanded_bytes <= cap:
+            raise ValueError(f"expanded fixture did not cross historical source limit: {expanded_bytes}")
+        run_fixture("expanded.zcr")
+        print(f"Capacity fixture: expanded {expanded_bytes} bytes, native execution returned 42", flush=True)
+        fragments(cap)
+        for source, label in (("over-limit.zcr", "file too large"),
+                              ("expanded.zcr", "expanded source too large")):
+            failed = invoke([compiler, source, flag], cwd=work, check=False)
+            diagnostic = f"{label} (limit {cap // 1024} KiB)".lower().encode()
+            if failed.returncode != 1 or failed.stdout or diagnostic not in failed.stderr.lower():
+                raise ValueError(f"{source}: expected code 1, no artifact and {diagnostic!r}; "
+                                 f"got code {failed.returncode}, {len(failed.stdout)} output bytes, "
+                                 f"stderr: {failed.stderr[:512]!r}")
+            print(f"Capacity fixture: {'expanded' if source == 'expanded.zcr' else 'file'} overflow rejected",
+                  flush=True)
+
+
+if __name__ == "__main__":
+    target, compiler, assembler = sys.argv[1:]
+    verify(target, Path(compiler).resolve(), Path(assembler).resolve())

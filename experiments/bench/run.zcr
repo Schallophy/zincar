@@ -1,0 +1,567 @@
+// The unified way to run the zincar runtime corpus.
+//
+// Compile each case with the bootstrapped zincar1/zincar-as (default, --opt and
+// --opt --no-regalloc) and with clang -O0/-O1/-O2, verify identical stdout and exit code,
+// then time the selected variants interleaved and report the median user+sys CPU time.
+//
+//   PY=python3 tools/bootstrap.py                 # once
+//   bin/zincar run experiments/bench/run.zcr -- --rounds=15
+//   bin/zincar run experiments/bench/run.zcr -- --with-no-regalloc
+//
+// Only macOS/arm64 is supported (the default target). CPU time comes from /usr/bin/time -p,
+// whose resolution is 10 ms; programs below that floor show 0.00 and ratios print n/a.
+
+include "../../lib/tool.zcr";
+
+const CAP = 1048576;
+const MAXR = 64;
+const MAXC = 8;
+
+fn cases_text() str {
+    return "arith bits branch calls fib list matrix strscan";
+}
+
+// variant order: 0 zincar, 1 zincar-opt, 2 zincar-opt-norg, 3 clang-O0, 4 clang-O1, 5 clang-O2
+const VARIANTS = 6;
+
+fn base_stem(dst, path) i64 {
+    let b = zcr_strlen(path);
+    var i = b;
+    while (i > 0) {
+        if (get8(path + i - 1) == 47) { break; }
+        i = i - 1;
+    }
+    var n = b - i;
+    if (n > 4 && get8(path + b - 4) == 46) { n = n - 4; }
+    zcr_memcpy(dst, path + i, n);
+    put8(dst + n, 0);
+    return n;
+}
+
+fn parse_ms(buf, n, label) i64 {
+    let at = tl_find(buf, n, label);
+    if (at < 0) { return 0; }
+    var i = at + zcr_strlen(label);
+    var whole = 0;
+    while (i < n && get8(buf + i) >= 48 && get8(buf + i) <= 57) {
+        whole = whole * 10 + (get8(buf + i) - 48);
+        i = i + 1;
+    }
+    var frac = 0;
+    var digits = 0;
+    if (i < n && get8(buf + i) == 46) {
+        i = i + 1;
+        while (i < n && digits < 6 && get8(buf + i) >= 48 && get8(buf + i) <= 57) {
+            frac = frac * 10 + (get8(buf + i) - 48);
+            digits = digits + 1;
+            i = i + 1;
+        }
+    }
+    while (digits < 6) { frac = frac * 10; digits = digits + 1; }
+    return whole * 1000000 + frac;
+}
+
+// Run `/usr/bin/time -p exe` with its output discarded. dst[0] = wall us, dst[1] = user+sys us.
+fn measure(dst, exe, env) i64 {
+    let av = alloc(5 * 8);
+    put64(av + 0, "/usr/bin/time");
+    put64(av + 8, "-p");
+    put64(av + 16, exe);
+    put64(av + 24, 0);
+
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return 127; }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        let dn = sys_open("/dev/null", 1);
+        if (dn >= 0) { sys_dup2(dn, 1); if (dn != 1) { sys_close(dn); } }
+        let dn2 = sys_open("/dev/null", 0);
+        if (dn2 >= 0) { sys_dup2(dn2, 0); if (dn2 != 0) { sys_close(dn2); } }
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        sys_execve("/usr/bin/time", av, env);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    let buf = alloc(4096);
+    var total = 0;
+    while (total < 4095) {
+        let n = sys_read(rfd, buf + total, 4095 - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    let rc = tl_wait(pid);
+    put64(dst, parse_ms(buf, total, "real "));
+    put64(dst + 8, parse_ms(buf, total, "user ") + parse_ms(buf, total, "sys "));
+    return rc;
+}
+
+fn print_spaces(n) i64 {
+    var i = 0;
+    while (i < n) { tl_out(" "); i = i + 1; }
+    return 0;
+}
+
+// Milliseconds with two decimals (us -> hundredths of a millisecond).
+fn print_ms(us, width) i64 {
+    let hundredths = (us + 5) / 10;
+    let ip = hundredths / 100;
+    let fp = hundredths % 100;
+    let buf = alloc(64);
+    var q = tl_append_dec(buf, 0, ip);
+    put8(buf + q, 46);
+    q = q + 1;
+    put8(buf + q, 48 + fp / 10);
+    q = q + 1;
+    put8(buf + q, 48 + fp % 10);
+    q = q + 1;
+    put8(buf + q, 0);
+    print_spaces(width - q);
+    tl_out(buf);
+    return 0;
+}
+
+fn print_na(width) i64 {
+    print_spaces(width - 3);
+    tl_out("n/a");
+    return 0;
+}
+
+fn print_ratio(num, den, width) i64 {
+    var d = den;
+    if (d == 0) { return print_na(width); }
+    let h = (num * 100 + d / 2) / d;
+    let buf = alloc(64);
+    var q = tl_append_dec(buf, 0, h / 100);
+    put8(buf + q, 46); q = q + 1;
+    put8(buf + q, 48 + (h % 100) / 10); q = q + 1;
+    put8(buf + q, 48 + h % 10); q = q + 1;
+    put8(buf + q, 0);
+    print_spaces(width - q);
+    tl_out(buf);
+    return 0;
+}
+
+fn print_pct(num, den, width) i64 {
+    var d = den;
+    if (d == 0) { return print_na(width); }
+    var diff = num - d;
+    var sign = 43;                              // '+'
+    if (diff < 0) { sign = 45; diff = 0 - diff; }
+    let tenths = (diff * 1000 + d / 2) / d;
+    let buf = alloc(64);
+    put8(buf, sign);
+    var q = tl_append_dec(buf, 1, tenths / 10);
+    put8(buf + q, 46); q = q + 1;
+    put8(buf + q, 48 + tenths % 10); q = q + 1;
+    put8(buf + q, 37); q = q + 1;               // '%'
+    put8(buf + q, 0);
+    print_spaces(width - q);
+    tl_out(buf);
+    return 0;
+}
+
+fn print_field(text, width) i64 {
+    let n = zcr_strlen(text);
+    tl_out(text);
+    print_spaces(width - n);
+    return 0;
+}
+
+fn median_us(samples, n) i64 {
+    let copy = alloc(MAXR * 8);
+    var i = 0;
+    while (i < n) { put64(copy + i * 8, get64(samples + i * 8)); i = i + 1; }
+    i = 1;
+    while (i < n) {
+        let v = get64(copy + i * 8);
+        var j = i - 1;
+        while (j >= 0 && get64(copy + j * 8) > v) {
+            put64(copy + (j + 1) * 8, get64(copy + j * 8));
+            j = j - 1;
+        }
+        put64(copy + (j + 1) * 8, v);
+        i = i + 1;
+    }
+    if (n == 0) { return 0; }
+    if (n % 2 == 1) { return get64(copy + (n / 2) * 8); }
+    return (get64(copy + (n / 2 - 1) * 8) + get64(copy + (n / 2) * 8)) / 2;
+}
+
+fn capture_stderr(argv, env, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return 0; }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        let dn = sys_open("/dev/null", 1);
+        if (dn >= 0) { sys_dup2(dn, 1); if (dn != 1) { sys_close(dn); } }
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        sys_execve(get64(argv), argv, env);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    tl_wait(pid);
+    put8(buf + total, 0);
+    return total;
+}
+
+fn host_line(label, cmd, env) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, cmd);
+    put64(av + 8, "-n");
+    put64(av + 16, 0);
+    let buf = alloc(4096);
+    let n = capture_stderr(av, env, buf, 4000);
+    // sysctl writes to stdout; re-run capturing stdout instead.
+    let r = tl_capture(av, env, buf, 4095);
+    var len = tl_len(r);
+    if (tl_code(r) != 0) { len = 0; }
+    var e = 0;
+    while (e < len && get8(buf + e) != 10) { e = e + 1; }
+    tl_out("  ");
+    print_field(label, 10);
+    tl_out(": ");
+    if (e == 0) { tl_out("-"); } else { tl_outn(buf, e); }
+    tl_out("\n");
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    var target = ptr("macos-aarch64");
+    var rounds = 15;
+    var norg = 0;
+    var i = 1;
+    while (i < zcr_argc(sp)) {
+        let a = zcr_argv(sp, i);
+        if (zcr_strncmp(a, "--target=", 9) == 0) {
+            target = a + 9;
+        } else if (zcr_strncmp(a, "--rounds=", 9) == 0) {
+            rounds = tl_atoi(a + 9);
+        } else if (zcr_strncmp(a, "--timeout=", 10) == 0) {
+            /* accepted for compatibility; runs are short */
+        } else if (zcr_strcmp(a, "--with-no-regalloc") == 0) {
+            norg = 1;
+        } else {
+            tl_err("unknown option; use --target= --rounds= --timeout= --with-no-regalloc\n");
+            return 2;
+        }
+        i = i + 1;
+    }
+    if (rounds < 3 || rounds > MAXR) {
+        tl_err("--rounds must be between 3 and 64\n");
+        return 2;
+    }
+
+    let envb = alloc(16384);
+    let env = alloc(16);
+    tl_env(envb, env, "/usr/bin:/bin:/usr/sbin:/sbin");
+
+    let boot = alloc(256);
+    tl_cat(boot, ".build/bootstrap/", target);
+    let z1 = alloc(512);
+    tl_path(z1, boot, "zincar1");
+    let zas = alloc(512);
+    tl_path(zas, boot, "zincar-as");
+    if (sys_access(z1, 0) != 0 || sys_access(zas, 0) != 0) {
+        tl_err("Missing bootstrap artifact; run: PY=python3 tools/bootstrap.py\n");
+        return 2;
+    }
+
+    let tmp = alloc(256);
+    var q = tl_append(tmp, 0, "/tmp/zcr-bench-");
+    q = tl_append_dec(tmp, q, sys_getpid());
+    put8(tmp + q, 0);
+    tl_mkdir(tmp);
+
+    tl_out("zincar runtime benchmark\n");
+    let un = alloc(256);
+    let hostt = tl_host_target(un, env);
+    tl_out("  host      : ");
+    tl_out(hostt);
+    tl_out("\n");
+    let sys = alloc(4 * 8);
+    let sbuf = alloc(4096);
+    put64(sys + 0, "/usr/sbin/sysctl");
+    put64(sys + 8, "-n");
+    put64(sys + 16, "machdep.cpu.brand_string");
+    put64(sys + 24, 0);
+    var sr = tl_capture(sys, env, sbuf, 4095);
+    var sn = tl_len(sr);
+    if (tl_code(sr) == 0 && sn > 0) {
+        var se = 0;
+        while (se < sn && get8(sbuf + se) != 10) { se = se + 1; }
+        tl_out("  cpu       : ");
+        tl_outn(sbuf, se);
+        tl_out("\n");
+    }
+    put64(sys + 16, "hw.model");
+    sr = tl_capture(sys, env, sbuf, 4095);
+    sn = tl_len(sr);
+    if (tl_code(sr) == 0 && sn > 0) {
+        var se = 0;
+        while (se < sn && get8(sbuf + se) != 10) { se = se + 1; }
+        tl_out("  model     : ");
+        tl_outn(sbuf, se);
+        tl_out("\n");
+    }
+    tl_out("  target    : ");
+    tl_out(target);
+    tl_out("\n");
+    tl_out("  zincar tools: .build/bootstrap/");
+    tl_out(target);
+    tl_out("/zincar1 + zincar-as\n");
+    tl_out("  metric    : user+sys CPU ms (median); wall is affected by external load and is not used for comparison\n");
+    tl_out("  rounds    : ");
+    tl_putn(rounds);
+    tl_out(" (median; interleaved timing)\n\n");
+
+    let cases = alloc(MAXC * 8);
+    let cpool = alloc(MAXC * 64);
+    let ctext = cases_text();
+    let clen = zcr_strlen(ctext);
+    var nc = 0;
+    var start = 0;
+    var ci = 0;
+    while (ci <= clen) {
+        if (ci == clen || get8(ctext + ci) == 32) {
+            if (ci > start) {
+                let s = cpool + nc * 64;
+                zcr_memcpy(s, ctext + start, ci - start);
+                put8(s + (ci - start), 0);
+                put64(cases + nc * 8, s);
+                nc = nc + 1;
+            }
+            start = ci + 1;
+        }
+        ci = ci + 1;
+    }
+
+    // Times per variant: MAXR samples.
+    let samples = alloc(VARIANTS * MAXR * 8);
+    let wsamples = alloc(VARIANTS * MAXR * 8);
+    let med_cpu = alloc(VARIANTS * 8);
+    let med_wall = alloc(VARIANTS * 8);
+    let exes = alloc(VARIANTS * 8);
+    let outbuf = alloc(CAP);
+    let refbuf = alloc(CAP);
+
+    tl_out("case       zincar-def zincar-opt  clang-O0  clang-O2   opt/O0   opt/O2  opt/def");
+    if (norg != 0) { tl_out("  norg/def  opt/norg"); }
+    tl_out("\n");
+    tl_out("---------- --------- --------- --------- --------- -------- -------- --------");
+    if (norg != 0) { tl_out(" --------- ---------"); }
+    tl_out("\n");
+
+    var wall_lo = 999999999;
+    var wall_hi = 0;
+    var rows = 0;
+    var k = 0;
+    while (k < nc) {
+        let name = get64(cases + k * 8);
+        let src = alloc(512);
+        tl_cat(src, "experiments/bench/", name);
+        tl_cat(src, src, ".zcr");
+        let csrc = alloc(512);
+        tl_cat(csrc, "experiments/bench/", name);
+        tl_cat(csrc, csrc, ".c");
+
+        let tags = alloc(VARIANTS * 8);
+        put64(tags + 0, "");
+        put64(tags + 8, ".opt");
+        put64(tags + 16, ".opt-norg");
+        put64(tags + 24, ".O0");
+        put64(tags + 32, ".O1");
+        put64(tags + 40, ".O2");
+
+        // zincar default / opt / opt-norg
+        var v = 0;
+        while (v < 3) {
+            let exe = alloc(512);
+            var eq = tl_append(exe, 0, tmp);
+            eq = tl_append(exe, eq, "/");
+            eq = tl_append(exe, eq, name);
+            if (v > 0) { eq = tl_append(exe, eq, get64(tags + v * 8)); }
+            eq = tl_append(exe, eq, ".zincar");
+            put8(exe + eq, 0);
+            let asm = alloc(512);
+            eq = tl_append(asm, 0, tmp);
+            eq = tl_append(asm, eq, "/");
+            eq = tl_append(asm, eq, name);
+            if (v > 0) { eq = tl_append(asm, eq, get64(tags + v * 8)); }
+            eq = tl_append(asm, eq, ".s");
+            put8(asm + eq, 0);
+
+            let av = alloc(6 * 8);
+            put64(av + 0, z1);
+            put64(av + 8, src);
+            put64(av + 16, "--target=macos-aarch64");
+            var an = 3;
+            if (v >= 1) { put64(av + an * 8, "--opt"); an = an + 1; }
+            if (v == 2) { put64(av + an * 8, "--no-regalloc"); an = an + 1; }
+            put64(av + an * 8, 0);
+            let r = tl_capture(av, env, outbuf, CAP - 1);
+            if (tl_code(r) != 0) {
+                tl_err("zincar compilation failed\n");
+                return 2;
+            }
+            if (tl_write_n(asm, outbuf, tl_len(r), env) != 0) { return 2; }
+            put64(av + 0, zas);
+            put64(av + 8, asm);
+            put64(av + 16, "--target=macos-aarch64");
+            put64(av + 24, 0);
+            let r2 = tl_capture(av, env, outbuf, CAP - 1);
+            if (tl_code(r2) != 0) {
+                tl_err("zincar assembly failed\n");
+                return 2;
+            }
+            if (tl_write_n(exe, outbuf, tl_len(r2), env) != 0) { return 2; }
+            if (tl_chmod_x(exe) != 0) { return 2; }
+            put64(exes + v * 8, exe);
+            v = v + 1;
+        }
+
+        // clang -O0/-O1/-O2
+        v = 0;
+        while (v < 3) {
+            let exe = alloc(512);
+            tl_path(exe, tmp, name);
+            tl_cat(exe, exe, get64(tags + (3 + v) * 8));
+            let cav = alloc(10 * 8);
+            put64(cav + 0, "/usr/bin/clang");
+            let ob = alloc(16);
+            put8(ob, 45); put8(ob + 1, 79); put8(ob + 2, 48 + v); put8(ob + 3, 0);
+            put64(cav + 8, ob);
+            put64(cav + 16, "-fwrapv");
+            put64(cav + 24, "-std=c11");
+            put64(cav + 32, "-o");
+            put64(cav + 40, exe);
+            put64(cav + 48, csrc);
+            put64(cav + 56, 0);
+            if (tl_run_quiet(cav, env) != 0) {
+                tl_err("clang failed\n");
+                return 2;
+            }
+            put64(exes + (3 + v) * 8, exe);
+            v = v + 1;
+        }
+
+        // Behavior must be identical (stdout bytes + exit code), reference = default.
+        let rr = tl_capture(get64(exes), env, refbuf, CAP - 1);
+        let refcode = tl_code(rr);
+        let reflen = tl_len(rr);
+        v = 0;
+        while (v < VARIANTS) {
+            let r = tl_capture(get64(exes + v * 8), env, outbuf, CAP - 1);
+            if (tl_code(r) != refcode || tl_len(r) != reflen ||
+                tl_eq(outbuf, tl_len(r), refbuf, reflen) == 0) {
+                tl_out("FAIL ");
+                tl_out(name);
+                tl_out(": variant ");
+                tl_putn(v);
+                tl_out(" differs from zincar\n");
+                return 1;
+            }
+            v = v + 1;
+        }
+
+        // Timed variants: 0,1,3,5 (+2 when requested).
+        let timed = alloc(VARIANTS * 8);
+        var nt = 0;
+        put64(timed + 0, 0); put64(timed + 8, 1); put64(timed + 16, 3); put64(timed + 24, 5);
+        nt = 4;
+        if (norg != 0) { put64(timed + 32, 2); nt = 5; }
+
+        // Reset sample arrays and warm up.
+        v = 0;
+        while (v < VARIANTS * MAXR) { put64(samples + v * 8, 0); put64(wsamples + v * 8, 0); v = v + 1; }
+        var ti = 0;
+        while (ti < nt) {
+            let m = alloc(16);
+            measure(m, get64(exes + get64(timed + ti * 8) * 8), env);
+            ti = ti + 1;
+        }
+        var rnd = 0;
+        while (rnd < rounds) {
+            ti = 0;
+            while (ti < nt) {
+                let vi = (ti + rnd % nt) % nt;
+                let variant = get64(timed + vi * 8);
+                let m = alloc(16);
+                measure(m, get64(exes + variant * 8), env);
+                put64(samples + (variant * MAXR + rnd) * 8, get64(m + 8));
+                put64(wsamples + (variant * MAXR + rnd) * 8, get64(m));
+                ti = ti + 1;
+            }
+            rnd = rnd + 1;
+        }
+        v = 0;
+        while (v < VARIANTS) { put64(med_cpu + v * 8, 0); put64(med_wall + v * 8, 0); v = v + 1; }
+        ti = 0;
+        while (ti < nt) {
+            let variant = get64(timed + ti * 8);
+            put64(med_cpu + variant * 8, median_us(samples + variant * MAXR * 8, rounds));
+            let wm = median_us(wsamples + variant * MAXR * 8, rounds);
+            put64(med_wall + variant * 8, wm);
+            if (wm < wall_lo) { wall_lo = wm; }
+            if (wm > wall_hi) { wall_hi = wm; }
+            ti = ti + 1;
+        }
+
+        let c = get64(med_cpu + 0);
+        let o = get64(med_cpu + 8);
+        let o0 = get64(med_cpu + 24);
+        let o2 = get64(med_cpu + 40);
+        print_field(name, 10);
+        tl_out(" ");
+        print_ms(c, 9); tl_out(" ");
+        print_ms(o, 9); tl_out(" ");
+        print_ms(o0, 9); tl_out(" ");
+        print_ms(o2, 9); tl_out(" ");
+        print_ratio(o, o0, 8); tl_out(" ");
+        print_ratio(o, o2, 8); tl_out(" ");
+        print_pct(o, c, 8);
+        if (norg != 0) {
+            let n = get64(med_cpu + 16);
+            tl_out(" ");
+            print_pct(n, c, 9);
+            tl_out(" ");
+            print_pct(o, n, 9);
+        }
+        tl_out("\n");
+        rows = rows + 1;
+        k = k + 1;
+    }
+
+    tl_out("\nmedian wall (same runs): ");
+    print_ms(wall_lo, 0);
+    tl_out("-");
+    print_ms(wall_hi, 0);
+    tl_out(" ms(including process startup and time scheduled out, for reference only)\n");
+    tl_out("verified: ");
+    tl_putn(rows);
+    tl_out(" cases, zincar / zincar-opt / zincar-opt-norg == clang -O0/-O1/-O2 (stdout bytes + exit code)\n");
+    return 0;
+}

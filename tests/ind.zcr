@@ -1,0 +1,313 @@
+// ind.zcr — S15: Phase 4c, address induction (affine address strength reduction).
+//
+// Replaces tests/ind.sh. Pins down three things:
+//   1. --opt hoists the `i*8 + base` chain of `a[i]` into the preheader, the loop tail becomes `p += 8`;
+//   2. `p += 8` must be placed **before** the induction variable `i += 1` -- otherwise the next scan sees
+//      the address update as an induction variable and the other addresses in the loop can never be handled;
+//   3. --no-ind keeps the original chain; both paths behave the same.
+
+include "lib/suite.zcr";
+
+const IR_CAP = 1048576;
+
+// Compile src with up to two flags and --emit=ir; the packed capture lands in out.
+fn ind_ir(z1, src, tflag, env, f1, f2, nf, out, cap) i64 {
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    var k = 24;
+    if (nf > 0) { put64(av + k, f1); k = k + 8; }
+    if (nf > 1) { put64(av + k, f2); k = k + 8; }
+    put64(av + k, "--emit=ir");
+    put64(av + k + 8, 0);
+    return tst_capture(av, env, out, cap);
+}
+
+// Build src with up to two flags, then run it quietly; 125 when a tool fails.
+fn ind_run(z1, zas, src, tflag, env, f1, f2, nf, cas, bin, casbuf, binbuf, cap) i64 {
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    var k = 24;
+    if (nf > 0) { put64(av + k, f1); k = k + 8; }
+    if (nf > 1) { put64(av + k, f2); k = k + 8; }
+    put64(av + k, 0);
+    var r = tst_capture(av, env, casbuf, cap);
+    if (tst_code(r) != 0 || tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 125; }
+
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    r = tst_capture(aav, env, binbuf, cap);
+    if (tst_code(r) != 0 || tst_write_n(bin, binbuf, tst_len(r), env) != 0) { return 125; }
+    if (tst_chmod_x(bin) != 0) { return 125; }
+
+    let rav = alloc(2 * 8);
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    return tst_run_quiet(rav, env);
+}
+
+// 1-based number of the first line in p[s..e) that contains needle, or -1.
+fn ind_line_of(p, s, e, needle) i64 {
+    var ln = 0;
+    var i = s;
+    while (i < e) {
+        ln = ln + 1;
+        let ls = i;
+        while (i < e && get8(p + i) != 10) { i = i + 1; }
+        var le = i;
+        if (le > ls && get8(p + le - 1) == 13) { le = le - 1; }
+        if (tst_find_from(p, ls, le, needle) >= 0) { return ln; }
+        if (i < e) { i = i + 1; }
+    }
+    return 0 - 1;
+}
+
+// 1-based number of the first line in p[s..e) that starts with needle, or -1.
+fn ind_line_prefix(p, s, e, needle) i64 {
+    let m = zcr_strlen(needle);
+    var ln = 0;
+    var i = s;
+    while (i < e) {
+        ln = ln + 1;
+        let ls = i;
+        while (i < e && get8(p + i) != 10) { i = i + 1; }
+        var le = i;
+        if (le > ls && get8(p + le - 1) == 13) { le = le - 1; }
+        if (le - ls >= m && tst_find_from(p, ls, ls + m, needle) == ls) { return ln; }
+        if (i < e) { i = i + 1; }
+    }
+    return 0 - 1;
+}
+
+// 1-based number of the last line in p[s..e) that contains needle, or -1.
+fn ind_last_line_of(p, s, e, needle) i64 {
+    var ln = 0;
+    var found = 0 - 1;
+    var i = s;
+    while (i < e) {
+        ln = ln + 1;
+        let ls = i;
+        while (i < e && get8(p + i) != 10) { i = i + 1; }
+        var le = i;
+        if (le > ls && get8(p + le - 1) == 13) { le = le - 1; }
+        if (tst_find_from(p, ls, le, needle) >= 0) { found = ln; }
+        if (i < e) { i = i + 1; }
+    }
+    return found;
+}
+
+// Does the line p[s..e) end with " = t<digits> + <k>"?
+fn ind_is_upd(p, s, e, k) i64 {
+    if (e - s < 6) { return 0; }
+    let tail = e - 4;
+    if (get8(p + tail) != 32 || get8(p + tail + 1) != 43 || get8(p + tail + 2) != 32) { return 0; }
+    if (get8(p + tail + 3) != 48 + k) { return 0; }
+    var j = tail - 1;
+    var digits = 0;
+    while (j >= s && get8(p + j) >= 48 && get8(p + j) <= 57) {
+        j = j - 1;
+        digits = digits + 1;
+    }
+    if (digits == 0 || j - 3 < s) { return 0; }
+    return get8(p + j - 3) == 32 && get8(p + j - 2) == 61 && get8(p + j - 1) == 32 && get8(p + j) == 116;
+}
+
+// 1-based number of the first / last line in p[s..e) that ends with " = t<digits> + <k>", or -1.
+fn ind_upd_line(p, s, e, k, last) i64 {
+    var ln = 0;
+    var found = 0 - 1;
+    var i = s;
+    while (i < e) {
+        ln = ln + 1;
+        let ls = i;
+        while (i < e && get8(p + i) != 10) { i = i + 1; }
+        var le = i;
+        if (le > ls && get8(p + le - 1) == 13) { le = le - 1; }
+        if (ind_is_upd(p, ls, le, k) != 0) {
+            if (last == 0) { return ln; }
+            found = ln;
+        }
+        if (i < e) { i = i + 1; }
+    }
+    return found;
+}
+
+// "  ✗ desc (a, b)" -- line numbers are what you need on failure.
+fn ind_bad_pair(st, desc, a, b) {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(desc);
+    tst_out(" (");
+    tst_putn(a);
+    tst_out(", ");
+    tst_putn(b);
+    tst_out(")\n");
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: ind.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    tst_out("[1/3] Toolchain\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        tst_ok(st, "Tools ready");
+    } else {
+        tst_bad(st, "Tool build failed");
+        return tst_summary(st, "S15");
+    }
+
+    let loop = alloc(1024);
+    tst_path(loop, scratch, "loop.zcr");
+    let multi = alloc(1024);
+    tst_path(multi, scratch, "multi.zcr");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "x.cas");
+    let bin = alloc(1024);
+    tst_path(bin, scratch, "x.bin");
+
+    let loop_src = "fn fill(a: *i64, n) i64 {\n    var i = 0;\n    while (i < n) {\n        a[i] = i * 3;\n        i = i + 1;\n    }\n    return i;\n}\nfn sum(a: *i64, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 {\n    let buf = alloc(32);\n    fill(buf, 4);\n    return sum(buf, 4);\n}\n";
+    if (tst_write_str(loop, loop_src, env) != 0) {
+        tst_bad(st, "cannot write loop.zcr");
+        return tst_summary(st, "S15");
+    }
+
+    let ir = alloc(IR_CAP);
+    var r = ind_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "loop: --opt --emit=ir failed");
+        return tst_summary(st, "S15");
+    }
+    let n_opt = tst_len(r);
+    let fs = tst_find(ir, n_opt, "fn sum(");
+    let fe = tst_find_from(ir, fs + 1, n_opt, "fn main(");
+    let ffill = tst_find(ir, n_opt, "fn fill(");
+    if (fs < 0 || fe <= fs || ffill < 0) {
+        tst_bad(st, "opt: fn sum / fn fill not found in the IR");
+        return tst_summary(st, "S15");
+    }
+
+    tst_out("[2/3] --opt hoists the address chain out of the loop, leaving only p += 8 at the end of the loop\n");
+
+    var l1 = ind_line_prefix(ir, fs, fe, "L1:");
+    var shl = ind_line_of(ir, fs, fe, "<< 3");
+    if (l1 > 0 && shl > 0 && shl < l1) {
+        tst_ok(st, "opt: << 3 before the loop header L1 (preheader)");
+    } else {
+        ind_bad_pair(st, "opt: << 3 is not in preheader (shl, L1)", shl, l1);
+    }
+
+    var upd = ind_upd_line(ir, fs, fe, 8, 0);
+    var ind = ind_upd_line(ir, fs, fe, 1, 1);
+    if (upd > 0 && ind > 0 && upd < ind) {
+        tst_ok(st, "opt: address update (+8) is ordered before the induction variable update (+1)");
+    } else {
+        ind_bad_pair(st, "opt: incorrect address update position (upd, ind)", upd, ind);
+    }
+
+    let ir_nol = alloc(IR_CAP);
+    r = ind_ir(z1, loop, tflag, env, "--opt", "--no-ind", 2, ir_nol, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "loop: --opt --no-ind --emit=ir failed");
+        return tst_summary(st, "S15");
+    }
+    let n_nol = tst_len(r);
+    let ns = tst_find(ir_nol, n_nol, "fn sum(");
+    let ne = tst_find_from(ir_nol, ns + 1, n_nol, "fn main(");
+    if (ns < 0 || ne <= ns) {
+        tst_bad(st, "no-ind: fn sum not found in the IR");
+        return tst_summary(st, "S15");
+    }
+    if (ind_line_of(ir_nol, ns, ne, "<< 3") > 0 && ind_upd_line(ir_nol, ns, ne, 8, 0) < 0) {
+        tst_ok(st, "no-ind: retains the original address chain, with no +8 update");
+    } else {
+        tst_bad(st, "no-ind: the address chain was modified");
+    }
+
+    // The address of a store goes through the same path (a[i] = i*3 in fill)
+    upd = ind_upd_line(ir, ffill, fs, 8, 0);
+    ind = ind_upd_line(ir, ffill, fs, 1, 1);
+    if (upd > 0 && ind > 0 && upd < ind) {
+        tst_ok(st, "opt: store addresses are also summarized as +8, and placed before count updates");
+    } else {
+        ind_bad_pair(st, "opt: store address was not inferred (upd, ind)", upd, ind);
+    }
+
+    // Multiple latches (continue jumps back to the loop header): address induction must give up,
+    // otherwise only one latch updates p and the addresses on the other paths stall. The old code only scanned the chosen back edge.
+    let multi_src = "fn oddsum(a: *i64, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        if (i % 2 == 0) { i = i + 1; continue; }\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 {\n    let b = alloc(32);\n    put64(b + 0, 1);\n    put64(b + 8, 2);\n    put64(b + 16, 3);\n    put64(b + 24, 4);\n    return oddsum(b, 4);\n}\n";
+    if (tst_write_str(multi, multi_src, env) != 0) {
+        tst_bad(st, "cannot write multi.zcr");
+        return tst_summary(st, "S15");
+    }
+    let ir_multi = alloc(IR_CAP);
+    r = ind_ir(z1, multi, tflag, env, "--opt", "", 1, ir_multi, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "multi: --opt --emit=ir failed");
+        return tst_summary(st, "S15");
+    }
+    let n_multi = tst_len(r);
+    let os = tst_find(ir_multi, n_multi, "fn oddsum(");
+    let oe = tst_find_from(ir_multi, os + 1, n_multi, "fn main(");
+    if (os < 0 || oe <= os) {
+        tst_bad(st, "multi: fn oddsum not found in the IR");
+        return tst_summary(st, "S15");
+    }
+    if (ind_upd_line(ir_multi, os, oe, 8, 0) < 0) {
+        tst_ok(st, "multiple latches: address induction abandoned, original chain retained");
+    } else {
+        tst_bad(st, "Multiple latches: address induction did not give up (would miss updates)");
+    }
+
+    let casbuf = alloc(IR_CAP);
+    let binbuf = alloc(IR_CAP);
+
+    var ri = ind_run(z1, zas, multi, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    var rn = ind_run(z1, zas, multi, tflag, env, "--opt", "--no-ind", 2, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    if (ri == 6 && rn == 6) {
+        tst_ok(st, "multiple latches: oddsum = a[1]+a[3] = 6 (ind / no-ind are identical)");
+    } else {
+        ind_bad_pair(st, "Multiple latches: ind / no-ind differ or the value is wrong (ind, no-ind)", ri, rn);
+    }
+
+    tst_out("[3/3] behavior unchanged\n");
+    ri = ind_run(z1, zas, loop, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    rn = ind_run(z1, zas, loop, tflag, env, "--opt", "--no-ind", 2, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    if (ri == 18 && rn == 18) {
+        tst_ok(st, "fill + sum = 0+3+6+9 = 18 (ind / no-ind are the same)");
+    } else {
+        ind_bad_pair(st, "Behavior differs (ind, no-ind)", ri, rn);
+    }
+
+    tst_rm(loop);
+    tst_rm(multi);
+    tst_rm(cas);
+    tst_rm(bin);
+    return tst_summary(st, "S15");
+}

@@ -1,0 +1,41 @@
+// proc.zcr — process helpers built on the raw syscall builtins.
+//
+// The raw fork ABI is not portable: on Linux the child sees 0, while on macOS
+// the raw fork syscall returns the child pid to both processes. zcr_fork()
+// normalizes this by comparing the raw getpid() before and after the call.
+// Callers must be in an unsafe context anyway; process creation is inherently
+// unsafe.
+
+include "../rt/zcr.zcr";
+
+unsafe fn zcr_fork() i64 {
+    let parent = sys_getpid();
+    let r = sys_fork();
+    if (r < 0) {
+        return r;
+    }
+    if (sys_getpid() != parent) {
+        return 0;                    // child
+    }
+    return r;                        // parent: child pid
+}
+
+// The environment block that follows the arguments on the entry stack:
+//   [sp] = argc, [sp + 8 ..] = argv[0..argc-1], NULL, envp[0..], NULL
+// A tool that starts a child inherits it with sys_execve; filtering it would only make the
+// child miss what the host put there. It lives here, not in rt, because only process spanners
+// need it.
+fn zcr_envp(sp) {
+    return sp + 8 + (get64(sp) + 1) * 8;
+}
+
+// Normal-exit status decoding. A signaled child must not look like exit 0:
+// macOS occasionally kills a freshly written executable during its first exec
+// scan, and that is a transient, not a passing test.
+fn zcr_wait_code(raw) i64 {
+    let sig = raw & 127;
+    if (sig != 0) {
+        return 128 + sig;
+    }
+    return (raw >> 8) & 255;
+}

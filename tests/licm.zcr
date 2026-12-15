@@ -1,0 +1,211 @@
+// licm.zcr — S14: Phase 4b, loop invariant code motion (LICM).
+//
+// Replaces tests/licm.sh. Pins down: --opt hoists the pure Binop of the loop into
+// the preheader; --no-licm keeps it; the behaviour does not change.
+
+include "lib/suite.zcr";
+
+const IR_CAP = 1048576;
+
+fn in_function(ir, n, needle) i64 {
+    let fs = tst_find(ir, n, "fn f(");
+    if (fs < 0) { return 0 - 1; }
+    let fe = tst_find_from(ir, fs + 1, n, "fn main(");
+    if (fe <= fs) { return 0 - 1; }
+    return tst_find_from(ir, fs, fe, needle);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: licm.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    tst_out("[1/3] Toolchain\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        tst_ok(st, "Tools ready");
+    } else {
+        tst_bad(st, "Tool build failed");
+        return tst_summary(st, "S14");
+    }
+
+    let src = alloc(1024);
+    tst_path(src, scratch, "loop.zcr");
+    let optir = alloc(1024);
+    tst_path(optir, scratch, "opt.ir");
+    let nolir = alloc(1024);
+    tst_path(nolir, scratch, "nol.ir");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "x.cas");
+    let bin = alloc(1024);
+    tst_path(bin, scratch, "x.bin");
+
+    let source = "fn f(base, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + base * base;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 { return f(3, 10); }\n";
+    if (tst_write_str(src, source, env) != 0) {
+        tst_bad(st, "cannot write the fixture");
+        return tst_summary(st, "S14");
+    }
+
+    tst_out("[2/3] --opt hoists base*base out of the loop\n");
+
+    let av = alloc(8 * 8);
+    let ir_opt = alloc(IR_CAP);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--emit=ir");
+    put64(av + 32, tflag);
+    put64(av + 40, 0);
+    var r = tst_capture(av, env, ir_opt, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "--opt --emit=ir failed");
+        return tst_summary(st, "S14");
+    }
+    let n_opt = tst_len(r);
+
+    let ir_nol = alloc(IR_CAP);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--no-licm");
+    put64(av + 32, "--emit=ir");
+    put64(av + 40, tflag);
+    put64(av + 48, 0);
+    r = tst_capture(av, env, ir_nol, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "--opt --no-licm --emit=ir failed");
+        return tst_summary(st, "S14");
+    }
+    let n_nol = tst_len(r);
+
+    var mul = in_function(ir_opt, n_opt, "p0 * p0");
+    var l2 = in_function(ir_opt, n_opt, "\nL2:");
+    if (mul >= 0 && l2 >= 0 && mul < l2) {
+        tst_ok(st, "opt: base*base before L2 (loop body)");
+    } else {
+        tst_bad(st, "opt: base*base was not hoisted out of the loop");
+    }
+
+    mul = in_function(ir_nol, n_nol, "p0 * p0");
+    l2 = in_function(ir_nol, n_nol, "\nL2:");
+    if (mul >= 0 && l2 >= 0 && mul > l2) {
+        tst_ok(st, "no-licm: base*base stays in the loop body");
+    } else {
+        tst_bad(st, "no-licm: base*base is in the wrong position");
+    }
+
+    tst_out("[3/3] behavior unchanged\n");
+
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, "--opt");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    let casbuf = alloc(IR_CAP);
+    r = tst_capture(av, env, casbuf, IR_CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(cas, casbuf, tst_len(r), env) != 0) {
+        tst_bad(st, "compile failed");
+        return tst_summary(st, "S14");
+    }
+
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let binbuf = alloc(IR_CAP);
+    r = tst_capture(aav, env, binbuf, IR_CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(bin, binbuf, tst_len(r), env) != 0) {
+        tst_bad(st, "assemble failed");
+        return tst_summary(st, "S14");
+    }
+    if (tst_chmod_x(bin) != 0) {
+        tst_bad(st, "chmod failed");
+        return tst_summary(st, "S14");
+    }
+
+    let rav = alloc(2 * 8);
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    let rc = tst_run_quiet(rav, env);
+    if (rc == 90) {
+        tst_ok(st, "f(3,10) = 90");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m f(3,10) exit ");
+        tst_putn(rc);
+        tst_out(", expected 90\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    // A loop with an early continue: the early back edge must not make LICM treat
+    // the loop-carried flag as invariant. This is the shape that broke strip_comment
+    // in an --opt assembler (an escaped quote was mistaken for the end of a string).
+    let stripsrc = "fn strip(p, n) i64 {\n    var i = 0;\n    var instr = 0;\n    while (i < n) {\n        let c = get8(p + i);\n        if (instr != 0 && c == 92) { i = i + 2; continue; }\n        if (c == 34) { instr = 1 - instr; }\n        else if (c == 59 && instr == 0) { return i; }\n        i = i + 1;\n    }\n    return 0 - 1;\n}\nfn main() i64 {\n    let b = alloc(8);\n    put8(b + 0, 34);\n    put8(b + 1, 97);\n    put8(b + 2, 92);\n    put8(b + 3, 34);\n    put8(b + 4, 59);\n    put8(b + 5, 98);\n    put8(b + 6, 34);\n    put8(b + 7, 0);\n    return strip(b, 7) + 1;\n}\n";
+    if (tst_write_str(src, stripsrc, env) != 0) {
+        tst_bad(st, "cannot write the continue fixture");
+    } else {
+        var ok = 1;
+        var no = 0;
+        while (no < 2) {
+            put64(av + 0, z1);
+            put64(av + 8, src);
+            put64(av + 16, "--opt");
+            if (no == 0) {
+                put64(av + 24, tflag);
+                put64(av + 32, 0);
+            } else {
+                put64(av + 24, "--no-licm");
+                put64(av + 32, tflag);
+                put64(av + 40, 0);
+            }
+            r = tst_capture(av, env, casbuf, IR_CAP - 1);
+            if (tst_code(r) != 0 || tst_write_n(cas, casbuf, tst_len(r), env) != 0) {
+                ok = 0;
+            }
+            put64(aav + 0, zas);
+            put64(aav + 8, cas);
+            put64(aav + 16, tflag);
+            put64(aav + 24, 0);
+            r = tst_capture(aav, env, binbuf, IR_CAP - 1);
+            if (ok == 0 || tst_code(r) != 0 || tst_write_n(bin, binbuf, tst_len(r), env) != 0) {
+                ok = 0;
+            }
+            if (ok != 0 && tst_chmod_x(bin) == 0) {
+                put64(rav + 0, bin);
+                put64(rav + 8, 0);
+                if (tst_run_quiet(rav, env) != 0) { ok = 0; }
+            } else {
+                ok = 0;
+            }
+            no = no + 1;
+        }
+        if (ok != 0) {
+            tst_ok(st, "early continue does not hoist a loop-carried flag (--opt / --no-licm)");
+        } else {
+            tst_bad(st, "early continue fixture changed behaviour");
+        }
+    }
+
+    tst_rm(src);
+    tst_rm(cas);
+    tst_rm(bin);
+    return tst_summary(st, "S14");
+}

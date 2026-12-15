@@ -1,0 +1,240 @@
+// semantics.zcr — S3e: the semantic contract.
+//
+// Replaces tests/semantics.sh. The expected values are hand-written, not produced by
+// any implementation. The machine-code path goes through zincar1 / zincar-as; the
+// frozen interpreter is the second referee. Both must equal the constants.
+
+include "lib/suite.zcr";
+
+const IR_CAP = 1048576;
+const OUT_CAP = 4096;
+
+// Build "<stem><suffix>" in nm (NUL-terminated).
+fn sem_case_name(nm, stem, suffix) i64 {
+    var p = tst_append(nm, 0, stem);
+    p = tst_append(nm, p, suffix);
+    put8(nm + p, 0);
+    return p;
+}
+
+fn sem_fail(st, label, what) i64 {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(label);
+    tst_out(what);
+    tst_out("\n");
+    return 0;
+}
+
+fn sem_ok_case(st, label, want) i64 {
+    put64(st, get64(st) + 1);
+    tst_out("  \x1b[32m✓\x1b[0m ");
+    tst_out(label);
+    tst_out(" → ");
+    tst_out(want);
+    tst_out("\n");
+    return 0;
+}
+
+fn sem_bad_case(st, label, want, outb, n1, rc1, out2b, n2, rc2) i64 {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(label);
+    tst_out(": machine code [");
+    tst_outn(outb, n1);
+    tst_out("]/rc=");
+    tst_putn(rc1);
+    tst_out("  interpreter [");
+    tst_outn(out2b, n2);
+    tst_out("]/rc=");
+    tst_putn(rc2);
+    tst_out(", should be [");
+    tst_out(want);
+    tst_out("]\n");
+    return 0;
+}
+
+// Compile, assemble, run; then compile --emit=ir and interpret. Both outputs must
+// equal want, with exit code 0.
+fn sem_run_case(st, tc, dir, label, src, want, paths, name, srcbuf, irbuf, outb, out2b, env) i64 {
+    let zcrp = paths;
+    let casp = paths + 1024;
+    let binp = paths + 2048;
+    let irp = paths + 3072;
+
+    sem_case_name(name, label, ".zcr");
+    tst_path(zcrp, dir, name);
+    sem_case_name(name, label, ".cas");
+    tst_path(casp, dir, name);
+    sem_case_name(name, label, ".bin");
+    tst_path(binp, dir, name);
+    sem_case_name(name, label, ".ir");
+    tst_path(irp, dir, name);
+
+    // The shell wrote the fixture as an include of the runtime plus the case source.
+    // The loader treats a literal $RT as the runtime bundled with the project.
+    var p = tst_append(srcbuf, 0, "include \"$RT\";\n");
+    p = tst_append(srcbuf, p, src);
+    put8(srcbuf + p, 0);
+    if (tst_write_str(zcrp, srcbuf, env) != 0) {
+        sem_fail(st, label, " (cannot write the fixture)");
+        return 0;
+    }
+
+    let av = alloc(9 * 8);
+
+    put64(av + 0, get64(tc + 0));       // zincar1
+    put64(av + 8, zcrp);
+    put64(av + 16, get64(tc + 24));     // --target=...
+    put64(av + 24, 0);
+    var r = tst_capture(av, env, irbuf, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        sem_fail(st, label, " (generation failed)");
+        return 0;
+    }
+    if (tst_write_n(casp, irbuf, tst_len(r), env) != 0) {
+        sem_fail(st, label, " (cannot write the assembly)");
+        return 0;
+    }
+
+    put64(av + 0, get64(tc + 8));       // zincar-as
+    put64(av + 8, casp);
+    put64(av + 16, get64(tc + 24));
+    put64(av + 24, 0);
+    r = tst_capture(av, env, irbuf, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        sem_fail(st, label, " (assembly failed)");
+        return 0;
+    }
+    if (tst_write_n(binp, irbuf, tst_len(r), env) != 0) {
+        sem_fail(st, label, " (cannot write the binary)");
+        return 0;
+    }
+    if (tst_chmod_x(binp) != 0) {
+        sem_fail(st, label, " (chmod failed)");
+        return 0;
+    }
+
+    // Machine code. stdout and stderr are captured together so a crash still shows why.
+    put64(av + 0, binp);
+    put64(av + 8, 0);
+    r = tst_capture_all(av, env, outb, OUT_CAP - 1);
+    let rc1 = tst_code(r);
+    let n1 = tst_trim_nl(outb, tst_len(r));
+    let want_n = zcr_strlen(want);
+    var ok1 = 0;
+    if (rc1 == 0 && tst_eq(outb, n1, want, want_n)) { ok1 = 1; }
+
+    // Emit IR and write it out; the interpreter then runs the same program.
+    put64(av + 0, get64(tc + 0));       // zincar1
+    put64(av + 8, zcrp);
+    put64(av + 16, "--emit=ir");
+    put64(av + 24, get64(tc + 24));
+    put64(av + 32, 0);
+    r = tst_capture(av, env, irbuf, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        sem_fail(st, label, " (IR emission failed)");
+        return 0;
+    }
+    if (tst_write_n(irp, irbuf, tst_len(r), env) != 0) {
+        sem_fail(st, label, " (cannot write the IR)");
+        return 0;
+    }
+
+    // Interpreter.
+    put64(av + 0, get64(tc + 16));      // python3
+    put64(av + 8, "ir/interp.py");
+    put64(av + 16, irp);
+    put64(av + 24, 0);
+    r = tst_capture_all(av, env, out2b, OUT_CAP - 1);
+    let rc2 = tst_code(r);
+    let n2 = tst_trim_nl(out2b, tst_len(r));
+    var ok2 = 0;
+    if (rc2 == 0 && tst_eq(out2b, n2, want, want_n)) { ok2 = 1; }
+
+    if (ok1 == 1 && ok2 == 1) {
+        sem_ok_case(st, label, want);
+    } else {
+        sem_bad_case(st, label, want, outb, n1, rc1, out2b, n2, rc2);
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: semantics.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let tc = alloc(32);
+    put64(tc + 0, z1);
+    put64(tc + 8, zas);
+    put64(tc + 16, py);
+    put64(tc + 24, tflag);
+
+    let paths = alloc(4096);
+    let name = alloc(256);
+    let srcbuf = alloc(16384);
+    let irbuf = alloc(IR_CAP);
+    let outb = alloc(OUT_CAP);
+    let out2b = alloc(OUT_CAP);
+
+    tst_out("[1/4] Build: seed1 / seed-as -> zincar1 / zincar-as\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        tst_ok(st, "Semantic test tool ready (Python only compiles the seed)");
+    } else {
+        tst_bad(st, "Tool build failed");
+        return tst_summary(st, "S3E");
+    }
+
+    let bounds = "fn main() {\n    zcr_putn(0 - 9223372036854775807 - 1);\n    zcr_print(\" \");\n    zcr_putn(9223372036854775807);\n    zcr_print(\" \");\n    zcr_putn(9223372036854775807 + 1);\n    zcr_print(\" \");\n    zcr_putn(0 - 9223372036854775807 - 2);\n    zcr_print(\" \");\n    zcr_putn(0);\n    return 0;\n}";
+    let bounds_want = "-9223372036854775808 9223372036854775807 -9223372036854775808 9223372036854775807 0";
+
+    let modulo = "fn main() {\n    zcr_putn((0 - 7) / 2);\n    zcr_print(\" \");\n    zcr_putn((0 - 7) % 2);\n    zcr_print(\" \");\n    zcr_putn(7 / (0 - 2));\n    zcr_print(\" \");\n    zcr_putn(7 % (0 - 2));\n    return 0;\n}";
+    let modulo_want = "-3 -1 -3 1";
+
+    let shift = "fn main() {\n    zcr_putn((0 - 8) >> 1);\n    zcr_print(\" \");\n    zcr_putn(1 << 62);\n    zcr_print(\" \");\n    zcr_putn(1 << 63);\n    zcr_print(\" \");\n    zcr_putn((0 - 1) >> 63);\n    return 0;\n}";
+    let shift_want = "-4 4611686018427387904 -9223372036854775808 -1";
+
+    let fib = "fn fib(n) {\n    if (n < 2) {\n        return n;\n    }\n    return fib(n - 1) + fib(n - 2);\n}\nfn main() {\n    zcr_putn(fib(20));\n    return 0;\n}";
+
+    let konst = "const MINV = 0 - 9223372036854775807 - 1;\nconst NEG = 0 - 7;\nconst Q = NEG / 2;\nconst R = NEG % 2;\nconst S = MINV >> 1;\nfn main() {\n    zcr_putn(MINV);\n    zcr_print(\" \");\n    zcr_putn(Q);\n    zcr_print(\" \");\n    zcr_putn(R);\n    zcr_print(\" \");\n    zcr_putn(S);\n    return 0;\n}";
+    let konst_want = "-9223372036854775808 -3 -1 -4611686018427387904";
+
+    tst_out("[2/4] i64 boundary: the minimum value must be representable, and overflow must wrap around\n");
+    sem_run_case(st, tc, scratch, "i64 bounds and wraparound", bounds, bounds_want, paths, name, srcbuf, irbuf, outb, out2b, env);
+
+    tst_out("[3/4] Division and modulo: truncate toward zero; remainder has the same sign as the dividend\n");
+    sem_run_case(st, tc, scratch, "Modulo with negative operands", modulo, modulo_want, paths, name, srcbuf, irbuf, outb, out2b, env);
+
+    tst_out("[3/4] Shift: right shift is arithmetic, left shift wraps at 64 bits\n");
+    sem_run_case(st, tc, scratch, "Shift semantics", shift, shift_want, paths, name, srcbuf, irbuf, outb, out2b, env);
+
+    tst_out("[4/4] The 64-bit result must pass through stdout intact\n");
+    sem_run_case(st, tc, scratch, "fib(20) writes to stdout", fib, "6765", paths, name, srcbuf, irbuf, outb, out2b, env);
+    sem_run_case(st, tc, scratch, "const: compile-time and runtime use the same integer semantics", konst, konst_want, paths, name, srcbuf, irbuf, outb, out2b, env);
+
+    let trailing = "fn add(x: i64, y: i64,) i64 { return x + y; }\nfn identity(x: i64,) i64 { return x; }\nfn empty() i64 { return 2; }\nfn main() { zcr_putn(add(\n40,\nidentity(empty(),),\n)); return 0; }\n";
+    sem_run_case(st, tc, scratch, "Trailing commas in declarations and calls", trailing, "42", paths, name, srcbuf, irbuf, outb, out2b, env);
+
+    return tst_summary(st, "S3E");
+}

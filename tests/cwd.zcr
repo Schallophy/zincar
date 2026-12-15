@@ -1,0 +1,118 @@
+// cwd.zcr — S5k: the normalized getcwd primitive and lib/cwd.zcr.
+//
+// The primitive: sys_getcwd(buf, size) writes the absolute path and its NUL, returns 0 on
+// success and a negative errno on failure. macOS has no getcwd syscall any more, so the backend
+// lowers it to open(".") + fcntl(F_GETPATH) + close; F_GETPATH always writes PATH_MAX (1024)
+// bytes, which is why the library refuses a smaller buffer. The suite checks the raw call, the
+// library facade and a --safe caller.
+
+include "lib/suite.zcr";
+include "../lib/cwd.zcr";
+include "../lib/path.zcr";
+
+const CAP = 1048576;
+
+fn cw_ok(st, desc, cond) i64 {
+    if (cond != 0) { tst_ok(st, desc); } else { tst_bad(st, desc); }
+    return 0;
+}
+
+// The NUL-terminated length of a 4096-byte buffer, or -1 when it has no terminator.
+fn cw_len(buf) i64 {
+    var n = 0;
+    while (n < 4096) {
+        if (get8(buf + n) == 0) { return n; }
+        n = n + 1;
+    }
+    return 0 - 1;
+}
+
+fn cw_build(z1, zas, src, tflag, out, cas, env) i64 {
+    let casbuf = alloc(CAP);
+    let img = alloc(CAP);
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, "--safe");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    var r = tst_capture(av, env, casbuf, CAP - 1);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 2; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, img, CAP - 1);
+    if (tst_code(r) != 0) { return 3; }
+    if (tst_write_n(out, img, tst_len(r), env) != 0) { return 4; }
+    return tst_chmod_x(out);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: cwd.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+    if (sys_access(z1, 0) != 0 || sys_access(zas, 0) != 0) {
+        tst_bad(st, "zincar1 / zincar-as missing");
+        return tst_summary(st, "S5k");
+    }
+
+    // --- [1/3] the raw call ------------------------------------------------
+    tst_out("[1/3] sys_getcwd: the absolute path and its NUL in the caller's buffer\n");
+    let buf = alloc(4096);
+    cw_ok(st, "sys_getcwd succeeds", sys_getcwd(buf, 4096) == 0);
+    cw_ok(st, "the path starts with '/'", get8(buf) == 47);
+    let n = cw_len(buf);
+    cw_ok(st, "the path is NUL-terminated before the buffer ends", n > 0);
+    let fd = sys_open(buf, 0);
+    cw_ok(st, "the returned path opens as a directory", fd >= 0);
+    if (fd >= 0) { sys_close(fd); }
+    let one = alloc(64);
+    cw_ok(st, "a 1-byte buffer is refused with -ERANGE", sys_getcwd(one, 1) == 0 - 34);
+
+    // --- [2/3] the library facade ------------------------------------------
+    tst_out("[2/3] lib/cwd.zcr: cw_get / cw_str with the 1024-byte rule\n");
+    let b2: []u8 = alloc(4096);
+    let m = cw_get(b2);
+    cw_ok(st, "cw_get returns a positive length", m > 0);
+    cw_ok(st, "cw_get wrote the same path as the raw call", tst_eq(buf, n, ptr(b2), m) != 0);
+    cw_ok(st, "cw_str is absolute", path_is_abs(cw_str(b2)) == 1);
+    let small: []u8 = alloc(16);
+    cw_ok(st, "cw_get refuses a buffer below 1024 bytes", cw_get(small) == 0 - 34);
+
+    // --- [3/3] a --safe caller ---------------------------------------------
+    tst_out("[3/3] --safe: examples/cwd.zcr runs without unsafe at the call site\n");
+    let bin = alloc(1024);
+    tst_path(bin, scratch, "cwd_safe");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "cwd_safe.cas");
+    if (cw_build(z1, zas, "examples/cwd.zcr", tflag, bin, cas, env) != 0) {
+        tst_bad(st, "the --safe example did not build");
+        return tst_summary(st, "S5k");
+    }
+    let rav = alloc(2 * 8);
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    let code = tst_run_quiet(rav, env);
+    cw_ok(st, "the --safe program saw an absolute cwd and refused a short buffer", code == 7);
+
+    return tst_summary(st, "S5k");
+}

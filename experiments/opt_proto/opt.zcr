@@ -1,0 +1,266 @@
+// opt.zcr — Phase-1 prototype: intra-block constant propagation plus dead Const/Copy elimination.
+//
+// This is a **measurement prototype**, not a product path. It does only two things, confined to one
+// basic block:
+//   * substitute constants already computed in the block into later operands (Copy between tNs is not
+//     propagated — aliases go stale after redefinition and need an invalidation table; not done in v1);
+//   * delete Const / Copy nobody reads. No folding, no crossing labels, no control-flow changes, no new IR.
+//
+// Usage: zincar-opt <file.ir> > <file.opt.ir>
+// The output must still round-trip through zincar-ir, so immediates cannot be pushed into load/store
+// bases or br conditions — the current IR text parser accepts only tN/pN bases and conditions (spec/optimizer.md).
+
+include "../../compiler/ir.zcr";
+
+const OPT_CAP = 8192;                 // same order as the backend VAL_MAX; give up on the value beyond it
+const OPT_TBL = 8192 * 16;            // tag/num
+const OPT_CNT = 8192 * 8;
+const OPT_TCH = 8192 * 8;             // touched list
+
+fn oc_tag(t, n) { return get64(t + n * 16); }
+fn oc_num(t, n) { return get64(t + n * 16 + 8); }
+fn oc_set(t, n, tag, num) { put64(t + n * 16, tag); put64(t + n * 16 + 8, num); }
+fn oc_clr(t, n) { put64(t + n * 16, 0 - 1); }
+
+fn oc_touch(t, tl, n) {
+    if (oc_tag(t, n) != 0 - 1) { return 0; }
+    // Use a separate touched table to record which slots have been written, avoiding clearing the whole table per label.
+    // Here tl's +0 is the count and +8 onward is the number list; clear them all before returning.
+    put64(tl + 8 + get64(tl) * 8, n);
+    put64(tl, get64(tl) + 1);
+    return 0;
+}
+
+fn oc_clear_touched(t, tl) {
+    var i = 0;
+    let n = get64(tl);
+    while (i < n) {
+        // The list and the slot table are not the same memory: the list holds numbers, so clear by number.
+        oc_clr(t, get64(tl + 8 + i * 8));
+        i = i + 1;
+    }
+    put64(tl, 0);
+    return 0;
+}
+
+// Replace an operand with a known value. When allow_imm is 0, only tN/pN are replaced (text-parser limit).
+fn oc_rw(x, slot, t, allow_imm) {
+    if (vtag(x + 32, slot) != 1) { return 0; }
+    let n = vnum(x + 32, slot);
+    if (n >= OPT_CAP) { return 0; }
+    let tag = oc_tag(t, n);
+    if (tag == 0 - 1) { return 0; }
+    if (tag == 0 && allow_imm == 0) { return 0; }
+    vset(x + 32, slot, tag, oc_num(t, n));
+    return 0;
+}
+
+fn oc_known(t, tl, n, tag, num) {
+    if (n >= OPT_CAP) { return 0; }
+    oc_touch(t, tl, n);
+    oc_set(t, n, tag, num);
+    return 0;
+}
+
+// ---------------------------------------------------------------- counting
+//
+// Count only "read" references; dst does not count. The reference criterion must match DCE's deletion criterion:
+// Deleting a Copy must decrement its source operand, otherwise a run of fake "still used" flags remains.
+
+fn oc_bump(c, x, slot) {
+    if (vtag(x + 32, slot) == 1) {
+        let n = vnum(x + 32, slot);
+        if (n < OPT_CAP) { put64(c + n * 8, get64(c + n * 8) + 1); }
+    }
+}
+
+fn oc_count(f, c) {
+    var i = 0;
+    while (i < OPT_CAP) { put64(c + i * 8, 0); i = i + 1; }
+    var x = fn_head(f);
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 2) { oc_bump(c, x, 0); }
+        else if (k == 3) { oc_bump(c, x, 0); oc_bump(c, x, 1); }
+        else if (k == 4) { oc_bump(c, x, 0); }
+        else if (k == 5) { oc_bump(c, x, 0); oc_bump(c, x, 1); }
+        else if (k == 8) { oc_bump(c, x, 0); }
+        else if (k == 9 || k == 13) {
+            let ap = i_argp(x);
+            var j = 0;
+            while (j < i_nargs(x)) {
+                if (get64(ap + j * 16) == 1) {
+                    let n = get64(ap + j * 16 + 8);
+                    if (n < OPT_CAP) { put64(c + n * 8, get64(c + n * 8) + 1); }
+                }
+                j = j + 1;
+            }
+        }
+        else if (k == 10) {
+            if (i_dst(x) != 0 - 1) { oc_bump(c, x, 0); }
+        }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+fn oc_bump_sub(c, x, slot) {
+    if (vtag(x + 32, slot) == 1) {
+        let n = vnum(x + 32, slot);
+        if (n < OPT_CAP) { put64(c + n * 8, get64(c + n * 8) - 1); }
+    }
+    return 0;
+}
+
+// Delete dead Const/Copy. Return the number removed; 0 means nothing more to do.
+fn oc_dce(f, c) {
+    var prev = 0;
+    var x = fn_head(f);
+    var killed = 0;
+    while (x != 0) {
+        let nx = i_next(x);
+        let k = ik(x);
+        let dst = i_dst(x);
+        var dead = 0;
+        if ((k == 1 || k == 2) && dst >= 0) {
+            if (dst < OPT_CAP && get64(c + dst * 8) == 0) { dead = 1; }
+        }
+        if (dead != 0) {
+            if (k == 2) { oc_bump_sub(c, x, 0); }
+            if (prev == 0) { put64(f + 24, nx); } else { put64(prev + 104, nx); }
+            if (fn_tail(f) == x) { put64(f + 32, prev); }
+            killed = killed + 1;
+        } else {
+            prev = x;
+        }
+        x = nx;
+    }
+    return killed;
+}
+
+// ---------------------------------------------------------------- propagation
+//
+// A basic block runs from one label to the next label/jump/branch/return. State is valid only within the block;
+// it is cleared at any control-flow boundary. This needs neither dominators nor SSA.
+
+fn oc_func(f, t, tl, c) {
+    put64(tl, 0);                        // touched count
+    var x = fn_head(f);
+    while (x != 0) {
+        let nx = i_next(x);
+        let k = ik(x);
+        if (k == 6 || k == 7 || k == 8 || k == 10) {
+            oc_clear_touched(t, tl);
+        }
+        if (k == 1) {                    // Const
+            oc_known(t, tl, i_dst(x), 0, i_imm(x));
+        } else if (k == 2) {             // Copy
+            // Propagate only the "constant source" of a Copy. Copy propagation between tNs needs invalidation
+            // dependencies (once the source is redefined, the alias's old value goes stale); not done in v1.
+            oc_rw(x, 0, t, 1);
+            if (vtag(x + 32, 0) == 0) {
+                oc_known(t, tl, i_dst(x), 0, vnum(x + 32, 0));
+            }
+        } else if (k == 3) {             // Binop: arithmetic operands may use an immediate
+            oc_rw(x, 0, t, 1);
+            oc_rw(x, 1, t, 1);
+            if (i_dst(x) >= 0 && i_dst(x) < OPT_CAP) { oc_clr(t, i_dst(x)); }
+        } else if (k == 4) {             // Load: the base may not use an immediate
+            oc_rw(x, 0, t, 0);
+            if (i_dst(x) >= 0 && i_dst(x) < OPT_CAP) { oc_clr(t, i_dst(x)); }
+        } else if (k == 5) {             // Store: base may not use an immediate, the value may
+            oc_rw(x, 0, t, 0);
+            oc_rw(x, 1, t, 1);
+        } else if (k == 8) {             // Branch: the condition may not use an immediate
+            oc_rw(x, 0, t, 0);
+        } else if (k == 9 || k == 13) {  // Call / Syscall: arguments may use an immediate
+            let ap = i_argp(x);
+            var j = 0;
+            while (j < i_nargs(x)) {
+                let tag = get64(ap + j * 16);
+                let num = get64(ap + j * 16 + 8);
+                if (tag == 1 && num < OPT_CAP) {
+                    let kt = oc_tag(t, num);
+                    if (kt != 0 - 1) {
+                        put64(ap + j * 16, kt);
+                        put64(ap + j * 16 + 8, oc_num(t, num));
+                    }
+                }
+                j = j + 1;
+            }
+            if (i_dst(x) >= 0 && i_dst(x) < OPT_CAP) { oc_clr(t, i_dst(x)); }
+        } else if (k == 10) {            // Ret
+            oc_rw(x, 0, t, 1);
+        } else if (k == 11 || k == 12) {
+            if (i_dst(x) >= 0 && i_dst(x) < OPT_CAP) { oc_clr(t, i_dst(x)); }
+        }
+        x = nx;
+    }
+    oc_clear_touched(t, tl);
+    return 0;
+}
+
+fn oc_run(h) {
+    let t = alloc(OPT_TBL);
+    let tl = alloc(OPT_TCH + 8);
+    let c = alloc(OPT_CNT);
+    put64(tl, 0);
+    var i = 0;
+    while (i < OPT_CAP) {
+        oc_clr(t, i);                    // unused entry = -1
+        put64(c + i * 8, 0);
+        i = i + 1;
+    }
+    var f = fns(h);
+    while (f != 0) {
+        oc_count(f, c);
+        oc_func(f, t, tl, c);
+        oc_count(f, c);                  // recount after propagation: constant operands no longer count as references
+        var k = 1;
+        while (k != 0) { k = oc_dce(f, c); }
+        f = get64(f);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- entry point
+
+fn main(h, sp) {
+    let arena = alloc(IR_ARENA);
+    set_hp(h, arena);
+    put64(h + 112, arena + IR_ARENA);
+    put64(h + 120, 0);
+    set_strs(h, 0);
+    set_strs_tail(h, 0);
+    set_fns(h, 0);
+    set_fns_tail(h, 0);
+    set_datas(h, 0);
+    set_datas_tail(h, 0);
+    set_toks(h, halloc(h, IR_TOKBUF));
+
+    if (zcr_argc(sp) < 2) {
+        zcr_eprintln("usage: zincar-opt <file.ir>");
+        zcr_exit(2);
+    }
+    let file = zcr_argv(sp, 1);
+    set_path(h, file);
+    let buf = halloc(h, IR_TEXT_BUF);
+    let n = zcr_readfile(file, buf, IR_TEXT_MAX);
+    if (n < 0) {
+        zcr_eprint(file);
+        zcr_eprintln(":1: error: cannot read file");
+        zcr_exit(1);
+    }
+    if (n > IR_TEXT_MAX) {
+        zcr_eprint(file);
+        zcr_eprintln(":1: error: IR text too large (limit 4 MiB)");
+        zcr_exit(1);
+    }
+    put8(buf + n, 0);
+
+    ir_parse(h, buf, n);
+    validate(h);
+    oc_run(h);
+    print_module(h);
+    return 0;
+}

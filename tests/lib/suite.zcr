@@ -1,0 +1,593 @@
+// suite.zcr — shared helpers for the Zincar test suites.
+//
+// A suite is an ordinary Zincar program compiled by the cached test toolchain.
+// test.sh passes five arguments:
+//
+//   argv[1]  tools dir (zincar1, zincar-as, zincar-be)
+//   argv[2]  scratch dir, private to this suite
+//   argv[3]  host target
+//   argv[4]  PATH
+//   argv[5]  python3
+//   argv[6..] suite-specific arguments (file lists and the like)
+//
+// Reporting, capturing output, creating fixtures, assembling and running products
+// live here, so each suite file holds only its assertions.
+
+include "../../lib/proc.zcr";
+
+fn tst_out(s) {
+    zcr_write_n(1, s, zcr_strlen(s));
+    return 0;
+}
+
+fn tst_outn(p, n) {
+    zcr_write_n(1, p, n);
+    return 0;
+}
+
+fn tst_putn(n) {
+    zcr_putn(n);
+    return 0;
+}
+
+// A suite keeps its counters in a 16-byte block: +0 passed, +8 failed.
+// The caller owns the block: alloc() lives in the allocating function's frame,
+// so a state block returned from a helper would dangle.
+fn tst_reset(st) i64 {
+    put64(st, 0);
+    put64(st + 8, 0);
+    return st;
+}
+
+fn tst_ok(st, desc) {
+    put64(st, get64(st) + 1);
+    tst_out("  \x1b[32m✓\x1b[0m ");
+    tst_out(desc);
+    tst_out("\n");
+    return 0;
+}
+
+fn tst_bad(st, desc) {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(desc);
+    tst_out("\n");
+    return 0;
+}
+
+fn tst_passed(st) i64 {
+    return get64(st);
+}
+
+fn tst_failed(st) i64 {
+    return get64(st + 8);
+}
+
+// "TAG PASS  (N items)" or "TAG FAIL  (P passed, F failed)"; returns 0/1.
+fn tst_summary(st, tag) i64 {
+    if (tst_failed(st) == 0) {
+        tst_out(tag);
+        tst_out(" PASS  (");
+        tst_putn(tst_passed(st));
+        tst_out(" items)\n");
+        return 0;
+    }
+    tst_out(tag);
+    tst_out(" FAIL  (");
+    tst_putn(tst_passed(st));
+    tst_out(" passed, ");
+    tst_putn(tst_failed(st));
+    tst_out(" failed)\n");
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Strings, paths, buffers.
+
+fn tst_append(p, pos, s) i64 {
+    let n = zcr_strlen(s);
+    zcr_memcpy(p + pos, s, n);
+    return pos + n;
+}
+
+fn tst_appendn(p, pos, s, n) i64 {
+    zcr_memcpy(p + pos, s, n);
+    return pos + n;
+}
+
+fn tst_append_dec(p, pos, v) i64 {
+    let b = alloc(24);
+    var i = 23;
+    var x = v;
+    if (x == 0) {
+        put8(p + pos, 48);
+        return pos + 1;
+    }
+    while (x > 0) {
+        put8(b + i, 48 + x % 10);
+        x = x / 10;
+        i = i - 1;
+    }
+    zcr_memcpy(p + pos, b + i + 1, 23 - i);
+    return pos + 23 - i;
+}
+
+// Copy dir + "/" + name into dst (NUL-terminated). dst must have room.
+fn tst_path(dst, dir, name) i64 {
+    var p = zcr_strlen(dir);
+    zcr_memcpy(dst, dir, p);
+    put8(dst + p, 47);
+    p = p + 1;
+    let m = zcr_strlen(name);
+    zcr_memcpy(dst + p, name, m);
+    p = p + m;
+    put8(dst + p, 0);
+    return p;
+}
+
+// Copy a + b into dst (NUL-terminated). dst must have room.
+fn tst_cat(dst, a, b) i64 {
+    var p = zcr_strlen(a);
+    zcr_memcpy(dst, a, p);
+    let m = zcr_strlen(b);
+    zcr_memcpy(dst + p, b, m);
+    p = p + m;
+    put8(dst + p, 0);
+    return p;
+}
+
+// Index of s in p[start..end), or -1.
+fn tst_find_from(p, start, end, s) i64 {
+    let m = zcr_strlen(s);
+    if (m == 0 || start >= end) { return 0 - 1; }
+    var i = start;
+    while (i + m <= end) {
+        var k = 0;
+        while (k < m && get8(p + i + k) == get8(s + k)) { k = k + 1; }
+        if (k == m) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn tst_find(p, n, s) i64 {
+    return tst_find_from(p, 0, n, s);
+}
+
+fn tst_eq(p, n, q, m) i64 {
+    if (n != m) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) != get8(q + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Pointer to the basename of a NUL-terminated path.
+fn tst_basename(p) i64 {
+    var i = 0;
+    var k = 0;
+    while (get8(p + i) != 0) {
+        if (get8(p + i) == 47) { k = i + 1; }
+        i = i + 1;
+    }
+    return p + k;
+}
+
+// Offset just past the first ": " (the printer prefixes its report with "<path>: "), or -1.
+fn tst_after_colon(p, n) i64 {
+    var i = 0;
+    while (i + 1 < n) {
+        if (get8(p + i) == 58 && get8(p + i + 1) == 32) { return i + 2; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn tst_trim_nl(p, n) i64 {
+    var k = n;
+    while (k > 0 && (get8(p + k - 1) == 10 || get8(p + k - 1) == 13)) { k = k - 1; }
+    return k;
+}
+
+fn tst_first_line(p, n) i64 {
+    var i = 0;
+    while (i < n && get8(p + i) != 10) { i = i + 1; }
+    return i;
+}
+
+// Print captured output indented like the shell's `sed 's/^/      /'`.
+fn tst_indent(p, n) {
+    var i = 0;
+    while (i < n) {
+        let s = i;
+        while (i < n && get8(p + i) != 10) { i = i + 1; }
+        let e = i;
+        if (i < n) { i = i + 1; }
+        tst_out("      ");
+        tst_outn(p + s, e - s);
+        tst_out("\n");
+    }
+    return 0;
+}
+
+// Build "PATH=<path>" as the child environment.
+fn tst_env(envbuf, env, path) i64 {
+    var q = tst_append(envbuf, 0, "PATH=");
+    q = tst_append(envbuf, q, path);
+    put8(envbuf + q, 0);
+    put64(env, envbuf);
+    put64(env + 8, 0);
+    return q + 1;
+}
+
+// ---------------------------------------------------------------------------
+// Processes.
+
+fn tst_wait(pid) i64 {
+    let st = alloc(8);
+    put64(st, 0);
+    if (sys_wait4(pid, st, 0, 0) < 0) { return 127; }
+    return zcr_wait_code(get64(st));
+}
+
+fn tst_signaled(code) i64 {
+    return code > 128 && code < 193;
+}
+
+// macOS kills a freshly written executable during its first exec scan now and then;
+// the status is a signal, not a result. Retry, and report the signal if it persists.
+fn tst_run(argv, envp) i64 {
+    var attempt = 0;
+    var code = 0;
+    while (attempt < 3) {
+        code = tst_run_once(argv, envp);
+        if (tst_signaled(code) == 0) { return code; }
+        attempt = attempt + 1;
+    }
+    return code;
+}
+
+// Run a test artifact through the cached runmacho loader when it exists. Only call
+// this for static Mach-O binaries produced by zincar; tools and system binaries stay
+// on the direct exec path. Relative path: suites run with the repository as cwd.
+fn tst_run_ld(argv, envp) i64 {
+    if (sys_access(".cache/zincar-tests/runmacho", 0) != 0) {
+        return tst_run(argv, envp);
+    }
+    var n = 0;
+    while (get64(argv + n * 8) != 0) { n = n + 1; }
+    if (n > 30) { return tst_run(argv, envp); }
+    let av = alloc(32 * 8);
+    put64(av + 0, ".cache/zincar-tests/runmacho");
+    var i = 0;
+    while (i < n) {
+        put64(av + (i + 1) * 8, get64(argv + i * 8));
+        i = i + 1;
+    }
+    put64(av + (n + 1) * 8, 0);
+    return tst_run(av, envp);
+}
+
+fn tst_run_once(argv, envp) i64 {
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    return tst_wait(pid);
+}
+
+fn tst_run_quiet_ld(argv, envp) i64 {
+    if (sys_access(".cache/zincar-tests/runmacho", 0) != 0) {
+        return tst_run_quiet(argv, envp);
+    }
+    var n = 0;
+    while (get64(argv + n * 8) != 0) { n = n + 1; }
+    if (n > 30) { return tst_run_quiet(argv, envp); }
+    let av = alloc(32 * 8);
+    put64(av + 0, ".cache/zincar-tests/runmacho");
+    var i = 0;
+    while (i < n) {
+        put64(av + (i + 1) * 8, get64(argv + i * 8));
+        i = i + 1;
+    }
+    put64(av + (n + 1) * 8, 0);
+    return tst_run_quiet(av, envp);
+}
+
+fn tst_run_quiet(argv, envp) i64 {
+    var attempt = 0;
+    var code = 0;
+    while (attempt < 3) {
+        code = tst_run_quiet_once(argv, envp);
+        if (tst_signaled(code) == 0) { return code; }
+        attempt = attempt + 1;
+    }
+    return code;
+}
+
+fn tst_run_quiet_once(argv, envp) i64 {
+    let pid = zcr_fork();
+    if (pid == 0) {
+        let fd = sys_open("/dev/null", 1);
+        if (fd >= 0) {
+            sys_dup2(fd, 1);
+            sys_dup2(fd, 2);
+            if (fd != 1 && fd != 2) { sys_close(fd); }
+        }
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    return tst_wait(pid);
+}
+
+// Capture stdout (stderr inherited). Returns (code << 32) | length; see tst_code / tst_len.
+fn tst_capture(argv, envp, buf, cap) i64 {
+    var attempt = 0;
+    var r = 0;
+    while (attempt < 3) {
+        r = tst_capture_once(argv, envp, buf, cap);
+        if (tst_signaled(tst_code(r)) == 0) { return r; }
+        attempt = attempt + 1;
+    }
+    return r;
+}
+
+fn tst_capture_once(argv, envp, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return (127 << 32); }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        sys_dup2(wfd, 1);
+        sys_close(wfd);
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }   // EINTR
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tst_wait(pid) << 32) | total;
+}
+
+// Capture stdout and stderr together, for diagnostics.
+fn tst_capture_all(argv, envp, buf, cap) i64 {
+    var attempt = 0;
+    var r = 0;
+    while (attempt < 3) {
+        r = tst_capture_all_once(argv, envp, buf, cap);
+        if (tst_signaled(tst_code(r)) == 0) { return r; }
+        attempt = attempt + 1;
+    }
+    return r;
+}
+
+fn tst_capture_all_once(argv, envp, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return (127 << 32); }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        sys_dup2(wfd, 1);
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tst_wait(pid) << 32) | total;
+}
+
+// Run argv after chdir(dir). The child chdirs before exec, so a relative path resolves
+// from the scratch directory without a shell or a helper script.
+fn tst_capture_in(argv, dir, envp, buf, cap) i64 {
+    var attempt = 0;
+    var r = 0;
+    while (attempt < 3) {
+        r = tst_capture_in_once(argv, dir, envp, buf, cap);
+        if (tst_signaled(tst_code(r)) == 0) { return r; }
+        attempt = attempt + 1;
+    }
+    return r;
+}
+
+fn tst_capture_in_once(argv, dir, envp, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return (127 << 32); }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        sys_dup2(wfd, 1);
+        sys_close(wfd);
+        if (sys_chdir(dir) != 0) { sys_exit(126); }
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tst_wait(pid) << 32) | total;
+}
+
+fn tst_capture_all_in(argv, dir, envp, buf, cap) i64 {
+    var attempt = 0;
+    var r = 0;
+    while (attempt < 3) {
+        r = tst_capture_all_in_once(argv, dir, envp, buf, cap);
+        if (tst_signaled(tst_code(r)) == 0) { return r; }
+        attempt = attempt + 1;
+    }
+    return r;
+}
+
+fn tst_capture_all_in_once(argv, dir, envp, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return (127 << 32); }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        sys_dup2(wfd, 1);
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        if (sys_chdir(dir) != 0) { sys_exit(126); }
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tst_wait(pid) << 32) | total;
+}
+
+fn tst_code(r) i64 {
+    return (r >> 32) & 255;
+}
+
+fn tst_len(r) i64 {
+    return r & 4294967295;
+}
+
+// ---------------------------------------------------------------------------
+// Files. sys_open still has no O_CREAT; tee creates the file (a binary, not a shell).
+
+fn tst_write_n(path, p, n, envp) i64 {
+    // A fresh inode every time: macOS kills a program whose executable image was
+    // overwritten in place after it had already run (the suite reuses bin paths).
+    sys_unlink(path);
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return 127; }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(wfd);
+        sys_dup2(rfd, 0);
+        sys_close(rfd);
+        let devnull = sys_open("/dev/null", 1);
+        if (devnull >= 0) {
+            sys_dup2(devnull, 1);
+            if (devnull != 1) { sys_close(devnull); }
+        }
+        let av = alloc(3 * 8);
+        put64(av + 0, "/usr/bin/tee");
+        put64(av + 8, path);
+        put64(av + 16, 0);
+        sys_execve("/usr/bin/tee", av, envp);
+        sys_exit(127);
+    }
+    sys_close(rfd);
+    var total = 0;
+    while (total < n) {
+        let w = sys_write(wfd, p + total, n - total);
+        if (w <= 0) { break; }
+        total = total + w;
+    }
+    sys_close(wfd);
+    return tst_wait(pid);
+}
+
+fn tst_write_str(path, s, envp) i64 {
+    return tst_write_n(path, s, zcr_strlen(s), envp);
+}
+
+fn tst_chmod_x(path) i64 {
+    return sys_chmod(path, 493);
+}
+
+fn tst_rm(path) i64 {
+    return sys_unlink(path);
+}
+
+// Each invocation must own a fresh directory. A PID alone is not unique
+// across containers sharing /tmp, or after an interrupted run.
+fn tst_scratch(path, prefix) i64 {
+    var q = tst_append(path, 0, prefix);
+    q = tst_append_dec(path, q, sys_getpid());
+    put8(path + q, 0);
+    var i = 0;
+    while (i < 4096) {
+        let rc = sys_mkdir(path, 448);  // 0700
+        if (rc == 0) { return 0; }
+        if (rc != -17) { return rc; }  // EEXIST
+        i = i + 1;
+        put8(path + q, 45);
+        let end = tst_append_dec(path, q + 1, i);
+        put8(path + end, 0);
+    }
+    return -17;
+}
+
+// Some golden paths are literals in the read-only segment. Build prefixes
+// in a separate buffer instead of temporarily overwriting their slashes.
+fn tst_mkdir_parent(path) i64 {
+    let prefix = alloc(1024);
+    var i = 0;
+    while (get8(path + i) != 0) {
+        if (i >= 1024) { return -1; }
+        let ch = get8(path + i);
+        if (ch == 47 && i > 0) {
+            put8(prefix + i, 0);
+            let rc = sys_mkdir(prefix, 511);
+            if (rc != 0 && rc != -17) { return rc; }
+        }
+        put8(prefix + i, ch);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn tst_mkdir(path) i64 {
+    return sys_mkdir(path, 511);
+}
+
+fn tst_read(path, buf, cap) i64 {
+    return zcr_readfile(path, buf, cap);
+}

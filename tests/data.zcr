@@ -1,0 +1,155 @@
+// data.zcr — S5d: data abstractions on top of region.
+//
+// Covers strbuf (bounded builder), vec (i64 dynamic array), map (string -> i64
+// open-addressing table) and path (pure path strings). The backing store for the
+// first three is a caller-owned region; the tests also pin down tombstones and
+// full-table behaviour, which are easy to get subtly wrong.
+
+include "lib/suite.zcr";
+include "../lib/strbuf.zcr";
+include "../lib/map.zcr";
+include "../lib/vec.zcr";
+include "../lib/path.zcr";
+
+const BUF = 262144;
+
+fn dt_str(st, desc, got, want) i64 {
+    if (tst_eq(got, zcr_strlen(got), want, zcr_strlen(want)) != 0) {
+        tst_ok(st, desc);
+    } else {
+        tst_bad(st, desc);
+    }
+    return 0;
+}
+
+fn dt_num(st, desc, got, want) i64 {
+    if (got == want) {
+        tst_ok(st, desc);
+    } else {
+        tst_bad(st, desc);
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let st = alloc(16);
+    tst_reset(st);
+
+    let r: []u8 = alloc(BUF);
+    region_init(r);
+
+    tst_out("[1/4] strbuf: append / decimal / hex / truncate\n");
+    let sb = strbuf_new(r, 64);
+    strbuf_append(sb, "x=");
+    strbuf_put_i64(sb, 0 - 42);
+    strbuf_append(sb, " hex=");
+    strbuf_put_hex(sb, 255);
+    strbuf_putc(sb, 33);
+    dt_str(st, "mixed append", strbuf_finish(sb), "x=-42 hex=0xff!");
+    dt_num(st, "length", strbuf_len(sb), 15);
+    strbuf_reset(sb);
+    strbuf_append(sb, "abc");
+    strbuf_truncate(sb, 2);
+    dt_str(st, "truncate", strbuf_finish(sb), "ab");
+    strbuf_reset(sb);
+    strbuf_put_bool(sb, 1);
+    strbuf_append(sb, "/");
+    strbuf_put_bool(sb, 0);
+    dt_str(st, "bool", strbuf_finish(sb), "true/false");
+    strbuf_reset(sb);
+    strbuf_put_i64(sb, 0 - 9223372036854775807 - 1);
+    dt_str(st, "i64 minimum", strbuf_finish(sb), "-9223372036854775808");
+
+    tst_out("[2/4] vec: push / get / set / pop / last / clear\n");
+    let v = vec_new(r, 4);
+    dt_num(st, "empty length", vec_len(v), 0);
+    vec_push(v, 10);
+    vec_push(v, 20);
+    vec_push(v, 30);
+    dt_num(st, "push length", vec_len(v), 3);
+    dt_num(st, "get", vec_get(v, 1), 20);
+    vec_set(v, 1, 99);
+    dt_num(st, "set", vec_get(v, 1), 99);
+    dt_num(st, "last", vec_last(v), 30);
+    dt_num(st, "pop", vec_pop(v), 30);
+    dt_num(st, "length after pop", vec_len(v), 2);
+    vec_clear(v);
+    dt_num(st, "clear", vec_len(v), 0);
+    vec_push(v, 7);
+    dt_num(st, "reuse after clear", vec_get(v, 0), 7);
+
+    tst_out("[3/4] map: put / get / update / delete / tombstone / full\n");
+    let m = map_new(r, 16);
+    dt_num(st, "insert a", map_put(m, "a", 1), 1);
+    dt_num(st, "insert b", map_put(m, "b", 2), 1);
+    dt_num(st, "update a", map_put(m, "a", 10), 0);
+    dt_num(st, "get a", map_get(m, "a", 0), 10);
+    dt_num(st, "get b", map_get(m, "b", 0), 2);
+    dt_num(st, "get missing", map_get(m, "z", 0 - 1), 0 - 1);
+    dt_num(st, "has b", map_has(m, "b"), 1);
+    dt_num(st, "has missing", map_has(m, "z"), 0);
+    dt_num(st, "empty key", map_put(m, "", 7), 1);
+    dt_num(st, "get empty key", map_get(m, "", 0), 7);
+    dt_num(st, "zero value", map_put(m, "zero", 0), 1);
+    dt_num(st, "has zero value", map_has(m, "zero"), 1);
+    dt_num(st, "delete b", map_del(m, "b"), 1);
+    dt_num(st, "delete b again", map_del(m, "b"), 0);
+    dt_num(st, "length after delete", map_len(m), 3);
+
+    var count = 0;
+    var sum = 0;
+    var i = map_next(m, 0);
+    while (i >= 0) {
+        count = count + 1;
+        sum = sum + map_val_at(m, i);
+        i = map_next(m, i + 1);
+    }
+    dt_num(st, "iteration count", count, 3);
+    dt_num(st, "iteration sum", sum, 17);
+
+    map_clear(m);
+    dt_num(st, "clear length", map_len(m), 0);
+    dt_num(st, "clear next", map_next(m, 0), 0 - 1);
+
+    // 16 one-byte keys in a stable buffer: k0='a' ... k15='p'.
+    let kb = alloc(64);
+    var k = 0;
+    while (k < 16) {
+        put8(kb + k * 2, 97 + k);
+        put8(kb + k * 2 + 1, 0);
+        k = k + 1;
+    }
+    k = 0;
+    var filled = 0;
+    while (k < 16) {
+        var kp: str = 0;
+        unsafe { kp = kb + k * 2; }
+        if (map_put(m, kp, k) == 1) { filled = filled + 1; }
+        k = k + 1;
+    }
+    dt_num(st, "fill 16", filled, 16);
+    dt_num(st, "full table", map_put(m, "q", 99), 0 - 1);
+    var ck: str = 0;
+    unsafe { ck = kb + 2 * 2; }                // "c"
+    dt_num(st, "delete for tombstone", map_del(m, ck), 1);
+    dt_num(st, "reuse tombstone", map_put(m, "q", 99), 1);
+    dt_num(st, "get reused", map_get(m, "q", 0), 99);
+    dt_num(st, "length after reuse", map_len(m), 16);
+
+    tst_out("[4/4] path: join / dir / base / ext / absolute\n");
+    let d: []u8 = alloc(256);
+    dt_str(st, "join", path_join(d, "a/b", "c.txt"), "a/b/c.txt");
+    dt_str(st, "join trailing slash", path_join(d, "a/", "/b"), "a/b");
+    dt_str(st, "join empty left", path_join(d, "", "x"), "x");
+    dt_str(st, "join root", path_join(d, "/", "x"), "/x");
+    dt_str(st, "dir", path_dir(d, "a/b/c.txt"), "a/b");
+    dt_str(st, "dir bare", path_dir(d, "c.txt"), "");
+    dt_str(st, "base", path_base("a/b/c.txt"), "c.txt");
+    dt_str(st, "base trailing slash", path_base("/a/"), "");
+    dt_str(st, "ext", path_ext("a/b/c.txt"), "txt");
+    dt_str(st, "ext none", path_ext("a/b"), "");
+    dt_num(st, "absolute", path_is_abs("/x"), 1);
+    dt_num(st, "relative", path_is_abs("x"), 0);
+
+    return tst_summary(st, "S5D");
+}

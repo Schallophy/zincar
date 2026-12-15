@@ -1,0 +1,99 @@
+// asmprint.zcr —— command-line shell for the backend.
+//
+// The real work is in backend.zcr (the library); this file only does: read IR text → parse →
+// validate → generate assembly. Same shape as irprint.zcr, because main.zcr later
+// includes the same library and a file can hold only one main.
+
+include "emit.zcr";
+
+fn main(h, sp) {
+    // IR text + instruction records dominate this layer's footprint: 8890 lines of IR is about
+    // 1.1 MB, and 4 MiB is left because "the compiler compiling itself" grows with the implementation.
+    let arena = alloc(IR_ARENA);
+    set_hp(h, arena);
+    put64(h + 112, arena + IR_ARENA);
+    put64(h + 120, 0);           // line map: single-file input
+    set_strs(h, 0);
+    set_strs_tail(h, 0);
+    set_fns(h, 0);
+    set_fns_tail(h, 0);
+    set_datas(h, 0);
+    set_datas_tail(h, 0);
+    set_toks(h, halloc(h, IR_TOKBUF));
+
+    if (zcr_argc(sp) < 2) {
+        zcr_eprintln("Usage: zincar-backend <file.ir> [--target=linux-x86_64|macos-x86_64|macos-aarch64] [--backend=native|llvm]");
+        zcr_exit(2);
+    }
+    // The target lives at h + 136 (a backend-private slot). The default is linux-x86_64: the
+    // output is byte-for-byte identical to the run without the option (tests/target.sh pins this).
+    put64(h + 136, 0);
+    put64(h + 160, BACKEND_NATIVE);
+    var ai = 1;
+    var file = 0;
+    while (ai < zcr_argc(sp)) {
+        let t = zcr_argv(sp, ai);
+        if (zcr_strncmp(t, "--target=", 9) == 0) {
+            if (zcr_strcmp(t + 9, "linux-x86_64") == 0) {
+                put64(h + 136, 0);
+            } else if (zcr_strcmp(t + 9, "macos-x86_64") == 0) {
+                put64(h + 136, 1);
+            } else if (zcr_strcmp(t + 9, "macos-aarch64") == 0) {
+                put64(h + 136, 2);
+            } else {
+                // Byte-for-byte identical to cc/main.py (tests/target.sh compares bytes).
+                zcr_eprint("Unknown --target=");
+                zcr_eprint(t + 9);
+                zcr_eprintln(" (optional linux-x86_64 / macos-x86_64 / macos-aarch64)");
+                zcr_exit(2);
+            }
+        } else if (zcr_strncmp(t, "--backend=", 10) == 0) {
+            if (zcr_strcmp(t + 10, "native") == 0) {
+                put64(h + 160, BACKEND_NATIVE);
+            } else if (zcr_strcmp(t + 10, "llvm") == 0) {
+                put64(h + 160, BACKEND_LLVM);
+            } else {
+                zcr_eprint("Unknown --backend=");
+                zcr_eprint(t + 10);
+                zcr_eprintln(" (optional native / llvm)");
+                zcr_exit(2);
+            }
+        } else if (file == 0) {
+            file = t;
+        } else {
+            zcr_eprintln("Usage: zincar-backend <file.ir> [--target=linux-x86_64|macos-x86_64|macos-aarch64] [--backend=native|llvm]");
+            zcr_exit(2);
+        }
+        ai = ai + 1;
+    }
+    if (file == 0) {
+        zcr_eprintln("Usage: zincar-backend <file.ir> [--target=linux-x86_64|macos-x86_64|macos-aarch64]");
+        zcr_exit(2);
+    }
+    set_path(h, file);
+
+    // The limit is IR_TEXT_MAX, not SRC_MAX — IR is larger than the source (measured up to
+    // 11.65×); sharing one number would let the self-hosting compiler emit IR it cannot read back.
+    let buf = halloc(h, IR_TEXT_BUF);
+    let n = zcr_readfile(file, buf, IR_TEXT_MAX);
+    if (n < 0) {
+        // Same line as gen.zcr / lexer.zcr / astdump.zcr / loader.zcr: a whole-file error is
+        // reported at line 1 with exit code 1 (2 is reserved for usage errors).
+        zcr_eprint(file);
+        zcr_eprintln(":1: error: cannot read file");
+        zcr_exit(1);
+    }
+    if (n > IR_TEXT_MAX) {
+        zcr_eprint(file);
+        zcr_eprint(":1: error: IR text too large (limit ");
+        zcr_eputn(IR_TEXT_MAX / 1024 / 1024);
+        zcr_eprintln(" MiB)");
+        zcr_exit(1);
+    }
+    put8(buf + n, 0);
+
+    ir_parse(h, buf, n);
+    validate(h);
+    emit_module(h, APP_STACK_BYTES);
+    return 0;
+}

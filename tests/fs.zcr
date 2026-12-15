@@ -1,0 +1,149 @@
+// fs.zcr — S5m: the rename primitive and the whole-file read facade.
+//
+// sys_rename(from, to) is POSIX rename on both targets (Linux 82, Darwin 128), so the lowering is
+// the plain syscall; the suite checks the move, the replacement, the failures and the library
+// facade. fl_get reads a whole file into a caller slice and refuses one that does not fit (-34),
+// which is what a driver needs before it parses a source file.
+
+include "lib/suite.zcr";
+include "../lib/file.zcr";
+include "../lib/stat.zcr";
+
+const CAP = 1048576;
+
+fn fs_ok(st, desc, cond) i64 {
+    if (cond != 0) { tst_ok(st, desc); } else { tst_bad(st, desc); }
+    return 0;
+}
+
+fn fs_build(z1, zas, src, tflag, out, cas, env) i64 {
+    let casbuf = alloc(CAP);
+    let img = alloc(CAP);
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, "--safe");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    var r = tst_capture(av, env, casbuf, CAP - 1);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 2; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, img, CAP - 1);
+    if (tst_code(r) != 0) { return 3; }
+    if (tst_write_n(out, img, tst_len(r), env) != 0) { return 4; }
+    return tst_chmod_x(out);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: fs.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+    if (sys_access(z1, 0) != 0 || sys_access(zas, 0) != 0) {
+        tst_bad(st, "zincar1 / zincar-as missing");
+        return tst_summary(st, "S5m");
+    }
+
+    let fa = alloc(1024);
+    tst_path(fa, scratch, "fs_a.txt");
+    let fb = alloc(1024);
+    tst_path(fb, scratch, "fs_b.txt");
+    let fc = alloc(1024);
+    tst_path(fc, scratch, "fs_c.txt");
+    let fdir = alloc(1024);
+    tst_path(fdir, scratch, "fs_dir");
+    let fmiss = alloc(1024);
+    tst_path(fmiss, scratch, "fs_missing.txt");
+    let peek: []u8 = alloc(64);
+    tst_mkdir(fdir);
+
+    // --- [1/4] the raw call ------------------------------------------------
+    tst_out("[1/4] sys_rename: POSIX rename, atomic within a filesystem\n");
+    fs_ok(st, "the fixture file is written", fl_put_str(fa, FILE_READ, "abc") == 0);
+    fs_ok(st, "rename returns 0", sys_rename(fa, fb) == 0);
+    fs_ok(st, "the old path is gone", st_size(fa) < 0);
+    fs_ok(st, "the new path has the same size", st_size(fb) == 3);
+    fs_ok(st, "the bytes followed the move", fl_get(fb, peek) == 3);
+    fs_ok(st, "the fixture for replacement is written", fl_put_str(fc, FILE_READ, "zzzz") == 0);
+    fs_ok(st, "renaming over an existing file replaces it", sys_rename(fb, fc) == 0);
+    fs_ok(st, "... and the old content is what remains", st_size(fc) == 3);
+    fs_ok(st, "a missing source is -2 (ENOENT)", sys_rename(fmiss, fb) == 0 - 2);
+    fs_ok(st, "a file cannot be renamed onto a directory", sys_rename(fc, fdir) == 0 - 21);
+    fs_ok(st, "... and the file is still where it was", st_size(fc) == 3);
+
+    // --- [2/4] the facade --------------------------------------------------
+    tst_out("[2/4] lib/file.zcr: fl_move / fl_get\n");
+    let g1 = alloc(1024);
+    tst_path(g1, scratch, "fs_move.txt");
+    fs_ok(st, "fl_move returns 0", fl_move(fc, g1) == 0);
+    fs_ok(st, "... the old path is gone", st_size(fc) < 0);
+    fs_ok(st, "... and the new path kept the bytes", fl_get(g1, peek) == 3);
+    fs_ok(st, "fl_move on a missing source returns the errno", fl_move(fmiss, fb) < 0);
+
+    // --- [3/4] whole-file reads -------------------------------------------
+    tst_out("[3/4] fl_get: a whole file, or -34 when it does not fit\n");
+    let body: []u8 = "zincar read\n";
+    let big = alloc(1024);
+    tst_path(big, scratch, "fs_big.txt");
+    fs_ok(st, "the read fixture is written", fl_put(big, FILE_READ, body) == 0);
+    let r1: []u8 = alloc(64);
+    fs_ok(st, "fl_get returns the exact length", fl_get(big, r1) == len(body));
+    fs_ok(st, "the bytes read back are the bytes written", tst_eq(ptr(r1), len(body), ptr(body), len(body)) != 0);
+    let exact: []u8 = alloc(64);
+    fs_ok(st, "a buffer exactly the size of the file is enough", fl_get(big, exact[0..len(body)]) == len(body));
+    let small: []u8 = alloc(4);
+    fs_ok(st, "a buffer one byte short is refused, not truncated", fl_get(big, small) == 0 - 34);
+    let empty: []u8 = alloc(8);
+    fs_ok(st, "a missing file returns -2 (ENOENT)", fl_get(fmiss, empty) == 0 - 2);
+    let wide: []u8 = alloc(4096);
+    fs_ok(st, "a buffer larger than the file is fine", fl_get(g1, wide) == 3);
+    let copy = alloc(1024);
+    tst_path(copy, scratch, "fs_copy.txt");
+    fs_ok(st, "a file can be copied with fl_get + fl_put", fl_put(copy, FILE_READ, wide[0..3]) == 0);
+    fs_ok(st, "... and the copy has the same length", st_size(copy) == 3);
+
+    // --- [4/4] a --safe caller --------------------------------------------
+    tst_out("[4/4] --safe: examples/rename.zcr moves and reads back without unsafe\n");
+    let bin = alloc(1024);
+    tst_path(bin, scratch, "fs_safe");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "fs_safe.cas");
+    if (fs_build(z1, zas, "examples/rename.zcr", tflag, bin, cas, env) != 0) {
+        tst_bad(st, "the --safe example did not build");
+        return tst_summary(st, "S5m");
+    }
+    let safefrom = alloc(1024);
+    tst_path(safefrom, scratch, "fs_safe_from.txt");
+    let safeto = alloc(1024);
+    tst_path(safeto, scratch, "fs_safe_to.txt");
+    let rav = alloc(4 * 8);
+    put64(rav + 0, bin);
+    put64(rav + 8, safefrom);
+    put64(rav + 16, safeto);
+    put64(rav + 24, 0);
+    let code = tst_run_quiet(rav, env);
+    fs_ok(st, "the --safe program moved the file and read it back", code == 9);
+    fs_ok(st, "... the moved file is on disk with its bytes", st_size(safeto) == 8);
+
+    return tst_summary(st, "S5m");
+}

@@ -1,0 +1,123 @@
+// stat.zcr — S5i: the normalized stat record and the lib/stat.zcr facade.
+//
+// The primitive's contract is the 32-byte record, not the target's struct: a regular file,
+// a directory, a missing path and a negative return. The library wrappers must be callable
+// from --safe code; the record itself stays inside one unsafe block there.
+
+include "lib/suite.zcr";
+include "../lib/stat.zcr";
+
+const CAP = 1048576;
+
+fn st_ok(st, desc, cond) i64 {
+    if (cond != 0) { tst_ok(st, desc); } else { tst_bad(st, desc); }
+    return 0;
+}
+
+fn st_path(dst, dir, name) i64 { return tst_path(dst, dir, name); }
+
+fn st_build(z1, zas, src, tflag, out, cas, env) i64 {
+    let casbuf = alloc(CAP);
+    let img = alloc(CAP);
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, "--safe");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    var r = tst_capture(av, env, casbuf, CAP - 1);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 2; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, img, CAP - 1);
+    if (tst_code(r) != 0) { return 3; }
+    if (tst_write_n(out, img, tst_len(r), env) != 0) { return 4; }
+    return tst_chmod_x(out);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: stat.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+    if (sys_access(z1, 0) != 0 || sys_access(zas, 0) != 0) {
+        tst_bad(st, "zincar1 / zincar-as missing");
+        return tst_summary(st, "S5i");
+    }
+
+    let file = alloc(1024);
+    st_path(file, scratch, "st_meta.txt");
+    if (tst_write_str(file, "abcdefghij", env) != 0) {
+        tst_bad(st, "cannot create the fixture");
+        return tst_summary(st, "S5i");
+    }
+    let missing = alloc(1024);
+    st_path(missing, scratch, "st_absent.txt");
+
+    // --- [1/3] the raw record ---------------------------------------------
+    tst_out("[1/3] sys_stat: mode / size / mtime in the 32-byte record\n");
+    let buf = alloc(32);
+    let r = sys_stat(file, buf);
+    st_ok(st, "a regular file returns 0", r == 0);
+    st_ok(st, "the type bits are a regular file", (get64(buf) & 61440) == 32768);
+    st_ok(st, "the size is the 10 bytes written", get64(buf + 8) == 10);
+    st_ok(st, "mtime seconds are positive", get64(buf + 16) > 0);
+    let ns = get64(buf + 24);
+    st_ok(st, "mtime nanoseconds are within one second", ns >= 0 && ns < 1000000000);
+    // A failed stat leaves its output undefined. Keep the successful file
+    // record intact for the facade comparison below.
+    let dbuf = alloc(32);
+    st_ok(st, "a missing path returns a negative errno", sys_stat(missing, dbuf) < 0);
+    let dr = sys_stat(scratch, dbuf);
+    st_ok(st, "a directory is reported as one", dr == 0 && (get64(dbuf) & 61440) == 16384);
+
+    // --- [2/3] the library facade -----------------------------------------
+    tst_out("[2/3] lib/stat.zcr: st_size / st_mtime / is_file / is_dir\n");
+    st_ok(st, "st_size returns the fixture size", st_size(file) == 10);
+    st_ok(st, "st_mtime is positive", st_mtime(file) > 0);
+    st_ok(st, "st_mode agrees with the raw record", st_mode(file) == get64(buf));
+    st_ok(st, "is_file is 1 for the fixture", is_file(file) == 1);
+    st_ok(st, "is_dir is 1 for the scratch directory", is_dir(scratch) == 1);
+    st_ok(st, "a missing path is a negative return", st_size(missing) < 0);
+
+    // --- [3/3] a --safe caller ---------------------------------------------
+    tst_out("[3/3] --safe: the facade is callable without an unsafe block\n");
+    // A repo file, not a scratch fixture: includes resolve relative to the including file,
+    // and the scratch directory cannot reach ../lib from where the runner puts it.
+    let src = "examples/stat.zcr";
+    let bin = alloc(1024);
+    st_path(bin, scratch, "stat_safe");
+    let cas = alloc(1024);
+    st_path(cas, scratch, "stat_safe.cas");
+    if (st_build(z1, zas, src, tflag, bin, cas, env) != 0) {
+        tst_bad(st, "the --safe fixture did not build");
+        return tst_summary(st, "S5i");
+    }
+    let rav = alloc(2 * 8);
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    let code = tst_run_quiet(rav, env);
+    st_ok(st, "the --safe program ran and its checks passed", code == 0);
+
+    return tst_summary(st, "S5i");
+}

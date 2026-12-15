@@ -1,0 +1,191 @@
+zincar runtime benchmark — --opt (Phase 1a + Phase 2b register allocation for all functions)
+2026-12-13 (b)
+
+Re-measured the same 8 cases after Phase 2b landed. The earlier entry from the same day,
+RESULTS-opt-2026-12-13.txt (Phase 1a + Phase 2a leaf-function regalloc), is not changed, and the historical
+default baseline RESULTS.txt (2026-12-12) is not changed either; this document answers only one thing: after extending regalloc from
+"leaf functions only" to "all functions", where does --opt stand
+relative to the default path and clang -O0/-O2.
+
+Environment
+-----------
+host      : Darwin arm64, Apple A18 Pro (Mac17,5)
+python    : 3.12.13
+clang     : Apple clang version 21.0.0 (clang-2100.4.1.1)
+target    : macos-aarch64
+zincar tools: .build/bootstrap/macos-aarch64/zincar1 + zincar-as
+            default third-generation sha256 = 04518a41b263bc4e…
+            --opt self-hosted sha256 = e77a29f3b5e11c75… (zincar1 --opt builds zincar2,
+                                and the assembly from zincar2 --opt is byte-for-byte identical to zincar1 --opt)
+load      : main table 3.31 / 2.87 / 2.78; attribution run 2.45 / 3.02 / 2.82
+            (there was also a main-table run at load 2.85 that same day, whose absolute numbers were raised 20%+ by machine-wide load,
+             while the ratios matched the main table here, so it was not used; see "Honest limits")
+
+Method
+------
+6 artifacts are built for each case:
+  zincar           = zincar1 <case>.zcr --target=macos-aarch64
+  zincar-opt       = same as above + --opt (Phase 1a constant propagation + Phase 2b arm64 regalloc for all functions)
+  zincar-opt-norg  = same as above + --opt --no-regalloc (Phase 1a only)
+  clang-O0/O1/O2 = clang -O0/-O1/-O2 -fwrapv -std=c11 <case>.c
+
+All 6 artifacts produce identical stdout bytes and exit codes (run.py verifies and prints
+"verified: 8 cases, zincar / zincar-opt / zincar-opt-norg == clang -O0/-O1/-O2") on every run.
+Timing includes zincar / zincar-opt / clang-O0 / clang-O2; the main table rotates order each round, 15 rounds taking the child process's
+user+sys CPU median. The attribution run additionally puts zincar-opt-norg into the same interleaved round.
+
+Main table (15-round median, CPU user+sys ms; command = run.py --rounds=15)
+---------------------------------------------------------------------------
+case        zincar-def  zincar-opt  clang-O0  clang-O2    opt/O0   opt/O2  opt/def
+---------- --------- --------- --------- --------- --------- -------- --------
+arith         185.00    125.00    212.28     87.58      0.59     1.43   -32.4%
+bits           54.23     46.07     66.56     26.72      0.69     1.72   -15.1%
+branch         90.43     69.60     87.26     45.63      0.80     1.53   -23.0%
+calls          46.32     33.81     39.77      4.34      0.85     7.78   -27.0%
+fib            54.36     53.75     56.27     29.34      0.96     1.83    -1.1%
+list           60.92     24.61     38.85      8.54      0.63     2.88   -59.6%
+matrix         23.98     16.27     20.58     12.50      0.79     1.30   -32.2%
+strscan        47.08     29.98     30.25     12.21      0.99     2.45   -36.3%
+
+opt/def = (zincar-opt / zincar-def - 1); a negative value means --opt is faster.
+First fact: **--opt is now faster than clang -O0 on all 8 cases** (opt/O0 0.59–0.99),
+arith is 41% faster, list 37%; in the previous record this range was 0.62–1.08.
+
+Per-phase attribution (another 15-round run: run.py --rounds=15 --with-no-regalloc)
+-----------------------------------------------------------------------------------
+norg/def = Phase 1a only relative to default; opt/norg = turning Phase 2b back on relative to norg.
+This time load = 2.45, absolute numbers are in the same tier as the main table (0–4% apart).
+case        norg/def  opt/norg
+---------- --------- ---------
+arith         -1.3%     -32.5%
+bits          +2.4%     -17.7%
+branch        -2.5%     -23.3%
+calls         -1.0%     -26.2%
+fib           -0.7%      -0.8%
+list          +0.9%     -60.0%
+matrix        -5.4%     -29.1%
+strscan       -2.2%     -35.6%
+
+Phase 1a on its own contributes almost nothing (±2%, and matrix's -5.4% is its only existing gain),
+so the -32% / -23% / -27% in the main table was produced by Phase 2b, not by constant propagation.
+
+Differences from the previous record (opt/def percentages, 2026-12-13a → b)
+---------------------------------------------------------------------------
+case        a (Phase 2a)  b (Phase 2b)   change
+---------- -------------- -------------- ------
+arith           -0.4%         -32.4%      -32.0
+bits           -17.1%         -15.1%      +2.0
+branch         -10.7%         -23.0%      -12.3
+calls          -12.0%         -27.0%      -15.0
+fib             -0.7%          -1.1%      -0.4
+list           -59.9%         -59.6%      +0.3
+matrix         -35.2%         -32.2%      +3.0
+strscan        -38.9%         -36.3%      +2.6
+
+Only the three cases with non-leaf hot regions really moved: arith, branch, calls. The leaf-function hot regions of
+list/strscan/matrix were already maxed out by Phase 2a, and the b column differs from the a column by 0.3–3.0
+percentage points, which is run-to-run noise (15-round median, load 2.43 → 3.31), not a regression.
+fib is also non-leaf, but it barely moved; the reason is below.
+
+Static evidence: ldur/stur drops from "one pair per IR" to "only the callee-saved epilogue"
+-------------------------------------------------------------------------------------------
+Line counts of `ldur`/`stur` in the whole .s (including rt/lib and all user functions, not split by hot region):
+
+case      default  --opt
+---------- ------- ------
+arith         250     50
+bits          276     56
+branch        288     56
+calls         287     58
+fib           246     56
+list          307     58
+matrix        333     66
+strscan       335     56
+
+In Phase 2a the stack slots of non-leaf functions were left completely untouched; now the whole artifact has only the callee-saved
+accesses of the prologue/epilogue (plus a few spills in the x29 frame). arith's `main` is the most direct
+sample (non-leaf, contains `bl`):
+
+  default: ldur i;[mov #7; mul];mov #3;sdiv;ldur s;add;stur t;ldur s;… 34 instructions per round
+  --opt: cmp x8,x1; sdiv x11,x10,x1; add x10,x19,x11; eor x19,x19,x10;
+         add x8,x8,#1                                       about 20 instructions per round
+
+`i` is x8 (scratch), `s` is x19 (callee-saved, stored once at entry with `stur x19,[sp,#0]`),
+and there is not a single ldur/stur in the loop body. That is where the -32% comes from. calls' `main` is the same (`i` is in
+x20), and so is branch's driver.
+
+Leaf vs non-leaf functions: what is covered now
+-----------------------------------------------
+| case | hot function | leaf? | does Phase 2a cover the hot region | Phase 2b |
+|---|---|---|---|---|
+| list | `walk` | yes | yes (-59.9%) | still -59.6% (already maxed out) |
+| strscan | `scan` | yes | yes (-38.9%) | still -36.3% (already maxed out) |
+| matrix | `mul` | yes | yes (-35.2%) | still -32.2% (already maxed out) |
+| arith | `main` | no | **no** | **yes (-32.4%, new)** |
+| branch | `main` | no | **no** | **yes (-23.0%, new)** |
+| calls | `main` | no | **no** | **yes (-27.0%, new)** |
+| bits | `main` (+ leaf `lfsr`/`pop16`) | no | only the called leaf functions | `main` comes in too, but only from -17.1 to -15.1 |
+| fib | `fib` (recursive) | no | no | the code changed, the time did not (-1.1%) |
+
+`main` in bits really does get registers now (x19/x20/x21/x22, not a single ldur/stur left in the loop body,
+and the driver drops from 32 instructions to about 23), but there are still 2 `bl` per round, each requiring
+the `mov x0,x19; bl; mov x8,x0; mov x19,x8` argument/return shuffle, plus the callee's own
+`stp/ldp` — the saved stack accesses are cancelled by this shuffling, so the total time stays around -15%.
+fib is even more extreme: `--opt` shrinks the whole function from 801 lines to 712, puts `n` in x19 and the first recursive
+result in x20, but every call adds 2 callee-saved `stur`, and every return path adds 2 more
+`ldur`, which exactly cancels the saved slot accesses. 48 million calls wipe out the static gain — which also shows
+that "static line count" is not the cost metric for this case.
+
+The biggest gap left
+--------------------
+By zincar-opt/O2 (the lower this column the better):
+
+1. **calls 7.78×, still the biggest gap, and it is an inlining gap.** Phase 2b moved the driver's
+   `acc`/`i` into registers (-27%), but clang -O2 inlines all of `g1/g2/g3/mix4` and
+   reduces the even/odd mutual recursion to a parity test, further constant-folding the whole computation under fixed inputs —
+   4.34 ms is already hugging the ~1.9 ms process startup floor. Subtract the floor and pure compute is still about 13×.
+   This needs Phase 3 inlining; neither regalloc nor constant propagation can make up for it.
+2. **list 2.88×.** Down from the default 6.9×O2; what remains is the three memory
+   fields `out.sum/max/count`: `walk` still does `ldr/str [x10]/[x10,#8]` per node, while O2 keeps sum in a register and
+   moves max/count out of the repeated loop entirely. This is the target for alias/escape information (Phase 5);
+   under the current conservative rules, a field cannot be cached whenever the pointer might alias.
+3. **strscan 2.45×.** `buf`/`i`/`out`/`inword` are already in x8/x12/x11/x13,
+   and everything left is Phase 4: the `||` short-circuit chain is lowered to `cset` + `mov #0; cmp; cset ne`
+   (3 extra instructions per `==`), `buf+i` is recomputed per byte, and each of `out.bytes/lines/words`
+   is loaded/added/stored once per byte. Address recurrence + short-circuit simplification can cut both classes at once.
+4. **matrix 1.30×.** Already the case closest to O2 after --opt, but each element still has 4
+   addressing `mul` (`i*256`, `k*256`, `*8`), and `i` and `j` are still in x29 slots
+   (`ldur x0,[x29,#-32]`, `ldur x1,[x29,#-48]` are still inside the k loop) — that is register
+   pressure + no induction variable recurrence, a direct target for Phase 4.
+5. **arith 1.43×, fib 1.83×, bits 1.72×.** arith's hot region is fully in registers now,
+   what remains is the `sdiv`/`msub` of `/3`, `%13` (Phase 4 constant division); fib is recursion overhead
+   (Phase 3 tail call/inlining, or cost modeling for callee-saved); bits is `pop16`'s
+   bit-by-bit loop plus two calls per round (inlining).
+
+One-line ranking: **calls → inlining (Phase 3); list → alias/escape (Phase 5);
+strscan/matrix → address recurrence and strength reduction (Phase 4); arith/bits/fib → constant division,
+inlining, call overhead.**
+
+Honest limits
+-------------
+- 15-round median, no confidence interval. Three 15-round runs were done the same day: main table load 3.31, attribution run
+  2.45, another main-table run 2.85. That main-table run's absolute numbers (arith 252.41 ms) are 36% higher than here,
+  while the opt/def ratio (-30.7%) differs from here (-32.4%) by only 1.7 percentage points —
+  showing that absolute numbers drift 20%+ with machine-wide load while ratios stay stable. Only look at ratios within the same run, and do not treat ±3%
+  as significant.
+- All inputs are fixed. clang -O2 can constant-propagate/inline fixed inputs over the whole program, and a real program reading
+  data from stdin/files does not get that information; calls/arith's O2 ratios are therefore skewed high.
+  calls' 4.34 ms is already close to the startup floor, and the 13× after subtracting the floor is the real pure compute difference.
+- Only macos-aarch64. The x86-64 backend has no Phase 2b, so the opt numbers here do not apply.
+- `--opt` is still off by default; default IR / assembly / third-generation hash are unchanged (04518a41b263bc4e…),
+  and this document only measures gains.
+- Process startup (dyld + loading) of about 1.9 ms is included in every number, and part of the opt/O2 of small programs
+  is that shared floor.
+- The static profile in `DISASM.md` is still on the 2026-12-12 (pre-Phase 2a) basis, while the
+  ldur/stur counts here are compiled and counted now (whole .s, including rt/lib); the two cannot be compared directly.
+
+Reproduce
+---------
+PY=python3.12 ./tools/bootstrap.py
+bin/zincar run experiments/bench/run.zcr -- --rounds=15
+bin/zincar run experiments/bench/run.zcr -- --rounds=15 --with-no-regalloc   # the two attribution columns

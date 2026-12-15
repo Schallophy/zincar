@@ -1,0 +1,613 @@
+// codegen.zcr — S3f: the lowering layer (AST -> IR).
+//
+// Replaces tests/codegen.sh. After the freeze the Python codegen is no longer
+// the reference. The judge is: golden IR for valid sources, golden diagnostics
+// for bad semantics, a lossless zincar-ir round trip, and size/determinism.
+//
+// Include expansion uses zincar-flat; Python only compiles the seed.
+
+include "lib/suite.zcr";
+
+const OUT_CAP = 1048576;
+const GOLD_CAP = 1048576;
+const ERR_CAP = 65536;
+const CAS_CAP = 4194304;
+
+// ---------------------------------------------------------------------------
+// Suite-local helpers.
+
+fn cg_env(envb, env, path, update) i64 {
+    var q = tst_append(envb, 0, "PATH=");
+    q = tst_append(envb, q, path);
+    put8(envb + q, 0);
+    let p1 = q + 1;
+    put64(env, envb);
+    if (update != 0) {
+        q = tst_append(envb, p1, "UPDATE=1");
+        put8(envb + q, 0);
+        put64(env + 8, envb + p1);
+        put64(env + 16, 0);
+        return q + 1;
+    }
+    put64(env + 8, 0);
+    return p1;
+}
+
+fn cg_update(sp) i64 {
+    let argc = zcr_argc(sp);
+    let envp = sp + 16 + argc * 8;
+    var i = 0;
+    while (get64(envp + i * 8) != 0) {
+        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn cg_err(argv, envp, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return (127 << 32); }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        let devnull = sys_open("/dev/null", 1);
+        if (devnull >= 0) {
+            sys_dup2(devnull, 1);
+            if (devnull != 1) { sys_close(devnull); }
+        }
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tst_wait(pid) << 32) | total;
+}
+
+fn cg_norm(buf, n, scratch) i64 {
+    let m = zcr_strlen(scratch);
+    var i = 0;
+    var o = 0;
+    while (i < n) {
+        if (i + m <= n && tst_eq(buf + i, m, scratch, m) == 1) {
+            o = tst_appendn(buf, o, "<TMP>", 5);
+            i = i + m;
+        } else {
+            put8(buf + o, get8(buf + i));
+            i = i + 1;
+            o = o + 1;
+        }
+    }
+    put8(buf + o, 0);
+    return o;
+}
+
+fn cg_set(dst, s) i64 {
+    let q = tst_append(dst, 0, s);
+    put8(dst + q, 0);
+    return q;
+}
+
+fn cg_line_start(p, n, at) i64 {
+    var i = at;
+    while (i > 0 && get8(p + i - 1) != 10) { i = i - 1; }
+    return i;
+}
+
+fn cg_line_end(p, n, at) i64 {
+    var i = at;
+    while (i < n && get8(p + i) != 10) { i = i + 1; }
+    return i;
+}
+
+fn cg_diff(got, n, want, m) {
+    var lim = n;
+    if (m < lim) { lim = m; }
+    var i = 0;
+    while (i < lim && get8(got + i) == get8(want + i)) { i = i + 1; }
+    var ln = 1;
+    var k = 0;
+    while (k < i) {
+        if (get8(got + k) == 10) { ln = ln + 1; }
+        k = k + 1;
+    }
+    tst_out("      first difference at line ");
+    tst_putn(ln);
+    tst_out("\n");
+    if (i < n) {
+        let s = cg_line_start(got, n, i);
+        let e = cg_line_end(got, n, s);
+        tst_out("      got:  ");
+        tst_outn(got + s, e - s);
+        tst_out("\n");
+    }
+    if (i < m) {
+        let s = cg_line_start(want, m, i);
+        let e = cg_line_end(want, m, s);
+        tst_out("      want: ");
+        tst_outn(want + s, e - s);
+        tst_out("\n");
+    }
+    return 0;
+}
+
+fn cg_golden(st, name, rel, got, n, env, update) i64 {
+    let gp = alloc(1024);
+    tst_cat(gp, "tests/golden/codegen/", rel);
+    if (update != 0) {
+        if (tst_write_n(gp, got, n, env) != 0) {
+            tst_bad(st, "cannot update the golden");
+            return 0;
+        }
+        let d = alloc(1024);
+        tst_cat(d, name, ": golden updated");
+        tst_ok(st, d);
+        return 0;
+    }
+    let want = alloc(GOLD_CAP);
+    let m = tst_read(gp, want, GOLD_CAP - 1);
+    if (m < 0) {
+        let d = alloc(1024);
+        tst_cat(d, name, ": missing golden");
+        tst_bad(st, d);
+        return 0;
+    }
+    if (tst_eq(got, n, want, m) == 1) {
+        tst_ok(st, name);
+        return 0;
+    }
+    let d = alloc(1024);
+    tst_cat(d, name, ": differs from golden");
+    tst_bad(st, d);
+    cg_diff(got, n, want, m);
+    return 0;
+}
+
+fn cg_shell(st, tools, scratch, src, out, desc, env, tflag) i64 {
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "s.cas");
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    // These compiler stages use the 64 MiB IR arena, not the app stack.
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    let buf = alloc(CAS_CAP);
+    let r = tst_capture_all(av, env, buf, CAS_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, desc);
+        tst_indent(buf, tst_len(r));
+        return 0;
+    }
+    let cn = tst_len(r);
+    if (tst_write_n(cas, buf, cn, env) != 0) {
+        tst_bad(st, "cannot write the assembly");
+        return 0;
+    }
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let r2 = tst_capture_all(aav, env, buf, CAS_CAP - 1);
+    if (tst_code(r2) != 0) {
+        tst_bad(st, desc);
+        tst_indent(buf, tst_len(r2));
+        return 0;
+    }
+    if (tst_write_n(out, buf, tst_len(r2), env) != 0 || tst_chmod_x(out) != 0) {
+        tst_bad(st, "cannot write the shell");
+        return 0;
+    }
+    return 1;
+}
+
+fn cg_pre(st, flat, src, dst, env, errb, errcap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, flat);
+    put64(av + 8, src);
+    put64(av + 16, 0);
+    let sbuf = alloc(OUT_CAP);
+    let r = tst_capture(av, env, sbuf, OUT_CAP - 1);
+    if (tst_code(r) != 0) {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(tst_basename(src));
+        tst_out(": expansion failed\n");
+        return 0;
+    }
+    if (tst_write_n(dst, sbuf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the expanded source");
+        return 0;
+    }
+    return 1;
+}
+
+fn cg_one(st, gen, src, name, rel, gotpath, env, update, out, cap, errb, errcap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, gen);
+    put64(av + 8, src);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) != 0) {
+        let er = cg_err(av, env, errb, errcap);
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(name);
+        tst_out(": lowering failed (exit ");
+        tst_putn(tst_code(r));
+        tst_out("): ");
+        tst_outn(errb, tst_first_line(errb, tst_len(er)));
+        tst_out("\n");
+        return 0;
+    }
+    if (gotpath != 0) {
+        tst_write_n(gotpath, out, tst_len(r), env);
+    }
+    cg_golden(st, name, rel, out, tst_len(r), env, update);
+    return 0;
+}
+
+fn cg_reject(st, gen, src, label, rel, scratch, env, update, errb, errcap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, gen);
+    put64(av + 8, src);
+    put64(av + 16, 0);
+    let r = cg_err(av, env, errb, errcap);
+    if (tst_code(r) == 0) {
+        let d = alloc(1024);
+        tst_cat(d, label, ": accepted");
+        tst_bad(st, d);
+        return 0;
+    }
+    if (tst_code(r) != 1) {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": expected diagnostic exit 1; got ");
+        tst_putn(tst_code(r));
+        tst_out("\n");
+        tst_indent(errb, tst_len(r));
+        return 0;
+    }
+    let n = cg_norm(errb, tst_len(r), scratch);
+    let d = alloc(1024);
+    tst_cat(d, label, " (diagnostic)");
+    cg_golden(st, d, rel, errb, n, env, update);
+    return 0;
+}
+
+// Lower src into dst without a golden comparison.
+fn cg_gen_to(st, gen, src, dst, env, out, cap, errb, errcap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, gen);
+    put64(av + 8, src);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) != 0) {
+        let er = cg_err(av, env, errb, errcap);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(tst_basename(src));
+        tst_out(": lowering failed (exit ");
+        tst_putn(tst_code(r));
+        tst_out("): ");
+        tst_outn(errb, tst_first_line(errb, tst_len(er)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    if (tst_write_n(dst, out, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the IR");
+        return 0;
+    }
+    return 1;
+}
+
+// sha256 of file, compared with the golden hash file.
+fn cg_hash(st, sha, file, name, rel, env, update, out, cap, errb, errcap) i64 {
+    let av = alloc(3 * 8);
+    put64(av + 0, sha);
+    put64(av + 8, file);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) != 0) {
+        let d = alloc(1024);
+        tst_cat(d, name, ": sha256 failed");
+        tst_bad(st, d);
+        return 0;
+    }
+    cg_golden(st, name, rel, out, tst_len(r), env, update);
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: codegen.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let update = cg_update(sp);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(8192);
+    let env = alloc(24);
+    cg_env(envb, env, path, update);
+
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+    let flat = alloc(1024);
+    tst_path(flat, scratch, "zincar-flat");
+    let gen = alloc(1024);
+    tst_path(gen, scratch, "zincar-gen");
+    let ir = alloc(1024);
+    tst_path(ir, scratch, "zincar-ir");
+    let sha = alloc(1024);
+    tst_path(sha, scratch, "sha256");
+
+    let out = alloc(OUT_CAP);
+    let errb = alloc(ERR_CAP);
+    let rel = alloc(1024);
+
+    tst_out("[1/6] Build: seed1 / seed-as -> zincar-flat / zincar-gen / zincar-ir\n");
+    if (cg_shell(st, tools, scratch, "compiler/flat.zcr", flat, "zincar flat/gen/ir or seed tool build failed", env, tflag) == 0 ||
+        cg_shell(st, tools, scratch, "compiler/gen.zcr", gen, "zincar flat/gen/ir or seed tool build failed", env, tflag) == 0 ||
+        cg_shell(st, tools, scratch, "compiler/irprint.zcr", ir, "zincar flat/gen/ir or seed tool build failed", env, tflag) == 0 ||
+        cg_shell(st, tools, scratch, "tools/sha256.zcr", sha, "tools/sha256.zcr build failed", env, tflag) == 0) {
+        return tst_summary(st, "S3F");
+    }
+    tst_ok(st, "Fallback layer tool ready");
+
+    let flatout = alloc(1024);
+    tst_path(flatout, scratch, "flat.zcr");
+    let gotir = alloc(1024);
+    tst_path(gotir, scratch, "got.ir");
+
+    tst_out("[2/6] golden: all examples .zcr\n");
+    let examples = alloc(7 * 8);
+    put64(examples + 0, "bits.zcr");
+    put64(examples + 8, "fib.zcr");
+    put64(examples + 16, "gcd.zcr");
+    put64(examples + 24, "hello.zcr");
+    put64(examples + 32, "logic.zcr");
+    put64(examples + 40, "sum.zcr");
+    put64(examples + 48, "wc.zcr");
+
+    var i = 0;
+    while (i < 7) {
+        let name = get64(examples + i * 8);
+        let file = alloc(1024);
+        tst_path(file, "examples", name);
+        let base = alloc(64);
+        var bq = 0;
+        while (get8(name + bq) != 0 && get8(name + bq) != 46) {
+            put8(base + bq, get8(name + bq));
+            bq = bq + 1;
+        }
+        put8(base + bq, 0);
+        let relir = alloc(1024);
+        var rq = tst_cat(relir, "ir/", base);
+        rq = tst_append(relir, rq, ".ir");
+        put8(relir + rq, 0);
+        if (zcr_strcmp(name, "hello.zcr") == 0 || zcr_strcmp(name, "wc.zcr") == 0) {
+            if (cg_pre(st, flat, file, flatout, env, errb, ERR_CAP - 1) != 0) {
+                let dn = alloc(1024);
+                tst_cat(dn, name, " (after expansion)");
+                cg_one(st, gen, flatout, dn, relir, 0, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+            }
+        } else {
+            cg_one(st, gen, file, name, relir, 0, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+        }
+        i = i + 1;
+    }
+
+    // Lock down declaration-order tags, canonical unused words and sret.
+    let enumsrc = alloc(1024);
+    tst_path(enumsrc, scratch, "result.zcr");
+    tst_write_str(enumsrc, "enum R { Pair(i64, i64), One(i64) }\nfn make(v: i64) R { return R.One(v); }\nfn main() { match (make(42)) { case One(x) { return x; } case Pair(a,b) { return a+b; } } }\n", env);
+    cg_set(rel, "ir/result.ir");
+    cg_one(st, gen, enumsrc, "enum tag, payload words and sret", rel, 0, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let constsrc = alloc(1024);
+    tst_path(constsrc, scratch, "const.zcr");
+    tst_write_str(constsrc, "const SRC_CAP = 262144;\nconst KB = 1024;\nconst BUF_CAP = 256 * KB;\n\nfn main() {\n    let p = alloc(BUF_CAP);\n    put8(p, 65);\n    let n = SRC_CAP - 262144;\n    return get8(p) + n;\n}\n", env);
+    cg_set(rel, "ir/const.ir");
+    cg_one(st, gen, constsrc, "const: alloc accepts constant expressions", rel, gotir, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let gn = tst_read(gotir, out, OUT_CAP - 1);
+    if (tst_find(out, gn, "SRC_CAP") >= 0 || tst_find(out, gn, "BUF_CAP") >= 0) {
+        tst_bad(st, "const: leftover constant name in IR");
+    } else {
+        tst_ok(st, "const: IR contains only numbers");
+    }
+
+    tst_out("[3/6] scale: the compiler compiles itself (hash golden)\n");
+    let astsrc = alloc(1024);
+    tst_path(astsrc, "compiler", "astdump.zcr");
+    let astflat = alloc(1024);
+    tst_path(astflat, scratch, "ast.zcr");
+    if (cg_pre(st, flat, astsrc, astflat, env, errb, ERR_CAP - 1) != 0) {
+        let astir = alloc(1024);
+        tst_path(astir, scratch, "ast.ir");
+        if (cg_gen_to(st, gen, astflat, astir, env, out, OUT_CAP - 1, errb, ERR_CAP - 1) != 0) {
+            cg_set(rel, "scale/astdump.sha256");
+            cg_hash(st, sha, astir, "astdump.zcr expansion (sha256)", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+        }
+    }
+    let gensrc = alloc(1024);
+    tst_path(gensrc, "compiler", "gen.zcr");
+    let genflat = alloc(1024);
+    tst_path(genflat, scratch, "gen.zcr");
+    if (cg_pre(st, flat, gensrc, genflat, env, errb, ERR_CAP - 1) != 0) {
+        let genir = alloc(1024);
+        tst_path(genir, scratch, "gen.ir");
+        if (cg_gen_to(st, gen, genflat, genir, env, out, OUT_CAP - 1, errb, ERR_CAP - 1) != 0) {
+            cg_set(rel, "scale/gen.sha256");
+            cg_hash(st, sha, genir, "gen.zcr expansion (sha256)", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+        }
+    }
+
+    tst_out("[4/6] what should be rejected must be rejected; diagnostics match golden\n");
+    let neg = alloc(1024);
+    tst_path(neg, scratch, "neg.zcr");
+    let relerr = alloc(1024);
+
+    tst_write_str(neg, "fn main() {\n    return 1 + y;\n}\n", env);
+    cg_set(relerr, "err/undef.err");
+    cg_reject(st, gen, neg, "undefined variable", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn main() {\n    let x = 1;\n    let x = 2;\n    return x;\n}\n", env);
+    cg_set(relerr, "err/dup.err");
+    cg_reject(st, gen, neg, "duplicate definition in the same scope", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn main() {\n    let x = 1;\n    x = 2;\n    return x;\n}\n", env);
+    cg_set(relerr, "err/letassign.err");
+    cg_reject(st, gen, neg, "let cannot be reassigned", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn f(a) {\n    a = 1;\n    return a;\n}\nfn main() { return 0; }\n", env);
+    cg_set(relerr, "err/readonly.err");
+    cg_reject(st, gen, neg, "argument is read-only", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn main() {\n    break;\n    return 0;\n}\n", env);
+    cg_set(relerr, "err/break.err");
+    cg_reject(st, gen, neg, "break not inside loop", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn main() {\n    continue;\n    return 0;\n}\n", env);
+    cg_set(relerr, "err/continue.err");
+    cg_reject(st, gen, neg, "continue not inside a loop", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn main() {\n    return nope(1);\n}\n", env);
+    cg_set(relerr, "err/undef_fn.err");
+    cg_reject(st, gen, neg, "undefined function", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn add(a, b) { return a + b; }\nfn main() {\n    return add(1);\n}\n", env);
+    cg_set(relerr, "err/arity.err");
+    cg_reject(st, gen, neg, "wrong number of function arguments", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn f(n) {\n    let p = alloc(n);\n    return p;\n}\nfn main() { return 0; }\n", env);
+    cg_set(relerr, "err/alloc_dyn.err");
+    cg_reject(st, gen, neg, "alloc size must be a literal or constant", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn main() {\n    let p = alloc(0);\n    return p;\n}\n", env);
+    cg_set(relerr, "err/alloc_zero.err");
+    cg_reject(st, gen, neg, "alloc size must be positive", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn main() {\n    let x = put8(0, 1);\n    return x;\n}\n", env);
+    cg_set(relerr, "err/void_expr.err");
+    cg_reject(st, gen, neg, "A call with no return value cannot be used as an expression", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn f() { return 1; }\nfn f() { return 2; }\nfn main() { return 0; }\n", env);
+    cg_set(relerr, "err/dup_fn.err");
+    cg_reject(st, gen, neg, "Duplicate function definition", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn alloc(n) { return n; }\nfn main() { return 0; }\n", env);
+    cg_set(relerr, "err/builtin.err");
+    cg_reject(st, gen, neg, "builtin function cannot be defined", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "const A = 1;\nconst A = 2;\nfn main() { return 0; }\n", env);
+    cg_set(relerr, "err/const_dup.err");
+    cg_reject(st, gen, neg, "duplicate const definition", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "const A = B;\nfn main() { return A; }\n", env);
+    cg_set(relerr, "err/const_undef.err");
+    cg_reject(st, gen, neg, "const reference undefined", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "const f = 1;\nfn f() { return 0; }\n", env);
+    cg_set(relerr, "err/const_fn.err");
+    cg_reject(st, gen, neg, "const has the same name as a function", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "const A = \"x\";\nfn main() { return 0; }\n", env);
+    cg_set(relerr, "err/const_str.err");
+    cg_reject(st, gen, neg, "const cannot be a string", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn main() {\n    const A = 1;\n    return A;\n}\n", env);
+    cg_set(relerr, "err/const_nested.err");
+    cg_reject(st, gen, neg, "'const is only allowed at the top level'", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_out("[5/6] Artifact must be canonical IR (lossless zincar-ir round-trip)\n");
+    let canon = alloc(1024);
+    put64(canon + 0, "fib");
+    put64(canon + 8, "sum");
+    put64(canon + 16, "logic");
+    i = 0;
+    while (i < 3) {
+        let base = get64(canon + i * 8);
+        let src = alloc(1024);
+        tst_path(src, "examples", base);
+        let q = zcr_strlen(src);
+        put8(src + q, 46);
+        put8(src + q + 1, 122);
+        put8(src + q + 2, 99);
+        put8(src + q + 3, 114);
+        put8(src + q + 4, 0);
+        let irf = alloc(1024);
+        tst_path(irf, scratch, base);
+        let q2 = zcr_strlen(irf);
+        put8(irf + q2, 46);
+        put8(irf + q2 + 1, 105);
+        put8(irf + q2 + 2, 114);
+        put8(irf + q2 + 3, 0);
+        let av = alloc(4 * 8);
+        put64(av + 0, gen);
+        put64(av + 8, src);
+        put64(av + 16, 0);
+        let r = tst_capture(av, env, out, OUT_CAP - 1);
+        if (tst_code(r) != 0 || tst_write_n(irf, out, tst_len(r), env) != 0) {
+            tst_bad(st, "cannot lower the canonical sample");
+        } else {
+            put64(av + 0, ir);
+            put64(av + 8, irf);
+            let r2 = tst_capture(av, env, out, OUT_CAP - 1);
+            let want = alloc(OUT_CAP);
+            let wn = tst_read(irf, want, OUT_CAP - 1);
+            if (tst_code(r2) == 0 && tst_eq(out, tst_len(r2), want, wn) == 1) {
+                let d = alloc(1024);
+                tst_cat(d, base, ".ir roundtrip lossless");
+                tst_ok(st, d);
+            } else {
+                tst_bad(st, "artifact is not in canonical form");
+            }
+        }
+        i = i + 1;
+    }
+
+    tst_out("[6/6] Determinism: same input twice\n");
+    let logic = alloc(1024);
+    tst_path(logic, "examples", "logic.zcr");
+    let d1 = alloc(OUT_CAP);
+    let d2 = alloc(OUT_CAP);
+    let av = alloc(4 * 8);
+    put64(av + 0, gen);
+    put64(av + 8, logic);
+    put64(av + 16, 0);
+    let r1 = tst_capture(av, env, d1, OUT_CAP - 1);
+    let r2 = tst_capture(av, env, d2, OUT_CAP - 1);
+    if (tst_eq(d1, tst_len(r1), d2, tst_len(r2)) == 1) {
+        tst_ok(st, "Two builds are byte-for-byte identical");
+    } else {
+        tst_bad(st, "Generated results differ between the two runs");
+    }
+
+    return tst_summary(st, "S3F");
+}

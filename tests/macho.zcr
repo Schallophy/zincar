@@ -1,0 +1,390 @@
+// macho.zcr — L2b: Mach-O x86-64 packaging.
+//
+// Replaces tests/macho.sh.
+//
+//   1. golden: the Mach-O sha256 of each fixed IR;
+//   2. structure: tests/lib/macho_lief.py checks field by field (optional dependency,
+//      skipped and counted when LIEF is absent);
+//   3. default target / unknown target: golden hash + golden diagnostics;
+//   4. the artifact still does not run: the Linux kernel does not accept Mach-O.
+
+include "lib/suite.zcr";
+include "../lib/env.zcr";
+
+const IR_CAP = 1048576;
+const HASH_CAP = 256;
+
+fn mc_str_is(p, lit) i64 {
+    return tst_eq(p, zcr_strlen(p), lit, zcr_strlen(lit));
+}
+
+fn mc_has(buf, n, s) i64 {
+    if (tst_find(buf, n, s) >= 0) { return 1; }
+    return 0;
+}
+
+fn mc_hash(sha, path, out, env) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, sha);
+    put64(av + 8, path);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, HASH_CAP - 1);
+    if (tst_code(r) != 0) { return 0 - 1; }
+    let n = tst_trim_nl(out, tst_len(r));
+    put8(out + n, 0);
+    return n;
+}
+
+fn mc_build_sha(z1, zas, tflag, cas, bin, env, buf, cap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, "tools/sha256.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    var r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(cas, buf, tst_len(r), env) != 0) { return 0; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(bin, buf, tst_len(r), env) != 0) { return 0; }
+    if (tst_chmod_x(bin) != 0) { return 0; }
+    return 1;
+}
+
+// Compare got (hash text) against the golden file, or update it.
+fn mc_cmp_hash(st, name, got, golden, bytes, env, upd, gbuf, gcap) i64 {
+    if (upd == 1) {
+        tst_mkdir_parent(golden);
+        let wb = alloc(256);
+        var wp = tst_append(wb, 0, got);
+        put8(wb + wp, 10);
+        if (tst_write_n(golden, wb, wp + 1, env) != 0) {
+            tst_bad(st, "cannot update the golden");
+            return 0;
+        }
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out(name);
+        tst_out(": golden updated (");
+        tst_putn(bytes);
+        tst_out(" bytes)\n");
+        return 0;
+    }
+    let gbuf_p = gbuf;
+    var gn = tst_read(golden, gbuf_p, gcap);
+    gn = tst_trim_nl(gbuf_p, gn);
+    put8(gbuf_p + gn, 0);
+    let hn = zcr_strlen(got);
+    if (gn >= 0 && gn == hn && tst_eq(gbuf_p, gn, got, hn) == 1) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out(name);
+        tst_out(": ");
+        tst_putn(bytes);
+        tst_out(" bytes\n");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(name);
+        tst_out(": Mach-O hash differs (got ");
+        tst_out(got);
+        tst_out(")\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+// Build <name>.m from ir through the backend and the assembler.
+fn mc_cmp_macho(st, zbe, zas, sha, scratch, ir, tflag, env, buf, cap, rdbuf, cas, bin, name, cav, upd, gbuf, gcap) i64 {
+    var p = tst_append(cas, 0, scratch);
+    put8(cas + p, 47); p = p + 1;
+    p = tst_append(cas, p, name);
+    p = tst_append(cas, p, ".cas");
+    put8(cas + p, 0);
+    p = tst_append(bin, 0, scratch);
+    put8(bin + p, 47); p = p + 1;
+    p = tst_append(bin, p, name);
+    p = tst_append(bin, p, ".m");
+    put8(bin + p, 0);
+
+    put64(cav + 0, zbe);
+    put64(cav + 8, ir);
+    put64(cav + 16, tflag);
+    put64(cav + 24, 0);
+    var r = tst_capture(cav, env, buf, cap);
+    if (tst_code(r) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(name);
+        tst_out(": backend rejected\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    if (tst_write_n(cas, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the assembly");
+        return 0;
+    }
+    put64(cav + 0, zas);
+    put64(cav + 8, cas);
+    put64(cav + 16, tflag);
+    put64(cav + 24, 0);
+    r = tst_capture(cav, env, buf, cap);
+    if (tst_code(r) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(name);
+        tst_out(": assembly failed\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    if (tst_write_n(bin, buf, tst_len(r), env) != 0 || tst_chmod_x(bin) != 0) {
+        tst_bad(st, "cannot write the Mach-O");
+        return 0;
+    }
+
+    let bytes = tst_read(bin, rdbuf, cap);
+    let h = alloc(HASH_CAP);
+    if (mc_hash(sha, bin, h, env) != 64) {
+        tst_bad(st, "cannot hash the Mach-O");
+        return 0;
+    }
+    let golden = alloc(1024);
+    var g = tst_append(golden, 0, "tests/golden/macho/x86_64/macho/");
+    g = tst_append(golden, g, name);
+    g = tst_append(golden, g, ".sha256");
+    put8(golden + g, 0);
+    return mc_cmp_hash(st, name, h, golden, bytes, env, upd, gbuf, gcap);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: macho.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+    var skipped = 0;
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zbe = alloc(1024);
+    tst_path(zbe, tools, "zincar-be");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", "macos-x86_64");
+
+    let buf = alloc(IR_CAP);
+    let rbuf = alloc(IR_CAP);
+    let gbuf = alloc(65536);
+    let cas = alloc(1024);
+    let bin = alloc(1024);
+    let cav = alloc(6 * 8);
+    let upd = env_get(sp, "UPDATE") == "1";
+
+    let shacas = alloc(1024);
+    tst_path(shacas, scratch, "sha256.cas");
+    let shabin = alloc(1024);
+    tst_path(shabin, scratch, "sha256.bin");
+
+    tst_out("[1/5] Build: seed1 / seed-as -> zincar-be / zincar-as\n");
+    var built = 0;
+    if (sys_access(z1, 0) == 0 && sys_access(zbe, 0) == 0 && sys_access(zas, 0) == 0) {
+        // The fixtures are Mach-O, but the hashing tool runs on this host.
+        let host = alloc(256);
+        tst_cat(host, "--target=", target);
+        built = mc_build_sha(z1, zas, host, shacas, shabin, env, buf, IR_CAP - 1);
+    }
+    if (built == 0) {
+        tst_bad(st, "seed / zincar tool build failed");
+        return tst_summary(st, "L2B");
+    }
+    tst_ok(st, "zincar tool ready (Python only compiles the seed)");
+
+    tst_out("[2/5] golden: the two Mach-O sides no longer compare Python, only the expected hash\n");
+    let irs = alloc(8 * 8);
+    put64(irs + 0, "examples/buf.ir");
+    put64(irs + 8, "examples/fib.ir");
+    put64(irs + 16, "examples/fib10.ir");
+    put64(irs + 24, "examples/hello.ir");
+    put64(irs + 32, "examples/loopalloc.ir");
+    put64(irs + 40, "examples/mem.ir");
+    put64(irs + 48, "examples/sum.ir");
+    put64(irs + 56, "examples/sum10.ir");
+    var i = 0;
+    while (i < 8) {
+        let file = get64(irs + i * 8);
+        let b = tst_basename(file);
+        var bn = zcr_strlen(b);
+        if (bn > 3) { bn = bn - 3; }
+        let name = alloc(64);
+        zcr_memcpy(name, b, bn);
+        put8(name + bn, 0);
+        mc_cmp_macho(st, zbe, zas, shabin, scratch, file, tflag, env, buf, IR_CAP - 1, rbuf, cas, bin, name, cav, upd, gbuf, 65535);
+        i = i + 1;
+    }
+
+    tst_out("[3/5] file(1) recognizes it as Mach-O\n");
+    let have_file = sys_access("/usr/bin/file", 0) == 0;
+    let names = alloc(8 * 8);
+    put64(names + 0, "hello");
+    put64(names + 8, "fib");
+    put64(names + 16, "mem");
+    put64(names + 24, "loopalloc");
+    put64(names + 32, "sum10");
+    i = 0;
+    while (i < 5) {
+        let name = get64(names + i * 8);
+        var p = tst_append(bin, 0, scratch);
+        put8(bin + p, 47); p = p + 1;
+        p = tst_append(bin, p, name);
+        p = tst_append(bin, p, ".m");
+        put8(bin + p, 0);
+        let sz = tst_read(bin, rbuf, IR_CAP - 1);
+        if (sz > 0) {
+            if (have_file == 1) {
+                let fav = alloc(4 * 8);
+                put64(fav + 0, "/usr/bin/file");
+                put64(fav + 8, "-b");
+                put64(fav + 16, bin);
+                put64(fav + 24, 0);
+                let fr = tst_capture(fav, env, buf, 1023);
+                let dn = tst_trim_nl(buf, tst_len(fr));
+                if (mc_has(buf, dn, "Mach-O 64-bit") == 1 && mc_has(buf, dn, "x86_64") == 1 &&
+                    mc_has(buf, dn, "executable") == 1) {
+                    put64(st, get64(st) + 1);
+                    tst_out("  \x1b[32m✓\x1b[0m ");
+                    tst_out(name);
+                    tst_out(": ");
+                    tst_outn(buf, dn);
+                    tst_out("\n");
+                } else {
+                    tst_out("  \x1b[31m✗\x1b[0m ");
+                    tst_out(name);
+                    tst_out(": file says it is ");
+                    tst_outn(buf, dn);
+                    tst_out("\n");
+                    put64(st + 8, get64(st + 8) + 1);
+                }
+            } else {
+                skipped = skipped + 1;
+                tst_out("  \x1b[33m-\x1b[0m ");
+                tst_out(name);
+                tst_out(": file(1) not found\n");
+            }
+        }
+        i = i + 1;
+    }
+
+    tst_out("[4/5] LIEF checks structures field by field + independently verifies signatures\n");
+    let lief = alloc(1024);
+    var have_lief = 0;
+    let pcands = alloc(6 * 8);
+    put64(pcands + 0, py);
+    put64(pcands + 8, "/tmp/liefenv/bin/python");
+    put64(pcands + 16, "python3.11");
+    put64(pcands + 24, "python3.12");
+    put64(pcands + 32, "python3.10");
+    put64(pcands + 40, "python3.9");
+    i = 0;
+    while (i < 6 && have_lief == 0) {
+        let cand = get64(pcands + i * 8);
+        let av2 = alloc(5 * 8);
+        put64(av2 + 0, "/usr/bin/env");
+        put64(av2 + 8, cand);
+        put64(av2 + 16, "-c");
+        put64(av2 + 24, "import lief");
+        put64(av2 + 32, 0);
+        if (tst_run_quiet(av2, env) == 0) {
+            var q = tst_append(lief, 0, cand);
+            put8(lief + q, 0);
+            have_lief = 1;
+        }
+        i = i + 1;
+    }
+    if (have_lief == 0) {
+        skipped = skipped + 1;
+        tst_out("  \x1b[33m-\x1b[0m Without LIEF (optional dependency): structural validation is skipped -- install it and rerun to get a valid result\n");
+    } else {
+        let liav = alloc(4 * 8);
+        put64(liav + 0, lief);
+        put64(liav + 8, "tests/lib/macho_lief.py");
+        put64(liav + 16, scratch);
+        put64(liav + 24, 0);
+        if (tst_run(liav, env) == 0) {
+            put64(st, get64(st) + 1);
+        } else {
+            put64(st + 8, get64(st + 8) + 1);
+        }
+    }
+
+    tst_out("[5/5] default output / unknown target\n");
+    let def = alloc(1024);
+    tst_path(def, scratch, "def.elf");
+    put64(cav + 0, zas);
+    put64(cav + 8, "asm0/hello.cas");
+    put64(cav + 16, 0);
+    let dr = tst_capture(cav, env, buf, IR_CAP - 1);
+    var def_ok = 0;
+    if (tst_code(dr) == 0 && tst_write_n(def, buf, tst_len(dr), env) == 0) {
+        let h = alloc(HASH_CAP);
+        let hn = mc_hash(shabin, def, h, env);
+        var wn = tst_read("tests/golden/zincaras/x86_64/elf/hello.sha256", gbuf, 65535);
+        wn = tst_trim_nl(gbuf, wn);
+        put8(gbuf + wn, 0);
+        if (hn == 64 && wn == hn && tst_eq(gbuf, wn, h, hn) == 1) { def_ok = 1; }
+    }
+    if (def_ok == 1) {
+        tst_ok(st, "Default target == explicit linux-x86_64 (golden hash)");
+    } else {
+        tst_bad(st, "Default target hash differs");
+    }
+
+    let planerr = alloc(1024);
+    tst_path(planerr, scratch, "plan9.err");
+    put64(cav + 0, zas);
+    put64(cav + 8, "asm0/hello.cas");
+    put64(cav + 16, "--target=plan9");
+    put64(cav + 24, 0);
+    let ar = tst_capture_all(cav, env, buf, IR_CAP - 1);
+    let ac = tst_code(ar);
+    let an = tst_len(ar);
+    let gn = tst_read("tests/golden/macho/x86_64/err/unknown_target.err", gbuf, 65535);
+    if (ac == 2 && gn >= 0 && gn == an && tst_eq(gbuf, gn, buf, an) == 1) {
+        tst_ok(st, "Unknown target: exit 2, diagnostics match golden");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m Unknown target: exit=");
+        tst_putn(ac);
+        tst_out(", diagnostics differ\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    tst_out("\n");
+    if (tst_failed(st) == 0) {
+        tst_out("L2B PASS  (");
+        tst_putn(tst_passed(st));
+        tst_out(" items, ");
+        tst_putn(skipped);
+        tst_out(" skip)\n");
+        return 0;
+    }
+    tst_out("L2B FAIL  (");
+    tst_putn(tst_passed(st));
+    tst_out(" passed, ");
+    tst_putn(tst_failed(st));
+    tst_out(" failed, ");
+    tst_putn(skipped);
+    tst_out(" skipped)\n");
+    return 1;
+}

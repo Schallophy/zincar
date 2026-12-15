@@ -1,0 +1,691 @@
+// global.zcr — S16: global variables (spec/global-var.md).
+//
+// Replaces tests/global.sh. Reading, writing, cross-function visibility and
+// static initial values of a top-level `var g = ...;`. The section table is the
+// protagonist of this route: only with global variables does the assembler split
+// out a writable data section (Mach-O __DATA / the second ELF PT_LOAD), and an
+// artifact without global variables stays in the old layout (the self-host chain
+// relies on that to stay stable).
+//
+// Hosts that can actually run: macos-aarch64, macos-x86_64 (Rosetta); on
+// linux-x86_64 only the ELF structure is checked under macOS (two PT_LOAD,
+// permissions, page alignment).
+
+include "lib/suite.zcr";
+
+// dst = dir + "/" + name + suffix (NUL-terminated).
+fn gd_path(dst, dir, name, suffix) i64 {
+    var p = tst_path(dst, dir, name);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+// PATH plus PYTHONPATH=. (the frozen interpreter imports from the repo root).
+fn gd_env_py(buf, env, path) i64 {
+    var q = tst_append(buf, 0, "PATH=");
+    q = tst_append(buf, q, path);
+    put8(buf + q, 0);
+    let p1 = q + 1;
+    q = tst_append(buf, p1, "PYTHONPATH=.");
+    put8(buf + q, 0);
+    put64(env, buf);
+    put64(env + 8, buf + p1);
+    put64(env + 16, 0);
+    return q + 1;
+}
+
+fn gd_u16(p, o) i64 {
+    return get8(p + o) + get8(p + o + 1) * 256;
+}
+
+fn gd_u32(p, o) i64 {
+    return get8(p + o) + get8(p + o + 1) * 256 + get8(p + o + 2) * 65536 + get8(p + o + 3) * 16777216;
+}
+
+// The 16-byte Mach-O segment name matches exactly ("__DATA", not "__DATA_CONST").
+fn gd_segname_is(p, name) i64 {
+    var k = 0;
+    while (get8(name + k) != 0) {
+        if (get8(p + k) != get8(name + k)) { return 0; }
+        k = k + 1;
+    }
+    if (get8(p + k) != 0) { return 0; }
+    return 1;
+}
+
+// filesize of the __DATA segment of a 64-bit Mach-O, or -1.
+fn gd_macho_data_filesize(p, n) i64 {
+    if (n < 32) { return 0 - 1; }
+    if (gd_u32(p, 0) != 4277009103) { return 0 - 1; }   // 0xfeedfacf
+    let ncmds = gd_u32(p, 16);
+    var o = 32;
+    var i = 0;
+    while (i < ncmds && o + 8 <= n) {
+        let cmd = gd_u32(p, o);
+        let sz = gd_u32(p, o + 4);
+        if (sz < 8) { return 0 - 1; }
+        if (cmd == 25 && gd_segname_is(p + o + 8, "__DATA") != 0) {   // LC_SEGMENT_64
+            return get64(p + o + 48);
+        }
+        o = o + sz;
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+// p_filesz of the second PT_LOAD of an ELF, or -1.
+fn gd_elf_data_filesz(p, n) i64 {
+    if (n < 64) { return 0 - 1; }
+    let o = get64(p + 32) + gd_u16(p, 54);
+    if (o + 56 > n) { return 0 - 1; }
+    return get64(p + o + 32);
+}
+
+// Two PT_LOAD: text (r-x) and data (rw-), aligned, entry inside the text.
+fn gd_elf_ok(p, n) i64 {
+    if (n < 64) { return 0; }
+    if (get8(p) != 127 || get8(p + 1) != 69 || get8(p + 2) != 76 || get8(p + 3) != 70) { return 0; }
+    let phoff = get64(p + 32);
+    let phentsize = gd_u16(p, 54);
+    let phnum = gd_u16(p, 56);
+    let entry = get64(p + 24);
+    if (phnum != 2) { return 0; }
+    if (phoff + 2 * phentsize > n) { return 0; }
+    let o0 = phoff;
+    let o1 = phoff + phentsize;
+    if (gd_u32(p, o0) != 1 || gd_u32(p, o1) != 1) { return 0; }
+    var i = 0;
+    while (i < 2) {
+        let o = phoff + i * phentsize;
+        let off = get64(p + o + 8);
+        let vaddr = get64(p + o + 16);
+        let filesz = get64(p + o + 32);
+        let memsz = get64(p + o + 40);
+        let align = get64(p + o + 48);
+        if (off % 4096 != 0 || vaddr % 4096 != 0) { return 0; }
+        if (align != 4096) { return 0; }
+        if (filesz > memsz) { return 0; }
+        i = i + 1;
+    }
+    if (gd_u32(p, o0 + 4) != 5) { return 0; }
+    let tv = get64(p + o0 + 16);
+    let tsz = get64(p + o0 + 32);
+    if (entry < tv || entry >= tv + tsz) { return 0; }
+    if (gd_u32(p, o1 + 4) != 6) { return 0; }
+    if (get64(p + o0 + 8) + tsz > get64(p + o1 + 8)) { return 0; }
+    if (get64(p + o1 + 32) <= 0) { return 0; }
+    return 1;
+}
+
+// Can this host run an artifact for target t? Rosetta stands in for macos-x86_64.
+fn gd_can_run(c, t) i64 {
+    let target = get64(c + 24);
+    if (zcr_strcmp(t, target) == 0) { return 1; }
+    if (zcr_strcmp(target, "macos-aarch64") == 0 && zcr_strcmp(t, "macos-x86_64") == 0) {
+        return tst_run_quiet(get64(c + 64), get64(c + 32)) == 0;
+    }
+    return 0;
+}
+
+fn gd_run_bin(c, t, bin) i64 {
+    let rav = get64(c + 56);
+    let env = get64(c + 32);
+    if (zcr_strcmp(t, "macos-x86_64") == 0 && zcr_strcmp(get64(c + 24), "macos-aarch64") == 0) {
+        put64(rav + 0, "/usr/bin/arch");
+        put64(rav + 8, "-x86_64");
+        put64(rav + 16, bin);
+        put64(rav + 24, 0);
+        return tst_run_quiet(rav, env);
+    }
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    return tst_run_quiet(rav, env);
+}
+
+fn gd_ok(st, name, t, msg) i64 {
+    put64(st, get64(st) + 1);
+    tst_out("  \x1b[32m✓\x1b[0m ");
+    tst_out(name);
+    tst_out("/");
+    tst_out(t);
+    tst_out(msg);
+    tst_out("\n");
+    return 0;
+}
+
+fn gd_fail(st, name, t, msg) i64 {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(name);
+    tst_out("/");
+    tst_out(t);
+    tst_out(" ");
+    tst_out(msg);
+    tst_out("\n");
+    return 0;
+}
+
+fn gd_fail_detail(st, name, t, msg, detail, dn) i64 {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(name);
+    tst_out("/");
+    tst_out(t);
+    tst_out(" ");
+    tst_out(msg);
+    tst_outn(detail, dn);
+    tst_out("\n");
+    return 0;
+}
+
+fn gd_bad_detail(st, msg, detail, dn) i64 {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(msg);
+    tst_outn(detail, dn);
+    tst_out("\n");
+    return 0;
+}
+
+fn gd_fail_exit(st, name, t, got, want) i64 {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(name);
+    tst_out("/");
+    tst_out(t);
+    tst_out(" exit ");
+    tst_putn(got);
+    tst_out(", expected ");
+    tst_putn(want);
+    tst_out("\n");
+    return 0;
+}
+
+// Compile src and assemble it into bin. Returns 0, -1 compile failed, -2 assembly failed.
+fn gd_asm(c, src, s, bin, flags, tflag) i64 {
+    let av = get64(c + 40);
+    let aav = get64(c + 48);
+    let env = get64(c + 32);
+    let bs = get64(c + 112);
+    let bbin = get64(c + 120);
+    put64(av + 0, get64(c));
+    put64(av + 8, src);
+    var k = 16;
+    if (zcr_strlen(flags) != 0) { put64(av + k, flags); k = k + 8; }
+    put64(av + k, tflag);
+    put64(av + k + 8, 0);
+    let r = tst_capture(av, env, bs, 65535);
+    if (tst_code(r) != 0) { return 0 - 1; }
+    if (tst_write_n(s, bs, tst_len(r), env) != 0) { return 0 - 2; }
+    put64(aav + 0, get64(c + 8));
+    put64(aav + 8, s);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let ra = tst_capture(aav, env, bbin, 65535);
+    if (tst_code(ra) != 0) { return 0 - 2; }
+    if (tst_write_n(bin, bbin, tst_len(ra), env) != 0) { return 0 - 2; }
+    return 0;
+}
+
+// A full case: compile, assemble, then run the artifact or check its structure.
+fn gd_case(st, c, name, want, flags, srcstr, t) i64 {
+    let scratch = get64(c + 16);
+    let env = get64(c + 32);
+    let av = get64(c + 40);
+    let aav = get64(c + 48);
+    let psrc = get64(c + 72);
+    let ps = get64(c + 80);
+    let pbin = get64(c + 88);
+    let tflag = get64(c + 96);
+    let bs = get64(c + 112);
+    let bbin = get64(c + 120);
+    let berr = get64(c + 128);
+    gd_path(psrc, scratch, name, ".zcr");
+    gd_path(ps, scratch, name, ".s");
+    gd_path(pbin, scratch, name, ".bin");
+    tst_cat(tflag, "--target=", t);
+    if (tst_write_str(psrc, srcstr, env) != 0) {
+        gd_fail(st, name, t, "cannot write the fixture");
+        return 0;
+    }
+    put64(av + 0, get64(c));
+    put64(av + 8, psrc);
+    var k = 16;
+    if (zcr_strlen(flags) != 0) { put64(av + k, flags); k = k + 8; }
+    put64(av + k, tflag);
+    put64(av + k + 8, 0);
+    let r = tst_capture(av, env, bs, 65535);
+    if (tst_code(r) != 0) {
+        let e = tst_capture_all(av, env, berr, 65535);
+        gd_fail_detail(st, name, t, "compilation failed: ", berr, tst_first_line(berr, tst_len(e)));
+        return 0;
+    }
+    if (tst_write_n(ps, bs, tst_len(r), env) != 0) {
+        gd_fail(st, name, t, "cannot write the assembly");
+        return 0;
+    }
+    put64(aav + 0, get64(c + 8));
+    put64(aav + 8, ps);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let ra = tst_capture(aav, env, bbin, 65535);
+    if (tst_code(ra) != 0) {
+        let e2 = tst_capture_all(aav, env, berr, 65535);
+        gd_fail_detail(st, name, t, "assembly failed: ", berr, tst_first_line(berr, tst_len(e2)));
+        return 0;
+    }
+    let nb = tst_len(ra);
+    if (tst_write_n(pbin, bbin, nb, env) != 0 || tst_chmod_x(pbin) != 0) {
+        gd_fail(st, name, t, "cannot write the binary");
+        return 0;
+    }
+    if (gd_can_run(c, t) == 0) {
+        if (zcr_strcmp(t, "linux-x86_64") == 0) {
+            if (gd_elf_ok(bbin, nb) != 0) {
+                gd_ok(st, name, t, " → ELF two PT_LOAD (structure check)");
+            } else {
+                gd_fail(st, name, t, "ELF structure is incorrect");
+            }
+        } else {
+            gd_ok(st, name, t, " assembled (current host cannot run)");
+        }
+        return 0;
+    }
+    let rc = gd_run_bin(c, t, pbin);
+    if (rc == want) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out(name);
+        tst_out("/");
+        tst_out(t);
+        tst_out(" → exit ");
+        tst_putn(rc);
+        tst_out("\n");
+    } else {
+        gd_fail_exit(st, name, t, rc, want);
+    }
+    return 0;
+}
+
+// Write src and compile it with --target=t only, capturing stdout+stderr.
+fn gd_compile1(c, name, srcstr, t, out, cap) i64 {
+    let psrc = get64(c + 72);
+    let tflag = get64(c + 96);
+    let env = get64(c + 32);
+    let av = get64(c + 40);
+    gd_path(psrc, get64(c + 16), name, ".zcr");
+    tst_write_str(psrc, srcstr, env);
+    tst_cat(tflag, "--target=", t);
+    put64(av + 0, get64(c));
+    put64(av + 8, psrc);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    return tst_capture_all(av, env, out, cap);
+}
+
+fn gd_zero_report(st, name, t, fs, sz, lim) i64 {
+    if (fs == 0 && sz >= 0 && sz <= lim) {
+        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out(name);
+        tst_out("/");
+        tst_out(t);
+        tst_out(": data filesize=0, file ");
+        tst_putn(sz);
+        tst_out(" B (limit ");
+        tst_putn(lim);
+        tst_out(")\n");
+        put64(st, get64(st) + 1);
+        return 0;
+    }
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(name);
+    tst_out("/");
+    tst_out(t);
+    tst_out(": data file size=");
+    tst_putn(fs);
+    tst_out(" size=");
+    tst_putn(sz);
+    tst_out(" (limit ");
+    tst_putn(lim);
+    tst_out(")\n");
+    return 0;
+}
+
+fn gd_string_report(st, t, sz, lim) i64 {
+    if (sz >= 0 && sz <= lim) {
+        tst_out("  \x1b[32m✓\x1b[0m zero+string/");
+        tst_out(t);
+        tst_out(": string goes into the read-only section, file ");
+        tst_putn(sz);
+        tst_out(" B (limit ");
+        tst_putn(lim);
+        tst_out(")\n");
+        put64(st, get64(st) + 1);
+        return 0;
+    }
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m zero+string/");
+    tst_out(t);
+    tst_out(": size=");
+    tst_putn(sz);
+    tst_out(" (upper limit ");
+    tst_putn(lim);
+    tst_out(")\n");
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: global.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let python = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(8192);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+    let penvb = alloc(8192);
+    let penv = alloc(24);
+    gd_env_py(penvb, penv, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+
+    let av = alloc(16 * 8);
+    let aav = alloc(4 * 8);
+    let rav = alloc(4 * 8);
+    let pav = alloc(4 * 8);
+    put64(pav + 0, "/usr/bin/arch");
+    put64(pav + 8, "-x86_64");
+    put64(pav + 16, "true");
+    put64(pav + 24, 0);
+
+    let p_src = alloc(1024);
+    let p_s = alloc(1024);
+    let p_bin = alloc(1024);
+    let p_tflag = alloc(256);
+    let p_aux = alloc(1024);
+    let b_s = alloc(65536);
+    let b_bin = alloc(65536);
+    let b_err = alloc(65536);
+    let b_out = alloc(65536);
+    let b_src = alloc(8192);
+
+    let c = alloc(160);
+    put64(c + 0, z1);
+    put64(c + 8, zas);
+    put64(c + 16, scratch);
+    put64(c + 24, target);
+    put64(c + 32, env);
+    put64(c + 40, av);
+    put64(c + 48, aav);
+    put64(c + 56, rav);
+    put64(c + 64, pav);
+    put64(c + 72, p_src);
+    put64(c + 80, p_s);
+    put64(c + 88, p_bin);
+    put64(c + 96, p_tflag);
+    put64(c + 104, p_aux);
+    put64(c + 112, b_s);
+    put64(c + 120, b_bin);
+    put64(c + 128, b_err);
+    put64(c + 136, b_out);
+    put64(c + 144, b_src);
+    put64(c + 152, python);
+
+    tst_out("[1/4] Toolchain\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        tst_ok(st, "zincar1 / zincar-as ready");
+    } else {
+        tst_bad(st, "Build failed");
+        return tst_summary(st, "S16");
+    }
+
+    let basic = "var g = 1;\nvar h: i64 = 10;\nfn inc() { g = g + 1; }\nfn get() i64 { return g + h; }\nfn main() i64 { inc(); inc(); return get(); }\n";
+    let loopsrc = "var sum = 0;\nfn add(n) { sum = sum + n; }\nfn main() i64 {\n    for (var i = 1; i <= 10; i = i + 1) { add(i); }\n    return sum;\n}\n";
+    let typed = "var a: i8 = -5;\nvar b: u8 = 250;\nvar c: i16 = -300;\nvar d: u16 = 60000;\nvar e: i32 = -70000;\nvar f: u32 = 4000000000;\nvar g: bool = 1;\nvar h: i64 = -9;\nfn main() i64 {\n    a = a + 2;\n    b = b + 10;\n    c = c - 3;\n    d = d + 1000;\n    e = e - 2;\n    f = f + 1;\n    g = 0;\n    if (a != -3) { return 1; }\n    if (b != 4) { return 2; }\n    if (c != -303) { return 3; }\n    if (d != 61000) { return 4; }\n    if (e != -70002) { return 5; }\n    if (f != 4000000001) { return 6; }\n    if (g != 0) { return 7; }\n    if (h != -9) { return 8; }\n    return 42;\n}\n";
+
+    tst_out("[2/4] read/write / cross-function / static initial value\n");
+    gd_case(st, c, "basic", 13, "", basic, target);
+    if (zcr_strcmp(target, "macos-aarch64") != 0) {
+        gd_case(st, c, "basic_arm", 13, "", basic, "macos-aarch64");
+    }
+    if (zcr_strcmp(target, "macos-x86_64") != 0) {
+        gd_case(st, c, "basic_x86", 13, "", basic, "macos-x86_64");
+    }
+    gd_case(st, c, "basic_elf", 13, "", basic, "linux-x86_64");
+    gd_case(st, c, "basic_opt", 13, "--opt", basic, target);
+    gd_case(st, c, "loop", 55, "", loopsrc, target);
+    gd_case(st, c, "loop_opt", 55, "--opt", loopsrc, target);
+    gd_case(st, c, "zero", 0, "", "var g = 0;\nfn main() i64 { return g; }\n", target);
+
+    // Narrow scalars are stored at their natural width (1/2/4/8 bytes), truncated
+    // and extended on read and write according to the declared type.
+    gd_case(st, c, "typed", 42, "", typed, target);
+    gd_case(st, c, "typed_opt", 42, "--opt", typed, target);
+    if (zcr_strcmp(target, "macos-aarch64") != 0) {
+        gd_case(st, c, "typed_arm", 42, "", typed, "macos-aarch64");
+    }
+    if (zcr_strcmp(target, "macos-x86_64") != 0) {
+        gd_case(st, c, "typed_x86", 42, "", typed, "macos-x86_64");
+    }
+    gd_case(st, c, "typed_elf", 42, "", typed, "linux-x86_64");
+    gd_case(st, c, "init_expr", 14, "", "var g = 2 + 3 * 4;\nfn main() i64 { return g; }\n", target);
+    gd_case(st, c, "init_const", 5, "", "var g = N;\nconst N = 5;\nfn main() i64 { return g; }\n", target);
+
+    // A local shadows a global: the assignment lands on the local, it must not
+    // silently change the global.
+    gd_case(st, c, "shadow", 21, "", "var g = 5;\nfn main() i64 {\n    var g = 20;\n    g = g + 1;\n    return g;\n}\n", target);
+
+    // String and global share the data section: the read/write must not corrupt
+    // the string.
+    gd_case(st, c, "mixed", 13, "", "include \"$RT\";\nvar g = 1;\nfn main() i64 {\n    g = g + 12;\n    zcr_print(\"x\");\n    return g;\n}\n", target);
+
+    tst_out("[3/4] --safe / IR interpreter / static initial value rejection\n");
+    gd_case(st, c, "safe", 13, "--safe", basic, target);
+
+    // safe only affects the checks, it does not change the IR.
+    gd_path(p_src, scratch, "basic", ".zcr");
+    tst_cat(p_tflag, "--target=", target);
+    put64(av + 0, z1);
+    put64(av + 8, p_src);
+    put64(av + 16, "--safe");
+    put64(av + 24, p_tflag);
+    put64(av + 32, 0);
+    let q1 = tst_capture(av, env, b_s, 65535);
+    put64(av + 0, z1);
+    put64(av + 8, p_src);
+    put64(av + 16, p_tflag);
+    put64(av + 24, 0);
+    let q2 = tst_capture(av, env, b_bin, 65535);
+    if (tst_code(q1) != 0 || tst_code(q2) != 0) {
+        tst_bad(st, "safe / raw IR comparison did not compile");
+    } else if (tst_eq(b_s, tst_len(q1), b_bin, tst_len(q2)) != 0) {
+        tst_ok(st, "safe / raw IR is identical");
+    } else {
+        tst_bad(st, "safe / raw IR differ");
+    }
+
+    // Reuses the Global/Load/Store of the IR; the frozen interpreter runs the same
+    // IR directly.
+    gd_path(p_aux, scratch, "g", ".ir");
+    put64(av + 0, z1);
+    put64(av + 8, "experiments/global_var.zcr");
+    put64(av + 16, "--emit=ir");
+    put64(av + 24, p_tflag);
+    put64(av + 32, 0);
+    let q3 = tst_capture(av, env, b_s, 65535);
+    if (tst_code(q3) != 0) {
+        tst_bad(st, "experiments/global_var.zcr failed to compile");
+    } else {
+        tst_write_n(p_aux, b_s, tst_len(q3), env);
+        put64(av + 0, python);
+        put64(av + 8, "-m");
+        put64(av + 16, "ir.interp");
+        put64(av + 24, p_aux);
+        put64(av + 32, 0);
+        let q4 = tst_capture_all(av, penv, b_out, 65535);
+        let n4 = tst_len(q4);
+        if (tst_code(q4) == 0) {
+            if (tst_find(b_out, n4, "counter=5 total=45") >= 0) {
+                tst_ok(st, "ir/interp.py IR output for global variables is consistent");
+            } else {
+                gd_bad_detail(st, "Interpreter output is incorrect: ", b_out, tst_first_line(b_out, n4));
+            }
+        } else {
+            gd_bad_detail(st, "Interpreter failed: ", b_out, tst_first_line(b_out, n4));
+        }
+    }
+
+    // The native artifact prints the same content.
+    let nsrc = tst_read("experiments/global_var.zcr", b_src, 8191);
+    if (nsrc < 0) {
+        tst_bad(st, "cannot read experiments/global_var.zcr");
+    } else {
+        put8(b_src + nsrc, 0);
+        gd_case(st, c, "example", 0, "", b_src, target);
+        if (gd_can_run(c, target) != 0) {
+            gd_path(p_bin, scratch, "example", ".bin");
+            put64(rav + 0, p_bin);
+            put64(rav + 8, 0);
+            let q5 = tst_capture(rav, env, b_out, 65535);
+            let n5 = tst_len(q5);
+            let want = "counter=5 total=45\n";
+            if (tst_code(q5) == 0 && tst_eq(b_out, n5, want, zcr_strlen(want)) != 0) {
+                tst_ok(st, "top-level var example stdout correct");
+            } else {
+                gd_bad_detail(st, "Top-level var example stdout: ", b_out, tst_trim_nl(b_out, n5));
+            }
+        }
+    }
+
+    let q6 = gd_compile1(c, "badinit", "var g = g + 1; fn main() i64 { return 0; }\n", target, b_err, 65535);
+    let n6 = tst_len(q6);
+    if (tst_code(q6) == 0) {
+        tst_bad(st, "non-constant initializer was accepted");
+    } else if (tst_find(b_err, n6, "must be a constant expression") >= 0) {
+        tst_ok(st, "non-constant initializer rejected");
+    } else {
+        gd_bad_detail(st, "Wrong rejection reason: ", b_err, tst_first_line(b_err, n6));
+    }
+
+    let q7 = gd_compile1(c, "badtype", "var g: [4]i64 = 0; fn main() i64 { return 0; }\n", target, b_err, 65535);
+    let n7 = tst_len(q7);
+    if (tst_code(q7) == 0) {
+        tst_bad(st, "array global was accepted (only scalars are supported)");
+    } else if (tst_find(b_err, n7, "support only") >= 0) {
+        tst_ok(st, "aggregate type global rejected");
+    } else {
+        gd_bad_detail(st, "Wrong rejection reason: ", b_err, tst_first_line(b_err, n7));
+    }
+
+    let q8 = gd_compile1(c, "badassign", "var g = 0; fn main() i64 { g = \"x\"; return 0; }\n", target, b_err, 65535);
+    if (tst_code(q8) == 0) {
+        tst_bad(st, "Assigning a string to a global was accepted");
+    } else {
+        tst_ok(st, "non-scalar assignment rejected");
+    }
+
+    tst_out("[4/4] Local shadowing / duplicate definition / name collision\n");
+    let q9 = gd_compile1(c, "dup", "var g = 0; var g = 1; fn main() i64 { return 0; }\n", target, b_err, 65535);
+    let n9 = tst_len(q9);
+    if (tst_code(q9) == 0) {
+        tst_bad(st, "duplicate definition was accepted");
+    } else if (tst_find(b_err, n9, "duplicate definition") >= 0) {
+        tst_ok(st, "duplicate definition rejected");
+    } else {
+        gd_bad_detail(st, "duplicate definition diagnostic is wrong: ", b_err, tst_first_line(b_err, n9));
+    }
+
+    let q10 = gd_compile1(c, "clash", "const N = 1; var N = 2; fn main() i64 { return 0; }\n", target, b_err, 65535);
+    if (tst_code(q10) == 0) {
+        tst_bad(st, "global with same name as constant was accepted");
+    } else {
+        tst_ok(st, "A global and a constant with the same name is rejected");
+    }
+
+    tst_out("[5/5] Size: zero-valued globals go in BSS, strings go in rodata\n");
+    gd_path(p_src, scratch, "zero", ".zcr");
+    gd_path(p_s, scratch, "zero", ".s");
+    gd_path(p_bin, scratch, "zero", ".bin");
+    tst_write_str(p_src, "var g = 0;\nfn main() i64 { return g; }\n", env);
+    var i = 0;
+    while (i < 3) {
+        var t = "macos-aarch64";
+        if (i == 1) { t = "macos-x86_64"; }
+        if (i == 2) { t = "linux-x86_64"; }
+        tst_cat(p_tflag, "--target=", t);
+        if (gd_asm(c, p_src, p_s, p_bin, "--opt", p_tflag) != 0) {
+            gd_fail(st, "zero", t, "compilation or assembly failed");
+        } else {
+            let sz = tst_read(p_bin, b_err, 65535);
+            var fs = 0 - 1;
+            if (sz >= 0) {
+                if (zcr_strcmp(t, "linux-x86_64") == 0) {
+                    fs = gd_elf_data_filesz(b_err, sz);
+                } else {
+                    fs = gd_macho_data_filesize(b_err, sz);
+                }
+            }
+            var lim = 6000;
+            if (zcr_strcmp(t, "macos-aarch64") == 0) { lim = 20000; }
+            gd_zero_report(st, "zero", t, fs, sz, lim);
+        }
+        i = i + 1;
+    }
+
+    // Narrow globals occupy their natural width: two u8 = 2 bytes of data, not 16.
+    gd_path(p_src, scratch, "narrow", ".zcr");
+    gd_path(p_s, scratch, "narrow", ".s");
+    gd_path(p_bin, scratch, "narrow", ".bin");
+    tst_write_str(p_src, "var a: u8 = 1;\nvar b: u8 = 2;\nfn main() i64 { return a + b; }\n", env);
+    tst_cat(p_tflag, "--target=", "linux-x86_64");
+    if (gd_asm(c, p_src, p_s, p_bin, "--opt", p_tflag) != 0) {
+        tst_bad(st, "narrow/ELF: compilation or assembly failed");
+    } else {
+        let szn = tst_read(p_bin, b_err, 65535);
+        let fsn = gd_elf_data_filesz(b_err, szn);
+        if (fsn == 2) {
+            tst_ok(st, "narrow/ELF: two u8 globals occupy only 2 bytes of data");
+        } else {
+            tst_out("  \x1b[31m✗\x1b[0m narrow/ELF: data file size=");
+            tst_putn(fsn);
+            tst_out(", expected 2\n");
+            put64(st + 8, get64(st + 8) + 1);
+        }
+    }
+
+    gd_path(p_src, scratch, "zeros", ".zcr");
+    gd_path(p_s, scratch, "zeros", ".s");
+    gd_path(p_bin, scratch, "zeros", ".bin");
+    tst_write_str(p_src, "include \"$RT\";\nvar g = 0;\nfn main() i64 { zcr_print(\"x\"); return g; }\n", env);
+    i = 0;
+    while (i < 3) {
+        var t2 = "macos-aarch64";
+        if (i == 1) { t2 = "macos-x86_64"; }
+        if (i == 2) { t2 = "linux-x86_64"; }
+        tst_cat(p_tflag, "--target=", t2);
+        if (gd_asm(c, p_src, p_s, p_bin, "--opt", p_tflag) != 0) {
+            gd_fail(st, "zero+string", t2, "compilation or assembly failed");
+        } else {
+            let sz2 = tst_read(p_bin, b_err, 65535);
+            var lim2 = 6000;
+            if (zcr_strcmp(t2, "macos-aarch64") == 0) { lim2 = 20000; }
+            gd_string_report(st, t2, sz2, lim2);
+        }
+        i = i + 1;
+    }
+
+    return tst_summary(st, "S16");
+}

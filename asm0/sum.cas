@@ -1,0 +1,45 @@
+; sum.cas — verifies loops, conditional jumps, function calls and the stack
+; Computes 0+1+...+99 = 4950, tests its parity and prints it
+
+_start:
+    mov r12, 0                  ; i   = 0
+    mov r13, 0                  ; acc = 0
+.loop:
+    cmp r12, 100
+    jge .done                   ; i >= 100, exit
+    add r13, r12                ; acc += i
+    inc r12                     ; i++
+    jmp .loop
+
+.done:
+    mov r14, r13                ; keep acc
+    and r14, 1                  ; 4950 & 1 = 0  -> ZF=1
+    jne .odd
+    mov rdi, msg_even
+    mov rsi, 9
+    call print
+    jmp .exit
+.odd:
+    mov rdi, msg_odd
+    mov rsi, 8
+    call print
+
+.exit:
+    mov eax, 60
+    mov edi, r13d               ; exit code = acc & 0xff (4950 -> 86)
+    syscall
+
+; print(buf = rdi, len = rsi)
+print:
+    push rbx
+    mov rdx, rsi                ; count  <- must happen before rdi is overwritten
+    mov rsi, rdi                ; buf
+    mov eax, 1                  ; SYS_write
+    mov edi, 1                  ; fd = stdout
+    syscall
+    pop rbx
+    ret
+
+.data
+msg_even: .ascii "even sum\n"
+msg_odd:  .ascii "odd sum\n"

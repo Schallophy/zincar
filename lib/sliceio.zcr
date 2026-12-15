@@ -1,0 +1,76 @@
+// lib — slice-based I/O.
+//
+// This file is separate from lib/io.zcr on purpose. hello.zcr includes lib/io.zcr, and the
+// frozen Python seed compiler (`cc/`) only understands the anchor-era syntax: no parameter
+// annotations and no return types. The functions here use the current syntax (typed []u8
+// parameters), so they live in their own file; programs that want the slice API include this one.
+//
+// Under --safe the raw sys_read / sys_write calls are out of reach at the call site: they take
+// addresses. These wrappers take []u8 and keep the address derivation inside one unsafe block,
+// so a safe program reads and writes without naming a pointer.
+//
+// The return value is the syscall's: bytes transferred, or the negative errno. A short write is
+// reported as-is by io_write; io_write_all is the one that retries the tail.
+
+include "../rt/zcr.zcr";
+
+// One read. Returns the byte count (0 at EOF) or the negative errno. An empty slice is 0 and
+// does not call the kernel.
+fn io_read(fd, buf: []u8) i64 {
+    if (len(buf) == 0) { return 0; }
+    var r = 0;
+    unsafe { r = sys_read(fd, ptr(buf), len(buf)); }
+    return r;
+}
+
+// Read through EOF into a fixed slice. Returns the byte count or a negative errno.
+const IO_TOO_LARGE = 0 - 34;       // ERANGE: at least one byte exceeds the slice
+
+fn io_read_all(fd: i64, buf: []u8) i64 {
+    let cap = len(buf);
+    var done = 0;
+    while (done < cap) {
+        let n = io_read(fd, buf[done..cap]);
+        if (n == 0 - 4) { continue; }       // EINTR
+        if (n < 0) { return n; }
+        if (n == 0) { return done; }
+        done = done + n;
+    }
+    // Exactly full is valid; read one byte into scratch, never past buf.
+    let probe: [1]u8 = [];
+    while (1) {
+        let n = io_read(fd, probe[0..1]);
+        if (n == 0 - 4) { continue; }
+        if (n < 0) { return n; }
+        if (n > 0) { return IO_TOO_LARGE; }
+        return done;
+    }
+}
+
+// One write. Returns the byte count (it can be short) or the negative errno.
+fn io_write(fd, buf: []u8) i64 {
+    if (len(buf) == 0) { return 0; }
+    var r = 0;
+    unsafe { r = sys_write(fd, ptr(buf), len(buf)); }
+    return r;
+}
+
+// Write everything. A short write is retried with the remaining tail (a checked subslice),
+// and EINTR is retried; any other error stops at the bytes already written (the first negative
+// value is returned).
+fn io_write_all(fd, buf: []u8) i64 {
+    let n = len(buf);
+    var done = 0;
+    while (done < n) {
+        let rest = buf[done..n];
+        var r = 0;
+        unsafe { r = sys_write(fd, ptr(rest), len(rest)); }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }        // EINTR
+            return r;
+        }
+        if (r == 0) { return done; }
+        done = done + r;
+    }
+    return done;
+}

@@ -1,0 +1,272 @@
+// map — a fixed-capacity string -> i64 hash map.
+//
+// The handle is a []u8 block carved from a region, with a 32-byte header:
+//   cap / len / tombstones / reserved, followed by cap key slots and cap value slots.
+//
+// Open addressing with linear probing. A zero key is an empty slot; the pointer 1 is a
+// tombstone (never a valid string address). Keys are borrowed, not copied: their storage
+// must outlive the map. The capacity is fixed at map_new; this first layer has no rehash.
+//
+// The map is safe to call from safe code: keys are str, the handle is []u8, and all raw
+// header/key/value access stays inside this file's unsafe blocks.
+
+include "../rt/zcr.zcr";
+include "region.zcr";
+
+const MAP_HDR = 32;
+const MAP_MAX = 1000000;
+
+fn map_fail() i64 {
+    unsafe {
+        zcr_eprintln("zincar: map: corrupt handle");
+        zcr_exit(1);
+    }
+    return 0;
+}
+
+fn map_ok(m: []u8) i64 {
+    if (len(m) < MAP_HDR) { return 0; }
+    var cap = 0;
+    var n = 0;
+    var t = 0;
+    unsafe {
+        cap = get64(ptr(m) + 0);
+        n = get64(ptr(m) + 8);
+        t = get64(ptr(m) + 16);
+    }
+    if (cap < 1 || cap > MAP_MAX) { return 0; }
+    if (len(m) < MAP_HDR + cap * 16) { return 0; }
+    if (n < 0 || t < 0 || n + t > cap) { return 0; }
+    return 1;
+}
+
+fn map_capacity(m: []u8) i64 {
+    if (map_ok(m) == 0) { return map_fail(); }
+    unsafe { return get64(ptr(m) + 0); }
+    return 0;
+}
+
+fn map_len(m: []u8) i64 {
+    if (map_ok(m) == 0) { return map_fail(); }
+    unsafe { return get64(ptr(m) + 8); }
+    return 0;
+}
+
+fn map_new(r: []u8, cap: i64) []u8 {
+    if (cap < 1 || cap > MAP_MAX) { return region_fail_u8(); }
+    let m = region_alloc(r, MAP_HDR + cap * 16);
+    unsafe {
+        put64(ptr(m) + 0, cap);
+        put64(ptr(m) + 8, 0);
+        put64(ptr(m) + 16, 0);
+        put64(ptr(m) + 24, 0);
+        zcr_memset(ptr(m) + MAP_HDR, 0, cap * 16);
+    }
+    return m;
+}
+
+// FNV-1a over the NUL-terminated bytes, masked to a non-negative i64.
+// zcr_ is the raw namespace; keep the safe façade by entering unsafe exactly here.
+fn map_key_eq(a, b) i64 {
+    var r = 0;
+    unsafe { r = zcr_str_eq(a, b); }
+    return r;
+}
+
+fn map_hash(key: str) i64 {
+    var h = 1469598103934665603;
+    var i = 0;
+    unsafe {
+        let p = ptr(key);
+        while (get8(p + i) != 0) {
+            h = ((h ^ get8(p + i)) * 1099511628211) & 9223372036854775807;
+            i = i + 1;
+        }
+    }
+    return h;
+}
+
+fn map_put(m: []u8, key: str, val: i64) i64 {
+    if (map_ok(m) == 0) { return map_fail(); }
+    if (key == 0) { return 0 - 1; }
+    var cap = 0;
+    var n = 0;
+    var t = 0;
+    unsafe {
+        cap = get64(ptr(m) + 0);
+        n = get64(ptr(m) + 8);
+        t = get64(ptr(m) + 16);
+    }
+    var slot = map_hash(key) % cap;
+    var first_tomb = 0 - 1;
+    var i = 0;
+    while (i < cap) {
+        var k = 0;
+        unsafe { k = get64(ptr(m) + MAP_HDR + slot * 8); }
+        if (k == 0) {
+            if (first_tomb >= 0) {
+                slot = first_tomb;
+                unsafe { put64(ptr(m) + 16, t - 1); }
+                t = t - 1;
+            } else {
+                unsafe { put64(ptr(m) + 8, n + 1); }
+                n = n + 1;
+            }
+            unsafe {
+                put64(ptr(m) + MAP_HDR + slot * 8, key);
+                put64(ptr(m) + MAP_HDR + cap * 8 + slot * 8, val);
+            }
+            return 1;
+        }
+        if (k == 1) {
+            if (first_tomb < 0) { first_tomb = slot; }
+        } else if (map_key_eq(k, key) != 0) {
+            unsafe { put64(ptr(m) + MAP_HDR + cap * 8 + slot * 8, val); }
+            return 0;
+        }
+        slot = (slot + 1) % cap;
+        i = i + 1;
+    }
+    if (first_tomb >= 0) {
+        unsafe {
+            put64(ptr(m) + MAP_HDR + first_tomb * 8, key);
+            put64(ptr(m) + MAP_HDR + cap * 8 + first_tomb * 8, val);
+            put64(ptr(m) + 8, n + 1);
+            put64(ptr(m) + 16, t - 1);
+        }
+        return 1;
+    }
+    return 0 - 1;
+}
+
+fn map_get(m: []u8, key: str, dflt: i64) i64 {
+    if (map_ok(m) == 0) { return map_fail(); }
+    if (key == 0) { return dflt; }
+    var cap = 0;
+    unsafe { cap = get64(ptr(m) + 0); }
+    var slot = map_hash(key) % cap;
+    var i = 0;
+    while (i < cap) {
+        var k = 0;
+        unsafe { k = get64(ptr(m) + MAP_HDR + slot * 8); }
+        if (k == 0) { return dflt; }
+        if (k != 1 && map_key_eq(k, key) != 0) {
+            unsafe { return get64(ptr(m) + MAP_HDR + cap * 8 + slot * 8); }
+        }
+        slot = (slot + 1) % cap;
+        i = i + 1;
+    }
+    return dflt;
+}
+
+fn map_has(m: []u8, key: str) i64 {
+    if (map_ok(m) == 0) { return map_fail(); }
+    if (key == 0) { return 0; }
+    var cap = 0;
+    unsafe { cap = get64(ptr(m) + 0); }
+    var slot = map_hash(key) % cap;
+    var i = 0;
+    while (i < cap) {
+        var k = 0;
+        unsafe { k = get64(ptr(m) + MAP_HDR + slot * 8); }
+        if (k == 0) { return 0; }
+        if (k != 1 && map_key_eq(k, key) != 0) { return 1; }
+        slot = (slot + 1) % cap;
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn map_del(m: []u8, key: str) i64 {
+    if (map_ok(m) == 0) { return map_fail(); }
+    if (key == 0) { return 0; }
+    var cap = 0;
+    var n = 0;
+    var t = 0;
+    unsafe {
+        cap = get64(ptr(m) + 0);
+        n = get64(ptr(m) + 8);
+        t = get64(ptr(m) + 16);
+    }
+    var slot = map_hash(key) % cap;
+    var i = 0;
+    while (i < cap) {
+        var k = 0;
+        unsafe { k = get64(ptr(m) + MAP_HDR + slot * 8); }
+        if (k == 0) { return 0; }
+        if (k != 1 && map_key_eq(k, key) != 0) {
+            unsafe {
+                put64(ptr(m) + MAP_HDR + slot * 8, 1);
+                put64(ptr(m) + 8, n - 1);
+                put64(ptr(m) + 16, t + 1);
+            }
+            return 1;
+        }
+        slot = (slot + 1) % cap;
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn map_slot_used(m: []u8, slot: i64) i64 {
+    if (map_ok(m) == 0) { return map_fail(); }
+    var cap = 0;
+    unsafe { cap = get64(ptr(m) + 0); }
+    if (slot < 0 || slot >= cap) { return 0; }
+    var k = 0;
+    unsafe { k = get64(ptr(m) + MAP_HDR + slot * 8); }
+    if (k == 0 || k == 1) { return 0; }
+    return 1;
+}
+
+fn map_key_at(m: []u8, slot: i64) str {
+    if (map_ok(m) == 0) { return 0; }
+    var cap = 0;
+    unsafe { cap = get64(ptr(m) + 0); }
+    if (slot < 0 || slot >= cap) { return 0; }
+    var k = 0;
+    unsafe { k = get64(ptr(m) + MAP_HDR + slot * 8); }
+    if (k == 0 || k == 1) { return 0; }
+    unsafe {
+        let s: str = k;
+        return s;
+    }
+    return 0;
+}
+
+fn map_val_at(m: []u8, slot: i64) i64 {
+    if (map_ok(m) == 0) { return map_fail(); }
+    var cap = 0;
+    unsafe { cap = get64(ptr(m) + 0); }
+    if (slot < 0 || slot >= cap) { return 0; }
+    unsafe { return get64(ptr(m) + MAP_HDR + cap * 8 + slot * 8); }
+    return 0;
+}
+
+// Next used slot at or after start, or -1.
+fn map_next(m: []u8, start: i64) i64 {
+    if (map_ok(m) == 0) { return map_fail(); }
+    var cap = 0;
+    unsafe { cap = get64(ptr(m) + 0); }
+    var i = start;
+    if (i < 0) { i = 0; }
+    while (i < cap) {
+        if (map_slot_used(m, i) != 0) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn map_clear(m: []u8) {
+    if (map_ok(m) == 0) {
+        let z = map_fail();
+        return;
+    }
+    var cap = 0;
+    unsafe { cap = get64(ptr(m) + 0); }
+    unsafe {
+        put64(ptr(m) + 8, 0);
+        put64(ptr(m) + 16, 0);
+        zcr_memset(ptr(m) + MAP_HDR, 0, cap * 16);
+    }
+}

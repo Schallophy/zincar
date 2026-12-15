@@ -1,0 +1,366 @@
+// runmacho.zcr — S12: run the artifact without exec (macOS/arm64).
+//
+// Replaces tests/runmacho.sh. macOS scans a newly created executable inode on its first
+// exec (~0.3s). tests/lib/runmacho.c maps the Mach-O into the current process and jumps
+// into it, so the kernel scans the loader exactly once. This suite pins down that the
+// loader and a direct exec behave identically: exit code, stdout and stderr are
+// byte-for-byte equal.
+//
+// Off by default (CPU is the bottleneck when the whole suite runs in parallel); run it
+// alone with 'bin/zincar test runmacho'.
+
+include "lib/suite.zcr";
+
+const CC_CAP = 1048576;
+const AS_CAP = 1048576;
+const ER_CAP = 65536;
+const OUT_CAP = 65536;
+
+// ---------------------------------------------------------------------------
+// Processes. stdout and stderr on separate pipes; retries a signaled child (the
+// macOS first-exec scan), like tst_capture.
+
+fn rm_cap_once(av, env, ob, oc, eb, ec, stat) i64 {
+    put64(stat, 0);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ofds) != 0) { return (127 << 32); }
+    if (sys_pipe(efds) != 0) { return (127 << 32); }
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(av), av, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    var total = 0;
+    while (total < oc) {
+        let r = sys_read(orfd, ob + total, oc - total);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ec) {
+        let r = sys_read(erfd, eb + et, ec - et);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stat, et);
+    return (code << 32) | total;
+}
+
+fn rm_cap(av, env, ob, oc, eb, ec, stat) i64 {
+    var attempt = 0;
+    var r = 0;
+    while (attempt < 3) {
+        r = rm_cap_once(av, env, ob, oc, eb, ec, stat);
+        if (tst_signaled(tst_code(r)) == 0) { return r; }
+        attempt = attempt + 1;
+    }
+    return r;
+}
+
+// Compile src and assemble it into bin (owned by the caller). Reports a build
+// failure; returns 1 on success, 0 on failure.
+fn rm_build(st, z1, zas, env, tflag, src, name, scratch, bin, eb, stat) i64 {
+    let cas = alloc(1024);
+    rm_path(cas, scratch, name, ".s");
+    let ob = alloc(CC_CAP);
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    var r = rm_cap(av, env, ob, CC_CAP - 1, eb, ER_CAP - 1, stat);
+    if (tst_code(r) != 0) {
+        rm_bad_build(st, name, eb, get64(stat));
+        return 0;
+    }
+    if (tst_write_n(cas, ob, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the .cas");
+        return 0;
+    }
+    let ab = alloc(AS_CAP);
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = rm_cap(av, env, ab, AS_CAP - 1, eb, ER_CAP - 1, stat);
+    if (tst_code(r) != 0) {
+        rm_bad_build(st, name, eb, get64(stat));
+        return 0;
+    }
+    if (tst_write_n(bin, ab, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the executable");
+        return 0;
+    }
+    if (tst_chmod_x(bin) != 0) {
+        tst_bad(st, "chmod failed");
+        return 0;
+    }
+    return 1;
+}
+
+fn rm_bad_build(st, name, eb, el) i64 {
+    let d = alloc(1024);
+    var p = tst_append(d, 0, name);
+    p = tst_append(d, p, " build failed: ");
+    p = tst_appendn(d, p, eb, tst_first_line(eb, tst_trim_nl(eb, el)));
+    put8(d + p, 0);
+    tst_bad(st, d);
+    return 0;
+}
+
+// dst = scratch + "/" + name + suffix (NUL-terminated).
+fn rm_path(dst, scratch, name, suffix) i64 {
+    var p = tst_path(dst, scratch, name);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+// The repository root: suites run with it as the working directory.
+fn rm_root(dst, env) i64 {
+    let av = alloc(2 * 8);
+    put64(av + 0, "/bin/pwd");
+    put64(av + 8, 0);
+    let r = tst_capture(av, env, dst, 1023);
+    if (tst_code(r) != 0) {
+        put8(dst, 0);
+        return 0;
+    }
+    let n = tst_trim_nl(dst, tst_len(r));
+    put8(dst + n, 0);
+    return n;
+}
+
+// Find "clang" in PATH; writes its path into dst. Returns 1 when found.
+fn rm_find_clang(path, dst) i64 {
+    var i = 0;
+    var s = 0;
+    while (1) {
+        let c = get8(path + i);
+        if (c == 58 || c == 0) {
+            if (i > s) {
+                var p = tst_appendn(dst, 0, path + s, i - s);
+                p = tst_append(dst, p, "/clang");
+                put8(dst + p, 0);
+                if (sys_access(dst, 0) == 0) { return 1; }
+            }
+            if (c == 0) { return 0; }
+            s = i + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Run bin directly and through the loader; compare rc / stdout / stderr.
+fn rm_compare(st, loader, bin, arg, env, name) i64 {
+    let dob = alloc(OUT_CAP);
+    let deb = alloc(ER_CAP);
+    let lob = alloc(OUT_CAP);
+    let leb = alloc(ER_CAP);
+    let dstat = alloc(16);
+    let lstat = alloc(16);
+    let dav = alloc(4 * 8);
+    put64(dav + 0, bin);
+    put64(dav + 8, arg);
+    put64(dav + 16, 0);
+
+    let lav = alloc(5 * 8);
+    put64(lav + 0, loader);
+    put64(lav + 8, bin);
+    put64(lav + 16, arg);
+    put64(lav + 24, 0);
+
+    let dr = rm_cap(dav, env, dob, OUT_CAP - 1, deb, ER_CAP - 1, dstat);
+    let lr = rm_cap(lav, env, lob, OUT_CAP - 1, leb, ER_CAP - 1, lstat);
+    let dcode = tst_code(dr);
+    let lcode = tst_code(lr);
+    if (dcode != lcode) {
+        let d = alloc(512);
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ": exit code direct=");
+        p = tst_append_dec(d, p, dcode);
+        p = tst_append(d, p, " loader=");
+        p = tst_append_dec(d, p, lcode);
+        put8(d + p, 0);
+        tst_bad(st, d);
+        return 0;
+    }
+    if (tst_eq(dob, tst_len(dr), lob, tst_len(lr)) == 0) {
+        let d = alloc(512);
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ": stdout differs");
+        put8(d + p, 0);
+        tst_bad(st, d);
+        return 0;
+    }
+    if (tst_eq(deb, get64(dstat), leb, get64(lstat)) == 0) {
+        let d = alloc(512);
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ": stderr differs");
+        put8(d + p, 0);
+        tst_bad(st, d);
+        return 0;
+    }
+    let d = alloc(512);
+    var p = tst_append(d, 0, name);
+    p = tst_append(d, p, ": rc/ stdout/ stderr match (exit ");
+    p = tst_append_dec(d, p, dcode);
+    p = tst_append(d, p, ")");
+    put8(d + p, 0);
+    tst_ok(st, d);
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: runmacho.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    if (zcr_strcmp(target, "macos-aarch64") != 0) {
+        tst_out("RUNMACHO SKIP: only runs on macOS/arm64 (this target ");
+        tst_out(target);
+        tst_out(")\n");
+        return 0;
+    }
+
+    let clang = alloc(1024);
+    if (rm_find_clang(path, clang) == 0) {
+        tst_out("RUNMACHO SKIP: no clang\n");
+        return 0;
+    }
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let eb = alloc(ER_CAP);
+    let stat = alloc(16);
+    put64(stat, 0);
+
+    tst_out("[1/2] Toolchain\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        tst_ok(st, "zincar1 / zincar-as ready");
+    } else {
+        tst_bad(st, "Tool build failed");
+        return tst_summary(st, "RUNMACHO");
+    }
+
+    // Build the loader once.
+    let loader = alloc(1024);
+    rm_path(loader, scratch, "runmacho", "");
+    let lav = alloc(8 * 8);
+    put64(lav + 0, clang);
+    put64(lav + 8, "-O2");
+    put64(lav + 16, "-o");
+    put64(lav + 24, loader);
+    put64(lav + 32, "tests/lib/runmacho.c");
+    put64(lav + 40, 0);
+    let cob = alloc(OUT_CAP);
+    let cr = rm_cap(lav, env, cob, 4095, eb, ER_CAP - 1, stat);
+    var loader_ok = 0;
+    if (tst_code(cr) == 0) {
+        if (tst_chmod_x(loader) == 0) { loader_ok = 1; }
+    }
+    if (loader_ok == 0) {
+        tst_bad(st, "loader build failed");
+        tst_indent(eb, get64(stat));
+        return tst_summary(st, "RUNMACHO");
+    }
+
+    tst_out("[2/2] Behavior matches: return code / output / trap\n");
+
+    // Same input: once via direct exec, once via the loader.
+    let src = alloc(1024);
+
+    rm_path(src, scratch, "rc42", ".zcr");
+    if (tst_write_str(src, "fn main() i64 { return 42; }\n", env) == 0) {
+        let bin = alloc(1024);
+        rm_path(bin, scratch, "rc42", ".bin");
+        if (rm_build(st, z1, zas, env, tflag, src, "rc42", scratch, bin, eb, stat) != 0) {
+            rm_compare(st, loader, bin, 0, env, "return 42");
+        }
+    } else {
+        tst_bad(st, "cannot write the rc42 fixture");
+    }
+
+    let root = alloc(1024);
+    if (rm_root(root, env) > 0) {
+        let asrc = alloc(4096);
+        var p = tst_append(asrc, 0, "include \"");
+        p = tst_append(asrc, p, root);
+        p = tst_append(asrc, p, "/rt/zcr.zcr\";\nfn main(h, sp) i64 { zcr_print(zcr_argv(sp, 1)); sys_write(1, \"\\n\", 1); return zcr_argc(sp); }\n");
+        put8(asrc + p, 0);
+        rm_path(src, scratch, "argv", ".zcr");
+        if (tst_write_str(src, asrc, env) == 0) {
+            let bin = alloc(1024);
+            rm_path(bin, scratch, "argv", ".bin");
+            if (rm_build(st, z1, zas, env, tflag, src, "argv", scratch, bin, eb, stat) != 0) {
+                rm_compare(st, loader, bin, "hello", env, "argv");
+            }
+        } else {
+            tst_bad(st, "cannot write the argv fixture");
+        }
+    } else {
+        tst_bad(st, "cannot determine the repository root");
+    }
+
+    let hbin = alloc(1024);
+    rm_path(hbin, scratch, "hello", ".bin");
+    if (rm_build(st, z1, zas, env, tflag, "examples/hello.zcr", "hello", scratch, hbin, eb, stat) != 0) {
+        rm_compare(st, loader, hbin, 0, env, "hello.zcr");
+    }
+
+    rm_path(src, scratch, "oob", ".zcr");
+    if (tst_write_str(src, "fn main() i64 { let a: [4]i64 = alloc(32); a[4] = 1; return 0; }\n", env) == 0) {
+        let bin = alloc(1024);
+        rm_path(bin, scratch, "oob", ".bin");
+        if (rm_build(st, z1, zas, env, tflag, src, "oob", scratch, bin, eb, stat) != 0) {
+            rm_compare(st, loader, bin, 0, env, "out-of-bounds trap");
+        }
+    } else {
+        tst_bad(st, "cannot write the oob fixture");
+    }
+
+    tst_ok(st, "loader built");
+    return tst_summary(st, "RUNMACHO");
+}

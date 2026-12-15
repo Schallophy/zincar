@@ -1,0 +1,253 @@
+// Win64 startup and runtime. The low-level compiler and assembler use exactly
+// the same path as user code; there is no C runtime or external linker.
+
+fn win_sys_arity(n) {
+    if (zcr_strcmp(n, "getpid") == 0) { return 0; }
+    if (zcr_strcmp(n, "close") == 0 || zcr_strcmp(n, "exit") == 0 ||
+        zcr_strcmp(n, "unlink") == 0 || zcr_strcmp(n, "chdir") == 0) { return 1; }
+    if (zcr_strcmp(n, "open") == 0 || zcr_strcmp(n, "create") == 0 ||
+        zcr_strcmp(n, "rename") == 0 || zcr_strcmp(n, "stat") == 0 ||
+        zcr_strcmp(n, "mkdir") == 0) { return 2; }
+    if (zcr_strcmp(n, "read") == 0 || zcr_strcmp(n, "write") == 0) { return 3; }
+    return 0 - 1;
+}
+
+fn e_win_sys(g, h, x) {
+    var i = 0;
+    while (i < i_nargs(x)) {
+        let p = i_argp(x) + i * 16;
+        e_ldv(g, argreg(h, i), get64(p), get64(p + 8));
+        i = i + 1;
+    }
+    // be_check has already checked both the name and the arity.
+    bo(g, "    sub rsp, 32\n    call __zincar_win_"); bo_sym(g, i_f1(x));
+    bo(g, "\n    add rsp, 32\n");
+    if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
+    return 0;
+}
+
+// A single large subtraction would skip Windows' guard page. The probe is
+// private, not an ABI call: no shadow space, only RAX, R10 and R11 clobbered.
+const WIN_PAGE = 4096;   // x86-64 guard page, independent of the frontend limits
+fn e_win_probe(g, n) {
+    if (n >= WIN_PAGE) {
+        bo(g, "    mov rax, "); bon(g, n); bo(g, "\n    call __zincar_win_probe\n");
+    }
+    return 0;
+}
+
+fn e_start_win(g, h, mainf) {
+    let n = fn_np(mainf);
+    bo(g, ".import KERNEL32.dll GetStdHandle\n.import KERNEL32.dll WriteFile\n");
+    bo(g, ".import KERNEL32.dll ReadFile\n.import KERNEL32.dll CloseHandle\n");
+    bo(g, ".import KERNEL32.dll GetLastError\n.import KERNEL32.dll ExitProcess\n");
+    bo(g, ".import KERNEL32.dll GetCurrentProcessId\n.import KERNEL32.dll MultiByteToWideChar\n");
+    bo(g, ".import KERNEL32.dll CreateFileW\n.import KERNEL32.dll GetFileAttributesExW\n");
+    bo(g, ".import KERNEL32.dll MoveFileExW\n.import KERNEL32.dll DeleteFileW\n");
+    bo(g, ".import KERNEL32.dll CreateDirectoryW\n.import KERNEL32.dll SetCurrentDirectoryW\n");
+    if (n > 0) { bo(g, ".import KERNEL32.dll VirtualAlloc\n"); }
+    if (n > 1) {
+        bo(g, ".import KERNEL32.dll GetCommandLineW\n.import KERNEL32.dll GetEnvironmentStringsW\n");
+        bo(g, ".import KERNEL32.dll FreeEnvironmentStringsW\n.import KERNEL32.dll LocalFree\n");
+        bo(g, ".import KERNEL32.dll WideCharToMultiByte\n.import SHELL32.dll CommandLineToArgvW\n");
+    }
+    bo(g, "\n_start:\n    and rsp, -16\n    sub rsp, 96\n");
+    // _start never returns. RDI holds the process-lifetime, zeroed 64 KiB hp.
+    if (n > 0) {
+        bo(g, "    mov rdx, 65536\n");
+        e_win_alloc(g);
+        bo(g, "    mov rdi, rax\n");
+    }
+    if (n > 1) { e_win_args(g); }
+    // Extra parameters are zero just as on Unix, including stack arguments.
+    if (n > 4) {
+        let bytes = align16(n * 8);
+        e_win_probe(g, bytes);
+        bo(g, "    sub rsp, "); bon(g, bytes); bo(g, "\n");
+        var i = 4;
+        while (i < n) {
+            bo(g, "    mov [rsp+"); bon(g, i * 8); bo(g, "], 0\n");
+            i = i + 1;
+        }
+    }
+    if (n > 0) { bo(g, "    mov rcx, rdi\n"); }
+    if (n > 1) { bo(g, "    mov rdx, rsi\n"); }
+    if (n > 2) { bo(g, "    mov r8, 0\n    mov r9, 0\n"); }
+    bo(g, "    call main\n    mov ecx, eax\n    callimp ExitProcess\n");
+    if (n > 0) {
+        bo(g, "__zincar_win_start_error:\n    mov ecx, 127\n    callimp ExitProcess\n");
+    }
+    put64(g + 56, 1);
+    return 0;
+}
+
+fn e_win_alloc(g) {
+    bo(g, "    mov rcx, 0\n    mov r8, 12288\n    mov r9, 4\n    callimp VirtualAlloc\n");
+    bo(g, "    test rax, rax\n    je __zincar_win_start_error\n");
+    return 0;
+}
+
+// Build [argc, argv..., 0, envp..., 0] followed by UTF-8 bytes. Each UTF-16
+// unit takes <=3 bytes. Budget 128 KiB for the 32767-unit command line
+// (including separators), plus three bytes per environment unit. Pass the
+// remaining capacity to every conversion. Zero sentinels come from VirtualAlloc.
+fn e_win_args(g) {
+    bo(g, "    callimp GetCommandLineW\n    mov rcx, rax\n    mov [rsp+64], 0\n");
+    bo(g, "    lea rdx, [rsp+64]\n    callimp CommandLineToArgvW\n");
+    bo(g, "    test rax, rax\n    je __zincar_win_start_error\n");
+    bo(g, "    mov r12, rax\n    mov [rsp+72], rax\n    callimp GetEnvironmentStringsW\n");
+    bo(g, "    test rax, rax\n    je __zincar_win_start_error\n");
+    bo(g, "    mov r13, rax\n    mov [rsp+80], rax\n    mov r14, [rsp+64]\n");
+    bo(g, "    add r14, 3\n    shl r14, 3\n    mov r15, 131072\n");
+    bo(g, "__zincar_win_count:\n    movzx rcx, word [rax]\n    test rcx, rcx\n");
+    bo(g, "    je __zincar_win_table\n    add r14, 8\n");
+    bo(g, "__zincar_win_measure:\n    add r15, 3\n    movzx rcx, word [rax]\n");
+    bo(g, "    add rax, 2\n    test rcx, rcx\n    jne __zincar_win_measure\n");
+    bo(g, "    jmp __zincar_win_count\n__zincar_win_table:\n");
+    bo(g, "    cmp r15, 2147483647\n    jg __zincar_win_start_error\n");
+    bo(g, "    mov rdx, r14\n    add rdx, r15\n");
+    e_win_alloc(g);
+    // RSI = sp; RBX = next pointer; R14 = next byte; R15 = bytes left.
+    bo(g, "    mov rsi, rax\n    add r14, rax\n    lea rbx, [rax+8]\n");
+    bo(g, "    mov rcx, [rsp+64]\n    mov [rax], rcx\n");
+    bo(g, "    shl rcx, 3\n    add rcx, r12\n    mov [rsp+88], rcx\n");
+    bo(g, "__zincar_win_argv:\n    mov rax, [rsp+88]\n    cmp r12, rax\n");
+    bo(g, "    je __zincar_win_env_start\n    mov r8, [r12]\n    add r12, 8\n    call __zincar_win_utf8\n");
+    bo(g, "    jmp __zincar_win_argv\n__zincar_win_env_start:\n    add rbx, 8\n");
+    bo(g, "__zincar_win_env:\n    movzx rax, word [r13]\n    test rax, rax\n");
+    bo(g, "    je __zincar_win_cleanup\n    mov r8, r13\n    call __zincar_win_utf8\n");
+    bo(g, "__zincar_win_next:\n    movzx rax, word [r13]\n    add r13, 2\n");
+    bo(g, "    test rax, rax\n    jne __zincar_win_next\n    jmp __zincar_win_env\n");
+    // Private routine, only called from _start. On failure restore the
+    // caller's alignment before calling ExitProcess.
+    bo(g, "__zincar_win_utf8:\n    sub rsp, 72\n    mov rcx, 65001\n    mov rdx, 0\n");
+    bo(g, "    mov r9, -1\n    mov [rsp+32], r14\n    mov [rsp+40], r15\n");
+    bo(g, "    mov [rsp+48], 0\n    mov [rsp+56], 0\n    callimp WideCharToMultiByte\n");
+    bo(g, "    mov eax, eax\n    test rax, rax\n    je __zincar_win_start_error\n");
+    bo(g, "    mov [rbx], r14\n    add rbx, 8\n    add r14, rax\n    sub r15, rax\n");
+    bo(g, "    add rsp, 72\n    ret\n__zincar_win_cleanup:\n");
+    bo(g, "    mov rcx, [rsp+72]\n    callimp LocalFree\n");
+    bo(g, "    mov rcx, [rsp+80]\n    callimp FreeEnvironmentStringsW\n");
+    return 0;
+}
+
+// ReadFile and WriteFile operate on binary bytes, including redirected
+// standard handles. Keep only 0/1/2 special; opened files are native HANDLEs.
+fn e_win_io(g, op, api) {
+    bo(g, "__zincar_win_"); bo(g, op); bo(g, ":\n");
+    bo(g, "    push rbp\n    mov rbp, rsp\n    sub rsp, 80\n");
+    bo(g, "    cmp rcx, 0\n    jl __zincar_win_badfd\n");
+    bo(g, "    mov rax, 4294967295\n    cmp r8, rax\n    jg __zincar_win_invalid\n");
+    bo(g, "    cmp r8, 0\n    jl __zincar_win_invalid\n");
+    bo(g, "    mov [rbp-8], rdx\n    mov [rbp-16], r8\n");
+    bo(g, "    cmp rcx, 2\n    jg __zincar_win_handle_"); bo(g, op); bo(g, "\n");
+    bo(g, "    mov rax, -10\n    sub rax, rcx\n    mov rcx, rax\n");
+    bo(g, "    callimp GetStdHandle\n    mov rcx, rax\n");
+    bo(g, "__zincar_win_handle_"); bo(g, op); bo(g, ":\n");
+    bo(g, "    mov rdx, [rbp-8]\n    mov r8, [rbp-16]\n    lea r9, [rbp-24]\n");
+    bo(g, "    mov [rsp+32], 0\n    callimp "); bo(g, api); bo(g, "\n");
+    bo(g, "    test eax, eax\n");
+    if (zcr_strcmp(op, "read") == 0) {
+        bo(g, "    jne __zincar_win_count_read\n    callimp GetLastError\n");
+        bo(g, "    cmp eax, 109\n    je __zincar_win_ok\n    jmp __zincar_win_errno\n");
+        bo(g, "__zincar_win_count_read:\n");
+    } else {
+        bo(g, "    je __zincar_win_fail\n");
+    }
+    bo(g, "    mov eax, [rbp-24]\n    jmp __zincar_win_ret\n");
+    return 0;
+}
+
+// Convert a path to UTF-16 in the helper's stack frame. Reserve 64 KiB
+// per string above 64 bytes of shadow space/stack arguments and below
+// 64 bytes of locals. Never keep a pointer to another function's frame.
+fn e_win_path(g, name, two) {
+    bo(g, "__zincar_win_"); bo(g, name); bo(g, ":\n");
+    bo(g, "    push rbp\n    mov rbp, rsp\n");
+    var frame = 65664;
+    if (two != 0) { frame = 131200; }
+    e_win_probe(g, frame);
+    bo(g, "    sub rsp, "); bon(g, frame); bo(g, "\n");
+    bo(g, "    mov [rbp-8], rdx\n    lea rdx, [rbp-65600]\n");
+    bo(g, "    call __zincar_win_path\n    test eax, eax\n    je __zincar_win_fail\n");
+    if (two != 0) {
+        bo(g, "    mov rcx, [rbp-8]\n    lea rdx, [rbp-131136]\n");
+        bo(g, "    call __zincar_win_path\n    test eax, eax\n    je __zincar_win_fail\n");
+        bo(g, "    lea rdx, [rbp-131136]\n");
+    }
+    bo(g, "    lea rcx, [rbp-65600]\n");
+    return 0;
+}
+
+fn e_win_files(g) {
+    bo(g, "__zincar_win_path:\n    sub rsp, 56\n    mov [rsp+32], rdx\n    mov [rsp+40], 32768\n");
+    bo(g, "    mov r8, rcx\n    mov r9, -1\n    mov rcx, 65001\n    mov rdx, 8\n");
+    bo(g, "    callimp MultiByteToWideChar\n    add rsp, 56\n    ret\n");
+    // OPEN_EXISTING with O_RDONLY, O_WRONLY or O_RDWR. Do not turn an
+    // unknown flag into a destructive open. create uses CREATE_ALWAYS.
+    e_win_path(g, "open", 0);
+    bo(g, "    mov [rsp+32], 3\n    mov rax, [rbp-8]\n");
+    bo(g, "    mov edx, 2147483648\n    cmp rax, 0\n    je __zincar_win_open_file\n");
+    bo(g, "    mov edx, 1073741824\n    cmp rax, 1\n    je __zincar_win_open_file\n");
+    bo(g, "    mov edx, 3221225472\n    cmp rax, 2\n    je __zincar_win_open_file\n");
+    bo(g, "    jmp __zincar_win_invalid\n");
+    e_win_path(g, "create", 0);
+    bo(g, "    mov [rsp+32], 2\n    mov edx, 1073741824\n");
+    bo(g, "__zincar_win_open_file:\n    mov r8, 7\n    mov r9, 0\n");
+    bo(g, "    mov [rsp+40], 128\n    mov [rsp+48], 0\n    callimp CreateFileW\n");
+    bo(g, "    cmp rax, -1\n    je __zincar_win_fail\n    jmp __zincar_win_ret\n");
+    e_win_path(g, "rename", 1);
+    bo(g, "    mov r8, 1\n    callimp MoveFileExW\n    jmp __zincar_win_bool\n");
+    e_win_path(g, "unlink", 0);
+    bo(g, "    callimp DeleteFileW\n    jmp __zincar_win_bool\n");
+    e_win_path(g, "mkdir", 0);
+    bo(g, "    mov rdx, 0\n    callimp CreateDirectoryW\n    jmp __zincar_win_bool\n");
+    e_win_path(g, "chdir", 0);
+    bo(g, "    callimp SetCurrentDirectoryW\n    jmp __zincar_win_bool\n");
+    // WIN32_FILE_ATTRIBUTE_DATA starts at rbp-64. Report type bits and
+    // synthetic permissions; neither create nor mkdir changes the default ACL.
+    e_win_path(g, "stat", 0);
+    bo(g, "    mov rdx, 0\n    lea r8, [rbp-64]\n    callimp GetFileAttributesExW\n");
+    bo(g, "    test eax, eax\n    je __zincar_win_fail\n    mov r10, [rbp-8]\n");
+    bo(g, "    mov eax, [rbp-64]\n    and eax, 16\n    mov [r10], 33188\n");
+    bo(g, "    je __zincar_win_size\n    mov [r10], 16877\n");
+    bo(g, "__zincar_win_size:\n    mov eax, [rbp-36]\n    shl rax, 32\n");
+    bo(g, "    mov ecx, [rbp-32]\n    or rax, rcx\n    mov [r10+8], rax\n");
+    // 100 ns ticks since 1601, with floor division even before 1970.
+    bo(g, "    mov rax, [rbp-44]\n    mov rcx, 116444736000000000\n    sub rax, rcx\n");
+    bo(g, "    mov rcx, 10000000\n    cqo\n    idiv rcx\n    cmp rdx, 0\n");
+    bo(g, "    jge __zincar_win_mtime\n    sub rax, 1\n    add rdx, rcx\n");
+    bo(g, "__zincar_win_mtime:\n    mov [r10+16], rax\n    mov rcx, 100\n");
+    bo(g, "    imul rdx, rcx\n    mov [r10+24], rdx\n    jmp __zincar_win_ok\n");
+    return 0;
+}
+
+fn e_win_helpers(g) {
+    bo(g, "\n__zincar_win_probe:\n    lea r10, [rsp+8]\n");
+    bo(g, "__zincar_win_page:\n    cmp rax, 4096\n    jl __zincar_win_last\n");
+    bo(g, "    sub r10, 4096\n    mov r11, [r10]\n    sub rax, 4096\n    jmp __zincar_win_page\n");
+    bo(g, "__zincar_win_last:\n    sub r10, rax\n    mov r11, [r10]\n    ret\n");
+    bo(g, "__zincar_win_exit:\n    sub rsp, 40\n    callimp ExitProcess\n");
+    bo(g, "__zincar_win_getpid:\n    sub rsp, 40\n    callimp GetCurrentProcessId\n");
+    bo(g, "    mov eax, eax\n    add rsp, 40\n    ret\n");
+    e_win_io(g, "read", "ReadFile");
+    e_win_io(g, "write", "WriteFile");
+    e_win_files(g);
+    bo(g, "__zincar_win_close:\n    push rbp\n    mov rbp, rsp\n    sub rsp, 32\n");
+    bo(g, "    cmp rcx, 0\n    jl __zincar_win_badfd\n    cmp rcx, 2\n    jle __zincar_win_ok\n");
+    bo(g, "    callimp CloseHandle\n__zincar_win_bool:\n    test eax, eax\n    je __zincar_win_fail\n");
+    bo(g, "__zincar_win_ok:\n    mov rax, 0\n__zincar_win_ret:\n");
+    bo(g, "    mov rsp, rbp\n    pop rbp\n    ret\n");
+    // Preserve the negative errno contract for the common filesystem errors.
+    bo(g, "__zincar_win_fail:\n    callimp GetLastError\n__zincar_win_errno:\n");
+    bo(g, "    cmp eax, 2\n    je __zincar_win_missing\n    cmp eax, 3\n    je __zincar_win_missing\n");
+    bo(g, "    cmp eax, 5\n    je __zincar_win_denied\n    cmp eax, 6\n    je __zincar_win_badfd\n");
+    bo(g, "    cmp eax, 80\n    je __zincar_win_exists\n    cmp eax, 183\n    je __zincar_win_exists\n");
+    bo(g, "    mov rax, -5\n    jmp __zincar_win_ret\n");
+    bo(g, "__zincar_win_badfd:\n    mov rax, -9\n    jmp __zincar_win_ret\n");
+    bo(g, "__zincar_win_invalid:\n    mov rax, -22\n    jmp __zincar_win_ret\n");
+    bo(g, "__zincar_win_missing:\n    mov rax, -2\n    jmp __zincar_win_ret\n");
+    bo(g, "__zincar_win_denied:\n    mov rax, -13\n    jmp __zincar_win_ret\n");
+    bo(g, "__zincar_win_exists:\n    mov rax, -17\n    jmp __zincar_win_ret\n");
+    return 0;
+}

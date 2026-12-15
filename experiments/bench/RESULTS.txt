@@ -1,0 +1,113 @@
+zincar runtime benchmark — RESULTS
+2026-12-12
+
+Environment
+-----------
+host      : Darwin arm64, Apple A18 Pro (Mac17,5)
+python    : 3.12.13
+clang     : Apple clang version 21.0.0 (clang-2100.4.1.1)
+target    : macos-aarch64
+zincar tools: .build/bootstrap/macos-aarch64/zincar1 + zincar-as
+            (PY=python3.12 ./tools/bootstrap.py, third-generation sha256 = 542edf7b9312806f…)
+
+Method
+------
+Each round runs the three artifacts zincar / clang-O0 / clang-O2 in rotating order, 15 rounds, median taken.
+The ms in the table is the child process's user+sys CPU time, not wall — when this run was taken the machine also had
+other processes, and wall counts the time spent "scheduled out" (the wall medians of the same runs were
+10–210 ms, while the CPU medians were 4–205 ms). Process startup (dyld + loading) has a
+shared floor measured at about 1.9 ms, which is also included in the numbers below.
+
+All four artifacts (zincar / clang -O0 / -O1 / -O2) produce identical stdout bytes and exit codes.
+The zincar side only uses zincar1 + zincar-as; clang only compiles .c.
+
+Table
+-----
+case         zincar ms  clang-O0  clang-O2  zincar/O0  zincar/O2
+---------- --------- --------- --------- -------- --------
+arith         182.51    204.30     85.07     0.89     2.15
+bits           54.95     66.09     26.55     0.83     2.07
+branch         90.47     89.11     45.68     1.02     1.98
+calls          46.62     39.60      4.42     1.18    10.55
+fib            54.35     56.06     29.45     0.97     1.85
+list           60.06     39.60      8.71     1.52     6.89
+matrix         24.02     21.00     12.62     1.14     1.90
+strscan        47.66     30.96     12.77     1.54     3.73
+
+The load average of this run = 0.94 / 3.44 / 4.39. Absolute numbers drift with load and frequency;
+what is stable across runs is the magnitude of the ratios (for example calls is always ~10–12×, list is always ~7×,
+strscan is always ~1.5× O0 / ~3.7–4.5× O2). Treat the table as "relative relationships between shapes",
+not as this machine's peak performance.
+
+How to read
+-----------
+- zincar/O0 ≈ 1: zincar's "one stack slot per temporary" backend is roughly in the same tier as an unoptimized compiler.
+- zincar/O0 > 1: in this shape zincar's local code is worse than clang -O0; above 1.5 you should look at
+  whether codegen reloads the loop variable/buffer pointer on every instruction.
+- zincar/O2: this is close to the upper bound you would get "if there were register allocation/inlining/LICM/strength reduction".
+  It is not entirely comparable: fixed inputs let clang do constant propagation and whole-block simplification, and real runtime
+  inputs would not give O2 this much information (see "Honest gaps" below).
+
+Analysis
+--------
+1) Shapes already close to O0: arith, bits, branch, fib, matrix (0.83–1.14×O0).
+   This shows that although the backend does not allocate registers, the two local optimizations — "small frames use ldur/stur + adjacent store→reload elision" —
+   have already pushed the fixed cost of straight-line arithmetic/branches/recursion down to the same tier as -O0.
+   arith and bits are even 11–17% faster than -O0: clang -O0's frame pointer and redundant spills cost more.
+
+2) Shapes slower than O0:
+   - strscan 1.54×O0 — the worst. For every byte read, the loop index, buffer base, three counters,
+     and inword each occupy a stack slot; zincar does "read stack → compute → write stack" for every IR, while -O0 at least keeps
+     part of the intermediate values in registers.
+   - list 1.52×O0 — pointer chasing itself cannot be avoided, but walk()'s sum/max/count all live behind the
+     *Acc struct and three fields must be loaded/stored every round; -O0 does the same thing, and what zincar does
+     extra is "spill every temporary separately".
+   - calls 1.18×O0 — the calling convention itself is not expensive; what is expensive is moving all arguments/return values
+     into/out of stack slots around each call.
+
+3) Shapes farthest from O2 (by zincar/O2):
+   - calls 10.6× — O2 inlines all these small functions, and even the even/odd mutual recursion simplifies to a parity test.
+     zincar has neither inlining nor register allocation. After subtracting the ~1.9 ms shared startup floor, the pure compute gap is about
+     18× (zincar 44.7 ms vs O2 2.5 ms), so this table actually still underestimates that gap.
+   - list 6.9× — pure pointer chasing + three loop-carried fields; O2 promotes the fields into registers,
+     zincar does about 8 loads/stores per round.
+   - strscan 3.7× — register allocation + strength reduction (address recurrence for buf+i) + possible vectorization.
+   - the remaining 1.85–2.15× — O2 mainly wins on strength reduction (division by a constant becomes multiply-add), LICM, loop unrolling/
+     vectorization and inlining. For arith, clang turns both /3 and %13 into multiply-add; zincar still
+     emits idiv-related instructions.
+
+4) Which class of change is most worth it:
+   1. **Register allocation / stack slot promotion**: a single local pass that "keeps loop variables and recently used values in registers"
+      would improve list, strscan, matrix and every loop at the same time.
+      This is the change with the widest reach, and the main component of the zincar/O2 gap.
+   2. **Small function inlining**: the shapes of calls and fib. At minimum inline leaf functions/single-basic-block functions,
+      then constant-propagate the inlined arguments.
+   3. **LICM + strength reduction + address CSE**: matrix's i*N, strscan's buf+i,
+      arith's / and %, are all classic wins from "loop-invariant or induction variable".
+   4. **Alias/escape information**: list's out.sum/max/count can only be promoted once out is proven not to
+      alias with p; this is the struct extension of item 1.
+   5. Popcount pattern recognition for bit operations (O2 turns pop16 into a single cnt) has a very narrow payoff,
+      and should come after the general passes, not before.
+
+Honest gaps
+-----------
+- **Fixed inputs**: none of the programs have runtime input. clang O2 can constant-propagate, inline and simplify
+  over the whole loop; a real program reading stdin/files/argv does not get that. The
+  zincar/O2 ratios of calls and arith are therefore skewed high. The next version should at least have one benchmark round read a seed from stdin.
+- **No checked shapes**: the corpus uses `*T` throughout; `[N]T` bounds checks and future slice/null checks
+  never enter the timing at all. If the language layer adds checks, this table cannot answer "are checks expensive".
+- **No I/O / allocation churn / copying / sorting / trees / cold-cache streaming**: strscan is a pure in-memory scan,
+  list is a hot arena; cold-cache streaming and repeated malloc/arena splitting were not measured.
+- **Only one target**: only macos-aarch64 was measured; the x86-64 backend (SysV calling convention, idiv)
+  numbers may differ.
+- **Startup cost**: O2's calls is only 4.42 ms, of which about 1.9 ms is process startup; part of the
+  zincar/O2 ratio of small programs is the shared floor, not the pure loop gap.
+- **Statistics**: 15-round median, no confidence interval; external load makes absolute numbers drift by more than 2×.
+  The magnitude of the ratios is stable, but do not treat differences like 0.89 vs 1.14 as significant.
+
+Reproduce
+---------
+PY=python3.12 ./tools/bootstrap.py
+bin/zincar run experiments/bench/run.zcr -- --rounds=15
+python3.12 tools/archcheck.py
+python3.12 tools/capcheck.py

@@ -1,0 +1,44 @@
+// lib — file metadata on top of the normalized stat primitive.
+//
+// sys_stat is raw (it writes through an address), so every call below sits inside one unsafe
+// block. The 32-byte record is the IR contract (spec §3.11): mode u64 at +0, size i64 at +8,
+// mtime seconds at +16, nanoseconds at +24. Callers see plain i64 values and never the record.
+//
+// A negative return is the errno; mode/size/mtime are non-negative, so it is distinguishable.
+
+include "../rt/zcr.zcr";
+
+const S_IFMT  = 61440;      // 0xF000: the file-type mask
+const S_IFDIR = 16384;      // 0x4000
+const S_IFREG = 32768;      // 0x8000
+
+fn st_field(path: str, off: i64) i64 {
+    var buf = 0;
+    unsafe { buf = alloc(32); }
+    var r = 0 - 1;
+    unsafe { r = sys_stat(path, buf); }
+    if (r < 0) { return r; }
+    var v = 0;
+    unsafe { v = get64(buf + off); }
+    return v;
+}
+
+fn st_mode(path: str) i64 { return st_field(path, 0); }
+fn st_size(path: str) i64 { return st_field(path, 8); }
+fn st_mtime(path: str) i64 { return st_field(path, 16); }
+fn st_nsec(path: str) i64 { return st_field(path, 24); }
+
+// 1 = yes, 0 = no, negative = the errno from the stat call.
+fn is_dir(path: str) i64 {
+    let m = st_mode(path);
+    if (m < 0) { return m; }
+    if ((m & S_IFMT) == S_IFDIR) { return 1; }
+    return 0;
+}
+
+fn is_file(path: str) i64 {
+    let m = st_mode(path);
+    if (m < 0) { return m; }
+    if ((m & S_IFMT) == S_IFREG) { return 1; }
+    return 0;
+}

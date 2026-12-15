@@ -1,0 +1,376 @@
+// archcheck.zcr — dependency-direction checker.
+//
+// This replaces tools/archcheck.py. The caller passes layers.toml and the
+// Python file list (the test runner uses find), so the tool needs no directory walking:
+//
+//   bin/zincar run tools/archcheck.zcr -- layers.toml $(find cc ir limits asm0 tests -name '*.py')
+
+include "$RT";
+
+const MAX_LAYERS = 16;
+const MAX_MAY = 8;
+
+fn out(s) {
+    zcr_write_n(1, s, zcr_strlen(s));
+    return 0;
+}
+fn outn(p, n) {
+    zcr_write_n(1, p, n);
+    return 0;
+}
+fn err(s) {
+    zcr_write_n(2, s, zcr_strlen(s));
+    return 0;
+}
+fn eq(p, n, q, m) i64 {
+    if (n != m) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) != get8(q + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+fn starts(p, n, i, lit, ln) i64 {
+    if (i + ln > n) { return 0; }
+    var k = 0;
+    while (k < ln) {
+        if (get8(p + i + k) != get8(lit + k)) { return 0; }
+        k = k + 1;
+    }
+    return 1;
+}
+fn trim(p, n) i64 {
+    var i = 0;
+    while (i < n && (get8(p + i) == 32 || get8(p + i) == 9)) { i = i + 1; }
+    var e = n;
+    while (e > i && (get8(p + e - 1) == 32 || get8(p + e - 1) == 9 || get8(p + e - 1) == 13)) { e = e - 1; }
+    // Return the new length; callers use p + leading offset separately.
+    return (e - i);
+}
+fn lead(p, n) i64 {
+    var i = 0;
+    while (i < n && (get8(p + i) == 32 || get8(p + i) == 9)) { i = i + 1; }
+    return i;
+}
+fn str_lt(p, n, q, m) i64 {
+    var i = 0;
+    while (i < n && i < m) {
+        if (get8(p + i) < get8(q + i)) { return 1; }
+        if (get8(p + i) > get8(q + i)) { return 0; }
+        i = i + 1;
+    }
+    return n < m;
+}
+
+fn basen(p, n) i64 {
+    var i = n;
+    while (i > 0) {
+        if (get8(p + i - 1) == 47) { return i; }
+        i = i - 1;
+    }
+    return 0;
+}
+fn suffix_py(p, n) i64 {
+    if (n < 3) { return 0; }
+    return get8(p + n - 3) == 46 && get8(p + n - 2) == 112 && get8(p + n - 1) == 121;
+}
+
+fn layer_path_eq(a, an, b, bn) i64 {
+    // Compare layer paths; '/' and '.' are equivalent for prefix tests.
+    if (an != bn) { return 0; }
+    var i = 0;
+    while (i < an) {
+        var x = get8(a + i);
+        var y = get8(b + i);
+        if (x == 47) { x = 46; }
+        if (y == 47) { y = 46; }
+        if (x != y) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Resolve a dotted module to a layer index, or -1 for the standard library.
+fn resolve(mod, mn, lp, ln, np, nn, count) i64 {
+    var i = 0;
+    while (i < count) {
+        let p = get64(lp + i * 8);
+        let pn = get64(ln + i * 8);
+        // full path prefix: module == path or module starts path + "."
+        if (mn >= pn && layer_path_eq(mod, pn, p, pn) != 0 &&
+            (mn == pn || get8(mod + pn) == 46)) {
+            return i;
+        }
+        i = i + 1;
+    }
+    var topn = 0;
+    while (topn < mn && get8(mod + topn) != 46) { topn = topn + 1; }
+    i = 0;
+    while (i < count) {
+        let name = get64(np + i * 8);
+        let name_n = get64(nn + i * 8);
+        if (eq(mod, topn, name, name_n)) { return i; }
+        let pp = get64(lp + i * 8);
+        let pn = get64(ln + i * 8);
+        let b = basen(pp, pn);
+        if (eq(mod, topn, pp + b, pn - b)) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn owner_of(rel, rn, lp, ln, count) i64 {
+    var best = 0 - 1;
+    var bestlen = 0 - 1;
+    var i = 0;
+    while (i < count) {
+        let p = get64(lp + i * 8);
+        let pn = get64(ln + i * 8);
+        if (rn >= pn && (rn == pn || get8(rel + pn) == 47) &&
+            layer_path_eq(rel, pn, p, pn) != 0 && pn > bestlen) {
+            best = i;
+            bestlen = pn;
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 2) {
+        out("usage: archcheck.zcr <layers.toml> <file.py>...\n");
+        return 2;
+    }
+    let toml_path = zcr_argv(sp, 1);
+    let tbuf = alloc(65536);
+    let tn = zcr_readfile(toml_path, tbuf, 65535);
+    if (tn < 0) {
+        err("missing layers.toml\n");
+        return 1;
+    }
+    put8(tbuf + tn, 0);
+
+    let lp = alloc(MAX_LAYERS * 8);
+    let ln = alloc(MAX_LAYERS * 8);
+    let np = alloc(MAX_LAYERS * 8);
+    let nn = alloc(MAX_LAYERS * 8);
+    let mp = alloc(MAX_LAYERS * MAX_MAY * 8);
+    let ml = alloc(MAX_LAYERS * MAX_MAY * 8);
+    let mn = alloc(MAX_LAYERS * 8);
+    var count = 0;
+    var cur = 0 - 1;
+    var i = 0;
+    while (i < tn) {
+        let s = i;
+        while (i < tn && get8(tbuf + i) != 10) { i = i + 1; }
+        let e = i;
+        if (i < tn) { i = i + 1; }
+        let off = lead(tbuf + s, e - s);
+        let p = tbuf + s + off;
+        let n = trim(p, e - s - off);
+        if (n == 0) { continue; }
+        if (get8(p) == 35) { continue; }
+        if (starts(p, n, 0, "[[layer]]", 9) != 0) {
+            if (count >= MAX_LAYERS) { err("too many layers\n"); return 1; }
+            cur = count;
+            count = count + 1;
+            put64(mn + cur * 8, 0);
+            put64(lp + cur * 8, 0);
+            put64(ln + cur * 8, 0);
+            put64(np + cur * 8, 0);
+            put64(nn + cur * 8, 0);
+            continue;
+        }
+        if (cur < 0) { continue; }
+        if (starts(p, n, 0, "name", 4) != 0) {
+            var q = 4;
+            while (q < n && get8(p + q) != 34) { q = q + 1; }
+            let a = q + 1;
+            var b = a;
+            while (b < n && get8(p + b) != 34) { b = b + 1; }
+            put64(np + cur * 8, p + a);
+            put64(nn + cur * 8, b - a);
+        } else if (starts(p, n, 0, "path", 4) != 0) {
+            var q = 4;
+            while (q < n && get8(p + q) != 34) { q = q + 1; }
+            let a = q + 1;
+            var b = a;
+            while (b < n && get8(p + b) != 34) { b = b + 1; }
+            put64(lp + cur * 8, p + a);
+            put64(ln + cur * 8, b - a);
+        } else if (starts(p, n, 0, "may_import", 10) != 0) {
+            var q = 10;
+            while (q < n && get8(p + q) != 91) { q = q + 1; }
+            q = q + 1;
+            var k = 0;
+            while (q < n && get8(p + q) != 93) {
+                if (get8(p + q) == 34) {
+                    let a = q + 1;
+                    var b = a;
+                    while (b < n && get8(p + b) != 34) { b = b + 1; }
+                    if (k < MAX_MAY) {
+                        put64(mp + (cur * MAX_MAY + k) * 8, p + a);
+                        put64(ml + (cur * MAX_MAY + k) * 8, b - a);
+                        k = k + 1;
+                    }
+                    q = b;
+                }
+                q = q + 1;
+            }
+            put64(mn + cur * 8, k);
+        }
+    }
+    if (count == 0) {
+        err("no layer in layers.toml\n");
+        return 1;
+    }
+
+    // Sorted copy of layer indices by name, for the summary line.
+    let order = alloc(MAX_LAYERS * 8);
+    i = 0;
+    while (i < count) { put64(order + i * 8, i); i = i + 1; }
+    i = 0;
+    while (i < count) {
+        var j = i + 1;
+        while (j < count) {
+            let a = get64(order + i * 8);
+            let b = get64(order + j * 8);
+            if (str_lt(get64(np + b * 8), get64(nn + b * 8),
+                       get64(np + a * 8), get64(nn + a * 8)) != 0) {
+                put64(order + i * 8, b); put64(order + j * 8, a);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+
+    out("architecture check\n");
+    out("  layers : ");
+    i = 0;
+    while (i < count) {
+        let k = get64(order + i * 8);
+        if (i != 0) { out("  "); }
+        outn(get64(np + k * 8), get64(nn + k * 8));
+        out("(");
+        outn(get64(lp + k * 8), get64(ln + k * 8));
+        out(")");
+        i = i + 1;
+    }
+    out("\n");
+
+    var files = 0;
+    var violations = 0;
+    var a = 2;
+    while (a < argc) {
+        let path = zcr_argv(sp, a);
+        let pn = zcr_strlen(path);
+        if (suffix_py(path, pn) != 0) {
+            files = files + 1;
+            let rel = path;
+            let rn = pn;
+            // the runner passes paths relative to the repo root; strip a leading "./".
+            var owner = 0 - 1;
+            let forced_tests = 0;
+            if (rn >= 6 && starts(rel, rn, 0, "tests/", 6) != 0) { owner = 0 - 2; }
+            else { owner = owner_of(rel, rn, lp, ln, count); }
+            if (owner == 0 - 1) { a = a + 1; continue; }
+
+            let buf = alloc(1048576);
+            let n = zcr_readfile(path, buf, 1048575);
+            if (n < 0) {
+                violations = violations + 1;
+                out("  ❌ "); outn(rel, rn); out(":0\n      cannot read file\n");
+                a = a + 1;
+                continue;
+            }
+            var li = 0;
+            var line = 0;
+            while (li < n) {
+                let s = li;
+                while (li < n && get8(buf + li) != 10) { li = li + 1; }
+                let e = li;
+                if (li < n) { li = li + 1; }
+                line = line + 1;
+                let off = lead(buf + s, e - s);
+                let p = buf + s + off;
+                let ln2 = trim(p, e - s - off);
+                if (ln2 == 0 || get8(p) == 35) { continue; }
+                if (starts(p, ln2, 0, "import ", 7) != 0) {
+                    // One or more comma-separated modules.
+                    var q = 7;
+                    while (q < ln2) {
+                        while (q < ln2 && (get8(p + q) == 32 || get8(p + q) == 9)) { q = q + 1; }
+                        let a0 = q;
+                        while (q < ln2 && get8(p + q) != 32 && get8(p + q) != 9 && get8(p + q) != 44) { q = q + 1; }
+                        let mn2 = q - a0;
+                        if (mn2 > 0) {
+                            let t = resolve(p + a0, mn2, lp, ln, np, nn, count);
+                            if (t >= 0 && (owner == 0 - 2 || t != owner)) {
+                                var allowed = 0;
+                                if (owner >= 0) {
+                                    let k = get64(mn + owner * 8);
+                                    var z = 0;
+                                    while (z < k) {
+                                        if (eq(get64(mp + (owner * MAX_MAY + z) * 8), get64(ml + (owner * MAX_MAY + z) * 8),
+                                               get64(np + t * 8), get64(nn + t * 8)) != 0) { allowed = 1; }
+                                        z = z + 1;
+                                    }
+                                }
+                                if (allowed == 0) {
+                                    violations = violations + 1;
+                                    out("  ❌ "); outn(rel, rn); out(":"); zcr_putn_fd(1, line); out("\n      ");
+                                    if (owner == 0 - 2) { out("tests"); } else { outn(get64(np + owner * 8), get64(nn + owner * 8)); }
+                                    out(" → "); outn(get64(np + t * 8), get64(nn + t * 8));
+                                    out(" out of bounds\n");
+                                }
+                            }
+                        }
+                        while (q < ln2 && get8(p + q) != 44) { q = q + 1; }
+                        if (q < ln2) { q = q + 1; }
+                    }
+                } else if (starts(p, ln2, 0, "from ", 5) != 0) {
+                    var q = 5;
+                    while (q < ln2 && (get8(p + q) == 32 || get8(p + q) == 9)) { q = q + 1; }
+                    if (q < ln2 && get8(p + q) != 46) {
+                        let a0 = q;
+                        while (q < ln2 && get8(p + q) != 32 && get8(p + q) != 9) { q = q + 1; }
+                        let mn2 = q - a0;
+                        let t = resolve(p + a0, mn2, lp, ln, np, nn, count);
+                        if (t >= 0 && (owner == 0 - 2 || t != owner)) {
+                            var allowed = 0;
+                            if (owner >= 0) {
+                                let k = get64(mn + owner * 8);
+                                var z = 0;
+                                while (z < k) {
+                                    if (eq(get64(mp + (owner * MAX_MAY + z) * 8), get64(ml + (owner * MAX_MAY + z) * 8),
+                                           get64(np + t * 8), get64(nn + t * 8)) != 0) { allowed = 1; }
+                                    z = z + 1;
+                                }
+                            }
+                            if (allowed == 0) {
+                                violations = violations + 1;
+                                out("  ❌ "); outn(rel, rn); out(":"); zcr_putn_fd(1, line); out("\n      ");
+                                if (owner == 0 - 2) { out("tests"); } else { outn(get64(np + owner * 8), get64(nn + owner * 8)); }
+                                out(" → "); outn(get64(np + t * 8), get64(nn + t * 8));
+                                out(" out of bounds\n");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        a = a + 1;
+    }
+
+    out("  Scan   : "); zcr_putn_fd(1, files); out(" Python files\n");
+    if (violations == 0) {
+        out("  ✅ no out-of-bounds dependencies\n");
+        return 0;
+    }
+    out("\n  ");
+    zcr_putn_fd(1, violations);
+    out(" out-of-bounds -- fix the dependency, do not edit layers.toml to accommodate it.\n");
+    return 1;
+}

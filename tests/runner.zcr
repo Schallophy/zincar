@@ -1,0 +1,826 @@
+// runner.zcr — the test runner. Replaces test.sh.
+//
+//   runner <root> <toolchain dir> <target> <PATH> <python> <jobs> [options] [suite...]
+//
+// Options: --list, --strict, --update, --fast.
+// Start it in the repository root: suites use relative paths and zincar has no chdir.
+//
+// A suite is compiled by the cached toolchain and run as an ordinary program.
+// `--strict` fails while any .sh remains under tests/.
+
+include "lib/suite.zcr";
+
+const CAP = 2097152;
+const MAX = 64;
+const SLOTS = MAX * 2;
+
+// kind|name|label|fast|arg
+//
+// z = tests/<name>.zcr            arg is passed as the suite's argv[6]
+// s = tests/<name>.sh (legacy)    arg becomes FRONT_SHARD=<arg>
+fn table_text() *u8 {
+    return ptr("z|runmacho|S12 loader tool|0|\nz|inline|S13 Inline functions|0|\nz|licm|S14 LICM|0|\nz|ind|S15 address induction|0|\nz|global|S16 global variable|0|\nz|dce|S17 dead code elimination|0|\nz|build|S6b build entry|0|\nz|compat|Examples and benchmark entry points|0|\nz|front|S2b frontend 4/4|1|4\nz|front|S2b frontend 2/4|1|2\nz|front|S2b frontend 1/4|1|1\nz|front|S2b frontend 3/4|1|3\nz|backend|S2c backend|1|\nz|arm64|S8b arm64 (Python backend)|0|\nz|selfhost|S3b self-host IR|1|\nz|seed|S10 freeze seed|0|\nz|parse|S3d self-host syntax|0|\nz|regalloc|S10b register allocation analysis|0|\nz|safe|S11 safe subset|0|\nz|lex|S3c self-host lexer|0|\nz|capacity|S9 capacity guardrail|0|\nz|stdlib|S5a standard library layering|0|\nz|data|S5d data abstractions|0|\nz|env|S5e environment|0|\nz|writer|S5f buffered writer|0|\nz|io|S5h slice I/O|0|\nz|stat|S5i file metadata|0|\nz|dir|S5j directory listing|0|\nz|cwd|S5k current directory|0|\nz|file|S5l whole-file writes|0|\nz|fs|S5m file reads and rename|0|\nz|driver|S3i self-host driver + S4|0|\nz|mkexe|S3j native build driver|0|\nz|rt|S3 runtime|0|\nz|semantics|S3e semantic contract|0|\nz|codegen|S3f self-host fallback|0|\nz|asm|S3g self-host backend|0|\nz|loader|S3h include expansion|0|\nz|ir|S2a IR|0|\nz|macho|L2b Mach-O wrapper|0|\nz|target|S8a target abstraction|0|\nz|windows|S8c Windows PE (structural)|0|\nz|syscalls|S5c syscall whitelist|0|\nz|zincaras|S6 self-host assembler|0|\n");
+}
+
+fn table_lines() i64 {
+    var p = table_text();
+    var n = 0;
+    while (get8(p) != 0) {
+        if (get8(p) == 10) { n = n + 1; }
+        p = p + 1;
+    }
+    return n;
+}
+
+fn line_at(i) *u8 {
+    var p = table_text();
+    var k = 0;
+    while (k < i) {
+        while (get8(p) != 10) { p = p + 1; }
+        p = p + 1;
+        k = k + 1;
+    }
+    return p;
+}
+
+fn line_len(p) i64 {
+    var n = 0;
+    while (get8(p + n) != 10 && get8(p + n) != 0) { n = n + 1; }
+    return n;
+}
+
+fn field_start(p, n, idx) i64 {
+    var i = 0;
+    var k = 0;
+    while (k < idx && i < n) {
+        if (get8(p + i) == 124) { k = k + 1; }
+        i = i + 1;
+    }
+    return i;
+}
+
+fn field_len(p, n, idx) i64 {
+    let s = field_start(p, n, idx);
+    var e = s;
+    while (e < n && get8(p + e) != 124) { e = e + 1; }
+    return e - s;
+}
+
+fn field_copy(dst, p, n, idx) i64 {
+    let s = field_start(p, n, idx);
+    let m = field_len(p, n, idx);
+    zcr_memcpy(dst, p + s, m);
+    put8(dst + m, 0);
+    return m;
+}
+
+fn eq_str(p, q) i64 {
+    return zcr_strcmp(p, q) == 0;
+}
+
+fn is_digit(c) i64 {
+    return c >= 48 && c <= 57;
+}
+
+fn parse_i64(s) i64 {
+    var i = 0;
+    var v = 0;
+    while (is_digit(get8(s + i))) {
+        v = v * 10 + (get8(s + i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn env_add(envbuf, env, k, offset, name, val) i64 {
+    put64(env + k * 8, envbuf + offset);
+    var q = offset;
+    q = tst_append(envbuf, q, name);
+    q = tst_append(envbuf, q, val);
+    put8(envbuf + q, 0);
+    return q + 1;
+}
+
+fn build_env(envbuf, env, path, update, shard) i64 {
+    var q = env_add(envbuf, env, 0, 0, "PATH=", path);
+    var k = 1;
+    if (update != 0) {
+        q = env_add(envbuf, env, k, q, "UPDATE=", "1");
+        k = k + 1;
+    }
+    if (shard != 0) {
+        env_add(envbuf, env, k, q, "FRONT_SHARD=", shard);
+        k = k + 1;
+    }
+    put64(env + k * 8, 0);
+    return k;
+}
+
+// Compile src with z1 and assemble with zas; leave an executable at out.
+fn build_program(z1, zas, src, tflag, out, env) i64 {
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    // Test harnesses may hold several large capture buffers simultaneously.
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    let casbuf = alloc(CAP);
+    var r = tst_capture(av, env, casbuf, CAP - 1);
+    if (tst_code(r) != 0) { return 1; }
+    let cas = alloc(1024);
+    tst_cat(cas, out, ".cas");
+    if (tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 1; }
+
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let binbuf = alloc(CAP);
+    r = tst_capture(aav, env, binbuf, CAP - 1);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(out, binbuf, tst_len(r), env) != 0) { return 1; }
+    if (tst_chmod_x(out) != 0) { return 1; }
+    return 0;
+}
+
+fn copy_file(src, dst, env) i64 {
+    let buf = alloc(CAP);
+    let n = zcr_readfile(src, buf, CAP - 1);
+    if (n < 0) { return 1; }
+    if (tst_write_n(dst, buf, n, env) != 0) { return 1; }
+    return tst_chmod_x(dst);
+}
+
+// Replace newlines with NUL and collect the line pointers; returns the count.
+fn split_lines(buf, n, out, max) i64 {
+    var count = 0;
+    var i = 0;
+    while (i < n && count < max) {
+        put64(out + count * 8, buf + i);
+        count = count + 1;
+        while (i < n && get8(buf + i) != 10) { i = i + 1; }
+        if (i < n) {
+            put8(buf + i, 0);
+            i = i + 1;
+        }
+    }
+    return count;
+}
+
+fn run_find(argv, env, buf, cap, out, max) i64 {
+    let r = tst_capture(argv, env, buf, cap - 1);
+    if (tst_code(r) != 0) { return 0; }
+    let n = tst_len(r);
+    return split_lines(buf, n, out, max);
+}
+
+fn print_file(path) i64 {
+    let buf = alloc(CAP);
+    let n = zcr_readfile(path, buf, CAP - 1);
+    if (n > 0) { tst_outn(buf, n); }
+    return n;
+}
+
+fn usage() i64 {
+    tst_out("usage: runner <root> <toolchain dir> <target> <PATH> <python> <jobs> [options] [suite...]\n");
+    return 2;
+}
+
+// Context block: keeps start() to three arguments.
+// +0 nbuf +8 abuf +16 kinds +24 scratch +32 logs +40 outs +48 sdirs +56 tools
+// +64 pids +72 pkind +80 pidx +88 z1 +96 zas +104 tflag +112 target +120 path
+// +128 python +136 update +144 env
+// Run argv with stdout/stderr appended to logp. The file must already exist (an empty
+// file is enough); sys_open here only opens it for writing. Returns the child pid.
+fn spawn_logged(argv, env, logp) i64 {
+    let pid = zcr_fork();
+    if (pid != 0) { return pid; }
+    let fd = sys_open(logp, 1);
+    if (fd >= 0) {
+        sys_dup2(fd, 1);
+        sys_dup2(fd, 2);
+        if (fd != 1 && fd != 2) { sys_close(fd); }
+    }
+    sys_execve(get64(argv), argv, env);
+    sys_exit(127);
+    return 0;
+}
+
+fn register(pid, kind, idx, pids, pkind, pidx, slots) i64 {
+    put64(pids + slots * 8, pid);
+    put64(pkind + slots * 8, kind);
+    put64(pidx + slots * 8, idx);
+    return slots + 1;
+}
+
+fn start(ctx, i, slots) i64 {
+    let nbuf = get64(ctx + 0);
+    let abuf = get64(ctx + 8);
+    let kinds = get64(ctx + 16);
+    let scratch = get64(ctx + 24);
+    let logs = get64(ctx + 32);
+    let outs = get64(ctx + 40);
+    let sdirs = get64(ctx + 48);
+    let tools = get64(ctx + 56);
+    let pids = get64(ctx + 64);
+    let pkind = get64(ctx + 72);
+    let pidx = get64(ctx + 80);
+    let z1 = get64(ctx + 88);
+    let zas = get64(ctx + 96);
+    let tflag = get64(ctx + 104);
+    let target = get64(ctx + 112);
+    let path = get64(ctx + 120);
+    let python = get64(ctx + 128);
+    let update = get64(ctx + 136);
+    let env = get64(ctx + 144);
+
+    let lp = logs + i * 256;
+    var q = tst_append(lp, 0, scratch);
+    q = tst_append(lp, q, "/log-");
+    q = tst_append_dec(lp, q, i);
+    put8(lp + q, 0);
+
+    let op = outs + i * 256;
+    q = tst_append(op, 0, scratch);
+    q = tst_append(op, q, "/bin-");
+    q = tst_append_dec(op, q, i);
+    put8(op + q, 0);
+
+    let sd = sdirs + i * 256;
+    q = tst_append(sd, 0, scratch);
+    q = tst_append(sd, q, "/s");
+    q = tst_append_dec(sd, q, i);
+    put8(sd + q, 0);
+    sys_mkdir(sd, 511);
+
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return slots; }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+
+    let tpid = zcr_fork();
+    if (tpid == 0) {
+        sys_close(wfd);
+        sys_dup2(rfd, 0);
+        sys_close(rfd);
+        let dn = sys_open("/dev/null", 1);
+        if (dn >= 0) {
+            sys_dup2(dn, 1);
+            if (dn != 1) { sys_close(dn); }
+        }
+        let tav = alloc(3 * 8);
+        put64(tav + 0, "/usr/bin/tee");
+        put64(tav + 8, lp);
+        put64(tav + 16, 0);
+        sys_execve("/usr/bin/tee", tav, env);
+        sys_exit(127);
+    }
+
+    let jpid = zcr_fork();
+    if (jpid == 0) {
+        sys_close(rfd);
+        sys_dup2(wfd, 1);
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+
+        let name = nbuf + i * 64;
+        let arg = abuf + i * 64;
+        let cenvb = alloc(16384);
+        let cenv = alloc(64);
+        build_env(cenvb, cenv, path, update, 0);
+
+        let src1 = alloc(512);
+        let src2 = alloc(512);
+        tst_cat(src1, "tests/", name);
+        tst_cat(src2, src1, ".zcr");
+        let tzb = alloc(256);
+        tst_path(tzb, tools, "zincar1");
+        let tza = alloc(256);
+        tst_path(tza, tools, "zincar-as");
+        if (build_program(tzb, tza, src2, tflag, op, cenv) != 0) {
+            tst_out("  compile failed: ");
+            tst_out(name);
+            tst_out("\n");
+            sys_exit(1);
+        }
+        let eav = alloc(8 * 8);
+        put64(eav + 0, op);
+        put64(eav + 8, tools);
+        put64(eav + 16, sd);
+        put64(eav + 24, target);
+        put64(eav + 32, path);
+        put64(eav + 40, python);
+        put64(eav + 48, 0);
+        var a = 0;
+        while (get8(arg + a) != 0) { a = a + 1; }
+        if (a > 0) {
+            put64(eav + 48, arg);
+            put64(eav + 56, 0);
+        }
+        if (eq_str(name, "build")) {
+            // The build suite exercises the real cache and source invalidation.
+            // Run it from a source copy so it cannot race other builds.
+            let fixture = "tests/lib/build_fixture.py";
+            let bav = alloc(9 * 8);
+            put64(bav + 0, python);
+            put64(bav + 8, fixture);
+            put64(bav + 16, op);
+            put64(bav + 24, tools);
+            put64(bav + 32, sd);
+            put64(bav + 40, target);
+            put64(bav + 48, path);
+            put64(bav + 56, python);
+            put64(bav + 64, 0);
+            sys_execve(python, bav, cenv);
+            sys_exit(127);
+        }
+        sys_execve(op, eav, cenv);
+        sys_exit(127);
+    }
+
+    sys_close(wfd);
+    var s2 = register(tpid, 0, i, pids, pkind, pidx, slots);
+    s2 = register(jpid, 1, i, pids, pkind, pidx, s2);
+    return s2;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 7) { return usage(); }
+    let root = zcr_argv(sp, 1);
+    let toolsdir = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let python = zcr_argv(sp, 5);
+    var jobs = parse_i64(zcr_argv(sp, 6));
+    if (jobs < 1) { jobs = 1; }
+
+    var list = 0;
+    var strict = 0;
+    var update = 0;
+    var fast = 0;
+    var trust = 0;
+    var i = 7;
+    while (i < argc) {
+        let a = zcr_argv(sp, i);
+        if (eq_str(a, "--list")) {
+            list = 1;
+        } else if (eq_str(a, "--strict")) {
+            strict = 1;
+        } else if (eq_str(a, "--update")) {
+            update = 1;
+        } else if (eq_str(a, "--fast")) {
+            fast = 1;
+        } else if (eq_str(a, "--trust")) {
+            trust = 1;
+        }
+        i = i + 1;
+    }
+
+    let count = table_lines();
+    let nbuf = alloc(MAX * 64);
+    let lbuf = alloc(MAX * 256);
+    let abuf = alloc(MAX * 64);
+    let kinds = alloc(MAX * 8);
+    let fasts = alloc(MAX * 8);
+    let selected = alloc(MAX * 8);
+
+
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    i = 0;
+    while (i < count) {
+        let lp = line_at(i);
+        let ln = line_len(lp);
+        field_copy(nbuf + i * 64, lp, ln, 1);
+        field_copy(lbuf + i * 256, lp, ln, 2);
+        field_copy(abuf + i * 64, lp, ln, 4);
+        put64(kinds + i * 8, get8(lp));
+        put64(fasts + i * 8, parse_i64(lp + field_start(lp, ln, 3)));
+        i = i + 1;
+    }
+
+    var has_names = 0;
+    var j = 7;
+    while (j < argc) {
+        let a = zcr_argv(sp, j);
+        if (get8(a) != 45) {
+            has_names = 1;
+            var known = 0;
+            var t = 0;
+            while (t < count) {
+                if (eq_str(a, nbuf + t * 64)) { known = 1; }
+                t = t + 1;
+            }
+            if (known == 0) {
+                tst_out("unknown suite: ");
+                tst_out(a);
+                tst_out("\n");
+                return 2;
+            }
+        }
+        j = j + 1;
+    }
+
+    var skipped_trust = 0;
+    i = 0;
+    while (i < count) {
+        var take = 1;
+        if (fast != 0 && get64(fasts + i * 8) == 0) { take = 0; }
+        // S10 is the cold seed -> anchor -> generations chain. It is the independent evidence,
+        // but it is not needed on every local run: `bin/zincar test --trust` (CI) runs it.
+        // An explicitly named suite still runs, so `zincar test seed` keeps working.
+        if (take != 0 && trust == 0 && has_names == 0 && eq_str(nbuf + i * 64, "seed")) {
+            take = 0;
+            skipped_trust = 1;
+        }
+        if (take != 0 && has_names != 0) {
+            var named = 0;
+            j = 7;
+            while (j < argc) {
+                let a = zcr_argv(sp, j);
+                if (get8(a) != 45 && eq_str(a, nbuf + i * 64)) { named = 1; }
+                j = j + 1;
+            }
+            take = named;
+        }
+        put64(selected + i * 8, take);
+        i = i + 1;
+    }
+    if (skipped_trust != 0 && list == 0) {
+        tst_out("note: S10 trust chain skipped; `bin/zincar test --trust` runs it (CI does)\n");
+    }
+
+    if (list != 0) {
+        i = 0;
+        while (i < count) {
+            if (get64(selected + i * 8) != 0) {
+                tst_out(nbuf + i * 64);
+                tst_out("\n");
+            }
+            i = i + 1;
+        }
+        return 0;
+    }
+
+    let scratch = alloc(256);
+    if (tst_scratch(scratch, "/tmp/zcr-run-") != 0) {
+        tst_out("runner: cannot create a private scratch directory\n");
+        return 2;
+    }
+
+    let envbuf = alloc(16384);
+    let env = alloc(512);
+    build_env(envbuf, env, path, update, 0);
+
+    // A private copy of the toolchain for the suites.
+    let tools = alloc(256);
+    tst_cat(tools, scratch, "/tools");
+    sys_mkdir(tools, 511);
+    let ts1 = alloc(256);
+    tst_path(ts1, tools, "seed1");
+    let tsa = alloc(256);
+    tst_path(tsa, tools, "seed-as");
+    let tz1 = alloc(256);
+    tst_path(tz1, tools, "zincar1");
+    let tzas = alloc(256);
+    tst_path(tzas, tools, "zincar-as");
+    let tbe = alloc(256);
+    tst_path(tbe, tools, "zincar-be");
+    let xs1 = alloc(256);
+    tst_path(xs1, toolsdir, "seed1");
+    let xsa = alloc(256);
+    tst_path(xsa, toolsdir, "seed-as");
+    let xz1 = alloc(256);
+    tst_path(xz1, toolsdir, "zincar1");
+    let xza = alloc(256);
+    tst_path(xza, toolsdir, "zincar-as");
+    let xbe = alloc(256);
+    tst_path(xbe, toolsdir, "zincar-be");
+    if (copy_file(xs1, ts1, env) != 0 || copy_file(xsa, tsa, env) != 0 ||
+        copy_file(xz1, tz1, env) != 0 || copy_file(xza, tzas, env) != 0 ||
+        copy_file(xbe, tbe, env) != 0) {
+        tst_out("runner: cannot copy the toolchain\n");
+        return 2;
+    }
+
+    var failures = 0;
+    var boot_pid = 0;
+    var boot_log = 0;
+    var boot_status = 0;
+    var boot_tracked = 0;
+
+    var sh_n = 0;
+    let shout = alloc(4096 * 8);
+    var strict_n = 0;
+    let strictout = alloc(4096 * 8);
+
+    // Named suites run alone; fast mode is the old ~2 s smoke path: only the fast
+    // suites, no static checks, no S1 and no S4. --strict still runs the static phase.
+    if (has_names == 0 && (fast == 0 || strict != 0)) {
+    // Serial pre-phase: static checks, S1, S4.
+    let find_av = alloc(16 * 8);
+    put64(find_av + 0, "/usr/bin/find");
+    put64(find_av + 8, "cc");
+    put64(find_av + 16, "ir");
+    put64(find_av + 24, "limits");
+    put64(find_av + 32, "asm0");
+    put64(find_av + 40, "tests");
+    put64(find_av + 48, "-name");
+    put64(find_av + 56, "*.py");
+    put64(find_av + 64, "-not");
+    put64(find_av + 72, "-path");
+    put64(find_av + 80, "*/__pycache__/*");
+    put64(find_av + 88, 0);
+    let pybuf = alloc(65536);
+    let pyout = alloc(4096 * 8);
+    let py_n = run_find(find_av, env, pybuf, 65536, pyout, 4096);
+
+    put64(find_av + 0, "/usr/bin/find");
+    put64(find_av + 8, "compiler");
+    put64(find_av + 16, "-name");
+    put64(find_av + 24, "*.zcr");
+    put64(find_av + 32, 0);
+    let zcbuf = alloc(65536);
+    let zcout = alloc(4096 * 8);
+    let zc_n = run_find(find_av, env, zcbuf, 65536, zcout, 4096);
+
+    put64(find_av + 0, "/usr/bin/find");
+    put64(find_av + 8, "tests");
+    put64(find_av + 16, "-maxdepth");
+    put64(find_av + 24, "1");
+    put64(find_av + 32, "-name");
+    put64(find_av + 40, "*.sh");
+    put64(find_av + 48, 0);
+    let shbuf = alloc(65536);
+    sh_n = run_find(find_av, env, shbuf, 65536, shout, 4096);
+
+    put64(find_av + 0, "/usr/bin/find");
+    put64(find_av + 8, "tests");
+    put64(find_av + 16, "-name");
+    put64(find_av + 24, "*.sh");
+    put64(find_av + 32, 0);
+    let srbuf = alloc(65536);
+    strict_n = run_find(find_av, env, srbuf, 65536, strictout, 4096);
+
+    let tool_av = alloc(4096 * 8);
+    let tool_bin = alloc(256);
+    var k = 0;
+
+    tst_out("\n──── architecture ────\n");
+    tst_path(tool_bin, scratch, "archcheck");
+    if (build_program(tz1, tzas, "tools/archcheck.zcr", tflag, tool_bin, env) != 0) {
+        tst_out("archcheck: build failed\n");
+        failures = failures + 1;
+    } else {
+        put64(tool_av + 0, tool_bin);
+        put64(tool_av + 8, "layers.toml");
+        k = 0;
+        while (k < py_n) {
+            put64(tool_av + (2 + k) * 8, get64(pyout + k * 8));
+            k = k + 1;
+        }
+        put64(tool_av + (2 + py_n) * 8, 0);
+        if (tst_run(tool_av, env) != 0) { failures = failures + 1; }
+    }
+
+    tst_out("\n──── capacity constant ────\n");
+    tst_path(tool_bin, scratch, "capcheck");
+    if (build_program(tz1, tzas, "tools/capcheck.zcr", tflag, tool_bin, env) != 0) {
+        tst_out("capcheck: build failed\n");
+        failures = failures + 1;
+    } else {
+        put64(tool_av + 0, tool_bin);
+        k = 0;
+        while (k < zc_n) {
+            put64(tool_av + (1 + k) * 8, get64(zcout + k * 8));
+            k = k + 1;
+        }
+        put64(tool_av + (1 + zc_n) * 8, 0);
+        if (tst_run(tool_av, env) != 0) { failures = failures + 1; }
+    }
+
+    if (sh_n > 0) {
+        tst_out("\n──── Test migration checklist ────\n");
+        tst_path(tool_bin, scratch, "triagecheck");
+        if (build_program(tz1, tzas, "tools/triagecheck.zcr", tflag, tool_bin, env) != 0) {
+            tst_out("triagecheck: build failed\n");
+            failures = failures + 1;
+        } else {
+            put64(tool_av + 0, tool_bin);
+            k = 0;
+            while (k < sh_n) {
+                put64(tool_av + (1 + k) * 8, get64(shout + k * 8));
+                k = k + 1;
+            }
+            put64(tool_av + (1 + sh_n) * 8, 0);
+            if (tst_run(tool_av, env) != 0) { failures = failures + 1; }
+        }
+    }
+
+    tst_out("\n──── S1 assembler ────\n");
+    let asm0_bin = alloc(256);
+    tst_path(asm0_bin, scratch, "asm0");
+    if (build_program(tz1, tzas, "tests/asm0.zcr", tflag, asm0_bin, env) != 0) {
+        tst_out("asm0: build failed\n");
+        failures = failures + 1;
+    } else {
+        let aav = alloc(8 * 8);
+        put64(aav + 0, asm0_bin);
+        put64(aav + 8, tools);
+        put64(aav + 16, scratch);
+        put64(aav + 24, target);
+        put64(aav + 32, path);
+        put64(aav + 40, python);
+        put64(aav + 48, 0);
+        if (tst_run(aav, env) != 0) { failures = failures + 1; }
+    }
+
+    // S4 is independent of the suite pool: it builds the anchor chain in its own temp
+    // directory. It is the trust chain, so it runs only with --trust (CI); a local full run
+    // uses the already built tools. Start it in the background when it does run.
+    if (trust != 0) {
+    let boot_bin = alloc(256);
+    tst_path(boot_bin, scratch, "bootstrap");
+    if (build_program(tz1, tzas, "tests/bootstrap.zcr", tflag, boot_bin, env) != 0) {
+        tst_out("bootstrap: build failed\n");
+        failures = failures + 1;
+    } else {
+        boot_log = alloc(256);
+        tst_path(boot_log, scratch, "s4.log");
+        if (tst_write_str(boot_log, "", env) != 0) {
+            tst_out("bootstrap: cannot create log\n");
+            failures = failures + 1;
+        } else {
+            let bav = alloc(5 * 8);
+            put64(bav + 0, boot_bin);
+            put64(bav + 8, python);
+            put64(bav + 16, path);
+            put64(bav + 24, target);
+            put64(bav + 32, 0);
+            boot_pid = spawn_logged(bav, env, boot_log);
+            if (boot_pid < 0) {
+                tst_out("bootstrap: spawn failed\n");
+                failures = failures + 1;
+                boot_pid = 0;
+            }
+        }
+    }
+    }
+
+    }
+
+    // Pool.
+    let logs = alloc(MAX * 256);
+    let outs = alloc(MAX * 256);
+    let sdirs = alloc(MAX * 256);
+    let pids = alloc(SLOTS * 8);
+    let pkind = alloc(SLOTS * 8);
+    let pidx = alloc(SLOTS * 8);
+    let status = alloc(MAX * 8);
+    let retries = alloc(MAX * 8);
+    zcr_memset(retries, 0, MAX * 8);
+    let ctx = alloc(19 * 8);
+    put64(ctx + 0, nbuf);
+    put64(ctx + 8, abuf);
+    put64(ctx + 16, kinds);
+    put64(ctx + 24, scratch);
+    put64(ctx + 32, logs);
+    put64(ctx + 40, outs);
+    put64(ctx + 48, sdirs);
+    put64(ctx + 56, tools);
+    put64(ctx + 64, pids);
+    put64(ctx + 72, pkind);
+    put64(ctx + 80, pidx);
+    put64(ctx + 88, tz1);
+    put64(ctx + 96, tzas);
+    put64(ctx + 104, tflag);
+    put64(ctx + 112, target);
+    put64(ctx + 120, path);
+    put64(ctx + 128, python);
+    put64(ctx + 136, update);
+    put64(ctx + 144, env);
+
+    var slots = 0;
+    var next = 0;
+    var running = 0;
+
+    // S4 was spawned before the pool. Put it in the same pid table so the pool's
+    // wait4(-1) does not reap it behind our back; kind 2 only records its status.
+    if (boot_pid != 0) {
+        slots = register(boot_pid, 2, 0, pids, pkind, pidx, slots);
+        boot_pid = 0;
+        boot_tracked = 1;
+    }
+
+    tst_out("\n");
+    while (next < count) {
+        if (get64(selected + next * 8) == 0) {
+            next = next + 1;
+            continue;
+        }
+        if (running >= jobs) { break; }
+        slots = start(ctx, next, slots);
+        running = running + 1;
+        next = next + 1;
+    }
+
+    var live = slots;
+    while (live > 0) {
+        let st = alloc(8);
+        put64(st, 0);
+        let pid = sys_wait4(0 - 1, st, 0, 0);
+        if (pid < 0) { break; }
+        var s = 0;
+        while (s < slots) {
+            if (get64(pids + s * 8) == pid) { break; }
+            s = s + 1;
+        }
+        if (s >= slots) { continue; }
+        let kind = get64(pkind + s * 8);
+        let idx = get64(pidx + s * 8);
+        if (kind == 2) {
+            boot_status = get64(st);
+        }
+        if (kind == 1) {
+            let code = zcr_wait_code(get64(st));
+            if (code > 128 && code < 193 && get64(retries + idx * 8) < 3) {
+                // macOS kills a fresh executable during its first exec scan now and then.
+                put64(retries + idx * 8, get64(retries + idx * 8) + 1);
+                slots = start(ctx, idx, slots);
+                running = running + 1;
+                live = live + 2;
+            } else {
+                put64(status + idx * 8, code);
+                running = running - 1;
+                while (next < count) {
+                    if (get64(selected + next * 8) == 0) {
+                        next = next + 1;
+                        continue;
+                    }
+                    if (running >= jobs) { break; }
+                    slots = start(ctx, next, slots);
+                    running = running + 1;
+                    live = live + 2;
+                    next = next + 1;
+                }
+            }
+        }
+        put64(pids + s * 8, 0 - 1);
+        live = live - 1;
+    }
+
+    // Grouped output in table order.
+    i = 0;
+    while (i < count) {
+        if (get64(selected + i * 8) != 0) {
+            tst_out("──── ");
+            tst_out(lbuf + i * 256);
+            tst_out(" ────\n");
+            print_file(logs + i * 256);
+            if (get64(status + i * 8) != 0) {
+                tst_out("  failed\n");
+                failures = failures + 1;
+            }
+            tst_out("\n");
+        }
+        i = i + 1;
+    }
+
+    if (boot_tracked != 0) {
+        tst_out("\n──── S4 self-hosts from Python ────\n");
+        print_file(boot_log);
+        let bcode = zcr_wait_code(boot_status);
+        if (bcode != 0) {
+            tst_out("  failed (exit ");
+            tst_putn(bcode);
+            tst_out(")\n");
+            failures = failures + 1;
+        }
+    }
+
+    if (strict != 0 && strict_n > 0) {
+        tst_out("strict: ");
+        tst_putn(strict_n);
+        tst_out(" shell scripts remain under tests/:\n");
+        var z = 0;
+        while (z < strict_n) {
+            tst_out("  ");
+            tst_out(get64(strictout + z * 8));
+            tst_out("\n");
+            z = z + 1;
+        }
+        return 2;
+    }
+    if (failures == 0) {
+        tst_out("all passed\n");
+        return 0;
+    }
+    tst_out("failures: ");
+    tst_putn(failures);
+    tst_out("\n");
+    return 1;
+}

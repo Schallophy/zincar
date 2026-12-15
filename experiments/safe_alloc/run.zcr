@@ -1,0 +1,318 @@
+// Safe-allocation prototype: lib/region.zcr plus three minimal examples.
+//
+// Run `PY=python3 tools/bootstrap.py` once first: this uses the bootstrap toolchain at
+// .build/bootstrap/<host>. Invoke from the repository root:
+//   bin/zincar run experiments/safe_alloc/run.zcr
+
+include "../../lib/tool.zcr";
+
+const CAP = 2097152;
+
+fn first_line(dst, src, n) i64 {
+    var i = 0;
+    while (i < n && get8(src + i) != 10) { i = i + 1; }
+    zcr_memcpy(dst, src, i);
+    put8(dst + i, 0);
+    return i;
+}
+
+// Compile with --safe (or raw) and assemble. Returns 1 on success.
+fn build_one(z1, zas, src, cas, bin, safe, tflag, env, errbuf, errcap) i64 {
+    let av = alloc(6 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    var i = 2;
+    if (safe != 0) { put64(av + 16, "--safe"); i = 3; }
+    put64(av + i * 8, tflag);
+    put64(av + (i + 1) * 8, 0);
+    let buf = alloc(CAP);
+    var r = tl_capture(av, env, buf, CAP - 1);
+    if (tl_code(r) != 0) {
+        first_line(errbuf, buf, tl_len(r));
+        return 0;
+    }
+    if (tl_write_n(cas, buf, tl_len(r), env) != 0) { return 0; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tl_capture(av, env, buf, CAP - 1);
+    if (tl_code(r) != 0) {
+        first_line(errbuf, buf, tl_len(r));
+        return 0;
+    }
+    if (tl_write_n(bin, buf, tl_len(r), env) != 0) { return 0; }
+    return tl_chmod_x(bin) == 0;
+}
+
+// stdin from path, stdout captured, stderr inherited.
+fn run_with_stdin(bin, inpath, env, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return 127; }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        let fd = sys_open(inpath, 0);
+        if (fd >= 0) {
+            sys_dup2(fd, 0);
+            if (fd != 0) { sys_close(fd); }
+        }
+        sys_dup2(wfd, 1);
+        sys_close(wfd);
+        let av = alloc(2 * 8);
+        put64(av + 0, bin);
+        put64(av + 8, 0);
+        sys_execve(bin, av, env);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tl_wait(pid) << 32) | total;
+}
+
+// stderr captured, stdout to /dev/null.
+fn run_capture_err(bin, env, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return 127; }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        let dn = sys_open("/dev/null", 1);
+        if (dn >= 0) {
+            sys_dup2(dn, 1);
+            if (dn != 1) { sys_close(dn); }
+        }
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        let av = alloc(2 * 8);
+        put64(av + 0, bin);
+        put64(av + 8, 0);
+        sys_execve(bin, av, env);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tl_wait(pid) << 32) | total;
+}
+
+fn main(hp, sp) i64 {
+    let envb = alloc(8192);
+    let env = alloc(16);
+    tl_env(envb, env, "/usr/bin:/bin:/usr/sbin:/sbin");
+    let target = tl_host_target(alloc(256), env);
+    if (target == 0) {
+        tl_err("unsupported host\n");
+        return 2;
+    }
+    let boot = alloc(256);
+    tl_cat(boot, ".build/bootstrap/", target);
+    let z1 = alloc(512);
+    tl_path(z1, boot, "zincar1");
+    let zas = alloc(512);
+    tl_path(zas, boot, "zincar-as");
+    let tflag = alloc(128);
+    tl_cat(tflag, "--target=", target);
+
+    let tmp = alloc(256);
+    var q = tl_append(tmp, 0, "/tmp/zcr-safe-");
+    q = tl_append_dec(tmp, q, sys_getpid());
+    put8(tmp + q, 0);
+    tl_mkdir(tmp);
+
+    var passed = 0;
+    var failed = 0;
+
+    tl_out("[1/3] running the three region examples\n");
+    let names = alloc(3 * 8);
+    put64(names + 0, "region_input");
+    put64(names + 8, "region_vec");
+    put64(names + 16, "region_lifetime");
+    let srcs = alloc(3 * 8);
+    put64(srcs + 0, "experiments/safe_alloc/region_input.zcr");
+    put64(srcs + 8, "experiments/safe_alloc/region_vec.zcr");
+    put64(srcs + 16, "experiments/safe_alloc/region_lifetime.zcr");
+    let ins = alloc(3 * 8);
+    put64(ins + 0, "hello, region\n");
+    put64(ins + 8, "abc\n");
+    put64(ins + 16, "abc xyz\n");
+    let wants = alloc(3 * 8);
+    put64(wants + 0, "hello, region\n");
+    put64(wants + 8, "4 14\n");
+    put64(wants + 16, "ABC XYZ\n");
+
+    let errb = alloc(1024);
+    let buf = alloc(CAP);
+    var i = 0;
+    while (i < 3) {
+        let name = get64(names + i * 8);
+        let cas = alloc(512);
+        tl_path(cas, tmp, name);
+        tl_cat(cas, cas, ".s");
+        let bin = alloc(512);
+        tl_path(bin, tmp, name);
+        tl_cat(bin, bin, ".bin");
+        if (build_one(z1, zas, get64(srcs + i * 8), cas, bin, 1, tflag, env, errb, 1023) == 0) {
+            tl_out("  \x1b[31m✗\x1b[0m ");
+            tl_out(name);
+            tl_out(": compile failed: ");
+            tl_out(errb);
+            tl_out("\n");
+            failed = failed + 1;
+            i = i + 1;
+            continue;
+        }
+        let inp = alloc(512);
+        tl_path(inp, tmp, name);
+        tl_cat(inp, inp, ".in");
+        tl_write_str(inp, get64(ins + i * 8), env);
+        let r = run_with_stdin(bin, inp, env, buf, CAP - 1);
+        let rc = tl_code(r);
+        let got = tl_len(r);
+        let want = get64(wants + i * 8);
+        if (rc == 0 && tl_eq(buf, got, want, zcr_strlen(want)) != 0) {
+            tl_out("  \x1b[32m✓\x1b[0m ");
+            tl_out(name);
+            tl_out(": exit 0\n");
+            passed = passed + 1;
+        } else {
+            tl_out("  \x1b[31m✗\x1b[0m ");
+            tl_out(name);
+            tl_out(": wrong result\n");
+            failed = failed + 1;
+        }
+
+        // The advertised 64 KiB must fit twice, in addition to the region
+        // header. Also exercise the vector's minimum-capacity case at EOF.
+        let block = alloc(65536);
+        let expect = alloc(65536);
+        var in_n = 65536;
+        var out_n = 65536;
+        if (i == 1) {
+            in_n = 0;
+            out_n = 4;
+            zcr_memcpy(expect, "0 0\n", out_n);
+        } else {
+            var j = 0;
+            while (j < in_n) {
+                put8(block + j, 97);
+                if (i == 0) { put8(expect + j, 97); }
+                else { put8(expect + j, 65); }
+                j = j + 1;
+            }
+        }
+        var matches = 0;
+        if (tl_write_n(inp, block, in_n, env) == 0) {
+            let edge = run_with_stdin(bin, inp, env, buf, CAP - 1);
+            matches = tl_code(edge) == 0 && tl_eq(buf, tl_len(edge), expect, out_n) != 0;
+        }
+        if (matches) {
+            tl_out("  \x1b[32m✓\x1b[0m ");
+            tl_out(name);
+            tl_out(": boundary input\n");
+            passed = passed + 1;
+        } else {
+            tl_out("  \x1b[31m✗\x1b[0m ");
+            tl_out(name);
+            tl_out(": wrong boundary result\n");
+            failed = failed + 1;
+        }
+        i = i + 1;
+    }
+
+    tl_out("[2/3] over capacity must trap, not silently go out of bounds\n");
+    let over = "experiments/safe_alloc/region_over.zcr";
+    let ocas = alloc(512);
+    tl_path(ocas, tmp, "over.s");
+    let obin = alloc(512);
+    tl_path(obin, tmp, "over.bin");
+    var orcv = 99;
+    var olen = 0;
+    let oerr = alloc(CAP);
+    if (build_one(z1, zas, over, ocas, obin, 1, tflag, env, errb, 1023) != 0) {
+        let r = run_capture_err(obin, env, oerr, CAP - 1);
+        orcv = tl_code(r);
+        olen = tl_len(r);
+    }
+    if (orcv == 1 && (tl_find(oerr, olen, "out of range") >= 0 ||
+                      tl_find(oerr, olen, "out of bounds") >= 0)) {
+        tl_out("  \x1b[32m✓\x1b[0m region_alloc over capacity: exit 1\n");
+        passed = passed + 1;
+    } else {
+        tl_out("  \x1b[31m✗\x1b[0m over capacity did not trap\n");
+        failed = failed + 1;
+    }
+
+    tl_out("[3/3] --safe and default mode produce the same output\n");
+    i = 0;
+    while (i < 3) {
+        let name = get64(names + i * 8);
+        let rc1 = alloc(512);
+        tl_path(rc1, tmp, name);
+        tl_cat(rc1, rc1, ".raw.s");
+        let rb1 = alloc(512);
+        tl_path(rb1, tmp, name);
+        tl_cat(rb1, rb1, ".raw.bin");
+        let rc2 = alloc(512);
+        tl_path(rc2, tmp, name);
+        tl_cat(rc2, rc2, ".safe.s");
+        let rb2 = alloc(512);
+        tl_path(rb2, tmp, name);
+        tl_cat(rb2, rb2, ".safe.bin");
+        let okr = build_one(z1, zas, get64(srcs + i * 8), rc1, rb1, 0, tflag, env, errb, 1023);
+        let oks = build_one(z1, zas, get64(srcs + i * 8), rc2, rb2, 1, tflag, env, errb, 1023);
+        let ab = alloc(CAP);
+        let bb = alloc(CAP);
+        let an = tl_read(rc1, ab, CAP - 1);
+        let bn = tl_read(rc2, bb, CAP - 1);
+        if (okr != 0 && oks != 0 && an == bn && tl_eq(ab, an, bb, bn) != 0) {
+            tl_out("  \x1b[32m✓\x1b[0m ");
+            tl_out(name);
+            tl_out(": check does not change code\n");
+            passed = passed + 1;
+        } else {
+            tl_out("  \x1b[31m✗\x1b[0m ");
+            tl_out(name);
+            tl_out(": --safe changed codegen\n");
+            failed = failed + 1;
+        }
+        i = i + 1;
+    }
+
+    tl_out("\n");
+    if (failed == 0) {
+        tl_out("safe-alloc PASS  (");
+        tl_putn(passed);
+        tl_out(" items)\n");
+        return 0;
+    }
+    tl_out("safe-alloc FAIL  (");
+    tl_putn(passed);
+    tl_out(" passed, ");
+    tl_putn(failed);
+    tl_out(" failed)\n");
+    return 1;
+}

@@ -1,0 +1,176 @@
+// writer — a caller-owned, buffered output handle.
+//
+// The handle is a []u8 block with a 24-byte header (fd, capacity, length) followed by
+// the data area. The caller supplies the block; the writer never allocates.
+//
+// Public functions are safe. Flushing is the only place that touches sys_write and it
+// delegates short-write handling to the existing zcr_write_n loop. A failed flush is
+// fatal: silently dropping output is worse than a diagnostic.
+
+include "../rt/zcr.zcr";
+
+const WR_HDR = 24;
+const WR_MAX = 1000000000;
+
+fn wr_fail() i64 {
+    unsafe {
+        zcr_eprintln("zincar: writer: write failed or corrupt handle");
+        zcr_exit(1);
+    }
+    return 0;
+}
+
+fn wr_ok(w: []u8) i64 {
+    if (len(w) < WR_HDR + 1) { return 0; }
+    var cap = 0;
+    var n = 0;
+    unsafe {
+        cap = get64(ptr(w) + 8);
+        n = get64(ptr(w) + 16);
+    }
+    if (cap < 1 || cap > len(w) - WR_HDR) { return 0; }
+    if (n < 0 || n > cap) { return 0; }
+    return 1;
+}
+
+// Initialize w's header. The data capacity is len(w)-WR_HDR; a zero return means success.
+fn wr_init(w: []u8, fd: i64) i64 {
+    if (len(w) < WR_HDR + 1) { return wr_fail(); }
+    unsafe {
+        put64(ptr(w) + 0, fd);
+        put64(ptr(w) + 8, len(w) - WR_HDR);
+        put64(ptr(w) + 16, 0);
+    }
+    return 0;
+}
+
+fn wr_fd(w: []u8) i64 {
+    if (wr_ok(w) == 0) { return wr_fail(); }
+    unsafe { return get64(ptr(w) + 0); }
+    return 0;
+}
+
+fn wr_capacity(w: []u8) i64 {
+    if (wr_ok(w) == 0) { return wr_fail(); }
+    unsafe { return get64(ptr(w) + 8); }
+    return 0;
+}
+
+fn wr_len(w: []u8) i64 {
+    if (wr_ok(w) == 0) { return wr_fail(); }
+    unsafe { return get64(ptr(w) + 16); }
+    return 0;
+}
+
+// Write the buffered bytes and reset the length. The short-write loop lives in zcr_write_n.
+fn wr_flush(w: []u8) {
+    if (wr_ok(w) == 0) {
+        let z = wr_fail();
+        return;
+    }
+    var fd = 0;
+    var n = 0;
+    unsafe {
+        fd = get64(ptr(w) + 0);
+        n = get64(ptr(w) + 16);
+    }
+    if (n == 0) { return; }
+    var done = 0;
+    unsafe {
+        done = zcr_write_n(fd, ptr(w) + WR_HDR, n);
+    }
+    if (done != n) {
+        let z = wr_fail();
+        return;
+    }
+    unsafe { put64(ptr(w) + 16, 0); }
+}
+
+fn wr_byte(w: []u8, c: i64) {
+    if (wr_ok(w) == 0) {
+        let z = wr_fail();
+        return;
+    }
+    var cap = 0;
+    var n = 0;
+    unsafe {
+        cap = get64(ptr(w) + 8);
+        n = get64(ptr(w) + 16);
+    }
+    if (n >= cap) { wr_flush(w); n = 0; }
+    unsafe {
+        put8(ptr(w) + WR_HDR + n, c & 255);
+        put64(ptr(w) + 16, n + 1);
+    }
+}
+
+// Internal raw append. Kept unsafe because it takes an address; the safe wrappers
+// build the pointer from a slice or a str.
+unsafe fn wr_raw(w: []u8, src: *u8, total: i64) {
+    if (wr_ok(w) == 0) {
+        let z = wr_fail();
+        return;
+    }
+    if (total <= 0) { return; }
+    var off = 0;
+    while (off < total) {
+        var cap = 0;
+        var n = 0;
+        cap = get64(ptr(w) + 8);
+        n = get64(ptr(w) + 16);
+        if (n >= cap) {
+            wr_flush(w);
+            n = 0;
+        }
+        var take = cap - n;
+        if (take > total - off) { take = total - off; }
+        zcr_memcpy(ptr(w) + WR_HDR + n, src + off, take);
+        put64(ptr(w) + 16, n + take);
+        off = off + take;
+    }
+}
+
+// Append a byte slice, flushing whenever the buffer fills.
+fn wr_bytes(w: []u8, s: []u8) {
+    let total = len(s);
+    if (total == 0) { return; }
+    unsafe { wr_raw(w, ptr(s), total); }
+}
+
+fn wr_str(w: []u8, s: str) {
+    if (s == 0) { return; }
+    var n = 0;
+    unsafe { n = zcr_strlen(s); }
+    if (n == 0) { return; }
+    unsafe { wr_raw(w, ptr(s), n); }
+}
+
+// Signed decimal, including the i64 minimum.
+fn wr_num(w: []u8, v: i64) {
+    if (wr_ok(w) == 0) {
+        let z = wr_fail();
+        return;
+    }
+    var d: *u8 = 0;
+    unsafe { d = alloc(32); }
+    var n = 0;
+    var x = v;
+    if (x < 0) { wr_byte(w, 45); }
+    while (x <= 0 - 10 || x >= 10) {
+        var digit = x % 10;
+        if (digit < 0) { digit = 0 - digit; }
+        unsafe { put8(d + n, 48 + digit); }
+        n = n + 1;
+        x = x / 10;
+    }
+    var digit = x;
+    if (digit < 0) { digit = 0 - digit; }
+    unsafe { put8(d + n, 48 + digit); }
+    n = n + 1;
+    while (n > 0) {
+        n = n - 1;
+        var ch = 0;
+        unsafe { ch = get8(d + n); }
+        wr_byte(w, ch);
+    }
+}

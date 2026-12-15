@@ -1,0 +1,40 @@
+// lib — current working directory on top of the normalized getcwd primitive.
+//
+// sys_getcwd writes through an address, so the call sits inside one unsafe block and the caller
+// owns the buffer. macOS no longer has a getcwd syscall: the backend lowers the name to
+// open(".") + fcntl(F_GETPATH) + close, and F_GETPATH always writes PATH_MAX bytes. One rule for
+// every target follows: the buffer must hold at least 1024 bytes.
+
+include "../rt/zcr.zcr";
+
+const CW_MIN = 1024;        // PATH_MAX; what F_GETPATH writes on macOS
+const CW_ERANGE = 0 - 34;
+const CW_EFAULT = 0 - 14;
+
+// The absolute path in out. Success returns its length (excluding the NUL); negative is the
+// errno. A buffer below CW_MIN bytes is refused here, before any kernel call.
+fn cw_get(out: []u8) i64 {
+    if (len(out) < CW_MIN) { return CW_ERANGE; }
+    var r = 0;
+    unsafe { r = sys_getcwd(ptr(out), len(out)); }
+    if (r < 0) { return r; }
+    var p = 0;
+    unsafe { p = ptr(out); }
+    var n = 0;
+    while (n < len(out)) {
+        var b = 0;
+        unsafe { b = get8(p + n); }
+        if (b == 0) { return n; }
+        n = n + 1;
+    }
+    return CW_EFAULT;       // a filled buffer without a terminator is not a path
+}
+
+// The path as a str view of out; empty when the call failed.
+fn cw_str(out: []u8) str {
+    let n = cw_get(out);
+    if (n <= 0) { return ""; }
+    var s = "";
+    unsafe { s = ptr(out); }
+    return s;
+}

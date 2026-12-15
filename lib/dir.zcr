@@ -1,0 +1,90 @@
+// lib — directory listing on top of the normalized getdents stream.
+//
+// The handle is a caller-owned []u8 of 48 bytes: fd (+0), buffer (+8), capacity (+16), filled
+// length (+24), next-record offset (+32), current-record offset (+40). The buffer is a second
+// caller-owned []u8. All raw work (sys_open, sys_getdents, byte reads) sits in unsafe blocks,
+// so a --safe caller only passes slices and reads names/types.
+
+include "../rt/zcr.zcr";
+
+fn dr_next(h: []u8) i64 {
+    var hp = 0;
+    var len = 0;
+    var pos = 0;
+    var buf = 0;
+    unsafe {
+        hp = ptr(h);
+        len = get64(hp + 24);
+        pos = get64(hp + 32);
+        buf = get64(hp + 8);
+    }
+    if (pos >= len) {
+        var n = 0;
+        unsafe { n = sys_getdents(get64(hp + 0), buf, get64(hp + 16)); }
+        if (n < 0) { return n; }
+        if (n == 0) { return 0; }
+        unsafe {
+            put64(hp + 24, n);
+            put64(hp + 32, 0);
+        }
+        len = n;
+        pos = 0;
+    }
+    var nl = 0;
+    unsafe {
+        nl = get8(buf + pos);
+        put64(hp + 40, pos);
+        put64(hp + 32, pos + 3 + nl);
+    }
+    return 1;
+}
+
+fn dr_init(h: []u8, path: str, buf: []u8) i64 {
+    var fd = 0;
+    unsafe { fd = sys_open(path, 0); }
+    if (fd < 0) { return fd; }
+    unsafe {
+        let hp = ptr(h);
+        put64(hp + 0, fd);
+        put64(hp + 8, ptr(buf));
+        put64(hp + 16, len(buf));
+        put64(hp + 24, 0);
+        put64(hp + 32, 0);
+        put64(hp + 40, 0 - 1);
+    }
+    return 0;
+}
+
+fn dr_name(h: []u8) str {
+    var hp = 0;
+    unsafe { hp = ptr(h); }
+    var s = "";
+    unsafe { s = get64(hp + 8) + get64(hp + 40) + 2; }
+    return s;
+}
+
+fn dr_type(h: []u8) i64 {
+    var hp = 0;
+    unsafe { hp = ptr(h); }
+    var t = 0;
+    unsafe { t = get8(get64(hp + 8) + get64(hp + 40) + 1); }
+    return t;
+}
+
+fn dr_name_is(h: []u8, s: str) i64 {
+    var eq = 0;
+    unsafe { eq = zcr_strcmp(dr_name(h), s) == 0; }
+    return eq;
+}
+
+fn dr_close(h: []u8) i64 {
+    var fd = 0;
+    unsafe { fd = get64(ptr(h) + 0); }
+    if (fd < 0) { return 0; }
+    var r = 0;
+    unsafe {
+        r = sys_close(fd);
+        put64(ptr(h) + 0, 0 - 1);
+    }
+    return r;
+}

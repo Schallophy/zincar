@@ -1,0 +1,556 @@
+// stdlib.zcr — S5a: the first line of the standard library; rt and lib split + short write.
+//
+// Replaces tests/stdlib.sh. This layer has no "reference implementation" to compare
+// against — it is newly written, so the judge checks **invariants**:
+//
+//   1. lib can deliver on its own what it promises (include chain, byte-exact output)
+//   2. rt has no function "nobody wants" (otherwise lib stuff leaked in)
+//   3. the compiler does not depend on lib the other way round (otherwise the layering is reversed)
+//
+// Plus a fourth, behavioural check: a 256 KiB write in one go must arrive complete — that is
+// the evidence for the short write fix.
+
+include "lib/suite.zcr";
+
+const CC_CAP = 1048576;   // compiler stdout (.cas)
+const AS_CAP = 1048576;   // assembler stdout (the executable image)
+const ER_CAP = 65536;     // one process's stderr
+const OUT_CAP = 524288;   // a test program's stdout (the 256 KiB writer)
+const FILE_CAP = 1048576; // one source file
+const ALL_CAP = 2097152;  // all compiler/*.zcr concatenated
+const MAXF = 256;         // files in one directory
+const MAXN = 128;         // function names
+
+// ---------------------------------------------------------------------------
+// Processes: stdout and stderr on separate pipes. Returns (code << 32) | outlen,
+// stderr length at stat+0.
+
+fn sl_cap(av, env, ob, oc, eb, ec, stat) i64 {
+    put64(stat, 0);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ofds) != 0) { return (127 << 32); }
+    if (sys_pipe(efds) != 0) { return (127 << 32); }
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(av), av, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    var total = 0;
+    while (total < oc) {
+        let r = sys_read(orfd, ob + total, oc - total);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ec) {
+        let r = sys_read(erfd, eb + et, ec - et);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stat, et);
+    return (code << 32) | total;
+}
+
+// Compile src into caspath; returns the exit code, stderr into eb.
+fn sl_cc(z1, env, tflag, src, cas, eb, stat) i64 {
+    let ob = alloc(CC_CAP);
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let r = sl_cap(av, env, ob, CC_CAP - 1, eb, ER_CAP - 1, stat);
+    let code = tst_code(r);
+    if (code == 0) {
+        if (tst_write_n(cas, ob, tst_len(r), env) != 0) { return 127; }
+    }
+    return code;
+}
+
+// Assemble cas into bin; returns the exit code.
+fn sl_asm(zas, env, tflag, cas, bin, eb, stat) i64 {
+    let ob = alloc(AS_CAP);
+    let av = alloc(5 * 8);
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let r = sl_cap(av, env, ob, AS_CAP - 1, eb, ER_CAP - 1, stat);
+    let code = tst_code(r);
+    if (code == 0) {
+        if (tst_write_n(bin, ob, tst_len(r), env) != 0) { return 127; }
+        if (tst_chmod_x(bin) != 0) { return 126; }
+    }
+    return code;
+}
+
+// 0 = ok, 1 = generation failed, 2 = assembly failed.
+fn sl_build(z1, zas, env, tflag, src, cas, bin, eb, stat) i64 {
+    if (sl_cc(z1, env, tflag, src, cas, eb, stat) != 0) { return 1; }
+    if (sl_asm(zas, env, tflag, cas, bin, eb, stat) != 0) { return 2; }
+    return 0;
+}
+
+fn sl_path(dst, scratch, name, suffix) i64 {
+    var p = tst_path(dst, scratch, name);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+// The repository root: suites run with it as the working directory.
+fn sl_root(dst, env) i64 {
+    let av = alloc(2 * 8);
+    put64(av + 0, "/bin/pwd");
+    put64(av + 8, 0);
+    let r = tst_capture(av, env, dst, 1023);
+    if (tst_code(r) != 0) {
+        put8(dst, 0);
+        return 0;
+    }
+    let n = tst_trim_nl(dst, tst_len(r));
+    put8(dst + n, 0);
+    return n;
+}
+
+// Replace newlines with NUL and collect the line pointers; returns the count.
+fn sl_lines(buf, n, out, max) i64 {
+    var count = 0;
+    var i = 0;
+    while (i < n && count < max) {
+        put64(out + count * 8, buf + i);
+        count = count + 1;
+        while (i < n && get8(buf + i) != 10) { i = i + 1; }
+        if (i < n) {
+            put8(buf + i, 0);
+            i = i + 1;
+        }
+    }
+    return count;
+}
+
+fn sl_isword(c) i64 {
+    if (c >= 48 && c <= 57) { return 1; }
+    if (c >= 65 && c <= 90) { return 1; }
+    if (c >= 97 && c <= 122) { return 1; }
+    if (c == 95) { return 1; }
+    return 0;
+}
+
+// How often name( occurs in p[0..n), with the shell's (^|[^_a-zA-Z0-9]) prefix rule.
+fn sl_count(p, n, name, m) i64 {
+    var c = 0;
+    var i = 0;
+    while (i + m <= n) {
+        var k = 0;
+        while (k < m && get8(p + i + k) == get8(name + k)) { k = k + 1; }
+        if (k == m && i + m < n && get8(p + i + m) == 40) {
+            var ok = 1;
+            if (i > 0 && sl_isword(get8(p + i - 1)) != 0) { ok = 0; }
+            if (ok != 0) {
+                c = c + 1;
+                i = i + m;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn sl_nl(p, n) i64 {
+    var c = 0;
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) == 10) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+// Collect "fn zcr_xxx" names at line starts. Pointers live in src.
+fn sl_names(src, n, starts, lens) i64 {
+    var count = 0;
+    var i = 0;
+    while (i < n && count < MAXN) {
+        let ls = i;
+        while (i < n && get8(src + i) != 10) { i = i + 1; }
+        let le = i;
+        if (le - ls > 3 && get8(src + ls) == 102 && get8(src + ls + 1) == 110 &&
+            get8(src + ls + 2) == 32 && le - ls > 8 &&
+            get8(src + ls + 3) == 122 && get8(src + ls + 4) == 99 &&
+            get8(src + ls + 5) == 114 && get8(src + ls + 6) == 95) {
+            var e = ls + 3;
+            while (e < le && sl_isword(get8(src + e)) != 0) { e = e + 1; }
+            if (e > ls + 3) {
+                put64(starts + count * 8, src + ls + 3);
+                put64(lens + count * 8, e - (ls + 3));
+                count = count + 1;
+            }
+        }
+        if (i < n) { i = i + 1; }
+    }
+    return count;
+}
+
+// Read a file into buf; returns the length or -1.
+fn sl_slurp(path, buf, cap) i64 {
+    let n = zcr_readfile(path, buf, cap - 1);
+    if (n < 0 || n > cap - 1) { return 0 - 1; }
+    put8(buf + n, 0);
+    return n;
+}
+
+// Append file's content + '\n' to all; returns the new length.
+fn sl_append_file(all, pos, path, ubuf) i64 {
+    let n = sl_slurp(path, ubuf, FILE_CAP);
+    if (n < 0) { return 0 - 1; }
+    let p = tst_appendn(all, pos, ubuf, n);
+    put8(all + p, 10);
+    return p + 1;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: stdlib.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let eb = alloc(ER_CAP);
+    let stat = alloc(16);
+    put64(stat, 0);
+    let cas = alloc(1024);
+    let bin = alloc(1024);
+    let out = alloc(OUT_CAP);
+
+    // --- [1/4] the include chain --------------------------------------------
+    tst_out("[1/4] Build: include chain of lib/io.zcr\n");
+
+    sl_path(cas, scratch, "hello", ".s");
+    sl_path(bin, scratch, "hello", ".bin");
+    if (sl_build(z1, zas, env, tflag, "examples/hello.zcr", cas, bin, eb, stat) != 0) {
+        tst_bad(st, "examples/hello.zcr compilation failed");
+        tst_indent(eb, get64(stat));
+        return tst_summary(st, "S5A");
+    }
+    tst_ok(st, "examples/hello.zcr compiled successfully (include ../lib/io.zcr -> rt)");
+
+    let rav = alloc(2 * 8);
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    let r = sl_cap(rav, env, out, 65535, eb, ER_CAP - 1, stat);
+    let on = tst_trim_nl(out, tst_len(r));
+    let want = "hello, zincar\n1 + 1 = 2\nzcr_strlen(\"abcd\") = 4";
+    if (tst_code(r) == 0 && tst_eq(out, on, want, zcr_strlen(want)) != 0) {
+        tst_ok(st, "zcr_println provided by lib is available; output is byte-for-byte correct");
+    } else {
+        let d = alloc(1024);
+        var p = tst_append(d, 0, "hello output incorrect: ");
+        p = tst_appendn(d, p, out, on);
+        put8(d + p, 0);
+        tst_bad(st, d);
+    }
+
+    sl_path(cas, scratch, "wc", ".s");
+    sl_path(bin, scratch, "wc", ".bin");
+    if (sl_build(z1, zas, env, tflag, "examples/wc.zcr", cas, bin, eb, stat) == 0) {
+        tst_ok(st, "examples/wc.zcr compiled successfully (same lib, different dependency set)");
+    } else {
+        tst_bad(st, "examples/wc.zcr compilation failed");
+        tst_indent(eb, get64(stat));
+    }
+
+    // --- [2/4] layering ------------------------------------------------------
+    tst_out("[2/4] Layering: rt minimality\n");
+
+    let root = alloc(1024);
+    if (sl_root(root, env) <= 0) {
+        tst_bad(st, "cannot determine the repository root");
+        return tst_summary(st, "S5A");
+    }
+
+    // All compiler/*.zcr concatenated; one buf so every call-site count sees the whole tree.
+    let files = alloc(MAXF * 8);
+    let findbuf = alloc(65536);
+    let findav = alloc(8 * 8);
+    put64(findav + 0, "/usr/bin/find");
+    put64(findav + 8, "compiler");
+    put64(findav + 16, "-maxdepth");
+    put64(findav + 24, "1");
+    put64(findav + 32, "-name");
+    put64(findav + 40, "*.zcr");
+    put64(findav + 48, 0);
+    let fr = tst_capture(findav, env, findbuf, 65535);
+    var nf = 0;
+    if (tst_code(fr) == 0) { nf = sl_lines(findbuf, tst_len(fr), files, MAXF); }
+
+    let zcap = alloc(ALL_CAP);
+    let ubuf = alloc(FILE_CAP);
+    var zpos = 0;
+    var i = 0;
+    while (i < nf) {
+        let p = sl_append_file(zcap, zpos, get64(files + i * 8), ubuf);
+        if (p < 0) {
+            tst_bad(st, "cannot read a zincar source file");
+            return tst_summary(st, "S5A");
+        }
+        zpos = p;
+        i = i + 1;
+    }
+
+    let rbuf = alloc(FILE_CAP);
+    let rn = sl_slurp("rt/zcr.zcr", rbuf, FILE_CAP);
+    if (rn < 0) {
+        tst_bad(st, "cannot read rt/zcr.zcr");
+        return tst_summary(st, "S5A");
+    }
+
+    let rstarts = alloc(MAXN * 8);
+    let rlens = alloc(MAXN * 8);
+    let nr = sl_names(rbuf, rn, rstarts, rlens);
+
+    var orphan = 0;
+    i = 0;
+    while (i < nr) {
+        let name = get64(rstarts + i * 8);
+        let m = get64(rlens + i * 8);
+        let c = sl_count(zcap, zpos, name, m);
+        let inner = sl_count(rbuf, rn, name, m);
+        if (c == 0 && inner <= 1) {
+            let d = alloc(512);
+            var p = tst_appendn(d, 0, name, m);
+            p = tst_append(d, p, " in rt has no call sites -- it belongs to lib");
+            put8(d + p, 0);
+            tst_bad(st, d);
+            orphan = orphan + 1;
+        }
+        i = i + 1;
+    }
+    if (orphan == 0) {
+        let d = alloc(512);
+        var p = tst_append(d, 0, "all ");
+        p = tst_append_dec(d, p, nr);
+        p = tst_append(d, p, " functions in rt have call sites, nothing from lib is mixed in");
+        put8(d + p, 0);
+        tst_ok(st, d);
+    }
+
+    // The other way round: the compiler must not depend on lib.
+    let libfiles = alloc(MAXF * 8);
+    put64(findav + 8, "lib");
+    let lr = tst_capture(findav, env, findbuf, 65535);
+    var nl = 0;
+    if (tst_code(lr) == 0) { nl = sl_lines(findbuf, tst_len(lr), libfiles, MAXF); }
+    let lcap = alloc(ALL_CAP);
+    var lpos = 0;
+    var liblines = 0;
+    i = 0;
+    while (i < nl) {
+        let n = sl_slurp(get64(libfiles + i * 8), ubuf, FILE_CAP);
+        if (n < 0) {
+            tst_bad(st, "cannot read a lib source file");
+            return tst_summary(st, "S5A");
+        }
+        liblines = liblines + sl_nl(ubuf, n);
+        lpos = tst_appendn(lcap, lpos, ubuf, n);
+        put8(lcap + lpos, 10);
+        lpos = lpos + 1;
+        i = i + 1;
+    }
+
+    let lstarts = alloc(MAXN * 8);
+    let llens = alloc(MAXN * 8);
+    let nlf = sl_names(lcap, lpos, lstarts, llens);
+    var leak = 0;
+    i = 0;
+    while (i < nlf) {
+        let name = get64(lstarts + i * 8);
+        let m = get64(llens + i * 8);
+        if (sl_count(zcap, zpos, name, m) > 0) {
+            let d = alloc(512);
+            var p = tst_append(d, 0, "compiler is calling ");
+            p = tst_appendn(d, p, name, m);
+            p = tst_append(d, p, " in lib -- layering is reversed");
+            put8(d + p, 0);
+            tst_bad(st, d);
+            leak = leak + 1;
+        }
+        i = i + 1;
+    }
+    if (leak == 0) {
+        tst_ok(st, "the compiler depends only on rt, not on lib in reverse");
+    }
+
+    // Size accounting: rt's size goes straight into every program artifact.
+    tst_out("      rt ");
+    tst_putn(sl_nl(rbuf, rn));
+    tst_out(" lines / lib ");
+    tst_putn(liblines);
+    tst_out(" lines (the former is the full cost per program, the latter on demand)\n");
+
+    // --- [3/4] short write ---------------------------------------------------
+    tst_out("[3/4] Short write: a 256 KiB write must be completed in a single pass\n");
+
+    let bsrc = alloc(4096);
+    var bp = tst_append(bsrc, 0, "include \"");
+    bp = tst_append(bsrc, bp, root);
+    bp = tst_append(bsrc, bp, "/lib/io.zcr\";\n\nfn main() {\n    let buf = alloc(262144);\n    var i = 0;\n    while (i < 262144) { put8(buf + i, 65 + i % 26); i = i + 1; }\n    let n = zcr_write_n(1, buf, 262144);\n    if (n != 262144) { return 1; }\n    return 0;\n}\n");
+    put8(bsrc + bp, 0);
+    sl_path(cas, scratch, "big", ".zcr");
+    if (tst_write_str(cas, bsrc, env) != 0) {
+        tst_bad(st, "cannot write the 256 KiB writer");
+        return tst_summary(st, "S5A");
+    }
+    let bcas = alloc(1024);
+    sl_path(bcas, scratch, "big", ".s");
+    sl_path(bin, scratch, "big", ".bin");
+    if (sl_build(z1, zas, env, tflag, cas, bcas, bin, eb, stat) != 0) {
+        tst_bad(st, "256 KiB write program compilation failed");
+        tst_indent(eb, get64(stat));
+    } else {
+        tst_ok(st, "Compilation of the 256 KiB writer succeeded");
+
+        // Redirect to a file (created empty by tee), then read the bytes back.
+        let fp = alloc(1024);
+        sl_path(fp, scratch, "big", ".out");
+        let empty = alloc(8);
+        put8(empty, 0);
+        var rc = 127;
+        if (tst_write_n(fp, empty, 0, env) == 0) {
+            let pid = zcr_fork();
+            if (pid == 0) {
+                let fd = sys_open(fp, 1);
+                if (fd >= 0) {
+                    sys_dup2(fd, 1);
+                    if (fd != 1) { sys_close(fd); }
+                }
+                let fav = alloc(2 * 8);
+                put64(fav + 0, bin);
+                put64(fav + 8, 0);
+                sys_execve(get64(fav), fav, env);
+                sys_exit(127);
+            }
+            rc = tst_wait(pid);
+        }
+        let fbytes = zcr_readfile(fp, out, OUT_CAP - 1);
+        if (rc == 0 && fbytes == 262144) {
+            tst_ok(st, "Redirected to file: 262144 bytes complete");
+        } else {
+            let d = alloc(512);
+            var p = tst_append(d, 0, "Redirect to file: rc=");
+            p = tst_append_dec(d, p, rc);
+            p = tst_append(d, p, ", ");
+            p = tst_append_dec(d, p, fbytes);
+            p = tst_append(d, p, " bytes");
+            put8(d + p, 0);
+            tst_bad(st, d);
+        }
+
+        // Through a pipe (capacity 64 KiB).
+        put64(rav + 0, bin);
+        let pr = sl_cap(rav, env, out, OUT_CAP - 1, eb, ER_CAP - 1, stat);
+        let pn = tst_len(pr);
+        if (tst_code(pr) == 0 && pn == 262144) {
+            tst_ok(st, "Pipe (capacity 64 KiB): 262144 bytes complete");
+        } else {
+            let d = alloc(512);
+            var p = tst_append(d, 0, "Pipe reached only ");
+            p = tst_append_dec(d, p, pn);
+            p = tst_append(d, p, " bytes -- short write swallowed");
+            put8(d + p, 0);
+            tst_bad(st, d);
+        }
+
+        // Check both ends: a missing tail and a misalignment are two different bugs.
+        let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        var head_ok = 0;
+        if (fbytes >= 26 && tst_eq(out, 26, alpha, 26) != 0) { head_ok = 1; }
+        var tail_ok = 0;
+        if (fbytes >= 4 && tst_eq(out + fbytes - 4, 4, "IJKL", 4) != 0) { tail_ok = 1; }
+        if (head_ok != 0 && tail_ok != 0) {
+            tst_ok(st, "Content boundaries correct (loop writes have no misalignment or duplication)");
+        } else {
+            let d = alloc(1024);
+            var p = tst_append(d, 0, "content mismatch: head=");
+            p = tst_append_dec(d, p, head_ok);
+            p = tst_append(d, p, " tail=");
+            p = tst_append_dec(d, p, tail_ok);
+            put8(d + p, 0);
+            tst_bad(st, d);
+        }
+    }
+
+    // --- [4/4] zcr_println ---------------------------------------------------
+    tst_out("[4/4] Byte-exactness of zcr_println\n");
+
+    let psrc = alloc(2048);
+    var pp = tst_append(psrc, 0, "include \"");
+    pp = tst_append(psrc, pp, root);
+    pp = tst_append(psrc, pp, "/lib/io.zcr\";\n\nfn main() {\n    zcr_println(\"\");\n    zcr_println(\"abc\");\n    zcr_println(\"a b\");\n    return 0;\n}\n");
+    put8(psrc + pp, 0);
+    sl_path(cas, scratch, "pr", ".zcr");
+    if (tst_write_str(cas, psrc, env) != 0) {
+        tst_bad(st, "cannot write the zcr_println fixture");
+        return tst_summary(st, "S5A");
+    }
+    let pcas = alloc(1024);
+    sl_path(pcas, scratch, "pr", ".s");
+    sl_path(bin, scratch, "pr", ".bin");
+    if (sl_build(z1, zas, env, tflag, cas, pcas, bin, eb, stat) != 0) {
+        tst_bad(st, "zcr_println fixture compilation failed");
+        return tst_summary(st, "S5A");
+    }
+    put64(rav + 0, bin);
+    let rr = sl_cap(rav, env, out, 4095, eb, ER_CAP - 1, stat);
+    let exp = "\nabc\na b\n";
+    if (tst_code(rr) == 0 && tst_eq(out, tst_len(rr), exp, zcr_strlen(exp)) != 0) {
+        tst_ok(st, "Three lines of output are byte-identical (an empty string also produces only one \\\\n)");
+    } else {
+        tst_bad(st, "zcr_println output differs");
+        tst_indent(out, tst_len(rr));
+    }
+
+    return tst_summary(st, "S5A");
+}

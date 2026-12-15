@@ -1,0 +1,133 @@
+// limits.zcr — every capacity limit, in exactly one place.
+//
+// The first real use of `const` is not a demo, it is this page: the same set of numbers
+// used to be written out in six or seven files (`262144`, `65536`, `4194304`, `512`, `1024`…).
+// Missing one when changing the others is an out-of-bounds write, and its symptom is
+// "some random token turns into garbage" — a bug with no stack trace to look at.
+//
+// ## What belongs here
+//
+// There is only one rule: **used by more than one file, or the same meaning appears in
+// more than one place**. Constants used within a single file go in that file's own const
+// block at the top (`backend.zcr`'s output buffer, `as.zcr`'s ELF image) — this holds only "cross-layer contracts".
+//
+// ## Order matters
+//
+// `const` may only reference names defined **before** it (spec/v0.md §3.13). Each group below
+// is ordered by dependency: limits first, then the byte counts derived from them. The reverse order reports "undefined constant".
+//
+// ## The numbers in diagnostic messages stay literals
+//
+// The number in `"too many tokens (limit 131072)"` does not follow TOK_MAX — building the
+// string needs an integer-to-text conversion, not worth an allocation for one diagnostic. Sync it by hand when a limit changes.
+//
+// ---------------------------------------------------------------------------
+// Spec level (spec/v0.md §7.4): shared by both implementations, changing it is changing the language
+// ---------------------------------------------------------------------------
+
+const SRC_MAX     = 393216;        // single file / total after expansion (self-host source ~265 KB)
+const SRC_BUF     = SRC_MAX + 1;   // one extra byte for the zcr_readfile probe
+const LINES_MAX   = 65536;         // line count after expansion
+const LINES_BYTES = LINES_MAX * 8; // line→file and line→line-number tables, each this size
+
+// ---------------------------------------------------------------------------
+// Frontend guardrails: only in the self-host implementation, the reference has none (spec §7.4, last paragraph)
+// ---------------------------------------------------------------------------
+
+// 2026-12: `zincar/main.zcr` expands to 65872 tokens, above the old 65536.
+// Raise the limit to 131072 (~2x headroom); the AST uses only 35491 nodes, still within 65536.
+const TOK_MAX   = 131072;
+const TOK_BYTES = TOK_MAX * 64;     // one token record is 64 bytes
+const AST_MAX   = 65536;
+const AST_BYTES = AST_MAX * 64;     // one AST node is 64 bytes
+const BLOB_MAX  = 262144;          // string byte pool: unescaping only shortens, source size is an upper bound
+const ARRAY_MAX = 1048576;         // [N]T length limit (for compile-time out-of-bounds checks)
+const STRUCT_MAX = 128;            // struct count limit per file
+const STRUCT_TAB = STRUCT_MAX * 32; // struct name table in the parser (name + length + id)
+
+// Entry stack. **Must be derived from AST_MAX, not a made-up integer.**
+//
+// Why: tree traversal (gen_expr / ast_dump) is post-order recursion — it descends to the full
+// depth first, and only on backtracking does it allocate value records and hit the guardrails.
+// So the stack must hold `AST_MAX` frames before the guardrails get a chance to speak.
+// Measured ~1.4 KB per frame (32 MiB crashed at 23000 frames); covering 65536 frames needs ~91 MiB; here we round to 1.5 KB/frame for headroom.
+//
+// The cost of a made-up integer: 32 MiB looks like it is "enough", but it is only 5% above the
+// guardrail's trigger point — once the capacity changes, the stack goes from "enough" to "crashes first", and a crash has no diagnostic.
+//
+// Anonymous mappings page in on demand, and actual RSS only counts the pages touched, so 256 MiB is not 256 MiB resident.
+const STACK_FRAME  = 4096;           // upper bound per recursion frame (parsing+lowering measured over 1.5 KB, take 4 KiB)
+const STACK_BYTES  = AST_MAX * STACK_FRAME;
+
+// ---------------------------------------------------------------------------
+// Lowering layer: all "fixed-size arrays + linear scan", the capacity is the limit
+// ---------------------------------------------------------------------------
+
+const VARS_MAX     = 512;          // variable count per function
+const VARS_BYTES   = VARS_MAX * 64;   // one variable record is 64 bytes (a slice takes two value slots)
+const SCOPES_MAX   = 64;           // scope depth
+const SCOPES_BYTES = SCOPES_MAX * 8;  // one start index per level
+const LOOPS_MAX    = 32;           // loop nesting depth
+const LOOPS_BYTES  = LOOPS_MAX * 16;  // two labels per level
+const FNS_MAX      = 1024;         // function count
+const FNS_BYTES    = FNS_MAX * 48;    // one signature record is 48 bytes (includes the unsafe flag)
+const TMP_MAX      = 32768;        // temp value numbering limit, also the bit width of the owned bitmap
+const OWNED_BYTES  = TMP_MAX / 8;     // bitmap
+const SYM_BYTES    = 32768;        // symbol name scratch
+const LAB_BYTES    = 65536;        // label name scratch
+const VBUF_BYTES   = 1048576;      // value record area (self-compilation measured ~528 KiB)
+const CONSTS_MAX   = 256;          // constant table entry count
+const CONSTS_BYTES = CONSTS_MAX * 24; // one constant record is 24 bytes
+
+// ---------------------------------------------------------------------------
+// loader: one arena cut into six segments (layout in loader.zcr)
+// ---------------------------------------------------------------------------
+
+const PATH_MAX  = 1024;            // normalized path length
+const PATH_POOL = 65536;           // path name pool
+const INC_MAX   = 512;             // include file count / nesting depth / path segment count
+const INC_BYTES = INC_MAX * 8;     // expanded table / ancestor stack, one each
+const LD_STATE  = 192;             // the descriptor itself
+const LD_ARENA  = SRC_MAX + LINES_BYTES * 2 + PATH_POOL + INC_BYTES * 2;
+
+// ---------------------------------------------------------------------------
+// IR: the arena for module state. The four shells (main / gen / irprint / asmprint) share it,
+// and none of them should own its own copy — "one shell passes, the other explodes" is the hardest bug to explain.
+// ---------------------------------------------------------------------------
+
+// IR text limit. **It once shared one number with SRC_MAX, and that was wrong**: IR is a
+// product of the source, and IR is larger than the source — the measured blow-up ratio
+// (a binary chain `a+a+…`) peaks at 11.65×, and a legal 262023-byte source produces 3052777
+// bytes of IR. Sharing 262144 meant the self-hosted compiler emitted IR its own reader could not read back: the bootstrap chain could not bite itself.
+//
+// The value is derived from measurement, not made up: the largest IR the Python frontend can
+// produce within SRC_MAX is about 3.05 MiB (binary chain, 11.65×), so take 16 × SRC_MAX = 6 MiB
+// for headroom. When SRC_MAX changes, this number follows.
+const IR_TEXT_MAX = SRC_MAX * 16;         // 6 MiB
+const IR_TEXT_BUF = IR_TEXT_MAX + 1;      // one extra byte for the zcr_readfile probe
+
+// The arena must be derived from IR_TEXT_MAX — the same reasoning as STACK_BYTES.
+// Measured: reading back 3052777 bytes of IR needs 19947160 bytes (19.0 MiB), a ratio of 6.53
+// — one instruction record is 120 bytes, while a line of IR text is only a dozen bytes, so the
+// structure is far bigger than the text. The cost of a made-up integer has already been seen:
+// 4 MiB holds the text but not the parsed structure, and the report is "IR out of memory (arena limit)"
+// instead of a text limit — two completely different failures mixed into one shell.
+const IR_ARENA = IR_TEXT_MAX * 8;         // 48 MiB
+
+const IR_TOKBUF = 32768;           // per-line token table while parsing IR (a line has a few dozen tokens)
+// Per-line token limit. **Must be derived from IR_TOKBUF**: token records are fixed-size 32 bytes
+// (tk_put in ir.zcr), so the limit is how many of them fit in that buffer. With a made-up integer
+// the two sides fall out of sync when IR_TOKBUF changes — and the symptom of that is an out-of-bounds write, not an error.
+const IR_TOK_MAX = IR_TOKBUF / 32;
+
+// Per-instruction argument count limit. **Derived from IR_TOK_MAX, not made up**: the argument
+// list is written on one line, and each argument takes at least two tokens (the value itself +
+// the separating comma), so a line holds half the token limit.
+//
+// This used to be 16 — hardcoded in parse_args in ir.zcr, coming from the scratch area at h+256:
+// 16 groups × 16 bytes exactly filled up to h+512. The consequence was measured: the self-hosting
+// compiler can produce IR with 17 arguments that its own IR reader cannot read back.
+//
+// There should be no "good enough for most cases" number at this level. The scratch area now
+// holds 512 groups × 16 bytes = 8192 bytes, occupying h+256 .. h+8448, still inside the 64 KiB state block handed to main at entry.
+const IR_ARGS_MAX = IR_TOK_MAX / 2;         // 512

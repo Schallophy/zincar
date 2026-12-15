@@ -1,0 +1,775 @@
+// regalloc.zcr — S10b: the analysis layer and emission of register allocation (Phase 2a + 2b).
+//
+// Replaces tests/regalloc.sh. Pairs with am_inst_rg in compiler/backend_arm64.zcr. The suite
+// pins the analysis layer and makes "the allocation really reached the product path" an
+// assertion:
+//
+//   1. compiler/regalloc.zcr compiles and runs to completion on 8 benches and on the compiler's own IR;
+//   2. ra_eligible still distinguishes leaf functions;
+//   3. the target functions are planned with 0..4 spills; the non-leaf main / fib are planned too;
+//   4. --opt and --opt --no-regalloc produce different assembly on the allocating functions,
+//      while --no-regalloc leaves the IR unchanged;
+//   5. non-leaf functions: behaviour across calls stays the same, the prologue saves the
+//      callee-saved registers with stur and every ret restores them with ldur.
+//
+// CLI only: the temporary probe source includes project files, but no module is imported.
+
+include "lib/suite.zcr";
+
+const CC_CAP = 8388608;   // compiler stdout (.cas)
+const AS_CAP = 4194304;   // assembler stdout (the executable image)
+const IR_CAP = 4194304;   // a --emit=ir artifact
+const ER_CAP = 65536;     // one process's stderr
+const OUT_CAP = 65536;    // a probe's stdout
+
+// ---------------------------------------------------------------------------
+// Processes: stdout and stderr on separate pipes; retries a signaled child.
+
+fn ra_cap_once(av, env, ob, oc, eb, ec, stat) i64 {
+    put64(stat, 0);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ofds) != 0) { return (127 << 32); }
+    if (sys_pipe(efds) != 0) { return (127 << 32); }
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(av), av, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    var total = 0;
+    while (total < oc) {
+        let r = sys_read(orfd, ob + total, oc - total);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ec) {
+        let r = sys_read(erfd, eb + et, ec - et);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stat, et);
+    return (code << 32) | total;
+}
+
+fn ra_cap(av, env, ob, oc, eb, ec, stat) i64 {
+    var attempt = 0;
+    var r = 0;
+    while (attempt < 3) {
+        r = ra_cap_once(av, env, ob, oc, eb, ec, stat);
+        if (tst_signaled(tst_code(r)) == 0) { return r; }
+        attempt = attempt + 1;
+    }
+    return r;
+}
+
+fn ra_argv(z1, src, x1, x2, tflag, av) i64 {
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    var k = 2;
+    if (x1 != 0) {
+        put64(av + k * 8, x1);
+        k = k + 1;
+    }
+    if (x2 != 0) {
+        put64(av + k * 8, x2);
+        k = k + 1;
+    }
+    put64(av + k * 8, tflag);
+    k = k + 1;
+    put64(av + k * 8, 0);
+    return k;
+}
+
+// Compile src into cas; returns the exit code, stderr into eb.
+fn ra_cc_with_stack(z1, env, tflag, src, x1, x2, stack, cas, eb, ec, stat) i64 {
+    let ob = alloc(CC_CAP);
+    let av = alloc(8 * 8);
+    let end = ra_argv(z1, src, x1, x2, tflag, av);
+    if (stack != 0) {
+        put64(av + end * 8, stack);
+        put64(av + (end + 1) * 8, 0);
+    }
+    let r = ra_cap(av, env, ob, CC_CAP - 1, eb, ec, stat);
+    let code = tst_code(r);
+    if (code == 0) {
+        if (tst_write_n(cas, ob, tst_len(r), env) != 0) { return 127; }
+    }
+    return code;
+}
+
+fn ra_cc(z1, env, tflag, src, x1, x2, cas, eb, ec, stat) i64 {
+    return ra_cc_with_stack(z1, env, tflag, src, x1, x2, 0, cas, eb, ec, stat);
+}
+
+// Assemble cas into bin; returns the exit code.
+fn ra_asm(as, env, tflag, cas, bin, eb, ec, stat) i64 {
+    let ob = alloc(AS_CAP);
+    let av = alloc(5 * 8);
+    put64(av + 0, as);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let r = ra_cap(av, env, ob, AS_CAP - 1, eb, ec, stat);
+    let code = tst_code(r);
+    if (code == 0) {
+        if (tst_write_n(bin, ob, tst_len(r), env) != 0) { return 127; }
+        if (tst_chmod_x(bin) != 0) { return 126; }
+    }
+    return code;
+}
+
+// Compile src with the whole toolchain into a fresh executable at bin.
+fn ra_build_with_stack(z1, as, env, tflag, src, x1, x2, stack, cas, bin, eb, stat) i64 {
+    if (ra_cc_with_stack(z1, env, tflag, src, x1, x2, stack, cas, eb, ER_CAP - 1, stat) != 0) { return 1; }
+    if (ra_asm(as, env, tflag, cas, bin, eb, ER_CAP - 1, stat) != 0) { return 2; }
+    return 0;
+}
+
+fn ra_build(z1, as, env, tflag, src, x1, x2, cas, bin, eb, stat) i64 {
+    return ra_build_with_stack(z1, as, env, tflag, src, x1, x2, 0, cas, bin, eb, stat);
+}
+
+fn ra_path(dst, scratch, name, suffix) i64 {
+    var p = tst_path(dst, scratch, name);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+// The repository root: suites run with it as the working directory.
+fn ra_root(dst, env) i64 {
+    let av = alloc(2 * 8);
+    put64(av + 0, "/bin/pwd");
+    put64(av + 8, 0);
+    let r = tst_capture(av, env, dst, 1023);
+    if (tst_code(r) != 0) {
+        put8(dst, 0);
+        return 0;
+    }
+    let n = tst_trim_nl(dst, tst_len(r));
+    put8(dst + n, 0);
+    return n;
+}
+
+fn ra_bad_detail(st, name, what, eb, el) i64 {
+    let d = alloc(1024);
+    var p = tst_append(d, 0, name);
+    p = tst_append(d, p, what);
+    p = tst_append(d, p, ": ");
+    p = tst_appendn(d, p, eb, tst_first_line(eb, tst_trim_nl(eb, el)));
+    put8(d + p, 0);
+    tst_bad(st, d);
+    return 0;
+}
+
+// Decimal after key ("leaf=", " plan=", ...); -9999 when absent.
+fn ra_int_at(p, n, key) i64 {
+    let i = tst_find(p, n, key);
+    if (i < 0) { return 0 - 9999; }
+    var j = i + zcr_strlen(key);
+    var neg = 0;
+    if (j < n && get8(p + j) == 45) {
+        neg = 1;
+        j = j + 1;
+    }
+    var v = 0;
+    var any = 0;
+    while (j < n) {
+        let c = get8(p + j);
+        if (c < 48 || c > 57) { break; }
+        v = v * 10 + (c - 48);
+        any = 1;
+        j = j + 1;
+    }
+    if (any == 0) { return 0 - 9999; }
+    if (neg != 0) { return 0 - v; }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// [4/6] one allocation case: run the probe on one function.
+
+fn ra_case(st, probe, env, name, irpath, fname, maxspill, wantleaf) i64 {
+    let ob = alloc(OUT_CAP);
+    let eb = alloc(ER_CAP);
+    let stat = alloc(16);
+    let av = alloc(4 * 8);
+    put64(av + 0, probe);
+    put64(av + 8, irpath);
+    put64(av + 16, fname);
+    put64(av + 24, 0);
+    let r = ra_cap(av, env, ob, OUT_CAP - 1, eb, ER_CAP - 1, stat);
+    if (tst_code(r) != 0) {
+        ra_bad_detail(st, name, ": probe failed", eb, get64(stat));
+        return 0;
+    }
+    let n = tst_len(r);
+    let lf = ra_int_at(ob, n, "leaf=");
+    let pl = ra_int_at(ob, n, "plan=");
+    let sp = ra_int_at(ob, n, "spill=");
+    let d = alloc(512);
+    var p = tst_append(d, 0, name);
+    if (lf == wantleaf && pl == 1 && sp <= maxspill) {
+        p = tst_append(d, p, ": leaf=");
+        p = tst_append_dec(d, p, lf);
+        p = tst_append(d, p, " plan=");
+        p = tst_append_dec(d, p, pl);
+        p = tst_append(d, p, " spill=");
+        p = tst_append_dec(d, p, sp);
+        p = tst_append(d, p, " (limit ");
+        p = tst_append_dec(d, p, maxspill);
+        p = tst_append(d, p, ")");
+        put8(d + p, 0);
+        tst_ok(st, d);
+    } else {
+        p = tst_append(d, p, ": leaf=");
+        p = tst_append_dec(d, p, lf);
+        p = tst_append(d, p, " plan=");
+        p = tst_append_dec(d, p, pl);
+        p = tst_append(d, p, " spill=");
+        p = tst_append_dec(d, p, sp);
+        p = tst_append(d, p, " (expected leaf=");
+        p = tst_append_dec(d, p, wantleaf);
+        p = tst_append(d, p, " plan=1 spill<=");
+        p = tst_append_dec(d, p, maxspill);
+        p = tst_append(d, p, ")");
+        put8(d + p, 0);
+        tst_bad(st, d);
+    }
+    return 0;
+}
+
+// Run a program with two optional arguments and capture its stdout; exit code returned,
+// stdout into ob, length at stat+8.
+fn ra_run2(prog, arg1, arg2, env, ob, oc, eb, ec, stat) i64 {
+    let av = alloc(5 * 8);
+    put64(av + 0, prog);
+    put64(av + 8, arg1);
+    put64(av + 16, arg2);
+    put64(av + 24, 0);
+    if (arg2 == 0) { put64(av + 16, 0); }
+    let r = ra_cap(av, env, ob, oc, eb, ec, stat);
+    put64(stat + 8, tst_len(r));
+    return tst_code(r);
+}
+
+// ---------------------------------------------------------------------------
+// [5/6] one smoke build+run; mode is one or two flags. Returns the exit code.
+fn ra_smoke(st, z1, as, env, tflag, src, tag, x1, x2, cas, bin, ob, oc, eb, stat) i64 {
+    if (ra_build(z1, as, env, tflag, src, x1, x2, cas, bin, eb, stat) != 0) {
+        ra_bad_detail(st, tag, " compilation failed", eb, get64(stat));
+        put64(stat + 8, 0);
+        return 127;
+    }
+    let av = alloc(2 * 8);
+    put64(av + 0, bin);
+    put64(av + 8, 0);
+    let r = ra_cap(av, env, ob, oc, eb, ER_CAP - 1, stat);
+    put64(stat + 8, tst_len(r));
+    return tst_code(r);
+}
+
+// Count "stur xNN, [sp, #" / "ldur xNN, [sp, #" with NN in 19..27 inside one function.
+fn ra_count_insn(p, n, mnem) i64 {
+    let m = zcr_strlen(mnem);
+    let tail = ", [sp, #";
+    let tl = zcr_strlen(tail);
+    var c = 0;
+    var i = 0;
+    while (i + m + 2 + tl <= n) {
+        var k = 0;
+        while (k < m && get8(p + i + k) == get8(mnem + k)) { k = k + 1; }
+        if (k == m) {
+            let a = get8(p + i + m) - 48;
+            let b = get8(p + i + m + 1) - 48;
+            if (a >= 0 && a <= 9 && b >= 0 && b <= 9) {
+                let v = a * 10 + b;
+                var q = 0;
+                while (q < tl && get8(p + i + m + 2 + q) == get8(tail + q)) { q = q + 1; }
+                if (q == tl && v >= 19 && v <= 27) { c = c + 1; }
+            }
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: regalloc.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let seed1 = alloc(1024);
+    tst_path(seed1, tools, "seed1");
+    let seedas = alloc(1024);
+    tst_path(seedas, tools, "seed-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    tst_out("[1/6] Toolchain\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0 &&
+        sys_access(seed1, 0) == 0 && sys_access(seedas, 0) == 0) {
+        tst_ok(st, "seed1 / seed-as / zincar1 / zincar-as ready");
+    } else {
+        tst_bad(st, "failed to build the toolchain");
+        return tst_summary(st, "S10B");
+    }
+
+    let root = alloc(1024);
+    if (ra_root(root, env) <= 0) {
+        tst_bad(st, "cannot determine the repository root");
+        return tst_summary(st, "S10B");
+    }
+
+    let eb = alloc(ER_CAP);
+    let stat = alloc(16);
+    put64(stat, 0);
+    let cas = alloc(1024);
+    let bin = alloc(1024);
+
+    // --- [2/6] probe compilation --------------------------------------------
+    tst_out("[2/6] probe compilation\n");
+
+    let probe_src = alloc(16384);
+    var p = tst_append(probe_src, 0, "include \"");
+    p = tst_append(probe_src, p, root);
+    p = tst_append(probe_src, p, "/compiler/backend.zcr\";\ninclude \"");
+    p = tst_append(probe_src, p, root);
+    p = tst_append(probe_src, p, "/compiler/regalloc.zcr\";\nfn am_emit_module(g, mf, stack) { return 0; }\n\nfn main(h, sp) {\n    let arena = alloc(IR_ARENA);\n    set_hp(h, arena);\n    put64(h + IR_HEADER_ARENA_END, arena + IR_ARENA);\n    put64(h + IR_HEADER_LINE_MAP, 0);\n    set_strs(h, 0);\n    set_strs_tail(h, 0);\n    set_fns(h, 0);\n    set_fns_tail(h, 0);\n    set_datas(h, 0);\n    set_datas_tail(h, 0);\n    set_toks(h, halloc(h, IR_TOKBUF));\n    let file = zcr_argv(sp, 1);\n    set_path(h, file);\n    let buf = halloc(h, IR_TEXT_BUF);\n    let n = zcr_readfile(file, buf, IR_TEXT_MAX);\n    if (n < 0) { return 2; }\n    put8(buf + n, 0);\n    ir_parse(h, buf, n);\n    validate(h);\n    let want = zcr_argv(sp, 2);\n    var f = fns(h);\n    while (f != 0) {\n        if (zcr_strcmp(sdata(fn_name(f)), want) == 0) {\n            let g = alloc(192);\n            put64(g, h);\n            put64(g + 8, alloc(VAL_BYTES));\n            put64(g + 104, alloc(RA_SLOTS_MAX * 8));\n            collect_slots(g, f);\n            var s = 0;\n            var spill = 0;\n            while (s < get64(g + 16)) { put64(get64(g + 104) + s * 8, 0 - 1); s = s + 1; }\n            let el = ra_eligible(f);\n            let pl = ra_plan(g, f);\n            if (pl != 0) {\n                s = 0;\n                while (s < get64(g + 16)) {\n                    if (get64(get64(g + 104) + s * 8) < 0) { spill = spill + 1; }\n                    s = s + 1;\n                }\n            }\n            zcr_print(\"leaf=\"); zcr_putn(el);\n            zcr_print(\" plan=\"); zcr_putn(pl);\n            zcr_print(\" regs=\"); zcr_putn(ra_nregs(f));\n            zcr_print(\" slots=\"); zcr_putn(get64(g + 16));\n            zcr_print(\" spill=\"); zcr_putn(spill);\n            zcr_print(\"\\n\");\n            return 0;\n        }\n        f = get64(f);\n    }\n    return 3;\n}\n");
+    put8(probe_src + p, 0);
+
+    let all_src = alloc(16384);
+    p = tst_append(all_src, 0, "include \"");
+    p = tst_append(all_src, p, root);
+    p = tst_append(all_src, p, "/compiler/backend.zcr\";\ninclude \"");
+    p = tst_append(all_src, p, root);
+    p = tst_append(all_src, p, "/compiler/regalloc.zcr\";\nfn am_emit_module(g, mf, stack) { return 0; }\n\nfn main(h, sp) {\n    let arena = alloc(IR_ARENA);\n    set_hp(h, arena);\n    put64(h + IR_HEADER_ARENA_END, arena + IR_ARENA);\n    put64(h + IR_HEADER_LINE_MAP, 0);\n    set_strs(h, 0);\n    set_strs_tail(h, 0);\n    set_fns(h, 0);\n    set_fns_tail(h, 0);\n    set_datas(h, 0);\n    set_datas_tail(h, 0);\n    set_toks(h, halloc(h, IR_TOKBUF));\n    let file = zcr_argv(sp, 1);\n    set_path(h, file);\n    let buf = halloc(h, IR_TEXT_BUF);\n    let n = zcr_readfile(file, buf, IR_TEXT_MAX);\n    if (n < 0) { return 2; }\n    put8(buf + n, 0);\n    ir_parse(h, buf, n);\n    validate(h);\n    var nf = 0; var nel = 0; var nplan = 0; var nsp = 0;\n    let g = alloc(192);\n    put64(g, h);\n    put64(g + 8, alloc(VAL_BYTES));\n    put64(g + 104, alloc(RA_SLOTS_MAX * 8));\n    var f = fns(h);\n    while (f != 0) {\n        nf = nf + 1;\n        collect_slots(g, f);\n        var s = 0;\n        while (s < get64(g + 16)) { put64(get64(g + 104) + s * 8, 0 - 1); s = s + 1; }\n        if (ra_eligible(f) != 0) { nel = nel + 1; }\n        if (ra_plan(g, f) != 0) {\n            nplan = nplan + 1;\n            s = 0;\n            while (s < get64(g + 16)) {\n                if (get64(get64(g + 104) + s * 8) < 0) { nsp = nsp + 1; }\n                s = s + 1;\n            }\n        }\n        f = get64(f);\n    }\n    zcr_print(\"fns=\"); zcr_putn(nf);\n    zcr_print(\" leaf=\"); zcr_putn(nel);\n    zcr_print(\" plan=\"); zcr_putn(nplan);\n    zcr_print(\" spills=\"); zcr_putn(nsp);\n    zcr_print(\"\\n\");\n    return 0;\n}\n");
+    put8(all_src + p, 0);
+
+    let probe = alloc(1024);
+    ra_path(probe, scratch, "ra_probe", "");
+    let rall = alloc(1024);
+    ra_path(rall, scratch, "ra_all", "");
+    let psrc = alloc(1024);
+    ra_path(psrc, scratch, "ra_probe", ".zcr");
+    let asrc = alloc(1024);
+    ra_path(asrc, scratch, "ra_all", ".zcr");
+    let pcas = alloc(1024);
+    ra_path(pcas, scratch, "ra_probe", ".s");
+    let acas = alloc(1024);
+    ra_path(acas, scratch, "ra_all", ".s");
+
+    var ok = 1;
+    if (tst_write_str(psrc, probe_src, env) != 0) { ok = 0; }
+    if (tst_write_str(asrc, all_src, env) != 0) { ok = 0; }
+    if (ok != 0) {
+        if (ra_build(seed1, seedas, env, tflag, psrc, 0, 0, pcas, probe, eb, stat) != 0) { ok = 0; }
+    }
+    if (ok != 0) {
+        if (ra_build(seed1, seedas, env, tflag, asrc, 0, 0, acas, rall, eb, stat) != 0) { ok = 0; }
+    }
+    if (ok != 0) {
+        tst_ok(st, "regalloc.zcr and probe compiled successfully");
+    } else {
+        tst_bad(st, "probe compilation failed");
+        tst_indent(eb, get64(stat));
+        return tst_summary(st, "S10B");
+    }
+
+    // --- [3/6] IR: 8 benches + the compiler itself --------------------------
+    tst_out("[3/6] IR: 8 benches + the compiler itself (default path)\n");
+
+    let benches = alloc(16 * 8);
+    put64(benches + 0, "arith");
+    put64(benches + 8, "bits");
+    put64(benches + 16, "branch");
+    put64(benches + 24, "calls");
+    put64(benches + 32, "fib");
+    put64(benches + 40, "list");
+    put64(benches + 48, "matrix");
+    put64(benches + 56, "strscan");
+    let irbuf = alloc(IR_CAP);
+    var irfail = 0;
+    var i = 0;
+    while (i < 8) {
+        let name = get64(benches + i * 8);
+        let src = alloc(1024);
+        var q = tst_append(src, 0, "experiments/bench/");
+        q = tst_append(src, q, name);
+        q = tst_append(src, q, ".zcr");
+        put8(src + q, 0);
+        let outp = alloc(1024);
+        ra_path(outp, scratch, name, ".ir");
+        let av = alloc(5 * 8);
+        ra_argv(z1, src, "--emit=ir", 0, tflag, av);
+        let r = ra_cap(av, env, irbuf, IR_CAP - 1, eb, ER_CAP - 1, stat);
+        if (tst_code(r) != 0) {
+            let d = alloc(512);
+            var dp = tst_append(d, 0, name);
+            dp = tst_append(d, dp, ": --emit=ir failed: ");
+            dp = tst_appendn(d, dp, eb, tst_first_line(eb, tst_trim_nl(eb, get64(stat))));
+            put8(d + dp, 0);
+            tst_bad(st, d);
+            irfail = irfail + 1;
+        } else if (tst_write_n(outp, irbuf, tst_len(r), env) != 0) {
+            tst_bad(st, "cannot write the bench IR");
+            irfail = irfail + 1;
+        }
+        i = i + 1;
+    }
+
+    let zir = alloc(1024);
+    ra_path(zir, scratch, "compiler", ".ir");
+    let zav = alloc(5 * 8);
+    ra_argv(z1, "compiler/main.zcr", "--emit=ir", 0, tflag, zav);
+    let zr = ra_cap(zav, env, irbuf, IR_CAP - 1, eb, ER_CAP - 1, stat);
+    if (tst_code(zr) != 0) {
+        ra_bad_detail(st, "compiler", ": its own IR generation failed", eb, get64(stat));
+        irfail = irfail + 1;
+    } else if (tst_write_n(zir, irbuf, tst_len(zr), env) != 0) {
+        tst_bad(st, "cannot write the compiler IR");
+        irfail = irfail + 1;
+    }
+    if (irfail == 0) {
+        tst_ok(st, "8 benches + the compiler's own IR generated");
+    }
+
+    // --- [4/6] allocation ----------------------------------------------------
+    tst_out("[4/6] Allocation: include leaf and non-leaf; target function and spill count\n");
+
+    let arithir = alloc(1024);
+    ra_path(arithir, scratch, "arith", ".ir");
+    let fibir = alloc(1024);
+    ra_path(fibir, scratch, "fib", ".ir");
+    let listir = alloc(1024);
+    ra_path(listir, scratch, "list", ".ir");
+    let scanir = alloc(1024);
+    ra_path(scanir, scratch, "strscan", ".ir");
+    let matrixir = alloc(1024);
+    ra_path(matrixir, scratch, "matrix", ".ir");
+
+    ra_case(st, probe, env, "non-leaf main (arith)", arithir, "main", 2, 0);
+    ra_case(st, probe, env, "non-leaf fib", fibir, "fib", 1, 0);
+    ra_case(st, probe, env, "list.walk", listir, "walk", 1, 1);
+    ra_case(st, probe, env, "strscan.scan", scanir, "scan", 1, 1);
+    ra_case(st, probe, env, "matrix.mul", matrixir, "mul", 4, 1);
+
+    {
+        let ob = alloc(OUT_CAP);
+        let rc = ra_run2(rall, zir, 0, env, ob, OUT_CAP - 1, eb, ER_CAP - 1, stat);
+        if (rc != 0) {
+            ra_bad_detail(st, "compiler", ": its own analysis failed", eb, get64(stat));
+        } else {
+            let n = get64(stat + 8);
+            let nf = ra_int_at(ob, n, "fns=");
+            let lf = ra_int_at(ob, n, "leaf=");
+            let pl = ra_int_at(ob, n, "plan=");
+            let sp = ra_int_at(ob, n, "spills=");
+            // Budget as a ratio, not an absolute count: the compiler grows. 0.3 spills
+            // per function is the guardrail (the old 140 for ~580 functions was 0.24).
+            if (nf > 300 && lf > 50 && pl == nf && sp * 10 <= nf * 3) {
+                let d = alloc(512);
+                var q = tst_append(d, 0, "Compiler itself: all ");
+                q = tst_append_dec(d, q, nf);
+                q = tst_append(d, q, " functions planned (leaf ");
+                q = tst_append_dec(d, q, lf);
+                q = tst_append(d, q, "), total spills ");
+                q = tst_append_dec(d, q, sp);
+                put8(d + q, 0);
+                tst_ok(st, d);
+            } else {
+                let d = alloc(1024);
+                var q = tst_append(d, 0, "Compiler itself: ");
+                q = tst_appendn(d, q, ob, tst_trim_nl(ob, n));
+                put8(d + q, 0);
+                tst_bad(st, d);
+            }
+        }
+    }
+
+    // --- [4b/6] self-host regression ----------------------------------------
+    tst_out("[4b/6] Self-host regression: ra_plan compiled with --opt matches --no-regalloc\n");
+
+    {
+        let oprobe = alloc(1024);
+        ra_path(oprobe, scratch, "ra_opt", "");
+        let nprobe = alloc(1024);
+        ra_path(nprobe, scratch, "ra_norg", "");
+        let ocas = alloc(1024);
+        ra_path(ocas, scratch, "ra_opt", ".s");
+        let ncas = alloc(1024);
+        ra_path(ncas, scratch, "ra_norg", ".s");
+        var bok = 1;
+        if (ra_build_with_stack(z1, seedas, env, tflag, psrc, "--opt", 0, "--stack=compiler", ocas, oprobe, eb, stat) != 0) { bok = 0; }
+        if (bok != 0) {
+            if (ra_build_with_stack(z1, seedas, env, tflag, psrc, "--opt", "--no-regalloc", "--stack=compiler", ncas, nprobe, eb, stat) != 0) { bok = 0; }
+        }
+        if (bok == 0) {
+            ra_bad_detail(st, "ra_probe", " compilation failed", eb, get64(stat));
+        } else {
+            let oo = alloc(OUT_CAP);
+            let no = alloc(OUT_CAP);
+            let rc1 = ra_run2(oprobe, matrixir, "mul", env, oo, OUT_CAP - 1, eb, ER_CAP - 1, stat);
+            let olen = get64(stat + 8);
+            let rc2 = ra_run2(nprobe, matrixir, "mul", env, no, OUT_CAP - 1, eb, ER_CAP - 1, stat);
+            let nlen = get64(stat + 8);
+            let so = ra_int_at(oo, olen, "spill=");
+            let sn = ra_int_at(no, nlen, "spill=");
+            if (rc1 == 0 && rc2 == 0 && so > 0 - 9000 && so == sn) {
+                let d = alloc(512);
+                var q = tst_append(d, 0, "matrix.mul: --opt and --no-regalloc have the same spill (");
+                q = tst_append_dec(d, q, so);
+                q = tst_append(d, q, ")");
+                put8(d + q, 0);
+                tst_ok(st, d);
+            } else {
+                let d = alloc(512);
+                var q = tst_append(d, 0, "matrix.mul: --opt=");
+                q = tst_append_dec(d, q, so);
+                q = tst_append(d, q, " --no-regalloc=");
+                q = tst_append_dec(d, q, sn);
+                q = tst_append(d, q, " (exit ");
+                q = tst_append_dec(d, q, rc1);
+                q = tst_append(d, q, "/");
+                q = tst_append_dec(d, q, rc2);
+                q = tst_append(d, q, "; spill counts should match)");
+                put8(d + q, 0);
+                tst_bad(st, d);
+            }
+        }
+    }
+
+    // --- [5/6] behaviour -----------------------------------------------------
+    tst_out("[5/6] Behavior: --opt output of leaf/non-leaf functions matches default/disabled allocation\n");
+
+    let leaf_src = alloc(4096);
+    p = tst_append(leaf_src, 0, "fn work(a, b) {\n    var i = 0;\n    var s = a;\n    while (i < b) {\n        s = s + a * (i % 7);\n        i = i + 1;\n    }\n    return s;\n}\nfn main() {\n    let r = work(3, 1000);\n    if (r > 0) { return 42; }\n    return 7;\n}\n");
+    put8(leaf_src + p, 0);
+    let nl_src = alloc(4096);
+    p = tst_append(nl_src, 0, "fn step(a, b) {\n    return a + b;\n}\nfn inner(a, b) {\n    let t = step(a, b);\n    return t * 2 + a;\n}\nfn nest(n) {\n    var s = 0;\n    var r = 0;\n    var w = n;\n    while (r < n) {\n        s = s + inner(r, w);\n        if (s > 1000000) {\n            return s + w;\n        }\n        r = r + 1;\n    }\n    return s + w;\n}\nfn main() {\n    let a = nest(500);\n    let b = nest(2000);\n    if (a == 374750) {\n        if (b > 1000000) { return 42; }\n    }\n    return 7;\n}\n");
+    put8(nl_src + p, 0);
+
+    let leafp = alloc(1024);
+    ra_path(leafp, scratch, "leaf", ".zcr");
+    let nlp = alloc(1024);
+    ra_path(nlp, scratch, "nonleaf", ".zcr");
+    if (tst_write_str(leafp, leaf_src, env) != 0 || tst_write_str(nlp, nl_src, env) != 0) {
+        tst_bad(st, "cannot write the behaviour fixtures");
+        return tst_summary(st, "S10B");
+    }
+
+    let leafb = alloc(1024);
+    ra_path(leafb, scratch, "leaf.1", ".bin");
+    let leafo = alloc(OUT_CAP);
+    let rc_d = ra_smoke(st, z1, seedas, env, tflag, leafp, "leaf", 0, 0, pcas, leafb, leafo, OUT_CAP - 1, eb, stat);
+    let dlen = get64(stat + 8);
+
+    ra_path(leafb, scratch, "leaf.2", ".bin");
+    let leafo2 = alloc(OUT_CAP);
+    let rc_o = ra_smoke(st, z1, seedas, env, tflag, leafp, "leaf", "--opt", 0, pcas, leafb, leafo2, OUT_CAP - 1, eb, stat);
+    let olen = get64(stat + 8);
+
+    ra_path(leafb, scratch, "leaf.3", ".bin");
+    let leafo3 = alloc(OUT_CAP);
+    let rc_n = ra_smoke(st, z1, seedas, env, tflag, leafp, "leaf", "--opt", "--no-regalloc", pcas, leafb, leafo3, OUT_CAP - 1, eb, stat);
+    let nlen = get64(stat + 8);
+
+    if (rc_d == rc_o && rc_o == rc_n &&
+        tst_eq(leafo, dlen, leafo2, olen) != 0 &&
+        tst_eq(leafo2, olen, leafo3, nlen) != 0) {
+        let d = alloc(512);
+        var q = tst_append(d, 0, "Leaf function: default / --opt / --opt --no-regalloc stdout+exit code match (");
+        q = tst_append_dec(d, q, rc_d);
+        q = tst_append(d, q, ")");
+        put8(d + q, 0);
+        tst_ok(st, d);
+    } else {
+        let d = alloc(512);
+        var q = tst_append(d, 0, "leaf function behavior mismatch: default=");
+        q = tst_append_dec(d, q, rc_d);
+        q = tst_append(d, q, " opt=");
+        q = tst_append_dec(d, q, rc_o);
+        q = tst_append(d, q, " noreg=");
+        q = tst_append_dec(d, q, rc_n);
+        put8(d + q, 0);
+        tst_bad(st, d);
+    }
+
+    let nlb = alloc(1024);
+    ra_path(nlb, scratch, "nl.1", ".bin");
+    let nlo = alloc(OUT_CAP);
+    let nrc_d = ra_smoke(st, z1, seedas, env, tflag, nlp, "nl", 0, 0, pcas, nlb, nlo, OUT_CAP - 1, eb, stat);
+    let ndlen = get64(stat + 8);
+
+    ra_path(nlb, scratch, "nl.2", ".bin");
+    let nlo2 = alloc(OUT_CAP);
+    let nrc_o = ra_smoke(st, z1, seedas, env, tflag, nlp, "nl", "--opt", 0, pcas, nlb, nlo2, OUT_CAP - 1, eb, stat);
+    let nolen = get64(stat + 8);
+
+    ra_path(nlb, scratch, "nl.3", ".bin");
+    let nlo3 = alloc(OUT_CAP);
+    let nrc_n = ra_smoke(st, z1, seedas, env, tflag, nlp, "nl", "--opt", "--no-regalloc", pcas, nlb, nlo3, OUT_CAP - 1, eb, stat);
+    let nnlen = get64(stat + 8);
+
+    if (nrc_d == nrc_o && nrc_o == nrc_n &&
+        tst_eq(nlo, ndlen, nlo2, nolen) != 0 &&
+        tst_eq(nlo2, nolen, nlo3, nnlen) != 0) {
+        let d = alloc(512);
+        var q = tst_append(d, 0, "Non-leaf function: default / --opt / --opt --no-regalloc stdout+exit code match (");
+        q = tst_append_dec(d, q, nrc_d);
+        q = tst_append(d, q, ")");
+        put8(d + q, 0);
+        tst_ok(st, d);
+    } else {
+        let d = alloc(512);
+        var q = tst_append(d, 0, "Non-leaf function behavior inconsistent: default=");
+        q = tst_append_dec(d, q, nrc_d);
+        q = tst_append(d, q, " opt=");
+        q = tst_append_dec(d, q, nrc_o);
+        q = tst_append(d, q, " noreg=");
+        q = tst_append_dec(d, q, nrc_n);
+        put8(d + q, 0);
+        tst_bad(st, d);
+    }
+
+    // Static: the prologue of a non-leaf function saves with stur x1x, every ret restores with ldur.
+    // --opt --no-inline keeps cfn_step alive, so the call site stays visible.
+    // These two static checks inspect the ARM64 allocator. Emit its assembly
+    // on every host; only the execution checks above use the host target.
+    let arm = "--target=macos-aarch64";
+    let ninfile = alloc(1024);
+    ra_path(ninfile, scratch, "nl.opt", ".s");
+    var sasm = 0;
+    if (ra_cc(z1, env, arm, nlp, "--opt", "--no-inline", ninfile, eb, ER_CAP - 1, stat) != 0) {
+        ra_bad_detail(st, "nonleaf", " static build failed", eb, get64(stat));
+    } else {
+        sasm = 1;
+    }
+    if (sasm == 0) {
+        tst_bad(st, "Non-leaf inner: cannot see return/call sequence");
+    } else {
+        let asm = alloc(AS_CAP);
+        let an = zcr_readfile(ninfile, asm, AS_CAP - 1);
+        if (an < 0) {
+            tst_bad(st, "cannot read the --no-inline assembly");
+        } else {
+            let s = tst_find(asm, an, "cfn_inner:");
+            if (s < 0) {
+                tst_bad(st, "Non-leaf inner: cfn_inner not found");
+            } else {
+                var e = s;
+                while (e + 1 < an) {
+                    if (get8(asm + e) == 10 && get8(asm + e + 1) == 10) { break; }
+                    e = e + 1;
+                }
+                let sn = e - s;
+                let saves = ra_count_insn(asm + s, sn, "stur x");
+                let rests = ra_count_insn(asm + s, sn, "ldur x");
+                if (saves >= 1 && rests >= saves) {
+                    let d = alloc(512);
+                    var q = tst_append(d, 0, "non-leaf inner: save ");
+                    q = tst_append_dec(d, q, saves);
+                    q = tst_append(d, q, " callee-saved, restore ");
+                    q = tst_append_dec(d, q, rests);
+                    q = tst_append(d, q, " times (covers early return)");
+                    put8(d + q, 0);
+                    tst_ok(st, d);
+                } else {
+                    let d = alloc(512);
+                    var q = tst_append(d, 0, "Non-leaf inner: saves=");
+                    q = tst_append_dec(d, q, saves);
+                    q = tst_append(d, q, " restores=");
+                    q = tst_append_dec(d, q, rests);
+                    q = tst_append(d, q, " (expect save>=1, rest>=save)");
+                    put8(d + q, 0);
+                    tst_bad(st, d);
+                }
+                if (tst_find(asm + s, sn, "mov x0, ") >= 0 || tst_find(asm + s, sn, "bl cfn_step") >= 0) {
+                    tst_ok(st, "non-leaf inner: return value via x0 / calls step (call site does not move callee-saved)");
+                } else {
+                    tst_bad(st, "Non-leaf inner: cannot see return/call sequence");
+                }
+            }
+        }
+    }
+
+    // --- [6/6] switch --------------------------------------------------------
+    tst_out("[6/6] Switch: --no-regalloc is a valid option and does not change the IR\n");
+
+    {
+        if (ra_cc(z1, env, tflag, "examples/fib.zcr", "--no-regalloc", 0, pcas, eb, ER_CAP - 1, stat) == 0) {
+            tst_ok(st, "standalone --no-regalloc is accepted");
+        } else {
+            ra_bad_detail(st, "--no-regalloc", " rejected", eb, get64(stat));
+        }
+
+        let b1 = alloc(IR_CAP);
+        let b2 = alloc(IR_CAP);
+        let av = alloc(8 * 8);
+        ra_argv(z1, "experiments/bench/list.zcr", "--opt", 0, arm, av);
+        let r1 = ra_cap(av, env, b1, IR_CAP - 1, eb, ER_CAP - 1, stat);
+        ra_argv(z1, "experiments/bench/list.zcr", "--opt", "--no-regalloc", arm, av);
+        let r2 = ra_cap(av, env, b2, IR_CAP - 1, eb, ER_CAP - 1, stat);
+        if (tst_code(r1) == 0 && tst_code(r2) == 0 &&
+            tst_eq(b1, tst_len(r1), b2, tst_len(r2)) == 0) {
+            tst_ok(st, "list: assembly differs between --opt and --opt --no-regalloc (allocation is wired in)");
+        } else {
+            tst_bad(st, "list: --opt and --opt --no-regalloc produce identical assembly (allocation not wired in)");
+        }
+
+        let i1 = alloc(IR_CAP);
+        let i2 = alloc(IR_CAP);
+        ra_argv(z1, "examples/fib.zcr", "--emit=ir", 0, tflag, av);
+        let r3 = ra_cap(av, env, i1, IR_CAP - 1, eb, ER_CAP - 1, stat);
+        ra_argv(z1, "examples/fib.zcr", "--emit=ir", "--no-regalloc", tflag, av);
+        let r4 = ra_cap(av, env, i2, IR_CAP - 1, eb, ER_CAP - 1, stat);
+        if (tst_code(r3) == 0 && tst_code(r4) == 0 &&
+            tst_eq(i1, tst_len(r3), i2, tst_len(r4)) != 0) {
+            tst_ok(st, "--no-regalloc does not affect --emit=ir");
+        } else {
+            tst_bad(st, "--no-regalloc affected the IR");
+        }
+    }
+
+    return tst_summary(st, "S10B");
+}

@@ -1,0 +1,46 @@
+# seed0/hello.hex — a 164-byte Linux x86-64 executable
+#
+# This is the trust base of the whole self-hosting chain. It does exactly one thing:
+#   call write(1, "hello, world\n", 13) and then exit(0)
+#
+# No library, no dynamic linking, no interpreter.
+# The kernel maps it at 0x400000 and jumps to 0x400078 to start executing.
+#
+# ---- ELF64 header (0x00 - 0x3f, 64 bytes) ----
+# 7f 45 4c 46      "\x7fELF"
+# 02               ELFCLASS64
+# 01               ELFDATA2LSB (little endian)
+# 01               EV_CURRENT
+# 00 * 9           OSABI + padding
+7f 45 4c 46 02 01 01 00 00 00 00 00 00 00 00 00
+# 02 00            ET_EXEC
+# 3e 00            EM_X86_64
+# 01 00 00 00      EV_CURRENT
+# 78 00 40 00 ...  e_entry = 0x400078
+02 00 3e 00 01 00 00 00 78 00 40 00 00 00 00 00
+# e_phoff = 64       e_shoff = 0
+40 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+# e_flags=0  e_ehsize=64  e_phentsize=56  e_phnum=1  e_sh* = 0
+00 00 00 00 40 00 38 00 01 00 00 00 00 00 00 00
+
+# ---- Program Header (0x40 - 0x77, 56 bytes) ----
+# PT_LOAD, PF_R|PF_X, offset=0, vaddr=0x400000, filesz=memsz=0xa4, align=0x1000
+01 00 00 00 05 00 00 00 00 00 00 00 00 00 00 00
+00 00 40 00 00 00 00 00 00 00 40 00 00 00 00 00
+a4 00 00 00 00 00 00 00 a4 00 00 00 00 00 00 00
+00 10 00 00 00 00 00 00
+
+# ---- code (0x78 - 0x96, 31 bytes) ----
+# b8 01 00 00 00   mov eax, 1          ; SYS_write
+# bf 01 00 00 00   mov edi, 1          ; fd = stdout
+# be 97 00 40 00   mov esi, 0x400097   ; buf (a 32-bit write zero-extends)
+# ba 0d 00 00 00   mov edx, 13         ; count
+# 0f 05            syscall
+# b8 3c 00 00 00   mov eax, 60         ; SYS_exit
+# 31 ff            xor edi, edi        ; status = 0
+# 0f 05            syscall
+b8 01 00 00 00 bf 01 00 00 00 be 97 00 40 00
+ba 0d 00 00 00 0f 05 b8 3c 00 00 00 31 ff 0f 05
+
+# ---- data (0x97 - 0xa3, 13 bytes) ----
+68 65 6c 6c 6f 2c 20 77 6f 72 6c 64 0a

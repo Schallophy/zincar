@@ -1,0 +1,43 @@
+Phase 4c: address induction + register spill cost
+2026-12-13
+
+Basis: bin/zincar run experiments/bench/run.zcr -- --rounds=9 --with-no-regalloc
+Same bootstrap compiler; zincar-def / zincar-opt interleaved timing, median taken.
+Machine load is the load below; absolute values are only comparable within the same batch.
+
+Without this regalloc change, address induction had zero net gain on matrix (15.3 vs 15.3 ms):
+the address chain was merely turned into stack traffic. After fixing the spill cost, matrix opt/def = -54.5%, opt/O2 = 0.95
+(already faster than clang -O2).
+
+Note that matrix's norg/def is +24.8%: under --no-regalloc the address can only live in a stack slot,
+`p += 8` becomes 3 stack accesses. This is the expected cost of the attribution column, not a regression of the default path.
+
+Static check (matrix.mul inner loop):
+  22 instructions (including 8 stack accesses) -> 8 pure register instructions:
+    ldr x8,[x12]; ldr x14,[x10]; mul x16,x8,x14; add x11,x11,x16;
+    add x12,x12,#8; add x10,x10,#2048; add x15,x15,#1; b
+zincar runtime benchmark
+  host      : Darwin arm64
+  cpu       : Apple A18 Pro
+  model     : Mac17,5
+  python    : 3.12.13
+  clang     : Apple clang version 21.0.0 (clang-2100.4.1.1)
+  target    : macos-aarch64
+  zincar tools: .build/bootstrap/macos-aarch64/zincar1 + .build/bootstrap/macos-aarch64/zincar-as
+  metric    : user+sys CPU ms (median); wall is affected by external load, not used for comparison
+  load      : 8.24 7.72 7.27
+  rounds    : 9 (median; zincar / zincar-opt / clang-O0 / clang-O2 / zincar-opt-norg interleaved)
+
+case       zincar-def zincar-opt  clang-O0  clang-O2   opt/O0   opt/O2  opt/def  norg/def  opt/norg
+---------- --------- --------- --------- --------- -------- -------- -------- --------- ---------
+arith         189.66    128.60    214.94     87.40     0.60     1.47    -32.2%     -0.3%    -32.0%
+bits           58.31     47.01     68.17     26.68     0.69     1.76    -19.4%     -0.6%    -18.9%
+branch         92.77     71.18     90.09     48.03     0.79     1.48    -23.3%     -1.6%    -22.0%
+calls          46.18     23.92     40.03      5.14     0.60     4.65    -48.2%    -24.5%    -31.4%
+fib            59.21     57.43     60.18     30.44     0.95     1.89     -3.0%     -0.7%     -2.3%
+list           68.96     26.82     40.93     10.55     0.66     2.54    -61.1%     -1.9%    -60.4%
+matrix         28.52     12.99     23.74     13.61     0.55     0.95    -54.5%    +24.8%    -63.5%
+strscan        53.29     32.35     33.26     12.94     0.97     2.50    -39.3%     -3.1%    -37.3%
+
+median wall (same runs): 10.22–240.05 ms (including process startup/time scheduled out, for reference only)
+verified: 8 cases, zincar / zincar-opt / zincar-opt-norg == clang -O0/-O1/-O2 (stdout bytes + exit code)

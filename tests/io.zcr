@@ -1,0 +1,263 @@
+// io.zcr — S5h: slice-based read/write.
+//
+// The API under test is lib/sliceio.zcr: io_read / io_write / io_write_all take []u8, so a safe
+// program never names a pointer. What is checked here is not "the bytes arrive" alone:
+//   - a short read stops at EOF and the next read is 0;
+//   - io_write_all drains a short write: 256 KiB through a pipe whose reader is a child;
+//   - a closed fd returns the negative errno instead of guessing;
+//   - the --safe echo example compiles and echoes a piped stdin.
+//
+// The suite itself runs raw (pipes need addresses); only the example is compiled with --safe.
+
+include "lib/suite.zcr";
+include "../lib/sliceio.zcr";
+
+const CAP = 262144;      // 256 KiB, far above any pipe buffer: io_write_all must loop
+const IOCAP = 1048576;   // compiler stdout / assembler image
+const CNT = 64;
+
+// --- small process helpers -------------------------------------------------
+
+fn io_wait(pid) i64 {
+    return tst_wait(pid);
+}
+
+// Runs bin with stdin from a pipe and stdout into a buffer.
+// Returns (exit code << 32) | bytes read into ob, the tst_code/tst_len convention.
+fn io_exec_piped(bin, env, inp, inlen, ob, oc) i64 {
+    let ifds = alloc(8);
+    let ofds = alloc(8);
+    if (sys_pipe(ifds) != 0 || sys_pipe(ofds) != 0) { return (127 << 32); }
+    let ir = get64(ifds) & 4294967295;
+    let iw = (get64(ifds) >> 32) & 4294967295;
+    let orf = get64(ofds) & 4294967295;
+    let ow = (get64(ofds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(iw);
+        sys_close(orf);
+        sys_dup2(ir, 0);
+        sys_dup2(ow, 1);
+        sys_close(ir);
+        sys_close(ow);
+        let av = alloc(2 * 8);
+        put64(av + 0, bin);
+        put64(av + 8, 0);
+        sys_execve(bin, av, env);
+        sys_exit(127);
+    }
+    sys_close(ir);
+    sys_close(ow);
+    var w = 0;
+    while (w < inlen) {
+        let r = sys_write(iw, inp + w, inlen - w);
+        if (r <= 0) { break; }
+        w = w + r;
+    }
+    sys_close(iw);
+    var n = 0;
+    while (n < oc) {
+        let r = sys_read(orf, ob + n, oc - n);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        n = n + r;
+    }
+    sys_close(orf);
+    return (io_wait(pid) << 32) | n;
+}
+
+// The child side of the 256 KiB write: read, verify the pattern, report the count.
+fn io_drain(rfd, cfd) i64 {
+    let b = alloc(4096);
+    var n = 0;
+    while (1) {
+        let r = sys_read(rfd, b, 4096);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            zcr_write_n(cfd, "err\n", 4);
+            return 1;
+        }
+        var i = 0;
+        while (i < r) {
+            if (get8(b + i) != ((n + i) * 7 + 3) % 251) {
+                zcr_write_n(cfd, "bad\n", 4);
+                return 1;
+            }
+            i = i + 1;
+        }
+        n = n + r;
+    }
+    zcr_putn_fd(cfd, n);
+    zcr_write_n(cfd, "\n", 1);
+    return 0;
+}
+
+fn io_dec(p, n) i64 {
+    var v = 0;
+    var i = 0;
+    while (i < n && get8(p + i) >= 48 && get8(p + i) <= 57) {
+        v = v * 10 + (get8(p + i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn io_build(z1, zas, src, tflag, out, cas, env) i64 {
+    let casbuf = alloc(IOCAP);
+    let img = alloc(IOCAP);
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, "--safe");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    var r = tst_capture(av, env, casbuf, IOCAP - 1);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 2; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, img, IOCAP - 1);
+    if (tst_code(r) != 0) { return 3; }
+    if (tst_write_n(out, img, tst_len(r), env) != 0) { return 4; }
+    return tst_chmod_x(out);
+}
+
+fn io_ok(st, desc, cond) i64 {
+    if (cond != 0) { tst_ok(st, desc); } else { tst_bad(st, desc); }
+    return 0;
+}
+
+// --- cases -----------------------------------------------------------------
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: io.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let bin = alloc(1024);
+    tst_path(bin, scratch, "io_echo");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "io_echo.cas");
+    if (sys_access(z1, 0) != 0 || sys_access(zas, 0) != 0) {
+        tst_bad(st, "zincar1 / zincar-as missing");
+        return tst_summary(st, "S5h");
+    }
+    if (io_build(z1, zas, "examples/io.zcr", tflag, bin, cas, env) != 0) {
+        tst_bad(st, "the --safe echo example did not build");
+        return tst_summary(st, "S5h");
+    }
+
+    // --- [1/4] the --safe example ---------------------------------------
+    tst_out("[1/4] --safe echo example: compile, run, echo piped stdin\n");
+    tst_ok(st, "--safe example built (local array, no unsafe block)");
+    let in = alloc(32);
+    let outb = alloc(4096);
+    let txt = "hello, io\n";
+    zcr_memcpy(in, txt, 10);
+    let r = io_exec_piped(bin, env, in, 10, outb, 4095);
+    io_ok(st, "echo example exits 0", tst_code(r) == 0);
+    io_ok(st, "echo example returns the input unchanged",
+          tst_len(r) == 10 && tst_eq(outb, 10, txt, 10) != 0);
+
+    // --- [2/4] short read and EOF --------------------------------------
+    tst_out("[2/4] io_read: short read, then 0 at EOF\n");
+    let fds = alloc(8);
+    sys_pipe(fds);
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let b8: []u8 = alloc(8);
+    let wr = io_write(wfd, "abc");
+    sys_close(wfd);
+    let n1 = io_read(rfd, b8);
+    let n2 = io_read(rfd, b8);
+    sys_close(rfd);
+    io_ok(st, "io_write reports the 3 bytes", wr == 3);
+    io_ok(st, "the pipe yields exactly 3 bytes", n1 == 3 && tst_eq(ptr(b8), n1, "abc", 3) != 0);
+    io_ok(st, "the next read is 0 (EOF), not an error", n2 == 0);
+
+    // --- [3/4] short writes through a 256 KiB pipe ----------------------
+    tst_out("[3/4] io_write_all drains a short write (256 KiB, child reader)\n");
+    let big: []u8 = alloc(CAP);
+    var i = 0;
+    while (i < CAP) {
+        big[i] = (i * 7 + 3) % 251;
+        i = i + 1;
+    }
+    let dfds = alloc(8);
+    let cfds = alloc(8);
+    sys_pipe(dfds);
+    sys_pipe(cfds);
+    let drf = get64(dfds) & 4294967295;
+    let dwf = (get64(dfds) >> 32) & 4294967295;
+    let crf = get64(cfds) & 4294967295;
+    let cwf = (get64(cfds) >> 32) & 4294967295;
+    let cpid = zcr_fork();
+    if (cpid == 0) {
+        sys_close(dwf);
+        sys_close(crf);
+        let rc = io_drain(drf, cwf);
+        sys_close(cwf);
+        sys_close(drf);
+        sys_exit(rc);
+    }
+    sys_close(drf);
+    sys_close(cwf);
+    let total = io_write_all(dwf, big);
+    sys_close(dwf);
+    let cbuf = alloc(CNT);
+    var cn = 0;
+    while (cn < CNT) {
+        let rr = sys_read(crf, cbuf + cn, CNT - cn);
+        if (rr == 0) { break; }
+        if (rr < 0) {
+            if (rr == 0 - 4) { continue; }
+            break;
+        }
+        cn = cn + rr;
+    }
+    sys_close(crf);
+    let ccode = io_wait(cpid);
+    io_ok(st, "io_write_all reports all 262144 bytes", total == CAP);
+    io_ok(st, "the reader received and verified all 262144 bytes",
+          ccode == 0 && cn > 0 && io_dec(cbuf, cn) == CAP);
+    io_ok(st, "a short write did not lose the tail", ccode == 0);
+
+    // --- [4/4] error returns -------------------------------------------
+    tst_out("[4/4] closed descriptors return the negative errno\n");
+    let efds = alloc(8);
+    sys_pipe(efds);
+    let erf = get64(efds) & 4294967295;
+    let ewf = (get64(efds) >> 32) & 4294967295;
+    sys_close(erf);
+    sys_close(ewf);
+    io_ok(st, "io_read on a closed fd is negative", io_read(erf, b8) < 0);
+    io_ok(st, "io_write on a closed fd is negative", io_write(ewf, "x") < 0);
+    let empty: []u8 = b8[0..0];
+    io_ok(st, "an empty slice is 0 bytes, not a syscall", io_read(0, empty) == 0);
+
+    return tst_summary(st, "S5h");
+}

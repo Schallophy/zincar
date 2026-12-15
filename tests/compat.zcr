@@ -1,0 +1,40 @@
+// Compile the maintained examples and benchmark entry points with the current compiler.
+include "lib/suite.zcr";
+
+fn compat_check(st, av, env, src) {
+    put64(av + 40, src);
+    let status = tst_run(av, env);
+    if (status == 0) {
+        tst_ok(st, src);
+    } else {
+        tst_bad(st, src);
+    }
+}
+
+fn main(hp, sp) i64 {
+    if (zcr_argc(sp) < 6) { return 2; }
+    let compiler = alloc(1024);
+    tst_path(compiler, zcr_argv(sp, 1), "zincar1");
+    let target = alloc(64);
+    tst_cat(target, "--target=", zcr_argv(sp, 3));
+
+    let envb = alloc(16384);
+    let env = alloc(16);
+    tst_env(envb, env, zcr_argv(sp, 4));
+    let st = alloc(16);
+    tst_reset(st);
+    let av = alloc(8 * 8);
+    put64(av + 0, "/bin/sh");
+    put64(av + 8, "-c");
+    put64(av + 16, "exec \"$@\" >/dev/null");
+    put64(av + 24, "compat");
+    put64(av + 32, compiler);
+    put64(av + 48, target);
+    put64(av + 56, 0);
+
+    compat_check(st, av, env, "bench/run.zcr");
+    compat_check(st, av, env, "experiments/bench/run.zcr");
+    compat_check(st, av, env, "experiments/real-project/zjq.zcr");
+    compat_check(st, av, env, "experiments/real-project/run_compare.zcr");
+    return tst_summary(st, "COMPAT");
+}

@@ -1,0 +1,125 @@
+// Compile and run pair_cost.zcr, then count the target instruction lines of the four accessors.
+//
+// Run `PY=python3 tools/bootstrap.py` once first (this script does not build the toolchain).
+// Invoke from the repository root:  bin/zincar run experiments/slices_proto/run.zcr
+
+include "../../lib/tool.zcr";
+
+fn instruction_lines(cas, n) i64 {
+    let lines = alloc(4096 * 8);
+    let count = tl_split_lines(cas, n, lines, 4096);
+    let names = alloc(4 * 8);
+    put64(names + 0, "at_ctx");
+    put64(names + 8, "at_pair");
+    put64(names + 16, "at_static");
+    put64(names + 24, "at_checked");
+    var i = 0;
+    while (i < 4) {
+        let fname = get64(names + i * 8);
+        let start = alloc(128);
+        tl_cat(start, "cfn_", fname);
+        let sl = zcr_strlen(start);
+        put8(start + sl, 58);                 // ':'
+        put8(start + sl + 1, 0);
+        var j = 0;
+        var on = 0;
+        var hits = 0;
+        while (j < count) {
+            let line = get64(lines + j * 8);
+            if (on == 0) {
+                if (zcr_strcmp(line, start) == 0) { on = 1; }
+            } else {
+                if (get8(line) == 99 && get8(line + 1) == 102 &&
+                    get8(line + 2) == 110 && get8(line + 3) == 95) {
+                    let ll = zcr_strlen(line);
+                    if (ll > 0 && get8(line + ll - 1) == 58) { break; }
+                }
+                if (get8(line) == 32 && get8(line + 1) == 32 && get8(line + 2) == 32 &&
+                    get8(line + 3) == 32 && get8(line + 4) >= 97 && get8(line + 4) <= 122) {
+                    hits = hits + 1;
+                }
+            }
+            j = j + 1;
+        }
+        tl_out("  ");
+        tl_out(fname);
+        var pad = 13 - zcr_strlen(fname);
+        var q = 0;
+        while (q < pad) { tl_out(" "); q = q + 1; }
+        tl_putn(hits);
+        tl_out("\n");
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let envb = alloc(8192);
+    let env = alloc(16);
+    tl_env(envb, env, "/usr/bin:/bin:/usr/sbin:/sbin");
+    let target = tl_host_target(alloc(256), env);
+    if (target == 0) {
+        tl_err("unsupported host\n");
+        return 2;
+    }
+    let boot = alloc(256);
+    tl_cat(boot, ".build/bootstrap/", target);
+    let z1 = alloc(512);
+    tl_path(z1, boot, "zincar1");
+    let zas = alloc(512);
+    tl_path(zas, boot, "zincar-as");
+    let tflag = alloc(128);
+    tl_cat(tflag, "--target=", target);
+
+    let tmp = alloc(256);
+    var q = tl_append(tmp, 0, "/tmp/zcr-slices-");
+    q = tl_append_dec(tmp, q, sys_getpid());
+    put8(tmp + q, 0);
+    tl_mkdir(tmp);
+    let cas = alloc(512);
+    tl_path(cas, tmp, "p.cas");
+    let bin = alloc(512);
+    tl_path(bin, tmp, "p.bin");
+
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, "experiments/slices_proto/pair_cost.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let buf = alloc(2097152);
+    var r = tl_capture(av, env, buf, 2097151);
+    if (tl_code(r) != 0) { tl_err("compile failed\n"); return 1; }
+    let cn = tl_len(r);
+    if (tl_write_n(cas, buf, cn, env) != 0) { return 1; }
+
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    r = tl_capture(av, env, buf, 2097151);
+    if (tl_code(r) != 0) { tl_err("assemble failed\n"); return 1; }
+    if (tl_write_n(bin, buf, tl_len(r), env) != 0) { return 1; }
+    if (tl_chmod_x(bin) != 0) { return 1; }
+
+    let rav = alloc(2 * 8);
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    tl_run(rav, env);
+
+    let casbuf = alloc(2097152);
+    let n = tl_read(cas, casbuf, 2097151);
+    tl_out("\nInstruction lines per accessor in .cas (excluding labels):\n");
+    instruction_lines(casbuf, n);
+
+    tl_out("  .cas total bytes  ");
+    tl_putn(n);
+    tl_out("\n");
+
+    put64(av + 0, z1);
+    put64(av + 8, "experiments/slices_proto/pair_cost.zcr");
+    put64(av + 16, "--emit=ir");
+    put64(av + 24, 0);
+    r = tl_capture(av, env, buf, 2097151);
+    tl_out("  IR  total bytes  ");
+    tl_putn(tl_len(r));
+    tl_out("\n");
+    return 0;
+}

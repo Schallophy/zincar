@@ -1,0 +1,479 @@
+// lex.zcr — the core of lexing (a library). No main; shared by lexer.zcr and parser.zcr.
+//
+// Byte-for-byte aligned with cc/front/lexer.py: the same source, two programs producing
+// the same token dump (format in tools/dumplex.zcr). The edge cases are not "close enough" —
+// even the error messages and positions match, otherwise the two frontends diverge here.
+//
+// Why it is split out: zincar has no module system, include is a text expansion, and a
+// file can have only one main. Splitting library from shell is the price of "a second
+// consumer reuses it" — affordable, and worth it: the parser need not copy the lexer.
+//
+// ## Position conventions
+//
+// The source is **bytes**. Columns are byte columns; Chinese inside comments counts as
+// bytes. Then neither side needs to agree on UTF-8, and there is no "code point or byte" ambiguity.
+//
+// ---------------------------------------------------------------------------
+// Capacity limits (spec/v0.md §7.4)
+//
+// These two numbers used to be written out in four shells: lexer.zcr / astdump.zcr /
+// codegen.zcr / main.zcr — each with the pair "65536" and "4194304 = 65536 × 64". A mismatched
+// pair is an out-of-bounds write, and an out-of-bounds write shows up as "some random token turns into garbage".
+//
+// Now they live in `limits.zcr`, one copy only. The shells write `alloc(TOK_BYTES)` and
+// `TOK_MAX`, so changing a limit touches one place.
+//
+// Exception: the number in the diagnostic is still a literal ("too many tokens (limit 131072)").
+// Building the string needs int-to-text conversion, and an allocation for one diagnostic is not worth it; sync it by hand.
+// ---------------------------------------------------------------------------
+
+// ## Layout of the state block h
+//
+// zincar has no struct, so all state lives in one alloc'd block of memory, reached by offset.
+// Only the table below knows what the offsets mean — everything else uses the h_* accessors.
+//
+//   +0  line   current line (1-based)
+//   +8  col    current column (byte column, 1-based)
+//   +16 ntok   number of tokens produced so far
+//   +24 file   file name (NUL-terminated, used in diagnostics)
+//   +32 i      current byte index
+//   +40 src    source buffer
+//   +48 n      source byte count
+//   +56 toks   token array
+//   +64 cap    token capacity
+//   +72 blob   bump pointer of the string byte pool
+//
+// ## Layout of a token record (64 bytes)
+//
+//   +0  kind   1 int / 2 str / 3 ident / 4 kw / 5 op / 6 eof
+//   +8  line
+//   +16 col
+//   +24 ptr    start of the original text (int: with the 0x prefix; str: inside the quotes)
+//   +32 len    length of the original text
+//   +40 value  value of an int
+//   +48 blob   unescaped bytes of a str
+//   +56 blen   length of the unescaped bytes of a str
+//
+// Not squeezing value and blob into one slot: the IR lesson (61-bit truncation) shows that
+// packing that "is good enough in most cases" leaves a hidden limit at the waist.
+
+include "$RT";
+include "diag.zcr";
+
+// ---------------------------------------------------------------------------
+// Byte classification. Not "character" classification: zincar only sees bytes, and
+// the Python side must hard-code ASCII too, or str.isdigit() would accept '²'.
+// ---------------------------------------------------------------------------
+
+fn lx_dig(b) {
+    return b >= 48 && b <= 57;
+}
+
+fn lx_alpha(b) {
+    if (b >= 97 && b <= 122) { return 1; }
+    if (b >= 65 && b <= 90) { return 1; }
+    if (b == 95) { return 1; }
+    return 0;
+}
+
+fn lx_alnum(b) {
+    if (lx_alpha(b)) { return 1; }
+    return lx_dig(b);
+}
+
+fn lx_hex(b) {
+    if (lx_dig(b)) { return 1; }
+    if (b >= 97 && b <= 102) { return 1; }
+    if (b >= 65 && b <= 70) { return 1; }
+    return 0;
+}
+
+// Call only when lx_hex(b) is true.
+fn lx_hexval(b) {
+    if (b <= 57) { return b - 48; }
+    if (b >= 97) { return b - 87; }
+    return b - 55;
+}
+
+// ---------------------------------------------------------------------------
+// Position: only these three functions in the whole lexer touch i/line/col.
+// ---------------------------------------------------------------------------
+
+fn h_i(h)     { return get64(h + 32); }
+fn h_n(h)     { return get64(h + 48); }
+fn h_src(h)   { return get64(h + 40); }
+fn h_line(h)  { return get64(h + 0); }
+fn h_col(h)   { return get64(h + 8); }
+
+fn lx_end(h) {
+    return h_i(h) >= h_n(h);
+}
+
+// The current byte; 0 past the end.
+fn lx_cur(h) {
+    if (lx_end(h)) { return 0; }
+    return get8(h_src(h) + h_i(h));
+}
+
+// Look ahead k bytes; 0 past the end.
+fn lx_at(h, k) {
+    if (h_i(h) + k >= h_n(h)) { return 0; }
+    return get8(h_src(h) + h_i(h) + k);
+}
+
+// Are we k bytes past the end? (used to check for overrun before consuming a pair)
+fn lx_beyond(h, k) {
+    return h_i(h) + k >= h_n(h);
+}
+
+// Advance one byte. A newline is only 0x0a — the same definition as the Python side.
+fn lx_bump(h) {
+    if (lx_cur(h) == 10) {
+        put64(h + 0, h_line(h) + 1);
+        put64(h + 8, 1);
+    } else {
+        put64(h + 8, h_col(h) + 1);
+    }
+    put64(h + 32, h_i(h) + 1);
+}
+
+// ---------------------------------------------------------------------------
+// Error: one diagnostic line on stderr, then exit immediately.
+//
+// The message is assembled from "pieces", with no formatting: writing 5 pieces saves
+// 200 lines over a printf, and a piece is a ready-made memory range, so no extra buffer.
+// ---------------------------------------------------------------------------
+
+fn lx_fail(h, line, col, msg, extra_p, extra_n) {
+    // +80 is the line map (0 = nothing was expanded). See diag.zcr.
+    dg_pos(get64(h + 80), get64(h + 24), line);
+    zcr_write_n(2, ":", 1);
+    zcr_eputn(col);
+    // The length comes from zcr_strlen, not from hand-counting: a Chinese character is 3 bytes,
+    // and hand-counting always goes wrong (the first version wrote 12 and truncated the "lexical error: " prefix — the differential test caught it at once).
+    zcr_write_n(2, ": lexical error: ", zcr_strlen(": lexical error: "));
+    zcr_write_n(2, msg, zcr_strlen(msg));
+    if (extra_n > 0) {
+        zcr_write_n(2, extra_p, extra_n);
+    }
+    zcr_write_n(2, "\n", 1);
+    sys_exit(1);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Token production
+// ---------------------------------------------------------------------------
+
+// Start a new token, zeroing all seven fields at once. Returns the record address;
+// the caller then fills in value / blob, the two fields that only matter for some kinds.
+fn lx_new(h, kind, line, col, ptr, len) {
+    let k = get64(h + 16);
+    if (k >= get64(h + 64)) {
+        lx_fail(h, line, col, "too many tokens (limit 131072)", 0, 0);
+    }
+    let t = get64(h + 56) + k * 64;
+    put64(t + 0, kind);
+    put64(t + 8, line);
+    put64(t + 16, col);
+    put64(t + 24, ptr);
+    put64(t + 32, len);
+    put64(t + 40, 0);
+    put64(t + 48, 0);
+    put64(t + 56, 0);
+    put64(h + 16, k + 1);
+    return t;
+}
+
+// Ten keywords. Dispatch on length first; each branch only compares literals of the
+// same length, so zcr_strncmp never reads past the end of a literal.
+fn lx_is_kw(p, n) {
+    if (n == 2) {
+        if (zcr_strncmp(p, "fn", 2) == 0) { return 1; }
+        if (zcr_strncmp(p, "if", 2) == 0) { return 1; }
+        return 0;
+    }
+    if (n == 3) {
+        if (zcr_strncmp(p, "let", 3) == 0) { return 1; }
+        if (zcr_strncmp(p, "var", 3) == 0) { return 1; }
+        if (zcr_strncmp(p, "for", 3) == 0) { return 1; }
+        return 0;
+    }
+    if (n == 4) {
+        if (zcr_strncmp(p, "else", 4) == 0) { return 1; }
+        if (zcr_strncmp(p, "case", 4) == 0) { return 1; }
+        if (zcr_strncmp(p, "true", 4) == 0) { return 1; }
+        return 0;
+    }
+    if (n == 5) {
+        if (zcr_strncmp(p, "while", 5) == 0) { return 1; }
+        if (zcr_strncmp(p, "break", 5) == 0) { return 1; }
+        if (zcr_strncmp(p, "const", 5) == 0) { return 1; }
+        if (zcr_strncmp(p, "false", 5) == 0) { return 1; }
+        return 0;
+    }
+    if (n == 6) {
+        if (zcr_strncmp(p, "return", 6) == 0) { return 1; }
+        if (zcr_strncmp(p, "struct", 6) == 0) { return 1; }
+        if (zcr_strncmp(p, "switch", 6) == 0) { return 1; }
+        if (zcr_strncmp(p, "sizeof", 6) == 0) { return 1; }
+        if (zcr_strncmp(p, "unsafe", 6) == 0) { return 1; }
+        return 0;
+    }
+    if (n == 7) {
+        return zcr_strncmp(p, "default", 7) == 0;
+    }
+    if (n == 8) {
+        return zcr_strncmp(p, "continue", 8) == 0;
+    }
+    return 0;
+}
+
+// The TWO_CHAR table: two-character operators must be tested before single characters, or `<=` splits into `<` and `=`.
+fn lx_two(h) {
+    let a = lx_cur(h);
+    let b = lx_at(h, 1);
+    if (a == 61 && b == 61) { return 1; }   // ==
+    if (a == 33 && b == 61) { return 1; }   // !=
+    if (a == 60 && b == 61) { return 1; }   // <=
+    if (a == 62 && b == 61) { return 1; }   // >=
+    if (a == 60 && b == 60) { return 1; }   // <<
+    if (a == 62 && b == 62) { return 1; }   // >>
+    if (a == 38 && b == 38) { return 1; }   // &&
+    if (a == 124 && b == 124) { return 1; } // ||
+    return 0;
+}
+
+fn lx_one(b) {
+    if (b == 43 || b == 45 || b == 42 || b == 47 || b == 37) { return 1; } // + - * / %
+    if (b == 60 || b == 62 || b == 61 || b == 33) { return 1; }            // < > = !
+    if (b == 38 || b == 124 || b == 94 || b == 126) { return 1; }          // & | ^ ~
+    if (b == 40 || b == 41 || b == 123 || b == 125) { return 1; }          // ( ) { }
+    if (b == 91 || b == 93 || b == 44 || b == 59 || b == 58) { return 1; } // [ ] , ; :
+    if (b == 46) { return 1; }                                            // . (member access S5-c)
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Scanning the three kinds of token
+// ---------------------------------------------------------------------------
+
+// Integers. Overflow is caught at the lexical level: a token's value is i64, and letting
+// "does not fit" silently wrap around is burying a silent bug at the bottom of the language.
+//
+// The upper-bound check uses `v > (MAX - d) / 10` (division truncates toward zero, and
+// Python's // is a floor as well); both sides compute the same i64 operations, so the verdict matches.
+fn lx_num(h) {
+    let l0 = h_line(h);
+    let c0 = h_col(h);
+    let st = h_i(h);
+    var v = 0;
+
+    if (lx_cur(h) == 48 && (lx_at(h, 1) == 120 || lx_at(h, 1) == 88)) {
+        lx_bump(h);
+        lx_bump(h);
+        if (!lx_hex(lx_cur(h))) {
+            lx_fail(h, l0, c0, "Missing hexadecimal digit after 0x", 0, 0);
+        }
+        while (lx_hex(lx_cur(h))) {
+            let d = lx_hexval(lx_cur(h));
+            if (v > (9223372036854775807 - d) / 16) {
+                lx_fail(h, l0, c0, "Integer literal is out of i64 range", 0, 0);
+            }
+            v = v * 16 + d;
+            lx_bump(h);
+        }
+    } else {
+        while (lx_dig(lx_cur(h))) {
+            let d = lx_cur(h) - 48;
+            if (v > (9223372036854775807 - d) / 10) {
+                lx_fail(h, l0, c0, "Integer literal is out of i64 range", 0, 0);
+            }
+            v = v * 10 + d;
+            lx_bump(h);
+        }
+    }
+
+    let x = lx_new(h, 1, l0, c0, h_src(h) + st, h_i(h) - st);
+    put64(x + 40, v);
+    return 0;
+}
+
+// Identifiers and keywords: a keyword is just an identifier that spells exactly a table entry, with no separate scanning path.
+fn lx_ident(h) {
+    let l0 = h_line(h);
+    let c0 = h_col(h);
+    let st = h_i(h);
+    while (lx_alnum(lx_cur(h))) {
+        lx_bump(h);
+    }
+    let p = h_src(h) + st;
+    let n = h_i(h) - st;
+    if (lx_is_kw(p, n)) {
+        lx_new(h, 4, l0, c0, p, n);
+    } else {
+        lx_new(h, 3, l0, c0, p, n);
+    }
+    return 0;
+}
+
+// Escape table: n t r 0 \ ". Unknown escapes return -1 (0 is a legal value, not "none").
+fn lx_esc(b) {
+    if (b == 110) { return 10; }
+    if (b == 116) { return 9; }
+    if (b == 114) { return 13; }
+    if (b == 48) { return 0; }
+    if (b == 92) { return 92; }
+    if (b == 34) { return 34; }
+    return 0 - 1;
+}
+
+// Render a byte as the four characters "\xNN".
+fn lx_esc_repr(dst, b) {
+    put8(dst + 0, 92);
+    put8(dst + 1, 120);
+    lx_hex2(dst + 2, b);
+}
+
+// Strings. A token's ptr/len point at the **original text inside the quotes**, blob holds
+// the unescaped bytes — the original text is kept so errors point back at the source, and the bytes are what codegen wants.
+fn lx_str(h) {
+    let hx = alloc(8);                // the four bytes of a rendered \xNN
+    let l0 = h_line(h);
+    let c0 = h_col(h);
+    lx_bump(h);                       // skip the opening quote
+    let st = h_i(h);
+    let blob = get64(h + 72);
+    var blen = 0;
+
+    while (1) {
+        if (lx_end(h)) {
+            lx_fail(h, l0, c0, "Unterminated string", 0, 0);
+        }
+        let c = lx_cur(h);
+        if (c == 10) {
+            lx_fail(h, l0, c0, "Strings must not contain raw newlines (use \n)", 0, 0);
+        }
+        if (c == 34) {
+            lx_bump(h);
+            break;
+        }
+        if (c != 92) {
+            put8(blob + blen, c);
+            blen = blen + 1;
+            lx_bump(h);
+        } else {
+            if (lx_beyond(h, 1)) {
+                lx_fail(h, l0, c0, "Unterminated string", 0, 0);
+            }
+            let d = lx_at(h, 1);
+            if (d == 10) {
+                lx_fail(h, l0, c0, "Strings must not contain raw newlines (use \n)", 0, 0);
+            }
+            if (d == 120) {
+                // \xHH: validate the two hex digits first. Bad input is not handed to the
+                // unescape function, whose error quotes the offending byte; here one fixed sentence is wanted.
+                if (!lx_hex(lx_at(h, 2)) || !lx_hex(lx_at(h, 3))) {
+                    lx_fail(h, l0, c0, "\\x must be followed by two hexadecimal digits", 0, 0);
+                }
+                put8(blob + blen, lx_hexval(lx_at(h, 2)) * 16 + lx_hexval(lx_at(h, 3)));
+                blen = blen + 1;
+                lx_bump(h);
+                lx_bump(h);
+                lx_bump(h);
+                lx_bump(h);
+            } else {
+                let byte = lx_esc(d);
+                if (byte < 0) {
+                    // Printable bytes are quoted as they are, the rest become \xNN — a diagnostic
+                    // message must be pure ASCII, otherwise the two sides (UTF-8 and raw bytes) diverge here.
+                    if (d >= 32 && d < 127) {
+                        lx_fail(h, l0, c0, "Unknown escape: \\", h_src(h) + h_i(h) + 1, 1);
+                    }
+                    lx_esc_repr(hx, d);
+                    lx_fail(h, l0, c0, "unknown escape: ", hx, 4);
+                }
+                put8(blob + blen, byte);
+                blen = blen + 1;
+                lx_bump(h);
+                lx_bump(h);
+            }
+        }
+    }
+
+    put64(h + 72, blob + blen);
+    let x = lx_new(h, 2, l0, c0, h_src(h) + st, h_i(h) - st - 1);
+    put64(x + 48, blob);
+    put64(x + 56, blen);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Main loop. The branch order matches the Python version strictly — the order is part of
+// the spec, e.g. `/` must test `//` first, then `/*`, and only then be a division.
+// ---------------------------------------------------------------------------
+
+fn lex(h) {
+    let hx = alloc(8);        // where "0xNN"-style hex renderings land
+    while (!lx_end(h)) {
+        let b = lx_cur(h);
+
+        if (b == 10 || b == 32 || b == 9 || b == 13) {
+            lx_bump(h);
+        } else if (b == 47 && lx_at(h, 1) == 47) {
+            while (!lx_end(h) && lx_cur(h) != 10) {
+                lx_bump(h);
+            }
+        } else if (b == 47 && lx_at(h, 1) == 42) {
+            let l0 = h_line(h);
+            let c0 = h_col(h);
+            lx_bump(h);
+            lx_bump(h);
+            while (!lx_end(h) && !(lx_cur(h) == 42 && lx_at(h, 1) == 47)) {
+                lx_bump(h);
+            }
+            if (lx_end(h)) {
+                lx_fail(h, l0, c0, "Unterminated block comment", 0, 0);
+            }
+            lx_bump(h);
+            lx_bump(h);
+        } else if (lx_dig(b)) {
+            lx_num(h);
+        } else if (b == 34) {
+            lx_str(h);
+        } else if (lx_alpha(b)) {
+            lx_ident(h);
+        } else if (lx_two(h)) {
+            let t = lx_new(h, 5, h_line(h), h_col(h), h_src(h) + h_i(h), 2);
+            lx_bump(h);
+            lx_bump(h);
+        } else if (lx_one(b)) {
+            lx_new(h, 5, h_line(h), h_col(h), h_src(h) + h_i(h), 1);
+            lx_bump(h);
+        } else {
+            lx_hex2(hx, b);
+            lx_fail(h, h_line(h), h_col(h), "Unknown character 0x", hx, 2);
+        }
+    }
+    lx_new(h, 6, h_line(h), h_col(h), h_src(h) + h_n(h), 0);
+    return 0;
+}
+
+fn lx_hex2(dst, b) {
+    let hi = b >> 4;
+    let lo = b & 15;
+    if (hi < 10) { put8(dst + 0, 48 + hi); } else { put8(dst + 0, 87 + hi); }
+    if (lo < 10) { put8(dst + 1, 48 + lo); } else { put8(dst + 1, 87 + lo); }
+}
+
+fn lx_hexrun(p, n) {
+    var k = 0;
+    while (k < n) {
+        let b = get8(p + k);
+        let hi = b >> 4;
+        let lo = b & 15;
+        if (hi < 10) { zcr_putc(48 + hi); } else { zcr_putc(87 + hi); }
+        if (lo < 10) { zcr_putc(48 + lo); } else { zcr_putc(87 + lo); }
+        k = k + 1;
+    }
+}

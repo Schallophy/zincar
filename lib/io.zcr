@@ -1,0 +1,29 @@
+// lib — the user standard library.
+//
+// There is exactly one dividing line between rt and lib, and it is mechanically checkable (tests/stdlib.sh, section 2):
+//
+//   every function in rt has a call site in the compiler itself (or is called by another rt function);
+//   not a single function in lib is used by the compiler.
+//
+// The line is not aesthetic. In v0 an include is a **textual expansion** — no dead code
+// elimination, no conditional compilation. Every extra line of rt is paid in full by every
+// program that includes it: measured, 1 line of zincar source is ~2.25 lines of IR, so a
+// 20-line program like `hello.zcr` carries over 90% unused standard library in its output.
+//
+// So functions that are "convenient for users but unused by the compiler" must live here, not
+// in rt. The criterion is who uses them, not how short they are.
+
+include "../rt/zcr.zcr";
+
+// Write one line.
+//
+// The only reason this function earns a place in lib: the compiler itself never prints a
+// "newline-terminated line" to stdout — it prints artifacts (IR / assembly), where the newline
+// is decided by the artifact format, not by the notion of a line. Yet the first output of nearly every user program is one.
+//
+// The println in the name means "write this string + one newline", with no formatting at all.
+// To print a number use zcr_putn; to concatenate, call it several times — there is no format string, and therefore no runtime interpreter.
+fn zcr_println(s) {
+    zcr_write_n(1, s, zcr_strlen(s));
+    zcr_write_n(1, "\n", 1);
+}

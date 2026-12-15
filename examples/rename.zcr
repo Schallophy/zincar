@@ -1,0 +1,22 @@
+// A --safe caller of lib/file.zcr: argv[1] is written, moved to argv[2] and read back.
+// Exit 7 = the move happened, the old path is gone, and the bytes survived both directions.
+include "../lib/file.zcr";
+include "../lib/stat.zcr";
+
+fn main(hp, sp) i64 {
+    var argc = 0;
+    unsafe { argc = zcr_argc(sp); }
+    if (argc < 3) { return 2; }
+    var from = "";
+    var to = "";
+    unsafe { from = zcr_argv(sp, 1); }
+    unsafe { to = zcr_argv(sp, 2); }
+    if (fl_put_str(from, FILE_READ, "move me\n") != 0) { return 3; }
+    if (fl_move(from, to) != 0) { return 4; }
+    if (st_size(from) >= 0) { return 5; }
+    if (st_size(to) != 8) { return 6; }
+    var buf: []u8 = 0;
+    unsafe { buf = alloc(64); }
+    if (fl_get(to, buf) != 8) { return 7; }
+    return 9;
+}

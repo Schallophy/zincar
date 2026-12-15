@@ -1,0 +1,80 @@
+name: Linux x86-64
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    # Python 3.9 remains the supported floor. Keep the full suite here.
+    name: Full suite (3.9)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang file binutils
+
+      - name: Versions
+        run: |
+          python3 --version
+          clang --version | head -1
+
+      - name: Full test suite + trust chain
+        run: ./bin/zincar test -j 4 --trust --strict
+
+      - name: Linux shared ELF assembly
+        run: python3 -I -B tests/elf_asm_compat.py --self-build .build/test/zincar1 .build/test/zincar-as
+
+      - name: Named-module JSON CLI smoke
+        run: python3 tests/zjq_smoke.py
+
+      - name: Native directory search CLI smoke
+        run: python3 -I -B tests/zscan_smoke.py
+
+  linux-x86_64-cold-39:
+    # Independent fresh checkout: this gate never consumes the full suite's tools.
+    name: Source-only cold bootstrap (3.9)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+
+      - name: Rebuild from source only
+        run: python3 tools/bootstrap.py --cold
+
+  linux-x86_64-cold:
+    name: Cold bootstrap + zscan (3.12)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify source-only bootstrap
+        run: python3 -I -B tools/bootstrap.py --cold
+
+      # --cold discards its tools. The public driver must bootstrap its own
+      # checkout-local tools to build and run the native application here.
+      - name: Bootstrap the driver and run native zscan smoke
+        run: |
+          test ! -e .build
+          python3 -I -B tests/zscan_smoke.py

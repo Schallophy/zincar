@@ -1,0 +1,68 @@
+// wc — read a file, count bytes, lines and words.
+//
+// Why this example exists: it exercises nearly every capability a compiler needs —
+// allocate a big buffer, open a file, walk it byte by byte, branch inside a loop, print numbers.
+// If it runs, zincar is entitled to "read source code".
+
+include "../lib/io.zcr";   // lib pulls in rt
+
+fn count_lines(buf, n) {
+    var i = 0;
+    var c = 0;
+    while (i < n) {
+        if (get8(buf + i) == 10) {
+            c = c + 1;
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn is_space(ch) {
+    if (ch == 32) { return 1; }
+    if (ch == 10) { return 1; }
+    if (ch == 9) { return 1; }
+    if (ch == 13) { return 1; }
+    return 0;
+}
+
+fn count_words(buf, n) {
+    var i = 0;
+    var c = 0;
+    var inword = 0;
+    while (i < n) {
+        let sp = is_space(get8(buf + i));
+        if (sp) {
+            inword = 0;
+        } else {
+            if (inword == 0) {
+                c = c + 1;
+                inword = 1;
+            }
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn main() {
+    let buf = alloc(65536);
+    let n = zcr_readfile("README.md", buf, 65536);
+    if (n < 0) {
+        zcr_eprintln("read failed: README.md");
+        return 1;
+    }
+    // When the buffer fills, zcr_readfile returns cap+1 to signal "does not fit". Without this
+    // check, count_lines would read n bytes past the allocation — a silent out-of-bounds read.
+    if (n > 65536) {
+        zcr_eprintln("README.md: file too large (limit 64 KiB)");
+        return 1;
+    }
+    zcr_putn(n);
+    zcr_print(" bytes, ");
+    zcr_putn(count_lines(buf, n));
+    zcr_print(" lines, ");
+    zcr_putn(count_words(buf, n));
+    zcr_println(" words");
+    return 0;
+}

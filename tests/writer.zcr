@@ -1,0 +1,150 @@
+// writer.zcr — S5f: buffered output with a caller-owned buffer.
+//
+// The writer does not allocate. These checks pin down the boundary that matters:
+// the buffer fills, flush happens, and the bytes arrive in order exactly once.
+// Short-write handling belongs to zcr_write_n and is covered by the stdlib suite;
+// here the pipe is read after the write so no concurrent reader is needed.
+
+include "lib/suite.zcr";
+include "../lib/writer.zcr";
+
+const RBUF = 256;
+
+fn wt_read(rfd) i64 {
+    let b = alloc(RBUF);
+    var n = 0;
+    while (n < RBUF) {
+        let r = sys_read(rfd, b + n, RBUF - n);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        n = n + r;
+    }
+    return n;
+}
+
+fn wt_check(st, desc, got, want) i64 {
+    if (got == want) {
+        tst_ok(st, desc);
+    } else {
+        tst_bad(st, desc);
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let st = alloc(16);
+    tst_reset(st);
+
+    // --- [1/3] cross the buffer boundary --------------------------------
+    tst_out("[1/3] flush on a full buffer, preserve order\n");
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) {
+        tst_bad(st, "cannot create the output pipe");
+        return tst_summary(st, "S5F");
+    }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let w: []u8 = alloc(32);          // header 24 + capacity 8
+    wr_init(w, wfd);
+    wr_str(w, "abc");                 // 3
+    wr_str(w, "defgh");               // reaches capacity exactly, no flush yet
+    wr_byte(w, 33);                   // forces the first flush, then writes '!'
+    wr_flush(w);
+    sys_close(wfd);
+    let n = wt_read(rfd);
+    sys_close(rfd);
+    wt_check(st, "pipe received all 9 bytes", n, 9);
+    // wt_read consumed the bytes; a second pipe below checks the exact content.
+
+    // --- [2/3] content, numeric conversion, empty flush -----------------
+    tst_out("[2/3] content / signed decimal / empty flush\n");
+    let fds2 = alloc(8);
+    sys_pipe(fds2);
+    let r2 = get64(fds2) & 4294967295;
+    let w2 = (get64(fds2) >> 32) & 4294967295;
+    let wbuf: []u8 = alloc(64);       // capacity 40
+    wr_init(wbuf, w2);
+    wr_str(wbuf, "");
+    wr_bytes(wbuf, "xy");
+    wr_num(wbuf, 0);
+    wr_byte(wbuf, 32);
+    wr_num(wbuf, 0 - 42);
+    wr_byte(wbuf, 32);
+    wr_num(wbuf, 0 - 9223372036854775807 - 1);
+    wr_flush(wbuf);
+    wr_flush(wbuf);                   // empty flush must not write
+    sys_close(w2);
+    let out2 = alloc(RBUF);
+    var n2 = 0;
+    while (n2 < RBUF) {
+        let rr = sys_read(r2, out2 + n2, RBUF - n2);
+        if (rr == 0) { break; }
+        if (rr < 0) {
+            if (rr == 0 - 4) { continue; }
+            break;
+        }
+        n2 = n2 + rr;
+    }
+    sys_close(r2);
+    let want2 = "xy0 -42 -9223372036854775808";
+    if (tst_eq(out2, n2, want2, zcr_strlen(want2)) != 0) {
+        tst_ok(st, "wr_str / wr_num / wr_bytes exact output");
+    } else {
+        tst_bad(st, "writer output differs");
+    }
+
+    // --- [3/3] accessors and flush reset --------------------------------
+    tst_out("[3/3] length / capacity / fd and flush reset\n");
+    let fds3 = alloc(8);
+    sys_pipe(fds3);
+    let r3 = get64(fds3) & 4294967295;
+    let w3 = (get64(fds3) >> 32) & 4294967295;
+    let b3: []u8 = alloc(32);
+    wr_init(b3, w3);
+    wt_check(st, "initial length 0", wr_len(b3), 0);
+    wt_check(st, "capacity is buffer minus header", wr_capacity(b3), 8);
+    wt_check(st, "fd accessor", wr_fd(b3), w3);
+    wr_str(b3, "abc");
+    wt_check(st, "length after append", wr_len(b3), 3);
+    wr_flush(b3);
+    wt_check(st, "length reset after flush", wr_len(b3), 0);
+    sys_close(w3);
+    let n3 = wt_read(r3);
+    sys_close(r3);
+    wt_check(st, "flushed bytes", n3, 3);
+
+    // Keep the exact content check for the first pipe in a second run of the same shape.
+    let fds4 = alloc(8);
+    sys_pipe(fds4);
+    let r4 = get64(fds4) & 4294967295;
+    let w4 = (get64(fds4) >> 32) & 4294967295;
+    let b4: []u8 = alloc(32);
+    wr_init(b4, w4);
+    wr_str(b4, "abc");
+    wr_str(b4, "defgh");
+    wr_byte(b4, 33);
+    wr_flush(b4);
+    sys_close(w4);
+    let o4 = alloc(RBUF);
+    var n4 = 0;
+    while (n4 < RBUF) {
+        let rr2 = sys_read(r4, o4 + n4, RBUF - n4);
+        if (rr2 == 0) { break; }
+        if (rr2 < 0) {
+            if (rr2 == 0 - 4) { continue; }
+            break;
+        }
+        n4 = n4 + rr2;
+    }
+    sys_close(r4);
+    if (tst_eq(o4, n4, "abcdefgh!", 9) != 0) {
+        tst_ok(st, "cross-boundary flush preserves bytes and order");
+    } else {
+        tst_bad(st, "cross-boundary output differs");
+    }
+
+    return tst_summary(st, "S5F");
+}

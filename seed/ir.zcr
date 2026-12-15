@@ -1,0 +1,1252 @@
+// ir.zcr — the zincar implementation of IR text (the first brick of S3)
+//
+// It does the same job as ir/model.py: read .ir text → build the in-memory structure → reorder it per the spec.
+// The only difference in one sentence: this code is compiled by zincar itself.
+//
+// Why write it first rather than the lexer: during self-hosting, what travels between front and back is not Python objects
+// but **text**. Once this stage stands, lexer / codegen / backend have
+// a shared judge — otherwise you never know whether the divergence is in "who read it wrong".
+//
+// ---------------------------------------------------------------- memory
+//
+// v0 has no struct, no array, no malloc/free. So:
+//   * every structure lives in one arena and moves by offset;
+//   * one arena per compilation, returned when the process exits — this is not a stopgap,
+//     it is the only correct choice for "self-host without a GC";
+//   * the first block of memory main gets (h) is the global area: compiler state at fixed offsets.
+//
+// The slot table of h (offset → meaning):
+//     0   arena top (bump pointer)
+//     8   source text base
+//    16   source text length
+//    24   string pool head      32   string pool tail
+//    40   function table head   48   function table tail
+//    56   data symbol table head 64  data symbol table tail
+//    72   current line number
+//    80   source file path      88   path length
+//    96   token array base
+//   104   unesc output length
+//   256   argument scratch area (IR_ARGS_MAX groups × [tag, num], 8192 bytes)
+//
+// Structures (all 8-byte aligned, every field an i64):
+//
+//   string  [next, len, bytes..., NUL]
+//   func    [next, name, nparams, head, tail, pad]                      48B
+//   inst    [kind, dst, f1, imm, at, an, bt, bn, ct, cn,
+//            argp, nargs, line, next, pad]                             120B
+//   data    [next, name, len, bytes..., NUL]
+//
+// **Why a value takes two words (tag + num) instead of being packed into one i64**:
+// packed in, two bits would have to be reserved for the tag, and constants would be limited to 61 bits. The IR is the waist, and the waist cannot carry
+// an upper bound that is "good enough in most cases" — one day it becomes an error nobody can find.
+// One more i64 in exchange for "an i64 is an i64" is a bargain at any time.
+//
+// Instruction numbers: 1 Const 2 Copy 3 Binop 4 Load 5 Store 6 Label 7 Jump
+//           8 Branch 9 Call 10 Ret 11 Alloca 12 Global 13 Syscall
+//
+// Field usage depends on kind (the table is above p_inst); the 13 instructions share one record —
+// the IR only ever had 13 shapes, so 13 structs are not needed.
+
+include "$RT";
+include "diag.zcr";
+
+// ---------------------------------------------------------------- header
+
+fn hp(h)         { return get64(h); }
+fn set_hp(h, v)  { put64(h, v); }
+fn txtlen(h)     { return get64(h + 16); }
+fn strs(h)       { return get64(h + 24); }
+fn strs_tail(h)  { return get64(h + 32); }
+fn set_strs(h, v)      { put64(h + 24, v); }
+fn set_strs_tail(h, v) { put64(h + 32, v); }
+fn fns(h)        { return get64(h + 40); }
+fn fns_tail(h)   { return get64(h + 48); }
+fn set_fns(h, v)      { put64(h + 40, v); }
+fn set_fns_tail(h, v) { put64(h + 48, v); }
+fn datas(h)      { return get64(h + 56); }
+fn datas_tail(h) { return get64(h + 64); }
+fn set_datas(h, v)      { put64(h + 56, v); }
+fn set_datas_tail(h, v) { put64(h + 64, v); }
+fn curline(h)    { return get64(h + 72); }
+fn set_line(h, v) { put64(h + 72, v); }
+fn path(h)       { return get64(h + 80); }
+fn set_path(h, p) { put64(h + 80, p); }
+fn toks(h)       { return get64(h + 96); }
+fn set_toks(h, v) { put64(h + 96, v); }
+fn urlen(h)      { return get64(h + 104); }
+fn set_urlen(h, v) { put64(h + 104, v); }
+
+// ---------------------------------------------------------------- errors
+
+// An error terminates at once. A compiler does not need "error recovery": after the first error the syntax tree is certainly wrong,
+// and going on only manufactures a second false error and leads people to the wrong place.
+fn fail(h, msg) {
+    // h+120: the expansion map of the IR text (0 = the input is a single file). See diag.zcr.
+    dg_pos(get64(h + 120), path(h), curline(h));
+    zcr_eprint(": error: ");
+    zcr_eprintln(msg);
+    zcr_exit(1);
+    return 0;
+}
+
+// A structural error spanning lines (duplicate label, missing ret) cannot be pinned to a line, so pin it to the function.
+fn fail_fn(h, f, msg) {
+    zcr_eprint(path(h));
+    zcr_eprint(": error: function ");
+    zcr_eprint(sdata(fn_name(f)));
+    zcr_eprint(": ");
+    zcr_eprintln(msg);
+    zcr_exit(1);
+    return 0;
+}
+
+// The number in a "limit" diagnostic must be printed from the constant, never written into the string literal:
+// hardcode it and, once IR_TOKBUF changes, the guardrail moves but the diagnostic still reports the old number — and this kind of
+// inconsistency is only found when a human reads it; tests cannot pin it down.
+fn fail_max(h, head, n, tail) {
+    dg_pos(get64(h + 120), path(h), curline(h));
+    zcr_eprint(": error: ");
+    zcr_eprint(head);
+    zcr_eputn(n);
+    zcr_eprintln(tail);
+    zcr_exit(1);
+    return 0;
+}
+
+// ---------------------------------------------------------------- arena
+
+// +112 is the end of the arena (0 = no check). Without this waterline, an arena overrun
+// does not error, it silently rewrites the neighbouring variable on the stack — that bug takes a whole day to find.
+fn halloc(h, n) {
+    let p = hp(h);
+    let e = p + n;
+    let cap = get64(h + 112);
+    if (cap != 0 && e > cap) {
+        fail(h, "IR memory exhausted (arena limit)");
+    }
+    set_hp(h, (e + 7) / 8 * 8);          // 8-aligned: every field is an i64
+    return p;
+}
+
+// ---------------------------------------------------------------- string pool
+
+fn sdata(r) { return r + 16; }
+fn slen(r)  { return get64(r + 8); }
+
+// Linear dedup. There are only a few dozen to a few hundred names; a hash table at this scale brings only bugs.
+// Dedup is not an optimisation, it is semantics: label identity is judged by "the same string pointer".
+fn str_new(h, s, n) {
+    var p = strs(h);
+    while (p != 0) {
+        if (slen(p) == n) {
+            if (zcr_strncmp(sdata(p), s, n) == 0) {
+                return p;
+            }
+        }
+        p = get64(p);
+    }
+    let r = halloc(h, 16 + n + 8);
+    put64(r, 0);
+    put64(r + 8, n);
+    zcr_memcpy(r + 16, s, n);
+    put8(r + 16 + n, 0);                 // used directly as a C string when printing
+    if (strs(h) == 0) {
+        set_strs(h, r);
+    } else {
+        put64(strs_tail(h), r);
+    }
+    set_strs_tail(h, r);
+    return r;
+}
+
+// ---------------------------------------------------------------- functions
+
+fn fn_name(f) { return get64(f + 8); }
+fn fn_np(f)   { return get64(f + 16); }
+fn fn_head(f) { return get64(f + 24); }
+fn fn_tail(f) { return get64(f + 32); }
+
+fn fn_new(h, name) {
+    let f = halloc(h, 48);
+    put64(f, 0);
+    put64(f + 8, name);
+    put64(f + 16, 0);
+    put64(f + 24, 0);
+    put64(f + 32, 0);
+    put64(f + 40, 0);
+    if (fns(h) == 0) {
+        set_fns(h, f);
+    } else {
+        put64(fns_tail(h), f);
+    }
+    set_fns_tail(h, f);
+    return f;
+}
+
+fn fn_find(h, name) {
+    var f = fns(h);
+    while (f != 0) {
+        if (fn_name(f) == name) {
+            return f;
+        }
+        f = get64(f);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- instructions
+
+fn inst_new(h, f, kind) {
+    let x = halloc(h, 120);
+    put64(x, kind);
+    put64(x + 8, 0 - 1);                 // dst = -1: this instruction has no result
+    put64(x + 16, 0);
+    put64(x + 24, 0);
+    put64(x + 32, 0);
+    put64(x + 40, 0);
+    put64(x + 48, 0);
+    put64(x + 56, 0);
+    put64(x + 64, 0);
+    put64(x + 72, 0);
+    put64(x + 80, 0);
+    put64(x + 88, 0);
+    put64(x + 96, curline(h));
+    put64(x + 104, 0);                   // next
+    put64(x + 112, 0);
+    if (fn_head(f) == 0) {
+        put64(f + 24, x);
+    } else {
+        put64(fn_tail(f) + 104, x);
+    }
+    put64(f + 32, x);
+    return x;
+}
+
+fn ik(x)      { return get64(x); }
+fn i_dst(x)   { return get64(x + 8); }
+fn i_f1(x)    { return get64(x + 16); }
+fn i_imm(x)   { return get64(x + 24); }
+fn i_next(x)  { return get64(x + 104); }
+fn i_argp(x)  { return get64(x + 80); }
+fn i_nargs(x) { return get64(x + 88); }
+
+// Value slots: 0=a 1=b 2=c. tag 0=immediate 1=tN 2=pN.
+// base is the start of the "slot area": x+32 for an instruction, h+256 for the argument scratch area.
+fn vset(base, slot, tag, num) {
+    put64(base + slot * 16, tag);
+    put64(base + slot * 16 + 8, num);
+}
+fn vtag(base, slot) { return get64(base + slot * 16); }
+fn vnum(base, slot) { return get64(base + slot * 16 + 8); }
+
+// ---------------------------------------------------------------- data segment
+
+fn d_name(d) { return get64(d + 8); }
+fn d_len(d)  { return get64(d + 16); }
+fn d_data(d) { return d + 24; }
+
+fn data_new(h, name, src, n) {
+    let d = halloc(h, 24 + n + 8);
+    put64(d, 0);
+    put64(d + 8, name);
+    put64(d + 16, n);
+    zcr_memcpy(d + 24, src, n);
+    put8(d + 24 + n, 0);
+    if (datas(h) == 0) {
+        set_datas(h, d);
+    } else {
+        put64(datas_tail(h), d);
+    }
+    set_datas_tail(h, d);
+    return d;
+}
+
+fn data_find(h, name) {
+    var d = datas(h);
+    while (d != 0) {
+        if (d_name(d) == name) {
+            return d;
+        }
+        d = get64(d);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- lexing
+//
+// It serves only one text, the IR: no keyword table, no string interpolation, no precedence —
+// precedence lives in parse, because every line of the IR has a fixed shape.
+
+fn is_dig(c)  { return c >= 48 && c <= 57; }
+fn is_name(c) {
+    if (c >= 48 && c <= 57) { return 1; }
+    if (c >= 65 && c <= 90) { return 1; }
+    if (c >= 97 && c <= 122) { return 1; }
+    if (c == 95 || c == 46) { return 1; }      // _ and .
+    return 0;
+}
+fn is_sp(c) { return c == 32 || c == 9 || c == 13; }
+
+// Decimal. Out of range is an error, not a wrap: the IR integers are i64, and a literal that does not fit
+// cannot be compiled by the backend either, so better early than late. neg only affects the boundary (-2^63 is legal).
+fn num_parse(h, p, n, neg) {
+    var i = 0;
+    var v = 0;
+    while (i < n) {
+        let d = get8(p + i) - 48;
+        if (v > 922337203685477580) {
+            fail(h, "Integer exceeds i64 range");
+        }
+        if (v == 922337203685477580) {
+            if (neg == 0 && d > 7) { fail(h, "Integer exceeds i64 range"); }
+            if (neg != 0 && d > 8) { fail(h, "Integer exceeds i64 range"); }
+        }
+        v = v * 10 + d;
+        i = i + 1;
+    }
+    return v;
+}
+
+// A token record: 32 bytes [kind, start, end, num]
+fn itk_kind(t, k) { return get64(t + k * 32); }
+fn tk_s(t, k)    { return get64(t + k * 32 + 8); }
+fn tk_e(t, k)    { return get64(t + k * 32 + 16); }
+fn tk_num(t, k)  { return get64(t + k * 32 + 24); }
+
+fn tk_put(t, k, kind, s, e, num) {
+    put64(t + k * 32, kind);
+    put64(t + k * 32 + 8, s);
+    put64(t + k * 32 + 16, e);
+    put64(t + k * 32 + 24, num);
+}
+
+// kind 0 = end 1 = integer 2 = name 3 = symbol 4 = string
+fn ir_lex(h, s, n) {
+    let t = toks(h);
+    var i = 0;
+    var k = 0;
+    while (i < n) {
+        // The capacity guard is checked in **one place only**: the top of each loop iteration. tk_put has nine call sites,
+        // and checking at each of them will certainly miss one — the one missed is an out-of-bounds write.
+        //
+        // This one was measured: when a single line has more than IR_TOK_MAX (1024) tokens,
+        // tk_put writes past the 32 KiB token table, tramples the arena space after halloc,
+        // and the diagnostic turns from "too many arguments" into "unrecognised instruction", **drifting with the arena contents**
+        // — the same malformed input can give a different error. Memory corruption disguised as a syntax error is
+        // the hardest kind to track down.
+        //
+        // The limit is derived from IR_TOKBUF (32768 / 32 = 1024), not guessed.
+        // One is left for the terminating sentinel (kind 0), so the test is k >= IR_TOK_MAX - 1.
+        if (k >= IR_TOK_MAX - 1) {
+            fail(h, "Too many tokens on a single line (upper limit 1024)");
+        }
+        let c = get8(s + i);
+        if (is_sp(c)) {
+            i = i + 1;
+        } else if (is_dig(c)) {
+            let st = i;
+            while (i < n && is_dig(get8(s + i))) {
+                i = i + 1;
+            }
+            tk_put(t, k, 1, s + st, s + i, num_parse(h, s + st, i - st, 0));
+            k = k + 1;
+        } else if (c == 45 && i + 1 < n && is_dig(get8(s + i + 1))) {
+            let st = i;
+            i = i + 1;
+            while (i < n && is_dig(get8(s + i))) {
+                i = i + 1;
+            }
+            tk_put(t, k, 1, s + st, s + i, 0 - num_parse(h, s + st + 1, i - st - 1, 1));
+            k = k + 1;
+        } else if (is_name(c)) {
+            let st = i;
+            while (i < n && is_name(get8(s + i))) {
+                i = i + 1;
+            }
+            tk_put(t, k, 2, s + st, s + i, 0);
+            k = k + 1;
+        } else if (c == 34) {
+            let st = i;
+            i = i + 1;
+            while (i < n && get8(s + i) != 34) {
+                if (get8(s + i) == 92 && i + 1 < n) {
+                    i = i + 1;
+                }
+                i = i + 1;
+            }
+            if (i >= n) {
+                fail(h, "Unterminated string");
+            }
+            i = i + 1;
+            tk_put(t, k, 4, s + st, s + i, 0);
+            k = k + 1;
+        } else if (c == 60 || c == 62) {
+            // < > may be << >> <= >=
+            let st = i;
+            i = i + 1;
+            if (i < n) {
+                let d = get8(s + i);
+                if (d == 61 || d == c) {
+                    i = i + 1;
+                }
+            }
+            tk_put(t, k, 3, s + st, s + i, 0);
+            k = k + 1;
+        } else if (c == 61 || c == 33) {
+            // = ! may be == !=
+            let st = i;
+            i = i + 1;
+            if (i < n && get8(s + i) == 61) {
+                i = i + 1;
+            }
+            tk_put(t, k, 3, s + st, s + i, 0);
+            k = k + 1;
+        } else {
+            tk_put(t, k, 3, s + i, s + i + 1, 0);
+            i = i + 1;
+            k = k + 1;
+        }
+    }
+    tk_put(t, k, 0, s + n, s + n, 0);
+    return k;
+}
+
+// ---------------------------------------------------------------- lexing tools
+
+fn tk_is(t, k, c) {
+    if (itk_kind(t, k) != 3) { return 0; }
+    if (tk_e(t, k) - tk_s(t, k) != 1) { return 0; }
+    if (get8(tk_s(t, k)) != c) { return 0; }
+    return 1;
+}
+
+fn tk_eq(t, k, lit, ln) {
+    let kind = itk_kind(t, k);
+    if (kind != 2 && kind != 3) { return 0; }
+    if (tk_e(t, k) - tk_s(t, k) != ln) { return 0; }
+    if (zcr_strncmp(tk_s(t, k), lit, ln) != 0) { return 0; }
+    return 1;
+}
+
+fn need_end(t, k) { return itk_kind(t, k); }
+
+// A name token → the record in the string pool (identity)
+fn str_tok(h, t, k) {
+    if (itk_kind(t, k) != 2) {
+        return 0;
+    }
+    return str_new(h, tk_s(t, k), tk_e(t, k) - tk_s(t, k));
+}
+
+// tN / pN test: 0 = neither, 1 = tN, 2 = pN; the matching tk_num gives the number
+fn tp_kind(t, k) {
+    if (itk_kind(t, k) != 2) {
+        return 0;
+    }
+    let s = tk_s(t, k);
+    let n = tk_e(t, k) - s;
+    if (n < 2) {
+        return 0;
+    }
+    let c = get8(s);
+    if (c != 116 && c != 112) {
+        return 0;
+    }
+    var i = 1;
+    while (i < n) {
+        if (!is_dig(get8(s + i))) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    if (c == 116) {
+        return 1;
+    }
+    return 2;
+}
+
+fn tp_num(h, t, k) {
+    let s = tk_s(t, k);
+    let n = tk_e(t, k) - s;
+    return num_parse(h, s + 1, n - 1, 0);
+}
+
+// Write one operand token into the slot area. Returns 1 on success, 0 on failure (the caller supplies the context).
+fn val_into(h, t, k, base, slot) {
+    if (itk_kind(t, k) == 1) {
+        vset(base, slot, 0, tk_num(t, k));
+        return 1;
+    }
+    let tp = tp_kind(t, k);
+    if (tp != 0) {
+        vset(base, slot, tp, tp_num(h, t, k));
+        return 1;
+    }
+    return 0;
+}
+
+fn need_val(h, t, k, base, slot, msg) {
+    if (!val_into(h, t, k, base, slot)) {
+        fail(h, msg);
+    }
+    return 0;
+}
+
+fn need_dst(h, t, k) {
+    if (tp_kind(t, k) != 1) {
+        fail(h, "The lvalue must be tN");
+    }
+    return tp_num(h, t, k);
+}
+
+fn need_int(h, t, k, msg) {
+    if (itk_kind(t, k) != 1) {
+        fail(h, msg);
+    }
+    return tk_num(t, k);
+}
+
+fn need_name(h, t, k, msg) {
+    let r = str_tok(h, t, k);
+    if (r == 0) {
+        fail(h, msg);
+    }
+    return r;
+}
+
+// ---------------------------------------------------------------- string escapes
+//
+// Printing goes one way only (verbatim when possible, \xNN otherwise), so the round trip is always stable;
+// parsing is relaxed to the common escapes because people write IR by hand.
+
+fn hexv(c) {
+    if (c >= 48 && c <= 57)  { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70)  { return c - 55; }
+    return 0 - 1;
+}
+
+fn unesc(h, s, n) {
+    let out = halloc(h, n + 8);
+    var i = 0;
+    var o = 0;
+    while (i < n) {
+        let c = get8(s + i);
+        if (c != 92) {
+            put8(out + o, c);
+            o = o + 1;
+            i = i + 1;
+        } else {
+            i = i + 1;
+            if (i >= n) {
+                fail(h, "The string ends with a single backslash");
+            }
+            let d = get8(s + i);
+            if (d == 120) {
+                if (i + 2 >= n) {
+                    fail(h, "\\x must be followed by two hexadecimal digits");
+                }
+                let hi = hexv(get8(s + i + 1));
+                let lo = hexv(get8(s + i + 2));
+                if (hi < 0 || lo < 0) {
+                    fail(h, "\\x must be followed by two hexadecimal digits");
+                }
+                put8(out + o, hi * 16 + lo);
+                o = o + 1;
+                i = i + 3;
+            } else if (d == 110) {
+                put8(out + o, 10); o = o + 1; i = i + 1;
+            } else if (d == 116) {
+                put8(out + o, 9); o = o + 1; i = i + 1;
+            } else if (d == 114) {
+                put8(out + o, 13); o = o + 1; i = i + 1;
+            } else if (d == 48) {
+                put8(out + o, 0); o = o + 1; i = i + 1;
+            } else if (d == 92) {
+                put8(out + o, 92); o = o + 1; i = i + 1;
+            } else if (d == 34) {
+                put8(out + o, 34); o = o + 1; i = i + 1;
+            } else {
+                fail(h, "Unknown escape");
+            }
+        }
+    }
+    set_urlen(h, o);
+    return out;
+}
+
+// ---------------------------------------------------------------- syntax
+
+fn op_code(t, k) {
+    if (tk_eq(t, k, "+", 1))  { return 1; }
+    if (tk_eq(t, k, "-", 1))  { return 2; }
+    if (tk_eq(t, k, "*", 1))  { return 3; }
+    if (tk_eq(t, k, "/", 1))  { return 4; }
+    if (tk_eq(t, k, "%", 1))  { return 5; }
+    if (tk_eq(t, k, "&", 1))  { return 6; }
+    if (tk_eq(t, k, "|", 1))  { return 7; }
+    if (tk_eq(t, k, "^", 1))  { return 8; }
+    if (tk_eq(t, k, "<<", 2)) { return 9; }
+    if (tk_eq(t, k, ">>", 2)) { return 10; }
+    if (tk_eq(t, k, "<", 1))  { return 11; }
+    if (tk_eq(t, k, "<=", 2)) { return 12; }
+    if (tk_eq(t, k, ">", 1))  { return 13; }
+    if (tk_eq(t, k, ">=", 2)) { return 14; }
+    if (tk_eq(t, k, "==", 2)) { return 15; }
+    if (tk_eq(t, k, "!=", 2)) { return 16; }
+    return 0;
+}
+
+fn op_text(c) {
+    if (c == 1)  { return "+"; }
+    if (c == 2)  { return "-"; }
+    if (c == 3)  { return "*"; }
+    if (c == 4)  { return "/"; }
+    if (c == 5)  { return "%"; }
+    if (c == 6)  { return "&"; }
+    if (c == 7)  { return "|"; }
+    if (c == 8)  { return "^"; }
+    if (c == 9)  { return "<<"; }
+    if (c == 10) { return ">>"; }
+    if (c == 11) { return "<"; }
+    if (c == 12) { return "<="; }
+    if (c == 13) { return ">"; }
+    if (c == 14) { return ">="; }
+    if (c == 15) { return "=="; }
+    return "!=";
+}
+
+// Argument list: ( [val (, val)*]? )  — written into the scratch area, returns (nargs << 32) | new index
+fn parse_args(h, t, k) {
+    let base = h + 256;
+    var kk = k;
+    var n = 0;
+    if (tk_is(t, kk, 41)) {              // empty argument list
+        return kk + 1;
+    }
+    while (1) {
+        if (n >= IR_ARGS_MAX) {
+            fail_max(h, "too many arguments (limit ", IR_ARGS_MAX, ")");
+        }
+        if (!val_into(h, t, kk, base, n)) {
+            fail(h, "The argument must be tN / pN / an immediate");
+        }
+        n = n + 1;
+        kk = kk + 1;
+        if (tk_is(t, kk, 44)) {
+            kk = kk + 1;
+        } else {
+            break;
+        }
+    }
+    if (!tk_is(t, kk, 41)) {
+        fail(h, "The parameter list is missing )");
+    }
+    return (n << 32) + kk + 1;
+}
+
+// Scratch area → an exactly sized argument array in the arena (one per instruction)
+fn args_store(h, x) {
+    let n = i_nargs(x);
+    if (n == 0) {
+        return 0;
+    }
+    let ap = halloc(h, n * 16);
+    var i = 0;
+    while (i < n) {
+        put64(ap + i * 16, vtag(h + 256, i));
+        put64(ap + i * 16 + 8, vnum(h + 256, i));
+        i = i + 1;
+    }
+    return ap;
+}
+
+fn ir_parse_fn(h, t, ntok) {
+    if (ntok < 4) {
+        fail(h, "Malformed function header");
+    }
+    if (itk_kind(t, 1) != 2) {
+        fail(h, "Function name must be an identifier");
+    }
+    let name = str_new(h, tk_s(t, 1), tk_e(t, 1) - tk_s(t, 1));
+    if (fn_find(h, name) != 0) {
+        fail(h, "Duplicate function definition");
+    }
+    if (!tk_is(t, 2, 40)) {
+        fail(h, "function header missing (");
+    }
+    var k = 3;
+    var np = 0;
+    if (tk_is(t, k, 41)) {
+        k = k + 1;
+    } else {
+        while (1) {
+            if (tp_kind(t, k) != 2) {
+                fail(h, "Arguments must be written as p0, p1, ...");
+            }
+            if (tp_num(h, t, k) != np) {
+                fail(h, "Arguments must be numbered consecutively from p0");
+            }
+            np = np + 1;
+            k = k + 1;
+            if (tk_is(t, k, 44)) {
+                k = k + 1;
+            } else {
+                break;
+            }
+        }
+        if (!tk_is(t, k, 41)) {
+            fail(h, "Function header missing )");
+        }
+        k = k + 1;
+    }
+    if (!tk_is(t, k, 58)) {
+        fail(h, "The function header must end with :");
+    }
+    if (need_end(t, k + 1) != 0) {
+        fail(h, "Extra content after function header");
+    }
+    let f = fn_new(h, name);
+    put64(f + 16, np);
+    return f;
+}
+
+fn parse_data(h, s, n) {
+    let t = toks(h);
+    let ntok = ir_lex(h, s, n);
+    if (ntok != 3) {
+        fail(h, "The data line format must be data .name \"content\"");
+    }
+    if (itk_kind(t, 0) != 2 || itk_kind(t, 1) != 2 || itk_kind(t, 2) != 4) {
+        fail(h, "The data line format must be data .name \"content\"");
+    }
+    if (get8(tk_s(t, 1)) != 46) {
+        fail(h, "Data symbols must start with .");
+    }
+    let name = str_new(h, tk_s(t, 1), tk_e(t, 1) - tk_s(t, 1));
+    if (data_find(h, name) != 0) {
+        fail(h, "Data symbol redefinition");
+    }
+    let blob = unesc(h, tk_s(t, 2) + 1, tk_e(t, 2) - tk_s(t, 2) - 2);
+    data_new(h, name, blob, urlen(h));
+    return 0;
+}
+
+// One instruction. Classified by the first token, not by the order of Python's chain of regexes —
+// the first token of each IR line already determines the shape uniquely, so classifying has less ambiguity than probing one by one.
+//
+// Build the record first, then fill the fields: an error exits, a half-built record is never printed, so no cleanup is needed.
+fn parse_inst(h, f, t, ntok) {
+    let base = 0;                        // points at the slot area once the record is built
+
+    if (tk_eq(t, 0, "br", 2)) {
+        let x = inst_new(h, f, 8);
+        need_val(h, t, 1, x + 32, 0, "The condition of br must be an operand");
+        if (!tk_is(t, 2, 44)) { fail(h, "br format: br cond, label, label"); }
+        put64(x + 16, need_name(h, t, 3, "br missing label"));
+        if (!tk_is(t, 4, 44)) { fail(h, "br format: br cond, label, label"); }
+        put64(x + 24, need_name(h, t, 5, "br missing label"));
+        if (need_end(t, 6) != 0) { fail(h, "Extra content after br"); }
+        return 0;
+    }
+    if (tk_eq(t, 0, "jmp", 3)) {
+        let x = inst_new(h, f, 7);
+        put64(x + 16, need_name(h, t, 1, "jmp missing label"));
+        if (need_end(t, 2) != 0) { fail(h, "Extra content follows jmp"); }
+        return 0;
+    }
+    if (tk_eq(t, 0, "ret", 3)) {
+        let x = inst_new(h, f, 10);
+        if (ntok == 1) {
+            return 0;
+        }
+        put64(x + 8, 0);                 // dst=0: has a return value
+        need_val(h, t, 1, x + 32, 0, "ret must be followed by an operand");
+        if (need_end(t, 2) != 0) { fail(h, "extra content after ret"); }
+        return 0;
+    }
+    if (tk_eq(t, 0, "store", 5) || tk_eq(t, 0, "store1", 6)) {
+        let x = inst_new(h, f, 5);
+        if (tk_eq(t, 0, "store1", 6)) {
+            put64(x + 16, 1);
+        } else {
+            put64(x + 16, 8);
+        }
+        if (!tk_is(t, 1, 91)) { fail(h, "store format: store[base + offset] = value"); }
+        need_val(h, t, 2, x + 32, 0, "The base address of store must be an operand");
+        if (!tk_is(t, 3, 43)) { fail(h, "store missing +"); }
+        put64(x + 24, need_int(h, t, 4, "The store offset must be an integer"));
+        if (!tk_is(t, 5, 93)) { fail(h, "store missing ]"); }
+        if (!tk_is(t, 6, 61)) { fail(h, "store missing ="); }
+        need_val(h, t, 7, x + 32, 1, "store value must be an operand");
+        if (need_end(t, 8) != 0) { fail(h, "extra content after store"); }
+        return 0;
+    }
+    if (tk_eq(t, 0, "call", 4) || tk_eq(t, 0, "syscall", 7)) {
+        var kind = 9;
+        if (tk_eq(t, 0, "syscall", 7)) { kind = 13; }
+        let x = inst_new(h, f, kind);
+        put64(x + 16, need_name(h, t, 1, "call is missing a function name"));
+        if (!tk_is(t, 2, 40)) { fail(h, "call missing ("); }
+        let r = parse_args(h, t, 3);
+        if (need_end(t, r & 4294967295) != 0) { fail(h, "extra content after call"); }
+        put64(x + 88, r >> 32);
+        put64(x + 80, args_store(h, x));
+        return 0;
+    }
+    if (itk_kind(t, 0) == 2 && tk_is(t, 1, 61)) {
+        let dst = need_dst(h, t, 0);
+        if (tk_eq(t, 2, "call", 4) || tk_eq(t, 2, "syscall", 7)) {
+            var kind = 9;
+            if (tk_eq(t, 2, "syscall", 7)) { kind = 13; }
+            let x = inst_new(h, f, kind);
+            put64(x + 8, dst);
+            put64(x + 16, need_name(h, t, 3, "call is missing a function name"));
+            if (!tk_is(t, 4, 40)) { fail(h, "call missing ("); }
+            let r = parse_args(h, t, 5);
+            if (need_end(t, r & 4294967295) != 0) { fail(h, "extra content after call"); }
+            put64(x + 88, r >> 32);
+            put64(x + 80, args_store(h, x));
+            return 0;
+        }
+        if (tk_eq(t, 2, "alloca", 6)) {
+            let x = inst_new(h, f, 11);
+            put64(x + 8, dst);
+            put64(x + 24, need_int(h, t, 3, "alloca size must be an integer"));
+            if (need_end(t, 4) != 0) { fail(h, "extra content after alloca"); }
+            return 0;
+        }
+        if (tk_eq(t, 2, "global", 6)) {
+            let x = inst_new(h, f, 12);
+            put64(x + 8, dst);
+            put64(x + 16, need_name(h, t, 3, "global missing data symbol"));
+            if (need_end(t, 4) != 0) { fail(h, "extra content after global"); }
+            return 0;
+        }
+        if (tk_eq(t, 2, "load", 4) || tk_eq(t, 2, "load1", 5)) {
+            let x = inst_new(h, f, 4);
+            put64(x + 8, dst);
+            if (tk_eq(t, 2, "load1", 5)) {
+                put64(x + 16, 1);
+            } else {
+                put64(x + 16, 8);
+            }
+            if (!tk_is(t, 3, 91)) { fail(h, "load format: load[base + offset]"); }
+            need_val(h, t, 4, x + 32, 0, "load base address must be an operand");
+            if (!tk_is(t, 5, 43)) { fail(h, "load missing +"); }
+            put64(x + 24, need_int(h, t, 6, "load offset must be an integer"));
+            if (!tk_is(t, 7, 93)) { fail(h, "missing ] after load"); }
+            if (need_end(t, 8) != 0) { fail(h, "extra content after load"); }
+            return 0;
+        }
+        // tN = value | tN = value op value
+        // Look first at whether the 4th token is an operator: token 3 of `t1 = 0 - 1`
+        // is an immediate, but this is a Binop, not a Const.
+        let op = op_code(t, 3);
+        if (op != 0) {
+            let x = inst_new(h, f, 3);
+            put64(x + 8, dst);
+            put64(x + 16, op);
+            need_val(h, t, 2, x + 32, 0, "cannot parse rvalue");
+            need_val(h, t, 4, x + 32, 1, "Right side of operator must be an operand");
+            if (need_end(t, 5) != 0) { fail(h, "extra content after binary operation"); }
+            return 0;
+        }
+        if (itk_kind(t, 2) == 1) {
+            let x = inst_new(h, f, 1);   // Const
+            put64(x + 8, dst);
+            put64(x + 24, tk_num(t, 2));
+            if (need_end(t, 3) != 0) { fail(h, "extra content after assignment"); }
+            return 0;
+        }
+        let x = inst_new(h, f, 2);       // Copy
+        put64(x + 8, dst);
+        need_val(h, t, 2, x + 32, 0, "cannot parse rvalue");
+        if (need_end(t, 3) != 0) { fail(h, "extra content after assignment"); }
+        return 0;
+    }
+    fail(h, "unknown instruction");
+    return 0;
+}
+
+// One line. Returns the current function (an fn line creates a new one, other lines carry it on).
+fn parse_line(h, s, n, cur) {
+    if (n <= 0) {
+        return cur;
+    }
+    var q = 0;
+    while (q < n && is_sp(get8(s + q))) {
+        q = q + 1;
+    }
+    // A data line must be recognised before comment stripping: a string may contain '#',
+    // and the text the compiler has to handle is exactly things like "#include".
+    if (n - q >= 5) {
+        if (zcr_strncmp(s + q, "data ", 5) == 0) {
+            parse_data(h, s + q, n - q);
+            return cur;
+        }
+    }
+    // strip the comment
+    var e = n;
+    var i = 0;
+    while (i < n) {
+        if (get8(s + i) == 35) {
+            e = i;
+            i = n;
+        } else {
+            i = i + 1;
+        }
+    }
+    while (e > 0 && is_sp(get8(s + e - 1))) {
+        e = e - 1;
+    }
+    if (e == 0) {
+        return cur;
+    }
+    let t = toks(h);
+    let ntok = ir_lex(h, s, e);
+    if (tk_eq(t, 0, "fn", 2)) {
+        return ir_parse_fn(h, t, ntok);
+    }
+    if (cur == 0) {
+        fail(h, "instruction appears outside of any function");
+    }
+    if (ntok == 2 && itk_kind(t, 0) == 2 && tk_is(t, 1, 58)) {
+        let x = inst_new(h, cur, 6);
+        put64(x + 16, str_tok(h, t, 0));
+        return cur;
+    }
+    parse_inst(h, cur, t, ntok);
+    return cur;
+}
+
+fn find_nl(s, i, n) {
+    var j = i;
+    while (j < n) {
+        if (get8(s + j) == 10) {
+            return j;
+        }
+        j = j + 1;
+    }
+    return n;
+}
+
+fn ir_parse(h, s, n) {
+    var i = 0;
+    var ln = 1;
+    var cur = 0;
+    while (i <= n) {
+        let e = find_nl(s, i, n);
+        set_line(h, ln);
+        cur = parse_line(h, s + i, e - i, cur);
+        i = e + 1;
+        ln = ln + 1;
+    }
+    if (fns(h) == 0) {
+        fail(h, "The file contains no functions");
+    }
+}
+
+// ---------------------------------------------------------------- validation
+//
+// The Python version has these checks too, and each one corresponds to a real divergence (see the
+// two-implementation table in ARCHITECTURE.md). They run after the whole file is read so forward references are not misjudged.
+
+fn fn_has_label(f, name) {
+    var x = fn_head(f);
+    while (x != 0) {
+        if (ik(x) == 6 && i_f1(x) == name) {
+            return 1;
+        }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+fn sys_ok(name) {
+    if (zcr_strcmp(sdata(name), "read") == 0)  { return 1; }
+    if (zcr_strcmp(sdata(name), "write") == 0) { return 1; }
+    if (zcr_strcmp(sdata(name), "open") == 0)  { return 1; }
+    if (zcr_strcmp(sdata(name), "close") == 0) { return 1; }
+    if (zcr_strcmp(sdata(name), "exit") == 0)  { return 1; }
+    return 0;
+}
+
+// The diagnostic carries the offending name: saying only "unknown syscall" makes the reader go back and find the line.
+// The text must be byte-for-byte identical to ir/model.py (tests/syscalls.sh compares them),
+// including the single quotes and the comma — the whitelist is a closed set, and the wording of a rejection is part of the contract.
+fn fail_sys(h, f, name) {
+    zcr_eprint(path(h));
+    zcr_eprint(": error: function ");
+    zcr_eprint(sdata(fn_name(f)));
+    zcr_eprint(": unknown syscall '");
+    zcr_eprint(sdata(name));
+    zcr_eprintln("' (only read, write, open, close, exit are allowed)");
+    zcr_exit(1);
+    return 0;
+}
+
+fn validate(h) {
+    var f = fns(h);
+    while (f != 0) {
+        if (fn_head(f) == 0) {
+            fail_fn(h, f, "function is empty");
+        }
+        let last = fn_tail(f);
+        if (ik(last) != 10 && ik(last) != 7) {
+            fail_fn(h, f, "The last instruction must be ret or jmp (must not fall off the end of the function)");
+        }
+        var x = fn_head(f);
+        while (x != 0) {
+            let k = ik(x);
+            if (k == 6) {
+                // duplicate label: the same string pointer appears twice
+                var y = i_next(x);
+                while (y != 0) {
+                    if (ik(y) == 6 && i_f1(y) == i_f1(x)) {
+                        fail_fn(h, f, "duplicate label");
+                    }
+                    y = i_next(y);
+                }
+            } else if (k == 7) {
+                if (!fn_has_label(f, i_f1(x))) {
+                    fail_fn(h, f, "jump to undefined label");
+                }
+            } else if (k == 8) {
+                if (!fn_has_label(f, i_f1(x)) || !fn_has_label(f, i_imm(x))) {
+                    fail_fn(h, f, "jump to undefined label");
+                }
+            } else if (k == 13) {
+                if (!sys_ok(i_f1(x))) {
+                    fail_sys(h, f, i_f1(x));
+                }
+            } else if (k == 12) {
+                if (data_find(h, i_f1(x)) == 0) {
+                    fail_fn(h, f, "reference to undefined data symbol");
+                }
+            }
+            x = i_next(x);
+        }
+        f = get64(f);
+    }
+}
+
+// ---------------------------------------------------------------- printing
+//
+// Field usage (kind → fields):
+//   1 Const   dst, imm=value
+//   2 Copy    dst, a=source
+//   3 Binop   dst, f1=operator, a, b
+//   4 Load    dst, f1=width, a=base, imm=offset
+//   5 Store   f1=width, a=base, imm=offset, b=value
+//   6 Label   f1=name
+//   7 Jump    f1=target
+//   8 Branch  a=condition, f1=true label, imm=false label
+//   9 Call    dst=-1 means no return value, f1=function name, argp/nargs
+//  10 Ret     dst=0 means it has a return value, a=value
+//  11 Alloca  dst, imm=byte count
+//  12 Global  dst, f1=symbol name
+//  13 Syscall same as Call
+
+fn p_slot(x, slot) {
+    let tag = vtag(x + 32, slot);
+    if (tag == 1) {
+        zcr_putc(116);                    // 't'
+    } else if (tag == 2) {
+        zcr_putc(112);                    // 'p'
+    }
+    zcr_putn(vnum(x + 32, slot));
+}
+
+fn p_args(x) {
+    let n = i_nargs(x);
+    let ap = i_argp(x);
+    var i = 0;
+    while (i < n) {
+        if (i != 0) {
+            zcr_print(", ");
+        }
+        let tag = get64(ap + i * 16);
+        if (tag == 1) {
+            zcr_putc(116);
+        } else if (tag == 2) {
+            zcr_putc(112);
+        }
+        zcr_putn(get64(ap + i * 16 + 8));
+        i = i + 1;
+    }
+}
+
+fn p_dst(x) {
+    zcr_putc(116);
+    zcr_putn(i_dst(x));
+    zcr_print(" = ");
+}
+
+fn p_inst(h, x) {
+    let k = ik(x);
+    if (k == 6) {
+        zcr_print(sdata(i_f1(x)));
+        zcr_print(":\n");
+        return 0;
+    }
+    zcr_print("  ");
+    if (k == 7) {
+        zcr_print("jmp ");
+        zcr_print(sdata(i_f1(x)));
+    } else if (k == 8) {
+        zcr_print("br ");
+        p_slot(x, 0);
+        zcr_print(", ");
+        zcr_print(sdata(i_f1(x)));
+        zcr_print(", ");
+        zcr_print(sdata(i_imm(x)));
+    } else if (k == 10) {
+        zcr_print("ret");
+        if (i_dst(x) == 0) {
+            zcr_print(" ");
+            p_slot(x, 0);
+        }
+    } else if (k == 5) {
+        if (i_f1(x) == 1) {
+            zcr_print("store1[");
+        } else {
+            zcr_print("store[");
+        }
+        p_slot(x, 0);
+        zcr_print(" + ");
+        zcr_putn(i_imm(x));
+        zcr_print("] = ");
+        p_slot(x, 1);
+    } else if (k == 1) {
+        p_dst(x);
+        zcr_putn(i_imm(x));
+    } else if (k == 2) {
+        p_dst(x);
+        p_slot(x, 0);
+    } else if (k == 3) {
+        p_dst(x);
+        p_slot(x, 0);
+        zcr_print(" ");
+        zcr_print(op_text(i_f1(x)));
+        zcr_print(" ");
+        p_slot(x, 1);
+    } else if (k == 4) {
+        p_dst(x);
+        if (i_f1(x) == 1) {
+            zcr_print("load1[");
+        } else {
+            zcr_print("load[");
+        }
+        p_slot(x, 0);
+        zcr_print(" + ");
+        zcr_putn(i_imm(x));
+        zcr_print("]");
+    } else if (k == 11) {
+        p_dst(x);
+        zcr_print("alloca ");
+        zcr_putn(i_imm(x));
+    } else if (k == 12) {
+        p_dst(x);
+        zcr_print("global ");
+        zcr_print(sdata(i_f1(x)));
+    } else if (k == 9) {
+        if (i_dst(x) >= 0) {
+            p_dst(x);
+        }
+        zcr_print("call ");
+        zcr_print(sdata(i_f1(x)));
+        zcr_print("(");
+        p_args(x);
+        zcr_print(")");
+    } else if (k == 13) {
+        if (i_dst(x) >= 0) {
+            p_dst(x);
+        }
+        zcr_print("syscall ");
+        zcr_print(sdata(i_f1(x)));
+        zcr_print("(");
+        p_args(x);
+        zcr_print(")");
+    }
+    zcr_print("\n");
+    return 0;
+}
+
+fn hd(v) {
+    if (v < 10) {
+        return 48 + v;                   // '0'
+    }
+    return 87 + v;                       // 'a' = 97
+}
+
+fn p_esc(b) {
+    if (b == 92) {
+        zcr_print("\\\\");
+    } else if (b == 34) {
+        zcr_print("\\\"");
+    } else if (b == 10) {
+        zcr_print("\\n");
+    } else if (b == 9) {
+        zcr_print("\\t");
+    } else if (b == 13) {
+        zcr_print("\\r");
+    } else if (b >= 32 && b < 127) {
+        zcr_putc(b);
+    } else {
+        zcr_print("\\x");
+        zcr_putc(hd(b / 16));
+        zcr_putc(hd(b % 16));
+    }
+}
+
+fn p_data(d) {
+    zcr_print("data ");
+    zcr_print(sdata(d_name(d)));
+    zcr_print(" \"");
+    var i = 0;
+    while (i < d_len(d)) {
+        p_esc(get8(d_data(d) + i));
+        i = i + 1;
+    }
+    zcr_print("\"\n");
+}
+
+fn print_module(h) {
+    var d = datas(h);
+    if (d != 0) {
+        while (d != 0) {
+            p_data(d);
+            d = get64(d);
+        }
+        zcr_print("\n");
+    }
+    var f = fns(h);
+    var first = 1;
+    while (f != 0) {
+        if (first == 0) {
+            zcr_print("\n");
+        }
+        first = 0;
+        zcr_print("fn ");
+        zcr_print(sdata(fn_name(f)));
+        zcr_print("(");
+        var j = 0;
+        while (j < fn_np(f)) {
+            if (j != 0) {
+                zcr_print(", ");
+            }
+            zcr_putc(112);
+            zcr_putn(j);
+            j = j + 1;
+        }
+        zcr_print("):\n");
+        var x = fn_head(f);
+        while (x != 0) {
+            p_inst(h, x);
+            x = i_next(x);
+        }
+        f = get64(f);
+    }
+}
+

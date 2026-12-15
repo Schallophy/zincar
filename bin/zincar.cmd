@@ -1,0 +1,118 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+rem Run from the checkout or kit root containing rt\.
+set "report="
+if /i "%~1"=="stack-report" set "report=--stack-report"
+if /i not "%~1"=="build" if not defined report goto usage
+if "%~2"=="" goto usage
+set "src=%~2"
+rem Include resolution uses forward slashes, even for native builds.
+set "src=%src:\=/%"
+set "out=%~dpn2.exe"
+set "flags="
+set "stack="
+shift /1
+shift /1
+:options
+if "%~1"=="" goto build
+if /i "%~1"=="-o" goto output
+if /i "%~1"=="--opt" goto opt
+if /i "%~1"=="--safe" goto safe
+if /i "%~1"=="--stack-guard" goto guard
+if /i "%~1"=="--stack" goto stack
+goto usage
+:opt
+set "flags=%flags% --opt"
+shift /1
+goto options
+:safe
+set "flags=%flags% --safe"
+shift /1
+goto options
+:guard
+if defined report goto usage
+set "flags=%flags% --stack-guard"
+shift /1
+goto options
+:stack
+if defined stack goto usage
+rem Treat the value as data. Only a validated decimal MiB or the fixed
+rem "compiler"/"auto" words can be expanded into the compiler command line below.
+setlocal EnableDelayedExpansion
+set "arg=%~2"
+if "!arg!"=="compiler" goto stackok
+rem Win64 auto is parsed so the compiler can report the unproven OS boundary.
+if "!arg!"=="auto" goto stackok
+if not "!arg:~-3!"=="MiB" goto usage
+set "digits=!arg:~0,-3!"
+if not defined digits goto usage
+if "!digits:~0,1!"=="0" goto usage
+if not "!digits:~4!"=="" goto usage
+rem An empty variable has different substitution semantics in Wine cmd.
+set "bad=x!digits!"
+for %%D in (0 1 2 3 4 5 6 7 8 9) do set "bad=!bad:%%D=!"
+if not "!bad!"=="x" goto usage
+if !digits! GTR 1024 goto usage
+:stackok
+endlocal & set "stack=--stack=%arg%"
+shift /1
+shift /1
+goto options
+:output
+if defined report goto usage
+if "%~2"=="" goto usage
+set "out=%~2"
+shift /1
+shift /1
+goto options
+:build
+if not defined report if exist "%out%\" goto usage
+rem A standalone kit keeps both tools beside this driver.
+set "tools=%~dp0"
+set "cache=%~dp0..\.build\windows-x86_64"
+if not exist "%cache%\current" goto selected
+call :pin || goto missing
+set "tools=%cache%\%generation%\"
+:selected
+if not exist "%tools%zincar1.exe" goto missing
+if not exist "%tools%zincar-as.exe" goto missing
+if defined report goto report
+rem cmd.exe redirection is binary. Never publish a partial PE on failure.
+set "tmp=%out%.%RANDOM%-%RANDOM%"
+if exist "%tmp%.cas" exit /b 1
+if exist "%tmp%.exe" exit /b 1
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 %flags% %stack% >"%tmp%.cas"
+if not "%errorlevel%"=="0" goto failed
+"%tools%zincar-as.exe" "%tmp%.cas" --target=windows-x86_64 >"%tmp%.exe"
+if not "%errorlevel%"=="0" goto failed
+move /y "%tmp%.exe" "%out%" >nul
+if not "%errorlevel%"=="0" goto failed
+del "%tmp%.cas"
+exit /b 0
+:report
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 %report% %flags% %stack%
+exit /b %errorlevel%
+:failed
+if exist "%tmp%.cas" del "%tmp%.cas"
+if exist "%tmp%.exe" del "%tmp%.exe"
+exit /b 1
+:pin
+rem Read once, then use the same complete pair even if an install races us.
+rem Never expand file contents as a command or path before validation.
+setlocal EnableDelayedExpansion
+set "id="
+set /p "id=" <"!cache!\current" || exit /b 1
+set "bad=!id!"
+for %%C in (0 1 2 3 4 5 6 7 8 9 a b c d e f) do set "bad=!bad:%%C=!"
+if defined bad exit /b 1
+if "!id:~63,1!"=="" exit /b 1
+if not "!id:~64!"=="" exit /b 1
+endlocal & set "generation=%id%"
+exit /b 0
+:missing
+echo Run python -I -B tools/bootstrap.py --install from the Windows checkout or use a complete kit. 1>&2
+exit /b 1
+:usage
+echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe] [--stack NMiB or compiler or auto] 1>&2
+echo Usage: zincar.cmd build source.zcr [-o program.exe] [--opt] [--safe] [--stack-guard] [--stack NMiB or compiler or auto] 1>&2
+exit /b 2

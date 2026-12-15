@@ -1,0 +1,64 @@
+zincar LLVM backend spike — pure compute benchmark
+2026-12-14
+
+Scope
+-----
+The multi-backend seam (--backend=native|llvm) and the LLVM pure compute subset. The backend only emits .ll,
+optimization/linking is left to external clang; no libLLVM, the default is still native, self-hosting/baseline unchanged.
+
+Environment
+-----------
+host   : Darwin arm64, Apple A18 Pro, macOS 27.2.1
+clang  : Apple clang version 21.0.0 (clang-2100.4.1.1)
+target : macos-aarch64
+tools  : .build/zincar1.aarch64 (full --opt build) + zincar-as
+
+Method
+------
+3 pure compute cases, 5 artifacts built per case:
+  native              = zincar1 --target=macos-aarch64 + zincar-as
+  native-opt          = same as above + --opt (Zincar's own passes + regalloc)
+  llvm-O0             = zincar1 --backend=llvm + clang -O0
+  llvm-O2             = zincar1 --backend=llvm + clang -O2
+  zincar-opt+llvm-O2  = zincar1 --opt --backend=llvm + clang -O2
+
+Timing: user+sys delta from Python resource.getrusage(RUSAGE_CHILDREN),
+7 rounds per artifact, median taken; exit code checked on every run, all 5 artifacts agree.
+case:
+  fib   = fib(42) % 251
+  loop  = 300,000,000 iterations of s += i*3 + (i^17) - i/7
+  calls = 200,000,000 iterations of a loop calling step(i, s)
+
+Main table (median, ms)
+-----------------------
+case    native  native-opt  llvm-O0  llvm-O2  zopt+llvm-O2   llvm-O2/native  llvm-O2/nopt
+------  ------  ----------  -------  -------  ------------   --------------  -------------
+fib     1022.2      995.8   1152.7    488.3         492.4             2.09×          2.04×
+loop     809.2      240.2    988.3    143.8         143.0             5.63×          1.67×
+calls    540.8      157.8    892.8    150.2         150.0             3.60×          1.05×
+
+Artifact size
+-------------
+native 16,596 B; llvm-O0/O2 16,920–16,968 B (about +2%, page rounding).
+clang -O2 consumes the alloca for every temporary and generates SSA code; -O0 keeps the stack slots,
+so llvm-O0 is even slower than native (one extra layer of alloca/load/store, no register allocation).
+
+Compile time (loop case, median of 3 rounds on this machine)
+------------------------------------------------------------
+Zincar emits .ll    1.7 ms
+native assemble     6.7 ms
+clang -O2 link     40.4 ms
+
+Conclusion
+----------
+1. LLVM -O2 clearly wins on pure compute: fib 2.1×, loop 5.6×, calls 3.6× (relative to default native).
+2. Relative to native --opt: fib 2.0×, loop 1.7×, calls 1.05×. The call-heavy case has already been
+   caught up with by Zincar's --opt; the gap is mainly in loops and SSA.
+3. Turning the Zincar passes on as well gives no extra benefit (488→492, 144→143, 150→150). At this point
+   the recommendation is that the LLVM path keep only DCE to shrink the module and leave optimization to clang; re-measure once memory/syscall is wired up.
+4. The cost is about 5× slower builds, and artifacts depend on the clang/LLVM version, so they are not part of the self-hosting baseline.
+
+Not covered
+-----------
+Load/Store/Alloca/Global/Syscall, the data segment, memory cases such as matrix/list/strscan/wc,
+and macos-x86_64 / linux-x86_64. The spike reports an explicit error for these inputs and does not silently fall back.

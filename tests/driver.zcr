@@ -1,0 +1,758 @@
+// driver.zcr — S3i: the driver (loader + frontend + backend), and the S4 self-host acceptance.
+//
+// Replaces tests/driver.sh.
+//
+//   1. .zcr -> .cas and --emit=ir against golden;
+//   2. diagnostics: golden, with the scratch directory normalized to <TMP>;
+//   3. capacity limits: golden diagnostics + a golden assembly hash;
+//   4. self-host: zincar1 -> zincar2 -> zincar3, all three binaries identical.
+
+include "lib/suite.zcr";
+
+const IR_CAP = 3145728;
+const CAP = 524288; // current public edition (see spec/v0.md §7.4)
+
+fn dv_str_is(p, lit) i64 {
+    return tst_eq(p, zcr_strlen(p), lit, zcr_strlen(lit));
+}
+
+fn dv_count_nl(buf, n) i64 {
+    var i = 0;
+    var c = 0;
+    while (i < n) {
+        if (get8(buf + i) == 10) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+// Offset of the directory part (the last '/'), or 0.
+fn dv_dir_len(path) i64 {
+    var i = 0;
+    var k = 0;
+    while (get8(path + i) != 0) {
+        if (get8(path + i) == 47) { k = i; }
+        i = i + 1;
+    }
+    return k;
+}
+
+fn dv_mkdir_p(path) i64 {
+    var i = 1;
+    while (get8(path + i) != 0) {
+        if (get8(path + i) == 47) {
+            put8(path + i, 0);
+            sys_mkdir(path, 511);
+            put8(path + i, 47);
+        }
+        i = i + 1;
+    }
+    return sys_mkdir(path, 511);
+}
+
+// Create the directories leading to path. The path is copied first: upstream passes a string
+// literal (the golden name), and writing through a literal is a bus error on macOS (the
+// strings live in a read-only page). Golden paths are far under 1024 bytes.
+fn dv_mkdir_parent(path) i64 {
+    let d = dv_dir_len(path);
+    if (d <= 0) { return 0; }
+    let tmp = alloc(1024);
+    zcr_memcpy(tmp, path, d);
+    put8(tmp + d, 0);
+    dv_mkdir_p(tmp);
+    return 0;
+}
+
+// dst = path, or root + "/" + path when path is relative.
+fn dv_abs(dst, root, p) i64 {
+    if (get8(p) == 47) {
+        let n = zcr_strlen(p);
+        zcr_memcpy(dst, p, n);
+        put8(dst + n, 0);
+        return n;
+    }
+    var q = tst_append(dst, 0, root);
+    put8(dst + q, 47);
+    q = q + 1;
+    q = tst_append(dst, q, p);
+    put8(dst + q, 0);
+    return q;
+}
+
+fn dv_update(sp) i64 {
+    let argc = zcr_argc(sp);
+    let envp = sp + 16 + argc * 8;
+    var i = 0;
+    while (get64(envp + i * 8) != 0) {
+        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// src[0..n) with every occurrence of from replaced by to; returns the new length.
+fn dv_subst(dst, src, n, from, to) i64 {
+    let fl = zcr_strlen(from);
+    let tl = zcr_strlen(to);
+    var i = 0;
+    var p = 0;
+    while (i < n) {
+        if (i + fl <= n && get8(src + i) == get8(from) && tst_eq(src + i, fl, from, fl) == 1) {
+            zcr_memcpy(dst + p, to, tl);
+            p = p + tl;
+            i = i + fl;
+        } else {
+            put8(dst + p, get8(src + i));
+            p = p + 1;
+            i = i + 1;
+        }
+    }
+    put8(dst + p, 0);
+    return p;
+}
+
+// Compare got[0..n) with the golden file (or update it).
+fn dv_cmp_buf(st, label, got, n, golden, env, upd, gbuf, gcap, twobuf, tcap) i64 {
+    if (upd == 1) {
+        dv_mkdir_parent(golden);
+        if (tst_write_n(golden, got, n, env) != 0) {
+            tst_bad(st, "cannot update the golden");
+            return 0;
+        }
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out(label);
+        tst_out(": golden updated\n");
+        return 0;
+    }
+    let gn = tst_read(golden, gbuf, gcap);
+    if (gn >= 0 && tst_eq(gbuf, gn, got, n) == 1) {
+        tst_ok(st, label);
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": differs from golden\n");
+    }
+    return 0;
+}
+
+fn dv_cmp_file(st, label, gotpath, golden, env, upd, gbuf, gcap, buf, cap) i64 {
+    let n = tst_read(gotpath, buf, cap);
+    if (n < 0) {
+        tst_bad(st, "cannot read the output");
+        return 0;
+    }
+    return dv_cmp_buf(st, label, buf, n, golden, env, upd, gbuf, gcap, 0, 0);
+}
+
+// SHA-256 of a file into out (NUL-terminated), or -1.
+fn dv_hash(sha, path, out, env) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, sha);
+    put64(av + 8, path);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, 255);
+    if (tst_code(r) != 0) { return 0 - 1; }
+    let n = tst_trim_nl(out, tst_len(r));
+    put8(out + n, 0);
+    return n;
+}
+
+fn dv_build_sha(st, z1, zas, tflag, cas, bin, env, buf, cap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, "tools/sha256.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    var r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(cas, buf, tst_len(r), env) != 0) { return 0; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(bin, buf, tst_len(r), env) != 0) { return 0; }
+    if (tst_chmod_x(bin) != 0) { return 0; }
+    return 1;
+}
+
+fn dv_run_py(py, script, arg, env) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, py);
+    put64(av + 8, script);
+    put64(av + 16, arg);
+    put64(av + 24, 0);
+    return tst_run_quiet(av, env);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: driver.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+    let lflag = alloc(256);
+    tst_cat(lflag, "--target=", "linux-x86_64");
+
+    let buf = alloc(IR_CAP);
+    let rbuf = alloc(IR_CAP);
+    let gbuf = alloc(1048576);
+
+    let updb = alloc(64);
+    let upd = dv_update(sp);
+
+    let shacas = alloc(1024);
+    tst_path(shacas, scratch, "sha256.cas");
+    let shabin = alloc(1024);
+    tst_path(shabin, scratch, "sha256.bin");
+
+    tst_out("[1/6] Build: seed1 / seed-as -> zincar1 / zincar-as\n");
+    var built = 0;
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        built = dv_build_sha(st, z1, zas, tflag, shacas, shabin, env, buf, IR_CAP - 1);
+    }
+    if (built == 0) {
+        tst_bad(st, "failed to build compiler/main.zcr or seed tool");
+        return tst_summary(st, "S3I");
+    }
+    let mn = tst_read("compiler/main.zcr", buf, IR_CAP - 1);
+    tst_out("  \x1b[32m✓\x1b[0m compiler/main.zcr compiled successfully (");
+    tst_putn(dv_count_nl(buf, mn));
+    tst_out(" lines; Python only compiles seed)\n");
+    put64(st, get64(st) + 1);
+
+    let examples = alloc(8 * 8);
+    put64(examples + 0, "examples/bits.zcr");
+    put64(examples + 8, "examples/fib.zcr");
+    put64(examples + 16, "examples/gcd.zcr");
+    put64(examples + 24, "examples/hello.zcr");
+    put64(examples + 32, "examples/logic.zcr");
+    put64(examples + 40, "examples/sum.zcr");
+    put64(examples + 48, "examples/wc.zcr");
+
+    let caspath = alloc(1024);
+    let irpath = alloc(1024);
+    let gold = alloc(1024);
+    let basep = alloc(256);
+    let av = alloc(6 * 8);
+
+    tst_out("[2/6] Artifacts: .zcr -> .cas against golden (linux-x86_64)\n");
+    var i = 0;
+    while (i < 7) {
+        let file = get64(examples + i * 8);
+        let b = tst_basename(file);
+        var bn = zcr_strlen(b);
+        if (bn > 4) { bn = bn - 4; }
+        zcr_memcpy(basep, b, bn);
+        put8(basep + bn, 0);
+
+        var p = tst_append(caspath, 0, scratch);
+        put8(caspath + p, 47); p = p + 1;
+        p = tst_append(caspath, p, basep);
+        p = tst_append(caspath, p, ".cas");
+        put8(caspath + p, 0);
+
+        put64(av + 0, z1);
+        put64(av + 8, file);
+        put64(av + 16, lflag);
+        put64(av + 24, 0);
+        let r = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(r) != 0) {
+            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out(basep);
+            tst_out(": compilation failed: ");
+            tst_outn(buf, tst_first_line(buf, tst_len(r)));
+            tst_out("\n");
+            put64(st + 8, get64(st + 8) + 1);
+        } else {
+            if (tst_write_n(caspath, buf, tst_len(r), env) != 0) {
+                tst_bad(st, "cannot write the assembly");
+            } else {
+                var g = tst_append(gold, 0, "tests/golden/driver/asm/");
+                g = tst_append(gold, g, basep);
+                g = tst_append(gold, g, ".cas");
+                put8(gold + g, 0);
+                let label = alloc(256);
+                var lp = tst_append(label, 0, basep);
+                lp = tst_append(label, lp, ".cas");
+                put8(label + lp, 0);
+                dv_cmp_file(st, label, caspath, gold, env, upd, gbuf, 1048575, rbuf, IR_CAP - 1);
+            }
+        }
+        i = i + 1;
+    }
+
+    tst_out("[3/6] Intermediate output: --emit=ir against golden\n");
+    i = 0;
+    while (i < 7) {
+        let file = get64(examples + i * 8);
+        let b = tst_basename(file);
+        var bn = zcr_strlen(b);
+        if (bn > 4) { bn = bn - 4; }
+        zcr_memcpy(basep, b, bn);
+        put8(basep + bn, 0);
+
+        var p = tst_append(irpath, 0, scratch);
+        put8(irpath + p, 47); p = p + 1;
+        p = tst_append(irpath, p, basep);
+        p = tst_append(irpath, p, ".ir");
+        put8(irpath + p, 0);
+
+        put64(av + 0, z1);
+        put64(av + 8, file);
+        put64(av + 16, "--emit=ir");
+        put64(av + 24, 0);
+        let r = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(r) != 0) {
+            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out(basep);
+            tst_out(": IR failed: ");
+            tst_outn(buf, tst_first_line(buf, tst_len(r)));
+            tst_out("\n");
+            put64(st + 8, get64(st + 8) + 1);
+        } else {
+            if (tst_write_n(irpath, buf, tst_len(r), env) != 0) {
+                tst_bad(st, "cannot write the IR");
+            } else {
+                var g = tst_append(gold, 0, "tests/golden/driver/ir/");
+                g = tst_append(gold, g, basep);
+                g = tst_append(gold, g, ".ir");
+                put8(gold + g, 0);
+                let label = alloc(256);
+                var lp = tst_append(label, 0, basep);
+                lp = tst_append(label, lp, ".ir");
+                put8(label + lp, 0);
+                dv_cmp_file(st, label, irpath, gold, env, upd, gbuf, 1048575, rbuf, IR_CAP - 1);
+            }
+        }
+        i = i + 1;
+    }
+
+    tst_out("[4/6] line numbers: after include expansion, must be restored to the original file\n");
+    let locdir = alloc(1024);
+    tst_path(locdir, scratch, "loc");
+    let subdir = alloc(1024);
+    tst_path(subdir, locdir, "sub");
+    let reldir = alloc(1024);
+    tst_path(reldir, scratch, "rel");
+    dv_mkdir_p(subdir);
+    dv_mkdir_p(reldir);
+
+    // /bin/pwd gives the repository root the absolute include path needs.
+    let root = alloc(1024);
+    put64(av + 0, "/bin/pwd");
+    put64(av + 8, 0);
+    let pr = tst_capture(av, env, root, 1023);
+    let rn = tst_trim_nl(root, tst_len(pr));
+    put8(root + rn, 0);
+
+    let e4 = alloc(1024);
+    tst_path(e4, locdir, "e4.zcr");
+    let e4err = alloc(1024);
+    tst_path(e4err, locdir, "e4.err");
+    let bad = alloc(1024);
+    tst_path(bad, subdir, "bad.zcr");
+    let outer = alloc(1024);
+    tst_path(outer, locdir, "outer.zcr");
+    let outererr = alloc(1024);
+    tst_path(outererr, locdir, "outer.err");
+    let relx = alloc(1024);
+    tst_path(relx, reldir, "x.zcr");
+    let relerr = alloc(1024);
+    tst_path(relerr, reldir, "x.err");
+
+
+    var p = tst_append(buf, 0, "// line 1\ninclude \"");
+    p = tst_append(buf, p, root);
+    p = tst_append(buf, p, "/rt/zcr.zcr\";\n// line 3\nfn main() { return 1 }\n");
+    var wrote = 1;
+    if (tst_write_n(e4, buf, p, env) != 0) { wrote = 0; }
+    if (tst_write_str(bad, "// line 1\nfn broken( { }\n", env) != 0) { wrote = 0; }
+    if (tst_write_str(outer, "// line 1\ninclude \"sub/bad.zcr\";\nfn main() { return 0; }\n", env) != 0) { wrote = 0; }
+    if (tst_write_str(relx, "fn main() {\n    return y;\n}\n", env) != 0) { wrote = 0; }
+
+    if (wrote == 0) {
+        tst_bad(st, "cannot write the line-number fixtures");
+        return tst_summary(st, "S3I");
+    }
+
+    let e4n = alloc(4 * 8);
+    put64(e4n + 0, z1);
+    put64(e4n + 8, e4);
+    put64(e4n + 16, 0);
+    let e4r = tst_capture_all(e4n, env, buf, IR_CAP - 1);
+    let e4len = tst_len(e4r);
+    if (tst_write_n(e4err, buf, e4len, env) != 0) {
+        tst_bad(st, "cannot write the diagnostics");
+        return tst_summary(st, "S3I");
+    }
+
+    let outn = alloc(4 * 8);
+    put64(outn + 0, z1);
+    put64(outn + 8, outer);
+    put64(outn + 16, 0);
+    let orr = tst_capture_all(outn, env, buf, IR_CAP - 1);
+    let olen = tst_len(orr);
+    if (tst_write_n(outererr, buf, olen, env) != 0) {
+        tst_bad(st, "cannot write the diagnostics");
+        return tst_summary(st, "S3I");
+    }
+
+    let absz1 = alloc(1024);
+    dv_abs(absz1, root, z1);
+    let reln = alloc(3 * 8);
+    put64(reln + 0, absz1);
+    put64(reln + 8, "x.zcr");
+    put64(reln + 16, 0);
+    let rrr = tst_capture_all_in(reln, reldir, env, buf, IR_CAP - 1);
+    let rlen = tst_len(rrr);
+    if (tst_write_n(relerr, buf, rlen, env) != 0) {
+        tst_bad(st, "cannot write the diagnostics");
+        return tst_summary(st, "S3I");
+    }
+
+    // Normalize the scratch directory so the goldens do not depend on the build directory.
+    let locpref = alloc(1024);
+    tst_cat(locpref, scratch, "/loc");
+    let cappref = alloc(1024);
+    tst_cat(cappref, scratch, "/cap");
+    var nn = 0;
+
+    // e4: line 4 still reports line 4.
+    nn = tst_read(e4err, buf, IR_CAP - 1);
+    nn = dv_subst(rbuf, buf, nn, locpref, "<TMP>");
+    dv_cmp_buf(st, "Line 4 of this file still reports line 4", rbuf, nn, "tests/golden/driver/err/e4.err", env, upd, gbuf, 1048575, 0, 0);
+
+    // outer: reported in the included file at bad.zcr:2.
+    nn = tst_read(outererr, buf, IR_CAP - 1);
+    nn = dv_subst(rbuf, buf, nn, locpref, "<TMP>");
+    dv_cmp_buf(st, "Reported in included file at bad.zcr:2", rbuf, nn, "tests/golden/driver/err/outer.err", env, upd, gbuf, 1048575, 0, 0);
+
+    // rel: relative paths appear verbatim in diagnostics.
+    nn = tst_read(relerr, buf, IR_CAP - 1);
+    nn = dv_subst(rbuf, buf, nn, scratch, "<TMP>");
+    dv_cmp_buf(st, "relative paths appear verbatim in diagnostics", rbuf, nn, "tests/golden/driver/err/rel.err", env, upd, gbuf, 1048575, 0, 0);
+
+    tst_out("[5/6] capacity: 512 KiB / 65536 lines is the hard limit\n");
+    let mkfill = alloc(1024);
+    tst_path(mkfill, scratch, "mkfill.py");
+    let mkcap = alloc(1024);
+    tst_path(mkcap, scratch, "mkcap.py");
+    let mklines = alloc(1024);
+    tst_path(mklines, scratch, "mklines.py");
+    let exact = alloc(1024);
+    tst_path(exact, scratch, "exact.zcr");
+    let over = alloc(1024);
+    tst_path(over, scratch, "over.zcr");
+    let exactcas = alloc(1024);
+    tst_path(exactcas, scratch, "exact.cas");
+    let overerr = alloc(1024);
+    tst_path(overerr, scratch, "over.err");
+    let lines = alloc(1024);
+    tst_path(lines, scratch, "lines.zcr");
+    let lineserr = alloc(1024);
+    tst_path(lineserr, scratch, "lines.err");
+    let capdir = alloc(1024);
+    tst_path(capdir, scratch, "cap");
+
+    let fillsrc = "import sys\np, n = sys.argv[1], int(sys.argv[2])\nhead = \"fn main() {\\n    return\"\ntail = \"0;\\n}\\n\"\npad = n - len(head) - len(tail)\nassert pad >= 1, pad\nopen(p, \"wb\").write((head + \" \" * pad + tail).encode())\n";
+    let capsrc = "import os, sys\nd = sys.argv[1]\ndef fill(n, head=\"\"):\n    pre = head + \"fn filler() { return\"\n    tail = \"0;\\n}\\n\"\n    pad = n - len(pre) - len(tail)\n    assert pad >= 1, pad\n    return pre + \" \" * pad + tail\nopen(os.path.join(d, \"b.zcr\"), \"w\").write(fill(270 * 1024))\nopen(os.path.join(d, \"a.zcr\"), \"w\").write(fill(270 * 1024, 'include \"b.zcr\";\\n'))\n";
+    let linessrc = "import sys\nopen(sys.argv[1], \"w\").write(\"\\n\" * 65536 + \"fn main() { return 0; }\\n\")\n";
+    if (tst_write_str(mkfill, fillsrc, env) != 0 || tst_write_str(mkcap, capsrc, env) != 0 ||
+        tst_write_str(mklines, linessrc, env) != 0) {
+        tst_bad(st, "cannot write the capacity fixtures generators");
+        return tst_summary(st, "S3I");
+    }
+
+    // Exactly CAP bytes: accepted; one byte more: rejected.
+    let exav = alloc(5 * 8);
+    put64(exav + 0, py);
+    put64(exav + 8, mkfill);
+    put64(exav + 16, exact);
+    let sizes = alloc(64);
+    put8(sizes + tst_append_dec(sizes, 0, CAP), 0);
+    put8(sizes + tst_append_dec(sizes, 32, CAP + 1), 0);
+    put64(exav + 24, sizes);
+    put64(exav + 32, 0);
+    let exw = alloc(5 * 8);
+    put64(exw + 0, py);
+    put64(exw + 8, mkfill);
+    put64(exw + 16, over);
+    put64(exw + 24, sizes + 32);
+    put64(exw + 32, 0);
+    if (tst_run_quiet(exav, env) != 0 || tst_run_quiet(exw, env) != 0) {
+        tst_bad(st, "cannot generate the capacity fixtures");
+        return tst_summary(st, "S3I");
+    }
+
+    let cav = alloc(6 * 8);
+    put64(cav + 0, z1);
+    put64(cav + 8, exact);
+    put64(cav + 16, lflag);
+    put64(cav + 24, 0);
+    let er = tst_capture_all(cav, env, buf, IR_CAP - 1);
+    let ec = tst_code(er);
+    var exhash = alloc(256);
+    if (ec == 0) {
+        if (tst_write_n(exactcas, buf, tst_len(er), env) != 0) {
+            tst_bad(st, "cannot write exact.cas");
+            return tst_summary(st, "S3I");
+        }
+        dv_hash(shabin, exactcas, exhash, env);
+        let want = alloc(256);
+        var wn = tst_read("tests/golden/driver/cap/exact.sha256", want, 255);
+        wn = tst_trim_nl(want, wn);
+        put8(want + wn, 0);
+        let hn = zcr_strlen(exhash);
+        if (upd == 1) {
+            let wb = alloc(256);
+            var wp = tst_append(wb, 0, exhash);
+            put8(wb + wp, 10);
+            if (tst_write_n("tests/golden/driver/cap/exact.sha256", wb, wp + 1, env) != 0) {
+                tst_bad(st, "cannot update the golden");
+            } else {
+                put64(st, get64(st) + 1);
+                tst_out("  \x1b[32m✓\x1b[0m Exactly ");
+                tst_putn(CAP);
+                tst_out(" bytes: golden update\n");
+            }
+        } else if (hn == wn && tst_eq(exhash, hn, want, wn) == 1) {
+            put64(st, get64(st) + 1);
+            tst_out("  \x1b[32m✓\x1b[0m Exactly ");
+            tst_putn(CAP);
+            tst_out(" bytes: accepted, assembly hash matches golden\n");
+        } else {
+            put64(st + 8, get64(st + 8) + 1);
+            tst_out("  \x1b[31m✗\x1b[0m exactly ");
+            tst_putn(CAP);
+            tst_out(" bytes: assembly hashes differ\n");
+        }
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m Exactly ");
+        tst_putn(CAP);
+        tst_out(" bytes rejected: ");
+        tst_outn(buf, tst_first_line(buf, tst_len(er)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    put64(cav + 0, z1);
+    put64(cav + 8, over);
+    put64(cav + 16, lflag);
+    put64(cav + 24, 0);
+    let ovr = tst_capture_all(cav, env, buf, IR_CAP - 1);
+    if (tst_code(ovr) != 1) {
+        tst_bad(st, "Single-file overflow must return diagnostic exit 1");
+        return tst_summary(st, "S3I");
+    }
+    if (tst_write_n(overerr, buf, tst_len(ovr), env) != 0) {
+        tst_bad(st, "cannot write over.err");
+        return tst_summary(st, "S3I");
+    }
+    nn = tst_read(overerr, buf, IR_CAP - 1);
+    nn = dv_subst(rbuf, buf, nn, scratch, "<TMP>");
+    let ovlabel = alloc(256);
+    var op = 0;
+    op = tst_append_dec(ovlabel, op, CAP + 1);
+    op = tst_append(ovlabel, op, " bytes: reject, diagnostics match golden");
+    put8(ovlabel + op, 0);
+    dv_cmp_buf(st, ovlabel, rbuf, nn, "tests/golden/driver/cap/over.err", env, upd, gbuf, 1048575, 0, 0);
+
+    // Two 270 KiB expansions exceed the limit after expansion.
+    dv_mkdir_p(capdir);
+    let capav = alloc(4 * 8);
+    put64(capav + 0, py);
+    put64(capav + 8, mkcap);
+    put64(capav + 16, capdir);
+    put64(capav + 24, 0);
+    if (tst_run_quiet(capav, env) != 0) {
+        tst_bad(st, "cannot generate the expansion fixtures");
+        return tst_summary(st, "S3I");
+    }
+    let capa = alloc(1024);
+    tst_path(capa, capdir, "a.zcr");
+    let caperr = alloc(1024);
+    tst_path(caperr, capdir, "a.err");
+    put64(cav + 0, z1);
+    put64(cav + 8, capa);
+    put64(cav + 16, 0);
+    let car = tst_capture_all(cav, env, buf, IR_CAP - 1);
+    if (tst_code(car) != 1) {
+        tst_bad(st, "Expanded-source overflow must return diagnostic exit 1");
+        return tst_summary(st, "S3I");
+    }
+    if (tst_write_n(caperr, buf, tst_len(car), env) != 0) {
+        tst_bad(st, "cannot write a.err");
+        return tst_summary(st, "S3I");
+    }
+    nn = tst_read(caperr, buf, IR_CAP - 1);
+    nn = dv_subst(rbuf, buf, nn, cappref, "<TMP>/cap");
+    dv_cmp_buf(st, "two 270 KiB expansions exceed limit after expansion: diagnostics against golden", rbuf, nn, "tests/golden/driver/cap/expanded.err", env, upd, gbuf, 1048575, 0, 0);
+
+    // More than 65536 lines after expansion.
+    let linav = alloc(4 * 8);
+    put64(linav + 0, py);
+    put64(linav + 8, mklines);
+    put64(linav + 16, lines);
+    put64(linav + 24, 0);
+    if (tst_run_quiet(linav, env) != 0) {
+        tst_bad(st, "cannot generate lines.zcr");
+        return tst_summary(st, "S3I");
+    }
+    put64(cav + 0, z1);
+    put64(cav + 8, lines);
+    put64(cav + 16, 0);
+    let lr = tst_capture_all(cav, env, buf, IR_CAP - 1);
+    if (tst_write_n(lineserr, buf, tst_len(lr), env) != 0) {
+        tst_bad(st, "cannot write lines.err");
+        return tst_summary(st, "S3I");
+    }
+    nn = tst_read(lineserr, buf, IR_CAP - 1);
+    nn = dv_subst(rbuf, buf, nn, scratch, "<TMP>");
+    dv_cmp_buf(st, "line 65537: diagnostics vs golden", rbuf, nn, "tests/golden/driver/cap/lines.err", env, upd, gbuf, 1048575, 0, 0);
+
+    tst_out("[6/6] S4: self-host 3 generations, sha256 must match (");
+    tst_out(target);
+    tst_out(")\n");
+    let z2cas = alloc(1024);
+    tst_path(z2cas, scratch, "zincar2.cas");
+    let z2 = alloc(1024);
+    tst_path(z2, scratch, "zincar2");
+    let z3cas = alloc(1024);
+    tst_path(z3cas, scratch, "zincar3.cas");
+    let z3 = alloc(1024);
+    tst_path(z3, scratch, "zincar3");
+    let fibcas = alloc(1024);
+    tst_path(fibcas, scratch, "fib.cas");
+    let fib = alloc(1024);
+    tst_path(fib, scratch, "fib");
+
+    var gen_ok = 1;
+    put64(av + 0, z1);
+    put64(av + 8, "compiler/main.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    var r2 = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(r2) != 0 || tst_write_n(z2cas, buf, tst_len(r2), env) != 0) { gen_ok = 0; }
+    if (gen_ok == 1) {
+        put64(av + 0, zas);
+        put64(av + 8, z2cas);
+        put64(av + 16, tflag);
+        put64(av + 24, 0);
+        r2 = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(r2) != 0 || tst_write_n(z2, buf, tst_len(r2), env) != 0 || tst_chmod_x(z2) != 0) { gen_ok = 0; }
+    }
+    if (gen_ok == 1) {
+        put64(av + 0, z2);
+        put64(av + 8, "compiler/main.zcr");
+        put64(av + 16, tflag);
+        put64(av + 24, "--stack=compiler");
+        put64(av + 32, 0);
+        r2 = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(r2) != 0 || tst_write_n(z3cas, buf, tst_len(r2), env) != 0) { gen_ok = 0; }
+    }
+    if (gen_ok == 1) {
+        put64(av + 0, zas);
+        put64(av + 8, z3cas);
+        put64(av + 16, tflag);
+        put64(av + 24, 0);
+        r2 = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(r2) != 0 || tst_write_n(z3, buf, tst_len(r2), env) != 0 || tst_chmod_x(z3) != 0) { gen_ok = 0; }
+    }
+    if (gen_ok == 0) {
+        tst_bad(st, "self-host build failed");
+        return tst_summary(st, "S3I");
+    }
+
+    let n2 = tst_read(z2cas, buf, IR_CAP - 1);
+    let n3 = tst_read(z3cas, rbuf, IR_CAP - 1);
+    if (n2 >= 0 && n3 >= 0 && tst_eq(buf, n2, rbuf, n3) == 1) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m Second and third generation assembly is byte-identical (");
+        tst_putn(dv_count_nl(rbuf, n3));
+        tst_out(" line)\n");
+    } else {
+        tst_bad(st, "Second and third generation assembly differ");
+    }
+
+    let h1 = alloc(256);
+    let h2 = alloc(256);
+    let h3 = alloc(256);
+    dv_hash(shabin, z1, h1, env);
+    dv_hash(shabin, z2, h2, env);
+    dv_hash(shabin, z3, h3, env);
+    let l1 = zcr_strlen(h1);
+    let l2 = zcr_strlen(h2);
+    let l3 = zcr_strlen(h3);
+    if (l1 == l2 && l2 == l3 && tst_eq(h1, l1, h2, l2) == 1 && tst_eq(h2, l2, h3, l3) == 1) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m Three-generation binaries have identical sha256: ");
+        tst_outn(h1, 16);
+        tst_out("…\n");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m hash mismatch: zincar1=");
+        tst_out(h1);
+        tst_out(" zincar2=");
+        tst_out(h2);
+        tst_out(" zincar3=");
+        tst_out(h3);
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    put64(av + 0, z3);
+    put64(av + 8, "examples/fib.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let fr = tst_capture(av, env, buf, IR_CAP - 1);
+    var fok = 0;
+    if (tst_code(fr) == 0 && tst_write_n(fibcas, buf, tst_len(fr), env) == 0) {
+        put64(av + 0, zas);
+        put64(av + 8, fibcas);
+        put64(av + 16, tflag);
+        put64(av + 24, 0);
+        let far = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(far) == 0 && tst_write_n(fib, buf, tst_len(far), env) == 0 && tst_chmod_x(fib) == 0) {
+            fok = 1;
+        }
+    }
+    if (fok == 1) {
+        put64(av + 0, fib);
+        put64(av + 8, 0);
+        let code = tst_run_quiet(av, env);
+        if (code == 55) {
+            tst_ok(st, "fib built by the third generation exits with code 55");
+        } else {
+            tst_out("  \x1b[31m✗\x1b[0m third-generation compiled fib exit code ");
+            tst_putn(code);
+            tst_out("\n");
+            put64(st + 8, get64(st + 8) + 1);
+        }
+    } else {
+        tst_bad(st, "third-generation fib build failed");
+    }
+
+    return tst_summary(st, "S3I");
+}

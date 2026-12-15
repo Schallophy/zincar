@@ -1,0 +1,122 @@
+// Invoked in an isolated kit by tests/windows-native.cmd. A no-argument
+// entry also exercises directory imports independent of argv and hp setup.
+include "../lib/dir.zcr";
+
+unsafe fn prepare() i64 {
+    if (sys_mkdir("目录 🚀", 493) != 0 || sys_chdir("目录 🚀") != 0) { return 1; }
+    if (sys_mkdir("孩子", 493) != 0) { return 2; }
+    let file = "锌🚀.txt";
+    let fd = sys_create(file, 420);
+    if (fd < 0 || sys_write(fd, "x", 1) != 1 || sys_close(fd) != 0) { return 3; }
+    let plain = sys_open(file, 0);
+    let buf = alloc(32);
+    if (plain < 0 || sys_getdents(plain, buf, 32) != -20) { return 4; }
+    if (sys_read(plain, buf, 1) != 1 || get8(buf) != 120 || sys_close(plain) != 0) { return 5; }
+
+    // 64 files span more than one 4 KiB OS enumeration page.
+    let path = alloc(4);
+    put8(path, 102);
+    put8(path + 3, 0);
+    for (var i = 0; i < 64; i = i + 1) {
+        put8(path + 1, 48 + i / 10);
+        put8(path + 2, 48 + i % 10);
+        let f = sys_create(path, 420);
+        if (f < 0 || sys_close(f) != 0) { return 6; }
+    }
+    if (sys_chdir("孩子") != 0) { return 7; }
+    let wide = alloc(259);
+    for (var j = 0; j < 86; j = j + 1) { zcr_memcpy(wide + 3 * j, "界", 3); }
+    put8(wide + 258, 0);
+    let f = sys_create(wide, 420);
+    if (f < 0 || sys_close(f) != 0 || sys_chdir("../..") != 0) { return 8; }
+    return 0;
+}
+
+fn walk() i64 {
+    let h: [48]u8 = [];
+    let small: [17]u8 = [];
+    if (dr_init(h, "no-such-directory", small) != -2) { return 10; }
+    if (dr_init(h, "目录 🚀", small) != 0) { return 11; }
+    unsafe {
+        // An undersized buffer must not lose the pending name or scribble
+        // outside the requested bytes. Keep this cursor live across another open.
+        let fd = get64(ptr(h));
+        small[3] = 42;
+        if (sys_getdents(fd, ptr(small), 3) != -22 || small[3] != 42) { return 12; }
+    }
+    let other: [48]u8 = [];
+    let tmp: [512]u8 = [];
+    if (dr_init(other, "目录 🚀/孩子", tmp) != 0) { return 13; }
+    var step = dr_next(other);
+    while (step == 1) {
+        if (!dr_name_is(other, ".") && !dr_name_is(other, "..")) { return 14; }
+        step = dr_next(other);
+    }
+    if (step != -36 || dr_close(other) != 0) { return 15; }
+    let seen: [64]u8 = [];
+    var total = 0;
+    var dirs = 0;
+    var files = 0;
+    while (1) {
+        let item = dr_next(h);
+        if (item < 0) { return 16; }
+        if (!item) { break; }
+        let kind = dr_type(h);
+        if (dr_name_is(h, ".") || dr_name_is(h, "..")) {
+            if (kind != 4) { return 17; }
+        } else if (dr_name_is(h, "孩子")) {
+            if (kind != 4) { return 18; }
+            dirs = dirs + 1;
+        } else if (dr_name_is(h, "锌🚀.txt")) {
+            if (kind != 8) { return 19; }
+            files = files + 1;
+        } else {
+            let name = dr_name(h);
+            var n = 0;
+            unsafe {
+                if (kind != 8 || len(name) != 3 || name[0] != 102) { return 20; }
+                n = (name[1] - 48) * 10 + name[2] - 48;
+            }
+            if (n < 0 || n >= 64 || seen[n]) { return 21; }
+            seen[n] = 1;
+            total = total + 1;
+        }
+    }
+    if (total != 64 || dirs != 1 || files != 1) { return 22; }
+    if (dr_next(h) != 0 || dr_close(h) != 0 || dr_close(h) != 0) { return 23; }
+    if (dr_init(h, "目录 🚀", small) != 0 || dr_next(h) != 1 || dr_close(h) != 0) { return 24; }
+    return 0;
+}
+
+fn links() i64 {
+    unsafe {
+        let skipped = sys_open("no-junction", 0);
+        if (skipped >= 0) { return sys_close(skipped); }
+    }
+    let h: [48]u8 = [];
+    let buf: [128]u8 = [];
+    if (dr_init(h, "dir-links", buf) != 0) { return 30; }
+    var hits = 0;
+    while (1) {
+        let item = dr_next(h);
+        if (item < 0) { return 31; }
+        if (!item) { break; }
+        if (dr_name_is(h, "shortcut")) {
+            if (dr_type(h) != 10) { return 32; }
+            hits = hits + 1;
+        }
+    }
+    if (hits != 1 || dr_close(h) != 0) { return 33; }
+    if (dr_init(h, "dir-links/shortcut", buf) != 0) { return 34; }
+    if (dr_next(h) != -40 || dr_close(h) != 0) { return 35; }
+    return 0;
+}
+
+fn main() i64 {
+    var r = 0;
+    unsafe { r = prepare(); }
+    if (r != 0) { return r; }
+    r = walk();
+    if (r != 0) { return r; }
+    return links();
+}

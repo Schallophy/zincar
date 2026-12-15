@@ -1,0 +1,288 @@
+// windows.zcr — S8c: the Windows x86-64 vertical slice.
+//
+// This suite is structural first, with an optional runtime leg:
+//   hello.zcr -> .cas (Win64 ABI) -> PE32+ by **zincar-as** -> header/import/reloc validation
+// The native image differs only in stack reserve from asm0/pe.py (the cold-start reference).
+// If a Wine runner is available, pecheck also executes hello and a six-argument ABI probe;
+// otherwise it prints RUNTIME-SKIP and the suite reports that execution was not verified.
+//
+// The suite uses the private test toolchain passed in argv[1].
+
+include "lib/suite.zcr";
+
+const CAP = 1048576;
+const PE_MIN = 1024;        // the header alone is 0x200; anything smaller is not a PE
+
+fn wz_has(buf, n, s) i64 {
+    if (tst_find(buf, n, s) >= 0) { return 1; }
+    return 0;
+}
+
+fn wz_ok(st, desc) i64 {
+    tst_ok(st, desc);
+    return 0;
+}
+
+fn wz_bad(st, desc) i64 {
+    tst_bad(st, desc);
+    return 0;
+}
+
+// The frozen bootstrap still reserves just 16 MiB. Verify both reserves independently
+// before normalizing that one PE32+ field (optional header at 88, +72).
+fn wz_same_file(pa, pb) i64 {
+    let a = alloc(CAP);
+    let b = alloc(CAP);
+    let na = tst_read(pa, a, CAP - 1);
+    let nb = tst_read(pb, b, CAP - 1);
+    if (na < 0 || nb < 0 || na != nb) { return 0; }
+    if (na < PE_MIN || get64(a + 160) != 33554432 || get64(b + 160) != 16777216) { return 0; }
+    put64(b + 160, get64(a + 160));
+    return tst_eq(a, na, b, nb);
+}
+
+// Exercise both independent stages with parameterized programs. A failing
+// cross build must fail the default suite even when no Windows runner exists.
+fn wz_cross(z1, zas, py, env, src, cas, exe, tflag, flag, reserve) i64 {
+    let av = alloc(5 * 8);
+    let text = alloc(4194304);
+    let image = alloc(CAP);
+    put64(av, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    put64(av + 24, flag);
+    put64(av + 32, 0);
+    let r = tst_capture(av, env, text, 4194303);
+    let n = tst_len(r);
+    let dirs = zcr_strcmp(src, "tests/windows_dir.zcr") == 0;
+    if (tst_code(r) != 0 || wz_has(text, n, "callimp CommandLineToArgvW") == dirs ||
+        (dirs && (!wz_has(text, n, "callimp GetFileInformationByHandleEx") ||
+                  !wz_has(text, n, "callimp VirtualFree") || !wz_has(text, n, "callimp VirtualAlloc"))) ||
+        wz_has(text, n, "callimp WideCharToMultiByte") == 0 ||
+        wz_has(text, n, "call __zincar_win_probe") == 0 ||
+        tst_write_n(cas, text, n, env) != 0) { return 0; }
+    put64(av, zas);
+    put64(av + 8, cas);
+    put64(av + 24, 0);
+    let a = tst_capture(av, env, image, CAP - 1);
+    if (tst_code(a) != 0 || tst_len(a) < PE_MIN ||
+        get64(image + 160) != reserve || get64(image + 168) != 65536 ||
+        tst_write_n(exe, image, tst_len(a), env) != 0) { return 0; }
+    put64(av, py);
+    put64(av + 8, "tools/pecheck.py");
+    put64(av + 16, exe);
+    let check = tst_capture_all(av, env, image, CAP - 1);
+    if (tst_code(check) != 0 || wz_has(image, tst_len(check), "PE-OK") == 0) {
+        tst_indent(image, tst_len(check));
+        return 0;
+    }
+    return 1;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: windows.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(64);
+    tst_cat(tflag, "--target=", "windows-x86_64");
+
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "hello.cas");
+    let exe = alloc(1024);
+    tst_path(exe, scratch, "hello.exe");
+    let srcp = alloc(1024);
+    tst_path(srcp, scratch, "win_args.zcr");
+    let cas2 = alloc(1024);
+    tst_path(cas2, scratch, "win_args.cas");
+    let exe2 = alloc(1024);
+    tst_path(exe2, scratch, "win_args.exe");
+
+    let buf = alloc(CAP);
+    let outb = alloc(CAP);
+    let av = alloc(12 * 8);
+
+    tst_out("[1/6] backend: hello.zcr -> Windows .cas\n");
+    put64(av + 0, z1);
+    put64(av + 8, "examples/hello.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let r = tst_capture(av, env, buf, CAP - 1);
+    var ok = 0;
+    if (tst_code(r) == 0) {
+        let n = tst_len(r);
+        if (wz_has(buf, n, ".import KERNEL32.dll") == 1 &&
+            wz_has(buf, n, "callimp ExitProcess") == 1 &&
+            wz_has(buf, n, "__zincar_win_write") == 1) {
+            if (tst_write_n(cas, buf, n, env) == 0) { ok = 1; }
+        }
+    }
+    if (ok == 1) {
+        wz_ok(st, "Win64 assembly has the import table and the sys_write helper");
+    } else {
+        wz_bad(st, "windows backend did not produce the expected .cas");
+        tst_indent(buf, tst_len(r));
+    }
+
+    tst_out("[2/6] native assembler: .cas -> PE32+, and the Python reference agrees except for stack reserve\n");
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let nr = tst_capture(av, env, buf, CAP - 1);
+    var nat_ok = 0;
+    if (tst_code(nr) == 0 && tst_len(nr) > PE_MIN) {
+        if (tst_write_n(exe, buf, tst_len(nr), env) == 0 && tst_chmod_x(exe) == 0) { nat_ok = 1; }
+    }
+    if (nat_ok == 1) {
+        wz_ok(st, "zincar-as wrote the PE image");
+    } else {
+        wz_bad(st, "zincar-as did not write the PE image");
+        tst_indent(buf, tst_len(nr));
+    }
+
+    let refcas = alloc(1024);
+    tst_path(refcas, scratch, "hello.ref.cas");
+    let stackline = ".stack 32\n";
+    let sn = zcr_strlen(stackline);
+    let cn = tst_read(cas, buf, CAP - 1);
+    let ref_ok = cn > sn && tst_eq(buf, sn, stackline, sn) &&
+                 tst_write_n(refcas, buf + sn, cn - sn, env) == 0;
+
+    let pyexe = alloc(1024);
+    tst_path(pyexe, scratch, "hello.ref.exe");
+    put64(av + 0, py);
+    put64(av + 8, "asm0/zincaras.py");
+    put64(av + 16, refcas);
+    put64(av + 24, tflag);
+    put64(av + 32, "-o");
+    put64(av + 40, pyexe);
+    put64(av + 48, 0);
+    if (nat_ok == 1 && ref_ok && tst_run_quiet(av, env) == 0 && sys_access(pyexe, 0) == 0 &&
+        wz_same_file(exe, pyexe) != 0) {
+        wz_ok(st, "asm0/pe.py and zincar-as agree except for the verified stack reserve");
+    } else {
+        wz_bad(st, "the native PE and the Python reference differ");
+    }
+
+    tst_out("[3/6] PE structure + imports + relocations\n");
+    put64(av + 0, py);
+    put64(av + 8, "tools/pecheck.py");
+    put64(av + 16, exe);
+    put64(av + 24, "--run");
+    put64(av + 32, 0);
+    let pr = tst_capture_all(av, env, outb, CAP - 1);
+    let pn = tst_len(pr);
+    if (tst_code(pr) == 0 && wz_has(outb, pn, "PE-OK") == 1) {
+        wz_ok(st, "PE32+ headers, KERNEL32 imports and DIR64 relocations are valid");
+        if (wz_has(outb, pn, "RUNTIME-OK") == 1) {
+            wz_ok(st, "Wine executed the PE and printed hello, zincar");
+        } else if (wz_has(outb, pn, "RUNTIME-SKIP") == 1) {
+            tst_out("  \x1b[33m~\x1b[0m runtime execution not verified: wine/wine64 not found\n");
+        } else {
+            wz_bad(st, "pecheck did not report a runtime result");
+        }
+    } else {
+        wz_bad(st, "PE validation failed");
+        tst_out("      ");
+        tst_indent(outb, pn);
+    }
+
+    tst_out("[4/6] Win64 ABI: six arguments use four registers + two stack slots\n");
+    let src = "fn add6(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) i64 {\n    return a + b + c + d + e + f;\n}\nfn main() i64 {\n    return add6(1, 2, 3, 4, 5, 6);\n}\n";
+    var abi_ok = 0;
+    if (tst_write_str(srcp, src, env) == 0) {
+        put64(av + 0, z1);
+        put64(av + 8, srcp);
+        put64(av + 16, tflag);
+        put64(av + 24, 0);
+        let ar = tst_capture(av, env, buf, CAP - 1);
+        if (tst_code(ar) == 0) {
+            let an = tst_len(ar);
+            if (wz_has(buf, an, "sub rsp, 48") == 1 &&
+                wz_has(buf, an, "mov [rsp+32], rax") == 1 &&
+                wz_has(buf, an, "mov [rsp+40], rax") == 1 &&
+                wz_has(buf, an, "mov rax, [rbp+48]") == 1 &&
+                wz_has(buf, an, "mov rax, [rbp+56]") == 1) {
+                if (tst_write_n(cas2, buf, an, env) == 0) { abi_ok = 1; }
+            }
+        }
+    }
+    if (abi_ok == 1) {
+        wz_ok(st, "caller shadow space + 5th/6th arguments and callee rbp+48/rbp+56 agree");
+        put64(av + 0, zas);
+        put64(av + 8, cas2);
+        put64(av + 16, tflag);
+        put64(av + 24, 0);
+        let ar2 = tst_capture(av, env, buf, CAP - 1);
+        if (tst_code(ar2) == 0 && tst_write_n(exe2, buf, tst_len(ar2), env) == 0 &&
+            tst_chmod_x(exe2) == 0) {
+            put64(av + 0, py);
+            put64(av + 8, "tools/pecheck.py");
+            put64(av + 16, exe2);
+            put64(av + 24, "--run-exit=21");
+            put64(av + 32, 0);
+            let check = tst_capture_all(av, env, outb, CAP - 1);
+            if (tst_code(check) == 0 && wz_has(outb, tst_len(check), "RUNTIME-OK") == 1) {
+                wz_ok(st, "Wine ran the six-argument call and returned 21");
+            } else if (tst_code(check) == 0 && wz_has(outb, tst_len(check), "RUNTIME-SKIP") == 1) {
+                tst_out("  [33m~[0m six-argument runtime not verified: wine/wine64 not found\n");
+            } else {
+                wz_bad(st, "six-argument PE failed under Wine");
+                tst_indent(outb, tst_len(check));
+            }
+        } else {
+            wz_bad(st, "could not assemble the six-argument PE");
+        }
+    } else {
+        wz_bad(st, "Win64 argument layout is not the expected shape");
+    }
+
+    tst_out("[5/6] cross-build the Windows compiler, assembler and native probe\n");
+    if (wz_cross(z1, zas, py, env, "compiler/main.zcr", cas, exe, tflag, "--stack=compiler", 335544320)) {
+        wz_ok(st, "Windows compiler PE");
+    } else { wz_bad(st, "Windows compiler cross build"); }
+    if (wz_cross(z1, zas, py, env, "compiler/as.zcr", cas, exe, tflag, "--stack=compiler", 335544320)) {
+        wz_ok(st, "Windows assembler PE");
+    } else { wz_bad(st, "Windows assembler cross build"); }
+    if (wz_cross(z1, zas, py, env, "tests/windows_probe.zcr", cas, exe, tflag, "--stack=48MiB", 50331648)) {
+        wz_ok(st, "parameterized entry, large frames and filesystem probe PE");
+    } else { wz_bad(st, "native probe cross build"); }
+
+    if (wz_cross(z1, zas, py, env, "tests/windows_dir.zcr", cas, exe, tflag, 0, 33554432)) {
+        wz_ok(st, "no-argument entry and Win64 directory cursor imports");
+    } else { wz_bad(st, "Windows directory probe cross build"); }
+
+    tst_out("[6/6] unsupported POSIX operations fail before assembly emission\n");
+    var rejected = 0;
+    if (tst_write_str(srcp, "fn main() { return sys_fork(); }\n", env) == 0) {
+        put64(av, z1);
+        put64(av + 8, srcp);
+        put64(av + 16, tflag);
+        put64(av + 24, 0);
+        let err = tst_capture_all(av, env, buf, CAP - 1);
+        if (tst_code(err) == 1 &&
+            wz_has(buf, tst_len(err), "syscall fork is not supported on windows-x86_64") &&
+            wz_has(buf, tst_len(err), ".import") == 0) { rejected = 1; }
+    }
+    if (rejected) { wz_ok(st, "fork rejected; no partial assembly"); }
+    else { wz_bad(st, "missing fork diagnostic or partial assembly"); }
+
+    return tst_summary(st, "S8C-WINDOWS");
+}

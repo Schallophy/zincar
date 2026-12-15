@@ -1,0 +1,31 @@
+; semi.cas — a `;` inside a string must not be eaten as a comment
+;
+; This is a regression case: comment stripping used to be `line.split(';', 1)[0]`, which did not
+; recognize quotes. So `.ascii ";"` was cut in half into `.ascii "`, and since `"` both
+; starts and ends with a quote, validation passed, unescaping gave an empty string, and the
+; string **silently vanished** from the data section, so every later label was misplaced
+;
+; — no error, just every string pointing at someone else's content.
+; Here we write two one-byte strings and print each: this proves ";" survived and that the
+
+    mov eax, 1              ; write(1, ";", 1)
+    mov edi, 1
+    mov esi, semi
+    mov edx, 1
+    syscall
+
+    mov eax, 1              ; write(1, "!", 1)
+    mov edi, 1
+    mov esi, bang
+    mov edx, 1
+    syscall
+
+    mov eax, 60
+    xor edi, edi
+    syscall
+
+.data
+semi:
+    .ascii ";\0"
+bang:
+    .ascii "!\0"

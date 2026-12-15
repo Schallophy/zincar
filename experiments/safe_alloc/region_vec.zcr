@@ -1,0 +1,30 @@
+// Reserve space for the input and one i64 per byte, including both headers.
+include "../../lib/vec.zcr";
+include "region_io.zcr";
+
+fn main() i64 {
+    let raw: [REGION_HDR + INPUT_CAP + VEC_HDR + INPUT_CAP * sizeof(i64)]u8 = [];
+    let r = region_init(raw);
+
+    let src = read_region(r);
+    let n = len(src);
+    // vec_new needs positive capacity even when the logical length is zero.
+    var cap = n;
+    if (cap == 0) { cap = 1; }
+    let v = vec_new(r, cap);
+    for (var i = 0; i < n; i = i + 1) {
+        vec_push(v, i * i);
+    }
+
+    var sum = 0;
+    for (var i = 0; i < vec_len(v); i = i + 1) {
+        sum = sum + vec_get(v, i);
+    }
+    unsafe {
+        zcr_putn(vec_len(v));
+        zcr_write_n(1, " ", 1);
+        zcr_putn(sum);
+        zcr_write_n(1, "\n", 1);
+    }
+    return 0;
+}

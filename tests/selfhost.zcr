@@ -1,0 +1,506 @@
+// selfhost.zcr — S3b: the IR text layer.
+//
+// Replaces tests/selfhost.sh. After the freeze Python's ir/printer.py is no
+// longer the reference. The judge is: golden canonical text for examples and
+// boundary cases, a lossless zincar-ir round trip, zincar-ir rejecting bad
+// input, and the capacity limit derived from limits.zcr.
+
+include "lib/suite.zcr";
+
+const OUT_CAP = 2097152;
+const GOLD_CAP = 2097152;
+const ERR_CAP = 65536;
+const CAS_CAP = 4194304;
+const CAP_BUF = 16777216;
+
+// ---------------------------------------------------------------------------
+// Suite-local helpers.
+
+fn sh_env(envb, env, path, update) i64 {
+    var q = tst_append(envb, 0, "PATH=");
+    q = tst_append(envb, q, path);
+    put8(envb + q, 0);
+    let p1 = q + 1;
+    put64(env, envb);
+    if (update != 0) {
+        q = tst_append(envb, p1, "UPDATE=1");
+        put8(envb + q, 0);
+        put64(env + 8, envb + p1);
+        put64(env + 16, 0);
+        return q + 1;
+    }
+    put64(env + 8, 0);
+    return p1;
+}
+
+fn sh_update(sp) i64 {
+    let argc = zcr_argc(sp);
+    let envp = sp + 16 + argc * 8;
+    var i = 0;
+    while (get64(envp + i * 8) != 0) {
+        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn sh_err(argv, envp, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return (127 << 32); }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        let devnull = sys_open("/dev/null", 1);
+        if (devnull >= 0) {
+            sys_dup2(devnull, 1);
+            if (devnull != 1) { sys_close(devnull); }
+        }
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tst_wait(pid) << 32) | total;
+}
+
+fn sh_set(dst, s) i64 {
+    let q = tst_append(dst, 0, s);
+    put8(dst + q, 0);
+    return q;
+}
+
+fn sh_line_start(p, n, at) i64 {
+    var i = at;
+    while (i > 0 && get8(p + i - 1) != 10) { i = i - 1; }
+    return i;
+}
+
+fn sh_line_end(p, n, at) i64 {
+    var i = at;
+    while (i < n && get8(p + i) != 10) { i = i + 1; }
+    return i;
+}
+
+fn sh_diff(got, n, want, m) {
+    var lim = n;
+    if (m < lim) { lim = m; }
+    var i = 0;
+    while (i < lim && get8(got + i) == get8(want + i)) { i = i + 1; }
+    var ln = 1;
+    var k = 0;
+    while (k < i) {
+        if (get8(got + k) == 10) { ln = ln + 1; }
+        k = k + 1;
+    }
+    tst_out("      first difference at line ");
+    tst_putn(ln);
+    tst_out("\n");
+    if (i < n) {
+        let s = sh_line_start(got, n, i);
+        let e = sh_line_end(got, n, s);
+        tst_out("      got:  ");
+        tst_outn(got + s, e - s);
+        tst_out("\n");
+    }
+    if (i < m) {
+        let s = sh_line_start(want, m, i);
+        let e = sh_line_end(want, m, s);
+        tst_out("      want: ");
+        tst_outn(want + s, e - s);
+        tst_out("\n");
+    }
+    return 0;
+}
+
+fn sh_golden(st, name, rel, got, n, env, update) i64 {
+    let gp = alloc(1024);
+    tst_cat(gp, "tests/golden/selfhost/", rel);
+    if (update != 0) {
+        if (tst_write_n(gp, got, n, env) != 0) {
+            tst_bad(st, "cannot update the golden");
+            return 0;
+        }
+        let d = alloc(1024);
+        tst_cat(d, name, ": golden updated");
+        tst_ok(st, d);
+        return 0;
+    }
+    let want = alloc(GOLD_CAP);
+    let m = tst_read(gp, want, GOLD_CAP - 1);
+    if (m < 0) {
+        let d = alloc(1024);
+        tst_cat(d, name, ": missing golden");
+        tst_bad(st, d);
+        return 0;
+    }
+    if (tst_eq(got, n, want, m) == 1) {
+        tst_ok(st, name);
+        return 0;
+    }
+    let d = alloc(1024);
+    tst_cat(d, name, ": differs from golden");
+    tst_bad(st, d);
+    sh_diff(got, n, want, m);
+    return 0;
+}
+
+fn sh_shell(st, tools, scratch, src, out, env, tflag) i64 {
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "s.cas");
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    // These compiler stages use the 64 MiB IR arena, not the app stack.
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    let buf = alloc(CAS_CAP);
+    let r = tst_capture_all(av, env, buf, CAS_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "compiler/irprint.zcr or seed tool build failed");
+        tst_indent(buf, tst_len(r));
+        return 0;
+    }
+    let cn = tst_len(r);
+    if (tst_write_n(cas, buf, cn, env) != 0) {
+        tst_bad(st, "cannot write the assembly");
+        return 0;
+    }
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let r2 = tst_capture_all(aav, env, buf, CAS_CAP - 1);
+    if (tst_code(r2) != 0) {
+        tst_bad(st, "failed to assemble zincar-ir");
+        tst_indent(buf, tst_len(r2));
+        return 0;
+    }
+    if (tst_write_n(out, buf, tst_len(r2), env) != 0 || tst_chmod_x(out) != 0) {
+        tst_bad(st, "cannot write zincar-ir");
+        return 0;
+    }
+    return 1;
+}
+
+fn sh_round(st, ir, file, name, rel, env, update, out, cap, errb, errcap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, ir);
+    put64(av + 8, file);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) != 0) {
+        let er = sh_err(av, env, errb, errcap);
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(name);
+        tst_out(": rejected: ");
+        tst_outn(errb, tst_first_line(errb, tst_len(er)));
+        tst_out("\n");
+        return 0;
+    }
+    sh_golden(st, name, rel, out, tst_len(r), env, update);
+    return 0;
+}
+
+fn sh_reject(st, ir, file, name, env, errb, errcap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, ir);
+    put64(av + 8, file);
+    put64(av + 16, 0);
+    let r = sh_err(av, env, errb, errcap);
+    if (tst_code(r) == 0) {
+        let d = alloc(1024);
+        tst_cat(d, name, ": accepted");
+        tst_bad(st, d);
+    } else {
+        tst_ok(st, name);
+    }
+    return 0;
+}
+
+fn sh_dec(p, n) i64 {
+    var i = 0;
+    while (i < n && (get8(p + i) == 32 || get8(p + i) == 10 || get8(p + i) == 13 || get8(p + i) == 9)) {
+        i = i + 1;
+    }
+    var v = 0;
+    while (i < n && get8(p + i) >= 48 && get8(p + i) <= 57) {
+        v = v * 10 + (get8(p + i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// A data string padded so the whole file is exactly size bytes.
+fn sh_capfile(path, size, env) i64 {
+    if (size <= 64 || size >= CAP_BUF) { return 1; }
+    let head = "data .x \"";
+    let tail = "\"\nfn main():\n  ret\n";
+    let buf = alloc(CAP_BUF);
+    var o = tst_append(buf, 0, head);
+    var pad = size - zcr_strlen(head) - zcr_strlen(tail);
+    while (pad > 0) {
+        put8(buf + o, 97);
+        o = o + 1;
+        pad = pad - 1;
+    }
+    o = tst_append(buf, o, tail);
+    return tst_write_n(path, buf, o, env);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: selfhost.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let python = zcr_argv(sp, 5);
+    let update = sh_update(sp);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(8192);
+    let env = alloc(24);
+    sh_env(envb, env, path, update);
+
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+    let ir = alloc(1024);
+    tst_path(ir, scratch, "zincar-ir");
+    let seed1 = alloc(1024);
+    tst_path(seed1, tools, "seed1");
+
+    let out = alloc(OUT_CAP);
+    let errb = alloc(ERR_CAP);
+    let rel = alloc(1024);
+
+    tst_out("[1/7] Build: seed1 / seed-as -> zincar-ir\n");
+    if (sh_shell(st, tools, scratch, "compiler/irprint.zcr", ir, env, tflag) == 0) {
+        return tst_summary(st, "S3B");
+    }
+    tst_ok(st, "compiler/irprint.zcr compiles successfully");
+
+    tst_out("[2/7] Round-trip: all examples .ir against golden\n");
+    let names = alloc(8 * 8);
+    put64(names + 0, "buf.ir");
+    put64(names + 8, "fib.ir");
+    put64(names + 16, "fib10.ir");
+    put64(names + 24, "hello.ir");
+    put64(names + 32, "loopalloc.ir");
+    put64(names + 40, "mem.ir");
+    put64(names + 48, "sum.ir");
+    put64(names + 56, "sum10.ir");
+    var i = 0;
+    while (i < 8) {
+        let name = get64(names + i * 8);
+        let file = alloc(1024);
+        tst_path(file, "examples", name);
+        sh_set(rel, "ir/");
+        var q = tst_append(rel, zcr_strlen(rel), name);
+        put8(rel + q, 0);
+        sh_round(st, ir, file, name, rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+        i = i + 1;
+    }
+
+    tst_out("[3/7] Scale: the compiler's own IR must also be lossless\n");
+    let selfz = alloc(1024);
+    tst_path(selfz, scratch, "self.ir");
+    let av = alloc(5 * 8);
+    put64(av + 0, seed1);
+    put64(av + 8, "compiler/irprint.zcr");
+    put64(av + 16, "--emit=ir");
+    put64(av + 24, 0);
+    let rself = tst_capture(av, env, out, OUT_CAP - 1);
+    if (tst_code(rself) != 0 || tst_write_n(selfz, out, tst_len(rself), env) != 0) {
+        tst_bad(st, "seed1 --emit=ir failed");
+        return tst_summary(st, "S3B");
+    }
+    sh_set(rel, "ir/self.ir");
+    sh_golden(st, "self.ir (front-end output)", rel, out, tst_len(rself), env, update);
+    sh_round(st, ir, selfz, "self.ir (zincar-ir round-trip)", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_out("[4/7] Normalize: collapse comments, whitespace, and escapes into a canonical form\n");
+    let noisy = alloc(1024);
+    tst_path(noisy, scratch, "noisy.ir");
+    let noisytext = "# Leading-line comment, not part of the grammar\n   data .s   \"a#b\\n\\x41\\\"\\\\\"\n\nfn f(p0, p1):    # A comment after the function header must be stripped\n\n\tL0:          # label\n  t0 = load1[p0 + -8]\n  store1[p1 + 0] = t0\n  t1 = alloca 32\n  t2 = global .s\n  call g(t2)\n  t3 = syscall write(t2, t1, 4)\n  ret\n";
+    tst_write_str(noisy, noisytext, env);
+    put64(av + 0, ir);
+    put64(av + 8, noisy);
+    put64(av + 16, 0);
+    let rn = tst_capture(av, env, out, OUT_CAP - 1);
+    if (tst_code(rn) != 0) {
+        let er = sh_err(av, env, errb, ERR_CAP - 1);
+        tst_out("  \x1b[31m✗\x1b[0m Canonical sample rejected: ");
+        tst_outn(errb, tst_first_line(errb, tst_len(er)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+    } else {
+        sh_set(rel, "canonical/noisy.ir");
+        sh_golden(st, "comments/whitespace/escapes collapse to a single canonical form", rel, out, tst_len(rn), env, update);
+    }
+
+    tst_out("[5/7] must-reject cases must be rejected\n");
+    let bad = alloc(1024);
+    tst_path(bad, scratch, "bad.ir");
+
+    tst_write_str(bad, "fn f():\nL0:\nL0:\n  ret\n", env);
+    sh_reject(st, ir, bad, "duplicate label", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "fn f():\n  jmp L9\n", env);
+    sh_reject(st, ir, bad, "Jump to an undefined label", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "fn f():\n  t0 = 1\n", env);
+    sh_reject(st, ir, bad, "function falls off the end", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "fn f():\nfn g():\n  ret\n", env);
+    sh_reject(st, ir, bad, "empty function", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "fn f():\n  t0 = syscall ioctl(1)\n  ret\n", env);
+    sh_reject(st, ir, bad, "unknown syscall", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "fn f():\n  t0 = global .nope\n  ret\n", env);
+    sh_reject(st, ir, bad, "undefined data symbol", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "data .s \"a\"\ndata .s \"b\"\nfn f():\n  ret\n", env);
+    sh_reject(st, ir, bad, "duplicate data symbol", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "fn f(p1):\n  ret\n", env);
+    sh_reject(st, ir, bad, "Parameters do not start from p0", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "t0 = 1\n", env);
+    sh_reject(st, ir, bad, "Instruction is outside the function", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "fn f():\n  ret\nfn f():\n  ret\n", env);
+    sh_reject(st, ir, bad, "Duplicate function definition", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "# only a comment\n", env);
+    sh_reject(st, ir, bad, "No function", env, errb, ERR_CAP - 1);
+
+    tst_write_str(bad, "fn f():\n  t0 = 99999999999999999999\n  ret\n", env);
+    sh_reject(st, ir, bad, "integer exceeds i64", env, errb, ERR_CAP - 1);
+
+    tst_out("[6/7] Boundaries of numbers and escapes\n");
+    let edge = alloc(1024);
+    tst_path(edge, scratch, "edge.ir");
+    tst_write_str(edge, "data .b \"\\x00\\x01\\x1f\\x7f\\x80\\xff A~\"\n\nfn f():\n  t0 = -9223372036854775807\n  t1 = 0 - 1\n  t2 = p0 >> 3\n  t3 = p0 << 3\n  t4 = p0 & 255\n  t5 = load[p0 + -9223372036854775807]\n  ret t0\n", env);
+    sh_set(rel, "ir/edge.ir");
+    sh_round(st, ir, edge, "extremes, bit operations, non-printable bytes", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_out("[7/7] IR text capacity limit\n");
+    let pyav = alloc(5 * 8);
+    put64(pyav + 0, python);
+    put64(pyav + 8, "-c");
+    put64(pyav + 16, "import sys; sys.path.insert(0,\".\"); from pathlib import Path; from limits.limits import load; print(load(Path(\"compiler/limits.zcr\"))[\"IR_TEXT_MAX\"])");
+    put64(pyav + 24, 0);
+    let pyout = alloc(4096);
+    let pr = tst_capture(pyav, env, pyout, 4095);
+    if (tst_code(pr) != 0) {
+        tst_bad(st, "cannot read IR_TEXT_MAX from limits.zcr");
+        return tst_summary(st, "S3B");
+    }
+    let cap = sh_dec(pyout, tst_len(pr));
+
+    let capok = alloc(1024);
+    tst_path(capok, scratch, "cap_ok.ir");
+    let capover = alloc(1024);
+    tst_path(capover, scratch, "cap_over.ir");
+    if (sh_capfile(capok, cap, env) != 0 || sh_capfile(capover, cap + 1, env) != 0) {
+        tst_bad(st, "cannot write the capacity fixtures");
+        return tst_summary(st, "S3B");
+    }
+
+    let cav = alloc(4 * 8);
+    put64(cav + 0, ir);
+    put64(cav + 8, capok);
+    put64(cav + 16, 0);
+    let cok = sh_err(cav, env, errb, ERR_CAP - 1);
+    if (tst_code(cok) == 0) {
+        let d = alloc(1024);
+        var dq = tst_cat(d, "Exactly ", "");
+        dq = tst_append_dec(d, zcr_strlen(d), cap);
+        dq = tst_append(d, dq, " bytes: accept");
+        put8(d + dq, 0);
+        tst_ok(st, d);
+    } else {
+        tst_bad(st, "exactly the limit was rejected");
+    }
+
+    put64(cav + 8, capover);
+    let cover = sh_err(cav, env, errb, ERR_CAP - 1);
+    let want = alloc(2048);
+    var wq = tst_append(want, 0, capover);
+    wq = tst_append(want, wq, ":1: error: IR text too large (limit ");
+    wq = tst_append_dec(want, wq, cap / 1048576);
+    wq = tst_append(want, wq, " MiB)\n");
+    put8(want + wq, 0);
+    if (tst_code(cover) == 0) {
+        tst_bad(st, "one byte over the limit was accepted");
+    } else if (tst_eq(errb, tst_len(cover), want, wq) == 1) {
+        tst_ok(st, "one byte over the limit: reject; diagnostic on the same line as the source");
+    } else {
+        tst_bad(st, "oversize diagnostic mismatch");
+    }
+
+    let wide = alloc(1024);
+    tst_path(wide, scratch, "wide.ir");
+    let wbuf = alloc(400000);
+    var wo = tst_append(wbuf, 0, "data .x \"");
+    var wp = 0;
+    while (wp < 300000) {
+        put8(wbuf + wo, 97);
+        wo = wo + 1;
+        wp = wp + 1;
+    }
+    wo = tst_append(wbuf, wo, "\"\n\nfn main():\n  ret\n");
+    if (tst_write_n(wide, wbuf, wo, env) != 0) {
+        tst_bad(st, "cannot write the wide fixture");
+        return tst_summary(st, "S3B");
+    }
+    let wav = alloc(4 * 8);
+    put64(wav + 0, ir);
+    put64(wav + 8, wide);
+    put64(wav + 16, 0);
+    let wr = tst_capture(wav, env, out, OUT_CAP - 1);
+    if (tst_code(wr) != 0) {
+        let er = sh_err(wav, env, errb, ERR_CAP - 1);
+        tst_out("  \x1b[31m✗\x1b[0m wide IR cannot be read back: ");
+        tst_outn(errb, tst_first_line(errb, tst_len(er)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+    } else if (tst_eq(out, tst_len(wr), wbuf, wo) == 1) {
+        let d = alloc(1024);
+        var dq = tst_cat(d, "IR output for valid source (", "");
+        dq = tst_append_dec(d, zcr_strlen(d), wo);
+        dq = tst_append(d, dq, " bytes > old 262144): reads back and round-trips losslessly");
+        put8(d + dq, 0);
+        tst_ok(st, d);
+    } else {
+        tst_bad(st, "wide IR read back, but the round trip differs");
+    }
+
+    return tst_summary(st, "S3B");
+}

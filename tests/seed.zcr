@@ -1,0 +1,472 @@
+// seed.zcr — S10: the frozen seed. Python compiles only seed/, and the rest of the
+// chain no longer needs it.
+//
+// Replaces tests/seed.sh.
+//
+// What this guards is not "can it compile something" but the capability boundary of the
+// Python side. Without seed/, cc/ would have to compile the latest syntax of compiler/ —
+// every new language feature would have to be implemented once more in Python. That is
+// a permanent second compiler, and the debt creeps back in quietly: nobody remembers on
+// the day a syntax is added that the Python side has to change too, until a cold build
+// breaks.
+//
+// Python only rebuilds seed/. The test runner passes the current compiler/assembler
+// built through the anchors; tests/bootstrap.zcr independently walks that chain.
+// This suite compares overlapping IR behavior and checks current generations agree
+// without trying to force the historical compiler to build live syntax or limits.
+
+include "lib/suite.zcr";
+include "lib/arm64_bridge.zcr";
+
+const CAP = 4194304;
+const ER_CAP = 65536;
+
+fn se_count_nl(buf, n) i64 {
+    var i = 0;
+    var c = 0;
+    while (i < n) {
+        if (get8(buf + i) == 10) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+// Run argv with stdout and stderr on separate pipes. Returns (code << 32) | stdout
+// length; the stderr length lands in stats+0.
+fn se_run_once(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
+    put64(stats, 0);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ofds) != 0) { return (127 << 32); }
+    if (sys_pipe(efds) != 0) { return (127 << 32); }
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(av), av, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    var total = 0;
+    while (total < ocap) {
+        let r = sys_read(orfd, obuf + total, ocap - total);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ecap) {
+        let r = sys_read(erfd, ebuf + et, ecap - et);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stats, et);
+    return (code << 32) | total;
+}
+
+fn se_run(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
+    var attempt = 0;
+    var r = 0;
+    while (attempt < 3) {
+        r = se_run_once(av, env, obuf, ocap, ebuf, ecap, stats);
+        if (tst_signaled(tst_code(r)) == 0) { return r; }
+        attempt = attempt + 1;
+    }
+    return r;
+}
+
+fn se_diag(ebuf, en) i64 {
+    var i = 0;
+    var line = 0;
+    while (i < en && line < 5) {
+        let s = i;
+        while (i < en && get8(ebuf + i) != 10) { i = i + 1; }
+        let e = i;
+        if (i < en) { i = i + 1; }
+        tst_out("      ");
+        tst_outn(ebuf + s, e - s);
+        tst_out("\n");
+        line = line + 1;
+    }
+    return 0;
+}
+
+// Compile src with tool and assemble the result with asm; leave an executable at out.
+fn se_build(tool, asm, tflag, src, cas, out, env, obuf, ocap, ebuf, ecap, stats) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, tool);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    var r = se_run(av, env, obuf, ocap, ebuf, ecap, stats);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(cas, obuf, tst_len(r), env) != 0) { return 1; }
+    put64(av + 0, asm);
+    put64(av + 8, cas);
+    r = se_run(av, env, obuf, ocap, ebuf, ecap, stats);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(out, obuf, tst_len(r), env) != 0) { return 1; }
+    return tst_chmod_x(out);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: seed.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let seed1 = alloc(1024);
+    tst_path(seed1, scratch, "seed1");
+    let seedas = alloc(1024);
+    tst_path(seedas, scratch, "seed-as");
+    let c1cas = alloc(1024);
+    tst_path(c1cas, scratch, "c1.cas");
+    let a1cas = alloc(1024);
+    tst_path(a1cas, scratch, "a1.cas");
+    let zincaras = alloc(1024);
+    tst_path(zincaras, tools, "zincar-as");
+    let zincar1 = alloc(1024);
+    tst_path(zincar1, tools, "zincar1");
+    let c2cas = alloc(1024);
+    tst_path(c2cas, scratch, "c2.cas");
+    let c3cas = alloc(1024);
+    tst_path(c3cas, scratch, "c3.cas");
+    let zincar2 = alloc(1024);
+    tst_path(zincar2, scratch, "zincar2");
+    let zincar3 = alloc(1024);
+    tst_path(zincar3, scratch, "zincar3");
+    let shacas = alloc(1024);
+    tst_path(shacas, scratch, "sha256.cas");
+    let shabin = alloc(1024);
+    tst_path(shabin, scratch, "sha256");
+    let fibcas = alloc(1024);
+    tst_path(fibcas, scratch, "fib.cas");
+    let fib = alloc(1024);
+    tst_path(fib, scratch, "fib");
+    let sub = alloc(1024);
+    tst_path(sub, scratch, "sub");
+    let runinpy = alloc(1024);
+    tst_path(runinpy, scratch, "runin.py");
+    let newfeatp = alloc(1024);
+    tst_path(newfeatp, scratch, "newfeat.zcr");
+
+    let obuf = alloc(CAP);
+    let obuf2 = alloc(CAP);
+    let ebuf = alloc(ER_CAP);
+    let stats = alloc(8);
+    put64(stats, 0);
+
+    let av = alloc(10 * 8);
+
+    tst_out("[1/5] Seed: cc/ can compile seed/ (Python's sole obligation)\n");
+    if (sys_access("seed", 0) != 0) {
+        tst_bad(st, "No seed/ directory -- the frozen snapshot does not exist");
+        return tst_summary(st, "S10");
+    }
+    put64(av + 0, py);
+    put64(av + 8, "zincarc");
+    put64(av + 16, "seed/main.zcr");
+    put64(av + 24, tflag);
+    put64(av + 32, "-o");
+    put64(av + 40, seed1);
+    put64(av + 48, 0);
+    var r = se_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "cc/ cannot compile seed/main.zcr -- the snapshot and the Python side have diverged");
+        se_diag(ebuf, get64(stats));
+        return tst_summary(st, "S10");
+    }
+    let as_src = boot_as_source(py, target, ".", "seed/as.zcr", scratch, env);
+    if (as_src == 0) {
+        tst_bad(st, "cannot prepare seed assembler");
+        return tst_summary(st, "S10");
+    }
+    put64(av + 16, as_src);
+    put64(av + 40, seedas);
+    r = se_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "cc/ cannot compile seed/as.zcr");
+        se_diag(ebuf, get64(stats));
+        return tst_summary(st, "S10");
+    }
+    tst_ok(st, "seed1 and seed-as are ready (cc/ compiled seed/)");
+
+    tst_out("[2/5] Current pair: tools rebuilt by the anchor chain\n");
+    if (sys_access(zincar1, 0) != 0 || sys_access(zincaras, 0) != 0) {
+        tst_bad(st, "missing current compiler/assembler from the test runner");
+        return tst_summary(st, "S10");
+    }
+    tst_ok(st, "current compiler and assembler are ready");
+
+    // Cross-generation capability only counts if it really crosses generations. Compare
+    // the two sources; zero difference means the criterion has degenerated into a tautology.
+    put64(av + 0, "/usr/bin/diff");
+    put64(av + 8, "seed");
+    put64(av + 16, "compiler");
+    put64(av + 24, 0);
+    r = se_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    var ndiff = 0;
+    var i = 0;
+    let dn = tst_len(r);
+    while (i < dn) {
+        if (get8(obuf + i) == 60 || get8(obuf + i) == 62) { ndiff = ndiff + 1; }
+        while (i < dn && get8(obuf + i) != 10) { i = i + 1; }
+        i = i + 1;
+    }
+    if (ndiff > 0) {
+        tst_out("  \x1b[32m✓\x1b[0m seed/ and compiler/ have diverged (");
+        tst_putn(ndiff);
+        tst_out(" line differences) -- cross-generation criterion is non-trivial\n");
+        put64(st, get64(st) + 1);
+    } else {
+        tst_out("  \x1b[33m!\x1b[0m seed/ and compiler/ are byte-for-byte identical: criterion degenerates to always true\n");
+        tst_out("      After re-baselining, add new features under compiler/ as soon as possible\n");
+        put64(st, get64(st) + 1);
+    }
+
+    // The live and historical stacks reserve different sizes; that is an ABI
+    // implementation detail, not an IR semantic difference.
+    tst_out("[3/5] Compare seed1 and zincar1 IR on their common subset\n");
+    let files = alloc(5 * 8);
+    put64(files + 0, "examples/fib.zcr");
+    put64(files + 8, "examples/wc.zcr");
+    put64(files + 16, "examples/bits.zcr");
+    if (tst_write_str(newfeatp, "struct Holder { s: []i64, n: i64 }\nfn sum(s: []i64) i64 {\n    var r = 0;\n    for (var i = 0; i < len(s); i = i + 1) { r = r + s[i]; }\n    return r;\n}\nfn tail(s: []i64) []i64 { return s[1..len(s)]; }\nfn pick(x: i64) i64 {\n    switch (x) {\n        case 1 { return 10; }\n        case 2, 3 { return 20; }\n        default { return 30; }\n    }\n    return 0;\n}\nfn main() i64 {\n    let a: [4]i64 = alloc(32);\n    for (var i = 0; i < 4; i = i + 1) { a[i] = i + 1; }\n    let s: []i64 = a;\n    let t: []i64 = s[1..3];\n    let u: []i64 = tail(t);       // slice return (sret)\n    let p: *i64 = ptr(t);\n    let z: []i64 = 0;\n    var extra = 0;\n    if (z == 0) { extra = 1; }\n    let h: *Holder = alloc(24);\n    h.s = u;\n    h.n = len(u);\n    h.s[0] = 9;                  // general lvalue chain: slice field element assignment\n    if (h.s == 0) { extra = extra + 100; }\n    return sum(t) + len(t) + p[0] + pick(2) + extra + h.s[0] + h.n;\n}\n", env) != 0) {
+        tst_bad(st, "cannot write the cross-generation fixture");
+        return tst_summary(st, "S10");
+    }
+    var k = 0;
+    while (k < 3) {
+        let f = get64(files + k * 8);
+        put64(av + 0, seed1);
+        put64(av + 8, f);
+        put64(av + 16, tflag);
+        put64(av + 24, "--emit=ir");
+        put64(av + 32, 0);
+        let r1 = se_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        let n1 = tst_len(r1);
+        var en1 = get64(stats);
+        put64(av + 0, zincar1);
+        let r2 = se_run(av, env, obuf2, CAP - 1, ebuf, ER_CAP - 1, stats);
+        let n2 = tst_len(r2);
+        let dmsg = alloc(1024);
+        if (tst_code(r1) != 0) {
+            var dp = tst_append(dmsg, 0, "seed1 cannot compile ");
+            dp = tst_append(dmsg, dp, f);
+            put8(dmsg + dp, 0);
+            tst_bad(st, dmsg);
+            se_diag(ebuf, en1);
+        } else if (tst_code(r2) != 0) {
+            var dp2 = tst_append(dmsg, 0, "zincar1 cannot compile ");
+            dp2 = tst_append(dmsg, dp2, f);
+            put8(dmsg + dp2, 0);
+            tst_bad(st, dmsg);
+            se_diag(ebuf, get64(stats));
+        } else if (tst_eq(obuf, n1, obuf2, n2) != 0) {
+            tst_out("  \x1b[32m✓\x1b[0m seed1 ≡ zincar1  (");
+            tst_out(f);
+            tst_out(")\n");
+            put64(st, get64(st) + 1);
+        } else {
+            tst_bad(st, "seed1 and zincar1 IR differs on the shared subset");
+        }
+        k = k + 1;
+    }
+
+    // newfeat exercises bounds checks. Since S18 the trap message carries the source
+    // location, so seed1 (old codegen) and zincar1 (new codegen) intentionally emit
+    // different diagnostics. Compare the executable behavior, not the bytes.
+    let nfseed = alloc(1024);
+    tst_path(nfseed, scratch, "newfeat-seed");
+    let nfnew = alloc(1024);
+    tst_path(nfnew, scratch, "newfeat-new");
+    if (se_build(seed1, zincaras, tflag, newfeatp, c1cas, nfseed, env,
+                 obuf, CAP - 1, ebuf, ER_CAP - 1, stats) != 0) {
+        tst_bad(st, "seed1 cannot build the new-feature behavior fixture");
+    } else if (se_build(zincar1, zincaras, tflag, newfeatp, a1cas, nfnew, env,
+                        obuf, CAP - 1, ebuf, ER_CAP - 1, stats) != 0) {
+        tst_bad(st, "zincar1 cannot build the new-feature behavior fixture");
+    } else {
+        let sav = alloc(2 * 8);
+        put64(sav + 0, nfseed);
+        put64(sav + 8, 0);
+        let cseed = tst_run_quiet(sav, env);
+        put64(sav + 0, nfnew);
+        let cnew = tst_run_quiet(sav, env);
+        if (cseed == cnew) {
+            tst_ok(st, "newfeat: seed1 and zincar1 behavior matches (trap diagnostics differ by design)");
+        } else {
+            tst_bad(st, "newfeat: seed1 and zincar1 behavior diverged");
+        }
+    }
+
+    tst_out("[4/5] Three-generation convergence: zincar1 -> zincar2 -> zincar3\n");
+    put64(av + 0, zincar1);
+    put64(av + 8, "compiler/main.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    r = se_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let c2n = tst_len(r);
+    if (tst_code(r) != 0 || tst_write_n(c2cas, obuf, c2n, env) != 0) {
+        tst_bad(st, "zincar1 cannot compile compiler/main.zcr");
+        return tst_summary(st, "S10");
+    }
+    put64(av + 0, zincaras);
+    put64(av + 24, 0);
+    put64(av + 8, c2cas);
+    r = se_run(av, env, obuf2, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) != 0 || tst_write_n(zincar2, obuf2, tst_len(r), env) != 0 ||
+        tst_chmod_x(zincar2) != 0) {
+        tst_bad(st, "zincar-as cannot assemble zincar2");
+        return tst_summary(st, "S10");
+    }
+    put64(av + 0, zincar2);
+    put64(av + 8, "compiler/main.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    r = se_run(av, env, obuf2, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let c3n = tst_len(r);
+    if (tst_code(r) != 0 || tst_write_n(c3cas, obuf2, c3n, env) != 0) {
+        tst_bad(st, "zincar2 cannot compile compiler/main.zcr");
+        return tst_summary(st, "S10");
+    }
+    put64(av + 0, zincaras);
+    put64(av + 24, 0);
+    put64(av + 8, c3cas);
+    r = se_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) != 0 || tst_write_n(zincar3, obuf, tst_len(r), env) != 0 ||
+        tst_chmod_x(zincar3) != 0) {
+        tst_bad(st, "zincar-as cannot assemble zincar3");
+        return tst_summary(st, "S10");
+    }
+
+    // obuf/obuf2 now hold the zincar3 binary and c3.cas, so re-read both cas files.
+    let m2 = tst_read(c2cas, obuf, CAP - 1);
+    let m3 = tst_read(c3cas, obuf2, CAP - 1);
+    if (m2 >= 0 && m3 >= 0 && tst_eq(obuf, m2, obuf2, m3) != 0) {
+        tst_ok(st, "Second and third generation assembly are byte-for-byte identical");
+    } else {
+        tst_bad(st, "The second and third generation assemblers differ");
+    }
+
+    var ok = 1;
+    if (se_build(zincar1, zincaras, tflag, "tools/sha256.zcr", shacas, shabin, env,
+                 obuf, CAP - 1, ebuf, ER_CAP - 1, stats) != 0) {
+        ok = 0;
+    }
+    let h1 = alloc(512);
+    let h2 = alloc(512);
+    let h3 = alloc(512);
+    if (ok != 0) {
+        put64(av + 0, shabin);
+        put64(av + 8, zincar1);
+        put64(av + 16, 0);
+        r = se_run(av, env, h1, 511, ebuf, ER_CAP - 1, stats);
+        if (tst_code(r) != 0) { ok = 0; }
+    }
+    if (ok != 0) {
+        put64(av + 8, zincar2);
+        r = se_run(av, env, h2, 511, ebuf, ER_CAP - 1, stats);
+        if (tst_code(r) != 0) { ok = 0; }
+    }
+    if (ok != 0) {
+        put64(av + 8, zincar3);
+        r = se_run(av, env, h3, 511, ebuf, ER_CAP - 1, stats);
+        if (tst_code(r) != 0) { ok = 0; }
+    }
+    if (ok != 0) {
+        let n1 = tst_trim_nl(h1, 511);
+        let n2 = tst_trim_nl(h2, 511);
+        let n3 = tst_trim_nl(h3, 511);
+        if (n1 == n2 && n2 == n3 && tst_eq(h1, n1, h2, n2) != 0 && tst_eq(h1, n1, h3, n3) != 0) {
+            tst_out("  \x1b[32m✓\x1b[0m Three generations have identical sha256: ");
+            tst_outn(h1, 16);
+            tst_out("…\n");
+            put64(st, get64(st) + 1);
+        } else {
+            tst_bad(st, "hash mismatch across the three generations");
+        }
+    } else {
+        tst_bad(st, "cannot compute the three-generation hashes");
+    }
+
+    tst_out("[5/5] the artifact actually works\n");
+    if (se_build(zincar3, zincaras, tflag, "examples/fib.zcr", fibcas, fib, env,
+                 obuf, CAP - 1, ebuf, ER_CAP - 1, stats) != 0) {
+        tst_bad(st, "zincar3 cannot build fib");
+        return tst_summary(st, "S10");
+    }
+    put64(av + 0, fib);
+    put64(av + 8, 0);
+    let code = tst_run_quiet(av, env);
+    if (code == 55) {
+        tst_ok(st, "fib exit code 55 produced by the third generation built from the seed");
+    } else {
+        tst_bad(st, "fib exit code is not 55");
+    }
+
+    // The seed must be compilable in the repository root ($RT resolves rt/zcr.zcr
+    // relative to cwd). Compiling in a subdirectory fails; that is pinned here, not a bug.
+    if (tst_write_str(runinpy, "import os, sys\nd = sys.argv[1]\ncmd = sys.argv[2]\nif not os.path.isabs(cmd):\n    cmd = os.path.abspath(cmd)\nos.chdir(d)\nos.execv(cmd, [cmd] + sys.argv[3:])\n", env) != 0) {
+        tst_bad(st, "cannot write the chdir helper");
+        return tst_summary(st, "S10");
+    }
+    put64(av + 0, py);
+    put64(av + 8, runinpy);
+    put64(av + 16, "seed");
+    put64(av + 24, py);
+    put64(av + 32, "../zincarc");
+    put64(av + 40, "main.zcr");
+    put64(av + 48, tflag);
+    put64(av + 56, "-o");
+    put64(av + 64, sub);
+    put64(av + 72, 0);
+    r = se_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let sn = get64(stats);
+    if (tst_code(r) == 0) {
+        tst_bad(st, "It also compiles in seed/ -- the cwd convention for $RT has changed");
+    } else if (sn > 0 && tst_find(ebuf, sn, "rt/zcr.zcr") >= 0) {
+        tst_ok(st, "The seed must be compiled in the root directory ($RT is resolved relative to the cwd)");
+    } else {
+        tst_bad(st, "Subdirectory build failed, but the cause is not $RT");
+        se_diag(ebuf, sn);
+    }
+
+    return tst_summary(st, "S10");
+}

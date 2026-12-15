@@ -1,0 +1,152 @@
+; Restricted Windows host for the frozen x86-64 tools, not the user runtime.
+; Internal calls stay SysV. Only this entry and the five I/O/exit adapters
+; call Win32 (32-byte shadow area, stack aligned at each external call).
+.import KERNEL32.dll CreateThread
+.import KERNEL32.dll WaitForSingleObject
+.import KERNEL32.dll ExitProcess
+.import KERNEL32.dll VirtualAlloc
+.import KERNEL32.dll GetCommandLineW
+.import SHELL32.dll CommandLineToArgvW
+.import KERNEL32.dll WideCharToMultiByte
+.import KERNEL32.dll GetStdHandle
+.import KERNEL32.dll CreateFileA
+.import KERNEL32.dll CloseHandle
+.import KERNEL32.dll ReadFile
+.import KERNEL32.dll WriteFile
+
+; The frozen compiler subtracts multi-MiB frames without Windows probes.
+; Give only this bootstrap thread its full historical stack as *commit*
+; (creation flags 0), not just reserve. Win32 owns and tracks the stack.
+_start:
+    and rsp, -16
+    sub rsp, 48
+    mov rcx, 0
+    mov rdx, @STACK_BYTES@
+    mov r8, __boot_thread
+    mov r9, 0
+    mov [rsp+32], 0
+    mov [rsp+40], 0
+    callimp CreateThread
+    test rax, rax
+    je __boot_failed
+    mov rcx, rax
+    mov edx, 4294967295
+    callimp WaitForSingleObject
+    ; The worker always exits the process. Returning here is an error.
+__boot_failed:
+    mov ecx, 126
+    callimp ExitProcess
+
+; Both tools take exactly: tool relative-ascii-input --target=...
+; hp = 64 KiB zeroed, followed by [3, "", input, target, 0, 0] and buffers.
+; No compiler needs argv[0] or the environment at this stage.
+__boot_thread:
+    and rsp, -16
+    sub rsp, 80
+    mov rcx, 0
+    mov rdx, 69632
+    mov r8, 12288
+    mov r9, 4
+    callimp VirtualAlloc
+    test rax, rax
+    je __boot_failed
+    mov rdi, rax
+    lea rsi, [rax+65536]
+    callimp GetCommandLineW
+    mov rcx, rax
+    lea rdx, [rsp+64]
+    callimp CommandLineToArgvW
+    test rax, rax
+    je __boot_failed
+    mov r12, rax
+    mov eax, [rsp+64]
+    cmp eax, 3
+    jne __boot_failed
+    mov [rsi], 3
+    lea rax, [rsi+48]
+    mov [rsi+8], rax
+    lea r13, [rsi+64]
+    lea r14, [rsi+16]
+    mov r15, 2
+__boot_arg:
+    add r12, 8
+    mov rcx, 65001
+    mov rdx, 0
+    mov r8, [r12]
+    mov r9, -1
+    mov [rsp+32], r13
+    mov [rsp+40], 256
+    mov [rsp+48], 0
+    mov [rsp+56], 0
+    callimp WideCharToMultiByte
+    test eax, eax
+    je __boot_failed
+    mov [r14], r13
+    add r14, 8
+    add r13, 256
+    sub r15, 1
+    jne __boot_arg
+    call main
+    mov ecx, eax
+    callimp ExitProcess
+
+__boot_exit:
+    sub rsp, 40
+    mov rcx, rdi
+    callimp ExitProcess
+
+; All source names and includes during these historical stages are ASCII
+; relative to the stage's working directory. No user paths are opened here.
+__boot_open:
+    sub rsp, 56
+    test rsi, rsi
+    jne __boot_failed
+    mov rcx, rdi
+    mov edx, 2147483648
+    mov r8, 1
+    mov r9, 0
+    mov [rsp+32], 3
+    mov [rsp+40], 128
+    mov [rsp+48], 0
+    callimp CreateFileA
+    add rsp, 56
+    ret
+
+__boot_close:
+    sub rsp, 40
+    mov rcx, rdi
+    callimp CloseHandle
+    test eax, eax
+    je __boot_failed
+    mov rax, 0
+    add rsp, 40
+    ret
+
+__boot_read:
+    sub rsp, 56
+    mov rcx, rdi
+    mov r8, rdx
+    mov rdx, rsi
+    lea r9, [rsp+40]
+    mov [rsp+32], 0
+    callimp ReadFile
+    jmp __boot_count
+
+__boot_write:
+    sub rsp, 56
+    mov [rsp+48], rdx
+    mov rcx, -10
+    sub rcx, rdi
+    callimp GetStdHandle
+    mov rcx, rax
+    mov rdx, rsi
+    mov r8, [rsp+48]
+    lea r9, [rsp+40]
+    mov [rsp+32], 0
+    callimp WriteFile
+__boot_count:
+    test eax, eax
+    je __boot_failed
+    mov eax, [rsp+40]
+    add rsp, 56
+    ret

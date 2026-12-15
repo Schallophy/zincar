@@ -1,0 +1,778 @@
+// loader.zcr — S3h: include expansion (the loader).
+//
+// Replaces tests/loader.sh. After the freeze the Python loader is no longer the
+// reference. The judge is: the golden expanded text, golden diagnostics (the
+// scratch dir is normalized to <TMP>), and dedup / self-reference / cycle / ..
+// checked case by case.
+
+include "lib/suite.zcr";
+
+const CAP_LIMIT = 524288; // live edition (spec/v0.md §7.4)
+const OUT_CAP = 1048576;
+const GOLD_CAP = 1048576;
+const ERR_CAP = 65536;
+const CAS_CAP = 4194304;
+const FILL_N = CAP_LIMIT / 2 + 8192;
+
+// ---------------------------------------------------------------------------
+// Suite-local helpers.
+
+fn ld_env(envb, env, path, update) i64 {
+    var q = tst_append(envb, 0, "PATH=");
+    q = tst_append(envb, q, path);
+    put8(envb + q, 0);
+    let p1 = q + 1;
+    put64(env, envb);
+    if (update != 0) {
+        q = tst_append(envb, p1, "UPDATE=1");
+        put8(envb + q, 0);
+        put64(env + 8, envb + p1);
+        put64(env + 16, 0);
+        return q + 1;
+    }
+    put64(env + 8, 0);
+    return p1;
+}
+
+fn ld_update(sp) i64 {
+    let argc = zcr_argc(sp);
+    let envp = sp + 16 + argc * 8;
+    var i = 0;
+    while (get64(envp + i * 8) != 0) {
+        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ld_err(argv, envp, buf, cap) i64 {
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return (127 << 32); }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        let devnull = sys_open("/dev/null", 1);
+        if (devnull >= 0) {
+            sys_dup2(devnull, 1);
+            if (devnull != 1) { sys_close(devnull); }
+        }
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        sys_execve(get64(argv), argv, envp);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    var total = 0;
+    while (total < cap) {
+        let n = sys_read(rfd, buf + total, cap - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    return (tst_wait(pid) << 32) | total;
+}
+
+fn ld_norm(buf, n, scratch) i64 {
+    let m = zcr_strlen(scratch);
+    var i = 0;
+    var o = 0;
+    while (i < n) {
+        if (i + m <= n && tst_eq(buf + i, m, scratch, m) == 1) {
+            o = tst_appendn(buf, o, "<TMP>", 5);
+            i = i + m;
+        } else {
+            put8(buf + o, get8(buf + i));
+            i = i + 1;
+            o = o + 1;
+        }
+    }
+    put8(buf + o, 0);
+    return o;
+}
+
+fn ld_set(dst, s) i64 {
+    let q = tst_append(dst, 0, s);
+    put8(dst + q, 0);
+    return q;
+}
+
+fn ld_line_start(p, n, at) i64 {
+    var i = at;
+    while (i > 0 && get8(p + i - 1) != 10) { i = i - 1; }
+    return i;
+}
+
+fn ld_line_end(p, n, at) i64 {
+    var i = at;
+    while (i < n && get8(p + i) != 10) { i = i + 1; }
+    return i;
+}
+
+fn ld_diff(got, n, want, m) {
+    var lim = n;
+    if (m < lim) { lim = m; }
+    var i = 0;
+    while (i < lim && get8(got + i) == get8(want + i)) { i = i + 1; }
+    var ln = 1;
+    var k = 0;
+    while (k < i) {
+        if (get8(got + k) == 10) { ln = ln + 1; }
+        k = k + 1;
+    }
+    tst_out("      first difference at line ");
+    tst_putn(ln);
+    tst_out("\n");
+    if (i < n) {
+        let s = ld_line_start(got, n, i);
+        let e = ld_line_end(got, n, s);
+        tst_out("      got:  ");
+        tst_outn(got + s, e - s);
+        tst_out("\n");
+    }
+    if (i < m) {
+        let s = ld_line_start(want, m, i);
+        let e = ld_line_end(want, m, s);
+        tst_out("      want: ");
+        tst_outn(want + s, e - s);
+        tst_out("\n");
+    }
+    return 0;
+}
+
+fn ld_golden(st, name, rel, got, n, env, update) i64 {
+    let gp = alloc(1024);
+    tst_cat(gp, "tests/golden/loader/", rel);
+    if (update != 0) {
+        if (tst_write_n(gp, got, n, env) != 0) {
+            tst_bad(st, "cannot update the golden");
+            return 0;
+        }
+        let d = alloc(1024);
+        tst_cat(d, name, ": golden updated");
+        tst_ok(st, d);
+        return 0;
+    }
+    let want = alloc(GOLD_CAP);
+    let m = tst_read(gp, want, GOLD_CAP - 1);
+    if (m < 0) {
+        let d = alloc(1024);
+        tst_cat(d, name, ": missing golden");
+        tst_bad(st, d);
+        return 0;
+    }
+    if (tst_eq(got, n, want, m) == 1) {
+        tst_ok(st, name);
+        return 0;
+    }
+    let d = alloc(1024);
+    tst_cat(d, name, ": differs from golden");
+    tst_bad(st, d);
+    ld_diff(got, n, want, m);
+    return 0;
+}
+
+fn ld_shell(st, tools, scratch, src, out, env, tflag) i64 {
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "s.cas");
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    let buf = alloc(CAS_CAP);
+    let r = tst_capture_all(av, env, buf, CAS_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "failed to build compiler/flat.zcr or the seed tool");
+        tst_indent(buf, tst_len(r));
+        return 0;
+    }
+    let cn = tst_len(r);
+    if (tst_write_n(cas, buf, cn, env) != 0) {
+        tst_bad(st, "cannot write the assembly");
+        return 0;
+    }
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let r2 = tst_capture_all(aav, env, buf, CAS_CAP - 1);
+    if (tst_code(r2) != 0) {
+        tst_bad(st, "failed to assemble zincar-flat");
+        tst_indent(buf, tst_len(r2));
+        return 0;
+    }
+    if (tst_write_n(out, buf, tst_len(r2), env) != 0 || tst_chmod_x(out) != 0) {
+        tst_bad(st, "cannot write zincar-flat");
+        return 0;
+    }
+    return 1;
+}
+
+// dst = dir + "/" + name + suffix (NUL-terminated).
+fn ld_path(dst, dir, name, suffix) i64 {
+    var p = tst_path(dst, dir, name);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+// Run the flat tool; write stdout to outpath (for later checks) and compare
+// with the golden. keep != 0 selects --keep-comments.
+// Large self-host files: compare a sha256 of the expanded output, not its full text.
+// The expansion itself is still written to outpath; only the golden is a one-line hash.
+fn ld_hash_flat(st, flat, sha, src, name, rel, env, update, outpath, out, cap, errb, errcap) i64 {
+    let av = alloc(3 * 8);
+    put64(av + 0, flat);
+    put64(av + 8, src);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) != 0) {
+        let er = ld_err(av, env, errb, errcap);
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(name);
+        tst_out(": rejected: ");
+        tst_outn(errb, tst_first_line(errb, tst_len(er)));
+        tst_out("\n");
+        return 0;
+    }
+    let n = tst_len(r);
+    if (tst_write_n(outpath, out, n, env) != 0) {
+        tst_bad(st, "cannot write the expanded output");
+        return 0;
+    }
+    let hav = alloc(3 * 8);
+    put64(hav + 0, sha);
+    put64(hav + 8, outpath);
+    put64(hav + 16, 0);
+    let hb = alloc(256);
+    let hr = tst_capture(hav, env, hb, 255);
+    if (tst_code(hr) != 0) {
+        tst_bad(st, "cannot hash the expanded output");
+        return 0;
+    }
+    let hn = tst_trim_nl(hb, tst_len(hr));
+    ld_golden(st, name, rel, hb, hn, env, update);
+    return 0;
+}
+
+fn ld_flat(st, flat, src, keep, outpath, name, rel, env, update, out, cap, errb, errcap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, flat);
+    if (keep != 0) {
+        put64(av + 8, "--keep-comments");
+        put64(av + 16, src);
+        put64(av + 24, 0);
+    } else {
+        put64(av + 8, src);
+        put64(av + 16, 0);
+    }
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) != 0) {
+        let er = ld_err(av, env, errb, errcap);
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(name);
+        tst_out(": rejected: ");
+        tst_outn(errb, tst_first_line(errb, tst_len(er)));
+        tst_out("\n");
+        return 0;
+    }
+    let n = tst_len(r);
+    if (tst_write_n(outpath, out, n, env) != 0) {
+        tst_bad(st, "cannot write the expanded output");
+        return 0;
+    }
+    ld_golden(st, name, rel, out, n, env, update);
+    return 0;
+}
+
+fn ld_reject(st, flat, src, name, rel, scratch, env, update, out, cap, errb, errcap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, flat);
+    put64(av + 8, src);
+    put64(av + 16, 0);
+    let r = ld_err(av, env, errb, errcap);
+    if (tst_code(r) == 0) {
+        let d = alloc(1024);
+        tst_cat(d, name, ": accepted");
+        tst_bad(st, d);
+        return 0;
+    }
+    let n = ld_norm(errb, tst_len(r), scratch);
+    ld_golden(st, name, rel, errb, n, env, update);
+    return 0;
+}
+
+fn ld_count_nl(p, n) i64 {
+    var c = 0;
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) == 10) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+// 1-based byte column of tok on line ln, or 0.
+fn ld_col(p, n, ln, tok) i64 {
+    var line = 1;
+    var s = 0;
+    var i = 0;
+    while (i < n && line < ln) {
+        if (get8(p + i) == 10) {
+            line = line + 1;
+            s = i + 1;
+        }
+        i = i + 1;
+    }
+    if (line != ln) { return 0; }
+    var e = s;
+    while (e < n && get8(p + e) != 10) { e = e + 1; }
+    let at = tst_find_from(p, s, e, tok);
+    if (at < 0) { return 0; }
+    return at - s + 1;
+}
+
+fn ld_commentfill(path, n, env) i64 {
+    if (n < 64 || n > FILL_N) { return 1; }
+    let buf = alloc(FILL_N);
+    var o = tst_append(buf, 0, "// ");
+    var i = 4;
+    while (i < n - 1) {
+        put8(buf + o, 120);
+        o = o + 1;
+        i = i + 1;
+    }
+    put8(buf + o, 10);
+    o = o + 1;
+    return tst_write_n(path, buf, o, env);
+}
+
+fn ld_codefill(path, n, prefix, env) i64 {
+    if (n < 64 || n > FILL_N) { return 1; }
+    let buf = alloc(FILL_N);
+    var o = tst_append(buf, 0, prefix);
+    o = tst_append(buf, o, "fn pad() { return");
+    let tail = "0;\n}\n";
+    var pad = n - o - zcr_strlen(tail);
+    while (pad > 0) {
+        put8(buf + o, 32);
+        o = o + 1;
+        pad = pad - 1;
+    }
+    o = tst_append(buf, o, tail);
+    return tst_write_n(path, buf, o, env);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: loader.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let update = ld_update(sp);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(8192);
+    let env = alloc(24);
+    ld_env(envb, env, path, update);
+
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+    let flat = alloc(1024);
+    tst_path(flat, scratch, "zincar-flat");
+    let sha = alloc(1024);
+    tst_path(sha, scratch, "sha256");
+
+    let out = alloc(OUT_CAP);
+    let errb = alloc(ERR_CAP);
+    let got = alloc(1024);
+    tst_path(got, scratch, "got.out");
+    let gotkeep = alloc(1024);
+    tst_path(gotkeep, scratch, "got.keep");
+
+    tst_out("[1/6] Build: seed1 / seed-as -> zincar-flat\n");
+    if (ld_shell(st, tools, scratch, "compiler/flat.zcr", flat, env, tflag) == 0) {
+        return tst_summary(st, "S3H");
+    }
+    tst_ok(st, "compiler/flat.zcr compiled successfully");
+    if (ld_shell(st, tools, scratch, "tools/sha256.zcr", sha, env, tflag) == 0) {
+        return tst_summary(st, "S3H");
+    }
+    tst_ok(st, "tools/sha256.zcr compiled successfully");
+
+    tst_out("[2/6] all source files: expansion result vs golden\n");
+    let examples = alloc(7 * 8);
+    put64(examples + 0, "bits.zcr");
+    put64(examples + 8, "fib.zcr");
+    put64(examples + 16, "gcd.zcr");
+    put64(examples + 24, "hello.zcr");
+    put64(examples + 32, "logic.zcr");
+    put64(examples + 40, "sum.zcr");
+    put64(examples + 48, "wc.zcr");
+    let rel = alloc(1024);
+
+    var i = 0;
+    while (i < 7) {
+        let name = get64(examples + i * 8);
+        let file = alloc(1024);
+        tst_path(file, "examples", name);
+        var q = tst_cat(rel, "flat/", name);
+        q = tst_append(rel, q, ".flat");
+        put8(rel + q, 0);
+        ld_flat(st, flat, file, 0, got, name, rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+        i = i + 1;
+    }
+
+    let zincar = alloc(27 * 8);
+    put64(zincar + 0, "as.zcr");
+    put64(zincar + 8, "as_arm64.zcr");
+    put64(zincar + 16, "asmprint.zcr");
+    put64(zincar + 24, "astdump.zcr");
+    put64(zincar + 32, "backend.zcr");
+    put64(zincar + 40, "backend_arm64.zcr");
+    put64(zincar + 48, "backend_llvm.zcr");
+    put64(zincar + 56, "codegen.zcr");
+    put64(zincar + 64, "dce.zcr");
+    put64(zincar + 72, "diag.zcr");
+    put64(zincar + 80, "emit.zcr");
+    put64(zincar + 88, "flat.zcr");
+    put64(zincar + 96, "gen.zcr");
+    put64(zincar + 104, "ind.zcr");
+    put64(zincar + 112, "inline.zcr");
+    put64(zincar + 120, "ir.zcr");
+    put64(zincar + 128, "irprint.zcr");
+    put64(zincar + 136, "lex.zcr");
+    put64(zincar + 144, "lexer.zcr");
+    put64(zincar + 152, "licm.zcr");
+    put64(zincar + 160, "limits.zcr");
+    put64(zincar + 168, "loader.zcr");
+    put64(zincar + 176, "main.zcr");
+    put64(zincar + 184, "opt.zcr");
+    put64(zincar + 192, "parser.zcr");
+    put64(zincar + 200, "regalloc.zcr");
+    put64(zincar + 208, "backend_windows.zcr");
+
+    i = 0;
+    while (i < 27) {
+        let name = get64(zincar + i * 8);
+        let file = alloc(1024);
+        tst_path(file, "compiler", name);
+        var q = tst_cat(rel, "flat/", name);
+        q = tst_append(rel, q, ".sha256");
+        put8(rel + q, 0);
+        ld_hash_flat(st, flat, sha, file, name, rel, env, update, got, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+        i = i + 1;
+    }
+
+    let rtz = alloc(1024);
+    tst_path(rtz, "rt", "zcr.zcr");
+    ld_set(rel, "flat/zcr.zcr.flat");
+    ld_flat(st, flat, rtz, 0, got, "zcr.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_out("[3/6] Forms: dedup / self-reference / comments / strings / ..\n");
+    let up = alloc(1024);
+    tst_path(up, scratch, "up");
+    tst_mkdir(up);
+    let sub = alloc(1024);
+    tst_path(sub, up, "sub");
+    tst_mkdir(sub);
+    let fdir = alloc(1024);
+    tst_path(fdir, scratch, "f");
+    tst_mkdir(fdir);
+
+    let p = alloc(1024);
+    ld_path(p, up, "leaf.zcr", "");
+    tst_write_str(p, "LEAF\n", env);
+    ld_path(p, sub, "a.zcr", "");
+    tst_write_str(p, "A1\ninclude \"../leaf.zcr\";\nA2\n", env);
+    ld_path(p, sub, "b.zcr", "");
+    tst_write_str(p, "B1\ninclude \"../../up/leaf.zcr\";\nB2\n", env);
+    let a_src = alloc(1024);
+    ld_path(a_src, sub, "a.zcr", "");
+    ld_set(rel, "flat/up-sub-a.flat");
+    ld_flat(st, flat, a_src, 0, got, ".. go up one level", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let b_src = alloc(1024);
+    ld_path(b_src, sub, "b.zcr", "");
+    ld_set(rel, "flat/up-sub-b.flat");
+    ld_flat(st, flat, b_src, 0, got, ".. go back twice then enter", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let L = alloc(1024);
+    ld_path(L, fdir, "L.zcr", "");
+    tst_write_str(L, "L\n", env);
+    ld_path(p, fdir, "D1.zcr", "");
+    tst_write_str(p, "include \"L.zcr\";\nB\n", env);
+    ld_path(p, fdir, "D2.zcr", "");
+    tst_write_str(p, "include \"L.zcr\";\nC\n", env);
+    let diamond = alloc(1024);
+    ld_path(diamond, fdir, "diamond.zcr", "");
+    tst_write_str(diamond, "include \"D1.zcr\";\ninclude \"D2.zcr\";\n", env);
+    ld_set(rel, "flat/f-diamond.flat");
+    ld_flat(st, flat, diamond, 0, got, "Diamond dependency: L is expanded only once", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let self = alloc(1024);
+    ld_path(self, fdir, "self.zcr", "");
+    tst_write_str(self, "S1\ninclude \"self.zcr\";\nS2\n", env);
+    ld_set(rel, "flat/f-self.flat");
+    ld_flat(st, flat, self, 0, got, "Self-reference: no error, occupies one blank line", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let twice = alloc(1024);
+    ld_path(twice, fdir, "twice.zcr", "");
+    tst_write_str(twice, "include \"L.zcr\";\ninclude \"L.zcr\";\n", env);
+    ld_set(rel, "flat/f-twice.flat");
+    ld_flat(st, flat, twice, 0, got, "Including the same file twice", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let odd = alloc(1024);
+    ld_path(odd, fdir, "odd.zcr", "");
+    tst_write_str(odd, "  include \"L.zcr\";   // indentation + end-of-line comment\n", env);
+    ld_set(rel, "flat/f-odd.flat");
+    ld_flat(st, flat, odd, 0, got, "indent and trailing comments", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let strf = alloc(1024);
+    ld_path(strf, fdir, "str.zcr", "");
+    tst_write_str(strf, "let s = \"include \\\"x.zcr\\\";\";\n", env);
+    ld_set(rel, "flat/f-str.flat");
+    ld_flat(st, flat, strf, 0, got, "include in string literals is not expanded", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let nonl = alloc(1024);
+    ld_path(nonl, fdir, "nonl.zcr", "");
+    tst_write_str(nonl, "a\nb", env);
+    ld_set(rel, "flat/f-nonl.flat");
+    ld_flat(st, flat, nonl, 0, got, "no newline at end", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let emptyf = alloc(1024);
+    ld_path(emptyf, fdir, "empty.zcr", "");
+    tst_write_str(emptyf, "", env);
+    ld_set(rel, "flat/f-empty.flat");
+    ld_flat(st, flat, emptyf, 0, got, "empty file", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let str2 = alloc(1024);
+    ld_path(str2, fdir, "str2.zcr", "");
+    tst_write_str(str2, "let a = \"http://x // not a comment\";\nlet b = \"/* not a comment */\";\nlet c = 1; // real comment\nlet d = \"q \\\" // still string\";\nlet e = \"\\\\\"; // tail\nlet f = \"\\x2f\\x2f\";\n", env);
+    ld_set(rel, "flat/f-str2.flat");
+    ld_flat(st, flat, str2, 0, got, "// and /* inside strings are not stripped", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ld_set(rel, "flat/f-str2keep.flat");
+    ld_flat(st, flat, str2, 1, gotkeep, "// and /* inside strings: --keep-comments", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let a = alloc(OUT_CAP);
+    let b = alloc(OUT_CAP);
+    let na = tst_read(got, a, OUT_CAP - 1);
+    let nb = tst_read(gotkeep, b, OUT_CAP - 1);
+    if (na >= 0 && nb >= 0 && tst_eq(a, na, b, nb) == 1) {
+        tst_bad(st, "Default output is the same as --keep-comments (comments are not stripped)");
+    } else {
+        tst_ok(st, "Strip comments by default; --keep-comments preserves them");
+    }
+
+    let block = alloc(1024);
+    ld_path(block, fdir, "block.zcr", "");
+    tst_write_str(block, "A1\n/* this\n   spans\n   lines */\nA2\n", env);
+    ld_set(rel, "flat/f-block.flat");
+    ld_flat(st, flat, block, 0, got, "Multi-line block comment: entire line becomes blank", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let bn = tst_read(got, a, OUT_CAP - 1);
+    let srcn = tst_read(block, b, OUT_CAP - 1);
+    if (ld_count_nl(a, bn) == ld_count_nl(b, srcn)) {
+        tst_ok(st, "Comments do not reduce line count");
+    } else {
+        tst_bad(st, "Line count changed");
+    }
+
+    let incleaf = alloc(1024);
+    ld_path(incleaf, fdir, "inc-leaf.zcr", "");
+    tst_write_str(incleaf, "LEAF-INC\n", env);
+    let inblock = alloc(1024);
+    ld_path(inblock, fdir, "inblock.zcr", "");
+    tst_write_str(inblock, "top\n/*\ninclude \"inc-leaf.zcr\";\n*/\nbottom\n", env);
+    ld_set(rel, "flat/f-inblock.flat");
+    ld_flat(st, flat, inblock, 0, got, "include inside block comments is not expanded", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let inbuf = tst_read(got, a, OUT_CAP - 1);
+    if (tst_find(a, inbuf, "LEAF-INC") >= 0) {
+        tst_bad(st, "include inside block comment was expanded");
+    } else {
+        tst_ok(st, "include inside block comment was not expanded");
+    }
+
+    let mid = alloc(1024);
+    ld_path(mid, fdir, "mid.zcr", "");
+    tst_write_str(mid, "let aa = 1;/* xx */let bb = 22;\nlet cc = 3;  /* yy */  let dd = 4;\n", env);
+    ld_set(rel, "flat/f-mid.flat");
+    ld_flat(st, flat, mid, 0, got, "inline block comment: pad spaces, keep columns", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let mn = tst_read(mid, a, OUT_CAP - 1);
+    let on = tst_read(got, b, OUT_CAP - 1);
+    var sc = ld_col(a, mn, 1, "bb");
+    var oc = ld_col(b, on, 1, "bb");
+    if (sc == oc && sc != 0) {
+        tst_ok(st, "Line 1 column bb unchanged");
+    } else {
+        tst_bad(st, "Move at line 1, column bb");
+    }
+    sc = ld_col(a, mn, 2, "dd");
+    oc = ld_col(b, on, 2, "dd");
+    if (sc == oc && sc != 0) {
+        tst_ok(st, "Line 2 column dd unchanged");
+    } else {
+        tst_bad(st, "Move at line 2, column dd");
+    }
+
+    tst_out("[4/6] what should be rejected must be rejected; diagnostics match golden\n");
+    let missing = alloc(1024);
+    ld_path(missing, fdir, "missing.zcr", "");
+    tst_write_str(missing, "x\ninclude \"nope.zcr\";\n", env);
+    ld_set(rel, "err/missing.err");
+    ld_reject(st, flat, missing, "include nonexistent file", rel, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let ca = alloc(1024);
+    ld_path(ca, fdir, "ca.zcr", "");
+    tst_write_str(ca, "include \"cb.zcr\";\n", env);
+    let cb = alloc(1024);
+    ld_path(cb, fdir, "cb.zcr", "");
+    tst_write_str(cb, "include \"ca.zcr\";\n", env);
+    ld_set(rel, "err/cycle2.err");
+    ld_reject(st, flat, ca, "2-node cycle A->B->A", rel, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let t1 = alloc(1024);
+    ld_path(t1, fdir, "t1.zcr", "");
+    tst_write_str(t1, "include \"t2.zcr\";\n", env);
+    let t2 = alloc(1024);
+    ld_path(t2, fdir, "t2.zcr", "");
+    tst_write_str(t2, "include \"t3.zcr\";\n", env);
+    let t3 = alloc(1024);
+    ld_path(t3, fdir, "t3.zcr", "");
+    tst_write_str(t3, "include \"t1.zcr\";\n", env);
+    ld_set(rel, "err/cycle3.err");
+    ld_reject(st, flat, t1, "three-node cycle A->B->C->A", rel, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let unterm = alloc(1024);
+    ld_path(unterm, fdir, "unterm.zcr", "");
+    tst_write_str(unterm, "let a = 1;\n/* start\nlet b = 2;\n", env);
+    ld_set(rel, "err/unterm.err");
+    ld_reject(st, flat, unterm, "unterminated block comment: reported at the starting line", rel, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_out("[5/6] Capacity: limit computed by bytes after comment removal\n");
+    let capd = alloc(1024);
+    tst_path(capd, scratch, "cap");
+    tst_mkdir(capd);
+    let c1 = alloc(1024);
+    ld_path(c1, capd, "c1.zcr", "");
+    let c2 = alloc(1024);
+    ld_path(c2, capd, "c2.zcr", "");
+    if (ld_commentfill(c1, FILL_N, env) != 0 || ld_commentfill(c2, FILL_N, env) != 0) {
+        tst_bad(st, "cannot write loader capacity fixtures");
+        return tst_summary(st, "S3H");
+    }
+    let rawbig = alloc(1024);
+    ld_path(rawbig, capd, "rawbig.zcr", "");
+    tst_write_str(rawbig, "include \"c1.zcr\";\ninclude \"c2.zcr\";\nfn main() { return 0; }\n", env);
+
+    let rawout = alloc(1024);
+    ld_path(rawout, capd, "rawbig.out", "");
+    let av = alloc(4 * 8);
+    put64(av + 0, flat);
+    put64(av + 8, rawbig);
+    put64(av + 16, 0);
+    let rr = tst_capture(av, env, out, OUT_CAP - 1);
+    let strippedsz = tst_len(rr);
+    if (tst_code(rr) == 0) {
+        tst_write_n(rawout, out, strippedsz, env);
+    }
+    let rawsz = FILL_N + FILL_N;
+    if (tst_code(rr) == 0 && rawsz > CAP_LIMIT && strippedsz <= CAP_LIMIT) {
+        tst_ok(st, "raw expansion > limit, after comment stripping <= limit: accept");
+    } else {
+        tst_bad(st, "Capacity limit: comment-only expansion was not accepted");
+    }
+
+    let k1 = alloc(1024);
+    ld_path(k1, capd, "k1.zcr", "");
+    let k2 = alloc(1024);
+    ld_path(k2, capd, "k2.zcr", "");
+    if (ld_codefill(k1, FILL_N, "", env) != 0 || ld_codefill(k2, FILL_N, "include \"k1.zcr\";\n", env) != 0) {
+        tst_bad(st, "cannot write loader capacity fixtures");
+        return tst_summary(st, "S3H");
+    }
+    ld_set(rel, "err/expanded.err");
+    ld_reject(st, flat, k2, "still > limit after comment removal: reject", rel, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_out("[6/6] include path: .. must resolve via the real parent directory\n");
+    let incbug = alloc(1024);
+    tst_path(incbug, scratch, "incbug");
+    tst_mkdir(incbug);
+    let isub = alloc(1024);
+    tst_path(isub, incbug, "sub");
+    tst_mkdir(isub);
+    let ilib = alloc(1024);
+    ld_path(ilib, incbug, "lib.zcr", "");
+    tst_write_str(ilib, "fn helper() i64 { return 7; }\n", env);
+    let imain = alloc(1024);
+    ld_path(imain, isub, "main.zcr", "");
+    tst_write_str(imain, "include \"../lib.zcr\";\nfn main() i64 { return helper(); }\n", env);
+
+    let aflat = alloc(1024);
+    ld_path(aflat, incbug, "a.flat", "");
+    let aerr = alloc(1024);
+    ld_path(aerr, incbug, "a.err", "");
+    let chav = alloc(3 * 8);
+    put64(chav + 0, flat);
+    put64(chav + 8, "main.zcr");
+    put64(chav + 16, 0);
+    let bare_result = tst_capture_in(chav, isub, env, a, OUT_CAP - 1);
+    let shrc = tst_code(bare_result);
+    let an = tst_len(bare_result);
+    if (shrc == 0 && tst_write_n(aflat, a, an, env) == 0 && tst_find(a, an, "fn helper") >= 0) {
+        tst_ok(st, "Bare filename ../lib.zcr: resolve relative to the file's directory");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m Bare file name ../lib.zcr: not resolved\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    let bflat = alloc(1024);
+    ld_path(bflat, incbug, "b.flat", "");
+    let berr = alloc(1024);
+    ld_path(berr, incbug, "b.err", "");
+    let chav2 = alloc(3 * 8);
+    put64(chav2 + 0, flat);
+    put64(chav2 + 8, "sub/main.zcr");
+    put64(chav2 + 16, 0);
+    let rr2 = tst_capture_in(chav2, incbug, env, b, OUT_CAP - 1);
+    let shrc2 = tst_code(rr2);
+    let bn2 = tst_len(rr2);
+    if (shrc2 == 0 && tst_write_n(bflat, b, bn2, env) == 0 && tst_find(b, bn2, "fn helper") >= 0) {
+        tst_ok(st, "With directory sub/main.zcr: the same source is parsed identically");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m With directory sub/main.zcr: not resolved\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    let over = alloc(1024);
+    ld_path(over, isub, "over.zcr", "");
+    tst_write_str(over, "include \"../../../../../../../../../../lib/io.zcr\";\nfn main() i64 { return 0; }\n", env);
+    put64(av + 0, flat);
+    put64(av + 8, over);
+    put64(av + 16, 0);
+    let oerr = ld_err(av, env, errb, ERR_CAP - 1);
+    if (tst_code(oerr) != 0 && tst_find(errb, tst_len(oerr), "cannot read file") >= 0) {
+        tst_ok(st, "Out-of-bounds ..: report unreadable file, do not silently clamp to cwd");
+    } else {
+        tst_bad(st, "out of bounds ..: did not report an unreadable file");
+    }
+
+    return tst_summary(st, "S3H");
+}

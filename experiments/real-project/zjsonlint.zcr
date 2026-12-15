@@ -1,0 +1,40 @@
+// Second consumer of jsonparse: validate one file without a writer or query engine.
+include "../../lib/readfile.zcr";
+import "jsonparse.zcr";
+
+const INPUT_CAP = 262144;
+
+fn main(h, sp) i64 {
+    var argc = 0;
+    var file: str = 0;
+    // The process entry stack supplies the argc/argv storage and C strings.
+    unsafe {
+        argc = zcr_argc(sp);
+        if (argc == 2) { file = zcr_argv(sp, 1); }
+    }
+    if (argc != 2) {
+        unsafe { zcr_eprintln("usage: zjsonlint FILE"); }
+        return 2;
+    }
+    let src: [INPUT_CAP]u8 = [];
+    let n = fl_get(file, src);
+    if (n < 0) {
+        unsafe {
+            zcr_eprint("zjsonlint: cannot read JSON file: ");
+            zcr_eprintln(file);
+        }
+        return 2;
+    }
+    match (jsonparse::validate(src[0..n])) {
+        case Valid() { return 0; }
+        case Invalid(offset, message) {
+            unsafe {
+                zcr_eprint("zjsonlint: parse error at offset ");
+                zcr_eputn(offset);
+                zcr_eprint(": ");
+                zcr_eprintln(message);
+            }
+            return 1;
+        }
+    }
+}

@@ -1,0 +1,687 @@
+// build.zcr — S6b: the build entry point, one command from .zcr to an executable.
+//
+// Replaces tests/build.sh.
+//
+// bin/zincar does only three things: start the process, connect the pipe, rename. It
+// does not parse the source and it does not touch the bytes of the artifact — so its
+// judge is not "it runs", but byte-for-byte identical to the two-stage build. Any
+// difference the wrapper introduces (one byte more, one newline less) goes red here.
+//
+// The second thing proven is that the cache does not lie: a changed source must rebuild,
+// an unchanged one must not. A cache that "looks like a hit" runs the compiler from two
+// generations ago; such a green is more dangerous than a red.
+//
+// The runner starts this suite in a temporary source copy with an empty cache.
+//
+// bin/zincar is Python; the cases that need another working directory go through a small
+// chdir helper because Zincar has no chdir.
+
+include "lib/suite.zcr";
+
+const CAP = 4194304;
+const ER_CAP = 65536;
+
+// Run argv with stdout and stderr on separate pipes. Returns (code << 32) | stdout
+// length; the stderr length lands in stats+0.
+fn bz_run_once(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
+    put64(stats, 0);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ofds) != 0) { return (127 << 32); }
+    if (sys_pipe(efds) != 0) { return (127 << 32); }
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(av), av, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    var total = 0;
+    while (total < ocap) {
+        let r = sys_read(orfd, obuf + total, ocap - total);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ecap) {
+        let r = sys_read(erfd, ebuf + et, ecap - et);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stats, et);
+    return (code << 32) | total;
+}
+
+fn bz_run(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
+    var attempt = 0;
+    var r = 0;
+    while (attempt < 3) {
+        r = bz_run_once(av, env, obuf, ocap, ebuf, ecap, stats);
+        if (tst_signaled(tst_code(r)) == 0) { return r; }
+        attempt = attempt + 1;
+    }
+    return r;
+}
+
+// "✗ msg: <first line of stderr>"
+fn bz_baddiag(st, msg, ebuf, en) i64 {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(msg);
+    if (en > 0) {
+        tst_out(": ");
+        tst_outn(ebuf, tst_first_line(ebuf, tst_trim_nl(ebuf, en)));
+    }
+    tst_out("\n");
+    return 0;
+}
+
+// mkdir -p, in place (the path buffer is restored).
+fn bz_mkdir_p(path) i64 {
+    var i = 1;
+    while (get8(path + i) != 0) {
+        if (get8(path + i) == 47) {
+            put8(path + i, 0);
+            sys_mkdir(path, 511);
+            put8(path + i, 47);
+        }
+        i = i + 1;
+    }
+    return sys_mkdir(path, 511);
+}
+
+fn bz_atoi(p, n) i64 {
+    var v = 0;
+    var i = 0;
+    while (i < n) {
+        let c = get8(p + i);
+        if (c < 48 || c > 57) { break; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// Modification time of path, or -1.
+fn bz_mtime(py, script, path, env) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, py);
+    put64(av + 8, script);
+    put64(av + 16, path);
+    put64(av + 24, 0);
+    let buf = alloc(128);
+    let r = tst_capture(av, env, buf, 127);
+    if (tst_code(r) != 0) { return 0 - 1; }
+    return bz_atoi(buf, tst_trim_nl(buf, tst_len(r)));
+}
+
+// True when the NUL-terminated word occupies a whole line of buf[0..n).
+fn bz_has_line(buf, n, word) i64 {
+    var i = 0;
+    let wl = zcr_strlen(word);
+    while (i < n) {
+        var e = i;
+        while (e < n && get8(buf + e) != 10) { e = e + 1; }
+        if (e - i == wl && tst_eq(buf + i, wl, word, wl) != 0) { return 1; }
+        i = e + 1;
+    }
+    return 0;
+}
+
+// Copy src to an executable dst.
+fn bz_copy_exe(src, dst, env, buf, cap) i64 {
+    let n = tst_read(src, buf, cap);
+    if (n < 0) { return 1; }
+    if (tst_write_n(dst, buf, n, env) != 0) { return 1; }
+    return tst_chmod_x(dst);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: build.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let build = "bin/zincar";
+    let c1 = alloc(1024);
+    let cas = alloc(1024);
+    if (tst_eq(target, zcr_strlen(target), "linux-x86_64", 12) != 0) {
+        tst_cat(c1, ".build/zincar1", "");
+        tst_cat(cas, ".build/zincar-as", "");
+    } else if (tst_eq(target, zcr_strlen(target), "macos-x86_64", 12) != 0) {
+        tst_cat(c1, ".build/zincar1.macos", "");
+        tst_cat(cas, ".build/zincar-as.macos", "");
+    } else {
+        tst_cat(c1, ".build/zincar1.aarch64", "");
+        tst_cat(cas, ".build/zincar-as.aarch64", "");
+    }
+
+    let runinpy = alloc(1024);
+    tst_path(runinpy, scratch, "runin.py");
+    let mtimepy = alloc(1024);
+    tst_path(mtimepy, scratch, "mtime.py");
+    if (tst_write_str(runinpy, "import os, sys\nd = sys.argv[1]\ncmd = sys.argv[2]\nif not os.path.isabs(cmd):\n    cmd = os.path.abspath(cmd)\nos.chdir(d)\nos.execv(cmd, [cmd] + sys.argv[3:])\n", env) != 0 ||
+        tst_write_str(mtimepy, "import os, sys\nprint(int(os.path.getmtime(sys.argv[1])))\n", env) != 0) {
+        tst_bad(st, "cannot write the helpers");
+        return tst_summary(st, "S6B");
+    }
+
+    // The repository root, for the cases that change directory.
+    let root = alloc(1024);
+    let av = alloc(12 * 8);
+    put64(av + 0, py);
+    put64(av + 8, "-c");
+    put64(av + 16, "import os; print(os.getcwd())");
+    put64(av + 24, 0);
+    let rr = tst_capture(av, env, root, 1023);
+    if (tst_code(rr) != 0) {
+        tst_bad(st, "cannot determine the repository root");
+        return tst_summary(st, "S6B");
+    }
+    let rn = tst_trim_nl(root, tst_len(rr));
+    put8(root + rn, 0);
+
+    let obuf = alloc(CAP);
+    let obuf2 = alloc(CAP);
+    let ebuf = alloc(ER_CAP);
+    let stats = alloc(8);
+    put64(stats, 0);
+
+    tst_out("[1/8] Cold start: when .build/zincar1 is missing, one command produces an executable\n");
+    sys_mkdir(".build", 511);
+    // Preload seed1 / seed-as from the test cache: the full Python -> seed chain is
+    // bootstrap's job, this suite proves the wrapper's own "from seed to zincar1/as".
+    let seed1src = alloc(1024);
+    tst_path(seed1src, tools, "seed1");
+    let seedassrc = alloc(1024);
+    tst_path(seedassrc, tools, "seed-as");
+    let seed1dst = alloc(1024);
+    var seedpos = tst_append(seed1dst, 0, ".build/seed1.");
+    seedpos = tst_append(seed1dst, seedpos, target);
+    put8(seed1dst + seedpos, 0);
+    let seedasdst = alloc(1024);
+    seedpos = tst_append(seedasdst, 0, ".build/seed-as.");
+    seedpos = tst_append(seedasdst, seedpos, target);
+    put8(seedasdst + seedpos, 0);
+    if (bz_copy_exe(seed1src, seed1dst, env, obuf, CAP - 1) != 0 ||
+        bz_copy_exe(seedassrc, seedasdst, env, obuf, CAP - 1) != 0) {
+        tst_bad(st, "cannot preload seed1 / seed-as");
+        return tst_summary(st, "S6B");
+    }
+
+    let h1 = alloc(1024);
+    tst_path(h1, scratch, "h1");
+    let h2 = alloc(1024);
+    tst_path(h2, scratch, "h2");
+    let h3 = alloc(1024);
+    tst_path(h3, scratch, "h3");
+    let h4 = alloc(1024);
+    tst_path(h4, scratch, "h4");
+    let hcas = alloc(1024);
+    tst_path(hcas, scratch, "h.cas");
+    let hl0 = alloc(1024);
+    tst_path(hl0, scratch, "hl0");
+    let hl2 = alloc(1024);
+    tst_path(hl2, scratch, "hl2");
+    let hlx = alloc(1024);
+    tst_path(hlx, scratch, "hlx");
+    let badp = alloc(1024);
+    tst_path(badp, scratch, "bad.zcr");
+    let badout = alloc(1024);
+    tst_path(badout, scratch, "bad");
+    let self = alloc(1024);
+    tst_path(self, scratch, "self.zcr");
+    let cwd = alloc(1024);
+    tst_path(cwd, scratch, "cwd");
+    let proj = alloc(1024);
+    tst_path(proj, scratch, "proj");
+    let projsrc = alloc(1024);
+    tst_cat(projsrc, proj, "/src");
+    let pkg = alloc(1024);
+    tst_cat(pkg, proj, "/zincar.pkg");
+    let projmain = alloc(1024);
+    tst_cat(projmain, proj, "/src/main.zcr");
+    let projbad = alloc(1024);
+    tst_cat(projbad, proj, "/src/bad.zcr");
+    let projbin = alloc(1024);
+    tst_cat(projbin, proj, "/main");
+    let roothello = alloc(1024);
+    var ep = tst_append(roothello, 0, root);
+    ep = tst_append(roothello, ep, "/examples/hello.zcr");
+    put8(roothello + ep, 0);
+
+    put64(av + 0, build);
+    put64(av + 8, "examples/hello.zcr");
+    put64(av + 16, "-o");
+    put64(av + 24, h1);
+    put64(av + 32, 0);
+    var r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    var en = get64(stats);
+    if (tst_code(r) == 0) {
+        tst_ok(st, "Cold build succeeded (seed reuses the test cache; Python -> seed is bootstrap's job)");
+    } else {
+        bz_baddiag(st, "cold build failed", ebuf, en);
+    }
+    let h1n = tst_read(h1, obuf, CAP - 1);
+    if (h1n <= 0) {
+        tst_out("\nS6B FAIL  (cold build produced no output, subsequent steps skipped)\n");
+        return 1;
+    }
+
+    tst_out("[2/8] Equal: output byte-identical to zincar1 | zincar-as\n");
+    put64(av + 0, c1);
+    put64(av + 8, "examples/hello.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let cok = tst_code(r);
+    if (cok == 0 && tst_write_n(hcas, obuf, tst_len(r), env) == 0) {
+        put64(av + 0, cas);
+        put64(av + 8, hcas);
+        r = bz_run(av, env, obuf2, CAP - 1, ebuf, ER_CAP - 1, stats);
+        if (tst_code(r) == 0 && tst_write_n(h2, obuf2, tst_len(r), env) == 0) {
+            let m1 = tst_read(h1, obuf, CAP - 1);
+            let m2 = tst_read(h2, obuf2, CAP - 1);
+            if (m1 == m2 && m2 == h1n && tst_eq(obuf, m1, obuf2, m2) != 0) {
+                tst_out("  \x1b[32m✓\x1b[0m same byte count (");
+                tst_putn(h1n);
+                tst_out(" bytes)\n");
+                put64(st, get64(st) + 1);
+            } else {
+                tst_bad(st, "Artifacts differ: the wrapper changed the bytes");
+            }
+        } else {
+            tst_bad(st, "Two-stage build failed");
+        }
+    } else {
+        tst_bad(st, "Two-stage build failed");
+    }
+
+    tst_out("[3/8] The artifact runs\n");
+    put64(av + 0, h1);
+    put64(av + 8, 0);
+    r = tst_capture(av, env, obuf, CAP - 1);
+    let on = tst_len(r);
+    if (tst_code(r) == 0 && tst_eq(obuf, tst_first_line(obuf, on), "hello, zincar", 13) != 0) {
+        tst_ok(st, "hello first line of output correct");
+    } else {
+        tst_bad(st, "Incorrect output");
+    }
+
+    var before = bz_mtime(py, mtimepy, c1, env);
+    put64(av + 0, build);
+    put64(av + 8, "examples/hello.zcr");
+    put64(av + 16, "-o");
+    put64(av + 24, h3);
+    put64(av + 32, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    var after = bz_mtime(py, mtimepy, c1, env);
+    let m1b = tst_read(h1, obuf, CAP - 1);
+    let m3 = tst_read(h3, obuf2, CAP - 1);
+    if (before == after && m3 == m1b && m3 == h1n && tst_eq(obuf, m1b, obuf2, m3) != 0) {
+        tst_ok(st, "Second run did not rebuild zincar1; artifact unchanged");
+    } else {
+        tst_bad(st, "Cache behavior anomaly: zincar1 was rebuilt or the artifact changed");
+    }
+
+    tst_out("[5/8] Invalid: rebuild required when compiler source changes\n");
+    put64(av + 0, "/bin/sleep");
+    put64(av + 8, "1");
+    put64(av + 16, 0);
+    tst_run_quiet(av, env);
+    put64(av + 0, "/usr/bin/touch");
+    put64(av + 8, "compiler/lex.zcr");
+    put64(av + 16, 0);
+    tst_run_quiet(av, env);
+    before = after;
+    put64(av + 0, build);
+    put64(av + 8, "examples/hello.zcr");
+    put64(av + 16, "-o");
+    put64(av + 24, h4);
+    put64(av + 32, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    after = bz_mtime(py, mtimepy, c1, env);
+    if (after > before) {
+        tst_ok(st, "Rebuilt zincar1 after modifying source");
+    } else {
+        tst_bad(st, "source is newer but zincar1 was not rebuilt");
+    }
+    let m1c = tst_read(h1, obuf, CAP - 1);
+    let m4 = tst_read(h4, obuf2, CAP - 1);
+    if (m4 == m1c && m4 == h1n && tst_eq(obuf, m1c, obuf2, m4) != 0) {
+        tst_ok(st, "The rebuilt artifact is still byte-for-byte identical (compilation is deterministic)");
+    } else {
+        tst_bad(st, "artifact changed after rebuild");
+    }
+
+    tst_out("[6/8] Exit and error codes\n");
+    put64(av + 0, build);
+    put64(av + 8, "examples/hello.zcr");
+    put64(av + 16, "-o");
+    put64(av + 24, "-");
+    put64(av + 32, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let son = tst_len(r);
+    let m1d = tst_read(h1, obuf2, CAP - 1);
+    if (tst_code(r) == 0 && son == m1d && son == h1n && tst_eq(obuf, son, obuf2, m1d) != 0) {
+        tst_ok(st, "-o - writes the executable to stdout");
+    } else {
+        tst_bad(st, "The output of -o - differs from the file");
+    }
+
+    // A raw artifact already exists for hello. The --safe build must reach the
+    // compiler, reject the raw calls and leave the earlier artifact runnable.
+    let stamp = alloc(1024);
+    tst_cat(stamp, h1, ".mkexe");
+    if (sys_access(stamp, 0) == 0) {
+        tst_ok(st, "native CLI build records mkexe's dependency stamp");
+    } else {
+        tst_bad(st, "native CLI build did not create the mkexe stamp");
+    }
+    put64(av + 24, h1);
+    put64(av + 32, "--safe");
+    put64(av + 40, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) == 1 && tst_find(ebuf, get64(stats), "unsafe") >= 0) {
+        put64(av + 0, h1);
+        put64(av + 8, 0);
+        if (tst_run_quiet(av, env) == 0) {
+            tst_ok(st, "--safe invalidates the raw build and preserves the executable on failure");
+        } else {
+            tst_bad(st, "--safe failure changed the previous executable");
+        }
+    } else {
+        bz_baddiag(st, "--safe reused or rebuilt the unchecked artifact", ebuf, get64(stats));
+    }
+
+    sys_mkdir(cwd, 511);
+    put64(av + 0, py);
+    put64(av + 8, runinpy);
+    put64(av + 16, cwd);
+    put64(av + 24, build);
+    put64(av + 32, roothello);
+    put64(av + 40, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let cwdbin = alloc(1024);
+    tst_cat(cwdbin, cwd, "/hello");
+    if (tst_code(r) == 0 && sys_access(cwdbin, 1) == 0) {
+        tst_ok(st, "default output name lands in the caller's cwd");
+    } else {
+        tst_bad(st, "incorrect default output name");
+    }
+
+    if (tst_write_str(badp, "fn main() { return }\n", env) != 0) {
+        tst_bad(st, "cannot write the syntax-error fixture");
+        return tst_summary(st, "S6B");
+    }
+    put64(av + 0, build);
+    put64(av + 8, badp);
+    put64(av + 16, "-o");
+    put64(av + 24, badout);
+    put64(av + 32, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    en = get64(stats);
+    if (tst_code(r) == 1 && tst_find(ebuf, en, "syntax error") >= 0) {
+        tst_ok(st, "Syntax error: exit 1, diagnostics not swallowed by the wrapper");
+    } else {
+        bz_baddiag(st, "Syntax error handling incorrect", ebuf, en);
+    }
+
+    put64(av + 0, build);
+    put64(av + 8, 0);
+    if (tst_run_quiet(av, env) == 2) {
+        tst_ok(st, "wrong usage: exit 2");
+    } else {
+        tst_bad(st, "Usage error exit code is not 2");
+    }
+
+    // Mistake protection: -o pointing at the source file itself must be rejected,
+    // otherwise the source is overwritten by the executable, irreversibly.
+    let hellon = tst_read("examples/hello.zcr", obuf, CAP - 1);
+    if (hellon < 0 || tst_write_n(self, obuf, hellon, env) != 0) {
+        tst_bad(st, "cannot copy the hello fixture");
+        return tst_summary(st, "S6B");
+    }
+    before = bz_mtime(py, mtimepy, self, env);
+    put64(av + 0, build);
+    put64(av + 8, self);
+    put64(av + 16, "-o");
+    put64(av + 24, self);
+    put64(av + 32, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    after = bz_mtime(py, mtimepy, self, env);
+    if (tst_code(r) == 2 && before == after) {
+        tst_ok(st, "-o points to the source file: rejected (exit 2), source file not overwritten");
+    } else {
+        tst_bad(st, "-o overwriting the source file was not blocked");
+    }
+
+    // Intermediate files are named with the pid; the failed paths must be cleaned up
+    // too, otherwise .build/ grows fuzz.
+    put64(av + 0, "/usr/bin/find");
+    put64(av + 8, ".build");
+    put64(av + 16, "-maxdepth");
+    put64(av + 24, "1");
+    put64(av + 32, "-name");
+    put64(av + 40, "tmp.*.cas");
+    put64(av + 48, 0);
+    r = tst_capture(av, env, obuf, CAP - 1);
+    if (tst_len(r) == 0) {
+        tst_ok(st, "All intermediate .cas files cleaned");
+    } else {
+        tst_bad(st, "The intermediate .cas was not cleaned up");
+    }
+
+    tst_out("[7/8] Subcommand: build / run / check / test + manifest\n");
+    bz_mkdir_p(proj);
+    bz_mkdir_p(projsrc);
+    if (tst_write_str(pkg, "name  = demo\nentry = src/main.zcr\nopt   = true\n", env) != 0 ||
+        tst_write_str(projmain, "fn main() i64 { return 42; }\n", env) != 0) {
+        tst_bad(st, "cannot write the manifest fixture");
+        return tst_summary(st, "S6B");
+    }
+
+    put64(av + 0, py);
+    put64(av + 8, runinpy);
+    put64(av + 16, proj);
+    put64(av + 24, build);
+    put64(av + 32, "check");
+    put64(av + 40, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) == 0) {
+        tst_ok(st, "zincar check: manifest entry, exit 0");
+    } else {
+        bz_baddiag(st, "zincar check (manifest) failed", ebuf, get64(stats));
+    }
+
+    put64(av + 32, "build");
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) == 0 && sys_access(projbin, 1) == 0) {
+        put64(av + 0, projbin);
+        put64(av + 8, 0);
+        if (tst_run_quiet(av, env) == 42) {
+            tst_ok(st, "zincar build: manifest + opt, artifact is runnable");
+        } else {
+            tst_bad(st, "zincar build artifact has the wrong exit code");
+        }
+    } else {
+        bz_baddiag(st, "zincar build (manifest) failed", ebuf, get64(stats));
+    }
+
+    put64(av + 0, py);
+    put64(av + 8, runinpy);
+    put64(av + 16, proj);
+    put64(av + 24, build);
+    put64(av + 32, "run");
+    put64(av + 40, 0);
+    if (tst_run_quiet(av, env) == 42) {
+        tst_ok(st, "zincar run: pass through the program exit code");
+    } else {
+        tst_bad(st, "zincar run did not pass through exit code 42");
+    }
+
+    if (tst_write_str(projmain,
+        "fn main(hp, sp) i64 { if (get64(sp) != 4) { return 1; } let a = get64(sp + 16); let b = get64(sp + 24); let c = get64(sp + 32); if (get8(a + 1) != 32 || get8(a + 3) != 0 || get8(b) != 0 || get8(c + 12) != 115 || get8(c + 16) != 0) { return 2; } return 37; }\n",
+        env) != 0) {
+        tst_bad(st, "cannot write the run argument fixture");
+        return tst_summary(st, "S6B");
+    }
+    put64(av + 40, "--");
+    put64(av + 48, "a b");
+    put64(av + 56, "");
+    put64(av + 64, "--bootstrap=self");
+    put64(av + 72, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let runstamp = alloc(1024);
+    tst_cat(runstamp, ".build/run/main", ".mkexe");
+    if (tst_code(r) == 37 && tst_len(r) == 0 && sys_access(runstamp, 0) == 0) {
+        tst_ok(st, "native run uses mkexe and preserves arguments, stdout and exit code");
+    } else {
+        bz_baddiag(st, "native run argv or mkexe stamp mismatch", ebuf, get64(stats));
+    }
+
+    if (tst_write_str(projmain, "fn main() { return }\n", env) != 0) {
+        tst_bad(st, "cannot break the run fixture after a successful build");
+        return tst_summary(st, "S6B");
+    }
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) == 1 && tst_find(ebuf, get64(stats), "syntax error") >= 0) {
+        tst_ok(st, "native run reports compilation failure without executing the previous image");
+    } else {
+        bz_baddiag(st, "native run did not report a build failure", ebuf, get64(stats));
+    }
+
+    if (tst_write_str(projbad, "fn main() { return }\n", env) != 0) {
+        tst_bad(st, "cannot write the bad manifest source");
+        return tst_summary(st, "S6B");
+    }
+    put64(av + 0, py);
+    put64(av + 8, runinpy);
+    put64(av + 16, proj);
+    put64(av + 24, build);
+    put64(av + 32, "check");
+    put64(av + 40, "src/bad.zcr");
+    put64(av + 48, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    en = get64(stats);
+    if (tst_code(r) == 1 && tst_find(ebuf, en, "syntax error") >= 0) {
+        tst_ok(st, "zincar check: invalid source exits 1, no diagnostics lost");
+    } else {
+        bz_baddiag(st, "zincar check invalid source failed", ebuf, en);
+    }
+
+    put64(av + 0, build);
+    put64(av + 8, "test");
+    put64(av + 16, "--list");
+    put64(av + 24, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let ln = tst_len(r);
+    if (tst_code(r) == 0 && bz_has_line(obuf, ln, "front") != 0 && bz_has_line(obuf, ln, "ir") != 0) {
+        tst_ok(st, "zincar test --list");
+    } else {
+        tst_bad(st, "zincar test --list is missing an entry");
+    }
+
+    put64(av + 0, build);
+    put64(av + 8, "test");
+    put64(av + 16, "ir");
+    put64(av + 24, 0);
+    if (tst_run_quiet(av, env) == 0) {
+        tst_ok(st, "zincar test ir (run existing suite)");
+    } else {
+        tst_bad(st, "zincar test ir failed");
+    }
+
+    tst_out("[8/8] LLVM backend driver (optional)\n");
+    put64(av + 0, "/usr/bin/env");
+    put64(av + 8, "clang");
+    put64(av + 16, "--version");
+    put64(av + 24, 0);
+    let haveclang = tst_run_quiet(av, env) == 0;
+    if (haveclang != 0) {
+        put64(av + 0, build);
+        put64(av + 8, "examples/hello.zcr");
+        put64(av + 16, "--backend=llvm");
+        put64(av + 24, "--llvm-O=0");
+        put64(av + 32, "-o");
+        put64(av + 40, hl0);
+        put64(av + 48, 0);
+        r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        var lok = tst_code(r);
+        put64(av + 24, "--llvm-O=2");
+        put64(av + 40, hl2);
+        r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        if (lok == 0 && tst_code(r) == 0) {
+            put64(av + 0, hl0);
+            put64(av + 8, 0);
+            r = tst_capture(av, env, obuf, CAP - 1);
+            let ok0 = tst_code(r) == 0 &&
+                      tst_eq(obuf, tst_first_line(obuf, tst_len(r)), "hello, zincar", 13) != 0;
+            put64(av + 0, hl2);
+            r = tst_capture(av, env, obuf2, CAP - 1);
+            let ok2 = tst_code(r) == 0 &&
+                      tst_eq(obuf2, tst_first_line(obuf2, tst_len(r)), "hello, zincar", 13) != 0;
+            if (ok0 != 0 && ok2 != 0) {
+                tst_ok(st, "both -O0 / -O2 for --backend=llvm work");
+            } else {
+                tst_bad(st, "LLVM output incorrect");
+            }
+        } else {
+            bz_baddiag(st, "LLVM driver build failed", ebuf, get64(stats));
+        }
+        put64(av + 0, build);
+        put64(av + 8, "examples/hello.zcr");
+        put64(av + 16, "--backend=llvm");
+        put64(av + 24, "--llvm-O=9");
+        put64(av + 32, "-o");
+        put64(av + 40, hlx);
+        put64(av + 48, 0);
+        r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        en = get64(stats);
+        if (tst_code(r) == 2 && tst_find(ebuf, en, "llvm-O=9") >= 0) {
+            tst_ok(st, "invalid --llvm-O rejected");
+        } else {
+            bz_baddiag(st, "Invalid --llvm-O was not rejected", ebuf, en);
+        }
+    } else {
+        tst_ok(st, "LLVM driver skipped (requires host clang + a supported LLVM target)");
+    }
+
+    return tst_summary(st, "S6B");
+}

@@ -1,0 +1,38 @@
+name: Windows x86-64
+
+'on':
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x86_64:
+    name: Native source-only bootstrap
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - name: Preserve source line endings
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+
+      - name: Validate Windows x64 host
+        run: python -I -B -c "import platform, sys; print(platform.platform()); sys.exit(0 if sys.platform == 'win32' and platform.machine().upper() == 'AMD64' and sys.maxsize > 2**32 else 1)"
+
+      - name: Rebuild from source and run the Windows suite
+        run: python -I -B tools/bootstrap.py --cold
+
+      - name: Verify source installation and recovery
+        run: python -I -B tests/windows_install.py

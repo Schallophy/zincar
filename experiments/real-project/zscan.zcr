@@ -1,0 +1,207 @@
+// Portable literal search through regular .txt files below one directory.
+include "../../lib/dir.zcr";
+include "../../lib/path.zcr";
+include "../../lib/pathlist.zcr";
+include "../../lib/sliceio.zcr";
+
+const SCAN_REG = 8;
+const SCAN_DIR = 4;
+const SCAN_PATH = 4096;
+const SCAN_DEPTH = 64;
+const SCAN_TEXT = 4096;
+const SCAN_CHUNK = 16384;
+
+fn scan_len(s: str) i64 {
+    unsafe { return zcr_strlen(s); }
+}
+
+fn scan_cmp(a: str, b: str) i64 {
+    unsafe { return zcr_strcmp(a, b); }
+}
+
+fn scan_error(message: str, path: str) i64 {
+    unsafe {
+        zcr_eprint("zscan: ");
+        zcr_eprint(message);
+        if (path != 0) { zcr_eprint(": "); zcr_eprint(path); }
+        zcr_eprintln("");
+    }
+    return 0 - 1;
+}
+
+// Prefix table for linear-time search; matched-prefix state crosses the I/O
+// buffer boundary. The search never needs a file-sized allocation.
+fn scan_prefix(text: []u8, table: []i64) {
+    var i = 1;
+    var k = 0;
+    let n = len(table);
+    while (i < n) {
+        while (k > 0 && text[i] != text[k]) { k = table[k - 1]; }
+        if (text[i] == text[k]) { k = k + 1; }
+        table[i] = k;
+        i = i + 1;
+    }
+}
+
+fn scan_stream(fd: i64, text: []u8, table: []i64, buf: []u8) i64 {
+    if (len(table) == 0) { return 1; }
+    var prefix = 0;
+    while (1) {
+        let n = io_read(fd, buf);
+        if (n == 0 - 4) { continue; }
+        if (n <= 0) { return n; }
+        var i = 0;
+        while (i < n) {
+            let b = buf[i];
+            while (prefix > 0 && text[prefix] != b) { prefix = table[prefix - 1]; }
+            if (text[prefix] == b) { prefix = prefix + 1; }
+            if (prefix == len(table)) { return 1; }
+            i = i + 1;
+        }
+    }
+}
+
+fn scan_file(path: str, text: []u8, table: []i64, buf: []u8) i64 {
+    var fd = 0;
+    unsafe { fd = sys_open(path, 0); }
+    if (fd < 0) { return scan_error("cannot read file", path); }
+    let status = scan_stream(fd, text, table, buf);
+    var closed = 0;
+    unsafe { closed = sys_close(fd); }
+    if (status < 0 || closed < 0) { return scan_error("cannot read file", path); }
+    return status;
+}
+
+fn scan_add(rel: []u8, n: i64, matches: []i64) i64 {
+    var i = 0;
+    while (i < n) {
+        if (rel[i] == 10 || rel[i] == 13) {
+            return scan_error("matching path contains a line break", 0);
+        }
+        i = i + 1;
+    }
+    var status = 0;
+    unsafe { status = pathlist_push(matches, rel[0..n]); }
+    if (status != 0) { return scan_error("cannot store another matching path", 0); }
+    return 0;
+}
+
+fn scan_walk(root: str, text: []u8, table: []i64, buf: []u8, rel: []u8,
+             prefix: i64, depth: i64, matches: []i64) i64 {
+    let full: [SCAN_PATH]u8 = [];
+    var relative: str = 0;
+    unsafe { relative = ptr(rel); }
+    var directory = root;
+    if (prefix != 0) { directory = path_join(full, root, relative); }
+    if (depth > SCAN_DEPTH) { return scan_error("directory depth exceeds 64", directory); }
+    let h: [48]u8 = [];
+    let entries: [4096]u8 = [];
+    if (dr_init(h, directory, entries) < 0) {
+        return scan_error("cannot open directory", directory);
+    }
+    var status = 0;
+    while (1) {
+        let next = dr_next(h);
+        if (next == 0) { break; }
+        if (next < 0) { status = scan_error("cannot list directory", directory); break; }
+        let kind = dr_type(h);
+        if (kind != SCAN_REG && kind != SCAN_DIR) { continue; }
+        if (dr_name_is(h, ".") || dr_name_is(h, "..")) { continue; }
+        let name = dr_name(h);
+        if (kind == SCAN_REG && scan_cmp(path_ext(name), "txt") != 0) { continue; }
+
+        var start = prefix;
+        if (prefix > 0) { start = start + 1; }
+        let size = scan_len(name);
+        let end = start + size;
+        if (end >= len(rel) || scan_len(root) + end + 2 > SCAN_PATH) {
+            rel[prefix] = 0;
+            status = scan_error("path exceeds the buffer capacity", name);
+            break;
+        }
+        if (prefix > 0) { rel[prefix] = 47; }
+        // dr_name is a NUL-terminated borrow from entries; neither buffer
+        // changes until this checked-length copy has finished.
+        unsafe { zcr_memcpy(ptr(rel) + start, ptr(name), size); }
+        rel[end] = 0;
+        if (kind == SCAN_DIR) {
+            status = scan_walk(root, text, table, buf, rel, end, depth + 1, matches);
+        } else {
+            let file: [SCAN_PATH]u8 = [];
+            let found = scan_file(path_join(file, root, relative), text, table, buf);
+            if (found < 0) { status = found; }
+            else if (found == 1) { status = scan_add(rel, end, matches); }
+        }
+        rel[prefix] = 0;
+        if (status < 0) { break; }
+    }
+    let closed = dr_close(h);
+    if (status == 0 && closed < 0) { return scan_error("cannot close directory", directory); }
+    return status;
+}
+
+fn scan_print(matches: []i64) i64 {
+    let count = pathlist_len(matches);
+    if (count == 0) { return 1; }
+    unsafe { pathlist_sort(matches); }
+    var i = 0;
+    while (i < count) {
+        var name: str = 0;
+        var written = 0;
+        unsafe { name = pathlist_get(matches, i); }
+        let length = scan_len(name);
+        unsafe { written = zcr_write_n(1, name, length); }
+        if (written != length || io_write_all(1, "\n") != 1) {
+            scan_error("cannot write output", 0);
+            return 2;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main(h, sp) i64 {
+    var argc = 0;
+    var text: str = 0;
+    var root: str = 0;
+    unsafe {
+        argc = zcr_argc(sp);
+        if (argc == 3) {
+            text = zcr_argv(sp, 1);
+            root = zcr_argv(sp, 2);
+        }
+    }
+    if (argc != 3 || scan_len(root) == 0) {
+        unsafe { zcr_eprintln("usage: zscan TEXT DIR"); }
+        return 2;
+    }
+    let n = scan_len(text);
+    if (n > SCAN_TEXT) {
+        scan_error("search text exceeds 4096 bytes", 0);
+        return 2;
+    }
+    if (scan_len(root) + 2 > SCAN_PATH) {
+        scan_error("root exceeds the buffer capacity", root);
+        return 2;
+    }
+    let storage: [SCAN_TEXT]u8 = [];
+    unsafe { zcr_memcpy(ptr(storage), ptr(text), n); }
+    let needle = storage[0..n];
+    let prefix: [SCAN_TEXT]i64 = [];
+    let table = prefix[0..n];
+    scan_prefix(needle, table);
+    let buf: [SCAN_CHUNK]u8 = [];
+    let rel: [SCAN_PATH]u8 = [];
+    let matches: [PATHLIST_CELLS]i64 = [];
+    var status = 2;
+    if (scan_walk(root, needle, table, buf, rel, 0, 0, matches) == 0) {
+        status = scan_print(matches);
+    }
+    var released = 0;
+    unsafe { released = pathlist_release(matches); }
+    if (released != 0) {
+        scan_error("cannot release matching paths", 0);
+        return 2;
+    }
+    return status;
+}

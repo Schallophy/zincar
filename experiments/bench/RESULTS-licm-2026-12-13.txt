@@ -1,0 +1,20 @@
+LICM A/B (first small step of Phase 4b)
+2026-12-13
+
+Basis: `--opt` vs `--opt --no-licm`, same bootstrap compiler; 12 runs/batch,
+3 batches interleaved, median taken; machine load 40+, absolute values are untrustworthy, only look at ratios.
+
+case      opt      no-licm   delta
+matrix    20.00    20.00     +0.0%
+strscan   35.00    34.17     +2.4%
+list      30.83    31.67     -2.6%
+calls     26.67    26.67     +0.0%
+arith    126.67   137.50     -7.9%
+
+Static check (matrix mul):
+  L7 (k loop) body: 18 instructions -> 17; L9 (store address) body is 1 shorter.
+  calls/arith IR is completely identical to --no-licm (arith's -7.9% is load noise).
+
+Conclusion: LICM really does hoist the loop-invariant Binop, but the matrix inner loop loses only 1–2 instructions,
+and under the current load the wall time falls inside the noise. The real payoff has to wait for address induction/address recurrence
+(turning the whole `base + (i*N+k)*W` into `p += W`).

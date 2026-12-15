@@ -1,0 +1,35 @@
+// flat.zcr —— command-line shell for the include expander.
+//
+// The same job as cc/front/loader.py: read a .zcr, expand all includes in place,
+// write the expanded text to stdout. The judge is a byte-for-byte comparison of the
+// two outputs.
+//
+// By default comments are **stripped**: this output is the compiler's real input, so the
+// capacity is measured on the stripped bytes; `--keep-comments` restores the old behaviour, for debugging
+// and differential comparison only. This shell inspects the loader alone (when the difference is obvious, start
+// at this layer); the product path is main.zcr, which strings loader, frontend and backend onto one pipeline.
+
+include "loader.zcr";
+
+fn main(h, sp) {
+    var ai = 1;
+    var keep = 0;
+    if (zcr_argc(sp) > 1) {
+        let a = zcr_argv(sp, 1);
+        if (ld_same(a, zcr_strlen(a), "--keep-comments", 15)) {
+            keep = 1;
+            ai = 2;
+        }
+    }
+    if (zcr_argc(sp) <= ai) {
+        zcr_eprintln("Usage: zincar-flat [--keep-comments] <file.zcr>");
+        return 2;
+    }
+    let l = alloc(LD_STATE);
+    // The buffer must be allocated in main's frame: the text is still needed after ld_load returns.
+    ld_init(l, alloc(LD_ARENA));
+    ld_setkeep(l, keep);
+    ld_load(l, zcr_argv(sp, ai));
+    zcr_write_n(1, get64(l + 0), get64(l + 8));
+    return 0;
+}

@@ -1,0 +1,1688 @@
+// front.zcr — S2b: frontend .zcr → IR.
+//
+// Replaces tests/front.sh. After the freeze the Python frontend is no longer the
+// reference. The judges are:
+//   - the IR of fib/sum against the **hand-written** fib10/sum10;
+//   - the interpreter (frozen semantics oracle) vs the real program zincar compiles;
+//   - the canonical IR form round-trips through zincar-ir;
+//   - error diagnostics and line-number mapping against the goldens.
+//
+// Python appears only in ir/interp.py (the frozen oracle), driven through the
+// command line, never imported.
+//
+// argv[6] is the shard (1..4); without it every shard runs. The split exists because
+// macOS scans each new executable (~0.3s): one shard is one process, so test.sh can
+// pay that scan four times in parallel instead of once per case. Inside a shard the
+// slice cases are merged into one executable by tests/lib/merge_cases.zcr, and only
+// fall back to per-case compiles when that merge fails.
+
+include "lib/suite.zcr";
+
+const CC_CAP = 4194304;      // compiler / assembler stdout (.cas or IR text)
+const ER_CAP = 65536;        // one process's stderr
+const OUT_CAP = 4096;        // a test program's stdout
+const GOLD_CAP = 1048576;    // a golden file or a previously written IR
+const MAXC = 48;             // cases in one merged batch
+const CASE_CAP = 4096;       // captured stderr for one case in a batch
+
+// The buffer record handed to the helpers. Everything here is allocated in main's
+// frame: a helper may only hand out numbers, never a pointer into its own frame.
+const B_CBUF = 0;    // compiler / assembler stdout
+const B_EBUF = 8;    // one process's stderr
+const B_STATS = 16;  // +0 stderr length, +8 stdout length
+const B_OBUF = 24;   // a test program's stdout
+const B_GBUF = 32;   // golden file / re-read IR
+const B_CERR = 40;   // MAXC * CASE_CAP of per-case stderr
+const B_NAMES = 48;
+const B_WANTS = 56;
+const B_LENS = 64;
+const B_DIR = 72;    // the merged-case directory
+const B_CELLS = 80;  // +0 cases, +8 batches, +16 pending expects
+const B_PIDX = 88;
+const B_PPAT = 96;
+const B_PLAB = 104;
+
+const C_NCASE = 0;
+const C_NBATCH = 8;
+const C_NPEND = 16;
+const C_NBIN = 24;
+
+// ---------------------------------------------------------------------------
+// Strings and paths.
+
+fn fv_in(shard, which) i64 {
+    if (shard == 0 || shard == which) { return 1; }
+    return 0;
+}
+
+fn fv_atoi(s) i64 {
+    var v = 0;
+    var i = 0;
+    while (get8(s + i) != 0) {
+        let c = get8(s + i);
+        if (c < 48 || c > 57) { return 0 - 1; }
+        v = v * 10 + (c - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+// dst = prefix + stem + suffix (NUL-terminated).
+fn fv_join3(dst, prefix, stem, suffix) i64 {
+    var p = tst_append(dst, 0, prefix);
+    p = tst_append(dst, p, stem);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+// dst = dir + "/" + stem + suffix (NUL-terminated).
+fn fv_join4(dst, dir, stem, suffix) i64 {
+    var p = tst_append(dst, 0, dir);
+    p = tst_append(dst, p, "/");
+    p = tst_append(dst, p, stem);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+// dst = dir + "/" + decimal(v) + suffix (NUL-terminated).
+fn fv_npath(dst, dir, v, suffix) i64 {
+    var p = tst_append(dst, 0, dir);
+    p = tst_append(dst, p, "/");
+    p = tst_append_dec(dst, p, v);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+// scratch/kind<N>.bin: macOS sporadically SIGKILLs an exec of a rewritten inode
+// (front.sh learned this the hard way), so every assembled binary gets its own name.
+fn fv_binpath(dst, scratch, kind, bufs) i64 {
+    let cells = get64(bufs + B_CELLS);
+    let n = get64(cells + C_NBIN);
+    put64(cells + C_NBIN, n + 1);
+    var p = tst_append(dst, 0, scratch);
+    p = tst_append(dst, p, "/");
+    p = tst_append(dst, p, kind);
+    p = tst_append_dec(dst, p, n);
+    p = tst_append(dst, p, ".bin");
+    put8(dst + p, 0);
+    return p;
+}
+
+fn fv_dec(dst, v) i64 {
+    let b = alloc(24);
+    var i = 23;
+    var x = v;
+    if (x == 0) {
+        put8(dst, 48);
+        put8(dst + 1, 0);
+        return 1;
+    }
+    while (x > 0) {
+        put8(b + i, 48 + x % 10);
+        x = x / 10;
+        i = i - 1;
+    }
+    let n = 23 - i;
+    zcr_memcpy(dst, b + i + 1, n);
+    put8(dst + n, 0);
+    return n;
+}
+
+// dst = a + decimal(v) + b (NUL-terminated).
+fn fv_dec_msg(dst, a, v, b) i64 {
+    var p = tst_append(dst, 0, a);
+    p = tst_append_dec(dst, p, v);
+    p = tst_append(dst, p, b);
+    put8(dst + p, 0);
+    return p;
+}
+
+// ---------------------------------------------------------------------------
+// Reporting.
+
+// ✗ desc, followed by ": detail" when detail is non-empty.
+fn fv_bad(st, desc, det, detn) i64 {
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(desc);
+    if (det != 0) {
+        let n = tst_trim_nl(det, detn);
+        if (n > 0) {
+            tst_out(": ");
+            tst_outn(det, n);
+        }
+    }
+    tst_out("\n");
+    return 0;
+}
+
+// Print the first differing line as "      line N: -golden +produced".
+fn fv_diff(gold, gn, got, gn2) i64 {
+    var n = gn;
+    if (gn2 < n) { n = gn2; }
+    var i = 0;
+    while (i < n && get8(gold + i) == get8(got + i)) { i = i + 1; }
+    if (i >= n && gn == gn2) {
+        tst_out("      (the texts are equal)\n");
+        return 0;
+    }
+    var line = 1;
+    var ls = 0;
+    var k = 0;
+    while (k < i) {
+        if (get8(gold + k) == 10) {
+            line = line + 1;
+            ls = k + 1;
+        }
+        k = k + 1;
+    }
+    var e1 = ls;
+    while (e1 < gn && get8(gold + e1) != 10) { e1 = e1 + 1; }
+    var b = i;
+    if (b > gn2) { b = gn2; }
+    while (b > 0 && get8(got + b - 1) != 10) { b = b - 1; }
+    var e2 = b;
+    while (e2 < gn2 && get8(got + e2) != 10) { e2 = e2 + 1; }
+    tst_out("      line ");
+    tst_putn(line);
+    tst_out(": -");
+    tst_outn(gold + ls, e1 - ls);
+    tst_out("\n        +");
+    tst_outn(got + b, e2 - b);
+    tst_out("\n");
+    return 0;
+}
+
+fn fv_warn(eb, el) i64 {
+    tst_out("  \x1b[33m!\x1b[0m merged test case failed, falling back to per-case execution (");
+    tst_outn(eb, tst_first_line(eb, tst_trim_nl(eb, el)));
+    tst_out(")\n");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Processes.
+
+// Run argv with stdout and stderr on separate pipes; inpath != 0 is opened as
+// stdin. Returns (exit code << 32) | stdout length and puts the stderr length in
+// stats+0. Two sequential reads are enough because no tool here writes more than
+// ER_CAP to stderr (the compiler reports one diagnostic, it does not dump output).
+fn fv_cap(av, env, inpath, ob, oc, eb, ec, stats) i64 {
+    put64(stats, 0);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ofds) != 0) { return (127 << 32); }
+    if (sys_pipe(efds) != 0) { return (127 << 32); }
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        if (inpath != 0) {
+            let fd = sys_open(inpath, 0);
+            if (fd >= 0) {
+                sys_dup2(fd, 0);
+                if (fd != 0) { sys_close(fd); }
+            }
+        }
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(av), av, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    var total = 0;
+    while (total < oc) {
+        let r = sys_read(orfd, ob + total, oc - total);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ec) {
+        let r = sys_read(erfd, eb + et, ec - et);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stats, et);
+    return (code << 32) | total;
+}
+
+// zincar1 <src> [x1] [x2] --target=T: stdout into out (skipped when 0), stderr
+// into B_EBUF. Returns (exit code << 32) | stderr length; stdout length is stats+8.
+fn fv_cc(tc, env, bufs, src, x1, x2, out) i64 {
+    let av = alloc(8 * 8);
+    put64(av, get64(tc + 0));
+    var k = 1;
+    put64(av + k * 8, src);
+    k = k + 1;
+    if (x1 != 0) {
+        put64(av + k * 8, x1);
+        k = k + 1;
+    }
+    if (x2 != 0) {
+        put64(av + k * 8, x2);
+        k = k + 1;
+    }
+    put64(av + k * 8, get64(tc + 24));
+    k = k + 1;
+    put64(av + k * 8, 0);
+    let stats = get64(bufs + B_STATS);
+    let r = fv_cap(av, env, 0, get64(bufs + B_CBUF), CC_CAP - 1,
+                   get64(bufs + B_EBUF), ER_CAP - 1, stats);
+    let on = tst_len(r);
+    put64(stats + 8, on);
+    if (out != 0 && on > 0) {
+        if (tst_write_n(out, get64(bufs + B_CBUF), on, env) != 0) {
+            return (127 << 32) | get64(stats);
+        }
+    }
+    return (tst_code(r) << 32) | get64(stats);
+}
+
+// zincar-as <cas> --target=T into bin. Same return convention as fv_cc.
+fn fv_asm(tc, env, bufs, cas, bin) i64 {
+    let av = alloc(5 * 8);
+    put64(av, get64(tc + 8));
+    put64(av + 8, cas);
+    put64(av + 16, get64(tc + 24));
+    put64(av + 24, 0);
+    let stats = get64(bufs + B_STATS);
+    let r = fv_cap(av, env, 0, get64(bufs + B_CBUF), CC_CAP - 1,
+                   get64(bufs + B_EBUF), ER_CAP - 1, stats);
+    let on = tst_len(r);
+    put64(stats + 8, on);
+    if (tst_code(r) != 0) { return (tst_code(r) << 32) | get64(stats); }
+    if (tst_write_n(bin, get64(bufs + B_CBUF), on, env) != 0) {
+        return (127 << 32) | get64(stats);
+    }
+    if (tst_chmod_x(bin) != 0) { return (126 << 32) | get64(stats); }
+    return (tst_code(r) << 32) | get64(stats);
+}
+
+// Compile src for the host target and assemble it into bin.
+// 0 = ok, 1 = generation failed, 2 = assembly failed; the failing step's stderr is
+// in B_EBUF and its length at B_STATS+0.
+fn fv_build(tc, env, bufs, src, flag, cas, bin) i64 {
+    let r = fv_cc(tc, env, bufs, src, flag, 0, cas);
+    if ((r >> 32) != 0) { return 1; }
+    let r2 = fv_asm(tc, env, bufs, cas, bin);
+    if ((r2 >> 32) != 0) { return 2; }
+    return 0;
+}
+
+// Build src and run it. Returns the exit code, or -1 after reporting the build
+// failure (the shell's run_prog plus its "compilation failed" message).
+fn fv_run_src(st, tc, env, bufs, name, srcpath, cas, scratch) i64 {
+    let bin = alloc(1024);
+    fv_binpath(bin, scratch, "b", bufs);
+    let r = fv_build(tc, env, bufs, srcpath, 0, cas, bin);
+    if (r != 0) {
+        let d = alloc(1024);
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ".zcr compilation failed");
+        put8(d + p, 0);
+        fv_bad(st, d, get64(bufs + B_EBUF), get64(get64(bufs + B_STATS)));
+        return 0 - 1;
+    }
+    let av = alloc(2 * 8);
+    put64(av, bin);
+    put64(av + 8, 0);
+    let stats = get64(bufs + B_STATS);
+    let rr = fv_cap(av, env, 0, get64(bufs + B_OBUF), OUT_CAP - 1,
+                    get64(bufs + B_EBUF), ER_CAP - 1, stats);
+    put64(stats + 8, tst_len(rr));
+    return tst_code(rr);
+}
+
+// Run bin with optional stdin; stdout into B_OBUF, stderr into B_EBUF.
+fn fv_run(bin, env, inpath, bufs) i64 {
+    let av = alloc(3 * 8);
+    var p = 0;
+    if (sys_access(".cache/zincar-tests/runmacho", 0) == 0) {
+        put64(av + 0, ".cache/zincar-tests/runmacho");
+        p = 1;
+    }
+    put64(av + p * 8, bin);
+    put64(av + (p + 1) * 8, 0);
+    let stats = get64(bufs + B_STATS);
+    let r = fv_cap(av, env, inpath, get64(bufs + B_OBUF), OUT_CAP - 1,
+                   get64(bufs + B_EBUF), ER_CAP - 1, stats);
+    put64(stats + 8, tst_len(r));
+    return tst_code(r);
+}
+
+// ---------------------------------------------------------------------------
+// Merged cases.
+//
+// A section registers its cases with fv_case; fv_flush then asks merge_cases to
+// build one program with an argv dispatcher, compiles it once and runs it once per
+// case. If any step fails the batch is dropped and the cases are compiled and run
+// one by one (same assertions, only the exec scan is paid per case).
+
+fn fv_case(st, bufs, env, name, src, want) i64 {
+    let cells = get64(bufs + B_CELLS);
+    let n = get64(cells + C_NCASE);
+    if (n >= MAXC) {
+        fv_bad(st, "too many cases in one batch", 0, 0);
+        return 0 - 1;
+    }
+    let p = alloc(1024);
+    fv_npath(p, get64(bufs + B_DIR), n + 1, ".zcr");
+    if (tst_write_str(p, src, env) != 0) {
+        fv_bad(st, "cannot write the case fixture", 0, 0);
+        return 0 - 1;
+    }
+    put64(get64(bufs + B_NAMES) + n * 8, name);
+    put64(get64(bufs + B_WANTS) + n * 8, want);
+    put64(get64(bufs + B_LENS) + n * 8, 0);
+    put64(cells + C_NCASE, n + 1);
+    return n;
+}
+
+fn fv_expect(bufs, idx, pattern, label) i64 {
+    if (idx < 0) { return 0; }
+    let cells = get64(bufs + B_CELLS);
+    let n = get64(cells + C_NPEND);
+    if (n >= MAXC) { return 0; }
+    put64(get64(bufs + B_PIDX) + n * 8, idx);
+    put64(get64(bufs + B_PPAT) + n * 8, pattern);
+    put64(get64(bufs + B_PLAB) + n * 8, label);
+    put64(cells + C_NPEND, n + 1);
+    return 0;
+}
+
+fn fv_case_result(st, name, got, want) i64 {
+    let d = alloc(1024);
+    if (got == want) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, " → exit ");
+        p = tst_append_dec(d, p, got);
+        put8(d + p, 0);
+        tst_ok(st, d);
+    } else {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, " exit ");
+        p = tst_append_dec(d, p, got);
+        p = tst_append(d, p, ", expected ");
+        p = tst_append_dec(d, p, want);
+        put8(d + p, 0);
+        tst_bad(st, d);
+    }
+    return 0;
+}
+
+fn fv_flush(st, tc, env, bufs) i64 {
+    let cells = get64(bufs + B_CELLS);
+    let n = get64(cells + C_NCASE);
+    if (n == 0) { return 0; }
+    let dir = get64(bufs + B_DIR);
+    let stats = get64(bufs + B_STATS);
+    let eb = get64(bufs + B_EBUF);
+    let cerr = get64(bufs + B_CERR);
+    let names = get64(bufs + B_NAMES);
+    let wants = get64(bufs + B_WANTS);
+    let lens = get64(bufs + B_LENS);
+
+    // merge_cases only counts the non-empty lines of the order file: one "c" per case
+    let order = alloc(MAXC * 2 + 8);
+    var i = 0;
+    while (i < n) {
+        put8(order + i * 2, 99);
+        put8(order + i * 2 + 1, 10);
+        i = i + 1;
+    }
+    let op = alloc(1024);
+    fv_join4(op, dir, "order", "");
+    var okb = 1;
+    if (tst_write_n(op, order, n * 2, env) != 0) { okb = 0; }
+    if (okb != 0 && sys_access(get64(tc + 32), 0) != 0) { okb = 0; }
+
+    let bz = alloc(1024);
+    fv_join4(bz, dir, "batch", ".zcr");
+    let bc = alloc(1024);
+    fv_join4(bc, dir, "batch", ".cas");
+    let bnum = get64(cells + C_NBATCH);
+    let bb = alloc(1024);
+    fv_npath(bb, dir, bnum, ".bin");
+
+    if (okb != 0) {
+        let av = alloc(4 * 8);
+        put64(av, get64(tc + 32));
+        put64(av + 8, dir);
+        put64(av + 16, "$RT");
+        put64(av + 24, 0);
+        let r = fv_cap(av, env, 0, get64(bufs + B_CBUF), CC_CAP - 1, eb, ER_CAP - 1, stats);
+        if (tst_code(r) != 0) {
+            fv_warn(eb, get64(stats));
+            okb = 0;
+        } else if (tst_write_n(bz, get64(bufs + B_CBUF), tst_len(r), env) != 0) {
+            fv_warn(eb, get64(stats));
+            okb = 0;
+        }
+    } else {
+        fv_warn(eb, get64(stats));
+    }
+
+    if (okb != 0) {
+        let r = fv_cc(tc, env, bufs, bz, 0, 0, bc);
+        if ((r >> 32) != 0) {
+            fv_warn(eb, tst_len(r));
+            okb = 0;
+        } else {
+            let r2 = fv_asm(tc, env, bufs, bc, bb);
+            if ((r2 >> 32) != 0) {
+                fv_warn(eb, tst_len(r2));
+                okb = 0;
+            }
+        }
+    }
+
+    if (okb != 0) {
+        var k = 0;
+        while (k < n) {
+            let ids = alloc(8);
+            fv_dec(ids, k);
+            let rav = alloc(3 * 8);
+            put64(rav, bb);
+            put64(rav + 8, ids);
+            put64(rav + 16, 0);
+            let rr = fv_cap(rav, env, 0, get64(bufs + B_OBUF), OUT_CAP - 1,
+                            cerr + k * CASE_CAP, CASE_CAP - 1, stats);
+            put64(lens + k * 8, get64(stats));
+            fv_case_result(st, get64(names + k * 8), tst_code(rr), get64(wants + k * 8));
+            k = k + 1;
+        }
+    } else {
+        var k = 0;
+        while (k < n) {
+            let cs = alloc(1024);
+            fv_npath(cs, dir, k + 1, ".zcr");
+            let cc = alloc(1024);
+            fv_npath(cc, dir, k + 1, ".cas");
+            let cb = alloc(1024);
+            fv_binpath(cb, dir, "c", bufs);
+            let name = get64(names + k * 8);
+            let want = get64(wants + k * 8);
+            if (fv_build(tc, env, bufs, cs, 0, cc, cb) != 0) {
+                let d = alloc(1024);
+                var p = tst_append(d, 0, name);
+                p = tst_append(d, p, " compilation failed");
+                put8(d + p, 0);
+                fv_bad(st, d, eb, get64(stats));
+                put64(lens + k * 8, 0);
+            } else {
+                let rav = alloc(2 * 8);
+                put64(rav, cb);
+                put64(rav + 8, 0);
+                let rr = fv_cap(rav, env, 0, get64(bufs + B_OBUF), OUT_CAP - 1,
+                                cerr + k * CASE_CAP, CASE_CAP - 1, stats);
+                put64(lens + k * 8, get64(stats));
+                fv_case_result(st, name, tst_code(rr), want);
+            }
+            k = k + 1;
+        }
+    }
+
+    let np = get64(cells + C_NPEND);
+    var pi = 0;
+    while (pi < np) {
+        let idx = get64(get64(bufs + B_PIDX) + pi * 8);
+        let pat = get64(get64(bufs + B_PPAT) + pi * 8);
+        let lab = get64(get64(bufs + B_PLAB) + pi * 8);
+        let el = get64(lens + idx * 8);
+        let e = cerr + idx * CASE_CAP;
+        if (tst_find(e, el, pat) >= 0) {
+            tst_ok(st, lab);
+        } else {
+            let d = alloc(CASE_CAP + 512);
+            var q = tst_append(d, 0, lab);
+            q = tst_append(d, q, "：stderr=");
+            q = tst_appendn(d, q, e, tst_trim_nl(e, el));
+            put8(d + q, 0);
+            tst_bad(st, d);
+        }
+        pi = pi + 1;
+    }
+
+    put64(cells + C_NCASE, 0);
+    put64(cells + C_NPEND, 0);
+    put64(cells + C_NBATCH, get64(cells + C_NBATCH) + 1);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Sections.
+
+// [2/6] one source/golden pair, byte-for-byte.
+fn fv_golden(st, tc, env, bufs, name, gold) i64 {
+    let src = alloc(1024);
+    fv_join3(src, "examples/", name, ".zcr");
+    let gp = alloc(1024);
+    fv_join3(gp, "examples/", gold, ".ir");
+    let d = alloc(1024);
+    let r = fv_cc(tc, env, bufs, src, "--emit=ir", 0, 0);
+    if ((r >> 32) != 0) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ".zcr compilation failed");
+        put8(d + p, 0);
+        fv_bad(st, d, get64(bufs + B_EBUF), tst_len(r));
+        return 0;
+    }
+    let on = get64(get64(bufs + B_STATS) + 8);
+    let gn = tst_read(gp, get64(bufs + B_GBUF), GOLD_CAP - 1);
+    if (gn < 0) {
+        var p = tst_append(d, 0, "cannot read ");
+        p = tst_append(d, p, gp);
+        put8(d + p, 0);
+        fv_bad(st, d, 0, 0);
+        return 0;
+    }
+    if (tst_eq(get64(bufs + B_CBUF), on, get64(bufs + B_GBUF), gn) != 0) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ".zcr ≡ ");
+        p = tst_append(d, p, gold);
+        p = tst_append(d, p, ".ir（");
+        p = tst_append_dec(d, p, on);
+        p = tst_append(d, p, " bytes）");
+        put8(d + p, 0);
+        tst_ok(st, d);
+    } else {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ".zcr does not match ");
+        p = tst_append(d, p, gold);
+        p = tst_append(d, p, ".ir");
+        put8(d + p, 0);
+        fv_bad(st, d, 0, 0);
+        fv_diff(get64(bufs + B_GBUF), gn, get64(bufs + B_CBUF), on);
+    }
+    return 0;
+}
+
+// [3/6] interpreter result vs the real program's exit code.
+fn fv_sem(st, tc, env, bufs, name, cas, scratch, ir) i64 {
+    let bin = alloc(1024);
+    fv_binpath(bin, scratch, "s", bufs);
+    let src = alloc(1024);
+    fv_join3(src, "examples/", name, ".zcr");
+    let d = alloc(1024);
+    let eb = get64(bufs + B_EBUF);
+    let stats = get64(bufs + B_STATS);
+    let r = fv_cc(tc, env, bufs, src, "--emit=ir", 0, ir);
+    if ((r >> 32) != 0) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ".zcr compilation failed");
+        put8(d + p, 0);
+        fv_bad(st, d, eb, tst_len(r));
+        return 0;
+    }
+    let av = alloc(4 * 8);
+    put64(av, get64(tc + 40));
+    put64(av + 8, "ir/interp.py");
+    put64(av + 16, ir);
+    put64(av + 24, 0);
+    let r2 = fv_cap(av, env, 0, get64(bufs + B_OBUF), OUT_CAP - 1, eb, ER_CAP - 1, stats);
+    let want = tst_code(r2);
+    if (get64(stats) > 0) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ".ir interpretation failed");
+        put8(d + p, 0);
+        fv_bad(st, d, eb, get64(stats));
+        return 0;
+    }
+    let r3 = fv_cc(tc, env, bufs, src, 0, 0, cas);
+    if ((r3 >> 32) != 0) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, " generation failed");
+        put8(d + p, 0);
+        fv_bad(st, d, eb, tst_len(r3));
+        return 0;
+    }
+    let r4 = fv_asm(tc, env, bufs, cas, bin);
+    if ((r4 >> 32) != 0) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, " assembly failed");
+        put8(d + p, 0);
+        fv_bad(st, d, eb, tst_len(r4));
+        return 0;
+    }
+    let got = fv_run(bin, env, 0, bufs);
+    var p2 = tst_append(d, 0, name);
+    p2 = tst_append(d, p2, "  interpreter=");
+    p2 = tst_append_dec(d, p2, want);
+    p2 = tst_append(d, p2, "  program=");
+    p2 = tst_append_dec(d, p2, got);
+    put8(d + p2, 0);
+    if (want == got) {
+        tst_ok(st, d);
+    } else {
+        tst_bad(st, d);
+    }
+    return 0;
+}
+
+// [4/6] and [4b]: zincar-ir must reproduce the IR byte-for-byte.
+fn fv_ir_rt(st, tc, env, bufs, name, irpath, opt) i64 {
+    let src = alloc(1024);
+    fv_join3(src, "examples/", name, ".zcr");
+    let d = alloc(1024);
+    let eb = get64(bufs + B_EBUF);
+    let stats = get64(bufs + B_STATS);
+    var r = 0;
+    if (opt != 0) {
+        r = fv_cc(tc, env, bufs, src, "--emit=ir", "--opt", irpath);
+        if ((r >> 32) != 0) {
+            var p = tst_append(d, 0, name);
+            p = tst_append(d, p, " --opt compilation failed");
+            put8(d + p, 0);
+            fv_bad(st, d, eb, tst_len(r));
+            return 0;
+        }
+    } else {
+        r = fv_cc(tc, env, bufs, src, "--emit=ir", 0, irpath);
+    }
+    let av = alloc(3 * 8);
+    put64(av, get64(tc + 16));
+    put64(av + 8, irpath);
+    put64(av + 16, 0);
+    let r2 = fv_cap(av, env, 0, get64(bufs + B_CBUF), CC_CAP - 1, eb, ER_CAP - 1, stats);
+    let gn = tst_read(irpath, get64(bufs + B_GBUF), GOLD_CAP - 1);
+    var same = 0;
+    if (tst_code(r2) == 0 && gn >= 0) {
+        if (tst_eq(get64(bufs + B_CBUF), tst_len(r2), get64(bufs + B_GBUF), gn) != 0) { same = 1; }
+    }
+    if (same != 0) {
+        var p = tst_append(d, 0, name);
+        if (opt != 0) {
+            p = tst_append(d, p, ".opt.ir round-trips through zincar-ir");
+        } else {
+            p = tst_append(d, p, ".ir roundtrip lossless");
+        }
+        put8(d + p, 0);
+        tst_ok(st, d);
+    } else {
+        var p = tst_append(d, 0, name);
+        if (opt != 0) {
+            p = tst_append(d, p, ".opt.ir is not in canonical form");
+        } else {
+            p = tst_append(d, p, ".ir is not in canonical form");
+        }
+        put8(d + p, 0);
+        fv_bad(st, d, eb, get64(stats));
+    }
+    return 0;
+}
+
+// [4b] one program: the --opt artifact round-trips and keeps the interpreter result.
+fn fv_opt(st, tc, env, bufs, scratch, name) i64 {
+    let irp = alloc(1024);
+    fv_join4(irp, scratch, name, ".opt.ir");
+    fv_ir_rt(st, tc, env, bufs, name, irp, 1);
+
+    let base = alloc(1024);
+    fv_join4(base, scratch, name, ".base.ir");
+    let src = alloc(1024);
+    fv_join3(src, "examples/", name, ".zcr");
+    let eb = get64(bufs + B_EBUF);
+    let stats = get64(bufs + B_STATS);
+    let d = alloc(1024);
+    fv_cc(tc, env, bufs, src, "--emit=ir", 0, base);
+
+    let av = alloc(4 * 8);
+    put64(av, get64(tc + 40));
+    put64(av + 8, "ir/interp.py");
+    put64(av + 16, base);
+    put64(av + 24, 0);
+    let ra = fv_cap(av, env, 0, get64(bufs + B_OBUF), OUT_CAP - 1, eb, ER_CAP - 1, stats);
+    let a = tst_code(ra);
+    put64(av + 16, irp);
+    let rb = fv_cap(av, env, 0, get64(bufs + B_OBUF), OUT_CAP - 1, eb, ER_CAP - 1, stats);
+    let b = tst_code(rb);
+    if (a == b) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, " interpreter (unoptimized=");
+        p = tst_append_dec(d, p, a);
+        p = tst_append(d, p, " / --opt=");
+        p = tst_append_dec(d, p, b);
+        p = tst_append(d, p, ") consistent");
+        put8(d + p, 0);
+        tst_ok(st, d);
+    } else {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, " --opt changed the semantics: unoptimized=");
+        p = tst_append_dec(d, p, a);
+        p = tst_append(d, p, ", optimized=");
+        p = tst_append_dec(d, p, b);
+        put8(d + p, 0);
+        tst_bad(st, d);
+    }
+    return 0;
+}
+
+// The relocated diagnostics: "<TMP>" stands for the scratch directory.
+fn fv_norm(dst, src, n, tmp) i64 {
+    let tn = zcr_strlen(tmp);
+    var o = 0;
+    var i = 0;
+    while (i < n) {
+        if (i + tn <= n && tst_eq(src + i, tn, tmp, tn) != 0) {
+            o = tst_append(dst, o, "<TMP>");
+            i = i + tn;
+        } else {
+            put8(dst + o, get8(src + i));
+            o = o + 1;
+            i = i + 1;
+        }
+    }
+    put8(dst + o, 0);
+    return o;
+}
+
+// [6/6] one fixture must be rejected, with the golden diagnostic.
+fn fv_expect_error(st, tc, env, bufs, scratch, negp, name, src) i64 {
+    let d = alloc(1024);
+    let eb = get64(bufs + B_EBUF);
+    if (tst_write_str(negp, src, env) != 0) {
+        fv_bad(st, "cannot write the diagnostic fixture", 0, 0);
+        return 0;
+    }
+    let r = fv_cc(tc, env, bufs, negp, 0, 0, 0);
+    if ((r >> 32) == 0) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ": expected an error, but compilation succeeded");
+        put8(d + p, 0);
+        fv_bad(st, d, 0, 0);
+        return 0;
+    }
+    let norm = alloc(ER_CAP + 64);
+    let nn = fv_norm(norm, eb, tst_len(r), scratch);
+    let gp = alloc(1024);
+    fv_join3(gp, "tests/golden/front/err/", name, ".err");
+    let gn = tst_read(gp, get64(bufs + B_GBUF), GOLD_CAP - 1);
+    if (gn >= 0 && tst_eq(norm, nn, get64(bufs + B_GBUF), gn) != 0) {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, " → ");
+        p = tst_appendn(d, p, norm, tst_first_line(norm, nn));
+        put8(d + p, 0);
+        tst_ok(st, d);
+    } else {
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, ": diagnostic differs from golden");
+        put8(d + p, 0);
+        if (gn >= 0) {
+            fv_bad(st, d, 0, 0);
+            fv_diff(get64(bufs + B_GBUF), gn, norm, nn);
+        } else {
+            var p2 = tst_append(d, 0, name);
+            p2 = tst_append(d, p2, ": cannot read ");
+            p2 = tst_append(d, p2, gp);
+            put8(d + p2, 0);
+            fv_bad(st, d, 0, 0);
+        }
+    }
+    return 0;
+}
+
+// [6/6] inc / outer: one golden comparison against a fixture with a known path.
+// emit != 0 asks for --emit=ir; passdesc is reported when the file compiles.
+fn fv_golden_err(st, tc, env, bufs, scratch, srcpath, emit, name, okdesc, baddesc, passdesc) i64 {
+    var r = 0;
+    if (emit != 0) {
+        r = fv_cc(tc, env, bufs, srcpath, "--emit=ir", 0, 0);
+    } else {
+        r = fv_cc(tc, env, bufs, srcpath, 0, 0, 0);
+    }
+    let norm = alloc(ER_CAP + 64);
+    let nn = fv_norm(norm, get64(bufs + B_EBUF), tst_len(r), scratch);
+    let gp = alloc(1024);
+    fv_join3(gp, "tests/golden/front/err/", name, ".err");
+    let gn = tst_read(gp, get64(bufs + B_GBUF), GOLD_CAP - 1);
+    if (tst_code(r) == 0) {
+        fv_bad(st, passdesc, 0, 0);
+        return 0;
+    }
+    if (gn >= 0 && tst_eq(norm, nn, get64(bufs + B_GBUF), gn) != 0) {
+        tst_ok(st, okdesc);
+    } else {
+        fv_bad(st, baddesc, norm, nn);
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: front.zcr <tools> <scratch> <target> <PATH> <python> [shard 1..4]\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    var shard = 0;
+    if (argc >= 7) {
+        shard = fv_atoi(zcr_argv(sp, 6));
+        if (shard < 1 || shard > 4) { shard = 0; }
+    }
+
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let zir = alloc(1024);
+    tst_path(zir, scratch, "zincar-ir");
+    let mc = alloc(1024);
+    tst_path(mc, scratch, "merge_cases");
+
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let tc = alloc(48);
+    put64(tc + 0, z1);
+    put64(tc + 8, zas);
+    put64(tc + 16, zir);
+    put64(tc + 24, tflag);
+    put64(tc + 32, mc);
+    put64(tc + 40, py);
+
+    let bufs = alloc(112);
+    put64(bufs + B_CBUF, alloc(CC_CAP));
+    put64(bufs + B_EBUF, alloc(ER_CAP));
+    put64(bufs + B_STATS, alloc(32));
+    put64(bufs + B_OBUF, alloc(OUT_CAP));
+    put64(bufs + B_GBUF, alloc(GOLD_CAP));
+    put64(bufs + B_CERR, alloc(MAXC * CASE_CAP));
+    put64(bufs + B_NAMES, alloc(MAXC * 8));
+    put64(bufs + B_WANTS, alloc(MAXC * 8));
+    put64(bufs + B_LENS, alloc(MAXC * 8));
+    let sdir = alloc(1024);
+    tst_path(sdir, scratch, ".slice");
+    put64(bufs + B_DIR, sdir);
+    let cells = alloc(40);
+    put64(cells + C_NCASE, 0);
+    put64(cells + C_NBATCH, 0);
+    put64(cells + C_NPEND, 0);
+    put64(cells + C_NBIN, 0);
+    put64(bufs + B_CELLS, cells);
+    put64(bufs + B_PIDX, alloc(MAXC * 8));
+    put64(bufs + B_PPAT, alloc(MAXC * 8));
+    put64(bufs + B_PLAB, alloc(MAXC * 8));
+    tst_mkdir(sdir);
+
+    let p_src = alloc(1024);
+    let p_cas = alloc(1024);
+    let p_ir = alloc(1024);
+    tst_path(p_src, scratch, "x.zcr");
+    tst_path(p_cas, scratch, "x.cas");
+    tst_path(p_ir, scratch, "x.ir");
+
+    let negp = alloc(1024);
+    let incp = alloc(1024);
+    let libp = alloc(1024);
+    let outerp = alloc(1024);
+    let cyc1p = alloc(1024);
+    let cyc2p = alloc(1024);
+    tst_path(negp, scratch, "neg.zcr");
+    tst_path(incp, scratch, "inc.zcr");
+    tst_path(libp, scratch, "lib.zcr");
+    tst_path(outerp, scratch, "outer.zcr");
+    tst_path(cyc1p, scratch, "cyc1.zcr");
+    tst_path(cyc2p, scratch, "cyc2.zcr");
+
+    let eb = get64(bufs + B_EBUF);
+    let stats = get64(bufs + B_STATS);
+    let obuf = get64(bufs + B_OBUF);
+    let gbuf = get64(bufs + B_GBUF);
+    let cbuf = get64(bufs + B_CBUF);
+
+    let run1 = fv_in(shard, 1);
+    let run2 = fv_in(shard, 2);
+    let run3 = fv_in(shard, 3);
+    let run4 = fv_in(shard, 4);
+
+    tst_out("[1/6] Building: seed1 / seed-as → zincar1 / zincar-as / zincar-ir\n");
+    if (sys_access(z1, 0) != 0 || sys_access(zas, 0) != 0) {
+        tst_bad(st, "zincar tool or seed build failed");
+        return 1;
+    }
+    var toolok = 1;
+    if (run4 != 0) {
+        if (fv_build(tc, env, bufs, "compiler/irprint.zcr", "--stack=compiler", p_cas, zir) != 0) {
+            toolok = 0;
+        }
+    }
+    // A failed merge_cases build is not fatal: fv_flush falls back to per-case compiles.
+    fv_build(tc, env, bufs, "tests/lib/merge_cases.zcr", 0, p_cas, mc);
+    if (toolok != 0) {
+        tst_ok(st, "frontend tooling ready (Python compiles seed only)");
+    } else {
+        tst_bad(st, "zincar tool or seed build failed");
+        return tst_summary(st, "S2b");
+    }
+
+    if (run1 != 0) {
+        tst_out("[2/6] golden comparison: fib/sum byte-for-byte identical to hand-written IR\n");
+        let pairs = alloc(16);
+        put64(pairs, "fib");
+        put64(pairs + 8, "sum");
+        let golds = alloc(16);
+        put64(golds, "fib10");
+        put64(golds + 8, "sum10");
+        var i = 0;
+        while (i < 2) {
+            fv_golden(st, tc, env, bufs, get64(pairs + i * 8), get64(golds + i * 8));
+            i = i + 1;
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run1 != 0) {
+        tst_out("[2b] Type annotation does not change the lowered output (S5-a)\n");
+        let typed = "fn fib(n: i64) i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } fn main() i64 { return fib(10); }\n";
+        if (tst_write_str(p_src, typed, env) != 0) {
+            tst_bad(st, "cannot write the typed fib fixture");
+        } else {
+            let r = fv_cc(tc, env, bufs, p_src, "--emit=ir", 0, 0);
+            if ((r >> 32) != 0) {
+                fv_bad(st, "typed fib compilation failed", eb, tst_len(r));
+            } else {
+                let on = get64(stats + 8);
+                let gn = tst_read("examples/fib10.ir", gbuf, GOLD_CAP - 1);
+                if (gn >= 0 && tst_eq(cbuf, on, gbuf, gn) != 0) {
+                    tst_ok(st, "typed fib ≡ fib10.ir (annotations do not affect IR)");
+                } else {
+                    fv_bad(st, "typed fib does not match fib10.ir", 0, 0);
+                    fv_diff(gbuf, gn, cbuf, on);
+                }
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run1 != 0) {
+        tst_out("[3/6] semantics: interpreter result == exit code of the real program compiled by zincar\n");
+        let names = alloc(5 * 8);
+        put64(names, "fib");
+        put64(names + 8, "sum");
+        put64(names + 16, "gcd");
+        put64(names + 24, "logic");
+        put64(names + 32, "bits");
+        var i = 0;
+        while (i < 5) {
+            fv_sem(st, tc, env, bufs, get64(names + i * 8), p_cas, scratch, p_ir);
+            i = i + 1;
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run1 != 0) {
+        tst_out("[3b] subscript p[i]: width from type\n");
+        let idx = "fn main() i64 { let b: [8]u8 = alloc(8); b[0] = 3; b[1] = 4; let a: [4]i64 = alloc(32); a[0] = b[0]; a[1] = b[1]; return a[0] + a[1]; }\n";
+        if (tst_write_str(p_src, idx, env) != 0) {
+            tst_bad(st, "cannot write the idx fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "idx", p_src, p_cas, scratch);
+            if (got >= 0) {
+                if (got == 7) {
+                    tst_ok(st, "u8 write, i64 read: 3+4=7");
+                } else {
+                    let d = alloc(512);
+                    fv_dec_msg(d, "idx exit code ", got, ", expected 7");
+                    tst_bad(st, d);
+                }
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run1 != 0) {
+        tst_out("[3b2] [N]T bounds check: out-of-bounds traps, in-bounds proceeds as usual; *T explicitly unchecked\n");
+        let d = alloc(1024);
+        let idx = "fn main() i64 { let b: [8]u8 = alloc(8); b[0] = 3; b[1] = 4; let a: [4]i64 = alloc(32); a[0] = b[0]; a[1] = b[1]; return a[0] + a[1]; }\n";
+
+        let oob = "fn main() i64 { let a: [4]i64 = alloc(32); a[4] = 1; return 0; }\n";
+        if (tst_write_str(p_src, oob, env) != 0) {
+            tst_bad(st, "cannot write the oob fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "oob", p_src, p_cas, scratch);
+            if (got >= 0) {
+                let en = get64(stats);
+                if (got != 0 && tst_find(eb, en, ":1: index out of bounds") >= 0) {
+                    var p = tst_append(d, 0, "a[4] (N=4) out of bounds: exit ");
+                    p = tst_append_dec(d, p, got);
+                    p = tst_append(d, p, ", stderr has diagnostic");
+                    put8(d + p, 0);
+                    tst_ok(st, d);
+                } else {
+                    var p = tst_append(d, 0, "a[4] out of bounds: exit ");
+                    p = tst_append_dec(d, p, got);
+                    p = tst_append(d, p, ", stderr=");
+                    p = tst_appendn(d, p, eb, tst_trim_nl(eb, en));
+                    put8(d + p, 0);
+                    tst_bad(st, d);
+                }
+            }
+        }
+
+        let pan = "fn main() i64 {\n    panic(\"boom\");\n    return 0;\n}\n";
+        if (tst_write_str(p_src, pan, env) != 0) {
+            tst_bad(st, "cannot write the panic fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "panic", p_src, p_cas, scratch);
+            if (got >= 0) {
+                let en = get64(stats);
+                if (got == 1 && tst_find(eb, en, ":2: boom") >= 0) {
+                    tst_ok(st, "panic: file:line + message, exit 1");
+                } else {
+                    var p = tst_append(d, 0, "panic exit ");
+                    p = tst_append_dec(d, p, got);
+                    p = tst_append(d, p, ", stderr=");
+                    p = tst_appendn(d, p, eb, tst_trim_nl(eb, en));
+                    put8(d + p, 0);
+                    tst_bad(st, d);
+                }
+            }
+        }
+
+        // A message longer than the old fixed 1024-byte trap buffer must arrive whole.
+        let xs = alloc(1200);
+        var xi = 0;
+        while (xi < 1200) { put8(xs + xi, 120); xi = xi + 1; }
+        let longsrc = alloc(4096);
+        var lp = tst_append(longsrc, 0, "fn main() i64 {\n    panic(\"");
+        lp = tst_appendn(longsrc, lp, xs, 1200);
+        lp = tst_append(longsrc, lp, "\");\n    return 0;\n}\n");
+        put8(longsrc + lp, 0);
+        if (tst_write_str(p_src, longsrc, env) != 0) {
+            tst_bad(st, "cannot write the long panic fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "longpanic", p_src, p_cas, scratch);
+            if (got >= 0) {
+                let en = get64(stats);
+                if (got == 1 && en > 1200) {
+                    tst_ok(st, "long panic message is not truncated");
+                } else {
+                    var p = tst_append(d, 0, "long panic stderr bytes=");
+                    p = tst_append_dec(d, p, en);
+                    put8(d + p, 0);
+                    tst_bad(st, d);
+                }
+            }
+        }
+
+        let negidx = "fn main() i64 { let a: [4]i64 = alloc(32); a[0 - 1] = 1; return 0; }\n";
+        if (tst_write_str(p_src, negidx, env) != 0) {
+            tst_bad(st, "cannot write the negidx fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "negidx", p_src, p_cas, scratch);
+            if (got >= 0) {
+                if (got != 0) {
+                    fv_dec_msg(d, "a[-1] out of bounds: exit ", got, "");
+                    tst_ok(st, d);
+                } else {
+                    tst_bad(st, "a[-1] out of bounds yet exit 0");
+                }
+            }
+        }
+
+        let oobr = "fn main() i64 { let a: [4]i64 = alloc(32); return a[4]; }\n";
+        if (tst_write_str(p_src, oobr, env) != 0) {
+            tst_bad(st, "cannot write the oobr fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "oobr", p_src, p_cas, scratch);
+            if (got >= 0) {
+                if (got != 0) {
+                    fv_dec_msg(d, "a[4] read out of bounds: exit ", got, "");
+                    tst_ok(st, d);
+                } else {
+                    tst_bad(st, "a[4] out-of-bounds read but exit 0");
+                }
+            }
+        }
+
+        let inb = "fn main() i64 { let a: [4]i64 = alloc(32); a[0] = 1; return a[0]; }\n";
+        if (tst_write_str(p_src, inb, env) != 0) {
+            tst_bad(st, "cannot write the inb fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "inb", p_src, p_cas, scratch);
+            if (got >= 0) {
+                if (got == 1) {
+                    tst_ok(st, "a[0] in bounds: 1");
+                } else {
+                    fv_dec_msg(d, "a[0] within bounds, exit ", got, ", expected 1");
+                    tst_bad(st, d);
+                }
+            }
+        }
+
+        let once = "struct S { n: i64 } fn bump(s: *S) i64 { s.n = s.n + 1; return 0; } fn main() i64 { let a: [4]i64 = alloc(32); let s: *S = alloc(8); s.n = 0; a[bump(s)] = 7; return s.n + a[0]; }\n";
+        if (tst_write_str(p_src, once, env) != 0) {
+            tst_bad(st, "cannot write the once fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "once", p_src, p_cas, scratch);
+            if (got >= 0) {
+                if (got == 8) {
+                    tst_ok(st, "The subscript expression is evaluated only once: bump=1, 1+7=8");
+                } else {
+                    fv_dec_msg(d, "after exit ", got, ", expected 8 (multiple evaluation becomes 9)");
+                    tst_bad(st, d);
+                }
+            }
+        }
+
+        let ptrs = "fn main() i64 { let a: [8]i64 = alloc(64); let p: *i64 = a; return p[0]; }\n";
+        if (tst_write_str(p_src, ptrs, env) != 0) {
+            tst_bad(st, "cannot write the ptr fixture");
+        } else {
+            let r = fv_cc(tc, env, bufs, p_src, "--emit=ir", 0, 0);
+            if ((r >> 32) == 0 && tst_find(cbuf, get64(stats + 8), "index out of bounds") < 0) {
+                tst_ok(st, "*i64 subscript: no bounds check (IR has no trap message)");
+            } else {
+                fv_bad(st, "*i64 index had a bounds check inserted", eb, tst_len(r));
+            }
+        }
+        if (tst_write_str(p_src, idx, env) != 0) {
+            tst_bad(st, "cannot write the idx fixture");
+        } else {
+            fv_cc(tc, env, bufs, p_src, "--emit=ir", 0, 0);
+            if (tst_find(cbuf, get64(stats + 8), "index out of bounds") >= 0) {
+                tst_ok(st, "[N]T index did indeed insert a trap");
+            } else {
+                tst_bad(st, "[N]T: no trap inserted for subscript");
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run2 != 0) {
+        tst_out("[3b3] []u8 slice: construction / indexing / len / argument passing / assignment\n");
+        var c = 0;
+        c = fv_case(st, bufs, env, "slice_basic", "fn main() i64 {\n    let s: []u8 = alloc(16);\n    s[0] = 7;\n    return s[0] + len(s) - 16;\n}\n", 7);
+        c = fv_case(st, bufs, env, "slice_oob", "fn main() i64 {\n    let s: []u8 = alloc(16);\n    s[16] = 1;\n    return 0;\n}\n", 1);
+        fv_expect(bufs, c, "index out of bounds", "s[16] out of bounds: stderr has an index out of bounds");
+        c = fv_case(st, bufs, env, "slice_neg", "fn main() i64 {\n    let s: []u8 = alloc(4);\n    return s[0 - 1];\n}\n", 1);
+        fv_expect(bufs, c, "index out of bounds", "s[-1] out of bounds: stderr has index out of bounds");
+        fv_case(st, bufs, env, "slice_str", "fn main() i64 {\n    let t: []u8 = \"abc\";\n    return len(t) + t[0] - 97;\n}\n", 3);
+        fv_case(st, bufs, env, "slice_decay", "fn main() i64 {\n    let a: [4]u8 = alloc(4);\n    a[0] = 5;\n    let d: []u8 = a;\n    return d[0] + len(d);\n}\n", 9);
+        fv_case(st, bufs, env, "slice_param", "fn at(s: []u8, i: i64) i64 { return s[i]; }\nfn main() i64 {\n    let s: []u8 = alloc(8);\n    s[3] = 42;\n    return at(s, 3) + len(s) - 8;\n}\n", 42);
+        c = fv_case(st, bufs, env, "slice_param_oob", "fn at(s: []u8, i: i64) i64 { return s[i]; }\nfn main() i64 {\n    let s: []u8 = alloc(4);\n    return at(s, 4);\n}\n", 1);
+        fv_expect(bufs, c, "index out of bounds", "Slice argument: runtime length comes from len slot (at(s,4) trap)");
+        fv_case(st, bufs, env, "slice_assign", "fn main() i64 {\n    var s: []u8 = alloc(4);\n    var t: []u8 = alloc(8);\n    s[0] = 1;\n    t[0] = 2;\n    s = t;\n    return s[0] + len(s);\n}\n", 10);
+        fv_case(st, bufs, env, "slice_null", "fn main() i64 {\n    let z: []u8 = 0;\n    return len(z);\n}\n", 0);
+        fv_case(st, bufs, env, "slice_null_cmp", "fn main() i64 {\n    let z: []u8 = 0;\n    let a: []u8 = alloc(4);\n    var r = 0;\n    if (z == 0) { r = r + 1; }\n    if (a != 0) { r = r + 2; }\n    if (0 == z) { r = r + 4; }\n    return r;\n}\n", 7);
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run1 != 0) {
+        tst_out("[3b4] for loop: continue jumps to step, break jumps to exit\n");
+        fv_case(st, bufs, env, "for_basic", "fn main() i64 {\n    var s = 0;\n    for (var i = 0; i < 10; i = i + 1) {\n        if (i == 5) { continue; }\n        if (i == 8) { break; }\n        s = s + i;\n    }\n    return s;\n}\n", 23);
+        fv_case(st, bufs, env, "for_nested", "fn main() i64 {\n    var t = 0;\n    for (var j = 0; j < 4; j = j + 1) {\n        for (var k = 0; k < 3; k = k + 1) { t = t + 1; }\n    }\n    return t;\n}\n", 12);
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run3 != 0) {
+        tst_out("[3b5] []i64 slice: construction / index / range / ptr\n");
+        var c = 0;
+        c = fv_case(st, bufs, env, "slice_i64", "fn sum(s: []i64) i64 {\n    var r = 0;\n    for (var i = 0; i < len(s); i = i + 1) { r = r + s[i]; }\n    return r;\n}\nfn main() i64 {\n    let a: [5]i64 = alloc(40);\n    for (var i = 0; i < 5; i = i + 1) { a[i] = i + 1; }\n    let s: []i64 = a;\n    let t: []i64 = s[1..4];\n    let p: *i64 = ptr(t);\n    return sum(t) + p[0];\n}\n", 11);
+        c = fv_case(st, bufs, env, "slice_range_oob", "fn main() i64 {\n    let a: [3]i64 = alloc(24);\n    let s: []i64 = a;\n    let t: []i64 = s[2..9];\n    return len(t);\n}\n", 1);
+        fv_expect(bufs, c, "slice out of range", "s[2..9] out of bounds: stderr has slice out of range");
+        fv_case(st, bufs, env, "slice_range_empty", "fn main() i64 {\n    let a: [4]i64 = alloc(32);\n    let s: []i64 = a;\n    let t: []i64 = s[2..2];\n    let u: []i64 = s[0..len(s)];\n    return len(t) + len(u);\n}\n", 4);
+        fv_case(st, bufs, env, "slice_len_range", "fn main() i64 {\n    let a: [4]i64 = alloc(32);\n    let s: []i64 = a;\n    return len(s[1..3]);\n}\n", 2);
+        fv_case(st, bufs, env, "slice_ptr_range", "fn main() i64 {\n    let a: [4]i64 = alloc(32);\n    for (var i = 0; i < 4; i = i + 1) { a[i] = i * 10; }\n    let s: []i64 = a;\n    let p: *i64 = ptr(s[1..3]);\n    return p[0];\n}\n", 10);
+        let mismatch = "fn main() i64 { let a: [3]u8 = alloc(3); let s: []i64 = a; return 0; }\n";
+        if (tst_write_str(p_src, mismatch, env) != 0) {
+            tst_bad(st, "cannot write the slice_mismatch fixture");
+        } else {
+            let r = fv_cc(tc, env, bufs, p_src, 0, 0, 0);
+            if ((r >> 32) == 0) {
+                tst_bad(st, "[]i64 = [3]u8 should be rejected");
+            } else {
+                tst_ok(st, "[]i64 = [3]u8 rejected (element width mismatch)");
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run3 != 0) {
+        tst_out("[3b6] switch: no fallthrough, default, or combination with for/continue\n");
+        fv_case(st, bufs, env, "switch_basic", "fn f(x: i64) i64 {\n    var r = 0;\n    switch (x) {\n        case 1 { r = 10; }\n        case 2 { r = 20; }\n        default { r = 99; }\n    }\n    return r;\n}\nfn main() i64 { return f(1) + f(2) + f(5); }\n", 129);
+        fv_case(st, bufs, env, "switch_nodefault", "fn g(x: i64) i64 {\n    var r = 7;\n    switch (x) { case 3 { r = 1; } }\n    return r;\n}\nfn main() i64 { return g(3) + g(4); }\n", 8);
+        fv_case(st, bufs, env, "switch_continue", "fn main() i64 {\n    var s = 0;\n    for (var i = 0; i < 5; i = i + 1) {\n        switch (i) {\n            case 2 { continue; }\n            default { s = s + i; }\n        }\n    }\n    return s;\n}\n", 8);
+        fv_case(st, bufs, env, "switch_break", "fn main() i64 {\n    var s = 0;\n    for (var i = 0; i < 3; i = i + 1) {\n        switch (i) {\n            case 1 { s = s + 100; break; }\n            default { s = s + i; }\n        }\n        s = s + 1;\n    }\n    return s;\n}\n", 105);
+        fv_case(st, bufs, env, "switch_multi", "fn f(x: i64) i64 {\n    var r = 0;\n    switch (x) {\n        case 1, 2, 3 { r = 10; }\n        case 4, 5 { r = 20; }\n        default { r = 99; }\n    }\n    return r;\n}\nfn main() i64 { return f(2) + f(5) + f(9); }\n", 129);
+        let sorder = "fn main() i64 { switch (1) { default { } case 1 { } } return 0; }\n";
+        if (tst_write_str(p_src, sorder, env) != 0) {
+            tst_bad(st, "cannot write the sw_order fixture");
+        } else {
+            let r = fv_cc(tc, env, bufs, p_src, 0, 0, 0);
+            if ((r >> 32) == 0) {
+                tst_bad(st, "case after default should be rejected");
+            } else {
+                tst_ok(st, "case after default is rejected");
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run3 != 0) {
+        tst_out("[3b7] struct slice field: assignment / index / len / ptr / range / null\n");
+        fv_case(st, bufs, env, "slice_field", "struct P { buf: []u8, n: i64 }\nfn main() i64 {\n    let p: *P = alloc(24);\n    let b: []u8 = \"hello\";\n    p.buf = b;\n    p.n = len(b);\n    let t: []u8 = p.buf[1..3];\n    let q: *u8 = ptr(p.buf);\n    return p.buf[0] + len(p.buf) + p.n + len(t) + t[0] + q[0] - 104;\n}\n", 217);
+        fv_case(st, bufs, env, "slice_field_mixed", "struct P { buf: []u8, n: i64 }\nstruct Q { a: u8, b: []u8 }\nfn first(s: []u8) i64 { return s[0]; }\nfn main() i64 {\n    let p: *P = alloc(24);\n    let t: []u8 = alloc(4);\n    t[0] = 7;\n    p.buf = t;\n    let s = p.buf;\n    var r = s[0] + len(s);\n    if (p.buf != 0) { r = r + 1; }\n    let q: *Q = alloc(24);\n    q.b = t;\n    r = r + q.b[0] + len(q.b);\n    r = r + first(p.buf);\n    p.buf = 0;\n    if (p.buf == 0) { r = r + 1; }\n    return r;\n}\n", 31);
+        let sfield = "struct P { buf: []u8 } fn main() i64 { let p: *P = alloc(16); return p.buf; }\n";
+        if (tst_write_str(p_src, sfield, env) != 0) {
+            tst_bad(st, "cannot write the sfield_bad fixture");
+        } else {
+            let r = fv_cc(tc, env, bufs, p_src, 0, 0, 0);
+            if ((r >> 32) == 0) {
+                tst_bad(st, "A slice field used as a scalar should be rejected");
+            } else {
+                tst_ok(st, "slice field used as scalar rejected");
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run4 != 0) {
+        tst_out("[3b8] General lvalue chain assignment: p.f[i] = v, a[i].f = v, nested chains\n");
+        var c = 0;
+        fv_case(st, bufs, env, "chain_slice_field", "struct P { buf: []u8, n: i64 }\nfn main() i64 {\n    let p: *P = alloc(24);\n    let b: []u8 = alloc(4);\n    b[0] = 1;\n    p.buf = b;\n    p.buf[1] = 9;\n    p.buf[2] = 5;\n    return p.buf[1] + p.buf[2] + len(p.buf);\n}\n", 18);
+        fv_case(st, bufs, env, "chain_ptr_field", "struct P { a: *i64 }\nfn main() i64 {\n    let p: *P = alloc(8);\n    let buf: [4]i64 = alloc(32);\n    p.a = buf;\n    p.a[1] = 7;\n    return p.a[1];\n}\n", 7);
+        fv_case(st, bufs, env, "chain_index_member", "struct N { v: i64 }\nfn main() i64 {\n    let a: **N = alloc(24);\n    let n: *N = alloc(8);\n    a[0] = n;\n    a[0].v = 42;\n    return a[0].v;\n}\n", 42);
+        fv_case(st, bufs, env, "chain_nested", "struct N { v: i64 }\nstruct P { a: **N }\nfn main() i64 {\n    let p: *P = alloc(8);\n    let arr: **N = alloc(24);\n    let n: *N = alloc(8);\n    arr[0] = n;\n    p.a = arr;\n    p.a[0].v = 7;\n    return p.a[0].v;\n}\n", 7);
+        c = fv_case(st, bufs, env, "chain_oob", "struct P { buf: []u8 }\nfn main() i64 {\n    let p: *P = alloc(16);\n    let b: []u8 = alloc(4);\n    p.buf = b;\n    p.buf[4] = 1;\n    return 0;\n}\n", 1);
+        fv_expect(bufs, c, "index out of bounds", "p.buf[4] out of bounds: stderr contains index out of bounds");
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run4 != 0) {
+        tst_out("[3b9] slice return: sret hidden return slot\n");
+        fv_case(st, bufs, env, "slice_ret_basic", "fn make() []u8 { let s: []u8 = \"hello\"; return s; }\nfn main() i64 { let t: []u8 = make(); return len(t) + t[0] - 104; }\n", 5);
+        fv_case(st, bufs, env, "slice_ret_range", "fn half(s: []u8) []u8 { return s[1..3]; }\nfn none() []u8 { return 0; }\nfn main() i64 {\n    let s: []u8 = \"abcde\";\n    let t: []u8 = half(s);\n    let z: []u8 = none();\n    return len(t) + t[0] - 98 + len(z);\n}\n", 2);
+        fv_case(st, bufs, env, "slice_ret_null", "fn none() []u8 { return; }\nfn main() i64 { if (none() == 0) { return 7; } return 1; }\n", 7);
+        fv_case(st, bufs, env, "slice_ret_recursive", "fn walk(n: i64, s: []u8) []u8 {\n    if (n == 0) { return s; }\n    return walk(n - 1, s[1..len(s)]);\n}\nfn main() i64 {\n    let s: []u8 = \"abcdef\";\n    let t: []u8 = walk(3, s);\n    return len(t) + t[0] - 100;\n}\n", 3);
+        fv_case(st, bufs, env, "slice_ret_field", "struct P { buf: []u8 }\nfn get(p: *P) []u8 { return p.buf; }\nfn main() i64 { let p: *P = alloc(16); p.buf = \"wxyz\"; let t: []u8 = get(p); return len(t) + t[0] - 120; }\n", 3);
+        fv_case(st, bufs, env, "slice_ret_nested", "fn make() []u8 { return \"abcdef\"; }\nfn wrap() []u8 { return make(); }\nfn main() i64 { let t: []u8 = wrap(); return len(t) + t[0] - 97; }\n", 6);
+        fv_case(st, bufs, env, "slice_ret_param", "fn first(s: []u8) i64 { return s[0]; }\nfn make() []u8 { return \"xyz\"; }\nfn main() i64 { return first(make()); }\n", 120);
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run1 != 0) {
+        tst_out("[3b10] postfix chain: f()[i], ptr(s)[i], \"abc\"[0], f().field\n");
+        fv_case(st, bufs, env, "postfix_slice_call", "fn arr() []i64 {\n    let a: [3]i64 = alloc(24);\n    a[0] = 10; a[1] = 20; a[2] = 30;\n    return a;\n}\nfn main() i64 { return arr()[1] + len(arr()) + ptr(arr())[2]; }\n", 53);
+        fv_case(st, bufs, env, "postfix_string", "fn main() i64 { return \"abc\"[0] - 97; }\n", 0);
+        fv_case(st, bufs, env, "string_fold", "fn main() i64 { let s = \"ab\" + \"cd\"; return s[1] - 97; }\n", 1);
+        fv_case(st, bufs, env, "string_type", "fn main() i64 { let s: str = \"abc\"; return s[2] - 97; }\n", 2);
+        fv_case(st, bufs, env, "string_eq", "fn main() i64 { let a = \"abc\"; let b = \"abc\"; if (a == b) { return 1; } return 0; }\n", 1);
+        fv_case(st, bufs, env, "string_ne", "fn main() i64 { let a = \"abc\"; let b = \"abd\"; if (a != b) { return 1; } return 0; }\n", 1);
+        fv_case(st, bufs, env, "string_null", "fn main() i64 { let s: str = 0; if (s == 0) { return 1; } return 0; }\n", 1);
+        fv_case(st, bufs, env, "string_null_eq", "fn main() i64 { let a: str = 0; let b: str = 0; if (a == b) { return 1; } return 0; }\n", 1);
+        fv_case(st, bufs, env, "string_null_ne", "fn main() i64 { let a: str = 0; let b = \"x\"; if (a == b) { return 1; } if (a != b) { return 2; } return 0; }\n", 2);
+        fv_case(st, bufs, env, "string_null_len", "fn main() i64 { let a: str = 0; return len(a); }\n", 0);
+        fv_case(st, bufs, env, "string_null_empty", "fn main() i64 { let a: str = 0; let b: str = \"\"; if (a == b) { return 1; } if (a != b) { return 2; } return 0; }\n", 2);
+        fv_case(st, bufs, env, "string_null_lib", "include \"$RT\";\nfn main() i64 {\n    let z: str = 0;\n    let e: str = \"\";\n    if (len(z) != 0) { return 1; }\n    if (z == e) { return 2; }\n    if (z != z) { return 3; }\n    if (zcr_strlen(z) != 0) { return 4; }\n    if (zcr_str_eq(z, z) != 1) { return 5; }\n    if (zcr_str_eq(z, e) != 0) { return 6; }\n    if (zcr_str_cmp(z, e) >= 0) { return 7; }\n    if (zcr_str_starts(\"x\", z) != 1) { return 8; }\n    if (zcr_str_find(\"abc\", z) != 0) { return 9; }\n    if (zcr_str_find(z, \"x\") != 0 - 1) { return 10; }\n    return 0;\n}\n", 0);
+        fv_case(st, bufs, env, "string_len", "fn main() i64 { let s = \"abcd\"; return len(s); }\n", 4);
+        fv_case(st, bufs, env, "string_annot", "fn pick(s: str, n: i64) str {\n    if (n == 0) { return s; }\n    return \"xy\";\n}\nfn main() i64 {\n    let s: str = pick(\"abc\", 0);\n    let t: str = pick(\"q\", 1);\n    return len(s) + len(t) - 2;\n}\n", 3);
+        fv_case(st, bufs, env, "type_unsafe", "fn main() i64 {\n    var r = 0;\n    unsafe {\n        let x: i64 = \"abc\";\n        let s: str = 42;\n        r = x - x;\n    }\n    return r;\n}\n", 0);
+        fv_case(st, bufs, env, "type_assign", "fn main() i64 {\n    var s: str = \"abc\";\n    var x: i64 = 1;\n    unsafe {\n        x = s;\n        s = 42;\n    }\n    return x - x;\n}\n", 0);
+        fv_case(st, bufs, env, "field_str", "struct P { s: str, n: i64 }\nfn main() i64 {\n    let p: *P = alloc(16);\n    p.s = \"abc\";\n    p.n = 1;\n    if (p.s == \"abc\") { return p.n + len(p.s) - 1; }\n    return 0;\n}\n", 3);
+        fv_case(st, bufs, env, "field_str_null", "struct P { s: str }\nfn main() i64 {\n    let p: *P = alloc(8);\n    p.s = \"abc\";\n    p.s = 0;\n    if (p.s == 0) { return 1; }\n    return 0;\n}\n", 1);
+        fv_case(st, bufs, env, "array_str", "struct P { s: str, n: i64 }\nfn main() i64 {\n    let a: [2]str = alloc(16);\n    a[0] = \"xy\";\n    a[1] = \"z\";\n    if (a[0] == \"xy\") { return len(a[0]) + len(a[1]) + len(a) + sizeof(str); }\n    return 0;\n}\n", 13);
+        fv_case(st, bufs, env, "slice_str", "fn first(s: []str) str { return s[0]; }\nfn main() i64 {\n    let a: [2]str = alloc(16);\n    a[0] = \"xy\";\n    a[1] = \"z\";\n    let s: []str = a;\n    let t: []str = s[0..2];\n    t[1] = \"q\";\n    return len(t) + len(first(t)) + len(t[1]);\n}\n", 5);
+        fv_case(st, bufs, env, "slice_str_field", "struct P { xs: []str }\nfn main() i64 {\n    let a: [2]str = alloc(16);\n    a[0] = \"x\";\n    let s: []str = a;\n    let p: *P = alloc(16);\n    p.xs = s;\n    return len(p.xs) + len(p.xs[0]);\n}\n", 3);
+        fv_case(st, bufs, env, "string_lib", "include \"$RT\";\nfn main() i64 { let b = alloc(64); return zcr_str_concat(b, 64, \"hello, \", \"world\"); }\n", 12);
+        fv_case(st, bufs, env, "postfix_member_call", "struct N { v: i64 }\nfn mk() *N { let n: *N = alloc(8); n.v = 42; return n; }\nfn main() i64 { return mk().v; }\n", 42);
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run2 != 0) {
+        tst_out("[3b11] true / false literals (they are 1 / 0; use len == 0 for an empty slice)\n");
+        fv_case(st, bufs, env, "literals", "fn main() i64 {\n    let z: []u8 = 0;\n    var r = 0;\n    if (true) { r = r + 1; }\n    if (!false) { r = r + 2; }\n    if (z == 0) { r = r + 4; }\n    return r;\n}\n", 7);
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run2 != 0) {
+        tst_out("[3b12] sizeof(T): base type / pointer / array / slice / struct\n");
+        fv_case(st, bufs, env, "sizeof_all", "struct P { a: i64, b: []u8 }\nfn main() i64 {\n    return sizeof(i64) + sizeof(u8) + sizeof(i16) + sizeof(i32)\n         + sizeof(*u8) + sizeof([4]i64) + sizeof([]u8) + sizeof(P);\n}\n", 95);
+        fv_case(st, bufs, env, "sizeof_alloc", "struct P { a: i64, b: i64, c: i64 }\nfn main() i64 {\n    let p: *P = alloc(sizeof(P));\n    p.a = 1; p.b = 2; p.c = 3;\n    return p.a + p.b + p.c;\n}\n", 6);
+        fv_case(st, bufs, env, "sizeof_two_structs", "struct A { a: i64, b: []u8 }\nstruct B { a: i64, b: i64 }\nfn main() i64 { return sizeof(B); }\n", 16);
+        fv_case(st, bufs, env, "sizeof_const", "struct P { a: i64, b: i64 }\nconst N = sizeof(P);\nfn main() i64 {\n    let p: *P = alloc(N);\n    p.a = 4; p.b = 5;\n    return p.a + p.b + N;\n}\n", 25);
+        fv_case(st, bufs, env, "width_literals", "fn main() i64 {\n    let a: u8 = 255;\n    let b: i8 = -128;\n    let c: u16 = 65535;\n    let d: i32 = -2147483648;\n    let e: bool = 1;\n    return a - 255 + b + 128 + c - 65535 + d + 2147483648 + e - 1;\n}\n", 0);
+        fv_case(st, bufs, env, "width_unsafe", "fn main() i64 { unsafe { let a: u8 = 300; let b: bool = 2; return (a != 44) || (b != 1); } }\n", 0);
+        fv_case(st, bufs, env, "width_dynamic", "var g: u8 = 0;\nstruct P { b: u8, flag: bool }\nfn main() i64 {\n    var x: u8 = 0;\n    let n = 300;\n    let nb = 2;\n    x = n;\n    g = n;\n    let p: *P = alloc(16);\n    p.b = n;\n    p.flag = nb;\n    let a: [2]u8 = alloc(2);\n    a[0] = n;\n    return (x != 44) || (g != 44) || (p.b != 44) || (p.flag != 1) || (a[0] != 44);\n}\n", 0);
+        fv_case(st, bufs, env, "width_function_boundary", "fn inspect(a: u8, b: i16, c: u32, d: bool) i64 {\n    return (a != 44) || (b != -1) || (c != 4294967295) || (d != 1);\n}\nfn from_narrow_arg(n: u8) []u8 {\n    if (n == 44) { return \"a\"; }\n    return \"\";\n}\nfn narrow_result(a: i64) i32 { return a; }\nfn main() i64 {\n    let n = 300;\n    let minus_one = 0 - 1;\n    let wide = 4294967295;\n    let s = from_narrow_arg(n);\n    return inspect(n, wide, minus_one, n) || (narrow_result(wide) != -1) || (len(s) != 1);\n}\n", 0);
+        fv_case(st, bufs, env, "width_signed_memory", "struct P { signed: i8, bits: []bool, addr: *bool }\nfn main() i64 {\n    let n = 255;\n    let p: *P = alloc(sizeof(P));\n    let a: [2]i8 = alloc(2);\n    let b: [2]bool = alloc(2);\n    let raw: *bool = alloc(8);\n    p.signed = n;\n    p.bits = b;\n    p.addr = raw;\n    a[0] = n;\n    p.bits[0] = n;\n    b[1] = 0;\n    if (p.addr != raw) { return 1; }\n    return (p.signed != -1) || (a[0] != -1) || (p.bits[0] != 1) || (b[1] != 0);\n}\n", 0);
+        fv_case(st, bufs, env, "width_compound_values", "fn get() u8 { return 255; }\nfn main() i64 {\n    let n = 65537;\n    let y: u16 = n;\n    var x = get();\n    var z: bool = 0;\n    x = x + 1;\n    z = 0 - 2;\n    return (y != 1) || (x != 0) || (z != 1) || (get() + 1 != 256);\n}\n", 0);
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run2 != 0) {
+        tst_out("[3b13] 16/32-bit elements and fields: stride, layout, bounds and signedness\n");
+        var c = 0;
+        fv_case(st, bufs, env, "width_16_array", "fn main() i64 {\n    let a: [4]i16 = alloc(sizeof([4]i16));\n    let raw: *u16 = ptr(a);\n    let n = 65535;\n    a[0] = 99; a[3] = 77;\n    a[1] = -32768; a[2] = n;\n    if (a[0] != 99 || a[3] != 77) { return 1; }\n    if (a[1] != -32768 || raw[1] != 32768 || a[2] != -1) { return 2; }\n    raw[1] = 65535;\n    return (a[1] != -1) || (get8(raw + 3) != 255) || (raw[2] != 65535);\n}\n", 0);
+        fv_case(st, bufs, env, "width_32_pointer", "fn main() i64 {\n    let p: *i32 = alloc(16);\n    let q: *u32 = p;\n    let r: **i32 = alloc(16);\n    let n = 4294967297;\n    r[0] = p; r[1] = p;\n    q[0] = 4294967295; q[3] = n;\n    p[2] = -2147483648; r[1][1] = 17;\n    if (q[0] != 4294967295 || p[0] != -1 || p[1] != 17) { return 1; }\n    return (p[2] != -2147483648) || (q[2] != 2147483648) || (q[3] != 1);\n}\n", 0);
+        fv_case(st, bufs, env, "width_16_slice", "fn tail(s: []u16) []u16 { return s[1..len(s)]; }\nfn main() i64 {\n    let a: [4]u16 = alloc(sizeof([4]u16));\n    let v: []u16 = a;\n    let n = 65578;\n    v[1] = 65535; v[2] = 7;\n    let middle = a[1..4][0..2];\n    middle[1] = n;\n    if (ptr(middle) != ptr(a) + 2 || len(middle) != 2) { return 1; }\n    if (tail(v)[0] != 65535 || tail(v)[1] != 42) { return 2; }\n    return (a[1..3][1] != 42) || (len(tail(v)) != 3);\n}\n", 0);
+        fv_case(st, bufs, env, "width_32_slice_field", "struct View { count: u16, data: []i32, raw: *i32 }\nfn get(v: *View) []i32 { v.count = v.count + 1; return v.data; }\nfn main() i64 {\n    let a: [3]i32 = alloc(12);\n    let v: *View = alloc(sizeof(View));\n    v.count = 0; v.data = a[1..3]; v.raw = ptr(a);\n    let n = 4294967295;\n    v.raw[0] = 42; v.data[1] = n;\n    get(v)[0] = -2147483648;\n    for (var i = 0; i < 1; get(v)[1] = n) { i = i + 1; }\n    if (sizeof(View) != 32 || v.count != 2 || len(v.data) != 2) { return 1; }\n    if (v.data[1] != -1 || v.data[0] != -2147483648) { return 2; }\n    return (a[0] != 42) || (v.raw[1] != -2147483648) || (a[2] != -1);\n}\n", 0);
+        fv_case(st, bufs, env, "width_mixed_layout", "struct Record { a: u8, b: i16, c: u32, d: u16, e: i32 }\nfn main() i64 {\n    let p: *Record = alloc(sizeof(Record));\n    let n = 65535;\n    p.e = -2147483648; p.d = 65535; p.c = 4294967295; p.b = n; p.a = 11;\n    if (sizeof(Record) != 16 || p.a != 11 || p.b != -1 || p.c != 4294967295) { return 1; }\n    if (p.d != 65535 || p.e != -2147483648) { return 2; }\n    return (get8(p + 2) != 255) || (get8(p + 4) != 255) || (get8(p + 8) != 255) || (get8(p + 15) != 128);\n}\n", 0);
+        c = fv_case(st, bufs, env, "width_16_store_oob", "fn main() i64 {\n    let a: [4]u16 = alloc(8);\n    a[1..3][2] = 42;\n    return 0;\n}\n", 1);
+        fv_expect(bufs, c, "index out of bounds", "width_16_store_oob: trap at the view boundary");
+        c = fv_case(st, bufs, env, "width_32_load_oob", "fn main() i64 {\n    let a: [4]u32 = alloc(16);\n    let s: []u32 = a[1..3];\n    return s[-1];\n}\n", 1);
+        fv_expect(bufs, c, "index out of bounds", "width_32_load_oob: trap at the view boundary");
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run2 != 0) {
+        tst_out("[3b14] Local array initializers: typed stores, order, zeroing and bounds\n");
+        fv_case(st, bufs, env, "array_order", "fn next(s: []i16) i16 { s[0] = s[0] + 1; return s[0]; }\nfn main() i64 {\n    let seq: [1]i16 = [];\n    let a: [3]i16 = [next(seq), next(seq), next(seq),];\n    return seq[0] != 3 || a[0] != 1 || a[1] != 2 || a[2] != 3;\n}\n", 0);
+        fv_case(st, bufs, env, "array_zero", "fn main() i64 {\n    for (var j = 0; j < 3; j = j + 1) {\n        let buf: [4096]u8 = [];\n        if (buf[0] != 0 || buf[2026] != 0 || buf[4095] != 0) { return 1; }\n        buf[0] = 1; buf[2026] = 2; buf[4095] = 3;\n    }\n    return 0;\n}\n", 0);
+        fv_case(st, bufs, env, "array_mixed", "fn main() i64 {\n    let n = 65535;\n    let a: [2]i16 = [-32768, n];\n    let b: [2]u32 = [4294967295, 0];\n    let f: [3]bool = [n, 0, 1];\n    return a[0] != -32768 || a[1] != -1 || b[0] != 4294967295 || b[1] != 0 || f[0] != 1 || f[1] || !f[2];\n}\n", 0);
+        fv_case(st, bufs, env, "array_alias", "fn main() i64 {\n    var a: [2]i64 = [42, 1];\n    let b: [2]i64 = a;\n    let v: []i64 = b;\n    let other: [2]i64 = [];\n    a = other;\n    a[1] = 9; v[1] = 2;\n    return b[0] != 42 || b[1] != 2 || other[0] != 0 || other[1] != 9;\n}\n", 0);
+        fv_case(st, bufs, env, "array_strings", "fn main() i64 {\n    let names: [3]str = [\"Ada\", 0, \"Zincar\"];\n    let s: []str = names;\n    let z: [2]str = [];\n    return s[0] != \"Ada\" || len(s[1]) != 0 || s[2] != \"Zincar\" || len(z[1]) != 0;\n}\n", 0);
+        fv_case(st, bufs, env, "array_shadow", "fn main() i64 {\n    let a = 21;\n    if (a == 21) {\n        let a: [2]i32 = [a, a * 2];\n        return a[0] != 21 || a[1] != 42;\n    }\n    return 1;\n}\n", 0);
+        let c = fv_case(st, bufs, env, "array_oob", "fn main() i64 { let a: [3]u8 = [1, 2, 3]; return a[3]; }\n", 1);
+        fv_expect(bufs, c, "index out of bounds", "array_oob: local storage retains bounds");
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run2 != 0) {
+        tst_out("[3b15] Constant expressions in array bounds\n");
+        fv_case(st, bufs, env, "bound_named", "const ITEMS = 3;\nfn main() i64 {\n    let a: [ITEMS]i16 = [-1, 30, 12];\n    let v: []i16 = a;\n    return len(v) != ITEMS || a[0] != -1 || a[1] + a[2] != 42;\n}\n", 0);
+        fv_case(st, bufs, env, "bound_arithmetic", "const CAP = 32;\nconst HEADER = 8;\nfn main() i64 {\n    let a: [HEADER + 2 * CAP]u8 = [];\n    a[71] = 42;\n    return len(a) != 72 || a[71] != 42 || a[0] != 0;\n}\n", 0);
+        fv_case(st, bufs, env, "bound_size", "struct Pair { a: u8, b: u32 }\nconst LEN = 3;\nconst TOTAL = sizeof([LEN + 1]i16);\nfn main() i64 {\n    let a: [sizeof(Pair) + TOTAL]u8 = [];\n    return len(a) != 16 || sizeof([sizeof([LEN]i16)]u32) != 24;\n}\n", 0);
+        fv_case(st, bufs, env, "bound_signature", "unsafe fn pass(a: [CAP]u8) [CAP+0]u8 { return a; }\nconst CAP = 2;\nfn main() i64 {\n    let a: [CAP]u8 = [8, 42];\n    unsafe {\n        let b: [CAP]u8 = pass(a);\n        return len(b) != 2 || b[1] != 42;\n    }\n    return 1;\n}\n", 0);
+        fv_case(st, bufs, env, "bound_short", "fn main() i64 {\n    let a: [1 || (1/0)]i32 = [7];\n    return len(a) != 1 || a[0] != 7;\n}\n", 0);
+        let c = fv_case(st, bufs, env, "bound_oob", "const N = 3;\nfn main() i64 { let a: [N*2]i32 = []; return a[6]; }\n", 1);
+        fv_expect(bufs, c, "index out of bounds", "bound_oob: resolved length drives the checked index");
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run2 != 0) {
+        tst_out("[3c] Target program: experiments/json.zcr count pairs\n");
+        let jp = alloc(1024);
+        tst_path(jp, scratch, "j.json");
+        let want = "objects=2 arrays=1 strings=3 ints=2 true=1 false=0 null=1 depth=3 sum=3";
+        if (tst_write_str(jp, "{\"a\":[1,2,{\"b\":null}],\"t\":true}\n", env) != 0) {
+            tst_bad(st, "cannot write the JSON input");
+        } else {
+            let jb = alloc(1024);
+            fv_binpath(jb, scratch, "j", bufs);
+            let r = fv_build(tc, env, bufs, "experiments/json.zcr", 0, p_cas, jb);
+            if (r == 1) {
+                fv_bad(st, "json.zcr compilation failed", eb, get64(stats));
+            } else if (r == 2) {
+                fv_bad(st, "json assembly failed", eb, get64(stats));
+            } else {
+                fv_run(jb, env, jp, bufs);
+                let on = tst_trim_nl(obuf, get64(stats + 8));
+                let d = alloc(1024);
+                if (tst_eq(obuf, on, want, zcr_strlen(want)) != 0) {
+                    var p = tst_append(d, 0, "json stats: ");
+                    p = tst_appendn(d, p, obuf, on);
+                    put8(d + p, 0);
+                    tst_ok(st, d);
+                } else {
+                    var p = tst_append(d, 0, "json stats incorrect: ");
+                    p = tst_appendn(d, p, obuf, on);
+                    p = tst_append(d, p, " (expected ");
+                    p = tst_append(d, p, want);
+                    p = tst_append(d, p, ")");
+                    put8(d + p, 0);
+                    tst_bad(st, d);
+                }
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run4 != 0) {
+        tst_out("[3d] struct: field read/write + self-referential chain\n");
+        let stsrc = "struct Node { tag: i64, c: *Node } fn main() i64 { let p: *Node = alloc(16); p.tag = 7; let q: *Node = alloc(16); p.c = q; q.tag = 99; q.c = 0; return p.tag + p.c.tag; }\n";
+        if (tst_write_str(p_src, stsrc, env) != 0) {
+            tst_bad(st, "cannot write the st fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "st", p_src, p_cas, scratch);
+            if (got >= 0) {
+                if (got == 106) {
+                    tst_ok(st, "struct field and *Node chain: 7+99=106");
+                } else {
+                    let d = alloc(512);
+                    fv_dec_msg(d, "st exit code ", got, ", expected 106");
+                    tst_bad(st, d);
+                }
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run4 != 0) {
+        tst_out("[3e] type inference: initial value / return type / string\n");
+        let infsrc = "struct Node { tag: i64, c: *Node } fn get_tag(n: *Node) i64 { return n.tag; } fn main() i64 { let n: *Node = alloc(16); n.tag = 7; n.c = 0; let a = n; a.tag = 100; let s = \"abc\"; let t = get_tag(a); return t + s[0]; }\n";
+        if (tst_write_str(p_src, infsrc, env) != 0) {
+            tst_bad(st, "cannot write the inf fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "inf", p_src, p_cas, scratch);
+            if (got >= 0) {
+                if (got == 197) {
+                    tst_ok(st, "infer a=*Node / s=*u8 / t=i64: 100+97=197");
+                } else {
+                    let d = alloc(512);
+                    fv_dec_msg(d, "inf exit code ", got, ", expected 197");
+                    tst_bad(st, d);
+                }
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run4 != 0) {
+        tst_out("[4/6] IR canonical form: zincar-ir round-trip lossless\n");
+        let names = alloc(5 * 8);
+        put64(names, "fib");
+        put64(names + 8, "sum");
+        put64(names + 16, "gcd");
+        put64(names + 24, "logic");
+        put64(names + 32, "bits");
+        var i = 0;
+        while (i < 5) {
+            fv_ir_rt(st, tc, env, bufs, get64(names + i * 8), p_ir, 0);
+            i = i + 1;
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run4 != 0) {
+        tst_out("[4b] --opt: intra-block constant propagation + dead Const/Copy elimination\n");
+        let names = alloc(5 * 8);
+        put64(names, "fib");
+        put64(names + 8, "sum");
+        put64(names + 16, "gcd");
+        put64(names + 24, "logic");
+        put64(names + 32, "bits");
+        var i = 0;
+        while (i < 5) {
+            fv_opt(st, tc, env, bufs, scratch, get64(names + i * 8));
+            i = i + 1;
+        }
+        let d = alloc(1024);
+        let fb = alloc(1024);
+        fv_binpath(fb, scratch, "f", bufs);
+        let r = fv_build(tc, env, bufs, "examples/fib.zcr", 0, p_cas, fb);
+        if (r != 0) {
+            fv_bad(st, "fib --opt generation failed", eb, get64(stats));
+        } else {
+            let got = fv_run(fb, env, 0, bufs);
+            if (got == 55) {
+                tst_ok(st, "fib --opt real program exit code 55");
+            } else {
+                fv_dec_msg(d, "fib --opt exit code ", got, " (expected 55)");
+                tst_bad(st, d);
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run4 != 0) {
+        tst_out("[5/6] Binding semantics: let cannot be affected by later var assignments\n");
+        let alias = "include \"$RT\";\nfn main() {\n    var i = 1;\n    let st = i;\n    i = 7;\n    zcr_putn(st);\n    return 0;\n}\n";
+        if (tst_write_str(p_src, alias, env) != 0) {
+            tst_bad(st, "cannot write the alias fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "alias", p_src, p_cas, scratch);
+            if (got >= 0) {
+                let on = tst_trim_nl(obuf, get64(stats + 8));
+                let d = alloc(1024);
+                if (tst_eq(obuf, on, "1", 1) != 0) {
+                    tst_ok(st, "let st = i; i = 7;  →  st = 1");
+                } else {
+                    var p = tst_append(d, 0, "st = ");
+                    p = tst_appendn(d, p, obuf, on);
+                    p = tst_append(d, p, " (expected 1)");
+                    put8(d + p, 0);
+                    tst_bad(st, d);
+                }
+            }
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    if (run4 != 0) {
+        tst_out("[6/6] Errors that should be reported must be reported (diagnostics match golden)\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "letassign", "fn main() {\n    let x = 1;\n    x = 2;\n    return x;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "undef_var", "fn main() {\n    let x = 1;\n    return y;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "undef_fn", "fn main() {\n    return nope(1);\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "arity", "fn add(a, b) { return a + b; }\nfn main() {\n    return add(1);\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "break", "fn main() {\n    break;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "typed", "fn main() {\n    let x: foo = 1;\n    return x;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "index_untyped", "fn main() {\n    let p = 0;\n    return p[0];\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_slice_result", "fn bytes() []u8 { return \"a\"; }\nfn main() i64 { let s: []i64 = bytes(); return len(s); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_slice_argument", "fn words() []u16 { return 0; }\nfn use(s: []u32) i64 { return len(s); }\nfn main() i64 { return use(words()); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_i16_index", "fn main() i64 { let a: [2]i16 = alloc(4); a[0] = 32768; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_u32_member", "struct P { value: u32 }\nfn main() i64 { let p: *P = alloc(8); p.value = 4294967296; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "member_untyped", "fn main() {\n    let p = 0;\n    return p.a;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "member_unknown", "struct S { a: i64 }\nfn main() {\n    let p: *S = 0;\n    return p.zz;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "struct_byvalue", "struct A { x: i64 }\nstruct B { a: A }\nfn main() { return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "alloc_untyped", "fn main() {\n    let p = alloc(8);\n    return p[0];\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "semicolon", "fn main() {\n    let x = 1\n    return x;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "unclosed", "fn main() {\n    let x = 1;\n    return x;\n\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "dup_fn", "fn f() { return 1; }\nfn f() { return 2; }\nfn main() { return f(); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "string_add", "fn main() {\n    let a = \"a\";\n    let b = \"b\";\n    return a + b;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_add", "fn main() {\n    let s: []u8 = \"ab\";\n    return s + 1;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "string_order", "fn main() {\n    let a = \"a\";\n    let b = \"b\";\n    return a < b;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "string_mixed", "fn main() {\n    let a = \"a\";\n    return a == 1;\n}\n");
+    }
+    if (run3 != 0) {
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_init", "fn main() i64 {\n    let x: i64 = \"abc\";\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_init_str", "fn main() i64 {\n    let s: str = 42;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_ret", "fn g() str {\n    return 42;\n}\nfn main() i64 { return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_arg", "fn f(x: i64) i64 {\n    return x;\n}\nfn main() i64 { return f(\"abc\"); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_arg_str", "fn f(s: str) i64 { return len(s); }\nfn main() i64 { return f(42); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_assign", "fn main() i64 {\n    var s: str = \"abc\";\n    s = 42;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_field", "struct P { s: str }\nfn main() i64 {\n    let p: *P = alloc(8);\n    p.s = 42;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_field_chain", "struct A { s: str }\nstruct P { a: *A }\nfn main() i64 {\n    let p: *P = alloc(8);\n    let a: *A = alloc(8);\n    p.a = a;\n    p.a.s = 42;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_elem", "fn main() i64 {\n    let a: [4]i64 = alloc(32);\n    a[0] = \"abc\";\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_elem", "fn main() i64 {\n    let s: []u8 = alloc(4);\n    s[0] = \"x\";\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_array_str_elem", "fn main() i64 {\n    let a: [2]str = alloc(16);\n    a[0] = 42;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_str_elem", "fn main() i64 {\n    let a: [2]str = alloc(16);\n    let s: []str = a;\n    s[0] = 42;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_from_array", "fn main() i64 {\n    let a: [2]str = alloc(16);\n    let s: str = a;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_switch_str", "fn main() i64 {\n    let s = \"a\";\n    switch (s) {\n        case 1 { return 1; }\n    }\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_switch_case", "fn main() i64 {\n    let x = 1;\n    switch (x) {\n        case \"a\" { return 1; }\n    }\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_store", "fn main() i64 {\n    let s: str = \"abc\";\n    s[0] = 120;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_field_store", "struct P { s: str }\nfn main() i64 {\n    let p: *P = alloc(8);\n    p.s = \"abc\";\n    p.s[0] = 120;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "scope_after_child", "fn main() i64 { let a = 1; if (a) { let b = 2; } let a = 3; return a; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "scope_nested_dup", "fn main() i64 { if (1) { let a = 1; if (a) { let b = 2; } let a = 3; } return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_string_view", "fn main() i64 { let a: [1]i64 = [0]; let names: []str = a; return len(names); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_rebind", "fn main() i64 { let a: [1]str = [\"small\"]; var out: []u64 = 0; out = a; return len(out); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_signed_range", "fn main() i64 { let a: [2]u16 = [3, 4]; let b: []i16 = a[0..2][0..1]; return b[0]; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_bool_arg", "fn count(s: []bool) i64 { return len(s); }\nfn main() i64 { let a: [1]u8 = [2]; return count(a); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_return_signed", "fn widen(s: []i32) []u32 { return s; }\nfn main() i64 { return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_call_signed", "fn identity(s: []i32) []i32 { return s; }\nfn main() i64 { let a: [2]i32 = [3, 4]; let x: []u32 = identity(a); return x[0]; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_literal", "fn main() i64 { let a: []bool = \"x\"; return len(a); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_field", "struct Slots { data: []str }\nfn main() i64 { let p: *Slots = alloc(sizeof(Slots)); let a: [1]u64 = [0]; p.data = a; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_field_read", "struct Slots { data: []str }\nfn main() i64 { let p: *Slots = alloc(sizeof(Slots)); p.data = 0; let s: []u64 = p.data; return len(s); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_alloc", "fn main() i64 { let bits: []bool = alloc(4); return len(bits); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_unsafe_widen", "fn main() i64 { unsafe { let a: [2]u16 = [3, 4]; let x: []u16 = a; let y: []u32 = x; return y[0]; } }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_missing_type", "fn main() i64 { let a = [42]; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_slice", "fn main() i64 { let a: []u8 = []; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_scalar", "fn main() i64 { let a: i64 = []; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_local", "fn main() i64 { let n = 2; let a: [n]i64 = []; return len(a); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_call", "fn cap() i64 { return 2; }\nfn main() i64 { let a: [cap()]u8 = []; return len(a); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_short_call", "fn cap() i64 { return 2; }\nfn main() i64 { return sizeof([1 || cap()]u8); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_too_large", "const N = 1048576;\nfn main() i64 { return sizeof([N + 1]u8); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_zero", "const N = 2;\nfn main() i64 { let a: [N - 2]u8 = []; return len(a); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_negative", "fn main() i64 { return sizeof([-1]i32); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_short_init", "const N = 4;\nfn main() i64 { let a: [N]i32 = [2, 3]; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_forward", "const K = sizeof([N]i16);\nconst N = 2;\nfn main() i64 { return K; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_arg", "fn f(a: [NONE]i32) i64 { return 0; }\nfn main() i64 { return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_return", "fn f() [1 - 1]i32 { return 0; }\nfn main() i64 { return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_short", "fn main() i64 { let a: [3]i16 = [1, 2]; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_long", "fn main() i64 { let a: [1]u8 = [1, 2]; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_width", "fn main() i64 { let a: [2]i16 = [0, 32768]; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_type", "fn main() i64 { let a: [1]str = [7]; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_bad_comma", "fn main() i64 { let a: [2]u8 = [1,, 2]; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_bind", "fn main() i64 { let x: u8 = 300; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_bool", "fn main() i64 { let b: bool = 2; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_field", "struct P { b: u8 }\nfn main() i64 { let p: *P = alloc(8); p.b = 300; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_elem", "fn main() i64 { let a: [2]u8 = alloc(2); a[0] = 300; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_ret", "fn f() u8 { return 300; }\nfn main() i64 { return f(); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_arg", "fn f(x: u8) i64 { return x; }\nfn main() i64 { return f(300); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_global", "var g: u8 = 300;\nfn main() i64 { return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_gassign", "var g: u8 = 0;\nfn main() i64 { g = 300; return 0; }\n");
+
+        if (tst_write_str(cyc1p, "include \"cyc2.zcr\";\n", env) != 0 ||
+            tst_write_str(cyc2p, "include \"cyc1.zcr\";\nfn f() { return 0; }\n", env) != 0) {
+            tst_bad(st, "cannot write the circular include fixtures");
+        } else {
+            fv_golden_err(st, tc, env, bufs, scratch, cyc1p, 0, "cycle",
+                          "cyclic include rejected", "circular include diagnostics differ",
+                          "Circular include unexpectedly passed");
+        }
+
+        tst_out("note: diagnostic location\n");
+        if (tst_write_str(incp, "include \"$RT\";\n\nfn main() {\n    let x = ;\n    return 0;\n}\n", env) != 0) {
+            tst_bad(st, "cannot write the inc fixture");
+        } else {
+            fv_golden_err(st, tc, env, bufs, scratch, incp, 1, "inc",
+                          "main file line 4 -> reported line 4", "Line number mapping differs",
+                          "Line number mapping differs");
+        }
+
+        if (tst_write_str(libp, "fn helper(x) {\n    return x + ;\n}\n", env) != 0 ||
+            tst_write_str(outerp, "include \"lib.zcr\";\nfn main() { return 0; }\n", env) != 0) {
+            tst_bad(st, "cannot write the outer fixtures");
+        } else {
+            fv_golden_err(st, tc, env, bufs, scratch, outerp, 1, "outer",
+                          "Subfile error → points to lib.zcr:2", "Subfile positioning differs",
+                          "Subfile positioning differs");
+        }
+        fv_flush(st, tc, env, bufs);
+    }
+
+    tst_out("\n");
+    return tst_summary(st, "S2b");
+}

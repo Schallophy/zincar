@@ -1,0 +1,47 @@
+// calls.zcr — call-heavy: small function chains, four-argument calls, mutual recursion.
+//
+// It does not test "recursion depth" but "the fixed cost per call": about 8 short calls and up to
+// 31 levels of even/odd mutual recursion per round. fib only covers single-argument self-recursion.
+
+include "../../lib/io.zcr";
+
+fn g1(x) { return x + 1; }
+fn g2(x) { return g1(x) * 3; }
+fn g3(x) { return g2(x) - 5; }
+
+fn mix4(a, b, c, d) {
+    return (a * 5 + b * 3 + c - d) % 100003;
+}
+
+fn compute(x) {
+    return mix4(x, g3(x), g1(x), g2(x));
+}
+
+fn even(n) i64 {
+    if (n == 0) {
+        return 1;
+    }
+    return odd(n - 1);
+}
+
+fn odd(n) i64 {
+    if (n == 0) {
+        return 0;
+    }
+    return even(n - 1);
+}
+
+fn main() i64 {
+    var acc = 0;
+    var i = 0;
+    while (i < 1000000) {
+        acc = acc + compute(i) + (i % 3);
+        acc = acc + even(i % 32);
+        acc = acc ^ (acc >> 5);
+        i = i + 1;
+    }
+    zcr_print("calls=");
+    zcr_putn(acc);
+    zcr_println("");
+    return 0;
+}

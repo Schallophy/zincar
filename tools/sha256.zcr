@@ -1,0 +1,230 @@
+// sha256.zcr — print the SHA-256 of a file as lowercase hex.
+//
+// This replaces the old host-fallback shell script. It streams the file in
+// 64-byte blocks, so it does not need the whole file in memory.
+
+include "$RT";
+
+const M32 = 4294967295;
+
+fn rotr(x, n) i64 {
+    return ((x >> n) | (x << (32 - n))) & M32;
+}
+
+fn ch(x, y, z) i64 {
+    return (x & y) ^ ((x ^ M32) & z);
+}
+
+fn maj(x, y, z) i64 {
+    return (x & y) ^ (x & z) ^ (y & z);
+}
+
+fn sha_k(i) i64 {
+    if (i == 0) { return 1116352408; }
+    if (i == 1) { return 1899447441; }
+    if (i == 2) { return 3049323471; }
+    if (i == 3) { return 3921009573; }
+    if (i == 4) { return 961987163; }
+    if (i == 5) { return 1508970993; }
+    if (i == 6) { return 2453635748; }
+    if (i == 7) { return 2870763221; }
+    if (i == 8) { return 3624381080; }
+    if (i == 9) { return 310598401; }
+    if (i == 10) { return 607225278; }
+    if (i == 11) { return 1426881987; }
+    if (i == 12) { return 1925078388; }
+    if (i == 13) { return 2162078206; }
+    if (i == 14) { return 2614888103; }
+    if (i == 15) { return 3248222580; }
+    if (i == 16) { return 3835390401; }
+    if (i == 17) { return 4022224774; }
+    if (i == 18) { return 264347078; }
+    if (i == 19) { return 604807628; }
+    if (i == 20) { return 770255983; }
+    if (i == 21) { return 1249150122; }
+    if (i == 22) { return 1555081692; }
+    if (i == 23) { return 1996064986; }
+    if (i == 24) { return 2554220882; }
+    if (i == 25) { return 2821834349; }
+    if (i == 26) { return 2952996808; }
+    if (i == 27) { return 3210313671; }
+    if (i == 28) { return 3336571891; }
+    if (i == 29) { return 3584528711; }
+    if (i == 30) { return 113926993; }
+    if (i == 31) { return 338241895; }
+    if (i == 32) { return 666307205; }
+    if (i == 33) { return 773529912; }
+    if (i == 34) { return 1294757372; }
+    if (i == 35) { return 1396182291; }
+    if (i == 36) { return 1695183700; }
+    if (i == 37) { return 1986661051; }
+    if (i == 38) { return 2177026350; }
+    if (i == 39) { return 2456956037; }
+    if (i == 40) { return 2730485921; }
+    if (i == 41) { return 2820302411; }
+    if (i == 42) { return 3259730800; }
+    if (i == 43) { return 3345764771; }
+    if (i == 44) { return 3516065817; }
+    if (i == 45) { return 3600352804; }
+    if (i == 46) { return 4094571909; }
+    if (i == 47) { return 275423344; }
+    if (i == 48) { return 430227734; }
+    if (i == 49) { return 506948616; }
+    if (i == 50) { return 659060556; }
+    if (i == 51) { return 883997877; }
+    if (i == 52) { return 958139571; }
+    if (i == 53) { return 1322822218; }
+    if (i == 54) { return 1537002063; }
+    if (i == 55) { return 1747873779; }
+    if (i == 56) { return 1955562222; }
+    if (i == 57) { return 2024104815; }
+    if (i == 58) { return 2227730452; }
+    if (i == 59) { return 2361852424; }
+    if (i == 60) { return 2428436474; }
+    if (i == 61) { return 2756734187; }
+    if (i == 62) { return 3204031479; }
+    if (i == 63) { return 3329325298; }
+    return 0;
+}
+
+fn sha_init(h) {
+    put64(h + 0,  1779033703);
+    put64(h + 8,  3144134277);
+    put64(h + 16, 1013904242);
+    put64(h + 24, 2773480762);
+    put64(h + 32, 1359893119);
+    put64(h + 40, 2600822924);
+    put64(h + 48, 528734635);
+    put64(h + 56, 1541459225);
+    return 0;
+}
+
+fn sha_transform(block, h, w) {
+    var i = 0;
+    while (i < 16) {
+        let b = block + i * 4;
+        put64(w + i * 8,
+              (get8(b) << 24) | (get8(b + 1) << 16) |
+              (get8(b + 2) << 8) | get8(b + 3));
+        i = i + 1;
+    }
+    while (i < 64) {
+        let x = get64(w + (i - 15) * 8);
+        let y = get64(w + (i - 2) * 8);
+        let s0 = rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3);
+        let s1 = rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10);
+        put64(w + i * 8, (get64(w + (i - 16) * 8) + s0 +
+                          get64(w + (i - 7) * 8) + s1) & M32);
+        i = i + 1;
+    }
+    var a = get64(h + 0);
+    var b = get64(h + 8);
+    var c = get64(h + 16);
+    var d = get64(h + 24);
+    var e = get64(h + 32);
+    var f = get64(h + 40);
+    var g = get64(h + 48);
+    var hh = get64(h + 56);
+    i = 0;
+    while (i < 64) {
+        let S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+        let t1 = (hh + S1 + ch(e, f, g) + sha_k(i) + get64(w + i * 8)) & M32;
+        let S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+        let t2 = (S0 + maj(a, b, c)) & M32;
+        hh = g;
+        g = f;
+        f = e;
+        e = (d + t1) & M32;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & M32;
+        i = i + 1;
+    }
+    put64(h + 0,  (get64(h + 0)  + a) & M32);
+    put64(h + 8,  (get64(h + 8)  + b) & M32);
+    put64(h + 16, (get64(h + 16) + c) & M32);
+    put64(h + 24, (get64(h + 24) + d) & M32);
+    put64(h + 32, (get64(h + 32) + e) & M32);
+    put64(h + 40, (get64(h + 40) + f) & M32);
+    put64(h + 48, (get64(h + 48) + g) & M32);
+    put64(h + 56, (get64(h + 56) + hh) & M32);
+    return 0;
+}
+
+fn hex4(out, v) {
+    let t = "0123456789abcdef";
+    put8(out + 0, get8(t + ((v >> 28) & 15)));
+    put8(out + 1, get8(t + ((v >> 24) & 15)));
+    put8(out + 2, get8(t + ((v >> 20) & 15)));
+    put8(out + 3, get8(t + ((v >> 16) & 15)));
+    put8(out + 4, get8(t + ((v >> 12) & 15)));
+    put8(out + 5, get8(t + ((v >> 8) & 15)));
+    put8(out + 6, get8(t + ((v >> 4) & 15)));
+    put8(out + 7, get8(t + (v & 15)));
+    return 0;
+}
+
+fn fail(msg) i64 {
+    sys_write(2, msg, zcr_strlen(msg));
+    return 2;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 2) {
+        return fail("sha256.zcr: usage: sha256.zcr <file>\n");
+    }
+    let path = zcr_argv(sp, 1);
+    let fd = sys_open(path, 0);
+    if (fd < 0) {
+        return fail("sha256.zcr: cannot open file\n");
+    }
+    unsafe {
+        let h = alloc(64);
+        let w = alloc(512);
+        let buf = alloc(64);
+        sha_init(h);
+        var have = 0;
+        var total = 0;
+        while (1) {
+            let n = sys_read(fd, buf + have, 64 - have);
+            if (n < 0) {
+                sys_close(fd);
+                return fail("sha256.zcr: read error\n");
+            }
+            if (n == 0) { break; }
+            have = have + n;
+            total = total + n;
+            if (have == 64) {
+                sha_transform(buf, h, w);
+                have = 0;
+            }
+        }
+        sys_close(fd);
+        put8(buf + have, 128);
+        have = have + 1;
+        if (have > 56) {
+            while (have < 64) { put8(buf + have, 0); have = have + 1; }
+            sha_transform(buf, h, w);
+            have = 0;
+        }
+        while (have < 56) { put8(buf + have, 0); have = have + 1; }
+        let bits = total * 8;
+        var j = 0;
+        while (j < 8) {
+            put8(buf + 56 + j, (bits >> (56 - j * 8)) & 255);
+            j = j + 1;
+        }
+        sha_transform(buf, h, w);
+        let out = alloc(65);
+        j = 0;
+        while (j < 8) {
+            hex4(out + j * 8, get64(h + j * 8));
+            j = j + 1;
+        }
+        put8(out + 64, 10);
+        sys_write(1, out, 65);
+    }
+    return 0;
+}

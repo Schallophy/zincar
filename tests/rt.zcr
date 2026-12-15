@@ -1,0 +1,307 @@
+// rt.zcr — S3: Alloca / static data section / syscall, on the post-freeze toolchain.
+//
+// Replaces tests/rt.sh. Three things are pinned before the rest of S3: a stack
+// allocation, a data segment and a system call. The interpreter is the frozen
+// semantic oracle; every machine-code path goes through zincar1 / zincar-be /
+// zincar-as. The IR round-trip shell (zincar-ir) is built here from compiler/irprint.zcr.
+
+include "lib/suite.zcr";
+
+const IR_CAP = 4194304;
+const OUT_CAP = 65536;
+
+// Build compiler/irprint.zcr with the seed toolchain; 1 on success.
+fn rt_build_shell(z1, zas, src, caspath, binpath, tflag, env, buf, cap) i64 {
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    // These compiler stages use the 64 MiB IR arena, not the app stack.
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    var r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(caspath, buf, tst_len(r), env) != 0) { return 0; }
+
+    put64(av + 0, zas);
+    put64(av + 8, caspath);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(binpath, buf, tst_len(r), env) != 0) { return 0; }
+    if (tst_chmod_x(binpath) != 0) { return 0; }
+    return 1;
+}
+
+// zbe ir --target > cas; zas cas --target > bin; run bin; compare the exit code.
+fn rt_run_ir(st, zbe, zas, ir, want, tflag, env, buf, caspath, binpath) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, zbe);
+    put64(av + 8, ir);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    var r = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(tst_basename(ir));
+        tst_out(": backend failure\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    if (tst_write_n(caspath, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the assembly");
+        return 0;
+    }
+
+    put64(av + 0, zas);
+    put64(av + 8, caspath);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(tst_basename(ir));
+        tst_out(": assembly failed\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    if (tst_write_n(binpath, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write the binary");
+        return 0;
+    }
+    if (tst_chmod_x(binpath) != 0) {
+        tst_bad(st, "chmod failed");
+        return 0;
+    }
+
+    put64(av + 0, binpath);
+    put64(av + 8, 0);
+    let code = tst_run_quiet(av, env);
+    let base = tst_basename(ir);
+    if (code == want) {
+        put64(st, get64(st) + 1);
+        tst_out("  \x1b[32m✓\x1b[0m ");
+        tst_out(base);
+        tst_out(" exit code=");
+        tst_putn(code);
+        tst_out("\n");
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(base);
+        tst_out(" exit code=");
+        tst_putn(code);
+        tst_out(" (expected ");
+        tst_putn(want);
+        tst_out(")\n");
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: rt.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zbe = alloc(1024);
+    tst_path(zbe, tools, "zincar-be");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let irprint = alloc(1024);
+    tst_path(irprint, scratch, "zincar-ir");
+    let ircas = alloc(1024);
+    tst_path(ircas, scratch, "irprint.cas");
+    let caspath = alloc(1024);
+    tst_path(caspath, scratch, "x.cas");
+    let binpath = alloc(1024);
+    tst_path(binpath, scratch, "x.bin");
+    let twice = alloc(1024);
+    tst_path(twice, scratch, "twice.zcr");
+    let badalloc = alloc(1024);
+    tst_path(badalloc, scratch, "badalloc.zcr");
+    let voidp = alloc(1024);
+    tst_path(voidp, scratch, "void.zcr");
+
+    let buf = alloc(IR_CAP);
+    let outb = alloc(OUT_CAP);
+
+    tst_out("[1/6] Build: seed1 / seed-as -> zincar1 / zincar-be / zincar-as / zincar-ir\n");
+    var built = 0;
+    if (sys_access(z1, 0) == 0 && sys_access(zbe, 0) == 0 && sys_access(zas, 0) == 0) {
+        built = rt_build_shell(z1, zas, "compiler/irprint.zcr", ircas, irprint, tflag, env, buf, IR_CAP - 1);
+    }
+    if (built == 1) {
+        tst_ok(st, "Runtime tooling ready (Python only compiles the seed)");
+    } else {
+        tst_bad(st, "Tool build failed");
+        return tst_summary(st, "S3-RT");
+    }
+
+    tst_out("[2/6] IR round trip: new instructions must be lossless\n");
+    let av = alloc(4 * 8);
+    put64(av + 0, irprint);
+    put64(av + 8, "examples/hello.ir");
+    put64(av + 16, 0);
+    var r = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(r) == 0) {
+        tst_ok(st, "hello.ir");
+    } else {
+        tst_bad(st, "hello.ir");
+    }
+    put64(av + 0, irprint);
+    put64(av + 8, "examples/buf.ir");
+    put64(av + 16, 0);
+    r = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(r) == 0) {
+        tst_ok(st, "buf.ir");
+    } else {
+        tst_bad(st, "buf.ir");
+    }
+
+    tst_out("[3/6] Interpreter: data segment, stack allocation, system calls\n");
+    put64(av + 0, py);
+    put64(av + 8, "ir/interp.py");
+    put64(av + 16, "examples/hello.ir");
+    put64(av + 24, 0);
+    r = tst_capture(av, env, outb, OUT_CAP - 1);
+    let hn = tst_trim_nl(outb, tst_len(r));
+    if (tst_code(r) == 0 && tst_eq(outb, hn, "hello, zincar", 13)) {
+        tst_ok(st, "hello.ir output is correct");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m hello.ir output: [");
+        tst_outn(outb, hn);
+        tst_out("]\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    put64(av + 0, py);
+    put64(av + 8, "ir/interp.py");
+    put64(av + 16, "examples/buf.ir");
+    put64(av + 24, 0);
+    let rc = tst_run_quiet(av, env);
+    if (rc == 44) {
+        tst_ok(st, "buf.ir exit code 44 (300 stored in 1 byte truncates to 44)");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m buf.ir exit code ");
+        tst_putn(rc);
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    tst_out("[4/6] Bare-metal path: Alloca / data section / loop\n");
+    rt_run_ir(st, zbe, zas, "examples/buf.ir", 44, tflag, env, buf, caspath, binpath);
+    rt_run_ir(st, zbe, zas, "examples/loopalloc.ir", 232, tflag, env, buf, caspath, binpath);
+
+    tst_out("[5/6] End-to-end: include runtime + string + integer printing\n");
+    let hello = alloc(1024);
+    tst_path(hello, scratch, "hello.zcr");
+    let hellocas = alloc(1024);
+    tst_path(hellocas, scratch, "hello.cas");
+    let hellobin = alloc(1024);
+    tst_path(hellobin, scratch, "hello.bin");
+    put64(av + 0, z1);
+    put64(av + 8, "examples/hello.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "hello.zcr generation failed");
+        return tst_summary(st, "S3-RT");
+    }
+    if (tst_write_n(hellocas, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "cannot write hello.cas");
+        return tst_summary(st, "S3-RT");
+    }
+    put64(av + 0, zas);
+    put64(av + 8, hellocas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "hello.zcr assembly failed");
+        return tst_summary(st, "S3-RT");
+    }
+    if (tst_write_n(hellobin, buf, tst_len(r), env) != 0 || tst_chmod_x(hellobin) != 0) {
+        tst_bad(st, "cannot write hello");
+        return tst_summary(st, "S3-RT");
+    }
+    put64(av + 0, hellobin);
+    put64(av + 8, 0);
+    r = tst_capture(av, env, outb, OUT_CAP - 1);
+    let on = tst_trim_nl(outb, tst_len(r));
+    let want = "hello, zincar\n1 + 1 = 2\nzcr_strlen(\"abcd\") = 4";
+    if (tst_code(r) == 0 && tst_eq(outb, on, want, zcr_strlen(want))) {
+        tst_ok(st, "hello.zcr output is byte-for-byte correct");
+    } else {
+        tst_bad(st, "hello.zcr output mismatch");
+        tst_indent(outb, tst_len(r));
+    }
+
+    tst_out("[6/6] Boundary: what should be rejected must be rejected\n");
+    if (tst_write_str(twice, "include \"$RT\";\ninclude \"$RT\";\nfn main() { return 0; }\n", env) != 0) {
+        tst_bad(st, "cannot write twice.zcr");
+        return tst_summary(st, "S3-RT");
+    }
+    put64(av + 0, z1);
+    put64(av + 8, twice);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    if (tst_run_quiet(av, env) == 0) {
+        tst_ok(st, "Repeated includes are deduplicated (no duplicate definition error is reported)");
+    } else {
+        tst_bad(st, "Duplicate includes should be silently deduplicated");
+    }
+
+    if (tst_write_str(badalloc, "fn f(n) { let p = alloc(n); return p; }\nfn main() { return 0; }\n", env) != 0) {
+        tst_bad(st, "cannot write badalloc.zcr");
+        return tst_summary(st, "S3-RT");
+    }
+    put64(av + 0, z1);
+    put64(av + 8, badalloc);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    if (tst_run_quiet(av, env) == 0) {
+        tst_bad(st, "alloc(variable) should be rejected");
+    } else {
+        tst_ok(st, "The size of alloc must be a literal");
+    }
+
+    if (tst_write_str(voidp, "fn main() { let x = put8(0, 1); return 0; }\n", env) != 0) {
+        tst_bad(st, "cannot write void.zcr");
+        return tst_summary(st, "S3-RT");
+    }
+    put64(av + 0, z1);
+    put64(av + 8, voidp);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    if (tst_run_quiet(av, env) == 0) {
+        tst_bad(st, "put8 has no return value and should report an error when used in an expression");
+    } else {
+        tst_ok(st, "A call with no return value cannot be used as an expression");
+    }
+
+    tst_rm(twice);
+    tst_rm(badalloc);
+    tst_rm(voidp);
+    tst_rm(ircas);
+    tst_rm(irprint);
+    return tst_summary(st, "S3-RT");
+}

@@ -1,0 +1,101 @@
+"""Linux x86-64 opt-in interoperability gate; requires Clang or GNU as, plus readelf and ld."""
+import argparse
+import pathlib
+import re
+import subprocess
+import tempfile
+
+
+def run(args, cwd, expected=0):
+    p = subprocess.run(args, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if p.returncode != expected:
+        raise AssertionError(f"{args!r}: wanted {expected}, got {p.returncode}: {p.stderr!r}")
+    return p
+
+
+def executable(path, payload):
+    path.write_bytes(payload)
+    path.chmod(0o755)
+
+
+def verify(compiler, assembler, asm_driver, linker, readelf, root):
+    with tempfile.TemporaryDirectory(prefix="zincar-elf-asm-") as tmp:
+        work = pathlib.Path(tmp)
+        target = "--target=linux-x86_64"
+        for name in ("external.s", "companion.s", "compute.zcr"):
+            (work / name).write_bytes((root / name).read_bytes())
+        (work / "compute.s").write_bytes(run(
+            [compiler, "compute.zcr", target, "--emit=elf-asm"], work).stdout)
+
+        for name, companion, status, output in (
+            ("compute", False, 42, b""),
+            ("external", True, 37, b"ELF\n"),
+        ):
+            source = f"{name}.s"
+            native_args = [assembler, source, target]
+            sources = [source]
+            if companion:
+                missing = run(native_args, work, expected=1)
+                assert not missing.stdout, "unresolved native link produced a partial image"
+                assert b"elf_fixture_step" in missing.stderr, missing.stderr
+                native_args.append("--source=companion.s")
+                sources.append("companion.s")
+            executable(work / "native", run(native_args, work).stdout)
+
+            objects = []
+            for asm in sources:
+                obj = f"{asm}.o"
+                run([*asm_driver, asm, "-o", obj], work)
+                objects.append(obj)
+            if companion:
+                symbols = run([readelf, "--wide", "--symbols", objects[0]], work).stdout
+                assert re.search(rb"\bUND\s+elf_fixture_step\b", symbols), symbols
+                reloc = run([readelf, "--wide", "--relocs", objects[0]], work).stdout
+                assert b"elf_fixture_step" in reloc, reloc
+            run([linker, "-static", "-e", "_start", "-o", "system", *objects], work)
+            for image in ("native", "system"):
+                p = run([str(work / image)], work, expected=status)
+                assert (p.stdout, p.stderr) == (output, b""), (name, image, p)
+            print(f"Linux ELF shared assembly: {name}: native and external exit {status}")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("compiler", type=lambda f: str(pathlib.Path(f).resolve()))
+    p.add_argument("assembler", type=lambda f: str(pathlib.Path(f).resolve()))
+    p.add_argument("--clang", default="clang")
+    p.add_argument("--gnu-as", help="use GNU as instead of Clang")
+    p.add_argument("--ld", default="ld")
+    p.add_argument("--readelf", default="readelf")
+    p.add_argument("--self-build", action="store_true")
+    a = p.parse_args()
+    asm_driver = ([a.gnu_as, "--64"] if a.gnu_as else
+                  [a.clang, "--target=x86_64-unknown-linux-gnu",
+                   "-c", "-x", "assembler"])
+    verify(a.compiler, a.assembler, asm_driver, a.ld, a.readelf,
+           pathlib.Path(__file__).resolve().parent / "fixtures" / "elf-asm")
+
+    if a.self_build:
+        repo = pathlib.Path(__file__).resolve().parent.parent
+        src = "compiler/main.zcr"
+        flags = ["--target=linux-x86_64", "--stack=compiler"]
+        with tempfile.TemporaryDirectory(prefix="zincar-elf-self-") as tmp:
+            work = pathlib.Path(tmp)
+            (work / "shared.s").write_bytes(run(
+                [a.compiler, src, *flags, "--emit=elf-asm"], repo).stdout)
+            (work / "legacy.cas").write_bytes(run([a.compiler, src, *flags], repo).stdout)
+            base = run([a.assembler, "legacy.cas", flags[0]], work).stdout
+            native = run([a.assembler, "shared.s", flags[0]], work).stdout
+            assert native == base, "standard syntax changed the native compiler image"
+            executable(work / "native-compiler", native)
+            (work / "compute.zcr").write_bytes(
+                (repo / "tests/fixtures/elf-asm/compute.zcr").read_bytes())
+            run([a.clang, "--target=x86_64-unknown-linux-gnu", "-c",
+                 "shared.s", "-o", "shared.o"], work)
+            run([a.ld, "-static", "-e", "_start", "-o", "external-compiler",
+                 "shared.o"], work)
+            native_out = run([str(work / "native-compiler"), "compute.zcr", flags[0]], work)
+            ext_out = run([str(work / "external-compiler"), "compute.zcr", flags[0]], work)
+            assert native_out.stdout and native_out.stdout == ext_out.stdout
+            assert not native_out.stderr and not ext_out.stderr
+            print("Linux ELF shared assembly: both self-built compilers emitted identical CAS")

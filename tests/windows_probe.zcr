@@ -1,0 +1,42 @@
+// Run in a disposable, writable directory with tests/windows-native.cmd.
+// Use a frame larger than the old PE stack, with the first four arguments
+// still live when it is probed. The last two travel on the stack.
+include "../lib/env.zcr";
+include "../lib/stat.zcr";
+
+fn big(a, b, c, d, e, f) {
+    let p = alloc(41943040);
+    put64(p, a + b + c);
+    put64(p + 41943032, d + e + f);
+    return get64(p) + get64(p + 41943032);
+}
+
+fn main(hp, sp, a, b, c, d) {
+    if (big(1, 2, 3, 4, 5, 6) != 21) { return 1; }
+    if (a != 0 || b != 0 || c != 0 || d != 0) { return 2; }
+    if (get64(hp + 65528) != 0) { return 3; }
+    put64(hp + 65528, 12345);
+    if (zcr_argc(sp) != 4 || zcr_argv(sp, 4) != 0) { return 4; }
+    if (zcr_strcmp(zcr_argv(sp, 1), "two words") != 0 ||
+        zcr_strcmp(zcr_argv(sp, 2), "") != 0 ||
+        zcr_strcmp(zcr_argv(sp, 3), "tail") != 0) { return 5; }
+    let v = env_get(sp, "ZINCAR_PROBE");
+    if (v == 0 || zcr_strcmp(v, "space and=equals") != 0) { return 6; }
+    let buf = alloc(32);
+    if (sys_read(0, buf, 32) != 5 || zcr_strncmp(buf, "in\nok", 5) != 0) { return 7; }
+    if (sys_read(0, buf, 32) != 0 || sys_getpid() <= 0) { return 8; }
+    if (sys_mkdir("probe", 493) != 0 || sys_chdir("probe") != 0) { return 9; }
+    if (sys_mkdir(".", 493) != 0 - 17) { return 10; }
+    let path = "锌 🚀.bin";
+    let fd = sys_create(path, 420);
+    if (fd < 0 || sys_write(fd, "az", 2) != 2 || sys_close(fd) != 0) { return 11; }
+    if (is_file(path) != 1 || st_size(path) != 2 || st_mtime(path) <= 0 ||
+        st_nsec(path) < 0 || st_nsec(path) >= 1000000000) { return 12; }
+    let rw = sys_open(path, 2);
+    if (rw < 0 || sys_write(rw, "b", 1) != 1 ||
+        sys_read(rw, buf, 1) != 1 || get8(buf) != 122 || sys_close(rw) != 0) { return 13; }
+    if (sys_open(path, 3) != 0 - 22 || sys_close(0 - 1) != 0 - 9) { return 14; }
+    if (sys_unlink(path) != 0 || st_size(path) != 0 - 2 || sys_open(path, 0) != 0 - 2) { return 15; }
+    if (sys_write(2, "err\n", 4) != 4) { return 16; }
+    return 0;
+}

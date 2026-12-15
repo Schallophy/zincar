@@ -1,0 +1,447 @@
+// arm64.zcr — S8b: native arm64 on macOS.
+//
+// Every host checks dyld metadata. On Apple Silicon macOS, we also verify
+// IR -> AArch64 assembly -> dynamic Mach-O ->
+// actually executed, and zincar1 -> zincar2 -> zincar3 converging on arm64.
+
+include "lib/suite.zcr";
+
+const IR_CAP = 3145728;   // compiler/main.zcr is ~2.1 MB of .cas; 2 MiB truncated it
+const OUT_CAP = 65536;
+
+fn arm_u32(p) i64 { return get64(p) & 0xffffffff; }
+
+// file(1) recognizes a Mach-O even when dyld rejects the executable. Check
+// the empty fixup table independently of the Python and native encoders.
+fn arm_fixups(img, n, count) i64 {
+    if (n < 32 || arm_u32(img) != 0xfeedfacf) { return 0; }
+    var i = 0;
+    var off = 32;
+    var nseg = 0;
+    var payload = 0;
+    var size = 0;
+    var version = 0;
+    while (i < arm_u32(img + 16)) {
+        if (off + 8 > n) { return 0; }
+        let cmd = img + off;
+        let len = arm_u32(cmd + 4);
+        if (len < 8 || off + len > n) { return 0; }
+        if (arm_u32(cmd) == 0x19) { nseg = nseg + 1; }
+        if (arm_u32(cmd) == 0x32 && len >= 24) { version = arm_u32(cmd + 12); }
+        if (arm_u32(cmd) == 0x80000034 && len == 16) {
+            payload = arm_u32(cmd + 8);
+            size = arm_u32(cmd + 12);
+        }
+        off = off + len;
+        i = i + 1;
+    }
+    if (version != 0x0f0000 || nseg != count || payload < off || size < 28 || payload + size > n) { return 0; }
+    let fix = img + payload;
+    let starts = arm_u32(fix + 4);
+    let imports = arm_u32(fix + 8);
+    let symbols = arm_u32(fix + 12);
+    if (arm_u32(fix) != 0 || arm_u32(fix + 16) != 0 || arm_u32(fix + 20) != 1 || arm_u32(fix + 24) != 0) { return 0; }
+    if (starts < 28 || starts + 4 + 4 * count > imports || imports > symbols || symbols > size) { return 0; }
+    if (arm_u32(fix + starts) != count) { return 0; }
+    i = 0;
+    while (i < count) {
+        if (arm_u32(fix + starts + 4 + i * 4) != 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn arm_has(buf, n, s) i64 {
+    if (tst_find(buf, n, s) >= 0) { return 1; }
+    return 0;
+}
+
+fn arm_line_start_has(buf, n, s) i64 {
+    let m = zcr_strlen(s);
+    var i = 0;
+    while (i + m <= n) {
+        if (get8(buf + i) == get8(s) && tst_eq(buf + i, m, s, m) == 1) {
+            if (i == 0 || get8(buf + i - 1) == 10) { return 1; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Run uname and store the trimmed output in out; returns the length.
+fn arm_uname(flag, out, env) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, "/usr/bin/uname");
+    put64(av + 8, flag);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, 255);
+    let n = tst_trim_nl(out, tst_len(r));
+    put8(out + n, 0);
+    return n;
+}
+
+fn arm_compile(z1, zas, src, tflag, flag, cas, out, env, buf, cap) i64 {
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    put64(av + 24, flag);
+    put64(av + 32, 0);
+    var r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(cas, buf, tst_len(r), env) != 0) { return 0; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, buf, cap);
+    if (tst_code(r) != 0) { return 0; }
+    if (tst_write_n(out, buf, tst_len(r), env) != 0) { return 0; }
+    if (tst_chmod_x(out) != 0) { return 0; }
+    return 1;
+}
+
+fn arm_files_same(a, b, ba, bb, cap) i64 {
+    let na = tst_read(a, ba, cap);
+    let nb = tst_read(b, bb, cap);
+    if (na < 0 || nb < 0) { return 0; }
+    return tst_eq(ba, na, bb, nb);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: arm64.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let path = zcr_argv(sp, 4);
+    let py = zcr_argv(sp, 5);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", "macos-aarch64");
+
+    let buf = alloc(IR_CAP);
+    let rbuf = alloc(IR_CAP);
+    let outb = alloc(OUT_CAP);
+    let desc = alloc(1024);
+
+    let hello = alloc(1024);
+    tst_path(hello, scratch, "hello");
+    let fib = alloc(1024);
+    tst_path(fib, scratch, "fib");
+    let sum = alloc(1024);
+    tst_path(sum, scratch, "sum");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "x.cas");
+
+    let data_src = alloc(1024);
+    tst_path(data_src, scratch, "data.zcr");
+    tst_write_str(data_src, "var g = 5; fn main() i64 { return g; }\n", env);
+    if (arm_compile(z1, zas, data_src, tflag, 0, cas, hello, env, buf, IR_CAP - 1) == 0 ||
+        arm_fixups(buf, tst_read(hello, buf, IR_CAP - 8), 4) == 0) {
+        tst_bad(st, "malformed dyld metadata with __DATA");
+    } else { tst_ok(st, "dyld: 4 segments with __DATA"); }
+
+    tst_out("[1/6] Compiling: hello / fib / sum\n");
+    if (arm_compile(z1, zas, "examples/hello.zcr", tflag, 0, cas, hello, env, buf, IR_CAP - 1) == 0 ||
+        arm_compile(z1, zas, "examples/fib.zcr", tflag, 0, cas, fib, env, buf, IR_CAP - 1) == 0 ||
+        arm_compile(z1, zas, "examples/sum.zcr", tflag, 0, cas, sum, env, buf, IR_CAP - 1) == 0) {
+        tst_bad(st, "hello.zcr / fib.zcr / sum.zcr compilation failed");
+        return tst_summary(st, "ARM64");
+    }
+    tst_ok(st, "hello.zcr compiled successfully");
+    tst_ok(st, "fib.zcr compiled successfully");
+    tst_ok(st, "sum.zcr compiled successfully");
+
+    if (arm_fixups(buf, tst_read(hello, buf, IR_CAP - 8), 3) == 0) {
+        tst_bad(st, "malformed dyld metadata without __DATA");
+    } else { tst_ok(st, "dyld: 3 segments without __DATA"); }
+
+    let osb = alloc(256);
+    let archb = alloc(256);
+    let osn = arm_uname("-s", osb, env);
+    let archn = arm_uname("-m", archb, env);
+    if (osn != 6 || archn != 5 || tst_eq(osb, 6, "Darwin", 6) == 0 || tst_eq(archb, 5, "arm64", 5) == 0) {
+        tst_out("ARM64 native execution SKIP: requires Apple Silicon macOS (this machine ");
+        tst_out(osb);
+        tst_out("/");
+        tst_out(archb);
+        tst_out(")\n");
+        return tst_summary(st, "ARM64");
+    }
+
+    tst_out("[2/6] Format: Mach-O arm64\n");
+    var i = 0;
+    while (i < 3) {
+        var name = "hello";
+        var file = hello;
+        if (i == 1) { name = "fib"; file = fib; }
+        if (i == 2) { name = "sum"; file = sum; }
+        let av = alloc(4 * 8);
+        put64(av + 0, "/usr/bin/file");
+        put64(av + 8, "-b");
+        put64(av + 16, file);
+        put64(av + 24, 0);
+        let r = tst_capture(av, env, desc, 1023);
+        let dn = tst_trim_nl(desc, tst_len(r));
+        put8(desc + dn, 0);
+        // The word order is reversed between Linux and macOS, so match the parts.
+        if (arm_has(desc, dn, "Mach-O 64-bit") == 1 && arm_has(desc, dn, "arm64") == 1 &&
+            arm_has(desc, dn, "executable") == 1) {
+            put64(st, get64(st) + 1);
+            tst_out("  \x1b[32m✓\x1b[0m ");
+            tst_out(name);
+            tst_out(": ");
+            tst_out(desc);
+            tst_out("\n");
+        } else {
+            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out(name);
+            tst_out(": file says it is ");
+            tst_out(desc);
+            tst_out("\n");
+            put64(st + 8, get64(st + 8) + 1);
+        }
+        i = i + 1;
+    }
+
+    tst_out("[3/6] Run: stdout and exit code\n");
+    let av = alloc(5 * 8);
+    put64(av + 0, hello);
+    put64(av + 8, 0);
+    let hr = tst_capture(av, env, outb, OUT_CAP - 1);
+    let hn = tst_trim_nl(outb, tst_len(hr));
+    let hwant = "hello, zincar\n1 + 1 = 2\nzcr_strlen(\"abcd\") = 4";
+    if (tst_code(hr) == 0 && tst_eq(outb, hn, hwant, zcr_strlen(hwant)) == 1) {
+        tst_ok(st, "hello: three lines of output are correct");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m hello output incorrect: ");
+        tst_outn(outb, hn);
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    put64(av + 0, fib);
+    put64(av + 8, 0);
+    let ec = tst_run_quiet(av, env);
+    if (ec == 55) {
+        tst_ok(st, "fib exit code 55");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m fib exit code ");
+        tst_putn(ec);
+        tst_out(" (expected 55)\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    put64(av + 0, sum);
+    put64(av + 8, 0);
+    let sc = tst_run_quiet(av, env);
+    if (sc == 45) {
+        tst_ok(st, "sum exit code 45");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m sum exit code ");
+        tst_putn(sc);
+        tst_out(" (expected 45)\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    tst_out("[4/6] syscall error convention: open returns a negative value on failure\n");
+    let openfail = alloc(1024);
+    tst_path(openfail, scratch, "openfail.zcr");
+    let openbin = alloc(1024);
+    tst_path(openbin, scratch, "openfail");
+    if (tst_write_str(openfail, "fn main() {\n    let fd = sys_open(\"/no/such/file\", 0);\n    if (fd < 0) { return 42; }\n    return 7;\n}\n", env) != 0 ||
+        arm_compile(z1, zas, openfail, tflag, 0, cas, openbin, env, buf, IR_CAP - 1) == 0) {
+        tst_bad(st, "openfail compilation failed");
+        return tst_summary(st, "ARM64");
+    }
+    put64(av + 0, openbin);
+    put64(av + 8, 0);
+    let oc = tst_run_quiet(av, env);
+    if (oc == 42) {
+        tst_ok(st, "openfail exit code 42 (negative errno holds)");
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m openfail exit code ");
+        tst_putn(oc);
+        tst_out(" (expected 42)\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+
+    tst_out("[5/6] Assembly text: zincar's own AArch64 assembler\n");
+    let hellos = alloc(1024);
+    tst_path(hellos, scratch, "hello.s");
+    put64(av + 0, z1);
+    put64(av + 8, "examples/hello.zcr");
+    put64(av + 16, "--emit=asm");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    let sr = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(sr) != 0 || tst_write_n(hellos, buf, tst_len(sr), env) != 0) {
+        tst_bad(st, "emit=asm failed");
+        return tst_summary(st, "ARM64");
+    }
+    let sn = tst_read(hellos, rbuf, IR_CAP - 1);
+    if (arm_line_start_has(rbuf, sn, ".globl _start") == 1) {
+        tst_ok(st, "emit=asm produces AArch64 assembly");
+    } else {
+        tst_bad(st, "emit=asm has no _start");
+    }
+
+    let ccmain = tst_read("cc/main.py", buf, IR_CAP - 1);
+    if (ccmain >= 0 && arm_has(buf, ccmain, "clang") == 1) {
+        tst_bad(st, "cc/main.py still mentions clang -- arm64 is not independent of host tools");
+    } else {
+        tst_ok(st, "arm64 does not invoke clang when writing output to disk");
+    }
+
+    tst_out("[6/6] zincar-as AArch64 encoder + self-hosting (Python only compiles the seed)\n");
+    let zincaras = alloc(1024);
+    tst_path(zincaras, scratch, "zincar-as.arm64");
+    if (arm_compile(z1, zas, "compiler/as.zcr", tflag, "--stack=compiler", cas, zincaras, env, buf, IR_CAP - 1) == 0) {
+        tst_bad(st, "zincar-as.arm64 build failed");
+        return tst_summary(st, "ARM64");
+    }
+
+    let c1 = alloc(1024);
+    tst_path(c1, scratch, "c1.s");
+    put64(av + 0, z1);
+    put64(av + 8, "compiler/main.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    let c1r = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(c1r) != 0 || tst_write_n(c1, buf, tst_len(c1r), env) != 0) {
+        tst_bad(st, "compiling compiler/main.zcr for arm64 failed");
+        return tst_summary(st, "ARM64");
+    }
+
+    // zincar-as is byte-for-byte identical to the Python assembler. The reference
+    // assembler is frozen and supports exactly the forms cc/back/aarch64.py emits, so
+    // the shared input comes from that backend (--emit=asm through cc/main.py).
+    let refs = alloc(1024);
+    tst_path(refs, scratch, "reference.s");
+    let refav = alloc(8 * 8);
+    put64(refav + 0, py);
+    put64(refav + 8, "cc/main.py");
+    put64(refav + 16, "examples/hello.zcr");
+    put64(refav + 24, "--emit=asm");
+    put64(refav + 32, "--target=macos-aarch64");
+    put64(refav + 40, 0);
+    let refr = tst_capture(refav, env, buf, IR_CAP - 1);
+    if (tst_code(refr) != 0 || tst_write_n(refs, buf, tst_len(refr), env) != 0) {
+        tst_bad(st, "cc/main.py --emit=asm failed");
+        return tst_summary(st, "ARM64");
+    }
+
+    let hellopy = alloc(1024);
+    tst_path(hellopy, scratch, "hello.pyasm");
+    let helloz = alloc(1024);
+    tst_path(helloz, scratch, "hello.zincaras");
+    let pyav = alloc(6 * 8);
+    put64(pyav + 0, py);
+    put64(pyav + 8, "asm0/arm64asm.py");
+    put64(pyav + 16, refs);
+    put64(pyav + 24, "-o");
+    put64(pyav + 32, hellopy);
+    put64(pyav + 40, 0);
+    if (tst_run_quiet(pyav, env) != 0) {
+        tst_bad(st, "asm0/arm64asm.py failed");
+        return tst_summary(st, "ARM64");
+    }
+    put64(av + 0, zincaras);
+    put64(av + 8, refs);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let hzr = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(hzr) != 0 || tst_write_n(helloz, buf, tst_len(hzr), env) != 0) {
+        tst_bad(st, "zincar-as failed on reference.s");
+        return tst_summary(st, "ARM64");
+    }
+    let pyb = alloc(IR_CAP);
+    if (arm_files_same(helloz, hellopy, buf, pyb, IR_CAP - 1) == 1) {
+        tst_ok(st, "zincar-as is byte-for-byte identical to asm0/arm64asm.py");
+    } else {
+        tst_bad(st, "zincar-as differs from the Python assembler");
+    }
+
+    // Three generations: zincar1 -> zincar2 -> zincar3.
+    let x1 = alloc(1024);
+    tst_path(x1, scratch, "zincar1.arm64");
+    let c2 = alloc(1024);
+    tst_path(c2, scratch, "c2.s");
+    let x2 = alloc(1024);
+    tst_path(x2, scratch, "zincar2.arm64");
+    let c3 = alloc(1024);
+    tst_path(c3, scratch, "c3.s");
+    let x3 = alloc(1024);
+    tst_path(x3, scratch, "zincar3.arm64");
+
+    var boot = 1;
+    put64(av + 0, zas);
+    put64(av + 8, c1);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    var r = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(x1, buf, tst_len(r), env) != 0 || tst_chmod_x(x1) != 0) { boot = 0; }
+    if (boot == 1) {
+        put64(av + 0, x1);
+        put64(av + 8, "compiler/main.zcr");
+        put64(av + 16, tflag);
+        put64(av + 24, "--stack=compiler");
+        put64(av + 32, 0);
+        r = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(r) != 0 || tst_write_n(c2, buf, tst_len(r), env) != 0) { boot = 0; }
+    }
+    if (boot == 1) {
+        put64(av + 0, zas);
+        put64(av + 8, c2);
+        put64(av + 16, tflag);
+        put64(av + 24, 0);
+        r = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(r) != 0 || tst_write_n(x2, buf, tst_len(r), env) != 0 || tst_chmod_x(x2) != 0) { boot = 0; }
+    }
+    if (boot == 1) {
+        put64(av + 0, x2);
+        put64(av + 8, "compiler/main.zcr");
+        put64(av + 16, tflag);
+        put64(av + 24, "--stack=compiler");
+        put64(av + 32, 0);
+        r = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(r) != 0 || tst_write_n(c3, buf, tst_len(r), env) != 0) { boot = 0; }
+    }
+    if (boot == 1) {
+        put64(av + 0, zas);
+        put64(av + 8, c3);
+        put64(av + 16, tflag);
+        put64(av + 24, 0);
+        r = tst_capture(av, env, buf, IR_CAP - 1);
+        if (tst_code(r) != 0 || tst_write_n(x3, buf, tst_len(r), env) != 0 || tst_chmod_x(x3) != 0) { boot = 0; }
+    }
+    if (boot == 0) {
+        tst_bad(st, "arm64 bootstrap did not converge");
+        return tst_summary(st, "ARM64");
+    }
+
+    let c2s = arm_files_same(c1, c2, buf, rbuf, IR_CAP - 1);
+    let b12 = arm_files_same(x1, x2, buf, rbuf, IR_CAP - 1);
+    let b23 = arm_files_same(x2, x3, buf, rbuf, IR_CAP - 1);
+    if (c2s == 1 && b12 == 1 && b23 == 1) {
+        tst_ok(st, "The third-generation assembly and binary are byte-for-byte identical");
+    } else {
+        tst_bad(st, "arm64 bootstrap did not converge");
+    }
+
+    return tst_summary(st, "ARM64");
+}

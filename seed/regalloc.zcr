@@ -1,0 +1,765 @@
+// regalloc.zcr — name-level register allocation (Phase 2a leaf functions + Phase 2b all functions)
+//
+// It includes only ir.zcr: this layer knows no target, no assembly text, and does not change the IR.
+// It answers one question: "should each tN/pN of this function live in a register, or keep living in a stack slot?"
+//
+// The allocation unit is the **name** (`tN`/`pN`), not each definition. The backend already
+// gives each value a slot by name (`backend.zcr`'s `kadd`/`kfind`), so swapping "one slot per
+// name" for "one home per name" changes no semantics: every definition of a name writes the
+// same home, and every use reads the same home. Redefinitions (loop variables, short-circuit
+// joins) share storage naturally — no phi, no copies, no renaming.
+//
+// Algorithm (spec/regalloc.md §3/§4):
+//   1. linear instruction list → basic blocks + successors (labels resolved in one pass);
+//   2. block-level use/def → the live_in/live_out fixed point;
+//   3. walk each block backward to get live_before, taking each name's first/last live point;
+//      start is min(first definition, first live) — a loop header may "use before define";
+//   4. sort by the total order (start, end, slot), scan linearly, take the smallest free register;
+//      spilling uses "latest end first"; parameter pN do not enter the candidates (see §3.4).
+//
+// Phase 2b: no longer only leaf functions. A leaf function uses 8 caller-saved (there is no
+// call that can clobber them); a non-leaf function uses 9 callee-saved + 8 caller-saved. Only
+// values whose interval **crosses** a Call/Syscall must live in callee-saved; the rest live in
+// caller-saved, saving the save/restore. Save/restore is done by the backend in the prologue/epilogue; this layer only outputs home numbers.
+//
+// Guardrails: any capacity/shape beyond budget returns 0, and the caller falls back to the old
+// emitter. The optimizer must not make a program that compiles fail to compile.
+
+include "ir.zcr";
+
+// The register pool is decided by backend_arm64; here we only care "how many slots are available".
+//
+// A leaf function has no call/syscall, so it may use the 8 caller-saved; a non-leaf function
+// additionally has a callee-saved pool (x19..x27, 9) dedicated to values that cross a
+// call/syscall. The concrete register names live in backend_arm64's `am_rname`; this layer
+const RA_REGS_LEAF = 8;
+const RA_REGS_CALLEE = 9;
+// A non-leaf function's actual "register face": 9 callee-saved + 8 caller-saved. Only
+// values that survive a call/syscall must live in callee-saved; values that do not cross
+// a call may use caller-saved, saving the save/restore. See `ra_plan`'s crossing test.
+const RA_REGS_ALL = RA_REGS_CALLEE + RA_REGS_LEAF;
+
+// Per-function cap on the number of values/slots. Same value as backend.zcr's VAL_MAX
+// (8192): above it the backend already refuses to compile; the analyzer only falls back
+const RA_SLOTS_MAX = 8192;
+
+// Per-function instruction-count cap. Above it the whole function falls back — this is an
+// optimizer guardrail, not the IR's capacity limit (the IR's own limits are in ir.zcr/limits.zcr).
+const RA_INS_MAX = 16384;
+
+// Basic-block cap. The largest function in `zincar/main.zcr` has about 200 blocks; leave an
+// order of magnitude of headroom, and fall back beyond it (performance only).
+const RA_BLOCKS_MAX = 2048;
+
+// Number of 64-bit words in each block's liveness bitmap (derived from RA_SLOTS_MAX).
+const RA_WORDS_MAX = RA_SLOTS_MAX / 64;
+
+// Total word-count cap shared by the four bitmaps (in/out/use/def) plus one scratch bitmap.
+// RA_BLOCKS_MAX * RA_WORDS_MAX = 262144 words = 2 MiB per map.
+const RA_LIVE_WORDS = RA_BLOCKS_MAX * RA_WORDS_MAX;
+
+// ---------------------------------------------------------------- Bitmaps
+//
+// A bitmap is an array of 64-bit words: word index = slot / 64, bit = slot % 64.
+// No hash, no container traversal order; every decision is driven by integer indices.
+
+fn ra_bit(base, slot) {
+    return (get64(base + (slot / 64) * 8) >> (slot % 64)) & 1;
+}
+
+fn ra_on(base, slot) {
+    put64(base + (slot / 64) * 8,
+          get64(base + (slot / 64) * 8) | (1 << (slot % 64)));
+    return 0;
+}
+
+// Clearing a bit uses -1 ^ mask: the overflow-free form of ~mask (1<<63 is negative, so subtraction wraps).
+fn ra_off(base, slot) {
+    put64(base + (slot / 64) * 8,
+          get64(base + (slot / 64) * 8) & ((0 - 1) ^ (1 << (slot % 64))));
+    return 0;
+}
+
+fn ra_zero(base, n) {
+    var i = 0;
+    while (i < n) {
+        put64(base + i * 8, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ra_copy(dst, src, n) {
+    var i = 0;
+    while (i < n) {
+        put64(dst + i * 8, get64(src + i * 8));
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ra_or(dst, src, n) {
+    var i = 0;
+    while (i < n) {
+        put64(dst + i * 8, get64(dst + i * 8) | get64(src + i * 8));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- Instruction queries
+
+// Leaf function: the body has no Call (9) and no Syscall (13).
+// This is the only precondition for x16/x8 being usable as a home (they are reserved by convention for calls/syscalls).
+fn ra_eligible(f) {
+    var x = fn_head(f);
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 9 || k == 13) {
+            return 0;
+        }
+        x = i_next(x);
+    }
+    return 1;
+}
+
+// The number of home registers this function may use. A leaf function uses 8 caller-saved;
+// a non-leaf function uses the merged face of 9 callee-saved + 8 caller-saved.
+fn ra_nregs(f) {
+    if (ra_eligible(f) != 0) {
+        return RA_REGS_LEAF;
+    }
+    return RA_REGS_ALL;
+}
+
+// The slot-table index of an operand (tag 0=immediate, 1=tN, 2=pN).
+fn ra_slot(g, tag, num) {
+    if (tag != 1 && tag != 2) {
+        return 0 - 1;
+    }
+    return kfind(g, tag, num);
+}
+
+// ---------------------------------------------------------------- Block-level use/def
+
+// Read an operand: record a use; if the current block has not yet defined it, add it to block-use.
+fn ra_use(g, tag, num, ub, db, off, words, uc) {
+    let s = ra_slot(g, tag, num);
+    if (s < 0) {
+        return 0;
+    }
+    put64(uc + s * 8, get64(uc + s * 8) + 1);
+    if (ra_bit(db + off, s) == 0) {
+        ra_on(ub + off, s);
+    }
+    return 0;
+}
+
+// Define a tN: record the first-definition index; add to block-def (overriding an earlier use in the block).
+fn ra_def(g, dst, db, off, fd, i) {
+    let s = ra_slot(g, 1, dst);
+    if (s < 0) {
+        return 0;
+    }
+    if (get64(fd + s * 8) < 0) {
+        put64(fd + s * 8, i);
+    }
+    ra_on(db + off, s);
+    return 0;
+}
+
+// One instruction's contribution to the block's use/def and to "first definition / read count".
+fn ra_scan(g, x, ub, db, off, words, fd, uc, i) {
+    let k = ik(x);
+
+    if (k == 1) {                        // Const
+        ra_def(g, i_dst(x), db, off, fd, i);
+    } else if (k == 2) {                 // Copy
+        ra_def(g, i_dst(x), db, off, fd, i);
+        ra_use(g, vtag(x + 32, 0), vnum(x + 32, 0), ub, db, off, words, uc);
+    } else if (k == 3) {                 // Binop
+        ra_def(g, i_dst(x), db, off, fd, i);
+        ra_use(g, vtag(x + 32, 0), vnum(x + 32, 0), ub, db, off, words, uc);
+        ra_use(g, vtag(x + 32, 1), vnum(x + 32, 1), ub, db, off, words, uc);
+    } else if (k == 4) {                 // Load
+        ra_def(g, i_dst(x), db, off, fd, i);
+        ra_use(g, vtag(x + 32, 0), vnum(x + 32, 0), ub, db, off, words, uc);
+    } else if (k == 5) {                 // Store
+        ra_use(g, vtag(x + 32, 0), vnum(x + 32, 0), ub, db, off, words, uc);
+        ra_use(g, vtag(x + 32, 1), vnum(x + 32, 1), ub, db, off, words, uc);
+    } else if (k == 8) {                 // Branch
+        ra_use(g, vtag(x + 32, 0), vnum(x + 32, 0), ub, db, off, words, uc);
+    } else if (k == 9 || k == 13) {      // Call / Syscall (never appears in a leaf function)
+        if (i_dst(x) != 0 - 1) {
+            ra_def(g, i_dst(x), db, off, fd, i);
+        }
+        var j = 0;
+        let ap = i_argp(x);
+        while (j < i_nargs(x)) {
+            ra_use(g, get64(ap + j * 16), get64(ap + j * 16 + 8),
+                   ub, db, off, words, uc);
+            j = j + 1;
+        }
+    } else if (k == 10) {                // Ret
+        if (i_dst(x) != 0 - 1) {
+            ra_use(g, vtag(x + 32, 0), vnum(x + 32, 0), ub, db, off, words, uc);
+        }
+    } else if (k == 11 || k == 12) {     // Alloca / Global
+        ra_def(g, i_dst(x), db, off, fd, i);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- Instruction-level live set
+
+// One bit: put a name into the live set.
+fn ra_live_on(g, live, tag, num) {
+    let s = ra_slot(g, tag, num);
+    if (s >= 0) {
+        ra_on(live, s);
+    }
+    return 0;
+}
+
+fn ra_live_clr(g, live, dst) {
+    let s = ra_slot(g, 1, dst);
+    if (s >= 0) {
+        ra_off(live, s);
+    }
+    return 0;
+}
+
+// live = use(ins) ∪ (live − def(ins)). Clear def first, then set use: when one instruction both
+// reads and writes the same name (`t0 = t0 + 1`), the name is still live before that instruction.
+fn ra_xfer(g, x, live, words) {
+    let k = ik(x);
+
+    if (k == 1) {                        // Const
+        ra_live_clr(g, live, i_dst(x));
+    } else if (k == 2) {                 // Copy
+        ra_live_clr(g, live, i_dst(x));
+        ra_live_on(g, live, vtag(x + 32, 0), vnum(x + 32, 0));
+    } else if (k == 3) {                 // Binop
+        ra_live_clr(g, live, i_dst(x));
+        ra_live_on(g, live, vtag(x + 32, 0), vnum(x + 32, 0));
+        ra_live_on(g, live, vtag(x + 32, 1), vnum(x + 32, 1));
+    } else if (k == 4) {                 // Load
+        ra_live_clr(g, live, i_dst(x));
+        ra_live_on(g, live, vtag(x + 32, 0), vnum(x + 32, 0));
+    } else if (k == 5) {                 // Store
+        ra_live_on(g, live, vtag(x + 32, 0), vnum(x + 32, 0));
+        ra_live_on(g, live, vtag(x + 32, 1), vnum(x + 32, 1));
+    } else if (k == 8) {                 // Branch
+        ra_live_on(g, live, vtag(x + 32, 0), vnum(x + 32, 0));
+    } else if (k == 9 || k == 13) {      // Call / Syscall
+        if (i_dst(x) != 0 - 1) {
+            ra_live_clr(g, live, i_dst(x));
+        }
+        var j = 0;
+        let ap = i_argp(x);
+        while (j < i_nargs(x)) {
+            ra_live_on(g, live, get64(ap + j * 16), get64(ap + j * 16 + 8));
+            j = j + 1;
+        }
+    } else if (k == 10) {                // Ret
+        if (i_dst(x) != 0 - 1) {
+            ra_live_on(g, live, vtag(x + 32, 0), vnum(x + 32, 0));
+        }
+    } else if (k == 11 || k == 12) {     // Alloca / Global
+        ra_live_clr(g, live, i_dst(x));
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- Block lookup
+
+// Label → block index. Label pointers are deduplicated by ir.zcr's string pool, so they can be compared directly.
+fn ra_label_block(iv, bs, nb, target) {
+    var b = 0;
+    while (b < nb) {
+        let x = get64(iv + get64(bs + b * 8) * 8);
+        if (ik(x) == 6 && i_f1(x) == target) {
+            return b;
+        }
+        b = b + 1;
+    }
+    return 0 - 1;
+}
+
+// ---------------------------------------------------------------- Linear-scan ordering
+
+// Total-order key (start, end, slot). There are no ties: slot is unique, so the order is fully determined.
+fn ra_less(ist, ien, isl, a, b) {
+    if (get64(ist + a * 8) < get64(ist + b * 8)) { return 1; }
+    if (get64(ist + a * 8) > get64(ist + b * 8)) { return 0; }
+    if (get64(ien + a * 8) < get64(ien + b * 8)) { return 1; }
+    if (get64(ien + a * 8) > get64(ien + b * 8)) { return 0; }
+    if (get64(isl + a * 8) < get64(isl + b * 8)) { return 1; }
+    return 0;
+}
+
+// ---------------------------------------------------------------- Main entry
+//
+// Precondition: the caller has already run collect_slots (g+8 slot table, g+16 slot count),
+// and placed the home-table pointer at g+104. Return 1 = allocation succeeded (home[] filled);
+// 0 = give up (home[] all -1, the caller uses the old emitter).
+
+fn ra_plan(g, f) {
+    let nslots = get64(g + 16);
+    if (nslots > RA_SLOTS_MAX) {
+        return 0;
+    }
+
+    let tab = get64(g + 8);
+    let hm = get64(g + 104);
+    var s = 0;
+    while (s < nslots) {
+        put64(hm + s * 8, 0 - 1);
+        s = s + 1;
+    }
+
+    // Instruction table: IR is a linked list and the analysis walks by index, so first materialize a pointer array.
+    let iv = alloc(RA_INS_MAX * 8);
+    var ni = 0;
+    var x = fn_head(f);
+    while (x != 0) {
+        if (ni >= RA_INS_MAX) {
+            return 0;
+        }
+        put64(iv + ni * 8, x);
+        ni = ni + 1;
+        x = i_next(x);
+    }
+    if (ni == 0) {
+        return 0;                        // an empty function has no allocatable values; the old path is fine
+    }
+
+    // Leaders: the first instruction, each Label, and the instruction after each Jump/Branch/Ret.
+    let lead = alloc(RA_INS_MAX);
+    var i = 0;
+    while (i < ni) {
+        put8(lead + i, 0);
+        i = i + 1;
+    }
+    put8(lead, 1);
+    i = 0;
+    while (i < ni) {
+        let cur = get64(iv + i * 8);
+        let k = ik(cur);
+        if (k == 6) {
+            put8(lead + i, 1);
+        }
+        if ((k == 7 || k == 8 || k == 10) && i + 1 < ni) {
+            put8(lead + i + 1, 1);
+        }
+        i = i + 1;
+    }
+
+    let bs = alloc(RA_BLOCKS_MAX * 8);
+    let be = alloc(RA_BLOCKS_MAX * 8);
+    let s1 = alloc(RA_BLOCKS_MAX * 8);
+    let s2 = alloc(RA_BLOCKS_MAX * 8);
+    var nb = 0;
+    i = 0;
+    while (i < ni) {
+        if (get8(lead + i) != 0) {
+            if (nb >= RA_BLOCKS_MAX) {
+                return 0;
+            }
+            put64(bs + nb * 8, i);
+            nb = nb + 1;
+        }
+        i = i + 1;
+    }
+
+    var b = 0;
+    while (b < nb) {
+        if (b + 1 < nb) {
+            put64(be + b * 8, get64(bs + (b + 1) * 8));
+        } else {
+            put64(be + b * 8, ni);
+        }
+        b = b + 1;
+    }
+
+    // Successors. Forward label references are resolved in one pass after the whole function is scanned.
+    b = 0;
+    while (b < nb) {
+        let last = get64(iv + (get64(be + b * 8) - 1) * 8);
+        let k = ik(last);
+        var a = 0 - 1;
+        var c = 0 - 1;
+        if (k == 7) {
+            a = ra_label_block(iv, bs, nb, i_f1(last));
+        } else if (k == 8) {
+            a = ra_label_block(iv, bs, nb, i_f1(last));
+            c = ra_label_block(iv, bs, nb, i_imm(last));
+        } else if (k != 10) {
+            if (b + 1 < nb) {
+                a = b + 1;
+            }
+        }
+        put64(s1 + b * 8, a);
+        put64(s2 + b * 8, c);
+        b = b + 1;
+    }
+
+    // Index of the nearest call/syscall after each instruction (-1 if none). Used to decide whether a name's
+    // value interval **crosses** a call: only a call strictly inside the interval is fatal; a definition or
+    // use that falls exactly on the call is still safe for a caller-saved register.
+    let ncall = alloc(RA_INS_MAX * 8);
+    put64(ncall + ni * 8, 0 - 1);
+    i = ni - 1;
+    while (i >= 0) {
+        let xc = get64(iv + i * 8);
+        if (ik(xc) == 9 || ik(xc) == 13) {
+            put64(ncall + i * 8, i);
+        } else {
+            put64(ncall + i * 8, get64(ncall + (i + 1) * 8));
+        }
+        i = i - 1;
+    }
+
+    // ------------------------------------------------------------ liveness
+    var words = (nslots + 63) / 64;
+    if (words < 1) {
+        words = 1;
+    }
+    if (nb * words > RA_LIVE_WORDS) {
+        return 0;
+    }
+    let live_words = nb * words;
+    let lin = alloc(RA_LIVE_WORDS * 8);
+    let lout = alloc(RA_LIVE_WORDS * 8);
+    let luse = alloc(RA_LIVE_WORDS * 8);
+    let ldef = alloc(RA_LIVE_WORDS * 8);
+    let lbuf = alloc(RA_LIVE_WORDS * 8);
+    ra_zero(lin, live_words);
+    ra_zero(lout, live_words);
+    ra_zero(luse, live_words);
+    ra_zero(ldef, live_words);
+    ra_zero(lbuf, live_words);
+
+    let fd = alloc(RA_SLOTS_MAX * 8);
+    let fl = alloc(RA_SLOTS_MAX * 8);
+    let ll = alloc(RA_SLOTS_MAX * 8);
+    let uc = alloc(RA_SLOTS_MAX * 8);
+    s = 0;
+    while (s < nslots) {
+        put64(fd + s * 8, 0 - 1);
+        put64(fl + s * 8, 0 - 1);
+        put64(ll + s * 8, 0 - 1);
+        put64(uc + s * 8, 0);
+        s = s + 1;
+    }
+
+    // Block-level use/def (also collecting first definitions and whole-block read counts).
+    b = 0;
+    while (b < nb) {
+        let off = b * words * 8;
+        i = get64(bs + b * 8);
+        while (i < get64(be + b * 8)) {
+            ra_scan(g, get64(iv + i * 8), luse, ldef, off, words, fd, uc, i);
+            i = i + 1;
+        }
+        b = b + 1;
+    }
+
+    // Fixed point: live_in = use ∪ (live_out − def), live_out = ∪ live_in(succ).
+    var changed = 1;
+    while (changed != 0) {
+        changed = 0;
+        b = nb - 1;
+        while (b >= 0) {
+            let off = b * words * 8;
+            ra_zero(lout + off, words);
+            var q = get64(s1 + b * 8);
+            if (q >= 0) {
+                ra_or(lout + off, lin + q * words * 8, words);
+            }
+            q = get64(s2 + b * 8);
+            if (q >= 0) {
+                ra_or(lout + off, lin + q * words * 8, words);
+            }
+            var w = 0;
+            while (w < words) {
+                let u = get64(luse + off + w * 8);
+                let d = get64(ldef + off + w * 8);
+                let o = get64(lout + off + w * 8);
+                let v = u | (o & ((0 - 1) ^ d));
+                if (v != get64(lin + off + w * 8)) {
+                    put64(lin + off + w * 8, v);
+                    changed = 1;
+                }
+                w = w + 1;
+            }
+            b = b - 1;
+        }
+    }
+
+    // Walk each block backward: live_before[i] directly updates the first/last live point. The interval
+    // endpoint comes from this, not from storing a whole live_before table.
+    b = 0;
+    while (b < nb) {
+        let off = b * words * 8;
+        ra_copy(lbuf, lout + off, words);
+        var i2 = get64(be + b * 8) - 1;
+        while (i2 >= get64(bs + b * 8)) {
+            // Compute live_before[i] first, then record the endpoint: if a value's last use is exactly
+            // this instruction, the endpoint must include it, or the next block can reuse its register early.
+            ra_xfer(g, get64(iv + i2 * 8), lbuf, words);
+            s = 0;
+            while (s < nslots) {
+                if (ra_bit(lbuf, s) != 0) {
+                    if (get64(fl + s * 8) < 0 || i2 < get64(fl + s * 8)) {
+                        put64(fl + s * 8, i2);
+                    }
+                    if (i2 > get64(ll + s * 8)) {
+                        put64(ll + s * 8, i2);
+                    }
+                }
+                s = s + 1;
+            }
+            i2 = i2 - 1;
+        }
+        b = b + 1;
+    }
+
+    // ------------------------------------------------------------ Intervals
+    let ist = alloc(RA_SLOTS_MAX * 8);
+    let ien = alloc(RA_SLOTS_MAX * 8);
+    let isl = alloc(RA_SLOTS_MAX * 8);
+    let ireg = alloc(RA_SLOTS_MAX * 8);
+    let ius = alloc(RA_SLOTS_MAX * 8);
+    let icr = alloc(RA_SLOTS_MAX * 8);
+    var m = 0;
+    let dual = ra_nregs(f) > RA_REGS_CALLEE;
+    s = 0;
+    while (s < nslots) {
+        var st = 0 - 1;
+        var en = 0 - 1;
+        var add = 0;
+        var cross = 0;
+        if (get64(tab + s * 16) == 2) {   // argument: defined at entry, start is -1
+            if (get64(ll + s * 8) >= 0) {
+                en = get64(ll + s * 8);
+                add = 1;
+            }
+        } else if (get64(fd + s * 8) >= 0) {
+            // Must take "the first live point": on a loop back edge the header may read first and the latch write later.
+            st = get64(fd + s * 8);
+            if (get64(fl + s * 8) >= 0 && get64(fl + s * 8) < st) {
+                st = get64(fl + s * 8);
+            }
+            en = get64(fd + s * 8);
+            if (get64(ll + s * 8) > en) {
+                en = get64(ll + s * 8);
+            }
+            add = 1;
+        }
+        if (add != 0 && dual != 0 && st < en) {
+            // whether there is a call/syscall strictly inside the interval.
+            let c = get64(ncall + (st + 1) * 8);
+            if (c >= 0 && c < en) {
+                cross = 1;
+            }
+        }
+        if (add != 0) {
+            put64(ist + m * 8, st);
+            put64(ien + m * 8, en);
+            put64(isl + m * 8, s);
+            put64(ireg + m * 8, 0 - 1);
+            put64(ius + m * 8, get64(uc + s * 8));
+            put64(icr + m * 8, cross);
+            m = m + 1;
+        }
+        s = s + 1;
+    }
+
+    // The ordering key is a total order; insertion sort suffices here (function-level interval counts run from tens to hundreds).
+    let idx = alloc(RA_SLOTS_MAX * 8);
+    i = 0;
+    while (i < m) {
+        put64(idx + i * 8, i);
+        i = i + 1;
+    }
+    i = 1;
+    while (i < m) {
+        let cur = get64(idx + i * 8);
+        var j = i - 1;
+        while (j >= 0 && ra_less(ist, ien, isl, cur, get64(idx + j * 8)) != 0) {
+            put64(idx + (j + 1) * 8, get64(idx + j * 8));
+            j = j - 1;
+        }
+        put64(idx + (j + 1) * 8, cur);
+        i = i + 1;
+    }
+
+    // ------------------------------------------------------------ Linear scan
+    let act = alloc(RA_SLOTS_MAX * 8);
+    var an = 0;
+    var r = 0;
+    while (r < m) {
+        let cur = get64(idx + r * 8);
+        let cs = get64(ist + cur * 8);
+
+        // Expired only when its end point < the current start; equal still counts as intersecting (sharing requires strict non-overlap).
+        var k = 0;
+        var nk = 0;
+        while (k < an) {
+            let ii = get64(act + k * 8);
+            if (get64(ien + ii * 8) >= cs) {
+                put64(act + nk * 8, ii);
+                nk = nk + 1;
+            }
+            k = k + 1;
+        }
+        an = nk;
+
+        var busy = 0;
+        k = 0;
+        while (k < an) {
+            let rr = get64(ireg + get64(act + k * 8) * 8);
+            if (rr >= 0) {
+                busy = busy | (1 << rr);
+            }
+            k = k + 1;
+        }
+        var choice = 0 - 1;
+        let ccur = get64(icr + cur * 8);
+        if (ccur != 0) {
+            // crosses a call: occupy callee-saved only (0..8).
+            var rr2 = 0;
+            while (rr2 < RA_REGS_CALLEE) {
+                if ((busy & (1 << rr2)) == 0) {
+                    choice = rr2;
+                    rr2 = RA_REGS_CALLEE;
+                } else {
+                    rr2 = rr2 + 1;
+                }
+            }
+        } else {
+            // does not cross a call: prefer caller-saved (9..nregs-1), fall back to callee when full.
+            let nregs = ra_nregs(f);
+            var rr2 = RA_REGS_CALLEE;
+            while (rr2 < nregs) {
+                if ((busy & (1 << rr2)) == 0) {
+                    choice = rr2;
+                    rr2 = nregs;
+                } else {
+                    rr2 = rr2 + 1;
+                }
+            }
+            if (choice < 0) {
+                // A leaf function has no callee pool, so the upper bound must clamp to nregs (otherwise index 8
+                // would map to x16 together with index 7).
+                var hi = RA_REGS_CALLEE;
+                if (nregs < hi) { hi = nregs; }
+                rr2 = 0;
+                while (rr2 < hi) {
+                    if ((busy & (1 << rr2)) == 0) {
+                        choice = rr2;
+                        rr2 = hi;
+                    } else {
+                        rr2 = rr2 + 1;
+                    }
+                }
+            }
+        }
+
+        var stolen = 0;
+        if (choice >= 0) {
+            put64(ireg + cur * 8, choice);
+        } else {
+            // Spill the interval with the "latest end"; parameter pN are not candidates (they cover the whole loop,
+            // and one spill means a per-iteration load in the hot loop). At equal end points, sacrifice the one read less.
+            //
+            // Candidate scope: a value crossing a call may spill only a callee-saved; a value that does not
+            // cross a call first looks only at caller-saved, and spills a callee-saved only when there is none.
+            var vk = 0 - 1;
+            var vend = 0 - 1;
+            var vuses = 0;
+            var vslot = 0 - 1;
+            var vreg = 0 - 1;
+            var vpass = 0;
+            var vlo = 0;
+            var vhi = 0;
+            if (ccur != 0) {
+                vlo = 0;
+                vhi = RA_REGS_CALLEE;
+            } else {
+                vlo = RA_REGS_CALLEE;
+                vhi = ra_nregs(f);
+            }
+            k = 0;
+            while (k < an) {
+                let ii = get64(act + k * 8);
+                let kr = get64(ireg + ii * 8);
+                let ks = get64(isl + ii * 8);
+                if (kr >= vlo && kr < vhi && get64(tab + ks * 16) != 2) {
+                    let e = get64(ien + ii * 8);
+                    let u = get64(ius + ii * 8);
+                    if (vk < 0 || e > vend ||
+                        (e == vend && u < vuses) ||
+                        (e == vend && u == vuses && ks > vslot)) {
+                        vk = k;
+                        vend = e;
+                        vuses = u;
+                        vslot = ks;
+                        vreg = kr;
+                    }
+                }
+                k = k + 1;
+            }
+            if (vk < 0 && vpass == 0 && ccur == 0) {
+                // No caller-saved candidate: fall back to callee-saved (at the cost of one extra save).
+                // A leaf function's upper bound is nregs, not the callee-pool size.
+                let nr2 = ra_nregs(f);
+                vlo = 0;
+                vhi = RA_REGS_CALLEE;
+                if (nr2 < vhi) { vhi = nr2; }
+                k = 0;
+                while (k < an) {
+                    let ii = get64(act + k * 8);
+                    let kr = get64(ireg + ii * 8);
+                    let ks = get64(isl + ii * 8);
+                    if (kr >= vlo && kr < vhi && get64(tab + ks * 16) != 2) {
+                        let e = get64(ien + ii * 8);
+                        let u = get64(ius + ii * 8);
+                        if (vk < 0 || e > vend ||
+                            (e == vend && u < vuses) ||
+                            (e == vend && u == vuses && ks > vslot)) {
+                            vk = k;
+                            vend = e;
+                            vuses = u;
+                            vslot = ks;
+                            vreg = kr;
+                        }
+                    }
+                    k = k + 1;
+                }
+                vpass = 1;
+            }
+            if (vk >= 0 && vend > get64(ien + cur * 8)) {
+                put64(ireg + cur * 8, vreg);
+                put64(ireg + get64(act + vk * 8) * 8, 0 - 1);
+                put64(act + vk * 8, cur);
+                stolen = 1;
+            } else {
+                put64(ireg + cur * 8, 0 - 1);
+            }
+        }
+        if (stolen == 0) {
+            put64(act + an * 8, cur);
+            an = an + 1;
+        }
+        r = r + 1;
+    }
+
+    r = 0;
+    while (r < m) {
+        put64(hm + get64(isl + r * 8) * 8, get64(ireg + r * 8));
+        r = r + 1;
+    }
+    return 1;
+}

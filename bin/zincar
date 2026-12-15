@@ -1,0 +1,1068 @@
+#!/usr/bin/env python3
+# bin/zincar — build entry point (S6b): one command from .zcr to executable.
+#
+#     zincar <file.zcr> [-o out]
+#     zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=llvm]
+#     zincar run   [file] [--target=T] [--opt] -- [args...]
+#     zincar check [file] [--target=T] [--safe]
+#     zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list]
+#
+# This is the host bootstrap, rewritten from shell to Python so the repository has no
+# shell driver left. Python builds only seed/; everything from zincar1 onwards is Zincar.
+# `zincar test` executes tests/runner.zcr, which owns the suite list and the job pool.
+#
+# With file omitted, search upward for zincar.pkg (entry = ...), then src/main.zcr.
+# The manifest is line-based and recognizes exactly five keys: name / entry / opt / target / out.
+
+import hashlib
+import os
+import runpy
+import shutil
+import re
+import subprocess
+import sys
+import tempfile
+from time import perf_counter
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CACHE = os.path.join(ROOT, ".build")
+TOOL_POLICY = runpy.run_path(os.path.join(ROOT, "tools/tool_policy.py"))
+COMPILER_STACK = TOOL_POLICY["COMPILER_STACK"]
+
+# Output targets. windows-x86_64 is not a host target: the compiler tools always run on the
+# host and only the emitted artifact is Windows code.
+KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64")
+
+
+def usage():
+    sys.stderr.write(
+        "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
+        "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
+        "       zincar run   [file] [--target=T] [--opt] -- [args...]\n"
+        "       zincar check [file] [--target=T] [--safe]\n"
+        "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--opt] > file.s\n"
+        "       zincar stack-report [file] [--target=T] [--opt] [--stack=NMiB|compiler|auto]\n"
+        "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust]\n"
+        "       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)\n"
+        "       --stack-guard  bound native build/run stack use at runtime\n"
+        "       out defaults to <file without .zcr>; -o - writes to stdout\n"
+        "       T defaults to the host: linux-x86_64 / macos-x86_64 / macos-aarch64\n"
+        "       windows-x86_64 is an output target (PE32+); it is not probed as a host\n"
+        "       --bootstrap=auto|self|anchor  auto: previous build, anchor only for cold start/failure\n"
+        "       zincar rebootstrap            rebuild the tools from the anchor chain\n"
+    )
+    sys.exit(2)
+
+
+def host_target():
+    system = os.uname().sysname
+    machine = os.uname().machine
+    if system == "Linux" and machine == "x86_64":
+        return "linux-x86_64"
+    if system == "Darwin" and machine == "arm64":
+        return "macos-aarch64"
+    if system == "Darwin" and machine == "x86_64":
+        return "macos-x86_64"
+    return ""
+
+
+def wine_runner():
+    """Find a Wine executable, including the CrossOver copy on macOS.
+
+    The user-facing `zincar run` should not claim Wine is missing just because the
+    binary is not on PATH. An explicit WINE=... wins; otherwise use PATH, then the
+    standard CrossOver locations.
+    """
+    explicit = os.environ.get("WINE")
+    if explicit:
+        return explicit
+    for name in ("wine", "wine64"):
+        p = shutil.which(name)
+        if p:
+            return p
+    if os.uname().sysname == "Darwin":
+        for p in (
+            "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib/wine/x86_64-unix/wine",
+            "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/CrossOver-Hosted Application/wine",
+        ):
+            if os.path.isfile(p) and os.access(p, os.X_OK):
+                return p
+    return None
+
+
+def python_for_seed():
+    explicit = os.environ.get("PY")
+    if explicit:
+        return shutil.which(explicit) or explicit
+    def ok(exe):
+        try:
+            return subprocess.run([exe, "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        except OSError:
+            return False
+    if ok("python3"):
+        return shutil.which("python3") or "python3"
+    for cand in ("python3.14", "python3.13", "python3.12", "python3.11", "python3.10", "python3.9"):
+        if shutil.which(cand) and ok(cand):
+            return shutil.which(cand) or cand
+    sys.stderr.write("zincar: needs Python 3.9+ (set PY to an interpreter)\n")
+    sys.exit(2)
+
+
+def newest(paths, suffixes=None):
+    best = 0.0
+    for base in paths:
+        for dirpath, dirnames, filenames in os.walk(base):
+            if "__pycache__" in dirpath.split(os.sep):
+                continue
+            for name in filenames:
+                if suffixes and not name.endswith(suffixes):
+                    continue
+                try:
+                    best = max(best, os.path.getmtime(os.path.join(dirpath, name)))
+                except OSError:
+                    pass
+    return best
+
+
+def stale(product, sources, suffixes=None):
+    if not os.path.exists(product):
+        return True
+    return newest(sources, suffixes) > os.path.getmtime(product)
+
+
+def run(args, stdout=None, cwd=None):
+    """Run a command, letting stderr through; return the exit status."""
+    return subprocess.run(args, stdout=stdout, cwd=cwd).returncode
+
+
+def replace_atomically(tmp, final):
+    try:
+        os.chmod(tmp, 0o755)
+    except OSError:
+        pass
+    os.replace(tmp, final)
+
+
+def anchor_chain():
+    """The frozen compiler versions under bootstrap/, oldest first."""
+    path = os.path.join(ROOT, "bootstrap.lock")
+    if not os.path.exists(path):
+        return []
+    chain = []
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            key, _, value = line.partition("=")
+            if key.strip() == "chain":
+                chain = value.strip().split()
+    return chain
+
+
+class Tools:
+    def __init__(self, target, bootstrap="auto"):
+        # target is the platform the compiler tools themselves run on and are built for.
+        # Cross-emission is selected per invocation (see assemble_to); the tool cache itself
+        # must never be rebuilt for an output-only target such as Windows.
+        # bootstrap: auto (previous build, anchor on cold start/failure), self, or anchor.
+        self.target = target
+        self.bootstrap = bootstrap
+        self.chain = anchor_chain()
+        self._stack_policy = {}
+        self.py = python_for_seed()
+        self.zincarc = os.path.join(ROOT, "zincarc")
+        self.seed1 = os.path.join(CACHE, "seed1." + target)
+        self.seedas = os.path.join(CACHE, "seed-as." + target)
+        if target == "linux-x86_64":
+            self.c1 = os.path.join(CACHE, "zincar1")
+            self.asm = os.path.join(CACHE, "zincar-as")
+            self.base = os.path.join(CACHE, "zincar1.base")
+        elif target == "macos-x86_64":
+            self.c1 = os.path.join(CACHE, "zincar1.macos")
+            self.asm = os.path.join(CACHE, "zincar-as.macos")
+            self.base = os.path.join(CACHE, "zincar1.base.macos")
+        elif target == "macos-aarch64":
+            self.c1 = os.path.join(CACHE, "zincar1.aarch64")
+            self.asm = os.path.join(CACHE, "zincar-as.aarch64")
+            self.base = os.path.join(CACHE, "zincar1.base.aarch64")
+        else:
+            sys.stderr.write("zincar: unknown --target=%s (expected linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64)\n" % target)
+            sys.exit(2)
+
+    # -- staleness ---------------------------------------------------------
+    def bridge_mtime(self):
+        if self.target != "macos-aarch64":
+            return 0
+        return max(os.path.getmtime(os.path.join(ROOT, "asm0", f))
+                   for f in ("arm64asm.py", "arm64_bridge.py"))
+
+    def historical_asm(self, src):
+        if self.target != "macos-aarch64":
+            return src
+        return subprocess.check_output([
+            self.py, os.path.join(ROOT, "asm0", "arm64_bridge.py"),
+            src, os.path.join(CACHE, "arm64-bridge")], text=True).rstrip("\n")
+
+    def seed_stale(self):
+        if not (os.path.exists(self.seed1) and os.path.exists(self.seedas)):
+            return True
+        return max(newest([os.path.join(ROOT, "seed")], ".zcr"), self.bridge_mtime()) > min(
+            os.path.getmtime(self.seed1), os.path.getmtime(self.seedas))
+
+    def c1_stale(self):
+        return stale(self.c1, [os.path.join(ROOT, "compiler")], ".zcr")
+
+    def base_stale(self):
+        return stale(self.base, [os.path.join(ROOT, "compiler"), os.path.join(ROOT, "rt")], ".zcr")
+
+    def asm_stale(self):
+        if not os.path.exists(self.asm):
+            return True
+        for p in ("compiler/as.zcr", "compiler/as_arm64.zcr", "compiler/stack.zcr", "compiler/limits.zcr"):
+            if os.path.getmtime(os.path.join(ROOT, p)) > os.path.getmtime(self.asm):
+                return True
+        return newest([os.path.join(ROOT, "rt")]) > os.path.getmtime(self.asm)
+
+    # -- builders ----------------------------------------------------------
+    def ensure_anchor(self):
+        """Build the bootstrap chain from the Python seed. Each anchor is immutable:
+        build it once into .build/anchor/<name> and reuse it. cwd=src so `$RT` resolves
+        to the snapshot's own rt/."""
+        report_timing = os.environ.get("ZINCAR_COLD_TIMING") == "1"
+        self.ensure_seed()
+        prev1, prev_as = self.seed1, self.seedas
+        for name in self.chain:
+            src = os.path.join(ROOT, "bootstrap", name, "src")
+            if not os.path.isdir(src):
+                sys.stderr.write("zincar: bootstrap anchor missing: %s\n" % src)
+                sys.exit(2)
+            d = os.path.join(CACHE, "anchor", name)
+            z1 = os.path.join(d, "zincar1")
+            za = os.path.join(d, "zincar-as")
+            if (os.path.exists(z1) and os.path.exists(za)
+                    and min(os.path.getmtime(z1), os.path.getmtime(za)) >= self.bridge_mtime()):
+                prev1, prev_as = z1, za
+                continue
+            os.makedirs(d, exist_ok=True)
+            if report_timing:
+                start = perf_counter()
+
+            # Anchors cut before the compiler/ rename keep src/zincar; anchors cut after it
+            # use src/compiler. Detect per snapshot instead of rewriting the immutable ones.
+            pre = "compiler" if os.path.exists(os.path.join(src, "compiler", "as.zcr")) else "zincar"
+
+            stack = self.tool_stack_args(prev1)
+            as_cas = os.path.join(d, "as.cas")
+            with open(as_cas, "wb") as fh:
+                asm_src = self.historical_asm(os.path.join(src, pre, "as.zcr"))
+                rc = run([prev1, asm_src, "--target=" + self.target] + stack,
+                         cwd=src, stdout=fh)
+            if rc != 0:
+                os.unlink(as_cas)
+                sys.exit(1)
+            if self.assemble_by(prev_as, as_cas, za) != 0:
+                os.unlink(as_cas)
+                sys.exit(1)
+            os.unlink(as_cas)
+
+            main_cas = os.path.join(d, "main.cas")
+            with open(main_cas, "wb") as fh:
+                rc = run([prev1, pre + "/main.zcr", "--target=" + self.target] + stack,
+                         cwd=src, stdout=fh)
+            if rc != 0:
+                os.unlink(main_cas)
+                sys.exit(1)
+            if self.assemble_by(za, main_cas, z1) != 0:
+                os.unlink(main_cas)
+                sys.exit(1)
+            os.unlink(main_cas)
+            if report_timing:
+                sys.stderr.write(f"Bootstrap timing: POSIX anchor {name} "
+                                 f"{(perf_counter() - start) * 1000:.0f} ms\n")
+            prev1, prev_as = z1, za
+        return prev1, prev_as
+
+    def ensure_seed(self):
+        if not self.seed_stale():
+            return
+        start = perf_counter()
+        os.makedirs(CACHE, exist_ok=True)
+        for src, final in (("seed/main.zcr", self.seed1), ("seed/as.zcr", self.seedas)):
+            tmp = final + ".new"
+            with open(tmp, "wb") as out:
+                source = os.path.join(ROOT, src)
+                if final == self.seedas:
+                    source = self.historical_asm(source)
+                rc = run([self.py, self.zincarc, source,
+                          "--target=" + self.target, "-o", tmp], stdout=subprocess.DEVNULL)
+            if rc != 0:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                sys.exit(1)
+            replace_atomically(tmp, final)
+        if os.environ.get("ZINCAR_COLD_TIMING") == "1":
+            sys.stderr.write(f"Bootstrap timing: POSIX Python seed {(perf_counter() - start) * 1000:.0f} ms\n")
+
+    def compile_to(self, compiler, src, out, opt=False):
+        tmp = out + ".new"
+        with open(tmp, "wb") as fh:
+            args = [compiler, os.path.join(ROOT, src), "--target=" + self.target]
+            if opt:
+                args.append("--opt")
+            rc = run(args, stdout=fh)
+        if rc != 0:
+            for p in (tmp,):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            return 1
+        return 0
+
+    def assemble_by(self, assembler, src, out, target=None):
+        tmp = out + ".new"
+        with open(tmp, "wb") as fh:
+            rc = run([assembler, src, "--target=" + (target or self.target)], stdout=fh)
+        if rc != 0:
+            for p in (tmp,):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+            return 1
+        replace_atomically(tmp, out)
+        return 0
+
+    def assemble_to(self, src, out, emit_target=None):
+        # The native assembler writes all four formats, Windows included. asm0/zincaras.py
+        # stays the cold-start assembler and the test referee, not a day-to-day path.
+        return self.assemble_by(self.asm, src, out, emit_target or self.target)
+
+    # -- bootstrap origin ---------------------------------------------------
+    #
+    # The next generation is built by the previous cached compiler when it exists. The anchor
+    # chain is the cold-start floor and the forced path (--bootstrap=anchor). Origin files
+    # record which compiler produced each cached tool, so the --cached stamp changes when the
+    # path changes even though the sources did not.
+
+    def set_origin(self, product, label):
+        try:
+            with open(product + ".origin", "w", encoding="utf-8") as fh:
+                fh.write(label + "\n")
+        except OSError:
+            pass
+
+    def get_origin(self, product):
+        try:
+            with open(product + ".origin", "r", encoding="utf-8") as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+
+    def anchor_label(self):
+        return "anchor:" + (self.chain[-1] if self.chain else "seed")
+
+    def cached_pair(self):
+        """The previous cached generation's (compiler, assembler), or None for the anchor."""
+        if self.bootstrap == "anchor":
+            return None
+        if os.path.exists(self.base) and os.path.exists(self.asm):
+            return self.base, self.asm
+        if self.bootstrap == "self":
+            sys.stderr.write("zincar: --bootstrap=self needs a cached generation in %s; "
+                             "run once with --bootstrap=anchor\n" % CACHE)
+            sys.exit(2)
+        return None
+
+    def tool_stack_args(self, compiler):
+        if compiler not in self._stack_policy:
+            self._stack_policy[compiler] = TOOL_POLICY["tool_stack_args"](
+                compiler, "--target=" + self.target, wrapped=False)
+        return self._stack_policy[compiler]
+
+    def build_asm(self, compiler, assembler, label):
+        """Compile compiler/as.zcr with <compiler>, assemble with <assembler>."""
+        cas = os.path.join(CACHE, "tmp.%d.asm.cas" % os.getpid())
+        with open(cas, "wb") as fh:
+            rc = run([compiler, os.path.join(ROOT, "compiler/as.zcr"), "--opt",
+                      "--target=" + self.target] + self.tool_stack_args(compiler), stdout=fh)
+        ok = rc == 0 and self.assemble_by(assembler, cas, self.asm) == 0
+        try:
+            os.unlink(cas)
+        except OSError:
+            pass
+        if not ok:
+            return 1
+        self.set_origin(self.asm, label)
+        return 0
+
+    def build_base(self, compiler, label):
+        """Compile compiler/main.zcr with <compiler>; the new zincar-as assembles it."""
+        cas = os.path.join(CACHE, "tmp.%d.base.cas" % os.getpid())
+        with open(cas, "wb") as fh:
+            rc = run([compiler, os.path.join(ROOT, "compiler/main.zcr"),
+                      "--target=" + self.target] + self.tool_stack_args(compiler), stdout=fh)
+        ok = rc == 0 and self.assemble_to(cas, self.base) == 0
+        try:
+            os.unlink(cas)
+        except OSError:
+            pass
+        if not ok:
+            return 1
+        self.set_origin(self.base, label)
+        return 0
+
+    def build_test_tools(self, compiler, assembler, label):
+        """The unoptimized test pair. The new zincar-as assembles zincar1 and zincar-be."""
+        d = os.path.join(CACHE, "test")
+        for src, out, asm in (
+                ("compiler/as.zcr", os.path.join(d, "zincar-as"), assembler),
+                ("compiler/main.zcr", os.path.join(d, "zincar1"),
+                 os.path.join(d, "zincar-as")),
+                ("compiler/asmprint.zcr", os.path.join(d, "zincar-be"),
+                 os.path.join(d, "zincar-as"))):
+            cas = os.path.join(CACHE, "tmp.%d.test.cas" % os.getpid())
+            with open(cas, "wb") as fh:
+                rc = run([compiler, os.path.join(ROOT, src),
+                          "--target=" + self.target] + self.tool_stack_args(compiler), stdout=fh)
+            ok = rc == 0 and self.assemble_by(asm, cas, out) == 0
+            try:
+                os.unlink(cas)
+            except OSError:
+                pass
+            if not ok:
+                return 1
+            self.set_origin(out, label)
+        return 0
+    def ensure_asm(self):
+        if self.bootstrap != "anchor" and not self.asm_stale():
+            return
+        os.makedirs(CACHE, exist_ok=True)
+        pair = self.cached_pair()
+        if pair is not None:
+            if self.build_asm(pair[0], pair[1], "self") == 0:
+                return
+            if self.bootstrap == "self":
+                sys.exit(1)
+            sys.stderr.write("zincar: the cached compiler could not build zincar-as; "
+                             "falling back to the anchor chain\n")
+        prev1, prev_as = self.ensure_anchor()
+        if self.build_asm(prev1, prev_as, self.anchor_label()) != 0:
+            sys.exit(1)
+
+    def ensure_base(self):
+        if self.bootstrap != "anchor" and not self.base_stale():
+            return
+        os.makedirs(CACHE, exist_ok=True)
+        pair = self.cached_pair()
+        if pair is not None:
+            if self.build_base(pair[0], "self") == 0:
+                return
+            if self.bootstrap == "self":
+                sys.exit(1)
+            sys.stderr.write("zincar: the cached compiler could not build the next zincar1; "
+                             "falling back to the anchor chain\n")
+        prev1, _ = self.ensure_anchor()
+        if self.build_base(prev1, self.anchor_label()) != 0:
+            sys.exit(1)
+
+    def ensure_tools(self):
+        os.makedirs(CACHE, exist_ok=True)
+        need = (self.bootstrap == "anchor" or self.seed_stale() or self.c1_stale()
+                or self.base_stale() or self.asm_stale())
+        self.ensure_seed()
+        if not need:
+            return
+        self.ensure_asm()
+        self.ensure_base()
+        cas = os.path.join(CACHE, "tmp.%d.cas" % os.getpid())
+        with open(cas, "wb") as fh:
+            rc = run([self.base, os.path.join(ROOT, "compiler/main.zcr"), "--opt",
+                      "--target=" + self.target, COMPILER_STACK], stdout=fh)
+        if rc != 0:
+            os.unlink(cas)
+            sys.exit(1)
+        if self.assemble_to(cas, self.c1) != 0:
+            os.unlink(cas)
+            sys.exit(1)
+        os.unlink(cas)
+        # The optimized build's origin is the base it came from.
+        self.set_origin(self.c1, "opt:" + self.get_origin(self.base))
+
+    def ensure_mkexe(self):
+        product = os.path.join(CACHE, "mkexe." + self.target)
+        source = os.path.join(ROOT, "tools", "mkexe.zcr")
+        deps = [os.path.join(ROOT, "lib"), os.path.join(ROOT, "rt")]
+        required = max(os.path.getmtime(p) for p in (source, self.c1, self.asm))
+        if os.path.exists(product) and os.path.getmtime(product) >= max(required, newest(deps, ".zcr")):
+            return product
+        with tempfile.TemporaryDirectory(prefix="mkexe-", dir=CACHE) as scratch:
+            cas = os.path.join(scratch, "driver.cas")
+            with open(cas, "wb") as fh:
+                rc = run([self.c1, source, "--target=" + self.target], stdout=fh, cwd=ROOT)
+            image = os.path.join(scratch, "driver")
+            if rc != 0 or self.assemble_to(cas, image) != 0:
+                sys.exit(1)
+            os.replace(image, product)
+        return product
+
+    def native_build(self, src, out, target, flags):
+        driver = self.ensure_mkexe()
+        args = [driver, self.c1, self.asm, target, src]
+        if out != "-":
+            return run(args + [out] + flags, stdout=subprocess.DEVNULL)
+        with tempfile.TemporaryDirectory(prefix="stdout-", dir=CACHE) as scratch:
+            output = os.path.join(scratch, "image")
+            rc = run(args + [output] + flags, stdout=subprocess.DEVNULL)
+            if rc == 0:
+                with open(output, "rb") as image:
+                    shutil.copyfileobj(image, sys.stdout.buffer)
+            return rc
+
+    def ensure_test_tools(self):
+        """The suites are calibrated against an unoptimized zincar1/zincar-as, the same
+        pair the experiment helper builds. The release tools are --opt self-builds."""
+        d = os.path.join(CACHE, "test")
+        os.makedirs(d, exist_ok=True)
+        z1 = os.path.join(d, "zincar1")
+        za = os.path.join(d, "zincar-as")
+        zbe = os.path.join(d, "zincar-be")
+        srcs = [os.path.join(ROOT, "compiler"), os.path.join(ROOT, "rt")]
+        need = (self.bootstrap == "anchor"
+                or not (os.path.exists(z1) and os.path.exists(za) and os.path.exists(zbe)))
+        if not need and newest(srcs) > min(os.path.getmtime(za), os.path.getmtime(z1),
+                                           os.path.getmtime(zbe)):
+            need = True
+        if not need:
+            return d
+        # The test toolchain is the calibration reference for the suites' goldens, so it stays
+        # anchored; the release tools (build/run) are the incremental self-builds.
+        prev1, prev_as = self.ensure_anchor()
+        if self.build_test_tools(prev1, prev_as, self.anchor_label()) != 0:
+            sys.exit(1)
+        return d
+
+    def link_test_seeds(self):
+        d = os.path.join(CACHE, "test")
+        os.makedirs(d, exist_ok=True)
+        for name, src in (("seed1", self.seed1), ("seed-as", self.seedas)):
+            link = os.path.join(d, name)
+            if os.path.lexists(link):
+                if os.path.realpath(link) == os.path.realpath(src):
+                    continue
+                os.unlink(link)
+            os.symlink(src, link)
+        return d
+
+    def ensure_loader(self):
+        """Build tests/lib/runmacho.c once. It maps a static Mach-O and jumps into it,
+        bypassing macOS's ~0.3 s first-exec scan for every freshly written test binary.
+        Store it with the other cached test artifacts."""
+        if os.uname().sysname != "Darwin" or os.uname().machine != "arm64":
+            return None
+        src = os.path.join(ROOT, "tests/lib/runmacho.c")
+        out = os.path.join(ROOT, ".cache/zincar-tests/runmacho")
+        if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(src):
+            return out
+        clang = shutil.which("clang")
+        if not clang:
+            return None
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        tmp = out + ".new"
+        try:
+            rc = subprocess.run([clang, "-O2", "-o", tmp, src],
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL).returncode
+            if rc != 0:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                return None
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, out)
+        except OSError:
+            return None
+        return out
+
+    def ensure_runner(self):
+        src = os.path.join(ROOT, "tests/runner.zcr")
+        binp = os.path.join(CACHE, "runner")
+        deps = [src,
+                os.path.join(ROOT, "tests/lib/suite.zcr"),
+                os.path.join(ROOT, "lib/proc.zcr"),
+                os.path.join(ROOT, "rt/zcr.zcr"),
+                self.c1, self.asm]
+        if os.path.exists(binp):
+            newest_dep = max(os.path.getmtime(p) for p in deps)
+            if newest_dep <= os.path.getmtime(binp):
+                return binp
+        cas = os.path.join(CACHE, "tmp.%d.runner.cas" % os.getpid())
+        with open(cas, "wb") as fh:
+            rc = run([self.c1, src, "--target=" + self.target, COMPILER_STACK], stdout=fh)
+        if rc != 0:
+            os.unlink(cas)
+            sys.exit(1)
+        if self.assemble_to(cas, binp) != 0:
+            os.unlink(cas)
+            sys.exit(1)
+        os.unlink(cas)
+        return binp
+
+
+def manifest_path():
+    explicit = os.environ.get("ZINCAR_MANIFEST")
+    if explicit:
+        return explicit if os.path.isfile(explicit) else None
+    d = os.getcwd()
+    while True:
+        p = os.path.join(d, "zincar.pkg")
+        if os.path.isfile(p):
+            return p
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def manifest_load(path):
+    mf = {"entry": None, "name": None, "opt": None, "target": None, "out": None}
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line or line.lstrip().startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"')
+            if k in mf:
+                mf[k] = v
+    return mf
+
+
+def stamp_hash():
+    h = hashlib.sha256()
+    roots = ["seed", "compiler", "cc", "asm0", "ir", "limits", "rt", "lib",
+             "tests", "tools", "bench", "experiments/bench", "experiments/real-project"]
+    files = []
+    for root in roots:
+        base = os.path.join(ROOT, root)
+        for dirpath, dirnames, filenames in os.walk(base):
+            if "__pycache__" in dirpath.split(os.sep):
+                continue
+            for name in filenames:
+                files.append(os.path.join(dirpath, name))
+    files.sort()
+    for path in files:
+        try:
+            with open(path, "rb") as fh:
+                while True:
+                    chunk = fh.read(1 << 20)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+        except OSError:
+            pass
+    for extra in ("zincarc", "bin/zincar"):
+        path = os.path.join(ROOT, extra)
+        if os.path.isfile(path):
+            with open(path, "rb") as fh:
+                h.update(fh.read())
+    # Which bootstrap produced the cached tools is part of the input: switching between the
+    # previous build and the anchor chain must invalidate a prior pass record.
+    for base in (CACHE, os.path.join(CACHE, "test")):
+        try:
+            names = sorted(os.listdir(base))
+        except OSError:
+            continue
+        for name in names:
+            if not name.endswith(".origin"):
+                continue
+            path = os.path.join(base, name)
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    label = fh.read().strip()
+            except OSError:
+                label = "?"
+            h.update(("origin:%s=%s\n" % (os.path.relpath(path, ROOT), label)).encode())
+    h.update(("%s/%s\n" % (os.uname().sysname, os.uname().machine)).encode())
+    h.update(subprocess.run(["python3", "--version"], stdout=subprocess.PIPE).stdout)
+    return h.hexdigest()
+
+
+def parse_test_args(args):
+    jobs = None
+    update = False
+    strict = False
+    trust = False
+    mode = "full"
+    names = []
+    while args:
+        a = args.pop(0)
+        if a == "-j":
+            if not args:
+                usage()
+            jobs = args.pop(0)
+        elif a.startswith("-j") and len(a) > 2:
+            jobs = a[2:]
+        elif a == "--update":
+            update = True
+        elif a == "--strict":
+            strict = True
+        elif a == "--trust":
+            trust = True
+        elif a == "--fast":
+            mode = "fast"
+        elif a == "--cached":
+            mode = "cached"
+        elif a == "--list":
+            mode = "list"
+        elif a.startswith("-"):
+            usage()
+        else:
+            names.append(a)
+    if jobs is not None:
+        try:
+            jobs = int(jobs)
+        except ValueError:
+            usage()
+        if jobs < 1:
+            usage()
+    return jobs, update, strict, mode, names, trust
+
+
+def run_test(args, bootstrap="auto"):
+    tgt = host_target()
+    if not tgt:
+        sys.stderr.write("zincar: cannot detect --target from the host (%s/%s); specify it explicitly\n"
+                         % (os.uname().sysname, os.uname().machine))
+        sys.exit(2)
+    jobs_arg, update, strict, mode, names, trust = parse_test_args(list(args))
+    tag = "trust" if trust else "full"
+
+    if mode == "cached" and not names:
+        stamp = stamp_hash()
+        record = os.path.join(ROOT, ".cache/zincar-tests", "pass-%s-%s" % (tag, stamp))
+        if os.path.exists(record):
+            print("cached: input unchanged, last %s run passed (%s)" % (tag, stamp))
+            sys.exit(0)
+        print("cached: no passing record for current input, running full")
+        mode = "full"
+
+    tools = Tools(tgt, bootstrap)
+    tools.ensure_tools()
+    test_dir = tools.ensure_test_tools()
+    tools.link_test_seeds()
+    tools.ensure_loader()
+    runner = tools.ensure_runner()
+
+    if jobs_arg is None:
+        try:
+            jobs_arg = min(12, (os.cpu_count() or 4) * 2)
+        except NotImplementedError:
+            jobs_arg = 4
+
+    argv = [runner, ROOT, test_dir, tgt, os.environ.get("PATH", ""),
+            python_for_seed(), str(jobs_arg)]
+    if mode == "fast":
+        argv.append("--fast")
+    if update:
+        argv.append("--update")
+    if strict:
+        argv.append("--strict")
+    if mode == "list":
+        argv.append("--list")
+    if trust:
+        argv.append("--trust")
+    argv.extend(names)
+
+    rc = subprocess.run(argv, cwd=ROOT).returncode
+    if rc == 0 and mode == "full" and not names:
+        stamp = stamp_hash()
+        record = os.path.join(ROOT, ".cache/zincar-tests", "pass-%s-%s" % (tag, stamp))
+        os.makedirs(os.path.dirname(record), exist_ok=True)
+        open(record, "w").close()
+    sys.exit(rc)
+
+
+def llvm_build(tools, src, out, target, opt, llvm_o, flags):
+    ll = os.path.join(CACHE, "tmp.%d.ll" % os.getpid())
+    with open(ll, "wb") as fh:
+        rc = run([tools.c1, src, "--backend=llvm", "--target=" + target] + flags, stdout=fh)
+    if rc != 0:
+        os.unlink(ll)
+        return 1
+    clang = shutil.which("clang")
+    if not clang:
+        sys.stderr.write("zincar: --backend=llvm requires clang (not found in PATH)\n")
+        os.unlink(ll)
+        return 1
+    arch = []
+    link = []
+    stack = []
+    if target == "macos-x86_64":
+        arch = ["-arch", "x86_64"]
+    elif target == "macos-aarch64":
+        link = ["-nostartfiles", "-Wl,-e,_start"]
+        stack = ["-Wl,-stack_size,0x1400000"]
+    o = "-O0"
+    if opt:
+        o = "-O2"
+    if llvm_o:
+        o = "-O" + llvm_o
+    rc = run([clang] + arch + [o] + link + stack +
+             ["-Wno-override-module", ll, "-o", out])
+    os.unlink(ll)
+    if rc == 0:
+        os.chmod(out, 0o755)
+    return rc
+
+
+def run_rebootstrap():
+    tgt = host_target()
+    if not tgt:
+        sys.stderr.write("zincar: cannot detect the host target for rebootstrap\n")
+        sys.exit(2)
+    tools = Tools(tgt, "anchor")
+    tools.ensure_tools()
+    tools.ensure_test_tools()
+    tools.link_test_seeds()
+    print("rebootstrap: zincar-as / zincar1 / test tools rebuilt from the anchor chain (%s)" % tgt)
+    sys.exit(0)
+
+
+def main(argv):
+    bootstrap = "auto"
+    rest = []
+    for i, a in enumerate(argv):
+        if a == "--":
+            rest.extend(argv[i:])
+            break
+        if a.startswith("--bootstrap="):
+            v = a.split("=", 1)[1]
+            if v not in ("auto", "self", "anchor"):
+                sys.stderr.write("zincar: unknown --bootstrap=%s (expected auto / self / anchor)\n" % v)
+                sys.exit(2)
+            bootstrap = v
+        else:
+            rest.append(a)
+    argv = rest
+
+    cmd = "build"
+    if argv and argv[0] in ("build", "run", "check", "stack-report", "emit-elf-asm", "test", "rebootstrap"):
+        cmd = argv.pop(0)
+
+    if cmd == "rebootstrap":
+        run_rebootstrap()
+
+    if cmd == "test":
+        run_test(argv, bootstrap)
+
+    if argv and argv[0] == "--help":
+        usage()
+
+    src = ""
+    out = ""
+    target = ""
+    opt = False
+    safe = False
+    backend = "native"
+    llvm_o = ""
+    stack = None
+    stack_guard = False
+    prog_args = []
+
+    while argv:
+        a = argv.pop(0)
+        if a == "-o":
+            if not argv or cmd in ("stack-report", "emit-elf-asm"):
+                usage()
+            out = argv.pop(0)
+        elif a.startswith("--target="):
+            target = a.split("=", 1)[1]
+        elif a == "--opt":
+            opt = True
+        elif a.startswith("--backend="):
+            backend = a.split("=", 1)[1]
+            if backend not in ("native", "llvm"):
+                sys.stderr.write("zincar: unknown --backend=%s (expected native / llvm)\n" % backend)
+                sys.exit(2)
+        elif a == "--stack-guard":
+            stack_guard = True
+        elif a.startswith("--stack="):
+            if stack is not None:
+                sys.stderr.write("zincar: --stack may be specified only once\n")
+                sys.exit(2)
+            stack = a.split("=", 1)[1]
+            if stack not in ("compiler", "auto") and (not re.fullmatch(r"[1-9][0-9]{0,3}MiB", stack)
+                                        or int(stack[:-3]) > 1024):
+                sys.stderr.write("zincar: --stack expects 1MiB..1024MiB, compiler or auto\n")
+                sys.exit(2)
+        elif a.startswith("--llvm-O="):
+            llvm_o = a.split("=", 1)[1]
+            if llvm_o not in ("0", "1", "2", "3", "s", "z"):
+                sys.stderr.write("zincar: unknown --llvm-O=%s (expected 0 / 1 / 2 / 3 / s / z)\n" % llvm_o)
+                sys.exit(2)
+        elif a == "--safe":
+            safe = True
+        elif a == "--":
+            prog_args.extend(argv)
+            argv = []
+            break
+        elif a.startswith("-"):
+            usage()
+        else:
+            if not src:
+                src = a
+            elif cmd == "run":
+                prog_args.append(a)
+                prog_args.extend(argv)
+                argv = []
+                break
+            else:
+                usage()
+
+    mf = manifest_path()
+    if mf:
+        m = manifest_load(mf)
+        if not target and m["target"]:
+            target = m["target"]
+        if m["opt"] == "true":
+            opt = True
+        if not src and m["entry"]:
+            src = os.path.join(os.path.dirname(mf), m["entry"])
+        if not out and m["out"]:
+            out = m["out"]
+
+    if not src and os.path.isfile("src/main.zcr"):
+        src = "src/main.zcr"
+    if not src:
+        usage()
+
+    if not target:
+        target = host_target()
+        if not target:
+            sys.stderr.write("zincar: cannot detect --target from the host (%s/%s); specify it explicitly\n"
+                             % (os.uname().sysname, os.uname().machine))
+            sys.exit(2)
+
+    if target not in KNOWN_TARGETS:
+        sys.stderr.write("zincar: unknown --target=%s (expected %s)\n"
+                         % (target, " / ".join(KNOWN_TARGETS)))
+        sys.exit(2)
+
+    if cmd == "emit-elf-asm" and (target != "linux-x86_64" or backend != "native"):
+        sys.stderr.write("zincar: emit-elf-asm requires the Linux x86-64 native target\n")
+        sys.exit(2)
+
+    if stack_guard and (cmd not in ("build", "run", "emit-elf-asm") or backend != "native"):
+        sys.stderr.write("zincar: --stack-guard requires a native build or run\n")
+        sys.exit(2)
+
+    if stack is not None and (cmd == "check" or backend != "native"):
+        sys.stderr.write("zincar: --stack requires a native build or run\n")
+        sys.exit(2)
+
+    if cmd == "stack-report" and backend != "native":
+        sys.stderr.write("zincar: stack-report requires the native backend\n")
+        sys.exit(2)
+
+    if backend == "llvm":
+        if target not in ("macos-aarch64", "macos-x86_64", "linux-x86_64"):
+            sys.stderr.write("zincar: LLVM backend supports only macos-aarch64, macos-x86_64 and linux-x86_64 (got %s)\n" % target)
+            sys.exit(2)
+        if target == "linux-x86_64" and host_target() != "linux-x86_64":
+            sys.stderr.write("zincar: LLVM linux-x86_64 must be linked on a Linux host; use zincar1 --backend=llvm to emit .ll\n")
+            sys.exit(2)
+
+    # The compiler itself must run on this host. Cross-emitting Windows code does not mean
+    # building (or executing) a Windows compiler.
+    tool_target = target
+    if target == "windows-x86_64" or (cmd in ("build", "run", "stack-report", "emit-elf-asm") and backend == "native"):
+        tool_target = host_target()
+        if not tool_target:
+            sys.stderr.write("zincar: cannot detect the host toolchain target; cannot build the compiler\n")
+            sys.exit(2)
+    tools = Tools(tool_target, bootstrap)
+    flags = []
+    if opt:
+        flags.append("--opt")
+    if safe:
+        flags.append("--safe")
+
+    if stack is not None:
+        flags.append("--stack=" + stack)
+    if stack_guard:
+        flags.append("--stack-guard")
+
+    if cmd == "emit-elf-asm":
+        tools.ensure_tools()
+        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=elf-asm"] + flags))
+
+    if cmd == "stack-report":
+        tools.ensure_tools()
+        sys.exit(run([tools.c1, src, "--target=" + target, "--stack-report"] + flags))
+
+    if cmd == "check":
+        tools.ensure_tools()
+        rc = run([tools.c1, src, "--emit=ir", "--target=" + target] + flags, stdout=subprocess.DEVNULL)
+        sys.exit(rc)
+
+    if not out:
+        out = os.path.basename(src)
+        if out.endswith(".zcr"):
+            out = out[:-4]
+        if not out:
+            out = "a.out"
+        if target == "windows-x86_64":
+            out += ".exe"
+
+    tools.ensure_tools()
+
+    if cmd == "run":
+        os.makedirs(os.path.join(CACHE, "run"), exist_ok=True)
+        base = os.path.basename(src)
+        if base.endswith(".zcr"):
+            base = base[:-4]
+        run_bin = os.path.join(CACHE, "run", base or "a.out")
+        if target == "windows-x86_64":
+            run_bin += ".exe"
+        if backend == "llvm":
+            try:
+                os.unlink(run_bin)
+            except OSError:
+                pass
+            if llvm_build(tools, src, run_bin, target, opt, llvm_o, flags) != 0:
+                sys.exit(1)
+        else:
+            rc = tools.native_build(src, run_bin, target, flags)
+            if rc != 0:
+                sys.exit(rc)
+        if target == "windows-x86_64":
+            wine = wine_runner()
+            if not wine:
+                sys.stderr.write("zincar: cannot run a Windows PE on this host: wine/wine64 not found\n")
+                sys.stderr.write("zincar: the executable was written to %s\n" % run_bin)
+                sys.exit(1)
+            env = os.environ.copy()
+            env.setdefault("WINEPREFIX", os.path.join(CACHE, "run", "wineprefix"))
+            env.setdefault("WINEDEBUG", "-all")
+            os.execve(wine, [wine, run_bin] + prog_args, env)
+        os.execv(run_bin, [run_bin] + prog_args)
+
+    if out != "-" and os.path.exists(src) and os.path.exists(out) and os.path.samefile(src, out):
+        sys.stderr.write("zincar: -o points at the source file itself: %s\n" % out)
+        sys.exit(2)
+
+    if backend == "llvm":
+        if out == "-":
+            sys.stderr.write("zincar: --backend=llvm requires -o to name a file (clang cannot write an executable to stdout)\n")
+            sys.exit(2)
+        sys.exit(0 if llvm_build(tools, src, out, target, opt, llvm_o, flags) == 0 else 1)
+
+    sys.exit(tools.native_build(src, out, target, flags))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

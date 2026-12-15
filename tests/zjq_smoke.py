@@ -1,0 +1,119 @@
+"""Integration smoke through the public Zincar and zjq CLIs."""
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+ZINCAR = ROOT / "bin/zincar"
+EXAMPLE = ROOT / "experiments/real-project"
+
+def matches(actual, expected, title):
+    if actual != expected:
+        raise AssertionError(f"{title}: wanted {expected!r}, got {actual!r}")
+    print(f"PASS: {title}")
+
+def exercise(exe, cwd, temp, label, env=None):
+    def run(*args, stdin=None):
+        return subprocess.run([exe, *args], cwd=cwd, env=env, input=stdin,
+                              capture_output=True, timeout=15)
+
+    def output(*args, stdin=None):
+        result = run(*args, stdin=stdin)
+        result.check_returncode()
+        return result.stdout
+
+    matches(output("-c", "-q", ".a[1].b", "-", stdin=b'{"a":[1,{"b":"x"}]}'),
+            b'"x"\n', f"{label}: stdin query")
+    sample = temp / "有 空格.json"
+    sample.write_bytes('{"greeting":"你好","total":3}'.encode())
+    matches(output("-c", "-q", ".greeting", sample), '"你好"\n'.encode(),
+            f"{label}: Unicode filename")
+    matches(output("-c", stdin=b"{}"), b"{}\n", f"{label}: compact format")
+    exact = b"0" + b" " * 262143
+    matches(output("-c", stdin=exact), b"0\n", f"{label}: accepts exact-limit stdin")
+    over = run("-c", stdin=exact + b" ")
+    matches((over.returncode, over.stdout, over.stderr),
+            (2, b"", b"zjq: input too large (max 262144 bytes)\n"),
+            f"{label}: rejects oversized stdin without truncation")
+    sample.write_bytes(exact)
+    matches(output("-c", sample), b"0\n", f"{label}: accepts exact-limit file")
+    sample.write_bytes(exact + b" ")
+    over = run("-c", sample)
+    matches((over.returncode, over.stdout, over.stderr),
+            (2, b"", b"zjq: input too large (max 262144 bytes)\n"),
+            f"{label}: rejects oversized file without truncation")
+    malformed = run("-c", stdin=b'{"key":')
+    matches((malformed.returncode, malformed.stdout, malformed.stderr),
+            (1, b"", b"zjq: parse error at offset 7: unexpected end of input\n"),
+            f"{label}: malformed JSON preserves offset and message")
+    matches(output("-c", stdin=b"null"), b"null\n", f"{label}: JSON null is a successful parse")
+    missing = run("-c", "-q", ".missing", stdin=b"{}")
+    matches((missing.returncode, missing.stdout, missing.stderr),
+            (3, b"", b"zjq: path not found: .missing\n"), f"{label}: missing path exits 3")
+
+def checked_build(command, source, output, cwd, env=None, check=True):
+    return subprocess.run([*command, source, "--safe", "-o", output], cwd=cwd, env=env,
+                          check=check, capture_output=not check, timeout=90)
+
+def assert_checked_build(command, cwd, temp, label, env=None):
+    # Use the same build entry as the validator. An unrelated build failure
+    # cannot satisfy the explicit checker diagnostic below.
+    source = temp / "unchecked-allocation.zcr"
+    source.write_bytes(b"fn main() i64 { let buf: []u8 = alloc(8); return len(buf); }\n")
+    output = temp / "unexpected-safe.exe"
+    if cwd == temp:
+        source = source.name
+        out_arg = output.name
+    else:
+        out_arg = output
+    result = checked_build(command, source, out_arg, cwd, env=env, check=False)
+    if (result.returncode == 0 or output.exists()
+            or b"safe code cannot be used outside unsafe alloc" not in result.stderr):
+        raise AssertionError(f"{label}: expected --safe allocation diagnostic: {result.stderr!r}")
+    print(f"PASS: {label}: checked build rejects unmarked allocation")
+
+def exercise_lint(exe, cwd, temp, label, env=None):
+    sample = temp / "要检查.json"
+
+    def run_lint(*args):
+        r = subprocess.run([exe, *args], cwd=cwd, env=env, capture_output=True, timeout=15)
+        return r.returncode, r.stdout, r.stderr
+
+    def lint(data):
+        sample.write_bytes(data)
+        return run_lint(sample)
+
+    matches(run_lint(), (2, b"", b"usage: zjsonlint FILE\n"), f"{label}: lint requires a file")
+    missing = temp / "missing.json"
+    matches(run_lint(missing),
+            (2, b"", b"zjsonlint: cannot read JSON file: " + str(missing).encode() + b"\n"),
+            f"{label}: lint reports a missing file")
+    matches(lint(b'{"a":[1,true]}'), (0, b"", b""), f"{label}: lint valid document")
+    matches(lint(b""), (1, b"", b"zjsonlint: parse error at offset 0: unexpected end of input\n"),
+            f"{label}: lint empty file is a parse error")
+    matches(lint(b"0" + b" " * 262144),
+            (2, b"", b"zjsonlint: cannot read JSON file: " + str(sample).encode() + b"\n"),
+            f"{label}: lint distinguishes read limit from parse error")
+    matches(lint(b"{} []"), (1, b"", b"zjsonlint: parse error at offset 3: trailing data\n"),
+            f"{label}: lint rejects a second root with exact byte offset")
+
+
+def main():
+    with TemporaryDirectory(prefix="zincar-zjq-smoke-") as tmp:
+        temp = Path(tmp)
+        command = [ZINCAR, "build"]
+        assert_checked_build(command, ROOT, temp, "root")
+        for label, cwd, source in (
+            ("root", ROOT, "experiments/real-project/zjq.zcr"),
+            ("subdirectory", EXAMPLE, "zjq.zcr"),
+        ):
+            exe = temp / f"zjq-{label}"
+            subprocess.run([ZINCAR, "build", source, "-o", exe], cwd=cwd, check=True)
+            exercise(exe, cwd, temp, label)
+            lint = temp / f"zjsonlint-{label}"
+            lint_src = Path(source).with_name("zjsonlint.zcr")
+            checked_build(command, lint_src, lint, cwd)
+            exercise_lint(lint, cwd, temp, label)
+
+if __name__ == "__main__":
+    main()

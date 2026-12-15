@@ -1,0 +1,140 @@
+// vec — an i64 dynamic array built on a region. Safe code only uses the functions here.
+
+include "region.zcr";
+
+const VEC_HDR = 32;
+const VEC_MAX = 1000000000;
+
+// The element type is fixed to i64. The handle is the whole view returned by vec_new; safe code
+// can index it but cannot touch anything past the data: every vec_* revalidates cap against len(v), so out-of-bounds writes cannot happen.
+
+fn vec_new(r: []u8, cap: i64) []u8 {
+    if (cap < 1 || cap > VEC_MAX) {
+        return region_fail_u8();
+    }
+    let blk = region_alloc(r, VEC_HDR + cap * 8);
+    unsafe {
+        put64(ptr(blk), 0);
+        put64(ptr(blk) + 8, cap);
+        put64(ptr(blk) + 16, 8);
+        put64(ptr(blk) + 24, 0);
+    }
+    return blk;
+}
+
+fn vec_len(v: []u8) i64 {
+    if (len(v) < VEC_HDR) {
+        return region_fail_i64();
+    }
+    unsafe {
+        return get64(ptr(v));
+    }
+    return 0;
+}
+
+fn vec_capacity(v: []u8) i64 {
+    if (len(v) < VEC_HDR) {
+        return region_fail_i64();
+    }
+    unsafe {
+        return get64(ptr(v) + 8);
+    }
+    return 0;
+}
+
+// Append and return the index written to; traps when full.
+fn vec_push(v: []u8, x: i64) i64 {
+    if (len(v) < VEC_HDR) {
+        return region_fail_i64();
+    }
+    var n = 0;
+    var cap = 0;
+    unsafe {
+        n = get64(ptr(v));
+        cap = get64(ptr(v) + 8);
+    }
+    let maxcap = (len(v) - VEC_HDR) / 8;
+    if (n < 0 || cap < 1 || cap > maxcap || n >= cap) {
+        return region_fail_i64();
+    }
+    unsafe {
+        put64(ptr(v) + VEC_HDR + n * 8, x);
+        put64(ptr(v), n + 1);
+    }
+    return n;
+}
+
+fn vec_get(v: []u8, i: i64) i64 {
+    if (len(v) < VEC_HDR) {
+        return region_fail_i64();
+    }
+    var n = 0;
+    var cap = 0;
+    unsafe {
+        n = get64(ptr(v));
+        cap = get64(ptr(v) + 8);
+    }
+    let maxcap = (len(v) - VEC_HDR) / 8;
+    if (i < 0 || i >= n || n > cap || cap < 1 || cap > maxcap) {
+        return region_fail_i64();
+    }
+    unsafe {
+        return get64(ptr(v) + VEC_HDR + i * 8);
+    }
+    return 0;
+}
+
+fn vec_pop(v: []u8) i64 {
+    if (len(v) < VEC_HDR) { return region_fail_i64(); }
+    var n = 0;
+    var cap = 0;
+    unsafe {
+        n = get64(ptr(v));
+        cap = get64(ptr(v) + 8);
+    }
+    let maxcap = (len(v) - VEC_HDR) / 8;
+    if (n < 1 || n > cap || cap < 1 || cap > maxcap) {
+        return region_fail_i64();
+    }
+    var x = 0;
+    unsafe {
+        x = get64(ptr(v) + VEC_HDR + (n - 1) * 8);
+        put64(ptr(v), n - 1);
+    }
+    return x;
+}
+
+fn vec_last(v: []u8) i64 {
+    let n = vec_len(v);
+    if (n < 1) { return region_fail_i64(); }
+    return vec_get(v, n - 1);
+}
+
+fn vec_clear(v: []u8) {
+    if (len(v) < VEC_HDR) {
+        let z = region_fail_i64();
+        return;
+    }
+    unsafe { put64(ptr(v), 0); }
+}
+
+fn vec_set(v: []u8, i: i64, x: i64) {
+    if (len(v) < VEC_HDR) {
+        let z = region_fail_i64();
+        return;
+    }
+    var n = 0;
+    var cap = 0;
+    unsafe {
+        n = get64(ptr(v));
+        cap = get64(ptr(v) + 8);
+    }
+    let maxcap = (len(v) - VEC_HDR) / 8;
+    if (i < 0 || i >= n || n > cap || cap < 1 || cap > maxcap) {
+        let z = region_fail_i64();
+        return;
+    }
+    unsafe {
+        put64(ptr(v) + VEC_HDR + i * 8, x);
+    }
+}

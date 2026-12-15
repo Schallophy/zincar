@@ -1,0 +1,53 @@
+// data.zcr — a small tour of the region-backed data abstractions.
+//
+// Build/run from the repository root:
+//   bin/zincar run examples/data.zcr
+
+include "../lib/io.zcr";
+include "../lib/region.zcr";
+include "../lib/strbuf.zcr";
+include "../lib/vec.zcr";
+include "../lib/map.zcr";
+include "../lib/path.zcr";
+
+fn main() i64 {
+    var r: []u8 = 0;
+    unsafe { r = alloc(65536); }
+    region_init(r);
+
+    let sb = strbuf_new(r, 128);
+    strbuf_append(sb, "count=");
+    strbuf_put_i64(sb, 42);
+    strbuf_append(sb, " hex=");
+    strbuf_put_hex(sb, 255);
+    unsafe { zcr_println(strbuf_finish(sb)); }
+
+    let v = vec_new(r, 4);
+    vec_push(v, 3);
+    vec_push(v, 4);
+    vec_push(v, 5);
+    let sum = vec_get(v, 0) + vec_get(v, 1) + vec_get(v, 2);
+    let sb2 = strbuf_new(r, 64);
+    strbuf_append(sb2, "sum=");
+    strbuf_put_i64(sb2, sum);
+    unsafe { zcr_println(strbuf_finish(sb2)); }
+
+    let m = map_new(r, 8);
+    map_put(m, "apples", 3);
+    map_put(m, "pears", 5);
+    let sb3 = strbuf_new(r, 64);
+    strbuf_append(sb3, "apples=");
+    strbuf_put_i64(sb3, map_get(m, "apples", 0));
+    strbuf_append(sb3, " pears=");
+    strbuf_put_i64(sb3, map_get(m, "pears", 0));
+    unsafe { zcr_println(strbuf_finish(sb3)); }
+
+    var d: []u8 = 0;
+    unsafe { d = alloc(256); }
+    let p = path_join(d, "tmp", "data.txt");
+    let sb4 = strbuf_new(r, 64);
+    strbuf_append(sb4, "path=");
+    strbuf_append(sb4, p);
+    unsafe { zcr_println(strbuf_finish(sb4)); }
+    return 0;
+}

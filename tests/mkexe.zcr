@@ -1,0 +1,386 @@
+// mkexe.zcr — S3j: the native build driver.
+//
+// tools/mkexe.zcr is the first program in the language that does a driver's work end to end:
+// mtimes decide whether to rebuild, the compiler and the assembler run with stdout redirected
+// into files (sys_create + dup2 + execve), and the artifact appears under its final name only
+// after the whole chain succeeded (chmod + rename). The suite builds the driver with the
+// toolchain, then uses it on its own fixtures: first build, up-to-date run, rebuild, and a
+// failed compile that must leave the previous artifact untouched and no temp files behind.
+//
+// The last two phases are about the staleness *rule*: staleness covers the include closure
+// (transitive and diamond includes, a touched middle file, a self-include that must terminate),
+// and the scanner follows the loader rather than a guess (a commented-out or quoted include does
+// not count, `$RT` resolves, a newly added missing include is not "up to date", a mutual cycle is
+// rejected by the compiler instead of hanging the driver).
+
+include "lib/suite.zcr";
+include "../lib/stat.zcr";
+include "../lib/file.zcr";
+
+const CAP = 1048576;
+
+fn mk_ok(st, desc, cond) i64 {
+    if (cond != 0) { tst_ok(st, desc); } else { tst_bad(st, desc); }
+    return 0;
+}
+
+fn mk_build(z1, zas, src, tflag, out, cas, env) i64 {
+    let casbuf = alloc(CAP);
+    let img = alloc(CAP);
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    var r = tst_capture(av, env, casbuf, CAP - 1);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 2; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, img, CAP - 1);
+    if (tst_code(r) != 0) { return 3; }
+    if (tst_write_n(out, img, tst_len(r), env) != 0) { return 4; }
+    return tst_chmod_x(out);
+}
+
+// A run of the driver: exit code in the high half, captured stdout length in the low half.
+fn mk_drive(drv, cc, as, target, src, out, env, buf, cap) i64 {
+    let av = alloc(8 * 8);
+    put64(av + 0, drv);
+    put64(av + 8, cc);
+    put64(av + 16, as);
+    put64(av + 24, target);
+    put64(av + 32, src);
+    put64(av + 40, out);
+    put64(av + 48, 0);
+    let r = tst_capture_all(av, env, buf, cap);
+    put8(buf + tst_len(r), 0);        // mk_has scans to NUL; the capture is not terminated
+    return r;
+}
+
+// 1 when needle appears inside the NUL-terminated haystack.
+fn mk_has(hay, needle) i64 {
+    var n = 0;
+    unsafe { n = zcr_strlen(needle); }
+    var i = 0;
+    while (get8(hay + i) != 0) {
+        if (tst_eq(hay + i, n, needle, n) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: mkexe.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path_env = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path_env);
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+    if (sys_access(z1, 0) != 0 || sys_access(zas, 0) != 0) {
+        tst_bad(st, "zincar1 / zincar-as missing");
+        return tst_summary(st, "S3j");
+    }
+
+    let drv = alloc(1024);
+    tst_path(drv, scratch, "build");
+    let drvcas = alloc(1024);
+    tst_path(drvcas, scratch, "build.cas");
+    let p1 = alloc(1024);
+    tst_path(p1, scratch, "mk_p1.zcr");
+    let outp = alloc(1024);
+    tst_path(outp, scratch, "mk_p1");
+    let pbad = alloc(1024);
+    tst_path(pbad, scratch, "mk_bad.zcr");
+    let missing = alloc(1024);
+    tst_path(missing, scratch, "mk_absent.zcr");
+
+    let buf = alloc(CAP);
+
+    let find_temp = alloc(6 * 8);
+    put64(find_temp + 0, "/usr/bin/find");
+    put64(find_temp + 8, scratch);
+    put64(find_temp + 16, "-name");
+    put64(find_temp + 24, "mk_p1.mkexe.*");
+    put64(find_temp + 32, 0);
+
+    // --- [1/9] the driver itself, and its two refusals ---------------------
+    tst_out("[1/9] tools/mkexe.zcr builds, and refuses the calls that cannot work\n");
+    mk_ok(st, "the driver builds with the toolchain",
+          mk_build(z1, zas, "tools/mkexe.zcr", tflag, drv, drvcas, env) == 0);
+    let av0 = alloc(8 * 8);
+    put64(av0 + 0, drv);
+    put64(av0 + 8, 0);
+    let usage = tst_run_quiet(av0, env);
+    mk_ok(st, "no arguments: usage, exit 2", usage == 2);
+    let missing_run = mk_drive(drv, z1, zas, target, missing, outp, env, buf, CAP - 1);
+    mk_ok(st, "a missing source is exit 1", tst_code(missing_run) == 1);
+
+    // --- [2/9] the first build --------------------------------------------
+    tst_out("[2/9] first build: compile, assemble, chmod, rename\n");
+    mk_ok(st, "the fixture is written", fl_put_str(p1, FILE_READ, "fn main() i64 { return 42; }\n") == 0);
+    let b1 = mk_drive(drv, z1, zas, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "the build succeeds", tst_code(b1) == 0);
+    mk_ok(st, "the artifact exists", st_size(outp) > 0);
+    mk_ok(st, "the artifact is executable (0755)", (st_mode(outp) & 448) == 448);
+    let rav = alloc(2 * 8);
+    put64(rav + 0, outp);
+    put64(rav + 8, 0);
+    mk_ok(st, "the artifact runs and returns 42", tst_run_quiet(rav, env) == 42);
+    mk_ok(st, "no intermediate file survives a successful build",
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
+
+    // --- [3/9] a second run does nothing ----------------------------------
+    tst_out("[3/9] the second run is up to date and leaves the artifact alone\n");
+    let out_sec = st_mtime(outp);
+    let out_ns = st_nsec(outp);
+    let b2 = mk_drive(drv, z1, zas, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "the driver succeeds", tst_code(b2) == 0);
+    mk_ok(st, "... and says so", mk_has(buf, "is up to date") == 1);
+    mk_ok(st, "... without rewriting the artifact",
+          st_mtime(outp) == out_sec && st_nsec(outp) == out_ns);
+
+    // --- [4/9] a newer source rebuilds ------------------------------------
+    tst_out("[4/9] a newer source rebuilds, and the new code is in the artifact\n");
+    mk_ok(st, "the fixture is rewritten",
+          fl_put_str(p1, FILE_READ, "fn main() i64 { return 7; }\n") == 0);
+    let b3 = mk_drive(drv, z1, zas, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "the rebuild succeeds", tst_code(b3) == 0);
+    mk_ok(st, "the artifact runs and returns 7", tst_run_quiet(rav, env) == 7);
+    mk_ok(st, "the artifact is not older than its source", st_mtime(outp) >= st_mtime(p1));
+
+    // --- [5/9] a failing build keeps the old artifact ---------------------
+    tst_out("[5/9] a failed compile leaves the old artifact and no temp files\n");
+    mk_ok(st, "the broken fixture is written", fl_put_str(pbad, FILE_READ, "fn main() i64 { return 42; \n") == 0);
+    let b4 = mk_drive(drv, z1, zas, target, pbad, outp, env, buf, CAP - 1);
+    mk_ok(st, "the failing build reports exit 1", tst_code(b4) == 1);
+    mk_ok(st, "... naming the source", mk_has(buf, "compile failed") == 1);
+    mk_ok(st, "... the previous artifact is untouched and still runs 7", tst_run_quiet(rav, env) == 7);
+    mk_ok(st, "... and no intermediate file is left behind",
+          tst_capture(find_temp, env, buf, CAP - 1) == 0);
+
+    // --- [6/9] the include closure -----------------------------------------
+    tst_out("[6/9] staleness covers the include closure, not just the source\n");
+    let leaf = alloc(1024);
+    tst_path(leaf, scratch, "mk_leaf.zcr");
+    let mid = alloc(1024);
+    tst_path(mid, scratch, "mk_mid.zcr");
+    let top = alloc(1024);
+    tst_path(top, scratch, "mk_top.zcr");
+    let topbin = alloc(1024);
+    tst_path(topbin, scratch, "mk_top");
+    let other = alloc(1024);
+    tst_path(other, scratch, "mk_other.zcr");
+    let rav2 = alloc(2 * 8);
+    put64(rav2 + 0, topbin);
+    put64(rav2 + 8, 0);
+    mk_ok(st, "the leaf is written", fl_put_str(leaf, FILE_READ, "fn inc_value() i64 { return 11; }\n") == 0);
+    mk_ok(st, "the middle includes the leaf", fl_put_str(mid, FILE_READ, "include \"mk_leaf.zcr\";\n") == 0);
+    mk_ok(st, "the top includes the middle",
+          fl_put_str(top, FILE_READ, "include \"mk_mid.zcr\";\nfn main() i64 { return inc_value(); }\n") == 0);
+    let i1 = mk_drive(drv, z1, zas, target, top, topbin, env, buf, CAP - 1);
+    mk_ok(st, "a transitive include builds", tst_code(i1) == 0);
+    mk_ok(st, "... and runs with the leaf's value", tst_run_quiet(rav2, env) == 11);
+    let i2 = mk_drive(drv, z1, zas, target, top, topbin, env, buf, CAP - 1);
+    mk_ok(st, "the second run is up to date", tst_code(i2) == 0 && mk_has(buf, "is up to date") == 1);
+    mk_ok(st, "editing the leaf", fl_put_str(leaf, FILE_READ, "fn inc_value() i64 { return 12; }\n") == 0);
+    let i3 = mk_drive(drv, z1, zas, target, top, topbin, env, buf, CAP - 1);
+    mk_ok(st, "... rebuilds the target", tst_code(i3) == 0 && mk_has(buf, "is up to date") == 0);
+    mk_ok(st, "... and the artifact carries the new value", tst_run_quiet(rav2, env) == 12);
+    mk_ok(st, "rewriting the middle with the same text",
+          fl_put_str(mid, FILE_READ, "include \"mk_leaf.zcr\";\n") == 0);
+    let i4 = mk_drive(drv, z1, zas, target, top, topbin, env, buf, CAP - 1);
+    mk_ok(st, "... still rebuilds (its mtime is a dependency)",
+          tst_code(i4) == 0 && mk_has(buf, "is up to date") == 0);
+    mk_ok(st, "an unrelated file is written", fl_put_str(other, FILE_READ, "fn unused() i64 { return 0; }\n") == 0);
+    let i5 = mk_drive(drv, z1, zas, target, top, topbin, env, buf, CAP - 1);
+    mk_ok(st, "... and the target stays up to date", tst_code(i5) == 0 && mk_has(buf, "is up to date") == 1);
+
+    let shared = alloc(1024);
+    tst_path(shared, scratch, "mk_shared.zcr");
+    let da = alloc(1024);
+    tst_path(da, scratch, "mk_a.zcr");
+    let db = alloc(1024);
+    tst_path(db, scratch, "mk_b.zcr");
+    let dtop = alloc(1024);
+    tst_path(dtop, scratch, "mk_diamond.zcr");
+    let dbin = alloc(1024);
+    tst_path(dbin, scratch, "mk_diamond");
+    let rav3 = alloc(2 * 8);
+    put64(rav3 + 0, dbin);
+    put64(rav3 + 8, 0);
+    fl_put_str(shared, FILE_READ, "fn shared_value() i64 { return 1; }\n");
+    fl_put_str(da, FILE_READ, "include \"mk_shared.zcr\";\nfn a() i64 { return shared_value(); }\n");
+    fl_put_str(db, FILE_READ, "include \"mk_shared.zcr\";\nfn b() i64 { return shared_value(); }\n");
+    fl_put_str(dtop, FILE_READ, "include \"mk_a.zcr\";\ninclude \"mk_b.zcr\";\nfn main() i64 { return a() + b(); }\n");
+    let d1 = mk_drive(drv, z1, zas, target, dtop, dbin, env, buf, CAP - 1);
+    mk_ok(st, "a diamond (both sides include one file) builds and terminates", tst_code(d1) == 0);
+    mk_ok(st, "... and runs", tst_run_quiet(rav3, env) == 2);
+    mk_ok(st, "editing the shared file", fl_put_str(shared, FILE_READ, "fn shared_value() i64 { return 2; }\n") == 0);
+    let d2 = mk_drive(drv, z1, zas, target, dtop, dbin, env, buf, CAP - 1);
+    mk_ok(st, "... rebuilds the diamond", tst_code(d2) == 0 && mk_has(buf, "is up to date") == 0);
+    mk_ok(st, "... and both sides see the new value", tst_run_quiet(rav3, env) == 4);
+
+    let selfp = alloc(1024);
+    tst_path(selfp, scratch, "mk_self.zcr");
+    let selfbin = alloc(1024);
+    tst_path(selfbin, scratch, "mk_self");
+    let rav4 = alloc(2 * 8);
+    put64(rav4 + 0, selfbin);
+    put64(rav4 + 8, 0);
+    fl_put_str(selfp, FILE_READ, "include \"mk_self.zcr\";\nfn main() i64 { return 6; }\n");
+    let s1 = mk_drive(drv, z1, zas, target, selfp, selfbin, env, buf, CAP - 1);
+    mk_ok(st, "a self-include builds (the loader calls it a repeat, not a cycle)", tst_code(s1) == 0);
+    mk_ok(st, "... and runs", tst_run_quiet(rav4, env) == 6);
+    let s2 = mk_drive(drv, z1, zas, target, selfp, selfbin, env, buf, CAP - 1);
+    mk_ok(st, "... and the closure terminates, so the second run is up to date",
+          tst_code(s2) == 0 && mk_has(buf, "is up to date") == 1);
+
+    // --- [7/9] the rules the loader applies --------------------------------
+    tst_out("[7/9] the scanner follows the loader's rules, not a guess\n");
+    let ghostp = alloc(1024);
+    tst_path(ghostp, scratch, "mk_ghost.zcr");
+    let ghostbin = alloc(1024);
+    tst_path(ghostbin, scratch, "mk_ghost");
+    let ghostfile = alloc(1024);
+    tst_path(ghostfile, scratch, "mk_ghostfile.zcr");
+    let rav5 = alloc(2 * 8);
+    put64(rav5 + 0, ghostbin);
+    put64(rav5 + 8, 0);
+    mk_ok(st, "a commented and a quoted include are written",
+          fl_put_str(ghostp, FILE_READ, "// include \"mk_ghostfile.zcr\";\nfn main() i64 { let s: []u8 = \"include \\\"mk_ghostfile.zcr\\\"\"; return 3 + len(s) - len(s); }\n") == 0);
+    let g1 = mk_drive(drv, z1, zas, target, ghostp, ghostbin, env, buf, CAP - 1);
+    mk_ok(st, "... the compiler ignores them, so the build succeeds", tst_code(g1) == 0);
+    mk_ok(st, "... and the program runs", tst_run_quiet(rav5, env) == 3);
+    mk_ok(st, "the file they name is created afterwards", fl_put_str(ghostfile, FILE_READ, "fn ghost() i64 { return 0; }\n") == 0);
+    let g2 = mk_drive(drv, z1, zas, target, ghostp, ghostbin, env, buf, CAP - 1);
+    mk_ok(st, "... and the driver still says up to date", tst_code(g2) == 0 && mk_has(buf, "is up to date") == 1);
+
+    let rtp = alloc(1024);
+    tst_path(rtp, scratch, "mk_rt.zcr");
+    let rtbin = alloc(1024);
+    tst_path(rtbin, scratch, "mk_rt");
+    let rav6 = alloc(2 * 8);
+    put64(rav6 + 0, rtbin);
+    put64(rav6 + 8, 0);
+    fl_put_str(rtp, FILE_READ, "include \"$RT\";\nfn main() i64 { zcr_print(\"rt\\n\"); return 5; }\n");
+    let r1 = mk_drive(drv, z1, zas, target, rtp, rtbin, env, buf, CAP - 1);
+    mk_ok(st, "$RT resolves (relative to the current directory)", tst_code(r1) == 0);
+    mk_ok(st, "... and runs", tst_run_quiet(rav6, env) == 5);
+    let r2 = mk_drive(drv, z1, zas, target, rtp, rtbin, env, buf, CAP - 1);
+    mk_ok(st, "... and it is a real dependency, so the second run is up to date",
+          tst_code(r2) == 0 && mk_has(buf, "is up to date") == 1);
+
+    let gainp = alloc(1024);
+    tst_path(gainp, scratch, "mk_gain.zcr");
+    let gainbin = alloc(1024);
+    tst_path(gainbin, scratch, "mk_gain");
+    mk_ok(st, "a source gains an include of a missing file",
+          fl_put_str(gainp, FILE_READ, "include \"mk_absent.zcr\";\nfn main() i64 { return 8; }\n") == 0);
+    let n1 = mk_drive(drv, z1, zas, target, gainp, gainbin, env, buf, CAP - 1);
+    mk_ok(st, "... which is not up to date: the compiler reports it and the driver fails",
+          tst_code(n1) == 1 && mk_has(buf, "cannot read file") == 1);
+
+    let ca = alloc(1024);
+    tst_path(ca, scratch, "mk_ca.zcr");
+    let cb = alloc(1024);
+    tst_path(cb, scratch, "mk_cb.zcr");
+    let cabin = alloc(1024);
+    tst_path(cabin, scratch, "mk_ca");
+    fl_put_str(ca, FILE_READ, "include \"mk_cb.zcr\";\nfn main() i64 { return 7; }\n");
+    fl_put_str(cb, FILE_READ, "include \"mk_ca.zcr\";\n");
+    let c1 = mk_drive(drv, z1, zas, target, ca, cabin, env, buf, CAP - 1);
+    mk_ok(st, "a mutual cycle is rejected (the scan terminates first)",
+          tst_code(c1) == 1 && mk_has(buf, "circular include") == 1);
+
+    tst_out("[8/9] changes to tools or target force a build\n");
+    let bad_target = mk_drive(drv, z1, zas, "invalid-target", p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "a different target is passed to the compiler instead of reusing the artifact",
+          tst_code(bad_target) == 1 && mk_has(buf, "compile failed") == 1);
+    let bad_tool = alloc(1024);
+    tst_path(bad_tool, scratch, "missing-tool");
+    let bad_cc = mk_drive(drv, bad_tool, zas, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "a changed compiler path invalidates the stamp",
+          tst_code(bad_cc) == 1 && mk_has(buf, "compile failed") == 1);
+    let as_copy = alloc(1024);
+    tst_path(as_copy, scratch, "assembler-copy");
+    let as_len = tst_read(zas, buf, CAP - 1);
+    mk_ok(st, "install a copy of the assembler", as_len > 0 &&
+          tst_write_n(as_copy, buf, as_len, env) == 0 && tst_chmod_x(as_copy) == 0);
+    let ac = mk_drive(drv, z1, as_copy, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "a changed assembler path rebuilds", tst_code(ac) == 0 && mk_has(buf, "is up to date") == 0);
+    let ac_hit = mk_drive(drv, z1, as_copy, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "the same tool configuration hits the cache", tst_code(ac_hit) == 0 && mk_has(buf, "is up to date") == 1);
+    mk_ok(st, "replace the assembler at the same path",
+          fl_put_str(as_copy, FILE_RUN, "#!/bin/sh\nexit 1\n") == 0);
+    let ac_fail = mk_drive(drv, z1, as_copy, target, p1, outp, env, buf, CAP - 1);
+    mk_ok(st, "an in-place tool change misses the cache and preserves the previous artifact",
+          tst_code(ac_fail) == 1 && mk_has(buf, "assemble failed") == 1 && tst_run_quiet(rav, env) == 7);
+    tst_out("[9/9] module imports, visibility and rebuilds\n");
+    let mod_entry = alloc(1024);
+    let mod_lib = alloc(1024);
+    let mod_leaf = alloc(1024);
+    let mod_legacy = alloc(1024);
+    let mod_out = alloc(1024);
+    tst_path(mod_entry, scratch, "mod_entry.zcr");
+    tst_path(mod_lib, scratch, "mod_lib.zcr");
+    tst_path(mod_leaf, scratch, "mod_leaf.zcr");
+    tst_path(mod_legacy, scratch, "mod_legacy.zcr");
+    tst_path(mod_out, scratch, "mod_image");
+    let mod_run = alloc(16);
+    put64(mod_run, mod_out);
+    put64(mod_run + 8, 0);
+    mk_ok(st, "write module and legacy include fixtures",
+          fl_put_str(mod_leaf, FILE_READ, "module leaf;\npub const bias = 1;\npub fn value() i64 { return self::bias; }\n") == 0 &&
+          fl_put_str(mod_lib, FILE_READ, "module math;\nimport \"mod_leaf.zcr\";\npub struct Box { value: i64 }\npub var count = 39;\nconst one = 1;\nfn secret() i64 { return self::one + leaf::value(); }\npub fn value() i64 { return self::count + self::secret(); }\n") == 0 &&
+          fl_put_str(mod_legacy, FILE_READ, "const pub = 1;\nfn legacy() i64 { return pub; }\n") == 0 &&
+          fl_put_str(mod_entry, FILE_READ, "include \"mod_legacy.zcr\";\nimport \"mod_lib.zcr\";\nimport \"mod_lib.zcr\";\nfn main() i64 { let b: *math::Box = alloc(8); b.value = math::value(); return b.value + legacy(); }\n") == 0);
+    let m1 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    mk_ok(st, "namespaced symbols coexist with legacy include and repeated imports",
+          tst_code(m1) == 0 && tst_run_quiet(mod_run, env) == 42);
+    let m2 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    mk_ok(st, "an unchanged module build hits the cache",
+          tst_code(m2) == 0 && mk_has(buf, "is up to date") == 1);
+    fl_put_str(mod_leaf, FILE_READ, "module leaf;\npub const bias = 2;\npub fn value() i64 { return self::bias; }\n");
+    let m3 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    mk_ok(st, "changing a transitive import rebuilds the executable",
+          tst_code(m3) == 0 && tst_run_quiet(mod_run, env) == 43);
+    fl_put_str(mod_entry, FILE_READ, "import \"mod_lib.zcr\";\nfn main() i64 { return math::secret(); }\n");
+    let m4 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    mk_ok(st, "private module symbols are inaccessible to importers",
+          tst_code(m4) == 1 && mk_has(buf, "module symbol is private") == 1);
+    fl_put_str(mod_entry, FILE_READ, "import \"mod_lib.zcr\";\nfn main() i64 { return leaf::value(); }\n");
+    let m5 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    mk_ok(st, "transitive imports do not expose a module to the entry file",
+          tst_code(m5) == 1 && mk_has(buf, "module is not imported by this file") == 1);
+    fl_put_str(mod_entry, FILE_READ, "import \"mod_legacy.zcr\";\nfn main() i64 { return 0; }\n");
+    let m6 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    mk_ok(st, "import requires a module declaration",
+          tst_code(m6) == 1 && mk_has(buf, "imported file requires a module declaration") == 1);
+    fl_put_str(mod_entry, FILE_READ, "fn main() i64 {\nimport \"mod_lib.zcr\";\nreturn 0;\n}\n");
+    let m7 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    mk_ok(st, "an import inside a function is rejected",
+          tst_code(m7) == 1 && mk_has(buf, "import must be at top level") == 1);
+    fl_put_str(mod_leaf, FILE_READ, "module math;\npub fn value() i64 { return 1; }\n");
+    fl_put_str(mod_entry, FILE_READ, "import \"mod_lib.zcr\";\nfn main() i64 { return 0; }\n");
+    let m8 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    mk_ok(st, "two files cannot claim the same module name",
+          tst_code(m8) == 1 && mk_has(buf, "duplicate or reserved module name") == 1);
+    return tst_summary(st, "S3j");
+}

@@ -1,0 +1,159 @@
+# tests/ — contract tests
+
+**No Python file in this directory may import a project module.**
+
+The reason is in `ARCHITECTURE.md` §2 M3: if tests depend on internal functions, every layer rewrite means rewriting the tests. The result is that nobody dares rewrite.
+
+## Running the tests
+
+```sh
+./bin/zincar test              # full run (parallel by default, 2× cores, at most 12 lanes)
+./bin/zincar test --fast       # quick mode: front / backend / selfhost
+./bin/zincar test --cached     # inputs unchanged and the last full run passed: return at once
+./bin/zincar test -j 1         # serial
+./bin/zincar test ir           # run a single suite
+./bin/zincar test --list       # names the runner knows
+./bin/zincar test --trust      # also run S10 (seed -> anchors -> three generations); CI does
+./bin/zincar test --strict     # fail while any legacy shell suite remains
+```
+
+`fast` does not verify the Python→seed trust chain, three-generation hashes, cold build, arm64 or
+regalloc/capacity; it is only for day-to-day work. The `cached` pass stamp is accounted by the content hashes of source + tests +
+golden + tool scripts, and any change falls back to the full run; to force a rerun,
+drop `--cached`.
+
+The runner (`tests/runner.zcr`) owns the suite table and a task pool. Each completed suite frees a slot.
+The build suite runs from a temporary source copy so its cold build and source timestamp changes stay isolated.
+The static checks and the Python→seed trust chain run serially first.
+`front.zcr` runs as four shards (an optional suite argument; without it every shard runs), because macOS does a ~0.3s scan on the first
+**exec of an executable with a new inode**; splitting into four processes lets those waits overlap. Each section's slice cases
+are also merged into one argv dispatch program (`tests/lib/merge_cases.zcr`), so all cases share one executable and pay the
+scan once; each case is still a separate process, so trap / stderr stay isolated. If merging fails it falls back to running case by case.
+
+Each script's `seed1`/`seed-as`/shell build has a **content-addressed cache** in
+`.cache/zincar-tests/`: unchanged sources are reused, and any change in `seed/`, `compiler/`, `cc/`, `asm0/`
+invalidates it. Force a full rebuild with `rm -rf .cache`.
+
+Note: in tests **do not** overwrite the same executable path and then execute it. macOS may `SIGKILL` it
+because of an old signature/cache on the inode (`Killed: 9`, and intermittently). Use a new path for each case.
+
+On macOS/arm64 there is also an optional loader (`tests/lib/runmacho.c`): with `ZINCAR_LOADER=1`
+`zrun` uses mmap + fork to jump into the artifact, bypassing the first-exec scan. Suites where the scan dominates when run alone
+(`front`, `rt`, `safe`) are noticeably faster; the full parallel run connects directly by default, because then it is CPU-bound
+and the loader is one more process.
+
+## What is allowed
+
+```sh
+# invoke artifacts only through the command line
+../../asm0/zincaras foo.cas -o foo
+./foo; test $? -eq 0
+
+# or invoke the driver
+../../bin/zincar examples/hello.zcr
+```
+
+## What is forbidden
+
+```python
+import asm0.zincaras          # ❌
+from ir import IRBinop      # ❌
+```
+
+`tools/archcheck.zcr` stops it, exit code 1.
+
+## Why be this strict
+
+This already happened once at S6: the assembler was replaced by `compiler/as.zcr`. Because all tests use only the
+CLI, `tests/asm0.zcr` went green unchanged on the transplant day; `zincaras.zcr` is a new second
+comparison rather than a rewrite of the old tests. If tests had imported `asm0.zincaras.Assembler`,
+rewriting would mean rewriting the tests too; and once the tests change, you lose the criterion for "the rewrite is correct".
+
+Using only the CLI keeps the tests byte-identical before and after a rewrite — **the test itself becomes proof that "the two versions behave alike".**
+
+That is the only source of the feeling "rewriting is safe".
+
+## Referees after the freeze (2026-12)
+
+The Python side (`cc/` + `asm0/`) only builds `seed/` and no longer syncs with `compiler/`. So:
+
+- the "Python vs zincar byte-identical" tests in the table are **pre-freeze historical referees**, no longer
+  the acceptance criterion for current zincar; zincar may diverge from Python.
+- optimisations/changes in current zincar use four kinds of referee:
+  1. **golden**: `.ir`/`.cas`/artifact hashes for fixed inputs, updated explicitly on change;
+  2. **`ir/interp.py` behaviour comparison**: for the same IR, interpreter vs machine code stdout/exit code;
+  3. **old `zincar1` A/B**: previous-generation compiler vs new compiler, results must agree;
+  4. **three-generation hashes**: only prove determinism, not correctness.
+- when you suspect a bug in codegen/backend itself, go back to `seed/` (or the most recent rebaseline)
+  and reset; do not just self-compile with the suspected `zincar1`.
+- each script's referee type and migration action is in [`MIGRATION.md`](MIGRATION.md).
+- any "Python vs zincar byte-identical" assertion in the table below will go red the first time zincar
+  behaviour changes after the freeze; the fix is golden / old-compiler A/B, not feeding back into Python.
+
+## Currently included
+
+> The table below is the pre-freeze test list; the "byte-identical to Python" items are kept as historical/seed
+> regressions, no longer as acceptance conditions for current zincar.
+
+| Script | Layer | What it proves |
+|---|---|---|
+| `tests/asm0.zcr` | S1 | assembler output **byte-identical** to the hand-written seed |
+| `ir.zcr` | S2a | IR text round-trips losslessly + interpreter semantics correct (including 4 errors that must be rejected) |
+| `backend.zcr` | S2c | the same IR, interpreter and zincar machine code agree, 10 items |
+| `front.zcr` | S2b | hand-written IR golden + interpreter vs machine code + golden diagnostics |
+| `rt.zcr` | S3 | data sections / stack allocation / syscalls: interpreter and bare-metal program output agree, 11 items |
+| `selfhost.zcr` | S3b | IR text layer: golden IR / normalisation / zincar-ir round trip + capacity bounds |
+| `lex.zcr` | S3c | lexing layer: golden tokens / golden diagnostics + determinism |
+| `parse.zcr` | S3d | parsing layer: golden AST / golden diagnostics + zincar-flat expansion |
+| `semantics.zcr` | S3e | semantic contract: expected values hand-written; zincar machine code and the interpreter must both equal them, 6 items |
+| `codegen.zcr` | S3f | lowering layer: golden IR / golden diagnostics + zincar-ir round trip + size/determinism |
+| `asm.zcr` | S3g | backend layer: golden assembly + interpreter/machine code + 10 kinds of out-of-range rejected alike + backend compiling itself + end to end + shell capacity |
+| `loader.zcr` | S3h | loading layer: golden expansion / golden diagnostics + 7 kinds of shape + cycle/missing |
+| `driver.zcr` | S3i | driver layer: golden asm/IR/diagnostics + line number restoration + **three-generation sha256 identical** |
+| `stdlib.zcr` | S5a | standard library layering: rt has no orphan functions + the compiler does not depend on lib in reverse + 256 KiB short write |
+| `syscalls.zcr` | S5c | allowlist closed set: golden five-name/sixth-name diagnostics; spec/zincar tables agree; three-argument `sys_open` rejection golden |
+| `zincaras.zcr` | S6 | assembler: golden ELF/diagnostics + compiling itself + end to end (no longer byte-compared with `asm0`) |
+| `build.zcr` | S6b | build entry: host default target / equivalent to the two-stage build / cache does not lie / error codes / intermediate file cleanup |
+| `target.zcr` | S8a | target abstraction: user entry detects the host / low-level zincar1 stays linux / golden diagnostics / arm64 behaviour |
+| `capacity.zcr` | S9 | capacity guardrails: zincar1/zincar-ast diagnostics do not crash / stack derived from `AST_MAX` / Python reference accounting |
+| `arm64.zcr` | S8b | native macOS arm64: dynamic Mach-O / execution and `open` normalisation / Python only builds seed / zincar-as compared with `asm0/arm64asm.py` / zincar1→zincar2→zincar3 |
+| `regalloc.zcr` | S10b | leaf-function register allocation: `ra_eligible` / `ra_plan` run over 8 bench cases and the compiler's own IR; `--opt` wired into the emitter, leaf behaviour matches default/`--no-regalloc` |
+
+All suites use only the CLI, and all can be rerun unchanged after rewriting any layer.
+
+In addition the runner runs two static checks directly; they are not stage tests but **hygiene checks**:
+`tools/archcheck.zcr` (dependency direction) and `tools/capcheck.zcr` (capacity numbers exist once).
+
+**Three kinds of referee, different jobs:**
+
+| Referee | Compared against | Finds | Blind spot |
+|---|---|---|---|
+| golden | yesterday's self | regressions | things wrong from day one |
+| comparison | another implementation | divergence, ambiguity | **both wrong together** |
+| hand calculation | arithmetic/the spec itself | being wrong together | places it does not cover (so it only picks boundaries) |
+
+`selfhost` / `lex` / `parse` / `codegen` / `asm` / `loader` / `driver` / `zincaras` / `build` / `syscalls` / `target` are the second kind:
+for the same input, either both accept and agree byte-for-byte, or both reject with exactly the same position and wording.
+A single implementation cannot detect ambiguity; only two can.
+
+`codegen.zcr` / `asm.zcr` / `driver.zcr` / `zincaras.zcr` have a check no other script has: **compiling itself**.
+The former takes `compiler/gen.zcr` (4042 lines expanded) as input, and both sides generate 8946 lines of IR;
+the latter lowers the same IR into 26352 lines of assembly, plus lowering the 5463 lines of IR from `compiler/asmprint.zcr` (the backend itself)
+as well (15700 lines of assembly). These numbers grow with the implementation — trust the script
+output, do not treat the document as an assertion. `driver.zcr` goes further: zincar1 builds zincar2, zincar2 builds
+zincar3, and the three binaries must share one sha256 — that is bootstrap's only "evidence", not "it ran".
+
+Compiling itself is the cheapest stress test in the comparison set — the input size grows with the implementation automatically.
+
+`semantics.zcr` is the third kind, and the only one that can find "the spec itself has a hole". Its direct reason for existing:
+when `zcr_putn` prints the i64 minimum, machine code and interpreter both output only a `-` — two paths
+executing the same zincar source, comparison all green.
+
+Each of them depends on a "referee" tool, also under `tools/`:
+
+| Tool | Format it defines |
+|---|---|
+| `tools/dumplex.zcr` | token dump: `<line>:<column> <kind> <value>` |
+| `tools/dumpast.zcr` | AST dump: `(...)` shows structure, one node per line, argument lists in `[...]`, no indentation and no positions (size must be proportional to node count, see `capacity.zcr [4/7]`); line mapping is covered by diagnostics |
+| `tools/lexdiff.py` | lexical random differential (fixed seed) |
+| `tools/parsediff.py` | parsing mutation differential (truncate / delete a section / duplicate a section, fixed seed) |

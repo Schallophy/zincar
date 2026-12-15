@@ -1,0 +1,599 @@
+// safe.zcr — S11: the safe subset; under --safe a raw operation must sit in an unsafe context.
+//
+// Replaces tests/safe.sh. What this judge guards is not "it can compile something" but
+// **that the safety boundary really is enforced**:
+//   - safe code may use slices, indexing, len, ranges, pure arithmetic;
+//   - alloc / get* / put* / ptr / sys_read/write/open / *T indexing /
+//     struct member access / integer→pointer must all appear in an unsafe { ... } or an unsafe fn;
+//   - calling an unsafe function (including the zcr_* runtime) must also be in an unsafe block;
+//   - the parameters of a safe function may not be *T/[N]T (bare addresses); declare an unsafe fn to get a bare pointer;
+//   - the default mode (without --safe) keeps the old raw behaviour, the compiler acts as before.
+//
+// The safety check only affects "can it compile", it does not change the IR/assembly shape: the same
+// safe program produces the same code with and without --safe (compared here byte-for-byte).
+
+include "lib/suite.zcr";
+
+const CC_CAP = 4194304;   // compiler stdout (.cas)
+const AS_CAP = 1048576;   // assembler stdout (the executable image)
+const ER_CAP = 65536;     // one process's stderr
+
+// ---------------------------------------------------------------------------
+// Processes: stdout and stderr on separate pipes, so a compiler diagnostic does
+// not contaminate the .cas. Returns (exit code << 32) | stdout length and stores
+// the stderr length at stat+0.
+
+fn sf_cap(av, env, ob, oc, eb, ec, stat) i64 {
+    put64(stat, 0);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ofds) != 0) { return (127 << 32); }
+    if (sys_pipe(efds) != 0) { return (127 << 32); }
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(av), av, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    var total = 0;
+    while (total < oc) {
+        let r = sys_read(orfd, ob + total, oc - total);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ec) {
+        let r = sys_read(erfd, eb + et, ec - et);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stat, et);
+    return (code << 32) | total;
+}
+
+fn sf_argv(z1, src, x1, x2, tflag, av) i64 {
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    var k = 2;
+    if (x1 != 0) {
+        put64(av + k * 8, x1);
+        k = k + 1;
+    }
+    if (x2 != 0) {
+        put64(av + k * 8, x2);
+        k = k + 1;
+    }
+    put64(av + k * 8, tflag);
+    k = k + 1;
+    put64(av + k * 8, 0);
+    return k;
+}
+
+// Zincar → .cas into caspath; stderr into eb. Returns the exit code.
+fn sf_cc(z1, env, tflag, src, x1, x2, cas, eb, ec, stat) i64 {
+    let ob = alloc(CC_CAP);
+    let av = alloc(8 * 8);
+    sf_argv(z1, src, x1, x2, tflag, av);
+    let r = sf_cap(av, env, ob, CC_CAP - 1, eb, ec, stat);
+    let code = tst_code(r);
+    if (code == 0) {
+        if (tst_write_n(cas, ob, tst_len(r), env) != 0) { return 127; }
+    }
+    return code;
+}
+
+// .cas → executable at bin. Returns the exit code.
+fn sf_asm(zas, env, tflag, cas, bin, eb, ec, stat) i64 {
+    let ob = alloc(AS_CAP);
+    let av = alloc(5 * 8);
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    let r = sf_cap(av, env, ob, AS_CAP - 1, eb, ec, stat);
+    let code = tst_code(r);
+    if (code == 0) {
+        if (tst_write_n(bin, ob, tst_len(r), env) != 0) { return 127; }
+        if (tst_chmod_x(bin) != 0) { return 126; }
+    }
+    return code;
+}
+
+// dst = scratch + "/" + name + suffix (NUL-terminated).
+fn sf_path(dst, scratch, name, suffix) i64 {
+    var p = tst_path(dst, scratch, name);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+// "name → exit N".
+fn sf_ok_exit(st, name, got) i64 {
+    let d = alloc(512);
+    var p = tst_append(d, 0, name);
+    p = tst_append(d, p, " → exit ");
+    p = tst_append_dec(d, p, got);
+    put8(d + p, 0);
+    tst_ok(st, d);
+    return 0;
+}
+
+// "name exit N, expected W".
+fn sf_bad_exit(st, name, got, want) i64 {
+    let d = alloc(512);
+    var p = tst_append(d, 0, name);
+    p = tst_append(d, p, " exit ");
+    p = tst_append_dec(d, p, got);
+    p = tst_append(d, p, ", expected ");
+    p = tst_append_dec(d, p, want);
+    put8(d + p, 0);
+    tst_bad(st, d);
+    return 0;
+}
+
+// "name <what>: <first line of stderr>".
+fn sf_bad_detail(st, name, what, eb, el) i64 {
+    let d = alloc(1024);
+    var p = tst_append(d, 0, name);
+    p = tst_append(d, p, what);
+    p = tst_append(d, p, ": ");
+    p = tst_appendn(d, p, eb, tst_first_line(eb, tst_trim_nl(eb, el)));
+    put8(d + p, 0);
+    tst_bad(st, d);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// [2/4] compile with --safe, assemble, run, compare the exit code.
+
+fn sf_run_case(st, z1, zas, env, tflag, scratch, name, want, src) i64 {
+    let srcp = alloc(1024);
+    sf_path(srcp, scratch, name, ".zcr");
+    let casp = alloc(1024);
+    sf_path(casp, scratch, name, ".s");
+    let binp = alloc(1024);
+    sf_path(binp, scratch, name, ".bin");
+    let eb = alloc(ER_CAP);
+    let stat = alloc(16);
+    put64(stat, 0);
+    if (tst_write_str(srcp, src, env) != 0) {
+        tst_bad(st, "cannot write the fixture");
+        return 0;
+    }
+    if (sf_cc(z1, env, tflag, srcp, "--safe", 0, casp, eb, ER_CAP - 1, stat) != 0) {
+        sf_bad_detail(st, name, " compilation failed", eb, get64(stat));
+        return 0;
+    }
+    if (sf_asm(zas, env, tflag, casp, binp, eb, ER_CAP - 1, stat) != 0) {
+        sf_bad_detail(st, name, " assembly failed", eb, get64(stat));
+        return 0;
+    }
+    let rav = alloc(2 * 8);
+    put64(rav + 0, binp);
+    put64(rav + 8, 0);
+    let got = tst_run_quiet(rav, env);
+    if (got == want) {
+        sf_ok_exit(st, name, got);
+    } else {
+        sf_bad_exit(st, name, got, want);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// [3/4] compile with --safe, expect a rejection carrying msg.
+
+fn sf_reject(st, z1, env, tflag, scratch, name, msg, src) i64 {
+    let srcp = alloc(1024);
+    sf_path(srcp, scratch, name, ".zcr");
+    let eb = alloc(ER_CAP);
+    let ob = alloc(4096);
+    let stat = alloc(16);
+    put64(stat, 0);
+    if (tst_write_str(srcp, src, env) != 0) {
+        tst_bad(st, "cannot write the fixture");
+        return 0;
+    }
+    let av = alloc(8 * 8);
+    sf_argv(z1, srcp, "--safe", 0, tflag, av);
+    let r = sf_cap(av, env, ob, 4095, eb, ER_CAP - 1, stat);
+    if (tst_code(r) == 0) {
+        let d = alloc(512);
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, " was accepted (should be rejected)");
+        put8(d + p, 0);
+        tst_bad(st, d);
+        return 0;
+    }
+    if (tst_find(eb, get64(stat), msg) >= 0) {
+        let d = alloc(512);
+        var p = tst_append(d, 0, name);
+        p = tst_append(d, p, " was rejected: ");
+        p = tst_append(d, p, msg);
+        put8(d + p, 0);
+        tst_ok(st, d);
+    } else {
+        sf_bad_detail(st, name, " rejection reason is wrong", eb, get64(stat));
+    }
+    return 0;
+}
+
+// Compile an existing source with optional flags; report success/failure only.
+fn sf_compile(st, z1, env, tflag, scratch, src, x1, x2, okdesc, baddesc) i64 {
+    let cas = alloc(1024);
+    sf_path(cas, scratch, "accept", ".cas");
+    let eb = alloc(ER_CAP);
+    let stat = alloc(16);
+    put64(stat, 0);
+    let code = sf_cc(z1, env, tflag, src, x1, x2, cas, eb, ER_CAP - 1, stat);
+    if (code == 0) {
+        tst_ok(st, okdesc);
+    } else {
+        let d = alloc(1024);
+        var p = tst_append(d, 0, baddesc);
+        p = tst_append(d, p, ": ");
+        p = tst_appendn(d, p, eb, tst_first_line(eb, tst_trim_nl(eb, get64(stat))));
+        put8(d + p, 0);
+        tst_bad(st, d);
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: safe.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    tst_out("[1/4] Toolchain\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        tst_ok(st, "zincar1 / zincar-as ready");
+    } else {
+        tst_bad(st, "Tool build failed");
+        return tst_summary(st, "S11");
+    }
+
+    // --- [2/4] safe programs compile and run ---------------------------------
+    tst_out("[2/4] safe program: compile and run\n");
+
+    // Run this one independently too: batching can leave stale scope depths.
+    sf_run_case(st, z1, zas, env, tflag, scratch, "bound_arithmetic", 0,
+        "const CAP = 32;\nconst HEADER = 8;\nfn main() i64 {\n    let a: [HEADER + 2 * CAP]u8 = [];\n    a[71] = 42;\n    return len(a) != 72 || a[71] != 42 || a[0] != 0;\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "bound_size", 0,
+        "struct Pair { a: u8, b: u32 }\nconst LEN = 3;\nconst TOTAL = sizeof([LEN + 1]i16);\nfn main() i64 {\n    let a: [sizeof(Pair) + TOTAL]u8 = [];\n    return len(a) != 16 || sizeof([sizeof([LEN]i16)]u32) != 24;\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "bound_signature", 0,
+        "unsafe fn pass(a: [CAP]u8) [CAP+0]u8 { return a; }\nconst CAP = 2;\nfn main() i64 {\n    let a: [CAP]u8 = [8, 42];\n    unsafe {\n        let b: [CAP]u8 = pass(a);\n        return len(b) != 2 || b[1] != 42;\n    }\n    return 1;\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "array_shadow", 42,
+        "fn main() i64 { let a = 21; if (a == 21) { let a: [2]i32 = [a, a*2]; return a[1]; } return 1; }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "array_order", 0,
+        "fn next(s: []i16) i16 { s[0] = s[0] + 1; return s[0]; }\nfn main() i64 {\n    let seq: [1]i16 = [];\n    let a: [3]i16 = [next(seq), next(seq), next(seq),];\n    return seq[0] != 3 || a[0] != 1 || a[1] != 2 || a[2] != 3;\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "array_zero", 0,
+        "fn main() i64 {\n    for (var j = 0; j < 3; j = j + 1) {\n        let buf: [4096]u8 = [];\n        if (buf[0] != 0 || buf[2026] != 0 || buf[4095] != 0) { return 1; }\n        buf[0] = 1; buf[2026] = 2; buf[4095] = 3;\n    }\n    return 0;\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "array_mixed", 0,
+        "fn main() i64 {\n    let n = 65535;\n    let a: [2]i16 = [-32768, n];\n    let b: [2]u32 = [4294967295, 0];\n    let f: [3]bool = [n, 0, 1];\n    return a[0] != -32768 || a[1] != -1 || b[0] != 4294967295 || b[1] != 0 || f[0] != 1 || f[1] || !f[2];\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "array_alias", 0,
+        "fn main() i64 {\n    var a: [2]i64 = [42, 1];\n    let b: [2]i64 = a;\n    let v: []i64 = b;\n    let other: [2]i64 = [];\n    a = other;\n    a[1] = 9; v[1] = 2;\n    return b[0] != 42 || b[1] != 2 || other[0] != 0 || other[1] != 9;\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "array_strings", 0,
+        "fn main() i64 {\n    let names: [3]str = [\"Ada\", 0, \"Zincar\"];\n    let s: []str = names;\n    let z: [2]str = [];\n    return s[0] != \"Ada\" || len(s[1]) != 0 || s[2] != \"Zincar\" || len(z[1]) != 0;\n}\n");
+
+    sf_run_case(st, z1, zas, env, tflag, scratch, "slice_typed_array", 0,
+        "fn head(s: []str) str { return s[0]; }\nfn window(s: []str) []str { return s[1..3]; }\nfn main() i64 { let labels: [3]str = [\"a\", \"b\", \"c\"]; let mid = window(labels); return head(mid) != \"b\" || mid[1] != \"c\"; }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "slice_typed_empty", 0,
+        "fn none() []str { return 0; }\nfn main() i64 { var view: []bool = 0; let x: []str = none(); let d: [1]bool = [true]; view = d[0..0]; return len(view) + len(x); }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "slice_explicit_bits", 0,
+        "fn main() i64 { let x: [2]i16 = [-1, -32768]; var a: []u16 = 0; unsafe { a = x; } return a[0] != 65535 || a[1] != 32768; }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "slice_typed_returns", 0,
+        "fn copy(s: []i32) []i32 { return s; }\nfn first(a: []i32) []i32 { return copy(a)[0..1]; }\nfn main() i64 { let x: [2]i32 = [-8, 9]; let a = first(x); return len(a) != 1 || a[0] != -8; }\n");
+
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_slice", 195,
+        "fn sum(s: []u8) i64 {\n    var r = 0;\n    for (var i = 0; i < len(s); i = i + 1) { r = r + s[i]; }\n    return r;\n}\nfn main() i64 { let s: []u8 = \"ab\"; return sum(s); }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_i16_slice", 0,
+        "fn first(s: []i16) i64 { return s[0]; }\nfn main() i64 {\n    var s: []i16 = 0;\n    unsafe { let a: [3]i16 = alloc(6); s = a; }\n    s[1] = -312;\n    return first(s[1..3]) + 312;\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_null_ptr", 7,
+        "fn main() i64 { var p: *u8 = 0; p = 0; if (p == 0) { return 7; } return 0; }\n");
+
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_unsafe_block", 7,
+        "fn main() i64 {\n    var r = 0;\n    unsafe { let s: []u8 = alloc(4); s[0] = 7; r = s[0]; }\n    return r;\n}\n");
+
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_unsafe_fn", 4,
+        "unsafe fn raw() []u8 { return alloc(4); }\nfn main() i64 { var r = 0; unsafe { let s: []u8 = raw(); r = len(s); } return r; }\n");
+
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_syscall", 0,
+        "fn main() i64 { unsafe { sys_write(1, \"x\", 1); } return 0; }\n");
+
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_ce_prefix", 1,
+        "fn zcr_raw() i64 { return 1; }\nfn main() i64 { var r = 0; unsafe { r = zcr_raw(); } return r; }\n");
+
+    // A safe function may return a slice that belongs to the caller; the frame rule must not
+    // reject ownership it cannot see.
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_slice_return", 4,
+        "fn pass(s: []u8) []u8 { return s; }\nfn main() i64 { let r = pass(\"abcd\"); return len(r); }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_slice_subreturn", 2,
+        "fn tail(s: []u8) []u8 { return s[1..3]; }\nfn main() i64 { let r = tail(\"abcd\"); return len(r); }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_slice_alias_return", 4,
+        "fn alias(s: []u8) []u8 { let t = s; return t; }\nfn main() i64 { let r = alias(\"abcd\"); return len(r); }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_slice_literal_return", 3,
+        "fn lit() []u8 { return \"abc\"; }\nfn main() i64 { let r = lit(); return len(r); }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_slice_call_return", 4,
+        "fn inner(s: []u8) []u8 { return s; }\nfn outer(s: []u8) []u8 { return inner(s); }\nfn main() i64 { let r = outer(\"abcd\"); return len(r); }\n");
+    // unsafe { ... } stays the explicit escape hatch. len() only reads the length; the dangling
+    // bytes are not touched.
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_unsafe_return_escape", 4,
+        "fn raw() []u8 {\n    unsafe { let a: []u8 = alloc(4); return a; }\n}\nfn main() i64 { let r = raw(); return len(r); }\n");
+    // Return a tagged value through another call. The tag is the third
+    // declared variant; the selector and both payloads must run once.
+    sf_run_case(st, z1, zas, env, tflag, scratch, "enum_order", 42,
+        "enum R { None, Ok(i64), Err(i64, i64) }\nvar n = 0;\nfn tick() i64 { n = n + 1; return n; }\nfn make(x:i64) R { if (x == 1) { return R.Err(tick(), tick()); } else { return R.None(); } }\nfn sys_forward(x:R) R { let copy:R = x; return copy; }\nfn main() { match (sys_forward(make(tick()))) { case Ok(x) { return 1; } case Err(x,y) { if (n == 3 && x == 2 && y == 3) { return 42; } } case None() { return 2; } } return 3; }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "enum_layout", 42,
+        "enum Flag { Off, On }\nenum Num { Value(i8) }\nstruct Box { x:i64 }\nenum R { Num(i64), Err(i64, str) }\nfn main() { if (sizeof(Flag)!=8 || sizeof(Num)!=16 || sizeof(Box)!=8 || sizeof(R)!=24) { return 1; } let x = 43; match (Flag.On()) { case On() { match (Num.Value(-1)) { case Value(x) { if (x != -1) { return 2; } } } } case Off() { return 3; } } return x-1; }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "enum_forward", 42,
+        "enum R { A(i64), B(i64) }\nfn swap(r:R) R { match (r) { case A(x) { return R.B(x); } case B(x) { return R.A(x); } } }\nfn main() { var sum=0; for (var i=0; i<4; i=i+1) { match (swap(R.A(i))) { case A(x) { break; } case B(x) { sum=sum+x; continue; } } } return sum*7; }\n");
+
+    // safe only affects the checks, not the code: identical compiler output.
+    {
+        let par = alloc(1024);
+        tst_path(par, scratch, "parity.zcr");
+        if (tst_write_str(par, "fn main() i64 { return 42; }\n", env) != 0) {
+            tst_bad(st, "cannot write the parity fixture");
+        } else {
+            let b1 = alloc(65536);
+            let b2 = alloc(65536);
+            let eb = alloc(ER_CAP);
+            let stat = alloc(16);
+            put64(stat, 0);
+            let av = alloc(8 * 8);
+            sf_argv(z1, par, "--safe", 0, tflag, av);
+            let r1 = sf_cap(av, env, b1, 65535, eb, ER_CAP - 1, stat);
+            sf_argv(z1, par, 0, 0, tflag, av);
+            let r2 = sf_cap(av, env, b2, 65535, eb, ER_CAP - 1, stat);
+            if (tst_code(r1) == 0 && tst_code(r2) == 0 &&
+                tst_eq(b1, tst_len(r1), b2, tst_len(r2)) != 0) {
+                tst_ok(st, "safe / raw outputs are identical (checks do not modify code)");
+            } else {
+                tst_bad(st, "safe / raw artifacts differ");
+            }
+        }
+    }
+
+    // --- [3/4] rejections ----------------------------------------------------
+    tst_out("[3/4] raw operations that safe mode must reject\n");
+
+    sf_reject(st, z1, env, tflag, scratch, "enum_empty", "empty enum",
+        "enum R {}\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_dup", "duplicate enum variant",
+        "enum R { A, A }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_wide", "at most two enum payloads",
+        "enum R { A(i64, i64, i64) }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_slice", "enum payload must be scalar",
+        "enum R { A([]u8) }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_nested", "enum payload must be scalar",
+        "enum R { A(R) }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_missing", "missing match arm B",
+        "enum R { A, B } fn f(r:R) { match (r) { case A() {} } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_duplicate", "duplicate match arm",
+        "enum R { A } fn f(r:R) { match (r) { case A() {} case A() {} } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_unknown", "unknown enum variant B",
+        "enum R { A } fn f(r:R) { match (r) { case B() {} } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_wrong_arm", "wrong payload count",
+        "enum R { A(i64) } fn f(r:R) { match (r) { case A() {} } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_wrong_ctor", "wrong payload count",
+        "enum R { A(i64) } fn f() R { return R.A(1,2); }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_variant", "unknown enum variant B",
+        "enum R { A } fn f() R { return R.B(); }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_type", "enum payload type mismatch",
+        "enum R { A(i64) } fn f() R { return R.A(\"x\"); }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_pointer", "enum payload type mismatch",
+        "struct A {} struct B {} enum R { P(*A) } fn f() R { let b:*B=0; return R.P(b); }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_nominal", "enum type mismatch",
+        "enum R { A } enum Q { A } fn f() R { return Q.A(); }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_int", "match requires an enum",
+        "fn f() { match (1) { case A() {} } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_scope", "undefined variable x",
+        "enum R { A(i64), B } fn f(r:R) { match (r) { case A(x) {} case B() { return x; } } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_binders", "duplicate definition",
+        "enum R { A(i64, i64) } fn f(r:R) { match (r) { case A(x,x) {} } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_raw", "enum is not a scalar",
+        "enum R { A } unsafe fn f(r:R) { return r; }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_mut", "enum bindings require let",
+        "enum R { A } fn f() { var x = R.A(); }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_missing_return", "may not fall through",
+        "enum R { A } fn f(x:i64) R { if(x) {return R.A();} }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_escape", "points into this function's own alloc",
+        "enum R { P(*u8) } fn f() R { var p:*u8=0; unsafe {p=alloc(8);} let x = R.P(p); return x; }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_arm_escape", "points into this function's own alloc",
+        "enum R { P(*u8) } fn f() *u8 { var p:*u8=0; unsafe {p=alloc(8);} match (R.P(p)) { case P(x) { return x; } } }\nfn main() { return 0; }\n");
+
+    sf_reject(st, z1, env, tflag, scratch, "bound_raw_param", "is a raw pointer/array",
+        "const N = 4;\nfn take(a: [N]u8) i64 { return len(a); }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "bound_alias_escape", "points into this function's own alloc",
+        "const N = 2;\nfn leak() []u8 { let a: [2 * N]u8 = []; let b: [4]u8 = a; return b; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "bound_resize", "reinterpret as fixed array",
+        "const N = 2;\nfn main() i64 { let a: [N]u8 = []; let b: [N+1]u8 = a; return b[N]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "array_int", "reinterpret as fixed array",
+        "fn main() i64 { let a: [4]i16 = 1; return a[0]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "array_null", "reinterpret as fixed array",
+        "fn main() i64 { let a: [4]i16 = 0; return a[0]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "array_resize", "reinterpret as fixed array",
+        "fn main() i64 { let a: [2]u8 = []; let b: [4]u8 = a; return b[3]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "array_widen", "reinterpret as fixed array",
+        "fn main() i64 { let a: [2]u8 = []; let b: [2]i64 = a; return b[1]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "array_rebind", "reinterpret as fixed array",
+        "fn main() i64 { var a: [2]i16 = []; a = 0; return a[0]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "array_raw_ret", "cannot return a raw array",
+        "fn fake() [3]u8 { return 0; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "array_escape", "points into this function's own alloc",
+        "fn leak() []i16 { let a: [2]i16 = [2, 4]; return a[1..2]; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "array_alias_escape", "points into this function's own alloc",
+        "fn leak() []u8 { let a: [4]u8 = []; let b: [4]u8 = a; return b; }\nfn main() i64 { return 0; }\n");
+
+    sf_reject(st, z1, env, tflag, scratch, "slice_string_view", "cannot view",
+        "fn main() i64 { let a: [1]i64 = [0]; let names: []str = a; return len(names); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "slice_rebind", "cannot view",
+        "fn main() i64 { let a: [1]str = [\"small\"]; var out: []u64 = 0; out = a; return len(out); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "slice_signed_range", "cannot view",
+        "fn main() i64 { let a: [2]u16 = [3, 4]; let b: []i16 = a[0..2][0..1]; return b[0]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "slice_bool_arg", "cannot view",
+        "fn count(s: []bool) i64 { return len(s); }\nfn main() i64 { let a: [1]u8 = [2]; return count(a); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "slice_return_signed", "cannot view",
+        "fn widen(s: []i32) []u32 { return s; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "slice_call_signed", "cannot view",
+        "fn identity(s: []i32) []i32 { return s; }\nfn main() i64 { let a: [2]i32 = [3, 4]; let x: []u32 = identity(a); return x[0]; }\n");
+
+    sf_reject(st, z1, env, tflag, scratch, "reject_alloc", "unsafe alloc",
+        "fn main() i64 { let s: []u8 = alloc(4); return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_ptr", "raw pointer subscript",
+        "fn main() i64 { let s: []u8 = \"x\"; return ptr(s)[0]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_get", "raw built-in",
+        "fn getp() *u8 { unsafe { let s: []u8 = \"x\"; return ptr(s); } }\nfn main() i64 { let p = getp(); return get64(p); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_raw_index", "raw pointer subscript",
+        "fn getp() *u8 { unsafe { let s: []u8 = \"x\"; return ptr(s); } }\nfn main() i64 { let p = getp(); return p[0]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_raw_i32", "raw pointer subscript",
+        "fn main() i64 { let p: *i32 = 0; return p[0]; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_member", "struct member access",
+        "struct P { a: i64 }\nfn getp() *P { unsafe { return alloc(8); } }\nfn main() i64 { let p = getp(); return p.a; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_sys", "raw built-in",
+        "fn main() i64 { sys_write(1, \"x\", 1); return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_mem_alloc", "raw built-in",
+        "fn main() i64 { return sys_mem_alloc(4096); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_mem_free", "raw built-in",
+        "fn main() i64 { return sys_mem_free(0, 4096); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_reinterpret", "reinterpret integer as pointer",
+        "fn main() i64 { let p: *u8 = 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_unsafe_call", "unsafe function",
+        "unsafe fn raw() i64 { return 1; }\nfn main() i64 { return raw(); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_ce_call", "unsafe function",
+        "fn zcr_raw() i64 { return 1; }\nfn main() i64 { return zcr_raw(); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_type_init", "cannot initialize i64 with str",
+        "fn main() i64 { let x: i64 = \"abc\"; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_type_init_str", "cannot initialize str with i64",
+        "fn main() i64 { let s: str = 42; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_type_arg", "argument 1 of take expects i64, got str",
+        "fn take(x: i64) i64 { return x; }\nfn main() i64 { return take(\"abc\"); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_type_ret", "cannot return str from a function returning i64",
+        "fn f() i64 { return \"abc\"; }\nfn main() i64 { return f(); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_type_assign", "cannot assign i64 to str",
+        "fn main() i64 { var s: str = \"abc\"; s = 42; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_safe_ptr_param", "raw pointer/array",
+        "fn take(p: *u8) i64 { return 0; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_safe_array_param", "raw pointer/array",
+        "fn take(a: [4]i64) i64 { return 0; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_unsafe_ptr_call", "unsafe function",
+        "unsafe fn raw(p: *u8) i64 { return 0; }\nfn main() i64 { return raw(0); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_return_raw_addr", "points into this function's own alloc",
+        "fn leak() i64 { var p = 0; unsafe { p = alloc(40); } let alias = p; return alias + 8; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_return_ptr", "points into this function's own alloc",
+        "fn leak() *u8 { var p: *u8 = 0; unsafe { let s: []u8 = alloc(4); p = ptr(s); } return p; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_return_borrow_call", "points into this function's own alloc",
+        "fn same(s: []u8) []u8 { return s; }\nfn leak() []u8 { var s: []u8 = 0; unsafe { s = alloc(4); } return same(s); }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_global_raw_addr", "storing an address from this function's own alloc",
+        "var g = 0;\nfn main() i64 { var p = 0; unsafe { p = alloc(8); } g = p; return 0; }\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_alloc_scalar", 7,
+        "fn main() i64 { var p = 0; unsafe { p = alloc(8); put64(p, 7); } if (p == 0) { return 1; } var v = 0; unsafe { v = get64(p); } return v; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_return_alloc", "points into this function's own alloc",
+        "fn leak() []u8 {\n    var a: []u8 = 0;\n    unsafe { a = alloc(4); }\n    return a;\n}\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_return_alias", "points into this function's own alloc",
+        "fn leak() []u8 {\n    var a: []u8 = 0;\n    unsafe { a = alloc(4); }\n    let b = a;\n    return b;\n}\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_return_subslice", "points into this function's own alloc",
+        "fn leak() []u8 {\n    var a: []u8 = 0;\n    unsafe { a = alloc(4); }\n    return a[0..2];\n}\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_return_assigned", "points into this function's own alloc",
+        "fn leak(s: []u8) []u8 {\n    var t = s;\n    unsafe { t = alloc(4); }\n    return t;\n}\nfn main() i64 { return 0; }\n");
+    {
+        let sp_src = alloc(1024);
+        tst_path(sp_src, scratch, "slice_param.zcr");
+        if (tst_write_str(sp_src, "fn take(s: []u8) i64 { return len(s); }\nfn main() i64 { return take(\"x\"); }\n", env) != 0) {
+            tst_bad(st, "cannot write the slice-parameter fixture");
+        } else {
+            sf_compile(st, z1, env, tflag, scratch, sp_src, "--safe", 0,
+                "The safe function can take []T parameters ('x' is not a fake pointer)",
+                "[]T type parameter was incorrectly blocked");
+        }
+        let tu = alloc(1024);
+        tst_path(tu, scratch, "type_unsafe.zcr");
+        if (tst_write_str(tu, "fn main() i64 { var s: str = 0; var x: i64 = 0; unsafe { let y: i64 = \"abc\"; let t: str = 42; x = \"abc\"; s = 42; } return 0; }\n", env) != 0) {
+            tst_bad(st, "cannot write the type-unsafe fixture");
+        } else {
+            sf_compile(st, z1, env, tflag, scratch, tu, "--safe", 0,
+                "unsafe { } allows string/non-string reinterpretation",
+                "unsafe { } did not disable the type check");
+        }
+        let up_src = alloc(1024);
+        tst_path(up_src, scratch, "unsafe_param.zcr");
+        if (tst_write_str(up_src, "unsafe fn raw(p: *u8) i64 { return 0; }\nfn main() i64 { return 0; }\n", env) != 0) {
+            tst_bad(st, "cannot write the unsafe-parameter fixture");
+        } else {
+            sf_compile(st, z1, env, tflag, scratch, up_src, "--safe", 0,
+                "unsafe fn may have *T parameters (the caller still needs unsafe)",
+                "The *T parameter of an unsafe fn was incorrectly blocked");
+        }
+    }
+
+    // --- [4/4] default mode stays raw ---------------------------------------
+    tst_out("[4/4] Default mode remains raw; pure safe examples can be compiled\n");
+
+    {
+        let ra = alloc(1024);
+        sf_path(ra, scratch, "reject_alloc", ".zcr");
+        sf_compile(st, z1, env, tflag, scratch, ra, 0, 0,
+            "Without --safe, alloc can still be compiled as usual (opt-in)",
+            "default mode incorrectly blocked alloc");
+    }
+    sf_compile(st, z1, env, tflag, scratch, "examples/fib.zcr", "--safe", 0,
+        "examples/fib.zcr compiles under --safe",
+        "fib failed under --safe");
+    {
+        let ss = alloc(1024);
+        sf_path(ss, scratch, "safe_slice", ".zcr");
+        sf_compile(st, z1, env, tflag, scratch, ss, "--safe", "--opt",
+            "--safe and --opt can be combined",
+            "--safe --opt failed");
+    }
+    {
+        let fr = alloc(1024);
+        sf_path(fr, scratch, "reject_return_alloc", ".zcr");
+        sf_compile(st, z1, env, tflag, scratch, fr, 0, 0,
+            "Without --safe, a frame slice may still be returned (the rule is opt-in)",
+            "default mode incorrectly applied the frame rule");
+    }
+
+    return tst_summary(st, "S11");
+}

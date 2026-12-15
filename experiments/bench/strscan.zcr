@@ -1,0 +1,86 @@
+// strscan.zcr — byte scanning, in the shape of wc: one fixed buffer, counting lines/words/bytes per byte.
+//
+// The buffer is filled by a deterministic pattern (no file reads, to avoid I/O noise): scan once to
+// print the counts, then scan 255 more times to accumulate a checksum so the scan enters the timed region.
+
+include "../../lib/io.zcr";
+
+const CAP = 65536;
+
+struct WC {
+    lines: i64,
+    words: i64,
+    bytes: i64
+}
+
+fn fill(buf: *u8, n) {
+    var i = 0;
+    while (i < n) {
+        let v = (i * 37 + 11) % 101;
+        var b = 0;
+        if (v < 10) {
+            b = 32;                       // space
+        } else if (v < 12) {
+            b = 10;                       // newline
+        } else if (v < 14) {
+            b = 9;                        // tab
+        } else {
+            b = 97 + (v % 26);            // 'a'..'z'
+        }
+        buf[i] = b;
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn scan(buf: *u8, n, out: *WC) {
+    out.lines = 0;
+    out.words = 0;
+    out.bytes = 0;
+    var i = 0;
+    var inword = 0;
+    while (i < n) {
+        let c = buf[i];
+        out.bytes = out.bytes + 1;
+        if (c == 10) {
+            out.lines = out.lines + 1;
+        }
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            inword = 0;
+        } else {
+            if (inword == 0) {
+                out.words = out.words + 1;
+                inword = 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn main() i64 {
+    let buf: *u8 = alloc(CAP);
+    fill(buf, CAP);
+
+    let one: *WC = alloc(24);
+    scan(buf, CAP, one);
+
+    var acc = 0;
+    var r = 0;
+    while (r < 255) {
+        scan(buf, CAP, one);
+        acc = acc + one.bytes + one.words * 3 + one.lines * 7;
+        r = r + 1;
+    }
+
+    zcr_print("wc bytes=");
+    zcr_putn(one.bytes);
+    zcr_print(" lines=");
+    zcr_putn(one.lines);
+    zcr_print(" words=");
+    zcr_putn(one.words);
+    zcr_print(" acc=");
+    zcr_putn(acc);
+    zcr_println("");
+    return 0;
+}

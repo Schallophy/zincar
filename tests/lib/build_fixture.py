@@ -1,0 +1,31 @@
+"""Run the CLI build suite in a private source tree."""
+
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+SOURCE_DIRS = (
+    "asm0", "bin", "bootstrap", "cc", "compiler", "examples",
+    "ir", "lib", "limits", "rt", "seed", "tests", "tools",
+)
+
+
+def main():
+    executable, tools, scratch, *suite_args = sys.argv[1:]
+    root = Path.cwd()
+    with tempfile.TemporaryDirectory(prefix="build-tree-", dir=scratch) as directory:
+        fixture = Path(directory)
+        ignore = shutil.ignore_patterns("__pycache__")
+        for name in SOURCE_DIRS:
+            shutil.copytree(root / name, fixture / name, ignore=ignore)
+        shutil.copy2(root / "bootstrap.lock", fixture / "bootstrap.lock")
+        return subprocess.run(
+            [executable, tools, scratch, *suite_args], cwd=fixture
+        ).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

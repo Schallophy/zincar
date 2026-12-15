@@ -1,0 +1,23 @@
+// Measure the span of a window of signed 16-bit samples without copying it.
+const SAMPLE_COUNT = 5;
+struct Stats { low: i16, high: i16, span: u32 }
+
+fn measure(samples: []i16, out: *Stats) {
+    if (len(samples) == 0) { panic("empty window"); }
+    out.low = samples[0];
+    out.high = samples[0];
+    for (var i = 1; i < len(samples); i = i + 1) {
+        if (samples[i] < out.low) { out.low = samples[i]; }
+        if (samples[i] > out.high) { out.high = samples[i]; }
+    }
+    // The difference can exceed 32767 even though each sample fits in i16.
+    out.span = out.high - out.low;
+}
+
+fn main() i64 {
+    let data: [SAMPLE_COUNT]i16 = [-32768, 30, -12, 5, 32767];
+
+    let result: *Stats = alloc(sizeof(Stats));
+    measure(data[1..SAMPLE_COUNT - 1], result);
+    return result.span; // 30 - (-12) = 42
+}

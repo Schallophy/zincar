@@ -1,0 +1,497 @@
+// Shared JSON parser for the real-project command-line examples.
+module jsonparse;
+import "jsonchars.zcr";
+
+const NODE_SIZE = 40;
+const MAX_DEPTH = 256;
+const VALIDATION_ARENA_CAP = 8388608;
+
+pub const T_NULL  = 0;
+pub const T_FALSE = 1;
+pub const T_TRUE  = 2;
+pub const T_NUM   = 3;
+pub const T_STR   = 4;
+pub const T_ARR   = 5;
+pub const T_OBJ   = 6;
+pub const T_PAIR  = 7;
+
+// Parse-error kinds. The error text is part of the contract; both sides share this table.
+const E_END      = 1;
+const E_CHAR     = 2;
+const E_LITERAL  = 3;
+const E_KEY      = 4;
+const E_COLON    = 5;
+const E_COMMA_O  = 6;
+const E_COMMA_A  = 7;
+const E_CONTROL  = 8;
+const E_ESCAPE   = 9;
+const E_UNICODE  = 10;
+const E_NUMBER   = 11;
+const E_FLOAT    = 12;
+const E_TRAILING = 13;
+const E_DEPTH    = 14;
+const E_OOM      = 15;
+
+pub struct Node {
+    tag: i64,
+    text: []u8,
+    val: *self::Node,
+    next: *self::Node
+}
+
+struct Parser {
+    src: []u8,
+    pos: i64,
+    arena: []u8,
+    used: i64,
+    err_pos: i64,
+    err_kind: i64
+}
+
+fn err_msg(k: i64) str {
+    if (k == self::E_END)      { return "unexpected end of input"; }
+    if (k == self::E_CHAR)     { return "unexpected character"; }
+    if (k == self::E_LITERAL)  { return "invalid literal"; }
+    if (k == self::E_KEY)      { return "expected string key"; }
+    if (k == self::E_COLON)    { return "expected ':'"; }
+    if (k == self::E_COMMA_O)  { return "expected ',' or '}'"; }
+    if (k == self::E_COMMA_A)  { return "expected ',' or ']'"; }
+    if (k == self::E_CONTROL)  { return "control character in string"; }
+    if (k == self::E_ESCAPE)   { return "invalid escape"; }
+    if (k == self::E_UNICODE)  { return "invalid \\u escape"; }
+    if (k == self::E_NUMBER)   { return "invalid number"; }
+    if (k == self::E_FLOAT)    { return "floats are not supported"; }
+    if (k == self::E_TRAILING) { return "trailing data"; }
+    if (k == self::E_DEPTH)    { return "nesting too deep"; }
+    if (k == self::E_OOM)      { return "out of memory"; }
+    return "unknown error";
+}
+
+// The private tree builder borrows arena storage. Mark its raw pointer
+// contract explicitly so an importer can be compiled with --safe without
+// implying the tree operations themselves are checked.
+unsafe fn fail(p: *self::Parser, kind: i64, pos: i64) *self::Node {
+    p.err_kind = kind;
+    p.err_pos = pos;
+    return 0;
+}
+
+unsafe fn skip_ws(p: *self::Parser) {
+    while (p.pos < len(p.src)) {
+        let c = p.src[p.pos];
+        if (jsonchars::is_ws(c) == 0) {
+            return 0;
+        }
+        p.pos = p.pos + 1;
+    }
+    return 0;
+}
+
+// Slice a node out of the arena. Align to 8 bytes; return 0 when out of bounds.
+unsafe fn new_node(p: *self::Parser, tag: i64) *self::Node {
+    let u = (p.used + 7) & (0 - 8);
+    if (u + self::NODE_SIZE > len(p.arena)) {
+        return self::fail(p, self::E_OOM, p.pos);
+    }
+    p.used = u + self::NODE_SIZE;
+    let n: *self::Node = ptr(p.arena) + u;
+    n.tag = tag;
+    n.text = p.arena[0..0];
+    n.val = 0;
+    n.next = 0;
+    return n;
+}
+
+// ---------------------------------------------------------------- parsing
+
+unsafe fn parse_literal(p: *self::Parser, word: str, wl: i64, tag: i64) *self::Node {
+    var i = 0;
+    while (i < wl) {
+        if (p.pos + i >= len(p.src)) {
+            return self::fail(p, self::E_END, len(p.src));
+        }
+        if (p.src[p.pos + i] != get8(word + i)) {
+            return self::fail(p, self::E_LITERAL, p.pos + i);
+        }
+        i = i + 1;
+    }
+    p.pos = p.pos + wl;
+    return self::new_node(p, tag);
+}
+
+unsafe fn parse_number(p: *self::Parser) *self::Node {
+    let start = p.pos;
+    if (p.pos < len(p.src) && p.src[p.pos] == 45) {
+        p.pos = p.pos + 1;
+    }
+    if (p.pos >= len(p.src)) {
+        return self::fail(p, self::E_NUMBER, len(p.src));
+    }
+    let c = p.src[p.pos];
+    if (c == 48) {
+        p.pos = p.pos + 1;
+        if (p.pos < len(p.src) && jsonchars::is_digit(p.src[p.pos])) {
+            return self::fail(p, self::E_NUMBER, p.pos);
+        }
+    } else if (c >= 49 && c <= 57) {
+        p.pos = p.pos + 1;
+        while (p.pos < len(p.src) && jsonchars::is_digit(p.src[p.pos])) {
+            p.pos = p.pos + 1;
+        }
+    } else {
+        return self::fail(p, self::E_NUMBER, p.pos);
+    }
+    if (p.pos < len(p.src)) {
+        let d = p.src[p.pos];
+        if (d == 46 || d == 101 || d == 69) {
+            return self::fail(p, self::E_FLOAT, p.pos);
+        }
+    }
+    let n = self::new_node(p, self::T_NUM);
+    if (n == 0) {
+        return 0;
+    }
+    n.text = p.src[start..p.pos];
+    return n;
+}
+
+// First scan to the closing quote and validate escapes, then slice an arena segment of the raw length and decode.
+// This way \uXXXX (6 source bytes -> at most 4 UTF-8 bytes) cannot blow up the allocation.
+unsafe fn scan_string(p: *self::Parser) i64 {
+    var i = p.pos + 1;
+    while (i < len(p.src)) {
+        let c = p.src[i];
+        if (c == 34) {
+            return i + 1;
+        }
+        if (c < 32) {
+            p.err_kind = self::E_CONTROL;
+            p.err_pos = i;
+            return 0 - 1;
+        }
+        if (c == 92) {
+            i = i + 1;
+            if (i >= len(p.src)) {
+                p.err_kind = self::E_END;
+                p.err_pos = len(p.src);
+                return 0 - 1;
+            }
+            let e = p.src[i];
+            if (e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116) {
+                i = i + 1;
+            } else if (e == 117) {
+                var k = 1;
+                while (k <= 4) {
+                    if (i + k >= len(p.src)) {
+                        p.err_kind = self::E_END;
+                        p.err_pos = len(p.src);
+                        return 0 - 1;
+                    }
+                    if (jsonchars::hexval(p.src[i + k]) < 0) {
+                        p.err_kind = self::E_UNICODE;
+                        p.err_pos = i + k;
+                        return 0 - 1;
+                    }
+                    k = k + 1;
+                }
+                i = i + 5;
+            } else {
+                p.err_kind = self::E_ESCAPE;
+                p.err_pos = i;
+                return 0 - 1;
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    p.err_kind = self::E_END;
+    p.err_pos = len(p.src);
+    return 0 - 1;
+}
+
+unsafe fn hex4(p: *self::Parser, at: i64) i64 {
+    let a = jsonchars::hexval(p.src[at]);
+    let b = jsonchars::hexval(p.src[at + 1]);
+    let c = jsonchars::hexval(p.src[at + 2]);
+    let d = jsonchars::hexval(p.src[at + 3]);
+    return a * 4096 + b * 256 + c * 16 + d;
+}
+
+unsafe fn put_utf8(p: *self::Parser, at: i64, cp: i64) i64 {
+    let a = p.arena;
+    if (cp < 128) {
+        a[at] = cp;
+        return at + 1;
+    }
+    if (cp < 2048) {
+        a[at] = 192 + (cp >> 6);
+        a[at + 1] = 128 + (cp & 63);
+        return at + 2;
+    }
+    if (cp < 65536) {
+        a[at] = 224 + (cp >> 12);
+        a[at + 1] = 128 + ((cp >> 6) & 63);
+        a[at + 2] = 128 + (cp & 63);
+        return at + 3;
+    }
+    a[at] = 240 + (cp >> 18);
+    a[at + 1] = 128 + ((cp >> 12) & 63);
+    a[at + 2] = 128 + ((cp >> 6) & 63);
+    a[at + 3] = 128 + (cp & 63);
+    return at + 4;
+}
+
+unsafe fn parse_string(p: *self::Parser) *self::Node {
+    let end = self::scan_string(p);
+    if (end < 0) {
+        return 0;
+    }
+    let raw_start = p.pos + 1;
+    let raw_len = end - 1 - raw_start;
+    let base = p.used;
+    if (base + raw_len > len(p.arena)) {
+        return self::fail(p, self::E_OOM, p.pos);
+    }
+    p.used = base + raw_len;
+    var r = raw_start;
+    var w = base;
+    while (r < end - 1) {
+        let c = p.src[r];
+        if (c != 92) {
+            p.arena[w] = c;
+            w = w + 1;
+            r = r + 1;
+        } else {
+            let e = p.src[r + 1];
+            if (e == 34) {
+                p.arena[w] = 34;
+                w = w + 1;
+                r = r + 2;
+            } else if (e == 92) {
+                p.arena[w] = 92;
+                w = w + 1;
+                r = r + 2;
+            } else if (e == 47) {
+                p.arena[w] = 47;
+                w = w + 1;
+                r = r + 2;
+            } else if (e == 98) {
+                p.arena[w] = 8;
+                w = w + 1;
+                r = r + 2;
+            } else if (e == 102) {
+                p.arena[w] = 12;
+                w = w + 1;
+                r = r + 2;
+            } else if (e == 110) {
+                p.arena[w] = 10;
+                w = w + 1;
+                r = r + 2;
+            } else if (e == 114) {
+                p.arena[w] = 13;
+                w = w + 1;
+                r = r + 2;
+            } else if (e == 116) {
+                p.arena[w] = 9;
+                w = w + 1;
+                r = r + 2;
+            } else {
+                let esc_at = r;
+                let hi = self::hex4(p, r + 2);
+                r = r + 6;
+                var cp = hi;
+                if (hi >= 55296 && hi <= 56319) {
+                    if (r + 5 >= end || p.src[r] != 92 || p.src[r + 1] != 117) {
+                        return self::fail(p, self::E_UNICODE, esc_at);
+                    }
+                    let lo = self::hex4(p, r + 2);
+                    if (lo < 56320 || lo > 57343) {
+                        return self::fail(p, self::E_UNICODE, esc_at);
+                    }
+                    cp = 65536 + (hi - 55296) * 1024 + (lo - 56320);
+                    r = r + 6;
+                } else if (hi >= 56320 && hi <= 57343) {
+                    return self::fail(p, self::E_UNICODE, esc_at);
+                }
+                w = self::put_utf8(p, w, cp);
+            }
+        }
+    }
+    let n = self::new_node(p, self::T_STR);
+    if (n == 0) {
+        return 0;
+    }
+    n.text = p.arena[base..w];
+    p.pos = end;
+    return n;
+}
+
+unsafe fn parse_array(p: *self::Parser, depth: i64) *self::Node {
+    p.pos = p.pos + 1;
+    let node = self::new_node(p, self::T_ARR);
+    if (node == 0) {
+        return 0;
+    }
+    self::skip_ws(p);
+    if (p.pos >= len(p.src)) {
+        return self::fail(p, self::E_END, len(p.src));
+    }
+    if (p.src[p.pos] == 93) {
+        p.pos = p.pos + 1;
+        return node;
+    }
+    var last: *self::Node = 0;
+    while (1) {
+        let child = self::parse_value(p, depth + 1);
+        if (child == 0) {
+            return 0;
+        }
+        if (last == 0) {
+            node.val = child;
+        } else {
+            last.next = child;
+        }
+        last = child;
+        self::skip_ws(p);
+        if (p.pos >= len(p.src)) {
+            return self::fail(p, self::E_END, len(p.src));
+        }
+        let c = p.src[p.pos];
+        if (c == 44) {
+            p.pos = p.pos + 1;
+            continue;
+        }
+        if (c == 93) {
+            p.pos = p.pos + 1;
+            return node;
+        }
+        return self::fail(p, self::E_COMMA_A, p.pos);
+    }
+    return node;
+}
+
+unsafe fn parse_object(p: *self::Parser, depth: i64) *self::Node {
+    p.pos = p.pos + 1;
+    let node = self::new_node(p, self::T_OBJ);
+    if (node == 0) {
+        return 0;
+    }
+    self::skip_ws(p);
+    if (p.pos >= len(p.src)) {
+        return self::fail(p, self::E_END, len(p.src));
+    }
+    if (p.src[p.pos] == 125) {
+        p.pos = p.pos + 1;
+        return node;
+    }
+    var last: *self::Node = 0;
+    while (1) {
+        self::skip_ws(p);
+        if (p.pos >= len(p.src)) {
+            return self::fail(p, self::E_END, len(p.src));
+        }
+        if (p.src[p.pos] != 34) {
+            return self::fail(p, self::E_KEY, p.pos);
+        }
+        let key = self::parse_string(p);
+        if (key == 0) {
+            return 0;
+        }
+        self::skip_ws(p);
+        if (p.pos >= len(p.src)) {
+            return self::fail(p, self::E_END, len(p.src));
+        }
+        if (p.src[p.pos] != 58) {
+            return self::fail(p, self::E_COLON, p.pos);
+        }
+        p.pos = p.pos + 1;
+        let val = self::parse_value(p, depth + 1);
+        if (val == 0) {
+            return 0;
+        }
+        let pair = self::new_node(p, self::T_PAIR);
+        if (pair == 0) {
+            return 0;
+        }
+        pair.text = key.text;
+        pair.val = val;
+        if (last == 0) {
+            node.val = pair;
+        } else {
+            last.next = pair;
+        }
+        last = pair;
+        self::skip_ws(p);
+        if (p.pos >= len(p.src)) {
+            return self::fail(p, self::E_END, len(p.src));
+        }
+        let c = p.src[p.pos];
+        if (c == 44) {
+            p.pos = p.pos + 1;
+            continue;
+        }
+        if (c == 125) {
+            p.pos = p.pos + 1;
+            return node;
+        }
+        return self::fail(p, self::E_COMMA_O, p.pos);
+    }
+    return node;
+}
+
+unsafe fn parse_value(p: *self::Parser, depth: i64) *self::Node {
+    self::skip_ws(p);
+    if (depth > self::MAX_DEPTH) {
+        return self::fail(p, self::E_DEPTH, p.pos);
+    }
+    if (p.pos >= len(p.src)) {
+        return self::fail(p, self::E_END, len(p.src));
+    }
+    let c = p.src[p.pos];
+    if (c == 123) { return self::parse_object(p, depth); }
+    if (c == 91)  { return self::parse_array(p, depth); }
+    if (c == 34)  { return self::parse_string(p); }
+    if (c == 116) { return self::parse_literal(p, "true", 4, self::T_TRUE); }
+    if (c == 102) { return self::parse_literal(p, "false", 5, self::T_FALSE); }
+    if (c == 110) { return self::parse_literal(p, "null", 4, self::T_NULL); }
+    if (c == 45 || jsonchars::is_digit(c)) { return self::parse_number(p); }
+    return self::fail(p, self::E_CHAR, p.pos);
+}
+
+
+pub enum Result { Ok(*self::Node), Err(i64, str) }
+
+// Parse exactly one document. The caller owns both buffers; keep them alive
+// and unchanged while using the tree (numbers borrow slices of the input).
+// The arena must be writable and 8-byte aligned. Err carries a byte offset and message.
+pub unsafe fn parse(src: []u8, arena: []u8) self::Result {
+    let p: *self::Parser = alloc(sizeof(self::Parser));
+    p.src = src;
+    p.pos = 0;
+    p.arena = arena;
+    p.used = 0;
+    p.err_pos = 0;
+    p.err_kind = 0;
+    let root = self::parse_value(p, 0);
+    if (root != 0) {
+        self::skip_ws(p);
+        if (p.pos == len(src)) { return self::Result.Ok(root); }
+        self::fail(p, self::E_TRAILING, p.pos);
+    }
+    return self::Result.Err(p.err_pos, self::err_msg(p.err_kind));
+}
+
+
+// Unlike Result, this status owns no borrowed tree pointer. Error messages
+// are static literals. The scratch arena never leaves the validation call.
+pub enum Validation { Valid(), Invalid(i64, str) }
+
+pub fn validate(src: []u8) self::Validation {
+    unsafe {
+        let arena: []u8 = alloc(self::VALIDATION_ARENA_CAP);
+        match (self::parse(src, arena)) {
+            case Ok(root) { return self::Validation.Valid(); }
+            case Err(offset, message) { return self::Validation.Invalid(offset, message); }
+        }
+    }
+}

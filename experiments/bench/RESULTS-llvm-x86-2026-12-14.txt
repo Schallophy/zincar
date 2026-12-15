@@ -1,0 +1,50 @@
+zincar LLVM backend — macos-x86_64 / 8-case benchmark
+2026-12-14
+
+Scope
+-----
+The LLVM backend gains macos-x86_64. The x86-64 entry now uses libc main (the function prologue rewrites rsp,
+so a reliable entry stack pointer is unavailable): a wrapper layer places [argc][argv...] on the stack, the user main is renamed
+to zcr_main and then called; syscalls use rax=0x2000000+n, rdi/rsi/rdx/r10/r8/r9,
+and the carry flag is normalized branchlessly with sbb/xor/sub.
+
+Environment
+-----------
+host   : Darwin arm64, Apple A18 Pro, macOS 27.2.1
+clang  : Apple clang 21.0.0
+target : macos-x86_64
+exec   : x86-64 artifacts run under Rosetta on the arm64 host.
+
+Note: both native and LLVM are x86-64 code and both run under Rosetta; the ratios in the table show the difference between the two code
+generators, and the absolute times do not represent a native Intel machine.
+
+Method
+------
+8 bench cases, 5 rounds per artifact, median of user+sys from resource.getrusage(RUSAGE_CHILDREN);
+every run checks that the stdout and exit codes of native / LLVM are identical.
+
+Main table (ms)
+---------------
+case     native   LLVM-O2   LLVM/native
+------   ------   -------   -----------
+arith     246.8     101.8          2.43×
+bits       90.0      29.6          3.04×
+branch    115.8      52.3          2.22×
+calls      57.7       6.0          9.60×
+fib        90.0      37.3          2.41×
+list       88.7      28.4          3.12×
+matrix     74.9      15.6          4.81×
+strscan    75.8      16.4          4.62×
+
+Conclusion
+----------
+1. stdout/exit codes of all 8 cases match native x86-64; the data segment, globals,
+   and syscall work on x86 as well.
+2. LLVM -O2 gains 2.2×–9.6× over native x86-64; calls has the largest gap (9.6×).
+3. The entry/ABI difference from arm64 is deliberate: x86-64 goes through libc main, arm64 keeps a custom
+   _start; both paths keep the semantics of Zincar main's first two parameters (heap, sp).
+
+Not covered
+-----------
+linux-x86_64 (needs a Linux host/SDK), semantic alignment of UB such as division by zero with native traps,
+and debug info. The LLVM backend currently supports only the two macOS targets.

@@ -1,0 +1,2584 @@
+// as.zcr — the assembler's second implementation (x86-64 machine code → ELF64 executable)
+//
+// The counterpart of asm0/zincaras.py. The judging criterion is the same as in every other layer: for the same
+// .cas file, the two ELFs must be **byte-for-byte identical**. Not "both run", but the very same bytes.
+//
+// ## The one deliberate difference from the Python version: the output goes to stdout
+//
+// sys_open takes only two arguments and has no O_CREAT, so it cannot create new files. Extending the
+// syscall allowlist just so that "the assembler can write -o" would mean bending the language to the tool's
+// output convention. A shell redirection does the job anyway:
+//
+//     zincar-as unit.cas > unit && chmod +x unit
+//
+// The cost: no summary can be printed on stdout. The Python version's "unit: 149924 bytes ..." line
+// would pollute the ELF here — so it is not printed. Use ls if you want the number.
+//
+// ## Why all three passes re-parse the source
+//
+// The Python version first splits the statements into a Stmt list and then walks it three times. The zincar version has no growable container,
+// so 34163 statements × 48 bytes = 1.6 MB would fit, but walking the same list three times is not much cheaper than
+// re-parsing three times — parsing is only a linear scan. What is saved is the "Stmt struct" layer of
+// abstraction, and the two layout conventions it brings with it.
+//
+// The purpose of each pass:
+//     1. Encode only .text and get its exact length (all jumps are rel32, so the length does not depend on label
+//           values and the first pass needs no symbol table);
+//     2. Now that the .data start is known, walk the whole thing and record every label address;
+//     3. With the symbol table complete, emit the real machine code.
+//
+// ## Symbol table: a fixed-size hash table
+//
+// 2984 labels, about ten thousand lookups. A linear scan is 30 million string comparisons, far too slow;
+// sorting plus binary search means writing a sort. An open-addressing hash table needs neither: 8192 slots, a controllable
+// load factor, an FNV-style single-pass hash and linear probing for collisions.
+
+include "$RT";
+include "stack.zcr";
+
+// ---------------------------------------------------------------------------
+// Capacity
+//
+// A .cas file is not source in the source language and is not bound by the 256 KiB limit of spec/v0.md: on the
+// self-hosting chain main.cas is already 645 KB. Six times the current scale is reserved here.
+//
+// This block used to be six `fn XXX() { return <number>; }` — a stopgap from before `const` existed:
+// a function could be read like a constant, but every call was a real call. These are compile-time constants now.
+// ---------------------------------------------------------------------------
+
+const ASM_SRC     = 4194304;      // input size limit
+const ASM_SRC_BUF = 4194304 + 1;  // the buffer keeps one extra byte for zcr_readfile's probe
+const ASM_TEXT    = 4194304;      // .text size limit
+const ASM_DATA    = 2097152;      // .data size limit
+const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // header + text + data + signature slack
+const ASM_SYMS    = 16384;        // number of symbol table slots
+const ASM_SYMS_BYTES = 16384 * 32; // 32 bytes per slot
+const ASM_BASE    = 4194304;      // 0x400000
+const ASM_HDR     = 120;          // ELF64 header 64 + one program header 56
+
+// The Mach-O header and load commands. These numbers are fixed by the format, not chosen — with one field
+// missing the kernel does not accept the file:
+//
+//   mach_header_64            32   magic cputype cpusubtype filetype ncmds sizeofcmds flags reserved
+//     LC_SEGMENT_64 __PAGEZERO  72   reserves [0, BASE) — without it macOS 27 kills the process outright
+//   LC_SEGMENT_64 __TEXT      72   cmd cmdsize segname vmaddr vmsize fileoff filesize maxprot initprot nsects flags
+//   LC_SEGMENT_64 __LINKEDIT  72
+//   LC_UNIXTHREAD            184   cmd cmdsize(8) + flavor(4) + count(4) + x86_THREAD_STATE64(168)
+//   LC_CODE_SIGNATURE         16   cmd cmdsize dataoff datasize
+//
+// text_base = BASE + HDR, so the header length must be fixed **before** the first scan: the premise of both
+// scans is "instruction length does not depend on label values", and the header length is part of a label's address.
+const MACHO_HDR    = 32 + 72 + 72 + 72 + 184 + 16;
+const MACHO_BASE   = 4294967296;  // 0x100000000: the conventional load base for macOS executables
+const MACHO_PAGE   = 4096;        // the x86-64 page size (Apple Silicon uses 0x4000)
+const ASM_OPS     = 1024;         // a line has at most a few hundred operands, 128 × 8 is enough
+
+// Signature-related (all big-endian — ld64 has `#define bl htonl`, and not a single field of the whole
+// signature structure is little-endian).
+const CS_SUPER_HDR  = 20;         // magic length count + one {type, offset}
+const CS_CD_HDR     = 88;         // the header of CodeDirectory v0x20400
+const CS_HASH_OFF   = 96;         // roundup8(88 + len("zincar") + 1)
+const CS_PAGE_SHIFT = 12;
+const CS_ADHOC      = 2;
+const CS_LINKER_SIGNED = 0x20000; // the same flag set as the ad-hoc signature of clang/ld64
+
+// PE32+ (windows-x86_64). These are format facts, not choices:
+//   image base 0x140000000 is the conventional base for a 64-bit console image;
+//   section alignment 4 KiB and file alignment 0x200 are what the loader requires;
+//   0x200 is also the header size — DOS 0x40 + signature 4 + COFF 20 + optional 240 + at most
+//   three section headers (40 each) still fits, so the file offset of .text never moves.
+const PE_BASE     = 5368709120;   // 0x140000000
+const PE_TEXT_RVA = 4096;          // 0x1000: .text is the first section
+const PE_SECT     = 4096;          // section alignment
+const PE_FILE     = 512;           // file alignment
+const PE_HDR      = 512;           // header bytes; also the file offset of .text
+const PE_IMPS     = 64;            // .import directives (one per imported function)
+const PE_IMP_BYTES = 64 * 32;
+const PE_SLOTS    = 64;            // IAT slots: one per unique function name
+const PE_SLOT_BYTES = 64 * 24;
+const PE_ABS      = 8192;          // absolute label references in .text (DIR64)
+const PE_ABS_BYTES = 8192 * 8;
+const PE_GROUPS   = 64;            // DLL groups (one import descriptor each)
+const PE_GROUP_BYTES = 64 * 32;    // ILT offset, IAT offset, DLL-name offset
+const PE_MACHINE_AMD64 = 34404;    // 0x8664
+const PE_MAGIC_PE32P   = 523;      // 0x20B
+const PE_CHARS_CODE    = 1610612768; // 0x60000020: code | execute | read
+const PE_CHARS_DATA    = 3221225536; // 0xC0000040: initialized data | read | write
+const PE_CHARS_RELOC   = 1107296320; // 0x42000040: initialized data | discardable | read
+const PE_DLLCHARS      = 33024;      // 0x8100: NX_COMPAT | TERMINAL_SERVER_AWARE
+
+// the fields of g
+fn G_SRC(g)   { return get64(g + 0); }
+fn G_SRC_N(g) { return get64(g + 8); }
+fn G_IMG(g)   { return get64(g + 16); }   // image start (including the 120-byte header)
+fn G_SYM(g)   { return get64(g + 24); }
+fn G_OUT(g)   { return get64(g + 32); }   // base of the current output segment
+fn G_POS(g)   { return get64(g + 40); }   // offset within the current output segment
+fn G_TLEN(g)  { return get64(g + 48); }   // .text length (filled in by pass1)
+fn G_TBASE(g) { return get64(g + 56); }
+fn G_DBASE(g) { return get64(g + 64); }
+fn G_OPS(g)   { return get64(g + 72); }   // the operand slot array
+fn G_NOP(g)   { return get64(g + 80); }
+fn G_LINE(g)  { return get64(g + 88); }
+fn G_STRICT(g){ return get64(g + 96); }
+// The field offsets must be strictly adjacent: +96 occupies 96..103, and +100 would intrude into +104's
+// territory; two fields trampling each other shows up as "the label was recorded but cannot be found". Hand-computed
+// offsets are the one place here the compiler does not protect you.
+fn G_MODE(g)  { return get64(g + 104); }
+fn G_SEG(g)   { return get64(g + 112); }
+fn G_OFF_T(g) { return get64(g + 120); }
+fn G_OFF_D(g) { return get64(g + 128); }
+fn G_OFF_RO(g) { return get64(g + 160); }   // read-only string segment (tail of text)
+// +152: whether the input has global variables (.gN data labels). Only then is a writable segment split off;
+// without them the old layout is kept and the bytes of self-hosted/existing artifacts do not change.
+fn G_HASGV(g) { return get64(g + 152); }
+// PE-only bookkeeping. Empty and unused for ELF/Mach-O, so those outputs keep their exact shape.
+//   168 imports (32 bytes each)  176 count
+//   184 IAT slots (24 bytes each) 192 count
+//   200 abs sites (8 bytes each) 208 count
+//   216 DLL groups (32 bytes each)
+//   224/232 import directory RVA/size, 240/248 IAT RVA/size
+fn G_PE_IMPS(g)  { return get64(g + 168); }
+fn G_PE_NIMP(g)  { return get64(g + 176); }
+fn G_PE_SLOTS(g) { return get64(g + 184); }
+fn G_PE_NSLOT(g) { return get64(g + 192); }
+fn G_PE_ABS(g)   { return get64(g + 200); }
+fn G_PE_NABS(g)  { return get64(g + 208); }
+fn G_PE_GROUPS(g) { return get64(g + 216); }
+fn G_PE_IRVA(g)  { return get64(g + 224); }
+fn G_PE_ISIZE(g) { return get64(g + 232); }
+fn G_PE_IARVA(g) { return get64(g + 240); }
+fn G_PE_IASIZE(g){ return get64(g + 248); }
+fn G_PE_STACK(g) { return get64(g + 256); }   // 0 for legacy CAS without .stack
+
+fn OP_SLOT(g, k) { return G_OPS(g) + k * 32; }
+fn OP_KIND(g, k) { return get64(OP_SLOT(g, k) + 0); }   // 1 reg 2 mem 3 imm
+fn OP_NUM(g, k)  { return get64(OP_SLOT(g, k) + 8); }
+fn OP_W(g, k)    { return get64(OP_SLOT(g, k) + 16); }
+fn OP_DISP(g, k) { return get64(OP_SLOT(g, k) + 24); }
+
+// ---------------------------------------------------------------------------
+// Diagnostics. The same sentence pattern as asm0/zincaras.py: zincaras: line N: <explanation>
+// ---------------------------------------------------------------------------
+
+fn a_fail(line, msg) {
+    zcr_eprint("zincaras: line ");
+    zcr_eputn(line);
+    zcr_eprint(": ");
+    zcr_eprintln(msg);
+    zcr_exit(1);
+    return 0;
+}
+
+// `zincaras: line N: <mnemonic><explanation>` — the same sentence pattern as the Python version.
+fn a_fail2(line, mp, mn, msg) {
+    zcr_eprint("zincaras: line ");
+    zcr_eputn(line);
+    zcr_eprint(": ");
+    zcr_write_n(2, mp, mn);
+    zcr_eprintln(msg);
+    zcr_exit(1);
+    return 0;
+}
+
+fn a_fail_tok(line, msg, p, n) {
+    zcr_eprint("zincaras: line ");
+    zcr_eputn(line);
+    zcr_eprint(": ");
+    zcr_eprint(msg);
+    zcr_write_n(2, p, n);
+    zcr_eprintln("'");
+    zcr_exit(1);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Small utilities
+// ---------------------------------------------------------------------------
+
+// The ternary form: zincar has no ?:, so this wrapper turns it into a single function call.
+fn b2(c, a, b) {
+    if (c != 0) { return a; }
+    return b;
+}
+
+fn is_ws(c) {
+    if (c == 32) { return 1; }
+    if (c == 9) { return 1; }
+    return 0;
+}
+
+fn low8(v) {
+    var m = v % 256;
+    if (m < 0) { m = m + 256; }
+    return m;
+}
+
+// Lowercasing applies to ASCII letters only: mnemonics are case-insensitive.
+fn lower(c) {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+fn same_ci(p, n, lit, ln) {
+    if (n != ln) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (lower(get8(p + i)) != get8(lit + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn same(p, n, lit, ln) {
+    if (n != ln) { return 0; }
+    return zcr_strncmp(p, lit, ln) == 0;
+}
+
+// Number of leading whitespace characters
+fn skip_ws(p, n) {
+    var i = 0;
+    while (i < n && is_ws(get8(p + i))) { i = i + 1; }
+    return i;
+}
+
+// Length after trailing whitespace is removed
+fn rtrim(p, n) {
+    var e = n;
+    while (e > 0 && is_ws(get8(p + e - 1))) { e = e - 1; }
+    return e;
+}
+
+// End of line ('\n' or n). Returns the position, consumes nothing.
+fn find_nl(p, i, n) {
+    var e = i;
+    while (e < n && get8(p + e) != 10) { e = e + 1; }
+    return e;
+}
+
+// ---------------------------------------------------------------------------
+// Comments: a ';' inside quotes is recognized as part of the string
+//
+// This rule used to be `line.split(';', 1)[0]`. When a string literal is exactly ";" the line is cut in half,
+// and `.ascii "` both "starts with a quote and ends with a quote", so the check passes and
+// unescaping yields an empty string — the string silently vanishes from the data segment and every label after it
+// is shifted. Truncate in place: write a 0 at the comment start and let the line be treated as a C string.
+// ---------------------------------------------------------------------------
+
+fn strip_comment(p, n) {
+    var i = 0;
+    var instr = 0;
+    while (i < n) {
+        let c = get8(p + i);
+        if (instr != 0 && c == 92) {          // backslash: skip the next character
+            i = i + 2;
+            continue;
+        }
+        if (c == 34) {
+            instr = 1 - instr;
+        } else if (c == 59 && instr == 0) {   // ';'
+            put8(p + i, 0);
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Numbers: the equivalent of int(t, 0) (decimal / 0x / 0o / 0b, optionally signed)
+// Returns 1 on success and writes the value into out.
+// ---------------------------------------------------------------------------
+
+fn digit(c) {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return 0 - 1;
+}
+
+fn try_int(p, n, out) {
+    var i = 0;
+    var neg = 0;
+    if (i < n && get8(p + i) == 45) { neg = 1; i = i + 1; }
+    else if (i < n && get8(p + i) == 43) { i = i + 1; }
+    var base = 10;
+    if (i + 1 < n && get8(p + i) == 48) {
+        let c = lower(get8(p + i + 1));
+        if (c == 120) { base = 16; i = i + 2; }
+        else if (c == 111) { base = 8; i = i + 2; }
+        else if (c == 98) { base = 2; i = i + 2; }
+    }
+    if (i >= n) { return 0; }
+    var v = 0;
+    while (i < n) {
+        let d = digit(get8(p + i));
+        if (d < 0 || d >= base) { return 0; }
+        v = v * base + d;
+        i = i + 1;
+    }
+    if (neg != 0) { v = 0 - v; }
+    put64(out, v);
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Symbol table: open addressing
+// Slot is 32 bytes: +0 name, +8 length, +16 address, +24 occupied
+// ---------------------------------------------------------------------------
+
+fn sym_hash(p, n) {
+    var h = 5381;
+    var i = 0;
+    while (i < n) {
+        h = h * 33 + get8(p + i);
+        i = i + 1;
+    }
+    //     An overflow of h in i64 turns negative, and a negative modulo stays negative — the slot address becomes a
+    //     negative offset, written to the stack in front of the symbol table. It shows up as "the symbol was clearly
+    var k = h % ASM_SYMS;
+    if (k < 0) { k = k + ASM_SYMS; }
+    return k;
+}
+
+fn sym_slot(g, p, n) {
+    let syms = G_SYM(g);
+    var k = sym_hash(p, n);
+    var guard = 0;
+    while (guard < ASM_SYMS) {
+        let s = syms + k * 32;
+        if (get64(s + 24) == 0) { return s; }
+        if (get64(s + 8) == n && zcr_strncmp(get64(s), p, n) == 0) { return s; }
+        k = (k + 1) % ASM_SYMS;
+        guard = guard + 1;
+    }
+    a_fail(G_LINE(g), "symbol table full (limit 16384)");
+    return 0;
+}
+
+// Not found returns 0-1. An address can never be negative.
+fn sym_get(g, p, n) {
+    let s = sym_slot(g, p, n);
+    if (get64(s + 24) == 0) { return 0 - 1; }
+    return get64(s + 16);
+}
+
+fn sym_put(g, p, n, addr) {
+    let s = sym_slot(g, p, n);
+    put64(s + 24, 1);
+    put64(s + 0, p);
+    put64(s + 8, n);
+    put64(s + 16, addr);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Operands: immediate / label / register / [base+displacement]
+//
+// The result is written into g's slot k (32 bytes) and the kind is returned. The caller supplies the slot number because
+// mov needs to hold the source and the destination at the same time; packing a struct into the return value is impossible in zincar.
+// ---------------------------------------------------------------------------
+
+// The length of the whole inline C string (after strip_comment it is 0-terminated)
+fn tok_len(p, n) {
+    var i = 0;
+    while (i < n && get8(p + i) != 0) { i = i + 1; }
+    return i;
+}
+
+fn reg64(p, n) {
+    if (n == 3) {
+        if (same(p, n, "rax", 3)) { return 0; }
+        if (same(p, n, "rcx", 3)) { return 1; }
+        if (same(p, n, "rdx", 3)) { return 2; }
+        if (same(p, n, "rbx", 3)) { return 3; }
+        if (same(p, n, "rsp", 3)) { return 4; }
+        if (same(p, n, "rbp", 3)) { return 5; }
+        if (same(p, n, "rsi", 3)) { return 6; }
+        if (same(p, n, "rdi", 3)) { return 7; }
+        if (same(p, n, "r10", 3)) { return 10; }
+        if (same(p, n, "r11", 3)) { return 11; }
+        if (same(p, n, "r12", 3)) { return 12; }
+        if (same(p, n, "r13", 3)) { return 13; }
+        if (same(p, n, "r14", 3)) { return 14; }
+        if (same(p, n, "r15", 3)) { return 15; }
+    }
+    if (n == 2 && same(p, n, "r8", 2)) { return 8; }
+    if (n == 2 && same(p, n, "r9", 2)) { return 9; }
+    return 0 - 1;
+}
+
+fn reg32(p, n) {
+    if (n == 3) {
+        if (same(p, n, "eax", 3)) { return 0; }
+        if (same(p, n, "ecx", 3)) { return 1; }
+        if (same(p, n, "edx", 3)) { return 2; }
+        if (same(p, n, "ebx", 3)) { return 3; }
+        if (same(p, n, "esp", 3)) { return 4; }
+        if (same(p, n, "ebp", 3)) { return 5; }
+        if (same(p, n, "esi", 3)) { return 6; }
+        if (same(p, n, "edi", 3)) { return 7; }
+    }
+    if (n == 4) {
+        if (same(p, n, "r10d", 4)) { return 10; }
+        if (same(p, n, "r11d", 4)) { return 11; }
+        if (same(p, n, "r12d", 4)) { return 12; }
+        if (same(p, n, "r13d", 4)) { return 13; }
+        if (same(p, n, "r14d", 4)) { return 14; }
+        if (same(p, n, "r15d", 4)) { return 15; }
+    }
+    if (n == 3 && same(p, n, "r8d", 3)) { return 8; }
+    if (n == 3 && same(p, n, "r9d", 3)) { return 9; }
+    return 0 - 1;
+}
+
+fn reg16(p, n) {
+    if (n == 2) {
+        if (same(p, n, "ax", 2)) { return 0; }
+        if (same(p, n, "cx", 2)) { return 1; }
+        if (same(p, n, "dx", 2)) { return 2; }
+        if (same(p, n, "bx", 2)) { return 3; }
+        if (same(p, n, "sp", 2)) { return 4; }
+        if (same(p, n, "bp", 2)) { return 5; }
+        if (same(p, n, "si", 2)) { return 6; }
+        if (same(p, n, "di", 2)) { return 7; }
+    }
+    if (n == 3) {
+        if (same(p, n, "r8w", 3)) { return 8; }
+        if (same(p, n, "r9w", 3)) { return 9; }
+        if (same(p, n, "r10w", 4)) { return 10; }
+        if (same(p, n, "r11w", 4)) { return 11; }
+        if (same(p, n, "r12w", 4)) { return 12; }
+        if (same(p, n, "r13w", 4)) { return 13; }
+        if (same(p, n, "r14w", 4)) { return 14; }
+        if (same(p, n, "r15w", 4)) { return 15; }
+    }
+    return 0 - 1;
+}
+
+fn reg8(p, n) {
+    if (n == 2) {
+        if (same(p, n, "al", 2)) { return 0; }
+        if (same(p, n, "cl", 2)) { return 1; }
+        if (same(p, n, "dl", 2)) { return 2; }
+        if (same(p, n, "bl", 2)) { return 3; }
+    }
+    if (n == 3) {
+        if (same(p, n, "spl", 3)) { return 4; }
+        if (same(p, n, "bpl", 3)) { return 5; }
+        if (same(p, n, "sil", 3)) { return 6; }
+        if (same(p, n, "dil", 3)) { return 7; }
+    }
+    return 0 - 1;
+}
+
+fn resolve(g, p, n) {
+    var v = 0;
+    let addr = sym_get(g, p, n);
+    if (addr >= 0) { return addr; }
+    if (try_int(p, n, g + 136) != 0) {
+        return get64(g + 136);
+    }
+    if (G_STRICT(g) != 0) {
+        a_fail_tok(G_LINE(g), "undefined symbol '", p, n);
+    }
+    return 0;
+}
+
+fn op(g, k, p, n) {
+    let slot = OP_SLOT(g, k);
+    //     Register
+    var r = reg64(p, n);
+    if (r >= 0) { put64(slot + 0, 1); put64(slot + 8, r); put64(slot + 16, 64); return 1; }
+    r = reg32(p, n);
+    if (r >= 0) { put64(slot + 0, 1); put64(slot + 8, r); put64(slot + 16, 32); return 1; }
+    r = reg16(p, n);
+    if (r >= 0) { put64(slot + 0, 1); put64(slot + 8, r); put64(slot + 16, 16); return 1; }
+    r = reg8(p, n);
+    if (r >= 0) { put64(slot + 0, 1); put64(slot + 8, r); put64(slot + 16, 8); return 1; }
+    //     Memory [base +/- disp]
+    if (n >= 2 && get8(p) == 91 && get8(p + n - 1) == 93) {
+        var ip = p + 1;
+        var inn = n - 2;
+        let iw = skip_ws(ip, inn);
+        ip = ip + iw;
+        inn = rtrim(ip, inn - iw);
+        var j = 0;
+        while (j < inn) {
+            let c = get8(ip + j);
+            if (c == 43 || c == 45) {
+                var bp = ip; var bn = j;
+                let tw = skip_ws(bp, bn); bp = bp + tw; bn = rtrim(bp, bn - tw);
+                var rp = ip + j + 1; var rn = inn - j - 1;
+                let tw2 = skip_ws(rp, rn); rp = rp + tw2; rn = rtrim(rp, rn - tw2);
+                let br = reg64(bp, bn);
+                if (br < 0) { a_fail(G_LINE(g), "base address must be a 64-bit register"); }
+                var d = resolve(g, rp, rn);
+                if (c == 45) { d = 0 - d; }
+                put64(slot + 0, 2); put64(slot + 8, br); put64(slot + 24, d);
+                return 2;
+            }
+            j = j + 1;
+        }
+        let br2 = reg64(ip, inn);
+        if (br2 >= 0) {
+            put64(slot + 0, 2); put64(slot + 8, br2); put64(slot + 24, 0);
+            return 2;
+        }
+        a_fail_tok(G_LINE(g), "Cannot parse memory operand '", p, n);
+    }
+    put64(slot + 0, 3);
+    put64(slot + 8, resolve(g, p, n));
+    //     The immediate's +16 records "is this a numeric literal" (1 = yes, 0 = a symbol reference).
+    //
+    //     `mov reg, imm` picks its encoding from it: a literal may use a short encoding depending on its size, a symbol
+    //     must be fixed at 64 bits — the premise of both scans is "instruction length does not depend on label values". If the
+    //     choice depended on the value, the first pass would have an empty symbol table and undefined symbols would be treated as 0,
+    //     so `mov rax, .msg` would take the 32-bit immediate form (c7, 7 bytes); in the second pass the symbol table is complete and
+    //     .msg = 0x100000000+… exceeds int32, so it takes b8 (10 bytes). The lengths differ by 3 bytes and the segment length is unstable.
+    //     With a load base of 0x400000 this does not show up, only because every label happens to fit in int32.
+    put64(slot + 16, b2(try_int(p, n, g + 136) != 0, 1, 0));
+    return 3;
+}
+
+// ---------------------------------------------------------------------------
+// Byte output: everything goes through g's (G_OUT, G_POS)
+//
+// Why buf/pos are not parameters: encode_mem needs buf + pos + disp + base +
+// reg + width + opcode, seven of them, over the six the language provides. The output position is "which section is
+// currently being generated" state, and putting it in g is cleaner than carrying two more arguments every time.
+// ---------------------------------------------------------------------------
+
+fn b8(g, v) {
+    put8(G_OUT(g) + G_POS(g), v);
+    put64(g + 40, G_POS(g) + 1);
+    return 0;
+}
+
+fn b32(g, v) {
+    var u = v % 4294967296;
+    if (u < 0) { u = u + 4294967296; }
+    b8(g, u % 256);
+    b8(g, (u / 256) % 256);
+    b8(g, (u / 65536) % 256);
+    b8(g, (u / 16777216) % 256);
+    return 0;
+}
+
+fn b64(g, v) {
+    var i = 0;
+    var x = v;
+    while (i < 8) {
+        let b = low8(x);
+        b8(g, b);
+        x = (x - b) / 256;
+        i = i + 1;
+    }
+    return 0;
+}
+
+// REX appears only when needed. W comes from the operand width, R/X/B from the high bits of the register number.
+fn rex(g, w, r, x, b) {
+    let v = 64 + w * 8 + r * 4 + x * 2 + b;
+    if (v != 64) { b8(g, v); }
+    return 0;
+}
+
+fn modrm(g, mod, reg, rm) {
+    b8(g, mod * 64 + (reg % 8) * 8 + (rm % 8));
+    return 0;
+}
+
+// Little-endian helpers for anything written at an arbitrary address (PE headers, tables).
+// They are separate from b8/b32/b64 because those append to the current segment and advance its
+// offset; a header is written at a fixed offset and must not move the emission position.
+fn put16(p, v) {
+    put8(p, low8(v));
+    put8(p + 1, low8(v / 256));
+    return 0;
+}
+
+fn put32(p, v) {
+    var u = v % 4294967296;
+    if (u < 0) { u = u + 4294967296; }
+    put8(p, u % 256);
+    put8(p + 1, (u / 256) % 256);
+    put8(p + 2, (u / 65536) % 256);
+    put8(p + 3, (u / 16777216) % 256);
+    return 0;
+}
+
+// put64 is the language builtin: the same store, no wrapper.
+
+// ---------------------------------------------------------------------------
+// PE32+ bookkeeping (windows-x86_64)
+//
+// The Python implementation (asm0/pe.py) is the reference layout: the same .cas must produce the
+// same bytes. Everything here is that layout expressed with zincar's i64 arithmetic.
+// ---------------------------------------------------------------------------
+
+fn align_to(n, a) { return (n + a - 1) / a * a; }
+
+fn is_pe(g) { return get64(g + 144) == 3; }
+
+fn pe_same(pa, na, pb, nb) {
+    if (na != nb) { return 0; }
+    var i = 0;
+    while (i < na) {
+        if (get8(pa + i) != get8(pb + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn pe_ent(g, i)  { return G_PE_IMPS(g) + i * 32; }
+fn pe_slot(g, i) { return G_PE_SLOTS(g) + i * 24; }
+fn pe_grp(g, i)  { return G_PE_GROUPS(g) + i * 32; }
+
+// Is entry i the first .import of its DLL? The descriptor table is ordered by first appearance.
+fn pe_first_of_dll(g, i) {
+    var j = 0;
+    while (j < i) {
+        if (pe_same(get64(pe_ent(g, j)), get64(pe_ent(g, j) + 8),
+                    get64(pe_ent(g, i)), get64(pe_ent(g, i) + 8)) != 0) { return 0; }
+        j = j + 1;
+    }
+    return 1;
+}
+
+// Is entry i's function name the first of that name inside its DLL group?
+fn pe_name_unique(g, i) {
+    var j = 0;
+    while (j < i) {
+        if (pe_same(get64(pe_ent(g, j)), get64(pe_ent(g, j) + 8),
+                    get64(pe_ent(g, i)), get64(pe_ent(g, i) + 8)) != 0 &&
+            pe_same(get64(pe_ent(g, j) + 16), get64(pe_ent(g, j) + 24),
+                    get64(pe_ent(g, i) + 16), get64(pe_ent(g, i) + 24)) != 0) { return 0; }
+        j = j + 1;
+    }
+    return 1;
+}
+
+fn pe_group_count(g) {
+    var i = 0;
+    var n = 0;
+    while (i < G_PE_NIMP(g)) {
+        if (pe_first_of_dll(g, i) != 0) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn pe_group_names(g, i) {
+    var j = i;
+    var n = 0;
+    while (j < G_PE_NIMP(g)) {
+        if (pe_same(get64(pe_ent(g, j)), get64(pe_ent(g, j) + 8),
+                    get64(pe_ent(g, i)), get64(pe_ent(g, i) + 8)) != 0 &&
+            pe_name_unique(g, j) != 0) { n = n + 1; }
+        j = j + 1;
+    }
+    return n;
+}
+
+fn pe_imp_find(g, dllp, dlln, namep, namen) {
+    var i = 0;
+    while (i < G_PE_NIMP(g)) {
+        if (pe_same(get64(pe_ent(g, i)), get64(pe_ent(g, i) + 8), dllp, dlln) != 0 &&
+            pe_same(get64(pe_ent(g, i) + 16), get64(pe_ent(g, i) + 24), namep, namen) != 0) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn pe_imp_add(g, dllp, dlln, namep, namen) {
+    let n = G_PE_NIMP(g);
+    if (n >= PE_IMPS) { a_fail(G_LINE(g), "too many .import directives (limit 64)"); }
+    let p = pe_ent(g, n);
+    put64(p + 0, dllp);
+    put64(p + 8, dlln);
+    put64(p + 16, namep);
+    put64(p + 24, namen);
+    put64(g + 176, n + 1);
+    return 0;
+}
+
+// IAT slot RVAs. 0 means "no such function" (a real slot is always in the image, so never 0).
+fn pe_slot_find(g, p, n) {
+    var i = 0;
+    while (i < G_PE_NSLOT(g)) {
+        let s = pe_slot(g, i);
+        if (pe_same(get64(s), get64(s + 8), p, n) != 0) { return get64(s + 16); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn pe_slot_add(g, p, n, rva) {
+    if (pe_slot_find(g, p, n) != 0) {
+        a_fail(G_LINE(g), "the same import name is defined in more than one DLL");
+    }
+    let c = G_PE_NSLOT(g);
+    if (c >= PE_SLOTS) { a_fail(G_LINE(g), "too many imported functions (limit 64)"); }
+    let s = pe_slot(g, c);
+    put64(s + 0, p);
+    put64(s + 8, n);
+    put64(s + 16, rva);
+    put64(g + 192, c + 1);
+    return 0;
+}
+
+// A 64-bit absolute label load needs IMAGE_REL_BASED_DIR64 so a relocated image still works.
+fn pe_abs_add(g, off) {
+    let n = G_PE_NABS(g);
+    if (n >= PE_ABS) { a_fail(G_LINE(g), "too many absolute label references (limit 8192)"); }
+    put64(G_PE_ABS(g) + n * 8, off);
+    put64(g + 208, n + 1);
+    return 0;
+}
+
+// REX + opcode + ModRM + (SIB) + disp
+//
+// op is two bytes packed together: the low 8 bits are written first, and the second byte only when the high part is nonzero
+// (movzx's 0F B6 is written as 0xB60F). That way the function keeps 6 arguments.
+//
+// REX must be generated here in one place: W from the width, B from the base, R from the reg field.
+// A caller that appends its own 0x48 would produce a double REX and misalign the whole instruction.
+fn enc_mem(g, disp, base, rf, w, op) {
+    let b = base % 8;
+    var mod = 0;
+    if (disp == 0 && b != 5) { mod = 0; }
+    else if (disp >= 0 - 128 && disp <= 127) { mod = 1; }
+    else { mod = 2; }
+    rex(g, w, (rf / 8) % 2, 0, (base / 8) % 2);
+    b8(g, op % 256);
+    if (op >= 256) { b8(g, op / 256); }
+    modrm(g, mod, rf, b);
+    if (b == 4) { b8(g, 36); }            // rsp/r12 must carry SIB
+    if (mod == 1) { b8(g, low8(disp)); }
+    else if (mod == 2) { b32(g, disp); }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Condition codes
+// ---------------------------------------------------------------------------
+
+fn jcc_op(mp, mn) {
+    if (same(mp, mn, "je", 2))  { return 132; }
+    if (same(mp, mn, "jne", 3)) { return 133; }
+    if (same(mp, mn, "jl", 2))  { return 140; }
+    if (same(mp, mn, "jle", 3)) { return 142; }
+    if (same(mp, mn, "jg", 2))  { return 143; }
+    if (same(mp, mn, "jge", 3)) { return 141; }
+    return 0 - 1;
+}
+
+fn setcc_op(mp, mn) {
+    if (same(mp, mn, "sete", 4))  { return 148; }
+    if (same(mp, mn, "setne", 5)) { return 149; }
+    if (same(mp, mn, "setl", 4))  { return 156; }
+    if (same(mp, mn, "setle", 5)) { return 158; }
+    if (same(mp, mn, "setg", 4))  { return 159; }
+    if (same(mp, mn, "setge", 5)) { return 157; }
+    if (same(mp, mn, "setb", 4))  { return 146; }
+    if (same(mp, mn, "setbe", 5)) { return 150; }
+    if (same(mp, mn, "seta", 4))  { return 151; }
+    if (same(mp, mn, "setae", 5)) { return 147; }
+    return 0 - 1;
+}
+
+// ---------------------------------------------------------------------------
+// A single instruction
+// ---------------------------------------------------------------------------
+
+fn need(g, mp, mn, n) {
+    if (G_NOP(g) != n) {
+        zcr_eprint("zincaras: line ");
+        zcr_eputn(G_LINE(g));
+        zcr_eprint(": ");
+        zcr_write_n(2, mp, mn);
+        zcr_eprint(" requires ");
+        zcr_eputn(n);
+        if (n == 1) { zcr_eprintln(" operand"); } else { zcr_eprintln(" operands"); }
+        zcr_exit(1);
+    }
+    return 0;
+}
+
+// Take the operand from the text field of slot k and write the parse result back into slot k. need() must have been called first.
+fn opk(g, k) {
+    let p = get64(OP_SLOT(g, k) + 0);
+    let n = get64(OP_SLOT(g, k) + 8);
+    return op(g, k, p, n);
+}
+
+fn pushpop(g, mp, mn, is_push) {
+    need(g, mp, mn, 1);
+    opk(g, 0);
+    if (OP_KIND(g, 0) != 1 || OP_W(g, 0) != 64) {
+        a_fail2(G_LINE(g), mp, mn, " only supports 64-bit registers");
+    }
+    let n = OP_NUM(g, 0);
+    rex(g, 0, (n / 8) % 2, 0, 0);
+    b8(g, b2(is_push, 0x50, 0x58) + (n % 8));
+    return 0;
+}
+
+fn jump(g, ip, cc, mp, mn) {
+    need(g, mp, mn, 1);
+    let t = resolve(g, get64(OP_SLOT(g, 0)), get64(OP_SLOT(g, 0) + 8));
+    if (cc < 0) {
+        b8(g, 0xe9);
+        b32(g, t - (ip + 5));
+        return 0;
+    }
+    b8(g, 0x0f);
+    b8(g, cc);
+    b32(g, t - (ip + 6));
+    return 0;
+}
+
+fn mov(g, mp, mn) {
+    need(g, mp, mn, 2);
+    opk(g, 0);
+    opk(g, 1);
+    let dk = OP_KIND(g, 0);
+    let sk = OP_KIND(g, 1);
+
+    // mov reg, imm
+    if (dk == 1 && sk == 3) {
+        let n = OP_NUM(g, 0);
+        let bits = OP_W(g, 0);
+        let v = OP_NUM(g, 1);
+        if (bits == 32) {
+            //             r8d..r15d need REX.B, otherwise they are encoded as eax..edi
+            rex(g, 0, 0, 0, (n / 8) % 2);
+            b8(g, 0xb8 + (n % 8));
+            b32(g, v);
+            return 0;
+        }
+        //         A symbol reference always uses the 64-bit encoding (movabs); only a literal picks a short encoding by size.
+        //         The reason is in the comment on slot + 16 in op(): once the length depends on the value of a symbol, the premise
+        //         of the two scans is gone. The zincar side must do the same as asm0/zincaras.py, otherwise the two
+        //         ELFs differ by 3 bytes (tests/asm.sh goes red).
+        let is_lit = OP_W(g, 1);
+        if (is_lit != 0 && v >= 0 - 2147483648 && v <= 2147483647) {
+            rex(g, 1, 0, 0, (n / 8) % 2);
+            b8(g, 0xc7);
+            modrm(g, 3, 0, n);
+            b32(g, v);
+            return 0;
+        }
+        if (G_MODE(g) == 3 && is_pe(g) && is_lit == 0) {
+            // REX.W + B8+rd, then the 8-byte value. The value is the label address, so a relocated
+            // image must record it as IMAGE_REL_BASED_DIR64 (asm0/pe.py does the same).
+            pe_abs_add(g, G_OFF_T(g) + 2);
+        }
+        rex(g, 1, 0, 0, (n / 8) % 2);
+        b8(g, 0xb8 + (n % 8));
+        b64(g, v);
+        return 0;
+    }
+
+    // mov reg, reg
+    if (dk == 1 && sk == 1) {
+        let n1 = OP_NUM(g, 0);
+        let n2 = OP_NUM(g, 1);
+        if (OP_W(g, 0) != OP_W(g, 1)) {
+            a_fail(G_LINE(g), "inconsistent register widths");
+        }
+        rex(g, b2(OP_W(g, 0) == 64, 1, 0), (n2 / 8) % 2, 0, (n1 / 8) % 2);
+        b8(g, 0x89);
+        modrm(g, 3, n2, n1);
+        return 0;
+    }
+
+    // mov reg, [mem]
+    if (dk == 1 && sk == 2) {
+        let bits = OP_W(g, 0);
+        enc_mem(g, OP_DISP(g, 1), OP_NUM(g, 1), OP_NUM(g, 0),
+                b2(bits == 64, 1, 0), b2(bits == 8, 0x8a, 0x8b));
+        return 0;
+    }
+    // mov [mem], reg
+    //     An 8-bit write must be 88 /r (MOV r/m8, r8); 89 only accepts 32/64 bits. Getting this wrong
+    //     does not crash, it silently corrupts the neighbouring bytes — so it has to be right.
+    if (dk == 2 && sk == 1) {
+        //         A 16-bit write needs the 0x66 operand prefix; REX.W stays 0, the register number still goes through REX.R/B.
+        if (OP_W(g, 1) == 16) {
+            b8(g, 0x66);
+            enc_mem(g, OP_DISP(g, 0), OP_NUM(g, 0), OP_NUM(g, 1), 0, 0x89);
+            return 0;
+        }
+        enc_mem(g, OP_DISP(g, 0), OP_NUM(g, 0), OP_NUM(g, 1),
+                b2(OP_W(g, 1) == 64, 1, 0), b2(OP_W(g, 1) == 8, 0x88, 0x89));
+        return 0;
+    }
+    // mov [mem], imm32
+    if (dk == 2 && sk == 3) {
+        enc_mem(g, OP_DISP(g, 0), OP_NUM(g, 0), 0, 1, 0xc7);
+        b32(g, OP_NUM(g, 1));
+        return 0;
+    }
+    a_fail(G_LINE(g), "Unsupported mov combination");
+    return 0;
+}
+
+fn movzx(g, mp, mn) {
+    need(g, mp, mn, 2);
+    opk(g, 0);
+    if (OP_KIND(g, 0) != 1 || OP_W(g, 0) != 64) {
+        a_fail(G_LINE(g), "movzx destination must be a 64-bit register");
+    }
+    //     `movzx rax, byte [rcx]` — byte is only the annotation "how wide to read into 64 bits",
+    //     not part of the syntax.
+    var p = get64(OP_SLOT(g, 1) + 0);
+    var n = get64(OP_SLOT(g, 1) + 8);
+    let s = skip_ws(p, n);
+    p = p + s; n = n - s;
+    var wide = 0;
+    if (n >= 5 && same_ci(p, 5, "byte ", 5)) {
+        p = p + 5;
+        n = n - 5;
+        let s2 = skip_ws(p, n);
+        p = p + s2; n = n - s2;
+    } else if (n >= 5 && same_ci(p, 5, "word ", 5)) {
+        wide = 1;
+        p = p + 5;
+        n = n - 5;
+        let s2 = skip_ws(p, n);
+        p = p + s2; n = n - s2;
+    }
+    op(g, 1, p, n);
+    if (OP_KIND(g, 1) == 2) {
+        var opc = 0xb60f;
+        if (wide != 0) { opc = 0xb70f; }
+        enc_mem(g, OP_DISP(g, 1), OP_NUM(g, 1), OP_NUM(g, 0), 1, opc);
+        return 0;
+    }
+    if (OP_KIND(g, 1) != 1 || OP_W(g, 1) != 8) {
+        a_fail(G_LINE(g), "movzx source must be an 8-bit register or byte memory");
+    }
+    rex(g, 1, (OP_NUM(g, 0) / 8) % 2, 0, (OP_NUM(g, 1) / 8) % 2);
+    b8(g, 0x0f);
+    b8(g, 0xb6);
+    modrm(g, 3, OP_NUM(g, 0), OP_NUM(g, 1));
+    return 0;
+}
+
+fn setcc(g, cc, mp, mn) {
+    need(g, mp, mn, 1);
+    opk(g, 0);
+    if (OP_KIND(g, 0) != 1 || OP_W(g, 0) != 8) {
+        a_fail(G_LINE(g), "setcc requires an 8-bit register (al..dil)");
+    }
+    b8(g, 0x0f);
+    b8(g, cc);
+    modrm(g, 3, 0, OP_NUM(g, 0));
+    return 0;
+}
+
+fn lea_ins(g, mp, mn) {
+    need(g, mp, mn, 2);
+    opk(g, 0);
+    opk(g, 1);
+    if (OP_KIND(g, 0) != 1 || OP_KIND(g, 1) != 2) {
+        a_fail(G_LINE(g), "lea requires reg, [mem]");
+    }
+    enc_mem(g, OP_DISP(g, 1), OP_NUM(g, 1), OP_NUM(g, 0),
+            b2(OP_W(g, 0) == 64, 1, 0), 0x8d);
+    return 0;
+}
+
+fn arith_opc(mp, mn) {
+    if (same_ci(mp, mn, "add", 3)) { return 0x01; }
+    if (same_ci(mp, mn, "sub", 3)) { return 0x29; }
+    if (same_ci(mp, mn, "and", 3)) { return 0x21; }
+    if (same_ci(mp, mn, "or", 2))  { return 0x09; }
+    if (same_ci(mp, mn, "xor", 3)) { return 0x31; }
+    if (same_ci(mp, mn, "cmp", 3)) { return 0x39; }
+    if (same_ci(mp, mn, "test", 4)){ return 0x85; }
+    return 0 - 1;
+}
+
+// The /digit extension number. test has no immediate form, so it returns -1.
+fn arith_ext(mp, mn) {
+    if (same_ci(mp, mn, "add", 3)) { return 0; }
+    if (same_ci(mp, mn, "or", 2))  { return 1; }
+    if (same_ci(mp, mn, "and", 3)) { return 4; }
+    if (same_ci(mp, mn, "sub", 3)) { return 5; }
+    if (same_ci(mp, mn, "xor", 3)) { return 6; }
+    if (same_ci(mp, mn, "cmp", 3)) { return 7; }
+    return 0 - 1;
+}
+
+fn arith(g, mp, mn) {
+    need(g, mp, mn, 2);
+    opk(g, 0);
+    opk(g, 1);
+    if (OP_KIND(g, 0) != 1) {
+        a_fail(G_LINE(g), "target must be a register");
+    }
+    let w = b2(OP_W(g, 0) == 64, 1, 0);
+    let d = OP_NUM(g, 0);
+
+    if (OP_KIND(g, 1) == 1) {
+        if (OP_W(g, 1) != OP_W(g, 0)) {
+            a_fail(G_LINE(g), "inconsistent register widths");
+        }
+        let opc = arith_opc(mp, mn);
+        rex(g, w, (OP_NUM(g, 1) / 8) % 2, 0, (d / 8) % 2);
+        b8(g, opc);
+        modrm(g, 3, OP_NUM(g, 1), d);
+        return 0;
+    }
+    if (OP_KIND(g, 1) == 3) {
+        let ext = arith_ext(mp, mn);
+        if (ext < 0) {
+            a_fail(G_LINE(g), "test does not support immediates");
+        }
+        let v = OP_NUM(g, 1);
+        if (v >= 0 - 128 && v <= 127) {
+            rex(g, w, 0, 0, (d / 8) % 2);
+            b8(g, 0x83);
+            modrm(g, 3, ext, d);
+            b8(g, low8(v));
+            return 0;
+        }
+        rex(g, w, 0, 0, (d / 8) % 2);
+        b8(g, 0x81);
+        modrm(g, 3, ext, d);
+        b32(g, v);
+        return 0;
+    }
+    a_fail(G_LINE(g), "unsupported operand");
+    return 0;
+}
+
+fn imul_ins(g, mp, mn) {
+    need(g, mp, mn, 2);
+    opk(g, 0);
+    opk(g, 1);
+    if (OP_KIND(g, 0) != 1 || OP_KIND(g, 1) != 1 || OP_W(g, 0) != 64) {
+        a_fail(G_LINE(g), "imul requires reg64, reg64");
+    }
+    let d = OP_NUM(g, 0);
+    let s = OP_NUM(g, 1);
+    rex(g, 1, (d / 8) % 2, 0, (s / 8) % 2);
+    b8(g, 0x0f);
+    b8(g, 0xaf);
+    modrm(g, 3, d, s);
+    return 0;
+}
+
+fn unary(g, mp, mn) {
+    need(g, mp, mn, 1);
+    opk(g, 0);
+    if (OP_KIND(g, 0) != 1 || OP_W(g, 0) != 64) {
+        a_fail(G_LINE(g), "requires a 64-bit register");
+    }
+    var ext = 0;
+    var opc = 0xff;
+    if (same_ci(mp, mn, "neg", 3)) { ext = 3; opc = 0xf7; }
+    else if (same_ci(mp, mn, "not", 3)) { ext = 2; opc = 0xf7; }
+    else if (same_ci(mp, mn, "idiv", 4)) { ext = 7; opc = 0xf7; }
+    else if (same_ci(mp, mn, "div", 3)) { ext = 6; opc = 0xf7; }
+    else if (same_ci(mp, mn, "inc", 3)) { ext = 0; opc = 0xff; }
+    else { ext = 1; opc = 0xff; }          // dec
+    let n = OP_NUM(g, 0);
+    rex(g, 1, 0, 0, (n / 8) % 2);
+    b8(g, opc);
+    modrm(g, 3, ext, n);
+    return 0;
+}
+
+fn shift(g, mp, mn) {
+    need(g, mp, mn, 2);
+    opk(g, 0);
+    opk(g, 1);
+    if (OP_KIND(g, 0) != 1 || OP_W(g, 0) != 64) {
+        a_fail(G_LINE(g), "target must be a 64-bit register");
+    }
+    var ext = 4;
+    if (same_ci(mp, mn, "shr", 3)) { ext = 5; }
+    else if (same_ci(mp, mn, "sar", 3)) { ext = 7; }
+    let d = OP_NUM(g, 0);
+    if (OP_KIND(g, 1) == 3) {
+        rex(g, 1, 0, 0, (d / 8) % 2);
+        b8(g, 0xc1);
+        modrm(g, 3, ext, d);
+        b8(g, low8(OP_NUM(g, 1)));
+        return 0;
+    }
+    if (OP_KIND(g, 1) == 1 && OP_W(g, 1) == 8 && OP_NUM(g, 1) == 1) {
+        rex(g, 1, 0, 0, (d / 8) % 2);
+        b8(g, 0xd3);
+        modrm(g, 3, ext, d);
+        return 0;
+    }
+    a_fail(G_LINE(g), "Requires imm8 or cl");
+    return 0;
+}
+
+fn ins(g, mp, mn, ip) {
+    //     No operands
+    if (same_ci(mp, mn, "syscall", 7)) { b8(g, 0x0f); b8(g, 0x05); return 0; }
+    if (same_ci(mp, mn, "ret", 3)) { b8(g, 0xc3); return 0; }
+    if (same_ci(mp, mn, "cqo", 3)) { b8(g, 0x48); b8(g, 0x99); return 0; }
+
+    if (same_ci(mp, mn, "push", 4)) { return pushpop(g, mp, mn, 1); }
+    if (same_ci(mp, mn, "pop", 3)) { return pushpop(g, mp, mn, 0); }
+
+    if (same_ci(mp, mn, "mov", 3)) { return mov(g, mp, mn); }
+    if (same_ci(mp, mn, "movzx", 5)) { return movzx(g, mp, mn); }
+    if (same_ci(mp, mn, "lea", 3)) { return lea_ins(g, mp, mn); }
+
+    let aopc = arith_opc(mp, mn);
+    if (aopc >= 0) { return arith(g, mp, mn); }
+    if (same_ci(mp, mn, "imul", 4)) { return imul_ins(g, mp, mn); }
+    if (same_ci(mp, mn, "idiv", 4) || same_ci(mp, mn, "div", 3) ||
+        same_ci(mp, mn, "neg", 3) || same_ci(mp, mn, "not", 3) ||
+        same_ci(mp, mn, "inc", 3) || same_ci(mp, mn, "dec", 3)) {
+        return unary(g, mp, mn);
+    }
+    if (same_ci(mp, mn, "shl", 3) || same_ci(mp, mn, "shr", 3) ||
+        same_ci(mp, mn, "sar", 3)) {
+        return shift(g, mp, mn);
+    }
+    if (same_ci(mp, mn, "callimp", 7)) {
+        need(g, mp, mn, 1);
+        if (is_pe(g) == 0) {
+            a_fail(G_LINE(g), "callimp is only available for --target=windows-x86_64");
+        }
+        let cp = get64(OP_SLOT(g, 0));
+        let cn = get64(OP_SLOT(g, 0) + 8);
+        var disp = 0;
+        if (G_MODE(g) == 3) {
+            let slot = pe_slot_find(g, cp, cn);
+            if (slot == 0) {
+                a_fail_tok(G_LINE(g), "callimp refers to an unknown import ", cp, cn);
+            }
+            // FF 15 is a RIP-relative call through the IAT slot; the displacement is relative to
+            // the end of the six-byte instruction.
+            disp = slot - (PE_TEXT_RVA + G_OFF_T(g) + 6);
+        }
+        b8(g, 0xff);
+        b8(g, 0x15);
+        b32(g, disp);
+        return 0;
+    }
+    if (same_ci(mp, mn, "call", 4)) {
+        need(g, mp, mn, 1);
+        let t = resolve(g, get64(OP_SLOT(g, 0)), get64(OP_SLOT(g, 0) + 8));
+        b8(g, 0xe8);
+        b32(g, t - (ip + 5));
+        return 0;
+    }
+    if (same_ci(mp, mn, "jmp", 3)) { return jump(g, ip, 0 - 1, mp, mn); }
+    var cc = jcc_op(mp, mn);
+    if (cc >= 0) { return jump(g, ip, cc, mp, mn); }
+    cc = setcc_op(mp, mn);
+    if (cc >= 0) { return setcc(g, cc, mp, mn); }
+
+    a_fail_tok(G_LINE(g), "unknown instruction '", mp, mn);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Pseudo-instructions and strings
+// ---------------------------------------------------------------------------
+
+fn unescape(g, p, n) {
+    var i = 0;
+    while (i < n) {
+        let c = get8(p + i);
+        if (c != 92) {
+            //             Raw bytes are copied verbatim. The Python version "decodes into str and re-encodes as UTF-8",
+            //             which is the identity for valid UTF-8 and crashes on invalid byte sequences; this does not.
+            b8(g, c);
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+        if (i >= n) {
+            a_fail(G_LINE(g), "No character after escape");
+        }
+        let e = get8(p + i);
+        if (e == 110) { b8(g, 10); }
+        else if (e == 116) { b8(g, 9); }
+        else if (e == 114) { b8(g, 13); }
+        else if (e == 48) { b8(g, 0); }
+        else if (e == 92) { b8(g, 92); }
+        else if (e == 34) { b8(g, 34); }
+        else if (e == 120) {
+            if (i + 2 >= n) {
+                a_fail(G_LINE(g), "\\x must be followed by two hexadecimal digits");
+            }
+            let hi = digit(get8(p + i + 1));
+            let lo = digit(get8(p + i + 2));
+            if (hi < 0 || lo < 0) {
+                a_fail(G_LINE(g), "\\x must be followed by two hexadecimal digits");
+            }
+            b8(g, hi * 16 + lo);
+            i = i + 2;
+        } else {
+            zcr_eprint("zincaras: unknown escape \\");
+            zcr_write_n(2, p + i, 1);
+            zcr_eprintln("");
+            zcr_exit(1);
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn numbers(g, p, n, width) {
+    let cnt = sops(g, p, n);
+    var i = 0;
+    while (i < cnt) {
+        let v = resolve(g, get64(OP_SLOT(g, i) + 0), get64(OP_SLOT(g, i) + 8));
+        if (width == 1) { b8(g, low8(v)); }
+        else if (width == 4) { b32(g, v); }
+        else { b64(g, v); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn dir(g, op, opn, a, an) {
+    if (same_ci(op, opn, ".stack", 6)) {
+        if (is_pe(g) == 0) {
+            a_fail(G_LINE(g), ".stack is only available for --target=windows-x86_64");
+        }
+        // Pass 2 sees all sections, and records the metadata exactly once.
+        if (G_MODE(g) == 2) {
+            if (G_PE_STACK(g) != 0) { a_fail(G_LINE(g), "duplicate .stack directive"); }
+            let stack = stack_from_mib(a, an);
+            if (stack == 0) { a_fail(G_LINE(g), ".stack expects 1..1024 MiB"); }
+            put64(g + 256, stack);
+        }
+        return 0;
+    }
+    if (same_ci(op, opn, ".import", 7)) {
+        if (is_pe(g) == 0) {
+            a_fail(G_LINE(g), ".import is only available for --target=windows-x86_64");
+        }
+        return 0;                 // the import table is laid out from the pre-scan, not from here
+    }
+    if (same_ci(op, opn, ".ascii", 6)) {
+        //         With a single `"` both startswith and endswith hold, so `.ascii "`
+        //         would be accepted as an empty string — the length has to be checked as well.
+        if (an < 2 || get8(a) != 34 || get8(a + an - 1) != 34) {
+            a_fail(G_LINE(g), ".ascii requires a string");
+        }
+        return unescape(g, a + 1, an - 2);
+    }
+    if (same_ci(op, opn, ".byte", 5)) { return numbers(g, a, an, 1); }
+    if (same_ci(op, opn, ".long", 5)) { return numbers(g, a, an, 4); }
+    if (same_ci(op, opn, ".quad", 5)) { return numbers(g, a, an, 8); }
+    if (same_ci(op, opn, ".zero", 5)) {
+        let cnt = resolve(g, a, an);
+        var i = 0;
+        while (i < cnt) { b8(g, 0); i = i + 1; }
+        return 0;
+    }
+    a_fail_tok(G_LINE(g), "Unknown pseudo-instruction '", op, opn);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Line parsing
+//
+// All three passes call this; they differ only in mode: 1 only measures the .text length, 2 records labels, 3 emits bytes.
+// ---------------------------------------------------------------------------
+
+fn has_space(p, n) {
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) == 32) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Split on commas, ignoring the commas inside [] and "". The result is written into the operand slots
+// (each slot +0 ptr, +8 len) and the count is returned.
+//
+// The slot is later rewritten by op() into kind/num/w/disp — both reuse the same memory,
+// and correctness rests on "take the text first, then parse". opk() merges the two steps into one.
+fn sops(g, p, n) {
+    var cnt = 0;
+    var i = 0;
+    var start = 0;
+    var depth = 0;
+    var instr = 0;
+    while (i <= n) {
+        var c = 0;
+        if (i < n) { c = get8(p + i); }
+        var cut = 0;
+        if (i == n) { cut = 1; }
+        else if (c == 44 && depth == 0 && instr == 0) { cut = 1; }
+        if (cut != 0) {
+            var a = start;
+            var b = i;
+            let w = skip_ws(p + a, b - a);
+            a = a + w;
+            b = rtrim(p + a, b - a) + a;
+            if (b > a) {
+                put64(OP_SLOT(g, cnt) + 0, p + a);
+                put64(OP_SLOT(g, cnt) + 8, b - a);
+                cnt = cnt + 1;
+            }
+            start = i + 1;
+            if (i == n) { break; }
+        } else {
+            if (c == 34) { instr = 1 - instr; }
+            else if (instr == 0 && c == 91) { depth = depth + 1; }
+            else if (instr == 0 && c == 93) { depth = depth - 1; }
+        }
+        i = i + 1;
+    }
+    return cnt;
+}
+
+fn first_word(p, n) {
+    var i = 0;
+    while (i < n && !is_ws(get8(p + i))) { i = i + 1; }
+    return i;
+}
+
+fn seg_base(g) {
+    if (G_SEG(g) == 1) { return G_TBASE(g); }
+    if (G_SEG(g) == 3) { return G_TBASE(g) + G_TLEN(g); }
+    return G_DBASE(g);
+}
+
+fn seg_off(g) {
+    if (G_SEG(g) == 1) { return G_OFF_T(g); }
+    if (G_SEG(g) == 3) { return G_OFF_RO(g); }
+    return G_OFF_D(g);
+}
+
+fn set_seg(g, s) {
+    put64(g + 112, s);
+    //     Mode 1 does not encode .data (its start has to wait for the .text length), so it does not move the
+    //     output position either — otherwise it would overwrite the start of .text with the start of .data.
+    if (G_MODE(g) != 1) {
+        if (s == 1) {
+            put64(g + 32, G_IMG(g) + hdr_of(g));
+            put64(g + 40, G_OFF_T(g));
+        } else if (s == 3) {
+            put64(g + 32, G_IMG(g) + hdr_of(g) + G_TLEN(g) + G_OFF_RO(g));
+            put64(g + 40, G_OFF_RO(g));
+        } else {
+            put64(g + 64, data_va(g));
+            put64(g + 32, G_IMG(g) + xdata_off(g));
+            put64(g + 40, G_OFF_D(g));
+        }
+    }
+    return 0;
+}
+
+fn label(g, p, n) {
+    if (n == 0) { return 0; }
+    //     Only labels in the data segment are split by prefix; code labels stay in text.
+    //     pass3 does not record labels, but it must switch segments just the same, otherwise strings would be written
+    //     into data and the segment length would not match pass2.
+    if (G_SEG(g) == 2 && G_HASGV(g) != 0 &&
+        (G_MODE(g) == 2 || G_MODE(g) == 3)) {
+        if (get8(p) == 46 && get8(p + 1) == 115) { set_seg(g, 3); }
+        else { set_seg(g, 2); }
+    }
+    if (G_MODE(g) == 2) {
+        sym_put(g, p, n, seg_base(g) + seg_off(g));
+    }
+    return 0;
+}
+
+// The byte size of one statement = the difference of the output positions. The in-segment offset advances accordingly.
+fn advance(g, delta) {
+    if (G_SEG(g) == 1) {
+        put64(g + 120, G_OFF_T(g) + delta);
+    } else if (G_SEG(g) == 3) {
+        put64(g + 160, G_OFF_RO(g) + delta);
+    } else {
+        put64(g + 128, G_OFF_D(g) + delta);
+    }
+    return 0;
+}
+
+fn do_ins(g, mn, mnn) {
+    let before = G_POS(g);
+    ins(g, mn, mnn, seg_base(g) + seg_off(g));
+    advance(g, G_POS(g) - before);
+    return 0;
+}
+
+fn do_dir(g, op, opn, a, an) {
+    let before = G_POS(g);
+    dir(g, op, opn, a, an);
+    advance(g, G_POS(g) - before);
+    return 0;
+}
+
+fn proc(g, p0, n0, line) {
+    put64(g + 88, line);
+    var p = p0;
+    var n = tok_len(p, n0);
+    let s0 = skip_ws(p, n);
+    p = p + s0; n = n - s0;
+    n = rtrim(p, n);
+    if (n == 0) { return 0; }
+
+    //     Label: one per line, or "name: rest"
+    if (get8(p + n - 1) == 58 && has_space(p, n - 1) == 0) {
+        label(g, p, n - 1);
+        return 0;
+    }
+    if (get8(p) != 46) {
+        var c = 0;
+        while (c < n && get8(p + c) != 58) { c = c + 1; }
+        if (c < n && has_space(p, c) == 0) {
+            label(g, p, c);
+            var q = p + c + 1;
+            var qn = n - c - 1;
+            let s1 = skip_ws(q, qn);
+            q = q + s1; qn = qn - s1;
+            qn = rtrim(q, qn);
+            if (qn == 0) { return 0; }
+            p = q; n = qn;
+        }
+    }
+
+    //     Mode 1 only cares about .text: the whole part is skipped once .data is entered.
+    if (G_MODE(g) == 1 && G_SEG(g) == 2) { return 0; }
+
+    if (get8(p) == 46) {
+        let w = first_word(p, n);
+        let op = p; let opn = w;
+        var a = p + w; var an = n - w;
+        let s2 = skip_ws(a, an);
+        a = a + s2; an = an - s2;
+        if (same_ci(op, opn, ".text", 5)) { set_seg(g, 1); return 0; }
+        if (same_ci(op, opn, ".data", 5)) { set_seg(g, 2); return 0; }
+        return do_dir(g, op, opn, a, an);
+    }
+
+    let w2 = first_word(p, n);
+    let mn = p; let mnn = w2;
+    var o = p + w2; var on = n - w2;
+    let s3 = skip_ws(o, on);
+    o = o + s3; on = on - s3;
+    put64(g + 80, sops(g, o, on));
+    return do_ins(g, mn, mnn);
+}
+
+fn pass(g, mode) {
+    put64(g + 104, mode);
+    put64(g + 96, b2(mode == 3, 1, 0));
+    put64(g + 112, 1);
+    put64(g + 120, 0);
+    put64(g + 128, 0);
+    put64(g + 160, 0);
+    put64(g + 32, G_IMG(g) + hdr_of(g));
+    put64(g + 40, 0);
+    let src = G_SRC(g);
+    let n = G_SRC_N(g);
+    var i = 0;
+    var line = 0;
+    while (i < n) {
+        let e = find_nl(src, i, n);
+        line = line + 1;
+        proc(g, src + i, e - i, line);
+        i = e + 1;
+    }
+    if (mode == 1) {
+        put64(g + 48, G_OFF_T(g));      // .text length: the .data start depends on it
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// ELF: a 120-byte header plus contiguous .text/.data
+// ---------------------------------------------------------------------------
+
+fn build_elf(g) {
+    let img = G_IMG(g);
+    let clen = G_TLEN(g);
+    let dlen = G_OFF_D(g);
+    let rlen = G_OFF_RO(g);
+    let has = G_HASGV(g);
+    let hdr = hdr_of(g);
+    //     No global variables: one R-X segment holds code+rodata (old layout, bytes unchanged).
+    //     With global variables: code/strings R-X, data page R-W, two PT_LOADs.
+    var text_filesize = hdr + clen + dlen;
+    var data_off = hdr + clen;
+    var data_filesize = 0;
+    if (has != 0) {
+        text_filesize = (hdr + clen + rlen + 4095) / 4096 * 4096;
+        data_off = text_filesize;
+        data_filesize = dlen;
+        var z = 0;
+        while (z < dlen && get8(img + data_off + z) == 0) { z = z + 1; }
+        if (z == dlen) { data_filesize = 0; }
+    }
+    let total = text_filesize + data_filesize;
+    zcr_memset(img, 0, hdr);
+    if (has != 0) {
+        zcr_memset(img + hdr + clen + rlen, 0,
+                   text_filesize - (hdr + clen + rlen));
+    }
+
+    put8(img + 0, 0x7f);
+    put8(img + 1, 69);              // 'E'
+    put8(img + 2, 76);              // 'L'
+    put8(img + 3, 70);              // 'F'
+    put8(img + 4, 2);               // ELFCLASS64
+    put8(img + 5, 1);               // ELFDATA2LSB
+    put8(img + 6, 1);               // EV_CURRENT
+    put16(img + 16, 2);             // ET_EXEC
+    put16(img + 18, 0x3e);          // EM_X86_64
+    put32(img + 20, 1);
+    put64(img + 24, ASM_BASE + hdr);  // e_entry
+    put64(img + 32, 64);              // e_phoff
+    put64(img + 40, 0);               // e_shoff
+    put32(img + 48, 0);               // e_flags
+    put16(img + 52, 64);              // e_ehsize
+    put16(img + 54, 56);              // e_phentsize
+    put16(img + 56, 1 + b2(has != 0, 1, 0)); // e_phnum
+    put16(img + 58, 0);
+    put16(img + 60, 0);
+    put16(img + 62, 0);
+
+    put32(img + 64, 1);               // PT_LOAD
+    put32(img + 68, 5);               // R|X
+    put64(img + 72, 0);               // p_offset
+    put64(img + 80, ASM_BASE);        // p_vaddr
+    put64(img + 88, ASM_BASE);        // p_paddr
+    put64(img + 96, text_filesize);   // p_filesz
+    put64(img + 104, text_filesize);  // p_memsz
+    put64(img + 112, 0x1000);         // p_align
+
+    if (has != 0) {
+        put32(img + 120, 1);          // PT_LOAD
+        put32(img + 124, 6);          // R|W
+        put64(img + 128, data_off);   // p_offset
+        put64(img + 136, ASM_BASE + data_off); // p_vaddr
+        put64(img + 144, ASM_BASE + data_off); // p_paddr
+        put64(img + 152, data_filesize);       // p_filesz (0 when all zero)
+        put64(img + 160, dlen);                // p_memsz (the full BSS/data range)
+        put64(img + 168, 0x1000);              // p_align
+    }
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 (only for the page hashes of the ad-hoc code signature)
+//
+// Why write it ourselves: on Apple Silicon, no `LC_CODE_SIGNATURE` means LOAD_FAILURE,
+// and once the self-hosting chain has to invoke `codesign`, it is no longer self-hosting.
+//
+// zincar only has i64, so every 32-bit operation has to be normalized by hand: `& 0xFFFFFFFF`. `>>` is an **arithmetic**
+// right shift, but as long as the value is kept inside [0, 2³²) it is equivalent to a logical right shift — the rotate
+// relies on exactly that (x >> n pads the high bits with 0, x << (32-n) pushes the shifted-out low bits back in).
+// ---------------------------------------------------------------------------
+
+fn sha_rotr(x, n) {
+    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF;
+}
+
+// Read 32 bits big-endian
+fn sha_be32(p) {
+    return (get8(p) << 24) | (get8(p + 1) << 16) | (get8(p + 2) << 8) | get8(p + 3);
+}
+
+fn sha_init(st) {
+    put64(st + 0, 0x6a09e667);
+    put64(st + 8, 0xbb67ae85);
+    put64(st + 16, 0x3c6ef372);
+    put64(st + 24, 0xa54ff53a);
+    put64(st + 32, 0x510e527f);
+    put64(st + 40, 0x9b05688c);
+    put64(st + 48, 0x1f83d9ab);
+    put64(st + 56, 0x5be0cd19);
+    return 0;
+}
+
+fn sha_init_k(K) {
+    put64(K + 0, 0x428a2f98);
+    put64(K + 8, 0x71374491);
+    put64(K + 16, 0xb5c0fbcf);
+    put64(K + 24, 0xe9b5dba5);
+    put64(K + 32, 0x3956c25b);
+    put64(K + 40, 0x59f111f1);
+    put64(K + 48, 0x923f82a4);
+    put64(K + 56, 0xab1c5ed5);
+    put64(K + 64, 0xd807aa98);
+    put64(K + 72, 0x12835b01);
+    put64(K + 80, 0x243185be);
+    put64(K + 88, 0x550c7dc3);
+    put64(K + 96, 0x72be5d74);
+    put64(K + 104, 0x80deb1fe);
+    put64(K + 112, 0x9bdc06a7);
+    put64(K + 120, 0xc19bf174);
+    put64(K + 128, 0xe49b69c1);
+    put64(K + 136, 0xefbe4786);
+    put64(K + 144, 0x0fc19dc6);
+    put64(K + 152, 0x240ca1cc);
+    put64(K + 160, 0x2de92c6f);
+    put64(K + 168, 0x4a7484aa);
+    put64(K + 176, 0x5cb0a9dc);
+    put64(K + 184, 0x76f988da);
+    put64(K + 192, 0x983e5152);
+    put64(K + 200, 0xa831c66d);
+    put64(K + 208, 0xb00327c8);
+    put64(K + 216, 0xbf597fc7);
+    put64(K + 224, 0xc6e00bf3);
+    put64(K + 232, 0xd5a79147);
+    put64(K + 240, 0x06ca6351);
+    put64(K + 248, 0x14292967);
+    put64(K + 256, 0x27b70a85);
+    put64(K + 264, 0x2e1b2138);
+    put64(K + 272, 0x4d2c6dfc);
+    put64(K + 280, 0x53380d13);
+    put64(K + 288, 0x650a7354);
+    put64(K + 296, 0x766a0abb);
+    put64(K + 304, 0x81c2c92e);
+    put64(K + 312, 0x92722c85);
+    put64(K + 320, 0xa2bfe8a1);
+    put64(K + 328, 0xa81a664b);
+    put64(K + 336, 0xc24b8b70);
+    put64(K + 344, 0xc76c51a3);
+    put64(K + 352, 0xd192e819);
+    put64(K + 360, 0xd6990624);
+    put64(K + 368, 0xf40e3585);
+    put64(K + 376, 0x106aa070);
+    put64(K + 384, 0x19a4c116);
+    put64(K + 392, 0x1e376c08);
+    put64(K + 400, 0x2748774c);
+    put64(K + 408, 0x34b0bcb5);
+    put64(K + 416, 0x391c0cb3);
+    put64(K + 424, 0x4ed8aa4a);
+    put64(K + 432, 0x5b9cca4f);
+    put64(K + 440, 0x682e6ff3);
+    put64(K + 448, 0x748f82ee);
+    put64(K + 456, 0x78a5636f);
+    put64(K + 464, 0x84c87814);
+    put64(K + 472, 0x8cc70208);
+    put64(K + 480, 0x90befffa);
+    put64(K + 488, 0xa4506ceb);
+    put64(K + 496, 0xbef9a3f7);
+    put64(K + 504, 0xc67178f2);
+    return 0;
+}
+
+// Message schedule: W[0..15] are read big-endian directly, then generated by the σ recurrence
+fn sha_sched(W, blk) {
+    var t = 0;
+    while (t < 16) {
+        put64(W + t * 8, sha_be32(blk + t * 4));
+        t = t + 1;
+    }
+    while (t < 64) {
+        let x = get64(W + (t - 2) * 8);
+        let y = get64(W + (t - 15) * 8);
+        let s1 = sha_rotr(x, 17) ^ sha_rotr(x, 19) ^ (x >> 10);
+        let s0 = sha_rotr(y, 7) ^ sha_rotr(y, 18) ^ (y >> 3);
+        let v = get64(W + (t - 7) * 8) + s1 + get64(W + (t - 16) * 8) + s0;
+        put64(W + t * 8, v & 0xFFFFFFFF);
+        t = t + 1;
+    }
+    return 0;
+}
+
+fn sha_block(st, W, K, blk) {
+    sha_sched(W, blk);
+    var a = get64(st + 0);
+    var b = get64(st + 8);
+    var c = get64(st + 16);
+    var d = get64(st + 24);
+    var e = get64(st + 32);
+    var f = get64(st + 40);
+    var g = get64(st + 48);
+    var h = get64(st + 56);
+    var t = 0;
+    while (t < 64) {
+        let S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        //         `~e` is a 64-bit complement (negative), but g is inside [0, 2³²) with all high bits 0,
+        //         so `~e & g` is still inside [0, 2³²) — no extra normalization needed.
+        let ch = (e & f) ^ ((~e) & g);
+        let t1 = (h + S1 + ch + get64(K + t * 8) + get64(W + t * 8)) & 0xFFFFFFFF;
+        let S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = (S0 + maj) & 0xFFFFFFFF;
+        h = g;
+        g = f;
+        f = e;
+        //         **It is d + T1, not e + T1** — FIPS 180-4 says in as many words: "e = d + T1".
+        //         Writing e + T1 neither errors nor crashes, it just makes the whole digest wrong, and wrong exactly as
+        //         "another independent implementation" would be (that is what happened this round: the zincar side and my Python
+        //         reference implementation computed the same wrong value), so a "differential comparison of the two sides"
+        //         cannot catch it — both sides copied the same wrong sentence. Only comparing against hashlib's standard vectors
+        e = (d + t1) & 0xFFFFFFFF;
+        d = c;
+        c = b;
+        b = a;
+        a = (t1 + t2) & 0xFFFFFFFF;
+        t = t + 1;
+    }
+    put64(st + 0, (get64(st + 0) + a) & 0xFFFFFFFF);
+    put64(st + 8, (get64(st + 8) + b) & 0xFFFFFFFF);
+    put64(st + 16, (get64(st + 16) + c) & 0xFFFFFFFF);
+    put64(st + 24, (get64(st + 24) + d) & 0xFFFFFFFF);
+    put64(st + 32, (get64(st + 32) + e) & 0xFFFFFFFF);
+    put64(st + 40, (get64(st + 40) + f) & 0xFFFFFFFF);
+    put64(st + 48, (get64(st + 48) + g) & 0xFFFFFFFF);
+    put64(st + 56, (get64(st + 56) + h) & 0xFFFFFFFF);
+    return 0;
+}
+
+// SHA-256 over [p, p+n), 32 bytes written big-endian into out.
+fn sha256(p, n, out) {
+    let st = alloc(64);        // a..h
+    let W = alloc(512);        // 64 32-bit words
+    let K = alloc(512);        // round constants
+    let tail = alloc(128);     // at most two blocks of tail
+    sha_init(st);
+    sha_init_k(K);
+
+    var pos = 0;
+    while (pos + 64 <= n) {
+        sha_block(st, W, K, p + pos);
+        pos = pos + 64;
+    }
+
+    //     Tail: the remaining bytes + 0x80 + zero padding + the 64-bit bit length (big-endian)
+    let r = n - pos;
+    zcr_memset(tail, 0, 128);
+    var i = 0;
+    while (i < r) {
+        put8(tail + i, get8(p + pos + i));
+        i = i + 1;
+    }
+    put8(tail + r, 0x80);
+    var tlen = 64;
+    if (r + 1 + 8 > 64) { tlen = 128; }
+    let bits = n * 8;
+    var j = 0;
+    while (j < 8) {
+        put8(tail + tlen - 1 - j, (bits >> (j * 8)) & 0xFF);
+        j = j + 1;
+    }
+    sha_block(st, W, K, tail);
+    if (tlen == 128) { sha_block(st, W, K, tail + 64); }
+
+    var k = 0;
+    while (k < 8) {
+        let v = get64(st + k * 8);
+        put8(out + k * 4 + 0, (v >> 24) & 0xFF);
+        put8(out + k * 4 + 1, (v >> 16) & 0xFF);
+        put8(out + k * 4 + 2, (v >> 8) & 0xFF);
+        put8(out + k * 4 + 3, v & 0xFF);
+        k = k + 1;
+    }
+    return 0;
+}
+
+fn put32be(p, v) {
+    var u = v % 4294967296;
+    if (u < 0) { u = u + 4294967296; }
+    put8(p, (u / 16777216) % 256);
+    put8(p + 1, (u / 65536) % 256);
+    put8(p + 2, (u / 256) % 256);
+    put8(p + 3, u % 256);
+    return 0;
+}
+
+fn put64be(p, v) {
+    var i = 0;
+    while (i < 8) {
+        put8(p + i, (v >> ((7 - i) * 8)) & 0xFF);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Mach-O: a 448-byte header + .text/.data + __LINKEDIT (ad-hoc signature)
+//
+// Four differences from ELF, each corresponding to a difference in how the kernel loads:
+//
+//     1. Entry: ELF uses e_entry (an absolute virtual address). Mach-O cannot use LC_MAIN —
+//           load_main() unconditionally sets result->needs_dynlinker = TRUE, and this file has no
+//           LC_LOAD_DYLINKER, so `if (result->needs_dynlinker && !dlp)
+//           ret = LOAD_FAILURE;` → EBADEXEC → SIGKILL. Use LC_UNIXTHREAD instead:
+//           the kernel reads rip from the thread state to create the thread, without going through dyld.
+//     2. Segment table: PT_LOAD only says "from where to where, with what permissions"; LC_SEGMENT_64 also needs the segment name and
+//           nsects, and vmsize must be rounded up to a page (filesize need not be). Two segments here:
+//           __TEXT holds code and data, __LINKEDIT holds the signature.
+//     3. Signature: on Apple Silicon cs_process_global_enforcement() is true, and without
+//           LC_CODE_SIGNATURE it is LOAD_FAILURE — so the ad-hoc signature is computed here.
+//   4. slide：`if ((header->flags & MH_PIE) || is_dyld) slide = aslr_offset;`
+//           With flags = 0 the slide is always 0 and rip is written as an absolute address.
+//
+// There is still only **one executable segment** (__TEXT) and the data page is R+X — the same debt as on the ELF side: the data
+// segment should be read-only+writable and the code segment read-only+executable, and splitting them is something to do when a
+// real segment table is written. A single executable segment is kept for now, because it does not affect correctness,
+// ---------------------------------------------------------------------------
+
+fn build_macho(g) {
+    let img = G_IMG(g);
+    let clen = G_TLEN(g);
+    let dlen = G_OFF_D(g);
+    let rlen = G_OFF_RO(g);
+    let has = G_HASGV(g);
+    let hdr = hdr_of(g);
+    //     No global variables: code and strings in one segment (old layout). With global variables: __TEXT holds
+    //     code and read-only strings (R-X), __DATA gets a page of its own (R-W).
+    var body = hdr + clen + dlen;
+    var text_filesize = (body + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
+    var data_off = hdr + clen;
+    var data_filesize = 0;
+    var data_vmsize = 0;
+    if (has != 0) {
+        text_filesize = (hdr + clen + rlen + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
+        data_off = text_filesize;
+        data_filesize = (dlen + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
+        data_vmsize = data_filesize;
+        var z = 0;
+        while (z < dlen && get8(img + data_off + z) == 0) { z = z + 1; }
+        if (z == dlen) { data_filesize = 0; }
+        body = text_filesize + b2(data_filesize != 0, dlen, 0);
+    }
+    //     codeLimit is the range the signature covers, rounded up to a page — both ld64's __LINKEDIT start and
+    //     codeLimit are page-aligned, and macOS 27's CoreTrust rejects a signature that is not aligned.
+    let code_limit = (body + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
+    //     BSS: the file ends with text; __LINKEDIT's vmaddr is after the BSS page.
+    var link_vm = code_limit;
+    if (has != 0) { link_vm = text_filesize + data_vmsize; }
+    let nslots = code_limit / MACHO_PAGE;
+    let cdlen = CS_HASH_OFF + 32 * nslots;
+    let sig_size = CS_SUPER_HDR + cdlen;
+    let text_vmsize = text_filesize;
+    let link_vmsize = (sig_size + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
+
+    zcr_memset(img, 0, hdr);
+    //     Zero-fill to page boundaries between code and data and between data and __LINKEDIT (labels are not moved).
+    if (has != 0) {
+        zcr_memset(img + hdr + clen + rlen, 0,
+                   data_off - (hdr + clen + rlen));
+    }
+    if (data_filesize != 0) {
+        zcr_memset(img + data_off + dlen, 0, code_limit - (data_off + dlen));
+    }
+
+    // mach_header_64
+    put32(img + 0, 0xfeedfacf);       // MH_MAGIC_64
+    put32(img + 4, 0x01000007);       // CPU_TYPE_X86_64
+    put32(img + 8, 3);                // CPU_SUBTYPE_ALL
+    put32(img + 12, 2);               // MH_EXECUTE
+    put32(img + 16, 5 + b2(has != 0, 1, 0)); // ncmds
+    put32(img + 20, 416 + b2(has != 0, 72, 0)); // sizeofcmds
+    put32(img + 24, 0);               // flags (not MH_PIE → the slide is always 0)
+    put32(img + 28, 0);               // reserved
+
+    //     LC_SEGMENT_64 __PAGEZERO @32 — macOS 27's AppleSystemPolicy outright rejects
+    //     an x86-64 executable without it (Killed: 9, not a single instruction ran).
+    put32(img + 32, 0x19);            // LC_SEGMENT_64
+    put32(img + 36, 72);              // cmdsize
+    put8(img + 40, 95);               // '_'
+    put8(img + 41, 95);               // '_'
+    put8(img + 42, 80);               // 'P'
+    put8(img + 43, 65);               // 'A'
+    put8(img + 44, 71);               // 'G'
+    put8(img + 45, 69);               // 'E'
+    put8(img + 46, 90);               // 'Z'
+    put8(img + 47, 69);               // 'E'
+    put8(img + 48, 82);               // 'R'
+    put8(img + 49, 79);               // 'O'
+    put64(img + 56, 0);               // vmaddr
+    put64(img + 64, MACHO_BASE);      // vmsize: the whole range [0, MACHO_BASE) stays empty
+    put64(img + 72, 0);               // fileoff
+    put64(img + 80, 0);               // filesize
+    put32(img + 88, 0);               // maxprot = none
+    put32(img + 92, 0);               // initprot = none
+    put32(img + 96, 0);               // nsects
+    put32(img + 100, 0);              // flags
+
+    // LC_SEGMENT_64 __TEXT @104
+    put32(img + 104, 0x19);           // LC_SEGMENT_64
+    put32(img + 108, 72);             // cmdsize
+    //     segname "__TEXT": 16 bytes, without the trailing 0 (memset already cleared it)
+    put8(img + 112, 95);              // '_'
+    put8(img + 113, 95);              // '_'
+    put8(img + 114, 84);              // 'T'
+    put8(img + 115, 69);              // 'E'
+    put8(img + 116, 88);              // 'X'
+    put8(img + 117, 84);              // 'T'
+    put64(img + 128, MACHO_BASE);     // vmaddr
+    put64(img + 136, text_vmsize);    // vmsize (page-aligned)
+    put64(img + 144, 0);              // fileoff: the segment starts at the file header
+    put64(img + 152, text_filesize); // filesize
+    put32(img + 160, 7);              // maxprot = rwx
+    put32(img + 164, 5);              // initprot = r|x (same R+X as on the ELF side)
+    put32(img + 168, 0);              // nsects
+    put32(img + 172, 0);              // flags
+
+    var q = 176;
+    if (has != 0) {
+        //         __DATA: the page holding the global variables, RW.
+        put32(img + q, 0x19); put32(img + q + 4, 72);
+        put8(img + q + 8, 95); put8(img + q + 9, 95);
+        put8(img + q + 10, 68); put8(img + q + 11, 65);
+        put8(img + q + 12, 84); put8(img + q + 13, 65);
+        put64(img + q + 24, MACHO_BASE + text_filesize);
+        put64(img + q + 32, data_vmsize);
+        put64(img + q + 40, text_filesize);
+        put64(img + q + 48, data_filesize);
+        put32(img + q + 56, 3); put32(img + q + 60, 3);
+        put32(img + q + 64, 0); put32(img + q + 68, 0);
+        q = q + 72;
+    }
+    //     LC_SEGMENT_64 __LINKEDIT @176 — read-only. It does not map the file header, so it does not take part
+    //     in the kernel's check that "there must be exactly one segment with fileoff == 0 and R|X"
+    //     (found_header_segment in mach_loader.c).
+    put32(img + q + 0, 0x19);
+    put32(img + q + 4, 72);
+    put8(img + q + 8, 95);              // '_'
+    put8(img + q + 9, 95);              // '_'
+    put8(img + q + 10, 76);              // 'L'
+    put8(img + q + 11, 73);              // 'I'
+    put8(img + q + 12, 78);              // 'N'
+    put8(img + q + 13, 75);              // 'K'
+    put8(img + q + 14, 69);              // 'E'
+    put8(img + q + 15, 68);              // 'D'
+    put8(img + q + 16, 73);              // 'I'
+    put8(img + q + 17, 84);              // 'T'
+    put64(img + q + 24, MACHO_BASE + link_vm);
+    put64(img + q + 32, link_vmsize);
+    put64(img + q + 40, code_limit);
+    put64(img + q + 48, sig_size);
+    put32(img + q + 56, 1);              // maxprot = r
+    put32(img + q + 60, 1);              // initprot = r
+    put32(img + q + 64, 0);
+    put32(img + q + 68, 0);
+
+    //     LC_UNIXTHREAD @248: cmd cmdsize flavor count + 21 uint64s
+    put32(img + q + 72, 0x5);            // LC_UNIXTHREAD
+    put32(img + q + 76, 184);
+    put32(img + q + 80, 4);              // flavor = x86_THREAD_STATE64
+    put32(img + q + 84, 42);             // count = 168 / 4
+    //     The state starts at img+264 (memset already cleared it). cs is filled in by the kernel (set_thread_state64
+    //     forces USER64_CS when full == FALSE), fs/gs stay 0. rsp stays 0 —
+    //     thread_userstack() sees 0 and uses VM_USRSTACK64, then exec_copyout_strings
+    //     + thread_setuserstack put argc/argv there and overwrite rsp. rflags stays 0, the kernel
+    //     does (ts->rflags & ~EFL_USER_CLEAR) | EFL_USER_SET.
+    //     rip is the 17th field: 264 + 16 * 8 = 392.
+    put64(img + q + 216, MACHO_BASE + hdr);
+
+    // LC_CODE_SIGNATURE @432
+    put32(img + q + 256, 0x1d);
+    put32(img + q + 260, 16);
+    put32(img + q + 264, code_limit);
+    put32(img + q + 268, sig_size);
+
+    // SuperBlob
+    let sb = img + code_limit;
+    let cd = sb + CS_SUPER_HDR;
+    put32be(sb + 0, 0xfade0cc0);      // CSMAGIC_EMBEDDED_SIGNATURE
+    put32be(sb + 4, sig_size);
+    put32be(sb + 8, 1);               // count
+    put32be(sb + 12, 0);              // CSSLOT_CODEDIRECTORY
+    put32be(sb + 16, CS_SUPER_HDR);   // offset
+
+    // CodeDirectory
+    put32be(cd + 0, 0xfade0c02);      // CSMAGIC_CODEDIRECTORY
+    put32be(cd + 4, cdlen);
+    put32be(cd + 8, 0x20400);         // CS_SUPPORTSEXECSEG
+    put32be(cd + 12, CS_ADHOC + CS_LINKER_SIGNED);
+    put32be(cd + 16, CS_HASH_OFF);
+    put32be(cd + 20, CS_CD_HDR);      // identOffset
+    put32be(cd + 24, 0);              // nSpecialSlots
+    put32be(cd + 28, nslots);         // nCodeSlots
+    put32be(cd + 32, code_limit);
+    put8(cd + 36, 32);                // hashSize = SHA256_DIGEST_LENGTH
+    put8(cd + 37, 2);                 // hashType = CS_HASHTYPE_SHA256
+    put8(cd + 38, 0);                 // platform
+    put8(cd + 39, CS_PAGE_SHIFT);     // pageSize
+    put32be(cd + 40, 0);              // spare2
+    put32be(cd + 44, 0);              // scatterOffset
+    put32be(cd + 48, 0);              // teamOffset
+    put32be(cd + 52, 0);              // spare3
+    put64be(cd + 56, 0);              // codeLimit64 = 0 → use the 32-bit codeLimit
+    put64be(cd + 64, MACHO_BASE);     // execSegBase
+    put64be(cd + 72, code_limit);     // execSegLimit
+    put64be(cd + 80, 1);              // execSegFlags = CS_EXECSEG_MAIN_BINARY
+    //     ident "zincar" + NUL @88 (92..95 stay 0, hashOffset rounds up to 96)
+    put8(cd + 88, 99);                // 'c'
+    put8(cd + 89, 112);               // 'p'
+    put8(cd + 90, 101);               // 'e'
+    put8(cd + 91, 116);               // 't'
+
+    //     Page hashes: page i covers [i*4096, min((i+1)*4096, codeLimit)) —
+    //     **the last page hashes only the actual bytes**, it is not zero-filled to a full page.
+    let hout = alloc(32);
+    var i = 0;
+    while (i < nslots) {
+        let start = i * MACHO_PAGE;
+        var len = MACHO_PAGE;
+        if (start + len > code_limit) { len = code_limit - start; }
+        sha256(img + start, len, hout);
+        var j = 0;
+        while (j < 32) {
+            put8(cd + CS_HASH_OFF + i * 32 + j, get8(hout + j));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return code_limit + sig_size;
+}
+
+// ---------------------------------------------------------------------------
+// PE32+: import table, relocations and the file itself
+//
+// The layout is not invented here: asm0/pe.py is the reference implementation, and the same .cas
+// must produce the same bytes from both assemblers (tests/windows.zcr compares them).
+// ---------------------------------------------------------------------------
+
+// Collect `.import <dll> <function>` before the passes. The directive emits no bytes; the table
+// is built once, after the data length is known.
+fn pe_scan(g) {
+    let src = G_SRC(g);
+    let n = G_SRC_N(g);
+    var i = 0;
+    var line = 0;
+    while (i < n) {
+        let e = find_nl(src, i, n);
+        line = line + 1;
+        put64(g + 88, line);
+        var p = src + i;
+        var m = e - i;
+        let ws = skip_ws(p, m);
+        p = p + ws;
+        m = m - ws;
+        m = rtrim(p, m);
+        if (m > 7 && get8(p) == 46 && same_ci(p, 7, ".import", 7) != 0 &&
+            is_ws(get8(p + 7)) != 0) {
+            var q = p + 7;
+            var qn = m - 7;
+            let s = skip_ws(q, qn);
+            q = q + s;
+            qn = qn - s;
+            let w = first_word(q, qn);
+            let dllp = q;
+            let dlln = w;
+            var r = q + w;
+            var rn = qn - w;
+            let s2 = skip_ws(r, rn);
+            r = r + s2;
+            rn = rn - s2;
+            let w2 = first_word(r, rn);
+            let nap = r;
+            let nan = w2;
+            if (dlln == 0 || nan == 0 || rn != w2) {
+                a_fail(G_LINE(g), ".import requires exactly <dll> <function>");
+            }
+            if (pe_imp_find(g, dllp, dlln, nap, nan) < 0) {
+                pe_imp_add(g, dllp, dlln, nap, nan);
+            }
+        }
+        i = e + 1;
+    }
+    return 0;
+}
+
+// .rdata = the program's data, then one import descriptor per DLL, the ILT/IAT pairs, the
+// hint/name table and the DLL names. wr = 0 only measures (the zeroing pass needs the end first);
+// wr = 1 writes the bytes and records the IAT slot RVAs.
+fn pe_layout(g, rdata_off, dlen, rdata_rva, wr) {
+    let img = G_IMG(g);
+    let nimp = G_PE_NIMP(g);
+    var groups = pe_group_count(g);
+
+    var cursor = rdata_off + align_to(dlen, 4);
+    let desc = cursor;
+    cursor = cursor + 20 * (groups + 1);
+
+    // One (ILT, IAT) pair per DLL, in first-appearance order.
+    var gi = 0;
+    var i = 0;
+    var iat_first = 0;
+    var iat_last = 0;
+    while (i < nimp) {
+        if (pe_first_of_dll(g, i) != 0) {
+            let names = pe_group_names(g, i);
+            cursor = align_to(cursor, 8);
+            if (wr != 0) { put64(pe_grp(g, gi) + 0, cursor); }
+            cursor = cursor + 8 * (names + 1);
+            cursor = align_to(cursor, 8);
+            if (wr != 0) {
+                put64(pe_grp(g, gi) + 8, cursor);
+                if (gi == 0) { iat_first = cursor; }
+                iat_last = cursor + 8 * (names + 1);
+            }
+            cursor = cursor + 8 * (names + 1);
+            gi = gi + 1;
+        }
+        i = i + 1;
+    }
+
+    // Hint/name entries, and the ILT/IAT entries that point at them. The hint field is 0:
+    // Windows resolves by name, the ordinal is not used.
+    var hintc = cursor;
+    gi = 0;
+    i = 0;
+    while (i < nimp) {
+        if (pe_first_of_dll(g, i) != 0) {
+            var j = 0;
+            var k = i;
+            while (k < nimp) {
+                if (pe_same(get64(pe_ent(g, k)), get64(pe_ent(g, k) + 8),
+                            get64(pe_ent(g, i)), get64(pe_ent(g, i) + 8)) != 0 &&
+                    pe_name_unique(g, k) != 0) {
+                    hintc = align_to(hintc, 2);
+                    let hp = get64(pe_ent(g, k) + 16);
+                    let hn = get64(pe_ent(g, k) + 24);
+                    let hoff = hintc;
+                    hintc = hintc + 2 + hn + 1;
+                    if (wr != 0) {
+                        put16(img + hoff, 0);
+                        var z = 0;
+                        while (z < hn) { put8(img + hoff + 2 + z, get8(hp + z)); z = z + 1; }
+                        put8(img + hoff + 2 + hn, 0);
+                        let ilt = get64(pe_grp(g, gi) + 0);
+                        let iat = get64(pe_grp(g, gi) + 8);
+                        put64(img + ilt + j * 8, rdata_rva + (hoff - rdata_off));
+                        put64(img + iat + j * 8, rdata_rva + (hoff - rdata_off));
+                        pe_slot_add(g, hp, hn, rdata_rva + (iat - rdata_off) + j * 8);
+                    }
+                    j = j + 1;
+                }
+                k = k + 1;
+            }
+            gi = gi + 1;
+        }
+        i = i + 1;
+    }
+
+    // DLL names.
+    var dllc = align_to(hintc, 2);
+    gi = 0;
+    i = 0;
+    while (i < nimp) {
+        if (pe_first_of_dll(g, i) != 0) {
+            dllc = align_to(dllc, 2);
+            let dp = get64(pe_ent(g, i) + 0);
+            let dn = get64(pe_ent(g, i) + 8);
+            if (wr != 0) {
+                put64(pe_grp(g, gi) + 16, dllc);
+                var z = 0;
+                while (z < dn) { put8(img + dllc + z, get8(dp + z)); z = z + 1; }
+                put8(img + dllc + dn, 0);
+            }
+            dllc = dllc + dn + 1;
+            gi = gi + 1;
+        }
+        i = i + 1;
+    }
+
+    if (wr != 0) {
+        gi = 0;
+        i = 0;
+        while (i < nimp) {
+            if (pe_first_of_dll(g, i) != 0) {
+                let ilt = get64(pe_grp(g, gi) + 0);
+                let iat = get64(pe_grp(g, gi) + 8);
+                let dll = get64(pe_grp(g, gi) + 16);
+                put32(img + desc + gi * 20 + 0, rdata_rva + (ilt - rdata_off));
+                put32(img + desc + gi * 20 + 4, 0);
+                put32(img + desc + gi * 20 + 8, 0);
+                put32(img + desc + gi * 20 + 12, rdata_rva + (dll - rdata_off));
+                put32(img + desc + gi * 20 + 16, rdata_rva + (iat - rdata_off));
+                gi = gi + 1;
+            }
+            i = i + 1;
+        }
+        if (nimp != 0) {
+            put64(g + 224, rdata_rva + (desc - rdata_off));
+            put64(g + 232, 20 * (groups + 1));
+            put64(g + 240, rdata_rva + (iat_first - rdata_off));
+            put64(g + 248, iat_last - iat_first);
+        }
+    }
+    return dllc;
+}
+
+// Called after pass 2 (the data length is final) and before pass 3 (a callimp needs the slot).
+fn pe_prepare(g) {
+    let img = G_IMG(g);
+    let dlen = G_OFF_D(g);
+    let text_total = G_TLEN(g) + G_OFF_RO(g);
+    let rdata_off = PE_HDR + align_to(text_total, PE_FILE);
+    let rdata_rva = PE_TEXT_RVA + align_to(text_total, PE_SECT);
+    let end = pe_layout(g, rdata_off, dlen, rdata_rva, 0);
+    zcr_memset(img + rdata_off + dlen, 0, end - (rdata_off + dlen));
+    pe_layout(g, rdata_off, dlen, rdata_rva, 1);
+    return 0;
+}
+
+fn pe_page(rva) { return rva / PE_SECT * PE_SECT; }
+
+// A relocation block is 8 bytes + 2 per entry, padded to 4. One block per 4 KiB page.
+// The sites are recorded in emission order, so both the pages and the offsets inside a page
+// arrive already sorted.
+fn pe_reloc_size(g) {
+    let n = G_PE_NABS(g);
+    var i = 0;
+    var size = 0;
+    while (i < n) {
+        let pg = pe_page(PE_TEXT_RVA + get64(G_PE_ABS(g) + i * 8));
+        var k = i;
+        while (k < n && pe_page(PE_TEXT_RVA + get64(G_PE_ABS(g) + k * 8)) == pg) { k = k + 1; }
+        size = size + align_to(8 + 2 * (k - i), 4);
+        i = k;
+    }
+    return size;
+}
+
+fn pe_reloc_write(g, off) {
+    let img = G_IMG(g);
+    let n = G_PE_NABS(g);
+    var i = 0;
+    var p = off;
+    while (i < n) {
+        let pg = pe_page(PE_TEXT_RVA + get64(G_PE_ABS(g) + i * 8));
+        var k = i;
+        while (k < n && pe_page(PE_TEXT_RVA + get64(G_PE_ABS(g) + k * 8)) == pg) { k = k + 1; }
+        let blk = align_to(8 + 2 * (k - i), 4);
+        put32(img + p, pg);
+        put32(img + p + 4, blk);
+        var q = p + 8;
+        var j = i;
+        while (j < k) {
+            let rva = PE_TEXT_RVA + get64(G_PE_ABS(g) + j * 8);
+            put16(img + q, 40960 + (rva % PE_SECT));   // 0xA000 = IMAGE_REL_BASED_DIR64
+            q = q + 2;
+            j = j + 1;
+        }
+        p = p + blk;
+        i = k;
+    }
+    return 0;
+}
+
+fn pe_section(img, off, name, vsize, va, rawsize, rawptr, chars) {
+    var i = 0;
+    let nl = zcr_strlen(name);
+    while (i < 8) {
+        if (i < nl) { put8(img + off + i, get8(name + i)); }
+        else { put8(img + off + i, 0); }
+        i = i + 1;
+    }
+    put32(img + off + 8, vsize);
+    put32(img + off + 12, va);
+    put32(img + off + 16, rawsize);
+    put32(img + off + 20, rawptr);
+    put32(img + off + 24, 0);
+    put32(img + off + 28, 0);
+    put16(img + off + 32, 0);
+    put16(img + off + 34, 0);
+    put32(img + off + 36, chars);
+    return 0;
+}
+
+fn pe_build(g) {
+    let img = G_IMG(g);
+    let text_total = G_TLEN(g) + G_OFF_RO(g);
+    let dlen = G_OFF_D(g);
+    let text_raw = align_to(text_total, PE_FILE);
+    let rdata_off = PE_HDR + text_raw;
+    let rdata_rva = PE_TEXT_RVA + align_to(text_total, PE_SECT);
+    let end = pe_layout(g, rdata_off, dlen, rdata_rva, 0);
+    let rdata_len = end - rdata_off;
+    let rdata_raw = align_to(rdata_len, PE_FILE);
+    let reloc_rva = align_to(rdata_rva + rdata_len, PE_SECT);
+    let reloc_len = pe_reloc_size(g);
+    let reloc_raw = align_to(reloc_len, PE_FILE);
+    let reloc_off = rdata_off + rdata_raw;
+    let total = reloc_off + reloc_raw;
+    var size_image = rdata_rva + rdata_len;
+    if (reloc_len != 0 && reloc_rva + reloc_len > size_image) { size_image = reloc_rva + reloc_len; }
+    size_image = align_to(size_image, PE_SECT);
+    var nsec = 2;
+    if (reloc_len != 0) { nsec = 3; }
+
+    let entry_va = sym_get(g, "_start", 6);
+    if (entry_va < 0) {
+        zcr_eprintln("zincar-as: no _start label");
+        zcr_exit(1);
+    }
+    let entry_rva = entry_va - PE_BASE;
+    if (entry_rva < PE_TEXT_RVA || entry_rva >= PE_TEXT_RVA + text_total) {
+        zcr_eprintln("zincar-as: _start is outside .text");
+        zcr_exit(1);
+    }
+
+    if (total > ASM_IMG) {
+        zcr_eprintln("zincar-as: PE image exceeds ASM_IMG (raise the limit)");
+        zcr_exit(1);
+    }
+
+    // Headers, the padding after .text, and everything from the end of the import structures on
+    // (rdata padding + .reloc). The code and data bytes are already in place.
+    zcr_memset(img, 0, PE_HDR);
+    zcr_memset(img + PE_HDR + text_total, 0, rdata_off - (PE_HDR + text_total));
+    zcr_memset(img + end, 0, total - end);
+    if (reloc_len != 0) { pe_reloc_write(g, reloc_off); }
+
+    put8(img + 0, 77);                        // 'M'
+    put8(img + 1, 90);                        // 'Z'
+    put32(img + 60, 64);                      // e_lfanew = 0x40
+    put32(img + 64, 17744);                   // "PE\0\0"
+    put16(img + 68, PE_MACHINE_AMD64);        // IMAGE_FILE_MACHINE_AMD64
+    put16(img + 70, nsec);
+    put16(img + 84, 240);                     // SizeOfOptionalHeader
+    put16(img + 86, 34);                      // executable | large address aware
+
+    let o = 88;                               // optional header
+    put16(img + o + 0, PE_MAGIC_PE32P);             // 0x20B: PE32+
+    put32(img + o + 4, text_raw);                   // SizeOfCode
+    put32(img + o + 8, rdata_raw + reloc_raw);      // SizeOfInitializedData
+    put32(img + o + 16, entry_rva);
+    put32(img + o + 20, PE_TEXT_RVA);               // BaseOfCode
+    put64(img + o + 24, PE_BASE);
+    put32(img + o + 32, PE_SECT);
+    put32(img + o + 36, PE_FILE);
+    put16(img + o + 40, 6);
+    put16(img + o + 42, 0);
+    put16(img + o + 44, 0);
+    put16(img + o + 46, 0);
+    put16(img + o + 48, 6);
+    put16(img + o + 50, 0);
+    put32(img + o + 56, size_image);
+    put32(img + o + 60, PE_HDR);
+    put16(img + o + 68, 3);                         // console subsystem
+    // NX_COMPAT | TERMINAL_SERVER_AWARE, plus DYNAMIC_BASE when there is a .reloc section.
+    put16(img + o + 70, PE_DLLCHARS + b2(reloc_len != 0, 64, 0));
+    // Preserve old CAS from the anchor/reference ladder unless the caller declares a reserve.
+    let stack = G_PE_STACK(g);
+    put64(img + o + 72, b2(stack == 0, STACK_BYTES, stack));
+    put64(img + o + 80, 65536);                     // stack commit 64 KiB
+    put64(img + o + 88, 1048576);                   // heap reserve 1 MiB
+    put64(img + o + 96, 4096);                      // heap commit 4 KiB
+    put32(img + o + 108, 16);                       // NumberOfRvaAndSizes
+    if (G_PE_NIMP(g) != 0) {
+        put32(img + o + 112 + 8, G_PE_IRVA(g));
+        put32(img + o + 116 + 8, G_PE_ISIZE(g));
+        put32(img + o + 112 + 12 * 8, G_PE_IARVA(g));
+        put32(img + o + 116 + 12 * 8, G_PE_IASIZE(g));
+    }
+    if (reloc_len != 0) {
+        put32(img + o + 112 + 5 * 8, reloc_rva);
+        put32(img + o + 116 + 5 * 8, reloc_len);
+    }
+
+    pe_section(img, 328, ".text", text_total, PE_TEXT_RVA, text_raw, PE_HDR, PE_CHARS_CODE);
+    pe_section(img, 368, ".rdata", rdata_len, rdata_rva, rdata_raw, rdata_off, PE_CHARS_DATA);
+    if (nsec == 3) {
+        pe_section(img, 408, ".reloc", reloc_len, reloc_rva, reloc_raw, reloc_off, PE_CHARS_RELOC);
+    }
+    return total;
+}
+// The three target-dependent things: header length, base address, wrapper function. Kept together so that changing a target cannot miss one.
+//
+// The target lives at g + 144: 0..143 are already used (g + 136 is try_int's scratch area) and g is
+// 256 bytes, so 144..255 are free. **G_MODE must not be borrowed**: that one is the pass mode
+// (1/2/3), and borrowing it would make "the second scan" collide with "the macos target".
+fn G_TGT(g)   { return get64(g + 144); }
+fn is_macho(g) { return G_TGT(g) == 1; }
+fn hdr_of(g)  {
+    if (is_pe(g)) { return PE_HDR; }
+    if (is_macho(g)) { return MACHO_HDR + b2(G_HASGV(g) != 0, 72, 0); }
+    return ASM_HDR + b2(G_HASGV(g) != 0, 56, 0);
+}
+fn base_of(g) {
+    if (is_pe(g)) { return PE_BASE; }
+    return b2(is_macho(g), MACHO_BASE, ASM_BASE);
+}
+// The start of the data segment in the file. Without global variables it follows the code directly (old layout);
+// with them it starts after the code page and is mapped separately as RW. The x86-64 Mach-O / ELF pages are both 4 KiB.
+fn xdata_off(g) {
+    let h = hdr_of(g);
+    if (is_pe(g)) {
+        // PE file offsets and RVAs diverge: .rdata sits on the next file-alignment boundary,
+        // while its RVA sits on the next section-alignment boundary.
+        return h + align_to(G_TLEN(g) + G_OFF_RO(g), PE_FILE);
+    }
+    if (G_HASGV(g) == 0) { return h + G_TLEN(g); }
+    return (h + G_TLEN(g) + G_OFF_RO(g) + 4095) / 4096 * 4096;
+}
+
+// The VA of the data segment. ELF/Mach-O map file offset and VA onto each other; PE does not.
+fn data_va(g) {
+    if (is_pe(g)) {
+        return base_of(g) + PE_TEXT_RVA + align_to(G_TLEN(g) + G_OFF_RO(g), PE_SECT);
+    }
+    return base_of(g) + xdata_off(g);
+}
+
+// ---------------------------------------------------------------------------
+
+fn strip_all(p, n) {
+    var i = 0;
+    while (i < n) {
+        let e = find_nl(p, i, n);
+        strip_comment(p + i, e - i);
+        i = e + 1;
+    }
+    return 0;
+}
+
+// Whether the input contains `.gN:` data labels (global variables). `.globl` also starts with ".g",
+// so a digit and a colon have to follow. The scan runs after strip_all, with the comments already removed.
+fn has_gvar_src(p, n) {
+    var i = 0;
+    while (i < n) {
+        let e = find_nl(p, i, n);
+        var q = p + i;
+        var m = e - i;
+        strip_comment(q, m);
+        m = rtrim(q, m);
+        let ws = skip_ws(q, m);
+        q = q + ws;
+        m = m - ws;
+        if (m >= 4 && get8(q) == 46 && get8(q + 1) == 103) {
+            var j = 2;
+            while (j < m && get8(q + j) >= 48 && get8(q + j) <= 57) { j = j + 1; }
+            if (j > 2 && j < m && get8(q + j) == 58) { return 1; }
+        }
+        i = e + 1;
+    }
+    return 0;
+}
+
+include "as_arm64.zcr";
+
+fn main(h, sp) {
+    if (zcr_argc(sp) < 2) {
+        zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64]");
+        return 1;
+    }
+
+    let g = alloc(264);
+    zcr_memset(g, 0, 264);
+
+    //     The target lives at g + 144. The default is linux-x86_64: the output is byte-for-byte identical to the one without the option.
+    var ai = 1;
+    var file = 0;
+    while (ai < zcr_argc(sp)) {
+        let t = zcr_argv(sp, ai);
+        if (zcr_strncmp(t, "--target=", 9) == 0) {
+            if (zcr_strcmp(t + 9, "linux-x86_64") == 0) {
+                put64(g + 144, 0);
+            } else if (zcr_strcmp(t + 9, "macos-x86_64") == 0) {
+                put64(g + 144, 1);
+            } else if (zcr_strcmp(t + 9, "macos-aarch64") == 0) {
+                put64(g + 144, 2);
+            } else if (zcr_strcmp(t + 9, "windows-x86_64") == 0) {
+                put64(g + 144, 3);
+            } else {
+                //                 Byte-for-byte identical to asm0/zincaras.py (tests/asm.sh compares byte by byte).
+                zcr_eprint("zincaras: unknown --target=");
+                zcr_eprint(t + 9);
+                zcr_eprintln(" (optional linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64)");
+                return 2;
+            }
+        } else if (file == 0) {
+            file = t;
+        } else {
+            zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64]");
+            return 2;
+        }
+        ai = ai + 1;
+    }
+    if (file == 0) {
+        zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64]");
+        return 1;
+    }
+
+    if (get64(g + 144) == 2) {
+        return arm_assemble(file);
+    }
+    let src = alloc(ASM_SRC_BUF);
+    let img = alloc(ASM_IMG);
+    let syms = alloc(ASM_SYMS_BYTES);
+    let ops = alloc(ASM_OPS);
+    zcr_memset(syms, 0, ASM_SYMS_BYTES);
+
+    put64(g + 0, src);
+    put64(g + 16, img);
+    put64(g + 24, syms);
+    put64(g + 72, ops);
+
+    let n = zcr_readfile(file, src, ASM_SRC);
+    if (n < 0) {
+        zcr_eprintln("zincar-as: cannot read file");
+        return 1;
+    }
+    if (n > ASM_SRC) {
+        zcr_eprintln("zincar-as: file too large (limit 4 MiB)");
+        return 1;
+    }
+    put8(src + n, 0);
+    put64(g + 8, n);
+
+    strip_all(src, n);
+    put64(g + 152, has_gvar_src(src, n));
+    if (is_pe(g)) {
+        put64(g + 168, alloc(PE_IMP_BYTES));
+        put64(g + 184, alloc(PE_SLOT_BYTES));
+        put64(g + 200, alloc(PE_ABS_BYTES));
+        put64(g + 216, alloc(PE_GROUP_BYTES));
+        pe_scan(g);
+    }
+    //     .text starts at a fixed RVA on PE (0x1000), not at the header's file offset; the two only
+    //     coincide for ELF and Mach-O, which is why this is written out instead of reusing hdr_of.
+    put64(g + 56, base_of(g) + b2(is_pe(g), PE_TEXT_RVA, hdr_of(g)));
+    put64(g + 64, data_va(g));
+
+    pass(g, 1);
+    //     The data start: without global variables it follows the code directly (old layout); with them it starts after the code page.
+    put64(g + 64, data_va(g));
+    pass(g, 2);
+    let dlen = G_OFF_D(g);
+    //     The IAT slots are an input of pass 3: a callimp patches its displacement while it is emitted.
+    if (is_pe(g)) { pe_prepare(g); }
+    pass(g, 3);
+
+    //     All three passes must agree on the segment length: a disagreement means some instruction's encoding
+    //     depended on a label value, and "the two scans" rest entirely on the length being independent of label values.
+    if (G_OFF_T(g) != G_TLEN(g) || G_OFF_D(g) != dlen) {
+        zcr_eprintln("zincar-as: internal error: segment length is unstable");
+        return 1;
+    }
+
+    //     **b2(is_macho(g), build_macho(g), build_elf(g)) must not be used**: b2 is an ordinary
+    //     function, so both branches get evaluated — build_macho would run once even for the ELF target and
+    //     write a 128-byte header into img. Although only build_elf's return value is taken later, img has
+    //     already been dirtied (the ELF header is written after it, so the result happens to be right) — but that is a
+    //     coincidence of write ordering, not a design. An explicit branch does not have this problem.
+    var total = 0;
+    if (is_pe(g)) {
+        total = pe_build(g);
+    } else if (is_macho(g)) {
+        total = build_macho(g);
+    } else {
+        total = build_elf(g);
+    }
+    zcr_write_n(1, img, total);
+    return 0;
+}
+

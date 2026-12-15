@@ -1,0 +1,39 @@
+name: macOS arm64
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    name: Full suite + trust chain
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Versions
+        run: |
+          uname -m
+          python3 --version
+          clang --version | head -1
+
+      - name: Rebuild from source only
+        run: python3 tools/bootstrap.py --cold
+
+      - name: Full test suite + trust chain
+        run: ./bin/zincar test -j 4 --trust --strict
+
+      - name: Named-module JSON CLI smoke
+        run: python3 tests/zjq_smoke.py
+
+      - name: Native directory search CLI smoke
+        run: python3 -I -B tests/zscan_smoke.py

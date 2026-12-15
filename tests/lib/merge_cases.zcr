@@ -1,0 +1,305 @@
+// merge_cases.zcr — merge several fn main() test cases into one argv dispatcher.
+//
+// This replaces tests/lib/merge_cases.py. The test directory contains an
+// `order` file and numbered case sources; the output is a single Zincar program
+// that includes the runtime, renames top-level declarations per case, and
+// dispatches on argv[1].
+
+include "$RT";
+
+const OUT_CAP = 8388608;
+
+fn err(s) {
+    zcr_write_n(2, s, zcr_strlen(s));
+    return 0;
+}
+
+fn emit(o, p, n) i64 {
+    let len = get64(o);
+    if (len + n > OUT_CAP - 8) {
+        err("merge_cases: output too large\n");
+        return 0 - 1;
+    }
+    zcr_memcpy(o + 8 + len, p, n);
+    put64(o, len + n);
+    return 0;
+}
+
+fn emitc(o, c) i64 {
+    let len = get64(o);
+    if (len + 1 > OUT_CAP - 8) { return 0 - 1; }
+    put8(o + 8 + len, c);
+    put64(o, len + 1);
+    return 0;
+}
+
+fn emits(o, s) i64 {
+    return emit(o, s, zcr_strlen(s));
+}
+
+fn emit_dec(o, v) i64 {
+    let buf = alloc(24);
+    var i = 23;
+    var x = v;
+    if (x == 0) { return emitc(o, 48); }
+    while (x > 0) {
+        put8(buf + i, 48 + x % 10);
+        x = x / 10;
+        i = i - 1;
+    }
+    return emit(o, buf + i + 1, 23 - i);
+}
+
+fn ident_start(c) i64 {
+    if (c >= 65 && c <= 90) { return 1; }
+    if (c >= 97 && c <= 122) { return 1; }
+    if (c == 95) { return 1; }
+    return 0;
+}
+fn ident_char(c) i64 {
+    if (ident_start(c) != 0) { return 1; }
+    if (c >= 48 && c <= 57) { return 1; }
+    return 0;
+}
+
+fn skip_string(src, i, n) i64 {
+    // i points at the opening quote.
+    var j = i + 1;
+    while (j < n) {
+        if (get8(src + j) == 92 && j + 1 < n) { j = j + 2; }
+        else if (get8(src + j) == 34) { return j + 1; }
+        else { j = j + 1; }
+    }
+    return n;
+}
+
+fn tok_eq(p, n, q, m) i64 {
+    if (n != m) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) != get8(q + i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn collect_names(src, n, np, nl) i64 {
+    var count = 0;
+    var i = 0;
+    while (i < n) {
+        let c = get8(src + i);
+        if (c == 34) { i = skip_string(src, i, n); }
+        else if (ident_start(c) != 0) {
+            let a = i;
+            while (i < n && ident_char(get8(src + i)) != 0) { i = i + 1; }
+            let tn = i - a;
+            if (tok_eq(src + a, tn, "fn", 2) != 0 ||
+                tok_eq(src + a, tn, "struct", 6) != 0 ||
+                tok_eq(src + a, tn, "const", 5) != 0) {
+                while (i < n && (get8(src + i) == 32 || get8(src + i) == 9 || get8(src + i) == 10)) { i = i + 1; }
+                if (i < n && ident_start(get8(src + i)) != 0) {
+                    let b = i;
+                    while (i < n && ident_char(get8(src + i)) != 0) { i = i + 1; }
+                    if (tok_eq(src + b, i - b, "main", 4) == 0 && count < 256) {
+                        put64(np + count * 8, src + b);
+                        put64(nl + count * 8, i - b);
+                        count = count + 1;
+                    }
+                }
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    return count;
+}
+
+fn name_at(names, lens, count, p, n) i64 {
+    var i = 0;
+    while (i < count) {
+        if (tok_eq(p, n, get64(names + i * 8), get64(lens + i * 8)) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn rename_into(src, n, names, lens, count, idx, o) i64 {
+    var i = 0;
+    while (i < n) {
+        let c = get8(src + i);
+        if (c == 34) {
+            let e = skip_string(src, i, n);
+            emit(o, src + i, e - i);
+            i = e;
+        } else if (ident_start(c) != 0) {
+            let a = i;
+            while (i < n && ident_char(get8(src + i)) != 0) { i = i + 1; }
+            emit(o, src + a, i - a);
+            if (name_at(names, lens, count, src + a, i - a) != 0) {
+                emitc(o, 95); emitc(o, 99); emit_dec(o, idx);
+            }
+        } else {
+            emitc(o, c);
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+fn trim_both(p, n) i64 {
+    var a = 0;
+    while (a < n && (get8(p + a) == 32 || get8(p + a) == 9 || get8(p + a) == 10 || get8(p + a) == 13)) { a = a + 1; }
+    var e = n;
+    while (e > a && (get8(p + e - 1) == 32 || get8(p + e - 1) == 9 || get8(p + e - 1) == 10 || get8(p + e - 1) == 13)) { e = e - 1; }
+    return (a << 32) | (e - a);
+}
+
+fn trim_nl(p, n) i64 {
+    var a = 0;
+    while (a < n && get8(p + a) == 10) { a = a + 1; }
+    var e = n;
+    while (e > a && get8(p + e - 1) == 10) { e = e - 1; }
+    return (a << 32) | (e - a);
+}
+
+fn emit_case(src, n, idx, o) i64 {
+    let names = alloc(256 * 8);
+    let lens = alloc(256 * 8);
+    let renamed = alloc(1048576);
+    put64(renamed, 0);
+    let count = collect_names(src, n, names, lens);
+    if (rename_into(src, n, names, lens, count, idx, renamed) != 0) { return 1; }
+    let rn = get64(renamed);
+    let rp = renamed + 8;
+
+    // Find `fn main` and its balanced body.
+    var i = 0;
+    var fstart = 0 - 1;
+    var bstart = 0 - 1;
+    var bend = 0 - 1;
+    while (i < rn) {
+        let c = get8(rp + i);
+        if (c == 34) { i = skip_string(rp, i, rn); }
+        else if (ident_start(c) != 0) {
+            let a = i;
+            while (i < rn && ident_char(get8(rp + i)) != 0) { i = i + 1; }
+            if (tok_eq(rp + a, i - a, "fn", 2) != 0) {
+                while (i < rn && (get8(rp + i) == 32 || get8(rp + i) == 9 || get8(rp + i) == 10)) { i = i + 1; }
+                let b = i;
+                while (i < rn && ident_char(get8(rp + i)) != 0) { i = i + 1; }
+                if (tok_eq(rp + b, i - b, "main", 4) != 0) {
+                    fstart = a;
+                    while (i < rn && get8(rp + i) != 40) { i = i + 1; }
+                    var depth = 0;
+                    while (i < rn) {
+                        if (get8(rp + i) == 40) { depth = depth + 1; }
+                        else if (get8(rp + i) == 41) { depth = depth - 1; if (depth == 0) { i = i + 1; break; } }
+                        i = i + 1;
+                    }
+                    while (i < rn && get8(rp + i) != 123) { i = i + 1; }
+                    bstart = i;
+                    depth = 0;
+                    while (i < rn) {
+                        let ch = get8(rp + i);
+                        if (ch == 34) { i = skip_string(rp, i, rn); }
+                        else {
+                            if (ch == 123) { depth = depth + 1; }
+                            else if (ch == 125) { depth = depth - 1; if (depth == 0) { bend = i; break; } }
+                            i = i + 1;
+                        }
+                    }
+                    break;
+                }
+            }
+        } else {
+            i = i + 1;
+        }
+    }
+    if (bend < 0) {
+        err("merge_cases: case "); zcr_putn_fd(2, idx); err(": fn main() not found\n");
+        return 1;
+    }
+    let rt = trim_both(rp, fstart);
+    emit(o, rp + (rt >> 32), rt & 4294967295);
+    if ((rt & 4294967295) != 0) { emitc(o, 10); }
+    emit(o, rp + bend + 1, rn - bend - 1);
+    emitc(o, 10);
+    emit(o, "fn c", 4); emit_dec(o, idx); emit(o, "() i64 {\n", 9);
+    let bb = trim_nl(rp + bstart + 1, bend - bstart - 1);
+    emit(o, rp + bstart + 1 + (bb >> 32), bb & 4294967295);
+    emit(o, "\n}\n\n", 4);
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc != 3) {
+        err("Usage: merge_cases.zcr <dir> <runtime.zcr>\n");
+        return 2;
+    }
+    let dir = zcr_argv(sp, 1);
+    let rt = zcr_argv(sp, 2);
+    let dn = zcr_strlen(dir);
+
+    let order = alloc(1048576);
+    // Path: dir + "/order"
+    let pbuf = alloc(1024);
+    zcr_memcpy(pbuf, dir, dn);
+    zcr_memcpy(pbuf + dn, "/order", 6);
+    let on = zcr_readfile(pbuf, order, 1048575);
+    if (on < 0) { err("merge_cases: cannot read order\n"); return 2; }
+    var lines = 0;
+    var i = 0;
+    var line_start = 1;
+    while (i < on) {
+        if (get8(order + i) == 10) {
+            if (i + 1 > line_start) { lines = lines + 1; }
+            line_start = i + 2;
+        }
+        i = i + 1;
+    }
+    if (on > 0 && get8(order + on - 1) != 10) { lines = lines + 1; }
+    if (lines == 0) { err("merge_cases: no test cases\n"); return 2; }
+
+    let o = alloc(OUT_CAP);
+    put64(o, 0);
+    emit(o, "include \"", 9); emits(o, rt); emit(o, "\";\n\n", 4);
+
+    let src = alloc(1048576);
+    var c = 0;
+    while (c < lines) {
+        // dir + "/" + (c+1) + ".zcr"
+        var q = alloc(1024);
+        zcr_memcpy(q, dir, dn);
+        var b = dn;
+        put8(q + b, 47); b = b + 1;
+        let d = alloc(24); var k = 23; var x = c + 1;
+        while (x > 0) { put8(d + k, 48 + x % 10); x = x / 10; k = k - 1; }
+        zcr_memcpy(q + b, d + k + 1, 23 - k); b = b + (23 - k);
+        put8(q + b, 46); b = b + 1; put8(q + b, 122); b = b + 1;
+        put8(q + b, 99); b = b + 1; put8(q + b, 114); b = b + 1;
+        put8(q + b, 0);
+        let sn = zcr_readfile(q, src, 1048575);
+        if (sn < 0) { err("merge_cases: cannot read case\n"); return 2; }
+        if (emit_case(src, sn, c, o) != 0) { return 2; }
+        c = c + 1;
+    }
+
+    emits(o, "fn zc_pick(sp) i64 {\n    let s: *u8 = zcr_argv(sp, 1);\n");
+    c = 0;
+    while (c < lines) {
+        emits(o, "    if (zcr_strcmp(s, \""); emit_dec(o, c);
+        emits(o, "\") == 0) { return "); emit_dec(o, c); emits(o, "; }\n");
+        c = c + 1;
+    }
+    emits(o, "    return -1;\n}\n\nfn main(h, sp) i64 {\n    let k = zc_pick(sp);\n");
+    c = 0;
+    while (c < lines) {
+        emits(o, "    if (k == "); emit_dec(o, c); emits(o, ") { return c");
+        emit_dec(o, c); emits(o, "(); }\n");
+        c = c + 1;
+    }
+    emits(o, "    return 1;\n}\n");
+    zcr_write_n(1, o + 8, get64(o));
+    return 0;
+}

@@ -1,0 +1,180 @@
+// Performance baseline.
+//
+// The numbers do not matter — what matters is that they must not get worse unnoticed.
+// Invoke from the repository root, passing PATH so the interpreter step can find python3:
+//
+//   bin/zincar run bench/run.zcr -- "$PATH"
+
+include "../lib/tool.zcr";
+
+const CAP = 1048576;
+
+fn line_count(buf, n) i64 {
+    var count = 0;
+    var i = 0;
+    while (i < n) {
+        if (get8(buf + i) == 10) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn file_size(path) i64 {
+    let buf = alloc(CAP);
+    let n = tl_read(path, buf, CAP - 1);
+    if (n < 0) { return 0; }
+    return n;
+}
+
+fn file_lines(path) i64 {
+    let buf = alloc(CAP);
+    let n = tl_read(path, buf, CAP - 1);
+    if (n < 0) { return 0; }
+    return line_count(buf, n);
+}
+
+// Parse BSD `time -p` output: find "real ", then a decimal number of seconds.
+fn real_ms(buf, n) i64 {
+    let at = tl_find(buf, n, "real ");
+    if (at < 0) { return 0; }
+    var i = at + 5;
+    var whole = 0;
+    while (i < n && get8(buf + i) >= 48 && get8(buf + i) <= 57) {
+        whole = whole * 10 + (get8(buf + i) - 48);
+        i = i + 1;
+    }
+    var frac = 0;
+    var digits = 0;
+    if (i < n && get8(buf + i) == 46) {
+        i = i + 1;
+        while (i < n && digits < 3 && get8(buf + i) >= 48 && get8(buf + i) <= 57) {
+            frac = frac * 10 + (get8(buf + i) - 48);
+            digits = digits + 1;
+            i = i + 1;
+        }
+    }
+    while (digits < 3) { frac = frac * 10; digits = digits + 1; }
+    return whole * 1000 + frac;
+}
+
+// Run `time -p argv...` with stdout discarded; return real milliseconds.
+fn time_ms(argv, argc, env) i64 {
+    let tav = alloc(64 * 8);
+    put64(tav + 0, "/usr/bin/time");
+    put64(tav + 8, "-p");
+    var i = 0;
+    while (i < argc) {
+        put64(tav + (2 + i) * 8, get64(argv + i * 8));
+        i = i + 1;
+    }
+    put64(tav + (2 + argc) * 8, 0);
+
+    let fds = alloc(8);
+    if (sys_pipe(fds) != 0) { return 0; }
+    let rfd = get64(fds) & 4294967295;
+    let wfd = (get64(fds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(rfd);
+        let dn = sys_open("/dev/null", 1);
+        if (dn >= 0) {
+            sys_dup2(dn, 1);
+            if (dn != 1) { sys_close(dn); }
+        }
+        sys_dup2(wfd, 2);
+        sys_close(wfd);
+        sys_execve("/usr/bin/time", tav, env);
+        sys_exit(127);
+    }
+    sys_close(wfd);
+    let buf = alloc(4096);
+    var total = 0;
+    while (total < 4095) {
+        let n = sys_read(rfd, buf + total, 4095 - total);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (n == 0 - 4) { continue; }
+            break;
+        }
+        total = total + n;
+    }
+    sys_close(rfd);
+    tl_wait(pid);
+    return real_ms(buf, total);
+}
+
+fn main(hp, sp) i64 {
+    let envb = alloc(8192);
+    let env = alloc(16);
+    var path = ptr("/usr/bin:/bin:/usr/local/bin");
+    if (zcr_argc(sp) > 1) { path = zcr_argv(sp, 1); }
+    tl_env(envb, env, path);
+
+    let av = alloc(8 * 8);
+    let t0 = alloc(8);
+    let t1 = alloc(8);
+    let t2 = alloc(8);
+
+    tl_out("Scale (bench/big.zcr)\n");
+    tl_out("  source lines      ");
+    tl_putn(file_lines("bench/big.zcr"));
+    tl_out("\n");
+
+    put64(av + 0, "./zincarc");
+    put64(av + 8, "bench/big.zcr");
+    put64(av + 16, "--emit=ir");
+    put64(av + 24, "-o");
+    put64(av + 32, "/tmp/bench-big.ir");
+    tl_out("  compile to IR     ");
+    tl_putn(time_ms(av, 5, env));
+    tl_out(" ms\n");
+
+    put64(av + 0, "./zincarc");
+    put64(av + 8, "bench/big.zcr");
+    put64(av + 16, "-o");
+    put64(av + 24, "/tmp/bench-big");
+    tl_out("  compile to ELF    ");
+    tl_putn(time_ms(av, 4, env));
+    tl_out(" ms\n");
+
+    tl_out("  artifacts     ");
+    tl_putn(file_size("/tmp/bench-big"));
+    tl_out(" B\n");
+    tl_out("  IR count       ");
+    tl_putn(file_lines("/tmp/bench-big.ir"));
+    tl_out("\n");
+
+    tl_out("\nRuntime (bench/loop.zcr, ten million iterations)\n");
+    put64(av + 0, "./zincarc");
+    put64(av + 8, "bench/loop.zcr");
+    put64(av + 16, "-o");
+    put64(av + 24, "/tmp/bench-loop");
+    put64(av + 32, 0);
+    tl_run_quiet(av, env);
+    tl_out("  artifacts     ");
+    tl_putn(file_size("/tmp/bench-loop"));
+    tl_out(" B\n");
+
+    var best = 999999;
+    var i = 0;
+    while (i < 5) {
+        put64(av + 0, "/tmp/bench-loop");
+        put64(av + 8, 0);
+        let ms = time_ms(av, 1, env);
+        if (ms < best) { best = ms; }
+        i = i + 1;
+    }
+    tl_out("  fastest of 5   ");
+    tl_putn(best);
+    tl_out(" ms\n");
+
+    tl_out("\nInterpreter (another path over the same IR; being slow is expected)\n");
+    put64(av + 0, "python3");
+    put64(av + 8, "ir/interp.py");
+    put64(av + 16, "/tmp/bench-big.ir");
+    put64(av + 24, 0);
+    tl_out("  big.ir compile   ");
+    tl_putn(time_ms(av, 3, env));
+    tl_out(" ms\n");
+    return 0;
+}

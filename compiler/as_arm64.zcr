@@ -1,0 +1,870 @@
+// as_arm64.zcr — AArch64 assembler (native arm64 on macOS)
+//
+// The counterpart of asm0/arm64asm.py. It only accepts the forms the zincar backend actually emits; the output is
+// a **dynamic Mach-O**: a static LC_UNIXTHREAD on native arm64 gets SIGKILLed outright by the macOS 27 ASP,
+// so it must go through LC_MAIN + dyld.
+//
+// Two scan passes:
+//   1. Count the .text instructions (fixed 4 bytes) and the .data bytes, recording labels. Text label addresses
+//      are known right away; data labels are first recorded as negative numbers and fixed up once the text length is known.
+//   2. With the symbol table complete, encode every instruction.
+//
+// Reuses as.zcr's symbol table, string utilities, SHA-256 and the zcr_* runtime.
+
+const ARM_HDR      = 696;         // 32 + 3 segments + one section + 13 load commands
+const ARM_PAGE     = 16384;       // arm64 macOS: 16 KiB
+const ARM_BASE     = 4294967296;  // 0x100000000
+const ARM_META     = 64;          // chained(56) + exports(8)
+const ASM_RODATA   = 2097152;     // read-only string buffer (same order of magnitude as data)
+const ARM_IMM16_MAX = 65535;       // the 16-bit block of movz/movk, not a capacity
+const ARM_IMM16_MIN = 0 - 65536;
+const ARM_UUID     = 0x0100000C;  // CPU_TYPE_ARM64
+const ARM_FLAGS    = 0x200085;    // NOUNDEFS | DYLDLINK | TWOLEVEL | PIE
+
+// Extra fields of g; 0..144 follow as.zcr's G_* layout.
+fn A_DATA(g)  { return get64(g + 160); }
+fn A_DLEN(g)  { return get64(g + 168); }
+fn A_MODE(g)  { return get64(g + 176); }   // 1 text 2 data
+fn A_PASS(g)  { return get64(g + 184); }
+fn A_RO(g)    { return get64(g + 320); }   // read-only string buffer
+fn A_ROLEN(g) { return get64(g + 328); }
+fn A_KIND(g)  { return get64(g + 336); }   // most recent data label: 1 data 2 rodata
+fn A_OPP(g, k) { return get64(g + 192 + k * 16); }
+fn A_OPN(g, k) { return get64(g + 192 + k * 16 + 8); }
+fn A_MOFF(g)  { return get64(g + 256); }
+fn A_TMP(g)   { return get64(g + 264); }
+
+fn a_putword(g, v) {
+    put32(G_OUT(g) + G_POS(g), v & 4294967295);
+    put64(g + 40, G_POS(g) + 4);
+    return 0;
+}
+
+fn a_starts(p, n, lit, ln) {
+    if (n < ln) { return 0; }
+    return same(p, ln, lit, ln);
+}
+
+fn a_regnum(p, n) {
+    if (n == 2) {
+        if (same(p, n, "sp", 2)) { return 31; }
+        if (same(p, n, "fp", 2)) { return 29; }
+        if (same(p, n, "lr", 2)) { return 30; }
+        if (get8(p) == 120 || get8(p) == 119) {
+            let d = get8(p + 1);
+            if (d >= 48 && d <= 57) { return d - 48; }
+        }
+    }
+    if (n == 3) {
+        if (same(p, n, "xzr", 3) || same(p, n, "wzr", 3)) { return 31; }
+        if (get8(p) == 120 || get8(p) == 119) {
+            let d1 = get8(p + 1);
+            let d2 = get8(p + 2);
+            if (d1 >= 48 && d1 <= 57 && d2 >= 48 && d2 <= 57) {
+                var v = (d1 - 48) * 10 + (d2 - 48);
+                if (v <= 30) { return v; }
+            }
+        }
+    }
+    return 0 - 1;
+}
+
+fn a_imm(g, p, n) {
+    var q = p;
+    var m = n;
+    if (m > 0 && get8(q) == 35) { q = q + 1; m = m - 1; }
+    if (try_int(q, m, g + 264) == 0) {
+        a_fail(G_LINE(g), "unrecognized immediate");
+    }
+    return get64(g + 264);
+}
+
+fn a_symval(g, p, n) {
+    var e = n;
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) == 64) { e = i; i = n; }
+        else { i = i + 1; }
+    }
+    if (e == n) {
+        let v = sym_get(g, p, n);
+        if (v >= 0) { return v; }
+    } else {
+        let v = sym_get(g, p, e);
+        if (v >= 0) { return v; }
+    }
+    a_fail_tok(G_LINE(g), "", p, e);
+    return 0;
+}
+
+const A64_COND_REACH = 1 << 20;  // signed imm19 measured in 4-byte instructions
+
+fn a_cond(p, n) {
+    if (same(p, n, "eq", 2)) { return 0; }
+    if (same(p, n, "ne", 2)) { return 1; }
+    if (same(p, n, "cs", 2) || same(p, n, "hs", 2)) { return 2; }
+    if (same(p, n, "cc", 2) || same(p, n, "lo", 2)) { return 3; }
+    if (same(p, n, "mi", 2)) { return 4; }
+    if (same(p, n, "pl", 2)) { return 5; }
+    if (same(p, n, "vs", 2)) { return 6; }
+    if (same(p, n, "vc", 2)) { return 7; }
+    if (same(p, n, "hi", 2)) { return 8; }
+    if (same(p, n, "ls", 2)) { return 9; }
+    if (same(p, n, "ge", 2)) { return 10; }
+    if (same(p, n, "lt", 2)) { return 11; }
+    if (same(p, n, "gt", 2)) { return 12; }
+    if (same(p, n, "le", 2)) { return 13; }
+    if (same(p, n, "al", 2)) { return 14; }
+    if (same(p, n, "nv", 2)) { return 15; }
+    return 0 - 1;
+}
+
+fn a_split(g, p, n) {
+    var i = 0;
+    var k = 0;
+    var depth = 0;
+    var start = 0;
+    while (i < n) {
+        let c = get8(p + i);
+        if (c == 91) { depth = depth + 1; }
+        else if (c == 93) { depth = depth - 1; }
+        else if (c == 44 && depth == 0) {
+            var a = start;
+            var b = i;
+            while (a < b && is_ws(get8(p + a))) { a = a + 1; }
+            while (b > a && is_ws(get8(p + b - 1))) { b = b - 1; }
+            put64(g + 192 + k * 16, p + a);
+            put64(g + 192 + k * 16 + 8, b - a);
+            k = k + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    var a2 = start;
+    var b2 = n;
+    while (a2 < b2 && is_ws(get8(p + a2))) { a2 = a2 + 1; }
+    while (b2 > a2 && is_ws(get8(p + b2 - 1))) { b2 = b2 - 1; }
+    put64(g + 192 + k * 16, p + a2);
+    put64(g + 192 + k * 16 + 8, b2 - a2);
+    return k + 1;
+}
+
+fn a_mem(g, p, n) {
+    if (n < 2 || get8(p) != 91) {
+        a_fail(G_LINE(g), "Requires [base] or [base, #offset]");
+    }
+    var e = 1;
+    while (e < n && get8(p + e) != 93) { e = e + 1; }
+    var bp = p + 1;
+    var bn = e - 1;
+    var off = 0;
+    var i = 0;
+    while (i < bn) {
+        if (get8(bp + i) == 44) {
+            var op = bp + i + 1;
+            var on = bn - i - 1;
+            while (on > 0 && is_ws(get8(op))) { op = op + 1; on = on - 1; }
+            off = a_imm(g, op, on);
+            bn = i;
+            i = bn;
+        } else { i = i + 1; }
+    }
+    var a = 0;
+    while (a < bn && is_ws(get8(bp + a))) { a = a + 1; }
+    var b = bn;
+    while (b > a && is_ws(get8(bp + b - 1))) { b = b - 1; }
+    let r = a_regnum(bp + a, b - a);
+    if (r < 0) { a_fail(G_LINE(g), "base address is not a register"); }
+    put64(g + 256, off);
+    return r;
+}
+
+fn a_word_add(g, m, rd, rn, rm, imm) {
+    var base = 0;
+    if (same(m, 3, "add", 3)) { base = 0x91000000; }
+    else { base = 0xD1000000; }
+    if (imm >= 0) {
+        return base | ((imm & 4095) << 10) | (rn << 5) | rd;
+    }
+    return base | (rm << 16) | (rn << 5) | rd;
+}
+
+fn a_encode(g, p, n, pc) {
+    var ms = 0;
+    while (ms < n && !is_ws(get8(p + ms))) { ms = ms + 1; }
+    var rp = p + ms;
+    var rn = n - ms;
+    while (rp < p + n && is_ws(get8(rp))) { rp = rp + 1; rn = rn - 1; }
+    var cnt = 0;
+    if (rn > 0) { cnt = a_split(g, rp, rn); }
+
+    if (same(p, ms, "add", 3) || same(p, ms, "sub", 3)) {
+        let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let r1 = a_regnum(A_OPP(g, 1), A_OPN(g, 1));
+        if (rd < 0 || r1 < 0) { a_fail(G_LINE(g), "add/sub register error"); }
+        if (cnt == 3 && A_OPN(g, 2) > 0 && get8(A_OPP(g, 2)) == 35) {
+            let v = a_imm(g, A_OPP(g, 2), A_OPN(g, 2));
+            let w = a_word_add(g, p, rd, r1, 0, v);
+            a_putword(g, w); return 0;
+        }
+        if (cnt == 3 && A_OPN(g, 2) > 0 && get8(A_OPP(g, 2) + A_OPN(g, 2) - 1) == 70) {
+            // @PAGEOFF
+            let sym = A_OPP(g, 2);
+            let sn = A_OPN(g, 2);
+            var e = sn;
+            var i = 0;
+            while (i < sn) {
+                if (get8(sym + i) == 64) { e = i; i = sn; } else { i = i + 1; }
+            }
+            let v = a_symval(g, sym, e);
+            let w = 0x91000000 | ((v & 4095) << 10) | (r1 << 5) | rd;
+            a_putword(g, w); return 0;
+        }
+        let r2 = a_regnum(A_OPP(g, 2), A_OPN(g, 2));
+        if (r2 < 0) { a_fail(G_LINE(g), "add/sub source is not a register"); }
+        var base = 0;
+        if (same(p, ms, "add", 3)) { base = 0x8B000000; }
+        else { base = 0xCB000000; }
+        if (rd == 31 || r1 == 31) {
+            if (same(p, ms, "add", 3)) { base = 0x8B200000; }
+            else { base = 0xCB200000; }
+            base = base | (3 << 13);
+        }
+        a_putword(g, base | (r2 << 16) | (r1 << 5) | rd);
+        return 0;
+    }
+
+    if (same(p, ms, "mov", 3)) {
+        let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        if (rd < 0) { a_fail(G_LINE(g), "mov target is not a register"); }
+        if (A_OPN(g, 1) > 0 && get8(A_OPP(g, 1)) == 35) {
+            let v = a_imm(g, A_OPP(g, 1), A_OPN(g, 1));
+            if (v >= 0 && v <= ARM_IMM16_MAX) {
+                a_putword(g, 0xD2800000 | (v << 5) | rd); return 0;
+            }
+            if (v < 0 && v >= ARM_IMM16_MIN) {
+                a_putword(g, 0x92800000 | (((0 - v - 1) & 65535) << 5) | rd);
+                return 0;
+            }
+            a_fail(G_LINE(g), "mov immediate too large (backend should use movz/movk instead)");
+        }
+        let r1 = a_regnum(A_OPP(g, 1), A_OPN(g, 1));
+        if (r1 < 0) { a_fail(G_LINE(g), "mov source is not a register"); }
+        a_putword(g, 0x91000000 | (r1 << 5) | rd);
+        return 0;
+    }
+
+    if (same(p, ms, "movz", 4) || same(p, ms, "movk", 4)) {
+        let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let v = a_imm(g, A_OPP(g, 1), A_OPN(g, 1));
+        var hw = 0;
+        if (cnt > 2) {
+            var sp = A_OPP(g, 2);
+            var sn = A_OPN(g, 2);
+            var i = 0;
+            while (i < sn && get8(sp + i) != 35) { i = i + 1; }
+            if (i < sn) {
+                let sh = a_imm(g, sp + i, sn - i);
+                hw = sh / 16;
+            }
+        }
+        var base = 0xD2800000;
+        if (same(p, ms, "movk", 4)) { base = 0xF2800000; }
+        a_putword(g, base | (hw << 21) | ((v & 65535) << 5) | rd);
+        return 0;
+    }
+
+    // ldr/str use an "unsigned 12-bit displacement" (imm12 in bits 21:10); ldur/stur use a "signed
+    // 9-bit displacement" (imm9 in bits 20:12). Only the latter can write `[x29, #-off]` directly: the stack slot is
+    // below the frame pointer, and a positive displacement cannot encode it. The two instructions are semantically identical, only the displacement field differs.
+    if (same(p, ms, "ldr", 3) || same(p, ms, "str", 3) ||
+        same(p, ms, "ldrb", 4) || same(p, ms, "strb", 4) ||
+        same(p, ms, "ldrh", 4) || same(p, ms, "strh", 4) ||
+        same(p, ms, "ldur", 4) || same(p, ms, "stur", 4) ||
+        same(p, ms, "ldurb", 5) || same(p, ms, "sturb", 5)) {
+        let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let rb = a_mem(g, A_OPP(g, 1), A_OPN(g, 1));
+        let off = A_MOFF(g);
+        var base = 0;
+        var imm = 0;
+        var sh = 10;
+        if (same(p, ms, "ldr", 3)) {
+            base = 0xF9400000; imm = off / 8;
+            if (get8(A_OPP(g, 0)) == 119) { base = 0xB9400000; imm = off / 4; }
+        } else if (same(p, ms, "str", 3)) {
+            base = 0xF9000000; imm = off / 8;
+            if (get8(A_OPP(g, 0)) == 119) { base = 0xB9000000; imm = off / 4; }
+        } else if (same(p, ms, "ldrb", 4)) { base = 0x39400000; imm = off; }
+        else if (same(p, ms, "strb", 4)) { base = 0x39000000; imm = off; }
+        else if (same(p, ms, "ldrh", 4)) { base = 0x79400000; imm = off / 2; }
+        else if (same(p, ms, "strh", 4)) { base = 0x79000000; imm = off / 2; }
+        else if (same(p, ms, "ldur", 4)) { base = 0xF8400000; imm = off & 511; sh = 12; }
+        else if (same(p, ms, "stur", 4)) { base = 0xF8000000; imm = off & 511; sh = 12; }
+        else if (same(p, ms, "ldurb", 5)) { base = 0x38400000; imm = off & 511; sh = 12; }
+        else { base = 0x38000000; imm = off & 511; sh = 12; }
+        var w = base | (rb << 5) | rd;
+        if (sh == 10) { w = w | (imm << 10); } else { w = w | (imm << 12); }
+        a_putword(g, w);
+        return 0;
+    }
+
+    if (same(p, ms, "stp", 3)) {
+        if (cnt == 3 && a_regnum(A_OPP(g, 0), A_OPN(g, 0)) == 29 &&
+            a_regnum(A_OPP(g, 1), A_OPN(g, 1)) == 30 &&
+            A_OPN(g, 2) > 0 && get8(A_OPP(g, 2)) == 91) {
+            a_putword(g, 0xA9BF7BFD); return 0;
+        }
+        a_fail(G_LINE(g), "Unsupported stp");
+    }
+
+    if (same(p, ms, "ldp", 3)) {
+        if (cnt == 4 && a_regnum(A_OPP(g, 0), A_OPN(g, 0)) == 29 &&
+            a_regnum(A_OPP(g, 1), A_OPN(g, 1)) == 30 &&
+            a_imm(g, A_OPP(g, 3), A_OPN(g, 3)) == 16) {
+            a_putword(g, 0xA8C17BFD); return 0;
+        }
+        a_fail(G_LINE(g), "Unsupported ldp");
+    }
+
+    if (same(p, ms, "cmp", 3)) {
+        let r1 = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let r2 = a_regnum(A_OPP(g, 1), A_OPN(g, 1));
+        a_putword(g, 0xEB000000 | (r2 << 16) | (r1 << 5) | 31);
+        return 0;
+    }
+
+    if (same(p, ms, "cset", 4)) {
+        let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let c = a_cond(A_OPP(g, 1), A_OPN(g, 1));
+        a_putword(g, 0x9A800400 | (31 << 16) | ((c ^ 1) << 12) | (31 << 5) | rd);
+        return 0;
+    }
+
+    if (same(p, ms, "cneg", 4)) {
+        let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let r1 = a_regnum(A_OPP(g, 1), A_OPN(g, 1));
+        let c = a_cond(A_OPP(g, 2), A_OPN(g, 2));
+        a_putword(g, 0xDA800400 | (r1 << 16) | ((c ^ 1) << 12) | (r1 << 5) | rd);
+        return 0;
+    }
+
+    // PC-relative byte displacement (e.g. b.ge #8) avoids creating
+    // one assembler symbol per inline native stack guard.
+    if (ms == 4 && a_starts(p, ms, "b.", 2)) {
+        let c = a_cond(p + 2, ms - 2);
+        if (c < 0 || cnt != 1 || get8(A_OPP(g, 0)) != 35) {
+            a_fail(G_LINE(g), "conditional branch needs a condition and #byte-displacement");
+        }
+        let d = a_imm(g, A_OPP(g, 0), A_OPN(g, 0));
+        if ((d % 4) != 0 || d < 0 - A64_COND_REACH || d >= A64_COND_REACH) {
+            a_fail(G_LINE(g), "conditional branch displacement is unaligned or out of range");
+        }
+        a_putword(g, 0x54000000 | (((d / 4) & 524287) << 5) | c);
+        return 0;
+    }
+
+    if (same(p, ms, "cbnz", 4)) {
+        let rt = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let t = a_symval(g, A_OPP(g, 1), A_OPN(g, 1));
+        let d = (t - pc) / 4;
+        a_putword(g, 0xB5000000 | ((d & 524287) << 5) | rt);
+        return 0;
+    }
+
+    if (same(p, ms, "b", 1) || same(p, ms, "bl", 2)) {
+        let t = a_symval(g, A_OPP(g, 0), A_OPN(g, 0));
+        let d = (t - pc) / 4;
+        var base = 0x14000000;
+        if (same(p, ms, "bl", 2)) { base = 0x94000000; }
+        a_putword(g, base | (d & 67108863));
+        return 0;
+    }
+
+    if (same(p, ms, "ret", 3)) {
+        a_putword(g, 0xD65F03C0); return 0;
+    }
+
+    if (same(p, ms, "svc", 3)) {
+        let v = a_imm(g, A_OPP(g, 0), A_OPN(g, 0));
+        a_putword(g, 0xD4000001 | ((v & 65535) << 5)); return 0;
+    }
+
+    if (same(p, ms, "adrp", 4)) {
+        let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let t = a_symval(g, A_OPP(g, 1), A_OPN(g, 1));
+        let d = (t >> 12) - (pc >> 12);
+        a_putword(g, 0x90000000 | ((d & 3) << 29) | (((d >> 2) & 524287) << 5) | rd);
+        return 0;
+    }
+
+    if (same(p, ms, "msub", 4)) {
+        let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let r1 = a_regnum(A_OPP(g, 1), A_OPN(g, 1));
+        let r2 = a_regnum(A_OPP(g, 2), A_OPN(g, 2));
+        let ra = a_regnum(A_OPP(g, 3), A_OPN(g, 3));
+        a_putword(g, 0x9B008000 | (r2 << 16) | (ra << 10) | (r1 << 5) | rd);
+        return 0;
+    }
+
+    if (same(p, ms, "lslv", 4) || same(p, ms, "lsrv", 4) || same(p, ms, "asrv", 4) ||
+        same(p, ms, "and", 3) || same(p, ms, "orr", 3) || same(p, ms, "eor", 3) ||
+        same(p, ms, "mul", 3) || same(p, ms, "sdiv", 4)) {
+        let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        let r1 = a_regnum(A_OPP(g, 1), A_OPN(g, 1));
+        let r2 = a_regnum(A_OPP(g, 2), A_OPN(g, 2));
+        var base = 0;
+        if (same(p, ms, "and", 3)) { base = 0x8A000000; }
+        else if (same(p, ms, "orr", 3)) { base = 0xAA000000; }
+        else if (same(p, ms, "eor", 3)) { base = 0xCA000000; }
+        else if (same(p, ms, "mul", 3)) { base = 0x9B007C00; }
+        else if (same(p, ms, "sdiv", 4)) { base = 0x9AC00C00; }
+        else if (same(p, ms, "lslv", 4)) { base = 0x9AC02000; }
+        else if (same(p, ms, "lsrv", 4)) { base = 0x9AC02400; }
+        else { base = 0x9AC02800; }
+        a_putword(g, base | (r2 << 16) | (r1 << 5) | rd);
+        return 0;
+    }
+
+    a_fail(G_LINE(g), "unknown instruction");
+    return 0;
+}
+
+// Pass 1: count lengths, record labels
+fn arm_pass1(g, src, n) {
+    var i = 0;
+    var line = 1;
+    var mode = 1;      // 1 text 2 data
+    var code_len = 0;
+    var data_len = 0;  // .gN globals
+    var ro_len = 0;    // .strN strings (read-only, placed after text)
+    var kind = 0;      // most recent data label: 1 data 2 rodata
+    var pend = 0;      // most recent .p2align, waiting for the label to tell it which region to align
+    put64(g + 32, A_DATA(g));
+    put64(g + 40, 0);
+    put64(g + 88, 1);
+    while (i < n) {
+        let e = find_nl(src, i, n);
+        var p = src + i;
+        let l0 = rtrim(p, e - i);
+        let ws = skip_ws(p, l0);
+        p = p + ws;
+        let l = l0 - ws;
+        put64(g + 88, line);
+        strip_comment(p, l);
+        let ln = rtrim(p, l);
+        if (ln > 0) {
+            if (same(p, ln, ".text", 5)) { mode = 1; kind = 0; }
+            else if (same(p, ln, ".data", 5)) { mode = 2; kind = 0; }
+            else if (a_starts(p, ln, ".globl", 6)) { }
+            else if (a_starts(p, ln, ".p2align", 8)) {
+                if (mode == 2) {
+                    var raw = p + 8;
+                    var rn = ln - 8;
+                    let sw = skip_ws(raw, rn);
+                    raw = raw + sw; rn = rn - sw;
+                    let v = a_imm(g, raw, rn);
+                    var al = 1;
+                    var k = 0;
+                    while (k < v) { al = al * 2; k = k + 1; }
+                    pend = al;
+                }
+            } else if (a_starts(p, ln, ".ascii", 6)) {
+                if (mode != 2 || kind == 0) { a_fail(line, ".ascii is only supported in a labeled data section"); }
+                var q0 = 6;
+                while (q0 < ln && get8(p + q0) != 34) { q0 = q0 + 1; }
+                let q1 = ln - 1;
+                unescape(g, p + q0 + 1, q1 - q0 - 1);
+                if (kind == 2) { ro_len = G_POS(g); } else { data_len = G_POS(g); }
+            } else if (get8(p + ln - 1) == 58) {
+                let name = p;
+                let nn = ln - 1;
+                if (mode == 1) {
+                    sym_put(g, name, nn, ARM_BASE + arm_hdr(g) + code_len);
+                } else {
+                    kind = 1;
+                    if (G_HASGV(g) != 0 && get8(name) == 46 && get8(name + 1) == 115) { kind = 2; }
+                    if (pend > 1) {
+                        if (kind == 2) {
+                            if (ro_len % pend != 0) { ro_len = ro_len + pend - ro_len % pend; }
+                        } else {
+                            if (data_len % pend != 0) { data_len = data_len + pend - data_len % pend; }
+                        }
+                        pend = 0;
+                    }
+                    if (kind == 2) { put64(g + 32, A_RO(g)); put64(g + 40, ro_len); }
+                    else { put64(g + 32, A_DATA(g)); put64(g + 40, data_len); }
+                    put64(g + 336, kind);
+                    let ss = sym_slot(g, name, nn);
+                    sym_put(g, name, nn,
+                            0 - (ARM_BASE + ARM_HDR + b2(kind == 2, ro_len, data_len)));
+                    if (kind == 2) { put64(ss + 24, 2); }
+                }
+            } else if (mode == 1) {
+                code_len = code_len + 4;
+            }
+        }
+        i = e + 1;
+        line = line + 1;
+    }
+    put64(g + 48, code_len);
+    put64(g + 168, data_len);
+    put64(g + 328, ro_len);
+
+    // Fix up data labels: marker = -(BASE+ARM_HDR+off).
+    // .strN → after the code (inside the text segment); .gN → the data page (when there are globals).
+    let hdr = arm_hdr(g);
+    let ro_base = hdr + code_len;
+    var data_off = ro_base;
+    if (G_HASGV(g) != 0) {
+        data_off = (hdr + code_len + ro_len + ARM_PAGE - 1) / ARM_PAGE * ARM_PAGE;
+    }
+    var s = 0;
+    let syms = G_SYM(g);
+    while (s < ASM_SYMS) {
+        let slot = syms + s * 32;
+        if (get64(slot + 24) != 0) {
+            let a = get64(slot + 16);
+            if (a < 0) {
+                if (get64(slot + 24) == 2) {
+                    put64(slot + 16, (0 - a) + (ro_base - ARM_HDR));
+                } else {
+                    put64(slot + 16, (0 - a) + (data_off - ARM_HDR));
+                }
+            }
+        }
+        s = s + 1;
+    }
+    return 0;
+}
+
+// Pass 2: encode
+fn arm_pass2(g, src, n) {
+    var i = 0;
+    var line = 1;
+    var mode = 1;
+    put64(g + 32, G_OUT(g));
+    put64(g + 40, 0);
+    put64(g + 88, 1);
+    while (i < n) {
+        let e = find_nl(src, i, n);
+        var p = src + i;
+        let l0 = rtrim(p, e - i);
+        let ws = skip_ws(p, l0);
+        p = p + ws;
+        let l = l0 - ws;
+        put64(g + 88, line);
+        strip_comment(p, l);
+        let ln = rtrim(p, l);
+        if (ln > 0) {
+            if (same(p, ln, ".text", 5)) { mode = 1; }
+            else if (same(p, ln, ".data", 5)) { mode = 2; }
+            else if (a_starts(p, ln, ".globl", 6) || a_starts(p, ln, ".p2align", 8) ||
+                     a_starts(p, ln, ".ascii", 6)) { }
+            else if (get8(p + ln - 1) == 58) { }
+            else if (mode == 1) {
+                let pc = ARM_BASE + arm_hdr(g) + G_POS(g);
+                a_encode(g, p, ln, pc);
+            }
+        }
+        i = e + 1;
+        line = line + 1;
+    }
+    if (G_POS(g) != G_TLEN(g)) {
+        a_fail(line, "Internal error: text length is unstable");
+    }
+    return 0;
+}
+
+fn arm_sig(g, sig_off, nslots, text_filesize, out) {
+    let img = G_IMG(g);
+    let cd = img + sig_off + 20;
+    put32be(img + sig_off, 0xFADE0CC0);
+    put32be(img + sig_off + 4, 20 + 96 + 32 * nslots);
+    put32be(img + sig_off + 8, 1);
+    put32be(img + sig_off + 12, 0);
+    put32be(img + sig_off + 16, 20);
+    put32be(cd + 0, 0xFADE0C02);
+    put32be(cd + 4, 96 + 32 * nslots);
+    put32be(cd + 8, 0x20400);
+    put32be(cd + 12, 0x20002);
+    put32be(cd + 16, 96);
+    put32be(cd + 20, 88);
+    put32be(cd + 24, 0);
+    put32be(cd + 28, nslots);
+    put32be(cd + 32, sig_off);
+    put8(cd + 36, 32);
+    put8(cd + 37, 2);
+    put8(cd + 38, 0);
+    put8(cd + 39, 14);
+    put32be(cd + 40, 0);
+    put32be(cd + 44, 0);
+    put32be(cd + 48, 0);
+    put32be(cd + 52, 0);
+    put64be(cd + 56, 0);
+    put64be(cd + 64, 0);
+    put64be(cd + 72, text_filesize);
+    put64be(cd + 80, 1);
+    put8(cd + 88, 122);                   // 'z'
+    put8(cd + 89, 105);                   // 'i'
+    put8(cd + 90, 110);                   // 'n'
+    put8(cd + 91, 99);                    // 'c'
+    put8(cd + 92, 97);                    // 'a'
+    put8(cd + 93, 114);                   // 'r'
+    var i = 0;
+    while (i < nslots) {
+        let start = i * ARM_PAGE;
+        var len = ARM_PAGE;
+        if (start + len > sig_off) { len = sig_off - start; }
+        sha256(img + start, len, out);
+        var j = 0;
+        while (j < 32) {
+            put8(cd + 96 + i * 32 + j, get8(out + j));
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn arm_hdr(g) {
+    return ARM_HDR + b2(G_HASGV(g) != 0, 72, 0);
+}
+
+fn arm_build(g, entry_off, out) {
+    let img = G_IMG(g);
+    let code = G_OUT(g);
+    let data = A_DATA(g);
+    let ro = A_RO(g);
+    let clen = G_TLEN(g);
+    let dlen = A_DLEN(g);          // counts only .gN globals
+    let rlen = A_ROLEN(g);         // .strN strings (tail of text)
+    let has = G_HASGV(g);
+    let hdr = arm_hdr(g);
+    var text_filesize = (hdr + clen + dlen + ARM_PAGE - 1) / ARM_PAGE * ARM_PAGE;
+    var data_off = hdr + clen;
+    var data_filesize = 0;
+    var data_vmsize = 0;
+    var link_off = text_filesize;
+    var link_vm = text_filesize;
+    if (has != 0) {
+        text_filesize = (hdr + clen + rlen + ARM_PAGE - 1) / ARM_PAGE * ARM_PAGE;
+        data_off = text_filesize;
+        data_filesize = (dlen + ARM_PAGE - 1) / ARM_PAGE * ARM_PAGE;
+        data_vmsize = data_filesize;
+        // All-zero data: the data page is not written to the file, __DATA keeps only vmsize, and the loader zeroes it.
+        // __LINKEDIT's fileoff still sits at the end of text, its vmaddr after the BSS page.
+        var z = 0;
+        while (z < dlen && get8(data + z) == 0) { z = z + 1; }
+        if (z == dlen) { data_filesize = 0; }
+        link_off = text_filesize + data_filesize;
+        link_vm = text_filesize + data_vmsize;
+    }
+    let sig_off = link_off + ARM_META;
+    let nslots = (sig_off + ARM_PAGE - 1) / ARM_PAGE;
+    let sig_size = 20 + 96 + 32 * nslots;
+    let link_size = ARM_META + sig_size;
+    let link_vmsize = (link_size + ARM_PAGE - 1) / ARM_PAGE * ARM_PAGE;
+    let total = link_off + link_size;
+
+    zcr_memset(img, 0, total);
+    zcr_memcpy(img + hdr, code, clen);
+    if (has == 0) {
+        zcr_memcpy(img + hdr + clen, data, dlen);
+    } else {
+        zcr_memcpy(img + hdr + clen, ro, rlen);
+        if (data_filesize != 0) {
+            zcr_memcpy(img + data_off, data, dlen);
+        }
+    }
+
+    put32(img + 0, 0xfeedfacf);
+    put32(img + 4, ARM_UUID);
+    put32(img + 8, 0);
+    put32(img + 12, 2);
+    put32(img + 16, 16 + b2(has != 0, 1, 0));
+    put32(img + 20, 664 + b2(has != 0, 72, 0));
+    put32(img + 24, ARM_FLAGS);
+    put32(img + 28, 0);
+
+    // __PAGEZERO
+    put32(img + 32, 0x19); put32(img + 36, 72);
+    put8(img + 40, 95); put8(img + 41, 95);
+    put8(img + 42, 80); put8(img + 43, 65); put8(img + 44, 71);
+    put8(img + 45, 69); put8(img + 46, 90); put8(img + 47, 69);
+    put8(img + 48, 82); put8(img + 49, 79);
+    put64(img + 56, 0); put64(img + 64, ARM_BASE);
+    put64(img + 72, 0); put64(img + 80, 0);
+    put32(img + 88, 0); put32(img + 92, 0);
+    put32(img + 96, 0); put32(img + 100, 0);
+
+    // __TEXT + __text section
+    put32(img + 104, 0x19); put32(img + 108, 152);
+    put8(img + 112, 95); put8(img + 113, 95);
+    put8(img + 114, 84); put8(img + 115, 69);
+    put8(img + 116, 88); put8(img + 117, 84);
+    put64(img + 128, ARM_BASE);
+    put64(img + 136, text_filesize);
+    put64(img + 144, 0);
+    put64(img + 152, text_filesize);
+    put32(img + 160, 5); put32(img + 164, 5);
+    put32(img + 168, 1); put32(img + 172, 0);
+    put8(img + 176, 95); put8(img + 177, 95);
+    put8(img + 178, 116); put8(img + 179, 101); put8(img + 180, 120);
+    put8(img + 181, 116);
+    put8(img + 192, 95); put8(img + 193, 95);
+    put8(img + 194, 84); put8(img + 195, 69);
+    put8(img + 196, 88); put8(img + 197, 84);
+    put64(img + 208, ARM_BASE + hdr);
+    put64(img + 216, clen + b2(has != 0, rlen, dlen));
+    put32(img + 224, hdr);
+    put32(img + 228, 0);
+    put32(img + 232, 0); put32(img + 236, 0);
+    put32(img + 240, 0x80000400);
+    put32(img + 244, 0); put32(img + 248, 0); put32(img + 252, 0);
+
+    var b = 256;
+    if (has != 0) {
+        put32(img + b, 0x19); put32(img + b + 4, 72);
+        put8(img + b + 8, 95); put8(img + b + 9, 95);
+        put8(img + b + 10, 68); put8(img + b + 11, 65);
+        put8(img + b + 12, 84); put8(img + b + 13, 65);
+        put64(img + b + 24, ARM_BASE + text_filesize);
+        put64(img + b + 32, data_vmsize);
+        put64(img + b + 40, text_filesize);
+        put64(img + b + 48, data_filesize);
+        put32(img + b + 56, 3); put32(img + b + 60, 3);
+        put32(img + b + 64, 0); put32(img + b + 68, 0);
+        b = b + 72;
+    }
+
+    // __LINKEDIT
+    put32(img + b, 0x19); put32(img + b + 4, 72);
+    put8(img + b + 8, 95); put8(img + b + 9, 95);
+    put8(img + b + 10, 76); put8(img + b + 11, 73); put8(img + b + 12, 78);
+    put8(img + b + 13, 75); put8(img + b + 14, 69); put8(img + b + 15, 68);
+    put8(img + b + 16, 73); put8(img + b + 17, 84);
+    put64(img + b + 24, ARM_BASE + link_vm);
+    put64(img + b + 32, link_vmsize);
+    put64(img + b + 40, link_off);
+    put64(img + b + 48, link_size);
+    put32(img + b + 56, 1); put32(img + b + 60, 1);
+    put32(img + b + 64, 0); put32(img + b + 68, 0);
+    b = b + 72;
+
+    // Load command @328
+    put32(img + b + 0, 0x80000034); put32(img + b + 4, 16);
+    put32(img + b + 8, link_off); put32(img + b + 12, 56);
+    put32(img + b + 16, 0x80000033); put32(img + b + 20, 16);
+    put32(img + b + 24, link_off + 56); put32(img + b + 28, 8);
+    put32(img + b + 32, 0x2); put32(img + b + 36, 24);
+    put32(img + b + 40, 0); put32(img + b + 44, 0); put32(img + b + 48, 0); put32(img + b + 52, 0);
+    put32(img + b + 56, 0xB); put32(img + b + 60, 80);
+    var z = 0;
+    while (z < 18) { put32(img + b + 64 + z * 4, 0); z = z + 1; }
+    put32(img + b + 136, 0xE); put32(img + b + 140, 32); put32(img + b + 144, 12);
+    put8(img + b + 148, 47); put8(img + b + 149, 117); put8(img + b + 150, 115);
+    put8(img + b + 151, 114); put8(img + b + 152, 47); put8(img + b + 153, 108);
+    put8(img + b + 154, 105); put8(img + b + 155, 98); put8(img + b + 156, 47);
+    put8(img + b + 157, 100); put8(img + b + 158, 121); put8(img + b + 159, 108);
+    put8(img + b + 160, 100);
+    put32(img + b + 168, 0x1B); put32(img + b + 172, 24);
+    // UUID: the old layout hashes code+data; the new layout covers up to the __LINKEDIT start (padding included).
+    var hl = clen + dlen;
+    if (has != 0) { hl = link_off - hdr; }
+    sha256(img + hdr, hl, out);
+    var u = 0;
+    while (u < 16) { put8(img + b + 176 + u, get8(out + u)); u = u + 1; }
+    put32(img + b + 192, 0x32); put32(img + b + 196, 32);
+    put32(img + b + 200, 1); put32(img + b + 204, 0x0F0000); put32(img + b + 208, 0x0F0000);
+    put32(img + b + 212, 1); put32(img + b + 216, 3); put32(img + b + 220, 27106);
+    put32(img + b + 224, 0x2A); put32(img + b + 228, 16);
+    put64(img + b + 232, 0);
+    put32(img + b + 240, 0x80000028); put32(img + b + 244, 24);
+    put64(img + b + 248, hdr + entry_off); put64(img + b + 256, 0);
+    put32(img + b + 264, 0xC); put32(img + b + 268, 56); put32(img + b + 272, 24);
+    put32(img + b + 276, 2); put32(img + b + 280, 0x10000); put32(img + b + 284, 0x10000);
+    put8(img + b + 288, 47); put8(img + b + 289, 117); put8(img + b + 290, 115);
+    put8(img + b + 291, 114); put8(img + b + 292, 47); put8(img + b + 293, 108);
+    put8(img + b + 294, 105); put8(img + b + 295, 98); put8(img + b + 296, 47);
+    put8(img + b + 297, 108); put8(img + b + 298, 105); put8(img + b + 299, 98);
+    put8(img + b + 300, 83); put8(img + b + 301, 121); put8(img + b + 302, 115);
+    put8(img + b + 303, 116); put8(img + b + 304, 101); put8(img + b + 305, 109);
+    put8(img + b + 306, 46); put8(img + b + 307, 66); put8(img + b + 308, 46);
+    put8(img + b + 309, 100); put8(img + b + 310, 121); put8(img + b + 311, 108);
+    put8(img + b + 312, 105); put8(img + b + 313, 98);
+    put32(img + b + 320, 0x26); put32(img + b + 324, 16);
+    put32(img + b + 328, sig_off); put32(img + b + 332, 0);
+    put32(img + b + 336, 0x29); put32(img + b + 340, 16);
+    put32(img + b + 344, sig_off); put32(img + b + 348, 0);
+    put32(img + b + 352, 0x1D); put32(img + b + 356, 16);
+    put32(img + b + 360, sig_off); put32(img + b + 364, sig_size);
+
+    // No imports or exports. Even with zero imports, dyld requires a valid
+    // DYLD_CHAINED_IMPORT format and a starts table for all segments.
+    let fix = img + link_off;
+    put32(fix + 4, 32);    // starts_offset: padded header
+    put32(fix + 8, 52);    // imports_offset: room for up to four segments
+    put32(fix + 12, 52);   // symbols_offset
+    put32(fix + 20, 1);    // DYLD_CHAINED_IMPORT
+    put32(fix + 32, 3 + b2(has != 0, 1, 0));  // each seg_info_offset is zero
+    arm_sig(g, sig_off, nslots, link_off, out);
+    return total;
+}
+
+// These assembler scratch buffers are word-aligned. Clear complete words
+// first; the tail also works if a future limit is not a multiple of eight.
+fn arm_zero(dst, n) {
+    var i = 0;
+    while (i + 8 <= n) {
+        put64(dst + i, 0);
+        i = i + 8;
+    }
+    while (i < n) {
+        put8(dst + i, 0);
+        i = i + 1;
+    }
+}
+
+fn arm_assemble(file, report) {
+    let g = alloc(384);
+    zcr_memset(g, 0, 384);
+    let src = alloc(ASM_SRC_BUF);
+    let code = alloc(ASM_TEXT);
+    let data = alloc(ASM_DATA);
+    let ro = alloc(ASM_RODATA);
+    let syms = alloc(ASM_SYMS_BYTES);
+    let img = alloc(ASM_IMG);
+    let out = alloc(32);
+    arm_zero(syms, ASM_SYMS_BYTES);
+    arm_zero(data, ASM_DATA);
+    arm_zero(ro, ASM_RODATA);
+    arm_zero(code, ASM_TEXT);
+    put64(g + 0, src);
+    put64(g + 16, img);
+    put64(g + 24, syms);
+    put64(g + 32, code);
+    put64(g + 160, data);
+    put64(g + 320, ro);
+
+    let n = zcr_readfile(file, src, ASM_SRC);
+    if (n < 0) { zcr_eprintln("zincar-as: cannot read file"); return 1; }
+    if (n > ASM_SRC) { zcr_eprintln("zincar-as: file too large (limit 4 MiB)"); return 1; }
+    put8(src + n, 0);
+    put64(g + 152, has_gvar_src(src, n));
+    arm_pass1(g, src, n);
+    put64(g + 32, code);
+    arm_pass2(g, src, n);
+    let startp = "_start";
+    let start = sym_get(g, startp, zcr_strlen(startp));
+    if (start < 0) { zcr_eprintln("zincar-as: no _start label"); return 1; }
+    let total = arm_build(g, start - (ARM_BASE + arm_hdr(g)), out);
+    if (report) {
+        asm_cap_common(g, n, total);
+        asm_cap_row("text_bytes", G_TLEN(g), ASM_TEXT);
+        asm_cap_row("data_bytes", A_DLEN(g), ASM_DATA);
+        asm_cap_row("rodata_bytes", A_ROLEN(g), ASM_RODATA);
+        return 0;
+    }
+    zcr_write_n(1, img, total);
+    return 0;
+}

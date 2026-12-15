@@ -1,0 +1,50 @@
+// gen.zcr — command-line shell for the lowering layer (AST → IR).
+//
+// The real work is cc_front() in codegen.zcr: read source → lex → parse → lower, then print.
+// The shell only sets up the IR module state and reads the file.
+//
+// Same shape as irprint / astdump / asmprint. The driver (main.zcr) has to include the same
+// cc_front, so main must be lifted out of the library.
+
+include "codegen.zcr";
+
+fn main(h, sp) {
+    // IR module state. h is the 64 KiB of writable memory _start hands over.
+    let arena = alloc(IR_ARENA);
+    set_hp(h, arena);
+    put64(h + 112, arena + IR_ARENA);
+    put64(h + 120, 0);                   // line map: single-file input
+    set_strs(h, 0);
+    set_strs_tail(h, 0);
+    set_fns(h, 0);
+    set_fns_tail(h, 0);
+    set_datas(h, 0);
+    set_datas_tail(h, 0);
+
+    if (zcr_argc(sp) < 2) {
+        zcr_eprintln("Usage: zincar-gen <file.zcr>");
+        return 2;
+    }
+    let file = zcr_argv(sp, 1);
+
+    // The limit comes from SRC_MAX in limits.zcr, on the same line as cc/front/loader.py: one buffer byte is
+    // reserved for zcr_readfile's "probe" (read once more after a full read; only a successful extra read means it did not fit).
+    let src = alloc(SRC_BUF);
+    let n = zcr_readfile(file, src, SRC_MAX);
+    if (n < 0) {
+        zcr_eprint(file);
+        zcr_eprintln(":1: error: cannot read file");
+        return 1;
+    }
+    if (n > SRC_MAX) {
+        zcr_eprint(file);
+        zcr_eprint(":1: error: file too large (limit ");
+        zcr_eputn(SRC_MAX / 1024);
+        zcr_eprintln(" KiB)");
+        return 1;
+    }
+
+    cc_front(h, src, n, file, 0, 0);
+    print_module(h);
+    return 0;
+}

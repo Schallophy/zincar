@@ -1,0 +1,80 @@
+// list.zcr — pointers / linked list: build 200000 nodes in main's arena, then traverse 120 times.
+//
+// A node is a struct (8-byte value + 8-byte next). The arena is allocated in main; the builder
+// only slices out nodes and returns the head pointer — exactly the "the arena must outlive the
+// allocation function" usage from memory-model.md. Each traversal is pure pointer chasing: p = p.next.
+
+include "../../lib/io.zcr";
+
+const COUNT = 200000;
+const NODE = 16;
+const ARENA = COUNT * NODE;
+
+struct Node {
+    val: i64,
+    next: *Node
+}
+
+struct Acc {
+    sum: i64,
+    max: i64,
+    count: i64
+}
+
+fn build(base, n) *Node {
+    var i = 0;
+    var head: *Node = 0;
+    while (i < n) {
+        let p: *Node = base + i * NODE;
+        p.val = (i * 13 + 7) % 10007;
+        p.next = head;
+        head = p;
+        i = i + 1;
+    }
+    return head;
+}
+
+fn walk(head: *Node, out: *Acc) {
+    out.sum = 0;
+    out.max = 0;
+    out.count = 0;
+    var p = head;
+    while (p != 0) {
+        let v = p.val;
+        out.sum = out.sum + v;
+        if (v > out.max) {
+            out.max = v;
+        }
+        out.count = out.count + 1;
+        p = p.next;
+    }
+    return 0;
+}
+
+fn main() i64 {
+    let base = alloc(ARENA);
+    let head = build(base, COUNT);
+
+    let one: *Acc = alloc(24);
+    walk(head, one);
+
+    let acc: *Acc = alloc(24);
+    var s = 0;
+    var r = 0;
+    while (r < 120) {
+        walk(head, acc);
+        s = s + acc.sum;
+        r = r + 1;
+    }
+
+    zcr_print("list count=");
+    zcr_putn(one.count);
+    zcr_print(" sum=");
+    zcr_putn(one.sum);
+    zcr_print(" max=");
+    zcr_putn(one.max);
+    zcr_print(" reps=");
+    zcr_putn(s);
+    zcr_println("");
+    return 0;
+}
