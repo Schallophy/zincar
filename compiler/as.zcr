@@ -966,7 +966,7 @@ fn movzx(g, mp, mn) {
         let s2 = skip_ws(p, n);
         p = p + s2; n = n - s2;
     }
-    if (!is_macho(g) && (!is_pe(g) || get64(g + 272) != 0) && n > 4 && same_ci(p, 4, "ptr ", 4)) {
+    if (((!is_macho(g) && !is_pe(g)) || get64(g + 272) != 0) && n > 4 && same_ci(p, 4, "ptr ", 4)) {
         p = p + 4; n = n - 4;
         let sw = skip_ws(p, n);
         p = p + sw; n = n - sw;
@@ -1003,6 +1003,27 @@ fn setcc(g, cc, mp, mn) {
 fn lea_ins(g, mp, mn) {
     need(g, mp, mn, 2);
     opk(g, 0);
+    // Opt-in Intel Mach-O spelling for a position-independent label address.
+    // The normal CAS path never sets the Intel-syntax marker for this target.
+    let text = get64(OP_SLOT(g, 1) + 0);
+    let size = get64(OP_SLOT(g, 1) + 8);
+    if (is_macho(g) && get64(g + 272) != 0 && size > 8 &&
+        same_ci(text, 7, "[rip + ", 7) && get8(text + size - 1) == 93) {
+        if (OP_KIND(g, 0) != 1 || OP_W(g, 0) != 64) {
+            a_fail(G_LINE(g), "RIP-relative lea requires a 64-bit register");
+        }
+        let label = resolve(g, text + 7, size - 8);
+        let disp = label - (seg_base(g) + seg_off(g) + 7);
+        if (G_STRICT(g) != 0 && (disp < 0 - 2147483648 || disp > 2147483647)) {
+            a_fail(G_LINE(g), "RIP-relative lea displacement exceeds signed 32 bits");
+        }
+        let reg = OP_NUM(g, 0);
+        rex(g, 1, (reg / 8) % 2, 0, 0);
+        b8(g, 0x8d);
+        modrm(g, 0, reg, 5);
+        b32(g, disp);
+        return 0;
+    }
     opk(g, 1);
     if (OP_KIND(g, 0) != 1 || OP_KIND(g, 1) != 2) {
         a_fail(G_LINE(g), "lea requires reg, [mem]");
@@ -1263,10 +1284,10 @@ fn numbers(g, p, n, width) {
 }
 
 fn dir(g, op, opn, a, an) {
-    if (!is_macho(g)) {
-        if (same_ci(op, opn, ".intel_syntax", 13) && same_ci(a, an, "noprefix", 8)) {
-            put64(g + 272, 1); return 0;
-        }
+    if (same_ci(op, opn, ".intel_syntax", 13) && same_ci(a, an, "noprefix", 8)) {
+        put64(g + 272, 1); return 0;
+    }
+    if (!is_macho(g) || get64(g + 272) != 0) {
         // Static source composition has a single symbol namespace. There
         // is no dynamic binding: call resolution still requires a definition.
         if (same_ci(op, opn, ".globl", 6) || same_ci(op, opn, ".extern", 7)) {
@@ -2404,8 +2425,8 @@ fn main(h, sp) {
         return 1;
     }
 
-    if (companion != 0 && ((get64(g + 144) != 0 && get64(g + 144) != 2) || get8(companion) == 0)) {
-        zcr_eprintln("zincar-as: --source requires Linux x86-64 or macOS ARM64 and a nonempty source path");
+    if (companion != 0 && ((get64(g + 144) == 3) || get8(companion) == 0)) {
+        zcr_eprintln("zincar-as: --source requires Linux x86-64 or macOS and a nonempty source path");
         return 2;
     }
     if (get64(g + 144) == 2) {
@@ -2463,7 +2484,7 @@ fn main(h, sp) {
     //     The data start: without global variables it follows the code directly (old layout); with them it starts after the code page.
     put64(g + 64, data_va(g));
     pass(g, 2);
-    if (companion != 0 && sym_get(g, "_start", 6) != ASM_BASE + hdr_of(g)) {
+    if (companion != 0 && sym_get(g, "_start", 6) != base_of(g) + hdr_of(g)) {
         a_fail(0, "primary assembly must place _start at the text entry");
     }
     let dlen = G_OFF_D(g);

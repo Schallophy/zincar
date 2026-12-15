@@ -71,11 +71,13 @@ fn bo_raw(g, p, n) {
 
 fn bo(g, s) { bo_raw(g, s, zcr_strlen(s)); }
 
-fn elf_text(g) { return get64(get64(g) + 168) != 0; }
+fn elf_text(g) { let kind = get64(get64(g) + 168); return kind == 1 || kind == 2; }
+fn macho_intel_text(g) { return get64(get64(g) + 168) == 3; }
+fn x86_standard_text(g) { return get64(get64(g) + 168) != 0; }
 
 // GAS/LLVM Intel memory-size syntax requires the PTR keyword.
-fn be_word_ptr(g) { bo(g, "word "); if (elf_text(g)) { bo(g, "ptr "); } }
-fn be_byte_ptr(g) { bo(g, "byte "); if (elf_text(g)) { bo(g, "ptr "); } }
+fn be_word_ptr(g) { bo(g, "word "); if (x86_standard_text(g)) { bo(g, "ptr "); } }
+fn be_byte_ptr(g) { bo(g, "byte "); if (x86_standard_text(g)) { bo(g, "ptr "); } }
 
 
 // Decimal. Negatives cannot take the absolute value first -- negating the i64 minimum
@@ -730,8 +732,11 @@ fn e_inst(g, f, x) {
     if (k == 12) {                       // Global
         bo_beg(g);
         if (elf_text(g)) { bo(g, "movabs rax, OFFSET "); }
+        else if (macho_intel_text(g)) { bo(g, "lea rax, [rip + "); }
         else { bo(g, "mov rax, "); }
-        bo_sym(g, i_f1(x)); bo_end(g);
+        bo_sym(g, i_f1(x));
+        if (macho_intel_text(g)) { bo(g, "]"); }
+        bo_end(g);
         e_svd(g, i_dst(x), "rax");
         return 0;
     }
@@ -1115,10 +1120,18 @@ fn e_c_shims(g, first, imported) {
 
 fn be_check(h, guard) {
     var mainf = 0;
+    let macho_intel = get64(h + 168) == 3;
     var f = fns(h);
     while (f != 0) {
         if (guard && zcr_strncmp(sdata(fn_name(f)), "__zcr_stack_", 12) == 0) {
             be_fail("reserved stack guard function prefix __zcr_stack_");
+        }
+        if (macho_intel) {
+            let name = sdata(fn_name(f));
+            if (zcr_strcmp(name, "_start") == 0 || zcr_strcmp(name, "_zincar_dyld_start") == 0 ||
+                zcr_strncmp(name, "L_zcr_macho_", 12) == 0) {
+                be_fail("reserved Intel Mach-O entry symbol");
+            }
         }
         if (is_main(fn_name(f))) {
             mainf = f;
@@ -1154,15 +1167,69 @@ fn be_check(h, guard) {
 
 // ---------------------------------------------------------------- entry point
 
+// The historical macOS syscall arg limit counts string bytes; even empty
+// arguments use one NUL each. Cap the emitted shim at 1,048,576 pointers
+// (at most 8 MiB + 24 bytes), covering XNU's 1 MiB string budget with margin.
+// Keep the borrowed string addresses, not their backing bytes; the application
+// sees the existing raw ABI [argc, argv..., NULL, envp..., NULL].
+fn e_macho_intel_start(g) {
+    let h = get64(g);
+    bo(g, ".intel_syntax noprefix\n.text\n.globl _start\n.globl _zincar_dyld_start\n");
+    bo(g, "_start:\n    mov r12, rsp\n    jmp L_zcr_macho_body\n\n");
+    bo(g, "_zincar_dyld_start:\n");
+    // dyld calls LC_MAIN with argc as a C int. Do not interpret its high bits.
+    bo(g, "    cmp edi, 0\n    jl L_zcr_macho_failure\n");
+    bo(g, "    cmp edi, 1048576\n    jg L_zcr_macho_failure\n");
+    bo(g, "    test rsi, rsi\n    je L_zcr_macho_failure\n");
+    bo(g, "    test rdx, rdx\n    je L_zcr_macho_failure\n");
+    bo(g, "    mov r12d, edi\n    mov r13, rsi\n    mov r14, rdx\n");
+    bo(g, "    mov rax, r12\n    shl rax, 3\n    add rax, r13\n");
+    bo(g, "    mov rax, [rax]\n    test rax, rax\n    jne L_zcr_macho_failure\n");
+    bo(g, "    mov r15, 0\n    mov r8, r14\n    mov rcx, 1048576\n    sub rcx, r12\n");
+    bo(g, "L_zcr_macho_count_env:\n");
+    bo(g, "    mov rax, [r8]\n    test rax, rax\n    je L_zcr_macho_allocate\n");
+    bo(g, "    cmp r15, rcx\n    je L_zcr_macho_failure\n");
+    bo(g, "    add r15, 1\n    add r8, 8\n    jmp L_zcr_macho_count_env\n");
+    bo(g, "L_zcr_macho_allocate:\n");
+    // Sum is checked before scaling, so both the byte count and the copy
+    // stay bounded. Use our own pages rather than growing the dyld stack.
+    bo(g, "    mov rsi, r12\n    add rsi, r15\n    add rsi, 3\n    shl rsi, 3\n");
+    bo(g, "    mov eax, "); bon(g, mmap_num(h)); bo(g, "\n");
+    bo(g, "    xor edi, edi\n    mov edx, 3\n    mov r10d, "); bo(g, mmap_flags(h)); bo(g, "\n");
+    bo(g, "    mov r8, -1\n    xor r9d, r9d\n    syscall\n");
+    bo(g, "    setb cl\n    movzx rcx, cl\n    test rcx, rcx\n    jne L_zcr_macho_failure\n");
+    bo(g, "    mov [rax], r12\n    mov rcx, r12\n    mov r12, rax\n");
+    bo(g, "    lea rdi, [rax + 8]\n");
+    bo(g, "L_zcr_macho_copy_argv:\n");
+    bo(g, "    test rcx, rcx\n    je L_zcr_macho_argv_done\n");
+    bo(g, "    mov rax, [r13]\n    mov [rdi], rax\n");
+    bo(g, "    add r13, 8\n    add rdi, 8\n    sub rcx, 1\n    jmp L_zcr_macho_copy_argv\n");
+    bo(g, "L_zcr_macho_argv_done:\n");
+    bo(g, "    xor eax, eax\n    mov [rdi], rax\n    add rdi, 8\n");
+    bo(g, "L_zcr_macho_copy_env:\n");
+    bo(g, "    test r15, r15\n    je L_zcr_macho_env_done\n");
+    bo(g, "    mov rax, [r14]\n    mov [rdi], rax\n");
+    bo(g, "    add r14, 8\n    add rdi, 8\n    sub r15, 1\n    jmp L_zcr_macho_copy_env\n");
+    bo(g, "L_zcr_macho_env_done:\n");
+    bo(g, "    xor eax, eax\n    mov [rdi], rax\n    jmp L_zcr_macho_body\n\n");
+    bo(g, "L_zcr_macho_failure:\n");
+    bo(g, "    mov edi, 1\n    mov eax, 0x2000001\n    syscall\n    jmp L_zcr_macho_failure\n");
+    bo(g, "L_zcr_macho_body:\n");
+    return 0;
+}
+
 fn e_start(g, mainf, stack) {
     let h = get64(g);
     if (is_windows(h)) { return e_start_win(g, h, mainf, stack); }
     let np = fn_np(mainf);
     if (elf_text(g)) { bo(g, ".intel_syntax noprefix\n.text\n.globl _start\n"); }
-    bo(g, "_start:\n");
-    // The entry stack pointer must be stored in a callee-saved register immediately: it points at
-    // [argc][argv0][argv1]... and mmap in between clobbers rsi/rdi, so only r12 is safe.
-    bo_beg(g); bo(g, "mov r12, rsp"); bo_end(g);
+    if (macho_intel_text(g)) {
+        e_macho_intel_start(g);
+    } else {
+        bo(g, "_start:\n");
+        // Preserve [argc][argv0][argv1]... across the following syscall.
+        bo_beg(g); bo(g, "mov r12, rsp"); bo_end(g);
+    }
     // Use the selected private stack, paged in on demand. The original stack
     // (including argv) remains readable via r12.
     bo_beg(g); bo_num(g, "mov eax, ", mmap_num(h)); bo_end(g);   // SYS_mmap
@@ -1275,7 +1342,7 @@ fn esc_byte(g, c) {
         bo_raw(g, b, 1);
         return 0;
     }
-    if (elf_text(g)) {
+    if (x86_standard_text(g)) {
         // GNU hex escapes may consume a following printable hex digit.
         let b = alloc(4);
         put8(b, 92);

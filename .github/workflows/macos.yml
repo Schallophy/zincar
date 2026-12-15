@@ -86,6 +86,14 @@ jobs:
       - name: macOS ARM64 shared Mach-O assembly
         run: python3 -I -B tests/macho_asm_compat.py .build/test/zincar1 .build/test/zincar-as --self-build
 
+      - name: Opt-in Intel Mach-O smoke under Rosetta when available
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --rosetta-smoke
+          else
+            echo "::notice::Rosetta unavailable; no Intel Mach-O execution performed"
+          fi
+
       - name: Hosted C ABI cross-emission to Linux
         run: python3 -I -B tests/c_abi_linux.py --emit-only
 
@@ -120,3 +128,35 @@ jobs:
 
       - name: Rebuild from source only
         run: python3 tools/bootstrap.py --cold
+
+  macos-intel-opt-in:
+    name: Native Intel opt-in Mach-O parity
+    if: >-
+      github.repository == 'Schallophy/zincar' &&
+      ((github.event_name == 'pull_request' &&
+        github.event.pull_request.number == 30 &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.head_ref == 'feat/intel-macho-opt-in-pic') ||
+       (github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/feat/intel-macho-opt-in-pic'))
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Require untranslated Intel macOS
+        run: |
+          test "$(uname -m)" = x86_64
+          PYTHONPATH=tests python3 -B -c 'from macho_intel_gate import native_intel; raise SystemExit(0 if native_intel() else 1)'
+
+      - name: Rebuild tools from source
+        run: |
+          test ! -e .build
+          ./bin/zincar rebootstrap
+
+      - name: Run Intel Mach-O parity gate natively
+        run: python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as

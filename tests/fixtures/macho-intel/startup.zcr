@@ -1,0 +1,42 @@
+fn main(heap, startup) i64 {
+    unsafe {
+        let argc = get64(startup);
+        var want_argc = 1;
+        var want_env = 0;
+        if (argc < 1) { return 9; }
+        if (argc > 1) {
+            // The host gate places the expected counts in argv[1] as A:E.
+            var p = get64(startup + 16);
+            want_argc = 0;
+            while (get8(p) >= 48 && get8(p) <= 57) {
+                want_argc = want_argc * 10 + get8(p) - 48;
+                p = p + 1;
+            }
+            if (get8(p) != 58) { return 10; }
+            p = p + 1;
+            while (get8(p) >= 48 && get8(p) <= 57) {
+                want_env = want_env * 10 + get8(p) - 48;
+                p = p + 1;
+            }
+            if (get8(p) != 0) { return 10; }
+            let tail = get64(startup + argc * 8);
+            if (get8(tail) != 90 || get8(tail + 1) != 0) { return 10; }
+        }
+        if (argc != want_argc || get64(startup + (argc + 1) * 8) != 0) { return 9; }
+        let envp = startup + (argc + 2) * 8;
+        var n = 0;
+        var found = 0;
+        while (n < want_env) {
+            let item = get64(envp + n * 8);
+            if (item == 0) { return 11; }
+            if (get8(item) == 90 && get8(item + 1) == 61 &&
+                get8(item + 2) == 89 && get8(item + 3) == 0) {
+                found = found + 1;
+            }
+            n = n + 1;
+        }
+        if (get64(envp + n * 8) != 0) { return 11; }
+        if ((want_env == 0 && found != 0) || (want_env > 0 && found != 1)) { return 11; }
+        return 42;
+    }
+}
