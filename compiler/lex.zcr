@@ -42,6 +42,7 @@
 //   +56 toks   token array
 //   +64 cap    token capacity
 //   +72 blob   bump pointer of the string byte pool
+//   +112 bend  one-past-end pointer fixed by lex() before scanning
 //
 // ## Layout of a token record (64 bytes)
 //
@@ -360,6 +361,11 @@ fn lx_str(h) {
             lx_bump(h);
             break;
         }
+        // A closing quote at the exact budget remains valid. All other
+        // successful iterations decode exactly one byte, including escapes.
+        if (blob + blen >= get64(h + 112)) {
+            lx_fail(h, l0, c0, "Decoded string byte pool exhausted (limit 256 KiB)", 0, 0);
+        }
         if (c != 92) {
             put8(blob + blen, c);
             blen = blen + 1;
@@ -416,6 +422,7 @@ fn lx_str(h) {
 // ---------------------------------------------------------------------------
 
 fn lex(h) {
+    put64(h + 112, get64(h + 72) + BLOB_MAX);
     let hx = alloc(8);        // where "0xNN"-style hex renderings land
     while (!lx_end(h)) {
         let b = lx_cur(h);

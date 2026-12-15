@@ -271,17 +271,86 @@ fn need_ident(p, ctx) {
 // Nodes
 // ---------------------------------------------------------------------------
 
+// Pinned AST pages and a program-local directory. Indexes obey the old
+// node ceiling; an address already published to the tree never moves.
+const AST_CHUNK_LOG = 8;
+const AST_CHUNK_NODES = 1 << AST_CHUNK_LOG;
+const AST_CHUNK_MASK = AST_CHUNK_NODES - 1;
+const AST_CHUNK_BYTES = AST_CHUNK_NODES * AST_NODE_BYTES;
+const AST_DIR_BYTES = ((AST_MAX + AST_CHUNK_MASK) >> AST_CHUNK_LOG) * 8;
+const AST_CONTEXT_BYTES = 128;
+
+fn ast_init(p, directory) {
+    put64(p + 32, 0);
+    put64(p + 40, 0);
+    put64(p + 48, AST_MAX);
+    put64(p + 112, directory);
+    return 0;
+}
+
+fn ast_error(p, msg) {
+    let t = tk(p, 0);
+    perr_begin(p, tk_line(t), tk_col(t));
+    w(msg);
+    perr_end();
+}
+
+fn ast_grow(p, count) {
+    let mem = sys_mem_alloc(AST_CHUNK_BYTES);
+    if (mem <= 0) { ast_error(p, "cannot allocate AST chunk"); }
+    put64(get64(p + 112) + (count >> AST_CHUNK_LOG) * 8, mem);
+    put64(p + 32, mem);
+    return 0;
+}
+
+fn ast_release(p) {
+    let count = (get64(p + 40) + AST_CHUNK_MASK) >> AST_CHUNK_LOG;
+    let dir = get64(p + 112);
+    for (var i = 0; i < count; i = i + 1) {
+        sys_mem_free(get64(dir + i * 8), AST_CHUNK_BYTES);
+    }
+    put64(p + 40, 0);
+    put64(p + 32, 0);
+    return 0;
+}
+
+// The encoding is a node ordinal, independent of memory addresses. A
+// parsed bound usually ends in the current chunk, so probe newest first.
+fn ast_index(p, node) {
+    let count = get64(p + 40);
+    let dir = get64(p + 112);
+    var i = (count + AST_CHUNK_MASK) >> AST_CHUNK_LOG;
+    while (i > 0) {
+        i = i - 1;
+        let base = get64(dir + i * 8);
+        let off = node - base;
+        if (off >= 0 && off < AST_CHUNK_BYTES && off % AST_NODE_BYTES == 0) {
+            let id = i * AST_CHUNK_NODES + off / AST_NODE_BYTES;
+            if (id < count) { return id; }
+        }
+    }
+    ast_error(p, "invalid AST bound node");
+}
+
+fn ast_at(p, id) {
+    if (id < 0 || id >= get64(p + 40)) { ast_error(p, "invalid AST bound index"); }
+    let chunk = get64(get64(p + 112) + (id >> AST_CHUNK_LOG) * 8);
+    return chunk + (id & AST_CHUNK_MASK) * AST_NODE_BYTES;
+}
+
 fn nd_new(p, kind) {
-    if (get64(p + 40) >= get64(p + 48)) {
+    let count = get64(p + 40);
+    if (count >= get64(p + 48)) {
         perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
         w("Too many AST nodes (limit ");
         zcr_eputn(get64(p + 48));
         w(")");
         perr_end();
     }
+    if ((count & AST_CHUNK_MASK) == 0) { ast_grow(p, count); }
     let n = get64(p + 32);
-    put64(p + 32, n + 64);
-    put64(p + 40, get64(p + 40) + 1);
+    put64(p + 32, n + AST_NODE_BYTES);
+    put64(p + 40, count + 1);
     put64(n + 0, kind);
     put64(n + 8, 0);
     put64(n + 16, 0);
@@ -493,7 +562,7 @@ fn array_bound_node(prog, tc) {
     if (is_named(tc) || (tc & 256) == 0 || (tc >> 9) <= ARRAY_MAX) {
         return 0;
     }
-    return prog + ((tc >> 9) - ARRAY_MAX - 1) * 64;
+    return ast_at(get64(prog + 56), (tc >> 9) - ARRAY_MAX - 1);
 }
 
 fn parse_array_bound(p) {
@@ -508,9 +577,8 @@ fn parse_array_bound(p) {
         adv(p);
         return len;
     }
-    let prog = get64(p + 64) + STRUCT_TAB;
     let bound = parse_expr(p);
-    return ARRAY_MAX + 1 + (bound - prog) / 64;
+    return ARRAY_MAX + 1 + ast_index(p, bound);
 }
 
 fn type_base_here(p, t) {
@@ -1696,13 +1764,10 @@ fn parse_match(p) {
 
 fn parse_program(p, hosted) {
     put64(p + 104, 0);                     // only nonzero inside a template
-    // Reserve the struct name table (allocated at the head of the AST arena, see STRUCT_TAB)
-    let tab = get64(p + 32);
-    put64(p + 32, tab + STRUCT_TAB);
-    put64(p + 64, tab);
     put64(p + 72, 0);
-
     let prog = nd_new(p, 1);
+    put64(prog + 56, p); // owner lives through array-bound resolution and dump
+    put64(p + 120, prog);
     var tail = 0;
     while (!at_eof(p)) {
         let t = tk(p, 0);
@@ -1787,7 +1852,7 @@ fn dump_type(p, code) {
     }
     if ((code >> 8) & 1) {              // [N]T: bit8 = the array flag, bit9+ = the length
         ob(p, "[");
-        let bound = array_bound_node(get64(p + 64) + STRUCT_TAB, code);
+        let bound = array_bound_node(get64(p + 120), code);
         if (bound != 0) { ast_dump(p, bound, 0); }
         else { onum(p, code >> 9); }
         ob(p, "]");

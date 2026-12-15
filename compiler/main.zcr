@@ -248,7 +248,7 @@ fn main(h, sp) {
     set_datas(h, 0);
     set_datas_tail(h, 0);
 
-    // Expansion. The buffer is allocated in main's frame as well (ld_init only splits it up, see loader.zcr).
+    // Keep final expanded text alive through lowering, optimization and emission.
     let l = alloc(LD_STATE);
     ld_init(l, alloc(LD_ARENA));
     put64(l + 160, get64(h + 192));
@@ -268,7 +268,7 @@ fn main(h, sp) {
         zcr_print("lowering_arena_bytes "); zcr_putn(hp(h) - arena);
         zcr_print(" "); zcr_putn(IR_ARENA); zcr_print("\n");
     }
-    if (measure) { return 0; }
+    if (measure) { ld_text_free(l, file, 1); return 0; }
 
     // Optimization is an explicit switch: the default path (IR text, assembly, hashes) is
     // byte-for-byte unchanged; only with --opt do passes run after cc_front, before printing.
@@ -296,5 +296,6 @@ fn main(h, sp) {
     } else {
         emit_module(h, b2(stack == 0, APP_STACK_BYTES, stack), stack_report, stack > 0, stack_guard);
     }
+    ld_text_free(l, file, 1);
     return 0;
 }

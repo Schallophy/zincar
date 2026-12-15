@@ -246,10 +246,10 @@ def verify(host, compiler, assembler):
 
         for target in TARGETS:
             for mib, flags in ((32, ()), (48, ("--stack=48MiB",)),
-                               (320, ("--stack=compiler",)), (1, ("--stack=1MiB",)),
+                               (384, ("--stack=compiler",)), (1, ("--stack=1MiB",)),
                                (1024, ("--stack=1024MiB",))):
                 expect_reserve(image(target, *flags), target, mib)
-            print(f"Stack {target}: 32 MiB default, 48 MiB override, 320 MiB compiler, 1/1024 MiB bounds")
+            print(f"Stack {target}: 32 MiB default, 48 MiB override, 384 MiB compiler, 1/1024 MiB bounds")
 
         win = "windows-x86_64"
         win_args = [assembler, str(cas), f"--target={win}"]

@@ -16,7 +16,8 @@ from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / "tools"
-tool_stack_args = runpy.run_path(str(TOOLS / "tool_policy.py"))["tool_stack_args"]
+TOOL_POLICY = runpy.run_path(str(TOOLS / "tool_policy.py"))
+tool_stack_args = TOOL_POLICY["tool_stack_args"]
 PYTHON = [sys.executable, "-I", "-B", "-S", "-X", "utf8"]
 LEGACY = "--target=linux-x86_64"
 NATIVE = "--target=windows-x86_64"
@@ -178,12 +179,12 @@ def native(pair, previous_wrapped):
         run(pair[1], cas.name, NATIVE, ROOT / dest, ROOT)
         report(ROOT / dest)
 
-    flags = tool_stack_args(pair[0], NATIVE, wrapped=previous_wrapped)
+    flags = tool_stack_args(pair[0], NATIVE, wrapped=previous_wrapped, live=True)
     build("compiler/as.zcr", "bin/zincar-as.exe", *flags)
     build("compiler/main.zcr", "bin/zincar1.exe", *flags)
     pair = ROOT / "bin/zincar1.exe", ROOT / "bin/zincar-as.exe"
     for tool in pair:
-        verify_stack(tool, 320)
+        verify_stack(tool, TOOL_POLICY["live_stack_mib"]())
     build("examples/hello.zcr", "hello.exe")
     build("examples/fib.zcr", "fib.exe", "--opt")
     build("examples/rename.zcr", "rename.exe", "--safe")

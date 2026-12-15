@@ -477,7 +477,7 @@ fn main(hp, sp) i64 {
     tst_path(capdir, scratch, "cap");
 
     let fillsrc = "import sys\np, n = sys.argv[1], int(sys.argv[2])\nhead = \"fn main() {\\n    return\"\ntail = \"0;\\n}\\n\"\npad = n - len(head) - len(tail)\nassert pad >= 1, pad\nopen(p, \"wb\").write((head + \" \" * pad + tail).encode())\n";
-    let capsrc = "import os, sys\nd = sys.argv[1]\ndef fill(n, head=\"\"):\n    pre = head + \"fn filler() { return\"\n    tail = \"0;\\n}\\n\"\n    pad = n - len(pre) - len(tail)\n    assert pad >= 1, pad\n    return pre + \" \" * pad + tail\nopen(os.path.join(d, \"b.zcr\"), \"w\").write(fill(270 * 1024))\nopen(os.path.join(d, \"a.zcr\"), \"w\").write(fill(270 * 1024, 'include \"b.zcr\";\\n'))\n";
+    let capsrc = "import os, sys\nd = sys.argv[1]\ndef fill(n, head=\"\"):\n    pre = head + \"fn filler() { return\"\n    tail = \"0;\\n}\\n\"\n    pad = n - len(pre) - len(tail)\n    assert pad >= 1, pad\n    return pre + \" \" * pad + tail\nopen(os.path.join(d, \"d.zcr\"), \"w\").write(fill(270 * 1024))\nopen(os.path.join(d, \"c.zcr\"), \"w\").write(fill(270 * 1024, 'include \"d.zcr\";\\n'))\nopen(os.path.join(d, \"b.zcr\"), \"w\").write(fill(270 * 1024, 'include \"c.zcr\";\\n'))\nopen(os.path.join(d, \"a.zcr\"), \"w\").write(fill(270 * 1024, 'include \"b.zcr\";\\n'))\n";
     let linessrc = "import sys\nopen(sys.argv[1], \"w\").write(\"\\n\" * 65536 + \"fn main() { return 0; }\\n\")\n";
     if (tst_write_str(mkfill, fillsrc, env) != 0 || tst_write_str(mkcap, capsrc, env) != 0 ||
         tst_write_str(mklines, linessrc, env) != 0) {
@@ -579,7 +579,7 @@ fn main(hp, sp) i64 {
     put8(ovlabel + op, 0);
     dv_cmp_buf(st, ovlabel, rbuf, nn, "tests/golden/driver/cap/over.err", env, upd, gbuf, 1048575, 0, 0);
 
-    // Two 270 KiB expansions exceed the limit after expansion.
+    // Four 270 KiB expansions exceed the limit after expansion.
     dv_mkdir_p(capdir);
     let capav = alloc(4 * 8);
     put64(capav + 0, py);
@@ -608,7 +608,7 @@ fn main(hp, sp) i64 {
     }
     nn = tst_read(caperr, buf, IR_CAP - 1);
     nn = dv_subst(rbuf, buf, nn, cappref, "<TMP>/cap");
-    dv_cmp_buf(st, "two 270 KiB expansions exceed limit after expansion: diagnostics against golden", rbuf, nn, "tests/golden/driver/cap/expanded.err", env, upd, gbuf, 1048575, 0, 0);
+    dv_cmp_buf(st, "four 270 KiB expansions exceed limit after expansion: diagnostics against golden", rbuf, nn, "tests/golden/driver/cap/expanded.err", env, upd, gbuf, 1048575, 0, 0);
 
     // More than 65536 lines after expansion.
     let linav = alloc(4 * 8);

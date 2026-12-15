@@ -39,7 +39,7 @@
 //   +32  nrows
 //   +40  pool   path name pool
 //   +48  pcur   bump pointer
-//   +56  pend
+//   +56  pend   path name pool boundary
 //   +64  seen   path pointers of the already-expanded files
 //   +72  nseen
 //   +80  stack  ancestor stack (for cycle detection, excluding itself)
@@ -70,13 +70,13 @@ fn ld_fail(l, path, line, msg) {
 }
 
 // Capacity errors: the number is printed from SRC_MAX, not hard-coded.
-fn ld_fail_src(l, path, line, head) {
+fn ld_fail_src(l, path, line, head, limit) {
     zcr_eprint(path);
     zcr_eprint(":");
     zcr_eputn(line);
     zcr_eprint(": error: ");
     zcr_eprint(head);
-    zcr_eputn(SRC_MAX / 1024);
+    zcr_eputn(limit / 1024);
     zcr_eprintln(" KiB)");
     zcr_exit(1);
     return 0;
@@ -151,23 +151,50 @@ fn ld_setkeep(l, v) {
 // occupies no line, its expansion is spliced in directly.
 // ---------------------------------------------------------------------------
 
+fn ld_text_free(l, path, line) {
+    let old = get64(l);
+    if (old != 0 && sys_mem_free(old, get64(l + 192)) != 0) {
+        ld_fail(l, path, line, "cannot release expanded source");
+    }
+    put64(l, 0);
+    put64(l + 192, 0);
+    return 0;
+}
+
+fn ld_text_reserve(l, need, path, line) {
+    let old_cap = get64(l + 192);
+    if (need <= old_cap) { return 0; }
+    var cap = old_cap;
+    if (cap == 0) { cap = LD_TEXT_START; }
+    while (cap < need) {
+        if (cap > LD_TEXT_MAX / 2) { cap = LD_TEXT_MAX; }
+        else { cap = cap * 2; }
+    }
+    let fresh = sys_mem_alloc(cap);
+    if (fresh <= 0) { ld_fail(l, path, line, "cannot allocate expanded source"); }
+    zcr_memcpy(fresh, get64(l), get64(l + 8));
+    ld_text_free(l, path, line);
+    put64(l, fresh);
+    put64(l + 192, cap);
+    return 0;
+}
+
 fn ld_row(l, p, n, path, line) {
     let k = get64(l + 32);
     if (k >= LINES_MAX) {
         ld_fail(l, path, line, "too many lines after expansion (limit 65536)");
     }
-    if (k > 0) {
-        if (get64(l + 8) >= SRC_MAX) {
-            ld_fail_src(l, path, line, "Expanded source too large (limit ");
-        }
-        put8(get64(l + 0) + get64(l + 8), 10);
-        put64(l + 8, get64(l + 8) + 1);
+    let used = get64(l + 8);
+    let separator = k > 0;
+    if (n > LD_TEXT_MAX - used - separator) {
+        ld_fail_src(l, path, line, "Expanded source too large (limit ", LD_TEXT_MAX);
     }
-    if (get64(l + 8) + n > SRC_MAX) {
-        ld_fail_src(l, path, line, "Expanded source too large (limit ");
-    }
-    zcr_memcpy(get64(l + 0) + get64(l + 8), p, n);
-    put64(l + 8, get64(l + 8) + n);
+    let need = used + separator + n;
+    ld_text_reserve(l, need, path, line);
+    let dest = get64(l) + used;
+    if (separator) { put8(dest, 10); }
+    zcr_memcpy(dest + separator, p, n);
+    put64(l + 8, need);
     put64(get64(l + 16) + k * 8, path);
     put64(get64(l + 24) + k * 8, line);
     put64(l + 32, k + 1);
@@ -204,29 +231,85 @@ fn ld_receive(l, pp, pl, src, n) {
     return 0;
 }
 
+fn ld_unreadable(l, pp, parent, line, column) {
+    if (parent != 0) {
+        zcr_eprint(parent);
+        zcr_eprint(":");
+        zcr_eputn(line);
+        zcr_eprint(":");
+        zcr_eputn(column);
+        zcr_eprint(": error: cannot read file: ");
+        zcr_eprintln(pp);
+        zcr_exit(1);
+    }
+    ld_fail(l, pp, 1, "cannot read file");
+    return 0;
+}
+
+// Bound active source mappings, including both buffers during a grow.
+const LD_RAW_BUDGET = (SRC_BUF + 16) * (INC_MAX + 1);
+
+fn ld_raw_alloc(l, pp, cap) {
+    let reserved = cap + 17;       // two header words and a one-byte EOF probe
+    let used = get64(l + 184);
+    if (reserved > LD_RAW_BUDGET - used) {
+        ld_fail(l, pp, 1, "active source buffer budget exhausted");
+    }
+    let block = sys_mem_alloc(reserved);
+    if (block <= 0) { ld_fail(l, pp, 1, "cannot allocate source buffer"); }
+    put64(block + 8, reserved);
+    put64(l + 184, used + reserved);
+    return block;
+}
+
+fn ld_raw_free(l, pp, block) {
+    let reserved = get64(block + 8);
+    if (sys_mem_free(block, reserved) != 0) { ld_fail(l, pp, 1, "cannot release source buffer"); }
+    put64(l + 184, get64(l + 184) - reserved);
+    return 0;
+}
+
+fn ld_read(l, pp, parent, line, column) {
+    // Open once: stat is only an allocation hint, never a read length.
+    let fd = sys_open(pp, 0);
+    if (fd < 0) { ld_unreadable(l, pp, parent, line, column); }
+    let stat = alloc(32);
+    var cap = 64;
+    if (sys_stat(pp, stat) == 0 && (get64(stat) & 61440) == 32768) {
+        let size = get64(stat + 8);
+        if (size >= 0 && size <= SRC_MAX) { cap = size; }
+    }
+    var block = ld_raw_alloc(l, pp, cap);
+    var n = 0;
+    while (1) {
+        var room = cap - n;
+        if (room == 0) { room = 1; }
+        let read = sys_read(fd, block + 16 + n, room);
+        if (read < 0) { ld_unreadable(l, pp, parent, line, column); }
+        if (read == 0) { break; }
+        n = n + read;
+        if (n > cap) {
+            if (n > SRC_MAX) { ld_fail_src(l, pp, 1, "File too large (limit ", SRC_MAX); }
+            var next = cap * 2;
+            if (next < 64) { next = 64; }
+            if (next > SRC_MAX) { next = SRC_MAX; }
+            let grown = ld_raw_alloc(l, pp, next);
+            zcr_memcpy(grown + 16, block + 16, n);
+            ld_raw_free(l, pp, block);
+            block = grown;
+            cap = next;
+        }
+    }
+    sys_close(fd);
+    put64(block, n);
+    return block;
+}
+
 // pp is the normalized path (a C string in the pool).
 fn ld_file(l, pp, pl, parent, line, column) {
     let dirn = sd_dir_len(pp, pl);
-
-    // The limit is 256 KiB: the buffer is 262145 bytes, the last byte reserved for zcr_readfile's probe.
-    let src = alloc(SRC_BUF);
-    let n = zcr_readfile(pp, src, SRC_MAX);
-    if (n < 0) {
-        if (parent != 0) {
-            zcr_eprint(parent);
-            zcr_eprint(":");
-            zcr_eputn(line);
-            zcr_eprint(":");
-            zcr_eputn(column);
-            zcr_eprint(": error: cannot read file: ");
-            zcr_eprintln(pp);
-            zcr_exit(1);
-        }
-        ld_fail(l, pp, 1, "cannot read file");
-    }
-    if (n > SRC_MAX) {
-        ld_fail_src(l, pp, 1, "File too large (limit ");
-    }
+    let src = ld_read(l, pp, parent, line, column) + 16;
+    let n = get64(src - 16);
 
     ld_receive(l, pp, pl, src, n);
 
@@ -316,30 +399,17 @@ fn ld_file(l, pp, pl, parent, line, column) {
     if (get64(l + 136) == 0 && get64(st) != 0) {
         ld_fail(l, pp, get64(st + 8), "Block comment not closed (missing */)");
     }
+    ld_raw_free(l, pp, src - 16);
     return 0;
 }
 
-// The buffer is allocated by the **caller**; the library only splits it.
-//
-// This is not fastidiousness: alloc means "carve a slot in the **current function's** stack frame". If the
-// initialising function allocates and returns, the frames those pointers point to are gone, and the next
-// call would reuse the same stack as the source buffer — the expanded text would suddenly join the start
-// of the file in the middle. This bug is the same kind as the ctx_byte one in backend.zcr, only 1.3 MB bigger.
-//
-// Layout (one arena, with sizes from limits.zcr):
-//   0                     text        SRC_MAX
-//   SRC_MAX               line→file   LINES_BYTES
-//   SRC_MAX+LINES_BYTES   line→line   LINES_BYTES
-//   +LINES_BYTES          path pool   PATH_POOL
-//   +PATH_POOL            expanded    INC_BYTES
-//   +INC_BYTES            ancestors   INC_BYTES
-//   +INC_BYTES            imports     IMPORT_BYTES
-//   +IMPORT_BYTES         total       LD_ARENA
-//
-// Written as additions: the segments are adjacent and must add up to LD_ARENA.
-// This used to read 262144 / 786432 / 1310720 / …, and changing one limit meant recomputing the five after it.
+// Only metadata lives in the caller's arena. Expanded text can move while
+// ld_load is active: ld_row copies from raw source mappings, and path strings
+// and line numbers are in separate fixed metadata. After ld_load only the
+// final mapping is visible to the frontend; release it after all consumers.
+
 fn ld_init(l, ar) {
-    let p1 = ar + SRC_MAX;
+    let p1 = ar;
     let p2 = p1 + LINES_BYTES;
     let p3 = p2 + LINES_BYTES;
     let p4 = p3 + PATH_POOL;
@@ -347,14 +417,14 @@ fn ld_init(l, ar) {
     let p6 = p5 + INC_BYTES;
     put64(l + 144, p6);                  // module import edges (map +32)
     put64(l + 152, 0);                   // module import count (map +40)
-    put64(l + 0, ar);
+    put64(l + 0, 0);
     put64(l + 8, 0);
     put64(l + 16, p1);                   // line→file
     put64(l + 24, p2);                   // line→line
     put64(l + 32, 0);
     put64(l + 40, p3);                   // path pool head
     put64(l + 48, p3);                   // path pool tail (bump)
-    put64(l + 56, p4);                   // expanded-files table head
+    put64(l + 56, p4);                   // path name pool boundary
     put64(l + 64, p4);                   // expanded-files table tail
     put64(l + 72, 0);                    // expanded-files count
     put64(l + 80, p5);                   // ancestor stack
@@ -368,14 +438,15 @@ fn ld_init(l, ar) {
     put64(l + 160, 0);
     put64(l + 168, 0);
     put64(l + 176, 0);
+    put64(l + 184, 0);
+    put64(l + 192, 0);                   // heap-backed expanded-text capacity
     return 0;
 }
 
 // The diagnostic map descriptor lives in l (l itself is in the caller's frame, outliving ld_load).
 fn ld_map(l) { return l + 112; }
 
-// Expand root. The caller must call ld_init(l, arena) first — the buffer is in the caller's frame,
-// and the library does not decide its lifetime (see the paragraph above ld_init).
+// Expand root. The caller owns the metadata arena and the final text mapping.
 // The diagnostic map descriptor is l+112 (layout in diag.zcr).
 fn ld_load(l, root) {
     ld_path(l, root, 0 - 1, root, zcr_strlen(root));

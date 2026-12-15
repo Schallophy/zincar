@@ -251,7 +251,7 @@ def main(argv):
     os.makedirs(out, exist_ok=True)
     driver = os.path.join(out, "bootstrap")
 
-    stack = runpy.run_path(os.path.join(ROOT, "tools/tool_policy.py"))["COMPILER_STACK"]
+    stack = runpy.run_path(os.path.join(ROOT, "tools/tool_policy.py"))["LIVE_COMPILER_STACK"]
     rc = subprocess.run([py, os.path.join(ROOT, "bin/zincar"), "build",
                          os.path.join(ROOT, "tests/bootstrap.zcr"),
                          "--target=" + target, stack, "-o", driver], cwd=ROOT).returncode

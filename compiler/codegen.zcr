@@ -3900,19 +3900,18 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(lh + 48, n);
     put64(lh + 56, alloc(TOK_BYTES));
     put64(lh + 64, TOK_MAX);
-    put64(lh + 72, alloc(BLOB_MAX));     // unescaping only ever makes it shorter, so the source size is the upper bound
+    put64(lh + 72, alloc(BLOB_MAX));     // aggregate decoded-string budget, enforced by lex()
     put64(lh + 80, map);
     lex(lh);
 
     // The parser state (the layout is in parser.zcr)
-    let p = alloc(112);
+    let p = alloc(AST_CONTEXT_BYTES);
     put64(p + 0, get64(lh + 56));
     put64(p + 8, get64(lh + 16));
     put64(p + 16, 0);
     put64(p + 24, file);
-    put64(p + 32, alloc(STRUCT_TAB + AST_BYTES));
-    put64(p + 40, 0);
-    put64(p + 48, AST_MAX);
+    ast_init(p, alloc(AST_DIR_BYTES));
+    put64(p + 64, alloc(STRUCT_TAB));
     put64(p + 56, map);
 
     if (map != 0 && get64(map + 40) != 0) {
@@ -3973,10 +3972,11 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     // Measure on the real lowering path, after every label has been reserved.
     // Do not print partial results if any earlier capacity/semantic check failed.
     if (measure == 1) {
-        zcr_putn(n); zcr_print(" "); zcr_putn(SRC_MAX); zcr_print(" ");
+        zcr_putn(n); zcr_print(" "); zcr_putn(LD_TEXT_MAX); zcr_print(" ");
         zcr_putn(get64(lh + 16)); zcr_print(" "); zcr_putn(TOK_MAX); zcr_print(" ");
         zcr_putn(get64(p + 40)); zcr_print(" "); zcr_putn(AST_MAX); zcr_print(" ");
         zcr_putn(get64(g + 128)); zcr_print(" "); zcr_putn(LAB_MAX); zcr_print("\n");
     }
+    ast_release(p);
     return 0;
 }

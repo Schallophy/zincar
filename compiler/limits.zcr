@@ -38,8 +38,10 @@ const LINES_BYTES = LINES_MAX * 8; // two tables, line->file and line->number, e
 // Leave roughly 24–31% of the new budgets free without increasing unrelated caps.
 const TOK_MAX   = 163840;
 const TOK_BYTES = TOK_MAX * 64;     // one token record is 64 bytes
-const AST_MAX   = 81920;
-const AST_BYTES = AST_MAX * 64;     // one AST node is 64 bytes
+// Logical ceiling for pinned records; the parser allocates only needed slabs.
+const AST_NODE_BYTES = 64;
+const AST_BYTES = 6 * 1024 * 1024;
+const AST_MAX   = AST_BYTES / AST_NODE_BYTES;
 const BLOB_MAX  = 262144;          // string byte pool: unescaping only shrinks, so source size bounds it
 const ARRAY_MAX = 1048576;         // length limit of [N]T (for compile-time bounds checks)
 const STRUCT_MAX = 128;            // max number of structs per file
@@ -55,7 +57,7 @@ const STRUCT_TAB = STRUCT_MAX * 32; // struct name table in the parser (name + l
 // The consequence of picking a number: 32 MiB looks like "enough" but is only ~5% above the guardrail's
 // trigger point — change the capacity and the stack goes from "enough" to "crashes first", and a crash leaves no diagnostic to read.
 //
-// Anonymous mappings page on demand and the real RSS only counts the pages touched, so the 320 MiB entry reserve is not 320 MiB resident.
+// Anonymous mappings page on demand and the real RSS only counts the pages touched, so the 384 MiB entry reserve is not 320 MiB resident.
 const STACK_FRAME  = 4096;           // upper bound on one recursion frame (parsing+lowering measured over 1.5 KB, use 4 KiB)
 const STACK_BYTES  = AST_MAX * STACK_FRAME;
 const STACK_MIB    = 1048576;
@@ -90,9 +92,14 @@ const PATH_MAX  = 1024;            // length of a normalized path
 const PATH_POOL = 65536;           // path name pool
 const INC_MAX   = 512;             // include file count / nesting depth / path segment count
 const INC_BYTES = INC_MAX * 8;     // one each for the expanded table and the ancestor stack
-const LD_STATE  = 192;             // the descriptor itself
+const LD_STATE  = 200;             // the descriptor itself
 const IMPORT_BYTES = INC_MAX * 24;  // importer path, target path and expanded line
-const LD_ARENA  = SRC_MAX + LINES_BYTES * 2 + PATH_POOL + INC_BYTES * 2 + IMPORT_BYTES;
+// Heap-backed flat text grows only during loading. A final 1 MiB mapping
+// and its previous 512 KiB mapping are the maximum overlapping allocations;
+// lexer/token/line/type budgets below remain independently enforced.
+const LD_TEXT_MAX = 1048576;
+const LD_TEXT_START = 4096;
+const LD_ARENA  = LINES_BYTES * 2 + PATH_POOL + INC_BYTES * 2 + IMPORT_BYTES;
 
 // ---------------------------------------------------------------------------
 // IR: the arena for module state. The four shells (main / gen / irprint / asmprint) share it; none

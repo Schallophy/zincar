@@ -7,6 +7,7 @@ import tempfile
 
 HISTORICAL_SOURCE_MAX = 393216
 HISTORICAL_LABEL_MAX = 8192
+SINGLE_SOURCE_MAX = 512 * 1024
 
 
 def invoke(argv, cwd=None, check=True):
@@ -136,19 +137,30 @@ def verify(target, compiler, assembler):
             print(f"Assembler capacity ({target}): {key} {count}/{limit if limit is not None else '-'}",
                   flush=True)
 
-        exact = padded(main, cap)
+        exact = padded(main, SINGLE_SOURCE_MAX)
         (work / "at-limit.zcr").write_bytes(exact)
         (work / "over-limit.zcr").write_bytes(exact + b"\n")
-        # Nonempty numeric-expression lines retain their indentation after
-        # include expansion without exhausting the string literal byte pool.
-        row = b" " * 240 + b"0;\n"
 
         def fragments(size):
-            body = row * (size // (2 * len(row)) + 1)
-            (work / "first.zcr").write_bytes(b"fn first() {\n" + body + b"}\n")
-            (work / "second.zcr").write_bytes(b"fn second() {\n" + body + b"}\n")
-            (work / "expanded.zcr").write_bytes(
-                b'include "first.zcr";\ninclude "second.zcr";\n' + main)
+            # These are ordinary low-token functions with significant leading
+            # whitespace, not trailing padding removed by the loader.
+            prefix = b"fn pad_0() {\n"
+            row = b" " * 4088 + b"0;\n"
+            count = 3
+            sum_len = size - len(main) - count
+            each, extra = divmod(sum_len, count)
+            source = []
+            for i in range(count):
+                n = each + (i < extra)
+                reps, remainder = divmod(n - len(prefix) - 4, len(row))
+                body = b" " * remainder + b"0;\n" + row * reps
+                fragment = f"fn pad_{i}() {{\n".encode("ascii") + body + b"}"
+                if len(fragment) != n or n > SINGLE_SOURCE_MAX:
+                    raise ValueError("fixture fragment failed its own source budget")
+                name = f"part{i}.zcr"
+                (work / name).write_bytes(fragment)
+                source.append(f'include "{name}";\n'.encode("ascii"))
+            (work / "expanded.zcr").write_bytes(b"".join(source) + main)
 
         def run_fixture(source):
             # Absolute tool paths; fixture sources remain relative to their cwd.
@@ -198,20 +210,55 @@ def verify(target, compiler, assembler):
         print(f"Capacity fixture: generated label overflow above {label_cap} rejected during lowering",
               flush=True)
 
+        # Exercise every available active source frame with tiny files.
+        # This is also run by the native Windows bootstrap (no cross-run).
+        depth = 512
+        for i in range(depth - 1):
+            (work / f"n{i}.zcr").write_bytes(f'include "n{i + 1}.zcr";\n'.encode("ascii"))
+        leaf = work / f"n{depth - 1}.zcr"
+        leaf.write_bytes(main)
+        run_fixture("n0.zcr")
+        leaf.write_bytes(f'include "n{depth}.zcr";\n'.encode("ascii"))
+        (work / f"n{depth}.zcr").write_bytes(main)
+        failed = invoke([compiler, "n0.zcr", flag], cwd=work, check=False)
+        if failed.returncode != 1 or failed.stdout or b"too many included files" not in failed.stderr:
+            raise ValueError(f"deep include capacity failed without normal diagnostic: {failed!r}")
+        print("Capacity fixture: 512 active source files succeeded, 513 rejected cleanly", flush=True)
+
+        # Exact decoded capacity permits the closing quote and an empty
+        # next literal. One additional decoded byte is diagnosed, including
+        # when it is produced by an escape in a separate literal.
+        string_budget = 256 * 1024
+        blob = work / "decoded.zcr"
+        prefix = b'fn main() i64 { let a: str = "' + b'a' * string_budget
+        tail = b'"; let b: str = "'
+        finish = b'"; return 42; }'
+        blob.write_bytes(prefix + tail + finish)
+        invoke([compiler, blob.name, flag, "--capacity-usage"], cwd=work)
+        for extra in (b"b", b"\\x62"):
+            blob.write_bytes(prefix + tail + extra + finish)
+            failed = invoke([compiler, blob.name, flag], cwd=work, check=False)
+            if failed.returncode != 1 or failed.stdout or b"Decoded string byte pool exhausted" not in failed.stderr:
+                raise ValueError(f"decoded string overflow did not diagnose: {failed!r}")
+        print("Capacity fixture: exact decoded string budget accepted, next plain/escaped byte rejected",
+              flush=True)
+
         run_fixture("at-limit.zcr")
-        print(f"Capacity fixture: native execution at {cap} bytes returned 42", flush=True)
-        fragments(420 * 1024)
-        expanded = invoke([compiler, "expanded.zcr", flag, "--capacity-usage"], cwd=work)
-        expanded_bytes = int(expanded.stdout.split()[0])
-        if not HISTORICAL_SOURCE_MAX < expanded_bytes <= cap:
-            raise ValueError(f"expanded fixture did not cross historical source limit: {expanded_bytes}")
-        run_fixture("expanded.zcr")
-        print(f"Capacity fixture: expanded {expanded_bytes} bytes, native execution returned 42", flush=True)
-        fragments(cap)
-        for source, label in (("over-limit.zcr", "file too large"),
-                              ("expanded.zcr", "expanded source too large")):
+        print(f"Capacity fixture: native execution at {SINGLE_SOURCE_MAX} single-file bytes returned 42",
+              flush=True)
+        for expected in (420 * 1024, 600 * 1024, cap):
+            fragments(expected)
+            expanded = invoke([compiler, "expanded.zcr", flag, "--capacity-usage"], cwd=work)
+            expanded_bytes = int(expanded.stdout.split()[0])
+            if expanded_bytes != expected:
+                raise ValueError(f"expanded fixture measured {expanded_bytes}; expected {expected}")
+            run_fixture("expanded.zcr")
+            print(f"Capacity fixture: expanded {expanded_bytes} bytes, native execution returned 42", flush=True)
+        fragments(cap + 1)
+        for source, label, budget in (("over-limit.zcr", "file too large", SINGLE_SOURCE_MAX),
+                                      ("expanded.zcr", "expanded source too large", cap)):
             failed = invoke([compiler, source, flag], cwd=work, check=False)
-            diagnostic = f"{label} (limit {cap // 1024} KiB)".lower().encode()
+            diagnostic = f"{label} (limit {budget // 1024} KiB)".lower().encode()
             if failed.returncode != 1 or failed.stdout or diagnostic not in failed.stderr.lower():
                 raise ValueError(f"{source}: expected code 1, no artifact and {diagnostic!r}; "
                                  f"got code {failed.returncode}, {len(failed.stdout)} output bytes, "

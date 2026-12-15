@@ -912,12 +912,18 @@
 (bin *
 (var-ref TOK_MAX)
 (int 64)))
-(const AST_MAX
-(int 81920))
+(const AST_NODE_BYTES
+(int 64))
 (const AST_BYTES
 (bin *
-(var-ref AST_MAX)
-(int 64)))
+(bin *
+(int 6)
+(int 1024))
+(int 1024)))
+(const AST_MAX
+(bin /
+(var-ref AST_BYTES)
+(var-ref AST_NODE_BYTES)))
 (const BLOB_MAX
 (int 262144))
 (const ARRAY_MAX
@@ -995,20 +1001,22 @@
 (var-ref INC_MAX)
 (int 8)))
 (const LD_STATE
-(int 192))
+(int 200))
 (const IMPORT_BYTES
 (bin *
 (var-ref INC_MAX)
 (int 24)))
+(const LD_TEXT_MAX
+(int 1048576))
+(const LD_TEXT_START
+(int 4096))
 (const LD_ARENA
 (bin +
 (bin +
 (bin +
-(bin +
-(var-ref SRC_MAX)
 (bin *
 (var-ref LINES_BYTES)
-(int 2)))
+(int 2))
 (var-ref PATH_POOL))
 (bin *
 (var-ref INC_BYTES)
@@ -3595,7 +3603,7 @@
 (int 1)))
 (return
 (int 0))))
-(fn ld_fail_src [l, path, line, head]
+(fn ld_fail_src [l, path, line, head, limit]
 (block
 (expr
 (call zcr_eprint
@@ -3615,7 +3623,7 @@
 (expr
 (call zcr_eputn
 (bin /
-(var-ref SRC_MAX)
+(var-ref limit)
 (int 1024))))
 (expr
 (call zcr_eprintln
@@ -3768,6 +3776,125 @@
 (var-ref v)))
 (return
 (int 0))))
+(fn ld_text_free [l, path, line]
+(block
+(let old
+(call get64
+(var-ref l)))
+(if
+(bin &&
+(bin !=
+(var-ref old)
+(int 0))
+(bin !=
+(call sys_mem_free
+(var-ref old)
+(call get64
+(bin +
+(var-ref l)
+(int 192))))
+(int 0)))
+(block
+(expr
+(call ld_fail
+(var-ref l)
+(var-ref path)
+(var-ref line)
+(str 30 63616e6e6f742072656c6561736520657870616e64656420736f75726365)))))
+(expr
+(call put64
+(var-ref l)
+(int 0)))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(int 192))
+(int 0)))
+(return
+(int 0))))
+(fn ld_text_reserve [l, need, path, line]
+(block
+(let old_cap
+(call get64
+(bin +
+(var-ref l)
+(int 192))))
+(if
+(bin <=
+(var-ref need)
+(var-ref old_cap))
+(block
+(return
+(int 0))))
+(var cap
+(var-ref old_cap))
+(if
+(bin ==
+(var-ref cap)
+(int 0))
+(block
+(assign cap
+(var-ref LD_TEXT_START))))
+(while
+(bin <
+(var-ref cap)
+(var-ref need))
+(block
+(if
+(bin >
+(var-ref cap)
+(bin /
+(var-ref LD_TEXT_MAX)
+(int 2)))
+(block
+(assign cap
+(var-ref LD_TEXT_MAX)))
+(block
+(assign cap
+(bin *
+(var-ref cap)
+(int 2)))))))
+(let fresh
+(call sys_mem_alloc
+(var-ref cap)))
+(if
+(bin <=
+(var-ref fresh)
+(int 0))
+(block
+(expr
+(call ld_fail
+(var-ref l)
+(var-ref path)
+(var-ref line)
+(str 31 63616e6e6f7420616c6c6f6361746520657870616e64656420736f75726365)))))
+(expr
+(call zcr_memcpy
+(var-ref fresh)
+(call get64
+(var-ref l))
+(call get64
+(bin +
+(var-ref l)
+(int 8)))))
+(expr
+(call ld_text_free
+(var-ref l)
+(var-ref path)
+(var-ref line)))
+(expr
+(call put64
+(var-ref l)
+(var-ref fresh)))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(int 192))
+(var-ref cap)))
+(return
+(int 0))))
 (fn ld_row [l, p, n, path, line]
 (block
 (let k
@@ -3786,75 +3913,60 @@
 (var-ref path)
 (var-ref line)
 (str 44 746f6f206d616e79206c696e657320616674657220657870616e73696f6e20286c696d697420363535333629)))))
-(if
-(bin >
-(var-ref k)
-(int 0))
-(block
-(if
-(bin >=
-(call get64
-(bin +
-(var-ref l)
-(int 8)))
-(var-ref SRC_MAX))
-(block
-(expr
-(call ld_fail_src
-(var-ref l)
-(var-ref path)
-(var-ref line)
-(str 33 457870616e64656420736f7572636520746f6f206c6172676520286c696d697420)))))
-(expr
-(call put8
-(bin +
-(call get64
-(bin +
-(var-ref l)
-(int 0)))
+(let used
 (call get64
 (bin +
 (var-ref l)
 (int 8))))
-(int 10)))
-(expr
-(call put64
-(bin +
-(var-ref l)
-(int 8))
-(bin +
-(call get64
-(bin +
-(var-ref l)
-(int 8)))
-(int 1))))))
+(let separator
+(bin >
+(var-ref k)
+(int 0)))
 (if
 (bin >
-(bin +
-(call get64
-(bin +
-(var-ref l)
-(int 8)))
-(var-ref n))
-(var-ref SRC_MAX))
+(var-ref n)
+(bin -
+(bin -
+(var-ref LD_TEXT_MAX)
+(var-ref used))
+(var-ref separator)))
 (block
 (expr
 (call ld_fail_src
 (var-ref l)
 (var-ref path)
 (var-ref line)
-(str 33 457870616e64656420736f7572636520746f6f206c6172676520286c696d697420)))))
+(str 33 457870616e64656420736f7572636520746f6f206c6172676520286c696d697420)
+(var-ref LD_TEXT_MAX)))))
+(let need
+(bin +
+(bin +
+(var-ref used)
+(var-ref separator))
+(var-ref n)))
+(expr
+(call ld_text_reserve
+(var-ref l)
+(var-ref need)
+(var-ref path)
+(var-ref line)))
+(let dest
+(bin +
+(call get64
+(var-ref l))
+(var-ref used)))
+(if
+(var-ref separator)
+(block
+(expr
+(call put8
+(var-ref dest)
+(int 10)))))
 (expr
 (call zcr_memcpy
 (bin +
-(call get64
-(bin +
-(var-ref l)
-(int 0)))
-(call get64
-(bin +
-(var-ref l)
-(int 8))))
+(var-ref dest)
+(var-ref separator))
 (var-ref p)
 (var-ref n)))
 (expr
@@ -3862,12 +3974,7 @@
 (bin +
 (var-ref l)
 (int 8))
-(bin +
-(call get64
-(bin +
-(var-ref l)
-(int 8)))
-(var-ref n))))
+(var-ref need)))
 (expr
 (call put64
 (bin +
@@ -3994,24 +4101,7 @@
 (int 1))))))
 (return
 (int 0))))
-(fn ld_file [l, pp, pl, parent, line, column]
-(block
-(let dirn
-(call sd_dir_len
-(var-ref pp)
-(var-ref pl)))
-(let src
-(call alloc
-(var-ref SRC_BUF)))
-(let n
-(call zcr_readfile
-(var-ref pp)
-(var-ref src)
-(var-ref SRC_MAX)))
-(if
-(bin <
-(var-ref n)
-(int 0))
+(fn ld_unreadable [l, pp, parent, line, column]
 (block
 (if
 (bin !=
@@ -4047,7 +4137,214 @@
 (var-ref l)
 (var-ref pp)
 (int 1)
-(str 16 63616e6e6f7420726561642066696c65)))))
+(str 16 63616e6e6f7420726561642066696c65)))
+(return
+(int 0))))
+(const LD_RAW_BUDGET
+(bin *
+(bin +
+(var-ref SRC_BUF)
+(int 16))
+(bin +
+(var-ref INC_MAX)
+(int 1))))
+(fn ld_raw_alloc [l, pp, cap]
+(block
+(let reserved
+(bin +
+(var-ref cap)
+(int 17)))
+(let used
+(call get64
+(bin +
+(var-ref l)
+(int 184))))
+(if
+(bin >
+(var-ref reserved)
+(bin -
+(var-ref LD_RAW_BUDGET)
+(var-ref used)))
+(block
+(expr
+(call ld_fail
+(var-ref l)
+(var-ref pp)
+(int 1)
+(str 37 61637469766520736f75726365206275666665722062756467657420657868617573746564)))))
+(let block
+(call sys_mem_alloc
+(var-ref reserved)))
+(if
+(bin <=
+(var-ref block)
+(int 0))
+(block
+(expr
+(call ld_fail
+(var-ref l)
+(var-ref pp)
+(int 1)
+(str 29 63616e6e6f7420616c6c6f6361746520736f7572636520627566666572)))))
+(expr
+(call put64
+(bin +
+(var-ref block)
+(int 8))
+(var-ref reserved)))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(int 184))
+(bin +
+(var-ref used)
+(var-ref reserved))))
+(return
+(var-ref block))))
+(fn ld_raw_free [l, pp, block]
+(block
+(let reserved
+(call get64
+(bin +
+(var-ref block)
+(int 8))))
+(if
+(bin !=
+(call sys_mem_free
+(var-ref block)
+(var-ref reserved))
+(int 0))
+(block
+(expr
+(call ld_fail
+(var-ref l)
+(var-ref pp)
+(int 1)
+(str 28 63616e6e6f742072656c6561736520736f7572636520627566666572)))))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(int 184))
+(bin -
+(call get64
+(bin +
+(var-ref l)
+(int 184)))
+(var-ref reserved))))
+(return
+(int 0))))
+(fn ld_read [l, pp, parent, line, column]
+(block
+(let fd
+(call sys_open
+(var-ref pp)
+(int 0)))
+(if
+(bin <
+(var-ref fd)
+(int 0))
+(block
+(expr
+(call ld_unreadable
+(var-ref l)
+(var-ref pp)
+(var-ref parent)
+(var-ref line)
+(var-ref column)))))
+(let stat
+(call alloc
+(int 32)))
+(var cap
+(int 64))
+(if
+(bin &&
+(bin ==
+(call sys_stat
+(var-ref pp)
+(var-ref stat))
+(int 0))
+(bin ==
+(bin &
+(call get64
+(var-ref stat))
+(int 61440))
+(int 32768)))
+(block
+(let size
+(call get64
+(bin +
+(var-ref stat)
+(int 8))))
+(if
+(bin &&
+(bin >=
+(var-ref size)
+(int 0))
+(bin <=
+(var-ref size)
+(var-ref SRC_MAX)))
+(block
+(assign cap
+(var-ref size))))))
+(var block
+(call ld_raw_alloc
+(var-ref l)
+(var-ref pp)
+(var-ref cap)))
+(var n
+(int 0))
+(while
+(int 1)
+(block
+(var room
+(bin -
+(var-ref cap)
+(var-ref n)))
+(if
+(bin ==
+(var-ref room)
+(int 0))
+(block
+(assign room
+(int 1))))
+(let read
+(call sys_read
+(var-ref fd)
+(bin +
+(bin +
+(var-ref block)
+(int 16))
+(var-ref n))
+(var-ref room)))
+(if
+(bin <
+(var-ref read)
+(int 0))
+(block
+(expr
+(call ld_unreadable
+(var-ref l)
+(var-ref pp)
+(var-ref parent)
+(var-ref line)
+(var-ref column)))))
+(if
+(bin ==
+(var-ref read)
+(int 0))
+(block
+(break)))
+(assign n
+(bin +
+(var-ref n)
+(var-ref read)))
+(if
+(bin >
+(var-ref n)
+(var-ref cap))
+(block
 (if
 (bin >
 (var-ref n)
@@ -4058,7 +4355,78 @@
 (var-ref l)
 (var-ref pp)
 (int 1)
-(str 22 46696c6520746f6f206c6172676520286c696d697420)))))
+(str 22 46696c6520746f6f206c6172676520286c696d697420)
+(var-ref SRC_MAX)))))
+(var next
+(bin *
+(var-ref cap)
+(int 2)))
+(if
+(bin <
+(var-ref next)
+(int 64))
+(block
+(assign next
+(int 64))))
+(if
+(bin >
+(var-ref next)
+(var-ref SRC_MAX))
+(block
+(assign next
+(var-ref SRC_MAX))))
+(let grown
+(call ld_raw_alloc
+(var-ref l)
+(var-ref pp)
+(var-ref next)))
+(expr
+(call zcr_memcpy
+(bin +
+(var-ref grown)
+(int 16))
+(bin +
+(var-ref block)
+(int 16))
+(var-ref n)))
+(expr
+(call ld_raw_free
+(var-ref l)
+(var-ref pp)
+(var-ref block)))
+(assign block
+(var-ref grown))
+(assign cap
+(var-ref next))))))
+(expr
+(call sys_close
+(var-ref fd)))
+(expr
+(call put64
+(var-ref block)
+(var-ref n)))
+(return
+(var-ref block))))
+(fn ld_file [l, pp, pl, parent, line, column]
+(block
+(let dirn
+(call sd_dir_len
+(var-ref pp)
+(var-ref pl)))
+(let src
+(bin +
+(call ld_read
+(var-ref l)
+(var-ref pp)
+(var-ref parent)
+(var-ref line)
+(var-ref column))
+(int 16)))
+(let n
+(call get64
+(bin -
+(var-ref src)
+(int 16))))
 (expr
 (call ld_receive
 (var-ref l)
@@ -4431,14 +4799,19 @@
 (var-ref st)
 (int 8)))
 (str 37 426c6f636b20636f6d6d656e74206e6f7420636c6f73656420286d697373696e67202a2f29)))))
+(expr
+(call ld_raw_free
+(var-ref l)
+(var-ref pp)
+(bin -
+(var-ref src)
+(int 16))))
 (return
 (int 0))))
 (fn ld_init [l, ar]
 (block
 (let p1
-(bin +
-(var-ref ar)
-(var-ref SRC_MAX)))
+(var-ref ar))
 (let p2
 (bin +
 (var-ref p1)
@@ -4476,7 +4849,7 @@
 (bin +
 (var-ref l)
 (int 0))
-(var-ref ar)))
+(int 0)))
 (expr
 (call put64
 (bin +
@@ -4596,6 +4969,18 @@
 (bin +
 (var-ref l)
 (int 176))
+(int 0)))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(int 184))
+(int 0)))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(int 192))
 (int 0)))
 (return
 (int 0))))
@@ -4745,5 +5130,12 @@
 (bin +
 (var-ref l)
 (int 8)))))
+(expr
+(call ld_text_free
+(var-ref l)
+(call zcr_argv
+(var-ref sp)
+(var-ref ai))
+(int 1)))
 (return
 (int 0)))))

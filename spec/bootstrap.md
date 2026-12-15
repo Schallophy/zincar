@@ -314,3 +314,23 @@ The anchor chain therefore continues to rebuild the current compiler from
 the original frozen source seed. Before using generic syntax in the compiler
 itself, add a new immutable source anchor capable of building that syntax,
 without editing any earlier anchor or adding a binary.
+
+### Live AST storage
+
+The live parser maps 16 KiB chunks of 256 records as needed. The current
+98,304-node policy bounds the pinned-record budget to 384 maps (6 MiB);
+the directory uses 3,072 bytes, and the struct table is separate. No live
+node moves. Array bounds use program-local node ordinals, not an address
+or a distance over a single fixed allocation. Both native compilation and
+standalone AST dumping release the chunks after their last AST consumer.
+The compiler-only recursion profile remains 4 KiB per possible AST level
+(384 MiB virtual); the ordinary 32 MiB profile, historical PE fallback and
+source, token and IR limits do not change. Frozen inputs and capacity-report
+fields are unchanged.
+
+
+When bootstrapping the live generation, the previous tool receives the live
+generation's compiler reserve explicitly, computed from `compiler/limits.zcr`.
+An anchor compiled as an anchor still uses its historical producer policy.
+This prevents the same live sources from getting different first- and
+later-generation image headers when the compiler profile evolves.

@@ -270,7 +270,7 @@ class Tools:
             # use src/compiler. Detect per snapshot instead of rewriting the immutable ones.
             pre = "compiler" if os.path.exists(os.path.join(src, "compiler", "as.zcr")) else "zincar"
 
-            stack = self.tool_stack_args(prev1)
+            stack = self.tool_stack_args(prev1, live=False)
             as_cas = os.path.join(d, "as.cas")
             with open(as_cas, "wb") as fh:
                 asm_src = self.historical_asm(os.path.join(src, pre, "as.zcr"))
@@ -395,11 +395,12 @@ class Tools:
             sys.exit(2)
         return None
 
-    def tool_stack_args(self, compiler):
-        if compiler not in self._stack_policy:
-            self._stack_policy[compiler] = tool_policy()["tool_stack_args"](
-                compiler, "--target=" + self.target, wrapped=False)
-        return self._stack_policy[compiler]
+    def tool_stack_args(self, compiler, *, live=True):
+        key = compiler, live
+        if key not in self._stack_policy:
+            self._stack_policy[key] = tool_policy()["tool_stack_args"](
+                compiler, "--target=" + self.target, wrapped=False, live=live)
+        return self._stack_policy[key]
 
     def build_asm(self, compiler, assembler, label):
         """Compile compiler/as.zcr with <compiler>, assemble with <assembler>."""

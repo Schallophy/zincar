@@ -60,6 +60,22 @@ class ToolHandoff(unittest.TestCase):
                         flags("test.exe", "--target=windows-x86_64", wrapped=False)
 
 
+    def test_live_tools_choose_the_target_generation_profile(self):
+        policy = runpy.run_path(str(ROOT / "tools/tool_policy.py"))
+        flags = policy["tool_stack_args"]
+        target = "--target=windows-x86_64"
+        with mock.patch("subprocess.run") as probe:
+            probe.return_value = subprocess.CompletedProcess(["test.exe"], 0)
+            self.assertEqual(flags("test.exe", target, wrapped=False, live=True),
+                             [f"--stack={policy['live_stack_mib']()}MiB"])
+            self.assertEqual(probe.call_args.args[0][-1], "--stack=compiler")
+            probe.return_value = subprocess.CompletedProcess(["test.exe"], 2)
+            with self.assertRaises(subprocess.CalledProcessError):
+                flags("test.exe", target, wrapped=False, live=True)
+        with self.assertRaises(ValueError):
+            flags("test.exe", target, wrapped=True, live=True)
+
+
 class Publication(unittest.TestCase):
     def test_commit_and_recovery(self):
         publish = BOOT["publish_windows"]
@@ -207,6 +223,19 @@ class Publication(unittest.TestCase):
             cached_build(False, 44, "--safe")
             cached_build(True, 44, "--safe")
             print("PASS: Windows installed cache: restored mtime, options, malformed stamp and replacement PE")
+
+            # Keep each file below 512 KiB, but exceed the former aggregate
+            # ceiling through real retained source text, not comment padding.
+            row = b" " * 4000 + b"0;\n"
+            paths = [app / f"part {i} !.zcr" for i in range(3)]
+            for i, part in enumerate(paths):
+                part.write_bytes(f"fn part{i}() {{\n".encode("ascii") + row * 55 + b"}")
+            source.write_bytes(b"".join(f'include "{part.name}";\n'.encode("ascii")
+                                        for part in paths) +
+                               b"fn main() i64 { return 42; }")
+            cached_build(False, 42, "--safe")
+            cached_build(True, 42, "--safe")
+            print("PASS: Windows installed cache: >512 KiB expanded graph executes and reuses its framed stamp")
 
             # Match the same published bytes against the explicitly selected
             # shared assembly route through the freshly installed tool pair.

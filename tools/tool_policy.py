@@ -1,16 +1,43 @@
 """Compiler-tool builds only. Applications keep the public CLI's own defaults."""
 from pathlib import Path
+from math import prod
+import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER_STACK = "--stack=compiler"
 
 
-def tool_stack_args(compiler, target_flag, *, wrapped):
+def live_stack_mib():
+    """Read the live pinned-AST and recursive-frame policy; no eval."""
+    limits = (ROOT / "compiler/limits.zcr").read_text(encoding="utf-8")
+
+    def product(name):
+        pattern = r"(?m)^const " + re.escape(name) + r"\s*=\s*(\d+(?:\s*\*\s*\d+)*)\s*;"
+        match = re.search(pattern, limits)
+        if not match:
+            raise ValueError("missing or nonliteral compiler policy: " + name)
+        return prod(int(part) for part in match[1].split("*"))
+
+    ast, record, frame = map(product, ("AST_BYTES", "AST_NODE_BYTES", "STACK_FRAME"))
+    if ast % record:
+        raise ValueError("AST byte budget must encode whole records")
+    mib, partial = divmod(ast // record * frame, 1024 * 1024)
+    if partial or not 1 <= mib <= 1024:
+        raise ValueError("live compiler stack policy must be 1..1024 whole MiB")
+    return mib
+
+
+LIVE_COMPILER_STACK = f"--stack={live_stack_mib()}MiB"
+
+
+def tool_stack_args(compiler, target_flag, *, wrapped, live=False):
     """Select the tool profile by the invoking compiler's capability, not its path."""
     # windows_bridge.cas accepts exactly input + target. Even an option probe
     # violates its ABI. Its historical startup already supplies the large stack.
     if wrapped:
+        if live:
+            raise ValueError("live tools require a native predecessor with explicit stack policy")
         return []
 
     # Older native tools also have the large startup, but reject the option
@@ -21,12 +48,12 @@ def tool_stack_args(compiler, target_flag, *, wrapped):
                                 cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if result.returncode >= 0:
             break
-    if result.returncode == 2:
+    if result.returncode == 2 and not live:
         return []
     result.check_returncode()
-    return [COMPILER_STACK]
+    return [LIVE_COMPILER_STACK if live else COMPILER_STACK]
 
 
 if __name__ == "__main__":
     # The POSIX kit builder already uses the current public CLI.
-    print(COMPILER_STACK)
+    print(LIVE_COMPILER_STACK)

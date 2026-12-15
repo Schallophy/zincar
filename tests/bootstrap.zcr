@@ -12,6 +12,7 @@
 
 include "lib/suite.zcr";
 include "lib/arm64_bridge.zcr";
+include "../compiler/limits.zcr";
 
 const CAP = 8388608;
 
@@ -432,8 +433,14 @@ fn main(hp, sp) i64 {
     }
 
     let probe_code = boot_stack_code(cav, prev1, tflag, env, buf);
-    if (probe_code != 0 && probe_code != 2) { return boot_finish(1, env, rmav, keep); }
-    let flag = boot_stack_flag(probe_code);
+    if (probe_code != 0) { return boot_finish(1, env, rmav, keep); }
+    // Ask the producer for the target generation's reserve explicitly.
+    // The previous compiler's own "compiler" profile is historical.
+    let flag = alloc(32);
+    let at = tst_append(flag, 0, "--stack=");
+    let end = tst_append_dec(flag, at, STACK_BYTES / STACK_MIB);
+    let done = tst_append(flag, end, "MiB");
+    put8(flag + done, 0);
     if (boot_build_with("previous compiler failed to compile compiler/as.zcr", cav, prev1,
                    "compiler/as.zcr", tflag, flag, zcas, 0, env, buf, CAP - 1) != 0) {
         return boot_finish(1, env, rmav, keep);
