@@ -502,8 +502,8 @@ fn type_size(g, raw, line) {
 
 // Returns the field node; the offset is at +56, the type code at +48.
 fn field_of(g, c, p, n, line) {
-    require_unsafe(g, line, "struct member access");
-    if ((c & 15) != 10 || ((c >> 4) & 15) < 1) {
+    if (!is_record(c)) { require_unsafe(g, line, "struct member access"); }
+    if ((c & 15) != 10) {
         g_fail_name(g, line, "", p, n, " can only be applied to *struct");
     }
     let st = struct_by_id(g, c >> 8);
@@ -560,6 +560,7 @@ fn call_ret_type(g, e) {
 // annotation each decide for themselves. Covers literals, variables, binary/unary, calls, subscripts and members.
 fn expr_type(g, e) {
     let k = n_kind(e);
+    if (k == AST_RECORD_VALUE) { return n_extra(e); }
     if (k == 39) { return concrete_type(n_extra(e), get64(g + 288)); }
     if (k == 13) { return 4; }              // integer → i64
     if (k == 33) { return 4; }              // sizeof → i64
@@ -2625,6 +2626,7 @@ fn gen_unary(g, e) {
 fn gen_expr(g, e) {
     let k = n_kind(e);
     if (k == 39) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
+    if (k == AST_RECORD_VALUE) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
 
     if (k == 13) {                       // integer
         return vnew(g, 0, n_extra(e));
@@ -2650,6 +2652,7 @@ fn gen_expr(g, e) {
                 g_fail(g, n_line(e), "C borrowed pointer cannot escape its original binding");
             }
             if (is_enum(get64(b + 40))) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
+            if (is_record(get64(b + 40))) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
             if (tc_is_slice(get64(b + 40))) {
                 g_fail_name(g, n_line(e), "", n_name(e), n_namelen(e),
                             " is a slice and cannot be used as a single value (use s[i] or len(s))");
@@ -2834,7 +2837,9 @@ fn gen_expr(g, e) {
         let off = n_blob(f);
         let ty = n_extra(f);
         let w = field_width(g, ty, n_line(e));
-        let base = gen_expr(g, n_kid(e, 0));
+        var base = 0;
+        if (is_record(bt)) { base = gen_record(g, n_kid(e, 0), bt); }
+        else { base = gen_expr(g, n_kid(e, 0)); }
         return typed_load(g, ty, base, off, w);
     }
 
@@ -2928,7 +2933,16 @@ fn gen_binding(g, s) {
     // Infer aggregate types before taking the single-word scalar path.
     if (ann == 0) {
         let it = expr_type(g, n_kid(s, 0));
-        if (tc_is_slice(it) || is_enum(it)) { ann = it; }
+        if (tc_is_slice(it) || is_enum(it) || is_record(it)) { ann = it; }
+    }
+
+    if (is_record(ann)) {
+        let d = record_decl(g, ann, line);
+        let value = gen_record(g, init_expr, ann);
+        let slot = record_slot(g, n_extra(d));
+        copy_record(g, slot, value, n_extra(d));
+        declare(g, n_name(s), n_namelen(s), VT(slot), VN(slot), n_extra(s), ann, 0, 0);
+        return 0;
     }
 
     // Look up the initializer before the new binding can shadow an outer name.
@@ -3058,6 +3072,11 @@ fn gen_assign(g, s) {
 
     // The same annotation check as gen_binding, for reassignment.
     let dt = get64(b + 40);
+    if (is_record(dt)) {
+        let size = n_extra(record_decl(g, dt, line));
+        let src = gen_record(g, e, dt);
+        return copy_record(g, vnew(g, get64(b + 16), get64(b + 24)), src, size);
+    }
     check_array_source(g, line, dt, e);
     if (dt != 0 && is_null_lit(e) == 0) {
         tc_check_lit(g, line, dt, e);
@@ -3317,6 +3336,93 @@ fn store_value(g, tc, e) i64 {
     return v;
 }
 
+// Local value records use their existing struct byte layout, but an address
+// to their storage never goes through a scalar, argument, or return path.
+const RECORD_VALUE_BYTES = 32;
+
+fn record_decl(g, tc, line) {
+    let decl = struct_by_id(g, tc >> 8);
+    var field = n_child(decl);
+    if (field == 0 || n_extra(decl) > RECORD_VALUE_BYTES) {
+        g_fail(g, line, "a record value requires 1..32 bytes of scalar fields");
+    }
+    while (field != 0) {
+        if (n_extra(field) < 1 || n_extra(field) > 9) {
+            g_fail(g, line, "record values only support integer and bool fields");
+        }
+        field = n_sib(field);
+    }
+    return decl;
+}
+
+fn record_slot(g, size) {
+    let slot = new_tmp(g);
+    emit_alloca(g, slot, size);
+    return vnew(g, 1, slot);
+}
+
+fn copy_record(g, dst, src, size) {
+    // Slots are independent or identical (self-assignment). Partial aliases
+    // are impossible until aggregate fields or source-level addressing exist.
+    for (var off = 0; off < size; off = off + 8) {
+        emit_store(g, dst, off, enum_word(g, src, off), 8);
+    }
+    return 0;
+}
+
+fn record_store(g, base, field, expr, line) {
+    let want = n_extra(field);
+    let got = expr_type(g, expr);
+    if (got < 1 || got > 9) {
+        g_fail(g, line, "record field requires an integer or bool expression");
+    }
+    if (expr_frame(g, expr)) {
+        g_fail(g, line, "a record field cannot hold an address from this function's own alloc");
+    }
+    tc_check_store(g, line, want, expr);
+    let value = store_value(g, want, expr);
+    emit_store(g, base, n_blob(field), value, field_width(g, want, line));
+    return 0;
+}
+
+fn gen_record(g, e, tc) {
+    let line = n_line(e);
+    if (expr_type(g, e) != tc) { g_fail(g, line, "record type mismatch"); }
+    if (n_kind(e) == 15) {
+        let b = lookup(g, n_name(e), n_namelen(e), line);
+        return vnew(g, get64(b + 16), get64(b + 24));
+    }
+    if (n_kind(e) != AST_RECORD_VALUE) { g_fail(g, line, "expected record value"); }
+    let decl = record_decl(g, tc, line);
+    let size = n_extra(decl);
+    let base = record_slot(g, size);
+    for (var off = 0; off < size; off = off + 8) {
+        emit_store(g, base, off, vnew(g, 0, 0), 8);
+    }
+    var field = n_child(decl);
+    var init = n_child(e);
+    while (field != 0 && init != 0) {
+        if (!name_is(n_name(field), n_namelen(field), n_name(init), n_namelen(init))) {
+            g_fail_name(g, n_line(init), "expected record field ", n_name(field), n_namelen(field),
+                " (initialize every field exactly once in declaration order)");
+        }
+        record_store(g, base, field, n_child(init), n_line(init));
+        init = n_sib(init);
+        field = n_sib(field);
+    }
+    if (field != 0 || init != 0) {
+        g_fail(g, line, "initialize every record field exactly once in declaration order");
+    }
+    return base;
+}
+
+fn record_store_member(g, record, tc, field, rhs, line) {
+    if (n_kind(record) != 15) { g_fail(g, line, "record field assignment requires a var binding"); }
+    let b = lookup(g, n_name(record), n_namelen(record), line);
+    if (get64(b + 32) <= 0) { g_fail(g, line, "record field assignment requires a var binding"); }
+    return record_store(g, gen_record(g, record, tc), field, rhs, line);
+}
+
 // Variant names live in the enum, not the module's ordinary symbol table.
 fn find_variant(g, decl, n) {
     var v = n_child(decl);
@@ -3491,6 +3597,7 @@ fn gen_stmt(g, s) {
     if (k == 25) {                       // p.f = v
         let bt = expr_type(g, n_kid(s, 0));
         let f = field_of(g, bt, n_name(s), n_namelen(s), n_line(s));
+        if (is_record(bt)) { return record_store_member(g, n_kid(s, 0), bt, f, n_kid(s, 1), n_line(s)); }
         let off = n_blob(f);
         if (tc_is_slice(n_extra(f))) {   // slice field: both slots are written together
             let base = gen_expr(g, n_kid(s, 0));
@@ -3514,6 +3621,7 @@ fn gen_stmt(g, s) {
         if (lk == 24) {                  // member (possibly a slice field)
             let bt = expr_type(g, n_kid(lhs, 0));
             let f = field_of(g, bt, n_name(lhs), n_namelen(lhs), line);
+            if (is_record(bt)) { return record_store_member(g, n_kid(lhs, 0), bt, f, n_kid(s, 1), line); }
             let off = n_blob(f);
             if (tc_is_slice(n_extra(f))) {
                 let base = gen_expr(g, n_kid(lhs, 0));
