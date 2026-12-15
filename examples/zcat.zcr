@@ -1,0 +1,26 @@
+// Byte-for-byte concatenation with bounded memory. No options.
+include "../rt/zcr.zcr";
+import "../lib/stream.zcr";
+
+fn main(hp, sp) i64 {
+    var argc = 0;
+    unsafe { argc = zcr_argc(sp); }
+    if (argc < 2) {
+        unsafe { zcr_eprintln("usage: zcat FILE..."); }
+        return 2;
+    }
+    let scratch: [16384]u8 = [];
+    var i = 1;
+    while (i < argc) {
+        var path: str = "";
+        unsafe { path = zcr_argv(sp, i); }
+        let result = stream::copy_file(path, 1, scratch[0..16384]);
+        if (result < 0) {
+            unsafe { zcr_eprintln("zcat: copy failed:"); }
+            unsafe { zcr_eprintln(path); }
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
