@@ -369,6 +369,9 @@ fn main(hp, sp) i64 {
     sf_run_case(st, z1, zas, env, tflag, scratch, "enum_forward", 42,
         "enum R { A(i64), B(i64) }\nfn swap(r:R) R { match (r) { case A(x) { return R.B(x); } case B(x) { return R.A(x); } } }\nfn main() { var sum=0; for (var i=0; i<4; i=i+1) { match (swap(R.A(i))) { case A(x) { break; } case B(x) { sum=sum+x; continue; } } } return sum*7; }\n");
 
+    sf_run_case(st, z1, zas, env, tflag, scratch, "enum_discard", 42,
+        "enum R { Pair(i64,i64), One(i64) }\nvar calls=0;\nfn tick() i64 { calls=calls+1; return calls; }\nfn main() { let _=40; match (R.Pair(tick(),tick())) { case Pair(_, value) { if (calls!=2 || value!=2) { return 1; } } case One(_) { return 2; } } match (R.Pair(tick(),tick())) { case Pair(_, _) { if (calls!=4) { return 3; } } case One(_) { return 4; } } return _+2; }\n");
+
     // safe only affects the checks, not the code: identical compiler output.
     {
         let par = alloc(1024);
@@ -416,6 +419,12 @@ fn main(hp, sp) i64 {
         "enum R { A } fn f(r:R) { match (r) { case B() {} } }\nfn main() { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "enum_wrong_arm", "wrong payload count",
         "enum R { A(i64) } fn f(r:R) { match (r) { case A() {} } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_discard_arity", "wrong payload count",
+        "enum R { A(i64,i64) } fn f(r:R) { match (r) { case A(_) {} } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_discard_no_binding", "undefined variable _",
+        "enum R { A(i64) } fn f(r:R) { match (r) { case A(_) { return _; } } }\nfn main() { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "enum_discard_exhaustive", "missing match arm B",
+        "enum R { A(i64), B } fn f(r:R) { match (r) { case A(_) {} } }\nfn main() { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "enum_wrong_ctor", "wrong payload count",
         "enum R { A(i64) } fn f() R { return R.A(1,2); }\nfn main() { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "enum_variant", "unknown enum variant B",

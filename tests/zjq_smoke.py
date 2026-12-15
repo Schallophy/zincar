@@ -50,6 +50,12 @@ def exercise(exe, cwd, temp, label, env=None):
     missing = run("-c", "-q", ".missing", stdin=b"{}")
     matches((missing.returncode, missing.stdout, missing.stderr),
             (3, b"", b"zjq: path not found: .missing\n"), f"{label}: missing path exits 3")
+    matches(output("-c", "-q", ".key", stdin=b'{"key":null}'), b"null\n",
+            f"{label}: a found null is not a missing path")
+    invalid = run("-c", "-q", ".key[", stdin=b'{"key":[]}')
+    matches((invalid.returncode, invalid.stdout, invalid.stderr),
+            (2, b"", b"zjq: invalid path: .key[\n"), f"{label}: invalid path exits 2")
+
 
 def checked_build(command, source, output, cwd, env=None, check=True):
     return subprocess.run([*command, source, "--safe", "-o", output], cwd=cwd, env=env,

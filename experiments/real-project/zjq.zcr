@@ -193,16 +193,16 @@ fn arr_get(n: *jsonparse::Node, idx: i64) *jsonparse::Node {
     return 0;
 }
 
-// Return: 1 on success (result written to the out slot), 0 if the path is missing, -1 on a path syntax error.
-// A *jsonparse::Node pointer slot carries the result, so a missing path is not confused with "the value found is null".
-fn walk_path(root: *jsonparse::Node, path: *u8, out: **jsonparse::Node) i64 {
+// A found JSON null is still a Node; it is not a missing path.
+enum PathResult { Found(*jsonparse::Node), Missing(), Invalid() }
+
+fn walk_path(root: *jsonparse::Node, path: *u8) PathResult {
     var pos = 0;
     if (get8(path) == 46) {
         pos = 1;
     }
     if (get8(path + pos) == 0) {
-        out[0] = root;
-        return 1;
+        return PathResult.Found(root);
     }
     var cur = root;
     while (1) {
@@ -210,24 +210,24 @@ fn walk_path(root: *jsonparse::Node, path: *u8, out: **jsonparse::Node) i64 {
         if (c == 91) {
             pos = pos + 1;
             if (jsonchars::is_digit(get8(path + pos)) == 0) {
-                return 0 - 1;
+                return PathResult.Invalid();
             }
             var idx = 0;
             while (jsonchars::is_digit(get8(path + pos))) {
                 let d = get8(path + pos) - 48;
                 if (idx > 922337203685477580 || (idx == 922337203685477580 && d > 7)) {
-                    return 0 - 1;
+                    return PathResult.Invalid();
                 }
                 idx = idx * 10 + d;
                 pos = pos + 1;
             }
             if (get8(path + pos) != 93) {
-                return 0 - 1;
+                return PathResult.Invalid();
             }
             pos = pos + 1;
             cur = arr_get(cur, idx);
             if (cur == 0) {
-                return 0;
+                return PathResult.Missing();
             }
         } else {
             let start = pos;
@@ -239,31 +239,30 @@ fn walk_path(root: *jsonparse::Node, path: *u8, out: **jsonparse::Node) i64 {
                 pos = pos + 1;
             }
             if (pos == start) {
-                return 0 - 1;
+                return PathResult.Invalid();
             }
             cur = obj_get(cur, path + start, pos - start);
             if (cur == 0) {
-                return 0;
+                return PathResult.Missing();
             }
         }
         let t = get8(path + pos);
         if (t == 0) {
-            out[0] = cur;
-            return 1;
+            return PathResult.Found(cur);
         }
         if (t == 46) {
             pos = pos + 1;
             if (get8(path + pos) == 0) {
-                return 0 - 1;
+                return PathResult.Invalid();
             }
             continue;
         }
         if (t == 91) {
             continue;
         }
-        return 0 - 1;
+        return PathResult.Invalid();
     }
-    return 0;
+    return PathResult.Missing();
 }
 
 // ---------------------------------------------------------------- input / entry
@@ -355,21 +354,21 @@ fn main(h, sp) i64 {
 fn write_query(root: *jsonparse::Node, path: *u8, compact: i64) i64 {
     var selected = root;
     if (path != 0) {
-        let slot: **jsonparse::Node = alloc(sizeof(*jsonparse::Node));
-        let ok = walk_path(root, path, slot);
-        if (ok < 0) {
-            zcr_eprint("zjq: invalid path: ");
-            zcr_eprint(path);
-            sys_write(2, "\n", 1);
-            return 2;
+        match (walk_path(root, path)) {
+            case Found(node) { selected = node; }
+            case Invalid() {
+                zcr_eprint("zjq: invalid path: ");
+                zcr_eprint(path);
+                sys_write(2, "\n", 1);
+                return 2;
+            }
+            case Missing() {
+                zcr_eprint("zjq: path not found: ");
+                zcr_eprint(path);
+                sys_write(2, "\n", 1);
+                return 3;
+            }
         }
-        if (ok == 0) {
-            zcr_eprint("zjq: path not found: ");
-            zcr_eprint(path);
-            sys_write(2, "\n", 1);
-            return 3;
-        }
-        selected = slot[0];
     }
 
     let wbuf: []u8 = alloc(OUT_CAP);
