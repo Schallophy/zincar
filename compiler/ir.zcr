@@ -26,6 +26,7 @@
 //    80   source file path         88  path length
 //    96   token array base
 //   104   unesc output length
+//   176   hosted C ABI metadata (zero for ordinary modules and text IR)
 //   256   argument scratch area (IR_ARGS_MAX groups × [tag, num], 8192 bytes)
 //
 // Structures (all 8-byte aligned, every field an i64):
@@ -161,6 +162,22 @@ fn str_new(h, s, n) {
     }
     set_strs_tail(h, r);
     return r;
+}
+
+// Hosted-only, arena-owned declaration lists: [next, interned name, arity].
+// Signatures are exactly (i64, ...) -> i64. No new Call opcode, no invented
+// function body, no pointer into the frontend's temporary storage.
+const IR_C_ABI = 176;
+fn c_abi(h) { return get64(h + IR_C_ABI); }
+fn c_imports(h) { return get64(c_abi(h)); }
+fn c_exports(h) { return get64(c_abi(h) + 8); }
+fn c_register(h, sym, arity, exported) {
+    let list = c_abi(h) + 8 * exported;
+    let d = halloc(h, 24);
+    put64(d, get64(list));
+    put64(d + 8, sym);
+    put64(d + 16, arity);
+    put64(list, d);
 }
 
 // ---------------------------------------------------------------- functions

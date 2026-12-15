@@ -53,6 +53,7 @@ include "ir.zcr";
 //   +112 symbuf   symbol name scratch (SYM_BYTES)
 //   +120 symbump
 //   +128 nlabels  generated labels across all functions
+//   +136 exported current body is an explicit C export
 //   +144 vbuf     value records (VBUF_BYTES)
 //   +152 vbump
 //   +160 vend     end address of vbuf
@@ -1658,6 +1659,10 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
             put64(base + (i + 1) * 8, as_temp(g, vp_b(pr)));
             i = i + 2;
         } else {
+            if ((n_kind(fnode) == AST_C_IMPORT || n_kind(fnode) == AST_C_EXPORT) &&
+                    expr_type(g, a) != 4) {
+                g_fail(g, n_line(a), "C call requires i64 arguments");
+            }
             tc_check_arg(g, e, pn, a, ai);
             put64(base + i * 8, as_temp(g, gen_expr(g, a)));
             i = i + 1;
@@ -2176,6 +2181,9 @@ fn gen_call(g, e, want_dst) {
     }
     let fnode = fn_node_of(g, p, n);
     let nslots = get64(sig + 24);
+    if (n_kind(fnode) == AST_C_IMPORT && !get64(g + 232)) {
+        g_fail(g, line, "external C calls require unsafe");
+    }
     let argv = gen_args_fn(g, e, fnode, nslots, -1);
     var dst = 0 - 1;
     if (want_dst != 0) {
@@ -3017,7 +3025,7 @@ fn gen_if(g, s) {
     emit_label(g, le);
     gen_stmt(g, n_kid(s, 2));
     // An unreachable join would make the enum fall-through check fail.
-    if (is_enum(get64(g + 216)) && end_then && terminated(g)) { return 0; }
+    if ((is_enum(get64(g + 216)) || get64(g + 136)) && end_then && terminated(g)) { return 0; }
     emit_label(g, lend);
     return 0;
 }
@@ -3453,6 +3461,9 @@ fn gen_stmt(g, s) {
     if (k == 9) {                        // return
         let c = n_child(s);
         let rt = get64(g + 216);
+        if (get64(g + 136) && (!c || expr_type(g, c) != 4)) {
+            g_fail(g, n_line(s), "C export must return an i64 expression");
+        }
         if (c != 0 && get64(g + 224) != 0 && get64(g + 232) == 0 &&
             expr_frame(g, c) != 0) {
             g_fail(g, n_line(s),
@@ -3546,6 +3557,7 @@ fn gen_fn(g, fnode) {
     let f = fn_new(GH(g), get64(sig + 32));
     put64(f + 16, fn_nslots(fnode));     // the IR parameter count: a slice parameter takes two slots
     put64(g + 8, f);
+    put64(g + 136, n_kind(fnode) == AST_C_EXPORT);
     put64(g + 16, 0);                    // ntmp
     put64(g + 24, 1);                    // nlab: L0 is reserved for the entry
     put64(g + 48, 0);                    // nvar
@@ -3589,6 +3601,7 @@ fn gen_fn(g, fnode) {
     // Every function has to end with a ret. Otherwise "the function ran off the end" would be legal in the IR,
     // and the interpreter and the three backends would each have to invent a fallback behaviour.
     if (terminated(g) == 0) {
+        if (get64(g + 136)) { g_fail(g, n_line(fnode), "C export may not fall through"); }
         if (is_enum(rt)) { g_fail(g, n_line(fnode), "enum function may not fall through"); }
         if (tc_is_slice(get64(g + 216))) {
             let sp = vnew(g, 2, 0);          // the fallback returns a null slice
@@ -3633,6 +3646,31 @@ fn safe_check_params(g, f) {
     return 0;
 }
 
+// A C import participates in ordinary signature, arity and duplicate checks,
+// but never becomes a definition. The whitelist is exact, including in unsafe.
+fn c_check_decl(g, f) {
+    let p = n_name(f);
+    let n = n_namelen(f);
+    if (get8(p) == 95 || (n >= 4 && zcr_strncmp(p, "zcr_", 4) == 0)) {
+        g_fail(g, n_line(f), "reserved C ABI name prefix: _ or zcr_");
+    }
+    if (fn_ret(f) != 4) {
+        g_fail(g, n_line(f), "C ABI requires an explicit i64 result");
+    }
+    var param = n_child(f);
+    while (param != 0) {
+        if (n_extra(param) != 4) {
+            g_fail(g, n_line(param), "C ABI requires explicit i64 parameters");
+        }
+        param = n_sib(param);
+    }
+    let sig = sig_slot(g, p, n);
+    if (get64(sig + 16) > IR_ARGS_MAX) {
+        g_fail(g, n_line(f), "C signature exceeds the IR argument limit");
+    }
+    c_register(GH(g), get64(sig + 32), get64(sig + 16), n_kind(f) == AST_C_EXPORT);
+}
+
 fn gen_program(g, prog) {
     put64(g + 208, prog);
     layout_structs(g, prog);             // the field offsets/sizes are computed first, the function bodies need them
@@ -3640,8 +3678,9 @@ fn gen_program(g, prog) {
     // The first pass: the function signatures. They all have to be collected — a function body may call a function defined later.
     var f = n_child(prog);
     while (f != 0) {
-        if (n_kind(f) == 2) {
+        if (n_kind(f) == 2 || n_kind(f) == AST_C_IMPORT || n_kind(f) == AST_C_EXPORT) {
             if (name_is(n_name(f), n_namelen(f), "main", 4)) {
+                if (c_abi(GH(g))) { g_fail(g, n_line(f), "C host owns main"); }
                 if (is_enum(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return an enum"); }
                 var arg = n_child(f);
                 while (arg != 0) {
@@ -3651,8 +3690,13 @@ fn gen_program(g, prog) {
             }
             safe_check_params(g, f);
             sig_add(g, f);
+            if (n_kind(f) != 2) { c_check_decl(g, f); }
         }
         f = n_sib(f);
+    }
+
+    if (c_abi(GH(g)) && c_exports(GH(g)) == 0) {
+        g_fail(g, n_line(n_child(prog)), "C ABI requires at least one export");
     }
 
     // The second pass: the constants, in order of appearance. They may only reference constants **defined before** them — so a forward
@@ -3686,7 +3730,7 @@ fn gen_program(g, prog) {
     // The fourth pass: the function bodies
     f = n_child(prog);
     while (f != 0) {
-        if (n_kind(f) == 2) {
+        if (n_kind(f) == 2 || n_kind(f) == AST_C_EXPORT) {
             gen_fn(g, f);
         }
         f = n_sib(f);
@@ -3735,9 +3779,13 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(p + 56, map);
 
     if (map != 0 && get64(map + 40) != 0) {
+        if (c_abi(h)) {
+            zcr_eprintln("C ABI experiment does not support named imports");
+            zcr_exit(1);
+        }
         mod_resolve(h, p, map);
     }
-    let prog = parse_program(p);
+    let prog = parse_program(p, c_abi(h) != 0);
 
     // The lowering state (the layout is at the top of this file)
     let g = alloc(272);              // +216 return type; +224 safe mode; +232 unsafe context

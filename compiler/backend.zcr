@@ -511,8 +511,15 @@ fn e_binop(g, op) {
 
 // ---------------------------------------------------------------- instructions
 
-fn e_pipe_lbl(g, f, n) {
+// Keep generated labels out of the C namespace. Otherwise an external
+// symbol such as foo_L1 could silently bind to foo's first local branch.
+fn e_local_prefix(g, f) {
+    if (c_abi(get64(g))) { bo(g, ".L"); }
     bo_sym(g, fn_name(f));
+}
+
+fn e_pipe_lbl(g, f, n) {
+    e_local_prefix(g, f);
     bo(g, "_pipe_");
     bon(g, n);
 }
@@ -562,7 +569,7 @@ fn e_sys_stat(g, f, x) {
 }
 
 fn e_cwd_lbl(g, f, n, k) {
-    bo_sym(g, fn_name(f));
+    e_local_prefix(g, f);
     bo(g, "_cwd_");
     bon(g, n);
     bo(g, "_");
@@ -660,7 +667,7 @@ fn e_inst(g, f, x) {
     let k = ik(x);
 
     if (k == 6) {                        // Label: <function name>_<label name>
-        bo_sym(g, fn_name(f));
+        e_local_prefix(g, f);
         bo(g, "_");
         bo_sym(g, i_f1(x));
         bo(g, ":\n");
@@ -830,7 +837,7 @@ fn e_inst(g, f, x) {
     }
 
     if (k == 7) {                        // Jump
-        bo_beg(g); bo(g, "jmp "); bo_sym(g, fn_name(f)); bo(g, "_");
+        bo_beg(g); bo(g, "jmp "); e_local_prefix(g, f); bo(g, "_");
         bo_sym(g, i_f1(x)); bo_end(g);
         return 0;
     }
@@ -838,9 +845,9 @@ fn e_inst(g, f, x) {
     if (k == 8) {                        // Branch
         e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
         bo_beg(g); bo(g, "test rax, rax"); bo_end(g);
-        bo_beg(g); bo(g, "jne "); bo_sym(g, fn_name(f)); bo(g, "_");
+        bo_beg(g); bo(g, "jne "); e_local_prefix(g, f); bo(g, "_");
         bo_sym(g, i_f1(x)); bo_end(g);
-        bo_beg(g); bo(g, "jmp "); bo_sym(g, fn_name(f)); bo(g, "_");
+        bo_beg(g); bo(g, "jmp "); e_local_prefix(g, f); bo(g, "_");
         bo_sym(g, i_imm(x)); bo_end(g);
         return 0;
     }
@@ -908,7 +915,11 @@ fn e_inst(g, f, x) {
             e_ldv(g, argreg(h, i), get64(ap + i * 16), get64(ap + i * 16 + 8));
             i = i + 1;
         }
+        // AT&T register names have a '%' prefix, so even a C function
+        // named "rax" gets a direct relocation, not an indirect register call.
+        if (c_abi(h)) { bo(g, ".att_syntax prefix\n"); }
         bo_beg(g); bo(g, "call "); bo_sym(g, i_f1(x)); bo_end(g);
+        if (c_abi(h)) { bo(g, ".intel_syntax noprefix\n"); }
         if (pad > 0) {
             bo_beg(g); bo(g, "add rsp, "); bon(g, pad); bo_end(g);   // reclaimed by the caller
         }
@@ -1047,7 +1058,7 @@ fn be_check(h, guard) {
         }
         f = get64(f);
     }
-    if (mainf == 0) {
+    if (mainf == 0 && !c_abi(h)) {
         be_fail("No main function; cannot link into an executable file");
     }
     return mainf;
@@ -1348,6 +1359,21 @@ fn e_gd_helper(g) {
     return 0;
 }
 
+fn e_c_header(g, h) {
+    bo(g, ".intel_syntax noprefix\n.text\n");
+    var d = c_exports(h);
+    while (d != 0) {
+        bo(g, ".globl "); bo_sym(g, get64(d + 8)); bo_end(g);
+        bo(g, ".type "); bo_sym(g, get64(d + 8)); bo(g, ", @function\n");
+        d = get64(d);
+    }
+    d = c_imports(h);
+    while (d != 0) {
+        bo(g, ".extern "); bo_sym(g, get64(d + 8)); bo_end(g);
+        d = get64(d);
+    }
+}
+
 fn be_run(h, mainf, stack, model, guard) {
     let g = alloc(216);
     put64(g, h);
@@ -1368,7 +1394,8 @@ fn be_run(h, mainf, stack, model, guard) {
     if (is_arm_target(h)) {
         am_emit_module(g, mainf, stack);
     } else {
-        e_start(g, mainf, stack);
+        if (c_abi(h)) { e_c_header(g, h); }
+        else { e_start(g, mainf, stack); }
         // Account the Win64 wrappers before any user edges in layout mode;
         // real CAS must still put the wrappers after the user functions.
         if (model != 0 && is_windows(h)) { e_win_helpers(g); }
@@ -1389,6 +1416,7 @@ fn be_run(h, mainf, stack, model, guard) {
         ng_fatal(g, 1);
     }
     e_data(g);
+    if (c_abi(h)) { bo(g, ".section .note.GNU-stack,\"\",@progbits\n"); }
     bo_flush(g);
     return 0;
 }

@@ -33,6 +33,7 @@ fn usage() {
     zcr_eprintln("");
     zcr_eprintln("  --emit=ir / --emit=asm / --emit=elf-asm / --emit=coff-asm / --emit=llvm; --opt enables optimization");
     zcr_eprintln("  --backend=native (default) / llvm");
+    zcr_eprintln("  --c-abi  hosted Linux x86-64 i64 object source; requires --emit=elf-asm or LLVM");
     zcr_eprintln("  --no-regalloc disables register allocation in --opt (for debugging)");
     zcr_eprintln("  --no-inline   disable inlining in --opt (for debugging)");
     zcr_eprintln("  --no-licm     disable loop-invariant code motion in --opt (for debugging)");
@@ -60,6 +61,7 @@ fn main(h, sp) {
     var do_ind = 1;
     var do_dce = 1;
     var safe = 0;
+    var hosted = 0;
     var measure = 0;
     var stack = 0;
     var stack_report = 0;
@@ -118,6 +120,8 @@ fn main(h, sp) {
             measure = 1;
         } else if (zcr_strcmp(t, "--ir-arena-usage") == 0) {
             measure = 2;
+        } else if (zcr_strcmp(t, "--c-abi") == 0) {
+            hosted = 1;
         } else if (zcr_strcmp(t, "--safe") == 0) {
             safe = 1;
         } else if (zcr_strcmp(t, "--stack-guard") == 0) {
@@ -180,6 +184,13 @@ fn main(h, sp) {
         return 2;
     }
 
+    if (hosted && (get64(h + 136) != TGT_LINUX || do_ir || measure ||
+            stack_report || stack_guard || stack != 0 ||
+            (get64(h + 168) != 1 && get64(h + 160) != BACKEND_LLVM))) {
+        zcr_eprintln("zincar1: --c-abi needs Linux x86-64 ELF assembly or LLVM; the host owns the stack");
+        return 2;
+    }
+
     // IR module state. The arena is allocated in main's frame: cc_front and be_emit both
     // use it, and it is still printed afterwards, so it must live until the process exits.
     let arena = alloc(IR_ARENA);
@@ -187,6 +198,13 @@ fn main(h, sp) {
     put64(h + IR_HEADER_ARENA_END, arena + IR_ARENA);
     set_strs(h, 0);
     set_strs_tail(h, 0);
+    put64(h + IR_C_ABI, 0);
+    if (hosted) {
+        let lists = halloc(h, 16);
+        put64(lists, 0);
+        put64(lists + 8, 0);
+        put64(h + IR_C_ABI, lists);
+    }
     set_fns(h, 0);
     set_fns_tail(h, 0);
     set_datas(h, 0);

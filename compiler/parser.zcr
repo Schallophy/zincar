@@ -1230,7 +1230,29 @@ fn param_dup(head, ptr, len) {
     return 0;
 }
 
-fn parse_fn(p, uns) {
+// Contextual spellings, not new reserved identifiers. Only the hosted
+// driver opts in; ordinary AST/IR dumps cannot lose calling conventions.
+const AST_C_IMPORT = 44;
+const AST_C_EXPORT = 45;
+
+fn parse_c_decl(p, hosted) {
+    let tag = adv(p);
+    if (!hosted) {
+        perr_begin(p, tk_line(tag), tk_col(tag));
+        w("C declarations require emit-c-abi");
+        perr_end();
+    }
+    let abi = adv(p);
+    if (tk_kind(abi) != 2 || !tk_is_text(abi, "C") || !at_kw(p, "fn")) {
+        perr_begin(p, tk_line(abi), tk_col(abi));
+        w("expected the C ABI string followed by fn");
+        perr_end();
+    }
+    if (tk_is_text(tag, "extern")) { return parse_fn(p, 1, AST_C_IMPORT); }
+    return parse_fn(p, 0, AST_C_EXPORT);
+}
+
+fn parse_fn(p, uns, kind) {
     let kw = adv(p);                               // "fn"
     let nt = need_ident(p, "(function name)");
     // The runtime namespace (zcr_*) is raw by convention as a whole: safe code calling it has to enter unsafe.
@@ -1239,7 +1261,7 @@ fn parse_fn(p, uns) {
     if (tk_len(nt) >= 3 && zcr_strncmp(tk_ptr(nt), "zcr_", 3) == 0) { u = 1; }
     need_op(p, "(", "(parameter table)");
 
-    let fnode = nd_new(p, 2);
+    let fnode = nd_new(p, kind);
     put64(fnode + 8, tk_line(kw));
     nd_set_name(fnode, tk_ptr(nt), tk_len(nt));
 
@@ -1270,11 +1292,15 @@ fn parse_fn(p, uns) {
 
     // The return type: after `)` and before `{`. Not writing one means 0 (i64 as before).
     var rt = 0;
-    if (!at_op(p, "{")) {
+    if (!at_op(p, "{") && (kind != AST_C_IMPORT || !at_op(p, ";"))) {
         rt = parse_type(p);
     }
     // The top bit marks an unsafe fn; the return type is always read through fn_ret.
     put64(fnode + 48, rt | (u << 63));
+    if (kind == AST_C_IMPORT) {
+        need_op(p, ";", "(external C declaration has no body)");
+        return fnode;
+    }
 
     if (!at_op(p, "{")) {
         perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
@@ -1460,7 +1486,7 @@ fn parse_match(p) {
     return n;
 }
 
-fn parse_program(p) {
+fn parse_program(p, hosted) {
     // Reserve the struct name table (allocated at the head of the AST arena, see STRUCT_TAB)
     let tab = get64(p + 32);
     put64(p + 32, tab + STRUCT_TAB);
@@ -1470,7 +1496,10 @@ fn parse_program(p) {
     let prog = nd_new(p, 1);
     var tail = 0;
     while (!at_eof(p)) {
-        if (at_kw(p, "struct")) {
+        let t = tk(p, 0);
+        if (tk_kind(t) == 3 && (tk_is_text(t, "extern") || tk_is_text(t, "export"))) {
+            tail = nd_append(prog, tail, parse_c_decl(p, hosted));
+        } else if (at_kw(p, "struct")) {
             tail = nd_append(prog, tail, parse_struct(p));
         } else if (at_kw(p, "enum")) {
             tail = nd_append(prog, tail, parse_enum(p));
@@ -1485,9 +1514,9 @@ fn parse_program(p) {
                 w("The token after 'unsafe' must be 'fn'");
                 perr_end();
             }
-            tail = nd_append(prog, tail, parse_fn(p, 1));
+            tail = nd_append(prog, tail, parse_fn(p, 1, 2));
         } else if (at_kw(p, "fn")) {
-            tail = nd_append(prog, tail, parse_fn(p, 0));
+            tail = nd_append(prog, tail, parse_fn(p, 0, 2));
         } else {
             perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
             w("Top level allows only struct / fn / unsafe fn and const / var");

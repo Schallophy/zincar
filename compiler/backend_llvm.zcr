@@ -601,10 +601,36 @@ fn ll_sys(g, h, x) {
     return ll_sys_arm(g, h, x);
 }
 
+fn ll_c_imports(g, h) {
+    var d = c_imports(h);
+    while (d != 0) {
+        bo(g, "declare i64 "); ll_name(g, get64(d + 8)); bo(g, "(");
+        var i = 0;
+        while (i < get64(d + 16)) {
+            if (i != 0) { bo(g, ", "); }
+            bo(g, "i64");
+            i = i + 1;
+        }
+        bo(g, ")\n");
+        d = get64(d);
+    }
+}
+
+fn ll_exported(h, name) {
+    if (!c_abi(h)) { return 1; }
+    var d = c_exports(h);
+    while (d != 0) {
+        if (get64(d + 8) == name) { return 1; }
+        d = get64(d);
+    }
+    return 0;
+}
+
 fn ll_func(g, f) {
     put64(g + 80, 0);
     let mx = ll_maxtmp(f);
-    bo(g, "define i64 ");
+    if (ll_exported(get64(g), fn_name(f))) { bo(g, "define i64 "); }
+    else { bo(g, "define internal i64 "); }
     ll_fname(g, get64(g), fn_name(f));
     bo(g, "(");
     var i = 0;
@@ -763,9 +789,13 @@ fn ll_emit_module(h) {
     } else {
         bo(g, "target triple = \"arm64-apple-macosx14.0.0\"\n\n");
     }
-    bo(g, "@__zcr_heap = global [");
-    bon(g, LL_HEAP_BYTES);
-    bo(g, " x i8] zeroinitializer\n\n");
+    if (c_abi(h)) {
+        ll_c_imports(g, h);
+    } else {
+        bo(g, "@__zcr_heap = global [");
+        bon(g, LL_HEAP_BYTES);
+        bo(g, " x i8] zeroinitializer\n\n");
+    }
 
     var d = datas(h);
     while (d != 0) {
@@ -779,7 +809,7 @@ fn ll_emit_module(h) {
         ll_func(g, f);
         f = get64(f);
     }
-    ll_start(g, mainf);
+    if (!c_abi(h)) { ll_start(g, mainf); }
     bo_flush(g);
     return 0;
 }

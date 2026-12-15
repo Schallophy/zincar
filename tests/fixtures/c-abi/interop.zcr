@@ -1,0 +1,28 @@
+// No symbol aliases or startup code. The host supplies main and these functions.
+extern "C" fn c_echo(x: i64) i64;
+extern "C" fn c_pack(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) i64;
+extern "C" fn c_stack_low_bits(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) i64;
+extern "C" fn rax() i64;
+extern "C" fn dispatch_L1() i64;
+
+fn twice(x: i64) i64 { return x * 2; }
+
+export "C" fn roundtrip(x: i64) i64 {
+    unsafe { return c_echo(x); }
+}
+
+export "C" fn dispatch(x: i64) i64 {
+    unsafe {
+        if (x == 0) { return rax(); }
+        return twice(x) + dispatch_L1();
+    }
+}
+
+export "C" fn reorder(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) i64 {
+    unsafe { return c_pack(h, g, f, e, d, c, b) + a; }
+}
+
+export "C" fn alignment() i64 {
+    // Seven arguments exercise the first stack argument and the x86 padding.
+    unsafe { return c_stack_low_bits(1, 2, 3, 4, 5, 6, 7) + 10; }
+}

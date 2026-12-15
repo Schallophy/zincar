@@ -1,0 +1,129 @@
+# Hosted C interop: experimental Linux x86-64
+
+Use `bin/zincar emit-c-abi` to compile a **library translation unit**.
+A C program supplies `main`, the C runtime and the stack. The compiler emits
+GNU ELF assembly (default) or LLVM IR (`--backend=llvm`), not a linked binary.
+This is independent of ordinary Zincar `build` and of the bundled assembler:
+neither imports C object files. No assembler bridge, alias, symbol rewrite
+or prebuilt Zincar object is needed.
+
+## Try it
+
+```zincar
+// calc.zcr
+extern "C" fn add(a: i64, b: i64) i64;
+export "C" fn twice_plus_two(x: i64) i64 {
+    unsafe { return add(x * 2, 2); }
+}
+```
+
+```c
+/* host.c */
+#include <stdint.h>
+extern int64_t twice_plus_two(int64_t);
+int64_t add(int64_t a, int64_t b) { return a + b; }
+int main(void) { return twice_plus_two(20) == 42 ? 0 : 1; }
+```
+
+```sh
+bin/zincar emit-c-abi calc.zcr --safe > calc.s
+as --64 calc.s -o calc.o
+cc -std=c11 -no-pie host.c calc.o -o demo
+./demo                              # exit 0
+
+bin/zincar emit-c-abi calc.zcr --backend=llvm --opt --safe > calc.ll
+clang -O2 -c calc.ll -o calc-llvm.o
+cc -std=c11 -no-pie host.c calc-llvm.o -o demo-llvm
+./demo-llvm                         # exit 0
+```
+
+The Linux gate `python3 -I -B tests/c_abi_linux.py` requires GNU binutils,
+a C compiler (`CC`, default `cc`) and opaque-pointer Clang (`CLANG`, default
+`clang`). It verifies global and undefined symbols, failure without the C
+definitions, argument order across the register/stack boundary, signed
+extremes, zero-argument calls, and explicit rejection of invalid declarations,
+calls and targets. For a seven-`i64` call, a test-only prologue-free SysV
+function verifies that entry `rsp % 16` is 8. Both output paths run with
+and without Zincar optimization. The macOS gate runs this script with
+`--emit-only` to verify Linux cross-emission; it does not link or run Linux code.
+
+## Contract
+
+* The output target is always Linux x86-64. An explicit target must be
+  `--target=linux-x86_64`; the project's manifest target does not override
+  this verb. The driver still bootstraps on the detected host, so supported
+  macOS hosts can cross-emit Linux source without Linux tools. The
+  underlying self-hosted driver accepts `--c-abi --emit=elf-asm` or
+  `--c-abi --emit=llvm`. Ordinary mode, the AST/IR text tools and named
+  imports do not support these declarations. No flags for stack analysis,
+  stack guards or stack reservation apply to a C-owned stack.
+* `extern "C" fn name(arg: i64, ...) i64;` declares a function with no
+  Zincar body. `export "C" fn name(...) i64 { ... }` defines one with external
+  linkage. The ellipses here denote a fixed list, possibly empty, **not**
+  variadic arguments. At least one export is required; no Zincar `main`.
+  Declarations share the ordinary function namespace and arity checks.
+  Private helpers stay local to the object. Each public or imported name is
+  its exact source spelling: no implicit decoration. No aliases, overloads,
+  leading `_`, `zcr_` runtime names or builtin names. Use identifiers valid
+  on both sides. A C prototype with no parameters must say `(void)`.
+* Exactly one signed 64-bit result and explicit signed 64-bit parameters
+  (`int64_t` from `<stdint.h>`). This is a by-value bit-preserving boundary.
+  No hidden parameters. The declaration limit is `IR_ARGS_MAX` (currently
+  512); local variable, temporary and frame limits still apply. A C import
+  always requires an `unsafe` call site, even without `--safe`. Direct
+  boundary arguments and export returns must have static type `i64`;
+  `unsafe` does not relax that check. No bare return or implicit fallthrough
+  in exports. Use an explicit final return where the compiler cannot prove
+  that every path returns.
+* An object linker checks names, **not C signatures**. Keep the corresponding
+  C definitions/prototypes identical; mismatches can cause undefined behavior.
+  An unresolved referenced import must fail at link time. This experiment
+  does not guarantee that unused private code is eliminated. Use non-PIE
+  external linking; no shared-library, dynamic loading or PIC guarantee.
+* No ownership, lifetime, error or exception protocol is inferred. Integers
+  are copied, never treated as handles to owned storage. Choose a documented
+  scalar error convention on both sides. Do not pass addresses disguised as
+  integers, throw/unwind across the boundary or expect a panic/trap to become
+  a recoverable C error. The compiler checks declarations and the immediate
+  expression type, not provenance through arbitrary arithmetic or C code.
+  Zincar traps or explicit exits can terminate the host process.
+
+## Why the scope is this small
+
+Frontend signature collection records imports without synthesizing bodies.
+Ordinary CIR `Call` instructions refer to interned names. An arena-owned
+side table records linkage and arity for this mode only; text IR has no such
+contract and cannot be used as a lossless transport. The native emitter
+omits startup, makes only exports global, gives generated labels a private
+namespace and emits direct symbol calls even for register-like names. The
+LLVM emitter omits its startup and heap, emits declarations for imports
+and gives non-exported definitions internal linkage.
+
+Internal data layout is **not** a C ABI. The current frontend rounds field
+positions to their storage width (at most eight-byte alignment), rounds a
+struct's total size up to eight bytes, passes a slice as two words and uses
+a hidden result address for slices and enums. A narrow integer is not a
+promise of a particular C extension rule. None of those representations
+crosses this boundary. Nor do pointers, strings, floats, callbacks, structs,
+arrays, variadics or platform-sized integers.
+
+Current native word-call conventions are implementation facts, not evidence
+of C interoperability on untested targets:
+
+| Target | Current word arguments | Hosted C support |
+|---|---|---|
+| Linux x86-64 | rdi, rsi, rdx, rcx, r8, r9; stack thereafter; rax result | This experiment, native and LLVM |
+| macOS x86-64 | Same initial six integer registers | No |
+| macOS arm64 | x0–x7; stack thereafter | No |
+| Windows x86-64 | rcx, rdx, r8, r9; 32-byte shadow space, then stack | No |
+
+Before enabling another target, repeat the bidirectional host/object tests
+on that platform with its actual linker and calling convention. Before
+adding narrower integers, specify signed/unsigned widening and test against
+C at both optimization levels. Introduce explicit C-layout aggregates only
+after C `sizeof`, `_Alignof` and `offsetof` probes agree on every supported
+target; test by-value argument and return classification separately.
+Pointer APIs require their own nullability, lifetime and ownership contract.
+
+References: [System V x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI),
+[LLVM calling conventions](https://llvm.org/docs/LangRef.html#calling-conventions).

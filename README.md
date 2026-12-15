@@ -162,6 +162,11 @@ one `main`. Every library now comes with a shell that only reads files, calls th
 | `loader.zcr` | `flat.zcr` | expand includes → output verbatim (loading referee) |
 | all of the above | `main.zcr` | read → expand → frontend → backend → stdout (the real product) |
 
+[Experimental hosted C interop](spec/c-abi.md): on Linux x86-64,
+`bin/zincar emit-c-abi` emits a library translation unit with explicit
+`extern "C"` and `export "C"` functions (signed 64-bit integers only).
+Use an external C toolchain to assemble and link it.
+
 **The multi-backend seam** has landed: `compiler/emit.zcr` dispatches on `--backend=native|llvm`,
 every backend consumes the same IR and only emits text. The LLVM backend (opt-in, macos-aarch64 / macos-x86_64) covers
 all 13 IR operations: arithmetic, Load/Store, Alloca, Global, data sections and syscall.
