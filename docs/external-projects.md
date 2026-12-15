@@ -82,14 +82,34 @@ with the build stopped if you need one coherent source revision.
 
 ### Standard logical imports
 
-`import "std:option";` and `import "std:result";` select the toolchain's
+`import "std:option";`, `import "std:result";`, and `import "std:io";` select the toolchain's
 standard library, not a search in the project or in the environment. The
 launchers take the root from the checkout or kit; direct `zincar1` callers must
-supply an absolute `--stdlib-root`. Each logical import authenticates the
-canonical declaration once, including when the same path was imported
-ordinarily. A relative lookalike alone is only an ordinary nominal enum.
+supply an absolute `--stdlib-root`. Option and Result carrier declarations are checked once, including when the
+same path was also imported ordinarily. A relative lookalike alone is only an ordinary nominal enum.
 A build graph containing a logical import bypasses POSIX artifact caching
 until the cache scanner shares this lookup. Other graphs retain caching.
 The installed Windows cache keys the configured absolute standard root
 and verifies content for every file in the framed consumed-source receipt,
 including resolved standard imports. No implicit imports are introduced.
+
+Use `std:io` for a small checked, allocation-free stream interface:
+
+```zincar
+import "std:io";
+
+fn main() i64 {
+    if (io::write_line(io::STDOUT, "hello") < 0) { return 1; }
+    return 0;
+}
+```
+
+`io::read(fd, buffer)` reads into a checked byte slice and returns a byte count,
+zero for EOF (also returned for an empty buffer), or a negative platform I/O
+error. An interrupted single read can be retried. `io::write_all(fd, bytes)`
+returns bytes written or a negative error; compare its return to the requested
+length. `io::write_text(fd, text)` and `io::write_line(fd, text)` write a
+Zincar `str` without its NUL terminator (the latter appends LF); both return zero
+on success or a negative error. A failed write may have emitted a prefix.
+`io::STDIN`, `io::STDOUT`, and `io::STDERR` name the three standard streams.
+The interface does not grant access to startup argument pointers.

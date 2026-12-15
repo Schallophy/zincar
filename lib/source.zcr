@@ -24,11 +24,12 @@ const SD_SEGMENTS = 512;
 
 fn sd_eq(a, b, n) { return zcr_strncmp(a, b, n) == 0; }
 
-// 0 ordinary path, 1 Option, 2 Result, -1 reserved but unknown.
+// 0 ordinary path, 1 Option, 2 Result, 3 I/O, -1 reserved but unknown.
 fn sd_std_name(p, n) {
     if (n < 4 || !sd_eq(p, "std:", 4)) { return 0; }
     if (n == 10 && sd_eq(p, "std:option", 10)) { return 1; }
     if (n == 10 && sd_eq(p, "std:result", 10)) { return 2; }
+    if (n == 6 && sd_eq(p, "std:io", 6)) { return 3; }
     return 0 - 1;
 }
 
@@ -48,8 +49,10 @@ fn sd_std_path(dst, cwd, root, tag) {
     if (get8(raw + off - 1) != 47) { put8(raw + off, 47); off = off + 1; }
     var name = "option.zcr";
     if (tag == 2) { name = "result.zcr"; }
-    zcr_memcpy(raw + off, name, 10);
-    return sd_path(dst, cwd, raw, 0 - 1, raw, off + 10);
+    if (tag == 3) { name = "stdio.zcr"; }
+    let bytes = zcr_strlen(name);
+    zcr_memcpy(raw + off, name, bytes);
+    return sd_path(dst, cwd, raw, 0 - 1, raw, off + bytes);
 }
 
 fn sd_dir_len(p, n) {

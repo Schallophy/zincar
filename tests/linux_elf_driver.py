@@ -241,6 +241,13 @@ def check_standard(compiler):
         run([compiler, "main.zcr", "--emit=ir"], app)
         entry.write_text('include "std:option";\nfn main() i64 { return 42; }\n', encoding="ascii")
         assert b"expected import of std:option or std:result" in run([compiler, "main.zcr"], app, expected=1).stderr
+        entry.write_bytes((root / "tests/fixtures/stdio-first.zcr").read_bytes())
+        for flags in ([], ["--opt"]):
+            run([cli, "build", "main.zcr", "-o", "app", "--safe", *flags], app)
+            for data in (b"", b"input", b"a\x00b"):
+                io = subprocess.run(["./app"], cwd=app, input=data, capture_output=True, timeout=15)
+                assert (io.returncode, io.stdout, io.stderr) == (0, data + b"|ok\n", b"note\n")
+        print("logical std:io: checked stdin/stdout/stderr, empty/binary input and optimized build")
         print("logical standard modules: reserved identity, alias, relocated root and cache bypass")
 
 

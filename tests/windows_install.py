@@ -325,6 +325,16 @@ class Publication(unittest.TestCase):
             std_build(False, 42)
             print("PASS: Windows installed logical import cache: consumed library contents checked")
 
+            io_src = "stdio-first.zcr"
+            shutil.copyfile(ROOT / "tests/fixtures" / io_src, root / io_src)
+            io_out = root / "installed std io.exe"
+            smoke["checked_build"](cmd, io_src, io_out.name, root, env=env)
+            for data in (b"", b"input", b"a\x00b"):
+                io = subprocess.run([io_out], cwd=root, env=env, input=data, capture_output=True, timeout=15)
+                self.assertEqual((io.returncode, io.stdout, io.stderr), (0, data + b"|ok\n", b"note\n"))
+            print("PASS: Windows source installation: checked std:io with native streams")
+
+
             # Reuse the freshly installed compiler, including its logical std
             # root and checked normal- and error-path file cleanup.
             prop_src = Path("tests/fixtures/propagation-first.zcr")
