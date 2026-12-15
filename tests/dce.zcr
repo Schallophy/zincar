@@ -91,7 +91,7 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "S17");
     }
 
-    let deadsrc = "fn dead() i64 { return 99; }\nfn helper() i64 { return dead() + 1; }\nfn live() i64 { return 7; }\nfn main() i64 { return live(); }\n";
+    let deadsrc = "fn dead() i64 { return 99; }\nfn helper() i64 { return dead() + 1; }\nfn ab() i64 { return 98; }\nfn bA() i64 { return 7; }\nfn live() i64 { return bA(); }\nfn main() i64 { return live(); }\n";
     let datasrc = "var deadg = 7;\nfn dead() i64 { let s: []u8 = \"deadstr\"; return deadg + len(s); }\nvar liveg = 3;\nfn live() i64 { return liveg; }\nfn main() i64 { return live(); }\n";
     let tmpsrc = "fn f(a: i64) i64 {\n    let x = a * 9;\n    let y = x + 1;\n    let z = 7;\n    return a + 1;\n}\nfn main() i64 { return f(41); }\n";
     let loopsrc = "fn sum(n: i64) i64 {\n    var i = 0;\n    var s = 0;\n    while (i < n) {\n        s = s + i;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 { return sum(10); }\n";
@@ -161,6 +161,14 @@ fn main(hp, sp) i64 {
         tst_ok(st, "--no-dce keep all functions");
     } else {
         tst_bad(st, "--no-dce also removed the function");
+    }
+
+    // ab and bA have the same full DJB2 hash, but only bA is reachable.
+    if (dc_has(ir1, n1, "fn bA(") != 0 && dc_has(ir1, n1, "fn ab(") == 0 &&
+        dc_has(ir2, n2, "fn ab(") != 0) {
+        tst_ok(st, "DCE distinguishes colliding reachable and dead functions");
+    } else {
+        tst_bad(st, "DCE function-name collision changed reachability");
     }
 
     // After inlining the callee has no callers left; DCE should collect it too.
