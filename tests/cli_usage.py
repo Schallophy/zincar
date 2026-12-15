@@ -46,6 +46,16 @@ class Usage(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
                 self.assertTrue(result.stderr.lower().startswith(b"usage:"))
 
+    @unittest.skipUnless(WINDOWS, "requires native cmd.exe quoting")
+    def test_help_rejects_explicit_empty_trailing_argument(self):
+        for command in ((), ("build",), ("stack-report",)):
+            for tail in (("",), ("", "extra"), ("", "", "extra")):
+                with self.subTest(command=command, tail=tail):
+                    result = self.invoke(*command, "--help", *tail)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertTrue(result.stderr.lower().startswith(b"usage:"))
+
 
 if __name__ == "__main__":
     unittest.main()

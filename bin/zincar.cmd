@@ -118,9 +118,11 @@ echo Run python -I -B tools/bootstrap.py --install from the Windows checkout or 
 exit /b 1
 :global_help
 if not "%~2"=="" goto usage
+if not "%2"=="" goto usage
 goto help
 :command_help
 if not "%~3"=="" goto usage
+if not "%3"=="" goto usage
 :help
 call :print_usage
 exit /b 0
