@@ -1,0 +1,394 @@
+// opt.zcr — Phase 1a: intra-block constant propagation + dead Const/Copy removal.
+//
+// Position: after `cc_front`, before the backend. It consumes and produces the same 13-instruction IR,
+// adds no instruction, knows no target, and does not change the frontend's direct lowering (spec/optimizer.md §2.2, §4).
+//
+// It does two things, both confined to one basic block:
+//
+//   * substitute constants already known in the block into later operands. The state is `tN -> immediate`;
+//     a Label / Jump / Branch / Ret invalidates it (a new block starts from scratch);
+//   * remove Const / Copy with a read count of 0, repeated until a fixed point.
+//
+// **Not done**: copy propagation between `tN`s (after a source is redefined the alias goes stale and
+// would need an invalidation dependency table), constant folding, CSE, LICM, inlining, cross-block propagation, moving memory accesses.
+//
+// ## Why state is invalidated by "tag" rather than by "definition"
+//
+// The table carries an epoch stamp: every block boundary crossing does `epoch + 1`, and a lookup whose
+// stamp differs counts as unknown. That is cheaper than "clear the whole table at every boundary" and
+// avoids the touched list overflowing in a huge basic block — an overflow is an out-of-bounds write, not
+// an error. Initial values are uniformly 0 and epochs start at 1, so dirty memory is never mistaken for a known constant.
+//
+// ## The boundary of the text parser
+//
+// The optimized result must survive a `zincar-ir` round trip and be feedable to `ir/interp.py`. The latter's
+// `load/store/br` accept only tN/pN: putting an immediate into the base of a load/store or the condition
+// of a br prints fine but does not parse back (spec/optimizer.md §5.2). So bases and conditions may
+// only have a tN replaced by another tN — and this phase's table holds only immediates, i.e. no change.
+//
+// ## Capacity
+//
+// The tables are allocated at a fixed size indexed by tN. The cap is `TMP_MAX` (the frontend guarantees
+// every function's temp number is below it), so a program that compiles cannot overflow here. Numbers above
+// the cap are skipped outright, **without an error** — the optimizer must not break a compilable program.
+
+include "ir.zcr";
+
+// Value table: [tag, num, epoch], 24 bytes per entry; only constants are recorded (tag is always 0).
+// Count table: [count, epoch], 16 bytes per entry; the epoch switches per "counting round",
+// which saves clearing the whole table for every function.
+const OPT_CAP = TMP_MAX;
+const OPT_VAL_BYTES = OPT_CAP * 24;
+const OPT_CNT_BYTES = OPT_CAP * 16;
+
+fn opt_tag(t, n, ep) {
+    if (get64(t + n * 24 + 16) != ep) { return 0 - 1; }
+    return get64(t + n * 24);
+}
+fn opt_num(t, n, ep) { return get64(t + n * 24 + 8); }
+fn opt_set(t, n, ep, tag, num) {
+    put64(t + n * 24, tag);
+    put64(t + n * 24 + 8, num);
+    put64(t + n * 24 + 16, ep);
+    return 0;
+}
+fn opt_clr(t, n) {
+    put64(t + n * 24 + 16, 0);           // 0 never equals an epoch (they start at 1)
+    return 0;
+}
+
+// Replace an operand with a known value. slot is relative to the instruction's x+32. With allow_imm == 0
+// only tN/pN are substituted — the table holds no tN aliases, so in practice nothing changes (see the file header).
+fn opt_rw(x, slot, t, ep, allow_imm) {
+    if (vtag(x + 32, slot) != 1) { return 0; }
+    let n = vnum(x + 32, slot);
+    if (n >= OPT_CAP) { return 0; }
+    let tag = opt_tag(t, n, ep);
+    if (tag == 0 - 1) { return 0; }
+    if (tag == 0 && allow_imm == 0) { return 0; }
+    vset(x + 32, slot, tag, opt_num(t, n, ep));
+    return 0;
+}
+
+// ---------------------------------------------------------------- Counting
+//
+// Only "read" uses are counted, dst does not count. The rule must match the deletion pass: when a
+// Copy is removed its source is decremented, otherwise a chain of bogus "someone still uses it" is left behind.
+
+fn opt_cnt(c, n, ep) {
+    if (get64(c + n * 16 + 8) != ep) { return 0; }
+    return get64(c + n * 16);
+}
+
+fn opt_bump(c, n, d, ep) {
+    if (get64(c + n * 16 + 8) != ep) {
+        put64(c + n * 16, d);
+        put64(c + n * 16 + 8, ep);
+    } else {
+        put64(c + n * 16, get64(c + n * 16) + d);
+    }
+    return 0;
+}
+
+fn opt_bump_val(c, base, slot, ep) {
+    if (vtag(base, slot) == 1) {
+        let n = vnum(base, slot);
+        if (n < OPT_CAP) { opt_bump(c, n, 1, ep); }
+    }
+    return 0;
+}
+
+fn opt_count(f, c, ep) {
+    var x = fn_head(f);
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 2) {                        // Copy: reads the source
+            opt_bump_val(c, x + 32, 0, ep);
+        } else if (k == 3) {                 // Binop: reads both operands
+            opt_bump_val(c, x + 32, 0, ep);
+            opt_bump_val(c, x + 32, 1, ep);
+        } else if (k == 4) {                 // Load: reads the base
+            opt_bump_val(c, x + 32, 0, ep);
+        } else if (k == 5) {                 // Store: reads the base and the value
+            opt_bump_val(c, x + 32, 0, ep);
+            opt_bump_val(c, x + 32, 1, ep);
+        } else if (k == 8) {                 // Branch: reads the condition
+            opt_bump_val(c, x + 32, 0, ep);
+        } else if (k == 9 || k == 13) {      // Call / Syscall: reads every tN argument
+            let ap = i_argp(x);
+            var j = 0;
+            while (j < i_nargs(x)) {
+                if (get64(ap + j * 16) == 1) {
+                    let n = get64(ap + j * 16 + 8);
+                    if (n < OPT_CAP) { opt_bump(c, n, 1, ep); }
+                }
+                j = j + 1;
+            }
+        } else if (k == 10) {                // Ret: reads the return value when dst != -1
+            if (i_dst(x) != 0 - 1) {
+                opt_bump_val(c, x + 32, 0, ep);
+            }
+        }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+// Remove dead Const/Copy. Returns how many were removed; 0 means nothing moved.
+fn opt_dce(f, c, ep) {
+    var prev = 0;
+    var x = fn_head(f);
+    var killed = 0;
+    while (x != 0) {
+        let nx = i_next(x);
+        let k = ik(x);
+        let dst = i_dst(x);
+        var dead = 0;
+        if ((k == 1 || k == 2) && dst >= 0 && dst < OPT_CAP) {
+            if (opt_cnt(c, dst, ep) == 0) { dead = 1; }
+        }
+        if (dead != 0) {
+            if (k == 2) {                    // the Copy's source loses one reader
+                if (vtag(x + 32, 0) == 1) {
+                    let n = vnum(x + 32, 0);
+                    if (n < OPT_CAP) { opt_bump(c, n, 0 - 1, ep); }
+                }
+            }
+            if (prev == 0) {
+                put64(f + 24, nx);
+            } else {
+                put64(prev + 104, nx);
+            }
+            if (fn_tail(f) == x) { put64(f + 32, prev); }
+            killed = killed + 1;
+        } else {
+            prev = x;
+        }
+        x = nx;
+    }
+    return killed;
+}
+
+// ---------------------------------------------------------------- Algebraic simplification
+//
+// Phase 4a: only the part that needs no CFG.
+//   * fold + - * & | ^ of two immediates directly;
+//   * identities/zeros: x+0, x-0, x*1, x*0, x&0, x&-1, x|0, x^0, x<<0, x>>0;
+//   * x * 2^k -> x << k (k=1..62; 2^63 is negative, leave it alone).
+// Constant folding of division/modulo and shifts comes later: signed semantics are subtler.
+
+fn opt_pow2(v) {
+    if (v <= 0) { return 0 - 1; }
+    var k = 0;
+    var x = v;
+    while (x > 1) {
+        if ((x & 1) != 0) { return 0 - 1; }
+        x = x >> 1;
+        k = k + 1;
+    }
+    return k;
+}
+
+fn opt_to_const(x, v) {
+    put64(x + 0, 1);
+    put64(x + 16, 0);
+    put64(x + 24, v);
+    vset(x + 32, 0, 0, 0);
+    vset(x + 32, 1, 0, 0);
+    vset(x + 32, 2, 0, 0);
+    return 0;
+}
+
+fn opt_to_copy(x, tag, num) {
+    put64(x + 0, 2);
+    put64(x + 16, 0);
+    put64(x + 24, 0);
+    vset(x + 32, 0, tag, num);
+    vset(x + 32, 1, 0, 0);
+    vset(x + 32, 2, 0, 0);
+    return 0;
+}
+
+fn opt_to_shl(x, tag, num, k) {
+    put64(x + 16, 9);                    // 9 = "<<" (IR operator encoding)
+    vset(x + 32, 0, tag, num);
+    vset(x + 32, 1, 0, k);
+    vset(x + 32, 2, 0, 0);
+    return 0;
+}
+
+// Returns 0 = unchanged, 1 = folded into a Const (the caller records dst as a constant), 2 = became a Copy/shift.
+fn opt_binop(x) {
+    let op = i_f1(x);                    // 1 + 2 - 3 * 4 / 5 % 6 & 7 | 8 ^ 9 << 10 >>
+    let a0 = vtag(x + 32, 0);
+    let a1 = vtag(x + 32, 1);
+    let n0 = vnum(x + 32, 0);
+    let n1 = vnum(x + 32, 1);
+    let isadd = op == 1;
+    let issub = op == 2;
+    let ismul = op == 3;
+    let isand = op == 6;
+    let isor  = op == 7;
+    let isxor = op == 8;
+    let isshl = op == 9;
+    let isshr = op == 10;
+
+    if (a0 == 0 && a1 == 0 && (isadd || issub || ismul || isand || isor || isxor)) {
+        var v = 0;
+        if (isadd) { v = n0 + n1; }
+        else if (issub) { v = n0 - n1; }
+        else if (ismul) { v = n0 * n1; }
+        else if (isand) { v = n0 & n1; }
+        else if (isor) { v = n0 | n1; }
+        else { v = n0 ^ n1; }
+        opt_to_const(x, v);
+        return 1;
+    }
+
+    if (isadd) {
+        if (a0 == 0 && n0 == 0) { opt_to_copy(x, a1, n1); return 2; }
+        if (a1 == 0 && n1 == 0) { opt_to_copy(x, a0, n0); return 2; }
+    } else if (issub) {
+        if (a1 == 0 && n1 == 0) { opt_to_copy(x, a0, n0); return 2; }
+    } else if (ismul) {
+        if ((a0 == 0 && n0 == 0) || (a1 == 0 && n1 == 0)) { opt_to_const(x, 0); return 1; }
+        if (a0 == 0 && n0 == 1) { opt_to_copy(x, a1, n1); return 2; }
+        if (a1 == 0 && n1 == 1) { opt_to_copy(x, a0, n0); return 2; }
+    } else if (isand) {
+        if ((a0 == 0 && n0 == 0) || (a1 == 0 && n1 == 0)) { opt_to_const(x, 0); return 1; }
+        if (a0 == 0 && n0 == 0 - 1) { opt_to_copy(x, a1, n1); return 2; }
+        if (a1 == 0 && n1 == 0 - 1) { opt_to_copy(x, a0, n0); return 2; }
+    } else if (isor || isxor) {
+        if (a0 == 0 && n0 == 0) { opt_to_copy(x, a1, n1); return 2; }
+        if (a1 == 0 && n1 == 0) { opt_to_copy(x, a0, n0); return 2; }
+    } else if (isshl || isshr) {
+        if (a1 == 0 && n1 == 0) { opt_to_copy(x, a0, n0); return 2; }
+    }
+
+    if (ismul) {
+        var k = 0 - 1;
+        var vt = 0;
+        var vn = 0;
+        if (a0 == 0 && a1 != 0) {
+            k = opt_pow2(n0);
+            vt = a1;
+            vn = n1;
+        } else if (a1 == 0 && a0 != 0) {
+            k = opt_pow2(n1);
+            vt = a0;
+            vn = n0;
+        }
+        if (k > 0) {
+            opt_to_shl(x, vt, vn, k);
+            return 2;
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- Propagation
+
+// Returns the next epoch. The function entry and every block boundary add 1.
+// A Label means "a new block starts": clear first, then process the instructions after it.
+// A Jump/Branch/Ret means "this block ends": process its own operands first, then clear.
+fn opt_func(f, t, ep) {
+    var e = ep;                          // the parameter is read-only; block boundaries advance the epoch
+    e = e + 1;
+    var x = fn_head(f);
+    while (x != 0) {
+        let nx = i_next(x);
+        let k = ik(x);
+        let dst = i_dst(x);
+        if (k == 6) {                        // Label
+            e = e + 1;
+        } else if (k == 1) {                 // Const: record as a known constant
+            if (dst >= 0 && dst < OPT_CAP) {
+                opt_set(t, dst, e, 0, i_imm(x));
+            }
+        } else if (k == 2) {                 // Copy: if the source is a constant, dst can be recorded
+            if (dst >= 0 && dst < OPT_CAP) { opt_clr(t, dst); }
+            opt_rw(x, 0, t, e, 1);
+            if (vtag(x + 32, 0) == 0 && dst >= 0 && dst < OPT_CAP) {
+                opt_set(t, dst, e, 0, vnum(x + 32, 0));
+            }
+        } else if (k == 3) {                 // Binop: propagate + simplify/fold
+            opt_rw(x, 0, t, e, 1);
+            opt_rw(x, 1, t, e, 1);
+            let r = opt_binop(x);
+            if (dst >= 0 && dst < OPT_CAP) {
+                if (r == 1) {
+                    opt_set(t, dst, e, 0, i_imm(x));
+                } else {
+                    opt_clr(t, dst);
+                }
+            }
+        } else if (k == 4) {                 // Load: the base cannot be an immediate
+            opt_rw(x, 0, t, e, 0);
+            if (dst >= 0 && dst < OPT_CAP) { opt_clr(t, dst); }
+        } else if (k == 5) {                 // Store: the base cannot be an immediate, the value can
+            opt_rw(x, 0, t, e, 0);
+            opt_rw(x, 1, t, e, 1);
+        } else if (k == 8) {                 // Branch: the condition cannot be an immediate
+            opt_rw(x, 0, t, e, 0);
+            e = e + 1;
+        } else if (k == 7) {                 // Jump
+            e = e + 1;
+        } else if (k == 9 || k == 13) {      // Call / Syscall: arguments may be immediates
+            let ap = i_argp(x);
+            var j = 0;
+            while (j < i_nargs(x)) {
+                if (get64(ap + j * 16) == 1) {
+                    let n = get64(ap + j * 16 + 8);
+                    if (n < OPT_CAP) {
+                        let tag = opt_tag(t, n, e);
+                        if (tag != 0 - 1) {
+                            put64(ap + j * 16, tag);
+                            put64(ap + j * 16 + 8, opt_num(t, n, e));
+                        }
+                    }
+                }
+                j = j + 1;
+            }
+            if (dst >= 0 && dst < OPT_CAP) { opt_clr(t, dst); }
+        } else if (k == 10) {                // Ret: the return value may be an immediate
+            opt_rw(x, 0, t, e, 1);
+            e = e + 1;
+        } else if (k == 11 || k == 12) {     // Alloca / Global: defines a tN
+            if (dst >= 0 && dst < OPT_CAP) { opt_clr(t, dst); }
+        }
+        x = nx;
+    }
+    return e;
+}
+
+// ---------------------------------------------------------------- Entry
+
+fn opt_module(h) {
+    let t = alloc(OPT_VAL_BYTES);
+    let c = alloc(OPT_CNT_BYTES);
+
+    // Both tables are invalidated by epoch; initial values are 0 and epochs start at 1, so 0 never matches.
+    var i = 0;
+    while (i < OPT_CAP) {
+        put64(t + i * 24 + 16, 0);
+        put64(c + i * 16 + 8, 0);
+        i = i + 1;
+    }
+
+    var ep = 0;                          // the value table's epoch
+    var cep = 0;                         // the count table's epoch (+1 per counting round)
+    var f = fns(h);
+    while (f != 0) {
+        cep = cep + 1;
+        opt_count(f, c, cep);
+        ep = opt_func(f, t, ep);
+        cep = cep + 1;                   // count again after propagation: constant arguments are no longer references
+        opt_count(f, c, cep);
+        var killed = 1;
+        while (killed != 0) {
+            killed = opt_dce(f, c, cep);
+        }
+        f = get64(f);
+    }
+    return 0;
+}

@@ -57,7 +57,7 @@ def describe_anchor(root, name):
     if not src.is_dir() or src.resolve() != src:
         raise ValueError(f"expected regular bootstrap source directory: {name}")
     subdirs = {p.name for p in src.iterdir()}
-    if subdirs not in ({"compiler", "rt"}, {"zincar", "rt"}):
+    if subdirs not in ({"compiler", "rt"}, {"compiler", "rt", "lib"}, {"zincar", "rt"}):
         raise ValueError(f"unexpected bootstrap source trees: {name}")
     files = [provenance]
     for path in src.rglob("*"):
