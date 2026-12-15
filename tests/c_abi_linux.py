@@ -44,6 +44,107 @@ def linked(work, backend, opt):
     print("C host -> Zincar -> C:", backend, "opt" if opt else "plain", "PASS")
 
 
+SCALARS = (
+    ("i8", "int8_t", "INT8_MIN"), ("i16", "int16_t", "INT16_MIN"),
+    ("i32", "int32_t", "INT32_MIN"), ("i64", "int64_t", "INT64_MIN"),
+    ("u8", "uint8_t", "UINT8_MAX"), ("u16", "uint16_t", "UINT16_MAX"),
+    ("u32", "uint32_t", "UINT32_MAX"), ("u64", "uint64_t", "UINT64_MAX"),
+)
+
+
+def scalar_linked(work, backend, opt):
+    src = work / "scalar.zcr"
+    z = ['extern "C" fn c_note(x: u32) void;',
+         'extern "C" fn c_dirty() i8;',
+         'extern "C" fn c_dirty16() u16;',
+         'extern "C" fn c_dirty32() i32;',
+         'extern "C" fn c_reg_i8(x: i8) i64;',
+         'extern "C" fn c_reg_u16(x: u16) u64;',
+         'export "C" fn z_reg_i8(x: i8) i64 { unsafe { return c_reg_i8(x); } }',
+         'export "C" fn z_reg_u16(x: u16) u64 { unsafe { return c_reg_u16(x); } }',
+         'export "C" fn z_note(x: u32) void { unsafe { c_note(x); } }',
+         'export "C" fn z_dirty_arg(x: i8) i64 { return x; }',
+         'export "C" fn z_dirty_ret() i64 { unsafe { return c_dirty(); } }',
+         'export "C" fn z_dirty_ret16() u64 { unsafe { return c_dirty16(); } }',
+         'export "C" fn z_dirty_ret32() i64 { unsafe { return c_dirty32(); } }',
+         'export "C" fn z_dirty_arg7(a:i64,b:i64,c:i64,d:i64,e:i64,f:i64,g:i16) i64 { return g; }',
+         'export "C" fn z_void_bare() void { return; }']
+    c = ["#include <stdint.h>", "static uint32_t seen;",
+         "void c_note(uint32_t x) { seen = x; }",
+         # These separately compiled C callees widen a narrow register input;
+         # older optimized Clang relies on the caller's extension here.
+         "int64_t c_reg_i8(int8_t x) { return x; }",
+         "uint64_t c_reg_u16(uint16_t x) { return x; }",
+         "extern int64_t z_reg_i8(int8_t x);",
+         "extern uint64_t z_reg_u16(uint16_t x);",
+         "extern void z_note(uint32_t x);", "extern int64_t z_dirty_ret(void);",
+         "extern uint64_t z_dirty_ret16(void);", "extern int64_t z_dirty_ret32(void);",
+         "extern int64_t dirty_arg(void);", "extern int64_t dirty_arg7(void);",
+         "extern int64_t dirty_forward_i8(void);", "extern uint64_t dirty_forward_u16(void);",
+         "extern void z_void_bare(void);"]
+    checks = ["if (dirty_arg() != -128 || z_dirty_ret() != -128) return 50;",
+              "if (dirty_arg7() != -32768) return 52;",
+              "if (z_dirty_ret16() != UINT16_MAX || z_dirty_ret32() != INT32_MIN) return 53;",
+              "if (z_reg_i8(INT8_MIN) != INT8_MIN || z_reg_u16(UINT16_MAX) != UINT16_MAX) return 54;",
+              "if (dirty_forward_i8() != INT8_MIN || dirty_forward_u16() != UINT16_MAX) return 55;",
+              "z_note(UINT32_MAX); z_void_bare();", "if (seen != UINT32_MAX) return 51;"]
+    # Every scalar occupies a register and an overflow slot on each boundary.
+    # Different first/last values catch incorrect slot selection and ordering.
+    for i, (t, ct, edge) in enumerate(SCALARS, 1):
+        z_sig = ", ".join(f"{x}: {t}" for x in "abcdefgh")
+        c_sig = ", ".join(f"{ct} {x}" for x in "abcdefgh")
+        c.append(f"{ct} c_{t}({c_sig}) {{ (void)a; (void)b; (void)c; "
+                 "(void)d; (void)e; (void)f; (void)g; return h; }")
+        c.append(f"extern {ct} z_{t}({c_sig});")
+        c.append(f"extern {ct} zr_{t}({c_sig});")
+        c.append(f"extern {ct} zcall_{t}({c_sig});")
+        z.extend((
+            f'extern "C" fn c_{t}({z_sig}) {t};',
+            f'export "C" fn z_{t}({z_sig}) {t} {{ unsafe {{ return c_{t}(a,b,c,d,e,f,g,h); }} }}',
+            f'export "C" fn zr_{t}({z_sig}) {t} {{ return a; }}',
+            f'export "C" fn zcall_{t}({z_sig}) {t} {{ return zr_{t}(h,b,c,d,e,f,g,a); }}',
+        ))
+        args = "1,2,3,4,5,6,7," + edge
+        checks.append(f"if (z_{t}({args}) != {edge} || zr_{t}({args}) != 1 "
+                      f"|| zcall_{t}({args}) != {edge}) return {i};")
+    src.write_text("\n".join(z))
+    (work / "scalar.c").write_text("\n".join(c + ["int main(void) {", *checks, "return 0;", "}"]))
+    (work / "dirty.S").write_text(
+        ".text\n.globl dirty_arg\ndirty_arg:\n"
+        "movabs $0xdeadbeef11223380, %rdi\njmp z_dirty_arg\n"
+        ".globl c_dirty\nc_dirty:\nmovabs $0xdeadbeef11223380, %rax\nret\n"
+        ".globl dirty_forward_i8\ndirty_forward_i8:\n"
+        "movabs $0xdeadbeef11223380, %rdi\njmp z_reg_i8\n"
+        ".globl dirty_forward_u16\ndirty_forward_u16:\n"
+        "movabs $0xdeadbeef1122ffff, %rdi\njmp z_reg_u16\n"
+        ".globl dirty_arg7\ndirty_arg7:\n"
+        "sub $8, %rsp\nmovabs $0xdeadbeef11228000, %rax\n"
+        "mov %rax, (%rsp)\ncall z_dirty_arg7\nadd $8, %rsp\nret\n"
+        ".globl c_dirty16\nc_dirty16:\nmovabs $0xdeadbeef1122ffff, %rax\nret\n"
+        ".globl c_dirty32\nc_dirty32:\nmovabs $0xdeadbeef80000000, %rax\nret\n"
+        '.section .note.GNU-stack,"",@progbits\n')
+    path = work / ("scalar.s" if backend == "native" else "scalar.ll")
+    flags = ["--opt"] if opt else []
+    path.write_bytes(run(work, [DRIVER, "emit-c-abi", src, "--safe", "--backend=" + backend, *flags]))
+    if backend == "native":
+        run(work, ["as", "--64", path, "-o", "scalar.o"])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", "scalar.o"])
+    names = run(work, ["nm", "-g", "scalar.o"]).decode().splitlines()
+    defined = {line.split()[-1] for line in names if line.split()[-2] != "U"}
+    expected = {f"{p}_{t}" for t, _, _ in SCALARS for p in ("z", "zr", "zcall")}
+    assert defined == expected | {
+        "z_note", "z_dirty_arg", "z_dirty_ret", "z_dirty_arg7",
+        "z_dirty_ret16", "z_dirty_ret32", "z_void_bare", "z_reg_i8", "z_reg_u16"
+    }, names
+    for cc in (CC, CLANG):
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   "scalar.c", "dirty.S", "scalar.o", "-o", "scalar"])
+        run(work, [work / "scalar"])
+    print("Eight C integer widths, void, and dirty excess bits:", backend,
+          "opt" if opt else "plain", "PASS")
+
+
 def hosted_emit(work):
     # The verb promises Linux output; a project targeting a different OS
     # can still emit a Linux library translation unit without editing its manifest.
@@ -89,30 +190,31 @@ def errors(work):
     entry = 'export "C" fn entry() i64 '
     good = entry + '{ return 1; }'
     cases = [
+        ('extern "C" fn imp(x: void) i64; ' + good, b"Unknown type"),
+        ('export "C" fn entry() void { return 1; }', b"void C export cannot return a value"),
+        ('extern "C" fn imp() void; ' + entry + '{ unsafe { return 1 + imp(); } }',
+         b"void C function does not produce a value"),
         ('extern "C" fn imp<T>(x: T) T; ' + good, b"C ABI declarations cannot be generic"),
         ('export "C" fn entry<T>(x: T) T { return x; }', b"C ABI declarations cannot be generic"),
-        ('extern "C" fn imp(x) i64; ' + good, b"explicit i64 parameters"),
-        ('extern "C" fn imp(x: *i64) i64; ' + good, b"explicit i64 parameters"),
-        ('extern "C" fn imp(x: []u8) i64; ' + good, b"explicit i64 parameters"),
-        ('extern "C" fn imp(x: bool) i64; ' + good, b"explicit i64 parameters"),
-        ('extern "C" fn imp(x: u64) i64; ' + good, b"explicit i64 parameters"),
-        ('extern "C" fn imp(); ' + good, b"explicit i64 result"),
+        ('extern "C" fn imp(x) i64; ' + good, b"explicit fixed-width integer parameters"),
+        ('extern "C" fn imp(x: *i64) i64; ' + good, b"explicit fixed-width integer parameters"),
+        ('extern "C" fn imp(x: []u8) i64; ' + good, b"explicit fixed-width integer parameters"),
+        ('extern "C" fn imp(x: bool) i64; ' + good, b"explicit fixed-width integer parameters"),
+        ('extern "C" fn imp(); ' + good, b"explicit fixed-width integer or void result"),
         ('extern "C" fn imp() i64 {} ' + good, b"external C declaration has no body"),
-        ('export "C" fn entry() i32 { return 0; }', b"explicit i64 result"),
-        ('export "C" fn entry() { return 0; }', b"explicit i64 result"),
-        ('export "C" fn entry(a: u8) i64 { return 1; }', b"explicit i64 parameters"),
+        ('export "C" fn entry() { return 0; }', b"explicit fixed-width integer or void result"),
         ('extern "C++" fn imp() i64; ' + good, b"expected the C ABI string"),
         ('extern "C" fn _start() i64; ' + good, b"reserved C ABI name"),
         (decl + 'fn imp(x) { return 1; } ' + good, b"duplicate definition"),
         (decl + 'fn main() { return 0; }', b"C host owns main"),
         (decl, b"at least one export"),
         (entry + '{}', b"C export may not fall through"),
-        (entry + '{ return; }', b"C export must return an i64 expression"),
-        (entry + '{ unsafe { return "test"; } }', b"C export must return an i64 expression"),
+        (entry + '{ return; }', b"C export must return a fixed-width integer expression"),
+        (entry + '{ unsafe { return "test"; } }', b"C export must return a fixed-width integer expression"),
         (decl + entry + '{ return imp(2); }', b"external C calls require unsafe"),
         (decl + entry + '{ unsafe { return imp(); } }', b"requires 1 arguments"),
-        (decl + entry + '{ unsafe { return imp("no"); } }', b"C call requires i64 arguments"),
-        (decl + entry + '{ unsafe { return imp(alloc(8)); } }', b"C call requires i64 arguments"),
+        (decl + entry + '{ unsafe { return imp("no"); } }', b"C call requires fixed-width integer arguments"),
+        (decl + entry + '{ unsafe { return imp(alloc(8)); } }', b"C call requires fixed-width integer arguments"),
     ]
     for source, message in cases:
         f.write_text(source)
@@ -143,4 +245,5 @@ if __name__ == "__main__":
         for backend in ("native", "llvm"):
             for opt in (False, True):
                 linked(work, backend, opt)
+                scalar_linked(work, backend, opt)
         errors(work)

@@ -1,10 +1,8 @@
 // SHA-256 over an in-memory byte sequence. Shared by Mach-O signing and
 // build dependency fingerprints. The caller supplies the output storage.
 
-fn sha_rotr(x, n) {
-    return ((x >> n) | (x << (32 - n))) & 0xFFFFFFFF;
-}
-
+// Combining the XORs before masking preserves the low 32 bits and
+// avoids helper calls in the schedule and compression loops.
 // Read 32 bits big-endian
 fn sha_be32(p) {
     return (get8(p) << 24) | (get8(p + 1) << 16) | (get8(p + 2) << 8) | get8(p + 3);
@@ -100,8 +98,8 @@ fn sha_sched(W, blk) {
     while (t < 64) {
         let x = get64(W + (t - 2) * 8);
         let y = get64(W + (t - 15) * 8);
-        let s1 = sha_rotr(x, 17) ^ sha_rotr(x, 19) ^ (x >> 10);
-        let s0 = sha_rotr(y, 7) ^ sha_rotr(y, 18) ^ (y >> 3);
+        let s1 = ((x >> 17) ^ (x << 15) ^ (x >> 19) ^ (x << 13) ^ (x >> 10)) & 0xFFFFFFFF;
+        let s0 = ((y >> 7) ^ (y << 25) ^ (y >> 18) ^ (y << 14) ^ (y >> 3)) & 0xFFFFFFFF;
         let v = get64(W + (t - 7) * 8) + s1 + get64(W + (t - 16) * 8) + s0;
         put64(W + t * 8, v & 0xFFFFFFFF);
         t = t + 1;
@@ -121,12 +119,12 @@ fn sha_block(st, W, K, blk) {
     var h = get64(st + 56);
     var t = 0;
     while (t < 64) {
-        let S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+        let S1 = ((e >> 6) ^ (e << 26) ^ (e >> 11) ^ (e << 21) ^ (e >> 25) ^ (e << 7)) & 0xFFFFFFFF;
         //         `~e` is a 64-bit complement (negative), but g is inside [0, 2³²) with all high bits 0,
         //         so `~e & g` is still inside [0, 2³²) — no extra normalization needed.
         let ch = (e & f) ^ ((~e) & g);
         let t1 = (h + S1 + ch + get64(K + t * 8) + get64(W + t * 8)) & 0xFFFFFFFF;
-        let S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+        let S0 = ((a >> 2) ^ (a << 30) ^ (a >> 13) ^ (a << 19) ^ (a >> 22) ^ (a << 10)) & 0xFFFFFFFF;
         let maj = (a & b) ^ (a & c) ^ (b & c);
         let t2 = (S0 + maj) & 0xFFFFFFFF;
         h = g;

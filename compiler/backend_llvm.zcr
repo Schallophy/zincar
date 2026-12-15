@@ -67,6 +67,10 @@ fn ll_target(h) { return get64(h + 136); }
 fn ll_fname(g, h, s) {
     if (ll_target(h) != TGT_ARM && zcr_strcmp(sdata(s), "main") == 0) {
         bo(g, "@\"zcr_main\"");
+    } else if (c_sig(h, s)) {
+        bo(g, "@\"cabi.");
+        bo_raw(g, sdata(s), slen(s));
+        bo(g, "\"");
     } else {
         ll_name(g, s);
     }
@@ -601,32 +605,105 @@ fn ll_sys(g, h, x) {
     return ll_sys_arm(g, h, x);
 }
 
-fn ll_c_imports(g, h) {
-    var d = c_imports(h);
-    while (d != 0) {
-        bo(g, "declare i64 "); ll_name(g, get64(d + 8)); bo(g, "(");
-        var i = 0;
-        while (i < get64(d + 16)) {
-            if (i != 0) { bo(g, ", "); }
-            bo(g, "i64");
-            i = i + 1;
+// Keep the IR's normalized 64-bit slots behind internal functions.
+// External ABI signatures alone use the real C widths.
+fn ll_c_ty(g, tc) {
+    if (tc == C_VOID) { bo(g, "void"); }
+    else { bo(g, "i"); bon(g, c_bits(tc)); }
+}
+
+fn ll_c_extend(g, tc) {
+    let bits = c_bits(tc);
+    if (bits == 8 || bits == 16) {
+        if (c_signed(tc)) { bo(g, "signext "); }
+        else { bo(g, "zeroext "); }
+    }
+}
+
+fn ll_c_signature(g, d, imported) {
+    let rt = c_ret(d);
+    // Produce extended narrow returns, but only consume the declared bits.
+    if (!imported) { ll_c_extend(g, rt); }
+    ll_c_ty(g, rt); bo(g, " ");
+    ll_name(g, get64(d + 8)); bo(g, "(");
+    for (var i = 0; i < get64(d + 16); i = i + 1) {
+        if (i) { bo(g, ", "); }
+        let tc = c_param(d, i);
+        ll_c_ty(g, tc);
+        // Old Clang C callees expect narrow inputs extended by callers.
+        // Do not assume this of callers into us: GCC may leave excess bits.
+        if (imported) { bo(g, " "); ll_c_extend(g, tc); }
+        else { bo(g, " %c"); bon(g, i); }
+    }
+    bo(g, ")");
+}
+
+fn ll_c_wrappers(g, h, imported) {
+    var d = c_exports(h);
+    if (imported) { d = c_imports(h); }
+    while (d) {
+        let sym = get64(d + 8);
+        let arity = get64(d + 16);
+        let rt = c_ret(d);
+        let rb = c_bits(rt);
+        if (imported) {
+            bo(g, "declare "); ll_c_signature(g, d, 1); bo(g, "\n");
+            bo(g, "define internal i64 "); ll_fname(g, h, sym); bo(g, "(");
+            for (var i = 0; i < arity; i = i + 1) {
+                if (i) { bo(g, ", "); }
+                bo(g, "i64 %c"); bon(g, i);
+            }
+            bo(g, ") {\nentry:\n");
+        } else {
+            bo(g, "define "); ll_c_signature(g, d, 0); bo(g, " {\nentry:\n");
+        }
+        for (var i = 0; i < arity; i = i + 1) {
+            let tc = c_param(d, i);
+            if (c_bits(tc) != 64) {
+                bo(g, "  %n"); bon(g, i); bo(g, " = ");
+                if (imported) {
+                    bo(g, "trunc i64 %c"); bon(g, i); bo(g, " to "); ll_c_ty(g, tc);
+                } else {
+                    if (c_signed(tc)) { bo(g, "sext "); } else { bo(g, "zext "); }
+                    ll_c_ty(g, tc); bo(g, " %c"); bon(g, i); bo(g, " to i64");
+                }
+                bo(g, "\n");
+            }
+        }
+        bo(g, "  ");
+        if (!imported || rt != C_VOID) { bo(g, "%r = "); }
+        if (imported) { bo(g, "call "); ll_c_ty(g, rt); bo(g, " "); ll_name(g, sym); }
+        else { bo(g, "call i64 "); ll_fname(g, h, sym); }
+        bo(g, "(");
+        for (var i = 0; i < arity; i = i + 1) {
+            if (i) { bo(g, ", "); }
+            let tc = c_param(d, i);
+            if (imported) { ll_c_ty(g, tc); bo(g, " "); ll_c_extend(g, tc); }
+            else { bo(g, "i64 "); }
+            if (c_bits(tc) == 64) { bo(g, "%c"); } else { bo(g, "%n"); }
+            bon(g, i);
         }
         bo(g, ")\n");
+        if (rt == C_VOID) {
+            if (imported) { bo(g, "  ret i64 0\n"); }
+            else { bo(g, "  ret void\n"); }
+        } else if (rb == 64) {
+            bo(g, "  ret i64 %r\n");
+        } else if (imported) {
+            if (c_signed(rt)) { bo(g, "  %v = sext "); } else { bo(g, "  %v = zext "); }
+            ll_c_ty(g, rt); bo(g, " %r to i64\n  ret i64 %v\n");
+        } else {
+            bo(g, "  %v = trunc i64 %r to "); ll_c_ty(g, rt);
+            bo(g, "\n  ret "); ll_c_ty(g, rt); bo(g, " %v\n");
+        }
+        bo(g, "}\n\n");
         d = get64(d);
     }
 }
 
 fn ll_exported(h, name) {
-    // The frontend reserves the dotted gen. namespace for specializations.
-    // Keep those private in ordinary LLVM output as in hosted or native code.
     if (slen(name) > 4 && zcr_strncmp(sdata(name), "gen.", 4) == 0) { return 0; }
-    if (!c_abi(h)) { return 1; }
-    var d = c_exports(h);
-    while (d != 0) {
-        if (get64(d + 8) == name) { return 1; }
-        d = get64(d);
-    }
-    return 0;
+    return !c_abi(h);
 }
 
 fn ll_func(g, f) {
@@ -793,7 +870,8 @@ fn ll_emit_module(h) {
         bo(g, "target triple = \"arm64-apple-macosx14.0.0\"\n\n");
     }
     if (c_abi(h)) {
-        ll_c_imports(g, h);
+        ll_c_wrappers(g, h, 1);
+        ll_c_wrappers(g, h, 0);
     } else {
         bo(g, "@__zcr_heap = global [");
         bon(g, LL_HEAP_BYTES);

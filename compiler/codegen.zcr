@@ -494,7 +494,7 @@ fn type_size(g, raw, line) {
     }
     if (tc_depth(tc) >= 1) { return 8; }            // pointer
     let b = tc_base(tc);
-    if (is_named(tc)) { return n_extra(struct_by_id(g, tc >> 8)); }
+    if (is_named(tc)) { return n_extra(struct_by_id(g, enum_decl_id(tc))); }
     let s = sizeof_base(b);
     if (s == 0) { g_fail(g, line, "sizeof: unknown type"); }
     return s;
@@ -1692,12 +1692,14 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
             put64(base + (i + 1) * 8, as_temp(g, vp_b(pr)));
             i = i + 2;
         } else {
-            if ((n_kind(fnode) == AST_C_IMPORT || n_kind(fnode) == AST_C_EXPORT) &&
-                    expr_type(g, a) != 4) {
-                g_fail(g, n_line(a), "C call requires i64 arguments");
+            let foreign = n_kind(fnode) == AST_C_IMPORT || n_kind(fnode) == AST_C_EXPORT;
+            if (foreign && !c_int(expr_type(g, a))) {
+                g_fail(g, n_line(a), "C call requires fixed-width integer arguments");
             }
             tc_check_arg(g, e, pn, a, ai);
-            put64(base + i * 8, as_temp(g, gen_expr(g, a)));
+            var value = gen_expr(g, a);
+            if (foreign) { value = narrow_int(g, n_extra(pn), value); }
+            put64(base + i * 8, as_temp(g, value));
             i = i + 1;
         }
         ai = ai + 1;
@@ -2219,12 +2221,16 @@ fn gen_call(g, e, want_dst) {
     }
     let argv = gen_args_fn(g, e, fnode, nslots, -1);
     var dst = 0 - 1;
+    let rt = fn_ret(fnode);
     if (want_dst != 0) {
+        if (rt == C_VOID) { g_fail(g, line, "void C function does not produce a value"); }
         dst = new_tmp(g);
     }
     emit_call(g, dst, get64(sig + 32), argv, nslots);
     if (want_dst != 0) {
-        return vnew(g, 1, dst);
+        let v = vnew(g, 1, dst);
+        if (n_kind(fnode) == AST_C_IMPORT) { return narrow_int(g, rt, v); }
+        return v;
     }
     return 0;
 }
@@ -3267,6 +3273,12 @@ fn enum_word(g, base, off) {
 
 // Only immutable bindings, parameters, calls and constructors produce enum
 // values. Their slots are never exposed as user pointers, even in unsafe code.
+fn enum_payload_type(tc, field) {
+    let c = n_extra(field);
+    if (c == 12 || c == 13) { return enum_type_argument(tc, c == 13); }
+    return c;
+}
+
 fn gen_enum(g, e, tc) {
     let line = n_line(e);
     if (expr_type(g, e) != tc) { g_fail(g, line, "enum type mismatch"); }
@@ -3274,7 +3286,7 @@ fn gen_enum(g, e, tc) {
         let b = lookup(g, n_name(e), n_namelen(e), line);
         return vnew(g, get64(b + 16), get64(b + 24));
     }
-    let decl = struct_by_id(g, tc >> 8);
+    let decl = struct_by_id(g, enum_decl_id(tc));
     let size = n_extra(decl);
     if (n_kind(e) == 18) { return gen_call_sret(g, e, line, size); }
     if (n_kind(e) != 39) { g_fail(g, line, "expected enum value"); }
@@ -3288,7 +3300,7 @@ fn gen_enum(g, e, tc) {
     for (var off = 8; off < size; off = off + 8) {
         var word = vnew(g, 0, 0);
         if (field != 0) {
-            let want = n_extra(field);
+            let want = enum_payload_type(tc, field);
             let got = expr_type(g, arg);
             if (want != got && !(want <= 9 && got >= 1 && got <= 9)) {
                 g_fail(g, n_line(arg), "enum payload type mismatch");
@@ -3307,7 +3319,7 @@ fn gen_match(g, s) {
     let e = n_child(s);
     let tc = expr_type(g, e);
     if (!is_enum(tc)) { g_fail(g, n_line(s), "match requires an enum"); }
-    let decl = struct_by_id(g, tc >> 8);
+    let decl = struct_by_id(g, enum_decl_id(tc));
     let arms = n_sib(e);
     // The parser rejected duplicate arm names. Resolve every arm before
     // lowering the selector; the last comparison can then be omitted.
@@ -3350,8 +3362,8 @@ fn gen_match(g, s) {
             if (!name_is(n_name(name), n_namelen(name), "_", 1)) {
                 let word = enum_word(g, base, off);
                 own_set(g, VN(word));
-                let b = declare(g, n_name(name), n_namelen(name), 1, VN(word), 0, n_extra(f), 0, 0);
-                if (tc_addr_like(n_extra(f))) { frame_set(g, b, frame); }
+                let b = declare(g, n_name(name), n_namelen(name), 1, VN(word), 0, enum_payload_type(tc, f), 0, 0);
+                if (tc_addr_like(enum_payload_type(tc, f))) { frame_set(g, b, frame); }
             }
             off = off + 8;
             name = n_sib(name);
@@ -3502,8 +3514,11 @@ fn gen_stmt(g, s) {
         if (c == 0 && get64(g + 288)) {
             g_fail(g, n_line(s), "a generic function must return a scalar value");
         }
-        if (get64(g + 136) && (!c || expr_type(g, c) != 4)) {
-            g_fail(g, n_line(s), "C export must return an i64 expression");
+        if (get64(g + 136)) {
+            if (rt == C_VOID && c) { g_fail(g, n_line(s), "void C export cannot return a value"); }
+            if (rt != C_VOID && (!c || !c_int(expr_type(g, c)))) {
+                g_fail(g, n_line(s), "C export must return a fixed-width integer expression");
+            }
         }
         if (c != 0 && get64(g + 224) != 0 && get64(g + 232) == 0 &&
             expr_frame(g, c) != 0) {
@@ -3645,7 +3660,7 @@ fn gen_concrete_fn(g, sig) {
     // Every function has to end with a ret. Otherwise "the function ran off the end" would be legal in the IR,
     // and the interpreter and the three backends would each have to invent a fallback behaviour.
     if (terminated(g) == 0) {
-        if (get64(g + 136)) { g_fail(g, n_line(fnode), "C export may not fall through"); }
+        if (get64(g + 136) && rt != C_VOID) { g_fail(g, n_line(fnode), "C export may not fall through"); }
         if (is_enum(rt)) { g_fail(g, n_line(fnode), "enum function may not fall through"); }
         if (tc_is_slice(get64(g + 216))) {
             let sp = vnew(g, 2, 0);          // the fallback returns a null slice
@@ -3698,13 +3713,14 @@ fn c_check_decl(g, f) {
     if (get8(p) == 95 || (n >= 4 && zcr_strncmp(p, "zcr_", 4) == 0)) {
         g_fail(g, n_line(f), "reserved C ABI name prefix: _ or zcr_");
     }
-    if (fn_ret(f) != 4) {
-        g_fail(g, n_line(f), "C ABI requires an explicit i64 result");
+    let rt = fn_ret(f);
+    if (!c_int(rt) && rt != C_VOID) {
+        g_fail(g, n_line(f), "C ABI requires an explicit fixed-width integer or void result");
     }
     var param = n_child(f);
     while (param != 0) {
-        if (n_extra(param) != 4) {
-            g_fail(g, n_line(param), "C ABI requires explicit i64 parameters");
+        if (!c_int(n_extra(param))) {
+            g_fail(g, n_line(param), "C ABI requires explicit fixed-width integer parameters");
         }
         param = n_sib(param);
     }
@@ -3712,7 +3728,12 @@ fn c_check_decl(g, f) {
     if (get64(sig + 16) > IR_ARGS_MAX) {
         g_fail(g, n_line(f), "C signature exceeds the IR argument limit");
     }
-    c_register(GH(g), get64(sig + 32), get64(sig + 16), n_kind(f) == AST_C_EXPORT);
+    let d = c_register(GH(g), get64(sig + 32), get64(sig + 16), n_kind(f) == AST_C_EXPORT, rt);
+    param = n_child(f);
+    for (var i = 0; param; i = i + 1) {
+        put64(d + 32 + 8 * i, n_extra(param));
+        param = n_sib(param);
+    }
 }
 
 fn gen_program(g, prog) {

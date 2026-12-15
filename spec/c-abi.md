@@ -44,7 +44,10 @@ definitions, argument order across the register/stack boundary, signed
 extremes, zero-argument calls, and explicit rejection of invalid declarations,
 calls and targets. For a seven-`i64` call, a test-only prologue-free SysV
 function verifies that entry `rsp % 16` is 8. Both output paths run with
-and without Zincar optimization. The macOS gate runs this script with
+and without Zincar optimization. The scalar matrix links with both C compilers
+and checks signed and unsigned limits, void calls, and deliberately unspecified
+high bits on register inputs, stack inputs, and returns. The macOS gate runs
+this script with
 `--emit-only` to verify Linux cross-emission; it does not link or run Linux code.
 
 ## Contract
@@ -66,15 +69,22 @@ and without Zincar optimization. The macOS gate runs this script with
   its exact source spelling: no implicit decoration. No aliases, overloads,
   leading `_`, `zcr_` runtime names or builtin names. Use identifiers valid
   on both sides. A C prototype with no parameters must say `(void)`.
-* Exactly one signed 64-bit result and explicit signed 64-bit parameters
-  (`int64_t` from `<stdint.h>`). This is a by-value bit-preserving boundary.
-  No hidden parameters. The declaration limit is `IR_ARGS_MAX` (currently
-  512); local variable, temporary and frame limits still apply. A C import
-  always requires an `unsafe` call site, even without `--safe`. Direct
-  boundary arguments and export returns must have static type `i64`;
-  `unsafe` does not relax that check. No bare return or implicit fallthrough
-  in exports. Use an explicit final return where the compiler cannot prove
-  that every path returns.
+* Parameters and non-void results are explicit fixed-width integers:
+  `i8/i16/i32/i64` and `u8/u16/u32/u64` match the corresponding
+  `intN_t` and `uintN_t` types in `<stdint.h>`. Inputs and results use
+  their declared low bits; narrow signed values are sign-extended and
+  narrow unsigned values zero-extended inside Zincar. `u64` preserves all
+  64 bits at the boundary, without changing Zincar arithmetic semantics.
+  `void` is available only as an explicit result: calls are statements,
+  and exported bodies permit a bare return or fallthrough, but not a value.
+  Non-void exports must return an integer expression; use an explicit final
+  return where the compiler cannot prove that every path returns.
+* There are no hidden parameters. The declaration limit is `IR_ARGS_MAX`
+  (currently 512); local variable, temporary and frame limits still apply.
+  A C import always requires an `unsafe` call site, even without `--safe`.
+  Boundary arguments and non-void export returns must have a static
+  fixed-width integer type even in `unsafe`; integer width conversions
+  follow the ordinary language rules, including truncation in unsafe code.
 * An object linker checks names, **not C signatures**. Keep the corresponding
   C definitions/prototypes identical; mismatches can cause undefined behavior.
   An unresolved referenced import must fail at link time. This experiment
@@ -92,18 +102,18 @@ and without Zincar optimization. The macOS gate runs this script with
 
 Frontend signature collection records imports without synthesizing bodies.
 Ordinary CIR `Call` instructions refer to interned names. An arena-owned
-side table records linkage and arity for this mode only; text IR has no such
+side table records linkage, arity and signature for this mode only; text IR has no such
 contract and cannot be used as a lossless transport. The native emitter
 omits startup, makes only exports global, gives generated labels a private
 namespace and emits direct symbol calls even for register-like names. The
-LLVM emitter omits its startup and heap, emits declarations for imports
-and gives non-exported definitions internal linkage.
+LLVM emitter omits its startup and heap and emits typed ABI wrappers around
+internal word-based functions. Use separately compiled object files; cross-module
+LLVM LTO with external C code is not part of this contract.
 
 Internal data layout is **not** a C ABI. The current frontend rounds field
 positions to their storage width (at most eight-byte alignment), rounds a
 struct's total size up to eight bytes, passes a slice as two words and uses
-a hidden result address for slices and enums. A narrow integer is not a
-promise of a particular C extension rule. None of those representations
+a hidden result address for slices and enums. None of those representations
 crosses this boundary. Nor do pointers, strings, floats, callbacks, structs,
 arrays, variadics or platform-sized integers.
 
@@ -118,9 +128,8 @@ of C interoperability on untested targets:
 | Windows x86-64 | rcx, rdx, r8, r9; 32-byte shadow space, then stack | No |
 
 Before enabling another target, repeat the bidirectional host/object tests
-on that platform with its actual linker and calling convention. Before
-adding narrower integers, specify signed/unsigned widening and test against
-C at both optimization levels. Introduce explicit C-layout aggregates only
+on that platform with its actual linker and calling convention. Introduce
+explicit C-layout aggregates only
 after C `sizeof`, `_Alignof` and `offsetof` probes agree on every supported
 target; test by-value argument and return classification separately.
 Pointer APIs require their own nullability, lifetime and ownership contract.

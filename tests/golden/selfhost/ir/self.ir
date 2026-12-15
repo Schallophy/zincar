@@ -955,6 +955,45 @@ L7:
   call zcr_eputn(p2)
   ret 0
 
+fn c_int(p0):
+L0:
+  t0 = p0 >= 1
+  br t0, L1, L2
+L1:
+  t2 = p0 <= 8
+  t1 = t2 != 0
+  jmp L3
+L2:
+  t1 = 0
+L3:
+  ret t1
+
+fn c_bits(p0):
+L0:
+  t0 = 13
+  t1 = p0 == t0
+  br t1, L1, L2
+L1:
+  ret 0
+L2:
+  t2 = p0 - 1
+  t3 = t2 & 3
+  t4 = 8 << t3
+  ret t4
+
+fn c_signed(p0):
+L0:
+  t0 = p0 >= 1
+  br t0, L1, L2
+L1:
+  t2 = p0 <= 4
+  t1 = t2 != 0
+  jmp L3
+L2:
+  t1 = 0
+L3:
+  ret t1
+
 fn hp(p0):
   t0 = load[p0 + 0]
   ret t0
@@ -1197,6 +1236,69 @@ L10:
   call set_strs_tail(p0, t10)
   ret t10
 
+fn c_ret(p0):
+L0:
+  t0 = p0 == 0
+  br t0, L1, L2
+L1:
+  ret 4
+L2:
+  t1 = p0 + 24
+  t2 = load[t1 + 0]
+  ret t2
+
+fn c_param(p0, p1):
+L0:
+  t0 = p0 == 0
+  br t0, L1, L2
+L1:
+  ret 4
+L2:
+  t1 = p0 + 32
+  t2 = 8 * p1
+  t3 = t1 + t2
+  t4 = load[t3 + 0]
+  ret t4
+
+fn c_sig(p0, p1):
+L0:
+  t0 = call c_abi(p0)
+  t1 = t0 == 0
+  br t1, L1, L2
+L1:
+  ret 0
+L2:
+  t2 = 0
+  jmp L3
+L3:
+  t3 = t2 < 2
+  br t3, L4, L6
+L4:
+  t4 = call c_abi(p0)
+  t5 = 8 * t2
+  t6 = t4 + t5
+  t7 = load[t6 + 0]
+  jmp L7
+L7:
+  br t7, L8, L9
+L8:
+  t8 = t7 + 8
+  t9 = load[t8 + 0]
+  t10 = t9 == p1
+  br t10, L10, L11
+L10:
+  ret t7
+L11:
+  t11 = load[t7 + 0]
+  t7 = t11
+  jmp L7
+L9:
+L5:
+  t2 = t2 + 1
+  jmp L3
+L6:
+  ret 0
+
 fn c_abi(p0):
   t0 = 176
   t1 = p0 + t0
@@ -1214,20 +1316,23 @@ fn c_exports(p0):
   t2 = load[t1 + 0]
   ret t2
 
-fn c_register(p0, p1, p2, p3):
+fn c_register(p0, p1, p2, p3, p4):
   t0 = call c_abi(p0)
   t1 = 8 * p3
   t2 = t0 + t1
-  t3 = 24
-  t4 = call halloc(p0, t3)
-  t5 = load[t2 + 0]
-  store[t4 + 0] = t5
-  t6 = t4 + 8
-  store[t6 + 0] = p1
-  t7 = t4 + 16
-  store[t7 + 0] = p2
-  store[t2 + 0] = t4
-  ret
+  t3 = 8 * p2
+  t4 = 32 + t3
+  t5 = call halloc(p0, t4)
+  t6 = load[t2 + 0]
+  store[t5 + 0] = t6
+  t7 = t5 + 8
+  store[t7 + 0] = p1
+  t8 = t5 + 16
+  store[t8 + 0] = p2
+  t9 = t5 + 24
+  store[t9 + 0] = p4
+  store[t2 + 0] = t5
+  ret t5
 
 fn fn_name(p0):
   t0 = p0 + 8

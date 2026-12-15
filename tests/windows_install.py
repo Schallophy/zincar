@@ -184,6 +184,14 @@ class Publication(unittest.TestCase):
             self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (42, b"", b""))
             print("PASS: Windows source installation: checked generic functions exit 42")
 
+            enum_src = "generic-enums.zcr"
+            shutil.copyfile(ROOT / "tests/fixtures" / enum_src, root / enum_src)
+            enum_exe = root / "installed generic enums.exe"
+            smoke["checked_build"](cmd, enum_src, enum_exe.name, root, env=env)
+            ran = subprocess.run([enum_exe], cwd=root, env=env, capture_output=True, timeout=15)
+            self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (42, b"", b""))
+            print("PASS: Windows source installation: checked generic enums exit 42")
+
             # Exercise the same checked directory search as POSIX, using only
             # the toolchain independently installed in the test checkout.
             scan_src = example / "zscan.zcr"

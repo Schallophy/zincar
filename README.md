@@ -164,7 +164,7 @@ one `main`. Every library now comes with a shell that only reads files, calls th
 
 [Experimental hosted C interop](spec/c-abi.md): on Linux x86-64,
 `bin/zincar emit-c-abi` emits a library translation unit with explicit
-`extern "C"` and `export "C"` functions (signed 64-bit integers only).
+`extern "C"` and `export "C"` functions (fixed-width signed/unsigned integers and void returns).
 Use an external C toolchain to assemble and link it.
 
 **The multi-backend seam** has landed: `compiler/emit.zcr` dispatches on `--backend=native|llvm`,
