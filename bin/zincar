@@ -222,15 +222,17 @@ class Tools:
             os.path.getmtime(self.seed1), os.path.getmtime(self.seedas))
 
     def c1_stale(self):
-        return stale(self.c1, [os.path.join(ROOT, "compiler")], ".zcr")
+        return (stale(self.c1, [os.path.join(ROOT, d) for d in ('compiler',)], ".zcr")
+                or os.path.getmtime(os.path.join(ROOT, "lib/source.zcr")) > os.path.getmtime(self.c1))
 
     def base_stale(self):
-        return stale(self.base, [os.path.join(ROOT, "compiler"), os.path.join(ROOT, "rt")], ".zcr")
+        return (stale(self.base, [os.path.join(ROOT, d) for d in ('compiler', 'rt')], ".zcr")
+                or os.path.getmtime(os.path.join(ROOT, "lib/source.zcr")) > os.path.getmtime(self.base))
 
     def asm_stale(self):
         if not os.path.exists(self.asm):
             return True
-        for p in ("compiler/as.zcr", "compiler/as_arm64.zcr", "compiler/stack.zcr", "compiler/limits.zcr"):
+        for p in ("compiler/as.zcr", "compiler/as_arm64.zcr", "compiler/stack.zcr", "compiler/limits.zcr", "lib/sha256.zcr"):
             if os.path.getmtime(os.path.join(ROOT, p)) > os.path.getmtime(self.asm):
                 return True
         return newest([os.path.join(ROOT, "rt")]) > os.path.getmtime(self.asm)
@@ -513,7 +515,7 @@ class Tools:
         with tempfile.TemporaryDirectory(prefix="mkexe-", dir=CACHE) as scratch:
             cas = os.path.join(scratch, "driver.cas")
             with open(cas, "wb") as fh:
-                rc = run([self.c1, source, "--target=" + self.target], stdout=fh, cwd=ROOT)
+                rc = run([self.c1, source, "--target=" + self.target, "--opt"], stdout=fh, cwd=ROOT)
             image = os.path.join(scratch, "driver")
             if rc != 0 or self.assemble_to(cas, image) != 0:
                 sys.exit(1)
@@ -541,7 +543,7 @@ class Tools:
         z1 = os.path.join(d, "zincar1")
         za = os.path.join(d, "zincar-as")
         zbe = os.path.join(d, "zincar-be")
-        srcs = [os.path.join(ROOT, "compiler"), os.path.join(ROOT, "rt")]
+        srcs = [os.path.join(ROOT, d) for d in ("compiler", "rt", "lib")]
         need = (self.bootstrap == "anchor"
                 or not (os.path.exists(z1) and os.path.exists(za) and os.path.exists(zbe)))
         if not need and newest(srcs) > min(os.path.getmtime(za), os.path.getmtime(z1),
@@ -802,7 +804,7 @@ def run_test(args, bootstrap="auto"):
 def llvm_build(tools, src, out, target, opt, llvm_o, flags):
     ll = os.path.join(CACHE, "tmp.%d.ll" % os.getpid())
     with open(ll, "wb") as fh:
-        rc = run([tools.c1, src, "--backend=llvm", "--target=" + target] + flags, stdout=fh)
+        rc = run([tools.c1, src, "--backend=llvm", "--target=" + target, "--source-cwd=" + os.getcwd()] + flags, stdout=fh)
     if rc != 0:
         os.unlink(ll)
         return 1
@@ -967,6 +969,8 @@ def main(argv):
                          % (target, " / ".join(KNOWN_TARGETS)))
         sys.exit(2)
 
+    source_cwd = "--source-cwd=" + os.getcwd()
+
     if cmd == "emit-c-abi":
         if target != "linux-x86_64" or stack is not None or stack_guard or llvm_o:
             sys.stderr.write("zincar: emit-c-abi needs Linux x86-64, no stack or linker options\n")
@@ -979,7 +983,7 @@ def main(argv):
         tools.ensure_tools()
         mode = "--emit=llvm" if backend == "llvm" else "--emit=elf-asm"
         flags = (["--opt"] if opt else []) + (["--safe"] if safe else [])
-        sys.exit(run([tools.c1, src, "--target=" + target, mode, "--c-abi"] + flags))
+        sys.exit(run([tools.c1, src, "--target=" + target, mode, "--c-abi", source_cwd] + flags))
 
     if cmd == "emit-macho-asm" and (target != "macos-aarch64" or backend != "native"):
         sys.stderr.write("zincar: emit-macho-asm requires the macOS ARM64 native target\n")
@@ -1031,19 +1035,19 @@ def main(argv):
 
     if cmd == "emit-macho-asm":
         tools.ensure_tools()
-        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=asm"] + flags))
+        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=asm", source_cwd] + flags))
 
     if cmd == "emit-elf-asm":
         tools.ensure_tools()
-        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=elf-asm"] + flags))
+        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=elf-asm", source_cwd] + flags))
 
     if cmd == "stack-report":
         tools.ensure_tools()
-        sys.exit(run([tools.c1, src, "--target=" + target, "--stack-report"] + flags))
+        sys.exit(run([tools.c1, src, "--target=" + target, "--stack-report", source_cwd] + flags))
 
     if cmd == "check":
         tools.ensure_tools()
-        rc = run([tools.c1, src, "--emit=ir", "--target=" + target] + flags, stdout=subprocess.DEVNULL)
+        rc = run([tools.c1, src, "--emit=ir", "--target=" + target, source_cwd] + flags, stdout=subprocess.DEVNULL)
         sys.exit(rc)
 
     if not out:

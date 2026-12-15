@@ -64,6 +64,25 @@ def hosted_emit(work):
     print("Hosted source emission: Linux default and target checks: PASS")
 
 
+def hosted_aliases(work):
+    # Relative and absolute spellings of a regular file must not define a
+    # helper twice in either hosted backend.
+    helper = work / "hosted-helper.zcr"
+    helper.write_text("fn hosted_value() i64 { return 42; }\n", encoding="ascii")
+    entry = work / "hosted-entry.zcr"
+    entry.write_text(
+        'include "./hosted-helper.zcr";\n'
+        f'include "{helper.resolve()}";\n'
+        'export "C" fn answer() i64 { return hosted_value(); }\n',
+        encoding="utf-8")
+    for backend, symbol in (("native", b".globl answer\n"), ("llvm", b'@"answer"')):
+        args = [DRIVER, "emit-c-abi", "--safe", "--backend=" + backend]
+        relative = run(work, [*args, entry.name])
+        absolute = run(work, [*args, entry.resolve()])
+        assert relative == absolute and symbol in relative, backend
+    print("Hosted source emission: relative and absolute include aliases: PASS")
+
+
 def errors(work):
     f = work / "bad.zcr"
     decl = 'extern "C" fn imp(x: i64) i64; '
@@ -113,6 +132,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="zincar-c-abi-") as d:
         work = Path(d)
         hosted_emit(work)
+        hosted_aliases(work)
         if args.emit_only:
             raise SystemExit(0)
         run(work, ["as", "--64", SRC / "entry_align.S", "-o", "entry_align.o"])

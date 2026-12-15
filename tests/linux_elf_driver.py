@@ -1,11 +1,14 @@
 """Verify the native build driver's shared Linux, macOS ARM64 and Windows x64 text paths."""
 import argparse
 import json
+import os
 import pathlib
 import platform
 import subprocess
 import sys
 import tempfile
+from statistics import median
+from time import perf_counter_ns
 
 
 def run(argv, cwd, expected=0):
@@ -57,7 +60,7 @@ def check(driver, compiler, assembler):
             run(args + ["compute.zcr", outname, *flags], work)
             cc_log = json.loads((work / "cc.log").read_text().splitlines()[-1])
             as_log = json.loads((work / "az.log").read_text().splitlines()[-1])
-            assert cc_log == ["compute.zcr", tf] + (
+            assert cc_log == ["compute.zcr", tf, "--source-cwd=" + str(work.resolve())] + (
                 [modes[target]] if shared else []
             ) + flags, cc_log
             assert as_log[0].endswith(".s" if shared else ".cas") and as_log[1:] == [tf], as_log
@@ -71,17 +74,17 @@ def check(driver, compiler, assembler):
                 assert not payload.stdout and not payload.stderr
             saved = out.read_bytes()
             stamp = (work / (outname + ".mkexe")).read_bytes()
-            assert stamp[0] == (4 if shared else 3)
-            assert b"is up to date" in run(args + ["compute.zcr", outname, *flags], work).stdout
-            if target in (hosts[1], hosts[2]):
-                # A pre-migration artifact must rebuild once, even
-                # when its source and compiler/assembler have not changed.
-                stamp_path = work / (outname + ".mkexe")
-                stamp_path.write_bytes(bytes([3]) + stamp[1:])
+            assert stamp[0] == 5
+            unchanged = run(args + ["compute.zcr", outname, *flags], work)
+            assert b"is up to date" in unchanged.stdout
+            # Metadata-only artifacts from either old assembly path rebuild.
+            stamp_path = work / (outname + ".mkexe")
+            for old_schema in (3, 4):
+                stamp_path.write_bytes(bytes([old_schema]) + stamp[1:])
                 updated = run(args + ["compute.zcr", outname, *flags], work)
                 assert b"is up to date" not in updated.stdout
                 stamp = stamp_path.read_bytes()
-                assert stamp[0] == 4 and out.read_bytes() == saved
+                assert stamp[0] == 5 and out.read_bytes() == saved
             failed = run(args + ["bad.zcr", outname, *flags], work, expected=1)
             assert b"undefined variable missing" in failed.stderr
             assert out.read_bytes() == saved and (work / (outname + ".mkexe")).read_bytes() == stamp
@@ -93,11 +96,102 @@ def check(driver, compiler, assembler):
             print("Mach-O ARM64 execution omitted: host is not macOS ARM64")
 
 
+def check_external(driver, compiler, assembler):
+    root = pathlib.Path(__file__).resolve().parents[1]
+    cli = str(root / "bin/zincar")
+    system, machine = platform.system(), platform.machine()
+    host = {("Linux", "x86_64"): "linux-x86_64",
+            ("Darwin", "arm64"): "macos-aarch64"}.get((system, machine))
+    if not host:
+        return
+    with tempfile.TemporaryDirectory(prefix="zincar-module-cache-") as d:
+        app = pathlib.Path(d).resolve() / "external app"
+        app.mkdir()
+        for name in ("rt", "lib"):
+            (app / name).symlink_to(root / name, target_is_directory=True)
+        (app / "zincar.pkg").write_text("entry = main.zcr\n", encoding="ascii")
+        entry = app / "main.zcr"
+        entry.write_text(
+            'include "$RT";\ninclude "lib/sliceio.zcr";\n'
+            'import "./counter.zcr";\n'
+            f'import "{app}/counter.zcr";\n'
+            'fn main() i64 { return counter::value(); }\n',
+            encoding="ascii")
+        counter = app / "counter.zcr"
+        module = 'module counter;\npub fn value() i64 { return %d; }\n'
+        counter.write_text(module % 42, encoding="ascii")
+        run([cli, "check", "--safe", "main.zcr"], app)
+        run([cli, "check", "--safe"], app)
+        run([cli, "build", "--safe", "-o", "manifest"], app)
+        run(["./manifest"], app, expected=42)
+        args = [driver, compiler, assembler, host, "main.zcr", "app", "--safe"]
+        run(args, app)
+        run(["./app"], app, expected=42)
+        out = app / "app"
+        stamp = out.stat()
+        assert b"is up to date" in run(args, app).stdout
+        assert out.stat().st_mtime_ns == stamp.st_mtime_ns
+        before = counter.stat()
+        counter.write_text(module % 44, encoding="ascii")
+        os.utime(counter, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert counter.stat().st_mtime_ns == before.st_mtime_ns
+        assert b"is up to date" not in run(args, app).stdout
+        run(["./app"], app, expected=44)
+        assert b"is up to date" in run(args, app).stdout
+        run([cli, "build", "--safe", "-o", "manifest"], app)
+        run(["./manifest"], app, expected=44)
+        # "$RT" must not match a filename by substring.
+        (app / "x$RTy").write_text("fn helper() i64 { return 40; }\n", encoding="ascii")
+        entry.write_text('include "x$RTy";\nfn main() i64 { return helper(); }\n', encoding="ascii")
+        run(args, app)
+        assert b"is up to date" in run(args, app).stdout
+        run(["./app"], app, expected=40)
+        print("external modules: absolute/relative aliases + $RT + content refresh")
+
+
+def warm_benchmark(old, driver, compiler, assembler):
+    """Run manually; CI asserts hits, not machine-sensitive timing thresholds."""
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        raise ValueError("benchmark uses the native Linux x86-64 route")
+    with tempfile.TemporaryDirectory(prefix="zincar-warm-") as d:
+        work = pathlib.Path(d)
+        for kib in (1, 64, 256):
+            files = [f"part{i}.zcr" for i in range(8)]
+            (work / "root.zcr").write_text(
+                "".join(f'include "{f}";\n' for f in files) +
+                "fn main() i64 { return value0(); }\n", encoding="ascii")
+            for i, name in enumerate(files):
+                block = "// " + ("x" * 56) + "\n"
+                data = block * ((kib * 1024) // (len(files) * len(block)))
+                (work / name).write_text(data + f"fn value{i}() i64 {{ return 42; }}\n",
+                                         encoding="ascii")
+            cases = [[exe, compiler, assembler, "linux-x86_64", "root.zcr", out]
+                     for exe, out in ((old, "old"), (driver, "new"))]
+            times = [[], []]
+            for cmd in cases:
+                run(cmd, work)
+            for _ in range(32):
+                for cmd, result in zip(cases, times):
+                    start = perf_counter_ns()
+                    p = run(cmd, work)
+                    elapsed = perf_counter_ns() - start
+                    assert b"is up to date" in p.stdout
+                    result.append(elapsed / 1e6)
+            print(f"{kib} KiB/9 files warm median (ms): "
+                  f"baseline {median(times[0]):.3f}, patch {median(times[1]):.3f}")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     real = lambda v: str(pathlib.Path(v).resolve())
     p.add_argument("driver", type=real)
     p.add_argument("compiler", type=real)
     p.add_argument("assembler", type=real)
+    p.add_argument("--compare-driver", type=real)
+    p.add_argument("--external-only", action="store_true", help="run the native external-project smoke only")
     a = p.parse_args()
-    check(a.driver, a.compiler, a.assembler)
+    if not a.external_only:
+        check(a.driver, a.compiler, a.assembler)
+    check_external(a.driver, a.compiler, a.assembler)
+    if a.compare_driver:
+        warm_benchmark(a.compare_driver, a.driver, a.compiler, a.assembler)

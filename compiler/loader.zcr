@@ -10,12 +10,12 @@
 //    existing goldens, and one line fewer would shift every error location below).
 // 3. A self-reference is not a cycle: cycle detection only looks at the ancestor stack, not at itself. So
 //    `include "itself"` hits the "already expanded" branch and quietly becomes one blank line — the reference
-// 4. Expansion **strips comments** (see ld_strip below). The expanded text is the compiler's real input,
+// 4. Expansion **strips comments** (see sd_strip below). The expanded text is the compiler's real input,
 //    and the capacity limit counts bytes after stripping; line numbers and token columns do not change.
 //
 // ## Comment stripping rules (v1: strip everything)
 //
-// Done **line by line** in ld_file, before ld_match/ld_row; there are only these rules:
+// Done **line by line** in ld_file, before sd_match/ld_row; there are only these rules:
 //
 //   - `//` to end of line: deleted, the newline is kept.
 //   - `/* ... */` may span lines: a line entirely inside a comment expands to a **blank line**; when code
@@ -44,7 +44,7 @@
 //   +72  nseen
 //   +80  stack  ancestor stack (for cycle detection, excluding itself)
 //   +88  depth
-//   +96  scratch  output of ld_match / ld_norm (two values: pointer + length)
+//   +96  scratch  output of sd_match / ld_path (two values: pointer + length)
 //   +104 scratch_len
 //   +136 keep  non-zero keeps comments (old behaviour; only zincar-flat --keep-comments turns it on)
 //
@@ -52,6 +52,7 @@
 // value goes into a fixed slot — cheaper than inventing a "return a struct" convention.
 
 include "diag.zcr";
+include "../lib/source.zcr";
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -84,23 +85,6 @@ fn ld_fail_src(l, path, line, head) {
 // Small utilities
 // ---------------------------------------------------------------------------
 
-fn ld_ws(b) {
-    if (b == 32 || b == 9) { return 1; }
-    if (b == 13 || b == 12 || b == 11) { return 1; }
-    return 0;
-}
-
-fn ld_nl(p, i, n) {
-    var j = i;
-    while (j < n) {
-        if (get8(p + j) == 10) {
-            return j;
-        }
-        j = j + 1;
-    }
-    return n;
-}
-
 // Path names go into the pool. The pool only grows; paths are short (tens of bytes), 64 KiB holds hundreds of files.
 fn ld_pstr(l, p, n) {
     let c = get64(l + 48);
@@ -127,210 +111,15 @@ fn ld_same(p, pn, q, qn) {
     return ld_seq(p, q, pn);
 }
 
-// ---------------------------------------------------------------------------
-// Path normalization
-//
-// Only **lexical** handling: drop extra '/' and '.', pop one level for '..'. No getcwd,
-// no symlink resolution — zincar has no getcwd syscall, and widening the whitelist for it
-// is not worth it (the repository has no symlinks, and include never writes absolute paths).
-//
-// The difference from Python's Path.resolve(): without getcwd, only lexical handling is possible.
-// '..' pops the last level of base; if base is already empty, `..` is left in the result as is,
-// so the filesystem resolves it against the real parent of cwd — it **must not** be silently clamped
-// and then read relative to cwd, that would turn `include "../lib.zcr"` into `lib.zcr` under a bare name.
-//
-// base is "the directory of the current file (with a trailing '/')"; length 0 means the current directory.
-// The result is written to l+96 / l+104.
-// ---------------------------------------------------------------------------
-
-fn ld_norm(l, base, bl, p, pn) {
-    let buf = alloc(PATH_MAX);
-    var e = 0;
-    var i = 0;
-    if (pn > 0 && get8(p) == 47) {
-        put8(buf, 47);                   // absolute path: the root slash must not be lost
-        e = 1;
-    } else {
-        while (i < bl) {
-            put8(buf + e, get8(base + i));
-            e = e + 1;
-            i = i + 1;
-        }
-    }
-    let stk = alloc(INC_BYTES);          // the start of each path segment, INC_MAX segments
-    var sp = 0;
-    // base's own segments must go on the stack too. Otherwise a ".." in the target pops only the
-    // target's parts, never base's — `examples/` + `../lib/io.zcr` would become `examples/lib/io.zcr`.
-    // The bug is invisible while every include goes "downwards" (there is no ".." to pop),
-    // and shows up as soon as a `..` appears. Multi-file tests cannot catch it; only a real tree can.
-    var b0 = 0;
-    while (b0 < e) {
-        if (get8(buf + b0) == 47) {
-            b0 = b0 + 1;
-        } else {
-            var s0 = b0;
-            while (b0 < e && get8(buf + b0) != 47) {
-                b0 = b0 + 1;
-            }
-            if (sp >= INC_MAX) {
-                ld_fail(l, "<loader>", 1, "Path nesting too deep (limit 512 segments)");
-            }
-            put64(stk + sp * 8, s0);
-            sp = sp + 1;
-        }
-    }
-    i = 0;
-    while (i < pn) {
-        if (get8(p + i) == 47) {
-            i = i + 1;
-        } else {
-            var s = i;
-            while (i < pn && get8(p + i) != 47) {
-                i = i + 1;
-            }
-            let n = i - s;
-            if (n == 1 && get8(p + s) == 46) {
-                // "."
-            } else if (n == 2 && get8(p + s) == 46 && get8(p + s + 1) == 46) {
-                if (sp > 0) {
-                    sp = sp - 1;
-                    e = get64(stk + sp * 8);
-                } else {
-                    // base is already empty: keep "..", let open() resolve it against the real parent.
-                    // That way a bare filename (base length 0) means the same as the form with a directory.
-                    if (e + 3 > PATH_MAX) {
-                        ld_fail(l, "<loader>", 1, "path too long (limit 1 KiB)");
-                    }
-                    if (e > 0 && get8(buf + e - 1) != 47) {
-                        put8(buf + e, 47);
-                        e = e + 1;
-                    }
-                    put8(buf + e, 46);
-                    put8(buf + e + 1, 46);
-                    e = e + 2;
-                }
-            } else {
-                if (e + n + 2 > PATH_MAX) {
-                    ld_fail(l, "<loader>", 1, "path too long (limit 1 KiB)");
-                }
-                if (sp >= INC_MAX) {
-                    ld_fail(l, "<loader>", 1, "Path nesting too deep (limit 512 segments)");
-                }
-                put64(stk + sp * 8, e);
-                sp = sp + 1;
-                if (e > 0 && get8(buf + e - 1) != 47) {
-                    put8(buf + e, 47);
-                    e = e + 1;
-                }
-                var k = 0;
-                while (k < n) {
-                    put8(buf + e, get8(p + s + k));
-                    e = e + 1;
-                    k = k + 1;
-                }
-            }
-        }
-    }
-    put64(l + 96, ld_pstr(l, buf, e));
-    put64(l + 104, e);
+// Resolve to the same lexical path used by the native dependency walk.
+fn ld_path(l, from, base, p, n) {
+    let path = alloc(SD_PATH);
+    let len = sd_path(path, get64(l + 160), from, base, p, n);
+    if (len == 0 - 2) { ld_fail(l, "<loader>", 1, "Path nesting too deep (limit 512 segments)"); }
+    if (len < 0) { ld_fail(l, "<loader>", 1, "invalid or too long source path (limit 1 KiB)"); }
+    put64(l + 96, ld_pstr(l, path, len));
+    put64(l + 104, len);
     return 0;
-}
-
-// ---------------------------------------------------------------------------
-// Recognising an include line
-//
-// Corresponds to the regex ^\s*include\s+"([^"]+)"\s*;\s*(?://.*)?$
-// Hand-written rather than table-driven: the rule has one site, and a state machine is far cheaper than a regex engine.
-// A hit returns 1; the target is written to l+96 / l+104 (pointing into the source buffer, not the pool).
-// ---------------------------------------------------------------------------
-
-fn ld_match(l, p, n) {
-    var i = 0;
-    while (i < n && ld_ws(get8(p + i))) {
-        i = i + 1;
-    }
-    var kind = 0;
-    if (i + 7 <= n && ld_seq(p + i, "include", 7)) {
-        i = i + 7;
-        kind = 1;
-    } else if (i + 6 <= n && ld_seq(p + i, "import", 6)) {
-        i = i + 6;
-        kind = 2;
-    } else {
-        return 0;
-    }
-    if (i >= n || !ld_ws(get8(p + i))) {
-        return 0;
-    }
-    while (i < n && ld_ws(get8(p + i))) {
-        i = i + 1;
-    }
-    if (i >= n || get8(p + i) != 34) {
-        return 0;
-    }
-    i = i + 1;
-    let s = i;
-    while (i < n && get8(p + i) != 34) {
-        i = i + 1;
-    }
-    if (i >= n || i == s) {              // unclosed, or an empty path
-        return 0;
-    }
-    let len = i - s;
-    i = i + 1;
-    while (i < n && ld_ws(get8(p + i))) {
-        i = i + 1;
-    }
-    if (i >= n || get8(p + i) != 59) {   // ';'
-        return 0;
-    }
-    i = i + 1;
-    while (i < n && ld_ws(get8(p + i))) {
-        i = i + 1;
-    }
-    if (i == n) {
-        put64(l + 96, p + s);
-        put64(l + 104, len);
-        return kind;
-    }
-    if (i + 1 < n && get8(p + i) == 47 && get8(p + i + 1) == 47) {   // "//"
-        put64(l + 96, p + s);
-        put64(l + 104, len);
-        return kind;
-    }
-    return 0;
-}
-
-// $RT is the only path that is "not relative to the current file": it points at the runtime bundled with the project.
-//
-// The Python version uses __file__ to locate the repository root; zincar has no __file__, so rt/zcr.zcr
-// is resolved from the **current directory**. The two are equivalent at the repository root — this is the
-// one known difference in definition at this layer, written down, not hidden.
-fn ld_hasrt(p, n) {
-    var i = 0;
-    while (i + 3 <= n) {
-        if (get8(p + i) == 36 && get8(p + i + 1) == 82 && get8(p + i + 2) == 84) {
-            return 1;
-        }
-        i = i + 1;
-    }
-    return 0;
-}
-
-fn ld_basename(p, n) {
-    var k = n;
-    while (k > 0 && get8(p + k - 1) != 47) {
-        k = k - 1;
-    }
-    return p + k;
-}
-
-fn ld_base_len(p, n) {
-    var k = n;
-    while (k > 0 && get8(p + k - 1) != 47) {
-        k = k - 1;
-    }
-    return k;
 }
 
 // ---------------------------------------------------------------------------
@@ -352,76 +141,6 @@ fn ld_base_len(p, n) {
 fn ld_setkeep(l, v) {
     put64(l + 136, v);
     return 0;
-}
-
-fn ld_strip(l, p, n, stp, ln) {
-    var j = 0;
-    var w = 0;
-    var end = 0;
-    var blk = get64(stp);
-    var ins = 0;
-    while (j < n) {
-        let b = get8(p + j);
-        if (blk != 0) {
-            if (b == 42 && j + 1 < n && get8(p + j + 1) == 47) {   // "*/"
-                put8(p + w, 32);
-                put8(p + w + 1, 32);
-                w = w + 2;
-                j = j + 2;
-                blk = 0;
-                put64(stp + 8, 0);         // a new block may open on the same line
-            } else {
-                put8(p + w, 32);
-                w = w + 1;
-                j = j + 1;
-            }
-        } else if (ins != 0) {
-            put8(p + w, b);
-            w = w + 1;
-            if (b == 92) {                                          // '\\'
-                if (j + 1 < n) {
-                    put8(p + w, get8(p + j + 1));
-                    w = w + 1;
-                    j = j + 2;
-                } else {
-                    j = j + 1;
-                }
-            } else {
-                if (b == 34) { ins = 0; }
-                j = j + 1;
-            }
-            end = w;
-        } else if (b == 47 && j + 1 < n && get8(p + j + 1) == 47) {  // "//"
-            j = n;
-        } else if (b == 47 && j + 1 < n && get8(p + j + 1) == 42) {  // "/*"
-            put8(p + w, 32);
-            put8(p + w + 1, 32);
-            w = w + 2;
-            j = j + 2;
-            blk = 1;
-            if (get64(stp + 8) == 0) {
-                put64(stp + 8, ln);
-            }
-        } else if (b == 34) {                                       // string start
-            ins = 1;
-            put8(p + w, b);
-            w = w + 1;
-            j = j + 1;
-            end = w;
-        } else {
-            put8(p + w, b);
-            w = w + 1;
-            j = j + 1;
-            if (!ld_ws(b)) {
-                end = w;
-            }
-        }
-    }
-    put64(stp, blk);
-    if (blk == 0) {
-        put64(stp + 8, 0);
-    }
-    return end;
 }
 
 // ---------------------------------------------------------------------------
@@ -471,7 +190,7 @@ fn ld_inlist(arr, cnt, s, n) {
 
 // pp is the normalized path (a C string in the pool).
 fn ld_file(l, pp, pl, parent, line, column) {
-    let dirn = ld_base_len(pp, pl);
+    let dirn = sd_dir_len(pp, pl);
 
     // The limit is 256 KiB: the buffer is 262145 bytes, the last byte reserved for zcr_readfile's probe.
     let src = alloc(SRC_BUF);
@@ -501,20 +220,16 @@ fn ld_file(l, pp, pl, parent, line, column) {
     var i = 0;
     var ln = 1;
     while (i <= n) {
-        let e = ld_nl(src, i, n);
+        let e = sd_line_end(src, i, n);
         var sl = e - i;
         if (get64(l + 136) == 0) {
-            sl = ld_strip(l, src + i, sl, st, ln);
+            sl = sd_strip(src + i, sl, st, ln);
         }
-        let directive = ld_match(l, src + i, sl);
+        let directive = sd_match(l + 96, src + i, sl);
         if (directive != 0) {
             let tp = get64(l + 96);
             let tn = get64(l + 104);
-            if (ld_hasrt(tp, tn)) {
-                ld_norm(l, pp, 0, "rt/zcr.zcr", 10);
-            } else {
-                ld_norm(l, pp, dirn, tp, tn);
-            }
+            ld_path(l, pp, dirn, tp, tn);
             let cp = get64(l + 96);
             let cn = get64(l + 104);
             if (directive == 2) {
@@ -541,7 +256,7 @@ fn ld_file(l, pp, pl, parent, line, column) {
                 zcr_eprint(":");
                 zcr_eputn(ln);
                 zcr_eprint(": error: circular include: ");
-                zcr_eprintln(ld_basename(cp, cn));
+                zcr_eprintln(cp + sd_dir_len(cp, cn));
                 zcr_exit(1);
             }
             if (ld_inlist(get64(l + 64), get64(l + 72), cp, cn)) {
@@ -632,6 +347,7 @@ fn ld_init(l, ar) {
     put64(l + 112, p1);                  // descriptor: +0 path +8 line number +16 line count
     put64(l + 120, p2);
     put64(l + 128, 0);
+    put64(l + 160, 0);
     return 0;
 }
 
@@ -642,7 +358,7 @@ fn ld_map(l) { return l + 112; }
 // and the library does not decide its lifetime (see the paragraph above ld_init).
 // The diagnostic map descriptor is l+112 (layout in diag.zcr).
 fn ld_load(l, root) {
-    ld_norm(l, root, 0, root, zcr_strlen(root));
+    ld_path(l, root, 0 - 1, root, zcr_strlen(root));
     let rp = get64(l + 96);
     let rn = get64(l + 104);
     put64(get64(l + 64), rp);            // the root file counts as "expanded" too, otherwise self-reference recurses forever

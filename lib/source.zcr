@@ -1,0 +1,255 @@
+// Shared source paths and line-initial dependency directives for the live
+// compiler and native build driver. No I/O, diagnostics, or compiler data.
+// The caller owns the 1024-byte result buffer. Spelling is lexical: distinct
+// symlink paths remain distinct, even if the filesystem opens the same file.
+
+const SD_PATH = 1024;
+const SD_SEGMENTS = 512;
+
+fn sd_eq(a, b, n) { return zcr_strncmp(a, b, n) == 0; }
+
+fn sd_dir_len(p, n) {
+    var i = n;
+    while (i > 0 && get8(p + i - 1) != 47) { i = i - 1; }
+    return i;
+}
+
+// Append bounded, normalized components. Stack entries store the output
+// length *before* appending an ordinary component. Leading ".." entries
+// are never popped by another "..".
+fn sd_normalize(dst, raw, len) {
+    let segments = alloc(SD_SEGMENTS * 8);
+    var top = 0;
+    var end = 0;
+    var i = 0;
+    let absolute = len > 0 && get8(raw) == 47;
+    if (absolute) { put8(dst, 47); end = 1; }
+    while (i < len) {
+        if (get8(raw + i) == 47) {
+            i = i + 1;
+            continue;
+        }
+        let start = i;
+        while (i < len && get8(raw + i) != 47) {
+            if (get8(raw + i) == 0) { return 0 - 1; }
+            i = i + 1;
+        }
+        let n = i - start;
+        if (n == 1 && get8(raw + start) == 46) { continue; }
+        let parent = n == 2 && sd_eq(raw + start, "..", 2);
+        if (parent && top > 0) {
+            top = top - 1;
+            end = get64(segments + top * 8);
+            continue;
+        }
+        if (parent && absolute) { continue; }
+        let sep = end > 0 && get8(dst + end - 1) != 47;
+        if (end + sep + n >= SD_PATH) { return 0 - 1; }
+        if (!parent) {
+            if (top >= SD_SEGMENTS) { return 0 - 2; }
+            put64(segments + top * 8, end);
+            top = top + 1;
+        }
+        if (sep) { put8(dst + end, 47); end = end + 1; }
+        zcr_memcpy(dst + end, raw + start, n);
+        end = end + n;
+    }
+    if (end == 0) { put8(dst, 46); end = 1; }
+    put8(dst + end, 0);
+    return end;
+}
+
+// The driver's physical cwd is an absolute spelling. Use it to make one
+// identity for absolute and relative spellings, then shorten paths under
+// that cwd for source locations and the loader's bounded path pool.
+// Empty cwd is the legacy/direct-tool mode with no absolute anchor.
+fn sd_path(dst, cwd, from, bl, operand, nn) {
+    var base = bl;
+    var name = operand;
+    var n = nn;
+    let raw = alloc(SD_PATH * 3 + 2);
+    var offset = 0;
+    var cn = zcr_strlen(cwd);
+    if (cn >= SD_PATH || base >= SD_PATH || n >= SD_PATH) { return 0 - 1; }
+    // Only the exact legacy operand is special; filenames containing "$RT"
+    // are ordinary filenames.
+    if (base >= 0 && n == 3 && sd_eq(name, "$RT", 3)) {
+        name = "rt/zcr.zcr";
+        n = 10;
+        base = 0;
+    }
+    if (base < 0) { base = 0; }
+    let name_abs = n > 0 && get8(name) == 47;
+    let base_abs = base > 0 && get8(from) == 47;
+    if (!name_abs) {
+        if (!base_abs && cn > 0) {
+            zcr_memcpy(raw, cwd, cn);
+            offset = cn;
+            if (get8(raw + offset - 1) != 47) {
+                put8(raw + offset, 47);
+                offset = offset + 1;
+            }
+        }
+        zcr_memcpy(raw + offset, from, base);
+        offset = offset + base;
+    }
+    zcr_memcpy(raw + offset, name, n);
+    let length = sd_normalize(dst, raw, offset + n);
+    if (length < 0 || cn == 0) { return length; }
+    if (get8(cwd + cn - 1) == 47) { cn = cn - 1; }
+    if (length > cn + 1 && sd_eq(dst, cwd, cn) && get8(dst + cn) == 47) {
+        let trimmed = length - cn - 1;
+        // zcr_memcpy traverses forward and destination is to the left.
+        zcr_memcpy(dst, dst + cn + 1, trimmed + 1);
+        return trimmed;
+    }
+    return length;
+}
+
+fn sd_ws(b) {
+    if (b == 32 || b == 9) { return 1; }
+    if (b == 13 || b == 12 || b == 11) { return 1; }
+    return 0;
+}
+
+fn sd_line_end(p, i, n) {
+    var j = i;
+    while (j < n) {
+        if (get8(p + j) == 10) {
+            return j;
+        }
+        j = j + 1;
+    }
+    return n;
+}
+
+// Strip comments in place without shifting columns. st +0 is block state,
+// +8 is the block's original start line. Return the trimmed line length.
+fn sd_strip(p, n, stp, ln) {
+    var j = 0;
+    var w = 0;
+    var end = 0;
+    var blk = get64(stp);
+    var ins = 0;
+    while (j < n) {
+        let b = get8(p + j);
+        if (blk != 0) {
+            if (b == 42 && j + 1 < n && get8(p + j + 1) == 47) {   // "*/"
+                put8(p + w, 32);
+                put8(p + w + 1, 32);
+                w = w + 2;
+                j = j + 2;
+                blk = 0;
+                put64(stp + 8, 0);         // a new block may open on the same line
+            } else {
+                put8(p + w, 32);
+                w = w + 1;
+                j = j + 1;
+            }
+        } else if (ins != 0) {
+            put8(p + w, b);
+            w = w + 1;
+            if (b == 92) {                                          // '\\'
+                if (j + 1 < n) {
+                    put8(p + w, get8(p + j + 1));
+                    w = w + 1;
+                    j = j + 2;
+                } else {
+                    j = j + 1;
+                }
+            } else {
+                if (b == 34) { ins = 0; }
+                j = j + 1;
+            }
+            end = w;
+        } else if (b == 47 && j + 1 < n && get8(p + j + 1) == 47) {  // "//"
+            j = n;
+        } else if (b == 47 && j + 1 < n && get8(p + j + 1) == 42) {  // "/*"
+            put8(p + w, 32);
+            put8(p + w + 1, 32);
+            w = w + 2;
+            j = j + 2;
+            blk = 1;
+            if (get64(stp + 8) == 0) {
+                put64(stp + 8, ln);
+            }
+        } else if (b == 34) {                                       // string start
+            ins = 1;
+            put8(p + w, b);
+            w = w + 1;
+            j = j + 1;
+            end = w;
+        } else {
+            put8(p + w, b);
+            w = w + 1;
+            j = j + 1;
+            if (!sd_ws(b)) {
+                end = w;
+            }
+        }
+    }
+    put64(stp, blk);
+    if (blk == 0) {
+        put64(stp + 8, 0);
+    }
+    return end;
+}
+
+// Match one stripped line. Return kind (0, include=1, import=2); out
+// receives the operand pointer and byte length on success.
+fn sd_match(out, p, n) {
+    var i = 0;
+    while (i < n && sd_ws(get8(p + i))) {
+        i = i + 1;
+    }
+    var kind = 0;
+    if (i + 7 <= n && sd_eq(p + i, "include", 7)) {
+        i = i + 7;
+        kind = 1;
+    } else if (i + 6 <= n && sd_eq(p + i, "import", 6)) {
+        i = i + 6;
+        kind = 2;
+    } else {
+        return 0;
+    }
+    if (i >= n || !sd_ws(get8(p + i))) {
+        return 0;
+    }
+    while (i < n && sd_ws(get8(p + i))) {
+        i = i + 1;
+    }
+    if (i >= n || get8(p + i) != 34) {
+        return 0;
+    }
+    i = i + 1;
+    let s = i;
+    while (i < n && get8(p + i) != 34) {
+        i = i + 1;
+    }
+    if (i >= n || i == s) {              // unclosed, or an empty path
+        return 0;
+    }
+    let len = i - s;
+    i = i + 1;
+    while (i < n && sd_ws(get8(p + i))) {
+        i = i + 1;
+    }
+    if (i >= n || get8(p + i) != 59) {   // ';'
+        return 0;
+    }
+    i = i + 1;
+    while (i < n && sd_ws(get8(p + i))) {
+        i = i + 1;
+    }
+    if (i == n) {
+        put64(out, p + s);
+        put64(out + 8, len);
+        return kind;
+    }
+    if (i + 1 < n && get8(p + i) == 47 && get8(p + i + 1) == 47) {   // "//"
+        put64(out, p + s);
+        put64(out + 8, len);
+        return kind;
+    }
+    return 0;
+}

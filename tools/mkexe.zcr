@@ -8,15 +8,10 @@
 // temporary file behind: the artifact only appears under its final name after the whole chain
 // succeeded.
 //
-// The staleness rule covers the whole include closure, not just <src>. The scanner below walks
-// `include "..."` the way compiler/loader.zcr does: comments are stripped first, the keyword
-// counts only at the start of a stripped line, a string is not a comment, and `$RT` means
-// rt/zcr.zcr relative to the current directory. The tool does not reuse the loader — tools must
-// not depend on compiler/ — so this is a second implementation of one rule, and tests/mkexe.zcr
-// pins it from both sides: an edit to any included file rebuilds, a commented-out or quoted
-// include does not count. Paths are keyed by the way they are spelled (no `..` normalization),
-// so a cycle that keeps respelling itself costs a rebuild every time rather than a wrong
-// "up to date"; the closure is capped at 64 files for the same reason.
+// The dependency walk uses the same lexical path and directive helpers as the
+// compiler. A content fingerprint covers every file read, including the root,
+// so restoring an mtime cannot keep an obsolete executable alive. The bounded
+// walk can decline to cache; it never decides whether the source is valid.
 //
 // The children inherit the caller's environment (zcr_envp) — the tools need PATH and whatever
 // the platform put there, and a driver has no reason to filter it.
@@ -27,11 +22,13 @@ include "../lib/stat.zcr";
 include "../lib/file.zcr";
 include "../lib/cwd.zcr";
 include "../rt/str.zcr";
+include "../lib/source.zcr";
+include "../lib/sha256.zcr";
 
-const MK_PATH = 1024;       // one path buffer
+const MK_PATH = SD_PATH;       // one path buffer
 const MK_FILES = 64;        // recorded files; beyond this the driver rebuilds rather than guess
 const MK_STAT = 32;
-const MK_KEY_HEADER = 104;  // version and stat records for compiler, assembler and output
+const MK_KEY_HEADER = 136;  // version, tool/output stats, dependency SHA-256
 const MK_KEY_CAP = MK_KEY_HEADER + 5 * MK_PATH + 17;  // plus the optional stack flag
 const MK_BUF = 393216;      // Scan budget; larger sources still compile, but bypass the cache
 
@@ -104,8 +101,7 @@ fn mk_run(prog, argv, path, env) i64 {
 //   +8  count
 //   +16 sec      the newest mtime seen so far
 //   +24 nsec
-//   +32 incomplete  1 when the closure could not be decided (missing file, unreadable, too many
-//                   files); the caller then rebuilds instead of trusting an "up to date"
+//   +32 fingerprint (32 bytes)
 
 fn mk_known(st, p) i64 {
     let table = get64(st + 0);
@@ -144,191 +140,72 @@ fn mk_bump(st, sec, ns) i64 {
     return 0;
 }
 
-fn mk_ws(b) i64 {
-    if (b == 32 || b == 9) { return 1; }
-    if (b == 13 || b == 12 || b == 11) { return 1; }
+// A deterministic chain of fixed-size SHA-256 digests. The path is NUL
+// terminated (source paths cannot contain NUL); file bytes are hashed before
+// comment stripping and can contain anything. Include traversal order follows
+// first-seen directives, not addresses or hash-table order.
+fn mk_digest(chain, filename, src, n) {
+    let record = alloc(64 + MK_PATH);
+    let plen = zcr_strlen(filename) + 1;
+    zcr_memcpy(record, chain, 32);
+    zcr_memcpy(record + 32, filename, plen);
+    sha256(src, n, record + 32 + plen);
+    sha256(record, 64 + plen, chain);
     return 0;
 }
 
-// Blank out comments in [i, j) in place: `//` to the end of the line and `/* ... */` (which may
-// span lines) become spaces, so everything else keeps its column. Neither is recognised inside a
-// string, and a backslash inside a string skips the next byte. This is the loader's rule, minus
-// the part that only matters for the expanded text.
-fn mk_blank(p, i, j, blk) i64 {
-    var k = i;
-    var in_str = 0;
-    while (k < j) {
-        let c = get8(p + k);
-        if (get8(blk) != 0) {
-            put8(p + k, 32);
-            if (c == 42 && k + 1 < j && get8(p + k + 1) == 47) {
-                put8(p + k + 1, 32);
-                put8(blk, 0);
-                k = k + 2;
-            } else {
-                k = k + 1;
-            }
-            continue;
-        }
-        if (in_str != 0) {
-            if (c == 92) { k = k + 2; continue; }
-            if (c == 34) { in_str = 0; }
-            k = k + 1;
-            continue;
-        }
-        if (c == 34) { in_str = 1; k = k + 1; continue; }
-        if (c == 47 && k + 1 < j) {
-            let d = get8(p + k + 1);
-            if (d == 47) {
-                while (k < j) { put8(p + k, 32); k = k + 1; }
-                break;
-            }
-            if (d == 42) {
-                put8(p + k, 32);
-                put8(p + k + 1, 32);
-                put8(blk, 1);
-                k = k + 2;
-                continue;
-            }
-        }
-        k = k + 1;
-    }
-    return 0;
-}
-
-// If [i, j) of the stripped line is `include "name";`, copy the name into dst and return its
-// length; otherwise -1. Same shape as ld_match: leading whitespace, the keyword, whitespace, the
-// quote pair, whitespace, the semicolon, then nothing (a trailing `//` is already blanked).
-fn mk_match(p, i, j, dst) i64 {
-    var k = i;
-    while (k < j && mk_ws(get8(p + k)) != 0) { k = k + 1; }
-    if (k + 7 <= j && zcr_strncmp(p + k, "include", 7) == 0) {
-        k = k + 7;
-    } else if (k + 6 <= j && zcr_strncmp(p + k, "import", 6) == 0) {
-        k = k + 6;
-    } else {
-        return 0 - 1;
-    }
-    if (k >= j || mk_ws(get8(p + k)) == 0) { return 0 - 1; }
-    while (k < j && mk_ws(get8(p + k)) != 0) { k = k + 1; }
-    if (k >= j || get8(p + k) != 34) { return 0 - 1; }
-    k = k + 1;
-    let s = k;
-    while (k < j && get8(p + k) != 34) { k = k + 1; }
-    if (k >= j || k == s) { return 0 - 1; }
-    let len = k - s;
-    unsafe { zcr_memcpy(dst, p + s, len); }
-    put8(dst + len, 0);
-    k = k + 1;
-    while (k < j && mk_ws(get8(p + k)) != 0) { k = k + 1; }
-    if (k >= j || get8(p + k) != 59) { return 0 - 1; }
-    k = k + 1;
-    while (k < j && mk_ws(get8(p + k)) != 0) { k = k + 1; }
-    if (k == j) { return len; }
-    if (k + 1 < j && get8(p + k) == 47 && get8(p + k + 1) == 47) { return len; }
-    return 0 - 1;
-}
-
-fn mk_hasrt(p, n) i64 {
-    var i = 0;
-    while (i + 3 <= n) {
-        if (get8(p + i) == 36 && get8(p + i + 1) == 82 && get8(p + i + 2) == 84) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
-
-// The path the loader would open for an include in `from`: `$RT` is rt/zcr.zcr relative to the
-// current directory (the loader's one exception), an absolute name stands as written, and
-// anything else resolves against the including file's directory. Returns 0, or 1 when the buffer
-// is too small.
-fn mk_resolve(dst, from, name) i64 {
-    var nn = 0;
-    unsafe { nn = zcr_strlen(name); }
-    var i = 0;
-    if (mk_hasrt(name, nn) != 0) {
-        unsafe { zcr_memcpy(dst, "rt/zcr.zcr", 10); }
-        put8(dst + 10, 0);
-        return 0;
-    }
-    if (nn > 0 && get8(name) == 47) {
-        if (nn + 1 > MK_PATH) { return 1; }
-        unsafe { zcr_memcpy(dst, name, nn); }
-        put8(dst + nn, 0);
-        return 0;
-    }
-    var d = 0;
-    unsafe { d = zcr_strlen(from); }
-    while (d > 0 && get8(from + d - 1) != 47) { d = d - 1; }
-    if (d + nn + 1 > MK_PATH) { return 1; }
-    var k = 0;
-    while (k < d) { put8(dst + k, get8(from + k)); k = k + 1; }
-    unsafe { zcr_memcpy(dst + d, name, nn); }
-    put8(dst + d + nn, 0);
-    return 0;
-}
-
-// Walk the include closure of src, recording every file and keeping the newest mtime.
-// Returns 0 when the closure is complete, 1 when it could not be decided.
-fn mk_scan(st, src) i64 {
+fn mk_scan(st, src, cwd) i64 {
     let buf: []u8 = alloc(MK_BUF);
-    let name = alloc(MK_PATH);
     let file = alloc(MK_PATH);
-    let blk = alloc(8);
-    mk_push(st, src);
+    let blk = alloc(16);
+    let directive = alloc(16);
+    let stat = alloc(MK_STAT);
+    if (sd_path(file, cwd, src, 0 - 1, src, zcr_strlen(src)) < 0) { return 1; }
+    put64(st + 8, 0);
+    put64(st + 16, 0);
+    put64(st + 24, 0);
+    zcr_memset(st + 32, 0, 32);
+    mk_push(st, file);
     var i = 0;
     while (i < get64(st + 8)) {
-        let p = get64(st + 0) + i * MK_PATH;
-        var sec = 0;
-        var ns = 0;
+        let p = get64(st) + i * MK_PATH;
+        if (sys_stat(p, stat) != 0) { return 1; }
+        mk_bump(st, get64(stat + 16), get64(stat + 24));
         var n = 0;
-        unsafe {
-            sec = st_mtime(p);
-            ns = st_nsec(p);
-            n = fl_get(p, buf);
-        }
-        if (sec < 0) {
-            put64(st + 32, 1);
-        } else {
-            mk_bump(st, sec, ns);
-        }
-        if (n < 0) {
-            put64(st + 32, 1);         // unreadable, or larger than MK_BUF
-        } else {
-            var base = 0;
-            unsafe { base = ptr(buf); }
-            put64(blk, 0);
-            var j = 0;
-            while (j < n) {
-                var e = j;
-                while (e < n && get8(base + e) != 10) { e = e + 1; }
-                mk_blank(base, j, e, blk);
-                let len = mk_match(base, j, e, name);
-                if (len > 0) {
-                    if (mk_resolve(file, p, name) != 0) { put64(st + 32, 1); }
-                    else if (mk_push(st, file) != 0) { put64(st + 32, 1); }
-                }
-                j = e + 1;
+        unsafe { n = fl_get(p, buf); }
+        if (n < 0) { return 1; }
+        let bytes = ptr(buf);
+        mk_digest(st + 32, p, bytes, n);
+        put64(blk, 0);
+        put64(blk + 8, 0);
+        let plen = zcr_strlen(p);
+        let dir = sd_dir_len(p, plen);
+        var j = 0;
+        while (j < n) {
+            let e = sd_line_end(bytes, j, n);
+            let part = sd_strip(bytes + j, e - j, blk, 1);
+            if (sd_match(directive, bytes + j, part) != 0) {
+                let len = sd_path(file, cwd, p, dir, get64(directive), get64(directive + 8));
+                if (len < 0 || mk_push(st, file) != 0) { return 1; }
             }
+            j = e + 1;
         }
+        if (get64(blk) != 0) { return 1; }
         i = i + 1;
     }
-    return get64(st + 32);
+    return 0;
 }
 
 // Stamp strings are NUL-delimited so different argument lists cannot compare equal.
 // Each string is bounded by MK_PATH before it reaches this function.
-fn mk_key(key, cc, as, target, src, cwd, flags, stack) i64 {
-    // Keep old stamps for targets that still use the CAS route, and
-    // rebuild earlier artifacts on each target's first switch.
-    let shared = zcr_strcmp(target, "linux-x86_64") == 0 ||
-                 zcr_strcmp(target, "macos-aarch64") == 0 ||
-                 zcr_strcmp(target, "windows-x86_64") == 0;
-    let version = 3 + shared;
+fn mk_key(key, cc, as, target, src, cwd, flags, stack, digest) i64 {
+    // Versions 3 and 4 did not track dependency content.
+    let version = 5;
     put64(key, version | (flags << 8));
     if (sys_stat(cc, key + 8) != 0 || sys_stat(as, key + 8 + MK_STAT) != 0) {
         return 0;
     }
+    zcr_memcpy(key + 104, digest, 32);
     var n = MK_KEY_HEADER;
     n = n + mk_cat(key + n, cc, "") + 1;
     n = n + mk_cat(key + n, as, "") + 1;
@@ -338,9 +215,9 @@ fn mk_key(key, cc, as, target, src, cwd, flags, stack) i64 {
     return n + mk_cat(key + n, stack, "") + 1;
 }
 
-fn mk_same_key(a: []u8, b: []u8, n: i64) i64 {
+fn mk_same_key(a, b, n) i64 {
     for (var i = 0; i < n; i = i + 1) {
-        if (a[i] != b[i]) { return 0; }
+        if (get8(a + i) != get8(b + i)) { return 0; }
     }
     return 1;
 }
@@ -377,26 +254,25 @@ fn main(hp, sp) i64 {
         zcr_strlen(cc) >= MK_PATH || zcr_strlen(as) >= MK_PATH || zcr_strlen(target) + 10 >= 256) {
         return mk_fail("path or target is too long", 0);
     }
-    if (st_mtime(src) < 0) { return mk_fail("cannot read", src); }
-    // The state lives in main: alloc hands out this function's own frame, so a pointer to it must
-    // not come back from a callee.
-    let st = alloc(40);
-    put64(st + 0, alloc(MK_FILES * MK_PATH));
-    put64(st + 8, 0);
-    put64(st + 16, 0);
-    put64(st + 24, 0);
-    put64(st + 32, 0);
-    let complete = mk_scan(st, src);
+    // Both compiler and scanner use the same captured invocation directory.
     let cwd: []u8 = alloc(MK_PATH);
+    let cwd_arg = alloc(MK_PATH + 14);
+    let have_cwd = cw_get(cwd) > 0;
+    if (!have_cwd) { put8(ptr(cwd), 0); }
+    mk_cat(cwd_arg, "--source-cwd=", ptr(cwd));
+
+    let st = alloc(64);
+    put64(st, alloc(MK_FILES * MK_PATH));
+    let complete = mk_scan(st, src, ptr(cwd));
     let key: []u8 = alloc(MK_KEY_CAP);
     let saved: []u8 = alloc(MK_KEY_CAP);
     let keyp = ptr(key);
-    let outstat = keyp + MK_KEY_HEADER - MK_STAT;
+    let outstat = keyp + 8 + 2 * MK_STAT;
     let stamp = alloc(MK_PATH);
     mk_cat(stamp, out, ".mkexe");
     var kn = 0;
-    if (cw_get(cwd) > 0) {
-        kn = mk_key(keyp, cc, as, target, src, ptr(cwd), flags, stack);
+    if (have_cwd && complete == 0) {
+        kn = mk_key(keyp, cc, as, target, src, ptr(cwd), flags, stack, st + 32);
     }
     if (complete == 0 && kn > 0 && sys_stat(out, outstat) == 0) {
         let om = get64(outstat + 16);
@@ -404,7 +280,7 @@ fn main(hp, sp) i64 {
         let sm = get64(st + 16);
         let sn = get64(st + 24);
         if ((om > sm || (om == sm && on >= sn)) &&
-            fl_get(stamp, saved) == kn && mk_same_key(key, saved, kn)) {
+            fl_get(stamp, saved) == kn && mk_same_key(keyp, ptr(saved), kn)) {
             zcr_print(out);
             zcr_print(" is up to date\n");
             return 0;
@@ -423,11 +299,12 @@ fn main(hp, sp) i64 {
     let tf = alloc(256);
     mk_cat(tf, "--target=", target);
 
-    let cargv = alloc(9 * 8);
+    let cargv = alloc(10 * 8);
     put64(cargv + 0, cc);
     put64(cargv + 8, src);
     put64(cargv + 16, tf);
-    var narg = 3;
+    put64(cargv + 24, cwd_arg);
+    var narg = 4;
     if (elf_text) {
         put64(cargv + narg * 8, "--emit=elf-asm");
         narg = narg + 1;
@@ -481,7 +358,12 @@ fn main(hp, sp) i64 {
     let stamp_tmp = alloc(MK_PATH);
     mk_temp(stamp_tmp, out, pid, ".stamp");
     var recorded = 0;
-    if (complete == 0 && kn > 0 && sys_stat(newp, outstat) == 0) {
+    // If the scans disagree, do not stamp the image. This is a best-effort
+    // check, not a snapshot of what the compiler read: inputs must be stable
+    // during a build, including edits restored between these two scans.
+    if (kn > 0 && mk_scan(st, src, ptr(cwd)) == 0 &&
+        mk_same_key(keyp + 104, st + 32, 32) &&
+        sys_stat(newp, outstat) == 0) {
         recorded = fl_put(stamp_tmp, FILE_READ, key[0..kn]) == 0;
     }
     if (fl_move(newp, out) != 0) {
