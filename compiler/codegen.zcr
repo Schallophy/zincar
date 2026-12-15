@@ -1712,6 +1712,7 @@ fn op_of(p, n) {
 // plus bit 0 for raw (requires unsafe) and bit 1 for no return value.
 // IR validation and backend lowering remain independently implemented.
 fn builtin_meta(p, n) {
+    if (name_is(p, n, "__zcr_args_snapshot", 19)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
     if (name_is(p, n, "ptr", 3)) { return 5; }
@@ -2308,6 +2309,14 @@ fn gen_call(g, e, want_dst) {
         }
         if (bi_has_ret(p, n) == 0 && want_dst != 0) {
             g_fail_name(g, line, "", p, n, " has no return value, cannot be used in an expression");
+        }
+        if (name_is(p, n, "__zcr_args_snapshot", 19)) {
+            let h = GH(g);
+            let sym = startup_args_name(h);
+            if (data_find(h, sym) == 0) { data_new(h, sym, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16); }
+            let t = new_tmp(g);
+            emit_global(g, t, sym);
+            return vnew(g, 1, t);
         }
         if (name_is(p, n, "panic", 5)) {
             return gen_panic(g, e, line);

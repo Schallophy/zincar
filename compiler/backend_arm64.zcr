@@ -1594,6 +1594,15 @@ fn am_start(g, mainf, stack) {
     bo(g, "_start:\n");
     // dyld/LC_MAIN: x0 = argc, x1 = argv. zcr_argc/zcr_argv need argv-8.
     am_beg(g); bo(g, "sub x19, x1, #8"); bo_end(g);
+    let args = startup_args_data(h);
+    if (args) {
+        let sym = d_name(args);
+        bo(g, "    adrp x9, "); bo_sym(g, sym); bo(g, "@PAGE\n");
+        bo(g, "    add x9, x9, "); bo_sym(g, sym); bo(g, "@PAGEOFF\n");
+        // dyld supplies argc as C int and argv as a pointer.
+        bo(g, "    mov w10, w0\n    str x10, [x9]\n    str x1, [x9, #8]\n");
+    }
+
 
     am_beg(g); bo(g, "mov x0, #0"); bo_end(g);
     let guard = ng_enabled(g);

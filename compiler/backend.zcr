@@ -1178,7 +1178,15 @@ fn e_c_shims(g, first, imported) {
     }
 }
 
+fn startup_args_check(h) {
+    if (startup_args_data(h) && c_abi(h)) {
+        be_fail("trusted startup arguments require a standalone executable");
+    }
+    return 0;
+}
+
 fn be_check(h, guard) {
+    startup_args_check(h);
     var mainf = 0;
     let macho_intel = get64(h + 168) == 3;
     var f = fns(h);
@@ -1281,6 +1289,21 @@ fn e_macho_intel_start(g) {
     return 0;
 }
 
+// The caller is the generated startup only; src already points to the
+// established [argc, argv0, ...] block in the target's startup protocol.
+fn e_x86_args_capture(g, src) {
+    let args = startup_args_data(get64(g));
+    if (!args) { return 0; }
+    if (macho_intel_text(g)) { bo(g, "    lea rax, [rip + "); }
+    else if (elf_text(g)) { bo(g, "    movabs rax, OFFSET "); }
+    else { bo(g, "    mov rax, "); }
+    bo_sym(g, d_name(args));
+    if (macho_intel_text(g)) { bo(g, "]"); }
+    bo(g, "\n    mov rcx, ["); bo(g, src); bo(g, "]\n    mov [rax], rcx\n");
+    bo(g, "    lea rcx, ["); bo(g, src); bo(g, "+8]\n    mov [rax+8], rcx\n");
+    return 0;
+}
+
 fn e_start(g, mainf, stack) {
     let h = get64(g);
     if (is_windows(h)) { return e_start_win(g, h, mainf, stack); }
@@ -1293,6 +1316,7 @@ fn e_start(g, mainf, stack) {
         // Preserve [argc][argv0][argv1]... across the following syscall.
         bo_beg(g); bo(g, "mov r12, rsp"); bo_end(g);
     }
+    e_x86_args_capture(g, "r12");
     // Use the selected private stack, paged in on demand. The original stack
     // (including argv) remains readable via r12.
     bo_beg(g); bo_num(g, "mov eax, ", mmap_num(h)); bo_end(g);   // SYS_mmap
@@ -1468,6 +1492,7 @@ fn e_data(g) {
     bo(g, ".data\n");
     if (guard) { ng_data(g); }
     if (dirs) { bo(g, "__zincar_win_dirs:\n    .quad 0\n"); }
+    let args = startup_args_data(h);
     var p = d;
     while (p != 0) {
         if (get8(d_name(p)) == 46 && get8(d_name(p) + 1) == 115) {
@@ -1477,10 +1502,16 @@ fn e_data(g) {
     }
     p = d;
     while (p != 0) {
-        if (get8(d_name(p)) != 46 || get8(d_name(p) + 1) != 115) {
+        if (p != args && (get8(d_name(p)) != 46 || get8(d_name(p) + 1) != 115)) {
             e_data_one(g, h, p);
         }
         p = get64(p);
+    }
+    if (args != 0) {
+        // The bundled assembler charges the read-only bytes before placing
+        // writable labels. Reset its current data section after .strN.
+        bo(g, ".data\n");
+        e_data_one(g, h, args);
     }
     return 0;
 }

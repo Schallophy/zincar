@@ -291,6 +291,20 @@ fn d_len(d)  { return get64(d + 16); }
 fn d_mark(d) { return get64(d + 24); }
 fn d_data(d) { return d + 32; }
 
+// Not a source symbol: g_decl emits small serial .gN slots, separate from
+// this reserved internal slot. Its two words are initialized by startup.
+fn startup_args_name(h) { return str_new(h, ".g2147483647", 12); }
+fn startup_args_data(h) {
+    var d = datas(h);
+    while (d != 0) {
+        let name = d_name(d);
+        if (d_len(d) == 16 && slen(name) == 12 &&
+            zcr_strncmp(sdata(name), ".g2147483647", 12) == 0) { return d; }
+        d = get64(d);
+    }
+    return 0;
+}
+
 fn data_new(h, name, src, n) {
     let d = halloc(h, 32 + n + 8);
     put64(d, 0);

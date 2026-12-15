@@ -28,6 +28,8 @@ CHECKED = (
     ("propagation", FIXTURES / "propagation-first.zcr", True),
 )
 STDIO = FIXTURES / "stdio-first.zcr"
+ARGS = FIXTURES / "startup-args.zcr"
+ARGS_MANY = FIXTURES / "startup-args-many.zcr"
 OPTION_RESULT = Path("examples/option-result.zcr")
 JSONL = PROJECT / "zjsonl.zcr"
 ZSCAN = PROJECT / "zscan.zcr"
@@ -36,7 +38,7 @@ ZCAT = Path("examples/zcat.zcr")
 
 def windows_sources():
     """Additional inputs absent from the source-only bootstrap staging list."""
-    return (*[source for _, source, _ in CHECKED], STDIO, JSONL, ZSCAN,
+    return (*[source for _, source, _ in CHECKED], STDIO, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr")
 
 
@@ -114,6 +116,17 @@ def run_core(root, cli, *, env=None):
         for data in (b"", b"input", b"a\0b"):
             verify(stdio, status=0, data=data, output=data + b"|ok\n", errors=b"note\n")
         passed("std-io")
+
+        # This runs on the actual host, including the source-installed
+        # Windows driver, with the same normalized output handling as above.
+        # The Windows entry must preserve quoting and normalize UTF-16 argv.
+        payload = '词 😀 "quote" ' + chr(92)
+        for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            verify(build("std-args" + suffix, ARGS, *flags), "with space", "",
+                   status=0, output=b"with space\n")
+            verify(build("std-args-many" + suffix, ARGS_MANY, *flags),
+                   *(["a"] * 2499), payload)
+            passed("std-args" + suffix)
 
         # Linux formerly ran both native modes plus LLVM; the LLVM leg remains
         # a separate richer/platform-specific gate. Run both native modes here.

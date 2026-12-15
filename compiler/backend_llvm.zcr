@@ -810,10 +810,22 @@ fn ll_check(h) {
     return 0;
 }
 
+fn ll_start_args(g, args, count, argv) {
+    let sym = d_name(args);
+    bo(g, "  store i64 "); bo(g, count); bo(g, ", ptr "); ll_name(g, sym); bo(g, ", align 8\n");
+    bo(g, "  store i64 "); bo(g, argv); bo(g, ", ptr getelementptr (i8, ptr ");
+    ll_name(g, sym); bo(g, ", i64 8), align 8\n");
+}
+
 fn ll_start_arm(g, mainf) {
     let np = fn_np(mainf);
     bo(g, "define void @\"start\"(i64 %argc, i64 %argv) {\n");
     bo(g, "entry:\n");
+    let args = startup_args_data(get64(g));
+    if (args) {
+        bo(g, "  %argc32 = trunc i64 %argc to i32\n  %argc64 = zext i32 %argc32 to i64\n");
+        ll_start_args(g, args, "%argc64", "%argv");
+    }
     bo(g, "  %sp = sub i64 %argv, 8\n");
     bo(g, "  %hp = ptrtoint ptr @__zcr_heap to i64\n");
     bo(g, "  %ret = call i64 @\"");
@@ -842,8 +854,24 @@ fn ll_start_x86(g, mainf) {
     let np = fn_np(mainf);
     bo(g, "define i32 @main(i32 %argc, ptr %argv) {\n");
     bo(g, "entry:\n");
-    bo(g, "  %sp = alloca [8192 x i8], align 16\n");
+    let args = startup_args_data(get64(g));
+    if (!args) { bo(g, "  %sp = alloca [8192 x i8], align 16\n"); }
     bo(g, "  %ac = zext i32 %argc to i64\n");
+    if (args) {
+        bo(g, "  %argvi = ptrtoint ptr %argv to i64\n");
+        ll_start_args(g, args, "%ac", "%argvi");
+        if (np < 2) { bo(g, "  br label %call\n"); }
+        else {
+            // At least fit argc, argv entries and the argv terminator.
+            bo(g, "  %words = add i64 %ac, 2\n  %more = icmp ugt i64 %words, 1024\n");
+            bo(g, "  %cap = select i1 %more, i64 %words, i64 1024\n");
+            bo(g, "  %sp = alloca i64, i64 %cap, align 16\n");
+            bo(g, "  %endargv = getelementptr i64, ptr %sp, i64 %ac\n");
+            bo(g, "  %nullargv = getelementptr i64, ptr %endargv, i64 1\n");
+            bo(g, "  store i64 0, ptr %nullargv, align 8\n");
+        }
+    }
+    if (!args || np >= 2) {
     bo(g, "  %spi = ptrtoint ptr %sp to i64\n");
     bo(g, "  store i64 %ac, ptr %sp\n");
     bo(g, "  br label %cp\n");
@@ -861,6 +889,7 @@ fn ll_start_x86(g, mainf) {
     bo(g, "  store i64 %av, ptr %dst\n");
     bo(g, "  %ni = add i64 %i, 1\n");
     bo(g, "  br label %cp\n");
+    }
     bo(g, "call:\n");
     bo(g, "  %hp = ptrtoint ptr @__zcr_heap to i64\n");
     bo(g, "  %ret = call i64 @\"zcr_main\"(");

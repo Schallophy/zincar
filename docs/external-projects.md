@@ -113,3 +113,18 @@ Zincar `str` without its NUL terminator (the latter appends LF); both return zer
 on success or a negative error. A failed write may have emitted a prefix.
 `io::STDIN`, `io::STDOUT`, and `io::STDERR` name the three standard streams.
 The interface does not grant access to startup argument pointers.
+
+### Experimental standalone startup arguments
+
+Standalone Linux x86-64 and macOS ARM64/Intel executable paths support
+`import "std:args";` with native or LLVM code emission. Windows x64 supports it
+in standalone native builds only, using the existing UTF-16 command-line to
+UTF-8 conversion.
+`args::count()` includes argument 0, and `args::get(i)` returns an immutable
+process-lifetime `str` or null for a negative or out-of-range index. An empty
+argument is a non-null empty string. The executable supplies the arguments:
+no startup address, heap pointer, cast or unsafe block is necessary, and
+ordinary helpers may call this API. Argument bytes are borrowed as supplied
+by startup, without copying or assuming UTF-8, and this is not an environment
+API. It is not available in hosted C ABI objects. The raw
+`main(hp, sp)` ABI is unchanged and confers no safe address-conversion right.
