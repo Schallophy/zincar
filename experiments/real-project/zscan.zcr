@@ -3,6 +3,7 @@ include "../../lib/dir.zcr";
 include "../../lib/path.zcr";
 include "../../lib/pathlist.zcr";
 include "../../lib/sliceio.zcr";
+include "../../lib/strbytes.zcr";
 include "../../lib/cliargs.zcr";
 
 const SCAN_REG = 8;
@@ -113,17 +114,20 @@ fn scan_walk(root: str, text: []u8, table: []i64, buf: []u8, rel: []u8,
 
         var start = prefix;
         if (prefix > 0) { start = start + 1; }
-        let size = scan_len(name);
+        // Reserve one byte for the terminator expected by path_join.
+        if (start >= len(rel)) {
+            rel[prefix] = 0;
+            status = scan_error("path exceeds the buffer capacity", name);
+            break;
+        }
+        let size = str_copy_bytes(rel[start..len(rel) - 1], name);
         let end = start + size;
-        if (end >= len(rel) || scan_len(root) + end + 2 > SCAN_PATH) {
+        if (size < 0 || scan_len(root) + end + 2 > SCAN_PATH) {
             rel[prefix] = 0;
             status = scan_error("path exceeds the buffer capacity", name);
             break;
         }
         if (prefix > 0) { rel[prefix] = 47; }
-        // dr_name is a NUL-terminated borrow from entries; neither buffer
-        // changes until this checked-length copy has finished.
-        unsafe { zcr_memcpy(ptr(rel) + start, ptr(name), size); }
         rel[end] = 0;
         if (kind == SCAN_DIR) {
             status = scan_walk(root, text, table, buf, rel, end, depth + 1, matches);
@@ -174,8 +178,9 @@ fn main(h, sp) i64 {
         unsafe { zcr_eprintln("usage: zscan TEXT DIR"); }
         return 2;
     }
-    let n = scan_len(text);
-    if (n > SCAN_TEXT) {
+    let storage: [SCAN_TEXT]u8 = [];
+    let n = str_copy_bytes(storage[0..SCAN_TEXT], text);
+    if (n < 0) {
         scan_error("search text exceeds 4096 bytes", 0);
         return 2;
     }
@@ -183,8 +188,6 @@ fn main(h, sp) i64 {
         scan_error("root exceeds the buffer capacity", root);
         return 2;
     }
-    let storage: [SCAN_TEXT]u8 = [];
-    unsafe { zcr_memcpy(ptr(storage), ptr(text), n); }
     let needle = storage[0..n];
     let prefix: [SCAN_TEXT]i64 = [];
     let table = prefix[0..n];

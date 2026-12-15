@@ -1,0 +1,27 @@
+// Copy the bytes of a NUL-terminated string, excluding its terminator.
+// Returns the byte count, -22 for null, or -34 for insufficient capacity.
+// No destination bytes change on error. Aliasing is allowed.
+include "../rt/zcr.zcr";
+
+fn str_copy_bytes(dst: []u8, src: str) i64 {
+    if (src == 0) { return 0 - 22; }
+    var n = 0;
+    unsafe { n = zcr_strlen(src); }
+    if (n > len(dst)) { return 0 - 34; }
+    if (n == 0) { return 0; }
+
+    unsafe {
+        let d = ptr(dst);
+        let s = ptr(src);
+        if (d > s && d - s < n) {
+            var i = n;
+            while (i > 0) {
+                i = i - 1;
+                put8(d + i, get8(s + i));
+            }
+        } else {
+            zcr_memcpy(d, s, n);
+        }
+    }
+    return n;
+}
