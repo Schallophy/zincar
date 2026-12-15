@@ -430,6 +430,13 @@ fn a_encode(g, p, n, pc) {
 }
 
 // Pass 1: count lengths, record labels
+fn arm_record(g, p, n, addr) {
+    if (get64(g + 344) != 0 && get64(sym_slot(g, p, n) + 24) != 0) {
+        a_fail_tok(G_LINE(g), "duplicate label '", p, n);
+    }
+    return sym_put(g, p, n, addr);
+}
+
 fn arm_pass1(g, src, n) {
     var i = 0;
     var line = 1;
@@ -479,7 +486,7 @@ fn arm_pass1(g, src, n) {
                 let name = p;
                 let nn = ln - 1;
                 if (mode == 1) {
-                    sym_put(g, name, nn, ARM_BASE + arm_hdr(g) + code_len);
+                    arm_record(g, name, nn, ARM_BASE + arm_hdr(g) + code_len);
                 } else {
                     kind = 1;
                     if (G_HASGV(g) != 0 && get8(name) == 46 && get8(name + 1) == 115) { kind = 2; }
@@ -495,7 +502,7 @@ fn arm_pass1(g, src, n) {
                     else { put64(g + 32, A_DATA(g)); put64(g + 40, data_len); }
                     put64(g + 336, kind);
                     let ss = sym_slot(g, name, nn);
-                    sym_put(g, name, nn,
+                    arm_record(g, name, nn,
                             0 - (ARM_BASE + ARM_HDR + b2(kind == 2, ro_len, data_len)));
                     if (kind == 2) { put64(ss + 24, 2); }
                 }
@@ -825,7 +832,7 @@ fn arm_zero(dst, n) {
     }
 }
 
-fn arm_assemble(file, report) {
+fn arm_assemble(file, report, companion) {
     let g = alloc(384);
     zcr_memset(g, 0, 384);
     let src = alloc(ASM_SRC_BUF);
@@ -846,9 +853,19 @@ fn arm_assemble(file, report) {
     put64(g + 160, data);
     put64(g + 320, ro);
 
-    let n = zcr_readfile(file, src, ASM_SRC);
+    var n = zcr_readfile(file, src, ASM_SRC);
     if (n < 0) { zcr_eprintln("zincar-as: cannot read file"); return 1; }
     if (n > ASM_SRC) { zcr_eprintln("zincar-as: file too large (limit 4 MiB)"); return 1; }
+    if (companion != 0) {
+        put64(g + 344, 1);
+        if (n >= ASM_SRC) { a_fail(0, "combined assembly exceeds 4 MiB"); }
+        put8(src + n, 10);
+        n = n + 1;
+        let cn = zcr_readfile(companion, src + n, ASM_SRC - n);
+        if (cn < 0) { a_fail(0, "cannot read companion assembly"); }
+        if (cn > ASM_SRC - n) { a_fail(0, "combined assembly exceeds 4 MiB"); }
+        n = n + cn;
+    }
     put8(src + n, 0);
     put64(g + 152, has_gvar_src(src, n));
     arm_pass1(g, src, n);
