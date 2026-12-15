@@ -30,6 +30,18 @@ jobs:
       - name: Full test suite + trust chain
         run: ./bin/zincar test -j 4 --trust --strict
 
+      - name: Run checked generic functions natively
+        run: |
+          scratch=$(mktemp -d "$RUNNER_TEMP/zincar-generics.XXXXXX")
+          exe="$scratch/checked-generics"
+          ./bin/zincar build tests/fixtures/generics-first.zcr --target=macos-aarch64 --safe --opt -o "$exe"
+          code=0
+          "$exe" || code=$?
+          if [ "$code" -ne 42 ]; then
+            echo "Checked generic functions: expected exit 42, got $code" >&2
+            exit 1
+          fi
+
       - name: macOS ARM64 shared Mach-O assembly
         run: python3 -I -B tests/macho_asm_compat.py .build/test/zincar1 .build/test/zincar-as --self-build
 

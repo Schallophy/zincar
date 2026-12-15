@@ -22,6 +22,7 @@
 //   +32 arena  the bump pointer of the node pool
 //   +40 nnode  the number of nodes allocated
 //   +48 cap    the node capacity
+//   +104 current template binder token, or 0 outside its declaration/body
 //
 // ## The layout of a node record (64 bytes)
 //
@@ -50,7 +51,7 @@ include "lex.zcr";
 //  32 chain-assign (a general lvalue chain like e1.e2[i] = v)
 //  34 gvar (a top-level var; prototype, see spec/global-var.md)
 //  35 array initializer; 36..42 enum and match nodes (see parse_enum)
-//  35 array-init (local binding only; zero children means zero-fill)
+//  43 generic function (same layout as 2; the signature binds one scalar type parameter)
 
 // ---------------------------------------------------------------------------
 // Output helpers. o = stdout (the artifact), w = stderr (diagnostics) —
@@ -468,6 +469,15 @@ fn parse_array_bound(p) {
     return ARRAY_MAX + 1 + (bound - prog) / 64;
 }
 
+fn type_base_here(p, t) {
+    let binder = get64(p + 104);
+    if (binder && tk_len(t) == tk_len(binder) &&
+        zcr_strncmp(tk_ptr(t), tk_ptr(binder), tk_len(t)) == 0) {
+        return TYPE_PARAM;
+    }
+    return type_base(p, t);
+}
+
 fn parse_type(p) {
     // `[N]T`: a fixed-length array type. **The length is used for the compile-time bounds check**; semantically it is just
     // an address pointing at N Ts (an array degenerates into a pointer). N takes part in the width derivation and the check of `[i]`.
@@ -485,7 +495,7 @@ fn parse_type(p) {
                 w_tok(p);
                 perr_end();
             }
-            let b = type_base(p, sb);
+            let b = type_base_here(p, sb);
             no_enum(p, sb, b);
             if (b == 0) {
                 perr_begin(p, tk_line(sb), tk_col(sb));
@@ -510,7 +520,10 @@ fn parse_type(p) {
             w_tok(p);
             perr_end();
         }
-        let b = type_base(p, bt);
+        let b = type_base_here(p, bt);
+        if (b == TYPE_PARAM) {
+            param_error(p, bt, "fixed arrays cannot have a generic element type; use []T");
+        }
         no_enum(p, bt, b);
         if (b == 0) {
             perr_begin(p, tk_line(bt), tk_col(bt));
@@ -544,7 +557,10 @@ fn parse_type(p) {
         w_tok(p);
         perr_end();
     }
-    let b = type_base(p, t);
+    let b = type_base_here(p, t);
+    if (depth && b == TYPE_PARAM) {
+        param_error(p, t, "pointers to type parameters are not supported");
+    }
     if (b == 0) {
         perr_begin(p, tk_line(t), tk_col(t));
         w("Unknown type ");
@@ -1157,6 +1173,7 @@ fn parse_primary(p) {
         var v = 0;
         if (tk_is_text(t, "true")) { v = 1; }
         put64(n + 48, v);
+        put64(n + 56, 1);                       // explicit bool provenance, for generic inference
         base = n;
     } else if (at_op(p, "(")) {                    // parentheses: no node is built, it passes through
         adv(p);
@@ -1252,13 +1269,50 @@ fn parse_c_decl(p, hosted) {
     return parse_fn(p, 0, AST_C_EXPORT);
 }
 
-fn parse_fn(p, uns, kind) {
+// Bind a single type variable only for ordinary source declarations.
+const FN_TEMPLATE = 43;
+const TYPE_PARAM = 12;
+
+fn param_error(p, token, msg) {
+    perr_begin(p, tk_line(token), tk_col(token));
+    w(msg);
+    perr_end();
+}
+
+fn signature_type(p, binder) {
+    let t = tk(p, 0);
+    let tc = parse_type(p);
+    if (binder && (is_named(tc) || (tc >> 9) || ((tc >> 4) & 15))) {
+        param_error(p, t, "generic signatures accept only scalar or slice types");
+    }
+    return tc;
+}
+
+fn parse_fn(p, uns, decl_kind) {
     let kw = adv(p);                               // "fn"
     let nt = need_ident(p, "(function name)");
     // The runtime namespace (zcr_*) is raw by convention as a whole: safe code calling it has to enter unsafe.
     // That way a program that includes $RT still compiles under --safe, and only the call sites need marking.
     var u = uns;
     if (tk_len(nt) >= 3 && zcr_strncmp(tk_ptr(nt), "zcr_", 3) == 0) { u = 1; }
+    var binder = 0;
+    var kind = decl_kind;
+    var inferable = 0;
+    if (eat_op(p, "<")) {
+        if (decl_kind != 2) {
+            param_error(p, nt, "C ABI declarations cannot be generic");
+        }
+        if (u || tk_is_text(nt, "main")) {
+            param_error(p, nt, "unsafe functions and main cannot be generic");
+        }
+        binder = need_ident(p, "(type parameter)");
+        if (type_base(p, binder)) {
+            param_error(p, binder, "a type parameter cannot shadow a known type");
+        }
+        need_op(p, ">", "(expected one type parameter)");
+        kind = FN_TEMPLATE;
+    }
+    put64(p + 104, binder);
     need_op(p, "(", "(parameter table)");
 
     let fnode = nd_new(p, kind);
@@ -1280,7 +1334,11 @@ fn parse_fn(p, uns, kind) {
             nd_set_name(pn, tk_ptr(pt), tk_len(pt));
             if (at_op(p, ":")) {
                 adv(p);
-                put64(pn + 48, parse_type(p));
+                let code = signature_type(p, binder);
+                put64(pn + 48, code);
+                if ((code & 15) == TYPE_PARAM) { inferable = 1; }
+            } else if (binder) {
+                param_error(p, pt, "a generic parameter requires a type annotation");
             }
             nd_child(fnode, pn);
             if (eat_op(p, ",") == 0 || at_op(p, ")")) {
@@ -1293,7 +1351,13 @@ fn parse_fn(p, uns, kind) {
     // The return type: after `)` and before `{`. Not writing one means 0 (i64 as before).
     var rt = 0;
     if (!at_op(p, "{") && (kind != AST_C_IMPORT || !at_op(p, ";"))) {
-        rt = parse_type(p);
+        rt = signature_type(p, binder);
+    }
+    if (binder && !inferable) {
+        param_error(p, binder, "cannot infer the type parameter from a return type alone");
+    }
+    if (binder && (rt == 0 || is_slice_code(rt))) {
+        param_error(p, nt, "a generic function requires a scalar result");
     }
     // The top bit marks an unsafe fn; the return type is always read through fn_ret.
     put64(fnode + 48, rt | (u << 63));
@@ -1310,6 +1374,7 @@ fn parse_fn(p, uns, kind) {
         perr_end();
     }
     put64(fnode + 56, parse_block(p));
+    put64(p + 104, 0);
     return fnode;
 }
 
@@ -1487,6 +1552,7 @@ fn parse_match(p) {
 }
 
 fn parse_program(p, hosted) {
+    put64(p + 104, 0);                     // only nonzero inside a template
     // Reserve the struct name table (allocated at the head of the AST arena, see STRUCT_TAB)
     let tab = get64(p + 32);
     put64(p + 32, tab + STRUCT_TAB);
@@ -1550,6 +1616,7 @@ fn type_name_of(b) {
     if (b == 7) { return "u32"; }
     if (b == 8) { return "u64"; }
     if (b == 9) { return "bool"; }
+    if (b == TYPE_PARAM) { return "T"; }
     if (b == 15) { return "str"; }
     return "?";
 }
@@ -1600,10 +1667,11 @@ fn ast_dump(p, n, nl) {
 
     if (k == 1) {
         ob(p, "program");
-    } else if (k == 2) {
+    } else if (k == 2 || k == FN_TEMPLATE) {
         if (fn_is_unsafe(n) != 0) { ob(p, "unsafe "); }
         ob(p, "fn ");
         onb(p, get64(n + 16), get64(n + 24));
+        if (k == FN_TEMPLATE) { ob(p, "<T>"); }
         // The parameter table uses square brackets: round parentheses only mean "one node". The `(n)` in
         // `(fn f (n) ...)` looks like a node, `[...]` does not, so the assertion "count the round parentheses to verify
         // the structure" needs no exception at all.

@@ -304,3 +304,13 @@ size includes headers and final format padding. PE rows cover import
 directives, import-address slots, absolute-reference records and DLL groups;
 temporary descriptor or relocation construction space is not measured.
 No report is emitted for a failed assembly.
+
+
+### Introducing checked generic functions
+
+The generic-function implementation uses only the pre-feature language in
+`compiler/`; the test sources are the first users of `fn name<T>(...)`.
+The anchor chain therefore continues to rebuild the current compiler from
+the original frozen source seed. Before using generic syntax in the compiler
+itself, add a new immutable source anchor capable of building that syntax,
+without editing any earlier anchor or adding a binary.

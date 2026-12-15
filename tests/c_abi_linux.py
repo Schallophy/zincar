@@ -70,6 +70,8 @@ def errors(work):
     entry = 'export "C" fn entry() i64 '
     good = entry + '{ return 1; }'
     cases = [
+        ('extern "C" fn imp<T>(x: T) T; ' + good, b"C ABI declarations cannot be generic"),
+        ('export "C" fn entry<T>(x: T) T { return x; }', b"C ABI declarations cannot be generic"),
         ('extern "C" fn imp(x) i64; ' + good, b"explicit i64 parameters"),
         ('extern "C" fn imp(x: *i64) i64; ' + good, b"explicit i64 parameters"),
         ('extern "C" fn imp(x: []u8) i64; ' + good, b"explicit i64 parameters"),

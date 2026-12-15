@@ -32,6 +32,7 @@
 include "parser.zcr";
 include "modules.zcr";
 include "ir.zcr";
+include "generics.zcr";
 
 // ---------------------------------------------------------------------------
 // State block g
@@ -70,6 +71,10 @@ include "ir.zcr";
 //   +248 ngvars
 //   +256 frame    one byte per variable: 1 = its value may point into this frame (--safe returns)
 //   +264 sigidx   function-name hash slots (2 × FNS_MAX pointers)
+//   +272 epoch    unique current function lowering id; scratch IR can reuse addresses
+//   +280 checking rolling back a concrete template validity check
+//   +288 item     actual type parameter of the current function, or zero
+//   +296 notes    present generic context chain for diagnostics
 //
 // Every capacity comes from limits.zcr. This table used to say 256 / 128 KiB / 1 MiB,
 // while the code had long since changed to 1024 / 64 KiB / 512 KiB — the comment lagging behind the code is where fixed-size arrays
@@ -94,7 +99,8 @@ fn VN(v) { return get64(v + 8); }
 
 // Variable entry (64 bytes): +0 name, +8 length, +16 tag, +24 number, +32 writable, +40 type code
 //                      +48 tag2, +56 number2 (slice: ptr in +16/+24, len in +48/+56)
-// Signature entry (40 bytes): +0 name, +8 length, +16 declared parameter count, +24 IR slot count, +32 IR symbol
+// Signature entry (56 bytes): +0 name, +8 length, +16 parameter count, +24 IR slot count,
+// +32 IR symbol (or template's instance table), +40 unsafe, +48 live declaration.
 // Symbol entry (32 bytes): +0 next, +8 length, +16 bytes, +24 IR symbol
 
 // ---------------------------------------------------------------------------
@@ -107,6 +113,7 @@ fn VN(v) { return get64(v + 8); }
 // ---------------------------------------------------------------------------
 
 fn g_pre_at(g, line, col) {
+    generic_notes(g);
     dg_pos(get64(g + 184), get64(g + 168), line);
     if (col > 0) {
         zcr_eprint(":");
@@ -143,6 +150,7 @@ fn require_unsafe(g, line, what) {
         g_pre(g, line);
         zcr_eprint("safe code cannot be used outside unsafe ");
         zcr_eprint(what);
+        if (get64(g + 288)) { g_done(" (not available in generic functions)"); }
         g_done(" (put inside unsafe { ... } or declare unsafe fn)");
     }
     return 0;
@@ -317,6 +325,7 @@ fn tc_check_lit(g, line, dst, e) i64 {
     zcr_eputn(v);
     zcr_eprint(" does not fit ");
     g_type(dst);
+    if (get64(g + 288)) { g_done(tc_hint(g)); }
     g_done(" (wrap the truncation in unsafe { ... })");
     return 0;
 }
@@ -350,7 +359,8 @@ fn g_type(c) {
     return 0;
 }
 
-fn tc_hint() {
+fn tc_hint(g) {
+    if (get64(g + 288)) { return " (the template must typecheck for every supported T)"; }
     return " (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })";
 }
 
@@ -360,7 +370,7 @@ fn tc_fail_init(g, line, dst, src) i64 {
     g_type(dst);
     zcr_eprint(" with ");
     g_type(src);
-    g_done(tc_hint());
+    g_done(tc_hint(g));
     return 0;
 }
 
@@ -370,7 +380,7 @@ fn tc_fail_ret(g, line, dst, src) i64 {
     g_type(src);
     zcr_eprint(" from a function returning ");
     g_type(dst);
-    g_done(tc_hint());
+    g_done(tc_hint(g));
     return 0;
 }
 
@@ -401,7 +411,7 @@ fn tc_fail_assign(g, line, dst, src) i64 {
     g_type(src);
     zcr_eprint(" to ");
     g_type(dst);
-    g_done(tc_hint());
+    g_done(tc_hint(g));
     return 0;
 }
 
@@ -415,7 +425,7 @@ fn tc_fail_arg(g, line, p, n, idx, dst, src) i64 {
     g_type(dst);
     zcr_eprint(", got ");
     g_type(src);
-    g_done(tc_hint());
+    g_done(tc_hint(g));
     return 0;
 }
 
@@ -516,12 +526,6 @@ fn fn_node_of(g, p, n) {
     return get64(sig + 48);
 }
 
-fn ret_type_of(g, p, n) {
-    let f = fn_node_of(g, p, n);
-    if (f == 0) { return 0; }
-    return fn_ret(f);
-}
-
 // The IR slot count of a function: a slice parameter takes two slots (ptr, len), everything else takes one;
 // a function returning a slice has an additional hidden slot 0, p0 = the address of the return slot (sret).
 fn fn_nslots(fnode) {
@@ -547,7 +551,9 @@ fn call_ret_type(g, e) {
     if (name_is(p, n, "put8", 4) || name_is(p, n, "put64", 5)) { return 0; }   // no return value
     if (n >= 4 && zcr_strncmp(p, "sys_", 4) == 0 && is_builtin(p, n)) { return 4; }                // → i64
     // alloc is deliberately **not inferred**: it only gives an address, the element width cannot be guessed. To use [i] you must write `*T`.
-    return ret_type_of(g, p, n);
+    let sig = call_sig(g, e);
+    if (sig == 0) { return 0; }
+    return fn_ret(get64(sig + 48));
 }
 
 // The static type of an expression. Returning 0 means "cannot be derived", and is not an error — let [i] / `.` / the
@@ -804,20 +810,33 @@ fn sig_add(g, f) {
         g_fail(g, line, "too many functions (limit 1024)");
     }
     let e = get64(g + 88) + get64(g + 96) * 56;
-    put64(e + 0, p);
-    put64(e + 8, n);
-    put64(e + 16, n_kids(f));
-    put64(e + 24, fn_nslots(f));
-    put64(e + 32, str_new(GH(g), p, n));
-    put64(e + 40, fn_is_unsafe(f));
-    put64(e + 48, f);
+    sig_fill(g, e, f);
     put64(slot, e);
     put64(g + 96, get64(g + 96) + 1);
-    return 0;
+    return e;
 }
 
 fn sig_slot(g, p, n) {
     return get64(sig_index(g, p, n));
+}
+
+// A transient signature uses the same ABI contract as a published one.
+fn sig_fill(g, e, f) {
+    put64(e, n_name(f));
+    put64(e + 8, n_namelen(f));
+    put64(e + 16, n_kids(f));
+    put64(e + 24, fn_nslots(f));
+    if (n_kind(f) == FN_TEMPLATE) {
+        // The low nibble of a concrete scalar code is its unique key.
+        let table = halloc(GH(g), 16 * 8);
+        zcr_memset(table, 0, 16 * 8);
+        put64(e + 32, table);
+    } else {
+        put64(e + 32, str_new(GH(g), n_name(f), n_namelen(f)));
+    }
+    put64(e + 40, fn_is_unsafe(f));
+    put64(e + 48, f);
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -880,7 +899,7 @@ fn c_try(g, x, out) {
     }
 
     if (k == 33) {                       // sizeof(T): a compile-time constant
-        put64(out, type_size(g, n_blob(x), n_line(x)));
+        put64(out, type_size(g, sizeof_node_type(g, x), n_line(x)));
         return 1;
     }
 
@@ -953,6 +972,19 @@ fn c_unfound(g, x) {
     return 0;
 }
 
+// A sizeof node has no name. Its two spare words hold the resolved type
+// and its lowering epoch (+1 leaves zero as the empty marker). Every check
+// or emitted specialization has a unique epoch, including reused scratch IR.
+// Keep the parsed type in +56: each new instance must resolve it from source.
+fn sizeof_node_type(g, x) {
+    let epoch = get64(g + 272) + 1;
+    if (get64(x + 16) == epoch) { return get64(x + 24); }
+    let tc = resolve_bound(g, n_blob(x));
+    put64(x + 16, epoch);
+    put64(x + 24, tc);
+    return tc;
+}
+
 // Validate both branches, even when c_try short-circuits the value.
 // A type uses top-level constants, never runtime bindings, calls or loads.
 fn check_bound_expr(g, x) {
@@ -961,7 +993,7 @@ fn check_bound_expr(g, x) {
     if (k == 33) {
         // Resolve the type even in a short-circuited branch. Keep the
         // concrete code so c_try need not walk a nested bound twice.
-        put64(x + 56, resolve_bound(g, n_blob(x)));
+        sizeof_node_type(g, x);
         return 0;
     }
     if (k == 15) {
@@ -982,7 +1014,8 @@ fn check_bound_expr(g, x) {
     return 0;
 }
 
-fn resolve_bound(g, tc) {
+fn resolve_bound(g, raw) {
+    let tc = concrete_type(raw, get64(g + 288));
     let x = array_bound_node(get64(g + 208), tc);
     if (x == 0) { return tc; }
     check_bound_expr(g, x);
@@ -2160,7 +2193,7 @@ fn gen_call(g, e, want_dst) {
         return vnew(g, 1, t);
     }
 
-    let sig = sig_slot(g, p, n);
+    let sig = call_sig(g, e);
     if (sig == 0) {
         g_fail_name(g, line, "Undefined function ", p, n, "");
     }
@@ -2179,7 +2212,7 @@ fn gen_call(g, e, want_dst) {
         zcr_eputn(argc);
         g_done(" were provided");
     }
-    let fnode = fn_node_of(g, p, n);
+    let fnode = get64(sig + 48);
     let nslots = get64(sig + 24);
     if (n_kind(fnode) == AST_C_IMPORT && !get64(g + 232)) {
         g_fail(g, line, "external C calls require unsafe");
@@ -2536,7 +2569,7 @@ fn gen_expr(g, e) {
 
     if (k == 33) {                       // sizeof(T): a compile-time constant
         let t = new_tmp(g);
-        emit_const(g, t, type_size(g, n_blob(e), n_line(e)));
+        emit_const(g, t, type_size(g, sizeof_node_type(g, e), n_line(e)));
         return vnew(g, 1, t);
     }
 
@@ -3344,7 +3377,12 @@ fn gen_stmt(g, s) {
     if (k == 4) {                        // block: a new scope
         scope_enter(g);
         let saved = get64(g + 232);
-        if (get64(s + 48) != 0) { put64(g + 232, 1); }   // unsafe { ... }
+        if (get64(s + 48) != 0) {                    // unsafe { ... }
+            if (get64(g + 288)) {
+                g_fail(g, n_line(s), "unsafe blocks are not supported in generic functions");
+            }
+            put64(g + 232, 1);
+        }
         var c = n_child(s);
         while (c != 0) {
             gen_stmt(g, c);
@@ -3461,6 +3499,9 @@ fn gen_stmt(g, s) {
     if (k == 9) {                        // return
         let c = n_child(s);
         let rt = get64(g + 216);
+        if (c == 0 && get64(g + 288)) {
+            g_fail(g, n_line(s), "a generic function must return a scalar value");
+        }
         if (get64(g + 136) && (!c || expr_type(g, c) != 4)) {
             g_fail(g, n_line(s), "C export must return an i64 expression");
         }
@@ -3550,11 +3591,10 @@ fn gen_stmt(g, s) {
 // Functions and the program
 // ---------------------------------------------------------------------------
 
-fn gen_fn(g, fnode) {
-    let p = n_name(fnode);
-    let n = n_namelen(fnode);
-    let sig = sig_slot(g, p, n);
+fn gen_concrete_fn(g, sig) {
+    let fnode = get64(sig + 48);
     let f = fn_new(GH(g), get64(sig + 32));
+    put64(g + 272, get64(g + 272) + 1);
     put64(f + 16, fn_nslots(fnode));     // the IR parameter count: a slice parameter takes two slots
     put64(g + 8, f);
     put64(g + 136, n_kind(fnode) == AST_C_EXPORT);
@@ -3596,6 +3636,10 @@ fn gen_fn(g, fnode) {
     while (s != 0) {
         gen_stmt(g, s);
         s = n_sib(s);
+    }
+
+    if (get64(g + 288) && generic_flow(blk) != FLOW_RETURN) {
+        g_fail(g, n_line(fnode), "a generic function must return a value on all paths");
     }
 
     // Every function has to end with a ret. Otherwise "the function ran off the end" would be legal in the IR,
@@ -3678,7 +3722,8 @@ fn gen_program(g, prog) {
     // The first pass: the function signatures. They all have to be collected — a function body may call a function defined later.
     var f = n_child(prog);
     while (f != 0) {
-        if (n_kind(f) == 2 || n_kind(f) == AST_C_IMPORT || n_kind(f) == AST_C_EXPORT) {
+        let kind = n_kind(f);
+        if (kind == 2 || kind == FN_TEMPLATE || kind == AST_C_IMPORT || kind == AST_C_EXPORT) {
             if (name_is(n_name(f), n_namelen(f), "main", 4)) {
                 if (c_abi(GH(g))) { g_fail(g, n_line(f), "C host owns main"); }
                 if (is_enum(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return an enum"); }
@@ -3690,7 +3735,7 @@ fn gen_program(g, prog) {
             }
             safe_check_params(g, f);
             sig_add(g, f);
-            if (n_kind(f) != 2) { c_check_decl(g, f); }
+            if (kind == AST_C_IMPORT || kind == AST_C_EXPORT) { c_check_decl(g, f); }
         }
         f = n_sib(f);
     }
@@ -3727,13 +3772,16 @@ fn gen_program(g, prog) {
         f = n_sib(f);
     }
 
-    // The fourth pass: the function bodies
-    f = n_child(prog);
-    while (f != 0) {
-        if (n_kind(f) == 2 || n_kind(f) == AST_C_EXPORT) {
-            gen_fn(g, f);
-        }
-        f = n_sib(f);
+    validate_templates(g);
+    // Append an instance before lowering its body so recursive calls reuse
+    // the same signature. C imports have signatures but never bodies.
+    var idx = 0;
+    while (idx < get64(g + 96)) {
+        let sig = get64(g + 88) + idx * 56;
+        let kind = n_kind(get64(sig + 48));
+        if (kind == FN_INSTANCE) { gen_instance(g, sig); }
+        else if (kind == 2 || kind == AST_C_EXPORT) { gen_concrete_fn(g, sig); }
+        idx = idx + 1;
     }
     return 0;
 }
@@ -3768,7 +3816,7 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     lex(lh);
 
     // The parser state (the layout is in parser.zcr)
-    let p = alloc(80);
+    let p = alloc(112);
     put64(p + 0, get64(lh + 56));
     put64(p + 8, get64(lh + 16));
     put64(p + 16, 0);
@@ -3788,7 +3836,7 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     let prog = parse_program(p, c_abi(h) != 0);
 
     // The lowering state (the layout is at the top of this file)
-    let g = alloc(272);              // +216 return type; +224 safe mode; +232 unsafe context
+    let g = alloc(304);              // +216 return type; +224 safe mode; +232 unsafe context
     put64(g + 0, h);
     put64(g + 8, 0);
     put64(g + 16, 0);
@@ -3827,6 +3875,10 @@ fn cc_front(h, src, n, file, map, safe, measure) {
         i = i + 1;
     }
     put64(g + 264, sig_slots);
+    put64(g + 272, 0);
+    put64(g + 280, 0);
+    put64(g + 288, 0);
+    put64(g + 296, 0);
 
     gen_program(g, prog);
     // Measure on the real lowering path, after every label has been reserved.

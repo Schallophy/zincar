@@ -106,8 +106,11 @@ rem Never expand file contents as a command or path before validation.
 setlocal EnableDelayedExpansion
 set "id="
 set /p "id=" <"!cache!\current" || exit /b 1
-set "bad=!id!"
+rem Keep the value defined while stripping hex digits. If it becomes empty
+rem before f, CMD can expand the next substitution to literal text.
+set "bad=x!id!"
 for %%C in (0 1 2 3 4 5 6 7 8 9 a b c d e f) do set "bad=!bad:%%C=!"
+set "bad=!bad:~1!"
 if defined bad exit /b 1
 if "!id:~63,1!"=="" exit /b 1
 if not "!id:~64!"=="" exit /b 1

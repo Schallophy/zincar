@@ -118,6 +118,23 @@ class Publication(unittest.TestCase):
             published = path.read_bytes()
             self.assertFalse(list(root.glob(path.name + ".*")))
 
+            # A legal hash need not contain f or begin with a specific
+            # digit. Exercise the selector with known complete copies of the
+            # installed pair under deterministic names, then restore current.
+            saved = current.read_bytes()
+            try:
+                for alias in (
+                    "0ab3e86c28b8dbaaea23a92dd33de2874dd3e594166cede53d625ba436220ddb",
+                    "1" * 64,
+                ):
+                    with self.subTest(selector_tag=alias):
+                        if alias != tag:
+                            shutil.copytree(cache / tag, cache / alias)
+                        current.write_bytes(alias.encode("ascii") + b"\r\n")
+                        self.assertEqual(build(), expected)
+            finally:
+                current.write_bytes(saved)
+
             # A failing compile must clean up its assembly and preserve the
             # last runnable image; the normal driver does not need an SDK.
             (root / "broken.zcr").write_text("fn main() i64 { return missing; }\n")
@@ -155,6 +172,17 @@ class Publication(unittest.TestCase):
             smoke["checked_build"](cmd, (example / "zjsonlint.zcr").as_posix(), lint.name, root,
                                    env=env)
             smoke["exercise_lint"](lint, root, root, "Windows source installation", env=env)
+
+            # Run the shared generic fixture with the installed Windows pair.
+            # The checked executable must handle both signed and unsigned
+            # specializations, reusing a generic call inside another template.
+            generic_src = "generics-first.zcr"
+            shutil.copyfile(ROOT / "tests/fixtures" / generic_src, root / generic_src)
+            generic = root / "installed generics.exe"
+            smoke["checked_build"](cmd, generic_src, generic.name, root, env=env)
+            ran = subprocess.run([generic], cwd=root, env=env, capture_output=True, timeout=15)
+            self.assertEqual((ran.returncode, ran.stdout, ran.stderr), (42, b"", b""))
+            print("PASS: Windows source installation: checked generic functions exit 42")
 
             # Exercise the same checked directory search as POSIX, using only
             # the toolchain independently installed in the test checkout.
