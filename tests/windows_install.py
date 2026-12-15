@@ -165,6 +165,15 @@ class Publication(unittest.TestCase):
             scan_smoke = runpy.run_path(str(ROOT / "tests/zscan_smoke.py"))
             scan_smoke["exercise"](scan, root, root, "Windows source installation", env=env)
 
+            # Both examples/zcat.zcr and its library inputs are already in
+            # stage_sources; use the installed pair, not a second bootstrap.
+            cat = root / "installed zcat.exe"
+            smoke["checked_build"](cmd, "examples/zcat.zcr", cat.name, root, env=env)
+            cat_smoke = runpy.run_path(str(ROOT / "tests/zcat_smoke.py"))
+            cat_work = root / "zcat smoke"
+            cat_work.mkdir()
+            cat_smoke["exercise"](cat, cat_work, env=env)
+
             if os.environ.get("ZINCAR_TEST_COFF") == "1":
                 coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
                 coff["verify"](root, cache / tag / TOOLS[0], cache / tag / TOOLS[1])
