@@ -836,6 +836,8 @@ The old form is unchanged, with cargo-style subcommands added:
 ./bin/zincar test  [suite...] [-j N] [--list] [--trust]   # --trust: also run the S10 seed chain
 ```
 
+For apps outside this checkout, see [Working outside the Zincar checkout](docs/external-projects.md).
+
 Omitting `file` searches upwards for `zincar.pkg`, then falls back to `src/main.zcr`. The manifest is line-based
 `key = value` and recognises only `name / entry / opt / target / out`:
 
