@@ -1,6 +1,8 @@
 """Integration smoke through the public Zincar and zjq CLIs."""
+import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -104,11 +106,36 @@ def exercise_lint(exe, cwd, temp, label, env=None):
             f"{label}: lint rejects a second root with exact byte offset")
 
 
+def warm_without_seed_interpreter(temp):
+    exe = temp / "warm zjq"
+    source = "experiments/real-project/zjq.zcr"
+    command = [ZINCAR, "build", source, "-o", exe]
+    subprocess.run(command, cwd=ROOT, check=True)
+    before = exe.stat()
+
+    empty_path = temp / "no interpreters"
+    empty_path.mkdir()
+    env = os.environ.copy()
+    env.pop("PY", None)
+    env["PATH"] = str(empty_path)
+    # Launch the host driver explicitly, but hide all seed interpreter candidates.
+    subprocess.run([sys.executable, *command], cwd=ROOT, env=env, check=True)
+    after = exe.stat()
+    matches((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns),
+            "warm zjq hit needs no seed interpreter and preserves output")
+    exe.unlink()
+    subprocess.run([sys.executable, *command], cwd=ROOT, env=env, check=True)
+    query = subprocess.run([exe, "-c", "-q", ".n", "-"], cwd=ROOT, env=env,
+                           input=b'{"n":42}\n', capture_output=True, check=True)
+    matches(query.stdout, b"42\n", "warm toolchain can compile with no seed interpreter")
+
+
 def main():
     with TemporaryDirectory(prefix="zincar-zjq-smoke-") as tmp:
         temp = Path(tmp)
         command = [ZINCAR, "build"]
         assert_checked_build(command, ROOT, temp, "root")
+        warm_without_seed_interpreter(temp)
         for label, cwd, source in (
             ("root", ROOT, "experiments/real-project/zjq.zcr"),
             ("subdirectory", EXAMPLE, "zjq.zcr"),
