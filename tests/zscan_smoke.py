@@ -71,6 +71,10 @@ def exercise(exe, cwd, temp, label, env=None):
         print(f"PASS: {label}: zscan skips directory junction")
     assert run(text, root.name, work=temp) == (0, expected, b""), label
     assert run("inexistent", root) == (1, b"", b""), label
+    assert run("x" * 4096, root) == (1, b"", b""), label
+    assert run("x" * 4097, root) == (
+        2, b"", b"zscan: search text exceeds 4096 bytes\n"
+    ), label
     assert run("", root / "alpha") == (0, b"a.txt\ncross.txt\ndata.txt\nno-match.txt\n", b""), label
     for args in ((), (text,), (text, ""), (text, root, "extra")):
         usage = run(*args)

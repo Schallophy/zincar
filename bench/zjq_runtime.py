@@ -18,7 +18,7 @@ RSS_PROBE = r"""
 #include <sys/wait.h>
 #include <unistd.h>
 int main(int argc, char **argv) {
-    if (argc != 3) return 2;
+    if (argc < 2) return 2;
     pid_t child = fork();
     if (child < 0) return 2;
     if (child == 0) {
@@ -26,7 +26,7 @@ int main(int argc, char **argv) {
         if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0 ||
             dup2(fd, STDERR_FILENO) < 0) _exit(126);
         close(fd);
-        execl(argv[1], argv[1], "-c", argv[2], (char *)0);
+        execv(argv[1], argv + 1);
         _exit(127);
     }
     int status;
@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
 
 
 def peak_kib(probe, exe, path):
-    return int(subprocess.check_output([probe, exe, str(path)]))
+    return int(subprocess.check_output([probe, exe, "-c", str(path)]))
 
 
 def sample(exe, path, expected):

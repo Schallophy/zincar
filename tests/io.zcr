@@ -11,6 +11,7 @@
 
 include "lib/suite.zcr";
 include "../lib/sliceio.zcr";
+include "../lib/strbytes.zcr";
 
 const CAP = 262144;      // 256 KiB, far above any pipe buffer: io_write_all must loop
 const IOCAP = 1048576;   // compiler stdout / assembler image
@@ -258,6 +259,21 @@ fn main(hp, sp) i64 {
     io_ok(st, "io_write on a closed fd is negative", io_write(ewf, "x") < 0);
     let empty: []u8 = b8[0..0];
     io_ok(st, "an empty slice is 0 bytes, not a syscall", io_read(0, empty) == 0);
+
+    let bytes: [5]u8 = [97, 98, 99, 0, 99];
+    io_ok(st, "str_copy_bytes leaves a short destination and its tail unchanged",
+          str_copy_bytes(bytes[0..2], "abc") == 0 - 34 &&
+          bytes[0] == 97 && bytes[1] == 98 && bytes[4] == 99);
+    io_ok(st, "str_copy_bytes distinguishes empty from null",
+          str_copy_bytes(bytes[0..0], "") == 0 &&
+          str_copy_bytes(bytes[0..5], 0) == 0 - 22);
+    io_ok(st, "str_copy_bytes accepts exact capacity without a terminator",
+          str_copy_bytes(bytes[0..3], "xyz") == 3 && bytes[3] == 0 && bytes[4] == 99);
+    var alias: str = 0;
+    unsafe { alias = ptr(bytes); }
+    io_ok(st, "str_copy_bytes preserves overlapping source bytes",
+          str_copy_bytes(bytes[1..4], alias) == 3 &&
+          bytes[1] == 120 && bytes[2] == 121 && bytes[3] == 122 && bytes[4] == 99);
 
     return tst_summary(st, "S5h");
 }

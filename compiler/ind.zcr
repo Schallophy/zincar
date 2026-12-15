@@ -369,18 +369,21 @@ fn ind_try(h, c, f, l, b) {
     return 0;
 }
 
-fn ind_func(h, c, f) {
+fn ind_func(h, c, f, labels) {
     var budget = 128;
     var changed = 1;
     while (changed != 0 && budget > 0) {
         changed = 0;
+        licm_labels_restart(labels);
         var b = fn_head(f);
         let tail = fn_tail(f);
         while (b != 0) {
-            if (licm_is_ctrl(b)) {
-                var l = licm_find_label(f, b, i_f1(b));
-                if (l == 0 && ik(b) == 8) {
-                    l = licm_find_label(f, b, i_imm(b));
+            let k = ik(b);
+            if (k == 6) { licm_label_remember(labels, b); }
+            else if (k == 7 || k == 8) {
+                var l = licm_label_before(labels, f, b, i_f1(b));
+                if (l == 0 && k == 8) {
+                    l = licm_label_before(labels, f, b, i_imm(b));
                 }
                 if (l != 0 && ind_try(h, c, f, l, b) != 0) {
                     budget = budget - 1;
@@ -397,9 +400,11 @@ fn ind_func(h, c, f) {
 
 fn ind_module(h) {
     let c = alloc(32 + IND_MAX_NODES * 8);
+    let labels = alloc(LICM_LABEL_BYTES);
+    licm_labels_init(labels);
     var f = fns(h);
     while (f != 0) {
-        ind_func(h, c, f);
+        ind_func(h, c, f, labels);
         f = get64(f);
     }
     return 0;
