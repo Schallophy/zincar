@@ -319,7 +319,10 @@ fn mk_scan(st, src) i64 {
 // Stamp strings are NUL-delimited so different argument lists cannot compare equal.
 // Each string is bounded by MK_PATH before it reaches this function.
 fn mk_key(key, cc, as, target, src, cwd, flags, stack) i64 {
-    put64(key, 3 | (flags << 8));
+    // The Linux app pipeline switched text dialects. Invalidate its
+    // previous stamps; other targets still use the version-3 CAS route.
+    let version = 3 + (zcr_strcmp(target, "linux-x86_64") == 0);
+    put64(key, version | (flags << 8));
     if (sys_stat(cc, key + 8) != 0 || sys_stat(as, key + 8 + MK_STAT) != 0) {
         return 0;
     }
@@ -406,18 +409,24 @@ fn main(hp, sp) i64 {
     }
 
     let pid = sys_getpid();
-    let cas = alloc(MK_PATH);
-    mk_temp(cas, out, pid, ".cas");
+    let elf_text = zcr_strcmp(target, "linux-x86_64") == 0;
+    let asm_text = alloc(MK_PATH);
+    if (elf_text) { mk_temp(asm_text, out, pid, ".s"); }
+    else { mk_temp(asm_text, out, pid, ".cas"); }
     let newp = alloc(MK_PATH);
     mk_temp(newp, out, pid, ".new");
     let tf = alloc(256);
     mk_cat(tf, "--target=", target);
 
-    let cargv = alloc(8 * 8);
+    let cargv = alloc(9 * 8);
     put64(cargv + 0, cc);
     put64(cargv + 8, src);
     put64(cargv + 16, tf);
     var narg = 3;
+    if (elf_text) {
+        put64(cargv + narg * 8, "--emit=elf-asm");
+        narg = narg + 1;
+    }
     if ((flags & 1) != 0) {
         put64(cargv + narg * 8, "--opt");
         narg = narg + 1;
@@ -435,22 +444,22 @@ fn main(hp, sp) i64 {
         narg = narg + 1;
     }
     put64(cargv + narg * 8, 0);
-    if (mk_run(cc, cargv, cas, env) != 0) {
-        mk_cleanup(cas);
+    if (mk_run(cc, cargv, asm_text, env) != 0) {
+        mk_cleanup(asm_text);
         return mk_fail("compile failed", src);
     }
 
     let aargv = alloc(4 * 8);
     put64(aargv + 0, as);
-    put64(aargv + 8, cas);
+    put64(aargv + 8, asm_text);
     put64(aargv + 16, tf);
     put64(aargv + 24, 0);
     if (mk_run(as, aargv, newp, env) != 0) {
-        mk_cleanup(cas);
+        mk_cleanup(asm_text);
         mk_cleanup(newp);
-        return mk_fail("assemble failed", cas);
+        return mk_fail("assemble failed", asm_text);
     }
-    mk_cleanup(cas);
+    mk_cleanup(asm_text);
 
     var c = 0;
     unsafe { c = sys_chmod(newp, FILE_RUN); }
