@@ -51,6 +51,31 @@ Use `python --version` to check the interpreter. If you use the Python launcher
 instead, use `py -3` in place of `python`. For usage, run `.\bin\zincar.cmd --help`. The Windows driver supports
 `build` and `stack-report`; run the generated executable directly.
 
+## Values, views, and errors
+
+`let` prevents rebinding. For a local record such as `Point { x: 1 }`,
+`let copy = point;` copies the record's value; a `let` record's fields
+cannot be assigned. By contrast, fixed array bindings share storage on
+assignment, and a slice copies the view, not its elements. For example:
+
+```zincar
+let bytes: [1]u8 = [65];
+let shared = bytes;
+shared[0] = 66; // bytes[0] is now 66
+```
+
+For checked `?` propagation, use `import "std:option";` or
+`import "std:result";` with `--safe`. A carrier imported by a file path or
+declared by your own module still works with explicit `match`; it does not
+enable `?`. The [language spec](../spec/v0.md#checked-early-return-bindings)
+explains which functions and bindings support propagation.
+
+For command-line arguments, the current entry point may receive the
+startup address as `fn main(hp, sp) i64`. Reading it with `zcr_argc` and
+`zcr_argv` requires `unsafe` under `--safe`; a program that does not read
+arguments can keep the argument-free `main` shown above. See
+[zcat](../examples/zcat.zcr) for the current idiom.
+
 ## Read a compiler diagnostic
 
 From the checkout root, save each example as its indicated file and try to

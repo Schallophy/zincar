@@ -82,7 +82,7 @@ def assert_checked_build(command, cwd, temp, label, env=None):
         out_arg = output
     result = checked_build(command, source, out_arg, cwd, env=env, check=False)
     if (result.returncode == 0 or output.exists()
-            or b"safe code cannot be used outside unsafe alloc" not in result.stderr):
+            or b"alloc requires an unsafe context" not in result.stderr):
         raise AssertionError(f"{label}: expected --safe allocation diagnostic: {result.stderr!r}")
     print(f"PASS: {label}: checked build rejects unmarked allocation")
 

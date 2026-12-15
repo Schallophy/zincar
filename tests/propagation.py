@@ -41,7 +41,7 @@ fn main() i64 {
         run(CLI, "build", none, "--safe", "--opt", "--backend=llvm", "-o", exe)
         run(exe, code=42)
         for name, code, diagnostic in (
-            ("numeric", "fn f() option::Option<i64> { let x = 1?; return option::Option<i64>.Some(4); }", "authenticated"),
+            ("numeric", "fn f() option::Option<i64> { let x = 1?; return option::Option<i64>.Some(4); }", "use match for other types"),
             ("cross-family", "fn f() option::Option<i64> { let x = result::Result<i64,i64>.Ok(1)?; return option::Option<i64>.Some(x); }", "same standard carrier"),
             ("fixed", "fn f() result::Result<i64,u8> { let x = result::Result<i64,i8>.Ok(1)?; return result::Result<i64,u8>.Ok(x); }", "match exactly"),
             ("address", 'fn f() result::Result<i64,str> { let x = result::Result<i64,str>.Err("bad")?; return result::Result<i64,str>.Ok(x); }', "integer or bool"),
@@ -51,7 +51,7 @@ fn main() i64 {
             ("var", "fn f() option::Option<i64> { var x = option::Option<i64>.None()?; return option::Option<i64>.Some(x); }", "immutable let"),
             ("for-init", "fn f() option::Option<i64> { for (let x = option::Option<i64>.None()?; false; ) {} return option::Option<i64>.Some(4); }", "? is not allowed in a for initializer"),
             ("non-tail", "fn f() option::Option<i64> { let x = option::Option<i64>.None()? + 1; return option::Option<i64>.Some(x); }", "end of bind"),
-            ("own-lookalike", "enum Option<T> { None, Some(T) } fn f() Option<i64> { let x = Option<i64>.None()?; return Option<i64>.Some(x); }", "authenticated"),
+            ("own-lookalike", "enum Option<T> { None, Some(T) } fn f() Option<i64> { let x = Option<i64>.None()?; return Option<i64>.Some(x); }", "use match for other types"),
             ("borrow", """
 fn f() option::Option<str> {
     var raw:str = 0;

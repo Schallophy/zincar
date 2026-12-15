@@ -150,8 +150,8 @@ fn g_fail_name(g, line, m1, p, n, m2) {
 fn require_unsafe(g, line, what) {
     if (get64(g + 224) != 0 && get64(g + 232) == 0) {
         g_pre(g, line);
-        zcr_eprint("safe code cannot be used outside unsafe ");
         zcr_eprint(what);
+        zcr_eprint(" requires an unsafe context");
         if (get64(g + 288)) { g_done(" (not available in generic functions)"); }
         g_done(" (put inside unsafe { ... } or declare unsafe fn)");
     }
@@ -328,7 +328,7 @@ fn tc_check_lit(g, line, dst, e) i64 {
     zcr_eprint(" does not fit ");
     g_type(dst);
     if (get64(g + 288)) { g_done(tc_hint(g)); }
-    g_done(" (wrap the truncation in unsafe { ... })");
+    g_done(" (use a value that fits or a wider type; use unsafe { ... } only for deliberate truncation)");
     return 0;
 }
 
@@ -1870,7 +1870,7 @@ fn gen_call_sret(g, e, line, size) {
         g_fail_name(g, line, "Undefined function ", p, n, "");
     }
     if (get64(sig + 40) != 0) {
-        require_unsafe(g, line, "unsafe function");
+        require_unsafe(g, line, "calling an unsafe function");
     }
     let want = get64(sig + 16);
     if (n_kids(e) != want) {
@@ -2352,7 +2352,7 @@ fn gen_call(g, e, want_dst) {
         g_fail_name(g, line, "Undefined function ", p, n, "");
     }
     if (get64(sig + 40) != 0) {
-        require_unsafe(g, line, "unsafe function");
+        require_unsafe(g, line, "calling an unsafe function");
     }
     let want = get64(sig + 16);
     let argc = n_kids(e);
@@ -2665,8 +2665,21 @@ fn gen_index_addr(g, e, w) {
 }
 
 // The index of (expr)[i]: the base is an arbitrary expression (member chain, variable), and the width is fixed by its static type.
+fn undefined_var(g, e) {
+    g_pre_at(g, n_line(e), n_varref_col(e));
+    zcr_eprint("undefined variable ");
+    zcr_write_n(2, n_name(e), n_namelen(e));
+    g_done("");
+}
+
 fn index_width_e(g, e) {
-    let c = expr_type(g, n_kid(e, 0));
+    let base = n_kid(e, 0);
+    let c = expr_type(g, base);
+    if (c == 0 && n_kind(base) == 15) {
+        let p = n_name(base);
+        let n = n_namelen(base);
+        if (!find_var(g, p, n) && !gv_find(g, p, n)) { undefined_var(g, base); }
+    }
     if (tc_addr_like(c) == 0) {
         g_fail(g, n_line(e), "Subscript base address is not a pointer/array (write a type annotation first)");
     }
@@ -2792,10 +2805,7 @@ fn gen_expr(g, e) {
             emit_const(g, t, get64(c + 16));
             return vnew(g, 1, t);
         }
-        g_pre_at(g, n_line(e), n_varref_col(e));
-        zcr_eprint("undefined variable ");
-        zcr_write_n(2, n_name(e), n_namelen(e));
-        g_done("");
+        undefined_var(g, e);
     }
 
     if (k == 16) {                       // binary
