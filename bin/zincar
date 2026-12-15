@@ -40,6 +40,7 @@ def usage():
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
         "       zincar run   [file] [--target=T] [--opt] -- [args...]\n"
         "       zincar check [file] [--target=T] [--safe]\n"
+        "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
         "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--opt] > file.s\n"
         "       zincar stack-report [file] [--target=T] [--opt] [--stack=NMiB|compiler|auto]\n"
         "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust]\n"
@@ -850,7 +851,7 @@ def main(argv):
     argv = rest
 
     cmd = "build"
-    if argv and argv[0] in ("build", "run", "check", "stack-report", "emit-elf-asm", "test", "rebootstrap"):
+    if argv and argv[0] in ("build", "run", "check", "stack-report", "emit-elf-asm", "emit-macho-asm", "test", "rebootstrap"):
         cmd = argv.pop(0)
 
     if cmd == "rebootstrap":
@@ -876,7 +877,7 @@ def main(argv):
     while argv:
         a = argv.pop(0)
         if a == "-o":
-            if not argv or cmd in ("stack-report", "emit-elf-asm"):
+            if not argv or cmd in ("stack-report", "emit-elf-asm", "emit-macho-asm"):
                 usage()
             out = argv.pop(0)
         elif a.startswith("--target="):
@@ -952,11 +953,15 @@ def main(argv):
                          % (target, " / ".join(KNOWN_TARGETS)))
         sys.exit(2)
 
+    if cmd == "emit-macho-asm" and (target != "macos-aarch64" or backend != "native"):
+        sys.stderr.write("zincar: emit-macho-asm requires the macOS ARM64 native target\n")
+        sys.exit(2)
+
     if cmd == "emit-elf-asm" and (target != "linux-x86_64" or backend != "native"):
         sys.stderr.write("zincar: emit-elf-asm requires the Linux x86-64 native target\n")
         sys.exit(2)
 
-    if stack_guard and (cmd not in ("build", "run", "emit-elf-asm") or backend != "native"):
+    if stack_guard and (cmd not in ("build", "run", "emit-elf-asm", "emit-macho-asm") or backend != "native"):
         sys.stderr.write("zincar: --stack-guard requires a native build or run\n")
         sys.exit(2)
 
@@ -979,7 +984,7 @@ def main(argv):
     # The compiler itself must run on this host. Cross-emitting Windows code does not mean
     # building (or executing) a Windows compiler.
     tool_target = target
-    if target == "windows-x86_64" or (cmd in ("build", "run", "stack-report", "emit-elf-asm") and backend == "native"):
+    if target == "windows-x86_64" or (cmd in ("build", "run", "stack-report", "emit-elf-asm", "emit-macho-asm") and backend == "native"):
         tool_target = host_target()
         if not tool_target:
             sys.stderr.write("zincar: cannot detect the host toolchain target; cannot build the compiler\n")
@@ -995,6 +1000,10 @@ def main(argv):
         flags.append("--stack=" + stack)
     if stack_guard:
         flags.append("--stack-guard")
+
+    if cmd == "emit-macho-asm":
+        tools.ensure_tools()
+        sys.exit(run([tools.c1, src, "--target=" + target, "--emit=asm"] + flags))
 
     if cmd == "emit-elf-asm":
         tools.ensure_tools()
