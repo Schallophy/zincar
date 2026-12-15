@@ -13,9 +13,10 @@
 // neither has to remember anything across calls. Lowering has to remember a table of variable names, a temporary counter,
 // a string pool — and zincar has no hash tables and no growable containers.
 //
-// So every container here is a "fixed-size array + linear scan":
+// Most containers here are fixed-size linear tables; the module-wide function index is hashed:
 //
 //   Variable table   512 entries, scanned backwards; the first same-named one is the nearest binding (shadowing comes for free)
+//   Function table   bounded hash index over stable signature records and live AST pointers
 //   Scope            a stack that only records the starting index of each level; leaving a scope rewinds nvar
 //   String pool      a linked list of a few dozen to a few hundred symbols; a hash table at this scale only brings bugs
 //
@@ -46,7 +47,7 @@ include "ir.zcr";
 //   +64  sb       starting index per level (SCOPES_MAX × 8)
 //   +72  loops    loop stack (LOOPS_MAX × 16: continue label, break label)
 //   +80  nloop
-//   +88  sigs     function signatures (FNS_MAX × 40)
+//   +88  sigs     function signatures (FNS_MAX × 56)
 //   +96  nsig
 //   +104 syms     linked list of string symbols
 //   +112 symbuf   symbol name scratch (SYM_BYTES)
@@ -67,6 +68,7 @@ include "ir.zcr";
 //   +240 gvars    global variable table (GLOBALS_MAX × 32: name, length, symbol, type)
 //   +248 ngvars
 //   +256 frame    one byte per variable: 1 = its value may point into this frame (--safe returns)
+//   +264 sigidx   function-name hash slots (2 × FNS_MAX pointers)
 //
 // Every capacity comes from limits.zcr. This table used to say 256 / 128 KiB / 1 MiB,
 // while the code had long since changed to 1024 / 64 KiB / 512 KiB — the comment lagging behind the code is where fixed-size arrays
@@ -506,29 +508,17 @@ fn field_of(g, c, p, n, line) {
     return 0;
 }
 
-// Find the function with the same name in the program node and take its declared return type (fn +48).
-fn ret_type_of(g, p, n) {
-    var f = n_child(get64(g + 208));
-    while (f != 0) {
-        if (n_kind(f) == 2 && get64(f + 24) == n &&
-            zcr_strncmp(get64(f + 16), p, n) == 0) {
-            return fn_ret(f);
-        }
-        f = n_sib(f);
-    }
-    return 0;
+// Return the live AST node: the later bounds pass updates its signature in place.
+fn fn_node_of(g, p, n) {
+    let sig = sig_slot(g, p, n);
+    if (sig == 0) { return 0; }
+    return get64(sig + 48);
 }
 
-fn fn_node_of(g, p, n) {
-    var f = n_child(get64(g + 208));
-    while (f != 0) {
-        if (n_kind(f) == 2 && get64(f + 24) == n &&
-            zcr_strncmp(get64(f + 16), p, n) == 0) {
-            return f;
-        }
-        f = n_sib(f);
-    }
-    return 0;
+fn ret_type_of(g, p, n) {
+    let f = fn_node_of(g, p, n);
+    if (f == 0) { return 0; }
+    return fn_ret(f);
 }
 
 // The IR slot count of a function: a slice parameter takes two slots (ptr, len), everything else takes one;
@@ -773,19 +763,38 @@ fn new_lab(g) {
 }
 
 // ---------------------------------------------------------------------------
-// The function signature table. Scan all fn first: a call has to look up the parameter count, and function bodies may refer to each other.
-// ---------------------------------------------------------------------------
-
-// np = the declared parameter count (how many are written in the AST), nslots = the number of IR slots after expansion (a slice takes 2).
-fn sig_add(g, p, n, np, nslots, israw, line) {
-    var s = get64(g + 88);
-    var k = 0;
-    while (s != 0 && k < get64(g + 96)) {
-        let e = s + k * 48;
-        if (get64(e + 8) == n && zcr_strncmp(get64(e), p, n) == 0) {
-            g_fail_name(g, line, "function ", p, n, " duplicate definition");
+// The function signature index is populated before lowering any function body.
+// The 2x slot capacity keeps at least one empty slot even at the function limit.
+// Collisions compare the actual spelling, and no entries are ever removed.
+// FNS_MAX is a power of two; masking handles wrapped hashes without signed modulo.
+fn sig_index(g, p, n) {
+    let mask = FNS_MAX * 2 - 1;
+    var hash = 5381;
+    var i = 0;
+    while (i < n) {
+        hash = hash * 33 + get8(p + i);
+        i = i + 1;
+    }
+    let slots = get64(g + 264);
+    var k = hash & mask;
+    while (1) {
+        let slot = slots + k * 8;
+        let e = get64(slot);
+        if (e == 0 || (get64(e + 8) == n && zcr_strncmp(get64(e), p, n) == 0)) {
+            return slot;
         }
-        k = k + 1;
+        k = (k + 1) & mask;
+    }
+    return 0;
+}
+
+fn sig_add(g, f) {
+    let p = n_name(f);
+    let n = n_namelen(f);
+    let line = n_line(f);
+    let slot = sig_index(g, p, n);
+    if (get64(slot) != 0) {
+        g_fail_name(g, line, "function ", p, n, " duplicate definition");
     }
     if (is_builtin(p, n) != 0) {
         g_fail_name(g, line, "", p, n, " is a built-in function and cannot be defined");
@@ -793,27 +802,21 @@ fn sig_add(g, p, n, np, nslots, israw, line) {
     if (get64(g + 96) >= FNS_MAX) {
         g_fail(g, line, "too many functions (limit 1024)");
     }
-    let e = get64(g + 88) + get64(g + 96) * 48;
+    let e = get64(g + 88) + get64(g + 96) * 56;
     put64(e + 0, p);
     put64(e + 8, n);
-    put64(e + 16, np);
-    put64(e + 24, nslots);
+    put64(e + 16, n_kids(f));
+    put64(e + 24, fn_nslots(f));
     put64(e + 32, str_new(GH(g), p, n));
-    put64(e + 40, israw);
+    put64(e + 40, fn_is_unsafe(f));
+    put64(e + 48, f);
+    put64(slot, e);
     put64(g + 96, get64(g + 96) + 1);
     return 0;
 }
 
 fn sig_slot(g, p, n) {
-    var k = 0;
-    while (k < get64(g + 96)) {
-        let e = get64(g + 88) + k * 48;
-        if (get64(e + 8) == n && zcr_strncmp(get64(e), p, n) == 0) {
-            return e;
-        }
-        k = k + 1;
-    }
-    return 0;
+    return get64(sig_index(g, p, n));
 }
 
 // ---------------------------------------------------------------------------
@@ -3647,8 +3650,7 @@ fn gen_program(g, prog) {
                 }
             }
             safe_check_params(g, f);
-            sig_add(g, n_name(f), n_namelen(f), n_kids(f), fn_nslots(f),
-                    fn_is_unsafe(f), n_line(f));
+            sig_add(g, f);
         }
         f = n_sib(f);
     }
@@ -3770,6 +3772,13 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 240, alloc(GLOBALS_BYTES));
     put64(g + 248, 0);
     put64(g + 256, alloc(VARS_MAX));
+    let sig_slots = alloc(FNS_MAX * 2 * 8);
+    var i = 0;
+    while (i < FNS_MAX * 2) {
+        put64(sig_slots + i * 8, 0);
+        i = i + 1;
+    }
+    put64(g + 264, sig_slots);
 
     gen_program(g, prog);
     // Measure on the real lowering path, after every label has been reserved.

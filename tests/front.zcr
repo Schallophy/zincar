@@ -1568,6 +1568,21 @@ fn main(hp, sp) i64 {
                 }
             }
         }
+        // ab and bA have identical full hashes in the function index.
+        let collide = "include \"$RT\";\nfn main() { zcr_putn(len(ab()) + bA(40)); return 0; }\nfn ab() []u8 { return \"ab\"; }\nfn bA(x: i64) i64 { return x; }\n";
+        if (tst_write_str(p_src, collide, env) != 0) {
+            tst_bad(st, "cannot write the function collision fixture");
+        } else {
+            let got = fv_run_src(st, tc, env, bufs, "function_collision", p_src, p_cas, scratch);
+            if (got >= 0) {
+                let n = tst_trim_nl(obuf, get64(stats + 8));
+                if (tst_eq(obuf, n, "42", 2) != 0) {
+                    tst_ok(st, "colliding forward declarations keep distinct signatures");
+                } else {
+                    tst_bad(st, "function collision: expected 42");
+                }
+            }
+        }
         fv_flush(st, tc, env, bufs);
     }
 
