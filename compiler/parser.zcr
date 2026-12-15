@@ -1511,6 +1511,39 @@ fn enum_check_public_signature(p, f, tc) {
     return 0;
 }
 
+// The chosen parameter node, not its spelling, carries the return-origin mark.
+fn parse_c_borrow_result(p, fnode, nt, rt, uns) {
+    if (uns != 1 || tk_kind(tk(p, 0)) != 3 || !tk_is_text(tk(p, 0), "borrows")) {
+        param_error(p, nt, "C pointer result requires unsafe fn and borrows(parameter)");
+    }
+    adv(p);
+    need_op(p, "(", "(C pointer result origin)");
+    let origin = need_ident(p, "(C pointer result origin)");
+    need_op(p, ")", "(C pointer result origin)");
+    var pn = get64(fnode + 32);
+    while (pn) {
+        if (get64(pn + 24) == tk_len(origin) &&
+            zcr_strncmp(get64(pn + 16), tk_ptr(origin), tk_len(origin)) == 0) {
+            if (get64(pn + 48) != rt) {
+                param_error(p, origin, "borrow origin must be a pointer of the result type");
+            }
+            put64(pn + 56, 1);
+            return 0;
+        }
+        pn = get64(pn + 40);
+    }
+    param_error(p, origin, "unknown borrow origin parameter");
+}
+
+fn c_signature_type(p, binder, kind) {
+    let t = tk(p, 0);
+    if ((kind == AST_C_IMPORT || kind == AST_C_EXPORT) && tk_kind(t) == 3) {
+        if (tk_is_text(t, "f32")) { adv(p); return C_F32; }
+        if (tk_is_text(t, "f64")) { adv(p); return C_F64; }
+    }
+    return signature_type(p, binder);
+}
+
 fn parse_fn(p, uns, decl_kind) {
     let kw = adv(p);                               // "fn"
     let nt = need_ident(p, "(function name)");
@@ -1557,7 +1590,7 @@ fn parse_fn(p, uns, decl_kind) {
             nd_set_name(pn, tk_ptr(pt), tk_len(pt));
             if (at_op(p, ":")) {
                 adv(p);
-                let code = signature_type(p, binder);
+                let code = c_signature_type(p, binder, decl_kind);
                 if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) && c_ptr(code) && uns != 1) {
                     param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
                 }
@@ -1581,7 +1614,7 @@ fn parse_fn(p, uns, decl_kind) {
         if ((kind == AST_C_IMPORT || kind == AST_C_EXPORT) && (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "void"))) {
             adv(p);
             rt = C_VOID;
-        } else { rt = signature_type(p, binder); }
+        } else { rt = c_signature_type(p, binder, decl_kind); }
         enum_check_public_signature(p, nt, rt);
     }
     if (binder && !inferable) {
@@ -1589,6 +1622,9 @@ fn parse_fn(p, uns, decl_kind) {
     }
     if (binder && (rt == 0 || is_slice_code(rt))) {
         param_error(p, nt, "a generic function requires a scalar or applied enum result");
+    }
+    if ((decl_kind == AST_C_EXPORT || decl_kind == AST_C_IMPORT) && c_ptr(rt)) {
+        parse_c_borrow_result(p, fnode, nt, rt, uns);
     }
     // The top bit marks an unsafe fn; the return type is always read through fn_ret.
     put64(fnode + 48, rt | (u << 63));

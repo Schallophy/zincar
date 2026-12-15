@@ -151,7 +151,7 @@ def pointer_emit(work, backend, opt):
                          "--backend=" + backend, *flags])
     if backend == "llvm":
         for want in (b'declare void @"c_bump"(ptr', b'define i32 @"z_view"(ptr',
-                     b'inttoptr i64', b'ptrtoint ptr', b'call void @"c_bump"(ptr'):
+                     b'inttoptr i64', b'ptrtoint ptr', b'define ptr @"z_borrow"', b'call ptr @"c_choose"', b'ret ptr', b'call void @"c_bump"(ptr'):
             assert want in emitted, want
     return emitted
 
@@ -180,9 +180,35 @@ def pointer_errors(work):
     cases = [
         (imp + 'export "C" fn entry(p: *u32) void {}', b"requires unsafe fn"),
         ('extern "C" fn touch(p: *u32) void; ' + z + '{}', b"requires unsafe fn"),
-        ('export "C" unsafe fn entry(p: *u32) *u32 { return p; }', b"or void result"),
+        ('export "C" unsafe fn entry(p: *u32) *u32 { return p; }', b"and borrows(parameter)"),
         ('export "C" unsafe fn entry(p: **u32) void {}', b"or borrowed pointer parameters"),
         ('export "C" unsafe fn entry(p: *bool) void {}', b"or borrowed pointer parameters"),
+        ('export "C" unsafe fn ret(a:*u32,b:*u32) *u32 borrows(a) { return b; }',
+         b"original borrowed parameter or null"),
+        ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { return 0; }',
+         b"original borrowed parameter or null"),
+        ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { let null:i64 = 0; return null; }',
+         b"original borrowed parameter or null"),
+        ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { let b:[1]u32=[]; return ptr(b); }',
+         b"expected a borrowed C import"),
+        ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { if (1) { let a:i64=0; return a; } return a; }',
+         b"original borrowed parameter or null"),
+        ('export "C" unsafe fn ret(a:*i32) *u32 borrows(a) { return null; }',
+         b"pointer of the result type"),
+        ('export "C" unsafe fn ret(a:*u32) *u32 borrows(b) { return null; }',
+         b"unknown borrow origin parameter"),
+        ('extern "C" unsafe fn get(a:*u32) *u32 borrows(a); ' + z + '{ let x = get(p); }',
+         b"only available through checked tail forwarding"),
+        ('extern "C" unsafe fn get(a:*u32) *u32 borrows(a); '
+         'export "C" unsafe fn ret(a:*u32,b:*u32) *u32 borrows(a) { return get(b); }',
+         b"must borrow the original export result parameter"),
+        ('extern "C" unsafe fn get(a:*u32) *u32 borrows(a); '
+         'export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { let b:[1]u32=[]; return get(ptr(b)); }',
+         b"must borrow the original export result parameter"),
+        ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) {}',
+         b"may not fall through"),
+        ('export "C" unsafe fn ret(a:*u32) *u32 borrows(a) { return; }',
+         b"original borrowed parameter or null"),
         (imp + z + '{ touch(0); }', expected),
         (imp + z + '{ let wrong: *u32 = 42; touch(wrong); }', expected),
         (imp + z + '{ let a: [1]i32 = []; touch(ptr(a)); }', expected),
@@ -206,6 +232,70 @@ def pointer_errors(work):
             run(work, [DRIVER, "emit-c-abi", f, "--backend=" + backend],
                 reject=True, message=message)
     print("C borrowed pointer origin, scope and unsupported types: PASS")
+
+
+def float_bridge(work, opt, emit_only=False):
+    flags = ["--opt"] if opt else []
+    src = SRC / "float_bridge.zcr"
+    args = [DRIVER, "emit-c-abi", src, "--safe", *flags]
+    for backend in ("native", "llvm"):
+        out = run(work, [*args, "--backend=" + backend])
+        obj = work / ("float_bridge.s" if backend == "native" else "float_bridge.ll")
+        if backend == "native":
+            assert all(x in out for x in (b"movd xmm0, eax", b"movq xmm0, rax",
+                                          b"movd eax, xmm7", b"mov [rsp+", b"call c_mix"))
+        else:
+            assert all(x in out for x in (b'declare float @"c_f32"(float', b'define double @"z_round64"(double',
+                                          b'bitcast i32', b'trunc i64', b'zext i32', b'call double'))
+        if emit_only:
+            continue
+        obj.write_bytes(out)
+        assemble = ["as", "--64"] if backend == "native" else [CLANG, "-c", "-O2" if opt else "-O0"]
+        run(work, [*assemble, obj, "-o", "float_bridge.o"])
+        for cc in dict.fromkeys((CC, CLANG)):
+            for level in ("-O0", "-O2"):
+                run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", level, "-no-pie",
+                           SRC / "float_bridge.c", "float_bridge.o", "-o", "float_bridge"])
+                run(work, [work / "float_bridge"])
+        print(backend, "C float transport and mixed register/stack:", "opt" if opt else "plain", "PASS")
+
+
+def native_float_symbol(work):
+    # Object-only: C identifiers that spell Intel registers must remain symbols.
+    src = work / "float_symbols.zcr"
+    src.write_text('extern "C" fn r10(x:f32) f32;\n'
+                   'export "C" fn r11(x:f32) f32 { unsafe { return r10(x); } }\n')
+    asm = work / "float_symbols.s"
+    asm.write_bytes(run(work, [DRIVER, "emit-c-abi", src, "--backend=native"]))
+    run(work, ["as", "--64", asm, "-o", "float_symbols.o"])
+    symbols = run(work, ["nm", "-g", "float_symbols.o"]).splitlines()
+    assert {tuple(line.split()[-2:]) for line in symbols} == {(b"U", b"r10"), (b"T", b"r11")}
+    relocs = run(work, ["readelf", "-rW", "float_symbols.o"]).splitlines()
+    assert any(b"R_X86_64_PLT32" in line.split() and b"r10" in line.split() for line in relocs)
+    print("Native float C names: direct external symbol relocation PASS")
+
+
+def float_errors(work):
+    bad = work / "bad-float.zcr"
+    cases = [
+        ('export "C" fn z(x:f32) f32 { return 0; }', b"original parameter of the exact type"),
+        ('export "C" fn z(x:f32) f64 { return x; }', b"original parameter of the exact type"),
+        ('export "C" fn z(x:f32) i64 { return x + 1; }', b"cannot be used as an ordinary Zincar value"),
+        ('export "C" fn z(x:f32) i64 { let y = x; return 0; }', b"cannot be used as an ordinary Zincar value"),
+        ('export "C" fn z(x:f32) i64 { return x == x; }', b"cannot be used as an ordinary Zincar value"),
+        ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) f32 { return c(x); }',
+         b"unsafe same-type C tail call"),
+        ('extern "C" fn c(x:f32) f32; export "C" fn z(x:i64) f32 { unsafe { return c(x); } }',
+         b"original parameter of the exact type"),
+        ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) i64 { unsafe { let y = c(x); } return 0; }',
+         b"requires direct C export return"),
+        ('fn ordinary(x:f32) i64 { return 0; } export "C" fn z() i64 { return 0; }', b"Unknown type"),
+        ('export "C" fn z(x:*f32) i64 { return 0; }', b"Unknown type"),
+    ]
+    for source, message in cases:
+        bad.write_text(source)
+        for backend in ("native", "llvm"):
+            run(work, [DRIVER, "emit-c-abi", bad, "--backend=" + backend], reject=True, message=message)
 
 
 def hosted_emit(work):
@@ -301,6 +391,7 @@ if __name__ == "__main__":
         if args.emit_only:
             pointer_emit(work, "native", False)
             pointer_emit(work, "llvm", False)
+            float_bridge(work, False, True)
             raise SystemExit(0)
         run(work, ["as", "--64", SRC / "entry_align.S", "-o", "entry_align.o"])
         (work / "incomplete.c").write_text("int main(void) { return 0; }\n")
@@ -314,3 +405,7 @@ if __name__ == "__main__":
                 pointer_linked(work, backend, opt)
         errors(work)
         pointer_errors(work)
+        float_bridge(work, False)
+        float_bridge(work, True)
+        native_float_symbol(work)
+        float_errors(work)

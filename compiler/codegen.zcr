@@ -1258,8 +1258,84 @@ fn scope_leave(g) {
 // tag2/num2 are the slice's second value slot (the length). Scalars pass 0, 0.
 const C_BORROW_PARAM = 3;
 const C_BORROW_ARRAY = 4;
+const C_BORROW_ORIGIN = 5;
 
-fn c_borrow_param(b) { return b && get64(b + 48) == C_BORROW_PARAM; }
+fn c_borrow_param(b) {
+    return b && (get64(b + 48) == C_BORROW_PARAM || get64(b + 48) == C_BORROW_ORIGIN);
+}
+
+// Tail forwarding is the only place that can read an imported pointer result.
+fn c_float_arg(g, a, tc) {
+    let b = c_named_binding(g, a);
+    if (!b || get64(b + 32) != (0 - 1) || get64(b + 40) != tc) {
+        g_fail(g, n_line(a), "C float requires an original parameter of the exact type");
+    }
+    return vnew(g, get64(b + 16), get64(b + 24));
+}
+
+fn c_return_float(g, e, rt, line) {
+    if (!e) { g_fail(g, line, "missing C float result"); }
+    if (n_kind(e) != 18) { return emit_ret(g, c_float_arg(g, e, rt)); }
+    let sig = sig_slot(g, n_name(e), n_namelen(e));
+    if (!sig || !get64(g + 232)) {
+        g_fail(g, line, "C float result requires an unsafe same-type C tail call");
+    }
+    let f = get64(sig + 48);
+    if (n_kind(f) != AST_C_IMPORT || fn_ret(f) != rt || n_kids(e) != get64(sig + 16)) {
+        g_fail(g, line, "C float result requires an unsafe same-type C tail call");
+    }
+    let n = get64(sig + 24);
+    let args = gen_args_fn(g, e, f, n, -1);
+    let dst = new_tmp(g);
+    emit_call(g, dst, get64(sig + 32), args, n);
+    return emit_ret(g, vnew(g, 1, dst));
+}
+
+fn c_return_import(g, e, line) {
+    let sig = sig_slot(g, n_name(e), n_namelen(e));
+    if (!sig) { g_fail(g, line, "expected a borrowed C import"); }
+    let f = get64(sig + 48);
+    if (n_kind(f) != AST_C_IMPORT || fn_ret(f) != get64(g + 216) ||
+        n_kids(e) != get64(sig + 16)) {
+        g_fail(g, line, "expected matching borrowed C import and argument count");
+    }
+    var pn = n_child(f);
+    var arg = n_child(e);
+    while (pn && !n_blob(pn)) { pn = n_sib(pn); arg = n_sib(arg); }
+    if (!pn) { g_fail(g, line, "expected a borrowed C import origin"); }
+    let b = c_named_binding(g, arg);
+    if (!b || get64(b + 48) != C_BORROW_ORIGIN) {
+        g_fail(g, line, "import must borrow the original export result parameter");
+    }
+    let origin = vnew(g, get64(b + 16), get64(b + 24));
+    let n = get64(sig + 24);
+    let args = gen_args_fn(g, e, f, n, -1);
+    let out = new_tmp(g);
+    emit_call(g, out, get64(sig + 32), args, n);
+    let eq = new_tmp(g);
+    emit_binop(g, eq, 15, vnew(g, 1, out), origin);
+    let same = new_lab(g);
+    let other = new_lab(g);
+    emit_br(g, vnew(g, 1, eq), same, other);
+    emit_label(g, same);
+    emit_ret(g, origin);
+    emit_label(g, other);
+    return emit_ret(g, vnew(g, 0, 0));
+}
+
+fn c_return_borrow(g, e, line) {
+    if (!e) { g_fail(g, line, "return the original borrowed parameter or null"); }
+    if (n_kind(e) == 18) { return c_return_import(g, e, line); }
+    let b = c_named_binding(g, e);
+    if (b && get64(b + 48) == C_BORROW_ORIGIN) {
+        return emit_ret(g, vnew(g, get64(b + 16), get64(b + 24)));
+    }
+    if (n_kind(e) == 15 && !b && name_is(n_name(e), n_namelen(e), "null", 4) &&
+        !gv_find(g, n_name(e), n_namelen(e)) && !c_find(g, n_name(e), n_namelen(e))) {
+        return emit_ret(g, vnew(g, 0, 0));
+    }
+    g_fail(g, line, "return the original borrowed parameter or null");
+}
 
 fn c_named_binding(g, e) {
     if (n_kind(e) != 15) { return 0; }
@@ -1743,7 +1819,9 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
         } else {
             let foreign = n_kind(fnode) == AST_C_IMPORT || n_kind(fnode) == AST_C_EXPORT;
             let pt = n_extra(pn);
-            if (foreign && c_ptr(pt)) {
+            if (foreign && c_float(pt)) {
+                put64(base + i * 8, as_temp(g, c_float_arg(g, a, pt)));
+            } else if (foreign && c_ptr(pt)) {
                 put64(base + i * 8, as_temp(g, c_pointer_arg(g, a, pt)));
             } else {
                 if (foreign && !c_int(expr_type(g, a))) {
@@ -2276,6 +2354,13 @@ fn gen_call(g, e, want_dst) {
     }
     let rt = fn_ret(fnode);
     if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
+    if (c_float(rt) && want_dst) {
+        g_fail(g, line, "C float result requires direct C export return");
+    }
+    if (c_ptr(rt) && want_dst &&
+        (n_kind(fnode) == AST_C_EXPORT || n_kind(fnode) == AST_C_IMPORT)) {
+        g_fail(g, line, "C borrowed results are only available through checked tail forwarding");
+    }
     let argv = gen_args_fn(g, e, fnode, nslots, -1);
     var dst = 0 - 1;
     if (want_dst != 0) {
@@ -2656,6 +2741,9 @@ fn gen_expr(g, e) {
     if (k == 15) {                       // variable reference
         let b = find_var(g, n_name(e), n_namelen(e));
         if (b != 0) {
+            if (c_float(get64(b + 40))) {
+                g_fail(g, n_line(e), "C float cannot be used as an ordinary Zincar value");
+            }
             if (c_borrow_param(b)) {
                 g_fail(g, n_line(e), "C borrowed pointer cannot escape its original binding");
             }
@@ -3746,6 +3834,8 @@ fn gen_return(g, s) {
         g_fail(g, n_line(s), "a generic function must return a value");
     }
     if (get64(g + 136)) {
+        if (c_float(rt)) { return c_return_float(g, c, rt, n_line(s)); }
+        if (c_ptr(rt)) { return c_return_borrow(g, c, n_line(s)); }
         if (rt == C_VOID && c) { g_fail(g, n_line(s), "void C export cannot return a value"); }
         if (rt != C_VOID && (!c || !c_int(expr_type(g, c)))) {
             g_fail(g, n_line(s), "C export must return a fixed-width integer expression");
@@ -3830,7 +3920,10 @@ fn gen_concrete_fn(g, sig) {
                 own_set(g, VN(v));
             }
             let b = declare(g, n_name(pn), n_namelen(pn), VT(v), VN(v), -1, tc, 0, 0);
-            if (get64(g + 136) && c_ptr(tc)) { put64(b + 48, C_BORROW_PARAM); }
+            if (get64(g + 136) && c_ptr(tc)) {
+                if (n_blob(pn)) { put64(b + 48, C_BORROW_ORIGIN); }
+                else { put64(b + 48, C_BORROW_PARAM); }
+            }
             i = i + 1;
         }
         pn = n_sib(pn);
@@ -3906,12 +3999,12 @@ fn c_check_decl(g, f) {
         g_fail(g, n_line(f), "reserved C ABI name prefix: _ or zcr_");
     }
     let rt = fn_ret(f);
-    if (!c_int(rt) && rt != C_VOID) {
+    if (!c_int(rt) && rt != C_VOID && !c_ptr(rt) && !c_float(rt)) {
         g_fail(g, n_line(f), "C ABI requires an explicit fixed-width integer or void result");
     }
     var param = n_child(f);
     while (param != 0) {
-        if (!c_int(n_extra(param)) && !c_ptr(n_extra(param))) {
+        if (!c_int(n_extra(param)) && !c_ptr(n_extra(param)) && !c_float(n_extra(param))) {
             g_fail(g, n_line(param), "C ABI requires explicit fixed-width integer or borrowed pointer parameters");
         }
         param = n_sib(param);

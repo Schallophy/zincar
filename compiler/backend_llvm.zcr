@@ -592,6 +592,8 @@ fn ll_sys(g, h, x) {
 fn ll_c_ty(g, tc) {
     if (tc == C_VOID) { bo(g, "void"); }
     else if (c_ptr(tc)) { bo(g, "ptr"); }
+    else if (tc == C_F32) { bo(g, "float"); }
+    else if (tc == C_F64) { bo(g, "double"); }
     else { bo_num(g, "i", c_bits(tc)); }
 }
 
@@ -620,6 +622,36 @@ fn ll_c_signature(g, d, imported) {
     bo(g, ")");
 }
 
+// Float types exist only in C signatures. Preserve their bits across the
+// internal word convention; never convert their numeric values.
+fn ll_c_float_part(g, prefix, i) {
+    bo(g, prefix);
+    if (i >= 0) { bon(g, i); }
+}
+
+fn ll_c_float_convert(g, tc, to_float, src, dst, i) {
+    if (tc == C_F32) {
+        ll_c_float_part(g, "  %fb", i);
+        if (to_float) { bo(g, " = trunc i64 "); }
+        else { bo(g, " = bitcast float "); }
+        ll_c_float_part(g, src, i); bo(g, " to i32\n");
+        ll_c_float_part(g, dst, i);
+        if (to_float) { bo(g, " = bitcast i32 "); }
+        else { bo(g, " = zext i32 "); }
+        ll_c_float_part(g, "%fb", i);
+        if (to_float) { bo(g, " to float\n"); }
+        else { bo(g, " to i64\n"); }
+        return 0;
+    }
+    ll_c_float_part(g, dst, i);
+    if (to_float) { bo(g, " = bitcast i64 "); }
+    else { bo(g, " = bitcast double "); }
+    ll_c_float_part(g, src, i);
+    if (to_float) { bo(g, " to double\n"); }
+    else { bo(g, " to i64\n"); }
+    return 0;
+}
+
 fn ll_c_wrappers(g, h, imported) {
     var d = c_exports(h);
     if (imported) { d = c_imports(h); }
@@ -641,7 +673,9 @@ fn ll_c_wrappers(g, h, imported) {
         }
         for (var i = 0; i < arity; i = i + 1) {
             let tc = c_param(d, i);
-            if (c_bits(tc) != 64) {
+            if (c_float(tc)) {
+                ll_c_float_convert(g, tc, imported, "%c", "  %n", i);
+            } else if (c_bits(tc) != 64) {
                 bo_num(g, "  %n", i); bo(g, " = ");
                 if (c_ptr(tc)) {
                     if (imported) { bo_num(g, "inttoptr i64 %c", i); bo(g, " to ptr"); }
@@ -672,6 +706,14 @@ fn ll_c_wrappers(g, h, imported) {
         if (rt == C_VOID) {
             if (imported) { bo(g, "  ret i64 0\n"); }
             else { bo(g, "  ret void\n"); }
+        } else if (c_float(rt)) {
+            ll_c_float_convert(g, rt, !imported, "%r", "  %v", -1);
+            if (imported) { bo(g, "  ret i64 %v\n"); }
+            else { bo(g, "  ret "); ll_c_ty(g, rt); bo(g, " %v\n"); }
+        } else if (c_ptr(rt) && imported) {
+            bo(g, "  %v = ptrtoint ptr %r to i64\n  ret i64 %v\n");
+        } else if (c_ptr(rt)) {
+            bo(g, "  %v = inttoptr i64 %r to ptr\n  ret ptr %v\n");
         } else if (rb == 64) {
             bo(g, "  ret i64 %r\n");
         } else if (imported) {

@@ -8,6 +8,19 @@ extern uint32_t z_local_to_export(void);
 extern int64_t z_mixed(uint8_t *, int8_t, int64_t, uint16_t, int64_t,
                        int64_t *, uint32_t *, uint32_t *);
 
+extern uint32_t *z_borrow(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                          uint32_t *, uint32_t *);
+
+extern uint32_t *z_forward(int64_t, uint32_t *, uint32_t *);
+static int chose;
+
+uint32_t *c_choose(int64_t mode, uint32_t *other, uint32_t *p) {
+    ++chose;
+    if (mode == 1) return p;
+    if (mode == 2) return other;
+    return NULL;
+}
+
 static int saw_null;
 
 void c_bump(uint32_t *p) {
@@ -35,5 +48,14 @@ int main(void) {
     uint32_t g = 18;
     if (z_mixed(&a, INT8_MIN, -17, UINT16_MAX, 71, &f, &g, &g) != 42 ||
         a != 251 || f != 29 || g != 4900) return 3;
+    if (z_borrow(1,2,3,4,1,6,&g,&p) != &p ||
+        z_borrow(1,2,3,4,0,6,&g,&p) != NULL ||
+        z_borrow(1,2,3,4,1,6,&g,NULL) != NULL) return 4;
+    if (z_forward(1,&p,&g) != &p ||
+        z_forward(0,&p,&g) != NULL ||
+        z_forward(2,&p,&g) != NULL ||
+        z_forward(2,&p,&p) != &p ||
+        z_forward(1,NULL,&g) != NULL ||
+        z_forward(2,NULL,&g) != NULL || chose != 6) return 5;
     return 0;
 }

@@ -899,11 +899,8 @@ fn e_inst(g, f, x) {
             e_ldv(g, argreg(h, i), get64(ap + i * 16), get64(ap + i * 16 + 8));
             i = i + 1;
         }
-        // AT&T register names have a '%' prefix, so even a C function
-        // named "rax" gets a direct relocation, not an indirect register call.
-        if (c_abi(h)) { bo(g, ".att_syntax prefix\n"); }
-        bo_beg(g); bo(g, "call "); bo_sym(g, i_f1(x)); bo_end(g);
-        if (c_abi(h)) { bo(g, ".intel_syntax noprefix\n"); }
+        let name = i_f1(x);
+        e_direct_call(g, name, c_abi(h) && be_c_float_sig(c_sig(h, name)));
         if (pad > 0) {
             bo_beg(g); bo_num(g, "add rsp, ", pad); bo_end(g);   // reclaimed by the caller
         }
@@ -950,7 +947,7 @@ fn e_func(g, f) {
     }
     put64(g + 56, 1);
 
-    bo_sym(g, fn_name(f));
+    e_function_sym(g, fn_name(f));
     bo(g, ":\n");
     ng_check(g, depth);
     bo_beg(g); bo(g, "push rbp"); bo_end(g);
@@ -1008,6 +1005,113 @@ include "backend_windows.zcr";
 //
 // All of them are checked before the first byte is emitted. The Python version builds the whole
 // string first and writes the file at the end, so a failure leaves no half-written file; here the same property comes from checking first and writing later.
+
+fn be_c_float_sig(d) {
+    if (!d) { return 0; }
+    if (c_float(c_ret(d))) { return 1; }
+    for (var i = 0; i < get64(d + 16); i = i + 1) {
+        if (c_float(c_param(d, i))) { return 1; }
+    }
+    return 0;
+}
+
+fn e_c_words(g, name) {
+    bo(g, ".Lzcr.cabi.words."); bo_sym(g, name);
+}
+
+fn e_function_sym(g, name) {
+    let h = get64(g);
+    if (c_abi(h) && be_c_float_sig(c_sig(h, name))) { e_c_words(g, name); }
+    else { bo_sym(g, name); }
+}
+
+// AT&T register names require '%', so any C identifier still denotes a
+// direct symbol, even when its spelling matches a register in Intel syntax.
+fn e_direct_call(g, name, words) {
+    let hosted = c_abi(get64(g));
+    if (hosted) { bo(g, ".att_syntax prefix\n"); }
+    bo_beg(g); bo(g, "call ");
+    if (words) { e_c_words(g, name); } else { bo_sym(g, name); }
+    bo_end(g);
+    if (hosted) { bo(g, ".intel_syntax noprefix\n"); }
+}
+
+// At the real SysV boundary, INTEGER and SSE consume separate register banks.
+// Inside the module every argument is still a GP word. Stage both sides through
+// frame slots to avoid parallel-register move hazards. Location 16+n is the
+// nth overflow slot, in source order regardless of class.
+fn e_c_locations(d, table, words) {
+    var gp = 0;
+    var fp = 0;
+    var stack = 0;
+    for (var i = 0; i < get64(d + 16); i = i + 1) {
+        var loc = 16 + stack;
+        if (!words && c_float(c_param(d, i))) {
+            if (fp < 8) { loc = 8 + fp; fp = fp + 1; }
+        } else if (gp < NREG_ARGS) { loc = gp; gp = gp + 1; }
+        if (loc >= 16) { stack = stack + 1; }
+        put64(table + 8 * i, loc);
+    }
+    return stack;
+}
+
+fn e_c_lane(g, tc, loc, into_xmm) {
+    let narrow = tc == C_F32;
+    bo_beg(g); bo(g, tsel(narrow, "movd ", "movq "));
+    if (into_xmm) {
+        bo_num(g, "xmm", loc); bo(g, tsel(narrow, ", eax", ", rax"));
+    } else {
+        bo(g, tsel(narrow, "eax, xmm", "rax, xmm")); bon(g, loc);
+    }
+    bo_end(g);
+}
+
+fn e_c_shims(g, first, imported) {
+    var d = first;
+    while (d) {
+        if (be_c_float_sig(d)) {
+            let h = get64(g);
+            let name = get64(d + 8);
+            let n = get64(d + 16);
+            let before = alloc(8 * IR_ARGS_MAX);
+            let after = alloc(8 * IR_ARGS_MAX);
+            e_c_locations(d, before, imported);
+            let stack = e_c_locations(d, after, !imported);
+            if (imported) { e_c_words(g, name); } else { bo_sym(g, name); }
+            bo(g, ":\n    push rbp\n    mov rbp, rsp\n");
+            bo_beg(g); bo_num(g, "sub rsp, ", align16(8 * (n + stack))); bo_end(g);
+            for (var i = 0; i < n; i = i + 1) {
+                let loc = get64(before + 8 * i);
+                let tc = c_param(d, i);
+                if (loc < 8) {
+                    bo_beg(g); bo(g, "mov rax, "); bo(g, argreg(h, loc)); bo_end(g);
+                } else if (loc < 16) { e_c_lane(g, tc, loc - 8, 0); }
+                else {
+                    bo_beg(g);
+                    bo_num(g, tsel(tc == C_F32, "mov eax, [rbp+", "mov rax, [rbp+"),
+                           16 + 8 * (loc - 16)); bo(g, "]"); bo_end(g);
+                }
+                bo_beg(g); bo_num(g, "mov [rbp-", 8 * (i + 1)); bo(g, "], rax"); bo_end(g);
+            }
+            for (var i = 0; i < n; i = i + 1) {
+                let loc = get64(after + 8 * i);
+                let tc = c_param(d, i);
+                bo_beg(g); bo_num(g, "mov rax, [rbp-", 8 * (i + 1)); bo(g, "]"); bo_end(g);
+                if (loc < 8) {
+                    bo_beg(g); bo(g, "mov "); bo(g, argreg(h, loc)); bo(g, ", rax"); bo_end(g);
+                } else if (loc < 16) { e_c_lane(g, tc, loc - 8, 1); }
+                else {
+                    bo_beg(g); bo_num(g, "mov [rsp+", 8 * (loc - 16));
+                    bo(g, tsel(imported && tc == C_F32, "], eax", "], rax")); bo_end(g);
+                }
+            }
+            e_direct_call(g, name, !imported);
+            if (c_float(c_ret(d))) { e_c_lane(g, c_ret(d), 0, !imported); }
+            e_epi(g);
+        }
+        d = get64(d);
+    }
+}
 
 fn be_check(h, guard) {
     var mainf = 0;
@@ -1377,7 +1481,11 @@ fn be_run(h, mainf, stack, model, guard) {
     if (is_arm_target(h)) {
         am_emit_module(g, mainf, stack);
     } else {
-        if (c_abi(h)) { e_c_header(g, h); }
+        if (c_abi(h)) {
+            e_c_header(g, h);
+            e_c_shims(g, c_exports(h), 0);
+            e_c_shims(g, c_imports(h), 1);
+        }
         else { e_start(g, mainf, stack); }
         // Account the Win64 wrappers before any user edges in layout mode;
         // real CAS must still put the wrappers after the user functions.

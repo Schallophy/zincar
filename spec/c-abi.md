@@ -69,7 +69,7 @@ this script with
   its exact source spelling: no implicit decoration. No aliases, overloads,
   leading `_`, `zcr_` runtime names or builtin names. Use identifiers valid
   on both sides. A C prototype with no parameters must say `(void)`.
-* Scalar parameters and non-void results are explicit fixed-width integers:
+* Scalar parameters and scalar results are explicit fixed-width integers:
   `i8/i16/i32/i64` and `u8/u16/u32/u64` match the corresponding
   `intN_t` and `uintN_t` types in `<stdint.h>`. Inputs and results use
   their declared low bits; narrow signed values are sign-extended and
@@ -82,7 +82,7 @@ this script with
 * There are no hidden parameters. The declaration limit is `IR_ARGS_MAX`
   (currently 512); local variable, temporary and frame limits still apply.
   A C import always requires an `unsafe` call site, even without `--safe`.
-  Scalar arguments and non-void export returns must have a static
+  Scalar arguments and scalar export returns must have a static
   fixed-width integer type even in `unsafe`; integer width conversions
   follow the ordinary language rules, including truncation in unsafe code.
 * An object linker checks names, **not C signatures**. Keep the corresponding
@@ -136,11 +136,51 @@ a C declaration with the same pointer type. Another accepted argument form is
 `ptr(a)` directly on a `let` binding of an explicitly initialized,
 nonempty fixed array with exactly matching elements; the binding is immutable
 but its elements can be written. Raw pointers from integer casts, aliases,
-pointer arithmetic, strings, slices, pointers to pointers, and pointer results
-are outside this interface. Literal zero is not a C pointer argument; C may
+pointer arithmetic, strings, slices, and pointers to pointers are outside
+this interface. Literal zero is not a C pointer argument; C may
 pass null into Zincar and Zincar may forward that original parameter. These
 restrictions govern the pointer interface, not arbitrary raw arithmetic in
 unrelated `unsafe` code.
+
+
+### Borrowed results from C exports
+
+An unsafe C export can return the original pointer parameter (or null):
+`export "C" unsafe fn select(p: *u32, use_it: i64) *u32 borrows(p) { ... }`.
+The named parameter must have exactly the result pointer type. Return the
+original binding directly, or use `return null;` (only when no in-scope
+variable or constant shadows `null`). Numeric zero, aliases, other arguments,
+address arithmetic and local storage are not accepted as returned pointers. A C caller may only use a non-null
+result while its original supplied storage remains valid, and no ownership
+is transferred. An unsafe C import may also declare `*T borrows(p)`. A C export may return
+that call directly only if the imported origin argument is the export's own
+original result parameter of the same type. Zincar calls C once and compares
+the returned address to the supplied origin: it returns the original pointer
+on equality and null otherwise (including null results and foreign addresses
+that violate the contract). It never dereferences the unrecognized address.
+This check does not verify C storage lifetime or retention. Borrowed call
+results cannot be bound to a new variable, cast, or used as general values.
+
+
+## Floating values: C transport only
+
+On hosted Linux x86-64, both hosted backends support `f32` / `f64`
+in explicit C signatures, corresponding to C `float` / `double`.
+They are contextual signature names, not Zincar numeric types. A float
+parameter may pass unchanged to an exact-type C argument or be the exact-type
+export result. A floating import result may only be used as the direct,
+same-type export return from an explicit unsafe context. No float locals,
+literals, arithmetic, comparisons, casts, FFI callbacks or float pointers
+are added.
+
+LLVM public signatures and calls use real `float` and `double`. Only the
+private shim bitcasts to/from the internal word convention; it does not
+perform numeric conversions. Native wrappers move the same bits through the
+System V SSE register bank or stack and return via XMM0; GP and SSE arguments
+consume independent register banks. Assemble the native translation unit with
+GNU as; this does not change the ordinary bundled backend. Use separately linked C objects, as for the
+integer boundary. The regression covers signed zero, subnormals, infinity,
+quiet-NaN payloads and mixed GP/SSE plus stack arguments.
 
 
 ## Why the scope is this small
@@ -159,7 +199,7 @@ Internal data layout is **not** a C ABI. The current frontend rounds field
 positions to their storage width (at most eight-byte alignment), rounds a
 struct's total size up to eight bytes, passes a slice as two words and uses
 a hidden result address for slices and enums. None of those representations
-crosses this boundary. Strings, floats, callbacks, aggregates and variadics
+crosses this boundary. Strings, callbacks, aggregates and variadics
 still do not cross it.
 
 Current native word-call conventions are implementation facts, not evidence
@@ -167,7 +207,7 @@ of C interoperability on untested targets:
 
 | Target | Current word arguments | Hosted C support |
 |---|---|---|
-| Linux x86-64 | rdi, rsi, rdx, rcx, r8, r9; stack thereafter; rax result | This experiment, native and LLVM |
+| Linux x86-64 | rdi, rsi, rdx, rcx, r8, r9 or xmm0–xmm7; overflow on stack; rax or xmm0 result | This experiment, native and LLVM |
 | macOS x86-64 | Same initial six integer registers | No |
 | macOS arm64 | x0–x7; stack thereafter | No |
 | Windows x86-64 | rcx, rdx, r8, r9; 32-byte shadow space, then stack | No |
