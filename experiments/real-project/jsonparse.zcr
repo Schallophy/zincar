@@ -45,7 +45,8 @@ struct Parser {
     arena: []u8,
     used: i64,
     err_pos: i64,
-    err_kind: i64
+    err_kind: i64,
+    json_numbers: bool
 }
 
 fn err_msg(k: i64) str {
@@ -119,6 +120,14 @@ unsafe fn parse_literal(p: *self::Parser, word: str, wl: i64, tag: i64) *self::N
     return self::new_node(p, tag);
 }
 
+unsafe fn number_digits(p: *self::Parser) bool {
+    let start = p.pos;
+    while (p.pos < len(p.src) && jsonchars::is_digit(p.src[p.pos])) {
+        p.pos = p.pos + 1;
+    }
+    return p.pos != start;
+}
+
 unsafe fn parse_number(p: *self::Parser) *self::Node {
     let start = p.pos;
     if (p.pos < len(p.src) && p.src[p.pos] == 45) {
@@ -144,7 +153,18 @@ unsafe fn parse_number(p: *self::Parser) *self::Node {
     if (p.pos < len(p.src)) {
         let d = p.src[p.pos];
         if (d == 46 || d == 101 || d == 69) {
-            return self::fail(p, self::E_FLOAT, p.pos);
+            if (!p.json_numbers) { return self::fail(p, self::E_FLOAT, p.pos); }
+            if (d == 46) {
+                p.pos = p.pos + 1;
+                if (!self::number_digits(p)) { return self::fail(p, self::E_NUMBER, p.pos); }
+            }
+            if (p.pos < len(p.src) && (p.src[p.pos] == 101 || p.src[p.pos] == 69)) {
+                p.pos = p.pos + 1;
+                if (p.pos < len(p.src) && (p.src[p.pos] == 43 || p.src[p.pos] == 45)) {
+                    p.pos = p.pos + 1;
+                }
+                if (!self::number_digits(p)) { return self::fail(p, self::E_NUMBER, p.pos); }
+            }
         }
     }
     let n = self::new_node(p, self::T_NUM);
@@ -464,7 +484,7 @@ pub enum Result { Ok(*self::Node), Err(i64, str) }
 // Parse exactly one document. The caller owns both buffers; keep them alive
 // and unchanged while using the tree (numbers borrow slices of the input).
 // The arena must be writable and 8-byte aligned. Err carries a byte offset and message.
-pub unsafe fn parse(src: []u8, arena: []u8) self::Result {
+unsafe fn parse_mode(src: []u8, arena: []u8, numbers: bool) self::Result {
     let p: *self::Parser = alloc(sizeof(self::Parser));
     p.src = src;
     p.pos = 0;
@@ -472,6 +492,7 @@ pub unsafe fn parse(src: []u8, arena: []u8) self::Result {
     p.used = 0;
     p.err_pos = 0;
     p.err_kind = 0;
+    p.json_numbers = numbers;
     let root = self::parse_value(p, 0);
     if (root != 0) {
         self::skip_ws(p);
@@ -481,6 +502,10 @@ pub unsafe fn parse(src: []u8, arena: []u8) self::Result {
     return self::Result.Err(p.err_pos, self::err_msg(p.err_kind));
 }
 
+
+pub unsafe fn parse(src: []u8, arena: []u8) self::Result {
+    return self::parse_mode(src, arena, false);
+}
 
 // Unlike Result, this status owns no borrowed tree pointer. Error messages
 // are static literals. The scratch arena never leaves the validation call.
@@ -492,6 +517,26 @@ pub fn validate(src: []u8) self::Validation {
         match (self::parse(src, arena)) {
             case Ok(_) { return self::Validation.Valid(); }
             case Err(offset, message) { return self::Validation.Invalid(offset, message); }
+        }
+    }
+}
+
+// Tag only: no tree escapes, and numeric lexemes are never converted.
+// Keep legacy zjq integer arithmetic and validation behavior separate.
+pub enum Classification { Kind(i64), Malformed() }
+
+// Classification is used for bounded records, not arbitrary whole files.
+// At a 256 KiB input cap, even dense {"":0,...} needs about 6 MiB of nodes.
+// Reserve 6.5 MiB so this path also fits the default hosted ELF stack.
+const CLASSIFY_ARENA_CAP = 6815744;
+
+pub fn classify(src: []u8) self::Classification {
+    if (!jsonchars::utf8_ok(src)) { return self::Classification.Malformed(); }
+    unsafe {
+        let arena: []u8 = alloc(self::CLASSIFY_ARENA_CAP);
+        match (self::parse_mode(src, arena, true)) {
+            case Ok(root) { return self::Classification.Kind(root.tag); }
+            case Err(_, _) { return self::Classification.Malformed(); }
         }
     }
 }

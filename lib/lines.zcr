@@ -1,0 +1,50 @@
+// Buffered line input: caller owns the two-word cursor and both byte buffers.
+// Initialize cursor to [0, 0], then keep scratch and descriptor unchanged.
+include "sliceio.zcr";
+
+enum BufferLine { End(), Line(i64), Overlong(), Failed(i64) }
+
+// Copies one physical line without LF; CR stays in the data. A full output
+// buffer is valid, but overlong lines are consumed through LF before returning.
+fn read_buffered_line(fd: i64, cursor: []i64, scratch: []u8, out: []u8) BufferLine {
+    if (len(cursor) != 2 || len(scratch) == 0 || len(out) == 0) {
+        return BufferLine.Failed(-22);
+    }
+    var pos = cursor[0];
+    var end = cursor[1];
+    if (pos < 0 || pos > end || end > len(scratch)) { return BufferLine.Failed(-22); }
+    var used = 0;
+    var over = false;
+    while (1) {
+        if (pos == end) {
+            cursor[0] = pos;
+            let got = io_read(fd, scratch);
+            if (got == -4) { continue; }
+            if (got < 0) { return BufferLine.Failed(got); }
+            pos = 0;
+            end = got;
+            cursor[0] = 0;
+            cursor[1] = end;
+            if (got == 0) {
+                if (over) { return BufferLine.Overlong(); }
+                if (used != 0) { return BufferLine.Line(used); }
+                return BufferLine.End();
+            }
+        }
+        while (pos < end) {
+            let c = scratch[pos];
+            pos = pos + 1;
+            if (c == 10) {
+                cursor[0] = pos;
+                cursor[1] = end;
+                if (over) { return BufferLine.Overlong(); }
+                return BufferLine.Line(used);
+            }
+            if (used < len(out)) {
+                out[used] = c;
+                used = used + 1;
+            } else { over = true; }
+        }
+    }
+    return BufferLine.End();
+}

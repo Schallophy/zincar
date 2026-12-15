@@ -1,0 +1,70 @@
+// JSON Lines validity and top-level value counts; input is always stdin.
+include "../../lib/lines.zcr";
+include "../../lib/writer.zcr";
+import "jsonparse.zcr";
+
+const LINE_CAP = 262144;
+
+fn blank(line: []u8) bool {
+    for (var i = 0; i < len(line); i = i + 1) {
+        let c = line[i];
+        if (c != 9 && c != 13 && c != 32) { return false; }
+    }
+    return true;
+}
+
+fn field(out: []u8, name: str, count: i64) {
+    wr_str(out, name);
+    wr_num(out, count);
+}
+
+fn main() i64 {
+    let readbuf: [32768]u8 = [];
+    let line: [LINE_CAP]u8 = [];
+    let cursor: [2]i64 = [];
+    let counts: [7]i64 = [];
+    var valid = 0;
+    var blanks = 0;
+    var invalid = 0;
+    var overlong = 0;
+    var done = false;
+    while (!done) {
+        match (read_buffered_line(0, cursor[0..2], readbuf[0..32768], line[0..LINE_CAP])) {
+            case End() { done = true; }
+            case Overlong() { overlong = overlong + 1; }
+            case Failed(_) {
+                io_write_line(2, "zjsonl: input read failed");
+                return 2;
+            }
+            case Line(n) {
+                let data = line[0..n];
+                if (blank(data)) {
+                    blanks = blanks + 1;
+                } else {
+                    match (jsonparse::classify(data)) {
+                        case Kind(tag) { counts[tag] = counts[tag] + 1; valid = valid + 1; }
+                        case Malformed() { invalid = invalid + 1; }
+                    }
+                }
+            }
+        }
+    }
+    let buf: [512]u8 = [];
+    let out = buf[0..512];
+    wr_init(out, 1);
+    field(out, "{\"lines\":", valid + blanks + invalid + overlong);
+    field(out, ",\"valid\":", valid);
+    field(out, ",\"blank\":", blanks);
+    field(out, ",\"invalid\":", invalid);
+    field(out, ",\"too_long\":", overlong);
+    field(out, ",\"null\":", counts[jsonparse::T_NULL]);
+    field(out, ",\"boolean\":", counts[jsonparse::T_FALSE] + counts[jsonparse::T_TRUE]);
+    field(out, ",\"number\":", counts[jsonparse::T_NUM]);
+    field(out, ",\"string\":", counts[jsonparse::T_STR]);
+    field(out, ",\"array\":", counts[jsonparse::T_ARR]);
+    field(out, ",\"object\":", counts[jsonparse::T_OBJ]);
+    wr_str(out, "}\n");
+    wr_flush(out);
+    if (invalid != 0 || overlong != 0) { return 1; }
+    return 0;
+}
