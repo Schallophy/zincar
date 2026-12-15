@@ -2,6 +2,7 @@ name: Linux x86-64
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -21,10 +22,33 @@ jobs:
         with:
           python-version: '3.9'
 
-      - name: Install toolchain
+      - name: Ensure Linux toolchain
+        shell: bash
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang file binutils
+          tools_usable() {
+            local tool
+            for tool in "$@"; do
+              if ! command -v "$tool" >/dev/null || ! "$tool" --version >/dev/null 2>&1; then
+                printf 'Tool missing or unusable: %s\n' "$tool"
+                return 1
+              fi
+            done
+          }
+
+          packages=()
+          if ! tools_usable clang; then packages+=(clang); fi
+          if ! tools_usable file; then packages+=(file); fi
+          if ! tools_usable as ld readelf objdump; then packages+=(binutils); fi
+
+          if (( ${#packages[@]} == 0 )); then
+            echo 'Using the toolchain already installed on the runner.'
+          else
+            printf 'Installing missing toolchain packages: %s\n' "${packages[*]}"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+            hash -r
+            tools_usable clang file as ld readelf objdump
+          fi
 
       - name: Versions
         run: |
@@ -36,6 +60,12 @@ jobs:
 
       - name: Linux shared ELF assembly
         run: python3 -I -B tests/elf_asm_compat.py --self-build .build/test/zincar1 .build/test/zincar-as
+
+      - name: Linux native driver standard assembly
+        run: |
+          driver="$RUNNER_TEMP/zincar-shared-elf-driver"
+          ./bin/zincar build tools/mkexe.zcr -o "$driver"
+          python3 -I -B tests/linux_elf_driver.py "$driver" .build/test/zincar1 .build/test/zincar-as
 
       - name: Named-module JSON CLI smoke
         run: python3 tests/zjq_smoke.py

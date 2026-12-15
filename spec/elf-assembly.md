@@ -15,8 +15,10 @@ This is a shared subset, not an implementation of all GNU assembler syntax.
 The compiler emits a standalone non-PIE program with its own entry point; it
 does not need libc. Global declarations, `.text`, `.data`, destination
 widths and explicit absolute symbol immediates use interoperable spellings.
-The default build and the source-only bootstrap still use CAS; their
-historical inputs remain unchanged. macOS and Windows are not migrated.
+Linux x86-64 `zincar build` and `zincar run` use this shared assembly with
+bundled `zincar-as`; they do not invoke Clang or the system linker. The
+low-level compiler default and the source-only bootstrap still use CAS.
+The historical inputs and the macOS/Windows build routes are unchanged.
 
 For testing independent references, `zincar-as main.s --source=support.s`
 accepts one additional Linux x86-64 source. The primary must place `_start`

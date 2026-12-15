@@ -43,10 +43,13 @@ fn ng_fatal(g, setup) {
     bo(g, ng_fail_symbol(setup)); bo(g, ":\n");
     if (is_windows(h)) {
         // Abandon the Zincar frames before any push, call or API shadow write.
-        bo(g, "    mov rsp, r14\n    mov ecx, -12\n    callimp GetStdHandle\n");
-        bo(g, "    mov rcx, rax\n    mov rdx, "); bo(g, msg); bo(g, "\n    mov r8d, "); bon(g, len);
-        bo(g, "\n    lea r9, [rsp+40]\n    mov [rsp+32], 0\n    callimp WriteFile\n");
-        bo(g, "    mov ecx, "); bon(g, code); bo(g, "\n    callimp ExitProcess\n");
+        bo(g, "    mov rsp, r14\n    mov ecx, -12\n"); e_win_call(g, "GetStdHandle");
+        bo(g, "    mov rcx, rax\n");
+        if (elf_text(g)) { bo(g, "    movabs rdx, OFFSET "); }
+        else { bo(g, "    mov rdx, "); }
+        bo(g, msg); bo(g, "\n    mov r8d, "); bon(g, len);
+        bo(g, "\n    lea r9, [rsp+40]\n    mov "); e_win_qword(g); bo(g, "[rsp+32], 0\n"); e_win_call(g, "WriteFile");
+        bo(g, "    mov ecx, "); bon(g, code); bo(g, "\n"); e_win_call(g, "ExitProcess");
     } else {
         bo(g, "    mov edi, 2\n");
         if (elf_text(g)) { bo(g, "    movabs rsi, OFFSET "); }
