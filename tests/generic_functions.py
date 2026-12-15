@@ -285,7 +285,7 @@ fn extra<T>(x:T) T { if ("temp" == "entry") { return x; } return x; }
     bad("unused_nested", FIRST_OR + "fn latent<T>(xs:[]T, val:i16) T { return first_or(xs, val); }\n" + MAIN,
         "conflicting T at argument 2", "note: checking latent<i8>", "note: inferring first_or declared at")
     bad("bare_return", "fn latent<T>(x:T) T { return; }\n"+MAIN,
-        "a generic function must return a scalar value")
+        "a generic function must return a value")
     bad("flow_fall", "fn latent<T>(x:T) T { if (1) { return x; } }\n"+MAIN,
         "a generic function must return a value on all paths")
     bad("switch_break", "fn latent<T>(x:T) T { switch (1) { case 1 { break; } default { return x; } } }\n"+MAIN,

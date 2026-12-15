@@ -8,7 +8,15 @@ const FN_INSTANCE = 46;                    // synthetic, never parsed from sourc
 fn generic_scalar(c) { return (c >= 1 && c <= 9) || c == STR_TYPE; }
 
 fn concrete_type(code, item) {
-    if (tc_base(code) == TYPE_PARAM && item) { return (code & 256) | item; }
+    if (!item) { return code; }
+    if (tc_base(code) == TYPE_PARAM) { return (code & 256) | item; }
+    if (enum_open(code)) {
+        var first = enum_type_argument(code, 0);
+        var second = enum_type_argument(code, 1);
+        if (first == TYPE_PARAM) { first = item; }
+        if (second == TYPE_PARAM) { second = item; }
+        return enum_code(enum_decl_id(code), first, second);
+    }
     return code;
 }
 
@@ -80,6 +88,36 @@ fn generic_notes(g) {
     return 0;
 }
 
+fn infer_enum_argument(g, actual, pattern) {
+    let src = expr_type(g, actual);
+    if (!enum_instance(src) || enum_open(src) || enum_decl_id(src) != enum_decl_id(pattern)) {
+        g_fail(g, n_line(actual), "generic enum argument has a different nominal type");
+    }
+    let a = enum_type_argument(pattern, 0);
+    let b = enum_type_argument(pattern, 1);
+    let x = enum_type_argument(src, 0);
+    let y = enum_type_argument(src, 1);
+    if (a != TYPE_PARAM && a != x || b != TYPE_PARAM && b != y) {
+        g_fail(g, n_line(actual), "generic enum argument has different fixed type arguments");
+    }
+    if (a == TYPE_PARAM && b == TYPE_PARAM && x != y) {
+        g_fail(g, n_line(actual), "conflicting T in generic enum argument");
+    }
+    if (a == TYPE_PARAM) { return x; }
+    return y;
+}
+
+fn unify_generic_item(g, actual, idx, item, ty) {
+    if (!ty) { return item; }
+    if (item && item != ty) {
+        g_pre(g, n_line(actual));
+        zcr_eprint("conflicting T at argument "); zcr_eputn(idx);
+        zcr_eprint(": expected "); g_type(item);
+        zcr_eprint(", got "); g_type(ty); g_done(".");
+    }
+    return ty;
+}
+
 // Constrain T before checking deferred integer literals as concrete arguments.
 // A bare integer implies i64 only if there is no typed constraint.
 fn infer_generic(g, e, f) {
@@ -121,15 +159,9 @@ fn infer_generic(g, e, f) {
                     g_fail(g, n_line(actual), "T requires a known scalar argument");
                 }
             }
-            if (ty) {
-                if (item && item != ty) {
-                    g_pre(g, n_line(actual));
-                    zcr_eprint("conflicting T at argument "); zcr_eputn(idx);
-                    zcr_eprint(": expected "); g_type(item);
-                    zcr_eprint(", got "); g_type(ty); g_done(".");
-                }
-                item = ty;
-            }
+            item = unify_generic_item(g, actual, idx, item, ty);
+        } else if (enum_open(pattern)) {
+            item = unify_generic_item(g, actual, idx, item, infer_enum_argument(g, actual, pattern));
         }
         formal = n_sib(formal);
         actual = n_sib(actual);

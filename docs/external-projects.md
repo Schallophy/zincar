@@ -66,6 +66,14 @@ receipt matches its initial dependency scan, regardless of traversal order.
 An absent, incomplete, or mismatched receipt leaves a usable executable
 but no reusable cache entry.
 
-The cache described here is the POSIX native driver's, including when it
-cross-emits Windows output. The native Windows `bin/zincar.cmd` launcher
-does not use this artifact cache or supply the POSIX path anchor.
+An installed Windows `bin/zincar.cmd` also caches native builds, without
+Python or another executable on its warm path. It validates the pinned
+generation, tool metadata, build arguments and invocation directory, the
+contents of every file the compiler actually read, and the final PE bytes.
+The image and its optional `.zincar-cache` sidecar are published separately:
+an interrupted build or overlapping writers can leave a cache miss, but
+an unrelated image cannot match the receipt. Old installed tools and
+standalone kits still build without this cache. Windows uses its existing
+path spelling rules; it does not use the POSIX path anchor. Large inputs
+can bypass caching. The receipt is not an atomic multi-file snapshot; edit
+with the build stopped if you need one coherent source revision.

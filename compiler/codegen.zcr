@@ -560,7 +560,7 @@ fn call_ret_type(g, e) {
 // annotation each decide for themselves. Covers literals, variables, binary/unary, calls, subscripts and members.
 fn expr_type(g, e) {
     let k = n_kind(e);
-    if (k == 39) { return n_extra(e); }
+    if (k == 39) { return concrete_type(n_extra(e), get64(g + 288)); }
     if (k == 13) { return 4; }              // integer → i64
     if (k == 33) { return 4; }              // sizeof → i64
     if (k == 14) { return STR_TYPE; }        // string literal marker
@@ -1247,6 +1247,46 @@ fn scope_leave(g) {
 
 // The mut flag is 1 for var, 0 for let and -1 for parameters.
 // tag2/num2 are the slice's second value slot (the length). Scalars pass 0, 0.
+const C_BORROW_PARAM = 3;
+const C_BORROW_ARRAY = 4;
+
+fn c_borrow_param(b) { return b && get64(b + 48) == C_BORROW_PARAM; }
+
+fn c_named_binding(g, e) {
+    if (n_kind(e) != 15) { return 0; }
+    return find_var(g, n_name(e), n_namelen(e));
+}
+
+fn c_pointer_arg(g, a, pt) {
+    let line = n_line(a);
+    if (!get64(g + 232)) { g_fail(g, line, "C borrowed pointer calls require unsafe"); }
+    if (n_kind(a) == 15) {
+        let b = c_named_binding(g, a);
+        if (c_borrow_param(b) && get64(b + 40) == pt) {
+            return vnew(g, get64(b + 16), get64(b + 24));
+        }
+    } else if (n_kind(a) == 18 && n_kids(a) == 1 && name_is(n_name(a), n_namelen(a), "ptr", 3)) {
+        let b = c_named_binding(g, n_child(a));
+        if (b && get64(b + 48) == C_BORROW_ARRAY && expr_type(g, a) == pt) {
+            return gen_ptr(g, a, line);
+        }
+    }
+    g_fail(g, line, "C pointer requires an original same-type parameter or ptr of an initialized fixed array");
+    return 0;
+}
+
+// Borrowed C pointers can only be compared directly to null.
+fn c_pointer_null(g, e, op) {
+    let l = n_kid(e, 0);
+    let r = n_kid(e, 1);
+    var b = 0;
+    if (is_null_lit(r)) { b = c_named_binding(g, l); }
+    if (is_null_lit(l)) { b = c_named_binding(g, r); }
+    if (!c_borrow_param(b)) { return 0; }
+    let t = new_tmp(g);
+    emit_binop(g, t, op, vnew(g, get64(b + 16), get64(b + 24)), vnew(g, 0, 0));
+    return vnew(g, 1, t);
+}
 fn declare(g, p, n, tag, num, mut, tcode, tag2, num2) {
     if (GNV(g) >= VARS_MAX) {
         g_fail(g, get64(g + 176), "Too many variables (limit 512 per function)");
@@ -1693,13 +1733,18 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
             i = i + 2;
         } else {
             let foreign = n_kind(fnode) == AST_C_IMPORT || n_kind(fnode) == AST_C_EXPORT;
-            if (foreign && !c_int(expr_type(g, a))) {
-                g_fail(g, n_line(a), "C call requires fixed-width integer arguments");
+            let pt = n_extra(pn);
+            if (foreign && c_ptr(pt)) {
+                put64(base + i * 8, as_temp(g, c_pointer_arg(g, a, pt)));
+            } else {
+                if (foreign && !c_int(expr_type(g, a))) {
+                    g_fail(g, n_line(a), "C call requires fixed-width integer arguments");
+                }
+                tc_check_arg(g, e, pn, a, ai);
+                var value = gen_expr(g, a);
+                if (foreign) { value = narrow_int(g, pt, value); }
+                put64(base + i * 8, as_temp(g, value));
             }
-            tc_check_arg(g, e, pn, a, ai);
-            var value = gen_expr(g, a);
-            if (foreign) { value = narrow_int(g, n_extra(pn), value); }
-            put64(base + i * 8, as_temp(g, value));
             i = i + 1;
         }
         ai = ai + 1;
@@ -1714,7 +1759,7 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
 fn gen_call_sret(g, e, line, size) {
     let p = n_name(e);
     let n = n_namelen(e);
-    let sig = sig_slot(g, p, n);
+    let sig = call_sig(g, e);
     if (sig == 0) {
         g_fail_name(g, line, "Undefined function ", p, n, "");
     }
@@ -1732,7 +1777,7 @@ fn gen_call_sret(g, e, line, size) {
         zcr_eputn(n_kids(e));
         g_done(" were provided");
     }
-    let fnode = fn_node_of(g, p, n);
+    let fnode = get64(sig + 48);
     let nslots = get64(sig + 24);
     let slot = new_tmp(g);
     emit_alloca(g, slot, size);
@@ -2078,6 +2123,7 @@ fn gen_ptr(g, e, line) {
     if (k == 15) {
         let b = lookup(g, n_name(a), n_namelen(a), line);
         let c = get64(b + 40);
+        if (c_borrow_param(b)) { g_fail(g, line, "C borrowed pointer cannot be extracted"); }
         if (tc_is_slice(c) || tc_addr_like(c)) {
             return vnew(g, get64(b + 16), get64(b + 24));
         }
@@ -2219,9 +2265,10 @@ fn gen_call(g, e, want_dst) {
     if (n_kind(fnode) == AST_C_IMPORT && !get64(g + 232)) {
         g_fail(g, line, "external C calls require unsafe");
     }
+    let rt = fn_ret(fnode);
+    if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
     let argv = gen_args_fn(g, e, fnode, nslots, -1);
     var dst = 0 - 1;
-    let rt = fn_ret(fnode);
     if (want_dst != 0) {
         if (rt == C_VOID) { g_fail(g, line, "void C function does not produce a value"); }
         dst = new_tmp(g);
@@ -2463,6 +2510,12 @@ fn index_width(g, e) {
 fn gen_index_addr_var(g, b, idxnode, w, line) {
     let c = get64(b + 40);
     let base = vnew(g, get64(b + 16), get64(b + 24));
+    if (c_borrow_param(b)) {
+        if (!is_null_lit(idxnode)) {
+            g_fail(g, line, "C borrowed pointer only supports the literal subscript [0]");
+        }
+        return base;
+    }
     let idx = gen_expr(g, idxnode);
     var ix = idx;
     if (tc_is_slice(c)) {
@@ -2529,6 +2582,10 @@ fn gen_index_addr_e(g, e, w) {
         emit_binop(g, a, 1, ptr, off);
         return vnew(g, 1, a);
     }
+    let b = c_named_binding(g, n_kid(e, 0));
+    if (c_borrow_param(b)) {
+        return gen_index_addr_var(g, b, n_kid(e, 1), w, n_line(e));
+    }
     let base = gen_expr(g, n_kid(e, 0));
     let idx = gen_expr(g, n_kid(e, 1));
     var ix = idx;
@@ -2589,6 +2646,9 @@ fn gen_expr(g, e) {
     if (k == 15) {                       // variable reference
         let b = find_var(g, n_name(e), n_namelen(e));
         if (b != 0) {
+            if (c_borrow_param(b)) {
+                g_fail(g, n_line(e), "C borrowed pointer cannot escape its original binding");
+            }
             if (is_enum(get64(b + 40))) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
             if (tc_is_slice(get64(b + 40))) {
                 g_fail_name(g, n_line(e), "", n_name(e), n_namelen(e),
@@ -2634,6 +2694,10 @@ fn gen_expr(g, e) {
             let rz = n_kind(r) == 13 && n_extra(r) == 0;
             var sop = 15;                // ==
             if (name_is(n_name(e), n_namelen(e), "!=", 2)) { sop = 16; }
+            if (get64(g + 136)) {
+                let check = c_pointer_null(g, e, sop);
+                if (check) { return check; }
+            }
             if (lz != 0 && tc_is_string(tr) != 0) {
                 let v = gen_expr(g, r);
                 let t = new_tmp(g);
@@ -2854,6 +2918,9 @@ fn gen_binding(g, s) {
     if (n_kind(init_expr) == 35) {
         let base = bind_slot(g, gen_array_init(g, init_expr, ann));
         let b = declare(g, n_name(s), n_namelen(s), VT(base), VN(base), n_extra(s), ann, 0, 0);
+        if (c_abi(GH(g)) && !n_extra(s) && tc_arr_len(ann) && !tc_depth(ann) && c_int(tc_elem_type(ann))) {
+            put64(b + 48, C_BORROW_ARRAY);
+        }
         frame_set(g, b, 1);
         return 0;
     }
@@ -3512,7 +3579,7 @@ fn gen_stmt(g, s) {
         let c = n_child(s);
         let rt = get64(g + 216);
         if (c == 0 && get64(g + 288)) {
-            g_fail(g, n_line(s), "a generic function must return a scalar value");
+            g_fail(g, n_line(s), "a generic function must return a value");
         }
         if (get64(g + 136)) {
             if (rt == C_VOID && c) { g_fail(g, n_line(s), "void C export cannot return a value"); }
@@ -3639,7 +3706,8 @@ fn gen_concrete_fn(g, sig) {
                 v = narrow_int(g, tc, v);
                 own_set(g, VN(v));
             }
-            declare(g, n_name(pn), n_namelen(pn), VT(v), VN(v), -1, tc, 0, 0);
+            let b = declare(g, n_name(pn), n_namelen(pn), VT(v), VN(v), -1, tc, 0, 0);
+            if (get64(g + 136) && c_ptr(tc)) { put64(b + 48, C_BORROW_PARAM); }
             i = i + 1;
         }
         pn = n_sib(pn);
@@ -3719,8 +3787,8 @@ fn c_check_decl(g, f) {
     }
     var param = n_child(f);
     while (param != 0) {
-        if (!c_int(n_extra(param))) {
-            g_fail(g, n_line(param), "C ABI requires explicit fixed-width integer parameters");
+        if (!c_int(n_extra(param)) && !c_ptr(n_extra(param))) {
+            g_fail(g, n_line(param), "C ABI requires explicit fixed-width integer or borrowed pointer parameters");
         }
         param = n_sib(param);
     }

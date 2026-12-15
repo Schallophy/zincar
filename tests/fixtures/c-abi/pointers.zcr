@@ -1,0 +1,34 @@
+extern "C" unsafe fn c_bump(p: *u32) void;
+extern "C" unsafe fn c_mixed(a: *u8, tag: i8, c: i64, d: u16, e: i64,
+                             f: *i64, g: *u32, h: *u32) i64;
+
+export "C" unsafe fn z_view(p: *u32) u32 {
+    if (0 == p) { return 0; }
+    c_bump(p);
+    p[0] = p[0] + 2;
+    return p[0];
+}
+
+export "C" unsafe fn z_maybe(p: *u32) void {
+    // Forward even NULL; the C callee checks it before dereferencing.
+    c_bump(p);
+}
+
+export "C" fn z_local() u32 {
+    let a: [2]u32 = [40, 7];
+    unsafe { c_bump(ptr(a)); }
+    return a[0];
+}
+
+export "C" fn z_local_to_export() u32 {
+    let a: [1]u32 = [39];
+    unsafe { return z_view(ptr(a)); }
+}
+
+export "C" unsafe fn z_mixed(a: *u8, tag: i8, c: i64, d: u16, e: i64,
+                             f: *i64, g: *u32, h: *u32) i64 {
+    if (a != 0 && f != 0 && a[0] == 250 && f[0] == -45) {
+        return c_mixed(a, tag, c, d, e, f, g, h);
+    }
+    return 0;
+}

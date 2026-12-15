@@ -8,6 +8,18 @@ const SD_PATH = 1024;
 const SD_RECEIPT_FILES = 64;
 const SD_RECEIPT_RECORD = SD_PATH + 32;
 const SD_RECEIPT_CAP = SD_RECEIPT_FILES * SD_RECEIPT_RECORD;
+// Count and digest reject partial receipts even at a record boundary.
+const SD_RECEIPT_HEADER = 40;
+const SD_RECEIPT_WIRE = SD_RECEIPT_HEADER + SD_RECEIPT_CAP;
+
+fn sd_receipt_size(p, n) {
+    if (n <= SD_RECEIPT_HEADER || n > SD_RECEIPT_WIRE) { return 0; }
+    let count = get64(p);
+    if (count <= 0 || count > SD_RECEIPT_FILES) { return 0; }
+    let body = count * SD_RECEIPT_RECORD;
+    if (n != SD_RECEIPT_HEADER + body) { return 0; }
+    return body;
+}
 const SD_SEGMENTS = 512;
 
 fn sd_eq(a, b, n) { return zcr_strncmp(a, b, n) == 0; }

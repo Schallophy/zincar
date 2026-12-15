@@ -159,19 +159,22 @@ if mode == "edit-restore":
         os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
 else:
     code = subprocess.call([{compiler!r}, *sys.argv[1:]])
-if code == 0 and mode in ("missing", "mismatched"):
+if code == 0 and mode in ("missing", "mismatched", "short"):
     receipt = next(a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--source-receipt="))
     path = pathlib.Path(receipt)
     if mode == "missing":
         path.unlink()
     else:
         data = path.read_bytes()
-        path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        if mode == "short":
+            path.write_bytes(data[:40 + 1024 + 32])
+        else:
+            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
 raise SystemExit(code)
 """, encoding="utf-8")
         wrapper.chmod(0o755)
         wrapped = [driver, str(wrapper), assembler, host, "main.zcr", "uncached", "--safe"]
-        for mode in ("missing", "mismatched"):
+        for mode in ("missing", "mismatched", "short"):
             env = {**os.environ, "ZINCAR_TEST_RECEIPT": mode}
             for _ in range(2):
                 proc = subprocess.run(wrapped, cwd=app, env=env, capture_output=True, check=True)

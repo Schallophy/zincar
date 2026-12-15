@@ -1,0 +1,39 @@
+// Report the first byte of a small file as an exit status.
+// An empty file returns 0; a failed read/open returns 1.
+include "../lib/sliceio.zcr";
+import "../lib/option.zcr";
+import "../lib/result.zcr";
+
+fn byte_at(bytes: []u8, index: i64) option::Option<u8> {
+    if (index < 0 || index >= len(bytes)) { return option::Option<u8>.None(); }
+    return option::some(bytes[index]);
+}
+
+fn read_file(path: str, bytes: []u8) result::Result<i64,i64> {
+    var fd = 0;
+    unsafe { fd = sys_open(path, 0); }
+    if (fd < 0) { return result::Result<i64,i64>.Err(fd); }
+    let count = io_read_all(fd, bytes);
+    var close_status = 0;
+    unsafe { close_status = sys_close(fd); }
+    if (count < 0) { return result::Result<i64,i64>.Err(count); }
+    if (close_status < 0) { return result::Result<i64,i64>.Err(close_status); }
+    return result::Result<i64,i64>.Ok(count);
+}
+
+fn main(hp, sp) i64 {
+    var argc = 0;
+    unsafe { argc = zcr_argc(sp); }
+    if (argc != 2) { return 2; }
+    var path: str = "";
+    unsafe { path = zcr_argv(sp, 1); }
+    let storage: [1024]u8 = [];
+    match (read_file(path, storage[0..1024])) {
+        case Err(_) { return 1; }
+        case Ok(n) {
+            let first = byte_at(storage[0..n], 0);
+            if (!option::is_some(first)) { return option::get_or(first, 0); }
+            return option::get_or(first, 0);
+        }
+    }
+}

@@ -41,7 +41,7 @@ The Linux gate `python3 -I -B tests/c_abi_linux.py` requires GNU binutils,
 a C compiler (`CC`, default `cc`) and opaque-pointer Clang (`CLANG`, default
 `clang`). It verifies global and undefined symbols, failure without the C
 definitions, argument order across the register/stack boundary, signed
-extremes, zero-argument calls, and explicit rejection of invalid declarations,
+extremes, zero-argument calls, call-scoped pointer writes and null forwarding, and rejection of invalid declarations,
 calls and targets. For a seven-`i64` call, a test-only prologue-free SysV
 function verifies that entry `rsp % 16` is 8. Both output paths run with
 and without Zincar optimization. The scalar matrix links with both C compilers
@@ -69,7 +69,7 @@ this script with
   its exact source spelling: no implicit decoration. No aliases, overloads,
   leading `_`, `zcr_` runtime names or builtin names. Use identifiers valid
   on both sides. A C prototype with no parameters must say `(void)`.
-* Parameters and non-void results are explicit fixed-width integers:
+* Scalar parameters and non-void results are explicit fixed-width integers:
   `i8/i16/i32/i64` and `u8/u16/u32/u64` match the corresponding
   `intN_t` and `uintN_t` types in `<stdint.h>`. Inputs and results use
   their declared low bits; narrow signed values are sign-extended and
@@ -82,7 +82,7 @@ this script with
 * There are no hidden parameters. The declaration limit is `IR_ARGS_MAX`
   (currently 512); local variable, temporary and frame limits still apply.
   A C import always requires an `unsafe` call site, even without `--safe`.
-  Boundary arguments and non-void export returns must have a static
+  Scalar arguments and non-void export returns must have a static
   fixed-width integer type even in `unsafe`; integer width conversions
   follow the ordinary language rules, including truncation in unsafe code.
 * An object linker checks names, **not C signatures**. Keep the corresponding
@@ -97,6 +97,51 @@ this script with
   a recoverable C error. The compiler checks declarations and the immediate
   expression type, not provenance through arbitrary arithmetic or C code.
   Zincar traps or explicit exits can terminate the host process.
+
+## Borrowed pointer parameters
+
+A single pointer to one of the eight fixed-width integers can cross as a
+**nullable, synchronous borrow for the duration of the call**. Both declarations
+with pointer parameters require `unsafe fn`, and Zincar calls must be in an
+unsafe context. For example:
+
+```zincar
+extern "C" unsafe fn c_bump(p: *u32) void;
+
+export "C" unsafe fn z_update(p: *u32) u32 {
+    if (p == 0) { return 0; }
+    c_bump(p);
+    return p[0];
+}
+
+export "C" fn local_value() u32 {
+    let a: [1]u32 = [41];
+    unsafe { c_bump(ptr(a)); }
+    return a[0];
+}
+```
+
+Corresponding C prototypes are `void c_bump(uint32_t *p)` and
+`uint32_t z_update(uint32_t *p)`. When non-null, the pointer must be naturally
+aligned and refer to a live initialized element of the declared type; it must
+be writable if the callee writes. The callee must not free the object, retain the
+pointer after return or access beyond the supplied region. Neither side gets
+ownership, a length, or any non-aliasing guarantee. The compiler cannot verify
+the C caller's storage or check that the C callee honors these rules.
+Zincar code must check for null before dereferencing a parameter if null is possible.
+
+An original, unchanged C export parameter can be compared with literal zero
+or indexed with literal `[0]`. The parameter can also be forwarded unchanged to
+a C declaration with the same pointer type. Another accepted argument form is
+`ptr(a)` directly on a `let` binding of an explicitly initialized,
+nonempty fixed array with exactly matching elements; the binding is immutable
+but its elements can be written. Raw pointers from integer casts, aliases,
+pointer arithmetic, strings, slices, pointers to pointers, and pointer results
+are outside this interface. Literal zero is not a C pointer argument; C may
+pass null into Zincar and Zincar may forward that original parameter. These
+restrictions govern the pointer interface, not arbitrary raw arithmetic in
+unrelated `unsafe` code.
+
 
 ## Why the scope is this small
 
@@ -114,8 +159,8 @@ Internal data layout is **not** a C ABI. The current frontend rounds field
 positions to their storage width (at most eight-byte alignment), rounds a
 struct's total size up to eight bytes, passes a slice as two words and uses
 a hidden result address for slices and enums. None of those representations
-crosses this boundary. Nor do pointers, strings, floats, callbacks, structs,
-arrays, variadics or platform-sized integers.
+crosses this boundary. Strings, floats, callbacks, aggregates and variadics
+still do not cross it.
 
 Current native word-call conventions are implementation facts, not evidence
 of C interoperability on untested targets:
@@ -132,7 +177,7 @@ on that platform with its actual linker and calling convention. Introduce
 explicit C-layout aggregates only
 after C `sizeof`, `_Alignof` and `offsetof` probes agree on every supported
 target; test by-value argument and return classification separately.
-Pointer APIs require their own nullability, lifetime and ownership contract.
+More general pointer APIs need separate lifetime and ownership contracts.
 
 References: [System V x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI),
 [LLVM calling conventions](https://llvm.org/docs/LangRef.html#calling-conventions).

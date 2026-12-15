@@ -72,6 +72,7 @@ goto options
 :build
 if not defined report if exist "%out%\" goto usage
 rem A standalone kit keeps both tools beside this driver.
+set "generation="
 set "tools=%~dp0"
 set "cache=%~dp0..\.build\windows-x86_64"
 if not exist "%cache%\current" goto selected
@@ -81,22 +82,43 @@ set "tools=%cache%\%generation%\"
 if not exist "%tools%zincar1.exe" goto missing
 if not exist "%tools%zincar-as.exe" goto missing
 if defined report goto report
+set "receipt="
+set "enablecache="
+set "stamp=%out%.zincar-cache"
+if not defined generation goto compile
+"%tools%zincar1.exe" --win-cache-check "%out%" "%stamp%" - "%tools%zincar-as.exe" "%generation%" "%CD%." "%src%" %flags% %stack% >nul 2>nul
+if "%errorlevel%"=="0" goto hit
+if "%errorlevel%"=="3" set "enablecache=1"
+:compile
 rem cmd.exe redirection is binary. Never publish a partial PE on failure.
 set "tmp=%out%.%RANDOM%-%RANDOM%"
 if exist "%tmp%.s" exit /b 1
 if exist "%tmp%.exe" exit /b 1
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm %flags% %stack% >"%tmp%.s"
+if exist "%tmp%.receipt" exit /b 1
+if exist "%tmp%.stamp" exit /b 1
+if defined enablecache set receipt="--source-receipt=%tmp%.receipt"
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm %receipt% %flags% %stack% >"%tmp%.s"
 if not "%errorlevel%"=="0" goto failed
 "%tools%zincar-as.exe" "%tmp%.s" --target=windows-x86_64 >"%tmp%.exe"
 if not "%errorlevel%"=="0" goto failed
+if defined enablecache if exist "%tmp%.receipt" "%tools%zincar1.exe" --win-cache-seal "%tmp%.exe" "%tmp%.stamp" "%tmp%.receipt" "%tools%zincar-as.exe" "%generation%" "%CD%." "%src%" %flags% %stack% >nul 2>nul
+if not "%errorlevel%"=="0" if exist "%tmp%.stamp" del "%tmp%.stamp"
 move /y "%tmp%.exe" "%out%" >nul
 if not "%errorlevel%"=="0" goto failed
+if exist "%tmp%.stamp" move /y "%tmp%.stamp" "%stamp%" >nul 2>nul
+if exist "%tmp%.stamp" del "%tmp%.stamp"
+if exist "%tmp%.receipt" del "%tmp%.receipt"
 del "%tmp%.s"
+exit /b 0
+:hit
+echo "%out%" is up to date
 exit /b 0
 :report
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 %report% %flags% %stack%
 exit /b %errorlevel%
 :failed
+if exist "%tmp%.receipt" del "%tmp%.receipt"
+if exist "%tmp%.stamp" del "%tmp%.stamp"
 if exist "%tmp%.s" del "%tmp%.s"
 if exist "%tmp%.exe" del "%tmp%.exe"
 exit /b 1

@@ -1,28 +1,12 @@
-// backend.zcr -- IR -> x86-64 assembly text (.cas)
-//
-// Same algorithm as cc/back/x86_64.py, so the two outputs must be **byte-for-byte identical**.
-// No optimization at this layer: every argument and every temp takes its own 8-byte stack
-// slot, and every instruction is "load stack -> compute -> store stack". Hot loops run 3-10x
-// slower for that, but bugs like "the call clobbers a register" cannot happen in the first place.
-//
-// Three decisions:
-//
-// 1. Consume ir.zcr's Module directly and never re-parse the text -- one source of truth for the format.
-// 2. Run every capability check before emitting (argument count, call arguments, whether main
-//    exists), so a failure writes zero bytes -- same as the Python version that builds the whole string first.
-// 3. Output goes through a 64 KiB buffer: emitting 8890 lines of IR piecewise would cost hundreds of thousands of syscalls.
+// Native emitter: consume IR directly and validate before writing any output.
+// x86-64 arguments and temporaries occupy 8-byte slots; see ARCHITECTURE.md.
 
 include "ir.zcr";
 include "stack_model.zcr";
 include "stack_guard.zcr";
 
-// ---------------------------------------------------------------- capacity
-//
-// These two numbers are backend-only, so they stay in this file instead of limits.zcr (whose rule
-// is "shared across layers"). `VAL_MAX` appears four times -- the check, the slot table
-// size, this comment, the diagnostic text -- they used to be four independent 8192s, and changing one meant an out-of-bounds write.
-
-const OUT_BUF   = 65536;      // output buffer: emitting 8890 lines of IR piecewise would mean hundreds of thousands of syscalls
+// Backend-only limits; VAL_MAX also bounds the slot table and diagnostics.
+const OUT_BUF = 65536; // buffer text emission to amortize writes
 const VAL_MAX   = 8192;       // limit on the values (arguments + temps) per function
 const NATIVE_STAT_SCRATCH = 160;    // normalized user-space syscall scratch
 const NATIVE_DIR_SCRATCH = 16;      // Darwin getdirentries offset slot
@@ -96,6 +80,12 @@ fn be_byte_ptr(g) { bo(g, "byte "); if (elf_text(g)) { bo(g, "ptr "); } }
 
 // Decimal. Negatives cannot take the absolute value first -- negating the i64 minimum
 // yields itself, so take the absolute value of each remainder while dividing, the same trick zcr_putn_fd uses.
+// Emit a literal prefix followed by a decimal operand or label.
+fn bo_num(g, prefix, n) {
+    bo(g, prefix);
+    bon(g, n);
+}
+
 fn bon(g, n) {
     let buf = alloc(24);
     var i = 23;
@@ -174,8 +164,7 @@ fn e_ldv(g, reg, tag, num) {
     if (tag == 0) {
         bon(g, num);
     } else {
-        bo(g, "[rbp-");
-        bon(g, 8 * (kfind(g, tag, num) + 1));
+        bo_num(g, "[rbp-", 8 * (kfind(g, tag, num) + 1));
         bo(g, "]");
     }
     bo_end(g);
@@ -183,8 +172,7 @@ fn e_ldv(g, reg, tag, num) {
 
 fn e_svd(g, dst, reg) {
     bo_beg(g);
-    bo(g, "mov [rbp-");
-    bon(g, 8 * (kfind(g, 1, dst) + 1));
+    bo_num(g, "mov [rbp-", 8 * (kfind(g, 1, dst) + 1));
     bo(g, "], ");
     bo(g, reg);
     bo_end(g);
@@ -520,8 +508,7 @@ fn e_local_prefix(g, f) {
 
 fn e_pipe_lbl(g, f, n) {
     e_local_prefix(g, f);
-    bo(g, "_pipe_");
-    bon(g, n);
+    bo_num(g, "_pipe_", n);
 }
 
 // stat is the first normalized primitive (spec §3.11): the kernel writes its own (different)
@@ -537,9 +524,9 @@ fn e_sys_stat(g, f, x) {
     bo_beg(g); bo(g, "mov r8, rsi"); bo_end(g);       // the caller's record
     sm_extra(g, NATIVE_STAT_SCRATCH);
     ng_check(g, NATIVE_STAT_SCRATCH);
-    bo_beg(g); bo(g, "sub rsp, "); bon(g, NATIVE_STAT_SCRATCH); bo_end(g);
+    bo_beg(g); bo_num(g, "sub rsp, ", NATIVE_STAT_SCRATCH); bo_end(g);
     bo_beg(g); bo(g, "mov rsi, rsp"); bo_end(g);
-    bo_beg(g); bo(g, "mov rax, "); bon(g, sys_num_of(h, i_f1(x))); bo_end(g);
+    bo_beg(g); bo_num(g, "mov rax, ", sys_num_of(h, i_f1(x))); bo_end(g);
     bo_beg(g); bo(g, "syscall"); bo_end(g);
     if (is_macos(h)) { e_norm_sys(g); }
     bo_beg(g); bo(g, "mov r9, rax"); bo_end(g);        // keep the result across the copy
@@ -562,7 +549,7 @@ fn e_sys_stat(g, f, x) {
         bo_beg(g); bo(g, "mov rax, [rsi+96]"); bo_end(g);
         bo_beg(g); bo(g, "mov [r8+24], rax"); bo_end(g);
     }
-    bo_beg(g); bo(g, "add rsp, "); bon(g, NATIVE_STAT_SCRATCH); bo_end(g);
+    bo_beg(g); bo_num(g, "add rsp, ", NATIVE_STAT_SCRATCH); bo_end(g);
     bo_beg(g); bo(g, "mov rax, r9"); bo_end(g);
     if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
     return 0;
@@ -570,10 +557,8 @@ fn e_sys_stat(g, f, x) {
 
 fn e_cwd_lbl(g, f, n, k) {
     e_local_prefix(g, f);
-    bo(g, "_cwd_");
-    bon(g, n);
-    bo(g, "_");
-    bon(g, k);
+    bo_num(g, "_cwd_", n);
+    bo_num(g, "_", k);
 }
 
 // getcwd. Linux: the kernel call, whose success value is the buffer address, normalized to 0.
@@ -675,7 +660,7 @@ fn e_inst(g, f, x) {
     }
 
     if (k == 1) {                        // Const
-        bo_beg(g); bo(g, "mov rax, "); bon(g, i_imm(x)); bo_end(g);
+        bo_beg(g); bo_num(g, "mov rax, ", i_imm(x)); bo_end(g);
         e_svd(g, i_dst(x), "rax");
         return 0;
     }
@@ -697,7 +682,7 @@ fn e_inst(g, f, x) {
     if (k == 4) {                        // Load
         e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
         if (i_imm(x) != 0) {
-            bo_beg(g); bo(g, "lea rax, [rax+"); bon(g, i_imm(x)); bo(g, "]"); bo_end(g);
+            bo_beg(g); bo_num(g, "lea rax, [rax+", i_imm(x)); bo(g, "]"); bo_end(g);
         }
         if (i_f1(x) == 8) {
             bo_beg(g); bo(g, "mov rax, [rax]"); bo_end(g);
@@ -716,7 +701,7 @@ fn e_inst(g, f, x) {
         e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
         e_ldv(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
         if (i_imm(x) != 0) {
-            bo_beg(g); bo(g, "lea rax, [rax+"); bon(g, i_imm(x)); bo(g, "]"); bo_end(g);
+            bo_beg(g); bo_num(g, "lea rax, [rax+", i_imm(x)); bo(g, "]"); bo_end(g);
         }
         if (i_f1(x) == 8) {
             bo_beg(g); bo(g, "mov [rax], rcx"); bo_end(g);
@@ -737,7 +722,7 @@ fn e_inst(g, f, x) {
         }
         let c = get64(g + 48) + (s + 15) / 16 * 16;
         put64(g + 48, c);
-        bo_beg(g); bo(g, "lea rax, [rbp-"); bon(g, get64(g + 24) + c); bo(g, "]"); bo_end(g);
+        bo_beg(g); bo_num(g, "lea rax, [rbp-", get64(g + 24) + c); bo(g, "]"); bo_end(g);
         e_svd(g, i_dst(x), "rax");
         return 0;
     }
@@ -760,8 +745,7 @@ fn e_inst(g, f, x) {
             e_ldv(g, "rsi", get64(ap), get64(ap + 8));
             bo(g, "    xor edi, edi\n    mov edx, 3\n    mov r10d, ");
             bo(g, mmap_flags(h));
-            bo(g, "\n    mov r8, -1\n    xor r9d, r9d\n    mov eax, ");
-            bon(g, mmap_num(h)); bo(g, "\n    syscall\n");
+            bo_num(g, "\n    mov r8, -1\n    xor r9d, r9d\n    mov eax, ", mmap_num(h)); bo(g, "\n    syscall\n");
             if (is_macos(h)) { e_norm_sys(g); }
             if (i_dst(x) >= 0) { e_svd(g, i_dst(x), "rax"); }
             return 0;
@@ -794,7 +778,7 @@ fn e_inst(g, f, x) {
             sm_extra(g, 8);                 // saved pointer across Darwin pipe
             ng_check(g, 8);
             bo_beg(g); bo(g, "push rdi"); bo_end(g);
-            bo_beg(g); bo(g, "mov rax, "); bon(g, sys_num_of(h, i_f1(x))); bo_end(g);
+            bo_beg(g); bo_num(g, "mov rax, ", sys_num_of(h, i_f1(x))); bo_end(g);
             bo_beg(g); bo(g, "syscall"); bo_end(g);
             e_norm_sys(g);
             bo_beg(g); bo(g, "pop rdi"); bo_end(g);
@@ -823,7 +807,7 @@ fn e_inst(g, f, x) {
             bo_beg(g); bo(g, "mov rdx, 0"); bo_end(g);
         }
         // The number must be read after the arguments: the number also uses rax, so reading it first would clobber the last argument.
-        bo_beg(g); bo(g, "mov rax, "); bon(g, sys_num_of(h, i_f1(x))); bo_end(g);
+        bo_beg(g); bo_num(g, "mov rax, ", sys_num_of(h, i_f1(x))); bo_end(g);
         bo_beg(g); bo(g, "syscall"); bo_end(g);
         // exit never returns: normalizing it is meaningless and would add 6 instructions after the
         // syscall that never execute (they take bytes and add a pointless difference to the baseline).
@@ -866,12 +850,12 @@ fn e_inst(g, f, x) {
             sm_call(g, i_f1(x), depth);
             ng_check(g, depth);
             e_win_probe(g, wpad);
-            bo_beg(g); bo(g, "sub rsp, "); bon(g, wpad); bo_end(g);
+            bo_beg(g); bo_num(g, "sub rsp, ", wpad); bo_end(g);
             var wsi = 0;
             while (wsi < wns) {
                 let wv = ap + (4 + wsi) * 16;
                 e_ldv(g, "rax", get64(wv), get64(wv + 8));
-                bo_beg(g); bo(g, "mov [rsp+"); bon(g, 32 + 8 * wsi); bo(g, "], rax"); bo_end(g);
+                bo_beg(g); bo_num(g, "mov [rsp+", 32 + 8 * wsi); bo(g, "], rax"); bo_end(g);
                 wsi = wsi + 1;
             }
             var wi = 0;
@@ -882,7 +866,7 @@ fn e_inst(g, f, x) {
                 wi = wi + 1;
             }
             bo_beg(g); bo(g, "call "); bo_sym(g, i_f1(x)); bo_end(g);
-            bo_beg(g); bo(g, "add rsp, "); bon(g, wpad); bo_end(g);
+            bo_beg(g); bo_num(g, "add rsp, ", wpad); bo_end(g);
             if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
             return 0;
         }
@@ -895,12 +879,12 @@ fn e_inst(g, f, x) {
             // The 7th and beyond travel on the stack. pad must be aligned to 16: rsp must be 16-aligned
             // before a call. With an odd number of stack arguments, 8 extra bytes of padding go at the
             // **higher address**, so the 7th argument is still at [rsp+0] -- the callee's rbp+16.
-            bo_beg(g); bo(g, "sub rsp, "); bon(g, pad); bo_end(g);
+            bo_beg(g); bo_num(g, "sub rsp, ", pad); bo_end(g);
             var si = 0;
             while (si < ns) {
                 let v = ap + (NREG_ARGS + si) * 16;
                 e_ldv(g, "rax", get64(v), get64(v + 8));
-                bo_beg(g); bo(g, "mov [rsp+"); bon(g, 8 * si); bo(g, "], rax"); bo_end(g);
+                bo_beg(g); bo_num(g, "mov [rsp+", 8 * si); bo(g, "], rax"); bo_end(g);
                 si = si + 1;
             }
         }
@@ -921,7 +905,7 @@ fn e_inst(g, f, x) {
         bo_beg(g); bo(g, "call "); bo_sym(g, i_f1(x)); bo_end(g);
         if (c_abi(h)) { bo(g, ".intel_syntax noprefix\n"); }
         if (pad > 0) {
-            bo_beg(g); bo(g, "add rsp, "); bon(g, pad); bo_end(g);   // reclaimed by the caller
+            bo_beg(g); bo_num(g, "add rsp, ", pad); bo_end(g);   // reclaimed by the caller
         }
         if (i_dst(x) != 0 - 1) {
             e_svd(g, i_dst(x), "rax");
@@ -973,7 +957,7 @@ fn e_func(g, f) {
     bo_beg(g); bo(g, "mov rbp, rsp"); bo_end(g);
     if (frame != 0) {
         if (is_windows(get64(g))) { e_win_probe(g, frame); }
-        bo_beg(g); bo(g, "sub rsp, "); bon(g, frame); bo_end(g);
+        bo_beg(g); bo_num(g, "sub rsp, ", frame); bo_end(g);
     }
     // Move the arguments into stack slots. After that the body never touches an ABI
     // register, so problems like "the call clobbers rdi" become impossible.
@@ -990,12 +974,12 @@ fn e_func(g, f) {
     var i = 0;
     while (i < fn_np(f)) {
         if (i < nreg) {
-            bo_beg(g); bo(g, "mov [rbp-"); bon(g, 8 * (i + 1));
+            bo_beg(g); bo_num(g, "mov [rbp-", 8 * (i + 1));
             bo(g, "], "); bo(g, argreg(h, i)); bo_end(g);
         } else {
-            bo_beg(g); bo(g, "mov rax, [rbp+"); bon(g, sbase + 8 * (i - nreg));
+            bo_beg(g); bo_num(g, "mov rax, [rbp+", sbase + 8 * (i - nreg));
             bo(g, "]"); bo_end(g);
-            bo_beg(g); bo(g, "mov [rbp-"); bon(g, 8 * (i + 1));
+            bo_beg(g); bo_num(g, "mov [rbp-", 8 * (i + 1));
             bo(g, "], rax"); bo_end(g);
         }
         i = i + 1;
@@ -1077,11 +1061,11 @@ fn e_start(g, mainf, stack) {
     bo_beg(g); bo(g, "mov r12, rsp"); bo_end(g);
     // Use the selected private stack, paged in on demand. The original stack
     // (including argv) remains readable via r12.
-    bo_beg(g); bo(g, "mov eax, "); bon(g, mmap_num(h)); bo_end(g);   // SYS_mmap
+    bo_beg(g); bo_num(g, "mov eax, ", mmap_num(h)); bo_end(g);   // SYS_mmap
     bo_beg(g); bo(g, "xor edi, edi"); bo_end(g);
     let guard = ng_enabled(g);
-    bo_beg(g); bo(g, "mov esi, "); bon(g, stack + guard * NG_PAGE); bo_end(g);
-    bo_beg(g); bo(g, "mov edx, "); bon(g, (1 - guard) * 3); bo_end(g);
+    bo_beg(g); bo_num(g, "mov esi, ", stack + guard * NG_PAGE); bo_end(g);
+    bo_beg(g); bo_num(g, "mov edx, ", (1 - guard) * 3); bo_end(g);
     bo_beg(g); bo(g, "mov r10d, "); bo(g, mmap_flags(h)); bo_end(g);
     bo_beg(g); bo(g, "mov r8, -1"); bo_end(g);
     bo_beg(g); bo(g, "xor r9d, r9d"); bo_end(g);
@@ -1090,17 +1074,17 @@ fn e_start(g, mainf, stack) {
         e_norm_sys(g);
     }
     if (guard) { ng_posix_init_x86(g, stack); }
-    bo_beg(g); bo(g, "add rax, "); bon(g, stack); bo_end(g);
+    bo_beg(g); bo_num(g, "add rax, ", stack); bo_end(g);
     // On macOS leave 4 KiB, not just the 16-byte ABI alignment slack: Rosetta uses a little
     // space above rsp on the syscall return path, and with only 16 bytes left the process
     // takes a SIGSEGV at exit (the stack top is exactly the end of the mmap). Linux keeps 16, so its output is unchanged.
     let headroom = tsel(is_macos(h), X86_MAC_HEADROOM, NATIVE_SHORT_HEADROOM);
     sm_frame(g, 0, headroom);
-    bo_beg(g); bo(g, "lea rsp, [rax-"); bon(g, headroom); bo(g, "]"); bo_end(g);
+    bo_beg(g); bo_num(g, "lea rsp, [rax-", headroom); bo(g, "]"); bo_end(g);
     if (np >= 1) {
         // By convention the first argument of main is the address of a writable memory block (a
         // leftover from v0.1, still a ready-made "give the program a heap" starting point).
-        bo_beg(g); bo(g, "mov eax, "); bon(g, mmap_num(h)); bo_end(g);  // SYS_mmap
+        bo_beg(g); bo_num(g, "mov eax, ", mmap_num(h)); bo_end(g);  // SYS_mmap
         bo_beg(g); bo(g, "xor edi, edi"); bo_end(g);
         bo_beg(g); bo(g, "mov esi, 65536"); bo_end(g);
         bo_beg(g); bo(g, "mov edx, 3"); bo_end(g);          // PROT_READ | PROT_WRITE
@@ -1141,20 +1125,20 @@ fn e_start(g, mainf, stack) {
     sm_call(g, fn_name(mainf), depth);
     ng_check(g, depth);
     if (pad > 0) {
-        bo_beg(g); bo(g, "sub rsp, "); bon(g, pad); bo_end(g);
+        bo_beg(g); bo_num(g, "sub rsp, ", pad); bo_end(g);
         var s = 0;
         while (s < np - NREG_ARGS) {
             bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
-            bo_beg(g); bo(g, "mov [rsp+"); bon(g, 8 * s); bo(g, "], rax"); bo_end(g);
+            bo_beg(g); bo_num(g, "mov [rsp+", 8 * s); bo(g, "], rax"); bo_end(g);
             s = s + 1;
         }
     }
     bo_beg(g); bo(g, "call main"); bo_end(g);
     if (pad > 0) {
-        bo_beg(g); bo(g, "add rsp, "); bon(g, pad); bo_end(g);
+        bo_beg(g); bo_num(g, "add rsp, ", pad); bo_end(g);
     }
     bo_beg(g); bo(g, "mov rdi, rax"); bo_end(g);
-    bo_beg(g); bo(g, "mov eax, "); bon(g, exit_num(h)); bo_end(g);   // SYS_exit
+    bo_beg(g); bo_num(g, "mov eax, ", exit_num(h)); bo_end(g);   // SYS_exit
     bo_beg(g); bo(g, "syscall"); bo_end(g);       // does not return, no normalization needed
     put64(g + 56, 1);                    // the next section needs a blank line before it
     return 0;
@@ -1218,8 +1202,7 @@ fn e_data_one(g, h, d) {
         if (get8(d_name(d)) == 46 && get8(d_name(d) + 1) == 103) {
             al = e_data_align(d_len(d));
         }
-        bo(g, ".p2align ");
-        bon(g, al);
+        bo_num(g, ".p2align ", al);
         bo(g, "\n");
     }
     bo_sym(g, d_name(d));
@@ -1286,13 +1269,13 @@ fn e_gd_helper(g) {
     bo_beg(g); bo(g, "jle __zcr_gd_zero"); bo_end(g);
     if (is_macos(h)) {
         ng_check(g, NATIVE_DIR_SCRATCH);
-        bo_beg(g); bo(g, "sub rsp, "); bon(g, NATIVE_DIR_SCRATCH); bo_end(g);
+        bo_beg(g); bo_num(g, "sub rsp, ", NATIVE_DIR_SCRATCH); bo_end(g);
         bo_beg(g); bo(g, "mov r10, rsp"); bo_end(g);      // the offset slot
     }
-    bo_beg(g); bo(g, "mov rax, "); bon(g, tsel(is_macos(h), 0x2000158, 217)); bo_end(g);
+    bo_beg(g); bo_num(g, "mov rax, ", tsel(is_macos(h), 0x2000158, 217)); bo_end(g);
     bo_beg(g); bo(g, "syscall"); bo_end(g);
     if (is_macos(h)) {
-        bo_beg(g); bo(g, "add rsp, "); bon(g, NATIVE_DIR_SCRATCH); bo_end(g);
+        bo_beg(g); bo_num(g, "add rsp, ", NATIVE_DIR_SCRATCH); bo_end(g);
         bo_beg(g); bo(g, "setb cl"); bo_end(g);
         bo_beg(g); bo(g, "movzx rcx, cl"); bo_end(g);
         bo_beg(g); bo(g, "add rcx, rcx"); bo_end(g);

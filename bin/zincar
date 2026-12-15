@@ -16,7 +16,6 @@
 
 import hashlib
 import os
-import runpy
 import shutil
 import re
 import subprocess
@@ -26,8 +25,14 @@ from time import perf_counter
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CACHE = os.path.join(ROOT, ".build")
-TOOL_POLICY = runpy.run_path(os.path.join(ROOT, "tools/tool_policy.py"))
-COMPILER_STACK = TOOL_POLICY["COMPILER_STACK"]
+_TOOL_POLICY = None
+
+def tool_policy():
+    global _TOOL_POLICY
+    if _TOOL_POLICY is None:
+        import runpy
+        _TOOL_POLICY = runpy.run_path(os.path.join(ROOT, "tools/tool_policy.py"))
+    return _TOOL_POLICY
 
 # Output targets. windows-x86_64 is not a host target: the compiler tools always run on the
 # host and only the emitted artifact is Windows code.
@@ -392,7 +397,7 @@ class Tools:
 
     def tool_stack_args(self, compiler):
         if compiler not in self._stack_policy:
-            self._stack_policy[compiler] = TOOL_POLICY["tool_stack_args"](
+            self._stack_policy[compiler] = tool_policy()["tool_stack_args"](
                 compiler, "--target=" + self.target, wrapped=False)
         return self._stack_policy[compiler]
 
@@ -494,7 +499,7 @@ class Tools:
         cas = os.path.join(CACHE, "tmp.%d.cas" % os.getpid())
         with open(cas, "wb") as fh:
             rc = run([self.base, os.path.join(ROOT, "compiler/main.zcr"), "--opt",
-                      "--target=" + self.target, COMPILER_STACK], stdout=fh)
+                      "--target=" + self.target, tool_policy()["COMPILER_STACK"]], stdout=fh)
         if rc != 0:
             os.unlink(cas)
             sys.exit(1)
@@ -615,7 +620,7 @@ class Tools:
                 return binp
         cas = os.path.join(CACHE, "tmp.%d.runner.cas" % os.getpid())
         with open(cas, "wb") as fh:
-            rc = run([self.c1, src, "--target=" + self.target, COMPILER_STACK], stdout=fh)
+            rc = run([self.c1, src, "--target=" + self.target, tool_policy()["COMPILER_STACK"]], stdout=fh)
         if rc != 0:
             os.unlink(cas)
             sys.exit(1)

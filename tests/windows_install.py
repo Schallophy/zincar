@@ -116,7 +116,7 @@ class Publication(unittest.TestCase):
             self.assertEqual(build(), expected)
             path = root / hello[-1]
             published = path.read_bytes()
-            self.assertFalse(list(root.glob(path.name + ".*")))
+            self.assertFalse([p for p in root.glob(path.name + ".*") if p.suffix != ".zincar-cache"])
 
             # A legal hash need not contain f or begin with a specific
             # digit. Exercise the selector with known complete copies of the
@@ -143,7 +143,70 @@ class Publication(unittest.TestCase):
             self.assertNotEqual(bad.returncode, 0)
             self.assertIn(b"undefined variable missing", bad.stderr)
             self.assertEqual(path.read_bytes(), published)
-            self.assertFalse(list(root.glob(path.name + ".*")))
+            self.assertFalse([p for p in root.glob(path.name + ".*") if p.suffix != ".zincar-cache"])
+
+            # Native public CLI, pinned installation, child PATH contains no Python.
+            app = root / "cache app !"
+            app.mkdir()
+            source = app / "main !.zcr"
+            leaf = app / "leaf !.zcr"
+            image = app / "program !.exe"
+            stamp = image.with_name(image.name + ".zincar-cache")
+            source.write_bytes(b'include "leaf !.zcr";\nfn main() i64 { return value(); }\n')
+            leaf.write_bytes(b'fn value() i64 { return 42; }\n')
+            cache_args = [*cmd, str(source.relative_to(root)), "-o", str(image.relative_to(root))]
+
+            def cached_build(hit, code, *flags):
+                result = subprocess.run([*cache_args, *flags], cwd=root, env=env,
+                                        capture_output=True, check=True)
+                self.assertEqual(b"is up to date" in result.stdout, hit)
+                self.assertEqual(subprocess.run([image], cwd=root, env=env).returncode, code)
+                self.assertTrue(stamp.is_file())
+                self.assertFalse([p for p in app.glob(image.name + ".*") if p != stamp])
+
+            cached_build(False, 42)
+            initial = image.stat().st_mtime_ns
+            cached_build(True, 42)
+            self.assertEqual(image.stat().st_mtime_ns, initial)
+            leaf_time = leaf.stat()
+            leaf.write_bytes(leaf.read_bytes().replace(b"42", b"44"))
+            os.utime(leaf, ns=(leaf_time.st_atime_ns, leaf_time.st_mtime_ns))
+            self.assertEqual(leaf.stat().st_mtime_ns, leaf_time.st_mtime_ns)
+            cached_build(False, 44)
+            cached_build(True, 44)
+            cached_build(False, 44, "--safe")
+            cached_build(True, 44, "--safe")
+            stamp.write_bytes(b"incomplete")
+            cached_build(False, 44, "--safe")
+            image.write_bytes(published)
+            cached_build(False, 44, "--safe")
+            cached_build(True, 44, "--safe")
+            # Keep the frame header and one complete record, simulating a
+            # short write at a record boundary rather than an invalid header.
+            header, record, key_bytes = 40, 1024 + 32, 64
+            valid = stamp.read_bytes()
+            self.assertGreater(len(valid), key_bytes + header + record)
+            stamp.write_bytes(valid[:key_bytes + header + record])
+            cached_build(False, 44, "--safe")
+            cached_build(True, 44, "--safe")
+
+            cc, az = (cache / tag / name for name in TOOLS)
+            receipt = app / "short !.receipt"
+            args = [cc, source.relative_to(root).as_posix(), "--target=windows-x86_64",
+                    "--emit=coff-asm", f"--source-receipt={receipt}", "--safe"]
+            subprocess.run(args, stdout=subprocess.DEVNULL, cwd=root, env=env, check=True)
+            data = receipt.read_bytes()
+            self.assertGreater(len(data), header + record)
+            receipt.write_bytes(data[:header + record])
+            stamp.unlink()
+            rejected = subprocess.run([cc, "--win-cache-seal", image, stamp, receipt, az, tag,
+                                       str(root) + ".", source.relative_to(root).as_posix(), "--safe"],
+                                      cwd=root, env=env)
+            self.assertEqual(rejected.returncode, 3)
+            self.assertFalse(stamp.exists())
+            cached_build(False, 44, "--safe")
+            cached_build(True, 44, "--safe")
+            print("PASS: Windows installed cache: restored mtime, options, malformed stamp and replacement PE")
 
             # Match the same published bytes against the explicitly selected
             # shared assembly route through the freshly installed tool pair.

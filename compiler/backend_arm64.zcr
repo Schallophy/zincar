@@ -94,11 +94,11 @@ fn am_hex16(g, n) {
 
 fn am_mov_imm(g, reg, v) {
     if (v >= 0 && v <= AM_IMM16_MAX) {
-        am_beg(g); bo(g, "mov "); bo(g, reg); bo(g, ", #"); bon(g, v); bo_end(g);
+        am_beg(g); bo(g, "mov "); bo(g, reg); bo_num(g, ", #", v); bo_end(g);
         return 0;
     }
     if (v < 0 && v >= AM_IMM16_MIN) {
-        am_beg(g); bo(g, "mov "); bo(g, reg); bo(g, ", #"); bon(g, v); bo_end(g);
+        am_beg(g); bo(g, "mov "); bo(g, reg); bo_num(g, ", #", v); bo_end(g);
         return 0;
     }
     // The rest is split into 16-bit blocks by 64-bit two's complement: movz for the low block, movk for the nonzero blocks.
@@ -111,7 +111,7 @@ fn am_mov_imm(g, reg, v) {
         if (part != 0) {
             am_beg(g); bo(g, "movk "); bo(g, reg); bo(g, ", #0x");
             am_hex16(g, part);
-            bo(g, ", lsl #"); bon(g, sh); bo_end(g);
+            bo_num(g, ", lsl #", sh); bo_end(g);
         }
         sh = sh + 16;
     }
@@ -122,7 +122,7 @@ fn am_addr_slot(g, reg, off) {
     if (off == 0) {
         am_beg(g); bo(g, "mov "); bo(g, reg); bo(g, ", x29"); bo_end(g);
     } else if (off <= 4095) {
-        am_beg(g); bo(g, "sub "); bo(g, reg); bo(g, ", x29, #"); bon(g, off); bo_end(g);
+        am_beg(g); bo(g, "sub "); bo(g, reg); bo_num(g, ", x29, #", off); bo_end(g);
     } else {
         am_mov_imm(g, "x10", off);
         am_beg(g); bo(g, "sub "); bo(g, reg); bo(g, ", x29, x10"); bo_end(g);
@@ -133,7 +133,7 @@ fn am_addr_slot(g, reg, off) {
 fn am_sub_sp(g, amount) {
     if (amount == 0) { return 0; }
     if (amount <= 4095) {
-        am_beg(g); bo(g, "sub sp, sp, #"); bon(g, amount); bo_end(g);
+        am_beg(g); bo_num(g, "sub sp, sp, #", amount); bo_end(g);
     } else {
         am_mov_imm(g, "x9", amount);
         am_beg(g); bo(g, "sub sp, sp, x9"); bo_end(g);
@@ -144,7 +144,7 @@ fn am_sub_sp(g, amount) {
 fn am_add_sp(g, amount) {
     if (amount == 0) { return 0; }
     if (amount <= 4095) {
-        am_beg(g); bo(g, "add sp, sp, #"); bon(g, amount); bo_end(g);
+        am_beg(g); bo_num(g, "add sp, sp, #", amount); bo_end(g);
     } else {
         am_mov_imm(g, "x9", amount);
         am_beg(g); bo(g, "add sp, sp, x9"); bo_end(g);
@@ -156,7 +156,7 @@ fn am_add_sp(g, amount) {
 
 fn am_ld_slot(g, reg, off) {
     if (off <= 256) {
-        am_beg(g); bo(g, "ldur "); bo(g, reg); bo(g, ", [x29, #-"); bon(g, off); bo(g, "]"); bo_end(g);
+        am_beg(g); bo(g, "ldur "); bo(g, reg); bo_num(g, ", [x29, #-", off); bo(g, "]"); bo_end(g);
     } else {
         am_addr_slot(g, "x9", off);
         am_beg(g); bo(g, "ldr "); bo(g, reg); bo(g, ", [x9]"); bo_end(g);
@@ -166,7 +166,7 @@ fn am_ld_slot(g, reg, off) {
 
 fn am_st_slot(g, reg, off) {
     if (off <= 256) {
-        am_beg(g); bo(g, "stur "); bo(g, reg); bo(g, ", [x29, #-"); bon(g, off); bo(g, "]"); bo_end(g);
+        am_beg(g); bo(g, "stur "); bo(g, reg); bo_num(g, ", [x29, #-", off); bo(g, "]"); bo_end(g);
     } else {
         am_addr_slot(g, "x9", off);
         am_beg(g); bo(g, "str "); bo(g, reg); bo(g, ", [x9]"); bo_end(g);
@@ -330,7 +330,7 @@ fn am_addr9(g, off) {
         return 0;
     }
     if (off <= 4095) {
-        am_beg(g); bo(g, "sub x9, x29, #"); bon(g, off); bo_end(g);
+        am_beg(g); bo_num(g, "sub x9, x29, #", off); bo_end(g);
         return 0;
     }
     // Large offsets (typically the few MiB of an alloca) build the constant with movz/movk and subtract it, instead of emitting hundreds of
@@ -342,7 +342,7 @@ fn am_addr9(g, off) {
 
 fn am_ld_slot_rg(g, reg, off) {
     if (off <= 256) {
-        am_beg(g); bo(g, "ldur "); bo(g, reg); bo(g, ", [x29, #-"); bon(g, off); bo(g, "]"); bo_end(g);
+        am_beg(g); bo(g, "ldur "); bo(g, reg); bo_num(g, ", [x29, #-", off); bo(g, "]"); bo_end(g);
     } else {
         am_addr9(g, off);
         am_beg(g); bo(g, "ldr "); bo(g, reg); bo(g, ", [x9]"); bo_end(g);
@@ -352,7 +352,7 @@ fn am_ld_slot_rg(g, reg, off) {
 
 fn am_st_slot_rg(g, reg, off) {
     if (off <= 256) {
-        am_beg(g); bo(g, "stur "); bo(g, reg); bo(g, ", [x29, #-"); bon(g, off); bo(g, "]"); bo_end(g);
+        am_beg(g); bo(g, "stur "); bo(g, reg); bo_num(g, ", [x29, #-", off); bo(g, "]"); bo_end(g);
     } else {
         am_addr9(g, off);
         am_beg(g); bo(g, "str "); bo(g, reg); bo(g, ", [x9]"); bo_end(g);
@@ -384,7 +384,7 @@ fn am_save_regs(g) {
     while (r < RA_REGS_CALLEE) {
         if ((mask & (1 << r)) != 0) {
             am_beg(g); bo(g, "stur "); bo(g, am_callee_rname(r));
-            bo(g, ", [sp, #"); bon(g, 8 * j); bo(g, "]"); bo_end(g);
+            bo_num(g, ", [sp, #", 8 * j); bo(g, "]"); bo_end(g);
             j = j + 1;
         }
         r = r + 1;
@@ -402,7 +402,7 @@ fn am_restore_regs(g) {
     while (r < RA_REGS_CALLEE) {
         if ((mask & (1 << r)) != 0) {
             am_beg(g); bo(g, "ldur "); bo(g, am_callee_rname(r));
-            bo(g, ", [sp, #"); bon(g, 8 * j); bo(g, "]"); bo_end(g);
+            bo_num(g, ", [sp, #", 8 * j); bo(g, "]"); bo_end(g);
             j = j + 1;
         }
         r = r + 1;
@@ -655,11 +655,11 @@ fn am_binop_rg(g, op, rd, ra, rb, imm, hasimm) {
         return 0;
     }
     if (op == 1 && hasimm != 0) {
-        am_beg(g); bo(g, "add "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", #"); bon(g, imm); bo_end(g);
+        am_beg(g); bo(g, "add "); bo(g, rd); bo(g, ", "); bo(g, ra); bo_num(g, ", #", imm); bo_end(g);
         return 0;
     }
     if (op == 2 && hasimm != 0) {
-        am_beg(g); bo(g, "sub "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", #"); bon(g, imm); bo_end(g);
+        am_beg(g); bo(g, "sub "); bo(g, rd); bo(g, ", "); bo(g, ra); bo_num(g, ", #", imm); bo_end(g);
         return 0;
     }
     if (op == 1) {
@@ -692,8 +692,7 @@ fn am_binop_rg(g, op, rd, ra, rb, imm, hasimm) {
 fn am_pipe_lbl(g, f, n) {
     bo(g, "cfn_");
     bo_sym(g, fn_name(f));
-    bo(g, "_pipe_");
-    bon(g, n);
+    bo_num(g, "_pipe_", n);
 }
 
 // macOS arm64 pipe() takes no arguments and returns the two fds in x0/x1.
@@ -749,7 +748,7 @@ fn am_sys_stat(g, f, x, nx, rg) {
     am_guard_check(g, NATIVE_STAT_SCRATCH);
     am_sub_sp(g, NATIVE_STAT_SCRATCH);
     am_beg(g); bo(g, "mov x1, sp"); bo_end(g);
-    am_beg(g); bo(g, "mov x16, #"); bon(g, am_sys_num(i_f1(x))); bo_end(g);
+    am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
     am_beg(g); bo(g, "svc #0x80"); bo_end(g);
     am_beg(g); bo(g, "cneg x0, x0, cs"); bo_end(g);
     am_beg(g); bo(g, "mov x10, x0"); bo_end(g);        // keep the result across the copy
@@ -902,7 +901,7 @@ fn am_inst(g, f, x, nx) {
         if (zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
             am_beg(g); bo(g, "mov x2, #0"); bo_end(g);
         }
-        am_beg(g); bo(g, "mov x16, #"); bon(g, am_sys_num(i_f1(x))); bo_end(g);
+        am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
         am_beg(g); bo(g, "svc #0x80"); bo_end(g);
         if (zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
             am_beg(g); bo(g, "cneg x0, x0, cs"); bo_end(g);
@@ -941,7 +940,7 @@ fn am_inst(g, f, x, nx) {
             while (si < ns) {
                 let v = ap + (AM_NREG_ARGS + si) * 16;
                 am_ldv(g, "x0", get64(v), get64(v + 8));
-                am_beg(g); bo(g, "str x0, [sp, #"); bon(g, 8 * si); bo(g, "]"); bo_end(g);
+                am_beg(g); bo_num(g, "str x0, [sp, #", 8 * si); bo(g, "]"); bo_end(g);
                 si = si + 1;
             }
         }
@@ -1148,19 +1147,19 @@ fn am_inst_rg(g, f, x) {
         }
         if (i_f1(x) == 8) {
             am_beg(g); bo(g, "ldr "); bo(g, rd); bo(g, ", ["); bo(g, addr);
-            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo(g, ", #"); bon(g, off); }
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
             bo(g, "]"); bo_end(g);
         } else if (i_f1(x) == 4) {
             am_beg(g); bo(g, "ldr "); bo(g, am_wreg(rd)); bo(g, ", ["); bo(g, addr);
-            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo(g, ", #"); bon(g, off); }
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
             bo(g, "]"); bo_end(g);
         } else if (i_f1(x) == 2) {
             am_beg(g); bo(g, "ldrh "); bo(g, am_wreg(rd)); bo(g, ", ["); bo(g, addr);
-            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo(g, ", #"); bon(g, off); }
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
             bo(g, "]"); bo_end(g);
         } else {
             am_beg(g); bo(g, "ldrb "); bo(g, am_wreg(rd)); bo(g, ", ["); bo(g, addr);
-            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo(g, ", #"); bon(g, off); }
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
             bo(g, "]"); bo_end(g);
         }
         if (hd < 0) {
@@ -1219,19 +1218,19 @@ fn am_inst_rg(g, f, x) {
         }
         if (i_f1(x) == 8) {
             am_beg(g); bo(g, "str "); bo(g, rb); bo(g, ", ["); bo(g, addr);
-            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo(g, ", #"); bon(g, off); }
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
             bo(g, "]"); bo_end(g);
         } else if (i_f1(x) == 4) {
             am_beg(g); bo(g, "str "); bo(g, am_wreg(rb)); bo(g, ", ["); bo(g, addr);
-            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo(g, ", #"); bon(g, off); }
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
             bo(g, "]"); bo_end(g);
         } else if (i_f1(x) == 2) {
             am_beg(g); bo(g, "strh "); bo(g, am_wreg(rb)); bo(g, ", ["); bo(g, addr);
-            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo(g, ", #"); bon(g, off); }
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
             bo(g, "]"); bo_end(g);
         } else {
             am_beg(g); bo(g, "strb "); bo(g, am_wreg(rb)); bo(g, ", ["); bo(g, addr);
-            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo(g, ", #"); bon(g, off); }
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
             bo(g, "]"); bo_end(g);
         }
         return 0;
@@ -1304,7 +1303,7 @@ fn am_inst_rg(g, f, x) {
             while (si < ns) {
                 let v = ap + (AM_NREG_ARGS + si) * 16;
                 am_ldop(g, "x0", get64(v), get64(v + 8));
-                am_beg(g); bo(g, "str x0, [sp, #"); bon(g, 8 * si); bo(g, "]"); bo_end(g);
+                am_beg(g); bo_num(g, "str x0, [sp, #", 8 * si); bo(g, "]"); bo_end(g);
                 si = si + 1;
             }
         }
@@ -1363,7 +1362,7 @@ fn am_inst_rg(g, f, x) {
         if (zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
             am_beg(g); bo(g, "mov x2, #0"); bo_end(g);
         }
-        am_beg(g); bo(g, "mov x16, #"); bon(g, am_sys_num(i_f1(x))); bo_end(g);
+        am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
         am_beg(g); bo(g, "svc #0x80"); bo_end(g);
         if (zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
             am_beg(g); bo(g, "cneg x0, x0, cs"); bo_end(g);
@@ -1453,7 +1452,7 @@ fn am_func(g, f) {
     bo_sym(g, fn_name(f));
     bo(g, ":\n");
     am_guard_check(g, depth);
-    am_beg(g); bo(g, "stp x29, x30, [sp, #-"); bon(g, saves); bo(g, "]!"); bo_end(g);
+    am_beg(g); bo_num(g, "stp x29, x30, [sp, #-", saves); bo(g, "]!"); bo_end(g);
     am_beg(g); bo(g, "mov x29, sp"); bo_end(g);
     am_sub_sp(g, frame);
     if (use_rg == 0) {
@@ -1469,7 +1468,7 @@ fn am_func(g, f) {
         var off = 8 * (kfind(g, 2, i) + 1);
         var arg = 0;
         if (i >= AM_NREG_ARGS) {
-            am_beg(g); bo(g, "ldr x0, [x29, #"); bon(g, 16 + 8 * (i - AM_NREG_ARGS)); bo(g, "]"); bo_end(g);
+            am_beg(g); bo_num(g, "ldr x0, [x29, #", 16 + 8 * (i - AM_NREG_ARGS)); bo(g, "]"); bo_end(g);
             arg = 1;
         }
         var home = 0 - 1;
@@ -1536,7 +1535,7 @@ fn am_func(g, f) {
 fn am_guard_check(g, depth) {
     if (!ng_enabled(g) || depth == 0) { return 0; }
     if (depth <= 4095) {
-        am_beg(g); bo(g, "sub x16, sp, #"); bon(g, depth); bo_end(g);
+        am_beg(g); bo_num(g, "sub x16, sp, #", depth); bo_end(g);
     } else {
         am_mov_imm(g, "x16", depth);
         am_beg(g); bo(g, "sub x16, sp, x16"); bo_end(g);
@@ -1573,10 +1572,10 @@ fn am_guard_fatal(g, setup) {
     am_beg(g); bo(g, "mov x0, #2"); bo_end(g);
     am_beg(g); bo(g, "adrp x1, "); bo(g, msg); bo(g, "@PAGE"); bo_end(g);
     am_beg(g); bo(g, "add x1, x1, "); bo(g, msg); bo(g, "@PAGEOFF"); bo_end(g);
-    am_beg(g); bo(g, "mov x2, #"); bon(g, len); bo_end(g);
+    am_beg(g); bo_num(g, "mov x2, #", len); bo_end(g);
     am_beg(g); bo(g, "mov x16, #4"); bo_end(g);
     am_beg(g); bo(g, "svc #0x80"); bo_end(g);
-    am_beg(g); bo(g, "mov x0, #"); bon(g, code); bo_end(g);
+    am_beg(g); bo_num(g, "mov x0, #", code); bo_end(g);
     am_beg(g); bo(g, "mov x16, #1"); bo_end(g);
     am_beg(g); bo(g, "svc #0x80"); bo_end(g);
     return 0;
@@ -1597,7 +1596,7 @@ fn am_start(g, mainf, stack) {
     am_beg(g); bo(g, "mov x0, #0"); bo_end(g);
     let guard = ng_enabled(g);
     am_mov_imm(g, "x1", stack + guard * NG_PAGE);
-    am_beg(g); bo(g, "mov x2, #"); bon(g, (1 - guard) * 3); bo_end(g);
+    am_beg(g); bo_num(g, "mov x2, #", (1 - guard) * 3); bo_end(g);
     am_mov_imm(g, "x3", 0x1002);
     am_beg(g); bo(g, "mov x4, #-1"); bo_end(g);
     am_beg(g); bo(g, "mov x5, #0"); bo_end(g);
@@ -1608,7 +1607,7 @@ fn am_start(g, mainf, stack) {
     am_mov_imm(g, "x9", stack);
     am_beg(g); bo(g, "add x0, x0, x9"); bo_end(g);
     sm_frame(g, 0, NATIVE_SHORT_HEADROOM);
-    am_beg(g); bo(g, "sub sp, x0, #"); bon(g, NATIVE_SHORT_HEADROOM); bo_end(g);
+    am_beg(g); bo_num(g, "sub sp, x0, #", NATIVE_SHORT_HEADROOM); bo_end(g);
 
     if (np >= 1) {
         am_beg(g); bo(g, "mov x0, #0"); bo_end(g);
@@ -1649,7 +1648,7 @@ fn am_start(g, mainf, stack) {
         am_sub_sp(g, pad);
         var s = 0;
         while (s < np - AM_NREG_ARGS) {
-            am_beg(g); bo(g, "str xzr, [sp, #"); bon(g, 8 * s); bo(g, "]"); bo_end(g);
+            am_beg(g); bo_num(g, "str xzr, [sp, #", 8 * s); bo(g, "]"); bo_end(g);
             s = s + 1;
         }
     }
@@ -1726,10 +1725,8 @@ fn am_gd_helper(g) {
 fn am_cwd_lbl(g, f, n, k) {
     bo(g, "cfn_");
     bo_sym(g, fn_name(f));
-    bo(g, "_cwd_");
-    bon(g, n);
-    bo(g, "_");
-    bon(g, k);
+    bo_num(g, "_cwd_", n);
+    bo_num(g, "_", k);
 }
 
 // The arm64 (macOS) getcwd: open(".") + fcntl(F_GETPATH) + close. F_GETPATH always writes

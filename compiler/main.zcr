@@ -21,6 +21,7 @@
 include "codegen.zcr";
 include "emit.zcr";
 include "loader.zcr";
+include "win_build_cache.zcr";
 include "opt.zcr";
 include "inline.zcr";
 include "licm.zcr";
@@ -57,8 +58,16 @@ fn main_source_receipt(l, source_receipt) {
                 let receipt = get64(l + 168);
                 let fd = sys_create(source_receipt, 384);
                 if (fd >= 0) {
-                    zcr_write_n(fd, receipt, count * SD_RECEIPT_RECORD);
-                    sys_close(fd);
+                    let header = alloc(SD_RECEIPT_HEADER);
+                    let body = count * SD_RECEIPT_RECORD;
+                    put64(header, count);
+                    sha256(receipt, body, header + 8);
+                    var complete = 0;
+                    if (zcr_write_n(fd, header, SD_RECEIPT_HEADER) == SD_RECEIPT_HEADER) {
+                        complete = zcr_write_n(fd, receipt, body) == body;
+                    }
+                    let closed = sys_close(fd);
+                    if (!complete || closed != 0) { sys_unlink(source_receipt); }
                 }
             }
         }
@@ -67,6 +76,11 @@ fn main_source_receipt(l, source_receipt) {
 }
 
 fn main(h, sp) {
+    if (zcr_argc(sp) >= 9) {
+        let first = zcr_argv(sp, 1);
+        if (zcr_strcmp(first, "--win-cache-check") == 0) { return wc_driver(sp, 0); }
+        if (zcr_strcmp(first, "--win-cache-seal") == 0) { return wc_driver(sp, 1); }
+    }
     // Options may appear anywhere; the first non-option is the filename (same as cc/main.py).
     var i = 1;
     var file = 0;

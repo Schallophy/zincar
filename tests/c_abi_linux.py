@@ -145,6 +145,69 @@ def scalar_linked(work, backend, opt):
           "opt" if opt else "plain", "PASS")
 
 
+def pointer_emit(work, backend, opt):
+    flags = ["--opt"] if opt else []
+    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "pointers.zcr", "--safe",
+                         "--backend=" + backend, *flags])
+    if backend == "llvm":
+        for want in (b'declare void @"c_bump"(ptr', b'define i32 @"z_view"(ptr',
+                     b'inttoptr i64', b'ptrtoint ptr', b'call void @"c_bump"(ptr'):
+            assert want in emitted, want
+    return emitted
+
+
+def pointer_linked(work, backend, opt):
+    path = work / ("pointers.s" if backend == "native" else "pointers.ll")
+    path.write_bytes(pointer_emit(work, backend, opt))
+    if backend == "native":
+        run(work, ["as", "--64", path, "-o", "pointers.o"])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", "pointers.o"])
+    for cc in (CC, CLANG):
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   SRC / "pointers.c", "pointers.o", "-o", "pointers"])
+        run(work, [work / "pointers"])
+    print("C borrowed pointers, NULL, aliasing and register/stack slots:",
+          backend, "opt" if opt else "plain", "PASS")
+
+
+def pointer_errors(work):
+    f = work / "bad-pointer.zcr"
+    imp = 'extern "C" unsafe fn touch(x: *u32) void; '
+    z = 'export "C" unsafe fn entry(p: *u32) void '
+    expected = b"C pointer requires an original same-type parameter"
+    escape = b"C borrowed pointer cannot escape its original binding"
+    cases = [
+        (imp + 'export "C" fn entry(p: *u32) void {}', b"requires unsafe fn"),
+        ('extern "C" fn touch(p: *u32) void; ' + z + '{}', b"requires unsafe fn"),
+        ('export "C" unsafe fn entry(p: *u32) *u32 { return p; }', b"or void result"),
+        ('export "C" unsafe fn entry(p: **u32) void {}', b"or borrowed pointer parameters"),
+        ('export "C" unsafe fn entry(p: *bool) void {}', b"or borrowed pointer parameters"),
+        (imp + z + '{ touch(0); }', expected),
+        (imp + z + '{ let wrong: *u32 = 42; touch(wrong); }', expected),
+        (imp + z + '{ let a: [1]i32 = []; touch(ptr(a)); }', expected),
+        (imp + z + '{ var a: [1]u32 = []; touch(ptr(a)); }', expected),
+        (imp + z + '{ let a: [1]u32 = []; let alias: [1]u32 = a; touch(ptr(alias)); }', expected),
+        (imp + z + '{ let p1:*u32 = p; touch(p1); }', escape),
+        (imp + z + '{ touch("x"); }', expected),
+        (imp + z + '{ touch(ptr("x")); }', expected),
+        (imp + z + '{ touch(ptr(p)); }', expected),
+        (imp + z + '{ touch(p + 0); }', expected),
+        (imp + z + '{ p[1] = 0; }', b"literal subscript [0]"),
+        (imp + z + '{ let x = ptr(p); }', b"C borrowed pointer cannot be extracted"),
+        ('fn helper(x: *u32) {} ' + z + '{ helper(p); }', escape),
+        ('extern "C" fn integer(x: u64) void; ' + z + '{ integer(p + 0); }', escape),
+        (z + '{} export "C" fn caller() void { let a: [1]u32 = []; entry(ptr(a)); }',
+         b"C borrowed pointer calls require unsafe"),
+    ]
+    for source, message in cases:
+        f.write_text(source)
+        for backend in ("native", "llvm"):
+            run(work, [DRIVER, "emit-c-abi", f, "--backend=" + backend],
+                reject=True, message=message)
+    print("C borrowed pointer origin, scope and unsupported types: PASS")
+
+
 def hosted_emit(work):
     # The verb promises Linux output; a project targeting a different OS
     # can still emit a Linux library translation unit without editing its manifest.
@@ -196,10 +259,10 @@ def errors(work):
          b"void C function does not produce a value"),
         ('extern "C" fn imp<T>(x: T) T; ' + good, b"C ABI declarations cannot be generic"),
         ('export "C" fn entry<T>(x: T) T { return x; }', b"C ABI declarations cannot be generic"),
-        ('extern "C" fn imp(x) i64; ' + good, b"explicit fixed-width integer parameters"),
-        ('extern "C" fn imp(x: *i64) i64; ' + good, b"explicit fixed-width integer parameters"),
-        ('extern "C" fn imp(x: []u8) i64; ' + good, b"explicit fixed-width integer parameters"),
-        ('extern "C" fn imp(x: bool) i64; ' + good, b"explicit fixed-width integer parameters"),
+        ('extern "C" fn imp(x) i64; ' + good, b"explicit fixed-width integer or borrowed pointer parameters"),
+        ('extern "C" fn imp(x: *i64) i64; ' + good, b"requires unsafe fn"),
+        ('extern "C" fn imp(x: []u8) i64; ' + good, b"explicit fixed-width integer or borrowed pointer parameters"),
+        ('extern "C" fn imp(x: bool) i64; ' + good, b"explicit fixed-width integer or borrowed pointer parameters"),
         ('extern "C" fn imp(); ' + good, b"explicit fixed-width integer or void result"),
         ('extern "C" fn imp() i64 {} ' + good, b"external C declaration has no body"),
         ('export "C" fn entry() { return 0; }', b"explicit fixed-width integer or void result"),
@@ -236,6 +299,8 @@ if __name__ == "__main__":
         hosted_emit(work)
         hosted_aliases(work)
         if args.emit_only:
+            pointer_emit(work, "native", False)
+            pointer_emit(work, "llvm", False)
             raise SystemExit(0)
         run(work, ["as", "--64", SRC / "entry_align.S", "-o", "entry_align.o"])
         (work / "incomplete.c").write_text("int main(void) { return 0; }\n")
@@ -246,4 +311,6 @@ if __name__ == "__main__":
             for opt in (False, True):
                 linked(work, backend, opt)
                 scalar_linked(work, backend, opt)
+                pointer_linked(work, backend, opt)
         errors(work)
+        pointer_errors(work)

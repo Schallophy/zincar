@@ -21,7 +21,8 @@ def check():
 
         for name, tail, msg in (
             ("missing", "fn main() i64 { let x = Option.Some(42); return 0; }", "requires type arguments"),
-            ("open", "fn f<T>(x:T) Option<T> { return Option<i32>.None(); }", "concrete scalar"),
+            ("unbound-open", "fn f(x: Option<T>) i64 { return 0; }", "concrete scalar"),
+            ("open-return-mismatch", "fn f<T>(x:T) Option<T> { return Option<i32>.None(); }", "enum type mismatch"),
             ("arity", "fn main() i64 { let x = Option<i32,u32>.None(); return 0; }", "type arguments"),
             ("unused", "enum Bad<T,E> { One(T) } fn main() i64 { return 0; }", "unused enum type parameter"),
             ("mismatch", "fn f(x: Option<u32>) i64 { return 0; } fn main() i64 { return f(Option<i32>.None()); }", "mismatch"),
