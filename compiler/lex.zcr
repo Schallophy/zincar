@@ -16,15 +16,9 @@
 // ---------------------------------------------------------------------------
 // Capacity limits (spec/v0.md §7.4)
 //
-// These two numbers used to be written out in four shells: lexer.zcr / astdump.zcr /
-// codegen.zcr / main.zcr — each with the pair "65536" and "4194304 = 65536 × 64". A mismatched
-// pair is an out-of-bounds write, and an out-of-bounds write shows up as "some random token turns into garbage".
-//
-// Now they live in `limits.zcr`, one copy only. The shells write `alloc(TOK_BYTES)` and
-// `TOK_MAX`, so changing a limit touches one place.
-//
-// Exception: the number in the diagnostic is still a literal ("too many tokens (limit 163840)").
-// Building the string needs int-to-text conversion, and an allocation for one diagnostic is not worth it; sync it by hand.
+// One fixed, address-stable token mapping. POSIX pages are faulted in on
+// first touch; Win64's existing allocator reserves and commits the extent.
+// The parser and module resolver never observe relocation.
 // ---------------------------------------------------------------------------
 
 // ## Layout of the state block h
@@ -171,7 +165,7 @@ fn lx_fail(h, line, col, msg, extra_p, extra_n) {
 fn lx_new(h, kind, line, col, ptr, len) {
     let k = get64(h + 16);
     if (k >= get64(h + 64)) {
-        lx_fail(h, line, col, "too many tokens (limit 163840)", 0, 0);
+        lx_fail(h, line, col, "too many tokens (limit 167936)", 0, 0);
     }
     let t = get64(h + 56) + k * 64;
     put64(t + 0, kind);
@@ -422,7 +416,17 @@ fn lx_str(h) {
 // the spec, e.g. `/` must test `//` first, then `/*`, and only then be a division.
 // ---------------------------------------------------------------------------
 
+fn lx_release(h) {
+    if (sys_mem_free(get64(h + 56), TOK_BYTES) != 0) {
+        lx_fail(h, get64(h), get64(h + 8), "cannot release token buffer", 0, 0);
+    }
+}
+
 fn lex(h) {
+    let tokens = sys_mem_alloc(TOK_BYTES);
+    if (tokens <= 0) { lx_fail(h, 1, 1, "cannot allocate token buffer", 0, 0); }
+    put64(h + 56, tokens);
+    put64(h + 64, TOK_MAX);
     put64(h + 112, get64(h + 72) + BLOB_MAX);
     let hx = alloc(8);        // where "0xNN"-style hex renderings land
     while (!lx_end(h)) {

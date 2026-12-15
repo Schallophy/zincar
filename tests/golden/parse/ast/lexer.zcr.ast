@@ -907,7 +907,7 @@
 (var-ref LINES_MAX)
 (int 8)))
 (const TOK_MAX
-(int 163840))
+(int 167936))
 (const TOK_BYTES
 (bin *
 (var-ref TOK_MAX)
@@ -1655,7 +1655,7 @@
 (var-ref h)
 (var-ref line)
 (var-ref col)
-(str 30 746f6f206d616e7920746f6b656e7320286c696d69742031363338343029)
+(str 30 746f6f206d616e7920746f6b656e7320286c696d69742031363739333629)
 (int 0)
 (int 0)))))
 (let t
@@ -2751,8 +2751,60 @@
 (var-ref blen)))
 (return
 (int 0))))
+(fn lx_release [h]
+(block
+(if
+(bin !=
+(call sys_mem_free
+(call get64
+(bin +
+(var-ref h)
+(int 56)))
+(var-ref TOK_BYTES))
+(int 0))
+(block
+(expr
+(call lx_fail
+(var-ref h)
+(call get64
+(var-ref h))
+(call get64
+(bin +
+(var-ref h)
+(int 8)))
+(str 27 63616e6e6f742072656c6561736520746f6b656e20627566666572)
+(int 0)
+(int 0)))))))
 (fn lex [h]
 (block
+(let tokens
+(call sys_mem_alloc
+(var-ref TOK_BYTES)))
+(if
+(bin <=
+(var-ref tokens)
+(int 0))
+(block
+(expr
+(call lx_fail
+(var-ref h)
+(int 1)
+(int 1)
+(str 28 63616e6e6f7420616c6c6f6361746520746f6b656e20627566666572)
+(int 0)
+(int 0)))))
+(expr
+(call put64
+(bin +
+(var-ref h)
+(int 56))
+(var-ref tokens)))
+(expr
+(call put64
+(bin +
+(var-ref h)
+(int 64))
+(var-ref TOK_MAX)))
 (expr
 (call put64
 (bin +
@@ -3568,19 +3620,6 @@
 (call put64
 (bin +
 (var-ref h)
-(int 56))
-(call alloc
-(var-ref TOK_BYTES))))
-(expr
-(call put64
-(bin +
-(var-ref h)
-(int 64))
-(var-ref TOK_MAX)))
-(expr
-(call put64
-(bin +
-(var-ref h)
 (int 72))
 (call alloc
 (var-ref BLOB_MAX))))
@@ -3618,6 +3657,9 @@
 (var-ref h)))
 (expr
 (call lx_dump
+(var-ref h)))
+(expr
+(call lx_release
 (var-ref h)))
 (return
 (int 0)))))

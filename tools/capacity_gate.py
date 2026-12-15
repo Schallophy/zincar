@@ -162,16 +162,48 @@ def verify(target, compiler, assembler):
                 source.append(f'include "{name}";\n'.encode("ascii"))
             (work / "expanded.zcr").write_bytes(b"".join(source) + main)
 
+        fixture_id = 0
+
         def run_fixture(source):
+            nonlocal fixture_id
+            fixture_id += 1
             # Absolute tool paths; fixture sources remain relative to their cwd.
             cas = work / "program.cas"
             cas.write_bytes(invoke([compiler, source, flag], cwd=work).stdout)
-            exe = work / ("program.exe" if target == "windows-x86_64" else "program")
+            # Darwin may bind an ad-hoc signature to the executed inode.
+            # Keep each image distinct even when a source path repeats.
+            suffix = ".exe" if target == "windows-x86_64" else ""
+            exe = work / f"program-{fixture_id}{suffix}"
             exe.write_bytes(invoke([assembler, cas.name, flag], cwd=work).stdout)
             exe.chmod(0o755)
             run = invoke([exe.resolve()], cwd=work, check=False)
             if (run.returncode, run.stdout, run.stderr) != (42, b"", b""):
                 raise ValueError(f"{source}: capacity executable did not return 42: {run!r}")
+
+        # Exact lexical cap (including EOF) without stressing AST/lowering
+        # quotas: each regular assignment uses 20 tokens and two AST nodes.
+        token_cap = stats[3]
+        count, remainder = divmod(token_cap - 34, 20)
+        if count < 1 or remainder % 2:
+            raise ValueError("token fixture requires a sufficiently large even cap")
+        depth = 8 + remainder // 2
+        token_source = ("fn keep(x:i64) i64{return x;}\nfn main() i64{var x:i64=42;\n"
+                        + "x=" + "(" * depth + "42" + ")" * depth + ";\n"
+                        + "x=((((((((42))))))));\n" * (count - 1)
+                        + "return keep(x);\n}")
+        token_file = work / "token-limit.zcr"
+        token_file.write_bytes(token_source.encode("ascii"))
+        measured = parse_usage(invoke([compiler, token_file.name, flag, "--capacity-usage"],
+                                      cwd=work).stdout)
+        if list(measured[2:4]) != [token_cap, token_cap]:
+            raise ValueError(f"token fixture missed exact cap: {measured}")
+        run_fixture(token_file.name)
+        token_file.write_bytes(token_source.replace("keep(x);", "keep(x,);").encode("ascii"))
+        failed = invoke([compiler, token_file.name, flag], cwd=work, check=False)
+        if (failed.returncode != 1 or failed.stdout or
+                f"too many tokens (limit {token_cap})".encode("ascii") not in failed.stderr):
+            raise ValueError(f"token limit +1 did not reject cleanly: {failed!r}")
+        print(f"Capacity fixture: exact {token_cap} lexer tokens executed; +1 rejected", flush=True)
 
         # Deliberately leave room for additional downstream assembler symbols.
         # Exceeding the old compiler label limit is not a promise that the new

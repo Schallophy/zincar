@@ -4189,8 +4189,8 @@ fn gen_program(g, prog) {
 // The shell (gen.zcr) and the driver (main.zcr) share this part. It was pulled out of main because
 // a file can only have one main, and the driver has to include the same lowering pass.
 //
-// The buffers (lexer tokens, AST nodes, the lowering scope table) are all allocated in **this function's** frame
-// and all become invalid on return. That is safe: the Module after lowering only points into h's arena
+// The token mapping and AST storage are released here. The lowering scope table is local.
+// All these buffers become invalid on return. That is safe: the Module after lowering only points into h's arena
 // (the string pool, the instruction records and the data segment are all halloc'd), and no longer references these temporary tables.
 // This invariant is guarded by the full-chain differential comparison in tests/driver.sh — once it is broken, print_module
 // immediately spits out garbage.
@@ -4206,8 +4206,6 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(lh + 32, 0);
     put64(lh + 40, src);
     put64(lh + 48, n);
-    put64(lh + 56, alloc(TOK_BYTES));
-    put64(lh + 64, TOK_MAX);
     put64(lh + 72, alloc(BLOB_MAX));     // aggregate decoded-string budget, enforced by lex()
     put64(lh + 80, map);
     lex(lh);
@@ -4286,5 +4284,6 @@ fn cc_front(h, src, n, file, map, safe, measure) {
         zcr_putn(get64(g + 128)); zcr_print(" "); zcr_putn(LAB_MAX); zcr_print("\n");
     }
     ast_release(p);
+    lx_release(lh);
     return 0;
 }

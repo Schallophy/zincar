@@ -385,6 +385,10 @@ see the same numbers without writing the include seven times.
 There is one rule: **will a second file use it**. If yes, put it in `limits.zcr`; if not, write it at
 the top of this file (`backend.zcr`'s slot table and output buffer, `as.zcr`'s ELF image).
 
+The table below records the historical limits at the time of this consolidation,
+not the live compiler's limits. The current lexer limit is 167,936 tokens per
+lexical pass (including EOF); see [the live limits](compiler/limits.zcr).
+
 | Limit | Value | Name |
 |---|---|---|
 | Single source file / expansion total (comments stripped) | 384 KiB | `SRC_MAX` |
