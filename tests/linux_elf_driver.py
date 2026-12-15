@@ -1,4 +1,4 @@
-"""Verify the native build driver's shared Linux text path (also cross-host)."""
+"""Verify the native build driver's shared Linux, macOS ARM64 and Windows x64 text paths."""
 import argparse
 import json
 import pathlib
@@ -28,7 +28,9 @@ os.execv({binary!r}, [{binary!r}] + sys.argv[1:])
 
 def check(driver, compiler, assembler):
     linux = platform.system() == "Linux" and platform.machine() == "x86_64"
-    hosts = ["linux-x86_64", "macos-aarch64", "windows-x86_64"]
+    mac = platform.system() == "Darwin" and platform.machine() == "arm64"
+    hosts = ["linux-x86_64", "macos-aarch64", "windows-x86_64", "macos-x86_64"]
+    modes = {hosts[0]: "--emit=elf-asm", hosts[1]: "--emit=asm", hosts[2]: "--emit=coff-asm"}
     with tempfile.TemporaryDirectory(prefix="zincar-shared-driver-") as d:
         work = pathlib.Path(d)
         (work / "compute.zcr").write_text("fn main() i64 { return 42; }\n", encoding="ascii")
@@ -40,13 +42,15 @@ def check(driver, compiler, assembler):
             ("linux-opt", hosts[0], ["--opt"]),
             ("linux-auto", hosts[0], ["--stack=auto"]),
             ("linux-guard", hosts[0], ["--opt", "--safe", "--stack-guard", "--stack=auto"]),
-            ("mac-cas", hosts[1], []),
+            ("mac-arm-base", hosts[1], []),
+            ("mac-arm-opt", hosts[1], ["--opt"]),
+            ("mac-arm-guard", hosts[1], ["--opt", "--safe", "--stack-guard", "--stack=auto"]),
+            ("mac-intel-cas", hosts[3], []),
             ("windows-coff", hosts[2], []),
             ("windows-coff-guard", hosts[2], ["--opt", "--safe", "--stack-guard", "--stack=3MiB"]),
         ]
         for outname, target, flags in dist:
-            emit = {hosts[0]: "--emit=elf-asm", hosts[2]: "--emit=coff-asm"}.get(target)
-            shared = emit is not None
+            shared = target in modes
             out = work / outname
             args = [driver, cc, az, target]
             tf = "--target=" + target
@@ -54,7 +58,7 @@ def check(driver, compiler, assembler):
             cc_log = json.loads((work / "cc.log").read_text().splitlines()[-1])
             as_log = json.loads((work / "az.log").read_text().splitlines()[-1])
             assert cc_log == ["compute.zcr", tf] + (
-                [emit] if shared else []
+                [modes[target]] if shared else []
             ) + flags, cc_log
             assert as_log[0].endswith(".s" if shared else ".cas") and as_log[1:] == [tf], as_log
             assert not list(work.glob(outname + ".mkexe.*")), "temporary files leaked"
@@ -62,19 +66,22 @@ def check(driver, compiler, assembler):
             legacy = run([compiler, "compute.zcr", tf, *flags], work).stdout
             (work / "comparison.cas").write_bytes(legacy)
             assert out.read_bytes() == run([assembler, "comparison.cas", tf], work).stdout
-            if linux and target == hosts[0]:
+            if (linux and target == hosts[0]) or (mac and target == hosts[1]):
                 payload = run([str(out)], work, expected=42)
                 assert not payload.stdout and not payload.stderr
             saved = out.read_bytes()
             stamp = (work / (outname + ".mkexe")).read_bytes()
             assert stamp[0] == (4 if shared else 3)
             assert b"is up to date" in run(args + ["compute.zcr", outname, *flags], work).stdout
-            if target == hosts[2]:
+            if target in (hosts[1], hosts[2]):
+                # A pre-migration artifact must rebuild once, even
+                # when its source and compiler/assembler have not changed.
                 stamp_path = work / (outname + ".mkexe")
                 stamp_path.write_bytes(bytes([3]) + stamp[1:])
-                assert b"is up to date" not in run(args + ["compute.zcr", outname, *flags], work).stdout
+                updated = run(args + ["compute.zcr", outname, *flags], work)
+                assert b"is up to date" not in updated.stdout
                 stamp = stamp_path.read_bytes()
-                assert stamp[0] == 4
+                assert stamp[0] == 4 and out.read_bytes() == saved
             failed = run(args + ["bad.zcr", outname, *flags], work, expected=1)
             assert b"undefined variable missing" in failed.stderr
             assert out.read_bytes() == saved and (work / (outname + ".mkexe")).read_bytes() == stamp
@@ -82,6 +89,8 @@ def check(driver, compiler, assembler):
             print("native driver: " + outname + " parity + cache + error preservation")
         if not linux:
             print("ELF execution omitted: host is not Linux x86-64")
+        if not mac:
+            print("Mach-O ARM64 execution omitted: host is not macOS ARM64")
 
 
 if __name__ == "__main__":

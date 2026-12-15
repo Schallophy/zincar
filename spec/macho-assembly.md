@@ -1,9 +1,10 @@
 # Shared macOS ARM64 assembly (pilot)
 
 `bin/zincar emit-macho-asm program.zcr --target=macos-aarch64 > program.s`
-exposes the native backend's existing Apple-compatible ARM64 assembly. The
-default build and frozen CAS bootstrap are not switched by this pilot. Intel
-macOS and Windows are out of scope.
+exposes the native backend's existing Apple-compatible ARM64 assembly. For
+this target, native `zincar build` and `zincar run` assemble the same source
+with the bundled assembler and need no Apple toolchain at runtime. The
+frozen CAS bootstrap, Intel macOS, and Windows routes are unchanged.
 
 ```sh
 zincar-as program.s --target=macos-aarch64 > program-native
