@@ -32,28 +32,14 @@ fn fl_move(from: str, to: str) i64 {
     unsafe { r = sys_rename(from, to); }
     return r;
 }
-// The same for a string body. A []u8 cannot be built from a str variable (the slice
-// initializer only takes literals, []T, [N]T and alloc), so this walks the bytes with the
-// same retry rule as io_write_all: EINTR is retried, a short write continues the tail, and a
-// write that stops without an error is -5 (EIO).
+// The same for a NUL-terminated string; do not write the terminator.
 fn fl_put_str(path: str, mode: i64, s: str) i64 {
     var fd = 0;
     unsafe { fd = sys_create(path, mode); }
     if (fd < 0) { return fd; }
-    var n = 0;
-    unsafe { n = zcr_strlen(s); }
-    var done = 0;
-    var err = 0;
-    while (done < n) {
-        var w = 0;
-        unsafe { w = sys_write(fd, ptr(s) + done, n - done); }
-        if (w == 0 - 4) { continue; }
-        if (w <= 0) { err = w; break; }
-        done = done + w;
-    }
+    let w = io_write_str(fd, s);
     var c = 0;
     unsafe { c = sys_close(fd); }
-    if (err < 0) { return err; }
-    if (done != n) { return 0 - 5; }
+    if (w < 0) { return w; }
     return c;
 }

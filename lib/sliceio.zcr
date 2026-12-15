@@ -74,3 +74,27 @@ fn io_write_all(fd, buf: []u8) i64 {
     }
     return done;
 }
+
+// Write a str without its NUL terminator. Returns 0 or a negative errno.
+// As with io_write_all, failures may leave a written prefix.
+fn io_write_str(fd: i64, text: str) i64 {
+    var n = 0;
+    unsafe { n = zcr_strlen(text); }
+    var done = 0;
+    while (done < n) {
+        var r = 0;
+        unsafe { r = sys_write(fd, ptr(text) + done, n - done); }
+        if (r == 0 - 4) { continue; }
+        if (r < 0) { return r; }
+        if (r == 0) { return 0 - 5; }
+        done = done + r;
+    }
+    return 0;
+}
+
+// Write the text followed by a newline; stop on the first failure.
+fn io_write_line(fd: i64, text: str) i64 {
+    let r = io_write_str(fd, text);
+    if (r < 0) { return r; }
+    return io_write_str(fd, "\n");
+}
