@@ -4,6 +4,7 @@
 // the preheader; --no-licm keeps it; the behaviour does not change.
 
 include "lib/suite.zcr";
+include "../compiler/licm.zcr";
 
 const IR_CAP = 1048576;
 
@@ -13,6 +14,57 @@ fn in_function(ir, n, needle) i64 {
     let fe = tst_find_from(ir, fs + 1, n, "fn main(");
     if (fe <= fs) { return 0 - 1; }
     return tst_find_from(ir, fs, fe, needle);
+}
+
+// Directly drive the same IR-prefix index used by both loop passes.
+fn licm_check_labels(st) {
+    let table = alloc(LICM_LABEL_BYTES);
+    let f = alloc(64);
+    let nodes = alloc(520 * 120);
+    put64(f + 24, nodes);
+    licm_labels_init(table);
+    licm_labels_restart(table);
+
+    var i = 0;
+    while (i < 520) {
+        let x = nodes + i * 120;
+        put64(x, 6);
+        var key = 8 + i * 8;
+        if (i == 1) { key = 8388616; } // same index slot as 8
+        if (i == 2) { key = 8; }       // first matching label must win
+        put64(x + 16, key);
+        put64(x + 104, (x + 120) * (i < 519));
+        i = i + 1;
+    }
+    let stop = nodes + 519 * 120;
+    if (licm_label_before(table, f, nodes, 8) != 0) {
+        tst_bad(st, "empty prefix found a label");
+        return 0;
+    }
+    licm_label_remember(table, nodes);
+    if (licm_label_before(table, f, nodes + 120, 8388616) != 0) {
+        tst_bad(st, "prefix index found a forward target");
+        return 0;
+    }
+    i = 1;
+    while (i < 519) {
+        licm_label_remember(table, nodes + i * 120);
+        i = i + 1;
+    }
+    if (licm_label_before(table, f, stop, 8) != nodes ||
+        licm_label_before(table, f, stop, 8388616) != nodes + 120 ||
+        licm_label_before(table, f, stop, 4152) != nodes + 518 * 120 ||
+        licm_label_before(table, f, stop, 4160) != 0) {
+        tst_bad(st, "prefix index changed collision or saturation semantics");
+        return 0;
+    }
+    licm_labels_restart(table);
+    if (licm_label_before(table, f, nodes, 8) != 0) {
+        tst_bad(st, "restart saw last scan's labels");
+    } else {
+        tst_ok(st, "label prefix index: collisions, saturation, forward targets and restart");
+    }
+    return 0;
 }
 
 fn main(hp, sp) i64 {
@@ -46,6 +98,8 @@ fn main(hp, sp) i64 {
         tst_bad(st, "Tool build failed");
         return tst_summary(st, "S14");
     }
+
+    licm_check_labels(st);
 
     let src = alloc(1024);
     tst_path(src, scratch, "loop.zcr");
