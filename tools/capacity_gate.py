@@ -133,17 +133,38 @@ def verify(target, compiler, assembler):
         if growth["symbol_slots"][0] <= 2048:
             raise ValueError("assembler did not preserve definitions across table growth")
         print("Assembler capacity: ordinary labels preserved across repeated growth", flush=True)
-        # The exact-full case deliberately has no unresolved lookups. The
-        # legacy assembler reported "table full" on missing lookups at this
-        # boundary, including some instructions with numeric operands.
+        # Numeric literals still resolve with every logical symbol in use.
         max_symbols = growth["symbol_slots"][1]
-        full = b"_start:\n    ret\n" + b"".join(
+        code = b"_start:\n    mov eax, 60\n    mov edi, 42\n    syscall\n"
+        definitions = b"".join(
             f"boundary_fixture_{i}:\n".encode("ascii") for i in range(max_symbols - 1)
         )
+        small = work / "boundary-start.cas"
+        small.write_bytes(code)
+        full = code + definitions
         grow.write_bytes(full)
         if assembler_usage(assembler, grow, grow_flag, work)["symbol_slots"] != (
                 max_symbols, max_symbols):
-            raise ValueError("assembler did not accept exactly its symbol limit")
+            raise ValueError("assembler did not accept numeric input at exactly its symbol limit")
+        plain = invoke([assembler, small.name, grow_flag], cwd=work).stdout
+        at_limit = invoke([assembler, grow.name, grow_flag], cwd=work).stdout
+        labels_file = work / "boundary-definitions.s"
+        labels_file.write_bytes(definitions)
+        companion = invoke([assembler, small.name, "--source=" + labels_file.name,
+                            grow_flag], cwd=work).stdout
+        if plain != at_limit or plain != companion:
+            raise ValueError("extra definitions changed an otherwise identical program image")
+        if target == "linux-x86_64":
+            exe = work / "full-symbols"
+            exe.write_bytes(at_limit)
+            exe.chmod(0o755)
+            if invoke([exe.resolve()], cwd=work, check=False).returncode != 42:
+                raise ValueError("program at the symbol limit did not execute normally")
+        grow.write_bytes(b"_start:\n    jmp ordinary_missing_name\n" + definitions)
+        missing = invoke([assembler, grow.name, grow_flag], cwd=work, check=False)
+        if (missing.returncode != 1 or missing.stdout or
+                b"undefined symbol 'ordinary_missing_name" not in missing.stderr):
+            raise ValueError("missing name at full capacity was not diagnosed as undefined")
         grow.write_bytes(full + b"boundary_fixture_over:\n")
         rejected = invoke([assembler, grow.name, grow_flag], cwd=work, check=False)
         if (rejected.returncode != 1 or rejected.stdout or
