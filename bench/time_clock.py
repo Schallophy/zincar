@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import re
 import statistics
+import struct
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -86,7 +87,9 @@ def build_clock(checkout, work, target, backend):
                         "--target=" + target, "--backend=" + backend, "--safe", "--opt"],
                        cwd=checkout, stdout=out, check=True)
     binary = work / "clock"
-    subprocess.run([os.environ.get("CC", "cc"), "-O2", harness, assembly, "-o", binary], check=True)
+    cc = os.environ.get("CC", "clang" if backend == "llvm" else "cc")
+    flags = ["-no-pie"] if target == "linux-x86_64" else []
+    subprocess.run([cc, "-O2", *flags, harness, assembly, "-o", binary], check=True)
     return binary
 
 
@@ -97,13 +100,22 @@ def standalone_size(checkout, work, text, backend):
     subprocess.run([checkout / "bin/zincar", "build", source, "--safe", "--opt",
                     "--backend=" + backend, "-o", binary],
                    cwd=checkout, stdout=subprocess.DEVNULL, check=True)
+    result = {"file_bytes": binary.stat().st_size}
     if sys.platform == "darwin":
         sections = subprocess.check_output(["size", "-m", binary], text=True)
-        text_bytes = int(re.search(r"Section __text: (\d+)", sections)[1])
+        result["text_bytes"] = int(re.search(r"Section __text: (\d+)", sections)[1])
     else:
-        sections = subprocess.check_output(["size", "-A", binary], text=True)
-        text_bytes = int(re.search(r"^\.text\s+(\d+)", sections, re.MULTILINE)[1])
-    return {"file_bytes": binary.stat().st_size, "text_bytes": text_bytes}
+        # Zincar's standalone ELF can omit section headers. Measure the
+        # file-backed extent of each executable load segment for both builds.
+        data = binary.read_bytes()
+        phoff, = struct.unpack_from("<Q", data, 32)
+        phsize, phnum = struct.unpack_from("<HH", data, 54)
+        result["executable_segment_bytes"] = sum(
+            filesz
+            for kind, flags, _, _, _, filesz in
+            (struct.unpack_from("<IIQQQQ", data, phoff + i * phsize) for i in range(phnum))
+            if kind == 1 and flags & 1)
+    return result
 
 
 def main():

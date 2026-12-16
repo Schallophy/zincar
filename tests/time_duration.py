@@ -32,8 +32,8 @@ def run_interpreted(root, work, compiler, target, cases, env):
     for name, source, real in cases:
         ir = work / (name + ".ir")
         p = subprocess.run(
-            [compiler, source, "--safe", "--emit=ir", "--target=" + target,
-             "--stdlib-root=" + str(root / "lib")],
+            [compiler, source.as_posix(), "--safe", "--emit=ir", "--target=" + target,
+             "--stdlib-root=" + (root / "lib").as_posix()],
             cwd=root, env=env, capture_output=True, timeout=90)
         if p.returncode or p.stderr:
             raise AssertionError((name, "IR emission", p.returncode, p.stderr))
