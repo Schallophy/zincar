@@ -617,9 +617,73 @@ fn ll_sys_mem_alloc(g, h, x) {
     return 0;
 }
 
+// The normalized lock primitive is a module-local LLVM helper: open/create,
+// non-blocking exclusive lock, and close on busy/error. The helper is emitted
+// once when lock_open is used by any function.
+fn ll_sys_lock_open(g, h, x) {
+    put64(g + 104, 1);
+    let ap = i_argp(x);
+    let pv = ll_op(g, ap, 0);
+    let ov = ll_op(g, ap + 16, 0);
+    let r = ll_new(g);
+    bo(g, "  "); bo_num(g, "%v", r);
+    bo(g, " = call i64 @\"__zincar_lock_open\"(i64 ");
+    ll_val(g, ap, 0, pv);
+    bo(g, ", i64 ");
+    ll_val(g, ap + 16, 0, ov);
+    bo(g, ")\n");
+    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), r); }
+    return 0;
+}
+
+fn ll_lock_call(g, t, op, out, input) {
+    bo(g, "  "); bo(g, out); bo(g, " = call i64 asm sideeffect \"");
+    if (t == TGT_ARM) {
+        if (op == 0) { bo(g, "mov x0, $1\\0Amovz x1, #0x202\\0Amovk x1, #0x100, lsl #16\\0Amov x2, #384\\0Amov x16, #5\\0Asvc #0x80\\0Acneg $0, x0, cs"); }
+        else if (op == 1) { bo(g, "mov x0, $1\\0Amov x1, #6\\0Amov x16, #131\\0Asvc #0x80\\0Acneg $0, x0, cs"); }
+        else { bo(g, "mov x0, $1\\0Amov x16, #6\\0Asvc #0x80\\0Acneg $0, x0, cs"); }
+        bo(g, "\", \"=r,r,~{x0},~{x1},~{x2},~{x16},~{cc},~{memory}\"(i64 "); bo(g, input); bo(g, ")\n");
+        return 0;
+    }
+    let mac = t == TGT_MACOS;
+    if (op == 0) {
+        if (mac) { bo(g, "movq $1, %rdi\\0Amovl $$16777730, %esi\\0Amovl $$384, %edx\\0Amovl $$0x2000005, %eax"); }
+        else { bo(g, "movq $1, %rdi\\0Amovl $$524354, %esi\\0Amovl $$384, %edx\\0Amovl $$2, %eax"); }
+    } else if (op == 1) {
+        if (mac) { bo(g, "movq $1, %rdi\\0Amovl $$6, %esi\\0Amovl $$0x2000083, %eax"); }
+        else { bo(g, "movq $1, %rdi\\0Amovl $$6, %esi\\0Amovl $$73, %eax"); }
+    } else {
+        if (mac) { bo(g, "movq $1, %rdi\\0Amovl $$0x2000006, %eax"); }
+        else { bo(g, "movq $1, %rdi\\0Amovl $$3, %eax"); }
+    }
+    bo(g, "\\0Asyscall");
+    if (mac) { bo(g, "\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax"); }
+    bo(g, "\\0Amovq %rax, $0\", \"=r,r,~{rax},~{rdi},~{rsi},~{rdx},~{rcx},~{r11},~{cc},~{memory}\"(i64 "); bo(g, input); bo(g, ")\n");
+    return 0;
+}
+
+fn ll_lock_helper(g) {
+    let t = ll_target(get64(g));
+    var busy = 0 - 35;
+    if (t == TGT_LINUX) { busy = 0 - 11; }
+    bo(g, "define internal i64 @\"__zincar_lock_open\"(i64 %path, i64 %out) {\nentry:\n  %pn = icmp eq i64 %path, 0\n  %on = icmp eq i64 %out, 0\n  %bad = or i1 %pn, %on\n  br i1 %bad, label %efault, label %open\nefault:\n  ret i64 -14\nopen:\n  ");
+    ll_lock_call(g, t, 0, "%fd", "%path");
+    bo(g, "  %ofail = icmp slt i64 %fd, 0\n  br i1 %ofail, label %fdret, label %lock\nfdret:\n  ret i64 %fd\nlock:\n  ");
+    ll_lock_call(g, t, 1, "%fr", "%fd");
+    bo(g, "  %lok = icmp eq i64 %fr, 0\n  br i1 %lok, label %success, label %lockfail\nsuccess:\n  %op = inttoptr i64 %out to ptr\n  store i64 %fd, ptr %op\n  ret i64 0\nlockfail:\n  %isbusy = icmp eq i64 %fr, ");
+    bo_num(g, "", busy);
+    bo(g, "\n  br i1 %isbusy, label %busy, label %error\nbusy:\n  ");
+    ll_lock_call(g, t, 2, "%b", "%fd");
+    bo(g, "  ret i64 1\nerror:\n  ");
+    ll_lock_call(g, t, 2, "%e", "%fd");
+    bo(g, "  ret i64 %fr\n}\n\n");
+    return 0;
+}
+
 fn ll_sys(g, h, x) {
     if (e_win_c(h)) { bo(g, "  call void @llvm.trap()\n"); return 0; }
     if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) { return ll_sys_mem_alloc(g, h, x); }
+    if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) { return ll_sys_lock_open(g, h, x); }
     if (ll_target(h) != TGT_LINUX && zcr_strcmp(sdata(i_f1(x)), "pipe") == 0) {
         return ll_sys_pipe_mac(g, x);
     }
@@ -959,6 +1023,7 @@ fn ll_emit_module(h) {
     put64(g + 72, 0);
     put64(g + 80, 0);
     put64(g + 88, alloc(IR_ARGS_MAX * 8));
+    put64(g + 104, 0);
 
     let mainf = be_check(h, 0);
     ll_check(h);
@@ -994,6 +1059,7 @@ fn ll_emit_module(h) {
         ll_func(g, f);
         f = get64(f);
     }
+    if (get64(g + 104) != 0) { ll_lock_helper(g); }
     if (!c_abi(h)) { ll_start(g, mainf); }
     bo_flush(g);
     return 0;

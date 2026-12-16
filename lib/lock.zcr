@@ -1,0 +1,40 @@
+module lock;
+
+// Minimal process-local exclusive lock handle contract.
+//
+// try_acquire opens (or creates in place) the lock file without truncating it,
+// then attempts one non-blocking exclusive lock on that open handle:
+//   Acquired(handle): this process now holds the lock; keep handle open.
+//   Busy: another open handle/process currently holds the exclusive lock.
+//   Error(code): a real open/lock I/O failure (negative errno, never Busy).
+// The lock lives on the opened file description, not on the path or its
+// existence. It is released only when the last descriptor referring to that
+// shared description closes: lock::close(handle), all processes holding a
+// duplicate exiting, or close-on-exec at exec. POSIX fork inherits that
+// descriptor (O_CLOEXEC applies only at exec), so a surviving child keeps the
+// lock until it closes the descriptor or execs. The lock file is never
+// unlinked to release a lock.
+pub enum Acquire {
+    Acquired(i64),
+    Busy,
+    Error(i64),
+}
+
+pub fn try_acquire(path: str) self::Acquire {
+    var out: [8]u8 = [];
+    var r = 0;
+    unsafe { r = sys_lock_open(path, ptr(out)); }
+    if (r == 0) {
+        var handle = 0;
+        unsafe { handle = get64(ptr(out)); }
+        return self::Acquire.Acquired(handle);
+    }
+    if (r == 1) { return self::Acquire.Busy(); }
+    return self::Acquire.Error(r);
+}
+
+pub fn close(handle: i64) i64 {
+    var r = 0;
+    unsafe { r = sys_close(handle); }
+    return r;
+}
