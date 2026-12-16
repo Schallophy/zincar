@@ -359,6 +359,23 @@ three non-creating flags, so creation has exactly one spelling. `examples/write.
 acceptance case; `tests/file.zcr` checks the raw call, truncation, the mode, the failures and
 the `--safe` caller.
 
+`fl_append(path, mode, data)` and `fl_append_str(path, mode, s)` append on top of
+`sys_open_append(path, mode)`: the file is created in place when absent (mode applies only on
+creation), existing bytes are preserved, and the OS positions every write at the current end
+using `O_APPEND` on Linux/macOS and `FILE_APPEND_DATA` on Windows — never a userspace
+seek-and-write pair. They return 0 or the first negative errno (a short write without an error
+is `-5`, EIO). There is deliberately no atomicity promise across multiple writes: a slice may
+be split by the write-all loop, and concurrent writers can interleave between separate write
+calls. The shared test `tests/fixtures/append.zcr` + `tests/append.py` (run by
+`tests/core_acceptance.py` on Linux, macOS and Windows) covers first creation, preserving
+existing bytes, two processes appending short records, and I/O errors; `tests/file.zcr` checks
+two append handles on the same file and the safe facade. The IR interpreter implements the same
+primitive (`os.open(..., O_APPEND)` on POSIX; on Windows `CreateFileW(OPEN_ALWAYS,
+FILE_APPEND_DATA, ...)` wrapped with `msvcrt.open_osfhandle` in binary mode without CRT
+`_O_APPEND`, joining the normal fd lifecycle); `tests/fixtures/append_ir.ir` +
+`tests/append_ir.py` run two real interpreter processes concurrently and verify the original
+binary prefix and every record byte-for-byte, plus a missing-parent `-ENOENT` failure.
+
 `fl_get(path, buf)` is the read side: it fills `buf` and returns the byte count, and a file that
 does not fit returns `-34` (ERANGE) rather than a silently truncated read — a full buffer is
 disambiguated by one extra byte read into a scratch slice. `fl_move(from, to)` is `sys_rename`,

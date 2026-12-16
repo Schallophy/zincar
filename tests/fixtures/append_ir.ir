@@ -1,0 +1,62 @@
+data .path "__APPEND_PATH__\x00"
+data .bad "__BAD_PATH__\x00"
+data .ready "ready\n"
+
+fn main(p0):
+L0:
+  t0 = p0 == 2
+  br t0, Lbad, Lopen
+Lbad:
+  t1 = global .bad
+  t2 = 420
+  t3 = syscall open_append(t1, t2)
+  t4 = 0 - t3
+  ret t4
+Lopen:
+  t5 = alloca 16
+  t6 = alloca 1
+  t7 = global .path
+  t8 = 420
+  t9 = syscall open_append(t7, t8)
+  t10 = t9 < 0
+  br t10, Lerr, Lready
+Lerr:
+  ret 1
+Lready:
+  t11 = global .ready
+  t12 = syscall write(1, t11, 6)
+  t13 = syscall read(0, t6, 1)
+  t14 = p0 == 1
+  br t14, Ltagb, Ltaga
+Ltaga:
+  store1[t5 + 0] = 65
+  jmp Lconst
+Ltagb:
+  store1[t5 + 0] = 66
+Lconst:
+  store1[t5 + 2] = 0
+  store1[t5 + 3] = 255
+  store1[t5 + 4] = 13
+  store1[t5 + 5] = 10
+  store1[t5 + 6] = 0
+  store1[t5 + 7] = 0
+  t15 = 72623859790382856
+  store[t5 + 8] = t15
+  t16 = 0
+Lloop:
+  t17 = t16 < 128
+  br t17, Lwrite, Ldone
+Lwrite:
+  store1[t5 + 1] = t16
+  t18 = syscall write(t9, t5, 16)
+  t19 = t18 == 16
+  br t19, Lnext, Lwfail
+Lnext:
+  t16 = t16 + 1
+  jmp Lloop
+Lwfail:
+  t20 = syscall close(t9)
+  ret 2
+Ldone:
+  t21 = syscall close(t9)
+  ret t21

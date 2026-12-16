@@ -563,8 +563,7 @@ fn am_sys_mem_alloc(g, x, nx, reserved) {
     let ap = i_argp(x);
     if (reserved) { am_ldop(g, "x1", get64(ap), get64(ap + 8)); }
     else { am_ldv(g, "x1", get64(ap), get64(ap + 8)); }
-    bo(g, "    mov x0, #0\n    mov x2, #3\n    mov x3, #0x1002\n");
-    bo(g, "    mov x4, #-1\n    mov x5, #0\n    mov x16, #197\n    svc #0x80\n    cneg x0, x0, cs\n");
+    bo(g, "    mov x0, #0\n    mov x2, #3\n    mov x3, #0x1002\n    mov x4, #-1\n    mov x5, #0\n    mov x16, #197\n    svc #0x80\n    cneg x0, x0, cs\n");
     if (reserved) {
         if (i_dst(x) >= 0) { am_stdef(g, i_dst(x), "x0"); }
     } else {
@@ -637,6 +636,7 @@ fn am_sys_num(p) {
     if (zcr_strcmp(sdata(p), "mem_free") == 0) { return 73; }
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 131; }
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 0 - 1; }
+    if (zcr_strcmp(sdata(p), "open_append") == 0) { return 5; }
     return 0 - 1;
 }
 
@@ -1012,6 +1012,9 @@ fn am_inst(g, f, x, nx) {
         }
         if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) {
             return am_sys_monotonic_ns(g, f, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
+            return am_sys_open_append(g, f, x, nx, 0);
         }
         var i = 0;
         let ap = i_argp(x);
@@ -1480,6 +1483,9 @@ fn am_inst_rg(g, f, x) {
         if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) {
             return am_sys_monotonic_ns(g, f, x, 0, 1);
         }
+        if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
+            return am_sys_open_append(g, f, x, 0, 1);
+        }
         var i = 0;
         let ap = i_argp(x);
         while (i < i_nargs(x)) {
@@ -1714,9 +1720,7 @@ fn am_start(g, mainf, stack) {
     let h = get64(g);
     let np = fn_np(mainf);
 
-    bo(g, ".text\n");
-    bo(g, ".globl _start\n");
-    bo(g, "_start:\n");
+    bo(g, ".text\n.globl _start\n_start:\n");
     // dyld/LC_MAIN: x0 = argc, x1 = argv. zcr_argc/zcr_argv need argv-8.
     aml(g, "sub x19, x1, #8");
     let args = startup_args_data(h);
@@ -1950,6 +1954,25 @@ fn am_sys_create(g, f, x, nx, rg) {
     aml(g, "mov x16, #5");             // open
     aml(g, "svc #0x80");
     aml(g, "cneg x0, x0, cs");
+    if (rg == 0) { am_cur_clr(g); }
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+fn am_sys_open_append(g, f, x, nx, rg) {
+    let ap = i_argp(x);
+    if (rg != 0) {
+        am_ldop(g, "x0", get64(ap), get64(ap + 8));
+        am_ldop(g, "x2", get64(ap + 16), get64(ap + 24));
+    } else {
+        am_ldv(g, "x0", get64(ap), get64(ap + 8));
+        am_ldv(g, "x2", get64(ap + 16), get64(ap + 24));
+    }
+    // O_WRONLY(1)|O_CREAT(0x200)|O_APPEND(8) = 521; Darwin open is 5.
+    bo(g, "    mov x1, #521\n    mov x16, #5\n    svc #0x80\n    cneg x0, x0, cs\n");
     if (rg == 0) { am_cur_clr(g); }
     if (i_dst(x) != 0 - 1) {
         if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
