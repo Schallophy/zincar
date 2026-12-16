@@ -53,8 +53,6 @@ include "propagate.zcr";
 //   +88  sigs     function signatures (FNS_MAX × 56)
 //   +96  nsig
 //   +104 syms     linked list of string symbols
-//   +112 symbuf   symbol name scratch (SYM_BYTES)
-//   +120 symbump
 //   +128 nlabels  generated labels across all functions
 //   +136 exported current body is an explicit C export
 //   +144 vbuf     value records (VBUF_BYTES)
@@ -778,14 +776,14 @@ fn vbump(g, n) {
     return p;
 }
 
-fn sbump(g, n) {
-    let p = get64(g + 120);
-    let e = p + n;
-    if (e > get64(g + 112) + SYM_BYTES) {
-        g_fail(g, get64(g + 176), "too many string literals (symbol name area 32 KiB exhausted)");
-    }
-    put64(g + 120, e);
-    return p;
+// Prefix is at most four bytes; an i64 decimal needs at most 20.
+// str_new synchronously copies the formatted bytes into the IR arena.
+fn numbered_symbol(h, prefix, number) {
+    let buf = alloc(24);
+    let n = zcr_strlen(prefix);
+    if (n > 4) { zcr_exit(1); }
+    zcr_memcpy(buf, prefix, n);
+    return str_new(h, buf, n + put_dec(buf + n, number));
 }
 
 fn vnew(g, tag, num) {
@@ -1231,11 +1229,7 @@ fn gv_add(g, v) {
     else if (tb == 7) { iv = iv & 4294967295; }
 
     // The symbol name `.gN` — a different namespace from the `.strN` of strings.
-    let buf = sbump(g, 16);
-    put8(buf, 46);                       // '.'
-    put8(buf + 1, 103);                  // 'g'
-    let d = put_dec(buf + 2, GNGV(g));
-    let sym = str_new(GH(g), buf, 2 + d);
+    let sym = numbered_symbol(GH(g), ".g", GNGV(g));
 
     let sz = sizeof_base(tb);
     let init = alloc(8);
@@ -1598,13 +1592,7 @@ fn intern(g, p, n) {
         s = get64(s + 0);
         k = k + 1;
     }
-    let buf = sbump(g, 16);
-    put8(buf + 0, 46);                   // '.'
-    put8(buf + 1, 115);                  // 's'
-    put8(buf + 2, 116);                  // 't'
-    put8(buf + 3, 114);                  // 'r'
-    let d = put_dec(buf + 4, k);
-    let sym = str_new(GH(g), buf, 4 + d);
+    let sym = numbered_symbol(GH(g), ".str", k);
     // A literal in the data segment must carry its own trailing 0, and that 0 counts towards the length —
     // zincar's strings have no length field, zcr_strlen can only find the end by looking for a 0.
     // Without it the string would keep swallowing bytes until the end of the data segment, and what it reads depends on whatever data happens to follow.
@@ -4492,8 +4480,6 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 88, alloc(FNS_BYTES));
     put64(g + 96, 0);
     put64(g + 104, 0);
-    put64(g + 112, alloc(SYM_BYTES));
-    put64(g + 120, get64(g + 112));
     put64(g + 128, 0);
     put64(g + 144, alloc(VBUF_BYTES));
     put64(g + 152, get64(g + 144));
