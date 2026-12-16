@@ -281,6 +281,7 @@ fn sys_num_of(h, p) {
     if (zcr_strcmp(sdata(p), "mem_free") == 0) { return tsel(is_macos(h), 0x2000049, 11); }
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return tsel(is_macos(h), 0x2000083, 73); }
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return tsel(is_macos(h), 0 - 1, 228); }
+    if (zcr_strcmp(sdata(p), "open_append") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -348,6 +349,7 @@ fn sys_num(p) {
     if (zcr_strcmp(sdata(p), "mem_free") == 0) { return 11; }
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 73; }
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 228; }
+    if (zcr_strcmp(sdata(p), "open_append") == 0) { return 2; }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -771,6 +773,26 @@ fn e_sys_monotonic_ns(g, f, x) {
     return 0;
 }
 
+// Open/create in place with OS append mode, write-only; every write on the
+// returned fd goes to the current end (Linux O_APPEND, Darwin O_APPEND).
+// The existing bytes are preserved; mode only applies on creation.
+fn e_sys_open_append(g, f, x) {
+    let h = get64(g);
+    let ap = i_argp(x);
+    e_ldv(g, "rdi", get64(ap), get64(ap + 8));
+    e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
+    if (is_macos(h)) {
+        bol(g, "mov rdx, rsi");
+        bo(g, "    mov esi, 521\n    mov rax, 33554437\n    syscall\n");
+        e_norm_sys(g);
+    } else {
+        bol(g, "mov rdx, rsi");
+        bo(g, "    mov esi, 1089\n    mov eax, 2\n    syscall\n");
+    }
+    if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
+    return 0;
+}
+
 fn e_inst(g, f, x) {
     let k = ik(x);
 
@@ -875,6 +897,9 @@ fn e_inst(g, f, x) {
         }
         if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) {
             return e_sys_monotonic_ns(g, f, x);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
+            return e_sys_open_append(g, f, x);
         }
         if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
             let ap = i_argp(x);
@@ -1392,24 +1417,7 @@ fn e_macho_intel_start(g) {
     bo(g, "    mov rsi, r12\n    add rsi, r15\n    add rsi, 3\n    shl rsi, 3\n");
     bo(g, "    mov eax, "); bon(g, mmap_num(h)); bo(g, "\n");
     bo(g, "    xor edi, edi\n    mov edx, 3\n    mov r10d, "); bo(g, mmap_flags(h)); bo(g, "\n");
-    bo(g, "    mov r8, -1\n    xor r9d, r9d\n    syscall\n");
-    bo(g, "    setb cl\n    movzx rcx, cl\n    test rcx, rcx\n    jne L_zcr_macho_failure\n");
-    bo(g, "    mov [rax], r12\n    mov rcx, r12\n    mov r12, rax\n");
-    bo(g, "    lea rdi, [rax + 8]\n");
-    bo(g, "L_zcr_macho_copy_argv:\n");
-    bo(g, "    test rcx, rcx\n    je L_zcr_macho_argv_done\n");
-    bo(g, "    mov rax, [r13]\n    mov [rdi], rax\n");
-    bo(g, "    add r13, 8\n    add rdi, 8\n    sub rcx, 1\n    jmp L_zcr_macho_copy_argv\n");
-    bo(g, "L_zcr_macho_argv_done:\n");
-    bo(g, "    xor eax, eax\n    mov [rdi], rax\n    add rdi, 8\n");
-    bo(g, "L_zcr_macho_copy_env:\n");
-    bo(g, "    test r15, r15\n    je L_zcr_macho_env_done\n");
-    bo(g, "    mov rax, [r14]\n    mov [rdi], rax\n");
-    bo(g, "    add r14, 8\n    add rdi, 8\n    sub r15, 1\n    jmp L_zcr_macho_copy_env\n");
-    bo(g, "L_zcr_macho_env_done:\n");
-    bo(g, "    xor eax, eax\n    mov [rdi], rax\n    jmp L_zcr_macho_body\n\n");
-    bo(g, "L_zcr_macho_failure:\n");
-    bo(g, "    mov edi, 1\n    mov eax, 0x2000001\n    syscall\n    jmp L_zcr_macho_failure\n");
+    bo(g, "    mov r8, -1\n    xor r9d, r9d\n    syscall\n    setb cl\n    movzx rcx, cl\n    test rcx, rcx\n    jne L_zcr_macho_failure\n    mov [rax], r12\n    mov rcx, r12\n    mov r12, rax\n    lea rdi, [rax + 8]\nL_zcr_macho_copy_argv:\n    test rcx, rcx\n    je L_zcr_macho_argv_done\n    mov rax, [r13]\n    mov [rdi], rax\n    add r13, 8\n    add rdi, 8\n    sub rcx, 1\n    jmp L_zcr_macho_copy_argv\nL_zcr_macho_argv_done:\n    xor eax, eax\n    mov [rdi], rax\n    add rdi, 8\nL_zcr_macho_copy_env:\n    test r15, r15\n    je L_zcr_macho_env_done\n    mov rax, [r14]\n    mov [rdi], rax\n    add r14, 8\n    add rdi, 8\n    sub r15, 1\n    jmp L_zcr_macho_copy_env\nL_zcr_macho_env_done:\n    xor eax, eax\n    mov [rdi], rax\n    jmp L_zcr_macho_body\n\nL_zcr_macho_failure:\n    mov edi, 1\n    mov eax, 0x2000001\n    syscall\n    jmp L_zcr_macho_failure\n");
     bo(g, "L_zcr_macho_body:\n");
     return 0;
 }

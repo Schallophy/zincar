@@ -189,6 +189,7 @@ class Interp:
             "mem_free": self._sys_mem_free,
             "lock_open": self._sys_lock_open,
             "monotonic_ns": self._sys_monotonic_ns,
+            "open_append": self._sys_open_append,
         }
 
     # --- syscalls: really executed, not simulated ---
@@ -263,6 +264,16 @@ class Interp:
         try:
             name = self.mem.cstr(path)
             fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            self.fd_paths[fd] = name
+            return fd
+        except OSError as e:
+            return -e.errno
+
+    def _sys_open_append(self, path: int, mode: int) -> int:
+        """Open/create in place, write-only append; every write goes to EOF. Returns fd or -errno."""
+        try:
+            name = self.mem.cstr(path)
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
             self.fd_paths[fd] = name
             return fd
         except OSError as e:

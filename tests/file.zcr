@@ -75,8 +75,8 @@ fn main(hp, sp) i64 {
     let nodir = alloc(1024);
     tst_path(nodir, scratch, "fl_nodir/inside.txt");
 
-    // --- [1/3] the raw call ------------------------------------------------
-    tst_out("[1/3] sys_create: create-or-truncate, write-only, an fd back\n");
+    // --- [1/4] the raw call ------------------------------------------------
+    tst_out("[1/4] sys_create: create-or-truncate, write-only, an fd back\n");
     let data: []u8 = "zincar writes\n";
     let fd = sys_create(f1, FILE_READ);
     fl_ok(st, "sys_create returns a non-negative fd", fd >= 0);
@@ -96,8 +96,8 @@ fn main(hp, sp) i64 {
     for (var i = 0; i < rn && same; i = i + 1) { if (get8(rbuf + i) != data[i]) { same = 0; } }
     fl_ok(st, "the bytes read back are the bytes written", same);
 
-    // --- [2/3] truncation, mode, and the paths that must fail --------------
-    tst_out("[2/3] truncation, the requested mode, and the failures\n");
+    // --- [2/4] truncation, mode, and the paths that must fail --------------
+    tst_out("[2/4] truncation, the requested mode, and the failures\n");
     let b2: []u8 = "ab";
     let fd2 = sys_create(f1, FILE_READ);
     fl_ok(st, "creating an existing file succeeds", fd2 >= 0);
@@ -117,8 +117,8 @@ fn main(hp, sp) i64 {
     fl_ok(st, "sys_open on a missing path does not create it", sys_open(missing, 0) < 0);
     fl_ok(st, "... the path is still absent afterwards", st_size(missing) < 0);
 
-    // --- [3/3] the library facade and a --safe caller ----------------------
-    tst_out("[3/3] lib/file.zcr: fl_put / fl_put_str, plus a --safe caller\n");
+    // --- [3/4] the library facade and a --safe caller ----------------------
+    tst_out("[3/4] lib/file.zcr: fl_put / fl_put_str, plus a --safe caller\n");
     fl_ok(st, "fl_put_str writes the file and returns 0", fl_put_str(f3, FILE_READ, "hello\n") == 0);
     fl_ok(st, "... with the size on disk", st_size(f3) == 6);
     fl_ok(st, "fl_put writes a slice and returns 0", fl_put(f1, FILE_READ, b2) == 0);
@@ -142,6 +142,47 @@ fn main(hp, sp) i64 {
     put64(rav + 16, 0);
     let code = tst_run_quiet(rav, env);
     fl_ok(st, "the --safe program wrote the file and saw its size", code == 7);
+
+    // --- [4/4] append: OS appends each write, preserves bytes, errors ---------
+    tst_out("[4/4] sys_open_append / fl_append: OS append on every write\n");
+    let ap = alloc(1024);
+    tst_path(ap, scratch, "fl_append_raw.txt");
+    let ap2 = alloc(1024);
+    tst_path(ap2, scratch, "fl_append_facade.txt");
+    let ap_nodir = alloc(1024);
+    tst_path(ap_nodir, scratch, "fl_append_nodir/inside.txt");
+    let ra: []u8 = "A";
+    let rb: []u8 = "B";
+    let rc: []u8 = "C";
+    let fa = sys_open_append(ap, FILE_READ);
+    fl_ok(st, "sys_open_append creates a missing file", fa >= 0);
+    let fb = sys_open_append(ap, FILE_READ);
+    fl_ok(st, "a second append handle opens the same file", fb >= 0);
+    if (fa >= 0 && fb >= 0) {
+        fl_ok(st, "write A through the first handle", write_view(fa, ra) == 1);
+        fl_ok(st, "write B through the second handle", write_view(fb, rb) == 1);
+        fl_ok(st, "write C through the first handle again", write_view(fa, rc) == 1);
+        sys_close(fa);
+        sys_close(fb);
+    }
+    var abuf_storage:[16]u8 = [];
+    let abuf = view_mut(abuf_storage);
+    let an = fl_get(ap, abuf);
+    fl_ok(st, "each write on either handle lands at the OS end (ABC)",
+          an == 3 && abuf[0] == 65 && abuf[1] == 66 && abuf[2] == 67);
+    fl_ok(st, "fl_append_str creates a missing file", fl_append_str(ap2, FILE_READ, "one\n") == 0);
+    let two: []u8 = "two\n";
+    fl_ok(st, "fl_append preserves existing bytes", fl_append(ap2, FILE_READ, two) == 0);
+    var fbuf_storage:[16]u8 = [];
+    let fbuf = view_mut(fbuf_storage);
+    let fcount = fl_get(ap2, fbuf);
+    fl_ok(st, "append did not truncate the earlier bytes",
+          fcount == 8 && fbuf[0] == 111 && fbuf[1] == 110 && fbuf[2] == 101 && fbuf[3] == 10 &&
+          fbuf[4] == 116 && fbuf[5] == 119 && fbuf[6] == 111 && fbuf[7] == 10);
+    fl_ok(st, "sys_open_append into a missing directory is negative",
+          sys_open_append(ap_nodir, FILE_READ) < 0 && st_size(ap_nodir) < 0);
+    fl_ok(st, "fl_append_str into a missing directory returns the errno",
+          fl_append_str(ap_nodir, FILE_READ, "x") < 0 && st_size(ap_nodir) < 0);
 
     return tst_summary(st, "S5l");
 }

@@ -40,7 +40,8 @@ def windows_sources():
     """Additional inputs absent from the source-only bootstrap staging list."""
     return (*[source for _, source, _ in CHECKED], STDIO, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
-            Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"))
+            Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
+            Path("tests/fixtures/append.zcr"))
 
 
 def checkout_output(root, output):
@@ -151,6 +152,9 @@ def run_core(root, cli, *, env=None):
         time_exe = build("std-time", Path("tests/fixtures/time.zcr"), *language_flags)
         exercise("time.py")(time_exe, work, env=env)
         passed("std-time")
+        append_exe = build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
+        exercise("append.py")(append_exe, work, env=env)
+        passed("std-append")
 
     # Keep the full platform-aware argument/help contract, not a subset.
     subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/cli_usage.py"],

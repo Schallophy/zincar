@@ -43,3 +43,33 @@ fn fl_put_str(path: str, mode: i64, s: str) i64 {
     if (w < 0) { return w; }
     return c;
 }
+
+// Append on top of the normalized append-open primitive. The file is created in
+// place when absent (mode applies only then), never truncated, and every write
+// is placed at the current end by the OS (O_APPEND / FILE_APPEND_DATA). Returns 0
+// or a negative errno; a short write without an error is -5 (EIO). This promises
+// no atomicity across multiple writes: concurrent writers can interleave between
+// separate write calls, and io_write_all may split one slice across several.
+fn fl_append(path: str, mode: i64, data: []u8) i64 {
+    var fd = 0;
+    unsafe { fd = sys_open_append(path, mode); }
+    if (fd < 0) { return fd; }
+    let w = io_write_all(fd, data);
+    var c = 0;
+    unsafe { c = sys_close(fd); }
+    if (w < 0) { return w; }
+    if (w != len(data)) { return 0 - 5; }
+    return c;
+}
+
+// String form of fl_append; the trailing NUL is not written.
+fn fl_append_str(path: str, mode: i64, s: str) i64 {
+    var fd = 0;
+    unsafe { fd = sys_open_append(path, mode); }
+    if (fd < 0) { return fd; }
+    let w = io_write_str(fd, s);
+    var c = 0;
+    unsafe { c = sys_close(fd); }
+    if (w < 0) { return w; }
+    return c;
+}
