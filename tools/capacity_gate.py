@@ -63,8 +63,8 @@ def parse_report(output, kind):
     return result
 
 
-def assembler_usage(assembler, cas, flag, cwd):
-    argv = [assembler, cas.name, flag]
+def assembler_usage(assembler, cas, flag, cwd, *options):
+    argv = [assembler, cas.name, flag, *options]
     info = parse_report(invoke([*argv, "--capacity-report"], cwd=cwd).stdout, "assembler")
     if info["input_bytes"][0] != cas.stat().st_size:
         raise ValueError("assembler report did not count all raw input bytes")
@@ -72,7 +72,7 @@ def assembler_usage(assembler, cas, flag, cwd):
     # symbol slot. The compiler-generated CAS has no aliases/redefinitions.
     labels = {m[1] for line in cas.read_bytes().splitlines()
               if (m := re.fullmatch(rb"([A-Za-z_.][A-Za-z0-9_.]*):", line.strip()))}
-    if not labels or info["symbol_slots"][0] != len(labels):
+    if not labels or info["symbol_slots"] != (len(labels), None):
         raise ValueError(f"assembler symbol occupancy does not match definitions: {flag}")
     image = invoke(argv, cwd=cwd).stdout
     if info["image_bytes"][0] != len(image):
@@ -134,7 +134,10 @@ def verify(target, compiler, assembler):
             raise ValueError("assembler did not preserve definitions across table growth")
         print("Assembler capacity: ordinary labels preserved across repeated growth", flush=True)
         # Numeric literals still resolve with every logical symbol in use.
-        max_symbols = growth["symbol_slots"][1]
+        # Test-only budget: 16K old + 32K new buckets, 32 bytes each.
+        max_symbols = 16384
+        budget = (max_symbols + max_symbols * 2) * 32
+        budget_flag = f"--symbol-memory-budget={budget}"
         code = b"_start:\n    mov eax, 60\n    mov edi, 42\n    syscall\n"
         definitions = b"".join(
             f"boundary_fixture_{i}:\n".encode("ascii") for i in range(max_symbols - 1)
@@ -143,11 +146,12 @@ def verify(target, compiler, assembler):
         small.write_bytes(code)
         full = code + definitions
         grow.write_bytes(full)
-        if assembler_usage(assembler, grow, grow_flag, work)["symbol_slots"] != (
-                max_symbols, max_symbols):
-            raise ValueError("assembler did not accept numeric input at exactly its symbol limit")
+        fit = assembler_usage(assembler, grow, grow_flag, work, budget_flag)
+        if (fit["symbol_slots"] != (max_symbols, None)
+                or fit["symbol_peak_bucket_bytes"] != (budget, budget)):
+            raise ValueError("assembler did not accept the exact bucket budget")
         plain = invoke([assembler, small.name, grow_flag], cwd=work).stdout
-        at_limit = invoke([assembler, grow.name, grow_flag], cwd=work).stdout
+        at_limit = invoke([assembler, grow.name, grow_flag, budget_flag], cwd=work).stdout
         labels_file = work / "boundary-definitions.s"
         labels_file.write_bytes(definitions)
         companion = invoke([assembler, small.name, "--source=" + labels_file.name,
@@ -161,17 +165,33 @@ def verify(target, compiler, assembler):
             if invoke([exe.resolve()], cwd=work, check=False).returncode != 42:
                 raise ValueError("program at the symbol limit did not execute normally")
         grow.write_bytes(b"_start:\n    jmp ordinary_missing_name\n" + definitions)
-        missing = invoke([assembler, grow.name, grow_flag], cwd=work, check=False)
+        missing = invoke([assembler, grow.name, grow_flag, budget_flag], cwd=work, check=False)
         if (missing.returncode != 1 or missing.stdout or
                 b"undefined symbol 'ordinary_missing_name" not in missing.stderr):
             raise ValueError("missing name at full capacity was not diagnosed as undefined")
         grow.write_bytes(full + b"boundary_fixture_over:\n")
-        rejected = invoke([assembler, grow.name, grow_flag], cwd=work, check=False)
+        rejected = invoke([assembler, grow.name, grow_flag, budget_flag], cwd=work, check=False)
         if (rejected.returncode != 1 or rejected.stdout or
-                f"symbol table full (limit {max_symbols})".encode("ascii") not in rejected.stderr):
-            raise ValueError("assembler did not reject an extra symbol without an image")
-        print("Assembler capacity: exact symbol limit accepted, next definition rejected",
-              flush=True)
+                b"symbol bucket memory budget exceeded" not in rejected.stderr):
+            raise ValueError("assembler did not refuse growth beyond the explicit budget")
+        if target == "linux-x86_64" and (exe.read_bytes() != plain or
+                invoke([exe.resolve()], cwd=work, check=False).returncode != 42):
+            raise ValueError("budget refusal did not preserve the caller's prior executable")
+        for invalid_budget in ("0", "9223372036854775808", "1KiB"):
+            bad_arg = invoke([assembler, small.name, grow_flag,
+                              f"--symbol-memory-budget={invalid_budget}"], cwd=work, check=False)
+            if (bad_arg.returncode != 2 or bad_arg.stdout or
+                    b"positive decimal symbol memory budget" not in bad_arg.stderr):
+                raise ValueError(f"invalid symbol budget accepted: {invalid_budget}")
+        # The old proposed cap is now just a test scale, not a default.
+        extra = b"".join(f"larger_fixture_{i}:\n".encode("ascii")
+                         for i in range(21505 - max_symbols))
+        grow.write_bytes(full + extra)
+        larger = assembler_usage(assembler, grow, grow_flag, work)
+        if (larger["symbol_slots"] != (21505, None) or
+                larger["symbol_peak_bucket_bytes"] != (2 * budget, None)):
+            raise ValueError("default table did not grow past the test scale")
+        print("Assembler capacity: default grows, explicit overlap budget fits/rejects", flush=True)
         bad = work / "invalid.cas"
         bad.write_text("_start:\n  not_an_instruction\n", encoding="ascii")
         failure = invoke([assembler, bad.name, flag, "--capacity-report"], cwd=work, check=False)
@@ -249,6 +269,17 @@ def verify(target, compiler, assembler):
         if list(measured[2:4]) != [token_cap, token_cap]:
             raise ValueError(f"token fixture missed exact cap: {measured}")
         run_fixture(token_file.name)
+        sym_sizes = work / "sym-overlap.zcr"
+        sym_sizes.write_bytes((
+            'include "../compiler/as_symbol_sizes.zcr";\n'
+            'fn main() i64 {\n'
+            '  if (sym_overlap_bytes(256, 512) != 24576) { return 1; }\n'
+            '  if (sym_overlap_bytes(1 << 56, 1 << 57) != (3 << 61)) { return 2; }\n'
+            '  if (sym_overlap_bytes(1 << 57, 1 << 58) != 0) { return 3; }\n'
+            '  if (sym_overlap_bytes(1 << 57, 1 << 57) != 0) { return 4; }\n'
+            '  return 42;\n}\n').encode("ascii"))
+        run_fixture(sym_sizes.name)
+
         branch_fits = work / "arm-branch-width.zcr"
         branch_fits.write_bytes((
             'include "../compiler/as_branch.zcr";\n'
@@ -335,6 +366,33 @@ def verify(target, compiler, assembler):
         print(f"Capacity fixture: {labels} distinct IR labels crossed the old limit and assembled; "
               "native execution returned 42 (assembler symbols are a separate limit)",
               flush=True)
+        # Measure a mixed program at the unchanged IR-label limit, not a
+        # label-only assembler microfixture. Each named data function lowers
+        # three additional labels; a one-iteration loop adds one vs if/else.
+        data_funcs = 900
+        mixed_branches, extra = divmod(label_cap - data_funcs * 3, 3)
+        mixed_bytes = label_program(mixed_branches).replace(
+            b"if (x) { x = 0; } else { x = 1; }",
+            b"for (var j = 0; j < 1; j = j + 1) { x = 1 - x; }", extra)
+        mixed_bytes += b"".join(
+            f'\nfn p{i}() {{ let s = "body{i}-name"; return len(s); }}'.encode("ascii")
+            for i in range(data_funcs)
+        )
+        mixed = work / "mixed-symbol-budget.zcr"
+        mixed.write_bytes(mixed_bytes)
+        measured = parse_usage(invoke([compiler, mixed.name, flag, "--capacity-usage"],
+                                      cwd=work).stdout)
+        if measured[6] != label_cap:
+            raise ValueError(f"mixed workload did not reach the exact label limit: {measured}")
+        mixed_cas = work / "mixed-symbol-budget.cas"
+        mixed_cas.write_bytes(invoke([compiler, mixed.name, flag], cwd=work).stdout)
+        used, ceiling = assembler_usage(assembler, mixed_cas, flag, work)["symbol_slots"]
+        if used <= label_cap or ceiling is not None:
+            raise ValueError(f"mixed workload did not exercise dynamic growth: {used}/{ceiling}")
+        run_fixture(mixed.name)
+        print(f"Capacity fixture: exact {label_cap} IR labels, {used} assembler symbols; "
+              "native execution returned 42", flush=True)
+
         (work / source).write_bytes(label_program(label_cap // 3 + 1))
         failed = invoke([compiler, source, flag, "--emit=ir"], cwd=work, check=False)
         diagnostic = f"too many generated labels (limit {label_cap})".encode()

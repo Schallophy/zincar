@@ -81,9 +81,10 @@ the IR arena before its local format buffer goes out of scope. The previous
 stage uses 65,408 of its 65,536 scratch bytes to build this new stage (8,176 of
 8,192 generated names); its input and all earlier inputs stay frozen. The new
 stage counts labels directly and allows 16,384. This is a lowering budget:
-the assembler's independent 16,384-slot symbol table holds function, data,
-backend-helper and other symbols as well as generated labels. Compiling the
-current compiler into native code continues to verify both limits in practice.
+the assembler's independent symbol table holds function, data, backend-helper
+and other symbols as well as generated labels. That historical table had 16,384
+slots; the live assembler grows its table as needed. Compiling the current
+compiler into native code continues to verify both resources in practice.
 
 This is also the first frozen stage that understands `--stack=compiler`.
 The chain tests for the option on the compiler at each handoff: older stages
@@ -295,15 +296,24 @@ The staged assembler command `zincar-as FILE.cas --target=TARGET
 the executable. After successful assembly its output starts with
 `zincar-assembler-capacity-v1`, followed by `NAME USED LIMIT` rows.
 Sizes are bytes; occupied symbol slots and PE import/reference rows are
-counts. The symbol measurement counts actual occupied slots in the table
-after assembly; it is independent of generated IR label count. On x86
-targets the text/data/read-only sizes use a shared image buffer, so the
+counts. `symbol_slots USED -` counts distinct occupied definitions,
+independently of the generated IR label count; it does not advertise a
+default symbol ceiling. `symbol_bucket_bytes USED -` gives the final
+requested bucket bytes. `symbol_peak_bucket_bytes USED LIMIT` gives the
+largest simultaneous request, including old and new tables during resize.
+Only this last row shows a numeric ceiling, and only when supplied as
+`--symbol-memory-budget=BYTES`; otherwise its limit is also `-`. These are
+requested table bytes, not page-rounded allocations, total assembler buffers,
+or process RSS. On x86 targets the text/data/read-only sizes use a shared image buffer, so the
 individual limits are reported as `-`; the shared image limit is shown
 separately. AArch64 reports its separate scratch buffers. Total image
 size includes headers and final format padding. PE rows cover import
 directives, import-address slots, absolute-reference records and DLL groups;
 temporary descriptor or relocation construction space is not measured.
-No report is emitted for a failed assembly.
+A failed assembly emits neither a capacity report nor an executable image.
+To preserve a previous output, stage the new output and replace it only on
+success. Direct shell redirection with `>` can truncate the destination
+before the assembler starts.
 
 
 ### Introducing checked generic functions

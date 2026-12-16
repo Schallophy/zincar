@@ -106,9 +106,9 @@ the `LLVM backend` prefix, exit code 1, and empty stdout.
 - Division by zero / `INT64_MIN / -1`: LLVM's `sdiv` by zero is UB, native is a hardware trap.
   No explicit check is inserted yet; this is the remaining semantic difference (see §6).
 - **Assembler capacity / build order**: the compiler's own `.cas` already has 8258 symbols, exceeding
-  seed-as's 8192. `compiler/as.zcr` raises `ASM_SYMS` to 16384; the build chain changes to
+  seed-as's 8192. At that stage, `compiler/as.zcr` raised `ASM_SYMS` to 16384; the build chain changed to
   `seed-as → zincar-as → BASE/C1`, and the seed still only assembles as.zcr (about 2019 symbols).
-  See [`spec/bootstrap.md`](bootstrap.md) for details.
+  See [`spec/bootstrap.md`](bootstrap.md) for live symbol capacity and reporting.
 
 ### Determinism
 

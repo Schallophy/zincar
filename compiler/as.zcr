@@ -51,7 +51,6 @@ const ASM_SRC_BUF = 4194304 + 1;  // the buffer keeps one extra byte for zcr_rea
 const ASM_TEXT    = 4194304;      // .text size limit
 const ASM_DATA    = 2097152;      // .data size limit
 const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // header + text + data + signature slack
-const ASM_SYMS    = 16384;        // logical ceiling on distinct symbols
 const ASM_BASE    = 4194304;      // 0x400000
 const ASM_HDR     = 120;          // ELF64 header 64 + one program header 56
 
@@ -337,7 +336,22 @@ fn sym_hash(p, n, cap) {
     return h & (cap - 1);
 }
 
-const SYM_INITIAL_BUCKETS = 256;
+include "as_symbol_sizes.zcr";
+
+fn sym_budget(g) { return get64(g + 400); }
+fn sym_peak(g) { return get64(g + 408); }
+
+fn sym_budget_arg(p) {
+    var n = 0;
+    var i = 0;
+    while (get8(p + i) != 0) {
+        let digit = get8(p + i) - 48;
+        if (digit < 0 || digit > 9 || n > (SYMBOL_BYTE_MAX - digit) / 10) { return 0; }
+        n = n * 10 + digit;
+        i = i + 1;
+    }
+    return n;
+}
 
 fn sym_buckets(g) { return get64(g + 384); }
 fn sym_count(g) { return get64(g + 392); }
@@ -345,9 +359,17 @@ fn sym_count(g) { return get64(g + 392); }
 fn sym_resize(g, cap) {
     let old = G_SYM(g);
     let old_cap = sym_buckets(g);
+    let peak = sym_overlap_bytes(old_cap, cap);
+    if (peak == 0) { a_fail(G_LINE(g), "symbol bucket size overflow"); }
+    if ((cap & (cap - 1)) != 0 || cap < SYMBOL_INITIAL_BUCKETS) {
+        a_fail(G_LINE(g), "invalid symbol bucket count");
+    }
+    if (sym_budget(g) != 0 && peak > sym_budget(g)) {
+        a_fail(G_LINE(g), "symbol bucket memory budget exceeded (includes resize overlap)");
+    }
     // Anonymous runtime mappings start zeroed. Copy the full slot including
     // its ARM label kind before releasing the old allocation.
-    let dst = sys_mem_alloc(cap * 32);
+    let dst = sys_mem_alloc(cap * SYMBOL_SLOT_BYTES);
     if (dst <= 0) { a_fail(G_LINE(g), "cannot allocate symbol buckets"); }
     var j = 0;
     while (j < old_cap) {
@@ -363,7 +385,8 @@ fn sym_resize(g, cap) {
     }
     put64(g + 24, dst);
     put64(g + 384, cap);
-    if (old != 0 && sys_mem_free(old, old_cap * 32) != 0) {
+    if (peak > sym_peak(g)) { put64(g + 408, peak); }
+    if (old != 0 && sys_mem_free(old, old_cap * SYMBOL_SLOT_BYTES) != 0) {
         a_fail(G_LINE(g), "cannot release symbol buckets");
     }
     return 0;
@@ -381,7 +404,7 @@ fn sym_slot(g, p, n) {
         k = (k + 1) & (cap - 1);
         guard = guard + 1;
     }
-    a_fail(G_LINE(g), "symbol table full (limit 16384)");
+    a_fail(G_LINE(g), "symbol bucket search exhausted");
     return 0;
 }
 
@@ -398,10 +421,10 @@ fn sym_put(g, p, n, addr) {
     var s = sym_slot(g, p, n);
     if (get64(s + 24) == 0) {
         let used = sym_count(g);
-        if (used >= ASM_SYMS) { a_fail(G_LINE(g), "symbol table full (limit 16384)"); }
         let cap = sym_buckets(g);
         // A half-full ceiling reduced self-host probe tails at the same final size.
-        if (used + 1 > cap / 2) {
+        if (used >= cap / 2) {
+            if (cap > SYMBOL_BYTE_MAX / 2) { a_fail(G_LINE(g), "symbol bucket count overflow"); }
             sym_resize(g, cap * 2);
             s = sym_slot(g, p, n);
         }
@@ -2464,18 +2487,22 @@ fn asm_cap_row(key, used, cap) {
 fn asm_cap_common(g, n, total) {
     zcr_print("zincar-assembler-capacity-v1\n");
     asm_cap_row("input_bytes", n, ASM_SRC);
-    asm_cap_row("symbol_slots", sym_count(g), ASM_SYMS);
+    asm_cap_row("symbol_slots", sym_count(g), 0 - 1);
+    asm_cap_row("symbol_bucket_bytes", sym_buckets(g) * SYMBOL_SLOT_BYTES, 0 - 1);
+    var ceiling = 0 - 1;
+    if (sym_budget(g) != 0) { ceiling = sym_budget(g); }
+    asm_cap_row("symbol_peak_bucket_bytes", sym_peak(g), ceiling);
     asm_cap_row("image_bytes", total, ASM_IMG);
 }
 
 fn main(h, sp) {
     if (zcr_argc(sp) < 2) {
-        zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report]");
+        zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES]");
         return 1;
     }
 
-    let g = alloc(400);
-    zcr_memset(g, 0, 400);
+    let g = alloc(416);
+    zcr_memset(g, 0, 416);
 
     //     The target lives at g + 144. The default is linux-x86_64: the output is byte-for-byte identical to the one without the option.
     var ai = 1;
@@ -2500,6 +2527,13 @@ fn main(h, sp) {
                 zcr_eprintln(" (optional linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64)");
                 return 2;
             }
+        } else if (zcr_strncmp(t, "--symbol-memory-budget=", 23) == 0) {
+            let budget = sym_budget_arg(t + 23);
+            if (budget == 0 || sym_budget(g) != 0) {
+                zcr_eprintln("zincaras: supply one positive decimal symbol memory budget in bytes");
+                return 2;
+            }
+            put64(g + 400, budget);
         } else if (zcr_strcmp(t, "--capacity-report") == 0) {
             report = 1;
         } else if (zcr_strncmp(t, "--source=", 9) == 0 && companion == 0) {
@@ -2507,13 +2541,13 @@ fn main(h, sp) {
         } else if (file == 0) {
             file = t;
         } else {
-            zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report]");
+            zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES]");
             return 2;
         }
         ai = ai + 1;
     }
     if (file == 0) {
-        zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report]");
+        zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES]");
         return 1;
     }
 
@@ -2522,7 +2556,7 @@ fn main(h, sp) {
         return 2;
     }
     if (get64(g + 144) == 2) {
-        return arm_assemble(file, report, companion);
+        return arm_assemble(file, report, companion, sym_budget(g));
     }
     let src = alloc(ASM_SRC_BUF);
     let img = alloc(ASM_IMG);
@@ -2531,7 +2565,7 @@ fn main(h, sp) {
 
     put64(g + 0, src);
     put64(g + 16, img);
-    sym_resize(g, SYM_INITIAL_BUCKETS);
+    sym_resize(g, SYMBOL_INITIAL_BUCKETS);
     put64(g + 72, ops);
 
     var n = zcr_readfile(file, src, ASM_SRC);

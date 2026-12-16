@@ -408,6 +408,17 @@ lexical pass (including EOF); see [the live limits](compiler/limits.zcr).
 | Backend slot table / output buffer | 8192 / 64 KiB | `VAL_MAX` / `OUT_BUF` (`backend.zcr`) |
 | Assembler input / image | 4 MiB / 6291576 | `ASM_SRC` / `ASM_IMG` (`as.zcr`) |
 
+The live native assembler grows its symbol table on demand. It has no default
+symbol-count or bucket-memory budget; checked byte arithmetic, allocator failure,
+and the separate 4 MiB assembly input limit still apply. To request a deterministic
+limit, pass `--symbol-memory-budget=BYTES` to `zincar-as`. This counts requested
+symbol bucket bytes, including simultaneous old and new buckets during a resize.
+It does not include OS page rounding, other assembler buffers, or total process
+RSS. In `--capacity-report`, `symbol_slots` is the number of distinct definitions,
+`symbol_bucket_bytes` is the final requested bucket size, and
+`symbol_peak_bucket_bytes` is the maximum simultaneous requested size. Only the
+last row shows a ceiling when a caller supplies a budget.
+
 Converging them caught two kinds of legacy debt, neither a wrong number but **inconsistent wording**:
 
 - `asmprint.zcr` / `irprint.zcr` had an input limit of 262143 (the old `cap - 1`),
