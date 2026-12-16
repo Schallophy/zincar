@@ -626,7 +626,7 @@ fn ll_sys_lock_open(g, h, x) {
     let pv = ll_op(g, ap, 0);
     let ov = ll_op(g, ap + 16, 0);
     let r = ll_new(g);
-    bo_num(g, "  %v", r);
+    bo(g, "  "); bo_num(g, "%v", r);
     bo(g, " = call i64 @\"__zincar_lock_open\"(i64 ");
     ll_val(g, ap, 0, pv);
     bo(g, ", i64 ");
@@ -636,98 +636,49 @@ fn ll_sys_lock_open(g, h, x) {
     return 0;
 }
 
-fn ll_lock_asm_start(g, t, op) {
-    let v = ll_new(g);
-    bo(g, "  ");
-    bo_num(g, "%v", v);
-    bo(g, " = call i64 asm sideeffect \"");
+fn ll_lock_call(g, t, op, out, input) {
+    bo(g, "  "); bo(g, out); bo(g, " = call i64 asm sideeffect \"");
     if (t == TGT_ARM) {
-        if (op == 0) {
-            bo(g, "mov x0, $1\\0Amovz x1, #0x202\\0Amovk x1, #0x100, lsl #16\\0Amov x2, #384\\0Amov x16, #5\\0Asvc #0x80\\0Acneg $0, x0, cs");
-        } else if (op == 1) {
-            bo(g, "mov x0, $1\\0Amov x1, #6\\0Amov x16, #131\\0Asvc #0x80\\0Acneg $0, x0, cs");
-        } else {
-            bo(g, "mov x0, $1\\0Amov x16, #6\\0Asvc #0x80\\0Acneg $0, x0, cs");
-        }
-        bo(g, "\", \"=r,r,~{x0},~{x1},~{x2},~{x16},~{cc},~{memory}\"(i64 ");
-    } else {
-        let mac = t == TGT_MACOS;
-        if (op == 0) {
-            bo(g, "movq $1, %rdi\\0A");
-            if (mac) { bo(g, "movl $$16777730, %esi\\0A"); }
-            else { bo(g, "movl $$524354, %esi\\0A"); }
-            bo(g, "movl $$384, %edx\\0A");
-            if (mac) { bo(g, "movl $$0x2000005, %eax"); }
-            else { bo(g, "movl $$2, %eax"); }
-        } else if (op == 1) {
-            bo(g, "movq $1, %rdi\\0Amovl $$6, %esi\\0A");
-            if (mac) { bo(g, "movl $$0x2000083, %eax"); }
-            else { bo(g, "movl $$73, %eax"); }
-        } else {
-            bo(g, "movq $1, %rdi\\0A");
-            if (mac) { bo(g, "movl $$0x2000006, %eax"); }
-            else { bo(g, "movl $$3, %eax"); }
-        }
-        bo(g, "\\0Asyscall");
-        if (mac) { bo(g, "\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax"); }
-        bo(g, "\\0Amovq %rax, $0\", \"=r,r,~{rax},~{rdi},~{rsi},~{rdx},~{rcx},~{r11},~{cc},~{memory}\"(i64 ");
+        if (op == 0) { bo(g, "mov x0, $1\\0Amovz x1, #0x202\\0Amovk x1, #0x100, lsl #16\\0Amov x2, #384\\0Amov x16, #5\\0Asvc #0x80\\0Acneg $0, x0, cs"); }
+        else if (op == 1) { bo(g, "mov x0, $1\\0Amov x1, #6\\0Amov x16, #131\\0Asvc #0x80\\0Acneg $0, x0, cs"); }
+        else { bo(g, "mov x0, $1\\0Amov x16, #6\\0Asvc #0x80\\0Acneg $0, x0, cs"); }
+        bo(g, "\", \"=r,r,~{x0},~{x1},~{x2},~{x16},~{cc},~{memory}\"(i64 "); bo(g, input); bo(g, ")\n");
+        return 0;
     }
-    return v;
-}
-
-fn ll_lock_asm_arg(g, t, v, arg) {
-    if (arg == 0) { bo(g, "%path"); }
-    else if (arg == 1) { bo_num(g, "%v", v); }
-    bo(g, ")\n");
+    let mac = t == TGT_MACOS;
+    if (op == 0) {
+        if (mac) { bo(g, "movq $1, %rdi\\0Amovl $$16777730, %esi\\0Amovl $$384, %edx\\0Amovl $$0x2000005, %eax"); }
+        else { bo(g, "movq $1, %rdi\\0Amovl $$524354, %esi\\0Amovl $$384, %edx\\0Amovl $$2, %eax"); }
+    } else if (op == 1) {
+        if (mac) { bo(g, "movq $1, %rdi\\0Amovl $$6, %esi\\0Amovl $$0x2000083, %eax"); }
+        else { bo(g, "movq $1, %rdi\\0Amovl $$6, %esi\\0Amovl $$73, %eax"); }
+    } else {
+        if (mac) { bo(g, "movq $1, %rdi\\0Amovl $$0x2000006, %eax"); }
+        else { bo(g, "movq $1, %rdi\\0Amovl $$3, %eax"); }
+    }
+    bo(g, "\\0Asyscall");
+    if (mac) { bo(g, "\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax"); }
+    bo(g, "\\0Amovq %rax, $0\", \"=r,r,~{rax},~{rdi},~{rsi},~{rdx},~{rcx},~{r11},~{cc},~{memory}\"(i64 "); bo(g, input); bo(g, ")\n");
     return 0;
-}
-
-fn ll_lock_asm_close(g, t, fd) {
-    let v = ll_lock_asm_start(g, t, 2);
-    ll_lock_asm_arg(g, t, fd, 1);
-    return v;
 }
 
 fn ll_lock_helper(g) {
     let t = ll_target(get64(g));
     var busy = 0 - 35;
     if (t == TGT_LINUX) { busy = 0 - 11; }
-    bo(g, "define internal i64 @\"__zincar_lock_open\"(i64 %path, i64 %out) {\n");
-    bo(g, "entry:\n");
-    bo(g, "  %pn = icmp eq i64 %path, 0\n");
-    bo(g, "  %on = icmp eq i64 %out, 0\n");
-    bo(g, "  %bad = or i1 %pn, %on\n");
-    bo(g, "  br i1 %bad, label %efault, label %open\n");
-    bo(g, "efault:\n  ret i64 -14\n");
-    bo(g, "open:\n");
-    let fd = ll_lock_asm_start(g, t, 0);
-    ll_lock_asm_arg(g, t, fd, 0);
-    bo(g, "  %ofail = icmp slt i64 %v"); bo_num(g, "", fd); bo(g, ", 0\n");
-    bo(g, "  br i1 %ofail, label %fdret, label %lock\n");
-    bo(g, "fdret:\n  ret i64 %v"); bo_num(g, "", fd); bo(g, "\n");
-    bo(g, "lock:\n");
-    let fr = ll_lock_asm_start(g, t, 1);
-    ll_lock_asm_arg(g, t, fd, 1);
-    bo(g, "  %lok = icmp eq i64 %v"); bo_num(g, "", fr); bo(g, ", 0\n");
-    bo(g, "  br i1 %lok, label %success, label %lockfail\n");
-    bo(g, "success:\n");
-    bo(g, "  %op = inttoptr i64 %out to ptr\n");
-    bo(g, "  store i64 %v"); bo_num(g, "", fd); bo(g, ", ptr %op\n");
-    bo(g, "  ret i64 0\n");
-    bo(g, "lockfail:\n");
-    bo(g, "  %isbusy = icmp eq i64 %v"); bo_num(g, "", fr); bo(g, ", "); bo_num(g, "", busy); bo(g, "\n");
-    bo(g, "  br i1 %isbusy, label %busy, label %error\n");
-    bo(g, "busy:\n");
-    ll_lock_asm_close(g, t, fd);
-    bo(g, "  ret i64 1\n");
-    bo(g, "error:\n");
-    ll_lock_asm_close(g, t, fd);
-    bo(g, "  ret i64 %v"); bo_num(g, "", fr); bo(g, "\n");
-    bo(g, "}\n\n");
+    bo(g, "define internal i64 @\"__zincar_lock_open\"(i64 %path, i64 %out) {\nentry:\n  %pn = icmp eq i64 %path, 0\n  %on = icmp eq i64 %out, 0\n  %bad = or i1 %pn, %on\n  br i1 %bad, label %efault, label %open\nefault:\n  ret i64 -14\nopen:\n  ");
+    ll_lock_call(g, t, 0, "%fd", "%path");
+    bo(g, "  %ofail = icmp slt i64 %fd, 0\n  br i1 %ofail, label %fdret, label %lock\nfdret:\n  ret i64 %fd\nlock:\n  ");
+    ll_lock_call(g, t, 1, "%fr", "%fd");
+    bo(g, "  %lok = icmp eq i64 %fr, 0\n  br i1 %lok, label %success, label %lockfail\nsuccess:\n  %op = inttoptr i64 %out to ptr\n  store i64 %fd, ptr %op\n  ret i64 0\nlockfail:\n  %isbusy = icmp eq i64 %fr, ");
+    bo_num(g, "", busy);
+    bo(g, "\n  br i1 %isbusy, label %busy, label %error\nbusy:\n  ");
+    ll_lock_call(g, t, 2, "%b", "%fd");
+    bo(g, "  ret i64 1\nerror:\n  ");
+    ll_lock_call(g, t, 2, "%e", "%fd");
+    bo(g, "  ret i64 %fr\n}\n\n");
     return 0;
 }
-
-
 
 fn ll_sys(g, h, x) {
     if (e_win_c(h)) { bo(g, "  call void @llvm.trap()\n"); return 0; }

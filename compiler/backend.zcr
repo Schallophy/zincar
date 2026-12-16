@@ -121,6 +121,7 @@ fn bo_sym(g, p) {
 
 fn bo_beg(g) { bo(g, "    "); }
 fn bo_end(g) { bo(g, "\n"); }
+fn bol(g, s) { bo_beg(g); bo(g, s); bo_end(g); return 0; }
 
 // ---------------------------------------------------------------- slots for values
 //
@@ -186,9 +187,9 @@ fn e_epi(g) {
     if (e_win_c(get64(g))) {
         let frame = get64(g + 216);
         if (frame) { bo_beg(g); bo_num(g, "add rsp, ", frame); bo_end(g); }
-    } else { bo_beg(g); bo(g, "mov rsp, rbp"); bo_end(g); }
-    bo_beg(g); bo(g, "pop rbp"); bo_end(g);
-    bo_beg(g); bo(g, "ret"); bo_end(g);
+    } else { bol(g, "mov rsp, rbp"); }
+    bol(g, "pop rbp");
+    bol(g, "ret");
 }
 
 // ---------------------------------------------------------------- register names
@@ -376,12 +377,12 @@ fn sys_num(p) {
 // ---------------------------------------------------------------------------
 
 fn e_norm_sys(g) {
-    bo_beg(g); bo(g, "setb cl"); bo_end(g);
-    bo_beg(g); bo(g, "movzx rcx, cl"); bo_end(g);
-    bo_beg(g); bo(g, "add rcx, rcx"); bo_end(g);
-    bo_beg(g); bo(g, "sub rcx, 1"); bo_end(g);
-    bo_beg(g); bo(g, "neg rcx"); bo_end(g);
-    bo_beg(g); bo(g, "imul rax, rcx"); bo_end(g);
+    bol(g, "setb cl");
+    bol(g, "movzx rcx, cl");
+    bol(g, "add rcx, rcx");
+    bol(g, "sub rcx, 1");
+    bol(g, "neg rcx");
+    bol(g, "imul rax, rcx");
     return 0;
 }
 
@@ -494,30 +495,30 @@ fn e_f64(g, op) {
 fn e_binop(g, op) {
     if (ir_f64(op)) { return e_f64(g, op); }
     if (op == 1) {
-        bo_beg(g); bo(g, "add rax, rcx"); bo_end(g);
+        bol(g, "add rax, rcx");
     } else if (op == 2) {
-        bo_beg(g); bo(g, "sub rax, rcx"); bo_end(g);
+        bol(g, "sub rax, rcx");
     } else if (op == 3) {
-        bo_beg(g); bo(g, "imul rax, rcx"); bo_end(g);
+        bol(g, "imul rax, rcx");
     } else if (op == 4) {
-        bo_beg(g); bo(g, "cqo"); bo_end(g);
-        bo_beg(g); bo(g, "idiv rcx"); bo_end(g);
+        bol(g, "cqo");
+        bol(g, "idiv rcx");
     } else if (op == 5) {
-        bo_beg(g); bo(g, "cqo"); bo_end(g);
-        bo_beg(g); bo(g, "idiv rcx"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, rdx"); bo_end(g);
+        bol(g, "cqo");
+        bol(g, "idiv rcx");
+        bol(g, "mov rax, rdx");
     } else if (op == 6) {
-        bo_beg(g); bo(g, "and rax, rcx"); bo_end(g);
+        bol(g, "and rax, rcx");
     } else if (op == 7) {
-        bo_beg(g); bo(g, "or rax, rcx"); bo_end(g);
+        bol(g, "or rax, rcx");
     } else if (op == 8) {
-        bo_beg(g); bo(g, "xor rax, rcx"); bo_end(g);
+        bol(g, "xor rax, rcx");
     } else if (op == 9) {
-        bo_beg(g); bo(g, "shl rax, cl"); bo_end(g);
+        bol(g, "shl rax, cl");
     } else if (op == 10) {
-        bo_beg(g); bo(g, "sar rax, cl"); bo_end(g);
+        bol(g, "sar rax, cl");
     } else {
-        bo_beg(g); bo(g, "cmp rax, rcx"); bo_end(g);
+        bol(g, "cmp rax, rcx");
         bo_beg(g); bo(g, "set");
         if (op == 11) { bo(g, "l"); }
         else if (op == 12) { bo(g, "le"); }
@@ -526,7 +527,7 @@ fn e_binop(g, op) {
         else if (op == 15) { bo(g, "e"); }
         else { bo(g, "ne"); }
         bo(g, " al"); bo_end(g);
-        bo_beg(g); bo(g, "movzx rax, al"); bo_end(g);
+        bol(g, "movzx rax, al");
     }
     return 0;
 }
@@ -555,36 +556,36 @@ fn e_sys_stat(g, f, x) {
     let ap = i_argp(x);
     e_ldv(g, "rdi", get64(ap), get64(ap + 8));
     e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
-    bo_beg(g); bo(g, "mov r8, rsi"); bo_end(g);       // the caller's record
+    bol(g, "mov r8, rsi");       // the caller's record
     sm_extra(g, NATIVE_STAT_SCRATCH);
     ng_check(g, NATIVE_STAT_SCRATCH);
     bo_beg(g); bo_num(g, "sub rsp, ", NATIVE_STAT_SCRATCH); bo_end(g);
-    bo_beg(g); bo(g, "mov rsi, rsp"); bo_end(g);
+    bol(g, "mov rsi, rsp");
     bo_beg(g); bo_num(g, "mov rax, ", sys_num_of(h, i_f1(x))); bo_end(g);
-    bo_beg(g); bo(g, "syscall"); bo_end(g);
+    bol(g, "syscall");
     if (is_macos(h)) { e_norm_sys(g); }
-    bo_beg(g); bo(g, "mov r9, rax"); bo_end(g);        // keep the result across the copy
+    bol(g, "mov r9, rax");        // keep the result across the copy
     if (is_macos(h)) {
         bo_beg(g); bo(g, "movzx rax, "); be_word_ptr(g); bo(g, "[rsi+4]"); bo_end(g);
-        bo_beg(g); bo(g, "mov [r8], rax"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, [rsi+96]"); bo_end(g);
-        bo_beg(g); bo(g, "mov [r8+8], rax"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, [rsi+48]"); bo_end(g);
-        bo_beg(g); bo(g, "mov [r8+16], rax"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, [rsi+56]"); bo_end(g);
-        bo_beg(g); bo(g, "mov [r8+24], rax"); bo_end(g);
+        bol(g, "mov [r8], rax");
+        bol(g, "mov rax, [rsi+96]");
+        bol(g, "mov [r8+8], rax");
+        bol(g, "mov rax, [rsi+48]");
+        bol(g, "mov [r8+16], rax");
+        bol(g, "mov rax, [rsi+56]");
+        bol(g, "mov [r8+24], rax");
     } else {
-        bo_beg(g); bo(g, "mov eax, [rsi+24]"); bo_end(g);
-        bo_beg(g); bo(g, "mov [r8], rax"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, [rsi+48]"); bo_end(g);
-        bo_beg(g); bo(g, "mov [r8+8], rax"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, [rsi+88]"); bo_end(g);
-        bo_beg(g); bo(g, "mov [r8+16], rax"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, [rsi+96]"); bo_end(g);
-        bo_beg(g); bo(g, "mov [r8+24], rax"); bo_end(g);
+        bol(g, "mov eax, [rsi+24]");
+        bol(g, "mov [r8], rax");
+        bol(g, "mov rax, [rsi+48]");
+        bol(g, "mov [r8+8], rax");
+        bol(g, "mov rax, [rsi+88]");
+        bol(g, "mov [r8+16], rax");
+        bol(g, "mov rax, [rsi+96]");
+        bol(g, "mov [r8+24], rax");
     }
     bo_beg(g); bo_num(g, "add rsp, ", NATIVE_STAT_SCRATCH); bo_end(g);
-    bo_beg(g); bo(g, "mov rax, r9"); bo_end(g);
+    bol(g, "mov rax, r9");
     if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
     return 0;
 }
@@ -608,50 +609,50 @@ fn e_sys_getcwd(g, f, x) {
     e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
     let n = get64(g + 80);
     put64(g + 80, n + 1);
-    bo_beg(g); bo(g, "mov r8, rdi"); bo_end(g);
-    bo_beg(g); bo(g, "cmp rsi, 1024"); bo_end(g);
+    bol(g, "mov r8, rdi");
+    bol(g, "cmp rsi, 1024");
     bo_beg(g); bo(g, "jl "); e_cwd_lbl(g, f, n, 0); bo_end(g);
-    bo_beg(g); bo(g, "cmp r8, 0"); bo_end(g);
+    bol(g, "cmp r8, 0");
     bo_beg(g); bo(g, "je "); e_cwd_lbl(g, f, n, 3); bo_end(g);
     if (is_macos(h)) {
-        bo_beg(g); bo(g, "mov ecx, 46"); bo_end(g);          // '.'
-        bo_beg(g); bo(g, "mov [r8], cl"); bo_end(g);
-        bo_beg(g); bo(g, "xor ecx, ecx"); bo_end(g);
-        bo_beg(g); bo(g, "mov [r8+1], cl"); bo_end(g);
-        bo_beg(g); bo(g, "mov rdi, r8"); bo_end(g);
-        bo_beg(g); bo(g, "xor esi, esi"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, 33554437"); bo_end(g);     // open (0x2000005)
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bol(g, "mov ecx, 46");          // '.'
+        bol(g, "mov [r8], cl");
+        bol(g, "xor ecx, ecx");
+        bol(g, "mov [r8+1], cl");
+        bol(g, "mov rdi, r8");
+        bol(g, "xor esi, esi");
+        bol(g, "mov rax, 33554437");     // open (0x2000005)
+        bol(g, "syscall");
         e_norm_sys(g);
-        bo_beg(g); bo(g, "cmp rax, 0"); bo_end(g);
+        bol(g, "cmp rax, 0");
         bo_beg(g); bo(g, "jl "); e_cwd_lbl(g, f, n, 1); bo_end(g);
-        bo_beg(g); bo(g, "mov r9, rax"); bo_end(g);
-        bo_beg(g); bo(g, "mov rdi, r9"); bo_end(g);
-        bo_beg(g); bo(g, "mov rsi, 50"); bo_end(g);          // F_GETPATH
-        bo_beg(g); bo(g, "mov rdx, r8"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, 33554524"); bo_end(g);     // fcntl (0x200005C)
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bol(g, "mov r9, rax");
+        bol(g, "mov rdi, r9");
+        bol(g, "mov rsi, 50");          // F_GETPATH
+        bol(g, "mov rdx, r8");
+        bol(g, "mov rax, 33554524");     // fcntl (0x200005C)
+        bol(g, "syscall");
         e_norm_sys(g);
-        bo_beg(g); bo(g, "mov r10, rax"); bo_end(g);
-        bo_beg(g); bo(g, "mov rdi, r9"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, 33554438"); bo_end(g);     // close (0x2000006)
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, r10"); bo_end(g);          // 0 on success, negative on failure
+        bol(g, "mov r10, rax");
+        bol(g, "mov rdi, r9");
+        bol(g, "mov rax, 33554438");     // close (0x2000006)
+        bol(g, "syscall");
+        bol(g, "mov rax, r10");          // 0 on success, negative on failure
         e_cwd_lbl(g, f, n, 1); bo(g, ":\n");                  // open failed: rax is the errno
     } else {
-        bo_beg(g); bo(g, "mov rax, 79"); bo_end(g);
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
-        bo_beg(g); bo(g, "cmp rax, 0"); bo_end(g);
+        bol(g, "mov rax, 79");
+        bol(g, "syscall");
+        bol(g, "cmp rax, 0");
         bo_beg(g); bo(g, "jle "); e_cwd_lbl(g, f, n, 4); bo_end(g);
-        bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+        bol(g, "mov rax, 0");
         e_cwd_lbl(g, f, n, 4); bo(g, ":\n");
     }
     bo_beg(g); bo(g, "jmp "); e_cwd_lbl(g, f, n, 5); bo_end(g);
     e_cwd_lbl(g, f, n, 0); bo(g, ":\n");
-    bo_beg(g); bo(g, "mov rax, -34"); bo_end(g);              // ERANGE
+    bol(g, "mov rax, -34");              // ERANGE
     bo_beg(g); bo(g, "jmp "); e_cwd_lbl(g, f, n, 5); bo_end(g);
     e_cwd_lbl(g, f, n, 3); bo(g, ":\n");
-    bo_beg(g); bo(g, "mov rax, -14"); bo_end(g);              // EFAULT
+    bol(g, "mov rax, -14");              // EFAULT
     e_cwd_lbl(g, f, n, 5); bo(g, ":\n");
     if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
     return 0;
@@ -667,16 +668,16 @@ fn e_sys_create(g, f, x) {
     if (is_macos(h)) {
         e_ldv(g, "rdi", get64(ap), get64(ap + 8));
         e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
-        bo_beg(g); bo(g, "mov rdx, rsi"); bo_end(g);        // mode
-        bo_beg(g); bo(g, "mov rsi, 1537"); bo_end(g);       // O_WRONLY|O_CREAT|O_TRUNC
-        bo_beg(g); bo(g, "mov rax, 33554437"); bo_end(g);   // open (0x2000005)
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bol(g, "mov rdx, rsi");        // mode
+        bol(g, "mov rsi, 1537");       // O_WRONLY|O_CREAT|O_TRUNC
+        bol(g, "mov rax, 33554437");   // open (0x2000005)
+        bol(g, "syscall");
         e_norm_sys(g);
     } else {
         e_ldv(g, "rdi", get64(ap), get64(ap + 8));
         e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
-        bo_beg(g); bo(g, "mov rax, 85"); bo_end(g);        // creat
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bol(g, "mov rax, 85");        // creat
+        bol(g, "syscall");
     }
     if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
     return 0;
@@ -699,64 +700,33 @@ fn e_sys_lock_open(g, f, x) {
     put64(g + 80, n + 1);
     e_ldv(g, "rdi", get64(ap), get64(ap + 8));
     e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
-    bo_beg(g); bo(g, "mov r8, rsi"); bo_end(g);
-    bo_beg(g); bo(g, "test rdi, rdi"); bo_end(g);
-    bo_beg(g); bo(g, "je "); e_lock_lbl(g, f, n, 0); bo_end(g);
-    bo_beg(g); bo(g, "test r8, r8"); bo_end(g);
-    bo_beg(g); bo(g, "je "); e_lock_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    mov r8, rsi\n    test rdi, rdi\n    je "); e_lock_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    test r8, r8\n    je "); e_lock_lbl(g, f, n, 0); bo_end(g);
     if (is_macos(h)) {
-        bo_beg(g); bo(g, "mov esi, 16777730"); bo_end(g);   // O_RDWR|O_CREAT|O_CLOEXEC
-        bo_beg(g); bo(g, "mov edx, 384"); bo_end(g);        // 0600
-        bo_beg(g); bo(g, "mov rax, 33554437"); bo_end(g);   // open
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bo(g, "    mov esi, 16777730\n    mov edx, 384\n    mov rax, 33554437\n    syscall\n");
         e_norm_sys(g);
     } else {
-        bo_beg(g); bo(g, "mov esi, 524354"); bo_end(g);     // O_RDWR|O_CREAT|O_CLOEXEC
-        bo_beg(g); bo(g, "mov edx, 384"); bo_end(g);        // 0600
-        bo_beg(g); bo(g, "mov eax, 2"); bo_end(g);          // open
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bo(g, "    mov esi, 524354\n    mov edx, 384\n    mov eax, 2\n    syscall\n");
     }
-    bo_beg(g); bo(g, "test rax, rax"); bo_end(g);
-    bo_beg(g); bo(g, "jl "); e_lock_lbl(g, f, n, 1); bo_end(g);
-    bo_beg(g); bo(g, "mov r10, rax"); bo_end(g);
-    bo_beg(g); bo(g, "mov rdi, r10"); bo_end(g);
-    bo_beg(g); bo(g, "mov esi, 6"); bo_end(g);              // LOCK_EX|LOCK_NB
+    bo(g, "    test rax, rax\n    jl "); e_lock_lbl(g, f, n, 1); bo_end(g);
+    bo(g, "    mov r10, rax\n    mov rdi, r10\n    mov esi, 6\n");
     if (is_macos(h)) {
-        bo_beg(g); bo(g, "mov rax, 33554563"); bo_end(g);   // flock 131 = 0x83
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bo(g, "    mov rax, 33554563\n    syscall\n");
         e_norm_sys(g);
     } else {
-        bo_beg(g); bo(g, "mov eax, 73"); bo_end(g);         // flock
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bo(g, "    mov eax, 73\n    syscall\n");
     }
-    bo_beg(g); bo(g, "test rax, rax"); bo_end(g);
-    bo_beg(g); bo(g, "je "); e_lock_lbl(g, f, n, 2); bo_end(g);
-    bo_beg(g); bo(g, "cmp rax, ");
-    if (is_macos(h)) { bo(g, "-35"); } else { bo(g, "-11"); }
-    bo_end(g);
-    bo_beg(g); bo(g, "je "); e_lock_lbl(g, f, n, 3); bo_end(g);
-    bo_beg(g); bo(g, "mov r9, rax"); bo_end(g);
-    bo_beg(g); bo(g, "jmp "); e_lock_lbl(g, f, n, 4); bo_end(g);
-    e_lock_lbl(g, f, n, 2); bo(g, ":\n");
-    bo_beg(g); bo(g, "mov [r8], r10"); bo_end(g);
-    bo_beg(g); bo(g, "xor eax, eax"); bo_end(g);
-    bo_beg(g); bo(g, "jmp "); e_lock_lbl(g, f, n, 6); bo_end(g);
-    e_lock_lbl(g, f, n, 3); bo(g, ":\n");
-    bo_beg(g); bo(g, "mov r9, 1"); bo_end(g);
-    e_lock_lbl(g, f, n, 4); bo(g, ":\n");
-    bo_beg(g); bo(g, "mov rdi, r10"); bo_end(g);
-    if (is_macos(h)) {
-        bo_beg(g); bo(g, "mov rax, 33554438"); bo_end(g);   // close
-    } else {
-        bo_beg(g); bo(g, "mov eax, 3"); bo_end(g);
-    }
-    bo_beg(g); bo(g, "syscall"); bo_end(g);
-    bo_beg(g); bo(g, "mov rax, r9"); bo_end(g);
-    bo_beg(g); bo(g, "jmp "); e_lock_lbl(g, f, n, 6); bo_end(g);
-    e_lock_lbl(g, f, n, 1); bo(g, ":\n");
-    bo_beg(g); bo(g, "jmp "); e_lock_lbl(g, f, n, 6); bo_end(g);
-    e_lock_lbl(g, f, n, 0); bo(g, ":\n");
-    bo_beg(g); bo(g, "mov rax, -14"); bo_end(g);
+    bo(g, "    test rax, rax\n    je "); e_lock_lbl(g, f, n, 2); bo_end(g);
+    if (is_macos(h)) { bo(g, "    cmp rax, -35\n"); } else { bo(g, "    cmp rax, -11\n"); }
+    bo(g, "    je "); e_lock_lbl(g, f, n, 3); bo_end(g);
+    bo(g, "    mov r9, rax\n    jmp "); e_lock_lbl(g, f, n, 4); bo_end(g);
+    e_lock_lbl(g, f, n, 2); bo(g, ":\n    mov [r8], r10\n    xor eax, eax\n    jmp "); e_lock_lbl(g, f, n, 6); bo_end(g);
+    e_lock_lbl(g, f, n, 3); bo(g, ":\n    mov r9, 1\n");
+    e_lock_lbl(g, f, n, 4); bo(g, ":\n    mov rdi, r10\n");
+    if (is_macos(h)) { bo(g, "    mov rax, 33554438\n    syscall\n"); } else { bo(g, "    mov eax, 3\n    syscall\n"); }
+    bo(g, "    mov rax, r9\n    jmp "); e_lock_lbl(g, f, n, 6); bo_end(g);
+    e_lock_lbl(g, f, n, 1); bo(g, ":\n    jmp "); e_lock_lbl(g, f, n, 6); bo_end(g);
+    e_lock_lbl(g, f, n, 0); bo(g, ":\n    mov rax, -14\n");
     e_lock_lbl(g, f, n, 6); bo(g, ":\n");
     if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
     return 0;
@@ -799,9 +769,9 @@ fn e_inst(g, f, x) {
             bo_beg(g); bo_num(g, "lea rax, [rax+", i_imm(x)); bo(g, "]"); bo_end(g);
         }
         if (i_f1(x) == 8) {
-            bo_beg(g); bo(g, "mov rax, [rax]"); bo_end(g);
+            bol(g, "mov rax, [rax]");
         } else if (i_f1(x) == 4) {
-            bo_beg(g); bo(g, "mov eax, [rax]"); bo_end(g);
+            bol(g, "mov eax, [rax]");
         } else if (i_f1(x) == 2) {
             bo_beg(g); bo(g, "movzx rax, "); be_word_ptr(g); bo(g, "[rax]"); bo_end(g);
         } else {
@@ -818,13 +788,13 @@ fn e_inst(g, f, x) {
             bo_beg(g); bo_num(g, "lea rax, [rax+", i_imm(x)); bo(g, "]"); bo_end(g);
         }
         if (i_f1(x) == 8) {
-            bo_beg(g); bo(g, "mov [rax], rcx"); bo_end(g);
+            bol(g, "mov [rax], rcx");
         } else if (i_f1(x) == 4) {
-            bo_beg(g); bo(g, "mov [rax], ecx"); bo_end(g);
+            bol(g, "mov [rax], ecx");
         } else if (i_f1(x) == 2) {
-            bo_beg(g); bo(g, "mov [rax], cx"); bo_end(g);
+            bol(g, "mov [rax], cx");
         } else {
-            bo_beg(g); bo(g, "mov [rax], cl"); bo_end(g);   // 88 /r: writes only the lowest byte
+            bol(g, "mov [rax], cl");   // 88 /r: writes only the lowest byte
         }
         return 0;
     }
@@ -891,7 +861,7 @@ fn e_inst(g, f, x) {
             ng_check(g, X86_RET_BYTES);
             sm_extra(g, X86_RET_BYTES + 8);  // transfer and helper's saved rbx
             if (is_macos(h)) { sm_possible(g, X86_RET_BYTES + 8 + NATIVE_DIR_SCRATCH); }
-            bo_beg(g); bo(g, "call __zcr_getdents"); bo_end(g);
+            bol(g, "call __zcr_getdents");
             put64(g + 176, 1);            // the helper is emitted once, only when used
             if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
             return 0;
@@ -901,18 +871,18 @@ fn e_inst(g, f, x) {
             e_ldv(g, "rdi", get64(ap), get64(ap + 8));
             sm_extra(g, 8);                 // saved pointer across Darwin pipe
             ng_check(g, 8);
-            bo_beg(g); bo(g, "push rdi"); bo_end(g);
+            bol(g, "push rdi");
             bo_beg(g); bo_num(g, "mov rax, ", sys_num_of(h, i_f1(x))); bo_end(g);
-            bo_beg(g); bo(g, "syscall"); bo_end(g);
+            bol(g, "syscall");
             e_norm_sys(g);
-            bo_beg(g); bo(g, "pop rdi"); bo_end(g);
+            bol(g, "pop rdi");
             let n = get64(g + 80);
             put64(g + 80, n + 1);
-            bo_beg(g); bo(g, "cmp rax, 0"); bo_end(g);
+            bol(g, "cmp rax, 0");
             bo_beg(g); bo(g, "jl "); e_pipe_lbl(g, f, n); bo_end(g);
-            bo_beg(g); bo(g, "mov [rdi], eax"); bo_end(g);
-            bo_beg(g); bo(g, "mov [rdi+4], edx"); bo_end(g);
-            bo_beg(g); bo(g, "xor eax, eax"); bo_end(g);
+            bol(g, "mov [rdi], eax");
+            bol(g, "mov [rdi+4], edx");
+            bol(g, "xor eax, eax");
             e_pipe_lbl(g, f, n); bo(g, ":\n");
             if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
             return 0;
@@ -928,11 +898,11 @@ fn e_inst(g, f, x) {
         // is never used, but the register must not hold garbage -- the consequence of garbage depends
         // on the kernel: it may just be ignored, or it may be EACCES.
         if (is_macos(h) && zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
-            bo_beg(g); bo(g, "mov rdx, 0"); bo_end(g);
+            bol(g, "mov rdx, 0");
         }
         // The number must be read after the arguments: the number also uses rax, so reading it first would clobber the last argument.
         bo_beg(g); bo_num(g, "mov rax, ", sys_num_of(h, i_f1(x))); bo_end(g);
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bol(g, "syscall");
         // exit never returns: normalizing it is meaningless and would add 6 instructions after the
         // syscall that never execute (they take bytes and add a pointless difference to the baseline).
         if (is_macos(h) && zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
@@ -952,7 +922,7 @@ fn e_inst(g, f, x) {
 
     if (k == 8) {                        // Branch
         e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
-        bo_beg(g); bo(g, "test rax, rax"); bo_end(g);
+        bol(g, "test rax, rax");
         bo_beg(g); bo(g, "jne "); e_local_prefix(g, f); bo(g, "_");
         bo_sym(g, i_f1(x)); bo_end(g);
         bo_beg(g); bo(g, "jmp "); e_local_prefix(g, f); bo(g, "_");
@@ -1041,7 +1011,7 @@ fn e_inst(g, f, x) {
         if (i_dst(x) != 0 - 1) {
             e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
         } else {
-            bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+            bol(g, "mov rax, 0");
         }
         e_epi(g);
         return 0;
@@ -1108,8 +1078,8 @@ fn e_func(g, f) {
     else {
         bo(g, ":\n");
         ng_check(g, depth);
-        bo_beg(g); bo(g, "push rbp"); bo_end(g);
-        bo_beg(g); bo(g, "mov rbp, rsp"); bo_end(g);
+        bol(g, "push rbp");
+        bol(g, "mov rbp, rsp");
         if (frame != 0) {
             if (is_windows(get64(g))) { e_win_probe(g, frame); }
             bo_beg(g); bo_num(g, "sub rsp, ", frame); bo_end(g);
@@ -1149,10 +1119,10 @@ fn e_func(g, f) {
     }
     // Ending with ret is the IR convention; in case there is none, add a fallback so control flow does not fall off the end of the function.
     if (fn_tail(f) == 0) {
-        bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+        bol(g, "mov rax, 0");
         e_epi(g);
     } else if (ik(fn_tail(f)) != 10) {
-        bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+        bol(g, "mov rax, 0");
         e_epi(g);
     }
     if (win_c) { bo(g, ".seh_endproc\n"); }
@@ -1427,20 +1397,20 @@ fn e_start(g, mainf, stack) {
     } else {
         bo(g, "_start:\n");
         // Preserve [argc][argv0][argv1]... across the following syscall.
-        bo_beg(g); bo(g, "mov r12, rsp"); bo_end(g);
+        bol(g, "mov r12, rsp");
     }
     e_x86_args_capture(g, "r12");
     // Use the selected private stack, paged in on demand. The original stack
     // (including argv) remains readable via r12.
     bo_beg(g); bo_num(g, "mov eax, ", mmap_num(h)); bo_end(g);   // SYS_mmap
-    bo_beg(g); bo(g, "xor edi, edi"); bo_end(g);
+    bol(g, "xor edi, edi");
     let guard = ng_enabled(g);
     bo_beg(g); bo_num(g, "mov esi, ", stack + guard * NG_PAGE); bo_end(g);
     bo_beg(g); bo_num(g, "mov edx, ", (1 - guard) * 3); bo_end(g);
     bo_beg(g); bo(g, "mov r10d, "); bo(g, mmap_flags(h)); bo_end(g);
-    bo_beg(g); bo(g, "mov r8, -1"); bo_end(g);
-    bo_beg(g); bo(g, "xor r9d, r9d"); bo_end(g);
-    bo_beg(g); bo(g, "syscall"); bo_end(g);
+    bol(g, "mov r8, -1");
+    bol(g, "xor r9d, r9d");
+    bol(g, "syscall");
     if (is_macos(h)) {
         e_norm_sys(g);
     }
@@ -1456,17 +1426,17 @@ fn e_start(g, mainf, stack) {
         // By convention the first argument of main is the address of a writable memory block (a
         // leftover from v0.1, still a ready-made "give the program a heap" starting point).
         bo_beg(g); bo_num(g, "mov eax, ", mmap_num(h)); bo_end(g);  // SYS_mmap
-        bo_beg(g); bo(g, "xor edi, edi"); bo_end(g);
-        bo_beg(g); bo(g, "mov esi, 65536"); bo_end(g);
-        bo_beg(g); bo(g, "mov edx, 3"); bo_end(g);          // PROT_READ | PROT_WRITE
+        bol(g, "xor edi, edi");
+        bol(g, "mov esi, 65536");
+        bol(g, "mov edx, 3");          // PROT_READ | PROT_WRITE
         bo_beg(g); bo(g, "mov r10d, "); bo(g, mmap_flags(h)); bo_end(g);
-        bo_beg(g); bo(g, "mov r8, -1"); bo_end(g);
-        bo_beg(g); bo(g, "xor r9d, r9d"); bo_end(g);
-        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        bol(g, "mov r8, -1");
+        bol(g, "xor r9d, r9d");
+        bol(g, "syscall");
         if (is_macos(h)) {
             e_norm_sys(g);
         }
-        bo_beg(g); bo(g, "mov rdi, rax"); bo_end(g);
+        bol(g, "mov rdi, rax");
         var i = 1;
         var nr = np;
         if (nr > NREG_ARGS) {
@@ -1478,7 +1448,7 @@ fn e_start(g, mainf, stack) {
         }
     }
     if (np >= 2) {
-        bo_beg(g); bo(g, "mov rsi, r12"); bo_end(g);
+        bol(g, "mov rsi, r12");
         var j = 2;
         var nr2 = np;
         if (nr2 > NREG_ARGS) {
@@ -1499,18 +1469,18 @@ fn e_start(g, mainf, stack) {
         bo_beg(g); bo_num(g, "sub rsp, ", pad); bo_end(g);
         var s = 0;
         while (s < np - NREG_ARGS) {
-            bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+            bol(g, "mov rax, 0");
             bo_beg(g); bo_num(g, "mov [rsp+", 8 * s); bo(g, "], rax"); bo_end(g);
             s = s + 1;
         }
     }
-    bo_beg(g); bo(g, "call main"); bo_end(g);
+    bol(g, "call main");
     if (pad > 0) {
         bo_beg(g); bo_num(g, "add rsp, ", pad); bo_end(g);
     }
-    bo_beg(g); bo(g, "mov rdi, rax"); bo_end(g);
+    bol(g, "mov rdi, rax");
     bo_beg(g); bo_num(g, "mov eax, ", exit_num(h)); bo_end(g);   // SYS_exit
-    bo_beg(g); bo(g, "syscall"); bo_end(g);       // does not return, no normalization needed
+    bol(g, "syscall");       // does not return, no normalization needed
     put64(g + 56, 1);                    // the next section needs a blank line before it
     return 0;
 }
@@ -1642,82 +1612,82 @@ fn e_gd_helper(g) {
     let h = get64(g);
     bo(g, "__zcr_getdents:\n");
     ng_check(g, 8);
-    bo_beg(g); bo(g, "push rbx"); bo_end(g);
-    bo_beg(g); bo(g, "mov rbx, rsi"); bo_end(g);
-    bo_beg(g); bo(g, "cmp rdx, 0"); bo_end(g);
-    bo_beg(g); bo(g, "jle __zcr_gd_zero"); bo_end(g);
+    bol(g, "push rbx");
+    bol(g, "mov rbx, rsi");
+    bol(g, "cmp rdx, 0");
+    bol(g, "jle __zcr_gd_zero");
     if (is_macos(h)) {
         ng_check(g, NATIVE_DIR_SCRATCH);
         bo_beg(g); bo_num(g, "sub rsp, ", NATIVE_DIR_SCRATCH); bo_end(g);
-        bo_beg(g); bo(g, "mov r10, rsp"); bo_end(g);      // the offset slot
+        bol(g, "mov r10, rsp");      // the offset slot
     }
     bo_beg(g); bo_num(g, "mov rax, ", tsel(is_macos(h), 0x2000158, 217)); bo_end(g);
-    bo_beg(g); bo(g, "syscall"); bo_end(g);
+    bol(g, "syscall");
     if (is_macos(h)) {
         bo_beg(g); bo_num(g, "add rsp, ", NATIVE_DIR_SCRATCH); bo_end(g);
-        bo_beg(g); bo(g, "setb cl"); bo_end(g);
-        bo_beg(g); bo(g, "movzx rcx, cl"); bo_end(g);
-        bo_beg(g); bo(g, "add rcx, rcx"); bo_end(g);
-        bo_beg(g); bo(g, "sub rcx, 1"); bo_end(g);
-        bo_beg(g); bo(g, "neg rcx"); bo_end(g);
-        bo_beg(g); bo(g, "imul rax, rcx"); bo_end(g);
+        bol(g, "setb cl");
+        bol(g, "movzx rcx, cl");
+        bol(g, "add rcx, rcx");
+        bol(g, "sub rcx, 1");
+        bol(g, "neg rcx");
+        bol(g, "imul rax, rcx");
     }
-    bo_beg(g); bo(g, "cmp rax, 0"); bo_end(g);
-    bo_beg(g); bo(g, "jle __zcr_gd_ret"); bo_end(g);
-    bo_beg(g); bo(g, "mov r8, rbx"); bo_end(g);
-    bo_beg(g); bo(g, "mov r9, rbx"); bo_end(g);
-    bo_beg(g); bo(g, "mov r10, rbx"); bo_end(g);
-    bo_beg(g); bo(g, "add r10, rax"); bo_end(g);
+    bol(g, "cmp rax, 0");
+    bol(g, "jle __zcr_gd_ret");
+    bol(g, "mov r8, rbx");
+    bol(g, "mov r9, rbx");
+    bol(g, "mov r10, rbx");
+    bol(g, "add r10, rax");
     bo(g, "__zcr_gd_loop:\n");
-    bo_beg(g); bo(g, "cmp r8, r10"); bo_end(g);
-    bo_beg(g); bo(g, "jge __zcr_gd_fin"); bo_end(g);
+    bol(g, "cmp r8, r10");
+    bol(g, "jge __zcr_gd_fin");
     bo_beg(g); bo(g, "movzx r11, "); be_word_ptr(g); bo(g, "[r8+16]"); bo_end(g);   // d_reclen
     if (is_macos(h)) {
         bo_beg(g); bo(g, "movzx rcx, "); be_byte_ptr(g); bo(g, "[r8+20]"); bo_end(g); // d_type
-        bo_beg(g); bo(g, "mov rsi, r8"); bo_end(g);
-        bo_beg(g); bo(g, "add rsi, 21"); bo_end(g);              // d_name
+        bol(g, "mov rsi, r8");
+        bol(g, "add rsi, 21");              // d_name
         bo_beg(g); bo(g, "movzx rdx, "); be_word_ptr(g); bo(g, "[r8+18]"); bo_end(g); // d_namlen
     } else {
         bo_beg(g); bo(g, "movzx rcx, "); be_byte_ptr(g); bo(g, "[r8+18]"); bo_end(g); // d_type
-        bo_beg(g); bo(g, "mov rsi, r8"); bo_end(g);
-        bo_beg(g); bo(g, "add rsi, 19"); bo_end(g);              // d_name
-        bo_beg(g); bo(g, "mov rdx, 0"); bo_end(g);
+        bol(g, "mov rsi, r8");
+        bol(g, "add rsi, 19");              // d_name
+        bol(g, "mov rdx, 0");
         bo(g, "__zcr_gd_scan:\n");
-        bo_beg(g); bo(g, "mov al, [rsi]"); bo_end(g);
-        bo_beg(g); bo(g, "movzx rax, al"); bo_end(g);
-        bo_beg(g); bo(g, "cmp rax, 0"); bo_end(g);
-        bo_beg(g); bo(g, "je __zcr_gd_scanned"); bo_end(g);
-        bo_beg(g); bo(g, "inc rsi"); bo_end(g);
-        bo_beg(g); bo(g, "inc rdx"); bo_end(g);
-        bo_beg(g); bo(g, "jmp __zcr_gd_scan"); bo_end(g);
+        bol(g, "mov al, [rsi]");
+        bol(g, "movzx rax, al");
+        bol(g, "cmp rax, 0");
+        bol(g, "je __zcr_gd_scanned");
+        bol(g, "inc rsi");
+        bol(g, "inc rdx");
+        bol(g, "jmp __zcr_gd_scan");
         bo(g, "__zcr_gd_scanned:\n");
-        bo_beg(g); bo(g, "mov rsi, r8"); bo_end(g);
-        bo_beg(g); bo(g, "add rsi, 19"); bo_end(g);
+        bol(g, "mov rsi, r8");
+        bol(g, "add rsi, 19");
     }
-    bo_beg(g); bo(g, "mov [r9], dl"); bo_end(g);             // namelen
-    bo_beg(g); bo(g, "mov [r9+1], cl"); bo_end(g);           // type
-    bo_beg(g); bo(g, "add rdx, 1"); bo_end(g);
-    bo_beg(g); bo(g, "mov rdi, r9"); bo_end(g);
-    bo_beg(g); bo(g, "add rdi, 2"); bo_end(g);
+    bol(g, "mov [r9], dl");             // namelen
+    bol(g, "mov [r9+1], cl");           // type
+    bol(g, "add rdx, 1");
+    bol(g, "mov rdi, r9");
+    bol(g, "add rdi, 2");
     bo(g, "__zcr_gd_copy:\n");
-    bo_beg(g); bo(g, "mov al, [rsi]"); bo_end(g);
-    bo_beg(g); bo(g, "mov [rdi], al"); bo_end(g);
-    bo_beg(g); bo(g, "inc rsi"); bo_end(g);
-    bo_beg(g); bo(g, "inc rdi"); bo_end(g);
-    bo_beg(g); bo(g, "dec rdx"); bo_end(g);
-    bo_beg(g); bo(g, "jne __zcr_gd_copy"); bo_end(g);
-    bo_beg(g); bo(g, "mov r9, rdi"); bo_end(g);
-    bo_beg(g); bo(g, "add r8, r11"); bo_end(g);
-    bo_beg(g); bo(g, "jmp __zcr_gd_loop"); bo_end(g);
+    bol(g, "mov al, [rsi]");
+    bol(g, "mov [rdi], al");
+    bol(g, "inc rsi");
+    bol(g, "inc rdi");
+    bol(g, "dec rdx");
+    bol(g, "jne __zcr_gd_copy");
+    bol(g, "mov r9, rdi");
+    bol(g, "add r8, r11");
+    bol(g, "jmp __zcr_gd_loop");
     bo(g, "__zcr_gd_fin:\n");
-    bo_beg(g); bo(g, "mov rax, r9"); bo_end(g);
-    bo_beg(g); bo(g, "sub rax, rbx"); bo_end(g);
-    bo_beg(g); bo(g, "jmp __zcr_gd_ret"); bo_end(g);
+    bol(g, "mov rax, r9");
+    bol(g, "sub rax, rbx");
+    bol(g, "jmp __zcr_gd_ret");
     bo(g, "__zcr_gd_zero:\n");
-    bo_beg(g); bo(g, "mov rax, 0"); bo_end(g);
+    bol(g, "mov rax, 0");
     bo(g, "__zcr_gd_ret:\n");
-    bo_beg(g); bo(g, "pop rbx"); bo_end(g);
-    bo_beg(g); bo(g, "ret"); bo_end(g);
+    bol(g, "pop rbx");
+    bol(g, "ret");
     return 0;
 }
 
