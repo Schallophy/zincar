@@ -601,6 +601,7 @@ fn call_ret_type(g, e) {
     if (name_is(p, n, "f64_to_bits", 11)) { return 8; }
     if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "len", 3)) { return 4; }                               // → i64
+    if (name_is(p, n, "slice_copy", 10)) { return 4; }                       // → i64
     if (name_is(p, n, "get8", 4) || name_is(p, n, "get64", 5)) { return 4; }   // → i64
     if (name_is(p, n, "put8", 4) || name_is(p, n, "put64", 5)) { return 0; }   // no return value
     if (n >= 4 && zcr_strncmp(p, "sys_", 4) == 0 && is_builtin(p, n)) { return 4; }                // → i64
@@ -1798,6 +1799,7 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "__zcr_args_snapshot", 19)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
+    if (name_is(p, n, "slice_copy", 10)) { return 20; }
     if (name_is(p, n, "view_mut", 8)) { return 4; }
     if (name_is(p, n, "ptr", 3)) { return 5; }
     if (name_is(p, n, "alloc", 5)) { return 5; }
@@ -2405,6 +2407,159 @@ fn gen_store(g, e, width) {
     return 0;
 }
 
+fn sc_type_ok(c) i64 {
+    if (c == 0) { return 1; }
+    if (c >= 1 && c <= 8) { return 1; }
+    return 0;
+}
+
+fn sc_unsigned(c) i64 {
+    if (c >= 5 && c <= 8) { return 1; }
+    return 0;
+}
+
+fn sc_guard(g, av, op, bv, target) i64 {
+    let t = new_tmp(g);
+    emit_binop(g, t, op, av, bv);
+    let next = new_lab(g);
+    emit_br(g, vnew(g, 1, t), target, next);
+    emit_label(g, next);
+    return 0;
+}
+
+fn sc_neg(g, v, unsigned, badarg, badrange) i64 {
+    if (unsigned != 0) {
+        return sc_guard(g, v, 11, vnew(g, 0, 0), badrange);
+    }
+    return sc_guard(g, v, 11, vnew(g, 0, 0), badarg);
+}
+
+fn sc_move(g, db, sb, idx) i64 {
+    let sa = new_tmp(g);
+    emit_binop(g, sa, 1, sb, vnew(g, 1, idx));
+    let val = new_tmp(g);
+    emit_load(g, val, vnew(g, 1, sa), 0, 1);
+    let da = new_tmp(g);
+    emit_binop(g, da, 1, db, vnew(g, 1, idx));
+    emit_store(g, vnew(g, 1, da), 0, vnew(g, 1, val), 1);
+    return 0;
+}
+
+fn sc_fwd(g, db, sb, cnt, done) i64 {
+    let idx = new_tmp(g);
+    emit_const(g, idx, 0);
+    let check = new_lab(g);
+    let body = new_lab(g);
+    emit_label(g, check);
+    let cond = new_tmp(g);
+    emit_binop(g, cond, 11, vnew(g, 1, idx), cnt);
+    emit_br(g, vnew(g, 1, cond), body, done);
+    emit_label(g, body);
+    sc_move(g, db, sb, idx);
+    emit_binop(g, idx, 1, vnew(g, 1, idx), vnew(g, 0, 1));
+    emit_jump(g, check);
+    return 0;
+}
+
+fn sc_back(g, db, sb, cnt, done) i64 {
+    let idx = new_tmp(g);
+    emit_binop(g, idx, 2, cnt, vnew(g, 0, 1));
+    let check = new_lab(g);
+    let body = new_lab(g);
+    emit_label(g, check);
+    let cond = new_tmp(g);
+    emit_binop(g, cond, 14, vnew(g, 1, idx), vnew(g, 0, 0));
+    emit_br(g, vnew(g, 1, cond), body, done);
+    emit_label(g, body);
+    sc_move(g, db, sb, idx);
+    emit_binop(g, idx, 2, vnew(g, 1, idx), vnew(g, 0, 1));
+    emit_jump(g, check);
+    return 0;
+}
+
+fn sc_copy(g, dptr, doff, sptr, soff, cnt, done) i64 {
+    let db = new_tmp(g);
+    emit_binop(g, db, 1, dptr, doff);
+    let sb = new_tmp(g);
+    emit_binop(g, sb, 1, sptr, soff);
+    let back = new_lab(g);
+    let fwd = new_lab(g);
+    let cmp = new_tmp(g);
+    emit_binop(g, cmp, 13, vnew(g, 1, db), vnew(g, 1, sb));
+    emit_br(g, vnew(g, 1, cmp), back, fwd);
+    emit_label(g, fwd);
+    sc_fwd(g, vnew(g, 1, db), vnew(g, 1, sb), cnt, done);
+    emit_label(g, back);
+    sc_back(g, vnew(g, 1, db), vnew(g, 1, sb), cnt, done);
+    return 0;
+}
+
+// slice_copy(dst, dst_off, src, src_off, count):
+// - dst: writable []mut u8 view; src: []u8/[]mut u8 view or fixed [N]u8 array.
+// - operands evaluate once, left to right; offsets/count are fixed-width integers
+//   (untyped parameters are i64), never narrowed; signed negatives are EINVAL,
+//   unsigned high-bit values and out-of-range spans are ERANGE (-34). Every check
+//   precedes the copy, so failure leaves dst untouched. Overlap is a memmove and
+//   count == 0 does not touch memory.
+fn gen_slice_copy(g, e, line) i64 {
+    let dn = n_kid(e, 0);
+    let don = n_kid(e, 1);
+    let sn = n_kid(e, 2);
+    let son = n_kid(e, 3);
+    let cn = n_kid(e, 4);
+    let dt = expr_type(g, dn);
+    if (tc_is_slice(dt) == 0 || tc_rw_view(dt) == 0 || (dt & 15) != 5) {
+        g_fail(g, line, "slice_copy destination must be a writable []mut u8 view");
+    }
+    let st = expr_type(g, sn);
+    if ((tc_is_slice(st) == 0 && tc_arr_len(st) == 0) || (st & 15) != 5) {
+        g_fail(g, line, "slice_copy source must be a []u8 view or [N]u8 array");
+    }
+    let dto = expr_type(g, don);
+    let sto = expr_type(g, son);
+    let cto = expr_type(g, cn);
+    if (sc_type_ok(dto) == 0 || sc_type_ok(sto) == 0 || sc_type_ok(cto) == 0) {
+        g_fail(g, line, "slice_copy offset and count must be integers (not bool, str, pointer or view)");
+    }
+    let dpr = gen_slice_operand(g, dn, line, 1);
+    let dptr = as_temp(g, vp_a(dpr));
+    let dlen = as_temp(g, vp_b(dpr));
+    let doff = as_temp(g, gen_expr(g, don));
+    let spr = gen_slice_operand(g, sn, line, 1);
+    let sptr = as_temp(g, vp_a(spr));
+    let slen = as_temp(g, vp_b(spr));
+    let soff = as_temp(g, gen_expr(g, son));
+    let cnt = as_temp(g, gen_expr(g, cn));
+
+    let res = new_tmp(g);
+    emit_const(g, res, 0);
+    let badarg = new_lab(g);
+    let badrange = new_lab(g);
+    let done = new_lab(g);
+    sc_guard(g, dlen, 11, vnew(g, 0, 0), badarg);
+    sc_guard(g, slen, 11, vnew(g, 0, 0), badarg);
+    sc_neg(g, doff, sc_unsigned(dto), badarg, badrange);
+    sc_neg(g, soff, sc_unsigned(sto), badarg, badrange);
+    sc_neg(g, cnt, sc_unsigned(cto), badarg, badrange);
+    sc_guard(g, doff, 13, dlen, badrange);
+    let drem = new_tmp(g);
+    emit_binop(g, drem, 2, dlen, doff);
+    sc_guard(g, cnt, 13, vnew(g, 1, drem), badrange);
+    sc_guard(g, soff, 13, slen, badrange);
+    let srem = new_tmp(g);
+    emit_binop(g, srem, 2, slen, soff);
+    sc_guard(g, cnt, 13, vnew(g, 1, srem), badrange);
+    sc_guard(g, cnt, 15, vnew(g, 0, 0), done);
+    sc_copy(g, dptr, doff, sptr, soff, cnt, done);
+    emit_label(g, badarg);
+    emit_const(g, res, 0 - 22);
+    emit_jump(g, done);
+    emit_label(g, badrange);
+    emit_const(g, res, 0 - 34);
+    emit_label(g, done);
+    return vnew(g, 1, res);
+}
+
 fn gen_view_io(g, e, line) {
     let read = n_namelen(e) == 9;
     let fd = n_kid(e, 0);
@@ -2531,6 +2686,9 @@ fn gen_call(g, e, want_dst) {
         }
         if (name_is(p, n, "len", 3)) {
             return gen_len(g, e, line);
+        }
+        if (name_is(p, n, "slice_copy", 10)) {
+            return gen_slice_copy(g, e, line);
         }
         if (name_is(p, n, "ptr", 3)) {
             return gen_ptr(g, e, line);

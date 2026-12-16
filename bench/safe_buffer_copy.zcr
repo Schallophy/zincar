@@ -1,0 +1,44 @@
+// Paired byte-copy microbenchmark: safe per-byte indexing vs slice_copy.
+include "../rt/zcr.zcr";
+import "std:time";
+
+const N = 131072;
+const ITERS = 200;
+
+fn emit(name: str, value: i64) {
+    unsafe { zcr_print(name); zcr_print(" "); zcr_putn(value); zcr_print("\n"); }
+}
+
+fn main() i64 {
+    var srcbuf: [N]u8 = [];
+    var dstbuf: [N]u8 = [];
+    var i = 0;
+    while (i < N) { srcbuf[i] = (i * 37 + 11) & 255; i = i + 1; }
+    let src: []u8 = srcbuf;
+    let dst = view_mut(dstbuf);
+    var sum = 0;
+    var k = 0;
+    let t0 = time::monotonic_ns();
+    while (k < ITERS) {
+        var j = 0;
+        while (j < N) { dst[j] = src[j]; j = j + 1; }
+        sum = sum + dst[N - 1];
+        k = k + 1;
+    }
+    let t1 = time::monotonic_ns();
+    var sum2 = 0;
+    k = 0;
+    let t2 = time::monotonic_ns();
+    while (k < ITERS) {
+        let r = slice_copy(dst, 0, src, 0, N);
+        if (r != 0) { return 1; }
+        sum2 = sum2 + dst[N - 1];
+        k = k + 1;
+    }
+    let t3 = time::monotonic_ns();
+    emit("manual_ns", t1 - t0);
+    emit("slice_copy_ns", t3 - t2);
+    emit("bytes", N * ITERS);
+    emit("checksum", sum + sum2);
+    return 0;
+}
