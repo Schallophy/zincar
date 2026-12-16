@@ -1,19 +1,17 @@
 // Safe byte range copy contract: bounds/error returns, no partial writes,
 // overlap memmove, zero-length no access, and left-to-right evaluation.
-var trace: i64 = 0;
-
-fn tick(n: i64, value: i64) i64 {
-    trace = trace * 10 + n;
+fn mark(tr: []mut u8, slot: i64, digit: i64, value: i64) i64 {
+    tr[slot] = digit;
     return value;
 }
 
-fn pick_mut(v: []mut u8, id: i64) []mut u8 {
-    trace = trace * 10 + id;
+fn pick_mut(tr: []mut u8, slot: i64, digit: i64, v: []mut u8) []mut u8 {
+    tr[slot] = digit;
     return v;
 }
 
-fn pick_ro(v: []u8, id: i64) []u8 {
-    trace = trace * 10 + id;
+fn pick_ro(tr: []mut u8, slot: i64, digit: i64, v: []u8) []u8 {
+    tr[slot] = digit;
     return v;
 }
 
@@ -111,15 +109,15 @@ fn main() i64 {
     // All five operands evaluate once, left to right.
     var evdst: [4]u8 = [1, 2, 3, 4];
     var evsrc: [4]u8 = [5, 6, 7, 8];
+    var marks: [5]u8 = [];
     let dv = view_mut(evdst);
     let sv: []u8 = evsrc;
-    trace = 0;
-    if (slice_copy(pick_mut(dv, 1), tick(2, 1), pick_ro(sv, 3), tick(4, 2), tick(5, 2)) != 0) { return 44; }
-    if (trace != 12345) { return 45; }
+    let trv = view_mut(marks);
+    if (slice_copy(pick_mut(trv, 0, 1, dv), mark(trv, 1, 2, 1), pick_ro(trv, 2, 3, sv), mark(trv, 3, 4, 2), mark(trv, 4, 5, 2)) != 0) { return 44; }
+    if (marks[0] != 1 || marks[1] != 2 || marks[2] != 3 || marks[3] != 4 || marks[4] != 5) { return 45; }
     if (evdst[1] != 7 || evdst[2] != 8 || evdst[0] != 1 || evdst[3] != 4) { return 46; }
-    trace = 0;
-    if (slice_copy(pick_mut(dv, 1), tick(2, 0), pick_ro(sv, 3), tick(4, 0), tick(9, 9)) != 0 - 34) { return 47; }
-    if (trace != 12349) { return 48; }
+    if (slice_copy(pick_mut(trv, 0, 1, dv), mark(trv, 1, 2, 0), pick_ro(trv, 2, 3, sv), mark(trv, 3, 4, 0), mark(trv, 4, 9, 9)) != 0 - 34) { return 47; }
+    if (marks[0] != 1 || marks[1] != 2 || marks[2] != 3 || marks[3] != 4 || marks[4] != 9) { return 48; }
     if (evdst[1] != 7 || evdst[2] != 8) { return 49; }
     return 42;
 }
