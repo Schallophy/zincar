@@ -6,7 +6,8 @@ import struct
 import tempfile
 from pathlib import Path
 
-from c_abi_linux import DRIVER, SRC, run
+from c_abi_linux import (DRIVER, EXPECTED_EXPORTS, MODULES, SRC, check_ordinary_and_errors,
+                         emit_named, run)
 
 
 def macho_external_symbols(path):
@@ -67,6 +68,27 @@ def check(work, clang, emit_only):
                     run(work, [exe])
             print(f"Darwin arm64 C ABI {backend} {level}: " +
                   ("Mach-O cross-object PASS" if emit_only else "native C interop PASS"))
+    for backend in ("native", "llvm"):
+        for opt in (False, True):
+            level = "-O2" if opt else "-O0"
+            emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "named.zcr",
+                                 backend, opt, "--target=macos-aarch64")
+            src = work / ("modules.s" if backend == "native" else "modules.ll")
+            obj = work / "modules.o"
+            src.write_bytes(emitted)
+            run(work, [clang, *target, level, "-c", src, "-o", obj])
+            exports = macho_external_symbols(obj)
+            assert exports == {"_" + name: True for name in EXPECTED_EXPORTS}, exports
+            if not emit_only:
+                exe = work / ("modules-" + backend + ("-opt" if opt else "-plain"))
+                run(work, [clang, *target, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                           "-O2", MODULES / "modules.c", obj, "-o", exe])
+                run(work, [exe])
+            print(f"Darwin arm64 named module C ABI {backend} {level}: " +
+                  ("Mach-O cross-object PASS" if emit_only else "transitive/same-name link+call PASS"))
+    if not emit_only:
+        check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
+                                  target_flag="--target=macos-aarch64")
 
 
 if __name__ == "__main__":

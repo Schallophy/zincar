@@ -85,9 +85,11 @@ through both backends and optimization modes.
   `--c-abi` plus `--emit=elf-asm` for Linux native, `--emit=asm` for
   macOS arm64 native, `--emit=coff-asm` for Windows native, or `--emit=llvm` for all three. Assemble macOS native
   output with Clang, then link it with the C host normally (no custom
-  startup). Ordinary mode, AST/IR text tools and named imports do not
-  support these declarations. Stack analysis, guards and reservation flags
-  don't apply to a C-owned stack.
+  startup). Ordinary mode and AST/IR text tools do not support these
+  declarations. Named module imports resolve before parsing in a C ABI entry
+  just as in ordinary builds; imported module symbols keep their module
+  namespaces and internal symbols stay private to the object. Stack analysis,
+  guards and reservation flags don't apply to a C-owned stack.
 * `extern "C" fn name(arg: i64, ...) i64;` declares a function with no
   Zincar body. `export "C" fn name(...) i64 { ... }` defines one with external
   linkage. The ellipses here denote a fixed list, possibly empty, **not**
