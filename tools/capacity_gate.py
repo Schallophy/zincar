@@ -1,6 +1,7 @@
 """Exercise and report live capacity with the freshly bootstrapped native pair."""
 import re
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -227,6 +228,57 @@ def verify(target, compiler, assembler):
         if list(measured[2:4]) != [token_cap, token_cap]:
             raise ValueError(f"token fixture missed exact cap: {measured}")
         run_fixture(token_file.name)
+        branch_fits = work / "arm-branch-width.zcr"
+        branch_fits.write_bytes((
+            'include "../compiler/as_branch.zcr";\n'
+            'fn main() i64 {\n'
+            '  if (!a_branch_fits(-1048576, A64_COND_REACH) || '
+            '!a_branch_fits(1048572, A64_COND_REACH)) { return 1; }\n'
+            '  if (a_branch_fits(-1048580, A64_COND_REACH) || '
+            'a_branch_fits(1048576, A64_COND_REACH)) { return 2; }\n'
+            '  if (!a_branch_fits(-134217728, A64_BRANCH_REACH) || '
+            '!a_branch_fits(134217724, A64_BRANCH_REACH)) { return 3; }\n'
+            '  if (a_branch_fits(-134217732, A64_BRANCH_REACH) || '
+            'a_branch_fits(134217728, A64_BRANCH_REACH)) { return 4; }\n'
+            '  if (a_branch_fits(-2, A64_COND_REACH) || '
+            'a_branch_fits(2, A64_BRANCH_REACH)) { return 5; }\n'
+            '  return 42;\n}\n').encode('ascii'))
+        run_fixture(branch_fits.name)
+        first, last = (
+            ".text\n.globl _start\n_start:\n    cbnz x0, forward\n"
+            "back:\n    b done\nsubr:\n    ret\n",
+            ".text\nforward:\n    cbnz x1, back\n    bl subr\n    b done\n"
+            "done:\n    ret\n",
+        )
+        # Match the compiler's LF-only assembly on every host.
+        (work / "arm-flat.cas").write_bytes((first + last).encode("ascii"))
+        (work / "arm-head.cas").write_bytes(first.encode("ascii"))
+        (work / "arm-tail.s").write_bytes(last.encode("ascii"))
+        arm = "--target=macos-aarch64"
+        flat = invoke([assembler, "arm-flat.cas", arm], cwd=work).stdout
+        split = invoke([assembler, "arm-head.cas", "--source=arm-tail.s", arm], cwd=work).stdout
+        if flat != split:
+            raise ValueError("defined ARM branches changed across companion-source layout")
+        offset = 32  # mach_header_64
+        entry = None
+        for _ in range(struct.unpack_from("<I", flat, 16)[0]):
+            cmd, size = struct.unpack_from("<II", flat, offset)
+            if cmd == 0x80000028:  # LC_MAIN
+                entry = struct.unpack_from("<Q", flat, offset + 8)[0]
+                break
+            offset += size
+        expected = (0xB5000060, 0x14000005, 0xD65F03C0, 0xB5FFFFC1,
+                    0x97FFFFFE, 0x14000001, 0xD65F03C0)
+        if entry is None or struct.unpack_from("<7I", flat, entry) != expected:
+            raise ValueError("ARM forward/backward branches emitted unexpected instructions")
+        invalid_branch = work / "invalid-arm-immediate.cas"
+        invalid_branch.write_bytes(b".text\n_start:\n    b.ge #2\n")
+        branch_error = invoke([assembler, invalid_branch.name, "--target=macos-aarch64"],
+                              cwd=work, check=False)
+        if (branch_error.returncode != 1 or branch_error.stdout or
+                b"conditional branch displacement is unaligned or out of range" not in branch_error.stderr):
+            raise ValueError("ARM immediate branch accepted a noninstruction-aligned displacement")
+        print("Assembler branch checks: signed ARM edges, alignment and diagnostic", flush=True)
         token_file.write_bytes(token_source.replace("keep(x);", "keep(x,);").encode("ascii"))
         failed = invoke([compiler, token_file.name, flag], cwd=work, check=False)
         if (failed.returncode != 1 or failed.stdout or
