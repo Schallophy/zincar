@@ -1,5 +1,6 @@
-"""Pinned AST chunks: boundary nodes, stable ordinals, and exact cap."""
+"""Pinned AST chunks and growing standalone source and directory storage."""
 from pathlib import Path
+import subprocess
 from tempfile import TemporaryDirectory
 from generic_functions import CLI, COMPILER, ROOT, run, write
 
@@ -36,7 +37,7 @@ fn main() i64 {
             body = "fn main() i64 {\n" + ("0;\n" * ((total - 6) // 2)) + "{}\n"
             maximum = write(work, "maximum", body + "return 42;\n}\n")
             used = run(COMPILER, maximum, "--capacity-usage").stdout.split()
-            assert used[3] == "-" and list(map(int, used[4:6])) == [total, 98304], used
+            assert used[3:6] == ["-", str(total), "-"], used
             run(CLI, "build", maximum, "-o", exe)
             run(exe, code=42)
         # Deep unary recursion and the slab budget are independent. The
@@ -46,9 +47,47 @@ fn main() i64 {
         for target in ("macos-aarch64", "windows-x86_64"):
             run(CLI, "build", maximum, "--target=" + target, "-o", work / ("max-" + target))
         over = write(work, "overflow", body + "{}\nreturn 42;\n}\n")
-        for tool in (COMPILER, dump):
-            result = run(tool, over, code=1)
-            assert "Too many AST nodes (limit 98304)" in result.stderr, result.stderr
+        usage = run(COMPILER, over, "--capacity-usage").stdout.split()
+        assert int(usage[4]) > 98304 and usage[5] == "-", usage
+        run(CLI, "build", over, "-o", exe)
+        run(exe, code=42)
+        assert "(return\n(int 42))" in run(dump, over).stdout
+
+        # Padding crosses both former raw-source quotas without changing the tree.
+        baseline = write(work, "small", "fn main() i64 { return 42; }\n")
+        expected = run(dump, baseline).stdout
+        for size in (524288, 524289, 1048576, 1048577, 2 * 1048576):
+            padded = work / "padded.zcr"
+            code = baseline.read_text()
+            padded.write_text(code + "//" + "x" * (size - len(code) - 2))
+            for mode in ((), ("--expanded",)):
+                assert run(dump, padded, *mode).stdout == expected, (size, mode)
+
+        # A pipe has no regular-file size hint and exercises repeated growth.
+        streamed = subprocess.run([str(dump), "/dev/stdin"],
+                                  input=baseline.read_text() + "//" + "x" * (2 * 1048576),
+                                  capture_output=True, text=True, timeout=90)
+        assert streamed.returncode == 0, streamed.stderr
+        assert streamed.stdout == expected
+        invalid = write(work, "large-invalid", "//" + "x" * 1048577 +
+                        "\nfn main() { return }\n")
+        result = run(dump, invalid, code=1)
+        assert "syntax error" in result.stderr and ":2:" in result.stderr, result.stderr
+
+        # More than two former node budgets, several directory doublings and
+        # array-bound ordinals that refer to nodes in the newly added pages.
+        statements = 100000
+        growing = write(work, "growing", "const N = 5;\nfn main() i64 {\n" +
+                        "0;\n" * statements +
+                        "let a:[-(-N) + sizeof(i8)]u8 = [];\nreturn 42;\n}\n")
+        output = run(dump, growing).stdout
+        assert output.count("(int 0)") == statements, output[-2000:]
+        assert "var-ref N" in output and "sizeof i8" in output, output[-2000:]
+        assert "(return\n(int 42))" in output, output[-2000:]
+        assert run(dump, growing, "--expanded").stdout == output
+
+        missing = run(dump, work / "missing.zcr", code=1)
+        assert "cannot read file" in missing.stderr, missing.stderr
 
 
 if __name__ == "__main__":

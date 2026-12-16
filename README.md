@@ -888,6 +888,11 @@ of the generated `*.actual.ast` in the run's private temporary directory. Those
 dumps are not checked in; reproduce the mismatch locally if the CI scratch
 filesystem is unavailable.
 
+The standalone `zincar-ast` reads source to EOF with a growing buffer and allocates syntax
+nodes in pinned pages behind a growing directory. Its source size and node count have no fixed
+quota. `--expanded` remains accepted for existing scripts. Decoded strings, structure tables,
+available memory and recursion stack still have their own limits. The compiler frontend uses the same growing node storage. Lowering has independent resource limits.
+
 To inspect a large AST even when the test passes, run from the checkout root:
 
 ```sh

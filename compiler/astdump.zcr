@@ -7,6 +7,7 @@
 // the same parser, and a file holds only one main — the boundary is "has main".
 
 include "parser.zcr";
+include "loader.zcr";
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -19,24 +20,11 @@ fn main(heap, sp) {
     }
     let file = zcr_argv(sp, 1);
 
-    // Only the explicit flattened-input mode uses the expanded source
-    // budget; raw source retains the same single-file limit as the driver.
-    var cap = SRC_MAX;
-    if (zcr_argc(sp) == 3 && zcr_strcmp(zcr_argv(sp, 2), "--expanded") == 0) { cap = LD_TEXT_MAX; }
-    let src = alloc(LD_TEXT_MAX + 1);
-    let n = zcr_readfile(file, src, cap);
-    if (n < 0) {
-        w(file);
-        w(":1: error: cannot read file\n");
-        return 1;
-    }
-    if (n > cap) {
-        w(file);
-        w(":1: error: file too large (limit ");
-        zcr_eputn(cap / 1024);
-        w(" KiB)\n");
-        return 1;
-    }
+    // Raw reads share the loader's growing buffer. --expanded remains accepted
+    // for existing callers; both forms now read to EOF without a byte quota.
+    let source = ld_read(0, file, 0, 1, 1);
+    let src = source + 16;
+    let n = get64(source);
 
     let h = alloc(128);
     put64(h + 0, 1);
@@ -55,7 +43,7 @@ fn main(heap, sp) {
     put64(p + 8, get64(h + 16));
     put64(p + 16, 0);
     put64(p + 24, file);
-    ast_init(p, alloc(AST_DIR_BYTES));
+    ast_init_growing(p);
     put64(p + 64, alloc(STRUCT_TAB));
     put64(p + 56, 0);            // line map: single-file input
     put64(p + 80, alloc(64 * 1024));  // AST output buffer
@@ -68,5 +56,6 @@ fn main(heap, sp) {
     oflush(p);
     ast_release(p);
     lx_release(h);
+    ld_raw_free(0, file, source);
     return 0;
 }

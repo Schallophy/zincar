@@ -10,6 +10,7 @@ import tempfile
 CI_SOURCE_REFERENCE = 1_048_576  # predecessor envelope, not a runtime capacity
 HISTORICAL_LABEL_MAX = 8192
 CI_TOKEN_REFERENCE = 167936  # predecessor envelope, not a live runtime capacity
+CI_AST_REFERENCE = 98_304  # frozen predecessor envelope, not a live runtime capacity
 SINGLE_SOURCE_MAX = 512 * 1024
 
 
@@ -27,7 +28,7 @@ def padded(main, size):
 
 
 def parse_usage(stdout):
-    if not re.fullmatch(rb"[0-9]+ - [0-9]+ -(?: [0-9]+){4}\r?\n", stdout):
+    if not re.fullmatch(rb"[0-9]+ - [0-9]+ - [0-9]+ (?:[0-9]+|-) [0-9]+ [0-9]+\r?\n", stdout):
         raise ValueError(f"invalid live capacity report: {stdout!r}")
     return [None if word == b"-" else int(word) for word in stdout.split()]
 
@@ -94,8 +95,9 @@ def verify(target, compiler, assembler):
         raise ValueError("live generated label limit did not advance past the historical 8192")
     for name, used, maximum in zip(("source bytes (CI reference, not a runtime limit)",
                                    "lexer tokens (CI reference, not a runtime limit)",
-                                   "AST nodes", "generated IR labels"), stats[::2],
-                                   (CI_SOURCE_REFERENCE, CI_TOKEN_REFERENCE, *stats[5::2])):
+                                   "AST nodes (CI reference, not a runtime limit)",
+                                   "generated IR labels"), stats[::2],
+                                   (CI_SOURCE_REFERENCE, CI_TOKEN_REFERENCE, CI_AST_REFERENCE, stats[7])):
         if not 0 < used < maximum:
             raise ValueError(f"compiler {name}: no usable headroom ({used}/{maximum})")
         percent = used * 100.0 / maximum

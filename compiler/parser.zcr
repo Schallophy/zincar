@@ -21,7 +21,9 @@
 //   +24 file   the file name (for diagnostics)
 //   +32 arena  the bump pointer of the node pool
 //   +40 nnode  the number of nodes allocated
-//   +48 cap    the node capacity
+//   +48 cap    node capacity represented by the directory
+//   +120 program node for printing array-bound types
+//   +128 owned directory bytes
 //   +104 current template binder token, or 0 outside its declaration/body
 //
 // ## The layout of a node record (64 bytes)
@@ -271,20 +273,46 @@ fn need_ident(p, ctx) {
 // Nodes
 // ---------------------------------------------------------------------------
 
-// Pinned AST pages and a program-local directory. Indexes obey the old
-// node ceiling; an address already published to the tree never moves.
+// Pinned AST pages keep published node addresses stable.
 const AST_CHUNK_LOG = 8;
 const AST_CHUNK_NODES = 1 << AST_CHUNK_LOG;
 const AST_CHUNK_MASK = AST_CHUNK_NODES - 1;
 const AST_CHUNK_BYTES = AST_CHUNK_NODES * AST_NODE_BYTES;
-const AST_DIR_BYTES = ((AST_MAX + AST_CHUNK_MASK) >> AST_CHUNK_LOG) * 8;
-const AST_CONTEXT_BYTES = 128;
+const AST_CONTEXT_BYTES = 136;
 
-fn ast_init(p, directory) {
+// Grow only the directory of pointers; existing syntax pages never move.
+const AST_DIR_INITIAL = 64;
+const AST_DYNAMIC_MAX = (9223372036854775807 >> 9) - ARRAY_MAX - 1; // encoded array-bound ordinal must fit in signed i64
+
+fn ast_init_growing(p) {
+    let bytes = AST_DIR_INITIAL * 8;
+    let directory = sys_mem_alloc(bytes);
+    if (directory <= 0) { ast_error(p, "cannot allocate AST directory"); }
     put64(p + 32, 0);
     put64(p + 40, 0);
-    put64(p + 48, AST_MAX);
     put64(p + 112, directory);
+    put64(p + 48, AST_DIR_INITIAL * AST_CHUNK_NODES);
+    put64(p + 128, bytes);
+    return 0;
+}
+
+fn ast_reserve(p, count) {
+    let bytes = get64(p + 128);
+    // This is an integer-representation bound, independent of allocation policy.
+    if (count >= AST_DYNAMIC_MAX) { ast_error(p, "AST node index is not representable"); }
+    let capacity = get64(p + 48);
+    var next = capacity * 2;
+    if (next > AST_DYNAMIC_MAX) { next = AST_DYNAMIC_MAX; }
+    let size = ((next + AST_CHUNK_MASK) >> AST_CHUNK_LOG) * 8;
+    let fresh = sys_mem_alloc(size);
+    if (fresh <= 0) { ast_error(p, "cannot grow AST directory"); }
+    zcr_memcpy(fresh, get64(p + 112), bytes);
+    if (sys_mem_free(get64(p + 112), bytes) != 0) {
+        ast_error(p, "cannot release AST directory");
+    }
+    put64(p + 112, fresh);
+    put64(p + 128, size);
+    put64(p + 48, next);
     return 0;
 }
 
@@ -309,8 +337,7 @@ fn ast_release(p) {
     for (var i = 0; i < count; i = i + 1) {
         sys_mem_free(get64(dir + i * 8), AST_CHUNK_BYTES);
     }
-    put64(p + 40, 0);
-    put64(p + 32, 0);
+    sys_mem_free(dir, get64(p + 128));
     return 0;
 }
 
@@ -340,13 +367,7 @@ fn ast_at(p, id) {
 
 fn nd_new(p, kind) {
     let count = get64(p + 40);
-    if (count >= get64(p + 48)) {
-        perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
-        w("Too many AST nodes (limit ");
-        zcr_eputn(get64(p + 48));
-        w(")");
-        perr_end();
-    }
+    if (count >= get64(p + 48)) { ast_reserve(p, count); }
     if ((count & AST_CHUNK_MASK) == 0) { ast_grow(p, count); }
     let n = get64(p + 32);
     put64(p + 32, n + AST_NODE_BYTES);
