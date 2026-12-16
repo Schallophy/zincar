@@ -444,3 +444,30 @@ pub fn close(handle: i64) i64;
   `Error`. external application's `operation.lock` regression asserts its forked/exec'd worker does not keep the
   operation lock after exec (the adapter uses `O_CLOEXEC`), while the parent still holds it during
   startup and releases it afterward.
+
+
+## 17. Time (`std:time`)
+
+`import "std:time";` exposes a minimal monotonic clock in nanoseconds:
+
+```zincar
+module time;
+pub fn monotonic_ns() i64;
+```
+
+- `monotonic_ns()` returns a non-negative count of **nanoseconds** on success and a negative
+  errno on failure. It is a reading of a monotonic clock, not a calendar clock.
+- Use readings only to compute differences between two readings (`later - earlier`), for
+  timeouts, elapsed time and delays. The origin is unspecified, may change on reboot, and
+  must never be interpreted as a date or time of day. The value never decreases between
+  calls on one host and is unaffected by wall-clock adjustments.
+- The primitive `sys_monotonic_ns()` has the same contract. Linux x86-64 uses
+  `clock_gettime(CLOCK_MONOTONIC)`; macOS uses `mach_absolute_time` with the Mach timebase
+  (raw Mach traps in the native backend, libSystem calls in the LLVM backend); Windows uses
+  `QueryPerformanceCounter`/`QueryPerformanceFrequency` and imports them only when used.
+  Scaling is done with quotient/remainder so the intermediate product does not overflow.
+- The shared test `tests/fixtures/time.zcr` + `tests/time.py` (run by
+  `tests/core_acceptance.py` on Linux, macOS and Windows) checks consecutive readings never
+  decrease, advance after a short wait, and keep advancing across processes without requiring
+  a fixed elapsed duration. The IR interpreter implements the same primitive with Python's
+  monotonic nanosecond clock.

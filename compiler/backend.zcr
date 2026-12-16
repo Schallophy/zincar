@@ -280,6 +280,7 @@ fn sys_num_of(h, p) {
     if (zcr_strcmp(sdata(p), "mem_alloc") == 0) { return mmap_num(h); }
     if (zcr_strcmp(sdata(p), "mem_free") == 0) { return tsel(is_macos(h), 0x2000049, 11); }
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return tsel(is_macos(h), 0x2000083, 73); }
+    if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return tsel(is_macos(h), 0 - 1, 228); }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -346,6 +347,7 @@ fn sys_num(p) {
     if (zcr_strcmp(sdata(p), "mem_alloc") == 0) { return 9; }
     if (zcr_strcmp(sdata(p), "mem_free") == 0) { return 11; }
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 73; }
+    if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 228; }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -732,6 +734,43 @@ fn e_sys_lock_open(g, f, x) {
     return 0;
 }
 
+fn e_mono_lbl(g, f, n, k) {
+    e_local_prefix(g, f);
+    bo_num(g, "_mono_", n);
+    bo_num(g, "_", k);
+}
+
+// Monotonic nanoseconds. Linux uses clock_gettime(CLOCK_MONOTONIC, &ts) and adds
+// sec*1e9 + nsec. macOS x86-64 asks the kernel for the Mach timebase and raw
+// absolute-time ticks, then scales with quotient/remainder so the product cannot
+// overflow; failure is -EIO. 16 bytes of stack scratch hold the timebase/timespec.
+fn e_sys_monotonic_ns(g, f, x) {
+    let h = get64(g);
+    let n = get64(g + 80);
+    put64(g + 80, n + 1);
+    sm_extra(g, 16);
+    ng_check(g, 16);
+    if (is_macos(h)) {
+        bo(g, "    sub rsp, 16\n    mov eax, 16777305\n    mov rdi, rsp\n    syscall\n    test rax, rax\n    jne ");
+        e_mono_lbl(g, f, n, 0); bo_end(g);
+        bo(g, "    mov eax, [rsp]\n    mov r8, rax\n    mov eax, [rsp+4]\n    mov r9, rax\n    mov eax, 16777219\n    syscall\n    test r8, r8\n    jle ");
+        e_mono_lbl(g, f, n, 0); bo_end(g);
+        bo(g, "    test r9, r9\n    jle ");
+        e_mono_lbl(g, f, n, 0); bo_end(g);
+        bo(g, "    xor edx, edx\n    div r9\n    mov r10, rax\n    imul r10, r8\n    mov rax, rdx\n    imul rax, r8\n    xor edx, edx\n    div r9\n    add rax, r10\n    jmp ");
+        e_mono_lbl(g, f, n, 1); bo_end(g);
+        e_mono_lbl(g, f, n, 0); bo(g, ":\n    mov rax, -5\n");
+        e_mono_lbl(g, f, n, 1); bo(g, ":\n    add rsp, 16\n");
+    } else {
+        bo(g, "    sub rsp, 16\n    mov rdi, 1\n    mov rsi, rsp\n    mov eax, 228\n    syscall\n    test rax, rax\n    jne ");
+        e_mono_lbl(g, f, n, 1); bo_end(g);
+        bo(g, "    mov rax, [rsp]\n    mov rcx, 1000000000\n    imul rax, rcx\n    add rax, [rsp+8]\n");
+        e_mono_lbl(g, f, n, 1); bo(g, ":\n    add rsp, 16\n");
+    }
+    if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
+    return 0;
+}
+
 fn e_inst(g, f, x) {
     let k = ik(x);
 
@@ -833,6 +872,9 @@ fn e_inst(g, f, x) {
         if (is_windows(h)) { return e_win_sys(g, h, x); }
         if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) {
             return e_sys_lock_open(g, f, x);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) {
+            return e_sys_monotonic_ns(g, f, x);
         }
         if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
             let ap = i_argp(x);
