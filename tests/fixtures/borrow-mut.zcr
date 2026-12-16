@@ -1,0 +1,86 @@
+// Call-site mutable borrow acceptance: in-place record update, forwarding,
+// left-to-right argument order, multiple sequential loans and defer cleanup.
+struct State { count:i64, total:i64 }
+struct Other { a:i64, b:i64 }
+
+var trace:i64 = 0;
+
+fn mark(v:i64) i64 {
+    trace = trace * 10 + v;
+    return v;
+}
+
+fn cleanup(v:i64) i64 {
+    trace = trace * 10 + v;
+    return 0;
+}
+
+fn inner(s: mut State, d:i64) i64 {
+    s.total = s.total + d;
+    return s.total;
+}
+
+fn relay(s: mut State, d:i64) i64 {
+    let before = s.total;
+    let first = inner(mut s, d);
+    // The parent loan resumes after the helper call returns.
+    s.count = s.count + 1;
+    let second = inner(mut s, 1);
+    return first - before + second;
+}
+
+fn bump(s: mut State, d:i64) i64 {
+    defer cleanup(7);
+    s.count = s.count + 1;
+    s.total = s.total + d;
+    return s.total;
+}
+
+fn pair(a: mut State, b: mut Other) i64 {
+    a.total = a.total + b.a;
+    b.b = b.b + a.count;
+    return a.total + b.b;
+}
+
+fn ordered(s: mut State, x:i64, y:i64) i64 {
+    s.total = s.total + x + y;
+    return s.total;
+}
+
+fn before_borrow(first:i64, s: mut State, d:i64) i64 {
+    s.total = s.total + first + d;
+    return s.total;
+}
+
+fn main() i64 {
+    var s = State { count: 0, total: 0 };
+    var o = Other { a: 5, b: 1 };
+
+    // In-place mutation by a borrowed callee, then the caller reuses its value.
+    if (inner(mut s, 10) != 10 || s.total != 10 || s.count != 0) { return 1; }
+
+    // Sequential borrows of the same owner.
+    if (inner(mut s, 5) != 15 || inner(mut s, 5) != 20) { return 2; }
+
+    // Forwarding a borrowed parameter to a known direct helper; parent resumes.
+    if (relay(mut s, 10) != 41 || s.total != 31 || s.count != 1) { return 3; }
+
+    // Different owners in one call.
+    if (pair(mut s, mut o) != 38 || s.total != 36 || o.b != 2) { return 4; }
+    if (o.a != 5 || s.count != 1) { return 5; }
+
+    // Arguments evaluate left to right; the loan starts at the borrow position.
+    trace = 0;
+    if (ordered(mut s, mark(2), mark(3)) != 41 || trace != 23) { return 6; }
+    trace = 0;
+    if (before_borrow(s.count, mut s, mark(4)) != 46 || trace != 4) { return 7; }
+
+    // Callee cleanup still runs inside the loan, before the caller resumes.
+    trace = 0;
+    if (bump(mut s, 6) != 52 || s.count != 2 || s.total != 52) { return 8; }
+    mark(8);
+    if (trace != 78) { return 9; }
+
+    if (o.a + o.b + s.count + s.total != 61) { return 10; }
+    return 42;
+}

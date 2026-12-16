@@ -1081,6 +1081,8 @@ fn parse_assign(p, semi) {
 }
 
 const AST_DEFER = 47;
+const AST_BORROW_MUT = 51;
+const PARAM_BORROW_MUT = 2;
 
 // Contextual spelling: an ordinary call, binding or assignment named defer
 // stays ordinary. Qualified call heads have been compacted by mod_resolve.
@@ -1358,6 +1360,13 @@ fn parse_primary(p) {
         put64(n + 48, get64(t + 56));              // the byte count
         put64(n + 56, get64(t + 48));              // the bytes
         base = n;
+    } else if (k == 3 && tk_is_text(t, "mut") && tk_kind(tk(p, 1)) == 3) {
+        let mt = adv(p);
+        let child = parse_primary(p);
+        let b = nd_new(p, AST_BORROW_MUT);
+        put64(b + 8, tk_line(mt));
+        nd_child(b, child);
+        base = b;
     } else if (k == 3) {                           // identifier: a call or a reference
         adv(p);
         let tc = enum_constructor_type(p, t);
@@ -1583,6 +1592,31 @@ fn c_signature_type(p, binder, kind) {
     return tc;
 }
 
+fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
+    var borrow_mut = 0;
+    if (tk_is_text(tk(p, 0), "mut") &&
+        (tk_kind(tk(p, 1)) == 3 || at_op1(p, "*") || at_op1(p, "["))) {
+        adv(p);
+        borrow_mut = 1;
+    }
+    let code = c_signature_type(p, binder, decl_kind);
+    if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) && c_ptr(code) && uns != 1) {
+        param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
+    }
+    if (borrow_mut) {
+        if (!is_record(code)) {
+            param_error(p, pt, "mutable borrow parameters require a record value type");
+        }
+        if (decl_kind != 2 || uns != 0 || binder) {
+            param_error(p, pt, "mutable borrow parameters require an ordinary safe Zincar function");
+        }
+        put64(pn + 56, PARAM_BORROW_MUT);
+    }
+    enum_check_public_signature(p, nt, code);
+    put64(pn + 48, code);
+    return code;
+}
+
 fn parse_fn(p, uns, decl_kind) {
     let kw = adv(p);                               // "fn"
     let nt = need_ident(p, "(function name)");
@@ -1629,12 +1663,7 @@ fn parse_fn(p, uns, decl_kind) {
             nd_set_name(pn, tk_ptr(pt), tk_len(pt));
             if (at_op(p, ":")) {
                 adv(p);
-                let code = c_signature_type(p, binder, decl_kind);
-                if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) && c_ptr(code) && uns != 1) {
-                    param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
-                }
-                enum_check_public_signature(p, nt, code);
-                put64(pn + 48, code);
+                let code = parse_param_type(p, pn, pt, nt, binder, decl_kind, uns);
                 if ((code & 15) == TYPE_PARAM || enum_open(code)) { inferable = 1; }
             } else if (binder) {
                 param_error(p, pt, "a generic parameter requires a type annotation");
@@ -2078,6 +2107,7 @@ fn ast_dump(p, n, nl) {
             onb(p, get64(q + 16), get64(q + 24));
             if (get64(q + 48) != 0) {
                 ob(p, ": ");
+                if (get64(q + 56) == PARAM_BORROW_MUT) { ob(p, "mut "); }
                 dump_type(p, get64(q + 48));
             }
             first = 0;
@@ -2205,6 +2235,8 @@ fn ast_dump(p, n, nl) {
         if (get64(n + 56)) { ob(p, ": "); dump_type(p, get64(n + 56)); }
     } else if (k == AST_DEFER) {
         ob(p, "defer");
+    } else if (k == AST_BORROW_MUT) {
+        ob(p, "mut");
     } else if (k >= 36) {
         if (k == 36) { ob(p, "enum "); }
         if (k == 37) { ob(p, "variant "); }

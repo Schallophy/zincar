@@ -1,0 +1,61 @@
+// Checked ? propagation and defer cleanup over a call-site mutable borrow.
+import "std:result";
+
+struct State { count:i64, total:i64 }
+
+var trace:i64 = 0;
+
+fn mark(v:i64) i64 {
+    trace = trace * 10 + v;
+    return 0;
+}
+
+fn fail_after(s: mut State, bad:i64) result::Result<i64,i64> {
+    defer mark(9);
+    s.count = s.count + 1;
+    s.total = s.total + 10;
+    if (bad != 0) {
+        let x = result::Result<i64,i64>.Err(5)?;
+        s.total = s.total + 100;
+        return result::Result<i64,i64>.Ok(x);
+    }
+    s.total = s.total + 20;
+    return result::Result<i64,i64>.Ok(s.total);
+}
+
+fn use_state(s: mut State, bad:i64) result::Result<i64,i64> {
+    defer mark(8);
+    s.count = s.count + 1;
+    let v = fail_after(mut s, bad)?;
+    s.total = s.total + v;
+    return result::Result<i64,i64>.Ok(s.total);
+}
+
+fn main() i64 {
+    trace = 0;
+    var failed = State { count: 0, total: 0 };
+    match (use_state(mut failed, 1)) {
+        case Ok(_) { return 1; }
+        case Err(e) {
+            if (e != 5 || failed.count != 2 || failed.total != 10 || trace != 98) { return 2; }
+        }
+    }
+    // The caller can use the state again after ? returned early.
+    if (bump_total(mut failed, 5) != 15 || failed.total != 15) { return 3; }
+
+    trace = 0;
+    var ok = State { count: 0, total: 0 };
+    match (use_state(mut ok, 0)) {
+        case Err(_) { return 4; }
+        case Ok(v) {
+            if (v != 60 || ok.count != 2 || ok.total != 60 || trace != 98) { return 5; }
+        }
+    }
+    if (bump_total(mut ok, 2) != 62) { return 6; }
+    return 42;
+}
+
+fn bump_total(s: mut State, d:i64) i64 {
+    s.total = s.total + d;
+    return s.total;
+}
