@@ -332,7 +332,8 @@ class Publication(unittest.TestCase):
             for source in core["windows_sources"]():
                 (root / source).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / source, root / source)
-            core["run_core"](root, cmd[:-1], env=env)
+            generation = cache / current.read_text().strip()
+            core["run_core"](root, cmd[:-1], env=env, compiler=generation / "zincar1.exe")
 
             def verify_native_f64():
                 for name, argv, expected in (("typed", ["one", "two"], 42),

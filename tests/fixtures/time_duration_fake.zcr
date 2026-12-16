@@ -1,0 +1,42 @@
+import "time.zcr";
+import "time_clock.zcr";
+
+fn main() i64 {
+    let max = time::duration_ns(9223372036854775807);
+    let one = time::duration_ns(1);
+    if (time::duration_as_ns(time::duration_add(max, one)) != time::OVERFLOW) { return 1; }
+    if (time::duration_as_ns(time::duration_add(max, time::duration_ns(0))) != 9223372036854775807) { return 2; }
+    if (time::duration_as_ns(time::duration_sub(one, max)) != time::UNDERFLOW) { return 3; }
+    if (time::duration_as_ns(time::duration_seconds(9223372037)) != time::OVERFLOW) { return 4; }
+    if (time::duration_as_ns(time::duration_ms(9223372036855)) != time::OVERFLOW) { return 5; }
+    if (time::duration_as_ns(time::duration_us(9223372036854776)) != time::OVERFLOW) { return 6; }
+    if (time::duration_as_ns(time::duration_seconds(9223372036)) != 9223372036000000000) { return 7; }
+    if (time::duration_as_ns(time::duration_ms(-1)) != time::INVALID) { return 8; }
+    if (time::duration_as_ms_floor(time::duration_us(1001)) != 1) { return 9; }
+    if (time::duration_as_seconds_floor(time::duration_ms(999)) != 0) { return 10; }
+    if (time::duration_as_us_floor(time::duration_ns(999)) != 0) { return 11; }
+    if (time::duration_as_ms_floor(time::Duration.Ok(-1)) != time::INVALID) { return 12; }
+
+    time_clock::setup(1000000, 1);
+    if (time::sleep_for(time::duration_ms(10)) != 0) { return 13; }
+    if (time_clock::park_count() != 3 || time::monotonic_ns() != 11000000) { return 14; }
+
+    time_clock::setup(9223372036854775807, 0);
+    if (time::sleep_for(one) != time::OVERFLOW || time_clock::park_count() != 0) { return 15; }
+    time_clock::setup(0, 0);
+    if (time::sleep_until(time::instant_sub(time::now(), one)) != time::UNDERFLOW) { return 16; }
+    if (time::duration_as_ns(time::duration_since(time::now(), time::Instant.Ok(1))) != time::UNDERFLOW) { return 17; }
+
+    time_clock::setup(-5, 0);
+    if (time::sleep_for(time::duration_ns(0)) != 0 || time_clock::read_count() != 0) { return 18; }
+    if (time::sleep_for(one) != -5 || time_clock::park_count() != 0) { return 19; }
+    time_clock::setup(1000, 0);
+    if (time::sleep_until(time::Instant.Ok(999)) != 0 || time_clock::park_count() != 0) { return 20; }
+    if (time::sleep_for(one) != 0 || time_clock::requested_ms() != 1) { return 21; }
+
+    time_clock::setup(0, 2);
+    if (time::sleep_for(max) != -5 || time_clock::requested_ms() != 60000) { return 22; }
+    time_clock::setup(0, 3);
+    if (time::sleep_for(one) != -5 || time_clock::park_count() != 1) { return 23; }
+    return 0;
+}

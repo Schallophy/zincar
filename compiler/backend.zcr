@@ -282,6 +282,7 @@ fn sys_num_of(h, p) {
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return tsel(is_macos(h), 0x2000083, 73); }
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return tsel(is_macos(h), 0 - 1, 228); }
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
+    if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return tsel(is_macos(h), 0x20000E6, 7); }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -350,6 +351,7 @@ fn sys_num(p) {
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 73; }
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 228; }
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return 2; }
+    if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return 7; }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -966,6 +968,9 @@ fn e_inst(g, f, x) {
         // on the kernel: it may just be ignored, or it may be EACCES.
         if (is_macos(h) && zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
             bol(g, "mov rdx, 0");
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0) {
+            bo(g, "    mov rdx, rdi\n    xor edi, edi\n    xor esi, esi\n"); // poll(NULL, 0, ms)
         }
         // The number must be read after the arguments: the number also uses rax, so reading it first would clobber the last argument.
         bo_beg(g); bo_num(g, "mov rax, ", sys_num_of(h, i_f1(x))); bo_end(g);

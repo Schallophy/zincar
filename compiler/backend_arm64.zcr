@@ -637,7 +637,23 @@ fn am_sys_num(p) {
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 131; }
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 0 - 1; }
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return 5; }
+    if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return 230; }
     return 0 - 1;
+}
+
+fn am_sys_trap(g, x) {
+    if (zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
+        aml(g, "mov x2, #0");
+    }
+    if (zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0) {
+        bo(g, "    mov x2, x0\n    mov x0, #0\n    mov x1, #0\n"); // poll(NULL, 0, ms)
+    }
+    am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
+    aml(g, "svc #0x80");
+    if (zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
+        aml(g, "cneg x0, x0, cs");
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------- arithmetic
@@ -1022,14 +1038,7 @@ fn am_inst(g, f, x, nx) {
             am_ldv(g, am_argreg(i), get64(ap + i * 16), get64(ap + i * 16 + 8));
             i = i + 1;
         }
-        if (zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
-            aml(g, "mov x2, #0");
-        }
-        am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
-        aml(g, "svc #0x80");
-        if (zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
-            aml(g, "cneg x0, x0, cs");
-        }
+        am_sys_trap(g, x);
         am_cur_clr(g);                   // svc replaces x0 with the return value
         if (i_dst(x) != 0 - 1) {
             am_store(g, x, nx);
@@ -1492,14 +1501,7 @@ fn am_inst_rg(g, f, x) {
             am_ldop(g, am_argreg(i), get64(ap + i * 16), get64(ap + i * 16 + 8));
             i = i + 1;
         }
-        if (zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
-            aml(g, "mov x2, #0");
-        }
-        am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
-        aml(g, "svc #0x80");
-        if (zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
-            aml(g, "cneg x0, x0, cs");
-        }
+        am_sys_trap(g, x);
         if (i_dst(x) != 0 - 1) {
             am_stdef(g, i_dst(x), "x0");
         }

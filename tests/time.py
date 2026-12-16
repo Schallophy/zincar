@@ -30,21 +30,22 @@ def _run_once(exe, work, env):
 def exercise(exe, work, env=None):
     host_before = time.monotonic_ns()
     first, last = _run_once(exe, work, env)
+    wait_begin = time.monotonic_ns()
     time.sleep(0.05)
+    wait_end = time.monotonic_ns()
     first2, last2 = _run_once(exe, work, env)
     host_after = time.monotonic_ns()
     if first2 <= last:
         raise AssertionError(("monotonic clock went backwards across wait", last, first2))
     if last2 <= first2:
         raise AssertionError(("second run did not advance", first2, last2))
-    # Compare the fixture's elapsed span with the host monotonic clock around the
-    # same short wait. A 10x band absorbs process startup/scheduling noise while
-    # rejecting microsecond readings (~1000x small) and raw ticks (>40x small).
-    host_span = host_after - host_before
+    # The inter-process wait is inside the fixture span. The host interval
+    # including both launches encloses it. A slow launch of the first new
+    # executable must not inflate the lower bound.
     fixture_span = first2 - last
-    if fixture_span < 0 or fixture_span * 10 < host_span or fixture_span > host_span * 10:
+    if fixture_span * 10 < wait_end - wait_begin or fixture_span > (host_after - host_before) * 10:
         raise AssertionError((
             "fixture readings are not nanosecond-scale against host monotonic clock",
-            "fixture_span", fixture_span, "host_span", host_span))
+            "fixture_span", fixture_span, "wait_span", wait_end - wait_begin))
     print("STD TIME PASS: nondecreasing consecutive readings, advancement after short wait, "
           "and host monotonic scale within 10x tolerance", flush=True)
