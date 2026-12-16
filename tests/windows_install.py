@@ -265,6 +265,11 @@ class Publication(unittest.TestCase):
             # Match the same published bytes against the explicitly selected
             # shared assembly route through the freshly installed tool pair.
             compiler, assembler = (cache / tag / name for name in TOOLS)
+            subprocess.run(
+                [sys.executable, "-I", "-B", ROOT / "tests/array_ownership.py",
+                 compiler, assembler, "windows-x86_64"],
+                cwd=root, env=env, check=True,
+            )
             cp = subprocess.run([compiler, hello[0], "--target=windows-x86_64", "--emit=coff-asm"],
                                 cwd=root, env=env, capture_output=True, check=True)
             self.assertTrue(cp.stdout.startswith(b".intel_syntax noprefix\n"))

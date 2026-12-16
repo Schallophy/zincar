@@ -21,11 +21,11 @@ def check():
             run(CLI, "build", FIXTURE, *flags, "-o", target)
             run(target, code=42)
         for name, snippet, diag in (
-            ("array-return", "fn f() [1]u8 { let a:[1]u8 = []; return a; }", "raw array"),
+            ("array-return", "fn f() [1]u8 { let a:[1]u8 = []; return a; }", "cannot return fixed array ownership"),
             ("slice-return", "fn f() []u8 { let a:[2]u8 = []; return a[0..1]; }", "points into this function's own alloc"),
             ("slice-alias-return", "fn tail(a:[]u8) []u8 { return a[0..1]; } fn f() []u8 { let a:[2]u8 = []; let alias:[]u8 = a; return tail(alias); }", "points into this function's own alloc"),
             ("enum-return", "enum E { Item(str) } fn f() E { var p:str = 0; unsafe { p = alloc(8); } return E.Item(p); }", "points into this function's own alloc"),
-            ("array-argument", "fn f(a:[1]u8) i64 { return a[0]; }", "raw pointer/array"),
+            ("array-argument", "fn f(a:[1]u8) i64 { return a[0]; }", "cannot take fixed array"),
             ("struct-argument", "struct S { x:i64 } fn f(s:*S) i64 { return 0; }", "raw pointer/array"),
             ("nested-struct", "struct S { x:i64 } struct Box { s:S, text:str }", "nested record values require pointer-free"),
             ("nested-enum", "enum A { Item(i64) } enum B { Item(A) }", "payload"),

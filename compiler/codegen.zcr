@@ -219,7 +219,7 @@ const W_U16_MAX = 65535;
 const W_U32_MAX = 4294967295;
 
 fn tc_base(c)   { return c & 15; }
-fn tc_depth(c)  { return (c >> 4) & 15; }
+fn tc_depth(c)  { return type_pointer_depth(c); }
 fn tc_is_arr(c) { return ((c >> 8) & 1) != 0 && !is_named(c); }
 // A str value is one address. The bit8 flag means array/slice: [N]str and []str have
 // str elements, but the value itself is not a str.
@@ -234,6 +234,8 @@ fn tc_is_slice(c) {
     if (((c >> 8) & 1) == 0) { return 0; }
     return (c >> 9) == 0;
 }
+fn tc_rw_view(c) { return tc_is_slice(c) && (c & SLICE_RW) != 0; }
+
 fn tc_addr_like(c) {
     if (c == 0) { return 0; }
     return tc_is_arr(c) != 0 || tc_depth(c) >= 1 || tc_is_string(c) != 0;
@@ -342,6 +344,7 @@ fn g_type_base(b) {
 fn g_type(c) {
     if (tc_is_slice(c) != 0) {
         zcr_eprint("[]");
+        if (tc_rw_view(c)) { zcr_eprint("mut "); }
         g_type_base(c & 15);
         return 0;
     }
@@ -452,7 +455,7 @@ fn tc_elem_type(c) {
 // ---------------------------------------------------------------------------
 
 fn field_width(g, tc, line) {
-    if (((tc >> 4) & 15) >= 1) { return 8; }        // pointer (including *struct)
+    if (tc_depth(tc) >= 1) { return 8; }        // pointer (including *struct)
     let k = tc & 15;
     if (k == 10) { return n_extra(record_decl(g, tc, line)); }
     if (tc_is_slice(tc)) {
@@ -552,9 +555,12 @@ fn fn_nslots(fnode) {
     return k;
 }
 
+fn is_view_io(p, n) { return name_is(p, n, "read_view", 9) || name_is(p, n, "write_view", 10); }
+
 fn call_ret_type(g, e) {
     let p = n_name(e);
     let n = n_namelen(e);
+    if (is_view_io(p, n)) { return 4; }
     if (name_is(p, n, "len", 3)) { return 4; }                               // → i64
     if (name_is(p, n, "get8", 4) || name_is(p, n, "get64", 5)) { return 4; }   // → i64
     if (name_is(p, n, "put8", 4) || name_is(p, n, "put64", 5)) { return 0; }   // no return value
@@ -592,6 +598,13 @@ fn expr_type(g, e) {
     }
     if (k == 17) { return 4; }           // unary → i64
     if (k == 18) {
+        if (name_is(n_name(e), n_namelen(e), "view_mut", 8) && n_kids(e) == 1) {
+            let arg = n_child(e);
+            if (n_kind(arg) == 18 && name_is(n_name(arg), n_namelen(arg), "alloc", 5)) { return 256 | SLICE_RW | 5; }
+            let c = expr_type(g, arg);
+            if (tc_is_arr(c)) { return 256 | SLICE_RW | tc_elem_type(c); }
+            return 0;
+        }
         if (name_is(n_name(e), n_namelen(e), "ptr", 3)) {
             // The type of ptr(s) is *T: take the base slice's element type and add one pointer level.
             let c = expr_type(g, n_kid(e, 0));
@@ -617,7 +630,8 @@ fn expr_type(g, e) {
     }
     if (k == 28) {                          // even a range on [N]T is []T
         let c = expr_type(g, n_kid(e, 0));
-        if (tc_is_arr(c)) { return (1 << 8) | tc_base(c); }
+        if (tc_is_slice(c)) { return c; }
+        if (tc_is_arr(c)) { return 256 | tc_base(c); }
     }
     return 0;
 }
@@ -633,6 +647,7 @@ fn layout_structs(g, prog) {
             while (f != 0) {
                 if (n_kind(f) == 23) {
                     let tc = n_extra(f);
+                    if (tc_arr_len(tc) != 0) { g_fail(g, n_line(f), "fixed array ownership is not allowed in fields yet"); }
                     if (is_record(tc)) { nested = 1; }
                     else if (tc < 1 || tc > 9) { eligible = 0; }
                     let w = field_width(g, tc, n_line(f));
@@ -1449,23 +1464,47 @@ fn lookup(g, p, n, line) {
 // ---------------------------------------------------------------------------
 
 fn frame_index(g, b) { return (b - get64(g + 40)) / 64; }
-fn frame_get(g, b) { return get8(GFRM(g) + frame_index(g, b)); }
+fn frame_get(g, b) { return get8(GFRM(g) + frame_index(g, b)) & 1; }
 fn frame_set(g, b, v) { put8(GFRM(g) + frame_index(g, b), v); return 0; }
 fn frame_mark(g, b) { put8(GFRM(g) + frame_index(g, b), 1); return 0; }
+fn view_origin(g, b) { return get8(GFRM(g) + frame_index(g, b)) == 2; }
 
-fn expr_frame(g, e) i64 {
-    if (e == 0 || get64(g + 224) == 0) { return 0; }
+// A return may only copy proven external storage. Only immutable view bindings
+// are marked; assignments and loop lowering cannot manufacture a proof.
+fn view_return_ok(g, e) i64 {
+    if (!e) { return 1; }
+    let k = n_kind(e);
+    if (k == 14 || is_null_lit(e)) { return 1; }
+    if (k == 15) {
+        let b = find_var(g, n_name(e), n_namelen(e));
+        return b && view_origin(g, b);
+    }
+    if (k == 28) { return view_return_ok(g, n_child(e)); }
+    if ((k == 18 || k == 39) && tc_is_slice(expr_type(g, e))) {
+        var a = n_child(e);
+        while (a) {
+            let ty = expr_type(g, a);
+            if ((tc_is_slice(ty) || tc_addr_like(ty) || is_enum(ty)) && !view_return_ok(g, a)) { return 0; }
+            a = n_sib(a);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+fn expr_frame_any(g, e) i64 {
+    if (e == 0) { return 0; }
     let k = n_kind(e);
     if (k == 18 || k == 39) {
         let name = n_name(e);
         let len = n_namelen(e);
         if (k == 18 && name_is(name, len, "alloc", 5)) { return 1; }
-        if (k == 18 && name_is(name, len, "ptr", 3)) { return expr_frame(g, n_child(e)); }
+        if (k == 18 && name_is(name, len, "ptr", 3)) { return expr_frame_any(g, n_child(e)); }
         let ty = expr_type(g, e);
         if (!is_enum(ty) && tc_addr_like(ty) == 0) { return 0; }
         var arg = n_child(e);
         while (arg != 0) {
-            if (expr_frame(g, arg) != 0) { return 1; }
+            if (expr_frame_any(g, arg) != 0) { return 1; }
             arg = n_sib(arg);
         }
     }
@@ -1473,18 +1512,25 @@ fn expr_frame(g, e) i64 {
         let op = op_of(n_name(e), n_namelen(e));
         if (op >= 11 || name_is(n_name(e), n_namelen(e), "&&", 2) ||
             name_is(n_name(e), n_namelen(e), "||", 2)) { return 0; }
-        return expr_frame(g, n_kid(e, 0)) || expr_frame(g, n_kid(e, 1));
+        return expr_frame_any(g, n_kid(e, 0)) || expr_frame_any(g, n_kid(e, 1));
     }
     if (k == 17 && name_is(n_name(e), n_namelen(e), "!", 1) == 0) {
-        return expr_frame(g, n_child(e));
+        return expr_frame_any(g, n_child(e));
     }
     if (k == 15) {
         let b = find_var(g, n_name(e), n_namelen(e));
         if (b == 0) { return 0; }
         return frame_get(g, b);
     }
-    if (k == 28) { return expr_frame(g, n_kid(e, 0)); }
+    if (k == 28) { return expr_frame_any(g, n_kid(e, 0)); }
     return 0;
+}
+
+// Raw provenance enforcement retains the legacy --safe gate. Typed view
+// returns use expr_frame_any directly in every mode.
+fn expr_frame(g, e) i64 {
+    if (get64(g + 224) == 0) { return 0; }
+    return expr_frame_any(g, e);
 }
 
 // ---------------------------------------------------------------------------
@@ -1715,12 +1761,14 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "__zcr_args_snapshot", 19)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
+    if (name_is(p, n, "view_mut", 8)) { return 4; }
     if (name_is(p, n, "ptr", 3)) { return 5; }
     if (name_is(p, n, "alloc", 5)) { return 5; }
     if (name_is(p, n, "get64", 5)) { return 5; }
     if (name_is(p, n, "get8", 4)) { return 5; }
     if (name_is(p, n, "put64", 5)) { return 11; }
     if (name_is(p, n, "put8", 4)) { return 11; }
+    if (is_view_io(p, n)) { return 8; }
     if (name_is(p, n, "sys_read", 8)) { return 13; }
     if (name_is(p, n, "sys_write", 9)) { return 13; }
     if (name_is(p, n, "sys_open", 8)) { return 9; }
@@ -1980,7 +2028,20 @@ fn bind_slot(g, v) {
 // At a typed boundary, checking the stride alone would let []i64 become
 // []str, or a byte buffer become []bool without normalization. A view never
 // converts elements. Intrinsic uses such as len/ptr keep the operand's type.
+fn place_writable(g, e) {
+    let t = expr_type(g, e);
+    if (tc_is_slice(t)) { return tc_rw_view(t); }
+    if (tc_arr_len(t) != 0 && n_kind(e) == 15) {
+        let b = find_var(g, n_name(e), n_namelen(e));
+        return b != 0 && get64(b + 32) > 0;
+    }
+    return 0;
+}
+
 fn gen_slice_as(g, e, line, dst) {
+    if (tc_rw_view(dst) && !is_null_lit(e) && !tc_rw_view(expr_type(g, e))) {
+        g_fail(g, line, "cannot initialize writable view from read-only storage; use view_mut(var_owner)");
+    }
     let width = tc_elem_width(dst);
     if (get64(g + 232) == 0) {
         var elem = 0;
@@ -2007,6 +2068,17 @@ fn gen_slice_as(g, e, line, dst) {
 // A view preserves the element count, so all sources (including calls) must match the stride.
 fn gen_slice_operand(g, e, line, wantw) {
     let k = n_kind(e);
+
+    if (k == 18 && name_is(n_name(e), n_namelen(e), "view_mut", 8)) {
+        if (n_kids(e) != 1) { g_fail(g, line, "view_mut requires exactly one array or view"); }
+        let src = n_child(e);
+        if (n_kind(src) == 18 && name_is(n_name(src), n_namelen(src), "alloc", 5)) {
+            if (!get64(g + 232)) { g_fail(g, line, "view_mut of alloc requires explicit unsafe"); }
+            return gen_slice_operand(g, src, line, wantw);
+        }
+        if (!place_writable(g, src)) { g_fail(g, line, "view_mut requires writable storage"); }
+        return gen_slice_operand(g, src, line, wantw);
+    }
 
     if (k == 15) {                          // variable/parameter
         let b = lookup(g, n_name(e), n_namelen(e), line);
@@ -2226,6 +2298,10 @@ fn gen_len(g, e, line) {
 fn gen_ptr(g, e, line) {
     require_unsafe(g, line, "ptr");
     let a = n_kid(e, 0);
+    let at = expr_type(g, a);
+    if (tc_is_arr(at) && !place_writable(g, a)) {
+        g_fail(g, line, "cannot extract a writable pointer from read-only array or view");
+    }
     let k = n_kind(a);
     if (k == 15) {
         let b = lookup(g, n_name(a), n_namelen(a), line);
@@ -2287,6 +2363,39 @@ fn gen_store(g, e, width) {
     return 0;
 }
 
+fn gen_view_io(g, e, line) {
+    let read = n_namelen(e) == 9;
+    let fd = n_kid(e, 0);
+    let ft = expr_type(g, fd);
+    if (!tc_is_int(ft) || tc_depth(ft) || tc_is_arr(ft)) {
+        g_fail(g, line, "buffer syscall requires an integer file descriptor");
+    }
+    let args = vbump(g, 24);
+    put64(args, as_temp(g, gen_expr(g, fd)));
+    let src = n_kid(e, 1);
+    let ty = expr_type(g, src);
+    if (ty != 15 && (!tc_is_arr(ty) || tc_elem_type(ty) != 5)) {
+        g_fail(g, line, "buffer syscall requires a byte view");
+    }
+    // The pair is consumed only here. This never creates a source-language pointer.
+    let pr = gen_slice_as(g, src, line, 261 | b2(read, SLICE_RW, 0));
+    put64(args + 8, vp_a(pr));
+    put64(args + 16, vp_b(pr));
+    let op = str_new(GH(g), b2(read, "read", "write"), b2(read, 4, 5));
+    let dst = new_tmp(g);
+    let yes = new_lab(g);
+    let empty = new_lab(g);
+    let done = new_lab(g);
+    emit_br(g, as_temp(g, vp_b(pr)), yes, empty);
+    emit_label(g, yes);
+    emit_syscall(g, dst, op, args, 3);
+    emit_jump(g, done);
+    emit_label(g, empty);
+    emit_const(g, dst, 0);
+    emit_label(g, done);
+    return vnew(g, 1, dst);
+}
+
 fn gen_call(g, e, want_dst) {
     let p = n_name(e);
     let n = n_namelen(e);
@@ -2327,6 +2436,9 @@ fn gen_call(g, e, want_dst) {
         if (name_is(p, n, "ptr", 3)) {
             return gen_ptr(g, e, line);
         }
+        if (name_is(p, n, "view_mut", 8)) {
+            g_fail(g, line, "view_mut produces a view, not a scalar");
+        }
         if (name_is(p, n, "alloc", 5)) {
             return gen_alloc(g, e, line);
         }
@@ -2342,6 +2454,7 @@ fn gen_call(g, e, want_dst) {
         if (name_is(p, n, "put8", 4)) {
             return gen_store(g, e, 1);
         }
+        if (is_view_io(p, n)) { return gen_view_io(g, e, line); }
         // sys_*: the name without the prefix is the syscall name in the IR. The number is a platform detail;
         // the IR only knows the name.
         let argc = n_kids(e);
@@ -2488,44 +2601,26 @@ fn gen_panic(g, e, line) i64 {
 
 // A range starts from an array or any slice view, including another range. Returns (ptr, len).
 fn gen_range_base(g, e, line, wantw) {
-    if (n_kind(e) == 15) {
-        let b = lookup(g, n_name(e), n_namelen(e), line);
-        let c = get64(b + 40);
-        if (tc_is_slice(c)) {
-            if (tc_elem_width(c) != wantw) {
-                g_fail(g, line, "The element width of the region slice does not match the target");
-            }
-            return vpair(g, get64(b + 16), get64(b + 24),
-                            get64(b + 48), get64(b + 56));
+    let k = n_kind(e);
+    let c = expr_type(g, e);
+    if (k == 15 && tc_arr_len(c) != 0 && tc_elem_width(c) == wantw) {
+        let v = gen_slice_operand(g, e, line, wantw);
+        let t = as_temp(g, vp_b(v));
+        return vpair(g, VT(vp_a(v)), VN(vp_a(v)), VT(t), VN(t));
+    }
+    if (k == 28) { return gen_slice_operand(g, e, line, wantw); }
+    if ((k == 15 || k == 24 || k == 18) && tc_is_slice(c)) {
+        if (tc_elem_width(c) != wantw) {
+            g_fail(g, line, "The element width of the region slice does not match the target");
         }
-        if (tc_is_arr(c) && tc_arr_len(c) > 0 && tc_elem_width(c) == wantw) {
-            let t = new_tmp(g);
-            emit_const(g, t, tc_arr_len(c));
-            return vpair(g, get64(b + 16), get64(b + 24), 1, t);
-        }
+        return gen_slice_operand(g, e, line, wantw);
+    }
+    if (k == 15) {
+        lookup(g, n_name(e), n_namelen(e), line);
         g_fail(g, line, "Interval slice base address must be a matching []T or [N]T");
     }
-    if (n_kind(e) == 24) {                   // slice field: p.f[a..b]
-        let c = expr_type(g, e);
-        if (tc_is_slice(c)) {
-            if (tc_elem_width(c) != wantw) {
-                g_fail(g, line, "The element width of the region slice does not match the target");
-            }
-            return gen_slice_operand(g, e, line, wantw);
-        }
-        g_fail(g, line, "The range slice base address must be a slice field");
-    }
-    if (n_kind(e) == 18) {                   // a call returning a slice: f()[a..b]
-        let c = call_ret_type(g, e);
-        if (tc_is_slice(c)) {
-            if (tc_elem_width(c) != wantw) {
-                g_fail(g, line, "The element width of the region slice does not match the target");
-            }
-            return gen_slice_operand(g, e, line, wantw);
-        }
-        g_fail(g, line, "The range slice base address must be a slice-returning function");
-    }
-    if (n_kind(e) == 28) { return gen_slice_operand(g, e, line, wantw); }
+    if (k == 24) { g_fail(g, line, "The range slice base address must be a slice field"); }
+    if (k == 18) { g_fail(g, line, "The range slice base address must be a slice-returning function"); }
     g_fail(g, line, "Expected an array or slice as the range base");
     return 0;
 }
@@ -2722,7 +2817,7 @@ fn gen_index_addr_e(g, e, w) {
         return vnew(g, 1, a);
     }
     let b = c_named_binding(g, n_kid(e, 0));
-    if (c_borrow_param(b)) {
+    if (c_borrow_param(b) || (b != 0 && tc_arr_len(get64(b + 40)) != 0)) {
         return gen_index_addr_var(g, b, n_kid(e, 1), w, n_line(e));
     }
     let base = gen_expr(g, n_kid(e, 0));
@@ -2794,6 +2889,9 @@ fn gen_expr(g, e) {
             }
             if (is_enum(get64(b + 40))) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
             if (is_record(get64(b + 40))) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
+            if (tc_arr_len(get64(b + 40)) != 0) {
+                g_fail(g, n_line(e), "fixed array is not a scalar; use a view or an indexed element");
+            }
             if (tc_is_slice(get64(b + 40))) {
                 g_fail_name(g, n_line(e), "", n_name(e), n_namelen(e),
                             " is a slice and cannot be used as a single value (use s[i] or len(s))");
@@ -3050,8 +3148,8 @@ fn gen_array_init(g, init, ann) {
 // In safe code a fixed bound must come from storage of that exact type.
 // A null pointer is not an empty array: every fixed size is positive.
 fn check_array_source(g, line, dst, e) {
-    if (tc_arr_len(dst) != 0 && expr_type(g, e) != dst) {
-        require_unsafe(g, line, "reinterpret as fixed array; use [] or a matching [N]T");
+    if (tc_arr_len(dst) != 0 || (!tc_is_slice(dst) && tc_arr_len(expr_type(g, e)) != 0)) {
+        g_fail(g, line, "fixed array ownership cannot be copied or reassigned");
     }
     return 0;
 }
@@ -3063,7 +3161,7 @@ fn gen_binding(g, s) {
     if (n_kind(init_expr) == 35) {
         let base = bind_slot(g, gen_array_init(g, init_expr, ann));
         let b = declare(g, n_name(s), n_namelen(s), VT(base), VN(base), n_extra(s), ann, 0, 0);
-        if (c_abi(GH(g)) && !n_extra(s) && tc_arr_len(ann) && !tc_depth(ann) && c_int(tc_elem_type(ann))) {
+        if (c_abi(GH(g)) && n_extra(s) && tc_arr_len(ann) && !tc_depth(ann) && c_int(tc_elem_type(ann))) {
             put64(b + 48, C_BORROW_ARRAY);
         }
         frame_set(g, b, 1);
@@ -3086,7 +3184,7 @@ fn gen_binding(g, s) {
     }
 
     // Look up the initializer before the new binding can shadow an outer name.
-    let frame = expr_frame(g, n_kid(s, 0));
+    let frame = expr_frame_any(g, n_kid(s, 0));
     if (is_enum(ann)) {
         if (n_extra(s)) { g_fail(g, line, "enum bindings require let"); }
         let a = gen_enum(g, init_expr, ann);
@@ -3095,12 +3193,14 @@ fn gen_binding(g, s) {
         return 0;
     }
     if (tc_is_slice(ann)) {
+        let proven = !n_extra(s) && view_return_ok(g, init_expr);
         let pr = gen_slice_as(g, n_kid(s, 0), line, ann);
         let pv = bind_slot(g, vp_a(pr));
         let lv = bind_slot(g, vp_b(pr));
         let b = declare(g, n_name(s), n_namelen(s), VT(pv), VN(pv), n_extra(s), ann,
                          VT(lv), VN(lv));
-        frame_set(g, b, frame);
+        if (proven && !frame) { frame_set(g, b, 2); }
+        else { frame_set(g, b, frame); }
         return 0;
     }
 
@@ -3235,7 +3335,7 @@ fn gen_assign(g, s) {
     }
 
     // A branch may leave either value in the binding.
-    if (expr_frame(g, e) != 0) { frame_mark(g, b); }
+    if (expr_frame_any(g, e) != 0) { frame_mark(g, b); }
 
     // Slice assignment: both slots are copied together (the source may be a variable, [N]u8, a string or alloc).
     if (tc_is_slice(get64(b + 40))) {
@@ -3714,6 +3814,61 @@ fn gen_match(g, s) {
     return 0;
 }
 
+fn gen_member_store(g, base_node, member, rhs, line) {
+    let bt = expr_type(g, base_node);
+    let f = field_of(g, bt, n_name(member), n_namelen(member), line);
+    if (is_record(bt)) { return record_store_member(g, base_node, bt, f, rhs, line); }
+    let off = n_blob(f);
+    if (tc_is_slice(n_extra(f))) {   // slice field: both slots are written together
+        let base = gen_expr(g, base_node);
+        let pr = gen_slice_as(g, rhs, line, n_extra(f));
+        emit_store(g, base, off, vp_a(pr), 8);
+        emit_store(g, base, off + 8, vp_b(pr), 8);
+        return 0;
+    }
+    let ft = n_extra(f);
+    tc_check_store(g, line, ft, rhs);
+    let w = field_width(g, ft, line);
+    let base = gen_expr(g, base_node);
+    let v = store_value(g, ft, rhs);
+    emit_store(g, base, off, v, w);
+    return 0;
+}
+
+fn gen_index_store(g, lhs, rhs, line) {
+    let direct = n_kind(lhs) == 21;
+    var et = 0;
+    var ty = 0;
+    var w = 0;
+    var addr = 0;
+    if (direct) {
+        let b = lookup(g, n_name(lhs), n_namelen(lhs), line);
+        ty = get64(b + 40);
+        if ((tc_is_slice(ty) && !tc_rw_view(ty)) || (tc_arr_len(ty) != 0 && get64(b + 32) <= 0)) {
+            g_fail(g, line, "cannot write to read-only array or view");
+        }
+        et = tc_elem_type(ty);
+    } else {
+        let base = n_kid(lhs, 0);
+        ty = expr_type(g, base);
+        if (tc_is_arr(ty) && !place_writable(g, base)) {
+            g_fail(g, line, "cannot write to read-only array or view");
+        }
+        et = tc_elem_type(ty);
+    }
+    tc_reject_str_store(g, line, ty);
+    tc_check_store(g, line, et, rhs);
+    if (direct) {
+        w = index_width(g, lhs);
+        addr = gen_index_addr(g, lhs, w);
+    } else {
+        w = index_width_e(g, lhs);
+        addr = gen_index_addr_e(g, lhs, w);
+    }
+    let val = store_value(g, et, rhs);
+    return emit_store(g, addr, 0, val, w);
+}
+
 fn gen_stmt(g, s) {
     // Keep validating dead statements, but start a separate IR block so
     // optimizers never confuse their operations with a terminated live block.
@@ -3747,71 +3902,18 @@ fn gen_stmt(g, s) {
     if (k == 6) {
         return gen_assign(g, s);
     }
-    if (k == 21) {                       // p[i] = v
-        let sb = lookup(g, n_name(s), n_namelen(s), n_line(s));
-        let et = tc_elem_type(get64(sb + 40));
-        tc_reject_str_store(g, n_line(s), get64(sb + 40));
-        tc_check_store(g, n_line(s), et, n_kid(s, 1));
-        let w = index_width(g, s);
-        let a = gen_index_addr(g, s, w);
-        let v = store_value(g, et, n_kid(s, 1));
-        emit_store(g, a, 0, v, w);
-        return 0;
-    }
-    if (k == 25) {                       // p.f = v
-        let bt = expr_type(g, n_kid(s, 0));
-        let f = field_of(g, bt, n_name(s), n_namelen(s), n_line(s));
-        if (is_record(bt)) { return record_store_member(g, n_kid(s, 0), bt, f, n_kid(s, 1), n_line(s)); }
-        let off = n_blob(f);
-        if (tc_is_slice(n_extra(f))) {   // slice field: both slots are written together
-            let base = gen_expr(g, n_kid(s, 0));
-            let pr = gen_slice_as(g, n_kid(s, 1), n_line(s), n_extra(f));
-            emit_store(g, base, off, vp_a(pr), 8);
-            emit_store(g, base, off + 8, vp_b(pr), 8);
-            return 0;
-        }
-        let ft = n_extra(f);
-        tc_check_store(g, n_line(s), ft, n_kid(s, 1));
-        let w = field_width(g, ft, n_line(s));
-        let base = gen_expr(g, n_kid(s, 0));
-        let v = store_value(g, ft, n_kid(s, 1));
-        emit_store(g, base, off, v, w);
-        return 0;
+    if (k == 21) { return gen_index_store(g, s, n_kid(s, 1), n_line(s)); }
+    if (k == 25) {
+        return gen_member_store(g, n_kid(s, 0), s, n_kid(s, 1), n_line(s));
     }
     if (k == 32) {                       // a general lvalue chain: p.f[i] = v, a[i].f = v …
         let lhs = n_kid(s, 0);
         let line = n_line(s);
         let lk = n_kind(lhs);
-        if (lk == 24) {                  // member (possibly a slice field)
-            let bt = expr_type(g, n_kid(lhs, 0));
-            let f = field_of(g, bt, n_name(lhs), n_namelen(lhs), line);
-            if (is_record(bt)) { return record_store_member(g, n_kid(lhs, 0), bt, f, n_kid(s, 1), line); }
-            let off = n_blob(f);
-            if (tc_is_slice(n_extra(f))) {
-                let base = gen_expr(g, n_kid(lhs, 0));
-                let pr = gen_slice_as(g, n_kid(s, 1), line, n_extra(f));
-                emit_store(g, base, off, vp_a(pr), 8);
-                emit_store(g, base, off + 8, vp_b(pr), 8);
-                return 0;
-            }
-            let ft = n_extra(f);
-            tc_check_store(g, line, ft, n_kid(s, 1));
-            let w = field_width(g, ft, line);
-            let base = gen_expr(g, n_kid(lhs, 0));
-            let v = store_value(g, ft, n_kid(s, 1));
-            emit_store(g, base, off, v, w);
-            return 0;
+        if (lk == 24) {
+            return gen_member_store(g, n_kid(lhs, 0), lhs, n_kid(s, 1), line);
         }
-        if (lk == 26) {                  // subscript (reuses the bounds check and the addressing)
-            let et = expr_type(g, lhs);
-            tc_reject_str_store(g, line, expr_type(g, n_kid(lhs, 0)));
-            tc_check_store(g, line, et, n_kid(s, 1));
-            let w = index_width_e(g, lhs);
-            let a = gen_index_addr_e(g, lhs, w);
-            let v = store_value(g, et, n_kid(s, 1));
-            emit_store(g, a, 0, v, w);
-            return 0;
-        }
+        if (lk == 26) { return gen_index_store(g, lhs, n_kid(s, 1), line); }
         if (lk == 15) {                  // fallback: a bare variable (normally goes through node 6)
             let b = lookup(g, n_name(lhs), n_namelen(lhs), line);
             if (get64(b + 32) <= 0) {
@@ -3821,13 +3923,14 @@ fn gen_stmt(g, s) {
                 zcr_write_n(2, n_name(lhs), n_namelen(lhs));
                 g_done(" = ...）");
             }
-            if (expr_frame(g, n_kid(s, 1)) != 0) { frame_mark(g, b); }
+            if (expr_frame_any(g, n_kid(s, 1)) != 0) { frame_mark(g, b); }
             if (tc_is_slice(get64(b + 40))) {
                 let pr = gen_slice_as(g, n_kid(s, 1), line, get64(b + 40));
                 emit_copy(g, get64(b + 24), vp_a(pr));
                 emit_copy(g, get64(b + 56), vp_b(pr));
                 return 0;
             }
+            check_array_source(g, line, get64(b + 40), n_kid(s, 1));
             let v = narrow_int(g, get64(b + 40), gen_expr(g, n_kid(s, 1)));
             emit_copy(g, get64(b + 24), v);
             return 0;
@@ -3909,8 +4012,8 @@ fn gen_return(g, s) {
             g_fail(g, n_line(s), "C export must return a fixed-width integer expression");
         }
     }
-    if (c != 0 && get64(g + 224) != 0 && get64(g + 232) == 0 &&
-        expr_frame(g, c) != 0) {
+    if (c != 0 && ((tc_is_slice(rt) && expr_frame_any(g, c)) ||
+        (get64(g + 224) != 0 && get64(g + 232) == 0 && expr_frame(g, c)))) {
         g_fail(g, n_line(s),
             "returning a value that points into this function's own alloc; return caller-owned storage or copy the data out");
     }
@@ -3932,6 +4035,7 @@ fn gen_return(g, s) {
         return 0;
     }
     if (tc_is_slice(rt)) {
+        if (!view_return_ok(g, c)) { g_fail(g, n_line(s), "cannot prove the returned view has caller or static backing"); }
         // A slice return: write (ptr, len) into the caller's sret slot p0, then ret 0.
         var pr = vpair(g, 0, 0, 0, 0);   // return; → a null slice
         if (c != 0) {
@@ -3986,7 +4090,8 @@ fn gen_concrete_fn(g, sig) {
         let tc = n_extra(pn);
         if (tc_is_slice(tc)) {
             // A slice parameter occupies p{i} (ptr) and p{i+1} (len).
-            declare(g, n_name(pn), n_namelen(pn), 2, i, -1, tc, 2, i + 1);
+            let b = declare(g, n_name(pn), n_namelen(pn), 2, i, -1, tc, 2, i + 1);
+            frame_set(g, b, 2);
             i = i + 2;
         } else {
             var v = vnew(g, 2, i);
@@ -4051,24 +4156,27 @@ fn gen_concrete_fn(g, sig) {
 // that is a hole in the safe boundary. The hole is plugged at the signature: for a raw pointer declare an unsafe fn,
 // and safe code calling it naturally enters unsafe; a safe function uses []T.
 fn safe_check_params(g, f) {
-    if (get64(g + 224) == 0 || fn_is_unsafe(f) != 0) {
-        return 0;
-    }
     if (tc_arr_len(fn_ret(f)) != 0) {
-        g_fail(g, n_line(f), "safe function cannot return a raw array; return a caller-owned slice instead");
+        g_fail(g, n_line(f), "cannot return fixed array ownership; use a view");
     }
+    let checked = get64(g + 224) != 0 && fn_is_unsafe(f) == 0;
+    var raw = 0;
     var pn = n_child(f);
     while (pn != 0) {
         if (n_kind(pn) == 3) {
             let t = n_extra(pn);
-            if (tc_is_slice(t) == 0 && (tc_is_arr(t) != 0 || tc_depth(t) >= 1)) {
-                g_pre(g, n_line(pn));
-                zcr_eprint("parameter of safe function ");
-                zcr_write_n(2, n_name(pn), n_namelen(pn));
-                g_done(" is a raw pointer/array; declare unsafe fn or use []T instead");
+            if (tc_arr_len(t) != 0) {
+                g_fail(g, n_line(pn), "cannot take fixed array ownership as a parameter; use a view");
             }
+            if (!raw && checked && tc_depth(t) >= 1) { raw = pn; }
         }
         pn = n_sib(pn);
+    }
+    if (raw) {
+        g_pre(g, n_line(raw));
+        zcr_eprint("parameter of safe function ");
+        zcr_write_n(2, n_name(raw), n_namelen(raw));
+        g_done(" is a raw pointer/array; declare unsafe fn or use []T instead");
     }
     return 0;
 }
@@ -4117,10 +4225,12 @@ fn gen_program(g, prog) {
                 if (c_abi(GH(g))) { g_fail(g, n_line(f), "C host owns main"); }
                 if (is_record(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return a record"); }
                 if (is_enum(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return an enum"); }
+                if (tc_is_slice(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return a view"); }
                 var arg = n_child(f);
                 while (arg != 0) {
                     if (is_record(n_extra(arg))) { g_fail(g, n_line(arg), "main cannot take a record"); }
                     if (is_enum(n_extra(arg))) { g_fail(g, n_line(arg), "main cannot take an enum"); }
+                    if (tc_is_slice(n_extra(arg))) { g_fail(g, n_line(arg), "main cannot take a view"); }
                     arg = n_sib(arg);
                 }
             }

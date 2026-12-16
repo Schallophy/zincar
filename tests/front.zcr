@@ -1044,7 +1044,7 @@ fn main(hp, sp) i64 {
 
     if (run1 != 0) {
         tst_out("[3b] subscript p[i]: width from type\n");
-        let idx = "fn main() i64 { let b: [8]u8 = alloc(8); b[0] = 3; b[1] = 4; let a: [4]i64 = alloc(32); a[0] = b[0]; a[1] = b[1]; return a[0] + a[1]; }\n";
+        let idx = "fn main() i64 { var b: [8]u8 = []; b[0] = 3; b[1] = 4; var a: [4]i64 = []; a[0] = b[0]; a[1] = b[1]; return a[0] + a[1]; }\n";
         if (tst_write_str(p_src, idx, env) != 0) {
             tst_bad(st, "cannot write the idx fixture");
         } else {
@@ -1065,9 +1065,9 @@ fn main(hp, sp) i64 {
     if (run1 != 0) {
         tst_out("[3b2] [N]T bounds check: out-of-bounds traps, in-bounds proceeds as usual; *T explicitly unchecked\n");
         let d = alloc(1024);
-        let idx = "fn main() i64 { let b: [8]u8 = alloc(8); b[0] = 3; b[1] = 4; let a: [4]i64 = alloc(32); a[0] = b[0]; a[1] = b[1]; return a[0] + a[1]; }\n";
+        let idx = "fn main() i64 { var b: [8]u8 = []; b[0] = 3; b[1] = 4; var a: [4]i64 = []; a[0] = b[0]; a[1] = b[1]; return a[0] + a[1]; }\n";
 
-        let oob = "fn main() i64 { let a: [4]i64 = alloc(32); a[4] = 1; return 0; }\n";
+        let oob = "fn main() i64 { var a: [4]i64 = []; a[4] = 1; return 0; }\n";
         if (tst_write_str(p_src, oob, env) != 0) {
             tst_bad(st, "cannot write the oob fixture");
         } else {
@@ -1137,7 +1137,7 @@ fn main(hp, sp) i64 {
             }
         }
 
-        let negidx = "fn main() i64 { let a: [4]i64 = alloc(32); a[0 - 1] = 1; return 0; }\n";
+        let negidx = "fn main() i64 { var a: [4]i64 = []; a[0 - 1] = 1; return 0; }\n";
         if (tst_write_str(p_src, negidx, env) != 0) {
             tst_bad(st, "cannot write the negidx fixture");
         } else {
@@ -1152,7 +1152,7 @@ fn main(hp, sp) i64 {
             }
         }
 
-        let oobr = "fn main() i64 { let a: [4]i64 = alloc(32); return a[4]; }\n";
+        let oobr = "fn main() i64 { var a: [4]i64 = []; return a[4]; }\n";
         if (tst_write_str(p_src, oobr, env) != 0) {
             tst_bad(st, "cannot write the oobr fixture");
         } else {
@@ -1167,7 +1167,7 @@ fn main(hp, sp) i64 {
             }
         }
 
-        let inb = "fn main() i64 { let a: [4]i64 = alloc(32); a[0] = 1; return a[0]; }\n";
+        let inb = "fn main() i64 { var a: [4]i64 = []; a[0] = 1; return a[0]; }\n";
         if (tst_write_str(p_src, inb, env) != 0) {
             tst_bad(st, "cannot write the inb fixture");
         } else {
@@ -1182,7 +1182,7 @@ fn main(hp, sp) i64 {
             }
         }
 
-        let once = "struct S { n: i64 } fn bump(s: *S) i64 { s.n = s.n + 1; return 0; } fn main() i64 { let a: [4]i64 = alloc(32); let s: *S = alloc(8); s.n = 0; a[bump(s)] = 7; return s.n + a[0]; }\n";
+        let once = "struct S { n: i64 } fn bump(s: *S) i64 { s.n = s.n + 1; return 0; } fn main() i64 { var a: [4]i64 = []; let s: *S = alloc(8); s.n = 0; a[bump(s)] = 7; return s.n + a[0]; }\n";
         if (tst_write_str(p_src, once, env) != 0) {
             tst_bad(st, "cannot write the once fixture");
         } else {
@@ -1197,7 +1197,7 @@ fn main(hp, sp) i64 {
             }
         }
 
-        let ptrs = "fn main() i64 { let a: [8]i64 = alloc(64); let p: *i64 = a; return p[0]; }\n";
+        let ptrs = "fn main() i64 { var a: [8]i64 = []; let p: *i64 = ptr(a); return p[0]; }\n";
         if (tst_write_str(p_src, ptrs, env) != 0) {
             tst_bad(st, "cannot write the ptr fixture");
         } else {
@@ -1224,17 +1224,17 @@ fn main(hp, sp) i64 {
     if (run2 != 0) {
         tst_out("[3b3] []u8 slice: construction / indexing / len / argument passing / assignment\n");
         var c = 0;
-        c = fv_case(st, bufs, env, "slice_basic", "fn main() i64 {\n    let s: []u8 = alloc(16);\n    s[0] = 7;\n    return s[0] + len(s) - 16;\n}\n", 7);
-        c = fv_case(st, bufs, env, "slice_oob", "fn main() i64 {\n    let s: []u8 = alloc(16);\n    s[16] = 1;\n    return 0;\n}\n", 1);
+        c = fv_case(st, bufs, env, "slice_basic", "fn main() i64 {\n    var s_owner:[16]u8=[]; let s = view_mut(s_owner);\n    s[0] = 7;\n    return s[0] + len(s) - 16;\n}\n", 7);
+        c = fv_case(st, bufs, env, "slice_oob", "fn main() i64 {\n    var s_owner:[16]u8=[]; let s = view_mut(s_owner);\n    s[16] = 1;\n    return 0;\n}\n", 1);
         fv_expect(bufs, c, "index out of bounds", "s[16] out of bounds: stderr has an index out of bounds");
         c = fv_case(st, bufs, env, "slice_neg", "fn main() i64 {\n    let s: []u8 = alloc(4);\n    return s[0 - 1];\n}\n", 1);
         fv_expect(bufs, c, "index out of bounds", "s[-1] out of bounds: stderr has index out of bounds");
         fv_case(st, bufs, env, "slice_str", "fn main() i64 {\n    let t: []u8 = \"abc\";\n    return len(t) + t[0] - 97;\n}\n", 3);
-        fv_case(st, bufs, env, "slice_decay", "fn main() i64 {\n    let a: [4]u8 = alloc(4);\n    a[0] = 5;\n    let d: []u8 = a;\n    return d[0] + len(d);\n}\n", 9);
-        fv_case(st, bufs, env, "slice_param", "fn at(s: []u8, i: i64) i64 { return s[i]; }\nfn main() i64 {\n    let s: []u8 = alloc(8);\n    s[3] = 42;\n    return at(s, 3) + len(s) - 8;\n}\n", 42);
+        fv_case(st, bufs, env, "slice_decay", "fn main() i64 {\n    var a: [4]u8 = [];\n    a[0] = 5;\n    let d: []u8 = a;\n    return d[0] + len(d);\n}\n", 9);
+        fv_case(st, bufs, env, "slice_param", "fn at(s: []u8, i: i64) i64 { return s[i]; }\nfn main() i64 {\n    var s_owner:[8]u8=[]; let s = view_mut(s_owner);\n    s[3] = 42;\n    return at(s, 3) + len(s) - 8;\n}\n", 42);
         c = fv_case(st, bufs, env, "slice_param_oob", "fn at(s: []u8, i: i64) i64 { return s[i]; }\nfn main() i64 {\n    let s: []u8 = alloc(4);\n    return at(s, 4);\n}\n", 1);
         fv_expect(bufs, c, "index out of bounds", "Slice argument: runtime length comes from len slot (at(s,4) trap)");
-        fv_case(st, bufs, env, "slice_assign", "fn main() i64 {\n    var s: []u8 = alloc(4);\n    var t: []u8 = alloc(8);\n    s[0] = 1;\n    t[0] = 2;\n    s = t;\n    return s[0] + len(s);\n}\n", 10);
+        fv_case(st, bufs, env, "slice_assign", "fn main() i64 {\n    var s_owner:[4]u8=[]; var s = view_mut(s_owner);\n    var t_owner:[8]u8=[]; var t = view_mut(t_owner);\n    s[0] = 1;\n    t[0] = 2;\n    s = t;\n    return s[0] + len(s);\n}\n", 10);
         fv_case(st, bufs, env, "slice_null", "fn main() i64 {\n    let z: []u8 = 0;\n    return len(z);\n}\n", 0);
         fv_case(st, bufs, env, "slice_null_cmp", "fn main() i64 {\n    let z: []u8 = 0;\n    let a: []u8 = alloc(4);\n    var r = 0;\n    if (z == 0) { r = r + 1; }\n    if (a != 0) { r = r + 2; }\n    if (0 == z) { r = r + 4; }\n    return r;\n}\n", 7);
         fv_flush(st, tc, env, bufs);
@@ -1250,13 +1250,13 @@ fn main(hp, sp) i64 {
     if (run3 != 0) {
         tst_out("[3b5] []i64 slice: construction / index / range / ptr\n");
         var c = 0;
-        c = fv_case(st, bufs, env, "slice_i64", "fn sum(s: []i64) i64 {\n    var r = 0;\n    for (var i = 0; i < len(s); i = i + 1) { r = r + s[i]; }\n    return r;\n}\nfn main() i64 {\n    let a: [5]i64 = alloc(40);\n    for (var i = 0; i < 5; i = i + 1) { a[i] = i + 1; }\n    let s: []i64 = a;\n    let t: []i64 = s[1..4];\n    let p: *i64 = ptr(t);\n    return sum(t) + p[0];\n}\n", 11);
-        c = fv_case(st, bufs, env, "slice_range_oob", "fn main() i64 {\n    let a: [3]i64 = alloc(24);\n    let s: []i64 = a;\n    let t: []i64 = s[2..9];\n    return len(t);\n}\n", 1);
+        c = fv_case(st, bufs, env, "slice_i64", "fn sum(s: []i64) i64 {\n    var r = 0;\n    for (var i = 0; i < len(s); i = i + 1) { r = r + s[i]; }\n    return r;\n}\nfn main() i64 {\n    var a: [5]i64 = [];\n    for (var i = 0; i < 5; i = i + 1) { a[i] = i + 1; }\n    let s = view_mut(a);\n    let t = s[1..4];\n    let p: *i64 = ptr(t);\n    return sum(t) + p[0];\n}\n", 11);
+        c = fv_case(st, bufs, env, "slice_range_oob", "fn main() i64 {\n    var a: [3]i64 = [];\n    let s: []i64 = a;\n    let t: []i64 = s[2..9];\n    return len(t);\n}\n", 1);
         fv_expect(bufs, c, "slice out of range", "s[2..9] out of bounds: stderr has slice out of range");
-        fv_case(st, bufs, env, "slice_range_empty", "fn main() i64 {\n    let a: [4]i64 = alloc(32);\n    let s: []i64 = a;\n    let t: []i64 = s[2..2];\n    let u: []i64 = s[0..len(s)];\n    return len(t) + len(u);\n}\n", 4);
-        fv_case(st, bufs, env, "slice_len_range", "fn main() i64 {\n    let a: [4]i64 = alloc(32);\n    let s: []i64 = a;\n    return len(s[1..3]);\n}\n", 2);
-        fv_case(st, bufs, env, "slice_ptr_range", "fn main() i64 {\n    let a: [4]i64 = alloc(32);\n    for (var i = 0; i < 4; i = i + 1) { a[i] = i * 10; }\n    let s: []i64 = a;\n    let p: *i64 = ptr(s[1..3]);\n    return p[0];\n}\n", 10);
-        let mismatch = "fn main() i64 { let a: [3]u8 = alloc(3); let s: []i64 = a; return 0; }\n";
+        fv_case(st, bufs, env, "slice_range_empty", "fn main() i64 {\n    var a: [4]i64 = [];\n    let s: []i64 = a;\n    let t: []i64 = s[2..2];\n    let u: []i64 = s[0..len(s)];\n    return len(t) + len(u);\n}\n", 4);
+        fv_case(st, bufs, env, "slice_len_range", "fn main() i64 {\n    var a: [4]i64 = [];\n    let s: []i64 = a;\n    return len(s[1..3]);\n}\n", 2);
+        fv_case(st, bufs, env, "slice_ptr_range", "fn main() i64 {\n    var a: [4]i64 = [];\n    for (var i = 0; i < 4; i = i + 1) { a[i] = i * 10; }\n    let s = view_mut(a);\n    let p: *i64 = ptr(s[1..3]);\n    return p[0];\n}\n", 10);
+        let mismatch = "fn main() i64 { var a: [3]u8 = []; let s: []i64 = a; return 0; }\n";
         if (tst_write_str(p_src, mismatch, env) != 0) {
             tst_bad(st, "cannot write the slice_mismatch fixture");
         } else {
@@ -1293,8 +1293,8 @@ fn main(hp, sp) i64 {
 
     if (run3 != 0) {
         tst_out("[3b7] struct slice field: assignment / index / len / ptr / range / null\n");
-        fv_case(st, bufs, env, "slice_field", "struct P { buf: []u8, n: i64 }\nfn main() i64 {\n    let p: *P = alloc(24);\n    let b: []u8 = \"hello\";\n    p.buf = b;\n    p.n = len(b);\n    let t: []u8 = p.buf[1..3];\n    let q: *u8 = ptr(p.buf);\n    return p.buf[0] + len(p.buf) + p.n + len(t) + t[0] + q[0] - 104;\n}\n", 217);
-        fv_case(st, bufs, env, "slice_field_mixed", "struct P { buf: []u8, n: i64 }\nstruct Q { a: u8, b: []u8 }\nfn first(s: []u8) i64 { return s[0]; }\nfn main() i64 {\n    let p: *P = alloc(24);\n    let t: []u8 = alloc(4);\n    t[0] = 7;\n    p.buf = t;\n    let s = p.buf;\n    var r = s[0] + len(s);\n    if (p.buf != 0) { r = r + 1; }\n    let q: *Q = alloc(24);\n    q.b = t;\n    r = r + q.b[0] + len(q.b);\n    r = r + first(p.buf);\n    p.buf = 0;\n    if (p.buf == 0) { r = r + 1; }\n    return r;\n}\n", 31);
+        fv_case(st, bufs, env, "slice_field", "struct P { buf: []u8, n: i64 }\nfn main() i64 {\n    let p: *P = alloc(24);\n    let b: []u8 = \"hello\";\n    p.buf = b;\n    p.n = len(b);\n    let t: []u8 = p.buf[1..3];\n    return p.buf[0] + len(p.buf) + p.n + len(t) + t[0];\n}\n", 217);
+        fv_case(st, bufs, env, "slice_field_mixed", "struct P { buf: []u8, n: i64 }\nstruct Q { a: u8, b: []u8 }\nfn first(s: []u8) i64 { return s[0]; }\nfn main() i64 {\n    let p: *P = alloc(24);\n    var t_owner:[4]u8=[]; let t = view_mut(t_owner);\n    t[0] = 7;\n    p.buf = t;\n    let s = p.buf;\n    var r = s[0] + len(s);\n    if (p.buf != 0) { r = r + 1; }\n    let q: *Q = alloc(24);\n    q.b = t;\n    r = r + q.b[0] + len(q.b);\n    r = r + first(p.buf);\n    p.buf = 0;\n    if (p.buf == 0) { r = r + 1; }\n    return r;\n}\n", 31);
         let sfield = "struct P { buf: []u8 } fn main() i64 { let p: *P = alloc(16); return p.buf; }\n";
         if (tst_write_str(p_src, sfield, env) != 0) {
             tst_bad(st, "cannot write the sfield_bad fixture");
@@ -1312,11 +1312,11 @@ fn main(hp, sp) i64 {
     if (run4 != 0) {
         tst_out("[3b8] General lvalue chain assignment: p.f[i] = v, a[i].f = v, nested chains\n");
         var c = 0;
-        fv_case(st, bufs, env, "chain_slice_field", "struct P { buf: []u8, n: i64 }\nfn main() i64 {\n    let p: *P = alloc(24);\n    let b: []u8 = alloc(4);\n    b[0] = 1;\n    p.buf = b;\n    p.buf[1] = 9;\n    p.buf[2] = 5;\n    return p.buf[1] + p.buf[2] + len(p.buf);\n}\n", 18);
-        fv_case(st, bufs, env, "chain_ptr_field", "struct P { a: *i64 }\nfn main() i64 {\n    let p: *P = alloc(8);\n    let buf: [4]i64 = alloc(32);\n    p.a = buf;\n    p.a[1] = 7;\n    return p.a[1];\n}\n", 7);
+        fv_case(st, bufs, env, "chain_slice_field", "struct P { buf: []mut u8, n: i64 }\nfn main() i64 {\n    let p: *P = alloc(24);\n    var b_owner:[4]u8=[]; let b = view_mut(b_owner);\n    b[0] = 1;\n    p.buf = b;\n    p.buf[1] = 9;\n    p.buf[2] = 5;\n    return p.buf[1] + p.buf[2] + len(p.buf);\n}\n", 18);
+        fv_case(st, bufs, env, "chain_ptr_field", "struct P { a: *i64 }\nfn main() i64 {\n    let p: *P = alloc(8);\n    var buf: [4]i64 = [];\n    p.a = ptr(buf);\n    p.a[1] = 7;\n    return p.a[1];\n}\n", 7);
         fv_case(st, bufs, env, "chain_index_member", "struct N { v: i64 }\nfn main() i64 {\n    let a: **N = alloc(24);\n    let n: *N = alloc(8);\n    a[0] = n;\n    a[0].v = 42;\n    return a[0].v;\n}\n", 42);
         fv_case(st, bufs, env, "chain_nested", "struct N { v: i64 }\nstruct P { a: **N }\nfn main() i64 {\n    let p: *P = alloc(8);\n    let arr: **N = alloc(24);\n    let n: *N = alloc(8);\n    arr[0] = n;\n    p.a = arr;\n    p.a[0].v = 7;\n    return p.a[0].v;\n}\n", 7);
-        c = fv_case(st, bufs, env, "chain_oob", "struct P { buf: []u8 }\nfn main() i64 {\n    let p: *P = alloc(16);\n    let b: []u8 = alloc(4);\n    p.buf = b;\n    p.buf[4] = 1;\n    return 0;\n}\n", 1);
+        c = fv_case(st, bufs, env, "chain_oob", "struct P { buf: []mut u8 }\nfn main() i64 {\n    let p: *P = alloc(16);\n    var b_owner:[4]u8=[]; let b = view_mut(b_owner);\n    p.buf = b;\n    p.buf[4] = 1;\n    return 0;\n}\n", 1);
         fv_expect(bufs, c, "index out of bounds", "p.buf[4] out of bounds: stderr contains index out of bounds");
         fv_flush(st, tc, env, bufs);
     }
@@ -1327,7 +1327,7 @@ fn main(hp, sp) i64 {
         fv_case(st, bufs, env, "slice_ret_range", "fn half(s: []u8) []u8 { return s[1..3]; }\nfn none() []u8 { return 0; }\nfn main() i64 {\n    let s: []u8 = \"abcde\";\n    let t: []u8 = half(s);\n    let z: []u8 = none();\n    return len(t) + t[0] - 98 + len(z);\n}\n", 2);
         fv_case(st, bufs, env, "slice_ret_null", "fn none() []u8 { return; }\nfn main() i64 { if (none() == 0) { return 7; } return 1; }\n", 7);
         fv_case(st, bufs, env, "slice_ret_recursive", "fn walk(n: i64, s: []u8) []u8 {\n    if (n == 0) { return s; }\n    return walk(n - 1, s[1..len(s)]);\n}\nfn main() i64 {\n    let s: []u8 = \"abcdef\";\n    let t: []u8 = walk(3, s);\n    return len(t) + t[0] - 100;\n}\n", 3);
-        fv_case(st, bufs, env, "slice_ret_field", "struct P { buf: []u8 }\nfn get(p: *P) []u8 { return p.buf; }\nfn main() i64 { let p: *P = alloc(16); p.buf = \"wxyz\"; let t: []u8 = get(p); return len(t) + t[0] - 120; }\n", 3);
+        fv_case(st, bufs, env, "slice_ret_field", "struct P { buf: []u8 }\nfn get(s: []u8) []u8 { return s; }\nfn main() i64 { let p: *P = alloc(16); p.buf = \"wxyz\"; let t: []u8 = get(p.buf); return len(t) + t[0] - 120; }\n", 3);
         fv_case(st, bufs, env, "slice_ret_nested", "fn make() []u8 { return \"abcdef\"; }\nfn wrap() []u8 { return make(); }\nfn main() i64 { let t: []u8 = wrap(); return len(t) + t[0] - 97; }\n", 6);
         fv_case(st, bufs, env, "slice_ret_param", "fn first(s: []u8) i64 { return s[0]; }\nfn make() []u8 { return \"xyz\"; }\nfn main() i64 { return first(make()); }\n", 120);
         fv_flush(st, tc, env, bufs);
@@ -1335,7 +1335,7 @@ fn main(hp, sp) i64 {
 
     if (run1 != 0) {
         tst_out("[3b10] postfix chain: f()[i], ptr(s)[i], \"abc\"[0], f().field\n");
-        fv_case(st, bufs, env, "postfix_slice_call", "fn arr() []i64 {\n    let a: [3]i64 = alloc(24);\n    a[0] = 10; a[1] = 20; a[2] = 30;\n    return a;\n}\nfn main() i64 { return arr()[1] + len(arr()) + ptr(arr())[2]; }\n", 53);
+        fv_case(st, bufs, env, "postfix_slice_call", "fn arr(a: []mut i64) []mut i64 { return a; }\nfn main() i64 { var a:[3]i64 = [10,20,30]; let v = view_mut(a); return arr(v)[1] + len(arr(v)) + ptr(arr(v))[2]; }\n", 53);
         fv_case(st, bufs, env, "postfix_string", "fn main() i64 { return \"abc\"[0] - 97; }\n", 0);
         fv_case(st, bufs, env, "string_fold", "fn main() i64 { let s = \"ab\" + \"cd\"; return s[1] - 97; }\n", 1);
         fv_case(st, bufs, env, "string_type", "fn main() i64 { let s: str = \"abc\"; return s[2] - 97; }\n", 2);
@@ -1353,9 +1353,9 @@ fn main(hp, sp) i64 {
         fv_case(st, bufs, env, "type_assign", "fn main() i64 {\n    var s: str = \"abc\";\n    var x: i64 = 1;\n    unsafe {\n        x = s;\n        s = 42;\n    }\n    return x - x;\n}\n", 0);
         fv_case(st, bufs, env, "field_str", "struct P { s: str, n: i64 }\nfn main() i64 {\n    let p: *P = alloc(16);\n    p.s = \"abc\";\n    p.n = 1;\n    if (p.s == \"abc\") { return p.n + len(p.s) - 1; }\n    return 0;\n}\n", 3);
         fv_case(st, bufs, env, "field_str_null", "struct P { s: str }\nfn main() i64 {\n    let p: *P = alloc(8);\n    p.s = \"abc\";\n    p.s = 0;\n    if (p.s == 0) { return 1; }\n    return 0;\n}\n", 1);
-        fv_case(st, bufs, env, "array_str", "struct P { s: str, n: i64 }\nfn main() i64 {\n    let a: [2]str = alloc(16);\n    a[0] = \"xy\";\n    a[1] = \"z\";\n    if (a[0] == \"xy\") { return len(a[0]) + len(a[1]) + len(a) + sizeof(str); }\n    return 0;\n}\n", 13);
-        fv_case(st, bufs, env, "slice_str", "fn first(s: []str) str { return s[0]; }\nfn main() i64 {\n    let a: [2]str = alloc(16);\n    a[0] = \"xy\";\n    a[1] = \"z\";\n    let s: []str = a;\n    let t: []str = s[0..2];\n    t[1] = \"q\";\n    return len(t) + len(first(t)) + len(t[1]);\n}\n", 5);
-        fv_case(st, bufs, env, "slice_str_field", "struct P { xs: []str }\nfn main() i64 {\n    let a: [2]str = alloc(16);\n    a[0] = \"x\";\n    let s: []str = a;\n    let p: *P = alloc(16);\n    p.xs = s;\n    return len(p.xs) + len(p.xs[0]);\n}\n", 3);
+        fv_case(st, bufs, env, "array_str", "struct P { s: str, n: i64 }\nfn main() i64 {\n    var a: [2]str = [];\n    a[0] = \"xy\";\n    a[1] = \"z\";\n    if (a[0] == \"xy\") { return len(a[0]) + len(a[1]) + len(a) + sizeof(str); }\n    return 0;\n}\n", 13);
+        fv_case(st, bufs, env, "slice_str", "fn first(s: []str) str { return s[0]; }\nfn main() i64 {\n    var a: [2]str = [];\n    a[0] = \"xy\";\n    a[1] = \"z\";\n    let s = view_mut(a);\n    let t = s[0..2];\n    t[1] = \"q\";\n    return len(t) + len(first(t)) + len(t[1]);\n}\n", 5);
+        fv_case(st, bufs, env, "slice_str_field", "struct P { xs: []str }\nfn main() i64 {\n    var a: [2]str = [];\n    a[0] = \"x\";\n    let s: []str = a;\n    let p: *P = alloc(16);\n    p.xs = s;\n    return len(p.xs) + len(p.xs[0]);\n}\n", 3);
         fv_case(st, bufs, env, "string_lib", "include \"$RT\";\nfn main() i64 { let b = alloc(64); return zcr_str_concat(b, 64, \"hello, \", \"world\"); }\n", 12);
         fv_case(st, bufs, env, "postfix_member_call", "struct N { v: i64 }\nfn mk() *N { let n: *N = alloc(8); n.v = 42; return n; }\nfn main() i64 { return mk().v; }\n", 42);
         fv_flush(st, tc, env, bufs);
@@ -1375,9 +1375,9 @@ fn main(hp, sp) i64 {
         fv_case(st, bufs, env, "sizeof_const", "struct P { a: i64, b: i64 }\nconst N = sizeof(P);\nfn main() i64 {\n    let p: *P = alloc(N);\n    p.a = 4; p.b = 5;\n    return p.a + p.b + N;\n}\n", 25);
         fv_case(st, bufs, env, "width_literals", "fn main() i64 {\n    let a: u8 = 255;\n    let b: i8 = -128;\n    let c: u16 = 65535;\n    let d: i32 = -2147483648;\n    let e: bool = 1;\n    return a - 255 + b + 128 + c - 65535 + d + 2147483648 + e - 1;\n}\n", 0);
         fv_case(st, bufs, env, "width_unsafe", "fn main() i64 { unsafe { let a: u8 = 300; let b: bool = 2; return (a != 44) || (b != 1); } }\n", 0);
-        fv_case(st, bufs, env, "width_dynamic", "var g: u8 = 0;\nstruct P { b: u8, flag: bool }\nfn main() i64 {\n    var x: u8 = 0;\n    let n = 300;\n    let nb = 2;\n    x = n;\n    g = n;\n    let p: *P = alloc(16);\n    p.b = n;\n    p.flag = nb;\n    let a: [2]u8 = alloc(2);\n    a[0] = n;\n    return (x != 44) || (g != 44) || (p.b != 44) || (p.flag != 1) || (a[0] != 44);\n}\n", 0);
+        fv_case(st, bufs, env, "width_dynamic", "var g: u8 = 0;\nstruct P { b: u8, flag: bool }\nfn main() i64 {\n    var x: u8 = 0;\n    let n = 300;\n    let nb = 2;\n    x = n;\n    g = n;\n    let p: *P = alloc(16);\n    p.b = n;\n    p.flag = nb;\n    var a: [2]u8 = [];\n    a[0] = n;\n    return (x != 44) || (g != 44) || (p.b != 44) || (p.flag != 1) || (a[0] != 44);\n}\n", 0);
         fv_case(st, bufs, env, "width_function_boundary", "fn inspect(a: u8, b: i16, c: u32, d: bool) i64 {\n    return (a != 44) || (b != -1) || (c != 4294967295) || (d != 1);\n}\nfn from_narrow_arg(n: u8) []u8 {\n    if (n == 44) { return \"a\"; }\n    return \"\";\n}\nfn narrow_result(a: i64) i32 { return a; }\nfn main() i64 {\n    let n = 300;\n    let minus_one = 0 - 1;\n    let wide = 4294967295;\n    let s = from_narrow_arg(n);\n    return inspect(n, wide, minus_one, n) || (narrow_result(wide) != -1) || (len(s) != 1);\n}\n", 0);
-        fv_case(st, bufs, env, "width_signed_memory", "struct P { signed: i8, bits: []bool, addr: *bool }\nfn main() i64 {\n    let n = 255;\n    let p: *P = alloc(sizeof(P));\n    let a: [2]i8 = alloc(2);\n    let b: [2]bool = alloc(2);\n    let raw: *bool = alloc(8);\n    p.signed = n;\n    p.bits = b;\n    p.addr = raw;\n    a[0] = n;\n    p.bits[0] = n;\n    b[1] = 0;\n    if (p.addr != raw) { return 1; }\n    return (p.signed != -1) || (a[0] != -1) || (p.bits[0] != 1) || (b[1] != 0);\n}\n", 0);
+        fv_case(st, bufs, env, "width_signed_memory", "struct P { signed: i8, bits: []mut bool, addr: *bool }\nfn main() i64 {\n    let n = 255;\n    let p: *P = alloc(sizeof(P));\n    var a: [2]i8 = [];\n    var b: [2]bool = [];\n    let raw: *bool = alloc(8);\n    p.signed = n;\n    p.bits = view_mut(b);\n    p.addr = raw;\n    a[0] = n;\n    p.bits[0] = n;\n    b[1] = 0;\n    if (p.addr != raw) { return 1; }\n    return (p.signed != -1) || (a[0] != -1) || (p.bits[0] != 1) || (b[1] != 0);\n}\n", 0);
         fv_case(st, bufs, env, "width_compound_values", "fn get() u8 { return 255; }\nfn main() i64 {\n    let n = 65537;\n    let y: u16 = n;\n    var x = get();\n    var z: bool = 0;\n    x = x + 1;\n    z = 0 - 2;\n    return (y != 1) || (x != 0) || (z != 1) || (get() + 1 != 256);\n}\n", 0);
         fv_flush(st, tc, env, bufs);
     }
@@ -1385,24 +1385,24 @@ fn main(hp, sp) i64 {
     if (run2 != 0) {
         tst_out("[3b13] 16/32-bit elements and fields: stride, layout, bounds and signedness\n");
         var c = 0;
-        fv_case(st, bufs, env, "width_16_array", "fn main() i64 {\n    let a: [4]i16 = alloc(sizeof([4]i16));\n    let raw: *u16 = ptr(a);\n    let n = 65535;\n    a[0] = 99; a[3] = 77;\n    a[1] = -32768; a[2] = n;\n    if (a[0] != 99 || a[3] != 77) { return 1; }\n    if (a[1] != -32768 || raw[1] != 32768 || a[2] != -1) { return 2; }\n    raw[1] = 65535;\n    return (a[1] != -1) || (get8(raw + 3) != 255) || (raw[2] != 65535);\n}\n", 0);
+        fv_case(st, bufs, env, "width_16_array", "fn main() i64 {\n    var a: [4]i16 = [];\n    let raw: *u16 = ptr(a);\n    let n = 65535;\n    a[0] = 99; a[3] = 77;\n    a[1] = -32768; a[2] = n;\n    if (a[0] != 99 || a[3] != 77) { return 1; }\n    if (a[1] != -32768 || raw[1] != 32768 || a[2] != -1) { return 2; }\n    raw[1] = 65535;\n    return (a[1] != -1) || (get8(raw + 3) != 255) || (raw[2] != 65535);\n}\n", 0);
         fv_case(st, bufs, env, "width_32_pointer", "fn main() i64 {\n    let p: *i32 = alloc(16);\n    let q: *u32 = p;\n    let r: **i32 = alloc(16);\n    let n = 4294967297;\n    r[0] = p; r[1] = p;\n    q[0] = 4294967295; q[3] = n;\n    p[2] = -2147483648; r[1][1] = 17;\n    if (q[0] != 4294967295 || p[0] != -1 || p[1] != 17) { return 1; }\n    return (p[2] != -2147483648) || (q[2] != 2147483648) || (q[3] != 1);\n}\n", 0);
-        fv_case(st, bufs, env, "width_16_slice", "fn tail(s: []u16) []u16 { return s[1..len(s)]; }\nfn main() i64 {\n    let a: [4]u16 = alloc(sizeof([4]u16));\n    let v: []u16 = a;\n    let n = 65578;\n    v[1] = 65535; v[2] = 7;\n    let middle = a[1..4][0..2];\n    middle[1] = n;\n    if (ptr(middle) != ptr(a) + 2 || len(middle) != 2) { return 1; }\n    if (tail(v)[0] != 65535 || tail(v)[1] != 42) { return 2; }\n    return (a[1..3][1] != 42) || (len(tail(v)) != 3);\n}\n", 0);
-        fv_case(st, bufs, env, "width_32_slice_field", "struct View { count: u16, data: []i32, raw: *i32 }\nfn get(v: *View) []i32 { v.count = v.count + 1; return v.data; }\nfn main() i64 {\n    let a: [3]i32 = alloc(12);\n    let v: *View = alloc(sizeof(View));\n    v.count = 0; v.data = a[1..3]; v.raw = ptr(a);\n    let n = 4294967295;\n    v.raw[0] = 42; v.data[1] = n;\n    get(v)[0] = -2147483648;\n    for (var i = 0; i < 1; get(v)[1] = n) { i = i + 1; }\n    if (sizeof(View) != 32 || v.count != 2 || len(v.data) != 2) { return 1; }\n    if (v.data[1] != -1 || v.data[0] != -2147483648) { return 2; }\n    return (a[0] != 42) || (v.raw[1] != -2147483648) || (a[2] != -1);\n}\n", 0);
+        fv_case(st, bufs, env, "width_16_slice", "fn tail(s: []u16) []u16 { return s[1..len(s)]; }\nfn main() i64 {\n    var a: [4]u16 = [];\n    let v = view_mut(a);\n    let n = 65578;\n    v[1] = 65535; v[2] = 7;\n    let middle = view_mut(a)[1..4][0..2];\n    middle[1] = n;\n    if (ptr(middle) != ptr(a) + 2 || len(middle) != 2) { return 1; }\n    if (tail(v)[0] != 65535 || tail(v)[1] != 42) { return 2; }\n    return (a[1..3][1] != 42) || (len(tail(v)) != 3);\n}\n", 0);
+        fv_case(st, bufs, env, "width_32_slice_field", "struct View { count: u16, data: []mut i32, raw: *i32 }\nfn get(v: *View, data: []mut i32) []mut i32 { v.count = v.count + 1; return data; }\nfn main() i64 {\n    var a: [3]i32 = [];\n    let v: *View = alloc(sizeof(View));\n    v.count = 0; v.data = view_mut(a)[1..3]; v.raw = ptr(a);\n    let n = 4294967295;\n    v.raw[0] = 42; v.data[1] = n;\n    get(v,v.data)[0] = -2147483648;\n    for (var i = 0; i < 1; get(v,v.data)[1] = n) { i = i + 1; }\n    if (sizeof(View) != 32 || v.count != 2 || len(v.data) != 2) { return 1; }\n    if (v.data[1] != -1 || v.data[0] != -2147483648) { return 2; }\n    return (a[0] != 42) || (v.raw[1] != -2147483648) || (a[2] != -1);\n}\n", 0);
         fv_case(st, bufs, env, "width_mixed_layout", "struct Record { a: u8, b: i16, c: u32, d: u16, e: i32 }\nfn main() i64 {\n    let p: *Record = alloc(sizeof(Record));\n    let n = 65535;\n    p.e = -2147483648; p.d = 65535; p.c = 4294967295; p.b = n; p.a = 11;\n    if (sizeof(Record) != 16 || p.a != 11 || p.b != -1 || p.c != 4294967295) { return 1; }\n    if (p.d != 65535 || p.e != -2147483648) { return 2; }\n    return (get8(p + 2) != 255) || (get8(p + 4) != 255) || (get8(p + 8) != 255) || (get8(p + 15) != 128);\n}\n", 0);
-        c = fv_case(st, bufs, env, "width_16_store_oob", "fn main() i64 {\n    let a: [4]u16 = alloc(8);\n    a[1..3][2] = 42;\n    return 0;\n}\n", 1);
+        c = fv_case(st, bufs, env, "width_16_store_oob", "fn main() i64 {\n    var a: [4]u16 = [];\n    view_mut(a)[1..3][2] = 42;\n    return 0;\n}\n", 1);
         fv_expect(bufs, c, "index out of bounds", "width_16_store_oob: trap at the view boundary");
-        c = fv_case(st, bufs, env, "width_32_load_oob", "fn main() i64 {\n    let a: [4]u32 = alloc(16);\n    let s: []u32 = a[1..3];\n    return s[-1];\n}\n", 1);
+        c = fv_case(st, bufs, env, "width_32_load_oob", "fn main() i64 {\n    var a: [4]u32 = [];\n    let s: []u32 = a[1..3];\n    return s[-1];\n}\n", 1);
         fv_expect(bufs, c, "index out of bounds", "width_32_load_oob: trap at the view boundary");
         fv_flush(st, tc, env, bufs);
     }
 
     if (run2 != 0) {
         tst_out("[3b14] Local array initializers: typed stores, order, zeroing and bounds\n");
-        fv_case(st, bufs, env, "array_order", "fn next(s: []i16) i16 { s[0] = s[0] + 1; return s[0]; }\nfn main() i64 {\n    let seq: [1]i16 = [];\n    let a: [3]i16 = [next(seq), next(seq), next(seq),];\n    return seq[0] != 3 || a[0] != 1 || a[1] != 2 || a[2] != 3;\n}\n", 0);
-        fv_case(st, bufs, env, "array_zero", "fn main() i64 {\n    for (var j = 0; j < 3; j = j + 1) {\n        let buf: [4096]u8 = [];\n        if (buf[0] != 0 || buf[2026] != 0 || buf[4095] != 0) { return 1; }\n        buf[0] = 1; buf[2026] = 2; buf[4095] = 3;\n    }\n    return 0;\n}\n", 0);
+        fv_case(st, bufs, env, "array_order", "fn next(s: []mut i16) i16 { s[0] = s[0] + 1; return s[0]; }\nfn main() i64 {\n    var seq: [1]i16 = [];\n    let a: [3]i16 = [next(view_mut(seq)), next(view_mut(seq)), next(view_mut(seq)),];\n    return seq[0] != 3 || a[0] != 1 || a[1] != 2 || a[2] != 3;\n}\n", 0);
+        fv_case(st, bufs, env, "array_zero", "fn main() i64 {\n    for (var j = 0; j < 3; j = j + 1) {\n        var buf: [4096]u8 = [];\n        if (buf[0] != 0 || buf[2026] != 0 || buf[4095] != 0) { return 1; }\n        buf[0] = 1; buf[2026] = 2; buf[4095] = 3;\n    }\n    return 0;\n}\n", 0);
         fv_case(st, bufs, env, "array_mixed", "fn main() i64 {\n    let n = 65535;\n    let a: [2]i16 = [-32768, n];\n    let b: [2]u32 = [4294967295, 0];\n    let f: [3]bool = [n, 0, 1];\n    return a[0] != -32768 || a[1] != -1 || b[0] != 4294967295 || b[1] != 0 || f[0] != 1 || f[1] || !f[2];\n}\n", 0);
-        fv_case(st, bufs, env, "array_alias", "fn main() i64 {\n    var a: [2]i64 = [42, 1];\n    let b: [2]i64 = a;\n    let v: []i64 = b;\n    let other: [2]i64 = [];\n    a = other;\n    a[1] = 9; v[1] = 2;\n    return b[0] != 42 || b[1] != 2 || other[0] != 0 || other[1] != 9;\n}\n", 0);
+        fv_case(st, bufs, env, "writable_array_view", "fn main() i64 {\n    var a: [2]i64 = [42, 1];\n    let rw = view_mut(a);\n    let ro: []i64 = rw;\n    rw[1] = 2;\n    return a[0] != 42 || ro[1] != 2;\n}\n", 0);
         fv_case(st, bufs, env, "array_strings", "fn main() i64 {\n    let names: [3]str = [\"Ada\", 0, \"Zincar\"];\n    let s: []str = names;\n    let z: [2]str = [];\n    return s[0] != \"Ada\" || len(s[1]) != 0 || s[2] != \"Zincar\" || len(z[1]) != 0;\n}\n", 0);
         fv_case(st, bufs, env, "array_shadow", "fn main() i64 {\n    let a = 21;\n    if (a == 21) {\n        let a: [2]i32 = [a, a * 2];\n        return a[0] != 21 || a[1] != 42;\n    }\n    return 1;\n}\n", 0);
         let c = fv_case(st, bufs, env, "array_oob", "fn main() i64 { let a: [3]u8 = [1, 2, 3]; return a[3]; }\n", 1);
@@ -1413,9 +1413,9 @@ fn main(hp, sp) i64 {
     if (run2 != 0) {
         tst_out("[3b15] Constant expressions in array bounds\n");
         fv_case(st, bufs, env, "bound_named", "const ITEMS = 3;\nfn main() i64 {\n    let a: [ITEMS]i16 = [-1, 30, 12];\n    let v: []i16 = a;\n    return len(v) != ITEMS || a[0] != -1 || a[1] + a[2] != 42;\n}\n", 0);
-        fv_case(st, bufs, env, "bound_arithmetic", "const CAP = 32;\nconst HEADER = 8;\nfn main() i64 {\n    let a: [HEADER + 2 * CAP]u8 = [];\n    a[71] = 42;\n    return len(a) != 72 || a[71] != 42 || a[0] != 0;\n}\n", 0);
+        fv_case(st, bufs, env, "bound_arithmetic", "const CAP = 32;\nconst HEADER = 8;\nfn main() i64 {\n    var a: [HEADER + 2 * CAP]u8 = [];\n    a[71] = 42;\n    return len(a) != 72 || a[71] != 42 || a[0] != 0;\n}\n", 0);
         fv_case(st, bufs, env, "bound_size", "struct Pair { a: u8, b: u32 }\nconst LEN = 3;\nconst TOTAL = sizeof([LEN + 1]i16);\nfn main() i64 {\n    let a: [sizeof(Pair) + TOTAL]u8 = [];\n    return len(a) != 16 || sizeof([sizeof([LEN]i16)]u32) != 24;\n}\n", 0);
-        fv_case(st, bufs, env, "bound_signature", "unsafe fn pass(a: [CAP]u8) [CAP+0]u8 { return a; }\nconst CAP = 2;\nfn main() i64 {\n    let a: [CAP]u8 = [8, 42];\n    unsafe {\n        let b: [CAP]u8 = pass(a);\n        return len(b) != 2 || b[1] != 42;\n    }\n    return 1;\n}\n", 0);
+        fv_case(st, bufs, env, "view_signature", "fn pass(a: []u8) []u8 { return a; }\nconst CAP = 2;\nfn main() i64 {\n    let a: [CAP]u8 = [8, 42];\n    let b = pass(a);\n    return len(b) != 2 || b[1] != 42;\n}\n", 0);
         fv_case(st, bufs, env, "bound_short", "fn main() i64 {\n    let a: [1 || (1/0)]i32 = [7];\n    return len(a) != 1 || a[0] != 7;\n}\n", 0);
         let c = fv_case(st, bufs, env, "bound_oob", "const N = 3;\nfn main() i64 { let a: [N*2]i32 = []; return a[6]; }\n", 1);
         fv_expect(bufs, c, "index out of bounds", "bound_oob: resolved length drives the checked index");
@@ -1598,7 +1598,7 @@ fn main(hp, sp) i64 {
         fv_expect_error(st, tc, env, bufs, scratch, negp, "index_untyped", "fn main() {\n    let p = 0;\n    return p[0];\n}\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "width_slice_result", "fn bytes() []u8 { return \"a\"; }\nfn main() i64 { let s: []i64 = bytes(); return len(s); }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "width_slice_argument", "fn words() []u16 { return 0; }\nfn use(s: []u32) i64 { return len(s); }\nfn main() i64 { return use(words()); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_i16_index", "fn main() i64 { let a: [2]i16 = alloc(4); a[0] = 32768; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_i16_index", "fn main() i64 { var a: [2]i16 = []; a[0] = 32768; return 0; }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "width_u32_member", "struct P { value: u32 }\nfn main() i64 { let p: *P = alloc(8); p.value = 4294967296; return 0; }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "member_untyped", "fn main() {\n    let p = 0;\n    return p.a;\n}\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "member_unknown", "struct S { a: i64 }\nfn main() {\n    let p: *S = 0;\n    return p.zz;\n}\n");
@@ -1621,11 +1621,11 @@ fn main(hp, sp) i64 {
         fv_expect_error(st, tc, env, bufs, scratch, negp, "type_assign", "fn main() i64 {\n    var s: str = \"abc\";\n    s = 42;\n    return 0;\n}\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "type_field", "struct P { s: str }\nfn main() i64 {\n    let p: *P = alloc(8);\n    p.s = 42;\n    return 0;\n}\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "type_field_chain", "struct A { s: str }\nstruct P { a: *A }\nfn main() i64 {\n    let p: *P = alloc(8);\n    let a: *A = alloc(8);\n    p.a = a;\n    p.a.s = 42;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_elem", "fn main() i64 {\n    let a: [4]i64 = alloc(32);\n    a[0] = \"abc\";\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_elem", "fn main() i64 {\n    let s: []u8 = alloc(4);\n    s[0] = \"x\";\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_array_str_elem", "fn main() i64 {\n    let a: [2]str = alloc(16);\n    a[0] = 42;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_str_elem", "fn main() i64 {\n    let a: [2]str = alloc(16);\n    let s: []str = a;\n    s[0] = 42;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_from_array", "fn main() i64 {\n    let a: [2]str = alloc(16);\n    let s: str = a;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_elem", "fn main() i64 {\n    var a: [4]i64 = [];\n    a[0] = \"abc\";\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_elem", "fn main() i64 {\n    var s_owner:[4]u8=[]; let s = view_mut(s_owner);\n    s[0] = \"x\";\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_array_str_elem", "fn main() i64 {\n    var a: [2]str = [];\n    a[0] = 42;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_str_elem", "fn main() i64 {\n    var a: [2]str = [];\n    let s = view_mut(a);\n    s[0] = 42;\n    return 0;\n}\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_from_array", "fn main() i64 {\n    var a: [2]str = [];\n    let s: str = a;\n    return 0;\n}\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "type_switch_str", "fn main() i64 {\n    let s = \"a\";\n    switch (s) {\n        case 1 { return 1; }\n    }\n    return 0;\n}\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "type_switch_case", "fn main() i64 {\n    let x = 1;\n    switch (x) {\n        case \"a\" { return 1; }\n    }\n    return 0;\n}\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_store", "fn main() i64 {\n    let s: str = \"abc\";\n    s[0] = 120;\n    return 0;\n}\n");
@@ -1654,8 +1654,8 @@ fn main(hp, sp) i64 {
         fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_negative", "fn main() i64 { return sizeof([-1]i32); }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_short_init", "const N = 4;\nfn main() i64 { let a: [N]i32 = [2, 3]; return 0; }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_forward", "const K = sizeof([N]i16);\nconst N = 2;\nfn main() i64 { return K; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_arg", "fn f(a: [NONE]i32) i64 { return 0; }\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_return", "fn f() [1 - 1]i32 { return 0; }\nfn main() i64 { return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_arg", "fn f() i64 { let a: [NONE]i32 = []; return 0; }\nfn main() i64 { return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_return", "fn f() i64 { let a: [1 - 1]i32 = []; return 0; }\nfn main() i64 { return 0; }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "array_short", "fn main() i64 { let a: [3]i16 = [1, 2]; return 0; }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "array_long", "fn main() i64 { let a: [1]u8 = [1, 2]; return 0; }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "array_width", "fn main() i64 { let a: [2]i16 = [0, 32768]; return 0; }\n");
@@ -1664,7 +1664,7 @@ fn main(hp, sp) i64 {
         fv_expect_error(st, tc, env, bufs, scratch, negp, "width_bind", "fn main() i64 { let x: u8 = 300; return 0; }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "width_bool", "fn main() i64 { let b: bool = 2; return 0; }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "width_field", "struct P { b: u8 }\nfn main() i64 { let p: *P = alloc(8); p.b = 300; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_elem", "fn main() i64 { let a: [2]u8 = alloc(2); a[0] = 300; return 0; }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_elem", "fn main() i64 { var a: [2]u8 = []; a[0] = 300; return 0; }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "width_ret", "fn f() u8 { return 300; }\nfn main() i64 { return f(); }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "width_arg", "fn f(x: u8) i64 { return x; }\nfn main() i64 { return f(300); }\n");
         fv_expect_error(st, tc, env, bufs, scratch, negp, "width_global", "var g: u8 = 300;\nfn main() i64 { return 0; }\n");

@@ -1,6 +1,10 @@
 # Memory model ADR — from "raw i64" to "checked"
 
-> Status: **Phase 1 (a) + Phase 2 (b) implemented** (2026-12: `[N]T`/`[]T` index and range
+> Historical decision record. For current fixed array ownership, read-only/writable
+> views and return provenance, see [the language specification](v0.md#318-array-views-t-and-mut-t).
+> This record describes the older aliasing model, not current array assignment rules.
+
+> Status at the time of this record: **Phase 1 (a) + Phase 2 (b) implemented** (2026-12: `[N]T`/`[]T` index and range
 > checks, slices, `ptr`, slice fields, slice returns); **the unsafe boundary is implemented** (`--safe` +
 > `unsafe fn` / `unsafe { ... }`). A safe function's arguments cannot be `*T` / `[N]T`;
 > the region/arena library prototype is in `lib/region.zcr`, `lib/vec.zcr`, `spec/safe-alloc.md`.

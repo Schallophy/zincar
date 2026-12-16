@@ -17,9 +17,9 @@
 const REGION_HDR = 32;
 
 // Two kinds of trap: the slice-returning one uses an out-of-range interval, the i64-returning one a negative index.
-fn region_fail_u8() []u8 {
-    let s: []u8 = "region";
-    return s[1..0];
+// Trap without manufacturing write authority from an immutable literal.
+fn region_fail_u8(buf: []mut u8) []mut u8 {
+    return buf[1..0];
 }
 
 fn region_fail_i64() i64 {
@@ -28,9 +28,9 @@ fn region_fail_i64() i64 {
 }
 
 // Initialize the header and return the same slice as the handle. Traps if the buffer is smaller than the header.
-fn region_init(buf: []u8) []u8 {
+fn region_init(buf: []mut u8) []mut u8 {
     if (len(buf) < REGION_HDR) {
-        return region_fail_u8();
+        return region_fail_u8(buf);
     }
     unsafe {
         put64(ptr(buf), 0);
@@ -40,9 +40,9 @@ fn region_init(buf: []u8) []u8 {
 }
 
 // Carve n bytes (runtime length) out of r. Returns a view of r on success, traps on failure.
-fn region_alloc(r: []u8, n: i64) []u8 {
+fn region_alloc(r: []mut u8, n: i64) []mut u8 {
     if (len(r) < REGION_HDR) {
-        return region_fail_u8();
+        return region_fail_u8(r);
     }
     var used = 0;
     var cap = 0;
@@ -51,10 +51,10 @@ fn region_alloc(r: []u8, n: i64) []u8 {
         cap = get64(ptr(r) + 8);
     }
     if (n < 0 || used < 0 || cap < used || cap > len(r) - REGION_HDR) {
-        return region_fail_u8();
+        return region_fail_u8(r);
     }
     if (cap - used < n) {
-        return region_fail_u8();
+        return region_fail_u8(r);
     }
     let start = REGION_HDR + used;
     let end = start + n;
@@ -64,7 +64,7 @@ fn region_alloc(r: []u8, n: i64) []u8 {
     return r[start..end];
 }
 
-fn region_used(r: []u8) i64 {
+fn region_used(r: []mut u8) i64 {
     if (len(r) < REGION_HDR) {
         return region_fail_i64();
     }
@@ -74,7 +74,7 @@ fn region_used(r: []u8) i64 {
     return 0;
 }
 
-fn region_capacity(r: []u8) i64 {
+fn region_capacity(r: []mut u8) i64 {
     if (len(r) < REGION_HDR) {
         return region_fail_i64();
     }
@@ -84,12 +84,12 @@ fn region_capacity(r: []u8) i64 {
     return 0;
 }
 
-fn region_remaining(r: []u8) i64 {
+fn region_remaining(r: []mut u8) i64 {
     return region_capacity(r) - region_used(r);
 }
 
 // Reclaim all the data. Old slices are not invalidated; using one after reset is an alias.
-fn region_reset(r: []u8) {
+fn region_reset(r: []mut u8) {
     if (len(r) < REGION_HDR) {
         let z = region_fail_i64();
         return;

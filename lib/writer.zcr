@@ -20,7 +20,7 @@ fn wr_fail() i64 {
     return 0;
 }
 
-fn wr_ok(w: []u8) i64 {
+fn wr_ok(w: []mut u8) i64 {
     if (len(w) < WR_HDR + 1) { return 0; }
     var cap = 0;
     var n = 0;
@@ -34,7 +34,7 @@ fn wr_ok(w: []u8) i64 {
 }
 
 // Initialize w's header. The data capacity is len(w)-WR_HDR; a zero return means success.
-fn wr_init(w: []u8, fd: i64) i64 {
+fn wr_init(w: []mut u8, fd: i64) i64 {
     if (len(w) < WR_HDR + 1) { return wr_fail(); }
     unsafe {
         put64(ptr(w) + 0, fd);
@@ -44,26 +44,26 @@ fn wr_init(w: []u8, fd: i64) i64 {
     return 0;
 }
 
-fn wr_fd(w: []u8) i64 {
+fn wr_fd(w: []mut u8) i64 {
     if (wr_ok(w) == 0) { return wr_fail(); }
     unsafe { return get64(ptr(w) + 0); }
     return 0;
 }
 
-fn wr_capacity(w: []u8) i64 {
+fn wr_capacity(w: []mut u8) i64 {
     if (wr_ok(w) == 0) { return wr_fail(); }
     unsafe { return get64(ptr(w) + 8); }
     return 0;
 }
 
-fn wr_len(w: []u8) i64 {
+fn wr_len(w: []mut u8) i64 {
     if (wr_ok(w) == 0) { return wr_fail(); }
     unsafe { return get64(ptr(w) + 16); }
     return 0;
 }
 
 // Write the buffered bytes and reset the length. The short-write loop lives in zcr_write_n.
-fn wr_flush(w: []u8) {
+fn wr_flush(w: []mut u8) {
     if (wr_ok(w) == 0) {
         let z = wr_fail();
         return;
@@ -86,7 +86,7 @@ fn wr_flush(w: []u8) {
     unsafe { put64(ptr(w) + 16, 0); }
 }
 
-fn wr_byte(w: []u8, c: i64) {
+fn wr_byte(w: []mut u8, c: i64) {
     if (wr_ok(w) == 0) {
         let z = wr_fail();
         return;
@@ -106,7 +106,7 @@ fn wr_byte(w: []u8, c: i64) {
 
 // Internal raw append. Kept unsafe because it takes an address; the safe wrappers
 // build the pointer from a slice or a str.
-unsafe fn wr_raw(w: []u8, src: *u8, total: i64) {
+unsafe fn wr_raw(w: []mut u8, src: *u8, total: i64) {
     if (wr_ok(w) == 0) {
         let z = wr_fail();
         return;
@@ -131,13 +131,14 @@ unsafe fn wr_raw(w: []u8, src: *u8, total: i64) {
 }
 
 // Append a byte slice, flushing whenever the buffer fills.
-fn wr_bytes(w: []u8, s: []u8) {
+fn wr_bytes(w: []mut u8, s: []u8) {
     let total = len(s);
     if (total == 0) { return; }
-    unsafe { wr_raw(w, ptr(s), total); }
+    var i = 0;
+    while (i < total) { wr_byte(w, s[i]); i = i + 1; }
 }
 
-fn wr_str(w: []u8, s: str) {
+fn wr_str(w: []mut u8, s: str) {
     if (s == 0) { return; }
     var n = 0;
     unsafe { n = zcr_strlen(s); }
@@ -146,7 +147,7 @@ fn wr_str(w: []u8, s: str) {
 }
 
 // Signed decimal, including the i64 minimum.
-fn wr_num(w: []u8, v: i64) {
+fn wr_num(w: []mut u8, v: i64) {
     if (wr_ok(w) == 0) {
         let z = wr_fail();
         return;

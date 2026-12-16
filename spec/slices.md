@@ -1,5 +1,10 @@
 # Slice `[]T` design (tier (b) of the memory-model ADR)
 
+> Historical design record. For current ownership, readonly/writable views, and
+> migration, see [spec/v0.md §3.18](v0.md#318-array-views-t-and-mut-t). The
+> representation below is shared by both types; old mutability examples are
+> not the current language contract.
+
 > Status: **the v2 subset is implemented (IMPLEMENTED, 2026-12)**. It corresponds to
 > section 4 (b) of [`spec/memory-model.md`](memory-model.md): a `(ptr,len)` value; the goal is to make
 > the length travel with the pointer instead of relying on hand-passed conventions such as `st.n` / `wl` / `cap`.

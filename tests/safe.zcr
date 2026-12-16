@@ -298,21 +298,21 @@ fn main(hp, sp) i64 {
 
     // Run this one independently too: batching can leave stale scope depths.
     sf_run_case(st, z1, zas, env, tflag, scratch, "bound_arithmetic", 0,
-        "const CAP = 32;\nconst HEADER = 8;\nfn main() i64 {\n    let a: [HEADER + 2 * CAP]u8 = [];\n    a[71] = 42;\n    return len(a) != 72 || a[71] != 42 || a[0] != 0;\n}\n");
+        "const CAP = 32;\nconst HEADER = 8;\nfn main() i64 {\n    var a: [HEADER + 2 * CAP]u8 = [];\n    a[71] = 42;\n    return len(a) != 72 || a[71] != 42 || a[0] != 0;\n}\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "bound_size", 0,
         "struct Pair { a: u8, b: u32 }\nconst LEN = 3;\nconst TOTAL = sizeof([LEN + 1]i16);\nfn main() i64 {\n    let a: [sizeof(Pair) + TOTAL]u8 = [];\n    return len(a) != 16 || sizeof([sizeof([LEN]i16)]u32) != 24;\n}\n");
-    sf_run_case(st, z1, zas, env, tflag, scratch, "bound_signature", 0,
-        "unsafe fn pass(a: [CAP]u8) [CAP+0]u8 { return a; }\nconst CAP = 2;\nfn main() i64 {\n    let a: [CAP]u8 = [8, 42];\n    unsafe {\n        let b: [CAP]u8 = pass(a);\n        return len(b) != 2 || b[1] != 42;\n    }\n    return 1;\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "view_signature", 0,
+        "fn pass(a: []u8) []u8 { return a; }\nconst CAP = 2;\nfn main() i64 {\n    let a: [CAP]u8 = [8, 42];\n    let b = pass(a);\n    return len(b) != 2 || b[1] != 42;\n}\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "array_shadow", 42,
         "fn main() i64 { let a = 21; if (a == 21) { let a: [2]i32 = [a, a*2]; return a[1]; } return 1; }\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "array_order", 0,
-        "fn next(s: []i16) i16 { s[0] = s[0] + 1; return s[0]; }\nfn main() i64 {\n    let seq: [1]i16 = [];\n    let a: [3]i16 = [next(seq), next(seq), next(seq),];\n    return seq[0] != 3 || a[0] != 1 || a[1] != 2 || a[2] != 3;\n}\n");
+        "fn next(s: []mut i16) i16 { s[0] = s[0] + 1; return s[0]; }\nfn main() i64 {\n    var seq: [1]i16 = [];\n    let a: [3]i16 = [next(view_mut(seq)), next(view_mut(seq)), next(view_mut(seq)),];\n    return seq[0] != 3 || a[0] != 1 || a[1] != 2 || a[2] != 3;\n}\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "array_zero", 0,
-        "fn main() i64 {\n    for (var j = 0; j < 3; j = j + 1) {\n        let buf: [4096]u8 = [];\n        if (buf[0] != 0 || buf[2026] != 0 || buf[4095] != 0) { return 1; }\n        buf[0] = 1; buf[2026] = 2; buf[4095] = 3;\n    }\n    return 0;\n}\n");
+        "fn main() i64 {\n    for (var j = 0; j < 3; j = j + 1) {\n        var buf: [4096]u8 = [];\n        if (buf[0] != 0 || buf[2026] != 0 || buf[4095] != 0) { return 1; }\n        buf[0] = 1; buf[2026] = 2; buf[4095] = 3;\n    }\n    return 0;\n}\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "array_mixed", 0,
         "fn main() i64 {\n    let n = 65535;\n    let a: [2]i16 = [-32768, n];\n    let b: [2]u32 = [4294967295, 0];\n    let f: [3]bool = [n, 0, 1];\n    return a[0] != -32768 || a[1] != -1 || b[0] != 4294967295 || b[1] != 0 || f[0] != 1 || f[1] || !f[2];\n}\n");
-    sf_run_case(st, z1, zas, env, tflag, scratch, "array_alias", 0,
-        "fn main() i64 {\n    var a: [2]i64 = [42, 1];\n    let b: [2]i64 = a;\n    let v: []i64 = b;\n    let other: [2]i64 = [];\n    a = other;\n    a[1] = 9; v[1] = 2;\n    return b[0] != 42 || b[1] != 2 || other[0] != 0 || other[1] != 9;\n}\n");
+    sf_run_case(st, z1, zas, env, tflag, scratch, "writable_array_view", 0,
+        "fn main() i64 {\n    var a: [2]i64 = [42, 1];\n    let rw = view_mut(a);\n    let ro: []i64 = rw;\n    rw[1] = 2;\n    return a[0] != 42 || ro[1] != 2;\n}\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "array_strings", 0,
         "fn main() i64 {\n    let names: [3]str = [\"Ada\", 0, \"Zincar\"];\n    let s: []str = names;\n    let z: [2]str = [];\n    return s[0] != \"Ada\" || len(s[1]) != 0 || s[2] != \"Zincar\" || len(z[1]) != 0;\n}\n");
 
@@ -328,15 +328,15 @@ fn main(hp, sp) i64 {
     sf_run_case(st, z1, zas, env, tflag, scratch, "safe_slice", 195,
         "fn sum(s: []u8) i64 {\n    var r = 0;\n    for (var i = 0; i < len(s); i = i + 1) { r = r + s[i]; }\n    return r;\n}\nfn main() i64 { let s: []u8 = \"ab\"; return sum(s); }\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "safe_i16_slice", 0,
-        "fn first(s: []i16) i64 { return s[0]; }\nfn main() i64 {\n    var s: []i16 = 0;\n    unsafe { let a: [3]i16 = alloc(6); s = a; }\n    s[1] = -312;\n    return first(s[1..3]) + 312;\n}\n");
+        "fn first(s: []i16) i64 { return s[0]; }\nfn main() i64 {\n    var a: [3]i16 = [];\n    let s = view_mut(a);\n    s[1] = -312;\n    return first(s[1..3]) + 312;\n}\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "safe_null_ptr", 7,
         "fn main() i64 { var p: *u8 = 0; p = 0; if (p == 0) { return 7; } return 0; }\n");
 
     sf_run_case(st, z1, zas, env, tflag, scratch, "safe_unsafe_block", 7,
-        "fn main() i64 {\n    var r = 0;\n    unsafe { let s: []u8 = alloc(4); s[0] = 7; r = s[0]; }\n    return r;\n}\n");
+        "fn main() i64 {\n    var r = 0;\n    unsafe { let s: []mut u8 = view_mut(alloc(4)); s[0] = 7; r = s[0]; }\n    return r;\n}\n");
 
     sf_run_case(st, z1, zas, env, tflag, scratch, "safe_unsafe_fn", 4,
-        "unsafe fn raw() []u8 { return alloc(4); }\nfn main() i64 { var r = 0; unsafe { let s: []u8 = raw(); r = len(s); } return r; }\n");
+        "unsafe fn raw(s: []u8) []u8 { return s; }\nfn main() i64 { let a:[4]u8=[]; var r=0; unsafe { r=len(raw(a)); } return r; }\n");
 
     sf_run_case(st, z1, zas, env, tflag, scratch, "safe_syscall", 0,
         "fn main() i64 { unsafe { sys_write(1, \"x\", 1); } return 0; }\n");
@@ -356,10 +356,8 @@ fn main(hp, sp) i64 {
         "fn lit() []u8 { return \"abc\"; }\nfn main() i64 { let r = lit(); return len(r); }\n");
     sf_run_case(st, z1, zas, env, tflag, scratch, "safe_slice_call_return", 4,
         "fn inner(s: []u8) []u8 { return s; }\nfn outer(s: []u8) []u8 { return inner(s); }\nfn main() i64 { let r = outer(\"abcd\"); return len(r); }\n");
-    // unsafe { ... } stays the explicit escape hatch. len() only reads the length; the dangling
-    // bytes are not touched.
-    sf_run_case(st, z1, zas, env, tflag, scratch, "safe_unsafe_return_escape", 4,
-        "fn raw() []u8 {\n    unsafe { let a: []u8 = alloc(4); return a; }\n}\nfn main() i64 { let r = raw(); return len(r); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "unsafe_local_view_return", "points into this function's own alloc",
+        "unsafe fn raw() []u8 { let a: [4]u8 = []; return a; }\nfn main() { return 0; }\n");
     // Return a tagged value through another call. The tag is the third
     // declared variant; the selector and both payloads must run once.
     sf_run_case(st, z1, zas, env, tflag, scratch, "enum_order", 42,
@@ -452,27 +450,27 @@ fn main(hp, sp) i64 {
     sf_reject(st, z1, env, tflag, scratch, "enum_arm_escape", "points into this function's own alloc",
         "enum R { P(*u8) } fn f() *u8 { var p:*u8=0; unsafe {p=alloc(8);} match (R.P(p)) { case P(x) { return x; } } }\nfn main() { return 0; }\n");
 
-    sf_reject(st, z1, env, tflag, scratch, "bound_raw_param", "is a raw pointer/array",
+    sf_reject(st, z1, env, tflag, scratch, "bound_raw_param", "cannot take fixed array ownership",
         "const N = 4;\nfn take(a: [N]u8) i64 { return len(a); }\nfn main() i64 { return 0; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "bound_alias_escape", "points into this function's own alloc",
+    sf_reject(st, z1, env, tflag, scratch, "bound_alias_escape", "fixed array is not a scalar",
         "const N = 2;\nfn leak() []u8 { let a: [2 * N]u8 = []; let b: [4]u8 = a; return b; }\nfn main() i64 { return 0; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "bound_resize", "reinterpret as fixed array",
+    sf_reject(st, z1, env, tflag, scratch, "bound_resize", "fixed array is not a scalar",
         "const N = 2;\nfn main() i64 { let a: [N]u8 = []; let b: [N+1]u8 = a; return b[N]; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "array_int", "reinterpret as fixed array",
+    sf_reject(st, z1, env, tflag, scratch, "array_int", "fixed array ownership cannot be copied",
         "fn main() i64 { let a: [4]i16 = 1; return a[0]; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "array_null", "reinterpret as fixed array",
+    sf_reject(st, z1, env, tflag, scratch, "array_null", "fixed array ownership cannot be copied",
         "fn main() i64 { let a: [4]i16 = 0; return a[0]; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "array_resize", "reinterpret as fixed array",
+    sf_reject(st, z1, env, tflag, scratch, "array_resize", "fixed array is not a scalar",
         "fn main() i64 { let a: [2]u8 = []; let b: [4]u8 = a; return b[3]; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "array_widen", "reinterpret as fixed array",
+    sf_reject(st, z1, env, tflag, scratch, "array_widen", "fixed array is not a scalar",
         "fn main() i64 { let a: [2]u8 = []; let b: [2]i64 = a; return b[1]; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "array_rebind", "reinterpret as fixed array",
+    sf_reject(st, z1, env, tflag, scratch, "array_rebind", "fixed array ownership cannot be copied",
         "fn main() i64 { var a: [2]i16 = []; a = 0; return a[0]; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "array_raw_ret", "cannot return a raw array",
+    sf_reject(st, z1, env, tflag, scratch, "array_raw_ret", "cannot return fixed array ownership",
         "fn fake() [3]u8 { return 0; }\nfn main() i64 { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "array_escape", "points into this function's own alloc",
         "fn leak() []i16 { let a: [2]i16 = [2, 4]; return a[1..2]; }\nfn main() i64 { return 0; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "array_alias_escape", "points into this function's own alloc",
+    sf_reject(st, z1, env, tflag, scratch, "array_alias_escape", "fixed array is not a scalar",
         "fn leak() []u8 { let a: [4]u8 = []; let b: [4]u8 = a; return b; }\nfn main() i64 { return 0; }\n");
 
     sf_reject(st, z1, env, tflag, scratch, "slice_string_view", "cannot view",
@@ -493,9 +491,9 @@ fn main(hp, sp) i64 {
     sf_reject(st, z1, env, tflag, scratch, "reject_ptr", "raw pointer subscript",
         "fn main() i64 { let s: []u8 = \"x\"; return ptr(s)[0]; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_get", "raw built-in",
-        "fn getp() *u8 { unsafe { let s: []u8 = \"x\"; return ptr(s); } }\nfn main() i64 { let p = getp(); return get64(p); }\n");
+        "fn getp() *u8 { unsafe { return alloc(4); } }\nfn main() i64 { let p = getp(); return get64(p); }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_raw_index", "raw pointer subscript",
-        "fn getp() *u8 { unsafe { let s: []u8 = \"x\"; return ptr(s); } }\nfn main() i64 { let p = getp(); return p[0]; }\n");
+        "fn getp() *u8 { unsafe { return alloc(4); } }\nfn main() i64 { let p = getp(); return p[0]; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_raw_i32", "raw pointer subscript",
         "fn main() i64 { let p: *i32 = 0; return p[0]; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_member", "struct member access",
@@ -524,14 +522,14 @@ fn main(hp, sp) i64 {
         "fn main() i64 { var s: str = \"abc\"; s = 42; return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_safe_ptr_param", "raw pointer/array",
         "fn take(p: *u8) i64 { return 0; }\nfn main() i64 { return 0; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "reject_safe_array_param", "raw pointer/array",
+    sf_reject(st, z1, env, tflag, scratch, "reject_safe_array_param", "cannot take fixed array ownership",
         "fn take(a: [4]i64) i64 { return 0; }\nfn main() i64 { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_unsafe_ptr_call", "unsafe function",
         "unsafe fn raw(p: *u8) i64 { return 0; }\nfn main() i64 { return raw(0); }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_return_raw_addr", "points into this function's own alloc",
         "fn leak() i64 { var p = 0; unsafe { p = alloc(40); } let alias = p; return alias + 8; }\nfn main() i64 { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_return_ptr", "points into this function's own alloc",
-        "fn leak() *u8 { var p: *u8 = 0; unsafe { let s: []u8 = alloc(4); p = ptr(s); } return p; }\nfn main() i64 { return 0; }\n");
+        "fn leak() *u8 { var p: *u8 = 0; unsafe { let s = view_mut(alloc(4)); p = ptr(s); } return p; }\nfn main() i64 { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_return_borrow_call", "points into this function's own alloc",
         "fn same(s: []u8) []u8 { return s; }\nfn leak() []u8 { var s: []u8 = 0; unsafe { s = alloc(4); } return same(s); }\nfn main() i64 { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_global_raw_addr", "storing an address from this function's own alloc",
@@ -595,13 +593,6 @@ fn main(hp, sp) i64 {
         sf_compile(st, z1, env, tflag, scratch, ss, "--safe", "--opt",
             "--safe and --opt can be combined",
             "--safe --opt failed");
-    }
-    {
-        let fr = alloc(1024);
-        sf_path(fr, scratch, "reject_return_alloc", ".zcr");
-        sf_compile(st, z1, env, tflag, scratch, fr, 0, 0,
-            "Without --safe, a frame slice may still be returned (the rule is opt-in)",
-            "default mode incorrectly applied the frame rule");
     }
 
     return tst_summary(st, "S11");

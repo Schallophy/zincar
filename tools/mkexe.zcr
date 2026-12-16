@@ -156,7 +156,8 @@ fn mk_digest(chain, filename, src, n, digest) {
 }
 
 fn mk_scan(st, src, cwd) i64 {
-    let buf: []u8 = alloc(MK_BUF);
+    var buf_storage: [MK_BUF]u8 = [];
+    let buf = view_mut(buf_storage);
     let file = alloc(MK_PATH);
     let blk = alloc(16);
     let directive = alloc(16);
@@ -203,7 +204,8 @@ fn mk_scan(st, src, cwd) i64 {
 
 // The scanner uses breadth-first order and the loader uses depth-first order.
 fn mk_receipt_matches(st, receipt: str) i64 {
-    let got: []u8 = alloc(SD_RECEIPT_WIRE);
+    var got_storage: [SD_RECEIPT_WIRE]u8 = [];
+    let got = view_mut(got_storage);
     let count = get64(st + 8);
     if (sd_receipt_size(ptr(got), fl_get(receipt, got)) != count * SD_RECEIPT_RECORD) { return 0; }
     let seen = alloc(MK_FILES);
@@ -287,7 +289,8 @@ fn main(hp, sp) i64 {
         return mk_fail("path or target is too long", 0);
     }
     // Both compiler and scanner use the same captured invocation directory.
-    let cwd: []u8 = alloc(MK_PATH);
+    var cwd_storage: [MK_PATH]u8 = [];
+    let cwd = view_mut(cwd_storage);
     let cwd_arg = alloc(MK_PATH + 14);
     let have_cwd = cw_get(cwd) > 0;
     if (!have_cwd) { put8(ptr(cwd), 0); }
@@ -297,8 +300,10 @@ fn main(hp, sp) i64 {
     put64(st + 64, alloc(MK_FILES * 32));
     put64(st, alloc(MK_FILES * MK_PATH));
     let complete = mk_scan(st, src, ptr(cwd));
-    let key: []u8 = alloc(MK_KEY_CAP);
-    let saved: []u8 = alloc(MK_KEY_CAP);
+    var key_storage: [MK_KEY_CAP]u8 = [];
+    let key = view_mut(key_storage);
+    var saved_storage: [MK_KEY_CAP]u8 = [];
+    let saved = view_mut(saved_storage);
     let keyp = ptr(key);
     let outstat = keyp + 8 + 2 * MK_STAT;
     let stamp = alloc(MK_PATH);

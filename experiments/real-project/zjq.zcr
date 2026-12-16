@@ -19,7 +19,7 @@ const ARENA_CAP = 8388608;         // 8 MiB: nodes + decoded strings
 const OUT_CAP   = 8192;            // streaming output buffer
 
 struct Writer {
-    buf: []u8,
+    buf: []mut u8,
     n: i64,
     pretty: i64
 }
@@ -169,7 +169,9 @@ fn obj_get(n: *jsonparse::Node, key: *u8, klen: i64) *jsonparse::Node {
     var m = n.val;
     while (m != 0) {
         if (len(m.text) == klen) {
-            if (zcr_strncmp(ptr(m.text), key, klen) == 0) {
+            var i = 0;
+            while (i < klen && m.text[i] == key[i]) { i = i + 1; }
+            if (i == klen) {
                 return m.val;
             }
         }
@@ -316,7 +318,8 @@ fn main(h, sp) i64 {
         ai = ai + 1;
     }
 
-    let src: []u8 = alloc(SRC_CAP);
+    var input: [SRC_CAP]u8 = [];
+    let src = view_mut(input);
     var n = 0;
     var from_stdin = 0;
     if (file == 0) {
@@ -341,15 +344,17 @@ fn main(h, sp) i64 {
         return 2;
     }
 
-    let arena: []u8 = alloc(ARENA_CAP);
-    match (jsonparse::parse(src[0..n], arena)) {
-        case Ok(root) { return write_query(root, path, compact); }
-        case Err(offset, message) {
-            zcr_eprint("zjq: parse error at offset ");
-            zcr_eputn(offset);
-            zcr_eprint(": ");
-            zcr_eprintln(message);
-            return 1;
+    unsafe {
+        let arena: []mut u8 = view_mut(alloc(ARENA_CAP));
+        match (jsonparse::parse(src[0..n], arena)) {
+            case Ok(root) { return write_query(root, path, compact); }
+            case Err(offset, message) {
+                zcr_eprint("zjq: parse error at offset ");
+                zcr_eputn(offset);
+                zcr_eprint(": ");
+                zcr_eprintln(message);
+                return 1;
+            }
         }
     }
 }
@@ -374,7 +379,8 @@ fn write_query(root: *jsonparse::Node, path: *u8, compact: i64) i64 {
         }
     }
 
-    let wbuf: []u8 = alloc(OUT_CAP);
+    var output: [OUT_CAP]u8 = [];
+    let wbuf = view_mut(output);
     let wr: *Writer = alloc(sizeof(Writer));
     wr.buf = wbuf;
     wr.n = 0;

@@ -144,7 +144,7 @@ export "C" unsafe fn z_update(p: *u32) u32 {
 }
 
 export "C" fn local_value() u32 {
-    let a: [1]u32 = [41];
+    var a: [1]u32 = [41];
     unsafe { c_bump(ptr(a)); }
     return a[0];
 }
@@ -162,9 +162,9 @@ Zincar code must check for null before dereferencing a parameter if null is poss
 An original, unchanged C export parameter can be compared with literal zero
 or indexed with literal `[0]`. The parameter can also be forwarded unchanged to
 a C declaration with the same pointer type. Another accepted argument form is
-`ptr(a)` directly on a `let` binding of an explicitly initialized,
-nonempty fixed array with exactly matching elements; the binding is immutable
-but its elements can be written. Raw pointers from integer casts, aliases,
+`ptr(a)` directly on a `var` binding of an explicitly initialized,
+nonempty fixed array with exactly matching elements. The array owner cannot be
+rebound; its elements are writable. A read-only `let` array cannot supply this borrow. Raw pointers from integer casts, aliases,
 pointer arithmetic, strings, slices, and pointers to pointers are outside
 this interface. Literal zero is not a C pointer argument; C may
 pass null into Zincar and Zincar may forward that original parameter. These

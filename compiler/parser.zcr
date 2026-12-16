@@ -550,11 +550,18 @@ fn no_enum(p, t, c) {
     if (is_enum(c)) { enum_error(p, t, "enum cannot be a pointer target, field or element"); }
 }
 
+const SLICE_RW = 16;  // slice-only flag; scalar pointer depth stays unchanged.
+
 fn is_slice_code(c) {
     if (c == 0) { return 0; }
     if (is_named(c)) { return 0; }
     if (((c >> 8) & 1) == 0) { return 0; }
     return (c >> 9) == 0;
+}
+
+fn type_pointer_depth(c) {
+    if (is_slice_code(c)) { return 0; }
+    return (c >> 4) & 15;
 }
 
 // A literal length stays in the usual 1..ARRAY_MAX range. An expression lives
@@ -603,6 +610,8 @@ fn parse_type(p) {
         adv(p);
         if (at_op(p, "]")) {
             adv(p);
+            var perm = 0;
+            if (tk_is_text(tk(p, 0), "mut")) { adv(p); perm = SLICE_RW; }
             let sb = tk(p, 0);
             if (tk_kind(sb) != 3) {
                 perr_begin(p, tk_line(sb), tk_col(sb));
@@ -624,7 +633,7 @@ fn parse_type(p) {
                 perr_end();
             }
             adv(p);
-            return (1 << 8) | b;
+            return (1 << 8) | b | perm;
         }
         let len = parse_array_bound(p);
         need_op(p, "]", "(array type)");
@@ -1494,7 +1503,7 @@ fn param_error(p, token, msg) {
 fn signature_type(p, binder) {
     let t = tk(p, 0);
     let tc = parse_type(p);
-    if (binder && !enum_instance(tc) && (is_named(tc) || (tc >> 9) || ((tc >> 4) & 15))) {
+    if (binder && !enum_instance(tc) && (is_named(tc) || (tc >> 9) || type_pointer_depth(tc))) {
         param_error(p, t, "generic signatures accept only scalar, slice or applied enum types");
     }
     return tc;
@@ -1780,7 +1789,7 @@ fn enum_fields(p, v, b1, b2) {
                 if (b1 && !enum_scalar(c)) { enum_error(p, at, "generic enum payload must be scalar"); }
             }
             // Pointers occupy one word, as do bare integers and str.
-            if (((c >> 4) & 15) == 0 && (is_named(c) || (c & 256))) {
+            if (type_pointer_depth(c) == 0 && (is_named(c) || (c & 256))) {
                 enum_error(p, at, "enum payload must be scalar");
             }
             let field = nd_new(p, 38);
@@ -1985,6 +1994,7 @@ fn dump_type(p, code) {
     }
     if (is_slice_code(code)) {          // []T: the array flag with length 0
         ob(p, "[]");
+        if ((code & SLICE_RW) != 0) { ob(p, "mut "); }
         ob(p, type_name_of(code & 15));
         return 0;
     }

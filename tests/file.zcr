@@ -81,7 +81,7 @@ fn main(hp, sp) i64 {
     let fd = sys_create(f1, FILE_READ);
     fl_ok(st, "sys_create returns a non-negative fd", fd >= 0);
     if (fd >= 0) {
-        fl_ok(st, "sys_write wrote every byte", sys_write(fd, ptr(data), len(data)) == len(data));
+        fl_ok(st, "sys_write wrote every byte", write_view(fd, data) == len(data));
         fl_ok(st, "sys_close succeeds", sys_close(fd) == 0);
     }
     fl_ok(st, "the file has the written size", st_size(f1) == len(data));
@@ -92,8 +92,9 @@ fn main(hp, sp) i64 {
         rn = sys_read(rfd, rbuf, 64);
         sys_close(rfd);
     }
-    fl_ok(st, "the bytes read back are the bytes written",
-          rn == len(data) && tst_eq(rbuf, rn, ptr(data), len(data)) != 0);
+    var same = rn == len(data);
+    for (var i = 0; i < rn && same; i = i + 1) { if (get8(rbuf + i) != data[i]) { same = 0; } }
+    fl_ok(st, "the bytes read back are the bytes written", same);
 
     // --- [2/3] truncation, mode, and the paths that must fail --------------
     tst_out("[2/3] truncation, the requested mode, and the failures\n");
@@ -101,7 +102,7 @@ fn main(hp, sp) i64 {
     let fd2 = sys_create(f1, FILE_READ);
     fl_ok(st, "creating an existing file succeeds", fd2 >= 0);
     if (fd2 >= 0) {
-        fl_ok(st, "the second write lands", sys_write(fd2, ptr(b2), len(b2)) == len(b2));
+        fl_ok(st, "the second write lands", write_view(fd2, b2) == len(b2));
         sys_close(fd2);
     }
     fl_ok(st, "an existing file is truncated to the new size", st_size(f1) == 2);
