@@ -362,6 +362,15 @@ class Publication(unittest.TestCase):
                 hosted = runpy.run_path(str(ROOT / "tests/c_abi_windows.py"))
                 hosted["verify"](root, ROOT / "tests/fixtures/c-abi",
                                  [*cmd[:-1], "emit-c-abi"], env)
+                strings = runpy.run_path(str(ROOT / "tests/c_abi_strings.py"))
+                clang_exe = shutil.which("clang.exe") or str(
+                    Path(os.environ["ProgramFiles"]) / "LLVM" / "bin" / "clang.exe")
+                with tempfile.TemporaryDirectory(prefix="zincar-c-abi-strings-win-") as sdir:
+                    strings["verify"](root, Path(sdir), [*cmd[:-1], "emit-c-abi"],
+                                      "windows-x86_64", clang_exe,
+                                      ["--target=x86_64-pc-windows-msvc"],
+                                      cwd=root, env=env,
+                                      fixtures=ROOT / "tests/fixtures/c-abi")
 
             # Reproducibility gate: a benign seed edit fails before any build.
             seed = root / "seed/main.zcr"
