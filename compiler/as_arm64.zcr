@@ -501,10 +501,9 @@ fn arm_pass1(g, src, n) {
                     if (kind == 2) { put64(g + 32, A_RO(g)); put64(g + 40, ro_len); }
                     else { put64(g + 32, A_DATA(g)); put64(g + 40, data_len); }
                     put64(g + 336, kind);
-                    let ss = sym_slot(g, name, nn);
                     arm_record(g, name, nn,
                             0 - (ARM_BASE + ARM_HDR + b2(kind == 2, ro_len, data_len)));
-                    if (kind == 2) { put64(ss + 24, 2); }
+                    if (kind == 2) { put64(sym_slot(g, name, nn) + 24, 2); }
                 }
             } else if (mode == 1) {
                 code_len = code_len + 4;
@@ -527,7 +526,7 @@ fn arm_pass1(g, src, n) {
     }
     var s = 0;
     let syms = G_SYM(g);
-    while (s < ASM_SYMS) {
+    while (s < sym_buckets(g)) {
         let slot = syms + s * 32;
         if (get64(slot + 24) != 0) {
             let a = get64(slot + 16);
@@ -833,22 +832,21 @@ fn arm_zero(dst, n) {
 }
 
 fn arm_assemble(file, report, companion) {
-    let g = alloc(384);
-    zcr_memset(g, 0, 384);
+    let g = alloc(400);
+    zcr_memset(g, 0, 400);
     let src = alloc(ASM_SRC_BUF);
     let code = alloc(ASM_TEXT);
     let data = alloc(ASM_DATA);
     let ro = alloc(ASM_RODATA);
-    let syms = alloc(ASM_SYMS_BYTES);
     let img = alloc(ASM_IMG);
     let out = alloc(32);
-    arm_zero(syms, ASM_SYMS_BYTES);
+
     arm_zero(data, ASM_DATA);
     arm_zero(ro, ASM_RODATA);
     arm_zero(code, ASM_TEXT);
     put64(g + 0, src);
     put64(g + 16, img);
-    put64(g + 24, syms);
+    sym_resize(g, SYM_INITIAL_BUCKETS);
     put64(g + 32, code);
     put64(g + 160, data);
     put64(g + 320, ro);

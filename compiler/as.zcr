@@ -51,8 +51,7 @@ const ASM_SRC_BUF = 4194304 + 1;  // the buffer keeps one extra byte for zcr_rea
 const ASM_TEXT    = 4194304;      // .text size limit
 const ASM_DATA    = 2097152;      // .data size limit
 const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // header + text + data + signature slack
-const ASM_SYMS    = 16384;        // number of symbol table slots
-const ASM_SYMS_BYTES = 16384 * 32; // 32 bytes per slot
+const ASM_SYMS    = 16384;        // logical ceiling on distinct symbols
 const ASM_BASE    = 4194304;      // 0x400000
 const ASM_HDR     = 120;          // ELF64 header 64 + one program header 56
 
@@ -327,29 +326,59 @@ fn try_int(p, n, out) {
 // Slot is 32 bytes: +0 name, +8 length, +16 address, +24 occupied
 // ---------------------------------------------------------------------------
 
-fn sym_hash(p, n) {
+fn sym_hash(p, n, cap) {
     var h = 5381;
     var i = 0;
     while (i < n) {
         h = h * 33 + get8(p + i);
         i = i + 1;
     }
-    //     An overflow of h in i64 turns negative, and a negative modulo stays negative — the slot address becomes a
-    //     negative offset, written to the stack in front of the symbol table. It shows up as "the symbol was clearly
-    var k = h % ASM_SYMS;
-    if (k < 0) { k = k + ASM_SYMS; }
-    return k;
+    // The power-of-two mask is the old nonnegative modulo, even after wrap.
+    return h & (cap - 1);
+}
+
+const SYM_INITIAL_BUCKETS = 256;
+
+fn sym_buckets(g) { return get64(g + 384); }
+fn sym_count(g) { return get64(g + 392); }
+
+fn sym_resize(g, cap) {
+    let old = G_SYM(g);
+    let old_cap = sym_buckets(g);
+    // Anonymous runtime mappings start zeroed. Copy the full slot including
+    // its ARM label kind before releasing the old allocation.
+    let dst = sys_mem_alloc(cap * 32);
+    if (dst <= 0) { a_fail(G_LINE(g), "cannot allocate symbol buckets"); }
+    var j = 0;
+    while (j < old_cap) {
+        let row = old + j * 32;
+        if (get64(row + 24) != 0) {
+            var k = sym_hash(get64(row), get64(row + 8), cap);
+            while (get64(dst + k * 32 + 24) != 0) {
+                k = (k + 1) & (cap - 1);
+            }
+            zcr_memcpy(dst + k * 32, row, 32);
+        }
+        j = j + 1;
+    }
+    put64(g + 24, dst);
+    put64(g + 384, cap);
+    if (old != 0 && sys_mem_free(old, old_cap * 32) != 0) {
+        a_fail(G_LINE(g), "cannot release symbol buckets");
+    }
+    return 0;
 }
 
 fn sym_slot(g, p, n) {
     let syms = G_SYM(g);
-    var k = sym_hash(p, n);
+    let cap = sym_buckets(g);
+    var k = sym_hash(p, n, cap);
     var guard = 0;
-    while (guard < ASM_SYMS) {
+    while (guard < cap) {
         let s = syms + k * 32;
         if (get64(s + 24) == 0) { return s; }
         if (get64(s + 8) == n && zcr_strncmp(get64(s), p, n) == 0) { return s; }
-        k = (k + 1) % ASM_SYMS;
+        k = (k + 1) & (cap - 1);
         guard = guard + 1;
     }
     a_fail(G_LINE(g), "symbol table full (limit 16384)");
@@ -359,12 +388,26 @@ fn sym_slot(g, p, n) {
 // Not found returns 0-1. An address can never be negative.
 fn sym_get(g, p, n) {
     let s = sym_slot(g, p, n);
-    if (get64(s + 24) == 0) { return 0 - 1; }
+    if (get64(s + 24) == 0) {
+        if (sym_count(g) == ASM_SYMS) { a_fail(G_LINE(g), "symbol table full (limit 16384)"); }
+        return 0 - 1;
+    }
     return get64(s + 16);
 }
 
 fn sym_put(g, p, n, addr) {
-    let s = sym_slot(g, p, n);
+    var s = sym_slot(g, p, n);
+    if (get64(s + 24) == 0) {
+        let used = sym_count(g);
+        if (used >= ASM_SYMS) { a_fail(G_LINE(g), "symbol table full (limit 16384)"); }
+        let cap = sym_buckets(g);
+        // A half-full ceiling reduced self-host probe tails at the same final size.
+        if (used + 1 > cap / 2) {
+            sym_resize(g, cap * 2);
+            s = sym_slot(g, p, n);
+        }
+        put64(g + 392, used + 1);
+    }
     if (get64(g + 264) != 0 && get64(s + 24) != 0) {
         a_fail_tok(G_LINE(g), "duplicate label '", p, n);
     }
@@ -2352,17 +2395,6 @@ fn has_gvar_src(p, n) {
 
 include "as_arm64.zcr";
 
-// Occupancy is monotonic: sym_put sets the flag, and no pass clears it.
-fn asm_symbol_usage(g) {
-    var k = 0;
-    var used = 0;
-    while (k < ASM_SYMS) {
-        if (get64(G_SYM(g) + k * 32 + 24) != 0) { used = used + 1; }
-        k = k + 1;
-    }
-    return used;
-}
-
 fn asm_cap_row(key, used, cap) {
     zcr_print(key); zcr_print(" "); zcr_putn(used); zcr_print(" ");
     if (cap < 0) { zcr_print("-"); } else { zcr_putn(cap); }
@@ -2372,7 +2404,7 @@ fn asm_cap_row(key, used, cap) {
 fn asm_cap_common(g, n, total) {
     zcr_print("zincar-assembler-capacity-v1\n");
     asm_cap_row("input_bytes", n, ASM_SRC);
-    asm_cap_row("symbol_slots", asm_symbol_usage(g), ASM_SYMS);
+    asm_cap_row("symbol_slots", sym_count(g), ASM_SYMS);
     asm_cap_row("image_bytes", total, ASM_IMG);
 }
 
@@ -2382,8 +2414,8 @@ fn main(h, sp) {
         return 1;
     }
 
-    let g = alloc(280);
-    zcr_memset(g, 0, 280);
+    let g = alloc(400);
+    zcr_memset(g, 0, 400);
 
     //     The target lives at g + 144. The default is linux-x86_64: the output is byte-for-byte identical to the one without the option.
     var ai = 1;
@@ -2434,13 +2466,12 @@ fn main(h, sp) {
     }
     let src = alloc(ASM_SRC_BUF);
     let img = alloc(ASM_IMG);
-    let syms = alloc(ASM_SYMS_BYTES);
     let ops = alloc(ASM_OPS);
-    zcr_memset(syms, 0, ASM_SYMS_BYTES);
+
 
     put64(g + 0, src);
     put64(g + 16, img);
-    put64(g + 24, syms);
+    sym_resize(g, SYM_INITIAL_BUCKETS);
     put64(g + 72, ops);
 
     var n = zcr_readfile(file, src, ASM_SRC);

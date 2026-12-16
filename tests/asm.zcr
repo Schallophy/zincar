@@ -204,7 +204,7 @@ fn as_seedtool(st, tools, scratch, src, out, env, tflag, errb, errcap) i64 {
     return 1;
 }
 
-// Build a suite-local tool (tools/sha256.zcr) with zincar1.
+// Build a suite-local live tool using the bootstrapped compiler and assembler.
 fn as_tool(st, tools, scratch, src, out, env, tflag) i64 {
     let z1 = alloc(1024);
     tst_path(z1, tools, "zincar1");
@@ -220,7 +220,7 @@ fn as_tool(st, tools, scratch, src, out, env, tflag) i64 {
     let buf = alloc(CAS_CAP);
     let r = tst_capture_all(av, env, buf, CAS_CAP - 1);
     if (tst_code(r) != 0) {
-        tst_bad(st, "sha256 build failed");
+        tst_bad(st, "live tool build failed");
         return 0;
     }
     if (tst_write_n(cas, buf, tst_len(r), env) != 0) {
@@ -392,7 +392,7 @@ fn main(hp, sp) i64 {
     let errb = alloc(ERR_CAP);
     let rel = alloc(1024);
 
-    tst_out("[1/6] Build: seed1 / seed-as -> zincar-be / zincar-as\n");
+    tst_out("[1/6] Seed tools build zincar-be; live tools build zincar-as\n");
     let s1 = alloc(1024);
     tst_path(s1, tools, "seed1");
     let sa = alloc(1024);
@@ -402,8 +402,11 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "S3G");
     }
     tst_ok(st, "seed1 / seed-as ready");
+    // Keep proving the frozen pair can build the compatible IR backend.
+    // The live assembler needs the controlled memory-mapping dialect, so
+    // test a real rebuild through the native tools from the source chain.
     if (as_seedtool(st, tools, scratch, "compiler/asmprint.zcr", be, env, tflag, errb, ERR_CAP - 1) == 0 ||
-        as_seedtool(st, tools, scratch, "compiler/as.zcr", zas, env, tflag, errb, ERR_CAP - 1) == 0 ||
+        as_tool(st, tools, scratch, "compiler/as.zcr", zas, env, tflag) == 0 ||
         as_tool(st, tools, scratch, "tools/sha256.zcr", sha, env, tflag) == 0) {
         return tst_summary(st, "S3G");
     }

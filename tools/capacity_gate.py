@@ -121,6 +121,35 @@ def verify(target, compiler, assembler):
             cas = work / "report.cas"
             cas.write_bytes(invoke([compiler, "report.zcr", tflag], cwd=work).stdout)
             assembler_usage(assembler, cas, tflag, work)
+        # Additional ordinary definitions force repeated growth while
+        # preserving the original entry point and all instruction offsets.
+        grow_flag = "--target=linux-x86_64"
+        seed = invoke([compiler, "report.zcr", grow_flag], cwd=work).stdout
+        grow = work / "grow-symbols.cas"
+        labels = b"".join(f"growth_fixture_{i}:\n".encode("ascii") for i in range(2048))
+        grow.write_bytes(seed + b"\n" + labels)
+        growth = assembler_usage(assembler, grow, grow_flag, work)
+        if growth["symbol_slots"][0] <= 2048:
+            raise ValueError("assembler did not preserve definitions across table growth")
+        print("Assembler capacity: ordinary labels preserved across repeated growth", flush=True)
+        # The exact-full case deliberately has no unresolved lookups. The
+        # legacy assembler reported "table full" on missing lookups at this
+        # boundary, including some instructions with numeric operands.
+        max_symbols = growth["symbol_slots"][1]
+        full = b"_start:\n    ret\n" + b"".join(
+            f"boundary_fixture_{i}:\n".encode("ascii") for i in range(max_symbols - 1)
+        )
+        grow.write_bytes(full)
+        if assembler_usage(assembler, grow, grow_flag, work)["symbol_slots"] != (
+                max_symbols, max_symbols):
+            raise ValueError("assembler did not accept exactly its symbol limit")
+        grow.write_bytes(full + b"boundary_fixture_over:\n")
+        rejected = invoke([assembler, grow.name, grow_flag], cwd=work, check=False)
+        if (rejected.returncode != 1 or rejected.stdout or
+                f"symbol table full (limit {max_symbols})".encode("ascii") not in rejected.stderr):
+            raise ValueError("assembler did not reject an extra symbol without an image")
+        print("Assembler capacity: exact symbol limit accepted, next definition rejected",
+              flush=True)
         bad = work / "invalid.cas"
         bad.write_text("_start:\n  not_an_instruction\n", encoding="ascii")
         failure = invoke([assembler, bad.name, flag, "--capacity-report"], cwd=work, check=False)
