@@ -158,7 +158,7 @@ def run_core(root, cli, *, env=None, compiler=None):
         real, fake = duration["sources"](root, work)
         cases = (("std-time-duration", real, True), ("std-time-injected", fake, False))
         for name, source, actual_clock in cases:
-            source_arg = source.relative_to(root) if windows else source
+            source_arg = checkout_output(root, source) if windows else source
             exe = build(name, source_arg, *language_flags)
             duration["run"]([exe], work, env, actual_clock)
             passed(name)
