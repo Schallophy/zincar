@@ -1,0 +1,2120 @@
+// backend_arm64.zcr — IR → AArch64 assembly text (native arm64 on macOS)
+//
+// At the freeze point this was the same algorithm as cc/back/aarch64.py; afterwards only zincar changes, and
+// staying in sync with Python is no longer required. The encoding is written out by the AArch64 part of compiler/as.zcr (as_arm64.zcr).
+//
+// The shape matches backend.zcr: one 8-byte stack slot per argument/temporary — read the stack, compute,
+// then write back. There is **no register allocation**, but there are two local optimizations:
+//
+//   - Small frames go straight to `ldur/stur [x29, #-off]`, without computing the address with `sub` first;
+//   - A temporary that is used once and is immediately read as op0 is never spilled (x0 already holds it), plus a
+//     cache that only records "which slot x0 currently holds", saving an adjacent store→reload.
+//
+// Both rely only on local facts (which instruction comes next, how often the value is referenced); across labels / jumps /
+// calls they always go invalid, so a genuinely needed load is never skipped.
+
+include "ir.zcr";
+include "regalloc.zcr";
+
+const AM_NREG_ARGS = 8;
+// The 16-bit block of movz/movk is an encoding fact, not a capacity; writing it as a constant keeps capcheck
+// from treating it as a second capacity source.
+const AM_IMM16_MAX = 65535;
+const AM_IMM16_MIN = 0 - 65536;
+// The 12-bit scaled offset of ldr/str maxes out at 4095×8. An A64 encoding fact, not a capacity.
+const AM_OFF8_MAX = 32760;
+const AM_OFF4_MAX = 16380;      // 4095×4
+const AM_OFF2_MAX = 8190;       // 4095×2
+
+// Every emitted instruction goes through `am_beg`: it does only two things — emit the indentation and record "which instruction
+// in the current .text" into g+160. The allocation path uses it to place the function entry at a fixed 8-byte phase
+// (see the note in `am_func`). The default path also counts, but never reads the number, so the output is unchanged.
+fn am_beg(g) {
+    bo_beg(g);
+    put64(g + 160, get64(g + 160) + 1);
+    return 0;
+}
+
+// ---------------------------------------------------------------- symbols
+//
+// Zincar function names cannot be used directly: the AArch64 assembler treats things like `b2` as reserved tokens.
+// A uniform cfn_ prefix is added instead, byte-for-byte identical to the Python backend.
+
+fn am_fsym(g, f) {
+    bo(g, "cfn_");
+    bo_sym(g, fn_name(f));
+}
+
+fn am_lsym(g, f, label) {
+    bo(g, "cfn_");
+    bo_sym(g, fn_name(f));
+    bo(g, "_");
+    bo_sym(g, label);
+}
+
+fn am_csym(g, p) {
+    let h = get64(g);
+    if (c_abi(h) && c_sig(h, p) && !fn_find(h, p)) { bo(g, "L.zcr.cabi.import."); }
+    else { bo(g, "cfn_"); }
+    bo_sym(g, p);
+}
+
+fn aml(g, s) { am_beg(g); bo(g, s); bo_end(g); return 0; }
+
+fn am_argreg(i) {
+    if (i == 0) { return "x0"; }
+    if (i == 1) { return "x1"; }
+    if (i == 2) { return "x2"; }
+    if (i == 3) { return "x3"; }
+    if (i == 4) { return "x4"; }
+    if (i == 5) { return "x5"; }
+    if (i == 6) { return "x6"; }
+    return "x7";
+}
+
+// ---------------------------------------------------------------- immediates
+
+fn am_hexdig(g, d) {
+    let b = alloc(1);
+    var c = 48 + d;
+    if (d >= 10) { c = 97 + d - 10; }
+    put8(b, c);
+    bo_raw(g, b, 1);
+    return 0;
+}
+
+fn am_hex16(g, n) {
+    var top = 3;
+    while (top > 0 && ((n >> (top * 4)) & 15) == 0) {
+        top = top - 1;
+    }
+    var i = top;
+    while (i >= 0) {
+        am_hexdig(g, (n >> (i * 4)) & 15);
+        i = i - 1;
+    }
+    return 0;
+}
+
+fn am_mov_imm(g, reg, v) {
+    if (v >= 0 && v <= AM_IMM16_MAX) {
+        am_beg(g); bo(g, "mov "); bo(g, reg); bo_num(g, ", #", v); bo_end(g);
+        return 0;
+    }
+    if (v < 0 && v >= AM_IMM16_MIN) {
+        am_beg(g); bo(g, "mov "); bo(g, reg); bo_num(g, ", #", v); bo_end(g);
+        return 0;
+    }
+    // The rest is split into 16-bit blocks by 64-bit two's complement: movz for the low block, movk for the nonzero blocks.
+    am_beg(g); bo(g, "movz "); bo(g, reg); bo(g, ", #0x");
+    am_hex16(g, v & 65535);
+    bo_end(g);
+    var sh = 16;
+    while (sh < 64) {
+        var part = (v >> sh) & 65535;
+        if (part != 0) {
+            am_beg(g); bo(g, "movk "); bo(g, reg); bo(g, ", #0x");
+            am_hex16(g, part);
+            bo_num(g, ", lsl #", sh); bo_end(g);
+        }
+        sh = sh + 16;
+    }
+    return 0;
+}
+
+fn am_addr_slot(g, reg, off) {
+    if (off == 0) {
+        am_beg(g); bo(g, "mov "); bo(g, reg); bo(g, ", x29"); bo_end(g);
+    } else if (off <= 4095) {
+        am_beg(g); bo(g, "sub "); bo(g, reg); bo_num(g, ", x29, #", off); bo_end(g);
+    } else {
+        am_mov_imm(g, "x10", off);
+        am_beg(g); bo(g, "sub "); bo(g, reg); bo(g, ", x29, x10"); bo_end(g);
+    }
+    return 0;
+}
+
+fn am_sub_sp(g, amount) {
+    if (amount == 0) { return 0; }
+    if (amount <= 4095) {
+        am_beg(g); bo_num(g, "sub sp, sp, #", amount); bo_end(g);
+    } else {
+        am_mov_imm(g, "x9", amount);
+        aml(g, "sub sp, sp, x9");
+    }
+    return 0;
+}
+
+fn am_add_sp(g, amount) {
+    if (amount == 0) { return 0; }
+    if (amount <= 4095) {
+        am_beg(g); bo_num(g, "add sp, sp, #", amount); bo_end(g);
+    } else {
+        am_mov_imm(g, "x9", amount);
+        aml(g, "add sp, sp, x9");
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- slots
+
+fn am_ld_slot(g, reg, off) {
+    if (off <= 256) {
+        am_beg(g); bo(g, "ldur "); bo(g, reg); bo_num(g, ", [x29, #-", off); bo(g, "]"); bo_end(g);
+    } else {
+        am_addr_slot(g, "x9", off);
+        am_beg(g); bo(g, "ldr "); bo(g, reg); bo(g, ", [x9]"); bo_end(g);
+    }
+    return 0;
+}
+
+fn am_st_slot(g, reg, off) {
+    if (off <= 256) {
+        am_beg(g); bo(g, "stur "); bo(g, reg); bo_num(g, ", [x29, #-", off); bo(g, "]"); bo_end(g);
+    } else {
+        am_addr_slot(g, "x9", off);
+        am_beg(g); bo(g, "str "); bo(g, reg); bo(g, ", [x9]"); bo_end(g);
+    }
+    return 0;
+}
+
+// The x0 cache only remembers "which slot's value x0 currently holds". Its purpose is narrow — the previous instruction wrote a result
+// into tN and the next instruction reads tN back into x0, so that read is wasted. It does not survive control flow:
+// after a label, jump or call it is invalidated, otherwise a genuinely needed load would be skipped.
+fn am_cur_clr(g) {
+    put64(g + 80, 0 - 1);
+    return 0;
+}
+
+fn am_cur_set(g, tag, num) {
+    put64(g + 80, tag);
+    put64(g + 88, num);
+    return 0;
+}
+
+fn am_cur_hit(g, tag, num) {
+    if (get64(g + 80) != tag) { return 0; }
+    if (get64(g + 88) != num) { return 0; }
+    return 1;
+}
+
+fn am_ldv(g, reg, tag, num) {
+    if (tag == 0) {
+        am_mov_imm(g, reg, num);
+        if (zcr_strcmp(reg, "x0") == 0) { am_cur_clr(g); }
+        return 0;
+    }
+    if (zcr_strcmp(reg, "x0") == 0 && am_cur_hit(g, tag, num)) {
+        return 0;
+    }
+    let off = 8 * (kfind(g, tag, num) + 1);
+    am_ld_slot(g, reg, off);
+    if (zcr_strcmp(reg, "x0") == 0) { am_cur_set(g, tag, num); }
+    return 0;
+}
+
+fn am_svd(g, dst, reg) {
+    let off = 8 * (kfind(g, 1, dst) + 1);
+    am_st_slot(g, reg, off);
+    if (zcr_strcmp(reg, "x0") == 0) { am_cur_set(g, 1, dst); }
+    return 0;
+}
+
+// How often each slot is referenced, counted once into the table at g+96 (zeroed before compiling the next function).
+// The notion of a reference must match collect_slots exactly, otherwise "used how many times" would be undercounted.
+// ---------------------------------------------------------------- allocation path: home
+//
+// Two pools:
+//
+//   - Leaf functions (no call/syscall): 8 caller-saved `x8, x10..x16`.
+//   - Non-leaf functions: 9 callee-saved `x19..x27`. Values that live across a call/syscall are preserved
+//     by the callee, so the call site does not move them.
+//
+// Both pools avoid `x9` (address/slot scratch), `x0/x1/x2` (spill and immediate scratch),
+// `x18` (Apple reserved), `x29/x30` (frame). The pool choice lives in g+112 (1 = leaf pool).
+//
+// This section is only reached from `am_inst_rg`; the default path (`am_inst`) does not pass through a single byte of it.
+
+fn am_callee_rname(k) {
+    if (k == 0) { return "x19"; }
+    if (k == 1) { return "x20"; }
+    if (k == 2) { return "x21"; }
+    if (k == 3) { return "x22"; }
+    if (k == 4) { return "x23"; }
+    if (k == 5) { return "x24"; }
+    if (k == 6) { return "x25"; }
+    if (k == 7) { return "x26"; }
+    return "x27";
+}
+
+// Pool number → register name. When g+112 == 1 it is the leaf pool (all caller-saved); otherwise the non-leaf pool:
+// 0..8 are callee-saved x19..x27, 9..16 are caller-saved x8,x10..x16.
+fn am_rname(g, k) {
+    if (get64(g + 112) == 1) {
+        if (k == 0) { return "x8"; }
+        if (k == 1) { return "x10"; }
+        if (k == 2) { return "x11"; }
+        if (k == 3) { return "x12"; }
+        if (k == 4) { return "x13"; }
+        if (k == 5) { return "x14"; }
+        if (k == 6) { return "x15"; }
+        return "x16";
+    }
+    if (k < 9) {
+        return am_callee_rname(k);
+    }
+    return am_leaf_rname(k - 9);
+}
+
+fn am_leaf_rname(k) {
+    if (k == 0) { return "x8"; }
+    if (k == 1) { return "x10"; }
+    if (k == 2) { return "x11"; }
+    if (k == 3) { return "x12"; }
+    if (k == 4) { return "x13"; }
+    if (k == 5) { return "x14"; }
+    if (k == 6) { return "x15"; }
+    return "x16";
+}
+
+fn am_rwname(k) {
+    if (k == 0) { return "w8"; }
+    if (k == 1) { return "w10"; }
+    if (k == 2) { return "w11"; }
+    if (k == 3) { return "w12"; }
+    if (k == 4) { return "w13"; }
+    if (k == 5) { return "w14"; }
+    if (k == 6) { return "w15"; }
+    return "w16";
+}
+
+// 64-bit register name → 32-bit name. Covers the x0/x1 used for spilled values and every register in both pools.
+fn am_wreg(r) {
+    if (zcr_strcmp(r, "x0") == 0) { return "w0"; }
+    if (zcr_strcmp(r, "x1") == 0) { return "w1"; }
+    if (zcr_strcmp(r, "x8") == 0) { return "w8"; }
+    if (zcr_strcmp(r, "x10") == 0) { return "w10"; }
+    if (zcr_strcmp(r, "x11") == 0) { return "w11"; }
+    if (zcr_strcmp(r, "x12") == 0) { return "w12"; }
+    if (zcr_strcmp(r, "x13") == 0) { return "w13"; }
+    if (zcr_strcmp(r, "x14") == 0) { return "w14"; }
+    if (zcr_strcmp(r, "x15") == 0) { return "w15"; }
+    if (zcr_strcmp(r, "x16") == 0) { return "w16"; }
+    if (zcr_strcmp(r, "x19") == 0) { return "w19"; }
+    if (zcr_strcmp(r, "x20") == 0) { return "w20"; }
+    if (zcr_strcmp(r, "x21") == 0) { return "w21"; }
+    if (zcr_strcmp(r, "x22") == 0) { return "w22"; }
+    if (zcr_strcmp(r, "x23") == 0) { return "w23"; }
+    if (zcr_strcmp(r, "x24") == 0) { return "w24"; }
+    if (zcr_strcmp(r, "x25") == 0) { return "w25"; }
+    if (zcr_strcmp(r, "x26") == 0) { return "w26"; }
+    return "w27";
+}
+
+fn am_homep(g) { return get64(g + 104); }
+
+// Value → home register number; -1 = stack slot, and immediates also return -1 (the caller handles the tag first).
+fn am_home(g, tag, num) {
+    let s = ra_slot(g, tag, num);
+    if (s < 0) { return 0 - 1; }
+    return get64(am_homep(g) + s * 8);
+}
+
+fn am_dhome(g, dst) { return am_home(g, 1, dst); }
+
+fn am_slotoff(g, tag, num) {
+    return 8 * (kfind(g, tag, num) + 1);
+}
+
+// Address scratch uses only x9. The default path's am_addr_slot uses x10 for large offsets, and x10
+// is a home register, which the allocation path must not touch.
+fn am_addr9(g, off) {
+    if (off <= 0) {
+        aml(g, "mov x9, x29");
+        return 0;
+    }
+    if (off <= 4095) {
+        am_beg(g); bo_num(g, "sub x9, x29, #", off); bo_end(g);
+        return 0;
+    }
+    // Large offsets (typically the few MiB of an alloca) build the constant with movz/movk and subtract it, instead of emitting hundreds of
+    // `sub #4095`: the latter is O(off/4095) instructions and bloats the whole .s file.
+    am_mov_imm(g, "x9", off);
+    aml(g, "sub x9, x29, x9");
+    return 0;
+}
+
+fn am_ld_slot_rg(g, reg, off) {
+    if (off <= 256) {
+        am_beg(g); bo(g, "ldur "); bo(g, reg); bo_num(g, ", [x29, #-", off); bo(g, "]"); bo_end(g);
+    } else {
+        am_addr9(g, off);
+        am_beg(g); bo(g, "ldr "); bo(g, reg); bo(g, ", [x9]"); bo_end(g);
+    }
+    return 0;
+}
+
+fn am_st_slot_rg(g, reg, off) {
+    if (off <= 256) {
+        am_beg(g); bo(g, "stur "); bo(g, reg); bo_num(g, ", [x29, #-", off); bo(g, "]"); bo_end(g);
+    } else {
+        am_addr9(g, off);
+        am_beg(g); bo(g, "str "); bo(g, reg); bo(g, ", [x9]"); bo_end(g);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- save area
+//
+// A non-leaf function's values live in x19..x27. The prologue stores the **actually used** registers one by one into the
+// save area at the bottom of the frame, and the epilogue retrieves them in the same order.
+//
+// The save area hugs `sp` (not `x29`): in a function that does `alloc(3 MiB)`, any x29-relative
+// save offset would become several million and `am_addr9` would have to build a constant first; [sp, #0..8*(k-1)] is always
+// a small positive number. This also leaves the alloca address formula completely unchanged — neither the value slots
+// nor the alloca makes room for the save area.
+//
+// stur/ldur instead of stp/ldp: the existing assembler only knows the one fixed x29/x30 form, while
+// both forms are standard A64 encodings (a [sp] base is 31), so the assembler does not need changing. Each function
+// pays k extra instructions, none in a hot loop.
+
+fn am_save_regs(g) {
+    let mask = get64(g + 120);
+    if (mask == 0) {
+        return 0;
+    }
+    var j = 0;
+    var r = 0;
+    while (r < RA_REGS_CALLEE) {
+        if ((mask & (1 << r)) != 0) {
+            am_beg(g); bo(g, "stur "); bo(g, am_callee_rname(r));
+            bo_num(g, ", [sp, #", 8 * j); bo(g, "]"); bo_end(g);
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+fn am_restore_regs(g) {
+    let mask = get64(g + 120);
+    if (mask == 0) {
+        return 0;
+    }
+    var j = 0;
+    var r = 0;
+    while (r < RA_REGS_CALLEE) {
+        if ((mask & (1 << r)) != 0) {
+            am_beg(g); bo(g, "ldur "); bo(g, am_callee_rname(r));
+            bo_num(g, ", [sp, #", 8 * j); bo(g, "]"); bo_end(g);
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+// Operand → the given scratch/home register. Tag 0 is an immediate, 1/2 are names.
+fn am_ldop(g, reg, tag, num) {
+    if (tag == 0) {
+        am_mov_imm(g, reg, num);
+        return 0;
+    }
+    let h = am_home(g, tag, num);
+    if (h >= 0) {
+        let r = am_rname(g, h);
+        if (zcr_strcmp(reg, r) != 0) {
+            am_beg(g); bo(g, "mov "); bo(g, reg); bo(g, ", "); bo(g, r); bo_end(g);
+        }
+        return 0;
+    }
+    am_ld_slot_rg(g, reg, am_slotoff(g, tag, num));
+    return 0;
+}
+
+// Writing a definition down: if the home is a register, write it there directly (0 instructions when reg is already the same), otherwise write it back to the stack slot.
+//
+// Special case: `reg == "x9"` (the address of an Alloca/Global). In a large frame `am_st_slot_rg` uses
+// x9 to compute the slot address, so storing x9 directly would become "store the slot address into the slot" — the value
+// itself would be gone. Move the value to x0 first, then use x9 for the address.
+fn am_stdef(g, dst, reg) {
+    let h = am_dhome(g, dst);
+    if (h >= 0) {
+        let r = am_rname(g, h);
+        if (zcr_strcmp(reg, r) != 0) {
+            am_beg(g); bo(g, "mov "); bo(g, r); bo(g, ", "); bo(g, reg); bo_end(g);
+        }
+        return 0;
+    }
+    if (zcr_strcmp(reg, "x9") == 0) {
+        aml(g, "mov x0, x9");
+        am_st_slot_rg(g, "x0", am_slotoff(g, 1, dst));
+        return 0;
+    }
+    am_st_slot_rg(g, reg, am_slotoff(g, 1, dst));
+    return 0;
+}
+
+fn am_bump(g, x, slot) {
+    if (vtag(x + 32, slot) == 1) {
+        let i = kfind(g, 1, vnum(x + 32, slot));
+        if (i >= 0) {
+            let c = get64(g + 96);
+            put64(c + i * 8, get64(c + i * 8) + 1);
+        }
+    }
+    return 0;
+}
+
+fn am_count_uses(g, f) {
+    let c = get64(g + 96);
+    var i = 0;
+    let n = get64(g + 16);
+    while (i < n) { put64(c + i * 8, 0); i = i + 1; }
+    var x = fn_head(f);
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 2) { am_bump(g, x, 0); }
+        else if (k == 3) { am_bump(g, x, 0); am_bump(g, x, 1); }
+        else if (k == 4) { am_bump(g, x, 0); }
+        else if (k == 5) { am_bump(g, x, 0); am_bump(g, x, 1); }
+        else if (k == 8) { am_bump(g, x, 0); }
+        else if (k == 9 || k == 13) {
+            let ap = i_argp(x);
+            var j = 0;
+            while (j < i_nargs(x)) {
+                if (get64(ap + j * 16) == 1) {
+                    let si = kfind(g, 1, get64(ap + j * 16 + 8));
+                    if (si >= 0) { put64(c + si * 8, get64(c + si * 8) + 1); }
+                }
+                j = j + 1;
+            }
+        }
+        else if (k == 10) {
+            if (i_dst(x) != 0 - 1) { am_bump(g, x, 0); }
+        }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+fn am_use_count(g, num) {
+    let i = kfind(g, 1, num);
+    if (i < 0) { return 0; }
+    return get64(get64(g + 96) + i * 8);
+}
+
+// Commutative operators: swapping op0/op1 does not change the result. Swapping lets the value "just computed into x0"
+// land back in op0, which hits the cache / triggers the previous instruction's store elimination. Subtraction, division,
+// shifts and comparisons are not in the table.
+fn am_comm(op) {
+    if (op == 1 || op == 3 || op == 6 || op == 7 || op == 8) { return 1; }
+    return 0;
+}
+
+// Whether the next instruction is the one that reads that value as op0 into x0. Only safe shapes are listed:
+// for these the op0 is always the first thing to go into x0; Call is excluded when it has more than 8 stack arguments, since it uses x0 to
+// move the stack arguments. In commutative operations a value in op1 counts too — the emitter swaps
+// (see Binop in am_inst).
+fn am_op0_is(nx, num) {
+    let k = ik(nx);
+    if (k == 9 || k == 13) {
+        if (i_nargs(nx) < 1) { return 0; }
+        if (k == 9 && i_nargs(nx) > AM_NREG_ARGS) { return 0; }
+    } else if (k != 2 && k != 3 && k != 4 && k != 5 && k != 8 && k != 10) {
+        return 0;
+    }
+    if (vtag(nx + 32, 0) == 1 && vnum(nx + 32, 0) == num) { return 1; }
+    if (k == 3 && am_comm(i_f1(nx)) &&
+        vtag(nx + 32, 1) == 1 && vnum(nx + 32, 1) == num) {
+        return 1;
+    }
+    return 0;
+}
+
+fn am_store(g, x, nx) {
+    let dst = i_dst(x);
+    if (nx != 0 && am_op0_is(nx, dst) && am_use_count(g, dst) == 1) {
+        am_cur_set(g, 1, dst);       // x0 already holds it, the next op0 hits directly
+        return 0;
+    }
+    am_svd(g, dst, "x0");
+    return 0;
+}
+
+fn am_epi(g) {
+    aml(g, "mov sp, x29");
+    aml(g, "ldp x29, x30, [sp], #16");
+    aml(g, "ret");
+    return 0;
+}
+
+// The exit of the allocation path: **before every ret** the callee-saved registers must be restored, early returns included.
+fn am_epi_rg(g) {
+    am_restore_regs(g);
+    am_epi(g);
+    return 0;
+}
+
+// ---------------------------------------------------------------- syscalls
+
+// mmap(NULL, bytes, RW, PRIVATE|ANON, -1, 0); normalize Darwin carry.
+fn am_sys_mem_alloc(g, x, nx, reserved) {
+    let ap = i_argp(x);
+    if (reserved) { am_ldop(g, "x1", get64(ap), get64(ap + 8)); }
+    else { am_ldv(g, "x1", get64(ap), get64(ap + 8)); }
+    bo(g, "    mov x0, #0\n    mov x2, #3\n    mov x3, #0x1002\n    mov x4, #-1\n    mov x5, #0\n    mov x16, #197\n    svc #0x80\n    cneg x0, x0, cs\n");
+    if (reserved) {
+        if (i_dst(x) >= 0) { am_stdef(g, i_dst(x), "x0"); }
+    } else {
+        am_cur_clr(g);
+        if (i_dst(x) >= 0) { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+fn am_mono_lbl(g, f, n, k) {
+    bo(g, "cfn_");
+    bo_sym(g, fn_name(f));
+    bo_num(g, "_mono_", n);
+    bo_num(g, "_", k);
+}
+
+// macOS arm64 monotonic nanoseconds: Mach traps for timebase info and raw
+// absolute-time ticks, then scale by numer/denom with quotient/remainder.
+// x16 = -89 / -3 select the Mach traps; any trap failure or zero timebase is -EIO.
+fn am_sys_monotonic_ns(g, f, x, nx, rg) {
+    let n = get64(g + 184);
+    put64(g + 184, n + 1);
+    sm_extra(g, 16);
+    am_guard_check(g, 16);
+    bo(g, "    sub sp, sp, #16\n    mov x0, sp\n    mov x16, #-89\n    svc #0x80\n    cbnz x0, ");
+    am_mono_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    mov x16, #-3\n    svc #0x80\n    ldr w1, [sp]\n    ldr w2, [sp, #4]\n    mov x3, #0\n    cmp x1, x3\n    cset x4, le\n    cbnz x4, ");
+    am_mono_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    cmp x2, x3\n    cset x4, le\n    cbnz x4, ");
+    am_mono_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    sdiv x5, x0, x2\n    msub x6, x5, x2, x0\n    mul x5, x5, x1\n    mul x6, x6, x1\n    sdiv x6, x6, x2\n    add x0, x5, x6\n    b ");
+    am_mono_lbl(g, f, n, 1); bo_end(g);
+    am_mono_lbl(g, f, n, 0); bo(g, ":\n    mov x0, #-5\n");
+    am_mono_lbl(g, f, n, 1); bo(g, ":\n    add sp, sp, #16\n");
+    if (rg == 0) { am_cur_clr(g); }
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+fn am_sys_num(p) {
+    if (zcr_strcmp(sdata(p), "read") == 0)  { return 3; }
+    if (zcr_strcmp(sdata(p), "write") == 0) { return 4; }
+    if (zcr_strcmp(sdata(p), "open") == 0)  { return 5; }
+    if (zcr_strcmp(sdata(p), "close") == 0) { return 6; }
+    if (zcr_strcmp(sdata(p), "exit") == 0)  { return 1; }
+    if (zcr_strcmp(sdata(p), "fork") == 0)   { return 2; }
+    if (zcr_strcmp(sdata(p), "execve") == 0) { return 59; }
+    if (zcr_strcmp(sdata(p), "wait4") == 0)  { return 7; }
+    if (zcr_strcmp(sdata(p), "pipe") == 0)   { return 42; }
+    if (zcr_strcmp(sdata(p), "dup2") == 0)   { return 90; }
+    if (zcr_strcmp(sdata(p), "getpid") == 0) { return 20; }
+    if (zcr_strcmp(sdata(p), "mkdir") == 0)  { return 136; }
+    if (zcr_strcmp(sdata(p), "unlink") == 0) { return 10; }
+    if (zcr_strcmp(sdata(p), "chmod") == 0)  { return 15; }
+    if (zcr_strcmp(sdata(p), "access") == 0) { return 33; }
+    if (zcr_strcmp(sdata(p), "chdir") == 0)  { return 12; }
+    if (zcr_strcmp(sdata(p), "stat") == 0)   { return 338; }
+    if (zcr_strcmp(sdata(p), "getdents") == 0) { return 344; }
+    // macOS 26 removed __getcwd: the lowering is open+fcntl(F_GETPATH)+close, so there is no
+    // kernel number. -1 keeps the name in the table without pretending otherwise.
+    if (zcr_strcmp(sdata(p), "getcwd") == 0)   { return 0 - 1; }
+    // Darwin has no creat syscall: the lowering is open(path, 0x601, mode).
+    if (zcr_strcmp(sdata(p), "create") == 0)   { return 0 - 1; }
+    if (zcr_strcmp(sdata(p), "rename") == 0)   { return 128; }
+    if (zcr_strcmp(sdata(p), "mmap") == 0)  { return 197; }
+    if (zcr_strcmp(sdata(p), "mem_alloc") == 0) { return 197; }
+    if (zcr_strcmp(sdata(p), "mem_free") == 0) { return 73; }
+    if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 131; }
+    if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 0 - 1; }
+    if (zcr_strcmp(sdata(p), "open_append") == 0) { return 5; }
+    return 0 - 1;
+}
+
+// ---------------------------------------------------------------- arithmetic
+
+fn am_f64(g, op, rd, ra, rb) {
+    if (op == 42) {
+        am_beg(g); bo(g, "scvtf d0, "); bo(g, ra); bo(g, "\n");
+    } else {
+        am_beg(g); bo(g, "fmov d0, "); bo(g, ra); bo(g, "\n");
+    }
+    if (op == 43) {
+        am_beg(g); bo(g, "fcvtzs "); bo(g, rd); bo(g, ", d0\n"); return 0;
+    }
+    if (op < 42) {
+        am_beg(g); bo(g, "fmov d1, "); bo(g, rb); bo(g, "\n");
+        if (op < 36) {
+            am_beg(g); bo(g, "f"); bo(g, op_text(op) + 4); bo(g, " d0, d0, d1\n");
+        } else {
+            // FCMP unordered is NZCV=0011: LO/LS reject it,
+            // as do GT/GE/EQ; NE intentionally accepts it.
+            var cc = "ne";
+            if (op == 36) { cc = "lo"; }
+            else if (op == 37) { cc = "ls"; }
+            else if (op == 38) { cc = "gt"; }
+            else if (op == 39) { cc = "ge"; }
+            else if (op == 40) { cc = "eq"; }
+            am_beg(g); bo(g, "fcmp d0, d1\n");
+            am_beg(g); bo(g, "cset "); bo(g, rd); bo(g, ", "); bo(g, cc); bo(g, "\n");
+            return 0;
+        }
+    }
+    am_beg(g); bo(g, "fmov "); bo(g, rd); bo(g, ", d0\n");
+    return 0;
+}
+
+fn am_binop(g, op) {
+    if (ir_f64(op)) { return am_f64(g, op, "x0", "x0", "x1"); }
+    if (op == 1) {
+        aml(g, "add x0, x0, x1");
+    } else if (op == 2) {
+        aml(g, "sub x0, x0, x1");
+    } else if (op == 3) {
+        aml(g, "mul x0, x0, x1");
+    } else if (op == 4) {
+        aml(g, "sdiv x0, x0, x1");
+    } else if (op == 5) {
+        aml(g, "sdiv x2, x0, x1");
+        aml(g, "msub x0, x2, x1, x0");
+    } else if (op == 6) {
+        aml(g, "and x0, x0, x1");
+    } else if (op == 7) {
+        aml(g, "orr x0, x0, x1");
+    } else if (op == 8) {
+        aml(g, "eor x0, x0, x1");
+    } else if (op == 9) {
+        aml(g, "lslv x0, x0, x1");
+    } else if (op == 10) {
+        aml(g, "asrv x0, x0, x1");
+    } else {
+        aml(g, "cmp x0, x1");
+        am_beg(g); bo(g, "cset x0, ");
+        if (op == 11) { bo(g, "lt"); }
+        else if (op == 12) { bo(g, "le"); }
+        else if (op == 13) { bo(g, "gt"); }
+        else if (op == 14) { bo(g, "ge"); }
+        else if (op == 15) { bo(g, "eq"); }
+        else { bo(g, "ne"); }
+        bo_end(g);
+    }
+    return 0;
+}
+
+// The allocation path's ALU: rd/ra/rb are already register names. When hasimm != 0, rb is invalid,
+// and `imm` is an immediate that can be encoded directly (the 12-bit form of add/sub/cmp).
+fn am_binop_rg(g, op, rd, ra, rb, imm, hasimm) {
+    if (ir_f64(op)) { return am_f64(g, op, rd, ra, rb); }
+    if (op >= 11) {
+        am_beg(g); bo(g, "cmp "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+        am_beg(g); bo(g, "cset "); bo(g, rd); bo(g, ", ");
+        if (op == 11) { bo(g, "lt"); }
+        else if (op == 12) { bo(g, "le"); }
+        else if (op == 13) { bo(g, "gt"); }
+        else if (op == 14) { bo(g, "ge"); }
+        else if (op == 15) { bo(g, "eq"); }
+        else { bo(g, "ne"); }
+        bo_end(g);
+        return 0;
+    }
+    if (op == 1 && hasimm != 0) {
+        am_beg(g); bo(g, "add "); bo(g, rd); bo(g, ", "); bo(g, ra); bo_num(g, ", #", imm); bo_end(g);
+        return 0;
+    }
+    if (op == 2 && hasimm != 0) {
+        am_beg(g); bo(g, "sub "); bo(g, rd); bo(g, ", "); bo(g, ra); bo_num(g, ", #", imm); bo_end(g);
+        return 0;
+    }
+    if (op == 1) {
+        am_beg(g); bo(g, "add "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == 2) {
+        am_beg(g); bo(g, "sub "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == 3) {
+        am_beg(g); bo(g, "mul "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == 4) {
+        am_beg(g); bo(g, "sdiv "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == 5) {
+        am_beg(g); bo(g, "sdiv x2, "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+        am_beg(g); bo(g, "msub "); bo(g, rd); bo(g, ", x2, "); bo(g, rb); bo(g, ", "); bo(g, ra); bo_end(g);
+    } else if (op == 6) {
+        am_beg(g); bo(g, "and "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == 7) {
+        am_beg(g); bo(g, "orr "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == 8) {
+        am_beg(g); bo(g, "eor "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == 9) {
+        am_beg(g); bo(g, "lslv "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else {
+        am_beg(g); bo(g, "asrv "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- instructions
+
+fn am_pipe_lbl(g, f, n) {
+    bo(g, "cfn_");
+    bo_sym(g, fn_name(f));
+    bo_num(g, "_pipe_", n);
+}
+
+// macOS arm64 pipe() takes no arguments and returns the two fds in x0/x1.
+// The language-level sys_pipe(fds) stores them in the caller's 8-byte buffer
+// and returns 0; on error the buffer is unspecified and -errno is returned.
+fn am_sys_pipe(g, f, x, nx, rg) {
+    let lbl = get64(g + 160);
+    let ap = i_argp(x);
+    let p = get64(ap + 8);
+    if (rg != 0) { am_ldop(g, "x0", get64(ap), p); }
+    else { am_ldv(g, "x0", get64(ap), p); }
+    sm_extra(g, 16);
+    am_guard_check(g, 16);
+    aml(g, "sub sp, sp, #16");
+    aml(g, "str x0, [sp]");
+    aml(g, "mov x16, #42");
+    aml(g, "svc #0x80");
+    aml(g, "cneg x0, x0, cs");
+    // x17/x18 are outside both register pools, so they are safe scratch
+    // here: x18 keeps the buffer address, x17 the error flag.
+    aml(g, "ldr x18, [sp]");
+    aml(g, "add sp, sp, #16");
+    aml(g, "cmp x0, xzr");
+    aml(g, "cset x17, lt");
+    am_beg(g); bo(g, "cbnz x17, "); am_pipe_lbl(g, f, lbl); bo_end(g);
+    aml(g, "str w0, [x18]");
+    aml(g, "str w1, [x18, #4]");
+    aml(g, "mov x0, #0");
+    am_pipe_lbl(g, f, lbl); bo(g, ":\n");
+    am_cur_clr(g);
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+// The arm64 half of the stat primitive (macOS stat64): the kernel writes its own structure
+// into a 160-byte scratch, then the four IR fields are copied out. Darwin offsets: mode u16
+// @4, size @96, mtime sec @48, nsec @56. rg selects the register-allocated emitter's
+// operand form (am_ldop/am_stdef) instead of the default one (am_ldv/am_store).
+fn am_sys_stat(g, f, x, nx, rg) {
+    let ap = i_argp(x);
+    if (rg != 0) {
+        am_ldop(g, "x0", get64(ap), get64(ap + 8));
+        am_ldop(g, "x1", get64(ap + 16), get64(ap + 24));
+    } else {
+        am_ldv(g, "x0", get64(ap), get64(ap + 8));
+        am_ldv(g, "x1", get64(ap + 16), get64(ap + 24));
+    }
+    aml(g, "mov x9, x1");         // the caller's record
+    sm_extra(g, NATIVE_STAT_SCRATCH);
+    am_guard_check(g, NATIVE_STAT_SCRATCH);
+    am_sub_sp(g, NATIVE_STAT_SCRATCH);
+    aml(g, "mov x1, sp");
+    am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
+    aml(g, "svc #0x80");
+    aml(g, "cneg x0, x0, cs");
+    aml(g, "mov x10, x0");        // keep the result across the copy
+    aml(g, "ldrh w2, [sp, #4]");
+    aml(g, "stur x2, [x9, #0]");
+    aml(g, "ldur x3, [sp, #96]");
+    aml(g, "stur x3, [x9, #8]");
+    aml(g, "ldur x4, [sp, #48]");
+    aml(g, "stur x4, [x9, #16]");
+    aml(g, "ldur x5, [sp, #56]");
+    aml(g, "stur x5, [x9, #24]");
+    am_add_sp(g, NATIVE_STAT_SCRATCH);
+    aml(g, "mov x0, x10");
+    if (rg == 0) { am_cur_clr(g); }
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+fn am_lock_lbl(g, f, n, k) {
+    bo(g, "cfn_");
+    bo_sym(g, fn_name(f));
+    bo_num(g, "_lock_", n);
+    bo_num(g, "_", k);
+}
+
+// macOS arm64 non-blocking exclusive lock acquire. path x0, out x1.
+// Returns 0 (handle stored at out), 1 busy, or negative errno.
+fn am_sys_lock_open(g, f, x, nx, rg) {
+    let ap = i_argp(x);
+    if (rg != 0) {
+        am_ldop(g, "x0", get64(ap), get64(ap + 8));
+        am_ldop(g, "x1", get64(ap + 16), get64(ap + 24));
+    } else {
+        am_ldv(g, "x0", get64(ap), get64(ap + 8));
+        am_ldv(g, "x1", get64(ap + 16), get64(ap + 24));
+    }
+    let n = get64(g + 184);
+    put64(g + 184, n + 1);
+    bo(g, "    mov x9, x1\n    mov x3, #0\n    cmp x0, x3\n    cset x4, eq\n    cbnz x4, ");
+    am_lock_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    cmp x1, x3\n    cset x4, eq\n    cbnz x4, "); am_lock_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    movz x1, #0x202\n    movk x1, #0x100, lsl #16\n    mov x2, #384\n    mov x16, #5\n    svc #0x80\n    cneg x0, x0, cs\n    mov x3, #0\n    cmp x0, x3\n    cset x4, lt\n    cbnz x4, ");
+    am_lock_lbl(g, f, n, 1); bo_end(g);
+    bo(g, "    mov x10, x0\n    mov x0, x10\n    mov x1, #6\n    mov x16, #131\n    svc #0x80\n    cneg x0, x0, cs\n    mov x3, #0\n    cmp x0, x3\n    cset x4, eq\n    cbnz x4, ");
+    am_lock_lbl(g, f, n, 2); bo_end(g);
+    bo(g, "    mov x11, #-35\n    cmp x0, x11\n    cset x4, eq\n    cbnz x4, "); am_lock_lbl(g, f, n, 3); bo_end(g);
+    bo(g, "    mov x11, x0\n    b "); am_lock_lbl(g, f, n, 4); bo_end(g);
+    am_lock_lbl(g, f, n, 2); bo(g, ":\n    str x10, [x9]\n    mov x0, #0\n    b "); am_lock_lbl(g, f, n, 6); bo_end(g);
+    am_lock_lbl(g, f, n, 3); bo(g, ":\n    mov x11, #1\n");
+    am_lock_lbl(g, f, n, 4); bo(g, ":\n    mov x0, x10\n    mov x16, #6\n    svc #0x80\n    mov x0, x11\n    b "); am_lock_lbl(g, f, n, 6); bo_end(g);
+    am_lock_lbl(g, f, n, 1); bo(g, ":\n    b "); am_lock_lbl(g, f, n, 6); bo_end(g);
+    am_lock_lbl(g, f, n, 0); bo(g, ":\n    mov x0, #-14\n");
+    am_lock_lbl(g, f, n, 6); bo(g, ":\n");
+    if (rg == 0) { am_cur_clr(g); }
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+fn am_inst(g, f, x, nx) {
+    let k = ik(x);
+
+    if (k == 6) {                        // Label
+        am_cur_clr(g);                   // several predecessors merge here, x0 is no longer trustworthy
+        am_lsym(g, f, i_f1(x));
+        bo(g, ":\n");
+        return 0;
+    }
+
+    if (k == 1) {                        // Const
+        am_mov_imm(g, "x0", i_imm(x));
+        am_store(g, x, nx);
+        return 0;
+    }
+
+    if (k == 2) {                        // Copy
+        am_ldv(g, "x0", vtag(x + 32, 0), vnum(x + 32, 0));
+        am_store(g, x, nx);
+        return 0;
+    }
+
+    if (k == 3) {                        // Binop
+        var t0 = vtag(x + 32, 0); var n0 = vnum(x + 32, 0);
+        var t1 = vtag(x + 32, 1); var n1 = vnum(x + 32, 1);
+        // Commutativity: the value is already in x0 but sits in op1 — swap it to op0 to save a store + reload.
+        if (am_comm(i_f1(x)) && am_cur_hit(g, t1, n1) && !am_cur_hit(g, t0, n0)) {
+            var swt = t0; t0 = t1; t1 = swt;
+            var swn = n0; n0 = n1; n1 = swn;
+        }
+        am_ldv(g, "x0", t0, n0);
+        am_ldv(g, "x1", t1, n1);
+        am_cur_clr(g);                   // the next step overwrites x0
+        am_binop(g, i_f1(x));
+        am_store(g, x, nx);
+        return 0;
+    }
+
+    if (k == 4) {                        // Load
+        am_ldv(g, "x0", vtag(x + 32, 0), vnum(x + 32, 0));
+        if (i_imm(x) != 0) {
+            am_mov_imm(g, "x9", i_imm(x));
+            aml(g, "add x0, x0, x9");
+        }
+        if (i_f1(x) == 8) {
+            aml(g, "ldr x0, [x0]");
+        } else if (i_f1(x) == 4) {
+            aml(g, "ldr w0, [x0]");
+        } else if (i_f1(x) == 2) {
+            aml(g, "ldrh w0, [x0]");
+        } else {
+            aml(g, "ldrb w0, [x0]");
+        }
+        am_store(g, x, nx);
+        return 0;
+    }
+
+    if (k == 5) {                        // Store
+        am_ldv(g, "x0", vtag(x + 32, 0), vnum(x + 32, 0));
+        am_ldv(g, "x1", vtag(x + 32, 1), vnum(x + 32, 1));
+        if (i_imm(x) != 0) {
+            am_mov_imm(g, "x9", i_imm(x));
+            aml(g, "add x0, x0, x9");
+            am_cur_clr(g);               // x0 is now "base+displacement", not a slot value
+        }
+        if (i_f1(x) == 8) {
+            aml(g, "str x1, [x0]");
+        } else if (i_f1(x) == 4) {
+            aml(g, "str w1, [x0]");
+        } else if (i_f1(x) == 2) {
+            aml(g, "strh w1, [x0]");
+        } else {
+            aml(g, "strb w1, [x0]");
+        }
+        return 0;
+    }
+
+    if (k == 11) {                       // Alloca
+        var s = i_imm(x);
+        if (s < 1) { s = 1; }
+        let c = get64(g + 48) + (s + 15) / 16 * 16;
+        put64(g + 48, c);
+        am_addr_slot(g, "x0", get64(g + 24) + c);
+        am_store(g, x, nx);
+        return 0;
+    }
+
+    if (k == 12) {                       // Global
+        am_beg(g); bo(g, "adrp x0, "); bo_sym(g, i_f1(x)); bo(g, "@PAGE"); bo_end(g);
+        am_beg(g); bo(g, "add x0, x0, "); bo_sym(g, i_f1(x)); bo(g, "@PAGEOFF"); bo_end(g);
+        am_store(g, x, nx);
+        return 0;
+    }
+
+    if (k == 13) {                       // Syscall
+        if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
+            return am_sys_mem_alloc(g, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "create") == 0) {
+            return am_sys_create(g, f, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "stat") == 0) {
+            return am_sys_stat(g, f, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "getcwd") == 0) {
+            return am_sys_getcwd(g, f, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "getdents") == 0) {
+            let ap = i_argp(x);
+            am_ldv(g, "x0", get64(ap), get64(ap + 8));
+            am_ldv(g, "x1", get64(ap + 16), get64(ap + 24));
+            am_ldv(g, "x2", get64(ap + 32), get64(ap + 40));
+            sm_possible(g, NATIVE_DIR_SCRATCH);
+            aml(g, "bl __zcr_getdents");
+            put64(g + 168, 1);
+            am_cur_clr(g);
+            if (i_dst(x) != 0 - 1) { am_store(g, x, nx); }
+            return 0;
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "pipe") == 0) {
+            return am_sys_pipe(g, f, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) {
+            return am_sys_lock_open(g, f, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) {
+            return am_sys_monotonic_ns(g, f, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
+            return am_sys_open_append(g, f, x, nx, 0);
+        }
+        var i = 0;
+        let ap = i_argp(x);
+        while (i < i_nargs(x)) {
+            am_ldv(g, am_argreg(i), get64(ap + i * 16), get64(ap + i * 16 + 8));
+            i = i + 1;
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
+            aml(g, "mov x2, #0");
+        }
+        am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
+        aml(g, "svc #0x80");
+        if (zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
+            aml(g, "cneg x0, x0, cs");
+        }
+        am_cur_clr(g);                   // svc replaces x0 with the return value
+        if (i_dst(x) != 0 - 1) {
+            am_store(g, x, nx);
+        }
+        return 0;
+    }
+
+    if (k == 7) {                        // Jump
+        am_beg(g); bo(g, "b "); am_lsym(g, f, i_f1(x)); bo_end(g);
+        am_cur_clr(g);
+        return 0;
+    }
+
+    if (k == 8) {                        // Branch
+        am_ldv(g, "x0", vtag(x + 32, 0), vnum(x + 32, 0));
+        am_beg(g); bo(g, "cbnz x0, "); am_lsym(g, f, i_f1(x)); bo_end(g);
+        am_beg(g); bo(g, "b "); am_lsym(g, f, i_imm(x)); bo_end(g);
+        am_cur_clr(g);
+        return 0;
+    }
+
+    if (k == 9) {                        // Call
+        let ap = i_argp(x);
+        let na = i_nargs(x);
+        var ns = na - AM_NREG_ARGS;
+        let pad = align16(8 * sm_max(ns, 0));
+        sm_call(g, i_f1(x), pad);    // BL uses the link register
+        am_guard_check(g, pad);
+        if (ns > 0) {
+            am_sub_sp(g, pad);
+            var si = 0;
+            while (si < ns) {
+                let v = ap + (AM_NREG_ARGS + si) * 16;
+                am_ldv(g, "x0", get64(v), get64(v + 8));
+                am_beg(g); bo_num(g, "str x0, [sp, #", 8 * si); bo(g, "]"); bo_end(g);
+                si = si + 1;
+            }
+        }
+        var i = 0;
+        var nr = na;
+        if (nr > AM_NREG_ARGS) {
+            nr = AM_NREG_ARGS;
+        }
+        while (i < nr) {
+            am_ldv(g, am_argreg(i), get64(ap + i * 16), get64(ap + i * 16 + 8));
+            i = i + 1;
+        }
+        am_beg(g); bo(g, "bl "); am_csym(g, i_f1(x)); bo_end(g);
+        am_cur_clr(g);                   // call replaces x0 with the return value
+        if (pad > 0) {
+            am_add_sp(g, pad);
+        }
+        if (i_dst(x) != 0 - 1) {
+            am_store(g, x, nx);
+        }
+        return 0;
+    }
+
+    if (k == 10) {                       // Ret
+        if (i_dst(x) != 0 - 1) {
+            am_ldv(g, "x0", vtag(x + 32, 0), vnum(x + 32, 0));
+        } else {
+            aml(g, "mov x0, #0");
+        }
+        am_epi(g);
+        return 0;
+    }
+
+    be_fail("Unrecognized IR instruction");
+    return 0;
+}
+
+// ---------------------------------------------------------------- allocation path emission
+//
+// One-to-one with am_inst, but operands and results go straight to their home registers — no more "read the stack → compute into
+// x0 → write the stack". Only spilled values and immediates land in x0/x1; address construction always uses x9.
+// The x0 cache / single-use store elimination are deliberately absent here: the benefit is already covered by direct operands, and
+// mixing the two rule sets would only interfere with each other.
+
+fn am_inst_rg(g, f, x) {
+    let k = ik(x);
+
+    if (k == 6) {                        // Label
+        am_lsym(g, f, i_f1(x));
+        bo(g, ":\n");
+        return 0;
+    }
+
+    if (k == 1) {                        // Const
+        var h = am_dhome(g, i_dst(x));
+        if (h >= 0) {
+            am_mov_imm(g, am_rname(g, h), i_imm(x));
+        } else {
+            am_mov_imm(g, "x0", i_imm(x));
+            am_st_slot_rg(g, "x0", am_slotoff(g, 1, i_dst(x)));
+        }
+        return 0;
+    }
+
+    if (k == 2) {                        // Copy
+        let dst = i_dst(x);
+        let t = vtag(x + 32, 0);
+        let n = vnum(x + 32, 0);
+        let hd = am_dhome(g, dst);
+        if (hd >= 0) {
+            let rd = am_rname(g, hd);
+            if (t == 0) {
+                am_mov_imm(g, rd, n);
+            } else {
+                let hs = am_home(g, t, n);
+                if (hs >= 0) {
+                    if (hs != hd) {
+                        am_beg(g); bo(g, "mov "); bo(g, rd); bo(g, ", "); bo(g, am_rname(g, hs)); bo_end(g);
+                    }
+                } else {
+                    am_ld_slot_rg(g, rd, am_slotoff(g, t, n));
+                }
+            }
+        } else {
+            let doff = am_slotoff(g, 1, dst);
+            if (t == 0) {
+                am_mov_imm(g, "x0", n);
+                am_st_slot_rg(g, "x0", doff);
+            } else {
+                let hs = am_home(g, t, n);
+                if (hs >= 0) {
+                    am_st_slot_rg(g, am_rname(g, hs), doff);
+                } else {
+                    let soff = am_slotoff(g, t, n);
+                    if (soff != doff) {
+                        am_ld_slot_rg(g, "x0", soff);
+                        am_st_slot_rg(g, "x0", doff);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
+    if (k == 3) {                        // Binop
+        let op = i_f1(x);
+        var t0 = vtag(x + 32, 0);
+        var n0 = vnum(x + 32, 0);
+        var t1 = vtag(x + 32, 1);
+        var n1 = vnum(x + 32, 1);
+
+        // Commutativity: when the immediate is in op1, add/sub/cmp can use the 12-bit immediate form;
+        // other commutative operations at least save one mov for op0.
+        if (t0 == 0 && t1 != 0 &&
+            (op == 1 || op == 3 || op == 6 || op == 7 || op == 8)) {
+            var tt = t0; t0 = t1; t1 = tt;
+            var nn = n0; n0 = n1; n1 = nn;
+        }
+
+        let hd = am_dhome(g, i_dst(x));
+        var rd = "x0";
+        if (hd >= 0) {
+            rd = am_rname(g, hd);
+        }
+
+        var ra = "x0";
+        if (t0 != 0) {
+            let ha = am_home(g, t0, n0);
+            if (ha >= 0) {
+                ra = am_rname(g, ha);
+            } else {
+                am_ld_slot_rg(g, "x0", am_slotoff(g, t0, n0));
+            }
+        } else {
+            am_mov_imm(g, "x0", n0);
+        }
+
+        var hasimm = 0;
+        var imm = 0;
+        // Only add/sub can take a 12-bit immediate directly; the assembler's cmp accepts register operands only
+        // (the cmp branch of as_arm64.zcr), so the comparison's immediate must be loaded into x1 first.
+        if (t1 == 0 && n1 >= 0 && n1 <= 4095 && (op == 1 || op == 2)) {
+            hasimm = 1;
+            imm = n1;
+        }
+        var rb = "x1";
+        if (hasimm == 0) {
+            if (t1 != 0) {
+                let hb = am_home(g, t1, n1);
+                if (hb >= 0) {
+                    rb = am_rname(g, hb);
+                } else {
+                    am_ld_slot_rg(g, "x1", am_slotoff(g, t1, n1));
+                }
+            } else {
+                am_mov_imm(g, "x1", n1);
+            }
+        }
+
+        am_binop_rg(g, op, rd, ra, rb, imm, hasimm);
+        if (hd < 0) {
+            am_st_slot_rg(g, "x0", am_slotoff(g, 1, i_dst(x)));
+        }
+        return 0;
+    }
+
+    if (k == 4) {                        // Load
+        let t = vtag(x + 32, 0);
+        let n = vnum(x + 32, 0);
+        var ra = "x0";
+        if (t != 0) {
+            let ha = am_home(g, t, n);
+            if (ha >= 0) {
+                ra = am_rname(g, ha);
+            } else {
+                am_ld_slot_rg(g, "x0", am_slotoff(g, t, n));
+            }
+        } else {
+            am_mov_imm(g, "x0", n);
+        }
+        let hd = am_dhome(g, i_dst(x));
+        var rd = "x0";
+        if (hd >= 0) {
+            rd = am_rname(g, hd);
+        }
+        let off = i_imm(x);
+        var addr = ra;
+        if (off != 0) {
+            var ok = 0;
+            if (i_f1(x) == 8) {
+                if (off >= 0 && (off % 8) == 0 && off <= AM_OFF8_MAX) { ok = 1; }
+            } else if (i_f1(x) == 4) {
+                if (off >= 0 && (off % 4) == 0 && off <= AM_OFF4_MAX) { ok = 1; }
+            } else if (i_f1(x) == 2) {
+                if (off >= 0 && (off % 2) == 0 && off <= AM_OFF2_MAX) { ok = 1; }
+            } else {
+                if (off >= 0 && off <= 4095) { ok = 1; }
+            }
+            if (ok == 0) {
+                am_mov_imm(g, "x9", off);
+                am_beg(g); bo(g, "add x9, "); bo(g, ra); bo(g, ", x9"); bo_end(g);
+                addr = "x9";
+            }
+        }
+        if (i_f1(x) == 8) {
+            am_beg(g); bo(g, "ldr "); bo(g, rd); bo(g, ", ["); bo(g, addr);
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
+            bo(g, "]"); bo_end(g);
+        } else if (i_f1(x) == 4) {
+            am_beg(g); bo(g, "ldr "); bo(g, am_wreg(rd)); bo(g, ", ["); bo(g, addr);
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
+            bo(g, "]"); bo_end(g);
+        } else if (i_f1(x) == 2) {
+            am_beg(g); bo(g, "ldrh "); bo(g, am_wreg(rd)); bo(g, ", ["); bo(g, addr);
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
+            bo(g, "]"); bo_end(g);
+        } else {
+            am_beg(g); bo(g, "ldrb "); bo(g, am_wreg(rd)); bo(g, ", ["); bo(g, addr);
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
+            bo(g, "]"); bo_end(g);
+        }
+        if (hd < 0) {
+            am_st_slot_rg(g, "x0", am_slotoff(g, 1, i_dst(x)));
+        }
+        return 0;
+    }
+
+    if (k == 5) {                        // Store
+        let t = vtag(x + 32, 0);
+        let n = vnum(x + 32, 0);
+        var ra = "x0";
+        if (t != 0) {
+            let ha = am_home(g, t, n);
+            if (ha >= 0) {
+                ra = am_rname(g, ha);
+            } else {
+                am_ld_slot_rg(g, "x0", am_slotoff(g, t, n));
+            }
+        } else {
+            am_mov_imm(g, "x0", n);
+        }
+
+        let vt = vtag(x + 32, 1);
+        let vn = vnum(x + 32, 1);
+        var rb = "x1";
+        if (vt != 0) {
+            let hb = am_home(g, vt, vn);
+            if (hb >= 0) {
+                rb = am_rname(g, hb);
+            } else {
+                am_ld_slot_rg(g, "x1", am_slotoff(g, vt, vn));
+            }
+        } else {
+            am_mov_imm(g, "x1", vn);
+        }
+
+        let off = i_imm(x);
+        var addr = ra;
+        if (off != 0) {
+            var ok = 0;
+            if (i_f1(x) == 8) {
+                if (off >= 0 && (off % 8) == 0 && off <= AM_OFF8_MAX) { ok = 1; }
+            } else if (i_f1(x) == 4) {
+                if (off >= 0 && (off % 4) == 0 && off <= AM_OFF4_MAX) { ok = 1; }
+            } else if (i_f1(x) == 2) {
+                if (off >= 0 && (off % 2) == 0 && off <= AM_OFF2_MAX) { ok = 1; }
+            } else {
+                if (off >= 0 && off <= 4095) { ok = 1; }
+            }
+            if (ok == 0) {
+                am_mov_imm(g, "x9", off);
+                am_beg(g); bo(g, "add x9, "); bo(g, ra); bo(g, ", x9"); bo_end(g);
+                addr = "x9";
+            }
+        }
+        if (i_f1(x) == 8) {
+            am_beg(g); bo(g, "str "); bo(g, rb); bo(g, ", ["); bo(g, addr);
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
+            bo(g, "]"); bo_end(g);
+        } else if (i_f1(x) == 4) {
+            am_beg(g); bo(g, "str "); bo(g, am_wreg(rb)); bo(g, ", ["); bo(g, addr);
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
+            bo(g, "]"); bo_end(g);
+        } else if (i_f1(x) == 2) {
+            am_beg(g); bo(g, "strh "); bo(g, am_wreg(rb)); bo(g, ", ["); bo(g, addr);
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
+            bo(g, "]"); bo_end(g);
+        } else {
+            am_beg(g); bo(g, "strb "); bo(g, am_wreg(rb)); bo(g, ", ["); bo(g, addr);
+            if (off != 0 && zcr_strcmp(addr, "x9") != 0) { bo_num(g, ", #", off); }
+            bo(g, "]"); bo_end(g);
+        }
+        return 0;
+    }
+
+    if (k == 11) {                       // Alloca
+        var sz = i_imm(x);
+        if (sz < 1) { sz = 1; }
+        let c = get64(g + 48) + (sz + 15) / 16 * 16;
+        put64(g + 48, c);
+        am_addr9(g, get64(g + 24) + c);
+        am_stdef(g, i_dst(x), "x9");
+        return 0;
+    }
+
+    if (k == 12) {                       // Global
+        am_beg(g); bo(g, "adrp x9, "); bo_sym(g, i_f1(x)); bo(g, "@PAGE"); bo_end(g);
+        am_beg(g); bo(g, "add x9, x9, "); bo_sym(g, i_f1(x)); bo(g, "@PAGEOFF"); bo_end(g);
+        am_stdef(g, i_dst(x), "x9");
+        return 0;
+    }
+
+    if (k == 7) {                        // Jump
+        am_beg(g); bo(g, "b "); am_lsym(g, f, i_f1(x)); bo_end(g);
+        return 0;
+    }
+
+    if (k == 8) {                        // Branch
+        let t = vtag(x + 32, 0);
+        let n = vnum(x + 32, 0);
+        var ra = "x0";
+        if (t != 0) {
+            let ha = am_home(g, t, n);
+            if (ha >= 0) {
+                ra = am_rname(g, ha);
+            } else {
+                am_ld_slot_rg(g, "x0", am_slotoff(g, t, n));
+            }
+        } else {
+            am_mov_imm(g, "x0", n);
+        }
+        am_beg(g); bo(g, "cbnz "); bo(g, ra); bo(g, ", "); am_lsym(g, f, i_f1(x)); bo_end(g);
+        am_beg(g); bo(g, "b "); am_lsym(g, f, i_imm(x)); bo_end(g);
+        return 0;
+    }
+
+    if (k == 10) {                       // Ret
+        if (i_dst(x) != 0 - 1) {
+            am_ldop(g, "x0", vtag(x + 32, 0), vnum(x + 32, 0));
+        } else {
+            aml(g, "mov x0, #0");
+        }
+        am_epi_rg(g);
+        return 0;
+    }
+
+    // A non-leaf function's values all live in x19..x27, and calls/syscalls never touch them, so the call site
+    // does not move values: each argument is moved into an ABI register, and the return value is moved back to its home (or stack slot).
+    // From the 9th argument on it still goes on the caller's stack, with the same offsets as the default path.
+    if (k == 9) {                        // Call
+        let ap = i_argp(x);
+        let na = i_nargs(x);
+        var ns = na - AM_NREG_ARGS;
+        let pad = align16(8 * sm_max(ns, 0));
+        sm_call(g, i_f1(x), pad);    // BL uses the link register
+        am_guard_check(g, pad);
+        if (ns > 0) {
+            am_sub_sp(g, pad);
+            var si = 0;
+            while (si < ns) {
+                let v = ap + (AM_NREG_ARGS + si) * 16;
+                am_ldop(g, "x0", get64(v), get64(v + 8));
+                am_beg(g); bo_num(g, "str x0, [sp, #", 8 * si); bo(g, "]"); bo_end(g);
+                si = si + 1;
+            }
+        }
+        var i = 0;
+        var nr = na;
+        if (nr > AM_NREG_ARGS) {
+            nr = AM_NREG_ARGS;
+        }
+        while (i < nr) {
+            am_ldop(g, am_argreg(i), get64(ap + i * 16), get64(ap + i * 16 + 8));
+            i = i + 1;
+        }
+        am_beg(g); bo(g, "bl "); am_csym(g, i_f1(x)); bo_end(g);
+        if (pad > 0) {
+            am_add_sp(g, pad);
+        }
+        if (i_dst(x) != 0 - 1) {
+            am_stdef(g, i_dst(x), "x0");
+        }
+        return 0;
+    }
+
+    if (k == 13) {                       // Syscall
+        if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
+            return am_sys_mem_alloc(g, x, 0, 1);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "create") == 0) {
+            return am_sys_create(g, f, x, 0, 1);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "stat") == 0) {
+            return am_sys_stat(g, f, x, 0, 1);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "getcwd") == 0) {
+            return am_sys_getcwd(g, f, x, 0, 1);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "getdents") == 0) {
+            let ap = i_argp(x);
+            am_ldop(g, "x0", get64(ap), get64(ap + 8));
+            am_ldop(g, "x1", get64(ap + 16), get64(ap + 24));
+            am_ldop(g, "x2", get64(ap + 32), get64(ap + 40));
+            sm_possible(g, NATIVE_DIR_SCRATCH);
+            aml(g, "bl __zcr_getdents");
+            put64(g + 168, 1);
+            if (i_dst(x) != 0 - 1) { am_stdef(g, i_dst(x), "x0"); }
+            return 0;
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "pipe") == 0) {
+            return am_sys_pipe(g, f, x, 0, 1);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) {
+            return am_sys_lock_open(g, f, x, 0, 1);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) {
+            return am_sys_monotonic_ns(g, f, x, 0, 1);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
+            return am_sys_open_append(g, f, x, 0, 1);
+        }
+        var i = 0;
+        let ap = i_argp(x);
+        while (i < i_nargs(x)) {
+            am_ldop(g, am_argreg(i), get64(ap + i * 16), get64(ap + i * 16 + 8));
+            i = i + 1;
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
+            aml(g, "mov x2, #0");
+        }
+        am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
+        aml(g, "svc #0x80");
+        if (zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
+            aml(g, "cneg x0, x0, cs");
+        }
+        if (i_dst(x) != 0 - 1) {
+            am_stdef(g, i_dst(x), "x0");
+        }
+        return 0;
+    }
+
+    be_fail("unknown IR instruction (allocation path)");
+    return 0;
+}
+
+// ---------------------------------------------------------------- functions
+
+fn am_func(g, f) {
+    collect_slots(g, f);
+    let slots = get64(g + 24);
+    let extra = calc_extra(f);
+    put64(g + 48, 0);
+
+    // The new path is taken only with --opt and a successful allocation. h+144 is --opt, h+152 is "allocation allowed"
+    // (--no-regalloc turns it off, disabling only the allocation and keeping Phase 1a).
+    // Both leaf and non-leaf functions can be allocated: leaf functions use the caller-saved pool, non-leaf functions the callee-saved
+    // pool and save/restore them in the prologue/epilogue (`ra_plan` applies its own capacity guardrails).
+    let h = get64(g);
+    var use_rg = 0;
+    if (get64(h + 144) != 0 && get64(h + 152) != 0) {
+        if (ra_plan(g, f) != 0) {
+            use_rg = 1;
+        }
+    }
+
+    // g+112 is the pool number (1 = the caller-saved pool for leaf functions), g+120 the bitmap of callee-saved
+    // registers used by this function, g+136 the pool size.
+    var leaf = 1;
+    var mask = 0;
+    var nsaves = 0;
+    if (use_rg != 0) {
+        leaf = ra_eligible(f);
+        let nregs = ra_nregs(f);
+        put64(g + 112, leaf);
+        put64(g + 136, nregs);
+        if (leaf == 0) {
+            var s = 0;
+            while (s < get64(g + 16)) {
+                let hv = get64(get64(g + 104) + s * 8);
+                // Only callee-saved homes (0..8) need saving; 9..16 are caller-saved.
+                if (hv >= 0 && hv < RA_REGS_CALLEE) {
+                    mask = mask | (1 << hv);
+                }
+                s = s + 1;
+            }
+            var r = 0;
+            while (r < RA_REGS_CALLEE) {
+                if ((mask & (1 << r)) != 0) {
+                    nsaves = nsaves + 1;
+                }
+                r = r + 1;
+            }
+        }
+    }
+    put64(g + 120, mask);
+    let frame = (slots + extra + 8 * nsaves + 15) / 16 * 16;
+    if (frame > NATIVE_MAX_FRAME) { be_fail("native stack frame is too large"); }
+    let saves = 16;                       // pair x29/x30 in the prologue
+    let depth = frame + saves;
+    sm_frame(g, f, depth);
+
+    if (get64(g + 56) != 0) {
+        bo(g, "\n");
+    }
+    put64(g + 56, 1);
+
+    // Function entry phase. A64 instructions are a fixed 4 bytes and the .text start sits on an 8-byte boundary, so
+    // the parity of the instruction count decides whether the entry lands in the first half (even) or the second half (odd) of an 8-byte pair.
+    // The allocation path shortens non-leaf functions considerably, so the whole .text shifts earlier; the pointer-chasing
+    // loop of `list.walk` measured 24ms in the "second half" phase and 29ms in the "first half" (±4 bytes reproduces it),
+    // while other hot loops are insensitive to the phase. A never-executed `mov x9, x9` is appended here so that every
+    // allocated function's entry lands in the second-half phase; the default path does not pad, so its bytes are unchanged.
+    if (use_rg != 0 && (get64(g + 160) % 2) == 0) {
+        aml(g, "mov x9, x9");
+    }
+
+    bo(g, "cfn_");
+    bo_sym(g, fn_name(f));
+    bo(g, ":\n");
+    am_guard_check(g, depth);
+    am_beg(g); bo_num(g, "stp x29, x30, [sp, #-", saves); bo(g, "]!"); bo_end(g);
+    aml(g, "mov x29, sp");
+    am_sub_sp(g, frame);
+    if (use_rg == 0) {
+        am_cur_clr(g);
+    } else {
+        am_save_regs(g);
+    }
+
+    // Arguments are landed: register homes go straight into mov (from the 9th on, they are first taken off the caller's stack),
+    // slot homes follow the old path.
+    var i = 0;
+    while (i < fn_np(f)) {
+        var off = 8 * (kfind(g, 2, i) + 1);
+        var arg = 0;
+        if (i >= AM_NREG_ARGS) {
+            am_beg(g); bo_num(g, "ldr x0, [x29, #", 16 + 8 * (i - AM_NREG_ARGS)); bo(g, "]"); bo_end(g);
+            arg = 1;
+        }
+        var home = 0 - 1;
+        if (use_rg != 0) {
+            home = get64(am_homep(g) + (kfind(g, 2, i) * 8));
+        }
+        if (home >= 0) {
+            if (arg == 0) {
+                am_beg(g); bo(g, "mov "); bo(g, am_rname(g, home)); bo(g, ", "); bo(g, am_argreg(i)); bo_end(g);
+            } else {
+                am_beg(g); bo(g, "mov "); bo(g, am_rname(g, home)); bo(g, ", x0"); bo_end(g);
+            }
+        } else if (arg == 0) {
+            if (use_rg != 0) {
+                am_st_slot_rg(g, am_argreg(i), off);
+            } else {
+                am_st_slot(g, am_argreg(i), off);
+            }
+        } else {
+            if (use_rg != 0) {
+                am_st_slot_rg(g, "x0", off);
+            } else {
+                am_st_slot(g, "x0", off);
+            }
+        }
+        i = i + 1;
+    }
+
+    var x = fn_head(f);
+    if (use_rg != 0) {
+        while (x != 0) {
+            am_inst_rg(g, f, x);
+            sm_after_inst(g, x);
+            x = i_next(x);
+        }
+    } else {
+        am_count_uses(g, f);
+        while (x != 0) {
+            am_inst(g, f, x, i_next(x));
+            sm_after_inst(g, x);
+            x = i_next(x);
+        }
+    }
+    if (fn_tail(f) == 0) {
+        aml(g, "mov x0, #0");
+        if (use_rg != 0) {
+            am_epi_rg(g);
+        } else {
+            am_epi(g);
+        }
+    } else if (ik(fn_tail(f)) != 10) {
+        aml(g, "mov x0, #0");
+        if (use_rg != 0) {
+            am_epi_rg(g);
+        } else {
+            am_epi(g);
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- protected stack ABI
+
+fn am_guard_check(g, depth) {
+    if (!ng_enabled(g) || depth == 0) { return 0; }
+    if (depth <= 4095) {
+        am_beg(g); bo_num(g, "sub x16, sp, #", depth); bo_end(g);
+    } else {
+        am_mov_imm(g, "x16", depth);
+        aml(g, "sub x16, sp, x16");
+    }
+    aml(g, "cmp x16, x28");
+    // Two-instruction branch keeps the conditional displacement local.
+    // The long branch reaches any location in the native image.
+    aml(g, "b.ge #8");
+    aml(g, "b __zcr_stack_limit");
+    return 0;
+}
+
+fn am_guard_init(g, stack) {
+    aml(g, "cmp x0, xzr");
+    aml(g, "b.ge #8");
+    aml(g, "b __zcr_stack_setup");
+    am_mov_imm(g, "x9", NG_PAGE);
+    aml(g, "add x28, x0, x9");
+    aml(g, "mov x0, x28");
+    am_mov_imm(g, "x1", stack);
+    aml(g, "mov x2, #3");
+    aml(g, "mov x16, #74");
+    aml(g, "svc #0x80");
+    aml(g, "cbnz x0, __zcr_stack_setup");
+    aml(g, "mov x0, x28");
+    return 0;
+}
+
+fn am_guard_fatal(g, setup) {
+    let msg = ng_msg_symbol(setup);
+    let len = ng_msg_len(setup);
+    let code = ng_status(setup);
+    bo(g, ng_fail_symbol(setup)); bo(g, ":\n");
+    aml(g, "mov x0, #2");
+    am_beg(g); bo(g, "adrp x1, "); bo(g, msg); bo(g, "@PAGE"); bo_end(g);
+    am_beg(g); bo(g, "add x1, x1, "); bo(g, msg); bo(g, "@PAGEOFF"); bo_end(g);
+    am_beg(g); bo_num(g, "mov x2, #", len); bo_end(g);
+    aml(g, "mov x16, #4");
+    aml(g, "svc #0x80");
+    am_beg(g); bo_num(g, "mov x0, #", code); bo_end(g);
+    aml(g, "mov x16, #1");
+    aml(g, "svc #0x80");
+    return 0;
+}
+
+// ---------------------------------------------------------------- entry
+
+fn am_start(g, mainf, stack) {
+    let h = get64(g);
+    let np = fn_np(mainf);
+
+    bo(g, ".text\n.globl _start\n_start:\n");
+    // dyld/LC_MAIN: x0 = argc, x1 = argv. zcr_argc/zcr_argv need argv-8.
+    aml(g, "sub x19, x1, #8");
+    let args = startup_args_data(h);
+    if (args) {
+        let sym = d_name(args);
+        bo(g, "    adrp x9, "); bo_sym(g, sym); bo(g, "@PAGE\n");
+        bo(g, "    add x9, x9, "); bo_sym(g, sym); bo(g, "@PAGEOFF\n");
+        // dyld supplies argc as C int and argv as a pointer.
+        bo(g, "    mov w10, w0\n    str x10, [x9]\n    str x1, [x9, #8]\n");
+    }
+
+
+    aml(g, "mov x0, #0");
+    let guard = ng_enabled(g);
+    am_mov_imm(g, "x1", stack + guard * NG_PAGE);
+    am_beg(g); bo_num(g, "mov x2, #", (1 - guard) * 3); bo_end(g);
+    am_mov_imm(g, "x3", 0x1002);
+    aml(g, "mov x4, #-1");
+    aml(g, "mov x5, #0");
+    aml(g, "mov x16, #197");
+    aml(g, "svc #0x80");
+    aml(g, "cneg x0, x0, cs");
+    if (guard) { am_guard_init(g, stack); }
+    am_mov_imm(g, "x9", stack);
+    aml(g, "add x0, x0, x9");
+    sm_frame(g, 0, NATIVE_SHORT_HEADROOM);
+    am_beg(g); bo_num(g, "sub sp, x0, #", NATIVE_SHORT_HEADROOM); bo_end(g);
+
+    if (np >= 1) {
+        aml(g, "mov x0, #0");
+        am_mov_imm(g, "x1", 65536);
+        aml(g, "mov x2, #3");
+        am_mov_imm(g, "x3", 0x1002);
+        aml(g, "mov x4, #-1");
+        aml(g, "mov x5, #0");
+        aml(g, "mov x16, #197");
+        aml(g, "svc #0x80");
+        aml(g, "cneg x0, x0, cs");
+        aml(g, "mov x9, x0");
+        var i = 1;
+        var nr = np;
+        if (nr > AM_NREG_ARGS) { nr = AM_NREG_ARGS; }
+        while (i < nr) {
+            am_beg(g); bo(g, "mov "); bo(g, am_argreg(i)); bo(g, ", #0"); bo_end(g);
+            i = i + 1;
+        }
+        aml(g, "mov x0, x9");
+    }
+
+    if (np >= 2) {
+        aml(g, "mov x1, x19");
+        var j = 2;
+        var nr2 = np;
+        if (nr2 > AM_NREG_ARGS) { nr2 = AM_NREG_ARGS; }
+        while (j < nr2) {
+            am_beg(g); bo(g, "mov "); bo(g, am_argreg(j)); bo(g, ", #0"); bo_end(g);
+            j = j + 1;
+        }
+    }
+
+    let pad = align16(8 * sm_max(np - AM_NREG_ARGS, 0));
+    sm_call(g, fn_name(mainf), pad);
+    am_guard_check(g, pad);
+    if (pad > 0) {
+        am_sub_sp(g, pad);
+        var s = 0;
+        while (s < np - AM_NREG_ARGS) {
+            am_beg(g); bo_num(g, "str xzr, [sp, #", 8 * s); bo(g, "]"); bo_end(g);
+            s = s + 1;
+        }
+    }
+    aml(g, "bl cfn_main");
+    if (pad > 0) {
+        am_add_sp(g, pad);
+    }
+    aml(g, "mov x16, #1");
+    aml(g, "svc #0x80");
+    put64(g + 56, 1);
+    return 0;
+}
+
+// The arm64 half of getdents (macOS getdirentries64): raw records in, the packed
+// [namelen][type][name][NUL] stream out, rewritten in place. The kernel needs a writable
+// offset slot (x3); the fd position advances across calls. Only scratch registers and x17
+// are used, so caller values in x19..x27 stay put.
+fn am_gd_helper(g) {
+    bo(g, "__zcr_getdents:\n");
+    aml(g, "mov x3, #0");
+    aml(g, "cmp x2, x3");
+    aml(g, "cset x4, le");
+    aml(g, "cbnz x4, __zcr_gd_zero");
+    aml(g, "mov x17, x1");
+    am_guard_check(g, NATIVE_DIR_SCRATCH);
+    am_sub_sp(g, NATIVE_DIR_SCRATCH);
+    aml(g, "mov x3, sp");
+    aml(g, "mov x16, #344");
+    aml(g, "svc #0x80");
+    aml(g, "cneg x0, x0, cs");
+    aml(g, "add sp, sp, #16");
+    aml(g, "mov x4, #0");
+    aml(g, "cmp x0, x4");
+    aml(g, "cset x5, le");
+    aml(g, "cbnz x5, __zcr_gd_ret");
+    aml(g, "mov x8, x17");
+    aml(g, "mov x9, x17");
+    aml(g, "mov x10, x17");
+    aml(g, "add x10, x10, x0");
+    bo(g, "__zcr_gd_loop:\n");
+    aml(g, "cmp x8, x10");
+    aml(g, "cset x4, ge");
+    aml(g, "cbnz x4, __zcr_gd_fin");
+    aml(g, "ldrh w11, [x8, #16]");   // d_reclen
+    aml(g, "ldrh w12, [x8, #18]");   // d_namlen
+    aml(g, "ldrb w13, [x8, #20]");   // d_type
+    aml(g, "strb w12, [x9]");
+    aml(g, "strb w13, [x9, #1]");
+    aml(g, "add x5, x8, #21");
+    aml(g, "add x6, x9, #2");
+    aml(g, "mov x7, x12");
+    aml(g, "add x12, x12, #1");
+    bo(g, "__zcr_gd_copy:\n");
+    aml(g, "ldrb w4, [x5]");
+    aml(g, "strb w4, [x6]");
+    aml(g, "add x5, x5, #1");
+    aml(g, "add x6, x6, #1");
+    aml(g, "sub x12, x12, #1");
+    aml(g, "cbnz x12, __zcr_gd_copy");
+    aml(g, "add x9, x9, x7");
+    aml(g, "add x9, x9, #3");
+    aml(g, "add x8, x8, x11");
+    aml(g, "b __zcr_gd_loop");
+    bo(g, "__zcr_gd_fin:\n");
+    aml(g, "sub x0, x9, x17");
+    aml(g, "ret");
+    bo(g, "__zcr_gd_zero:\n");
+    aml(g, "mov x0, #0");
+    bo(g, "__zcr_gd_ret:\n");
+    aml(g, "ret");
+    return 0;
+}
+
+fn am_cwd_lbl(g, f, n, k) {
+    bo(g, "cfn_");
+    bo_sym(g, fn_name(f));
+    bo_num(g, "_cwd_", n);
+    bo_num(g, "_", k);
+}
+
+// The arm64 (macOS) getcwd: open(".") + fcntl(F_GETPATH) + close. F_GETPATH always writes
+// PATH_MAX (1024) bytes, so the size is checked first — the same rule the x86 lowering applies
+// on Linux, so one contract covers every target. "." goes into the caller's buffer and is
+// overwritten by the path. x9 = buffer, x10 = fd, x11 = fcntl result.
+fn am_sys_getcwd(g, f, x, nx, rg) {
+    let ap = i_argp(x);
+    if (rg != 0) {
+        am_ldop(g, "x0", get64(ap), get64(ap + 8));
+        am_ldop(g, "x1", get64(ap + 16), get64(ap + 24));
+    } else {
+        am_ldv(g, "x0", get64(ap), get64(ap + 8));
+        am_ldv(g, "x1", get64(ap + 16), get64(ap + 24));
+    }
+    // g+160 is the instruction counter am_beg maintains for the layout phase; label numbers
+    // get their own slot (g+184) so calling getcwd never shifts that phase.
+    let n = get64(g + 184);
+    put64(g + 184, n + 1);
+    aml(g, "mov x3, #1024");
+    aml(g, "cmp x1, x3");
+    aml(g, "cset x4, lt");
+    am_beg(g); bo(g, "cbnz x4, "); am_cwd_lbl(g, f, n, 0); bo_end(g);
+    // A null buffer is the interpreter's -EFAULT; "." is about to be written through it.
+    // (The assembler has no cbz; cset + cbnz is the vocabulary it does have.)
+    aml(g, "mov x3, #0");
+    aml(g, "cmp x0, x3");
+    aml(g, "cset x4, eq");
+    am_beg(g); bo(g, "cbnz x4, "); am_cwd_lbl(g, f, n, 3); bo_end(g);
+    aml(g, "mov x9, x0");
+    aml(g, "mov w2, #46");
+    aml(g, "strb w2, [x9]");
+    aml(g, "strb wzr, [x9, #1]");
+    aml(g, "mov x0, x9");
+    aml(g, "mov x1, #0");
+    aml(g, "mov x16, #5");
+    aml(g, "svc #0x80");
+    aml(g, "cneg x0, x0, cs");
+    aml(g, "mov x3, #0");
+    aml(g, "cmp x0, x3");
+    aml(g, "cset x4, lt");
+    am_beg(g); bo(g, "cbnz x4, "); am_cwd_lbl(g, f, n, 1); bo_end(g);
+    aml(g, "mov x10, x0");
+    aml(g, "mov x0, x10");
+    aml(g, "mov x1, #50");
+    aml(g, "mov x2, x9");
+    aml(g, "mov x16, #92");
+    aml(g, "svc #0x80");
+    aml(g, "cneg x0, x0, cs");
+    aml(g, "mov x11, x0");
+    aml(g, "mov x0, x10");
+    aml(g, "mov x16, #6");
+    aml(g, "svc #0x80");
+    aml(g, "mov x0, x11");
+    am_beg(g); bo(g, "b "); am_cwd_lbl(g, f, n, 2); bo_end(g);
+    am_cwd_lbl(g, f, n, 0); bo(g, ":\n");
+    aml(g, "mov x0, #-34");              // ERANGE
+    am_beg(g); bo(g, "b "); am_cwd_lbl(g, f, n, 2); bo_end(g);
+    am_cwd_lbl(g, f, n, 3); bo(g, ":\n");
+    aml(g, "mov x0, #-14");              // EFAULT
+    am_beg(g); bo(g, "b "); am_cwd_lbl(g, f, n, 2); bo_end(g);
+    am_cwd_lbl(g, f, n, 1); bo(g, ":\n");
+    am_cwd_lbl(g, f, n, 2); bo(g, ":\n");
+    if (rg == 0) { am_cur_clr(g); }
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+// create: create-or-truncate, write-only; the fd comes back like sys_open's.
+// Darwin has no creat syscall, so it is open(path, 0x601, mode) -- 0x601 is
+// O_WRONLY(1) | O_CREAT(0x200) | O_TRUNC(0x400). The mode only matters with O_CREAT set.
+fn am_sys_create(g, f, x, nx, rg) {
+    let ap = i_argp(x);
+    if (rg != 0) {
+        am_ldop(g, "x0", get64(ap), get64(ap + 8));
+        am_ldop(g, "x2", get64(ap + 16), get64(ap + 24));
+    } else {
+        am_ldv(g, "x0", get64(ap), get64(ap + 8));
+        am_ldv(g, "x2", get64(ap + 16), get64(ap + 24));
+    }
+    aml(g, "mov x1, #1537");           // O_WRONLY|O_CREAT|O_TRUNC
+    aml(g, "mov x16, #5");             // open
+    aml(g, "svc #0x80");
+    aml(g, "cneg x0, x0, cs");
+    if (rg == 0) { am_cur_clr(g); }
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+fn am_sys_open_append(g, f, x, nx, rg) {
+    let ap = i_argp(x);
+    if (rg != 0) {
+        am_ldop(g, "x0", get64(ap), get64(ap + 8));
+        am_ldop(g, "x2", get64(ap + 16), get64(ap + 24));
+    } else {
+        am_ldv(g, "x0", get64(ap), get64(ap + 8));
+        am_ldv(g, "x2", get64(ap + 16), get64(ap + 24));
+    }
+    // O_WRONLY(1)|O_CREAT(0x200)|O_APPEND(8) = 521; Darwin open is 5.
+    bo(g, "    mov x1, #521\n    mov x16, #5\n    svc #0x80\n    cneg x0, x0, cs\n");
+    if (rg == 0) { am_cur_clr(g); }
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+// Darwin packs the occupied stack slots at natural width, independently
+// of each register bank. The Zincar side always uses the word convention.
+fn am_c_width(tc) {
+    if (tc == C_F32) { return 4; }
+    if (c_float(tc) || c_ptr(tc)) { return 8; }
+    return c_bits(tc) / 8;
+}
+
+fn am_c_locs(d, table, words) {
+    var gp = 0;
+    var fp = 0;
+    var stack = 0;
+    for (var i = 0; i < get64(d + 16); i = i + 1) {
+        let tc = c_param(d, i);
+        var loc = 16;
+        if (!words && c_float(tc)) {
+            if (fp < 8) { loc = 8 + fp; fp = fp + 1; }
+        } else if (gp < 8) { loc = gp; gp = gp + 1; }
+        if (loc == 16) {
+            let width = tsel(words, 8, am_c_width(tc));
+            stack = (stack + width - 1) / width * width;
+            loc = 16 + stack;
+            stack = stack + width;
+        }
+        put64(table + i * 8, loc);
+    }
+    return stack;
+}
+
+fn am_c_mem(g, width, base, off, load) {
+    var reg = base;
+    var offset = off;
+    if (off % width || off / width > 4095) {
+        am_mov_imm(g, "x12", off);
+        am_beg(g); bo(g, "add x12, "); bo(g, base); bo(g, ", x12"); bo_end(g);
+        reg = "x12";
+        offset = 0;
+    }
+    am_beg(g);
+    if (load) { bo(g, "ldr"); } else { bo(g, "str"); }
+    if (width == 1) { bo(g, "b"); }
+    if (width == 2) { bo(g, "h"); }
+    bo(g, tsel(width == 8, " x9, [", " w9, ["));
+    bo(g, reg); bo_num(g, ", #", offset); bo(g, "]"); bo_end(g);
+}
+
+fn am_c_fmove(g, tc, slot, out, word) {
+    let fr = tsel(tc == C_F32, "s", "d");
+    let gr = tsel(tc == C_F32, "w", "x");
+    am_beg(g); bo(g, "fmov ");
+    if (out) { bo_num(g, fr, slot); bo(g, ", "); bo_num(g, gr, word); }
+    else { bo_num(g, gr, word); bo(g, ", "); bo_num(g, fr, slot); }
+    bo_end(g);
+}
+
+fn am_c_extend(g, tc, dst, src) {
+    let width = am_c_width(tc);
+    am_beg(g);
+    if (width == 1 || width == 2) {
+        bo(g, tsel(c_signed(tc), "sxt", "uxt")); bo(g, tsel(width == 1, "b w", "h w"));
+        bon(g, dst); bo_num(g, ", w", src);
+    } else {
+        bo_num(g, "mov x", dst); bo_num(g, ", x", src);
+    }
+    bo_end(g);
+}
+
+fn am_c_shims(g, first, imported) {
+    let before = alloc(8 * IR_ARGS_MAX);
+    let after = alloc(8 * IR_ARGS_MAX);
+    var d = first;
+    while (d) {
+        let name = get64(d + 8);
+        let n = get64(d + 16);
+        let rt = c_ret(d);
+        am_c_locs(d, before, imported);
+        let stash = align16(am_c_locs(d, after, !imported));
+        if (imported) { bo(g, "L.zcr.cabi.import."); }
+        else {
+            bo(g, ".globl _"); bo_sym(g, name); bo_end(g);
+            bo(g, "_");
+        }
+        bo_sym(g, name); bo(g, ":\n");
+        aml(g, "stp x29, x30, [sp, #-16]!");
+        aml(g, "mov x29, sp");
+        am_sub_sp(g, stash + align16(n * 8));
+        for (var i = 0; i < n; i = i + 1) {
+            let loc = get64(before + i * 8);
+            let tc = c_param(d, i);
+            if (loc < 8) { am_beg(g); bo_num(g, "mov x9, x", loc); bo_end(g); }
+            else if (loc < 16) { am_c_fmove(g, tc, loc - 8, 0, 9); }
+            else { am_c_mem(g, tsel(imported, 8, am_c_width(tc)), "x29", loc, 1); }
+            am_c_mem(g, 8, "sp", stash + i * 8, 0);
+        }
+        for (var i = 0; i < n; i = i + 1) {
+            let loc = get64(after + i * 8);
+            let tc = c_param(d, i);
+            am_c_mem(g, 8, "sp", stash + i * 8, 1);
+            if (loc < 8) {
+                if (imported) { am_c_extend(g, tc, loc, 9); }
+                else { am_beg(g); bo_num(g, "mov x", loc); bo(g, ", x9"); bo_end(g); }
+            } else if (loc < 16) { am_c_fmove(g, tc, loc - 8, 1, 9); }
+            else { am_c_mem(g, tsel(imported, am_c_width(tc), 8), "sp", loc - 16, 0); }
+        }
+        am_beg(g); bo(g, tsel(imported, "bl _", "bl cfn_")); bo_sym(g, name); bo_end(g);
+        if (c_float(rt)) { am_c_fmove(g, rt, 0, !imported, 0); }
+        else if (!imported && c_int(rt) && am_c_width(rt) < 4) { am_c_extend(g, rt, 0, 0); }
+        am_epi(g);
+        d = get64(d);
+    }
+}
+
+fn am_emit_module(g, mainf, stack) {
+    put64(g + 96, alloc(VAL_MAX * 8));   // slot reference count table, zeroed before each function
+    put64(g + 104, alloc(RA_SLOTS_MAX * 8));  // home table (slot index → register number | -1)
+    put64(g + 160, 0);                   // number of .text instructions emitted (used for the layout phase)
+    put64(g + 184, 0);                   // getcwd label numbers
+    let h = get64(g);
+    if (c_abi(h)) {
+        bo(g, ".text\n");
+        am_c_shims(g, c_exports(h), 0);
+        am_c_shims(g, c_imports(h), 1);
+    } else { am_start(g, mainf, stack); }
+    var f = fns(get64(g));
+    while (f != 0) {
+        am_func(g, f);
+        f = get64(f);
+    }
+    if (get64(g + 168) != 0) {
+        am_gd_helper(g);              // normalized dirents: emitted only when a call used it
+    }
+    if (ng_enabled(g)) {
+        am_guard_fatal(g, 0);
+        am_guard_fatal(g, 1);
+    }
+    return 0;
+}
