@@ -9,8 +9,10 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import statistics
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -21,13 +23,20 @@ HARNESS = r'''
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
+#ifdef __APPLE__
+#include <mach/mach_time.h>
+#endif
 
 extern int64_t read_clock(void);
 
 static uint64_t stamp(void) {
+#ifdef __APPLE__
+    return mach_absolute_time();
+#else
     struct timespec value;
     if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return 0;
     return (uint64_t)value.tv_sec * 1000000000 + value.tv_nsec;
+#endif
 }
 
 int main(void) {
@@ -35,13 +44,19 @@ int main(void) {
     int64_t first = read_clock();
     uint64_t stop = stamp();
     if (first < 0 || !start || !stop) return 1;
+    double ns_per_tick = 1.0;
+#ifdef __APPLE__
+    mach_timebase_info_data_t timebase;
+    if (mach_timebase_info(&timebase) != 0 || !timebase.denom) return 3;
+    ns_per_tick = (double)timebase.numer / timebase.denom;
+#endif
     uint64_t hot = stamp();
     int64_t last = first;
     for (int i = 0; i < 200000; ++i) last = read_clock();
     uint64_t end = stamp();
     if (last < first || !hot || !end) return 2;
-    printf("%llu %.3f\n", (unsigned long long)(stop - start),
-           (double)(end - hot) / 200000);
+    printf("%.3f %.3f\n", (stop - start) * ns_per_tick,
+           (end - hot) * ns_per_tick / 200000);
     return 0;
 }
 '''
@@ -82,8 +97,13 @@ def standalone_size(checkout, work, text, backend):
     subprocess.run([checkout / "bin/zincar", "build", source, "--safe", "--opt",
                     "--backend=" + backend, "-o", binary],
                    cwd=checkout, stdout=subprocess.DEVNULL, check=True)
-    return {"file_bytes": binary.stat().st_size,
-            "size": subprocess.check_output(["size", binary], text=True).splitlines()[-1]}
+    if sys.platform == "darwin":
+        sections = subprocess.check_output(["size", "-m", binary], text=True)
+        text_bytes = int(re.search(r"Section __text: (\d+)", sections)[1])
+    else:
+        sections = subprocess.check_output(["size", "-A", binary], text=True)
+        text_bytes = int(re.search(r"^\.text\s+(\d+)", sections, re.MULTILINE)[1])
+    return {"file_bytes": binary.stat().st_size, "text_bytes": text_bytes}
 
 
 def main():
