@@ -1002,8 +1002,10 @@
 (int 24)))
 (const LD_TEXT_MAX
 (int 1048576))
-(const LD_TEXT_START
-(int 4096))
+(const LD_READ_CHUNK
+(bin *
+(int 256)
+(int 1024)))
 (const LD_ARENA
 (bin +
 (bin +
@@ -3814,36 +3816,6 @@
 (int 1)))
 (return
 (int 0))))
-(fn ld_fail_src [l, path, line, head, limit]
-(block
-(expr
-(call zcr_eprint
-(var-ref path)))
-(expr
-(call zcr_eprint
-(str 1 3a)))
-(expr
-(call zcr_eputn
-(var-ref line)))
-(expr
-(call zcr_eprint
-(str 9 3a206572726f723a20)))
-(expr
-(call zcr_eprint
-(var-ref head)))
-(expr
-(call zcr_eputn
-(bin /
-(var-ref limit)
-(int 1024))))
-(expr
-(call zcr_eprintln
-(str 5 204b694229)))
-(expr
-(call zcr_exit
-(int 1)))
-(return
-(int 0))))
 (fn ld_pstr [l, p, n]
 (block
 (let c
@@ -4024,6 +3996,39 @@
 (int 0)))
 (return
 (int 0))))
+(const LD_BYTE_MAX
+(int 9223372036854775790))
+(fn ld_next [old, need]
+(block
+(var cap
+(var-ref old))
+(if
+(bin <
+(var-ref cap)
+(int 64))
+(block
+(assign cap
+(int 64))))
+(while
+(bin <
+(var-ref cap)
+(var-ref need))
+(block
+(if
+(bin >
+(var-ref cap)
+(bin /
+(var-ref LD_BYTE_MAX)
+(int 2)))
+(block
+(return
+(var-ref need))))
+(assign cap
+(bin *
+(var-ref cap)
+(int 2)))))
+(return
+(var-ref cap))))
 (fn ld_text_reserve [l, need, path, line]
 (block
 (let old_cap
@@ -4038,34 +4043,19 @@
 (block
 (return
 (int 0))))
-(var cap
+(var initial
 (var-ref old_cap))
 (if
 (bin ==
-(var-ref cap)
+(var-ref initial)
 (int 0))
 (block
-(assign cap
-(var-ref LD_TEXT_START))))
-(while
-(bin <
-(var-ref cap)
-(var-ref need))
-(block
-(if
-(bin >
-(var-ref cap)
-(bin /
-(var-ref LD_TEXT_MAX)
-(int 2)))
-(block
-(assign cap
-(var-ref LD_TEXT_MAX)))
-(block
-(assign cap
-(bin *
-(var-ref cap)
-(int 2)))))))
+(assign initial
+(int 4096))))
+(let cap
+(call ld_next
+(var-ref initial)
+(var-ref need)))
 (let fresh
 (call sys_mem_alloc
 (var-ref cap)))
@@ -4138,17 +4128,16 @@
 (var-ref n)
 (bin -
 (bin -
-(var-ref LD_TEXT_MAX)
+(var-ref LD_BYTE_MAX)
 (var-ref used))
 (var-ref separator)))
 (block
 (expr
-(call ld_fail_src
+(call ld_fail
 (var-ref l)
 (var-ref path)
 (var-ref line)
-(str 33 457870616e64656420736f7572636520746f6f206c6172676520286c696d697420)
-(var-ref LD_TEXT_MAX)))))
+(str 48 657870616e64656420736f75726365206279746520657874656e74206973206e6f7420726570726573656e7461626c65)))))
 (let need
 (bin +
 (bin +
@@ -4351,38 +4340,12 @@
 (str 16 63616e6e6f7420726561642066696c65)))
 (return
 (int 0))))
-(const LD_RAW_BUDGET
-(bin *
-(bin +
-(var-ref SRC_BUF)
-(int 16))
-(bin +
-(var-ref INC_MAX)
-(int 1))))
 (fn ld_raw_alloc [l, pp, cap]
 (block
 (let reserved
 (bin +
 (var-ref cap)
 (int 17)))
-(let used
-(call get64
-(bin +
-(var-ref l)
-(int 184))))
-(if
-(bin >
-(var-ref reserved)
-(bin -
-(var-ref LD_RAW_BUDGET)
-(var-ref used)))
-(block
-(expr
-(call ld_fail
-(var-ref l)
-(var-ref pp)
-(int 1)
-(str 37 61637469766520736f75726365206275666665722062756467657420657868617573746564)))))
 (let block
 (call sys_mem_alloc
 (var-ref reserved)))
@@ -4403,28 +4366,18 @@
 (var-ref block)
 (int 8))
 (var-ref reserved)))
-(expr
-(call put64
-(bin +
-(var-ref l)
-(int 184))
-(bin +
-(var-ref used)
-(var-ref reserved))))
 (return
 (var-ref block))))
 (fn ld_raw_free [l, pp, block]
 (block
-(let reserved
-(call get64
-(bin +
-(var-ref block)
-(int 8))))
 (if
 (bin !=
 (call sys_mem_free
 (var-ref block)
-(var-ref reserved))
+(call get64
+(bin +
+(var-ref block)
+(int 8))))
 (int 0))
 (block
 (expr
@@ -4433,17 +4386,6 @@
 (var-ref pp)
 (int 1)
 (str 28 63616e6e6f742072656c6561736520736f7572636520627566666572)))))
-(expr
-(call put64
-(bin +
-(var-ref l)
-(int 184))
-(bin -
-(call get64
-(bin +
-(var-ref l)
-(int 184)))
-(var-ref reserved))))
 (return
 (int 0))))
 (fn ld_read [l, pp, parent, line, column]
@@ -4489,16 +4431,19 @@
 (var-ref stat)
 (int 8))))
 (if
-(bin &&
 (bin >=
 (var-ref size)
 (int 0))
-(bin <=
-(var-ref size)
-(var-ref SRC_MAX)))
 (block
 (assign cap
-(var-ref size))))))
+(var-ref size))
+(if
+(bin >
+(var-ref cap)
+(var-ref SRC_MAX))
+(block
+(assign cap
+(var-ref SRC_MAX))))))))
 (var block
 (call ld_raw_alloc
 (var-ref l)
@@ -4520,6 +4465,13 @@
 (block
 (assign room
 (int 1))))
+(if
+(bin >
+(var-ref room)
+(var-ref LD_READ_CHUNK))
+(block
+(assign room
+(var-ref LD_READ_CHUNK))))
 (let read
 (call sys_read
 (var-ref fd)
@@ -4559,33 +4511,18 @@
 (if
 (bin >
 (var-ref n)
-(var-ref SRC_MAX))
+(var-ref LD_BYTE_MAX))
 (block
 (expr
-(call ld_fail_src
+(call ld_fail
 (var-ref l)
 (var-ref pp)
 (int 1)
-(str 22 46696c6520746f6f206c6172676520286c696d697420)
-(var-ref SRC_MAX)))))
-(var next
-(bin *
+(str 39 736f75726365206279746520657874656e74206973206e6f7420726570726573656e7461626c65)))))
+(let next
+(call ld_next
 (var-ref cap)
-(int 2)))
-(if
-(bin <
-(var-ref next)
-(int 64))
-(block
-(assign next
-(int 64))))
-(if
-(bin >
-(var-ref next)
-(var-ref SRC_MAX))
-(block
-(assign next
-(var-ref SRC_MAX))))
+(var-ref n)))
 (let grown
 (call ld_raw_alloc
 (var-ref l)
@@ -5300,12 +5237,6 @@
 (bin +
 (var-ref l)
 (int 176))
-(int 0)))
-(expr
-(call put64
-(bin +
-(var-ref l)
-(int 184))
 (int 0)))
 (expr
 (call put64

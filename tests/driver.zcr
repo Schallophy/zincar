@@ -454,7 +454,7 @@ fn main(hp, sp) i64 {
     nn = dv_subst(rbuf, buf, nn, scratch, "<TMP>");
     dv_cmp_buf(st, "relative paths appear verbatim in diagnostics", rbuf, nn, "tests/golden/driver/err/rel.err", env, upd, gbuf, 1048575, 0, 0);
 
-    tst_out("[5/6] capacity: 512 KiB / 65536 lines is the hard limit\n");
+    tst_out("[5/6] source growth crosses old byte limits; 65536 lines remains a limit\n");
     let mkfill = alloc(1024);
     tst_path(mkfill, scratch, "mkfill.py");
     let mkcap = alloc(1024);
@@ -467,8 +467,6 @@ fn main(hp, sp) i64 {
     tst_path(over, scratch, "over.zcr");
     let exactcas = alloc(1024);
     tst_path(exactcas, scratch, "exact.cas");
-    let overerr = alloc(1024);
-    tst_path(overerr, scratch, "over.err");
     let lines = alloc(1024);
     tst_path(lines, scratch, "lines.zcr");
     let lineserr = alloc(1024);
@@ -477,7 +475,7 @@ fn main(hp, sp) i64 {
     tst_path(capdir, scratch, "cap");
 
     let fillsrc = "import sys\np, n = sys.argv[1], int(sys.argv[2])\nhead = \"fn main() {\\n    return\"\ntail = \"0;\\n}\\n\"\npad = n - len(head) - len(tail)\nassert pad >= 1, pad\nopen(p, \"wb\").write((head + \" \" * pad + tail).encode())\n";
-    let capsrc = "import os, sys\nd = sys.argv[1]\ndef fill(n, head=\"\"):\n    pre = head + \"fn filler() { return\"\n    tail = \"0;\\n}\\n\"\n    pad = n - len(pre) - len(tail)\n    assert pad >= 1, pad\n    return pre + \" \" * pad + tail\nopen(os.path.join(d, \"d.zcr\"), \"w\").write(fill(270 * 1024))\nopen(os.path.join(d, \"c.zcr\"), \"w\").write(fill(270 * 1024, 'include \"d.zcr\";\\n'))\nopen(os.path.join(d, \"b.zcr\"), \"w\").write(fill(270 * 1024, 'include \"c.zcr\";\\n'))\nopen(os.path.join(d, \"a.zcr\"), \"w\").write(fill(270 * 1024, 'include \"b.zcr\";\\n'))\n";
+    let capsrc = "import os, sys\nd = sys.argv[1]\ndef fill(n, name, head=\"\"):\n    pre = head + \"fn \" + name + \"() { return\"\n    tail = \"0;\\n}\\n\"\n    pad = n - len(pre) - len(tail)\n    assert pad >= 1, pad\n    return pre + \" \" * pad + tail\nopen(os.path.join(d, \"d.zcr\"), \"w\").write(fill(270 * 1024, \"fill_d\"))\nopen(os.path.join(d, \"c.zcr\"), \"w\").write(fill(270 * 1024, \"fill_c\", 'include \"d.zcr\";\\n'))\nopen(os.path.join(d, \"b.zcr\"), \"w\").write(fill(270 * 1024, \"fill_b\", 'include \"c.zcr\";\\n'))\nopen(os.path.join(d, \"a.zcr\"), \"w\").write(fill(270 * 1024, \"main\", 'include \"b.zcr\";\\n'))\n";
     let linessrc = "import sys\nopen(sys.argv[1], \"w\").write(\"\\n\" * 65536 + \"fn main() { return 0; }\\n\")\n";
     if (tst_write_str(mkfill, fillsrc, env) != 0 || tst_write_str(mkcap, capsrc, env) != 0 ||
         tst_write_str(mklines, linessrc, env) != 0) {
@@ -485,7 +483,7 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "S3I");
     }
 
-    // Exactly CAP bytes: accepted; one byte more: rejected.
+    // Exactly CAP bytes and one byte more both compile to the same program.
     let exav = alloc(5 * 8);
     put64(exav + 0, py);
     put64(exav + 8, mkfill);
@@ -562,24 +560,14 @@ fn main(hp, sp) i64 {
     put64(cav + 16, lflag);
     put64(cav + 24, 0);
     let ovr = tst_capture_all(cav, env, buf, IR_CAP - 1);
-    if (tst_code(ovr) != 1) {
-        tst_bad(st, "Single-file overflow must return diagnostic exit 1");
-        return tst_summary(st, "S3I");
+    nn = tst_read(exactcas, rbuf, IR_CAP - 1);
+    if (tst_code(ovr) == 0 && tst_eq(buf, tst_len(ovr), rbuf, nn) == 1) {
+        tst_ok(st, "Historical raw byte ceiling + 1: same assembly as the exact old boundary");
+    } else {
+        tst_bad(st, "Historical raw byte ceiling + 1 did not produce the same assembly");
     }
-    if (tst_write_n(overerr, buf, tst_len(ovr), env) != 0) {
-        tst_bad(st, "cannot write over.err");
-        return tst_summary(st, "S3I");
-    }
-    nn = tst_read(overerr, buf, IR_CAP - 1);
-    nn = dv_subst(rbuf, buf, nn, scratch, "<TMP>");
-    let ovlabel = alloc(256);
-    var op = 0;
-    op = tst_append_dec(ovlabel, op, CAP + 1);
-    op = tst_append(ovlabel, op, " bytes: reject, diagnostics match golden");
-    put8(ovlabel + op, 0);
-    dv_cmp_buf(st, ovlabel, rbuf, nn, "tests/golden/driver/cap/over.err", env, upd, gbuf, 1048575, 0, 0);
 
-    // Four 270 KiB expansions exceed the limit after expansion.
+    // Four 270 KiB expansions cross the former expanded byte ceiling.
     dv_mkdir_p(capdir);
     let capav = alloc(4 * 8);
     put64(capav + 0, py);
@@ -592,23 +580,15 @@ fn main(hp, sp) i64 {
     }
     let capa = alloc(1024);
     tst_path(capa, capdir, "a.zcr");
-    let caperr = alloc(1024);
-    tst_path(caperr, capdir, "a.err");
     put64(cav + 0, z1);
     put64(cav + 8, capa);
     put64(cav + 16, 0);
     let car = tst_capture_all(cav, env, buf, IR_CAP - 1);
-    if (tst_code(car) != 1) {
-        tst_bad(st, "Expanded-source overflow must return diagnostic exit 1");
-        return tst_summary(st, "S3I");
+    if (tst_code(car) == 0 && tst_len(car) > 0) {
+        tst_ok(st, "Four 270 KiB source fragments compile after expansion");
+    } else {
+        tst_bad(st, "Expanded byte growth did not produce assembly");
     }
-    if (tst_write_n(caperr, buf, tst_len(car), env) != 0) {
-        tst_bad(st, "cannot write a.err");
-        return tst_summary(st, "S3I");
-    }
-    nn = tst_read(caperr, buf, IR_CAP - 1);
-    nn = dv_subst(rbuf, buf, nn, cappref, "<TMP>/cap");
-    dv_cmp_buf(st, "four 270 KiB expansions exceed limit after expansion: diagnostics against golden", rbuf, nn, "tests/golden/driver/cap/expanded.err", env, upd, gbuf, 1048575, 0, 0);
 
     // More than 65536 lines after expansion.
     let linav = alloc(4 * 8);

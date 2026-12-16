@@ -7,12 +7,12 @@
 
 include "lib/suite.zcr";
 
-const CAP_LIMIT = 524288; // live edition (spec/v0.md §7.4)
-const OUT_CAP = 1048576;
+const HIST_RAW = 524288; // former live raw byte limit
+const OUT_CAP = 2 * 1048576;
 const GOLD_CAP = 1048576;
 const ERR_CAP = 65536;
 const CAS_CAP = 4194304;
-const FILL_N = CAP_LIMIT / 2 + 8192;
+const FILL_N = HIST_RAW / 2 + 8192;
 
 // ---------------------------------------------------------------------------
 // Suite-local helpers.
@@ -666,7 +666,7 @@ fn main(hp, sp) i64 {
     ld_set(rel, "err/unterm.err");
     ld_reject(st, flat, unterm, "unterminated block comment: reported at the starting line", rel, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
-    tst_out("[5/6] Capacity: limit computed by bytes after comment removal\n");
+    tst_out("[5/6] Capacity: growth preserves significant bytes and strips comments\n");
     let capd = alloc(1024);
     tst_path(capd, scratch, "cap");
     tst_mkdir(capd);
@@ -694,8 +694,8 @@ fn main(hp, sp) i64 {
         tst_write_n(rawout, out, strippedsz, env);
     }
     let rawsz = FILL_N + FILL_N;
-    if (tst_code(rr) == 0 && rawsz > CAP_LIMIT && strippedsz <= CAP_LIMIT) {
-        tst_ok(st, "raw expansion > limit, after comment stripping <= limit: accept");
+    if (tst_code(rr) == 0 && rawsz > HIST_RAW && strippedsz <= HIST_RAW) {
+        tst_ok(st, "Large comment-only expansion strips padding");
     } else {
         tst_bad(st, "Capacity limit: comment-only expansion was not accepted");
     }
@@ -715,8 +715,13 @@ fn main(hp, sp) i64 {
         tst_bad(st, "cannot write loader capacity fixtures");
         return tst_summary(st, "S3H");
     }
-    ld_set(rel, "err/expanded.err");
-    ld_reject(st, flat, k4, "still > limit after comment removal: reject", rel, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    put64(av + 8, k4);
+    let grown = tst_capture(av, env, out, OUT_CAP - 1);
+    if (tst_code(grown) == 0 && tst_len(grown) > 1048576) {
+        tst_ok(st, "Expanded significant source crosses the former 1 MiB ceiling");
+    } else {
+        tst_bad(st, "Expanded significant source shrank or was rejected");
+    }
 
     tst_out("[6/6] include path: .. must resolve via the real parent directory\n");
     let incbug = alloc(1024);

@@ -1,4 +1,5 @@
 """Exercise and report live capacity with the freshly bootstrapped native pair."""
+import hashlib
 import re
 from pathlib import Path
 import struct
@@ -6,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-HISTORICAL_SOURCE_MAX = 393216
+CI_SOURCE_REFERENCE = 1_048_576  # predecessor envelope, not a runtime capacity
 HISTORICAL_LABEL_MAX = 8192
 CI_TOKEN_REFERENCE = 167936  # predecessor envelope, not a live runtime capacity
 SINGLE_SOURCE_MAX = 512 * 1024
@@ -26,7 +27,7 @@ def padded(main, size):
 
 
 def parse_usage(stdout):
-    if not re.fullmatch(rb"[0-9]+ [0-9]+ [0-9]+ -(?: [0-9]+){4}\r?\n", stdout):
+    if not re.fullmatch(rb"[0-9]+ - [0-9]+ -(?: [0-9]+){4}\r?\n", stdout):
         raise ValueError(f"invalid live capacity report: {stdout!r}")
     return [None if word == b"-" else int(word) for word in stdout.split()]
 
@@ -87,16 +88,14 @@ def verify(target, compiler, assembler):
     flag = f"--target={target}"
     result = invoke([compiler, "compiler/main.zcr", flag, "--capacity-usage"])
     stats = parse_usage(result.stdout)
-    cap = stats[1]
+    cap = CI_SOURCE_REFERENCE
     label_cap = stats[7]
     if label_cap <= HISTORICAL_LABEL_MAX:
         raise ValueError("live generated label limit did not advance past the historical 8192")
-    if cap <= HISTORICAL_SOURCE_MAX:
-        raise ValueError("live source limit did not advance past the historical 384 KiB")
-    for name, used, maximum in zip(("source bytes", "lexer tokens (CI reference, not a runtime limit)", "AST nodes", "generated IR labels"),
-                                   stats[::2], stats[1::2]):
-        if maximum is None:
-            maximum = CI_TOKEN_REFERENCE
+    for name, used, maximum in zip(("source bytes (CI reference, not a runtime limit)",
+                                   "lexer tokens (CI reference, not a runtime limit)",
+                                   "AST nodes", "generated IR labels"), stats[::2],
+                                   (CI_SOURCE_REFERENCE, CI_TOKEN_REFERENCE, *stats[5::2])):
         if not 0 < used < maximum:
             raise ValueError(f"compiler {name}: no usable headroom ({used}/{maximum})")
         percent = used * 100.0 / maximum
@@ -464,9 +463,21 @@ def verify(target, compiler, assembler):
               flush=True)
 
         run_fixture("at-limit.zcr")
+        run_fixture("over-limit.zcr")
+        # This single file crosses two 256 KiB transfers; an exact receipt
+        # must describe the whole raw file, including its last probe byte.
+        invoke([compiler, "over-limit.zcr", flag, "--source-receipt=growth.receipt"], cwd=work)
+        receipt = (work / "growth.receipt").read_bytes()
+        record = receipt[40:]
+        if (len(record) != 1056 or struct.unpack_from("<Q", receipt)[0] != 1 or
+                receipt[8:40] != hashlib.sha256(record).digest() or
+                record[:1024].rstrip(b"\0") != b"over-limit.zcr" or
+                record[1024:] != hashlib.sha256(exact + b"\n").digest()):
+            raise ValueError("multi-chunk source receipt differs from complete raw file bytes")
+        print("Source growth: historical raw limit +1 executes and preserves its receipt", flush=True)
         print(f"Capacity fixture: native execution at {SINGLE_SOURCE_MAX} single-file bytes returned 42",
               flush=True)
-        for expected in (420 * 1024, 600 * 1024, cap):
+        for expected in (420 * 1024, 600 * 1024, cap, cap + 1):
             fragments(expected)
             expanded = invoke([compiler, "expanded.zcr", flag, "--capacity-usage"], cwd=work)
             expanded_bytes = int(expanded.stdout.split()[0])
@@ -474,17 +485,6 @@ def verify(target, compiler, assembler):
                 raise ValueError(f"expanded fixture measured {expanded_bytes}; expected {expected}")
             run_fixture("expanded.zcr")
             print(f"Capacity fixture: expanded {expanded_bytes} bytes, native execution returned 42", flush=True)
-        fragments(cap + 1)
-        for source, label, budget in (("over-limit.zcr", "file too large", SINGLE_SOURCE_MAX),
-                                      ("expanded.zcr", "expanded source too large", cap)):
-            failed = invoke([compiler, source, flag], cwd=work, check=False)
-            diagnostic = f"{label} (limit {budget // 1024} KiB)".lower().encode()
-            if failed.returncode != 1 or failed.stdout or diagnostic not in failed.stderr.lower():
-                raise ValueError(f"{source}: expected code 1, no artifact and {diagnostic!r}; "
-                                 f"got code {failed.returncode}, {len(failed.stdout)} output bytes, "
-                                 f"stderr: {failed.stderr[:512]!r}")
-            print(f"Capacity fixture: {'expanded' if source == 'expanded.zcr' else 'file'} overflow rejected",
-                  flush=True)
 
 
 if __name__ == "__main__":

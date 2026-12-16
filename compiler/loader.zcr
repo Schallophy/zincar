@@ -11,7 +11,7 @@
 // 3. A self-reference is not a cycle: cycle detection only looks at the ancestor stack, not at itself. So
 //    `include "itself"` hits the "already expanded" branch and quietly becomes one blank line — the reference
 // 4. Expansion **strips comments** (see sd_strip below). The expanded text is the compiler's real input,
-//    and the capacity limit counts bytes after stripping; line numbers and token columns do not change.
+//    and its byte count is measured after stripping. Line numbers and token columns do not change.
 //
 // ## Comment stripping rules (v1: strip everything)
 //
@@ -65,19 +65,6 @@ fn ld_fail(l, path, line, msg) {
     zcr_eputn(line);
     zcr_eprint(": error: ");
     zcr_eprintln(msg);
-    zcr_exit(1);
-    return 0;
-}
-
-// Capacity errors: the number is printed from SRC_MAX, not hard-coded.
-fn ld_fail_src(l, path, line, head, limit) {
-    zcr_eprint(path);
-    zcr_eprint(":");
-    zcr_eputn(line);
-    zcr_eprint(": error: ");
-    zcr_eprint(head);
-    zcr_eputn(limit / 1024);
-    zcr_eprintln(" KiB)");
     zcr_exit(1);
     return 0;
 }
@@ -161,15 +148,25 @@ fn ld_text_free(l, path, line) {
     return 0;
 }
 
+// Signed byte extent with room for the raw reader's header and EOF probe.
+const LD_BYTE_MAX = 9223372036854775790;
+
+fn ld_next(old, need) {
+    var cap = old;
+    if (cap < 64) { cap = 64; }
+    while (cap < need) {
+        if (cap > LD_BYTE_MAX / 2) { return need; }
+        cap = cap * 2;
+    }
+    return cap;
+}
+
 fn ld_text_reserve(l, need, path, line) {
     let old_cap = get64(l + 192);
     if (need <= old_cap) { return 0; }
-    var cap = old_cap;
-    if (cap == 0) { cap = LD_TEXT_START; }
-    while (cap < need) {
-        if (cap > LD_TEXT_MAX / 2) { cap = LD_TEXT_MAX; }
-        else { cap = cap * 2; }
-    }
+    var initial = old_cap;
+    if (initial == 0) { initial = 4096; }
+    let cap = ld_next(initial, need);
     let fresh = sys_mem_alloc(cap);
     if (fresh <= 0) { ld_fail(l, path, line, "cannot allocate expanded source"); }
     zcr_memcpy(fresh, get64(l), get64(l + 8));
@@ -186,8 +183,8 @@ fn ld_row(l, p, n, path, line) {
     }
     let used = get64(l + 8);
     let separator = k > 0;
-    if (n > LD_TEXT_MAX - used - separator) {
-        ld_fail_src(l, path, line, "Expanded source too large (limit ", LD_TEXT_MAX);
+    if (n > LD_BYTE_MAX - used - separator) {
+        ld_fail(l, path, line, "expanded source byte extent is not representable");
     }
     let need = used + separator + n;
     ld_text_reserve(l, need, path, line);
@@ -246,26 +243,16 @@ fn ld_unreadable(l, pp, parent, line, column) {
     return 0;
 }
 
-// Bound active source mappings, including both buffers during a grow.
-const LD_RAW_BUDGET = (SRC_BUF + 16) * (INC_MAX + 1);
-
 fn ld_raw_alloc(l, pp, cap) {
     let reserved = cap + 17;       // two header words and a one-byte EOF probe
-    let used = get64(l + 184);
-    if (reserved > LD_RAW_BUDGET - used) {
-        ld_fail(l, pp, 1, "active source buffer budget exhausted");
-    }
     let block = sys_mem_alloc(reserved);
     if (block <= 0) { ld_fail(l, pp, 1, "cannot allocate source buffer"); }
     put64(block + 8, reserved);
-    put64(l + 184, used + reserved);
     return block;
 }
 
 fn ld_raw_free(l, pp, block) {
-    let reserved = get64(block + 8);
-    if (sys_mem_free(block, reserved) != 0) { ld_fail(l, pp, 1, "cannot release source buffer"); }
-    put64(l + 184, get64(l + 184) - reserved);
+    if (sys_mem_free(block, get64(block + 8)) != 0) { ld_fail(l, pp, 1, "cannot release source buffer"); }
     return 0;
 }
 
@@ -277,22 +264,25 @@ fn ld_read(l, pp, parent, line, column) {
     var cap = 64;
     if (sys_stat(pp, stat) == 0 && (get64(stat) & 61440) == 32768) {
         let size = get64(stat + 8);
-        if (size >= 0 && size <= SRC_MAX) { cap = size; }
+        if (size >= 0) {
+            cap = size;
+            if (cap > SRC_MAX) { cap = SRC_MAX; } // bounded allocation hint only
+        }
     }
     var block = ld_raw_alloc(l, pp, cap);
     var n = 0;
     while (1) {
         var room = cap - n;
         if (room == 0) { room = 1; }
+        // Bound one transfer, not the file: also fits the narrower native read APIs.
+        if (room > LD_READ_CHUNK) { room = LD_READ_CHUNK; }
         let read = sys_read(fd, block + 16 + n, room);
         if (read < 0) { ld_unreadable(l, pp, parent, line, column); }
         if (read == 0) { break; }
         n = n + read;
         if (n > cap) {
-            if (n > SRC_MAX) { ld_fail_src(l, pp, 1, "File too large (limit ", SRC_MAX); }
-            var next = cap * 2;
-            if (next < 64) { next = 64; }
-            if (next > SRC_MAX) { next = SRC_MAX; }
+            if (n > LD_BYTE_MAX) { ld_fail(l, pp, 1, "source byte extent is not representable"); }
+            let next = ld_next(cap, n);
             let grown = ld_raw_alloc(l, pp, next);
             zcr_memcpy(grown + 16, block + 16, n);
             ld_raw_free(l, pp, block);
@@ -464,7 +454,6 @@ fn ld_init(l, ar) {
     put64(l + 160, 0);
     put64(l + 168, 0);
     put64(l + 176, 0);
-    put64(l + 184, 0);
     put64(l + 192, 0);                   // heap-backed expanded-text capacity
     put64(l + LD_STD_ROOT, 0);
     return 0;

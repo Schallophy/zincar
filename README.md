@@ -386,8 +386,8 @@ There is one rule: **will a second file use it**. If yes, put it in `limits.zcr`
 the top of this file (`backend.zcr`'s slot table and output buffer, `as.zcr`'s ELF image).
 
 The table below records the historical limits at the time of this consolidation,
-not the live compiler's limits. Lexer token storage grows on demand; source-
-only CI independently checks its 167,936-token predecessor reference.
+not the live compiler's limits. The compiler loader and lexer grow on demand;
+source-only CI still measures them against the preceding producer's fixed envelope.
 
 | Limit | Value | Name |
 |---|---|---|
