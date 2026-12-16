@@ -379,7 +379,10 @@ argument registers. There is no SEH unwind metadata or general C FFI.
   returns `-EIO`. Those two imports are emitted only when the module uses `monotonic_ns`.
   `open_append` uses `CreateFileW(OPEN_ALWAYS)` with `FILE_APPEND_DATA` (read/write/delete
   sharing, non-inheritable handle), so every `WriteFile` on the handle appends at the current
-  end without `SetFilePointer`; the existing `CreateFileW` import covers it.
+  end without `SetFilePointer`; the existing `CreateFileW` import covers it. The IR interpreter
+  uses the same `CreateFileW` access/creation modes and wraps the handle with
+  `msvcrt.open_osfhandle` in binary mode without CRT `_O_APPEND`, preserving binary bytes and
+  the existing fd close lifecycle; Win32 failures map to negative errno values.
   Handles 0/1/2 refer to the standard streams; closing those is a no-op.
   Other file descriptors are native HANDLEs. I/O is byte-oriented, with
   no automatic newline or console code-page conversion.

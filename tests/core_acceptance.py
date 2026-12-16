@@ -155,6 +155,8 @@ def run_core(root, cli, *, env=None):
         append_exe = build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
         exercise("append.py")(append_exe, work, env=env)
         passed("std-append")
+        exercise("append_ir.py")(sys.executable, ROOT, work, env=env)
+        passed("ir-std-append")
 
     # Keep the full platform-aware argument/help contract, not a subset.
     subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/cli_usage.py"],

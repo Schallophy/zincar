@@ -269,11 +269,54 @@ class Interp:
         except OSError as e:
             return -e.errno
 
+    @staticmethod
+    def _win_errno(code: int) -> int:
+        return {2: errno.ENOENT, 3: errno.ENOENT, 5: errno.EACCES, 6: errno.EBADF,
+                80: errno.EEXIST, 183: errno.EEXIST}.get(code, errno.EIO)
+
+    def _win_open_append(self, name: str) -> int:
+        """CreateFileW(OPEN_ALWAYS, FILE_APPEND_DATA, ...) wrapped as a CRT binary fd.
+
+        The OS handle owns append semantics; the CRT descriptor is binary but has no
+        _O_APPEND flag, and joins the normal fd_paths/open-write-close lifecycle.
+        """
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create_file = kernel32.CreateFileW
+        create_file.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.HANDLE]
+        create_file.restype = wintypes.HANDLE
+        share = 0x1 | 0x2 | 0x4          # read | write | delete
+        handle = create_file(name, 0x0004, share, None, 4, 0x80, None)
+        invalid = wintypes.HANDLE(-1).value
+        if not handle or handle == invalid:
+            return -self._win_errno(ctypes.get_last_error())
+        try:
+            # Access comes from the handle (FILE_APPEND_DATA); only request binary
+            # mode, never CRT _O_APPEND (which would seek before each write).
+            return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY)
+        except OSError as e:
+            close = kernel32.CloseHandle
+            close.argtypes = [wintypes.HANDLE]
+            close.restype = wintypes.BOOL
+            close(handle)
+            return -(e.errno or errno.EIO)
+
     def _sys_open_append(self, path: int, mode: int) -> int:
         """Open/create in place, write-only append; every write goes to EOF. Returns fd or -errno."""
+        if path == 0:
+            return -14                       # EFAULT
         try:
             name = self.mem.cstr(path)
-            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
+            if os.name == "nt":
+                fd = self._win_open_append(name)
+                if fd < 0:
+                    return fd
+            else:
+                fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
             self.fd_paths[fd] = name
             return fd
         except OSError as e:
