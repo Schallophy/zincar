@@ -146,6 +146,8 @@ def run_core(root, cli, *, env=None):
         lock_exe = build("std-lock", Path("tests/fixtures/lock.zcr"), *language_flags)
         exercise("lock.py")(lock_exe, work, env=env)
         passed("std-lock")
+        exercise("lock_ir.py")(sys.executable, ROOT, work, env=env)
+        passed("ir-std-lock")
 
     # Keep the full platform-aware argument/help contract, not a subset.
     subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/cli_usage.py"],

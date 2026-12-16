@@ -345,8 +345,12 @@ class Interp:
                         ("hEvent", wintypes.HANDLE)]
         ov = Overlapped()
         handle = msvcrt.get_osfhandle(fd)
-        ok = ctypes.windll.kernel32.LockFileEx(wintypes.HANDLE(handle), 3, 0, 1, 0,
-                                               ctypes.byref(ov))
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        lock_file_ex = kernel32.LockFileEx
+        lock_file_ex.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+                                 wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
+        lock_file_ex.restype = wintypes.BOOL
+        ok = lock_file_ex(wintypes.HANDLE(handle), 3, 0, 1, 0, ctypes.byref(ov))
         if ok:
             return False
         err = ctypes.get_last_error()

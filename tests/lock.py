@@ -1,9 +1,10 @@
 """Shared two-process runtime test for std:lock.
 
 Runs on Linux, macOS and Windows through core_acceptance.py's native runner.
-The same executable is used for holder and contender processes; the holder is
-killed abruptly with Process.kill()/TerminateProcess to prove the OS releases
-the open-handle lock on process exit.
+The same executable is used for holder and contender processes; the single
+holder process is killed abruptly with Process.kill()/TerminateProcess to prove
+the OS closes its descriptors and releases the open-file-description lock once
+no shared descriptor remains (a surviving forked child would still keep it).
 """
 from pathlib import Path
 import queue

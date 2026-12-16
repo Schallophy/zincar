@@ -7,9 +7,13 @@ module lock;
 //   Acquired(handle): this process now holds the lock; keep handle open.
 //   Busy: another open handle/process currently holds the exclusive lock.
 //   Error(code): a real open/lock I/O failure (negative errno, never Busy).
-// The lock lives on the open handle, not on the path or its existence.
-// lock::close(handle) releases it; process exit releases it when the OS closes
-// handles. The lock file is never unlinked to release a lock.
+// The lock lives on the opened file description, not on the path or its
+// existence. It is released only when the last descriptor referring to that
+// shared description closes: lock::close(handle), all processes holding a
+// duplicate exiting, or close-on-exec at exec. POSIX fork inherits that
+// descriptor (O_CLOEXEC applies only at exec), so a surviving child keeps the
+// lock until it closes the descriptor or execs. The lock file is never
+// unlinked to release a lock.
 pub enum Acquire {
     Acquired(i64),
     Busy,
