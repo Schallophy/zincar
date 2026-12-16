@@ -646,7 +646,9 @@ fn am_sys_trap(g, x) {
         aml(g, "mov x2, #0");
     }
     if (zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0) {
-        bo(g, "    mov x2, x0\n    mov x0, #0\n    mov x1, #0\n"); // poll(NULL, 0, ms)
+        // Unsigned ms - 1 >= 60000 skips the five poll instructions.
+        bo(g, "    mov x2, x0\n    sub x3, x0, #1\n    mov x4, #60000\n    cmp x3, x4\n    mov x0, #-22\n    b.cs #24\n    mov x0, #0\n    mov x1, #0\n    mov x16, #230\n    svc #0x80\n    cneg x0, x0, cs\n");
+        return 0;
     }
     am_beg(g); bo_num(g, "mov x16, #", am_sys_num(i_f1(x))); bo_end(g);
     aml(g, "svc #0x80");

@@ -613,8 +613,7 @@ fn e_sys_getcwd(g, f, x) {
     let ap = i_argp(x);
     e_ldv(g, "rdi", get64(ap), get64(ap + 8));
     e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
-    let n = get64(g + 80);
-    put64(g + 80, n + 1);
+    let n = e_sys_label(g);
     bol(g, "mov r8, rdi");
     bol(g, "cmp rsi, 1024");
     bo_beg(g); bo(g, "jl "); e_cwd_lbl(g, f, n, 0); bo_end(g);
@@ -702,8 +701,7 @@ fn e_lock_lbl(g, f, n, k) {
 fn e_sys_lock_open(g, f, x) {
     let h = get64(g);
     let ap = i_argp(x);
-    let n = get64(g + 80);
-    put64(g + 80, n + 1);
+    let n = e_sys_label(g);
     e_ldv(g, "rdi", get64(ap), get64(ap + 8));
     e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
     bo(g, "    mov r8, rsi\n    test rdi, rdi\n    je "); e_lock_lbl(g, f, n, 0); bo_end(g);
@@ -738,7 +736,13 @@ fn e_sys_lock_open(g, f, x) {
     return 0;
 }
 
-fn e_mono_lbl(g, f, n, k) {
+fn e_sys_label(g) {
+    let n = get64(g + 80);
+    put64(g + 80, n + 1);
+    return n;
+}
+
+fn e_clock_lbl(g, f, n, k) {
     e_local_prefix(g, f);
     bo_num(g, "_mono_", n);
     bo_num(g, "_", k);
@@ -750,26 +754,25 @@ fn e_mono_lbl(g, f, n, k) {
 // overflow; failure is -EIO. 16 bytes of stack scratch hold the timebase/timespec.
 fn e_sys_monotonic_ns(g, f, x) {
     let h = get64(g);
-    let n = get64(g + 80);
-    put64(g + 80, n + 1);
+    let n = e_sys_label(g);
     sm_extra(g, 16);
     ng_check(g, 16);
     if (is_macos(h)) {
         bo(g, "    sub rsp, 16\n    mov eax, 16777305\n    mov rdi, rsp\n    syscall\n    test rax, rax\n    jne ");
-        e_mono_lbl(g, f, n, 0); bo_end(g);
+        e_clock_lbl(g, f, n, 0); bo_end(g);
         bo(g, "    mov eax, [rsp]\n    mov r8, rax\n    mov eax, [rsp+4]\n    mov r9, rax\n    mov eax, 16777219\n    syscall\n    test r8, r8\n    jle ");
-        e_mono_lbl(g, f, n, 0); bo_end(g);
+        e_clock_lbl(g, f, n, 0); bo_end(g);
         bo(g, "    test r9, r9\n    jle ");
-        e_mono_lbl(g, f, n, 0); bo_end(g);
+        e_clock_lbl(g, f, n, 0); bo_end(g);
         bo(g, "    xor edx, edx\n    div r9\n    mov r10, rax\n    imul r10, r8\n    mov rax, rdx\n    imul rax, r8\n    xor edx, edx\n    div r9\n    add rax, r10\n    jmp ");
-        e_mono_lbl(g, f, n, 1); bo_end(g);
-        e_mono_lbl(g, f, n, 0); bo(g, ":\n    mov rax, -5\n");
-        e_mono_lbl(g, f, n, 1); bo(g, ":\n    add rsp, 16\n");
+        e_clock_lbl(g, f, n, 1); bo_end(g);
+        e_clock_lbl(g, f, n, 0); bo(g, ":\n    mov rax, -5\n");
+        e_clock_lbl(g, f, n, 1); bo(g, ":\n    add rsp, 16\n");
     } else {
         bo(g, "    sub rsp, 16\n    mov rdi, 1\n    mov rsi, rsp\n    mov eax, 228\n    syscall\n    test rax, rax\n    jne ");
-        e_mono_lbl(g, f, n, 1); bo_end(g);
+        e_clock_lbl(g, f, n, 1); bo_end(g);
         bo(g, "    mov rax, [rsp]\n    mov rcx, 1000000000\n    imul rax, rcx\n    mov rcx, [rsp+8]\n    add rax, rcx\n");
-        e_mono_lbl(g, f, n, 1); bo(g, ":\n    add rsp, 16\n");
+        e_clock_lbl(g, f, n, 1); bo(g, ":\n    add rsp, 16\n");
     }
     if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
     return 0;
@@ -945,8 +948,7 @@ fn e_inst(g, f, x) {
             bol(g, "syscall");
             e_norm_sys(g);
             bol(g, "pop rdi");
-            let n = get64(g + 80);
-            put64(g + 80, n + 1);
+            let n = e_sys_label(g);
             bol(g, "cmp rax, 0");
             bo_beg(g); bo(g, "jl "); e_pipe_lbl(g, f, n); bo_end(g);
             bol(g, "mov [rdi], eax");
@@ -969,8 +971,14 @@ fn e_inst(g, f, x) {
         if (is_macos(h) && zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
             bol(g, "mov rdx, 0");
         }
-        if (zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0) {
-            bo(g, "    mov rdx, rdi\n    xor edi, edi\n    xor esi, esi\n"); // poll(NULL, 0, ms)
+        let sleep = zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0;
+        var done = 0;
+        if (sleep) {
+            done = e_sys_label(g);
+            // Compare ms - 1 unsigned, before poll takes a signed int.
+            bo(g, "    lea rdx, [rdi-1]\n    cmp rdx, 60000\n    setae al\n    test al, al\n    mov rax, -22\n    jne ");
+            e_clock_lbl(g, f, done, 0); bo_end(g);
+            bo(g, "    mov rdx, rdi\n    xor edi, edi\n    xor esi, esi\n");
         }
         // The number must be read after the arguments: the number also uses rax, so reading it first would clobber the last argument.
         bo_beg(g); bo_num(g, "mov rax, ", sys_num_of(h, i_f1(x))); bo_end(g);
@@ -980,6 +988,7 @@ fn e_inst(g, f, x) {
         if (is_macos(h) && zcr_strcmp(sdata(i_f1(x)), "exit") != 0) {
             e_norm_sys(g);
         }
+        if (sleep) { e_clock_lbl(g, f, done, 0); bo(g, ":\n"); }
         if (i_dst(x) != 0 - 1) {
             e_svd(g, i_dst(x), "rax");
         }

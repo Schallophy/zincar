@@ -505,7 +505,7 @@ The wait primitive parks the thread with a bounded relative interval via
 `poll(NULL, 0, ms)` on Linux and Darwin or `Sleep(ms)` on Windows. The
 deadline policy is shared by native, LLVM and interpreter builds and works
 with one-millisecond request granularity. The raw primitive's argument
-must be in 1–60,000 milliseconds. An interrupted park (`-EINTR`) is
+must be in 1–60,000 milliseconds. An out-of-range i64 returns -22 before entering the OS. An interrupted park (`-EINTR`) is
 retried against the original deadline.
 
 Native Linux x86-64, macOS arm64 and Windows x64 are covered by core
