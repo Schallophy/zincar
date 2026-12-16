@@ -281,13 +281,6 @@ fn e_win_files(g) {
     if (!dirs) { bo(g, "    mov "); e_win_qword(g); bo(g, "[rsp+40], 128\n"); }
     bo(g, "    mov "); e_win_qword(g); bo(g, "[rsp+48], 0\n"); e_win_call(g, "CreateFileW");
     bo(g, "    cmp rax, -1\n    je __zincar_win_fail\n    jmp __zincar_win_ret\n");
-    // Append-only handle: FILE_APPEND_DATA + OPEN_ALWAYS, same sharing/attrs.
-    e_win_path(g, "open_append", 0);
-    bo(g, "    mov "); e_win_qword(g);
-    bo(g, "[rsp+32], 4\n    mov edx, 4\n    mov r8, 7\n    mov r9, 0\n    mov "); e_win_qword(g);
-    bo(g, "[rsp+40], 128\n    mov "); e_win_qword(g);
-    bo(g, "[rsp+48], 0\n"); e_win_call(g, "CreateFileW");
-    bo(g, "    cmp rax, -1\n    je __zincar_win_fail\n    jmp __zincar_win_ret\n");
     e_win_path(g, "rename", 1);
     bo(g, "    mov r8, 1\n"); e_win_call(g, "MoveFileExW"); bo(g, "    jmp __zincar_win_bool\n");
     e_win_path(g, "unlink", 0);
@@ -310,6 +303,17 @@ fn e_win_files(g) {
 // Non-blocking exclusive lock acquire on Windows: CreateFileW(OPEN_ALWAYS)
 // shares read/write/delete, then LockFileEx(EXCLUSIVE|FAIL_IMMEDIATELY) locks
 // one byte on that handle. 0 acquired (handle stored at out), 1 busy, negative errno.
+// Append-only handle: FILE_APPEND_DATA + OPEN_ALWAYS, same sharing/attrs.
+fn e_win_open_append(g) {
+    e_win_path(g, "open_append", 0);
+    bo(g, "    mov "); e_win_qword(g);
+    bo(g, "[rsp+32], 4\n    mov edx, 4\n    mov r8, 7\n    mov r9, 0\n    mov "); e_win_qword(g);
+    bo(g, "[rsp+40], 128\n    mov "); e_win_qword(g);
+    bo(g, "[rsp+48], 0\n"); e_win_call(g, "CreateFileW");
+    bo(g, "    cmp rax, -1\n    je __zincar_win_fail\n    jmp __zincar_win_ret\n");
+    return 0;
+}
+
 fn e_win_lock_open(g) {
     let frame = 65664;
     let through = frame + X86_SAVED_BP_BYTES + X86_RET_BYTES +
@@ -440,6 +444,7 @@ fn e_win_helpers(g) {
     e_win_io(g, "read", "ReadFile");
     e_win_io(g, "write", "WriteFile");
     e_win_files(g);
+    if (win_uses(get64(g), "open_append")) { e_win_open_append(g); }
     if (win_uses(get64(g), "lock_open")) { e_win_lock_open(g); }
     if (win_uses(get64(g), "monotonic_ns")) { e_win_monotonic_ns(g); }
     if (get64(g + 192)) { e_win_mem(g); }
