@@ -28,6 +28,8 @@ CHECKED = (
     ("propagation", FIXTURES / "propagation-first.zcr", True),
     ("safe-buffer", FIXTURES / "safe-buffer.zcr", False),
     ("slice-u16", FIXTURES / "slice-u16.zcr", False),
+    ("borrow-mut", FIXTURES / "borrow-mut.zcr", False),
+    ("borrow-try", FIXTURES / "borrow-try.zcr", False),
 )
 STDIO = FIXTURES / "stdio-first.zcr"
 ARGS = FIXTURES / "startup-args.zcr"

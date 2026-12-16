@@ -606,6 +606,13 @@ fn call_ret_type(g, e) {
     if (name_is(p, n, "put8", 4) || name_is(p, n, "put64", 5)) { return 0; }   // no return value
     if (n >= 4 && zcr_strncmp(p, "sys_", 4) == 0 && is_builtin(p, n)) { return 4; }                // → i64
     // alloc is deliberately **not inferred**: it only gives an address, the element width cannot be guessed. To use [i] you must write `*T`.
+    if (call_has_borrow_arg(e) != 0) {
+        let raw = sig_slot(g, p, n);
+        if (!raw) { return 0; }
+        if (n_kind(get64(raw + 48)) != 2 || get64(raw + 40) != 0) {
+            g_fail(g, n_line(e), "mutable borrow requires an ordinary safe Zincar function");
+        }
+    }
     let sig = call_sig(g, e);
     if (sig == 0) { return 0; }
     return fn_ret(get64(sig + 48));
@@ -1332,6 +1339,11 @@ fn c_borrow_param(b) {
     return b && (get64(b + 48) == C_BORROW_PARAM || get64(b + 48) == C_BORROW_ORIGIN);
 }
 
+const BORROW_MUT_BINDING = 6;
+fn is_borrow_binding(b) {
+    return b && get64(b + 48) == BORROW_MUT_BINDING;
+}
+
 // Tail forwarding is the only place that can read an imported pointer result.
 fn c_float_arg(g, a, tc) {
     let b = c_named_binding(g, a);
@@ -1493,6 +1505,86 @@ fn lookup(g, p, n, line) {
         g_fail_name(g, line, "undefined variable ", p, n, "");
     }
     return e;
+}
+
+// Active call-site mutable borrows: the owner binding is exclusive from the
+// borrow argument position until the call returns.
+fn borrow_mark(g) { return get64(g + BORROW_ENTRY); }
+fn borrow_pop(g, mark) { put64(g + BORROW_ENTRY, mark); return 0; }
+fn borrow_active(g, b) {
+    let n = get64(g + BORROW_ENTRY);
+    var i = 0;
+    while (i < n) {
+        if (get64(g + BORROW_ENTRY + 8 + i * 8) == b) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+fn borrow_push(g, b, line) {
+    let n = get64(g + BORROW_ENTRY);
+    if (n >= VARS_MAX) { g_fail(g, line, "too many nested mutable borrows"); }
+    put64(g + BORROW_ENTRY + 8 + n * 8, b);
+    put64(g + BORROW_ENTRY, n + 1);
+    return 0;
+}
+fn reject_active_borrow(g, b, line) {
+    if (b && borrow_active(g, b)) {
+        g_fail_name(g, line, "", get64(b), get64(b + 8),
+            " is mutably borrowed and cannot be accessed during the call");
+    }
+    return 0;
+}
+fn record_borrow_root(g, e) {
+    var n = e;
+    while (n != 0 && n_kind(n) == 24) { n = n_child(n); }
+    if (n != 0 && n_kind(n) == 15) {
+        let b = find_var(g, n_name(n), n_namelen(n));
+        if (is_borrow_binding(b)) { return b; }
+    }
+    return 0;
+}
+fn reject_borrow_copy(g, e, line) {
+    if (e && record_borrow_root(g, e) != 0) {
+        g_fail(g, line, "a mutably borrowed record cannot be copied, stored, or returned; modify its fields in place");
+    }
+    return 0;
+}
+fn borrow_owner(g, arg, line) {
+    let target = n_child(arg);
+    if (n_kind(arg) != AST_BORROW_MUT || target == 0 || n_kind(target) != 15) {
+        g_fail(g, line, "mutable borrow requires a named local record owner");
+    }
+    let b = find_var(g, n_name(target), n_namelen(target));
+    if (!b || !is_record(get64(b + 40))) {
+        g_fail(g, line, "mutable borrow requires a named local record owner");
+    }
+    if (!is_borrow_binding(b) && get64(b + 32) <= 0) {
+        g_fail_name(g, line, "", n_name(target), n_namelen(target),
+            " is read-only and cannot be mutably borrowed; declare it with var");
+    }
+    if (borrow_active(g, b)) {
+        g_fail_name(g, line, "cannot mutably borrow ", n_name(target), n_namelen(target),
+            " while it is already borrowed");
+    }
+    return b;
+}
+fn call_has_borrow_arg(e) {
+    var a = n_child(e);
+    while (a != 0) {
+        if (n_kind(a) == AST_BORROW_MUT) { return 1; }
+        a = n_sib(a);
+    }
+    return 0;
+}
+fn check_borrow_call_raw(g, e, line) {
+    if (call_has_borrow_arg(e) == 0) { return 0; }
+    let raw = sig_slot(g, n_name(e), n_namelen(e));
+    if (!raw) { g_fail(g, line, "mutable borrow requires a known ordinary Zincar function"); }
+    let rf = get64(raw + 48);
+    if (n_kind(rf) != 2 || get64(raw + 40) != 0) {
+        g_fail(g, line, "mutable borrow requires an ordinary safe Zincar function");
+    }
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -1899,8 +1991,30 @@ fn tc_check_arg(g, e, pn, a, idx) i64 {
 
 // Slot 0 is reserved only for caller-owned aggregate returns. Slices
 // occupy two argument slots. An immutable enum uses one opaque address.
+fn gen_borrow_arg(g, a, pn, base, slot, line) {
+    if (n_blob(pn) != PARAM_BORROW_MUT) {
+        if (n_kind(a) == AST_BORROW_MUT) {
+            g_fail_name(g, line, "parameter ", n_name(pn), n_namelen(pn),
+                " is not a mutable borrow parameter");
+        }
+        return 0;
+    }
+    if (n_kind(a) != AST_BORROW_MUT) {
+        g_fail_name(g, line, "", n_name(pn), n_namelen(pn),
+            " requires a mutable borrow argument (write mut owner)");
+    }
+    let owner = borrow_owner(g, a, line);
+    if (get64(owner + 40) != n_extra(pn)) {
+        g_fail(g, line, "mutable borrow argument record type mismatch");
+    }
+    borrow_push(g, owner, line);
+    put64(base + slot * 8, as_temp(g, vnew(g, get64(owner + 16), get64(owner + 24))));
+    return 1;
+}
+
 fn gen_args_fn(g, e, fnode, nslots, slot) {
     let base = vbump(g, nslots * 8);
+    let saved_borrow = borrow_mark(g);
     var i = 0;
     if (slot >= 0) {
         put64(base, as_temp(g, vnew(g, 1, slot)));
@@ -1910,7 +2024,10 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
     var pn = n_child(fnode);
     var ai = 0;
     while (a != 0) {
-        if (is_record(n_extra(pn))) {
+        if (gen_borrow_arg(g, a, pn, base, i, n_line(a)) != 0) {
+            i = i + 1;
+        } else if (is_record(n_extra(pn))) {
+            reject_borrow_copy(g, a, n_line(a));
             let tc = n_extra(pn);
             let size = n_extra(record_decl(g, tc, n_line(a)));
             let src = gen_record(g, a, tc);
@@ -1950,6 +2067,7 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
         a = n_sib(a);
         pn = n_sib(pn);
     }
+    borrow_pop(g, saved_borrow);
     return base;
 }
 
@@ -1958,6 +2076,7 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
 fn gen_call_sret(g, e, line, size) {
     let p = n_name(e);
     let n = n_namelen(e);
+    check_borrow_call_raw(g, e, line);
     let sig = call_sig(g, e);
     if (sig == 0) {
         g_fail_name(g, line, "Undefined function ", p, n, "");
@@ -2126,6 +2245,7 @@ fn gen_slice_operand(g, e, line, wantw) {
 
     if (k == 15) {                          // variable/parameter
         let b = lookup(g, n_name(e), n_namelen(e), line);
+        reject_active_borrow(g, b, line);
         let c = get64(b + 40);
         if (tc_is_slice(c)) {
             if (tc_elem_width(c) != wantw) {
@@ -2654,6 +2774,9 @@ fn gen_call(g, e, want_dst) {
 
     let fp = fp_intrinsic(g, e, p, n);
     if (fp) { return fp; }
+    if (is_builtin(p, n) != 0 && call_has_borrow_arg(e) != 0) {
+        g_fail(g, line, "mutable borrow cannot be passed to a built-in or FFI function");
+    }
 
     if (is_raw_builtin(p, n) != 0) {
         require_unsafe(g, line, "raw built-in");
@@ -2726,6 +2849,7 @@ fn gen_call(g, e, want_dst) {
         return vnew(g, 1, t);
     }
 
+    check_borrow_call_raw(g, e, line);
     let sig = call_sig(g, e);
     if (sig == 0) {
         g_fail_name(g, line, "Undefined function ", p, n, "");
@@ -3115,6 +3239,9 @@ fn gen_unary(g, e) {
 
 fn gen_expr(g, e) {
     let k = n_kind(e);
+    if (k == AST_BORROW_MUT) {
+        g_fail(g, n_line(e), "mutable borrow is only valid as a direct argument to a mut parameter");
+    }
     if (k == 39) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
     if (k == AST_RECORD_VALUE) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
 
@@ -3139,6 +3266,7 @@ fn gen_expr(g, e) {
     if (k == 15) {                       // variable reference
         let b = find_var(g, n_name(e), n_namelen(e));
         if (b != 0) {
+            reject_active_borrow(g, b, n_line(e));
             if (get64(b + 40) == LANG_F64) { g_fail(g, n_line(e), "f64 value needs a typed destination"); }
             if (c_float(get64(b + 40))) {
                 g_fail(g, n_line(e), "C float cannot be used as an ordinary Zincar value");
@@ -3445,6 +3573,7 @@ fn gen_binding(g, s) {
     }
 
     if (is_record(ann)) {
+        reject_borrow_copy(g, init_expr, line);
         let d = record_decl(g, ann, line);
         let value = gen_record(g, init_expr, ann);
         let slot = record_slot(g, n_extra(d));
@@ -3565,6 +3694,10 @@ fn gen_assign(g, s) {
         }
         g_fail_name(g, line, "undefined variable ", n_name(s), n_namelen(s), "");
     }
+    reject_active_borrow(g, b, line);
+    if (is_borrow_binding(b)) {
+        g_fail(g, line, "a mutably borrowed record parameter cannot be reassigned; modify its fields");
+    }
     if (get64(b + 32) <= 0) {
         if (get64(b + 32) < 0) {
             g_pre(g, line);
@@ -3587,6 +3720,7 @@ fn gen_assign(g, s) {
     let dt = get64(b + 40);
     if (dt == LANG_F64) { return emit_copy(g, get64(b + 24), gen_fp(g, e)); }
     if (is_record(dt)) {
+        reject_borrow_copy(g, e, line);
         let size = n_extra(record_decl(g, dt, line));
         let src = gen_record(g, e, dt);
         return copy_record(g, vnew(g, get64(b + 16), get64(b + 24)), src, size);
@@ -3891,6 +4025,7 @@ fn record_offset(g, base, field) {
 fn record_store(g, base, field, expr, line) {
     let want = n_extra(field);
     if (is_record(want)) {
+        reject_borrow_copy(g, expr, line);
         let src = gen_record(g, expr, want);
         return copy_record(g, record_offset(g, base, field), src, n_extra(record_decl(g, want, line)));
     }
@@ -3912,6 +4047,7 @@ fn gen_record(g, e, tc) {
     if (expr_type(g, e) != tc) { g_fail(g, line, "record type mismatch"); }
     if (n_kind(e) == 15) {
         let b = lookup(g, n_name(e), n_namelen(e), line);
+        reject_active_borrow(g, b, line);
         return vnew(g, get64(b + 16), get64(b + 24));
     }
     if (n_kind(e) == 18) { return gen_call_sret(g, e, line, n_extra(record_decl(g, tc, line))); }
@@ -3952,7 +4088,10 @@ fn record_store_member(g, record, tc, field, rhs, line) {
         g_fail(g, line, "record field assignment requires a var binding");
     }
     let b = lookup(g, n_name(root), n_namelen(root), line);
-    if (get64(b + 32) <= 0) { g_fail(g, line, "record field assignment requires a var binding"); }
+    reject_active_borrow(g, b, line);
+    if (get64(b + 32) <= 0 && !is_borrow_binding(b)) {
+        g_fail(g, line, "record field assignment requires a var binding");
+    }
     return record_store(g, gen_record(g, record, tc), field, rhs, line);
 }
 
@@ -4190,6 +4329,10 @@ fn gen_stmt(g, s) {
         if (lk == 26) { return gen_index_store(g, lhs, n_kid(s, 1), line); }
         if (lk == 15) {                  // fallback: a bare variable (normally goes through node 6)
             let b = lookup(g, n_name(lhs), n_namelen(lhs), line);
+            reject_active_borrow(g, b, line);
+            if (is_borrow_binding(b)) {
+                g_fail(g, line, "a mutably borrowed record parameter cannot be reassigned; modify its fields");
+            }
             if (get64(b + 32) <= 0) {
                 g_pre(g, line);
                 zcr_write_n(2, n_name(lhs), n_namelen(lhs));
@@ -4298,6 +4441,7 @@ fn gen_return(g, s) {
     }
     if (is_record(rt)) {
         if (!c) { g_fail(g, n_line(s), "missing record return value"); }
+        reject_borrow_copy(g, c, n_line(s));
         let src = gen_record(g, c, rt);
         copy_record(g, vnew(g, 2, 0), src, n_extra(record_decl(g, rt, n_line(s))));
         return route_return(g, vnew(g, 0, 0));
@@ -4352,6 +4496,7 @@ fn gen_concrete_fn(g, sig) {
     defer_reset(g);
     prop_reset(g, fnode);
     put64(g + 16, 0);                    // ntmp
+    put64(g + BORROW_ENTRY, 0);          // no active mutable borrows
     put64(g + 24, 1);                    // nlab: L0 is reserved for the entry
     put64(g + 48, 0);                    // nvar
     put64(g + 56, 0);                    // depth
@@ -4369,7 +4514,10 @@ fn gen_concrete_fn(g, sig) {
     while (pn != 0) {
         let tc = n_extra(pn);
         if (tc == LANG_F64) { fp_enable(g, n_line(pn)); }
-        if (tc_is_slice(tc)) {
+        if (n_blob(pn) == PARAM_BORROW_MUT) {
+            declare(g, n_name(pn), n_namelen(pn), 2, i, -1, tc, BORROW_MUT_BINDING, 0);
+            i = i + 1;
+        } else if (tc_is_slice(tc)) {
             // A slice parameter occupies p{i} (ptr) and p{i+1} (len).
             let b = declare(g, n_name(pn), n_namelen(pn), 2, i, -1, tc, 2, i + 1);
             frame_set(g, b, 2);
@@ -4439,6 +4587,22 @@ fn gen_concrete_fn(g, sig) {
 // Otherwise a safe caller could disguise an integer as *T with `take(5)` — with the argument types unchecked,
 // that is a hole in the safe boundary. The hole is plugged at the signature: for a raw pointer declare an unsafe fn,
 // and safe code calling it naturally enters unsafe; a safe function uses []T.
+fn borrow_check_decl(g, f) {
+    var pn = n_child(f);
+    while (pn != 0) {
+        if (n_blob(pn) == PARAM_BORROW_MUT) {
+            if (n_kind(f) != 2 || fn_is_unsafe(f)) {
+                g_fail(g, n_line(pn), "mutable borrow parameters require an ordinary safe Zincar function");
+            }
+            if (!is_record(n_extra(pn))) {
+                g_fail(g, n_line(pn), "mutable borrow parameters require a record value type");
+            }
+        }
+        pn = n_sib(pn);
+    }
+    return 0;
+}
+
 fn safe_check_params(g, f) {
     if (tc_arr_len(fn_ret(f)) != 0) {
         g_fail(g, n_line(f), "cannot return fixed array ownership; use a view");
@@ -4526,6 +4690,7 @@ fn gen_program(g, prog) {
                 if (is_record(n_extra(param))) { record_decl(g, n_extra(param), n_line(param)); }
                 param = n_sib(param);
             }
+            borrow_check_decl(g, f);
             safe_check_params(g, f);
             sig_add(g, f);
             if (kind == AST_C_IMPORT || kind == AST_C_EXPORT) { c_check_decl(g, f); }
@@ -4622,7 +4787,7 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     let prog = parse_program(p, c_abi(h) != 0);
 
     // The lowering state (the layout is at the top of this file)
-    let g = alloc(PROP_STATE_BYTES);              // +216 return type; +224 safe mode; +232 unsafe context
+    let g = alloc(BORROW_STATE_BYTES);             // +216 return type; +224 safe mode; +232 unsafe context
     put64(g + 0, h);
     put64(g + 8, 0);
     put64(g + 16, 0);
@@ -4663,6 +4828,7 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 280, 0);
     put64(g + 288, 0);
     put64(g + 296, 0);
+    put64(g + BORROW_ENTRY, 0);
 
     gen_program(g, prog);
     // Measure on the real lowering path, after every label has been reserved.

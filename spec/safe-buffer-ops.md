@@ -104,8 +104,11 @@ result may borrow. Conceptually `fn tail(a: []'a T) []'a T`.
    overlapping mutable loans and escaping local views.
 2. Call-boundary origin propagation for view parameters/results.
 3. Borrowed mutable state (for value records or buffers) so callers no longer
-   copy a whole state record per call; this is deliberately not implemented or
-   promised by the current `slice_copy` PR.
+   copy a whole state record per call. The first conservative call-site
+   version for named local record owners is specified in
+   [v0.md §3.27](v0.md#327-call-site-mutable-borrow-of-record-values-first-version)
+   and [mutable-borrow.md](mutable-borrow.md); general view origins, lifetimes
+   and field-level/returned borrows remain design only.
 
 C ABI, syscalls, raw memory (`alloc`, `get*`/`put*`, `ptr`, `*T`) and the
 compiler/runtime remain explicit `unsafe` boundaries.
