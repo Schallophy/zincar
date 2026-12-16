@@ -468,6 +468,9 @@ pub fn monotonic_ns() i64;
   Scaling is done with quotient/remainder so the intermediate product does not overflow.
 - The shared test `tests/fixtures/time.zcr` + `tests/time.py` (run by
   `tests/core_acceptance.py` on Linux, macOS and Windows) checks consecutive readings never
-  decrease, advance after a short wait, and keep advancing across processes without requiring
-  a fixed elapsed duration. The IR interpreter implements the same primitive with Python's
+  decrease, advance after a short wait, keep advancing across processes without requiring a
+  fixed elapsed duration, and match the host monotonic clock's elapsed scale within a wide
+  10x tolerance (rejecting microsecond or raw-tick units). Linux CI also runs
+  `tests/time_llvm.py`, which builds with `--backend=llvm` and executes the artifact in both
+  default and `--opt` modes. The IR interpreter implements the same primitive with Python's
   monotonic nanosecond clock.
