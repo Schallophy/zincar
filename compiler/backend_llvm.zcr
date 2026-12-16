@@ -531,8 +531,7 @@ fn ll_sys_x86(g, h, x, norm) {
     if (norm != 0) {
         bo(g, "\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax");
     }
-    bo(g, "\\0Amovq %rax, $0");
-    bo(g, "\", \"=r,r,r,r,r,r,r,~{rax},~{rdi},~{rsi},~{rdx},~{r10},~{r8},~{r9},~{r11},~{rcx},~{cc},~{memory}\"(");
+    bo(g, "\\0Amovq %rax, $0\", \"=r,r,r,r,r,r,r,~{rax},~{rdi},~{rsi},~{rdx},~{r10},~{r8},~{r9},~{r11},~{rcx},~{cc},~{memory}\"(");
     i = 0;
     while (i < 6) {
         if (i != 0) { bo(g, ", "); }
@@ -558,11 +557,9 @@ fn ll_sys_pipe_mac(g, x) {
     bo_num(g, "  %v", pair);
     bo(g, " = call { i64, i64 } asm sideeffect \"");
     if (ll_target(get64(g)) == TGT_ARM) {
-        bo(g, "mov x16, #42\\0Asvc #0x80\\0Acneg $0, x0, cs");
-        bo(g, "\", \"={x0},={x1},~{x16},~{cc},~{memory}\"()\n");
+        bo(g, "mov x16, #42\\0Asvc #0x80\\0Acneg $0, x0, cs\", \"={x0},={x1},~{x16},~{cc},~{memory}\"()\n");
     } else {
-        bo(g, "movq $$0x200002A, %rax\\0Asyscall\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax");
-        bo(g, "\", \"={rax},={rdx},~{rcx},~{r11},~{cc},~{memory}\"()\n");
+        bo(g, "movq $$0x200002A, %rax\\0Asyscall\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax\", \"={rax},={rdx},~{rcx},~{r11},~{cc},~{memory}\"()\n");
     }
     let r = ll_new(g);
     bo_num(g, "  %v", r);
@@ -599,8 +596,7 @@ fn ll_sys_mem_alloc(g, h, x) {
     let out = ll_new(g);
     bo_num(g, "  %v", out); bo(g, " = call i64 asm sideeffect \"");
     if (ll_target(h) == TGT_ARM) {
-        bo(g, "mov x1, $1\\0Amov x0, #0\\0Amov x2, #3\\0Amov x3, #0x1002\\0Amov x4, #-1\\0Amov x5, #0\\0Amov x16, #197\\0Asvc #0x80\\0Acneg $0, x0, cs");
-        bo(g, "\", \"=r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x16},~{cc},~{memory}\"(i64 ");
+        bo(g, "mov x1, $1\\0Amov x0, #0\\0Amov x2, #3\\0Amov x3, #0x1002\\0Amov x4, #-1\\0Amov x5, #0\\0Amov x16, #197\\0Asvc #0x80\\0Acneg $0, x0, cs\", \"=r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x16},~{cc},~{memory}\"(i64 ");
     } else {
         bo(g, "movq $1, %rsi\\0Axor %edi, %edi\\0Amov $$3, %edx\\0Amov $$");
         bo(g, mmap_flags(h));
@@ -966,16 +962,13 @@ fn ll_start_args(g, args, count, argv) {
 
 fn ll_start_arm(g, mainf) {
     let np = fn_np(mainf);
-    bo(g, "define void @\"start\"(i64 %argc, i64 %argv) {\n");
-    bo(g, "entry:\n");
+    bo(g, "define void @\"start\"(i64 %argc, i64 %argv) {\nentry:\n");
     let args = startup_args_data(get64(g));
     if (args) {
         bo(g, "  %argc32 = trunc i64 %argc to i32\n  %argc64 = zext i32 %argc32 to i64\n");
         ll_start_args(g, args, "%argc64", "%argv");
     }
-    bo(g, "  %sp = sub i64 %argv, 8\n");
-    bo(g, "  %hp = ptrtoint ptr @__zcr_heap to i64\n");
-    bo(g, "  %ret = call i64 @\"");
+    bo(g, "  %sp = sub i64 %argv, 8\n  %hp = ptrtoint ptr @__zcr_heap to i64\n  %ret = call i64 @\"");
     bo_raw(g, sdata(fn_name(mainf)), slen(fn_name(mainf)));
     bo(g, "\"(");
     var i = 0;
@@ -986,11 +979,7 @@ fn ll_start_arm(g, mainf) {
         else { bo(g, "i64 0"); }
         i = i + 1;
     }
-    bo(g, ")\n");
-    bo(g, "  %code = trunc i64 %ret to i32\n");
-    bo(g, "  call void asm sideeffect \"mov x0, $0\\0Amov x16, #1\\0Asvc #0x80\", \"r,~{x0},~{x16},~{memory}\"(i32 %code)\n");
-    bo(g, "  unreachable\n");
-    bo(g, "}\n");
+    bo(g, ")\n  %code = trunc i64 %ret to i32\n  call void asm sideeffect \"mov x0, $0\\0Amov x16, #1\\0Asvc #0x80\", \"r,~{x0},~{x16},~{memory}\"(i32 %code)\n  unreachable\n}\n");
     return 0;
 }
 
@@ -999,8 +988,7 @@ fn ll_start_arm(g, mainf) {
 // cannot obtain a reliable entry rsp (the function prologue has already changed it), so the two targets use different entry points.
 fn ll_start_x86(g, mainf) {
     let np = fn_np(mainf);
-    bo(g, "define i32 @main(i32 %argc, ptr %argv) {\n");
-    bo(g, "entry:\n");
+    bo(g, "define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
     let args = startup_args_data(get64(g));
     if (!args) { bo(g, "  %sp = alloca [8192 x i8], align 16\n"); }
     bo(g, "  %ac = zext i32 %argc to i64\n");
@@ -1010,36 +998,13 @@ fn ll_start_x86(g, mainf) {
         if (np < 2) { bo(g, "  br label %call\n"); }
         else {
             // At least fit argc, argv entries and the argv terminator.
-            bo(g, "  %words = add i64 %ac, 2\n  %more = icmp ugt i64 %words, 1024\n");
-            bo(g, "  %cap = select i1 %more, i64 %words, i64 1024\n");
-            bo(g, "  %sp = alloca i64, i64 %cap, align 16\n");
-            bo(g, "  %endargv = getelementptr i64, ptr %sp, i64 %ac\n");
-            bo(g, "  %nullargv = getelementptr i64, ptr %endargv, i64 1\n");
-            bo(g, "  store i64 0, ptr %nullargv, align 8\n");
+            bo(g, "  %words = add i64 %ac, 2\n  %more = icmp ugt i64 %words, 1024\n  %cap = select i1 %more, i64 %words, i64 1024\n  %sp = alloca i64, i64 %cap, align 16\n  %endargv = getelementptr i64, ptr %sp, i64 %ac\n  %nullargv = getelementptr i64, ptr %endargv, i64 1\n  store i64 0, ptr %nullargv, align 8\n");
         }
     }
     if (!args || np >= 2) {
-    bo(g, "  %spi = ptrtoint ptr %sp to i64\n");
-    bo(g, "  store i64 %ac, ptr %sp\n");
-    bo(g, "  br label %cp\n");
-    bo(g, "cp:\n");
-    bo(g, "  %i = phi i64 [0, %entry], [%ni, %cpb]\n");
-    bo(g, "  %go = icmp slt i64 %i, %ac\n");
-    bo(g, "  br i1 %go, label %cpb, label %call\n");
-    bo(g, "cpb:\n");
-    bo(g, "  %ap = getelementptr ptr, ptr %argv, i64 %i\n");
-    bo(g, "  %a = load ptr, ptr %ap\n");
-    bo(g, "  %av = ptrtoint ptr %a to i64\n");
-    bo(g, "  %base = getelementptr i8, ptr %sp, i64 8\n");
-    bo(g, "  %off = mul i64 %i, 8\n");
-    bo(g, "  %dst = getelementptr i8, ptr %base, i64 %off\n");
-    bo(g, "  store i64 %av, ptr %dst\n");
-    bo(g, "  %ni = add i64 %i, 1\n");
-    bo(g, "  br label %cp\n");
+    bo(g, "  %spi = ptrtoint ptr %sp to i64\n  store i64 %ac, ptr %sp\n  br label %cp\ncp:\n  %i = phi i64 [0, %entry], [%ni, %cpb]\n  %go = icmp slt i64 %i, %ac\n  br i1 %go, label %cpb, label %call\ncpb:\n  %ap = getelementptr ptr, ptr %argv, i64 %i\n  %a = load ptr, ptr %ap\n  %av = ptrtoint ptr %a to i64\n  %base = getelementptr i8, ptr %sp, i64 8\n  %off = mul i64 %i, 8\n  %dst = getelementptr i8, ptr %base, i64 %off\n  store i64 %av, ptr %dst\n  %ni = add i64 %i, 1\n  br label %cp\n");
     }
-    bo(g, "call:\n");
-    bo(g, "  %hp = ptrtoint ptr @__zcr_heap to i64\n");
-    bo(g, "  %ret = call i64 @\"zcr_main\"(");
+    bo(g, "call:\n  %hp = ptrtoint ptr @__zcr_heap to i64\n  %ret = call i64 @\"zcr_main\"(");
     var i = 0;
     while (i < np) {
         if (i != 0) { bo(g, ", "); }
@@ -1048,10 +1013,7 @@ fn ll_start_x86(g, mainf) {
         else { bo(g, "i64 0"); }
         i = i + 1;
     }
-    bo(g, ")\n");
-    bo(g, "  %code = trunc i64 %ret to i32\n");
-    bo(g, "  ret i32 %code\n");
-    bo(g, "}\n");
+    bo(g, ")\n  %code = trunc i64 %ret to i32\n  ret i32 %code\n}\n");
     return 0;
 }
 
