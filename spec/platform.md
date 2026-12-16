@@ -369,7 +369,11 @@ argument registers. There is no SEH unwind metadata or general C FFI.
 
 - Static KERNEL32 imports handle `read`, `write`, `open`, `close`, `exit`,
   `getpid`, `create`, `rename`, `unlink`, `mkdir`, `chdir`, `stat`, `getdents`,
-  and the trusted pair `mem_alloc` / `mem_free` (anonymous VirtualAlloc/VirtualFree).
+  `lock_open`, and the trusted pair `mem_alloc` / `mem_free` (anonymous VirtualAlloc/VirtualFree).
+  `lock_open` opens/creates the file with `CreateFileW(OPEN_ALWAYS)` (read/write/delete sharing,
+  non-inheritable handle), takes a one-byte `LockFileEx` exclusive non-blocking lock and returns
+  0 with the handle, 1 for `ERROR_LOCK_VIOLATION` (busy), or a negative errno on failure;
+  `LockFileEx` is imported only when the module uses `lock_open`.
   Handles 0/1/2 refer to the standard streams; closing those is a no-op.
   Other file descriptors are native HANDLEs. I/O is byte-oriented, with
   no automatic newline or console code-page conversion.

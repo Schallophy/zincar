@@ -14,6 +14,7 @@ This has to agree with the rules in spec/ — off by a little and self-hosting g
 
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from pathlib import Path
@@ -185,6 +186,7 @@ class Interp:
             "rename": self._sys_rename,
             "mem_alloc": self._sys_mem_alloc,
             "mem_free": self._sys_mem_free,
+            "lock_open": self._sys_lock_open,
         }
 
     # --- syscalls: really executed, not simulated ---
@@ -290,6 +292,69 @@ class Interp:
         self.mem.store(out, 16, ns // 1_000_000_000, 8)
         self.mem.store(out, 24, ns % 1_000_000_000, 8)
         return 0
+
+    def _sys_lock_open(self, path: int, out: int) -> int:
+        """Normalized exclusive lock: 0 acquired (handle written at out), 1 busy, negative errno.
+
+        The handle is a real open descriptor; closing it or process exit releases the
+        lock. The lock file is opened in place (created if missing, never truncated) and
+        is never unlinked to release the lock.
+        """
+        if path == 0 or out == 0:
+            return -14
+        name = self.mem.cstr(path)
+        flags = os.O_RDWR | os.O_CREAT
+        if hasattr(os, "O_CLOEXEC"):
+            flags |= os.O_CLOEXEC
+        try:
+            fd = os.open(name, flags, 0o600)
+        except OSError as e:
+            return -e.errno
+        try:
+            if os.name == "nt":
+                busy = self._win_try_lock(fd)
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+                                   errno.EACCES):
+                        busy = True
+                    else:
+                        raise
+                else:
+                    busy = False
+        except OSError as e:
+            os.close(fd)
+            return -e.errno
+        if busy:
+            os.close(fd)
+            return 1
+        self.fd_paths[fd] = name
+        self.mem.store(out, 0, fd, 8)
+        return 0
+
+    def _win_try_lock(self, fd: int) -> bool:
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+        class Overlapped(ctypes.Structure):
+            _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p),
+                        ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD),
+                        ("hEvent", wintypes.HANDLE)]
+        ov = Overlapped()
+        handle = msvcrt.get_osfhandle(fd)
+        ok = ctypes.windll.kernel32.LockFileEx(wintypes.HANDLE(handle), 3, 0, 1, 0,
+                                               ctypes.byref(ov))
+        if ok:
+            return False
+        err = ctypes.get_last_error()
+        if err in (32, 33):
+            return True
+        mapped = {2: errno.ENOENT, 3: errno.ENOENT, 5: errno.EACCES, 6: errno.EBADF,
+                  80: errno.EEXIST, 183: errno.EEXIST}.get(err, errno.EIO)
+        raise OSError(mapped, "LockFileEx")
 
     def _sys_close(self, fd: int) -> int:
         self.fd_paths.pop(fd, None)

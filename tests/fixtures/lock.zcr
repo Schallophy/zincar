@@ -1,0 +1,83 @@
+// Shared two-process std:lock fixture. Modes are selected by the first byte of argv[2]:
+//   t = try once (acquire-close / busy / error)
+//   h = hold until stdin command 'c' (close then wait for exit) or EOF
+//   d = acquire and exit immediately without explicit close (process-exit release)
+import "std:lock";
+import "std:io";
+import "std:args";
+
+fn wait_byte() i64 {
+    var b: [1]u8 = [];
+    let r = io::read(io::STDIN, view_mut(b)[0..1]);
+    if (r <= 0) { return 0; }
+    var c = 0;
+    unsafe { c = get8(ptr(b)); }
+    return c;
+}
+
+fn main() i64 {
+    let path = args::get(1);
+    let mode_arg = args::get(2);
+    if (path == 0 || mode_arg == 0) { return 2; }
+    var mode = 0;
+    unsafe { mode = get8(mode_arg); }
+    if (mode == 116) {
+        match (lock::try_acquire(path)) {
+            case Acquired(h) {
+                io::write_line(io::STDOUT, "acquired");
+                let r = lock::close(h);
+                if (r != 0) { return 3; }
+                return 0;
+            }
+            case Busy() {
+                io::write_line(io::STDOUT, "busy");
+                return 0;
+            }
+            case Error(e) {
+                io::write_line(io::STDOUT, "error");
+                return 0;
+            }
+        }
+    }
+    if (mode == 100) {
+        match (lock::try_acquire(path)) {
+            case Acquired(h) {
+                io::write_line(io::STDOUT, "acquired");
+                return 0;
+            }
+            case Busy() {
+                io::write_line(io::STDOUT, "busy");
+                return 0;
+            }
+            case Error(e) {
+                io::write_line(io::STDOUT, "error");
+                return 0;
+            }
+        }
+    }
+    if (mode == 104) {
+        match (lock::try_acquire(path)) {
+            case Acquired(h) {
+                io::write_line(io::STDOUT, "acquired");
+                let c = wait_byte();
+                if (c == 99) {
+                    let r = lock::close(h);
+                    if (r != 0) { return 3; }
+                    io::write_line(io::STDOUT, "released");
+                    wait_byte();
+                    return 0;
+                }
+                return 0;
+            }
+            case Busy() {
+                io::write_line(io::STDOUT, "busy");
+                return 0;
+            }
+            case Error(e) {
+                io::write_line(io::STDOUT, "error");
+                return 0;
+            }
+        }
+    }
+    return 2;
+}

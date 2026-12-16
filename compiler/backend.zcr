@@ -278,6 +278,7 @@ fn sys_num_of(h, p) {
     if (zcr_strcmp(sdata(p), "rename") == 0)  { return tsel(is_macos(h), 0x2000080, 82); }
     if (zcr_strcmp(sdata(p), "mem_alloc") == 0) { return mmap_num(h); }
     if (zcr_strcmp(sdata(p), "mem_free") == 0) { return tsel(is_macos(h), 0x2000049, 11); }
+    if (zcr_strcmp(sdata(p), "lock_open") == 0) { return tsel(is_macos(h), 0x2000083, 73); }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -343,6 +344,7 @@ fn sys_num(p) {
     if (zcr_strcmp(sdata(p), "rename") == 0) { return 82; }
     if (zcr_strcmp(sdata(p), "mem_alloc") == 0) { return 9; }
     if (zcr_strcmp(sdata(p), "mem_free") == 0) { return 11; }
+    if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 73; }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -680,6 +682,86 @@ fn e_sys_create(g, f, x) {
     return 0;
 }
 
+fn e_lock_lbl(g, f, n, k) {
+    e_local_prefix(g, f);
+    bo_num(g, "_lock_", n);
+    bo_num(g, "_", k);
+}
+
+// Non-blocking exclusive lock acquire on an open handle. path arg 0, out arg 1.
+// Returns 0 (handle written to out), 1 (busy), or a negative errno (real I/O error).
+// The busy result is normalized across targets; flock's operation flags never leak
+// into the language surface.
+fn e_sys_lock_open(g, f, x) {
+    let h = get64(g);
+    let ap = i_argp(x);
+    let n = get64(g + 80);
+    put64(g + 80, n + 1);
+    e_ldv(g, "rdi", get64(ap), get64(ap + 8));
+    e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
+    bo_beg(g); bo(g, "mov r8, rsi"); bo_end(g);
+    bo_beg(g); bo(g, "test rdi, rdi"); bo_end(g);
+    bo_beg(g); bo(g, "je "); e_lock_lbl(g, f, n, 0); bo_end(g);
+    bo_beg(g); bo(g, "test r8, r8"); bo_end(g);
+    bo_beg(g); bo(g, "je "); e_lock_lbl(g, f, n, 0); bo_end(g);
+    if (is_macos(h)) {
+        bo_beg(g); bo(g, "mov esi, 16777730"); bo_end(g);   // O_RDWR|O_CREAT|O_CLOEXEC
+        bo_beg(g); bo(g, "mov edx, 384"); bo_end(g);        // 0600
+        bo_beg(g); bo(g, "mov rax, 33554437"); bo_end(g);   // open
+        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        e_norm_sys(g);
+    } else {
+        bo_beg(g); bo(g, "mov esi, 524354"); bo_end(g);     // O_RDWR|O_CREAT|O_CLOEXEC
+        bo_beg(g); bo(g, "mov edx, 384"); bo_end(g);        // 0600
+        bo_beg(g); bo(g, "mov eax, 2"); bo_end(g);          // open
+        bo_beg(g); bo(g, "syscall"); bo_end(g);
+    }
+    bo_beg(g); bo(g, "test rax, rax"); bo_end(g);
+    bo_beg(g); bo(g, "jl "); e_lock_lbl(g, f, n, 1); bo_end(g);
+    bo_beg(g); bo(g, "mov r10, rax"); bo_end(g);
+    bo_beg(g); bo(g, "mov rdi, r10"); bo_end(g);
+    bo_beg(g); bo(g, "mov esi, 6"); bo_end(g);              // LOCK_EX|LOCK_NB
+    if (is_macos(h)) {
+        bo_beg(g); bo(g, "mov rax, 33554563"); bo_end(g);   // flock 131 = 0x83
+        bo_beg(g); bo(g, "syscall"); bo_end(g);
+        e_norm_sys(g);
+    } else {
+        bo_beg(g); bo(g, "mov eax, 73"); bo_end(g);         // flock
+        bo_beg(g); bo(g, "syscall"); bo_end(g);
+    }
+    bo_beg(g); bo(g, "test rax, rax"); bo_end(g);
+    bo_beg(g); bo(g, "je "); e_lock_lbl(g, f, n, 2); bo_end(g);
+    bo_beg(g); bo(g, "cmp rax, ");
+    if (is_macos(h)) { bo(g, "-35"); } else { bo(g, "-11"); }
+    bo_end(g);
+    bo_beg(g); bo(g, "je "); e_lock_lbl(g, f, n, 3); bo_end(g);
+    bo_beg(g); bo(g, "mov r9, rax"); bo_end(g);
+    bo_beg(g); bo(g, "jmp "); e_lock_lbl(g, f, n, 4); bo_end(g);
+    e_lock_lbl(g, f, n, 2); bo(g, ":\n");
+    bo_beg(g); bo(g, "mov [r8], r10"); bo_end(g);
+    bo_beg(g); bo(g, "xor eax, eax"); bo_end(g);
+    bo_beg(g); bo(g, "jmp "); e_lock_lbl(g, f, n, 6); bo_end(g);
+    e_lock_lbl(g, f, n, 3); bo(g, ":\n");
+    bo_beg(g); bo(g, "mov r9, 1"); bo_end(g);
+    e_lock_lbl(g, f, n, 4); bo(g, ":\n");
+    bo_beg(g); bo(g, "mov rdi, r10"); bo_end(g);
+    if (is_macos(h)) {
+        bo_beg(g); bo(g, "mov rax, 33554438"); bo_end(g);   // close
+    } else {
+        bo_beg(g); bo(g, "mov eax, 3"); bo_end(g);
+    }
+    bo_beg(g); bo(g, "syscall"); bo_end(g);
+    bo_beg(g); bo(g, "mov rax, r9"); bo_end(g);
+    bo_beg(g); bo(g, "jmp "); e_lock_lbl(g, f, n, 6); bo_end(g);
+    e_lock_lbl(g, f, n, 1); bo(g, ":\n");
+    bo_beg(g); bo(g, "jmp "); e_lock_lbl(g, f, n, 6); bo_end(g);
+    e_lock_lbl(g, f, n, 0); bo(g, ":\n");
+    bo_beg(g); bo(g, "mov rax, -14"); bo_end(g);
+    e_lock_lbl(g, f, n, 6); bo(g, ":\n");
+    if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
+    return 0;
+}
+
 fn e_inst(g, f, x) {
     let k = ik(x);
 
@@ -779,6 +861,9 @@ fn e_inst(g, f, x) {
         // g + 0 holds h (be_emit does put64(g, h)), and the target is at h + 136.
         let h = get64(g);
         if (is_windows(h)) { return e_win_sys(g, h, x); }
+        if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) {
+            return e_sys_lock_open(g, f, x);
+        }
         if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
             let ap = i_argp(x);
             e_ldv(g, "rsi", get64(ap), get64(ap + 8));

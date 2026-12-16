@@ -39,7 +39,8 @@ ZCAT = Path("examples/zcat.zcr")
 def windows_sources():
     """Additional inputs absent from the source-only bootstrap staging list."""
     return (*[source for _, source, _ in CHECKED], STDIO, ARGS, ARGS_MANY, JSONL, ZSCAN,
-            PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr")
+            PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
+            Path("tests/fixtures/lock.zcr"))
 
 
 def checkout_output(root, output):
@@ -142,6 +143,9 @@ def run_core(root, cli, *, env=None):
         cat_work.mkdir()
         exercise("zcat_smoke.py")(build("zcat", ZCAT), cat_work, env=env)
         passed("zcat")
+        lock_exe = build("std-lock", Path("tests/fixtures/lock.zcr"), *language_flags)
+        exercise("lock.py")(lock_exe, work, env=env)
+        passed("std-lock")
 
     # Keep the full platform-aware argument/help contract, not a subset.
     subprocess.run([sys.executable, "-I", "-B", ROOT / "tests/cli_usage.py"],

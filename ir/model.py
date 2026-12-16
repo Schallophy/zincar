@@ -195,7 +195,7 @@ class Syscall:
 
 SYS_NAMES = ("read", "write", "open", "close", "exit", "fork", "execve",
              "wait4", "pipe", "dup2", "getpid", "stat", "getdents", "getcwd", "create",
-             "rename", "mem_alloc", "mem_free")
+             "rename", "mem_alloc", "mem_free", "lock_open")
 
 INSTRUCTION_TYPES = (Const, Copy, Binop, Load, Store, Label, Jump, Branch,
                      Call, Ret, Alloca, Global, Syscall)

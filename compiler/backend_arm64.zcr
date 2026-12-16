@@ -600,6 +600,7 @@ fn am_sys_num(p) {
     if (zcr_strcmp(sdata(p), "mmap") == 0)  { return 197; }
     if (zcr_strcmp(sdata(p), "mem_alloc") == 0) { return 197; }
     if (zcr_strcmp(sdata(p), "mem_free") == 0) { return 73; }
+    if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 131; }
     return 0 - 1;
 }
 
@@ -805,6 +806,84 @@ fn am_sys_stat(g, f, x, nx, rg) {
     return 0;
 }
 
+fn am_lock_lbl(g, f, n, k) {
+    bo(g, "cfn_");
+    bo_sym(g, fn_name(f));
+    bo_num(g, "_lock_", n);
+    bo_num(g, "_", k);
+}
+
+// macOS arm64 non-blocking exclusive lock acquire. path x0, out x1.
+// Returns 0 (handle stored at out), 1 busy, or negative errno.
+fn am_sys_lock_open(g, f, x, nx, rg) {
+    let ap = i_argp(x);
+    if (rg != 0) {
+        am_ldop(g, "x0", get64(ap), get64(ap + 8));
+        am_ldop(g, "x1", get64(ap + 16), get64(ap + 24));
+    } else {
+        am_ldv(g, "x0", get64(ap), get64(ap + 8));
+        am_ldv(g, "x1", get64(ap + 16), get64(ap + 24));
+    }
+    let n = get64(g + 184);
+    put64(g + 184, n + 1);
+    am_beg(g); bo(g, "mov x9, x1"); bo_end(g);          // caller's out record
+    am_mov_imm(g, "x3", 0);
+    am_beg(g); bo(g, "cmp x0, x3"); bo_end(g);
+    am_beg(g); bo(g, "cset x4, eq"); bo_end(g);
+    am_beg(g); bo(g, "cbnz x4, "); am_lock_lbl(g, f, n, 0); bo_end(g);
+    am_beg(g); bo(g, "cmp x1, x3"); bo_end(g);
+    am_beg(g); bo(g, "cset x4, eq"); bo_end(g);
+    am_beg(g); bo(g, "cbnz x4, "); am_lock_lbl(g, f, n, 0); bo_end(g);
+    am_mov_imm(g, "x1", 16777730);                       // O_RDWR|O_CREAT|O_CLOEXEC
+    am_mov_imm(g, "x2", 384);                            // 0600
+    am_beg(g); bo(g, "mov x16, #5"); bo_end(g);          // open
+    am_beg(g); bo(g, "svc #0x80"); bo_end(g);
+    am_beg(g); bo(g, "cneg x0, x0, cs"); bo_end(g);
+    am_beg(g); bo(g, "mov x3, #0"); bo_end(g);
+    am_beg(g); bo(g, "cmp x0, x3"); bo_end(g);
+    am_beg(g); bo(g, "cset x4, lt"); bo_end(g);
+    am_beg(g); bo(g, "cbnz x4, "); am_lock_lbl(g, f, n, 1); bo_end(g);
+    am_beg(g); bo(g, "mov x10, x0"); bo_end(g);          // fd
+    am_beg(g); bo(g, "mov x0, x10"); bo_end(g);
+    am_beg(g); bo(g, "mov x1, #6"); bo_end(g);           // LOCK_EX|LOCK_NB
+    am_beg(g); bo(g, "mov x16, #131"); bo_end(g);        // flock
+    am_beg(g); bo(g, "svc #0x80"); bo_end(g);
+    am_beg(g); bo(g, "cneg x0, x0, cs"); bo_end(g);
+    am_beg(g); bo(g, "mov x3, #0"); bo_end(g);
+    am_beg(g); bo(g, "cmp x0, x3"); bo_end(g);
+    am_beg(g); bo(g, "cset x4, eq"); bo_end(g);
+    am_beg(g); bo(g, "cbnz x4, "); am_lock_lbl(g, f, n, 2); bo_end(g);
+    am_mov_imm(g, "x11", 0 - 35);
+    am_beg(g); bo(g, "cmp x0, x11"); bo_end(g);
+    am_beg(g); bo(g, "cset x4, eq"); bo_end(g);
+    am_beg(g); bo(g, "cbnz x4, "); am_lock_lbl(g, f, n, 3); bo_end(g);
+    am_beg(g); bo(g, "mov x11, x0"); bo_end(g);
+    am_beg(g); bo(g, "b "); am_lock_lbl(g, f, n, 4); bo_end(g);
+    am_lock_lbl(g, f, n, 2); bo(g, ":\n");
+    am_beg(g); bo(g, "str x10, [x9]"); bo_end(g);
+    am_beg(g); bo(g, "mov x0, #0"); bo_end(g);
+    am_beg(g); bo(g, "b "); am_lock_lbl(g, f, n, 6); bo_end(g);
+    am_lock_lbl(g, f, n, 3); bo(g, ":\n");
+    am_beg(g); bo(g, "mov x11, #1"); bo_end(g);
+    am_lock_lbl(g, f, n, 4); bo(g, ":\n");
+    am_beg(g); bo(g, "mov x0, x10"); bo_end(g);
+    am_beg(g); bo(g, "mov x16, #6"); bo_end(g);          // close
+    am_beg(g); bo(g, "svc #0x80"); bo_end(g);
+    am_beg(g); bo(g, "mov x0, x11"); bo_end(g);
+    am_beg(g); bo(g, "b "); am_lock_lbl(g, f, n, 6); bo_end(g);
+    am_lock_lbl(g, f, n, 1); bo(g, ":\n");
+    am_beg(g); bo(g, "b "); am_lock_lbl(g, f, n, 6); bo_end(g);
+    am_lock_lbl(g, f, n, 0); bo(g, ":\n");
+    am_beg(g); bo(g, "mov x0, #-14"); bo_end(g);
+    am_lock_lbl(g, f, n, 6); bo(g, ":\n");
+    if (rg == 0) { am_cur_clr(g); }
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
 fn am_inst(g, f, x, nx) {
     let k = ik(x);
 
@@ -926,6 +1005,9 @@ fn am_inst(g, f, x, nx) {
         }
         if (zcr_strcmp(sdata(i_f1(x)), "pipe") == 0) {
             return am_sys_pipe(g, f, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) {
+            return am_sys_lock_open(g, f, x, nx, 0);
         }
         var i = 0;
         let ap = i_argp(x);
@@ -1387,6 +1469,9 @@ fn am_inst_rg(g, f, x) {
         }
         if (zcr_strcmp(sdata(i_f1(x)), "pipe") == 0) {
             return am_sys_pipe(g, f, x, 0, 1);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) {
+            return am_sys_lock_open(g, f, x, 0, 1);
         }
         var i = 0;
         let ap = i_argp(x);

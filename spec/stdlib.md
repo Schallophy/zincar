@@ -390,3 +390,41 @@ helper's stack frame or in the existing fixed `region` arena.
 Treat the handle as unique storage, not as a copyable record to edit.
 The mapping/address operations therefore use explicit `unsafe` at
 call sites even in a `--safe` application. There is no new ownership system.
+
+## 16. Locking (`std:lock`)
+
+`import "std:lock";` exposes the minimal process-local exclusive lock contract needed by
+operation locks such as external application's `operation.lock`. There are no public operation flags and no
+flock argument spelling in this API:
+
+`@@zincar
+module lock;
+pub enum Acquire { Acquired(i64), Busy, Error(i64) }
+pub fn try_acquire(path: str) Acquire;
+pub fn close(handle: i64) i64;
+@@@
+
+- `try_acquire(path)` is **non-blocking** and tries one exclusive lock on an open handle. It opens
+  the file in place, creating it with mode 0600 if absent, and never truncates or replaces it.
+- `Acquired(handle)` means this process holds the lock on that open handle. Keep the handle open for
+  the lifetime of the lock; call `lock::close(handle)` to release it.
+- `Busy` means another open handle (another process or descriptor) currently holds the exclusive
+  lock. It is never returned for an open/create/lock I/O failure.
+- `Error(code)` means a real I/O error (negative errno; e.g. `-2` for a missing parent directory,
+  `-13` for denied access, `-14` for a null path/buffer). It is always distinct from `Busy`.
+- The lock lives on the open handle, not on path existence. Closing the handle or process exit
+  (including forced termination) releases it so another process can acquire it. The lock file is
+  never unlinked to unlock and remains on disk after release.
+- The primitive `sys_lock_open(path, out)` returns 0 (acquired, handle in `out`), 1 (busy), or a
+  negative errno. Linux and macOS use `open(O_RDWR|O_CREAT|O_CLOEXEC, 0600)` plus non-blocking
+  `flock` (Linux syscall 73, Darwin syscall 131); Windows uses
+  `CreateFileW(OPEN_ALWAYS)` with read/write/delete sharing and
+  `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK|LOCKFILE_FAIL_IMMEDIATELY)` on one byte. Closing the handle
+  releases the lock on every target. The handle is not inherited across exec (POSIX `O_CLOEXEC`;
+  Windows non-inheritable handle).
+- Shared locks, blocking waits/timeouts, retries, lock-file content, and cross-host/distributed
+  locking are deliberately outside this contract. Callers that need retries use their own clock.
+- The shared two-process test `tests/fixtures/lock.zcr` + `tests/lock.py` (run by
+  `tests/core_acceptance.py` on Linux, macOS and Windows) verifies contention (`Busy`), explicit
+  handle close and reacquire while the holder lives, clean process-exit release, forced-termination
+  release/reacquire with the lock file still present, and `Error` vs `Busy` distinction.
