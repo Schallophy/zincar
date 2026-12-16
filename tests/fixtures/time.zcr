@@ -1,0 +1,25 @@
+// Shared std:time acceptance fixture for Linux, macOS and Windows.
+// Checks consecutive readings never go backwards, and waits (without a fixed
+// duration requirement) for the clock to strictly advance at least once.
+import "std:time";
+import "std:io";
+
+fn main() i64 {
+    var first = time::monotonic_ns();
+    if (first < 0) { io::write_line(io::STDOUT, "error"); return 1; }
+    var prev = first;
+    var i = 0;
+    while (i < 65536) {
+        let t = time::monotonic_ns();
+        if (t < 0) { io::write_line(io::STDOUT, "error"); return 2; }
+        if (t < prev) { io::write_line(io::STDOUT, "backwards"); return 3; }
+        prev = t;
+        if (t > first) { i = 65536; } else { i = i + 1; }
+    }
+    if (prev <= first) { io::write_line(io::STDOUT, "stalled"); return 4; }
+    unsafe { zcr_putn(first); }
+    io::write_line(io::STDOUT, "");
+    unsafe { zcr_putn(prev); }
+    io::write_line(io::STDOUT, "");
+    return 0;
+}

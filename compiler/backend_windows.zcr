@@ -8,7 +8,7 @@ const WIN_PATH_CONVERT_FRAME = 56;
 const WIN_SHORT_API_FRAME = 40;
 
 fn win_sys_arity(n) {
-    if (zcr_strcmp(n, "getpid") == 0) { return 0; }
+    if (zcr_strcmp(n, "getpid") == 0 || zcr_strcmp(n, "monotonic_ns") == 0) { return 0; }
     if (zcr_strcmp(n, "close") == 0 || zcr_strcmp(n, "exit") == 0 ||
         zcr_strcmp(n, "unlink") == 0 || zcr_strcmp(n, "chdir") == 0 || zcr_strcmp(n, "mem_alloc") == 0) { return 1; }
     if (zcr_strcmp(n, "open") == 0 || zcr_strcmp(n, "create") == 0 ||
@@ -121,6 +121,10 @@ fn e_start_win(g, h, mainf, stack) {
     e_win_import(g, "KERNEL32.dll", "MoveFileExW"); e_win_import(g, "KERNEL32.dll", "DeleteFileW");
     e_win_import(g, "KERNEL32.dll", "CreateDirectoryW"); e_win_import(g, "KERNEL32.dll", "SetCurrentDirectoryW");
     if (win_uses(h, "lock_open")) { e_win_import(g, "KERNEL32.dll", "LockFileEx"); }
+    if (win_uses(h, "monotonic_ns")) {
+        e_win_import(g, "KERNEL32.dll", "QueryPerformanceCounter");
+        e_win_import(g, "KERNEL32.dll", "QueryPerformanceFrequency");
+    }
     if (dirs) {
         e_win_import(g, "KERNEL32.dll", "GetFileInformationByHandleEx"); e_win_import(g, "KERNEL32.dll", "VirtualFree");
         if (n < 2 && !args) { e_win_import(g, "KERNEL32.dll", "WideCharToMultiByte"); }
@@ -332,6 +336,24 @@ fn e_win_lock_open(g) {
     return 0;
 }
 
+// Monotonic nanoseconds: QueryPerformanceCounter / QueryPerformanceFrequency.
+// Scale ticks by quotient/remainder to avoid overflow: q*1e9 + (r*1e9)/freq.
+// A failed or zero-frequency query is -EIO. The two imports are only emitted when used.
+fn e_win_monotonic_ns(g) {
+    let frame = 48;
+    let through = frame + X86_SAVED_BP_BYTES + X86_RET_BYTES +
+                  WIN_SHORT_API_FRAME + X86_RET_BYTES;
+    sm_win_helper(g, "monotonic_ns", through, through);
+    bo(g, "__zincar_win_monotonic_ns:\n    push rbp\n    mov rbp, rsp\n");
+    e_win_probe(g, frame);
+    bo_num(g, "    sub rsp, ", frame); bo(g, "\n    lea rcx, [rbp-16]\n");
+    e_win_call(g, "QueryPerformanceFrequency");
+    bo(g, "    test eax, eax\n    je __zincar_win_mono_fail\n    mov rcx, [rbp-16]\n    test rcx, rcx\n    jle __zincar_win_mono_fail\n    lea rcx, [rbp-8]\n");
+    e_win_call(g, "QueryPerformanceCounter");
+    bo(g, "    test eax, eax\n    je __zincar_win_mono_fail\n    mov rax, [rbp-8]\n    mov rcx, [rbp-16]\n    xor edx, edx\n    div rcx\n    mov r8, rax\n    mov r9, rdx\n    mov rax, 1000000000\n    imul r8, rax\n    imul r9, rax\n    xor edx, edx\n    mov rax, r9\n    div rcx\n    add rax, r8\n    jmp __zincar_win_ret\n__zincar_win_mono_fail:\n    mov rax, -5\n    jmp __zincar_win_ret\n");
+    return 0;
+}
+
 fn e_win_dir(g) {
     // Return the link to this HANDLE in rax and the cursor (or 0) in r10.
     // Never dereference an arbitrary integer received as a file descriptor.
@@ -436,6 +458,7 @@ fn e_win_helpers(g) {
     e_win_io(g, "write", "WriteFile");
     e_win_files(g);
     if (win_uses(get64(g), "lock_open")) { e_win_lock_open(g); }
+    if (win_uses(get64(g), "monotonic_ns")) { e_win_monotonic_ns(g); }
     if (get64(g + 192)) { e_win_mem(g); }
     let dirs = get64(g + 184);
     if (dirs) { e_win_dir(g); }

@@ -17,6 +17,7 @@ from __future__ import annotations
 import errno
 import os
 import sys
+import time
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -187,6 +188,7 @@ class Interp:
             "mem_alloc": self._sys_mem_alloc,
             "mem_free": self._sys_mem_free,
             "lock_open": self._sys_lock_open,
+            "monotonic_ns": self._sys_monotonic_ns,
         }
 
     # --- syscalls: really executed, not simulated ---
@@ -236,6 +238,13 @@ class Interp:
             return -e.errno
         self.mem.write(buf, blob)
         return len(blob)
+
+    def _sys_monotonic_ns(self) -> int:
+        """Monotonic nanoseconds; non-negative on success, negative errno on failure."""
+        try:
+            return time.monotonic_ns()
+        except OSError as e:
+            return -e.errno
 
     def _sys_open(self, path: int, flags: int) -> int:
         try:

@@ -680,10 +680,33 @@ fn ll_lock_helper(g) {
     return 0;
 }
 
+// Monotonic nanoseconds for LLVM output. Linux uses a raw clock_gettime syscall;
+// macOS calls mach_absolute_time/mach_timebase_info from libSystem and scales by
+// quotient/remainder. Both are module-local helpers emitted once when used.
+fn ll_sys_monotonic_ns(g, h, x) {
+    put64(g + 112, 1);
+    let r = ll_new(g);
+    bo_num(g, "  %v", r);
+    bo(g, " = call i64 @\"__zincar_monotonic_ns\"()\n");
+    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), r); }
+    return 0;
+}
+
+fn ll_monotonic_helper(g) {
+    let t = ll_target(get64(g));
+    if (t == TGT_LINUX) {
+        bo(g, "define internal i64 @\"__zincar_monotonic_ns\"() {\nentry:\n  %ts = alloca [2 x i64], align 16\n  %p = ptrtoint ptr %ts to i64\n  %r = call i64 asm sideeffect \"movq $$1, %rdi\\0Amovq $2, %rsi\\0Amovq $$228, %rax\\0Asyscall\\0Amovq %rax, $0\", \"=r,r,r,~{rax},~{rdi},~{rsi},~{rcx},~{r11},~{cc},~{memory}\"(i64 1, i64 %p)\n  %ok = icmp eq i64 %r, 0\n  br i1 %ok, label %read, label %done\nread:\n  %secp = getelementptr inbounds [2 x i64], ptr %ts, i64 0, i64 0\n  %sec = load i64, ptr %secp\n  %nsp = getelementptr inbounds [2 x i64], ptr %ts, i64 0, i64 1\n  %ns = load i64, ptr %nsp\n  %base = mul i64 %sec, 1000000000\n  %sum = add i64 %base, %ns\n  br label %done\ndone:\n  %res = phi i64 [ %r, %entry ], [ %sum, %read ]\n  ret i64 %res\n}\n\n");
+        return 0;
+    }
+    bo(g, "define internal i64 @\"__zincar_monotonic_ns\"() {\nentry:\n  %tb = alloca [2 x i32], align 4\n  %kr = call i32 @mach_timebase_info(ptr %tb)\n  %kbad = icmp ne i32 %kr, 0\n  br i1 %kbad, label %err, label %read\nerr:\n  ret i64 -5\nread:\n  %ticks = call i64 @mach_absolute_time()\n  %np = getelementptr inbounds [2 x i32], ptr %tb, i64 0, i64 0\n  %n32 = load i32, ptr %np\n  %num = zext i32 %n32 to i64\n  %dp = getelementptr inbounds [2 x i32], ptr %tb, i64 0, i64 1\n  %d32 = load i32, ptr %dp\n  %den = zext i32 %d32 to i64\n  %nbad = icmp sle i64 %num, 0\n  %dbad = icmp sle i64 %den, 0\n  %mbad = or i1 %nbad, %dbad\n  br i1 %mbad, label %err, label %calc\ncalc:\n  %q = udiv i64 %ticks, %den\n  %r = urem i64 %ticks, %den\n  %qn = mul i64 %q, %num\n  %rn = mul i64 %r, %num\n  %rp = udiv i64 %rn, %den\n  %res = add i64 %qn, %rp\n  ret i64 %res\n}\n\ndeclare i64 @mach_absolute_time()\ndeclare i32 @mach_timebase_info(ptr)\n\n");
+    return 0;
+}
+
 fn ll_sys(g, h, x) {
     if (e_win_c(h)) { bo(g, "  call void @llvm.trap()\n"); return 0; }
     if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) { return ll_sys_mem_alloc(g, h, x); }
     if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) { return ll_sys_lock_open(g, h, x); }
+    if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) { return ll_sys_monotonic_ns(g, h, x); }
     if (ll_target(h) != TGT_LINUX && zcr_strcmp(sdata(i_f1(x)), "pipe") == 0) {
         return ll_sys_pipe_mac(g, x);
     }
@@ -1024,6 +1047,7 @@ fn ll_emit_module(h) {
     put64(g + 80, 0);
     put64(g + 88, alloc(IR_ARGS_MAX * 8));
     put64(g + 104, 0);
+    put64(g + 112, 0);
 
     let mainf = be_check(h, 0);
     ll_check(h);
@@ -1060,6 +1084,7 @@ fn ll_emit_module(h) {
         f = get64(f);
     }
     if (get64(g + 104) != 0) { ll_lock_helper(g); }
+    if (get64(g + 112) != 0) { ll_monotonic_helper(g); }
     if (!c_abi(h)) { ll_start(g, mainf); }
     bo_flush(g);
     return 0;

@@ -574,6 +574,39 @@ fn am_sys_mem_alloc(g, x, nx, reserved) {
     return 0;
 }
 
+fn am_mono_lbl(g, f, n, k) {
+    bo(g, "cfn_");
+    bo_sym(g, fn_name(f));
+    bo_num(g, "_mono_", n);
+    bo_num(g, "_", k);
+}
+
+// macOS arm64 monotonic nanoseconds: Mach traps for timebase info and raw
+// absolute-time ticks, then scale by numer/denom with quotient/remainder.
+// x16 = -89 / -3 select the Mach traps; any trap failure or zero timebase is -EIO.
+fn am_sys_monotonic_ns(g, f, x, nx, rg) {
+    let n = get64(g + 184);
+    put64(g + 184, n + 1);
+    sm_extra(g, 16);
+    am_guard_check(g, 16);
+    bo(g, "    sub sp, sp, #16\n    mov x0, sp\n    mov x16, #-89\n    svc #0x80\n    cbnz x0, ");
+    am_mono_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    mov x16, #-3\n    svc #0x80\n    ldr w1, [sp]\n    ldr w2, [sp, #4]\n    mov x3, #0\n    cmp x1, x3\n    cset x4, le\n    cbnz x4, ");
+    am_mono_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    cmp x2, x3\n    cset x4, le\n    cbnz x4, ");
+    am_mono_lbl(g, f, n, 0); bo_end(g);
+    bo(g, "    sdiv x5, x0, x2\n    msub x6, x5, x2, x0\n    mul x5, x5, x1\n    mul x6, x6, x1\n    sdiv x6, x6, x2\n    add x0, x5, x6\n    b ");
+    am_mono_lbl(g, f, n, 1); bo_end(g);
+    am_mono_lbl(g, f, n, 0); bo(g, ":\n    mov x0, #-5\n");
+    am_mono_lbl(g, f, n, 1); bo(g, ":\n    add sp, sp, #16\n");
+    if (rg == 0) { am_cur_clr(g); }
+    if (i_dst(x) != 0 - 1) {
+        if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
 fn am_sys_num(p) {
     if (zcr_strcmp(sdata(p), "read") == 0)  { return 3; }
     if (zcr_strcmp(sdata(p), "write") == 0) { return 4; }
@@ -603,6 +636,7 @@ fn am_sys_num(p) {
     if (zcr_strcmp(sdata(p), "mem_alloc") == 0) { return 197; }
     if (zcr_strcmp(sdata(p), "mem_free") == 0) { return 73; }
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 131; }
+    if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 0 - 1; }
     return 0 - 1;
 }
 
@@ -975,6 +1009,9 @@ fn am_inst(g, f, x, nx) {
         }
         if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) {
             return am_sys_lock_open(g, f, x, nx, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) {
+            return am_sys_monotonic_ns(g, f, x, nx, 0);
         }
         var i = 0;
         let ap = i_argp(x);
@@ -1439,6 +1476,9 @@ fn am_inst_rg(g, f, x) {
         }
         if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) {
             return am_sys_lock_open(g, f, x, 0, 1);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) {
+            return am_sys_monotonic_ns(g, f, x, 0, 1);
         }
         var i = 0;
         let ap = i_argp(x);

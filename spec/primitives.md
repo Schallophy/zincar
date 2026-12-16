@@ -1,8 +1,9 @@
 # System primitives for a native driver (S19b)
 
-> Status: **stat, getdents and getcwd landed; the clock is still probe-first** (2026-12).
-> `spec/v0.md §3.11` now lists twenty-one names; `stat`, `getdents`, `getcwd` and `create`
-> are the ones whose lowering differs per target.
+> Status: **stat, getdents and getcwd landed; a monotonic clock primitive landed as `sys_monotonic_ns`** (2026-12).
+> The wall-clock probe workaround is no longer needed for monotonic timeouts; `spec/v0.md §3.11`
+> is the current closed table, and `stat`, `getdents`, `getcwd`, `create`, `lock_open` and
+> `monotonic_ns` are the names whose lowering differs per target.
 > This file records what the host actually does with the four calls a Zincar `bin/zincar` would
 > need.
 > Every number below was measured on macOS 26.5 arm64 with raw syscalls, not copied from a header.
