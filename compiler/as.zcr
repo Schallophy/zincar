@@ -624,9 +624,26 @@ fn op(g, k, p0, n0) {
 // currently being generated" state, and putting it in g is cleaner than carrying two more arguments every time.
 // ---------------------------------------------------------------------------
 
+include "as_span.zcr";
+
+fn asm_out_cap(g) { return get64(g + 416); }
+
+fn asm_output_plane(g, owner, capacity, start) {
+    if (!asm_span_fits(start, 0, capacity)) {
+        a_fail(G_LINE(g), "assembly section starts outside its output buffer");
+    }
+    put64(g + 32, owner + start);
+    put64(g + 416, capacity - start);
+    return 0;
+}
+
 fn b8(g, v) {
-    put8(G_OUT(g) + G_POS(g), v);
-    put64(g + 40, G_POS(g) + 1);
+    let pos = G_POS(g);
+    if (pos < 0 || pos >= asm_out_cap(g)) {
+        a_fail(G_LINE(g), "assembly byte exceeds its output buffer");
+    }
+    put8(G_OUT(g) + pos, v);
+    put64(g + 40, pos + 1);
     return 0;
 }
 
@@ -1540,14 +1557,14 @@ fn set_seg(g, s) {
     //     output position either — otherwise it would overwrite the start of .text with the start of .data.
     if (G_MODE(g) != 1) {
         if (s == 1) {
-            put64(g + 32, G_IMG(g) + hdr_of(g));
+            asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g));
             put64(g + 40, G_OFF_T(g));
         } else if (s == 3) {
-            put64(g + 32, G_IMG(g) + hdr_of(g) + G_TLEN(g) + G_OFF_RO(g));
+            asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g) + G_TLEN(g) + G_OFF_RO(g));
             put64(g + 40, G_OFF_RO(g));
         } else {
             put64(g + 64, data_va(g));
-            put64(g + 32, G_IMG(g) + xdata_off(g));
+            asm_output_plane(g, G_IMG(g), ASM_IMG, xdata_off(g));
             put64(g + 40, G_OFF_D(g));
         }
     }
@@ -1655,7 +1672,7 @@ fn pass(g, mode) {
     put64(g + 120, 0);
     put64(g + 128, 0);
     put64(g + 160, 0);
-    put64(g + 32, G_IMG(g) + hdr_of(g));
+    asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g));
     put64(g + 40, 0);
     let src = G_SRC(g);
     let n = G_SRC_N(g);
@@ -1677,6 +1694,12 @@ fn pass(g, mode) {
 // ELF: a 120-byte header plus contiguous .text/.data
 // ---------------------------------------------------------------------------
 
+fn asm_image_end(g, offset, width) {
+    let end = asm_span_end(offset, width, ASM_IMG);
+    if (end < 0) { a_fail(G_LINE(g), "assembly image layout exceeds its output buffer"); }
+    return end;
+}
+
 fn build_elf(g) {
     let img = G_IMG(g);
     let clen = G_TLEN(g);
@@ -1693,11 +1716,12 @@ fn build_elf(g) {
         text_filesize = (hdr + clen + rlen + 4095) / 4096 * 4096;
         data_off = text_filesize;
         data_filesize = dlen;
+        asm_image_end(g, data_off, dlen);
         var z = 0;
         while (z < dlen && get8(img + data_off + z) == 0) { z = z + 1; }
         if (z == dlen) { data_filesize = 0; }
     }
-    let total = text_filesize + data_filesize;
+    let total = asm_image_end(g, text_filesize, data_filesize);
     zcr_memset(img, 0, hdr);
     if (has != 0) {
         zcr_memset(img + hdr + clen + rlen, 0,
@@ -1821,6 +1845,7 @@ fn build_macho(g) {
         data_off = text_filesize;
         data_filesize = (dlen + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
         data_vmsize = data_filesize;
+        asm_image_end(g, data_off, dlen);
         var z = 0;
         while (z < dlen && get8(img + data_off + z) == 0) { z = z + 1; }
         if (z == dlen) { data_filesize = 0; }
@@ -1835,6 +1860,7 @@ fn build_macho(g) {
     let nslots = code_limit / MACHO_PAGE;
     let cdlen = CS_HASH_OFF + 32 * nslots;
     let sig_size = CS_SUPER_HDR + cdlen;
+    let total = asm_image_end(g, code_limit, sig_size);
     let text_vmsize = text_filesize;
     let link_vmsize = (sig_size + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
 
@@ -2011,7 +2037,7 @@ fn build_macho(g) {
         }
         i = i + 1;
     }
-    return code_limit + sig_size;
+    return total;
 }
 
 // ---------------------------------------------------------------------------
@@ -2089,9 +2115,9 @@ fn pe_layout(g, rdata_off, dlen, rdata_rva, wr) {
     let nimp = G_PE_NIMP(g);
     var groups = pe_group_count(g);
 
-    var cursor = rdata_off + align_to(dlen, 4);
+    var cursor = asm_image_end(g, rdata_off, align_to(dlen, 4));
     let desc = cursor;
-    cursor = cursor + 20 * (groups + 1);
+    cursor = asm_image_end(g, cursor, 20 * (groups + 1));
 
     // One (ILT, IAT) pair per DLL, in first-appearance order.
     var gi = 0;
@@ -2103,14 +2129,14 @@ fn pe_layout(g, rdata_off, dlen, rdata_rva, wr) {
             let names = pe_group_names(g, i);
             cursor = align_to(cursor, 8);
             if (wr != 0) { put64(pe_grp(g, gi) + 0, cursor); }
-            cursor = cursor + 8 * (names + 1);
+            cursor = asm_image_end(g, cursor, 8 * (names + 1));
             cursor = align_to(cursor, 8);
             if (wr != 0) {
                 put64(pe_grp(g, gi) + 8, cursor);
                 if (gi == 0) { iat_first = cursor; }
                 iat_last = cursor + 8 * (names + 1);
             }
-            cursor = cursor + 8 * (names + 1);
+            cursor = asm_image_end(g, cursor, 8 * (names + 1));
             gi = gi + 1;
         }
         i = i + 1;
@@ -2133,7 +2159,7 @@ fn pe_layout(g, rdata_off, dlen, rdata_rva, wr) {
                     let hp = get64(pe_ent(g, k) + 16);
                     let hn = get64(pe_ent(g, k) + 24);
                     let hoff = hintc;
-                    hintc = hintc + 2 + hn + 1;
+                    hintc = asm_image_end(g, hintc, 2 + hn + 1);
                     if (wr != 0) {
                         put16(img + hoff, 0);
                         var z = 0;
@@ -2163,13 +2189,14 @@ fn pe_layout(g, rdata_off, dlen, rdata_rva, wr) {
             dllc = align_to(dllc, 2);
             let dp = get64(pe_ent(g, i) + 0);
             let dn = get64(pe_ent(g, i) + 8);
+            let dll_end = asm_image_end(g, dllc, dn + 1);
             if (wr != 0) {
                 put64(pe_grp(g, gi) + 16, dllc);
                 var z = 0;
                 while (z < dn) { put8(img + dllc + z, get8(dp + z)); z = z + 1; }
                 put8(img + dllc + dn, 0);
             }
-            dllc = dllc + dn + 1;
+            dllc = dll_end;
             gi = gi + 1;
         }
         i = i + 1;
@@ -2199,7 +2226,7 @@ fn pe_layout(g, rdata_off, dlen, rdata_rva, wr) {
             put64(g + 248, iat_last - iat_first);
         }
     }
-    return dllc;
+    return asm_image_end(g, dllc, 0);
 }
 
 // Called after pass 2 (the data length is final) and before pass 3 (a callimp needs the slot).
@@ -2209,8 +2236,11 @@ fn pe_prepare(g) {
     let text_total = G_TLEN(g) + G_OFF_RO(g);
     let rdata_off = PE_HDR + align_to(text_total, PE_FILE);
     let rdata_rva = PE_TEXT_RVA + align_to(text_total, PE_SECT);
+    // Preflight the same layout without writes, including all alignment.
     let end = pe_layout(g, rdata_off, dlen, rdata_rva, 0);
-    zcr_memset(img + rdata_off + dlen, 0, end - (rdata_off + dlen));
+    let data_end = asm_image_end(g, rdata_off, dlen);
+    asm_image_end(g, data_end, end - data_end);
+    zcr_memset(img + data_end, 0, end - data_end);
     pe_layout(g, rdata_off, dlen, rdata_rva, 1);
     return 0;
 }
@@ -2294,7 +2324,7 @@ fn pe_build(g) {
     let reloc_len = pe_reloc_size(g);
     let reloc_raw = align_to(reloc_len, PE_FILE);
     let reloc_off = rdata_off + rdata_raw;
-    let total = reloc_off + reloc_raw;
+    let total = asm_image_end(g, reloc_off, reloc_raw);
     var size_image = rdata_rva + rdata_len;
     if (reloc_len != 0 && reloc_rva + reloc_len > size_image) { size_image = reloc_rva + reloc_len; }
     size_image = align_to(size_image, PE_SECT);
@@ -2312,10 +2342,7 @@ fn pe_build(g) {
         zcr_exit(1);
     }
 
-    if (total > ASM_IMG) {
-        zcr_eprintln("zincar-as: PE image exceeds ASM_IMG (raise the limit)");
-        zcr_exit(1);
-    }
+    asm_image_end(g, end, total - end);
 
     // Headers, the padding after .text, and everything from the end of the import structures on
     // (rdata padding + .reloc). The code and data bytes are already in place.
@@ -2501,8 +2528,8 @@ fn main(h, sp) {
         return 1;
     }
 
-    let g = alloc(416);
-    zcr_memset(g, 0, 416);
+    let g = alloc(424);
+    zcr_memset(g, 0, 424);
 
     //     The target lives at g + 144. The default is linux-x86_64: the output is byte-for-byte identical to the one without the option.
     var ai = 1;

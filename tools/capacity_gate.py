@@ -283,6 +283,30 @@ def verify(target, compiler, assembler):
             '  return 42;\n}\n').encode("ascii"))
         run_fixture(sym_sizes.name)
 
+        span = work / "output-span.zcr"
+        span.write_bytes((
+            'include "../compiler/as_span.zcr";\n'
+            'const BIG = 9223372036854775807;\n'
+            'fn main() i64 {\n'
+            '  if (!asm_span_fits(0, 0, 0) || !asm_span_fits(4, 4, 8)) { return 1; }\n'
+            '  if (asm_span_fits(4, 5, 8) || asm_span_fits(9, 0, 8)) { return 2; }\n'
+            '  if (asm_span_fits(-1, 1, 8) || asm_span_fits(0, -1, 8)) { return 3; }\n'
+            '  if (!asm_span_fits(BIG, 0, BIG) || asm_span_fits(BIG, 1, BIG)) { return 4; }\n'
+            '  if (asm_span_end(4, 4, 8) != 8 || asm_span_end(4, 5, 8) != -1) { return 5; }\n'
+            '  if (asm_span_end(BIG, 0, BIG) != BIG || asm_span_end(BIG, 1, BIG) != -1) { return 6; }\n'
+            '  return 42;\n}\n').encode("ascii"))
+        run_fixture(span.name)
+        arm_data = work / "lawful-arm-data.cas"
+        data_bytes = 2 * 1024 * 1024 - 8
+        arm_data.write_bytes(
+            b'.text\n_start:\n    ret\n.data\nordinary_data:\n    .ascii "'
+            + b"a" * data_bytes + b'"\n'
+        )
+        arm_info = parse_report(invoke([assembler, arm_data.name, "--target=macos-aarch64",
+                                        "--capacity-report"], cwd=work).stdout, "assembler")
+        if arm_info["data_bytes"] != (data_bytes, 2 * 1024 * 1024):
+            raise ValueError("ordinary ARM data did not reach the existing near-boundary size")
+        print("Assembler output spans: arithmetic and lawful near-limit ARM data", flush=True)
         branch_fits = work / "arm-branch-width.zcr"
         branch_fits.write_bytes((
             'include "../compiler/as_branch.zcr";\n'

@@ -35,8 +35,12 @@ fn A_MOFF(g)  { return get64(g + 256); }
 fn A_TMP(g)   { return get64(g + 264); }
 
 fn a_putword(g, v) {
-    put32(G_OUT(g) + G_POS(g), v & 4294967295);
-    put64(g + 40, G_POS(g) + 4);
+    let pos = G_POS(g);
+    if (!asm_span_fits(pos, 4, asm_out_cap(g))) {
+        a_fail(G_LINE(g), "ARM instruction exceeds its text buffer");
+    }
+    put32(G_OUT(g) + pos, v & 4294967295);
+    put64(g + 40, pos + 4);
     return 0;
 }
 
@@ -492,6 +496,16 @@ fn arm_record(g, p, n, addr) {
     return sym_put(g, p, n, addr);
 }
 
+fn arm_data_align(g, n, align, capacity) {
+    let rem = n % align;
+    if (rem == 0) { return n; }
+    let pad = align - rem;
+    if (!asm_span_fits(n, pad, capacity)) {
+        a_fail(G_LINE(g), "ARM alignment exceeds its section buffer");
+    }
+    return n + pad;
+}
+
 fn arm_pass1(g, src, n) {
     var i = 0;
     var line = 1;
@@ -501,7 +515,7 @@ fn arm_pass1(g, src, n) {
     var ro_len = 0;    // .strN strings (read-only, placed after text)
     var kind = 0;      // most recent data label: 1 data 2 rodata
     var pend = 0;      // most recent .p2align, waiting for the label to tell it which region to align
-    put64(g + 32, A_DATA(g));
+    asm_output_plane(g, A_DATA(g), ASM_DATA, 0);
     put64(g + 40, 0);
     put64(g + 88, 1);
     while (i < n) {
@@ -525,6 +539,7 @@ fn arm_pass1(g, src, n) {
                     let sw = skip_ws(raw, rn);
                     raw = raw + sw; rn = rn - sw;
                     let v = a_imm(g, raw, rn);
+                    if (v < 0 || v > 62) { a_fail(line, "ARM alignment exponent out of range"); }
                     var al = 1;
                     var k = 0;
                     while (k < v) { al = al * 2; k = k + 1; }
@@ -547,20 +562,23 @@ fn arm_pass1(g, src, n) {
                     if (G_HASGV(g) != 0 && get8(name) == 46 && get8(name + 1) == 115) { kind = 2; }
                     if (pend > 1) {
                         if (kind == 2) {
-                            if (ro_len % pend != 0) { ro_len = ro_len + pend - ro_len % pend; }
+                            ro_len = arm_data_align(g, ro_len, pend, ASM_RODATA);
                         } else {
-                            if (data_len % pend != 0) { data_len = data_len + pend - data_len % pend; }
+                            data_len = arm_data_align(g, data_len, pend, ASM_DATA);
                         }
                         pend = 0;
                     }
-                    if (kind == 2) { put64(g + 32, A_RO(g)); put64(g + 40, ro_len); }
-                    else { put64(g + 32, A_DATA(g)); put64(g + 40, data_len); }
+                    if (kind == 2) { asm_output_plane(g, A_RO(g), ASM_RODATA, 0); put64(g + 40, ro_len); }
+                    else { asm_output_plane(g, A_DATA(g), ASM_DATA, 0); put64(g + 40, data_len); }
                     put64(g + 336, kind);
                     arm_record(g, name, nn,
                             0 - (ARM_BASE + ARM_HDR + b2(kind == 2, ro_len, data_len)));
                     if (kind == 2) { put64(sym_slot(g, name, nn) + 24, 2); }
                 }
             } else if (mode == 1) {
+                if (!asm_span_fits(code_len, 4, ASM_TEXT)) {
+                    a_fail(line, "ARM instruction exceeds its text buffer");
+                }
                 code_len = code_len + 4;
             }
         }
@@ -725,7 +743,15 @@ fn arm_build(g, entry_off, out) {
     let sig_size = 20 + 96 + 32 * nslots;
     let link_size = ARM_META + sig_size;
     let link_vmsize = (link_size + ARM_PAGE - 1) / ARM_PAGE * ARM_PAGE;
-    let total = link_off + link_size;
+    let total = asm_image_end(g, link_off, link_size);
+    let code_end = asm_image_end(g, hdr, clen);
+    asm_image_end(g, sig_off, sig_size);
+    if (has == 0) {
+        asm_image_end(g, code_end, dlen);
+    } else {
+        asm_image_end(g, code_end, rlen);
+        if (data_filesize != 0) { asm_image_end(g, data_off, dlen); }
+    }
 
     zcr_memset(img, 0, total);
     zcr_memcpy(img + hdr, code, clen);
@@ -887,8 +913,8 @@ fn arm_zero(dst, n) {
 }
 
 fn arm_assemble(file, report, companion, budget) {
-    let g = alloc(416);
-    zcr_memset(g, 0, 416);
+    let g = alloc(424);
+    zcr_memset(g, 0, 424);
     put64(g + 400, budget);
     let src = alloc(ASM_SRC_BUF);
     let code = alloc(ASM_TEXT);
@@ -903,7 +929,7 @@ fn arm_assemble(file, report, companion, budget) {
     put64(g + 0, src);
     put64(g + 16, img);
     sym_resize(g, SYMBOL_INITIAL_BUCKETS);
-    put64(g + 32, code);
+    asm_output_plane(g, code, ASM_TEXT, 0);
     put64(g + 160, data);
     put64(g + 320, ro);
 
@@ -923,7 +949,7 @@ fn arm_assemble(file, report, companion, budget) {
     put8(src + n, 0);
     put64(g + 152, has_gvar_src(src, n));
     arm_pass1(g, src, n);
-    put64(g + 32, code);
+    asm_output_plane(g, code, ASM_TEXT, 0);
     arm_pass2(g, src, n);
     let startp = "_start";
     let start = sym_get(g, startp, zcr_strlen(startp));
