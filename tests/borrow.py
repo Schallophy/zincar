@@ -132,7 +132,7 @@ def emit_ir(cwd, compiler, source, work, target=None, env=None, safe=True):
         args.append("--safe")
     lib = Path(cwd).resolve() / "lib"
     if lib.is_dir():
-        args.append("--stdlib-root=" + str(lib))
+        args.append("--stdlib-root=" + lib.as_posix())
     if target is not None:
         args.append("--target=" + target)
     p = run(args, cwd=cwd, env=env)
