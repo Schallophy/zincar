@@ -35,8 +35,8 @@ fn main() i64 {
         for total in (81920, 98304):
             body = "fn main() i64 {\n" + ("0;\n" * ((total - 6) // 2)) + "{}\n"
             maximum = write(work, "maximum", body + "return 42;\n}\n")
-            used = list(map(int, run(COMPILER, maximum, "--capacity-usage").stdout.split()))
-            assert used[4:6] == [total, 98304], used
+            used = run(COMPILER, maximum, "--capacity-usage").stdout.split()
+            assert used[3] == "-" and list(map(int, used[4:6])) == [total, 98304], used
             run(CLI, "build", maximum, "-o", exe)
             run(exe, code=42)
         # Deep unary recursion and the slab budget are independent. The

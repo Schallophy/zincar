@@ -282,9 +282,10 @@ the first anchor; it no longer compiles the current source directly.
 
 ### Capacity telemetry
 
-The staged compiler command `zincar1 FILE --capacity-usage` retains its
-eight decimal fields (source bytes, lexer tokens, AST nodes, generated IR
-labels: used and limit for each). `zincar1 FILE --ir-arena-usage`
+The staged compiler command `zincar1 FILE --capacity-usage` writes eight fields (source bytes, lexer tokens, AST nodes, generated IR
+labels: used and runtime limit for each). The fourth field is `-` because
+lexer token storage grows on demand. Source-only CI independently checks
+the 167,936-token predecessor reference, keeping the 10% headroom rule. `zincar1 FILE --ir-arena-usage`
 instead writes a `zincar-ir-capacity-v1` header and one
 `lowering_arena_bytes USED LIMIT` row. It ends before optimization and
 machine emission. The allocator's eight-byte-aligned cursor only advances

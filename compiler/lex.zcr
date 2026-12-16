@@ -16,9 +16,9 @@
 // ---------------------------------------------------------------------------
 // Capacity limits (spec/v0.md §7.4)
 //
-// One fixed, address-stable token mapping. POSIX pages are faulted in on
-// first touch; Win64's existing allocator reserves and commits the extent.
-// The parser and module resolver never observe relocation.
+// Tokens grow only during scanning. The record returned by lx_new is filled
+// before the next token, so no record address escapes while growth is possible.
+// After EOF the module resolver and parser keep one fixed, contiguous mapping.
 // ---------------------------------------------------------------------------
 
 // ## Layout of the state block h
@@ -36,6 +36,7 @@
 //   +56 toks   token array
 //   +64 cap    token capacity
 //   +72 blob   bump pointer of the string byte pool
+//   +120 max    source-derived upper bound on token count including EOF
 //   +112 bend  one-past-end pointer fixed by lex() before scanning
 //
 // ## Layout of a token record (64 bytes)
@@ -160,12 +161,30 @@ fn lx_fail(h, line, col, msg, extra_p, extra_n) {
 // Token production
 // ---------------------------------------------------------------------------
 
+// The bound is n+1: every non-EOF token consumes at least one byte.
+fn lx_grow(h, line, col) {
+    let old = get64(h + 64);
+    let end = get64(h + 120);
+    if (old >= end) { lx_fail(h, line, col, "token count exceeds source-derived bound", 0, 0); }
+    var cap = end;
+    if (old <= end / 2) { cap = old * 2; }
+    let fresh = sys_mem_alloc(cap * 64);
+    if (fresh <= 0) { lx_fail(h, line, col, "cannot allocate token buffer", 0, 0); }
+    let prev = get64(h + 56);
+    zcr_memcpy(fresh, prev, old * 64);
+    if (sys_mem_free(prev, old * 64) != 0) {
+        lx_fail(h, line, col, "cannot release token buffer", 0, 0);
+    }
+    put64(h + 56, fresh);
+    put64(h + 64, cap);
+}
+
 // Start a new token, zeroing all seven fields at once. Returns the record address;
 // the caller then fills in value / blob, the two fields that only matter for some kinds.
 fn lx_new(h, kind, line, col, ptr, len) {
     let k = get64(h + 16);
     if (k >= get64(h + 64)) {
-        lx_fail(h, line, col, "too many tokens (limit 167936)", 0, 0);
+        lx_grow(h, line, col);
     }
     let t = get64(h + 56) + k * 64;
     put64(t + 0, kind);
@@ -417,16 +436,26 @@ fn lx_str(h) {
 // ---------------------------------------------------------------------------
 
 fn lx_release(h) {
-    if (sys_mem_free(get64(h + 56), TOK_BYTES) != 0) {
+    if (sys_mem_free(get64(h + 56), get64(h + 64) * 64) != 0) {
         lx_fail(h, get64(h), get64(h + 8), "cannot release token buffer", 0, 0);
     }
 }
 
 fn lex(h) {
-    let tokens = sys_mem_alloc(TOK_BYTES);
+    let n = h_n(h);
+    if (n < 0 || n >= 144115188075855871) {
+        lx_fail(h, 1, 1, "source size cannot represent its token storage", 0, 0);
+    }
+    let end = n + 1;
+    put64(h + 120, end);
+    // From the self-host workload (~0.28 tokens per byte), not a quota.
+    var initial = n / 7 * 2;
+    if (initial < 64) { initial = 64; }
+    if (initial > end) { initial = end; }
+    let tokens = sys_mem_alloc(initial * 64);
     if (tokens <= 0) { lx_fail(h, 1, 1, "cannot allocate token buffer", 0, 0); }
     put64(h + 56, tokens);
-    put64(h + 64, TOK_MAX);
+    put64(h + 64, initial);
     put64(h + 112, get64(h + 72) + BLOB_MAX);
     let hx = alloc(8);        // where "0xNN"-style hex renderings land
     while (!lx_end(h)) {

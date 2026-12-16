@@ -8,6 +8,7 @@ import tempfile
 
 HISTORICAL_SOURCE_MAX = 393216
 HISTORICAL_LABEL_MAX = 8192
+CI_TOKEN_REFERENCE = 167936  # predecessor envelope, not a live runtime capacity
 SINGLE_SOURCE_MAX = 512 * 1024
 
 
@@ -25,9 +26,9 @@ def padded(main, size):
 
 
 def parse_usage(stdout):
-    if not re.fullmatch(rb"[0-9]+(?: [0-9]+){7}\r?\n", stdout):
+    if not re.fullmatch(rb"[0-9]+ [0-9]+ [0-9]+ -(?: [0-9]+){4}\r?\n", stdout):
         raise ValueError(f"invalid live capacity report: {stdout!r}")
-    return list(map(int, stdout.split()))
+    return [None if word == b"-" else int(word) for word in stdout.split()]
 
 
 def label_program(branches):
@@ -92,8 +93,10 @@ def verify(target, compiler, assembler):
         raise ValueError("live generated label limit did not advance past the historical 8192")
     if cap <= HISTORICAL_SOURCE_MAX:
         raise ValueError("live source limit did not advance past the historical 384 KiB")
-    for name, used, maximum in zip(("source bytes", "lexer tokens", "AST nodes", "generated IR labels"),
+    for name, used, maximum in zip(("source bytes", "lexer tokens (CI reference, not a runtime limit)", "AST nodes", "generated IR labels"),
                                    stats[::2], stats[1::2]):
+        if maximum is None:
+            maximum = CI_TOKEN_REFERENCE
         if not 0 < used < maximum:
             raise ValueError(f"compiler {name}: no usable headroom ({used}/{maximum})")
         percent = used * 100.0 / maximum
@@ -251,9 +254,9 @@ def verify(target, compiler, assembler):
             if (run.returncode, run.stdout, run.stderr) != (42, b"", b""):
                 raise ValueError(f"{source}: capacity executable did not return 42: {run!r}")
 
-        # Exact lexical cap (including EOF) without stressing AST/lowering
+        # Cross the former lexical cap (including EOF) without stressing AST/lowering
         # quotas: each regular assignment uses 20 tokens and two AST nodes.
-        token_cap = stats[3]
+        token_cap = CI_TOKEN_REFERENCE
         count, remainder = divmod(token_cap - 34, 20)
         if count < 1 or remainder % 2:
             raise ValueError("token fixture requires a sufficiently large even cap")
@@ -266,8 +269,8 @@ def verify(target, compiler, assembler):
         token_file.write_bytes(token_source.encode("ascii"))
         measured = parse_usage(invoke([compiler, token_file.name, flag, "--capacity-usage"],
                                       cwd=work).stdout)
-        if list(measured[2:4]) != [token_cap, token_cap]:
-            raise ValueError(f"token fixture missed exact cap: {measured}")
+        if list(measured[2:4]) != [token_cap, None]:
+            raise ValueError(f"token fixture missed exact historical count: {measured}")
         run_fixture(token_file.name)
         sym_sizes = work / "sym-overlap.zcr"
         sym_sizes.write_bytes((
@@ -332,11 +335,12 @@ def verify(target, compiler, assembler):
             raise ValueError("ARM immediate branch accepted a noninstruction-aligned displacement")
         print("Assembler branch checks: signed ARM edges, alignment and diagnostic", flush=True)
         token_file.write_bytes(token_source.replace("keep(x);", "keep(x,);").encode("ascii"))
-        failed = invoke([compiler, token_file.name, flag], cwd=work, check=False)
-        if (failed.returncode != 1 or failed.stdout or
-                f"too many tokens (limit {token_cap})".encode("ascii") not in failed.stderr):
-            raise ValueError(f"token limit +1 did not reject cleanly: {failed!r}")
-        print(f"Capacity fixture: exact {token_cap} lexer tokens executed; +1 rejected", flush=True)
+        grown = parse_usage(invoke([compiler, token_file.name, flag, "--capacity-usage"],
+                                   cwd=work).stdout)
+        if list(grown[2:4]) != [token_cap + 1, None]:
+            raise ValueError(f"token growth fixture missed historical cap +1: {grown}")
+        run_fixture(token_file.name)
+        print(f"Token growth: historical {token_cap} and +1 both executed", flush=True)
 
         # Deliberately leave room for additional downstream assembler symbols.
         # Exceeding the old compiler label limit is not a promise that the new

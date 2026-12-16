@@ -906,12 +906,6 @@
 (bin *
 (var-ref LINES_MAX)
 (int 8)))
-(const TOK_MAX
-(int 167936))
-(const TOK_BYTES
-(bin *
-(var-ref TOK_MAX)
-(int 64)))
 (const AST_NODE_BYTES
 (int 64))
 (const AST_BYTES
@@ -1633,6 +1627,103 @@
 (int 1)))
 (return
 (int 0))))
+(fn lx_grow [h, line, col]
+(block
+(let old
+(call get64
+(bin +
+(var-ref h)
+(int 64))))
+(let end
+(call get64
+(bin +
+(var-ref h)
+(int 120))))
+(if
+(bin >=
+(var-ref old)
+(var-ref end))
+(block
+(expr
+(call lx_fail
+(var-ref h)
+(var-ref line)
+(var-ref col)
+(str 40 746f6b656e20636f756e74206578636565647320736f757263652d6465726976656420626f756e64)
+(int 0)
+(int 0)))))
+(var cap
+(var-ref end))
+(if
+(bin <=
+(var-ref old)
+(bin /
+(var-ref end)
+(int 2)))
+(block
+(assign cap
+(bin *
+(var-ref old)
+(int 2)))))
+(let fresh
+(call sys_mem_alloc
+(bin *
+(var-ref cap)
+(int 64))))
+(if
+(bin <=
+(var-ref fresh)
+(int 0))
+(block
+(expr
+(call lx_fail
+(var-ref h)
+(var-ref line)
+(var-ref col)
+(str 28 63616e6e6f7420616c6c6f6361746520746f6b656e20627566666572)
+(int 0)
+(int 0)))))
+(let prev
+(call get64
+(bin +
+(var-ref h)
+(int 56))))
+(expr
+(call zcr_memcpy
+(var-ref fresh)
+(var-ref prev)
+(bin *
+(var-ref old)
+(int 64))))
+(if
+(bin !=
+(call sys_mem_free
+(var-ref prev)
+(bin *
+(var-ref old)
+(int 64)))
+(int 0))
+(block
+(expr
+(call lx_fail
+(var-ref h)
+(var-ref line)
+(var-ref col)
+(str 27 63616e6e6f742072656c6561736520746f6b656e20627566666572)
+(int 0)
+(int 0)))))
+(expr
+(call put64
+(bin +
+(var-ref h)
+(int 56))
+(var-ref fresh)))
+(expr
+(call put64
+(bin +
+(var-ref h)
+(int 64))
+(var-ref cap)))))
 (fn lx_new [h, kind, line, col, ptr, len]
 (block
 (let k
@@ -1649,13 +1740,10 @@
 (int 64))))
 (block
 (expr
-(call lx_fail
+(call lx_grow
 (var-ref h)
 (var-ref line)
-(var-ref col)
-(str 30 746f6f206d616e7920746f6b656e7320286c696d69742031363739333629)
-(int 0)
-(int 0)))))
+(var-ref col)))))
 (let t
 (bin +
 (call get64
@@ -2758,7 +2846,12 @@
 (bin +
 (var-ref h)
 (int 56)))
-(var-ref TOK_BYTES))
+(bin *
+(call get64
+(bin +
+(var-ref h)
+(int 64)))
+(int 64)))
 (int 0))
 (block
 (expr
@@ -2775,9 +2868,61 @@
 (int 0)))))))
 (fn lex [h]
 (block
+(let n
+(call h_n
+(var-ref h)))
+(if
+(bin ||
+(bin <
+(var-ref n)
+(int 0))
+(bin >=
+(var-ref n)
+(int 144115188075855871)))
+(block
+(expr
+(call lx_fail
+(var-ref h)
+(int 1)
+(int 1)
+(str 46 736f757263652073697a652063616e6e6f7420726570726573656e742069747320746f6b656e2073746f72616765)
+(int 0)
+(int 0)))))
+(let end
+(bin +
+(var-ref n)
+(int 1)))
+(expr
+(call put64
+(bin +
+(var-ref h)
+(int 120))
+(var-ref end)))
+(var initial
+(bin *
+(bin /
+(var-ref n)
+(int 7))
+(int 2)))
+(if
+(bin <
+(var-ref initial)
+(int 64))
+(block
+(assign initial
+(int 64))))
+(if
+(bin >
+(var-ref initial)
+(var-ref end))
+(block
+(assign initial
+(var-ref end))))
 (let tokens
 (call sys_mem_alloc
-(var-ref TOK_BYTES)))
+(bin *
+(var-ref initial)
+(int 64))))
 (if
 (bin <=
 (var-ref tokens)
@@ -2802,7 +2947,7 @@
 (bin +
 (var-ref h)
 (int 64))
-(var-ref TOK_MAX)))
+(var-ref initial)))
 (expr
 (call put64
 (bin +
