@@ -334,6 +334,28 @@ class Publication(unittest.TestCase):
                 shutil.copyfile(ROOT / source, root / source)
             core["run_core"](root, cmd[:-1], env=env)
 
+            def verify_native_f64():
+                for name, argv, expected in (("typed", ["one", "two"], 42),
+                                               ("win64_words", ["one", "two"], 58)):
+                    fp_src = root / "f64-smoke.zcr"
+                    fp_exe = root / "f64-smoke.exe"
+                    shutil.copyfile(ROOT / "tests/fixtures/f64" / (name + ".zcr"), fp_src)
+                    for opt in ([], ["--opt"]):
+                        fp_build_args = [*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name, "--safe", *opt]
+                        subprocess.run(fp_build_args, cwd=root, env=env, capture_output=True, check=True)
+                        result = subprocess.run([fp_exe, *argv], cwd=root, env=env, capture_output=True)
+                        self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, b"", b""), result)
+                fp_src.write_bytes(b"fn main() i64{let p:u64=9218868437227405312;return i64_from_f64(f64_from_bits(p));}")
+                for opt in ([], ["--opt"]):
+                    subprocess.run([*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name, "--safe", *opt],
+                                   cwd=root, env=env, capture_output=True, check=True)
+                    result = subprocess.run([fp_exe], cwd=root, env=env, capture_output=True)
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertIn(b"i64_from_f64 out of range", result.stderr)
+                print("PASS: Windows source-installed native f64: registers, overflow slots, IEEE, and trapping")
+
+            verify_native_f64()
+
             if os.environ.get("ZINCAR_TEST_COFF") == "1":
                 coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
                 coff["verify"](root, cache / tag / TOOLS[0], cache / tag / TOOLS[1])

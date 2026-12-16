@@ -681,6 +681,10 @@ fn parse_type(p) {
         w_tok(p);
         perr_end();
     }
+    if (!depth && tk_is_text(t, "f64") && !type_base_here(p, t)) {
+        adv(p);
+        return LANG_F64;
+    }
     var b = type_base_here(p, t);
     if (depth && b == TYPE_PARAM) {
         param_error(p, t, "pointers to type parameters are not supported");
@@ -1682,6 +1686,7 @@ fn parse_gvar(p) {
     if (at_op(p, ":")) {
         adv(p);
         tcode = parse_type(p);
+        if (tcode == LANG_F64) { param_error(p, nt, "f64 globals are not supported"); }
     }
     need_op(p, "=", "(global variables must be initialized)");
     let v = parse_expr(p);
@@ -1728,6 +1733,7 @@ fn parse_struct(p) {
         }
         need_op(p, ":", "(field type)");
         let tc = parse_type(p);
+        if (tc == LANG_F64) { param_error(p, ft, "f64 fields are not supported"); }
         no_enum(p, ft, tc);
         if (is_record(tc)) {
             let child = tc >> 8;
@@ -1786,6 +1792,7 @@ fn enum_fields(p, v, b1, b2) {
                 adv(p);
             } else {
                 c = parse_type(p);
+                if (c == LANG_F64) { enum_error(p, at, "f64 payloads are not supported"); }
                 if (b1 && !enum_scalar(c)) { enum_error(p, at, "generic enum payload must be scalar"); }
             }
             // Pointers occupy one word, as do bare integers and str.
@@ -1978,6 +1985,7 @@ fn type_name_of(b) {
 }
 
 fn dump_type(p, code) {
+    if (code == LANG_F64) { ob(p, "f64"); return 0; }
     if (is_named(code)) {
         var depth = (code >> 4) & 15;
         while (depth > 0) { ob(p, "*"); depth = depth - 1; }

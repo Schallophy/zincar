@@ -605,7 +605,39 @@ fn am_sys_num(p) {
 
 // ---------------------------------------------------------------- arithmetic
 
+fn am_f64(g, op, rd, ra, rb) {
+    if (op == 42) {
+        am_beg(g); bo(g, "scvtf d0, "); bo(g, ra); bo(g, "\n");
+    } else {
+        am_beg(g); bo(g, "fmov d0, "); bo(g, ra); bo(g, "\n");
+    }
+    if (op == 43) {
+        am_beg(g); bo(g, "fcvtzs "); bo(g, rd); bo(g, ", d0\n"); return 0;
+    }
+    if (op < 42) {
+        am_beg(g); bo(g, "fmov d1, "); bo(g, rb); bo(g, "\n");
+        if (op < 36) {
+            am_beg(g); bo(g, "f"); bo(g, op_text(op) + 4); bo(g, " d0, d0, d1\n");
+        } else {
+            // FCMP unordered is NZCV=0011: LO/LS reject it,
+            // as do GT/GE/EQ; NE intentionally accepts it.
+            var cc = "ne";
+            if (op == 36) { cc = "lo"; }
+            else if (op == 37) { cc = "ls"; }
+            else if (op == 38) { cc = "gt"; }
+            else if (op == 39) { cc = "ge"; }
+            else if (op == 40) { cc = "eq"; }
+            am_beg(g); bo(g, "fcmp d0, d1\n");
+            am_beg(g); bo(g, "cset "); bo(g, rd); bo(g, ", "); bo(g, cc); bo(g, "\n");
+            return 0;
+        }
+    }
+    am_beg(g); bo(g, "fmov "); bo(g, rd); bo(g, ", d0\n");
+    return 0;
+}
+
 fn am_binop(g, op) {
+    if (ir_f64(op)) { return am_f64(g, op, "x0", "x0", "x1"); }
     if (op == 1) {
         am_beg(g); bo(g, "add x0, x0, x1"); bo_end(g);
     } else if (op == 2) {
@@ -644,6 +676,7 @@ fn am_binop(g, op) {
 // The allocation path's ALU: rd/ra/rb are already register names. When hasimm != 0, rb is invalid,
 // and `imm` is an immediate that can be encoded directly (the 12-bit form of add/sub/cmp).
 fn am_binop_rg(g, op, rd, ra, rb, imm, hasimm) {
+    if (ir_f64(op)) { return am_f64(g, op, rd, ra, rb); }
     if (op >= 11) {
         am_beg(g); bo(g, "cmp "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
         am_beg(g); bo(g, "cset "); bo(g, rd); bo(g, ", ");

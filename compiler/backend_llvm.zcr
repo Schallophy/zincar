@@ -156,6 +156,44 @@ fn ll_cmp_text(g, op) {
     return 0;
 }
 
+fn ll_f64_convert(g, x, op, va) {
+    let a = ll_new(g);
+    let b = ll_new(g);
+    bo_num(g, "  %v", a);
+    if (op == 42) { bo(g, " = sitofp i64 "); }
+    else { bo(g, " = bitcast i64 "); }
+    ll_val(g, x + 32, 0, va); bo(g, " to double\n");
+    bo_num(g, "  %v", b);
+    if (op == 42) { bo_num(g, " = bitcast double %v", a); }
+    else { bo_num(g, " = fptosi double %v", a); }
+    bo(g, " to i64\n");
+    ll_st(g, i_dst(x), b);
+    return 0;
+}
+
+fn ll_f64(g, x, op, va, vb) {
+    if (op >= 42) { return ll_f64_convert(g, x, op, va); }
+    let a = ll_new(g);
+    let b = ll_new(g);
+    let r = ll_new(g);
+    let z = ll_new(g);
+    bo_num(g, "  %v", a); bo(g, " = bitcast i64 ");
+    ll_val(g, x + 32, 0, va); bo(g, " to double\n");
+    bo_num(g, "  %v", b); bo(g, " = bitcast i64 ");
+    ll_val(g, x + 32, 1, vb); bo(g, " to double\n");
+    bo_num(g, "  %v", r); bo(g, " = ");
+    if (op < IR_F64_CMP) { bo(g, "f"); }
+    else { bo(g, tsel(op == 41, "fcmp u", "fcmp o")); }
+    bo(g, op_text(op) + 4);
+    bo_num(g, " double %v", a); bo_num(g, ", %v", b); bo(g, "\n");
+    bo_num(g, "  %v", z);
+    if (op < IR_F64_CMP) { bo_num(g, " = bitcast double %v", r); }
+    else { bo_num(g, " = zext i1 %v", r); }
+    bo(g, " to i64\n");
+    ll_st(g, i_dst(x), z);
+    return 0;
+}
+
 fn ll_inst(g, f, x) {
     let k = ik(x);
     if (k == 1) {                        // Const
@@ -177,6 +215,7 @@ fn ll_inst(g, f, x) {
         let op = i_f1(x);
         let va = ll_op(g, x + 32, 0);
         let vb = ll_op(g, x + 32, 1);
+        if (ir_f64(op)) { return ll_f64(g, x, op, va, vb); }
         if (op >= 11) {
             let r = ll_new(g);
             bo_num(g, "  %v", r);

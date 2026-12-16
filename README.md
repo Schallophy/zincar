@@ -884,7 +884,7 @@ work=$(mktemp -d)
 ./bin/zincar build compiler/flat.zcr --stack=compiler -o "$work/zincar-flat"
 ./bin/zincar build compiler/astdump.zcr --stack=compiler -o "$work/zincar-ast"
 "$work/zincar-flat" compiler/main.zcr > "$work/main.flat.zcr"
-"$work/zincar-ast" "$work/main.flat.zcr" > "$work/main.zcr.ast"
+"$work/zincar-ast" "$work/main.flat.zcr" --expanded > "$work/main.zcr.ast"
 ```
 
 Run the same recipe in the base and candidate checkouts to diff their raw ASTs.

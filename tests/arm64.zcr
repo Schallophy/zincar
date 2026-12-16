@@ -101,13 +101,6 @@ fn arm_compile(z1, zas, src, tflag, flag, cas, out, env, buf, cap) i64 {
     return 1;
 }
 
-fn arm_files_same(a, b, ba, bb, cap) i64 {
-    let na = tst_read(a, ba, cap);
-    let nb = tst_read(b, bb, cap);
-    if (na < 0 || nb < 0) { return 0; }
-    return tst_eq(ba, na, bb, nb);
-}
-
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -321,8 +314,7 @@ fn main(hp, sp) i64 {
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    let c1r = tst_capture(av, env, buf, IR_CAP - 1);
-    if (tst_code(c1r) != 0 || tst_write_n(c1, buf, tst_len(c1r), env) != 0) {
+    if (tst_output(av, env, c1) != 0) {
         tst_bad(st, "compiling compiler/main.zcr for arm64 failed");
         return tst_summary(st, "ARM64");
     }
@@ -369,8 +361,7 @@ fn main(hp, sp) i64 {
         tst_bad(st, "zincar-as failed on reference.s");
         return tst_summary(st, "ARM64");
     }
-    let pyb = alloc(IR_CAP);
-    if (arm_files_same(helloz, hellopy, buf, pyb, IR_CAP - 1) == 1) {
+    if (tst_files_equal(helloz, hellopy, env)) {
         tst_ok(st, "zincar-as is byte-for-byte identical to asm0/arm64asm.py");
     } else {
         tst_bad(st, "zincar-as differs from the Python assembler");
@@ -393,24 +384,21 @@ fn main(hp, sp) i64 {
     put64(av + 8, c1);
     put64(av + 16, tflag);
     put64(av + 24, 0);
-    var r = tst_capture(av, env, buf, IR_CAP - 1);
-    if (tst_code(r) != 0 || tst_write_n(x1, buf, tst_len(r), env) != 0 || tst_chmod_x(x1) != 0) { boot = 0; }
+    if (tst_output(av, env, x1) != 0 || tst_chmod_x(x1) != 0) { boot = 0; }
     if (boot == 1) {
         put64(av + 0, x1);
         put64(av + 8, "compiler/main.zcr");
         put64(av + 16, tflag);
         put64(av + 24, "--stack=compiler");
         put64(av + 32, 0);
-        r = tst_capture(av, env, buf, IR_CAP - 1);
-        if (tst_code(r) != 0 || tst_write_n(c2, buf, tst_len(r), env) != 0) { boot = 0; }
+        if (tst_output(av, env, c2) != 0) { boot = 0; }
     }
     if (boot == 1) {
         put64(av + 0, zas);
         put64(av + 8, c2);
         put64(av + 16, tflag);
         put64(av + 24, 0);
-        r = tst_capture(av, env, buf, IR_CAP - 1);
-        if (tst_code(r) != 0 || tst_write_n(x2, buf, tst_len(r), env) != 0 || tst_chmod_x(x2) != 0) { boot = 0; }
+        if (tst_output(av, env, x2) != 0 || tst_chmod_x(x2) != 0) { boot = 0; }
     }
     if (boot == 1) {
         put64(av + 0, x2);
@@ -418,25 +406,23 @@ fn main(hp, sp) i64 {
         put64(av + 16, tflag);
         put64(av + 24, "--stack=compiler");
         put64(av + 32, 0);
-        r = tst_capture(av, env, buf, IR_CAP - 1);
-        if (tst_code(r) != 0 || tst_write_n(c3, buf, tst_len(r), env) != 0) { boot = 0; }
+        if (tst_output(av, env, c3) != 0) { boot = 0; }
     }
     if (boot == 1) {
         put64(av + 0, zas);
         put64(av + 8, c3);
         put64(av + 16, tflag);
         put64(av + 24, 0);
-        r = tst_capture(av, env, buf, IR_CAP - 1);
-        if (tst_code(r) != 0 || tst_write_n(x3, buf, tst_len(r), env) != 0 || tst_chmod_x(x3) != 0) { boot = 0; }
+        if (tst_output(av, env, x3) != 0 || tst_chmod_x(x3) != 0) { boot = 0; }
     }
     if (boot == 0) {
         tst_bad(st, "arm64 bootstrap did not converge");
         return tst_summary(st, "ARM64");
     }
 
-    let c2s = arm_files_same(c1, c2, buf, rbuf, IR_CAP - 1);
-    let b12 = arm_files_same(x1, x2, buf, rbuf, IR_CAP - 1);
-    let b23 = arm_files_same(x2, x3, buf, rbuf, IR_CAP - 1);
+    let c2s = tst_files_equal(c1, c2, env);
+    let b12 = tst_files_equal(x1, x2, env);
+    let b23 = tst_files_equal(x2, x3, env);
     if (c2s == 1 && b12 == 1 && b23 == 1) {
         tst_ok(st, "The third-generation assembly and binary are byte-for-byte identical");
     } else {

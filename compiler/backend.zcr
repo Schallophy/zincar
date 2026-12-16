@@ -465,7 +465,32 @@ fn calc_extra(f) {
 
 // ---------------------------------------------------------------- operators
 
+fn e_f64(g, op) {
+    if (op == 42) { bo(g, "    cvtsi2sd xmm0, rax\n    movq rax, xmm0\n"); return 0; }
+    if (op == 43) { bo(g, "    movq xmm0, rax\n    cvttsd2si rax, xmm0\n"); return 0; }
+    bo(g, "    movq xmm0, rax\n    movq xmm1, rcx\n");
+    if (op < IR_F64_CMP) {
+        bo_beg(g);
+        bo(g, op_text(op) + 4); bo(g, "sd");
+        bo(g, " xmm0, xmm1\n    movq rax, xmm0\n");
+    } else {
+        bo(g, "    ucomisd xmm0, xmm1\n    set");
+        if (op == 36) { bo(g, "b"); }
+        else if (op == 37) { bo(g, "be"); }
+        else if (op == 38) { bo(g, "a"); }
+        else if (op == 39) { bo(g, "ae"); }
+        else if (op == 40) { bo(g, "e"); }
+        else { bo(g, "ne"); }
+        bo(g, " al\n");
+        if (op == 41) { bo(g, "    setp cl\n    or al, cl\n"); }
+        else { bo(g, "    setnp cl\n    and al, cl\n"); }
+        bo(g, "    movzx rax, al\n");
+    }
+    return 0;
+}
+
 fn e_binop(g, op) {
+    if (ir_f64(op)) { return e_f64(g, op); }
     if (op == 1) {
         bo_beg(g); bo(g, "add rax, rcx"); bo_end(g);
     } else if (op == 2) {
@@ -1208,6 +1233,9 @@ fn be_check(h, guard) {
         while (x != 0) {
             // Only syscalls are checked: function calls can already pass arguments on the stack, with no
             // limit on the count. The syscall instruction reads 6 registers; the kernel never reads the user stack -- a hard fact of the ABI.
+            if (ik(x) == 3 && ir_f64(i_f1(x)) && !ordinary_f64(h)) {
+                be_fail("ordinary f64 IR requires standalone Linux, macOS arm64 or Windows native");
+            }
             if (guard && ik(x) == 9 && fn_find(h, i_f1(x)) == 0) {
                 be_fail("--stack-guard requires a resolved module-native direct call");
             }

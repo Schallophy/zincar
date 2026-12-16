@@ -1,0 +1,45 @@
+// Irreducible through folding: the loop count comes from process arguments.
+fn accumulate(x:f64, step:f64) f64 { return x + step; }
+fn separate(x:f64, y:f64, z:f64) f64 { return (x * y) + z; }
+
+fn select(x:i64) f64 {
+    switch (x) {
+        case 2, 3 { return f64_from_i64(42); }
+        default { return f64_from_i64(-1); }
+    }
+}
+
+unsafe fn main(h, sp) i64 {
+    let rounds = get64(sp) * 32768;
+    let quarter:u64 = 4598175219545276416;
+    let one_half:u64 = 4609434218613702656;
+    let expected = f64_from_i64(24577) + f64_from_bits(quarter) * f64_from_i64(2);
+    var acc:f64 = f64_from_bits(one_half);
+    var i = 0;
+    while (i < rounds) {
+        acc = accumulate(acc, f64_from_bits(quarter));
+        i = i + 1;
+    }
+    var equal:i64 = 0;
+    equal = acc == expected;
+    if (equal == 0 || i64_from_f64(-acc) != -24577) { return 1; }
+
+    let neg_zero = -f64_from_i64(0);
+    let sign:u64 = 1 << 63;
+    if (f64_to_bits(neg_zero) != sign || neg_zero != f64_from_i64(0)) { return 2; }
+    let nan_bits:u64 = 9221120237041090882;
+    let nan = f64_from_bits(nan_bits);
+    if (nan == acc || nan < acc || nan <= acc || acc > nan || acc >= nan || !(nan != acc)) { return 3; }
+    if (f64_to_bits(-nan) != (nan_bits ^ sign)) { return 4; }
+    let tiny_bits:u64 = 1;
+    let tiny = f64_from_bits(tiny_bits);
+    if (f64_to_bits(tiny + tiny) != 2) { return 5; }
+    let plus:u64 = 4607182418833571840;
+    let minus:u64 = 4607182418732908544;
+    if (f64_to_bits(separate(f64_from_bits(plus), f64_from_bits(minus), -f64_from_i64(1))) != 0) { return 6; }
+    let low = -9223372036854775807 - 1;
+    if (i64_from_f64(f64_from_i64(low)) != low) { return 7; }
+    if (i64_from_f64(f64_from_i64(9007199254740993)) != 9007199254740992) { return 8; }
+    if (i64_from_f64(select(get64(sp))) != 42 || i64_from_f64(select(8)) != -1) { return 9; }
+    return 42;
+}

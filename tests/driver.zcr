@@ -654,15 +654,13 @@ fn main(hp, sp) i64 {
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    var r2 = tst_capture(av, env, buf, IR_CAP - 1);
-    if (tst_code(r2) != 0 || tst_write_n(z2cas, buf, tst_len(r2), env) != 0) { gen_ok = 0; }
+    if (tst_output(av, env, z2cas) != 0) { gen_ok = 0; }
     if (gen_ok == 1) {
         put64(av + 0, zas);
         put64(av + 8, z2cas);
         put64(av + 16, tflag);
         put64(av + 24, 0);
-        r2 = tst_capture(av, env, buf, IR_CAP - 1);
-        if (tst_code(r2) != 0 || tst_write_n(z2, buf, tst_len(r2), env) != 0 || tst_chmod_x(z2) != 0) { gen_ok = 0; }
+        if (tst_output(av, env, z2) != 0 || tst_chmod_x(z2) != 0) { gen_ok = 0; }
     }
     if (gen_ok == 1) {
         put64(av + 0, z2);
@@ -670,29 +668,22 @@ fn main(hp, sp) i64 {
         put64(av + 16, tflag);
         put64(av + 24, "--stack=compiler");
         put64(av + 32, 0);
-        r2 = tst_capture(av, env, buf, IR_CAP - 1);
-        if (tst_code(r2) != 0 || tst_write_n(z3cas, buf, tst_len(r2), env) != 0) { gen_ok = 0; }
+        if (tst_output(av, env, z3cas) != 0) { gen_ok = 0; }
     }
     if (gen_ok == 1) {
         put64(av + 0, zas);
         put64(av + 8, z3cas);
         put64(av + 16, tflag);
         put64(av + 24, 0);
-        r2 = tst_capture(av, env, buf, IR_CAP - 1);
-        if (tst_code(r2) != 0 || tst_write_n(z3, buf, tst_len(r2), env) != 0 || tst_chmod_x(z3) != 0) { gen_ok = 0; }
+        if (tst_output(av, env, z3) != 0 || tst_chmod_x(z3) != 0) { gen_ok = 0; }
     }
     if (gen_ok == 0) {
         tst_bad(st, "self-host build failed");
         return tst_summary(st, "S3I");
     }
 
-    let n2 = tst_read(z2cas, buf, IR_CAP - 1);
-    let n3 = tst_read(z3cas, rbuf, IR_CAP - 1);
-    if (n2 >= 0 && n3 >= 0 && tst_eq(buf, n2, rbuf, n3) == 1) {
-        put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m Second and third generation assembly is byte-identical (");
-        tst_putn(dv_count_nl(rbuf, n3));
-        tst_out(" line)\n");
+    if (tst_files_equal(z2cas, z3cas, env)) {
+        tst_ok(st, "Second and third generation assembly is byte-identical");
     } else {
         tst_bad(st, "Second and third generation assembly differ");
     }

@@ -638,6 +638,17 @@ fn unesc(h, s, n) {
 
 // ---------------------------------------------------------------- syntax
 
+// Reserved disjoint typed f64 binary operations; storage operands are words.
+const IR_F64_FIRST = 32;
+const IR_F64_CMP = 36;
+fn ir_f64(op) { return op >= IR_F64_FIRST && op <= 43; }
+
+// Shared source and raw IR capability. C transport remains separate.
+fn ordinary_f64(h) {
+    let t = get64(h + 136);
+    return !c_abi(h) && (t == 0 || t == 2 || (t == 3 && !get64(h + 160)));
+}
+
 fn op_code(t, k) {
     if (tk_eq(t, k, "+", 1))  { return 1; }
     if (tk_eq(t, k, "-", 1))  { return 2; }
@@ -655,6 +666,11 @@ fn op_code(t, k) {
     if (tk_eq(t, k, ">=", 2)) { return 14; }
     if (tk_eq(t, k, "==", 2)) { return 15; }
     if (tk_eq(t, k, "!=", 2)) { return 16; }
+    // The printer owns the f64 opcode registry. Keep reading and writing in sync.
+    for (var op = IR_F64_FIRST; ir_f64(op); op = op + 1) {
+        let spelling = op_text(op);
+        if (tk_eq(t, k, spelling, zcr_strlen(spelling))) { return op; }
+    }
     return 0;
 }
 
@@ -674,6 +690,18 @@ fn op_text(c) {
     if (c == 13) { return ">"; }
     if (c == 14) { return ">="; }
     if (c == 15) { return "=="; }
+    if (c == 32) { return "f64.add"; }
+    if (c == 33) { return "f64.sub"; }
+    if (c == 34) { return "f64.mul"; }
+    if (c == 35) { return "f64.div"; }
+    if (c == 36) { return "f64.lt"; }
+    if (c == 37) { return "f64.le"; }
+    if (c == 38) { return "f64.gt"; }
+    if (c == 39) { return "f64.ge"; }
+    if (c == 40) { return "f64.eq"; }
+    if (c == 41) { return "f64.ne"; }
+    if (c == 42) { return "f64.i64"; }
+    if (c == 43) { return "f64.to_i64.in_range"; }
     return "!=";
 }
 

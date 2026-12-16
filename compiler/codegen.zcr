@@ -495,6 +495,7 @@ fn sizeof_base(b) {
 fn type_size(g, raw, line) {
     let tc = resolve_bound(g, raw);
     if (tc == 0) { g_fail(g, line, "sizeof requires a type"); }
+    if (tc == LANG_F64) { fp_enable(g, line); return 8; }
     if (tc_is_slice(tc)) { return 16; }             // (ptr, len)
     if (tc_is_arr(tc)) {                            // [N]T
         let ew = sizeof_base(tc & 15);
@@ -556,11 +557,51 @@ fn fn_nslots(fnode) {
 }
 
 fn is_view_io(p, n) { return name_is(p, n, "read_view", 9) || name_is(p, n, "write_view", 10); }
+// Keep the prototype isolated from the hosted C transport policy.
+fn fp_enable(g, line) {
+    if (!ordinary_f64(GH(g))) {
+        g_fail(g, line, "ordinary f64 requires standalone Linux, macOS arm64 or Windows native");
+    }
+}
+
+fn fp_arithmetic(op) { return op >= 1 && op <= 4; }
+
+// Detect the only syntax forms that can produce ordinary f64 without
+// generic instantiation or asking the general type checker for other values.
+fn fp_expr(g, e) {
+    let k = n_kind(e);
+    let p = n_name(e);
+    let n = n_namelen(e);
+    if (k == 15) {
+        let b = find_var(g, p, n);
+        return b && get64(b + 40) == LANG_F64;
+    }
+    if (k == 18) {
+        if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12)) { return 1; }
+        let sig = sig_slot(g, p, n);
+        return sig && fn_ret(get64(sig + 48)) == LANG_F64;
+    }
+    if (k != 16 && k != 17) { return 0; }
+    // These two AST node kinds have no payload in +48. Cache only
+    // for the current lowering epoch; generic bodies can be revisited
+    // with different binding types and must not inherit earlier results.
+    let mark = (get64(g + 272) + 1) * 2;
+    let saved = get64(e + 48);
+    if (saved == mark || saved == mark + 1) { return saved - mark; }
+    var result = 0;
+    if (k == 17) { result = name_is(p, n, "-", 1) && fp_expr(g, n_kid(e, 0)); }
+    else { result = fp_arithmetic(op_of(p, n)) && (fp_expr(g, n_kid(e, 0)) || fp_expr(g, n_kid(e, 1))); }
+    put64(e + 48, mark + result);
+    return result;
+}
 
 fn call_ret_type(g, e) {
     let p = n_name(e);
     let n = n_namelen(e);
     if (is_view_io(p, n)) { return 4; }
+    if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12)) { return LANG_F64; }
+    if (name_is(p, n, "f64_to_bits", 11)) { return 8; }
+    if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "len", 3)) { return 4; }                               // → i64
     if (name_is(p, n, "get8", 4) || name_is(p, n, "get64", 5)) { return 4; }   // → i64
     if (name_is(p, n, "put8", 4) || name_is(p, n, "put64", 5)) { return 0; }   // no return value
@@ -594,9 +635,15 @@ fn expr_type(g, e) {
             let lb = n_kid(e, 1);
             if (n_kind(la) == 14 && n_kind(lb) == 14) { return STR_TYPE; }  // folded string
         }
+        if (fp_expr(g, e)) { return LANG_F64; }
         return 4;
     }
-    if (k == 17) { return 4; }           // unary → i64
+    if (k == 17) {
+        if (fp_expr(g, e)) {
+            return LANG_F64;
+        }
+        return 4;
+    }
     if (k == 18) {
         if (name_is(n_name(e), n_namelen(e), "view_mut", 8) && n_kids(e) == 1) {
             let arg = n_child(e);
@@ -1758,6 +1805,8 @@ fn op_of(p, n) {
 // plus bit 0 for raw (requires unsafe) and bit 1 for no return value.
 // IR validation and backend lowering remain independently implemented.
 fn builtin_meta(p, n) {
+    if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12) ||
+        name_is(p, n, "f64_to_bits", 11) || name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "__zcr_args_snapshot", 19)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
@@ -1887,7 +1936,9 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
         } else {
             let foreign = n_kind(fnode) == AST_C_IMPORT || n_kind(fnode) == AST_C_EXPORT;
             let pt = n_extra(pn);
-            if (foreign && c_float(pt)) {
+            if (pt == LANG_F64) {
+                put64(base + i * 8, as_temp(g, gen_fp(g, a)));
+            } else if (foreign && c_float(pt)) {
                 put64(base + i * 8, as_temp(g, c_float_arg(g, a, pt)));
             } else if (foreign && c_ptr(pt)) {
                 put64(base + i * 8, as_temp(g, c_pointer_arg(g, a, pt)));
@@ -2396,10 +2447,67 @@ fn gen_view_io(g, e, line) {
     return vnew(g, 1, dst);
 }
 
+fn fp_value(g, op, av, bv) {
+    let t = new_tmp(g);
+    emit_binop(g, t, op, av, bv);
+    return vnew(g, 1, t);
+}
+
+fn fp_intrinsic(g, e, p, n) {
+    let from_bits = name_is(p, n, "f64_from_bits", 13);
+    let from_i64 = name_is(p, n, "f64_from_i64", 12);
+    let to_bits = name_is(p, n, "f64_to_bits", 11);
+    if (!from_bits && !from_i64 && !to_bits && !name_is(p, n, "i64_from_f64", 12)) { return 0; }
+    let line = n_line(e);
+    fp_enable(g, line);
+    if (n_kids(e) != 1) { g_fail(g, line, "f64 conversion takes one argument"); }
+    let a = n_kid(e, 0);
+    if (from_bits || from_i64) {
+        let want = 4 + 4 * from_bits;
+        if (expr_type(g, a) != want) { g_fail(g, line, "wrong integer type for f64 conversion"); }
+        let v = gen_expr(g, a);
+        if (from_bits) { return v; }
+        return fp_value(g, 42, v, vnew(g, 0, 0));
+    }
+    let v = gen_fp(g, a);
+    if (to_bits) { return v; }
+    // Bounds are binary64 -2^63 and +2^63. Ordered comparisons
+    // also reject every NaN before the unchecked IR conversion.
+    let lo = fp_value(g, 39, v, vnew(g, 0, -4332462841530417152));
+    let hi = fp_value(g, 36, v, vnew(g, 0, 4890909195324358656));
+    let pass = new_lab(g);
+    let bad = new_lab(g);
+    emit_br(g, fp_value(g, 6, lo, hi), pass, bad);
+    emit_label(g, bad);
+    trap_emit(g, line, "i64_from_f64 out of range", 25);
+    emit_label(g, pass);
+    return fp_value(g, 43, v, vnew(g, 0, 0));
+}
+
+fn gen_fp(g, e) {
+    let line = n_line(e);
+    fp_enable(g, line);
+    if (expr_type(g, e) != LANG_F64) { g_fail(g, line, "expected f64; use an explicit conversion"); }
+    let k = n_kind(e);
+    if (k == 15) {
+        let b = find_var(g, n_name(e), n_namelen(e));
+        if (!b) { g_fail(g, line, "f64 globals are not supported"); }
+        return vnew(g, get64(b + 16), get64(b + 24));
+    }
+    if (k == 18) { return gen_call(g, e, 1); }
+    if (k == 17) { return fp_value(g, 8, gen_fp(g, n_kid(e, 0)), vnew(g, 0, 1 << 63)); }
+    let a = gen_fp(g, n_kid(e, 0));
+    let b = gen_fp(g, n_kid(e, 1));
+    return fp_value(g, 31 + op_of(n_name(e), n_namelen(e)), a, b);
+}
+
 fn gen_call(g, e, want_dst) {
     let p = n_name(e);
     let n = n_namelen(e);
     let line = n_line(e);
+
+    let fp = fp_intrinsic(g, e, p, n);
+    if (fp) { return fp; }
 
     if (is_raw_builtin(p, n) != 0) {
         require_unsafe(g, line, "raw built-in");
@@ -2878,9 +2986,11 @@ fn gen_expr(g, e) {
         return vnew(g, 1, t);
     }
 
+    if ((k == 18 || k == 17) && fp_expr(g, e)) { g_fail(g, n_line(e), "f64 value needs a typed destination"); }
     if (k == 15) {                       // variable reference
         let b = find_var(g, n_name(e), n_namelen(e));
         if (b != 0) {
+            if (get64(b + 40) == LANG_F64) { g_fail(g, n_line(e), "f64 value needs a typed destination"); }
             if (c_float(get64(b + 40))) {
                 g_fail(g, n_line(e), "C float cannot be used as an ordinary Zincar value");
             }
@@ -2916,6 +3026,17 @@ fn gen_expr(g, e) {
     }
 
     if (k == 16) {                       // binary
+        let fa = n_kid(e, 0);
+        let fb = n_kid(e, 1);
+        if (fp_expr(g, fa) || fp_expr(g, fb)) {
+            let op = op_of(n_name(e), n_namelen(e));
+            if (op < 11 || (op == 16 && !name_is(n_name(e), n_namelen(e), "!=", 2))) {
+                g_fail(g, n_line(e), "f64 arithmetic needs a typed destination");
+            }
+            let a = gen_fp(g, fa);
+            let b = gen_fp(g, fb);
+            return fp_value(g, 25 + op, a, b);
+        }
         if (name_is(n_name(e), n_namelen(e), "&&", 2)) {
             return gen_logic(g, e, 1);
         }
@@ -3204,7 +3325,10 @@ fn gen_binding(g, s) {
         return 0;
     }
 
-    let raw = gen_expr(g, init_expr);
+    if (ann == 0 && fp_expr(g, init_expr)) { ann = LANG_F64; }
+    var raw = 0;
+    if (ann == LANG_F64) { raw = gen_fp(g, init_expr); }
+    else { raw = gen_expr(g, init_expr); }
     check_array_source(g, line, ann, init_expr);
     var ty = ann;                        // an explicit annotation wins
     if (ty == 0) {
@@ -3312,6 +3436,7 @@ fn gen_assign(g, s) {
 
     // The same annotation check as gen_binding, for reassignment.
     let dt = get64(b + 40);
+    if (dt == LANG_F64) { return emit_copy(g, get64(b + 24), gen_fp(g, e)); }
     if (is_record(dt)) {
         let size = n_extra(record_decl(g, dt, line));
         let src = gen_record(g, e, dt);
@@ -3353,7 +3478,7 @@ fn gen_assign(g, s) {
     let k = n_kind(e);
 
     // Target-directed evaluation: `x = a + b` is written straight as `t_x = a + b`, with no extra temporary.
-    if (k == 16 && name_is(n_name(e), n_namelen(e), "&&", 2) == 0
+    if (k == 16 && !fp_expr(g, n_kid(e, 0)) && !fp_expr(g, n_kid(e, 1)) && name_is(n_name(e), n_namelen(e), "&&", 2) == 0
                && name_is(n_name(e), n_namelen(e), "||", 2) == 0) {
         let a = gen_expr(g, n_kid(e, 0));
         let c = gen_expr(g, n_kid(e, 1));
@@ -3390,7 +3515,7 @@ fn gen_if(g, s) {
     emit_label(g, le);
     gen_stmt(g, n_kid(s, 2));
     // An unreachable join would make the enum fall-through check fail.
-    if ((is_enum(get64(g + 216)) || is_record(get64(g + 216)) || get64(g + 136)) && end_then && terminated(g)) { return 0; }
+    if ((is_enum(get64(g + 216)) || is_record(get64(g + 216)) || get64(g + 216) == LANG_F64 || get64(g + 136)) && end_then && terminated(g)) { return 0; }
     emit_label(g, lend);
     return 0;
 }
@@ -4000,6 +4125,11 @@ fn gen_stmt(g, s) {
 fn gen_return(g, s) {
     let c = n_child(s);
     let rt = get64(g + 216);
+    if (rt == LANG_F64) {
+        if (get64(g + DEFER_HEAD)) { g_fail(g, n_line(s), "defer with f64 return is not supported"); }
+        if (!c) { g_fail(g, n_line(s), "missing f64 return value"); }
+        return route_return(g, gen_fp(g, c));
+    }
     defer_check_return(g, c, rt, n_line(s));
     if (c == 0 && get64(g + 288)) {
         g_fail(g, n_line(s), "a generic function must return a value");
@@ -4081,6 +4211,7 @@ fn gen_concrete_fn(g, sig) {
     zcr_memset(get64(g + 32), 0, OWNED_BYTES);   // clear the claimed bitmap
 
     let rt = fn_ret(fnode);
+    if (rt == LANG_F64) { fp_enable(g, n_line(fnode)); }
     put64(g + 216, rt);                  // the current function return type (used for slice returns)
     put64(g + 232, fn_is_unsafe(fnode)); // the whole body of an unsafe fn is an unsafe context
     var pn = n_child(fnode);
@@ -4088,6 +4219,7 @@ fn gen_concrete_fn(g, sig) {
     if (tc_is_slice(rt) || is_enum(rt) || is_record(rt)) { i = 1; }      // p0 is the hidden return slot address
     while (pn != 0) {
         let tc = n_extra(pn);
+        if (tc == LANG_F64) { fp_enable(g, n_line(pn)); }
         if (tc_is_slice(tc)) {
             // A slice parameter occupies p{i} (ptr) and p{i+1} (len).
             let b = declare(g, n_name(pn), n_namelen(pn), 2, i, -1, tc, 2, i + 1);
@@ -4117,6 +4249,9 @@ fn gen_concrete_fn(g, sig) {
         s = n_sib(s);
     }
 
+    if (rt == LANG_F64 && generic_flow(blk) != FLOW_RETURN) {
+        g_fail(g, n_line(fnode), "f64 function may not fall through");
+    }
     if (is_record(rt) && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "record function may not fall through");
     }
@@ -4129,7 +4264,7 @@ fn gen_concrete_fn(g, sig) {
     if (terminated(g) == 0) {
         if (get64(g + 136) && rt != C_VOID) { g_fail(g, n_line(fnode), "C export may not fall through"); }
         if (is_enum(rt)) { g_fail(g, n_line(fnode), "enum function may not fall through"); }
-        // A verified all-return record body may still have a structural join
+        // A verified all-return record or f64 body may still have a structural join
         // or emitted dead statements. Keep its unreachable IR tail valid.
         if (tc_is_slice(get64(g + 216))) {
             let sp = vnew(g, 2, 0);          // the fallback returns a null slice
@@ -4224,11 +4359,13 @@ fn gen_program(g, prog) {
             if (name_is(n_name(f), n_namelen(f), "main", 4)) {
                 if (c_abi(GH(g))) { g_fail(g, n_line(f), "C host owns main"); }
                 if (is_record(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return a record"); }
+                if (fn_ret(f) == LANG_F64) { g_fail(g, n_line(f), "main cannot return f64"); }
                 if (is_enum(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return an enum"); }
                 if (tc_is_slice(fn_ret(f))) { g_fail(g, n_line(f), "main cannot return a view"); }
                 var arg = n_child(f);
                 while (arg != 0) {
                     if (is_record(n_extra(arg))) { g_fail(g, n_line(arg), "main cannot take a record"); }
+                    if (n_extra(arg) == LANG_F64) { g_fail(g, n_line(arg), "main cannot take f64"); }
                     if (is_enum(n_extra(arg))) { g_fail(g, n_line(arg), "main cannot take an enum"); }
                     if (tc_is_slice(n_extra(arg))) { g_fail(g, n_line(arg), "main cannot take a view"); }
                     arg = n_sib(arg);

@@ -498,6 +498,36 @@ fn tst_len(r) i64 {
 // ---------------------------------------------------------------------------
 // Files. sys_open still has no O_CREAT; tee creates the file (a binary, not a shell).
 
+// Stream generated artifacts to disk. A successful child must not be
+// mistaken for a complete, but truncated, bounded diagnostic capture.
+fn tst_output(argv, envp, path) i64 {
+    var code = 127;
+    for (var attempt = 0; attempt < 3; attempt = attempt + 1) {
+        sys_unlink(path);
+        let fd = sys_create(path, 420);
+        if (fd < 0) { return 127; }
+        let pid = zcr_fork();
+        if (pid == 0) {
+            if (sys_dup2(fd, 1) < 0) { sys_exit(127); }
+            if (fd != 1) { sys_close(fd); }
+            sys_execve(get64(argv), argv, envp);
+            sys_exit(127);
+        }
+        sys_close(fd);
+        if (pid < 0) { return 127; }
+        code = tst_wait(pid);
+        if (!tst_signaled(code)) { return code; }
+    }
+    return code;
+}
+
+fn tst_files_equal(a, b, envp) i64 {
+    let av = alloc(40);
+    put64(av, "/usr/bin/cmp"); put64(av + 8, "-s");
+    put64(av + 16, a); put64(av + 24, b); put64(av + 32, 0);
+    return tst_run(av, envp) == 0;
+}
+
 fn tst_write_n(path, p, n, envp) i64 {
     // A fresh inode every time: macOS kills a program whose executable image was
     // overwritten in place after it had already run (the suite reuses bin paths).

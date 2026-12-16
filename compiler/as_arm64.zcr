@@ -189,6 +189,51 @@ fn a_word_add(g, m, rd, rn, rm, imm) {
     return base | (rm << 16) | (rn << 5) | rd;
 }
 
+// Binary64 register numbers are distinct from integer/SP operands.
+fn a_fp_reg(p, n) {
+    if (n < 2 || n > 3 || get8(p) != 100) { return 0 - 1; }
+    var r = 0;
+    for (var i = 1; i < n; i = i + 1) {
+        let c = get8(p + i) - 48;
+        if (c < 0 || c > 9) { return 0 - 1; }
+        r = r * 10 + c;
+    }
+    if (r > 31) { return 0 - 1; }
+    return r;
+}
+
+fn a_fp(g, p, n, cnt) {
+    var base = 0;
+    if (same(p, n, "fadd", 4)) { base = 0x1e602800; }
+    else if (same(p, n, "fsub", 4)) { base = 0x1e603800; }
+    else if (same(p, n, "fmul", 4)) { base = 0x1e600800; }
+    else if (same(p, n, "fdiv", 4)) { base = 0x1e601800; }
+    else if (same(p, n, "fcmp", 4)) { base = 0x1e602000; }
+    else if (same(p, n, "scvtf", 5)) { base = 0x9e620000; }
+    else if (same(p, n, "fcvtzs", 6)) { base = 0x9e780000; }
+    else if (same(p, n, "fmov", 4)) {
+        if (cnt != 2) { a_fail(G_LINE(g), "binary64 operand count"); }
+        base = 0x9e660000 + (get8(A_OPP(g, 0)) == 100) * 65536;
+    }
+    if (!base) { return 0; }
+    let cmp = base == 0x1e602000;
+    let arith = base < 0x80000000 && !cmp;
+    if (cnt != 2 + arith) { a_fail(G_LINE(g), "binary64 operand count"); }
+    let a = A_OPP(g, 0); let b = A_OPP(g, 1);
+    let an = A_OPN(g, 0); let bn = A_OPN(g, 1);
+    var rd = a_fp_reg(a, an); var rn = a_fp_reg(b, bn); var rm = 0;
+    if (arith) { rm = a_fp_reg(A_OPP(g, 2), A_OPN(g, 2)); }
+    if (cmp) { rm = rn; rn = rd; rd = 0; }
+    if ((base == 0x9e670000 || base == 0x9e620000) && get8(b) == 120) { rn = a_regnum(b, bn); }
+    if ((base == 0x9e660000 || base == 0x9e780000) && get8(a) == 120) { rd = a_regnum(a, an); }
+    if (base >= 0x80000000 && ((rd >= 0 && rn >= 0) && get8(a) == get8(b))) {
+        a_fail(G_LINE(g), "binary64 transfer requires an integer and a floating register");
+    }
+    if (rd < 0 || rn < 0 || rm < 0) { a_fail(G_LINE(g), "binary64 register"); }
+    a_putword(g, base | (rm << 16) | (rn << 5) | rd);
+    return 1;
+}
+
 fn a_encode(g, p, n, pc) {
     var ms = 0;
     while (ms < n && !is_ws(get8(p + ms))) { ms = ms + 1; }
@@ -197,6 +242,7 @@ fn a_encode(g, p, n, pc) {
     while (rp < p + n && is_ws(get8(rp))) { rp = rp + 1; rn = rn - 1; }
     var cnt = 0;
     if (rn > 0) { cnt = a_split(g, rp, rn); }
+    if (get8(p) == 102 || get8(p) == 115) { if (a_fp(g, p, ms, cnt)) { return 0; } }
 
     if (same(p, ms, "add", 3) || same(p, ms, "sub", 3)) {
         let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
