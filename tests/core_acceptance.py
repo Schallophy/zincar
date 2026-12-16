@@ -26,6 +26,8 @@ CHECKED = (
     ("value-semantics", FIXTURES / "value-semantics.zcr", False),
     ("defer", FIXTURES / "defer-first.zcr", True),
     ("propagation", FIXTURES / "propagation-first.zcr", True),
+    ("safe-buffer", FIXTURES / "safe-buffer.zcr", False),
+    ("slice-u16", FIXTURES / "slice-u16.zcr", False),
 )
 STDIO = FIXTURES / "stdio-first.zcr"
 ARGS = FIXTURES / "startup-args.zcr"
