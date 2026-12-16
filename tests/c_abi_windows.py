@@ -124,3 +124,54 @@ def verify(repo, fixtures, cmd, env):
                             obj, "-o", exe], work)
                     assert invoke([exe], work) == b""
                     print("Windows hosted C ABI:", tag, "PASS", flush=True)
+        module_dir = repo / "cabi-test-modules"
+        if module_dir.exists():
+            shutil.rmtree(module_dir)
+        shutil.copytree(fixtures / "modules", module_dir)
+        try:
+            for backend in ("native", "llvm"):
+                for opt in (False, True):
+                    flags = ["--opt"] if opt else []
+                    tag = "modules-" + backend + "-" + str(int(opt))
+                    src = work / (tag + (".s" if backend == "native" else ".ll"))
+                    obj = work / (tag + ".obj")
+                    exe = work / (tag + ".exe")
+                    out = invoke([*cmd, "cabi-test-modules/named.zcr", "--safe",
+                                  "--backend", backend, *flags], repo, env)
+                    assert b"__imp_ExitProcess" not in out
+                    if backend == "native":
+                        assert b".seh_proc" in out and b".note.GNU-stack" not in out
+                    else:
+                        assert b'x86_64-pc-windows-msvc' in out and b" uwtable" in out
+                    src.write_bytes(out)
+                    c_flags = ["-O2" if opt else "-O0"]
+                    invoke([clang, target, *c_flags, "-c", src, "-o", obj], work)
+                    invoke([clang, target, "-O2", "-fuse-ld=lld",
+                            fixtures / "modules" / "modules.c", obj, "-o", exe], work)
+                    assert invoke([exe], work) == b""
+                    print("Windows hosted C ABI:", tag, "named module PASS", flush=True)
+            for source, message in (
+                ("transitive_cabi.zcr", b"module is not imported by this file"),
+                ("private_cabi.zcr", b"module symbol is private"),
+            ):
+                p = subprocess.run([*cmd, "cabi-test-modules/" + source, "--safe"],
+                                   cwd=repo, env=env, capture_output=True, timeout=90)
+                assert p.returncode != 0 and not p.stdout and message in p.stderr, p
+            ordinary = work / "modules-ordinary.exe"
+            p = subprocess.run([*cmd[:-1], "build", "cabi-test-modules/ordinary.zcr",
+                                "-o", str(ordinary)], cwd=repo, env=env,
+                               capture_output=True, timeout=180)
+            assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+            p = subprocess.run([str(ordinary)], cwd=work, env=env, capture_output=True, timeout=30)
+            assert p.returncode == 42, (p.returncode, p.stdout, p.stderr)
+            for source, message in (
+                ("transitive.zcr", b"module is not imported by this file"),
+                ("private.zcr", b"module symbol is private"),
+            ):
+                p = subprocess.run([*cmd[:-1], "build", "cabi-test-modules/" + source,
+                                    "-o", str(work / "modules-rejected.exe")],
+                                   cwd=repo, env=env, capture_output=True, timeout=90)
+                assert p.returncode != 0 and not p.stdout and message in p.stderr, p
+            print("Windows hosted C ABI: named module resolution (ordinary + C ABI) PASS", flush=True)
+        finally:
+            shutil.rmtree(module_dir, ignore_errors=True)

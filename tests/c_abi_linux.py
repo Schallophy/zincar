@@ -8,6 +8,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "bin/zincar"
 SRC = ROOT / "tests/fixtures/c-abi"
+MODULES = SRC / "modules"
+EXPECTED_EXPORTS = ("value", "left_value", "right_value")
 CC = os.environ.get("CC", "cc")
 CLANG = os.environ.get("CLANG", "clang")
 
@@ -299,6 +301,72 @@ def float_errors(work):
             run(work, [DRIVER, "emit-c-abi", bad, "--backend=" + backend], reject=True, message=message)
 
 
+def emit_named(work, emit_cmd, source, backend, opt, target_flag="", cwd=None, env=None):
+    args = [*emit_cmd, str(source), "--safe", "--backend=" + backend]
+    if target_flag:
+        args.append(target_flag)
+    if opt:
+        args.append("--opt")
+    p = subprocess.run(args, cwd=cwd or work, env=env, capture_output=True, timeout=180)
+    if p.returncode:
+        raise AssertionError((args, p.returncode, p.stdout[:200], p.stderr))
+    return p.stdout
+
+
+def check_ordinary_and_errors(work, build_cmd, emit_cmd, source_dir, *,
+                              target_flag="", cwd=None, env=None):
+    run_cwd = cwd or work
+    source_dir = str(source_dir).rstrip("/") + "/"
+    ordinary = work / "modules-ordinary"
+    args = [*build_cmd, source_dir + "ordinary.zcr", "-o", str(ordinary)]
+    p = subprocess.run(args, cwd=run_cwd, env=env, capture_output=True, timeout=180)
+    if p.returncode:
+        raise AssertionError((args, p.returncode, p.stdout[:200], p.stderr))
+    p = subprocess.run([str(ordinary)], cwd=run_cwd, env=env, capture_output=True, timeout=30)
+    if p.returncode != 42:
+        raise AssertionError(("ordinary module build exit", p.returncode, p.stdout[:200], p.stderr))
+    for source, message in (
+        ("transitive.zcr", b"module is not imported by this file"),
+        ("private.zcr", b"module symbol is private"),
+    ):
+        args = [*build_cmd, source_dir + source, "-o", str(work / "modules-rejected")]
+        p = subprocess.run(args, cwd=run_cwd, env=env, capture_output=True, timeout=180)
+        if p.returncode not in (1, 2) or p.stdout or message not in p.stderr:
+            raise AssertionError((args, p.returncode, p.stdout[:200], p.stderr, message))
+        args = [*emit_cmd, source_dir + source[:-4] + "_cabi.zcr", "--safe"]
+        if target_flag:
+            args.append(target_flag)
+        p = subprocess.run(args, cwd=run_cwd, env=env, capture_output=True, timeout=180)
+        if p.returncode not in (1, 2) or p.stdout or message not in p.stderr:
+            raise AssertionError((args, p.returncode, p.stdout[:200], p.stderr, message))
+    print("Named module resolution: ordinary build + C ABI diagnostics agree: PASS")
+
+
+def named_imports_linked(work, backend, opt):
+    emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "named.zcr",
+                         backend, opt, "--target=linux-x86_64")
+    src = work / ("modules.s" if backend == "native" else "modules.ll")
+    obj = work / "modules.o"
+    src.write_bytes(emitted)
+    if backend == "native":
+        run(work, ["as", "--64", src, "-o", obj])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", src, "-o", obj])
+    names = run(work, ["nm", "-g", obj]).decode().splitlines()
+    defined = {line.split()[-1] for line in names if line.split()[-2] != "U"}
+    missing = {line.split()[-1] for line in names if line.split()[-2] == "U"}
+    assert defined == set(EXPECTED_EXPORTS), names
+    assert missing == set(), names
+    for cc in (CC, CLANG):
+        exe = work / ("modules-" + backend + ("-opt" if opt else "-plain") +
+                      ("-clang" if cc == CLANG else "-cc"))
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   MODULES / "modules.c", obj, "-o", exe])
+        run(work, [exe])
+    print("Named module imports (transitive + same-name symbols):", backend,
+          "opt" if opt else "plain", "PASS")
+
+
 def hosted_emit(work):
     # The verb promises Linux output; a project targeting a different OS
     # can still emit a Linux library translation unit without editing its manifest.
@@ -393,7 +461,13 @@ if __name__ == "__main__":
             pointer_emit(work, "native", False)
             pointer_emit(work, "llvm", False)
             float_bridge(work, False, True)
+            for backend in ("native", "llvm"):
+                emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "named.zcr",
+                                     backend, False, "--target=linux-x86_64")
+                assert b"mod.left.value" in emitted and b"mod.right.value" in emitted, backend
             raise SystemExit(0)
+        check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
+                                  target_flag="--target=linux-x86_64")
         run(work, ["as", "--64", SRC / "entry_align.S", "-o", "entry_align.o"])
         (work / "incomplete.c").write_text("int main(void) { return 0; }\n")
         for stem, source in [("host", SRC / "host.c"), ("incomplete", work / "incomplete.c")]:
@@ -404,6 +478,7 @@ if __name__ == "__main__":
                 linked(work, backend, opt)
                 scalar_linked(work, backend, opt)
                 pointer_linked(work, backend, opt)
+                named_imports_linked(work, backend, opt)
         errors(work)
         pointer_errors(work)
         float_bridge(work, False)
