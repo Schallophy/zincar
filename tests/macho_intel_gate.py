@@ -6,10 +6,13 @@ import pathlib
 import platform
 import re
 import struct
+import sys
 import subprocess
 import tempfile
 
 FIXTURES = pathlib.Path(__file__).resolve().parent / "fixtures"
+ROOT = FIXTURES.parent.parent
+SEED_OUTPUT = b"seed ABI\n"
 TARGET = "--target=macos-x86_64"
 
 
@@ -70,7 +73,12 @@ def native_image(args, work, source, companion=None, symbol=None):
         assert not unresolved.stdout and symbol.encode() in unresolved.stderr
         native.append("--source=" + companion)
     payload = invoke(native, work).stdout
-    # Verify the actual x86_64 Mach-O and LC_UNIXTHREAD in either host mode.
+    assert_static_image(payload)
+    return payload
+
+
+def assert_static_image(payload):
+    # Check the actual x86_64 executable header, legacy entry and signature command.
     magic, cpu, _, kind, count, command_bytes = struct.unpack_from("<6I", payload)
     assert (magic, cpu, kind) == (0xFEEDFACF, 0x01000007, 2)
     assert 32 + command_bytes <= len(payload)
@@ -80,8 +88,8 @@ def native_image(args, work, source, companion=None, symbol=None):
         assert size >= 8 and pos + size <= 32 + command_bytes
         commands.append(cmd)
         pos += size
-    assert pos == 32 + command_bytes and 5 in commands and 0x80000028 not in commands
-    return payload
+    assert pos == 32 + command_bytes
+    assert 5 in commands and 0x1D in commands and 0x80000028 not in commands
 
 
 def macho_object(path):
@@ -126,14 +134,52 @@ def cross_clang_check(args, work):
     print("cross Clang: real X86_64_RELOC_BRANCH to generated companion", flush=True)
 
 
-def startup_cases(app, work):
+def startup_cases(app, work, stdout=b""):
     # Includes argv[0]. Probe the exact old edges and substantially larger
     # vectors, with a clean environment in all cases.
     for argc, envc in ((1, 0), (63, 127), (64, 128), (65, 129), (513, 400)):
         cli = [] if argc == 1 else [f"{argc}:{envc}", *(["A"] * (argc - 3)), "Z"]
         env = {} if not envc else {**{f"ZINC_{i}": "A" for i in range(envc - 1)}, "Z": "Y"}
         result = invoke([str(app), *cli], work, status=42, env=env)
-        assert not result.stdout and not result.stderr
+        assert (result.stdout, result.stderr) == (stdout, b""), result
+
+
+def seed_parity(args, work):
+    source = "seed-abi.zcr"
+    (work / source).write_bytes((FIXTURES / "macho-intel" / source).read_bytes())
+    # The Python driver uses its own assembler (asm0) and legacy CAS
+    # contract. The live backend independently emits standard Intel .s.
+    seed = [sys.executable, "-I", "-B", str(ROOT / "zincarc"), source]
+    expected = invoke([*seed, TARGET, "-o", "-"], work)
+    assert not expected.stderr
+    assert_static_image(expected.stdout)
+    live_outputs = []
+    for name, flags in (("seed-abi-live", []),
+                        ("seed-abi-live-opt", ["--opt", "--no-inline"])):
+        result = invoke([args.compiler, source, TARGET, args.emit_flag, *flags], work)
+        assert result.stdout and not result.stderr
+        (work / (name + ".s")).write_bytes(result.stdout)
+        if flags:
+            assert re.search(rb"(?m)^[ \t]+call stack_args$", result.stdout)
+        live_outputs.append((work / name, native_image(args, work, name)))
+    if args.cross_assembly_only:
+        print(f"{args.coverage}: Python seed and live emitted valid Intel Mach-O")
+        return
+
+    seed_app = work / "seed-abi-python"
+    # On real Intel the no-target path must autodetect x86_64. An ARM64
+    # Python local Rosetta smoke explicitly selects Intel instead.
+    implicit = [] if platform.machine() == "x86_64" else [TARGET]
+    result = invoke([*seed, *implicit, "-o", str(seed_app)], work)
+    assert not result.stdout and not result.stderr
+    assert seed_app.read_bytes() == expected.stdout
+    for path, payload in live_outputs:
+        path.write_bytes(payload)
+        path.chmod(0o755)
+    for image in [seed_app, *(path for path, _ in live_outputs)]:
+        invoke(["codesign", "--verify", str(image)], work)
+        startup_cases(image, work, SEED_OUTPUT)
+    print(f"{args.coverage}: Python seed and live assembly startup/syscall/argument ABI parity", flush=True)
 
 
 def verify(args, work):
@@ -208,6 +254,8 @@ if __name__ == "__main__":
                    help="allow Apple Silicon smoke only; not native Intel acceptance")
     p.add_argument("--cross-assembly-only", action="store_true",
                    help="check x86_64 cross-generated source and bundled assembly without execution")
+    p.add_argument("--seed-parity", action="store_true",
+                   help="also test the independent frozen Python compiler/assembler path")
     p.add_argument("--cross-clang", metavar="CLANG",
                    help="also use Clang to verify the separate Mach-O object relocation")
     a = p.parse_args()
@@ -220,4 +268,7 @@ if __name__ == "__main__":
     else:
         p.exit(2, "requires native x86-64 macOS; no default migration may rely on this run\n")
     with tempfile.TemporaryDirectory(prefix="zincar-intel-macho-") as tmp:
-        verify(a, pathlib.Path(tmp))
+        work = pathlib.Path(tmp)
+        verify(a, work)
+        if a.seed_parity:
+            seed_parity(a, work)
