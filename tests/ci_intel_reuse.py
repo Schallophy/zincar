@@ -60,6 +60,16 @@ def job_identity(env):
     return {key: env[key] for key in (*JOB_NUMBERS, "GITHUB_JOB")}
 
 
+def source_input_digest(root):
+    raw = {}
+    for path in BOOT["source_inputs"](root):
+        key = path.relative_to(root).as_posix()
+        if key in raw:
+            raise ValueError("duplicate native cold source input")
+        raw[key] = digest(read_regular(path, MAX_BYTES))
+    return digest(canonical(raw))
+
+
 def metadata(root):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root)
@@ -81,7 +91,8 @@ def metadata(root):
                  "path": str(executable),
                  "executable": digest(read_regular(executable, MAX_BYTES, executable=True))}
     return {"format": "intel-strict-same-job-prep-v1", "host": HOST, "revision": head,
-            "tree": tree, "chain": chain, "python": reference, "job": job_identity(os.environ)}
+            "tree": tree, "chain": chain, "staged_inputs": source_input_digest(root),
+            "python": reference, "job": job_identity(os.environ)}
 
 
 def need_dir(path):
@@ -230,6 +241,8 @@ def cold(root, receipt):
     recorded = []
 
     def record(cache):
+        if source_input_digest(cache.parent) != identity["staged_inputs"]:
+            raise ValueError("verified Intel cold stage differs from the exact checkout inputs")
         recorded.append(publish(cache, receipt, identity))
 
     BOOT["audit_anchors"]()
@@ -264,16 +277,40 @@ def strict(root, receipt):
             shutil.rmtree(receipt)
 
 
+
+def installed(root, receipt):
+    # This allowlist decision comes from the verified PR base Git tree, not
+    # from a file or instruction in the incoming checkout. Missing/unknown
+    # decisions and non-PR runs always invoke the public from-empty installer.
+    eligible = (os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+                and os.environ.get("GITHUB_BASE_REF") == "main"
+                and os.environ.get("ZINCAR_INTEL_INSTALL_ROUTE") == "receipt")
+    if not eligible or receipt is None or not os.path.lexists(receipt):
+        reason = "not admitted by the trusted PR base" if not eligible else "no same-job receipt"
+        print(f"INTEL CI install route=from-empty reason={reason}", flush=True)
+        subprocess.run([*PY, "tests/ci_source_install.py", "installed", HOST], cwd=root, check=True)
+        return
+
+    live = runpy.run_path(str(root / "tests/ci_intel_live_install.py"))
+    before = live["publish_live"](root, receipt, os.environ.get("ZINCAR_INTEL_COLD_MANIFEST", ""))
+    print("INTEL CI install route=verified-live-rebuild", flush=True)
+    runpy.run_path(str(root / "tests/ci_source_install.py"))["posix_installed"](HOST)
+    if live["actual_fingerprint"](root) != before:
+        raise ValueError("native acceptance changed the published Intel install")
+    # Strict in its separate checkout consumes another copy and keeps full
+    # independent trust. Only strict removes the shared receipt.
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("cold", "strict"))
+    parser.add_argument("phase", choices=("cold", "installed", "strict"))
     args = parser.parse_args()
     if not runpy.run_path(str(ROOT / "tests/macho_intel_gate.py"))["native_intel"]():
         raise SystemExit("native Intel CI phases require untranslated native Intel macOS")
     if os.path.lexists(ROOT / ".build") or os.path.lexists(ROOT / ".cache"):
         raise ValueError("native Intel CI phase requires a clean checkout without build or test cache")
     receipt = ci_receipt(ROOT, os.environ)
-    (cold if args.phase == "cold" else strict)(ROOT, receipt)
+    {"cold": cold, "installed": installed, "strict": strict}[args.phase](ROOT, receipt)
 
 
 if __name__ == "__main__":

@@ -184,5 +184,64 @@ class TestReceipt(unittest.TestCase):
                 TRIAL["job_identity"]({**env, **patch_env})
 
 
+    def test_install_fallback_runs_actual_from_empty_entrypoint(self):
+        env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main",
+               "ZINCAR_INTEL_INSTALL_ROUTE": "receipt"}
+        checks = (env, {**env, "GITHUB_EVENT_NAME": "push"},
+                  {**env, "GITHUB_BASE_REF": "dev"}, {**env, "ZINCAR_INTEL_INSTALL_ROUTE": "unknown"})
+        for conditions in checks:
+            with self.subTest(conditions=conditions), patch.dict(os.environ, conditions), patch(
+                    "subprocess.run") as child:
+                TRIAL["installed"](self.strict, self.receipt)
+                self.assertEqual(child.call_args.args[0][-3:],
+                                 ["tests/ci_source_install.py", "installed", "macos-x86_64"])
+                self.no_install()
+
+    def test_admitted_install_runs_verified_live_rebuild_and_full_native_checks(self):
+        self.publish()
+        actions = []
+        env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main",
+               "ZINCAR_INTEL_INSTALL_ROUTE": "receipt", "ZINCAR_INTEL_COLD_MANIFEST": self.pin}
+        pair = {"jitc": "accepted-current-c", "assembler": "accepted-current-as"}
+
+        def publish_live(root, receipt, pin):
+            self.assertEqual((root, receipt, pin), (self.strict, self.receipt, self.pin))
+            self.receive()
+            actions.append("verified-live-rebuild+publisher")
+            return pair
+
+        def native(host):
+            self.assertEqual(host, "macos-x86_64")
+            actions.append("full-native-checks")
+
+        def script(path):
+            if Path(path).name == "ci_intel_live_install.py":
+                return {"publish_live": publish_live, "actual_fingerprint": lambda _: pair}
+            self.assertEqual(Path(path).name, "ci_source_install.py")
+            return {"posix_installed": native}
+
+        with patch.dict(os.environ, env), patch.object(runpy, "run_path", side_effect=script):
+            TRIAL["installed"](self.strict, self.receipt)
+        self.assertEqual(actions, ["verified-live-rebuild+publisher", "full-native-checks"])
+        self.assertTrue(self.receipt.is_dir())  # still available for independent strict
+
+    def test_admitted_install_bad_pin_prevents_publishing(self):
+        self.publish()
+        env = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_BASE_REF": "main",
+               "ZINCAR_INTEL_INSTALL_ROUTE": "receipt", "ZINCAR_INTEL_COLD_MANIFEST": "0" * 64}
+
+        def try_receive(root, receipt, pin):
+            TRIAL["receive"](receipt, root, self.identity, pin)
+            self.fail("verification must deny the publication")
+
+        with patch.dict(os.environ, env), patch.object(
+                runpy, "run_path", return_value={"publish_live": try_receive}), patch(
+                "subprocess.run") as child:
+            with self.assertRaisesRegex(ValueError, "completed cold step"):
+                TRIAL["installed"](self.strict, self.receipt)
+            child.assert_not_called()
+        self.no_install()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
