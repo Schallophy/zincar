@@ -160,6 +160,8 @@ def produce(repo, target, base, out):
 
 def pair_in(work, target, pair):
     suffix = ".exe" if target == "windows-x86_64" else ""
+    work = work / "snapshot-tools"
+    work.mkdir(exist_ok=True)
     for name, data in pair.items():
         path = work / (name + suffix)
         path.write_bytes(data)
