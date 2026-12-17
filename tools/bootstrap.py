@@ -311,6 +311,10 @@ def main(argv):
     install = argv == ["--install"]
 
     target = host_target()
+    if (platform.system(), platform.machine()) == ("Linux", "aarch64"):
+        sys.stderr.write("Linux AArch64 source bootstrap is not implemented; provision a verified "
+                         "cross-built package with python3 tools/jit_linux.py --install-cross PACKAGE.\n")
+        return 2
     if not target:
         sys.stderr.write("Unsupported host: %s/%s\n" % (platform.system(), platform.machine()))
         return 2

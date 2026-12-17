@@ -63,6 +63,8 @@ def main(argv):
     if platform.system() != "Linux" or target is None:
         print("SKIP: native installed Linux JIT test needs Linux x86-64 or AArch64")
         return
+    if target == "linux-aarch64" and args.installed_root is None:
+        parser.error("AArch64 needs --installed-root with verified cross-installed tools")
     existing = runpy.run_path(str(ROOT / "tests/jit.py"))
     run = existing["run"]
     must = existing["must"]
