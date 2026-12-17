@@ -27,6 +27,8 @@ TARGETS = {"linux-x86_64", "macos-aarch64", "windows-x86_64"}
 GATES = ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py")
 OLD = "2026.12.16-af4dba5"
 DYNAMIC = "2026.12.17-4a819fd"
+FUNCTION_DYNAMIC = "2026.12.17-a826ad7"
+ARTIFACT_FORMAT = "zincar-frozen-anchor-v2"
 MAX_TOOL = 16 * 1024 * 1024
 MAX_MANIFEST = 128 * 1024
 DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -68,14 +70,15 @@ def read_regular(path, maximum):
 
 def tool_names(target):
     ext = ".exe" if target == "windows-x86_64" else ""
-    return tuple(name + ext for name in ("compiler", "assembler", "predecessor"))
+    return tuple(name + ext for name in ("compiler", "assembler", "token_predecessor",
+                                         "token_dynamic", "token_assembler"))
 
 
 def identity(work, target):
     """The source-only recipe, including every text input to the frozen chain."""
     chain = AUDIT["verify"](work)
-    if [row["name"] for row in chain[-2:]] != [OLD, DYNAMIC]:
-        raise ValueError("artifact v1 requires the last two anchors to be the token transition")
+    if [row["name"] for row in chain[-3:]] != [OLD, DYNAMIC, FUNCTION_DYNAMIC]:
+        raise ValueError("artifact v2 requires the pinned lexer/AST and function transitions")
     inputs = [work / name for name in (
         "bootstrap.lock", "tools/bootstrap_seed.json", "tools/bootstrap_anchors.json",
         "tools/bootstrap.py", "tools/anchor_audit.py", "tools/anchor_artifact.py",
@@ -94,7 +97,7 @@ def identity(work, target):
         if path.resolve() != path:
             raise ValueError(f"unexpected recipe symlink: {path}")
         hashes[path.relative_to(work).as_posix()] = sha(read_regular(path, MAX_TOOL))
-    return {"format": "zincar-frozen-anchor-v1", "target": target,
+    return {"format": ARTIFACT_FORMAT, "target": target,
             "chain": chain, "recipe": hashes}
 
 
@@ -164,21 +167,27 @@ def worker(work, mode, target):
     if mode == "build-frozen":
         if windows:
             pair = win["frozen"]()
-            older = work / "stages" / OLD / "main.exe"
+            stages = work / "stages"
+            compiler_name, assembler_name = "main.exe", "as.exe"
         else:
             pair = tools.ensure_anchor()
-            older = work / ".build/anchor" / OLD / "zincar1"
+            stages = work / ".build/anchor"
+            compiler_name, assembler_name = "zincar1", "zincar-as"
+        token_pair = (stages / DYNAMIC / compiler_name, stages / DYNAMIC / assembler_name)
         folder.mkdir()
-        for source, name in zip((*pair, older), names):
+        for source, name in zip((*pair, stages / OLD / compiler_name, *token_pair), names):
             shutil.copyfile(source, folder / name)
     elif mode == "verify-current":
-        compiler, assembler, predecessor = (folder / name for name in names)
+        compiler, assembler, token_previous, token_compiler, token_assembler = (
+            folder / name for name in names)
+        frozen = (compiler, assembler)
+        token_pair = (token_compiler, token_assembler)
         if windows:
             # Existing full Windows current-tool native checks and policy gates.
-            win["verify_current"]((compiler, assembler), predecessor)
+            win["verify_current"](frozen, token_previous, token_pair, frozen)
             pair = (work / "bin/zincar1.exe", work / "bin/zincar-as.exe")
         else:
-            pair = verify_posix(work, target, tools, compiler, assembler, predecessor)
+            pair = verify_posix(work, target, tools, frozen, token_previous, token_pair)
         receipt = work / "current-receipt"
         receipt.mkdir()
         BOOT["copy_current"](receipt, *pair)
@@ -186,7 +195,8 @@ def worker(work, mode, target):
         raise ValueError("unknown staged worker phase")
 
 
-def verify_posix(work, target, tools, compiler, assembler, predecessor):
+def verify_posix(work, target, tools, frozen, token_previous, token_pair):
+    compiler, assembler = frozen
     start = perf_counter()
     tag = "--target=" + target
     test = work / ".build/test"
@@ -236,7 +246,8 @@ def verify_posix(work, target, tools, compiler, assembler, predecessor):
 
     start = perf_counter()
     token = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
-    token["verify"](work, target, predecessor, compiler, assembler)
+    token["verify"](work, target, token_previous, *token_pair)
+    token["verify_functions"](work, target, token_pair[0], *frozen)
     for gate in GATES:
         subprocess.run([*PY, "tools/" + gate, target, compiler3, assembler1],
                        cwd=work, check=True)

@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODE = runpy.run_path(str(ROOT / "tools/anchor_artifact.py"))
 BOOTSTRAP = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
 TARGET = "linux-x86_64"
-SOURCE = {"format": "zincar-frozen-anchor-v1", "target": TARGET,
+SOURCE = {"format": MODE["ARTIFACT_FORMAT"], "target": TARGET,
           "chain": [{"name": "sample"}], "recipe": {"input": "hash"}}
 NAMES = MODE["tool_names"](TARGET)
 
@@ -49,7 +49,8 @@ class ArtifactTests(unittest.TestCase):
             self.accept()
 
     def test_valid_manifest_cannot_authorize_other_source_or_target(self):
-        for change in ({"recipe": {"input": "changed"}},
+        for change in ({"format": "zincar-frozen-anchor-v1"},
+                       {"recipe": {"input": "changed"}},
                        {"target": "windows-x86_64"},
                        {"chain": [{"name": "other"}]}):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "recipe, target"):
