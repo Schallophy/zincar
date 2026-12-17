@@ -1,12 +1,15 @@
 """Test authorization and fail-closed behavior without running artifact bytes."""
+import os
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 MODE = runpy.run_path(str(ROOT / "tools/anchor_artifact.py"))
+BOOTSTRAP = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
 TARGET = "linux-x86_64"
 SOURCE = {"format": "zincar-frozen-anchor-v1", "target": TARGET,
           "chain": [{"name": "sample"}], "recipe": {"input": "hash"}}
@@ -98,6 +101,61 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "authoritative"):
                 method(missing, ROOT, TARGET, "", False)
             cold.assert_not_called()
+
+
+class WindowsBootstrapRoutingTests(unittest.TestCase):
+    # Portable control-flow coverage: stub only host/audit and the native builds.
+    # The hosted Windows recovery lane independently runs the real executables.
+    def test_public_install_without_artifact_result_publishes_all_tools(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            payload = {"zincar1.exe": b"compiler", "zincar-as.exe": b"assembler",
+                       "zincar-jit.exe": b"runner"}
+
+            def staged_build(args, *, cwd, env, check):
+                self.assertEqual(args[-2:], ["tools/windows_cold.py", "--staged"])
+                self.assertTrue(check)
+                (cwd / "bin").mkdir()
+                for name in ("zincar1.exe", "zincar-as.exe"):
+                    (cwd / "bin" / name).write_bytes(payload[name])
+
+            build_runner = mock.Mock(return_value=payload["zincar-jit.exe"])
+            main = BOOTSTRAP["main"]
+            with mock.patch.dict(main.__globals__, {
+                "ROOT": root, "host_target": lambda: "windows-x86_64",
+                "audit_anchors": mock.Mock(), "stage_sources": mock.Mock(),
+                "subprocess": mock.Mock(run=mock.Mock(side_effect=staged_build),
+                                        CalledProcessError=subprocess.CalledProcessError),
+                "build_windows_jit": build_runner,
+            }), mock.patch.dict(os.environ, {"SystemRoot": str(root)}):
+                self.assertEqual(main(["--install"]), 0)
+            build_runner.assert_called_once()
+            cache = root / ".build/windows-x86_64"
+            release = cache / (cache / "current").read_text().strip()
+            self.assertEqual({p.name: p.read_bytes() for p in release.iterdir()}, payload)
+
+    def test_compare_cold_copies_pair_without_installing_jit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            result = root / "result"
+            result.mkdir()
+
+            def staged_build(args, *, cwd, env, check):
+                (cwd / "bin").mkdir()
+                (cwd / "bin/zincar1.exe").write_bytes(b"compiler")
+                (cwd / "bin/zincar-as.exe").write_bytes(b"assembler")
+
+            cold = BOOTSTRAP["windows_bootstrap"]
+            with mock.patch.dict(cold.__globals__, {
+                "ROOT": root, "stage_sources": mock.Mock(),
+                "subprocess": mock.Mock(run=mock.Mock(side_effect=staged_build),
+                                        CalledProcessError=subprocess.CalledProcessError),
+                "build_windows_jit": mock.Mock(side_effect=AssertionError("cold must not build JIT")),
+            }), mock.patch.dict(os.environ, {"SystemRoot": str(root)}):
+                self.assertEqual(cold(False, result=result), 0)
+            self.assertEqual((result / "compiler").read_bytes(), b"compiler")
+            self.assertEqual((result / "assembler").read_bytes(), b"assembler")
+            self.assertFalse((root / ".build").exists())
 
 
 if __name__ == "__main__":

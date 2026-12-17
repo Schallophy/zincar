@@ -184,9 +184,8 @@ def windows_bootstrap(install, *, source_root=None, result=None):
         if install:
             compiler = (work / "bin/zincar1.exe").read_bytes()
             assembler = (work / "bin/zincar-as.exe").read_bytes()
-        if result is not None:
-            copy_current(result, work / "bin/zincar1.exe", work / "bin/zincar-as.exe")
             runner = build_windows_jit(work)
+        copy_current(result, work / "bin/zincar1.exe", work / "bin/zincar-as.exe")
     if install:
         cache = Path(ROOT).resolve() / ".build/windows-x86_64"
         release = publish_windows(cache, compiler, assembler, runner)
