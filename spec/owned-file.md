@@ -2,9 +2,9 @@
 
 Checked code can initialize a file in a direct ordinary function statement.
 The path is a `str`. Each open creates a local owner, not a
-numeric descriptor. It cannot be copied, reassigned, returned, passed to
-another function or inspected as an ordinary value. The first version does
-not support parameters, global storage, generic functions, foreign functions,
+numeric descriptor. It cannot be copied, reassigned, returned, passed by value
+or inspected as an ordinary value. Ownership itself cannot be a parameter.
+This feature does not support global storage, generic functions, foreign functions,
 conditional declarations, or floating-point returns.
 
 Open with an explicit access policy:
@@ -60,6 +60,48 @@ numeric operations and cannot declare a file owner. Code intentionally using
 unsafe raw operations is responsible for the associated handle lifetime.
 No transfer, inherited-handle adoption, locking or directory API is
 provided by this slice.
+
+## Scoped File parameters
+
+A known ordinary checked helper can take an exclusive call-duration loan:
+
+```zincar
+fn pull(input: mut File(read), out: []mut u8) i64 {
+    return file_read(input, out);
+}
+
+fn read_file(path: str) i64 {
+    let input = file_open_read(path);
+    var bytes: [4096]u8 = [];
+    return pull(mut input, view_mut(bytes));
+}
+```
+
+`mut File(read)` accepts an open-for-reading owner; `mut File(write)`
+accepts an append or truncate owner. The names are contextual syntax on
+parameters, not general types. `mut` grants temporary exclusive access to the
+stream's state (including its position), not stronger read/write rights.
+Both permissions can check status; only the declared permission can do I/O.
+A failed open may be borrowed, but still returns the same original errno
+and never issues a syscall with that error as a descriptor.
+
+Evaluate arguments from left to right. The loan begins at its argument and
+ends after the direct call and its cleanup. The caller cannot access the
+owner from later arguments, and one call cannot borrow the same owner
+twice. A helper may reborrow to another eligible direct helper, without
+changing permission. The parent borrower is paused while that call runs.
+File loans cannot cross a foreign, unsafe, generic or indirect call; they
+cannot be stored, returned, rebound, captured by defer, or used as raw
+descriptors. Neither close form accepts a borrower. On return, error
+propagation or a caller defer, only the caller's own registration cleans up
+the original owner; the loan adds no close registration.
+
+Use `line_reader::init_file()` and
+`line_reader::next_file(mut reader, mut input, scratch, out)` for fixed
+buffered lines from a readable owner. Keep the same input and scratch
+storage so the reader's prefetched bytes and position stay consistent.
+The reader never stores the File or the loan. Raw descriptor APIs,
+including caller-owned stdin, remain available.
 
 See [streamed copy](../examples/file-copy.zcr) and
 [dynamic read-all](../examples/file-read-all.zcr).

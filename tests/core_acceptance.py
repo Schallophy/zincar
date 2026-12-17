@@ -40,6 +40,8 @@ JSON = FIXTURES / "json.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
 OWNED_VIEW = FIXTURES / "owned-bytes-view.zcr"
 OWNED_FILE_WRITE = FIXTURES / "owned-file-write.zcr"
+FILE_BORROW = FIXTURES / "file-borrow.zcr"
+LINE_FILTER = LINE_READER_EXAMPLES / "line-filter.zcr"
 ARGS = FIXTURES / "startup-args.zcr"
 ARGS_MANY = FIXTURES / "startup-args-many.zcr"
 OPTION_RESULT = Path("examples/option-result.zcr")
@@ -53,12 +55,12 @@ def windows_sources():
     return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
-            FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE,
+            FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW,
             JSON, OWNED_VIEW,
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"),
-            FIXTURES / "line-reader.zcr", LINE_READER_EXAMPLES / "line-filter.zcr",
+            FIXTURES / "line-reader.zcr", LINE_FILTER,
             LINE_READER_EXAMPLES / "jsonl-transform.zcr",
             GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE)
 
@@ -171,11 +173,13 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             passed("std-args" + suffix)
 
         line_reader = exercise("line_reader.py")
+        file_borrow = runpy.run_path(str(ROOT / "tests/file_borrow.py"))
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
             reader = build("line-reader" + suffix, FIXTURES / "line-reader.zcr", *flags)
-            line_filter = build("line-filter" + suffix, LINE_READER_EXAMPLES / "line-filter.zcr", *flags)
+            line_filter = build("line-filter" + suffix, LINE_FILTER, *flags)
             frames = build("jsonl-frames" + suffix, LINE_READER_EXAMPLES / "jsonl-transform.zcr", *flags)
             line_reader(reader, line_filter, frames, work, env=env)
+            file_borrow["check_filter"](line_filter, work, env)
             passed("line-reader" + suffix)
 
         grow_probe = runpy.run_path(str(ROOT / "experiments/growing-line-reader/verify_bench.py"))
@@ -230,6 +234,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         exercise("owned_file_write.py")(compiler, root, target, work, OWNED_FILE_WRITE,
                                         build=build, env=env)
         passed("owned-file-write")
+        file_borrow["exercise"](compiler, root, target, work, FILE_BORROW, build=build, env=env)
+        passed("file-borrow")
         duration["run_interpreted"](root, work, compiler, target, cases, env)
         exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
         passed("source-path-identity")

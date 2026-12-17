@@ -20,24 +20,44 @@ fn contains(line: []u8, needle: []u8) bool {
     return false;
 }
 
+fn process(record: line_reader::Next, line: []u8, needle: []u8) i64 {
+    match (record) {
+        case End() { return 0; }
+        case Failed(_) { return error("line-filter: input read failed"); }
+        case Overlong() { return error("line-filter: line exceeds 262144 bytes"); }
+        case Line(n, _) {
+            let data = line[0..n];
+            if (contains(data, needle)) {
+                if (io::write_all(io::STDOUT, data) != n || io::write_line(io::STDOUT, "") < 0) {
+                    return error("line-filter: stdout write failed");
+                }
+            }
+            return -1;
+        }
+    }
+    return 0;
+}
+
 fn filter(fd: i64, needle: []u8) i64 {
     var reader = line_reader::init(fd);
     var scratch: [8192]u8 = [];
     var line: [LINE_CAP]u8 = [];
     while (1) {
-        match (line_reader::next(mut reader, view_mut(scratch), view_mut(line))) {
-            case End() { return 0; }
-            case Failed(_) { return error("line-filter: input read failed"); }
-            case Overlong() { return error("line-filter: line exceeds 262144 bytes"); }
-            case Line(n, _) {
-                let data = line[0..n];
-                if (contains(data, needle)) {
-                    if (io::write_all(io::STDOUT, data) != n || io::write_line(io::STDOUT, "") < 0) {
-                        return error("line-filter: stdout write failed");
-                    }
-                }
-            }
-        }
+        let record = line_reader::next(mut reader, view_mut(scratch), view_mut(line));
+        let status = process(record, line, needle);
+        if (status >= 0) { return status; }
+    }
+    return 0;
+}
+
+fn filter_file(input: mut File(read), needle: []u8) i64 {
+    var reader = line_reader::init_file();
+    var scratch: [8192]u8 = [];
+    var line: [LINE_CAP]u8 = [];
+    while (1) {
+        let record = line_reader::next_file(mut reader, mut input, view_mut(scratch), view_mut(line));
+        let status = process(record, line, needle);
+        if (status >= 0) { return status; }
     }
     return 0;
 }
@@ -52,16 +72,14 @@ fn main() i64 {
     if (n < 0) { return error("line-filter: needle exceeds 4096 bytes"); }
     let path = args::get(2);
     if (path == 0 || path == "-") { return filter(io::STDIN, needle[0..n]); }
-    var fd = 0;
-    unsafe { fd = sys_open(path, 0); }
-    if (fd < 0) {
+    let input = file_open_read(path);
+    if (file_status(input) < 0) {
         io::write_text(io::STDERR, "line-filter: cannot open ");
         io::write_line(io::STDERR, path);
         return 1;
     }
-    let status = filter(fd, needle[0..n]);
-    var closed = 0;
-    unsafe { closed = sys_close(fd); }
+    let status = filter_file(mut input, needle[0..n]);
+    let closed = file_close_checked(input);
     if (status == 0 && closed < 0) { return error("line-filter: input close failed"); }
     return status;
 }

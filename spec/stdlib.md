@@ -345,14 +345,19 @@ to release the file earlier, use `file_close(file);` or bind the result with
 `file_open_append(path, mode)` or `file_open_truncate(path, mode)` policy, then
 use `file_write` for one transfer or `file_write_all` for the whole view.
 The compiler rejects copying, misuse of the open mode, reuse after close,
-and double close. See [the File contract and
+and double close. A direct helper can borrow the File for the duration of a
+call with `mut File(read)` or `mut File(write)`; the caller keeps ownership.
+See [the File contract and
 examples](owned-file.md). Keep numeric descriptors for borrowed streams or
 [explicit raw handle ownership](raw-handle-authority.md).
 
 ### Buffered input by physical line
 
 [`lib/line_reader.zcr`](../lib/line_reader.zcr) uses a caller-owned descriptor,
-read buffer, and destination buffer. It reports LF, CRLF, and unterminated
+read buffer, and destination buffer. For a checked readable File, use
+`init_file()` and `next_file(mut reader, mut file, scratch, out)` instead; both
+fixed APIs share the same line framing, and the loan cannot close the file.
+The reader reports LF, CRLF, and unterminated
 records and drains oversized records before reporting them. See the
 [line-reader examples](../experiments/line-reader/README.md) for the API,
 capacity and recovery contract.
