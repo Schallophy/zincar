@@ -1,0 +1,89 @@
+// Validate each JSON object, then change only its top-level active member.
+import "std:io";
+import "std:json";
+import "../lib/line_reader.zcr";
+include "../lib/writer.zcr";
+
+fn report(number: i64, column: i64, message: str) i64 {
+    var storage: [256]u8 = [];
+    let out = view_mut(storage);
+    wr_init(out, io::STDERR);
+    wr_str(out, "jsonl-active: line ");
+    wr_num(out, number);
+    if (column > 0) {
+        wr_str(out, ", byte column ");
+        wr_num(out, column);
+    }
+    wr_str(out, ": ");
+    wr_str(out, message);
+    wr_str(out, "\n");
+    wr_flush(out);
+    return 1;
+}
+
+fn output(record: scoped []u8, begin: i64, end: i64, replacement: str, number: i64) i64 {
+    if (io::write_all(io::STDOUT, record[0..begin]) != begin ||
+        io::write_text(io::STDOUT, replacement) < 0 ||
+        io::write_all(io::STDOUT, record[end..len(record)]) != len(record) - end ||
+        io::write_text(io::STDOUT, "\n") < 0) {
+        return report(number, 0, "stdout write failed");
+    }
+    return 0;
+}
+
+fn transform(record: scoped []u8, number: i64) i64 {
+    let obj = json::parse(record);
+    if (obj.kind == json::T_ERROR) {
+        return report(number, json::error_pos(obj) + 1, json::error_message(json::error_code(obj)));
+    }
+    if (obj.kind != json::T_OBJECT) { return report(number, obj.start + 1, "expected a JSON object"); }
+
+    var storage: [json::ITERATOR_BYTES]u8 = [];
+    let iter = view_mut(storage);
+    if (json::iter_init(record, obj, iter) < 0) { return report(number, 0, "cannot iterate JSON object"); }
+    let key: [6]u8 = [97, 99, 116, 105, 118, 101];
+    var members = false;
+    var begin = -1;
+    var end = -1;
+    while (1) {
+        let value = json::iter_next(record, iter);
+        if (value.kind == json::T_END) { break; }
+        if (value.kind == json::T_ERROR) {
+            return report(number, json::error_pos(value) + 1, json::error_message(json::error_code(value)));
+        }
+        members = true;
+        let name = json::iter_key(iter);
+        if (json::string_eq(record, name, key) == 1) {
+            if (begin >= 0) { return report(number, name.start + 1, "duplicate active key"); }
+            begin = value.start;
+            end = value.end;
+        }
+    }
+    if (begin >= 0) { return output(record, begin, end, "true", number); }
+    let close = obj.end - 1;
+    if (members) { return output(record, close, close, ",\"active\":true", number); }
+    return output(record, close, close, "\"active\":true", number);
+}
+
+fn main() i64 {
+    var reader = line_reader::init(io::STDIN);
+    var scratch: [8192]u8 = [];
+    let line = owned_bytes();
+    var number = 1;
+    while (1) {
+        match (line_reader::next_growing(mut reader, view_mut(scratch), mut line)) {
+            case End() { return 0; }
+            case Failed(code) {
+                if (code == -12) { return report(number, 0, "cannot allocate input record"); }
+                if (code == -34) { return report(number, 0, "input record exceeds byte limit"); }
+                return report(number, 0, "input read failed");
+            }
+            case Line(_, _) {
+                let status = transform(bytes_view(line), number);
+                if (status != 0) { return status; }
+                number = number + 1;
+            }
+        }
+    }
+    return 0;
+}

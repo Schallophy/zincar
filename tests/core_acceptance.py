@@ -17,6 +17,7 @@ FIXTURES = Path("tests/fixtures")
 PROJECT = Path("experiments/real-project")
 LINE_READER_EXAMPLES = Path("experiments/line-reader")
 GROWING_LINE_EXAMPLE = Path("experiments/growing-line-reader/growing-probe.zcr")
+JSONL_ACTIVE = Path("examples/jsonl-active.zcr")
 # name, source, whether the program exercises real file cleanup
 CHECKED = (
     ("generic-functions", FIXTURES / "generics-first.zcr", False),
@@ -57,7 +58,7 @@ def windows_sources():
             Path("tests/fixtures/time_fake_clock.zcr"),
             FIXTURES / "line-reader.zcr", LINE_READER_EXAMPLES / "line-filter.zcr",
             LINE_READER_EXAMPLES / "jsonl-transform.zcr",
-            GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr")
+            GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE)
 
 
 def checkout_output(root, output):
@@ -169,6 +170,10 @@ def run_core(root, cli, *, env=None, compiler=None):
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
             grow_probe["verify_candidate"](build("growing-lines" + suffix, GROWING_LINE_EXAMPLE, *flags))
             passed("growing-line-reader" + suffix)
+        jsonl_active = exercise("jsonl_active.py")
+        for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            jsonl_active(build("jsonl-active" + suffix, JSONL_ACTIVE, *flags))
+            passed("jsonl-active" + suffix)
 
         # Linux formerly ran both native modes plus LLVM; the LLVM leg remains
         # a separate richer/platform-specific gate. Run both native modes here.
