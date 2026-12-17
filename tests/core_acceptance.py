@@ -138,14 +138,10 @@ def run_core(root, cli, *, env=None):
             passed("std-args" + suffix)
 
         line_reader = exercise("line_reader.py")
-        # These audit callers also use legacy runtime includes for string
-        # copying and decimal output. Match the logical stdlib root's
-        # absolute spelling so both routes deduplicate the runtime.
-        examples = (root / LINE_READER_EXAMPLES).resolve()
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
             reader = build("line-reader" + suffix, FIXTURES / "line-reader.zcr", *flags)
-            line_filter = build("line-filter" + suffix, (examples / "line-filter.zcr").as_posix(), *flags)
-            frames = build("jsonl-frames" + suffix, (examples / "jsonl-transform.zcr").as_posix(), *flags)
+            line_filter = build("line-filter" + suffix, LINE_READER_EXAMPLES / "line-filter.zcr", *flags)
+            frames = build("jsonl-frames" + suffix, LINE_READER_EXAMPLES / "jsonl-transform.zcr", *flags)
             line_reader(reader, line_filter, frames, work, env=env)
             passed("line-reader" + suffix)
 
