@@ -1,0 +1,169 @@
+# Growing physical-line reader: design and independent acceptance
+
+This is a proposed second stage, not a change to the existing reader. These
+fixtures run against the current `lib/line_reader.zcr` with no owner-borrow
+changes. The companion candidate protocol is available when that API lands.
+
+## Proposed API
+
+Keep `line_reader::next(mut reader, scratch, out)` unchanged for callers
+that choose a hard destination size, zero allocation and an explicit
+`Overlong`-then-recover policy.
+
+Add `next_growing(mut reader, scratch, mut line)` for scripted/ordinary
+input processing. It accepts the same already-open blocking descriptor and
+the same nonempty, reusable read scratch. Declare the output once using
+`let line = owned_bytes()` for automatic growth, or e.g. `owned_bytes(65536)`
+to enforce a caller-selected byte ceiling. The default does not silently
+impose another line-length cap. A ceiling counts payload bytes, not LF/CRLF
+or process RSS. Growth can temporarily retain the old and new allocation.
+Explicit reserve before the loop is optional; short repeated lines should
+require no per-line allocation after capacity has warmed.
+
+The growing result has only `Line(count, ending)`, `End()`, and
+`Failed(code)`. It does not return a view or lengthless byte handle. The
+line's bytes are valid after a successful `Line` and until the next call
+with that owner or its mutation/release; users can read a few bytes with
+`bytes_read` or copy deliberately. Same CRLF normalization and bare-CR rules
+as fixed mode, same zero-byte blanks, same sticky EOF, same retry on EINTR.
+
+### Failure and a pipe's position
+
+- Invalid scratch or invalid cursor is `Failed(-22)` before mutation/I/O.
+- A validated call clears its previous output before reading. When capacity
+  or signed byte-count limits are hit it stops with sticky `Failed(-34)`;
+  when growth cannot allocate it returns the allocator's negative status
+  (e.g. `-12`). A non-EINTR I/O failure is likewise sticky. A negative
+  status is never promoted to successful prefix output. Discard the partial
+  payload's logical length; retain any reusable capacity. The last successful
+  record is not retained once a new valid read has begun.
+- This operation does **not** drain past the failure to look for LF. A pipe
+  cannot rewind: it may have consumed part of this line and refilled scratch
+  past its boundary. Later calls with this reader must repeat the error without
+  reading again or presenting subsequent records as complete. A new reader
+  on the same nonseekable descriptor is not a resume operation at the failed
+  line. Use the fixed reader's documented recovery path when continuing after
+  a rejected record is the desired policy. No guarantee of recovery by
+  passing a bigger owner after an error.
+
+### Implementation seam and ordinary use
+
+Extract a shared scanner step that consumes a checked view of the bytes
+already read and returns a compact (at most 32 bytes) scalar record: stop
+cursor, payload run length, and flags (LF seen, defer final CR, emit a
+previous bare CR, CRLF). The fixed driver copies the run into its destination
+or marks overflow and drains; the growing driver appends the run into its
+owner before consuming/advancing another chunk. Keep a one-byte deferred CR
+outside the payload until LF/EOF resolves it. Do not call fixed `next` first
+and retry after `Overlong`. Do not implement two independent LF scanners.
+Where source sharing is practical, use the same cursor checks, refill/EINTR
+loop and ending predicates; let the capacity policy choose drain versus stop.
+
+The growing reader itself requires only checked temporary `mut OwnedBytes`,
+`bytes_clear`, `bytes_append` from existing scratch slices, and `bytes_len`.
+A borrowed consumer must never free/reassign/store/return the owner and the
+reader returns no slice. A simple, allocation-aware stream filter can inspect
+only the bytes it needs. For example, select comment records from standard
+input and emit one marker for each match (illustrative pending API):
+
+```zincar
+import "std:io";
+import "../../lib/line_reader.zcr";
+
+fn main() i64 {
+    var reader = line_reader::init(io::STDIN);
+    var scratch: [8192]u8 = [];
+    let line = owned_bytes(); // or owned_bytes(65536) for untrusted input
+    while (1) {
+        match (line_reader::next_growing(mut reader, view_mut(scratch), mut line)) {
+            case Line(n, _) {
+                if (n > 0 && bytes_read(line, 0) == 35) {
+                    if (io::write_line(io::STDOUT, "comment") < 0) { return 1; }
+                }
+            }
+            case End() { return 0; }
+            case Failed(_) {
+                io::write_line(io::STDERR, "input stopped before a complete line");
+                return 1;
+            }
+        }
+    }
+    return 1;
+}
+```
+
+A filter that forwards the **whole** line currently needs a full intentional
+copy when using `bytes_copy_to`, or per-byte reads when using a fixed smaller
+output window. Neither is the target ordinary full-line API. If the benchmark
+or a real consumer needs scalable forwarding, prefer a narrow
+`bytes_copy_range_to(owner, offset, dst)` (bounds checked, short copy or
+explicit status, no escaped view) and a reusable small output window. It
+can be added separately after demonstrating the bottleneck. A compiler
+checked scoped slice is another possible follow-up, but it is not required
+by this reader or assumed available; do not “temporarily” expose a naked view.
+
+## Acceptance matrix
+
+`verify_bench.py` builds the fixed compatibility probe via the public
+`zincar build --safe --opt` command. Independent Python framing describes
+expected bytes, not the reader's internal buffers. It checks binary/NUL
+input, no synthesized EOF record, split CRLF at 8 KiB, exact fixed boundary
+with CRLF, bare CR at EOF, a 96 KiB record, failure without a partial record,
+and a real asynchronous pipe that must emit before EOF/remaining input.
+Digest mode verifies bytes at both ends of each record, count and ending
+without performing a write per record.
+
+When phase 2 lands, pass its same-protocol executable via `--candidate`.
+It must support `--frames`, `--digest`, plus `--frames-limit` (8192-byte
+owner cap) and `--frames-zero` (0 byte). Verify common framing, live pipe
+handshake, lines longer than fixed maximum, blank records under cap 0,
+exact cap CRLF, zero-cap EOF bare CR, and no partial or subsequent output
+on a rejected record. Also add executable internal regressions:
+
+- Read return sequences with EINTR before first successful refill, between a
+  CR and LF, and before EOF; both policies retry without miscounting.
+  Inject these return values deterministically in IR, and retain actual
+  native pipe tests. Add a real POSIX signal-interrupted read only if
+  reliable on supported POSIX hosts; do not require POSIX signals on Windows.
+- Inject allocator failure during growth of a **later** fragment on a pipe,
+  after successful earlier records. Check sticky errno, zero logical
+  payload, no subsequent input read, no truncated record, and cleanup.
+  Do not induce host OOM. For arbitrary I/O-error and limit tests verify
+  sticky state and prior delivered records, not just the process exit code.
+- Count allocator calls via IR host interception: one reusable buffer, first
+  line grows, equal/smaller following records allocate zero; buffer ceiling
+  and invalid-input rejections perform no hidden allocations. Tag peak
+  allocation during resize separately from steady state; process RSS does
+  not prove the absence of allocations.
+- Compare fixed and growing outputs against the same byte oracle (including
+  actual short-read split cases) on installed native Windows and POSIX.
+  Execute the unmodified fixed-reader tests and cross-target compilation,
+  run normal native and `--safe --opt` for new entry points, and run
+  original-seed cold self-bootstrap. Report any backend not executed.
+
+## Fixed baseline (current repository only)
+
+```sh
+python3 -I -B experiments/growing-line-reader/verify_bench.py
+# Later, with an actual candidate binary from the same checkout/options:
+python3 -I -B experiments/growing-line-reader/verify_bench.py --candidate /path/to/growing-probe
+```
+
+On an Apple Silicon Mac, the fixed baseline at
+`10bf0ed182ed1060d3c06dd448980ea7ad0e2807` executed the oracle and live pipe
+checks. Same native `--safe --opt`, input file on stdin, one digest per
+run, 16 MiB per case, five timed runs after warm-up:
+
+| Shift of input shape | Fixed baseline |
+| --- | ---: |
+| 64-byte LF records | 449.6 MiB/s |
+| Mixed records, up to 96 KiB | 560.9 MiB/s |
+
+These rates include the process and scanner/digest, not writing the whole
+output. The harness alternates fixed/candidate execution when both exist.
+Report long records beyond the fixed capacity as a separate growing-only
+workload; a rejection is not comparable throughput. In the real candidate
+run, record workstation, compiler revision/options, median time, peak RSS
+(measure per execution, not cumulative shell child maximum), and exact
+allocation counts. No growing-reader measurements, native Linux/Windows
+execution, or allocation claims were made in this baseline-only pass.

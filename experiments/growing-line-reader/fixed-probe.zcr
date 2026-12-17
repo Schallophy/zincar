@@ -1,0 +1,63 @@
+// Compatibility reference for the growing-reader acceptance. This is a
+// consumer of the current fixed API, not a second implementation of framing.
+import "../../lib/line_reader.zcr";
+import "std:args";
+import "std:io";
+
+fn emit_pair(a: i64, b: i64) i64 {
+    var digits: [16]u8 = [48,49,50,51,52,53,54,55,56,57,97,98,99,100,101,102];
+    var header: [32]u8 = [];
+    for (var i = 0; i < 16; i = i + 1) {
+        let shift = 4 * (15 - i);
+        header[i] = digits[(a >> shift) & 15];
+        header[i + 16] = digits[(b >> shift) & 15];
+    }
+    return io::write_all(io::STDOUT, view_mut(header));
+}
+
+fn mix(digest: i64, n: i64, ending: i64, first: i64, last: i64) i64 {
+    return (digest * 31 + n * 3 + ending * 7 + first * 11 + last * 13) & 2147483647;
+}
+
+fn main() i64 {
+    let mode = args::get(1);
+    if (args::count() != 2 || (mode != "--frames" && mode != "--digest")) {
+        io::write_line(io::STDERR, "expected --frames or --digest");
+        return 64;
+    }
+    let frames = mode == "--frames";
+    var reader = line_reader::init(io::STDIN);
+    var scratch: [8192]u8 = [];
+    var payload: [262144]u8 = [];
+    var count = 0;
+    var digest = 0;
+    while (1) {
+        match (line_reader::next(mut reader, view_mut(scratch), view_mut(payload))) {
+            case Line(n, ending) {
+                if (frames) {
+                    if (emit_pair(ending, n) < 0) { return 3; }
+                    if (io::write_all(io::STDOUT, view_mut(payload)[0..n]) < 0) { return 3; }
+                } else {
+                    var first = 0;
+                    var last = 0;
+                    if (n > 0) { first = payload[0]; last = payload[n - 1]; }
+                    digest = mix(digest, n, ending, first, last);
+                }
+                count = count + 1;
+            }
+            case End() {
+                if (!frames && emit_pair(count, digest) < 0) { return 3; }
+                return 0;
+            }
+            case Overlong() {
+                io::write_line(io::STDERR, "record exceeds capacity");
+                return 2;
+            }
+            case Failed(_) {
+                io::write_line(io::STDERR, "read failed");
+                return 3;
+            }
+        }
+    }
+    return 3;
+}
