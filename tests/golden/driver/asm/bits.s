@@ -1,3 +1,6 @@
+.intel_syntax noprefix
+.text
+.globl _start
 _start:
     mov r12, rsp
     mov eax, 9

@@ -1,3 +1,6 @@
+.intel_syntax noprefix
+.text
+.globl _start
 _start:
     mov r12, rsp
     mov eax, 9
@@ -46,7 +49,7 @@ zcr_strlen_L3:
     add rax, rcx
     mov [rbp-32], rax
     mov rax, [rbp-32]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-40], rax
     mov rax, [rbp-40]
     mov rcx, 0
@@ -181,7 +184,7 @@ zcr_eprintln:
     call zcr_eprint
     mov rax, 2
     mov [rbp-16], rax
-    mov rax, .str0
+    movabs rax, OFFSET .str0
     mov [rbp-24], rax
     mov rax, 1
     mov [rbp-32], rax
@@ -418,14 +421,14 @@ zcr_strncmp_L2:
     add rax, rcx
     mov [rbp-48], rax
     mov rax, [rbp-48]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-56], rax
     mov rax, [rbp-16]
     mov rcx, [rbp-32]
     add rax, rcx
     mov [rbp-64], rax
     mov rax, [rbp-64]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-72], rax
     mov rax, [rbp-56]
     mov rcx, [rbp-72]
@@ -490,7 +493,7 @@ zcr_memcpy_L2:
     add rax, rcx
     mov [rbp-56], rax
     mov rax, [rbp-56]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-64], rax
     mov rax, [rbp-48]
     mov rcx, [rbp-64]
@@ -570,14 +573,14 @@ zcr_strcmp_L2:
     add rax, rcx
     mov [rbp-40], rax
     mov rax, [rbp-40]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-48], rax
     mov rax, [rbp-16]
     mov rcx, [rbp-24]
     add rax, rcx
     mov [rbp-56], rax
     mov rax, [rbp-56]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-64], rax
     mov rax, [rbp-48]
     mov rcx, [rbp-64]
@@ -859,7 +862,7 @@ zcr_str_concat_L0:
     jne zcr_str_concat_L1
     jmp zcr_str_concat_L2
 zcr_str_concat_L1:
-    mov rax, .str1
+    movabs rax, OFFSET .str1
     mov [rbp-80], rax
     mov rdi, [rbp-80]
     call zcr_eprint
@@ -934,7 +937,7 @@ zcr_str_concat3_L0:
     jne zcr_str_concat3_L1
     jmp zcr_str_concat3_L2
 zcr_str_concat3_L1:
-    mov rax, .str1
+    movabs rax, OFFSET .str1
     mov [rbp-104], rax
     mov rdi, [rbp-104]
     call zcr_eprint
@@ -1006,7 +1009,7 @@ zcr_str_append_L0:
     jne zcr_str_append_L1
     jmp zcr_str_append_L2
 zcr_str_append_L1:
-    mov rax, .str1
+    movabs rax, OFFSET .str1
     mov [rbp-64], rax
     mov rdi, [rbp-64]
     call zcr_eprint
@@ -1073,7 +1076,7 @@ zcr_str_put_dec_L1:
     jne zcr_str_put_dec_L3
     jmp zcr_str_put_dec_L4
 zcr_str_put_dec_L3:
-    mov rax, .str1
+    movabs rax, OFFSET .str1
     mov [rbp-88], rax
     mov rdi, [rbp-88]
     call zcr_eprint
@@ -1158,7 +1161,7 @@ zcr_str_put_dec_L7:
     jne zcr_str_put_dec_L8
     jmp zcr_str_put_dec_L9
 zcr_str_put_dec_L8:
-    mov rax, .str1
+    movabs rax, OFFSET .str1
     mov [rbp-176], rax
     mov rdi, [rbp-176]
     call zcr_eprint
@@ -1309,14 +1312,14 @@ zcr_str_eq_L12:
     add rax, rcx
     mov [rbp-88], rax
     mov rax, [rbp-88]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-96], rax
     mov rax, [rbp-16]
     mov rcx, [rbp-72]
     add rax, rcx
     mov [rbp-104], rax
     mov rax, [rbp-104]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-112], rax
     mov rax, [rbp-96]
     mov rcx, [rbp-112]
@@ -1436,14 +1439,14 @@ zcr_str_cmp_L8:
     add rax, rcx
     mov [rbp-72], rax
     mov rax, [rbp-72]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-80], rax
     mov rax, [rbp-16]
     mov rcx, [rbp-56]
     add rax, rcx
     mov [rbp-88], rax
     mov rax, [rbp-88]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-96], rax
     mov rax, [rbp-80]
     mov rcx, [rbp-96]
@@ -1516,7 +1519,7 @@ zcr_str_starts_L1:
     ret
 zcr_str_starts_L2:
     mov rax, [rbp-16]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-32], rax
     mov rax, [rbp-32]
     mov rcx, 0
@@ -1566,7 +1569,7 @@ zcr_str_starts_L8:
     add rax, rcx
     mov [rbp-72], rax
     mov rax, [rbp-72]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-80], rax
     mov rax, [rbp-80]
     mov rcx, 0
@@ -1589,7 +1592,7 @@ zcr_str_starts_L11:
     add rax, rcx
     mov [rbp-96], rax
     mov rax, [rbp-96]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-104], rax
     mov rax, [rbp-104]
     mov rcx, [rbp-80]
@@ -1642,7 +1645,7 @@ zcr_str_find_L1:
     ret
 zcr_str_find_L2:
     mov rax, [rbp-16]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-32], rax
     mov rax, [rbp-32]
     mov rcx, 0
@@ -1689,7 +1692,7 @@ zcr_str_find_L7:
     add rax, rcx
     mov [rbp-72], rax
     mov rax, [rbp-72]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-80], rax
     mov rax, [rbp-80]
     mov rcx, 0
@@ -1718,7 +1721,7 @@ zcr_str_find_L11:
     add rax, rcx
     mov [rbp-112], rax
     mov rax, [rbp-112]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-120], rax
     mov rax, [rbp-120]
     mov rcx, 0
@@ -1745,7 +1748,7 @@ zcr_str_find_L14:
     add rax, rcx
     mov [rbp-144], rax
     mov rax, [rbp-144]
-    movzx rax, byte [rax]
+    movzx rax, byte ptr [rax]
     mov [rbp-152], rax
     mov rax, [rbp-152]
     mov rcx, [rbp-120]
@@ -1797,7 +1800,7 @@ zcr_println:
     call zcr_write_n
     mov rax, 1
     mov [rbp-32], rax
-    mov rax, .str0
+    movabs rax, OFFSET .str0
     mov [rbp-40], rax
     mov rax, 1
     mov [rbp-48], rax
@@ -1810,296 +1813,59 @@ zcr_println:
     pop rbp
     ret
 
-count_lines:
-    push rbp
-    mov rbp, rsp
-    sub rsp, 64
-    mov [rbp-8], rdi
-    mov [rbp-16], rsi
-count_lines_L0:
-    mov rax, 0
-    mov [rbp-24], rax
-    mov rax, 0
-    mov [rbp-32], rax
-    jmp count_lines_L1
-count_lines_L1:
-    mov rax, [rbp-24]
-    mov rcx, [rbp-16]
-    cmp rax, rcx
-    setl al
-    movzx rax, al
-    mov [rbp-40], rax
-    mov rax, [rbp-40]
-    test rax, rax
-    jne count_lines_L2
-    jmp count_lines_L3
-count_lines_L2:
-    mov rax, [rbp-8]
-    mov rcx, [rbp-24]
-    add rax, rcx
-    mov [rbp-48], rax
-    mov rax, [rbp-48]
-    movzx rax, byte [rax]
-    mov [rbp-56], rax
-    mov rax, [rbp-56]
-    mov rcx, 10
-    cmp rax, rcx
-    sete al
-    movzx rax, al
-    mov [rbp-64], rax
-    mov rax, [rbp-64]
-    test rax, rax
-    jne count_lines_L4
-    jmp count_lines_L5
-count_lines_L4:
-    mov rax, [rbp-32]
-    mov rcx, 1
-    add rax, rcx
-    mov [rbp-32], rax
-count_lines_L5:
-    mov rax, [rbp-24]
-    mov rcx, 1
-    add rax, rcx
-    mov [rbp-24], rax
-    jmp count_lines_L1
-count_lines_L3:
-    mov rax, [rbp-32]
-    mov rsp, rbp
-    pop rbp
-    ret
-
-is_space:
-    push rbp
-    mov rbp, rsp
-    sub rsp, 48
-    mov [rbp-8], rdi
-is_space_L0:
-    mov rax, [rbp-8]
-    mov rcx, 32
-    cmp rax, rcx
-    sete al
-    movzx rax, al
-    mov [rbp-16], rax
-    mov rax, [rbp-16]
-    test rax, rax
-    jne is_space_L1
-    jmp is_space_L2
-is_space_L1:
-    mov rax, 1
-    mov rsp, rbp
-    pop rbp
-    ret
-is_space_L2:
-    mov rax, [rbp-8]
-    mov rcx, 10
-    cmp rax, rcx
-    sete al
-    movzx rax, al
-    mov [rbp-24], rax
-    mov rax, [rbp-24]
-    test rax, rax
-    jne is_space_L3
-    jmp is_space_L4
-is_space_L3:
-    mov rax, 1
-    mov rsp, rbp
-    pop rbp
-    ret
-is_space_L4:
-    mov rax, [rbp-8]
-    mov rcx, 9
-    cmp rax, rcx
-    sete al
-    movzx rax, al
-    mov [rbp-32], rax
-    mov rax, [rbp-32]
-    test rax, rax
-    jne is_space_L5
-    jmp is_space_L6
-is_space_L5:
-    mov rax, 1
-    mov rsp, rbp
-    pop rbp
-    ret
-is_space_L6:
-    mov rax, [rbp-8]
-    mov rcx, 13
-    cmp rax, rcx
-    sete al
-    movzx rax, al
-    mov [rbp-40], rax
-    mov rax, [rbp-40]
-    test rax, rax
-    jne is_space_L7
-    jmp is_space_L8
-is_space_L7:
-    mov rax, 1
-    mov rsp, rbp
-    pop rbp
-    ret
-is_space_L8:
-    mov rax, 0
-    mov rsp, rbp
-    pop rbp
-    ret
-
-count_words:
-    push rbp
-    mov rbp, rsp
-    sub rsp, 80
-    mov [rbp-8], rdi
-    mov [rbp-16], rsi
-count_words_L0:
-    mov rax, 0
-    mov [rbp-24], rax
-    mov rax, 0
-    mov [rbp-32], rax
-    mov rax, 0
-    mov [rbp-40], rax
-    jmp count_words_L1
-count_words_L1:
-    mov rax, [rbp-24]
-    mov rcx, [rbp-16]
-    cmp rax, rcx
-    setl al
-    movzx rax, al
-    mov [rbp-48], rax
-    mov rax, [rbp-48]
-    test rax, rax
-    jne count_words_L2
-    jmp count_words_L3
-count_words_L2:
-    mov rax, [rbp-8]
-    mov rcx, [rbp-24]
-    add rax, rcx
-    mov [rbp-56], rax
-    mov rax, [rbp-56]
-    movzx rax, byte [rax]
-    mov [rbp-64], rax
-    mov rdi, [rbp-64]
-    call is_space
-    mov [rbp-72], rax
-    mov rax, [rbp-72]
-    test rax, rax
-    jne count_words_L4
-    jmp count_words_L5
-count_words_L4:
-    mov rax, 0
-    mov [rbp-40], rax
-    jmp count_words_L6
-count_words_L5:
-    mov rax, [rbp-40]
-    mov rcx, 0
-    cmp rax, rcx
-    sete al
-    movzx rax, al
-    mov [rbp-80], rax
-    mov rax, [rbp-80]
-    test rax, rax
-    jne count_words_L7
-    jmp count_words_L8
-count_words_L7:
-    mov rax, [rbp-32]
-    mov rcx, 1
-    add rax, rcx
-    mov [rbp-32], rax
-    mov rax, 1
-    mov [rbp-40], rax
-count_words_L8:
-count_words_L6:
-    mov rax, [rbp-24]
-    mov rcx, 1
-    add rax, rcx
-    mov [rbp-24], rax
-    jmp count_words_L1
-count_words_L3:
-    mov rax, [rbp-32]
-    mov rsp, rbp
-    pop rbp
-    ret
-
 main:
     push rbp
     mov rbp, rsp
-    sub rsp, 65648
-main_L0:
-    lea rax, [rbp-65640]
+    sub rsp, 112
+    movabs rax, OFFSET .str2
     mov [rbp-8], rax
-    mov rax, .str2
+    mov rdi, [rbp-8]
+    call zcr_println
+    movabs rax, OFFSET .str3
     mov [rbp-16], rax
-    mov rax, 65536
-    mov [rbp-24], rax
     mov rdi, [rbp-16]
-    mov rsi, [rbp-8]
-    mov rdx, [rbp-24]
-    call zcr_readfile
-    mov [rbp-32], rax
-    mov rax, [rbp-32]
-    mov rcx, 0
-    cmp rax, rcx
-    setl al
-    movzx rax, al
-    mov [rbp-40], rax
-    mov rax, [rbp-40]
-    test rax, rax
-    jne main_L1
-    jmp main_L2
-main_L1:
-    mov rax, .str3
-    mov [rbp-48], rax
-    mov rdi, [rbp-48]
-    call zcr_eprintln
+    call zcr_print
     mov rax, 1
-    mov rsp, rbp
-    pop rbp
-    ret
-main_L2:
-    mov rax, [rbp-32]
-    mov rcx, 65536
-    cmp rax, rcx
-    setg al
-    movzx rax, al
+    mov rcx, 1
+    add rax, rcx
+    mov [rbp-24], rax
+    mov rdi, [rbp-24]
+    call zcr_putn
+    mov rax, 1
+    mov [rbp-32], rax
+    movabs rax, OFFSET .str0
+    mov [rbp-40], rax
+    mov rax, 1
+    mov [rbp-48], rax
+    mov rdi, [rbp-32]
+    mov rsi, [rbp-40]
+    mov rdx, [rbp-48]
+    mov rax, 1
+    syscall
     mov [rbp-56], rax
-    mov rax, [rbp-56]
-    test rax, rax
-    jne main_L3
-    jmp main_L4
-main_L3:
-    mov rax, .str4
+    movabs rax, OFFSET .str4
     mov [rbp-64], rax
     mov rdi, [rbp-64]
-    call zcr_eprintln
-    mov rax, 1
-    mov rsp, rbp
-    pop rbp
-    ret
-main_L4:
-    mov rdi, [rbp-32]
-    call zcr_putn
-    mov rax, .str5
+    call zcr_print
+    movabs rax, OFFSET .str5
     mov [rbp-72], rax
     mov rdi, [rbp-72]
-    call zcr_print
-    mov rdi, [rbp-8]
-    mov rsi, [rbp-32]
-    call count_lines
+    call zcr_strlen
     mov [rbp-80], rax
     mov rdi, [rbp-80]
     call zcr_putn
-    mov rax, .str6
+    mov rax, 1
     mov [rbp-88], rax
-    mov rdi, [rbp-88]
-    call zcr_print
-    mov rdi, [rbp-8]
-    mov rsi, [rbp-32]
-    call count_words
+    movabs rax, OFFSET .str0
     mov [rbp-96], rax
-    mov rdi, [rbp-96]
-    call zcr_putn
-    mov rax, .str7
+    mov rax, 1
     mov [rbp-104], rax
-    mov rdi, [rbp-104]
-    call zcr_println
+    mov rdi, [rbp-88]
+    mov rsi, [rbp-96]
+    mov rdx, [rbp-104]
+    mov rax, 1
+    syscall
+    mov [rbp-112], rax
     mov rax, 0
     mov rsp, rbp
     pop rbp
@@ -2107,18 +1873,14 @@ main_L4:
 
 .data
 .str0:
-    .ascii "\n\x00"
+    .ascii "\n\000"
 .str1:
-    .ascii "zincar: string buffer overflow\n\x00"
+    .ascii "zincar: string buffer overflow\n\000"
 .str2:
-    .ascii "README.md\x00"
+    .ascii "hello, zincar\000"
 .str3:
-    .ascii "read failed: README.md\x00"
+    .ascii "1 + 1 = \000"
 .str4:
-    .ascii "README.md: file too large (limit 64 KiB)\x00"
+    .ascii "zcr_strlen(\"abcd\") = \000"
 .str5:
-    .ascii " bytes, \x00"
-.str6:
-    .ascii " lines, \x00"
-.str7:
-    .ascii " words\x00"
+    .ascii "abcd\000"

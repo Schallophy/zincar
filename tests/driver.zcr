@@ -2,10 +2,11 @@
 //
 // Replaces tests/driver.sh.
 //
-//   1. .zcr -> .cas and --emit=ir against golden;
+//   1. .zcr -> standard Linux .s and --emit=ir against golden;
 //   2. diagnostics: golden, with the scratch directory normalized to <TMP>;
 //   3. capacity limits: golden diagnostics + a golden assembly hash;
-//   4. self-host: zincar1 -> zincar2 -> zincar3, all three binaries identical.
+//   4. self-host via the low-level assembler protocol: zincar1 -> zincar2 -> zincar3,
+//      all three binaries identical.
 
 include "lib/suite.zcr";
 
@@ -251,13 +252,28 @@ fn main(hp, sp) i64 {
     put64(examples + 40, "examples/sum.zcr");
     put64(examples + 48, "examples/wc.zcr");
 
-    let caspath = alloc(1024);
+    let asmpath = alloc(1024);
     let irpath = alloc(1024);
     let gold = alloc(1024);
     let basep = alloc(256);
     let av = alloc(6 * 8);
 
-    tst_out("[2/6] Artifacts: .zcr -> .cas against golden (linux-x86_64)\n");
+    tst_out("[2/6] Artifacts: standard .s against golden and native assembly (linux-x86_64)\n");
+    let image = alloc(1024);
+    tst_path(image, scratch, "artifact-elf");
+    // Keep the wc result independent of edits to the repository README.
+    let artifactdir = alloc(1024);
+    tst_path(artifactdir, scratch, "artifact-input");
+    let readme = alloc(1024);
+    tst_path(readme, artifactdir, "README.md");
+    sys_mkdir(artifactdir, 448);
+    if (tst_write_str(readme, "one two\nthree\n", env) != 0) {
+        tst_bad(st, "cannot write the wc artifact input");
+        return tst_summary(st, "S3I");
+    }
+    let exits = alloc(7);
+    put8(exits, 42); put8(exits + 1, 55); put8(exits + 2, 21);
+    put8(exits + 3, 0); put8(exits + 4, 7); put8(exits + 5, 45); put8(exits + 6, 0);
     var i = 0;
     while (i < 7) {
         let file = get64(examples + i * 8);
@@ -267,16 +283,17 @@ fn main(hp, sp) i64 {
         zcr_memcpy(basep, b, bn);
         put8(basep + bn, 0);
 
-        var p = tst_append(caspath, 0, scratch);
-        put8(caspath + p, 47); p = p + 1;
-        p = tst_append(caspath, p, basep);
-        p = tst_append(caspath, p, ".cas");
-        put8(caspath + p, 0);
+        var p = tst_append(asmpath, 0, scratch);
+        put8(asmpath + p, 47); p = p + 1;
+        p = tst_append(asmpath, p, basep);
+        p = tst_append(asmpath, p, ".s");
+        put8(asmpath + p, 0);
 
         put64(av + 0, z1);
         put64(av + 8, file);
         put64(av + 16, lflag);
-        put64(av + 24, 0);
+        put64(av + 24, "--emit=elf-asm");
+        put64(av + 32, 0);
         let r = tst_capture(av, env, buf, IR_CAP - 1);
         if (tst_code(r) != 0) {
             tst_out("  \x1b[31m✗\x1b[0m ");
@@ -286,18 +303,38 @@ fn main(hp, sp) i64 {
             tst_out("\n");
             put64(st + 8, get64(st + 8) + 1);
         } else {
-            if (tst_write_n(caspath, buf, tst_len(r), env) != 0) {
+            if (tst_write_n(asmpath, buf, tst_len(r), env) != 0) {
                 tst_bad(st, "cannot write the assembly");
             } else {
                 var g = tst_append(gold, 0, "tests/golden/driver/asm/");
                 g = tst_append(gold, g, basep);
-                g = tst_append(gold, g, ".cas");
+                g = tst_append(gold, g, ".s");
                 put8(gold + g, 0);
                 let label = alloc(256);
                 var lp = tst_append(label, 0, basep);
-                lp = tst_append(label, lp, ".cas");
+                lp = tst_append(label, lp, ".s");
                 put8(label + lp, 0);
-                dv_cmp_file(st, label, caspath, gold, env, upd, gbuf, 1048575, rbuf, IR_CAP - 1);
+                dv_cmp_file(st, label, asmpath, gold, env, upd, gbuf, 1048575, rbuf, IR_CAP - 1);
+                put64(av + 0, zas);
+                put64(av + 8, asmpath);
+                put64(av + 16, lflag);
+                put64(av + 24, 0);
+                if (tst_output(av, env, image) != 0 || tst_chmod_x(image) != 0) {
+                    tst_bad(st, "cannot assemble the standard .s artifact");
+                } else if (zcr_strcmp(target, "linux-x86_64") == 0) {
+                    var expected = "";
+                    if (i == 3) { expected = "hello, zincar\n1 + 1 = 2\nzcr_strlen(\"abcd\") = 4\n"; }
+                    if (i == 6) { expected = "14 bytes, 2 lines, 3 words\n"; }
+                    put64(av + 0, image);
+                    put64(av + 8, 0);
+                    let rr = tst_capture_all_in(av, artifactdir, env, buf, IR_CAP - 1);
+                    if (tst_code(rr) == get8(exits + i) &&
+                        tst_eq(buf, tst_len(rr), expected, zcr_strlen(expected))) {
+                        tst_ok(st, "standard .s artifact runs as expected");
+                    } else {
+                        tst_bad(st, "standard .s artifact output or exit code differs");
+                    }
+                }
             }
         }
         i = i + 1;
