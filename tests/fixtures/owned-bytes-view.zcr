@@ -1,0 +1,66 @@
+import "std:json";
+import "std:io";
+
+fn first(src: scoped []u8) i64 {
+    if (len(src) == 0) { return -1; }
+    return src[0];
+}
+
+fn nested(src: scoped []u8) i64 {
+    return first(src[1..len(src)]);
+}
+
+fn mutate(out: mut owned_bytes, src: scoped []u8) i64 {
+    if (len(src) == 0) { return -1; }
+    return bytes_write(out, 0, src[0]);
+}
+
+fn transform(src: scoped []u8) i64 {
+    let root = json::parse(src);
+    if (root.kind != json::T_OBJECT) { return 1; }
+    var it: [64]u8 = [];
+    if (json::iter_init(src, root, view_mut(it)) != 0) { return 2; }
+    let item = json::iter_next(src, view_mut(it));
+    if (!json::string_eq(src, item, "Ada") || !json::string_eq(src, json::iter_key(view_mut(it)), "name")) {
+        return 3;
+    }
+    let more = json::iter_next(src, view_mut(it));
+    if (more.kind != json::T_TRUE || json::iter_next(src, view_mut(it)).kind != json::T_END) { return 4; }
+    if (nested(src) != 34) { return 5; }
+    var st = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
+    var seen: [32]u8 = [];
+    var kind: [32]u8 = [];
+    var want: [32]u8 = [];
+    var dest: [128]u8 = [];
+    if (json::writer_init_buffer(mut st, view_mut(seen), view_mut(kind), view_mut(want), view_mut(dest), 0)) {
+        return 6;
+    }
+    if (json::write_value(mut st, view_mut(seen), view_mut(kind), view_mut(want), view_mut(dest), -1, src, root)) {
+        return 7;
+    }
+    if (json::writer_finish(mut st, view_mut(dest), -1)) { return 8; }
+    let n = json::writer_used(mut st);
+    if (n != len(src)) { return 9; }
+    var i = 0;
+    while (i < n) {
+        if (dest[i] != src[i]) { return 10; }
+        i = i + 1;
+    }
+    if (io::write_all(io::STDOUT, src[0..n]) != n) { return 11; }
+    return 0;
+}
+
+fn main() i64 {
+    let line = owned_bytes();
+    let other = owned_bytes();
+    var initial: [1]u8 = [0];
+    if (bytes_append(other, initial) || first(bytes_view(line)) != -1) { return 12; }
+    let doc: []u8 = "{\"name\":\"Ada\",\"ok\":true}";
+    if (bytes_append(line, doc)) { return 13; }
+    if (mutate(mut other, bytes_view(line)) || bytes_read(other, 0) != 123) { return 14; }
+    let status = transform(bytes_view(line));
+    if (status) { return status; }
+    if (bytes_reserve(line, 4096) || bytes_read(line, 0) != 123) { return 15; }
+    bytes_release(line);
+    return 42;
+}

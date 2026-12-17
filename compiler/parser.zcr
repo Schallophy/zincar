@@ -1084,6 +1084,7 @@ const AST_DEFER = 47;
 const AST_BORROW_MUT = 51;
 const PARAM_BORROW_MUT = 2;
 const PARAM_BORROW_BYTES = 3;
+const PARAM_SCOPED_BYTES = 4;
 
 // Contextual spelling: an ordinary call, binding or assignment named defer
 // stays ordinary. Qualified call heads have been compacted by mod_resolve.
@@ -1594,6 +1595,13 @@ fn c_signature_type(p, binder, kind) {
 }
 
 fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
+    let scoped = tk_is_text(tk(p, 0), "scoped") && at_op1(p, "[");
+    if (scoped) {
+        if (decl_kind != 2 || uns || binder || tk_is_text(nt, "main")) {
+            param_error(p, pt, "a scoped byte view requires an ordinary safe non-entry Zincar function");
+        }
+        adv(p);
+    }
     var borrow_mut = 0;
     if (tk_is_text(tk(p, 0), "mut") &&
         (tk_kind(tk(p, 1)) == 3 || at_op1(p, "*") || at_op1(p, "["))) {
@@ -1620,6 +1628,10 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
             param_error(p, pt, "mutable borrow parameters require an ordinary safe Zincar function");
         }
         put64(pn + 56, PARAM_BORROW_MUT);
+    }
+    if (scoped) {
+        if (code != 261) { param_error(p, pt, "a scoped byte view must be scoped []u8"); }
+        put64(pn + 56, PARAM_SCOPED_BYTES);
     }
     enum_check_public_signature(p, nt, code);
     put64(pn + 48, code);
@@ -2119,6 +2131,7 @@ fn ast_dump(p, n, nl) {
             } else if (get64(q + 48) != 0) {
                 ob(p, ": ");
                 if (get64(q + 56) == PARAM_BORROW_MUT) { ob(p, "mut "); }
+                if (get64(q + 56) == PARAM_SCOPED_BYTES) { ob(p, "scoped "); }
                 dump_type(p, get64(q + 48));
             }
             first = 0;
