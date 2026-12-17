@@ -131,6 +131,39 @@ automatic disk fallback. The kernel write-denial sandbox is an acceptance
 fixture, not a restriction imposed on user scripts: normal programs remain
 free to perform their requested file I/O.
 
+## Linux AArch64 cross-installed tools
+
+Linux AArch64 uses the same anonymous, sealed ELF execution as x86-64, but
+its native compiler, assembler and explicit-build driver come from a
+version-matched **cross-built package**. Native frozen-seed replay,
+`tools/bootstrap.py --install`, and the source-based full suite are not
+implemented on Linux AArch64.
+
+For a trusted package, build from an exact checkout on a supported build
+host, transfer the directory, then stage it on Linux AArch64 from the same
+checkout (which must not already have a `.build` directory):
+
+```sh
+# On the supported cross-build host:
+python3 -I -B tests/linux_aarch64_cross.py package /path/to/zincar-arm64
+# On the matching target checkout on Linux AArch64:
+python3 -I -B tools/jit_linux.py --install-cross /path/to/zincar-arm64
+./bin/zincar run ./script.zcr -- arg
+```
+
+The package's manifest ties the ARM64 native binaries to the compiler,
+assembler, and launcher inputs, and installation rejects differing hashes
+or wrong ELF architectures. A manifest is not a signature; obtain the
+package from a trusted builder. It does not make arbitrary script code
+sandboxed. LLVM and stack guards are not enabled by Linux ARM64 JIT.
+`run --native` remains an explicit disk-writing alternative using the
+installed `mkexe`.
+
+The scoped Linux AArch64 pilot transfers tools built on Linux x86-64 to a
+native Linux AArch64 runner in the same run, then runs the public installed
+JIT acceptance under OS filesystem write denial. It does not rely on
+QEMU or claim native source bootstrap.
+
 ## Inventory of changed test/tool call sites
 
 The existing native-run tests and gates now select the legacy path explicitly:
