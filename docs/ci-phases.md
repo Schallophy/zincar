@@ -55,3 +55,15 @@ rather than deleting an existing work cache.
 The visible normal-PR check names are `Linux x86-64`, `macOS arm64`,
 `macOS x86-64` and `Windows x64` in the `Zincar CI` workflow. Individual acceptance phases
 and supplements remain identifiable as steps within each check.
+
+
+## Optional frozen-anchor comparison
+
+The [artifact pilot](frozen-anchor-artifacts.md) compares an ephemeral
+local artifact with a separate cold-source run on Linux x86-64, macOS
+arm64 and Windows x64. It runs when a PR changes the artifact
+producer/verifier or its two test files, or when
+`anchor_artifact_pilot` is enabled on a manual run. Intel macOS
+keeps its ordinary cold, installed and strict checks; only this optional
+comparison is not supported there. The pilot publishes nothing, shares
+no cache with other CI phases, and does not replace cold verification.

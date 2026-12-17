@@ -210,12 +210,7 @@ def native(pair, previous_wrapped):
     print((ROOT / "again.out").read_bytes().decode("ascii"), end="")
 
 
-def main():
-    if (sys.argv[1:] != ["--staged"] or not ROOT.name.startswith("zincar-cold-")
-            or (ROOT / ".git").exists()):
-        raise ValueError("use python tools/bootstrap.py --cold from the checkout")
-    if sys.platform != "win32":
-        raise ValueError("requires native Windows x64 Python")
+def frozen():
     chain = (ROOT / "bootstrap.lock").read_text(encoding="utf-8")
     entries = re.findall(r"^chain = (.+)$", chain, re.MULTILINE)
     transitions = re.findall(r"^windows_native_after = (.+)$", chain, re.MULTILINE)
@@ -250,18 +245,34 @@ def main():
               file=sys.stderr, flush=True)
         if name == transition:
             native_ready = True
+    if previous_wrapped:
+        raise ValueError("last anchor must support native Win64")
+    return pair
+
+
+def verify_current(pair, predecessor):
     print("Building current compiler and assembler directly as Win64", flush=True)
     start = perf_counter()
-    native(pair, previous_wrapped)
+    native(pair, False)
     print(f"Bootstrap timing: Win64 current tools and native verification "
           f"{(perf_counter() - start) * 1000:.0f} ms", file=sys.stderr, flush=True)
     check = runpy.run_path(str(ROOT / "tests/bootstrap_token_anchor.py"))
-    old = ROOT / "stages" / check["OLD"]
-    new = ROOT / "stages" / check["DYNAMIC"]
-    check["verify"](ROOT, "windows-x86_64", old / "main.exe", new / "main.exe", new / "as.exe")
+    check["verify"](ROOT, "windows-x86_64", predecessor, pair[0], pair[1])
     for gate in ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py"):
         subprocess.run([*PYTHON, "tools/" + gate, "windows-x86_64",
                         "bin/zincar1.exe", "bin/zincar-as.exe"], cwd=ROOT, check=True)
+
+
+
+def main():
+    if (sys.argv[1:] != ["--staged"] or not ROOT.name.startswith("zincar-cold-")
+            or (ROOT / ".git").exists()):
+        raise ValueError("use python tools/bootstrap.py --cold from the checkout")
+    if sys.platform != "win32":
+        raise ValueError("requires native Windows x64 Python")
+    pair = frozen()
+    check = runpy.run_path(str(ROOT / "tests/bootstrap_token_anchor.py"))
+    verify_current(pair, ROOT / "stages" / check["OLD"] / "main.exe")
 
 
 if __name__ == "__main__":
