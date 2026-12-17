@@ -32,9 +32,11 @@ python3 tools/bootstrap.py --install
 ./first; echo "$?"
 ```
 
-For programs that should report success, return `0` instead. To build and run
-in one command, use `./bin/zincar run first.zcr`. To display usage, use
-`./bin/zincar --help`.
+For programs that should report success, return `0` instead. On Apple Silicon
+macOS, `./bin/zincar run first.zcr` runs a single file through the installed
+native JIT without creating a cache or executable; on Linux use
+`./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
+display usage, use `./bin/zincar --help`. See [the installed JIT contract](jit-run.md).
 
 ### Windows x64
 
@@ -105,7 +107,9 @@ program without writing an executable.
 
 ## Tests and upgrades
 
-- **Linux/macOS:** list suites with `./bin/zincar test --list`. Run the strict
+- **Linux/macOS:** `python3 tools/bootstrap.py --install` builds and installs
+the compiler, assembler and, on Apple Silicon, the version-paired JIT tools.
+List suites with `./bin/zincar test --list`. Run the strict
   suite and trust checks with `./bin/zincar test -j 4 --strict --trust`.
   The full suite uses host developer tools such as Clang; see the repository's
   [workflows](../.github/workflows) and [macOS notes](../MAC.md).
