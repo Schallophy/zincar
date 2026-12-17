@@ -3,7 +3,9 @@
 All writes go to disposable directories. Publication fault tests also run
 on POSIX; actual cmd.exe and compiler execution require native Windows x64.
 """
+import contextlib
 import hashlib
+import io
 import os
 from pathlib import Path
 import runpy
@@ -11,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 import unittest
 from unittest import mock
 
@@ -133,64 +136,62 @@ class Publication(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "requires Windows x64")
     def test_checkout(self):
-        with tempfile.TemporaryDirectory(prefix="Zincar install ! ") as tmp:
-            root = Path(tmp)
+        parallel = os.environ.get("ZINCAR_WINDOWS_INSTALL_SERIAL") != "1"
+        workers = runpy.run_path(str(ROOT / "tests/windows_install_workers.py"))
+        with workers["scratch"]() as root, workers["scratch"]() as native:
             BOOT["stage_sources"](root, windows=True)
             cache = root / ".build/windows-x86_64"
             current = cache / "current"
             install = [sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"]
-            system32 = Path(os.environ["SystemRoot"]) / "System32"
-            cmd = [system32 / "cmd.exe", "/d", "/v:off", "/c", r"bin\zincar.cmd", "build"]
-            env = dict(os.environ, PATH=str(system32))
-            hello = ["examples/hello.zcr", "-o", "installed hello.exe"]
-
-            def build():
-                subprocess.run([*cmd, *hello], cwd=root, env=env, check=True)
-                return subprocess.check_output([root / hello[-1]], cwd=root, env=env)
-
             self.assertFalse(current.exists())
+            t0 = perf_counter()
             subprocess.run(install, cwd=root, check=True)
+            print(f"WINDOWS INSTALL PASS initial source install ({perf_counter()-t0:.3f}s)", flush=True)
             tag = current.read_text().strip()
             installed = tuple((cache / tag / name).read_bytes() for name in INSTALLED_TOOLS)
             self.assertEqual(key(installed), tag)
             self.assertFalse(any((root / "bin" / name).exists() for name in INSTALLED_TOOLS))
-            runpy.run_path(str(ROOT / "tests/jit_windows.py"))["exercise"](root, cache / tag, env)
-            expected = b'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n'
+
+            # Native selector/JIT probes mutate the installed generation; they
+            # cannot share it with core, cache, and the later recovery checks.
+            BOOT["stage_sources"](native, windows=True)
+            native_cache = native / ".build/windows-x86_64"
+            self.assertFalse((native_cache / "current").exists())
+            copied = BOOT["publish_windows"](native_cache, *installed)
+            self.assertEqual(copied.name, tag)
+            self.assertEqual(tuple((copied / name).read_bytes() for name in INSTALLED_TOOLS), installed)
+
+            workers["run_lanes"](Path(__file__).resolve(), {"core": root, "native": native},
+                                 parallel=parallel)
+            t0 = perf_counter()
+            self.verify_recovery(root)
+            print(f"WINDOWS INSTALL PASS original installation recovery ({perf_counter()-t0:.3f}s)",
+                  flush=True)
+
+    def verify_installed(self, root, role):
+        self.assertIn(role, ("core", "native"))
+        cache = root / ".build/windows-x86_64"
+        current = cache / "current"
+        system32 = Path(os.environ["SystemRoot"]) / "System32"
+        cmd = [system32 / "cmd.exe", "/d", "/v:off", "/c", r"bin\zincar.cmd", "build"]
+        env = dict(os.environ, PATH=str(system32))
+        hello = ["examples/hello.zcr", "-o", "installed hello.exe"]
+
+        def build():
+            subprocess.run([*cmd, *hello], cwd=root, env=env, check=True)
+            return subprocess.check_output([root / hello[-1]], cwd=root, env=env)
+
+        tag = current.read_text().strip()
+        installed = tuple((cache / tag / name).read_bytes() for name in INSTALLED_TOOLS)
+        self.assertEqual(key(installed), tag)
+        self.assertFalse(any((root / "bin" / name).exists() for name in INSTALLED_TOOLS))
+        expected = b'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n'
+
+        if role == "core":
             self.assertEqual(build(), expected)
-
-            # A previously installed two-tool generation still builds, and
-            # run explains how to add the missing installed JIT component.
-            try:
-                older = BOOT["publish_windows"](cache.resolve(), *installed[:2])
-                self.assertEqual(older.name, key(installed[:2]))
-                self.assertEqual(build(), expected)
-                absent = subprocess.run([*cmd[:-1], "run", "examples/hello.zcr"],
-                                        cwd=root, env=env, capture_output=True, timeout=30)
-                self.assertNotEqual(absent.returncode, 0)
-                self.assertIn(b"--install", absent.stderr)
-            finally:
-                current.write_bytes((tag + "\r\n").encode("ascii"))
-
             path = root / hello[-1]
             published = path.read_bytes()
             self.assertFalse([p for p in root.glob(path.name + ".*") if p.suffix != ".zincar-cache"])
-
-            # A legal hash need not contain f or begin with a specific
-            # digit. Exercise the selector with known complete copies of the
-            # installed pair under deterministic names, then restore current.
-            saved = current.read_bytes()
-            try:
-                for alias in (
-                    "0ab3e86c28b8dbaaea23a92dd33de2874dd3e594166cede53d625ba436220ddb",
-                    "1" * 64,
-                ):
-                    with self.subTest(selector_tag=alias):
-                        if alias != tag:
-                            shutil.copytree(cache / tag, cache / alias)
-                        current.write_bytes(alias.encode("ascii") + b"\r\n")
-                        self.assertEqual(build(), expected)
-            finally:
-                current.write_bytes(saved)
 
             # A failing compile must clean up its assembly and preserve the
             # last runnable image; the normal driver does not need an SDK.
@@ -353,84 +354,226 @@ class Publication(unittest.TestCase):
             generation = cache / current.read_text().strip()
             core["run_core"](root, cmd[:-1], env=env, compiler=generation / "zincar1.exe")
 
-            sb = runpy.run_path(str(ROOT / "tests/safe_buffer.py"))
-            sb["check_rejections"](root, [str(cc), "--target=windows-x86_64"],
-                                   raw_compiler=True, cwd=root, env=env)
-            for fixture in ("safe-buffer.zcr", "slice-u16.zcr"):
-                sb["run_ir"](root, cc, root / "tests/fixtures" / fixture, root,
-                             target="windows-x86_64", env=env)
-            print("PASS: Windows installed slice_copy native, IR and rejection cases")
+            return
 
-            bw = runpy.run_path(str(ROOT / "tests/borrow.py"))
-            bw["check_rejections"](root, [str(cc), "--target=windows-x86_64"],
-                                   raw_compiler=True, cwd=root, env=env)
-            for fixture in ("borrow-mut.zcr", "borrow-try.zcr"):
-                bw["run_ir"](root, cc, root / "tests/fixtures" / fixture, root,
-                             target="windows-x86_64", env=env)
-            print("PASS: Windows installed mutable borrow native, IR and rejection cases")
-
-            def verify_native_f64():
-                for name, argv, expected in (("typed", ["one", "two"], 42),
-                                               ("win64_words", ["one", "two"], 58)):
-                    fp_src = root / "f64-smoke.zcr"
-                    fp_exe = root / "f64-smoke.exe"
-                    shutil.copyfile(ROOT / "tests/fixtures/f64" / (name + ".zcr"), fp_src)
-                    for opt in ([], ["--opt"]):
-                        fp_build_args = [*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name, "--safe", *opt]
-                        subprocess.run(fp_build_args, cwd=root, env=env, capture_output=True, check=True)
-                        result = subprocess.run([fp_exe, *argv], cwd=root, env=env, capture_output=True)
-                        self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, b"", b""), result)
-                fp_src.write_bytes(b"fn main() i64{let p:u64=9218868437227405312;return i64_from_f64(f64_from_bits(p));}")
-                for opt in ([], ["--opt"]):
-                    subprocess.run([*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name, "--safe", *opt],
-                                   cwd=root, env=env, capture_output=True, check=True)
-                    result = subprocess.run([fp_exe], cwd=root, env=env, capture_output=True)
-                    self.assertEqual(result.returncode, 1, result)
-                    self.assertIn(b"i64_from_f64 out of range", result.stderr)
-                print("PASS: Windows source-installed native f64: registers, overflow slots, IEEE, and trapping")
-
-            verify_native_f64()
-
-            if os.environ.get("ZINCAR_TEST_COFF") == "1":
-                coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
-                coff["verify"](root, cache / tag / TOOLS[0], cache / tag / TOOLS[1])
-                hosted = runpy.run_path(str(ROOT / "tests/c_abi_windows.py"))
-                hosted["verify"](root, ROOT / "tests/fixtures/c-abi",
-                                 [*cmd[:-1], "emit-c-abi"], env)
-                strings = runpy.run_path(str(ROOT / "tests/c_abi_strings.py"))
-                clang_exe = shutil.which("clang.exe") or str(
-                    Path(os.environ["ProgramFiles"]) / "LLVM" / "bin" / "clang.exe")
-                with tempfile.TemporaryDirectory(prefix="zincar-c-abi-strings-win-") as sdir:
-                    strings["verify"](root, Path(sdir), [*cmd[:-1], "emit-c-abi"],
-                                      "windows-x86_64", clang_exe,
-                                      ["--target=x86_64-pc-windows-msvc"],
-                                      cwd=root, env=env,
-                                      fixtures=ROOT / "tests/fixtures/c-abi")
-
-            # Reproducibility gate: a benign seed edit fails before any build.
-            seed = root / "seed/main.zcr"
-            original = seed.read_bytes()
-            seed.write_bytes(original + b"\n")
-            rejected = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn(b"bootstrap seed pin mismatch: seed/main.zcr", rejected.stdout)
-            self.assertNotIn(b"Building seed from Python seed", rejected.stdout)
-            self.assertEqual(current.read_text().strip(), tag)
-            seed.write_bytes(original)
-
-            # Retry with a broken current compiler. A cached driver must neither
-            # mask this error nor lose its last working toolchain.
-            (root / "compiler/main.zcr").write_bytes(b"fn broken(\n")
-            failed = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn(b"Building seed from Python seed", failed.stdout)
-            self.assertEqual(current.read_text().strip(), tag)
+        runpy.run_path(str(ROOT / "tests/jit_windows.py"))["exercise"](root, cache / tag, env)
+        # A previously installed two-tool generation still builds, and
+        # run explains how to add the missing installed JIT component.
+        try:
+            older = BOOT["publish_windows"](cache.resolve(), *installed[:2])
+            self.assertEqual(older.name, key(installed[:2]))
             self.assertEqual(build(), expected)
-            current.write_text("../not-a-generation\n")
-            rejected = subprocess.run([*cmd, *hello], cwd=root, env=env, capture_output=True)
-            self.assertNotEqual(rejected.returncode, 0)
-            self.assertIn(b"--install", rejected.stderr)
+            absent = subprocess.run([*cmd[:-1], "run", "examples/hello.zcr"],
+                                    cwd=root, env=env, capture_output=True, timeout=30)
+            self.assertNotEqual(absent.returncode, 0)
+            self.assertIn(b"--install", absent.stderr)
+        finally:
+            current.write_bytes((tag + "\r\n").encode("ascii"))
+
+        # A legal hash need not contain f or begin with a specific
+        # digit. Exercise the selector with known complete copies of the
+        # installed pair under deterministic names, then restore current.
+        saved = current.read_bytes()
+        try:
+            for alias in (
+                "0ab3e86c28b8dbaaea23a92dd33de2874dd3e594166cede53d625ba436220ddb",
+                "1" * 64,
+            ):
+                with self.subTest(selector_tag=alias):
+                    if alias != tag:
+                        shutil.copytree(cache / tag, cache / alias)
+                    current.write_bytes(alias.encode("ascii") + b"\r\n")
+                    self.assertEqual(build(), expected)
+        finally:
+            current.write_bytes(saved)
+
+        cc = cache / tag / TOOLS[0]
+        # Populate the same installed-source IR fixtures in this independent tree.
+        core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
+        for source in core["windows_sources"]():
+            (root / source).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / source, root / source)
+
+        sb = runpy.run_path(str(ROOT / "tests/safe_buffer.py"))
+        sb["check_rejections"](root, [str(cc), "--target=windows-x86_64"],
+                               raw_compiler=True, cwd=root, env=env)
+        for fixture in ("safe-buffer.zcr", "slice-u16.zcr"):
+            sb["run_ir"](root, cc, root / "tests/fixtures" / fixture, root,
+                         target="windows-x86_64", env=env)
+        print("PASS: Windows installed slice_copy native, IR and rejection cases")
+
+        bw = runpy.run_path(str(ROOT / "tests/borrow.py"))
+        bw["check_rejections"](root, [str(cc), "--target=windows-x86_64"],
+                               raw_compiler=True, cwd=root, env=env)
+        for fixture in ("borrow-mut.zcr", "borrow-try.zcr"):
+            bw["run_ir"](root, cc, root / "tests/fixtures" / fixture, root,
+                         target="windows-x86_64", env=env)
+        print("PASS: Windows installed mutable borrow native, IR and rejection cases")
+
+        def verify_native_f64():
+            for name, argv, expected in (("typed", ["one", "two"], 42),
+                                           ("win64_words", ["one", "two"], 58)):
+                fp_src = root / "f64-smoke.zcr"
+                fp_exe = root / "f64-smoke.exe"
+                shutil.copyfile(ROOT / "tests/fixtures/f64" / (name + ".zcr"), fp_src)
+                for opt in ([], ["--opt"]):
+                    fp_build_args = [*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name, "--safe", *opt]
+                    subprocess.run(fp_build_args, cwd=root, env=env, capture_output=True, check=True)
+                    result = subprocess.run([fp_exe, *argv], cwd=root, env=env, capture_output=True)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr), (expected, b"", b""), result)
+            fp_src.write_bytes(b"fn main() i64{let p:u64=9218868437227405312;return i64_from_f64(f64_from_bits(p));}")
+            for opt in ([], ["--opt"]):
+                subprocess.run([*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name, "--safe", *opt],
+                               cwd=root, env=env, capture_output=True, check=True)
+                result = subprocess.run([fp_exe], cwd=root, env=env, capture_output=True)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn(b"i64_from_f64 out of range", result.stderr)
+            print("PASS: Windows source-installed native f64: registers, overflow slots, IEEE, and trapping")
+
+        verify_native_f64()
+
+        if os.environ.get("ZINCAR_TEST_COFF") == "1":
+            coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
+            coff["verify"](root, cache / tag / TOOLS[0], cache / tag / TOOLS[1])
+            hosted = runpy.run_path(str(ROOT / "tests/c_abi_windows.py"))
+            hosted["verify"](root, ROOT / "tests/fixtures/c-abi",
+                             [*cmd[:-1], "emit-c-abi"], env)
+            strings = runpy.run_path(str(ROOT / "tests/c_abi_strings.py"))
+            clang_exe = shutil.which("clang.exe") or str(
+                Path(os.environ["ProgramFiles"]) / "LLVM" / "bin" / "clang.exe")
+            with tempfile.TemporaryDirectory(prefix="zincar-c-abi-strings-win-") as sdir:
+                strings["verify"](root, Path(sdir), [*cmd[:-1], "emit-c-abi"],
+                                  "windows-x86_64", clang_exe,
+                                  ["--target=x86_64-pc-windows-msvc"],
+                                  cwd=root, env=env,
+                                  fixtures=ROOT / "tests/fixtures/c-abi")
+
+
+    def verify_recovery(self, root):
+        self.assertTrue((root / "installed hello.exe").is_file())
+        cache = root / ".build/windows-x86_64"
+        current = cache / "current"
+        install = [sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"]
+        system32 = Path(os.environ["SystemRoot"]) / "System32"
+        cmd = [system32 / "cmd.exe", "/d", "/v:off", "/c", r"bin\zincar.cmd", "build"]
+        env = dict(os.environ, PATH=str(system32))
+        hello = ["examples/hello.zcr", "-o", "installed hello.exe"]
+
+        def build():
+            subprocess.run([*cmd, *hello], cwd=root, env=env, check=True)
+            return subprocess.check_output([root / hello[-1]], cwd=root, env=env)
+
+        tag = current.read_text().strip()
+        prior = (root / hello[-1]).read_bytes()
+        expected = b'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n'
+        # Reproducibility gate: a benign seed edit fails before any build.
+        seed = root / "seed/main.zcr"
+        original = seed.read_bytes()
+        seed.write_bytes(original + b"\n")
+        rejected = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"bootstrap seed pin mismatch: seed/main.zcr", rejected.stdout)
+        self.assertNotIn(b"Building seed from Python seed", rejected.stdout)
+        self.assertEqual(current.read_text().strip(), tag)
+        seed.write_bytes(original)
+
+        # Retry with a broken current compiler. A cached driver must neither
+        # mask this error nor lose its last working toolchain.
+        (root / "compiler/main.zcr").write_bytes(b"fn broken(\n")
+        failed = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn(b"Building seed from Python seed", failed.stdout)
+        self.assertEqual(current.read_text().strip(), tag)
+        self.assertEqual(build(), expected)
+        self.assertEqual((root / hello[-1]).read_bytes(), prior)
+        current.write_text("../not-a-generation\n")
+        rejected = subprocess.run([*cmd, *hello], cwd=root, env=env, capture_output=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn(b"--install", rejected.stderr)
+
+
+class WorkerIsolation(unittest.TestCase):
+    def test_same_worker_lanes_in_serial_and_concurrent_modes(self):
+        workers = runpy.run_path(str(ROOT / "tests/windows_install_workers.py"))
+
+        class PortableJob:
+            def __enter__(self):
+                return self
+
+            def assign(self, pid):
+                if pid <= 0:
+                    raise ValueError("worker PID is missing")
+
+            def __exit__(self, *_):
+                pass
+
+        factory = workers["Job"] if sys.platform == "win32" else PortableJob
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            script = root / "worker.py"
+            script.write_text(
+                "from pathlib import Path\nimport os, sys, time\n"
+                "assert sys.stdin.buffer.readline(5) == b'RUN\\n'\n"
+                "assert sys.argv[1] == '--installed-lane'\n"
+                "role = sys.argv[2]; cwd = Path.cwd(); temp = Path(os.environ['TEMP'])\n"
+                "assert cwd == Path(sys.argv[3]) and cwd.name == role\n"
+                "assert temp.name == role and temp not in cwd.parents and cwd not in temp.parents\n"
+                "assert os.environ['TMP'] == os.environ['TEMP']\n"
+                "(cwd / 'passed').write_text(role)\n"
+                "if cwd.parent.name == 'concurrent':\n"
+                "    peer = cwd.parent / ('native' if role == 'core' else 'core') / 'passed'\n"
+                "    for _ in range(100):\n"
+                "        if peer.is_file(): break\n"
+                "        time.sleep(.02)\n"
+                "    else: raise RuntimeError('peer never ran concurrently')\n"
+                "elif role == 'native':\n"
+                "    assert (cwd.parent / 'core/passed').is_file()\n",
+                encoding="utf-8")
+            for parallel in (False, True):
+                dst = root / ("concurrent" if parallel else "serial")
+                roles = {role: dst / role for role in ("core", "native")}
+                for path in roles.values():
+                    path.mkdir(parents=True)
+                spans, _ = workers["run_lanes"](script, roles, parallel=parallel, timeout=15,
+                                                job_factory=factory)
+                self.assertEqual(set(spans), set(roles))
+                self.assertEqual([(p / "passed").read_text() for p in roles.values()], ["core", "native"])
+
+    @unittest.skipUnless(sys.platform == "win32", "requires a native Windows Job Object")
+    def test_lane_failure_kills_child_processes(self):
+        workers = runpy.run_path(str(ROOT / "tests/windows_install_workers.py"))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(tmp).resolve()
+            script = root / "failure.py"
+            script.write_text(
+                "from pathlib import Path\nimport subprocess, sys, time\n"
+                "assert sys.stdin.buffer.readline(5) == b'RUN\\n'\n"
+                "if sys.argv[2] == 'native': time.sleep(20); sys.exit(7)\n"
+                "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                "Path('pid').write_text(str(p.pid))\n"
+                "time.sleep(.25)\nsys.exit(6)\n", encoding="utf-8")
+            roles = {role: root / role for role in ("core", "native")}
+            for path in roles.values():
+                path.mkdir()
+            with self.assertRaisesRegex(ValueError, "core lane failed"):
+                workers["run_lanes"](script, roles, timeout=10)
+            pid = int((roles["core"] / "pid").read_text())
+            found = subprocess.check_output(["tasklist", "/fi", f"PID eq {pid}", "/fo", "csv"])
+            self.assertNotIn(f'"{pid}"'.encode("ascii"), found)
+
+
+def installed_lane(args):
+    if sys.platform != "win32":
+        raise RuntimeError("installed Windows lane requires native Windows")
+    if sys.stdin.buffer.readline(5) != b"RUN\n":
+        raise RuntimeError("installed Windows lane did not receive its Job Object handshake")
+    role, path = args
+    Publication().verify_installed(Path(path), role)
+    print(f"WINDOWS INSTALL PASS {role} native contract", flush=True)
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    if sys.argv[1:2] == ["--installed-lane"]:
+        installed_lane(sys.argv[2:])
+    else:
+        unittest.main(verbosity=2)
