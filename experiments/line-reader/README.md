@@ -6,7 +6,8 @@ without a numeric descriptor, open it with `file_open_read(path)`, use
 `init_file()`, and pass `mut file` as the second argument to `next_file`.
 Keep the same File and scratch storage for successive lines. The reader does
 not close the loan; its caller owns deterministic cleanup. The real filter
-uses this File path for named inputs and retains its raw stdin path.
+uses a growing variant of this File path for named inputs and retains its
+raw stdin path.
 
 - **Per-call check.** `next` rejects overlapping scratch and destination byte ranges with `Failed(-22)` before I/O or mutation. Same-start, partial overlaps, and containment are rejected. Adjacent ranges and empty destination slices are accepted. Retry with a disjoint destination, whose capacity can vary by call.
 - **Across calls.** Keep using the same nonempty scratch storage, preserve its prefetched bytes, and leave the descriptor position alone while using the reader. A refill can fetch bytes from later lines.
@@ -35,7 +36,30 @@ fn consume(fd: i64) i64 {
 - `Overlong()` means the payload exceeded `len(out)`. The reader consumes through LF or EOF before returning, so another call begins with the next physical line, or EOF. A record of exactly `len(out)` bytes fits with any ending. A zero-length output slice accepts blank physical lines.
 - `Failed(code)` reports negative errno. Interrupted reads (`EINTR`) retry. Any other read failure is sticky and takes precedence over `Overlong`, including while draining. Invalid buffers or cursor bounds return `-22` before reading and leave the reader unchanged. After a failed or overlong result the destination may contain an incomplete prefix, and callers must use it only after `Line`.
 
-The library adds a 32-byte scalar record and uses the existing checked read and slice-copy primitives. It allocates no heap storage and returns no view into scratch. Each accepted payload byte goes once from scratch to the destination, in contiguous spans when possible. The implementation defers at most one CR across a refill. It skips copies after detecting overflow and scans for the next LF. The examples choose an 8 KiB scratch buffer and a 256 KiB destination. The library derives its limit from the supplied slice.
+The library adds a 32-byte scalar record and uses the existing checked read and slice-copy primitives. It allocates no heap storage and returns no view into scratch. Each accepted payload byte goes once from scratch to the destination, in contiguous spans when possible. The implementation defers at most one CR across a refill. It skips copies after detecting overflow and scans for the next LF. The library derives its fixed limit from the supplied slice. The JSONL
+frame-only example uses an 8 KiB scratch buffer and a 256 KiB destination.
+
+## Line filter
+
+```sh
+./bin/zincar build experiments/line-reader/line-filter.zcr --safe --opt -o line-filter
+./line-filter 'needle' file.txt
+./line-filter --max-line-bytes 1048576 'needle' -
+./line-filter -- --max-line-bytes file.txt  # search for the literal option spelling
+```
+
+The filter matches raw byte substrings, not Unicode characters, and accepts
+stdin when the path is omitted or `-`. The needle is borrowed from the
+process arguments without a scratch copy or a filter-specific size cap.
+An empty needle matches every line. The line buffer grows as needed and
+reuses capacity across records; allocation and platform limits still apply.
+
+`--max-line-bytes N` is an optional leading nonnegative decimal payload
+limit (up to 9223372036854775807). LF and CRLF endings do not count; a
+bare CR before EOF does. The filter stops on the first over-limit line
+or input error and reports the one-based physical line number. It does
+not emit any bytes for that failing input line; earlier output stays.
+Matches are written with LF, including a final unterminated match.
 
 ## Compare the same tools
 
@@ -57,7 +81,7 @@ done
 python3 -I -B experiments/line-reader/bench.py "$b/before" "$b/after"
 ```
 
-The native regression runs in default and optimized checked modes on all three supported CI hosts. It checks a pipe that must emit its first line before receiving more data, split CRLF, empty lines, exact fit, a 96 KiB payload, both kinds of final record, overflow recovery, read failure during overflow drain, and retry after rejected aliases with both prefetched lines intact. It also checks the real filter and frame-mode outputs.
+The native regression runs in default and optimized checked modes on all supported native CI jobs. It checks a pipe that must emit its first line before receiving more data, split CRLF, empty lines, exact fit, a 96 KiB payload, both kinds of final record, overflow recovery, read failure during overflow drain, and retry after rejected aliases with both prefetched lines intact. It also checks the real filter and frame-mode outputs.
 
 ## Throughput
 
