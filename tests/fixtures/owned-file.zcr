@@ -1,0 +1,27 @@
+import "std:args";
+import "std:result";
+import "std:io";
+
+fn mark() i64 { return io::write_text(io::STDOUT, "D"); }
+fn early(path:str, next:str) result::Result<i64,i64> {
+    let a = file_open_read(path);
+    let b = file_open_read(next);
+    defer mark();
+    let fail = result::Result<i64,i64>.Err(77)?;
+    return result::Result<i64,i64>.Ok(fail);
+}
+
+fn main() i64 {
+    let f = file_open_read(args::get(1));
+    let absent = file_open_read(args::get(3));
+    if (file_status(absent) != -22) { return 13; }
+    if (file_status(f) != 0) { return 9; }
+    var byte: [1]u8 = [];
+    if (file_read(f, view_mut(byte)) != 1 || byte[0] != 42) { return 10; }
+    file_close(f);
+    match (early(args::get(1), args::get(2))) {
+        case Err(n) { if (n != 77) { return 11; } }
+        case Ok(_) { return 12; }
+    }
+    return 42;
+}

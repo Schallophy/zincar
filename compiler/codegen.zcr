@@ -36,6 +36,7 @@ include "ir.zcr";
 include "generics.zcr";
 include "defer.zcr";
 include "owned_bytes.zcr";
+include "owned_file.zcr";
 include "propagate.zcr";
 
 // ---------------------------------------------------------------------------
@@ -1504,6 +1505,7 @@ fn find_var_raw(g, p, n) {
 
 fn find_var(g, p, n) {
     let b = find_var_raw(g, p, n);
+    if (b && get64(b + 48) == OWN_FILE_TAG) { g_fail(g, get64(g + 176), "file owner cannot be copied, passed or returned"); }
     if (b && get64(b + 48) == OWN_BYTE_TAG) {
         g_fail_name(g, get64(g + 176), "owned bytes ", p, n,
             " may only be named directly by owned-byte operations");
@@ -1943,7 +1945,7 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "sys_read", 8)) { return 13; }
     if (name_is(p, n, "sys_write", 9)) { return 13; }
     if (name_is(p, n, "sys_open", 8)) { return 9; }
-    if (name_is(p, n, "sys_close", 9)) { return 4; }
+    if (name_is(p, n, "sys_close", 9)) { return 5; }
     if (name_is(p, n, "sys_exit", 8)) { return 6; }
     if (name_is(p, n, "sys_fork", 8)) { return 1; }
     if (name_is(p, n, "sys_execve", 10)) { return 13; }
@@ -3712,6 +3714,9 @@ fn gen_binding(g, s) {
     if (n_kind(init_expr) == 18 && owner_op(n_name(init_expr), n_namelen(init_expr)) == 1) {
         return gen_owner_init(g, s, init_expr);
     }
+    if (n_kind(init_expr) == 18 && owner_op(n_name(init_expr), n_namelen(init_expr)) == 10) {
+        return gen_file_init(g, s, init_expr);
+    }
     if (n_kind(init_expr) == 35) {
         let base = bind_slot(g, gen_array_init(g, init_expr, ann));
         let b = declare(g, n_name(s), n_namelen(s), VT(base), VN(base), n_extra(s), ann, 0, 0);
@@ -4547,7 +4552,9 @@ fn gen_stmt(g, s) {
     if (k == 12) {                       // expression statement
         let e = n_child(s);
         if (n_kind(e) == 18) {
-            if (owner_op(n_name(e), n_namelen(e)) == 8) { return gen_owner_release(g, e); }
+            let owner = owner_op(n_name(e), n_namelen(e));
+            if (owner == 8) { return gen_owner_release(g, e); }
+            if (owner == 13) { return gen_file_release(g, e); }
             let rt = call_ret_type(g, e);
             if (is_enum(rt)) {
                 gen_enum(g, e, rt);

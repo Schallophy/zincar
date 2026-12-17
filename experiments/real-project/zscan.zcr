@@ -88,7 +88,7 @@ fn scan_add(rel: []mut u8, n: i64, matches: []mut i64) i64 {
     return 0;
 }
 
-fn scan_walk(root: str, text: []u8, table: []mut i64, buf: []mut u8, rel: []mut u8,
+unsafe fn scan_walk(root: str, text: []u8, table: []mut i64, buf: []mut u8, rel: []mut u8,
              prefix: i64, depth: i64, matches: []mut i64) i64 {
     var full: [SCAN_PATH]u8 = [];
     var relative: str = 0;
@@ -140,7 +140,8 @@ fn scan_walk(root: str, text: []u8, table: []mut i64, buf: []mut u8, rel: []mut 
         rel[prefix] = 0;
         if (status < 0) { break; }
     }
-    let closed = dr_close(view_mut(h));
+    var closed = 0;
+    unsafe { closed = dr_close_raw(view_mut(h)); }
     if (status == 0 && closed < 0) { return scan_error("cannot close directory", directory); }
     return status;
 }
@@ -196,7 +197,9 @@ fn main(h, sp) i64 {
     var rel: [SCAN_PATH]u8 = [];
     var matches: [PATHLIST_CELLS]i64 = [];
     var status = 2;
-    if (scan_walk(root, needle, table, view_mut(buf), view_mut(rel), 0, 0, view_mut(matches)) == 0) {
+    var walked = 0;
+    unsafe { walked = scan_walk(root, needle, table, view_mut(buf), view_mut(rel), 0, 0, view_mut(matches)); }
+    if (walked == 0) {
         status = scan_print(view_mut(matches));
     }
     var released = 0;
