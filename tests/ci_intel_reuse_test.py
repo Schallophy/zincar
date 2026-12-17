@@ -1,5 +1,6 @@
 """Check that the private receipt cannot silently substitute a different identity."""
 import os
+import json
 from pathlib import Path
 import runpy
 import tempfile
@@ -29,10 +30,10 @@ class TestReceipt(unittest.TestCase):
         TRIAL["materialize"](self.cold, self.raw, self.identity)
 
     def publish(self):
-        TRIAL["publish"](self.cold, self.receipt, self.identity)
+        self.pin = TRIAL["publish"](self.cold, self.receipt, self.identity)
 
     def receive(self, **kw):
-        return TRIAL["receive"](self.receipt, self.strict, {**self.identity, **kw})
+        return TRIAL["receive"](self.receipt, self.strict, {**self.identity, **kw}, self.pin)
 
     def no_install(self):
         self.assertFalse(os.path.lexists(self.strict / ".build"))
@@ -55,11 +56,11 @@ class TestReceipt(unittest.TestCase):
         alias.symlink_to(self.root, target_is_directory=True)
         source = (alias.resolve(strict=True) / ".build")
         self.assertEqual(source, self.root / ".build")
-        TRIAL["publish"](source, self.receipt, self.identity)
+        self.pin = TRIAL["publish"](source, self.receipt, self.identity)
         receipt_link = self.root / "receipt-link"
         receipt_link.symlink_to(self.receipt, target_is_directory=True)
         with self.assertRaisesRegex(ValueError, "non-regular.*directory"):
-            TRIAL["receive"](receipt_link, self.strict, self.identity)
+            TRIAL["receive"](receipt_link, self.strict, self.identity, self.pin)
         self.no_install()
         source.rename(self.cold)
         source.symlink_to(self.cold, target_is_directory=True)
@@ -150,10 +151,25 @@ class TestReceipt(unittest.TestCase):
         unknown = self.receipt / "extra"
         unknown.write_bytes(b"do not ignore")
         with patch.dict(TRIAL["strict"].__globals__, {"metadata": lambda _: self.identity}), patch(
-                "subprocess.run") as child:
+                "subprocess.run") as child, patch.dict(os.environ, {
+                    "ZINCAR_INTEL_COLD_MANIFEST": self.pin,
+                }):
             with self.assertRaisesRegex(ValueError, "inventory"):
                 TRIAL["strict"](self.strict, self.receipt)
             child.assert_not_called()
+        self.no_install()
+
+    def test_rewritten_manifest_cannot_approve_rewritten_tool(self):
+        self.publish()
+        leaf = self.receipt / "zincar1.macos"
+        altered = leaf.read_bytes() + b"suffix"
+        leaf.write_bytes(altered)
+        manifest = self.receipt / "manifest.json"
+        forged = json.loads(manifest.read_bytes())
+        forged["files"]["zincar1.macos"] = TRIAL["digest"](altered)
+        manifest.write_bytes(TRIAL["canonical"](forged))
+        with self.assertRaisesRegex(ValueError, "does not match the completed cold step"):
+            self.receive()
         self.no_install()
 
     def test_job_scope_pins_run_attempt_and_checkout(self):

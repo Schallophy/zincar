@@ -137,19 +137,23 @@ def publish(cache, out, identity):
     if os.path.lexists(out):
         raise ValueError("Intel receipt destination must not already exist")
     raw = contents(cache, identity)
+    manifest = canonical({**identity, "files": file_digests(raw)})
     with tempfile.TemporaryDirectory(prefix="intel-publish-", dir=out.parent) as temp:
         stage = Path(temp) / "prepared"
         stage.mkdir(mode=0o700)
         materialize(stage, raw, identity)
-        (stage / "manifest.json").write_bytes(canonical({**identity, "files": file_digests(raw)}))
+        (stage / "manifest.json").write_bytes(manifest)
         stage.rename(out)
     print(f"INTEL CI verified cold preparation count={len(raw)} digest={digest(canonical(file_digests(raw)))}",
           flush=True)
+    return digest(manifest)
 
 
-def receive(receipt, root, identity):
+def receive(receipt, root, identity, expected_manifest):
     need_dir(receipt)
     data = read_regular(receipt / "manifest.json", 128 * 1024)
+    if not HEX.fullmatch(expected_manifest) or digest(data) != expected_manifest:
+        raise ValueError("Intel receipt manifest does not match the completed cold step")
     doc = json.loads(data)
     names = set().union(*entries(identity["chain"]))
     files = doc.get("files") if isinstance(doc, dict) else None
@@ -220,11 +224,20 @@ def cold(root, receipt):
         subprocess.run([*PY, "tests/ci_source_install.py", "cold", HOST], cwd=root, check=True)
         return
     identity = metadata(root)
+    output = Path(os.environ["GITHUB_OUTPUT"])
+    if not output.is_absolute():
+        raise ValueError("Actions cold step output must be absolute")
+    recorded = []
+
+    def record(cache):
+        recorded.append(publish(cache, receipt, identity))
+
     BOOT["audit_anchors"]()
-    BOOT["cold_bootstrap"](HOST, source_root=root,
-                           prepared=lambda cache: publish(cache, receipt, identity))
-    if os.path.lexists(root / ".build"):
-        raise ValueError("source-only cold bootstrap wrote a checkout-local build")
+    BOOT["cold_bootstrap"](HOST, source_root=root, prepared=record)
+    if os.path.lexists(root / ".build") or len(recorded) != 1:
+        raise ValueError("source-only cold bootstrap did not leave only the intended receipt")
+    with output.open("a", encoding="ascii") as stream:
+        stream.write(f"manifest_sha256={recorded[0]}\n")
 
 
 def strict(root, receipt):
@@ -236,7 +249,8 @@ def strict(root, receipt):
     else:
         identity = metadata(root)
         start = perf_counter()
-        expected = receive(receipt, root, identity)
+        expected = receive(receipt, root, identity,
+                           os.environ.get("ZINCAR_INTEL_COLD_MANIFEST", ""))
         verify_prepared(root, expected, identity)
         print(f"INTEL CI strict receipt verification and preparation {perf_counter()-start:.3f}s",
               flush=True)
