@@ -231,3 +231,13 @@ cross-run archive: there is no credentials change, network cache, upload,
 or persistent serialization of the compiler. Keep normal CI unchanged
 until native fresh/reuse reports compare tool digests, all checks and
 multiple job timings against the same revision.
+
+Manual `intel_prepare_trial=paired` runs both preparation modes in the same
+Intel job, interleaving three fresh/reuse pairs (AB then BA) in six independent
+clean checkouts of the exact revision. It measures receipt import plus
+preparation; checkout/preflight timing is reported separately. Every arm must
+report the same complete tool fingerprint. The actual strict suite still
+runs once with `--trust --strict`, after the normal source-only cold and
+installed native validation, and leaves the Intel parity check enabled.
+Non-Intel jobs are explicitly skipped only on recognized Intel experiment
+dispatches; ordinary PR and main checks do not change.

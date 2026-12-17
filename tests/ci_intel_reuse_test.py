@@ -1,9 +1,13 @@
 """Check that the private receipt cannot silently substitute a different identity."""
+from contextlib import redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import runpy
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 TRIAL = runpy.run_path(str(Path(__file__).with_name("ci_intel_reuse.py")))
 
@@ -114,6 +118,55 @@ class TestReceipt(unittest.TestCase):
             self.publish()
         self.assertFalse(self.receipt.exists())
         self.no_install()
+
+
+class TestPairs(unittest.TestCase):
+    def run_trial(self, corrupt=False):
+        with tempfile.TemporaryDirectory(prefix="intel-pairs-") as temp:
+            root = Path(temp).resolve() / "tracked"
+            folder = root / "tests"
+            folder.mkdir(parents=True)
+            script = folder / "ci_intel_reuse.py"
+            script.write_text("""import json, pathlib, sys
+assert pathlib.Path.cwd().name == sys.argv[2]
+assert not pathlib.Path(".build").exists()
+pathlib.Path(".build").mkdir()
+pin = 'b' * 64 if __CORRUPT__ and sys.argv[2] == "reuse" else 'a' * 64
+data = {"digest": pin, "mode": sys.argv[2], "receipt_seconds": 0.1, "tool_seconds": 0.2}
+print("INTEL CI prepared-record " + json.dumps(data))
+""".replace("__CORRUPT__", repr(corrupt)), encoding="utf-8")
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root).strip().decode("ascii")
+
+            git("init", "-q")
+            git("add", "--", "tests/ci_intel_reuse.py")
+            git("-c", "user.name=Test", "-c", "user.email=t@example.test",
+                "-c", "commit.gpgsign=false", "commit", "-qm", "test")
+            identity = {"revision": git("rev-parse", "HEAD")}
+
+            def simulated_metadata(checkout):
+                return {"revision": subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=checkout).strip().decode("ascii")}
+
+            captured = StringIO()
+            trial = TRIAL["paired_preparation"]
+            with redirect_stdout(captured), patch.dict(trial.__globals__, {
+                "ROOT": root, "__file__": str(script), "metadata": simulated_metadata,
+            }):
+                trial(root, root.parent / "receipt", identity, pairs=2)
+            self.assertFalse((root / ".build").exists())
+            report = captured.getvalue()
+            self.assertIn("sample=1 order=fresh,reuse", report)
+            self.assertIn("sample=2 order=reuse,fresh", report)
+            self.assertIn("INTEL CI PAIR PASS pairs=2", report)
+
+    def test_real_clones_and_alternating_order(self):
+        self.run_trial()
+
+    def test_different_digest_not_green(self):
+        with self.assertRaisesRegex(ValueError, "tool bytes differ"):
+            self.run_trial(corrupt=True)
 
 
 if __name__ == "__main__":

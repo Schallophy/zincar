@@ -8,6 +8,7 @@ import re
 import runpy
 import shutil
 import stat
+from statistics import median
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,7 @@ TEST = ("test/zincar1", "test/zincar-as", "test/zincar-be")
 HEX = re.compile(r"[a-f0-9]{64}")
 REV = re.compile(r"[a-f0-9]{40}")
 MAX_BYTES = 16 * 1024 * 1024
+PREP_RECORD = "INTEL CI prepared-record "
 
 
 def digest(raw):
@@ -161,16 +163,18 @@ def receive(receipt, root, identity):
 
 
 def phase(label, start):
-    print(f"INTEL CI phase={label} seconds={perf_counter()-start:.3f}", flush=True)
+    elapsed = perf_counter() - start
+    print(f"INTEL CI phase={label} seconds={elapsed:.3f}", flush=True)
+    return elapsed
 
 
-def timed_strict(root, mode, receipt, identity):
+def timed_preparation(root, mode, receipt, identity):
     cache = root / ".build"
     before = perf_counter()
     if os.path.lexists(cache):
         raise ValueError("Intel strict checkout already has a tools cache")
     expected = receive(receipt, root, identity) if mode == "reuse" else None
-    phase("strict-receipt-or-empty", before)
+    receipt_seconds = phase("strict-receipt-or-empty", before)
     before = perf_counter()
     tools = runpy.run_path(str(root / "bin/zincar"))["Tools"](HOST, "auto")
     if mode == "reuse" and any(check() for check in
@@ -186,9 +190,77 @@ def timed_strict(root, mode, receipt, identity):
     actual = file_digests(contents(cache, identity))
     if expected is not None and (expected != actual or prior != stamps()):
         raise ValueError("strict preparation rebuilt an imported tool")
-    phase("strict-tool-preparation", before)
-    print(f"INTEL CI strict-preparation mode={mode} digest={digest(canonical(actual))}",
+    tool_seconds = phase("strict-tool-preparation", before)
+    pin = digest(canonical(actual))
+    print(f"INTEL CI strict-preparation mode={mode} digest={pin}", flush=True)
+    return {"digest": pin, "mode": mode, "receipt_seconds": receipt_seconds,
+            "tool_seconds": tool_seconds}
+
+
+def paired_preparation(root, receipt, identity, pairs=3):
+    results = {"fresh": [], "reuse": []}
+    pinned = None
+    script = Path(__file__).relative_to(ROOT)
+    for index in range(pairs):
+        with tempfile.TemporaryDirectory(prefix="intel-prep-pair-", dir=receipt.parent) as temp:
+            scratch = Path(temp).resolve(strict=True)
+            checkouts = {}
+            started = perf_counter()
+            for mode in results:
+                dest = scratch / mode
+                subprocess.run(["git", "clone", "-q", "--no-hardlinks", "--no-checkout",
+                                "--", str(root), str(dest)], cwd=scratch, check=True)
+                subprocess.run(["git", "-c", "advice.detachedHead=false", "checkout", "-q",
+                                "--detach", identity["revision"]], cwd=dest, check=True)
+                if metadata(dest) != identity or os.path.lexists(dest / ".build"):
+                    raise ValueError("paired preparation requires a pristine exact checkout")
+                checkouts[mode] = dest
+            phase("paired-checkout-preflight", started)
+
+            # Compare each role on a separate fresh checkout on the same runner.
+            # Alternate AB then BA to reduce systematic order/cache effects.
+            modes = list(results)[::(-1 if index % 2 else 1)]
+            for mode in modes:
+                src = checkouts[mode]
+                proc = subprocess.run([*PY, str(src / script), "prepare", mode, str(receipt)],
+                                      cwd=src, capture_output=True, timeout=300)
+                if proc.returncode:
+                    report_worker_error(proc)
+                transcript = proc.stdout.decode("utf-8")
+                records = [line[len(PREP_RECORD):] for line in transcript.splitlines()
+                           if line.startswith(PREP_RECORD)]
+                if len(records) != 1:
+                    raise ValueError("missing or repeated exact preparation record")
+                sample = json.loads(records[0])
+                if (sample["mode"] != mode or not HEX.fullmatch(sample["digest"])
+                        or any(type(sample[key]) is not float or not 0 <= sample[key] < 300
+                               for key in ("receipt_seconds", "tool_seconds"))):
+                    raise ValueError("invalid paired preparation record")
+                if pinned is None:
+                    pinned = sample["digest"]
+                elif sample["digest"] != pinned:
+                    raise ValueError("fresh and reused preparation tool bytes differ")
+                total = sample["receipt_seconds"] + sample["tool_seconds"]
+                results[mode].append(total)
+                print(f"INTEL CI PAIR sample={index+1} order={','.join(modes)} mode={mode} "
+                      f"receipt={sample['receipt_seconds']:.3f}s "
+                      f"tools={sample['tool_seconds']:.3f}s total={total:.3f}s digest={pinned}",
+                      flush=True)
+    fresh, reuse = results["fresh"], results["reuse"]
+    savings = median(a-b for a, b in zip(fresh, reuse))
+    print(f"INTEL CI PAIR PASS pairs={pairs} fresh_median={median(fresh):.3f}s "
+          f"reuse_median={median(reuse):.3f}s median_paired_savings={savings:.3f}s digest={pinned}",
           flush=True)
+
+
+def report_worker_error(proc):
+    print(proc.stdout.decode("utf-8", errors="replace"), end="", flush=True)
+    print(proc.stderr.decode("utf-8", errors="replace"), end="", file=sys.stderr, flush=True)
+    proc.check_returncode()
+
+
+def timed_strict(root, mode, receipt, identity):
+    timed_preparation(root, mode, receipt, identity)
     before = perf_counter()
     subprocess.run([*PY, str(root / "bin/zincar"), "test", "-j", "4", "--trust", "--strict"],
                    cwd=root, check=True)
@@ -197,8 +269,8 @@ def timed_strict(root, mode, receipt, identity):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("phase", choices=("cold", "strict"))
-    parser.add_argument("mode", choices=("fresh", "reuse"))
+    parser.add_argument("phase", choices=("cold", "strict", "prepare"))
+    parser.add_argument("mode", choices=("fresh", "reuse", "paired"))
     parser.add_argument("receipt", type=Path)
     args = parser.parse_args()
     if not runpy.run_path(str(ROOT / "tests/macho_intel_gate.py"))["native_intel"]():
@@ -213,15 +285,24 @@ def main():
             or ROOT in receipt.parents or receipt == ROOT):
         raise ValueError("Intel trial requires a canonical, external receipt path")
     started = perf_counter()
+    if args.phase == "prepare":
+        if args.mode == "paired":
+            raise ValueError("prepare is a single-role trial worker")
+        result = timed_preparation(ROOT, args.mode, receipt, identity)
+        print(PREP_RECORD + canonical(result).decode("ascii"), end="", flush=True)
+        return
     if args.phase == "cold":
         BOOT["audit_anchors"]()
         BOOT["cold_bootstrap"](HOST, prepared=(lambda cache: publish(cache, receipt, identity))
-                               if args.mode == "reuse" else None)
+                               if args.mode in ("reuse", "paired") else None)
         if os.path.lexists(ROOT / ".build"):
             raise ValueError("source-only cold bootstrap polluted its checkout")
     else:
-        timed_strict(ROOT, args.mode, receipt, identity)
-        if args.mode == "reuse":
+        if args.mode == "paired":
+            paired_preparation(ROOT, receipt, identity)
+        mode = "reuse" if args.mode == "paired" else args.mode
+        timed_strict(ROOT, mode, receipt, identity)
+        if mode == "reuse":
             shutil.rmtree(receipt)
     phase(f"{args.phase}-{args.mode}-complete", started)
 
