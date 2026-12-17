@@ -56,7 +56,7 @@ Apple A18 Pro, macOS ARM64, native `--safe --opt`. Median of five runs per binar
 
 | Tool | Input | Before | After |
 |---|---:|---:|---:|
-| Line filter | 64-byte LF records, 64 MiB | 36.5 MiB/s | 36.5 MiB/s |
-| JSONL frames | 64-byte LF records, 64 MiB | 32.2 MiB/s | 33.5 MiB/s |
-| Line filter | 96 KiB LF records, 72 MiB | 444.3 MiB/s | 511.6 MiB/s |
-| JSONL frames | 96 KiB LF records, 72 MiB | 458.3 MiB/s | 486.7 MiB/s |
+| Line filter | 64-byte LF records, 64 MiB | 36.7 MiB/s | 36.5 MiB/s |
+| JSONL frames | 64-byte LF records, 64 MiB | 35.0 MiB/s | 35.1 MiB/s |
+| Line filter | 96 KiB LF records, 72 MiB | 487.9 MiB/s | 474.9 MiB/s |
+| JSONL frames | 96 KiB LF records, 72 MiB | 492.0 MiB/s | 535.5 MiB/s |
