@@ -38,6 +38,7 @@ CHECKED = (
 DECIMAL = FIXTURES / "decimal.zcr"
 STDIO = FIXTURES / "stdio-first.zcr"
 JSON = FIXTURES / "json.zcr"
+UTC_TIMESTAMP = FIXTURES / "time_timestamp.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
 OWNED_VIEW = FIXTURES / "owned-bytes-view.zcr"
 OWNED_FILE_WRITE = FIXTURES / "owned-file-write.zcr"
@@ -60,7 +61,7 @@ def windows_sources():
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"),
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
-            Path("tests/fixtures/time_fake_clock.zcr"),
+            Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,
             FIXTURES / "line-reader.zcr", LINE_FILTER,
             LINE_READER_EXAMPLES / "jsonl-transform.zcr",
             GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE)
@@ -179,12 +180,13 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
 
         line_reader = exercise("line_reader.py")
         file_borrow = runpy.run_path(str(ROOT / "tests/file_borrow.py"))
+        filter_checks = runpy.run_path(str(ROOT / "tests/line_filter.py"))
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
             reader = build("line-reader" + suffix, FIXTURES / "line-reader.zcr", *flags)
             line_filter = build("line-filter" + suffix, LINE_FILTER, *flags)
             frames = build("jsonl-frames" + suffix, LINE_READER_EXAMPLES / "jsonl-transform.zcr", *flags)
             line_reader(reader, line_filter, frames, work, env=env)
-            file_borrow["check_filter"](line_filter, work, env)
+            filter_checks["check_native"](line_filter, work, env)
             passed("line-reader" + suffix)
 
         grow_probe = runpy.run_path(str(ROOT / "experiments/growing-line-reader/verify_bench.py"))
@@ -229,6 +231,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         source_installed = compiler is not None
         if compiler is None:
             compiler = root / ".build/test/zincar1"
+        exercise("time_timestamp.py")(compiler, root, target, work, UTC_TIMESTAMP, build=build, env=env)
+        passed("std-time-timestamp (native and interpreted, default and opt)")
         exercise("argv_view.py")(compiler, root, target, work, build=build,
                                  cli=cli if source_installed else None, env=env)
         passed("scoped-argv-bytes")
@@ -244,6 +248,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("owned-file-write")
         file_borrow["exercise"](compiler, root, target, work, FILE_BORROW, build=build, env=env)
         passed("file-borrow")
+        filter_checks["exercise"](compiler, root, target, LINE_FILTER, env=env)
+        passed("ir-growing-line-filter")
         duration["run_interpreted"](root, work, compiler, target, cases, env)
         exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
         passed("source-path-identity")
