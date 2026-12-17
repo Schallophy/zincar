@@ -439,3 +439,34 @@ The Linux kernel does not understand Mach-O, so this suite **cannot execute the 
 
 The last mile has to be verified on a Mac (see [`MAC.md`](../MAC.md)): `file` confirms the
 format, `./prog; echo $?` is compared against the interpreter.
+
+### Compiler source paths on Windows
+
+The installed Windows launcher supplies the process working directory to the
+compiler. Drive and UNC share roots stay rooted, and either slash spelling
+is accepted. A root-relative operand uses the current drive or share when
+the working directory is configured. A drive-relative operand such as
+`C:example.zcr` is rejected rather than guessed. Device and extended-length
+prefixes such as `\\?\` are not supported by the source resolver.
+
+The loader expands and keys module edges, cycle detection and consumed-source
+receipts by the same resolved lexical path. With a working directory, a
+relative path and its equivalent absolute path have one key. Diagnostics
+use normalized slashes and can print paths below that directory relative to
+it. The Windows build cache resolves the entry path exactly as the loader
+does before it validates a cached receipt.
+
+Resolution is lexical, not file-ID based. As on POSIX, dot segments are
+processed before opening a file: a segment followed by `..` is interpreted
+lexically even if that segment denotes a symlink or reparse point. Apart from
+a Windows drive letter, case is preserved. Hard links, symlink targets,
+8.3 aliases and case variants are not coalesced. POSIX host paths keep case
+and literal backslashes even when generating a Windows binary.
+
+Direct low-level `zincar1.exe` callers can pass
+`--source-cwd=<absolute Windows directory>` to resolve relative and absolute
+names together. It must match the process working directory, not an arbitrary
+import root: paths under this directory may be opened relative to the process.
+Supply it when invoking by bare executable name, because
+the raw process argument need not contain the executable's physical path.
+The public `zincar` launcher supplies it automatically.

@@ -13,8 +13,6 @@ if /i "%~2"=="--help" goto command_help
 if /i "%~2"=="-h" goto command_help
 if "%~2"=="" goto usage
 set "src=%~2"
-rem Include resolution uses forward slashes, even for native builds.
-set "src=%src:\=/%"
 set "out=%~dpn2.exe"
 set "flags="
 set "stack="
@@ -117,12 +115,12 @@ set "receipt="
 set "enablecache="
 set "stamp=%out%.zincar-cache"
 if not defined generation goto compile
-"%tools%zincar1.exe" --win-cache-check "%out%" "%stamp%" - "%tools%zincar-as.exe" "%generation%" "%CD%." "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
+"%tools%zincar1.exe" --win-cache-check "%out%" "%stamp%" - "%tools%zincar-as.exe" "%generation%" "%CD%/" "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
 if "%errorlevel%"=="0" goto hit
 if "%errorlevel%"=="3" set "enablecache=1"
 goto compile
 :cabi_emit
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 %abimode% "--stdlib-root=%stdlib%" --c-abi %flags%
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 %abimode% "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" --c-abi %flags%
 exit /b %errorlevel%
 :compile
 rem cmd.exe redirection is binary. Never publish a partial PE on failure.
@@ -132,11 +130,11 @@ if exist "%tmp%.exe" exit /b 1
 if exist "%tmp%.receipt" exit /b 1
 if exist "%tmp%.stamp" exit /b 1
 if defined enablecache set receipt="--source-receipt=%tmp%.receipt"
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm "--stdlib-root=%stdlib%" %receipt% %flags% %stack% >"%tmp%.s"
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %receipt% %flags% %stack% >"%tmp%.s"
 if not "%errorlevel%"=="0" goto failed
 "%tools%zincar-as.exe" "%tmp%.s" --target=windows-x86_64 >"%tmp%.exe"
 if not "%errorlevel%"=="0" goto failed
-if defined enablecache if exist "%tmp%.receipt" "%tools%zincar1.exe" --win-cache-seal "%tmp%.exe" "%tmp%.stamp" "%tmp%.receipt" "%tools%zincar-as.exe" "%generation%" "%CD%." "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
+if defined enablecache if exist "%tmp%.receipt" "%tools%zincar1.exe" --win-cache-seal "%tmp%.exe" "%tmp%.stamp" "%tmp%.receipt" "%tools%zincar-as.exe" "%generation%" "%CD%/" "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
 if not "%errorlevel%"=="0" if exist "%tmp%.stamp" del "%tmp%.stamp"
 move /y "%tmp%.exe" "%out%" >nul
 if not "%errorlevel%"=="0" goto failed
@@ -149,7 +147,7 @@ exit /b 0
 echo "%out%" is up to date
 exit /b 0
 :report
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 "--stdlib-root=%stdlib%" %report% %flags% %stack%
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %report% %flags% %stack%
 exit /b %errorlevel%
 :failed
 if exist "%tmp%.receipt" del "%tmp%.receipt"
