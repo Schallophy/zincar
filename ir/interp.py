@@ -226,8 +226,7 @@ class Interp:
             return -22                       # EINVAL
         blob = self.mem.read(buf, n)
         try:
-            os.write(fd, blob)               # a partial write is legal, report it as it is
-            return len(blob)
+            return os.write(fd, blob)        # a partial write is legal; report the actual count
         except OSError as e:
             return -e.errno
 
@@ -273,7 +272,8 @@ class Interp:
         """
         try:
             name = self.mem.cstr(path)
-            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+            flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0)
+            fd = os.open(name, flags, 0o666 if os.name == "nt" else mode)
             self.fd_paths[fd] = name
             return fd
         except OSError as e:

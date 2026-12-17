@@ -334,14 +334,18 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
-### Checked file reads and automatic close
+### Checked file I/O and automatic close
 
 Use `let file = file_open_read(path)` in a checked function. Read into a
 writable byte view with `file_read(file, view_mut(buffer))`; it returns bytes
 read, zero at EOF with a nonempty view, or a negative error (including a
 failed open). Successful opens close automatically on return. If you need
-to release the file earlier, use `file_close(file);`. The compiler rejects
-copying, reuse after close, and double close. See [the File contract and
+to release the file earlier, use `file_close(file);` or bind the result with
+`let status = file_close_checked(file);`. Open for writing with the explicit
+`file_open_append(path, mode)` or `file_open_truncate(path, mode)` policy, then
+use `file_write` for one transfer or `file_write_all` for the whole view.
+The compiler rejects copying, misuse of the open mode, reuse after close,
+and double close. See [the File contract and
 examples](owned-file.md). Keep numeric descriptors for borrowed streams or
 [explicit raw handle ownership](raw-handle-authority.md).
 

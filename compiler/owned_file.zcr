@@ -1,29 +1,43 @@
-// Checked local read-only files. The private slot holds an opened descriptor
+// Checked local files. The private slot holds an opened descriptor
 // or a negative errno, never a source-language integer value.
-fn gen_file_init(g, s, call) {
+fn gen_file_init(g, s, call, op) {
     let line = n_line(s);
     owner_outer(g, line);
     if (!get64(g + 224)) { g_fail(g, line, "file owners require --safe"); }
-    if (n_kids(call) != 1 || n_extra(s) || n_blob(s)) {
-        g_fail(g, line, "declare a file with let name = file_open_read(path)");
+    if (n_kids(call) != owner_arity(op) || n_extra(s) || n_blob(s)) {
+        g_fail(g, line, "declare a file owner using let and a file_open initializer");
     }
     let h = get64(g + DEFER_HEAD);
     if (h && get64(h + 24) >= 0) { g_fail(g, line, "declare file owners before registering defer"); }
-    let path = n_kid(call, 0);
-    if (expr_type(g, path) != 15) { g_fail(g, line, "file_open_read expects a str path"); }
     let slot = record_slot(g, 8);
-    let ptr = owner_state(g, VT(slot), VN(slot), 0);
+    // Compiler-only status bits: writable (2) and consumed (1).
+    let ptr = owner_state(g, VT(slot), VN(slot), b2(op == 10, 0, 2));
+    gen_file_open(g, ptr, call, op);
+    declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_FILE_TAG, ptr);
+    owner_register(g, ptr, get64(g + DEFER_HEAD), -2, line);
+    return 0;
+}
+
+fn gen_file_open(g, ptr, call, op) {
+    let path = n_kid(call, 0);
+    if (expr_type(g, path) != 15) { g_fail(g, n_line(path), "file_open expects a str path"); }
     let value = gen_expr(g, path);
-    let open = new_lab(g);
+    var mode = owner_zero(g);
+    if (op != 10) { mode = owner_integer(g, n_kid(call, 1), "file creation mode must be integer"); }
     let done = new_lab(g);
     owner_store(g, ptr, 0, vnew(g, 0, -22));
-    emit_br(g, value, open, done);
-    emit_label(g, open);
-    owner_store(g, ptr, 0, owner_sys(g, "open", 4, value, owner_zero(g)));
+    sc_guard(g, value, 15, owner_zero(g), done);
+    var sym = "open";
+    var n = 4;
+    if (op != 10) {
+        sc_guard(g, mode, 11, owner_zero(g), done);
+        sc_guard(g, mode, 13, vnew(g, 0, 511), done);
+        sym = b2(op == 14, "create", "open_append");
+        n = b2(op == 14, 6, 11);
+    }
+    owner_store(g, ptr, 0, owner_sys(g, sym, n, value, mode));
     emit_jump(g, done);
     emit_label(g, done);
-    declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_FILE_TAG, ptr);
-    owner_register(g, ptr, h, -2, line);
     return 0;
 }
 
@@ -33,44 +47,61 @@ fn file_binding(g, e) {
     let b = find_var_raw(g, n_name(e), n_namelen(e));
     if (!b || get64(b + 48) != OWN_FILE_TAG) { g_fail(g, line, "expected a named local file owner"); }
     reject_active_borrow(g, b, line);
-    if (get64(get64(b + 56) + 16)) { g_fail(g, line, "file owner cannot be used after close"); }
+    if (get64(get64(b + 56) + 16) & 1) { g_fail(g, line, "file owner cannot be used after close"); }
     return b;
 }
 
-fn file_dispose(g, ptr) {
+fn file_dispose(g, ptr, checked) {
     let fd = owner_load(g, ptr, 0);
     let live = new_lab(g);
     let done = new_lab(g);
+    var result = 0;
+    if (checked) { result = new_tmp(g); emit_copy(g, result, fd); }
     emit_br(g, own_bin(g, 11, fd, owner_zero(g)), done, live);
     emit_label(g, live);
     owner_store(g, ptr, 0, vnew(g, 0, -9));
-    owner_sys(g, "close", 5, fd, 0);
+    let closed = owner_sys(g, "close", 5, fd, 0);
+    if (checked) { emit_copy(g, result, closed); }
     emit_jump(g, done);
     emit_label(g, done);
+    if (checked) { return vnew(g, 1, result); }
+    return 0;
 }
 
-fn gen_file_release(g, e) {
+fn gen_file_release(g, e, checked) {
     let line = n_line(e);
     owner_outer(g, line);
     if (n_kids(e) != 1) { g_fail(g, line, "file_close expects one file owner"); }
     let ptr = get64(file_binding(g, n_kid(e, 0)) + 56);
-    file_dispose(g, ptr);
-    put64(ptr + 16, 1);
-    return 0;
+    let result = file_dispose(g, ptr, checked);
+    put64(ptr + 16, get64(ptr + 16) | 1);
+    return result;
 }
 
 fn gen_file_call(g, e, op) {
     let line = n_line(e);
-    if (op == 10) { g_fail(g, line, "declare a file with let name = file_open_read(path)"); }
+    if (op == 10 || op == 14 || op == 15) { g_fail(g, line, "declare a file owner using let and a file_open initializer"); }
+    if (op == 18) { g_fail(g, line, "bind checked close with let status = file_close_checked(file)"); }
     if (op == 13) { g_fail(g, line, "file_close must be a direct statement"); }
     if (n_kids(e) != owner_arity(op)) { g_fail(g, line, "file operation argument count mismatch"); }
     let b = file_binding(g, n_kid(e, 0));
-    let fd = owner_load(g, get64(b + 56), 0);
+    let ptr = get64(b + 56);
+    let writing = op == 16 || op == 17;
+    if (op == 12 && (get64(ptr + 16) & 2)) { g_fail(g, line, "file_read requires a readable file owner"); }
+    if (writing && !(get64(ptr + 16) & 2)) { g_fail(g, line, "file_write requires a writable file owner"); }
+    let fd = owner_load(g, ptr, 0);
     var view = 0;
-    if (op == 12) {
+    if (op == 12 || writing) {
         let mark = borrow_mark(g);
         borrow_push(g, b, line, 0);
-        view = owner_slice(g, n_kid(e, 1), 9);
+        let arg = n_kid(e, 1);
+        if (writing) { view = file_write_view(g, arg); }
+        else { view = owner_slice(g, arg, 9); }
+        if (writing) {
+            let value = gen_file_write(g, fd, view, op == 17);
+            borrow_pop(g, mark);
+            return value;
+        }
         borrow_pop(g, mark);
     }
     // Argument evaluation stays ahead of every result path. Keep the syscall
@@ -95,4 +126,69 @@ fn gen_file_call(g, e, op) {
     emit_jump(g, done);
     emit_label(g, done);
     return vnew(g, 1, dst);
+}
+
+fn file_write_view(g, arg) {
+    if (is_bytes_view(arg)) { return gen_owned_bytes_view(g, arg); }
+    if (is_argv_view(arg)) { return gen_argv_view(g, arg); }
+    let ty = expr_type(g, arg);
+    if ((!tc_is_slice(ty) && !tc_is_arr(ty)) || (ty & 15) != 5) {
+        g_fail(g, n_line(arg), "file_write requires a byte view or byte array");
+    }
+    return gen_slice_checked(g, arg, n_line(arg), 261, 1);
+}
+
+// Limit each transfer to a count known to fit even signed 32-bit host
+// adapters; this never limits the total size of a write-all.
+fn file_write_args(g, fd, view, progress) {
+    let count = new_tmp(g);
+    let req = vnew(g, 1, count);
+    emit_binop(g, count, 2, vp_b(view), progress);
+    let enough = new_lab(g);
+    let max = vnew(g, 0, 1073741824);
+    sc_guard(g, req, 12, max, enough);
+    emit_copy(g, count, max);
+    emit_jump(g, enough);
+    emit_label(g, enough);
+    let a = vbump(g, 24);
+    put64(a, as_temp(g, fd));
+    put64(a + 8, as_temp(g, own_bin(g, 1, vp_a(view), progress)));
+    put64(a + 16, req);
+    return a;
+}
+
+fn file_write_retry(g, a, progress, loop, done) {
+    let n = vnew(g, 1, new_tmp(g));
+    emit_syscall(g, VN(n), str_new(GH(g), "write", 5), a, 3);
+    sc_guard(g, n, 15, vnew(g, 0, -4), loop);
+    let failed = new_lab(g);
+    sc_guard(g, n, 11, owner_zero(g), failed);
+    let stalled = new_lab(g);
+    sc_guard(g, n, 15, owner_zero(g), stalled);
+    sc_guard(g, n, 13, get64(a + 16), stalled);
+    emit_binop(g, VN(progress), 1, progress, n);
+    emit_jump(g, loop);
+    emit_label(g, failed);
+    emit_copy(g, VN(progress), n);
+    emit_jump(g, done);
+    emit_label(g, stalled);
+    emit_const(g, VN(progress), -5);
+    return 0;
+}
+
+fn gen_file_write(g, fd, view, all) {
+    let progress = vnew(g, 1, new_tmp(g));
+    let done = new_lab(g);
+    emit_copy(g, VN(progress), fd);
+    sc_guard(g, fd, 11, owner_zero(g), done);
+    emit_const(g, VN(progress), 0);
+    let loop = new_lab(g);
+    emit_label(g, loop);
+    sc_guard(g, progress, 15, vp_b(view), done);
+    let a = file_write_args(g, fd, view, progress);
+    if (all) { file_write_retry(g, a, progress, loop, done); }
+    else { emit_syscall(g, VN(progress), str_new(GH(g), "write", 5), a, 3); }
+    emit_jump(g, done);
+    emit_label(g, done);
+    return progress;
 }
