@@ -10,47 +10,24 @@ on:
       - 'tests/jit_windows_arm64_portable.py'
       - 'tests/jit_windows_arm64.py'
       - 'cc/back/windows_aarch64_runtime.s'
+
 permissions:
   contents: read
+
 jobs:
-  compiler:
-    name: Build the Zincar x64 compiler prerequisite
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Verify live ARM64 COFF forms with the bounded linker
-        run: python -I -B tests/jit_windows_arm64.py
-      - run: python -I -B tests/jit_windows_arm64_portable.py cross-build .build/arm64-kit/zincar1-x64.exe
-      - uses: actions/upload-artifact@v4
-        with:
-          name: arm64-jit-experimental-x64-compiler
-          path: .build/arm64-kit/zincar1-x64.exe
-          if-no-files-found: error
-          retention-days: 3
   native:
-    name: Run the portable kit on native Windows ARM64
-    needs: compiler
+    name: Source-reconstruct and run the portable kit on Windows ARM64
     runs-on: windows-11-arm
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           architecture: arm64
           python-version: '3.12'
-      - uses: actions/download-artifact@v4
-        with:
-          name: arm64-jit-experimental-x64-compiler
-          path: compiler
-      - name: Locate native LLVM and exercise relocated kit
+      - name: Locate native LLVM, reconstruct the x64 compiler, and exercise the relocated kit
         shell: pwsh
         run: |
           foreach ($tool in 'clang', 'lld-link') {
@@ -61,5 +38,5 @@ jobs:
             if ($tool -eq 'clang') { $env:ZINCAR_WINDOWS_ARM64_CLANG = $candidate }
             else { $env:ZINCAR_WINDOWS_ARM64_LLD = $candidate }
           }
-          python -I -B tests/jit_windows_arm64_portable.py native compiler/zincar1-x64.exe
+          python -I -B tests/jit_windows_arm64_portable.py source-native
           exit $LASTEXITCODE

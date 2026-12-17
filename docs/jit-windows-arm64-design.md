@@ -38,9 +38,11 @@ macOS write-denial sandbox. The second verifies the compiler
 artifact's x64 PE machine.
 
 The optional hosted `windows-11-arm` pilot is the end-to-end gate. It
-builds a native runner with Clang and the Windows SDK, stages an independent
-portable kit, and calls the relocated CMD command with an actual x64 Zincar
-compiler and ARM64 Clang. It checks original binary stdin/stdout, checked
+reconstructs the existing x64 source ladder using ARM64 Python and x64
+emulation, with no downloaded or uploaded Zincar binaries. In the same job
+it builds a native runner with Clang and the Windows SDK, stages an
+independent portable kit, and calls the relocated CMD command with that x64
+Zincar compiler and ARM64 Clang. It checks original binary stdin/stdout, checked
 and optimized compilation, accepted and rejected options, no-write in
 ACL-protected kit/work directories with no usable TEMP, fault and build
 errors, and explicit user file I/O and Unicode argv. Optional timings show

@@ -133,12 +133,35 @@ def exercise(compiler):
     print("Windows ARM64 portable run PASS: live x64 Zincar under emulation; native ARM64 execution, denied tool writes")
 
 
+def source_native():
+    # Keep this explicit lab entry point separate from host_target() and the
+    # public installer. ARM64 Python reconstructs the existing Windows x64
+    # ladder, whose .exe stages run under Windows' x64 emulation.
+    runpy.run_path(str(ROOT / "tests/python_windows_arm64.py"))["assert_native_windows"]()
+    bootstrap = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
+    with tempfile.TemporaryDirectory(prefix="Zincar ARM64 local compiler ") as tmp:
+        stage = Path(tmp)
+        assert bootstrap["windows_bootstrap"](False, source_root=ROOT, result=stage) == 0
+        compiler, assembler = stage / "compiler", stage / "assembler"
+        assert machine(compiler) == machine(assembler) == 0x8664
+        compiler = compiler.rename(stage / "zincar1-x64.exe")
+        print("Private Windows x64 compiler reconstructed from the checkout on this ARM64 worker")
+        exercise(compiler)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("cross-build", "native"))
-    parser.add_argument("compiler", type=Path)
+    parser.add_argument("mode", choices=("cross-build", "native", "source-native"))
+    parser.add_argument("compiler", type=Path, nargs="?")
     args = parser.parse_args()
-    (prepare if args.mode == "cross-build" else exercise)(args.compiler.resolve())
+    if args.mode == "source-native":
+        if args.compiler:
+            parser.error("source-native reconstructs its own compiler privately")
+        source_native()
+    else:
+        if args.compiler is None:
+            parser.error(args.mode + " requires a compiler path")
+        (prepare if args.mode == "cross-build" else exercise)(args.compiler.resolve())
 
 
 if __name__ == "__main__":
