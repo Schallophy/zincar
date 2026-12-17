@@ -251,17 +251,27 @@ def cold_bootstrap(target, *, source_root=None, result=None):
 
 
 def install_jit_tools(root, target, c1, asm):
-    """Build and install the version-paired macOS arm64 JIT tools during source installation."""
-    if target != "macos-aarch64":
+    """Build and install version-paired macOS JIT tools during source installation."""
+    if target not in ("macos-aarch64", "macos-x86_64"):
         return
     root = Path(root)
     cache = root / ".build"
     jt = runpy.run_path(str(root / "tools/jit_tools.py"))
     clang = shutil.which("clang") or shutil.which("cc")
     if not clang:
-        raise RuntimeError("macOS arm64 JIT installation requires clang to build tools/jit_runner.c")
+        raise RuntimeError("macOS JIT installation requires clang to build its runner")
     stack = runpy.run_path(str(root / "tools/tool_policy.py"))["COMPILER_STACK"]
     os.makedirs(cache, exist_ok=True)
+    if target == "macos-x86_64":
+        with tempfile.TemporaryDirectory(prefix=".jit-install-", dir=cache) as scratch:
+            runner = Path(scratch) / jt["INTEL_RUNNER"]
+            subprocess.run([clang, "-arch", "x86_64", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-o", str(runner), str(root / "tools/jit_macos_intel.c")],
+                           cwd=root, check=True)
+            os.replace(runner, cache / jt["INTEL_RUNNER"])
+        jt["write_manifest"](root, cache, target)
+        print("Installed Intel JIT runner:", cache / jt["INTEL_RUNNER"])
+        return
     with tempfile.TemporaryDirectory(prefix=".jit-install-", dir=cache) as scratch:
         tmp = Path(scratch)
         cas = tmp / "jitc.cas"
@@ -354,14 +364,14 @@ def main(argv):
         shutil.copy(os.path.join(out, "zincar-as"), asm)
         os.chmod(asm, 0o755)
         print("Installed to %s / %s" % (c1, asm))
-        if target in ("linux-x86_64", "macos-aarch64"):
+        if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
             try:
                 if target == "linux-x86_64":
                     linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
                     linux_jit["write_manifest"](ROOT, Path(c1).parent)
                 else:
                     install_jit_tools(ROOT, target, c1, asm)
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
                 sys.stderr.write("bootstrap --install failed: %s\n" % exc)
                 return 1
     return 0
