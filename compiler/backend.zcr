@@ -757,25 +757,20 @@ fn e_clock_lbl(g, f, n, k) {
     bo_num(g, "_", k);
 }
 
-// Monotonic nanoseconds. Linux uses clock_gettime(CLOCK_MONOTONIC, &ts) and adds
-// sec*1e9 + nsec. macOS x86-64 asks the kernel for the Mach timebase and raw
-// absolute-time ticks, then scales with quotient/remainder so the product cannot
-// overflow; failure is -EIO. 16 bytes of stack scratch hold the timebase/timespec.
+// Monotonic nanoseconds. Linux uses clock_gettime(CLOCK_MONOTONIC, &ts).
+// Intel Darwin returns Mach absolute time in nanoseconds; gettimeofday's third
+// output is that value, independent of the wall clock. No Mach trap #3 on Intel.
 fn e_sys_monotonic_ns(g, f, x) {
     let h = get64(g);
     let n = e_sys_label(g);
     sm_extra(g, 16);
     ng_check(g, 16);
     if (is_macos(h)) {
-        bo(g, "    sub rsp, 16\n    mov eax, 16777305\n    mov rdi, rsp\n    syscall\n    test rax, rax\n    jne ");
-        e_clock_lbl(g, f, n, 0); bo_end(g);
-        bo(g, "    mov eax, [rsp]\n    mov r8, rax\n    mov eax, [rsp+4]\n    mov r9, rax\n    mov eax, 16777219\n    syscall\n    test r8, r8\n    jle ");
-        e_clock_lbl(g, f, n, 0); bo_end(g);
-        bo(g, "    test r9, r9\n    jle ");
-        e_clock_lbl(g, f, n, 0); bo_end(g);
-        bo(g, "    xor edx, edx\n    div r9\n    mov r10, rax\n    imul r10, r8\n    mov rax, rdx\n    imul rax, r8\n    xor edx, edx\n    div r9\n    add rax, r10\n    jmp ");
+        bo(g, "    sub rsp, 16\n    xor edi, edi\n    xor esi, esi\n    mov rdx, rsp\n    mov eax, 33554548\n    syscall\n");
+        e_norm_sys(g);
+        bo(g, "    test rax, rax\n    jne ");
         e_clock_lbl(g, f, n, 1); bo_end(g);
-        e_clock_lbl(g, f, n, 0); bo(g, ":\n    mov rax, -5\n");
+        bol(g, "mov rax, [rsp]");
         e_clock_lbl(g, f, n, 1); bo(g, ":\n    add rsp, 16\n");
     } else {
         bo(g, "    sub rsp, 16\n    mov rdi, 1\n    mov rsi, rsp\n    mov eax, 228\n    syscall\n    test rax, rax\n    jne ");
@@ -1682,8 +1677,8 @@ fn e_gd_helper(g) {
     bo_beg(g); bo_num(g, "mov rax, ", tsel(is_macos(h), 0x2000158, 217)); bo_end(g);
     bol(g, "syscall");
     if (is_macos(h)) {
+        bol(g, "setb cl"); // Save syscall carry before adjusting rsp changes the flags.
         bo_beg(g); bo_num(g, "add rsp, ", NATIVE_DIR_SCRATCH); bo_end(g);
-        bol(g, "setb cl");
         bol(g, "movzx rcx, cl");
         bol(g, "add rcx, rcx");
         bol(g, "sub rcx, 1");

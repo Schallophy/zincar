@@ -17,12 +17,17 @@ def run(*args, env=None):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("phase", choices=("cold", "installed", "verify"))
-    parser.add_argument("target", choices=("linux-x86_64", "macos-aarch64", "windows-x86_64"))
+    parser.add_argument("target", choices=("linux-x86_64", "macos-aarch64",
+                                           "macos-x86_64", "windows-x86_64"))
     args = parser.parse_args()
 
     host = runpy.run_path(str(ROOT / "tools/bootstrap.py"))["host_target"]()
     if host != args.target:
         raise SystemExit(f"CI expected native {args.target}, got {host!r}")
+    if host == "macos-x86_64":
+        native_intel = runpy.run_path(str(ROOT / "tests/macho_intel_gate.py"))["native_intel"]
+        if not native_intel():
+            raise SystemExit(f"CI {args.phase} requires untranslated Intel macOS")
     # Every CI phase checks the triggering SHA against its own checkout.
     # Do not require Git metadata for local source archives.
     if os.environ.get("GITHUB_ACTIONS") == "true":
@@ -54,13 +59,21 @@ def main():
         run("tests/jit.py", "--with-core")
     else:
         run("tools/bootstrap.py", "--install")
-        # Reuse the source installation and prove first-run write denial
-        # before any native core command prepares build cache artifacts.
-        run("tests/jit_linux.py", "--installed-root", str(ROOT))
+        compiler = cache / "zincar1"
+        assembler = cache / "zincar-as"
+        if host == "linux-x86_64":
+            # Prove first-run write denial before native core prepares caches.
+            run("tests/jit_linux.py", "--installed-root", str(ROOT))
+        elif host == "macos-x86_64":
+            compiler = cache / "zincar1.macos"
+            assembler = cache / "zincar-as.macos"
+            print("Intel macOS: native build and execution; installed JIT is not supported", flush=True)
+        else:
+            raise RuntimeError(f"unhandled install target: {host}")
         assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
-        assembler_stdin["exercise"](cache / "zincar-as", cwd=ROOT)
+        assembler_stdin["exercise"](assembler, cwd=ROOT)
         core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
-        core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=cache / "zincar1")
+        core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=compiler)
 
 
 if __name__ == "__main__":
