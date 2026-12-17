@@ -85,3 +85,18 @@ separate with its existing narrow path-filtered PR and manual triggers.
 When considering a new allowlist entry, check cross-target tests, the
 bootstrap chain and other platforms' installation inputs first. Naming
 a file after a platform is not proof of isolation.
+
+
+## Optional frozen-anchor comparison
+
+The [frozen-anchor artifact pilot](frozen-anchor-artifacts.md) is a local
+comparison on Linux x86-64, macOS arm64 and Windows x64. It is selected
+when a PR changes the artifact producer/verifier or its two acceptance
+tests, or when `anchor_artifact_pilot` is enabled in a manual run. Those
+PR paths are not platform-only, so routing still runs all four native
+jobs. Intel macOS runs its ordinary cold, installed and strict verification;
+only the optional artifact comparison is not supported there.
+
+The pilot creates disposable artifacts and compares them with a separate
+cold-source run. It does not publish an artifact, reuse it in another CI
+phase, or replace any ordinary source-only check.
