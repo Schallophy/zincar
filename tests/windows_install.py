@@ -161,7 +161,7 @@ class Publication(unittest.TestCase):
             # A previously installed two-tool generation still builds, and
             # run explains how to add the missing installed JIT component.
             try:
-                older = BOOT["publish_windows"](cache, *installed[:2])
+                older = BOOT["publish_windows"](cache.resolve(), *installed[:2])
                 self.assertEqual(older.name, key(installed[:2]))
                 self.assertEqual(build(), expected)
                 absent = subprocess.run([*cmd[:-1], "run", "examples/hello.zcr"],
