@@ -88,3 +88,29 @@ All trust policies live in a separate canonical base checkout; PR workflows
 may not upload to a namespace used for trusted snapshots. A missing artifact
 uses full cold validation; retrieval errors and authorization mismatches
 stay visible. The current prototype has no signing, network or upload path.
+
+## Supervised Actions A/B
+
+The opt-in pilot is separate from required CI. Site maintainers may dispatch
+it on main, or open a same-repository PR touching the pilot. It runs Linux
+x86-64, macOS arm64 and Windows x64; the normal Intel cold path is unchanged.
+It does not fetch, publish or attest any artifact. The entire comparison uses
+one native worker per host and a disposable source-only build of its exact
+main/PR base. Test merges are created inside that worker solely for the pilot:
+a documentation-only edit and a compiler help diagnostic change whose real
+invocation must expose the new text. No benchmark edits are pushed.
+
+For each workload, cold and candidate tools must match byte-for-byte before
+a receipt can enter downstream tests. Their installed and strict controls
+use independent source roots. Both arms run the same installed core/JIT
+contracts, including real Windows publication, native COFF/C ABI and recovery,
+Linux write denial and macOS relocated/read-only execution. POSIX arms run
+the full strict semantic suite; the cold arm also runs ordinary trust
+diagnostics (S4/S10), while receipt preparation and native convergence are
+recorded in the snapshot arm. Windows does not claim the POSIX strict runner;
+its normal native install/recovery harness is retained. Platform supplemental
+CI jobs that are not part of these tested harnesses are unchanged and not
+included in pilot timings. Compare prepare + downstream total across arms;
+the occasional producer and independent control overhead are listed
+separately, and are not part of the hypothetical fast path. A single pilot
+run does not establish a production speed target.

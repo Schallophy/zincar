@@ -64,24 +64,28 @@ def snapshot_tree(root):
     return out
 
 
-def stage_checkout(dest):
+def stage_checkout(dest, source_root=ROOT):
     dest.mkdir(parents=True, exist_ok=False)
     for name in STAGE_DIRS:
-        shutil.copytree(ROOT / name, dest / name,
+        shutil.copytree(source_root / name, dest / name,
                         ignore=shutil.ignore_patterns("__pycache__"))
     for name in STAGE_FILES:
-        shutil.copy2(ROOT / name, dest / name)
+        shutil.copy2(source_root / name, dest / name)
     (dest / "tests").mkdir()
-    shutil.copytree(ROOT / "tests/lib", dest / "tests/lib",
+    shutil.copytree(source_root / "tests/lib", dest / "tests/lib",
                     ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copy2(ROOT / "tests/bootstrap.zcr", dest / "tests/bootstrap.zcr")
+    shutil.copy2(source_root / "tests/bootstrap.zcr", dest / "tests/bootstrap.zcr")
     return dest
 
 
-def install_checkout(copy_root):
-    r = run([sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"],
-            cwd=copy_root, timeout=240)
-    must(r.returncode == 0, "source installation failed", r)
+def install_checkout(copy_root, installer=None):
+    if installer is None:
+        r = run([sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"],
+                cwd=copy_root, timeout=240)
+        must(r.returncode == 0, "source installation failed", r)
+    else:
+        installer(copy_root)
+        r = None
     for name in ("jitc.macos-aarch64", "jit_runner.macos-aarch64", "jit-tools.json"):
         p = copy_root / ".build" / name
         must(p.is_file(), "installer did not install .build/" + name, r)
@@ -480,15 +484,11 @@ def test_concurrent_bridge_publication(work, installed):
 
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--with-core", action="store_true",
-                        help="reuse the freshly installed pair for native core acceptance")
-    args = parser.parse_args()
+def exercise_checkout(*, with_core, source_root=ROOT, installer=None):
     skip_if_not_apple_silicon()
     with tempfile.TemporaryDirectory(prefix="zincar-installed-jit-") as d:
         work = pathlib.Path(d)
-        original = install_checkout(stage_checkout(work / "installed"))
+        original = install_checkout(stage_checkout(work / "installed", source_root), installer)
         installed = original.rename(work / "relocated installed tree").resolve()
         test_real_install_acceptance(work, installed)
         print("  ok relocated source install: read-only cwd/cache, sandbox, user file write")
@@ -517,7 +517,7 @@ def main():
         print("  ok arguments / binary stdin-stdout / exit code")
         test_compile_error_crash_ctrl_c(work, installed)
         print("  ok compile error / crash isolation / Ctrl-C")
-        if args.with_core:
+        if with_core:
             assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
             assembler_stdin["exercise"](installed / ".build/zincar-as.aarch64", cwd=installed)
             # Stage the same fixture inventory as the Windows source install;
@@ -529,6 +529,14 @@ def main():
             core["run_core"](installed, [installed / "bin/zincar"],
                              compiler=installed / ".build/zincar1.aarch64")
     print("INSTALLED JIT PASS")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--with-core", action="store_true",
+                        help="reuse the freshly installed pair for native core acceptance")
+    args = parser.parse_args()
+    exercise_checkout(with_core=args.with_core)
 
 
 if __name__ == "__main__":
