@@ -1,5 +1,6 @@
 // The IR host supplies a short-read pipe, EINTR, and staged failures.
 import "../../lib/line_reader.zcr";
+import "std:args";
 
 fn check_failure(expected: i64) i64 {
     var reader = line_reader::init(0);
@@ -33,4 +34,42 @@ fn check_failure(expected: i64) i64 {
     return 42;
 }
 
-fn main() i64 { return check_failure(-12); }
+fn main() i64 {
+    if (args::count() > 1) { return check_file_limit(4); }
+    return check_failure(-12);
+}
+
+// A checked owner must close even when the borrowed reader fails mid-record.
+fn check_file_limit(limit: i64) i64 {
+    let file = file_open_read("test-input");
+    if (file_status(file) != 0) { return 14; }
+    var reader = line_reader::init_file();
+    var scratch: [4]u8 = [];
+    let out = owned_bytes();
+    let previous: [1]u8 = [99];
+    if (bytes_append(out, previous) != 0) { return 15; }
+    match (line_reader::next_growing_file(mut reader, mut file, view_mut(scratch), mut out, -1)) {
+        case Line(_, _) { return 16; }
+        case End() { return 17; }
+        case Failed(code) { if (code != -22 || bytes_read(out, 0) != 99) { return 18; } }
+    }
+    match (line_reader::next_growing_file(mut reader, mut file, view_mut(scratch), mut out, limit)) {
+        case Line(n, ending) {
+            if (n != 2 || ending != line_reader::CRLF || bytes_read(out, 0) != 111 ||
+                bytes_read(out, 1) != 107) { return 19; }
+        }
+        case End() { return 20; }
+        case Failed(_) { return 21; }
+    }
+    match (line_reader::next_growing_file(mut reader, mut file, view_mut(scratch), mut out, limit)) {
+        case Line(_, _) { return 22; }
+        case End() { return 23; }
+        case Failed(code) { if (code != -34 || bytes_len(out) != 0) { return 24; } }
+    }
+    match (line_reader::next_growing_file(mut reader, mut file, view_mut(scratch), mut out, limit)) {
+        case Line(_, _) { return 25; }
+        case End() { return 26; }
+        case Failed(code) { if (code != -34 || bytes_len(out) != 0) { return 27; } }
+    }
+    return 42;
+}
