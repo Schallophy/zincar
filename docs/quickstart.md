@@ -2,7 +2,10 @@
 
 Start in the root of a source checkout. You need Git and Python 3.9 or later.
 Installation here is local to this checkout: it writes tools under `.build/`
-and does not install a system command, change your PATH, or require pip.
+and does not install a system command, change your PATH, or require pip. On
+POSIX, after installation you may add the checkout's `bin/` to your PATH or
+link `bin/zincar` into an existing PATH directory. Keep the checkout with
+its installed tools; the launcher is not a standalone binary.
 
 ```text
 git clone https://github.com/Schallophy/zincar.git

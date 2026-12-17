@@ -150,6 +150,11 @@ def test_real_install_acceptance(work, installed):
     out_dir.mkdir()
     out_file = out_dir / "written.txt"
 
+    front = work / "external bin"
+    front.mkdir()
+    (front / "zincar").symlink_to(cli)
+    path_env = {**os.environ, "PATH": str(front) + os.pathsep + os.environ.get("PATH", "")}
+
     before_build = snapshot_tree(installed / ".build")
     before_cwd = snapshot_tree(ro_cwd)
     saved_cwd = make_readonly(ro_cwd)
@@ -161,6 +166,9 @@ def test_real_install_acceptance(work, installed):
         direct = run(cmd, cwd=ro_cwd, timeout=30)
         must(direct.returncode == 42 and direct.stdout == expected and direct.stderr == b"",
              "installed default run failed from read-only cwd/cache", direct)
+        linked = run(["zincar", *cmd[1:]], cwd=ro_cwd, timeout=30, env=path_env)
+        must(linked.returncode == 42 and linked.stdout == expected and linked.stderr == b"",
+             "installed default run failed through a PATH symlink", linked)
         if shutil.which("sandbox-exec"):
             deny = "(version 1)(allow default)(deny file-write*)"
             sandboxed = run(["sandbox-exec", "-p", deny, *cmd], cwd=ro_cwd, timeout=30)
