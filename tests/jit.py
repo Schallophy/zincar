@@ -475,7 +475,9 @@ def test_compile_error_crash_ctrl_c(work, installed):
 
 def test_concurrent_bridge_publication(work, installed):
     bridge = runpy.run_path(str(installed / "asm0" / "arm64_bridge.py"))
-    src = installed / "bootstrap" / "2026.12.14-02e0ba1" / "src" / "zincar" / "as.zcr"
+    # Match the bridge CLI, which resolves paths before selecting an anchor.
+    # macOS temporary directories may spell /private/var as /var.
+    src = (installed / "bootstrap" / "2026.12.14-02e0ba1" / "src" / "zincar" / "as.zcr").resolve()
     cache = work / "bridge-cache"
     entry = bridge["prepare"](src, cache)
     include = entry.with_name("as_arm64.zcr")
