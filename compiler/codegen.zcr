@@ -34,6 +34,7 @@ include "modules.zcr";
 include "ir.zcr";
 include "generics.zcr";
 include "defer.zcr";
+include "owned_bytes.zcr";
 include "propagate.zcr";
 
 // ---------------------------------------------------------------------------
@@ -596,7 +597,7 @@ fn fp_expr(g, e) {
 fn call_ret_type(g, e) {
     let p = n_name(e);
     let n = n_namelen(e);
-    if (is_view_io(p, n)) { return 4; }
+    if (is_view_io(p, n) || owner_op(p, n)) { return 4; }
     if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12)) { return LANG_F64; }
     if (name_is(p, n, "f64_to_bits", 11)) { return 8; }
     if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
@@ -1487,7 +1488,7 @@ fn declare(g, p, n, tag, num, mut, tcode, tag2, num2) {
 // Returns 0 when not found, without an error — the caller still has to check the constant table.
 // A return value is used instead of "making lookup exit directly", because "not a local" is a normal path,
 // not an error path.
-fn find_var(g, p, n) {
+fn find_var_raw(g, p, n) {
     var k = GNV(g) - 1;
     while (k >= 0) {
         let e = get64(g + 40) + k * 64;
@@ -1497,6 +1498,15 @@ fn find_var(g, p, n) {
         k = k - 1;
     }
     return 0;
+}
+
+fn find_var(g, p, n) {
+    let b = find_var_raw(g, p, n);
+    if (b && get64(b + 48) == OWN_BYTE_TAG) {
+        g_fail_name(g, get64(g + 176), "owned bytes ", p, n,
+            " may only be named directly by owned-byte operations");
+    }
+    return b;
 }
 
 fn lookup(g, p, n, line) {
@@ -1900,6 +1910,8 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "put64", 5)) { return 11; }
     if (name_is(p, n, "put8", 4)) { return 11; }
     if (is_view_io(p, n)) { return 8; }
+    let ow = owner_op(p, n);
+    if (ow) { return owner_arity(ow) * 4; }
     if (name_is(p, n, "sys_read", 8)) { return 13; }
     if (name_is(p, n, "sys_write", 9)) { return 13; }
     if (name_is(p, n, "sys_open", 8)) { return 9; }
@@ -2775,6 +2787,8 @@ fn gen_call(g, e, want_dst) {
 
     let fp = fp_intrinsic(g, e, p, n);
     if (fp) { return fp; }
+    let ow = owner_op(p, n);
+    if (ow) { return gen_owner_call(g, e, ow); }
     if (is_builtin(p, n) != 0 && call_has_borrow_arg(e) != 0) {
         g_fail(g, line, "mutable borrow cannot be passed to a built-in or FFI function");
     }
@@ -3557,6 +3571,9 @@ fn gen_binding(g, s) {
     let line = n_line(s);
     var ann = resolve_bound(g, n_blob(s));
     let init_expr = n_kid(s, 0);
+    if (n_kind(init_expr) == 18 && owner_op(n_name(init_expr), n_namelen(init_expr)) == 1) {
+        return gen_owner_init(g, s, init_expr);
+    }
     if (n_kind(init_expr) == 35) {
         let base = bind_slot(g, gen_array_init(g, init_expr, ann));
         let b = declare(g, n_name(s), n_namelen(s), VT(base), VN(base), n_extra(s), ann, 0, 0);
@@ -4392,6 +4409,7 @@ fn gen_stmt(g, s) {
     if (k == 12) {                       // expression statement
         let e = n_child(s);
         if (n_kind(e) == 18) {
+            if (owner_op(n_name(e), n_namelen(e)) == 8) { return gen_owner_release(g, e); }
             let rt = call_ret_type(g, e);
             if (is_enum(rt)) {
                 gen_enum(g, e, rt);

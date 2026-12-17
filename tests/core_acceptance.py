@@ -31,6 +31,7 @@ CHECKED = (
     ("slice-u16", FIXTURES / "slice-u16.zcr", False),
     ("borrow-mut", FIXTURES / "borrow-mut.zcr", False),
     ("borrow-try", FIXTURES / "borrow-try.zcr", False),
+    ("owned-bytes", FIXTURES / "owned-bytes.zcr", False),
 )
 STDIO = FIXTURES / "stdio-first.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
