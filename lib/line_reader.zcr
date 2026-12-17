@@ -1,0 +1,111 @@
+module line_reader;
+
+pub const UNTERMINATED = 0;
+pub const LF = 1;
+pub const CRLF = 2;
+
+// Line carries the payload byte count and one of the ending constants above.
+// A zero-length Line is an empty physical line. No result references a buffer.
+pub enum Next { Line(i64, i64), End(), Overlong(), Failed(i64) }
+
+// Treat fields as internal. Keep one reader per descriptor stream.
+pub struct Reader { fd: i64, pos: i64, end: i64, status: i64 }
+
+pub fn init(fd: i64) self::Reader {
+    return self::Reader { fd: fd, pos: 0, end: 0, status: 1 };
+}
+
+// Compare byte ranges without forming an exclusive end address.
+fn overlaps(a: []mut u8, b: []mut u8) bool {
+    if (len(a) == 0 || len(b) == 0) { return false; }
+    var a_addr: u64 = 0;
+    var b_addr: u64 = 0;
+    unsafe {
+        a_addr = ptr(a);
+        b_addr = ptr(b);
+    }
+    // Bias the signed comparison to order the bits as unsigned addresses.
+    let a_order: i64 = a_addr ^ (1 << 63);
+    let b_order: i64 = b_addr ^ (1 << 63);
+    // Subtract smaller from larger. A distance with its top bit set
+    // exceeds every valid slice length, so treat it as disjoint.
+    if (a_order <= b_order) {
+        let distance: i64 = b_addr - a_addr;
+        return distance >= 0 && distance < len(a);
+    }
+    let distance: i64 = a_addr - b_addr;
+    return distance >= 0 && distance < len(b);
+}
+
+// The caller owns fd and both buffers. Reuse the same nonempty scratch
+// storage across calls and preserve its prefetched bytes and the fd position.
+// Overlapping buffers fail with -22 before any I/O or mutation; retrying
+// with a disjoint output is allowed.
+// Out can change between calls. Its capacity excludes LF and CRLF delimiters.
+// Only a Line result makes out[0..n] valid. EOF and read errors are sticky;
+// Overlong has consumed through the next LF or EOF and permits another call.
+pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Next {
+    if (self::overlaps(scratch, out)) { return self::Next.Failed(0 - 22); }
+    if (reader.status == 0) { return self::Next.End(); }
+    if (reader.status < 0) { return self::Next.Failed(reader.status); }
+    var pos = reader.pos;
+    var end = reader.end;
+    if (len(scratch) == 0 || pos < 0 || pos > end || end > len(scratch)) {
+        return self::Next.Failed(0 - 22);
+    }
+
+    var used = 0;
+    var overlong = false;
+    var pending_cr = false;
+    while (1) {
+        if (pos == end) {
+            let got = read_view(reader.fd, scratch);
+            if (got == 0 - 4) { continue; } // EINTR
+            if (got <= 0) {
+                reader.status = got;
+                if (got < 0) { return self::Next.Failed(got); }
+                if (overlong) { return self::Next.Overlong(); }
+                // At EOF a pending CR is data, since it had no following LF.
+                if (pending_cr) {
+                    if (used == len(out)) { return self::Next.Overlong(); }
+                    out[used] = 13;
+                    used = used + 1;
+                }
+                if (used == 0) { return self::Next.End(); }
+                return self::Next.Line(used, self::UNTERMINATED);
+            }
+            pos = 0;
+            end = got;
+        }
+
+        let start = pos;
+        while (pos < end && scratch[pos] != 10) { pos = pos + 1; }
+        let newline = pos < end;
+        let split_crlf = pending_cr && newline && pos == start;
+        if (pending_cr && !split_crlf && !overlong) {
+            if (used == len(out)) { overlong = true; }
+            else { out[used] = 13; used = used + 1; }
+        }
+        // Keep the final CR undecided until the next byte is known, including
+        // when the fragment ends at the end of a short read.
+        let trailing_cr = pos > start && scratch[pos - 1] == 13;
+        pending_cr = trailing_cr && !newline;
+        var count = pos - start;
+        if (trailing_cr) { count = count - 1; }
+        if (!overlong && count != 0) {
+            if (count > len(out) - used) { overlong = true; }
+            else {
+                slice_copy(out, used, scratch, start, count);
+                used = used + count;
+            }
+        }
+        if (newline) {
+            reader.pos = pos + 1;
+            reader.end = end;
+            if (overlong) { return self::Next.Overlong(); }
+            if (trailing_cr || split_crlf) { return self::Next.Line(used, self::CRLF); }
+            return self::Next.Line(used, self::LF);
+        }
+    }
+    return self::Next.End();
+}

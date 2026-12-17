@@ -65,7 +65,7 @@ def stage_sources(work, windows=False):
     files = [root / name for name in (
         "tools/tool_policy.py",
         "bin/zincar", "zincarc", "bootstrap.lock", "tools/bootstrap.py", "tools/capacity_gate.py",
-        "tools/anchor_audit.py", "tools/bootstrap_anchors.json", "tools/bootstrap_seed.json",
+        "tools/anchor_audit.py", "tools/bootstrap_anchors.json", "tools/bootstrap_seed.json", "tests/bootstrap_token_anchor.py",
         "tools/mkexe.zcr", "tools/sha256.zcr", "tools/stack_gate.py", "tools/frame_gate.py", "tools/guard_gate.py", "tests/bootstrap.zcr",
     )]
     for folder in ("asm0", "cc", "ir", "limits"):
@@ -205,6 +205,11 @@ def cold_bootstrap(target):
             if not data or data != right.read_bytes():
                 raise ValueError(f"mismatch: {left.relative_to(cache)} vs {right.relative_to(cache)}")
             print(f"{hashlib.sha256(data).hexdigest()}  {left.relative_to(cache)}")
+        check = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
+        anchors = cache / "anchor"
+        old = anchors / check["OLD"]
+        new = anchors / check["DYNAMIC"]
+        check["verify"](work, target, old / "zincar1", new / "zincar1", new / "zincar-as")
         for gate in ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py"):
             subprocess.run([sys.executable, "-I", "-B", "tools/" + gate, target,
                             str(trust / "zincar3"), str(trust / "zincar-as")],

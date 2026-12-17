@@ -335,6 +335,22 @@ class Publication(unittest.TestCase):
             generation = cache / current.read_text().strip()
             core["run_core"](root, cmd[:-1], env=env, compiler=generation / "zincar1.exe")
 
+            sb = runpy.run_path(str(ROOT / "tests/safe_buffer.py"))
+            sb["check_rejections"](root, [str(cc), "--target=windows-x86_64"],
+                                   raw_compiler=True, cwd=root, env=env)
+            for fixture in ("safe-buffer.zcr", "slice-u16.zcr"):
+                sb["run_ir"](root, cc, root / "tests/fixtures" / fixture, root,
+                             target="windows-x86_64", env=env)
+            print("PASS: Windows installed slice_copy native, IR and rejection cases")
+
+            bw = runpy.run_path(str(ROOT / "tests/borrow.py"))
+            bw["check_rejections"](root, [str(cc), "--target=windows-x86_64"],
+                                   raw_compiler=True, cwd=root, env=env)
+            for fixture in ("borrow-mut.zcr", "borrow-try.zcr"):
+                bw["run_ir"](root, cc, root / "tests/fixtures" / fixture, root,
+                             target="windows-x86_64", env=env)
+            print("PASS: Windows installed mutable borrow native, IR and rejection cases")
+
             def verify_native_f64():
                 for name, argv, expected in (("typed", ["one", "two"], 42),
                                                ("win64_words", ["one", "two"], 58)):

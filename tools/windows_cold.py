@@ -255,6 +255,10 @@ def main():
     native(pair, previous_wrapped)
     print(f"Bootstrap timing: Win64 current tools and native verification "
           f"{(perf_counter() - start) * 1000:.0f} ms", file=sys.stderr, flush=True)
+    check = runpy.run_path(str(ROOT / "tests/bootstrap_token_anchor.py"))
+    old = ROOT / "stages" / check["OLD"]
+    new = ROOT / "stages" / check["DYNAMIC"]
+    check["verify"](ROOT, "windows-x86_64", old / "main.exe", new / "main.exe", new / "as.exe")
     for gate in ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py"):
         subprocess.run([*PYTHON, "tools/" + gate, "windows-x86_64",
                         "bin/zincar1.exe", "bin/zincar-as.exe"], cwd=ROOT, check=True)

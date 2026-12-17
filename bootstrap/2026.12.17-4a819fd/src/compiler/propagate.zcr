@@ -1,0 +1,89 @@
+// Checked binding propagation reuses enum sret and the static cleanup
+// epilogue. Only an authenticated, checked standard carrier can enter here.
+const PROP_ENTRY = DEFER_STATE_BYTES;
+const PROP_STATE_BYTES = PROP_ENTRY + 8;
+
+fn prop_reset(g, f) {
+    put64(g + PROP_ENTRY, n_kind(f) != 2 || name_is(n_name(f), n_namelen(f), "main", 4));
+    return 0;
+}
+
+// Carrier validation already proved both variants exist with the expected
+// payload shapes, but their declared tags need not be in source order.
+fn prop_tag(g, tc, name, len, line) {
+    var v = n_child(struct_by_id(g, enum_decl_id(tc)));
+    while (v) {
+        if (name_is(n_name(v), n_namelen(v), name, len)) { return n_extra(v); }
+        v = n_sib(v);
+    }
+    g_fail(g, line, "missing variant in authenticated carrier");
+}
+
+fn prop_types(g, s, ty, rt) {
+    let line = n_line(s);
+    let carrier = enum_carrier(g, ty);
+    if (!carrier || !enum_instance(ty)) {
+        g_fail(g, line, "? requires a standard Option or Result (import \"std:option\" or \"std:result\"; use match for other types)");
+    }
+    if (!enum_instance(rt) || enum_carrier(g, rt) != carrier || enum_decl_id(rt) != enum_decl_id(ty)) {
+        g_fail(g, line, "? requires the same standard carrier in the enclosing result");
+    }
+    if (carrier == 2) {
+        let err = enum_type_argument(ty, 1);
+        if (err != enum_type_argument(rt, 1)) {
+            g_fail(g, line, "? error type must match exactly");
+        }
+        if (err < 1 || err > 9) { g_fail(g, line, "? error type must be integer or bool"); }
+    }
+    if (n_blob(s) && resolve_bound(g, n_blob(s)) != enum_type_argument(ty, 0)) {
+        g_fail(g, line, "? binding annotation must match the success type exactly");
+    }
+    defer_check_return(g, 0, rt, line);
+    return carrier;
+}
+
+fn prop_fail(g, rt, carrier, src, line) {
+    let dst = vnew(g, 2, 0);
+    var tag = 0;
+    if (carrier == 1) { tag = prop_tag(g, rt, "None", 4, line); }
+    else { tag = prop_tag(g, rt, "Err", 3, line); }
+    emit_store(g, dst, 0, vnew(g, 0, tag), 8);
+    let size = type_size(g, rt, line);
+    for (var off = 8; off < size; off = off + 8) {
+        var value = vnew(g, 0, 0);
+        if (carrier == 2 && off == 8) { value = enum_word(g, src, off); }
+        emit_store(g, dst, off, value, 8);
+    }
+    route_return(g, vnew(g, 0, 0));
+    return 0;
+}
+
+fn gen_try_binding(g, s) {
+    let line = n_line(s);
+    if (!get64(g + 224) || get64(g + 232) || get64(g + PROP_ENTRY)) {
+        g_fail(g, line, "? requires a checked ordinary non-main function outside unsafe");
+    }
+    let e = n_child(s);
+    let ty = expr_type(g, e);
+    let rt = get64(g + 216);
+    let carrier = prop_types(g, s, ty, rt);
+    let frame = expr_frame(g, e);
+    let src = gen_enum(g, e, ty);
+    var tag = 0;
+    if (carrier == 1) { tag = prop_tag(g, ty, "Some", 4, line); }
+    else { tag = prop_tag(g, ty, "Ok", 2, line); }
+    let check = new_tmp(g);
+    emit_binop(g, check, 15, enum_word(g, src, 0), vnew(g, 0, tag));
+    let good = new_lab(g);
+    let bad = new_lab(g);
+    emit_br(g, vnew(g, 1, check), good, bad);
+    emit_label(g, bad);
+    prop_fail(g, rt, carrier, src, line);
+    emit_label(g, good);
+    let value = enum_word(g, src, 8);
+    own_set(g, VN(value));
+    let success = enum_type_argument(ty, 0);
+    let binding = declare(g, n_name(s), n_namelen(s), VT(value), VN(value), 0, success, 0, 0);
+    if (tc_addr_like(success)) { frame_set(g, binding, frame); }
+    return 0;
+}

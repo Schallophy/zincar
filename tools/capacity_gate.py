@@ -9,7 +9,7 @@ import tempfile
 
 CI_SOURCE_REFERENCE = 1_048_576  # predecessor envelope, not a runtime capacity
 HISTORICAL_LABEL_MAX = 8192
-CI_TOKEN_REFERENCE = 167936  # predecessor envelope, not a live runtime capacity
+TOKEN_FIXTURE_SIZE = 167936  # historical reference used as an ordinary stress size
 CI_AST_REFERENCE = 98_304  # frozen predecessor envelope, not a live runtime capacity
 SINGLE_SOURCE_MAX = 512 * 1024
 
@@ -93,11 +93,12 @@ def verify(target, compiler, assembler):
     label_cap = stats[7]
     if label_cap <= HISTORICAL_LABEL_MAX:
         raise ValueError("live generated label limit did not advance past the historical 8192")
-    for name, used, maximum in zip(("source bytes (CI reference, not a runtime limit)",
-                                   "lexer tokens (CI reference, not a runtime limit)",
-                                   "AST nodes (CI reference, not a runtime limit)",
-                                   "generated IR labels"), stats[::2],
-                                   (CI_SOURCE_REFERENCE, CI_TOKEN_REFERENCE, CI_AST_REFERENCE, stats[7])):
+    print(f"Compiler capacity: live lexer tokens {stats[2]} (dynamic)", flush=True)
+    for name, used, maximum in (
+        ("source bytes (CI reference, not a runtime limit)", stats[0], CI_SOURCE_REFERENCE),
+        ("AST nodes (CI reference, not a runtime limit)", stats[4], CI_AST_REFERENCE),
+        ("generated IR labels", stats[6], label_cap),
+    ):
         if not 0 < used < maximum:
             raise ValueError(f"compiler {name}: no usable headroom ({used}/{maximum})")
         percent = used * 100.0 / maximum
@@ -257,7 +258,7 @@ def verify(target, compiler, assembler):
 
         # Cross the former lexical cap (including EOF) without stressing AST/lowering
         # quotas: each regular assignment uses 20 tokens and two AST nodes.
-        token_cap = CI_TOKEN_REFERENCE
+        token_cap = TOKEN_FIXTURE_SIZE
         count, remainder = divmod(token_cap - 34, 20)
         if count < 1 or remainder % 2:
             raise ValueError("token fixture requires a sufficiently large even cap")

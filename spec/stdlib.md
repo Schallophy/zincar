@@ -1,8 +1,28 @@
 # zincar standard library (v0)
 
-This file answers exactly one question: **what belongs in the standard library, and what does not.**
+This file defines what belongs in the standard library, who pays for it, and
+how public APIs expose that cost.
 
-The criterion is not "is it useful", but "who pays for it".
+## API design: convenient defaults, explicit control
+
+Make ordinary operations straightforward and safe. Where applications have a
+real reason to choose how an operation uses resources or handles failures,
+also provide an entry point that lets the caller make that choice. This is
+not a requirement to provide two versions of every API.
+
+- A convenience API may manage buffers and choose reasonable defaults. Its
+  contract must say whether it allocates or copies, who owns any retained
+  storage, and how allocation or limit failures are reported.
+- A control-oriented API should let the caller supply buffers, capacity bounds
+  or a streaming destination where those decisions matter. An allocation-free
+  or zero-copy promise applies only when documented for that entry point.
+- Keep validation and format semantics shared. A resource-policy choice must
+  not silently truncate, skip data, turn a partial result into success, or
+  relax safety checks. Avoid requiring callers to honor a lifetime that the
+  API cannot enforce.
+- Keep optional convenience machinery out of the low-level path. This policy
+  does not change the caller-owned storage contract of the data abstractions
+  in §9.
 
 ---
 
@@ -313,6 +333,21 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   everything else passes `[]u8`. `tests/io.zcr` feeds it a pipe and checks the echo, the short
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
+
+### Buffered input by physical line
+
+[`lib/line_reader.zcr`](../lib/line_reader.zcr) uses a caller-owned descriptor,
+read buffer, and destination buffer. It reports LF, CRLF, and unterminated
+records and drains oversized records before reporting them. See the
+[line-reader examples](../experiments/line-reader/README.md) for the API,
+capacity and recovery contract.
+
+This is the explicit-capacity entry point. A growing counterpart should reuse
+its buffer across lines and grow before consuming the rest of an overlong
+record; retrying this entry point after `Overlong` cannot recover that record.
+A growing entry point needs a safe ownership contract, checked growth with
+reportable allocation/limit failures, and the same line endings and I/O error
+behavior. This describes the design of a future API, not an existing one.
 
 ## 12. File metadata (`lib/stat.zcr`)
 
