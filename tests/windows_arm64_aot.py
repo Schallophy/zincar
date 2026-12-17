@@ -51,10 +51,16 @@ def native(artifacts):
             exe = artifacts / (name + ".exe")
             check_pe(exe.read_bytes(), True)
             path = Path(tmp) / (name + " 文档.txt")
-            result = run([exe, "", "测试", path])
-            assert (result.returncode, result.stdout, result.stderr) == (
-                42, b"firstsecond", b"arm64 ready"), result
-            assert path.read_bytes() == b"firstsecond"
+            append = Path(tmp) / (name + " 追加.txt")
+            failures = {68: "create", 69: "append open", 73: "first write",
+                        74: "first close", 75: "second write", 76: "second close",
+                        77: "append-only path"}
+            for pass_no in range(2):  # missing paths, then existing paths
+                result = run([exe, "", "测试", path, append])
+                assert (result.returncode, result.stdout, result.stderr) == (
+                    42, b"firstsecond", b"arm64 ready"), (failures.get(result.returncode), result)
+                assert path.read_bytes() == b"firstsecond"  # each creation truncates
+                assert append.read_bytes() == b"append" * (pass_no + 1)  # each write appends
     print("Windows ARM64 AOT native PASS: both outputs ran with stdout/stderr, UTF-8 argv and files")
 
 

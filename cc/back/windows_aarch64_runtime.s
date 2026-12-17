@@ -348,14 +348,30 @@ enter zcr_windows_open_mode, 48
     win_call MultiByteToWideChar
     cbz w0, .Lopen_convert_error
     ldr w9, [sp]
-    mov w1, #0x80000000
+    mov w4, #3            // OPEN_EXISTING
+    .ifdef ZCR_AOT
+        cmp w9, #3
+        b.eq .Lopen_create
+        cmp w9, #4
+        b.eq .Lopen_append
+    .endif
+    mov w1, #0x80000000   // GENERIC_READ
     cbz w9, .Lopen_call
-    mov w1, #0x40000000
+    mov w1, #0x40000000   // GENERIC_WRITE
     cmp w9, #1
     b.eq .Lopen_call
-    mov w1, #0xC0000000
+    mov w1, #0xC0000000   // GENERIC_READ | GENERIC_WRITE
+    b .Lopen_call
+.ifdef ZCR_AOT
+.Lopen_create:
+    mov w1, #0x40000000   // GENERIC_WRITE
+    mov w4, #2            // CREATE_ALWAYS (create or truncate)
+    b .Lopen_call
+.Lopen_append:
+    mov w1, #4            // FILE_APPEND_DATA, deliberately no FILE_WRITE_DATA
+    mov w4, #4            // OPEN_ALWAYS (create or append)
+.endif
 .Lopen_call:
-    mov w4, #3            // OPEN_EXISTING
     ldr x0, [sp, #24]
     mov w2, #7
     mov x3, #0
