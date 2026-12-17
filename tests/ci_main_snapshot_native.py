@@ -167,10 +167,26 @@ def install_pair(source, target, receipt):
             raise ValueError("Windows publisher did not install the exact receipt")
     else:
         cache.mkdir()
-        suffix = ".aarch64" if target == "macos-aarch64" else ""
-        compiler, assembler = cache / ("zincar1" + suffix), cache / ("zincar-as" + suffix)
+        cli = runpy.run_path(str(source / "bin/zincar"))
+        tools = cli["Tools"](target, "auto")
+        compiler, assembler = Path(tools.c1), Path(tools.asm)
+        # The ordinary source installer first builds its driver, leaving a
+        # current base pair and tiny seed products. Publish these distinct
+        # roles too; otherwise a first --native build from an unrelated
+        # directory can try to reconstruct the base relative to that cwd.
+        executable(Path(tools.base), pair["compiler"])
         executable(compiler, pair["compiler"])
         executable(assembler, pair["assembler"])
+        tools.set_origin(tools.base, tools.anchor_label())
+        tools.set_origin(tools.asm, tools.anchor_label())
+        working = Path.cwd()
+        os.chdir(source)
+        try:
+            tools.ensure_seed()
+        finally:
+            os.chdir(working)
+        if (cache / "anchor").exists():
+            raise ValueError("receipt installation reconstructed the historical anchor chain")
         if target == "macos-aarch64":
             BOOT["install_jit_tools"](source, target, compiler, assembler)
         else:
