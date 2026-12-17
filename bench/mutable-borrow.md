@@ -1,9 +1,11 @@
 # Call-site mutable borrow: validation and Writer notes
+> Status: the full safe Writer migration is implemented in this branch; see [std-json-writer.md](std-json-writer.md). The isolated experiment below is retained as historical notes.
+
 
 This change adds only the first conservative call-site mutable borrow for
 named local record values. It does not add a general borrow checker, change
 ordinary record layout/ABI, raise the 32-byte by-value record limit, or modify
-#83 or the official external application pin.
+the JSON Writer reference branch.
 
 ## Contract and tests
 
@@ -40,7 +42,7 @@ python3 -I -B tools/bootstrap.py --cold
 
 ## Isolated #83 JSON Writer experiment
 
-The #83 branch (`feat/std-json`, commit `7fdcdd1`) and official external application pin were
+The JSON Writer reference branch was
 not modified. An isolated copy was made under the ignored
 `.build/validation/writer` directory:
 
