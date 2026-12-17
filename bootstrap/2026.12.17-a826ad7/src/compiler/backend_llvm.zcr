@@ -1,0 +1,1072 @@
+// LLVM text backend. Mutable IR temporaries use alloca slots; mem2reg
+// recovers SSA when optimized. Target-specific startup is emitted below.
+
+include "ir.zcr";
+
+const LL_HEAP_BYTES = 65536;
+
+fn ll_fail(msg) {
+    zcr_eprint("Backend error: ");
+    zcr_eprintln(msg);
+    zcr_exit(1);
+}
+
+fn ll_fail_kind(k) {
+    zcr_eprint("Backend error: LLVM backend does not yet support IR instruction #");
+    zcr_eputn(k);
+    zcr_eprintln("(unknown instruction)");
+    zcr_exit(1);
+}
+
+// IR widths are byte counts; LLVM integer types are bit widths.
+fn ll_wty(g, w) {
+    if (w == 8) { bo(g, "i64"); }
+    else if (w == 4) { bo(g, "i32"); }
+    else if (w == 2) { bo(g, "i16"); }
+    else { bo(g, "i8"); }
+    return 0;
+}
+
+fn ll_new(g) {
+    let n = get64(g + 80);
+    put64(g + 80, n + 1);
+    return n;
+}
+
+fn ll_imm(g, n) {
+    // bon already handles negatives (including the i64 minimum); do not take the absolute value again here.
+    bon(g, n);
+    return 0;
+}
+
+fn ll_name(g, s) {
+    bo(g, "@\"");
+    bo_raw(g, sdata(s), slen(s));
+    bo(g, "\"");
+    return 0;
+}
+
+fn ll_lbl(g, s) {
+    bo_raw(g, sdata(s), slen(s));
+    return 0;
+}
+
+fn ll_target(h) { return get64(h + 136); }
+
+// x86-64 startup uses libc's main (see ll_start_x86); the user main has to give way.
+fn ll_fname(g, h, s) {
+    if (ll_target(h) != TGT_ARM && zcr_strcmp(sdata(s), "main") == 0) {
+        bo(g, "@\"zcr_main\"");
+    } else if (c_sig(h, s)) {
+        bo(g, "@\"cabi.");
+        bo_raw(g, sdata(s), slen(s));
+        bo(g, "\"");
+    } else {
+        ll_name(g, s);
+    }
+    return 0;
+}
+
+fn ll_slot(g, tag, num) {
+    if (tag == 1) { bo(g, "%t"); } else { bo(g, "%p"); }
+    bon(g, num);
+    bo(g, "_s");
+    return 0;
+}
+
+// Read an operand into a fresh SSA name. Immediates return -1; the caller prints them directly.
+fn ll_op(g, base, slot) {
+    if (vtag(base, slot) == 0) {
+        return 0 - 1;
+    }
+    let n = ll_new(g);
+    bo_num(g, "  %v", n);
+    bo(g, " = load i64, ptr ");
+    ll_slot(g, vtag(base, slot), vnum(base, slot));
+    bo(g, "\n");
+    return n;
+}
+
+fn ll_val(g, base, slot, v) {
+    if (v >= 0) {
+        bo_num(g, "%v", v);
+    } else {
+        ll_imm(g, vnum(base, slot));
+    }
+    return 0;
+}
+
+// Convert an i64 value to a pointer; the address is computed into an SSA name first, and with offset 0 the original operand is used as is.
+fn ll_ptr(g, base, slot, a) {
+    let p = ll_new(g);
+    bo_num(g, "  %v", p);
+    bo(g, " = inttoptr i64 ");
+    ll_val(g, base, slot, a);
+    bo(g, " to ptr\n");
+    return p;
+}
+
+fn ll_st(g, dst, v) {
+    bo(g, "  store i64 ");
+    if (v >= 0) { bo_num(g, "%v", v); } else { bo(g, "0"); }
+    bo_num(g, ", ptr %t", dst);
+    bo(g, "_s\n");
+    return 0;
+}
+
+fn ll_take(mx, n) {
+    if (n > mx) { return n; }
+    return mx;
+}
+
+// Highest temporary number used by this function; the slots are allocated once in the entry block.
+fn ll_maxtmp(f) {
+    var mx = 0 - 1;
+    var x = fn_head(f);
+    while (x != 0) {
+        let k = ik(x);
+        if (k != 10 && i_dst(x) >= 0) { mx = ll_take(mx, i_dst(x)); }
+        var s = 0;
+        while (s < 3) {
+            if (vtag(x + 32, s) == 1) { mx = ll_take(mx, vnum(x + 32, s)); }
+            s = s + 1;
+        }
+        if (k == 9 || k == 13) {
+            var j = 0;
+            let ap = i_argp(x);
+            while (j < i_nargs(x)) {
+                if (get64(ap + j * 16) == 1) {
+                    mx = ll_take(mx, get64(ap + j * 16 + 8));
+                }
+                j = j + 1;
+            }
+        }
+        x = i_next(x);
+    }
+    return mx;
+}
+
+fn ll_cmp_text(g, op) {
+    if (op == 11) { bo(g, "slt"); }
+    else if (op == 12) { bo(g, "sle"); }
+    else if (op == 13) { bo(g, "sgt"); }
+    else if (op == 14) { bo(g, "sge"); }
+    else if (op == 15) { bo(g, "eq"); }
+    else { bo(g, "ne"); }
+    return 0;
+}
+
+fn ll_f64_convert(g, x, op, va) {
+    let a = ll_new(g);
+    let b = ll_new(g);
+    bo_num(g, "  %v", a);
+    if (op == 42) { bo(g, " = sitofp i64 "); }
+    else { bo(g, " = bitcast i64 "); }
+    ll_val(g, x + 32, 0, va); bo(g, " to double\n");
+    bo_num(g, "  %v", b);
+    if (op == 42) { bo_num(g, " = bitcast double %v", a); }
+    else { bo_num(g, " = fptosi double %v", a); }
+    bo(g, " to i64\n");
+    ll_st(g, i_dst(x), b);
+    return 0;
+}
+
+fn ll_f64(g, x, op, va, vb) {
+    if (op >= 42) { return ll_f64_convert(g, x, op, va); }
+    let a = ll_new(g);
+    let b = ll_new(g);
+    let r = ll_new(g);
+    let z = ll_new(g);
+    bo_num(g, "  %v", a); bo(g, " = bitcast i64 ");
+    ll_val(g, x + 32, 0, va); bo(g, " to double\n");
+    bo_num(g, "  %v", b); bo(g, " = bitcast i64 ");
+    ll_val(g, x + 32, 1, vb); bo(g, " to double\n");
+    bo_num(g, "  %v", r); bo(g, " = ");
+    if (op < IR_F64_CMP) { bo(g, "f"); }
+    else { bo(g, tsel(op == 41, "fcmp u", "fcmp o")); }
+    bo(g, op_text(op) + 4);
+    bo_num(g, " double %v", a); bo_num(g, ", %v", b); bo(g, "\n");
+    bo_num(g, "  %v", z);
+    if (op < IR_F64_CMP) { bo_num(g, " = bitcast double %v", r); }
+    else { bo_num(g, " = zext i1 %v", r); }
+    bo(g, " to i64\n");
+    ll_st(g, i_dst(x), z);
+    return 0;
+}
+
+fn ll_inst(g, f, x) {
+    let k = ik(x);
+    if (k == 1) {                        // Const
+        bo(g, "  store i64 ");
+        ll_imm(g, i_imm(x));
+        bo_num(g, ", ptr %t", i_dst(x)); bo(g, "_s\n");
+        return 0;
+    }
+    if (k == 2) {                        // Copy
+        // Copy may carry an immediate (e.g. the length in view = array).
+        // ll_op returns -1 for it; ll_val reads the actual operand.
+        let v = ll_op(g, x + 32, 0);
+        bo(g, "  store i64 ");
+        ll_val(g, x + 32, 0, v);
+        bo_num(g, ", ptr %t", i_dst(x)); bo(g, "_s\n");
+        return 0;
+    }
+    if (k == 3) {                        // Binop
+        let op = i_f1(x);
+        let va = ll_op(g, x + 32, 0);
+        let vb = ll_op(g, x + 32, 1);
+        if (ir_f64(op)) { return ll_f64(g, x, op, va, vb); }
+        if (op >= 11) {
+            let r = ll_new(g);
+            bo_num(g, "  %v", r);
+            bo(g, " = icmp ");
+            ll_cmp_text(g, op);
+            bo(g, " i64 ");
+            ll_val(g, x + 32, 0, va);
+            bo(g, ", ");
+            ll_val(g, x + 32, 1, vb);
+            bo(g, "\n");
+            let z = ll_new(g);
+            bo_num(g, "  %v", z);
+            bo_num(g, " = zext i1 %v", r);
+            bo(g, " to i64\n");
+            ll_st(g, i_dst(x), z);
+            return 0;
+        }
+        if (op == 9 || op == 10) {
+            // Shifts of >=64 are poison in LLVM; native takes only the low 6 bits, so align explicitly.
+            let m = ll_new(g);
+            bo_num(g, "  %v", m);
+            bo(g, " = and i64 ");
+            ll_val(g, x + 32, 1, vb);
+            bo(g, ", 63\n");
+            let r = ll_new(g);
+            bo_num(g, "  %v", r);
+            bo(g, " = ");
+            if (op == 9) { bo(g, "shl"); } else { bo(g, "ashr"); }
+            bo(g, " i64 ");
+            ll_val(g, x + 32, 0, va);
+            bo_num(g, ", %v", m);
+            bo(g, "\n");
+            ll_st(g, i_dst(x), r);
+            return 0;
+        }
+        let r = ll_new(g);
+        bo_num(g, "  %v", r);
+        bo(g, " = ");
+        if (op == 1) { bo(g, "add"); }
+        else if (op == 2) { bo(g, "sub"); }
+        else if (op == 3) { bo(g, "mul"); }
+        else if (op == 4) { bo(g, "sdiv"); }
+        else if (op == 5) { bo(g, "srem"); }
+        else if (op == 6) { bo(g, "and"); }
+        else if (op == 7) { bo(g, "or"); }
+        else if (op == 8) { bo(g, "xor"); }
+        else { bo(g, "add"); }
+        bo(g, " i64 ");
+        ll_val(g, x + 32, 0, va);
+        bo(g, ", ");
+        ll_val(g, x + 32, 1, vb);
+        bo(g, "\n");
+        ll_st(g, i_dst(x), r);
+        return 0;
+    }
+    if (k == 6) {                        // Label
+        ll_lbl(g, i_f1(x));
+        bo(g, ":\n");
+        return 0;
+    }
+    if (k == 7) {                        // Jump
+        bo(g, "  br label %");
+        ll_lbl(g, i_f1(x));
+        bo(g, "\n");
+        return 0;
+    }
+    if (k == 8) {                        // Branch
+        let v = ll_op(g, x + 32, 0);
+        let c = ll_new(g);
+        bo_num(g, "  %v", c);
+        bo(g, " = icmp ne i64 ");
+        ll_val(g, x + 32, 0, v);
+        bo(g, ", 0\n");
+        bo_num(g, "  br i1 %v", c);
+        bo(g, ", label %");
+        ll_lbl(g, i_f1(x));
+        bo(g, ", label %");
+        ll_lbl(g, i_imm(x));
+        bo(g, "\n");
+        return 0;
+    }
+    if (k == 9) {                        // Call
+        // The argument loads must all be emitted first: a load is its own line and cannot be spliced into the call's argument list.
+        // The scratch area is allocated once at module level (Zincar's alloc requires a constant size).
+        let ap = i_argp(x);
+        let vals = get64(g + 88);
+        var i = 0;
+        while (i < i_nargs(x)) {
+            put64(vals + i * 8, ll_op(g, ap + i * 16, 0));
+            i = i + 1;
+        }
+        bo(g, "  ");
+        var dst = i_dst(x);
+        var r = 0 - 1;
+        if (dst >= 0) {
+            r = ll_new(g);
+            bo_num(g, "%v", r); bo(g, " = ");
+        }
+        bo(g, "call i64 ");
+        ll_fname(g, get64(g), i_f1(x));
+        bo(g, "(");
+        i = 0;
+        while (i < i_nargs(x)) {
+            if (i != 0) { bo(g, ", "); }
+            bo(g, "i64 ");
+            let v = get64(vals + i * 8);
+            if (v >= 0) { bo_num(g, "%v", v); }
+            else { ll_imm(g, get64(ap + i * 16 + 8)); }
+            i = i + 1;
+        }
+        bo(g, ")\n");
+        if (dst >= 0) { ll_st(g, dst, r); }
+        return 0;
+    }
+    if (k == 4) {                        // Load
+        let w = i_f1(x);
+        let v = ll_op(g, x + 32, 0);
+        var a = v;
+        if (i_imm(x) != 0) {
+            let n = ll_new(g);
+            bo_num(g, "  %v", n);
+            bo(g, " = add i64 ");
+            ll_val(g, x + 32, 0, v);
+            bo(g, ", ");
+            ll_imm(g, i_imm(x));
+            bo(g, "\n");
+            a = n;
+        }
+        let p = ll_ptr(g, x + 32, 0, a);
+        let l = ll_new(g);
+        bo_num(g, "  %v", l);
+        bo(g, " = load "); ll_wty(g, w); bo_num(g, ", ptr %v", p);
+        bo(g, "\n");
+        var out = l;
+        if (w < 8) {
+            let z = ll_new(g);
+            bo_num(g, "  %v", z);
+            bo(g, " = zext "); ll_wty(g, w); bo_num(g, " %v", l);
+            bo(g, " to i64\n");
+            out = z;
+        }
+        ll_st(g, i_dst(x), out);
+        return 0;
+    }
+    if (k == 5) {                        // Store
+        let w = i_f1(x);
+        let v = ll_op(g, x + 32, 0);
+        let val = ll_op(g, x + 32, 1);
+        var a = v;
+        if (i_imm(x) != 0) {
+            let n = ll_new(g);
+            bo_num(g, "  %v", n);
+            bo(g, " = add i64 ");
+            ll_val(g, x + 32, 0, v);
+            bo(g, ", ");
+            ll_imm(g, i_imm(x));
+            bo(g, "\n");
+            a = n;
+        }
+        let p = ll_ptr(g, x + 32, 0, a);
+        if (w == 8) {
+            bo(g, "  store i64 ");
+            ll_val(g, x + 32, 1, val);
+            bo_num(g, ", ptr %v", p); bo(g, "\n");
+        } else {
+            let t = ll_new(g);
+            bo_num(g, "  %v", t);
+            bo(g, " = trunc i64 ");
+            ll_val(g, x + 32, 1, val);
+            bo(g, " to "); ll_wty(g, w); bo(g, "\n");
+            bo(g, "  store "); ll_wty(g, w); bo_num(g, " %v", t);
+            bo_num(g, ", ptr %v", p); bo(g, "\n");
+        }
+        return 0;
+    }
+    if (k == 11) {                       // Alloca
+        let idx = get64(g + 96);
+        put64(g + 96, idx + 1);
+        let r = ll_new(g);
+        bo_num(g, "  %v", r);
+        bo_num(g, " = ptrtoint ptr %a", idx); bo(g, " to i64\n");
+        ll_st(g, i_dst(x), r);
+        return 0;
+    }
+    if (k == 12) {                       // Global
+        let r = ll_new(g);
+        bo_num(g, "  %v", r);
+        bo(g, " = ptrtoint ptr ");
+        ll_name(g, i_f1(x));
+        bo(g, " to i64\n");
+        ll_st(g, i_dst(x), r);
+        return 0;
+    }
+    if (k == 13) {                       // Syscall
+        ll_sys(g, get64(g), x);
+        return 0;
+    }
+    if (k == 10) {                       // Ret
+        if (i_dst(x) < 0) {
+            bo(g, "  ret i64 0\n");
+            return 0;
+        }
+        let v = ll_op(g, x + 32, 0);
+        bo(g, "  ret i64 ");
+        ll_val(g, x + 32, 0, v);
+        bo(g, "\n");
+        return 0;
+    }
+    ll_fail_kind(k);
+    return 0;
+}
+
+fn ll_data(g, d) {
+    let nm = d_name(d);
+    ll_name(g, nm);                      // @"...": both the @ and the quotes are here
+    bo(g, " = ");
+    var is_str = 0;
+    if (get8(nm) == 46 && get8(nm + 1) == 115) { is_str = 1; }
+    if (is_str != 0) { bo(g, "private unnamed_addr constant "); }
+    else { bo(g, "internal global "); }
+    bo_num(g, "[", d_len(d));
+    bo(g, " x i8] ");
+    var i = 0;
+    while (i < d_len(d) && get8(d_data(d) + i) == 0) { i = i + 1; }
+    if (i == d_len(d)) {
+        bo(g, "zeroinitializer");
+    } else {
+        bo(g, "c\"");
+        i = 0;
+        while (i < d_len(d)) {
+            bo(g, "\\");
+            hex2(g, get8(d_data(d) + i));
+            i = i + 1;
+        }
+        bo(g, "\"");
+    }
+    var al = 3;
+    if (is_str == 0) { al = e_data_align(d_len(d)); }
+    bo_num(g, ", align ", 1 << al);
+    bo(g, "\n");
+    return 0;
+}
+
+// A static stack slot per Alloca instruction in the entry block: like native, a repeated
+// execution in a loop gets the same address and never stacks up.
+fn ll_alloca_entry(g, f) {
+    var idx = 0;
+    var x = fn_head(f);
+    while (x != 0) {
+        if (ik(x) == 11) {
+            var sz = i_imm(x);
+            if (sz < 1) { sz = 1; }
+            bo_num(g, "  %a", idx);
+            bo_num(g, " = alloca i8, i64 ", sz); bo(g, ", align 16\n");
+            idx = idx + 1;
+        }
+        x = i_next(x);
+    }
+    put64(g + 96, 0);
+    return 0;
+}
+
+// Materialize operands before the inline assembly instruction, then reuse
+// their SSA names (or literals) when writing its constraint operands.
+fn ll_sys_begin(g, x) {
+    let ap = i_argp(x);
+    let vals = get64(g + 88);
+    var i = 0;
+    while (i < 6) {
+        if (i < i_nargs(x)) { put64(vals + i * 8, ll_op(g, ap + i * 16, 0)); }
+        else { put64(vals + i * 8, 0 - 1); }
+        i = i + 1;
+    }
+    let r = ll_new(g);
+    bo_num(g, "  %v", r);
+    bo(g, " = call i64 asm sideeffect \"");
+    return r;
+}
+
+fn ll_sys_end(g, x, r) {
+    let ap = i_argp(x);
+    let vals = get64(g + 88);
+    var i = 0;
+    while (i < 6) {
+        if (i != 0) { bo(g, ", "); }
+        bo(g, "i64 ");
+        let v = get64(vals + i * 8);
+        if (v >= 0) { bo_num(g, "%v", v); }
+        else if (i < i_nargs(x)) { ll_imm(g, get64(ap + i * 16 + 8)); }
+        else { bo(g, "0"); }
+        i = i + 1;
+    }
+    bo(g, ")\n");
+    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), r); }
+    return 0;
+}
+
+fn ll_sys_arm(g, h, x) {
+    let r = ll_sys_begin(g, x);
+    bo(g, "mov x0, $1\\0Amov x1, $2\\0Amov x2, $3\\0Amov x3, $4\\0Amov x4, $5\\0Amov x5, $6");
+    let sleep = zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0;
+    if (sleep) { bo(g, "\\0Asub x3, x0, #1\\0Amov x4, #60000\\0Acmp x3, x4\\0Amov $0, #-22\\0Ab.hs 1f\\0Amov x2, x0\\0Amov x0, #0\\0Amov x1, #0"); }
+    bo_num(g, "\\0Amov x16, #", am_sys_num(i_f1(x)));
+    bo(g, "\\0Asvc #0x80");
+    if (zcr_strcmp(sdata(i_f1(x)), "exit") != 0) { bo(g, "\\0Acneg $0, x0, cs"); }
+    if (sleep) { bo(g, "\\0A1:"); }
+    bo(g, "\", \"=r,r,r,r,r,r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x16},~{cc},~{memory}\"(");
+    return ll_sys_end(g, x, r);
+}
+
+// x86-64: rax = syscall number, rdi/rsi/rdx/r10/r8/r9 = args.
+// macOS signals errors via carry; Linux already returns -errno, so the
+// normalization epilogue is emitted only for macOS.
+fn ll_sys_x86(g, h, x, norm) {
+    let r = ll_sys_begin(g, x);
+    bo(g, "movq $1, %rdi\\0Amovq $2, %rsi\\0Amovq $3, %rdx\\0Amovq $4, %r10\\0Amovq $5, %r8\\0Amovq $6, %r9");
+    let sleep = zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0;
+    if (sleep) { bo(g, "\\0Aleaq -1(%rdi), %rdx\\0Acmpq $$60000, %rdx\\0Amovq $$-22, %rax\\0Ajae 1f\\0Amovq %rdi, %rdx\\0Axorl %edi, %edi\\0Axorl %esi, %esi"); }
+    bo_num(g, "\\0Amovq $$", sys_num_of(h, i_f1(x)));
+    bo(g, ", %rax\\0Asyscall");
+    if (norm != 0) {
+        bo(g, "\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax");
+    }
+    if (sleep) { bo(g, "\\0A1:"); }
+    bo(g, "\\0Amovq %rax, $0\", \"=r,r,r,r,r,r,r,~{rax},~{rdi},~{rsi},~{rdx},~{r10},~{r8},~{r9},~{r11},~{rcx},~{cc},~{memory}\"(");
+    return ll_sys_end(g, x, r);
+}
+
+// macOS pipe() takes no arguments and returns the two fds in x0/x1 (arm64)
+// or rax/rdx (x86-64). The language-level sys_pipe(fds) stores both into the
+// caller's buffer and returns 0; on error the buffer is unspecified.
+fn ll_sys_pipe_mac(g, x) {
+    let ap = i_argp(x);
+    let base = ll_op(g, ap, 0);
+    let pair = ll_new(g);
+    bo_num(g, "  %v", pair);
+    bo(g, " = call { i64, i64 } asm sideeffect \"");
+    if (ll_target(get64(g)) == TGT_ARM) {
+        bo(g, "mov x16, #42\\0Asvc #0x80\\0Acneg $0, x0, cs\", \"={x0},={x1},~{x16},~{cc},~{memory}\"()\n");
+    } else {
+        bo(g, "movq $$0x200002A, %rax\\0Asyscall\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax\", \"={rax},={rdx},~{rcx},~{r11},~{cc},~{memory}\"()\n");
+    }
+    let r = ll_new(g);
+    bo_num(g, "  %v", r);
+    bo_num(g, " = extractvalue { i64, i64 } %v", pair); bo(g, ", 0\n");
+    let w = ll_new(g);
+    bo_num(g, "  %v", w);
+    bo_num(g, " = extractvalue { i64, i64 } %v", pair); bo(g, ", 1\n");
+    let p = ll_ptr(g, ap, 0, base);
+    let r32 = ll_new(g);
+    bo_num(g, "  %v", r32);
+    bo_num(g, " = trunc i64 %v", r); bo(g, " to i32\n");
+    bo_num(g, "  store i32 %v", r32); bo_num(g, ", ptr %v", p); bo(g, "\n");
+    let p4 = ll_new(g);
+    bo_num(g, "  %v", p4);
+    bo_num(g, " = getelementptr i8, ptr %v", p); bo(g, ", i64 4\n");
+    let w32 = ll_new(g);
+    bo_num(g, "  %v", w32);
+    bo_num(g, " = trunc i64 %v", w); bo(g, " to i32\n");
+    bo_num(g, "  store i32 %v", w32); bo_num(g, ", ptr %v", p4); bo(g, "\n");
+    let neg = ll_new(g);
+    bo_num(g, "  %v", neg);
+    bo_num(g, " = icmp slt i64 %v", r); bo(g, ", 0\n");
+    let res = ll_new(g);
+    bo_num(g, "  %v", res);
+    bo_num(g, " = select i1 %v", neg); bo_num(g, ", i64 %v", r); bo(g, ", i64 0\n");
+    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), res); }
+    return 0;
+}
+
+// Normalized map: one logical argument with all other native registers fixed.
+fn ll_sys_mem_alloc(g, h, x) {
+    let ap = i_argp(x);
+    let size = ll_op(g, ap, 0);
+    let out = ll_new(g);
+    bo_num(g, "  %v", out); bo(g, " = call i64 asm sideeffect \"");
+    if (ll_target(h) == TGT_ARM) {
+        bo(g, "mov x1, $1\\0Amov x0, #0\\0Amov x2, #3\\0Amov x3, #0x1002\\0Amov x4, #-1\\0Amov x5, #0\\0Amov x16, #197\\0Asvc #0x80\\0Acneg $0, x0, cs\", \"=r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x16},~{cc},~{memory}\"(i64 ");
+    } else {
+        bo(g, "movq $1, %rsi\\0Axor %edi, %edi\\0Amov $$3, %edx\\0Amov $$");
+        bo(g, mmap_flags(h));
+        bo_num(g, ", %r10d\\0Amov $$-1, %r8\\0Axor %r9d, %r9d\\0Amov $$", mmap_num(h)); bo(g, ", %eax\\0Asyscall");
+        if (ll_target(h) == TGT_MACOS) {
+            bo(g, "\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax");
+        }
+        bo(g, "\\0Amovq %rax, $0\", \"=r,r,~{rax},~{rdi},~{rsi},~{rdx},~{r10},~{r8},~{r9},~{r11},~{rcx},~{cc},~{memory}\"(i64 ");
+    }
+    if (size >= 0) { bo_num(g, "%v", size); }
+    else { ll_imm(g, get64(ap + 8)); }
+    bo(g, ")\n");
+    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), out); }
+    return 0;
+}
+
+// The normalized lock primitive is a module-local LLVM helper: open/create,
+// non-blocking exclusive lock, and close on busy/error. The helper is emitted
+// once when lock_open is used by any function.
+fn ll_sys_lock_open(g, h, x) {
+    put64(g + 104, 1);
+    let ap = i_argp(x);
+    let pv = ll_op(g, ap, 0);
+    let ov = ll_op(g, ap + 16, 0);
+    let r = ll_new(g);
+    bo(g, "  "); bo_num(g, "%v", r);
+    bo(g, " = call i64 @\"__zincar_lock_open\"(i64 ");
+    ll_val(g, ap, 0, pv);
+    bo(g, ", i64 ");
+    ll_val(g, ap + 16, 0, ov);
+    bo(g, ")\n");
+    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), r); }
+    return 0;
+}
+
+fn ll_lock_call(g, t, op, out, input) {
+    bo(g, "  "); bo(g, out); bo(g, " = call i64 asm sideeffect \"");
+    if (t == TGT_ARM) {
+        if (op == 0) { bo(g, "mov x0, $1\\0Amovz x1, #0x202\\0Amovk x1, #0x100, lsl #16\\0Amov x2, #384\\0Amov x16, #5\\0Asvc #0x80\\0Acneg $0, x0, cs"); }
+        else if (op == 1) { bo(g, "mov x0, $1\\0Amov x1, #6\\0Amov x16, #131\\0Asvc #0x80\\0Acneg $0, x0, cs"); }
+        else { bo(g, "mov x0, $1\\0Amov x16, #6\\0Asvc #0x80\\0Acneg $0, x0, cs"); }
+        bo(g, "\", \"=r,r,~{x0},~{x1},~{x2},~{x16},~{cc},~{memory}\"(i64 "); bo(g, input); bo(g, ")\n");
+        return 0;
+    }
+    let mac = t == TGT_MACOS;
+    if (op == 0) {
+        if (mac) { bo(g, "movq $1, %rdi\\0Amovl $$16777730, %esi\\0Amovl $$384, %edx\\0Amovl $$0x2000005, %eax"); }
+        else { bo(g, "movq $1, %rdi\\0Amovl $$524354, %esi\\0Amovl $$384, %edx\\0Amovl $$2, %eax"); }
+    } else if (op == 1) {
+        if (mac) { bo(g, "movq $1, %rdi\\0Amovl $$6, %esi\\0Amovl $$0x2000083, %eax"); }
+        else { bo(g, "movq $1, %rdi\\0Amovl $$6, %esi\\0Amovl $$73, %eax"); }
+    } else {
+        if (mac) { bo(g, "movq $1, %rdi\\0Amovl $$0x2000006, %eax"); }
+        else { bo(g, "movq $1, %rdi\\0Amovl $$3, %eax"); }
+    }
+    bo(g, "\\0Asyscall");
+    if (mac) { bo(g, "\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax"); }
+    bo(g, "\\0Amovq %rax, $0\", \"=r,r,~{rax},~{rdi},~{rsi},~{rdx},~{rcx},~{r11},~{cc},~{memory}\"(i64 "); bo(g, input); bo(g, ")\n");
+    return 0;
+}
+
+fn ll_lock_helper(g) {
+    let t = ll_target(get64(g));
+    var busy = 0 - 35;
+    if (t == TGT_LINUX) { busy = 0 - 11; }
+    bo(g, "define internal i64 @\"__zincar_lock_open\"(i64 %path, i64 %out) {\nentry:\n  %pn = icmp eq i64 %path, 0\n  %on = icmp eq i64 %out, 0\n  %bad = or i1 %pn, %on\n  br i1 %bad, label %efault, label %open\nefault:\n  ret i64 -14\nopen:\n  ");
+    ll_lock_call(g, t, 0, "%fd", "%path");
+    bo(g, "  %ofail = icmp slt i64 %fd, 0\n  br i1 %ofail, label %fdret, label %lock\nfdret:\n  ret i64 %fd\nlock:\n  ");
+    ll_lock_call(g, t, 1, "%fr", "%fd");
+    bo(g, "  %lok = icmp eq i64 %fr, 0\n  br i1 %lok, label %success, label %lockfail\nsuccess:\n  %op = inttoptr i64 %out to ptr\n  store i64 %fd, ptr %op\n  ret i64 0\nlockfail:\n  %isbusy = icmp eq i64 %fr, ");
+    bo_num(g, "", busy);
+    bo(g, "\n  br i1 %isbusy, label %busy, label %error\nbusy:\n  ");
+    ll_lock_call(g, t, 2, "%b", "%fd");
+    bo(g, "  ret i64 1\nerror:\n  ");
+    ll_lock_call(g, t, 2, "%e", "%fd");
+    bo(g, "  ret i64 %fr\n}\n\n");
+    return 0;
+}
+
+// Monotonic nanoseconds for LLVM output. Linux uses a raw clock_gettime syscall;
+// macOS calls mach_absolute_time/mach_timebase_info from libSystem and scales by
+// quotient/remainder. Both are module-local helpers emitted once when used.
+fn ll_sys_monotonic_ns(g, h, x) {
+    put64(g + 112, 1);
+    let r = ll_new(g);
+    bo_num(g, "  %v", r);
+    bo(g, " = call i64 @\"__zincar_monotonic_ns\"()\n");
+    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), r); }
+    return 0;
+}
+
+fn ll_monotonic_helper(g) {
+    let t = ll_target(get64(g));
+    if (t == TGT_LINUX) {
+        bo(g, "define internal i64 @\"__zincar_monotonic_ns\"() {\nentry:\n  %ts = alloca [2 x i64], align 16\n  %p = ptrtoint ptr %ts to i64\n  %r = call i64 asm sideeffect \"movq $$1, %rdi\\0Amovq $2, %rsi\\0Amovq $$228, %rax\\0Asyscall\\0Amovq %rax, $0\", \"=r,r,r,~{rax},~{rdi},~{rsi},~{rcx},~{r11},~{cc},~{memory}\"(i64 1, i64 %p)\n  %ok = icmp eq i64 %r, 0\n  br i1 %ok, label %read, label %done\nread:\n  %secp = getelementptr inbounds [2 x i64], ptr %ts, i64 0, i64 0\n  %sec = load i64, ptr %secp\n  %nsp = getelementptr inbounds [2 x i64], ptr %ts, i64 0, i64 1\n  %ns = load i64, ptr %nsp\n  %base = mul i64 %sec, 1000000000\n  %sum = add i64 %base, %ns\n  br label %done\ndone:\n  %res = phi i64 [ %r, %entry ], [ %sum, %read ]\n  ret i64 %res\n}\n\n");
+        return 0;
+    }
+    bo(g, "define internal i64 @\"__zincar_monotonic_ns\"() {\nentry:\n  %tb = alloca [2 x i32], align 4\n  %kr = call i32 @mach_timebase_info(ptr %tb)\n  %kbad = icmp ne i32 %kr, 0\n  br i1 %kbad, label %err, label %read\nerr:\n  ret i64 -5\nread:\n  %ticks = call i64 @mach_absolute_time()\n  %np = getelementptr inbounds [2 x i32], ptr %tb, i64 0, i64 0\n  %n32 = load i32, ptr %np\n  %num = zext i32 %n32 to i64\n  %dp = getelementptr inbounds [2 x i32], ptr %tb, i64 0, i64 1\n  %d32 = load i32, ptr %dp\n  %den = zext i32 %d32 to i64\n  %nbad = icmp sle i64 %num, 0\n  %dbad = icmp sle i64 %den, 0\n  %mbad = or i1 %nbad, %dbad\n  br i1 %mbad, label %err, label %calc\ncalc:\n  %q = udiv i64 %ticks, %den\n  %r = urem i64 %ticks, %den\n  %qn = mul i64 %q, %num\n  %rn = mul i64 %r, %num\n  %rp = udiv i64 %rn, %den\n  %res = add i64 %qn, %rp\n  ret i64 %res\n}\n\ndeclare i64 @mach_absolute_time()\ndeclare i32 @mach_timebase_info(ptr)\n\n");
+    return 0;
+}
+
+// Open/create in place with OS append mode, write-only; every write appends.
+fn ll_sys_open_append(g, h, x) {
+    let ap = i_argp(x);
+    let pv = ll_op(g, ap, 0);
+    let mv = ll_op(g, ap + 16, 0);
+    let r = ll_new(g);
+    bo_num(g, "  %v", r);
+    if (ll_target(h) == TGT_ARM) {
+        bo(g, " = call i64 asm sideeffect \"mov x0, $1\\0Amov x1, #521\\0Amov x2, $2\\0Amov x16, #5\\0Asvc #0x80\\0Acneg $0, x0, cs\", \"=r,r,r,~{x0},~{x1},~{x2},~{x16},~{cc},~{memory}\"(i64 ");
+    } else if (ll_target(h) == TGT_MACOS) {
+        bo(g, " = call i64 asm sideeffect \"movq $1, %rdi\\0Amovl $$521, %esi\\0Amovq $2, %rdx\\0Amovl $$0x2000005, %eax\\0Asyscall\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax\\0Amovq %rax, $0\", \"=r,r,r,~{rax},~{rdi},~{rsi},~{rdx},~{rcx},~{r11},~{cc},~{memory}\"(i64 ");
+    } else {
+        bo(g, " = call i64 asm sideeffect \"movq $1, %rdi\\0Amovl $$1089, %esi\\0Amovq $2, %rdx\\0Amovl $$2, %eax\\0Asyscall\\0Amovq %rax, $0\", \"=r,r,r,~{rax},~{rdi},~{rsi},~{rdx},~{rcx},~{r11},~{cc},~{memory}\"(i64 ");
+    }
+    ll_val(g, ap, 0, pv); bo(g, ", i64 ");
+    ll_val(g, ap + 16, 0, mv); bo(g, ")\n");
+    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), r); }
+    return 0;
+}
+
+fn ll_sys(g, h, x) {
+    if (e_win_c(h)) { bo(g, "  call void @llvm.trap()\n"); return 0; }
+    if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) { return ll_sys_mem_alloc(g, h, x); }
+    if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) { return ll_sys_lock_open(g, h, x); }
+    if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) { return ll_sys_monotonic_ns(g, h, x); }
+    if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) { return ll_sys_open_append(g, h, x); }
+    if (ll_target(h) != TGT_LINUX && zcr_strcmp(sdata(i_f1(x)), "pipe") == 0) {
+        return ll_sys_pipe_mac(g, x);
+    }
+    if (ll_target(h) == TGT_MACOS) { return ll_sys_x86(g, h, x, 1); }
+    if (ll_target(h) == TGT_LINUX) { return ll_sys_x86(g, h, x, 0); }
+    return ll_sys_arm(g, h, x);
+}
+
+// Typed C wrappers enclose word-based internal functions.
+fn ll_c_ty(g, tc) {
+    if (tc == C_VOID) { bo(g, "void"); }
+    else if (c_ptr(tc)) { bo(g, "ptr"); }
+    else if (tc == C_F32) { bo(g, "float"); }
+    else if (tc == C_F64) { bo(g, "double"); }
+    else { bo_num(g, "i", c_bits(tc)); }
+}
+
+fn ll_c_extend(g, tc) {
+    if (is_windows(get64(g))) { return 0; }
+    let bits = c_bits(tc);
+    if (bits == 8 || bits == 16) {
+        if (c_signed(tc)) { bo(g, "signext "); }
+        else { bo(g, "zeroext "); }
+    }
+}
+
+fn ll_c_signature(g, d, imported) {
+    let rt = c_ret(d);
+    // Extend exports, consume only defined result bits.
+    let darwin = ll_target(get64(g)) == TGT_ARM;
+    if (!imported || darwin) { ll_c_extend(g, rt); }
+    ll_c_ty(g, rt); bo(g, " ");
+    ll_name(g, get64(d + 8)); bo(g, "(");
+    for (var i = 0; i < get64(d + 16); i = i + 1) {
+        if (i) { bo(g, ", "); }
+        let tc = c_param(d, i);
+        ll_c_ty(g, tc);
+        // Extend outgoing inputs for old Clang; GCC callers may leave high bits.
+        if (imported || darwin) { bo(g, " "); ll_c_extend(g, tc); }
+        if (!imported) { bo_num(g, " %c", i); }
+    }
+    bo(g, ")");
+}
+
+// Float types exist only in C signatures. Preserve their bits across the
+// internal word convention; never convert their numeric values.
+fn ll_c_float_part(g, prefix, i) {
+    bo(g, prefix);
+    if (i >= 0) { bon(g, i); }
+}
+
+fn ll_c_float_convert(g, tc, to_float, src, dst, i) {
+    if (tc == C_F32) {
+        ll_c_float_part(g, "  %fb", i);
+        if (to_float) { bo(g, " = trunc i64 "); }
+        else { bo(g, " = bitcast float "); }
+        ll_c_float_part(g, src, i); bo(g, " to i32\n");
+        ll_c_float_part(g, dst, i);
+        if (to_float) { bo(g, " = bitcast i32 "); }
+        else { bo(g, " = zext i32 "); }
+        ll_c_float_part(g, "%fb", i);
+        if (to_float) { bo(g, " to float\n"); }
+        else { bo(g, " to i64\n"); }
+        return 0;
+    }
+    ll_c_float_part(g, dst, i);
+    if (to_float) { bo(g, " = bitcast i64 "); }
+    else { bo(g, " = bitcast double "); }
+    ll_c_float_part(g, src, i);
+    if (to_float) { bo(g, " to double\n"); }
+    else { bo(g, " to i64\n"); }
+    return 0;
+}
+
+fn ll_c_func_open(g, h) {
+    if (is_windows(h)) { bo(g, " uwtable"); }
+    bo(g, " {\nentry:\n");
+}
+
+fn ll_c_wrappers(g, h, imported) {
+    var d = c_exports(h);
+    if (imported) { d = c_imports(h); }
+    while (d) {
+        let sym = get64(d + 8);
+        let arity = get64(d + 16);
+        let rt = c_ret(d);
+        let rb = c_bits(rt);
+        if (imported) {
+            bo(g, "declare "); ll_c_signature(g, d, 1); bo(g, "\n");
+            bo(g, "define internal i64 "); ll_fname(g, h, sym); bo(g, "(");
+            for (var i = 0; i < arity; i = i + 1) {
+                if (i) { bo(g, ", "); }
+                bo_num(g, "i64 %c", i);
+            }
+            bo(g, ")"); ll_c_func_open(g, h);
+        } else {
+            bo(g, "define "); ll_c_signature(g, d, 0); ll_c_func_open(g, h);
+        }
+        for (var i = 0; i < arity; i = i + 1) {
+            let tc = c_param(d, i);
+            if (c_float(tc)) {
+                ll_c_float_convert(g, tc, imported, "%c", "  %n", i);
+            } else if (c_bits(tc) != 64) {
+                bo_num(g, "  %n", i); bo(g, " = ");
+                if (c_ptr(tc)) {
+                    if (imported) { bo_num(g, "inttoptr i64 %c", i); bo(g, " to ptr"); }
+                    else { bo_num(g, "ptrtoint ptr %c", i); bo(g, " to i64"); }
+                } else if (imported) {
+                    bo_num(g, "trunc i64 %c", i); bo(g, " to "); ll_c_ty(g, tc);
+                } else {
+                    if (c_signed(tc)) { bo(g, "sext "); } else { bo(g, "zext "); }
+                    ll_c_ty(g, tc); bo_num(g, " %c", i); bo(g, " to i64");
+                }
+                bo(g, "\n");
+            }
+        }
+        bo(g, "  ");
+        if (!imported || rt != C_VOID) { bo(g, "%r = "); }
+        if (imported) { bo(g, "call "); if (ll_target(h) == TGT_ARM) { ll_c_extend(g, rt); } ll_c_ty(g, rt); bo(g, " "); ll_name(g, sym); }
+        else { bo(g, "call i64 "); ll_fname(g, h, sym); }
+        bo(g, "(");
+        for (var i = 0; i < arity; i = i + 1) {
+            if (i) { bo(g, ", "); }
+            let tc = c_param(d, i);
+            if (imported) { ll_c_ty(g, tc); bo(g, " "); ll_c_extend(g, tc); }
+            else { bo(g, "i64 "); }
+            if (c_bits(tc) == 64) { bo(g, "%c"); } else { bo(g, "%n"); }
+            bon(g, i);
+        }
+        bo(g, ")\n");
+        if (rt == C_VOID) {
+            if (imported) { bo(g, "  ret i64 0\n"); }
+            else { bo(g, "  ret void\n"); }
+        } else if (c_float(rt)) {
+            ll_c_float_convert(g, rt, !imported, "%r", "  %v", -1);
+            if (imported) { bo(g, "  ret i64 %v\n"); }
+            else { bo(g, "  ret "); ll_c_ty(g, rt); bo(g, " %v\n"); }
+        } else if (c_ptr(rt) && imported) {
+            bo(g, "  %v = ptrtoint ptr %r to i64\n  ret i64 %v\n");
+        } else if (c_ptr(rt)) {
+            bo(g, "  %v = inttoptr i64 %r to ptr\n  ret ptr %v\n");
+        } else if (rb == 64) {
+            bo(g, "  ret i64 %r\n");
+        } else if (imported) {
+            if (c_signed(rt)) { bo(g, "  %v = sext "); } else { bo(g, "  %v = zext "); }
+            ll_c_ty(g, rt); bo(g, " %r to i64\n  ret i64 %v\n");
+        } else {
+            bo(g, "  %v = trunc i64 %r to "); ll_c_ty(g, rt);
+            bo(g, "\n  ret "); ll_c_ty(g, rt); bo(g, " %v\n");
+        }
+        bo(g, "}\n\n");
+        d = get64(d);
+    }
+}
+
+fn ll_exported(h, name) {
+    if (slen(name) > 4 && zcr_strncmp(sdata(name), "gen.", 4) == 0) { return 0; }
+    return !c_abi(h);
+}
+
+fn ll_func(g, f) {
+    put64(g + 80, 0);
+    let mx = ll_maxtmp(f);
+    if (ll_exported(get64(g), fn_name(f))) { bo(g, "define i64 "); }
+    else { bo(g, "define internal i64 "); }
+    ll_fname(g, get64(g), fn_name(f));
+    bo(g, "(");
+    var i = 0;
+    while (i < fn_np(f)) {
+        if (i != 0) { bo(g, ", "); }
+        bo_num(g, "i64 %p", i);
+        i = i + 1;
+    }
+    bo(g, ")"); ll_c_func_open(g, get64(g));
+    i = 0;
+    while (i < fn_np(f)) {
+        bo_num(g, "  %p", i); bo(g, "_s = alloca i64\n");
+        i = i + 1;
+    }
+    i = 0;
+    while (i <= mx) {
+        bo_num(g, "  %t", i); bo(g, "_s = alloca i64\n");
+        i = i + 1;
+    }
+    ll_alloca_entry(g, f);
+    i = 0;
+    while (i < fn_np(f)) {
+        bo_num(g, "  store i64 %p", i);
+        bo_num(g, ", ptr %p", i); bo(g, "_s\n");
+        i = i + 1;
+    }
+
+    var open = 1;
+    var x = fn_head(f);
+    if (x != 0 && ik(x) == 6) {
+        bo(g, "  br label %");
+        ll_lbl(g, i_f1(x));
+        bo(g, "\n");
+        open = 0;
+    }
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 6) {
+            if (open != 0) {
+                bo(g, "  br label %");
+                ll_lbl(g, i_f1(x));
+                bo(g, "\n");
+            }
+            ll_inst(g, f, x);
+            open = 1;
+        } else {
+            ll_inst(g, f, x);
+            if (k == 7 || k == 8 || k == 10) { open = 0; } else { open = 1; }
+        }
+        x = i_next(x);
+    }
+    if (open != 0) { bo(g, "  ret i64 0\n"); }
+    bo(g, "}\n\n");
+    return 0;
+}
+
+fn ll_check(h) {
+    let t = get64(h + 136);
+    if (t != TGT_ARM && t != TGT_MACOS && t != TGT_LINUX && !(is_windows(h) && c_abi(h))) {
+        ll_fail("LLVM backend supports only macos-aarch64, macos-x86_64 and linux-x86_64");
+    }
+    return 0;
+}
+
+fn ll_start_args(g, args, count, argv) {
+    let sym = d_name(args);
+    bo(g, "  store i64 "); bo(g, count); bo(g, ", ptr "); ll_name(g, sym); bo(g, ", align 8\n");
+    bo(g, "  store i64 "); bo(g, argv); bo(g, ", ptr getelementptr (i8, ptr ");
+    ll_name(g, sym); bo(g, ", i64 8), align 8\n");
+}
+
+fn ll_start_arm(g, mainf) {
+    let np = fn_np(mainf);
+    bo(g, "define void @\"start\"(i64 %argc, i64 %argv) {\nentry:\n");
+    let args = startup_args_data(get64(g));
+    if (args) {
+        bo(g, "  %argc32 = trunc i64 %argc to i32\n  %argc64 = zext i32 %argc32 to i64\n");
+        ll_start_args(g, args, "%argc64", "%argv");
+    }
+    bo(g, "  %sp = sub i64 %argv, 8\n  %hp = ptrtoint ptr @__zcr_heap to i64\n  %ret = call i64 @\"");
+    bo_raw(g, sdata(fn_name(mainf)), slen(fn_name(mainf)));
+    bo(g, "\"(");
+    var i = 0;
+    while (i < np) {
+        if (i != 0) { bo(g, ", "); }
+        if (i == 0) { bo(g, "i64 %hp"); }
+        else if (i == 1) { bo(g, "i64 %sp"); }
+        else { bo(g, "i64 0"); }
+        i = i + 1;
+    }
+    bo(g, ")\n  %code = trunc i64 %ret to i32\n  call void asm sideeffect \"mov x0, $0\\0Amov x16, #1\\0Asvc #0x80\", \"r,~{x0},~{x16},~{memory}\"(i32 %code)\n  unreachable\n}\n");
+    return 0;
+}
+
+// x86-64 uses libc startup: main(argc, argv) lays out [argc][argv...] as one stack block,
+// then calls the user main (symbol renamed to zcr_main). arm64's custom _start here
+// cannot obtain a reliable entry rsp (the function prologue has already changed it), so the two targets use different entry points.
+fn ll_start_x86(g, mainf) {
+    let np = fn_np(mainf);
+    bo(g, "define i32 @main(i32 %argc, ptr %argv) {\nentry:\n");
+    let args = startup_args_data(get64(g));
+    if (!args) { bo(g, "  %sp = alloca [8192 x i8], align 16\n"); }
+    bo(g, "  %ac = zext i32 %argc to i64\n");
+    if (args) {
+        bo(g, "  %argvi = ptrtoint ptr %argv to i64\n");
+        ll_start_args(g, args, "%ac", "%argvi");
+        if (np < 2) { bo(g, "  br label %call\n"); }
+        else {
+            // At least fit argc, argv entries and the argv terminator.
+            bo(g, "  %words = add i64 %ac, 2\n  %more = icmp ugt i64 %words, 1024\n  %cap = select i1 %more, i64 %words, i64 1024\n  %sp = alloca i64, i64 %cap, align 16\n  %endargv = getelementptr i64, ptr %sp, i64 %ac\n  %nullargv = getelementptr i64, ptr %endargv, i64 1\n  store i64 0, ptr %nullargv, align 8\n");
+        }
+    }
+    if (!args || np >= 2) {
+    bo(g, "  %spi = ptrtoint ptr %sp to i64\n  store i64 %ac, ptr %sp\n  br label %cp\ncp:\n  %i = phi i64 [0, %entry], [%ni, %cpb]\n  %go = icmp slt i64 %i, %ac\n  br i1 %go, label %cpb, label %call\ncpb:\n  %ap = getelementptr ptr, ptr %argv, i64 %i\n  %a = load ptr, ptr %ap\n  %av = ptrtoint ptr %a to i64\n  %base = getelementptr i8, ptr %sp, i64 8\n  %off = mul i64 %i, 8\n  %dst = getelementptr i8, ptr %base, i64 %off\n  store i64 %av, ptr %dst\n  %ni = add i64 %i, 1\n  br label %cp\n");
+    }
+    bo(g, "call:\n  %hp = ptrtoint ptr @__zcr_heap to i64\n  %ret = call i64 @\"zcr_main\"(");
+    var i = 0;
+    while (i < np) {
+        if (i != 0) { bo(g, ", "); }
+        if (i == 0) { bo(g, "i64 %hp"); }
+        else if (i == 1) { bo(g, "i64 %spi"); }
+        else { bo(g, "i64 0"); }
+        i = i + 1;
+    }
+    bo(g, ")\n  %code = trunc i64 %ret to i32\n  ret i32 %code\n}\n");
+    return 0;
+}
+
+fn ll_start(g, mainf) {
+    if (ll_target(get64(g)) != TGT_ARM) { return ll_start_x86(g, mainf); }
+    return ll_start_arm(g, mainf);
+}
+
+fn ll_emit_module(h) {
+    let g = alloc(256);
+    put64(g, h);
+    put64(g + 224, 0);                 // memory sink unused: emit to stdout
+    put64(g + 64, alloc(OUT_BUF));
+    put64(g + 72, 0);
+    put64(g + 80, 0);
+    put64(g + 88, alloc(IR_ARGS_MAX * 8));
+    put64(g + 104, 0);
+    put64(g + 112, 0);
+
+    let mainf = be_check(h, 0);
+    ll_check(h);
+
+    bo(g, "; generated by zincar --backend=llvm\n");
+    if (is_windows(h)) {
+        bo(g, "target triple = \"x86_64-pc-windows-msvc\"\n\n");
+    } else if (ll_target(h) == TGT_MACOS) {
+        bo(g, "target triple = \"x86_64-apple-macosx14.0.0\"\n\n");
+    } else if (ll_target(h) == TGT_LINUX) {
+        bo(g, "target triple = \"x86_64-unknown-linux-gnu\"\n\n");
+    } else {
+        bo(g, "target triple = \"arm64-apple-macosx14.0.0\"\n\n");
+    }
+    if (c_abi(h)) {
+        if (is_windows(h)) { bo(g, "declare void @llvm.trap()\n"); }
+        ll_c_wrappers(g, h, 1);
+        ll_c_wrappers(g, h, 0);
+    } else {
+        bo_num(g, "@__zcr_heap = global [", LL_HEAP_BYTES);
+        bo(g, " x i8] zeroinitializer\n\n");
+    }
+
+    var d = datas(h);
+    while (d != 0) {
+        ll_data(g, d);
+        d = get64(d);
+    }
+    if (datas(h) != 0) { bo(g, "\n"); }
+
+    var f = fns(h);
+    while (f != 0) {
+        ll_func(g, f);
+        f = get64(f);
+    }
+    if (get64(g + 104) != 0) { ll_lock_helper(g); }
+    if (get64(g + 112) != 0) { ll_monotonic_helper(g); }
+    if (!c_abi(h)) { ll_start(g, mainf); }
+    bo_flush(g);
+    return 0;
+}

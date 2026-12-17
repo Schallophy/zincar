@@ -250,14 +250,15 @@ def frozen():
     return pair
 
 
-def verify_current(pair, predecessor):
+def verify_current(pair, token_previous, token_dynamic, function_pair):
     print("Building current compiler and assembler directly as Win64", flush=True)
     start = perf_counter()
     native(pair, False)
     print(f"Bootstrap timing: Win64 current tools and native verification "
           f"{(perf_counter() - start) * 1000:.0f} ms", file=sys.stderr, flush=True)
     check = runpy.run_path(str(ROOT / "tests/bootstrap_token_anchor.py"))
-    check["verify"](ROOT, "windows-x86_64", predecessor, pair[0], pair[1])
+    check["verify"](ROOT, "windows-x86_64", token_previous, *token_dynamic)
+    check["verify_functions"](ROOT, "windows-x86_64", token_dynamic[0], *function_pair)
     for gate in ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py"):
         subprocess.run([*PYTHON, "tools/" + gate, "windows-x86_64",
                         "bin/zincar1.exe", "bin/zincar-as.exe"], cwd=ROOT, check=True)
@@ -272,7 +273,12 @@ def main():
         raise ValueError("requires native Windows x64 Python")
     pair = frozen()
     check = runpy.run_path(str(ROOT / "tests/bootstrap_token_anchor.py"))
-    verify_current(pair, ROOT / "stages" / check["OLD"] / "main.exe")
+    stages = ROOT / "stages"
+    token_dynamic = stages / check["DYNAMIC"]
+    function_dynamic = stages / check["FUNCTION_DYNAMIC"]
+    verify_current(pair, stages / check["OLD"] / "main.exe",
+                   (token_dynamic / "main.exe", token_dynamic / "as.exe"),
+                   (function_dynamic / "main.exe", function_dynamic / "as.exe"))
 
 
 if __name__ == "__main__":
