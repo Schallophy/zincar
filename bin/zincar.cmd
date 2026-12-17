@@ -3,6 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 rem Run from the checkout or kit root containing rt\.
 if /i "%~1"=="--help" goto global_help
 if /i "%~1"=="-h" goto global_help
+if /i "%~1"=="run" goto run
 set "report="
 set "cabi="
 set "abimode=--emit=coff-asm"
@@ -94,6 +95,19 @@ set "out=%~2"
 shift /1
 shift /1
 goto options
+:run
+for %%I in ("%~dp0..\lib") do set "stdlib=%%~fI"
+set "tools=%~dp0"
+set "cache=%~dp0..\.build\windows-x86_64"
+if not exist "%cache%\current" goto run_selected
+call :pin || goto missing
+set "tools=%cache%\%generation%\"
+:run_selected
+if not exist "%tools%zincar-jit.exe" goto missing
+if not exist "%tools%zincar1.exe" goto missing
+if not exist "%tools%zincar-as.exe" goto missing
+"%tools%zincar-jit.exe" "%tools%zincar1.exe" "%tools%zincar-as.exe" "%stdlib%" %*
+exit /b %errorlevel%
 :build
 if not defined cabi if not defined report if exist "%out%\" goto usage
 rem Use the toolchain repository/kit library, not the project directory.
@@ -188,6 +202,7 @@ exit /b 0
 call :print_usage 1>&2
 exit /b 2
 :print_usage
+echo Usage: zincar.cmd run [--native] source.zcr [--opt] [--safe] -- [script args...]
 echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe] [--stack NMiB or compiler or auto]
 echo Usage: zincar.cmd build source.zcr [-o program.exe] [--opt] [--safe] [--stack-guard] [--stack NMiB or compiler or auto]
 echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--opt] [--safe]

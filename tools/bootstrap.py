@@ -78,7 +78,7 @@ def stage_sources(work, windows=False):
     files.extend((root / "bootstrap").glob("*/PROVENANCE.md"))
     if windows:
         files.extend(root / name for name in (
-            "tools/windows_cold.py", "tools/windows_bridge.cas", "bin/zincar.cmd",
+            "tools/windows_cold.py", "tools/windows_bridge.cas", "tools/jit_windows.c", "bin/zincar.cmd",
             "tests/windows-native.cmd", "tests/windows_probe.zcr", "tests/windows_dir.zcr", "README.md",
         ))
     text_bytes = 0
@@ -106,11 +106,15 @@ def audit_anchors():
     report(root, sys.stderr)
 
 
-def publish_windows(cache, compiler, assembler):
-    """Commit a verified pair by replacing one pointer, never two live EXEs."""
+def publish_windows(cache, compiler, assembler, jit_runner=None):
+    """Publish one complete tool generation by replacing one pointer atomically."""
     if not compiler or not assembler:
         raise ValueError("empty Windows toolchain")
     pair = {"zincar1.exe": compiler, "zincar-as.exe": assembler}
+    if jit_runner is not None:
+        if not jit_runner:
+            raise ValueError("empty Windows JIT runner")
+        pair["zincar-jit.exe"] = jit_runner
     key = hashlib.sha256(b"".join(hashlib.sha256(data).digest()
                                    for data in pair.values())).hexdigest()
     release = cache / key
@@ -147,6 +151,24 @@ def publish_windows(cache, compiler, assembler):
     return release
 
 
+def build_windows_jit(work):
+    """Source installation only; the installed runner needs neither Clang nor Python."""
+    clang = shutil.which("clang.exe")
+    if clang is None and "ProgramFiles" in os.environ:
+        candidate = Path(os.environ["ProgramFiles"]) / "LLVM/bin/clang.exe"
+        if candidate.is_file():
+            clang = str(candidate)
+    if clang is None:
+        raise RuntimeError("Windows x64 JIT source installation requires Clang and Windows SDK")
+    out = work / "bin/zincar-jit.exe"
+    subprocess.run([clang, "--target=x86_64-pc-windows-msvc", "-fuse-ld=lld", "-O2", "-Wall",
+                    "-Wextra", "-Werror", "-Xlinker", "/entry:wmainCRTStartup",
+                    "-Xlinker", "/Brepro",
+                    str(work / "tools/jit_windows.c"), "-o", str(out)],
+                   cwd=work, check=True)
+    return out.read_bytes()
+
+
 def windows_bootstrap(install):
     """Always rebuild from staged text, even when the same pair is installed."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
@@ -162,9 +184,10 @@ def windows_bootstrap(install):
         if install:
             compiler = (work / "bin/zincar1.exe").read_bytes()
             assembler = (work / "bin/zincar-as.exe").read_bytes()
+            runner = build_windows_jit(work)
     if install:
         cache = Path(ROOT).resolve() / ".build/windows-x86_64"
-        release = publish_windows(cache, compiler, assembler)
+        release = publish_windows(cache, compiler, assembler, runner)
         print(f"Installed verified Windows tools in {release}")
     else:
         print("Cold bootstrap passed (windows-x86_64); scratch products discarded")
@@ -284,7 +307,7 @@ def main(argv):
             if target == "windows-x86_64":
                 return windows_bootstrap(install)
             return cold_bootstrap(target)
-        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
             sys.stderr.write(f"bootstrap {argv[0]} failed: {exc}\n")
             return 1
 

@@ -668,7 +668,7 @@ only uses zincar's own tools, needing neither Python nor clang. Details in
 
 The native `windows-x86_64` target emits PE32+ without a C runtime, SDK or
 external linker. In a clean Windows x64 checkout, use native x64 Python
-(CI: 3.12) from Command Prompt to build and install the verified tools locally:
+(CI: 3.12), Clang/lld and a Windows SDK to install the verified tools locally:
 
 ```bat
 python -I -B tools/bootstrap.py --install
@@ -681,8 +681,8 @@ installation is needed. Re-run `--install` after changing compiler sources.
 Use `--cold` instead for the same verification without installing anything.
 A [cross-built POSIX kit](spec/platform.md#471-reproduce-the-source-to-windows-chain)
 remains an alternative.
-The Windows driver is build-only. POSIX process primitives and the full test
-runner are not ported. See [the Windows verification steps and API limits](spec/platform.md#47-windows-x86_64-pe32-win64-abi-and-native-tools).
+The installed Windows driver also supports in-memory single-file `run`. POSIX
+process primitives and the full Zincar test runner are not ported. See [the Windows verification steps and API limits](spec/platform.md#47-windows-x86_64-pe32-win64-abi-and-native-tools).
 
 ## 7. What "successful bootstrap" means
 
@@ -836,8 +836,10 @@ runtime. There is no standalone one-binary distribution here. Bare
 `zincar run` is reserved for future project mode. Use `zincar run --native`
 or `zincar build` for the explicit legacy path, including on Linux hosts
 that prohibit executable memfd images. See [installed single-file JIT
-run](docs/jit-run.md) for requirements and migration. Windows does not
-implement this default script mode yet.
+run](docs/jit-run.md) for requirements and migration. On Windows x64,
+`bin\zincar.cmd run script.zcr` uses the generation-pinned native PE runner
+and writes no toolchain files. The Windows `--native` option explicitly
+uses a temporary executable.
 
 Ordinary native executables reserve **32 MiB of virtual stack**, with pages committed on
 demand. This is not 32 MiB of resident memory. For large local arrays or deep calls,

@@ -33,14 +33,15 @@ python3 tools/bootstrap.py --install
 ```
 
 For programs that should report success, return `0` instead. On Apple Silicon
-macOS, `./bin/zincar run first.zcr` runs a single file through the installed
-native JIT without creating a cache or executable; on Linux use
+macOS and Linux x86-64, `./bin/zincar run first.zcr` runs a single file through
+the installed native JIT without creating a cache or executable. Use
 `./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
 display usage, use `./bin/zincar --help`. See [the installed JIT contract](jit-run.md).
 
 ### Windows x64
 
-Run these commands from PowerShell, from the checkout root:
+With Clang/lld and the Windows SDK available for source installation, run
+these commands from PowerShell in the checkout root:
 
 ```powershell
 python tools/bootstrap.py --install
@@ -50,8 +51,9 @@ $LASTEXITCODE
 ```
 
 Use `python --version` to check the interpreter. If you use the Python launcher
-instead, use `py -3` in place of `python`. For usage, run `.\bin\zincar.cmd --help`. The Windows driver supports
-`build` and `stack-report`; run the generated executable directly.
+instead, use `py -3` in place of `python`. For usage, run `.\bin\zincar.cmd --help`.
+Alternatively, `.\bin\zincar.cmd run first.zcr` runs the file through
+the [installed Windows JIT](jit-windows.md) without creating an executable.
 
 ## Values, views, and errors
 

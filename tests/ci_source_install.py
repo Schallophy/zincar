@@ -35,7 +35,7 @@ def main():
 
     if host == "windows-x86_64":
         # Includes independent text-only staging, actual native cmd.exe and
-        # core acceptance, generation publication, rollback and hosted C ABI.
+        # JIT/core acceptance, generation publication, rollback and hosted C ABI.
         run("tests/windows_install.py", env={**os.environ, "ZINCAR_TEST_COFF": "1"})
     elif host == "macos-aarch64":
         # Reuse one fresh, relocated install for the shared core and all
@@ -50,10 +50,6 @@ def main():
         assembler_stdin["exercise"](cache / "zincar-as", cwd=ROOT)
         core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
         core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=cache / "zincar1")
-
-    if host == "windows-x86_64":
-        print(f"JIT contract: native port not yet enabled for {host}; native core/CLI executed",
-              flush=True)
 
 
 if __name__ == "__main__":

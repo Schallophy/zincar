@@ -17,6 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 BOOT = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
 TOOLS = ("zincar1.exe", "zincar-as.exe")
+INSTALLED_TOOLS = (*TOOLS, "zincar-jit.exe")
 
 
 def key(pair):
@@ -150,11 +151,26 @@ class Publication(unittest.TestCase):
             self.assertFalse(current.exists())
             subprocess.run(install, cwd=root, check=True)
             tag = current.read_text().strip()
-            pair = tuple((cache / tag / name).read_bytes() for name in TOOLS)
-            self.assertEqual(key(pair), tag)
-            self.assertFalse(any((root / "bin" / name).exists() for name in TOOLS))
+            installed = tuple((cache / tag / name).read_bytes() for name in INSTALLED_TOOLS)
+            self.assertEqual(key(installed), tag)
+            self.assertFalse(any((root / "bin" / name).exists() for name in INSTALLED_TOOLS))
+            runpy.run_path(str(ROOT / "tests/jit_windows.py"))["exercise"](root, cache / tag, env)
             expected = b'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n'
             self.assertEqual(build(), expected)
+
+            # A previously installed two-tool generation still builds, and
+            # run explains how to add the missing installed JIT component.
+            try:
+                older = BOOT["publish_windows"](cache.resolve(), *installed[:2])
+                self.assertEqual(older.name, key(installed[:2]))
+                self.assertEqual(build(), expected)
+                absent = subprocess.run([*cmd[:-1], "run", "examples/hello.zcr"],
+                                        cwd=root, env=env, capture_output=True, timeout=30)
+                self.assertNotEqual(absent.returncode, 0)
+                self.assertIn(b"--install", absent.stderr)
+            finally:
+                current.write_bytes((tag + "\r\n").encode("ascii"))
+
             path = root / hello[-1]
             published = path.read_bytes()
             self.assertFalse([p for p in root.glob(path.name + ".*") if p.suffix != ".zincar-cache"])

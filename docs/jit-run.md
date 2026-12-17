@@ -9,6 +9,10 @@ python3 tools/bootstrap.py --install
 zincar run ./script.zcr -- arg1 "arg two"
 ```
 
+On Windows x64, install with `python tools/bootstrap.py --install` and run
+`bin\zincar.cmd run script.zcr -- arg1 "arg two"`. See
+[Windows installation and usage](jit-windows.md) for Clang/SDK requirements.
+
 `zincar run <file.zcr> -- [args...]` is **single-file temporary script execution**:
 
 - It compiles the file in memory through the existing frontend/IR and the native host
@@ -41,10 +45,9 @@ Use `--native` or `build` when you need:
 - cross-target native execution (`--native --target=...`);
 - the old `.build/run/*.mkexe` cache semantics.
 
-On Windows x64 the single-file JIT is not implemented. The default
-`zincar run file.zcr` refuses clearly without writing any cache; use `--native` (where supported)
-or `zincar build` followed by executing the produced binary. Existing native compilation and
-execution suites continue to exercise the explicit native toolchain.
+On Windows, `run --native` uses a temporary executable rather than the POSIX
+`.build/run` cache. The default Windows path maps the Zincar PE image into
+memory and never falls back to an executable file.
 
 The old development-only switches `--jit`, `--no-write` and `prepare-jit` are removed: single-file
 `run` always uses the installed JIT and always writes no toolchain files.
@@ -121,3 +124,8 @@ The existing native-run tests and gates now select the legacy path explicitly:
   kernel filesystem write denial using Landlock or bubblewrap. The shared CI
   install phase calls it with the already installed root. The expanded standalone
   fixture also checks relocated install and missing tools.
+- `tests/jit_windows.py` runs the shared argv and binary I/O contract against
+  the native runner and verifies the public installed CMD driver, access
+  violation handling, and unchanged source/install and working trees.
+  This checks snapshots and an unusable temp location, not an OS deny-write
+  sandbox.

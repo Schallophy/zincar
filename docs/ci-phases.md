@@ -7,7 +7,7 @@ steps that reuse one tool cache:
 | Phase | Shared contract | Platform-specific acceptance |
 | --- | --- | --- |
 | Cold source bootstrap | Native host matches the matrix, no preexisting checkout-local tools, rebuild from frozen source, discard cold outputs | Windows native handoff and generation checks are part of its existing cold bootstrap. Linux keeps the Python 3.9 floor and explicit frozen-input audit. |
-| Clean source install and core CLI | Real source install, run native core programs in a temporary area, exact stdout/stderr/status, public CLI checks | Windows runs existing staged installation, generation publication/recovery, installed cmd.exe quoting and hosted COFF/C ABI checks. Apple Silicon and Linux x86-64 run installed JIT and then reuse the installed pair for core. |
+| Clean source install and core CLI | Real source install, run native core programs in a temporary area, exact stdout/stderr/status, public CLI checks | All three run the installed JIT. Windows also runs generation publication/recovery, cmd.exe quoting and hosted COFF/C ABI checks. |
 
 The supplementary Linux/macOS workflows keep strict/trust, native and
 LLVM backend gates, object-format/C ABI checks and platform feature tests.
@@ -20,13 +20,13 @@ signals and no tool-cache writes.
 
 The installed JIT contract in `tests/jit_contract.py` accepts launcher
 adapters; it runs actual scripts for arguments, Unicode, binary I/O, exit
-status and optional cache snapshots. Apple Silicon and Linux tests call it.
+status and optional cache snapshots on the three hosts.
 The Linux runner must prove filesystem writes are denied for the installed
 script command: it checks Landlock first and provisions bubblewrap only if
 Landlock is unavailable and bubblewrap is absent. The native test fails if
-neither backend can actually enforce write denial. Windows only runs
-native core/CLI for now; the matrix explicitly reports its JIT port as
-pending.
+neither backend can actually enforce write denial. Windows tests installed
+CMD and the native runner under Win64, including crash isolation, unchanged
+checkout and working trees, and a deliberately unusable temp location.
 
 For local use from a fresh checkout without `.build/`:
 
