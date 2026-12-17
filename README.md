@@ -824,9 +824,16 @@ On macOS arm64, `bin/zincar run --jit [file] -- [args...]` compiles the same fro
 native AArch64 backend through the standalone `compiler/jitc.zcr` tool into a compact relocatable
 code/data image (never a Mach-O file). The separate `tools/jit_runner.c` execution process maps it
 with `MAP_JIT`, resolves symbols, patches the A64 PAGE/PAGEOFF relocations, switches the code page
-from write to read/execute with instruction-cache invalidation, and calls `_start`. The
-compile/execute chain writes no `.s`/`.o`/executable/cache file; `--stack-guard` and non-macOS
-targets are rejected explicitly. Linux and Windows JIT ports are not implemented in this stage.
+from write to read/execute with instruction-cache invalidation, and calls `_start`.
+
+JIT tool preparation and script execution are separate contracts. `bin/zincar prepare-jit` builds
+and caches `jitc` and `jit_runner` under `.build/` (the ordinary first `run --jit` still builds them
+on demand, and that first build is not a zero-write execution). Once prepared,
+`bin/zincar run --jit --no-write [file] -- [args...]` executes strictly without writing any file;
+if the tools are missing or stale it refuses with an error instead of building them, and points to
+`zincar prepare-jit`. The compile/execute chain itself never writes `.s`/`.o`/executable/script
+caches; `--stack-guard` and non-macOS targets are rejected explicitly. Linux and Windows JIT ports
+are not implemented in this stage.
 
 Ordinary native executables reserve **32 MiB of virtual stack**, with pages committed on
 demand. This is not 32 MiB of resident memory. For large local arrays or deep calls,
@@ -860,7 +867,9 @@ The old form is unchanged, with cargo-style subcommands added:
 ./bin/zincar examples/hello.zcr        # equivalent to build
 ./bin/zincar build [file] [--opt] [-o out] [--target=T]
 ./bin/zincar run   [file] -- [args...]
+./bin/zincar prepare-jit                    # prepare/cache macOS arm64 JIT tools
 ./bin/zincar run --jit [file] -- [args...]  # macOS arm64 only
+./bin/zincar run --jit --no-write [file] -- [args...]  # refuse to write/build cache
 ./bin/zincar check [file]              # run the frontend only
 ./bin/zincar test  [suite...] [-j N] [--list] [--trust]   # --trust: also run the S10 seed chain
 ```
