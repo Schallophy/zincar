@@ -1,0 +1,45 @@
+name: Linux AArch64 cross-build pilot
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/linux-aarch64-cross-pilot.yml
+      - tests/linux_aarch64_cross.py
+      - tests/fixtures/linux-aarch64-cross.zcr
+
+permissions:
+  contents: read
+
+jobs:
+  cross:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cross-build from source on Linux x86-64
+        run: python3 -I -B tests/linux_aarch64_cross.py package "$RUNNER_TEMP/zincar-arm64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-aarch64-pilot
+          path: ${{ runner.temp }}/zincar-arm64
+          if-no-files-found: error
+          retention-days: 1
+  execute:
+    needs: cross
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-aarch64-pilot
+          path: ${{ runner.temp }}/zincar-arm64
+      - name: Execute the transferred binaries on native Linux AArch64
+        run: |
+          test "$(uname -m)" = aarch64
+          python3 -I -B tests/linux_aarch64_cross.py execute "$RUNNER_TEMP/zincar-arm64"

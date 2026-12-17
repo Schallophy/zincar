@@ -239,6 +239,7 @@ fn align16(n) { return (n + 15) / 16 * 16; }
 const TGT_LINUX = 0;
 const TGT_MACOS = 1;
 const TGT_ARM   = 2;
+const TGT_ARM_LINUX = 4;
 const TGT_WIN   = 3;
 
 // The selector. **Must not be called b2**: main.zcr includes both codegen.zcr and backend.zcr,
@@ -250,7 +251,8 @@ fn tsel(c, a, b) {
 }
 
 fn is_macos(h) { return get64(h + 136) == TGT_MACOS; }
-fn is_arm_target(h) { return get64(h + 136) == TGT_ARM; }
+fn is_arm_linux(h) { return get64(h + 136) == TGT_ARM_LINUX; }
+fn is_arm_target(h) { return get64(h + 136) == TGT_ARM || is_arm_linux(h); }
 fn is_windows(h) { return get64(h + 136) == TGT_WIN; }
 
 // Windows x64 passes only four integer arguments in registers; the rest are on the stack.
@@ -1565,7 +1567,7 @@ fn esc_byte(g, c) {
         bo_raw(g, b, 1);
         return 0;
     }
-    if (x86_standard_text(g) || c_abi(get64(g))) {
+    if (x86_standard_text(g) || is_arm_linux(get64(g)) || c_abi(get64(g))) {
         // Fixed three-digit octal is unambiguous on GNU as and clang (ELF/Mach-O/COFF):
         // hex escapes may consume a following printable hex digit.
         let b = alloc(4);
