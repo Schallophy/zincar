@@ -104,18 +104,45 @@ def verified_receipt(folder, target):
     return pair
 
 
-def strict_input(tested, destination, target, route, cold_receipt):
+def synthetic_oracles(tested, lane, target, merge, cold):
+    # The one deliberate help string changes exactly three source-derived
+    # snapshots in POSIX suites, plus Linux's self-image hash. Derive only
+    # those from independent cold products before measuring either arm.
+    known = {"lex/tokens/main.zcr.tokens", "loader/flat/main.zcr.sha256",
+             "parse/ast/main.zcr.ast.sha256"}
+    oracle = copy_source(tested, lane / "cold-fixture-oracle")
+    receipt_dir = lane / "cold-oracle-receipts"
+    receipt_dir.mkdir()
+    receipt = audit_receipt(receipt_dir, target, merge, load_pair(cold))
+    prime_strict(oracle, target, receipt)
+    goldens = oracle / "tests/golden"
+
+    def snapshot():
+        return {path.relative_to(goldens).as_posix(): path.read_bytes()
+                for path in goldens.rglob("*") if path.is_file()}
+
+    before = snapshot()
+    run(["./bin/zincar", "test", "-j", "4", "--strict", "--update",
+         "lex", "loader", "parse"], oracle)
+    after = snapshot()
+    changed = {p for p in before.keys() | after.keys() if before.get(p) != after.get(p)}
+    if changed != known:
+        raise ValueError(f"synthetic fixture changed unexpected golden set: {sorted(changed)}")
+    result = {p: after[p] for p in sorted(known)}
+    if target == "linux-x86_64":
+        golden = "zincaras/x86_64/elf/main.sha256"
+        expected = (hashlib.sha256((cold / "compiler").read_bytes()).hexdigest() + "\n").encode("ascii")
+        if golden not in before or before[golden] == expected:
+            raise ValueError("expected one changed live Linux compiler image oracle")
+        result[golden] = expected
+    print("SNAPSHOT AB synthetic independently cold golden set: " + ", ".join(sorted(result)), flush=True)
+    return result
+
+
+def strict_input(tested, destination, goldens):
     source = copy_source(tested, destination)
-    if target == "linux-x86_64" and route == "rebuild":
-        # This one checked-in x86 golden intentionally hashes the live compiler
-        # itself. It must change for our synthetic help edit. Use the separately
-        # cold-built tool as the oracle in both arms, not --update or our pair.
-        expected = hashlib.sha256((cold_receipt / "compiler").read_bytes()).hexdigest()
-        golden = source / "tests/golden/zincaras/x86_64/elf/main.sha256"
-        if not golden.is_file() or golden.read_text(encoding="ascii").strip() == expected:
-            raise ValueError("expected exactly one changed live Linux compiler oracle")
-        golden.write_bytes((expected + "\n").encode("ascii"))
-        print("SNAPSHOT AB Linux synthetic changed compiler hash sourced from independent cold receipt", flush=True)
+    for path, data in goldens.items():
+        (source / "tests/golden" / path).write_bytes(data)
     return source
 
 
@@ -321,6 +348,10 @@ def main(argv):
             if load_pair(cold) != load_pair(receipt):
                 raise ValueError(f"{route} receipt differs from the independent cold compiler or assembler")
             print(f"SNAPSHOT AB BYTE EXACT target={target} route={route} merge={merge}", flush=True)
+            goldens = {}
+            if route == "rebuild" and target != "windows-x86_64":
+                goldens = timed(target, route, "shared", "synthetic-strict-oracles", lambda: synthetic_oracles(
+                    tested, lane, target, merge, cold))
             # Reversed ordering on the second workload to reveal gross warm-up bias.
             for arm in ("cold", "snapshot") if route == "direct" else ("snapshot", "cold"):
                 started = perf_counter()
@@ -329,7 +360,7 @@ def main(argv):
                     copy_source(tested, lane / (arm + "-installed")), target, use))
                 if target != "windows-x86_64":
                     timed(target, route, arm, "strict-semantic", lambda: strict(
-                        strict_input(tested, lane / (arm + "-strict"), target, route, cold), target, use))
+                        strict_input(tested, lane / (arm + "-strict"), goldens), target, use))
                 print(f"SNAPSHOT AB target={target} route={route} arm={arm} "
                       f"phase=downstream-total seconds={perf_counter() - started:.3f}", flush=True)
     print("SNAPSHOT AB PASS: verified same-run receipts; disposable artifacts deleted; no publication", flush=True)
