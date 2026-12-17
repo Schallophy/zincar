@@ -50,8 +50,26 @@ def elf(path):
     return code
 
 
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
 def hashes(directory):
-    return {name: hashlib.sha256(elf(directory / name)).hexdigest() for name in NAMES}
+    result = {name: digest(elf(directory / name)) for name in NAMES}
+    result["opt.s"] = digest((directory / "opt.s").read_bytes())
+    return result
+
+
+def same_bytes(label, actual, expected):
+    print(f"{label}: actual {len(actual)} B sha256={digest(actual)}, "
+          f"expected {len(expected)} B sha256={digest(expected)}", flush=True)
+    if actual == expected:
+        return
+    offset = next((i for i, (a, b) in enumerate(zip(actual, expected)) if a != b),
+                  min(len(actual), len(expected)))
+    lo, hi = max(0, offset - 8), offset + 9
+    raise AssertionError(f"{label}: first difference at byte offset {offset} "
+                         f"(actual {actual[lo:hi].hex()}, expected {expected[lo:hi].hex()})")
 
 
 def package(directory):
@@ -60,6 +78,8 @@ def package(directory):
         run(CLI, "build", FIXTURE, TARGET, "--safe", *flags, "-o", directory / name)
         text = run(CLI, "emit-elf-asm", FIXTURE, TARGET, "--safe", *flags)
         assert b"svc #0\n" in text and b"@PAGE" not in text and b":lo12:" in text
+        if name == "opt":
+            (directory / "opt.s").write_bytes(text)
     for name, source in (("zincar1", "compiler/main.zcr"),
                          ("zincar-as", "compiler/as.zcr"), ("mkexe", "tools/mkexe.zcr")):
         run(CLI, "build", source, TARGET, "--stack=compiler", "-o", directory / name)
@@ -105,16 +125,22 @@ def execute(directory):
         work = Path(tmp)
         launch(directory / "plain", work, payload)
         launch(directory / "opt", work, payload)
-        text = run(compiler, FIXTURE, "--emit=elf-asm", lib, *flags)
+        # Match the public launcher/mkexe source identity contract. Without
+        # this option, a direct compiler invocation embeds absolute paths in
+        # diagnostics (and emits different write lengths and ELF bytes).
+        text = run(compiler, FIXTURE, "--emit=elf-asm", lib,
+                   "--source-cwd=" + str(ROOT), *flags)
+        same_bytes("native vs cross-host assembly", text, (directory / "opt.s").read_bytes())
         streamed = work / "streamed"
         streamed.write_bytes(run(assembler, "--stdin", TARGET, input=text))
         asm = work / "native.s"
         asm.write_bytes(text)
-        assert streamed.read_bytes() == run(assembler, asm, TARGET) == (directory / "opt").read_bytes()
+        same_bytes("native assembler stdin vs file", streamed.read_bytes(), run(assembler, asm, TARGET))
+        same_bytes("native vs cross-host ELF", elf(streamed), elf(directory / "opt"))
         launch(streamed, work, payload)
         built = work / "rebuilt"
         run(mkexe, compiler, assembler, TARGET.split("=", 1)[1], FIXTURE, built, lib, "--safe", "--opt")
-        assert elf(built) == elf(streamed)
+        same_bytes("native mkexe vs direct native pipeline", elf(built), elf(streamed))
         launch(built, work, payload)
     print("Linux AArch64 cross-build PASS (native binaries and cross-built toolchain)")
 
