@@ -377,8 +377,18 @@ fn a_encode(g, p, n, pc) {
     }
 
     if (same(p, ms, "cmp", 3)) {
+        if (cnt != 2) { a_fail(G_LINE(g), "cmp requires two operands"); }
         let r1 = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
+        if (r1 < 0) { a_fail(G_LINE(g), "cmp destination is not a register"); }
+        if (get8(A_OPP(g, 1)) == 35) {
+            // CMP Xn|SP, #imm12 is SUBS XZR, Xn|SP, #imm12.
+            let v = a_imm(g, A_OPP(g, 1), A_OPN(g, 1));
+            if (v < 0 || v > 4095) { a_fail(G_LINE(g), "cmp immediate out of range"); }
+            a_putword(g, 0xF100001F | (v << 10) | (r1 << 5));
+            return 0;
+        }
         let r2 = a_regnum(A_OPP(g, 1), A_OPN(g, 1));
+        if (r2 < 0) { a_fail(G_LINE(g), "cmp source is not a register"); }
         a_putword(g, 0xEB000000 | (r2 << 16) | (r1 << 5) | 31);
         return 0;
     }

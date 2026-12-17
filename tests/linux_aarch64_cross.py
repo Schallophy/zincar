@@ -84,6 +84,21 @@ def package(directory):
                          ("zincar-as", "compiler/as.zcr"), ("mkexe", "tools/mkexe.zcr")):
         run(CLI, "build", source, TARGET, "--stack=compiler", "-o", directory / name)
 
+    # Match the generated getcwd instruction to its actual on-disk opcode.
+    # Earlier the register-only decoder encoded this as an unallocated word.
+    mkexe = elf(directory / "mkexe")
+    entry = struct.unpack_from("<Q", mkexe, 24)[0]
+    base = struct.unpack_from("<Q", mkexe, 80)[0]
+    mkasm = run(CLI, "emit-elf-asm", "tools/mkexe.zcr", TARGET, "--stack=compiler")
+    instructions = [line for row in mkasm.split(b".data\n", 1)[0].splitlines()
+                    if (line := row.strip()) and not line.startswith(b".") and not line.endswith(b":")]
+    matches = [i for i, line in enumerate(instructions) if line == b"cmp x1, #1024"]
+    assert matches, "mkexe no longer exercises the AArch64 getcwd immediate comparison"
+    for i in matches:
+        offset = entry - base + 4 * i
+        opcode = struct.unpack_from("<I", mkexe, offset)[0]
+        assert opcode == 0xF110003F, f"getcwd cmp at ELF offset {offset:#x}: invalid {opcode:#010x}"
+
     denied = subprocess.run((CLI, "run", FIXTURE, TARGET, "--native"), cwd=ROOT,
                             capture_output=True, timeout=60)
     assert denied.returncode == 2 and b"cross output" in denied.stderr
