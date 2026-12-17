@@ -1,0 +1,98 @@
+// Checked local read-only files. The private slot holds an opened descriptor
+// or a negative errno, never a source-language integer value.
+fn gen_file_init(g, s, call) {
+    let line = n_line(s);
+    owner_outer(g, line);
+    if (!get64(g + 224)) { g_fail(g, line, "file owners require --safe"); }
+    if (n_kids(call) != 1 || n_extra(s) || n_blob(s)) {
+        g_fail(g, line, "declare a file with let name = file_open_read(path)");
+    }
+    let h = get64(g + DEFER_HEAD);
+    if (h && get64(h + 24) >= 0) { g_fail(g, line, "declare file owners before registering defer"); }
+    let path = n_kid(call, 0);
+    if (expr_type(g, path) != 15) { g_fail(g, line, "file_open_read expects a str path"); }
+    let slot = record_slot(g, 8);
+    let ptr = owner_state(g, VT(slot), VN(slot), 0);
+    let value = gen_expr(g, path);
+    let open = new_lab(g);
+    let done = new_lab(g);
+    owner_store(g, ptr, 0, vnew(g, 0, -22));
+    emit_br(g, value, open, done);
+    emit_label(g, open);
+    owner_store(g, ptr, 0, owner_sys(g, "open", 4, value, owner_zero(g)));
+    emit_jump(g, done);
+    emit_label(g, done);
+    declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_FILE_TAG, ptr);
+    owner_register(g, ptr, h, -2, line);
+    return 0;
+}
+
+fn file_binding(g, e) {
+    let line = n_line(e);
+    if (n_kind(e) != 15) { g_fail(g, line, "expected a named local file owner"); }
+    let b = find_var_raw(g, n_name(e), n_namelen(e));
+    if (!b || get64(b + 48) != OWN_FILE_TAG) { g_fail(g, line, "expected a named local file owner"); }
+    reject_active_borrow(g, b, line);
+    if (get64(get64(b + 56) + 16)) { g_fail(g, line, "file owner cannot be used after close"); }
+    return b;
+}
+
+fn file_dispose(g, ptr) {
+    let fd = owner_load(g, ptr, 0);
+    let live = new_lab(g);
+    let done = new_lab(g);
+    emit_br(g, own_bin(g, 11, fd, owner_zero(g)), done, live);
+    emit_label(g, live);
+    owner_store(g, ptr, 0, vnew(g, 0, -9));
+    owner_sys(g, "close", 5, fd, 0);
+    emit_jump(g, done);
+    emit_label(g, done);
+}
+
+fn gen_file_release(g, e) {
+    let line = n_line(e);
+    owner_outer(g, line);
+    if (n_kids(e) != 1) { g_fail(g, line, "file_close expects one file owner"); }
+    let ptr = get64(file_binding(g, n_kid(e, 0)) + 56);
+    file_dispose(g, ptr);
+    put64(ptr + 16, 1);
+    return 0;
+}
+
+fn gen_file_call(g, e, op) {
+    let line = n_line(e);
+    if (op == 10) { g_fail(g, line, "declare a file with let name = file_open_read(path)"); }
+    if (op == 13) { g_fail(g, line, "file_close must be a direct statement"); }
+    if (n_kids(e) != owner_arity(op)) { g_fail(g, line, "file operation argument count mismatch"); }
+    let b = file_binding(g, n_kid(e, 0));
+    let fd = owner_load(g, get64(b + 56), 0);
+    var view = 0;
+    if (op == 12) {
+        let mark = borrow_mark(g);
+        borrow_push(g, b, line, 0);
+        view = owner_slice(g, n_kid(e, 1), 9);
+        borrow_pop(g, mark);
+    }
+    // Argument evaluation stays ahead of every result path. Keep the syscall
+    // operands local to the nonempty, live branch rather than across it.
+    let dst = new_tmp(g);
+    let ok = new_lab(g);
+    let done = new_lab(g);
+    emit_binop(g, dst, 1, fd, owner_zero(g));
+    emit_br(g, own_bin(g, 11, fd, owner_zero(g)), done, ok);
+    emit_label(g, ok);
+    emit_const(g, dst, 0);
+    if (op == 12) {
+        let read = new_lab(g);
+        emit_br(g, as_temp(g, vp_b(view)), read, done);
+        emit_label(g, read);
+        let args = vbump(g, 24);
+        put64(args, as_temp(g, fd));
+        put64(args + 8, vp_a(view));
+        put64(args + 16, vp_b(view));
+        emit_syscall(g, dst, str_new(GH(g), "read", 4), args, 3);
+    }
+    emit_jump(g, done);
+    emit_label(g, done);
+    return vnew(g, 1, dst);
+}

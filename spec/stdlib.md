@@ -334,6 +334,17 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
+### Checked file reads and automatic close
+
+Use `let file = file_open_read(path)` in a checked function. Read into a
+writable byte view with `file_read(file, view_mut(buffer))`; it returns bytes
+read, zero at EOF with a nonempty view, or a negative error (including a
+failed open). Successful opens close automatically on return. If you need
+to release the file earlier, use `file_close(file);`. The compiler rejects
+copying, reuse after close, and double close. See [the File contract and
+examples](owned-file.md). Keep numeric descriptors for borrowed streams or
+[explicit raw handle ownership](raw-handle-authority.md).
+
 ### Buffered input by physical line
 
 [`lib/line_reader.zcr`](../lib/line_reader.zcr) uses a caller-owned descriptor,
@@ -374,11 +385,14 @@ backend copies the four fields out of its own target structure (Linux `stat`, Da
 
 `dr_init(h, path, buf)` opens the directory and stores fd/buffer/capacity in the caller's 48-byte
 handle; `dr_next` refills through `sys_getdents` when the buffer is exhausted and walks the packed
-`[namelen][type][name][NUL]` stream; `dr_name`/`dr_type` describe the current entry, `dr_name_is`
-compares it, and `dr_close` closes the fd. The raw calls and byte reads sit in unsafe blocks, so a
-`--safe` caller only passes slices. Types keep the shared BSD/Linux `DT_*` values (4 directory,
-8 regular file, 10 symlink, 0 unknown). `examples/dir.zcr` is the safe acceptance case;
-`tests/dir.zcr` checks the raw stream on a directory it creates, the handle API and the safe caller.
+`[namelen][type][name][NUL]` stream. `dr_name` and `dr_type` describe the current entry, `dr_name_is`
+compares its name, and `dr_close_raw` clears the recorded handle before closing the fd.
+`dr_close` is an unsafe legacy alias. The state is not an opaque owner and its bytes can encode
+arbitrary addresses or handles, so **all** these operations require an explicit unsafe context in
+checked code, even though they accept slices. Treat the state as unique storage; do not edit or
+copy it. Types keep the shared BSD/Linux `DT_*` values (4 directory, 8 regular file, 10 symlink,
+0 unknown). [The directory example](../examples/dir.zcr) shows the raw calls inside checked code.
+`tests/dir.zcr` covers the packed stream and the caller-owned state API.
 
 ## 14. Current directory (`lib/cwd.zcr`)
 
@@ -462,14 +476,15 @@ flock argument spelling in this API:
 module lock;
 pub enum Acquire { Acquired(i64), Busy, Error(i64) }
 pub fn try_acquire(path: str) Acquire;
-pub fn close(handle: i64) i64;
+pub unsafe fn close_raw(handle: i64) i64;
+pub unsafe fn close(handle: i64) i64;  // legacy alias
 ```
 
 - `try_acquire(path)` is **non-blocking** and tries one exclusive lock on an open file
   description. It opens the file in place, creating it with mode 0600 if absent, and never
   truncates or replaces it.
 - `Acquired(handle)` means this process holds a reference to the locked open file
-  description. Keep the handle open for the lifetime of the lock; call `lock::close(handle)`
+  description. Keep the handle open for the lifetime of the lock; call `unsafe { lock::close_raw(handle); }`
   to release this descriptor.
 - `Busy` means another open file description currently holds the exclusive lock. It is never
   returned for an open/create/lock I/O failure.
@@ -478,7 +493,7 @@ pub fn close(handle: i64) i64;
   from `Busy`.
 - The lock lives on the opened **file description**, not on path existence. It is released only
   when the **last descriptor referring to that shared description** closes: via
-  `lock::close(handle)`, when every process holding a duplicate exits (including forced
+  `unsafe { lock::close_raw(handle); }`, when every process holding a duplicate exits (including forced
   termination), or by close-on-exec at exec. On POSIX, `fork` duplicates the descriptor into
   the child (the same open file description); `O_CLOEXEC` closes it only when the child calls
   `exec`, not at `fork`. If a forked child survives the parent with the descriptor still
