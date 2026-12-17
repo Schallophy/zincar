@@ -1,6 +1,12 @@
 # Caller-buffered line reader
 
-Import `lib/line_reader.zcr` by its path. A reader borrows an already open, blocking descriptor. The caller closes it and decides what to emit on each result.
+Import `lib/line_reader.zcr` by its path. With `init(fd)` and `next`, the caller
+manages an already open, blocking descriptor (such as stdin). To read a path
+without a numeric descriptor, open it with `file_open_read(path)`, use
+`init_file()`, and pass `mut file` as the second argument to `next_file`.
+Keep the same File and scratch storage for successive lines. The reader does
+not close the loan; its caller owns deterministic cleanup. The real filter
+uses this File path for named inputs and retains its raw stdin path.
 
 - **Per-call check.** `next` rejects overlapping scratch and destination byte ranges with `Failed(-22)` before I/O or mutation. Same-start, partial overlaps, and containment are rejected. Adjacent ranges and empty destination slices are accepted. Retry with a disjoint destination, whose capacity can vary by call.
 - **Across calls.** Keep using the same nonempty scratch storage, preserve its prefetched bytes, and leave the descriptor position alone while using the reader. A refill can fetch bytes from later lines.

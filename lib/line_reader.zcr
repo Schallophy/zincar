@@ -15,97 +15,108 @@ pub fn init(fd: i64) self::Reader {
     return self::Reader { fd: fd, pos: 0, end: 0, status: 1 };
 }
 
-// Compare byte ranges without forming an exclusive end address.
-fn overlaps(a: []mut u8, b: []mut u8) bool {
-    if (len(a) == 0 || len(b) == 0) { return false; }
-    var a_addr: u64 = 0;
-    var b_addr: u64 = 0;
-    unsafe {
-        a_addr = ptr(a);
-        b_addr = ptr(b);
-    }
-    // Bias the signed comparison to order the bits as unsigned addresses.
-    let a_order: i64 = a_addr ^ (1 << 63);
-    let b_order: i64 = b_addr ^ (1 << 63);
-    // Subtract smaller from larger. A distance with its top bit set
-    // exceeds every valid slice length, so treat it as disjoint.
-    if (a_order <= b_order) {
-        let distance: i64 = b_addr - a_addr;
-        return distance >= 0 && distance < len(a);
-    }
-    let distance: i64 = a_addr - b_addr;
-    return distance >= 0 && distance < len(b);
+// File readers keep prefetched state, never the File owner or its borrow.
+// Use the same named file and scratch storage on every next_file call.
+pub fn init_file() self::Reader { return self::init(-1); }
+
+const FIXED_OVERLONG = 16;
+struct FixedLine { used: i64, flags: i64 }
+
+fn fixed_check(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) i64 {
+    if (slice_overlaps(scratch, out)) { return -22; }
+    if (reader.status <= 0) { return reader.status; }
+    if (!self::valid_scratch(len(scratch), reader.pos, reader.end)) { return -22; }
+    return 1;
 }
 
-// The caller owns fd and both buffers. Reuse the same nonempty scratch
-// storage across calls and preserve its prefetched bytes and the fd position.
-// Overlapping buffers fail with -22 before any I/O or mutation; retrying
-// with a disjoint output is allowed.
-// Out can change between calls. Its capacity excludes LF and CRLF delimiters.
-// Only a Line result makes out[0..n] valid. EOF and read errors are sticky;
-// Overlong has consumed through the next LF or EOF and permits another call.
-pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Next {
-    if (self::overlaps(scratch, out)) { return self::Next.Failed(0 - 22); }
-    if (reader.status == 0) { return self::Next.End(); }
-    if (reader.status < 0) { return self::Next.Failed(reader.status); }
-    var pos = reader.pos;
-    var end = reader.end;
-    if (len(scratch) == 0 || pos < 0 || pos > end || end > len(scratch)) {
-        return self::Next.Failed(0 - 22);
+// Single fixed-line state machine used by both refill adapters. Zero means
+// this fragment ended at the chunk boundary; LF/CRLF complete the line.
+fn fixed_feed(reader: mut self::Reader, line: mut self::FixedLine,
+              scratch: []mut u8, out: []mut u8) i64 {
+    let start = reader.pos;
+    let frag = self::scan_fragment(scratch, start, reader.end,
+                                   (line.flags & self::SCAN_PENDING) != 0);
+    var overflow = (line.flags & self::FIXED_OVERLONG) != 0;
+    if ((frag.flags & self::SCAN_PREFIX_CR) != 0 && !overflow) {
+        if (line.used == len(out)) { overflow = true; }
+        else { out[line.used] = 13; line.used = line.used + 1; }
     }
+    if (frag.count != 0 && !overflow) {
+        if (frag.count > len(out) - line.used) { overflow = true; }
+        else {
+            slice_copy(out, line.used, scratch, start, frag.count);
+            line.used = line.used + frag.count;
+        }
+    }
+    line.flags = frag.flags & self::SCAN_PENDING;
+    if (overflow) { line.flags = line.flags | self::FIXED_OVERLONG; }
+    reader.pos = frag.stop;
+    if ((frag.flags & self::SCAN_LF) == 0) { return self::UNTERMINATED; }
+    reader.pos = reader.pos + 1;
+    if ((frag.flags & self::SCAN_CRLF) != 0) { return self::CRLF; }
+    return self::LF;
+}
 
-    var used = 0;
-    var overlong = false;
-    var pending_cr = false;
+fn fixed_finish(line: mut self::FixedLine, out: []mut u8, ending: i64) self::Next {
+    if ((line.flags & self::FIXED_OVERLONG) != 0) { return self::Next.Overlong(); }
+    if (ending == self::UNTERMINATED) {
+        if ((line.flags & self::SCAN_PENDING) != 0) {
+            if (line.used == len(out)) { return self::Next.Overlong(); }
+            out[line.used] = 13;
+            line.used = line.used + 1;
+        }
+        if (line.used == 0) { return self::Next.End(); }
+    }
+    return self::Next.Line(line.used, ending);
+}
+
+fn fixed_refill_result(reader: mut self::Reader, got: i64) i64 {
+    if (got <= 0) { reader.status = got; }
+    else { reader.pos = 0; reader.end = got; }
+    return got;
+}
+
+// Caller owns the fd and both buffers. Reuse the same nonempty scratch and
+// preserve prefetched bytes and the fd position. Out may change per call.
+// Overlap fails before any I/O or mutation. EOF and I/O errors are sticky;
+// Overlong consumes through the delimiter (or EOF), without publishing data.
+pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Next {
+    let ready = self::fixed_check(mut reader, scratch, out);
+    if (ready < 0) { return self::Next.Failed(ready); }
+    if (ready == 0) { return self::Next.End(); }
+    var line = self::FixedLine { used: 0, flags: 0 };
     while (1) {
-        if (pos == end) {
-            let got = read_view(reader.fd, scratch);
-            if (got == 0 - 4) { continue; } // EINTR
-            if (got <= 0) {
-                reader.status = got;
-                if (got < 0) { return self::Next.Failed(got); }
-                if (overlong) { return self::Next.Overlong(); }
-                // At EOF a pending CR is data, since it had no following LF.
-                if (pending_cr) {
-                    if (used == len(out)) { return self::Next.Overlong(); }
-                    out[used] = 13;
-                    used = used + 1;
-                }
-                if (used == 0) { return self::Next.End(); }
-                return self::Next.Line(used, self::UNTERMINATED);
-            }
-            pos = 0;
-            end = got;
+        if (reader.pos == reader.end) {
+            let read = self::refill(reader.fd, scratch);
+            let got = self::fixed_refill_result(mut reader, read);
+            if (got < 0) { return self::Next.Failed(got); }
+            if (got == 0) { return self::fixed_finish(mut line, out, self::UNTERMINATED); }
         }
+        let ending = self::fixed_feed(mut reader, mut line, scratch, out);
+        if (ending != 0) { return self::fixed_finish(mut line, out, ending); }
+    }
+    return self::Next.End();
+}
 
-        let start = pos;
-        while (pos < end && scratch[pos] != 10) { pos = pos + 1; }
-        let newline = pos < end;
-        let split_crlf = pending_cr && newline && pos == start;
-        if (pending_cr && !split_crlf && !overlong) {
-            if (used == len(out)) { overlong = true; }
-            else { out[used] = 13; used = used + 1; }
+// Same fixed-buffer contract as next; the borrowed file, not Reader, owns
+// the file position. Do not switch sources or read ahead between calls.
+pub fn next_file(reader: mut self::Reader, file: mut File(read),
+                 scratch: []mut u8, out: []mut u8) self::Next {
+    if (reader.fd != -1) { return self::Next.Failed(-22); }
+    let ready = self::fixed_check(mut reader, scratch, out);
+    if (ready < 0) { return self::Next.Failed(ready); }
+    if (ready == 0) { return self::Next.End(); }
+    var line = self::FixedLine { used: 0, flags: 0 };
+    while (1) {
+        if (reader.pos == reader.end) {
+            let read = file_read(file, scratch);
+            if (read == -4) { continue; }
+            let got = self::fixed_refill_result(mut reader, read);
+            if (got < 0) { return self::Next.Failed(got); }
+            if (got == 0) { return self::fixed_finish(mut line, out, self::UNTERMINATED); }
         }
-        // Keep the final CR undecided until the next byte is known, including
-        // when the fragment ends at the end of a short read.
-        let trailing_cr = pos > start && scratch[pos - 1] == 13;
-        pending_cr = trailing_cr && !newline;
-        var count = pos - start;
-        if (trailing_cr) { count = count - 1; }
-        if (!overlong && count != 0) {
-            if (count > len(out) - used) { overlong = true; }
-            else {
-                slice_copy(out, used, scratch, start, count);
-                used = used + count;
-            }
-        }
-        if (newline) {
-            reader.pos = pos + 1;
-            reader.end = end;
-            if (overlong) { return self::Next.Overlong(); }
-            if (trailing_cr || split_crlf) { return self::Next.Line(used, self::CRLF); }
-            return self::Next.Line(used, self::LF);
-        }
+        let ending = self::fixed_feed(mut reader, mut line, scratch, out);
+        if (ending != 0) { return self::fixed_finish(mut line, out, ending); }
     }
     return self::Next.End();
 }

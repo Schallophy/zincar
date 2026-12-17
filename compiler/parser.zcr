@@ -1085,6 +1085,10 @@ const AST_BORROW_MUT = 51;
 const PARAM_BORROW_MUT = 2;
 const PARAM_BORROW_BYTES = 3;
 const PARAM_SCOPED_BYTES = 4;
+const PARAM_FILE_READ = 5;
+const PARAM_FILE_WRITE = 6;
+
+fn file_borrow_param(k) { return k == PARAM_FILE_READ || k == PARAM_FILE_WRITE; }
 
 // Contextual spelling: an ordinary call, binding or assignment named defer
 // stays ordinary. Qualified call heads have been compacted by mod_resolve.
@@ -1616,6 +1620,20 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
         put64(pn + 56, PARAM_BORROW_BYTES);
         return 0; // opaque, never a general source-language value type
     }
+    if (borrow_mut && tk_is_text(tk(p, 0), "File") && at_op1(p, "(")) {
+        if (decl_kind != 2 || uns || binder || scoped || tk_is_text(nt, "main")) {
+            param_error(p, pt, "file borrow parameters require an ordinary safe non-entry Zincar function");
+        }
+        adv(p);
+        adv(p);
+        let cap = need_ident(p, "(file borrow capability)");
+        var kind = PARAM_FILE_READ;
+        if (tk_is_text(cap, "write")) { kind = PARAM_FILE_WRITE; }
+        else if (!tk_is_text(cap, "read")) { param_error(p, cap, "file borrow capability must be read or write"); }
+        need_op(p, ")", "(file borrow capability)");
+        put64(pn + 56, kind);
+        return 0;
+    }
     let code = c_signature_type(p, binder, decl_kind);
     if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) && c_ptr(code) && uns != 1) {
         param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
@@ -2128,6 +2146,10 @@ fn ast_dump(p, n, nl) {
             onb(p, get64(q + 16), get64(q + 24));
             if (get64(q + 56) == PARAM_BORROW_BYTES) {
                 ob(p, ": mut owned_bytes");
+            } else if (get64(q + 56) == PARAM_FILE_READ) {
+                ob(p, ": mut File(read)");
+            } else if (get64(q + 56) == PARAM_FILE_WRITE) {
+                ob(p, ": mut File(write)");
             } else if (get64(q + 48) != 0) {
                 ob(p, ": ");
                 if (get64(q + 56) == PARAM_BORROW_MUT) { ob(p, "mut "); }
