@@ -27,6 +27,7 @@ from cc.back.aarch64 import (
     TARGETS as AARCH64_TARGETS, BackendError as ArmBackendError,
     compile_module as compile_arm64,
 )
+from cc.back.linux_aarch64 import TARGET as LINUX_AARCH64, compile_module as compile_linux_aarch64
 from cc.back.windows_aarch64 import TARGET as WINDOWS_ARM_TARGET, compile_module as compile_windows_arm64
 from cc.windows_aarch64_link import link as link_windows_arm64
 from limits.limits import apply_recursion_limit
@@ -38,7 +39,7 @@ from ir.model import IRParseError, to_text
 
 ASM = ROOT / "asm0" / "zincaras.py"
 
-TARGETS = X86_TARGETS + AARCH64_TARGETS + (WINDOWS_ARM_TARGET,)
+TARGETS = X86_TARGETS + AARCH64_TARGETS + (LINUX_AARCH64, WINDOWS_ARM_TARGET,)
 
 
 def host_target() -> str | None:
@@ -47,6 +48,8 @@ def host_target() -> str | None:
     machine = platform.machine().lower()
     if system == "Linux" and machine in ("x86_64", "amd64"):
         return "linux-x86_64"
+    if system == "Linux" and machine in ("aarch64", "arm64") and sys.maxsize > 2**32:
+        return LINUX_AARCH64
     if system == "Darwin" and machine == "arm64":
         return "macos-aarch64"
     if system == "Darwin" and machine == "x86_64":
@@ -60,7 +63,7 @@ USAGE = """Usage: zincarc <file.zcr> [options]
   --emit=ir      emit only IR text
   --emit=asm     emit assembly text (.cas / .s)
   --emit=exe     emit an executable file (default)
-  --target=T     target platform (default: detect host: linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-aarch64)
+  --target=T     target platform (default: detect host: linux-x86_64 / linux-aarch64 / macos-x86_64 / macos-aarch64 / windows-aarch64)
   -o PATH        output path (default: IR/assembly to stdout, exe uses source file name)
 """
 
@@ -130,6 +133,18 @@ def link(cas_text: str, out: Path, target: str) -> None:
         return
     if target in AARCH64_TARGETS:
         link_arm64(cas_text, out)
+        return
+    if target == LINUX_AARCH64:
+        with tempfile.TemporaryDirectory(prefix="zincar-") as tmp:
+            src = Path(tmp) / "unit.s"
+            src.write_text(cas_text, encoding="utf-8")
+            out.parent.mkdir(parents=True, exist_ok=True)
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "asm0" / "linux_aarch64.py"), str(src), "-o", str(out)],
+                capture_output=True, text=True,
+            )
+        if proc.returncode != 0:
+            raise RuntimeError("Linux AArch64 assembly failed: " + (proc.stderr.strip() or proc.stdout.strip()))
         return
     with tempfile.TemporaryDirectory(prefix="zincar-") as tmp:
         cas = Path(tmp) / "unit.cas"
@@ -223,7 +238,9 @@ def main(argv: list[str]) -> int:
 
     # Backend: IR → assembly text
     try:
-        if tgt == WINDOWS_ARM_TARGET:
+        if tgt == LINUX_AARCH64:
+            asm_text = compile_linux_aarch64(mod)
+        elif tgt == WINDOWS_ARM_TARGET:
             asm_text = compile_windows_arm64(mod)
         elif tgt in AARCH64_TARGETS:
             asm_text = compile_arm64(mod, tgt)
