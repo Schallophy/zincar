@@ -1,0 +1,46 @@
+name: Linux independent Python phases pilot
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/linux-phases-pilot.yml
+      - tests/ci_linux_phases.py
+      - tests/ci_linux_phases_test.py
+
+permissions:
+  contents: read
+
+jobs:
+  compare-linux-phases:
+    # Optional experiment only. Do not add this job to branch protection.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.ref == 'experiment/linux-independent-phases')
+    name: Linux Python phases A/B (optional)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: py39
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.9'
+          update-environment: false
+      - id: py312
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          update-environment: false
+      - name: Verify cancellation and deadlines; compare both lane schedules
+        env:
+          PY39: ${{ steps.py39.outputs.python-path }}
+          PY312: ${{ steps.py312.outputs.python-path }}
+        shell: bash
+        run: |
+          "$PY312" -I -B tests/ci_linux_phases_test.py
+          "$PY312" -I -B tests/ci_linux_phases.py "$GITHUB_SHA" "$PY39" "$PY312"
