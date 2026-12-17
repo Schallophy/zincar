@@ -17,6 +17,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 BOOT = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
 TOOLS = ("zincar1.exe", "zincar-as.exe")
+INSTALLED_TOOLS = (*TOOLS, "zincar-jit.exe")
 
 
 def key(pair):
@@ -150,9 +151,10 @@ class Publication(unittest.TestCase):
             self.assertFalse(current.exists())
             subprocess.run(install, cwd=root, check=True)
             tag = current.read_text().strip()
-            pair = tuple((cache / tag / name).read_bytes() for name in TOOLS)
-            self.assertEqual(key(pair), tag)
-            self.assertFalse(any((root / "bin" / name).exists() for name in TOOLS))
+            installed = tuple((cache / tag / name).read_bytes() for name in INSTALLED_TOOLS)
+            self.assertEqual(key(installed), tag)
+            self.assertFalse(any((root / "bin" / name).exists() for name in INSTALLED_TOOLS))
+            runpy.run_path(str(ROOT / "tests/jit_windows.py"))["exercise"](root, cache / tag, env)
             expected = b'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n'
             self.assertEqual(build(), expected)
             path = root / hello[-1]
