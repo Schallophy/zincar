@@ -5,6 +5,7 @@ The test stages a fresh source checkout, runs the real source installer
 (tools/bootstrap.py --install), then exercises the installed launcher. It never calls a JIT
 preparation command or warms a .build cache before the acceptance run.
 """
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -112,18 +113,9 @@ def write_script(path, text):
     return path
 
 
-ARGS_SCRIPT = """import "std:io";
-import "std:args";
-fn main() i64 {
-    let n = args::count();
-    var i = 1;
-    while (i < n) {
-        if (io::write_line(io::STDOUT, args::get(i)) < 0) { return 2; }
-        i = i + 1;
-    }
-    return 42;
-}
-"""
+JIT_CONTRACT = runpy.run_path(str(ROOT / "tests/jit_contract.py"))
+ARGS_SCRIPT = JIT_CONTRACT["ARGS_SCRIPT"]
+
 
 WRITE_SCRIPT = """import "std:args";
 fn main() i64 {
@@ -139,25 +131,6 @@ fn main() i64 {
     return 7;
 }
 """
-
-FILTER_SCRIPT = """fn main() i64 {
-    var buf: [4096]u8 = [];
-    while (1) {
-        var n = 0;
-        unsafe { n = sys_read(0, ptr(buf), 4096); }
-        if (n <= 0) { break; }
-        var off = 0;
-        while (off < n) {
-            var w = 0;
-            unsafe { w = sys_write(1, ptr(buf) + off, n - off); }
-            if (w <= 0) { return 1; }
-            off = off + w;
-        }
-    }
-    return 0;
-}
-"""
-
 
 def run_default(cli, script, *args, flags=(), **kw):
     return run([str(cli), "run", *flags, str(script), "--", *args], **kw)
@@ -399,24 +372,13 @@ def test_safe_option(work, installed):
 
 def test_arguments_and_binary_stdio(work, installed):
     cli = installed / "bin/zincar"
-    args_src = write_script(work / "args.zcr", ARGS_SCRIPT)
-    argv = ["with space", "", "--flag", 'quote"x', "unicodé", "-"]
-    expected = b"with space\n\n--flag\nquote\"x\nunicod\xc3\xa9\n-\n"
-    jit = run_default(cli, args_src, *argv, cwd=work, timeout=30)
-    must(jit.returncode == 42 and jit.stdout == expected and jit.stderr == b"",
-         "default JIT argument forwarding mismatch", jit)
-    native = run_native_option(cli, args_src, *argv, cwd=work, timeout=120)
-    must(native.returncode == jit.returncode and native.stdout == jit.stdout,
-         "JIT/legacy argument mismatch", native)
+    def default(src, *args, input_bytes=None):
+        return run_default(cli, src, *args, input_bytes=input_bytes, cwd=work, timeout=30)
+    def native(src, *args, input_bytes=None):
+        return run_native_option(cli, src, *args, input_bytes=input_bytes, cwd=work, timeout=120)
 
-    filt = write_script(work / "filter.zcr", FILTER_SCRIPT)
-    for data in (b"", b"hello filter\nline2", bytes(range(256)) * 20):
-        jit = run_default(cli, filt, input_bytes=data, cwd=work, timeout=30)
-        must(jit.returncode == 0 and jit.stdout == data and jit.stderr == b"",
-             "default JIT binary stdio filter mismatch", jit)
-        native = run_native_option(cli, filt, input_bytes=data, cwd=work, timeout=120)
-        must(native.returncode == jit.returncode and native.stdout == jit.stdout,
-             "JIT/legacy binary stdio mismatch", native)
+    JIT_CONTRACT["exercise"](work, default, run_native=native,
+                             cache_snapshot=lambda: snapshot_tree(installed / ".build"))
 
 
 def test_compile_error_crash_ctrl_c(work, installed):
@@ -460,16 +422,20 @@ def test_compile_error_crash_ctrl_c(work, installed):
         must(first == b"x", "filter did not produce first byte before Ctrl-C")
         os.killpg(p.pid, signal.SIGINT)
         try:
-            out, err = p.communicate(timeout=10)
+            # Keep stdin open until SIGINT has terminated the command.
+            # communicate() closes it and can instead let the script exit
+            # normally on EOF before the signal has been handled.
+            p.wait(timeout=10)
+            out, err = p.communicate()
         except subprocess.TimeoutExpired:
-            p.kill()
+            os.killpg(p.pid, signal.SIGKILL)
             out, err = p.communicate()
             raise AssertionError("JIT process did not stop after SIGINT")
         must(p.returncode == 130, "Ctrl-C should exit 130", (p.returncode, out, err))
         must(b"Traceback" not in err, "Ctrl-C exposed a Python traceback", err)
     finally:
         if p.poll() is None:
-            p.kill()
+            os.killpg(p.pid, signal.SIGKILL)
             p.wait()
 
 
@@ -515,11 +481,15 @@ def test_concurrent_bridge_publication(work, installed):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--with-core", action="store_true",
+                        help="reuse the freshly installed pair for native core acceptance")
+    args = parser.parse_args()
     skip_if_not_apple_silicon()
     with tempfile.TemporaryDirectory(prefix="zincar-installed-jit-") as d:
         work = pathlib.Path(d)
         original = install_checkout(stage_checkout(work / "installed"))
-        installed = original.rename(work / "relocated installed tree")
+        installed = original.rename(work / "relocated installed tree").resolve()
         test_real_install_acceptance(work, installed)
         print("  ok relocated source install: read-only cwd/cache, sandbox, user file write")
         test_concurrent_bridge_publication(work, installed)
@@ -547,6 +517,15 @@ def main():
         print("  ok arguments / binary stdin-stdout / exit code")
         test_compile_error_crash_ctrl_c(work, installed)
         print("  ok compile error / crash isolation / Ctrl-C")
+        if args.with_core:
+            # Stage the same fixture inventory as the Windows source install;
+            # its Python oracles intentionally live in the pristine checkout.
+            core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
+            for source in core["windows_sources"]():
+                (installed / source).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(ROOT / source, installed / source)
+            core["run_core"](installed, [installed / "bin/zincar"],
+                             compiler=installed / ".build/zincar1.aarch64")
     print("INSTALLED JIT PASS")
 
 
