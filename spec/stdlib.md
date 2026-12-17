@@ -568,6 +568,12 @@ UTF-8 input bytes, every iterator is a caller-owned byte handle, and the
 writer is a caller-owned cursor record plus caller-owned output/scratch and
 bitmap slices.
 
+Scoped source parameters accept both ordinary slices and
+`bytes_view(owned_buffer)`. The parser, iterator and writer consume the source
+synchronously. The returned `Value` contains offsets, not a retained view.
+The slice-returning `string_raw` and `number_raw` require ordinary input.
+See [call-scoped read-only views](owned-byte-buffer.md#call-scoped-read-only-view).
+
 ```zincar
 module json;
 pub const MAX_DEPTH = 256;
@@ -581,24 +587,24 @@ pub struct Value { kind: i64, start: i64, end: i64, flags: i64 }
 pub struct WriterState { used: i64, depth: i64, err: i64, flags: i64 }
 pub enum IntValue { Ok(i64), Invalid(), Overflow() }
 
-pub fn parse(src: []u8) Value;
+pub fn parse(src: scoped []u8) Value;
 pub fn is_error(v: Value) i64;
 pub fn error_code(v: Value) i64;
 pub fn error_pos(v: Value) i64;
 pub fn error_message(code: i64) str;
-pub fn error_line(src: []u8, pos: i64) i64;
-pub fn error_column(src: []u8, pos: i64) i64;
+pub fn error_line(src: scoped []u8, pos: i64) i64;
+pub fn error_column(src: scoped []u8, pos: i64) i64;
 
-pub fn iter_init(src: []u8, v: Value, it: []mut u8) i64;
-pub fn iter_next(src: []u8, it: []mut u8) Value;
+pub fn iter_init(src: scoped []u8, v: Value, it: []mut u8) i64;
+pub fn iter_next(src: scoped []u8, it: []mut u8) Value;
 pub fn iter_key(it: []mut u8) Value;
 
 pub fn string_escaped(v: Value) i64;
 pub fn string_raw(src: []u8, v: Value) []u8;
-pub fn string_decode(src: []u8, v: Value, out: []mut u8) i64;
-pub fn string_eq(src: []u8, v: Value, expected: []u8) i64;
+pub fn string_decode(src: scoped []u8, v: Value, out: []mut u8) i64;
+pub fn string_eq(src: scoped []u8, v: Value, expected: scoped []u8) i64;
 pub fn number_raw(src: []u8, v: Value) []u8;
-pub fn number_i64(src: []u8, v: Value) IntValue;
+pub fn number_i64(src: scoped []u8, v: Value) IntValue;
 
 pub fn writer_init_buffer(st: mut WriterState, seen: []mut u8, kind: []mut u8,
                           want: []mut u8, out: []mut u8, flags: i64) i64;
@@ -613,13 +619,13 @@ pub fn writer_begin_object(st: mut WriterState, seen: []mut u8, kind: []mut u8,
 pub fn writer_end_object(st: mut WriterState, seen: []mut u8, kind: []mut u8,
                          want: []mut u8, out: []mut u8, fd: i64) i64;
 pub fn writer_key(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                  out: []mut u8, fd: i64, key: []u8) i64;
+                  out: []mut u8, fd: i64, key: scoped []u8) i64;
 pub fn writer_string(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                     out: []mut u8, fd: i64, s: []u8) i64;
+                     out: []mut u8, fd: i64, s: scoped []u8) i64;
 pub fn writer_string_verbatim(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                              out: []mut u8, fd: i64, s: []u8) i64;
+                              out: []mut u8, fd: i64, s: scoped []u8) i64;
 pub fn writer_number_raw(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                         out: []mut u8, fd: i64, raw: []u8) i64;
+                         out: []mut u8, fd: i64, raw: scoped []u8) i64;
 pub fn writer_i64(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
                   out: []mut u8, fd: i64, v: i64) i64;
 pub fn writer_bool(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
@@ -630,7 +636,7 @@ pub fn writer_used(st: mut WriterState) i64;
 pub fn writer_error(st: mut WriterState) i64;
 pub fn writer_finish(st: mut WriterState, out: []mut u8, fd: i64) i64;
 pub fn write_value(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                   out: []mut u8, fd: i64, src: []u8, v: Value) i64;
+                   out: []mut u8, fd: i64, src: scoped []u8, v: Value) i64;
 ```
 
 ### Parsing and lifetimes

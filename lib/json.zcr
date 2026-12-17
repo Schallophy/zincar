@@ -113,7 +113,7 @@ pub fn string_escaped(v: self::Value) i64 {
     return 0;
 }
 
-pub fn error_line(src: []u8, pos: i64) i64 {
+pub fn error_line(src: scoped []u8, pos: i64) i64 {
     var line = 1;
     var i = 0;
     var end = pos;
@@ -125,7 +125,7 @@ pub fn error_line(src: []u8, pos: i64) i64 {
     return line;
 }
 
-pub fn error_column(src: []u8, pos: i64) i64 {
+pub fn error_column(src: scoped []u8, pos: i64) i64 {
     var col = 1;
     var i = 0;
     var end = pos;
@@ -139,7 +139,7 @@ pub fn error_column(src: []u8, pos: i64) i64 {
 
 // ---------------------------------------------------------------- parser
 
-fn js_skip_ws(src: []u8, pos: i64) i64 {
+fn js_skip_ws(src: scoped []u8, pos: i64) i64 {
     var i = pos;
     while (i < len(src)) {
         let c = src[i];
@@ -155,7 +155,7 @@ fn js_hexval(c: i64) i64 {
     return 0 - 1;
 }
 
-unsafe fn js_hex4(src: []u8, at: i64) self::Value {
+fn js_hex4(src: scoped []u8, at: i64) self::Value {
     var v = 0;
     var k = 0;
     while (k < 4) {
@@ -169,7 +169,7 @@ unsafe fn js_hex4(src: []u8, at: i64) self::Value {
     return self::mkval(0, v, 0, 0);
 }
 
-fn js_cont(src: []u8, idx: i64) i64 {
+fn js_cont(src: scoped []u8, idx: i64) i64 {
     if (idx >= len(src)) { return 0 - 1; }
     let b = src[idx];
     if (b < 128 || b > 191) { return 0 - 1; }
@@ -178,7 +178,7 @@ fn js_cont(src: []u8, idx: i64) i64 {
 
 // Return the next position after a UTF-8 scalar starting at i, or a
 // negative -(error_pos + 1) naming the first byte that failed validation.
-fn js_utf8_next(src: []u8, i: i64) i64 {
+fn js_utf8_next(src: scoped []u8, i: i64) i64 {
     let n = len(src);
     let c = src[i];
     if (c >= 194 && c <= 223) {
@@ -219,7 +219,7 @@ fn js_utf8_next(src: []u8, i: i64) i64 {
     return 0 - (i + 1);
 }
 
-unsafe fn js_scan_u(src: []u8, u: i64) self::Value {
+fn js_scan_u(src: scoped []u8, u: i64) self::Value {
     let esc = u - 1;
     let hi_r = self::js_hex4(src, u + 1);
     if (hi_r.kind == self::T_ERROR) { return hi_r; }
@@ -239,7 +239,7 @@ unsafe fn js_scan_u(src: []u8, u: i64) self::Value {
     return self::mkval(0, next, 0, 0);
 }
 
-unsafe fn js_scan_string(src: []u8, pos: i64) self::Value {
+fn js_scan_string(src: scoped []u8, pos: i64) self::Value {
     let n = len(src);
     var i = pos + 1;
     var escaped = 0;
@@ -274,7 +274,7 @@ unsafe fn js_scan_string(src: []u8, pos: i64) self::Value {
     return self::errval(self::E_END, n);
 }
 
-unsafe fn js_scan_number(src: []u8, pos: i64) self::Value {
+fn js_scan_number(src: scoped []u8, pos: i64) self::Value {
     let n = len(src);
     var i = pos;
     if (i < n && src[i] == 45) { i = i + 1; }
@@ -305,18 +305,18 @@ unsafe fn js_scan_number(src: []u8, pos: i64) self::Value {
     return self::mkval(self::T_NUMBER, pos, i, 0);
 }
 
-unsafe fn js_scan_literal(src: []u8, pos: i64, word: str, wl: i64, kind: i64) self::Value {
+fn js_scan_literal(src: scoped []u8, pos: i64, word: scoped []u8, wl: i64, kind: i64) self::Value {
     var k = 0;
     while (k < wl) {
         let idx = pos + k;
         if (idx >= len(src)) { return self::errval(self::E_END, len(src)); }
-        if (src[idx] != get8(word + k)) { return self::errval(self::E_LITERAL, idx); }
+        if (src[idx] != word[k]) { return self::errval(self::E_LITERAL, idx); }
         k = k + 1;
     }
     return self::mkval(kind, pos, pos + wl, 0);
 }
 
-unsafe fn js_scan_value(src: []u8, pos: i64, depth: i64) self::Value {
+fn js_scan_value(src: scoped []u8, pos: i64, depth: i64) self::Value {
     let i = self::js_skip_ws(src, pos);
     let n = len(src);
     if (i >= n) { return self::errval(self::E_END, n); }
@@ -334,7 +334,7 @@ unsafe fn js_scan_value(src: []u8, pos: i64, depth: i64) self::Value {
     return self::errval(self::E_CHAR, i);
 }
 
-unsafe fn js_scan_array(src: []u8, pos: i64, depth: i64) self::Value {
+fn js_scan_array(src: scoped []u8, pos: i64, depth: i64) self::Value {
     let n = len(src);
     var i = self::js_skip_ws(src, pos + 1);
     if (i >= n) { return self::errval(self::E_END, n); }
@@ -355,7 +355,7 @@ unsafe fn js_scan_array(src: []u8, pos: i64, depth: i64) self::Value {
     return self::errval(self::E_COMMA_A, pos);
 }
 
-unsafe fn js_scan_object(src: []u8, pos: i64, depth: i64) self::Value {
+fn js_scan_object(src: scoped []u8, pos: i64, depth: i64) self::Value {
     let n = len(src);
     var i = self::js_skip_ws(src, pos + 1);
     if (i >= n) { return self::errval(self::E_END, n); }
@@ -383,16 +383,13 @@ unsafe fn js_scan_object(src: []u8, pos: i64, depth: i64) self::Value {
     return self::errval(self::E_COMMA_O, pos);
 }
 
-pub fn parse(src: []u8) self::Value {
-    unsafe {
-        let p = self::js_skip_ws(src, 0);
-        let v = self::js_scan_value(src, p, 0);
-        if (v.kind == self::T_ERROR) { return v; }
-        let end = self::js_skip_ws(src, v.end);
-        if (end != len(src)) { return self::errval(self::E_TRAILING, end); }
-        return v;
-    }
-    return self::errval(self::E_END, 0);
+pub fn parse(src: scoped []u8) self::Value {
+    let p = self::js_skip_ws(src, 0);
+    let v = self::js_scan_value(src, p, 0);
+    if (v.kind == self::T_ERROR) { return v; }
+    let end = self::js_skip_ws(src, v.end);
+    if (end != len(src)) { return self::errval(self::E_TRAILING, end); }
+    return v;
 }
 
 // ---------------------------------------------------------------- traversal
@@ -400,7 +397,7 @@ pub fn parse(src: []u8) self::Value {
 // Iterator handle layout (8-byte slots):
 //  0 kind, 8 pos, 16 end, 24 state (0 first, 1 after item, 2 done),
 //  32 key_kind, 40 key_start, 48 key_end, 56 key_flags.
-pub fn iter_init(src: []u8, v: self::Value, it: []mut u8) i64 {
+pub fn iter_init(src: scoped []u8, v: self::Value, it: []mut u8) i64 {
     if (len(it) < self::ITERATOR_BYTES) { return self::W_EINVAL; }
     if (v.kind != self::T_ARRAY && v.kind != self::T_OBJECT) { return self::W_EINVAL; }
     if (v.start < 0 || v.end <= v.start + 1 || v.end > len(src)) { return self::W_EINVAL; }
@@ -420,7 +417,7 @@ pub fn iter_init(src: []u8, v: self::Value, it: []mut u8) i64 {
     return 0;
 }
 
-pub fn iter_next(src: []u8, it: []mut u8) self::Value {
+pub fn iter_next(src: scoped []u8, it: []mut u8) self::Value {
     if (len(it) < self::ITERATOR_BYTES) { return self::errval(self::E_ARG, 0); }
     unsafe {
         let hp = ptr(it);
@@ -500,7 +497,7 @@ pub fn string_raw(src: []u8, v: self::Value) []u8 {
     return src[a..b];
 }
 
-unsafe fn js_hex4_any(src: []u8, a: i64, b: i64) i64 {
+fn js_hex4_any(src: scoped []u8, a: i64, b: i64) i64 {
     if (a + 3 >= b) { return 0 - 1; }
     var v = 0;
     var k = 0;
@@ -540,7 +537,7 @@ unsafe fn js_put_utf8(out: []mut u8, w: i64, cp: i64) i64 {
     return w + 4;
 }
 
-pub fn string_decode(src: []u8, v: self::Value, out: []mut u8) i64 {
+pub fn string_decode(src: scoped []u8, v: self::Value, out: []mut u8) i64 {
     if (v.kind != self::T_STRING) { return self::W_EINVAL; }
     let a = v.start + 1;
     let b = v.end - 1;
@@ -609,7 +606,7 @@ pub fn string_decode(src: []u8, v: self::Value, out: []mut u8) i64 {
     return self::W_EINVAL;
 }
 
-pub fn string_eq(src: []u8, v: self::Value, expected: []u8) i64 {
+pub fn string_eq(src: scoped []u8, v: self::Value, expected: scoped []u8) i64 {
     if (v.kind != self::T_STRING) { return 0; }
     let a = v.start + 1;
     let b = v.end - 1;
@@ -703,7 +700,7 @@ pub fn number_raw(src: []u8, v: self::Value) []u8 {
     return src[a..b];
 }
 
-pub fn number_i64(src: []u8, v: self::Value) self::IntValue {
+pub fn number_i64(src: scoped []u8, v: self::Value) self::IntValue {
     if (v.kind != self::T_NUMBER) { return self::IntValue.Invalid(); }
     var i = v.start;
     let end = v.end;
@@ -800,7 +797,7 @@ fn w_check(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mu
 }
 
 fn w_check_input(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                 out: []mut u8, fd: i64, data: []u8) i64 {
+                 out: []mut u8, fd: i64, data: scoped []u8) i64 {
     let c = self::w_check(mut st, seen, kind, want, out, fd);
     if (c < 0) { return c; }
     if (slice_overlaps(data, seen) != 0 || slice_overlaps(data, kind) != 0 ||
@@ -890,7 +887,7 @@ fn w_putc(st: mut self::WriterState, out: []mut u8, fd: i64, c: i64) i64 {
     return 0;
 }
 
-fn w_bytes(st: mut self::WriterState, out: []mut u8, fd: i64, s: []u8) i64 {
+fn w_bytes(st: mut self::WriterState, out: []mut u8, fd: i64, s: scoped []u8) i64 {
     var i = 0;
     while (i < len(s)) {
         if (st.err < 0) { return st.err; }
@@ -1118,7 +1115,7 @@ pub fn writer_end_object(st: mut self::WriterState, seen: []mut u8, kind: []mut 
     return self::w_end_object(mut st, seen, kind, want, out, fd);
 }
 
-fn w_utf8_ok(s: []u8) i64 {
+fn w_utf8_ok(s: scoped []u8) i64 {
     var i = 0;
     let n = len(s);
     while (i < n) {
@@ -1208,7 +1205,7 @@ fn w_emit_dotnet_byte(st: mut self::WriterState, out: []mut u8, fd: i64, c: i64)
 // System.Text.Json DefaultJavaScriptEncoder-compatible string body: upper-case
 // \uXXXX for quotes/HTML-sensitive bytes and every non-ASCII scalar, surrogate
 // pairs above U+FFFF, plus the short control escapes.
-fn w_encode_body_dotnet(st: mut self::WriterState, out: []mut u8, fd: i64, s: []u8) i64 {
+fn w_encode_body_dotnet(st: mut self::WriterState, out: []mut u8, fd: i64, s: scoped []u8) i64 {
     var i = 0;
     let n = len(s);
     while (i < n) {
@@ -1244,7 +1241,7 @@ fn w_encode_body_dotnet(st: mut self::WriterState, out: []mut u8, fd: i64, s: []
     return 0;
 }
 
-fn w_encode_string_dotnet(st: mut self::WriterState, out: []mut u8, fd: i64, s: []u8) i64 {
+fn w_encode_string_dotnet(st: mut self::WriterState, out: []mut u8, fd: i64, s: scoped []u8) i64 {
     var r = self::w_putc(mut st, out, fd, 34);
     if (r < 0) { return r; }
     r = self::w_encode_body_dotnet(mut st, out, fd, s);
@@ -1252,7 +1249,7 @@ fn w_encode_string_dotnet(st: mut self::WriterState, out: []mut u8, fd: i64, s: 
     return self::w_putc(mut st, out, fd, 34);
 }
 
-fn w_encode_string_valid(st: mut self::WriterState, out: []mut u8, fd: i64, s: []u8) i64 {
+fn w_encode_string_valid(st: mut self::WriterState, out: []mut u8, fd: i64, s: scoped []u8) i64 {
     if ((st.flags & self::WF_DOTNET) != 0) {
         return self::w_encode_string_dotnet(mut st, out, fd, s);
     }
@@ -1281,7 +1278,7 @@ fn w_encode_string_valid(st: mut self::WriterState, out: []mut u8, fd: i64, s: [
 }
 
 pub fn writer_key(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                  out: []mut u8, fd: i64, key: []u8) i64 {
+                  out: []mut u8, fd: i64, key: scoped []u8) i64 {
     let c = self::w_check_input(mut st, seen, kind, want, out, fd, key);
     if (c < 0) { return c; }
     if (st.err < 0) { return st.err; }
@@ -1303,7 +1300,7 @@ pub fn writer_key(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, wan
 }
 
 pub fn writer_string(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                     out: []mut u8, fd: i64, s: []u8) i64 {
+                     out: []mut u8, fd: i64, s: scoped []u8) i64 {
     let c = self::w_check_input(mut st, seen, kind, want, out, fd, s);
     if (c < 0) { return c; }
     if (st.err < 0) { return st.err; }
@@ -1314,7 +1311,7 @@ pub fn writer_string(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, 
 }
 
 fn w_verbatim_string(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                       out: []mut u8, fd: i64, s: []u8) i64 {
+                       out: []mut u8, fd: i64, s: scoped []u8) i64 {
     if (st.err < 0) { return st.err; }
     if (self::w_utf8_ok(s) == 0) { return self::w_fail(mut st, self::W_BAD_UTF8); }
     var i = 0;
@@ -1333,7 +1330,7 @@ fn w_verbatim_string(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, 
 }
 
 pub fn writer_string_verbatim(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                              out: []mut u8, fd: i64, s: []u8) i64 {
+                              out: []mut u8, fd: i64, s: scoped []u8) i64 {
     let c = self::w_check_input(mut st, seen, kind, want, out, fd, s);
     if (c < 0) { return c; }
     return self::w_verbatim_string(mut st, seen, kind, want, out, fd, s);
@@ -1381,7 +1378,7 @@ pub fn writer_i64(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, wan
     return self::w_bytes(mut st, out, fd, tmp[i..24]);
 }
 
-fn w_number_ok(raw: []u8) i64 {
+fn w_number_ok(raw: scoped []u8) i64 {
     var i = 0;
     let n = len(raw);
     if (n == 0) { return 0; }
@@ -1413,7 +1410,7 @@ fn w_number_ok(raw: []u8) i64 {
 }
 
 pub fn writer_number_raw(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                         out: []mut u8, fd: i64, raw: []u8) i64 {
+                         out: []mut u8, fd: i64, raw: scoped []u8) i64 {
     let c = self::w_check_input(mut st, seen, kind, want, out, fd, raw);
     if (c < 0) { return c; }
     if (st.err < 0) { return st.err; }
@@ -1425,7 +1422,7 @@ pub fn writer_number_raw(st: mut self::WriterState, seen: []mut u8, kind: []mut 
 
 // ---- parsed-span writer (safe scanner helpers) ----
 
-fn w_hex4_value(src: []u8, at: i64) self::Value {
+fn w_hex4_value(src: scoped []u8, at: i64) self::Value {
     var v = 0;
     var k = 0;
     while (k < 4) {
@@ -1439,7 +1436,7 @@ fn w_hex4_value(src: []u8, at: i64) self::Value {
     return self::mkval(0, v, 0, 0);
 }
 
-fn w_scan_u(src: []u8, u: i64) self::Value {
+fn w_scan_u(src: scoped []u8, u: i64) self::Value {
     let esc = u - 1;
     let hi_r = self::w_hex4_value(src, u + 1);
     if (hi_r.kind == self::T_ERROR) { return hi_r; }
@@ -1459,7 +1456,7 @@ fn w_scan_u(src: []u8, u: i64) self::Value {
     return self::mkval(0, next, 0, 0);
 }
 
-fn w_scan_string(src: []u8, pos: i64) self::Value {
+fn w_scan_string(src: scoped []u8, pos: i64) self::Value {
     let n = len(src);
     if (pos < 0 || pos >= n || src[pos] != 34) { return self::errval(self::E_CHAR, pos); }
     var i = pos + 1;
@@ -1495,7 +1492,7 @@ fn w_scan_string(src: []u8, pos: i64) self::Value {
     return self::errval(self::E_END, n);
 }
 
-fn w_scan_number(src: []u8, pos: i64) self::Value {
+fn w_scan_number(src: scoped []u8, pos: i64) self::Value {
     let n = len(src);
     var i = pos;
     if (i < 0 || i >= n) { return self::errval(self::E_NUMBER, n); }
@@ -1527,7 +1524,7 @@ fn w_scan_number(src: []u8, pos: i64) self::Value {
     return self::mkval(self::T_NUMBER, pos, i, 0);
 }
 
-fn w_hex4_any(src: []u8, a: i64, b: i64) i64 {
+fn w_hex4_any(src: scoped []u8, a: i64, b: i64) i64 {
     if (a < 0 || b > len(src) || a + 3 >= b) { return 0 - 1; }
     var v = 0;
     var k = 0;
@@ -1540,7 +1537,7 @@ fn w_hex4_any(src: []u8, a: i64, b: i64) i64 {
     return v;
 }
 
-fn w_flush_pending(st: mut self::WriterState, out: []mut u8, fd: i64, pend: []u8, n: i64) i64 {
+fn w_flush_pending(st: mut self::WriterState, out: []mut u8, fd: i64, pend: scoped []u8, n: i64) i64 {
     if (n <= 0) { return 0; }
     if ((st.flags & self::WF_DOTNET) != 0) {
         return self::w_encode_body_dotnet(mut st, out, fd, pend[0..n]);
@@ -1548,7 +1545,7 @@ fn w_flush_pending(st: mut self::WriterState, out: []mut u8, fd: i64, pend: []u8
     return self::w_bytes(mut st, out, fd, pend[0..n]);
 }
 
-fn w_quoted_raw(st: mut self::WriterState, out: []mut u8, fd: i64, s: []u8) i64 {
+fn w_quoted_raw(st: mut self::WriterState, out: []mut u8, fd: i64, s: scoped []u8) i64 {
     if (st.err < 0) { return st.err; }
     let used = st.used;
     let cap = len(out);
@@ -1570,7 +1567,7 @@ fn w_quoted_raw(st: mut self::WriterState, out: []mut u8, fd: i64, s: []u8) i64 
     return self::w_putc(mut st, out, fd, 34);
 }
 
-fn w_parsed_string(st: mut self::WriterState, out: []mut u8, fd: i64, src: []u8, v: self::Value) i64 {
+fn w_parsed_string(st: mut self::WriterState, out: []mut u8, fd: i64, src: scoped []u8, v: self::Value) i64 {
     let a = v.start + 1;
     let b = v.end - 1;
     if (a < 0 || b < a || b > len(src)) { return self::w_fail(mut st, self::W_EINVAL); }
@@ -1684,7 +1681,7 @@ fn w_parsed_string(st: mut self::WriterState, out: []mut u8, fd: i64, src: []u8,
 }
 
 fn w_before_key_parsed(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                       out: []mut u8, fd: i64, src: []u8, key: self::Value) i64 {
+                       out: []mut u8, fd: i64, src: scoped []u8, key: self::Value) i64 {
     let err = st.err;
     if (err < 0) { return err; }
     if (key.kind != self::T_STRING) { return self::w_fail(mut st, self::W_EINVAL); }
@@ -1707,7 +1704,7 @@ fn w_before_key_parsed(st: mut self::WriterState, seen: []mut u8, kind: []mut u8
     return 0;
 }
 
-fn w_lit_match(src: []u8, pos: i64, limit: i64, lit: []u8) i64 {
+fn w_lit_match(src: scoped []u8, pos: i64, limit: i64, lit: []u8) i64 {
     let n = len(lit);
     if (pos < 0 || pos + n > limit) { return 0; }
     var k = 0;
@@ -1722,7 +1719,7 @@ fn w_lit_match(src: []u8, pos: i64, limit: i64, lit: []u8) i64 {
 // directly from the validated input without re-scanning nested children.
 // Returns the position just after the value, or a negative writer error.
 fn w_copy_raw(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-              out: []mut u8, fd: i64, src: []u8, pos: i64, limit: i64) i64 {
+              out: []mut u8, fd: i64, src: scoped []u8, pos: i64, limit: i64) i64 {
     if (pos < 0 || pos >= limit || limit > len(src)) { return self::w_fail(mut st, self::W_EINVAL); }
     let c = src[pos];
     if (c == 34) {
@@ -1835,7 +1832,7 @@ fn w_copy_raw(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: [
 }
 
 pub fn write_value(st: mut self::WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
-                   out: []mut u8, fd: i64, src: []u8, v: self::Value) i64 {
+                   out: []mut u8, fd: i64, src: scoped []u8, v: self::Value) i64 {
     let c = self::w_check_input(mut st, seen, kind, want, out, fd, src);
     if (c < 0) { return c; }
     if (v.kind < self::T_NULL || v.kind > self::T_OBJECT) { return self::W_EINVAL; }

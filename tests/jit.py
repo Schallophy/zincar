@@ -538,6 +538,10 @@ def main():
         must(owned.returncode == 42 and owned.stdout == b"" and owned.stderr == b"",
              "default JIT owned-byte borrow mismatch", owned)
         print("  ok checked owned-byte borrow")
+        view = run_default(installed / "bin/zincar", ROOT / "tests/fixtures/owned-bytes-view.zcr",
+                           flags=("--safe", "--opt"), cwd=work, timeout=30)
+        must(view.returncode == 42 and view.stdout == b'{"name":"Ada","ok":true}' and not view.stderr,
+             "default JIT scoped JSON input mismatch", view)
 
         test_arguments_and_binary_stdio(work, installed)
         print("  ok arguments / binary stdin-stdout / exit code")
