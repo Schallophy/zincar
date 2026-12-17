@@ -365,11 +365,19 @@ capacity and recovery contract.
 For automatic output growth, call
 `next_growing(mut reader, scratch, mut output)` with a local owned byte
 buffer. The buffer keeps capacity between lines; use `owned_bytes(limit)`
-to apply an explicit payload ceiling. Success returns bytes in that owner
+to set an allocation capacity ceiling. For an explicit per-call payload
+ceiling, use `next_growing_limited(mut reader, scratch, mut output, limit)`
+with a raw stream, or `init_file()` and
+`next_growing_file(mut reader, mut file, scratch, mut output, limit)`.
+The file form borrows a readable File, never closes it, and shares framing
+with the raw-stream form. Both limited APIs exclude LF/CRLF, count a bare
+CR as data, and reject a negative limit before I/O or output mutation.
+Use `MAX_LINE_BYTES` when no policy ceiling is needed. The payload limit
+does not cap retained buffer capacity. Success returns bytes in that owner
 without borrowing or transferring it. Blank lines, physical endings, EOF
 and EINTR retry behave just like the fixed reader.
 
-The growing variant never returns an incomplete line. A capacity or
+The growing reader never returns an incomplete line. A capacity or
 representational limit reports `Failed(-34)`; an allocator or non-EINTR
 read error reports its negative status. These failures terminate this
 reader without draining the failed line; a nonseekable source cannot
