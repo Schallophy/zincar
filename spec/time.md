@@ -57,7 +57,7 @@ outside that interval returns `TIMESTAMP_RANGE`; callers who construct
 records directly still get range and fraction validation at formatting.
 
 Timestamp conversion and formatting are pure and require neither system
-calls nor a local time zone. `wall_now()` separately reads the current OS
+calls nor a local time zone. `utc_now()` separately reads the current OS
 UTC realtime clock. It returns the same `TimestampResult`, with
 `Error(code, -1)` if the OS read fails, the result is invalid, or the build
 target has no realtime implementation. It uses fixed local storage and
