@@ -79,7 +79,7 @@ def identity(work, target):
     inputs = [work / name for name in (
         "bootstrap.lock", "tools/bootstrap_seed.json", "tools/bootstrap_anchors.json",
         "tools/bootstrap.py", "tools/anchor_audit.py", "tools/anchor_artifact.py",
-        "tools/tool_policy.py", "tests/bootstrap_token_anchor.py", "tests/bootstrap.zcr",
+        "tools/tool_policy.py", "tools/bootstrap_scratch.py", "tests/bootstrap_token_anchor.py", "tests/bootstrap.zcr",
         "compiler/limits.zcr", "examples/hello.zcr", "bin/zincar", "zincarc",
     )]
     for folder in ("asm0", "cc", "ir", "limits"):

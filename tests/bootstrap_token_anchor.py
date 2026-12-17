@@ -5,8 +5,10 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
-from time import sleep
+import runpy
+
+SCRATCH = runpy.run_path(str(Path(__file__).resolve().parents[1] /
+                             "tools/bootstrap_scratch.py"))["bootstrap_scratch"]
 
 OLD = "2026.12.16-af4dba5"
 DYNAMIC = "2026.12.17-4a819fd"
@@ -21,33 +23,6 @@ def capacity(output):
     if not re.fullmatch(layout, output):
         raise ValueError(f"unexpected anchor capacity report: {output!r}")
     return tuple(None if field == b"-" else int(field) for field in output.split())
-
-
-def windows_arm64_python():
-    # The cold child has a minimal environment, so architecture detection
-    # must not depend on inherited PROCESSOR_* variables or WMI access.
-    if os.name != "nt":
-        return False
-    with Path(sys.executable).open("rb") as executable:
-        dos = executable.read(64)
-        if len(dos) != 64 or dos[:2] != b"MZ":
-            return False
-        executable.seek(int.from_bytes(dos[60:64], "little"))
-        return executable.read(6) == b"PE\0\0\x64\xaa"
-
-
-def unlink_exited_windows_probe(path):
-    """Allow a short OS handle-release delay, never a failing probe retry."""
-    for attempt, delay in enumerate((0.02, 0.05, 0.1, 0.2, 0.4, 0.8, 1.0, None)):
-        try:
-            path.unlink()
-            if attempt:
-                print(f"Win64 witness cleanup: released {path.name} after {attempt} retries", flush=True)
-            return
-        except PermissionError as exc:
-            if delay is None or getattr(exc, "winerror", None) not in (5, 32):
-                raise
-            sleep(delay)
 
 
 def verify(root, target, previous, dynamic, assembler):
@@ -71,7 +46,7 @@ def verify(root, target, previous, dynamic, assembler):
     if index == 0 or chain[index - 1] != OLD:
         raise ValueError("token transition must preserve its recorded bounded predecessor")
     snapshot = root / "bootstrap" / DYNAMIC / "src"
-    with tempfile.TemporaryDirectory(prefix="zincar-token-anchor-", dir=root) as tmp:
+    with SCRATCH(prefix="zincar-token-anchor-", dir=root) as tmp:
         work = Path(tmp)
         shutil.copytree(snapshot, work, dirs_exist_ok=True)
         # Measure this actual bounded build from each exact end of the
@@ -152,13 +127,6 @@ def verify(root, target, previous, dynamic, assembler):
         print(f"Bootstrap AST boundary: {ast_stats[4]} nodes, {ast_stats[2]} tokens, "
               f"{ast_stats[0]} bytes; old anchor rejected, dynamic anchor built a "
               "native program that returned 42", flush=True)
-        if suffix and windows_arm64_python():
-            # subprocess.run has already waited for each exact executable.
-            # The hosted ARM64 worker can still deny immediate deletion of
-            # its x64 image. Retry only these private generated files; a
-            # persistent denial still fails the entire witness.
-            for image in (ast_probe, probe, successor):
-                unlink_exited_windows_probe(image)
 
 
 if __name__ == "__main__":

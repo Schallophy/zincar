@@ -5,7 +5,9 @@ import re
 import struct
 import subprocess
 import sys
-import tempfile
+import runpy
+
+SCRATCH = runpy.run_path(str(Path(__file__).with_name("bootstrap_scratch.py")))["bootstrap_scratch"]
 
 WIN = "windows-x86_64"
 ARM = "macos-aarch64"
@@ -41,7 +43,7 @@ def guarded_failure(argv):
 
 
 def verify(host, compiler, assembler, runner=()):
-    with tempfile.TemporaryDirectory(prefix="zincar-guard-", dir=".") as tmp:
+    with SCRATCH(prefix="zincar-guard-", dir=".") as tmp:
         work = Path(tmp)
         shallow, deep, wide, entry, portable_io = (work / (name + ".zcr") for name in
               ("shallow", "deep", "wide", "entry", "portable-io"))
