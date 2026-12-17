@@ -1,4 +1,4 @@
-"""Verify the frozen source transition to a dynamic lexer and AST on the native target."""
+"""Verify frozen lexer, AST and function-table transitions on the native target."""
 import os
 from pathlib import Path
 import re
@@ -12,6 +12,8 @@ DYNAMIC = "2026.12.17-4a819fd"
 OLD_LIMIT = 163_840
 HISTORICAL_REFERENCE = 167_936
 OLD_AST_LIMIT = 98_304
+FUNCTION_DYNAMIC = "2026.12.17-a826ad7"
+OLD_FUNCTION_LIMIT = 1024
 
 
 def capacity(output):
@@ -126,7 +128,64 @@ def verify(root, target, previous, dynamic, assembler):
               "native program that returned 42", flush=True)
 
 
+def verify_functions(root, target, previous, dynamic, assembler):
+    chain = next(row.split()[2:] for row in (root / "bootstrap.lock").read_text(
+        encoding="utf-8").splitlines() if row.startswith("chain = "))
+    index = chain.index(FUNCTION_DYNAMIC)
+    if index == 0 or chain[index - 1] != DYNAMIC:
+        raise ValueError("function transition must preserve its recorded bounded predecessor")
+
+    flag = f"--target={target}"
+    env = dict(os.environ)
+    env.pop("RT", None)
+    with tempfile.TemporaryDirectory(prefix="zincar-function-anchor-") as tmp:
+        work = Path(tmp)
+        name = "functions.zcr"
+        count = 1100
+        definitions = "".join(f"fn f{i}() i64 {{return 1;}}\n" for i in range(count))
+        calls = "".join(f"n = n + f{i}();\n" for i in range(count))
+        (work / name).write_bytes((definitions + "fn main() i64 {var n = 0;\n"
+                                    + calls + f"if (n == {count}) {{return 42;}} return 1;}}\n"
+                                    ).encode("ascii"))
+
+        def run(tool, *args, status=0):
+            p = subprocess.run([str(tool), *args], cwd=work, env=env,
+                               capture_output=True, timeout=120)
+            if status is not None and (p.returncode != status or p.stderr):
+                raise ValueError(f"{tool}: expected exit {status}, got {p.returncode}: "
+                                 f"{p.stdout[-500:]!r} {p.stderr[-1000:]!r}")
+            return p
+
+        # --capacity-usage lowers signatures too, so the old producer must
+        # not be used to measure a program it is required to reject.
+        stats = capacity(run(dynamic, name, flag, "--capacity-usage").stdout)
+        size, tokens, nodes, _ = stats[::2]
+        if (not 0 < size < 524288 or not 0 < tokens < OLD_LIMIT
+                or not 0 < nodes < OLD_AST_LIMIT):
+            raise ValueError(f"fixture did not isolate the old function boundary: {stats}")
+        suffix = ".exe" if target == "windows-x86_64" else ""
+        diagnostic = f"too many functions (limit {OLD_FUNCTION_LIMIT})".encode("ascii")
+        for mode, opts in enumerate(((), ("--opt", "--no-inline", "--stack=32MiB"))):
+            argv = (name, flag, *opts)
+            old = run(previous, *argv, status=None)
+            if old.returncode != 1 or old.stdout or diagnostic not in old.stderr:
+                raise ValueError(f"old function stage did not report its specific limit: "
+                                 f"exit={old.returncode}, {old.stderr[-1000:]!r}")
+            assembly = work / "functions.s"
+            assembly.write_bytes(run(dynamic, *argv).stdout)
+            probe = work / (f"functions-{mode}" + suffix)
+            probe.write_bytes(run(assembler, assembly.name, flag).stdout)
+            probe.chmod(0o700)
+            if run(probe, status=42).stdout:
+                raise ValueError("function-boundary executable produced unexpected output")
+        print(f"Bootstrap function boundary: {count + 1} reachable functions, {nodes} nodes, "
+              f"{tokens} tokens, {size} bytes; old anchor rejected, new anchor compiled "
+              "and ran both default and optimized programs", flush=True)
+
+
 if __name__ == "__main__":
-    target, old, new, assembler = sys.argv[1:]
-    verify(Path(__file__).resolve().parents[1], target,
-           *(Path(path).resolve() for path in (old, new, assembler)))
+    target, old, new, assembler, *function_tools = sys.argv[1:]
+    root = Path(__file__).resolve().parents[1]
+    verify(root, target, *(Path(path).resolve() for path in (old, new, assembler)))
+    if function_tools:
+        verify_functions(root, target, *(Path(path).resolve() for path in function_tools))

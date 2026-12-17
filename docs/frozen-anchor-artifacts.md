@@ -1,8 +1,9 @@
 # Verified frozen-anchor artifacts (local prototype)
 
 A reusable artifact contains only the last **frozen** anchor's compiler and
-assembler, plus the bounded predecessor compiler used by the token and AST
-boundary witnesses. It is specific to Linux x86-64, macOS arm64, or Windows x64. It does
+assembler, the bounded token/AST predecessor compiler, and the succeeding
+token/AST compiler and assembler pair. The latter compiler is also the bounded
+predecessor in the function-table witness. It is specific to Linux x86-64, macOS arm64, or Windows x64. It does
 not cache or publish an installed kit, a PR compiler, a PR binary, or a JIT
 runner. No executable belongs in Git.
 
@@ -17,7 +18,7 @@ python3 -I -B tools/anchor_artifact.py produce /path/to/new-anchor-directory
 This audits the source pins and rebuilds the frozen chain from the Python
 seed in a disposable source-only tree. It never reads a checkout-local
 `.build` and does not compile live PR tools into the artifact. The output is
-a directory of three files plus a canonical JSON manifest. The manifest
+a directory of five named tools plus a canonical JSON manifest (format v2). The manifest
 binds the host target, ordered anchor provenance and source digests, the
 frozen seed and its build recipe, and each executable's SHA-256 and name.
 
@@ -46,7 +47,7 @@ private stage. Current compiler and assembler sources are compiled there;
 the fast check still builds and verifies subsequent **current** generations.
 On POSIX it checks equality of three current compilers and their last two
 assembly outputs; on Windows it runs the existing native self-build and tool
-comparisons. The token and AST boundary witnesses run, as do capacity, stack,
+comparisons. The token, AST and function boundary witnesses run, as do capacity, stack,
 frame and guard checks. POSIX public-CLI checks reuse a private newly reconstructed
 current pair and still build the small source seed; fast verification fails
 if those checks replay the historical anchors. Current tool SHA-256 receipts are printed, then scratch
