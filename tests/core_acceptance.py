@@ -205,6 +205,8 @@ def run_core(root, cli, *, env=None, compiler=None):
         target = {"win32": "windows-x86_64", "darwin": "macos-aarch64",
                   "linux": "linux-x86_64"}[sys.platform]
         duration["run_interpreted"](root, work, compiler, target, cases, env)
+        exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
+        passed("source-path-identity")
         exercise("growing_line_reader.py")(compiler, root, target, env=env)
         passed("ir-growing-line-reader")
         append_exe = build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)

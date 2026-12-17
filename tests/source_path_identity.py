@@ -1,0 +1,130 @@
+"""Exercise raw compiler source spelling and import identity on the installed tool."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def write(path, text):
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def relative_include(where, source):
+    return Path(os.path.relpath(source, where)).as_posix()
+
+
+def exercise(compiler, root, target, work, *, env=None, build=None):
+    project = work / "source paths !"
+    project.mkdir()
+    for folder in ("left", "right"):
+        (project / folder).mkdir()
+    write(project / "common.zcr", "fn common() i64 { return 10; }\n")
+    write(project / "left/same.zcr", "fn left_value() i64 { return 12; }\n")
+    write(project / "right/same.zcr", "fn right_value() i64 { return 20; }\n")
+
+    def compile_raw(spelling, label, *, failure=False, source_cwd=False):
+        args = [compiler, spelling, "--emit=ir", "--safe", "--target=" + target,
+                "--stdlib-root=" + (root / "lib").as_posix()]
+        if source_cwd:
+            args.append("--source-cwd=" + str(root.resolve()))
+        if sys.platform == "win32":
+            assert "\\" in spelling, (label, spelling)
+        proc = subprocess.run(args, cwd=root, env=env, capture_output=True, timeout=90)
+        if failure:
+            assert proc.returncode != 0 and not proc.stdout, (label, proc)
+            return proc.stderr
+        assert proc.returncode == 0 and proc.stdout and not proc.stderr, (
+            label, proc.returncode, proc.stderr)
+        ir = work / (label + ".ir")
+        ir.write_bytes(proc.stdout)
+        return subprocess.run([sys.executable, "-I", "-B", ROOT / "ir/interp.py", ir],
+                              cwd=work, env=env, capture_output=True, timeout=30)
+
+    def expect(label, spelling, *, stdout=b"", source_cwd=False):
+        proc = compile_raw(spelling, label, source_cwd=source_cwd)
+        assert (proc.returncode, proc.stdout, proc.stderr) == (42, stdout, b""), (label, proc)
+
+    dot = write(project / "dot variants.zcr", """include "./common.zcr";
+include "left/.././common.zcr";
+include "left/same.zcr";
+include "right/same.zcr";
+fn main() i64 { return common() + left_value() + right_value(); }
+""")
+    # Path.__str__ intentionally passes native Windows separators, no as_posix().
+    expect("relative-dot-basename", os.path.relpath(dot, root))
+    expect("absolute-dot-basename", str(dot))
+
+    legacy_writer = relative_include(project, root / "lib/writer.zcr")
+    mixed = write(project / "mixed runtime.zcr", f"""import "std:io";
+include "{legacy_writer}";
+fn main() i64 {{
+    var storage: [64]u8 = [];
+    let out = view_mut(storage);
+    wr_init(out, io::STDOUT);
+    wr_num(out, 42);
+    wr_flush(out);
+    return 42;
+}}
+""")
+    # The relative legacy writer and the logical import both include the same
+    # installed rt/zcr.zcr despite distinct spellings. Verify the resulting code.
+    expect("mixed-runtime-absolute", str(mixed), stdout=b"42")
+    # An explicit physical cwd lets the logical absolute import converge
+    # with the relative source spelling. The installed wrapper supplies it.
+    expect("mixed-runtime-relative-cwd", os.path.relpath(mixed, root),
+           stdout=b"42", source_cwd=True)
+    if build is not None:
+        native = build("source-path-mixed-native", Path(os.path.relpath(mixed, root)))
+        proc = subprocess.run([native], cwd=work, env=env, capture_output=True, timeout=30)
+        assert (proc.returncode, proc.stdout, proc.stderr) == (42, b"42", b""), proc
+
+
+    missing = write(project / "bad source.zcr", """// diagnostic check
+include "left/../missing relative.zcr";
+fn main() i64 { return 42; }
+""")
+    stderr = compile_raw(str(missing), "missing-import", failure=True)
+    assert b"missing relative.zcr" in stderr and b"cannot read file" in stderr, stderr
+    broken = write(project / "left/bad semantic.zcr", """// first line
+fn broken() i64 { return nonexistent_path_test_symbol; }
+""")
+    imported_broken = write(project / "source origin.zcr", """include "./left/bad semantic.zcr";
+fn main() i64 { return broken(); }
+""")
+    stderr = compile_raw(str(imported_broken), "included-source-origin", failure=True)
+    assert b"bad semantic.zcr:2:" in stderr and b"nonexistent_path_test_symbol" in stderr, (
+        broken, stderr)
+
+    if os.name == "posix":
+        literal_backslash = write(project / "literal\\slash.zcr", """include "common.zcr";
+fn main() i64 { return common() + 32; }
+""")
+        expect("posix-literal-backslash", str(literal_backslash))
+        upper = write(project / "Case.zcr", "fn upper_value() i64 { return 13; }\n")
+        if not (project / "case.zcr").exists():
+            write(project / "case.zcr", "fn lower_value() i64 { return 29; }\n")
+            assert not upper.samefile(project / "case.zcr")
+            case = write(project / "case distinct.zcr", """include "Case.zcr";
+include "case.zcr";
+fn main() i64 { return upper_value() + lower_value(); }
+""")
+            expect("posix-case-distinct", str(case))
+            print("SOURCE PATH PASS: distinct case on case-sensitive filesystem", flush=True)
+        else:
+            print("SOURCE PATH NOTE: POSIX filesystem is case-insensitive", flush=True)
+    print("SOURCE PATH PASS: raw path spellings, dot segments, distinct basenames, mixed runtime, "
+          "missing import and physical source diagnostic", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("target")
+    args = parser.parse_args()
+    with TemporaryDirectory(prefix="raw paths ! ", dir=ROOT) as tmp:
+        exercise(args.compiler.resolve(), ROOT, args.target, Path(tmp).resolve())
