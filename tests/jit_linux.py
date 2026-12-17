@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Real Linux source-install, anonymous execution and zero-write acceptance."""
+import argparse
 import ctypes
 import errno
 import os
@@ -51,7 +52,11 @@ def assert_write_denied(argv):
     os.execv(argv[0], argv)
 
 
-def main():
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--installed-root", type=Path,
+                        help="disposable source-installed checkout to reuse instead of reinstalling")
+    args = parser.parse_args(argv)
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         print("SKIP: native installed Linux JIT test needs Linux x86-64")
         return
@@ -62,7 +67,6 @@ def main():
     snapshot = existing["snapshot_tree"]
     with tempfile.TemporaryDirectory(prefix="zincar-linux-jit-") as tmp:
         work = Path(tmp)
-        checkout = stage(work / "source before installation")
         isolated = work / "fresh working dir !"
         isolated.mkdir()
         script = isolated / "first use.zcr"
@@ -71,14 +75,18 @@ def main():
         script.write_text('import "std:io";\ninclude "value.zcr";\n'
                           'fn main() i64 { io::write_line(1, "installed"); return value(); }\n',
                           encoding="utf-8")
-        uninstalled = run([checkout / "bin/zincar", "run", script.name], cwd=isolated)
-        must(uninstalled.returncode == 1 and b"tools are missing" in uninstalled.stderr,
-             "run on uninstalled source must refuse without bootstrapping", uninstalled)
-        must(not (checkout / ".build").exists(), "uninstalled run wrote .build")
-        install = run([sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"],
-                      cwd=checkout, timeout=360)
-        must(install.returncode == 0, "Linux source installation failed", install)
-        installed = checkout.rename(work / "relocated install !")
+        if args.installed_root is not None:
+            installed = args.installed_root.resolve()
+        else:
+            checkout = stage(work / "source before installation")
+            uninstalled = run([checkout / "bin/zincar", "run", script.name], cwd=isolated)
+            must(uninstalled.returncode == 1 and b"tools are missing" in uninstalled.stderr,
+                 "run on uninstalled source must refuse without bootstrapping", uninstalled)
+            must(not (checkout / ".build").exists(), "uninstalled run wrote .build")
+            install = run([sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"],
+                          cwd=checkout, timeout=360)
+            must(install.returncode == 0, "Linux source installation failed", install)
+            installed = checkout.rename(work / "relocated install !")
         cli = installed / "bin/zincar"
         # PATH provides only Python for the existing launcher. No clang,
         # system assembler or tool bootstrap shell is discoverable.
@@ -86,7 +94,7 @@ def main():
         shim.mkdir()
         (shim / "python3").symlink_to(sys.executable)
         env = dict(os.environ, PATH=str(shim))
-        before = snapshot(work)
+        before = (snapshot(work), snapshot(installed))
         cli_args = [str(cli), "run", "--safe", script.name, "--"]
         prefix = [sys.executable, "-I", "-B", __file__]
         blocked = run([*prefix, "--write-denied", *cli_args], cwd=isolated, env=env, timeout=60)
@@ -98,7 +106,7 @@ def main():
                           cwd=isolated, env=env, timeout=60)
         must(blocked.returncode == 42 and blocked.stdout == b"installed\n" and not blocked.stderr,
              "first anonymous execution under filesystem write denial failed", blocked)
-        must(snapshot(work) == before, "native JIT wrote files")
+        must((snapshot(work), snapshot(installed)) == before, "native JIT wrote files")
         # Source installs keep a sealed image only in memory; program-requested
         # I/O outside the tool still works when the caller allows it.
         io_script = work / "user-write.zcr"
@@ -133,4 +141,4 @@ if __name__ == "__main__":
     elif len(sys.argv) > 1 and sys.argv[1] == "--assert-write-denied":
         assert_write_denied(sys.argv[2:])
     else:
-        main()
+        main(sys.argv[1:])
