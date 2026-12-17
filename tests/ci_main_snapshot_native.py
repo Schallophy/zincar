@@ -360,8 +360,11 @@ def windows_comparison(tested, lane, target, route, merge, receipt, cold):
     order = (False, True) if route == "direct" else (True, False)
     for parallel in order:
         arm = "windows-concurrent" if parallel else "windows-serial"
-        spans, seconds = workers["run_lanes"](Path(__file__).resolve(), tested, lane / arm,
-                                              receipt, merge, parallel)
+        # A nested receipt/arm path can push the unchanged zscan long-name
+        # fixture past Win32 MAX_PATH. The full control uses system temp too.
+        with workers["scratch_arm"]() as scratch:
+            spans, seconds = workers["run_lanes"](Path(__file__).resolve(), tested, scratch,
+                                                  receipt, merge, parallel)
         for role, (_, elapsed) in spans.items():
             print(f"SNAPSHOT AB target={target} route={route} arm={arm} phase={role} seconds={elapsed:.3f}", flush=True)
         print(f"SNAPSHOT AB target={target} route={route} arm={arm} phase=downstream-total seconds={seconds:.3f}", flush=True)
