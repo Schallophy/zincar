@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path("tests/fixtures")
 PROJECT = Path("experiments/real-project")
 LINE_READER_EXAMPLES = Path("experiments/line-reader")
+GROWING_LINE_EXAMPLE = Path("experiments/growing-line-reader/growing-probe.zcr")
 # name, source, whether the program exercises real file cleanup
 CHECKED = (
     ("generic-functions", FIXTURES / "generics-first.zcr", False),
@@ -54,7 +55,8 @@ def windows_sources():
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"),
             FIXTURES / "line-reader.zcr", LINE_READER_EXAMPLES / "line-filter.zcr",
-            LINE_READER_EXAMPLES / "jsonl-transform.zcr")
+            LINE_READER_EXAMPLES / "jsonl-transform.zcr",
+            GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr")
 
 
 def checkout_output(root, output):
@@ -160,6 +162,11 @@ def run_core(root, cli, *, env=None, compiler=None):
             line_reader(reader, line_filter, frames, work, env=env)
             passed("line-reader" + suffix)
 
+        grow_probe = runpy.run_path(str(ROOT / "experiments/growing-line-reader/verify_bench.py"))
+        for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            grow_probe["verify_candidate"](build("growing-lines" + suffix, GROWING_LINE_EXAMPLE, *flags))
+            passed("growing-line-reader" + suffix)
+
         # Linux formerly ran both native modes plus LLVM; the LLVM leg remains
         # a separate richer/platform-specific gate. Run both native modes here.
         jsonl = exercise("jsonl_stats.py")
@@ -195,6 +202,8 @@ def run_core(root, cli, *, env=None, compiler=None):
         target = {"win32": "windows-x86_64", "darwin": "macos-aarch64",
                   "linux": "linux-x86_64"}[sys.platform]
         duration["run_interpreted"](root, work, compiler, target, cases, env)
+        exercise("growing_line_reader.py")(compiler, root, target, env=env)
+        passed("ir-growing-line-reader")
         append_exe = build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
         exercise("append.py")(append_exe, work, env=env)
         passed("std-append")

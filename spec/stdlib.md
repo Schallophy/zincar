@@ -342,12 +342,21 @@ records and drains oversized records before reporting them. See the
 [line-reader examples](../experiments/line-reader/README.md) for the API,
 capacity and recovery contract.
 
-This is the explicit-capacity entry point. A growing counterpart should reuse
-its buffer across lines and grow before consuming the rest of an overlong
-record; retrying this entry point after `Overlong` cannot recover that record.
-A growing entry point needs a safe ownership contract, checked growth with
-reportable allocation/limit failures, and the same line endings and I/O error
-behavior. This describes the design of a future API, not an existing one.
+For automatic output growth, call
+`next_growing(mut reader, scratch, mut output)` with a local owned byte
+buffer. The buffer keeps capacity between lines; use `owned_bytes(limit)`
+to apply an explicit payload ceiling. Success returns bytes in that owner
+without borrowing or transferring it. Blank lines, physical endings, EOF
+and EINTR retry behave just like the fixed reader.
+
+The growing variant never returns an incomplete line. A capacity or
+representational limit reports `Failed(-34)`; an allocator or non-EINTR
+read error reports its negative status. These failures terminate this
+reader without draining the failed line; a nonseekable source cannot
+recover it by using a bigger buffer afterward. An invalid cursor or
+scratch is rejected before mutating an otherwise valid output.
+The [growing reader examples](../experiments/growing-line-reader/README.md)
+describe usage, probe protocol and benchmark methodology.
 
 ## 12. File metadata (`lib/stat.zcr`)
 
