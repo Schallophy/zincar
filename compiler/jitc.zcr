@@ -9,7 +9,10 @@
 //        [--opt] [--safe] [--stack=NMiB|compiler]
 
 include "codegen.zcr";
-include "emit.zcr";
+// JIT is native-only; bringing in the full dispatch would also expand the
+// unused LLVM backend into this compiler executable.
+include "backend.zcr";
+include "backend_arm64.zcr";
 include "loader.zcr";
 include "opt.zcr";
 include "inline.zcr";
@@ -37,7 +40,7 @@ fn main(h, sp) {
     put64(h + 136, 0);
     put64(h + 144, 0);
     put64(h + 152, 1);
-    put64(h + 160, BACKEND_NATIVE);
+    put64(h + 160, 0); // native backend
     put64(h + 168, 0);
     while (i < zcr_argc(sp)) {
         let t = zcr_argv(sp, i);
@@ -80,7 +83,7 @@ fn main(h, sp) {
     }
     if (stdlib == 0 || cwd == 0) { return jitc_usage(); }
     put64(h + 136, TGT_ARM);
-    put64(h + 160, BACKEND_NATIVE);
+    put64(h + 160, 0); // native backend
     put64(h + 168, 0);
 
     let arena = alloc(IR_ARENA);
