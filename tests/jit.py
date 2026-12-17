@@ -489,7 +489,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="zincar-installed-jit-") as d:
         work = pathlib.Path(d)
         original = install_checkout(stage_checkout(work / "installed"))
-        installed = original.rename(work / "relocated installed tree")
+        installed = original.rename(work / "relocated installed tree").resolve()
         test_real_install_acceptance(work, installed)
         print("  ok relocated source install: read-only cwd/cache, sandbox, user file write")
         test_concurrent_bridge_publication(work, installed)
