@@ -1,0 +1,52 @@
+name: Zincar CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    name: ${{ matrix.phase.label }} / ${{ matrix.host.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        phase:
+          - key: cold
+            label: Cold source bootstrap
+          - key: installed
+            label: Clean source install and core CLI
+        host:
+          - label: Linux x86-64
+            target: linux-x86_64
+            runner: ubuntu-24.04
+            python: '3.9'
+          - label: macOS arm64
+            target: macos-aarch64
+            runner: macos-15
+            python: '3.12'
+          - label: Windows x64
+            target: windows-x86_64
+            runner: windows-2025
+            python: '3.12'
+    runs-on: ${{ matrix.host.runner }}
+    timeout-minutes: 40
+    steps:
+      - name: Preserve source line endings
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.host.python }}
+      - name: Audit frozen inputs on the Linux Python-floor job
+        if: matrix.host.target == 'linux-x86_64' && matrix.phase.key == 'cold'
+        run: python -I -B tests/anchor_audit.py
+      - name: Run independent source phase
+        run: python -I -B tests/ci_source_install.py ${{ matrix.phase.key }} ${{ matrix.host.target }}
