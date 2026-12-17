@@ -27,15 +27,20 @@ IMMUTABLE_SEALS = 0x000F
 
 
 def source_state(root, cache):
-    shared = runpy.run_path(str(Path(root) / "tools/jit_tools.py"))
-    hash_file = shared["file_sha256"]
-    version = hashlib.sha256((shared["source_version"](root) +
-                              hash_file(Path(root) / "tools/jit_linux.py")).encode()).hexdigest()
+    root = Path(root)
+    hash_file = runpy.run_path(str(root / "tools/jit_tools.py"))["file_sha256"]
+    paths = [root / name for name in ("bin/zincar", "tools/jit_linux.py",
+                                     "lib/source.zcr", "lib/sha256.zcr")]
+    for folder in ("compiler", "rt"):
+        paths.extend(sorted((root / folder).glob("*.zcr")))
+    h = hashlib.sha256()
+    for path in paths:
+        h.update(path.relative_to(root).as_posix().encode() + b"\0")
+        h.update(bytes.fromhex(hash_file(path)))
     return {
-        "schema": 1, "target": TARGET, "version": version,
+        "schema": 1, "target": TARGET, "version": h.hexdigest(),
         "tools": {name: hash_file(Path(cache) / name) for name in TOOLS},
     }
-
 
 def write_manifest(root, cache):
     cache = Path(cache)
