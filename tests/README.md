@@ -225,7 +225,9 @@ the test runner, cached test conclusions, nor trust results.
 
 The receiving checkout verifies the exact revision/tree, immutable input
 pins, temporary job identity, CPython executable identity and every file's
-digest and native format. It rejects links, unexpected entries, stale and
+digest and native format. The completed cold step separately pins the receipt
+manifest digest in its Actions output, rather than accepting a self-asserted
+manifest after the intervening installed tests. It rejects links, unexpected entries, stale and
 modified bytes, and warm checkouts. If no receipt is available, it prints
 the fallback reason and uses normal from-source preparation; an existing
 bad receipt fails the check instead of silently rebuilding. Other hosts use
