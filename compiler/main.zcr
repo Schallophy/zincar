@@ -41,7 +41,7 @@ fn usage() {
     zcr_eprintln("  --no-ind      disable address induction in --opt (for debugging)");
     zcr_eprintln("  --no-dce      Disable function dead code elimination in --opt (for debugging)");
     zcr_eprintln("  --safe Enable safe subset checks (raw operations must be placed in unsafe)");
-    zcr_eprintln("  --target=linux-x86_64(default) / macos-x86_64 / macos-aarch64 / windows-x86_64");
+    zcr_eprintln("  --target=linux-x86_64(default) / macos-x86_64 / macos-aarch64 / windows-x86_64 / linux-aarch64 / windows-aarch64");
     zcr_eprintln("  --stack=NMiB|compiler|auto  native stack reserve (default 32 MiB; auto requires a POSIX proof)");
     zcr_eprintln("  --stack-guard  bound native program stack use at runtime");
     zcr_eprintln("  --stack-report  inspect final native stack layout; no assembly output");
@@ -189,13 +189,14 @@ fn main(h, sp) {
             let arm = zcr_strcmp(t + 9, "macos-aarch64") == 0;
             let win = zcr_strcmp(t + 9, "windows-x86_64") == 0;
             let wa = zcr_strcmp(t + 9, "windows-aarch64") == 0;
-            if ((linux | mac | arm | win | wa) == 0) {
+            let al = zcr_strcmp(t + 9, "linux-aarch64") == 0;
+            if ((linux | mac | arm | win | al | wa) == 0) {
                 zcr_eprint("Unknown --target=");
                 zcr_eprint(t + 9);
-                zcr_eprintln(" (optional linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64)");
+                zcr_eprintln(" (optional linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64 / linux-aarch64 / windows-aarch64)");
                 return 2;
             }
-            put64(h + 136, linux * TGT_LINUX + mac * TGT_MACOS + arm * TGT_ARM + win * TGT_WIN + wa * TGT_WIN_ARM);
+            put64(h + 136, linux * TGT_LINUX + mac * TGT_MACOS + arm * TGT_ARM + win * TGT_WIN + al * TGT_ARM_LINUX + wa * TGT_WIN_ARM);
         } else if (file == 0) {
             file = t;
         } else {
@@ -209,9 +210,13 @@ fn main(h, sp) {
         return 2;
     }
 
-    if (get64(h + 168) == 1 && (get64(h + 136) != TGT_LINUX ||
+    if (is_arm_linux(h) && (get64(h + 160) != BACKEND_NATIVE || hosted || stack_guard)) {
+        zcr_eprintln("zincar1: linux-aarch64 requires the native backend without --c-abi or --stack-guard");
+        return 2;
+    }
+    if (get64(h + 168) == 1 && ((get64(h + 136) != TGT_LINUX && !is_arm_linux(h)) ||
         get64(h + 160) != BACKEND_NATIVE || do_ir || measure || stack_report)) {
-        zcr_eprintln("zincar1: --emit=elf-asm requires Linux x86-64 native assembly output");
+        zcr_eprintln("zincar1: --emit=elf-asm requires Linux native assembly output");
         return 2;
     }
     if (get64(h + 168) == 2 && ((!is_windows(h) && !is_windows_arm(h)) ||
