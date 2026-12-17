@@ -1,0 +1,33 @@
+name: Optional Intel Mach-O parity
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-intel:
+
+    name: Native Intel opt-in Mach-O parity
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Require untranslated Intel macOS
+        run: |
+          test "$(uname -m)" = x86_64
+          PYTHONPATH=tests python3 -B -c 'from macho_intel_gate import native_intel; raise SystemExit(0 if native_intel() else 1)'
+
+      - name: Rebuild tools from source
+        run: |
+          test ! -e .build
+          ./bin/zincar rebootstrap
+
+      - name: Run Intel Mach-O parity gate natively
+        run: python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as
