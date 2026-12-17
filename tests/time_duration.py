@@ -11,12 +11,16 @@ CLOCK = Path("tests/fixtures/time_fake_clock.zcr")
 
 
 def run(argv, work, env, real):
-    start = time.monotonic_ns()
+    # Use the high-resolution elapsed counter on Windows too; older CPython
+    # versions use a coarse clock for monotonic_ns().
+    start = time.perf_counter_ns() if real else 0
     p = subprocess.run(argv, cwd=work, env=env, capture_output=True, timeout=15)
     if p.returncode or p.stdout or p.stderr:
         raise AssertionError((argv, p.returncode, p.stdout, p.stderr))
-    if real and time.monotonic_ns() - start < 50_000_000:
-        raise AssertionError((argv, "returned before the two 25 ms waits"))
+    if real:
+        elapsed = time.perf_counter_ns() - start
+        if elapsed < 50_000_000:
+            raise AssertionError((argv, f"returned before the two 25 ms waits: {elapsed} ns"))
 
 
 def sources(root, work):

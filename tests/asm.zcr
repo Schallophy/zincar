@@ -161,50 +161,6 @@ fn as_golden(st, name, rel, got, n, env, update) i64 {
     return 0;
 }
 
-// Build compiler/<src> with seed1 + seed-as. 0 on success.
-fn as_seedtool(st, tools, scratch, src, out, env, tflag, errb, errcap) i64 {
-    let seed1 = alloc(1024);
-    tst_path(seed1, tools, "seed1");
-    let seedas = alloc(1024);
-    tst_path(seedas, tools, "seed-as");
-    let cas = alloc(1024);
-    tst_path(cas, scratch, "s.cas");
-    let av = alloc(5 * 8);
-    put64(av + 0, seed1);
-    put64(av + 8, src);
-    put64(av + 16, tflag);
-    put64(av + 24, 0);
-    let buf = alloc(CAS_CAP);
-    let r = tst_capture_all(av, env, buf, CAS_CAP - 1);
-    if (tst_code(r) != 0) {
-        tst_bad(st, "zincar tool compilation failed");
-        tst_indent(buf, tst_len(r));
-        return 0;
-    }
-    let cn = tst_len(r);
-    if (tst_write_n(cas, buf, cn, env) != 0) {
-        tst_bad(st, "cannot write the assembly");
-        return 0;
-    }
-    let aav = alloc(4 * 8);
-    put64(aav + 0, seedas);
-    put64(aav + 8, cas);
-    put64(aav + 16, tflag);
-    put64(aav + 24, 0);
-    let r2 = tst_capture_all(aav, env, buf, CAS_CAP - 1);
-    if (tst_code(r2) != 0) {
-        tst_bad(st, "zincar tool compilation failed");
-        tst_indent(buf, tst_len(r2));
-        return 0;
-    }
-    if (tst_write_n(out, buf, tst_len(r2), env) != 0 || tst_chmod_x(out) != 0) {
-        tst_bad(st, "cannot write the tool");
-        return 0;
-    }
-    return 1;
-}
-
-// Build a suite-local live tool using the bootstrapped compiler and assembler.
 fn as_tool(st, tools, scratch, src, out, env, tflag) i64 {
     let z1 = alloc(1024);
     tst_path(z1, tools, "zincar1");
@@ -216,7 +172,8 @@ fn as_tool(st, tools, scratch, src, out, env, tflag) i64 {
     put64(av + 0, z1);
     put64(av + 8, src);
     put64(av + 16, tflag);
-    put64(av + 24, 0);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
     let buf = alloc(CAS_CAP);
     let r = tst_capture_all(av, env, buf, CAS_CAP - 1);
     if (tst_code(r) != 0) {
@@ -234,11 +191,11 @@ fn as_tool(st, tools, scratch, src, out, env, tflag) i64 {
     put64(aav + 24, 0);
     let r2 = tst_capture_all(aav, env, buf, CAS_CAP - 1);
     if (tst_code(r2) != 0) {
-        tst_bad(st, "sha256 assembly failed");
+        tst_bad(st, "live tool assembly failed");
         return 0;
     }
     if (tst_write_n(out, buf, tst_len(r2), env) != 0 || tst_chmod_x(out) != 0) {
-        tst_bad(st, "cannot write sha256");
+        tst_bad(st, "cannot write live tool");
         return 0;
     }
     return 1;
@@ -392,7 +349,7 @@ fn main(hp, sp) i64 {
     let errb = alloc(ERR_CAP);
     let rel = alloc(1024);
 
-    tst_out("[1/6] Seed tools build zincar-be; live tools build zincar-as\n");
+    tst_out("[1/6] Live source-chain tools build zincar-be and zincar-as\n");
     let s1 = alloc(1024);
     tst_path(s1, tools, "seed1");
     let sa = alloc(1024);
@@ -402,10 +359,9 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "S3G");
     }
     tst_ok(st, "seed1 / seed-as ready");
-    // Keep proving the frozen pair can build the compatible IR backend.
-    // The live assembler needs the controlled memory-mapping dialect, so
-    // test a real rebuild through the native tools from the source chain.
-    if (as_seedtool(st, tools, scratch, "compiler/asmprint.zcr", be, env, tflag, errb, ERR_CAP - 1) == 0 ||
+    // Current backend metadata uses normalized runtime mapping, available
+    // from the native source chain, not from the immutable Python seed.
+    if (as_tool(st, tools, scratch, "compiler/asmprint.zcr", be, env, tflag) == 0 ||
         as_tool(st, tools, scratch, "compiler/as.zcr", zas, env, tflag) == 0 ||
         as_tool(st, tools, scratch, "tools/sha256.zcr", sha, env, tflag) == 0) {
         return tst_summary(st, "S3G");
@@ -548,7 +504,6 @@ fn main(hp, sp) i64 {
     tst_path(bsrc, "compiler", "asmprint.zcr");
     let bir = alloc(1024);
     tst_path(bir, scratch, "be.ir");
-    put64(gav + 0, seed1);
     put64(gav + 8, bsrc);
     let br = tst_capture(gav, env, out, OUT_CAP - 1);
     if (tst_code(br) != 0 || tst_write_n(bir, out, tst_len(br), env) != 0) {
