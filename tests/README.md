@@ -238,3 +238,23 @@ the existing growing-reader IR warm/empty workloads. Both process the same
 emitted IR and both sizes, including the full 96 KiB record. The deterministic
 allocation transcript and separate allocation/I/O fault checks are unchanged.
 Direct tests and other host checks retain the serial mode.
+
+### Native Intel live installer rebuild comparison
+
+Dispatch **Zincar CI** with `intel_live_install_trial=true` to use one
+native Intel runner and two alternating pairs of clean, identical current
+checkouts. Normal CI remains from-empty and this input defaults off. The
+from-empty arm runs the public source installer, including convergence;
+the alternate arm only reuses the verified cold predecessor. It rebuilds
+the current compiler/assembler/assembly reference in the real,
+publication-side checkout and demands byte identity against the independently
+converged cold tools before invoking the same real publisher and building
+the native JIT runner. Net time includes import, live compilation and
+publication; paired checkouts are outside that timing.
+
+The cold receipt binds exact paths and bytes from the inventory actually
+copied by the source-only staging code, including all current compiler,
+stdlib and runtime source. Both roles validate the actual JIT manifest;
+compiler and assembler must match for every pair. Full native installed
+core, JIT and assembler checks run once; full separate strict/trust and Intel
+seed parity are unchanged. No cache service or uploaded binaries are used.

@@ -10,6 +10,10 @@ on:
         description: Compare an ephemeral frozen anchor with cold source on supported native hosts (not Intel macOS)
         type: boolean
         default: false
+      intel_live_install_trial:
+        description: Compare normal and verified live-rebuild Intel installation on the same runner
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -109,7 +113,7 @@ jobs:
   linux:
     name: Linux x86-64
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.linux != 'skip') }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.intel_live_install_trial) && (needs.scope.result != 'success' || needs.scope.outputs.linux != 'skip') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -248,9 +252,18 @@ jobs:
           fi
 
       - name: Clean source install, native core, CLI and supported JIT
-        if: env.CI_TARGET != 'windows-x86_64'
+        if: ${{ env.CI_TARGET != 'windows-x86_64' && !(env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && inputs.intel_live_install_trial) }}
         working-directory: installed-source
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
+
+      - name: Pair full Intel source installation and live-rebuild publication
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && inputs.intel_live_install_trial }}
+        working-directory: installed-source
+        env:
+          ZINCAR_INTEL_COLD_MANIFEST: ${{ steps.intel-cold-proof.outputs.manifest_sha256 }}
+        run: |
+          python -I -B tests/ci_intel_live_install_test.py
+          python -I -B tests/ci_intel_live_install.py paired
 
       - name: Validate Windows phase overlap and process cleanup
         if: env.CI_TARGET == 'windows-x86_64'
@@ -576,7 +589,7 @@ jobs:
   macos_arm64:
     name: macOS arm64
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.macos_arm64 != 'skip') }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.intel_live_install_trial) && (needs.scope.result != 'success' || needs.scope.outputs.macos_arm64 != 'skip') }}
     runs-on: macos-15
     timeout-minutes: 80
     env:
@@ -604,7 +617,7 @@ jobs:
   windows:
     name: Windows x64
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.windows != 'skip') }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.intel_live_install_trial) && (needs.scope.result != 'success' || needs.scope.outputs.windows != 'skip') }}
     runs-on: windows-2025
     timeout-minutes: 65
     env:

@@ -60,6 +60,16 @@ def job_identity(env):
     return {key: env[key] for key in (*JOB_NUMBERS, "GITHUB_JOB")}
 
 
+def source_input_digest(root):
+    raw = {}
+    for path in BOOT["source_inputs"](root):
+        key = path.relative_to(root).as_posix()
+        if key in raw:
+            raise ValueError("duplicate native cold source input")
+        raw[key] = digest(read_regular(path, MAX_BYTES))
+    return digest(canonical(raw))
+
+
 def metadata(root):
     def git(*args):
         return subprocess.check_output(["git", *args], cwd=root)
@@ -81,7 +91,8 @@ def metadata(root):
                  "path": str(executable),
                  "executable": digest(read_regular(executable, MAX_BYTES, executable=True))}
     return {"format": "intel-strict-same-job-prep-v1", "host": HOST, "revision": head,
-            "tree": tree, "chain": chain, "python": reference, "job": job_identity(os.environ)}
+            "tree": tree, "chain": chain, "staged_inputs": source_input_digest(root),
+            "python": reference, "job": job_identity(os.environ)}
 
 
 def need_dir(path):
@@ -230,6 +241,8 @@ def cold(root, receipt):
     recorded = []
 
     def record(cache):
+        if source_input_digest(cache.parent) != identity["staged_inputs"]:
+            raise ValueError("verified Intel cold stage differs from the exact checkout inputs")
         recorded.append(publish(cache, receipt, identity))
 
     BOOT["audit_anchors"]()
