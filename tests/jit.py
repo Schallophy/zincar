@@ -422,16 +422,20 @@ def test_compile_error_crash_ctrl_c(work, installed):
         must(first == b"x", "filter did not produce first byte before Ctrl-C")
         os.killpg(p.pid, signal.SIGINT)
         try:
-            out, err = p.communicate(timeout=10)
+            # Keep stdin open until SIGINT has terminated the command.
+            # communicate() closes it and can instead let the script exit
+            # normally on EOF before the signal has been handled.
+            p.wait(timeout=10)
+            out, err = p.communicate()
         except subprocess.TimeoutExpired:
-            p.kill()
+            os.killpg(p.pid, signal.SIGKILL)
             out, err = p.communicate()
             raise AssertionError("JIT process did not stop after SIGINT")
         must(p.returncode == 130, "Ctrl-C should exit 130", (p.returncode, out, err))
         must(b"Traceback" not in err, "Ctrl-C exposed a Python traceback", err)
     finally:
         if p.poll() is None:
-            p.kill()
+            os.killpg(p.pid, signal.SIGKILL)
             p.wait()
 
 
