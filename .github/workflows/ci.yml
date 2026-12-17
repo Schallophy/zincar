@@ -25,6 +25,7 @@ jobs:
       macos_arm64: ${{ steps.route.outputs.macos_arm64 }}
       macos_x64: ${{ steps.route.outputs.macos_x64 }}
       windows: ${{ steps.route.outputs.windows }}
+      intel_install: ${{ steps.route.outputs.intel_install }}
     steps:
       - name: Check out the trusted PR base classifier
         uses: actions/checkout@v4
@@ -42,6 +43,8 @@ jobs:
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
+          CI_PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CI_PR_BASE_REPO_ID: ${{ github.event.pull_request.base.repo.id }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           PR_MERGE: ${{ github.sha }}
         run: |
@@ -51,6 +54,7 @@ jobs:
             echo 'macos_arm64=run' >> "$GITHUB_OUTPUT"
             echo 'macos_x64=run' >> "$GITHUB_OUTPUT"
             echo 'windows=run' >> "$GITHUB_OUTPUT"
+            echo 'intel_install=source' >> "$GITHUB_OUTPUT"
           }
           if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || [[ ! -f tools/ci_platforms.py ]]; then
             fallback
@@ -189,6 +193,7 @@ jobs:
         working-directory: cold-source
         run: |
           python -I -B tests/ci_intel_reuse_test.py
+          python -I -B tests/ci_intel_live_install_test.py
           python -I -B tests/ci_intel_reuse.py cold
 
       - name: Select the optional frozen-anchor pilot
@@ -248,9 +253,17 @@ jobs:
           fi
 
       - name: Clean source install, native core, CLI and supported JIT
-        if: env.CI_TARGET != 'windows-x86_64'
+        if: ${{ env.CI_TARGET != 'windows-x86_64' && env.CI_TARGET != 'macos-x86_64' }}
         working-directory: installed-source
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
+
+      - name: Intel installation and live verification, native core, CLI and JIT
+        if: env.CI_TARGET == 'macos-x86_64'
+        working-directory: installed-source
+        env:
+          ZINCAR_INTEL_INSTALL_ROUTE: ${{ github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.intel_install == 'receipt' && 'receipt' || 'source' }}
+          ZINCAR_INTEL_COLD_MANIFEST: ${{ steps.intel-cold-proof.outputs.manifest_sha256 }}
+        run: python -I -B tests/ci_intel_reuse.py installed
 
       - name: Validate Windows phase overlap and process cleanup
         if: env.CI_TARGET == 'windows-x86_64'

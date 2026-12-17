@@ -59,9 +59,9 @@ def python_for_seed():
     return None
 
 
-def stage_sources(work, windows=False, source_root=None):
-    """Copy the bootstrap inputs, never a cached tool, wheel, dylib or bytecode."""
-    root = Path(source_root or ROOT).resolve()
+def source_inputs(root, windows=False):
+    """Enumerate the exact source-only bootstrap staging inventory."""
+    root = Path(root).resolve()
     files = [root / name for name in (
         "tools/tool_policy.py",
         "tools/jit_tools.py", "tools/jit_linux.py",
@@ -81,6 +81,13 @@ def stage_sources(work, windows=False, source_root=None):
             "tools/windows_cold.py", "tools/windows_bridge.cas", "tools/jit_windows.c", "bin/zincar.cmd",
             "tests/windows-native.cmd", "tests/windows_probe.zcr", "tests/windows_dir.zcr", "README.md",
         ))
+    return files
+
+
+def stage_sources(work, windows=False, source_root=None):
+    """Copy the bootstrap inputs, never a cached tool, wheel, dylib or bytecode."""
+    root = Path(source_root or ROOT).resolve()
+    files = source_inputs(root, windows=windows)
     text_bytes = 0
     for src in files:
         rel = src.relative_to(root)
@@ -307,6 +314,25 @@ def install_jit_tools(root, target, c1, asm):
           (cache / jt["JITC_NAME"], cache / jt["RUNNER_NAME"]))
 
 
+def publish_posix_install(root, target, compiler, assembler):
+    """Publish a previously built tool pair and build fresh host JIT support."""
+    cache = Path(root) / ".build"
+    suffix = {"linux-x86_64": "", "macos-x86_64": ".macos",
+              "macos-aarch64": ".aarch64"}[target]
+    c1, asm = (cache / ("zincar1" + suffix), cache / ("zincar-as" + suffix))
+    cache.mkdir(parents=True, exist_ok=True)
+    shutil.copy(compiler, c1)
+    c1.chmod(0o755)
+    shutil.copy(assembler, asm)
+    asm.chmod(0o755)
+    print("Installed to %s / %s" % (c1, asm))
+    if target == "linux-x86_64":
+        linux_jit = runpy.run_path(str(Path(root) / "tools/jit_linux.py"))
+        linux_jit["write_manifest"](root, cache)
+    else:
+        install_jit_tools(root, target, c1, asm)
+
+
 def main(argv):
     usage = "usage: tools/bootstrap.py [--install | --cold]"
     if argv in (["-h"], ["--help"]):
@@ -361,30 +387,12 @@ def main(argv):
         return rc
 
     if install:
-        if target == "linux-x86_64":
-            c1, asm = os.path.join(ROOT, ".build/zincar1"), os.path.join(ROOT, ".build/zincar-as")
-        elif target == "macos-x86_64":
-            c1 = os.path.join(ROOT, ".build/zincar1.macos")
-            asm = os.path.join(ROOT, ".build/zincar-as.macos")
-        else:
-            c1 = os.path.join(ROOT, ".build/zincar1.aarch64")
-            asm = os.path.join(ROOT, ".build/zincar-as.aarch64")
-        os.makedirs(os.path.dirname(c1), exist_ok=True)
-        shutil.copy(os.path.join(out, "zincar1"), c1)
-        os.chmod(c1, 0o755)
-        shutil.copy(os.path.join(out, "zincar-as"), asm)
-        os.chmod(asm, 0o755)
-        print("Installed to %s / %s" % (c1, asm))
-        if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
-            try:
-                if target == "linux-x86_64":
-                    linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
-                    linux_jit["write_manifest"](ROOT, Path(c1).parent)
-                else:
-                    install_jit_tools(ROOT, target, c1, asm)
-            except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-                sys.stderr.write("bootstrap --install failed: %s\n" % exc)
-                return 1
+        try:
+            publish_posix_install(ROOT, target, os.path.join(out, "zincar1"),
+                                  os.path.join(out, "zincar-as"))
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            sys.stderr.write("bootstrap --install failed: %s\n" % exc)
+            return 1
     return 0
 
 
