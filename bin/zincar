@@ -48,7 +48,7 @@ def tool_policy():
 
 # Output targets. windows-x86_64 is not a host target: the compiler tools always run on the
 # host and only the emitted artifact is Windows code.
-KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64")
+KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64", "linux-aarch64")
 
 
 def usage(success=False):
@@ -56,7 +56,7 @@ def usage(success=False):
     stream.write(
         "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
-        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64 or macOS arm64; writes no cache)\n"
+        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64 or macOS arm64/x86-64; writes no cache)\n"
         "       zincar run --native [file] [--target=T] [--opt] -- [args...]     (legacy native build + exec)\n"
         "       zincar check [file] [--target=T] [--safe]\n"
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
@@ -250,7 +250,8 @@ class Tools:
     def asm_stale(self):
         if not os.path.exists(self.asm):
             return True
-        for p in ("compiler/as.zcr", "compiler/as_arm64.zcr", "compiler/stack.zcr", "compiler/limits.zcr", "lib/sha256.zcr"):
+        for p in ("compiler/as.zcr", "compiler/as_arm64.zcr", "compiler/a64_codec.zcr",
+                  "compiler/stack.zcr", "compiler/limits.zcr", "lib/sha256.zcr"):
             if os.path.getmtime(os.path.join(ROOT, p)) > os.path.getmtime(self.asm):
                 return True
         return newest([os.path.join(ROOT, "rt")]) > os.path.getmtime(self.asm)
@@ -882,8 +883,8 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
                          "for the legacy native build-and-run\n")
         return 2
     host = host_target()
-    if host not in ("macos-aarch64", "linux-x86_64"):
-        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on macOS arm64 and Linux x86-64 "
+    if host not in ("macos-aarch64", "macos-x86_64", "linux-x86_64"):
+        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on macOS arm64/x86-64 and Linux x86-64 "
                          "(host %s); use 'zincar run --native %s -- args' for the legacy native build-and-run, "
                          "or 'zincar build' then execute\n" % (host or "unknown", src))
         return 2
@@ -916,6 +917,15 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
         linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
         return linux_jit["run_single_file"](ROOT, CACHE, src, os.getcwd(), flags, prog_args)
     jt = jit_tools()
+    if host == "macos-x86_64":
+        if stack == "auto":
+            sys.stderr.write("zincar: Intel single-file JIT run does not support --stack=auto; "
+                             "use zincar run --native --stack=auto for automatic stack sizing\n")
+            return 2
+        import runpy
+        intel = runpy.run_path(os.path.join(ROOT, "tools/jit_macos_intel.py"))
+        return intel["run_single_file"](jt, ROOT, CACHE, src, stdlib_arg(),
+                                        "--source-cwd=" + os.getcwd(), flags, prog_args)
     installed, err = jt["validate_installed"](ROOT, CACHE)
     if err is not None:
         sys.stderr.write("zincar: %s\n" % err)
@@ -1107,8 +1117,16 @@ def main(argv):
         sys.stderr.write("zincar: emit-macho-asm requires the macOS ARM64 native target\n")
         sys.exit(2)
 
-    if cmd == "emit-elf-asm" and (target != "linux-x86_64" or backend != "native"):
-        sys.stderr.write("zincar: emit-elf-asm requires the Linux x86-64 native target\n")
+    if cmd == "emit-elf-asm" and (target not in ("linux-x86_64", "linux-aarch64") or backend != "native"):
+        sys.stderr.write("zincar: emit-elf-asm requires a Linux native target\n")
+        sys.exit(2)
+
+    if target == "linux-aarch64" and stack_guard:
+        sys.stderr.write("zincar: linux-aarch64 does not yet support --stack-guard\n")
+        sys.exit(2)
+
+    if target == "linux-aarch64" and cmd == "run" and host_target() != target:
+        sys.stderr.write("zincar: linux-aarch64 is a cross output here; use build and run it on AArch64 Linux\n")
         sys.exit(2)
 
     if stack_guard and (cmd not in ("build", "run", "emit-elf-asm", "emit-macho-asm") or backend != "native"):

@@ -129,7 +129,7 @@ fn arm_pass1(g, src, n) {
     let ro_base = hdr + code_len;
     var data_off = ro_base;
     if (G_HASGV(g) != 0) {
-        data_off = (hdr + code_len + ro_len + ARM_PAGE - 1) / ARM_PAGE * ARM_PAGE;
+        data_off = (hdr + code_len + ro_len + arm_map_page(g) - 1) / arm_map_page(g) * arm_map_page(g);
     }
     var s = 0;
     let syms = G_SYM(g);
@@ -239,7 +239,10 @@ fn arm_sig(g, sig_off, nslots, text_filesize, out) {
     return 0;
 }
 
+fn arm_map_page(g) { return b2(get64(g + 144) == 4, 65536, ARM_PAGE); }
+
 fn arm_hdr(g) {
+    if (get64(g + 144) == 4) { return 176 + b2(G_HASGV(g) != 0, 56, 0); }
     return ARM_HDR + b2(G_HASGV(g) != 0, 72, 0);
 }
 
@@ -446,10 +449,47 @@ fn arm_zero(dst, n) {
     }
 }
 
-fn arm_assemble(file, report, companion, budget) {
+fn arm_elf_segment(p, kind, flags, off, va, n, page) {
+    put32(p, kind); put32(p + 4, flags);
+    put64(p + 8, off); put64(p + 16, va); put64(p + 24, va);
+    put64(p + 32, n); put64(p + 40, n); put64(p + 48, page);
+}
+
+fn arm_elf(g, entry) {
+    let img = G_IMG(g);
+    let hdr = arm_hdr(g);
+    let code_end = hdr + G_TLEN(g);
+    let has = G_HASGV(g) != 0;
+    let page = arm_map_page(g);
+    let text_end = code_end + b2(has, A_ROLEN(g), A_DLEN(g));
+    let data_off = (text_end + page - 1) / page * page;
+    var size = asm_image_end(g, 0, text_end);
+    if (has) { size = asm_image_end(g, data_off, A_DLEN(g)); }
+    zcr_memset(img, 0, hdr);
+    put32(img, 0x464c457f); put32(img + 4, 0x00010102);
+    put16(img + 16, 2); put16(img + 18, 183); put32(img + 20, 1);
+    put64(img + 24, entry); put64(img + 32, 64);
+    put16(img + 52, 64); put16(img + 54, 56); put16(img + 56, 2 + has);
+    arm_elf_segment(img + 64, 1, 5, 0, ARM_BASE, text_end, page);
+    if (has) {
+        arm_elf_segment(img + 120, 1, 6, data_off, ARM_BASE + data_off, A_DLEN(g), page);
+        zcr_memcpy(img + code_end, A_RO(g), A_ROLEN(g));
+        zcr_memset(img + text_end, 0, data_off - text_end);
+        zcr_memcpy(img + data_off, A_DATA(g), A_DLEN(g));
+    } else {
+        zcr_memcpy(img + code_end, A_DATA(g), A_DLEN(g));
+    }
+    arm_elf_segment(img + hdr - 56, 0x6474e551, 6, 0, 0, 0, 16);
+    zcr_memcpy(img + hdr, G_OUT(g), G_TLEN(g));
+    return size;
+}
+
+fn arm_assemble(file, report, companion, budget, target) {
     let g = alloc(424);
     zcr_memset(g, 0, 424);
     put64(g + 400, budget);
+    put64(g + 144, target);
+    put64(g + 272, target == 4);
     let src = alloc(ASM_SRC_BUF);
     let code = alloc(ASM_TEXT);
     let data = alloc(ASM_DATA);
@@ -467,7 +507,17 @@ fn arm_assemble(file, report, companion, budget) {
     put64(g + 160, data);
     put64(g + 320, ro);
 
-    var n = zcr_readfile(file, src, ASM_SRC);
+    var n = 0;
+    if (target == 4 && zcr_strcmp(file, "--stdin") == 0) {
+        while (n <= ASM_SRC) {
+            let got = sys_read(0, src + n, ASM_SRC + 1 - n);
+            if (got != 0 - 4) {
+                if (got < 0) { zcr_eprintln("zincar-as: cannot read stdin"); return 1; }
+                if (got == 0) { break; }
+                n = n + got;
+            }
+        }
+    } else { n = zcr_readfile(file, src, ASM_SRC); }
     if (n < 0) { zcr_eprintln("zincar-as: cannot read file"); return 1; }
     if (n > ASM_SRC) { zcr_eprintln("zincar-as: file too large (limit 4 MiB)"); return 1; }
     if (companion != 0) {
@@ -488,7 +538,13 @@ fn arm_assemble(file, report, companion, budget) {
     let startp = "_start";
     let start = sym_get(g, startp, zcr_strlen(startp));
     if (start < 0) { zcr_eprintln("zincar-as: no _start label"); return 1; }
-    let total = arm_build(g, start - (ARM_BASE + arm_hdr(g)), out);
+    var total = 0;
+    if (target == 4) {
+        if (start < ARM_BASE + arm_hdr(g) || start >= ARM_BASE + arm_hdr(g) + G_TLEN(g)) {
+            a_fail(0, "_start must be in the Linux AArch64 text section");
+        }
+        total = arm_elf(g, start);
+    } else { total = arm_build(g, start - (ARM_BASE + arm_hdr(g)), out); }
     if (report) {
         asm_cap_common(g, n, total);
         asm_cap_row("text_bytes", G_TLEN(g), ASM_TEXT);
