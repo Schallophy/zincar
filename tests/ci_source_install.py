@@ -67,7 +67,7 @@ def main():
         elif host == "macos-x86_64":
             compiler = cache / "zincar1.macos"
             assembler = cache / "zincar-as.macos"
-            print("Intel macOS: native build and execution; installed JIT is not supported", flush=True)
+            run("tests/jit_macos_intel.py", "--installed-root", str(ROOT))
         else:
             raise RuntimeError(f"unhandled install target: {host}")
         assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))

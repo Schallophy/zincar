@@ -49,6 +49,8 @@ comments removed: comments do not count against the compiler's input capacity, b
 
 from __future__ import annotations
 
+import ntpath
+import os
 import re
 import sys
 from pathlib import Path
@@ -150,6 +152,10 @@ def _base(path: str) -> str:
 
 def _norm(base: str, target: str) -> str:
     """Normalise target relative to base (a directory). Pure text, the filesystem is not touched."""
+    if os.name == "nt":
+        # Keep drive / UNC roots and recognize backslashes in explicit include
+        # paths. This is still lexical; never resolve symlinks or an absolute cwd.
+        return ntpath.normpath(ntpath.join(base, target)).replace("\\", "/")
     if target.startswith("/"):
         parts: list[str] = []
         absolute = True
@@ -269,7 +275,9 @@ class Source(str):
 
 
 def load(path: Path) -> Source:
-    rows = expand(str(path))
+    # _dir/_base use forward slashes. WindowsPath's str() would drop the
+    # parent directory from every sibling include.
+    rows = expand(path.as_posix())
     # Accumulate line by line, with the same criterion as ld_row in loader.zcr: first the '\n', then
     # the line itself. Over the limit it is reported at the line where it was triggered — "the file is too
     # large" without naming the file or the line leaves the user of a project with nowhere to start.

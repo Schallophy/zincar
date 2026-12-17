@@ -1,0 +1,43 @@
+import "std:args";
+import "std:io";
+include "../../lib/sliceio.zcr";
+
+var counter: i64 = 42;
+
+fn dots(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, j: i64) i64 {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10;
+}
+
+fn recur(n: i64) i64 {
+    if (n == 0) { return dots(1, 2, 3, 4, 5, 6, 7, 8, 9, 10); }
+    return recur(n - 1) + n;
+}
+
+fn main() i64 {
+    if (recur(24) != 685 || args::count() != 4) { return 1; }
+    unsafe { if (zcr_strlen(args::get(2)) != 0) { return 2; } }
+    counter = counter + 1;
+    if (counter != 43) { return 3; }
+    if (io::open_read("not-present") != -2) { return 4; }
+    let fd = io::open_read(args::get(3));
+    if (fd < 0) { return 5; }
+    var buf: [8192]u8 = [];
+    buf[8191] = 119;
+    if (buf[8191] != 119) { return 6; }
+    let n = io_read(fd, view_mut(buf));
+    if (n != 5 || io::close(fd) != 0) { return 7; }
+    if (io_write_all(1, buf[0..n]) != n) { return 8; }
+    let name = args::get(1);
+    unsafe {
+        let l = zcr_strlen(name);
+        if (zcr_write_n(1, name, l) != l) { return 9; }
+    }
+    while (1) {
+        let got = io_read(0, view_mut(buf));
+        if (got < 0) { return 10; }
+        if (got == 0) { break; }
+        if (io_write_all(1, buf[0..got]) != got) { return 11; }
+    }
+    unsafe { zcr_write_n(2, "stderr\n", 7); }
+    return 42;
+}
