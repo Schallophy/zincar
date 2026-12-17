@@ -161,7 +161,7 @@ def build_windows_jit(work):
     if clang is None:
         raise RuntimeError("Windows x64 JIT source installation requires Clang and Windows SDK")
     out = work / "bin/zincar-jit.exe"
-    subprocess.run([clang, "--target=x86_64-pc-windows-msvc", "-O2", "-Wall",
+    subprocess.run([clang, "--target=x86_64-pc-windows-msvc", "-fuse-ld=lld", "-O2", "-Wall",
                     "-Wextra", "-Werror", "-Xlinker", "/entry:wmainCRTStartup",
                     "-Xlinker", "/Brepro",
                     str(work / "tools/jit_windows.c"), "-o", str(out)],
