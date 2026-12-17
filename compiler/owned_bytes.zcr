@@ -1,0 +1,300 @@
+// A local byte owner is not a source-language value. The variable table
+// stores only a compiler record pointer under an otherwise impossible tag;
+// the generated base/length/capacity slots can never be read by an expression.
+const OWN_BYTE_TAG = -301;
+const OWN_BYTE_RELEASED = -302;
+const OWN_BYTE_MAX = 9223372036854775807;
+
+fn owner_op(p, n) {
+    if (name_is(p, n, "owned_bytes", 11)) { return 1; }
+    if (name_is(p, n, "bytes_len", 9)) { return 2; }
+    if (name_is(p, n, "bytes_reserve", 13)) { return 3; }
+    if (name_is(p, n, "bytes_append", 12)) { return 4; }
+    if (name_is(p, n, "bytes_read", 10)) { return 5; }
+    if (name_is(p, n, "bytes_write", 11)) { return 6; }
+    if (name_is(p, n, "bytes_clear", 11)) { return 7; }
+    if (name_is(p, n, "bytes_release", 13)) { return 8; }
+    if (name_is(p, n, "bytes_copy_to", 13)) { return 9; }
+    return 0;
+}
+
+fn owner_arity(op) {
+    if (op == 1) { return 0; }
+    if (op == 6) { return 3; }
+    if (op == 3 || op == 4 || op == 5 || op == 9) { return 2; }
+    return 1;
+}
+
+fn owner_tmp(g, p, idx) { return vnew(g, 1, get64(p + idx * 8)); }
+
+fn own_bin(g, op, a, b) {
+    let t = new_tmp(g);
+    emit_binop(g, t, op, a, b);
+    return vnew(g, 1, t);
+}
+
+fn owner_zero(g) { return vnew(g, 0, 0); }
+
+fn owner_outer(g, line) {
+    if (get64(g + 56) || get64(g + 80) || get64(g + 232) || get64(g + 136) || get64(g + 288)) {
+        g_fail(g, line, "owned bytes initialization and release require a direct safe function body statement");
+    }
+    return 0;
+}
+
+fn gen_owner_init(g, s, call) {
+    let line = n_line(s);
+    owner_outer(g, line);
+    if (n_kids(call) > 1 || n_extra(s) || n_blob(s)) {
+        g_fail(g, line, "declare owned bytes with let name = owned_bytes([limit])");
+    }
+    let h = get64(g + DEFER_HEAD);
+    if (h && get64(h + 24) != -1) {
+        g_fail(g, line, "declare owned bytes before registering defer");
+    }
+    var limit = OWN_BYTE_MAX;
+    if (n_kids(call)) {
+        let arg = n_kid(call, 0);
+        if (n_kind(arg) != 13 || n_extra(arg) < 0) {
+            g_fail(g, line, "owned bytes limit must be a nonnegative integer literal");
+        }
+        limit = n_extra(arg);
+    }
+    let ptr = halloc(GH(g), 40);
+    for (var i = 0; i < 3; i = i + 1) {
+        let t = new_tmp(g);
+        own_set(g, t);
+        emit_const(g, t, 0);
+        put64(ptr + i * 8, t);
+    }
+    declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_BYTE_TAG, ptr);
+    put64(ptr + 24, 0);
+    put64(ptr + 32, limit);
+    let node = halloc(GH(g), 48);
+    put64(node, h);
+    put64(node + 8, 0);
+    put64(node + 16, 0);
+    put64(node + 24, -1);
+    put64(node + 32, ptr);
+    put64(node + 40, line);
+    put64(g + DEFER_HEAD, node);
+    return 0;
+}
+
+fn owner_named(g, e, line) {
+    if (n_kind(e) != 15) { g_fail(g, line, "expected a named local owned byte buffer"); }
+    let b = find_var_raw(g, n_name(e), n_namelen(e));
+    if (!b || get64(b + 48) != OWN_BYTE_TAG) {
+        g_fail(g, line, "expected a named local owned byte buffer");
+    }
+    reject_active_borrow(g, b, line);
+    if (get64(get64(b + 56) + 24) == OWN_BYTE_RELEASED) {
+        g_fail(g, line, "owned bytes cannot be used after release");
+    }
+    return b;
+}
+
+fn owner_sys(g, sym, n, a, b) {
+    let argv = vbump(g, 16);
+    put64(argv, as_temp(g, a));
+    if (b) { put64(argv + 8, as_temp(g, b)); }
+    let t = new_tmp(g);
+    emit_syscall(g, t, str_new(GH(g), sym, n), argv, 1 + (b != 0));
+    return vnew(g, 1, t);
+}
+
+fn owner_free(g, base, cap) {
+    let res = owner_sys(g, "mem_free", 8, base, cap);
+    let bad = new_lab(g);
+    let done = new_lab(g);
+    emit_br(g, res, bad, done);
+    emit_label(g, bad);
+    let argv = vbump(g, 8);
+    put64(argv, as_temp(g, vnew(g, 0, 127)));
+    emit_syscall(g, -1, str_new(GH(g), "exit", 4), argv, 1);
+    // End this path even in IR consumers that do not mark exit as terminal.
+    emit_jump(g, bad);
+    emit_label(g, done);
+    return 0;
+}
+
+fn owner_dispose(g, ptr) {
+    let live = new_lab(g);
+    let done = new_lab(g);
+    emit_br(g, owner_tmp(g, ptr, 0), live, done);
+    emit_label(g, live);
+    owner_free(g, owner_tmp(g, ptr, 0), owner_tmp(g, ptr, 2));
+    emit_jump(g, done);
+    emit_label(g, done);
+    for (var i = 0; i < 3; i = i + 1) { emit_const(g, get64(ptr + i * 8), 0); }
+    return 0;
+}
+
+fn gen_owner_release(g, e) {
+    let line = n_line(e);
+    owner_outer(g, line);
+    if (n_kids(e) != 1) { g_fail(g, line, "bytes_release expects one owner"); }
+    let ptr = get64(owner_named(g, n_kid(e, 0), line) + 56);
+    owner_dispose(g, ptr);
+    put64(ptr + 24, OWN_BYTE_RELEASED);
+    return 0;
+}
+
+// Shared reserve path: on ordinary allocation failure only res changes;
+// the existing owner slots and mapped bytes remain untouched.
+fn owner_reserve(g, ptr, need, res, failed) {
+    let cap = owner_tmp(g, ptr, 2);
+    let zero = owner_zero(g);
+    let ready = new_lab(g);
+    let limit = vnew(g, 0, get64(ptr + 32));
+    let too_large = new_lab(g);
+    let check_cap = new_lab(g);
+    emit_br(g, own_bin(g, 13, need, limit), too_large, check_cap);
+    emit_label(g, too_large);
+    emit_const(g, res, -34);
+    emit_jump(g, failed);
+    emit_label(g, check_cap);
+    sc_guard(g, need, 12, cap, ready);
+    let size = new_tmp(g);
+    let choose = new_lab(g);
+    let double = new_lab(g);
+    let allocation = new_lab(g);
+    let exact = new_lab(g);
+    emit_copy(g, size, need);
+    emit_br(g, cap, choose, allocation);
+    emit_label(g, choose);
+    emit_br(g, own_bin(g, 12, cap, vnew(g, 0, OWN_BYTE_MAX / 2)), double, exact);
+    emit_label(g, double);
+    let dbl = own_bin(g, 1, cap, cap);
+    let use_dbl = new_lab(g);
+    emit_br(g, own_bin(g, 13, dbl, limit), exact, use_dbl);
+    emit_label(g, use_dbl);
+    let select_dbl = new_lab(g);
+    emit_br(g, own_bin(g, 11, dbl, need), exact, select_dbl);
+    emit_label(g, select_dbl);
+    emit_copy(g, size, dbl);
+    emit_jump(g, allocation);
+    emit_label(g, exact);
+    emit_jump(g, allocation);
+    emit_label(g, allocation);
+    let nv = vnew(g, 1, size);
+    let fresh = owner_sys(g, "mem_alloc", 9, nv, 0);
+    let good = new_lab(g);
+    let bad = new_lab(g);
+    emit_br(g, own_bin(g, 13, fresh, zero), good, bad);
+    emit_label(g, bad);
+    emit_copy(g, res, fresh);
+    emit_jump(g, failed);
+    emit_label(g, good);
+    let copy = new_lab(g);
+    let release = new_lab(g);
+    let publish = new_lab(g);
+    let len = owner_tmp(g, ptr, 1);
+    let base = owner_tmp(g, ptr, 0);
+    emit_br(g, len, copy, release);
+    emit_label(g, copy);
+    sc_copy(g, fresh, zero, base, zero, len, release);
+    emit_label(g, release);
+    let free = new_lab(g);
+    emit_br(g, base, free, publish);
+    emit_label(g, free);
+    owner_free(g, base, cap);
+    emit_jump(g, publish);
+    emit_label(g, publish);
+    emit_copy(g, get64(ptr), fresh);
+    emit_copy(g, get64(ptr + 16), nv);
+    emit_jump(g, ready);
+    emit_label(g, ready);
+    return 0;
+}
+
+fn owner_args(g, e, op, op_line, res) {
+    let zero = owner_zero(g);
+    let done = new_lab(g);
+    let failed = new_lab(g);
+    let b = owner_named(g, n_kid(e, 0), op_line);
+    borrow_push(g, b, op_line);
+    let ptr = get64(b + 56);
+    let base = owner_tmp(g, ptr, 0);
+    let len = owner_tmp(g, ptr, 1);
+    let a = n_kid(e, 1);
+    if (op == 3 || op == 5 || op == 6) {
+        let typ = expr_type(g, a);
+        if (!sc_type_ok(typ)) { g_fail(g, op_line, "owned bytes index or capacity must be integer"); }
+        let idx = gen_expr(g, a);
+        sc_guard(g, idx, 11, zero, failed);
+        if (op == 3) { owner_reserve(g, ptr, idx, res, done); }
+        else {
+            sc_guard(g, idx, 14, len, failed);
+            let addr = own_bin(g, 1, base, idx);
+            if (op == 5) { emit_load(g, res, addr, 0, 1); }
+            else {
+                let val = n_kid(e, 2);
+                if (!sc_type_ok(expr_type(g, val))) { g_fail(g, op_line, "owned byte must be integer"); }
+                let x = gen_expr(g, val);
+                sc_guard(g, x, 11, zero, failed);
+                sc_guard(g, x, 13, vnew(g, 0, 255), failed);
+                emit_store(g, addr, 0, x, 1);
+            }
+        }
+    } else {
+        let ty = expr_type(g, a);
+        if (op == 9 && (!tc_is_slice(ty) || !tc_rw_view(ty) || (ty & 15) != 5)) {
+            g_fail(g, op_line, "bytes_copy_to requires a writable byte view");
+        }
+        if (op == 4 && ((!tc_is_slice(ty) && !tc_is_arr(ty)) || (ty & 15) != 5)) {
+            g_fail(g, op_line, "bytes_append requires a byte view or byte array");
+        }
+        let pr = gen_slice_as(g, a, op_line, 261 | b2(op == 9, SLICE_RW, 0));
+        let n = vp_b(pr);
+        sc_guard(g, n, 11, zero, failed);
+        if (op == 4) {
+            sc_guard(g, n, 15, zero, done);
+            sc_guard(g, n, 13, own_bin(g, 2, vnew(g, 0, OWN_BYTE_MAX), len), failed);
+            let need = own_bin(g, 1, len, n);
+            owner_reserve(g, ptr, need, res, done);
+            let copied = new_lab(g);
+            sc_copy(g, base, len, vp_a(pr), zero, n, copied);
+            emit_label(g, copied);
+            emit_copy(g, get64(ptr + 8), need);
+        } else {
+            sc_guard(g, len, 13, n, failed);
+            sc_guard(g, len, 15, zero, done);
+            let copied = new_lab(g);
+            sc_copy(g, vp_a(pr), zero, base, zero, len, copied);
+            emit_label(g, copied);
+            emit_copy(g, res, len);
+        }
+    }
+    emit_jump(g, done);
+    emit_label(g, failed);
+    emit_const(g, res, -34);
+    emit_label(g, done);
+    return 0;
+}
+
+fn gen_owner_call(g, e, op) {
+    let line = n_line(e);
+    if (op == 1) { g_fail(g, line, "declare owned bytes with let name = owned_bytes([limit])"); }
+    if (op == 8) { g_fail(g, line, "bytes_release must be a direct statement"); }
+    if (n_kids(e) != owner_arity(op)) { g_fail(g, line, "owned-byte operation argument count mismatch"); }
+    let b = owner_named(g, n_kid(e, 0), line);
+    let ptr = get64(b + 56);
+    if (op == 2) {
+        let t = new_tmp(g);
+        emit_copy(g, t, owner_tmp(g, ptr, 1));
+        return vnew(g, 1, t);
+    }
+    if (op == 7) {
+        emit_const(g, get64(ptr + 8), 0);
+        return owner_zero(g);
+    }
+    let res = new_tmp(g);
+    emit_const(g, res, 0);
+    let mark = borrow_mark(g);
+    // owner_args consumes this explicit name once, before its remaining
+    // source arguments. Subsequent occurrences (including reads) are invalid.
+    owner_args(g, e, op, line, res);
+    borrow_pop(g, mark);
+    return vnew(g, 1, res);
+}
