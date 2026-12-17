@@ -10,7 +10,7 @@ fn gen_file_init(g, s, call, op) {
     let h = get64(g + DEFER_HEAD);
     if (h && get64(h + 24) >= 0) { g_fail(g, line, "declare file owners before registering defer"); }
     let slot = record_slot(g, 8);
-    // Compiler-only status bits: writable (2) and consumed (1).
+    // Compiler-only status bits: borrowed (4), writable (2), consumed (1).
     let ptr = owner_state(g, VT(slot), VN(slot), b2(op == 10, 0, 2));
     gen_file_open(g, ptr, call, op);
     declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_FILE_TAG, ptr);
@@ -51,6 +51,27 @@ fn file_binding(g, e) {
     return b;
 }
 
+// Keep the caller's descriptor slot private. A parameter has no cleanup
+// registration, and forwards the same slot when it is reborrowed.
+fn declare_file_borrow(g, pn, i) {
+    let flags = b2(n_blob(pn) == PARAM_FILE_WRITE, 6, 4);
+    let state = owner_state(g, 2, i, flags);
+    return declare(g, n_name(pn), n_namelen(pn), 0, 0, -1, 0, OWN_FILE_TAG, state);
+}
+
+fn gen_file_borrow_arg(g, a, kind, line) {
+    if (n_kind(a) != AST_BORROW_MUT || !get64(g + 224) || get64(g + 232)) {
+        g_fail(g, line, "file borrow requires mut owner in checked safe code");
+    }
+    let b = file_binding(g, n_child(a));
+    let state = get64(b + 56);
+    if (((get64(state + 16) & 2) != 0) != (kind == PARAM_FILE_WRITE)) {
+        g_fail(g, line, "file borrow access mode mismatch");
+    }
+    borrow_push(g, b, line, 0);
+    return as_temp(g, owner_addr(g, state));
+}
+
 fn file_dispose(g, ptr, checked) {
     let fd = owner_load(g, ptr, 0);
     let live = new_lab(g);
@@ -73,6 +94,7 @@ fn gen_file_release(g, e, checked) {
     owner_outer(g, line);
     if (n_kids(e) != 1) { g_fail(g, line, "file_close expects one file owner"); }
     let ptr = get64(file_binding(g, n_kid(e, 0)) + 56);
+    if (get64(ptr + 16) & 4) { g_fail(g, line, "cannot close a borrowed file"); }
     let result = file_dispose(g, ptr, checked);
     put64(ptr + 16, get64(ptr + 16) | 1);
     return result;
