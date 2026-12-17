@@ -1,13 +1,140 @@
 module time;
+import "time_clock.zcr";
 
-// Minimal monotonic clock in nanoseconds.
-//
-// Read monotonic_ns() only to compute differences between two readings
-// (later - earlier). The origin is unspecified and is not a calendar date or
-// time-of-day; it never jumps with wall-clock adjustments.
-// Return value: >= 0 nanoseconds on success, negative errno on failure.
+pub enum Duration { Ok(i64), Error(i64) }
+pub enum Instant { Ok(i64), Error(i64) }
+
+pub const INVALID = -22;
+pub const UNDERFLOW = -34;
+pub const OVERFLOW = -75;
+
+const MAX_NS = 9223372036854775807;
+const NS_PER_US = 1000;
+const NS_PER_MS = 1000000;
+const NS_PER_S = 1000000000;
+const MAX_PARK_MS = 60000;
+const INTERRUPTED = -4;
+
+// Legacy API: nonnegative monotonic nanoseconds or negative errno.
 pub fn monotonic_ns() i64 {
-    var r = 0;
-    unsafe { r = sys_monotonic_ns(); }
-    return r;
+    return time_clock::read_ns();
+}
+
+fn checked_value(ns: i64) i64 {
+    if (ns < 0) { return self::INVALID; }
+    return ns;
+}
+
+fn checked_error(code: i64) i64 {
+    if (code >= 0) { return self::INVALID; }
+    return code;
+}
+
+pub fn duration_as_ns(value: self::Duration) i64 {
+    match (value) {
+        case Ok(ns) { return self::checked_value(ns); }
+        case Error(code) { return self::checked_error(code); }
+    }
+}
+
+fn instant_value(value: self::Instant) i64 {
+    match (value) {
+        case Ok(ns) { return self::checked_value(ns); }
+        case Error(code) { return self::checked_error(code); }
+    }
+}
+
+fn duration_result(ns: i64) self::Duration {
+    if (ns < 0) { return self::Duration.Error(ns); }
+    return self::Duration.Ok(ns);
+}
+
+fn instant_result(ns: i64) self::Instant {
+    if (ns < 0) { return self::Instant.Error(ns); }
+    return self::Instant.Ok(ns);
+}
+
+fn from_units(count: i64, scale: i64) self::Duration {
+    if (count < 0) { return self::Duration.Error(self::INVALID); }
+    if (count > self::MAX_NS / scale) { return self::Duration.Error(self::OVERFLOW); }
+    return self::Duration.Ok(count * scale);
+}
+
+pub fn duration_ns(ns: i64) self::Duration { return self::duration_result(self::checked_value(ns)); }
+pub fn duration_us(us: i64) self::Duration { return self::from_units(us, self::NS_PER_US); }
+pub fn duration_ms(ms: i64) self::Duration { return self::from_units(ms, self::NS_PER_MS); }
+pub fn duration_seconds(seconds: i64) self::Duration { return self::from_units(seconds, self::NS_PER_S); }
+
+fn floor_units(value: self::Duration, scale: i64) i64 {
+    let ns = self::duration_as_ns(value);
+    if (ns < 0) { return ns; }
+    return ns / scale;
+}
+
+pub fn duration_as_us_floor(value: self::Duration) i64 { return self::floor_units(value, self::NS_PER_US); }
+pub fn duration_as_ms_floor(value: self::Duration) i64 { return self::floor_units(value, self::NS_PER_MS); }
+pub fn duration_as_seconds_floor(value: self::Duration) i64 { return self::floor_units(value, self::NS_PER_S); }
+
+fn checked_add(left: i64, right: i64) i64 {
+    if (left < 0) { return left; }
+    if (right < 0) { return right; }
+    if (left > self::MAX_NS - right) { return self::OVERFLOW; }
+    return left + right;
+}
+
+fn checked_sub(left: i64, right: i64) i64 {
+    if (left < 0) { return left; }
+    if (right < 0) { return right; }
+    if (left < right) { return self::UNDERFLOW; }
+    return left - right;
+}
+
+pub fn duration_add(left: self::Duration, right: self::Duration) self::Duration {
+    return self::duration_result(self::checked_add(self::duration_as_ns(left), self::duration_as_ns(right)));
+}
+
+pub fn duration_sub(left: self::Duration, right: self::Duration) self::Duration {
+    return self::duration_result(self::checked_sub(self::duration_as_ns(left), self::duration_as_ns(right)));
+}
+
+pub fn now() self::Instant { return self::instant_result(self::monotonic_ns()); }
+
+pub fn instant_add(start: self::Instant, delay: self::Duration) self::Instant {
+    return self::instant_result(self::checked_add(self::instant_value(start), self::duration_as_ns(delay)));
+}
+
+pub fn instant_sub(start: self::Instant, delay: self::Duration) self::Instant {
+    return self::instant_result(self::checked_sub(self::instant_value(start), self::duration_as_ns(delay)));
+}
+
+pub fn duration_since(end: self::Instant, start: self::Instant) self::Duration {
+    return self::duration_result(self::checked_sub(self::instant_value(end), self::instant_value(start)));
+}
+
+pub fn elapsed_since(start: self::Instant) self::Duration {
+    return self::duration_since(self::now(), start);
+}
+
+pub fn sleep_until(deadline: self::Instant) i64 {
+    let end = self::instant_value(deadline);
+    if (end < 0) { return end; }
+    while (true) {
+        let current = self::monotonic_ns();
+        if (current < 0) { return current; }
+        if (current >= end) { return 0; }
+
+        let remaining = end - current;
+        // ceil(remaining / NS_PER_MS) without an overflowing addition.
+        var ms = 1 + (remaining - 1) / self::NS_PER_MS;
+        if (ms > self::MAX_PARK_MS) { ms = self::MAX_PARK_MS; }
+        let status = time_clock::park_ms(ms);
+        if (status < 0 && status != self::INTERRUPTED) { return status; }
+    }
+    return 0;
+}
+
+pub fn sleep_for(delay: self::Duration) i64 {
+    let ns = self::duration_as_ns(delay);
+    if (ns <= 0) { return ns; }
+    return self::sleep_until(self::instant_result(self::checked_add(self::monotonic_ns(), ns)));
 }

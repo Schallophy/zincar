@@ -1,19 +1,23 @@
 #!/usr/bin/env python3
 """Contract tests for the macOS arm64 native JIT: zincar run --jit FILE -- args.
 
-Only the public CLI (and the standard frozen IR interpreter) is invoked; no project module is
-imported. Linux/Windows JIT is not implemented in this stage; on another host this script reports
+Runtime cases use the public CLI and standard frozen IR interpreter. Bridge source publication
+is also exercised with a synchronized group of cache writers. Linux/Windows JIT is not implemented in this stage; on another host this script reports
 that and exits successfully so it can live beside the mac-specific CI step.
 """
+from concurrent.futures import ThreadPoolExecutor
 import os
 import pathlib
 import platform
+import runpy
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin/zincar"
@@ -403,6 +407,44 @@ def test_empty_cache_contract_and_failure(work):
          "restored JIT runner was not accepted as ready", ready)
 
 
+def test_concurrent_bridge_publication(work):
+    bridge = runpy.run_path(str(ROOT / "asm0" / "arm64_bridge.py"))
+    src = ROOT / "bootstrap" / "2026.12.14-02e0ba1" / "src" / "zincar" / "as.zcr"
+    cache = work / "bridge-cache"
+    entry = bridge["prepare"](src, cache)
+    include = entry.with_name("as_arm64.zcr")
+    expected = {entry: entry.read_bytes(), include: include.read_bytes()}
+    staged = threading.Barrier(5)
+    release = threading.Barrier(5)
+    replace = os.replace
+
+    def publish(tmp, dest):
+        tmp = pathlib.Path(tmp)
+        dest = pathlib.Path(dest)
+        must(tmp != dest and tmp.parent == dest.parent,
+             "bridge temp must be unique and on the same filesystem", (tmp, dest))
+        must(tmp.read_bytes() == expected[dest], "bridge staged incomplete source", tmp)
+        if dest == include:
+            staged.wait(timeout=20)
+            release.wait(timeout=20)
+        return replace(tmp, dest)
+
+    with patch.object(os, "replace", side_effect=publish):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            writers = [pool.submit(bridge["prepare"], src, cache) for _ in range(4)]
+            # Pause all four writers just before publication; the currently
+            # published entry and include must still be complete and readable.
+            staged.wait(timeout=20)
+            before = {p: p.read_bytes() for p in expected}
+            release.wait(timeout=20)
+            must(before == expected, "bridge writer invalidated a live source file")
+            for writer in writers:
+                must(writer.result(timeout=20) == entry, "bridge writer chose another path")
+    must({p: p.read_bytes() for p in expected} == expected,
+         "bridge published incomplete source")
+    must(set(entry.parent.iterdir()) == set(expected), "bridge left temporary source files")
+
+
 def test_concurrent_empty_cache_first_start(work):
     copy = stage_checkout(work / "stage-concurrent")
     cli = copy / "bin" / "zincar"
@@ -458,6 +500,8 @@ def main():
         print("  ok prepared --no-write: no file writes under sandbox")
         test_empty_cache_contract_and_failure(work)
         print("  ok empty cache: strict refusal / first build / failure preservation")
+        test_concurrent_bridge_publication(work)
+        print("  ok concurrent bridge publication preserves complete source")
         test_concurrent_empty_cache_first_start(work)
         print("  ok concurrent empty-cache first start (4 processes)")
     print("JIT PASS")

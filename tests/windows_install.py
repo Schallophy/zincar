@@ -332,7 +332,8 @@ class Publication(unittest.TestCase):
             for source in core["windows_sources"]():
                 (root / source).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / source, root / source)
-            core["run_core"](root, cmd[:-1], env=env)
+            generation = cache / current.read_text().strip()
+            core["run_core"](root, cmd[:-1], env=env, compiler=generation / "zincar1.exe")
 
             sb = runpy.run_path(str(ROOT / "tests/safe_buffer.py"))
             sb["check_rejections"](root, [str(cc), "--target=windows-x86_64"],
