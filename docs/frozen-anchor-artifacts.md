@@ -1,8 +1,8 @@
 # Verified frozen-anchor artifacts (local prototype)
 
 A reusable artifact contains only the last **frozen** anchor's compiler and
-assembler, plus the bounded predecessor compiler used by the token-limit
-witness. It is specific to Linux x86-64, macOS arm64, or Windows x64. It does
+assembler, plus the bounded predecessor compiler used by the token and AST
+boundary witnesses. It is specific to Linux x86-64, macOS arm64, or Windows x64. It does
 not cache or publish an installed kit, a PR compiler, a PR binary, or a JIT
 runner. No executable belongs in Git.
 
@@ -46,8 +46,8 @@ private stage. Current compiler and assembler sources are compiled there;
 the fast check still builds and verifies subsequent **current** generations.
 On POSIX it checks equality of three current compilers and their last two
 assembly outputs; on Windows it runs the existing native self-build and tool
-comparisons. The token-boundary witness and capacity, stack, frame and guard
-checks all run. POSIX public-CLI checks reuse a private newly reconstructed
+comparisons. The token and AST boundary witnesses run, as do capacity, stack,
+frame and guard checks. POSIX public-CLI checks reuse a private newly reconstructed
 current pair and still build the small source seed; fast verification fails
 if those checks replay the historical anchors. Current tool SHA-256 receipts are printed, then scratch
 outputs are discarded. This is not a replacement for installed-tool tests.
@@ -95,3 +95,9 @@ testing only; the bundle is deleted, never published and never used as
 installed or trusted CI input. The normal cold and installed checks stay
 intact. Logs distinguish producer, fast verification, and independent cold
 comparison wall times; none of these is a full installed-CI benchmark.
+
+The AST reserve is measured on the immutable source that the bounded
+predecessor actually compiles, not on live compiler sources. The native
+transition test separately isolates the old AST ceiling: its fixture stays
+below the old token and source ceilings, must be rejected with the old AST
+diagnostic, and must compile and run under the verified dynamic anchor.
