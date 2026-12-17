@@ -1,0 +1,31 @@
+fn main() i64 {
+    let invalid_mode = file_open_truncate("protected", -1);
+    let invalid_high_mode = file_open_truncate("protected", 512);
+    let missing = file_open_append("no-dir/missing", 384);
+    let untouched = file_open_truncate("missing-parent/no", 384);
+    let nowhere:str = 0;
+    let null_path = file_open_truncate(nowhere, 384);
+    let output = file_open_truncate("replace", 384);
+    let append = file_open_append("append", 384);
+    let fresh = file_open_truncate("new", 438);
+    let fresh_append = file_open_append("new-append", 384);
+    let growing = owned_bytes();
+    var bytes: [7]u8 = [];
+    bytes[0] = 65; bytes[1] = 0; bytes[2] = 255; bytes[3] = 13;
+    bytes[4] = 10; bytes[5] = 66; bytes[6] = 67;
+    let view = view_mut(bytes);
+    if (file_status(invalid_mode) != -22 || file_status(invalid_high_mode) != -22) { return 1; }
+    if (file_status(null_path) != -22 || file_status(missing) != -2 || file_status(untouched) != -2) { return 2; }
+    if (file_write(invalid_mode, bytes) != -22 || file_write_all(missing, bytes) != -2) { return 3; }
+    if (file_write(output, view[0..0]) || file_write_all(append, view[0..0])) { return 4; }
+    if (file_write(output, view[0..5]) != 5 || file_write_all(output, view[5..7]) != 2) { return 5; }
+    if (bytes_append(growing, bytes) != 0) { return 6; }
+    if (file_write_all(append, bytes_view(growing)) != 7 || file_write_all(fresh, bytes) != 7) { return 6; }
+    if (bytes_clear(growing) != 0 || bytes_len(growing) != 0) { return 9; }
+    if (file_write(fresh_append, view[1..6]) != 5) { return 7; }
+    let rc = file_close_checked(output);
+    let rejected = file_close_checked(missing);
+    if (rc != 0 || rejected != -2) { return 8; }
+    file_close(append);
+    return 42;
+}
