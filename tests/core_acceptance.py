@@ -72,8 +72,12 @@ def checkout_output(root, output):
 def run_core(root, cli, *, env=None, compiler=None):
     windows = sys.platform == "win32"
     system = (sys.platform, platform.machine().lower())
-    if system not in {("win32", "amd64"), ("win32", "x86_64"),
-                      ("linux", "x86_64"), ("darwin", "arm64")} or sys.maxsize <= 2**32:
+    target = {("win32", "amd64"): "windows-x86_64",
+              ("win32", "x86_64"): "windows-x86_64",
+              ("linux", "x86_64"): "linux-x86_64",
+              ("darwin", "arm64"): "macos-aarch64",
+              ("darwin", "x86_64"): "macos-x86_64"}.get(system)
+    if target is None or sys.maxsize <= 2**32:
         raise RuntimeError(f"native core acceptance requires a supported host: {system}")
     # Existing Windows installation cases checked unoptimized output, while
     # the macOS smoke checked optimized output. Keep both existing contracts.
@@ -207,8 +211,6 @@ def run_core(root, cli, *, env=None, compiler=None):
             passed(name)
         if compiler is None:
             compiler = root / ".build/test/zincar1"
-        target = {"win32": "windows-x86_64", "darwin": "macos-aarch64",
-                  "linux": "linux-x86_64"}[sys.platform]
         duration["run_interpreted"](root, work, compiler, target, cases, env)
         exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
         passed("source-path-identity")
