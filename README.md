@@ -474,7 +474,7 @@ The first three are **correctness** constraints, the fourth is a **survival** co
 The fourth is defined by `ARCHITECTURE.md`, declared in `layers.toml`, and enforced by `tools/archcheck.zcr`:
 
 ```sh
-./bin/zincar run tools/archcheck.zcr -- layers.toml $(find cc ir limits asm0 tests -name '*.py')  # no pass, no merge
+./bin/zincar run --native tools/archcheck.zcr -- layers.toml $(find cc ir limits asm0 tests -name '*.py')  # no pass, no merge
 ```
 
 ## 3. Stage table
@@ -558,7 +558,7 @@ New language features, backend optimisations and assembler changes all go throug
 > The spec is the referee: when code conflicts with it, change the code, unless an edition change is explicitly recorded.
 
 For a complete example of signed 16-bit samples, a 32-bit field and zero-copy views, see
-[`examples/samples.zcr`](examples/samples.zcr). `./bin/zincar run examples/samples.zcr` returns 42.
+[`examples/samples.zcr`](examples/samples.zcr). `./bin/zincar run --native examples/samples.zcr` returns 42.
 
 Deliberately tiny, just enough to express the compiler itself.
 
@@ -618,6 +618,7 @@ The word `zincar` names several different things; keeping them apart is the poin
 | `asm0/` | the **Python seed assembler**; it only writes the first generation |
 | `seed/` | the **frozen language snapshot** the Python side compiles; day-to-day work never touches it |
 | `.build/zincar1`, `.build/zincar-as` | **build artifacts**: stage 1 and its assembler, compiled from `compiler/`. The names stay for cache compatibility; they are outputs, not sources. |
+| `.build/jitc.macos-aarch64`, `.build/jit_runner.macos-aarch64`, `.build/jit-tools.json` | **installed JIT tools + version manifest** built by `tools/bootstrap.py --install` on Apple Silicon; read-only at script execution time. |
 | `bootstrap/<name>/src/` | **anchors**: immutable source snapshots. Anchors cut before the `compiler/` rename keep `src/zincar`; later ones use `src/compiler`, and the build detects which layout a snapshot has. |
 
 ```
@@ -818,22 +819,25 @@ For native builds, `bin/zincar build` prepares the host toolchain and delegates 
 assembly and output publication to the cached `mkexe`. The driver records reusable file
 outputs in adjacent `<out>.mkexe` stamps. The cache key includes `--opt`, `--safe` and `--stack`.
 With `-o -`, the wrapper streams the driver's temporary image to stdout.
-Native `bin/zincar run` uses the same driver before executing the image with the supplied arguments.
+On macOS arm64, `bin/zincar run ./script.zcr -- [args...]` is the single-file temporary-script
+path: it compiles the same frontend/IR with the native AArch64 backend through the installed
+`compiler/jitc.zcr` tool into a compact relocatable code/data image (never a Mach-O file), and the
+installed `tools/jit_runner.c` execution process maps it with `MAP_JIT`, resolves symbols, patches
+the A64 PAGE/PAGEOFF relocations, switches the code page from write to read/execute with
+instruction-cache invalidation, and calls `_start`. The toolchain creates or updates no
+`.build` cache, temporary file or executable during this run; the script itself may still read and
+write user files. A bare `zincar run` is reserved for a future project mode and is currently
+rejected; it does not inspect a project manifest. See [installed single-file JIT run](docs/jit-run.md)
+for the command contract and migration guide.
 
-On macOS arm64, `bin/zincar run --jit [file] -- [args...]` compiles the same frontend/IR with the
-native AArch64 backend through the standalone `compiler/jitc.zcr` tool into a compact relocatable
-code/data image (never a Mach-O file). The separate `tools/jit_runner.c` execution process maps it
-with `MAP_JIT`, resolves symbols, patches the A64 PAGE/PAGEOFF relocations, switches the code page
-from write to read/execute with instruction-cache invalidation, and calls `_start`.
-
-JIT tool preparation and script execution are separate contracts. `bin/zincar prepare-jit` builds
-and caches `jitc` and `jit_runner` under `.build/` (the ordinary first `run --jit` still builds them
-on demand, and that first build is not a zero-write execution). Once prepared,
-`bin/zincar run --jit --no-write [file] -- [args...]` executes strictly without writing any file;
-if the tools are missing or stale it refuses with an error instead of building them, and points to
-`zincar prepare-jit`. The compile/execute chain itself never writes `.s`/`.o`/executable/script
-caches; `--stack-guard` and non-macOS targets are rejected explicitly. Linux and Windows JIT ports
-are not implemented in this stage.
+Installation (`python3 tools/bootstrap.py --install`) builds and version-pairs the installed
+compiler, assembler, `jitc` and `jit_runner` under `.build/` together with
+`.build/jit-tools.json`. The launcher reads only that installed layout, validates the source
+version and tool hashes, and never builds tools or falls back to writing at script runtime. Missing
+or mismatched tools fail clearly and point to source installation. Legacy native build-and-run
+remains explicit as `zincar run --native [file] -- [args...]` (or `zincar build` then execute).
+Linux and Windows do not implement JIT in this stage: `zincar run` refuses without writing there
+unless the user explicitly chooses `--native` or `build`.
 
 Ordinary native executables reserve **32 MiB of virtual stack**, with pages committed on
 demand. This is not 32 MiB of resident memory. For large local arrays or deep calls,
@@ -842,7 +846,7 @@ choose an explicit reserve from 1 to 1024 MiB, or use the compiler profile (curr
 
 ```sh
 ./bin/zincar build src/main.zcr --stack=48MiB -o app
-./bin/zincar run src/main.zcr --stack=48MiB -- args
+./bin/zincar run --native src/main.zcr --stack=48MiB -- args
 ./bin/zincar build compiler/main.zcr --stack=compiler -o zincar1
 ```
 
@@ -866,10 +870,8 @@ The old form is unchanged, with cargo-style subcommands added:
 ```sh
 ./bin/zincar examples/hello.zcr        # equivalent to build
 ./bin/zincar build [file] [--opt] [-o out] [--target=T]
-./bin/zincar run   [file] -- [args...]
-./bin/zincar prepare-jit                    # prepare/cache macOS arm64 JIT tools
-./bin/zincar run --jit [file] -- [args...]  # macOS arm64 only
-./bin/zincar run --jit --no-write [file] -- [args...]  # refuse to write/build cache
+./bin/zincar run <file.zcr> [--opt] [--safe] -- [args...]  # single-file JIT, macOS arm64
+./bin/zincar run --native [file] -- [args...]             # legacy native build then exec
 ./bin/zincar check [file]              # run the frontend only
 ./bin/zincar test  [suite...] [-j N] [--list] [--trust]   # --trust: also run the S10 seed chain
 ```
@@ -885,7 +887,8 @@ entry = src/main.zcr
 opt   = true
 ```
 
-`zincar run` puts artifacts in `.build/run/` and does not pollute the cwd; `zincar test` currently delegates to
+`zincar run --native` puts native artifacts in `.build/run/` and does not pollute the cwd; the
+single-file JIT `zincar run <file>` writes no artifact or cache; `zincar test` currently delegates to
 `tests/runner.zcr` (optional suites, `-j`, `--update`, `--strict`, `--trust`), which now runs entirely in Zincar.
 
 The release tool cache is incremental: a stale tool is rebuilt by the **previous cached

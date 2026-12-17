@@ -1,6 +1,6 @@
 /* tools/jit_runner.c — macOS arm64 JIT execution host.
  *
- * This file is the platform layer for `zincar run --jit`. It does four things:
+ * This file is the platform layer for installed single-file `zincar run`. It does four things:
  *   1. runs the native compiler in a child process and reads the relocatable AArch64 image from a pipe;
  *   2. allocates executable memory with MAP_JIT, writes code with the JIT write-protect state open,
  *      then closes it, makes the page RX, and invalidates the instruction cache;

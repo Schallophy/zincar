@@ -38,7 +38,7 @@ With `entry = src/main.zcr` in the root's `zincar.pkg`:
 ```sh
 "$ZINCAR/bin/zincar" check --safe
 "$ZINCAR/bin/zincar" build --safe -o myapp
-"$ZINCAR/bin/zincar" run --safe -- arg1
+"$ZINCAR/bin/zincar" run --native --safe -- arg1  # legacy project manifest build+run
 ```
 
 Run the built executable directly in your application's test script and check

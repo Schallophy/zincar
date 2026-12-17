@@ -28,7 +28,7 @@ class Usage(unittest.TestCase):
     def test_explicit_help(self):
         commands = ("build", "stack-report") if WINDOWS else (
             "build", "run", "check", "stack-report", "emit-elf-asm",
-            "emit-macho-asm", "emit-c-abi", "test", "rebootstrap", "prepare-jit")
+            "emit-macho-asm", "emit-c-abi", "test", "rebootstrap")
         for cmd in ((), *((verb,) for verb in commands)):
             for flag in ("--help", "-h"):
                 with self.subTest(command=cmd, flag=flag):

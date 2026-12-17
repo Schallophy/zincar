@@ -182,7 +182,7 @@ fn main() {
             invoke(build(shallow))
             assert out.read_bytes() == ordinary
             if host != WIN:
-                guarded_failure([sys.executable, "bin/zincar", "run", str(deep), GUARD,
+                guarded_failure([sys.executable, "bin/zincar", "run", "--native", str(deep), GUARD,
                                  *stack, "--opt"])
             print("Public stack guard: option-sensitive build, output preserved on refusal", flush=True)
 

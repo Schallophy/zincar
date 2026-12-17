@@ -1,0 +1,90 @@
+# Installed single-file JIT run (macOS arm64)
+
+## Command contract
+
+On Apple Silicon macOS after source installation:
+
+```sh
+python3 tools/bootstrap.py --install
+zincar run ./script.zcr -- arg1 "arg two"
+```
+
+`zincar run <file.zcr> -- [args...]` is **single-file temporary script execution**:
+
+- It compiles the file in memory through the existing frontend/IR and the native AArch64 backend,
+  executes it in an independent child process, and propagates its stdout/stderr, exit code and
+  Ctrl-C behavior.
+- The toolchain creates or updates no compiler cache, temporary file, or executable. It does not
+  touch `.build/` or the working directory at runtime.
+- The script itself is not sandboxed: it may read and write files the user points it at.
+- `--opt`, `--safe` and `--stack=NMiB|compiler` are accepted as compiler flags.
+- There is no LLVM path and no shebang handling in this command.
+
+A bare `zincar run` (no file) is reserved for a future **project mode**. It is not implemented in
+this stage and is rejected rather than guessing from `zincar.pkg` or `src/main.zcr`. Project
+scripts remain available through the explicit legacy path below.
+
+## Migration from the old native `run`
+
+The old `zincar run file.zcr` built a native executable with `mkexe` and executed it. That
+behavior is now an explicit compatibility path:
+
+```sh
+zincar run --native file.zcr -- args          # old build-and-run behavior, uses .build/run cache
+zincar build file.zcr -o app && ./app args    # explicit two-step legacy native flow
+```
+
+Use `--native` or `build` when you need:
+
+- stack-guard tests (`zincar run --native --stack-guard file.zcr -- args`);
+- project manifest invocation (`zincar run --native -- args` inside a `zincar.pkg` tree);
+- cross-target native execution (`--native --target=...`);
+- the old `.build/run/*.mkexe` cache semantics.
+
+On Linux x86-64 and Windows x64 the single-file JIT is not implemented. The default
+`zincar run file.zcr` refuses clearly without writing any cache; use `--native` (where supported)
+or `zincar build` followed by executing the produced binary. Existing Linux/Windows compilation and
+execution suites continue to exercise the native toolchain.
+
+The old development-only switches `--jit`, `--no-write` and `prepare-jit` are removed: single-file
+`run` always uses the installed JIT and always writes no toolchain files.
+
+## Installation layout and tool lookup
+
+`python3 tools/bootstrap.py --install` is the only place that builds and publishes JIT tools. On
+macOS arm64 it installs alongside the compiler and assembler under the checkout-local install
+directory `.build/`:
+
+```text
+.build/
+  zincar1.aarch64
+  zincar-as.aarch64
+  jitc.macos-aarch64
+  jit_runner.macos-aarch64
+  jit-tools.json
+```
+
+`jit-tools.json` records the target, a content hash of all source/protocol inputs that determine
+the tools, and the size/SHA-256 of both binaries. The launcher reads these installed files from the
+installation directory relative to itself, validates the manifest version and binary hashes, and
+never builds, repairs, or writes them at script execution time. It works with read-only checkout,
+working-directory and cache permissions. The whole installed tree can be moved to a new path;
+keep the checkout sources and installed tools together because validation
+reads those sources. A stripped binary-only distribution is not implemented.
+
+If the platform is not macOS arm64, the tools are missing, a binary is corrupt, or the launcher and
+installed tools come from different source versions, `run` exits with a clear error and the
+command to reinstall (`python3 tools/bootstrap.py --install`). No write or fallback occurs.
+
+## Inventory of changed test/tool call sites
+
+The existing native-run tests and gates now select the legacy path explicitly:
+
+- `tests/build.zcr` manifest/argument/error run cases use `zincar run --native`.
+- `tools/stack_gate.py` and `tools/guard_gate.py` use `zincar run --native` for stack-guard
+  execution.
+- `docs/quickstart.md` and `docs/external-projects.md` use `--native` where the old project
+  or Linux workflow is described.
+- `tests/jit.py` stages a fresh checkout, runs `tools/bootstrap.py --install`, and accepts the
+  installed default `zincar run ./script.zcr -- args` under read-only directories and a
+  write-denying macOS sandbox, without any preparation/warm-up step.

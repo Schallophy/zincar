@@ -221,7 +221,7 @@ fn main() { let b = alloc(1073741824); put64(b, 42); return get64(b); }
     assert b"recursion" in denied.stderr and out.read_bytes() == good
     report = invoke([*public, "stack-report", str(tiny), auto]).stdout
     assert proposed(report)[0] == MIB
-    invoke([*public, "run", str(branch), auto, "--stack-guard", "--", "alternate"], 42)
+    invoke([*public, "run", "--native", str(branch), auto, "--stack-guard", "--", "alternate"], 42)
     invoke([*public, "check", str(tiny), auto], 2)
     for flag in ("--emit=ir", "--backend=llvm"):
         rejected = cc(tiny, host, auto, flag, code=2)
@@ -306,7 +306,7 @@ def verify(host, compiler, assembler):
             invoke(args + ["--backend=llvm", "--stack=48MiB"], 2)
             if out.read_bytes() != good:
                 raise ValueError("a refused stack option altered the previous output")
-            invoke([sys.executable, "bin/zincar", "run", str(src), "--stack=48MiB"], 42)
+            invoke([sys.executable, "bin/zincar", "run", "--native", str(src), "--stack=48MiB"], 42)
             print("Public POSIX build/run: validated reserve, option-sensitive cache and rejection")
 
 

@@ -64,6 +64,7 @@ def stage_sources(work, windows=False):
     root = Path(ROOT).resolve()
     files = [root / name for name in (
         "tools/tool_policy.py",
+        "tools/jit_tools.py",
         "bin/zincar", "zincarc", "bootstrap.lock", "tools/bootstrap.py", "tools/capacity_gate.py",
         "tools/anchor_audit.py", "tools/bootstrap_anchors.json", "tools/bootstrap_seed.json", "tests/bootstrap_token_anchor.py",
         "tools/mkexe.zcr", "tools/sha256.zcr", "tools/stack_gate.py", "tools/frame_gate.py", "tools/guard_gate.py", "tests/bootstrap.zcr",
@@ -218,6 +219,46 @@ def cold_bootstrap(target):
     return 0
 
 
+def install_jit_tools(root, target, c1, asm):
+    """Build and install the version-paired macOS arm64 JIT tools during source installation."""
+    if target != "macos-aarch64":
+        return
+    root = Path(root)
+    cache = root / ".build"
+    jt = runpy.run_path(str(root / "tools/jit_tools.py"))
+    clang = shutil.which("clang") or shutil.which("cc")
+    if not clang:
+        raise RuntimeError("macOS arm64 JIT installation requires clang to build tools/jit_runner.c")
+    stack = runpy.run_path(str(root / "tools/tool_policy.py"))["COMPILER_STACK"]
+    os.makedirs(cache, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".jit-install-", dir=cache) as scratch:
+        tmp = Path(scratch)
+        cas = tmp / "jitc.cas"
+        jitc = tmp / jt["JITC_NAME"]
+        runner = tmp / jt["RUNNER_NAME"]
+        with open(cas, "wb") as out:
+            rc = subprocess.run([c1, "compiler/jitc.zcr", "--target=macos-aarch64", "--opt", stack],
+                                cwd=root, stdout=out).returncode
+        if rc != 0:
+            raise RuntimeError("failed to compile compiler/jitc.zcr with installed compiler")
+        with open(jitc, "wb") as out:
+            rc = subprocess.run([asm, str(cas), "--target=macos-aarch64"],
+                                cwd=root, stdout=out).returncode
+        if rc != 0:
+            raise RuntimeError("failed to assemble installed JIT compiler")
+        os.chmod(jitc, 0o755)
+        rc = subprocess.run([clang, "-O2", "-Wall", "-Wextra", "-Werror", "-o", str(runner),
+                             str(root / "tools/jit_runner.c")], cwd=root).returncode
+        if rc != 0:
+            raise RuntimeError("failed to compile tools/jit_runner.c for installed JIT runner")
+        os.chmod(runner, 0o755)
+        os.replace(jitc, cache / jt["JITC_NAME"])
+        os.replace(runner, cache / jt["RUNNER_NAME"])
+    jt["write_manifest"](root, cache)
+    print("Installed JIT tools: %s / %s" %
+          (cache / jt["JITC_NAME"], cache / jt["RUNNER_NAME"]))
+
+
 def main(argv):
     usage = "usage: tools/bootstrap.py [--install | --cold]"
     if argv in (["-h"], ["--help"]):
@@ -282,6 +323,12 @@ def main(argv):
         shutil.copy(os.path.join(out, "zincar-as"), asm)
         os.chmod(asm, 0o755)
         print("Installed to %s / %s" % (c1, asm))
+        if target == "macos-aarch64":
+            try:
+                install_jit_tools(ROOT, target, c1, asm)
+            except (OSError, RuntimeError) as exc:
+                sys.stderr.write("bootstrap --install failed: %s\n" % exc)
+                return 1
     return 0
 
 
