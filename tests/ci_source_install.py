@@ -5,9 +5,18 @@ from pathlib import Path
 import runpy
 import subprocess
 import sys
+from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
 PY = [sys.executable, "-I", "-B"]
+
+
+def measure(label, fn, *args, **kwargs):
+    start = perf_counter()
+    value = fn(*args, **kwargs)
+    if os.environ.get("ZINCAR_CI_INTEL_MEASURE") == "1":
+        print(f"INTEL CI phase={label} seconds={perf_counter()-start:.3f}", flush=True)
+    return value
 
 
 def run(*args, env=None):
@@ -58,7 +67,8 @@ def main():
         # original Apple JIT runner/sandbox tests.
         run("tests/jit.py", "--with-core")
     else:
-        run("tools/bootstrap.py", "--install")
+        measure("installed-source-bootstrap-and-publication", run,
+                "tools/bootstrap.py", "--install")
         compiler = cache / "zincar1"
         assembler = cache / "zincar-as"
         if host == "linux-x86_64":
@@ -67,13 +77,14 @@ def main():
         elif host == "macos-x86_64":
             compiler = cache / "zincar1.macos"
             assembler = cache / "zincar-as.macos"
-            run("tests/jit_macos_intel.py", "--installed-root", str(ROOT))
+            measure("installed-native-jit", run,
+                    "tests/jit_macos_intel.py", "--installed-root", str(ROOT))
         else:
             raise RuntimeError(f"unhandled install target: {host}")
         assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
-        assembler_stdin["exercise"](assembler, cwd=ROOT)
+        measure("installed-assembler-stdin", assembler_stdin["exercise"], assembler, cwd=ROOT)
         core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
-        core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=compiler)
+        measure("installed-core", core["run_core"], ROOT, [ROOT / "bin/zincar"], compiler=compiler)
 
 
 if __name__ == "__main__":

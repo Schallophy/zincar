@@ -210,3 +210,24 @@ or `parallel` with fresh checkouts. The phase timings exclude runner queueing
 and checkout, so use the full job timing for end-to-end comparisons. The
 required Windows check, platform routing, and optional frozen-anchor proof
 remain the same. No cache or artifact is saved or restored by the phase driver.
+
+### Native Intel exact-revision preparation comparison
+
+The optional **Zincar CI** manual input `intel_prepare_trial` defaults to
+`off`. `fresh` and `reuse` run the same cold gates, normal source
+installation, native core/JIT, complete `test --trust --strict`, and the
+external Intel seed/native parity check in three separate clean checkouts
+of the same revision. The only treatment is reusing verified, job-local
+preparation from the cold step to warm strict's tool directory. Both modes
+report strict preparation and native suite times and a digest of the
+prepared tool bytes. Neither mode transfers the test runner, results cache
+or trust results. The cold step never writes a checkout-local `.build`.
+
+The receipt is local to one job. It is produced only after cold bootstrap
+convergence, witness checks and gates succeed; imported files are bounded,
+allowlisted, hash-checked and restricted to native Intel executables and
+their short origin receipts. This is not a general trust authority for a
+cross-run archive: there is no credentials change, network cache, upload,
+or persistent serialization of the compiler. Keep normal CI unchanged
+until native fresh/reuse reports compare tool digests, all checks and
+multiple job timings against the same revision.

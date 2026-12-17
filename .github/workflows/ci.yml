@@ -10,6 +10,11 @@ on:
         description: Compare an ephemeral frozen anchor with cold source on supported native hosts (not Intel macOS)
         type: boolean
         default: false
+      intel_prepare_trial:
+        description: Compare independent or same-run verified preparation for strict Intel CI
+        type: choice
+        options: ['off', fresh, reuse]
+        default: 'off'
 
 permissions:
   contents: read
@@ -179,9 +184,19 @@ jobs:
           python -I -B tests/anchor_artifact.py
 
       - name: Cold source bootstrap (discard all outputs)
-        if: env.CI_TARGET != 'windows-x86_64'
+        if: ${{ env.CI_TARGET != 'windows-x86_64' && !(env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && (inputs.intel_prepare_trial == 'fresh' || inputs.intel_prepare_trial == 'reuse')) }}
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
+
+      - name: Measure Intel cold source bootstrap
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && (inputs.intel_prepare_trial == 'fresh' || inputs.intel_prepare_trial == 'reuse') }}
+        working-directory: cold-source
+        shell: bash
+        env:
+          INTEL_PREP_MODE: ${{ inputs.intel_prepare_trial }}
+        run: |
+          python -I -B tests/ci_intel_reuse_test.py
+          python -I -B tests/ci_intel_reuse.py cold "$INTEL_PREP_MODE" "$RUNNER_TEMP/zincar-intel-prep"
 
       - name: Select the optional frozen-anchor pilot
         id: anchor-pilot
@@ -242,6 +257,8 @@ jobs:
       - name: Clean source install, native core, CLI and supported JIT
         if: env.CI_TARGET != 'windows-x86_64'
         working-directory: installed-source
+        env:
+          ZINCAR_CI_INTEL_MEASURE: ${{ (env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && (inputs.intel_prepare_trial == 'fresh' || inputs.intel_prepare_trial == 'reuse')) && '1' || '0' }}
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
 
       - name: Validate Windows phase overlap and process cleanup
@@ -263,11 +280,19 @@ jobs:
           persist-credentials: false
 
       - name: Full test suite and trust chain
-        if: runner.os != 'Windows'
+        if: ${{ runner.os != 'Windows' && !(env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && (inputs.intel_prepare_trial == 'fresh' || inputs.intel_prepare_trial == 'reuse')) }}
         working-directory: strict-source
         run: |
           python -I -B tests/ci_source_install.py verify ${{ env.CI_TARGET }}
           ./bin/zincar test -j 4 --trust --strict
+
+      - name: Measure complete Intel strict suite and trust chain
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && (inputs.intel_prepare_trial == 'fresh' || inputs.intel_prepare_trial == 'reuse') }}
+        working-directory: strict-source
+        shell: bash
+        env:
+          INTEL_PREP_MODE: ${{ inputs.intel_prepare_trial }}
+        run: python -I -B tests/ci_intel_reuse.py strict "$INTEL_PREP_MODE" "$RUNNER_TEMP/zincar-intel-prep"
 
       - name: Versions
         if: ${{ env.CI_TARGET == 'linux-x86_64' }}

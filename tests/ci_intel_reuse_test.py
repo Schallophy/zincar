@@ -1,0 +1,101 @@
+"""Check that the private receipt cannot silently substitute a different identity."""
+import os
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+
+TRIAL = runpy.run_path(str(Path(__file__).with_name("ci_intel_reuse.py")))
+
+
+class TestReceipt(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="intel-receipt-")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.cold = self.root / "staged-cache"
+        self.strict = self.root / "strict"
+        self.receipt = self.root / "prepared"
+        for path in (self.cold, self.strict):
+            path.mkdir()
+        self.identity = {"host": "macos-x86_64", "revision": "1" * 40,
+                         "tree": "2" * 40, "format": "intel-exact-run-prep-v1",
+                         "chain": [{"name": "2026.12.17-123abcd"}]}
+        tools, origins = TRIAL["entries"](self.identity["chain"])
+        header = bytes.fromhex("cffaedfe070000010000000002000000")
+        self.raw = {name: header + bytes(16) + name.encode("ascii") for name in tools}
+        self.raw.update({name: b"same-revision\n" for name in origins})
+        TRIAL["materialize"](self.cold, self.raw, self.identity)
+
+    def publish(self):
+        TRIAL["publish"](self.cold, self.receipt, self.identity)
+
+    def receive(self, **kw):
+        return TRIAL["receive"](self.receipt, self.strict, {**self.identity, **kw})
+
+    def no_install(self):
+        self.assertFalse(os.path.lexists(self.strict / ".build"))
+
+    def test_exact_bytes_and_no_test_results_transplanted(self):
+        # An actual cold .build tree also has runner-local extras; the fixed
+        # allowlist deliberately does not capture test success or run cache.
+        (self.cold / "runner").write_bytes(b"do not carry")
+        self.publish()
+        self.assertEqual(self.receive(), TRIAL["file_digests"](self.raw))
+        dest = self.strict / ".build"
+        self.assertEqual(TRIAL["contents"](dest, self.identity), self.raw)
+        self.assertFalse((dest / "runner").exists())
+        self.assertFalse((dest / "manifest.json").exists())
+        self.assertFalse((self.strict / ".cache").exists())
+
+    def test_different_revision_or_tree_rejected(self):
+        self.publish()
+        for kw in ({"revision": "3" * 40}, {"tree": "3" * 40}, {"chain": []}):
+            with self.assertRaisesRegex(ValueError, "identity"):
+                self.receive(**kw)
+            self.no_install()
+
+    def test_wrong_host_or_binary_artifact_rejected(self):
+        self.publish()
+        with self.assertRaisesRegex(ValueError, "identity"):
+            self.receive(host="macos-aarch64")
+        leaf = self.receipt / "zincar1.macos"
+        leaf.write_bytes(leaf.read_bytes() + b"corrupt by one suffix")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.receive()
+        self.no_install()
+
+    def test_symlink_or_unlisted_file_rejected(self):
+        self.publish()
+        leaf = self.receipt / "zincar1.macos"
+        leaf.unlink()
+        leaf.symlink_to(self.cold / leaf.name)
+        with self.assertRaisesRegex(ValueError, "linked"):
+            self.receive()
+        leaf.unlink()
+        leaf.write_bytes(self.raw[leaf.name])
+        (self.receipt / "runner").write_bytes(b"unexpected file")
+        with self.assertRaisesRegex(ValueError, "inventory"):
+            self.receive()
+        self.no_install()
+
+    def test_warm_and_wrong_architecture_rejected(self):
+        self.publish()
+        (self.strict / ".build").mkdir()
+        with self.assertRaisesRegex(ValueError, "must be cold"):
+            self.receive()
+        leaf = self.cold / "zincar1.macos"
+        leaf.write_bytes(bytes(32))
+        with self.assertRaisesRegex(ValueError, "architecture"):
+            TRIAL["publish"](self.cold, self.root / "other", self.identity)
+
+    def test_missing_or_invalid_origin_does_not_publish(self):
+        (self.cold / "test/zincar-as.origin").unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.publish()
+        self.assertFalse(self.receipt.exists())
+        self.no_install()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
