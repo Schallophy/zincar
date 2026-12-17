@@ -1,84 +1,134 @@
 import "std:args";
+import "../../lib/decimal.zcr";
 import "../../lib/stdio.zcr";
 import "../../lib/line_reader.zcr";
-include "../../lib/strbytes.zcr";
-
-const LINE_CAP = 262144;
-const NEEDLE_CAP = 4096;
+include "../../lib/writer.zcr";
 
 fn error(message: str) i64 {
     io::write_line(io::STDERR, message);
     return 1;
 }
 
-fn contains(line: []u8, needle: []u8) bool {
-    for (var i = 0; i <= len(line) - len(needle); i = i + 1) {
+fn report(number: i64, message: str) i64 {
+    var storage: [256]u8 = [];
+    let out = view_mut(storage);
+    wr_init(out, io::STDERR);
+    wr_str(out, "line-filter: line ");
+    wr_num(out, number);
+    wr_str(out, ": ");
+    wr_str(out, message);
+    wr_str(out, "\n");
+    wr_flush(out);
+    return 1;
+}
+
+fn contains(line: scoped []u8, needle: scoped []u8) bool {
+    let count = len(needle);
+    let rest = len(line) - count;
+    if (count == 0) { return true; }
+    for (var i = 0; i <= rest; i = i + 1) {
         var j = 0;
-        while (j < len(needle) && line[i + j] == needle[j]) { j = j + 1; }
-        if (j == len(needle)) { return true; }
+        while (j < count && line[i + j] == needle[j]) { j = j + 1; }
+        if (j == count) { return true; }
     }
     return false;
 }
 
-fn process(record: line_reader::Next, line: []u8, needle: []u8) i64 {
+fn read_error(number: i64, code: i64) i64 {
+    if (code == -34) { return report(number, "input line exceeds byte limit"); }
+    if (code == -12) { return report(number, "cannot allocate input line"); }
+    return report(number, "input read failed");
+}
+
+// Chunk output so the user's line limit is not a platform's syscall count.
+fn write_match(line: scoped []u8) i64 {
+    var offset = 0;
+    while (offset < len(line)) {
+        var count = len(line) - offset;
+        if (count > 2147483647) { count = 2147483647; }
+        if (io::write_all(io::STDOUT, line[offset..offset + count]) != count) { return -5; }
+        offset = offset + count;
+    }
+    return io::write_line(io::STDOUT, "");
+}
+
+// Only a complete Line is eligible for matching or publication.
+fn process(record: line_reader::GrowingNext, line: scoped []u8, needle: scoped []u8, number: i64) i64 {
     match (record) {
         case End() { return 0; }
-        case Failed(_) { return error("line-filter: input read failed"); }
-        case Overlong() { return error("line-filter: line exceeds 262144 bytes"); }
-        case Line(n, _) {
-            let data = line[0..n];
-            if (contains(data, needle)) {
-                if (io::write_all(io::STDOUT, data) != n || io::write_line(io::STDOUT, "") < 0) {
-                    return error("line-filter: stdout write failed");
-                }
+        case Failed(code) { return read_error(number, code); }
+        case Line(_, _) {
+            if (contains(line, needle) && write_match(line) < 0) {
+                return report(number, "stdout write failed");
             }
             return -1;
         }
     }
-    return 0;
+    return 1;
 }
 
-fn filter(fd: i64, needle: []u8) i64 {
-    var reader = line_reader::init(fd);
+fn filter_stdin(needle: scoped []u8, limit: i64) i64 {
+    var reader = line_reader::init(io::STDIN);
     var scratch: [8192]u8 = [];
-    var line: [LINE_CAP]u8 = [];
+    let line = owned_bytes();
+    var number = 1;
     while (1) {
-        let record = line_reader::next(mut reader, view_mut(scratch), view_mut(line));
-        let status = process(record, line, needle);
+        let record = line_reader::next_growing_limited(mut reader, view_mut(scratch), mut line, limit);
+        let status = process(record, bytes_view(line), needle, number);
         if (status >= 0) { return status; }
+        number = number + 1;
     }
     return 0;
 }
 
-fn filter_file(input: mut File(read), needle: []u8) i64 {
+fn filter_file(input: mut File(read), needle: scoped []u8, limit: i64) i64 {
     var reader = line_reader::init_file();
     var scratch: [8192]u8 = [];
-    var line: [LINE_CAP]u8 = [];
+    let line = owned_bytes();
+    var number = 1;
     while (1) {
-        let record = line_reader::next_file(mut reader, mut input, view_mut(scratch), view_mut(line));
-        let status = process(record, line, needle);
+        let record = line_reader::next_growing_file(mut reader, mut input, view_mut(scratch), mut line, limit);
+        let status = process(record, bytes_view(line), needle, number);
         if (status >= 0) { return status; }
+        number = number + 1;
     }
     return 0;
+}
+
+fn usage() i64 {
+    io::write_line(io::STDERR, "usage: line-filter [--max-line-bytes N] [--] NEEDLE [FILE|-]");
+    return 2;
 }
 
 fn main() i64 {
-    if (args::count() < 2 || args::count() > 3) {
-        io::write_line(io::STDERR, "usage: line-filter NEEDLE [FILE|-]");
-        return 2;
+    let argc = args::count();
+    var position = 1;
+    var limit = line_reader::MAX_LINE_BYTES;
+    if (args::get(position) == "--max-line-bytes") {
+        let text = args::get(position + 1);
+        match (decimal::parse_u64(str_view(text))) {
+            case Value(value) {
+                // Reject the upper half of u64 before crossing to i64.
+                if ((value & (1 << 63)) != 0) { return usage(); }
+                limit = value;
+            }
+            case Invalid(_) { return usage(); }
+            case Overflow() { return usage(); }
+        }
+        position = position + 2;
     }
-    var needle: [NEEDLE_CAP]u8 = [];
-    let n = str_copy_bytes(view_mut(needle), args::get(1));
-    if (n < 0) { return error("line-filter: needle exceeds 4096 bytes"); }
-    let path = args::get(2);
-    if (path == 0 || path == "-") { return filter(io::STDIN, needle[0..n]); }
+    if (args::get(position) == "--") { position = position + 1; }
+    if (position >= argc || argc - position > 2) { return usage(); }
+    let needle = args::get(position);
+    let path = args::get(position + 1);
+    if (path == 0 || path == "-") { return filter_stdin(str_view(needle), limit); }
     let input = file_open_read(path);
     if (file_status(input) < 0) {
         io::write_text(io::STDERR, "line-filter: cannot open ");
         io::write_line(io::STDERR, path);
         return 1;
     }
-    let status = filter_file(mut input, needle[0..n]);
+    let status = filter_file(mut input, str_view(needle), limit);
     let closed = file_close_checked(input);
     if (status == 0 && closed < 0) { return error("line-filter: input close failed"); }
     return status;
