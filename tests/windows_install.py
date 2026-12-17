@@ -103,6 +103,11 @@ class CorePaths(unittest.TestCase):
 
 
 class Publication(unittest.TestCase):
+    source_root = ROOT
+
+    def first_install(self, root, install):
+        subprocess.run(install, cwd=root, check=True)
+
     def test_commit_and_recovery(self):
         publish = BOOT["publish_windows"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -135,7 +140,7 @@ class Publication(unittest.TestCase):
     def test_checkout(self):
         with tempfile.TemporaryDirectory(prefix="Zincar install ! ") as tmp:
             root = Path(tmp)
-            BOOT["stage_sources"](root, windows=True)
+            BOOT["stage_sources"](root, windows=True, source_root=self.source_root)
             cache = root / ".build/windows-x86_64"
             current = cache / "current"
             install = [sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"]
@@ -149,7 +154,7 @@ class Publication(unittest.TestCase):
                 return subprocess.check_output([root / hello[-1]], cwd=root, env=env)
 
             self.assertFalse(current.exists())
-            subprocess.run(install, cwd=root, check=True)
+            self.first_install(root, install)
             tag = current.read_text().strip()
             installed = tuple((cache / tag / name).read_bytes() for name in INSTALLED_TOOLS)
             self.assertEqual(key(installed), tag)
