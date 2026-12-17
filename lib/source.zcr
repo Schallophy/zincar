@@ -37,20 +37,137 @@ fn sd_std_name(p, n) {
     return 0 - 1;
 }
 
-fn sd_drive(p, n) {
+// Recognize Windows roots from host launch context, never the output target.
+fn sd_win_sep(c) { return c == 47 || c == 92; }
+fn sd_win_anchor(p, n) {
     if (n < 3) { return 0; }
     let c = get8(p) | 32;
-    return c >= 97 && c <= 122 && get8(p + 1) == 58 && get8(p + 2) == 47;
+    if (c >= 97 && c <= 122 && get8(p + 1) == 58 && sd_win_sep(get8(p + 2))) { return 3; }
+    if (!sd_win_sep(get8(p)) || !sd_win_sep(get8(p + 1))) { return 0; }
+    var i = 2;
+    if (get8(p + i) == 63 || get8(p + i) == 46 || sd_win_sep(get8(p + i))) { return -1; }
+    while (i < n && !sd_win_sep(get8(p + i))) { i = i + 1; }
+    i = i + 1;
+    let start = i;
+    while (i < n && !sd_win_sep(get8(p + i))) { i = i + 1; }
+    if (i == start) { return -1; }
+    return i;
 }
 
-fn sd_std_path(dst, cwd, root, tag) {
+fn sd_win_host(p) {
+    let root = sd_win_anchor(p, zcr_strlen(p));
+    return root == 3 || (root > 3 && get8(p) == 92);
+}
+
+fn sd_win_copy(dst, src, n) {
+    var i = 0;
+    while (i < n) {
+        let c = get8(src + i);
+        if (c == 92) { put8(dst + i, 47); }
+        else { put8(dst + i, c); }
+        i = i + 1;
+    }
+    return n;
+}
+
+// Windows drive and UNC anchors are not ordinary path components: '..'
+// must never pop a drive root or a UNC server/share pair.
+fn sd_win_normal(dst, raw, n) {
+    let root = sd_win_anchor(raw, n);
+    if (root < 0) { return -1; }
+    if (!root) {
+        if (n >= 2 && get8(raw + 1) == 58) { return -1; }
+        return sd_normalize(dst, raw, n);
+    }
+    let start = root - (root == 3);
+    if (start >= SD_PATH) { return -1; }
+    zcr_memcpy(dst, raw, start);
+    if (root == 3) { put8(dst, get8(dst) | 32); }
+    if (start == n) {
+        put8(dst + start, 0);
+        return start;
+    }
+    // Normalize in separate storage: the destination has only SD_PATH bytes.
+    let tail = alloc(SD_PATH);
+    let end = sd_normalize(tail, raw + start, n - start);
+    if (end < 0) { return end; }
+    if (start + end >= SD_PATH) { return -1; }
+    zcr_memcpy(dst + start, tail, end + 1);
+    return start + end;
+}
+
+fn sd_win_path(dst, cwd, from, bl, operand, nn) {
+    var base = bl;
+    if (bl < 0) { base = 0; }
+    let cn = zcr_strlen(cwd);
+    if (cn >= SD_PATH || base >= SD_PATH || nn >= SD_PATH) { return -1; }
+    let wd = alloc(SD_PATH);
+    let raw = alloc(SD_PATH * 3 + 2);
+    let name = alloc(SD_PATH);
+    var wn = 0;
+    if (cn) {
+        sd_win_copy(raw, cwd, cn);
+        wn = sd_win_normal(wd, raw, cn);
+        if (wn <= 0 || sd_win_anchor(wd, wn) <= 0) { return -1; }
+    }
+    var bn = base;
+    var len = nn;
+    var src = operand;
+    if (bl >= 0 && nn == 3 && sd_eq(operand, "$RT", 3)) {
+        src = "rt/zcr.zcr";
+        len = 10;
+        bn = 0;
+    }
+    sd_win_copy(name, src, len);
+    let anchor = sd_win_anchor(name, len);
+    if (anchor < 0) { return -1; }
+    if (anchor) { return sd_win_trim(dst, wd, wn, sd_win_normal(dst, name, len)); }
+
+    var j = 0;
+    if (len && get8(name) == 47) {
+        let root = sd_win_anchor(wd, wn);
+        if (root > 0) {
+            j = root - (root == 3);
+            zcr_memcpy(raw, wd, j);
+        }
+    } else {
+        if (len >= 2 && get8(name + 1) == 58) { return -1; }
+        if (bn && sd_win_anchor(from, bn) > 0) {
+            j = sd_win_copy(raw, from, bn);
+        } else {
+            if (wn) {
+                zcr_memcpy(raw, wd, wn);
+                j = wn;
+                if (get8(raw + j - 1) != 47) { put8(raw + j, 47); j = j + 1; }
+            }
+            j = j + sd_win_copy(raw + j, from, bn);
+        }
+    }
+    zcr_memcpy(raw + j, name, len);
+    return sd_win_trim(dst, wd, wn, sd_win_normal(dst, raw, j + len));
+}
+
+fn sd_win_trim(dst, cwd, n, len) {
+    var cn = n;
+    if (len <= 0 || cn == 0) { return len; }
+    if (get8(cwd + cn - 1) == 47) { cn = cn - 1; }
+    if (len > cn + 1 && sd_eq(dst, cwd, cn) && get8(dst + cn) == 47) {
+        let shorter = len - cn - 1;
+        zcr_memcpy(dst, dst + cn + 1, shorter + 1);
+        return shorter;
+    }
+    return len;
+}
+
+fn sd_std_path(dst, cwd, root, tag, windows) {
     if (root == 0) { return 0 - 1; }
     let n = zcr_strlen(root);
-    if (n == 0 || n + 11 >= SD_PATH || (get8(root) != 47 && !sd_drive(root, n))) { return 0 - 1; }
+    if (n == 0 || n + 11 >= SD_PATH || (get8(root) != 47 && !(windows && sd_win_anchor(root, n) > 0))) { return 0 - 1; }
     let raw = alloc(SD_PATH);
     zcr_memcpy(raw, root, n);
     var off = n;
-    if (get8(raw + off - 1) != 47) { put8(raw + off, 47); off = off + 1; }
+    let last = get8(raw + off - 1);
+    if (last != 47 && !(windows && last == 92)) { put8(raw + off, 47); off = off + 1; }
     var name = "option.zcr";
     if (tag == 2) { name = "result.zcr"; }
     if (tag == 3) { name = "stdio.zcr"; }
@@ -60,7 +177,8 @@ fn sd_std_path(dst, cwd, root, tag) {
     if (tag == 7) { name = "json.zcr"; }
     let bytes = zcr_strlen(name);
     zcr_memcpy(raw + off, name, bytes);
-    return sd_path(dst, cwd, raw, 0 - 1, raw, off + bytes);
+    if (windows) { return sd_win_path(dst, cwd, raw, -1, raw, off + bytes); }
+    return sd_path(dst, cwd, raw, -1, raw, off + bytes);
 }
 
 fn sd_dir_len(p, n) {
