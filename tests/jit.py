@@ -243,6 +243,8 @@ def test_errors(work):
          2, b"requires the native backend"),
         (["build", "--jit", str(src)],
          2, b"requires the run command"),
+        (["run", "--no-write", str(src)],
+         2, b"requires --jit"),
     ]
     for argv, code, text in cases:
         r = run([str(CLI), *argv])
@@ -280,21 +282,156 @@ def test_no_intermediate_artifacts(work):
         "    unsafe { sys_write(1, ptr(buf), n); }\n"
         "    return 3;\n"
         "}\n")
+    # Preparation is a separate step; only the prepared execution path is claimed zero-write.
+    prepared = run([str(CLI), "prepare-jit"])
+    must(prepared.returncode == 0 and b"JIT tools ready" in prepared.stdout,
+         "prepare-jit failed", prepared)
     before_build = snapshot_tree(ROOT / ".build")
     before_work = snapshot_tree(work)
-    r = run_jit(src, input_bytes=b"artifact-check")
+    r = run_jit(src, flags=("--no-write",), input_bytes=b"artifact-check")
     must(r.returncode == 3 and r.stdout == b"artifact-check" and r.stderr == b"",
-         "artifact probe JIT run failed", r)
+         "artifact probe strict JIT run failed", r)
     must(snapshot_tree(ROOT / ".build") == before_build,
-         "JIT run changed files under .build")
+         "--jit --no-write changed files under .build")
     must(snapshot_tree(work) == before_work,
-         "JIT run created or changed files in the working tree")
+         "--jit --no-write created or changed files in the working tree")
     if shutil.which("sandbox-exec"):
         deny = "(version 1)(allow default)(deny file-write*)"
-        wrapped = run(["sandbox-exec", "-p", deny, str(CLI), "run", "--jit", str(src)],
+        wrapped = run(["sandbox-exec", "-p", deny, str(CLI), "run", "--jit", "--no-write", str(src)],
                       input_bytes=b"sandboxed")
         must(wrapped.returncode == 3 and wrapped.stdout == b"sandboxed" and wrapped.stderr == b"",
-             "JIT chain performed a forbidden file write under sandbox-exec", wrapped)
+             "prepared strict JIT chain performed a forbidden file write under sandbox-exec", wrapped)
+
+
+STAGE_DIRS = ("bin", "bootstrap", "compiler", "seed", "cc", "asm0", "rt", "lib",
+              "tools", "limits", "ir", "examples")
+STAGE_FILES = ("zincarc", "bootstrap.lock")
+
+
+def stage_checkout(dest):
+    dest.mkdir(parents=True, exist_ok=False)
+    for name in STAGE_DIRS:
+        shutil.copytree(ROOT / name, dest / name, ignore=shutil.ignore_patterns("__pycache__"))
+    for name in STAGE_FILES:
+        shutil.copy2(ROOT / name, dest / name)
+    (dest / "probe.zcr").write_text(
+        'fn main() { sys_write(1, "cold ok\\n", 8); return 42; }\n')
+    return dest
+
+
+def temp_leftovers(build_dir):
+    if not build_dir.exists():
+        return []
+    bad = []
+    for dirpath, dirnames, filenames in os.walk(build_dir):
+        for name in dirnames + filenames:
+            if (".new" in name or ".tmp" in name or name.startswith("jitc-")
+                    or name.startswith("jit-runner-")):
+                bad.append(str(pathlib.Path(dirpath, name).relative_to(build_dir)))
+    return sorted(bad)
+
+
+def test_empty_cache_contract_and_failure(work):
+    copy = stage_checkout(work / "stage-empty")
+    cli = copy / "bin" / "zincar"
+    # 1. Strict mode with an empty tool cache refuses without writing anything.
+    before = snapshot_tree(copy)
+    strict_missing = subprocess.run([str(cli), "run", "--jit", "--no-write", "probe.zcr"],
+                                    cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    timeout=60)
+    must(strict_missing.returncode == 2, "strict no-write must refuse missing JIT tools", strict_missing)
+    must(b"requires prepared JIT tools" in strict_missing.stderr and
+         b"zincar prepare-jit" in strict_missing.stderr,
+         "strict missing-tools error must explain how to prepare", strict_missing)
+    must(not (copy / ".build").exists(), "strict no-write created .build cache")
+    must(snapshot_tree(copy) == before, "strict no-write changed the source checkout")
+
+    # 2. A normal first invocation on an empty checkout builds the cache and runs; this is
+    # explicitly not a zero-write path.
+    first = subprocess.run([str(cli), "run", "--jit", "probe.zcr"],
+                           cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    must(first.returncode == 42 and first.stdout == b"cold ok\n" and first.stderr == b"",
+         "empty-cache first normal JIT run failed", first)
+    jitc = copy / ".build" / "jitc.macos-aarch64"
+    runner = copy / ".build" / "jit_runner.macos-aarch64"
+    must(jitc.is_file() and runner.is_file(), "empty-cache first run did not publish JIT tools")
+    must(os.access(jitc, os.X_OK) and os.access(runner, os.X_OK),
+         "published JIT tools are not executable")
+    must(temp_leftovers(copy / ".build") == [],
+         "empty-cache first run left temporary files", temp_leftovers(copy / ".build"))
+
+    # 3. Once prepared, strict mode runs under a sandbox that forbids all filesystem writes.
+    if shutil.which("sandbox-exec"):
+        deny = "(version 1)(allow default)(deny file-write*)"
+        rc = subprocess.run(["sandbox-exec", "-p", deny, str(cli), "run", "--jit", "--no-write", "probe.zcr"],
+                            cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+        must(rc.returncode == 42 and rc.stdout == b"cold ok\n" and rc.stderr == b"",
+             "prepared empty-cache strict run under sandbox failed", rc)
+
+    # 4. A failed rebuild must preserve an existing usable runner and leave no temp residue.
+    original_bytes = runner.read_bytes()
+    original_stat = runner.stat()
+    os.utime(runner, (0, 0))
+    fakebin = work / "fakebin"
+    fakebin.mkdir()
+    fake = fakebin / "clang"
+    fake.write_text("#!/bin/sh\nexit 1\n")
+    fake.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
+    failed = subprocess.run([str(cli), "prepare-jit"], cwd=copy, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    must(failed.returncode != 0, "failing JIT runner build unexpectedly succeeded", failed)
+    must(runner.read_bytes() == original_bytes, "failed rebuild damaged existing JIT runner")
+    must(temp_leftovers(copy / ".build") == [],
+         "failed rebuild left temporary files", temp_leftovers(copy / ".build"))
+    os.utime(runner, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    # Also verify a failure with no previous runner leaves no final product and no temp file.
+    runner.unlink()
+    failed2 = subprocess.run([str(cli), "prepare-jit"], cwd=copy, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+    must(failed2.returncode != 0 and not runner.exists(),
+         "failed first build published a partial runner", failed2)
+    must(temp_leftovers(copy / ".build") == [],
+         "failed first build left temporary files", temp_leftovers(copy / ".build"))
+    runner.write_bytes(original_bytes)
+    runner.chmod(0o755)
+    os.utime(runner, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+    ready = subprocess.run([str(cli), "prepare-jit"], cwd=copy,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    must(ready.returncode == 0 and runner.read_bytes() == original_bytes,
+         "restored JIT runner was not accepted as ready", ready)
+
+
+def test_concurrent_empty_cache_first_start(work):
+    copy = stage_checkout(work / "stage-concurrent")
+    cli = copy / "bin" / "zincar"
+    procs = []
+    for _ in range(4):
+        procs.append(subprocess.Popen([str(cli), "run", "--jit", "probe.zcr"],
+                                      cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
+    results = []
+    for p in procs:
+        out, err = p.communicate(timeout=240)
+        results.append((p.returncode, out, err))
+    for result in results:
+        must(result[0] == 42 and result[1] == b"cold ok\n" and result[2] == b"",
+             "concurrent empty-cache first start failed", result)
+    jitc = copy / ".build" / "jitc.macos-aarch64"
+    runner = copy / ".build" / "jit_runner.macos-aarch64"
+    must(jitc.is_file() and runner.is_file() and os.access(runner, os.X_OK),
+         "concurrent build did not publish complete JIT tools")
+    must(runner.stat().st_size > 0 and jitc.stat().st_size > 0,
+         "concurrent build published empty JIT tools")
+    finals = sorted(p.name for p in (copy / ".build").glob("*jit*"))
+    must(finals == ["jit_runner.macos-aarch64", "jitc.macos-aarch64"],
+         "concurrent build left extra JIT files", finals)
+    must(temp_leftovers(copy / ".build") == [],
+         "concurrent build left temporary files", temp_leftovers(copy / ".build"))
+    again = subprocess.run([str(cli), "run", "--jit", "--no-write", "probe.zcr"],
+                           cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    must(again.returncode == 42 and again.stdout == b"cold ok\n" and again.stderr == b"",
+         "concurrently published JIT tools are not usable", again)
 
 
 def main():
@@ -318,7 +455,11 @@ def main():
         test_errors(work)
         print("  ok unsupported/malformed clear errors")
         test_no_intermediate_artifacts(work)
-        print("  ok no intermediate files / no file writes")
+        print("  ok prepared --no-write: no file writes under sandbox")
+        test_empty_cache_contract_and_failure(work)
+        print("  ok empty cache: strict refusal / first build / failure preservation")
+        test_concurrent_empty_cache_first_start(work)
+        print("  ok concurrent empty-cache first start (4 processes)")
     print("JIT PASS")
 
 
