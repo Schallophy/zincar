@@ -183,13 +183,14 @@ def executable(path, data):
     path.chmod(0o755)
 
 
-def windows_runner(source):
+def windows_runner(source, *, exact_source=False):
     with tempfile.TemporaryDirectory(prefix="zincar-snapshot-jit-") as tmp:
         work = Path(tmp).resolve(strict=True)
         (work / "bin").mkdir()
         (work / "tools").mkdir()
         shutil.copy2(source / "tools/jit_windows.c", work / "tools/jit_windows.c")
-        return runpy.run_path(str(source / "tools/bootstrap.py"))["build_windows_jit"](work)
+        bootstrap = runpy.run_path(str(source / "tools/bootstrap.py")) if exact_source else BOOT
+        return bootstrap["build_windows_jit"](work)
 
 
 def install_pair(source, target, receipt, merge, *, windows_contract=False):
@@ -345,8 +346,8 @@ def windows_worker(argv):
 
 def windows_comparison(tested, lane, target, route, merge, receipt, cold):
     workers = runpy.run_path(str(ROOT / "tests/ci_snapshot_windows_workers.py"))
-    runner = timed(target, route, "snapshot", "runner-build", lambda: windows_runner(tested))
-    independent = timed(target, route, "control", "runner-oracle", lambda: windows_runner(tested))
+    runner = timed(target, route, "snapshot", "runner-build", lambda: windows_runner(tested, exact_source=True))
+    independent = timed(target, route, "control", "runner-oracle", lambda: windows_runner(tested, exact_source=True))
     if runner != independent:
         raise ValueError("Windows JIT launcher differs between independent exact-source builds")
     current = load_pair(receipt)
