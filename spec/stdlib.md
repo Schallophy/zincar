@@ -542,7 +542,7 @@ pub unsafe fn close(handle: i64) i64;  // legacy alias
 ## 17. Time (`std:time`)
 
 Import `"std:time"`. See the [time design](time.md) for the stage 1 range,
-clock domain, suspend behavior and the planned UTC and time zone contracts.
+clock domain, suspend behavior and the supported UTC/RFC 3339 profile.
 
 | API | Result |
 | --- | --- |
@@ -590,6 +590,41 @@ optimized LLVM builds. Windows LLVM and hosted C ABI syscalls are not
 supported by the compiler. The same fixtures emit IR using the platform's
 compiler and run under the Python IR interpreter. Intel macOS is opt-in,
 subject to the compiler's existing target and CI support.
+
+### UTC timestamps and RFC 3339
+
+The calendar API is separate from `Instant` and does not read a clock.
+Read or provide Unix seconds and nanoseconds as a pair; it is not a count
+of nanoseconds since the epoch. Supported dates span Gregorian years
+0000–9999, with up to nine fractional digits.
+
+```zincar
+pub struct Timestamp { seconds: i64, nanoseconds: i64 }
+pub enum TimestampResult { Ok(i64, i64), Error(i64, i64) }
+pub enum TimestampFormat { Written(i64), Need(i64), Error(i64) }
+
+pub fn timestamp_from_unix(seconds: i64, nanoseconds: i64) TimestampResult;
+pub fn parse_rfc3339(src: scoped []u8) TimestampResult;
+pub fn format_rfc3339(value: Timestamp, out: []mut u8) TimestampFormat;
+pub fn format_rfc3339_offset(value: Timestamp, offset_minutes: i64,
+                              out: []mut u8) TimestampFormat;
+```
+
+`Ok(seconds, nanoseconds)` carries checked components, e.g. match the
+parse result and pass `time::Timestamp { seconds: seconds, nanoseconds: ns }`
+to either formatter. `Error(code, pos)` uses a zero-based byte position
+(`-1` for Unix-constructor errors). Codes are `INVALID` (-22) for malformed
+text/fields, `TIMESTAMP_RANGE` (-34), `RFC3339_PRECISION` (-10001),
+`RFC3339_LEAP_SECOND` (-10002), and `RFC3339_UNKNOWN_OFFSET` (-10003).
+Negative Unix seconds are valid in `Ok`; never interpret them as errors.
+
+`Written(n)` returns the byte count, excluding any terminator (none is
+written). `Need(n)` returns the required size and leaves the whole
+destination unchanged, as does `Error(code)`. A caller-provided
+`[time::RFC3339_MAX_BYTES]u8` is large enough for every valid timestamp.
+UTC formatting uses `Z`; explicit fixed-offset formatting uses ±hh:mm.
+Leap seconds and unknown-offset `-00:00` are rejected. A fixed numerical
+offset is not a named time zone.
 
 ## 18. JSON (`std:json`)
 

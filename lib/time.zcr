@@ -138,3 +138,267 @@ pub fn sleep_for(delay: self::Duration) i64 {
     if (ns <= 0) { return ns; }
     return self::sleep_until(self::instant_result(self::checked_add(self::monotonic_ns(), ns)));
 }
+
+// Absolute time is separate from monotonic Instant. Seconds use floor division
+// at the epoch, so (-1, 999999999) is one nanosecond before it.
+pub struct Timestamp { seconds: i64, nanoseconds: i64 }
+pub enum TimestampResult { Ok(i64, i64), Error(i64, i64) }
+pub enum TimestampFormat { Written(i64), Need(i64), Error(i64) }
+
+pub const RFC3339_MAX_BYTES = 35;
+pub const TIMESTAMP_RANGE = -34;
+pub const TIMESTAMP_MIN_SECONDS = 0 - 62167219200;
+pub const TIMESTAMP_MAX_SECONDS = 253402300799;
+pub const RFC3339_PRECISION = -10001;
+pub const RFC3339_LEAP_SECOND = -10002;
+pub const RFC3339_UNKNOWN_OFFSET = -10003;
+
+const DAY_SECONDS = 86400;
+const EPOCH_DAYS = 719528;
+const GREGORIAN_ERA_DAYS = 146097;
+
+fn timestamp_valid(value: self::Timestamp) i64 {
+    if (value.nanoseconds < 0 || value.nanoseconds >= self::NS_PER_S) { return self::INVALID; }
+    if (value.seconds < self::TIMESTAMP_MIN_SECONDS || value.seconds > self::TIMESTAMP_MAX_SECONDS) { return self::TIMESTAMP_RANGE; }
+    return 0;
+}
+
+// The public record can also be constructed directly. Formatters validate it
+// at the boundary; no API silently carries, rounds, or truncates nanoseconds.
+pub fn timestamp_from_unix(seconds: i64, nanoseconds: i64) self::TimestampResult {
+    let value = self::Timestamp { seconds: seconds, nanoseconds: nanoseconds };
+    let status = self::timestamp_valid(value);
+    if (status != 0) { return self::TimestampResult.Error(status, -1); }
+    return self::TimestampResult.Ok(value.seconds, value.nanoseconds);
+}
+
+fn leap_year(year: i64) bool {
+    return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+}
+
+fn month_days(year: i64, month: i64) i64 {
+    if (month == 2) {
+        if (self::leap_year(year)) { return 29; }
+        return 28;
+    }
+    if (month == 4 || month == 6 || month == 9 || month == 11) { return 30; }
+    return 31;
+}
+
+// Days before January 1, counting from 0000-01-01; year 0 was a leap year.
+fn before_year(year: i64) i64 {
+    return 365 * year + (year + 3) / 4 - (year + 99) / 100 + (year + 399) / 400;
+}
+
+fn days_from_date(year: i64, month: i64, day: i64) i64 {
+    var days = self::before_year(year) + day - 1 - self::EPOCH_DAYS;
+    var m = 1;
+    while (m < month) {
+        days = days + self::month_days(year, m);
+        m = m + 1;
+    }
+    return days;
+}
+
+struct CalendarDate { year: i64, month: i64, day: i64 }
+
+fn date_from_days(unix_days: i64) self::CalendarDate {
+    let days = unix_days + self::EPOCH_DAYS;
+    let era = days / self::GREGORIAN_ERA_DAYS;
+    let doy = days % self::GREGORIAN_ERA_DAYS;
+    // Binary search within one 400-year era. Upper bound is exclusive,
+    // including on the last day of an era.
+    var lower = 0;
+    var upper = 400;
+    while (lower + 1 < upper) {
+        let mid = (lower + upper) / 2;
+        if (self::before_year(mid) <= doy) { lower = mid; }
+        else { upper = mid; }
+    }
+    let year = era * 400 + lower;
+    var rest = doy - self::before_year(lower);
+    var month = 1;
+    var span = self::month_days(year, month);
+    while (rest >= span) {
+        rest = rest - span;
+        month = month + 1;
+        span = self::month_days(year, month);
+    }
+    return self::CalendarDate { year: year, month: month, day: rest + 1 };
+}
+
+// Outside the input returns a non-ASCII sentinel. For fixed digit fields,
+// network bytes are accumulated only after validation, and -(position + 1)
+// records the first missing or non-digit byte.
+fn timestamp_byte(src: scoped []u8, at: i64) i64 {
+    if (at >= len(src)) { return -1; }
+    return src[at];
+}
+
+fn timestamp_digits(src: scoped []u8, pos: i64, n: i64) i64 {
+    var value = 0;
+    var i = 0;
+    while (i < n) {
+        let b = self::timestamp_byte(src, pos + i);
+        if (b < 48 || b > 57) { return 0 - (pos + i + 1); }
+        value = value * 10 + b - 48;
+        i = i + 1;
+    }
+    return value;
+}
+
+pub fn parse_rfc3339(src: scoped []u8) self::TimestampResult {
+    let year = self::timestamp_digits(src, 0, 4);
+    if (year < 0) { return self::TimestampResult.Error(self::INVALID, 0 - year - 1); }
+    if (self::timestamp_byte(src, 4) != 45) { return self::TimestampResult.Error(self::INVALID, 4); }
+    let month = self::timestamp_digits(src, 5, 2);
+    if (month < 0) { return self::TimestampResult.Error(self::INVALID, 0 - month - 1); }
+    if (month == 0 || month > 12) { return self::TimestampResult.Error(self::INVALID, 5); }
+    if (self::timestamp_byte(src, 7) != 45) { return self::TimestampResult.Error(self::INVALID, 7); }
+    let day = self::timestamp_digits(src, 8, 2);
+    if (day < 0) { return self::TimestampResult.Error(self::INVALID, 0 - day - 1); }
+    if (day == 0 || day > self::month_days(year, month)) { return self::TimestampResult.Error(self::INVALID, 8); }
+    let sep = self::timestamp_byte(src, 10);
+    if (sep != 84 && sep != 116) { return self::TimestampResult.Error(self::INVALID, 10); }
+    let hour = self::timestamp_digits(src, 11, 2);
+    if (hour < 0) { return self::TimestampResult.Error(self::INVALID, 0 - hour - 1); }
+    if (hour > 23) { return self::TimestampResult.Error(self::INVALID, 11); }
+    if (self::timestamp_byte(src, 13) != 58) { return self::TimestampResult.Error(self::INVALID, 13); }
+    let minute = self::timestamp_digits(src, 14, 2);
+    if (minute < 0) { return self::TimestampResult.Error(self::INVALID, 0 - minute - 1); }
+    if (minute > 59) { return self::TimestampResult.Error(self::INVALID, 14); }
+    if (self::timestamp_byte(src, 16) != 58) { return self::TimestampResult.Error(self::INVALID, 16); }
+    let second = self::timestamp_digits(src, 17, 2);
+    if (second < 0) { return self::TimestampResult.Error(self::INVALID, 0 - second - 1); }
+    if (second == 60) { return self::TimestampResult.Error(self::RFC3339_LEAP_SECOND, 17); }
+    if (second > 59) { return self::TimestampResult.Error(self::INVALID, 17); }
+
+    var pos = 19;
+    var ns = 0;
+    if (self::timestamp_byte(src, pos) == 46) {
+        pos = pos + 1;
+        let first = pos;
+        var b = self::timestamp_byte(src, pos);
+        while (b >= 48 && b <= 57) {
+            if (pos - first == 9) { return self::TimestampResult.Error(self::RFC3339_PRECISION, pos); }
+            ns = ns * 10 + b - 48;
+            pos = pos + 1;
+            b = self::timestamp_byte(src, pos);
+        }
+        if (pos == first) { return self::TimestampResult.Error(self::INVALID, pos); }
+        var remaining = 9 - (pos - first);
+        while (remaining > 0) {
+            ns = ns * 10;
+            remaining = remaining - 1;
+        }
+    }
+
+    let zone_at = pos;
+    let zone = self::timestamp_byte(src, pos);
+    var offset = 0;
+    if (zone == 90 || zone == 122) { pos = pos + 1; }
+    else {
+        if (zone != 43 && zone != 45) { return self::TimestampResult.Error(self::INVALID, pos); }
+        let zh = self::timestamp_digits(src, pos + 1, 2);
+        if (zh < 0) { return self::TimestampResult.Error(self::INVALID, 0 - zh - 1); }
+        if (zh > 23) { return self::TimestampResult.Error(self::INVALID, pos + 1); }
+        if (self::timestamp_byte(src, pos + 3) != 58) { return self::TimestampResult.Error(self::INVALID, pos + 3); }
+        let zm = self::timestamp_digits(src, pos + 4, 2);
+        if (zm < 0) { return self::TimestampResult.Error(self::INVALID, 0 - zm - 1); }
+        if (zm > 59) { return self::TimestampResult.Error(self::INVALID, pos + 4); }
+        offset = (zh * 60 + zm) * 60;
+        if (zone == 45) {
+            if (offset == 0) { return self::TimestampResult.Error(self::RFC3339_UNKNOWN_OFFSET, pos); }
+            offset = 0 - offset;
+        }
+        pos = pos + 6;
+    }
+    if (pos != len(src)) { return self::TimestampResult.Error(self::INVALID, pos); }
+    let utc = self::days_from_date(year, month, day) * self::DAY_SECONDS +
+              hour * 3600 + minute * 60 + second - offset;
+    if (utc < self::TIMESTAMP_MIN_SECONDS || utc > self::TIMESTAMP_MAX_SECONDS) {
+        return self::TimestampResult.Error(self::TIMESTAMP_RANGE, zone_at);
+    }
+    return self::TimestampResult.Ok(utc, ns);
+}
+
+fn timestamp_put_digits(out: []mut u8, at: i64, n: i64, value: i64) {
+    var p = at + n;
+    var v = value;
+    while (p > at) {
+        p = p - 1;
+        // v is nonnegative; the remainder always fits in ASCII.
+        let b: u8 = (v % 10) + 48;
+        out[p] = b;
+        v = v / 10;
+    }
+}
+
+fn timestamp_write(value: self::Timestamp, offset_minutes: i64, fixed: bool, out: []mut u8) self::TimestampFormat {
+    let status = self::timestamp_valid(value);
+    if (status != 0) { return self::TimestampFormat.Error(status); }
+    if (offset_minutes < -1439 || offset_minutes > 1439) { return self::TimestampFormat.Error(self::INVALID); }
+    // Bounds checked before any arithmetic (both factors are small enough).
+    let seconds = value.seconds + offset_minutes * 60;
+    if (seconds < self::TIMESTAMP_MIN_SECONDS || seconds > self::TIMESTAMP_MAX_SECONDS) {
+        return self::TimestampFormat.Error(self::TIMESTAMP_RANGE);
+    }
+    var fraction = value.nanoseconds;
+    var digits = 0;
+    if (fraction != 0) {
+        digits = 9;
+        while (fraction % 10 == 0) {
+            fraction = fraction / 10;
+            digits = digits - 1;
+        }
+    }
+    var required = 20;
+    if (fixed) { required = 25; }
+    if (digits != 0) { required = required + 1 + digits; }
+    if (len(out) < required) { return self::TimestampFormat.Need(required); }
+
+    var days = seconds / self::DAY_SECONDS;
+    var rest = seconds % self::DAY_SECONDS;
+    if (rest < 0) {
+        days = days - 1;
+        rest = rest + self::DAY_SECONDS;
+    }
+    let date = self::date_from_days(days);
+    self::timestamp_put_digits(out, 0, 4, date.year);
+    out[4] = 45;
+    self::timestamp_put_digits(out, 5, 2, date.month);
+    out[7] = 45;
+    self::timestamp_put_digits(out, 8, 2, date.day);
+    out[10] = 84;
+    self::timestamp_put_digits(out, 11, 2, rest / 3600);
+    out[13] = 58;
+    self::timestamp_put_digits(out, 14, 2, (rest / 60) % 60);
+    out[16] = 58;
+    self::timestamp_put_digits(out, 17, 2, rest % 60);
+    var zone = 19;
+    if (digits != 0) {
+        out[19] = 46;
+        self::timestamp_put_digits(out, 20, digits, fraction);
+        zone = 20 + digits;
+    }
+    if (fixed) {
+        var offset = offset_minutes;
+        out[zone] = 43;
+        if (offset < 0) {
+            out[zone] = 45;
+            offset = 0 - offset;
+        }
+        self::timestamp_put_digits(out, zone + 1, 2, offset / 60);
+        out[zone + 3] = 58;
+        self::timestamp_put_digits(out, zone + 4, 2, offset % 60);
+    } else { out[zone] = 90; }
+    return self::TimestampFormat.Written(required);
+}
+
+pub fn format_rfc3339(value: self::Timestamp, out: []mut u8) self::TimestampFormat {
+    return self::timestamp_write(value, 0, false, out);
+}
+
+pub fn format_rfc3339_offset(value: self::Timestamp, offset_minutes: i64, out: []mut u8) self::TimestampFormat {
+    return self::timestamp_write(value, offset_minutes, true, out);
+}
