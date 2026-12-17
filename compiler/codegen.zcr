@@ -1505,7 +1505,12 @@ fn find_var_raw(g, p, n) {
 
 fn find_var(g, p, n) {
     let b = find_var_raw(g, p, n);
-    if (b && get64(b + 48) == OWN_FILE_TAG) { g_fail(g, get64(g + 176), "file owner cannot be copied, passed or returned"); }
+    if (b && get64(b + 48) == OWN_FILE_TAG) {
+        if (get64(get64(b + 56) + 16) & 4) {
+            g_fail(g, get64(g + 176), "borrowed file cannot be copied, passed by value, stored or returned");
+        }
+        g_fail(g, get64(g + 176), "file owner cannot be copied, passed or returned");
+    }
     if (b && get64(b + 48) == OWN_BYTE_TAG) {
         g_fail_name(g, get64(g + 176), "owned bytes ", p, n,
             " may only be named directly by owned-byte operations");
@@ -2035,6 +2040,10 @@ fn tc_check_arg(g, e, pn, a, idx) i64 {
 // Slot 0 is reserved only for caller-owned aggregate returns. Slices
 // occupy two argument slots. An immutable enum uses one opaque address.
 fn gen_borrow_arg(g, a, pn, base, slot, line) {
+    if (file_borrow_param(n_blob(pn))) {
+        put64(base + slot * 8, gen_file_borrow_arg(g, a, n_blob(pn), line));
+        return 1;
+    }
     if (n_blob(pn) == PARAM_BORROW_BYTES) {
         if (n_kind(a) != AST_BORROW_MUT) {
             g_fail(g, line, "owned byte borrow requires a mutable borrow argument (write mut owner)");
@@ -4682,6 +4691,9 @@ fn gen_concrete_fn(g, sig) {
             let state = owner_state(g, 2, i, OWN_BYTE_BORROWED);
             declare(g, n_name(pn), n_namelen(pn), 0, 0, -1, 0, OWN_BYTE_TAG, state);
             i = i + 1;
+        } else if (file_borrow_param(n_blob(pn))) {
+            declare_file_borrow(g, pn, i);
+            i = i + 1;
         } else if (n_blob(pn) == PARAM_BORROW_MUT) {
             declare(g, n_name(pn), n_namelen(pn), 2, i, -1, tc, BORROW_MUT_BINDING, 0);
             i = i + 1;
@@ -4761,7 +4773,7 @@ fn borrow_check_decl(g, f) {
         if (n_blob(pn) == PARAM_SCOPED_BYTES && (n_kind(f) != 2 || fn_is_unsafe(f) || n_extra(pn) != 261)) {
             g_fail(g, n_line(pn), "scoped byte view requires an ordinary safe Zincar function");
         }
-        if (n_blob(pn) == PARAM_BORROW_MUT || n_blob(pn) == PARAM_BORROW_BYTES) {
+        if (n_blob(pn) == PARAM_BORROW_MUT || n_blob(pn) == PARAM_BORROW_BYTES || file_borrow_param(n_blob(pn))) {
             if (n_kind(f) != 2 || fn_is_unsafe(f)) {
                 g_fail(g, n_line(pn), "mutable borrow parameters require an ordinary safe Zincar function");
             }
