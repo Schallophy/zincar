@@ -1588,7 +1588,7 @@ fn borrow_owner(g, arg, line) {
 fn call_has_borrow_arg(e) {
     var a = n_child(e);
     while (a != 0) {
-        if (n_kind(a) == AST_BORROW_MUT || is_bytes_view(a)) { return 1; }
+        if (n_kind(a) == AST_BORROW_MUT || is_bytes_view(a) || is_argv_view(a)) { return 1; }
         a = n_sib(a);
     }
     return 0;
@@ -1626,6 +1626,10 @@ fn scoped_bytes_expr(g, e) {
     if (n_kind(x) != 15) { return 0; }
     let b = find_var_raw(g, n_name(x), n_namelen(x));
     return b && get8(GFRM(g) + frame_index(g, b)) == 3;
+}
+
+fn is_argv_view(e) {
+    return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "argv_view", 9);
 }
 
 fn is_bytes_view(e) {
@@ -1919,6 +1923,7 @@ fn op_of(p, n) {
 fn builtin_meta(p, n) {
     if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12) ||
         name_is(p, n, "f64_to_bits", 11) || name_is(p, n, "i64_from_f64", 12)) { return 4; }
+    if (name_is(p, n, "argv_view", 9)) { return 4; }
     if (name_is(p, n, "__zcr_args_snapshot", 19)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
@@ -2085,7 +2090,8 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
         } else if (tc_is_slice(n_extra(pn))) {
             var pr = 0;
             if (n_blob(pn) == PARAM_SCOPED_BYTES) {
-                if (is_bytes_view(a)) {
+                if (is_argv_view(a)) { pr = gen_argv_view(g, a); }
+                else if (is_bytes_view(a)) {
                     if (n_kids(a) != 1) { g_fail(g, n_line(a), "bytes_view expects one named local owner"); }
                     let b = owner_named(g, n_child(a), n_line(a));
                     borrow_push(g, b, n_line(a), 1);
@@ -2290,7 +2296,7 @@ fn gen_slice_checked(g, e, line, dst, scoped) {
 // An expression that is expected to be []T → (ptr, len). wantw is the target element width in bytes.
 // A view preserves the element count, so all sources (including calls) must match the stride.
 fn gen_slice_operand(g, e, line, wantw) {
-    if (scoped_bytes_expr(g, e) || is_bytes_view(e)) {
+    if (scoped_bytes_expr(g, e) || is_bytes_view(e) || is_argv_view(e)) {
         g_fail(g, line, "scoped byte view must not escape; use a scoped []u8 parameter");
     }
     return gen_read_slice(g, e, line, wantw);
@@ -2529,7 +2535,7 @@ fn gen_len(g, e, line) {
 fn gen_ptr(g, e, line) {
     require_unsafe(g, line, "ptr");
     let a = n_kid(e, 0);
-    if (scoped_bytes_expr(g, a) || is_bytes_view(a)) {
+    if (scoped_bytes_expr(g, a) || is_bytes_view(a) || is_argv_view(a)) {
         g_fail(g, line, "cannot extract an address from a scoped byte view");
     }
     let at = expr_type(g, a);
@@ -2877,7 +2883,42 @@ fn gen_fp(g, e) {
     return fp_value(g, 31 + op_of(n_name(e), n_namelen(e)), a, b);
 }
 
+fn gen_args_snapshot(g) {
+    let h = GH(g);
+    let sym = startup_args_name(h);
+    if (data_find(h, sym) == 0) { data_new(h, sym, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16); }
+    let t = new_tmp(g);
+    emit_global(g, t, sym);
+    return vnew(g, 1, t);
+}
+
+// Only a valid process argument supplies the read-only view. Validate
+// the ordinal before reading the pointer table; scan, never copy, its bytes.
+fn gen_argv_view(g, e) {
+    let line = n_line(e);
+    let a = n_child(e);
+    if (n_kids(e) != 1 || expr_type(g, a) != 4) {
+        g_fail(g, line, "argv_view expects one i64 argument");
+    }
+    let idx = gen_expr(g, a);
+    let snapshot = gen_args_snapshot(g);
+    let count = new_tmp(g);
+    emit_load(g, count, snapshot, 0, 8);
+    gen_bounds_check_v(g, idx, vnew(g, 1, count), line);
+    let argv = new_tmp(g);
+    emit_load(g, argv, snapshot, 8, 8);
+    let off = new_tmp(g);
+    emit_binop(g, off, 3, idx, vnew(g, 0, 8));
+    let slot = new_tmp(g);
+    emit_binop(g, slot, 1, vnew(g, 1, argv), vnew(g, 1, off));
+    let addr = new_tmp(g);
+    emit_load(g, addr, vnew(g, 1, slot), 0, 8);
+    let n = gen_strlen_of(g, vnew(g, 1, addr));
+    return vpair(g, 1, addr, VT(n), VN(n));
+}
+
 fn gen_call(g, e, want_dst) {
+    if (is_argv_view(e)) { g_fail(g, n_line(e), "argv_view requires a direct scoped []u8 argument"); }
     if (is_bytes_view(e)) {
         g_fail(g, n_line(e), "bytes_view is only valid as a direct argument to a scoped []u8 parameter");
     }
@@ -2911,14 +2952,7 @@ fn gen_call(g, e, want_dst) {
         if (bi_has_ret(p, n) == 0 && want_dst != 0) {
             g_fail_name(g, line, "", p, n, " has no return value, cannot be used in an expression");
         }
-        if (name_is(p, n, "__zcr_args_snapshot", 19)) {
-            let h = GH(g);
-            let sym = startup_args_name(h);
-            if (data_find(h, sym) == 0) { data_new(h, sym, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16); }
-            let t = new_tmp(g);
-            emit_global(g, t, sym);
-            return vnew(g, 1, t);
-        }
+        if (name_is(p, n, "__zcr_args_snapshot", 19)) { return gen_args_snapshot(g); }
         if (name_is(p, n, "panic", 5)) {
             return gen_panic(g, e, line);
         }
