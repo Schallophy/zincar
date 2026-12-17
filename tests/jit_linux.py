@@ -3,6 +3,7 @@
 import argparse
 import ctypes
 import errno
+import json
 import os
 from pathlib import Path
 import shutil
@@ -15,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def write_denied(argv):
-    # Linux x86-64 Landlock ABI. No rules means filesystem mutations are
+    # Linux Landlock ABI (syscall numbers shared by x86-64 and AArch64). No rules means filesystem mutations are
     # denied outside anonymous objects, including attempts to write elsewhere
     # than the source/install tree. Support older Landlock ABIs explicitly.
     libc = ctypes.CDLL(None, use_errno=True)
@@ -57,9 +58,13 @@ def main(argv):
     parser.add_argument("--installed-root", type=Path,
                         help="disposable source-installed checkout to reuse instead of reinstalling")
     args = parser.parse_args(argv)
-    if platform.system() != "Linux" or platform.machine() != "x86_64":
-        print("SKIP: native installed Linux JIT test needs Linux x86-64")
+    machine = platform.machine()
+    target = {"x86_64": "linux-x86_64", "aarch64": "linux-aarch64"}.get(machine)
+    if platform.system() != "Linux" or target is None:
+        print("SKIP: native installed Linux JIT test needs Linux x86-64 or AArch64")
         return
+    if target == "linux-aarch64" and args.installed_root is None:
+        parser.error("AArch64 needs --installed-root with verified cross-installed tools")
     existing = runpy.run_path(str(ROOT / "tests/jit.py"))
     run = existing["run"]
     must = existing["must"]
@@ -120,18 +125,22 @@ def main(argv):
             must(invalid.returncode == 2 and b"JIT" in invalid.stderr, "invalid JIT option", invalid)
         manifest = installed / ".build/jit-linux-tools.json"
         saved = manifest.read_bytes()
-        manifest.write_text("{}", encoding="utf-8")
+        manifest_obj = json.loads(saved)
+        must(manifest_obj["target"] == target, "installation is for the wrong architecture")
+        manifest_obj["target"] = "linux-aarch64" if target == "linux-x86_64" else "linux-x86_64"
+        foreign_manifest = json.dumps(manifest_obj)
+        manifest.write_text(foreign_manifest, encoding="utf-8")
         stale = run([cli, "run", script.name], cwd=isolated)
         must(stale.returncode == 1 and b"version mismatch" in stale.stderr,
              "mismatched installed tools must be rejected", stale)
-        must(manifest.read_bytes() == b"{}", "failed run silently repaired install")
+        must(manifest.read_text(encoding="utf-8") == foreign_manifest, "failed run silently repaired install")
         manifest.write_bytes(saved)
         # These common native fixtures compare exact argv, all byte values,
         # checked execution, fault/exit, and interactive SIGINT behavior.
         existing["test_safe_option"](work, installed)
         existing["test_arguments_and_binary_stdio"](work, installed)
         existing["test_compile_error_crash_ctrl_c"](work, installed)
-    print("INSTALLED LINUX JIT PASS")
+    print(f"INSTALLED LINUX JIT PASS ({target})")
 
 
 if __name__ == "__main__":
