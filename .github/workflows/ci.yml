@@ -10,6 +10,11 @@ on:
         description: Compare an ephemeral frozen anchor with cold source on supported native hosts (not Intel macOS)
         type: boolean
         default: false
+      windows_phase_trial:
+        description: Measure Windows cold and installed validation on one runner, without caching
+        type: choice
+        options: ['off', serial, parallel]
+        default: 'off'
 
 permissions:
   contents: read
@@ -179,6 +184,7 @@ jobs:
           python -I -B tests/anchor_artifact.py
 
       - name: Cold source bootstrap (discard all outputs)
+        if: ${{ env.CI_TARGET != 'windows-x86_64' || github.event_name != 'workflow_dispatch' || (inputs.windows_phase_trial != 'serial' && inputs.windows_phase_trial != 'parallel') }}
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
 
@@ -239,8 +245,21 @@ jobs:
           fi
 
       - name: Clean source install, native core, CLI and supported JIT
+        if: ${{ env.CI_TARGET != 'windows-x86_64' || github.event_name != 'workflow_dispatch' || (inputs.windows_phase_trial != 'serial' && inputs.windows_phase_trial != 'parallel') }}
         working-directory: installed-source
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
+
+      - name: Validate Windows phase overlap and process cleanup
+        if: ${{ env.CI_TARGET == 'windows-x86_64' && github.event_name == 'workflow_dispatch' && (inputs.windows_phase_trial == 'serial' || inputs.windows_phase_trial == 'parallel') }}
+        working-directory: installed-source
+        run: python -I -B tests/ci_windows_phases_test.py
+
+      - name: Measure the same Windows CI phases without sharing tools
+        if: ${{ env.CI_TARGET == 'windows-x86_64' && github.event_name == 'workflow_dispatch' && (inputs.windows_phase_trial == 'serial' || inputs.windows_phase_trial == 'parallel') }}
+        working-directory: installed-source
+        env:
+          PHASE_MODE: ${{ inputs.windows_phase_trial }}
+        run: python -I -B tests/ci_windows_phases.py "$env:PHASE_MODE" ../cold-source .
 
       - name: Check out source in strict-source
         if: ${{ runner.os != 'Windows' }}

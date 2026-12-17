@@ -192,3 +192,23 @@ leave it idle. Logs report initial installation, both lanes and recovery
 separately. Set `ZINCAR_WINDOWS_INSTALL_SERIAL=1` to run the same groups
 and recovery in order for comparison; ordinary CI runs only the parallel
 version.
+
+### Windows cold/install overlap trial
+
+On a hosted Windows runner, both phases build from source: the cold bootstrap
+starts from the frozen seed and discards its outputs, and the installation check
+owns its separate staged tree, native tests, and recovery. The regular CI job
+runs both phases serially, unchanged. An opt-in **Zincar CI** manual run with
+`windows_phase_trial=serial` or `parallel` measures the same two commands under
+the same supervisor; keep the frozen-anchor comparison disabled for timing.
+There is no cross-phase artifact reuse, upload, cache, or new required check.
+
+Use the same candidate revision, Windows runner image and Python version;
+interleave at least three hosted runs per mode. Compare the phase worker's
+`WINDOWS PHASES PASS` wall clock separately from complete Windows job time
+and queueing. Both native phase outputs must confirm cold and original
+installation/recovery coverage. A failed child or timeout fails the trial and
+terminates its peer and descendants. The Windows-only cleanup test proves a
+running subprocess cannot survive the failure. Keep ordinary CI serial until
+hosted comparisons show a material improvement without flaky cleanup or
+outsized contention; a local fixture test is not a Windows performance result.
