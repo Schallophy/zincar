@@ -1,0 +1,59 @@
+name: Windows ARM64 source-compiler AOT pilot
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-arm64-aot-pilot.yml'
+      - 'tests/windows_arm64_aot.py'
+      - 'tests/fixtures/windows-arm64-aot.zcr'
+
+permissions:
+  contents: read
+
+jobs:
+  cross-build:
+    name: Cross-build with the live Zincar source compiler
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Require an LLVM assembler/linker on the build host
+        run: |
+          if ! command -v clang || ! command -v lld-link; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang lld
+          fi
+          clang --version
+          lld-link --version
+      - run: python -I -B tests/windows_arm64_aot.py build .build/windows-arm64-aot
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-arm64-aot
+          path: .build/windows-arm64-aot/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  native-run:
+    name: Execute source-compiled PE on Windows ARM64
+    needs: cross-build
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          architecture: arm64
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-arm64-aot
+          path: aot
+      - run: python -I -B tests/windows_arm64_aot.py native aot

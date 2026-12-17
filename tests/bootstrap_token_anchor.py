@@ -1,4 +1,4 @@
-"""Verify the fixed-to-dynamic lexer boundary on the native target."""
+"""Verify the frozen source transition to a dynamic lexer and AST on the native target."""
 import os
 from pathlib import Path
 import re
@@ -11,6 +11,15 @@ OLD = "2026.12.16-af4dba5"
 DYNAMIC = "2026.12.17-4a819fd"
 OLD_LIMIT = 163_840
 HISTORICAL_REFERENCE = 167_936
+OLD_AST_LIMIT = 98_304
+
+
+def capacity(output):
+    count, bound = rb"[0-9]+", rb"(?:[0-9]+|-)"
+    layout = rb" ".join([count, bound] * 4) + rb"\r?\n"
+    if not re.fullmatch(layout, output):
+        raise ValueError(f"unexpected anchor capacity report: {output!r}")
+    return tuple(None if field == b"-" else int(field) for field in output.split())
 
 
 def verify(root, target, previous, dynamic, assembler):
@@ -28,12 +37,6 @@ def verify(root, target, previous, dynamic, assembler):
                              f"{result.stdout[-500:]!r} {result.stderr[-1000:]!r}")
         return result.stdout
 
-    def tokens(output):
-        # Expanded-byte and lexer limits are "-" for this frozen dynamic anchor.
-        if not re.fullmatch(rb"[0-9]+ - [0-9]+ - [0-9]+ (?:[0-9]+|-) [0-9]+ [0-9]+\r?\n", output):
-            raise ValueError(f"unexpected dynamic anchor capacity report: {output!r}")
-        return int(output.split()[2])
-
     chain = next(row.split()[2:] for row in (root / "bootstrap.lock").read_text(
         encoding="utf-8").splitlines() if row.startswith("chain = "))
     index = chain.index(DYNAMIC)
@@ -43,7 +46,21 @@ def verify(root, target, previous, dynamic, assembler):
     with tempfile.TemporaryDirectory(prefix="zincar-token-anchor-", dir=root) as tmp:
         work = Path(tmp)
         shutil.copytree(snapshot, work, dirs_exist_ok=True)
-        base = tokens(run(dynamic, source, flag, "--capacity-usage", cwd=work))
+        # Measure this actual bounded build from each exact end of the
+        # immutable transition. The 10% reserve belongs to its input,
+        # not arbitrary future sources compiled by a growable AST.
+        bounded = capacity(run(previous, source, flag, "--capacity-usage", cwd=work))
+        growing = capacity(run(dynamic, source, flag, "--capacity-usage", cwd=work))
+        if (bounded[5] != OLD_AST_LIMIT or bounded[1] is None or bounded[3] != OLD_LIMIT
+                or growing[5] is not None or bounded[4] != growing[4]):
+            raise ValueError(f"unexpected historical AST transition: {bounded} -> {growing}")
+        ast_used, ast_limit = bounded[4:6]
+        if not 0 < ast_used < ast_limit or ast_limit - ast_used < ast_limit // 10:
+            raise ValueError(f"bounded bootstrap step exceeds AST headroom: {ast_used}/{ast_limit}")
+        print(f"Bootstrap {OLD} -> {DYNAMIC}: AST {ast_used}/{ast_limit} "
+              f"({ast_limit - ast_used} free), successor is dynamic", flush=True)
+
+        base = growing[2]
         if not 0 < base < OLD_LIMIT or HISTORICAL_REFERENCE - base < HISTORICAL_REFERENCE // 10:
             raise ValueError(f"bounded bootstrap step exceeds token headroom: {base}")
         print(f"Bootstrap {OLD} -> {DYNAMIC}: {base} tokens, "
@@ -54,7 +71,7 @@ def verify(root, target, previous, dynamic, assembler):
         count = (OLD_LIMIT - base) // 2 + 32
         with (work / source).open("ab") as f:
             f.write(b"\nfn token_capacity_fixture() {\n" + b"0;\n" * count + b"return 0;\n}\n")
-        measured = tokens(run(dynamic, source, flag, "--capacity-usage", cwd=work))
+        measured = capacity(run(dynamic, source, flag, "--capacity-usage", cwd=work))[2]
         if measured <= OLD_LIMIT:
             raise ValueError(f"fixture did not cross the old lexer boundary: {measured}")
         old = subprocess.run([str(previous), source, flag, stack], cwd=work, env=env,
@@ -75,6 +92,38 @@ def verify(root, target, previous, dynamic, assembler):
         run(probe, cwd=work, expect=42)
         print(f"Bootstrap token boundary: {measured} tokens; old anchor rejected, "
               "dynamic anchor built a successor which compiled a working probe", flush=True)
+
+        # Keep source and lexer comfortably below the OLD ceilings so a
+        # rejection cannot be mistaken for an AST-boundary witness. Bound
+        # each expression and each function too: neither deep recursion nor
+        # a per-function limit should determine the result.
+        ast_name = "ast-capacity-fixture.zcr"
+        term = b"+".join([b"0"] * 128) + b";\n"
+        functions = b"".join(f"fn ast_probe{i}() i64 {{\n".encode("ascii")
+                             + term * 4 + b"return 0;\n}\n" for i in range(98))
+        (work / ast_name).write_bytes(functions + b"fn main() i64 { return 42; }\n")
+        ast_stats = capacity(run(dynamic, ast_name, flag, "--capacity-usage", cwd=work))
+        if not (ast_stats[4] > OLD_AST_LIMIT and ast_stats[5] is None
+                and 0 < ast_stats[2] < OLD_LIMIT
+                and 0 < ast_stats[0] < bounded[1]):
+            raise ValueError(f"fixture did not isolate the old AST boundary: {ast_stats}")
+        argv = (ast_name, flag, stack, "--opt")
+        old_ast = subprocess.run([str(previous), *argv], cwd=work, env=env,
+                                 capture_output=True, timeout=120)
+        if (old_ast.returncode <= 0 or old_ast.stdout
+                or f"Too many AST nodes (limit {OLD_AST_LIMIT})".encode("ascii") not in old_ast.stderr):
+            raise ValueError(f"old anchor did not report its AST limit: exit={old_ast.returncode}, "
+                             f"{old_ast.stderr[-1000:]!r}")
+        # Optimization runs only after parsing/lowering all the AST nodes.
+        # It discards the unused functions and keeps the executable tiny.
+        (work / "ast-probe.s").write_bytes(run(dynamic, *argv, cwd=work))
+        ast_probe = work / ("ast-probe" + suffix)
+        ast_probe.write_bytes(run(assembler, "ast-probe.s", flag, cwd=work))
+        ast_probe.chmod(0o755)
+        run(ast_probe, cwd=work, expect=42)
+        print(f"Bootstrap AST boundary: {ast_stats[4]} nodes, {ast_stats[2]} tokens, "
+              f"{ast_stats[0]} bytes; old anchor rejected, dynamic anchor built a "
+              "native program that returned 42", flush=True)
 
 
 if __name__ == "__main__":

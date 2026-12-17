@@ -59,9 +59,9 @@ def python_for_seed():
     return None
 
 
-def stage_sources(work, windows=False):
+def stage_sources(work, windows=False, source_root=None):
     """Copy the bootstrap inputs, never a cached tool, wheel, dylib or bytecode."""
-    root = Path(ROOT).resolve()
+    root = Path(source_root or ROOT).resolve()
     files = [root / name for name in (
         "tools/tool_policy.py",
         "tools/jit_tools.py", "tools/jit_linux.py",
@@ -94,7 +94,7 @@ def stage_sources(work, windows=False):
         dest = work / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    verify = runpy.run_path(str(work / "tools/anchor_audit.py"))["verify"]
+    verify = runpy.run_path(str(Path(ROOT) / "tools/anchor_audit.py"))["verify"]
     verify(work.resolve())
     print(f"Cold bootstrap: {len(files)} text inputs, no cached tools", flush=True)
     print(f"Bootstrap input size: {text_bytes} bytes", file=sys.stderr, flush=True)
@@ -169,11 +169,11 @@ def build_windows_jit(work):
     return out.read_bytes()
 
 
-def windows_bootstrap(install):
+def windows_bootstrap(install, *, source_root=None, result=None):
     """Always rebuild from staged text, even when the same pair is installed."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp)
-        stage_sources(work, windows=True)
+        stage_sources(work, windows=True, source_root=source_root)
         system = Path(os.environ["SystemRoot"])
         system32 = system / "System32"
         env = {"SystemRoot": str(system), "PATH": str(system32),
@@ -185,6 +185,7 @@ def windows_bootstrap(install):
             compiler = (work / "bin/zincar1.exe").read_bytes()
             assembler = (work / "bin/zincar-as.exe").read_bytes()
             runner = build_windows_jit(work)
+        copy_current(result, work / "bin/zincar1.exe", work / "bin/zincar-as.exe")
     if install:
         cache = Path(ROOT).resolve() / ".build/windows-x86_64"
         release = publish_windows(cache, compiler, assembler, runner)
@@ -194,11 +195,17 @@ def windows_bootstrap(install):
     return 0
 
 
-def cold_bootstrap(target):
+def copy_current(result, compiler, assembler):
+    if result is not None:
+        shutil.copyfile(compiler, result / "compiler")
+        shutil.copyfile(assembler, result / "assembler")
+
+
+def cold_bootstrap(target, *, source_root=None, result=None):
     """Audit the working sources, leaving the caller's build products untouched."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp)
-        stage_sources(work)
+        stage_sources(work, source_root=source_root)
         # In particular, never inherit a PYTHONPATH pointing at the working tree,
         # BOOTSTRAP_DIR pointing at a warm cache, or a compiler on the user's PATH.
         env = {"PY": sys.executable, "PATH": os.defpath,
@@ -238,22 +245,33 @@ def cold_bootstrap(target):
             subprocess.run([sys.executable, "-I", "-B", "tools/" + gate, target,
                             str(trust / "zincar3"), str(trust / "zincar-as")],
                            cwd=work, env=env, check=True)
+        copy_current(result, trust / "zincar3", trust / "zincar-as")
     print(f"Cold bootstrap passed ({target}); scratch products discarded")
     return 0
 
 
 def install_jit_tools(root, target, c1, asm):
-    """Build and install the version-paired macOS arm64 JIT tools during source installation."""
-    if target != "macos-aarch64":
+    """Build and install version-paired macOS JIT tools during source installation."""
+    if target not in ("macos-aarch64", "macos-x86_64"):
         return
     root = Path(root)
     cache = root / ".build"
     jt = runpy.run_path(str(root / "tools/jit_tools.py"))
     clang = shutil.which("clang") or shutil.which("cc")
     if not clang:
-        raise RuntimeError("macOS arm64 JIT installation requires clang to build tools/jit_runner.c")
+        raise RuntimeError("macOS JIT installation requires clang to build its runner")
     stack = runpy.run_path(str(root / "tools/tool_policy.py"))["COMPILER_STACK"]
     os.makedirs(cache, exist_ok=True)
+    if target == "macos-x86_64":
+        with tempfile.TemporaryDirectory(prefix=".jit-install-", dir=cache) as scratch:
+            runner = Path(scratch) / jt["INTEL_RUNNER"]
+            subprocess.run([clang, "-arch", "x86_64", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-o", str(runner), str(root / "tools/jit_macos_intel.c")],
+                           cwd=root, check=True)
+            os.replace(runner, cache / jt["INTEL_RUNNER"])
+        jt["write_manifest"](root, cache, target)
+        print("Installed Intel JIT runner:", cache / jt["INTEL_RUNNER"])
+        return
     with tempfile.TemporaryDirectory(prefix=".jit-install-", dir=cache) as scratch:
         tmp = Path(scratch)
         cas = tmp / "jitc.cas"
@@ -293,6 +311,10 @@ def main(argv):
     install = argv == ["--install"]
 
     target = host_target()
+    if (platform.system(), platform.machine()) == ("Linux", "aarch64"):
+        sys.stderr.write("Linux AArch64 source bootstrap is not implemented; provision a verified "
+                         "cross-built package with python3 tools/jit_linux.py --install-cross PACKAGE.\n")
+        return 2
     if not target:
         sys.stderr.write("Unsupported host: %s/%s\n" % (platform.system(), platform.machine()))
         return 2
@@ -346,14 +368,14 @@ def main(argv):
         shutil.copy(os.path.join(out, "zincar-as"), asm)
         os.chmod(asm, 0o755)
         print("Installed to %s / %s" % (c1, asm))
-        if target in ("linux-x86_64", "macos-aarch64"):
+        if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
             try:
                 if target == "linux-x86_64":
                     linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
                     linux_jit["write_manifest"](ROOT, Path(c1).parent)
                 else:
                     install_jit_tools(ROOT, target, c1, asm)
-            except (OSError, RuntimeError) as exc:
+            except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
                 sys.stderr.write("bootstrap --install failed: %s\n" % exc)
                 return 1
     return 0
