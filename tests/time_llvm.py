@@ -34,6 +34,10 @@ def main():
                 subprocess.run(cmd, cwd=ROOT, check=True, timeout=120)
                 duration["run"]([exe], work, None, actual_clock)
                 print(f"STD TIME LLVM PASS: {name} {source.name}", flush=True)
+            cmd[2] = "tests/fixtures/time_timestamp.zcr"
+            subprocess.run(cmd, cwd=ROOT, check=True, timeout=120)
+            duration["run"]([exe], work, None, False)
+            print(f"STD TIME LLVM PASS: {name} time_timestamp.zcr", flush=True)
     return 0
 
 
