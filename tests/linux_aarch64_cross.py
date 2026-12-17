@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import platform
+import runpy
 import struct
 import subprocess
 import tempfile
@@ -111,6 +112,8 @@ def package(directory):
         assert not (Path(tmp) / "bad").exists()
 
     (directory / "manifest.json").write_text(json.dumps(hashes(directory), sort_keys=True))
+    jit = runpy.run_path(str(ROOT / "tools/jit_linux.py"))
+    jit["write_manifest"](ROOT, directory, "linux-aarch64")
     print("Linux AArch64 cross-build PASS (ELF only; native execution is a separate test)")
 
 
