@@ -530,6 +530,28 @@ class Tools:
             os.replace(image, product)
         return product
 
+    def ensure_jit_compiler(self):
+        """Build the standalone JIT frontend/backend/encoder tool beside the other cached tools."""
+        if self.target != "macos-aarch64":
+            sys.stderr.write("zincar: --jit is only implemented on macOS arm64\n")
+            sys.exit(2)
+        source = os.path.join(ROOT, "compiler", "jitc.zcr")
+        product = os.path.join(CACHE, "jitc.macos-aarch64")
+        deps = max(newest([os.path.join(ROOT, "compiler")], ".zcr"),
+                   os.path.getmtime(self.c1), os.path.getmtime(self.asm))
+        if os.path.exists(product) and os.path.getmtime(product) >= deps:
+            return product
+        with tempfile.TemporaryDirectory(prefix="jitc-", dir=CACHE) as scratch:
+            cas = os.path.join(scratch, "jitc.cas")
+            with open(cas, "wb") as fh:
+                rc = run([self.c1, source, "--target=" + self.target, "--opt",
+                          tool_policy()["COMPILER_STACK"]], stdout=fh)
+            image = os.path.join(scratch, "jitc")
+            if rc != 0 or self.assemble_to(cas, image) != 0:
+                sys.exit(1)
+            os.replace(image, product)
+        return product
+
     def ensure_jit_runner(self):
         """Build the macOS arm64 MAP_JIT execution host once, beside the other cached tools."""
         if self.target != "macos-aarch64":
@@ -1120,8 +1142,9 @@ def main(argv):
             if stack_guard:
                 sys.stderr.write("zincar: --jit does not support --stack-guard\n")
                 sys.exit(2)
+            jitc = tools.ensure_jit_compiler()
             runner = tools.ensure_jit_runner()
-            run_argv = [runner, tools.c1, src, stdlib_arg(), source_cwd] + flags + ["--"] + prog_args
+            run_argv = [runner, jitc, src, stdlib_arg(), source_cwd] + flags + ["--"] + prog_args
             child = None
             try:
                 child = subprocess.Popen(run_argv)

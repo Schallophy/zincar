@@ -821,12 +821,12 @@ With `-o -`, the wrapper streams the driver's temporary image to stdout.
 Native `bin/zincar run` uses the same driver before executing the image with the supplied arguments.
 
 On macOS arm64, `bin/zincar run --jit [file] -- [args...]` compiles the same frontend/IR with the
-native AArch64 backend into a compact relocatable code/data image (never a Mach-O file), and a
-separate `tools/jit_runner.c` process maps it with `MAP_JIT`, resolves symbols, patches the A64
-PAGE/PAGEOFF relocations, switches the code page from write to read/execute with instruction-cache
-invalidation, and calls `_start`. The compile/execute chain writes no `.s`/`.o`/executable/cache
-file; `--stack-guard` and non-macOS targets are rejected explicitly. Linux and Windows JIT ports are
-not implemented in this stage.
+native AArch64 backend through the standalone `compiler/jitc.zcr` tool into a compact relocatable
+code/data image (never a Mach-O file). The separate `tools/jit_runner.c` execution process maps it
+with `MAP_JIT`, resolves symbols, patches the A64 PAGE/PAGEOFF relocations, switches the code page
+from write to read/execute with instruction-cache invalidation, and calls `_start`. The
+compile/execute chain writes no `.s`/`.o`/executable/cache file; `--stack-guard` and non-macOS
+targets are rejected explicitly. Linux and Windows JIT ports are not implemented in this stage.
 
 Ordinary native executables reserve **32 MiB of virtual stack**, with pages committed on
 demand. This is not 32 MiB of resident memory. For large local arrays or deep calls,
