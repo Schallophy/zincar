@@ -87,7 +87,9 @@ fn defer_enum_address(g, tc) {
 }
 
 fn defer_check_return(g, e, rt, line) {
-    if (!get64(g + DEFER_HEAD)) { return 0; }
+    var head = get64(g + DEFER_HEAD);
+    while (head && get64(head + 24) == -1) { head = get64(head); }
+    if (!head) { return 0; }
     if (tc_addr_like(rt) || is_enum(rt) && defer_enum_address(g, rt)) {
         g_fail(g, line, "defer cannot return a borrowed or address-bearing value");
     }
@@ -131,7 +133,11 @@ fn emit_defer_tails(g) {
         if (get64(node + 8)) {
             put64(g + 176, get64(node + 40));
             emit_label(g, get64(node + 8));
-            emit_call(g, 0 - 1, get64(node + 16), get64(node + 32), get64(node + 24));
+            if (get64(node + 24) == -1) {
+                owner_dispose(g, get64(node + 32));
+            } else {
+                emit_call(g, 0 - 1, get64(node + 16), get64(node + 32), get64(node + 24));
+            }
             var next = done;
             if (prev) { next = defer_label(g, prev); }
             emit_jump(g, next);
