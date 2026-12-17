@@ -68,12 +68,53 @@ Different owners can be passed together. Existing data and capacity survive
 a failed reserve or append; a failed operation does not roll back earlier
 successful operations such as `bytes_clear`. The private owner state is
 stack-backed, and a borrow passes only an internal address, with no extra
-allocation or byte copy. The checked byte API still does not expose a view.
+allocation or byte copy.
 
-The fixed-capacity line reader can share its scanner with a growing reader,
-but growth must happen before the scanner drains an overlong record. This
-change makes the borrowed output parameter possible; it does not yet add
-the growing reader itself.
+## Call-scoped read-only view
+
+Use `bytes_view(buffer)` only as an immediate argument to a known safe helper
+parameter declared `src: scoped []u8`. Ordinary byte slices, byte arrays and
+literals can still be passed to that helper without changing call syntax.
+
+```zincar
+import "std:json";
+
+fn inspect(src: scoped []u8) i64 {
+    let value = json::parse(src);
+    return json::error_code(value);
+}
+
+fn check_record() i64 {
+    let line = owned_bytes();
+    let literal: []u8 = "{\"ok\":true}";
+    if (bytes_append(line, literal) < 0) { return 1; }
+    return inspect(bytes_view(line));
+}
+```
+
+The view covers the owner's initialized bytes, not the unused capacity.
+Creating or forwarding the view does not allocate or copy bytes. The owner
+is inaccessible from that argument through the return of the call. A later
+argument cannot read, grow, clear, release, or borrow it again. Different
+owners can be passed together. A mutable borrow may lend its owner's bytes
+to a nested scoped helper, then resume normal use after the call.
+
+A scoped parameter can be indexed, measured, or forwarded to another scoped
+parameter, including as a checked subrange such as `src[lo..hi]`.
+`slice_overlaps`, the source position of `slice_copy`, and `write_view`
+consume it synchronously. The view and its subranges cannot be stored,
+returned, converted to an address (even in an unsafe block), or passed to
+an ordinary slice parameter, unsafe function, generic function, FFI, or delayed
+call. Returning copied bytes, lengths or address-free metadata is fine.
+
+`std:json` consumes these views in its parser, iteration and checked writer
+paths. `json::Value` and the iterator contain offsets, not views: use those
+offsets only against the original input. The slice-returning `string_raw` and
+`number_raw` still require ordinary input slices. To consume a scoped range,
+forward it directly, for example to `io::write_all`. A growing line reader can
+feed already accumulated bytes to these APIs without a second input copy;
+the reader still accumulates bytes from its scratch buffer and the writer still
+emits output.
 
 ## File ownership is separate
 
