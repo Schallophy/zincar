@@ -13,13 +13,13 @@
 // Also eliminate dead temps in a function: a pure definition (constant/copy/arithmetic/
 // address-of) with no whole-function use is dropped, recomputed round by round; then
 // data-section symbols unreferenced by a reachable `Global` are dropped; no new IR.
+include "fnmeta.zcr";
 include "ir.zcr";
 
 // A fixed index of every function before pruning, at most half full. Use the
 // full spelling to resolve collisions; function/string record identity is not enough.
-const DCE_FN_SLOTS = FNS_MAX * 2;
 
-fn dce_fn_slot(table, name) {
+fn dce_fn_slot(table, mask, name) {
     let p = sdata(name);
     let n = slen(name);
     var hash = 5381;
@@ -28,14 +28,14 @@ fn dce_fn_slot(table, name) {
         hash = hash * 33 + get8(p + i);
         i = i + 1;
     }
-    var k = hash & (DCE_FN_SLOTS - 1);
+    var k = hash & mask;
     while (1) {
         let slot = table + k * 8;
         let f = get64(slot);
         if (f == 0) { return slot; }
         let sym = fn_name(f);
         if (slen(sym) == n && zcr_strncmp(sdata(sym), p, n) == 0) { return slot; }
-        k = (k + 1) & (DCE_FN_SLOTS - 1);
+        k = (k + 1) & mask;
     }
     return 0;
 }
@@ -128,20 +128,19 @@ fn dce_module(h) {
         return 0;
     }
 
-    let table = alloc(DCE_FN_SLOTS * 8);
-    var i = 0;
-    while (i < DCE_FN_SLOTS) {
-        put64(table + i * 8, 0);
-        i = i + 1;
-    }
+    let n = ir_fn_count(h);
+    let slots = fn_slot_count(n);
+    let mask = slots - 1;
+    let table = fn_meta_alloc(slots * 8);
+    zcr_memset(table, 0, slots * 8);
     f = fns(h);
     while (f != 0) {
-        let slot = dce_fn_slot(table, fn_name(f));
+        let slot = dce_fn_slot(table, mask, fn_name(f));
         if (get64(slot) == 0) { put64(slot, f); }
         f = get64(f);
     }
 
-    let q = alloc(FNS_MAX * 8);
+    let q = fn_meta_alloc(n * 8);
     var qn = 0;
     put64(mainf + 40, 1);
     put64(q, mainf);
@@ -153,7 +152,7 @@ fn dce_module(h) {
         var x = fn_head(f);
         while (x != 0) {
             if (ik(x) == 9) {
-                let callee = get64(dce_fn_slot(table, i_f1(x)));
+                let callee = get64(dce_fn_slot(table, mask, i_f1(x)));
                 if (callee != 0 && get64(callee + 40) == 0) {
                     put64(callee + 40, 1);
                     put64(q + qn * 8, callee);
@@ -165,6 +164,9 @@ fn dce_module(h) {
         }
         qi = qi + 1;
     }
+
+    fn_meta_free(q, n * 8);
+    fn_meta_free(table, slots * 8);
 
     // Keep only the marked functions; rewire the fns chain and the tail.
     var prev = 0;

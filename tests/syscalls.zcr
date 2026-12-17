@@ -39,18 +39,20 @@ fn sy_norm(dst, src, n, tmp) i64 {
     return o;
 }
 
-// Compile src with seed1 and assemble with seed-as; leave an executable at out.
+// Compile src with the native source-chain pair; leave an executable at out.
 // stderr is inherited, so a failing tool's diagnostic lands in the suite log.
-fn sy_build(seed1, seedas, tflag, src, cas, out, env, buf, cap) i64 {
-    let av = alloc(4 * 8);
-    put64(av + 0, seed1);
+fn sy_build(z1, za, tflag, src, cas, out, env, buf, cap) i64 {
+    let av = alloc(5 * 8);
+    put64(av + 0, z1);
     put64(av + 8, src);
     put64(av + 16, tflag);
-    put64(av + 24, 0);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
     var r = tst_capture(av, env, buf, cap);
     if (tst_code(r) != 0) { return 1; }
     if (tst_write_n(cas, buf, tst_len(r), env) != 0) { return 1; }
-    put64(av + 0, seedas);
+    put64(av + 0, za);
+    put64(av + 24, 0);
     put64(av + 8, cas);
     r = tst_capture(av, env, buf, cap);
     if (tst_code(r) != 0) { return 1; }
@@ -140,10 +142,8 @@ fn main(hp, sp) i64 {
 
     let z1 = alloc(1024);
     tst_path(z1, tools, "zincar1");
-    let seed1 = alloc(1024);
-    tst_path(seed1, tools, "seed1");
-    let seedas = alloc(1024);
-    tst_path(seedas, tools, "seed-as");
+    let za = alloc(1024);
+    tst_path(za, tools, "zincar-as");
     let tflag = alloc(256);
     tst_cat(tflag, "--target=", target);
 
@@ -171,16 +171,16 @@ fn main(hp, sp) i64 {
     let ebuf = alloc(65536);
     let norm = alloc(65536);
 
-    tst_out("[1/6] Build: seed1 / seed-as -> zincar-ir / zincar-be / zincar1\n");
+    tst_out("[1/6] Build: native source chain -> zincar-ir / zincar-be / zincar1\n");
     var ok = 1;
-    if (sys_access(z1, 0) != 0 || sys_access(seed1, 0) != 0 || sys_access(seedas, 0) != 0) {
+    if (sys_access(z1, 0) != 0 || sys_access(za, 0) != 0) {
         ok = 0;
     }
     if (ok != 0) {
-        if (sy_build(seed1, seedas, tflag, "compiler/irprint.zcr", ircas, zir, env, buf, CAP - 1) != 0) { ok = 0; }
+        if (sy_build(z1, za, tflag, "compiler/irprint.zcr", ircas, zir, env, buf, CAP - 1) != 0) { ok = 0; }
     }
     if (ok != 0) {
-        if (sy_build(seed1, seedas, tflag, "compiler/asmprint.zcr", becas, zbe, env, buf, CAP - 1) != 0) { ok = 0; }
+        if (sy_build(z1, za, tflag, "compiler/asmprint.zcr", becas, zbe, env, buf, CAP - 1) != 0) { ok = 0; }
     }
     if (ok != 0) {
         tst_ok(st, "IR / backend / driver ready (Python only compiles seed)");
