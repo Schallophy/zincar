@@ -70,7 +70,7 @@ def checkout_output(root, output):
     return (parent / output.name).relative_to(root.resolve(strict=True))
 
 
-def run_core(root, cli, *, env=None, compiler=None):
+def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
     windows = sys.platform == "win32"
     system = (sys.platform, platform.machine().lower())
     target = {("win32", "amd64"): "windows-x86_64",
@@ -229,7 +229,7 @@ def run_core(root, cli, *, env=None, compiler=None):
         duration["run_interpreted"](root, work, compiler, target, cases, env)
         exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
         passed("source-path-identity")
-        exercise("growing_line_reader.py")(compiler, root, target, env=env)
+        exercise("growing_line_reader.py")(compiler, root, target, env=env, workers=growing_ir_workers)
         passed("ir-growing-line-reader")
         append_exe = build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
         exercise("append.py")(append_exe, work, env=env)

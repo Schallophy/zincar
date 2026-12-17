@@ -210,3 +210,31 @@ or `parallel` with fresh checkouts. The phase timings exclude runner queueing
 and checkout, so use the full job timing for end-to-end comparisons. The
 required Windows check, platform routing, and optional frozen-anchor proof
 remain the same. No cache or artifact is saved or restored by the phase driver.
+
+### Same-job Intel strict preparation
+
+Routine Intel CI still runs source-only cold bootstrap and its independent
+native proof, the real from-empty source installation, native acceptance,
+full `test -j 4 --trust --strict` in a clean third checkout, and Intel parity.
+After the cold proof passes, the reference CPython 3.12 Intel job can hand
+strict only an explicit inventory of current native compiler/assembler
+preparation. The receipt lives in the runner's private temp directory, is
+removed after use, and is never uploaded or read from a cross-run cache.
+The cold checkout itself never gains a `.build`. The receipt contains neither
+the test runner, cached test conclusions, nor trust results.
+
+The receiving checkout verifies the exact revision/tree, immutable input
+pins, temporary job identity, CPython executable identity and every file's
+digest and native format. The completed cold step separately pins the receipt
+manifest digest in its Actions output, rather than accepting a self-asserted
+manifest after the intervening installed tests. It rejects links, unexpected entries, stale and
+modified bytes, and warm checkouts. If no receipt is available, it prints
+the fallback reason and uses normal from-source preparation; an existing
+bad receipt fails the check instead of silently rebuilding. Other hosts use
+their original preparation.
+
+The native Intel installed core uses two independent Python processes for
+the existing growing-reader IR warm/empty workloads. Both process the same
+emitted IR and both sizes, including the full 96 KiB record. The deterministic
+allocation transcript and separate allocation/I/O fault checks are unchanged.
+Direct tests and other host checks retain the serial mode.
