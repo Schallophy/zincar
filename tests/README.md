@@ -238,3 +238,46 @@ the existing growing-reader IR warm/empty workloads. Both process the same
 emitted IR and both sizes, including the full 96 KiB record. The deterministic
 allocation transcript and separate allocation/I/O fault checks are unchanged.
 Direct tests and other host checks retain the serial mode.
+
+### Intel installation: verified current-source rebuild
+
+The trusted-base Git classifier separates platform scheduling from Intel
+installer admission. A verified PR merge tree against `main` can select
+live rebuild for regular staged compiler, library, runtime and example
+`.zcr` edits/additions, and narrowly categorized downstream docs, fixtures,
+goldens and named acceptance drivers. This does not skip any platform.
+Installer, launcher, Python seed/support, CI, provenance, boot chain, loader
+authority and capacity-gate changes, unknown paths, deleted/renamed/linked
+inputs and uncertain comparisons use real from-empty source install. Main,
+pushes, manual dispatch and older trusted classifiers without a decision
+also use from-empty. The route never treats an incoming script as a trust
+authority or uses a cross-run cache.
+
+Admission is not proof of executable equality. Cold hashes the paths and
+contents from the same inventory enumerator used to stage the source-only
+bootstrap, comparing the verified staged copy to the exact original checkout.
+The receipt pins revision, merge tree, staged inputs, frozen chain, same
+job/attempt/repository and reference Python, plus the cold step's independent
+manifest digest. In the real fresh install checkout the native job hashes the
+current input inventory again. It then uses the verified cold predecessor to
+**recompile** the current compiler, assembler and assembly reference in that
+real checkout, verifies new executable instances and byte identity with the
+independently converged cold outputs, and invokes the same real publisher
+that the from-empty installer uses. Native JIT runner and manifest are built
+there. Native installed JIT, assembler and core tests run, then the publisher
+fingerprint is checked again. Separate strict/trust and Intel seed parity
+remain unchanged, along with the other hosts and Windows recovery.
+Missing receipts fall back to a visible from-empty install; corruption,
+wrong input identity or altered live output fails the check.
+
+Representative replay of 15 actual historical main merge pairs through the
+candidate classifier admitted two feature changes: checked local File
+ownership and scoped argv bytes. Dynamic function capacity stayed from-empty
+because it touched a capacity gate; the subsequent anchor freeze, Python
+seed/backend, launcher/JIT and workflow changes likewise stayed from-empty.
+This is classification only, not a claim that historical runs used the fast
+path or all current PRs qualify. Main and the introducing PR should log
+`INTEL CI install route=from-empty`; a PR against the updated main wholly
+within the allowed source/tests classes should log `route=verified-live-rebuild`
+and the live current-tool equality timings. The independent matched native
+pilot should validate timing and byte equality for both routes separately.
