@@ -1,0 +1,568 @@
+// Shared std:json acceptance fixture (safe build; Linux, macOS, Windows).
+// Exercises parsing without a tree, on-demand escapes, numbers, traversal,
+// buffer/stream writers and structure errors. Prints one JSON object.
+import "std:json";
+import "std:io";
+
+fn lit_eq(s: []u8, lit: []u8) i64 {
+    let n = len(lit);
+    if (len(s) != n) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (s[i] != lit[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn find_key(src: []u8, obj: json::Value, name: []u8) json::Value {
+    var it: [json::ITERATOR_BYTES]u8 = [];
+    let ih = view_mut(it);
+    if (json::iter_init(src, obj, ih) != 0) { return json::Value { kind: json::T_ERROR, start: 0, end: 0, flags: json::E_ARG }; }
+    while (1) {
+        let v = json::iter_next(src, ih);
+        if (v.kind == json::T_ERROR) { return v; }
+        if (v.kind == json::T_END) { return v; }
+        let k = json::iter_key(ih);
+        if (json::string_eq(src, k, name) != 0) { return v; }
+    }
+    return json::Value { kind: json::T_END, start: 0, end: 0, flags: 0 };
+}
+
+fn expect_err(src: []u8, code: i64, pos: i64) i64 {
+    let e = json::parse(src);
+    if (e.kind != json::T_ERROR) { return 0; }
+    if (json::error_code(e) != code) { return 0; }
+    if (json::error_pos(e) != pos) { return 0; }
+    return 1;
+}
+
+fn expect_i64(src: []u8, want: i64) i64 {
+    let v = json::parse(src);
+    if (v.kind != json::T_NUMBER) { return 0; }
+    match (json::number_i64(src, v)) {
+        case Ok(x) { if (x == want) { return 1; } }
+        case Invalid() { return 0; }
+        case Overflow() { return 0; }
+    }
+    return 0;
+}
+
+fn main() i64 {
+    // ---- parse spans, borrowed strings, on-demand decoding ----
+    let doc: []u8 = "{\"s\":\"hello\",\"e\":\"a\\nb\\u4e2d\\uD83D\\uDE00\",\"n\":-12.5e+3,\"t\":true,\"f\":false,\"z\":null,\"a\":[1,\"x\"]}";
+    let root = json::parse(doc);
+    if (root.kind != json::T_OBJECT) { return 1; }
+    if (root.start != 0 || root.end != len(doc)) { return 2; }
+
+    let sv = find_key(doc, root, "s");
+    if (sv.kind != json::T_STRING) { return 3; }
+    if (json::string_escaped(sv) != 0) { return 4; }
+    let raw = json::string_raw(doc, sv);
+    if (len(raw) != 5 || raw[0] != 104 || raw[4] != 111) { return 5; }
+    if (json::string_eq(doc, sv, "hello") != 1) { return 6; }
+    if (json::string_eq(doc, sv, "hell") != 0) { return 7; }
+    var dec: [64]u8 = [];
+    let dn = json::string_decode(doc, sv, view_mut(dec));
+    if (dn != 5 || dec[0] != 104 || dec[4] != 111) { return 8; }
+    var tiny: [3]u8 = [];
+    if (json::string_decode(doc, sv, view_mut(tiny)) != json::W_ERANGE) { return 9; }
+
+    let ev = find_key(doc, root, "e");
+    if (ev.kind != json::T_STRING || json::string_escaped(ev) != 1) { return 10; }
+    if (!lit_eq(json::string_raw(doc, ev), "a\\nb\\u4e2d\\uD83D\\uDE00")) { return 11; }
+    let en = json::string_decode(doc, ev, view_mut(dec));
+    if (en != 10) { return 12; }
+    if (dec[0] != 97 || dec[1] != 10 || dec[2] != 98) { return 13; }
+    if (dec[3] != 228 || dec[4] != 184 || dec[5] != 173) { return 14; }
+    if (dec[6] != 240 || dec[7] != 159 || dec[8] != 152 || dec[9] != 128) { return 15; }
+    if (json::string_eq(doc, ev, "a\nb中😀") != 1) { return 16; }
+
+    let nv = find_key(doc, root, "n");
+    if (nv.kind != json::T_NUMBER) { return 17; }
+    if (!lit_eq(json::number_raw(doc, nv), "-12.5e+3")) { return 18; }
+    match (json::number_i64(doc, nv)) {
+        case Invalid() { }
+        case Ok(_) { return 19; }
+        case Overflow() { return 20; }
+    }
+
+    if (find_key(doc, root, "t").kind != json::T_TRUE) { return 21; }
+    if (find_key(doc, root, "f").kind != json::T_FALSE) { return 22; }
+    if (find_key(doc, root, "z").kind != json::T_NULL) { return 23; }
+    if (find_key(doc, root, "missing").kind != json::T_END) { return 24; }
+
+    // ---- iterator traversal, including empty containers ----
+    let av = find_key(doc, root, "a");
+    var it: [json::ITERATOR_BYTES]u8 = [];
+    let ih = view_mut(it);
+    if (json::iter_init(doc, av, ih) != 0) { return 25; }
+    let a0 = json::iter_next(doc, ih);
+    if (a0.kind != json::T_NUMBER || !expect_i64(json::number_raw(doc, a0), 1)) { return 26; }
+    let a1 = json::iter_next(doc, ih);
+    if (a1.kind != json::T_STRING || json::string_eq(doc, a1, "x") != 1) { return 27; }
+    if (json::iter_next(doc, ih).kind != json::T_END) { return 28; }
+    if (json::iter_next(doc, ih).kind != json::T_END) { return 29; }
+    if (json::iter_key(ih).kind != json::T_END) { return 30; }
+
+    let empty: []u8 = "[]";
+    let empt = json::parse(empty);
+    if (json::iter_init(empty, empt, ih) != 0) { return 31; }
+    if (json::iter_next(empty, ih).kind != json::T_END) { return 32; }
+    if (json::iter_init(empty, a0, ih) != json::W_EINVAL) { return 33; }
+    var short_it: [8]u8 = [];
+    if (json::iter_init(doc, av, view_mut(short_it)) != json::W_EINVAL) { return 34; }
+    let badit = json::iter_next(doc, view_mut(short_it));
+    if (badit.kind != json::T_ERROR || badit.flags != json::E_ARG) { return 35; }
+
+    // ---- number conversion boundaries ----
+    if (!expect_i64("0", 0)) { return 36; }
+    if (!expect_i64("-0", 0)) { return 37; }
+    if (!expect_i64("42", 42)) { return 38; }
+    if (!expect_i64("-42", 0 - 42)) { return 39; }
+    if (!expect_i64("9223372036854775807", 9223372036854775807)) { return 40; }
+    if (!expect_i64("-9223372036854775808", 0 - 9223372036854775807 - 1)) { return 41; }
+    let over = json::parse("9223372036854775808");
+    match (json::number_i64("9223372036854775808", over)) {
+        case Overflow() { }
+        case Ok(_) { return 42; }
+        case Invalid() { return 43; }
+    }
+    let under = json::parse("-9223372036854775809");
+    match (json::number_i64("-9223372036854775809", under)) {
+        case Overflow() { }
+        case Ok(_) { return 44; }
+        case Invalid() { return 45; }
+    }
+    let decnum = json::parse("1.0");
+    match (json::number_i64("1.0", decnum)) {
+        case Invalid() { }
+        case Ok(_) { return 46; }
+        case Overflow() { return 47; }
+    }
+
+    // ---- exact error positions ----
+    if (!expect_err("", json::E_END, 0)) { return 48; }
+    if (!expect_err("  \t\r\n", json::E_END, 5)) { return 49; }
+    if (!expect_err("{", json::E_END, 1)) { return 50; }
+    if (!expect_err("[1,]", json::E_CHAR, 3)) { return 51; }
+    if (!expect_err("{\"a\" 1}", json::E_COLON, 5)) { return 52; }
+    if (!expect_err("{\"a\":1,}", json::E_KEY, 7)) { return 53; }
+    if (!expect_err("[1 2]", json::E_COMMA_A, 3)) { return 54; }
+    if (!expect_err("{\"a\":1 \"b\":2}", json::E_COMMA_O, 7)) { return 55; }
+    if (!expect_err("\"abc", json::E_END, 4)) { return 56; }
+    if (!expect_err("\"a\nb\"", json::E_CONTROL, 2)) { return 57; }
+    if (!expect_err("\"\\q\"", json::E_ESCAPE, 2)) { return 58; }
+    if (!expect_err("\"\\u12G4\"", json::E_UNICODE, 5)) { return 59; }
+    if (!expect_err("\"\\uD800\"", json::E_UNICODE, 1)) { return 60; }
+    if (!expect_err("\"\\uDC00\"", json::E_UNICODE, 1)) { return 61; }
+    if (!expect_err("\"\\uD83D\\u0041\"", json::E_UNICODE, 1)) { return 62; }
+    if (!expect_err("tru", json::E_END, 3)) { return 63; }
+    if (!expect_err("trux", json::E_LITERAL, 3)) { return 64; }
+    if (!expect_err("01", json::E_NUMBER, 1)) { return 65; }
+    if (!expect_err("-", json::E_NUMBER, 1)) { return 66; }
+    if (!expect_err("1.", json::E_NUMBER, 2)) { return 67; }
+    if (!expect_err("1e", json::E_NUMBER, 2)) { return 68; }
+    if (!expect_err("1e+", json::E_NUMBER, 3)) { return 69; }
+    if (!expect_err("1 2", json::E_TRAILING, 2)) { return 70; }
+    if (!expect_err("x", json::E_CHAR, 0)) { return 71; }
+
+    // ---- UTF-8 validation inside strings ----
+    let u1: [4]u8 = [34, 192, 175, 34];
+    let u2: [5]u8 = [34, 226, 40, 161, 34];
+    let u3: [4]u8 = [34, 226, 130, 34];
+    let u4: [5]u8 = [34, 237, 160, 128, 34];
+    let u5: [6]u8 = [34, 244, 144, 128, 128, 34];
+    let good: [5]u8 = [34, 228, 184, 173, 34];
+    if (!expect_err(u1, json::E_UTF8, 1)) { return 72; }
+    if (!expect_err(u2, json::E_UTF8, 2)) { return 73; }
+    if (!expect_err(u3, json::E_UTF8, 3)) { return 74; }
+    if (!expect_err(u4, json::E_UTF8, 2)) { return 75; }
+    if (!expect_err(u5, json::E_UTF8, 2)) { return 76; }
+    let gv = json::parse(good);
+    if (gv.kind != json::T_STRING || json::string_decode(good, gv, view_mut(dec)) != 3) { return 77; }
+
+    // ---- line/column diagnostics ----
+    let diag: []u8 = "{\n  \"a\": x}";
+    let de = json::parse(diag);
+    if (de.kind != json::T_ERROR) { return 78; }
+    let dp = json::error_pos(de);
+    if (json::error_line(diag, dp) != 2 || json::error_column(diag, dp) != 8) { return 79; }
+
+    // ---- nesting limit ----
+    var deep: [600]u8 = [];
+    var k = 0;
+    while (k < 256) { deep[k] = 91; k = k + 1; }
+    deep[256] = 48;
+    k = 0;
+    while (k < 256) { deep[257 + k] = 93; k = k + 1; }
+    let dv = json::parse(deep[0..513]);
+    if (dv.kind != json::T_ARRAY) { return 80; }
+    var deeper: [600]u8 = [];
+    k = 0;
+    while (k < 257) { deeper[k] = 91; k = k + 1; }
+    deeper[257] = 48;
+    k = 0;
+    while (k < 257) { deeper[258 + k] = 93; k = k + 1; }
+    if (!expect_err(deeper[0..515], json::E_DEPTH, 256)) { return 81; }
+
+    // ---- writer: safe state, buffer mode, exact bytes and structure ----
+    var wbuf: [1024]u8 = [];
+    var seen: [json::WRITER_BITMAP_BYTES]u8 = [];
+    var kind: [json::WRITER_BITMAP_BYTES]u8 = [];
+    var want: [json::WRITER_BITMAP_BYTES]u8 = [];
+    var ws = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
+    let sh = view_mut(seen);
+    let kh = view_mut(kind);
+    let wh = view_mut(want);
+    let out = view_mut(wbuf);
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 82; }
+    if (json::writer_begin_object(mut ws, sh, kh, wh, out, -1) != 0) { return 83; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, "k") != 0) { return 84; }
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, "hi") != 0) { return 85; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, "n") != 0) { return 86; }
+    if (json::writer_i64(mut ws, sh, kh, wh, out, -1, 0 - 7) != 0) { return 87; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, "a") != 0) { return 88; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 89; }
+    if (json::writer_bool(mut ws, sh, kh, wh, out, -1, 1) != 0) { return 90; }
+    if (json::writer_bool(mut ws, sh, kh, wh, out, -1, 0) != 0) { return 91; }
+    if (json::writer_null(mut ws, sh, kh, wh, out, -1) != 0) { return 92; }
+    if (json::writer_end_array(mut ws, sh, kh, wh, out, -1) != 0) { return 93; }
+    if (json::writer_end_object(mut ws, sh, kh, wh, out, -1) != 0) { return 94; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 95; }
+    let wn = json::writer_used(mut ws);
+    let wout: []u8 = wbuf[0..wn];
+    if (!lit_eq(wout, "{\"k\":\"hi\",\"n\":-7,\"a\":[true,false,null]}")) { return 96; }
+    if (json::parse(wout).kind != json::T_OBJECT) { return 97; }
+
+    // Escaping and canonical re-emission through write_value.
+    let esc_in: [3]u8 = [97, 34, 10];
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 98; }
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, esc_in) != 0) { return 99; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 100; }
+    if (!lit_eq(wbuf[0..json::writer_used(mut ws)], "\"a\\\"\\n\"")) { return 101; }
+
+    let canon_src: []u8 = "{\"s\":\"a\\u0041\\n\\\"b\\\"\",\"n\":1.2300}";
+    let canon = json::parse(canon_src);
+    if (canon.kind != json::T_OBJECT) { return 102; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 103; }
+    if (json::write_value(mut ws, sh, kh, wh, out, -1, canon_src, canon) != 0) { return 104; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 105; }
+    if (!lit_eq(wbuf[0..json::writer_used(mut ws)], "{\"s\":\"aA\\n\\\"b\\\"\",\"n\":1.2300}")) { return 106; }
+
+    // Pretty output exact formatting.
+    let pretty_src: []u8 = "{\"a\":[1,true]}";
+    let pv = json::parse(pretty_src);
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 1) != 0) { return 107; }
+    if (json::write_value(mut ws, sh, kh, wh, out, -1, pretty_src, pv) != 0) { return 108; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 109; }
+    if (!lit_eq(wbuf[0..json::writer_used(mut ws)], "{\n  \"a\": [\n    1,\n    true\n  ]\n}")) { return 110; }
+
+    // Write-path roundtrip for every control escape byte.
+    let ctl: [8]u8 = [34, 92, 8, 9, 10, 12, 13, 1];
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 111; }
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, ctl) != 0) { return 112; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 113; }
+    let ctl_out: []u8 = wbuf[0..json::writer_used(mut ws)];
+    let cv = json::parse(ctl_out);
+    if (cv.kind != json::T_STRING || json::string_escaped(cv) != 1) { return 114; }
+    var dec2: [64]u8 = [];
+    let cn = json::string_decode(ctl_out, cv, view_mut(dec2));
+    if (cn != 8) { return 115; }
+    k = 0;
+    while (k < 8) {
+        if (dec2[k] != ctl[k]) { return 116; }
+        k = k + 1;
+    }
+
+    // Writer structure errors are sticky and reported.
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 117; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, "x") != json::W_EINVAL) { return 118; }
+    if (json::writer_error(mut ws) != json::W_EINVAL) { return 119; }
+    if (json::writer_begin_object(mut ws, sh, kh, wh, out, -1) != json::W_EINVAL) { return 120; }
+
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 121; }
+    if (json::writer_begin_object(mut ws, sh, kh, wh, out, -1) != 0) { return 122; }
+    if (json::writer_null(mut ws, sh, kh, wh, out, -1) != json::W_EINVAL) { return 123; }
+
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 124; }
+    if (json::writer_begin_object(mut ws, sh, kh, wh, out, -1) != 0) { return 125; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, "x") != 0) { return 126; }
+    if (json::writer_end_object(mut ws, sh, kh, wh, out, -1) != json::W_EINVAL) { return 127; }
+
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 128; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 129; }
+    if (json::writer_end_object(mut ws, sh, kh, wh, out, -1) != json::W_EINVAL) { return 130; }
+
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 131; }
+    if (json::writer_bool(mut ws, sh, kh, wh, out, -1, 1) != 0) { return 132; }
+    if (json::writer_bool(mut ws, sh, kh, wh, out, -1, 1) != json::W_EINVAL) { return 133; }
+    if (json::writer_finish(mut ws, out, -1) != json::W_EINVAL) { return 134; }
+
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 135; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 136; }
+    if (json::writer_finish(mut ws, out, -1) != json::W_EINVAL) { return 137; }
+
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 138; }
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, "ok") != 0) { return 139; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 140; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 141; }
+
+    // Buffer exhaustion: bytes before the failure are retained and used reports them.
+    var small: [8]u8 = [];
+    let smallh = view_mut(small);
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, smallh, 0) != 0) { return 142; }
+    if (json::writer_string(mut ws, sh, kh, wh, smallh, -1, "too long") != json::W_ERANGE) { return 143; }
+    if (json::writer_error(mut ws) != json::W_ERANGE) { return 144; }
+    if (json::writer_used(mut ws) != 8) { return 145; }
+    if (!lit_eq(small[0..8], "\"too lon")) { return 146; }
+    if (json::writer_null(mut ws, sh, kh, wh, smallh, -1) != json::W_ERANGE) { return 147; }
+
+    // A sticky error after a partial object leaves bytes intact; re-init retries.
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 148; }
+    if (json::writer_begin_object(mut ws, sh, kh, wh, out, -1) != 0) { return 149; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, "a") != 0) { return 150; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, "b") != json::W_EINVAL) { return 151; }
+    if (json::writer_used(mut ws) != 5 || !lit_eq(wbuf[0..5], "{\"a\":")) { return 152; }
+    if (json::writer_null(mut ws, sh, kh, wh, out, -1) != json::W_EINVAL) { return 153; }
+    if (json::writer_used(mut ws) != 5) { return 154; }
+    if (json::writer_finish(mut ws, out, -1) != json::W_EINVAL) { return 155; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 156; }
+    if (json::writer_i64(mut ws, sh, kh, wh, out, -1, 9) != 0) { return 157; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 158; }
+    if (json::writer_used(mut ws) != 1 || !lit_eq(wbuf[0..1], "9")) { return 159; }
+
+    // Invalid UTF-8 and invalid raw numbers.
+    let bad8: [2]u8 = [192, 175];
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 160; }
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, bad8) != json::W_BAD_UTF8) { return 161; }
+    if (json::writer_error(mut ws) != json::W_BAD_UTF8) { return 162; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 163; }
+    if (json::writer_number_raw(mut ws, sh, kh, wh, out, -1, "01") != json::W_EINVAL) { return 164; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 165; }
+    if (json::writer_number_raw(mut ws, sh, kh, wh, out, -1, "-0.5e+2") != 0) { return 166; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 167; }
+    if (!lit_eq(wbuf[0..json::writer_used(mut ws)], "-0.5e+2")) { return 168; }
+
+    // Writer depth limit (256 containers; the 257th is rejected).
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 169; }
+    var d = 0;
+    while (d < 256) {
+        if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 170; }
+        d = d + 1;
+    }
+    if (json::writer_i64(mut ws, sh, kh, wh, out, -1, 0) != 0) { return 171; }
+    d = 0;
+    while (d < 256) {
+        if (json::writer_end_array(mut ws, sh, kh, wh, out, -1) != 0) { return 172; }
+        d = d + 1;
+    }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 173; }
+
+    // Init rejects zero-length output, short bitmaps and invalid stream arguments.
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, view_mut(wbuf)[0..0], 0) != json::W_EINVAL) { return 174; }
+    var short_map: [31]u8 = [];
+    if (json::writer_init_buffer(mut ws, view_mut(short_map), kh, wh, out, 0) != json::W_EINVAL) { return 175; }
+    if (json::writer_init_buffer(mut ws, sh, kh, view_mut(short_map), out, 0) != json::W_EINVAL) { return 176; }
+    var scratch: [4]u8 = [];
+    let scr = view_mut(scratch);
+    if (json::writer_init_stream(mut ws, sh, kh, wh, -1, scr, 0) != json::W_EINVAL) { return 177; }
+    if (json::writer_init_stream(mut ws, sh, kh, wh, io::STDOUT, scr[0..0], 0) != json::W_EINVAL) { return 178; }
+
+    // Mode/fd mismatch and malformed persisted state are rejected before writes.
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 179; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, io::STDOUT) != json::W_EINVAL) { return 180; }
+    if (json::writer_init_stream(mut ws, sh, kh, wh, io::STDOUT, scr, 0) != 0) { return 181; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, scr, -1) != json::W_EINVAL) { return 182; }
+
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 183; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 184; }
+    k = 0;
+    while (k < 16) { wbuf[k] = 0; k = k + 1; }
+    ws.used = 2048;
+    if (json::writer_i64(mut ws, sh, kh, wh, out, -1, 1) != json::W_EINVAL) { return 185; }
+    if (json::writer_error(mut ws) != json::W_EINVAL) { return 186; }
+    k = 0;
+    while (k < 16) { if (wbuf[k] != 0) { return 187; } k = k + 1; }
+
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 188; }
+    ws.depth = 257;
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != json::W_EINVAL) { return 189; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 190; }
+    ws.depth = 0 - 1;
+    if (json::writer_end_array(mut ws, sh, kh, wh, out, -1) != json::W_EINVAL) { return 191; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 192; }
+    ws.used = 0 - 1;
+    if (json::writer_i64(mut ws, sh, kh, wh, out, -1, 1) != json::W_EINVAL) { return 193; }
+
+    // A swapped output/bitmap slice is re-checked on every call.
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 194; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 195; }
+    if (json::writer_i64(mut ws, sh, kh, wh, out, -1, 5) != 0) { return 196; }
+    if (json::writer_end_array(mut ws, sh, kh, wh, out[0..1], -1) != json::W_EINVAL) { return 197; }
+    if (json::writer_error(mut ws) != json::W_EINVAL) { return 198; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 199; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 200; }
+    if (json::writer_i64(mut ws, sh, kh, view_mut(short_map), out, -1, 5) != json::W_EINVAL) { return 201; }
+    if (json::writer_error(mut ws) != json::W_EINVAL) { return 202; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 203; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 204; }
+    if (json::writer_i64(mut ws, sh, view_mut(short_map), wh, out, -1, 5) != json::W_EINVAL) { return 205; }
+    if (json::writer_error(mut ws) != json::W_EINVAL) { return 206; }
+
+    // Swapping to a longer buffer continues at the persisted cursor without copying.
+    var swapbuf: [16]u8 = [];
+    let swo = view_mut(swapbuf);
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 207; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 208; }
+    if (json::writer_i64(mut ws, sh, kh, wh, swo, -1, 5) != 0) { return 209; }
+    if (json::writer_end_array(mut ws, sh, kh, wh, swo, -1) != 0) { return 210; }
+    if (json::writer_finish(mut ws, swo, -1) != 0) { return 211; }
+    if (json::writer_used(mut ws) != 3 || swapbuf[1] != 53 || swapbuf[2] != 93) { return 212; }
+
+    // Overlapping input/output storage is rejected before any output or bitmap write.
+    let ov_lit: []u8 = "[1, 2]";
+    var ov_buf: [64]u8 = [];
+    k = 0;
+    while (k < 6) { ov_buf[k] = ov_lit[k]; k = k + 1; }
+    let ov_src: []u8 = ov_buf[0..6];
+    let ov_out = view_mut(ov_buf);
+    let ov_v = json::parse(ov_src);
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, ov_out, 0) != 0) { return 245; }
+    if (json::write_value(mut ws, sh, kh, wh, ov_out, -1, ov_src, ov_v) != json::W_EINVAL) { return 246; }
+    if (json::writer_error(mut ws) != json::W_EINVAL || json::writer_used(mut ws) != 0) { return 247; }
+    if (!lit_eq(ov_buf[0..6], ov_lit)) { return 248; }
+    if (json::writer_finish(mut ws, ov_out, -1) != json::W_EINVAL) { return 249; }
+
+    // Shifted overlap both directions (source before output, output before source).
+    var ov_buf2: [64]u8 = [];
+    k = 0;
+    while (k < 6) { ov_buf2[k] = ov_lit[k]; k = k + 1; }
+    let ov_src2: []u8 = ov_buf2[0..6];
+    let ov_out2 = view_mut(ov_buf2)[2..64];
+    let ov_v2 = json::parse(ov_src2);
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, ov_out2, 0) != 0) { return 250; }
+    if (json::write_value(mut ws, sh, kh, wh, ov_out2, -1, ov_src2, ov_v2) != json::W_EINVAL) { return 251; }
+    if (json::writer_used(mut ws) != 0 || !lit_eq(ov_buf2[0..6], ov_lit)) { return 252; }
+
+    var ov_buf3: [64]u8 = [];
+    k = 0;
+    while (k < 6) { ov_buf3[4 + k] = ov_lit[k]; k = k + 1; }
+    let ov_src3: []u8 = ov_buf3[4..10];
+    let ov_out3 = view_mut(ov_buf3)[0..8];
+    let ov_v3 = json::parse(ov_src3);
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, ov_out3, 0) != 0) { return 253; }
+    if (json::write_value(mut ws, sh, kh, wh, ov_out3, -1, ov_src3, ov_v3) != json::W_EINVAL) { return 254; }
+    if (json::writer_used(mut ws) != 0 || !lit_eq(ov_buf3[4..10], ov_lit)) { return 255; }
+
+    // Disjoint slices of one backing array are supported and byte-identical.
+    var ov_buf4: [128]u8 = [];
+    k = 0;
+    while (k < 6) { ov_buf4[k] = ov_lit[k]; k = k + 1; }
+    let ov_src4: []u8 = ov_buf4[0..6];
+    let ov_out4 = view_mut(ov_buf4)[64..128];
+    let ov_v4 = json::parse(ov_src4);
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, ov_out4, 0) != 0) { return 256; }
+    if (json::write_value(mut ws, sh, kh, wh, ov_out4, -1, ov_src4, ov_v4) != 0) { return 257; }
+    if (json::writer_finish(mut ws, ov_out4, -1) != 0) { return 258; }
+    if (json::writer_used(mut ws) != 5 || !lit_eq(ov_buf4[64..69], "[1,2]") || !lit_eq(ov_buf4[0..6], ov_lit)) { return 259; }
+
+    // Bitmap aliasing (with each other or with out) is rejected atomically.
+    var alias_bits: [32]u8 = [];
+    k = 0;
+    while (k < 32) { alias_bits[k] = 7; k = k + 1; }
+    var alias_st = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
+    wbuf[0] = 9;
+    if (json::writer_init_buffer(mut alias_st, view_mut(alias_bits), view_mut(alias_bits), wh, out, 0) != json::W_EINVAL) { return 260; }
+    if (alias_st.err != 0 || alias_bits[0] != 7 || wbuf[0] != 9) { return 261; }
+    if (json::writer_init_buffer(mut alias_st, sh, kh, view_mut(alias_bits), view_mut(alias_bits), 0) != json::W_EINVAL) { return 262; }
+    if (alias_bits[0] != 7) { return 263; }
+
+    // Operation-time bitmap alias and out-bitmap alias: sticky EINVAL, no append.
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 264; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 265; }
+    wbuf[1] = 55;
+    if (json::writer_i64(mut ws, sh, sh, wh, out, -1, 5) != json::W_EINVAL) { return 266; }
+    if (json::writer_error(mut ws) != json::W_EINVAL || json::writer_used(mut ws) != 1 || wbuf[1] != 55) { return 267; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 268; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 269; }
+    wbuf[1] = 56;
+    if (json::writer_i64(mut ws, view_mut(seen), kh, wh, view_mut(seen), -1, 5) != json::W_EINVAL) { return 270; }
+    if (json::writer_used(mut ws) != 1 || wbuf[1] != 56) { return 271; }
+
+    // Construct input slices overlapping out or a bitmap are rejected before separators.
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 272; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 273; }
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, "a") != 0) { return 274; }
+    let before_ov: i64 = json::writer_used(mut ws);
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, out[0..3]) != json::W_EINVAL) { return 275; }
+    if (json::writer_used(mut ws) != before_ov || !lit_eq(wbuf[0..before_ov], "[\"a\"")) { return 276; }
+    if (json::writer_error(mut ws) != json::W_EINVAL) { return 277; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 278; }
+    if (json::writer_begin_object(mut ws, sh, kh, wh, out, -1) != 0) { return 279; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, "a") != 0) { return 280; }
+    if (json::writer_i64(mut ws, sh, kh, wh, out, -1, 1) != 0) { return 281; }
+    let before_key_ov: i64 = json::writer_used(mut ws);
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, view_mut(seen)[0..2]) != json::W_EINVAL) { return 282; }
+    if (json::writer_used(mut ws) != before_key_ov) { return 283; }
+
+    // Verbatim strings (pre-formatted tokens) and the DOTNET escape policy.
+    let stamp: []u8 = "2026-12-16T07:39:56.956027+00:00";
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 226; }
+    if (json::writer_string_verbatim(mut ws, sh, kh, wh, out, -1, stamp) != 0) { return 227; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 228; }
+    if (json::writer_used(mut ws) != 34 || !lit_eq(wbuf[0..34], "\"2026-12-16T07:39:56.956027+00:00\"")) { return 229; }
+    let quoted: [3]u8 = [97, 34, 98];
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 230; }
+    if (json::writer_string_verbatim(mut ws, sh, kh, wh, out, -1, quoted) != json::W_EINVAL) { return 231; }
+    if (json::writer_error(mut ws) != json::W_EINVAL) { return 232; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, json::WRITER_FLAG_PRETTY | json::WRITER_FLAG_DOTNET) != 0) { return 233; }
+    if (json::writer_begin_object(mut ws, sh, kh, wh, out, -1) != 0) { return 234; }
+    if (json::writer_key(mut ws, sh, kh, wh, out, -1, "k") != 0) { return 235; }
+    let dnb: [10]u8 = [34, 43, 60, 228, 184, 173, 240, 159, 152, 128];
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, dnb) != 0) { return 236; }
+    if (json::writer_end_object(mut ws, sh, kh, wh, out, -1) != 0) { return 237; }
+    if (json::writer_finish(mut ws, out, -1) != 0) { return 238; }
+    let dnout: []u8 = wbuf[0..json::writer_used(mut ws)];
+    if (!lit_eq(dnout, "{\n  \"k\": \"\\u0022\\u002B\\u003C\\u4E2D\\uD83D\\uDE00\"\n}")) { return 239; }
+    if (json::parse(dnout).kind != json::T_OBJECT) { return 240; }
+
+    // Verbatim invalid inputs are rejected before any separator/indent append.
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, json::WRITER_FLAG_PRETTY) != 0) { return 284; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 285; }
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, "a") != 0) { return 286; }
+    let verb_before: i64 = json::writer_used(mut ws);
+    wbuf[verb_before] = 171;
+    if (json::writer_string_verbatim(mut ws, sh, kh, wh, out, -1, quoted) != json::W_EINVAL) { return 287; }
+    if (json::writer_used(mut ws) != verb_before || wbuf[verb_before] != 171) { return 288; }
+    if (json::writer_error(mut ws) != json::W_EINVAL) { return 289; }
+    if (json::writer_init_buffer(mut ws, sh, kh, wh, out, 0) != 0) { return 290; }
+    if (json::writer_begin_array(mut ws, sh, kh, wh, out, -1) != 0) { return 291; }
+    if (json::writer_string(mut ws, sh, kh, wh, out, -1, "a") != 0) { return 292; }
+    let bad_utf: [2]u8 = [192, 175];
+    let verb_before2: i64 = json::writer_used(mut ws);
+    wbuf[verb_before2] = 172;
+    if (json::writer_string_verbatim(mut ws, sh, kh, wh, out, -1, bad_utf) != json::W_BAD_UTF8) { return 293; }
+    if (json::writer_used(mut ws) != verb_before2 || wbuf[verb_before2] != 172) { return 294; }
+
+    // Constructor rejects a bitmap overlapping out without clearing either.
+    var alias_out: [64]u8 = [];
+    k = 0;
+    while (k < 64) { alias_out[k] = 173; k = k + 1; }
+    var alias_st2 = json::WriterState { used: 4, depth: 2, err: 0, flags: 3 };
+    if (json::writer_init_buffer(mut alias_st2, sh, kh, view_mut(alias_out)[0..32], view_mut(alias_out), 0) != json::W_EINVAL) { return 295; }
+    if (alias_st2.used != 4 || alias_st2.depth != 2 || alias_st2.flags != 3 || alias_out[0] != 173) { return 296; }
+
+    // Stream writer through a tiny scratch buffer into stdout.
+    var sw = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
+    if (json::writer_init_stream(mut sw, sh, kh, wh, io::STDOUT, scr, 0) != 0) { return 217; }
+    if (json::writer_begin_object(mut sw, sh, kh, wh, scr, io::STDOUT) != 0) { return 218; }
+    if (json::writer_key(mut sw, sh, kh, wh, scr, io::STDOUT, "ok") != 0) { return 219; }
+    if (json::writer_bool(mut sw, sh, kh, wh, scr, io::STDOUT, 1) != 0) { return 220; }
+    if (json::writer_end_object(mut sw, sh, kh, wh, scr, io::STDOUT) != 0) { return 221; }
+    if (json::writer_finish(mut sw, scr, io::STDOUT) != 0) { return 222; }
+    if (json::writer_used(mut sw) != 0 || json::writer_error(mut sw) != 0) { return 223; }
+    if (json::writer_finish(mut sw, scr, io::STDOUT) != 0) { return 224; }
+    if (io::write_line(io::STDOUT, "") < 0) { return 225; }
+    return 0;
+}

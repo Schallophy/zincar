@@ -603,6 +603,7 @@ fn call_ret_type(g, e) {
     if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "len", 3)) { return 4; }                               // → i64
     if (name_is(p, n, "slice_copy", 10)) { return 4; }                       // → i64
+    if (name_is(p, n, "slice_overlaps", 14)) { return 4; }                   // → i64
     if (name_is(p, n, "get8", 4) || name_is(p, n, "get64", 5)) { return 4; }   // → i64
     if (name_is(p, n, "put8", 4) || name_is(p, n, "put64", 5)) { return 0; }   // no return value
     if (n >= 4 && zcr_strncmp(p, "sys_", 4) == 0 && is_builtin(p, n)) { return 4; }                // → i64
@@ -1902,6 +1903,7 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
     if (name_is(p, n, "slice_copy", 10)) { return 20; }
+    if (name_is(p, n, "slice_overlaps", 14)) { return 8; }
     if (name_is(p, n, "view_mut", 8)) { return 4; }
     if (name_is(p, n, "ptr", 3)) { return 5; }
     if (name_is(p, n, "alloc", 5)) { return 5; }
@@ -2693,6 +2695,46 @@ fn gen_slice_copy(g, e, line) i64 {
     return vnew(g, 1, res);
 }
 
+// slice_overlaps(a, b) i64: 1 when the half-open byte ranges of two byte
+// views/fixed arrays intersect, 0 otherwise. Empty slices overlap nothing.
+// Both operands are evaluated once left to right; no memory is read or written.
+fn gen_slice_overlaps(g, e, line) i64 {
+    let an = n_kid(e, 0);
+    let bn = n_kid(e, 1);
+    let at = expr_type(g, an);
+    let bt = expr_type(g, bn);
+    if ((tc_is_slice(at) == 0 && tc_arr_len(at) == 0) || (at & 15) != 5 ||
+        (tc_is_slice(bt) == 0 && tc_arr_len(bt) == 0) || (bt & 15) != 5) {
+        g_fail(g, line, "slice_overlaps requires two byte views or [N]u8 arrays");
+    }
+    let apr = gen_slice_operand(g, an, line, 1);
+    let aptr = as_temp(g, vp_a(apr));
+    let alen = as_temp(g, vp_b(apr));
+    let bpr = gen_slice_operand(g, bn, line, 1);
+    let bptr = as_temp(g, vp_a(bpr));
+    let blen = as_temp(g, vp_b(bpr));
+    // Branchless predicate: (alen > 0) & (blen > 0) & (aptr < bend) & (bptr < aend).
+    let apos = new_tmp(g);
+    emit_binop(g, apos, 13, alen, vnew(g, 0, 0));
+    let bpos = new_tmp(g);
+    emit_binop(g, bpos, 13, blen, vnew(g, 0, 0));
+    let aend = new_tmp(g);
+    emit_binop(g, aend, 1, aptr, alen);
+    let bend = new_tmp(g);
+    emit_binop(g, bend, 1, bptr, blen);
+    let c1 = new_tmp(g);
+    emit_binop(g, c1, 11, aptr, vnew(g, 1, bend));
+    let c2 = new_tmp(g);
+    emit_binop(g, c2, 11, bptr, vnew(g, 1, aend));
+    let lens = new_tmp(g);
+    emit_binop(g, lens, 6, vnew(g, 1, apos), vnew(g, 1, bpos));
+    let cross = new_tmp(g);
+    emit_binop(g, cross, 6, vnew(g, 1, c1), vnew(g, 1, c2));
+    let res = new_tmp(g);
+    emit_binop(g, res, 6, vnew(g, 1, lens), vnew(g, 1, cross));
+    return vnew(g, 1, res);
+}
+
 fn gen_view_io(g, e, line) {
     let read = n_namelen(e) == 9;
     let fd = n_kid(e, 0);
@@ -2827,6 +2869,9 @@ fn gen_call(g, e, want_dst) {
         }
         if (name_is(p, n, "slice_copy", 10)) {
             return gen_slice_copy(g, e, line);
+        }
+        if (name_is(p, n, "slice_overlaps", 14)) {
+            return gen_slice_overlaps(g, e, line);
         }
         if (name_is(p, n, "ptr", 3)) {
             return gen_ptr(g, e, line);

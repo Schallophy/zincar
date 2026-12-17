@@ -34,6 +34,7 @@ CHECKED = (
     ("owned-bytes", FIXTURES / "owned-bytes.zcr", False),
 )
 STDIO = FIXTURES / "stdio-first.zcr"
+JSON = FIXTURES / "json.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
 ARGS = FIXTURES / "startup-args.zcr"
 ARGS_MANY = FIXTURES / "startup-args-many.zcr"
@@ -48,6 +49,7 @@ def windows_sources():
     return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
+            JSON,
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"),
@@ -134,6 +136,10 @@ def run_core(root, cli, *, env=None, compiler=None):
         unicode_file.write_bytes(b")")
         verify(file_io, unicode_file, missing, status=0)
         passed("std-io-file")
+
+        json_exe = build("std-json", JSON)
+        verify(json_exe, status=0, output=b'{"ok":true}\n')
+        passed("std-json")
 
         # This runs on the actual host, including the source-installed
         # Windows driver, with the same normalized output handling as above.
