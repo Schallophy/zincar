@@ -19,6 +19,7 @@
 #define PAGE_BYTES 4096U
 #define CMD_CAP 32767U
 static wchar_t *script_command;
+static uintptr_t text_start, text_end;
 
 static int fail(const char *msg) {
     fprintf(stderr, "zincar: Windows run: %s\n", msg);
@@ -306,7 +307,12 @@ static BOOL WINAPI interrupted(DWORD event) {
     ExitProcess(130);
 }
 
-static LONG WINAPI unexpected(EXCEPTION_POINTERS *ep) {
+/* The small raw image has no Win64 unwind table. Catch its synchronous
+ * faults before the OS tries to unwind arbitrary native Zincar frames.
+ * Leave first-chance faults inside imported DLLs to their own handlers. */
+static LONG WINAPI script_fault(EXCEPTION_POINTERS *ep) {
+    uintptr_t pc = (uintptr_t)ep->ExceptionRecord->ExceptionAddress;
+    if (pc < text_start || pc >= text_end) return EXCEPTION_CONTINUE_SEARCH;
     DWORD code = ep->ExceptionRecord->ExceptionCode;
     if (code == EXCEPTION_ACCESS_VIOLATION) ExitProcess(139);
     if (code == EXCEPTION_ILLEGAL_INSTRUCTION) ExitProcess(132);
@@ -379,15 +385,19 @@ static DWORD execute_jit(const uint8_t *file, size_t size) {
         return fail("cannot finalize JIT page permissions");
     }
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
-    SetUnhandledExceptionFilter(unexpected);
+    text_start = (uintptr_t)(m + regs[0].rva);
+    text_end = text_start + regs[0].size;
+    void *handler = AddVectoredExceptionHandler(1, script_fault);
+    if (!handler) {
+        VirtualFree(m, 0, MEM_RELEASE);
+        return fail("cannot install JIT fault handler");
+    }
     SetConsoleCtrlHandler(interrupted, TRUE);
     HANDLE thread = CreateThread(NULL, (SIZE_T)o->SizeOfStackReserve, call_entry,
                                 m + o->AddressOfEntryPoint, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
-    if (!thread) {
-        VirtualFree(m, 0, MEM_RELEASE);
-        return fail("cannot create script stack");
-    }
-    DWORD code = wait_status(thread);
+    DWORD code = thread ? wait_status(thread) : fail("cannot create script stack");
+    SetConsoleCtrlHandler(interrupted, FALSE);
+    RemoveVectoredExceptionHandler(handler);
     VirtualFree(m, 0, MEM_RELEASE);
     return code;
 bad:
