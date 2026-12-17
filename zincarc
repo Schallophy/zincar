@@ -28,11 +28,21 @@ def newer_python():
     return None
 
 
+def run_python(exe):
+    args = [exe, TARGET] + sys.argv[1:]
+    if os.name == "nt":
+        # The Windows CRT's _execv does not replace the process in place.
+        # Wait via subprocess so exit status and spaces in arguments survive.
+        import subprocess
+        sys.exit(subprocess.call(args))
+    os.execv(exe, args)
+
+
 if sys.version_info >= (3, 9):
-    os.execv(sys.executable, [sys.executable, TARGET] + sys.argv[1:])
+    run_python(sys.executable)
 
 exe = newer_python()
 if not exe:
     sys.stderr.write("zincarc: needs Python 3.9+ (set PY to an interpreter)\n")
     sys.exit(2)
-os.execv(exe, [exe, TARGET] + sys.argv[1:])
+run_python(exe)
