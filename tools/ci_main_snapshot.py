@@ -51,8 +51,7 @@ def ordinary_data(path, item):
     # imported test support, tooling, config, and unknown paths stay included.
     if item[:2] != (b"100644", b"blob"):
         return False
-    return ((path == b"README.md")
-            or (path.startswith((b"docs/", b"spec/")) and path.endswith(b".md"))
+    return ((path.startswith((b"docs/", b"spec/")) and path.endswith(b".md"))
             or path.startswith((b"tests/fixtures/", b"tests/golden/")))
 
 
@@ -127,7 +126,7 @@ def trusted_bytes(directory, target, base, expected_closure, expected_manifest):
 
 def ensure_clean(repo, commit):
     if (git(repo, "rev-parse", "HEAD").strip().decode("ascii") != commit
-            or git(repo, "status", "--porcelain", "--untracked-files=all")):
+            or git(repo, "status", "--porcelain", "--untracked-files=all", "--ignored=matching")):
         raise ValueError("prototype requires a clean checked-out exact commit")
 
 
