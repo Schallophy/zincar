@@ -1,5 +1,6 @@
 """ARM64 mapped-image readiness; does not enable Zincar's public run command."""
 import argparse
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -50,13 +51,34 @@ def native_probe(scratch, image, baseline, command):
     sample.write_bytes(b"\xa1")
     payload = bytes(range(256))
     argv = [str(SEED["FIXTURE"]), "", "with space", "测试", str(sample), str(scratch / "missing.bin")]
-    cmd = [exe, "--arm64-image-probe", *argv]
+    def execute(candidate, code):
+        import msvcrt
+        read, write = os.pipe()
+        try:
+            handle = msvcrt.get_osfhandle(read)
+            os.set_handle_inheritable(handle, True)
+            si = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+            with subprocess.Popen([exe, "--arm64-image-probe", str(handle), *argv],
+                                  startupinfo=si, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, cwd=scratch) as child:
+                os.close(read)
+                read = None
+                with os.fdopen(write, "wb") as pipe:
+                    write = None
+                    pipe.write(candidate)
+                stdout, stderr = child.communicate(payload, timeout=40)
+                assert child.returncode == code, (child.returncode, stdout, stderr)
+                return stdout, stderr
+        finally:
+            if read is not None:
+                os.close(read)
+            if write is not None:
+                os.close(write)
+
     for candidate in (baseline, image):
-        p = check(cmd, 42, struct.pack("<I", len(candidate)) + candidate + payload)
-        assert (p.stdout, p.stderr) == (payload, b"arm64 ready"), (p.stdout, p.stderr)
+        assert execute(candidate, 42) == (payload, b"arm64 ready")
     bad = put(image, struct.unpack_from("<I", image, 60)[0] + 4, 0x8664, "<H")
-    p = check(cmd, 1, struct.pack("<I", len(bad)) + bad)
-    assert b"unexpected Zincar ARM64 PE" in p.stderr
+    assert b"unexpected Zincar ARM64 PE" in execute(bad, 1)[1]
 
 
 def main():
