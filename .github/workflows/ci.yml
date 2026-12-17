@@ -10,40 +10,73 @@ permissions:
   contents: read
 
 jobs:
-  native:
-    name: ${{ matrix.host.label }}
-    strategy:
-      fail-fast: false
-      matrix:
-        host:
-          - label: Linux x86-64
-            target: linux-x86_64
-            runner: ubuntu-24.04
-            python: '3.9'
-            timeout: 90
-          - label: macOS arm64
-            target: macos-aarch64
-            runner: macos-15
-            python: '3.12'
-            timeout: 80
-          - label: macOS x86-64
-            target: macos-x86_64
-            runner: macos-15-intel
-            python: '3.12'
-            timeout: 80
-          - label: Windows x64
-            target: windows-x86_64
-            runner: windows-2025
-            python: '3.12'
-            timeout: 65
-    runs-on: ${{ matrix.host.runner }}
-    timeout-minutes: ${{ matrix.host.timeout }}
+  scope:
+    name: CI scope (auxiliary)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      linux: ${{ steps.route.outputs.linux }}
+      macos_arm64: ${{ steps.route.outputs.macos_arm64 }}
+      macos_x64: ${{ steps.route.outputs.macos_x64 }}
+      windows: ${{ steps.route.outputs.windows }}
+    steps:
+      - name: Check out the trusted PR base classifier
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: routing
+          persist-credentials: false
+          sparse-checkout: tools/ci_platforms.py
+          sparse-checkout-cone-mode: false
+
+      - name: Compare the exact PR merge tree without executing PR code
+        id: route
+        working-directory: routing
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_MERGE: ${{ github.sha }}
+        run: |
+          fallback() {
+            echo "Routing unavailable; all native checks will run."
+            echo 'linux=run' >> "$GITHUB_OUTPUT"
+            echo 'macos_arm64=run' >> "$GITHUB_OUTPUT"
+            echo 'macos_x64=run' >> "$GITHUB_OUTPUT"
+            echo 'windows=run' >> "$GITHUB_OUTPUT"
+          }
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || [[ ! -f tools/ci_platforms.py ]]; then
+            fallback
+            exit 0
+          fi
+          if ! git fetch --quiet --no-tags --depth=1 origin "refs/pull/$PR_NUMBER/merge"; then
+            fallback
+            exit 0
+          fi
+          if [[ "$(git rev-parse FETCH_HEAD)" != "$PR_MERGE" ]]; then
+            fallback
+            exit 0
+          fi
+          python3 -I -B tools/ci_platforms.py --event pull_request --base "$PR_BASE" \
+            --head "$PR_HEAD" --merge "$PR_MERGE" --actions-output "$GITHUB_OUTPUT"
+
+  # Only an explicit, successful "skip" permits avoiding a native job.
+  # On push/manual (router skipped) and routing failure, all three run.
+  linux:
+    name: Linux x86-64
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.linux != 'skip') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
-      # Inherit neither an out-of-tree bootstrap output location nor a
-      # Python override from the runner; each checkout owns its receipts.
+      CI_TARGET: linux-x86_64
+      CI_PYTHON: '3.9'
+      # Independent checkouts own their receipts and interpreter.
       BOOTSTRAP_DIR: ''
       PY: ''
-    steps:
+    steps: &native_steps
       - name: Preserve source line endings
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
@@ -51,10 +84,10 @@ jobs:
       - name: Set up primary Python
         uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.host.python }}
+          python-version: ${{ env.CI_PYTHON }}
 
       - name: Ensure Linux toolchain
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         shell: bash
         run: |
           tools_usable() {
@@ -89,14 +122,19 @@ jobs:
           path: cold-source
           persist-credentials: false
 
+      - name: Validate PR scope classification against real Git trees
+        if: env.CI_TARGET == 'linux-x86_64'
+        working-directory: cold-source
+        run: python -I -B tests/ci_platforms.py
+
       - name: Audit frozen inputs (Python 3.9)
-        if: matrix.host.target == 'linux-x86_64'
+        if: env.CI_TARGET == 'linux-x86_64'
         working-directory: cold-source
         run: python -I -B tests/anchor_audit.py
 
       - name: Cold source bootstrap (discard all outputs)
         working-directory: cold-source
-        run: python -I -B tests/ci_source_install.py cold ${{ matrix.host.target }}
+        run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
 
       - name: Check out source in installed-source
         uses: actions/checkout@v4
@@ -106,7 +144,7 @@ jobs:
           persist-credentials: false
 
       - name: Provision strict Linux JIT filesystem write denial
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: installed-source
         shell: bash
         run: |
@@ -128,7 +166,7 @@ jobs:
 
       - name: Clean source install, native core, CLI and supported JIT
         working-directory: installed-source
-        run: python -I -B tests/ci_source_install.py installed ${{ matrix.host.target }}
+        run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
 
       - name: Check out source in strict-source
         if: ${{ runner.os != 'Windows' }}
@@ -142,28 +180,28 @@ jobs:
         if: runner.os != 'Windows'
         working-directory: strict-source
         run: |
-          python -I -B tests/ci_source_install.py verify ${{ matrix.host.target }}
+          python -I -B tests/ci_source_install.py verify ${{ env.CI_TARGET }}
           ./bin/zincar test -j 4 --trust --strict
 
       - name: Versions
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: |
           python3 --version
           clang --version | head -1
 
       - name: Source path identities and diagnostics
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/source_path_identity.py .build/test/zincar1 linux-x86_64
 
       - name: std:time Linux LLVM runtime (default and --opt)
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/time_llvm.py
 
       - name: Compare native clock cost when std:time changes
-        if: ${{ matrix.host.target == 'linux-x86_64' && (github.event_name == 'pull_request') }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' && (github.event_name == 'pull_request') }}
         working-directory: strict-source
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -177,37 +215,37 @@ jobs:
           python3 -I -B bench/time_clock.py "$base_dir" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Native array ownership and directional I/O
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as linux-x86_64
 
       - name: Safe buffer slice_copy (native, LLVM, IR)
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/safe_buffer.py
 
       - name: Call-site mutable borrow (native, LLVM, IR)
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/borrow.py
 
       - name: Local owned bytes (native, LLVM, IR)
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/owned_bytes.py
 
       - name: Scoped byte views (native, LLVM, IR, rejected escapes)
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/scoped_bytes.py
 
       - name: std:json Writer reference and signal stream
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/json_writer.py
 
       - name: Checked generic functions
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: |
           python3 -I -B tests/generic_functions.py
@@ -222,49 +260,49 @@ jobs:
           python3 -B tests/propagation.py
 
       - name: Shared SHA-256 vectors
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/sha256_vectors.py
 
       - name: Linux shared ELF assembly
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/elf_asm_compat.py --self-build .build/test/zincar1 .build/test/zincar-as
 
       - name: Cross-check opt-in Intel Mach-O object relocation
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: >-
           python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as
           --cross-assembly-only --cross-clang clang
 
       - name: Safe JSON Lines statistics (Linux LLVM)
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/jsonl_stats.py --llvm-only
 
       - name: Startup arguments LLVM and target boundaries
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/startup_args.py --llvm-only
 
       - name: Linux hosted C ABI (native and LLVM)
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/c_abi_linux.py
 
       - name: Hosted C ABI string literal bytes
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/c_abi_strings.py
 
       - name: Generated symbol names beyond the old scratch limit
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 -I -B tests/symbol_names.py
 
       - name: Linux standalone f64 (native and LLVM)
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: |
           python3 -I -B tests/f64_sse2.py
@@ -272,7 +310,7 @@ jobs:
           python3 -I -B tests/f64_language.py
 
       - name: Linux native driver standard assembly
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: |
           driver="$RUNNER_TEMP/zincar-shared-elf-driver"
@@ -280,12 +318,12 @@ jobs:
           python3 -I -B tests/linux_elf_driver.py "$driver" .build/test/zincar1 .build/test/zincar-as
 
       - name: Named-module JSON CLI smoke
-        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
         run: python3 tests/zjq_smoke.py
 
       - name: Versions
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: |
           uname -m
@@ -293,52 +331,52 @@ jobs:
           clang --version | head -1
 
       - name: Ordinary f64 (native ARM64 and LLVM)
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/f64_language.py
 
       - name: std:time LLVM runtime (default and --opt)
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/time_llvm.py
 
       - name: Source path identities and diagnostics
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/source_path_identity.py .build/test/zincar1 macos-aarch64
 
       - name: Native array ownership and directional I/O
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as macos-aarch64
 
       - name: Safe buffer slice_copy (native, LLVM, IR)
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/safe_buffer.py
 
       - name: Call-site mutable borrow (native, LLVM, IR)
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/borrow.py
 
       - name: Local owned bytes (native, LLVM, IR)
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/owned_bytes.py
 
       - name: Scoped byte views (native, LLVM, IR, rejected escapes)
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/scoped_bytes.py
 
       - name: std:json Writer reference and signal stream
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/json_writer.py
 
       - name: Native external-project module and cache smoke
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         # Reuse the driver built by the preceding native test.
         run: >-
@@ -346,12 +384,12 @@ jobs:
           .build/mkexe.macos-aarch64 .build/test/zincar1 .build/test/zincar-as
 
       - name: macOS ARM64 shared Mach-O assembly
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/macho_asm_compat.py .build/test/zincar1 .build/test/zincar-as --self-build
 
       - name: Intel Mach-O and startup Args under Rosetta when available
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: |
           if arch -x86_64 /usr/bin/true 2>/dev/null; then
@@ -362,32 +400,32 @@ jobs:
           fi
 
       - name: Hosted C ABI cross-emission to Linux
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/c_abi_linux.py --emit-only
 
       - name: Startup arguments LLVM and target boundaries
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -I -B tests/startup_args.py --llvm-only
 
       - name: Hosted Darwin arm64 C ABI with native Clang
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -B tests/c_abi_macos.py
 
       - name: Hosted C ABI string literal bytes
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 -B tests/c_abi_strings.py
 
       - name: Named-module JSON CLI smoke
-        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
         run: python3 tests/zjq_smoke.py
 
       - name: Native Intel Python seed and Mach-O parity (no Rosetta)
-        if: ${{ matrix.host.target == 'macos-x86_64' }}
+        if: ${{ env.CI_TARGET == 'macos-x86_64' }}
         working-directory: strict-source
         run: >-
           python -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as
@@ -418,3 +456,45 @@ jobs:
         run: |
           test ! -e .build
           python3 -I -B tests/zscan_smoke.py
+
+  macos_arm64:
+    name: macOS arm64
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.macos_arm64 != 'skip') }}
+    runs-on: macos-15
+    timeout-minutes: 80
+    env:
+      CI_TARGET: macos-aarch64
+      CI_PYTHON: '3.12'
+      # Independent checkouts own their receipts and interpreter.
+      BOOTSTRAP_DIR: ''
+      PY: ''
+    steps: *native_steps
+
+  macos_x64:
+    name: macOS x86-64
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.macos_x64 != 'skip') }}
+    runs-on: macos-15-intel
+    timeout-minutes: 80
+    env:
+      CI_TARGET: macos-x86_64
+      CI_PYTHON: '3.12'
+      # Independent checkouts own their receipts and interpreter.
+      BOOTSTRAP_DIR: ''
+      PY: ''
+    steps: *native_steps
+
+  windows:
+    name: Windows x64
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.windows != 'skip') }}
+    runs-on: windows-2025
+    timeout-minutes: 65
+    env:
+      CI_TARGET: windows-x86_64
+      CI_PYTHON: '3.12'
+      # Independent checkouts own their receipts and interpreter.
+      BOOTSTRAP_DIR: ''
+      PY: ''
+    steps: *native_steps
