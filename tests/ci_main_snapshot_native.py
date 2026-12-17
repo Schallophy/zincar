@@ -181,6 +181,11 @@ def executable(path, data):
 
 def install_pair(source, target, receipt, merge):
     pair = verified_receipt(receipt, target, merge)
+    if target == "windows-x86_64":
+        # As in windows_bootstrap, resolve the clean source root before
+        # deriving the cache path. A runner TEMP can use an 8.3 spelling.
+        # Do not resolve the cache itself: its reparse guard stays intact.
+        source = source.resolve(strict=True)
     cache = source / ".build"
     if cache.exists():
         raise ValueError("installation candidate must start without a cache")

@@ -136,6 +136,32 @@ class SnapshotProof(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "receipt changed"):
             read(receipt, "macos-aarch64", A)
 
+    def test_windows_install_normalizes_source_alias_not_redirected_cache(self):
+        if os.name == "nt":
+            self.skipTest("portable alias fixture requires ordinary symbolic-link creation")
+        native = runpy.run_path(str(ROOT / "tests/ci_main_snapshot_native.py"))
+        receipt_dir = self.folder.parent / "win-receipts"
+        receipt_dir.mkdir()
+        receipt = native["audit_receipt"](receipt_dir, "windows-x86_64", A, self.pair)
+        native["BOOT"]["build_windows_jit"] = lambda _: b"stub runner; path fixture only"
+        source = self.folder.parent / "exact source root"
+        (source / "tools").mkdir(parents=True)
+        (source / "tools/jit_windows.c").write_text("native runner fixture input")
+        alias = self.folder.parent / "alias to exact root"
+        alias.symlink_to(source, target_is_directory=True)
+        install = native["install_pair"]
+        install(alias, "windows-x86_64", receipt, A)
+        cache = source / ".build/windows-x86_64"
+        active = cache / (cache / "current").read_text().strip()
+        self.assertEqual((active / "zincar1.exe").read_bytes(), self.pair["compiler"])
+        self.assertEqual((active / "zincar-as.exe").read_bytes(), self.pair["assembler"])
+        blocked = self.folder.parent / "blocked"
+        blocked.mkdir()
+        (blocked / ".build").symlink_to(source / ".build", target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "start without a cache"):
+            install(blocked, "windows-x86_64", receipt, A)
+        self.assertEqual((active / "zincar1.exe").read_bytes(), self.pair["compiler"])
+
     def test_tampered_compiler_fails_before_use(self):
         (self.folder / "compiler").write_bytes(b"not the authorized tool")
         with self.assertRaisesRegex(ValueError, "invalid exact-main compiler"):
