@@ -33,6 +33,7 @@ CHECKED = (
     ("borrow-try", FIXTURES / "borrow-try.zcr", False),
 )
 STDIO = FIXTURES / "stdio-first.zcr"
+STDIO_FILE = FIXTURES / "stdio-file.zcr"
 ARGS = FIXTURES / "startup-args.zcr"
 ARGS_MANY = FIXTURES / "startup-args-many.zcr"
 OPTION_RESULT = Path("examples/option-result.zcr")
@@ -43,7 +44,7 @@ ZCAT = Path("examples/zcat.zcr")
 
 def windows_sources():
     """Additional inputs absent from the source-only bootstrap staging list."""
-    return (*[source for _, source, _ in CHECKED], STDIO, ARGS, ARGS_MANY, JSONL, ZSCAN,
+    return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             Path("tests/fixtures/append.zcr"),
@@ -125,6 +126,11 @@ def run_core(root, cli, *, env=None):
         for data in (b"", b"input", b"a\0b"):
             verify(stdio, status=0, data=data, output=data + b"|ok\n", errors=b"note\n")
         passed("std-io")
+        file_io = build("std-io-file", STDIO_FILE)
+        unicode_file = work / "要过滤 !.txt"
+        unicode_file.write_bytes(b")")
+        verify(file_io, unicode_file, missing, status=0)
+        passed("std-io-file")
 
         # This runs on the actual host, including the source-installed
         # Windows driver, with the same normalized output handling as above.
