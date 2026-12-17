@@ -48,7 +48,7 @@ def main():
         core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
         core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=cache / "zincar1")
 
-    if host != "macos-aarch64":
+    if host == "linux-x86_64":
         print(f"JIT contract: native port not yet enabled for {host}; native core/CLI executed",
               flush=True)
 

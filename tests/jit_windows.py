@@ -17,7 +17,7 @@ def snapshot(root):
 
 
 def exercise(root, generation, env):
-    suite = runpy.run_path(str(ROOT / "tests/jit.py"))
+    contract = runpy.run_path(str(ROOT / "tests/jit_contract.py"))
     # The previous default no-JIT route is never used here. PATH has only
     # System32 and the working directory is not the installation directory.
     cmd = str(Path(os.environ["SystemRoot"]) / "System32/cmd.exe")
@@ -27,9 +27,9 @@ def exercise(root, generation, env):
     with tempfile.TemporaryDirectory(prefix="Zincar JIT script ! ") as tmp:
         work = Path(tmp)
         scripts = {
-            "args.zcr": suite["ARGS_SCRIPT"],
-            "filter.zcr": suite["FILTER_SCRIPT"],
-            "write.zcr": suite["WRITE_SCRIPT"],
+            "args.zcr": contract["ARGS_SCRIPT"],
+            "filter.zcr": contract["FILTER_SCRIPT"],
+            "write.zcr": runpy.run_path(str(ROOT / "tests/jit.py"))["WRITE_SCRIPT"],
             "logic.zcr": ("fn fib(n:i64) i64 { if (n < 2) { return n; } "
                           "return fib(n-1) + fib(n-2); }\n"
                           "fn main() i64 { if (fib(9) != 34) { return 9; } return 42; }\n"),
@@ -38,7 +38,6 @@ def exercise(root, generation, env):
         }
         for file, content in scripts.items():
             (work / file).write_text(content, encoding="utf-8")
-        before = (snapshot(root), snapshot(work))
         clean_env = dict(env, TMP=str(work / "nonexistent"), TEMP=str(work / "nonexistent"))
 
         def run_public(*args, data=b"", allow_temp=False):
@@ -53,6 +52,21 @@ def exercise(root, generation, env):
         def require(p, code, out):
             assert (p.returncode, p.stdout, p.stderr) == (code, out, b""), p
 
+        # Run the same native argument/stdin contract as the other hosts.
+        # Direct runner launch preserves arbitrary Win32 argv (embedded
+        # quotes); the public CMD entry additionally checks shell quoting.
+        def run_contract(source, *args, input_bytes=None, native=False):
+            return subprocess.run([*direct, *(("--native",) if native else ()),
+                                   source, "--", *args], cwd=work,
+                                  env=env if native else clean_env, input=input_bytes,
+                                  capture_output=True, timeout=50)
+
+        contract_work = work / "shared contract"
+        contract_work.mkdir()
+        contract["exercise"](contract_work, run_contract,
+                             run_native=lambda *a, **kw: run_contract(*a, **kw, native=True),
+                             cache_snapshot=lambda: snapshot(root))
+        before = (snapshot(root), snapshot(work))
         require(run_public("--safe", "--opt", "logic.zcr"), 42, b"")
         require(run_public("args.zcr", "--", "with space", "", "--flag",
                            "unicodé", "amp&bang!"), 42,
