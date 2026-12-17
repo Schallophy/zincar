@@ -56,14 +56,35 @@ the proleptic Gregorian calendar (including leap year 0000) and POSIX-style
 outside that interval returns `TIMESTAMP_RANGE`; callers who construct
 records directly still get range and fraction validation at formatting.
 
-`timestamp_from_unix`, `parse_rfc3339` and the two formatting functions
-are pure, clock-independent operations. They require neither system calls,
-heap allocation, a local time zone, nor external data. There is deliberately
-no current wall-clock acquisition API in this change. That follow-up needs
-an independent realtime primitive on Linux/macOS/Windows and the interpreter,
-with tested Unix-epoch conversion; it must not read the monotonic clock.
+Timestamp conversion and formatting are pure and require neither system
+calls nor a local time zone. `wall_now()` separately reads the current OS
+UTC realtime clock. It returns the same `TimestampResult`, with
+`Error(code, -1)` if the OS read fails, the result is invalid, or the build
+target has no realtime implementation. It uses fixed local storage and
+does not spawn an external process. A wall clock can jump backward/forward
+or repeat, including after synchronization and manual clock changes; never
+substitute it for `now()`/`Instant` in timeout handling.
+
+| Backend | Realtime source |
+| --- | --- |
+| Linux x86-64 native/LLVM; Linux arm64 native | `clock_gettime(CLOCK_REALTIME)` |
+| macOS arm64 and Intel native/LLVM | Darwin `ntp_gettime` 64-bit time sample |
+| Windows x64 native | `GetSystemTimePreciseAsFileTime` |
+| IR interpreter | Python `time.time_ns()` |
+
+Darwin's [NTP interface](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/sys/timex.h)
+returns a [full-width calendar sample](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/kern/kern_ntptime.c) without the raw
+`gettimeofday` seconds truncation. A successfully copied NTP synchronization
+state (including unsynchronized) is not an operation error or an assurance
+that the machine clock has been externally synchronized. Windows converts
+100 ns ticks since 1601 into Unix seconds and nanoseconds by dividing before
+subtracting the epoch delta. The nanosecond field is a representation, not
+a measure of the OS clock's precision or accuracy. Experimental Windows
+ARM64 native currently returns `WALL_CLOCK_UNSUPPORTED` (-95); hosted
+Windows LLVM is not a supported runtime.
+
 Timestamp arithmetic and public Gregorian component APIs may be added
-independently. Use monotonic instants for in-process timeouts.
+independently.
 
 ### Supported RFC 3339 profile
 

@@ -1,5 +1,6 @@
 module time;
 import "time_clock.zcr";
+import "time_wall_clock.zcr";
 
 pub enum Duration { Ok(i64), Error(i64) }
 pub enum Instant { Ok(i64), Error(i64) }
@@ -147,6 +148,7 @@ pub enum TimestampFormat { Written(i64), Need(i64), Error(i64) }
 
 pub const RFC3339_MAX_BYTES = 35;
 pub const TIMESTAMP_RANGE = -34;
+pub const WALL_CLOCK_UNSUPPORTED = -95;
 pub const TIMESTAMP_MIN_SECONDS = 0 - 62167219200;
 pub const TIMESTAMP_MAX_SECONDS = 253402300799;
 pub const RFC3339_PRECISION = -10001;
@@ -170,6 +172,24 @@ pub fn timestamp_from_unix(seconds: i64, nanoseconds: i64) self::TimestampResult
     let status = self::timestamp_valid(value);
     if (status != 0) { return self::TimestampResult.Error(status, -1); }
     return self::TimestampResult.Ok(value.seconds, value.nanoseconds);
+}
+
+// Read the OS calendar clock; never derive UTC from a monotonic reading.
+pub fn wall_now() self::TimestampResult {
+    match (time_wall_clock::read()) {
+        case Unix(seconds, nanos) { return self::timestamp_from_unix(seconds, nanos); }
+        case FileTime(ticks) {
+            // FILETIME is unsigned. Every tick count within our calendar
+            // range is below 2^63; a set high bit proves a range error
+            // before any signed arithmetic. Convert before subtracting
+            // epochs so a pre-1970 sample keeps its positive fraction.
+            if (ticks < 0) { return self::TimestampResult.Error(self::TIMESTAMP_RANGE, -1); }
+            let whole_seconds = ticks / 10000000;
+            let nanos = (ticks % 10000000) * 100;
+            return self::timestamp_from_unix(whole_seconds - 11644473600, nanos);
+        }
+        case Error(code) { return self::TimestampResult.Error(code, -1); }
+    }
 }
 
 fn leap_year(year: i64) bool {

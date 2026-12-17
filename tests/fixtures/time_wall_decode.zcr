@@ -1,0 +1,29 @@
+import "../../lib/time_wall_clock.zcr";
+
+fn unix_sample(status: i64, witness: i64) bool {
+    match (time_wall_clock::decode(status, -1, 999999999, witness)) {
+        case Unix(seconds, nanos) { return seconds == -1 && nanos == 999999999; }
+        case Error(code) { return false; }
+        case FileTime(ticks) { return false; }
+    }
+}
+
+fn rejected(status: i64, witness: i64, expected: i64) bool {
+    match (time_wall_clock::decode(status, 0, 0, witness)) {
+        case Unix(seconds, nanos) { return false; }
+        case Error(code) { return code == expected; }
+        case FileTime(ticks) { return false; }
+    }
+}
+
+fn main() i64 {
+    // Darwin uses the normal error channel for its NTP state. A valid
+    // state is usable only if it was actually written alongside the time.
+    if (!unix_sample(0, 0) || !unix_sample(-1, 1) || !unix_sample(-2, 2) ||
+        !unix_sample(-3, 3) || !unix_sample(-4, 4) || !unix_sample(-5, 5)) { return 7; }
+    if (!rejected(-1, -1, -1) || !rejected(-5, -1, -5) ||
+        !rejected(-13, -1, -13) || !rejected(-4, 5, -5) ||
+        !rejected(0, 6, -5) || !rejected(1, -1, -5)) { return 8; }
+
+    return 0;
+}

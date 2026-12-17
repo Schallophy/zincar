@@ -1,0 +1,32 @@
+module time_wall_clock;
+
+// Internal ABI: caller provides six aligned i64 words; last word starts at -1.
+// Linux and IR write Unix seconds/nanoseconds at offsets 0/8 and return zero.
+// Windows writes unsigned 100 ns FILETIME at offset 0 and returns 8.
+// Darwin's ntp_gettime writes the 48-byte user64_ntptimeval including the
+// full Unix timespec and the NTP state at offset 40. Darwin returns that
+// state through its syscall error register, separately from the copyout.
+pub enum Sample { Unix(i64, i64), FileTime(i64), Error(i64) }
+
+pub fn decode(status: i64, seconds: i64, nanos: i64, witness: i64) self::Sample {
+    if (witness != -1) {
+        // Only a written, matching NTP state proves that a negative
+        // return such as -5 was TIME_ERROR (unsynchronized), not I/O.
+        if (witness >= 0 && witness <= 5 && status == 0 - witness) {
+            return self::Sample.Unix(seconds, nanos);
+        }
+        return self::Sample.Error(-5);
+    }
+    if (status == 0) { return self::Sample.Unix(seconds, nanos); }
+    if (status == 8) { return self::Sample.FileTime(seconds); }
+    if (status < 0) { return self::Sample.Error(status); }
+    return self::Sample.Error(-5);
+}
+
+pub fn read() self::Sample {
+    var words: [6]i64 = [];
+    words[5] = -1;
+    var status = 0;
+    unsafe { status = sys_realtime(ptr(words)); }
+    return self::decode(status, words[0], words[1], words[5]);
+}

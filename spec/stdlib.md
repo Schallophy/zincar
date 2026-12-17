@@ -601,7 +601,8 @@ subject to the compiler's existing target and CI support.
 
 ### UTC timestamps and RFC 3339
 
-The calendar API is separate from `Instant` and does not read a clock.
+The calendar API is separate from `Instant`. `wall_now()` reads the
+current OS realtime clock; the other operations below do not read it.
 Read or provide Unix seconds and nanoseconds as a pair; it is not a count
 of nanoseconds since the epoch. Supported dates span Gregorian years
 0000–9999, with up to nine fractional digits.
@@ -611,6 +612,7 @@ pub struct Timestamp { seconds: i64, nanoseconds: i64 }
 pub enum TimestampResult { Ok(i64, i64), Error(i64, i64) }
 pub enum TimestampFormat { Written(i64), Need(i64), Error(i64) }
 
+pub fn wall_now() TimestampResult;
 pub fn timestamp_from_unix(seconds: i64, nanoseconds: i64) TimestampResult;
 pub fn parse_rfc3339(src: scoped []u8) TimestampResult;
 pub fn format_rfc3339(value: Timestamp, out: []mut u8) TimestampFormat;
@@ -625,6 +627,10 @@ to either formatter. `Error(code, pos)` uses a zero-based byte position
 text/fields, `TIMESTAMP_RANGE` (-34), `RFC3339_PRECISION` (-10001),
 `RFC3339_LEAP_SECOND` (-10002), and `RFC3339_UNKNOWN_OFFSET` (-10003).
 Negative Unix seconds are valid in `Ok`; never interpret them as errors.
+`wall_now()` uses `-1` as the error position, including OS read failures
+and `WALL_CLOCK_UNSUPPORTED` (-95) on experimental targets without this
+clock. The result may repeat or move backward; use monotonic `now()` when
+measuring or enforcing elapsed time.
 
 `Written(n)` returns the byte count, excluding any terminator (none is
 written). `Need(n)` returns the required size and leaves the whole

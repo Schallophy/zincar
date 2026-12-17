@@ -1,0 +1,21 @@
+import "std:time";
+import "std:io";
+
+fn main() i64 {
+    match (time::wall_now()) {
+        case Ok(seconds, nanos) {
+            let now = time::Timestamp { seconds: seconds, nanoseconds: nanos };
+            var out: [time::RFC3339_MAX_BYTES]u8 = [];
+            match (time::format_rfc3339(now, view_mut(out))) {
+                case Written(n) {
+                    if (io::write_all(io::STDOUT, out[0..n]) != n) { return 2; }
+                    if (io::write_line(io::STDOUT, "") < 0) { return 6; }
+                    return 0;
+                }
+                case Need(n) { return 3; }
+                case Error(code) { return 4; }
+            }
+        }
+        case Error(code, pos) { return 5; }
+    }
+}
