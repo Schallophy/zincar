@@ -602,6 +602,7 @@ fn call_ret_type(g, e) {
     let p = n_name(e);
     let n = n_namelen(e);
     if (is_view_io(p, n) || owner_op(p, n)) { return 4; }
+    if (name_is(p, n, "__zcr_arg_text", 14)) { return STR_TYPE; }
     if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12)) { return LANG_F64; }
     if (name_is(p, n, "f64_to_bits", 11)) { return 8; }
     if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
@@ -1596,7 +1597,7 @@ fn borrow_owner(g, arg, line) {
 fn call_has_borrow_arg(e) {
     var a = n_child(e);
     while (a != 0) {
-        if (n_kind(a) == AST_BORROW_MUT || is_bytes_view(a) || is_argv_view(a)) { return 1; }
+        if (n_kind(a) == AST_BORROW_MUT || is_bytes_view(a) || is_argv_view(a) || is_str_view(a)) { return 1; }
         a = n_sib(a);
     }
     return 0;
@@ -1638,6 +1639,66 @@ fn scoped_bytes_expr(g, e) {
 
 fn is_argv_view(e) {
     return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "argv_view", 9);
+}
+
+fn is_str_view(e) {
+    return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "str_view", 8);
+}
+
+fn is_arg_text(e) {
+    return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "__zcr_arg_text", 14);
+}
+
+// A plain str type is not proof. Recognize an exact ordinary, one-return
+// startup accessor (the std:args wrapper), never its module/name spelling.
+fn arg_text_wrapper(g, e) {
+    let sig = sig_slot(g, n_name(e), n_namelen(e));
+    if (!sig || get64(sig + 40)) { return 0; }
+    let f = get64(sig + 48);
+    if (n_kind(f) != 2 || fn_ret(f) != STR_TYPE) { return 0; }
+    let p = n_child(f);
+    if (!p || n_sib(p) || n_extra(p) != 4) { return 0; }
+    let st = n_child(n_blob(f));
+    if (!st || n_sib(st) || n_kind(st) != 9) { return 0; }
+    let result = n_child(st);
+    if (!is_arg_text(result) || n_kids(result) != 1) { return 0; }
+    let idx = n_child(result);
+    return n_kind(idx) == 15 && name_is(n_name(idx), n_namelen(idx), n_name(p), n_namelen(p));
+}
+
+const PROVEN_STATIC_TEXT = 4;
+
+fn str_view_proven(g, e) {
+    let k = n_kind(e);
+    if (k == 14 || is_null_lit(e)) { return 1; }
+    if (k == 15) {
+        let b = find_var_raw(g, n_name(e), n_namelen(e));
+        return b && get64(b + 40) == STR_TYPE && get8(GFRM(g) + frame_index(g, b)) == PROVEN_STATIC_TEXT;
+    }
+    return is_arg_text(e) || (k == 18 && arg_text_wrapper(g, e));
+}
+
+fn declare_scalar(g, s, v, ty, frame) {
+    var origin = frame;
+    if (ty == STR_TYPE && get64(g + 224) && !n_extra(s) && str_view_proven(g, n_child(s))) {
+        origin = PROVEN_STATIC_TEXT;
+    }
+    let b = declare(g, n_name(s), n_namelen(s), VT(v), VN(v), n_extra(s), ty, 0, 0);
+    frame_set(g, b, origin);
+    return 0;
+}
+
+fn gen_str_view(g, e) {
+    let line = n_line(e);
+    let value = n_child(e);
+    if (!get64(g + 224) || get64(g + 232)) { g_fail(g, line, "str_view requires checked safe code"); }
+    if (n_kids(e) != 1 || (!is_null_lit(value) && expr_type(g, value) != STR_TYPE)) {
+        g_fail(g, line, "str_view expects one str argument");
+    }
+    if (!str_view_proven(g, value)) { g_fail(g, line, "str_view requires proven literal, null or startup text"); }
+    let address = gen_expr(g, value);
+    let n = gen_strlen_of(g, address);
+    return vpair(g, VT(address), VN(address), VT(n), VN(n));
 }
 
 fn is_bytes_view(e) {
@@ -1931,7 +1992,8 @@ fn op_of(p, n) {
 fn builtin_meta(p, n) {
     if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12) ||
         name_is(p, n, "f64_to_bits", 11) || name_is(p, n, "i64_from_f64", 12)) { return 4; }
-    if (name_is(p, n, "argv_view", 9)) { return 4; }
+    if (name_is(p, n, "argv_view", 9) || name_is(p, n, "str_view", 8) ||
+        name_is(p, n, "__zcr_arg_text", 14)) { return 4; }
     if (name_is(p, n, "__zcr_args_snapshot", 19)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
@@ -2103,6 +2165,7 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
             var pr = 0;
             if (n_blob(pn) == PARAM_SCOPED_BYTES) {
                 if (is_argv_view(a)) { pr = gen_argv_view(g, a); }
+                else if (is_str_view(a)) { pr = gen_str_view(g, a); }
                 else if (is_bytes_view(a)) { pr = gen_owned_bytes_view(g, a); }
                 else { pr = gen_slice_checked(g, a, n_line(a), n_extra(pn), 1); }
             } else {
@@ -2301,7 +2364,7 @@ fn gen_slice_checked(g, e, line, dst, scoped) {
 // An expression that is expected to be []T → (ptr, len). wantw is the target element width in bytes.
 // A view preserves the element count, so all sources (including calls) must match the stride.
 fn gen_slice_operand(g, e, line, wantw) {
-    if (scoped_bytes_expr(g, e) || is_bytes_view(e) || is_argv_view(e)) {
+    if (scoped_bytes_expr(g, e) || is_bytes_view(e) || is_argv_view(e) || is_str_view(e)) {
         g_fail(g, line, "scoped byte view must not escape; use a scoped []u8 parameter");
     }
     return gen_read_slice(g, e, line, wantw);
@@ -2540,7 +2603,7 @@ fn gen_len(g, e, line) {
 fn gen_ptr(g, e, line) {
     require_unsafe(g, line, "ptr");
     let a = n_kid(e, 0);
-    if (scoped_bytes_expr(g, a) || is_bytes_view(a) || is_argv_view(a)) {
+    if (scoped_bytes_expr(g, a) || is_bytes_view(a) || is_argv_view(a) || is_str_view(a)) {
         g_fail(g, line, "cannot extract an address from a scoped byte view");
     }
     let at = expr_type(g, a);
@@ -2897,33 +2960,50 @@ fn gen_args_snapshot(g) {
     return vnew(g, 1, t);
 }
 
-// Only a valid process argument supplies the read-only view. Validate
-// the ordinal before reading the pointer table; scan, never copy, its bytes.
-fn gen_argv_view(g, e) {
+// Both startup operations use the checked process pointer table. argv_view
+// traps out of range; the scalar std:args accessor instead returns null.
+fn gen_argv_address(g, e, trap) {
     let line = n_line(e);
     let a = n_child(e);
     if (n_kids(e) != 1 || expr_type(g, a) != 4) {
-        g_fail(g, line, "argv_view expects one i64 argument");
+        g_fail(g, line, "startup argument access expects one i64 argument");
     }
     let idx = gen_expr(g, a);
     let snapshot = gen_args_snapshot(g);
     let count = new_tmp(g);
     emit_load(g, count, snapshot, 0, 8);
-    gen_bounds_check_v(g, idx, vnew(g, 1, count), line);
+    var missing = 0;
+    let addr = new_tmp(g);
+    if (trap) { gen_bounds_check_v(g, idx, vnew(g, 1, count), line); }
+    else {
+        missing = new_lab(g);
+        emit_const(g, addr, 0);
+        sc_guard(g, idx, 11, vnew(g, 0, 0), missing);
+        sc_guard(g, idx, 14, vnew(g, 1, count), missing);
+    }
     let argv = new_tmp(g);
     emit_load(g, argv, snapshot, 8, 8);
     let off = new_tmp(g);
     emit_binop(g, off, 3, idx, vnew(g, 0, 8));
     let slot = new_tmp(g);
     emit_binop(g, slot, 1, vnew(g, 1, argv), vnew(g, 1, off));
-    let addr = new_tmp(g);
     emit_load(g, addr, vnew(g, 1, slot), 0, 8);
-    let n = gen_strlen_of(g, vnew(g, 1, addr));
-    return vpair(g, 1, addr, VT(n), VN(n));
+    if (!trap) {
+        emit_jump(g, missing);
+        emit_label(g, missing);
+    }
+    return vnew(g, 1, addr);
+}
+
+fn gen_argv_view(g, e) {
+    let addr = gen_argv_address(g, e, 1);
+    let n = gen_strlen_of(g, addr);
+    return vpair(g, VT(addr), VN(addr), VT(n), VN(n));
 }
 
 fn gen_call(g, e, want_dst) {
     if (is_argv_view(e)) { g_fail(g, n_line(e), "argv_view requires a direct scoped []u8 argument"); }
+    if (is_str_view(e)) { g_fail(g, n_line(e), "str_view requires a direct scoped []u8 argument"); }
     if (is_bytes_view(e)) {
         g_fail(g, n_line(e), "bytes_view is only valid as a direct argument to a scoped []u8 parameter");
     }
@@ -2958,6 +3038,7 @@ fn gen_call(g, e, want_dst) {
             g_fail_name(g, line, "", p, n, " has no return value, cannot be used in an expression");
         }
         if (name_is(p, n, "__zcr_args_snapshot", 19)) { return gen_args_snapshot(g); }
+        if (is_arg_text(e)) { return gen_argv_address(g, e, 0); }
         if (name_is(p, n, "panic", 5)) {
             return gen_panic(g, e, line);
         }
@@ -3753,7 +3834,7 @@ fn gen_binding(g, s) {
     }
 
     // Look up the initializer before the new binding can shadow an outer name.
-    let frame = expr_frame_any(g, n_kid(s, 0));
+    let frame = expr_frame_any(g, init_expr);
     if (is_enum(ann)) {
         if (n_extra(s)) { g_fail(g, line, "enum bindings require let"); }
         let a = gen_enum(g, init_expr, ann);
@@ -3783,7 +3864,6 @@ fn gen_binding(g, s) {
         ty = expr_type(g, n_kid(s, 0));  // otherwise derive it from the initial value expression
     }
     let v = narrow_int(g, ty, raw);
-    let mut = n_extra(s);
     var val = v;
     if (VT(v) == 0) {
         let t = new_tmp(g);
@@ -3828,9 +3908,7 @@ fn gen_binding(g, s) {
             require_unsafe(g, line, "reinterpret integer as pointer");
         }
     }
-    let b = declare(g, n_name(s), n_namelen(s), VT(val), VN(val), mut, ty, 0, 0);
-    frame_set(g, b, frame);
-    return 0;
+    return declare_scalar(g, s, val, ty, frame);
 }
 
 fn gen_assign(g, s) {
