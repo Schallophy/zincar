@@ -118,11 +118,9 @@ emits output.
 
 ## File ownership is separate
 
-A file owner's numeric descriptor must not be releasable through checked raw
-APIs. `sys_close(i64)`, `io::close(i64)`, `lock::close(i64)`, and the legacy
-raw directory handle's `dr_close` can close a caller-selected numeric
-descriptor. Audit all such surfaces, including descriptor-replacing `dup2`
-and aliased/inherited platform handles. Prefer explicit unsafe raw authority
-over a hidden global registry; the checked file owner's close must consume
-ownership once even when the OS reports failure. Do not change the existing
-raw APIs as part of this byte-owner change.
+File ownership remains a separate problem. Checked code now requires explicit
+unsafe authority for [raw close and replacement](raw-handle-authority.md); the
+legacy raw directory state is also unsafe. This is only a prerequisite, not a
+File type: a future owner must keep its handle private and enforce the checked
+boundary for the entire compilation. Closing a file owner must consume it
+once even if the OS reports an error.

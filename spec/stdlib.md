@@ -334,6 +334,17 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
+### Checked file reads and automatic close
+
+Use `let file = file_open_read(path)` in a checked function. Read into a
+writable byte view with `file_read(file, view_mut(buffer))`; it returns bytes
+read, zero at EOF with a nonempty view, or a negative error (including a
+failed open). Successful opens close automatically on return. If you need
+to release the file earlier, use `file_close(file);`. The compiler rejects
+copying, reuse after close, and double close. See [the File contract and
+examples](owned-file.md). Keep numeric descriptors for borrowed streams or
+[explicit raw handle ownership](raw-handle-authority.md).
+
 ### Buffered input by physical line
 
 [`lib/line_reader.zcr`](../lib/line_reader.zcr) uses a caller-owned descriptor,
@@ -469,7 +480,7 @@ pub fn close(handle: i64) i64;
   description. It opens the file in place, creating it with mode 0600 if absent, and never
   truncates or replaces it.
 - `Acquired(handle)` means this process holds a reference to the locked open file
-  description. Keep the handle open for the lifetime of the lock; call `lock::close(handle)`
+  description. Keep the handle open for the lifetime of the lock; call `unsafe { lock::close_raw(handle); }`
   to release this descriptor.
 - `Busy` means another open file description currently holds the exclusive lock. It is never
   returned for an open/create/lock I/O failure.
@@ -478,7 +489,7 @@ pub fn close(handle: i64) i64;
   from `Busy`.
 - The lock lives on the opened **file description**, not on path existence. It is released only
   when the **last descriptor referring to that shared description** closes: via
-  `lock::close(handle)`, when every process holding a duplicate exits (including forced
+  `unsafe { lock::close_raw(handle); }`, when every process holding a duplicate exits (including forced
   termination), or by close-on-exec at exec. On POSIX, `fork` duplicates the descriptor into
   the child (the same open file description); `O_CLOEXEC` closes it only when the child calls
   `exec`, not at `fork`. If a forked child survives the parent with the descriptor still

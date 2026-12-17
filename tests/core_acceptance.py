@@ -52,6 +52,7 @@ def windows_sources():
     return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
+            FIXTURES / "owned-file.zcr",
             JSON, OWNED_VIEW,
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
@@ -144,6 +145,12 @@ def run_core(root, cli, *, env=None, compiler=None):
         unicode_file.write_bytes(b")")
         verify(file_io, unicode_file, missing, status=0)
         passed("std-io-file")
+        file_owner_in = work / "owned-file-input"
+        file_owner_in.write_bytes(b"*")
+        for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            file_owner = build("owned-file" + suffix, FIXTURES / "owned-file.zcr", *flags)
+            verify(file_owner, file_owner_in.name, "owned-file-missing", output=b"D")
+        passed("owned-file")
 
         json_exe = build("std-json", JSON)
         verify(json_exe, status=0, output=b'{"ok":true}\n')
@@ -215,6 +222,10 @@ def run_core(root, cli, *, env=None, compiler=None):
         exercise("argv_view.py")(compiler, root, target, work, build=build,
                                  cli=cli if source_installed else None, env=env)
         passed("scoped-argv-bytes")
+        exercise("raw_handle_authority.py")(compiler, root, target, env=env)
+        passed("raw-handle-authority")
+        exercise("owned_file.py")(compiler, root, target, env=env)
+        passed("owned-file-lifecycle")
         duration["run_interpreted"](root, work, compiler, target, cases, env)
         exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
         passed("source-path-identity")

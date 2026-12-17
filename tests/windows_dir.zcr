@@ -32,7 +32,7 @@ unsafe fn prepare() i64 {
     return 0;
 }
 
-fn walk() i64 {
+unsafe fn walk() i64 {
     var h: [48]u8 = [];
     var small: [17]u8 = [];
     if (dr_init(view_mut(h), "no-such-directory", view_mut(small)) != -2) { return 10; }
@@ -52,7 +52,7 @@ fn walk() i64 {
         if (!dr_name_is(view_mut(other), ".") && !dr_name_is(view_mut(other), "..")) { return 14; }
         step = dr_next(view_mut(other));
     }
-    if (step != -36 || dr_close(view_mut(other)) != 0) { return 15; }
+    unsafe { if (step != -36 || dr_close_raw(view_mut(other)) != 0) { return 15; } }
     var seen: [64]u8 = [];
     var total = 0;
     var dirs = 0;
@@ -83,12 +83,12 @@ fn walk() i64 {
         }
     }
     if (total != 64 || dirs != 1 || files != 1) { return 22; }
-    if (dr_next(view_mut(h)) != 0 || dr_close(view_mut(h)) != 0 || dr_close(view_mut(h)) != 0) { return 23; }
-    if (dr_init(view_mut(h), "目录 🚀", view_mut(small)) != 0 || dr_next(view_mut(h)) != 1 || dr_close(view_mut(h)) != 0) { return 24; }
+    unsafe { if (dr_next(view_mut(h)) != 0 || dr_close_raw(view_mut(h)) != 0 || dr_close_raw(view_mut(h)) != 0) { return 23; } }
+    unsafe { if (dr_init(view_mut(h), "目录 🚀", view_mut(small)) != 0 || dr_next(view_mut(h)) != 1 || dr_close_raw(view_mut(h)) != 0) { return 24; } }
     return 0;
 }
 
-fn links() i64 {
+unsafe fn links() i64 {
     unsafe {
         let skipped = sys_open("no-junction", 0);
         if (skipped >= 0) { return sys_close(skipped); }
@@ -106,13 +106,13 @@ fn links() i64 {
             hits = hits + 1;
         }
     }
-    if (hits != 1 || dr_close(view_mut(h)) != 0) { return 33; }
+    unsafe { if (hits != 1 || dr_close_raw(view_mut(h)) != 0) { return 33; } }
     if (dr_init(view_mut(h), "dir-links/shortcut", view_mut(buf)) != 0) { return 34; }
-    if (dr_next(view_mut(h)) != -40 || dr_close(view_mut(h)) != 0) { return 35; }
+    unsafe { if (dr_next(view_mut(h)) != -40 || dr_close_raw(view_mut(h)) != 0) { return 35; } }
     return 0;
 }
 
-fn main() i64 {
+unsafe fn main() i64 {
     var r = 0;
     unsafe { r = prepare(); }
     if (r != 0) { return r; }
