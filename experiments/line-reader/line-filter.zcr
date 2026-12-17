@@ -1,6 +1,6 @@
 import "std:args";
 import "std:io";
-include "../../lib/lines.zcr";
+import "../../lib/line_reader.zcr";
 include "../../lib/strbytes.zcr";
 
 const LINE_CAP = 262144;
@@ -21,21 +21,18 @@ fn contains(line: []u8, needle: []u8) bool {
 }
 
 fn filter(fd: i64, needle: []u8) i64 {
-    var cursor: [2]i64 = [];
+    var reader = line_reader::init(fd);
     var scratch: [8192]u8 = [];
     var line: [LINE_CAP]u8 = [];
     while (1) {
-        match (read_buffered_line(fd, view_mut(cursor), view_mut(scratch), view_mut(line))) {
+        match (line_reader::next(mut reader, view_mut(scratch), view_mut(line))) {
             case End() { return 0; }
             case Failed(_) { return error("line-filter: input read failed"); }
             case Overlong() { return error("line-filter: line exceeds 262144 bytes"); }
-            case Line(n) {
-                // Normalize one trailing CR and terminate each emitted record with LF.
-                var end = n;
-                if (end > 0 && line[end - 1] == 13) { end = end - 1; }
-                let data = line[0..end];
+            case Line(n, _) {
+                let data = line[0..n];
                 if (contains(data, needle)) {
-                    if (io::write_all(io::STDOUT, data) != end || io::write_line(io::STDOUT, "") < 0) {
+                    if (io::write_all(io::STDOUT, data) != n || io::write_line(io::STDOUT, "") < 0) {
                         return error("line-filter: stdout write failed");
                     }
                 }

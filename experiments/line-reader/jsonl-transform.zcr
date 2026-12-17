@@ -1,7 +1,7 @@
 // Baseline transport for the converter. --frame-only opts in to raw forwarding.
 import "std:args";
 import "std:io";
-include "../../lib/lines.zcr";
+import "../../lib/line_reader.zcr";
 include "../../lib/writer.zcr";
 
 const LINE_CAP = 262144;
@@ -25,17 +25,20 @@ fn main() i64 {
         io::write_line(io::STDERR, "jsonl-transform: JSON transformation unavailable; use --frame-only for raw records");
         return 2;
     }
+    var reader = line_reader::init(io::STDIN);
     var scratch: [8192]u8 = [];
     var line: [LINE_CAP]u8 = [];
-    var cursor: [2]i64 = [];
     var number = 1;
     while (1) {
-        match (read_buffered_line(io::STDIN, view_mut(cursor), view_mut(scratch), view_mut(line))) {
+        match (line_reader::next(mut reader, view_mut(scratch), view_mut(line))) {
             case End() { return 0; }
             case Failed(_) { return report(number, "input read failed"); }
             case Overlong() { return report(number, "record exceeds 262144 bytes"); }
-            case Line(n) {
-                if (io::write_all(io::STDOUT, line[0..n]) != n || io::write_line(io::STDOUT, "") < 0) {
+            case Line(n, ending) {
+                // Frame mode preserves the input delimiter; synthesize LF at EOF.
+                var suffix: str = "\n";
+                if (ending == line_reader::CRLF) { suffix = "\r\n"; }
+                if (io::write_all(io::STDOUT, line[0..n]) != n || io::write_text(io::STDOUT, suffix) < 0) {
                     return report(number, "stdout write failed");
                 }
                 number = number + 1;

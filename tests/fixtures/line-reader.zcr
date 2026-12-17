@@ -1,0 +1,73 @@
+import "std:args";
+import "std:io";
+import "../../lib/line_reader.zcr";
+
+fn error_while_draining(path: str) i64 {
+    var fd = 0;
+    unsafe { fd = sys_open(path, 0); }
+    if (fd < 0) { return 10; }
+    var reader = line_reader::init(fd);
+    var scratch: [16]u8 = [];
+    var line: [1]u8 = [];
+    let input = view_mut(scratch);
+    let output = view_mut(line);
+    // The first read from the regular file fills scratch with "\nabcdef".
+    // Closing now leaves a buffered overlong prefix but makes the next
+    // refill fail. The reader must report that error before any Overlong.
+    var empty_line = false;
+    match (line_reader::next(mut reader, input, output)) {
+        case Line(n, ending) { empty_line = n == 0 && ending == line_reader::LF; }
+        case End() {}
+        case Overlong() {}
+        case Failed(_) {}
+    }
+    if (sys_close(fd) != 0 || !empty_line) { return 11; }
+    if (reader.end - reader.pos <= len(output)) { return 16; }
+    for (var retry = 0; retry < 2; retry = retry + 1) {
+        match (line_reader::next(mut reader, input, output)) {
+            case Failed(code) { if (code != 0 - 9) { return 12; } }
+            case Overlong() { return 13; }
+            case End() { return 14; }
+            case Line(_, _) { return 15; }
+        }
+    }
+    return 0;
+}
+
+fn dump(cap: i64) i64 {
+    var reader = line_reader::init(io::STDIN);
+    var scratch: [3]u8 = [];
+    var line: [4]u8 = [];
+    let input = view_mut(scratch);
+    let output = view_mut(line)[0..cap];
+    var done = false;
+    while (!done) {
+        match (line_reader::next(mut reader, input, output)) {
+            case End() { done = true; }
+            case Failed(_) { return 1; }
+            case Overlong() { io::write_line(io::STDOUT, "overlong"); }
+            case Line(n, ending) {
+                var label: str = "EOF:";
+                if (ending == line_reader::LF) { label = "LF:"; }
+                if (ending == line_reader::CRLF) { label = "CRLF:"; }
+                io::write_text(io::STDOUT, label);
+                io::write_all(io::STDOUT, line[0..n]);
+                io::write_line(io::STDOUT, "");
+            }
+        }
+    }
+    match (line_reader::next(mut reader, input, output)) {
+        case End() { return 0; }
+        case Failed(_) { return 2; }
+        case Overlong() { return 2; }
+        case Line(_, _) { return 2; }
+    }
+    return 2;
+}
+
+fn main() i64 {
+    if (args::count() == 1) { return dump(4); }
+    let path = args::get(1);
+    if (path == "--zero") { return dump(0); }
+    return error_while_draining(path);
+}

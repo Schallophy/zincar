@@ -314,6 +314,14 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
+### Buffered input by physical line
+
+[`lib/line_reader.zcr`](../lib/line_reader.zcr) uses a caller-owned descriptor,
+read buffer, and destination buffer. It reports LF, CRLF, and unterminated
+records and drains oversized records before reporting them. See the
+[line-reader examples](../experiments/line-reader/README.md) for the API,
+capacity and recovery contract.
+
 ## 12. File metadata (`lib/stat.zcr`)
 
 `st_mode`, `st_size`, `st_mtime`, `st_nsec`, `is_dir` and `is_file` wrap `sys_stat`.
