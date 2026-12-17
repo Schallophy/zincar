@@ -478,7 +478,9 @@ fn ll_alloca_entry(g, f) {
     return 0;
 }
 
-fn ll_sys_arm(g, h, x) {
+// Materialize operands before the inline assembly instruction, then reuse
+// their SSA names (or literals) when writing its constraint operands.
+fn ll_sys_begin(g, x) {
     let ap = i_argp(x);
     let vals = get64(g + 88);
     var i = 0;
@@ -487,16 +489,16 @@ fn ll_sys_arm(g, h, x) {
         else { put64(vals + i * 8, 0 - 1); }
         i = i + 1;
     }
-    var is_exit = 0;
-    if (zcr_strcmp(sdata(i_f1(x)), "exit") == 0) { is_exit = 1; }
     let r = ll_new(g);
     bo_num(g, "  %v", r);
     bo(g, " = call i64 asm sideeffect \"");
-    bo_num(g, "mov x0, $1\\0Amov x1, $2\\0Amov x2, $3\\0Amov x3, $4\\0Amov x4, $5\\0Amov x5, $6\\0Amov x16, #", am_sys_num(i_f1(x)));
-    bo(g, "\\0Asvc #0x80");
-    if (is_exit == 0) { bo(g, "\\0Acneg $0, x0, cs"); }
-    bo(g, "\", \"=r,r,r,r,r,r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x16},~{cc},~{memory}\"(");
-    i = 0;
+    return r;
+}
+
+fn ll_sys_end(g, x, r) {
+    let ap = i_argp(x);
+    let vals = get64(g + 88);
+    var i = 0;
     while (i < 6) {
         if (i != 0) { bo(g, ", "); }
         bo(g, "i64 ");
@@ -511,40 +513,35 @@ fn ll_sys_arm(g, h, x) {
     return 0;
 }
 
+fn ll_sys_arm(g, h, x) {
+    let r = ll_sys_begin(g, x);
+    bo(g, "mov x0, $1\\0Amov x1, $2\\0Amov x2, $3\\0Amov x3, $4\\0Amov x4, $5\\0Amov x5, $6");
+    let sleep = zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0;
+    if (sleep) { bo(g, "\\0Asub x3, x0, #1\\0Amov x4, #60000\\0Acmp x3, x4\\0Amov $0, #-22\\0Ab.hs 1f\\0Amov x2, x0\\0Amov x0, #0\\0Amov x1, #0"); }
+    bo_num(g, "\\0Amov x16, #", am_sys_num(i_f1(x)));
+    bo(g, "\\0Asvc #0x80");
+    if (zcr_strcmp(sdata(i_f1(x)), "exit") != 0) { bo(g, "\\0Acneg $0, x0, cs"); }
+    if (sleep) { bo(g, "\\0A1:"); }
+    bo(g, "\", \"=r,r,r,r,r,r,r,~{x0},~{x1},~{x2},~{x3},~{x4},~{x5},~{x16},~{cc},~{memory}\"(");
+    return ll_sys_end(g, x, r);
+}
+
 // x86-64: rax = syscall number, rdi/rsi/rdx/r10/r8/r9 = args.
 // macOS signals errors via carry; Linux already returns -errno, so the
 // normalization epilogue is emitted only for macOS.
 fn ll_sys_x86(g, h, x, norm) {
-    let ap = i_argp(x);
-    let vals = get64(g + 88);
-    var i = 0;
-    while (i < 6) {
-        if (i < i_nargs(x)) { put64(vals + i * 8, ll_op(g, ap + i * 16, 0)); }
-        else { put64(vals + i * 8, 0 - 1); }
-        i = i + 1;
-    }
-    let r = ll_new(g);
-    bo_num(g, "  %v", r);
-    bo(g, " = call i64 asm sideeffect \"");
-    bo_num(g, "movq $1, %rdi\\0Amovq $2, %rsi\\0Amovq $3, %rdx\\0Amovq $4, %r10\\0Amovq $5, %r8\\0Amovq $6, %r9\\0Amovq $$", sys_num_of(h, i_f1(x)));
+    let r = ll_sys_begin(g, x);
+    bo(g, "movq $1, %rdi\\0Amovq $2, %rsi\\0Amovq $3, %rdx\\0Amovq $4, %r10\\0Amovq $5, %r8\\0Amovq $6, %r9");
+    let sleep = zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0;
+    if (sleep) { bo(g, "\\0Aleaq -1(%rdi), %rdx\\0Acmpq $$60000, %rdx\\0Amovq $$-22, %rax\\0Ajae 1f\\0Amovq %rdi, %rdx\\0Axorl %edi, %edi\\0Axorl %esi, %esi"); }
+    bo_num(g, "\\0Amovq $$", sys_num_of(h, i_f1(x)));
     bo(g, ", %rax\\0Asyscall");
     if (norm != 0) {
         bo(g, "\\0Asbbq %r11, %r11\\0Axorq %r11, %rax\\0Asubq %r11, %rax");
     }
+    if (sleep) { bo(g, "\\0A1:"); }
     bo(g, "\\0Amovq %rax, $0\", \"=r,r,r,r,r,r,r,~{rax},~{rdi},~{rsi},~{rdx},~{r10},~{r8},~{r9},~{r11},~{rcx},~{cc},~{memory}\"(");
-    i = 0;
-    while (i < 6) {
-        if (i != 0) { bo(g, ", "); }
-        bo(g, "i64 ");
-        let v = get64(vals + i * 8);
-        if (v >= 0) { bo_num(g, "%v", v); }
-        else if (i < i_nargs(x)) { ll_imm(g, get64(ap + i * 16 + 8)); }
-        else { bo(g, "0"); }
-        i = i + 1;
-    }
-    bo(g, ")\n");
-    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), r); }
-    return 0;
+    return ll_sys_end(g, x, r);
 }
 
 // macOS pipe() takes no arguments and returns the two fds in x0/x1 (arm64)

@@ -51,6 +51,8 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             JSON,
             Path("tests/fixtures/append.zcr"),
+            Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
+            Path("tests/fixtures/time_fake_clock.zcr"),
             FIXTURES / "line-reader.zcr", LINE_READER_EXAMPLES / "line-filter.zcr",
             LINE_READER_EXAMPLES / "jsonl-transform.zcr")
 
@@ -63,7 +65,7 @@ def checkout_output(root, output):
     return (parent / output.name).relative_to(root.resolve(strict=True))
 
 
-def run_core(root, cli, *, env=None):
+def run_core(root, cli, *, env=None, compiler=None):
     windows = sys.platform == "win32"
     system = (sys.platform, platform.machine().lower())
     if system not in {("win32", "amd64"), ("win32", "x86_64"),
@@ -180,6 +182,19 @@ def run_core(root, cli, *, env=None):
         time_exe = build("std-time", Path("tests/fixtures/time.zcr"), *language_flags)
         exercise("time.py")(time_exe, work, env=env)
         passed("std-time")
+        duration = runpy.run_path(str(ROOT / "tests/time_duration.py"))
+        real, fake = duration["sources"](root, work)
+        cases = (("std-time-duration", real, True), ("std-time-injected", fake, False))
+        for name, source, actual_clock in cases:
+            source_arg = checkout_output(root, source) if windows else source
+            exe = build(name, source_arg, *language_flags)
+            duration["run"]([exe], work, env, actual_clock)
+            passed(name)
+        if compiler is None:
+            compiler = root / ".build/test/zincar1"
+        target = {"win32": "windows-x86_64", "darwin": "macos-aarch64",
+                  "linux": "linux-x86_64"}[sys.platform]
+        duration["run_interpreted"](root, work, compiler, target, cases, env)
         append_exe = build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
         exercise("append.py")(append_exe, work, env=env)
         passed("std-append")

@@ -190,6 +190,7 @@ class Interp:
             "lock_open": self._sys_lock_open,
             "monotonic_ns": self._sys_monotonic_ns,
             "open_append": self._sys_open_append,
+            "sleep_ms": self._sys_sleep_ms,
         }
 
     # --- syscalls: really executed, not simulated ---
@@ -246,6 +247,15 @@ class Interp:
             return time.monotonic_ns()
         except OSError as e:
             return -e.errno
+
+    def _sys_sleep_ms(self, ms: int) -> int:
+        if not 0 < ms <= 60_000:
+            return -22
+        try:
+            time.sleep(ms / 1000)
+        except OSError as e:
+            return -(e.errno or 5)
+        return 0
 
     def _sys_open(self, path: int, flags: int) -> int:
         try:

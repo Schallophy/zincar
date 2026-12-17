@@ -1,0 +1,27 @@
+import "std:time";
+
+fn rejected(ms: i64) bool {
+    var code = 0;
+    unsafe { code = sys_sleep_ms(ms); }
+    return code == -22;
+}
+
+fn main() i64 {
+    if (!rejected(-1)) { return 7; }
+    if (!rejected(0)) { return 8; }
+    if (!rejected(60001)) { return 9; }
+    if (!rejected(4294967297)) { return 10; }
+
+    let start = time::now();
+    let delay = time::duration_ms(25);
+    if (time::sleep_for(delay) != 0) { return 1; }
+    if (time::duration_as_ns(time::elapsed_since(start)) < 25000000) { return 2; }
+
+    let from = time::now();
+    let target = time::instant_add(from, delay);
+    if (time::sleep_until(target) != 0) { return 3; }
+    if (time::duration_as_ns(time::elapsed_since(from)) < 25000000) { return 4; }
+    if (time::sleep_until(from) != 0) { return 5; }
+    if (time::sleep_for(time::duration_ns(0)) != 0) { return 6; }
+    return 0;
+}

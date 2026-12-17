@@ -196,7 +196,7 @@ class Syscall:
 SYS_NAMES = ("read", "write", "open", "close", "exit", "fork", "execve",
              "wait4", "pipe", "dup2", "getpid", "stat", "getdents", "getcwd", "create",
              "rename", "mem_alloc", "mem_free", "lock_open", "monotonic_ns",
-             "open_append")
+             "open_append", "sleep_ms")
 
 INSTRUCTION_TYPES = (Const, Copy, Binop, Load, Store, Label, Jump, Branch,
                      Call, Ret, Alloca, Global, Syscall)
@@ -231,10 +231,10 @@ class Module:
 
 # ---------------------------------------------------------------- text -> data
 
-_FN_RE = re.compile(r"^fn\s+(\w+)\s*\(([^)]*)\)\s*:$")
+_FN_RE = re.compile(r"^fn\s+([\w.]+)\s*\(([^)]*)\)\s*:$")
 _LABEL_RE = re.compile(r"^(\w+):$")
 _DST_RE = re.compile(r"^t(\d+)\s*=\s*(.+)$")
-_CALL_RE = re.compile(r"^call\s+(\w+)\s*\((.*)\)$")
+_CALL_RE = re.compile(r"^call\s+([\w.]+)\s*\((.*)\)$")
 _LOAD_RE = re.compile(r"^load(\d)?\[([tp]\d+)\s*\+\s*(-?\d+)\]$")
 _STORE_RE = re.compile(r"^store(\d)?\[([tp]\d+)\s*\+\s*(-?\d+)\]\s*=\s*(.+)$")
 _BR_RE = re.compile(r"^br\s+([tp]\d+)\s*,\s*(\w+)\s*,\s*(\w+)$")

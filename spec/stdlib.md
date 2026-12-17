@@ -500,33 +500,55 @@ pub fn close(handle: i64) i64;
 
 ## 17. Time (`std:time`)
 
-`import "std:time";` exposes a minimal monotonic clock in nanoseconds:
+Import `"std:time"`. See the [time design](time.md) for the stage 1 range,
+clock domain, suspend behavior and the planned UTC and time zone contracts.
 
-```zincar
-module time;
-pub fn monotonic_ns() i64;
-```
+| API | Result |
+| --- | --- |
+| `monotonic_ns()` | Legacy i64 nanosecond clock reading, or negative errno |
+| `now()` | `Instant` in the monotonic clock domain |
+| `duration_ns(n)`, `duration_us(n)`, `duration_ms(n)`, `duration_seconds(n)` | Checked `Duration` |
+| `duration_as_ns(d)`, `duration_as_us_floor(d)`, `duration_as_ms_floor(d)`, `duration_as_seconds_floor(d)` | Nonnegative i64 count, or a negative error |
+| `duration_add(a, b)`, `duration_sub(a, b)` | Checked `Duration` |
+| `instant_add(t, d)`, `instant_sub(t, d)` | Checked `Instant` |
+| `duration_since(end, start)`, `elapsed_since(start)` | Checked `Duration` |
+| `sleep_for(d)`, `sleep_until(deadline)` | 0 on success, negative error on failure |
 
-- `monotonic_ns()` returns a non-negative count of **nanoseconds** on success and a negative
-  errno on failure. It is a reading of a monotonic clock, not a calendar clock.
-- Use readings only to compute differences between two readings (`later - earlier`), for
-  timeouts, elapsed time and delays. The origin is unspecified, may change on reboot, and
-  must never be interpreted as a date or time of day. The value never decreases between
-  calls on one host and is unaffected by wall-clock adjustments.
-- The primitive `sys_monotonic_ns()` has the same contract. Linux x86-64 uses
-  `clock_gettime(CLOCK_MONOTONIC)`; macOS uses `mach_absolute_time` with the Mach timebase
-  (raw Mach traps in the native backend, libSystem calls in the LLVM backend); Windows uses
-  `QueryPerformanceCounter`/`QueryPerformanceFrequency` and imports them only when used.
-  Scaling is done with quotient/remainder so the intermediate product does not overflow.
-- The shared test `tests/fixtures/time.zcr` + `tests/time.py` (run by
-  `tests/core_acceptance.py` on Linux, macOS and Windows) checks consecutive readings never
-  decrease, advance after a short wait, keep advancing across processes without requiring a
-  fixed elapsed duration, and match the host monotonic clock's elapsed scale within a wide
-  10x tolerance (rejecting microsecond or raw-tick units). Linux CI also runs
-  `tests/time_llvm.py`, which builds with `--backend=llvm` and executes the artifact in both
-  default and `--opt` modes. The IR interpreter implements the same primitive with Python's
-  monotonic nanosecond clock.
+Each nominal enum has `Ok(i64)` and `Error(i64)` cases. Use the public
+operations to obtain values. Library-generated error values are `INVALID`
+(-22, negative duration or malformed value), `UNDERFLOW` (-34, negative
+difference or instant before the origin), and `OVERFLOW` (-75, sum or
+scaling outside the range). Clock and wait failures propagate negative
+platform errno values. Check for negative scalar results before using them
+as counts. Where two inputs carry errors, arithmetic propagates the left
+input first. Duration and Instant arithmetic uses no heap allocation.
 
+For a monotonic timeout, save one deadline and reuse it across retries.
+
+~~~zincar
+import "std:time";
+
+fn main() i64 {
+    let deadline = time::instant_add(time::now(), time::duration_ms(200));
+    let status = time::sleep_until(deadline);
+    if (status < 0) { return 1; }
+    return 0;
+}
+~~~
+
+The wait primitive parks the thread with a bounded relative interval via
+`poll(NULL, 0, ms)` on Linux and Darwin or `Sleep(ms)` on Windows. The
+deadline policy is shared by native, LLVM and interpreter builds and works
+with one-millisecond request granularity. The raw primitive's argument
+must be in 1–60,000 milliseconds. An out-of-range i64 returns -22 before entering the OS. An interrupted park (`-EINTR`) is
+retried against the original deadline.
+
+Native Linux x86-64, macOS arm64 and Windows x64 are covered by core
+acceptance. Linux x86-64 and macOS arm64 also execute both default and
+optimized LLVM builds. Windows LLVM and hosted C ABI syscalls are not
+supported by the compiler. The same fixtures emit IR using the platform's
+compiler and run under the Python IR interpreter. Intel macOS is opt-in,
+subject to the compiler's existing target and CI support.
 
 ## 18. JSON (`std:json`)
 

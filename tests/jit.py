@@ -5,16 +5,20 @@ The test stages a fresh source checkout, runs the real source installer
 (tools/bootstrap.py --install), then exercises the installed launcher. It never calls a JIT
 preparation command or warms a .build cache before the acceptance run.
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import pathlib
 import platform
+import runpy
 import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
@@ -469,6 +473,45 @@ def test_compile_error_crash_ctrl_c(work, installed):
             p.wait()
 
 
+def test_concurrent_bridge_publication(work, installed):
+    bridge = runpy.run_path(str(installed / "asm0" / "arm64_bridge.py"))
+    src = installed / "bootstrap" / "2026.12.14-02e0ba1" / "src" / "zincar" / "as.zcr"
+    cache = work / "bridge-cache"
+    entry = bridge["prepare"](src, cache)
+    include = entry.with_name("as_arm64.zcr")
+    expected = {entry: entry.read_bytes(), include: include.read_bytes()}
+    staged = threading.Barrier(5)
+    release = threading.Barrier(5)
+    replace = os.replace
+
+    def publish(tmp, dest):
+        tmp = pathlib.Path(tmp)
+        dest = pathlib.Path(dest)
+        must(tmp != dest and tmp.parent == dest.parent,
+             "bridge temp must be unique and on the same filesystem", (tmp, dest))
+        must(tmp.read_bytes() == expected[dest], "bridge staged incomplete source", tmp)
+        if dest == include:
+            staged.wait(timeout=20)
+            release.wait(timeout=20)
+        return replace(tmp, dest)
+
+    with patch.object(os, "replace", side_effect=publish):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            writers = [pool.submit(bridge["prepare"], src, cache) for _ in range(4)]
+            # Pause all four writers just before publication; the currently
+            # published entry and include must still be complete and readable.
+            staged.wait(timeout=20)
+            before = {p: p.read_bytes() for p in expected}
+            release.wait(timeout=20)
+            must(before == expected, "bridge writer invalidated a live source file")
+            for writer in writers:
+                must(writer.result(timeout=20) == entry, "bridge writer chose another path")
+    must({p: p.read_bytes() for p in expected} == expected,
+         "bridge published incomplete source")
+    must(set(entry.parent.iterdir()) == set(expected), "bridge left temporary source files")
+
+
+
 def main():
     skip_if_not_apple_silicon()
     with tempfile.TemporaryDirectory(prefix="zincar-installed-jit-") as d:
@@ -477,6 +520,8 @@ def main():
         installed = original.rename(work / "relocated installed tree")
         test_real_install_acceptance(work, installed)
         print("  ok relocated source install: read-only cwd/cache, sandbox, user file write")
+        test_concurrent_bridge_publication(work, installed)
+        print("  ok concurrent bridge publication preserves complete source")
         test_uninstalled_and_tool_failures(work, installed)
         print("  ok missing tools / version mismatch refuse without writes")
         test_migration_and_contract(work, installed)
