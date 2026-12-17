@@ -40,3 +40,45 @@ while its independent rebuild is part of the control. Per-worker first install
 and the full control's recovery tail are reported separately. The active lanes
 do not claim full recovery or end-to-end PR wall time. Separate full control
 preserves the expensive recovery checks and is always required by this experiment.
+
+## Actual pull-request clock
+
+The separate **Windows x64 / optional real PR timing** job runs for a
+same-repository PR into `main` whose head starts with
+`experiment/windows-snapshot-sample-`. It verifies the GitHub merge commit's
+ordered parents against the exact PR base and head. Workflow/setup/unknown
+changes, tests, and absent/currently expired approval use visibly labelled
+full cold build, native source installation, and recovery; the first PR
+introducing these files necessarily takes this full-control route. A changed
+manifest, unexpected producer, malformed archive, or transport error is a
+failure, not a cache miss. Normal four-platform required CI is unchanged;
+its Windows cold and recovery are not silently replaced.
+
+A separate owner decision is needed before any prebuilt executables are
+published, especially on a public repository. This consumer adds no publisher,
+cache-writer, release, or artifact upload. An approved publisher would have
+to live on independently reviewed main, only run via a maintainer-initiated
+`workflow_dispatch` there, and produce an immutable artifact named
+`zincar-windows-x64-<exact-main-sha>`. A maintainer must independently verify
+an additional clean cold compiler and assembler build and deterministic JIT
+runner before approving the exact run, attempt, artifact ID and manifest
+digest through the repository-owned `ZINCAR_WINDOWS_PILOT_APPROVAL` variable
+(JSON keys `base`, `run`, `attempt`, `artifact`, `manifest`). The checked
+producer workflow path is `.github/workflows/ci-approved-windows-snapshot.yml`;
+the script refuses other producer identities. The expected canonical JSON
+manifest uses format `zincar-exact-main-windows-tools-v1`, exact `base`,
+`target: windows-x86_64`, base input `closure`, role
+`approved-current-three-tools`, and `tools` with sha256 values for the
+three flat files `compiler`, `assembler`, `runner`. No PR may write an
+artifact or choose its own authority.
+
+After the inert trial harness is adopted and the owner authorizes one artifact,
+a docs-only sample branch based on the exact pinned main exercises direct use;
+a separate compiler-source sample exercises rebuild/convergence with that base
+pair and the common unchanged Windows runner. Both run the same native parallel
+contract proven in the push-only pilot. Compare the job's completion time to
+the triggering GitHub run creation time, including queue/checkout/setup, with
+queue (`run.created_at` to job `started_at`) and the logged eligibility,
+verified fetch, exact-current preparation, and native parallel phases visible.
+Read the actual GitHub job metadata; never equate the Python timing line with
+wall time or claim fast-route numbers before a native hosted run.
