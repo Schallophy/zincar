@@ -27,9 +27,11 @@ def exercise(compiler, root, target, work, *, env=None, build=None):
     write(project / "left/same.zcr", "fn left_value() i64 { return 12; }\n")
     write(project / "right/same.zcr", "fn right_value() i64 { return 20; }\n")
 
-    def compile_raw(spelling, label, *, failure=False, source_cwd=False, code_target=target):
-        args = [compiler, spelling, "--emit=ir", "--safe", "--target=" + code_target,
+    def compile_raw(spelling, label, *, failure=False, source_cwd=False, code_target=target, safe=True):
+        args = [compiler, spelling, "--emit=ir", "--target=" + code_target,
                 "--stdlib-root=" + (root / "lib").as_posix()]
+        if safe:
+            args.append("--safe")
         if source_cwd:
             args.append("--source-cwd=" + str(root.resolve()))
         if sys.platform == "win32":
@@ -45,8 +47,8 @@ def exercise(compiler, root, target, work, *, env=None, build=None):
         return subprocess.run([sys.executable, "-I", "-B", ROOT / "ir/interp.py", ir],
                               cwd=work, env=env, capture_output=True, timeout=30)
 
-    def expect(label, spelling, *, stdout=b"", source_cwd=False, code_target=target):
-        proc = compile_raw(spelling, label, source_cwd=source_cwd, code_target=code_target)
+    def expect(label, spelling, *, stdout=b"", source_cwd=False, code_target=target, safe=True):
+        proc = compile_raw(spelling, label, source_cwd=source_cwd, code_target=code_target, safe=safe)
         assert (proc.returncode, proc.stdout, proc.stderr) == (42, stdout, b""), (label, proc)
 
     dot = write(project / "dot variants.zcr", """include "./common.zcr";
@@ -92,7 +94,7 @@ fn main() i64 {{
         operands = [compiler.name, str(mixed), "--emit=ir", "--safe",
                     "--target=" + target, "--stdlib-root=" + str(root / "lib"),
                     "--source-cwd=" + str(root)]
-        process = subprocess.run(["cmd.exe", "/d", "/c", *operands], cwd=compiler.parent,
+        process = subprocess.run(["cmd.exe", "/d", "/v:off", "/c", *operands], cwd=compiler.parent,
                                  env=env, capture_output=True, timeout=90)
         assert process.returncode == 0 and process.stdout and not process.stderr, process
         ir = work / "windows-raw-bare.ir"
@@ -100,6 +102,32 @@ fn main() i64 {{
         result = subprocess.run([sys.executable, "-I", "-B", ROOT / "ir/interp.py", ir],
                                 cwd=work, env=env, capture_output=True, timeout=30)
         assert (result.returncode, result.stdout, result.stderr) == (42, b"42", b""), result
+
+    rt = relative_include(project, root / "rt/zcr.zcr")
+    sd = relative_include(project, root / "lib/source.zcr")
+    boundaries = write(project / "windows root boundaries.zcr", f"""include "{rt}";
+include "{sd}";
+
+unsafe fn matches(cwd: str, entered: str, expected: str) bool {{
+    let out = alloc(SD_PATH);
+    let n = sd_win_path(out, cwd, entered, -1, entered, zcr_strlen(entered));
+    return n >= 0 && zcr_strcmp(out, expected) == 0;
+}}
+fn main() i64 {{
+    unsafe {{
+        if (!matches("D:/project/base", "D:/project/base/./one.zcr", "one.zcr")) {{ return 11; }}
+        if (!matches("D:/project/base", "d:/one/../../unit.zcr", "d:/unit.zcr")) {{ return 12; }}
+        if (!matches("D:/project/base", "/unit.zcr", "d:/unit.zcr")) {{ return 13; }}
+        if (!matches("//srv/share/base", "//srv/share/../../unit.zcr", "//srv/share/unit.zcr")) {{ return 14; }}
+        if (!matches("//srv/share/base", "/unit.zcr", "//srv/share/unit.zcr")) {{ return 15; }}
+        if (matches("D:/base", "D:unit.zcr", "unit.zcr")) {{ return 16; }}
+        if (matches("D:/base", "//?/D:/unit.zcr", "d:/unit.zcr")) {{ return 17; }}
+        return 42;
+    }}
+    return 18;
+}}
+""")
+    expect("windows-root-boundaries", str(boundaries), safe=False)
 
     missing = write(project / "bad source.zcr", """// diagnostic check
 include "left/../missing relative.zcr";
@@ -123,6 +151,16 @@ fn main() i64 { return common() + 32; }
 """)
         expect("posix-literal-backslash", str(literal_backslash))
         expect("cross-target-literal-backslash", str(literal_backslash), code_target="windows-x86_64")
+        # This is the inherited lexical import convention. The OS would
+        # traverse left/link/.. into right; the loader resolves left first.
+        (project / "right/nested").mkdir()
+        (project / "left/link").symlink_to("../right/nested", target_is_directory=True)
+        write(project / "left/probe.zcr", "fn pick() i64 { return 42; }\n")
+        write(project / "right/probe.zcr", "fn pick() i64 { return 5; }\n")
+        through_link = write(project / "link-parent.zcr",
+                             'include "left/link/../probe.zcr";\n'
+                             'fn main() i64 { return pick(); }\n')
+        expect("posix-lexical-parent-of-symlink", str(through_link))
         upper = write(project / "Case.zcr", "fn upper_value() i64 { return 13; }\n")
         if not (project / "case.zcr").exists():
             write(project / "case.zcr", "fn lower_value() i64 { return 29; }\n")
