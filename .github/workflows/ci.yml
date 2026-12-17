@@ -179,6 +179,7 @@ jobs:
           python -I -B tests/anchor_artifact.py
 
       - name: Cold source bootstrap (discard all outputs)
+        if: env.CI_TARGET != 'windows-x86_64'
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
 
@@ -239,8 +240,19 @@ jobs:
           fi
 
       - name: Clean source install, native core, CLI and supported JIT
+        if: env.CI_TARGET != 'windows-x86_64'
         working-directory: installed-source
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
+
+      - name: Validate Windows phase overlap and process cleanup
+        if: env.CI_TARGET == 'windows-x86_64'
+        working-directory: installed-source
+        run: python -I -B tests/ci_windows_phases_test.py
+
+      - name: Run Windows cold bootstrap and clean installed validation concurrently
+        if: env.CI_TARGET == 'windows-x86_64'
+        working-directory: installed-source
+        run: python -I -B tests/ci_windows_phases.py parallel ../cold-source .
 
       - name: Check out source in strict-source
         if: ${{ runner.os != 'Windows' }}

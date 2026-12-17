@@ -192,3 +192,21 @@ leave it idle. Logs report initial installation, both lanes and recovery
 separately. Set `ZINCAR_WINDOWS_INSTALL_SERIAL=1` to run the same groups
 and recovery in order for comparison; ordinary CI runs only the parallel
 version.
+
+### Windows cold and installed CI phases
+
+The Windows x64 check runs two independent source phases concurrently. Cold
+bootstrap starts from the frozen seed and discards its outputs. Installed
+validation builds separately, runs native/CLI/JIT/ABI tests, and exercises
+installation recovery. Each checkout is clean at its own exact Actions SHA;
+neither uses products from the other. The same native Windows Job Object
+bounds both workers and their descendants; timeout or failure fails the check
+and stops remaining workers. The workflow verifies process cleanup separately.
+
+To measure serial behavior locally on native Windows, create two separate
+clean checkouts at the same revision. From either checkout, use
+`python -I -B tests/ci_windows_phases.py serial <cold-root> <installed-root>`
+or `parallel` with fresh checkouts. The phase timings exclude runner queueing
+and checkout, so use the full job timing for end-to-end comparisons. The
+required Windows check, platform routing, and optional frozen-anchor proof
+remain the same. No cache or artifact is saved or restored by the phase driver.
