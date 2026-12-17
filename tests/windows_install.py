@@ -265,6 +265,8 @@ class Publication(unittest.TestCase):
             # Match the same published bytes against the explicitly selected
             # shared assembly route through the freshly installed tool pair.
             compiler, assembler = (cache / tag / name for name in TOOLS)
+            assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
+            assembler_stdin["exercise"](assembler, cwd=root, env=env)
             subprocess.run(
                 [sys.executable, "-I", "-B", ROOT / "tests/array_ownership.py",
                  compiler, assembler, "windows-x86_64"],

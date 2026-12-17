@@ -2522,9 +2522,21 @@ fn asm_cap_common(g, n, total) {
     asm_cap_row("image_bytes", total, ASM_IMG);
 }
 
+// The JIT drivers pipe the complete x86 assembly stream to this entry.
+fn asm_read_stdin(src) {
+    var n = 0;
+    while (n < ASM_SRC_BUF) {
+        let got = sys_read(0, src + n, ASM_SRC_BUF - n);
+        if (got == 0) { return n; }
+        if (got < 0 && got != -4) { return got; }
+        if (got > 0) { n = n + got; }
+    }
+    return n;
+}
+
 fn main(h, sp) {
     if (zcr_argc(sp) < 2) {
-        zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES]");
+        zcr_eprintln("Usage: zincar-as <file.cas|--stdin> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES]");
         return 1;
     }
 
@@ -2568,18 +2580,23 @@ fn main(h, sp) {
         } else if (file == 0) {
             file = t;
         } else {
-            zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES]");
+            zcr_eprintln("Usage: zincar-as <file.cas|--stdin> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES]");
             return 2;
         }
         ai = ai + 1;
     }
     if (file == 0) {
-        zcr_eprintln("Usage: zincar-as <file.cas> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES]");
+        zcr_eprintln("Usage: zincar-as <file.cas|--stdin> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES]");
         return 1;
     }
 
     if (companion != 0 && ((get64(g + 144) == 3) || get8(companion) == 0)) {
         zcr_eprintln("zincar-as: --source requires Linux x86-64 or macOS and a nonempty source path");
+        return 2;
+    }
+    let stdin = zcr_strcmp(file, "--stdin") == 0;
+    if (stdin && get64(g + 144) == 2) {
+        zcr_eprintln("zincar-as: --stdin requires an x86-64 target");
         return 2;
     }
     if (get64(g + 144) == 2) {
@@ -2595,7 +2612,9 @@ fn main(h, sp) {
     sym_resize(g, SYMBOL_INITIAL_BUCKETS);
     put64(g + 72, ops);
 
-    var n = zcr_readfile(file, src, ASM_SRC);
+    var n = 0;
+    if (stdin) { n = asm_read_stdin(src); }
+    else { n = zcr_readfile(file, src, ASM_SRC); }
     if (n < 0) {
         zcr_eprintln("zincar-as: cannot read file");
         return 1;

@@ -43,6 +43,8 @@ def main():
         run("tests/jit.py", "--with-core")
     else:
         run("tools/bootstrap.py", "--install")
+        assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
+        assembler_stdin["exercise"](cache / "zincar-as", cwd=ROOT)
         core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
         core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=cache / "zincar1")
 

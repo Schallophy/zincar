@@ -518,6 +518,8 @@ def main():
         test_compile_error_crash_ctrl_c(work, installed)
         print("  ok compile error / crash isolation / Ctrl-C")
         if args.with_core:
+            assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
+            assembler_stdin["exercise"](installed / ".build/zincar-as.aarch64", cwd=installed)
             # Stage the same fixture inventory as the Windows source install;
             # its Python oracles intentionally live in the pristine checkout.
             core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
