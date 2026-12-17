@@ -210,3 +210,14 @@ or `parallel` with fresh checkouts. The phase timings exclude runner queueing
 and checkout, so use the full job timing for end-to-end comparisons. The
 required Windows check, platform routing, and optional frozen-anchor proof
 remain the same. No cache or artifact is saved or restored by the phase driver.
+
+### Native Intel growing-reader IR comparison
+
+For an optional same-runner comparison, manually dispatch **Zincar CI** with
+`intel_growing_ir_trial=true`. After the normal native Intel installation
+and acceptance tests, the same compiler emits IR for the same 63-byte and
+96 KiB warm/empty workloads and fault cases in three paired runs. Only the
+two independent warm/empty interpretation processes overlap. Mode order
+alternates and every output transcript must match exactly. The regular
+growing-reader check remains serial. Locally, use `python -I -B
+tests/ci_growing_ir_ab.py .build/test/zincar1` on a prepared Linux checkout.
