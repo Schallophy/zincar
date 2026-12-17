@@ -288,7 +288,7 @@ def test_migration_and_contract(work, installed):
 
     # Unsupported single-file options fail clearly without writing.
     for flags, text in (
-        (("--target=linux-x86_64",), b"host macOS arm64"),
+        (("--target=linux-x86_64",), b"host macos-aarch64 (got --target=linux-x86_64)"),
         (("--backend=llvm",), b"requires the native backend"),
         (("--stack-guard",), b"does not support --stack-guard"),
         (("-o", "unexpected-output"), b"select build behavior"),
