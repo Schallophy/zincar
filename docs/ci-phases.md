@@ -65,7 +65,9 @@ tree to that base. A rename counts both the retired path and the new
 path, so a change from one platform to another exercises both. The
 four native check names stay the same. GitHub can skip an unaffected
 job before allocating its native runner; a skipped check is not a test
-execution.
+execution. The Actions run Summary and the router’s notices show
+**Skipped (not run)** or **Scheduled (not a test result)** for each
+platform. Check the native job itself for its actual result.
 
 Only the exact native-only files listed in
 [`tools/ci_platforms.py`](../tools/ci_platforms.py) can narrow CI. For
