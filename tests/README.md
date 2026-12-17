@@ -238,3 +238,27 @@ the existing growing-reader IR warm/empty workloads. Both process the same
 emitted IR and both sizes, including the full 96 KiB record. The deterministic
 allocation transcript and separate allocation/I/O fault checks are unchanged.
 Direct tests and other host checks retain the serial mode.
+
+### Optional Linux independent-Python timing pilot
+
+The experimental job compares the same two Linux workloads in serial and
+parallel: Python 3.9 source-only cold bootstrap and Python 3.12 source-only
+cold bootstrap followed by native zscan smoke. Neither cold phase may leave a
+checkout-local tool. Every lane has a fresh, exact Git checkout, separate tool
+outputs and a lane-specific interpreter and PATH. No workflow artifact or
+cross-run cache is used.
+
+The hosted comparison order is serial, parallel, parallel, serial to reduce
+order bias on one runner. It logs lane wall time, child CPU time, actual Python
+versions, CPU affinity/quota when available, and elapsed group time. A local
+two-sample smoke is available for checking the harness:
+
+```sh
+python3.12 -I -B tests/ci_linux_phases_test.py
+python3.12 -I -B tests/ci_linux_phases.py "$(git rev-parse HEAD)" \
+  /absolute/python3.9 /absolute/python3.12 --quick
+```
+
+The pilot does not change required checks. Compare its group times only; it
+does not measure runner provisioning, native installation, strict tests or the
+entire Linux critical path.
