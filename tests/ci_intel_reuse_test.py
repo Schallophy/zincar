@@ -48,6 +48,25 @@ class TestReceipt(unittest.TestCase):
         self.assertFalse((dest / "manifest.json").exists())
         self.assertFalse((self.strict / ".cache").exists())
 
+    def test_trusted_stage_alias_canonicalizes_only_own_parent(self):
+        self.cold.rename(self.root / ".build")
+        alias = self.root / "tmp-alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        source = TRIAL["BOOT"]["staged_prepare_path"](alias)
+        self.assertEqual(source, self.root / ".build")
+        TRIAL["publish"](source, self.receipt, self.identity)
+        receipt_link = self.root / "receipt-link"
+        receipt_link.symlink_to(self.receipt, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "non-regular.*directory"):
+            TRIAL["receive"](receipt_link, self.strict, self.identity)
+        self.no_install()
+        source.rename(self.cold)
+        source.symlink_to(self.cold, target_is_directory=True)
+        self.assertEqual(TRIAL["BOOT"]["staged_prepare_path"](alias), source)
+        with self.assertRaisesRegex(ValueError, "non-regular.*directory"):
+            TRIAL["publish"](source, self.root / "other", self.identity)
+        self.assertFalse((self.root / "other").exists())
+
     def test_different_revision_or_tree_rejected(self):
         self.publish()
         for kw in ({"revision": "3" * 40}, {"tree": "3" * 40}, {"chain": []}):

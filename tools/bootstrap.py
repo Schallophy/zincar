@@ -201,6 +201,13 @@ def copy_current(result, compiler, assembler):
         shutil.copyfile(assembler, result / "assembler")
 
 
+def staged_prepare_path(work):
+    # macOS often supplies TMPDIR via /var -> /private/var. Resolve
+    # our own TemporaryDirectory spelling, not the output leaf; the
+    # receiver must still reject a linked .build or tool.
+    return work.resolve(strict=True) / ".build"
+
+
 def cold_bootstrap(target, *, source_root=None, result=None, prepared=None):
     """Audit the working sources, leaving the caller's build products untouched."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
@@ -247,7 +254,7 @@ def cold_bootstrap(target, *, source_root=None, result=None, prepared=None):
                            cwd=work, env=env, check=True)
         copy_current(result, trust / "zincar3", trust / "zincar-as")
         if prepared is not None:
-            prepared(cache)
+            prepared(staged_prepare_path(work))
     print(f"Cold bootstrap passed ({target}); scratch products discarded")
     return 0
 
