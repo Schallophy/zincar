@@ -163,6 +163,7 @@ def build_windows_jit(work):
     out = work / "bin/zincar-jit.exe"
     subprocess.run([clang, "--target=x86_64-pc-windows-msvc", "-O2", "-Wall",
                     "-Wextra", "-Werror", "-Xlinker", "/entry:wmainCRTStartup",
+                    "-Xlinker", "/Brepro",
                     str(work / "tools/jit_windows.c"), "-o", str(out)],
                    cwd=work, check=True)
     return out.read_bytes()

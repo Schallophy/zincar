@@ -157,6 +157,20 @@ class Publication(unittest.TestCase):
             runpy.run_path(str(ROOT / "tests/jit_windows.py"))["exercise"](root, cache / tag, env)
             expected = b'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n'
             self.assertEqual(build(), expected)
+
+            # A previously installed two-tool generation still builds, and
+            # run explains how to add the missing installed JIT component.
+            try:
+                older = BOOT["publish_windows"](cache, *installed[:2])
+                self.assertEqual(older.name, key(installed[:2]))
+                self.assertEqual(build(), expected)
+                absent = subprocess.run([*cmd[:-1], "run", "examples/hello.zcr"],
+                                        cwd=root, env=env, capture_output=True, timeout=30)
+                self.assertNotEqual(absent.returncode, 0)
+                self.assertIn(b"--install", absent.stderr)
+            finally:
+                current.write_bytes((tag + "\r\n").encode("ascii"))
+
             path = root / hello[-1]
             published = path.read_bytes()
             self.assertFalse([p for p in root.glob(path.name + ".*") if p.suffix != ".zincar-cache"])
