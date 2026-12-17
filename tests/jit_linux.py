@@ -80,13 +80,13 @@ def main():
         must(install.returncode == 0, "Linux source installation failed", install)
         installed = checkout.rename(work / "relocated install !")
         cli = installed / "bin/zincar"
-        before = snapshot(work)
         # PATH provides only Python for the existing launcher. No clang,
         # system assembler or tool bootstrap shell is discoverable.
         shim = work / "driver interpreter only"
         shim.mkdir()
         (shim / "python3").symlink_to(sys.executable)
         env = dict(os.environ, PATH=str(shim))
+        before = snapshot(work)
         cli_args = [str(cli), "run", "--safe", script.name, "--"]
         prefix = [sys.executable, "-I", "-B", __file__]
         blocked = run([*prefix, "--write-denied", *cli_args], cwd=isolated, env=env, timeout=60)
