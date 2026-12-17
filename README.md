@@ -619,6 +619,7 @@ The word `zincar` names several different things; keeping them apart is the poin
 | `seed/` | the **frozen language snapshot** the Python side compiles; day-to-day work never touches it |
 | `.build/zincar1`, `.build/zincar-as` | **build artifacts**: stage 1 and its assembler, compiled from `compiler/`. The names stay for cache compatibility; they are outputs, not sources. |
 | `.build/jitc.macos-aarch64`, `.build/jit_runner.macos-aarch64`, `.build/jit-tools.json` | **installed JIT tools + version manifest** built by `tools/bootstrap.py --install` on Apple Silicon; read-only at script execution time. |
+| `.build/zincar1`, `.build/zincar-as`, `.build/jit-linux-tools.json` | **installed Linux x86-64 script tools + version manifest**; wraps existing native compiler and assembler in the Python driver. |
 | `bootstrap/<name>/src/` | **anchors**: immutable source snapshots. Anchors cut before the `compiler/` rename keep `src/zincar`; later ones use `src/compiler`, and the build detects which layout a snapshot has. |
 
 ```
@@ -819,25 +820,24 @@ For native builds, `bin/zincar build` prepares the host toolchain and delegates 
 assembly and output publication to the cached `mkexe`. The driver records reusable file
 outputs in adjacent `<out>.mkexe` stamps. The cache key includes `--opt`, `--safe` and `--stack`.
 With `-o -`, the wrapper streams the driver's temporary image to stdout.
-On macOS arm64, `bin/zincar run ./script.zcr -- [args...]` is the single-file temporary-script
-path: it compiles the same frontend/IR with the native AArch64 backend through the installed
-`compiler/jitc.zcr` tool into a compact relocatable code/data image (never a Mach-O file), and the
-installed `tools/jit_runner.c` execution process maps it with `MAP_JIT`, resolves symbols, patches
-the A64 PAGE/PAGEOFF relocations, switches the code page from write to read/execute with
-instruction-cache invalidation, and calls `_start`. The toolchain creates or updates no
-`.build` cache, temporary file or executable during this run; the script itself may still read and
-write user files. A bare `zincar run` is reserved for a future project mode and is currently
-rejected; it does not inspect a project manifest. See [installed single-file JIT run](docs/jit-run.md)
-for the command contract and migration guide.
+On macOS arm64 and Linux x86-64, `bin/zincar run ./script.zcr -- [args...]`
+runs a single source file with no toolchain files written. The existing
+Python launcher uses its installed compiler tools. On Apple Silicon it
+loads a compact relocatable image with the native `MAP_JIT` runner. On
+Linux, the native x86-64 compiler and assembler produce ELF in anonymous
+kernel memory; the launcher validates and seals the image, then executes
+it by file descriptor in a child. The Linux route is in-memory native
+compilation, not an executable written to disk or an LLVM tiering engine.
+The script itself may still read and write user files.
 
-Installation (`python3 tools/bootstrap.py --install`) builds and version-pairs the installed
-compiler, assembler, `jitc` and `jit_runner` under `.build/` together with
-`.build/jit-tools.json`. The launcher reads only that installed layout, validates the source
-version and tool hashes, and never builds tools or falls back to writing at script runtime. Missing
-or mismatched tools fail clearly and point to source installation. Legacy native build-and-run
-remains explicit as `zincar run --native [file] -- [args...]` (or `zincar build` then execute).
-Linux and Windows do not implement JIT in this stage: `zincar run` refuses without writing there
-unless the user explicitly chooses `--native` or `build`.
+`python3 tools/bootstrap.py --install` installs the matching tools and
+manifest under `.build/`; `run` does not build, repair or warm them at
+runtime. There is no standalone one-binary distribution here. Bare
+`zincar run` is reserved for future project mode. Use `zincar run --native`
+or `zincar build` for the explicit legacy path, including on Linux hosts
+that prohibit executable memfd images. See [installed single-file JIT
+run](docs/jit-run.md) for requirements and migration. Windows does not
+implement this default script mode yet.
 
 Ordinary native executables reserve **32 MiB of virtual stack**, with pages committed on
 demand. This is not 32 MiB of resident memory. For large local arrays or deep calls,
@@ -870,7 +870,7 @@ The old form is unchanged, with cargo-style subcommands added:
 ```sh
 ./bin/zincar examples/hello.zcr        # equivalent to build
 ./bin/zincar build [file] [--opt] [-o out] [--target=T]
-./bin/zincar run <file.zcr> [--opt] [--safe] -- [args...]  # single-file JIT, macOS arm64
+./bin/zincar run <file.zcr> [--opt] [--safe] -- [args...]  # single-file JIT, macOS arm64 and Linux x86-64
 ./bin/zincar run --native [file] -- [args...]             # legacy native build then exec
 ./bin/zincar check [file]              # run the frontend only
 ./bin/zincar test  [suite...] [-j N] [--list] [--trust]   # --trust: also run the S10 seed chain

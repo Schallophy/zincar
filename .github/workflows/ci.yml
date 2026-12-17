@@ -48,5 +48,24 @@ jobs:
       - name: Audit frozen inputs on the Linux Python-floor job
         if: matrix.host.target == 'linux-x86_64' && matrix.phase.key == 'cold'
         run: python -I -B tests/anchor_audit.py
+      - name: Provision strict Linux JIT filesystem write denial
+        if: matrix.host.target == 'linux-x86_64' && matrix.phase.key == 'installed'
+        shell: bash
+        run: |
+          probe="$(mktemp -d "$RUNNER_TEMP/zincar-nowrite.XXXXXX")"
+          if (cd "$probe" && python -I -B "$GITHUB_WORKSPACE/tests/jit_linux.py" --write-denied /usr/bin/true); then
+            echo "Kernel Landlock write denial verified"
+          else
+            status=$?
+            if [[ "$status" != 77 ]]; then
+              echo "::error::Landlock write-denial probe failed (exit $status)"
+              exit "$status"
+            fi
+            if ! command -v bwrap >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends bubblewrap
+            fi
+            echo "Landlock unavailable; installed-JIT test must prove bubblewrap write denial"
+          fi
       - name: Run independent source phase
         run: python -I -B tests/ci_source_install.py ${{ matrix.phase.key }} ${{ matrix.host.target }}
