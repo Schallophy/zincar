@@ -120,6 +120,14 @@ class Routing(unittest.TestCase):
                 self.write(path, "edit")
                 self.assertEqual(self.route(*self.merge())[0], ALL)
 
+    def test_anchor_pilot_paths_with_native_changes_run_all(self):
+        for path in ("tools/anchor_artifact.py", "tests/anchor_artifact.py",
+                     "tests/anchor_artifact_native.py"):
+            with self.subTest(path=path):
+                self.write(INTEL, "edit")
+                self.write(path, "pilot change")
+                self.assertEqual(self.route(*self.merge())[0], ALL)
+
     def test_bad_or_moved_merge_and_diff_failure_force_all(self):
         self.write(WINDOWS, "edit")
         head, merge = self.merge()
