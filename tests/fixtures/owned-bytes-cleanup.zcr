@@ -1,0 +1,38 @@
+import "std:result";
+
+fn record_defer() i64 { unsafe { return sys_getpid(); } return 0; }
+
+fn ordinary(early:i64) i64 {
+    if (early) { return 0; }
+    let a = owned_bytes();
+    let b = owned_bytes();
+    if (bytes_reserve(a, 3) || bytes_reserve(b, 5)) { return 1; }
+    defer record_defer();
+    return 0;
+}
+
+fn failure() result::Result<i64,i64> {
+    let a = owned_bytes();
+    if (bytes_reserve(a, 7) != 0) { return result::Result<i64,i64>.Err(2); }
+    defer record_defer();
+    let x = result::Result<i64,i64>.Err(41)?;
+    return result::Result<i64,i64>.Ok(x);
+}
+
+fn main() i64 {
+    if (ordinary(1) || ordinary(0)) { return 1; }
+    match (failure()) {
+        case Ok(_) { return 2; }
+        case Err(e) { if (e != 41) { return 3; } }
+    }
+    let a = owned_bytes(25);
+    var p: [2]u8 = [91, 38];
+    if (bytes_append(a, p) != 0) { return 4; }
+    if (bytes_reserve(a, 19) != -12 || bytes_len(a) != 2 || bytes_read(a, 0) != 91 || bytes_read(a, 1) != 38) {
+        return 5;
+    }
+    if (bytes_reserve(a, 26) != -34 || bytes_len(a) != 2 || bytes_read(a, 1) != 38) { return 6; }
+    if (bytes_reserve(a, 9) != 0 || bytes_read(a, 1) != 38) { return 7; }
+    bytes_release(a);
+    return 0;
+}

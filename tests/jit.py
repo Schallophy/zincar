@@ -314,6 +314,9 @@ def test_migration_and_contract(work, installed):
         (("--target=linux-x86_64",), b"host macOS arm64"),
         (("--backend=llvm",), b"requires the native backend"),
         (("--stack-guard",), b"does not support --stack-guard"),
+        (("-o", "unexpected-output"), b"select build behavior"),
+        (("--llvm-O=2",), b"select build behavior"),
+        (("--bootstrap=auto",), b"select build behavior"),
     ):
         before = snapshot_tree(installed / ".build")
         r = run([str(cli), "run", *flags, str(script)], cwd=work, timeout=30)
@@ -321,6 +324,7 @@ def test_migration_and_contract(work, installed):
              "unsupported single-file run option did not fail clearly", (flags, r))
         must(snapshot_tree(installed / ".build") == before,
              "refused single-file run wrote files")
+        must(not (work / "unexpected-output").exists(), "refused single-file run created an output")
 
     # Old JIT-only switches are not part of the user contract.
     for flag in ("--jit", "--no-write"):
@@ -469,9 +473,10 @@ def main():
     skip_if_not_apple_silicon()
     with tempfile.TemporaryDirectory(prefix="zincar-installed-jit-") as d:
         work = pathlib.Path(d)
-        installed = install_checkout(stage_checkout(work / "installed"))
+        original = install_checkout(stage_checkout(work / "installed"))
+        installed = original.rename(work / "relocated installed tree")
         test_real_install_acceptance(work, installed)
-        print("  ok real source install: read-only cwd/cache, sandbox, user file write")
+        print("  ok relocated source install: read-only cwd/cache, sandbox, user file write")
         test_uninstalled_and_tool_failures(work, installed)
         print("  ok missing tools / version mismatch refuse without writes")
         test_migration_and_contract(work, installed)

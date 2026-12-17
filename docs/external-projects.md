@@ -82,8 +82,9 @@ with the build stopped if you need one coherent source revision.
 
 ### Standard logical imports
 
-`import "std:option";`, `import "std:result";`, and `import "std:io";` select the toolchain's
-standard library, not a search in the project or in the environment. The
+`import "std:option";`, `import "std:result";`, `import "std:io";`, `import "std:args";`,
+`import "std:lock";`, `import "std:time";` and `import "std:json";` select the
+toolchain's standard library, not a search in the project or in the environment. The
 launchers take the root from the checkout or kit; direct `zincar1` callers must
 supply an absolute `--stdlib-root`. Option and Result carrier declarations are checked once, including when the
 same path was also imported ordinarily. A relative lookalike alone is only an ordinary nominal enum.

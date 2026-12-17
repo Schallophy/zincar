@@ -1,0 +1,66 @@
+import "std:args";
+import "../../lib/stdio.zcr";
+import "../../lib/line_reader.zcr";
+include "../../lib/strbytes.zcr";
+
+const LINE_CAP = 262144;
+const NEEDLE_CAP = 4096;
+
+fn error(message: str) i64 {
+    io::write_line(io::STDERR, message);
+    return 1;
+}
+
+fn contains(line: []u8, needle: []u8) bool {
+    for (var i = 0; i <= len(line) - len(needle); i = i + 1) {
+        var j = 0;
+        while (j < len(needle) && line[i + j] == needle[j]) { j = j + 1; }
+        if (j == len(needle)) { return true; }
+    }
+    return false;
+}
+
+fn filter(fd: i64, needle: []u8) i64 {
+    var reader = line_reader::init(fd);
+    var scratch: [8192]u8 = [];
+    var line: [LINE_CAP]u8 = [];
+    while (1) {
+        match (line_reader::next(mut reader, view_mut(scratch), view_mut(line))) {
+            case End() { return 0; }
+            case Failed(_) { return error("line-filter: input read failed"); }
+            case Overlong() { return error("line-filter: line exceeds 262144 bytes"); }
+            case Line(n, _) {
+                let data = line[0..n];
+                if (contains(data, needle)) {
+                    if (io::write_all(io::STDOUT, data) != n || io::write_line(io::STDOUT, "") < 0) {
+                        return error("line-filter: stdout write failed");
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+fn main() i64 {
+    if (args::count() < 2 || args::count() > 3) {
+        io::write_line(io::STDERR, "usage: line-filter NEEDLE [FILE|-]");
+        return 2;
+    }
+    var needle: [NEEDLE_CAP]u8 = [];
+    let n = str_copy_bytes(view_mut(needle), args::get(1));
+    if (n < 0) { return error("line-filter: needle exceeds 4096 bytes"); }
+    let path = args::get(2);
+    if (path == 0 || path == "-") { return filter(io::STDIN, needle[0..n]); }
+    var fd = 0;
+    unsafe { fd = sys_open(path, 0); }
+    if (fd < 0) {
+        io::write_text(io::STDERR, "line-filter: cannot open ");
+        io::write_line(io::STDERR, path);
+        return 1;
+    }
+    let status = filter(fd, needle[0..n]);
+    let closed = sys_close(fd);
+    if (status == 0 && closed < 0) { return error("line-filter: input close failed"); }
+    return status;
+}

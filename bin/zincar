@@ -941,6 +941,7 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
 
 def main(argv):
     bootstrap = "auto"
+    bootstrap_explicit = False
     rest = []
     for i, a in enumerate(argv):
         if a == "--":
@@ -952,6 +953,7 @@ def main(argv):
                 sys.stderr.write("zincar: unknown --bootstrap=%s (expected auto / self / anchor)\n" % v)
                 sys.exit(2)
             bootstrap = v
+            bootstrap_explicit = True
         else:
             rest.append(a)
     argv = rest
@@ -1040,6 +1042,10 @@ def main(argv):
         sys.exit(2)
     explicit_src = bool(src)
     if cmd == "run" and not native_run:
+        if out or llvm_o or bootstrap_explicit:
+            sys.stderr.write("zincar: -o, --llvm-O and --bootstrap select build behavior and are not "
+                             "supported by single-file JIT run; use zincar build or run --native\n")
+            sys.exit(2)
         sys.exit(run_jit_single_file(src, explicit_src, target, backend, opt, safe,
                                      stack, stack_guard, prog_args))
 

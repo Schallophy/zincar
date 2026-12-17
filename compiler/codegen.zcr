@@ -34,6 +34,7 @@ include "modules.zcr";
 include "ir.zcr";
 include "generics.zcr";
 include "defer.zcr";
+include "owned_bytes.zcr";
 include "propagate.zcr";
 
 // ---------------------------------------------------------------------------
@@ -596,12 +597,13 @@ fn fp_expr(g, e) {
 fn call_ret_type(g, e) {
     let p = n_name(e);
     let n = n_namelen(e);
-    if (is_view_io(p, n)) { return 4; }
+    if (is_view_io(p, n) || owner_op(p, n)) { return 4; }
     if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12)) { return LANG_F64; }
     if (name_is(p, n, "f64_to_bits", 11)) { return 8; }
     if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "len", 3)) { return 4; }                               // → i64
     if (name_is(p, n, "slice_copy", 10)) { return 4; }                       // → i64
+    if (name_is(p, n, "slice_overlaps", 14)) { return 4; }                   // → i64
     if (name_is(p, n, "get8", 4) || name_is(p, n, "get64", 5)) { return 4; }   // → i64
     if (name_is(p, n, "put8", 4) || name_is(p, n, "put64", 5)) { return 0; }   // no return value
     if (n >= 4 && zcr_strncmp(p, "sys_", 4) == 0 && is_builtin(p, n)) { return 4; }                // → i64
@@ -1487,7 +1489,7 @@ fn declare(g, p, n, tag, num, mut, tcode, tag2, num2) {
 // Returns 0 when not found, without an error — the caller still has to check the constant table.
 // A return value is used instead of "making lookup exit directly", because "not a local" is a normal path,
 // not an error path.
-fn find_var(g, p, n) {
+fn find_var_raw(g, p, n) {
     var k = GNV(g) - 1;
     while (k >= 0) {
         let e = get64(g + 40) + k * 64;
@@ -1497,6 +1499,15 @@ fn find_var(g, p, n) {
         k = k - 1;
     }
     return 0;
+}
+
+fn find_var(g, p, n) {
+    let b = find_var_raw(g, p, n);
+    if (b && get64(b + 48) == OWN_BYTE_TAG) {
+        g_fail_name(g, get64(g + 176), "owned bytes ", p, n,
+            " may only be named directly by owned-byte operations");
+    }
+    return b;
 }
 
 fn lookup(g, p, n, line) {
@@ -1892,6 +1903,7 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
     if (name_is(p, n, "slice_copy", 10)) { return 20; }
+    if (name_is(p, n, "slice_overlaps", 14)) { return 8; }
     if (name_is(p, n, "view_mut", 8)) { return 4; }
     if (name_is(p, n, "ptr", 3)) { return 5; }
     if (name_is(p, n, "alloc", 5)) { return 5; }
@@ -1900,6 +1912,8 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "put64", 5)) { return 11; }
     if (name_is(p, n, "put8", 4)) { return 11; }
     if (is_view_io(p, n)) { return 8; }
+    let ow = owner_op(p, n);
+    if (ow) { return owner_arity(ow) * 4; }
     if (name_is(p, n, "sys_read", 8)) { return 13; }
     if (name_is(p, n, "sys_write", 9)) { return 13; }
     if (name_is(p, n, "sys_open", 8)) { return 9; }
@@ -2680,6 +2694,46 @@ fn gen_slice_copy(g, e, line) i64 {
     return vnew(g, 1, res);
 }
 
+// slice_overlaps(a, b) i64: 1 when the half-open byte ranges of two byte
+// views/fixed arrays intersect, 0 otherwise. Empty slices overlap nothing.
+// Both operands are evaluated once left to right; no memory is read or written.
+fn gen_slice_overlaps(g, e, line) i64 {
+    let an = n_kid(e, 0);
+    let bn = n_kid(e, 1);
+    let at = expr_type(g, an);
+    let bt = expr_type(g, bn);
+    if ((tc_is_slice(at) == 0 && tc_arr_len(at) == 0) || (at & 15) != 5 ||
+        (tc_is_slice(bt) == 0 && tc_arr_len(bt) == 0) || (bt & 15) != 5) {
+        g_fail(g, line, "slice_overlaps requires two byte views or [N]u8 arrays");
+    }
+    let apr = gen_slice_operand(g, an, line, 1);
+    let aptr = as_temp(g, vp_a(apr));
+    let alen = as_temp(g, vp_b(apr));
+    let bpr = gen_slice_operand(g, bn, line, 1);
+    let bptr = as_temp(g, vp_a(bpr));
+    let blen = as_temp(g, vp_b(bpr));
+    // Branchless predicate: (alen > 0) & (blen > 0) & (aptr < bend) & (bptr < aend).
+    let apos = new_tmp(g);
+    emit_binop(g, apos, 13, alen, vnew(g, 0, 0));
+    let bpos = new_tmp(g);
+    emit_binop(g, bpos, 13, blen, vnew(g, 0, 0));
+    let aend = new_tmp(g);
+    emit_binop(g, aend, 1, aptr, alen);
+    let bend = new_tmp(g);
+    emit_binop(g, bend, 1, bptr, blen);
+    let c1 = new_tmp(g);
+    emit_binop(g, c1, 11, aptr, vnew(g, 1, bend));
+    let c2 = new_tmp(g);
+    emit_binop(g, c2, 11, bptr, vnew(g, 1, aend));
+    let lens = new_tmp(g);
+    emit_binop(g, lens, 6, vnew(g, 1, apos), vnew(g, 1, bpos));
+    let cross = new_tmp(g);
+    emit_binop(g, cross, 6, vnew(g, 1, c1), vnew(g, 1, c2));
+    let res = new_tmp(g);
+    emit_binop(g, res, 6, vnew(g, 1, lens), vnew(g, 1, cross));
+    return vnew(g, 1, res);
+}
+
 fn gen_view_io(g, e, line) {
     let read = n_namelen(e) == 9;
     let fd = n_kid(e, 0);
@@ -2774,6 +2828,8 @@ fn gen_call(g, e, want_dst) {
 
     let fp = fp_intrinsic(g, e, p, n);
     if (fp) { return fp; }
+    let ow = owner_op(p, n);
+    if (ow) { return gen_owner_call(g, e, ow); }
     if (is_builtin(p, n) != 0 && call_has_borrow_arg(e) != 0) {
         g_fail(g, line, "mutable borrow cannot be passed to a built-in or FFI function");
     }
@@ -2812,6 +2868,9 @@ fn gen_call(g, e, want_dst) {
         }
         if (name_is(p, n, "slice_copy", 10)) {
             return gen_slice_copy(g, e, line);
+        }
+        if (name_is(p, n, "slice_overlaps", 14)) {
+            return gen_slice_overlaps(g, e, line);
         }
         if (name_is(p, n, "ptr", 3)) {
             return gen_ptr(g, e, line);
@@ -3556,6 +3615,9 @@ fn gen_binding(g, s) {
     let line = n_line(s);
     var ann = resolve_bound(g, n_blob(s));
     let init_expr = n_kid(s, 0);
+    if (n_kind(init_expr) == 18 && owner_op(n_name(init_expr), n_namelen(init_expr)) == 1) {
+        return gen_owner_init(g, s, init_expr);
+    }
     if (n_kind(init_expr) == 35) {
         let base = bind_slot(g, gen_array_init(g, init_expr, ann));
         let b = declare(g, n_name(s), n_namelen(s), VT(base), VN(base), n_extra(s), ann, 0, 0);
@@ -4391,6 +4453,7 @@ fn gen_stmt(g, s) {
     if (k == 12) {                       // expression statement
         let e = n_child(s);
         if (n_kind(e) == 18) {
+            if (owner_op(n_name(e), n_namelen(e)) == 8) { return gen_owner_release(g, e); }
             let rt = call_ret_type(g, e);
             if (is_enum(rt)) {
                 gen_enum(g, e, rt);

@@ -474,7 +474,7 @@ The first three are **correctness** constraints, the fourth is a **survival** co
 The fourth is defined by `ARCHITECTURE.md`, declared in `layers.toml`, and enforced by `tools/archcheck.zcr`:
 
 ```sh
-./bin/zincar run tools/archcheck.zcr -- layers.toml $(find cc ir limits asm0 tests -name '*.py')  # no pass, no merge
+./bin/zincar run --native tools/archcheck.zcr -- layers.toml $(find cc ir limits asm0 tests -name '*.py')  # no pass, no merge
 ```
 
 ## 3. Stage table
@@ -558,7 +558,7 @@ New language features, backend optimisations and assembler changes all go throug
 > The spec is the referee: when code conflicts with it, change the code, unless an edition change is explicitly recorded.
 
 For a complete example of signed 16-bit samples, a 32-bit field and zero-copy views, see
-[`examples/samples.zcr`](examples/samples.zcr). `./bin/zincar run examples/samples.zcr` returns 42.
+[`examples/samples.zcr`](examples/samples.zcr). `./bin/zincar run --native examples/samples.zcr` returns 42.
 
 Deliberately tiny, just enough to express the compiler itself.
 

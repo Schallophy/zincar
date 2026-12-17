@@ -1,8 +1,28 @@
 # zincar standard library (v0)
 
-This file answers exactly one question: **what belongs in the standard library, and what does not.**
+This file defines what belongs in the standard library, who pays for it, and
+how public APIs expose that cost.
 
-The criterion is not "is it useful", but "who pays for it".
+## API design: convenient defaults, explicit control
+
+Make ordinary operations straightforward and safe. Where applications have a
+real reason to choose how an operation uses resources or handles failures,
+also provide an entry point that lets the caller make that choice. This is
+not a requirement to provide two versions of every API.
+
+- A convenience API may manage buffers and choose reasonable defaults. Its
+  contract must say whether it allocates or copies, who owns any retained
+  storage, and how allocation or limit failures are reported.
+- A control-oriented API should let the caller supply buffers, capacity bounds
+  or a streaming destination where those decisions matter. An allocation-free
+  or zero-copy promise applies only when documented for that entry point.
+- Keep validation and format semantics shared. A resource-policy choice must
+  not silently truncate, skip data, turn a partial result into success, or
+  relax safety checks. Avoid requiring callers to honor a lifetime that the
+  API cannot enforce.
+- Keep optional convenience machinery out of the low-level path. This policy
+  does not change the caller-owned storage contract of the data abstractions
+  in §9.
 
 ---
 
@@ -314,6 +334,21 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
+### Buffered input by physical line
+
+[`lib/line_reader.zcr`](../lib/line_reader.zcr) uses a caller-owned descriptor,
+read buffer, and destination buffer. It reports LF, CRLF, and unterminated
+records and drains oversized records before reporting them. See the
+[line-reader examples](../experiments/line-reader/README.md) for the API,
+capacity and recovery contract.
+
+This is the explicit-capacity entry point. A growing counterpart should reuse
+its buffer across lines and grow before consuming the rest of an overlong
+record; retrying this entry point after `Overlong` cannot recover that record.
+A growing entry point needs a safe ownership contract, checked growth with
+reportable allocation/limit failures, and the same line endings and I/O error
+behavior. This describes the design of a future API, not an existing one.
+
 ## 12. File metadata (`lib/stat.zcr`)
 
 `st_mode`, `st_size`, `st_mtime`, `st_nsec`, `is_dir` and `is_file` wrap `sys_stat`.
@@ -411,7 +446,7 @@ call sites even in a `--safe` application. There is no new ownership system.
 ## 16. Locking (`std:lock`)
 
 `import "std:lock";` exposes the minimal process-local exclusive lock contract needed by
-operation locks such as external application's `operation.lock`. There are no public operation flags and no
+operation locks used to serialize application updates. There are no public operation flags and no
 flock argument spelling in this API:
 
 ```zincar
@@ -458,9 +493,9 @@ pub fn close(handle: i64) i64;
   `Busy` distinction. `tests/fixtures/lock_ir.ir` + `tests/lock_ir.py` run the same
   contention/reacquire checks through the IR interpreter (including Windows), with the ctypes
   `WinDLL(..., use_last_error=True)` path so `ERROR_LOCK_VIOLATION` maps to `Busy` rather than
-  `Error`. external application's `operation.lock` regression asserts its forked/exec'd worker does not keep the
-  operation lock after exec (the adapter uses `O_CLOEXEC`), while the parent still holds it during
-  startup and releases it afterward.
+  `Error`. An isolated external application regression also checks that a worker
+  does not keep the operation lock after exec when the descriptor uses `O_CLOEXEC`,
+  while the parent holds the lock during startup and releases it afterward.
 
 
 ## 17. Time (`std:time`)
@@ -491,3 +526,246 @@ pub fn monotonic_ns() i64;
   `tests/time_llvm.py`, which builds with `--backend=llvm` and executes the artifact in both
   default and `--opt` modes. The IR interpreter implements the same primitive with Python's
   monotonic nanosecond clock.
+
+
+## 18. JSON (`std:json`)
+
+`import "std:json";` provides allocation-free JSON scanning, on-demand value
+access and structured output in one module. It owns no tree, arena or global
+state: every parser result is a small value record pointing into the caller's
+UTF-8 input bytes, every iterator is a caller-owned byte handle, and the
+writer is a caller-owned cursor record plus caller-owned output/scratch and
+bitmap slices.
+
+```zincar
+module json;
+pub const MAX_DEPTH = 256;
+pub const ITERATOR_BYTES = 64;
+pub const WRITER_BYTES = 32;
+pub const WRITER_BITMAP_BYTES = 32;
+pub const WRITER_FLAG_PRETTY = 1;
+pub const WRITER_FLAG_DOTNET = 2;
+
+pub struct Value { kind: i64, start: i64, end: i64, flags: i64 }
+pub struct WriterState { used: i64, depth: i64, err: i64, flags: i64 }
+pub enum IntValue { Ok(i64), Invalid(), Overflow() }
+
+pub fn parse(src: []u8) Value;
+pub fn is_error(v: Value) i64;
+pub fn error_code(v: Value) i64;
+pub fn error_pos(v: Value) i64;
+pub fn error_message(code: i64) str;
+pub fn error_line(src: []u8, pos: i64) i64;
+pub fn error_column(src: []u8, pos: i64) i64;
+
+pub fn iter_init(src: []u8, v: Value, it: []mut u8) i64;
+pub fn iter_next(src: []u8, it: []mut u8) Value;
+pub fn iter_key(it: []mut u8) Value;
+
+pub fn string_escaped(v: Value) i64;
+pub fn string_raw(src: []u8, v: Value) []u8;
+pub fn string_decode(src: []u8, v: Value, out: []mut u8) i64;
+pub fn string_eq(src: []u8, v: Value, expected: []u8) i64;
+pub fn number_raw(src: []u8, v: Value) []u8;
+pub fn number_i64(src: []u8, v: Value) IntValue;
+
+pub fn writer_init_buffer(st: mut WriterState, seen: []mut u8, kind: []mut u8,
+                          want: []mut u8, out: []mut u8, flags: i64) i64;
+pub fn writer_init_stream(st: mut WriterState, seen: []mut u8, kind: []mut u8,
+                          want: []mut u8, fd: i64, scratch: []mut u8, flags: i64) i64;
+pub fn writer_begin_array(st: mut WriterState, seen: []mut u8, kind: []mut u8,
+                          want: []mut u8, out: []mut u8, fd: i64) i64;
+pub fn writer_end_array(st: mut WriterState, seen: []mut u8, kind: []mut u8,
+                        want: []mut u8, out: []mut u8, fd: i64) i64;
+pub fn writer_begin_object(st: mut WriterState, seen: []mut u8, kind: []mut u8,
+                           want: []mut u8, out: []mut u8, fd: i64) i64;
+pub fn writer_end_object(st: mut WriterState, seen: []mut u8, kind: []mut u8,
+                         want: []mut u8, out: []mut u8, fd: i64) i64;
+pub fn writer_key(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
+                  out: []mut u8, fd: i64, key: []u8) i64;
+pub fn writer_string(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
+                     out: []mut u8, fd: i64, s: []u8) i64;
+pub fn writer_string_verbatim(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
+                              out: []mut u8, fd: i64, s: []u8) i64;
+pub fn writer_number_raw(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
+                         out: []mut u8, fd: i64, raw: []u8) i64;
+pub fn writer_i64(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
+                  out: []mut u8, fd: i64, v: i64) i64;
+pub fn writer_bool(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
+                   out: []mut u8, fd: i64, v: i64) i64;
+pub fn writer_null(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
+                   out: []mut u8, fd: i64) i64;
+pub fn writer_used(st: mut WriterState) i64;
+pub fn writer_error(st: mut WriterState) i64;
+pub fn writer_finish(st: mut WriterState, out: []mut u8, fd: i64) i64;
+pub fn write_value(st: mut WriterState, seen: []mut u8, kind: []mut u8, want: []mut u8,
+                   out: []mut u8, fd: i64, src: []u8, v: Value) i64;
+```
+
+### Parsing and lifetimes
+
+`parse(src)` validates one complete UTF-8 JSON document and returns a `Value`
+whose `kind` is `T_NULL`, `T_FALSE`, `T_TRUE`, `T_NUMBER`, `T_STRING`,
+`T_ARRAY` or `T_OBJECT`; scalars and containers carry `[start, end)` byte spans
+into `src`. It does not build a tree, allocate memory or copy strings/numbers.
+On a syntax error it returns `T_ERROR` with the exact offending byte index in
+`start` and an `E_*` code in `flags`. `error_line` and `error_column` count
+1-based lines and byte columns. Input must remain alive and unchanged while any
+derived `Value`, raw slice or iterator is used.
+
+Strings store their quotes inside the span. If `string_escaped(v)` is zero,
+`string_raw` is a borrowed slice of `src` and can be used directly; if it is
+one, `string_raw` still contains the original escapes. `string_decode` writes
+the decoded UTF-8 bytes on demand and returns their length (or a negative
+`W_*` code); `len(string_raw(src, v))` is always a sufficient output capacity.
+`string_eq` compares a parsed string to an expected decoded byte slice without
+requiring a scratch buffer. Escape validation rejects control bytes, invalid
+escapes, lone surrogates, malformed surrogate pairs and invalid or overlong
+UTF-8; raw UTF-8 is accepted only when it decodes to a Unicode scalar value.
+`number_raw` returns the exact valid JSON lexeme without interpreting it.
+`number_i64` converts only an integral lexeme in signed 64-bit range and
+returns `Invalid()` for fractions/exponents or non-numbers and `Overflow()` for
+out-of-range integers. `MAX_DEPTH` limits container nesting to 256 levels.
+
+### Traversal
+
+`iter_init` initializes a 64-byte `ITERATOR_BYTES` handle for an array or
+object value; `iter_next` returns each element (or each object value) and
+`T_END` when exhausted. For objects, `iter_key` returns the current member key
+as a string `Value` immediately after `iter_next`. Iteration rescans the
+immediate child span from the input; it keeps only offsets and never allocates
+or retains a tree. Treat the handle as unique; reinitialize it for another
+container and pass the same `src` used for `parse`.
+
+### Writing
+
+**Migration from #83.** The original #83 writer exposed a 160-byte `[]mut u8`
+handle that stored the output pointer, capacity, fd and three 32-byte dirty
+maps, and had no separate string policy or verbatim string call. This revision
+replaces that handle with the 32-byte `WriterState` cursor record below; every
+call receives the output/scratch slice, `fd` and three independent
+`WRITER_BITMAP_BYTES` (32-byte) caller-owned bitmap slices (`seen`, `kind`,
+`want`) explicitly. `pretty` is now the `flags` mask documented below
+(`0`/`1` remain compact/pretty), and `writer_string_verbatim` plus the
+`WRITER_FLAG_DOTNET` policy were added. Parser and read APIs are unchanged.
+The shared fixture and `tests/json_writer.py` exercise the new signatures and
+compare their output byte-for-byte with a frozen #83 reference.
+
+`WriterState` is a 32-byte cursor record (`used`, `depth`, `err`, `flags`).
+State carries no caller pointer, capacity, file descriptor or allocation; the
+output (or scratch) byte slice, `fd` and three 32-byte caller-owned bitmaps
+(`seen`, `kind`, `want`; one bit per nesting level, the first 32 bytes of each
+slice are used) are passed explicitly on every call. `WRITER_BYTES` is the
+state record size; `WRITER_BITMAP_BYTES` is the minimum length of each bitmap.
+Create an initialized state with `WriterState { used: 0, depth: 0, err: 0,
+flags: 0 }` and initialize it through `writer_init_buffer` or
+`writer_init_stream`.
+
+`writer_init_buffer` writes directly into the caller's output slice; if it
+fills, the writer records `W_ERANGE`, keeps the bytes accepted so far and
+remains failed. `writer_init_stream` writes to a file descriptor through a
+caller-owned scratch buffer, flushing short writes and retrying `EINTR`; a
+zero-byte write is `-5`, and another write error is stored verbatim as the
+sticky negative error. In stream mode `writer_finish` flushes the remaining
+bytes; in buffer mode it leaves the bytes in `out`. `writer_used` reports the
+persisted cursor (bytes in the output buffer for buffer mode, bytes currently
+buffered for stream mode); a flush error leaves that count unchanged.
+`writer_error` returns the sticky negative error (or zero).
+
+`flags` is a bit mask: `WRITER_FLAG_PRETTY` (1) selects two-space indented
+output with newline-separated members, and `WRITER_FLAG_DOTNET` (2) selects a
+System.Text.Json `JavaScriptEncoder.Default`-compatible string policy
+(upper-case `\uXXXX` for quotes, HTML-sensitive bytes `<`, `>`, `&`, `'`, `+`
+and backtick, and all non-ASCII scalars, surrogate pairs above U+FFFF; short control escapes stay
+`\b \t \n \f \r`). With neither bit output is compact canonical JSON.
+`writer_key` and `writer_string` validate UTF-8 and in canonical mode escape
+quotes, backslashes and control bytes using canonical JSON escapes (`\"`,
+`\\`, `\b`, `\f`, `\n`, `\r`, `\t`, and lowercase `\u00xx` for other
+control bytes) while leaving non-ASCII UTF-8 bytes intact.
+`writer_string_verbatim` writes a UTF-8 string unchanged but rejects quotes,
+backslashes and control bytes with sticky `W_EINVAL`; it is intended for
+already-safe preformatted tokens (for example ISO timestamps) and bypasses the
+selected string escape policy. `writer_number_raw` accepts only valid
+JSON number lexemes. Structure calls serialize arrays/objects: `writer_key`
+is valid only inside an object before its value, a value in an object requires
+a preceding key, and `writer_finish` requires a completed single root value.
+
+Every writer entry that touches output or bitmaps validates the actual
+arguments passed on that call: non-empty `out`, `0 <= used <= len(out)`,
+`0 <= depth <= MAX_DEPTH`, bitmaps of at least `WRITER_BITMAP_BYTES` bytes,
+and `fd < 0` for buffer mode or `fd >= 0` for stream mode matching
+initialization. A violation (for example a trimmed output slice, a short
+bitmap, a corrupted persisted cursor/depth or a mode/fd mismatch) records
+sticky `W_EINVAL` and performs no write or bitmap access. Constructors reject
+zero-length output/scratch, short bitmaps and negative stream `fd` with
+`W_EINVAL` without modifying the state or bitmaps. Swapping to a longer output
+or scratch slice continues at the persisted cursor without copying prior
+bytes; swapping to a shorter slice than `used` is rejected as above.
+
+#### Slice overlap contract
+
+Overlap is checked at runtime with the safe `slice_overlaps` byte-range
+predicate (no `unsafe`, address cast or allocation). The rule applies to the
+**full byte ranges of the slices passed on each call**:
+
+- **Supported**: disjoint ranges, including slices carved from one backing
+  array when their half-open byte intervals do not intersect (adjacent ranges
+  and zero-length slices are disjoint). `seen`, `kind`, `want` and `out` may
+  therefore be separate non-overlapping slices of one array; inputs
+  (`key`/`string`/`number_raw` data or `write_value`'s `src`) may share an
+  array with `out` or a bitmap only when the intervals are disjoint. Supported
+  layouts produce byte-identical output to separate buffers.
+- **Rejected with sticky `W_EINVAL`**: any intersection between any two of
+  `seen`, `kind`, `want`, and `out`/scratch (bitmap-bitmap, bitmap-out,
+  bitmap-partial-out); any intersection between a read slice (`key`, `s`,
+  `raw`, or `write_value` `src`) and `out`/scratch or any of the three bitmaps;
+  and `write_value` source/output overlap in every form (same address, source
+  before output, output before source, partial/shifted overlap, compact or
+  pretty; stream scratch or buffer mode). This includes overlaps that would
+  only hit a quote, comma, colon, indentation or pretty newline before the
+  source byte is consumed.
+- **Error boundary**: constructor overlap failures return `W_EINVAL` without
+  modifying `WriterState`, clearing any bitmap or touching `out`/scratch.
+  Operation overlap failures record sticky `W_EINVAL` (`writer_error`) and
+  return it before any output byte (including separators/indent/newline),
+  bitmap byte or `fd` flush; `used` and `depth` remain unchanged, previously
+  buffered bytes stay in `out`/scratch, and bytes/bitmaps already modified by
+  earlier successful calls are not rolled back. Later calls return the sticky
+error; `writer_finish` returns it without flushing. Rejecting an overlap
+  takes precedence over content validation (UTF-8/number syntax) but an
+existing sticky error takes precedence over all checks.
+
+Because the predicate runs per call, swapping slices is re-checked even after
+a successful initialization; a caller cannot bypass the rule by exchanging
+arguments later. Empty read slices overlap nothing and are accepted at any
+non-overlapping address; no data is read from them. Constructors check the
+bitmaps against `out`/scratch only (there is no source argument at
+initialization); each read call checks its source against the bitmaps and
+output. `write_value` still uses checked `slice_copy` internally, but this
+no longer implies support for overlapping input/output: overlap is rejected
+before parsing/copying writes any byte.
+
+Structure misuse (wrong container close, value without a key, second root
+value, unfinished document), invalid UTF-8 (`W_BAD_UTF8`), invalid raw numbers
+(`W_EINVAL`), output exhaustion (`W_ERANGE`) and stream write errors are
+sticky. Bytes written before a failure remain in `out` (buffer mode) or have
+already reached `fd` (stream mode); subsequent calls return the recorded error
+without writing. `writer_finish` is required before reusing the output; a
+successful finish is idempotent. `write_value` streams a parsed `Value` from
+`src` through a writer using one iterator depth level per container on the call
+stack, without allocating; canonical re-encoding applies to parsed strings
+and whitespace is dropped. An invalid `Value` kind/range/leading byte returns
+non-sticky `W_EINVAL`; a malformed source span that fails while copying records
+sticky `W_EINVAL` after any bytes already written.
+
+
+The shared test `tests/fixtures/json.zcr` (built `--safe` by
+`tests/core_acceptance.py` on Linux, macOS and Windows) covers borrowed and
+decoded strings, Unicode and surrogate pairs, UTF-8 rejection positions,
+number boundaries, exact diagnostics, depth limits, traversal, buffer/stream
+writing, pretty output, sticky writer errors, malformed state/slices,
+swapped buffers, overlap rejection, bitmap aliasing and verbatim rejection.
+`tests/json_writer.py` compares the migrated writer byte-for-byte with the
+original #83 writer (including `write_value`, deep nesting, re-escaping, tiny
+scratch, buffer exhaustion and retry) and exercises supported disjoint and
+rejected overlapping layouts, bitmap aliasing and stream flush boundaries.

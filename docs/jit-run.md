@@ -68,7 +68,9 @@ directory `.build/`:
 the tools, and the size/SHA-256 of both binaries. The launcher reads these installed files from the
 installation directory relative to itself, validates the manifest version and binary hashes, and
 never builds, repairs, or writes them at script execution time. It works with read-only checkout,
-working-directory and cache permissions.
+working-directory and cache permissions. The whole installed tree can be moved to a new path;
+keep the checkout sources and installed tools together because validation
+reads those sources. A stripped binary-only distribution is not implemented.
 
 If the platform is not macOS arm64, the tools are missing, a binary is corrupt, or the launcher and
 installed tools come from different source versions, `run` exits with a clear error and the

@@ -28,7 +28,7 @@ Beyond that only POSIX `sh` is needed (L0 already removed every GNU-only command
 ## 1. What runs today: four suites
 
 ```sh
-./bin/zincar run tools/archcheck.zcr -- layers.toml $(find cc ir limits asm0 tests -name '*.py') && ./bin/zincar run tools/capcheck.zcr -- compiler/*.zcr && sh tests/ir.zcr
+./bin/zincar run --native tools/archcheck.zcr -- layers.toml $(find cc ir limits asm0 tests -name '*.py') && ./bin/zincar run --native tools/capcheck.zcr -- compiler/*.zcr && sh tests/ir.zcr
 # with lief (pip install lief into any venv):
 bin/zincar test macho
 ```

@@ -51,6 +51,14 @@ def check_rejections(work, check_cmd=None, raw_compiler=False, cwd=ROOT, env=Non
          "offset and count must be integers"),
         ("view-count", "fn main() i64 { var a:[4]u8=[]; let c:[]u8=a; return slice_copy(view_mut(a),0,a,0,c); }",
          "offset and count must be integers"),
+        ("overlap-nonbyte", "fn main() i64 { var a:[2]u16=[]; var b:[4]u8=[]; return slice_overlaps(a,b); }",
+         "slice_overlaps requires two byte views"),
+        ("overlap-str", 'fn main() i64 { var a:[4]u8=[]; return slice_overlaps(a,"x"); }',
+         "slice_overlaps requires two byte views"),
+        ("overlap-ptr", "fn main() i64 { var a:[4]u8=[]; let p:*u8=0; return slice_overlaps(a,p); }",
+         "slice_overlaps requires two byte views"),
+        ("overlap-int", "fn main() i64 { var a:[4]u8=[]; return slice_overlaps(a,1); }",
+         "slice_overlaps requires two byte views"),
     )
     for name, source, message in cases:
         path = write(work, name, source)
@@ -114,4 +122,4 @@ def exercise(work):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="zincar-safe-buffer-") as directory:
         exercise(Path(directory))
-        print("Safe buffer slice_copy: checks passed")
+        print("Safe buffer slice_copy/slice_overlaps: checks passed")

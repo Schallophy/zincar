@@ -48,8 +48,7 @@ checks.
 
 ## Isolated acceptance checks
 
-- **external application copy** (in the ignored `.build/validation/external application` directory, official
-  `~/projects/external application` pin untouched): two call sites use `slice_copy` /
+- **External application regression** (isolated copy, original unchanged): two call sites use `slice_copy` /
   checked slice writes, and `make test` passed all 106 checks (22 adapter,
   49 differential, 5 doctor, 13 process, 12 e2e, 5 contract), with the real
   state guard unchanged.
