@@ -7,9 +7,6 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from ir.interp import Interp
-from ir.model import parse
 
 CLI = ROOT / "bin/zincar"
 POSITIVE = ROOT / "tests/fixtures/owned-bytes.zcr"
@@ -40,6 +37,9 @@ def check_rejections(work):
         ("if (1) { bytes_release(b); }", "direct safe function"),
         ("let x = bytes_release(b);", "must be a direct statement"),
         ("if (1) { let c = owned_bytes(); }", "direct safe function"),
+        ("while (1) { bytes_release(b); }", "direct safe function"),
+        ("while (1) { let c = owned_bytes(); }", "direct safe function"),
+        ("if (1) { defer delay(1); }", "defer must be a direct statement"),
         ("let c = owned_bytes(-1);", "nonnegative integer literal"),
         ("let c = 1 + owned_bytes();", "let name = owned_bytes"),
         ("defer delay(b);", "may only be named directly"),
@@ -55,8 +55,17 @@ def check_rejections(work):
             assert want in p.stderr, (stmt, p.stderr)
 
 
+# An isolated test host overrides the interpreter syscall table. This makes
+# resource accounting and OOM deterministic without a production test knob.
+EVENT_HOST = r'''
+import importlib
+import sys
+sys.path.insert(0, sys.argv[1])
+interp_module = importlib.import_module("ir.interp")
+model_module = importlib.import_module("ir.model")
+
 def check_events(ir):
-    interp = Interp(parse(ir))
+    interp = interp_module.Interp(model_module.parse(ir))
     alloc = interp.syscalls["mem_alloc"]
     free = interp.syscalls["mem_free"]
     events = []
@@ -86,6 +95,9 @@ def check_events(ir):
     ], events
     assert not interp.mappings, interp.mappings
 
+check_events(sys.stdin.read())
+'''
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="zincar-owned-bytes-") as tmp:
@@ -108,7 +120,10 @@ def main():
         check_rejections(work)
         host = "aarch64" if sys.platform == "darwin" and platform.machine() == "arm64" else ""
         compiler = ROOT / (".build/zincar1." + host if host else ".build/zincar1")
-        check_events(compile_ir(compiler, CLEANUP))
+        events = subprocess.run([sys.executable, "-I", "-B", "-c", EVENT_HOST, str(ROOT)],
+                                cwd=ROOT, input=compile_ir(compiler, CLEANUP),
+                                capture_output=True, text=True, timeout=180)
+        assert events.returncode == 0, events.stderr
         no_owner = work / "plain.zcr"
         no_owner.write_text("fn main() i64 { return 0; }\n", encoding="utf-8")
         plain = compile_ir(compiler, no_owner)
