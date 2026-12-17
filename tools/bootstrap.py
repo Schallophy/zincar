@@ -59,9 +59,9 @@ def python_for_seed():
     return None
 
 
-def stage_sources(work, windows=False):
+def stage_sources(work, windows=False, source_root=None):
     """Copy the bootstrap inputs, never a cached tool, wheel, dylib or bytecode."""
-    root = Path(ROOT).resolve()
+    root = Path(source_root or ROOT).resolve()
     files = [root / name for name in (
         "tools/tool_policy.py",
         "tools/jit_tools.py", "tools/jit_linux.py",
@@ -94,7 +94,7 @@ def stage_sources(work, windows=False):
         dest = work / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
-    verify = runpy.run_path(str(work / "tools/anchor_audit.py"))["verify"]
+    verify = runpy.run_path(str(Path(ROOT) / "tools/anchor_audit.py"))["verify"]
     verify(work.resolve())
     print(f"Cold bootstrap: {len(files)} text inputs, no cached tools", flush=True)
     print(f"Bootstrap input size: {text_bytes} bytes", file=sys.stderr, flush=True)
@@ -169,11 +169,11 @@ def build_windows_jit(work):
     return out.read_bytes()
 
 
-def windows_bootstrap(install):
+def windows_bootstrap(install, *, source_root=None, result=None):
     """Always rebuild from staged text, even when the same pair is installed."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp)
-        stage_sources(work, windows=True)
+        stage_sources(work, windows=True, source_root=source_root)
         system = Path(os.environ["SystemRoot"])
         system32 = system / "System32"
         env = {"SystemRoot": str(system), "PATH": str(system32),
@@ -185,6 +185,7 @@ def windows_bootstrap(install):
             compiler = (work / "bin/zincar1.exe").read_bytes()
             assembler = (work / "bin/zincar-as.exe").read_bytes()
             runner = build_windows_jit(work)
+        copy_current(result, work / "bin/zincar1.exe", work / "bin/zincar-as.exe")
     if install:
         cache = Path(ROOT).resolve() / ".build/windows-x86_64"
         release = publish_windows(cache, compiler, assembler, runner)
@@ -194,11 +195,17 @@ def windows_bootstrap(install):
     return 0
 
 
-def cold_bootstrap(target):
+def copy_current(result, compiler, assembler):
+    if result is not None:
+        shutil.copyfile(compiler, result / "compiler")
+        shutil.copyfile(assembler, result / "assembler")
+
+
+def cold_bootstrap(target, *, source_root=None, result=None):
     """Audit the working sources, leaving the caller's build products untouched."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp)
-        stage_sources(work)
+        stage_sources(work, source_root=source_root)
         # In particular, never inherit a PYTHONPATH pointing at the working tree,
         # BOOTSTRAP_DIR pointing at a warm cache, or a compiler on the user's PATH.
         env = {"PY": sys.executable, "PATH": os.defpath,
@@ -238,6 +245,7 @@ def cold_bootstrap(target):
             subprocess.run([sys.executable, "-I", "-B", "tools/" + gate, target,
                             str(trust / "zincar3"), str(trust / "zincar-as")],
                            cwd=work, env=env, check=True)
+        copy_current(result, trust / "zincar3", trust / "zincar-as")
     print(f"Cold bootstrap passed ({target}); scratch products discarded")
     return 0
 
