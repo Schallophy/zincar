@@ -235,6 +235,9 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         exercise("argv_view.py")(compiler, root, target, work, build=build,
                                  cli=cli if source_installed else None, env=env)
         passed("scoped-argv-bytes")
+        exercise("str_view.py")(compiler, root, target, work, build=build,
+                                cli=cli if source_installed else None, env=env)
+        passed("scoped-str-bytes")
         exercise("raw_handle_authority.py")(compiler, root, target, env=env)
         passed("raw-handle-authority")
         exercise("owned_file.py")(compiler, root, target, env=env)
