@@ -1,8 +1,10 @@
 # Windows source-install contract experiment
 
 This supervised Windows x64 job never publishes or restores artifacts and
-does not change the ordinary CI policy. Run it on a same-repository experiment
-PR, or locally from its reviewed checkout on native x64 Windows with Python
+does not change the ordinary CI policy. The hosted experiment is a push only
+to the exact `experiment/windows-contract-parallel` branch (no PR needed),
+with reviewed main `72ee023c7887504571576faa60a6c13b087591b6` fixed as its
+source base. Alternatively, run it locally from its reviewed checkout on native x64 Windows with Python
 3.12, Git and the Windows x64 Clang/SDK:
 
 ```powershell
