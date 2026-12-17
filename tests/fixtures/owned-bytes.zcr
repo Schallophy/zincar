@@ -1,3 +1,24 @@
+struct Counter { lines: i64; }
+
+fn next_like(reader: mut Counter, out: mut owned_bytes, src: []u8) i64 {
+    reader.lines = reader.lines + 1;
+    return fill(mut out, src);
+}
+
+fn fill(out: mut owned_bytes, src: []u8) i64 {
+    bytes_clear(out);
+    if (bytes_append(out, src) != 0) { return -1; }
+    return bytes_len(out);
+}
+
+fn forward(out: mut owned_bytes, src: []u8) i64 {
+    return fill(mut out, src);
+}
+
+fn two(a: mut owned_bytes, b: mut owned_bytes, src: []u8) i64 {
+    return bytes_append(a, src) + bytes_append(b, src);
+}
+
 fn main() i64 {
     let data = owned_bytes();
     if (bytes_len(data) != 0) { return 1; }
@@ -13,6 +34,13 @@ fn main() i64 {
     bytes_clear(data);
     if (bytes_len(data) != 0 || bytes_read(data, 0) != -34) { return 9; }
     if (bytes_append(data, src) != 0 || bytes_len(data) != 4) { return 10; }
+    let grown = owned_bytes(6);
+    if (forward(mut grown, src[0..4]) != 4 || bytes_read(grown, 3) != 89) { return 11; }
+    var reader = Counter { lines: 0 };
+    if (next_like(mut reader, mut grown, src[0..4]) != 4 || reader.lines != 1) { return 14; }
+    if (two(mut data, mut grown, src[0..2]) != 0 || bytes_len(data) != 6 || bytes_len(grown) != 6) { return 12; }
+    if (bytes_append(grown, src) != -34 || bytes_len(grown) != 6 || bytes_read(grown, 5) != 8) { return 13; }
     bytes_release(data);
+    bytes_release(grown);
     return 42;
 }

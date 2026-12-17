@@ -532,6 +532,13 @@ def main():
         print("  ok functions / branches / strings / IR parity")
         test_safe_option(work, installed)
         print("  ok --safe")
+        fixture = ROOT / "tests/fixtures/owned-bytes.zcr"
+        owned = run_default(installed / "bin/zincar", fixture,
+                            flags=("--safe", "--opt"), cwd=work, timeout=30)
+        must(owned.returncode == 42 and owned.stdout == b"" and owned.stderr == b"",
+             "default JIT owned-byte borrow mismatch", owned)
+        print("  ok checked owned-byte borrow")
+
         test_arguments_and_binary_stdio(work, installed)
         print("  ok arguments / binary stdin-stdout / exit code")
         test_compile_error_crash_ctrl_c(work, installed)
