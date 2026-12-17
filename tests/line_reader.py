@@ -41,6 +41,8 @@ def exercise(reader, line_filter, frames, work, env=None):
           data=b'abcde\na\r\nbcde\rx', expected=(0, b'overlong\nCRLF:a\noverlong\n', b''))
     check('zero capacity accepts empty but drains nonempty records', reader, '--zero',
           data=b'\r\nx\n\n\r', expected=(0, b'CRLF:\noverlong\nLF:\noverlong\n', b''))
+    check('overlap rejection preserves prefetch, buffers and fd position', reader, '--overlap',
+          data=b'!\nab\r\ncd\nX')
     sample = work / 'overlong read error'
     sample.write_bytes(b'\nabcdef')
     check('error while draining wins over Overlong and stays sticky', reader, sample)

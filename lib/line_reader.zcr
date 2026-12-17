@@ -15,13 +15,37 @@ pub fn init(fd: i64) self::Reader {
     return self::Reader { fd: fd, pos: 0, end: 0, status: 1 };
 }
 
-// The caller owns fd and both buffers. Use the same nonempty scratch storage
-// for this reader until EOF or failure. Scratch and out must be disjoint, and
-// the caller must leave prefetched bytes and the descriptor position alone.
+// Compare byte ranges without forming an exclusive end address.
+fn overlaps(a: []mut u8, b: []mut u8) bool {
+    if (len(a) == 0 || len(b) == 0) { return false; }
+    var a_addr: u64 = 0;
+    var b_addr: u64 = 0;
+    unsafe {
+        a_addr = ptr(a);
+        b_addr = ptr(b);
+    }
+    // Bias the signed comparison to order the bits as unsigned addresses.
+    let a_order: i64 = a_addr ^ (1 << 63);
+    let b_order: i64 = b_addr ^ (1 << 63);
+    // Subtract smaller from larger. A distance with its top bit set
+    // exceeds every valid slice length, so treat it as disjoint.
+    if (a_order <= b_order) {
+        let distance: i64 = b_addr - a_addr;
+        return distance >= 0 && distance < len(a);
+    }
+    let distance: i64 = a_addr - b_addr;
+    return distance >= 0 && distance < len(b);
+}
+
+// The caller owns fd and both buffers. Reuse the same nonempty scratch
+// storage across calls and preserve its prefetched bytes and the fd position.
+// Overlapping buffers fail with -22 before any I/O or mutation; retrying
+// with a disjoint output is allowed.
 // Out can change between calls. Its capacity excludes LF and CRLF delimiters.
 // Only a Line result makes out[0..n] valid. EOF and read errors are sticky;
 // Overlong has consumed through the next LF or EOF and permits another call.
 pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Next {
+    if (self::overlaps(scratch, out)) { return self::Next.Failed(0 - 22); }
     if (reader.status == 0) { return self::Next.End(); }
     if (reader.status < 0) { return self::Next.Failed(reader.status); }
     var pos = reader.pos;

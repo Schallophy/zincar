@@ -1,6 +1,9 @@
 # Caller-buffered line reader
 
-Import `lib/line_reader.zcr` by its path. A reader borrows an already open, blocking descriptor. Keep the same nonempty scratch storage and reserve it for that reader, since a refill can fetch bytes from later lines. Use a disjoint caller-owned destination slice, which may vary from one call to the next. The caller closes the descriptor and decides what to emit on each result.
+Import `lib/line_reader.zcr` by its path. A reader borrows an already open, blocking descriptor. The caller closes it and decides what to emit on each result.
+
+- **Per-call check.** `next` rejects overlapping scratch and destination byte ranges with `Failed(-22)` before I/O or mutation. Same-start, partial overlaps, and containment are rejected. Adjacent ranges and empty destination slices are accepted. Retry with a disjoint destination, whose capacity can vary by call.
+- **Across calls.** Keep using the same nonempty scratch storage, preserve its prefetched bytes, and leave the descriptor position alone while using the reader. A refill can fetch bytes from later lines.
 
 ```zincar
 import "../../lib/line_reader.zcr";
@@ -24,7 +27,7 @@ fn consume(fd: i64) i64 {
 - `Line(n, ending)` gives the payload byte count. `LF`, `CRLF`, and `UNTERMINATED` identify the ending. Only the CR immediately before LF is removed. A CR immediately before EOF stays in the payload. A blank physical line yields `Line(0, ending)`.
 - `End()` means EOF with no remaining record. It is sticky. No empty record is synthesized after a final LF.
 - `Overlong()` means the payload exceeded `len(out)`. The reader consumes through LF or EOF before returning, so another call begins with the next physical line, or EOF. A record of exactly `len(out)` bytes fits with any ending. A zero-length output slice accepts blank physical lines.
-- `Failed(code)` reports negative errno. Interrupted reads (`EINTR`) retry. Any other read failure is sticky and takes precedence over `Overlong`, including while draining. An empty scratch slice or inconsistent cursor bounds returns `-22` before reading. After a failed or overlong result the destination may contain an incomplete prefix, and callers must use it only after `Line`.
+- `Failed(code)` reports negative errno. Interrupted reads (`EINTR`) retry. Any other read failure is sticky and takes precedence over `Overlong`, including while draining. Invalid buffers or cursor bounds return `-22` before reading and leave the reader unchanged. After a failed or overlong result the destination may contain an incomplete prefix, and callers must use it only after `Line`.
 
 The library adds a 32-byte scalar record and uses the existing checked read and slice-copy primitives. It allocates no heap storage and returns no view into scratch. Each accepted payload byte goes once from scratch to the destination, in contiguous spans when possible. The implementation defers at most one CR across a refill. It skips copies after detecting overflow and scans for the next LF. The examples choose an 8 KiB scratch buffer and a 256 KiB destination. The library derives its limit from the supplied slice.
 
@@ -48,7 +51,7 @@ done
 python3 -I -B experiments/line-reader/bench.py "$b/before" "$b/after"
 ```
 
-The native regression runs in default and optimized checked modes on all three supported CI hosts. It checks a pipe that must emit its first line before receiving more data, split CRLF, empty lines, exact fit, a 96 KiB payload, both kinds of final record, overflow recovery and read failure during overflow drain. It also checks the real filter and frame-mode outputs.
+The native regression runs in default and optimized checked modes on all three supported CI hosts. It checks a pipe that must emit its first line before receiving more data, split CRLF, empty lines, exact fit, a 96 KiB payload, both kinds of final record, overflow recovery, read failure during overflow drain, and retry after rejected aliases with both prefetched lines intact. It also checks the real filter and frame-mode outputs.
 
 ## Throughput
 
@@ -60,3 +63,13 @@ Apple A18 Pro, macOS ARM64, native `--safe --opt`. Median of five runs per binar
 | JSONL frames | 64-byte LF records, 64 MiB | 35.0 MiB/s | 35.1 MiB/s |
 | Line filter | 96 KiB LF records, 72 MiB | 487.9 MiB/s | 474.9 MiB/s |
 | JSONL frames | 96 KiB LF records, 72 MiB | 492.0 MiB/s | 535.5 MiB/s |
+
+### Short-record rerun with overlap validation
+
+The original migration measurements above are historical. To isolate the new
+overlap check, build both tools with native `--safe --opt` at
+`327f80f9b64f5b9d3b20f86c6a804a638bd68698` and at the current revision, then run
+`python3 -I -B experiments/line-reader/bench.py PREVIOUS_BIN_DIR CURRENT_BIN_DIR --short-only`.
+On the same host and 64 MiB workload, the line filter measured
+33.0 → 32.0 MiB/s (−2.9%) and frame mode measured 24.6 → 26.9 MiB/s (+9.4%).
+These are end-to-end measurements for this run.

@@ -2,6 +2,74 @@ import "std:args";
 import "std:io";
 import "../../lib/line_reader.zcr";
 
+fn reject_overlap(reader: mut line_reader::Reader, scratch: []mut u8, out: []mut u8) bool {
+    let fd = reader.fd;
+    let pos = reader.pos;
+    let end = reader.end;
+    let status = reader.status;
+    match (line_reader::next(mut reader, scratch, out)) {
+        case Failed(code) {
+            return code == 0 - 22 && fd == reader.fd && pos == reader.pos &&
+                   end == reader.end && status == reader.status;
+        }
+        case Line(_, _) { return false; }
+        case End() { return false; }
+        case Overlong() { return false; }
+    }
+    return false;
+}
+
+fn want_line(reader: mut line_reader::Reader, scratch: []mut u8, out: []mut u8,
+             expected: []u8, ending: i64) bool {
+    match (line_reader::next(mut reader, scratch, out)) {
+        case Line(n, actual_ending) {
+            if (n != len(expected) || actual_ending != ending) { return false; }
+            for (var i = 0; i < n; i = i + 1) {
+                if (out[i] != expected[i]) { return false; }
+            }
+            return true;
+        }
+        case Failed(_) { return false; }
+        case End() { return false; }
+        case Overlong() { return false; }
+    }
+    return false;
+}
+
+fn overlap_recovery() i64 {
+    // Input: "!\nab\r\ncd\nX". The initial read takes nine bytes, leaving
+    // two complete records in scratch and the sentinel X still in the fd.
+    var reader = line_reader::init(io::STDIN);
+    var storage: [16]u8 = [];
+    let bytes = view_mut(storage);
+    let scratch = bytes[4..13];
+    if (!reject_overlap(mut reader, scratch, scratch)) { return 20; }
+    for (var i = 0; i < len(bytes); i = i + 1) {
+        if (bytes[i] != 0) { return 21; }
+    }
+    if (!want_line(mut reader, scratch, bytes[2..4], "!", line_reader::LF)) { return 22; }
+    if (reader.pos != 2 || reader.end != 9) { return 23; }
+
+    var saved: [16]u8 = [];
+    slice_copy(view_mut(saved), 0, bytes, 0, len(bytes));
+    let starts: [5]i64 = [4, 2, 11, 6, 1];
+    let ends: [5]i64 = [13, 6, 15, 8, 16];
+    // Same range, partial overlap in both directions, containment both ways.
+    for (var test = 0; test < len(starts); test = test + 1) {
+        if (!reject_overlap(mut reader, scratch, bytes[starts[test]..ends[test]])) { return 24; }
+        for (var i = 0; i < len(bytes); i = i + 1) {
+            if (bytes[i] != saved[i]) { return 25; }
+        }
+    }
+
+    // Adjacent views on both sides accept different capacities. The
+    // sentinel also proves that the rejected calls did not advance the fd.
+    if (!want_line(mut reader, scratch, bytes[2..4], "ab", line_reader::CRLF)) { return 26; }
+    if (!want_line(mut reader, scratch, bytes[13..16], "cd", line_reader::LF)) { return 27; }
+    if (!want_line(mut reader, scratch, bytes[13..16], "X", line_reader::UNTERMINATED)) { return 28; }
+    return 0;
+}
+
 fn error_while_draining(path: str) i64 {
     var fd = 0;
     unsafe { fd = sys_open(path, 0); }
@@ -30,6 +98,8 @@ fn error_while_draining(path: str) i64 {
             case End() { return 14; }
             case Line(_, _) { return 15; }
         }
+        if (reader.status != 0 - 9 ||
+            !reject_overlap(mut reader, input, input)) { return 17; }
     }
     return 0;
 }
@@ -39,7 +109,8 @@ fn dump(cap: i64) i64 {
     var scratch: [3]u8 = [];
     var line: [4]u8 = [];
     let input = view_mut(scratch);
-    let output = view_mut(line)[0..cap];
+    var output = view_mut(line)[0..cap];
+    if (cap == 0) { output = input[1..1]; }
     var done = false;
     while (!done) {
         match (line_reader::next(mut reader, input, output)) {
@@ -69,5 +140,6 @@ fn main() i64 {
     if (args::count() == 1) { return dump(4); }
     let path = args::get(1);
     if (path == "--zero") { return dump(0); }
+    if (path == "--overlap") { return overlap_recovery(); }
     return error_while_draining(path);
 }

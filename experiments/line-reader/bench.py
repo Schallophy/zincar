@@ -19,9 +19,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('before', type=Path, help='directory of baseline binaries')
     parser.add_argument('after', type=Path, help='directory of migrated binaries')
+    parser.add_argument("--short-only", action="store_true", help="measure only 64-byte records")
     args = parser.parse_args()
     roots = (args.before.resolve(), args.after.resolve())
     workloads = (('64-byte LF', 64, 1 << 20), ('96-KiB LF', 96 * 1024, 768))
+    if args.short_only:
+        workloads = workloads[:1]
     tools = (('line-filter', ('keep', '-')), ('jsonl-transform', ('--frame-only',)))
     with tempfile.TemporaryDirectory(prefix='line-reader-bench-') as raw, open(os.devnull, 'wb') as sink:
         source = Path(raw) / 'records'
