@@ -129,3 +129,30 @@ ordinary helpers may call this API. Argument bytes are borrowed as supplied
 by startup, without copying or assuming UTF-8, and this is not an environment
 API. It is not available in hosted C ABI objects. The raw
 `main(hp, sp)` ABI is unchanged and confers no safe address-conversion right.
+
+For byte-oriented code, pass `argv_view(i)` directly to an ordinary safe
+function parameter declared `scoped []u8`. For optional arguments, check
+the ordinal first:
+
+```zincar
+import "std:args";
+import "std:io";
+
+fn echo(input: scoped []u8) i64 {
+    return io::write_all(io::STDOUT, input);
+}
+
+fn main() i64 {
+    if (args::count() <= 1) { return 0; }
+    if (echo(argv_view(1)) < 0) { return 1; }
+    return 0;
+}
+```
+
+The view holds exactly the argument's bytes, not its NUL terminator. UTF-8
+text is indexed by byte, not by character; no encoding is validated. A
+present empty argument produces a zero-length view, whereas a negative or
+missing ordinal traps. The compiler computes length by scanning once, without
+allocating a buffer or copying bytes. The view cannot escape, become writable,
+or be converted to an address. `args::get()` keeps its existing nullable
+string behavior.
