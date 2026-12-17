@@ -15,11 +15,14 @@
 #include <wchar.h>
 #include <limits.h>
 
-#ifdef ZINCAR_ARM64_JIT_PROBE
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
 #if defined(_M_ARM64EC) || (!defined(_M_ARM64) && !defined(__aarch64__))
-#error ARM64 JIT probe requires a native ARM64 runner
+#error ARM64 JIT portable requires a classic native ARM64 runner
 #endif
 #include "jit_windows_arm64.h"
+#endif
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+#include "jit_windows_arm64_coff.h"
 #endif
 
 #define CAP (16U * 1024U * 1024U)
@@ -144,7 +147,41 @@ static DWORD wait_status(HANDLE h) {
     return code;
 }
 
-static DWORD build_image(wchar_t *const *cc, wchar_t *as, uint8_t **image, size_t *size) {
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+static void arm_timing(const char *phase, ULONGLONG start) {
+    if (GetEnvironmentVariableW(L"ZINCAR_ARM64_TIMING", NULL, 0))
+        fprintf(stderr, "arm64-jit %s: %llu ms\n", phase,
+                (unsigned long long)(GetTickCount64() - start));
+}
+
+static int stream_runtime(HANDLE out, const wchar_t *lib) {
+    size_t n = wcslen(lib);
+    const wchar_t suffix[] = L"\\..\\rt\\windows_aarch64_runtime.s";
+    wchar_t *path = malloc(n * sizeof *path + sizeof suffix);
+    if (!path) return 0;
+    memcpy(path, lib, n * sizeof *path);
+    memcpy(path + n, suffix, sizeof suffix);
+    HANDLE in = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                            FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    free(path);
+    if (in == INVALID_HANDLE_VALUE) return 0;
+    uint8_t buf[4096];
+    DWORD nread = 0, total = 0;
+    int ok = 0;
+    for (;;) {
+        if (!ReadFile(in, buf, sizeof buf, &nread, NULL)) break;
+        if (!nread) { ok = total != 0; break; }
+        total += nread;
+        DWORD written = 0;
+        if (total > 128 * 1024 || !WriteFile(out, buf, nread, &written, NULL) || written != nread) break;
+    }
+    close_handle(in);
+    return ok;
+}
+#endif
+
+static DWORD build_image(wchar_t *const *cc, wchar_t *as, const wchar_t *lib,
+                         uint8_t **image, size_t *size) {
     HANDLE ar = NULL, aw = NULL, pr = NULL, pw = NULL, compiler = NULL, assembler = NULL;
     DWORD result = 1;
     uint8_t *buffer = malloc(CAP);
@@ -153,12 +190,32 @@ static DWORD build_image(wchar_t *const *cc, wchar_t *as, uint8_t **image, size_
         fail("cannot create compiler pipes");
         goto done;
     }
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+    wchar_t *aa[] = {as, L"-cc1as", L"-triple", L"aarch64-pc-windows-msvc",
+                     L"-filetype", L"obj", L"-o", L"-", L"-", NULL};
+#else
+    (void)lib;
     wchar_t *aa[] = {as, L"--stdin", L"--target=windows-x86_64", NULL};
+#endif
     assembler = spawn(aa, ar, pw);
     if (!assembler) goto done;
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+    ULONGLONG started = GetTickCount64();
+#endif
     compiler = spawn(cc, NULL, aw);
     if (!compiler) goto done;
     close_handle(ar); ar = NULL;
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+    /* clang consumes text concurrently; it only starts writing the object
+     * after EOF. Append the installed runtime after the compiler exits. */
+    DWORD compiler_code = 1;
+    if (WaitForSingleObject(compiler, INFINITE) != WAIT_OBJECT_0 ||
+        !GetExitCodeProcess(compiler, &compiler_code)) goto done;
+    arm_timing("x64 compiler", started);
+    started = GetTickCount64();
+    if (compiler_code) { result = compiler_code; goto done; }
+    if (!stream_runtime(aw, lib)) { fail("could not stream the bundled ARM64 runtime"); goto done; }
+#endif
     close_handle(aw); aw = NULL;
     close_handle(pw); pw = NULL;
     size_t used = 0;
@@ -175,6 +232,9 @@ static DWORD build_image(wchar_t *const *cc, wchar_t *as, uint8_t **image, size_
     }
     DWORD cr = wait_status(compiler); compiler = NULL;
     DWORD sr = wait_status(assembler); assembler = NULL;
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+    arm_timing("runtime assembly tail", started);
+#endif
     result = cr ? cr : sr;
     if (!result && !used) result = fail("assembler emitted an empty image");
     if (!result) {
@@ -411,7 +471,7 @@ bad:
     return fail("unexpected Zincar PE image layout, import or relocation");
 }
 
-#ifdef ZINCAR_ARM64_JIT_PROBE
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
 static int arm64_protect(uint8_t *image, arm64_jit_region r, DWORD protection) {
     DWORD old;
     return !r.size || VirtualProtect(image + r.rva, r.size, protection, &old);
@@ -475,41 +535,7 @@ done:
     return result;
 }
 
-/* Private native test bridge. The pipe handle is separate from original
- * script stdin and inherited only for this invocation. */
-static int arm64_probe(int argc, wchar_t **argv) {
-    if (argc < 4) return 2;
-    wchar_t *end;
-    uint64_t token = wcstoull(argv[2], &end, 10);
-    if (!token || (uint64_t)(uintptr_t)token != token || !end || *end) return 2;
-    HANDLE input = (HANDLE)(uintptr_t)token;
-    if (input == GetStdHandle(STD_INPUT_HANDLE) || input == GetStdHandle(STD_OUTPUT_HANDLE) ||
-        input == GetStdHandle(STD_ERROR_HANDLE) || GetFileType(input) != FILE_TYPE_PIPE ||
-        !SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0)) return 2;
-    uint8_t *image = malloc(ARM64_JIT_CAP);
-    if (!image) { close_handle(input); return fail("out of memory"); }
-    DWORD size = 0, result = 1;
-    for (;;) {
-        DWORD n = 0;
-        if (size == ARM64_JIT_CAP) { fail("ARM64 image exceeds limit"); goto done; }
-        if (!ReadFile(input, image + size, ARM64_JIT_CAP - size, &n, NULL)) {
-            if (GetLastError() == ERROR_BROKEN_PIPE) break;
-            fail("cannot read ARM64 image pipe");
-            goto done;
-        }
-        if (!n) break;
-        size += n;
-    }
-    close_handle(input);
-    input = NULL;
-    script_command = quote(argv + 3);
-    result = script_command ? arm64_execute(image, size) : fail("script arguments are too long");
-done:
-    close_handle(input);
-    free(script_command);
-    free(image);
-    return (int)result;
-}
+
 #endif
 
 /* Only explicit --native writes an executable. It remains useful when the
@@ -547,11 +573,6 @@ static DWORD execute_native(const uint8_t *file, size_t size, wchar_t **args) {
 }
 
 int wmain(int argc, wchar_t **argv) {
-#ifdef ZINCAR_ARM64_JIT_PROBE
-    if (argc >= 2 && !wcscmp(argv[1], L"--arm64-image-probe"))
-        return arm64_probe(argc, argv);
-    return 2;
-#endif
     /* The pinned kit paths are prepended by zincar.cmd. The original "run"
      * token remains in %*, avoiding lossy batch argument reconstruction. */
     if (argc < 6 || wcscmp(argv[4], L"run")) goto usage;
@@ -571,7 +592,12 @@ int wmain(int argc, wchar_t **argv) {
         else if (s[0] && s[0] != L'-' && !source_i) source_i = i;
         else goto usage;
     }
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+    (void)execute_native; (void)execute_jit;
+    if (!source_i || native || stack || guard) goto usage;
+#else
     if (!source_i || (!native && (guard || (stack && !wcscmp(stack, L"--stack=auto"))))) goto usage;
+#endif
     unsigned f = 0;
     if (opt) flags[f++] = L"--opt";
     if (checked) flags[f++] = L"--safe";
@@ -585,11 +611,19 @@ int wmain(int argc, wchar_t **argv) {
     wchar_t *cwdarg = path_arg(L"--source-cwd=", cwd);
     free(cwd);
     if (!file || !stdlib || !cwdarg) return fail("out of memory");
-    wchar_t *compile[11] = {cc, file, L"--target=windows-x86_64", L"--emit=coff-asm", stdlib, cwdarg};
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+    wchar_t *target = L"--target=windows-aarch64";
+#else
+    wchar_t *target = L"--target=windows-x86_64";
+#endif
+    wchar_t *compile[11] = {cc, file, target, L"--emit=coff-asm", stdlib, cwdarg};
     for (unsigned i = 0; i < f; ++i) compile[6 + i] = flags[i];
     uint8_t *image = NULL;
     size_t size = 0;
-    DWORD result = build_image(compile, as, &image, &size);
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+    if (!SetConsoleCtrlHandler(interrupted, TRUE)) return fail("cannot install console handler");
+#endif
+    DWORD result = build_image(compile, as, lib, &image, &size);
     free(file); free(stdlib); free(cwdarg);
     if (result) return (int)result;
     size_t tail = sep < argc ? (size_t)(argc - sep - 1) : 0;
@@ -597,15 +631,31 @@ int wmain(int argc, wchar_t **argv) {
     if (!args) return fail("out of memory");
     args[0] = argv[source_i];
     for (size_t i = 0; i < tail; ++i) args[1 + i] = argv[sep + 1 + (int)i];
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+    ULONGLONG link_start = GetTickCount64();
+    uint8_t *pe = arm_link_coff(image, size, &size);
+    arm_timing("memory link", link_start);
+    if (pe) {
+        script_command = quote(args);
+        result = script_command ? arm64_execute(pe, size) : fail("script arguments are too long");
+        free(pe);
+    } else result = fail("unsupported Windows ARM64 COFF image");
+#else
     if (native) result = execute_native(image, size, args);
     else {
         script_command = quote(args);
         result = script_command ? execute_jit(image, size) : fail("script arguments are too long");
     }
+#endif
     free(script_command); free(args); free(image);
     return (int)result;
 usage:
+#ifdef ZINCAR_ARM64_JIT_PORTABLE
+    fputs("usage: zincar run file.zcr [--safe] [--opt] -- [args...]\n"
+          "       Windows ARM64 kit supports only in-memory run; no disk fallback\n", stderr);
+#else
     fputs("usage: zincar run [--native] file.zcr [--safe] [--opt] [--stack=NMiB|compiler] -- [args...]\n"
           "       --stack-guard and --stack=auto require --native\n", stderr);
+#endif
     return 2;
 }
