@@ -94,6 +94,11 @@ stay visible. The current prototype has no signing, network or upload path.
 The opt-in pilot is separate from required CI. Site maintainers may dispatch
 it on main, or open a same-repository PR touching the pilot. It runs Linux
 x86-64, macOS arm64 and Windows x64; the normal Intel cold path is unchanged.
+Intel is still on the critical path for shared PRs, so this pilot cannot
+establish a four-platform two-minute result. The next Intel validation must
+boot and sign its current pair on a native Intel host, then prove real
+Intel JIT installation, native core and full strict semantics with that
+receipt against independent Intel cold source.
 It does not fetch, publish or attest any artifact. The entire comparison uses
 one native worker per host and a disposable source-only build of its exact
 main/PR base. Test merges are created inside that worker solely for the pilot:
