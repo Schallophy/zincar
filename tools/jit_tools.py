@@ -1,4 +1,4 @@
-"""Installed JIT tool layout and version validation for macOS arm64.
+"""Installed JIT tool layout and version validation for macOS.
 
 The source installer writes two version-paired tools beside the installed compiler and assembler:
 
@@ -19,6 +19,19 @@ TARGET = "macos-aarch64"
 JITC_NAME = "jitc.macos-aarch64"
 RUNNER_NAME = "jit_runner.macos-aarch64"
 MANIFEST_NAME = "jit-tools.json"
+INTEL_TARGET = "macos-x86_64"
+INTEL_RUNNER = "jit_runner.macos-x86_64"
+INTEL_MANIFEST = "jit-tools.macos-x86_64.json"
+
+
+def tool_layout(target):
+    if target == TARGET:
+        return MANIFEST_NAME, (("jitc", JITC_NAME), ("runner", RUNNER_NAME))
+    if target == INTEL_TARGET:
+        return INTEL_MANIFEST, (("jitc", "zincar1.macos"), ("assembler", "zincar-as.macos"),
+                                ("runner", INTEL_RUNNER))
+    raise ValueError("unknown macOS JIT target: " + target)
+
 SCHEMA = 1
 INSTALL_COMMAND = "python3 tools/bootstrap.py --install"
 
@@ -39,11 +52,14 @@ def _version_paths(root):
     return paths
 
 
-def source_version(root):
+def source_version(root, target=TARGET):
     """Content hash of every source/protocol input that determines the installed JIT tools."""
     root = Path(root)
     h = hashlib.sha256()
-    for path in _version_paths(root):
+    paths = _version_paths(root)
+    if target == INTEL_TARGET:
+        paths.extend(root / rel for rel in ("tools/jit_macos_intel.c", "tools/jit_macos_intel.py"))
+    for path in paths:
         rel = path.relative_to(root).as_posix().encode("utf-8")
         data = path.read_bytes()
         h.update(rel)
@@ -64,11 +80,12 @@ def file_sha256(path):
     return h.hexdigest()
 
 
-def write_manifest(root, cache):
+def write_manifest(root, cache, target=TARGET):
     root = Path(root)
     cache = Path(cache)
+    manifest_name, names = tool_layout(target)
     entries = {}
-    for key, name in (("jitc", JITC_NAME), ("runner", RUNNER_NAME)):
+    for key, name in names:
         path = cache / name
         entries[key] = {
             "file": name,
@@ -77,8 +94,8 @@ def write_manifest(root, cache):
         }
     manifest = {
         "schema": SCHEMA,
-        "target": TARGET,
-        "version": source_version(root),
+        "target": target,
+        "version": source_version(root, target),
         "tools": entries,
     }
     fd, tmp = tempfile.mkstemp(prefix="jit-tools.", suffix=".tmp", dir=cache)
@@ -89,7 +106,7 @@ def write_manifest(root, cache):
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, 0o644)
-        os.replace(tmp, cache / MANIFEST_NAME)
+        os.replace(tmp, cache / manifest_name)
     finally:
         try:
             if os.path.exists(tmp):
@@ -104,24 +121,25 @@ def _fail(kind, detail):
                   % (kind, detail, INSTALL_COMMAND))
 
 
-def validate_installed(root, cache):
+def validate_installed(root, cache, target=TARGET):
     """Return ({"jitc": path, "runner": path}, None) or (None, clear error). Read-only."""
     root = Path(root)
     cache = Path(cache)
-    manifest_path = cache / MANIFEST_NAME
+    manifest_name, names = tool_layout(target)
+    manifest_path = cache / manifest_name
     if not manifest_path.is_file():
-        return _fail("are missing", "missing .build/%s" % MANIFEST_NAME)
+        return _fail("are missing", "missing .build/%s" % manifest_name)
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        return _fail("are invalid", "cannot read .build/%s (%s)" % (MANIFEST_NAME, exc))
+        return _fail("are invalid", "cannot read .build/%s (%s)" % (manifest_name, exc))
     if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA:
         return _fail("have a version mismatch", "unsupported manifest schema")
-    if manifest.get("target") != TARGET:
+    if manifest.get("target") != target:
         return _fail("have a version mismatch",
-                     "target %r is not %s" % (manifest.get("target"), TARGET))
+                     "target %r is not %s" % (manifest.get("target"), target))
     try:
-        expected = source_version(root)
+        expected = source_version(root, target)
     except OSError as exc:
         return _fail("cannot be validated", "cannot hash the checkout sources (%s)" % exc)
     if manifest.get("version") != expected:
@@ -131,7 +149,7 @@ def validate_installed(root, cache):
     if not isinstance(tools, dict):
         return _fail("are invalid", "manifest has no tools table")
     resolved = {}
-    for key, name in (("jitc", JITC_NAME), ("runner", RUNNER_NAME)):
+    for key, name in names:
         entry = tools.get(key)
         if not isinstance(entry, dict) or entry.get("file") != name:
             return _fail("have a version mismatch", "manifest does not describe %s" % name)

@@ -2,7 +2,7 @@
 
 ## Command contract
 
-On Apple Silicon macOS and Linux x86-64, after source installation:
+On Apple Silicon or Intel macOS and Linux x86-64, after source installation:
 
 ```sh
 python3 tools/bootstrap.py --install
@@ -78,6 +78,29 @@ reads those sources. A stripped binary-only distribution is not implemented.
 If the platform is unsupported, the tools are missing, a binary is corrupt, or the launcher and
 installed tools come from different source versions, `run` exits with a clear error and the
 command to reinstall (`python3 tools/bootstrap.py --install`). No write or fallback occurs.
+
+## Intel macOS implementation
+
+The ordinary source installer compiles the native runner with Clang and
+publishes `.build/jit_runner.macos-x86_64` with a manifest tying it to
+`zincar1.macos` and `zincar-as.macos`. The regular compiler emits
+position-independent Intel Mach-O assembly, the assembler consumes stdin,
+and the runner receives the resulting standalone image over a private pipe.
+No host linker, image file or startup preparation step is used for scripts.
+
+The runner accepts only the bundled compiler/assembler image layout, not
+arbitrary Mach-O files or dynamically linked scripts. It starts anonymous
+pages read-write, then makes the code region read-execute; writable script
+globals remain on separate non-executable pages. Normal program arguments,
+environment, stdin, stdout and stderr are retained. Missing or incompatible
+installed tools are rejected without repairs or fallback. The Intel path
+inherits the current standalone Intel backend's capabilities (ordinary
+`f64` and C ABI are not enabled by JIT); `--stack=auto`, `--stack-guard`
+and LLVM are not accepted by the Intel script path.
+
+The installed acceptance checks the public command on native Intel macOS,
+including first-use sandbox write denial. An explicit Rosetta run is a
+local smoke test only and does not satisfy that native gate.
 
 ## Linux x86-64 implementation
 
