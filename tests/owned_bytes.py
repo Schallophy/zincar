@@ -45,11 +45,16 @@ def check_rejections(work):
         ("defer delay(b);", "may only be named directly"),
         ("delay(b);", "may only be named directly"),
     ]
-    for i, (stmt, want) in enumerate(cases):
+    sources = [("fn delay(x:i64) i64 { return x; }\n"
+                "fn main() i64 { let b = owned_bytes(); " + stmt
+                + " return 0; }\n", want) for stmt, want in cases]
+    sources.append(("fn make() f64 { let b = owned_bytes(); "
+                    "return f64_from_i64(1); }\n"
+                    "fn main() i64 { return i64_from_f64(make()); }\n",
+                    "defer with f64 return is not supported"))
+    for i, (source, want) in enumerate(sources):
         src = work / f"reject-{i}.zcr"
-        src.write_text("fn delay(x:i64) i64 { return x; }\n"
-                       "fn main() i64 { let b = owned_bytes(); " + stmt
-                       + " return 0; }\n", encoding="utf-8")
+        src.write_text(source, encoding="utf-8")
         for flags in ([], ["--safe", "--opt"]):
             p = run([CLI, "check", src, *flags], want=1)
             assert want in p.stderr, (stmt, p.stderr)

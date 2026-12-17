@@ -18,6 +18,7 @@ import hashlib
 import os
 import shutil
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,8 @@ def usage(success=False):
         "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
         "       zincar run   [file] [--target=T] [--opt] -- [args...]\n"
+        "       zincar run --jit [file] [--opt] [--safe] [--no-write] -- [args...]  (macOS arm64 only)\n"
+        "       zincar prepare-jit            build/cache the macOS arm64 JIT tools without running a script\n"
         "       zincar check [file] [--target=T] [--safe]\n"
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
         "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--opt] > file.s\n"
@@ -271,7 +274,7 @@ class Tools:
             pre = "compiler" if os.path.exists(os.path.join(src, "compiler", "as.zcr")) else "zincar"
 
             stack = self.tool_stack_args(prev1, live=False)
-            as_cas = os.path.join(d, "as.cas")
+            as_cas = os.path.join(d, "as.%d.cas" % os.getpid())
             with open(as_cas, "wb") as fh:
                 asm_src = self.historical_asm(os.path.join(src, pre, "as.zcr"))
                 rc = run([prev1, asm_src, "--target=" + self.target] + stack,
@@ -284,7 +287,7 @@ class Tools:
                 sys.exit(1)
             os.unlink(as_cas)
 
-            main_cas = os.path.join(d, "main.cas")
+            main_cas = os.path.join(d, "main.%d.cas" % os.getpid())
             with open(main_cas, "wb") as fh:
                 rc = run([prev1, pre + "/main.zcr", "--target=" + self.target] + stack,
                          cwd=src, stdout=fh)
@@ -307,25 +310,28 @@ class Tools:
         start = perf_counter()
         os.makedirs(CACHE, exist_ok=True)
         for src, final in (("seed/main.zcr", self.seed1), ("seed/as.zcr", self.seedas)):
-            tmp = final + ".new"
-            with open(tmp, "wb") as out:
-                source = os.path.join(ROOT, src)
-                if final == self.seedas:
-                    source = self.historical_asm(source)
-                rc = run([self.py, self.zincarc, source,
-                          "--target=" + self.target, "-o", tmp], stdout=subprocess.DEVNULL)
-            if rc != 0:
+            tmp = final + ".new.%d" % os.getpid()
+            try:
+                with open(tmp, "wb") as out:
+                    source = os.path.join(ROOT, src)
+                    if final == self.seedas:
+                        source = self.historical_asm(source)
+                    rc = run([self.py, self.zincarc, source,
+                              "--target=" + self.target, "-o", tmp], stdout=subprocess.DEVNULL)
+                if rc != 0:
+                    sys.exit(1)
+                replace_atomically(tmp, final)
+            finally:
                 try:
-                    os.unlink(tmp)
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
                 except OSError:
                     pass
-                sys.exit(1)
-            replace_atomically(tmp, final)
         if os.environ.get("ZINCAR_COLD_TIMING") == "1":
             sys.stderr.write(f"Bootstrap timing: POSIX Python seed {(perf_counter() - start) * 1000:.0f} ms\n")
 
     def compile_to(self, compiler, src, out, opt=False):
-        tmp = out + ".new"
+        tmp = out + ".new.%d" % os.getpid()
         with open(tmp, "wb") as fh:
             args = [compiler, os.path.join(ROOT, src), "--target=" + self.target]
             if opt:
@@ -341,18 +347,20 @@ class Tools:
         return 0
 
     def assemble_by(self, assembler, src, out, target=None):
-        tmp = out + ".new"
-        with open(tmp, "wb") as fh:
-            rc = run([assembler, src, "--target=" + (target or self.target)], stdout=fh)
-        if rc != 0:
-            for p in (tmp,):
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
-            return 1
-        replace_atomically(tmp, out)
-        return 0
+        tmp = out + ".new.%d" % os.getpid()
+        try:
+            with open(tmp, "wb") as fh:
+                rc = run([assembler, src, "--target=" + (target or self.target)], stdout=fh)
+            if rc != 0:
+                return 1
+            replace_atomically(tmp, out)
+            return 0
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
 
     def assemble_to(self, src, out, emit_target=None):
         # The native assembler writes all four formats, Windows included. asm0/zincaras.py
@@ -528,6 +536,96 @@ class Tools:
             os.replace(image, product)
         return product
 
+    def jit_compiler_deps_mtime(self):
+        deps = [newest([os.path.join(ROOT, "compiler"), os.path.join(ROOT, "rt")], ".zcr"),
+                os.path.getmtime(os.path.join(ROOT, "lib/source.zcr")),
+                os.path.getmtime(os.path.join(ROOT, "lib/sha256.zcr"))]
+        for p in (self.c1, self.asm):
+            if os.path.exists(p):
+                deps.append(os.path.getmtime(p))
+        return max(deps)
+
+    def jit_ready_problems(self):
+        """Return why the prepared JIT tools are unusable without creating or altering anything."""
+        problems = []
+        jitc = os.path.join(CACHE, "jitc.macos-aarch64")
+        runner = os.path.join(CACHE, "jit_runner.macos-aarch64")
+        src = os.path.join(ROOT, "tools", "jit_runner.c")
+        try:
+            if not os.path.isfile(jitc):
+                problems.append("missing .build/jitc.macos-aarch64")
+            elif os.path.getmtime(jitc) < self.jit_compiler_deps_mtime():
+                problems.append("stale .build/jitc.macos-aarch64")
+            if not os.path.isfile(runner):
+                problems.append("missing .build/jit_runner.macos-aarch64")
+            elif os.path.getmtime(runner) < os.path.getmtime(src):
+                problems.append("stale .build/jit_runner.macos-aarch64")
+        except OSError as exc:
+            problems.append(str(exc))
+        return problems
+
+    def prepare_jit(self):
+        if self.target != "macos-aarch64":
+            sys.stderr.write("zincar: prepare-jit is only implemented on macOS arm64\n")
+            sys.exit(2)
+        self.ensure_tools()
+        return self.ensure_jit_compiler(), self.ensure_jit_runner()
+
+    def ensure_jit_compiler(self):
+        """Build the standalone JIT frontend/backend/encoder tool beside the other cached tools."""
+        if self.target != "macos-aarch64":
+            sys.stderr.write("zincar: --jit is only implemented on macOS arm64\n")
+            sys.exit(2)
+        if not (os.path.exists(self.c1) and os.path.exists(self.asm)):
+            sys.stderr.write("zincar: JIT compiler requires the base toolchain; run 'zincar prepare-jit'\n")
+            sys.exit(2)
+        source = os.path.join(ROOT, "compiler", "jitc.zcr")
+        product = os.path.join(CACHE, "jitc.macos-aarch64")
+        deps = self.jit_compiler_deps_mtime()
+        if os.path.exists(product) and os.path.getmtime(product) >= deps:
+            return product
+        with tempfile.TemporaryDirectory(prefix="jitc-", dir=CACHE) as scratch:
+            cas = os.path.join(scratch, "jitc.cas")
+            with open(cas, "wb") as fh:
+                rc = run([self.c1, source, "--target=" + self.target, "--opt",
+                          tool_policy()["COMPILER_STACK"]], stdout=fh)
+            image = os.path.join(scratch, "jitc")
+            if rc != 0 or self.assemble_to(cas, image) != 0:
+                sys.exit(1)
+            os.replace(image, product)
+        return product
+
+    def ensure_jit_runner(self):
+        """Build the macOS arm64 MAP_JIT execution host once, beside the other cached tools."""
+        if self.target != "macos-aarch64":
+            sys.stderr.write("zincar: --jit is only implemented on macOS arm64\n")
+            sys.exit(2)
+        src = os.path.join(ROOT, "tools", "jit_runner.c")
+        out = os.path.join(CACHE, "jit_runner.macos-aarch64")
+        if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(src):
+            return out
+        clang = shutil.which("clang") or shutil.which("cc")
+        if not clang:
+            sys.stderr.write("zincar: --jit requires clang to build tools/jit_runner.c\n")
+            sys.exit(2)
+        os.makedirs(CACHE, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix="jit_runner.", suffix=".tmp", dir=CACHE)
+        os.close(fd)
+        try:
+            rc = subprocess.run([clang, "-O2", "-Wall", "-Wextra", "-Werror", "-o", tmp, src]).returncode
+            if rc != 0:
+                sys.stderr.write("zincar: cannot build JIT runtime (%s)\n" % clang)
+                sys.exit(1)
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, out)
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+            except OSError:
+                pass
+        return out
+
     def native_build(self, src, out, target, flags):
         driver = self.ensure_mkexe()
         args = [driver, self.c1, self.asm, target, src]
@@ -590,7 +688,7 @@ class Tools:
         if not clang:
             return None
         os.makedirs(os.path.dirname(out), exist_ok=True)
-        tmp = out + ".new"
+        tmp = out + ".new.%d" % os.getpid()
         try:
             rc = subprocess.run([clang, "-O2", "-o", tmp, src],
                                 stdout=subprocess.DEVNULL,
@@ -857,6 +955,18 @@ def run_rebootstrap():
     sys.exit(0)
 
 
+def run_prepare_jit(bootstrap):
+    tgt = host_target()
+    if tgt != "macos-aarch64":
+        sys.stderr.write("zincar: prepare-jit is only implemented on macOS arm64 (host %s)\n" % (tgt or "unknown"))
+        sys.exit(2)
+    tools = Tools(tgt, bootstrap)
+    jitc, runner = tools.prepare_jit()
+    print("prepare-jit: JIT tools ready (%s, %s)" %
+          (os.path.relpath(jitc, ROOT), os.path.relpath(runner, ROOT)))
+    sys.exit(0)
+
+
 def main(argv):
     bootstrap = "auto"
     rest = []
@@ -875,11 +985,16 @@ def main(argv):
     argv = rest
 
     cmd = "build"
-    if argv and argv[0] in ("build", "run", "check", "stack-report", "emit-elf-asm", "emit-macho-asm", "emit-c-abi", "test", "rebootstrap"):
+    if argv and argv[0] in ("build", "run", "check", "stack-report", "emit-elf-asm", "emit-macho-asm", "emit-c-abi", "test", "rebootstrap", "prepare-jit"):
         cmd = argv.pop(0)
 
     if argv and argv[0] in ("-h", "--help"):
         usage(success=len(argv) == 1)
+
+    if cmd == "prepare-jit":
+        if argv:
+            usage()
+        run_prepare_jit(bootstrap)
 
     if cmd == "rebootstrap":
         if argv:
@@ -898,6 +1013,8 @@ def main(argv):
     llvm_o = ""
     stack = None
     stack_guard = False
+    jit = False
+    no_write = False
     prog_args = []
 
     while argv:
@@ -917,6 +1034,10 @@ def main(argv):
                 sys.exit(2)
         elif a == "--stack-guard":
             stack_guard = True
+        elif a == "--jit":
+            jit = True
+        elif a == "--no-write":
+            no_write = True
         elif a.startswith("--stack="):
             if stack is not None:
                 sys.stderr.write("zincar: --stack may be specified only once\n")
@@ -950,6 +1071,13 @@ def main(argv):
             else:
                 usage()
 
+    if jit and cmd != "run":
+        sys.stderr.write("zincar: --jit requires the run command\n")
+        sys.exit(2)
+    if no_write and not jit:
+        sys.stderr.write("zincar: --no-write requires --jit\n")
+        sys.exit(2)
+
     mf = manifest_path()
     if mf:
         m = manifest_load(mf)
@@ -978,6 +1106,18 @@ def main(argv):
         sys.stderr.write("zincar: unknown --target=%s (expected %s)\n"
                          % (target, " / ".join(KNOWN_TARGETS)))
         sys.exit(2)
+
+    if jit:
+        if backend != "native":
+            sys.stderr.write("zincar: --jit requires the native backend\n")
+            sys.exit(2)
+        if target != "macos-aarch64" or host_target() != "macos-aarch64":
+            sys.stderr.write("zincar: --jit is only implemented on macOS arm64 (host %s, target %s)\n"
+                             % (host_target() or "unknown", target))
+            sys.exit(2)
+        if stack_guard:
+            sys.stderr.write("zincar: --jit does not support --stack-guard\n")
+            sys.exit(2)
 
     source_cwd = "--source-cwd=" + os.getcwd()
 
@@ -1045,6 +1185,14 @@ def main(argv):
     if stack_guard:
         flags.append("--stack-guard")
 
+    strict_jit = cmd == "run" and jit and no_write
+    if strict_jit:
+        problems = tools.jit_ready_problems()
+        if problems:
+            sys.stderr.write("zincar: --jit --no-write requires prepared JIT tools (%s); "
+                             "run 'zincar prepare-jit' first\n" % "; ".join(problems))
+            sys.exit(2)
+
     if cmd == "emit-macho-asm":
         tools.ensure_tools()
         sys.exit(run([tools.c1, src, "--target=" + target, "--emit=asm", source_cwd, stdlib_arg()] + flags))
@@ -1071,9 +1219,41 @@ def main(argv):
         if target == "windows-x86_64":
             out += ".exe"
 
-    tools.ensure_tools()
+    if not strict_jit:
+        tools.ensure_tools()
 
     if cmd == "run":
+        if jit:
+            if strict_jit:
+                jitc = os.path.join(CACHE, "jitc.macos-aarch64")
+                runner = os.path.join(CACHE, "jit_runner.macos-aarch64")
+            else:
+                jitc = tools.ensure_jit_compiler()
+                runner = tools.ensure_jit_runner()
+            run_argv = [runner, jitc, src, stdlib_arg(), source_cwd] + flags + ["--"] + prog_args
+            child = None
+            try:
+                child = subprocess.Popen(run_argv)
+                rc = child.wait()
+            except KeyboardInterrupt:
+                rc = child.poll() if child is not None else None
+                if child is not None and rc is None:
+                    try:
+                        child.send_signal(signal.SIGINT)
+                    except OSError:
+                        pass
+                    try:
+                        rc = child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        rc = child.wait()
+                sys.exit(130)
+            if rc < 0:
+                sig = -rc
+                if sig != signal.SIGINT:
+                    sys.stderr.write("zincar: JIT script terminated by signal %d\n" % sig)
+                sys.exit(128 + sig)
+            sys.exit(rc)
         os.makedirs(os.path.join(CACHE, "run"), exist_ok=True)
         base = os.path.basename(src)
         if base.endswith(".zcr"):
