@@ -121,6 +121,21 @@ class SnapshotProof(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "tool closure or role"):
             self.read(pin=SNAP["digest"](raw))
 
+    def test_current_receipt_cannot_move_between_merge_or_target(self):
+        native = runpy.run_path(str(ROOT / "tests/ci_main_snapshot_native.py"))
+        receipt_dir = self.folder.parent / "receipts"
+        receipt_dir.mkdir()
+        receipt = native["audit_receipt"](receipt_dir, "macos-aarch64", A, self.pair)
+        read = native["verified_receipt"]
+        self.assertEqual(read(receipt, "macos-aarch64", A), self.pair)
+        with self.assertRaisesRegex(ValueError, "wrong source"):
+            read(receipt, "macos-aarch64", B)
+        with self.assertRaisesRegex(ValueError, "wrong source"):
+            read(receipt, "linux-x86_64", A)
+        (receipt / "assembler").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "receipt changed"):
+            read(receipt, "macos-aarch64", A)
+
     def test_tampered_compiler_fails_before_use(self):
         (self.folder / "compiler").write_bytes(b"not the authorized tool")
         with self.assertRaisesRegex(ValueError, "invalid exact-main compiler"):

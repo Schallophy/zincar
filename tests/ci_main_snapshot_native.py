@@ -91,11 +91,12 @@ def audit_receipt(directory, target, merge, pair):
     return folder
 
 
-def verified_receipt(folder, target):
+def verified_receipt(folder, target, expected_merge):
     data = json.loads((folder / "receipt.json").read_text(encoding="ascii"))
-    if (set(data) != {"target", "merge", "role", "tools"}
-            or data["target"] != target or not SNAP["SHA"].fullmatch(data["merge"])
-            or folder.name != target + "-" + data["merge"]
+    if (not isinstance(data, dict) or set(data) != {"target", "merge", "role", "tools"}
+            or data["target"] != target or data["merge"] != expected_merge
+            or not isinstance(expected_merge, str) or not SNAP["SHA"].fullmatch(expected_merge)
+            or folder.name != target + "-" + expected_merge
             or data["role"] != "anchored-current-pair"):
         raise ValueError("wrong source, host, or role in the same-run receipt namespace")
     pair = load_pair(folder)
@@ -114,7 +115,7 @@ def synthetic_oracles(tested, lane, target, merge, cold):
     receipt_dir = lane / "cold-oracle-receipts"
     receipt_dir.mkdir()
     receipt = audit_receipt(receipt_dir, target, merge, load_pair(cold))
-    prime_strict(oracle, target, receipt)
+    prime_strict(oracle, target, receipt, merge)
     goldens = oracle / "tests/golden"
 
     def snapshot():
@@ -178,8 +179,8 @@ def executable(path, data):
     path.chmod(0o755)
 
 
-def install_pair(source, target, receipt):
-    pair = verified_receipt(receipt, target)
+def install_pair(source, target, receipt, merge):
+    pair = verified_receipt(receipt, target, merge)
     cache = source / ".build"
     if cache.exists():
         raise ValueError("installation candidate must start without a cache")
@@ -223,8 +224,8 @@ def install_pair(source, target, receipt):
             runpy.run_path(str(source / "tools/jit_linux.py"))["write_manifest"](source, cache)
 
 
-def installed(source, target, receipt=None):
-    override = (lambda path: install_pair(path, target, receipt)) if receipt is not None else None
+def installed(source, target, receipt=None, merge=None):
+    override = (lambda path: install_pair(path, target, receipt, merge)) if receipt is not None else None
     if target == "windows-x86_64":
         window = runpy.run_path(str(ROOT / "tests/windows_install.py"))
         class Publication(window["Publication"]):
@@ -266,8 +267,8 @@ def installed(source, target, receipt=None):
           flush=True)
 
 
-def prime_strict(source, target, receipt):
-    pair = verified_receipt(receipt, target)
+def prime_strict(source, target, receipt, merge):
+    pair = verified_receipt(receipt, target, merge)
     cli = runpy.run_path(str(source / "bin/zincar"))
     tools = cli["Tools"](target, "auto")
     cache = source / ".build"
@@ -298,9 +299,9 @@ def prime_strict(source, target, receipt):
         raise ValueError("strict receipt setup replayed frozen history")
 
 
-def strict(source, target, receipt=None):
+def strict(source, target, receipt=None, merge=None):
     if receipt is not None:
-        prime_strict(source, target, receipt)
+        prime_strict(source, target, receipt, merge)
     command = ["./bin/zincar", "test", "-j", "4", "--strict"]
     if receipt is None:
         command.append("--trust")
@@ -352,15 +353,16 @@ def main(argv):
             if route == "rebuild" and target != "windows-x86_64":
                 goldens = timed(target, route, "shared", "synthetic-strict-oracles", lambda: synthetic_oracles(
                     tested, lane, target, merge, cold))
+            SNAP["ensure_clean"](tested, merge)
             # Reversed ordering on the second workload to reveal gross warm-up bias.
             for arm in ("cold", "snapshot") if route == "direct" else ("snapshot", "cold"):
                 started = perf_counter()
                 use = receipt if arm == "snapshot" else None
                 timed(target, route, arm, "install-and-contract", lambda: installed(
-                    copy_source(tested, lane / (arm + "-installed")), target, use))
+                    copy_source(tested, lane / (arm + "-installed")), target, use, merge))
                 if target != "windows-x86_64":
                     timed(target, route, arm, "strict-semantic", lambda: strict(
-                        strict_input(tested, lane / (arm + "-strict"), goldens), target, use))
+                        strict_input(tested, lane / (arm + "-strict"), goldens), target, use, merge))
                 print(f"SNAPSHOT AB target={target} route={route} arm={arm} "
                       f"phase=downstream-total seconds={perf_counter() - started:.3f}", flush=True)
     print("SNAPSHOT AB PASS: verified same-run receipts; disposable artifacts deleted; no publication", flush=True)
