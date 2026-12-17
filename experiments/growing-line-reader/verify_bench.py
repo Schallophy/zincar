@@ -180,13 +180,17 @@ def benchmark(work, baseline, candidate, mib, repeats, stock=None):
                   f"wall {median(rows[0]) / 1e6:.2f} ms, "
                   f"first max {median(rows[2]) / 1000:.1f} us, "
                   f"reserve + touch {median(rows[3]) / 1000:.1f} us", flush=True)
+        def paired(left, reference):
+            ratios = [(a[1] / b[1] - 1) * 100 for a, b in zip(times[left], times[reference])]
+            print(f"  paired {left} vs {reference}: median {median(ratios):+.1f}% "
+                  f"[{min(ratios):+.1f}%, {max(ratios):+.1f}%]", flush=True)
+
+        if stock is not None:
+            paired("fixed", "original-fixed")
         if candidate is not None:
-            grow = times["growing/pre-reserved"]
-            for reference in ("fixed", "original-fixed"):
-                if reference in times:
-                    ratios = [(a[1] / b[1] - 1) * 100 for a, b in zip(grow, times[reference])]
-                    print(f"  paired growing vs {reference}: median {median(ratios):+.1f}% "
-                          f"[{min(ratios):+.1f}%, {max(ratios):+.1f}%]", flush=True)
+            paired("growing/pre-reserved", "fixed")
+            if stock is not None:
+                paired("growing/pre-reserved", "original-fixed")
 
 
 def main():

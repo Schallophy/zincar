@@ -86,10 +86,16 @@ fn limited(zero: bool) i64 {
 
 // Pre-touch the reserved payload pages before measuring the warm loop.
 fn pre_touch(line: mut owned_bytes, maximum: i64) i64 {
-    var zeroes: [98304]u8 = [];
-    if (maximum < 0 || maximum > len(zeroes)) { return -22; }
-    let rc = bytes_append(line, zeroes[0..maximum]);
-    if (rc < 0) { return rc; }
+    let zeros: [4096]u8 = [];
+    if (maximum < 0) { return -22; }
+    var remaining = maximum;
+    while (remaining > 0) {
+        var n = remaining;
+        if (n > len(zeros)) { n = len(zeros); }
+        let rc = bytes_append(line, zeros[0..n]);
+        if (rc < 0) { return rc; }
+        remaining = remaining - n;
+    }
     return bytes_clear(line);
 }
 

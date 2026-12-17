@@ -37,8 +37,81 @@ fn overlaps(a: []mut u8, b: []mut u8) bool {
     return distance >= 0 && distance < len(b);
 }
 
-// A shared scan strips only CR immediately before LF. It reports a
-// deferred CR separately, so neither destination policy guesses at refills.
+// The caller owns fd and both buffers. Reuse the same nonempty scratch
+// storage across calls and preserve its prefetched bytes and the fd position.
+// Overlapping buffers fail with -22 before any I/O or mutation; retrying
+// with a disjoint output is allowed.
+// Out can change between calls. Its capacity excludes LF and CRLF delimiters.
+// Only a Line result makes out[0..n] valid. EOF and read errors are sticky;
+// Overlong has consumed through the next LF or EOF and permits another call.
+pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Next {
+    if (self::overlaps(scratch, out)) { return self::Next.Failed(0 - 22); }
+    if (reader.status == 0) { return self::Next.End(); }
+    if (reader.status < 0) { return self::Next.Failed(reader.status); }
+    var pos = reader.pos;
+    var end = reader.end;
+    if (len(scratch) == 0 || pos < 0 || pos > end || end > len(scratch)) {
+        return self::Next.Failed(0 - 22);
+    }
+
+    var used = 0;
+    var overlong = false;
+    var pending_cr = false;
+    while (1) {
+        if (pos == end) {
+            let got = read_view(reader.fd, scratch);
+            if (got == 0 - 4) { continue; } // EINTR
+            if (got <= 0) {
+                reader.status = got;
+                if (got < 0) { return self::Next.Failed(got); }
+                if (overlong) { return self::Next.Overlong(); }
+                // At EOF a pending CR is data, since it had no following LF.
+                if (pending_cr) {
+                    if (used == len(out)) { return self::Next.Overlong(); }
+                    out[used] = 13;
+                    used = used + 1;
+                }
+                if (used == 0) { return self::Next.End(); }
+                return self::Next.Line(used, self::UNTERMINATED);
+            }
+            pos = 0;
+            end = got;
+        }
+
+        let start = pos;
+        while (pos < end && scratch[pos] != 10) { pos = pos + 1; }
+        let newline = pos < end;
+        let split_crlf = pending_cr && newline && pos == start;
+        if (pending_cr && !split_crlf && !overlong) {
+            if (used == len(out)) { overlong = true; }
+            else { out[used] = 13; used = used + 1; }
+        }
+        // Keep the final CR undecided until the next byte is known, including
+        // when the fragment ends at the end of a short read.
+        let trailing_cr = pos > start && scratch[pos - 1] == 13;
+        pending_cr = trailing_cr && !newline;
+        var count = pos - start;
+        if (trailing_cr) { count = count - 1; }
+        if (!overlong && count != 0) {
+            if (count > len(out) - used) { overlong = true; }
+            else {
+                slice_copy(out, used, scratch, start, count);
+                used = used + count;
+            }
+        }
+        if (newline) {
+            reader.pos = pos + 1;
+            reader.end = end;
+            if (overlong) { return self::Next.Overlong(); }
+            if (trailing_cr || split_crlf) { return self::Next.Line(used, self::CRLF); }
+            return self::Next.Line(used, self::LF);
+        }
+    }
+    return self::Next.End();
+}
+
+// The growing-path scan strips only CR immediately before LF. It reports a
+// deferred CR separately so a CR split across refills is not copied early.
 const SCAN_LF = 1;
 const SCAN_CRLF = 2;
 const SCAN_PENDING = 4;
@@ -74,75 +147,6 @@ fn valid_scratch(scratch_len: i64, pos: i64, end: i64) bool {
     return scratch_len != 0 && pos >= 0 && pos <= end && end <= scratch_len;
 }
 
-// The caller owns fd and both buffers. Reuse the same nonempty scratch
-// storage across calls and preserve its prefetched bytes and the fd position.
-// Overlapping buffers fail with -22 before any I/O or mutation; retrying
-// with a disjoint output is allowed.
-// Out can change between calls. Its capacity excludes LF and CRLF delimiters.
-// Only a Line result makes out[0..n] valid. EOF and read errors are sticky;
-// Overlong has consumed through the next LF or EOF and permits another call.
-pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Next {
-    if (self::overlaps(scratch, out)) { return self::Next.Failed(0 - 22); }
-    if (reader.status == 0) { return self::Next.End(); }
-    if (reader.status < 0) { return self::Next.Failed(reader.status); }
-    var pos = reader.pos;
-    var end = reader.end;
-    if (!self::valid_scratch(len(scratch), pos, end)) {
-        return self::Next.Failed(0 - 22);
-    }
-
-    var used = 0;
-    var overlong = false;
-    var pending_cr = false;
-    while (1) {
-        if (pos == end) {
-            let got = self::refill(reader.fd, scratch);
-            if (got <= 0) {
-                reader.status = got;
-                if (got < 0) { return self::Next.Failed(got); }
-                if (overlong) { return self::Next.Overlong(); }
-                // At EOF a pending CR is data, since it had no following LF.
-                if (pending_cr) {
-                    if (used == len(out)) { return self::Next.Overlong(); }
-                    out[used] = 13;
-                    used = used + 1;
-                }
-                if (used == 0) { return self::Next.End(); }
-                return self::Next.Line(used, self::UNTERMINATED);
-            }
-            pos = 0;
-            end = got;
-        }
-
-        let start = pos;
-        let frag = self::scan_fragment(scratch, start, end, pending_cr);
-        pos = frag.stop;
-        if ((frag.flags & self::SCAN_PREFIX_CR) != 0 && !overlong) {
-            if (used == len(out)) { overlong = true; }
-            else { out[used] = 13; used = used + 1; }
-        }
-        pending_cr = (frag.flags & self::SCAN_PENDING) != 0;
-        let count = frag.count;
-        if (!overlong && count != 0) {
-            if (count > len(out) - used) { overlong = true; }
-            else {
-                slice_copy(out, used, scratch, start, count);
-                used = used + count;
-            }
-        }
-        if ((frag.flags & self::SCAN_LF) != 0) {
-            reader.pos = pos + 1;
-            reader.end = end;
-            if (overlong) { return self::Next.Overlong(); }
-            if ((frag.flags & self::SCAN_CRLF) != 0) { return self::Next.Line(used, self::CRLF); }
-            return self::Next.Line(used, self::LF);
-        }
-    }
-    return self::Next.End();
-}
-
-// Growing results never imply drain-and-resume. A negative allocation,
-// capacity or read failure terminates this streaming reader.
 pub enum GrowingNext { Line(i64, i64), End(), Failed(i64) }
 
 fn stop_growth(reader: mut self::Reader, out: mut owned_bytes, code: i64) self::GrowingNext {
