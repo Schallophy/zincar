@@ -106,6 +106,48 @@ fn error_while_draining(path: str) i64 {
     return 0;
 }
 
+fn eof_after_close(path: str) i64 {
+    var fd = 0;
+    unsafe { fd = sys_open(path, 0); }
+    if (fd < 0) { return 30; }
+    var reader = line_reader::init(fd);
+    var scratch: [16]u8 = [];
+    var line: [6]u8 = [];
+    let input = view_mut(scratch);
+    let output = view_mut(line);
+    let complete = want_line(mut reader, input, output, "", line_reader::LF) &&
+                   want_line(mut reader, input, output, "abcdef", line_reader::UNTERMINATED);
+    var closed = 0;
+    unsafe { closed = sys_close(fd); }
+    if (closed != 0 || !complete || reader.status != 0) { return 31; }
+
+    // Even an exact-fit final line commits EOF. Re-reading the closed
+    // regular file would give EBADF, not End. Check that validation still
+    // rejects overlapping buffers before the sticky terminal result.
+    var saved: [16]u8 = [];
+    slice_copy(view_mut(saved), 0, input, 0, len(input));
+    let pos = reader.pos;
+    let end = reader.end;
+    for (var retry = 0; retry < 2; retry = retry + 1) {
+        if (!reject_overlap(mut reader, input, input)) { return 32; }
+        match (line_reader::next(mut reader, input, output)) {
+            case End() {}
+            case Line(_, _) { return 33; }
+            case Overlong() { return 33; }
+            case Failed(_) { return 33; }
+        }
+        if (reader.fd != fd || reader.pos != pos || reader.end != end || reader.status != 0) { return 34; }
+        for (var i = 0; i < len(input); i = i + 1) {
+            if (input[i] != saved[i]) { return 35; }
+        }
+        let last: [6]u8 = [97, 98, 99, 100, 101, 102];
+        for (var i = 0; i < len(output); i = i + 1) {
+            if (output[i] != last[i]) { return 36; }
+        }
+    }
+    return 0;
+}
+
 fn dump(cap: i64) i64 {
     var reader = line_reader::init(io::STDIN);
     var scratch: [3]u8 = [];
@@ -143,5 +185,7 @@ fn main() i64 {
     let path = args::get(1);
     if (path == "--zero") { return dump(0); }
     if (path == "--overlap") { return overlap_recovery(); }
-    return error_while_draining(path);
+    let drain = error_while_draining(path);
+    if (drain != 0) { return drain; }
+    return eof_after_close(path);
 }
