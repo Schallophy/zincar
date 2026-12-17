@@ -1,4 +1,5 @@
 """Observe real growing-line IR against deterministic read and allocation hooks."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
 import platform
@@ -100,10 +101,15 @@ def failure(code):
 if mode == "benchmark":
     print(json.dumps({maximum: {"warm": benchmark(maximum, 1), "empty": benchmark(maximum, 0)}
                       for maximum in (63, 98304)}))
-else:
+elif mode in ("warm", "empty"):
+    print(json.dumps({maximum: benchmark(maximum, int(mode == "warm"))
+                      for maximum in (63, 98304)}))
+elif mode == "fault":
     failure(-12)
     failure(-5)
     print("growing IR PASS: EINTR, split CRLF, sticky allocation/I/O errors, no drain")
+else:
+    raise ValueError(f"unknown instrumented mode {mode}")
 """
 
 
@@ -113,7 +119,18 @@ def native_target():
     return "windows-x86_64" if sys.platform == "win32" else "linux-x86_64"
 
 
-def exercise(compiler, root, target, *, env=None):
+def exercise(compiler, root, target, *, env=None, workers=1):
+    if workers not in (1, 2):
+        raise ValueError("growing-line IR accepts one or two workers")
+
+    def lane(label, ir):
+        instrumented = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", DRIVER, str(ROOT), label],
+            cwd=root, env=env, input=ir, capture_output=True, timeout=120)
+        if instrumented.returncode or instrumented.stderr:
+            raise AssertionError((label, instrumented.returncode, instrumented.stderr))
+        return instrumented.stdout
+
     for label, source in (("benchmark", GROW_PROBE), ("fault", FAULT_PROBE)):
         src = root / source.relative_to(ROOT)
         # The raw loader finds relative imports using forward slashes. The
@@ -123,19 +140,30 @@ def exercise(compiler, root, target, *, env=None):
         p = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=90)
         if p.returncode or p.stderr:
             raise AssertionError((command, p.returncode, p.stderr))
-        instrumented = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", DRIVER, str(ROOT), label],
-            cwd=root, env=env, input=p.stdout, capture_output=True, timeout=120)
-        if instrumented.returncode or instrumented.stderr:
-            raise AssertionError((label, instrumented.returncode, instrumented.stderr))
         if label == "benchmark":
-            runs = json.loads(instrumented.stdout)
+            if workers == 1:
+                runs = json.loads(lane(label, p.stdout))
+            else:
+                # Independent interpreter memory/hooks; both workers receive the
+                # exact same emitted IR and keep both maxima and the same checks.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = {mode: pool.submit(lane, mode, p.stdout)
+                               for mode in ("warm", "empty")}
+                    lanes = {mode: json.loads(output.result()) for mode, output in results.items()}
+                maxima = ("63", "98304")
+                if any(set(values) != set(maxima) for values in lanes.values()):
+                    raise AssertionError("growing-line worker omitted a workload")
+                runs = {maximum: {mode: lane_rows[maximum] for mode, lane_rows in lanes.items()}
+                        for maximum in maxima}
             print(f"growing IR PASS: warm reserve/loop and cold growth timings: {runs}", flush=True)
         else:
-            print(instrumented.stdout.decode("ascii").strip(), flush=True)
+            print(lane(label, p.stdout).decode("ascii").strip(), flush=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("usage: tests/growing_line_reader.py PATH/TO/zincar1")
-    exercise(Path(sys.argv[1]).resolve(), ROOT, native_target())
+    from argparse import ArgumentParser
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("compiler", type=Path)
+    parser.add_argument("--workers", type=int, choices=(1, 2), default=1)
+    args = parser.parse_args()
+    exercise(args.compiler.resolve(), ROOT, native_target(), workers=args.workers)
