@@ -116,7 +116,9 @@ def native_target():
 def exercise(compiler, root, target, *, env=None):
     for label, source in (("benchmark", GROW_PROBE), ("fault", FAULT_PROBE)):
         src = root / source.relative_to(ROOT)
-        command = [compiler, src, "--safe", "--emit=ir", "--target=" + target,
+        # The raw loader finds relative imports using forward slashes. The
+        # installed CLI normalizes paths, but this direct IR invocation does not.
+        command = [compiler, src.as_posix(), "--safe", "--emit=ir", "--target=" + target,
                    "--stdlib-root=" + (root / "lib").as_posix()]
         p = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=90)
         if p.returncode or p.stderr:
