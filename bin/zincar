@@ -56,7 +56,7 @@ def usage(success=False):
     stream.write(
         "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
-        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64 or macOS arm64; writes no cache)\n"
+        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64 or macOS arm64/x86-64; writes no cache)\n"
         "       zincar run --native [file] [--target=T] [--opt] -- [args...]     (legacy native build + exec)\n"
         "       zincar check [file] [--target=T] [--safe]\n"
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
@@ -882,8 +882,8 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
                          "for the legacy native build-and-run\n")
         return 2
     host = host_target()
-    if host not in ("macos-aarch64", "linux-x86_64"):
-        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on macOS arm64 and Linux x86-64 "
+    if host not in ("macos-aarch64", "macos-x86_64", "linux-x86_64"):
+        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on macOS arm64/x86-64 and Linux x86-64 "
                          "(host %s); use 'zincar run --native %s -- args' for the legacy native build-and-run, "
                          "or 'zincar build' then execute\n" % (host or "unknown", src))
         return 2
@@ -916,6 +916,15 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
         linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
         return linux_jit["run_single_file"](ROOT, CACHE, src, os.getcwd(), flags, prog_args)
     jt = jit_tools()
+    if host == "macos-x86_64":
+        if stack == "auto":
+            sys.stderr.write("zincar: Intel single-file JIT run does not support --stack=auto; "
+                             "use zincar run --native --stack=auto for automatic stack sizing\n")
+            return 2
+        import runpy
+        intel = runpy.run_path(os.path.join(ROOT, "tools/jit_macos_intel.py"))
+        return intel["run_single_file"](jt, ROOT, CACHE, src, stdlib_arg(),
+                                        "--source-cwd=" + os.getcwd(), flags, prog_args)
     installed, err = jt["validate_installed"](ROOT, CACHE)
     if err is not None:
         sys.stderr.write("zincar: %s\n" % err)
