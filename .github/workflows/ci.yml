@@ -179,9 +179,16 @@ jobs:
           python -I -B tests/anchor_artifact.py
 
       - name: Cold source bootstrap (discard all outputs)
-        if: env.CI_TARGET != 'windows-x86_64'
+        if: ${{ env.CI_TARGET != 'windows-x86_64' && env.CI_TARGET != 'macos-x86_64' }}
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
+
+      - name: Intel cold source bootstrap and independent verification
+        if: env.CI_TARGET == 'macos-x86_64'
+        working-directory: cold-source
+        run: |
+          python -I -B tests/ci_intel_reuse_test.py
+          python -I -B tests/ci_intel_reuse.py cold
 
       - name: Select the optional frozen-anchor pilot
         id: anchor-pilot
@@ -263,11 +270,16 @@ jobs:
           persist-credentials: false
 
       - name: Full test suite and trust chain
-        if: runner.os != 'Windows'
+        if: ${{ runner.os != 'Windows' && env.CI_TARGET != 'macos-x86_64' }}
         working-directory: strict-source
         run: |
           python -I -B tests/ci_source_install.py verify ${{ env.CI_TARGET }}
           ./bin/zincar test -j 4 --trust --strict
+
+      - name: Full Intel test suite and independent trust chain
+        if: env.CI_TARGET == 'macos-x86_64'
+        working-directory: strict-source
+        run: python -I -B tests/ci_intel_reuse.py strict
 
       - name: Versions
         if: ${{ env.CI_TARGET == 'linux-x86_64' }}

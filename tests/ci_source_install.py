@@ -73,7 +73,8 @@ def main():
         assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
         assembler_stdin["exercise"](assembler, cwd=ROOT)
         core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
-        core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=compiler)
+        core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=compiler,
+                         growing_ir_workers=2 if host == "macos-x86_64" else 1)
 
 
 if __name__ == "__main__":
