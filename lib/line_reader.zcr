@@ -70,7 +70,7 @@ fn fixed_finish(line: mut self::FixedLine, out: []mut u8, ending: i64) self::Nex
     return self::Next.Line(line.used, ending);
 }
 
-fn fixed_refill_result(reader: mut self::Reader, got: i64) i64 {
+fn refill_result(reader: mut self::Reader, got: i64) i64 {
     if (got <= 0) { reader.status = got; }
     else { reader.pos = 0; reader.end = got; }
     return got;
@@ -88,7 +88,7 @@ pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Ne
     while (1) {
         if (reader.pos == reader.end) {
             let read = self::refill(reader.fd, scratch);
-            let got = self::fixed_refill_result(mut reader, read);
+            let got = self::refill_result(mut reader, read);
             if (got < 0) { return self::Next.Failed(got); }
             if (got == 0) { return self::fixed_finish(mut line, out, self::UNTERMINATED); }
         }
@@ -111,7 +111,7 @@ pub fn next_file(reader: mut self::Reader, file: mut File(read),
         if (reader.pos == reader.end) {
             let read = file_read(file, scratch);
             if (read == -4) { continue; }
-            let got = self::fixed_refill_result(mut reader, read);
+            let got = self::refill_result(mut reader, read);
             if (got < 0) { return self::Next.Failed(got); }
             if (got == 0) { return self::fixed_finish(mut line, out, self::UNTERMINATED); }
         }
@@ -166,57 +166,104 @@ fn stop_growth(reader: mut self::Reader, out: mut owned_bytes, code: i64) self::
     return self::GrowingNext.Failed(code);
 }
 
-// The caller owns the descriptor, prefetched scratch and growable output.
-// The owner can be reused; only Line publishes payload bytes. A validated
-// read clears old output; failure clears any partial prefix and is sticky.
-pub fn next_growing(reader: mut self::Reader, scratch: []mut u8, out: mut owned_bytes) self::GrowingNext {
-    if (reader.status == 0) { return self::GrowingNext.End(); }
-    if (reader.status < 0) { return self::GrowingNext.Failed(reader.status); }
-    var pos = reader.pos;
-    var end = reader.end;
-    if (!self::valid_scratch(len(scratch), pos, end)) { return self::GrowingNext.Failed(-22); }
+// The limit is a payload ceiling, not a bound on retained allocation.
+pub const MAX_LINE_BYTES = 9223372036854775807;
+
+struct GrowingLine { pending_cr: bool }
+
+fn growth_check(reader: mut self::Reader, scratch: []mut u8, limit: i64) i64 {
+    if (limit < 0) { return -22; }
+    if (reader.status <= 0) { return reader.status; }
+    if (!self::valid_scratch(len(scratch), reader.pos, reader.end)) { return -22; }
+    return 1;
+}
+
+fn growth_append(out: mut owned_bytes, data: []u8, limit: i64) i64 {
+    if (len(data) > limit - bytes_len(out)) { return -34; }
+    return bytes_append(out, data);
+}
+
+fn growth_feed(reader: mut self::Reader, line: mut self::GrowingLine,
+               scratch: []mut u8, out: mut owned_bytes, limit: i64) i64 {
+    let start = reader.pos;
+    let frag = self::scan_fragment(scratch, start, reader.end, line.pending_cr);
+    if ((frag.flags & self::SCAN_PREFIX_CR) != 0) {
+        let cr: [1]u8 = [13];
+        let rc = self::growth_append(mut out, cr, limit);
+        if (rc < 0) { return rc; }
+    }
+    if (frag.count > 0) {
+        let rc = self::growth_append(mut out, scratch[start..start + frag.count], limit);
+        if (rc < 0) { return rc; }
+    }
+    line.pending_cr = (frag.flags & self::SCAN_PENDING) != 0;
+    reader.pos = frag.stop;
+    if ((frag.flags & self::SCAN_LF) == 0) { return self::UNTERMINATED; }
+    reader.pos = reader.pos + 1;
+    if ((frag.flags & self::SCAN_CRLF) != 0) { return self::CRLF; }
+    return self::LF;
+}
+
+fn growth_finish(reader: mut self::Reader, line: mut self::GrowingLine,
+                 out: mut owned_bytes, limit: i64) self::GrowingNext {
+    if (line.pending_cr) {
+        let cr: [1]u8 = [13];
+        let rc = self::growth_append(mut out, cr, limit);
+        if (rc < 0) { return self::stop_growth(mut reader, mut out, rc); }
+    }
+    let n = bytes_len(out);
+    if (n == 0) { return self::GrowingNext.End(); }
+    return self::GrowingNext.Line(n, self::UNTERMINATED);
+}
+
+// Caller owns the descriptor, prefetched scratch and growable output.
+// Only Line publishes payload bytes. Failure clears a partial prefix.
+pub fn next_growing(reader: mut self::Reader, scratch: []mut u8,
+                    out: mut owned_bytes) self::GrowingNext {
+    return self::next_growing_limited(mut reader, scratch, mut out, self::MAX_LINE_BYTES);
+}
+
+pub fn next_growing_limited(reader: mut self::Reader, scratch: []mut u8,
+                            out: mut owned_bytes, limit: i64) self::GrowingNext {
+    let ready = self::growth_check(mut reader, scratch, limit);
+    if (ready < 0) { return self::GrowingNext.Failed(ready); }
+    if (ready == 0) { return self::GrowingNext.End(); }
     bytes_clear(out);
-
-    var pending_cr = false;
-    let cr: [1]u8 = [13];
+    var line = self::GrowingLine { pending_cr: false };
     while (1) {
-        if (pos == end) {
-            let got = self::refill(reader.fd, scratch);
+        if (reader.pos == reader.end) {
+            let read = self::refill(reader.fd, scratch);
+            let got = self::refill_result(mut reader, read);
             if (got < 0) { return self::stop_growth(mut reader, mut out, got); }
-            if (got == 0) {
-                if (pending_cr) {
-                    let rc = bytes_append(out, cr);
-                    if (rc < 0) { return self::stop_growth(mut reader, mut out, rc); }
-                }
-                reader.status = 0;
-                let n = bytes_len(out);
-                if (n == 0) { return self::GrowingNext.End(); }
-                return self::GrowingNext.Line(n, self::UNTERMINATED);
-            }
-            pos = 0;
-            end = got;
+            if (got == 0) { return self::growth_finish(mut reader, mut line, mut out, limit); }
         }
+        let ending = self::growth_feed(mut reader, mut line, scratch, mut out, limit);
+        if (ending < 0) { return self::stop_growth(mut reader, mut out, ending); }
+        if (ending != 0) { return self::GrowingNext.Line(bytes_len(out), ending); }
+    }
+    return self::GrowingNext.End();
+}
 
-        let start = pos;
-        let frag = self::scan_fragment(scratch, start, end, pending_cr);
-        pos = frag.stop;
-        if ((frag.flags & self::SCAN_PREFIX_CR) != 0) {
-            let rc = bytes_append(out, cr);
-            if (rc < 0) { return self::stop_growth(mut reader, mut out, rc); }
+// Same growing contract; no descriptor is obtained from or stored for file.
+pub fn next_growing_file(reader: mut self::Reader, file: mut File(read),
+                        scratch: []mut u8, out: mut owned_bytes, limit: i64) self::GrowingNext {
+    if (reader.fd != -1) { return self::GrowingNext.Failed(-22); }
+    let ready = self::growth_check(mut reader, scratch, limit);
+    if (ready < 0) { return self::GrowingNext.Failed(ready); }
+    if (ready == 0) { return self::GrowingNext.End(); }
+    bytes_clear(out);
+    var line = self::GrowingLine { pending_cr: false };
+    while (1) {
+        if (reader.pos == reader.end) {
+            let read = file_read(file, scratch);
+            if (read == -4) { continue; }
+            let got = self::refill_result(mut reader, read);
+            if (got < 0) { return self::stop_growth(mut reader, mut out, got); }
+            if (got == 0) { return self::growth_finish(mut reader, mut line, mut out, limit); }
         }
-        if (frag.count > 0) {
-            let data_end = start + frag.count;
-            let rc = bytes_append(out, scratch[start..data_end]);
-            if (rc < 0) { return self::stop_growth(mut reader, mut out, rc); }
-        }
-        pending_cr = (frag.flags & self::SCAN_PENDING) != 0;
-        if ((frag.flags & self::SCAN_LF) != 0) {
-            reader.pos = pos + 1;
-            reader.end = end;
-            let n = bytes_len(out);
-            if ((frag.flags & self::SCAN_CRLF) != 0) { return self::GrowingNext.Line(n, self::CRLF); }
-            return self::GrowingNext.Line(n, self::LF);
-        }
+        let ending = self::growth_feed(mut reader, mut line, scratch, mut out, limit);
+        if (ending < 0) { return self::stop_growth(mut reader, mut out, ending); }
+        if (ending != 0) { return self::GrowingNext.Line(bytes_len(out), ending); }
     }
     return self::GrowingNext.End();
 }

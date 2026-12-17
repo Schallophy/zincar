@@ -98,6 +98,26 @@ def failure(code):
     assert not interp.mappings
     assert allocation_sizes == ([1, 2, 4, 8] if code == -12 else [1, 2, 4]), allocation_sizes
 
+def file_limit():
+    interp = Interp(parse(ir))
+    events = [-4, b"ok\r", -4, b"\n", b"abcd", b"e", b"NEV!"]
+    closed = []
+    def read(fd, addr, size):
+        assert fd == 13
+        assert not closed
+        item = events.pop(0)
+        if isinstance(item, int):
+            return item
+        assert len(item) <= size
+        interp.mem.write(addr, item)
+        return len(item)
+    interp.syscalls.update(
+        open=lambda *args: 13, read=read,
+        close=lambda fd: closed.append(fd) or 0)
+    assert interp.call("check_file_limit", [4]) == 42
+    assert events == [b"NEV!"] and closed == [13] and not interp.mappings
+    print("growing IR PASS: File borrow, payload ceiling and exactly-once cleanup")
+
 if mode == "benchmark":
     print(json.dumps({maximum: {"warm": benchmark(maximum, 1), "empty": benchmark(maximum, 0)}
                       for maximum in (63, 98304)}))
@@ -107,6 +127,7 @@ elif mode in ("warm", "empty"):
 elif mode == "fault":
     failure(-12)
     failure(-5)
+    file_limit()
     print("growing IR PASS: EINTR, split CRLF, sticky allocation/I/O errors, no drain")
 else:
     raise ValueError(f"unknown instrumented mode {mode}")
