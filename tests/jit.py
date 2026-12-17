@@ -1,32 +1,36 @@
 #!/usr/bin/env python3
-"""Contract tests for the macOS arm64 native JIT: zincar run --jit FILE -- args.
+"""Installed single-file JIT contract tests (macOS arm64).
 
-Only the public CLI (and the standard frozen IR interpreter) is invoked; no project module is
-imported. Linux/Windows JIT is not implemented in this stage; on another host this script reports
-that and exits successfully so it can live beside the mac-specific CI step.
+The test stages a fresh source checkout, runs the real source installer
+(tools/bootstrap.py --install), then exercises the installed launcher. It never calls a JIT
+preparation command or warms a .build cache before the acceptance run.
 """
+import json
 import os
 import pathlib
 import platform
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
-import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-CLI = ROOT / "bin/zincar"
+
+STAGE_DIRS = ("bin", "bootstrap", "compiler", "seed", "cc", "asm0", "rt", "lib",
+              "tools", "limits", "ir", "examples")
+STAGE_FILES = ("zincarc", "bootstrap.lock")
 
 
 def skip_if_not_apple_silicon():
     if platform.system() != "Darwin" or platform.machine() != "arm64":
-        print("SKIP: native JIT tests run only on macOS arm64")
+        print("SKIP: installed single-file JIT tests run only on macOS arm64")
         sys.exit(0)
 
 
 def run(argv, *, cwd=None, input_bytes=None, timeout=60, env=None):
-    return subprocess.run(argv, cwd=cwd or ROOT, input=input_bytes,
+    return subprocess.run(argv, cwd=cwd, input=input_bytes,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           timeout=timeout, env=env)
 
@@ -38,47 +42,296 @@ def must(ok, message, detail=None):
         raise AssertionError(message)
 
 
-def compiler_path():
-    candidates = [
-        ROOT / ".build" / "zincar1.aarch64",
-        ROOT / ".build" / "test" / "zincar1",
-    ]
-    for p in candidates:
-        if p.is_file() and os.access(p, os.X_OK):
-            return p
-    raise AssertionError("no host compiler tool found; run the test suite first")
+def snapshot_tree(root):
+    out = []
+    root = pathlib.Path(root)
+    if not root.exists():
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            p = pathlib.Path(dirpath) / name
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            out.append((str(p.relative_to(root)), st.st_size, st.st_mtime_ns))
+    return out
 
 
-def run_native(script, *args, flags=(), **kw):
-    return run([str(CLI), "run", *flags, str(script), "--", *args], **kw)
+def stage_checkout(dest):
+    dest.mkdir(parents=True, exist_ok=False)
+    for name in STAGE_DIRS:
+        shutil.copytree(ROOT / name, dest / name,
+                        ignore=shutil.ignore_patterns("__pycache__"))
+    for name in STAGE_FILES:
+        shutil.copy2(ROOT / name, dest / name)
+    (dest / "tests").mkdir()
+    shutil.copytree(ROOT / "tests/lib", dest / "tests/lib",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy2(ROOT / "tests/bootstrap.zcr", dest / "tests/bootstrap.zcr")
+    return dest
 
 
-def run_jit(script, *args, flags=(), **kw):
-    return run([str(CLI), "run", "--jit", *flags, str(script), "--", *args], **kw)
+def install_checkout(copy_root):
+    r = run([sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"],
+            cwd=copy_root, timeout=240)
+    must(r.returncode == 0, "source installation failed", r)
+    for name in ("jitc.macos-aarch64", "jit_runner.macos-aarch64", "jit-tools.json"):
+        p = copy_root / ".build" / name
+        must(p.is_file(), "installer did not install .build/" + name, r)
+    must(os.access(copy_root / ".build/jit_runner.macos-aarch64", os.X_OK),
+         "installed JIT runner is not executable")
+    return copy_root
 
 
-def ir_interp(script, work):
-    c1 = compiler_path()
-    ir = run([str(c1), str(script), "--target=macos-aarch64", "--emit=ir",
-              "--source-cwd=" + str(ROOT), "--stdlib-root=" + str(ROOT / "lib")])
-    must(ir.returncode == 0, "frontend IR emission failed", ir.stderr)
-    ir_path = work / "program.ir"
-    ir_path.write_bytes(ir.stdout)
-    return run([sys.executable, str(ROOT / "ir" / "interp.py"), str(ir_path)], cwd=ROOT)
+def make_readonly(root):
+    saved = {}
+    root = pathlib.Path(root)
+    for p in [root] + sorted(root.rglob("*")):
+        st = p.stat()
+        saved[str(p)] = stat.S_IMODE(st.st_mode)
+        os.chmod(p, stat.S_IMODE(st.st_mode) & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+    return saved
 
 
-def test_empty(work):
-    src = work / "empty.zcr"
-    src.write_text("fn main() { return 0; }\n")
-    r = run_jit(src)
-    must(r.returncode == 0 and r.stdout == b"" and r.stderr == b"", "empty JIT failed", r)
-    n = run_native(src)
-    must(n.returncode == 0 and n.stdout == b"" and n.stderr == b"", "empty native failed", n)
+def restore_modes(saved):
+    for p, mode in saved.items():
+        try:
+            os.chmod(p, mode)
+        except OSError:
+            pass
 
 
-def test_functions_branches_strings(work):
-    src = work / "complex.zcr"
-    src.write_text(
+def write_script(path, text):
+    path.write_text(text)
+    return path
+
+
+ARGS_SCRIPT = """import "std:io";
+import "std:args";
+fn main() i64 {
+    let n = args::count();
+    var i = 1;
+    while (i < n) {
+        if (io::write_line(io::STDOUT, args::get(i)) < 0) { return 2; }
+        i = i + 1;
+    }
+    return 42;
+}
+"""
+
+WRITE_SCRIPT = """import "std:args";
+fn main() i64 {
+    if (args::count() < 2) { return 2; }
+    let p = args::get(1);
+    var fd = 0;
+    unsafe { fd = sys_create(p, 420); }
+    if (fd < 0) { return 3; }
+    var w = 0;
+    unsafe { w = sys_write(fd, "hello file\\n", 11); }
+    unsafe { sys_close(fd); }
+    if (w != 11) { return 4; }
+    return 7;
+}
+"""
+
+FILTER_SCRIPT = """fn main() i64 {
+    var buf: [4096]u8 = [];
+    while (1) {
+        var n = 0;
+        unsafe { n = sys_read(0, ptr(buf), 4096); }
+        if (n <= 0) { break; }
+        var off = 0;
+        while (off < n) {
+            var w = 0;
+            unsafe { w = sys_write(1, ptr(buf) + off, n - off); }
+            if (w <= 0) { return 1; }
+            off = off + w;
+        }
+    }
+    return 0;
+}
+"""
+
+
+def run_default(cli, script, *args, flags=(), **kw):
+    return run([str(cli), "run", *flags, str(script), "--", *args], **kw)
+
+
+def run_native_option(cli, script, *args, flags=(), **kw):
+    return run([str(cli), "run", "--native", *flags, str(script), "--", *args], **kw)
+
+
+def test_real_install_acceptance(work, installed):
+    cli = installed / "bin/zincar"
+    ro_cwd = work / "readonly working"
+    ro_cwd.mkdir()
+    probe = write_script(ro_cwd / "probe.zcr", ARGS_SCRIPT)
+    write_src = write_script(work / "write.zcr", WRITE_SCRIPT)
+    out_dir = work / "user output"
+    out_dir.mkdir()
+    out_file = out_dir / "written.txt"
+
+    before_build = snapshot_tree(installed / ".build")
+    before_cwd = snapshot_tree(ro_cwd)
+    saved_cwd = make_readonly(ro_cwd)
+    saved_build = make_readonly(installed / ".build")
+    try:
+        args = ["with space", "", "--flag", 'quote"x', "unicodé", "-"]
+        expected = b"with space\n\n--flag\nquote\"x\nunicod\xc3\xa9\n-\n"
+        cmd = [str(cli), "run", "./probe.zcr", "--", *args]
+        direct = run(cmd, cwd=ro_cwd, timeout=30)
+        must(direct.returncode == 42 and direct.stdout == expected and direct.stderr == b"",
+             "installed default run failed from read-only cwd/cache", direct)
+        if shutil.which("sandbox-exec"):
+            deny = "(version 1)(allow default)(deny file-write*)"
+            sandboxed = run(["sandbox-exec", "-p", deny, *cmd], cwd=ro_cwd, timeout=30)
+            must(sandboxed.returncode == 42 and sandboxed.stdout == expected and sandboxed.stderr == b"",
+                 "installed default run failed under write-denying sandbox", sandboxed)
+        must(snapshot_tree(installed / ".build") == before_build,
+             "default run changed the installed cache/checkouts")
+        must(snapshot_tree(ro_cwd) == before_cwd,
+             "default run wrote in the working directory")
+        # A script may still create/write a user-specified file in a normal environment.
+        wrote = run([str(cli), "run", str(write_src), "--", str(out_file)], cwd=ro_cwd, timeout=30)
+        must(wrote.returncode == 7 and wrote.stdout == b"" and wrote.stderr == b"",
+             "script writing a user file failed", wrote)
+        must(out_file.read_bytes() == b"hello file\n",
+             "script user-file content mismatch")
+        must(snapshot_tree(installed / ".build") == before_build,
+             "script file write changed the installed tool cache")
+        must(snapshot_tree(ro_cwd) == before_cwd,
+             "script user-file write changed the read-only cwd")
+    finally:
+        restore_modes(saved_build)
+        restore_modes(saved_cwd)
+
+
+def test_uninstalled_and_tool_failures(work, installed):
+    # A fresh checkout without installation must refuse without creating .build or changing files.
+    fresh = stage_checkout(work / "fresh-no-install")
+    probe = write_script(fresh / "probe.zcr", "fn main() { return 0; }\n")
+    before = snapshot_tree(fresh)
+    cli = fresh / "bin/zincar"
+    r = run([str(cli), "run", str(probe)], cwd=fresh, timeout=30)
+    must(r.returncode == 1 and b"installed JIT tools are missing" in r.stderr and
+         b"python3 tools/bootstrap.py --install" in r.stderr,
+         "uninstalled default run did not fail clearly", r)
+    must(not (fresh / ".build").exists(), "uninstalled default run created .build")
+    must(snapshot_tree(fresh) == before, "uninstalled default run modified the checkout")
+    if shutil.which("sandbox-exec"):
+        deny = "(version 1)(allow default)(deny file-write*)"
+        sr = run(["sandbox-exec", "-p", deny, str(cli), "run", str(probe)], cwd=fresh, timeout=30)
+        must(sr.returncode == 1 and b"installed JIT tools are missing" in sr.stderr,
+             "uninstalled refusal under sandbox was not clean", sr)
+        must(not (fresh / ".build").exists(), "sandboxed uninstalled run created .build")
+
+    cli = installed / "bin/zincar"
+    p = write_script(work / "probe2.zcr", "fn main() { return 0; }\n")
+    build = installed / ".build"
+    runner = build / "jit_runner.macos-aarch64"
+    jitc = build / "jitc.macos-aarch64"
+    manifest = build / "jit-tools.json"
+    saved_manifest = manifest.read_bytes()
+    saved_jitc = jitc.read_bytes()
+
+    backup = work / "runner.saved"
+    shutil.move(runner, backup)
+    before = snapshot_tree(build)
+    try:
+        r = run([str(cli), "run", str(p)], cwd=work, timeout=30)
+        must(r.returncode == 1 and b"installed JIT tools are missing" in r.stderr and
+             b"jit_runner.macos-aarch64" in r.stderr and b"bootstrap.py --install" in r.stderr,
+             "missing installed runner did not fail clearly", r)
+        must(not runner.exists(), "missing runner was secretly rebuilt")
+        must(snapshot_tree(build) == before, "missing runner failure wrote files")
+    finally:
+        shutil.move(backup, runner)
+
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data["version"] = "0" * 64
+        manifest.write_text(json.dumps(data), encoding="utf-8")
+        before = snapshot_tree(build)
+        r = run([str(cli), "run", str(p)], cwd=work, timeout=30)
+        must(r.returncode == 1 and b"version mismatch" in r.stderr and
+             b"bootstrap.py --install" in r.stderr,
+             "manifest version mismatch did not fail clearly", r)
+        must(snapshot_tree(build) == before, "version mismatch failure wrote files")
+    finally:
+        manifest.write_bytes(saved_manifest)
+
+    try:
+        corrupted = bytearray(saved_jitc)
+        corrupted[-1] ^= 0x55
+        jitc.write_bytes(bytes(corrupted))
+        before = snapshot_tree(build)
+        r = run([str(cli), "run", str(p)], cwd=work, timeout=30)
+        must(r.returncode == 1 and b"version mismatch" in r.stderr and
+             b"jitc.macos-aarch64" in r.stderr,
+             "corrupted installed JIT compiler did not fail clearly", r)
+        must(snapshot_tree(build) == before, "tool mismatch failure wrote files")
+    finally:
+        jitc.write_bytes(saved_jitc)
+
+
+def test_migration_and_contract(work, installed):
+    cli = installed / "bin/zincar"
+    script = write_script(work / "value.zcr", "fn main() { return 42; }\n")
+    build_before = snapshot_tree(installed / ".build")
+
+    # Bare run is explicitly not project mode; a manifest must not silently select a file.
+    proj = work / "project"
+    (proj / "src").mkdir(parents=True)
+    (proj / "zincar.pkg").write_text("name = demo\nentry = src/main.zcr\n")
+    (proj / "src/main.zcr").write_text("fn main() { return 0; }\n")
+    before_proj = snapshot_tree(proj)
+    bare = run([str(cli), "run"], cwd=proj, timeout=30)
+    must(bare.returncode == 2 and b"project mode" in bare.stderr and b"--native" in bare.stderr,
+         "bare zincar run must distinguish single-file/project contract", bare)
+    must(snapshot_tree(proj) == before_proj, "project tree changed")
+    must(not (proj / ".build").exists(), "bare run wrote a project cache")
+    # Project manifest is still available via the explicit legacy option.
+    legacy_project = run([str(cli), "run", "--native"], cwd=proj, timeout=120)
+    must(legacy_project.returncode == 0, "legacy --native project run failed", legacy_project)
+
+    # Default run must not create .build/run; legacy --native explicitly uses the old route.
+    before_default = snapshot_tree(installed / ".build")
+    default = run_default(cli, script, cwd=work, timeout=30)
+    must(default.returncode == 42 and default.stdout == b"" and default.stderr == b"",
+         "default single-file run failed", default)
+    must(snapshot_tree(installed / ".build") == before_default,
+         "default single-file run changed installed tools/cache")
+    native = run_native_option(cli, script, cwd=work, timeout=120)
+    must(native.returncode == 42 and native.stdout == b"" and native.stderr == b"",
+         "explicit --native run failed", native)
+    stamp = installed / ".build/run/value.mkexe"
+    must(stamp.is_file(), "explicit --native did not use the legacy mkexe cache")
+
+    # Unsupported single-file options fail clearly without writing.
+    for flags, text in (
+        (("--target=linux-x86_64",), b"host macOS arm64"),
+        (("--backend=llvm",), b"requires the native backend"),
+        (("--stack-guard",), b"does not support --stack-guard"),
+    ):
+        before = snapshot_tree(installed / ".build")
+        r = run([str(cli), "run", *flags, str(script)], cwd=work, timeout=30)
+        must(r.returncode == 2 and text in r.stderr,
+             "unsupported single-file run option did not fail clearly", (flags, r))
+        must(snapshot_tree(installed / ".build") == before,
+             "refused single-file run wrote files")
+
+    # Old JIT-only switches are not part of the user contract.
+    for flag in ("--jit", "--no-write"):
+        r = run([str(cli), "run", flag, str(script)], cwd=work, timeout=30)
+        must(r.returncode == 2 and r.stdout == b"",
+             "removed JIT switch was not rejected", (flag, r))
+
+
+def test_functions_branches_strings(work, installed):
+    cli = installed / "bin/zincar"
+    src = write_script(work / "complex.zcr",
         "fn gcd(a0, b0) {\n"
         "    var a = a0;\n"
         "    var b = b0;\n"
@@ -103,100 +356,80 @@ def test_functions_branches_strings(work):
         "    sys_write(1, \"branch bad\\n\", 11);\n"
         "    return 1;\n"
         "}\n")
-    want_out = b"branch ok\n"
-    jit = run_jit(src)
-    must(jit.returncode == 42 and jit.stdout == want_out and jit.stderr == b"",
-         "JIT complex program mismatch", jit)
-    jit_opt = run_jit(src, flags=("--opt",))
-    must(jit_opt.returncode == 42 and jit_opt.stdout == want_out and jit_opt.stderr == b"",
-         "JIT --opt complex program mismatch", jit_opt)
-    native = run_native(src)
+    jit = run_default(cli, src, cwd=work, timeout=30)
+    must(jit.returncode == 42 and jit.stdout == b"branch ok\n" and jit.stderr == b"",
+         "default JIT complex program mismatch", jit)
+    jit_opt = run_default(cli, src, flags=("--opt",), cwd=work, timeout=30)
+    must(jit_opt.returncode == 42 and jit_opt.stdout == jit.stdout and jit_opt.stderr == b"",
+         "default JIT --opt complex program mismatch", jit_opt)
+    native = run_native_option(cli, src, cwd=work, timeout=120)
     must(native.returncode == jit.returncode and native.stdout == jit.stdout,
-         "JIT/native complex mismatch", native)
-    ir = ir_interp(src, work)
-    must(ir.returncode == jit.returncode and ir.stdout == jit.stdout,
-         "JIT/IR interpreter complex mismatch", ir)
+         "default JIT/legacy native mismatch", native)
+    c1 = installed / ".build/zincar1.aarch64"
+    ir = run([str(c1), str(src), "--target=macos-aarch64", "--emit=ir",
+              "--stdlib-root=" + str(installed / "lib"), "--source-cwd=" + str(installed)], timeout=30)
+    must(ir.returncode == 0, "IR emission failed", ir)
+    ir_path = work / "complex.ir"
+    ir_path.write_bytes(ir.stdout)
+    interp = run([sys.executable, str(installed / "ir/interp.py"), str(ir_path)], cwd=installed, timeout=30)
+    must(interp.returncode == jit.returncode and interp.stdout == jit.stdout,
+         "default JIT/IR interpreter mismatch", interp)
 
 
-def test_safe_option(work):
-    src = work / "safe.zcr"
-    src.write_text('import "std:io";\nfn main() i64 {\n'
-                   '    return io::write_line(io::STDOUT, "safe");\n}\n')
-    jit = run_jit(src, flags=("--safe",))
-    native = run_native(src, flags=("--safe",))
+def test_safe_option(work, installed):
+    cli = installed / "bin/zincar"
+    src = write_script(work / "safe.zcr",
+                       'import "std:io";\nfn main() i64 {\n'
+                       '    return io::write_line(io::STDOUT, "safe");\n}\n')
+    jit = run_default(cli, src, flags=("--safe",), cwd=work, timeout=30)
+    native = run_native_option(cli, src, flags=("--safe",), cwd=work, timeout=120)
     must(jit.returncode == 0 and jit.stdout == b"safe\n" and jit.stderr == b"",
-         "JIT --safe failed", jit)
+         "default JIT --safe failed", jit)
     must(native.returncode == jit.returncode and native.stdout == jit.stdout,
-         "JIT --safe/native mismatch", native)
+         "JIT --safe/legacy native mismatch", native)
 
 
-def test_arguments(work):
-    src = work / "args.zcr"
-    src.write_text(
-        'import "std:io";\nimport "std:args";\n'
-        "fn main() i64 {\n"
-        "    let n = args::count();\n"
-        "    var i = 1;\n"
-        "    while (i < n) {\n"
-        "        let rc = io::write_line(io::STDOUT, args::get(i));\n"
-        "        if (rc != 0) { return 2; }\n"
-        "        i = i + 1;\n"
-        "    }\n"
-        "    return 7;\n"
-        "}\n")
+def test_arguments_and_binary_stdio(work, installed):
+    cli = installed / "bin/zincar"
+    args_src = write_script(work / "args.zcr", ARGS_SCRIPT)
     argv = ["with space", "", "--flag", 'quote"x', "unicodé", "-"]
-    jit = run_jit(src, *argv)
     expected = b"with space\n\n--flag\nquote\"x\nunicod\xc3\xa9\n-\n"
-    must(jit.returncode == 7 and jit.stdout == expected and jit.stderr == b"",
-         "JIT argument forwarding mismatch", jit)
-    native = run_native(src, *argv)
+    jit = run_default(cli, args_src, *argv, cwd=work, timeout=30)
+    must(jit.returncode == 42 and jit.stdout == expected and jit.stderr == b"",
+         "default JIT argument forwarding mismatch", jit)
+    native = run_native_option(cli, args_src, *argv, cwd=work, timeout=120)
     must(native.returncode == jit.returncode and native.stdout == jit.stdout,
-         "JIT/native argument mismatch", native)
+         "JIT/legacy argument mismatch", native)
 
-
-def test_stdin_filter(work):
-    src = work / "filter.zcr"
-    src.write_text(
-        "fn main() i64 {\n"
-        "    var buf: [4096]u8 = [];\n"
-        "    while (1) {\n"
-        "        var n = 0;\n"
-        "        unsafe { n = sys_read(0, ptr(buf), 4096); }\n"
-        "        if (n <= 0) { break; }\n"
-        "        var off = 0;\n"
-        "        while (off < n) {\n"
-        "            var w = 0;\n"
-        "            unsafe { w = sys_write(1, ptr(buf) + off, n - off); }\n"
-        "            if (w <= 0) { return 1; }\n"
-        "            off = off + w;\n"
-        "        }\n"
-        "    }\n"
-        "    return 0;\n"
-        "}\n")
+    filt = write_script(work / "filter.zcr", FILTER_SCRIPT)
     for data in (b"", b"hello filter\nline2", bytes(range(256)) * 20):
-        jit = run_jit(src, input_bytes=data)
+        jit = run_default(cli, filt, input_bytes=data, cwd=work, timeout=30)
         must(jit.returncode == 0 and jit.stdout == data and jit.stderr == b"",
-             "JIT filter mismatch", jit)
-        native = run_native(src, input_bytes=data)
+             "default JIT binary stdio filter mismatch", jit)
+        native = run_native_option(cli, filt, input_bytes=data, cwd=work, timeout=120)
         must(native.returncode == jit.returncode and native.stdout == jit.stdout,
-             "JIT/native filter mismatch", native)
+             "JIT/legacy binary stdio mismatch", native)
 
 
-def test_crash_isolation(work):
-    src = work / "crash.zcr"
-    src.write_text("fn main() {\n    var p = 0;\n    unsafe { return get64(p); }\n}\n")
-    r = run_jit(src)
-    must(r.returncode == 139, "script crash should map to 128+SIGSEGV", r)
-    must(b"terminated by signal 11" in r.stderr, "missing crash diagnostic", r)
-    must(b"Traceback" not in r.stderr, "CLI exposed a Python traceback", r)
-    # The CLI itself is still usable after the child crashed.
-    again = run_jit(work / "empty.zcr")
-    must(again.returncode == 0, "CLI unusable after script crash", again)
+def test_compile_error_crash_ctrl_c(work, installed):
+    cli = installed / "bin/zincar"
+    before = snapshot_tree(installed / ".build")
+    bad = write_script(work / "bad.zcr", "fn main() { broken( }\n")
+    r = run_default(cli, bad, cwd=work, timeout=30)
+    must(r.returncode == 1 and b"bad.zcr" in r.stderr and b"Traceback" not in r.stderr,
+         "compile error handling mismatch", r)
+    must(snapshot_tree(installed / ".build") == before, "compile error wrote files")
 
+    crash = write_script(work / "crash.zcr",
+                         "fn main() {\n    var p = 0;\n    unsafe { return get64(p); }\n}\n")
+    r = run_default(cli, crash, cwd=work, timeout=30)
+    must(r.returncode == 139 and b"terminated by signal 11" in r.stderr and
+         b"Traceback" not in r.stderr, "crash isolation mismatch", r)
+    again = run_default(cli, write_script(work / "ok.zcr", "fn main() { return 0; }\n"),
+                        cwd=work, timeout=30)
+    must(again.returncode == 0, "CLI unusable after crash", again)
 
-def test_ctrl_c(work):
-    src = work / "block.zcr"
-    src.write_text(
+    block = write_script(work / "block.zcr",
         "fn main() i64 {\n"
         "    var buf: [64]u8 = [];\n"
         "    while (1) {\n"
@@ -209,8 +442,8 @@ def test_ctrl_c(work):
         "    }\n"
         "    return 0;\n"
         "}\n")
-    p = subprocess.Popen([str(CLI), "run", "--jit", str(src)],
-                         cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    p = subprocess.Popen([str(cli), "run", str(block)], cwd=work,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, start_new_session=True)
     try:
         p.stdin.write(b"x")
@@ -232,235 +465,26 @@ def test_ctrl_c(work):
             p.wait()
 
 
-def test_errors(work):
-    src = work / "empty.zcr"
-    cases = [
-        (["run", "--jit", "--target=linux-x86_64", str(src)],
-         2, b"only implemented on macOS arm64"),
-        (["run", "--jit", "--stack-guard", str(src)],
-         2, b"does not support --stack-guard"),
-        (["run", "--jit", "--backend=llvm", str(src)],
-         2, b"requires the native backend"),
-        (["build", "--jit", str(src)],
-         2, b"requires the run command"),
-        (["run", "--no-write", str(src)],
-         2, b"requires --jit"),
-    ]
-    for argv, code, text in cases:
-        r = run([str(CLI), *argv])
-        must(r.returncode == code and text in r.stderr,
-             "unsupported JIT option did not fail clearly", (argv, r))
-    bad = work / "bad.zcr"
-    bad.write_text("fn main() { broken( }\n")
-    r = run_jit(bad)
-    must(r.returncode == 1 and b"bad.zcr" in r.stderr and b"Traceback" not in r.stderr,
-         "JIT compile error handling mismatch", r)
-
-
-def snapshot_tree(root):
-    out = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames.sort()
-        for name in sorted(filenames):
-            p = pathlib.Path(dirpath) / name
-            try:
-                st = p.stat()
-            except OSError:
-                continue
-            out.append((str(p.relative_to(root)), st.st_size, st.st_mtime_ns))
-    return out
-
-
-def test_no_intermediate_artifacts(work):
-    src = work / "filter.zcr"
-    src.write_text(
-        "fn main() i64 {\n"
-        "    var buf: [64]u8 = [];\n"
-        "    var n = 0;\n"
-        "    unsafe { n = sys_read(0, ptr(buf), 64); }\n"
-        "    if (n <= 0) { return 0; }\n"
-        "    unsafe { sys_write(1, ptr(buf), n); }\n"
-        "    return 3;\n"
-        "}\n")
-    # Preparation is a separate step; only the prepared execution path is claimed zero-write.
-    prepared = run([str(CLI), "prepare-jit"])
-    must(prepared.returncode == 0 and b"JIT tools ready" in prepared.stdout,
-         "prepare-jit failed", prepared)
-    before_build = snapshot_tree(ROOT / ".build")
-    before_work = snapshot_tree(work)
-    r = run_jit(src, flags=("--no-write",), input_bytes=b"artifact-check")
-    must(r.returncode == 3 and r.stdout == b"artifact-check" and r.stderr == b"",
-         "artifact probe strict JIT run failed", r)
-    must(snapshot_tree(ROOT / ".build") == before_build,
-         "--jit --no-write changed files under .build")
-    must(snapshot_tree(work) == before_work,
-         "--jit --no-write created or changed files in the working tree")
-    if shutil.which("sandbox-exec"):
-        deny = "(version 1)(allow default)(deny file-write*)"
-        wrapped = run(["sandbox-exec", "-p", deny, str(CLI), "run", "--jit", "--no-write", str(src)],
-                      input_bytes=b"sandboxed")
-        must(wrapped.returncode == 3 and wrapped.stdout == b"sandboxed" and wrapped.stderr == b"",
-             "prepared strict JIT chain performed a forbidden file write under sandbox-exec", wrapped)
-
-
-STAGE_DIRS = ("bin", "bootstrap", "compiler", "seed", "cc", "asm0", "rt", "lib",
-              "tools", "limits", "ir", "examples")
-STAGE_FILES = ("zincarc", "bootstrap.lock")
-
-
-def stage_checkout(dest):
-    dest.mkdir(parents=True, exist_ok=False)
-    for name in STAGE_DIRS:
-        shutil.copytree(ROOT / name, dest / name, ignore=shutil.ignore_patterns("__pycache__"))
-    for name in STAGE_FILES:
-        shutil.copy2(ROOT / name, dest / name)
-    (dest / "probe.zcr").write_text(
-        'fn main() { sys_write(1, "cold ok\\n", 8); return 42; }\n')
-    return dest
-
-
-def temp_leftovers(build_dir):
-    if not build_dir.exists():
-        return []
-    bad = []
-    for dirpath, dirnames, filenames in os.walk(build_dir):
-        for name in dirnames + filenames:
-            if (".new" in name or ".tmp" in name or name.startswith("jitc-")
-                    or name.startswith("jit-runner-")):
-                bad.append(str(pathlib.Path(dirpath, name).relative_to(build_dir)))
-    return sorted(bad)
-
-
-def test_empty_cache_contract_and_failure(work):
-    copy = stage_checkout(work / "stage-empty")
-    cli = copy / "bin" / "zincar"
-    # 1. Strict mode with an empty tool cache refuses without writing anything.
-    before = snapshot_tree(copy)
-    strict_missing = subprocess.run([str(cli), "run", "--jit", "--no-write", "probe.zcr"],
-                                    cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    timeout=60)
-    must(strict_missing.returncode == 2, "strict no-write must refuse missing JIT tools", strict_missing)
-    must(b"requires prepared JIT tools" in strict_missing.stderr and
-         b"zincar prepare-jit" in strict_missing.stderr,
-         "strict missing-tools error must explain how to prepare", strict_missing)
-    must(not (copy / ".build").exists(), "strict no-write created .build cache")
-    must(snapshot_tree(copy) == before, "strict no-write changed the source checkout")
-
-    # 2. A normal first invocation on an empty checkout builds the cache and runs; this is
-    # explicitly not a zero-write path.
-    first = subprocess.run([str(cli), "run", "--jit", "probe.zcr"],
-                           cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
-    must(first.returncode == 42 and first.stdout == b"cold ok\n" and first.stderr == b"",
-         "empty-cache first normal JIT run failed", first)
-    jitc = copy / ".build" / "jitc.macos-aarch64"
-    runner = copy / ".build" / "jit_runner.macos-aarch64"
-    must(jitc.is_file() and runner.is_file(), "empty-cache first run did not publish JIT tools")
-    must(os.access(jitc, os.X_OK) and os.access(runner, os.X_OK),
-         "published JIT tools are not executable")
-    must(temp_leftovers(copy / ".build") == [],
-         "empty-cache first run left temporary files", temp_leftovers(copy / ".build"))
-
-    # 3. Once prepared, strict mode runs under a sandbox that forbids all filesystem writes.
-    if shutil.which("sandbox-exec"):
-        deny = "(version 1)(allow default)(deny file-write*)"
-        rc = subprocess.run(["sandbox-exec", "-p", deny, str(cli), "run", "--jit", "--no-write", "probe.zcr"],
-                            cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-        must(rc.returncode == 42 and rc.stdout == b"cold ok\n" and rc.stderr == b"",
-             "prepared empty-cache strict run under sandbox failed", rc)
-
-    # 4. A failed rebuild must preserve an existing usable runner and leave no temp residue.
-    original_bytes = runner.read_bytes()
-    original_stat = runner.stat()
-    os.utime(runner, (0, 0))
-    fakebin = work / "fakebin"
-    fakebin.mkdir()
-    fake = fakebin / "clang"
-    fake.write_text("#!/bin/sh\nexit 1\n")
-    fake.chmod(0o755)
-    env = os.environ.copy()
-    env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
-    failed = subprocess.run([str(cli), "prepare-jit"], cwd=copy, env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
-    must(failed.returncode != 0, "failing JIT runner build unexpectedly succeeded", failed)
-    must(runner.read_bytes() == original_bytes, "failed rebuild damaged existing JIT runner")
-    must(temp_leftovers(copy / ".build") == [],
-         "failed rebuild left temporary files", temp_leftovers(copy / ".build"))
-    os.utime(runner, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-    # Also verify a failure with no previous runner leaves no final product and no temp file.
-    runner.unlink()
-    failed2 = subprocess.run([str(cli), "prepare-jit"], cwd=copy, env=env,
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
-    must(failed2.returncode != 0 and not runner.exists(),
-         "failed first build published a partial runner", failed2)
-    must(temp_leftovers(copy / ".build") == [],
-         "failed first build left temporary files", temp_leftovers(copy / ".build"))
-    runner.write_bytes(original_bytes)
-    runner.chmod(0o755)
-    os.utime(runner, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-    ready = subprocess.run([str(cli), "prepare-jit"], cwd=copy,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-    must(ready.returncode == 0 and runner.read_bytes() == original_bytes,
-         "restored JIT runner was not accepted as ready", ready)
-
-
-def test_concurrent_empty_cache_first_start(work):
-    copy = stage_checkout(work / "stage-concurrent")
-    cli = copy / "bin" / "zincar"
-    procs = []
-    for _ in range(4):
-        procs.append(subprocess.Popen([str(cli), "run", "--jit", "probe.zcr"],
-                                      cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE))
-    results = []
-    for p in procs:
-        out, err = p.communicate(timeout=240)
-        results.append((p.returncode, out, err))
-    for result in results:
-        must(result[0] == 42 and result[1] == b"cold ok\n" and result[2] == b"",
-             "concurrent empty-cache first start failed", result)
-    jitc = copy / ".build" / "jitc.macos-aarch64"
-    runner = copy / ".build" / "jit_runner.macos-aarch64"
-    must(jitc.is_file() and runner.is_file() and os.access(runner, os.X_OK),
-         "concurrent build did not publish complete JIT tools")
-    must(runner.stat().st_size > 0 and jitc.stat().st_size > 0,
-         "concurrent build published empty JIT tools")
-    finals = sorted(p.name for p in (copy / ".build").glob("*jit*"))
-    must(finals == ["jit_runner.macos-aarch64", "jitc.macos-aarch64"],
-         "concurrent build left extra JIT files", finals)
-    must(temp_leftovers(copy / ".build") == [],
-         "concurrent build left temporary files", temp_leftovers(copy / ".build"))
-    again = subprocess.run([str(cli), "run", "--jit", "--no-write", "probe.zcr"],
-                           cwd=copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
-    must(again.returncode == 42 and again.stdout == b"cold ok\n" and again.stderr == b"",
-         "concurrently published JIT tools are not usable", again)
-
-
 def main():
     skip_if_not_apple_silicon()
-    with tempfile.TemporaryDirectory(prefix="zincar-jit-test-") as d:
+    with tempfile.TemporaryDirectory(prefix="zincar-installed-jit-") as d:
         work = pathlib.Path(d)
-        test_empty(work)
-        print("  ok empty script")
-        test_functions_branches_strings(work)
-        print("  ok functions / branches / static strings / IR parity")
-        test_safe_option(work)
+        installed = install_checkout(stage_checkout(work / "installed"))
+        test_real_install_acceptance(work, installed)
+        print("  ok real source install: read-only cwd/cache, sandbox, user file write")
+        test_uninstalled_and_tool_failures(work, installed)
+        print("  ok missing tools / version mismatch refuse without writes")
+        test_migration_and_contract(work, installed)
+        print("  ok single-file vs project mode, --native migration, option errors")
+        test_functions_branches_strings(work, installed)
+        print("  ok functions / branches / strings / IR parity")
+        test_safe_option(work, installed)
         print("  ok --safe")
-        test_arguments(work)
-        print("  ok argument forwarding")
-        test_stdin_filter(work)
-        print("  ok stdin -> stdout filter")
-        test_crash_isolation(work)
-        print("  ok crash isolation")
-        test_ctrl_c(work)
-        print("  ok Ctrl-C exit 130")
-        test_errors(work)
-        print("  ok unsupported/malformed clear errors")
-        test_no_intermediate_artifacts(work)
-        print("  ok prepared --no-write: no file writes under sandbox")
-        test_empty_cache_contract_and_failure(work)
-        print("  ok empty cache: strict refusal / first build / failure preservation")
-        test_concurrent_empty_cache_first_start(work)
-        print("  ok concurrent empty-cache first start (4 processes)")
-    print("JIT PASS")
+        test_arguments_and_binary_stdio(work, installed)
+        print("  ok arguments / binary stdin-stdout / exit code")
+        test_compile_error_crash_ctrl_c(work, installed)
+        print("  ok compile error / crash isolation / Ctrl-C")
+    print("INSTALLED JIT PASS")
 
 
 if __name__ == "__main__":
