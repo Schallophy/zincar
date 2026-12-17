@@ -498,6 +498,21 @@ jobs:
         working-directory: strict-source
         run: python3 tests/zjq_smoke.py
 
+      - name: Cross-build standalone Intel Mach-O via the native CLI
+        if: ${{ env.CI_TARGET == 'linux-x86_64' || env.CI_TARGET == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python -I -B tests/macho_intel_cross_build.py build .build/intel-cross-aot
+
+      - name: Cross-built Intel Mach-O Rosetta smoke when available
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            python -I -B tests/macho_intel_cross_build.py verify .build/intel-cross-aot --rosetta-smoke
+          else
+            echo "::notice::Rosetta unavailable; validated Intel Mach-O format only"
+          fi
+
       - name: Native Intel Python seed and Mach-O parity (no Rosetta)
         if: ${{ env.CI_TARGET == 'macos-x86_64' }}
         working-directory: strict-source
