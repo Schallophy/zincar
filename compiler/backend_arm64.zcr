@@ -607,6 +607,15 @@ fn am_linux_number(p) {
 fn am_linux_syscall(g, f, x, nx, rg) {
     let name = i_f1(x);
     let p = sdata(name);
+    if (zcr_strcmp(p, "realtime") == 0) {
+        let ap = i_argp(x);
+        if (rg) { am_ldop(g, "x1", get64(ap), get64(ap + 8)); }
+        else { am_ldv(g, "x1", get64(ap), get64(ap + 8)); }
+        aml(g, "mov x0, #0");
+        am_linux_sys(g, 113);
+        am_linux_end_sys(g, x, nx, rg);
+        return 0;
+    }
     var n = am_linux_number(p);
     if (n == 0) {
         zcr_eprint("Backend error: syscall ");
@@ -780,6 +789,7 @@ fn am_sys_num(p) {
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 0 - 1; }
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return 5; }
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return 230; }
+    if (zcr_strcmp(sdata(p), "realtime") == 0) { return 528; }
     return 0 - 1;
 }
 
@@ -1079,6 +1089,12 @@ fn am_win_frame(g, frame) {
 
 fn am_win_sys(g, x, nx) {
     let name = sdata(i_f1(x));
+    if (zcr_strcmp(name, "realtime") == 0) {
+        aml(g, "mov x0, #-95");
+        am_cur_clr(g);
+        if (i_dst(x) >= 0) { am_store(g, x, nx); }
+        return 0;
+    }
     let known = zcr_strcmp(name, "read") == 0 || zcr_strcmp(name, "write") == 0 ||
         zcr_strcmp(name, "open") == 0 || zcr_strcmp(name, "close") == 0 ||
         zcr_strcmp(name, "exit") == 0 || zcr_strcmp(name, "create") == 0 ||
