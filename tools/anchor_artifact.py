@@ -298,6 +298,7 @@ def verify(artifact, sources, target, expected, compare):
     if not os.path.lexists(artifact):
         print("Frozen artifact missing; using the normal source-only cold bootstrap", flush=True)
         return cold(sources, target)
+    started = perf_counter()
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp).resolve()
         source = stage(work, target, sources)
@@ -313,10 +314,14 @@ def verify(artifact, sources, target, expected, compare):
         names = ("compiler", "assembler")
         for name in names:
             print(f"Current {name} SHA-256: {sha((receipt / name).read_bytes())}", flush=True)
+        print(f"Fast verification total (without independent cold): {perf_counter() - started:.3f} s",
+              flush=True)
         if compare:
             check = work / "independent-cold-receipt"
             check.mkdir()
+            started = perf_counter()
             cold(sources, target, result=check)
+            print(f"Independent cold comparison build: {perf_counter() - started:.3f} s", flush=True)
             for name in names:
                 if (receipt / name).read_bytes() != (check / name).read_bytes():
                     raise ValueError(f"fast/cold current {name} bytes differ")

@@ -5,6 +5,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      anchor_artifact_pilot:
+        description: Compare an ephemeral frozen anchor with cold source on each native host
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -82,6 +87,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           path: cold-source
+          # PRs build a synthetic merge. Its first parent is the tested base;
+          # retain that single commit for precise path gating without a fetch.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
 
       - name: Audit frozen inputs (Python 3.9)
@@ -92,6 +100,34 @@ jobs:
       - name: Cold source bootstrap (discard all outputs)
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ matrix.host.target }}
+
+      - name: Select the optional frozen-anchor pilot
+        id: anchor-pilot
+        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.anchor_artifact_pilot) }}
+        working-directory: cold-source
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --quiet HEAD^1 HEAD -- tools/anchor_artifact.py tests/anchor_artifact.py tests/anchor_artifact_native.py; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [[ "$status" != 1 ]]; then
+              echo "::error::Could not compare the tested PR merge with its base (exit $status)"
+              exit "$status"
+            fi
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Frozen-anchor pilot (compare only, discard all outputs)
+        if: ${{ steps.anchor-pilot.outputs.enabled == 'true' }}
+        working-directory: cold-source
+        run: python -I -B tests/anchor_artifact_native.py ${{ matrix.host.target }}
 
       - name: Check out source in installed-source
         uses: actions/checkout@v4

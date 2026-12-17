@@ -72,7 +72,7 @@ for each approved artifact pin. Never allow PR jobs to publish into the
 trusted artifact namespace. Isolation of PR builds and their tests remains
 required even when the anchor tools themselves are trusted.
 
-No CI workflow is changed here. Timings for the verification primitive do
+The hosted pilot does not replace any normal CI phase. Timings for the verification primitive do
 not measure replacing the full installed or strict CI lanes. A narrow
 follow-up can feed the freshly rebuilt, verified current tool pair to those
 existing lanes within the same invocation, avoiding redundant frozen
@@ -80,11 +80,18 @@ replays while retaining their installation, platform, and JIT checks.
 
 ### Opt-in native pilot
 
-In the existing Windows x64 CI host job, a draft or controlled manual pilot
-can run `python -I -B tests/anchor_artifact_native.py windows-x86_64`.
-The same script accepts either native POSIX target for cross-checks. Gate the
-step to changes to the verification implementation or to a controlled manual
-run. Do not add another required job or invoke this paired cold/fast proof
-for every PR. Its same-worker manifest pin is for equivalence testing only;
-the proof bundle is deleted, never published and never used as installed
-or trusted CI input. The normal source-only and installed checks stay intact.
+Each existing native CI job (Linux x86-64, macOS arm64, Windows x64) runs
+the optional pilot on a PR only when the checked-out merge changes
+`tools/anchor_artifact.py`, `tests/anchor_artifact.py` or
+`tests/anchor_artifact_native.py` relative to its first parent. Set
+`anchor_artifact_pilot: true` on a controlled manual workflow run to exercise
+all three native jobs explicitly. The default manual run and main pushes do
+not run the pilot. No fourth check is added.
+
+For a local native reproduction, use
+`python -I -B tests/anchor_artifact_native.py windows-x86_64` or pass the
+matching POSIX target. The same-worker manifest pin is for equivalence
+testing only; the bundle is deleted, never published and never used as
+installed or trusted CI input. The normal cold and installed checks stay
+intact. Logs distinguish producer, fast verification, and independent cold
+comparison wall times; none of these is a full installed-CI benchmark.
