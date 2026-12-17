@@ -19,6 +19,13 @@ fn failure() result::Result<i64,i64> {
     return result::Result<i64,i64>.Ok(x);
 }
 
+fn try_grow(a: mut owned_bytes, size: i64) i64 { return bytes_reserve(a, size); }
+
+fn borrowed_failure(a: mut owned_bytes) result::Result<i64,i64> {
+    let x = result::Result<i64,i64>.Err(bytes_len(a))?;
+    return result::Result<i64,i64>.Ok(x);
+}
+
 fn main() i64 {
     if (ordinary(1) || ordinary(0)) { return 1; }
     match (failure()) {
@@ -28,10 +35,14 @@ fn main() i64 {
     let a = owned_bytes(25);
     var p: [2]u8 = [91, 38];
     if (bytes_append(a, p) != 0) { return 4; }
-    if (bytes_reserve(a, 19) != -12 || bytes_len(a) != 2 || bytes_read(a, 0) != 91 || bytes_read(a, 1) != 38) {
+    if (try_grow(mut a, 19) != -12 || bytes_len(a) != 2 || bytes_read(a, 0) != 91 || bytes_read(a, 1) != 38) {
         return 5;
     }
     if (bytes_reserve(a, 26) != -34 || bytes_len(a) != 2 || bytes_read(a, 1) != 38) { return 6; }
+    match (borrowed_failure(mut a)) {
+        case Ok(_) { return 8; }
+        case Err(e) { if (e != 2 || bytes_read(a, 0) != 91) { return 9; } }
+    }
     if (bytes_reserve(a, 9) != 0 || bytes_read(a, 1) != 38) { return 7; }
     bytes_release(a);
     return 0;

@@ -52,12 +52,63 @@ def check_rejections(work):
                     "return f64_from_i64(1); }\n"
                     "fn main() i64 { return i64_from_f64(make()); }\n",
                     "defer with f64 return is not supported"))
+    borrow_cases = [
+        ("fn f(x: mut owned_bytes) i64 { return 0; }",
+         "f(b);", "requires a mutable borrow argument"),
+        ("fn f(x: mut owned_bytes, y: mut owned_bytes) i64 { return 0; }",
+         "f(mut b, mut b);", "mutably borrowed"),
+        ("fn f(x: mut owned_bytes, n: i64) i64 { return n; }",
+         "f(mut b, bytes_len(b));", "mutably borrowed"),
+        ("fn f(x: mut owned_bytes) i64 { bytes_release(x); return 0; }",
+         "f(mut b);", "borrowed byte buffer cannot be released"),
+        ("fn f(x: mut owned_bytes) i64 { x = 0; return 0; }",
+         "f(mut b);", "may only be named directly"),
+        ("fn f(x: mut owned_bytes) i64 { let y = x; return 0; }",
+         "f(mut b);", "may only be named directly"),
+        ("fn f(x: mut owned_bytes) i64 { return x; }",
+         "f(mut b);", "may only be named directly"),
+        ("fn f(x: mut owned_bytes) i64 { return 0; }",
+         "var n = 3; f(mut n);", "expected a named local owned byte buffer"),
+        ("fn f(x: mut owned_bytes) i64 { return 0; }",
+         "bytes_release(b); f(mut b);", "owned bytes cannot be used after release"),
+        ("unsafe fn f(x: mut owned_bytes) i64 { return 0; }",
+         "f(mut b);", "ordinary safe non-entry Zincar function"),
+        ("fn f<T>(x: mut owned_bytes, n: T) T { return n; }",
+         "f(mut b, 1);", "ordinary safe non-entry Zincar function"),
+        ("unsafe fn f(x: i64) i64 { return 0; }",
+         "f(mut b);", "ordinary safe Zincar function"),
+        ("", "unknown(mut b);", "known ordinary Zincar function"),
+    ]
+    for helper, call, want in borrow_cases:
+        sources.append((helper + "\nfn main() i64 { let b = owned_bytes(); " +
+                        call + " return 0; }\n", want))
+    sources.append(("fn main(x: mut owned_bytes) i64 { return 0; }\n",
+                    "ordinary safe non-entry Zincar function"))
     for i, (source, want) in enumerate(sources):
         src = work / f"reject-{i}.zcr"
         src.write_text(source, encoding="utf-8")
         for flags in ([], ["--safe", "--opt"]):
             p = run([CLI, "check", src, *flags], want=1)
-            assert want in p.stderr, (stmt, p.stderr)
+            assert want in p.stderr, (source, p.stderr)
+
+    ffi = work / "reject-ffi.zcr"
+    ffi.write_text('extern "C" fn f(x: mut owned_bytes) i64;\n', encoding="utf-8")
+    p = run([CLI, "emit-c-abi", ffi], want=1)
+    assert "ordinary safe non-entry Zincar function" in p.stderr, p.stderr
+
+    module = work / "borrow-module.zcr"
+    module.write_text("module bmod;\n"
+                      "pub fn append(x: mut owned_bytes, src: []u8) i64 { "
+                      "return bytes_append(x, src); }\n", encoding="utf-8")
+    module_main = work / "borrow-module-main.zcr"
+    module_main.write_text('import "borrow-module.zcr";\n'
+                           "fn main() i64 { let b = owned_bytes(); "
+                           "var src: [1]u8 = [42]; "
+                           "if (bmod::append(mut b, src[0..1]) != 0) { return 1; } "
+                           "return bytes_read(b, 0); }\n", encoding="utf-8")
+    exe = work / "borrow-module"
+    run([CLI, "build", module_main, "--safe", "--opt", "-o", exe])
+    run([exe], want=42)
 
 
 # An isolated test host overrides the interpreter syscall table. This makes
@@ -113,7 +164,7 @@ def main():
             run([exe], want=42)
         native_cleanup = work / "cleanup-native.zcr"
         native_cleanup.write_text(CLEANUP.read_text(encoding="utf-8").replace(
-            "bytes_reserve(a, 19) != -12", "bytes_reserve(a, 19) != 0"),
+            "try_grow(mut a, 19) != -12", "try_grow(mut a, 19) != 0"),
             encoding="utf-8")
         exe = work / "cleanup-native"
         run([CLI, "build", native_cleanup, "--safe", "--opt", "-o", exe])
