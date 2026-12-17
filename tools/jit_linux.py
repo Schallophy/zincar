@@ -1,4 +1,4 @@
-"""Linux x86-64 native single-file run using an anonymous, sealed ELF image."""
+"""Linux native single-file run using an anonymous, sealed ELF image."""
 import errno
 import fcntl
 import hashlib
@@ -14,7 +14,11 @@ import sys
 import tempfile
 from time import monotonic, sleep
 
-TARGET = "linux-x86_64"
+DEFAULT_TARGET = "linux-x86_64"
+ELF_TARGETS = {
+    "linux-x86_64": (62, "x86-64"),     # EM_X86_64
+    "linux-aarch64": (183, "AArch64"),  # EM_AARCH64
+}
 MANIFEST = "jit-linux-tools.json"
 TOOLS = ("zincar1", "zincar-as")
 # Added in Linux 6.3; Python 3.9+ need not expose the flag names.
@@ -26,7 +30,9 @@ F_ADD_SEALS = 1033
 IMMUTABLE_SEALS = 0x000F
 
 
-def source_state(root, cache):
+def source_state(root, cache, target=DEFAULT_TARGET):
+    if target not in ELF_TARGETS:
+        raise ValueError("unsupported Linux JIT target: " + target)
     root = Path(root)
     hash_file = runpy.run_path(str(root / "tools/jit_tools.py"))["file_sha256"]
     paths = [root / name for name in ("bin/zincar", "tools/jit_linux.py",
@@ -38,13 +44,13 @@ def source_state(root, cache):
         h.update(path.relative_to(root).as_posix().encode() + b"\0")
         h.update(bytes.fromhex(hash_file(path)))
     return {
-        "schema": 1, "target": TARGET, "version": h.hexdigest(),
+        "schema": 1, "target": target, "version": h.hexdigest(),
         "tools": {name: hash_file(Path(cache) / name) for name in TOOLS},
     }
 
-def write_manifest(root, cache):
+def write_manifest(root, cache, target=DEFAULT_TARGET):
     cache = Path(cache)
-    state = source_state(root, cache)
+    state = source_state(root, cache, target)
     fd, tmp = tempfile.mkstemp(prefix=".jit-linux-tools-", dir=cache)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as dst:
@@ -60,14 +66,14 @@ def write_manifest(root, cache):
             pass
 
 
-def validate_installed(root, cache):
+def validate_installed(root, cache, target=DEFAULT_TARGET):
     cache = Path(cache)
     manifest = cache / MANIFEST
     if not manifest.is_file() or any(not (cache / n).is_file() for n in TOOLS):
         raise ValueError("installed JIT tools are missing")
     if any(not os.access(cache / n, os.X_OK) for n in TOOLS):
         raise ValueError("installed JIT tools are not executable")
-    if json.loads(manifest.read_text(encoding="utf-8")) != source_state(root, cache):
+    if json.loads(manifest.read_text(encoding="utf-8")) != source_state(root, cache, target):
         raise ValueError("installed JIT tools have a version mismatch")
     return tuple(str(cache / name) for name in TOOLS)
 
@@ -88,16 +94,17 @@ def seal(fd):
     fcntl.fcntl(fd, F_ADD_SEALS, IMMUTABLE_SEALS)
 
 
-def check_elf(fd):
-    """Validate the installed assembler emitted an x86-64 image with no W+X LOAD."""
+def check_elf(fd, target=DEFAULT_TARGET):
+    """Validate a native standalone ELF image with no writable executable LOAD."""
+    expected_machine, arch = ELF_TARGETS[target]
     header = os.pread(fd, 64, 0)
     if len(header) != 64 or header[:7] != b"\x7fELF\x02\x01\x01":
         raise ValueError("assembler did not produce ELF64")
     kind, machine = struct.unpack_from("<HH", header, 16)
     entry, offset = struct.unpack_from("<QQ", header, 24)
     size, count = struct.unpack_from("<HH", header, 54)
-    if kind != 2 or machine != 62 or size != 56 or not 1 <= count <= 16:
-        raise ValueError("assembler did not produce a standalone x86-64 ELF")
+    if kind != 2 or machine != expected_machine or size != 56 or not 1 <= count <= 16:
+        raise ValueError("assembler did not produce a standalone %s ELF" % arch)
     table = os.pread(fd, size * count, offset)
     if len(table) != size * count:
         raise ValueError("truncated ELF program header")
@@ -179,9 +186,9 @@ def exec_image(image, argv):
     return rc
 
 
-def run_single_file(root, cache, src, cwd, flags, prog_args):
+def run_single_file(root, cache, src, cwd, flags, prog_args, target=DEFAULT_TARGET):
     try:
-        compiler, assembler = validate_installed(root, cache)
+        compiler, assembler = validate_installed(root, cache, target)
     except (OSError, ValueError) as exc:
         sys.stderr.write("zincar: %s; reinstall with 'python3 tools/bootstrap.py --install'\n" % exc)
         return 1
@@ -193,21 +200,21 @@ def run_single_file(root, cache, src, cwd, flags, prog_args):
     try:
         assembly = memfd("zincar-assembly", MFD_NOEXEC_SEAL)
         image = memfd("zincar-jit", MFD_EXEC)
-        rc = subprocess.run([compiler, src, "--target=" + TARGET, "--emit=elf-asm",
+        rc = subprocess.run([compiler, src, "--target=" + target, "--emit=elf-asm",
                              "--stdlib-root=" + str(Path(root) / "lib"), "--source-cwd=" + cwd,
                              *flags], stdout=assembly).returncode
         if rc != 0:
             return rc if rc > 0 else 128 - rc
         seal(assembly)
         os.lseek(assembly, 0, os.SEEK_SET)
-        rc = subprocess.run([assembler, "--stdin", "--target=" + TARGET],
+        rc = subprocess.run([assembler, "--stdin", "--target=" + target],
                             stdin=assembly, stdout=image).returncode
         if rc != 0:
             return rc if rc > 0 else 128 - rc
         os.close(assembly)
         assembly = None
         seal(image)
-        check_elf(image)
+        check_elf(image, target)
         return exec_image(image, [src, *prog_args])
     except KeyboardInterrupt:
         return 130

@@ -883,8 +883,9 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
                          "for the legacy native build-and-run\n")
         return 2
     host = host_target()
-    if host not in ("macos-aarch64", "macos-x86_64", "linux-x86_64"):
-        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on macOS arm64/x86-64 and Linux x86-64 "
+    if host not in ("macos-aarch64", "macos-x86_64", "linux-x86_64", "linux-aarch64"):
+        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on "
+                         "macOS arm64/x86-64 and Linux x86-64/AArch64 "
                          "(host %s); use 'zincar run --native %s -- args' for the legacy native build-and-run, "
                          "or 'zincar build' then execute\n" % (host or "unknown", src))
         return 2
@@ -908,14 +909,14 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
         flags.append("--safe")
     if stack is not None:
         flags.append("--stack=" + stack)
-    if host == "linux-x86_64":
+    if host in ("linux-x86_64", "linux-aarch64"):
         if stack == "auto":
             sys.stderr.write("zincar: single-file JIT run does not support --stack=auto; "
                              "use zincar run --native --stack=auto for automatic stack sizing\n")
             return 2
         import runpy
         linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
-        return linux_jit["run_single_file"](ROOT, CACHE, src, os.getcwd(), flags, prog_args)
+        return linux_jit["run_single_file"](ROOT, CACHE, src, os.getcwd(), flags, prog_args, target=host)
     jt = jit_tools()
     if host == "macos-x86_64":
         if stack == "auto":
