@@ -35,9 +35,12 @@ def timed(target, route, arm, phase, task):
 
 
 def git(path, *argv):
+    env = {**os.environ, "GIT_AUTHOR_DATE": "2000-01-01T00:00:00+0000",
+           "GIT_COMMITTER_DATE": "2000-01-01T00:00:00+0000"}
     return subprocess.check_output(
         ["git", "-C", str(path), "-c", "user.name=Snapshot fixture",
-         "-c", "user.email=snapshot@example.invalid", *argv], timeout=80).decode("ascii").strip()
+         "-c", "user.email=snapshot@example.invalid", "-c", "commit.gpgsign=false",
+         "-c", "core.autocrlf=false", *argv], timeout=80, env=env).decode("ascii").strip()
 
 
 def make_merge(base_checkout, source, base, route):
