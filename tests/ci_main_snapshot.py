@@ -70,6 +70,13 @@ class SourceRoute(unittest.TestCase):
         p.symlink_to("../compiler/main.zcr")
         self.assertEqual(self.merge(), "full")
 
+    def test_supervised_build_rejects_ignored_local_input(self):
+        SNAP["ensure_clean"](self.root, self.base)
+        (self.root / ".git/info/exclude").write_text("compiler/ignored.zcr\n")
+        (self.root / "compiler/ignored.zcr").write_text("not tracked")
+        with self.assertRaisesRegex(ValueError, "clean checked-out exact commit"):
+            SNAP["ensure_clean"](self.root, self.base)
+
     def test_forced_diagnostic_and_wrong_exact_head_fail_closed(self):
         (self.root / "docs/guide.md").write_text("new prose")
         self.assertEqual(self.merge(full=True), "full")
@@ -96,6 +103,23 @@ class SnapshotProof(unittest.TestCase):
                        {"pin": "e" * 64}):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 self.read(**values)
+
+    def test_scratch_tools_do_not_overwrite_compiler_source_folder(self):
+        work = self.folder.parent / "staged"
+        (work / "compiler").mkdir(parents=True)
+        source = work / "compiler/main.zcr"
+        source.write_text("live compiler source")
+        compiler, assembler = SNAP["pair_in"](work, "macos-aarch64", self.pair)
+        self.assertEqual(compiler.read_bytes(), self.pair["compiler"])
+        self.assertEqual(assembler.read_bytes(), self.pair["assembler"])
+        self.assertEqual(source.read_text(), "live compiler source")
+
+    def test_wrong_tool_role_fails_even_when_manifest_is_rehashed(self):
+        path = self.folder / "manifest.json"
+        raw = path.read_bytes().replace(b"anchored-current-pair", b"optimized-install-tool")
+        path.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "tool closure or role"):
+            self.read(pin=SNAP["digest"](raw))
 
     def test_tampered_compiler_fails_before_use(self):
         (self.folder / "compiler").write_bytes(b"not the authorized tool")
