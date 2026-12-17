@@ -102,3 +102,25 @@ only the optional artifact comparison is not supported there.
 The pilot creates disposable artifacts and compares them with a separate
 cold-source run. It does not publish an artifact, reuse it in another CI
 phase, or replace any ordinary source-only check.
+
+## Intel macOS AOT cross-build
+
+Linux x86-64 and macOS arm64 can cross-build standalone Intel executables
+with the native CLI:
+
+```sh
+zincar build app.zcr --target=macos-x86_64 -o app-intel
+```
+
+The compiler and bundled assembler run on the build host. The output is
+an x86-64 Mach-O, not a program that can run directly on Linux. The
+default build does not need a macOS SDK or Clang linker. This applies to
+the standalone native backend, not hosted C ABI, LLVM linking or JIT.
+
+Both daily build hosts check the public command, named and binary stdout
+output, and Mach-O headers. On macOS arm64, Rosetta additionally runs the
+images if available. For an end-to-end transfer test, dispatch
+`gh workflow run intel-cross-aot.yml --ref branch`: it executes the
+actual Linux- and Apple-Silicon-built files on the same untranslated
+Intel Mac runner. PRs touching this handoff workflow or its verifier also
+run it; unrelated PRs keep one ordinary check per host.

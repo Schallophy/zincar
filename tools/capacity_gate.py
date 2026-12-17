@@ -10,7 +10,6 @@ import tempfile
 CI_SOURCE_REFERENCE = 1_048_576  # predecessor envelope, not a runtime capacity
 HISTORICAL_LABEL_MAX = 8192
 TOKEN_FIXTURE_SIZE = 167936  # historical reference used as an ordinary stress size
-CI_AST_REFERENCE = 98_304  # frozen predecessor envelope, not a live runtime capacity
 SINGLE_SOURCE_MAX = 512 * 1024
 
 
@@ -90,13 +89,18 @@ def verify(target, compiler, assembler):
     result = invoke([compiler, "compiler/main.zcr", flag, "--capacity-usage"])
     stats = parse_usage(result.stdout)
     cap = CI_SOURCE_REFERENCE
+
     label_cap = stats[7]
     if label_cap <= HISTORICAL_LABEL_MAX:
         raise ValueError("live generated label limit did not advance past the historical 8192")
     print(f"Compiler capacity: live lexer tokens {stats[2]} (dynamic)", flush=True)
+    if stats[5] is not None or stats[4] <= 0:
+        raise ValueError(f"invalid live dynamic AST report: {stats[4:6]}")
+    print(f"Compiler capacity: live AST nodes {stats[4]} (dynamic)", flush=True)
+    # The bounded historical AST reserve is checked against the actual
+    # predecessor by tests/bootstrap_token_anchor.py.
     for name, used, maximum in (
         ("source bytes (CI reference, not a runtime limit)", stats[0], CI_SOURCE_REFERENCE),
-        ("AST nodes (CI reference, not a runtime limit)", stats[4], CI_AST_REFERENCE),
         ("generated IR labels", stats[6], label_cap),
     ):
         if not 0 < used < maximum:
