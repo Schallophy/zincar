@@ -1,22 +1,29 @@
 # CI phases
 
 The required platform inventory is Linux x86-64, macOS arm64 and Windows
-x64. The source matrix runs two separate jobs per platform, not two
-steps that reuse one tool cache:
+x64. Normal pull requests get one visible `Zincar CI` job for each.
+Each job checks out the exact triggering commit into independent phase
+roots. The cold and clean-installed phases never share a build cache or
+bootstrap receipts:
 
 | Phase | Shared contract | Platform-specific acceptance |
 | --- | --- | --- |
 | Cold source bootstrap | Native host matches the matrix, no preexisting checkout-local tools, rebuild from frozen source, discard cold outputs | Windows native handoff and generation checks are part of its existing cold bootstrap. Linux keeps the Python 3.9 floor and explicit frozen-input audit. |
 | Clean source install and core CLI | Real source install, run native core programs in a temporary area, exact stdout/stderr/status, public CLI checks | All three run the installed JIT. Windows also runs generation publication/recovery, cmd.exe quoting and hosted COFF/C ABI checks. |
 
-The supplementary Linux/macOS workflows keep strict/trust, native and
-LLVM backend gates, object-format/C ABI checks and platform feature tests.
-Linux still has a separate Python 3.12 cold cleanup and zscan test: it
-checks a fresh public driver can install its own tools after cold tooling
-was discarded. macOS keeps the optional native Intel job and its existing
-Rosetta notice/conditional coverage. The shared installed Mac lane keeps
-sandbox/read-only behavior, relocation, bridge publication, error handling,
-signals and no tool-cache writes.
+A third, independent `strict-source` checkout on Linux and macOS keeps
+strict/trust, native and LLVM backend gates, object formats/C ABI and
+platform feature tests. Linux keeps all primary checks on Python 3.9 and
+switches once to Python 3.12 for a fourth independent checkout:
+cold bootstrap, confirming cleanup, then a native zscan build and smoke.
+macOS keeps the existing Rosetta notice and conditional native tests.
+The installed Mac step keeps read-only/sandbox behavior, relocation,
+bridge publication, errors, signals and no tool-cache writes.
+
+Native Intel Mach-O parity is outside the pull-request matrix. Dispatch the
+`Optional Intel Mach-O parity` workflow on a selected ref in the official
+repository (for example `gh workflow run intel-manual.yml --ref branch`).
+It still rejects translated/non-Intel hosts before building.
 
 The installed JIT contract in `tests/jit_contract.py` accepts launcher
 adapters; it runs actual scripts for arguments, Unicode, binary I/O, exit
@@ -41,8 +48,6 @@ stage its install/recovery in disposable directories. Linux source
 installation writes its tools into that checkout, so rerun from a new one
 rather than deleting an existing work cache.
 
-The previous platform-specific cold and install check display names move
-to `Zincar CI` under `Cold source bootstrap / …` and
-`Clean source install and core CLI / …`. If branch rules are configured
-to require checks, use those new contexts plus the relevant supplement
-contexts.
+The visible normal-PR check names are `Linux x86-64`, `macOS arm64` and
+`Windows x64` in the `Zincar CI` workflow. Individual acceptance phases
+and supplements remain identifiable as steps within each check.

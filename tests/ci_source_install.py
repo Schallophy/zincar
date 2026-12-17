@@ -16,16 +16,27 @@ def run(*args, env=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("cold", "installed"))
+    parser.add_argument("phase", choices=("cold", "installed", "verify"))
     parser.add_argument("target", choices=("linux-x86_64", "macos-aarch64", "windows-x86_64"))
     args = parser.parse_args()
 
     host = runpy.run_path(str(ROOT / "tools/bootstrap.py"))["host_target"]()
     if host != args.target:
         raise SystemExit(f"CI expected native {args.target}, got {host!r}")
+    # Every CI phase checks the triggering SHA against its own checkout.
+    # Do not require Git metadata for local source archives.
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        actual = subprocess.check_output(["git", "rev-parse", "HEAD"],
+                                         cwd=ROOT, text=True).strip()
+        expected = os.environ["GITHUB_SHA"]
+        if actual != expected:
+            raise SystemExit(f"CI {args.phase} checkout mismatch: {actual} != {expected}")
     cache = ROOT / ".build"
     if cache.exists():
         raise SystemExit(f"CI {args.phase} requires a clean source checkout without {cache.name}/")
+
+    if args.phase == "verify":
+        return
 
     if args.phase == "cold":
         run("tools/bootstrap.py", "--cold")
