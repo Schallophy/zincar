@@ -1,0 +1,42 @@
+import "std:args";
+include "../../lib/dir.zcr";
+
+unsafe fn raw_probe(links: bool) i64 {
+    if (sys_open_dir("plain.txt") != -20) { return 1; }
+    if (sys_open_dir("missing") != -2) { return 2; }
+    if (links) {
+        let target = sys_open_dir("tree-link");
+        if (target >= 0) { sys_close(target); return 3; }
+        if (target != -40 && target != -20 && target != -62) { return 4; }
+    }
+
+    var state: [48]u8 = [];
+    var scratch: [4096]u8 = [];
+    if (dr_init(view_mut(state), "tree", view_mut(scratch)) != 0) { return 5; }
+    var found = 0;
+    var result = dr_next(view_mut(state));
+    while (result == 1) {
+        let typ = dr_type(view_mut(state));
+        if (dr_name_is(view_mut(state), "member") && (typ == 8 || typ == 0)) {
+            found = found + 1;
+        }
+        result = dr_next(view_mut(state));
+    }
+    let end = dr_next(view_mut(state));
+    if (dr_close_raw(view_mut(state)) < 0) { return 6; }
+    if (result != 0 || end != 0 || found != 1) { return 7; }
+    return 0;
+}
+
+fn main() i64 {
+    let flag = args::get(1);
+    let file = file_open_read(args::get(2));
+    var bytes: [1]u8 = [];
+    var result = 0;
+    unsafe { result = raw_probe(flag == "links"); }
+    if (result != 0) { return result; }
+    // This normal File open and read must still follow a final file symlink
+    // even in a process that uses the directory open and enumeration helpers.
+    if (file_read(file, view_mut(bytes)) != 1 || bytes[0] != 75) { return 8; }
+    return 42;
+}

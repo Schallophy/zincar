@@ -163,11 +163,11 @@ class Interp:
         self.mem_top = self.mem_floor
         self.mappings = {}
 
-        # Directory state for getdents: the interpreter mirrors the kernel's fd position with
-        # a scandir iterator per open descriptor, and remembers the path each fd was opened with.
+        # Directory state mirrors each opened descriptor's cursor, not a reopened path.
         self.fd_paths = {}
         self.dir_iters = {}
         self.dir_pending = {}
+        self.dir_errors = {}
         self.syscalls = {
             "read": self._sys_read,
             "write": self._sys_write,
@@ -191,6 +191,7 @@ class Interp:
             "monotonic_ns": self._sys_monotonic_ns,
             "open_append": self._sys_open_append,
             "sleep_ms": self._sys_sleep_ms,
+            "open_dir": self._sys_open_dir,
         }
 
     # --- syscalls: really executed, not simulated ---
@@ -260,6 +261,20 @@ class Interp:
         try:
             name = self.mem.cstr(path)
             fd = os.open(name, flags, 0o644)
+            self.fd_paths[fd] = name
+            return fd
+        except OSError as e:
+            return -e.errno
+
+    def _sys_open_dir(self, path: int) -> int:
+        # Do not emulate a Windows directory HANDLE by reopening a name:
+        # that changes which object is enumerated in a rename race.
+        if os.name == "nt" or os.scandir not in os.supports_fd:
+            return -38                       # ENOSYS, normalized
+        try:
+            name = self.mem.cstr(path)
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            fd = os.open(name, flags)
             self.fd_paths[fd] = name
             return fd
         except OSError as e:
@@ -435,11 +450,18 @@ class Interp:
 
     def _sys_close(self, fd: int) -> int:
         self.fd_paths.pop(fd, None)
-        self.dir_iters.pop(fd, None)
+        entries = self.dir_iters.pop(fd, None)
         self.dir_pending.pop(fd, None)
+        self.dir_errors.pop(fd, None)
+        error = 0
+        if entries is not None:
+            try:
+                entries.close()
+            except OSError as e:
+                error = -e.errno
         try:
             os.close(fd)
-            return 0
+            return error
         except OSError as e:
             return -e.errno
 
@@ -458,13 +480,14 @@ class Interp:
             return -14                       # EFAULT
         if cap <= 0:
             return 0
+        if os.name == "nt" or os.scandir not in os.supports_fd:
+            return -38                       # ENOSYS, normalized
+        if fd in self.dir_errors:
+            return self.dir_errors[fd]
         it = self.dir_iters.get(fd)
         if it is None:
-            path = self.fd_paths.get(fd)
-            if path is None:
-                return -9                    # EBADF
             try:
-                it = iter(os.scandir(path))
+                it = os.scandir(fd)
             except OSError as e:
                 return -e.errno
             self.dir_iters[fd] = it
@@ -478,14 +501,16 @@ class Interp:
                 except StopIteration:
                     return out
                 except OSError as e:
-                    return -e.errno if out == 0 else out
-            raw = ent.name.encode("utf-8", "surrogateescape")
+                    self.dir_errors[fd] = -e.errno
+                    return out if out else -e.errno
+            raw = os.fsencode(ent.name)
             if len(raw) > 255:
-                raw = raw[:255]
+                self.dir_pending[fd] = ent
+                return out if out else -36  # packed name exceeds a u8 width
             rec = 3 + len(raw)
             if out + rec > cap:
                 self.dir_pending[fd] = ent
-                break
+                return out if out else -errno.EINVAL
             kind = 0
             try:
                 if ent.is_dir(follow_symlinks=False):

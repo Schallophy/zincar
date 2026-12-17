@@ -408,10 +408,15 @@ backend copies the four fields out of its own target structure (Linux `stat`, Da
 
 ## 13. Directory listing (`lib/dir.zcr`)
 
-`dr_init(h, path, buf)` opens the directory and stores fd/buffer/capacity in the caller's 48-byte
+`dr_init(h, path, buf)` uses `sys_open_dir` and stores fd/buffer/capacity in the caller's 48-byte
 handle; `dr_next` refills through `sys_getdents` when the buffer is exhausted and walks the packed
 `[namelen][type][name][NUL]` stream. `dr_name` and `dr_type` describe the current entry, `dr_name_is`
 compares its name, and `dr_close_raw` clears the recorded handle before closing the fd.
+The packed name field is one byte long. An unrepresentably long name is an
+explicit `-36` error, not a truncated entry; on native Darwin, treat
+such a failed batch as terminal. A regular file or a final link is
+rejected at directory-open. Ordinary file open does not change.
+
 `dr_close` is an unsafe legacy alias. The state is not an opaque owner and its bytes can encode
 arbitrary addresses or handles, so **all** these operations require an explicit unsafe context in
 checked code, even though they accept slices. Treat the state as unique storage; do not edit or
