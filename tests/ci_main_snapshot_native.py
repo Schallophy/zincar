@@ -75,14 +75,15 @@ def copy_source(source, dest):
     return dest
 
 
-def load_pair(folder):
-    return {name: (folder / name).read_bytes() for name in ("compiler", "assembler")}
+def load_pair(folder, *, runner=False):
+    names = ("compiler", "assembler", "runner") if runner else ("compiler", "assembler")
+    return {name: (folder / name).read_bytes() for name in names}
 
 
-def audit_receipt(directory, target, merge, pair):
+def audit_receipt(directory, target, merge, pair, *, windows_contract=False):
     folder = directory / (target + "-" + merge)
     folder.mkdir(exist_ok=False)
-    value = {"target": target, "merge": merge, "role": "anchored-current-pair",
+    value = {"target": target, "merge": merge, "role": "windows-current-three-tools" if windows_contract else "anchored-current-pair",
              "tools": {name: hashlib.sha256(blob).hexdigest() for name, blob in sorted(pair.items())}}
     for name, blob in pair.items():
         (folder / name).write_bytes(blob)
@@ -91,15 +92,18 @@ def audit_receipt(directory, target, merge, pair):
     return folder
 
 
-def verified_receipt(folder, target, expected_merge):
+def verified_receipt(folder, target, expected_merge, *, windows_contract=False):
+    role = "windows-current-three-tools" if windows_contract else "anchored-current-pair"
+    if windows_contract and target != "windows-x86_64":
+        raise ValueError("three-tool receipt only supports native Windows x64")
     data = json.loads((folder / "receipt.json").read_text(encoding="ascii"))
     if (not isinstance(data, dict) or set(data) != {"target", "merge", "role", "tools"}
             or data["target"] != target or data["merge"] != expected_merge
             or not isinstance(expected_merge, str) or not SNAP["SHA"].fullmatch(expected_merge)
             or folder.name != target + "-" + expected_merge
-            or data["role"] != "anchored-current-pair"):
+            or data["role"] != role):
         raise ValueError("wrong source, host, or role in the same-run receipt namespace")
-    pair = load_pair(folder)
+    pair = load_pair(folder, runner=windows_contract)
     if {name: hashlib.sha256(raw).hexdigest() for name, raw in pair.items()} != data["tools"]:
         raise ValueError("same-run compiler or assembler receipt changed before consumption")
     return pair
@@ -179,8 +183,17 @@ def executable(path, data):
     path.chmod(0o755)
 
 
-def install_pair(source, target, receipt, merge):
-    pair = verified_receipt(receipt, target, merge)
+def windows_runner(source):
+    with tempfile.TemporaryDirectory(prefix="zincar-snapshot-jit-") as tmp:
+        work = Path(tmp).resolve(strict=True)
+        (work / "bin").mkdir()
+        (work / "tools").mkdir()
+        shutil.copy2(source / "tools/jit_windows.c", work / "tools/jit_windows.c")
+        return runpy.run_path(str(source / "tools/bootstrap.py"))["build_windows_jit"](work)
+
+
+def install_pair(source, target, receipt, merge, *, windows_contract=False):
+    pair = verified_receipt(receipt, target, merge, windows_contract=windows_contract)
     if target == "windows-x86_64":
         # As in windows_bootstrap, resolve the clean source root before
         # deriving the cache path. A runner TEMP can use an 8.3 spelling.
@@ -190,16 +203,12 @@ def install_pair(source, target, receipt, merge):
     if cache.exists():
         raise ValueError("installation candidate must start without a cache")
     if target == "windows-x86_64":
-        with tempfile.TemporaryDirectory(prefix="zincar-snapshot-jit-") as tmp:
-            work = Path(tmp)
-            (work / "bin").mkdir()
-            (work / "tools").mkdir()
-            shutil.copy2(source / "tools/jit_windows.c", work / "tools/jit_windows.c")
-            runner = BOOT["build_windows_jit"](work)
+        runner = pair["runner"] if windows_contract else windows_runner(source)
         # Same production publisher, pointer and generation content checks.
         generation = BOOT["publish_windows"](cache / "windows-x86_64", pair["compiler"], pair["assembler"], runner)
         if ((generation / "zincar1.exe").read_bytes() != pair["compiler"]
-                or (generation / "zincar-as.exe").read_bytes() != pair["assembler"]):
+                or (generation / "zincar-as.exe").read_bytes() != pair["assembler"]
+                or (generation / "zincar-jit.exe").read_bytes() != runner):
             raise ValueError("Windows publisher did not install the exact receipt")
     else:
         cache.mkdir()
@@ -229,12 +238,14 @@ def install_pair(source, target, receipt, merge):
             runpy.run_path(str(source / "tools/jit_linux.py"))["write_manifest"](source, cache)
 
 
-def installed(source, target, receipt=None, merge=None):
-    override = (lambda path: install_pair(path, target, receipt, merge)) if receipt is not None else None
+def installed(source, target, receipt=None, merge=None, *, windows_lane="full"):
+    override = (lambda path: install_pair(path, target, receipt, merge,
+                                          windows_contract=windows_lane != "full")) if receipt is not None else None
     if target == "windows-x86_64":
         window = runpy.run_path(str(ROOT / "tests/windows_install.py"))
         class Publication(window["Publication"]):
             source_root = source
+            contract_lane = windows_lane
 
             def first_install(self, path, command):
                 if override:
@@ -242,8 +253,10 @@ def installed(source, target, receipt=None, merge=None):
                 else:
                     super().first_install(path, command)
         # Keep portable publication and selector tests as well as actual native recovery.
+        cases = ((window["ToolHandoff"], window["CorePaths"], Publication) if windows_lane != "native"
+                 else (Publication,))
         suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls)
-                                   for cls in (window["ToolHandoff"], window["CorePaths"], Publication))
+                                   for cls in cases)
         old = os.environ.get("ZINCAR_TEST_COFF")
         try:
             os.environ["ZINCAR_TEST_COFF"] = "1"
@@ -317,14 +330,60 @@ def strict(source, target, receipt=None, merge=None):
           "(independent trust suites retained in cold comparator)", flush=True)
 
 
+def windows_worker(argv):
+    if sys.platform != "win32" or BOOT["host_target"]() != "windows-x86_64":
+        raise ValueError("Windows worker requires a native Windows x64 host")
+    if sys.stdin.buffer.readline(5) != b"RUN\n":
+        raise ValueError("Windows worker did not receive its isolated-job handshake")
+    role, source, receipt, merge = argv
+    if role not in ("core", "native"):
+        raise ValueError(f"unknown Windows contract lane: {role}")
+    SNAP["ensure_clean"](Path(source), merge)
+    installed(Path(source), "windows-x86_64", Path(receipt), merge, windows_lane=role)
+    return 0
+
+
+def windows_comparison(tested, lane, target, route, merge, receipt, cold):
+    workers = runpy.run_path(str(ROOT / "tests/ci_snapshot_windows_workers.py"))
+    runner = timed(target, route, "snapshot", "runner-build", lambda: windows_runner(tested))
+    independent = timed(target, route, "control", "runner-oracle", lambda: windows_runner(tested))
+    if runner != independent:
+        raise ValueError("Windows JIT launcher differs between independent exact-source builds")
+    current = load_pair(receipt)
+    if current != load_pair(cold):
+        raise ValueError("Windows compiler/assembler do not match the independent cold pair")
+    folder = lane / "verified-three-tools"
+    folder.mkdir()
+    receipt = audit_receipt(folder, target, merge, dict(current, runner=runner), windows_contract=True)
+    del current, runner, independent
+    order = (False, True) if route == "direct" else (True, False)
+    for parallel in order:
+        arm = "windows-concurrent" if parallel else "windows-serial"
+        spans, seconds = workers["run_lanes"](Path(__file__).resolve(), tested, lane / arm,
+                                              receipt, merge, parallel)
+        for role, (_, elapsed) in spans.items():
+            print(f"SNAPSHOT AB target={target} route={route} arm={arm} phase={role} seconds={elapsed:.3f}", flush=True)
+        print(f"SNAPSHOT AB target={target} route={route} arm={arm} phase=downstream-total seconds={seconds:.3f}", flush=True)
+    # Full original source install, native tests and genuine recovery. This is
+    # intentionally not the same reduced timing window as either active arm.
+    timed(target, route, "windows-full-control", "install-contract-and-recovery",
+          lambda: installed(copy_source(tested, lane / "windows-full-control"), target))
+
+
 def main(argv):
+    if argv[:1] == ["--windows-lane"]:
+        return windows_worker(argv[1:])
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base-checkout", required=True, type=Path)
     p.add_argument("--base", required=True)
     p.add_argument("--target", required=True, choices=sorted(TARGETS))
     p.add_argument("--routes", choices=("direct", "rebuild", "both"), default="both")
+    p.add_argument("--compare-windows-contracts", action="store_true",
+                   help="native Windows paired active contract plus separately reported full recovery")
     args = p.parse_args(argv)
     target = args.target
+    if args.compare_windows_contracts and target != "windows-x86_64":
+        p.error("Windows contract comparison requires --target=windows-x86_64")
     if target != BOOT["host_target"]():
         raise ValueError("the supervised pilot must execute on the requested native host")
     source = args.base_checkout.resolve()
@@ -359,6 +418,9 @@ def main(argv):
                 goldens = timed(target, route, "shared", "synthetic-strict-oracles", lambda: synthetic_oracles(
                     tested, lane, target, merge, cold))
             SNAP["ensure_clean"](tested, merge)
+            if args.compare_windows_contracts:
+                windows_comparison(tested, lane, target, route, merge, receipt, cold)
+                continue
             # Reversed ordering on the second workload to reveal gross warm-up bias.
             for arm in ("cold", "snapshot") if route == "direct" else ("snapshot", "cold"):
                 started = perf_counter()
