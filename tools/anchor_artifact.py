@@ -1,0 +1,332 @@
+"""Prepare or verify a pinned, host-native frozen bootstrap artifact.
+
+The directory is not an authority. The verifier must get the manifest SHA-256
+from trusted base configuration, not from the producer's artifact directory or
+PR-controlled metadata. No archive is unpacked.
+"""
+import argparse
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BOOT = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
+AUDIT = runpy.run_path(str(ROOT / "tools/anchor_audit.py"))
+PY = [sys.executable, "-I", "-B", "-S", "-X", "utf8"]
+TARGETS = {"linux-x86_64", "macos-aarch64", "windows-x86_64"}
+GATES = ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py")
+OLD = "2026.12.16-af4dba5"
+DYNAMIC = "2026.12.17-4a819fd"
+MAX_TOOL = 16 * 1024 * 1024
+MAX_MANIFEST = 128 * 1024
+DIGEST = re.compile(r"[a-f0-9]{64}")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def json_bytes(data):
+    return (json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            + "\n").encode("ascii")
+
+
+def normal_entry(path, want):
+    info = path.lstat()
+    if (not want(info.st_mode) or
+            getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+        raise ValueError(f"expected a regular artifact entry: {path}")
+    return info
+
+
+def read_regular(path, maximum):
+    info = normal_entry(path, stat.S_ISREG)
+    if not 0 < info.st_size <= maximum:
+        raise ValueError(f"invalid size for {path.name}")
+    # Copy verified bytes to a private stage; never execute a path under the
+    # artifact directory. O_NOFOLLOW also closes a leaf symlink race on POSIX.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError(f"expected a regular file: {path.name}")
+        data = stream.read(maximum + 1)
+    if len(data) != info.st_size or len(data) > maximum:
+        raise ValueError(f"artifact size changed: {path.name}")
+    return data
+
+
+def tool_names(target):
+    ext = ".exe" if target == "windows-x86_64" else ""
+    return tuple(name + ext for name in ("compiler", "assembler", "predecessor"))
+
+
+def identity(work, target):
+    """The source-only recipe, including every text input to the frozen chain."""
+    chain = AUDIT["verify"](work)
+    if [row["name"] for row in chain[-2:]] != [OLD, DYNAMIC]:
+        raise ValueError("artifact v1 requires the last two anchors to be the token transition")
+    inputs = [work / name for name in (
+        "bootstrap.lock", "tools/bootstrap_seed.json", "tools/bootstrap_anchors.json",
+        "tools/bootstrap.py", "tools/anchor_audit.py", "tools/anchor_artifact.py",
+        "tools/tool_policy.py", "tests/bootstrap_token_anchor.py",
+        "compiler/limits.zcr", "examples/hello.zcr", "bin/zincar", "zincarc",
+    )]
+    for folder in ("asm0", "cc", "ir", "limits"):
+        inputs.extend((work / folder).rglob("*.py"))
+    for folder in ("rt", "seed"):
+        inputs.extend((work / folder).rglob("*.zcr"))
+    if target == "windows-x86_64":
+        inputs.extend((work / "tools" / name
+                       for name in ("windows_cold.py", "windows_bridge.cas")))
+    hashes = {}
+    for path in inputs:
+        if path.resolve() != path:
+            raise ValueError(f"unexpected recipe symlink: {path}")
+        hashes[path.relative_to(work).as_posix()] = sha(read_regular(path, MAX_TOOL))
+    return {"format": "zincar-frozen-anchor-v1", "target": target,
+            "chain": chain, "recipe": hashes}
+
+
+def environment(target, work):
+    if target == "windows-x86_64":
+        system = Path(os.environ["SystemRoot"])
+        sys32 = system / "System32"
+        return {"SystemRoot": str(system), "PATH": str(sys32),
+                "COMSPEC": str(sys32 / "cmd.exe"),
+                "TEMP": str(work), "TMP": str(work)}
+    return {"PY": sys.executable, "PATH": os.defpath, "PYTHONNOUSERSITE": "1",
+            "PYTHONDONTWRITEBYTECODE": "1"}
+
+
+def stage(work, target, sources):
+    BOOT["stage_sources"](work, windows=target == "windows-x86_64", source_root=sources)
+    # This code comes from the verifier checkout; never import its counterpart
+    # from an untrusted PR for artifact authorization.
+    shutil.copyfile(__file__, work / "tools/anchor_artifact.py")
+    return identity(work, target)
+
+
+def metadata(path, target, source_identity, trusted_sha):
+    normal_entry(path, stat.S_ISDIR)
+    names = tool_names(target)
+    if {p.name for p in path.iterdir()} != {"manifest.json", *names}:
+        raise ValueError("unexpected file inventory in anchor artifact")
+    raw = read_regular(path / "manifest.json", MAX_MANIFEST)
+    if sha(raw) != trusted_sha:
+        raise ValueError("anchor manifest does not match the trusted pin")
+    manifest = json.loads(raw)
+    if not isinstance(manifest, dict) or json_bytes(manifest) != raw:
+        raise ValueError("invalid canonical anchor manifest")
+    pinned = manifest.pop("tools", None)
+    if manifest != source_identity or not isinstance(pinned, dict) or set(pinned) != set(names):
+        raise ValueError("anchor source recipe, target, or tool inventory mismatch")
+    if not all(isinstance(v, str) and DIGEST.fullmatch(v) for v in pinned.values()):
+        raise ValueError("invalid anchor tool digest")
+    verified = {}
+    for name in names:
+        data = read_regular(path / name, MAX_TOOL)
+        if sha(data) != pinned[name]:
+            raise ValueError(f"anchor tool digest mismatch: {name}")
+        verified[name] = data
+    return verified
+
+
+def bundle_dir(work, target):
+    # Worker output or exclusively parent-verified/cache-free inputs.
+    return work / "frozen-tools", tool_names(target)
+
+
+def worker(work, mode, target):
+    if not work.name.startswith("zincar-cold-") or (work / ".git").exists():
+        raise ValueError("anchor worker must use a private source-only staging directory")
+    folder, names = bundle_dir(work, target)
+    windows = target == "windows-x86_64"
+    win = runpy.run_path(str(work / "tools/windows_cold.py")) if windows else None
+    tools = None
+    if not windows:
+        tools = runpy.run_path(str(work / "bin/zincar"))["Tools"](target, "anchor")
+    if mode == "build-frozen":
+        if windows:
+            pair = win["frozen"]()
+            older = work / "stages" / OLD / "main.exe"
+        else:
+            pair = tools.ensure_anchor()
+            older = work / ".build/anchor" / OLD / "zincar1"
+        folder.mkdir()
+        for source, name in zip((*pair, older), names):
+            shutil.copyfile(source, folder / name)
+    elif mode == "verify-current":
+        compiler, assembler, predecessor = (folder / name for name in names)
+        if windows:
+            # Existing full Windows current-tool native checks and policy gates.
+            win["verify_current"]((compiler, assembler), predecessor)
+            pair = (work / "bin/zincar1.exe", work / "bin/zincar-as.exe")
+        else:
+            pair = verify_posix(work, target, tools, compiler, assembler, predecessor)
+        receipt = work / "current-receipt"
+        receipt.mkdir()
+        BOOT["copy_current"](receipt, *pair)
+    else:
+        raise ValueError("unknown staged worker phase")
+
+
+def verify_posix(work, target, tools, compiler, assembler, predecessor):
+    tag = "--target=" + target
+    test = work / ".build/test"
+    test.mkdir(parents=True)
+    if tools.build_test_tools(str(compiler), str(assembler), tools.anchor_label()) != 0:
+        raise ValueError("could not reconstruct PR compiler and assembler")
+    compiler1, assembler1 = test / "zincar1", test / "zincar-as"
+
+    def run(argv, status=0):
+        p = subprocess.run(argv, cwd=work, capture_output=True, timeout=120)
+        if p.returncode != status or p.stderr:
+            raise ValueError(f"{argv}: expected exit {status}; got {p.returncode}: {p.stderr[-1200:]!r}")
+        return p.stdout
+
+    def compile_file(build_with, source, output, flags=()):
+        cas = output.with_suffix(".s")
+        code = run([build_with, source, tag, *flags])
+        cas.write_bytes(code)
+        data = run([assembler1, cas, tag])
+        output.write_bytes(data)
+        output.chmod(0o700)
+        return code, data
+
+    stack = runpy.run_path(str(work / "tools/tool_policy.py"))["COMPILER_STACK"]
+    compiler2, compiler3 = test / "zincar2", test / "zincar3"
+    a, second = compile_file(compiler1, "compiler/main.zcr", compiler2, [stack])
+    b, third = compile_file(compiler2, "compiler/main.zcr", compiler3, [stack])
+    if not second or second != third or second != compiler1.read_bytes() or a != b:
+        raise ValueError("current-tool generations do not converge")
+    for source, want in (("examples/fib.zcr", 55), ("examples/samples.zcr", 42),
+                         ("examples/result.zcr", 42)):
+        probe = test / "probe"
+        compile_file(compiler3, source, probe)
+        run([probe], status=want)
+    token = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
+    token["verify"](work, target, predecessor, compiler, assembler)
+    for gate in GATES:
+        subprocess.run([*PY, "tools/" + gate, target, compiler3, assembler1],
+                       cwd=work, check=True)
+    print("FAST TRUST PASS: current three-generation convergence and native gates", flush=True)
+    return compiler3, assembler1
+
+
+@contextmanager
+def isolated_process(work, target):
+    cwd = Path.cwd()
+    saved = os.environ.copy()
+    env = environment(target, work)
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        os.chdir(work)
+        yield
+    finally:
+        os.chdir(cwd)
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def invoke_worker(work, target, mode):
+    with isolated_process(work, target):
+        worker(work, mode, target)
+
+
+def produce(artifact, sources, target):
+    if artifact.is_relative_to(sources):
+        raise ValueError("store anchor artifacts outside the source checkout")
+    with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
+        work = Path(tmp).resolve()
+        source = stage(work, target, sources)
+        invoke_worker(work, target, "build-frozen")
+        folder, names = bundle_dir(work, target)
+        data = {name: read_regular(folder / name, MAX_TOOL) for name in names}
+        manifest = json_bytes({**source, "tools": {name: sha(raw) for name, raw in data.items()}})
+        artifact.mkdir()
+        for name, raw in data.items():
+            (artifact / name).write_bytes(raw)
+        (artifact / "manifest.json").write_bytes(manifest)
+    print("Candidate manifest SHA-256 (approve/pin separately): " + sha(manifest), flush=True)
+
+
+def cold(sources, target, result=None):
+    AUDIT["verify"](sources)
+    if target == "windows-x86_64":
+        return BOOT["windows_bootstrap"](False, source_root=sources, result=result)
+    return BOOT["cold_bootstrap"](target, source_root=sources, result=result)
+
+
+def verify(artifact, sources, target, expected, compare):
+    if not DIGEST.fullmatch(expected):
+        raise ValueError("supply an authoritative lowercase SHA-256 manifest pin")
+    if not os.path.lexists(artifact):
+        print("Frozen artifact missing; using the normal source-only cold bootstrap", flush=True)
+        return cold(sources, target)
+    with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
+        work = Path(tmp).resolve()
+        source = stage(work, target, sources)
+        verified = metadata(artifact, target, source, expected)
+        directory, _ = bundle_dir(work, target)
+        directory.mkdir(mode=0o700)
+        for name, data in verified.items():
+            path = directory / name
+            path.write_bytes(data)
+            path.chmod(0o700)
+        invoke_worker(work, target, "verify-current")
+        receipt = work / "current-receipt"
+        names = ("compiler", "assembler")
+        for name in names:
+            print(f"Current {name} SHA-256: {sha((receipt / name).read_bytes())}", flush=True)
+        if compare:
+            check = work / "independent-cold-receipt"
+            check.mkdir()
+            cold(sources, target, result=check)
+            for name in names:
+                if (receipt / name).read_bytes() != (check / name).read_bytes():
+                    raise ValueError(f"fast/cold current {name} bytes differ")
+            print("FAST/COLD EXACT MATCH: current compiler and assembler", flush=True)
+    return 0
+
+
+def main(argv):
+    target = BOOT["host_target"]()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-root", type=Path, default=ROOT,
+                        help="source tree to consume from the trusted verifier checkout")
+    subs = parser.add_subparsers(dest="command", required=True)
+    for name in ("produce", "verify"):
+        sub = subs.add_parser(name)
+        sub.add_argument("artifact", type=Path)
+        if name == "verify":
+            sub.add_argument("--manifest-sha256", required=True)
+            sub.add_argument("--compare-cold", action="store_true")
+    args = parser.parse_args(argv)
+    if target not in TARGETS:
+        raise ValueError("anchor artifact mode requires one of the three native CI hosts")
+    sources = args.source_root.resolve(strict=True)
+    artifact = args.artifact.parent.resolve() / args.artifact.name
+    if args.command == "produce":
+        if os.path.lexists(artifact):
+            raise ValueError(f"refusing to replace artifact: {artifact}")
+        produce(artifact, sources, target)
+        return 0
+    return verify(artifact, sources, target, args.manifest_sha256, args.compare_cold)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f"anchor artifact: {exc}")
