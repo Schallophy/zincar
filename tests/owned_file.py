@@ -1,0 +1,148 @@
+"""Focused native and injected IR checks for the checked local File owner."""
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+# Keep interpreter fault injection out of the test driver's import graph.
+MODEL = r"""
+import importlib
+import sys
+sys.path.insert(0, sys.argv[1])
+Interp = importlib.import_module("ir.interp").Interp
+parse = importlib.import_module("ir.model").parse
+ir = sys.stdin.read()
+runner = Interp(parse(ir))
+events = []
+opened = iter((4, 4, 5, -2, 6, 7, 8, 9))  # close fails, yet that number is reused
+runner.syscalls["open"] = lambda *a: next(opened)
+def close(fd):
+    events.append(fd)
+    return -4 if len(events) == 1 else 0
+runner.syscalls["close"] = close
+runner.syscalls["read"] = lambda *a: (_ for _ in ()).throw(AssertionError("unexpected read"))
+runner.syscalls["write"] = lambda fd, ptr, size: events.append("D") or size
+assert runner.call("main", []) == 42
+assert events == [4, "D", 5, 4, 6, 8, 7, 9], events
+"""
+
+def check_native():
+    import resource  # POSIX-only descriptor ceiling; portable checks run below.
+    cli = ROOT / "bin/zincar"
+    with TemporaryDirectory(prefix="zincar-local-file-") as d:
+        work = Path(d)
+        a, b = work / "a", work / "b"
+        a.write_bytes(b"*")
+        b.write_bytes(b"skip")
+        exe = work / "owned"
+        for flags in ([], ["--opt"]):
+            subprocess.run([cli, "build", ROOT / "tests/fixtures/owned-file.zcr",
+                            "--safe", *flags, "-o", exe], check=True)
+            got = subprocess.run([exe, a, b], capture_output=True)
+            assert (got.returncode, got.stdout, got.stderr) == (42, b"D", b""), got
+        stress = work / "reuse.zcr"
+        stress.write_text('''import "std:args";
+fn probe(path:str) i64 {
+    let file = file_open_read(path);
+    return file_status(file);
+}
+fn main() i64 {
+    for (var i = 0; i < 100; i = i + 1) {
+        if (probe(args::get(1)) != 0) { return 7; }
+    }
+    return 42;
+}
+''')
+        reuse = work / "reuse"
+        subprocess.run([cli, "build", stress, "--safe", "-o", reuse], check=True)
+        def small_limit():
+            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            resource.setrlimit(resource.RLIMIT_NOFILE, (24, hard))
+        got = subprocess.run([reuse, a], preexec_fn=small_limit, capture_output=True)
+        assert got.returncode == 42, got
+        payload = bytes(range(256)) * 100
+        a.write_bytes(payload)
+        for name in ("file-copy", "file-read-all"):
+            example = work / name
+            subprocess.run([cli, "build", ROOT / "examples" / (name + ".zcr"),
+                            "--safe", "--opt", "-o", example], check=True)
+            got = subprocess.run([example, a], capture_output=True)
+            assert (got.returncode, got.stdout, got.stderr) == (0, payload, b""), got
+
+
+
+def exercise(compiler, root, target, *, env=None):
+    with TemporaryDirectory(prefix="owned-file-", dir=root) as d:
+        fixture = Path(d) / "fixture.zcr"
+        fixture.write_text('''import "std:result";
+import "std:io";
+fn mark() i64 { return io::write_text(io::STDOUT, "D"); }
+fn early() result::Result<i64,i64> {
+    let one = file_open_read("one");
+    let two = file_open_read("two");
+    let bad = file_open_read("missing");
+    var byte:[1]u8 = [];
+    if (file_status(bad) != -2 || file_read(bad, view_mut(byte)) != -2) {
+        return result::Result<i64,i64>.Err(8);
+    }
+    if (file_read(two, view_mut(byte)[0..0]) != 0) {
+        return result::Result<i64,i64>.Err(9);
+    }
+    defer mark();
+    let nope = result::Result<i64,i64>.Err(3)?;
+    return result::Result<i64,i64>.Ok(nope);
+}
+fn plain(flag:i64) i64 {
+    let first = file_open_read("one");
+    if (flag) { return 42; }
+    let second = file_open_read("two");
+    return 42;
+}
+fn implicit() {
+    let file = file_open_read("implicit");
+}
+fn main() i64 {
+    let once = file_open_read("explicit");
+    file_close(once);
+    let result = early();
+    if (plain(1) != 42 || plain(0) != 42) { return 5; }
+    implicit();
+    match (result) { case Err(n) { return 39 + n; } case Ok(_) { return 5; } }
+}
+''', encoding="ascii")
+        options = [] if target is None else ["--target=" + target]
+        command = [compiler, fixture.relative_to(root).as_posix(), "--emit=ir",
+                   "--stdlib-root=" + (root / "lib").as_posix(), *options]
+        ir = subprocess.check_output([*command, "--safe"], cwd=root, env=env, text=True, timeout=60)
+        subprocess.run([sys.executable, "-I", "-B", "-c", MODEL, str(ROOT)],
+                       input=ir, cwd=root, env=env, text=True, check=True, timeout=20)
+        for tail, diag in (
+            ("file_close(f); file_close(f);", "after close"),
+            ("file_close(f); return file_status(f);", "after close"),
+            ("file_close(f); var b:[1]u8=[]; return file_read(f, view_mut(b));", "after close"),
+            ("let other = f;", "file owner cannot be copied"),
+            ("return f;", "file owner cannot be copied"),
+            ("return sink(f);", "file owner cannot be copied"),
+            ("f = f;", "file owner cannot be copied"),
+            ("return file_close(f);", "file_close must be a direct statement"),
+        ):
+            fixture.write_text(
+                'fn sink(x:i64) i64 { return x; }\n'
+                'fn main() i64 { let f = file_open_read("one"); ' + tail + ' return 42; }',
+                encoding="ascii")
+            got = subprocess.run([*command, "--safe"], cwd=root, env=env,
+                                 capture_output=True, text=True, timeout=60)
+            assert (got.returncode, got.stdout) == (1, "") and diag in got.stderr, got
+        invalid = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        assert invalid.returncode and "require --safe" in invalid.stderr, invalid
+        print("File owner: early-exit ordering, invalid and zero reads, descriptor recycling, alias rejection PASS",
+              flush=True)
+
+
+if __name__ == "__main__":
+    check_native()
+    exercise(ROOT / ".build/test/zincar1", ROOT, None)
+    print("File owner: native, forward-order user defer, reverse cleanup, recycling and rejection PASS")

@@ -3,6 +3,7 @@
 // helpers only. The variable table holds compile-time location and ownership
 // metadata; none of the private state can be read directly as an expression.
 const OWN_BYTE_TAG = -301;
+const OWN_FILE_TAG = -304;
 const OWN_BYTE_RELEASED = -302;
 const OWN_BYTE_BORROWED = -303;
 const OWN_BYTE_MAX = 9223372036854775807;
@@ -17,13 +18,17 @@ fn owner_op(p, n) {
     if (name_is(p, n, "bytes_clear", 11)) { return 7; }
     if (name_is(p, n, "bytes_release", 13)) { return 8; }
     if (name_is(p, n, "bytes_copy_to", 13)) { return 9; }
+    if (name_is(p, n, "file_open_read", 14)) { return 10; }
+    if (name_is(p, n, "file_status", 11)) { return 11; }
+    if (name_is(p, n, "file_read", 9)) { return 12; }
+    if (name_is(p, n, "file_close", 10)) { return 13; }
     return 0;
 }
 
 fn owner_arity(op) {
     if (op == 1) { return 0; }
     if (op == 6) { return 3; }
-    if (op == 3 || op == 4 || op == 5 || op == 9) { return 2; }
+    if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12) { return 2; }
     return 1;
 }
 
@@ -55,7 +60,7 @@ fn owner_zero(g) { return vnew(g, 0, 0); }
 
 fn owner_outer(g, line) {
     if (get64(g + 56) || get64(g + 80) || get64(g + 232) || get64(g + 136) || get64(g + 288)) {
-        g_fail(g, line, "owned bytes initialization and release require a direct safe function body statement");
+        g_fail(g, line, "owned resource initialization and release require a direct safe function body statement");
     }
     return 0;
 }
@@ -67,7 +72,7 @@ fn gen_owner_init(g, s, call) {
         g_fail(g, line, "declare owned bytes with let name = owned_bytes([limit])");
     }
     let h = get64(g + DEFER_HEAD);
-    if (h && get64(h + 24) != -1) {
+    if (h && get64(h + 24) >= 0) {
         g_fail(g, line, "declare owned bytes before registering defer");
     }
     var limit = OWN_BYTE_MAX;
@@ -83,11 +88,16 @@ fn gen_owner_init(g, s, call) {
     for (var i = 0; i < 3; i = i + 1) { owner_store(g, ptr, i, owner_zero(g)); }
     owner_store(g, ptr, 3, vnew(g, 0, limit));
     declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_BYTE_TAG, ptr);
+    owner_register(g, ptr, h, -1, line);
+    return 0;
+}
+
+fn owner_register(g, ptr, h, kind, line) {
     let node = halloc(GH(g), 48);
     put64(node, h);
     put64(node + 8, 0);
     put64(node + 16, 0);
-    put64(node + 24, -1);
+    put64(node + 24, kind);
     put64(node + 32, ptr);
     put64(node + 40, line);
     put64(g + DEFER_HEAD, node);
@@ -296,6 +306,7 @@ fn owner_args(g, e, op, ptr, res) {
 
 fn gen_owner_call(g, e, op) {
     let line = n_line(e);
+    if (op >= 10) { return gen_file_call(g, e, op); }
     if (op == 1) { g_fail(g, line, "declare owned bytes with let name = owned_bytes([limit])"); }
     if (op == 8) { g_fail(g, line, "bytes_release must be a direct statement"); }
     if (n_kids(e) != owner_arity(op)) { g_fail(g, line, "owned-byte operation argument count mismatch"); }
