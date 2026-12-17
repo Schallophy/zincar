@@ -15,6 +15,15 @@
 #include <wchar.h>
 #include <limits.h>
 
+#ifdef ZINCAR_ARM64_JIT_PROBE
+#if defined(_M_ARM64EC) || (!defined(_M_ARM64) && !defined(__aarch64__))
+#error ARM64 JIT probe requires a native ARM64 runner
+#endif
+#include <fcntl.h>
+#include <io.h>
+#include "jit_windows_arm64.h"
+#endif
+
 #define CAP (16U * 1024U * 1024U)
 #define PAGE_BYTES 4096U
 #define CMD_CAP 32767U
@@ -404,6 +413,105 @@ bad:
     return fail("unexpected Zincar PE image layout, import or relocation");
 }
 
+#ifdef ZINCAR_ARM64_JIT_PROBE
+static int arm64_protect(uint8_t *image, arm64_jit_region r, DWORD protection) {
+    DWORD old;
+    return !r.size || VirtualProtect(image + r.rva, r.size, protection, &old);
+}
+
+static DWORD arm64_execute(const uint8_t *file, size_t size) {
+    arm64_jit_image info;
+    if (!arm64_jit_inspect(file, size, &info))
+        return fail("unexpected Zincar ARM64 PE layout, relocation or unwind metadata");
+    SYSTEM_INFO sys;
+    GetNativeSystemInfo(&sys);
+    if (sys.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_ARM64 ||
+        sys.dwPageSize != ARM64_JIT_PAGE) return fail("requires native Windows ARM64 with 4 KiB pages");
+    uint8_t *m = VirtualAlloc(NULL, info.image, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!m) return fail("cannot allocate ARM64 JIT image");
+    memcpy(m, file, info.headers);
+    arm64_jit_region secs[] = {info.text, info.ro, info.data, info.pdata};
+    for (unsigned i = 0; i < sizeof secs / sizeof *secs; ++i)
+        if (secs[i].size) memcpy(m + secs[i].rva, file + secs[i].raw, secs[i].size);
+    IMAGE_OPTIONAL_HEADER64 imports = {0};
+    imports.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT] =
+        (IMAGE_DATA_DIRECTORY){info.imports, info.import_size};
+    imports.DataDirectory[IMAGE_DIRECTORY_ENTRY_IAT] =
+        (IMAGE_DATA_DIRECTORY){info.iat, info.iat_size};
+    region ro = {info.ro.rva, info.ro.size, info.ro.raw, info.ro.rawsize, 0};
+    DWORD old, result = 1;
+    if (!patch_imports(m, &imports, &ro)) {
+        fail("unexpected Zincar ARM64 PE imports");
+        goto done;
+    }
+    if (!VirtualProtect(m, ARM64_JIT_PAGE, PAGE_READONLY, &old) ||
+        !arm64_protect(m, info.text, PAGE_EXECUTE_READ) ||
+        !arm64_protect(m, info.ro, PAGE_READONLY) ||
+        !arm64_protect(m, info.pdata, PAGE_READONLY) ||
+        !FlushInstructionCache(GetCurrentProcess(), m + info.text.rva, info.text.size)) {
+        fail("cannot finalize ARM64 JIT page permissions");
+        goto done;
+    }
+    PRUNTIME_FUNCTION unwind = (PRUNTIME_FUNCTION)(m + info.pdata.rva);
+    if (!RtlAddFunctionTable(unwind, info.unwind_count, (DWORD64)(uintptr_t)m)) {
+        fail("cannot register ARM64 JIT unwind data");
+        goto done;
+    }
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    text_start = (uintptr_t)(m + info.text.rva);
+    text_end = text_start + info.text.size;
+    void *handler = AddVectoredExceptionHandler(1, script_fault);
+    if (!handler) {
+        fail("cannot install ARM64 JIT fault handler");
+    } else {
+        SetConsoleCtrlHandler(interrupted, TRUE);
+        HANDLE thread = CreateThread(NULL, info.stack, call_entry, m + info.entry,
+                                    STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        result = thread ? wait_status(thread) : fail("cannot create ARM64 script stack");
+        SetConsoleCtrlHandler(interrupted, FALSE);
+        RemoveVectoredExceptionHandler(handler);
+    }
+    RtlDeleteFunctionTable(unwind);
+done:
+    VirtualFree(m, 0, MEM_RELEASE);
+    return result;
+}
+
+/* Private native CI bridge: the harness passes only an independently
+ * compiler-built fixture on stdin, prefixed with its little-endian size.
+ * Preserve the remaining bytes for script stdin. Never part of bin/zincar. */
+static int arm64_probe(int argc, wchar_t **argv) {
+    if (argc < 3 || _setmode(_fileno(stdin), _O_BINARY) < 0) return 2;
+    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    uint8_t header[4];
+    DWORD offset = 0;
+    while (offset < sizeof header) {
+        DWORD n = 0;
+        if (!ReadFile(input, header + offset, (DWORD)sizeof header - offset, &n, NULL) || !n)
+            return fail("incomplete ARM64 fixture header");
+        offset += n;
+    }
+    uint32_t size = arm64_jit_get(header, 4);
+    if (!size || size > ARM64_JIT_CAP) return fail("invalid ARM64 fixture size");
+    uint8_t *image = malloc(size);
+    if (!image) return fail("out of memory");
+    offset = 0;
+    while (offset < size) {
+        DWORD n = 0;
+        if (!ReadFile(input, image + offset, size - offset, &n, NULL) || !n) {
+            free(image);
+            return fail("incomplete ARM64 fixture image");
+        }
+        offset += n;
+    }
+    script_command = quote(argv + 2);
+    DWORD result = script_command ? arm64_execute(image, size) : fail("script arguments are too long");
+    free(script_command);
+    free(image);
+    return (int)result;
+}
+#endif
+
 /* Only explicit --native writes an executable. It remains useful when the
  * normal platform loader or stack guard is desired. */
 static DWORD execute_native(const uint8_t *file, size_t size, wchar_t **args) {
@@ -439,6 +547,11 @@ static DWORD execute_native(const uint8_t *file, size_t size, wchar_t **args) {
 }
 
 int wmain(int argc, wchar_t **argv) {
+#ifdef ZINCAR_ARM64_JIT_PROBE
+    if (argc >= 2 && !wcscmp(argv[1], L"--arm64-image-probe"))
+        return arm64_probe(argc, argv);
+    return 2;
+#endif
     /* The pinned kit paths are prepended by zincar.cmd. The original "run"
      * token remains in %*, avoiding lossy batch argument reconstruction. */
     if (argc < 6 || wcscmp(argv[4], L"run")) goto usage;
