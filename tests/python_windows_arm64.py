@@ -78,7 +78,16 @@ def main():
         assert b".seh_proc cfn_sum10" in asm and b"bl zcr_stack_probe" in asm
         assert b"enter zcr_windows_start" in asm
         toy = work / "entry.zcr"
-        toy.write_text("fn main() { return 42; }\n", encoding="ascii")
+        # The source is outside the checkout, with relative nested includes
+        # and spaces in directory names. A lost parent path is not masked by cwd.
+        included = work / "with space" / "sub"
+        included.mkdir(parents=True)
+        (work / "helper.zcr").write_text("fn answer() { return 42; }\n", encoding="ascii")
+        (included / "sibling.zcr").write_text(
+            'include "../../helper.zcr";\n', encoding="ascii")
+        toy.write_text('include "with space/sub/sibling.zcr";\n'
+                       'fn main() { return answer(); }\n', encoding="utf-8")
+        assert b"fn answer" in build(toy, TARGET, "--emit=ir").stdout
         bad = work / "invalid.zcr"
         bad.write_text("fn main(a,b,c) { return 0; }\n", encoding="ascii")
         assert b"entry point supports main with 0, 1 or 2 parameters" in build(
