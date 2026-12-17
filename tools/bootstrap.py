@@ -64,7 +64,7 @@ def stage_sources(work, windows=False):
     root = Path(ROOT).resolve()
     files = [root / name for name in (
         "tools/tool_policy.py",
-        "tools/jit_tools.py",
+        "tools/jit_tools.py", "tools/jit_linux.py",
         "bin/zincar", "zincarc", "bootstrap.lock", "tools/bootstrap.py", "tools/capacity_gate.py",
         "tools/anchor_audit.py", "tools/bootstrap_anchors.json", "tools/bootstrap_seed.json", "tests/bootstrap_token_anchor.py",
         "tools/mkexe.zcr", "tools/sha256.zcr", "tools/stack_gate.py", "tools/frame_gate.py", "tools/guard_gate.py", "tests/bootstrap.zcr",
@@ -346,9 +346,13 @@ def main(argv):
         shutil.copy(os.path.join(out, "zincar-as"), asm)
         os.chmod(asm, 0o755)
         print("Installed to %s / %s" % (c1, asm))
-        if target == "macos-aarch64":
+        if target in ("linux-x86_64", "macos-aarch64"):
             try:
-                install_jit_tools(ROOT, target, c1, asm)
+                if target == "linux-x86_64":
+                    linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
+                    linux_jit["write_manifest"](ROOT, Path(c1).parent)
+                else:
+                    install_jit_tools(ROOT, target, c1, asm)
             except (OSError, RuntimeError) as exc:
                 sys.stderr.write("bootstrap --install failed: %s\n" % exc)
                 return 1

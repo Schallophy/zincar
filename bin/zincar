@@ -3,7 +3,7 @@
 #
 #     zincar <file.zcr> [-o out]
 #     zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=llvm]
-#     zincar run   [file] [--opt] [--safe] -- [args...]   (single-file JIT, macOS arm64)
+#     zincar run   [file] [--opt] [--safe] -- [args...]   (single-file JIT, Linux x86-64 or macOS arm64)
 #     zincar run --native [file] [--target=T] [--opt] -- [args...]  (legacy native build+exec)
 #     zincar check [file] [--target=T] [--safe]
 #     zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list]
@@ -56,7 +56,7 @@ def usage(success=False):
     stream.write(
         "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
-        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on macOS arm64; writes no cache)\n"
+        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64 or macOS arm64; writes no cache)\n"
         "       zincar run --native [file] [--target=T] [--opt] -- [args...]     (legacy native build + exec)\n"
         "       zincar check [file] [--target=T] [--safe]\n"
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
@@ -882,8 +882,8 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
                          "for the legacy native build-and-run\n")
         return 2
     host = host_target()
-    if host != "macos-aarch64":
-        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on macOS arm64 "
+    if host not in ("macos-aarch64", "linux-x86_64"):
+        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on macOS arm64 and Linux x86-64 "
                          "(host %s); use 'zincar run --native %s -- args' for the legacy native build-and-run, "
                          "or 'zincar build' then execute\n" % (host or "unknown", src))
         return 2
@@ -892,19 +892,14 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
                          "use 'zincar run --native' for the legacy native build or 'zincar build --backend=%s'\n"
                          % (backend, backend))
         return 2
-    if target and target != "macos-aarch64":
-        sys.stderr.write("zincar: single-file JIT run targets the host macOS arm64 (got --target=%s); "
-                         "use 'zincar run --native --target=%s ...' for legacy cross/execution\n" % (target, target))
+    if target and target != host:
+        sys.stderr.write("zincar: single-file JIT run targets the host %s (got --target=%s); "
+                         "use 'zincar run --native --target=%s ...' for legacy cross/execution\n" % (host, target, target))
         return 2
     if stack_guard:
         sys.stderr.write("zincar: single-file JIT run does not support --stack-guard; "
                          "use 'zincar run --native --stack-guard ...' for the legacy native path\n")
         return 2
-    jt = jit_tools()
-    installed, err = jt["validate_installed"](ROOT, CACHE)
-    if err is not None:
-        sys.stderr.write("zincar: %s\n" % err)
-        return 1
     flags = []
     if opt:
         flags.append("--opt")
@@ -912,6 +907,19 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
         flags.append("--safe")
     if stack is not None:
         flags.append("--stack=" + stack)
+    if host == "linux-x86_64":
+        if stack == "auto":
+            sys.stderr.write("zincar: single-file JIT run does not support --stack=auto; "
+                             "use zincar run --native --stack=auto for automatic stack sizing\n")
+            return 2
+        import runpy
+        linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
+        return linux_jit["run_single_file"](ROOT, CACHE, src, os.getcwd(), flags, prog_args)
+    jt = jit_tools()
+    installed, err = jt["validate_installed"](ROOT, CACHE)
+    if err is not None:
+        sys.stderr.write("zincar: %s\n" % err)
+        return 1
     run_argv = [installed["runner"], installed["jitc"], src, stdlib_arg(),
                 "--source-cwd=" + os.getcwd()] + flags + ["--"] + prog_args
     child = None

@@ -1,19 +1,23 @@
-# Installed single-file JIT run (macOS arm64)
+# Installed single-file JIT run
 
 ## Command contract
 
-On Apple Silicon macOS after source installation:
+On Apple Silicon macOS and Linux x86-64, after source installation:
 
 ```sh
 python3 tools/bootstrap.py --install
 zincar run ./script.zcr -- arg1 "arg two"
 ```
 
+On Windows x64, install with `python tools/bootstrap.py --install` and run
+`bin\zincar.cmd run script.zcr -- arg1 "arg two"`. See
+[Windows installation and usage](jit-windows.md) for Clang/SDK requirements.
+
 `zincar run <file.zcr> -- [args...]` is **single-file temporary script execution**:
 
-- It compiles the file in memory through the existing frontend/IR and the native AArch64 backend,
-  executes it in an independent child process, and propagates its stdout/stderr, exit code and
-  Ctrl-C behavior.
+- It compiles the file in memory through the existing frontend/IR and the native host
+  backend, executes it in an independent child process, and propagates its stdout/stderr,
+  exit code and Ctrl-C behavior.
 - The toolchain creates or updates no compiler cache, temporary file, or executable. It does not
   touch `.build/` or the working directory at runtime.
 - The script itself is not sandboxed: it may read and write files the user points it at.
@@ -41,10 +45,9 @@ Use `--native` or `build` when you need:
 - cross-target native execution (`--native --target=...`);
 - the old `.build/run/*.mkexe` cache semantics.
 
-On Linux x86-64 and Windows x64 the single-file JIT is not implemented. The default
-`zincar run file.zcr` refuses clearly without writing any cache; use `--native` (where supported)
-or `zincar build` followed by executing the produced binary. Existing Linux/Windows compilation and
-execution suites continue to exercise the native toolchain.
+On Windows, `run --native` uses a temporary executable rather than the POSIX
+`.build/run` cache. The default Windows path maps the Zincar PE image into
+memory and never falls back to an executable file.
 
 The old development-only switches `--jit`, `--no-write` and `prepare-jit` are removed: single-file
 `run` always uses the installed JIT and always writes no toolchain files.
@@ -72,9 +75,38 @@ working-directory and cache permissions. The whole installed tree can be moved t
 keep the checkout sources and installed tools together because validation
 reads those sources. A stripped binary-only distribution is not implemented.
 
-If the platform is not macOS arm64, the tools are missing, a binary is corrupt, or the launcher and
+If the platform is unsupported, the tools are missing, a binary is corrupt, or the launcher and
 installed tools come from different source versions, `run` exits with a clear error and the
 command to reinstall (`python3 tools/bootstrap.py --install`). No write or fallback occurs.
+
+## Linux x86-64 implementation
+
+The POSIX `bin/zincar` is still a Python driver. On Linux, the source
+installer publishes the native pair and compatibility manifest:
+
+```text
+.build/
+  zincar1
+  zincar-as
+  jit-linux-tools.json
+```
+
+The driver checks the installed manifest and hashes before running either
+tool. The compiler streams native ELF assembly into anonymous memory and
+the installed assembler reads stdin to make an ELF image in a separate
+anonymous `memfd`. The driver checks the ELF layout, seals the image against
+modification, and executes it by file descriptor in a child process. It
+does not write an ELF file to disk, invoke clang or install another tool on
+first use. This is in-memory native compilation, not a hot-code tiering
+engine. The installed checkout, Python, tools and source/manifest metadata
+remain part of this distribution; it is not a single executable distribution.
+
+The Linux host must permit executable `memfd` and descriptor execution.
+When policy prohibits these, the launcher reports the error and suggests
+explicit `run --native`, which can write build artifacts. There is no
+automatic disk fallback. The kernel write-denial sandbox is an acceptance
+fixture, not a restriction imposed on user scripts: normal programs remain
+free to perform their requested file I/O.
 
 ## Inventory of changed test/tool call sites
 
@@ -88,3 +120,12 @@ The existing native-run tests and gates now select the legacy path explicitly:
 - `tests/jit.py` stages a fresh checkout, runs `tools/bootstrap.py --install`, and accepts the
   installed default `zincar run ./script.zcr -- args` under read-only directories and a
   write-denying macOS sandbox, without any preparation/warm-up step.
+- `tests/jit_linux.py` exercises native Linux source installs and proves actual
+  kernel filesystem write denial using Landlock or bubblewrap. The shared CI
+  install phase calls it with the already installed root. The expanded standalone
+  fixture also checks relocated install and missing tools.
+- `tests/jit_windows.py` runs the shared argv and binary I/O contract against
+  the native runner and verifies the public installed CMD driver, access
+  violation handling, and unchanged source/install and working trees.
+  This checks snapshots and an unusable temp location, not an OS deny-write
+  sandbox.

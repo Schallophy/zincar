@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Real Linux source-install, anonymous execution and zero-write acceptance."""
+import argparse
+import ctypes
+import errno
+import os
+from pathlib import Path
+import shutil
+import platform
+import runpy
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def write_denied(argv):
+    # Linux x86-64 Landlock ABI. No rules means filesystem mutations are
+    # denied outside anonymous objects, including attempts to write elsewhere
+    # than the source/install tree. Support older Landlock ABIs explicitly.
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    abi = libc.syscall(444, 0, 0, 1)  # landlock_create_ruleset VERSION
+    if abi < 1:
+        return False
+    handled = (1 << 1) | sum(1 << i for i in range(4, 13))
+    if abi >= 2:
+        handled |= 1 << 13
+    if abi >= 3:
+        handled |= 1 << 14
+    attrs = ctypes.c_uint64(handled)
+    fd = libc.syscall(444, ctypes.byref(attrs), ctypes.sizeof(attrs), 0)
+    if fd < 0:
+        raise OSError(ctypes.get_errno(), "landlock_create_ruleset")
+    try:
+        if libc.prctl(38, 1, 0, 0, 0) or libc.syscall(446, fd, 0):
+            raise OSError(ctypes.get_errno(), "landlock_restrict_self")
+    finally:
+        os.close(fd)
+    assert_write_denied(argv)
+
+def assert_write_denied(argv):
+    try:
+        fd = os.open("jit-write-must-deny", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
+    else:
+        os.close(fd)
+        os.unlink("jit-write-must-deny")
+        raise AssertionError("test kernel sandbox did not deny file creation")
+    os.execv(argv[0], argv)
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--installed-root", type=Path,
+                        help="disposable source-installed checkout to reuse instead of reinstalling")
+    args = parser.parse_args(argv)
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        print("SKIP: native installed Linux JIT test needs Linux x86-64")
+        return
+    existing = runpy.run_path(str(ROOT / "tests/jit.py"))
+    run = existing["run"]
+    must = existing["must"]
+    stage = existing["stage_checkout"]
+    snapshot = existing["snapshot_tree"]
+    with tempfile.TemporaryDirectory(prefix="zincar-linux-jit-") as tmp:
+        work = Path(tmp)
+        isolated = work / "fresh working dir !"
+        isolated.mkdir()
+        script = isolated / "first use.zcr"
+        helper = isolated / "value.zcr"
+        helper.write_text('fn value() i64 { return 42; }\n', encoding="utf-8")
+        script.write_text('import "std:io";\ninclude "value.zcr";\n'
+                          'fn main() i64 { io::write_line(1, "installed"); return value(); }\n',
+                          encoding="utf-8")
+        if args.installed_root is not None:
+            installed = args.installed_root.resolve()
+        else:
+            checkout = stage(work / "source before installation")
+            uninstalled = run([checkout / "bin/zincar", "run", script.name], cwd=isolated)
+            must(uninstalled.returncode == 1 and b"tools are missing" in uninstalled.stderr,
+                 "run on uninstalled source must refuse without bootstrapping", uninstalled)
+            must(not (checkout / ".build").exists(), "uninstalled run wrote .build")
+            install = run([sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"],
+                          cwd=checkout, timeout=360)
+            must(install.returncode == 0, "Linux source installation failed", install)
+            installed = checkout.rename(work / "relocated install !")
+        cli = installed / "bin/zincar"
+        # PATH provides only Python for the existing launcher. No clang,
+        # system assembler or tool bootstrap shell is discoverable.
+        shim = work / "driver interpreter only"
+        shim.mkdir()
+        (shim / "python3").symlink_to(sys.executable)
+        env = dict(os.environ, PATH=str(shim))
+        before = (snapshot(work), snapshot(installed))
+        cli_args = [str(cli), "run", "--safe", script.name, "--"]
+        prefix = [sys.executable, "-I", "-B", __file__]
+        blocked = run([*prefix, "--write-denied", *cli_args], cwd=isolated, env=env, timeout=60)
+        if blocked.returncode == 77:
+            bwrap = shutil.which("bwrap")
+            must(bwrap, "no Landlock or bubblewrap available for strict Linux write-denial test")
+            blocked = run([bwrap, "--ro-bind", "/", "/", "--chdir", str(isolated), "--",
+                           *prefix, "--assert-write-denied", *cli_args],
+                          cwd=isolated, env=env, timeout=60)
+        must(blocked.returncode == 42 and blocked.stdout == b"installed\n" and not blocked.stderr,
+             "first anonymous execution under filesystem write denial failed", blocked)
+        must((snapshot(work), snapshot(installed)) == before, "native JIT wrote files")
+        # Source installs keep a sealed image only in memory; program-requested
+        # I/O outside the tool still works when the caller allows it.
+        io_script = work / "user-write.zcr"
+        io_script.write_text(existing["WRITE_SCRIPT"], encoding="utf-8")
+        dst = work / "program-output"
+        r = existing["run_default"](cli, io_script, str(dst), cwd=isolated)
+        must(r.returncode == 7 and dst.read_bytes() == b"hello file\n",
+             "program-owned output must remain possible", r)
+        for option in ("--target=macos-aarch64", "--backend=llvm", "--stack=auto", "--stack-guard"):
+            invalid = run([cli, "run", option, script.name], cwd=isolated)
+            must(invalid.returncode == 2 and b"JIT" in invalid.stderr, "invalid JIT option", invalid)
+        manifest = installed / ".build/jit-linux-tools.json"
+        saved = manifest.read_bytes()
+        manifest.write_text("{}", encoding="utf-8")
+        stale = run([cli, "run", script.name], cwd=isolated)
+        must(stale.returncode == 1 and b"version mismatch" in stale.stderr,
+             "mismatched installed tools must be rejected", stale)
+        must(manifest.read_bytes() == b"{}", "failed run silently repaired install")
+        manifest.write_bytes(saved)
+        # These common native fixtures compare exact argv, all byte values,
+        # checked execution, fault/exit, and interactive SIGINT behavior.
+        existing["test_safe_option"](work, installed)
+        existing["test_arguments_and_binary_stdio"](work, installed)
+        existing["test_compile_error_crash_ctrl_c"](work, installed)
+    print("INSTALLED LINUX JIT PASS")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--write-denied":
+        if write_denied(sys.argv[2:]) is False:
+            sys.exit(77)
+    elif len(sys.argv) > 1 and sys.argv[1] == "--assert-write-denied":
+        assert_write_denied(sys.argv[2:])
+    else:
+        main(sys.argv[1:])
