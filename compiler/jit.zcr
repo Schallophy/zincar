@@ -1,0 +1,476 @@
+// jit.zcr — in-memory AArch64 JIT image emitter.
+//
+// The normal compiler path serializes backend_arm64's A64 text to stdout for zincar-as. For
+// --emit=jit the same instruction selection writes into a caller-owned memory sink; this file
+// encodes that text with the shared a64_codec encoder into a compact relocatable image:
+//
+//   header: magic/version + lengths/counts
+//   code bytes + data bytes
+//   symbol table: kind (code/data), name length, offset, name bytes
+//   relocations: code offset, kind (PAGE / PAGEOFF), symbol index
+//
+// It is deliberately not an ELF/Mach-O/PE image. The JIT runner owns MAP_JIT memory, resolves the
+// symbols to actual addresses, patches the two A64 address-formation relocations, flushes the
+// instruction cache, and calls the _start entry with the script's argv. No files are written.
+
+include "a64_codec.zcr";
+
+const JI_ASM_CAP = 16777216;
+const JI_CODE_CAP = 8388608;
+const JI_DATA_CAP = 4194304;
+const JI_SYM_MAX = 32768;
+const JI_SYM_REC = 32;
+const JI_RELOC_MAX = 65536;
+const JI_RELOC_REC = 16;
+const JI_STATE_BYTES = 512;
+const JI_MAGIC = 0x54494a5a;
+
+// Shared encoder state hooks (same field offsets as the standalone assembler's g block).
+fn G_OUT(g) { return get64(g + 32); }
+fn G_POS(g) { return get64(g + 40); }
+fn G_LINE(g) { return get64(g + 88); }
+
+fn asm_out_cap(g) { return get64(g + 416); }
+
+fn put32(p, v) {
+    var u = v % 4294967296;
+    if (u < 0) { u = u + 4294967296; }
+    put8(p, u % 256);
+    put8(p + 1, (u / 256) % 256);
+    put8(p + 2, (u / 65536) % 256);
+    put8(p + 3, (u / 16777216) % 256);
+    return 0;
+}
+
+fn is_ws(c) {
+    if (c == 32) { return 1; }
+    if (c == 9) { return 1; }
+    return 0;
+}
+
+fn same(p, n, lit, ln) {
+    if (n != ln) { return 0; }
+    return zcr_strncmp(p, lit, ln) == 0;
+}
+
+fn lower(c) {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+fn digit(c) {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return 0 - 1;
+}
+
+fn try_int(p, n, out) {
+    var i = 0;
+    var neg = 0;
+    if (i < n && get8(p + i) == 45) { neg = 1; i = i + 1; }
+    else if (i < n && get8(p + i) == 43) { i = i + 1; }
+    var base = 10;
+    if (i + 1 < n && get8(p + i) == 48) {
+        let c = lower(get8(p + i + 1));
+        if (c == 120) { base = 16; i = i + 2; }
+        else if (c == 111) { base = 8; i = i + 2; }
+        else if (c == 98) { base = 2; i = i + 2; }
+    }
+    if (i >= n) { return 0; }
+    var v = 0;
+    while (i < n) {
+        let d = digit(get8(p + i));
+        if (d < 0 || d >= base) { return 0; }
+        v = v * base + d;
+        i = i + 1;
+    }
+    if (neg != 0) { v = 0 - v; }
+    put64(out, v);
+    return 1;
+}
+
+fn a_fail(line, msg) {
+    zcr_eprint("zincar1: jit line ");
+    zcr_eputn(line);
+    zcr_eprint(": ");
+    zcr_eprintln(msg);
+    zcr_exit(1);
+    return 0;
+}
+
+fn a_fail_tok(line, msg, p, n) {
+    zcr_eprint("zincar1: jit line ");
+    zcr_eputn(line);
+    zcr_eprint(": ");
+    zcr_eprint(msg);
+    zcr_write_n(2, p, n);
+    zcr_eprintln("'");
+    zcr_exit(1);
+    return 0;
+}
+
+fn ji_fail(msg) {
+    zcr_eprint("zincar1: jit: ");
+    zcr_eprintln(msg);
+    zcr_exit(1);
+    return 0;
+}
+
+// ---------------------------------------------------------------- symbols
+// Linear table in insertion order: name pointer, name length, value (code/data offset), kind.
+// kind 1 = code, 2 = data. Small scripts have tens of labels; keeping insertion order also makes
+// the emitted symbol table deterministic without a second ordering structure.
+
+fn ji_sym_find(g, p, n) {
+    let syms = get64(g + 24);
+    let count = get64(g + 384);
+    var i = 0;
+    while (i < count) {
+        let rec = syms + i * JI_SYM_REC;
+        if (get64(rec + 8) == n && zcr_strncmp(get64(rec), p, n) == 0) {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn sym_get(g, p, n) {
+    let i = ji_sym_find(g, p, n);
+    if (i < 0) { return 0 - 1; }
+    return get64(get64(g + 24) + i * JI_SYM_REC + 16);
+}
+
+fn ji_sym_add(g, p, n, kind, offset) {
+    if (ji_sym_find(g, p, n) >= 0) {
+        a_fail_tok(G_LINE(g), "duplicate JIT symbol '", p, n);
+    }
+    let count = get64(g + 384);
+    if (count >= JI_SYM_MAX) { a_fail(G_LINE(g), "too many JIT symbols"); }
+    let rec = get64(g + 24) + count * JI_SYM_REC;
+    put64(rec, p);
+    put64(rec + 8, n);
+    put64(rec + 16, offset);
+    put64(rec + 24, kind);
+    put64(g + 384, count + 1);
+    return count;
+}
+
+// ---------------------------------------------------------------- text scanner
+
+fn ji_find_nl(p, i, n) {
+    var e = i;
+    while (e < n && get8(p + e) != 10) { e = e + 1; }
+    return e;
+}
+
+fn ji_trim_end(p, n) {
+    var e = n;
+    while (e > 0) {
+        let c = get8(p + e - 1);
+        if (c == 13 || c == 32 || c == 9) { e = e - 1; } else { return e; }
+    }
+    return e;
+}
+
+fn ji_skip_ws(p, n) {
+    var i = 0;
+    while (i < n && is_ws(get8(p + i))) { i = i + 1; }
+    return i;
+}
+
+fn ji_starts(p, n, lit, ln) {
+    if (n < ln) { return 0; }
+    return same(p, ln, lit, ln);
+}
+
+fn ji_data_byte(g, b) {
+    let pos = get64(g + 448);
+    if (pos >= get64(g + 456)) { a_fail(G_LINE(g), "JIT data section exceeds capacity"); }
+    put8(get64(g + 440) + pos, b);
+    put64(g + 448, pos + 1);
+    return 0;
+}
+
+fn ji_unescape(g, p, n) {
+    var i = 0;
+    while (i < n) {
+        let c = get8(p + i);
+        if (c != 92) {
+            ji_data_byte(g, c);
+            i = i + 1;
+            continue;
+        }
+        i = i + 1;
+        if (i >= n) { a_fail(G_LINE(g), "data escape ends at newline"); }
+        let e = get8(p + i);
+        if (e == 110) { ji_data_byte(g, 10); }
+        else if (e == 116) { ji_data_byte(g, 9); }
+        else if (e == 114) { ji_data_byte(g, 13); }
+        else if (e == 48) { ji_data_byte(g, 0); }
+        else if (e == 92) { ji_data_byte(g, 92); }
+        else if (e == 34) { ji_data_byte(g, 34); }
+        else if (e == 120) {
+            if (i + 2 >= n) { a_fail(G_LINE(g), "\\x needs two hex digits"); }
+            let hi = digit(get8(p + i + 1));
+            let lo = digit(get8(p + i + 2));
+            if (hi < 0 || lo < 0) { a_fail(G_LINE(g), "\\x needs two hex digits"); }
+            ji_data_byte(g, hi * 16 + lo);
+            i = i + 2;
+        } else {
+            a_fail(G_LINE(g), "unknown data escape");
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn ji_scan1(g, src, n) {
+    var i = 0;
+    var line = 1;
+    var mode = 1;
+    var code_len = 0;
+    var align = 0;
+    while (i < n) {
+        let e = ji_find_nl(src, i, n);
+        var p = src + i;
+        var len = ji_trim_end(p, e - i);
+        put64(g + 88, line);
+        let s = ji_skip_ws(p, len);
+        p = p + s;
+        len = len - s;
+        if (len > 0) {
+            if (same(p, len, ".text", 5)) { mode = 1; }
+            else if (same(p, len, ".data", 5)) { mode = 2; }
+            else if (ji_starts(p, len, ".globl", 6)) { }
+            else if (ji_starts(p, len, ".p2align", 8)) {
+                if (mode != 2) { a_fail(line, "JIT text alignment is unsupported"); }
+                var q = p + 8;
+                var qn = len - 8;
+                let qs = ji_skip_ws(q, qn);
+                q = q + qs;
+                qn = qn - qs;
+                if (try_int(q, qn, g + 264) == 0) { a_fail(line, "bad .p2align"); }
+                let v = get64(g + 264);
+                if (v < 0 || v > 16) { a_fail(line, ".p2align out of range"); }
+                align = 1 << v;
+            }
+            else if (ji_starts(p, len, ".ascii", 6)) {
+                if (mode != 2) { a_fail(line, ".ascii outside data"); }
+                var q0 = 6;
+                while (q0 < len && get8(p + q0) != 34) { q0 = q0 + 1; }
+                if (q0 >= len || get8(p + len - 1) != 34) { a_fail(line, "bad .ascii"); }
+                ji_unescape(g, p + q0 + 1, len - q0 - 2);
+            }
+            else if (get8(p + len - 1) == 58) {
+                let name = p;
+                let nn = len - 1;
+                if (mode == 1) {
+                    ji_sym_add(g, name, nn, 1, code_len);
+                } else {
+                    var pos = get64(g + 448);
+                    if (align > 1) {
+                        let rem = pos % align;
+                        if (rem != 0) { pos = pos + align - rem; }
+                        if (pos > get64(g + 456)) {
+                            a_fail(line, "JIT data alignment exceeds capacity");
+                        }
+                        put64(g + 448, pos);
+                        align = 0;
+                    }
+                    ji_sym_add(g, name, nn, 2, pos);
+                }
+            }
+            else if (mode == 1) {
+                if (code_len > JI_CODE_CAP - 4) { a_fail(line, "JIT code section exceeds capacity"); }
+                code_len = code_len + 4;
+            } else {
+                a_fail(line, "unsupported JIT data line");
+            }
+        }
+        i = e + 1;
+        line = line + 1;
+    }
+    put64(g + 48, code_len);
+    return 0;
+}
+
+fn ji_record_reloc(g, p, n, off) {
+    var at = 0 - 1;
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) == 64) { at = i; i = n; } else { i = i + 1; }
+    }
+    if (at < 0) { return 0; }
+    let tp = at + 1;
+    let tn = n - at - 1;
+    var kind = 0;
+    if (same(p + tp, tn, "PAGE", 4)) { kind = 1; }
+    else if (same(p + tp, tn, "PAGEOFF", 7)) { kind = 2; }
+    else { a_fail(G_LINE(g), "unknown JIT relocation suffix"); }
+    // Walk back from '@' over the symbol spelling to the token start.
+    var t = at;
+    while (t > 0) {
+        let c = get8(p + t - 1);
+        if (c == 44 || is_ws(c)) { break; }
+        t = t - 1;
+    }
+    let name = p + t;
+    let nn = at - t;
+    if (nn == 0) { a_fail(G_LINE(g), "empty JIT relocation symbol"); }
+    let idx = ji_sym_find(g, name, nn);
+    if (idx < 0) { a_fail_tok(G_LINE(g), "undefined JIT symbol '", name, nn); }
+    let rc = get64(g + 472);
+    if (rc >= JI_RELOC_MAX) { a_fail(G_LINE(g), "too many JIT relocations"); }
+    let rec = get64(g + 464) + rc * JI_RELOC_REC;
+    put32(rec, off);
+    put32(rec + 4, kind);
+    put32(rec + 8, idx);
+    put32(rec + 12, 0);
+    put64(g + 472, rc + 1);
+    return 0;
+}
+
+fn ji_scan2(g, src, n) {
+    var i = 0;
+    var line = 1;
+    var mode = 1;
+    put64(g + 40, 0);
+    put64(g + 416, JI_CODE_CAP);
+    while (i < n) {
+        let e = ji_find_nl(src, i, n);
+        var p = src + i;
+        var len = ji_trim_end(p, e - i);
+        put64(g + 88, line);
+        let s = ji_skip_ws(p, len);
+        p = p + s;
+        len = len - s;
+        if (len > 0) {
+            if (same(p, len, ".text", 5)) { mode = 1; }
+            else if (same(p, len, ".data", 5)) { mode = 2; }
+            else if (ji_starts(p, len, ".globl", 6) ||
+                     ji_starts(p, len, ".p2align", 8) ||
+                     ji_starts(p, len, ".ascii", 6)) { }
+            else if (get8(p + len - 1) == 58) { }
+            else if (mode == 1) {
+                let off = get64(g + 40);
+                ji_record_reloc(g, p, len, off);
+                a_encode(g, p, len, off);
+                if (get64(g + 40) != off + 4) {
+                    a_fail(line, "JIT instruction length is not 4 bytes");
+                }
+            }
+        }
+        i = e + 1;
+        line = line + 1;
+    }
+    if (get64(g + 40) != get64(g + 48)) {
+        a_fail(line, "JIT text length changed between passes");
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------- output
+
+fn ji_w32(fd, v) {
+    let b = alloc(4);
+    var u = v % 4294967296;
+    if (u < 0) { u = u + 4294967296; }
+    put8(b, u % 256);
+    put8(b + 1, (u / 256) % 256);
+    put8(b + 2, (u / 65536) % 256);
+    put8(b + 3, (u / 16777216) % 256);
+    zcr_write_n(fd, b, 4);
+    return 0;
+}
+
+fn ji_w64(fd, v) {
+    let b = alloc(8);
+    var x = v;
+    var i = 0;
+    while (i < 8) {
+        put8(b + i, x & 255);
+        x = x >> 8;
+        i = i + 1;
+    }
+    zcr_write_n(fd, b, 8);
+    return 0;
+}
+
+fn ji_write_blob(g, code_len, data_len) {
+    let nsyms = get64(g + 384);
+    let nrelocs = get64(g + 472);
+    ji_w32(1, JI_MAGIC);
+    ji_w32(1, 1);
+    ji_w64(1, code_len);
+    ji_w64(1, data_len);
+    ji_w64(1, nsyms);
+    ji_w64(1, nrelocs);
+    zcr_write_n(1, get64(g + 32), code_len);
+    if (data_len > 0) { zcr_write_n(1, get64(g + 440), data_len); }
+    var i = 0;
+    while (i < nsyms) {
+        let rec = get64(g + 24) + i * JI_SYM_REC;
+        let name = get64(rec);
+        let nn = get64(rec + 8);
+        ji_w32(1, get64(rec + 24));
+        ji_w32(1, nn);
+        ji_w64(1, get64(rec + 16));
+        zcr_write_n(1, name, nn);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nrelocs) {
+        zcr_write_n(1, get64(g + 464) + i * JI_RELOC_REC, JI_RELOC_REC);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn jit_emit_module(h, stack) {
+    let asm = sys_mem_alloc(JI_ASM_CAP);
+    if (asm <= 0) { ji_fail("cannot allocate assembly buffer"); }
+    let sink = alloc(24);
+    put64(sink, asm);
+    put64(sink + 8, JI_ASM_CAP);
+    put64(sink + 16, 0);
+    emit_module_sink(h, stack, sink);
+    let asm_n = get64(sink + 16);
+    if (asm_n <= 0) { ji_fail("backend produced no assembly"); }
+
+    let syms = sys_mem_alloc(JI_SYM_MAX * JI_SYM_REC);
+    let code = sys_mem_alloc(JI_CODE_CAP);
+    let data = sys_mem_alloc(JI_DATA_CAP);
+    let relocs = sys_mem_alloc(JI_RELOC_MAX * JI_RELOC_REC);
+    if (syms <= 0 || code <= 0 || data <= 0 || relocs <= 0) {
+        ji_fail("cannot allocate JIT encoding buffers");
+    }
+    let g = alloc(JI_STATE_BYTES);
+    zcr_memset(g, 0, JI_STATE_BYTES);
+    put64(g + 24, syms);
+    put64(g + 32, code);
+    put64(g + 440, data);
+    put64(g + 448, 0);
+    put64(g + 456, JI_DATA_CAP);
+    put64(g + 464, relocs);
+    put64(g + 472, 0);
+    put64(g + 384, 0);
+    put64(g + 416, JI_CODE_CAP);
+
+    ji_scan1(g, asm, asm_n);
+    let start = ji_sym_find(g, "_start", 6);
+    if (start < 0) { ji_fail("no _start entry symbol"); }
+    if (get64(get64(g + 24) + start * JI_SYM_REC + 24) != 1) {
+        ji_fail("_start is not a code symbol");
+    }
+    ji_scan2(g, asm, asm_n);
+    ji_write_blob(g, get64(g + 48), get64(g + 448));
+
+    sys_mem_free(relocs, JI_RELOC_MAX * JI_RELOC_REC);
+    sys_mem_free(data, JI_DATA_CAP);
+    sys_mem_free(code, JI_CODE_CAP);
+    sys_mem_free(syms, JI_SYM_MAX * JI_SYM_REC);
+    sys_mem_free(asm, JI_ASM_CAP);
+    return 0;
+}
