@@ -39,6 +39,7 @@ STDIO = FIXTURES / "stdio-first.zcr"
 JSON = FIXTURES / "json.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
 OWNED_VIEW = FIXTURES / "owned-bytes-view.zcr"
+OWNED_FILE_WRITE = FIXTURES / "owned-file-write.zcr"
 ARGS = FIXTURES / "startup-args.zcr"
 ARGS_MANY = FIXTURES / "startup-args-many.zcr"
 OPTION_RESULT = Path("examples/option-result.zcr")
@@ -52,7 +53,7 @@ def windows_sources():
     return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
-            FIXTURES / "owned-file.zcr",
+            FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE,
             JSON, OWNED_VIEW,
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
@@ -226,7 +227,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("raw-handle-authority")
         exercise("owned_file.py")(compiler, root, target, env=env)
         passed("owned-file-lifecycle")
-        exercise("owned_file_write.py")(compiler, root, target, work, build=build, env=env)
+        exercise("owned_file_write.py")(compiler, root, target, work, OWNED_FILE_WRITE,
+                                        build=build, env=env)
         passed("owned-file-write")
         duration["run_interpreted"](root, work, compiler, target, cases, env)
         exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)

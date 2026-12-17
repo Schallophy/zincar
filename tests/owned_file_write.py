@@ -6,7 +6,6 @@ import sys
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = Path("tests/fixtures/owned-file-write.zcr")
 EXPECTED = b"A\x00\xff\r\nBC"
 MODEL_SOURCE = r'''
 import "std:result";
@@ -101,9 +100,9 @@ def check_os_run(command, work, env, *, ir=None):
             assert (here / "new-append").stat().st_mode & 0o777 == 0o600
 
 
-def exercise(compiler, root, target, work, *, build, env=None):
+def exercise(compiler, root, target, work, source_fixture, *, build, env=None):
     for flags in ((), ("--opt",)):
-        exe = build("owned-file-write" + ("-opt" if flags else ""), FIXTURE, *flags)
+        exe = build("owned-file-write" + ("-opt" if flags else ""), source_fixture, *flags)
         check_os_run([exe], work, env)
 
     options = [] if target is None else ["--target=" + target]
@@ -111,7 +110,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         source = Path(directory) / "case.zcr"
         args = ["--emit=ir", "--stdlib-root=" + (root / "lib").as_posix(), "--safe", *options]
         command = [compiler, source.relative_to(root).as_posix(), *args]
-        fixture = [compiler, FIXTURE.as_posix(), *args]
+        fixture = [compiler, source_fixture.as_posix(), *args]
         real = subprocess.check_output(fixture, cwd=root, env=env, timeout=60)
         host = [sys.executable, "-I", "-B", "-c", DRIVER, str(ROOT)]
         check_os_run([*host, "real"], work, env, ir=real)
