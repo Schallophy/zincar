@@ -45,27 +45,55 @@ ratio with thread-safe initialization. Each read still samples the clock.
 
 ## Stage 2 — timestamps, Gregorian calendar and RFC 3339
 
-`Timestamp` is a third nominal type for absolute time. Its planned
-representation is signed Unix seconds and a normalized subsecond nanosecond
-field from 0 through 999,999,999. One nanosecond before the epoch is
-`(-1, 999999999)`. A wider seconds representation keeps calendar range
-independent of the narrower Duration range. Check timestamp arithmetic and
-conversions. Subtracting timestamps can fail if the difference cannot be
-represented by Duration. Wall-clock readings can go backward. Use UTC
-timestamps for logging and persisted expiration, and monotonic instants for
-in-process timeouts.
+A `Timestamp` is a civil-clock value, not a monotonic `Instant`. It pairs
+signed Unix seconds with a normalized subsecond nanosecond field in
+0–999,999,999. Negative seconds use floor semantics: one nanosecond before
+the epoch is `(-1, 999999999)`, not `(0, -1)`. UTC is interpreted using
+the proleptic Gregorian calendar (including leap year 0000) and POSIX-style
+86,400-second days. The supported interval is 0000-01-01T00:00:00Z through
+9999-12-31T23:59:59.999999999Z inclusive
+(`TIMESTAMP_MIN_SECONDS` through `TIMESTAMP_MAX_SECONDS`). Passing
+outside that interval returns `TIMESTAMP_RANGE`; callers who construct
+records directly still get range and fraction validation at formatting.
 
-Use the proleptic Gregorian calendar with RFC 3339 four-digit years
-0000–9999. Return a range error for conversions whose local or UTC civil
-date falls outside that calendar range. Validate actual day and month
-lengths, accept up to nine fractional digits, and reject leap seconds,
-24:00, excess fractional precision and malformed offsets. Accept numeric
-offsets through ±23:59 and Z. Reject -00:00, whose unknown local offset
-cannot be represented as a known numeric offset. Include a zero-based byte
-offset with a parse error. The formatter writes into caller-provided storage,
-reports required capacity, and leaves the buffer unchanged if capacity is
-insufficient. Provide canonical UTC output and explicit fixed-offset output.
-Measure parsing and formatting throughput, allocations and executable size.
+`timestamp_from_unix`, `parse_rfc3339` and the two formatting functions
+are pure, clock-independent operations. They require neither system calls,
+heap allocation, a local time zone, nor external data. There is deliberately
+no current wall-clock acquisition API in this change. That follow-up needs
+an independent realtime primitive on Linux/macOS/Windows and the interpreter,
+with tested Unix-epoch conversion; it must not read the monotonic clock.
+Timestamp arithmetic and public Gregorian component APIs may be added
+independently. Use monotonic instants for in-process timeouts.
+
+### Supported RFC 3339 profile
+
+The exact input shape is `YYYY-MM-DD[Tt]hh:mm:ss[.fraction](Z|z|±hh:mm)`.
+Input is an ASCII byte slice consumed to its end, so no whitespace,
+abbreviations, trailing bytes or alternate separators are accepted. Numeric
+offsets carry a known signed minute offset up to ±23:59. They convert local
+civil time to UTC, with a second range check after carrying across the day or
+year. Offset `-00:00` means the local offset is unknown and is rejected
+rather than silently interpreted as known zero. Offset `+00:00` is valid.
+
+Actual Gregorian month lengths, Gregorian century rules, and clock field
+ranges are checked. Seconds 60 (even on a genuine leap-second date) and
+24:00 are unsupported. Fractional seconds optionally contain one through
+nine digits; the parser pads to nanoseconds but does not round or truncate.
+A parse error denotes the first invalid byte of a digit or separator, the
+start of an out-of-range numeric field, the unsupported offset sign, the
+first excess fraction digit, the first trailing byte, or input length for
+a missing byte. A normalized UTC range error points at the zone designator.
+Unix-constructor errors have no byte location and return -1 as the position.
+
+The default formatter emits canonical uppercase `T` and `Z`; it omits
+a zero fraction and trims only trailing fractional zeroes. The fixed-offset
+formatter uses a signed integral minute offset and always writes the numeric
+form, including `+00:00` for zero. It checks both the input UTC timestamp and
+the adjusted local year. Neither formatter appends a NUL or modifies bytes
+after its reported length. A short or zero-length output slice returns the
+exact required size with no write. The maximum is 30 UTC bytes or
+`RFC3339_MAX_BYTES` (35) with an explicit numeric offset. Invalid input takes
+precedence over insufficient space and also never writes the buffer.
 
 ## Stage 3 — named time zones
 
