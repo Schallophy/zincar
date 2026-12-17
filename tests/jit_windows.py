@@ -88,3 +88,5 @@ def exercise(root, generation, env):
         assert (work / "allowed script file.txt").read_bytes() == b"hello file\n"
         require(run_public("--native", "logic.zcr", allow_temp=True), 42, b"")
     print("WINDOWS JIT PASS: installed argv/stdio, native RX execution, faults, no toolchain output files")
+
+# This check is native Windows-only.
