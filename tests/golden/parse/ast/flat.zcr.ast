@@ -994,8 +994,10 @@
 (int 8)))
 (const LD_STD_ROOT
 (int 200))
-(const LD_STATE
+(const LD_WINDOWS
 (int 208))
+(const LD_STATE
+(int 216))
 (const IMPORT_BYTES
 (bin *
 (var-ref INC_MAX)
@@ -1508,7 +1510,17 @@
 (bin -
 (int 0)
 (int 1)))))
-(fn sd_drive [p, n]
+(fn sd_win_sep [c]
+(block
+(return
+(bin ||
+(bin ==
+(var-ref c)
+(int 47))
+(bin ==
+(var-ref c)
+(int 92))))))
+(fn sd_win_anchor [p, n]
 (block
 (if
 (bin <
@@ -1522,7 +1534,7 @@
 (call get8
 (var-ref p))
 (int 32)))
-(return
+(if
 (bin &&
 (bin &&
 (bin &&
@@ -1538,13 +1550,600 @@
 (var-ref p)
 (int 1)))
 (int 58)))
+(call sd_win_sep
+(call get8
+(bin +
+(var-ref p)
+(int 2)))))
+(block
+(return
+(int 3))))
+(if
+(bin ||
+(un !
+(call sd_win_sep
+(call get8
+(var-ref p))))
+(un !
+(call sd_win_sep
+(call get8
+(bin +
+(var-ref p)
+(int 1))))))
+(block
+(return
+(int 0))))
+(var i
+(int 2))
+(if
+(bin ||
+(bin ||
 (bin ==
 (call get8
 (bin +
 (var-ref p)
-(int 2)))
-(int 47))))))
-(fn sd_std_path [dst, cwd, root, tag]
+(var-ref i)))
+(int 63))
+(bin ==
+(call get8
+(bin +
+(var-ref p)
+(var-ref i)))
+(int 46)))
+(call sd_win_sep
+(call get8
+(bin +
+(var-ref p)
+(var-ref i)))))
+(block
+(return
+(un -
+(int 1)))))
+(while
+(bin &&
+(bin <
+(var-ref i)
+(var-ref n))
+(un !
+(call sd_win_sep
+(call get8
+(bin +
+(var-ref p)
+(var-ref i))))))
+(block
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))
+(let start
+(var-ref i))
+(while
+(bin &&
+(bin <
+(var-ref i)
+(var-ref n))
+(un !
+(call sd_win_sep
+(call get8
+(bin +
+(var-ref p)
+(var-ref i))))))
+(block
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(if
+(bin ==
+(var-ref i)
+(var-ref start))
+(block
+(return
+(un -
+(int 1)))))
+(return
+(var-ref i))))
+(fn sd_win_host [p]
+(block
+(let root
+(call sd_win_anchor
+(var-ref p)
+(call zcr_strlen
+(var-ref p))))
+(return
+(bin ||
+(bin ==
+(var-ref root)
+(int 3))
+(bin &&
+(bin >
+(var-ref root)
+(int 3))
+(bin ==
+(call get8
+(var-ref p))
+(int 92)))))))
+(fn sd_win_copy [dst, src, n]
+(block
+(var i
+(int 0))
+(while
+(bin <
+(var-ref i)
+(var-ref n))
+(block
+(let c
+(call get8
+(bin +
+(var-ref src)
+(var-ref i))))
+(if
+(bin ==
+(var-ref c)
+(int 92))
+(block
+(expr
+(call put8
+(bin +
+(var-ref dst)
+(var-ref i))
+(int 47))))
+(block
+(expr
+(call put8
+(bin +
+(var-ref dst)
+(var-ref i))
+(var-ref c)))))
+(assign i
+(bin +
+(var-ref i)
+(int 1)))))
+(return
+(var-ref n))))
+(fn sd_win_normal [dst, raw, n]
+(block
+(let root
+(call sd_win_anchor
+(var-ref raw)
+(var-ref n)))
+(if
+(bin <
+(var-ref root)
+(int 0))
+(block
+(return
+(un -
+(int 1)))))
+(if
+(un !
+(var-ref root))
+(block
+(if
+(bin &&
+(bin >=
+(var-ref n)
+(int 2))
+(bin ==
+(call get8
+(bin +
+(var-ref raw)
+(int 1)))
+(int 58)))
+(block
+(return
+(un -
+(int 1)))))
+(return
+(call sd_normalize
+(var-ref dst)
+(var-ref raw)
+(var-ref n)))))
+(let start
+(bin -
+(var-ref root)
+(bin ==
+(var-ref root)
+(int 3))))
+(if
+(bin >=
+(var-ref start)
+(var-ref SD_PATH))
+(block
+(return
+(un -
+(int 1)))))
+(expr
+(call zcr_memcpy
+(var-ref dst)
+(var-ref raw)
+(var-ref start)))
+(if
+(bin ==
+(var-ref root)
+(int 3))
+(block
+(expr
+(call put8
+(var-ref dst)
+(bin |
+(call get8
+(var-ref dst))
+(int 32))))))
+(if
+(bin ==
+(var-ref start)
+(var-ref n))
+(block
+(expr
+(call put8
+(bin +
+(var-ref dst)
+(var-ref start))
+(int 0)))
+(return
+(var-ref start))))
+(let tail
+(call alloc
+(var-ref SD_PATH)))
+(let end
+(call sd_normalize
+(var-ref tail)
+(bin +
+(var-ref raw)
+(var-ref start))
+(bin -
+(var-ref n)
+(var-ref start))))
+(if
+(bin <
+(var-ref end)
+(int 0))
+(block
+(return
+(var-ref end))))
+(if
+(bin >=
+(bin +
+(var-ref start)
+(var-ref end))
+(var-ref SD_PATH))
+(block
+(return
+(un -
+(int 1)))))
+(expr
+(call zcr_memcpy
+(bin +
+(var-ref dst)
+(var-ref start))
+(var-ref tail)
+(bin +
+(var-ref end)
+(int 1))))
+(return
+(bin +
+(var-ref start)
+(var-ref end)))))
+(fn sd_win_path [dst, cwd, from, bl, operand, nn]
+(block
+(var base
+(var-ref bl))
+(if
+(bin <
+(var-ref bl)
+(int 0))
+(block
+(assign base
+(int 0))))
+(let cn
+(call zcr_strlen
+(var-ref cwd)))
+(if
+(bin ||
+(bin ||
+(bin >=
+(var-ref cn)
+(var-ref SD_PATH))
+(bin >=
+(var-ref base)
+(var-ref SD_PATH)))
+(bin >=
+(var-ref nn)
+(var-ref SD_PATH)))
+(block
+(return
+(un -
+(int 1)))))
+(let wd
+(call alloc
+(var-ref SD_PATH)))
+(let raw
+(call alloc
+(bin +
+(bin *
+(var-ref SD_PATH)
+(int 3))
+(int 2))))
+(let name
+(call alloc
+(var-ref SD_PATH)))
+(var wn
+(int 0))
+(if
+(var-ref cn)
+(block
+(expr
+(call sd_win_copy
+(var-ref raw)
+(var-ref cwd)
+(var-ref cn)))
+(assign wn
+(call sd_win_normal
+(var-ref wd)
+(var-ref raw)
+(var-ref cn)))
+(if
+(bin ||
+(bin <=
+(var-ref wn)
+(int 0))
+(bin <=
+(call sd_win_anchor
+(var-ref wd)
+(var-ref wn))
+(int 0)))
+(block
+(return
+(un -
+(int 1)))))))
+(var bn
+(var-ref base))
+(var len
+(var-ref nn))
+(var src
+(var-ref operand))
+(if
+(bin &&
+(bin &&
+(bin >=
+(var-ref bl)
+(int 0))
+(bin ==
+(var-ref nn)
+(int 3)))
+(call sd_eq
+(var-ref operand)
+(str 3 245254)
+(int 3)))
+(block
+(assign src
+(str 10 72742f7a63722e7a6372))
+(assign len
+(int 10))
+(assign bn
+(int 0))))
+(expr
+(call sd_win_copy
+(var-ref name)
+(var-ref src)
+(var-ref len)))
+(let anchor
+(call sd_win_anchor
+(var-ref name)
+(var-ref len)))
+(if
+(bin <
+(var-ref anchor)
+(int 0))
+(block
+(return
+(un -
+(int 1)))))
+(if
+(var-ref anchor)
+(block
+(return
+(call sd_win_trim
+(var-ref dst)
+(var-ref wd)
+(var-ref wn)
+(call sd_win_normal
+(var-ref dst)
+(var-ref name)
+(var-ref len))))))
+(var j
+(int 0))
+(if
+(bin &&
+(var-ref len)
+(bin ==
+(call get8
+(var-ref name))
+(int 47)))
+(block
+(let root
+(call sd_win_anchor
+(var-ref wd)
+(var-ref wn)))
+(if
+(bin >
+(var-ref root)
+(int 0))
+(block
+(assign j
+(bin -
+(var-ref root)
+(bin ==
+(var-ref root)
+(int 3))))
+(expr
+(call zcr_memcpy
+(var-ref raw)
+(var-ref wd)
+(var-ref j))))))
+(block
+(if
+(bin &&
+(bin >=
+(var-ref len)
+(int 2))
+(bin ==
+(call get8
+(bin +
+(var-ref name)
+(int 1)))
+(int 58)))
+(block
+(return
+(un -
+(int 1)))))
+(if
+(bin &&
+(var-ref bn)
+(bin >
+(call sd_win_anchor
+(var-ref from)
+(var-ref bn))
+(int 0)))
+(block
+(assign j
+(call sd_win_copy
+(var-ref raw)
+(var-ref from)
+(var-ref bn))))
+(block
+(if
+(var-ref wn)
+(block
+(expr
+(call zcr_memcpy
+(var-ref raw)
+(var-ref wd)
+(var-ref wn)))
+(assign j
+(var-ref wn))
+(if
+(bin !=
+(call get8
+(bin -
+(bin +
+(var-ref raw)
+(var-ref j))
+(int 1)))
+(int 47))
+(block
+(expr
+(call put8
+(bin +
+(var-ref raw)
+(var-ref j))
+(int 47)))
+(assign j
+(bin +
+(var-ref j)
+(int 1)))))))
+(assign j
+(bin +
+(var-ref j)
+(call sd_win_copy
+(bin +
+(var-ref raw)
+(var-ref j))
+(var-ref from)
+(var-ref bn))))))))
+(expr
+(call zcr_memcpy
+(bin +
+(var-ref raw)
+(var-ref j))
+(var-ref name)
+(var-ref len)))
+(return
+(call sd_win_trim
+(var-ref dst)
+(var-ref wd)
+(var-ref wn)
+(call sd_win_normal
+(var-ref dst)
+(var-ref raw)
+(bin +
+(var-ref j)
+(var-ref len)))))))
+(fn sd_win_trim [dst, cwd, n, len]
+(block
+(var cn
+(var-ref n))
+(if
+(bin ||
+(bin <=
+(var-ref len)
+(int 0))
+(bin ==
+(var-ref cn)
+(int 0)))
+(block
+(return
+(var-ref len))))
+(if
+(bin ==
+(call get8
+(bin -
+(bin +
+(var-ref cwd)
+(var-ref cn))
+(int 1)))
+(int 47))
+(block
+(assign cn
+(bin -
+(var-ref cn)
+(int 1)))))
+(if
+(bin &&
+(bin &&
+(bin >
+(var-ref len)
+(bin +
+(var-ref cn)
+(int 1)))
+(call sd_eq
+(var-ref dst)
+(var-ref cwd)
+(var-ref cn)))
+(bin ==
+(call get8
+(bin +
+(var-ref dst)
+(var-ref cn)))
+(int 47)))
+(block
+(let shorter
+(bin -
+(bin -
+(var-ref len)
+(var-ref cn))
+(int 1)))
+(expr
+(call zcr_memcpy
+(var-ref dst)
+(bin +
+(bin +
+(var-ref dst)
+(var-ref cn))
+(int 1))
+(bin +
+(var-ref shorter)
+(int 1))))
+(return
+(var-ref shorter))))
+(return
+(var-ref len))))
+(fn sd_std_path [dst, cwd, root, tag, windows]
 (block
 (if
 (bin ==
@@ -1575,9 +2174,13 @@
 (var-ref root))
 (int 47))
 (un !
-(call sd_drive
+(bin &&
+(var-ref windows)
+(bin >
+(call sd_win_anchor
 (var-ref root)
-(var-ref n)))))
+(var-ref n))
+(int 0))))))
 (block
 (return
 (bin -
@@ -1593,15 +2196,24 @@
 (var-ref n)))
 (var off
 (var-ref n))
-(if
-(bin !=
+(let last
 (call get8
 (bin -
 (bin +
 (var-ref raw)
 (var-ref off))
-(int 1)))
+(int 1))))
+(if
+(bin &&
+(bin !=
+(var-ref last)
 (int 47))
+(un !
+(bin &&
+(var-ref windows)
+(bin ==
+(var-ref last)
+(int 92)))))
 (block
 (expr
 (call put8
@@ -1667,13 +2279,26 @@
 (var-ref off))
 (var-ref name)
 (var-ref bytes)))
+(if
+(var-ref windows)
+(block
+(return
+(call sd_win_path
+(var-ref dst)
+(var-ref cwd)
+(var-ref raw)
+(un -
+(int 1))
+(var-ref raw)
+(bin +
+(var-ref off)
+(var-ref bytes))))))
 (return
 (call sd_path
 (var-ref dst)
 (var-ref cwd)
 (var-ref raw)
-(bin -
-(int 0)
+(un -
 (int 1))
 (var-ref raw)
 (bin +
@@ -3954,17 +4579,36 @@
 (let path
 (call alloc
 (var-ref SD_PATH)))
-(let len
-(call sd_path
-(var-ref path)
+(let cwd
 (call get64
 (bin +
 (var-ref l)
-(int 160)))
+(int 160))))
+(var len
+(int 0))
+(if
+(call get64
+(bin +
+(var-ref l)
+(var-ref LD_WINDOWS)))
+(block
+(assign len
+(call sd_win_path
+(var-ref path)
+(var-ref cwd)
 (var-ref from)
 (var-ref base)
 (var-ref p)
-(var-ref n)))
+(var-ref n))))
+(block
+(assign len
+(call sd_path
+(var-ref path)
+(var-ref cwd)
+(var-ref from)
+(var-ref base)
+(var-ref p)
+(var-ref n)))))
 (if
 (bin ==
 (var-ref len)
@@ -4638,37 +5282,13 @@
 (var-ref std)
 (int 0))
 (block
-(if
-(bin &&
-(bin &&
-(bin !=
-(var-ref root)
-(int 0))
-(call sd_drive
-(var-ref root)
-(call zcr_strlen
-(var-ref root))))
-(call sd_drive
-(var-ref tp)
-(var-ref tn)))
-(block
-(expr
-(call ld_path
-(var-ref l)
-(var-ref tp)
-(bin -
-(int 0)
-(int 1))
-(var-ref tp)
-(var-ref tn))))
-(block
 (expr
 (call ld_path
 (var-ref l)
 (var-ref pp)
 (var-ref dirn)
 (var-ref tp)
-(var-ref tn)))))
+(var-ref tn)))
 (return
 (int 0))))
 (if
@@ -4697,7 +5317,11 @@
 (var-ref l)
 (int 160)))
 (var-ref root)
-(var-ref std)))
+(var-ref std)
+(call get64
+(bin +
+(var-ref l)
+(var-ref LD_WINDOWS)))))
 (if
 (bin <
 (var-ref len)
@@ -5306,6 +5930,12 @@
 (bin +
 (var-ref l)
 (var-ref LD_STD_ROOT))
+(int 0)))
+(expr
+(call put64
+(bin +
+(var-ref l)
+(var-ref LD_WINDOWS))
 (int 0)))
 (return
 (int 0))))
