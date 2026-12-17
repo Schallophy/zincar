@@ -105,7 +105,7 @@ def main():
         for flags in (["--safe"], ["--safe", "--opt"]):
             exe = work / "positive"
             run([CLI, "build", POSITIVE, *flags, "-o", exe])
-            run([exe])
+            run([exe], want=42)
         native_cleanup = work / "cleanup-native.zcr"
         native_cleanup.write_text(CLEANUP.read_text(encoding="utf-8").replace(
             "bytes_reserve(a, 19) != -12", "bytes_reserve(a, 19) != 0"),
@@ -116,7 +116,7 @@ def main():
         if shutil.which("clang") and sys.platform != "win32":
             exe = work / "positive-llvm"
             run([CLI, "build", POSITIVE, "--safe", "--backend=llvm", "--opt", "-o", exe])
-            run([exe])
+            run([exe], want=42)
         check_rejections(work)
         host = "aarch64" if sys.platform == "darwin" and platform.machine() == "arm64" else ""
         compiler = ROOT / (".build/zincar1." + host if host else ".build/zincar1")
