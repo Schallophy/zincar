@@ -188,13 +188,14 @@ fn main(h, sp) {
             let mac = zcr_strcmp(t + 9, "macos-x86_64") == 0;
             let arm = zcr_strcmp(t + 9, "macos-aarch64") == 0;
             let win = zcr_strcmp(t + 9, "windows-x86_64") == 0;
-            if ((linux | mac | arm | win) == 0) {
+            let wa = zcr_strcmp(t + 9, "windows-aarch64") == 0;
+            if ((linux | mac | arm | win | wa) == 0) {
                 zcr_eprint("Unknown --target=");
                 zcr_eprint(t + 9);
                 zcr_eprintln(" (optional linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64)");
                 return 2;
             }
-            put64(h + 136, linux * TGT_LINUX + mac * TGT_MACOS + arm * TGT_ARM + win * TGT_WIN);
+            put64(h + 136, linux * TGT_LINUX + mac * TGT_MACOS + arm * TGT_ARM + win * TGT_WIN + wa * TGT_WIN_ARM);
         } else if (file == 0) {
             file = t;
         } else {
@@ -213,9 +214,9 @@ fn main(h, sp) {
         zcr_eprintln("zincar1: --emit=elf-asm requires Linux x86-64 native assembly output");
         return 2;
     }
-    if (get64(h + 168) == 2 && (get64(h + 136) != TGT_WIN ||
+    if (get64(h + 168) == 2 && ((!is_windows(h) && !is_windows_arm(h)) ||
         get64(h + 160) != BACKEND_NATIVE || do_ir || measure || stack_report)) {
-        zcr_eprintln("zincar1: --emit=coff-asm requires Windows x86-64 native assembly output");
+        zcr_eprintln("zincar1: --emit=coff-asm requires Windows native assembly output");
         return 2;
     }
     if (get64(h + 168) == 3 && (get64(h + 136) != TGT_MACOS ||
@@ -230,6 +231,12 @@ fn main(h, sp) {
     if ((stack != 0 || stack_report) && (do_ir | measure | (get64(h + 160) != BACKEND_NATIVE))) {
         if (stack_report) { zcr_eprintln("zincar1: --stack-report requires the native backend"); }
         else { zcr_eprintln("zincar1: --stack requires native assembly output"); }
+        return 2;
+    }
+
+    if (is_windows_arm(h) && ((get64(h + 160) != BACKEND_NATIVE) | hosted |
+        stack_guard | stack_report | (stack != 0))) {
+        zcr_eprintln("zincar1: Windows ARM64 uses native COFF, without C ABI or stack overrides");
         return 2;
     }
 
