@@ -1,0 +1,173 @@
+import "std:time";
+
+fn good(src: []u8, seconds: i64, ns: i64, canonical: []u8) bool {
+    match (time::parse_rfc3339(src)) {
+        case Ok(parsed_seconds, parsed_ns) {
+            let value = time::Timestamp { seconds: parsed_seconds, nanoseconds: parsed_ns };
+            if (parsed_seconds != seconds || parsed_ns != ns) { return false; }
+            var out: [time::RFC3339_MAX_BYTES]u8 = [];
+            match (time::format_rfc3339(value, view_mut(out))) {
+                case Written(n) {
+                    if (n != len(canonical)) { return false; }
+                    var i = 0;
+                    while (i < n) {
+                        if (out[i] != canonical[i]) { return false; }
+                        i = i + 1;
+                    }
+                    return true;
+                }
+                case Need(n) { return false; }
+                case Error(code) { return false; }
+            }
+        }
+        case Error(code, pos) { return false; }
+    }
+    return false;
+}
+
+fn bad(src: []u8, expected: i64, at: i64) bool {
+    match (time::parse_rfc3339(src)) {
+        case Ok(seconds, ns) { return false; }
+        case Error(code, pos) { return code == expected && pos == at; }
+    }
+    return false;
+}
+
+fn invalid_unix(seconds: i64, ns: i64, want: i64) bool {
+    match (time::timestamp_from_unix(seconds, ns)) {
+        case Error(code, at) { return code == want && at == -1; }
+        case Ok(actual_seconds, actual_ns) { return false; }
+    }
+    return false;
+}
+
+fn format_again() i64 {
+    let minus_one = time::Timestamp { seconds: -1, nanoseconds: 1 };
+    var out: [29]u8 = [];
+    out[0] = 90;
+    out[28] = 65;
+    match (time::format_rfc3339(minus_one, view_mut(out))) {
+        case Need(n) { if (n != 30) { return 39; } }
+        case Written(n) { return 40; }
+        case Error(code) { return 41; }
+    }
+    if (out[0] != 90 || out[28] != 65 || out[4] != 0) { return 42; }
+    var empty: [1]u8 = [];
+    match (time::format_rfc3339_offset(minus_one, -1439, view_mut(empty))) {
+        case Need(n) { if (n != time::RFC3339_MAX_BYTES) { return 43; } }
+        case Written(n) { return 44; }
+        case Error(code) { return 45; }
+    }
+    if (empty[0] != 0) { return 46; }
+    let invalid_fraction = time::Timestamp { seconds: 0, nanoseconds: 1000000000 };
+    match (time::format_rfc3339(invalid_fraction, view_mut(out))) {
+        case Error(code) { if (code != time::INVALID) { return 47; } }
+        case Written(n) { return 48; }
+        case Need(n) { return 49; }
+    }
+    let earliest = time::Timestamp { seconds: time::TIMESTAMP_MIN_SECONDS, nanoseconds: 0 };
+    match (time::format_rfc3339_offset(earliest, -1, view_mut(out))) {
+        case Error(code) { if (code != time::TIMESTAMP_RANGE) { return 50; } }
+        case Written(n) { return 51; }
+        case Need(n) { return 52; }
+    }
+    let latest = time::Timestamp { seconds: time::TIMESTAMP_MAX_SECONDS, nanoseconds: 0 };
+    match (time::format_rfc3339_offset(latest, 1, view_mut(out))) {
+        case Error(code) { if (code != time::TIMESTAMP_RANGE) { return 53; } }
+        case Written(n) { return 54; }
+        case Need(n) { return 55; }
+    }
+    match (time::format_rfc3339_offset(minus_one, -9223372036854775807 - 1, view_mut(out))) {
+        case Error(code) { if (code != time::INVALID) { return 56; } }
+        case Written(n) { return 57; }
+        case Need(n) { return 58; }
+    }
+    if (out[0] != 90 || out[28] != 65 || out[4] != 0) { return 59; }
+    if (!invalid_unix(9223372036854775807, 0, time::TIMESTAMP_RANGE)) { return 60; }
+    if (!invalid_unix(-9223372036854775807 - 1, 0, time::TIMESTAMP_RANGE)) { return 61; }
+    if (!invalid_unix(0, -1, time::INVALID)) { return 62; }
+    if (!invalid_unix(0, 1000000000, time::INVALID)) { return 63; }
+
+    // RFC 3339 formatting accepts an exact-size, non-NUL-terminated buffer.
+    let zero = time::Timestamp { seconds: 0, nanoseconds: 0 };
+    var fixed: [25]u8 = [];
+    let expected: []u8 = "1969-12-31T18:15:00-05:45";
+    match (time::format_rfc3339_offset(zero, -345, view_mut(fixed))) {
+        case Written(n) { if (n != len(fixed)) { return 64; } }
+        case Need(n) { return 65; }
+        case Error(code) { return 66; }
+    }
+    var i = 0;
+    while (i < len(expected)) {
+        if (fixed[i] != expected[i]) { return 67; }
+        i = i + 1;
+    }
+    // Scoped read-only input from owned bytes and transient ordinary slices
+    // both exercise the same public parser.
+    let owned = owned_bytes();
+    if (bytes_append(owned, fixed) != 0) { return 68; }
+    match (time::parse_rfc3339(bytes_view(owned))) {
+        case Ok(seconds, ns) { if (seconds != 0 || ns != 0) { return 69; } }
+        case Error(code, at) { return 70; }
+    }
+    return 0;
+}
+
+fn main() i64 {
+    if (!good("1970-01-01T00:00:00Z", 0, 0, "1970-01-01T00:00:00Z")) { return 1; }
+    if (!good("1969-12-31T23:59:59.999999999Z", -1, 999999999, "1969-12-31T23:59:59.999999999Z")) { return 2; }
+    if (!good("2000-02-29t12:34:56.120000000+02:30", 951818696, 120000000, "2000-02-29T10:04:56.12Z")) { return 3; }
+    if (!good("1970-01-01T00:29:00.023+00:30", -60, 23000000, "1969-12-31T23:59:00.023Z")) { return 4; }
+    if (!good("1969-12-31T23:00:00-01:00", 0, 0, "1970-01-01T00:00:00Z")) { return 5; }
+    if (!good("0000-01-01T23:59:00+23:59", time::TIMESTAMP_MIN_SECONDS, 0, "0000-01-01T00:00:00Z")) { return 6; }
+    if (!good("9999-12-31T00:00:59.1-23:59", time::TIMESTAMP_MAX_SECONDS, 100000000, "9999-12-31T23:59:59.1Z")) { return 7; }
+    if (!good("0000-02-29T00:00:00z", -62162121600, 0, "0000-02-29T00:00:00Z")) { return 8; }
+    if (!good("0400-01-01T00:00:00+00:00", -49544438400, 0, "0400-01-01T00:00:00Z")) { return 9; }
+    if (!good("2400-02-29T01:00:00.0+01:00", 13574563200, 0, "2400-02-29T00:00:00Z")) { return 10; }
+    if (!bad("", time::INVALID, 0) || !bad("202", time::INVALID, 3)) { return 11; }
+    if (!bad("1900-02-29T00:00:00Z", time::INVALID, 8)) { return 12; }
+    if (!bad("2021-04-31T00:00:00Z", time::INVALID, 8)) { return 13; }
+    if (!bad("2020-00-01T00:00:00Z", time::INVALID, 5)) { return 14; }
+    if (!bad("2020-12-00T00:00:00Z", time::INVALID, 8)) { return 15; }
+    if (!bad("2020-12-31T24:00:00Z", time::INVALID, 11)) { return 16; }
+    if (!bad("2020-12-31T23:60:00Z", time::INVALID, 14)) { return 17; }
+    if (!bad("2016-12-31T23:59:60Z", time::RFC3339_LEAP_SECOND, 17)) { return 18; }
+    if (!bad("2020-12-31T23:59:61Z", time::INVALID, 17)) { return 19; }
+    if (!bad("2020-12-31T23:59:59.Z", time::INVALID, 20)) { return 20; }
+    if (!bad("2020-12-31T23:59:59.1234567890Z", time::RFC3339_PRECISION, 29)) { return 21; }
+    if (!bad("2020-12-31T23:59:59-00:00", time::RFC3339_UNKNOWN_OFFSET, 19)) { return 22; }
+    if (!bad("2020-12-31T23:59:59+24:00", time::INVALID, 20)) { return 23; }
+    if (!bad("2020-12-31T23:59:59+00:60", time::INVALID, 23)) { return 24; }
+    if (!bad("2020-12-31T23:59:59+0001", time::INVALID, 22)) { return 25; }
+    if (!bad("2020-12-31T23:59:59+00:", time::INVALID, 23)) { return 26; }
+    if (!bad("2020-12-31T23:59:59Z ", time::INVALID, 20)) { return 27; }
+    if (!bad("2020-12-31 23:59:59Z", time::INVALID, 10)) { return 28; }
+    if (!bad("2020-12-31T23:59:59", time::INVALID, 19)) { return 29; }
+    if (!bad("0000-01-01T00:00:00+00:01", time::TIMESTAMP_RANGE, 19)) { return 30; }
+    if (!bad("9999-12-31T23:59:59.1-00:01", time::TIMESTAMP_RANGE, 21)) { return 31; }
+    if (!bad("2020-12-31T23:5x:59Z", time::INVALID, 15)) { return 32; }
+    if (!bad("2020-12-31T23:59:59Z中", time::INVALID, 20)) { return 33; }
+    var output: [36]u8 = [];
+    let epoch_values = time::timestamp_from_unix(-1, 999999999);
+    match (epoch_values) {
+        case Ok(seconds, ns) {
+            let value = time::Timestamp { seconds: seconds, nanoseconds: ns };
+            let wanted: []u8 = "1970-01-01T23:58:59.999999999+23:59";
+            output[35] = 79;
+            match (time::format_rfc3339_offset(value, 1439, view_mut(output))) {
+                case Written(n) {
+                    if (n != 35 || n != len(wanted) || output[35] != 79) { return 34; }
+                    var i = 0;
+                    while (i < n) {
+                        if (output[i] != wanted[i]) { return 35; }
+                        i = i + 1;
+                    }
+                }
+                case Need(n) { return 36; }
+                case Error(code) { return 37; }
+            }
+        }
+        case Error(code, pos) { return 38; }
+    }
+    return format_again();
+}

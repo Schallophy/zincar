@@ -38,6 +38,7 @@ CHECKED = (
 DECIMAL = FIXTURES / "decimal.zcr"
 STDIO = FIXTURES / "stdio-first.zcr"
 JSON = FIXTURES / "json.zcr"
+UTC_TIMESTAMP = FIXTURES / "time_timestamp.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
 OWNED_VIEW = FIXTURES / "owned-bytes-view.zcr"
 OWNED_FILE_WRITE = FIXTURES / "owned-file-write.zcr"
@@ -60,7 +61,7 @@ def windows_sources():
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"),
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
-            Path("tests/fixtures/time_fake_clock.zcr"),
+            Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,
             FIXTURES / "line-reader.zcr", LINE_FILTER,
             LINE_READER_EXAMPLES / "jsonl-transform.zcr",
             GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE)
@@ -229,6 +230,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         source_installed = compiler is not None
         if compiler is None:
             compiler = root / ".build/test/zincar1"
+        exercise("time_timestamp.py")(compiler, root, target, work, UTC_TIMESTAMP, build=build, env=env)
+        passed("std-time-timestamp (native and interpreted, default and opt)")
         exercise("argv_view.py")(compiler, root, target, work, build=build,
                                  cli=cli if source_installed else None, env=env)
         passed("scoped-argv-bytes")
