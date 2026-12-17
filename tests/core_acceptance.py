@@ -209,8 +209,12 @@ def run_core(root, cli, *, env=None, compiler=None):
             exe = build(name, source_arg, *language_flags)
             duration["run"]([exe], work, env, actual_clock)
             passed(name)
+        source_installed = compiler is not None
         if compiler is None:
             compiler = root / ".build/test/zincar1"
+        exercise("argv_view.py")(compiler, root, target, work, build=build,
+                                 cli=cli if source_installed else None, env=env)
+        passed("scoped-argv-bytes")
         duration["run_interpreted"](root, work, compiler, target, cases, env)
         exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
         passed("source-path-identity")
