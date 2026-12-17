@@ -121,6 +121,16 @@ fn main(hp, sp) i64 {
     dr_ok(st, "the stream is exactly five records", dr_walk_count(buf, n) == 5);
     dr_ok(st, "the next call is 0 (end of directory)", n2 == 0);
 
+    let plain = sys_open(f1, 0);
+    if (plain < 0) {
+        tst_bad(st, "cannot open the regular file for ENOTDIR coverage");
+    } else {
+        put8(buf, 42);
+        dr_ok(st, "getdents on a regular file reports ENOTDIR (-20)", sys_getdents(plain, buf, 4096) == 0 - 20);
+        dr_ok(st, "getdents leaves the buffer untouched on ENOTDIR", get8(buf) == 42);
+        sys_close(plain);
+    }
+
     // --- [2/3] the handle API ---------------------------------------------
     tst_out("[2/3] lib/dir.zcr: dr_init / dr_next / dr_name / dr_type\n");
     var h_storage:[48]u8 = [];
