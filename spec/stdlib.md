@@ -385,11 +385,14 @@ backend copies the four fields out of its own target structure (Linux `stat`, Da
 
 `dr_init(h, path, buf)` opens the directory and stores fd/buffer/capacity in the caller's 48-byte
 handle; `dr_next` refills through `sys_getdents` when the buffer is exhausted and walks the packed
-`[namelen][type][name][NUL]` stream; `dr_name`/`dr_type` describe the current entry, `dr_name_is`
-compares it, and `dr_close` closes the fd. The raw calls and byte reads sit in unsafe blocks, so a
-`--safe` caller only passes slices. Types keep the shared BSD/Linux `DT_*` values (4 directory,
-8 regular file, 10 symlink, 0 unknown). `examples/dir.zcr` is the safe acceptance case;
-`tests/dir.zcr` checks the raw stream on a directory it creates, the handle API and the safe caller.
+`[namelen][type][name][NUL]` stream. `dr_name` and `dr_type` describe the current entry, `dr_name_is`
+compares its name, and `dr_close_raw` clears the recorded handle before closing the fd.
+`dr_close` is an unsafe legacy alias. The state is not an opaque owner and its bytes can encode
+arbitrary addresses or handles, so **all** these operations require an explicit unsafe context in
+checked code, even though they accept slices. Treat the state as unique storage; do not edit or
+copy it. Types keep the shared BSD/Linux `DT_*` values (4 directory, 8 regular file, 10 symlink,
+0 unknown). [The directory example](../examples/dir.zcr) shows the raw calls inside checked code.
+`tests/dir.zcr` covers the packed stream and the caller-owned state API.
 
 ## 14. Current directory (`lib/cwd.zcr`)
 
@@ -473,7 +476,8 @@ flock argument spelling in this API:
 module lock;
 pub enum Acquire { Acquired(i64), Busy, Error(i64) }
 pub fn try_acquire(path: str) Acquire;
-pub fn close(handle: i64) i64;
+pub unsafe fn close_raw(handle: i64) i64;
+pub unsafe fn close(handle: i64) i64;  // legacy alias
 ```
 
 - `try_acquire(path)` is **non-blocking** and tries one exclusive lock on an open file
