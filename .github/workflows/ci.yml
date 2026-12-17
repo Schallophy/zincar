@@ -67,6 +67,43 @@ jobs:
           python3 -I -B tools/ci_platforms.py --event pull_request --base "$PR_BASE" \
             --head "$PR_HEAD" --merge "$PR_MERGE" --actions-output "$GITHUB_OUTPUT"
 
+      - name: Report scheduled and skipped native checks
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        shell: bash
+        env:
+          ROUTE_OUTCOME: ${{ steps.route.outcome }}
+          LINUX: ${{ steps.route.outputs.linux }}
+          MACOS_ARM64: ${{ steps.route.outputs.macos_arm64 }}
+          MACOS_X64: ${{ steps.route.outputs.macos_x64 }}
+          WINDOWS: ${{ steps.route.outputs.windows }}
+        run: |
+          report() {
+            local platform="$1" selection="$2" state
+            # Match job routing: only a successful, explicit skip skips a check.
+            if [[ "$ROUTE_OUTCOME" == success && "$selection" == skip ]]; then
+              state='Skipped (not run)'
+            else
+              state='Scheduled (not a test result)'
+            fi
+            printf '| %s | %s |\n' "$platform" "$state" >> "$GITHUB_STEP_SUMMARY"
+            printf '::notice title=CI routing — %s::%s\n' "$platform" "$state"
+          }
+
+          {
+            echo '### Native platform selection'
+            echo
+            echo 'This is the router’s selection, not a test result. Open the native jobs for their results.'
+            echo 'Missing or failed routing decisions schedule the affected jobs.'
+            echo
+            echo '| Platform | Routing decision |'
+            echo '| --- | --- |'
+          } >> "$GITHUB_STEP_SUMMARY"
+          report 'Linux x86-64' "$LINUX"
+          report 'macOS arm64' "$MACOS_ARM64"
+          report 'macOS x86-64' "$MACOS_X64"
+          report 'Windows x64' "$WINDOWS"
+
   # Only an explicit, successful "skip" permits avoiding a native job.
   # On push/manual (router skipped) and routing failure, all three run.
   linux:
