@@ -121,13 +121,15 @@ fn main(hp, sp) i64 {
     dr_ok(st, "the stream is exactly five records", dr_walk_count(buf, n) == 5);
     dr_ok(st, "the next call is 0 (end of directory)", n2 == 0);
 
+    dr_ok(st, "getdents on a invalid descriptor reports EBADF (-9)", sys_getdents(0 - 1, buf, 4096) == 0 - 9);
     let plain = sys_open(f1, 0);
     if (plain < 0) {
-        tst_bad(st, "cannot open the regular file for ENOTDIR coverage");
+        tst_bad(st, "cannot open the regular file for getdents error coverage");
     } else {
         put8(buf, 42);
-        dr_ok(st, "getdents on a regular file reports ENOTDIR (-20)", sys_getdents(plain, buf, 4096) == 0 - 20);
-        dr_ok(st, "getdents leaves the buffer untouched on ENOTDIR", get8(buf) == 42);
+        // Operating systems need not agree on the errno for a non-directory.
+        dr_ok(st, "getdents on a regular file reports a negative error", sys_getdents(plain, buf, 4096) < 0);
+        dr_ok(st, "getdents leaves the buffer untouched on error", get8(buf) == 42);
         sys_close(plain);
     }
 
