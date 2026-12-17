@@ -18,10 +18,9 @@ unchanged without the explicit test-build macro.
   non-executable, flushes the instruction cache, registers the ARM64 unwind
   table and runs the entry on a separate stack. It reuses the Windows
   command-line quoting, console control and fault handling.
-* The test-only bridge accepts a size-prefixed fixture through stdin, leaving
-  trailing stdin bytes to the compiled script. This is not the public
-  protocol: a future installed runner must use separate compiler/image
-  pipes so the script receives its original stdin handle unchanged.
+* The test-only bridge accepts an image on a separate inherited pipe,
+  preserving the script’s original standard handles. The probe is not an
+  installed entry point.
 
 Local verification (with LLVM clang and lld-link on PATH or the existing
 `ZINCAR_WINDOWS_ARM64_CLANG` / `ZINCAR_WINDOWS_ARM64_LLD` overrides):

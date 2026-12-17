@@ -19,8 +19,6 @@
 #if defined(_M_ARM64EC) || (!defined(_M_ARM64) && !defined(__aarch64__))
 #error ARM64 JIT probe requires a native ARM64 runner
 #endif
-#include <fcntl.h>
-#include <io.h>
 #include "jit_windows_arm64.h"
 #endif
 
@@ -477,35 +475,37 @@ done:
     return result;
 }
 
-/* Private native CI bridge: the harness passes only an independently
- * compiler-built fixture on stdin, prefixed with its little-endian size.
- * Preserve the remaining bytes for script stdin. Never part of bin/zincar. */
+/* Private native test bridge. The pipe handle is separate from original
+ * script stdin and inherited only for this invocation. */
 static int arm64_probe(int argc, wchar_t **argv) {
-    if (argc < 3 || _setmode(_fileno(stdin), _O_BINARY) < 0) return 2;
-    HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
-    uint8_t header[4];
-    DWORD offset = 0;
-    while (offset < sizeof header) {
+    if (argc < 4) return 2;
+    wchar_t *end;
+    uint64_t token = wcstoull(argv[2], &end, 10);
+    if (!token || (uint64_t)(uintptr_t)token != token || !end || *end) return 2;
+    HANDLE input = (HANDLE)(uintptr_t)token;
+    if (input == GetStdHandle(STD_INPUT_HANDLE) || input == GetStdHandle(STD_OUTPUT_HANDLE) ||
+        input == GetStdHandle(STD_ERROR_HANDLE) || GetFileType(input) != FILE_TYPE_PIPE ||
+        !SetHandleInformation(input, HANDLE_FLAG_INHERIT, 0)) return 2;
+    uint8_t *image = malloc(ARM64_JIT_CAP);
+    if (!image) { close_handle(input); return fail("out of memory"); }
+    DWORD size = 0, result = 1;
+    for (;;) {
         DWORD n = 0;
-        if (!ReadFile(input, header + offset, (DWORD)sizeof header - offset, &n, NULL) || !n)
-            return fail("incomplete ARM64 fixture header");
-        offset += n;
-    }
-    uint32_t size = arm64_jit_get(header, 4);
-    if (!size || size > ARM64_JIT_CAP) return fail("invalid ARM64 fixture size");
-    uint8_t *image = malloc(size);
-    if (!image) return fail("out of memory");
-    offset = 0;
-    while (offset < size) {
-        DWORD n = 0;
-        if (!ReadFile(input, image + offset, size - offset, &n, NULL) || !n) {
-            free(image);
-            return fail("incomplete ARM64 fixture image");
+        if (size == ARM64_JIT_CAP) { fail("ARM64 image exceeds limit"); goto done; }
+        if (!ReadFile(input, image + size, ARM64_JIT_CAP - size, &n, NULL)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) break;
+            fail("cannot read ARM64 image pipe");
+            goto done;
         }
-        offset += n;
+        if (!n) break;
+        size += n;
     }
-    script_command = quote(argv + 2);
-    DWORD result = script_command ? arm64_execute(image, size) : fail("script arguments are too long");
+    close_handle(input);
+    input = NULL;
+    script_command = quote(argv + 3);
+    result = script_command ? arm64_execute(image, size) : fail("script arguments are too long");
+done:
+    close_handle(input);
     free(script_command);
     free(image);
     return (int)result;
