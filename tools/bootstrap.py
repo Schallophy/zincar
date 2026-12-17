@@ -201,7 +201,7 @@ def copy_current(result, compiler, assembler):
         shutil.copyfile(assembler, result / "assembler")
 
 
-def cold_bootstrap(target, *, source_root=None, result=None):
+def cold_bootstrap(target, *, source_root=None, result=None, prepared=None):
     """Audit the working sources, leaving the caller's build products untouched."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp)
@@ -249,6 +249,10 @@ def cold_bootstrap(target, *, source_root=None, result=None):
                             str(trust / "zincar3"), str(trust / "zincar-as")],
                            cwd=work, env=env, check=True)
         copy_current(result, trust / "zincar3", trust / "zincar-as")
+        if prepared is not None:
+            # Canonicalize only our own temporary root (/var on macOS), not
+            # the .build leaf. Consumers reject symlinked tool/cache entries.
+            prepared(work.resolve(strict=True) / ".build")
     print(f"Cold bootstrap passed ({target}); scratch products discarded")
     return 0
 
