@@ -2094,15 +2094,8 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
             var pr = 0;
             if (n_blob(pn) == PARAM_SCOPED_BYTES) {
                 if (is_argv_view(a)) { pr = gen_argv_view(g, a); }
-                else if (is_bytes_view(a)) {
-                    if (n_kids(a) != 1) { g_fail(g, n_line(a), "bytes_view expects one named local owner"); }
-                    let b = owner_named(g, n_child(a), n_line(a));
-                    borrow_push(g, b, n_line(a), 1);
-                    let state = get64(b + 56);
-                    let addr = owner_load(g, state, 0);
-                    let len = owner_load(g, state, 1);
-                    pr = vpair(g, VT(addr), VN(addr), VT(len), VN(len));
-                } else { pr = gen_slice_checked(g, a, n_line(a), n_extra(pn), 1); }
+                else if (is_bytes_view(a)) { pr = gen_owned_bytes_view(g, a); }
+                else { pr = gen_slice_checked(g, a, n_line(a), n_extra(pn), 1); }
             } else {
                 pr = gen_slice_as(g, a, n_line(a), n_extra(pn));
             }
@@ -3714,8 +3707,15 @@ fn gen_binding(g, s) {
     if (n_kind(init_expr) == 18 && owner_op(n_name(init_expr), n_namelen(init_expr)) == 1) {
         return gen_owner_init(g, s, init_expr);
     }
-    if (n_kind(init_expr) == 18 && owner_op(n_name(init_expr), n_namelen(init_expr)) == 10) {
-        return gen_file_init(g, s, init_expr);
+    if (n_kind(init_expr) == 18) {
+        let op = owner_op(n_name(init_expr), n_namelen(init_expr));
+        if (op == 10 || op == 14 || op == 15) { return gen_file_init(g, s, init_expr, op); }
+        if (op == 18) {
+            if (n_extra(s) || n_blob(s)) { g_fail(g, line, "bind checked close with let status = file_close_checked(file)"); }
+            let val = bind_slot(g, gen_file_release(g, init_expr, 1));
+            declare(g, n_name(s), n_namelen(s), VT(val), VN(val), 0, 0, 0, 0);
+            return 0;
+        }
     }
     if (n_kind(init_expr) == 35) {
         let base = bind_slot(g, gen_array_init(g, init_expr, ann));
@@ -4554,7 +4554,7 @@ fn gen_stmt(g, s) {
         if (n_kind(e) == 18) {
             let owner = owner_op(n_name(e), n_namelen(e));
             if (owner == 8) { return gen_owner_release(g, e); }
-            if (owner == 13) { return gen_file_release(g, e); }
+            if (owner == 13) { return gen_file_release(g, e, 0); }
             let rt = call_ret_type(g, e);
             if (is_enum(rt)) {
                 gen_enum(g, e, rt);

@@ -226,6 +226,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("raw-handle-authority")
         exercise("owned_file.py")(compiler, root, target, env=env)
         passed("owned-file-lifecycle")
+        exercise("owned_file_write.py")(compiler, root, target, work, build=build, env=env)
+        passed("owned-file-write")
         duration["run_interpreted"](root, work, compiler, target, cases, env)
         exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
         passed("source-path-identity")

@@ -16,5 +16,5 @@ handle before attempting OS close.
 
 This change only applies to checked compilation. Legacy/default bootstrap
 still compiles unchecked sources as before. Prefer the [checked local file
-owner](owned-file.md) for read-only files; it exposes neither the raw descriptor
+owner](owned-file.md) for ordinary file reads and writes; it exposes neither the raw descriptor
 nor an operation that can copy it.

@@ -22,13 +22,18 @@ fn owner_op(p, n) {
     if (name_is(p, n, "file_status", 11)) { return 11; }
     if (name_is(p, n, "file_read", 9)) { return 12; }
     if (name_is(p, n, "file_close", 10)) { return 13; }
+    if (name_is(p, n, "file_open_truncate", 18)) { return 14; }
+    if (name_is(p, n, "file_open_append", 16)) { return 15; }
+    if (name_is(p, n, "file_write", 10)) { return 16; }
+    if (name_is(p, n, "file_write_all", 14)) { return 17; }
+    if (name_is(p, n, "file_close_checked", 18)) { return 18; }
     return 0;
 }
 
 fn owner_arity(op) {
     if (op == 1) { return 0; }
     if (op == 6) { return 3; }
-    if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12) { return 2; }
+    if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12 || (op >= 14 && op <= 17)) { return 2; }
     return 1;
 }
 
@@ -115,6 +120,19 @@ fn owner_named(g, e, line) {
         g_fail(g, line, "owned bytes cannot be used after release");
     }
     return b;
+}
+
+// Caller encloses this argument in a borrow mark and ends the borrow after
+// lowering the nonescaping consumer.
+fn gen_owned_bytes_view(g, a) {
+    let line = n_line(a);
+    if (n_kids(a) != 1) { g_fail(g, line, "bytes_view expects one named local owner"); }
+    let b = owner_named(g, n_child(a), line);
+    borrow_push(g, b, line, 1);
+    let state = get64(b + 56);
+    let addr = owner_load(g, state, 0);
+    let len = owner_load(g, state, 1);
+    return vpair(g, VT(addr), VN(addr), VT(len), VN(len));
 }
 
 fn owner_sys(g, sym, n, a, b) {
