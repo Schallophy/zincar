@@ -35,6 +35,7 @@ CHECKED = (
     ("borrow-try", FIXTURES / "borrow-try.zcr", False),
     ("owned-bytes", FIXTURES / "owned-bytes.zcr", False),
 )
+DECIMAL = FIXTURES / "decimal.zcr"
 STDIO = FIXTURES / "stdio-first.zcr"
 JSON = FIXTURES / "json.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
@@ -56,7 +57,7 @@ def windows_sources():
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW,
-            JSON, OWNED_VIEW,
+            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"),
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"),
@@ -171,6 +172,10 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             verify(build("std-args-many" + suffix, ARGS_MANY, *flags),
                    *(["a"] * 2499), payload)
             passed("std-args" + suffix)
+
+        for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            verify(build("checked-decimal" + suffix, DECIMAL, *flags), "-42")
+            passed("checked-decimal" + suffix)
 
         line_reader = exercise("line_reader.py")
         file_borrow = runpy.run_path(str(ROOT / "tests/file_borrow.py"))
