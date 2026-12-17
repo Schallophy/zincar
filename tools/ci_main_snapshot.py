@@ -218,7 +218,7 @@ def exercise(repo, target, base, head, merge, directory, expected, *, full=False
     started = perf_counter()
     raw = trusted_bytes(directory, target, base, closure(tree(repo, base)), expected)
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
-        work = Path(tmp)
+        work = Path(tmp).resolve()
         anchor["stage"](work, target, repo)
         compiler, assembler = pair_in(work, target, raw)
         with anchor["isolated_process"](work, target):
