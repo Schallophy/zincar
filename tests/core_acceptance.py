@@ -180,12 +180,13 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
 
         line_reader = exercise("line_reader.py")
         file_borrow = runpy.run_path(str(ROOT / "tests/file_borrow.py"))
+        filter_checks = runpy.run_path(str(ROOT / "tests/line_filter.py"))
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
             reader = build("line-reader" + suffix, FIXTURES / "line-reader.zcr", *flags)
             line_filter = build("line-filter" + suffix, LINE_FILTER, *flags)
             frames = build("jsonl-frames" + suffix, LINE_READER_EXAMPLES / "jsonl-transform.zcr", *flags)
             line_reader(reader, line_filter, frames, work, env=env)
-            file_borrow["check_filter"](line_filter, work, env)
+            filter_checks["check_native"](line_filter, work, env)
             passed("line-reader" + suffix)
 
         grow_probe = runpy.run_path(str(ROOT / "experiments/growing-line-reader/verify_bench.py"))
@@ -247,6 +248,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("owned-file-write")
         file_borrow["exercise"](compiler, root, target, work, FILE_BORROW, build=build, env=env)
         passed("file-borrow")
+        filter_checks["exercise"](compiler, root, target, LINE_FILTER, env=env)
+        passed("ir-growing-line-filter")
         duration["run_interpreted"](root, work, compiler, target, cases, env)
         exercise("source_path_identity.py")(compiler, root, target, work, env=env, build=build)
         passed("source-path-identity")
