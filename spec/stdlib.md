@@ -351,6 +351,14 @@ See [the File contract and
 examples](owned-file.md). Keep numeric descriptors for borrowed streams or
 [explicit raw handle ownership](raw-handle-authority.md).
 
+### Runtime text as read-only bytes
+
+A checked script can reuse the bytes from an argument without a scratch
+copy: `let text = args::get(1);` then `find(str_view(text))`, where `find`
+takes `scoped []u8`. See the [proven backing and scope rules](v0.md).
+An out-of-range `args::get` remains null; the view has zero bytes, just as
+for empty text. Test `text == 0` first if absence matters.
+
 ### Buffered input by physical line
 
 [`lib/line_reader.zcr`](../lib/line_reader.zcr) uses a caller-owned descriptor,
