@@ -1,6 +1,7 @@
 // Native emitter: consume IR directly and validate before writing any output.
 // x86-64 arguments and temporaries occupy 8-byte slots; see ARCHITECTURE.md.
 
+include "fnmeta.zcr";
 include "ir.zcr";
 include "stack_model.zcr";
 include "stack_guard.zcr";
@@ -1822,14 +1823,16 @@ fn be_emit(h, stack, report, explicit, guard) {
     var reserve = stack;
     if (report || explicit || auto) {
         let model = alloc(64);
-        let rows = alloc(SM_ROWS * SM_ROW);
+        let count = ir_fn_count(h) + 1;
+        let rows = fn_meta_alloc(count * SM_ROW);
         let edges = alloc(SM_EDGES * SM_EDGE);
         let helpers = alloc(SM_WIN_HELPERS * SM_WIN_HELPER_ROW);
-        sm_init(model, h, rows, edges, helpers);
+        sm_init(model, h, rows, count, edges, helpers);
         // The temporary reserve only sizes the suppressed startup
         // mapping/directive. It does not change per-frame/ABI depth.
         be_run(h, mainf, tsel(auto, APP_STACK_BYTES, stack), model, auto && guard, 0);
         reserve = sm_result(model, h, stack, report, explicit);
+        fn_meta_free(rows, count * SM_ROW);
         if (report) { return 0; }
     }
     return be_run(h, mainf, reserve, 0, guard, 0);

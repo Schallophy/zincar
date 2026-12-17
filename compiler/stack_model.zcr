@@ -3,7 +3,6 @@
 // The suppressed-output pass records the same layout decisions as emission.
 include "ir.zcr";
 
-const SM_ROWS = FNS_MAX + 1;
 const SM_ROW = 88;
 const SM_EDGES = 81921; // independent call-edge analysis budget
 const SM_EDGE = 32;
@@ -20,16 +19,15 @@ const STACK_AUTO = 0 - 1;   // unresolved policy, never passed to an emitter
 // Row: function, frame, local peak, assured local peak, edge head,
 // assured first edge, entry-prefix live, memoized bound, DFS color, reasons,
 // seen in the assured prefix.
-fn sm_init(s, h, rows, edges, helpers) {
+fn sm_init(s, h, rows, count, edges, helpers) {
     zcr_memset(s, 0, 64);
-    zcr_memset(rows, 0, SM_ROWS * SM_ROW);
+    zcr_memset(rows, 0, count * SM_ROW);
     put64(s, rows);
     put64(s + 24, edges);
     put64(s + 48, helpers);
     var n = 1;
     var f = fns(h);
     while (f != 0) {
-        if (n >= SM_ROWS) { sm_fail("too many functions in native stack analysis"); }
         put64(rows + n * SM_ROW, f);
         n = n + 1;
         f = get64(f);

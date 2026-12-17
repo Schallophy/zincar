@@ -320,12 +320,15 @@ fn extra<T>(x:T) T { if ("temp" == "entry") { return x; } return x; }
     bad("raw_builtin", "fn bad<T>(x:T) T { return get8(x); }\n"+MAIN, "raw built-in")
     bad("shadow", "fn id<i32>(x:i32) i32 { return x; }\n"+MAIN, "cannot shadow a known type")
     bad("main", "fn main<T>(x:T) T { return x; }", "unsafe functions and main cannot be generic")
-    full = "".join(f"fn q{i}() {{ return 0; }}\n" for i in range(1022))
-    bad("instance_limit", full+FIRST_OR+"fn main() { let x:[1]u8=[]; return first_or(x,42); }",
-        "too many functions (limit 1024)", "note: instantiating first_or<u8>")
+    # Function metadata is input-sized. Requesting a concrete instance is
+    # permitted even after the former 1024-row aggregate boundary.
+    full = "".join(f"fn q{i}() {{ return 0; }}\n" for i in range(1100))
+    positive(work, "specialize_after_old_function_limit",
+             full + FIRST_OR
+             + "fn main() { let x:[1]u8=[42]; return first_or(x,0); }")
 
     # relay's deferred body requests leaf after an unrelated instance is
-    # queued. Its first-demand notes must survive wrap's completed inference.
+    # queued. Exercise that path on either side of the former aggregate limit.
     def nested_capacity(prefix):
         return "".join(f"fn q{i}() {{ return 0; }}\n" for i in range(prefix)) + """
 fn leaf<T>(x: T) T { return x; }
@@ -338,11 +341,29 @@ fn main() i64 {
     return result;
 }
 """
-    positive(work, "nested_capacity_edge", nested_capacity(1015))
-    diagnostic = bad("nested_capacity_overflow", nested_capacity(1016),
-                     "too many functions (limit 1024)", "note: instantiating leaf<i64>",
-                     "note: instantiating relay<i64>", "note: inferring wrap declared at")
-    assert "unrelated" not in diagnostic, diagnostic
+    positive(work, "nested_specialization_at_old_limit", nested_capacity(1015))
+    positive(work, "nested_specialization_over_old_limit", nested_capacity(1016))
+
+    # A genuine type error still keeps the innermost-to-outermost inference
+    # notes after an unrelated specialization has already been requested.
+    bad_call = nested_capacity(1100).replace(
+        "fn main() i64 {",
+        "fn pair<T>(a: T, b: T) T { return a; }\nfn main() i64 {",
+    ).replace(
+        "    let result = wrap(relay(42));\n    let other = unrelated(true);",
+        "    let other = unrelated(true);\n"
+        "    let left: i16 = 1;\n"
+        "    let right: u16 = 2;\n"
+        "    let result = wrap(relay(pair(left, right)));",
+    )
+    diagnostic = bad("nested_specialization_type_error", bad_call,
+                     "conflicting T at argument 2",
+                     "note: inferring pair declared at",
+                     "note: inferring relay declared at",
+                     "note: inferring wrap declared at")
+    ordered = [diagnostic.index(f"inferring {name} declared at")
+               for name in ("pair", "relay", "wrap")]
+    assert ordered == sorted(ordered) and "unrelated" not in diagnostic, diagnostic
 
 
 if __name__ == "__main__":
