@@ -3,7 +3,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
+import runpy
+
+SCRATCH = runpy.run_path(str(Path(__file__).with_name("bootstrap_scratch.py")))["bootstrap_scratch"]
 
 TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64")
 MIB = 1024**2
@@ -35,7 +37,7 @@ def read_report(data):
 
 
 def verify(host, compiler, assembler):
-    with tempfile.TemporaryDirectory(prefix="zincar-frame-", dir=".") as tmp:
+    with SCRATCH(prefix="zincar-frame-", dir=".") as tmp:
         work = Path(tmp)
         branch = work / "branch.zcr"
         branch.write_text("""

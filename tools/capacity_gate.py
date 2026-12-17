@@ -5,7 +5,9 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
-import tempfile
+import runpy
+
+SCRATCH = runpy.run_path(str(Path(__file__).with_name("bootstrap_scratch.py")))["bootstrap_scratch"]
 
 CI_SOURCE_REFERENCE = 1_048_576  # predecessor envelope, not a runtime capacity
 HISTORICAL_LABEL_MAX = 8192
@@ -118,7 +120,7 @@ def verify(target, compiler, assembler):
         raise ValueError(f"invalid aligned compiler IR watermark: {used}/{budget}")
     print(f"Compiler capacity: IR lowering arena {used}/{budget} bytes", flush=True)
 
-    with tempfile.TemporaryDirectory(prefix="zincar-capacity-", dir=".") as tmp:
+    with SCRATCH(prefix="zincar-capacity-", dir=".") as tmp:
         work = Path(tmp)
         main = b"fn main() i64 { return 42; }"
         (work / "report.zcr").write_bytes(main)

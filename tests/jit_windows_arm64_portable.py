@@ -8,9 +8,9 @@ import shutil
 import struct
 import subprocess
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRATCH = runpy.run_path(str(ROOT / "tools/bootstrap_scratch.py"))["bootstrap_scratch"]
 
 
 def run(argv, **kwargs):
@@ -48,7 +48,7 @@ def exercise(compiler):
     assert machine(compiler) == 0x8664
     clang = Path(os.environ["ZINCAR_WINDOWS_ARM64_CLANG"])
     assert machine(clang) == 0xaa64
-    with tempfile.TemporaryDirectory(prefix="Zincar ARM64 kit ! ") as tmp:
+    with SCRATCH(prefix="Zincar ARM64 kit ! ") as tmp:
         scratch = Path(tmp)
         kit = scratch / "tool kit"
         work = scratch / "external script ! work"
@@ -139,7 +139,7 @@ def source_native():
     # ladder, whose .exe stages run under Windows' x64 emulation.
     runpy.run_path(str(ROOT / "tests/python_windows_arm64.py"))["assert_native_windows"]()
     bootstrap = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
-    with tempfile.TemporaryDirectory(prefix="Zincar ARM64 local compiler ") as tmp:
+    with SCRATCH(prefix="Zincar ARM64 local compiler ") as tmp:
         stage = Path(tmp)
         assert bootstrap["windows_bootstrap"](False, source_root=ROOT, result=stage) == 0
         compiler, assembler = stage / "compiler", stage / "assembler"

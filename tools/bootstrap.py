@@ -63,7 +63,7 @@ def stage_sources(work, windows=False, source_root=None):
     """Copy the bootstrap inputs, never a cached tool, wheel, dylib or bytecode."""
     root = Path(source_root or ROOT).resolve()
     files = [root / name for name in (
-        "tools/tool_policy.py",
+        "tools/tool_policy.py", "tools/bootstrap_scratch.py",
         "tools/jit_tools.py", "tools/jit_linux.py",
         "bin/zincar", "zincarc", "bootstrap.lock", "tools/bootstrap.py", "tools/capacity_gate.py",
         "tools/anchor_audit.py", "tools/bootstrap_anchors.json", "tools/bootstrap_seed.json", "tests/bootstrap_token_anchor.py",
@@ -171,7 +171,8 @@ def build_windows_jit(work):
 
 def windows_bootstrap(install, *, source_root=None, result=None):
     """Always rebuild from staged text, even when the same pair is installed."""
-    with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
+    scratch = runpy.run_path(str(Path(__file__).with_name("bootstrap_scratch.py")))["bootstrap_scratch"]
+    with scratch(prefix="zincar-cold-") as tmp:
         work = Path(tmp)
         stage_sources(work, windows=True, source_root=source_root)
         system = Path(os.environ["SystemRoot"])
