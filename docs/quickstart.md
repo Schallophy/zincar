@@ -74,11 +74,12 @@ declared by your own module still works with explicit `match`; it does not
 enable `?`. The [language spec](../spec/v0.md#checked-early-return-bindings)
 explains which functions and bindings support propagation.
 
-For command-line arguments, the current entry point may receive the
-startup address as `fn main(hp, sp) i64`. Reading it with `zcr_argc` and
-`zcr_argv` requires `unsafe` under `--safe`; a program that does not read
-arguments can keep the argument-free `main` shown above. See
-[zcat](../examples/zcat.zcr) for the current idiom.
+For command-line arguments, import `std:args` and use `args::count()`
+and `args::get(index)`; index 0 is the program name when present. You
+do not need an unsafe startup-address reader in an ordinary program.
+An out-of-range index returns null. See the
+[standard library contract](../spec/stdlib.md) for argument lifetime and
+host behavior.
 
 ## Read a compiler diagnostic
 
@@ -110,7 +111,8 @@ program without writing an executable.
 ## Tests and upgrades
 
 - **Linux/macOS:** `python3 tools/bootstrap.py --install` builds and installs
-the compiler, assembler and, on Apple Silicon, the version-paired JIT tools.
+the compiler, assembler and the installed script tools on Linux x86-64
+  and Apple Silicon.
 List suites with `./bin/zincar test --list`. Run the strict
   suite and trust checks with `./bin/zincar test -j 4 --strict --trust`.
   The full suite uses host developer tools such as Clang; see the repository's
