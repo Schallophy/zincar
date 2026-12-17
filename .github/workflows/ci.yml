@@ -128,6 +128,7 @@ jobs:
         run: git config --global core.autocrlf false
 
       - name: Set up primary Python
+        id: primary-python
         uses: actions/setup-python@v5
         with:
           python-version: ${{ env.CI_PYTHON }}
@@ -182,8 +183,35 @@ jobs:
           python -I -B tests/anchor_audit.py
           python -I -B tests/anchor_artifact.py
 
+      - name: Check out source in linux-312-source
+        if: env.CI_TARGET == 'linux-x86_64'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: linux-312-source
+          persist-credentials: false
+
+      - name: Set up Linux Python 3.12
+        id: linux-python312
+        if: env.CI_TARGET == 'linux-x86_64'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          update-environment: false
+
+      - name: Run both Linux cold bootstraps and native zscan
+        if: env.CI_TARGET == 'linux-x86_64'
+        working-directory: cold-source
+        env:
+          PY39: ${{ steps.primary-python.outputs.python-path }}
+          PY312: ${{ steps.linux-python312.outputs.python-path }}
+        shell: bash
+        run: |
+          "$PY39" -I -B tests/ci_linux_phases_test.py
+          "$PY39" -I -B tests/ci_linux_phases.py "$GITHUB_SHA" . ../linux-312-source "$PY39" "$PY312"
+
       - name: Cold source bootstrap (discard all outputs)
-        if: ${{ env.CI_TARGET != 'windows-x86_64' && env.CI_TARGET != 'macos-x86_64' }}
+        if: env.CI_TARGET == 'macos-aarch64'
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
 
@@ -560,31 +588,6 @@ jobs:
           python -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as
           --seed-parity
 
-      - name: Check out source in linux-312-source
-        if: ${{ runner.os == 'Linux' }}
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: linux-312-source
-          persist-credentials: false
-
-      - name: Set up Linux Python 3.12
-        if: runner.os == 'Linux'
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-
-      - name: Cold source bootstrap (Linux Python 3.12)
-        if: runner.os == 'Linux'
-        working-directory: linux-312-source
-        run: python -I -B tests/ci_source_install.py cold linux-x86_64
-
-      - name: Bootstrap the driver and run native zscan smoke (Python 3.12)
-        if: runner.os == 'Linux'
-        working-directory: linux-312-source
-        run: |
-          test ! -e .build
-          python3 -I -B tests/zscan_smoke.py
 
   macos_arm64:
     name: macOS arm64
