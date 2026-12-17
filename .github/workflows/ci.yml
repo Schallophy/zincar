@@ -33,6 +33,11 @@ jobs:
             timeout: 65
     runs-on: ${{ matrix.host.runner }}
     timeout-minutes: ${{ matrix.host.timeout }}
+    env:
+      # Inherit neither an out-of-tree bootstrap output location nor a
+      # Python override from the runner; each checkout owns its receipts.
+      BOOTSTRAP_DIR: ''
+      PY: ''
     steps:
       - name: Preserve source line endings
         if: runner.os == 'Windows'
@@ -131,7 +136,9 @@ jobs:
       - name: Full test suite and trust chain
         if: runner.os != 'Windows'
         working-directory: strict-source
-        run: ./bin/zincar test -j 4 --trust --strict
+        run: |
+          python -I -B tests/ci_source_install.py verify ${{ matrix.host.target }}
+          ./bin/zincar test -j 4 --trust --strict
 
       - name: Versions
         if: ${{ matrix.host.target == 'linux-x86_64' }}
