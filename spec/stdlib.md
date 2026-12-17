@@ -830,3 +830,35 @@ swapped buffers, overlap rejection, bitmap aliasing and verbatim rejection.
 original #83 writer (including `write_value`, deep nesting, re-escaping, tiny
 scratch, buffer exhaustion and retry) and exercises supported disjoint and
 rejected overlapping layouts, bitmap aliasing and stream flush boundaries.
+
+
+## Checked decimal integers
+
+Import [`lib/decimal.zcr`](../lib/decimal.zcr) by path. The module
+provides `decimal::parse_i64(bytes)` and `decimal::parse_u64(bytes)` for
+read-only byte views, including direct `argv_view(index)` and
+`bytes_view(owner)` arguments. Parsing borrows the input for the call:
+no copy, allocation, terminator scan, or locale rules.
+
+- Signed inputs may start with one ASCII `+` or `-`; unsigned inputs
+  accept only ASCII digits. At least one digit is required. Leading zeros
+  are accepted. Whitespace, separators, Unicode digits, and trailing bytes
+  are not accepted.
+- `Value(n)` contains the exact integer. `Overflow()` means the entire
+  input matched the syntax but the value was outside the target range.
+- `Invalid(offset)` locates the first invalid byte, starting at zero.
+  For empty input or a sign without digits, it points just past the input.
+  Invalid syntax takes precedence over overflow, even for a long prefix.
+
+```zincar
+import "../lib/decimal.zcr";
+
+fn positive_count(bytes: scoped []u8) i64 {
+    match (decimal::parse_i64(bytes)) {
+        case Value(n) { if (n > 0) { return n; } return -1; }
+        case Invalid(_) { return -1; }
+        case Overflow() { return -1; }
+    }
+    return -1;
+}
+```

@@ -1,0 +1,59 @@
+module decimal;
+
+// Invalid carries the zero-based offset of the first non-digit, or the end
+// of the input when a digit is required there. Syntax wins over overflow.
+pub enum Signed { Value(i64), Invalid(i64), Overflow() }
+pub enum Unsigned { Value(u64), Invalid(i64), Overflow() }
+
+fn magnitude(src: scoped []u8, start: i64, cutoff: u64, tail: u64) self::Unsigned {
+    if (start == len(src)) { return self::Unsigned.Invalid(start); }
+    var value: u64 = 0;
+    var overflow = false;
+    var i = start;
+    while (i < len(src)) {
+        let byte = src[i];
+        if (byte < 48 || byte > 57) { return self::Unsigned.Invalid(i); }
+        let digit: u64 = byte - 48;
+        if (!overflow) {
+            if (value > cutoff || (value == cutoff && digit > tail)) { overflow = true; }
+            else { value = value * 10 + digit; }
+        }
+        i = i + 1;
+    }
+    if (overflow) { return self::Unsigned.Overflow(); }
+    return self::Unsigned.Value(value);
+}
+
+pub fn parse_u64(src: scoped []u8) self::Unsigned {
+    // Reconstruct the scalar carrier; no borrowed slice leaves this call.
+    match (self::magnitude(src, 0, 1844674407370955161, 5)) {
+        case Value(value) { return self::Unsigned.Value(value); }
+        case Invalid(offset) { return self::Unsigned.Invalid(offset); }
+        case Overflow() { return self::Unsigned.Overflow(); }
+    }
+    return self::Unsigned.Invalid(0);
+}
+
+pub fn parse_i64(src: scoped []u8) self::Signed {
+    var start = 0;
+    var negative = false;
+    var tail: u64 = 7;
+    if (len(src) != 0) {
+        if (src[0] == 45) { start = 1; negative = true; tail = 8; }
+        if (src[0] == 43) { start = 1; }
+    }
+    match (self::magnitude(src, start, 922337203685477580, tail)) {
+        case Value(value) {
+            let signed_max: u64 = 9223372036854775807;
+            if (value > signed_max) {
+                return self::Signed.Value(-9223372036854775807 - 1);
+            }
+            let signed: i64 = value;
+            if (negative) { return self::Signed.Value(0 - signed); }
+            return self::Signed.Value(signed);
+        }
+        case Invalid(offset) { return self::Signed.Invalid(offset); }
+        case Overflow() { return self::Signed.Overflow(); }
+    }
+    return self::Signed.Invalid(0);
+}
