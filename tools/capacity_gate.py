@@ -244,12 +244,12 @@ def verify(target, compiler, assembler):
 
         fixture_id = 0
 
-        def run_fixture(source):
+        def run_fixture(source, *flags):
             nonlocal fixture_id
             fixture_id += 1
             # Absolute tool paths; fixture sources remain relative to their cwd.
             cas = work / "program.cas"
-            cas.write_bytes(invoke([compiler, source, flag], cwd=work).stdout)
+            cas.write_bytes(invoke([compiler, source, flag, *flags], cwd=work).stdout)
             # Darwin may bind an ad-hoc signature to the executed inode.
             # Keep each image distinct even when a source path repeats.
             suffix = ".exe" if target == "windows-x86_64" else ""
@@ -259,6 +259,34 @@ def verify(target, compiler, assembler):
             run = invoke([exe.resolve()], cwd=work, check=False)
             if (run.returncode, run.stdout, run.stderr) != (42, b"", b""):
                 raise ValueError(f"{source}: capacity executable did not return 42: {run!r}")
+
+        # Over 1024 declared and reachable functions, retained under DCE with
+        # inlining disabled. Explicit stack sizing runs native stack analysis.
+        count = 1100
+        functions = "".join(f"fn f{i}() i64 {{return 1;}}\n" for i in range(count))
+        calls = "".join(f"n = n + f{i}();\n" for i in range(count))
+        (work / "many-functions.zcr").write_text(
+            functions + "fn main() i64 {var n = 0;\n" + calls
+            + f"if (n == {count}) {{return 42;}} return 1;}}\n", encoding="ascii")
+        run_fixture("many-functions.zcr", "--stack=32MiB")
+        run_fixture("many-functions.zcr", "--stack=32MiB", "--opt", "--no-inline")
+        print("Function metadata: 1101 reachable functions execute in both modes", flush=True)
+
+        # Retain more concrete signatures than there are source declarations.
+        # Include multiple generic specializations per template and require
+        # the normal and optimized native entry points to agree.
+        templates = "".join(f"fn same{i}<T>(x:T) T {{return x;}}\n" for i in range(80))
+        uses = "".join(
+            f"if (same{i}(s) != s || same{i}(u) != u || same{i}(w) != w) {{return 2;}}\n"
+            for i in range(80)
+        )
+        (work / "many-specializations.zcr").write_text(
+            templates + "fn main() i64 {let s:i16=-12; let u:u16=65535; let w:i64=42;\n"
+            + uses + "return w;}\n", encoding="ascii"
+        )
+        run_fixture("many-specializations.zcr", "--stack=32MiB")
+        run_fixture("many-specializations.zcr", "--stack=32MiB", "--opt", "--no-inline")
+        print("Function metadata: 240 concrete generic specializations execute in both modes", flush=True)
 
         # Cross the former lexical cap (including EOF) without stressing AST/lowering
         # quotas: each regular assignment uses 20 tokens and two AST nodes.
