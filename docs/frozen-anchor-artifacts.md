@@ -47,7 +47,9 @@ the fast check still builds and verifies subsequent **current** generations.
 On POSIX it checks equality of three current compilers and their last two
 assembly outputs; on Windows it runs the existing native self-build and tool
 comparisons. The token-boundary witness and capacity, stack, frame and guard
-checks all run. Current tool SHA-256 receipts are printed, then scratch
+checks all run. POSIX public-CLI checks reuse a private newly reconstructed
+current pair and still build the small source seed; fast verification fails
+if those checks replay the historical anchors. Current tool SHA-256 receipts are printed, then scratch
 outputs are discarded. This is not a replacement for installed-tool tests.
 
 If the artifact directory is absent, the verifier runs the ordinary

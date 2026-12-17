@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
 BOOT = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
@@ -78,7 +79,7 @@ def identity(work, target):
     inputs = [work / name for name in (
         "bootstrap.lock", "tools/bootstrap_seed.json", "tools/bootstrap_anchors.json",
         "tools/bootstrap.py", "tools/anchor_audit.py", "tools/anchor_artifact.py",
-        "tools/tool_policy.py", "tests/bootstrap_token_anchor.py",
+        "tools/tool_policy.py", "tests/bootstrap_token_anchor.py", "tests/bootstrap.zcr",
         "compiler/limits.zcr", "examples/hello.zcr", "bin/zincar", "zincarc",
     )]
     for folder in ("asm0", "cc", "ir", "limits"):
@@ -119,7 +120,12 @@ def stage(work, target, sources):
 def metadata(path, target, source_identity, trusted_sha):
     normal_entry(path, stat.S_ISDIR)
     names = tool_names(target)
-    if {p.name for p in path.iterdir()} != {"manifest.json", *names}:
+    missing = {"manifest.json", *names}
+    for entry in path.iterdir():
+        if entry.name not in missing:
+            raise ValueError("unexpected file inventory in anchor artifact")
+        missing.remove(entry.name)
+    if missing:
         raise ValueError("unexpected file inventory in anchor artifact")
     raw = read_regular(path / "manifest.json", MAX_MANIFEST)
     if sha(raw) != trusted_sha:
@@ -154,7 +160,7 @@ def worker(work, mode, target):
     win = runpy.run_path(str(work / "tools/windows_cold.py")) if windows else None
     tools = None
     if not windows:
-        tools = runpy.run_path(str(work / "bin/zincar"))["Tools"](target, "anchor")
+        tools = runpy.run_path(str(work / "bin/zincar"))["Tools"](target, "auto")
     if mode == "build-frozen":
         if windows:
             pair = win["frozen"]()
@@ -181,6 +187,7 @@ def worker(work, mode, target):
 
 
 def verify_posix(work, target, tools, compiler, assembler, predecessor):
+    start = perf_counter()
     tag = "--target=" + target
     test = work / ".build/test"
     test.mkdir(parents=True)
@@ -214,12 +221,29 @@ def verify_posix(work, target, tools, compiler, assembler, predecessor):
         probe = test / "probe"
         compile_file(compiler3, source, probe)
         run([probe], status=want)
+    print(f"Fast current reconstruction and convergence: {perf_counter() - start:.3f} s", flush=True)
+
+    # Some policy gates call the public launcher. Give it its normal live
+    # optimized tool pair, built only in this private PR stage. Otherwise
+    # its own cold-start path silently replays all historical anchors.
+    start = perf_counter()
+    if tools.build_asm(str(compiler), str(assembler), tools.anchor_label()) != 0:
+        raise ValueError("could not reconstruct the public launcher assembler")
+    shutil.copy2(compiler1, tools.base)
+    tools.set_origin(tools.base, tools.anchor_label())
+    tools.ensure_tools()  # still builds the small seed to preserve launcher behavior
+    print(f"Fast public-tool setup (including original seed): {perf_counter() - start:.3f} s", flush=True)
+
+    start = perf_counter()
     token = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
     token["verify"](work, target, predecessor, compiler, assembler)
     for gate in GATES:
         subprocess.run([*PY, "tools/" + gate, target, compiler3, assembler1],
                        cwd=work, check=True)
-    print("FAST TRUST PASS: current three-generation convergence and native gates", flush=True)
+    if (work / ".build/anchor").exists():
+        raise ValueError("unexpected historical anchor replay during fast verification")
+    print(f"Fast native policy gates: {perf_counter() - start:.3f} s", flush=True)
+    print("FAST TRUST PASS: current three-generation convergence and native gates; no anchor replay", flush=True)
     return compiler3, assembler1
 
 
