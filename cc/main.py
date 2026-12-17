@@ -27,6 +27,8 @@ from cc.back.aarch64 import (
     TARGETS as AARCH64_TARGETS, BackendError as ArmBackendError,
     compile_module as compile_arm64,
 )
+from cc.back.windows_aarch64 import TARGET as WINDOWS_ARM_TARGET, compile_module as compile_windows_arm64
+from cc.windows_aarch64_link import link as link_windows_arm64
 from limits.limits import apply_recursion_limit
 from cc.front.codegen import GenError, compile_source
 from cc.front.lexer import LexError
@@ -36,7 +38,7 @@ from ir.model import IRParseError, to_text
 
 ASM = ROOT / "asm0" / "zincaras.py"
 
-TARGETS = X86_TARGETS + AARCH64_TARGETS
+TARGETS = X86_TARGETS + AARCH64_TARGETS + (WINDOWS_ARM_TARGET,)
 
 
 def host_target() -> str | None:
@@ -49,6 +51,8 @@ def host_target() -> str | None:
         return "macos-aarch64"
     if system == "Darwin" and machine == "x86_64":
         return "macos-x86_64"
+    if system == "Windows" and machine in ("arm64", "aarch64"):
+        return WINDOWS_ARM_TARGET
     return None
 
 USAGE = """Usage: zincarc <file.zcr> [options]
@@ -56,7 +60,7 @@ USAGE = """Usage: zincarc <file.zcr> [options]
   --emit=ir      emit only IR text
   --emit=asm     emit assembly text (.cas / .s)
   --emit=exe     emit an executable file (default)
-  --target=T     target platform (default: detect host: linux-x86_64 / macos-x86_64 / macos-aarch64)
+  --target=T     target platform (default: detect host: linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-aarch64)
   -o PATH        output path (default: IR/assembly to stdout, exe uses source file name)
 """
 
@@ -121,6 +125,9 @@ def link_arm64(asm_text: str, out: Path) -> None:
 
 def link(cas_text: str, out: Path, target: str) -> None:
     """Call the assembler to turn .cas into an ELF/Mach-O, then set the executable bit."""
+    if target == WINDOWS_ARM_TARGET:
+        link_windows_arm64(cas_text, out)
+        return
     if target in AARCH64_TARGETS:
         link_arm64(cas_text, out)
         return
@@ -216,7 +223,9 @@ def main(argv: list[str]) -> int:
 
     # Backend: IR → assembly text
     try:
-        if tgt in AARCH64_TARGETS:
+        if tgt == WINDOWS_ARM_TARGET:
+            asm_text = compile_windows_arm64(mod)
+        elif tgt in AARCH64_TARGETS:
             asm_text = compile_arm64(mod, tgt)
         else:
             asm_text = compile_x86(mod, tgt)
@@ -238,7 +247,7 @@ def main(argv: list[str]) -> int:
                 link(asm_text, target, tgt)
                 sys.stdout.buffer.write(target.read_bytes())
         else:
-            target = out or Path(src_path.stem)
+            target = out or Path(src_path.stem + (".exe" if tgt == WINDOWS_ARM_TARGET else ""))
             link(asm_text, target, tgt)
     except RuntimeError as e:
         print(f"{src_path}: {e}", file=sys.stderr)
