@@ -1,0 +1,93 @@
+// std:json benchmark harness: parse and write loops over one input file.
+// Usage: std_json_bench FILE ITERATIONS
+import "std:json";
+import "std:time";
+include "../lib/readfile.zcr";
+
+const IN_CAP = 262144;
+const OUT_CAP = 524288;
+
+fn bench_err(s: str) i64 {
+    unsafe { zcr_eprintln(s); }
+    return 2;
+}
+
+fn arg_u64(sp: i64, idx: i64) i64 {
+    var v = 0;
+    unsafe {
+        let p = zcr_argv(sp, idx);
+        if (p == 0) { return 0 - 1; }
+        var i = 0;
+        while (get8(p + i) != 0) {
+            let c = get8(p + i);
+            if (c < 48 || c > 57) { return 0 - 1; }
+            v = v * 10 + (c - 48);
+            i = i + 1;
+        }
+    }
+    return v;
+}
+
+fn emit(name: str, value: i64) {
+    unsafe {
+        zcr_print(name);
+        zcr_print(" ");
+        zcr_putn(value);
+        zcr_print("\n");
+    }
+}
+
+fn main(h, sp) i64 {
+    var file: str = 0;
+    unsafe { file = zcr_argv(sp, 1); }
+    let iters = arg_u64(sp, 2);
+    if (file == 0 || iters <= 0) { return bench_err("usage: std_json_bench FILE ITERATIONS"); }
+    var inbuf: [IN_CAP]u8 = [];
+    let src = view_mut(inbuf);
+    let n = fl_get(file, src);
+    if (n <= 0) { return bench_err("std_json_bench: cannot read input"); }
+    let input: []u8 = inbuf[0..n];
+
+    var acc = 0;
+    var i = 0;
+    let t0 = time::monotonic_ns();
+    while (i < iters) {
+        let v = json::parse(input);
+        if (v.kind == json::T_ERROR) { return 3; }
+        acc = acc + v.kind + v.end;
+        i = i + 1;
+    }
+    let t1 = time::monotonic_ns();
+    let root = json::parse(input);
+    if (root.kind == json::T_ERROR) { return 4; }
+
+    var outbuf: [OUT_CAP]u8 = [];
+    var seen_b: [json::WRITER_BITMAP_BYTES]u8 = [];
+    var kind_b: [json::WRITER_BITMAP_BYTES]u8 = [];
+    var want_b: [json::WRITER_BITMAP_BYTES]u8 = [];
+    let seen = view_mut(seen_b);
+    let kind = view_mut(kind_b);
+    let want = view_mut(want_b);
+    var ws = json::WriterState { used: 0, depth: 0, err: 0, flags: 0 };
+    let out = view_mut(outbuf);
+    var written = 0;
+    i = 0;
+    let t2 = time::monotonic_ns();
+    while (i < iters) {
+        if (json::writer_init_buffer(mut ws, seen, kind, want, out, 0) != 0) { return 5; }
+        if (json::write_value(mut ws, seen, kind, want, out, -1, input, root) != 0) { return 6; }
+        if (json::writer_finish(mut ws, out, -1) != 0) { return 7; }
+        written = written + json::writer_used(mut ws);
+        i = i + 1;
+    }
+    let t3 = time::monotonic_ns();
+
+    emit("parse_ns", t1 - t0);
+    emit("write_ns", t3 - t2);
+    emit("iterations", iters);
+    emit("bytes_in", n);
+    emit("bytes_out", written / iters);
+    emit("checksum", acc + written);
+    emit("arena_bytes", 0);
+    return 0;
+}

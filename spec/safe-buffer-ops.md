@@ -1,6 +1,6 @@
 # Safe buffer operations: slice_copy and borrow direction
 
-> Status: **slice_copy implemented; borrow/lifetime rules are design only.**
+> Status: **slice_copy and slice_overlaps implemented; borrow/lifetime rules are design only.**
 > This document adds no second slice API and no general borrow checker. It
 > reuses `[]T`, `[]mut T`, `view_mut`, checked indexing/ranges and the
 > existing `unsafe` boundary from [v0.md](v0.md).
@@ -42,13 +42,24 @@
   out-of-range `s[i]` / `s[lo..hi]` exits 1 with the defined diagnostic,
   while `slice_copy` returns the negative errors above.
 
+### 1.1 slice_overlaps contract
+
+`slice_overlaps(a, b) i64`
+
+- Both operands must be byte views (`[]u8`, `[]mut u8` downgraded for the
+  read) or fixed `[N]u8` arrays; other element types, strings, pointers and
+  integers are compile-time errors. Operands evaluate once, left to right.
+- The result is 1 when the half-open byte address ranges
+  `[base, base + len)` intersect and 0 otherwise. Empty slices overlap
+  nothing (including two empty slices or an empty slice at the same base as a
+  non-empty range).
+- It reads no memory and only inspects slice descriptors/lengths, so it is a
+  safe builtin with no hidden allocation or pointer exposure. Its IR lowering
+  uses ordinary arithmetic/branches (no new IR instruction).
+
 ## 2. Migration scope
 
-Only `slice_copy` lands in this PR. Value records remain at their existing
-32-byte limit; no byte-array handle, raw pointer storage, or new typing layer
-is added. Isolated validation copies of the #83 JSON Writer and external application may use
-`slice_copy` for acceptance measurements without changing #83 or the official
-external application pin.
+`slice_copy` and the safe descriptor-only `slice_overlaps` predicate are implemented. Value records remain at their existing 32-byte limit; no byte-array handle, raw pointer storage, or new typing layer is added.
 
 ## 3. Phase 2 direction: view lifetimes and loans (not implemented)
 
