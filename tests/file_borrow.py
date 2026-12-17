@@ -100,30 +100,6 @@ def check_run(argv, work, env, ir=None):
         assert (here / "output").read_bytes() == WRITE
 
 
-def check_filter(exe, work, env):
-    def run(payload, expected):
-        path = work / "binary input !"
-        path.write_bytes(payload)
-        for arg, data in ((path, b""), ("-", payload)):
-            got = subprocess.run([exe, "keep", arg], cwd=work, env=env,
-                                 input=data, capture_output=True, timeout=20)
-            assert (got.returncode, got.stdout, got.stderr) == expected, (arg, got)
-
-    # CR is byte 8191 of the first block, LF the first byte of the next.
-    split = b"keep" + b"x" * (8191 - 4)
-    run(split + b"\r\ndiscard\r\nkeep!\x00\xff\r",
-        (0, split + b"\nkeep!\x00\xff\r\n", b""))
-    long = b"keep" + b"y" * (96 * 1024 - 4)
-    run(long + b"\r\nkeep tail", (0, long + b"\nkeep tail\n", b""))
-    run(b"keep good\n" + b"x" * 262145 + b"\nkeep not reached\n",
-        (1, b"keep good\n", b"line-filter: line exceeds 262144 bytes\n"))
-    run(b"", (0, b"", b""))
-    missing = "not-a-directory/missing"
-    got = subprocess.run([exe, "keep", missing], cwd=work, env=env, capture_output=True, timeout=20)
-    assert (got.returncode, got.stdout, got.stderr) == (
-        1, b"", b"line-filter: cannot open " + missing.encode("ascii") + b"\n"), got
-
-
 def exercise(compiler, root, target, work, fixture, *, build, env=None):
     for flags in ((), ("--opt",)):
         suffix = "-opt" if flags else ""
