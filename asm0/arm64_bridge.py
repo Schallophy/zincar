@@ -6,12 +6,28 @@ directory. No current compiler source is used to build a historical stage.
 """
 from hashlib import sha256
 from pathlib import Path
+import os
 import sys
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SEED = ROOT / "seed"
 ANCHORS = ("2026.12.14-fbcc640", "2026.12.14-02e0ba1")
 OLD = {ROOT / "bootstrap" / name / "src/zincar" for name in ANCHORS}
+
+
+def publish(path, data):
+    """Publish a complete cache file without truncating a concurrent reader's inode."""
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
 
 
 def prepare(src, out):
@@ -49,8 +65,10 @@ def prepare(src, out):
         raise ValueError(f"incorrect arm64 bridge output for {folder}")
     out = out / ("seed" if seed else folder.parent.parent.name)
     out.mkdir(parents=True, exist_ok=True)
-    (out / "as.zcr").write_bytes(src.read_bytes())
-    (out / "as_arm64.zcr").write_text(text)
+    # Publish the include first. Both paths always describe the same immutable
+    # historical snapshot, so concurrent publishers have identical contents.
+    publish(out / "as_arm64.zcr", text.encode())
+    publish(out / "as.zcr", src.read_bytes())
     return out / "as.zcr"
 
 
