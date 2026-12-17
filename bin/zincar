@@ -56,7 +56,7 @@ def usage(success=False):
     stream.write(
         "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
-        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64 or macOS arm64/x86-64; writes no cache)\n"
+        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; writes no cache)\n"
         "       zincar run --native [file] [--target=T] [--opt] -- [args...]     (legacy native build + exec)\n"
         "       zincar check [file] [--target=T] [--safe]\n"
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
@@ -67,7 +67,7 @@ def usage(success=False):
         "       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)\n"
         "       --stack-guard  bound native build/run stack use at runtime\n"
         "       out defaults to <file without .zcr>; -o - writes to stdout\n"
-        "       T defaults to the host: linux-x86_64 / macos-x86_64 / macos-aarch64\n"
+        "       T defaults to the host: linux-x86_64 / linux-aarch64 / macos-x86_64 / macos-aarch64\n"
         "       emit-c-abi defaults to linux-x86_64, regardless of the host or manifest\n"
         "       windows-x86_64 is an output target (PE32+); it is not probed as a host\n"
         "       --bootstrap=auto|self|anchor  auto: previous build, anchor only for cold start/failure\n"
@@ -80,8 +80,8 @@ def usage(success=False):
 def host_target():
     system = os.uname().sysname
     machine = os.uname().machine
-    if system == "Linux" and machine == "x86_64":
-        return "linux-x86_64"
+    if system == "Linux" and machine in ("x86_64", "aarch64"):
+        return "linux-" + machine
     if system == "Darwin" and machine == "arm64":
         return "macos-aarch64"
     if system == "Darwin" and machine == "x86_64":
@@ -195,7 +195,7 @@ class Tools:
         self.zincarc = os.path.join(ROOT, "zincarc")
         self.seed1 = os.path.join(CACHE, "seed1." + target)
         self.seedas = os.path.join(CACHE, "seed-as." + target)
-        if target == "linux-x86_64":
+        if target in ("linux-x86_64", "linux-aarch64"):
             self.c1 = os.path.join(CACHE, "zincar1")
             self.asm = os.path.join(CACHE, "zincar-as")
             self.base = os.path.join(CACHE, "zincar1.base")
@@ -508,6 +508,20 @@ class Tools:
             sys.exit(1)
 
     def ensure_tools(self):
+        if self.target == "linux-aarch64":
+            if self.bootstrap != "auto":
+                sys.stderr.write("zincar: Linux AArch64 uses verified cross-installed tools; "
+                                 "native seed bootstrap is not supported\n")
+                sys.exit(2)
+            import runpy
+            linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
+            try:
+                linux_jit["validate_installed"](ROOT, CACHE, self.target)
+            except (OSError, ValueError) as exc:
+                sys.stderr.write("zincar: %s; provision with '%s'\n" %
+                                 (exc, linux_jit["ARM_INSTALL"]))
+                sys.exit(1)
+            return
         os.makedirs(CACHE, exist_ok=True)
         need = (self.bootstrap == "anchor" or self.seed_stale() or self.c1_stale()
                 or self.base_stale() or self.asm_stale())
@@ -531,6 +545,9 @@ class Tools:
         self.set_origin(self.c1, "opt:" + self.get_origin(self.base))
 
     def ensure_mkexe(self):
+        if self.target == "linux-aarch64":
+            # ensure_tools authenticated the complete cross-installed set.
+            return os.path.join(CACHE, "mkexe")
         product = os.path.join(CACHE, "mkexe." + self.target)
         source = os.path.join(ROOT, "tools", "mkexe.zcr")
         deps = [os.path.join(ROOT, "lib"), os.path.join(ROOT, "rt")]
@@ -983,6 +1000,11 @@ def main(argv):
 
     if argv and argv[0] in ("-h", "--help"):
         usage(success=len(argv) == 1)
+
+    if cmd in ("rebootstrap", "test") and host_target() == "linux-aarch64":
+        sys.stderr.write("zincar: Linux AArch64 does not yet support native source replay "
+                         "or the source-based full suite; provision the cross-built package\n")
+        sys.exit(2)
 
     if cmd == "rebootstrap":
         if argv:

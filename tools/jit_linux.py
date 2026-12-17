@@ -1,12 +1,15 @@
 """Linux native single-file run using an anonymous, sealed ELF image."""
+import argparse
 import errno
 import fcntl
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import resource
 import runpy
+import shutil
 import signal
 import struct
 import subprocess
@@ -15,6 +18,8 @@ import tempfile
 from time import monotonic, sleep
 
 DEFAULT_TARGET = "linux-x86_64"
+ARM_TARGET = "linux-aarch64"
+ARM_INSTALL = "python3 tools/jit_linux.py --install-cross PACKAGE"
 ELF_TARGETS = {
     "linux-x86_64": (62, "x86-64"),     # EM_X86_64
     "linux-aarch64": (183, "AArch64"),  # EM_AARCH64
@@ -30,6 +35,10 @@ F_ADD_SEALS = 1033
 IMMUTABLE_SEALS = 0x000F
 
 
+def tool_names(target):
+    return TOOLS + ("mkexe",) if target == ARM_TARGET else TOOLS
+
+
 def source_state(root, cache, target=DEFAULT_TARGET):
     if target not in ELF_TARGETS:
         raise ValueError("unsupported Linux JIT target: " + target)
@@ -39,13 +48,16 @@ def source_state(root, cache, target=DEFAULT_TARGET):
                                      "lib/source.zcr", "lib/sha256.zcr")]
     for folder in ("compiler", "rt"):
         paths.extend(sorted((root / folder).glob("*.zcr")))
+    if target == ARM_TARGET:
+        paths += [root / "tools/mkexe.zcr", root / "bootstrap.lock"]
+        paths += [p for p in sorted((root / "lib").glob("*.zcr")) if p not in paths]
     h = hashlib.sha256()
     for path in paths:
         h.update(path.relative_to(root).as_posix().encode() + b"\0")
         h.update(bytes.fromhex(hash_file(path)))
     return {
         "schema": 1, "target": target, "version": h.hexdigest(),
-        "tools": {name: hash_file(Path(cache) / name) for name in TOOLS},
+        "tools": {name: hash_file(Path(cache) / name) for name in tool_names(target)},
     }
 
 def write_manifest(root, cache, target=DEFAULT_TARGET):
@@ -69,13 +81,13 @@ def write_manifest(root, cache, target=DEFAULT_TARGET):
 def validate_installed(root, cache, target=DEFAULT_TARGET):
     cache = Path(cache)
     manifest = cache / MANIFEST
-    if not manifest.is_file() or any(not (cache / n).is_file() for n in TOOLS):
+    if not manifest.is_file() or any(not (cache / n).is_file() for n in tool_names(target)):
         raise ValueError("installed JIT tools are missing")
-    if any(not os.access(cache / n, os.X_OK) for n in TOOLS):
+    if any(not os.access(cache / n, os.X_OK) for n in tool_names(target)):
         raise ValueError("installed JIT tools are not executable")
     if json.loads(manifest.read_text(encoding="utf-8")) != source_state(root, cache, target):
         raise ValueError("installed JIT tools have a version mismatch")
-    return tuple(str(cache / name) for name in TOOLS)
+    return tuple(str(cache / name) for name in tool_names(target))
 
 
 def memfd(name, mode):
@@ -188,9 +200,10 @@ def exec_image(image, argv):
 
 def run_single_file(root, cache, src, cwd, flags, prog_args, target=DEFAULT_TARGET):
     try:
-        compiler, assembler = validate_installed(root, cache, target)
+        compiler, assembler = validate_installed(root, cache, target)[:2]
     except (OSError, ValueError) as exc:
-        sys.stderr.write("zincar: %s; reinstall with 'python3 tools/bootstrap.py --install'\n" % exc)
+        command = ARM_INSTALL if target == ARM_TARGET else "python3 tools/bootstrap.py --install"
+        sys.stderr.write("zincar: %s; provision with '%s'\n" % (exc, command))
         return 1
 
     if not hasattr(os, "memfd_create") or os.execve not in os.supports_fd:
@@ -226,3 +239,44 @@ def run_single_file(root, cache, src, cwd, flags, prog_args, target=DEFAULT_TARG
         for fd in (assembly, image):
             if fd is not None:
                 os.close(fd)
+
+
+def install_cross(root, package):
+    """Publish a fresh version-paired ARM checkout from a trusted cross-build."""
+    if (platform.system(), platform.machine()) != ("Linux", "aarch64"):
+        raise ValueError("cross-package installation requires native Linux AArch64")
+    root, package = Path(root), Path(package)
+    cache = root / ".build"
+    if os.path.lexists(cache):
+        raise ValueError("cross-package installation needs a fresh checkout without .build")
+    supplied = json.loads((package / MANIFEST).read_text(encoding="utf-8"))
+    if supplied != source_state(root, package, ARM_TARGET):
+        raise ValueError("cross-package source or tool fingerprint mismatch")
+    # Check actual machine type and safe segment permissions before publishing.
+    # The incoming archive need not preserve executable mode bits.
+    with tempfile.TemporaryDirectory(prefix=".arm-cross-install-", dir=root) as work:
+        staged = Path(work) / "products"
+        staged.mkdir()
+        for name in tool_names(ARM_TARGET):
+            dst = staged / name
+            shutil.copyfile(package / name, dst)
+            with dst.open("rb") as provisional:
+                check_elf(provisional.fileno(), ARM_TARGET)
+            dst.chmod(0o755)
+        # Retain the builder's manifest, not a new receipt that would sign
+        # off on unexpected bytes observed after transfer.
+        shutil.copyfile(package / MANIFEST, staged / MANIFEST)
+        validate_installed(root, staged, ARM_TARGET)
+        os.rename(staged, cache)
+    print("Installed verified Linux AArch64 cross package:", cache)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--install-cross", type=Path, required=True,
+                        help="trusted same-source Linux AArch64 cross package")
+    args = parser.parse_args()
+    try:
+        install_cross(Path(__file__).resolve().parents[1], args.install_cross.resolve())
+    except (OSError, ValueError) as exc:
+        parser.exit(1, "zincar: cannot install Linux AArch64 cross package (%s)\n" % exc)
