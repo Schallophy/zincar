@@ -3,6 +3,7 @@ from argparse import ArgumentParser
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from statistics import median
+import sys
 import subprocess
 import tempfile
 from time import perf_counter_ns
@@ -129,44 +130,68 @@ def write_workload(file, pattern, target_bytes):
             copies -= times
 
 
-def sample(binary, file):
+def sample(binary, file, mode):
     with file.open("rb") as stream:
         start = perf_counter_ns()
-        p = subprocess.run([binary, "--digest"], cwd=ROOT, stdin=stream,
+        p = subprocess.run([binary, mode], cwd=ROOT, stdin=stream,
                            capture_output=True, timeout=60)
-        elapsed = perf_counter_ns() - start
+        wall = perf_counter_ns() - start
     if (p.returncode, p.stderr) != (0, b""):
-        raise AssertionError((binary, p.returncode, p.stderr))
-    return elapsed / 1e9, p.stdout
+        raise AssertionError((binary, mode, p.returncode, p.stderr))
+    if len(p.stdout) != 96:
+        raise AssertionError((binary, mode, p.stdout))
+    elapsed, first_longest, setup, maximum = (
+        int(p.stdout[i:i + 16], 16) for i in (32, 48, 64, 80))
+    return wall, elapsed, first_longest, setup, maximum, p.stdout[:32]
 
 
-def benchmark(work, baseline, candidate, mib, repeats):
+def benchmark(work, baseline, candidate, mib, repeats, stock=None):
     short = b"f" * 63 + b"\n"
     mixed = (b"k" * 31 + b"\n\n" + b"x" * 8191 + b"\r\n"
              + b"z" * 98304 + b"\n")
-    for title, pattern in (("64-byte LF records", short), ("mixed, up to 96 KiB", mixed)):
+    for key, title, maximum, pattern in (
+            ("short", "64-byte LF records", 63, short),
+            ("mixed", "mixed, up to 96 KiB", 98304, mixed)):
         data = work / "workload"
         write_workload(data, pattern, mib * 1024 * 1024)
         expected = digest(data.read_bytes())
-        columns = [("fixed", baseline)]
+        nlines = int(expected[:16], 16)
+        columns = [("fixed", baseline, "--bench-" + key)]
+        if stock is not None:
+            columns.insert(0, ("original-fixed", stock, "--bench-" + key))
         if candidate is not None:
-            columns.append(("growing", candidate))
-        for _, binary in columns:
-            expect("benchmark warmup digest", sample(binary, data)[1], expected)
-        times = {name: [] for name, _ in columns}
+            columns.extend((("growing/pre-reserved", candidate, "--bench-" + key),
+                            ("growing/empty", candidate, "--cold-" + key)))
+        for _, binary, mode in columns:
+            expect("benchmark warmup digest", sample(binary, data, mode)[-1], expected)
+        times = {name: [] for name, _, _ in columns}
         for i in range(repeats):
-            for name, binary in columns if i % 2 == 0 else reversed(columns):
-                elapsed, report = sample(binary, data)
-                expect("benchmark digest", report, expected)
-                times[name].append(elapsed)
+            for name, binary, mode in columns if i % 2 == 0 else reversed(columns):
+                wall, elapsed, first, setup, n, report = sample(binary, data, mode)
+                expect("benchmark digest", (report, n), (expected, maximum))
+                times[name].append((wall, elapsed, first, setup))
         size = data.stat().st_size / (1024 * 1024)
-        rates = ", ".join(f"{name} {size / median(values):.1f} MiB/s"
-                          for name, values in times.items())
-        print(f"{title} ({size:.1f} MiB, {repeats} timed runs): {rates}", flush=True)
+        print(f"{title} ({size:.1f} MiB, {nlines} records, {repeats} timed runs):", flush=True)
+        for name, values in times.items():
+            rows = list(zip(*values))
+            loop = [x / nlines for x in rows[1]]
+            print(f"  {name}: loop {median(loop):.1f} ns/line "
+                  f"[{min(loop):.1f}, {max(loop):.1f}], "
+                  f"wall {median(rows[0]) / 1e6:.2f} ms, "
+                  f"first max {median(rows[2]) / 1000:.1f} us, "
+                  f"reserve + touch {median(rows[3]) / 1000:.1f} us", flush=True)
+        if candidate is not None:
+            grow = times["growing/pre-reserved"]
+            for reference in ("fixed", "original-fixed"):
+                if reference in times:
+                    ratios = [(a[1] / b[1] - 1) * 100 for a, b in zip(grow, times[reference])]
+                    print(f"  paired growing vs {reference}: median {median(ratios):+.1f}% "
+                          f"[{min(ratios):+.1f}%, {max(ratios):+.1f}%]", flush=True)
 
 
 def main():
     parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--stock", type=Path, help="original fixed scanner, built with the same timed probe")
     parser.add_argument("--candidate", type=Path, help="future growing-reader probe executable")
     parser.add_argument("--mib", type=int, default=16)
     parser.add_argument("--repeats", type=int, default=5)
@@ -180,11 +205,12 @@ def main():
         subprocess.run([ROOT / "bin/zincar", "build", PROBE, "--safe", "--opt", "-o", fixed],
                        cwd=ROOT, check=True)
         candidate = args.candidate.resolve() if args.candidate else None
+        stock = args.stock.resolve() if args.stock else None
         verify_fixed(fixed)
         if candidate is not None:
             verify_candidate(candidate)
         if not args.verify_only:
-            benchmark(work, fixed, candidate, args.mib, args.repeats)
+            benchmark(work, fixed, candidate, args.mib, args.repeats, stock)
 
 
 if __name__ == "__main__":

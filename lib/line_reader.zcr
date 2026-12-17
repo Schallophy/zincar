@@ -37,6 +37,43 @@ fn overlaps(a: []mut u8, b: []mut u8) bool {
     return distance >= 0 && distance < len(b);
 }
 
+// A shared scan strips only CR immediately before LF. It reports a
+// deferred CR separately, so neither destination policy guesses at refills.
+const SCAN_LF = 1;
+const SCAN_CRLF = 2;
+const SCAN_PENDING = 4;
+const SCAN_PREFIX_CR = 8;
+struct Scan { stop: i64, count: i64, flags: i64 }
+
+fn scan_fragment(scratch: []u8, start: i64, end: i64, pending_cr: bool) self::Scan {
+    var stop = start;
+    while (stop < end && scratch[stop] != 10) { stop = stop + 1; }
+    let newline = stop < end;
+    let trailing_cr = stop > start && scratch[stop - 1] == 13;
+    let split_crlf = pending_cr && newline && stop == start;
+    var flags = 0;
+    var count = stop - start;
+    if (newline) { flags = flags | self::SCAN_LF; }
+    if (trailing_cr) { count = count - 1; }
+    if (newline && (trailing_cr || split_crlf)) { flags = flags | self::SCAN_CRLF; }
+    if (trailing_cr && !newline) { flags = flags | self::SCAN_PENDING; }
+    if (pending_cr && !split_crlf) { flags = flags | self::SCAN_PREFIX_CR; }
+    return self::Scan { stop: stop, count: count, flags: flags };
+}
+
+// Positive count or normal EOF. Interrupted reads never advance state.
+fn refill(fd: i64, scratch: []mut u8) i64 {
+    while (1) {
+        let n = read_view(fd, scratch);
+        if (n != -4) { return n; }
+    }
+    return 0;
+}
+
+fn valid_scratch(scratch_len: i64, pos: i64, end: i64) bool {
+    return scratch_len != 0 && pos >= 0 && pos <= end && end <= scratch_len;
+}
+
 // The caller owns fd and both buffers. Reuse the same nonempty scratch
 // storage across calls and preserve its prefetched bytes and the fd position.
 // Overlapping buffers fail with -22 before any I/O or mutation; retrying
@@ -50,7 +87,7 @@ pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Ne
     if (reader.status < 0) { return self::Next.Failed(reader.status); }
     var pos = reader.pos;
     var end = reader.end;
-    if (len(scratch) == 0 || pos < 0 || pos > end || end > len(scratch)) {
+    if (!self::valid_scratch(len(scratch), pos, end)) {
         return self::Next.Failed(0 - 22);
     }
 
@@ -59,8 +96,7 @@ pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Ne
     var pending_cr = false;
     while (1) {
         if (pos == end) {
-            let got = read_view(reader.fd, scratch);
-            if (got == 0 - 4) { continue; } // EINTR
+            let got = self::refill(reader.fd, scratch);
             if (got <= 0) {
                 reader.status = got;
                 if (got < 0) { return self::Next.Failed(got); }
@@ -79,19 +115,14 @@ pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Ne
         }
 
         let start = pos;
-        while (pos < end && scratch[pos] != 10) { pos = pos + 1; }
-        let newline = pos < end;
-        let split_crlf = pending_cr && newline && pos == start;
-        if (pending_cr && !split_crlf && !overlong) {
+        let frag = self::scan_fragment(scratch, start, end, pending_cr);
+        pos = frag.stop;
+        if ((frag.flags & self::SCAN_PREFIX_CR) != 0 && !overlong) {
             if (used == len(out)) { overlong = true; }
             else { out[used] = 13; used = used + 1; }
         }
-        // Keep the final CR undecided until the next byte is known, including
-        // when the fragment ends at the end of a short read.
-        let trailing_cr = pos > start && scratch[pos - 1] == 13;
-        pending_cr = trailing_cr && !newline;
-        var count = pos - start;
-        if (trailing_cr) { count = count - 1; }
+        pending_cr = (frag.flags & self::SCAN_PENDING) != 0;
+        let count = frag.count;
         if (!overlong && count != 0) {
             if (count > len(out) - used) { overlong = true; }
             else {
@@ -99,13 +130,78 @@ pub fn next(reader: mut self::Reader, scratch: []mut u8, out: []mut u8) self::Ne
                 used = used + count;
             }
         }
-        if (newline) {
+        if ((frag.flags & self::SCAN_LF) != 0) {
             reader.pos = pos + 1;
             reader.end = end;
             if (overlong) { return self::Next.Overlong(); }
-            if (trailing_cr || split_crlf) { return self::Next.Line(used, self::CRLF); }
+            if ((frag.flags & self::SCAN_CRLF) != 0) { return self::Next.Line(used, self::CRLF); }
             return self::Next.Line(used, self::LF);
         }
     }
     return self::Next.End();
+}
+
+// Growing results never imply drain-and-resume. A negative allocation,
+// capacity or read failure terminates this streaming reader.
+pub enum GrowingNext { Line(i64, i64), End(), Failed(i64) }
+
+fn stop_growth(reader: mut self::Reader, out: mut owned_bytes, code: i64) self::GrowingNext {
+    reader.status = code;
+    bytes_clear(out);
+    return self::GrowingNext.Failed(code);
+}
+
+// The caller owns the descriptor, prefetched scratch and growable output.
+// The owner can be reused; only Line publishes payload bytes. A validated
+// read clears old output; failure clears any partial prefix and is sticky.
+pub fn next_growing(reader: mut self::Reader, scratch: []mut u8, out: mut owned_bytes) self::GrowingNext {
+    if (reader.status == 0) { return self::GrowingNext.End(); }
+    if (reader.status < 0) { return self::GrowingNext.Failed(reader.status); }
+    var pos = reader.pos;
+    var end = reader.end;
+    if (!self::valid_scratch(len(scratch), pos, end)) { return self::GrowingNext.Failed(-22); }
+    bytes_clear(out);
+
+    var pending_cr = false;
+    let cr: [1]u8 = [13];
+    while (1) {
+        if (pos == end) {
+            let got = self::refill(reader.fd, scratch);
+            if (got < 0) { return self::stop_growth(mut reader, mut out, got); }
+            if (got == 0) {
+                if (pending_cr) {
+                    let rc = bytes_append(out, cr);
+                    if (rc < 0) { return self::stop_growth(mut reader, mut out, rc); }
+                }
+                reader.status = 0;
+                let n = bytes_len(out);
+                if (n == 0) { return self::GrowingNext.End(); }
+                return self::GrowingNext.Line(n, self::UNTERMINATED);
+            }
+            pos = 0;
+            end = got;
+        }
+
+        let start = pos;
+        let frag = self::scan_fragment(scratch, start, end, pending_cr);
+        pos = frag.stop;
+        if ((frag.flags & self::SCAN_PREFIX_CR) != 0) {
+            let rc = bytes_append(out, cr);
+            if (rc < 0) { return self::stop_growth(mut reader, mut out, rc); }
+        }
+        if (frag.count > 0) {
+            let data_end = start + frag.count;
+            let rc = bytes_append(out, scratch[start..data_end]);
+            if (rc < 0) { return self::stop_growth(mut reader, mut out, rc); }
+        }
+        pending_cr = (frag.flags & self::SCAN_PENDING) != 0;
+        if ((frag.flags & self::SCAN_LF) != 0) {
+            reader.pos = pos + 1;
+            reader.end = end;
+            let n = bytes_len(out);
+            if ((frag.flags & self::SCAN_CRLF) != 0) { return self::GrowingNext.Line(n, self::CRLF); }
+            return self::GrowingNext.Line(n, self::LF);
+        }
+    }
+    return self::GrowingNext.End();
 }

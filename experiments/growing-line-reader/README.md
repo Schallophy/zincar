@@ -1,16 +1,16 @@
-# Growing physical-line reader: design and independent acceptance
+# Growing physical-line reader: contract and independent acceptance
 
-This is a proposed second stage, not a change to the existing reader. These
-fixtures run against the current `lib/line_reader.zcr` with no owner-borrow
-changes. The companion candidate protocol is available when that API lands.
+The fixed and growable reader APIs share physical-line scanning while
+retaining distinct resource and recovery contracts. These fixtures use only
+safe client code and no compiler test switches.
 
-## Proposed API
+## API
 
 Keep `line_reader::next(mut reader, scratch, out)` unchanged for callers
 that choose a hard destination size, zero allocation and an explicit
 `Overlong`-then-recover policy.
 
-Add `next_growing(mut reader, scratch, mut line)` for scripted/ordinary
+Use `next_growing(mut reader, scratch, mut line)` for scripted/ordinary
 input processing. It accepts the same already-open blocking descriptor and
 the same nonempty, reusable read scratch. Declare the output once using
 `let line = owned_bytes()` for automatic growth, or e.g. `owned_bytes(65536)`
@@ -64,7 +64,7 @@ The growing reader itself requires only checked temporary `mut OwnedBytes`,
 A borrowed consumer must never free/reassign/store/return the owner and the
 reader returns no slice. A simple, allocation-aware stream filter can inspect
 only the bytes it needs. For example, select comment records from standard
-input and emit one marker for each match (illustrative pending API):
+input and emit one marker for each match:
 
 ```zincar
 import "std:io";
@@ -113,7 +113,7 @@ and a real asynchronous pipe that must emit before EOF/remaining input.
 Digest mode verifies bytes at both ends of each record, count and ending
 without performing a write per record.
 
-When phase 2 lands, pass its same-protocol executable via `--candidate`.
+Pass the growing-reader probe executable via `--candidate`.
 It must support `--frames`, `--digest`, plus `--frames-limit` (8192-byte
 owner cap) and `--frames-zero` (0 byte). Verify common framing, live pipe
 handshake, lines longer than fixed maximum, blank records under cap 0,
@@ -145,8 +145,9 @@ on a rejected record. Also add executable internal regressions:
 
 ```sh
 python3 -I -B experiments/growing-line-reader/verify_bench.py
-# Later, with an actual candidate binary from the same checkout/options:
-python3 -I -B experiments/growing-line-reader/verify_bench.py --candidate /path/to/growing-probe
+build=$(mktemp -d)
+./bin/zincar build experiments/growing-line-reader/growing-probe.zcr --safe --opt -o "$build/growing"
+python3 -I -B experiments/growing-line-reader/verify_bench.py --candidate "$build/growing"
 ```
 
 On an Apple Silicon Mac, the fixed baseline at

@@ -1,0 +1,124 @@
+// Same byte protocol as fixed-probe.zcr. Only the frame-checking path
+// takes an extra output buffer; digest mode benchmarks no whole-line copy.
+import "../../lib/line_reader.zcr";
+import "std:args";
+import "std:io";
+import "std:time";
+
+fn emit_pair(a: i64, b: i64) i64 {
+    var digits: [16]u8 = [48,49,50,51,52,53,54,55,56,57,97,98,99,100,101,102];
+    var header: [32]u8 = [];
+    for (var i = 0; i < 16; i = i + 1) {
+        let shift = 4 * (15 - i);
+        header[i] = digits[(a >> shift) & 15];
+        header[i + 16] = digits[(b >> shift) & 15];
+    }
+    return io::write_all(io::STDOUT, view_mut(header));
+}
+
+fn mix(digest: i64, n: i64, ending: i64, first: i64, last: i64) i64 {
+    return (digest * 31 + n * 3 + ending * 7 + first * 11 + last * 13) & 2147483647;
+}
+
+fn consume(line: mut owned_bytes, frames: bool, maximum: i64, setup: i64) i64 {
+    var reader = line_reader::init(io::STDIN);
+    var scratch: [8192]u8 = [];
+    var count = 0;
+    var digest = 0;
+    var start = 0;
+    var first_max = 0;
+    if (maximum > 0) {
+        start = time::monotonic_ns();
+        if (start < 0) { return 3; }
+    }
+    while (1) {
+        match (line_reader::next_growing(mut reader, view_mut(scratch), mut line)) {
+            case Line(n, ending) {
+                if (frames) {
+                    if (emit_pair(ending, n) < 0 || debug_frame(mut line, n) != 0) { return 3; }
+                } else {
+                    var first = 0;
+                    var last = 0;
+                    if (n > 0) { first = bytes_read(line, 0); last = bytes_read(line, n - 1); }
+                    digest = mix(digest, n, ending, first, last);
+                }
+                count = count + 1;
+                if (n == maximum && maximum > 0 && first_max == 0) {
+                    first_max = time::monotonic_ns() - start;
+                }
+            }
+            case End() {
+                if (maximum > 0) {
+                    let elapsed = time::monotonic_ns() - start;
+                    if (elapsed <= 0 || first_max <= 0 || emit_pair(count, digest) < 0 ||
+                        emit_pair(elapsed, first_max) < 0 || emit_pair(setup, maximum) < 0) { return 3; }
+                } else if (!frames && emit_pair(count, digest) < 0) { return 3; }
+                return 0;
+            }
+            case Failed(code) {
+                if (code == -34) {
+                    io::write_line(io::STDERR, "record exceeds capacity");
+                    return 2;
+                }
+                io::write_line(io::STDERR, "read failed");
+                return 3;
+            }
+        }
+    }
+    return 3;
+}
+
+fn debug_frame(line: mut owned_bytes, n: i64) i64 {
+    // The independent byte-oracle fixtures use at most 1 MiB of output.
+    // This acceptance-only copy avoids needing an escaped or borrowed view.
+    var copy: [1048576]u8 = [];
+    if (n > len(copy) || bytes_copy_to(line, view_mut(copy)) != n) { return 3; }
+    if (io::write_all(io::STDOUT, view_mut(copy)[0..n]) < 0) { return 3; }
+    return 0;
+}
+
+fn limited(zero: bool) i64 {
+    let blank = owned_bytes(0);
+    let line = owned_bytes(8192);
+    if (zero) { return consume(mut blank, true, 0, 0); }
+    return consume(mut line, true, 0, 0);
+}
+
+// Pre-touch the reserved payload pages before measuring the warm loop.
+fn pre_touch(line: mut owned_bytes, maximum: i64) i64 {
+    var zeroes: [98304]u8 = [];
+    if (maximum < 0 || maximum > len(zeroes)) { return -22; }
+    let rc = bytes_append(line, zeroes[0..maximum]);
+    if (rc < 0) { return rc; }
+    return bytes_clear(line);
+}
+
+// Also an IR test entry: reserve and pre-touch precede consume's loop clock.
+fn run_bench(maximum: i64, warm: i64) i64 {
+    let line = owned_bytes();
+    var setup = 0;
+    if (warm != 0) {
+        let start = time::monotonic_ns();
+        if (start < 0 || bytes_reserve(line, maximum) != 0 || pre_touch(mut line, maximum) != 0) {
+            return 3;
+        }
+        setup = time::monotonic_ns() - start;
+    }
+    return consume(mut line, false, maximum, setup);
+}
+
+fn main() i64 {
+    let mode = args::get(1);
+    if (mode == "--bench-short") { return run_bench(63, 1); }
+    if (mode == "--bench-mixed") { return run_bench(98304, 1); }
+    if (mode == "--cold-short") { return run_bench(63, 0); }
+    if (mode == "--cold-mixed") { return run_bench(98304, 0); }
+    if (mode == "--frames-limit") { return limited(false); }
+    if (mode == "--frames-zero") { return limited(true); }
+    if (args::count() != 2 || (mode != "--frames" && mode != "--digest")) {
+        io::write_line(io::STDERR, "expected --frames or --digest");
+        return 64;
+    }
+    let line = owned_bytes();
+    return consume(mut line, mode == "--frames", 0, 0);
+}
