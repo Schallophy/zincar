@@ -9,7 +9,7 @@ bootstrap receipts:
 | Phase | Shared contract | Platform-specific acceptance |
 | --- | --- | --- |
 | Cold source bootstrap | Native host matches the matrix, no preexisting checkout-local tools, rebuild from frozen source, discard cold outputs | Windows native handoff and generation checks are part of its existing cold bootstrap. Linux keeps the Python 3.9 floor and explicit frozen-input audit. |
-| Clean source install and core CLI | Real source install, run native core programs in a temporary area, exact stdout/stderr/status, public CLI checks | Linux x86-64, macOS arm64 and Windows x64 also run the installed JIT. Intel macOS does not implement installed JIT. Windows also runs generation publication/recovery, cmd.exe quoting and hosted COFF/C ABI checks. |
+| Clean source install and core CLI | Real source install, run native core programs in a temporary area, exact stdout/stderr/status, public CLI checks | The installed JIT runs on Linux x86-64, macOS arm64 and Intel, and Windows x64. Windows also runs generation publication/recovery, cmd.exe quoting and hosted COFF/C ABI checks. |
 
 A third, independent `strict-source` checkout on Linux and macOS keeps
 strict/trust, native and LLVM backend gates, object formats/C ABI and
@@ -30,7 +30,7 @@ demand, dispatch `Zincar CI` (`gh workflow run ci.yml --ref branch`).
 
 The installed JIT contract in `tests/jit_contract.py` accepts launcher
 adapters; it runs actual scripts for arguments, Unicode, binary I/O, exit
-status and optional cache snapshots on the three JIT-capable hosts.
+status and optional cache snapshots on the JIT-capable hosts.
 The Linux runner must prove filesystem writes are denied for the installed
 script command: it checks Landlock first and provisions bubblewrap only if
 Landlock is unavailable and bubblewrap is absent. The native test fails if
