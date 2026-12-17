@@ -559,6 +559,143 @@ fn am_epi_rg(g) {
 // ---------------------------------------------------------------- syscalls
 
 // mmap(NULL, bytes, RW, PRIVATE|ANON, -1, 0); normalize Darwin carry.
+fn am_linux_sys(g, n) {
+    am_beg(g); bo_num(g, "mov x8, #", n); bo_end(g);
+    aml(g, "svc #0");
+}
+
+fn am_linux_end_sys(g, x, nx, rg) {
+    if (!rg) { am_cur_clr(g); }
+    if (i_dst(x) >= 0) {
+        if (rg) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+}
+
+fn am_linux_number(p) {
+    if (zcr_strcmp(p, "read") == 0) { return 63; }
+    if (zcr_strcmp(p, "write") == 0) { return 64; }
+    if (zcr_strcmp(p, "close") == 0) { return 57; }
+    if (zcr_strcmp(p, "exit") == 0) { return 93; }
+    if (zcr_strcmp(p, "execve") == 0) { return 221; }
+    if (zcr_strcmp(p, "wait4") == 0) { return 260; }
+    if (zcr_strcmp(p, "getpid") == 0) { return 172; }
+    if (zcr_strcmp(p, "mem_free") == 0) { return 215; }
+    if (zcr_strcmp(p, "chdir") == 0) { return 49; }
+    if (zcr_strcmp(p, "chmod") == 0) { return 53; }
+    if (zcr_strcmp(p, "mkdir") == 0) { return 34; }
+    if (zcr_strcmp(p, "unlink") == 0) { return 35; }
+    if (zcr_strcmp(p, "rename") == 0) { return 38; }
+    if (zcr_strcmp(p, "access") == 0) { return 48; }
+    if (zcr_strcmp(p, "open") == 0) { return -1; }
+    if (zcr_strcmp(p, "create") == 0) { return -2; }
+    if (zcr_strcmp(p, "open_append") == 0) { return -3; }
+    if (zcr_strcmp(p, "mem_alloc") == 0) { return -4; }
+    if (zcr_strcmp(p, "pipe") == 0) { return -5; }
+    if (zcr_strcmp(p, "fork") == 0) { return -6; }
+    if (zcr_strcmp(p, "dup2") == 0) { return -7; }
+    if (zcr_strcmp(p, "stat") == 0) { return -8; }
+    if (zcr_strcmp(p, "getcwd") == 0) { return -9; }
+    return 0;
+}
+
+fn am_linux_syscall(g, f, x, nx, rg) {
+    let name = i_f1(x);
+    let p = sdata(name);
+    var n = am_linux_number(p);
+    if (n == 0) {
+        zcr_eprint("Backend error: syscall ");
+        zcr_write_n(2, p, slen(name));
+        zcr_eprintln(" is not supported on linux-aarch64");
+        zcr_exit(1);
+    }
+
+    let ap = i_argp(x);
+    var i = 0;
+    while (i < i_nargs(x)) {
+        let r = am_argreg(tsel(n == -4, 1, i));
+        if (rg) { am_ldop(g, r, get64(ap + i * 16), get64(ap + i * 16 + 8)); }
+        else { am_ldv(g, r, get64(ap + i * 16), get64(ap + i * 16 + 8)); }
+        i = i + 1;
+    }
+    if (n <= -1 && n >= -3) {
+        if (n == -1) { bo(g, "    mov x3, #0\n    mov x2, x1\n"); }
+        else {
+            aml(g, "mov x3, x1");
+            am_beg(g); bo_num(g, "mov x2, #", tsel(n == -2, 577, 1089)); bo_end(g);
+        }
+        bo(g, "    mov x1, x0\n    mov x0, #-100\n");
+        n = 56;
+    } else if (n == -4) {
+        bo(g, "    mov x0, #0\n    mov x2, #3\n    mov x3, #34\n    mov x4, #-1\n    mov x5, #0\n");
+        n = 222;
+    } else if (n == -5) {
+        aml(g, "mov x1, #0");
+        n = 59;
+    } else if (n == -6) {
+        bo(g, "    mov x0, #17\n    mov x1, #0\n    mov x2, #0\n    mov x3, #0\n    mov x4, #0\n");
+        n = 220;
+    } else if (n == -8) {
+        let ix = get64(g + 184);
+        put64(g + 184, ix + 1);
+        sm_extra(g, 128);
+        // newfstatat(AT_FDCWD, path, stack_tmp, 0). The 128-byte AArch64
+        // kernel record is not the language ABI; copy only defined fields.
+        bo(g, "    sub sp, sp, #128\n    mov x9, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x2, sp\n    mov x3, #0\n");
+        am_linux_sys(g, 79);
+        bo(g, "    cbnz x0, "); am_mono_lbl(g, f, ix, 0); bo_end(g);
+        bo(g, "    ldr w10, [sp, #16]\n    str x10, [x9]\n    ldr x10, [sp, #48]\n    str x10, [x9, #8]\n    ldr x10, [sp, #88]\n    str x10, [x9, #16]\n    ldr x10, [sp, #96]\n    str x10, [x9, #24]\n");
+        am_mono_lbl(g, f, ix, 0); bo(g, ":\n    add sp, sp, #128\n");
+    } else if (n == -9) {
+        let ix = get64(g + 184);
+        put64(g + 184, ix + 1);
+        bo(g, "    cmp x1, #1024\n    b.lt "); am_mono_lbl(g, f, ix, 0); bo_end(g);
+        bo(g, "    cmp x0, xzr\n    b.eq "); am_mono_lbl(g, f, ix, 1); bo_end(g);
+        am_linux_sys(g, 17);
+        bo(g, "    cmp x0, xzr\n    b.le "); am_mono_lbl(g, f, ix, 2); bo_end(g);
+        bo(g, "    mov x0, #0\n    b "); am_mono_lbl(g, f, ix, 2); bo_end(g);
+        am_mono_lbl(g, f, ix, 0); bo(g, ":\n    mov x0, #-34\n    b ");
+        am_mono_lbl(g, f, ix, 2); bo_end(g);
+        am_mono_lbl(g, f, ix, 1); bo(g, ":\n    mov x0, #-14\n");
+        am_mono_lbl(g, f, ix, 2); bo(g, ":\n");
+    } else if (n == -7) {
+        let ix = get64(g + 184);
+        put64(g + 184, ix + 1);
+        bo(g, "    cmp x0, x1\n    mov x2, #0\n    b.ne ");
+        am_mono_lbl(g, f, ix, 0); bo_end(g);
+        // dup3(old, old, 0) returns EINVAL; duplicate-to-self succeeds only
+        // for a valid fd, verified here via fcntl(F_GETFD).
+        bo(g, "    mov x9, x0\n    mov x1, #1\n");
+        am_linux_sys(g, 25);
+        bo(g, "    cmp x0, xzr\n    b.lt "); am_mono_lbl(g, f, ix, 1); bo_end(g);
+        bo(g, "    mov x0, x9\n    b "); am_mono_lbl(g, f, ix, 1); bo_end(g);
+        am_mono_lbl(g, f, ix, 0); bo(g, ":\n");
+        am_linux_sys(g, 24);
+        am_mono_lbl(g, f, ix, 1); bo(g, ":\n");
+    } else if (n == 34 || n == 48 || n == 53) {
+        bo(g, "    mov x2, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x3, #0\n");
+    } else if (n == 35) {
+        bo(g, "    mov x1, x0\n    mov x0, #-100\n    mov x2, #0\n");
+    } else if (n == 38) {
+        bo(g, "    mov x3, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x2, #-100\n");
+    }
+    if (n > 0) { am_linux_sys(g, n); }
+    am_linux_end_sys(g, x, nx, rg);
+    return 0;
+}
+
+fn am_global(g, r, sym) {
+    let lin = is_arm_linux(get64(g));
+    am_beg(g); bo(g, "adrp "); bo(g, r); bo(g, ", "); bo_sym(g, sym);
+    if (!lin) { bo(g, "@PAGE"); }
+    bo_end(g);
+    am_beg(g); bo(g, "add "); bo(g, r); bo(g, ", "); bo(g, r); bo(g, ", ");
+    if (lin) { bo(g, ":lo12:"); }
+    bo_sym(g, sym);
+    if (!lin) { bo(g, "@PAGEOFF"); }
+    bo_end(g);
+}
+
 fn am_sys_mem_alloc(g, x, nx, reserved) {
     let ap = i_argp(x);
     if (reserved) { am_ldop(g, "x1", get64(ap), get64(ap + 8)); }
@@ -991,13 +1128,13 @@ fn am_inst(g, f, x, nx) {
     }
 
     if (k == 12) {                       // Global
-        am_beg(g); bo(g, "adrp x0, "); bo_sym(g, i_f1(x)); bo(g, "@PAGE"); bo_end(g);
-        am_beg(g); bo(g, "add x0, x0, "); bo_sym(g, i_f1(x)); bo(g, "@PAGEOFF"); bo_end(g);
+        am_global(g, "x0", i_f1(x));
         am_store(g, x, nx);
         return 0;
     }
 
     if (k == 13) {                       // Syscall
+        if (is_arm_linux(get64(g))) { return am_linux_syscall(g, f, x, nx, 0); }
         if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
             return am_sys_mem_alloc(g, x, nx, 0);
         }
@@ -1382,8 +1519,7 @@ fn am_inst_rg(g, f, x) {
     }
 
     if (k == 12) {                       // Global
-        am_beg(g); bo(g, "adrp x9, "); bo_sym(g, i_f1(x)); bo(g, "@PAGE"); bo_end(g);
-        am_beg(g); bo(g, "add x9, x9, "); bo_sym(g, i_f1(x)); bo(g, "@PAGEOFF"); bo_end(g);
+        am_global(g, "x9", i_f1(x));
         am_stdef(g, i_dst(x), "x9");
         return 0;
     }
@@ -1462,6 +1598,7 @@ fn am_inst_rg(g, f, x) {
     }
 
     if (k == 13) {                       // Syscall
+        if (is_arm_linux(get64(g))) { return am_linux_syscall(g, f, x, 0, 1); }
         if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
             return am_sys_mem_alloc(g, x, 0, 1);
         }
@@ -1720,20 +1857,33 @@ fn am_guard_fatal(g, setup) {
 
 // ---------------------------------------------------------------- entry
 
+fn am_start_trap(g, lin) {
+    if (lin) {
+        am_linux_sys(g, 222);
+        aml(g, "cmp x0, xzr");
+        aml(g, "b.lt __zcr_arm_linux_start_failed");
+    } else {
+        aml(g, "mov x16, #197");
+        aml(g, "svc #0x80");
+        aml(g, "cneg x0, x0, cs");
+    }
+}
+
 fn am_start(g, mainf, stack) {
     let h = get64(g);
     let np = fn_np(mainf);
+    let lin = is_arm_linux(h);
 
     bo(g, ".text\n.globl _start\n_start:\n");
     // dyld/LC_MAIN: x0 = argc, x1 = argv. zcr_argc/zcr_argv need argv-8.
-    aml(g, "sub x19, x1, #8");
+    if (lin) { aml(g, "mov x19, sp"); }
+    else { aml(g, "sub x19, x1, #8"); }
     let args = startup_args_data(h);
     if (args) {
         let sym = d_name(args);
-        bo(g, "    adrp x9, "); bo_sym(g, sym); bo(g, "@PAGE\n");
-        bo(g, "    add x9, x9, "); bo_sym(g, sym); bo(g, "@PAGEOFF\n");
-        // dyld supplies argc as C int and argv as a pointer.
-        bo(g, "    mov w10, w0\n    str x10, [x9]\n    str x1, [x9, #8]\n");
+        am_global(g, "x9", sym);
+        if (lin) { bo(g, "    ldr x0, [x19]\n    add x1, x19, #8\n    str x0, [x9]\n    str x1, [x9, #8]\n"); }
+        else { bo(g, "    mov w10, w0\n    str x10, [x9]\n    str x1, [x9, #8]\n"); }
     }
 
 
@@ -1741,12 +1891,10 @@ fn am_start(g, mainf, stack) {
     let guard = ng_enabled(g);
     am_mov_imm(g, "x1", stack + guard * NG_PAGE);
     am_beg(g); bo_num(g, "mov x2, #", (1 - guard) * 3); bo_end(g);
-    am_mov_imm(g, "x3", 0x1002);
+    am_mov_imm(g, "x3", tsel(lin, 34, 0x1002));
     aml(g, "mov x4, #-1");
     aml(g, "mov x5, #0");
-    aml(g, "mov x16, #197");
-    aml(g, "svc #0x80");
-    aml(g, "cneg x0, x0, cs");
+    am_start_trap(g, lin);
     if (guard) { am_guard_init(g, stack); }
     am_mov_imm(g, "x9", stack);
     aml(g, "add x0, x0, x9");
@@ -1757,12 +1905,10 @@ fn am_start(g, mainf, stack) {
         aml(g, "mov x0, #0");
         am_mov_imm(g, "x1", 65536);
         aml(g, "mov x2, #3");
-        am_mov_imm(g, "x3", 0x1002);
+        am_mov_imm(g, "x3", tsel(lin, 34, 0x1002));
         aml(g, "mov x4, #-1");
         aml(g, "mov x5, #0");
-        aml(g, "mov x16, #197");
-        aml(g, "svc #0x80");
-        aml(g, "cneg x0, x0, cs");
+        am_start_trap(g, lin);
         aml(g, "mov x9, x0");
         var i = 1;
         var nr = np;
@@ -1800,8 +1946,15 @@ fn am_start(g, mainf, stack) {
     if (pad > 0) {
         am_add_sp(g, pad);
     }
-    aml(g, "mov x16, #1");
-    aml(g, "svc #0x80");
+    if (lin) {
+        am_linux_sys(g, 93);
+        bo(g, "__zcr_arm_linux_start_failed:\n");
+        aml(g, "mov x0, #125");
+        am_linux_sys(g, 93);
+    } else {
+        aml(g, "mov x16, #1");
+        aml(g, "svc #0x80");
+    }
     put64(g + 56, 1);
     return 0;
 }

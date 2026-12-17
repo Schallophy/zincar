@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""Build Linux AArch64 native-code samples, or execute this artifact set on Linux ARM64."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / "bin/zincar"
+FIXTURE = ROOT / "tests/fixtures/linux-aarch64-cross.zcr"
+TARGET = "--target=linux-aarch64"
+NAMES = ("plain", "opt", "zincar1", "zincar-as", "mkexe")
+
+
+def run(*args, **kwargs):
+    return subprocess.check_output(args, cwd=ROOT, timeout=180, **kwargs)
+
+
+def elf(path):
+    code = path.read_bytes()
+    assert code[:7] == b"\x7fELF\x02\x01\x01"
+    assert struct.unpack_from("<HHI", code, 16) == (2, 183, 1)
+    entry, phoff = struct.unpack_from("<QQ", code, 24)
+    phsize, phnum = struct.unpack_from("<HH", code, 54)
+    assert phsize == 56
+    sections = []
+    stack = None
+    for i in range(phnum):
+        kind, flags, offset, va, _, filesz, memsz, alignment = struct.unpack_from(
+            "<IIQQQQQQ", code, phoff + phsize * i)
+        if kind == 1:
+            assert filesz <= memsz and offset + filesz <= len(code)
+            assert alignment == 65536 and offset % alignment == va % alignment
+            sections.append((flags, va, memsz))
+        elif kind == 0x6474E551:
+            stack = flags
+        else:
+            raise AssertionError(f"unexpected ELF program header {kind}")
+    assert stack == 6 and [s[0] for s in sections] in ([5], [5, 6])
+    _, address, size = sections[0]
+    assert address <= entry < address + size
+    if len(sections) == 2:
+        assert ((address + size + 65535) & -65536) <= sections[1][1]
+    return code
+
+
+def hashes(directory):
+    return {name: hashlib.sha256(elf(directory / name)).hexdigest() for name in NAMES}
+
+
+def package(directory):
+    directory.mkdir(parents=True, exist_ok=False)
+    for name, flags in (("plain", ()), ("opt", ("--opt",))):
+        run(CLI, "build", FIXTURE, TARGET, "--safe", *flags, "-o", directory / name)
+        text = run(CLI, "emit-elf-asm", FIXTURE, TARGET, "--safe", *flags)
+        assert b"svc #0\n" in text and b"@PAGE" not in text and b":lo12:" in text
+    for name, source in (("zincar1", "compiler/main.zcr"),
+                         ("zincar-as", "compiler/as.zcr"), ("mkexe", "tools/mkexe.zcr")):
+        run(CLI, "build", source, TARGET, "--stack=compiler", "-o", directory / name)
+
+    denied = subprocess.run((CLI, "run", FIXTURE, TARGET, "--native"), cwd=ROOT,
+                            capture_output=True, timeout=60)
+    assert denied.returncode == 2 and b"cross output" in denied.stderr
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp) / "unimplemented.zcr"
+        source.write_text("fn main() i64 { return sys_monotonic_ns(); }\n")
+        denied = subprocess.run((CLI, "build", source, TARGET, "-o", Path(tmp) / "bad"),
+                                cwd=ROOT, capture_output=True, timeout=60)
+        assert denied.returncode != 0 and b"monotonic_ns is not supported" in denied.stderr
+        assert not (Path(tmp) / "bad").exists()
+
+    (directory / "manifest.json").write_text(json.dumps(hashes(directory), sort_keys=True))
+    print("Linux AArch64 cross-build PASS (ELF only; native execution is a separate test)")
+
+
+def launch(binary, work, payload):
+    binary.chmod(0o755)
+    filename = "输入 file"
+    data = b"\0\xff\r\nZ"
+    (work / filename).write_bytes(data)
+    run_env = os.environ.copy()
+    result = subprocess.run((binary, "--a 中文", "", filename), cwd=work,
+                            input=payload, capture_output=True, timeout=30, env=run_env)
+    assert (result.returncode, result.stdout, result.stderr) == (
+        42, data + "--a 中文".encode() + payload, b"stderr\n"
+    ), (result.returncode, result.stdout[:80], result.stderr)
+
+
+def execute(directory):
+    assert platform.system() == "Linux" and platform.machine() == "aarch64", platform.uname()
+    assert hashes(directory) == json.loads((directory / "manifest.json").read_text())
+    compiler, assembler, mkexe = (directory / name for name in NAMES[-3:])
+    for tool in (compiler, assembler, mkexe):
+        tool.chmod(0o755)
+    flags = (TARGET, "--safe", "--opt")
+    lib = "--stdlib-root=" + str(ROOT / "lib")
+    payload = bytes(range(256)) * 81
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        launch(directory / "plain", work, payload)
+        launch(directory / "opt", work, payload)
+        text = run(compiler, FIXTURE, "--emit=elf-asm", lib, *flags)
+        streamed = work / "streamed"
+        streamed.write_bytes(run(assembler, "--stdin", TARGET, input=text))
+        asm = work / "native.s"
+        asm.write_bytes(text)
+        assert streamed.read_bytes() == run(assembler, asm, TARGET) == (directory / "opt").read_bytes()
+        launch(streamed, work, payload)
+        built = work / "rebuilt"
+        run(mkexe, compiler, assembler, TARGET.split("=", 1)[1], FIXTURE, built, lib, "--safe", "--opt")
+        assert elf(built) == elf(streamed)
+        launch(built, work, payload)
+    print("Linux AArch64 cross-build PASS (native binaries and cross-built toolchain)")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("package", "execute"))
+    parser.add_argument("directory", type=Path)
+    args = parser.parse_args()
+    (package if args.action == "package" else execute)(args.directory.resolve())
