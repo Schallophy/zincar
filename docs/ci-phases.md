@@ -55,3 +55,48 @@ rather than deleting an existing work cache.
 The visible normal-PR check names are `Linux x86-64`, `macOS arm64`,
 `macOS x86-64` and `Windows x64` in the `Zincar CI` workflow. Individual acceptance phases
 and supplements remain identifiable as steps within each check.
+
+## Which PRs run each native check?
+
+Pull requests have a small auxiliary Ubuntu **CI scope** check. It runs
+the routing script from the PR's **base commit**, not from the PR's code.
+It verifies the exact merge commit and both parents, then compares its
+tree to that base. A rename counts both the retired path and the new
+path, so a change from one platform to another exercises both. The
+four native check names stay the same. GitHub can skip an unaffected
+job before allocating its native runner; a skipped check is not a test
+execution.
+
+Only the exact native-only files listed in
+[`tools/ci_platforms.py`](../tools/ci_platforms.py) can narrow CI. For
+example, editing the standalone Windows JIT runner runs Windows;
+editing the Apple Silicon JIT runner runs macOS arm64. macOS-wide changes
+select both macOS arm64 and macOS x86-64. A fixture used exclusively by
+the native Intel seed parity check selects macOS x86-64; shared Mach-O
+and Rosetta inputs are not made Intel-only. Changes to shared compiler
+sources (even a backend with a platform in its filename), source
+bootstrapping, frozen inputs, workflow or router files, or unknown paths
+run all four. A missing router, failed fetch, moved PR merge ref or
+unverified diff also runs all four. Pushes to main and manual workflow
+runs still run all four. Every selected native job still runs its
+independent cold and installed phases. The Linux AArch64 pilot remains
+separate with its existing narrow path-filtered PR and manual triggers.
+
+When considering a new allowlist entry, check cross-target tests, the
+bootstrap chain and other platforms' installation inputs first. Naming
+a file after a platform is not proof of isolation.
+
+
+## Optional frozen-anchor comparison
+
+The [frozen-anchor artifact pilot](frozen-anchor-artifacts.md) is a local
+comparison on Linux x86-64, macOS arm64 and Windows x64. It is selected
+when a PR changes the artifact producer/verifier or its two acceptance
+tests, or when `anchor_artifact_pilot` is enabled in a manual run. Those
+PR paths are not platform-only, so routing still runs all four native
+jobs. Intel macOS runs its ordinary cold, installed and strict verification;
+only the optional artifact comparison is not supported there.
+
+The pilot creates disposable artifacts and compares them with a separate
+cold-source run. It does not publish an artifact, reuse it in another CI
+phase, or replace any ordinary source-only check.
