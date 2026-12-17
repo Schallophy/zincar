@@ -241,6 +241,9 @@ def cold_bootstrap(target, *, source_root=None, result=None):
         old = anchors / check["OLD"]
         new = anchors / check["DYNAMIC"]
         check["verify"](work, target, old / "zincar1", new / "zincar1", new / "zincar-as")
+        functions = anchors / check["FUNCTION_DYNAMIC"]
+        check["verify_functions"](work, target, new / "zincar1",
+                                  functions / "zincar1", functions / "zincar-as")
         for gate in ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py"):
             subprocess.run([sys.executable, "-I", "-B", "tools/" + gate, target,
                             str(trust / "zincar3"), str(trust / "zincar-as")],
