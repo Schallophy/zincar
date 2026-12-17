@@ -77,3 +77,14 @@ not measure replacing the full installed or strict CI lanes. A narrow
 follow-up can feed the freshly rebuilt, verified current tool pair to those
 existing lanes within the same invocation, avoiding redundant frozen
 replays while retaining their installation, platform, and JIT checks.
+
+### Opt-in native pilot
+
+In the existing Windows x64 CI host job, a draft or controlled manual pilot
+can run `python -I -B tests/anchor_artifact_native.py windows-x86_64`.
+The same script accepts either native POSIX target for cross-checks. Gate the
+step to changes to the verification implementation or to a controlled manual
+run. Do not add another required job or invoke this paired cold/fast proof
+for every PR. Its same-worker manifest pin is for equivalence testing only;
+the proof bundle is deleted, never published and never used as installed
+or trusted CI input. The normal source-only and installed checks stay intact.
