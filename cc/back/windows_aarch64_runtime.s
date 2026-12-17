@@ -51,7 +51,17 @@ zcr_stack_probe:
 
 .globl zcr_windows_start
 enter zcr_windows_start, 16
-    .if ZCR_MAIN_PARAMS >= 2
+    .ifdef ZCR_ARGS
+        bl zcr_windows_args
+        cbz x0, .Lstartup_error
+        str x0, [sp]
+        adrp x9, .g2147483647
+        add x9, x9, :lo12:.g2147483647
+        ldr x10, [x0]
+        str x10, [x9]
+        add x10, x0, #8
+        str x10, [x9, #8]
+    .elseif ZCR_MAIN_PARAMS >= 2
         bl zcr_windows_args
         cbz x0, .Lstartup_error
         str x0, [sp]
@@ -79,7 +89,12 @@ leave
 // A process-lifetime block owns all UTF-8 args plus the slot table. Windows
 // command lines are bounded at 32767 UTF-16 code units including the NUL;
 // 128 KiB after the slots accommodates UTF-8 including per-argument NULs.
-.if ZCR_MAIN_PARAMS >= 2
+.ifdef ZCR_ARGS
+.equ ZCR_NEEDS_ARGS, 1
+.elseif ZCR_MAIN_PARAMS >= 2
+.equ ZCR_NEEDS_ARGS, 1
+.endif
+.ifdef ZCR_NEEDS_ARGS
 enter zcr_windows_args, 64
     win_call GetCommandLineW
     add x1, sp, #0
@@ -245,9 +260,66 @@ enter zcr_windows_close
 leave
 
 // Seed open() accepts only the three non-creating modes 0, 1 and 2.
-enter zcr_windows_open, 48
+zcr_windows_open:
     cmp x1, #2
-    b.hi .Lopen_invalid
+    b.ls zcr_windows_open_mode
+    mov x0, #-22
+    ret
+
+.ifdef ZCR_AOT
+zcr_windows_create:
+    mov x1, #3
+    b zcr_windows_open_mode
+zcr_windows_open_append:
+    mov x1, #4
+    b zcr_windows_open_mode
+
+enter zcr_windows_mem_alloc
+    cmp x0, #0
+    b.le .Lalloc_invalid
+    mov x1, x0
+    mov x0, #0
+    mov w2, #0x3000
+    mov w3, #4
+    win_call VirtualAlloc
+    cbnz x0, .Lalloc_return
+    mov x0, #-12
+    b .Lalloc_return
+.Lalloc_invalid:
+    mov x0, #-22
+.Lalloc_return:
+leave
+
+enter zcr_windows_mem_free
+    cbz x0, .Lfree_invalid
+    cmp x1, #0
+    b.le .Lfree_invalid
+    mov x1, #0
+    mov w2, #0x8000
+    win_call VirtualFree
+    cbz w0, .Lfree_invalid
+    mov x0, #0
+    b .Lfree_return
+.Lfree_invalid:
+    mov x0, #-22
+.Lfree_return:
+leave
+
+enter zcr_windows_sleep_ms
+    sub x9, x0, #1
+    mov x10, #60000
+    cmp x9, x10
+    b.hs .Lsleep_invalid
+    win_call Sleep
+    mov x0, #0
+    b .Lsleep_return
+.Lsleep_invalid:
+    mov x0, #-22
+.Lsleep_return:
+leave
+.endif
+
+enter zcr_windows_open_mode, 48
     str w1, [sp, #0]
     str x0, [sp, #8]
     mov w0, #65001
@@ -276,14 +348,30 @@ enter zcr_windows_open, 48
     win_call MultiByteToWideChar
     cbz w0, .Lopen_convert_error
     ldr w9, [sp]
-    mov w1, #0x80000000
+    mov w4, #3            // OPEN_EXISTING
+    .ifdef ZCR_AOT
+        cmp w9, #3
+        b.eq .Lopen_create
+        cmp w9, #4
+        b.eq .Lopen_append
+    .endif
+    mov w1, #0x80000000   // GENERIC_READ
     cbz w9, .Lopen_call
-    mov w1, #0x40000000
+    mov w1, #0x40000000   // GENERIC_WRITE
     cmp w9, #1
     b.eq .Lopen_call
-    mov w1, #0xC0000000
+    mov w1, #0xC0000000   // GENERIC_READ | GENERIC_WRITE
+    b .Lopen_call
+.ifdef ZCR_AOT
+.Lopen_create:
+    mov w1, #0x40000000   // GENERIC_WRITE
+    mov w4, #2            // CREATE_ALWAYS (create or truncate)
+    b .Lopen_call
+.Lopen_append:
+    mov w1, #4            // FILE_APPEND_DATA, deliberately no FILE_WRITE_DATA
+    mov w4, #4            // OPEN_ALWAYS (create or append)
+.endif
 .Lopen_call:
-    mov w4, #3            // OPEN_EXISTING
     ldr x0, [sp, #24]
     mov w2, #7
     mov x3, #0
@@ -304,9 +392,6 @@ enter zcr_windows_open, 48
     b .Lopen_return
 .Lopen_errno:
     win_errno
-    b .Lopen_return
-.Lopen_invalid:
-    mov x0, #-22
     b .Lopen_return
 .Lopen_nomem:
     mov x0, #-12

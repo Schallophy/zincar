@@ -543,9 +543,14 @@ fn am_store(g, x, nx) {
 }
 
 fn am_epi(g) {
+    let win = is_windows_arm(get64(g));
+    if (win) { bo(g, "    .seh_startepilogue\n"); }
     aml(g, "mov sp, x29");
+    if (win) { bo(g, "    .seh_set_fp\n"); }
     aml(g, "ldp x29, x30, [sp], #16");
+    if (win) { bo(g, "    .seh_save_fplr_x 16\n"); }
     aml(g, "ret");
+    if (win) { bo(g, "    .seh_nop\n    .seh_endepilogue\n"); }
     return 0;
 }
 
@@ -685,14 +690,14 @@ fn am_linux_syscall(g, f, x, nx, rg) {
 }
 
 fn am_global(g, r, sym) {
-    let lin = is_arm_linux(get64(g));
+    let standard = is_arm_linux(get64(g)) || is_windows_arm(get64(g));
     am_beg(g); bo(g, "adrp "); bo(g, r); bo(g, ", "); bo_sym(g, sym);
-    if (!lin) { bo(g, "@PAGE"); }
+    if (!standard) { bo(g, "@PAGE"); }
     bo_end(g);
     am_beg(g); bo(g, "add "); bo(g, r); bo(g, ", "); bo(g, r); bo(g, ", ");
-    if (lin) { bo(g, ":lo12:"); }
+    if (standard) { bo(g, ":lo12:"); }
     bo_sym(g, sym);
-    if (!lin) { bo(g, "@PAGEOFF"); }
+    if (!standard) { bo(g, "@PAGEOFF"); }
     bo_end(g);
 }
 
@@ -1040,6 +1045,62 @@ fn am_sys_lock_open(g, f, x, nx, rg) {
     return 0;
 }
 
+// Windows keeps SP fixed in the body so the OS can unwind from a callsite.
+fn am_win_outgoing(f) {
+    var max = 0;
+    var x = fn_head(f);
+    while (x != 0) {
+        if (ik(x) == 9) {
+            let words = i_nargs(x) - AM_NREG_ARGS;
+            if (words > max) { max = words; }
+        }
+        x = i_next(x);
+    }
+    return 8 * max;
+}
+
+fn am_win_frame(g, frame) {
+    if (frame == 0) { return 0; }
+    if (frame <= 4080) { am_sub_sp(g, frame); }
+    else {
+        // The ARM64 COFF large unwind opcode encodes frame / 16.
+        let n = frame / 16;
+        am_beg(g); bo_num(g, "movz x15, #", n % 65536); bo_end(g);
+        bo(g, "    .seh_nop\n");
+        if (n > AM_IMM16_MAX) {
+            am_beg(g); bo_num(g, "movk x15, #", n / 65536); bo(g, ", lsl #16"); bo_end(g);
+            bo(g, "    .seh_nop\n");
+        }
+        bo(g, "    bl zcr_stack_probe\n    .seh_nop\n    sub sp, sp, x15, lsl #4\n");
+    }
+    bo_num(g, "    .seh_stackalloc ", frame); bo_end(g);
+    return 0;
+}
+
+fn am_win_sys(g, x, nx) {
+    let name = sdata(i_f1(x));
+    let known = zcr_strcmp(name, "read") == 0 || zcr_strcmp(name, "write") == 0 ||
+        zcr_strcmp(name, "open") == 0 || zcr_strcmp(name, "close") == 0 ||
+        zcr_strcmp(name, "exit") == 0 || zcr_strcmp(name, "create") == 0 ||
+        zcr_strcmp(name, "open_append") == 0 || zcr_strcmp(name, "mem_alloc") == 0 ||
+        zcr_strcmp(name, "mem_free") == 0 || zcr_strcmp(name, "sleep_ms") == 0;
+    if (!known) {
+        zcr_eprint("Windows ARM64 native target does not support syscall ");
+        zcr_eprintln(name);
+        zcr_exit(1);
+    }
+    var i = 0;
+    let ap = i_argp(x);
+    while (i < i_nargs(x)) {
+        am_ldv(g, am_argreg(i), get64(ap + i * 16), get64(ap + i * 16 + 8));
+        i = i + 1;
+    }
+    am_beg(g); bo(g, "bl zcr_windows_"); bo(g, name); bo_end(g);
+    am_cur_clr(g);
+    if (i_dst(x) >= 0) { am_store(g, x, nx); }
+    return 0;
+}
+
 fn am_inst(g, f, x, nx) {
     let k = ik(x);
 
@@ -1134,6 +1195,7 @@ fn am_inst(g, f, x, nx) {
     }
 
     if (k == 13) {                       // Syscall
+        if (is_windows_arm(get64(g))) { return am_win_sys(g, x, nx); }
         if (is_arm_linux(get64(g))) { return am_linux_syscall(g, f, x, nx, 0); }
         if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
             return am_sys_mem_alloc(g, x, nx, 0);
@@ -1203,7 +1265,8 @@ fn am_inst(g, f, x, nx) {
         let ap = i_argp(x);
         let na = i_nargs(x);
         var ns = na - AM_NREG_ARGS;
-        let pad = align16(8 * sm_max(ns, 0));
+        var pad = align16(8 * sm_max(ns, 0));
+        if (is_windows_arm(get64(g))) { pad = 0; }
         sm_call(g, i_f1(x), pad);    // BL uses the link register
         am_guard_check(g, pad);
         if (ns > 0) {
@@ -1664,8 +1727,9 @@ fn am_func(g, f) {
     // Both leaf and non-leaf functions can be allocated: leaf functions use the caller-saved pool, non-leaf functions the callee-saved
     // pool and save/restore them in the prologue/epilogue (`ra_plan` applies its own capacity guardrails).
     let h = get64(g);
+    let win = is_windows_arm(h);
     var use_rg = 0;
-    if (get64(h + 144) != 0 && get64(h + 152) != 0) {
+    if (!win && get64(h + 144) != 0 && get64(h + 152) != 0) {
         if (ra_plan(g, f) != 0) {
             use_rg = 1;
         }
@@ -1701,8 +1765,11 @@ fn am_func(g, f) {
         }
     }
     put64(g + 120, mask);
-    let frame = (slots + extra + 8 * nsaves + 15) / 16 * 16;
+    var outgoing = 0;
+    if (win) { outgoing = am_win_outgoing(f); }
+    let frame = align16(slots + extra + 8 * nsaves + outgoing);
     if (frame > NATIVE_MAX_FRAME) { be_fail("native stack frame is too large"); }
+    if (win && frame >= APP_STACK_BYTES) { be_fail("Windows ARM64 frame exceeds the executable stack reserve"); }
     let saves = 16;                       // pair x29/x30 in the prologue
     let depth = frame + saves;
     sm_frame(g, f, depth);
@@ -1722,13 +1789,21 @@ fn am_func(g, f) {
         aml(g, "mov x9, x9");
     }
 
+    if (win) {
+        bo(g, ".seh_proc cfn_"); bo_sym(g, fn_name(f)); bo_end(g);
+    }
     bo(g, "cfn_");
     bo_sym(g, fn_name(f));
     bo(g, ":\n");
     am_guard_check(g, depth);
     am_beg(g); bo_num(g, "stp x29, x30, [sp, #-", saves); bo(g, "]!"); bo_end(g);
+    if (win) { bo(g, "    .seh_save_fplr_x 16\n"); }
     aml(g, "mov x29, sp");
-    am_sub_sp(g, frame);
+    if (win) {
+        bo(g, "    .seh_set_fp\n");
+        am_win_frame(g, frame);
+        bo(g, "    .seh_endprologue\n");
+    } else { am_sub_sp(g, frame); }
     if (use_rg == 0) {
         am_cur_clr(g);
     } else {
@@ -1801,6 +1876,7 @@ fn am_func(g, f) {
             am_epi(g);
         }
     }
+    if (win) { bo(g, ".seh_endproc\n"); }
     return 0;
 }
 
@@ -2260,6 +2336,12 @@ fn am_emit_module(g, mainf, stack) {
         bo(g, ".text\n");
         am_c_shims(g, c_exports(h), 0);
         am_c_shims(g, c_imports(h), 1);
+    } else if (is_windows_arm(h)) {
+        let np = fn_np(mainf);
+        if (np > 2) { be_fail("Windows ARM64 main supports at most two parameters"); }
+        bo(g, ".text\n.equ ZCR_AOT, 1\n");
+        bo_num(g, ".equ ZCR_MAIN_PARAMS, ", np); bo_end(g);
+        if (startup_args_data(h)) { bo(g, ".equ ZCR_ARGS, 1\n"); }
     } else { am_start(g, mainf, stack); }
     var f = fns(get64(g));
     while (f != 0) {
