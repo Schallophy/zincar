@@ -29,6 +29,7 @@
 // The price is that codegen has to speak ir.zcr's instruction encoding (120-byte records, value slot tags).
 // That trade is worth it: the encoding is a data structure, the format is a contract, and it is the format that hurts to change.
 
+include "fnmeta.zcr";
 include "parser.zcr";
 include "modules.zcr";
 include "ir.zcr";
@@ -51,9 +52,11 @@ include "propagate.zcr";
 //   +64  sb       starting index per level (SCOPES_MAX × 8)
 //   +72  loops    loop stack (LOOPS_MAX × 16: continue label, break label)
 //   +80  nloop
-//   +88  sigs     function signatures (FNS_MAX × 56)
+//   +88  sigs     function signatures (count × 56)
 //   +96  nsig
 //   +104 syms     linked list of string symbols
+//   +112 sigmask  signature name table mask
+//   +120 sigcap   mapped signature row count
 //   +128 nlabels  generated labels across all functions
 //   +136 exported current body is an explicit C export
 //   +144 vbuf     value records (VBUF_BYTES)
@@ -71,7 +74,7 @@ include "propagate.zcr";
 //   +240 gvars    global variable table (GLOBALS_MAX × 32: name, length, symbol, type)
 //   +248 ngvars
 //   +256 frame    one byte per variable: 1 = its value may point into this frame (--safe returns)
-//   +264 sigidx   function-name hash slots (2 × FNS_MAX pointers)
+//   +264 sigidx   function-name hash slots (power-of-two slots)
 //   +272 epoch    unique current function lowering id; scratch IR can reuse addresses
 //   +280 checking rolling back a concrete template validity check
 //   +288 item     actual type parameter of the current function, or zero
@@ -863,9 +866,9 @@ fn new_lab(g) {
 // The function signature index is populated before lowering any function body.
 // The 2x slot capacity keeps at least one empty slot even at the function limit.
 // Collisions compare the actual spelling, and no entries are ever removed.
-// FNS_MAX is a power of two; masking handles wrapped hashes without signed modulo.
+// Masking handles wrapped hashes without signed modulo.
 fn sig_index(g, p, n) {
-    let mask = FNS_MAX * 2 - 1;
+    let mask = get64(g + 112);
     var hash = 5381;
     var i = 0;
     while (i < n) {
@@ -896,9 +899,7 @@ fn sig_add(g, f) {
     if (is_builtin(p, n) != 0) {
         g_fail_name(g, line, "", p, n, " is a built-in function and cannot be defined");
     }
-    if (get64(g + 96) >= FNS_MAX) {
-        g_fail(g, line, "too many functions (limit 1024)");
-    }
+    if (get64(g + 96) >= get64(g + 120)) { g_fail(g, line, "function metadata sizing mismatch"); }
     let e = get64(g + 88) + get64(g + 96) * 56;
     sig_fill(g, e, f);
     put64(slot, e);
@@ -4824,6 +4825,23 @@ fn c_check_decl(g, f) {
 }
 
 fn gen_program(g, prog) {
+    var signatures = 0;
+    var decl = n_child(prog);
+    while (decl) {
+        let k = n_kind(decl);
+        // One declaration plus at most one instance for each type ID in 1..STR_TYPE.
+        if (k == FN_TEMPLATE) { signatures = signatures + 1 + STR_TYPE; }
+        else if (k == 2 || k == AST_C_IMPORT || k == AST_C_EXPORT) { signatures = signatures + 1; }
+        decl = n_sib(decl);
+    }
+    put64(g + 120, signatures + 1);
+    put64(g + 88, fn_meta_alloc((signatures + 1) * 56));
+    let slots = fn_slot_count(signatures);
+    let slot_bytes = slots * 8;
+    let sig_slots = fn_meta_alloc(slot_bytes);
+    zcr_memset(sig_slots, 0, slot_bytes);
+    put64(g + 264, sig_slots);
+    put64(g + 112, slots - 1);
     put64(g + 208, prog);
     layout_structs(g, prog);             // the field offsets/sizes are computed first, the function bodies need them
 
@@ -4904,6 +4922,8 @@ fn gen_program(g, prog) {
         else if (kind == 2 || kind == AST_C_EXPORT) { gen_concrete_fn(g, sig); }
         idx = idx + 1;
     }
+    fn_meta_free(get64(g + 88), get64(g + 120) * 56);
+    fn_meta_free(get64(g + 264), (get64(g + 112) + 1) * 8);
     return 0;
 }
 
@@ -4962,7 +4982,6 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 64, alloc(SCOPES_BYTES));
     put64(g + 72, alloc(LOOPS_BYTES));
     put64(g + 80, 0);
-    put64(g + 88, alloc(FNS_BYTES));
     put64(g + 96, 0);
     put64(g + 104, 0);
     put64(g + 128, 0);
@@ -4980,13 +4999,6 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 240, alloc(GLOBALS_BYTES));
     put64(g + 248, 0);
     put64(g + 256, alloc(VARS_MAX));
-    let sig_slots = alloc(FNS_MAX * 2 * 8);
-    var i = 0;
-    while (i < FNS_MAX * 2) {
-        put64(sig_slots + i * 8, 0);
-        i = i + 1;
-    }
-    put64(g + 264, sig_slots);
     put64(g + 272, 0);
     put64(g + 280, 0);
     put64(g + 288, 0);
