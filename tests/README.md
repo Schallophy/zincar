@@ -182,3 +182,13 @@ three-platform matrix, and their existing conditions are unchanged.
 Run `python3 -I -B tests/core_acceptance.py` on POSIX. On Windows run
 `python -I -B tests/windows_install.py` to reuse the freshly source-installed
 tool pair, not a stale global installation or a second bootstrap.
+
+Windows source installation runs the installed CLI/core and JIT/C ABI/f64
+groups concurrently in separate disposable roots after one original clean
+source install. Both roots use the same source-built tools; there is no
+prebuilt tool dependency or cross-run reuse. The original root is kept for
+serial seed-tamper and failed-compiler recovery tests, after the two groups
+leave it idle. Logs report initial installation, both lanes and recovery
+separately. Set `ZINCAR_WINDOWS_INSTALL_SERIAL=1` to run the same groups
+and recovery in order for comparison; ordinary CI runs only the parallel
+version.
