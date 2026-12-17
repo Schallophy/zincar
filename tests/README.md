@@ -210,3 +210,35 @@ or `parallel` with fresh checkouts. The phase timings exclude runner queueing
 and checkout, so use the full job timing for end-to-end comparisons. The
 required Windows check, platform routing, and optional frozen-anchor proof
 remain the same. No cache or artifact is saved or restored by the phase driver.
+
+### Native Intel install publication from the same-run cold proof
+
+Experimental only: manual **Zincar CI** with `intel_install_trial=true`
+runs only native Intel with reference CPython 3.12. The normal full source-only
+cold stage still proves equality between its independent driver and trust paths
+and runs predecessor witnesses, capacity, stack, frame and guard checks. Only
+after passing, it writes a privately staged receipt of the exact-revision tools
+needed for install preparation. It leaves no tools under the cold checkout,
+performs no cache/download/upload, and does not trust another run.
+
+Two alternating pairs on the same runner compare true from-empty
+`tools/bootstrap.py --install` against receipt validation and the same real
+install publication function in separate clean exact-SHA checkouts. The
+receipt binds revision and complete Git tree, frozen input pins, host,
+reference interpreter hash and job identity, plus a bounded allowlist of
+native tools and origin files. Before publication these bytes must be fresh
+for the receiving checkout; after publication, the compiler and assembler
+must match the independent cold pair, and the Intel JIT runner/manifest is
+built and validated normally. All four arms and the final separately
+published install must agree on compiler bytes, assembler bytes and JIT
+source version. The final checkout runs the unchanged installed JIT, native
+assembler and core tests and checks the installed bytes afterwards; the
+separate full strict/trust and native seed parity still run once.
+
+Ordinary PR, main, release, and other host checks do not use this route and
+continue testing a real from-empty installer and independent cold where
+already required. Windows recovery is unchanged. The tiny advisory allowlist
+in `tools/ci_intel_install_policy.py` is not connected to workflow routing;
+future use must come from a verified base classifier and refuse installer,
+CI, frozen input, Python, unknown/provenance changes, or ambiguous diffs.
+Do not infer a CI wall-clock improvement from this dry-run timing alone.

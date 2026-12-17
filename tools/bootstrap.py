@@ -201,7 +201,7 @@ def copy_current(result, compiler, assembler):
         shutil.copyfile(assembler, result / "assembler")
 
 
-def cold_bootstrap(target, *, source_root=None, result=None):
+def cold_bootstrap(target, *, source_root=None, result=None, prepared=None):
     """Audit the working sources, leaving the caller's build products untouched."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp)
@@ -249,6 +249,10 @@ def cold_bootstrap(target, *, source_root=None, result=None):
                             str(trust / "zincar3"), str(trust / "zincar-as")],
                            cwd=work, env=env, check=True)
         copy_current(result, trust / "zincar3", trust / "zincar-as")
+        if prepared is not None:
+            # Canonicalize this function's own macOS /var temp alias, not the
+            # cache leaf. Consumers still reject linked directories or files.
+            prepared(work.resolve(strict=True) / ".build")
     print(f"Cold bootstrap passed ({target}); scratch products discarded")
     return 0
 
@@ -301,6 +305,25 @@ def install_jit_tools(root, target, c1, asm):
     jt["write_manifest"](root, cache)
     print("Installed JIT tools: %s / %s" %
           (cache / jt["JITC_NAME"], cache / jt["RUNNER_NAME"]))
+
+
+def publish_posix_install(root, target, compiler, assembler):
+    """Publish a previously built tool pair and build fresh host JIT support."""
+    cache = Path(root) / ".build"
+    suffix = {"linux-x86_64": "", "macos-x86_64": ".macos",
+              "macos-aarch64": ".aarch64"}[target]
+    c1, asm = (cache / ("zincar1" + suffix), cache / ("zincar-as" + suffix))
+    cache.mkdir(parents=True, exist_ok=True)
+    shutil.copy(compiler, c1)
+    c1.chmod(0o755)
+    shutil.copy(assembler, asm)
+    asm.chmod(0o755)
+    print("Installed to %s / %s" % (c1, asm))
+    if target == "linux-x86_64":
+        linux_jit = runpy.run_path(str(Path(root) / "tools/jit_linux.py"))
+        linux_jit["write_manifest"](root, cache)
+    else:
+        install_jit_tools(root, target, c1, asm)
 
 
 def main(argv):
@@ -357,30 +380,12 @@ def main(argv):
         return rc
 
     if install:
-        if target == "linux-x86_64":
-            c1, asm = os.path.join(ROOT, ".build/zincar1"), os.path.join(ROOT, ".build/zincar-as")
-        elif target == "macos-x86_64":
-            c1 = os.path.join(ROOT, ".build/zincar1.macos")
-            asm = os.path.join(ROOT, ".build/zincar-as.macos")
-        else:
-            c1 = os.path.join(ROOT, ".build/zincar1.aarch64")
-            asm = os.path.join(ROOT, ".build/zincar-as.aarch64")
-        os.makedirs(os.path.dirname(c1), exist_ok=True)
-        shutil.copy(os.path.join(out, "zincar1"), c1)
-        os.chmod(c1, 0o755)
-        shutil.copy(os.path.join(out, "zincar-as"), asm)
-        os.chmod(asm, 0o755)
-        print("Installed to %s / %s" % (c1, asm))
-        if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
-            try:
-                if target == "linux-x86_64":
-                    linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
-                    linux_jit["write_manifest"](ROOT, Path(c1).parent)
-                else:
-                    install_jit_tools(ROOT, target, c1, asm)
-            except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
-                sys.stderr.write("bootstrap --install failed: %s\n" % exc)
-                return 1
+        try:
+            publish_posix_install(ROOT, target, os.path.join(out, "zincar1"),
+                                  os.path.join(out, "zincar-as"))
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+            sys.stderr.write("bootstrap --install failed: %s\n" % exc)
+            return 1
     return 0
 
 

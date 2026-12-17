@@ -14,6 +14,25 @@ def run(*args, env=None):
     subprocess.run([*PY, *args], cwd=ROOT, env=env, check=True)
 
 
+def posix_installed(host):
+    cache = ROOT / ".build"
+    compiler = cache / "zincar1"
+    assembler = cache / "zincar-as"
+    if host == "linux-x86_64":
+        # Prove first-run write denial before native core prepares caches.
+        run("tests/jit_linux.py", "--installed-root", str(ROOT))
+    elif host == "macos-x86_64":
+        compiler = cache / "zincar1.macos"
+        assembler = cache / "zincar-as.macos"
+        run("tests/jit_macos_intel.py", "--installed-root", str(ROOT))
+    else:
+        raise RuntimeError(f"unhandled install target: {host}")
+    assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
+    assembler_stdin["exercise"](assembler, cwd=ROOT)
+    core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
+    core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=compiler)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("phase", choices=("cold", "installed", "verify"))
@@ -59,21 +78,7 @@ def main():
         run("tests/jit.py", "--with-core")
     else:
         run("tools/bootstrap.py", "--install")
-        compiler = cache / "zincar1"
-        assembler = cache / "zincar-as"
-        if host == "linux-x86_64":
-            # Prove first-run write denial before native core prepares caches.
-            run("tests/jit_linux.py", "--installed-root", str(ROOT))
-        elif host == "macos-x86_64":
-            compiler = cache / "zincar1.macos"
-            assembler = cache / "zincar-as.macos"
-            run("tests/jit_macos_intel.py", "--installed-root", str(ROOT))
-        else:
-            raise RuntimeError(f"unhandled install target: {host}")
-        assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
-        assembler_stdin["exercise"](assembler, cwd=ROOT)
-        core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
-        core["run_core"](ROOT, [ROOT / "bin/zincar"], compiler=compiler)
+        posix_installed(host)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,10 @@ on:
         description: Compare an ephemeral frozen anchor with cold source on supported native hosts (not Intel macOS)
         type: boolean
         default: false
+      intel_install_trial:
+        description: Pair full install and same-run verified source publication on native Intel
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -109,7 +113,7 @@ jobs:
   linux:
     name: Linux x86-64
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.linux != 'skip') }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.intel_install_trial) && (needs.scope.result != 'success' || needs.scope.outputs.linux != 'skip') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -179,9 +183,18 @@ jobs:
           python -I -B tests/anchor_artifact.py
 
       - name: Cold source bootstrap (discard all outputs)
-        if: env.CI_TARGET != 'windows-x86_64'
+        if: ${{ env.CI_TARGET != 'windows-x86_64' && !(env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && inputs.intel_install_trial) }}
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
+
+      - name: Measure normal Intel cold bootstrap and retain a private install receipt
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && inputs.intel_install_trial }}
+        working-directory: cold-source
+        shell: bash
+        run: |
+          receipt_root="$(cd -- "$RUNNER_TEMP" && pwd -P)"
+          python -I -B tests/ci_intel_install_test.py
+          python -I -B tests/ci_intel_install.py cold "$receipt_root/zincar-intel-install-proof"
 
       - name: Select the optional frozen-anchor pilot
         id: anchor-pilot
@@ -240,9 +253,17 @@ jobs:
           fi
 
       - name: Clean source install, native core, CLI and supported JIT
-        if: env.CI_TARGET != 'windows-x86_64'
+        if: ${{ env.CI_TARGET != 'windows-x86_64' && !(env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && inputs.intel_install_trial) }}
         working-directory: installed-source
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
+
+      - name: Pair Intel full installation and verified publication, then run native acceptance
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && github.event_name == 'workflow_dispatch' && inputs.intel_install_trial }}
+        working-directory: installed-source
+        shell: bash
+        run: |
+          receipt_root="$(cd -- "$RUNNER_TEMP" && pwd -P)"
+          python -I -B tests/ci_intel_install.py paired-installed "$receipt_root/zincar-intel-install-proof"
 
       - name: Validate Windows phase overlap and process cleanup
         if: env.CI_TARGET == 'windows-x86_64'
@@ -561,7 +582,7 @@ jobs:
   macos_arm64:
     name: macOS arm64
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.macos_arm64 != 'skip') }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.intel_install_trial) && (needs.scope.result != 'success' || needs.scope.outputs.macos_arm64 != 'skip') }}
     runs-on: macos-15
     timeout-minutes: 80
     env:
@@ -589,7 +610,7 @@ jobs:
   windows:
     name: Windows x64
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.windows != 'skip') }}
+    if: ${{ !cancelled() && !(github.event_name == 'workflow_dispatch' && inputs.intel_install_trial) && (needs.scope.result != 'success' || needs.scope.outputs.windows != 'skip') }}
     runs-on: windows-2025
     timeout-minutes: 65
     env:
