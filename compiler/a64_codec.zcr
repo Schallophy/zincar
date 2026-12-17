@@ -247,6 +247,11 @@ fn a_encode(g, p, n, pc) {
         let rd = a_regnum(A_OPP(g, 0), A_OPN(g, 0));
         let r1 = a_regnum(A_OPP(g, 1), A_OPN(g, 1));
         if (rd < 0 || r1 < 0) { a_fail(G_LINE(g), "add/sub register error"); }
+        if (cnt == 3 && A_OPN(g, 2) > 6 && same(A_OPP(g, 2), 6, ":lo12:", 6)) {
+            let v = a_symval(g, A_OPP(g, 2) + 6, A_OPN(g, 2) - 6);
+            a_putword(g, 0x91000000 | ((v & 4095) << 10) | (r1 << 5) | rd);
+            return 0;
+        }
         if (cnt == 3 && A_OPN(g, 2) > 0 && get8(A_OPP(g, 2)) == 35) {
             let v = a_imm(g, A_OPP(g, 2), A_OPN(g, 2));
             let w = a_word_add(g, p, rd, r1, 0, v);
@@ -397,10 +402,13 @@ fn a_encode(g, p, n, pc) {
     // one assembler symbol per inline native stack guard.
     if (ms == 4 && a_starts(p, ms, "b.", 2)) {
         let c = a_cond(p + 2, ms - 2);
-        if (c < 0 || cnt != 1 || get8(A_OPP(g, 0)) != 35) {
+        if (c < 0 || cnt != 1) {
             a_fail(G_LINE(g), "conditional branch needs a condition and #byte-displacement");
         }
-        let d = a_imm(g, A_OPP(g, 0), A_OPN(g, 0));
+        var d = 0;
+        if (get8(A_OPP(g, 0)) == 35) { d = a_imm(g, A_OPP(g, 0), A_OPN(g, 0)); }
+        else if (get64(g + 144) == 4) { d = a_symval(g, A_OPP(g, 0), A_OPN(g, 0)) - pc; }
+        else { a_fail(G_LINE(g), "conditional branch requires a byte displacement"); }
         if (!a_branch_fits(d, A64_COND_REACH)) {
             a_fail(G_LINE(g), "conditional branch displacement is unaligned or out of range");
         }

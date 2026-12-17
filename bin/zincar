@@ -48,7 +48,7 @@ def tool_policy():
 
 # Output targets. windows-x86_64 is not a host target: the compiler tools always run on the
 # host and only the emitted artifact is Windows code.
-KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64")
+KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64", "linux-aarch64")
 
 
 def usage(success=False):
@@ -1107,8 +1107,16 @@ def main(argv):
         sys.stderr.write("zincar: emit-macho-asm requires the macOS ARM64 native target\n")
         sys.exit(2)
 
-    if cmd == "emit-elf-asm" and (target != "linux-x86_64" or backend != "native"):
-        sys.stderr.write("zincar: emit-elf-asm requires the Linux x86-64 native target\n")
+    if cmd == "emit-elf-asm" and (target not in ("linux-x86_64", "linux-aarch64") or backend != "native"):
+        sys.stderr.write("zincar: emit-elf-asm requires a Linux native target\n")
+        sys.exit(2)
+
+    if target == "linux-aarch64" and stack_guard:
+        sys.stderr.write("zincar: linux-aarch64 does not yet support --stack-guard\n")
+        sys.exit(2)
+
+    if target == "linux-aarch64" and cmd == "run" and host_target() != target:
+        sys.stderr.write("zincar: linux-aarch64 is a cross output here; use build and run it on AArch64 Linux\n")
         sys.exit(2)
 
     if stack_guard and (cmd not in ("build", "run", "emit-elf-asm", "emit-macho-asm") or backend != "native"):
