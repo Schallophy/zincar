@@ -27,8 +27,8 @@ def exercise(compiler, root, target, work, *, env=None, build=None):
     write(project / "left/same.zcr", "fn left_value() i64 { return 12; }\n")
     write(project / "right/same.zcr", "fn right_value() i64 { return 20; }\n")
 
-    def compile_raw(spelling, label, *, failure=False, source_cwd=False):
-        args = [compiler, spelling, "--emit=ir", "--safe", "--target=" + target,
+    def compile_raw(spelling, label, *, failure=False, source_cwd=False, code_target=target):
+        args = [compiler, spelling, "--emit=ir", "--safe", "--target=" + code_target,
                 "--stdlib-root=" + (root / "lib").as_posix()]
         if source_cwd:
             args.append("--source-cwd=" + str(root.resolve()))
@@ -45,8 +45,8 @@ def exercise(compiler, root, target, work, *, env=None, build=None):
         return subprocess.run([sys.executable, "-I", "-B", ROOT / "ir/interp.py", ir],
                               cwd=work, env=env, capture_output=True, timeout=30)
 
-    def expect(label, spelling, *, stdout=b"", source_cwd=False):
-        proc = compile_raw(spelling, label, source_cwd=source_cwd)
+    def expect(label, spelling, *, stdout=b"", source_cwd=False, code_target=target):
+        proc = compile_raw(spelling, label, source_cwd=source_cwd, code_target=code_target)
         assert (proc.returncode, proc.stdout, proc.stderr) == (42, stdout, b""), (label, proc)
 
     dot = write(project / "dot variants.zcr", """include "./common.zcr";
@@ -84,6 +84,23 @@ fn main() i64 {{
         assert (proc.returncode, proc.stdout, proc.stderr) == (42, b"42", b""), proc
 
 
+    if sys.platform == "win32":
+        # With a bare executable token there need not be a host path in argv[0].
+        # Invoke through real CMD and exercise the documented raw fallback,
+        # not the explicit-driver code path.
+        compiler = Path(compiler)
+        operands = [compiler.name, str(mixed), "--emit=ir", "--safe",
+                    "--target=" + target, "--stdlib-root=" + str(root / "lib"),
+                    "--source-cwd=" + str(root)]
+        process = subprocess.run(["cmd.exe", "/d", "/c", *operands], cwd=compiler.parent,
+                                 env=env, capture_output=True, timeout=90)
+        assert process.returncode == 0 and process.stdout and not process.stderr, process
+        ir = work / "windows-raw-bare.ir"
+        ir.write_bytes(process.stdout)
+        result = subprocess.run([sys.executable, "-I", "-B", ROOT / "ir/interp.py", ir],
+                                cwd=work, env=env, capture_output=True, timeout=30)
+        assert (result.returncode, result.stdout, result.stderr) == (42, b"42", b""), result
+
     missing = write(project / "bad source.zcr", """// diagnostic check
 include "left/../missing relative.zcr";
 fn main() i64 { return 42; }
@@ -105,6 +122,7 @@ fn main() i64 { return broken(); }
 fn main() i64 { return common() + 32; }
 """)
         expect("posix-literal-backslash", str(literal_backslash))
+        expect("cross-target-literal-backslash", str(literal_backslash), code_target="windows-x86_64")
         upper = write(project / "Case.zcr", "fn upper_value() i64 { return 13; }\n")
         if not (project / "case.zcr").exists():
             write(project / "case.zcr", "fn lower_value() i64 { return 29; }\n")

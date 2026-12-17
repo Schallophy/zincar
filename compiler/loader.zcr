@@ -102,7 +102,10 @@ fn ld_same(p, pn, q, qn) {
 // Resolve to the same lexical path used by the native dependency walk.
 fn ld_path(l, from, base, p, n) {
     let path = alloc(SD_PATH);
-    let len = sd_path(path, get64(l + 160), from, base, p, n);
+    let cwd = get64(l + 160);
+    var len = 0;
+    if (get64(l + LD_WINDOWS)) { len = sd_win_path(path, cwd, from, base, p, n); }
+    else { len = sd_path(path, cwd, from, base, p, n); }
     if (len == 0 - 2) { ld_fail(l, "<loader>", 1, "Path nesting too deep (limit 512 segments)"); }
     if (len < 0) { ld_fail(l, "<loader>", 1, "invalid or too long source path (limit 1 KiB)"); }
     put64(l + 96, ld_pstr(l, path, len));
@@ -301,18 +304,12 @@ fn ld_import_path(l, pp, dirn, line, directive) {
     let std = sd_std_name(tp, tn);
     let root = get64(l + LD_STD_ROOT);
     if (std == 0) {
-        // Only a configured Windows toolchain root changes how a drive
-        // spelling is handled; ordinary POSIX source semantics stay intact.
-        if (root != 0 && sd_drive(root, zcr_strlen(root)) && sd_drive(tp, tn)) {
-            ld_path(l, tp, 0 - 1, tp, tn);
-        } else {
-            ld_path(l, pp, dirn, tp, tn);
-        }
+        ld_path(l, pp, dirn, tp, tn);
         return 0;
     }
     if (std < 0 || directive != 2) { ld_fail(l, pp, line, "expected import of std:option or std:result or std:io or std:args or std:lock or std:time or std:json"); }
     let path = alloc(SD_PATH);
-    let len = sd_std_path(path, get64(l + 160), root, std);
+    let len = sd_std_path(path, get64(l + 160), root, std, get64(l + LD_WINDOWS));
     if (len < 0) { ld_fail(l, pp, line, "standard import requires a configured absolute --stdlib-root"); }
     put64(l + 96, ld_pstr(l, path, len));
     put64(l + 104, len);
@@ -456,6 +453,7 @@ fn ld_init(l, ar) {
     put64(l + 176, 0);
     put64(l + 192, 0);                   // heap-backed expanded-text capacity
     put64(l + LD_STD_ROOT, 0);
+    put64(l + LD_WINDOWS, 0);
     return 0;
 }
 

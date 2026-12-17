@@ -43,10 +43,10 @@ fn wc_image(path, digest) {
     return 1;
 }
 
-fn wc_sources(records, n, entry) {
+fn wc_sources(records, n, entry, cwd) {
     if (n <= 0 || n > SD_RECEIPT_CAP || n % SD_RECEIPT_RECORD != 0) { return 0; }
     let root = alloc(SD_PATH);
-    let rn = sd_path(root, "", entry, 0 - 1, entry, zcr_strlen(entry));
+    let rn = sd_win_path(root, cwd, entry, -1, entry, zcr_strlen(entry));
     if (rn <= 0 || !wc_equal(records, root, rn + 1)) { return 0; }
     let data = alloc(SRC_BUF);
     let digest = alloc(32);
@@ -89,7 +89,7 @@ fn wc_driver(sp, seal) {
     let records = frame + SD_RECEIPT_HEADER;
     let digest = alloc(32);
     sha256(records, body, digest);
-    if (!wc_equal(frame + 8, digest, 32) || !wc_sources(records, body, entry)) { return 3; }
+    if (!wc_equal(frame + 8, digest, 32) || !wc_sources(records, body, entry, zcr_argv(sp, 7))) { return 3; }
     if (!wc_image(image, key + 32)) { return 3; }
     if (!seal) { return tsel(wc_equal(key + 32, state + 32, 32), 0, 3); }
     zcr_memcpy(state, key, WC_KEY);
