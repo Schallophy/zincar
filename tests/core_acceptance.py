@@ -15,6 +15,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path("tests/fixtures")
 PROJECT = Path("experiments/real-project")
+LINE_READER_EXAMPLES = Path("experiments/line-reader")
 # name, source, whether the program exercises real file cleanup
 CHECKED = (
     ("generic-functions", FIXTURES / "generics-first.zcr", False),
@@ -45,7 +46,9 @@ def windows_sources():
     return (*[source for _, source, _ in CHECKED], STDIO, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
-            Path("tests/fixtures/append.zcr"))
+            Path("tests/fixtures/append.zcr"),
+            FIXTURES / "line-reader.zcr", LINE_READER_EXAMPLES / "line-filter.zcr",
+            LINE_READER_EXAMPLES / "jsonl-transform.zcr")
 
 
 def checkout_output(root, output):
@@ -133,6 +136,14 @@ def run_core(root, cli, *, env=None):
             verify(build("std-args-many" + suffix, ARGS_MANY, *flags),
                    *(["a"] * 2499), payload)
             passed("std-args" + suffix)
+
+        line_reader = exercise("line_reader.py")
+        for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            reader = build("line-reader" + suffix, FIXTURES / "line-reader.zcr", *flags)
+            line_filter = build("line-filter" + suffix, LINE_READER_EXAMPLES / "line-filter.zcr", *flags)
+            frames = build("jsonl-frames" + suffix, LINE_READER_EXAMPLES / "jsonl-transform.zcr", *flags)
+            line_reader(reader, line_filter, frames, work, env=env)
+            passed("line-reader" + suffix)
 
         # Linux formerly ran both native modes plus LLVM; the LLVM leg remains
         # a separate richer/platform-specific gate. Run both native modes here.
