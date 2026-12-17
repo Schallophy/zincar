@@ -10,50 +10,103 @@ permissions:
   contents: read
 
 jobs:
-  source:
-    name: ${{ matrix.phase.label }} / ${{ matrix.host.label }}
+  native:
+    name: ${{ matrix.host.label }}
     strategy:
       fail-fast: false
       matrix:
-        phase:
-          - key: cold
-            label: Cold source bootstrap
-          - key: installed
-            label: Clean source install and core CLI
         host:
           - label: Linux x86-64
             target: linux-x86_64
             runner: ubuntu-24.04
             python: '3.9'
+            timeout: 90
           - label: macOS arm64
             target: macos-aarch64
             runner: macos-15
             python: '3.12'
+            timeout: 80
           - label: Windows x64
             target: windows-x86_64
             runner: windows-2025
             python: '3.12'
+            timeout: 65
     runs-on: ${{ matrix.host.runner }}
-    timeout-minutes: 40
+    timeout-minutes: ${{ matrix.host.timeout }}
+    env:
+      # Inherit neither an out-of-tree bootstrap output location nor a
+      # Python override from the runner; each checkout owns its receipts.
+      BOOTSTRAP_DIR: ''
+      PY: ''
     steps:
       - name: Preserve source line endings
         if: runner.os == 'Windows'
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@v5
+
+      - name: Set up primary Python
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.host.python }}
-      - name: Audit frozen inputs on the Linux Python-floor job
-        if: matrix.host.target == 'linux-x86_64' && matrix.phase.key == 'cold'
+
+      - name: Ensure Linux toolchain
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        shell: bash
+        run: |
+          tools_usable() {
+            local tool
+            for tool in "$@"; do
+              if ! command -v "$tool" >/dev/null || ! "$tool" --version >/dev/null 2>&1; then
+                printf 'Tool missing or unusable: %s\n' "$tool"
+                return 1
+              fi
+            done
+          }
+
+          packages=()
+          if ! tools_usable clang; then packages+=(clang); fi
+          if ! tools_usable file; then packages+=(file); fi
+          if ! tools_usable as ld readelf objdump; then packages+=(binutils); fi
+
+          if (( ${#packages[@]} == 0 )); then
+            echo 'Using the toolchain already installed on the runner.'
+          else
+            printf 'Installing missing toolchain packages: %s\n' "${packages[*]}"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends "${packages[@]}"
+            hash -r
+            tools_usable clang file as ld readelf objdump
+          fi
+
+      - name: Check out source in cold-source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: cold-source
+          persist-credentials: false
+
+      - name: Audit frozen inputs (Python 3.9)
+        if: matrix.host.target == 'linux-x86_64'
+        working-directory: cold-source
         run: python -I -B tests/anchor_audit.py
+
+      - name: Cold source bootstrap (discard all outputs)
+        working-directory: cold-source
+        run: python -I -B tests/ci_source_install.py cold ${{ matrix.host.target }}
+
+      - name: Check out source in installed-source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: installed-source
+          persist-credentials: false
+
       - name: Provision strict Linux JIT filesystem write denial
-        if: matrix.host.target == 'linux-x86_64' && matrix.phase.key == 'installed'
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: installed-source
         shell: bash
         run: |
           probe="$(mktemp -d "$RUNNER_TEMP/zincar-nowrite.XXXXXX")"
-          if (cd "$probe" && python -I -B "$GITHUB_WORKSPACE/tests/jit_linux.py" --write-denied /usr/bin/true); then
+          if (cd "$probe" && python -I -B "$GITHUB_WORKSPACE/installed-source/tests/jit_linux.py" --write-denied /usr/bin/true); then
             echo "Kernel Landlock write denial verified"
           else
             status=$?
@@ -67,5 +120,289 @@ jobs:
             fi
             echo "Landlock unavailable; installed-JIT test must prove bubblewrap write denial"
           fi
-      - name: Run independent source phase
-        run: python -I -B tests/ci_source_install.py ${{ matrix.phase.key }} ${{ matrix.host.target }}
+
+      - name: Clean source install, native core, CLI and supported JIT
+        working-directory: installed-source
+        run: python -I -B tests/ci_source_install.py installed ${{ matrix.host.target }}
+
+      - name: Check out source in strict-source
+        if: ${{ runner.os != 'Windows' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: strict-source
+          persist-credentials: false
+
+      - name: Full test suite and trust chain
+        if: runner.os != 'Windows'
+        working-directory: strict-source
+        run: |
+          python -I -B tests/ci_source_install.py verify ${{ matrix.host.target }}
+          ./bin/zincar test -j 4 --trust --strict
+
+      - name: Versions
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: |
+          python3 --version
+          clang --version | head -1
+
+      - name: Source path identities and diagnostics
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/source_path_identity.py .build/test/zincar1 linux-x86_64
+
+      - name: std:time Linux LLVM runtime (default and --opt)
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/time_llvm.py
+
+      - name: Compare native clock cost when std:time changes
+        if: ${{ matrix.host.target == 'linux-x86_64' && (github.event_name == 'pull_request') }}
+        working-directory: strict-source
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if git diff --quiet "$BASE_SHA" HEAD -- lib/time.zcr lib/time_clock.zcr; then
+            exit 0
+          fi
+          base_dir="$(mktemp -d "$RUNNER_TEMP/zincar-time-base.XXXXXX")"
+          git archive "$BASE_SHA" | tar -x -C "$base_dir"
+          python3 -I -B bench/time_clock.py "$base_dir" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Native array ownership and directional I/O
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as linux-x86_64
+
+      - name: Safe buffer slice_copy (native, LLVM, IR)
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/safe_buffer.py
+
+      - name: Call-site mutable borrow (native, LLVM, IR)
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/borrow.py
+
+      - name: Local owned bytes (native, LLVM, IR)
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/owned_bytes.py
+
+      - name: Scoped byte views (native, LLVM, IR, rejected escapes)
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/scoped_bytes.py
+
+      - name: std:json Writer reference and signal stream
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/json_writer.py
+
+      - name: Checked generic functions
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: |
+          python3 -I -B tests/generic_functions.py
+          python3 -B tests/generic_enums.py
+          python3 -B tests/ast_chunks.py
+          python3 -B tests/generic_enum_templates.py
+          python3 -B tests/option_result.py
+          python3 -B tests/value_semantics.py
+          python3 -B tests/value_region.py
+          python3 -B tests/record_local.py
+          python3 -B tests/defer.py
+          python3 -B tests/propagation.py
+
+      - name: Shared SHA-256 vectors
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/sha256_vectors.py
+
+      - name: Linux shared ELF assembly
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/elf_asm_compat.py --self-build .build/test/zincar1 .build/test/zincar-as
+
+      - name: Cross-check opt-in Intel Mach-O object relocation
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: >-
+          python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as
+          --cross-assembly-only --cross-clang clang
+
+      - name: Safe JSON Lines statistics (Linux LLVM)
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/jsonl_stats.py --llvm-only
+
+      - name: Startup arguments LLVM and target boundaries
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/startup_args.py --llvm-only
+
+      - name: Linux hosted C ABI (native and LLVM)
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/c_abi_linux.py
+
+      - name: Hosted C ABI string literal bytes
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/c_abi_strings.py
+
+      - name: Generated symbol names beyond the old scratch limit
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/symbol_names.py
+
+      - name: Linux standalone f64 (native and LLVM)
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: |
+          python3 -I -B tests/f64_sse2.py
+          python3 -I -B tests/f64_ir.py
+          python3 -I -B tests/f64_language.py
+
+      - name: Linux native driver standard assembly
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: |
+          driver="$RUNNER_TEMP/zincar-shared-elf-driver"
+          ./bin/zincar build tools/mkexe.zcr -o "$driver"
+          python3 -I -B tests/linux_elf_driver.py "$driver" .build/test/zincar1 .build/test/zincar-as
+
+      - name: Named-module JSON CLI smoke
+        if: ${{ matrix.host.target == 'linux-x86_64' }}
+        working-directory: strict-source
+        run: python3 tests/zjq_smoke.py
+
+      - name: Versions
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: |
+          uname -m
+          python3 --version
+          clang --version | head -1
+
+      - name: Ordinary f64 (native ARM64 and LLVM)
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/f64_language.py
+
+      - name: std:time LLVM runtime (default and --opt)
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/time_llvm.py
+
+      - name: Source path identities and diagnostics
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/source_path_identity.py .build/test/zincar1 macos-aarch64
+
+      - name: Native array ownership and directional I/O
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as macos-aarch64
+
+      - name: Safe buffer slice_copy (native, LLVM, IR)
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/safe_buffer.py
+
+      - name: Call-site mutable borrow (native, LLVM, IR)
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/borrow.py
+
+      - name: Local owned bytes (native, LLVM, IR)
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/owned_bytes.py
+
+      - name: Scoped byte views (native, LLVM, IR, rejected escapes)
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/scoped_bytes.py
+
+      - name: std:json Writer reference and signal stream
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/json_writer.py
+
+      - name: Native external-project module and cache smoke
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        # Reuse the driver built by the preceding native test.
+        run: >-
+          python3 -I -B tests/linux_elf_driver.py --external-only
+          .build/mkexe.macos-aarch64 .build/test/zincar1 .build/test/zincar-as
+
+      - name: macOS ARM64 shared Mach-O assembly
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/macho_asm_compat.py .build/test/zincar1 .build/test/zincar-as --self-build
+
+      - name: Intel Mach-O and startup Args under Rosetta when available
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: |
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --rosetta-smoke
+            python3 -I -B tests/startup_args.py --intel-rosetta
+          else
+            echo "::notice::Rosetta unavailable; no Intel Mach-O or startup Args execution performed"
+          fi
+
+      - name: Hosted C ABI cross-emission to Linux
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/c_abi_linux.py --emit-only
+
+      - name: Startup arguments LLVM and target boundaries
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -I -B tests/startup_args.py --llvm-only
+
+      - name: Hosted Darwin arm64 C ABI with native Clang
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -B tests/c_abi_macos.py
+
+      - name: Hosted C ABI string literal bytes
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 -B tests/c_abi_strings.py
+
+      - name: Named-module JSON CLI smoke
+        if: ${{ matrix.host.target == 'macos-aarch64' }}
+        working-directory: strict-source
+        run: python3 tests/zjq_smoke.py
+
+      - name: Check out source in linux-312-source
+        if: ${{ runner.os == 'Linux' }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: linux-312-source
+          persist-credentials: false
+
+      - name: Set up Linux Python 3.12
+        if: runner.os == 'Linux'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cold source bootstrap (Linux Python 3.12)
+        if: runner.os == 'Linux'
+        working-directory: linux-312-source
+        run: python -I -B tests/ci_source_install.py cold linux-x86_64
+
+      - name: Bootstrap the driver and run native zscan smoke (Python 3.12)
+        if: runner.os == 'Linux'
+        working-directory: linux-312-source
+        run: |
+          test ! -e .build
+          python3 -I -B tests/zscan_smoke.py
