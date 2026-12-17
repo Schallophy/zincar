@@ -1,0 +1,79 @@
+name: Linux AArch64 cross-build pilot
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/linux-aarch64-cross-pilot.yml
+      - tests/linux_aarch64_cross.py
+      - tests/jit_linux.py
+      - tools/jit_linux.py
+      - tests/fixtures/linux-aarch64-cross.zcr
+
+permissions:
+  contents: read
+
+jobs:
+  cross:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cross-build from source on Linux x86-64
+        run: python3 -I -B tests/linux_aarch64_cross.py package "$RUNNER_TEMP/zincar-arm64"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-aarch64-pilot
+          path: ${{ runner.temp }}/zincar-arm64
+          if-no-files-found: error
+          retention-days: 1
+  execute:
+    needs: cross
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-aarch64-pilot
+          path: ${{ runner.temp }}/zincar-arm64
+      - name: Execute the transferred binaries on native Linux AArch64
+        run: |
+          test "$(uname -m)" = aarch64
+          python3 -I -B tests/linux_aarch64_cross.py execute "$RUNNER_TEMP/zincar-arm64"
+      - name: Install fingerprinted cross package on native Linux AArch64
+        shell: bash
+        run: |
+          probe="$(mktemp "$RUNNER_TEMP/zincar-uninstalled-arm.XXXXXX")"
+          printf 'fn main() i64 { return 42; }\n' > "$probe"
+          set +e
+          result="$(./bin/zincar run "$probe" 2>&1)"
+          status=$?
+          set -e
+          test "$status" = 1
+          [[ "$result" == *"tools are missing"* && "$result" == *"--install-cross"* ]]
+          test ! -e .build
+          python3 -I -B tools/jit_linux.py --install-cross "$RUNNER_TEMP/zincar-arm64"
+      - name: Verify ARM64 JIT, argv/signals and filesystem write denial
+        shell: bash
+        run: |
+          probe="$(mktemp -d "$RUNNER_TEMP/zincar-nowrite-arm.XXXXXX")"
+          if (cd "$probe" && python3 -I -B "$GITHUB_WORKSPACE/tests/jit_linux.py" --write-denied /usr/bin/true); then
+            echo "Kernel Landlock write denial verified"
+          else
+            status=$?
+            if [[ "$status" != 77 ]]; then
+              echo "::error::Landlock write-denial probe failed (exit $status)"
+              exit "$status"
+            fi
+            if ! command -v bwrap >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends bubblewrap
+            fi
+            echo "Landlock unavailable; installed-JIT test must prove bubblewrap write denial"
+          fi
+          python3 -I -B tests/jit_linux.py --installed-root "$PWD"

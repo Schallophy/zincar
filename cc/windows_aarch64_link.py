@@ -13,7 +13,7 @@ IMPORTS = {
     "KERNEL32": (
         "ExitProcess", "GetCommandLineW", "VirtualAlloc", "VirtualFree", "LocalFree",
         "WideCharToMultiByte", "MultiByteToWideChar", "GetLastError",
-        "GetStdHandle", "ReadFile", "WriteFile", "CreateFileW", "CloseHandle",
+        "GetStdHandle", "ReadFile", "WriteFile", "CreateFileW", "CloseHandle", "Sleep",
     ),
     "SHELL32": ("CommandLineToArgvW",),
 }
@@ -37,7 +37,7 @@ def execute(args, cwd):
                            (proc.stderr.strip() or proc.stdout.strip()))
 
 
-def link(asm, out):
+def link(asm, out, stack=STACK_BYTES * 2):
     clang = tool("ZINCAR_WINDOWS_ARM64_CLANG", "clang")
     lld = tool("ZINCAR_WINDOWS_ARM64_LLD", "lld-link")
     with tempfile.TemporaryDirectory(prefix="zincar-winarm-") as tmp:
@@ -53,7 +53,7 @@ def link(asm, out):
             execute([lld, "/lib", "/machine:arm64", "/def:" + definition, "/out:" + lib], tmp)
             libs.append(lib)
         execute([lld, "/machine:arm64", "/entry:zcr_windows_start", "/subsystem:console",
-                 "/nodefaultlib", "/Brepro", f"/stack:{STACK_BYTES * 2},65536",
+                 "/nodefaultlib", "/Brepro", f"/stack:{stack},65536",
                  "/out:unit.exe", "unit.obj", *libs], tmp)
         out.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(workspace / "unit.exe", out)

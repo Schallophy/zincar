@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 from time import perf_counter
+from pathlib import Path
 
 sys.dont_write_bytecode = True
 
@@ -48,7 +49,7 @@ def tool_policy():
 
 # Output targets. windows-x86_64 is not a host target: the compiler tools always run on the
 # host and only the emitted artifact is Windows code.
-KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64")
+KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64", "linux-aarch64", "windows-aarch64")
 
 
 def usage(success=False):
@@ -56,20 +57,21 @@ def usage(success=False):
     stream.write(
         "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
-        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64 or macOS arm64; writes no cache)\n"
+        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; writes no cache)\n"
         "       zincar run --native [file] [--target=T] [--opt] -- [args...]     (legacy native build + exec)\n"
         "       zincar check [file] [--target=T] [--safe]\n"
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
         "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--opt] > file.s\n"
+        "       zincar emit-coff-asm [file] --target=windows-aarch64 [--opt] > file.s\n"
         "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64] [--backend=native|llvm] [--safe] [--opt]\n"
         "       zincar stack-report [file] [--target=T] [--opt] [--stack=NMiB|compiler|auto]\n"
         "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust]\n"
         "       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)\n"
         "       --stack-guard  bound native build/run stack use at runtime\n"
         "       out defaults to <file without .zcr>; -o - writes to stdout\n"
-        "       T defaults to the host: linux-x86_64 / macos-x86_64 / macos-aarch64\n"
+        "       T defaults to the host: linux-x86_64 / linux-aarch64 / macos-x86_64 / macos-aarch64\n"
         "       emit-c-abi defaults to linux-x86_64, regardless of the host or manifest\n"
-        "       windows-x86_64 is an output target (PE32+); it is not probed as a host\n"
+        "       Windows targets are PE32+ output targets; not probed as Unix-launcher hosts\n"
         "       --bootstrap=auto|self|anchor  auto: previous build, anchor only for cold start/failure\n"
         "       -h, --help                 show this help without building\n"
         "       zincar rebootstrap            rebuild the tools from the anchor chain\n"
@@ -80,8 +82,8 @@ def usage(success=False):
 def host_target():
     system = os.uname().sysname
     machine = os.uname().machine
-    if system == "Linux" and machine == "x86_64":
-        return "linux-x86_64"
+    if system == "Linux" and machine in ("x86_64", "aarch64"):
+        return "linux-" + machine
     if system == "Darwin" and machine == "arm64":
         return "macos-aarch64"
     if system == "Darwin" and machine == "x86_64":
@@ -195,7 +197,7 @@ class Tools:
         self.zincarc = os.path.join(ROOT, "zincarc")
         self.seed1 = os.path.join(CACHE, "seed1." + target)
         self.seedas = os.path.join(CACHE, "seed-as." + target)
-        if target == "linux-x86_64":
+        if target in ("linux-x86_64", "linux-aarch64"):
             self.c1 = os.path.join(CACHE, "zincar1")
             self.asm = os.path.join(CACHE, "zincar-as")
             self.base = os.path.join(CACHE, "zincar1.base")
@@ -250,7 +252,8 @@ class Tools:
     def asm_stale(self):
         if not os.path.exists(self.asm):
             return True
-        for p in ("compiler/as.zcr", "compiler/as_arm64.zcr", "compiler/stack.zcr", "compiler/limits.zcr", "lib/sha256.zcr"):
+        for p in ("compiler/as.zcr", "compiler/as_arm64.zcr", "compiler/a64_codec.zcr",
+                  "compiler/stack.zcr", "compiler/limits.zcr", "lib/sha256.zcr"):
             if os.path.getmtime(os.path.join(ROOT, p)) > os.path.getmtime(self.asm):
                 return True
         return newest([os.path.join(ROOT, "rt")]) > os.path.getmtime(self.asm)
@@ -507,6 +510,20 @@ class Tools:
             sys.exit(1)
 
     def ensure_tools(self):
+        if self.target == "linux-aarch64":
+            if self.bootstrap != "auto":
+                sys.stderr.write("zincar: Linux AArch64 uses verified cross-installed tools; "
+                                 "native seed bootstrap is not supported\n")
+                sys.exit(2)
+            import runpy
+            linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
+            try:
+                linux_jit["validate_installed"](ROOT, CACHE, self.target)
+            except (OSError, ValueError) as exc:
+                sys.stderr.write("zincar: %s; provision with '%s'\n" %
+                                 (exc, linux_jit["ARM_INSTALL"]))
+                sys.exit(1)
+            return
         os.makedirs(CACHE, exist_ok=True)
         need = (self.bootstrap == "anchor" or self.seed_stale() or self.c1_stale()
                 or self.base_stale() or self.asm_stale())
@@ -530,6 +547,9 @@ class Tools:
         self.set_origin(self.c1, "opt:" + self.get_origin(self.base))
 
     def ensure_mkexe(self):
+        if self.target == "linux-aarch64":
+            # ensure_tools authenticated the complete cross-installed set.
+            return os.path.join(CACHE, "mkexe")
         product = os.path.join(CACHE, "mkexe." + self.target)
         source = os.path.join(ROOT, "tools", "mkexe.zcr")
         deps = [os.path.join(ROOT, "lib"), os.path.join(ROOT, "rt")]
@@ -882,8 +902,9 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
                          "for the legacy native build-and-run\n")
         return 2
     host = host_target()
-    if host not in ("macos-aarch64", "linux-x86_64"):
-        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on macOS arm64 and Linux x86-64 "
+    if host not in ("macos-aarch64", "macos-x86_64", "linux-x86_64", "linux-aarch64"):
+        sys.stderr.write("zincar: single-file run uses the native JIT and is only implemented on "
+                         "macOS arm64/x86-64 and Linux x86-64/AArch64 "
                          "(host %s); use 'zincar run --native %s -- args' for the legacy native build-and-run, "
                          "or 'zincar build' then execute\n" % (host or "unknown", src))
         return 2
@@ -907,15 +928,24 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
         flags.append("--safe")
     if stack is not None:
         flags.append("--stack=" + stack)
-    if host == "linux-x86_64":
+    if host in ("linux-x86_64", "linux-aarch64"):
         if stack == "auto":
             sys.stderr.write("zincar: single-file JIT run does not support --stack=auto; "
                              "use zincar run --native --stack=auto for automatic stack sizing\n")
             return 2
         import runpy
         linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
-        return linux_jit["run_single_file"](ROOT, CACHE, src, os.getcwd(), flags, prog_args)
+        return linux_jit["run_single_file"](ROOT, CACHE, src, os.getcwd(), flags, prog_args, target=host)
     jt = jit_tools()
+    if host == "macos-x86_64":
+        if stack == "auto":
+            sys.stderr.write("zincar: Intel single-file JIT run does not support --stack=auto; "
+                             "use zincar run --native --stack=auto for automatic stack sizing\n")
+            return 2
+        import runpy
+        intel = runpy.run_path(os.path.join(ROOT, "tools/jit_macos_intel.py"))
+        return intel["run_single_file"](jt, ROOT, CACHE, src, stdlib_arg(),
+                                        "--source-cwd=" + os.getcwd(), flags, prog_args)
     installed, err = jt["validate_installed"](ROOT, CACHE)
     if err is not None:
         sys.stderr.write("zincar: %s\n" % err)
@@ -947,6 +977,46 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
     return rc
 
 
+def windows_arm64_aot(cmd, src, out, safe, opt, bootstrap):
+    host = "" if os.name == "nt" else host_target()
+    if not host:
+        sys.stderr.write("zincar: Windows ARM64 AOT requires an existing supported host compiler\n")
+        return 2
+    tools = Tools(host, bootstrap)
+    tools.ensure_tools()
+    argv = [tools.c1, src, "--target=windows-aarch64", "--emit=coff-asm",
+            "--source-cwd=" + os.getcwd(), stdlib_arg()]
+    argv += (["--safe"] if safe else []) + (["--opt"] if opt else [])
+    comp = subprocess.run(argv, cwd=ROOT, stdout=subprocess.PIPE)
+    if comp.returncode:
+        return comp.returncode
+    runtime = Path(ROOT) / "cc/back/windows_aarch64_runtime.s"
+    asm = comp.stdout.decode("ascii") + runtime.read_text(encoding="utf-8")
+    if cmd == "emit-coff-asm":
+        sys.stdout.write(asm)
+        return 0
+    # Reuse only the assembler/linker pipeline, not the Python seed parser or backend.
+    if ROOT not in sys.path:
+        sys.path.insert(0, ROOT)
+    from cc.windows_aarch64_link import link
+    path = Path(out or (Path(src).stem + ".exe"))
+    if path.resolve() == Path(src).resolve():
+        sys.stderr.write("zincar: -o points at the source file itself\n")
+        return 2
+    try:
+        if out == "-":
+            with tempfile.TemporaryDirectory(prefix="zincar-pe-") as tmp:
+                image = Path(tmp) / "out.exe"
+                link(asm, image, stack=32 * 1024**2)
+                sys.stdout.buffer.write(image.read_bytes())
+        else:
+            link(asm, path, stack=32 * 1024**2)
+    except (OSError, RuntimeError) as exc:
+        sys.stderr.write(f"zincar: {exc}\n")
+        return 1
+    return 0
+
+
 def main(argv):
     bootstrap = "auto"
     bootstrap_explicit = False
@@ -967,11 +1037,16 @@ def main(argv):
     argv = rest
 
     cmd = "build"
-    if argv and argv[0] in ("build", "run", "check", "stack-report", "emit-elf-asm", "emit-macho-asm", "emit-c-abi", "test", "rebootstrap"):
+    if argv and argv[0] in ("build", "run", "check", "stack-report", "emit-elf-asm", "emit-macho-asm", "emit-coff-asm", "emit-c-abi", "test", "rebootstrap"):
         cmd = argv.pop(0)
 
     if argv and argv[0] in ("-h", "--help"):
         usage(success=len(argv) == 1)
+
+    if cmd in ("rebootstrap", "test") and host_target() == "linux-aarch64":
+        sys.stderr.write("zincar: Linux AArch64 does not yet support native source replay "
+                         "or the source-based full suite; provision the cross-built package\n")
+        sys.exit(2)
 
     if cmd == "rebootstrap":
         if argv:
@@ -996,7 +1071,7 @@ def main(argv):
     while argv:
         a = argv.pop(0)
         if a == "-o":
-            if not argv or cmd in ("stack-report", "emit-elf-asm", "emit-macho-asm", "emit-c-abi"):
+            if not argv or cmd in ("stack-report", "emit-elf-asm", "emit-macho-asm", "emit-coff-asm", "emit-c-abi"):
                 usage()
             out = argv.pop(0)
         elif a.startswith("--target="):
@@ -1088,6 +1163,16 @@ def main(argv):
 
     source_cwd = "--source-cwd=" + os.getcwd()
 
+    if target == "windows-aarch64" and cmd != "check":
+        if cmd not in ("build", "emit-coff-asm") or backend != "native" or stack or stack_guard or llvm_o:
+            sys.stderr.write("zincar: Windows ARM64 supports native AOT builds or COFF assembly without stack options\n")
+            sys.exit(2)
+        sys.exit(windows_arm64_aot(cmd, os.path.abspath(src), out, safe, opt, bootstrap))
+
+    if cmd == "emit-coff-asm":
+        sys.stderr.write("zincar: emit-coff-asm requires the Windows ARM64 native target\n")
+        sys.exit(2)
+
     if cmd == "emit-c-abi":
         if target not in ("linux-x86_64", "windows-x86_64", "macos-aarch64") or stack is not None or stack_guard or llvm_o:
             sys.stderr.write("zincar: emit-c-abi needs Linux/Windows x86-64 or macOS arm64, no stack or linker options\n")
@@ -1107,8 +1192,16 @@ def main(argv):
         sys.stderr.write("zincar: emit-macho-asm requires the macOS ARM64 native target\n")
         sys.exit(2)
 
-    if cmd == "emit-elf-asm" and (target != "linux-x86_64" or backend != "native"):
-        sys.stderr.write("zincar: emit-elf-asm requires the Linux x86-64 native target\n")
+    if cmd == "emit-elf-asm" and (target not in ("linux-x86_64", "linux-aarch64") or backend != "native"):
+        sys.stderr.write("zincar: emit-elf-asm requires a Linux native target\n")
+        sys.exit(2)
+
+    if target == "linux-aarch64" and stack_guard:
+        sys.stderr.write("zincar: linux-aarch64 does not yet support --stack-guard\n")
+        sys.exit(2)
+
+    if target == "linux-aarch64" and cmd == "run" and host_target() != target:
+        sys.stderr.write("zincar: linux-aarch64 is a cross output here; use build and run it on AArch64 Linux\n")
         sys.exit(2)
 
     if stack_guard and (cmd not in ("build", "run", "emit-elf-asm", "emit-macho-asm") or backend != "native"):
