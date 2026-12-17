@@ -1083,6 +1083,7 @@ fn parse_assign(p, semi) {
 const AST_DEFER = 47;
 const AST_BORROW_MUT = 51;
 const PARAM_BORROW_MUT = 2;
+const PARAM_BORROW_BYTES = 3;
 
 // Contextual spelling: an ordinary call, binding or assignment named defer
 // stays ordinary. Qualified call heads have been compacted by mod_resolve.
@@ -1599,6 +1600,14 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
         adv(p);
         borrow_mut = 1;
     }
+    if (borrow_mut && tk_is_text(tk(p, 0), "owned_bytes")) {
+        if (decl_kind != 2 || uns != 0 || binder || tk_is_text(nt, "main")) {
+            param_error(p, pt, "owned byte borrow parameters require an ordinary safe non-entry Zincar function");
+        }
+        adv(p);
+        put64(pn + 56, PARAM_BORROW_BYTES);
+        return 0; // opaque, never a general source-language value type
+    }
     let code = c_signature_type(p, binder, decl_kind);
     if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) && c_ptr(code) && uns != 1) {
         param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
@@ -2105,7 +2114,9 @@ fn ast_dump(p, n, nl) {
                 ob(p, ", ");
             }
             onb(p, get64(q + 16), get64(q + 24));
-            if (get64(q + 48) != 0) {
+            if (get64(q + 56) == PARAM_BORROW_BYTES) {
+                ob(p, ": mut owned_bytes");
+            } else if (get64(q + 48) != 0) {
                 ob(p, ": ");
                 if (get64(q + 56) == PARAM_BORROW_MUT) { ob(p, "mut "); }
                 dump_type(p, get64(q + 48));

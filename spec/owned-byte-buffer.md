@@ -46,11 +46,34 @@ Normal cleanup runs user defers first, then releases initialized owners in
 reverse declaration order. Trap and explicit process termination do not
 guarantee cleanup.
 
-The fixed-capacity line reader can eventually share its scanner with a growing
-reader, but growth must happen before the scanner drains an overlong record.
-This change does not expose a borrowed view or implement the growing reader.
-An existing slice parser must use an explicit copy until a nonescaping view
-or owner-aware input operation is defined.
+## Call-scoped mutable borrow
+
+A known ordinary safe helper can take `out: mut owned_bytes`, called as
+`helper(mut buffer, ...)`. The caller remains the owner. The helper can run
+the same checked byte operations and reborrow to another known safe helper;
+it cannot copy, rebind, release, or return the borrow. A borrow may not
+escape to a value, collection, view, unsafe/generic function, or C ABI.
+`mut owned_bytes` is a parameter form only, not a stand-alone type.
+
+```zincar
+fn replace(out: mut owned_bytes, data: []u8) i64 {
+    bytes_clear(out);
+    return bytes_append(out, data);
+}
+```
+
+The borrow starts at its argument position. Later arguments cannot access
+the owner, and the same owner cannot fill two borrow parameters in a call.
+Different owners can be passed together. Existing data and capacity survive
+a failed reserve or append; a failed operation does not roll back earlier
+successful operations such as `bytes_clear`. The private owner state is
+stack-backed, and a borrow passes only an internal address, with no extra
+allocation or byte copy. The checked byte API still does not expose a view.
+
+The fixed-capacity line reader can share its scanner with a growing reader,
+but growth must happen before the scanner drains an overlong record. This
+change makes the borrowed output parameter possible; it does not yet add
+the growing reader itself.
 
 ## File ownership is separate
 

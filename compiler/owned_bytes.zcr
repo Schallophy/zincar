@@ -1,8 +1,10 @@
-// A local byte owner is not a source-language value. The variable table
-// stores only a compiler record pointer under an otherwise impossible tag;
-// the generated base/length/capacity slots can never be read by an expression.
+// An owner and its call-scoped borrow are not source-language values. A
+// private stack cell (base/length/capacity/limit) is addressable by checked
+// helpers only. The variable table holds compile-time location and ownership
+// metadata; none of the private state can be read directly as an expression.
 const OWN_BYTE_TAG = -301;
 const OWN_BYTE_RELEASED = -302;
+const OWN_BYTE_BORROWED = -303;
 const OWN_BYTE_MAX = 9223372036854775807;
 
 fn owner_op(p, n) {
@@ -25,7 +27,23 @@ fn owner_arity(op) {
     return 1;
 }
 
-fn owner_tmp(g, p, idx) { return vnew(g, 1, get64(p + idx * 8)); }
+fn owner_state(g, tag, num, status) {
+    let p = halloc(GH(g), 24);
+    put64(p, tag);
+    put64(p + 8, num);
+    put64(p + 16, status);
+    return p;
+}
+
+fn owner_addr(g, p) { return vnew(g, get64(p), get64(p + 8)); }
+
+fn owner_load(g, p, idx) {
+    let t = new_tmp(g);
+    emit_load(g, t, owner_addr(g, p), idx * 8, 8);
+    return vnew(g, 1, t);
+}
+
+fn owner_store(g, p, idx, v) { return emit_store(g, owner_addr(g, p), idx * 8, v, 8); }
 
 fn own_bin(g, op, a, b) {
     let t = new_tmp(g);
@@ -60,16 +78,11 @@ fn gen_owner_init(g, s, call) {
         }
         limit = n_extra(arg);
     }
-    let ptr = halloc(GH(g), 40);
-    for (var i = 0; i < 3; i = i + 1) {
-        let t = new_tmp(g);
-        own_set(g, t);
-        emit_const(g, t, 0);
-        put64(ptr + i * 8, t);
-    }
+    let slot = record_slot(g, 32);
+    let ptr = owner_state(g, VT(slot), VN(slot), 0);
+    for (var i = 0; i < 3; i = i + 1) { owner_store(g, ptr, i, owner_zero(g)); }
+    owner_store(g, ptr, 3, vnew(g, 0, limit));
     declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_BYTE_TAG, ptr);
-    put64(ptr + 24, 0);
-    put64(ptr + 32, limit);
     let node = halloc(GH(g), 48);
     put64(node, h);
     put64(node + 8, 0);
@@ -88,7 +101,7 @@ fn owner_named(g, e, line) {
         g_fail(g, line, "expected a named local owned byte buffer");
     }
     reject_active_borrow(g, b, line);
-    if (get64(get64(b + 56) + 24) == OWN_BYTE_RELEASED) {
+    if (get64(get64(b + 56) + 16) == OWN_BYTE_RELEASED) {
         g_fail(g, line, "owned bytes cannot be used after release");
     }
     return b;
@@ -121,12 +134,13 @@ fn owner_free(g, base, cap) {
 fn owner_dispose(g, ptr) {
     let live = new_lab(g);
     let done = new_lab(g);
-    emit_br(g, owner_tmp(g, ptr, 0), live, done);
+    let base = owner_load(g, ptr, 0);
+    emit_br(g, base, live, done);
     emit_label(g, live);
-    owner_free(g, owner_tmp(g, ptr, 0), owner_tmp(g, ptr, 2));
+    owner_free(g, base, owner_load(g, ptr, 2));
     emit_jump(g, done);
     emit_label(g, done);
-    for (var i = 0; i < 3; i = i + 1) { emit_const(g, get64(ptr + i * 8), 0); }
+    for (var i = 0; i < 3; i = i + 1) { owner_store(g, ptr, i, owner_zero(g)); }
     return 0;
 }
 
@@ -135,8 +149,11 @@ fn gen_owner_release(g, e) {
     owner_outer(g, line);
     if (n_kids(e) != 1) { g_fail(g, line, "bytes_release expects one owner"); }
     let ptr = get64(owner_named(g, n_kid(e, 0), line) + 56);
+    if (get64(ptr + 16) == OWN_BYTE_BORROWED) {
+        g_fail(g, line, "a borrowed byte buffer cannot be released");
+    }
     owner_dispose(g, ptr);
-    put64(ptr + 24, OWN_BYTE_RELEASED);
+    put64(ptr + 16, OWN_BYTE_RELEASED);
     return 0;
 }
 
@@ -144,8 +161,8 @@ fn gen_owner_release(g, e) {
 // If doubling would overflow or cross the ceiling, use the exact request.
 fn owner_size(g, ptr, need) {
     let size = new_tmp(g);
-    let cap = owner_tmp(g, ptr, 2);
-    let safe_max = vnew(g, 0, get64(ptr + 32) / 2);
+    let cap = owner_load(g, ptr, 2);
+    let safe_max = own_bin(g, 10, owner_load(g, ptr, 3), vnew(g, 0, 1));
     let keep = new_lab(g);
     emit_copy(g, size, need);
     sc_guard(g, cap, 13, safe_max, keep);
@@ -157,8 +174,8 @@ fn owner_size(g, ptr, need) {
 }
 
 fn owner_replace(g, ptr, fresh, cap) {
-    let old = owner_tmp(g, ptr, 0);
-    let len = owner_tmp(g, ptr, 1);
+    let old = owner_load(g, ptr, 0);
+    let len = owner_load(g, ptr, 1);
     let zero = owner_zero(g);
     let release = new_lab(g);
     let publish = new_lab(g);
@@ -166,11 +183,11 @@ fn owner_replace(g, ptr, fresh, cap) {
     sc_copy(g, fresh, zero, old, zero, len, release);
     emit_label(g, release);
     sc_guard(g, old, 15, zero, publish);
-    owner_free(g, old, owner_tmp(g, ptr, 2));
+    owner_free(g, old, owner_load(g, ptr, 2));
     emit_jump(g, publish);
     emit_label(g, publish);
-    emit_copy(g, get64(ptr), fresh);
-    emit_copy(g, get64(ptr + 16), cap);
+    owner_store(g, ptr, 0, fresh);
+    owner_store(g, ptr, 2, cap);
     return 0;
 }
 
@@ -179,8 +196,8 @@ fn owner_replace(g, ptr, fresh, cap) {
 fn owner_reserve(g, ptr, need, res, failed) {
     let ready = new_lab(g);
     let too_large = new_lab(g);
-    sc_guard(g, need, 13, vnew(g, 0, get64(ptr + 32)), too_large);
-    sc_guard(g, need, 12, owner_tmp(g, ptr, 2), ready);
+    sc_guard(g, need, 13, owner_load(g, ptr, 3), too_large);
+    sc_guard(g, need, 12, owner_load(g, ptr, 2), ready);
     let cap = owner_size(g, ptr, need);
     let base = owner_sys(g, "mem_alloc", 9, cap, 0);
     let good = new_lab(g);
@@ -207,12 +224,12 @@ fn owner_element(g, e, op, ptr, res, failed) {
     var val = 0;
     if (op == 6) { val = owner_integer(g, n_kid(e, 2), "owned byte must be integer"); }
     sc_guard(g, idx, 11, owner_zero(g), failed);
-    sc_guard(g, idx, 14, owner_tmp(g, ptr, 1), failed);
+    sc_guard(g, idx, 14, owner_load(g, ptr, 1), failed);
     if (op == 6) {
         sc_guard(g, val, 11, owner_zero(g), failed);
         sc_guard(g, val, 13, vnew(g, 0, 255), failed);
     }
-    let addr = own_bin(g, 1, owner_tmp(g, ptr, 0), idx);
+    let addr = own_bin(g, 1, owner_load(g, ptr, 0), idx);
     if (op == 5) { return emit_load(g, res, addr, 0, 1); }
     return emit_store(g, addr, 0, val, 1);
 }
@@ -231,26 +248,26 @@ fn owner_slice(g, a, op) {
 fn owner_append(g, ptr, pr, res, done, failed) {
     let zero = owner_zero(g);
     let n = vp_b(pr);
-    let len = owner_tmp(g, ptr, 1);
+    let len = owner_load(g, ptr, 1);
     sc_guard(g, n, 11, zero, failed);
     sc_guard(g, n, 15, zero, done);
     sc_guard(g, n, 13, own_bin(g, 2, vnew(g, 0, OWN_BYTE_MAX), len), failed);
     let need = own_bin(g, 1, len, n);
     owner_reserve(g, ptr, need, res, done);
     let copied = new_lab(g);
-    sc_copy(g, owner_tmp(g, ptr, 0), len, vp_a(pr), zero, n, copied);
+    sc_copy(g, owner_load(g, ptr, 0), len, vp_a(pr), zero, n, copied);
     emit_label(g, copied);
-    emit_copy(g, get64(ptr + 8), need);
+    owner_store(g, ptr, 1, need);
     return 0;
 }
 
 fn owner_copy_to(g, ptr, pr, res, done, failed) {
     let zero = owner_zero(g);
-    let len = owner_tmp(g, ptr, 1);
+    let len = owner_load(g, ptr, 1);
     sc_guard(g, len, 13, vp_b(pr), failed);
     sc_guard(g, len, 15, zero, done);
     let copied = new_lab(g);
-    sc_copy(g, vp_a(pr), zero, owner_tmp(g, ptr, 0), zero, len, copied);
+    sc_copy(g, vp_a(pr), zero, owner_load(g, ptr, 0), zero, len, copied);
     emit_label(g, copied);
     emit_copy(g, res, len);
     return 0;
@@ -285,12 +302,10 @@ fn gen_owner_call(g, e, op) {
     let b = owner_named(g, n_kid(e, 0), line);
     let ptr = get64(b + 56);
     if (op == 2) {
-        let t = new_tmp(g);
-        emit_copy(g, t, owner_tmp(g, ptr, 1));
-        return vnew(g, 1, t);
+        return owner_load(g, ptr, 1);
     }
     if (op == 7) {
-        emit_const(g, get64(ptr + 8), 0);
+        owner_store(g, ptr, 1, owner_zero(g));
         return owner_zero(g);
     }
     let res = new_tmp(g);
