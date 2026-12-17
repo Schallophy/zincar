@@ -1,10 +1,12 @@
 """Disposable Windows installed-contract A/B workers, never a production CI gate."""
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from time import monotonic, sleep
 
 
@@ -69,6 +71,15 @@ class Job:
             self.handle = None
 
 
+@contextmanager
+def scratch_arm():
+    """Allocate near the runner temp root, never below the synthetic checkout."""
+    preferred = os.environ.get("RUNNER_TEMP")
+    base = Path(preferred).resolve(strict=True) if preferred else None
+    with tempfile.TemporaryDirectory(prefix="zw", dir=base) as directory:
+        yield Path(directory).resolve(strict=True) / "w"
+
+
 def run_lanes(script, source, scratch, receipt, merge, parallel, *, timeout=900, job_factory=Job):
     """Run identical real native lanes. Distinct roots/env/logs even in serial."""
     roles = ("core", "native")
@@ -84,8 +95,10 @@ def run_lanes(script, source, scratch, receipt, merge, parallel, *, timeout=900,
                 root = (scratch / role)
                 root.mkdir()
                 root = root.resolve(strict=True)
-                tmp = root / "tmp"
+                tmp = root / "t"
                 tmp.mkdir()
+                print(f"WINDOWS CONTRACT lane={role} phase=worker-root temp_units="
+                      f"{len(str(tmp).encode('utf-16-le')) // 2}", flush=True)
                 env = dict(os.environ, TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp),
                            ZINCAR_TEST_COFF="1", BOOTSTRAP_DIR="")
                 path = root / "worker.log"

@@ -21,6 +21,9 @@ and native target, publishes once using the normal Windows publisher, then
 checks all three installed images. Worker children start behind a Job Object
 barrier and use independent canonical stage, cache, TEMP/TMP and log roots.
 They do not mutate the source checkout or the other lane's installation.
+The lane roots are allocated directly under canonical runner temp, outside the
+deeper receipt tree. This preserves the original long-filename zscan growth
+fixture without making the experimental path exceed the Win32 path limit.
 
 | Group | Checks |
 | --- | --- |
