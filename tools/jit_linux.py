@@ -108,15 +108,25 @@ def check_elf(fd):
         raise ValueError("ELF entry is not executable")
 
 
-def wait_after_interrupt(pid):
-    limit = monotonic() + 5
-    while monotonic() < limit:
-        done, _ = os.waitpid(pid, os.WNOHANG)
-        if done:
+def stop_after_interrupt(pid):
+    old = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        # SIGINT can be delivered to both processes while waitpid is
+        # returning; its result may already have reaped the child.
+        if os.waitpid(pid, os.WNOHANG)[0]:
             return
-        sleep(0.03)
-    os.kill(pid, signal.SIGKILL)
-    os.waitpid(pid, 0)
+        os.kill(pid, signal.SIGINT)
+        limit = monotonic() + 5
+        while monotonic() < limit:
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                return
+            sleep(0.03)
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    except (ChildProcessError, ProcessLookupError):
+        pass
+    finally:
+        signal.signal(signal.SIGINT, old)
 
 
 def exec_image(image, argv):
@@ -150,8 +160,7 @@ def exec_image(image, argv):
             prior[sig] = signal.signal(sig, forward)
         _, status = os.waitpid(pid, 0)
     except KeyboardInterrupt:
-        forward(signal.SIGINT)
-        wait_after_interrupt(pid)
+        stop_after_interrupt(pid)
         return 130
     finally:
         for sig, handler in prior.items():
