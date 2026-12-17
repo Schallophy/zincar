@@ -16,6 +16,51 @@ def check(binary, data, expected, *, status=0, error=b""):
     assert (error in p.stderr if error else not p.stderr), p.stderr
 
 
+def exercise_file_and_limits(binary):
+    with tempfile.TemporaryDirectory(prefix="jsonl file ") as tmp:
+        cwd = Path(tmp)
+        source = cwd / "-input 雪.jsonl"
+
+        def run(args, data, expected, status=0, error=b"", file=False):
+            cmd = [binary, *args]
+            if file:
+                source.write_bytes(data)
+                cmd += ["--", source.name]
+            p = subprocess.run(cmd, cwd=cwd, input=b"not stdin" if file else data,
+                               capture_output=True, timeout=30)
+            assert (p.returncode, p.stdout) == (status, expected), (cmd, p.returncode, p.stdout[:160], p.stderr)
+            assert (error in p.stderr if error else not p.stderr), (cmd, p.stderr)
+            if file:
+                assert source.read_bytes() == data
+                source.rename(cwd / "renamed")
+                (cwd / "renamed").unlink()
+
+        out = b'{"active":true}\n'
+        large = b'{"name":"' + "雪😀".encode() * 48000 + b'"}'
+        for file in (False, True):
+            run([], b"{}\r\n" + large, out + large[:-1] + b',"active":true}\n', file=file)
+            run([], b"{}\n" + large + b"oops\n{}\n", out, 1, b"line 2, byte column ", file)
+            run(["--max-line-bytes", str(len(large))], large + b"\r\n",
+                large[:-1] + b',"active":true}\n', file=file)
+            run(["--max-line-bytes", str(len(large) - 1)], b"{}\n" + large + b"\n{}\n",
+                out, 1, b"line 2: input record exceeds byte limit", file)
+            entry = b" " * 8189 + b"{}"
+            run(["--max-line-bytes", "8191"], entry + b"\r\n", entry[:-1] + b'"active":true}\n', file=file)
+            run(["--max-line-bytes", "8191"], entry + b"\r", b"", 1,
+                b"line 1: input record exceeds byte limit", file)
+            run(["--max-line-bytes", "0"], b"", b"", file=file)
+            run(["--max-line-bytes", "0"], b"\r\n", b"", 1, b"line 1, byte column ", file)
+        run(["-"], b"{}", out)
+        source.write_bytes(b"{}")
+        run(["./" + source.name], b"not stdin", out)
+        run(["missing"], b"{}", b"", 1, b"cannot open missing")
+        for options in (["--max-line-bytes"], ["--max-line-bytes", ""],
+                        ["--max-line-bytes", "-1"], ["--max-line-bytes", "1x"],
+                        ["--max-line-bytes", "9223372036854775808"], ["--unknown"],
+                        ["-x"], ["input", "extra"]):
+            run(options, b"{}", b"", 2, b"usage: jsonl-active")
+
+
 def exercise(binary, *, fixed=False):
     check(binary, b'{}\r\n{"p":1e+090,"k":[true,{"active":null}]}',
           b'{"active":true}\n{"p":1e+090,"k":[true,{"active":null}],"active":true}\n')
@@ -70,8 +115,10 @@ def exercise(binary, *, fixed=False):
               b'{"nested":{"x":"' + payload + b'"},"tail":-0,"active":true}\n{"active":true}\n')
         check(binary, b'{}\n{"x":"' + payload + b'"oops}\n', b'{"active":true}\n',
               status=1, error=b"line 2, byte column ")
+    if not fixed:
+        exercise_file_and_limits(binary)
     print("JSONL active PASS: exact bytes, duplicates, syntax and physical lines"
-          + ("" if fixed else ", repeated growth and large invalid record"), flush=True)
+          + ("" if fixed else ", file/stdin growth, payload ceiling and invalid records"), flush=True)
 
 
 def benchmark(binary, reference, mib, runs, fixed):
