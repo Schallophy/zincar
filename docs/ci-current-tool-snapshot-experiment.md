@@ -98,7 +98,9 @@ It does not fetch, publish or attest any artifact. The entire comparison uses
 one native worker per host and a disposable source-only build of its exact
 main/PR base. Test merges are created inside that worker solely for the pilot:
 a documentation-only edit and a compiler help diagnostic change whose real
-invocation must expose the new text. No benchmark edits are pushed.
+invocation must expose the new text. The changed Linux compiler's one
+self-image golden is taken from the independent cold pair in both strict
+checkouts; no production golden is changed or automatically regenerated. No benchmark edits are pushed.
 
 For each workload, cold and candidate tools must match byte-for-byte before
 a receipt can enter downstream tests. Their installed and strict controls

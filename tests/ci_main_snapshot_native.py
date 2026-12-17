@@ -88,6 +88,34 @@ def audit_receipt(directory, target, merge, pair):
     return folder
 
 
+def verified_receipt(folder, target):
+    data = json.loads((folder / "receipt.json").read_text(encoding="ascii"))
+    if (set(data) != {"target", "merge", "role", "tools"}
+            or data["target"] != target or not SNAP["SHA"].fullmatch(data["merge"])
+            or folder.name != target + "-" + data["merge"]
+            or data["role"] != "anchored-current-pair"):
+        raise ValueError("wrong source, host, or role in the same-run receipt namespace")
+    pair = load_pair(folder)
+    if {name: hashlib.sha256(raw).hexdigest() for name, raw in pair.items()} != data["tools"]:
+        raise ValueError("same-run compiler or assembler receipt changed before consumption")
+    return pair
+
+
+def strict_input(tested, destination, target, route, cold_receipt):
+    source = copy_source(tested, destination)
+    if target == "linux-x86_64" and route == "rebuild":
+        # This one checked-in x86 golden intentionally hashes the live compiler
+        # itself. It must change for our synthetic help edit. Use the separately
+        # cold-built tool as the oracle in both arms, not --update or our pair.
+        expected = hashlib.sha256((cold_receipt / "compiler").read_bytes()).hexdigest()
+        golden = source / "tests/golden/zincaras/x86_64/elf/main.sha256"
+        if not golden.is_file() or golden.read_text(encoding="ascii").strip() == expected:
+            raise ValueError("expected exactly one changed live Linux compiler oracle")
+        golden.write_bytes((expected + "\n").encode("ascii"))
+        print("SNAPSHOT AB Linux synthetic changed compiler hash sourced from independent cold receipt", flush=True)
+    return source
+
+
 def current_candidate(source, target, route, seed, expected_witness):
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp).resolve()
@@ -121,7 +149,7 @@ def executable(path, data):
 
 
 def install_pair(source, target, receipt):
-    pair = load_pair(receipt)
+    pair = verified_receipt(receipt, target)
     cache = source / ".build"
     if cache.exists():
         raise ValueError("installation candidate must start without a cache")
@@ -193,7 +221,7 @@ def installed(source, target, receipt=None):
 
 
 def prime_strict(source, target, receipt):
-    pair = load_pair(receipt)
+    pair = verified_receipt(receipt, target)
     cli = runpy.run_path(str(source / "bin/zincar"))
     tools = cli["Tools"](target, "auto")
     cache = source / ".build"
@@ -282,7 +310,7 @@ def main(argv):
                     copy_source(tested, lane / (arm + "-installed")), target, use))
                 if target != "windows-x86_64":
                     timed(target, route, arm, "strict-semantic", lambda: strict(
-                        copy_source(tested, lane / (arm + "-strict")), target, use))
+                        strict_input(tested, lane / (arm + "-strict"), target, route, cold), target, use))
                 print(f"SNAPSHOT AB target={target} route={route} arm={arm} "
                       f"phase=downstream-total seconds={perf_counter() - started:.3f}", flush=True)
     print("SNAPSHOT AB PASS: verified same-run receipts; disposable artifacts deleted; no publication", flush=True)
