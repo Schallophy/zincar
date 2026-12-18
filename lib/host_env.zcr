@@ -1,0 +1,49 @@
+// Hosted startup environment, available only for a generated CRT entry.
+// The CRT-provided original environment must not be mutated by foreign code
+// during use. This API returns values by copy, never an environment address.
+// The first exact KEY=VALUE wins; names are byte strings (not locale text).
+// Result: byte count (empty == 0), -2 absent, -22 invalid key, -34 short
+// destination. No terminator is written, and failures leave dst unchanged.
+
+fn hosted_env_lookup_into(key: scoped []u8, dst: []mut u8) i64 {
+    let k = len(key);
+    if (k == 0) { return -22; }
+    var i = 0;
+    while (i < k) {
+        if (key[i] == 0 || key[i] == 61) { return -22; }
+        i = i + 1;
+    }
+    unsafe {
+        let table = __zcr_hosted_envp();
+        if (table == 0) { return -2; }
+        var entry = table;
+        while (1) {
+            let s = get64(entry);
+            if (s == 0) { return -2; }
+            var j = 0;
+            while (j < k) {
+                let c = get8(s + j);
+                if (c == 0 || c != key[j]) { break; }
+                j = j + 1;
+            }
+            if (j == k && get8(s + k) == 61) {
+                let value = s + k + 1;
+                let cap = len(dst);
+                var count = 0;
+                while (get8(value + count) != 0) {
+                    if (count == cap) { return -34; }
+                    count = count + 1;
+                }
+                var w = 0;
+                while (w < count) {
+                    let byte: u8 = get8(value + w);
+                    dst[w] = byte;
+                    w = w + 1;
+                }
+                return count;
+            }
+            entry = entry + 8;
+        }
+    }
+    return -2;
+}
