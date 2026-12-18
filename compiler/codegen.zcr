@@ -2118,6 +2118,13 @@ fn gen_borrow_arg(g, a, pn, base, slot, line) {
         put64(base + slot * 8, gen_file_borrow_arg(g, a, n_blob(pn), line));
         return 1;
     }
+    if (n_blob(pn) == PARAM_TEXT_READ) {
+        // Pass the stable owner slot, not the payload or an owning copy.
+        let b = owner_named_tag(g, a, line, OWN_TEXT_TAG, 1);
+        borrow_push(g, b, line, 1);
+        put64(base + slot * 8, as_temp(g, owner_addr(g, get64(b + 56))));
+        return 1;
+    }
     if (n_blob(pn) == PARAM_BORROW_BYTES) {
         if (n_kind(a) != AST_BORROW_MUT) {
             g_fail(g, line, "owned byte borrow requires a mutable borrow argument (write mut owner)");
@@ -4805,9 +4812,10 @@ fn gen_concrete_fn(g, sig) {
     while (pn != 0) {
         let tc = n_extra(pn);
         if (tc == LANG_F64) { fp_enable(g, n_line(pn)); }
-        if (n_blob(pn) == PARAM_BORROW_BYTES) {
+        if (n_blob(pn) == PARAM_BORROW_BYTES || n_blob(pn) == PARAM_TEXT_READ) {
+            let tag = b2(n_blob(pn) == PARAM_TEXT_READ, OWN_TEXT_TAG, OWN_BYTE_TAG);
             let state = owner_state(g, 2, i, OWN_BYTE_BORROWED);
-            declare(g, n_name(pn), n_namelen(pn), 0, 0, -1, 0, OWN_BYTE_TAG, state);
+            declare(g, n_name(pn), n_namelen(pn), 0, 0, -1, 0, tag, state);
             i = i + 1;
         } else if (file_borrow_param(n_blob(pn))) {
             declare_file_borrow(g, pn, i);
@@ -4891,6 +4899,9 @@ fn gen_concrete_fn(g, sig) {
 fn borrow_check_decl(g, f) {
     var pn = n_child(f);
     while (pn != 0) {
+        if (n_blob(pn) == PARAM_TEXT_READ && fn_is_unsafe(f)) {
+            g_fail(g, n_line(pn), "Text parameters require an ordinary safe non-entry function and read-only access");
+        }
         if (n_blob(pn) == PARAM_SCOPED_BYTES && (n_kind(f) != 2 || fn_is_unsafe(f) || n_extra(pn) != 261)) {
             g_fail(g, n_line(pn), "scoped byte view requires an ordinary safe Zincar function");
         }
