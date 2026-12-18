@@ -1,0 +1,101 @@
+include "file.zcr";
+
+// Atomic path replacement on local POSIX filesystems. The caller must
+// control the destination parent directory (including what its ancestors
+// resolve to) and keep cwd stable when using a relative path.
+enum FileReplace {
+    Replaced(),
+    Invalid(i64),
+    Collision(),
+    CreateFailed(i64),
+    WriteFailed(i64, i64),
+    CloseFailed(i64, i64),
+    RenameFailed(i64, i64)
+}
+
+const FL_TEMP_BYTES = 15; // "." + 10 pid digits + "." + 2 attempt digits + NUL
+const FL_TEMP_TRIES = 32;
+
+fn fl_temp_digits(out: []mut u8, offset: i64, width: i64, value: i64) {
+    var rest = value;
+    var i = width;
+    while (i > 0) {
+        i = i - 1;
+        out[offset + i] = 48 + rest % 10;
+        rest = rest / 10;
+    }
+}
+
+fn fl_temp_is_target(out: []u8, path: str, size: i64, dir: i64) bool {
+    if (size - dir != FL_TEMP_BYTES - 1) { return false; }
+    for i in 0..(FL_TEMP_BYTES - 1) {
+        var byte = 0;
+        unsafe { byte = get8(ptr(path) + dir + i); }
+        if (out[dir + i] != byte) { return false; }
+    }
+    return true;
+}
+
+fn fl_temp_cleanup(path: str) i64 {
+    unsafe { return sys_unlink(path); }
+    return 0;
+}
+
+// Create a temporary in the destination's parent, write and close it, and
+// rename it once as the publication step. This is not crash durability.
+fn fl_replace_atomic(path: str, mode: i64, data: scoped []u8) FileReplace {
+    if (path == 0 || mode < 0 || mode > 511) { return FileReplace.Invalid(-22); }
+    var size = 0;
+    unsafe { size = zcr_strlen(path); }
+    var bytes: [4096]u8 = [];
+    let scratch = view_mut(bytes);
+    if (size >= len(scratch)) { return FileReplace.Invalid(-34); }
+
+    var dir = 0;
+    var leaf = 0;
+    var second = 0;
+    for i in 0..size {
+        var byte = 0;
+        unsafe { byte = get8(ptr(path) + i); }
+        scratch[i] = byte;
+        if (byte == 47) { dir = i + 1; }
+        else if (i == dir) { leaf = byte; }
+        else if (i == dir + 1) { second = byte; }
+    }
+    let base = size - dir;
+    if (base == 0 || (base == 1 && leaf == 46) || (base == 2 && leaf == 46 && second == 46)) {
+        return FileReplace.Invalid(-22);
+    }
+    if (dir > len(scratch) - FL_TEMP_BYTES) { return FileReplace.Invalid(-34); }
+    var pid = 0;
+    var temp: str = 0;
+    unsafe {
+        pid = sys_getpid();
+        temp = ptr(scratch);
+    }
+    if (pid < 0) { return FileReplace.CreateFailed(pid); }
+    scratch[dir] = 46;
+    fl_temp_digits(scratch, dir + 1, 10, pid);
+    scratch[dir + 11] = 46;
+    scratch[dir + 14] = 0;
+    for attempt in 0..FL_TEMP_TRIES {
+        fl_temp_digits(scratch, dir + 12, 2, attempt);
+        // The requested destination can itself spell a candidate name.
+        // Creating it would expose a partially written destination.
+        if (fl_temp_is_target(scratch, path, size, dir)) { continue; }
+        var fd = 0;
+        unsafe { fd = sys_create_exclusive(temp, mode); }
+        if (fd == -17) { continue; }
+        if (fd < 0) { return FileReplace.CreateFailed(fd); }
+        let written = io_write_all(fd, data);
+        var closed = 0;
+        unsafe { closed = sys_close(fd); }
+        if (written < 0) { return FileReplace.WriteFailed(written, fl_temp_cleanup(temp)); }
+        if (written != len(data)) { return FileReplace.WriteFailed(-5, fl_temp_cleanup(temp)); }
+        if (closed < 0) { return FileReplace.CloseFailed(closed, fl_temp_cleanup(temp)); }
+        let published = fl_move(temp, path);
+        if (published < 0) { return FileReplace.RenameFailed(published, fl_temp_cleanup(temp)); }
+        return FileReplace.Replaced();
+    }
+    return FileReplace.Collision();
+}

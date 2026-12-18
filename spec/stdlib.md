@@ -210,6 +210,7 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/dir.zcr` | 89 | directory handle over the normalized `sys_getdents` stream |
 | `lib/cwd.zcr` | 39 | current directory over the normalized `sys_getcwd` primitive |
 | `lib/file.zcr` | 94 | whole-file reads/writes and rename over `sys_create`/`sys_open`/`sys_rename` |
+| `lib/atomic_file.zcr` | 101 | checked POSIX whole-file replacement with exclusive sibling staging |
 | `lib/region.zcr` | 101 | caller-owned arena; the backing block is allocated in the caller |
 | `lib/vec.zcr` | 140 | fixed-capacity i64 vector on a region |
 | `lib/strbuf.zcr` | 217 | bounded string builder (decimal / hex / bool) |
@@ -546,6 +547,50 @@ which is POSIX rename on both targets (Linux 82, Darwin 128): atomic within a fi
 replacing `to` when it exists. `examples/rename.zcr` is the safe acceptance case;
 `tests/fs.zcr` (S5m) checks the move, the replacement, the failures and the read fit rule.
 
+
+### Atomic whole-file replacement (POSIX)
+
+Include `lib/atomic_file.zcr` for
+`fl_replace_atomic(path, mode, bytes) -> FileReplace`. This path-based
+operation creates a new sibling file exclusively, writes all bytes to it,
+closes it once, then performs one same-directory rename. Empty byte slices
+produce an empty file. On a supported local filesystem with ordinary POSIX
+rename semantics, a reader opening the destination sees the old or the
+complete new file, never the staged prefix. Existing open descriptors can
+still read the old inode. Concurrent successful writers may replace each
+other; this is not compare-and-swap or an append operation.
+
+- The caller must control the destination parent directory and its path
+  resolution, and keep the working directory stable for relative paths. This
+  is not a defense against an attacker renaming or replacing the parent or
+  staged entries. The destination basename may be a symlink; rename replaces
+  that entry, not its referent.
+- Mode is 0 through 511, subject to umask. The new inode has its own mode and
+  metadata; prior permissions, ACLs, ownership, timestamps and hard links are
+  not copied. Staging names are not secret, and staging bytes may be visible to
+  readers allowed by the effective mode and directory permissions. A path
+  that does not fit the 4096-byte scratch including its terminating NUL
+  returns `Invalid(-34)`; the OS may reject shorter paths too. Invalid
+  destination syntax or mode returns `Invalid(-22)`.
+- `Replaced()` is the committed result. `Collision()` reports exhaustion of
+  a bounded sequence of non-destructive name attempts. A collision is not
+  interpreted as permission to open, truncate or unlink the existing entry.
+  `CreateFailed(errno)` reports other create failures with no file owned.
+- `WriteFailed(errno, cleanup)`, `CloseFailed(errno, cleanup)` and
+  `RenameFailed(errno, cleanup)` distinguish the primary failure. Write
+  retries interruptions and positive short writes; zero progress is `-5`.
+  Close is not retried and cannot override a prior write error. Cleanup is
+  zero if the temporary was removed or a negative errno if removal failed.
+  Write/close failures never attempt publication.
+- There is no synchronization of the file or directory. This is atomic
+  visibility, not crash durability; an interruption or failed cleanup can
+  leave a sibling file behind. Remote filesystems with ambiguous rename
+  errors do not inherit the local-filesystem guarantee.
+- Windows x64 native and Windows IR are unsupported and return
+  `CreateFailed(-38)` for valid input, without opening or removing anything.
+  The Windows ARM64 backend does not provide the required path syscalls.
+  The helper does not substitute truncate-and-write. `fl_put`,
+  `fl_move` and the explicit file APIs remain available.
 
 ## Growable path lists (`lib/pathlist.zcr`)
 

@@ -348,6 +348,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         append_exe = build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
         exercise("append.py")(append_exe, work, env=env)
         passed("std-append")
+        exercise("atomic_replace.py")(compiler, root, target, work, build, env=env)
+        passed("atomic-file-replace")
         exercise("append_ir.py")(sys.executable, ROOT, work, env=env)
         passed("ir-std-append")
 

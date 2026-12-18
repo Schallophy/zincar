@@ -602,6 +602,7 @@ fn am_linux_number(p) {
     if (zcr_strcmp(p, "stat") == 0) { return -8; }
     if (zcr_strcmp(p, "getcwd") == 0) { return -9; }
     if (zcr_strcmp(p, "open_dir") == 0) { return -10; }
+    if (zcr_strcmp(p, "create_exclusive") == 0) { return -11; }
     return 0;
 }
 
@@ -649,6 +650,10 @@ fn am_linux_syscall(g, f, x, nx, rg) {
             am_beg(g); bo_num(g, "mov x2, #", tsel(n == -2, 577, 1089)); bo_end(g);
         }
         bo(g, "    mov x1, x0\n    mov x0, #-100\n");
+        n = 56;
+    } else if (n == -11) {
+        // openat(AT_FDCWD, path, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, mode).
+        bo(g, "    mov x3, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x2, #193\n    movk x2, #8, lsl #16\n");
         n = 56;
     } else if (n == -10) {
         // Linux arm64's directory/nofollow bits differ from x86-64.
@@ -802,6 +807,7 @@ fn am_sys_num(p) {
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return 131; }
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 0 - 1; }
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return 5; }
+    if (zcr_strcmp(sdata(p), "create_exclusive") == 0) { return 5; }
     if (zcr_strcmp(sdata(p), "open_dir") == 0) { return 5; }
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return 230; }
     if (zcr_strcmp(sdata(p), "realtime") == 0) { return 528; }
@@ -1108,6 +1114,12 @@ fn am_win_frame(g, frame) {
 
 fn am_win_sys(g, x, nx) {
     let name = sdata(i_f1(x));
+    if (zcr_strcmp(name, "create_exclusive") == 0) {
+        aml(g, "mov x0, #-38");
+        am_cur_clr(g);
+        if (i_dst(x) >= 0) { am_store(g, x, nx); }
+        return 0;
+    }
     if (zcr_strcmp(name, "realtime") == 0) {
         aml(g, "mov x0, #-95");
         am_cur_clr(g);
@@ -1266,7 +1278,10 @@ fn am_inst(g, f, x, nx) {
             return am_sys_monotonic_ns(g, f, x, nx, 0);
         }
         if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
-            return am_sys_open_append(g, f, x, nx, 0);
+            return am_sys_open_flags(g, x, nx, 0, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "create_exclusive") == 0) {
+            return am_sys_open_flags(g, x, nx, 0, 1);
         }
         if (zcr_strcmp(sdata(i_f1(x)), "open_dir") == 0) {
             return am_sys_open_dir(g, x, nx, 0);
@@ -1733,7 +1748,10 @@ fn am_inst_rg(g, f, x) {
             return am_sys_monotonic_ns(g, f, x, 0, 1);
         }
         if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
-            return am_sys_open_append(g, f, x, 0, 1);
+            return am_sys_open_flags(g, x, 0, 1, 0);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "create_exclusive") == 0) {
+            return am_sys_open_flags(g, x, 0, 1, 1);
         }
         if (zcr_strcmp(sdata(i_f1(x)), "open_dir") == 0) {
             return am_sys_open_dir(g, x, 0, 1);
@@ -2256,7 +2274,7 @@ fn am_sys_open_dir(g, x, nx, rg) {
     return 0;
 }
 
-fn am_sys_open_append(g, f, x, nx, rg) {
+fn am_sys_open_flags(g, x, nx, rg, exclusive) {
     let ap = i_argp(x);
     if (rg != 0) {
         am_ldop(g, "x0", get64(ap), get64(ap + 8));
@@ -2266,7 +2284,9 @@ fn am_sys_open_append(g, f, x, nx, rg) {
         am_ldv(g, "x2", get64(ap + 16), get64(ap + 24));
     }
     // O_WRONLY(1)|O_CREAT(0x200)|O_APPEND(8) = 521; Darwin open is 5.
-    bo(g, "    mov x1, #521\n    mov x16, #5\n    svc #0x80\n    cneg x0, x0, cs\n");
+    if (exclusive) { bo(g, "    mov x1, #2561\n    movk x1, #256, lsl #16\n"); }
+    else { aml(g, "mov x1, #521"); }
+    bo(g, "    mov x16, #5\n    svc #0x80\n    cneg x0, x0, cs\n");
     if (rg == 0) { am_cur_clr(g); }
     if (i_dst(x) != 0 - 1) {
         if (rg != 0) { am_stdef(g, i_dst(x), "x0"); }

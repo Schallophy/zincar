@@ -194,6 +194,8 @@ class Interp:
             "open_dir": self._sys_open_dir,
             "realtime": self._sys_realtime,
             "set_cloexec": self._sys_set_cloexec,
+            "create_exclusive": self._sys_create_exclusive,
+            "unlink": self._sys_unlink,
         }
 
     # --- syscalls: really executed, not simulated ---
@@ -359,6 +361,28 @@ class Interp:
                 fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_APPEND, mode)
             self.fd_paths[fd] = name
             return fd
+        except OSError as e:
+            return -e.errno
+
+    def _sys_create_exclusive(self, path: int, mode: int) -> int:
+        if os.name == "nt":
+            return -errno.ENOSYS
+        if path == 0:
+            return -errno.EFAULT
+        try:
+            name = self.mem.cstr(path)
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, mode)
+            self.fd_paths[fd] = name
+            return fd
+        except OSError as e:
+            return -e.errno
+
+    def _sys_unlink(self, path: int) -> int:
+        if path == 0:
+            return -errno.EFAULT
+        try:
+            os.unlink(self.mem.cstr(path))
+            return 0
         except OSError as e:
             return -e.errno
 
