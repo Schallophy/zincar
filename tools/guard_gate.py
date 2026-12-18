@@ -169,7 +169,7 @@ fn main() {
             else:
                 public = [sys.executable, "bin/zincar", "build"]
                 stack = ["--stack=1MiB"]
-            build = lambda src, *opts: [*public, str(src), "-o", str(out), *stack, *opts]
+            build = lambda src, *opts: [*public, str(src), "--raw", "-o", str(out), *stack, *opts]
             invoke(build(shallow))
             ordinary = out.read_bytes()
             invoke(build(shallow, GUARD))
@@ -182,7 +182,7 @@ fn main() {
             invoke(build(shallow))
             assert out.read_bytes() == ordinary
             if host != WIN:
-                guarded_failure([sys.executable, "bin/zincar", "run", "--native", str(deep), GUARD,
+                guarded_failure([sys.executable, "bin/zincar", "run", "--native", str(deep), "--raw", GUARD,
                                  *stack, "--opt"])
             print("Public stack guard: option-sensitive build, output preserved on refusal", flush=True)
 
