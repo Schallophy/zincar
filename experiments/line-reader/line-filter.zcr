@@ -67,27 +67,13 @@ fn process(record: line_reader::GrowingNext, line: scoped []u8, needle: scoped [
     return 1;
 }
 
-fn filter_stdin(needle: scoped []u8, limit: i64) i64 {
-    var reader = line_reader::init(io::STDIN);
+fn filter(input: scoped Input, needle: scoped []u8, limit: i64) i64 {
+    var reader = line_reader::init_input();
     var scratch: [8192]u8 = [];
     let line = owned_bytes();
     var number = 1;
     while (1) {
-        let record = line_reader::next_growing_limited(mut reader, view_mut(scratch), mut line, limit);
-        let status = process(record, bytes_view(line), needle, number);
-        if (status >= 0) { return status; }
-        number = number + 1;
-    }
-    return 0;
-}
-
-fn filter_file(input: mut File(read), needle: scoped []u8, limit: i64) i64 {
-    var reader = line_reader::init_file();
-    var scratch: [8192]u8 = [];
-    let line = owned_bytes();
-    var number = 1;
-    while (1) {
-        let record = line_reader::next_growing_file(mut reader, mut input, view_mut(scratch), mut line, limit);
+        let record = line_reader::next_input(mut reader, mut input, view_mut(scratch), mut line, limit);
         let status = process(record, bytes_view(line), needle, number);
         if (status >= 0) { return status; }
         number = number + 1;
@@ -121,14 +107,14 @@ fn main() i64 {
     if (position >= argc || argc - position > 2) { return usage(); }
     let needle = args::get(position);
     let path = args::get(position + 1);
-    if (path == 0 || path == "-") { return filter_stdin(str_view(needle), limit); }
+    if (path == 0 || path == "-") { return filter(stdin_input(), str_view(needle), limit); }
     let input = file_open_read(path);
     if (file_status(input) < 0) {
         io::write_text(io::STDERR, "line-filter: cannot open ");
         io::write_line(io::STDERR, path);
         return 1;
     }
-    let status = filter_file(mut input, str_view(needle), limit);
+    let status = filter(mut input, str_view(needle), limit);
     let closed = file_close_checked(input);
     if (status == 0 && closed < 0) { return error("line-filter: input close failed"); }
     return status;

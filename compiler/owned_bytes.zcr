@@ -7,6 +7,7 @@ const OWN_FILE_TAG = -304;
 const OWN_TEXT_TAG = -305;
 const OWN_TEXT_PREPARED = -306;
 const OWN_TEXT_RETURNED = -307; // Text carrier may own raw or prepared payload.
+const OWN_INPUT_TAG = -308;
 const OWN_TEXT_HEADER = 16;
 const OWN_BYTE_RELEASED = -302;
 const OWN_BYTE_BORROWED = -303;
@@ -15,6 +16,8 @@ const OWN_TEXT_INIT = 20;
 const OWN_TEXT_LEN = 21;
 const OWN_TEXT_APPEND = 22;
 const OWN_TEXT_SWAP = 23;
+const OWN_INPUT_READ = 24;
+const OWN_STDIN_INPUT = 25;
 const OWN_BYTE_MAX = 9223372036854775807;
 
 fn owned_result_tag(rt) {
@@ -47,11 +50,14 @@ fn owner_op(p, n) {
     if (name_is(p, n, "text_len", 8)) { return OWN_TEXT_LEN; }
     if (name_is(p, n, "text_append", 11)) { return OWN_TEXT_APPEND; }
     if (name_is(p, n, "text_swap_bytes", 15)) { return OWN_TEXT_SWAP; }
+    if (name_is(p, n, "input_read", 10)) { return OWN_INPUT_READ; }
+    if (name_is(p, n, "stdin_input", 11)) { return OWN_STDIN_INPUT; }
     return 0;
 }
 
 fn owner_arity(op) {
-    if (op == 1 || op == OWN_TEXT_INIT) { return 0; }
+    if (op == 1 || op == OWN_TEXT_INIT || op == OWN_STDIN_INPUT) { return 0; }
+    if (op == OWN_INPUT_READ) { return 2; }
     if (op == 6) { return 3; }
     if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12 || (op >= 14 && op <= 17) || op == OWN_BYTES_TAKE || op == OWN_TEXT_APPEND || op == OWN_TEXT_SWAP) { return 2; }
     return 1;
@@ -557,7 +563,8 @@ fn owner_args(g, e, op, ptr, res) {
 
 fn gen_owner_call(g, e, op) {
     let line = n_line(e);
-    if (op >= 10 && op < OWN_BYTES_TAKE) { return gen_file_call(g, e, op); }
+    if ((op >= 10 && op < OWN_BYTES_TAKE) || op == OWN_INPUT_READ) { return gen_file_call(g, e, op); }
+    if (op == OWN_STDIN_INPUT) { g_fail(g, line, "stdin_input() requires a direct scoped Input argument"); }
     if (op == 1) { g_fail(g, line, "declare owned bytes with let name = owned_bytes([limit])"); }
     if (op == OWN_TEXT_INIT) { g_fail(g, line, "declare Text with let name = text([limit])"); }
     if (op == 8) { g_fail(g, line, "bytes_release must be a direct statement"); }

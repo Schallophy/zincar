@@ -267,3 +267,29 @@ pub fn next_growing_file(reader: mut self::Reader, file: mut File(read),
     }
     return self::GrowingNext.End();
 }
+
+pub fn init_input() self::Reader { return self::init_file(); }
+
+// Keep the same input and scratch for the complete stream.
+// The reader does not take ownership of the input and never closes it.
+pub fn next_input(reader: mut self::Reader, source: scoped Input, scratch: []mut u8,
+                  out: mut owned_bytes, limit: i64) self::GrowingNext {
+    let ready = self::growth_check(mut reader, scratch, limit);
+    if (ready < 0) { return self::GrowingNext.Failed(ready); }
+    if (ready == 0) { return self::GrowingNext.End(); }
+    bytes_clear(out);
+    var line = self::GrowingLine { pending_cr: false };
+    while (1) {
+        if (reader.pos == reader.end) {
+            let read = input_read(source, scratch);
+            if (read == -4) { continue; }
+            let got = self::refill_result(mut reader, read);
+            if (got < 0) { return self::stop_growth(mut reader, mut out, got); }
+            if (got == 0) { return self::growth_finish(mut reader, mut line, mut out, limit); }
+        }
+        let ending = self::growth_feed(mut reader, mut line, scratch, mut out, limit);
+        if (ending < 0) { return self::stop_growth(mut reader, mut out, ending); }
+        if (ending != 0) { return self::GrowingNext.Line(bytes_len(out), ending); }
+    }
+    return self::GrowingNext.End();
+}

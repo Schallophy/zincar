@@ -146,3 +146,42 @@ including caller-owned stdin, remain available.
 
 See [streamed copy](../examples/file-copy.zcr) and
 [dynamic read-all](../examples/file-read-all.zcr).
+
+## Scoped read-only inputs
+
+An ordinary non-entry safe function can take one `scoped Input` parameter.
+A checked direct call passes a readable File as `mut file`, another Input as
+`mut source`, or borrows process stdin with the direct argument
+`stdin_input()`. This is a parameter capability, not a storable value or
+an owner. The same File cannot also be borrowed or accessed by later
+arguments in the call. The caller stays responsible for File cleanup and
+can still use `file_close_checked` after the loan ends. Stdin is never opened
+or closed by this capability. Opening a file that happens to receive the
+same descriptor number as stdin does not change its ownership.
+
+```zincar
+fn first(source: scoped Input, out: []mut u8) i64 {
+    return input_read(source, out);
+}
+fn from_file(path: str, out: []mut u8) i64 {
+    let file = file_open_read(path);
+    return first(mut file, out);
+}
+fn from_stdin(out: []mut u8) i64 {
+    return first(stdin_input(), out);
+}
+```
+
+`input_read(source, out)` performs one read into a writable byte view: a
+positive count, zero at EOF or on an empty view of a live source, or negative
+errno (including a File's original open failure). It does not retry or expose
+a numeric descriptor. There is no close, write, storage, return, rebinding,
+or deferred capture of an Input. Unsafe, generic, C ABI and entry functions
+cannot declare this parameter. Stdin is an ambient stream; this does not
+serialize other code or threads that read the same process stdin.
+
+Use `line_reader::init_input()` and
+`line_reader::next_input(mut reader, mut source, scratch, mut line, limit)`
+for the growing line reader. Keep the same source and scratch for the
+whole stream, since a refill may read ahead. The fixed readers and the
+manual descriptor/File APIs remain supported as explicit options.

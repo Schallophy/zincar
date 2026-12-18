@@ -102,6 +102,31 @@ fn gen_file_borrow_arg(g, a, kind, line) {
     return as_temp(g, owner_addr(g, state));
 }
 
+// The hidden ABI slot carries only the descriptor snapshot. Its source
+// loan is checked like a File argument; it conveys no ownership to close.
+fn gen_input_arg(g, a, line) {
+    if (!get64(g + 224) || get64(g + 232)) {
+        g_fail(g, line, "scoped Input requires a checked safe call");
+    }
+    if (n_kind(a) == 18 && name_is(n_name(a), n_namelen(a), "stdin_input", 11) && !n_kids(a)) {
+        return as_temp(g, owner_zero(g));
+    }
+    if (n_kind(a) != AST_BORROW_MUT || n_kind(n_child(a)) != 15) {
+        g_fail(g, line, "scoped Input requires mut readable file, mut input, or stdin_input()");
+    }
+    let source = n_child(a);
+    let b = find_var_raw(g, n_name(source), n_namelen(source));
+    if (b && get64(b + 48) == OWN_INPUT_TAG) {
+        borrow_push(g, b, line, 0);
+        return as_temp(g, owner_addr(g, get64(b + 56)));
+    }
+    let file = file_binding(g, source);
+    let state = get64(file + 56);
+    if (get64(state + 16) & 2) { g_fail(g, line, "scoped Input requires a readable file"); }
+    borrow_push(g, file, line, 0);
+    return as_temp(g, owner_load(g, state, 0));
+}
+
 fn file_dispose(g, ptr, checked) {
     let fd = owner_load(g, ptr, 0);
     let live = new_lab(g);
@@ -136,14 +161,29 @@ fn gen_file_call(g, e, op) {
     if (op == 18) { g_fail(g, line, "bind checked close with let status = file_close_checked(file)"); }
     if (op == 13) { g_fail(g, line, "file_close must be a direct statement"); }
     if (n_kids(e) != owner_arity(op)) { g_fail(g, line, "file operation argument count mismatch"); }
-    let b = file_binding(g, n_kid(e, 0));
+    let source = n_kid(e, 0);
+    let input = op == OWN_INPUT_READ;
+    var b = 0;
+    if (input) {
+        if (get64(g + 232) || n_kind(source) != 15) {
+            g_fail(g, line, "input_read requires a named scoped Input in checked safe code");
+        }
+        b = find_var_raw(g, n_name(source), n_namelen(source));
+        if (!b || get64(b + 48) != OWN_INPUT_TAG) {
+            g_fail(g, line, "input_read requires a named scoped Input in checked safe code");
+        }
+        reject_active_borrow(g, b, line);
+    } else { b = file_binding(g, source); }
     let ptr = get64(b + 56);
     let writing = op == 16 || op == 17;
     if (op == 12 && (get64(ptr + 16) & 2)) { g_fail(g, line, "file_read requires a readable file owner"); }
     if (writing && !(get64(ptr + 16) & 2)) { g_fail(g, line, "file_write requires a writable file owner"); }
-    let fd = owner_load(g, ptr, 0);
+    var fd = 0;
+    if (input) { fd = owner_addr(g, ptr); }
+    else { fd = owner_load(g, ptr, 0); }
+    let reading = op == 12 || input;
     var view = 0;
-    if (op == 12 || writing) {
+    if (reading || writing) {
         let mark = borrow_mark(g);
         borrow_push(g, b, line, 0);
         let arg = n_kid(e, 1);
@@ -165,7 +205,7 @@ fn gen_file_call(g, e, op) {
     emit_br(g, own_bin(g, 11, fd, owner_zero(g)), done, ok);
     emit_label(g, ok);
     emit_const(g, dst, 0);
-    if (op == 12) {
+    if (reading) {
         let read = new_lab(g);
         emit_br(g, as_temp(g, vp_b(view)), read, done);
         emit_label(g, read);

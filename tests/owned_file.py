@@ -258,8 +258,91 @@ fn main() i64 {
             got = subprocess.run([*command, "--safe"], cwd=root, env=env,
                                  capture_output=True, text=True, timeout=60)
             assert (got.returncode, got.stdout) == (1, "") and diag in got.stderr, got
+        check_scoped_input(root, command, fixture, env)
         print("File owner: early-exit ordering, automatic close failures, descriptor recycling, alias rejection PASS",
               flush=True)
+
+def check_scoped_input(root, command, fixture, env):
+    fixture.write_text('''
+fn pull(src: scoped Input, out: []mut u8) i64 {
+    return input_read(src, out);
+}
+fn relay(src: scoped Input) i64 {
+    var buf: [1]u8 = [];
+    return pull(mut src, view_mut(buf));
+}
+fn named(path: str) i64 {
+    let f = file_open_read(path);
+    let n = relay(mut f);
+    if (n >= 0 && file_status(f) != 0) { return -99; }
+    return n;
+}
+fn main() i64 {
+    if (relay(stdin_input()) != -4 || relay(stdin_input()) != 0) { return 1; }
+    if (named("live") != 1 || named("missing") != -13) { return 2; }
+    return 42;
+}
+''', encoding="ascii")
+    model = r"""
+import importlib
+import sys
+sys.path.insert(0, sys.argv[1])
+Interp = importlib.import_module("ir.interp").Interp
+parse = importlib.import_module("ir.model").parse
+runner = Interp(parse(sys.stdin.read()))
+events = []
+def open_file(path, mode):
+    name = runner.mem.cstr(path)
+    assert mode == 0 and name in ("live", "missing")
+    events.append(("open", name))
+    return 0 if name == "live" else -13
+def read(fd, ptr, count):
+    assert fd == 0 and count == 1
+    events.append(("read", fd))
+    return next(reads)
+reads = iter((-4, 0, 1))
+runner.syscalls.update(open=open_file, read=read,
+                       close=lambda fd: events.append(("close", fd)) or -5)
+assert runner.call("main", []) == 42, events
+assert events == [("read", 0), ("read", 0), ("open", "live"), ("read", 0),
+                  ("close", 0), ("open", "missing")], events
+assert not runner.mappings
+"""
+    for flags in ((), ("--opt",)):
+        ir = subprocess.check_output([*command, "--safe", *flags], cwd=root, env=env, text=True, timeout=60)
+        subprocess.run([sys.executable, "-I", "-B", "-c", model, str(ROOT)],
+                       input=ir, cwd=root, env=env, text=True, check=True, timeout=20)
+
+    base = """
+fn pull(src: scoped Input) i64 { return 0; }
+fn both(src: scoped Input, f: mut File(read)) i64 { return 0; }
+"""
+    for code, diag in (
+        ('fn main() i64 { return pull(0); }', "scoped Input requires"),
+        ('fn main() i64 { let src = stdin_input(); return src; }', "requires a direct scoped Input argument"),
+        ('fn main() i64 { return pull(stdin_input(0)); }', "scoped Input requires"),
+        ('fn main() i64 { let f = file_open_read("f"); file_close(f); return pull(mut f); }', "after close"),
+        ('fn main() i64 { let f = file_open_read("f"); return both(mut f, mut f); }', "mutably borrowed"),
+        ('fn main() i64 { let f = file_open_append("f", 384); return pull(mut f); }', "requires a readable file"),
+        ('fn fail(src: scoped Input) i64 { let alias = src; return alias; }', "scoped Input cannot be copied"),
+        ('fn fail(src: scoped Input) i64 { return src; }', "scoped Input cannot be copied"),
+        ('fn fail(src: scoped Input) i64 { src = 0; return 0; }', "scoped Input cannot be copied"),
+        ('fn fail(src: scoped Input) i64 { file_close(src); return 0; }', "expected a named local file owner"),
+        ('fn fail(src: scoped Input) i64 { return file_write(src, "x"); }', "expected a named local file owner"),
+        ('fn fail(src: scoped Input, buf: []u8) i64 { return input_read(src, buf); }', "writable byte view"),
+        ('fn fail(src: scoped Input) i64 { defer pull(mut src); return 0; }', "defer cannot capture a scoped Input"),
+        ('fn fail(a: scoped Input, b: scoped Input) i64 { return 0; }', "at most one scoped Input"),
+        ('unsafe fn fail(src: scoped Input) i64 { return 0; }', "Input parameters require"),
+        ('fn main(src: scoped Input) i64 { return 0; }', "Input parameters require"),
+    ):
+        fixture.write_text(base + code + ("\nfn main() i64 { return 0; }" if "fn main(" not in code else ""), encoding="ascii")
+        got = subprocess.run([*command, "--safe"], cwd=root, env=env, capture_output=True, text=True, timeout=60)
+        assert (got.returncode, got.stdout) == (1, "") and diag in got.stderr, (code, got)
+
+    fixture.write_text(base + "fn main() i64 { return pull(stdin_input()); }", encoding="ascii")
+    got = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=60)
+    assert got.returncode and "scoped Input requires a checked safe call" in got.stderr, got
+    print("Scoped Input: exact reads/close ordering, stdin non-owning and invalid uses rejected", flush=True)
 
 
 if __name__ == "__main__":
