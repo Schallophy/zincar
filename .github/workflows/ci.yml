@@ -33,6 +33,12 @@ jobs:
       macos_x64: ${{ steps.route.outputs.macos_x64 }}
       windows: ${{ steps.route.outputs.windows }}
       intel_install: ${{ steps.route.outputs.intel_install }}
+      intel_run: ${{ steps.route.outputs.intel_run }}
+      intel_attempt: ${{ steps.route.outputs.intel_attempt }}
+      intel_artifact: ${{ steps.route.outputs.intel_artifact }}
+      intel_revision: ${{ steps.route.outputs.intel_revision }}
+      intel_archive: ${{ steps.route.outputs.intel_archive }}
+      intel_manifest: ${{ steps.route.outputs.intel_manifest }}
     steps:
       - name: Check out the trusted PR base classifier
         uses: actions/checkout@v4
@@ -40,7 +46,10 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           path: routing
           persist-credentials: false
-          sparse-checkout: tools/ci_platforms.py
+          sparse-checkout: |
+            tools/ci_platforms.py
+            tools/ci_intel_anchor_pin.py
+            tools/ci-intel-anchor.json
           sparse-checkout-cone-mode: false
 
       - name: Compare the exact PR merge tree without executing PR code
@@ -77,6 +86,10 @@ jobs:
           fi
           python3 -I -B tools/ci_platforms.py --event pull_request --base "$PR_BASE" \
             --head "$PR_HEAD" --merge "$PR_MERGE" --actions-output "$GITHUB_OUTPUT"
+          if [[ -f tools/ci_intel_anchor_pin.py ]]; then
+            python3 -I -B tools/ci_intel_anchor_pin.py --base "$PR_BASE" \
+              --head "$PR_HEAD" --merge "$PR_MERGE" --actions-output "$GITHUB_OUTPUT"
+          fi
 
       - name: Report scheduled and skipped native checks
         if: ${{ !cancelled() }}
@@ -181,7 +194,10 @@ jobs:
       - name: Validate PR scope classification against real Git trees
         if: env.CI_TARGET == 'linux-x86_64'
         working-directory: cold-source
-        run: python -I -B tests/ci_platforms.py
+        run: |
+          python -I -B tests/ci_platforms.py
+          python -I -B tests/ci_intel_anchor_pin.py
+          python -I -B tests/ci_anchor_bundle.py
 
       - name: Audit frozen inputs and anchor artifact validation (Python 3.9)
         if: env.CI_TARGET == 'linux-x86_64'
@@ -222,14 +238,55 @@ jobs:
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
 
-      - name: Intel cold source bootstrap and independent verification
-        id: intel-cold-proof
+      - name: Retrieve the predecessor pinned by the verified PR base
+        id: intel-predecessor
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.intel_artifact != '' }}
+        shell: bash
+        env:
+          GH_${{ github.token }}: ${{ github.token }}
+          INTEL_RUN: ${{ needs.scope.outputs.intel_run }}
+          INTEL_ATTEMPT: ${{ needs.scope.outputs.intel_attempt }}
+          INTEL_ARTIFACT: ${{ needs.scope.outputs.intel_artifact }}
+          INTEL_REVISION: ${{ needs.scope.outputs.intel_revision }}
+          INTEL_ARCHIVE: ${{ needs.scope.outputs.intel_archive }}
+        run: |
+          set -euo pipefail
+          repo="repos/Schallophy/zincar"
+          if ! run=$(gh api "$repo/actions/runs/$INTEL_RUN"); then
+            echo "::notice::Pinned run unavailable; keeping full source verification."
+            exit 0
+          fi
+          jq -e --arg sha "$INTEL_REVISION" --arg attempt "$INTEL_ATTEMPT" '
+            .head_sha == $sha and .head_branch == "main" and .event == "push"
+            and .repository.id == 1500105818 and .head_repository.id == 1500105818
+            and .run_attempt == ($attempt | tonumber) and .conclusion == "success"' <<<"$run"
+          if ! asset=$(gh api "$repo/actions/artifacts/$INTEL_ARTIFACT"); then
+            echo "::notice::Pinned artifact unavailable; keeping full source verification."
+            exit 0
+          fi
+          jq -e --arg sha "$INTEL_REVISION" --arg run "$INTEL_RUN" --arg attempt "$INTEL_ATTEMPT" --arg digest "sha256:$INTEL_ARCHIVE" '
+            .digest == $digest and .name == ("zincar-frozen-macos-x86_64-" + $attempt)
+            and .workflow_run.id == ($run | tonumber) and .workflow_run.head_sha == $sha
+            and .workflow_run.repository_id == 1500105818 and .workflow_run.head_repository_id == 1500105818' <<<"$asset"
+          if [[ $(jq -r .expired <<<"$asset") == true ]] || ! gh api "$repo/actions/artifacts/$INTEL_ARTIFACT/zip" > "$RUNNER_TEMP/zincar-predecessor.zip"; then
+            echo "::notice::Pinned artifact expired or download unavailable; keeping full source verification."
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+
+      - name: Verify Intel installation receipt rules
         if: env.CI_TARGET == 'macos-x86_64'
         working-directory: cold-source
         run: |
           python -I -B tests/ci_intel_reuse_test.py
           python -I -B tests/ci_intel_live_install_test.py
-          python -I -B tests/ci_intel_reuse.py cold
+
+      - name: Intel cold source bootstrap and independent verification
+        id: intel-cold-proof
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && steps.intel-predecessor.outputs.ready != 'true' }}
+        working-directory: cold-source
+        run: python -I -B tests/ci_intel_reuse.py cold
 
       - name: Select the optional frozen-anchor pilot
         id: anchor-pilot
@@ -293,7 +350,7 @@ jobs:
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
 
       - name: Intel installation and live verification, native core, CLI and JIT
-        if: env.CI_TARGET == 'macos-x86_64'
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && steps.intel-predecessor.outputs.ready != 'true' }}
         working-directory: installed-source
         env:
           ZINCAR_INTEL_INSTALL_ROUTE: ${{ github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.intel_install == 'receipt' && 'receipt' || 'source' }}
@@ -318,6 +375,18 @@ jobs:
           path: strict-source
           persist-credentials: false
 
+      - name: Verified Intel predecessor, strict tests and clean installed acceptance
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && steps.intel-predecessor.outputs.ready == 'true' }}
+        working-directory: cold-source
+        env:
+          PINNED_ARCHIVE: ${{ needs.scope.outputs.intel_archive }}
+          PINNED_MANIFEST: ${{ needs.scope.outputs.intel_manifest }}
+        run: >-
+          python -I -B tools/ci_fast_posix.py
+          --archive "$RUNNER_TEMP/zincar-predecessor.zip"
+          --archive-sha256 "$PINNED_ARCHIVE" --manifest-sha256 "$PINNED_MANIFEST"
+          --strict-root ../strict-source --installed-root ../installed-source
+
       - name: Full test suite and trust chain
         if: ${{ runner.os != 'Windows' && env.CI_TARGET != 'macos-x86_64' }}
         working-directory: strict-source
@@ -326,7 +395,7 @@ jobs:
           ./bin/zincar test -j 4 --trust --strict
 
       - name: Full Intel test suite and independent trust chain
-        if: env.CI_TARGET == 'macos-x86_64'
+        if: ${{ env.CI_TARGET == 'macos-x86_64' && steps.intel-predecessor.outputs.ready != 'true' }}
         working-directory: strict-source
         env:
           ZINCAR_INTEL_COLD_MANIFEST: ${{ steps.intel-cold-proof.outputs.manifest_sha256 }}
@@ -620,6 +689,9 @@ jobs:
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.macos_x64 != 'skip') }}
     runs-on: macos-15-intel
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 80
     env:
       CI_TARGET: macos-x86_64
