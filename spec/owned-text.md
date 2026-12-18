@@ -65,8 +65,16 @@ callee cannot append, swap storage, copy the binding, return the owner or
 its scoped byte view, capture the parameter in a defer, or pass it to FFI.
 The caller can mutate its owner again once the call completes.
 
+A direct `let snapshot = original` can retain a snapshot of a Text
+constructed in the same function. The snapshot starts with the same bytes
+and may be returned just like the original. Appending to a shared value
+detaches it without changing its other owners. If allocation fails, no
+owner's bytes or length change. A received snapshot can be read, appended
+to, or transferred again; it cannot itself be the source of a new copy
+in this stage.
+
 This is not yet a general value type for fields, generic containers,
-copying, named text slicing, normalization, or C ABI. A scoped view of
+named text slicing, normalization, or C ABI. A scoped view of
 Text is an ordinary byte view and a byte subrange need not be valid UTF-8.
 
 ## Streaming into Text without a second copy
@@ -77,8 +85,11 @@ payload or allocating. The previous Text contents become ordinary bytes,
 and that buffer can be cleared and refilled. The owners keep their respective
 capacity limits. Either transferred capacity exceeding a ceiling returns
 `-34`; malformed incoming UTF-8 returns `-84`. On either error, both
-owners remain unchanged. The byte source must be a named local owner,
-not a borrowed buffer.
+owners remain unchanged. A statically known snapshot or its prepared origin
+cannot be used in a raw swap. If a function-returned Text holds such
+prepared backing at runtime, the swap returns `-22` and leaves both
+owners unchanged. The byte source must be a named local owner, not a
+borrowed buffer.
 
 [text-lines](../examples/text-lines.zcr) uses this after its growing line
 reader to validate UTF-8 from stdin, preserving LF, CRLF, embedded NUL,

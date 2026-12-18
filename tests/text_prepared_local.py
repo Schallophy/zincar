@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin" / "zincar"
 TRACE = ROOT / "ir" / "test_memory_events.py"
 LOCAL = Path("tests/fixtures/text-prepared-local.zcr")
+RETURNED = Path("tests/fixtures/text-returned-snapshot.zcr")
 RAW = Path("tests/fixtures/text-swap.zcr")
 
 
@@ -33,7 +34,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         return json.loads(events)
 
     for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-        for source, want in ((LOCAL, 0), (RAW, 42)):
+        for source, want in ((LOCAL, 0), (RETURNED, 0), (RAW, 42)):
             exe = build(source.stem + suffix, source, *flags)
             assert not run([exe], want=want)
         assert trace(LOCAL, flags) == [
@@ -45,6 +46,16 @@ def exercise(compiler, root, target, work, *, build, env=None):
         assert trace(LOCAL, flags, want=7, oom_args=("--oom-size", "22", "--oom-match", "2")) == [
             ["alloc", 19], ["alloc", 22], ["free", 19], ["oom", 22], ["free", 22],
         ]
+        assert trace(RETURNED, flags) == [
+            ["alloc", 17], ["alloc", 18], ["free", 17], ["alloc", 1],
+            ["alloc", 1], ["alloc", 1], ["alloc", 19], ["free", 19],
+            ["alloc", 19], ["free", 19], ["alloc", 19], ["alloc", 19],
+            ["free", 19], ["free", 19], ["free", 1], ["free", 1],
+            ["free", 1], ["free", 18],
+        ]
+        assert trace(RETURNED, flags, want=7, oom_args=("--oom-size", "18")) == [
+            ["alloc", 17], ["oom", 18], ["free", 17],
+        ]
         assert trace(RAW, flags, want=42) == [
             ["alloc", 1], ["alloc", 3], ["free", 1], ["free", 3],
         ]
@@ -55,26 +66,26 @@ def exercise(compiler, root, target, work, *, build, env=None):
         ("fn make() Text { let a = text(); return a; }"
          " fn main() i64 { let a = make(); let copy = a; return text_len(copy); }",
          "copy requires a locally prepared Text origin"),
-        ("fn f() Text { let a = text(); let copy = a; return copy; }"
-         " fn main() i64 { let a = f(); return text_len(a); }",
-         "cannot return a locally prepared Text"),
+        ("fn f(t: Text) Text { return t; }"
+         " fn main() i64 { let x = text(); let y = f(x); return text_len(y); }",
+         "cannot return a read-only Text parameter"),
         ("fn main() i64 { let a = text(); let b = a; let raw = owned_bytes();"
          " return text_swap_bytes(b, raw); }",
          "cannot swap locally prepared Text with raw bytes"),
         ("fn main() i64 { let a = text(); if (1) { let b = a; return text_len(b); } return 0; }",
          "require a direct safe function body statement"),
         ('import "std:result";\n'
-         "fn f() result::Result<Text,i64> { let a = text(); let b = a;"
-         " return result::Result<Text,i64>.Ok(b); }"
-         " fn main() i64 { match (f()) { case Ok(t) { return text_len(t); }"
+         "fn f(t: Text) result::Result<Text,i64> {"
+         " return result::Result<Text,i64>.Ok(t); }"
+         " fn main() i64 { let x = text(); match (f(x)) { case Ok(t) { return text_len(t); }"
          " case Err(e) { return e; } } return 0; }",
-         "cannot return a locally prepared Text"),
+         "cannot return a read-only Text parameter"),
     ]):
         path = work / f"text-prepared-reject-{index}.zcr"
         path.write_text(source + "\n", encoding="utf-8")
         ir = emit_ir(path, ())
         assert ir.returncode != 0 and diag.encode() in ir.stderr, ir
-    print("PASS: local prepared Text and legacy raw swap, native/IR, default/opt")
+    print("PASS: local and returned prepared Text and legacy raw swap, native/IR, default/opt")
 
 
 def main():
