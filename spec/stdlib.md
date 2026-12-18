@@ -371,8 +371,9 @@ use `file_write` for one transfer or `file_write_all` for the whole view.
 The compiler rejects copying, misuse of the open mode, reuse after close,
 and double close. A direct helper can borrow the File for the duration of a
 call with `mut File(read)` or `mut File(write)`; the caller keeps ownership.
-See [the File contract and
-examples](owned-file.md). Keep numeric descriptors for borrowed streams or
+Use a checked `Result<T,i64>` function and direct File call bindings with
+`?` to propagate exact errors with the same automatic cleanup. See
+[the File contract and examples](owned-file.md). Keep numeric descriptors for borrowed streams or
 [explicit raw handle ownership](raw-handle-authority.md).
 
 ### Runtime text as read-only bytes

@@ -1,6 +1,6 @@
 // Checked local files. The private slot holds an opened descriptor
 // or a negative errno, never a source-language integer value.
-fn gen_file_init(g, s, call, op) {
+fn gen_file_init(g, s, call, op, rt) {
     let line = n_line(s);
     owner_outer(g, line);
     if (!get64(g + 224)) { g_fail(g, line, "file owners require --safe"); }
@@ -13,8 +13,38 @@ fn gen_file_init(g, s, call, op) {
     // Compiler-only status bits: borrowed (4), writable (2), consumed (1).
     let ptr = owner_state(g, VT(slot), VN(slot), b2(op == 10, 0, 2));
     gen_file_open(g, ptr, call, op);
+    if (rt) { file_prop_check(g, rt, owner_load(g, ptr, 0), line); }
     declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_FILE_TAG, ptr);
     owner_register(g, ptr, get64(g + DEFER_HEAD), -2, line);
+    return 0;
+}
+
+// In a checked binding, a File builtin returns its exact negative errno
+// through the same cleanup edge as Result propagation, not a temporary enum.
+fn file_prop_check(g, rt, value, line) {
+    let good = new_lab(g);
+    sc_guard(g, value, 14, owner_zero(g), good);
+    prop_fail(g, rt, 2, value, line);
+    emit_label(g, good);
+    return 0;
+}
+
+fn gen_file_try(g, s, e, op, rt) {
+    let line = n_line(s);
+    if (!enum_instance(rt) || enum_carrier(g, rt) != 2 || enum_type_argument(rt, 1) != 4) {
+        g_fail(g, line, "File ? requires a standard Result with i64 error");
+    }
+    defer_check_return(g, 0, rt, line);
+    if (op == 10 || op == 14 || op == 15) { return gen_file_init(g, s, e, op, rt); }
+    if (n_blob(s) && resolve_bound(g, n_blob(s)) != 4) {
+        g_fail(g, line, "File ? binding annotation must be i64");
+    }
+    var value = 0;
+    if (op == 18) { value = gen_file_release(g, e, 1); }
+    else { value = gen_file_call(g, e, op); }
+    file_prop_check(g, rt, value, line);
+    own_set(g, VN(value));
+    declare(g, n_name(s), n_namelen(s), VT(value), VN(value), 0, 4, 0, 0);
     return 0;
 }
 
