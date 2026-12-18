@@ -123,6 +123,8 @@ if not exist "%tools%zincar-as.exe" goto missing
 exit /b %errorlevel%
 :build
 if not defined safety set "flags=%flags% --safe"
+rem cmd's MOVE and DEL need native separators for output and sidecar paths.
+set "out=%out:/=\%"
 if not defined cabi if not defined report if exist "%out%\" goto usage
 rem Use the toolchain repository/kit library, not the project directory.
 for %%I in ("%~dp0..\lib") do set "stdlib=%%~fI"

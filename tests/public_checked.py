@@ -10,8 +10,13 @@ ROOT = Path(__file__).resolve().parents[1]
 def exercise(root, cli, work, env=None):
     windows = os.name == "nt"
 
+    def relative(path):
+        # Resolve existing directories: Windows may spell the same install
+        # root differently in GetTempPath and the command's checkout path.
+        return (path.parent.resolve(strict=True) / path.name).relative_to(root.resolve(strict=True))
+
     def arg(path):
-        return path.relative_to(root).as_posix() if windows else path
+        return relative(path).as_posix() if windows else path
 
     def invoke(verb, source, *options):
         return subprocess.run([*cli, verb, arg(source), *options], cwd=root, env=env,
@@ -32,6 +37,15 @@ def exercise(root, cli, work, env=None):
     raw = invoke("build", naked, *output, "--raw")
     assert raw.returncode == 0 and not raw.stderr, raw
     before = snapshot()
+    if windows:
+        # Keep the input and first -o in slash spelling. Paths contain
+        # spaces; a repeated build using cmd's native output spelling must
+        # hit the same executable and cache sidecar.
+        assert " " in str(relative(image))
+        native_spelling = invoke("build", naked, "-o", str(relative(image)), "--raw")
+        assert native_spelling.returncode == 0 and not native_spelling.stderr, native_spelling
+        assert b"is up to date" in native_spelling.stdout, native_spelling
+        assert snapshot() == before
     for mode in ((), ("--safe",)):
         checked = invoke("build", naked, *output, *mode)
         assert checked.returncode == 1 and b"requires an unsafe context" in checked.stderr, checked
