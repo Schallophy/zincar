@@ -36,19 +36,7 @@ At capacity 4096, raw requests 4096 and prepared requests 4112 bytes (two pages
 on a 4096-byte-page system). Capacities 4095, 4096, 4097 and 16384 are exercised.
 These sizes describe mapping requests and page rounding, not RSS.
 
-## Production follow-up
-
-Integrate only through a compiler-proven prepared path. All consumers that
-can receive a prepared descriptor (including reserve, cleanup, returns, and
-transfer) must classify it consistently, or the boundary must reject it.
-Returning a prepared mapping to ordinary bytes needs an explicit disposition
-rather than leaking the tag into ordinary capacity arithmetic. Add compiler
-lowering and tests for prepare failure propagation, retention through
-calls/cleanup, and mutation of shared values before exposing copy syntax.
-Retain the existing zero-allocation raw adoption and four-word Text /
-40-byte Result carrier.
-
-## Narrow compiler prototype
+## Local copies and ownership transfer
 
 The compiler now lowers the same private protocol directly to IR for a
 direct-body `let copy = original` whose origin is a direct local
@@ -59,17 +47,26 @@ No public constructor takes a storage-mode argument, and no hidden allocation
 takes place at the copy. Empty snapshots do not allocate. Appending validates
 UTF-8 before growth/detach; a failed detach retains both old views.
 
-Only existing nonescaping read-only loans cross a call boundary. The prototype
-rejects copying a Text parameter, any function/Result-returned Text origin,
-nested/mutable/annotated copy bindings, returning a prepared owner (including
-Result payload), and raw swap of a prepared owner. No-copy constructors, raw
-byte mappings, existing no-copy Text returns, and legacy swaps use their old
-paths. There is no general copy, move, snapshot return, or mutable Text loan.
+Returning a named prepared owner moves its descriptor, whether returned as
+`Text` or as `Result<Text,E>.Ok`. The source slot is emptied before the
+callee's cleanup, so it does not release the moved reference. The receiving
+function automatically releases it on local cleanup, including on error. Its
+append and cleanup paths classify raw and prepared storage by the private
+capacity tag; the tag never becomes the capacity of an ordinary byte owner.
+An empty value needs no header or mapping.
+
+A raw swap still works on truly raw Text storage. A statically prepared
+owner is rejected at compile time; a received owner with prepared backing
+returns `-22` before changing either buffer. Copying a borrowed parameter
+or a received owner remains unsupported, as do nested/mutable/annotated
+copy bindings, a mutable Text loan, and general value semantics for
+fields, generic containers, and FFI.
 
 Linux runtime validation: `python3 -I -B tests/text_prepared_local.py`. This
 runs public `zincar build` and binaries, plain and optimized, plus traced IR
 for the same cases. It checks first allocation and within-capacity detach
 (with deterministic injected OOM), unique reuse, reverse owner cleanup,
-ordinary helper loans, early `?`/defer cleanup, and 4096 vs 4112-byte exact
+ordinary helper loans, direct and fallible snapshot transfer, early `?`/defer
+cleanup, and 4096 vs 4112-byte exact
 mapping requests. The separately compiled staging module remains the test of
 the general raw/prepared transition algorithm, not a linked runtime helper.

@@ -1,0 +1,102 @@
+import "std:result";
+
+var note: i64 = 0;
+fn mark(value: i64) i64 { note = note + value; return 0; }
+
+fn first_is(t: Text, want: i64) i64 {
+    return first_view(text_view(t), want);
+}
+
+fn first_view(bytes: scoped []u8, want: i64) i64 {
+    if (len(bytes) == 0) { return 0; }
+    if (bytes[0] == want) { return 1; }
+    return 0;
+}
+
+fn make() Text {
+    let original = text(16);
+    if (text_append(original, "A") != 0) { return original; }
+    let snapshot = original;
+    defer mark(1);
+    return snapshot;
+}
+
+fn raw_text() Text {
+    let t = text(16);
+    if (text_append(t, "R") != 0) { return t; }
+    return t;
+}
+
+fn empty_snapshot() Text {
+    let t = text();
+    let snapshot = t;
+    return snapshot;
+}
+
+fn result_make(mode: i64) result::Result<Text,i64> {
+    let t = text();
+    let rc = text_append(t, "猫");
+    if (rc != 0) { return result::Result<Text,i64>.Err(rc); }
+    let snapshot = t;
+    defer mark(2);
+    if (mode) { return result::Result<Text,i64>.Err(-73); }
+    return result::Result<Text,i64>.Ok(snapshot);
+}
+
+fn forward(mode: i64) result::Result<Text,i64> {
+    let value = result_make(mode)?;
+    defer mark(4);
+    return result::Result<Text,i64>.Ok(value);
+}
+
+fn scalar(mode: i64) result::Result<i64,i64> {
+    let value = forward(mode)?;
+    return result::Result<i64,i64>.Ok(text_len(value));
+}
+
+fn early() result::Result<i64,i64> {
+    let t = forward(0)?;
+    defer mark(8);
+    if (!first_is(t, 231)) { return result::Result<i64,i64>.Err(-1); }
+    let never = scalar(1)?;
+    return result::Result<i64,i64>.Ok(never);
+}
+
+fn main() i64 {
+    let t = make();
+    // Its original owner and producer frame are gone.
+    if (note != 1 || !first_is(t, 65) || text_len(t) != 1) { return 1; }
+    let rc = text_append(t, "B");
+    if (rc == -12 && first_is(t, 65) && text_len(t) == 1) { return 7; }
+    if (rc != 0 || text_len(t) != 2 || !first_is(t, 65)) { return 2; }
+    let raw = raw_text();
+    let bytes = owned_bytes(16);
+    let marker: []u8 = "N";
+    if (bytes_append(bytes, marker) != 0) { return 3; }
+    // A returned prepared mapping must not cross into Bytes, and failure
+    // must preserve both descriptors and payloads.
+    if (text_swap_bytes(t, bytes) != -22 || bytes_read(bytes, 0) != 78 ||
+        text_len(t) != 2 || !first_is(t, 65)) { return 4; }
+    // The same runtime carrier received a genuinely raw mapping here.
+    if (text_swap_bytes(raw, bytes) != 0 || !first_is(raw, 78) ||
+        bytes_read(bytes, 0) != 82) { return 5; }
+    let small = owned_bytes(0);
+    if (text_swap_bytes(raw, small) != -34 || !first_is(raw, 78) ||
+        bytes_len(small) != 0) { return 14; }
+    let empty = empty_snapshot();
+    if (text_len(empty) != 0 || text_append(empty, "Z") != 0 ||
+        !first_is(empty, 90)) { return 6; }
+    match (forward(0)) {
+        case Err(e) { return 9; }
+        case Ok(s) { if (text_len(s) != 3 || !first_is(s, 231)) { return 10; } }
+    }
+    match (forward(0)) {
+        case Err(e) { return 11; }
+        case Ok(_) { }
+    }
+    match (early()) {
+        case Ok(v) { return 12; }
+        case Err(e) { if (e != -73 || note != 29) { return 13; } }
+    }
+    return 0;
+}
