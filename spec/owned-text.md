@@ -94,9 +94,9 @@ local resources still clean up. The enclosing success type may be Text
 or an existing scalar. Scalar Result propagation into an owning Text
 result is also supported.
 
-The owning carrier cannot be passed, stored, matched as an ordinary
-copyable enum, or discarded. This is a return-and-consume mechanism,
-not general owning enum fields. See
+The owning carrier cannot be passed, stored as an ordinary copyable enum,
+or implicitly discarded. This is a return-and-consume mechanism, not
+general owning enum fields. See
 [text-prefix-result](../examples/text-prefix-result.zcr) for a complete
 script that writes nothing if validation fails.
 
@@ -104,3 +104,19 @@ A wrapper may also return a direct call with the identical owning result
 type: `return make(...)`. The callee writes the result into the caller's
 destination without creating an intermediate result slot. The wrapper's
 cleanup and defers still run; this does not promise a tail call.
+
+### Consuming match
+
+`match (make(...))` evaluates a direct owning Result call once and requires
+both `Ok` and `Err` arms. `Ok(value)` binds a Text owner visible only in
+that arm; `Ok(_)` discards it with the same cleanup. The Err arm receives
+only the scalar error and owns no Text. There is no payload copy.
+
+The successful arm's allocation is released on fallthrough, return,
+checked error propagation, or a break/continue that leaves that arm.
+A jump within the arm (for example a break from an inner loop or switch)
+does not release it. A return that transfers the owner to the caller
+empties the local owner before cleanup. Arm cleanup precedes outer
+function defers; nested arms release in reverse entry order. This is
+available in ordinary safe non-generic functions including `main`;
+C export bodies and functions returning `f64` are not supported.

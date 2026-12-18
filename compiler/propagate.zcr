@@ -4,6 +4,8 @@ const PROP_ENTRY = DEFER_STATE_BYTES;
 const PROP_STATE_BYTES = PROP_ENTRY + 8;
 const BORROW_ENTRY = PROP_STATE_BYTES;
 const BORROW_STATE_BYTES = BORROW_ENTRY + 8 + VARS_MAX * 8;
+const MATCH_OWNER_HEAD = BORROW_STATE_BYTES;
+const CODEGEN_STATE_BYTES = MATCH_OWNER_HEAD + 8;
 
 fn prop_reset(g, f) {
     put64(g + PROP_ENTRY, n_kind(f) != 2 || name_is(n_name(f), n_namelen(f), "main", 4));
@@ -149,4 +151,96 @@ fn gen_text_try(g, s, ty, rt) {
     let payload = own_bin(g, 1, src, vnew(g, 0, 8));
     let owner = owner_state(g, VT(payload), VN(payload), 0);
     return owner_bind_storage(g, s, owner, OWN_TEXT_TAG);
+}
+
+// A match payload belongs to its arm, not to the entire function. These
+// compile-time nodes record the control-stack depth at arm entry; nested
+// loops/switches push their own targets and do not drop an enclosing arm.
+fn match_owner_push(g, ptr) {
+    let node = halloc(GH(g), 24);
+    put64(node, get64(g + MATCH_OWNER_HEAD));
+    put64(node + 8, ptr);
+    put64(node + 16, get64(g + 80));
+    put64(g + MATCH_OWNER_HEAD, node);
+    return node;
+}
+
+fn match_owner_leave(g, target_depth) {
+    var node = get64(g + MATCH_OWNER_HEAD);
+    while (node && get64(node + 16) >= target_depth) {
+        owner_dispose(g, get64(node + 8));
+        node = get64(node);
+    }
+    return 0;
+}
+
+fn text_match_parts(g, s, tc) {
+    let decl = struct_by_id(g, enum_decl_id(tc));
+    let first = n_sib(n_child(s));
+    var second = 0;
+    if (first) { second = n_sib(first); }
+    if (!second || n_sib(second)) {
+        g_fail(g, n_line(s), "Text match requires both Ok and Err arms");
+    }
+    put64(first + 48, find_variant(g, decl, first));
+    put64(second + 48, find_variant(g, decl, second));
+    return first;
+}
+
+fn gen_text_match_arm(g, arm, base, tc) {
+    let saved = get64(g + MATCH_OWNER_HEAD);
+    let name = n_child(arm);
+    let ignore = name_is(n_name(name), n_namelen(name), "_", 1);
+    scope_enter(g);
+    if (name_is(n_name(arm), n_namelen(arm), "Ok", 2)) {
+        let payload = own_bin(g, 1, base, vnew(g, 0, 8));
+        let owner = owner_state(g, VT(payload), VN(payload), 0);
+        match_owner_push(g, owner);
+        if (!ignore) {
+            declare(g, n_name(name), n_namelen(name), 0, 0, 0, 0, OWN_TEXT_TAG, owner);
+        }
+        gen_stmt(g, n_blob(arm));
+        if (!terminated(g)) { owner_dispose(g, owner); }
+        put64(g + MATCH_OWNER_HEAD, saved);
+    } else {
+        if (!ignore) {
+            let error = enum_word(g, base, 8);
+            own_set(g, VN(error));
+            declare(g, n_name(name), n_namelen(name), VT(error), VN(error), 0,
+                    enum_type_argument(tc, 1), 0, 0);
+        }
+        gen_stmt(g, n_blob(arm));
+    }
+    scope_leave(g);
+    return 0;
+}
+
+fn gen_text_match(g, s, tc) {
+    let e = n_child(s);
+    let line = n_line(s);
+    if (n_kind(e) != 18 || enum_carrier(g, tc) != 2) {
+        g_fail(g, line, "Text match must consume a direct Result<Text,E> call");
+    }
+    if (get64(g + 136) || get64(g + 232) || get64(g + 288) || get64(g + 216) == LANG_F64) {
+        g_fail(g, line, "Text match requires an ordinary safe non-generic function without an f64 result");
+    }
+    let first = text_match_parts(g, s, tc);
+    let base = gen_call_sret(g, e, line, TEXT_RESULT_SLOT);
+    let tag = enum_word(g, base, 0);
+    let test = own_bin(g, 15, tag, vnew(g, 0, n_extra(n_extra(first))));
+    let a = new_lab(g);
+    let b = new_lab(g);
+    let done = new_lab(g);
+    emit_br(g, test, a, b);
+    emit_label(g, a);
+    gen_text_match_arm(g, first, base, tc);
+    let join = !terminated(g);
+    if (join) { emit_jump(g, done); }
+    emit_label(g, b);
+    gen_text_match_arm(g, n_sib(first), base, tc);
+    if (!terminated(g)) {
+        emit_jump(g, done);
+        emit_label(g, done);
+    } else if (join) { emit_label(g, done); }
+    return 0;
 }

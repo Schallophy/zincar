@@ -1,0 +1,119 @@
+import "std:result";
+
+var defers: i64 = 0;
+
+fn note(value: i64) i64 {
+    defers = defers + value;
+    return 0;
+}
+
+fn make(mode: i64) result::Result<Text,i64> {
+    let t = text();
+    if (mode != 0) { return result::Result<Text,i64>.Err(-84); }
+    if (text_append(t, "猫") != 0) { return result::Result<Text,i64>.Err(-12); }
+    return result::Result<Text,i64>.Ok(t);
+}
+
+fn lift(mode: i64) result::Result<Text,i64> {
+    defer note(1);
+    match (make(mode)) {
+        case Ok(t) { return result::Result<Text,i64>.Ok(t); }
+        case Err(e) { return result::Result<Text,i64>.Err(e); }
+    }
+}
+
+fn scalar(mode: i64) result::Result<i64,i64> {
+    if (mode) { return result::Result<i64,i64>.Err(-73); }
+    return result::Result<i64,i64>.Ok(2);
+}
+
+fn early(mode: i64) result::Result<i64,i64> {
+    defer note(2);
+    match (make(0)) {
+        case Ok(t) {
+            let value = scalar(mode)?;
+            return result::Result<i64,i64>.Ok(value + text_len(t));
+        }
+        case Err(e) { return result::Result<i64,i64>.Err(e); }
+    }
+}
+
+fn loop_exits() i64 {
+    var n = 0;
+    for (var i = 0; i < 6; i = i + 1) {
+        match (make(0)) {
+            case Err(e) { return 1; }
+            case Ok(a) {
+                var inside = 0;
+                while (inside < 2) {
+                    inside = inside + 1;
+                    if (inside == 1) { continue; }
+                    break;
+                }
+                if (text_len(a) != 3) { return 2; }
+                match (make(0)) {
+                    case Err(e) { return 3; }
+                    case Ok(b) {
+                        switch (i) {
+                            case 1 { break; }
+                            case 2 { continue; }
+                            default {}
+                        }
+                        if (i == 4) { break; }
+                        n = n + text_len(a) + text_len(b);
+                    }
+                }
+            }
+        }
+    }
+    return n;
+}
+
+// A leaked 1 MiB allocation on either the normal or continue path
+// exhausts the IR interpreter's 16 MiB arena in this loop.
+fn reserve_sample() result::Result<Text,i64> {
+    let raw = owned_bytes();
+    let t = text();
+    let rc = bytes_reserve(raw, 1048576);
+    if (rc != 0) { return result::Result<Text,i64>.Err(rc); }
+    let swap = text_swap_bytes(t, raw);
+    if (swap != 0) { return result::Result<Text,i64>.Err(swap); }
+    return result::Result<Text,i64>.Ok(t);
+}
+
+fn pressure() i64 {
+    for (var i = 0; i < 40; i = i + 1) {
+        match (reserve_sample()) {
+            case Ok(_) { if (i % 2 == 0) { continue; } }
+            case Err(e) { return e; }
+        }
+    }
+    return 0;
+}
+
+fn main() i64 {
+    if (loop_exits() != 18) { return 10; }
+    match (lift(0)) {
+        case Ok(t) { if (text_len(t) != 3) { return 11; } }
+        case Err(e) { return 12; }
+    }
+    match (lift(1)) {
+        case Err(e) { if (e != -84) { return 13; } }
+        case Ok(_) { return 14; }
+    }
+    match (make(0)) {
+        case Ok(_) {}
+        case Err(e) { return 15; }
+    }
+    match (early(0)) {
+        case Ok(n) { if (n != 5) { return 16; } }
+        case Err(e) { return 17; }
+    }
+    match (early(1)) {
+        case Err(e) { if (e != -73) { return 18; } }
+        case Ok(n) { return 19; }
+    }
+    if (defers != 6) { return 20; }
+    if (pressure() != 0) { return 21; }
+    return 42;
+}
