@@ -63,6 +63,8 @@ def windows_sources():
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,
+            Path("tests/fixtures/time_wall_now.zcr"), Path("tests/fixtures/time_wall_fake.zcr"),
+            Path("tests/fixtures/time_fake_wall_clock.zcr"), Path("tests/fixtures/time_wall_decode.zcr"),
             FIXTURES / "line-reader.zcr", LINE_FILTER,
             LINE_READER_EXAMPLES / "jsonl-transform.zcr",
             GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE)
@@ -234,6 +236,9 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             compiler = root / ".build/test/zincar1"
         exercise("time_timestamp.py")(compiler, root, target, work, UTC_TIMESTAMP, build=build, env=env)
         passed("std-time-timestamp (native and interpreted, default and opt)")
+        exercise("time_wall.py")(compiler, root, target, work, build=build, env=env,
+                                 relative_output=(lambda p: checkout_output(root, p)) if windows else (lambda p: p))
+        passed("std-wall-time")
         exercise("argv_view.py")(compiler, root, target, work, build=build,
                                  cli=cli if source_installed else None, env=env)
         passed("scoped-argv-bytes")

@@ -1,5 +1,6 @@
 """Linux and macOS LLVM std:time runtime test: default and --opt, executing the artifacts."""
 from pathlib import Path
+import platform
 import runpy
 import subprocess
 import sys
@@ -13,10 +14,15 @@ def main():
     cli = ROOT / "bin/zincar"
     fixture = "tests/fixtures/time.zcr"
     duration = runpy.run_path(str(ROOT / "tests/time_duration.py"))
-    target = {"linux": "linux-x86_64", "darwin": "macos-aarch64"}[sys.platform]
+    wall = runpy.run_path(str(ROOT / "tests/time_wall.py"))
+    host = (sys.platform, platform.machine())
+    target = {("linux", "x86_64"): "linux-x86_64",
+              ("darwin", "arm64"): "macos-aarch64",
+              ("darwin", "x86_64"): "macos-x86_64"}[host]
     with TemporaryDirectory(prefix="time-llvm-") as directory:
         work = Path(directory)
         real, fake = duration["sources"](ROOT, work)
+        wall_fake = wall["sources"](ROOT, work)
         for name, flags in (("time-llvm", ()), ("time-llvm-opt", ("--opt",))):
             exe = work / name
             cmd = [str(cli), "build", fixture, "--safe", "--target=" + target,
@@ -38,6 +44,14 @@ def main():
             subprocess.run(cmd, cwd=ROOT, check=True, timeout=120)
             duration["run"]([exe], work, None, False)
             print(f"STD TIME LLVM PASS: {name} time_timestamp.zcr", flush=True)
+            cmd[2] = "tests/fixtures/time_wall_now.zcr"
+            subprocess.run(cmd, cwd=ROOT, check=True, timeout=120)
+            wall["check_clock"]([exe], work)
+            cmd[2] = str(wall_fake)
+            subprocess.run(cmd, cwd=ROOT, check=True, timeout=120)
+            if wall["run"]([exe], work, None, data=wall["SAMPLES"]):
+                raise AssertionError(("unexpected fake clock LLVM output", name))
+            print(f"STD TIME LLVM PASS: {name} realtime and injected clock", flush=True)
     return 0
 
 
