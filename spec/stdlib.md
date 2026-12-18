@@ -219,6 +219,7 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/env.zcr` | 96 | environment: count / get / has; borrowed and read-only |
 | `lib/writer.zcr` | 176 | buffered output into a caller-owned []u8 block |
 | `lib/proc.zcr` | 31 | process helpers |
+| `lib/process.zcr` | — | [synchronous subprocesses](subprocess.md) (`std:process`, POSIX) |
 | `lib/tool.zcr` | 289 | test/tool helpers |
 
 The 17 in `rt`: `zcr_strlen` `zcr_write_n` `zcr_print` `zcr_eprint` `zcr_eprintln`

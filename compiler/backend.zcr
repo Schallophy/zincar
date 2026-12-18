@@ -299,6 +299,7 @@ fn sys_num_of(h, p) {
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return tsel(is_macos(h), 0x20000E6, 7); }
     if (zcr_strcmp(sdata(p), "open_dir") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
     if (zcr_strcmp(sdata(p), "realtime") == 0) { return tsel(is_macos(h), 33554960, 228); }
+    if (zcr_strcmp(sdata(p), "set_cloexec") == 0) { return tsel(is_macos(h), 0x2000196, 72); }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -370,6 +371,7 @@ fn sys_num(p) {
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return 7; }
     if (zcr_strcmp(sdata(p), "open_dir") == 0) { return 2; }
     if (zcr_strcmp(sdata(p), "realtime") == 0) { return 228; }
+    if (zcr_strcmp(sdata(p), "set_cloexec") == 0) { return 72; }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -1008,6 +1010,9 @@ fn e_inst(g, f, x) {
         // on the kernel: it may just be ignored, or it may be EACCES.
         if (is_macos(h) && zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
             bol(g, "mov rdx, 0");
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "set_cloexec") == 0) {
+            bo(g, "    mov esi, 2\n    mov edx, 1\n");
         }
         let sleep = zcr_strcmp(sdata(i_f1(x)), "sleep_ms") == 0;
         var done = 0;

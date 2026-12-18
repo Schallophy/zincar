@@ -617,6 +617,15 @@ fn am_linux_syscall(g, f, x, nx, rg) {
         am_linux_end_sys(g, x, nx, rg);
         return 0;
     }
+    if (zcr_strcmp(p, "set_cloexec") == 0) {
+        let ap = i_argp(x);
+        if (rg) { am_ldop(g, "x0", get64(ap), get64(ap + 8)); }
+        else { am_ldv(g, "x0", get64(ap), get64(ap + 8)); }
+        bo(g, "    mov x1, #2\n    mov x2, #1\n");
+        am_linux_sys(g, 25);
+        am_linux_end_sys(g, x, nx, rg);
+        return 0;
+    }
     var n = am_linux_number(p);
     if (n == 0) {
         zcr_eprint("Backend error: syscall ");
@@ -796,10 +805,14 @@ fn am_sys_num(p) {
     if (zcr_strcmp(sdata(p), "open_dir") == 0) { return 5; }
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return 230; }
     if (zcr_strcmp(sdata(p), "realtime") == 0) { return 528; }
+    if (zcr_strcmp(sdata(p), "set_cloexec") == 0) { return 406; }
     return 0 - 1;
 }
 
 fn am_sys_trap(g, x) {
+    if (zcr_strcmp(sdata(i_f1(x)), "set_cloexec") == 0) {
+        bo(g, "    mov x1, #2\n    mov x2, #1\n");
+    }
     if (zcr_strcmp(sdata(i_f1(x)), "open") == 0 && i_nargs(x) < 3) {
         aml(g, "mov x2, #0");
     }
