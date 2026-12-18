@@ -46,7 +46,7 @@ fn prop_types(g, s, ty, rt) {
     return carrier;
 }
 
-fn prop_fail(g, rt, carrier, src, line) {
+fn prop_fail(g, rt, carrier, error, line) {
     let dst = vnew(g, 2, 0);
     var tag = 0;
     if (carrier == 1) { tag = prop_tag(g, rt, "None", 4, line); }
@@ -56,7 +56,7 @@ fn prop_fail(g, rt, carrier, src, line) {
     if (!is_text_result(rt)) { size = type_size(g, rt, line); }
     for (var off = 8; off < size; off = off + 8) {
         var value = vnew(g, 0, 0);
-        if (carrier == 2 && off == 8) { value = enum_word(g, src, off); }
+        if (carrier == 2 && off == 8) { value = error; }
         emit_store(g, dst, off, value, 8);
     }
     route_return(g, vnew(g, 0, 0));
@@ -69,8 +69,12 @@ fn gen_try_binding(g, s) {
         g_fail(g, line, "? requires a checked ordinary non-main function outside unsafe");
     }
     let e = n_child(s);
-    let ty = expr_type(g, e);
     let rt = get64(g + 216);
+    if (n_kind(e) == 18) {
+        let op = owner_op(n_name(e), n_namelen(e));
+        if (op >= 10 && op <= 18 && op != 13) { return gen_file_try(g, s, e, op, rt); }
+    }
+    let ty = expr_type(g, e);
     let carrier = prop_types(g, s, ty, rt);
     if (is_text_result(ty)) { return gen_text_try(g, s, ty, rt); }
     let frame = expr_frame(g, e);
@@ -84,7 +88,9 @@ fn gen_try_binding(g, s) {
     let bad = new_lab(g);
     emit_br(g, vnew(g, 1, check), good, bad);
     emit_label(g, bad);
-    prop_fail(g, rt, carrier, src, line);
+    var error = owner_zero(g);
+    if (carrier == 2) { error = enum_word(g, src, 8); }
+    prop_fail(g, rt, carrier, error, line);
     emit_label(g, good);
     let value = enum_word(g, src, 8);
     own_set(g, VN(value));
@@ -146,10 +152,10 @@ fn gen_text_try(g, s, ty, rt) {
     let check = own_bin(g, 15, enum_word(g, src, 0), vnew(g, 0, prop_tag(g, ty, "Ok", 2, line)));
     emit_br(g, check, good, bad);
     emit_label(g, bad);
-    prop_fail(g, rt, 2, src, line);
+    prop_fail(g, rt, 2, enum_word(g, src, 8), line);
     emit_label(g, good);
     let payload = own_bin(g, 1, src, vnew(g, 0, 8));
-    let owner = owner_state(g, VT(payload), VN(payload), 0);
+    let owner = owner_state(g, VT(payload), VN(payload), OWN_TEXT_RETURNED);
     return owner_bind_storage(g, s, owner, OWN_TEXT_TAG);
 }
 
@@ -194,7 +200,7 @@ fn gen_text_match_arm(g, arm, base, tc) {
     scope_enter(g);
     if (name_is(n_name(arm), n_namelen(arm), "Ok", 2)) {
         let payload = own_bin(g, 1, base, vnew(g, 0, 8));
-        let owner = owner_state(g, VT(payload), VN(payload), 0);
+        let owner = owner_state(g, VT(payload), VN(payload), OWN_TEXT_RETURNED);
         match_owner_push(g, owner);
         if (!ignore) {
             declare(g, n_name(name), n_namelen(name), 0, 0, 0, 0, OWN_TEXT_TAG, owner);
