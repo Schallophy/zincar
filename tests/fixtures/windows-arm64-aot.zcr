@@ -12,7 +12,7 @@ fn plus(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64, 
 fn main() i64 {
     let p = Pair { left: 21, right: 34 };
     if (plus(1,2,3,4,5,6,7,8,9,10) != p.left + p.right) { return 61; }
-    if (args::count() != 5) { return 62; }
+    if (args::count() != 6) { return 62; }
     unsafe {
         let buf = alloc(131072);
         if (get8(args::get(1)) != 0) { return 63; }
@@ -33,6 +33,15 @@ fn main() i64 {
         if (second < 0) { return 69; }
         if (sys_write(second, "second", 6) != 6) { return 75; }
         if (sys_close(second) != 0) { return 76; }
+        let meta = alloc(32);
+        if (sys_stat(path, meta) != 0 || (get64(meta) & 61440) != 32768 ||
+            get64(meta + 8) != 11) { return 78; }
+        if (get64(meta + 16) < 0 || get64(meta + 24) < 0 ||
+            get64(meta + 24) >= 1000000000) { return 79; }
+        let scratch = args::get(5);
+        let temporary = sys_create(scratch, 384);
+        if (temporary < 0 || sys_close(temporary) != 0 || sys_unlink(scratch) != 0) { return 80; }
+        if (sys_stat(scratch, meta) != -2 || sys_unlink(scratch) != -2) { return 81; }
         let app = sys_open_append(args::get(4), 384);
         if (app < 0 || sys_write(app, "append", 6) != 6 || sys_close(app) != 0) { return 77; }
         let fd = sys_open(path, 0);

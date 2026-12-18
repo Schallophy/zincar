@@ -32,7 +32,8 @@ def build(out):
     asm = run([*driver, "emit-coff-asm", SOURCE, TARGET, "--safe"])
     assert asm.returncode == 0 and not asm.stderr, asm.stderr
     for pattern in (b".seh_proc ", b"bl zcr_stack_probe", b".equ ZCR_AOT, 1",
-                    b"adrp x9, .g2147483647", b"bl zcr_windows_mem_alloc"):
+                    b"adrp x9, .g2147483647", b"bl zcr_windows_mem_alloc",
+                    b"bl zcr_windows_stat", b"bl zcr_windows_unlink"):
         assert pattern in asm.stdout, pattern
     with tempfile.TemporaryDirectory() as tmp:
         fail = Path(tmp) / "unsupported.zcr"
@@ -52,15 +53,19 @@ def native(artifacts):
             check_pe(exe.read_bytes(), True)
             path = Path(tmp) / (name + " 文档.txt")
             append = Path(tmp) / (name + " 追加.txt")
+            scratch = Path(tmp) / (name + " 删除.txt")
             failures = {68: "create", 69: "append open", 73: "first write",
                         74: "first close", 75: "second write", 76: "second close",
-                        77: "append-only path"}
+                        77: "append-only path", 78: "stat kind or size",
+                        79: "stat timestamp", 80: "file removal",
+                        81: "missing file metadata/removal"}
             for pass_no in range(2):  # missing paths, then existing paths
-                result = run([exe, "", "测试", path, append])
+                result = run([exe, "", "测试", path, append, scratch])
                 assert (result.returncode, result.stdout, result.stderr) == (
                     42, b"firstsecond", b"arm64 ready"), (failures.get(result.returncode), result)
                 assert path.read_bytes() == b"firstsecond"  # each creation truncates
                 assert append.read_bytes() == b"append" * (pass_no + 1)  # each write appends
+                assert not scratch.exists()
     print("Windows ARM64 AOT native PASS: both outputs ran with stdout/stderr, UTF-8 argv and files")
 
 

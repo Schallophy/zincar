@@ -14,6 +14,7 @@ IMPORTS = {
         "ExitProcess", "GetCommandLineW", "VirtualAlloc", "VirtualFree", "LocalFree",
         "WideCharToMultiByte", "MultiByteToWideChar", "GetLastError",
         "GetStdHandle", "ReadFile", "WriteFile", "CreateFileW", "CloseHandle", "Sleep",
+        "GetFileAttributesExW", "DeleteFileW",
     ),
     "SHELL32": ("CommandLineToArgvW",),
 }

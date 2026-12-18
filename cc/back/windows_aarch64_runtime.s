@@ -274,6 +274,19 @@ zcr_windows_open_append:
     mov x1, #4
     b zcr_windows_open_mode
 
+zcr_windows_stat:
+    cbz x1, .Lstat_bad_buffer
+    mov x2, x1
+    mov x1, #5
+    b zcr_windows_open_mode
+.Lstat_bad_buffer:
+    mov x0, #-14
+    ret
+
+zcr_windows_unlink:
+    mov x1, #6
+    b zcr_windows_open_mode
+
 enter zcr_windows_mem_alloc
     cmp x0, #0
     b.le .Lalloc_invalid
@@ -319,9 +332,10 @@ enter zcr_windows_sleep_ms
 leave
 .endif
 
-enter zcr_windows_open_mode, 48
+enter zcr_windows_open_mode, 96
     str w1, [sp, #0]
     str x0, [sp, #8]
+    str x2, [sp, #40]     // stat destination (unused by ordinary opens)
     mov w0, #65001
     mov w1, #8            // MB_ERR_INVALID_CHARS
     ldr x2, [sp, #8]
@@ -354,6 +368,10 @@ enter zcr_windows_open_mode, 48
         b.eq .Lopen_create
         cmp w9, #4
         b.eq .Lopen_append
+        cmp w9, #5
+        b.eq .Lstat_call
+        cmp w9, #6
+        b.eq .Lunlink_call
     .endif
     mov w1, #0x80000000   // GENERIC_READ
     cbz w9, .Lopen_call
@@ -370,6 +388,50 @@ enter zcr_windows_open_mode, 48
 .Lopen_append:
     mov w1, #4            // FILE_APPEND_DATA, deliberately no FILE_WRITE_DATA
     mov w4, #4            // OPEN_ALWAYS (create or append)
+    b .Lopen_call
+.Lstat_call:
+    ldr x0, [sp, #24]
+    mov w1, #0           // GetFileExInfoStandard
+    add x2, sp, #48       // WIN32_FILE_ATTRIBUTE_DATA (36 bytes)
+    win_call GetFileAttributesExW
+    cbz w0, .Lopen_convert_error
+    ldr x10, [sp, #40]
+    ldr w9, [sp, #48]
+    tst w9, #16
+    mov x11, #33188       // regular file, synthetic 0644
+    mov x12, #16877       // directory, synthetic 0755
+    csel x11, x11, x12, eq
+    ldp w9, w12, [sp, #76]
+    orr x9, x12, x9, lsl #32
+    stp x11, x9, [x10]
+    ldr w9, [sp, #68]    // last-write FILETIME low word
+    ldr w12, [sp, #72]
+    orr x9, x9, x12, lsl #32
+    movz x11, #0x8000
+    movk x11, #0xd53e, lsl #16
+    movk x11, #0xb1de, lsl #32
+    movk x11, #0x019d, lsl #48
+    sub x9, x9, x11       // from Windows to Unix epoch (100 ns units)
+    movz x11, #0x9680
+    movk x11, #0x98, lsl #16
+    sdiv x12, x9, x11
+    msub x9, x12, x11, x9
+    cmp x9, #0
+    b.ge .Lstat_store_time
+    sub x12, x12, #1
+    add x9, x9, x11
+.Lstat_store_time:
+    mov x11, #100
+    mul x9, x9, x11
+    stp x12, x9, [x10, #16]
+    mov x0, #0
+    b .Lopen_free
+.Lunlink_call:
+    ldr x0, [sp, #24]
+    win_call DeleteFileW
+    cbz w0, .Lopen_convert_error
+    mov x0, #0
+    b .Lopen_free
 .endif
 .Lopen_call:
     ldr x0, [sp, #24]
