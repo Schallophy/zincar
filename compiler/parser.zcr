@@ -815,12 +815,19 @@ fn parse_binding(p, short) {
     return n;
 }
 
+// Keep the original parenthesized path and its diagnostics. An unwrapped
+// condition reserves its outer brace for the statement block.
+fn parse_condition(p, ctx) {
+    if (!eat_op(p, "(")) { return parse_bin(p, 1, 1); }
+    let cond = parse_expr(p);
+    need_op(p, ")", ctx);
+    return cond;
+}
+
 fn parse_if(p) {
     let kw = tk(p, 0);
     adv(p);
-    need_op(p, "(", "(if condition)");
-    let cond = parse_expr(p);
-    need_op(p, ")", "(if condition)");
+    let cond = parse_condition(p, "(if condition)");
     let then = parse_block(p);
 
     let n = nd_new(p, 7);
@@ -841,9 +848,7 @@ fn parse_if(p) {
 fn parse_while(p) {
     let kw = tk(p, 0);
     adv(p);
-    need_op(p, "(", "(while condition)");
-    let cond = parse_expr(p);
-    need_op(p, ")", "(while condition)");
+    let cond = parse_condition(p, "(while condition)");
     let body = parse_block(p);
 
     let n = nd_new(p, 8);
@@ -1239,7 +1244,7 @@ fn parse_stmt(p) {
 // itself). And the token limit of 65536 allows a shape like `((((…))))` that is 30000 levels deep —
 // that is, the stack hits a wall on **legal input**.
 //
-// The fix: the operators only consult one precedence table, and parse_bin(p, minp) only eats operators of precedence >= minp,
+// The fix: the operators only consult one precedence table, and parse_bin(p, minp, bare_cond) only eats operators of precedence >= minp,
 // recursing on the right operand with `minp = its own precedence + 1` (all of them are left-associative, hence +1).
 // The prefix operators are folded into parse_bin and the parenthesis branch calls parse_bin directly — **every layer of parentheses goes
 // from 11 frames down to 2** (parse_bin → parse_primary), so the depth is no longer limited by the stack, only by the token
@@ -1293,7 +1298,7 @@ fn mk_bin(p, op, a, b) {
 // parenthesis nesting** (parse_bin → parse_primary), and the chain of 11 calls disappears completely.
 //
 // The nodes are still allocated from the outside in (the same order as the recursive version), so the error position when the AST node pool runs out is unchanged.
-fn parse_bin(p, minp) {
+fn parse_bin(p, minp, bare_cond) {
     let i0 = get64(p + 16);
     var npre = 0;
     while (at_op(p, "-") || at_op(p, "!") || at_op(p, "~")) {
@@ -1303,7 +1308,7 @@ fn parse_bin(p, minp) {
 
     var node = 0;
     if (npre == 0) {
-        node = parse_primary(p);
+        node = parse_primary(p, bare_cond);
     } else {
         var prev = 0;                 // the previously allocated node (one level further out)
         var k = 0;
@@ -1320,7 +1325,7 @@ fn parse_bin(p, minp) {
             prev = un;
             k = k + 1;
         }
-        nd_child(prev, parse_primary(p));
+        nd_child(prev, parse_primary(p, bare_cond));
     }
 
     while (1) {
@@ -1329,12 +1334,12 @@ fn parse_bin(p, minp) {
             return node;
         }
         let op = adv(p);
-        node = mk_bin(p, op, node, parse_bin(p, pr + 1));
+        node = mk_bin(p, op, node, parse_bin(p, pr + 1, bare_cond));
     }
     return node;
 }
 
-fn parse_expr(p) { return parse_bin(p, 1); }
+fn parse_expr(p) { return parse_bin(p, 1, 0); }
 
 // A type name can also be a local. Require the complete constructor shape.
 fn enum_constructor_ahead(p) {
@@ -1385,7 +1390,7 @@ fn parse_record_value(p, t, tc) {
     while (1) {
         let field = named_node(p, AST_RECORD_FIELD, need_ident(p, "(record field)"));
         need_op(p, ":", "(record field value)");
-        nd_child(field, parse_bin(p, 1));
+        nd_child(field, parse_bin(p, 1, 0));
         nd_child(value, field);
         if (!eat_op(p, ",") || at_op(p, "}")) { break; }
     }
@@ -1393,7 +1398,7 @@ fn parse_record_value(p, t, tc) {
     return value;
 }
 
-fn parse_primary(p) {
+fn parse_primary(p, bare_cond) {
     let t = tk(p, 0);
     let k = tk_kind(t);
     var base = 0;
@@ -1413,7 +1418,7 @@ fn parse_primary(p) {
         base = n;
     } else if (k == 3 && tk_is_text(t, "mut") && tk_kind(tk(p, 1)) == 3) {
         let mt = adv(p);
-        let child = parse_primary(p);
+        let child = parse_primary(p, bare_cond);
         let b = nd_new(p, AST_BORROW_MUT);
         put64(b + 8, tk_line(mt));
         nd_child(b, child);
@@ -1427,7 +1432,7 @@ fn parse_primary(p) {
             kind = 39;
             name = need_ident(p, "(enum variant)");
         }
-        if (!tc && record_prefix(p)) {
+        if (!bare_cond && !tc && record_prefix(p)) {
             let record = type_base(p, t);
             if (!is_record(record)) {
                 param_error(p, t, "record constructor requires a known struct");
@@ -1441,7 +1446,7 @@ fn parse_primary(p) {
             nd_set_name(call, tk_ptr(name), tk_len(name));
             if (!at_op(p, ")")) {
                 while (1) {
-                    nd_child(call, parse_bin(p, 1));
+                    nd_child(call, parse_bin(p, 1, 0));
                     if (eat_op(p, ",") == 0 || at_op(p, ")")) {
                         break;
                     }
@@ -1477,7 +1482,7 @@ fn parse_primary(p) {
         base = n;
     } else if (at_op(p, "(")) {                    // parentheses: no node is built, it passes through
         adv(p);
-        base = parse_bin(p, 1);                    // one layer of parse_expr less
+        base = parse_bin(p, 1, 0);                    // one layer of parse_expr less
         need_op(p, ")", "(parenthesized expression)");
     } else {
         perr_begin(p, tk_line(t), tk_col(t));

@@ -264,6 +264,11 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                         cwd=work, env=env, capture_output=True, timeout=30)
                 assert (result.returncode, result.stdout, result.stderr) == (status, b"", b""), result
                 passed(name + " (native and interpreted)")
+        exercise("condition_parens.py")(
+            compiler, root, target, work, build=build, env=env,
+            relative_output=(lambda p: checkout_output(root, p)) if windows else (lambda p: p),
+        )
+        passed("optional-condition-parens (native and IR-equivalent, default and opt)")
         exercise("checked_arithmetic.py")(compiler, root, target, work, build=build, env=env)
         passed("checked-arithmetic (native and interpreted, default and opt)")
         exercise("public_checked.py")(root, cli, work, env=env)

@@ -1,0 +1,89 @@
+"""Compare legacy and optional condition delimiters on the live frontend."""
+from pathlib import Path
+import subprocess
+
+# Marker pairs define precisely the parentheses removed for the bare spelling.
+# The physical lines remain identical for source-mapped IR comparison.
+PROGRAM = """struct Flag { x: i64 }
+var calls: i64 = 0;
+fn tick() i64 {
+    calls = calls + 1
+    return calls
+}
+fn set(f: Flag) i64 {
+    return f.x
+}
+fn main() i64 {
+    var n = 0
+    while @Ltick() < 4@R {
+        n = n + 1
+    }
+    while @Lfalse@R {}
+    if @Ln@R {
+        answer := 40
+        n = answer
+    }
+    if @Lfalse && tick()@R {
+        return 1
+    } else if @L
+        n == 40 /* continuation */ &&
+        set(Flag { x: 1 }) != 0
+    @R
+    {
+        if @Lfalse@R {} else {
+            n = n + 2
+        }
+    } else {
+        return 2
+    }
+    if (Flag { x: 1 }.x != 1) {
+        return 3
+    }
+    if @L!n || calls != 4@R {
+        return 4
+    }
+    return n
+}
+"""
+
+
+def exercise(compiler, root, target, work, *, build, relative_output, env=None):
+    source = work / "condition forms.zcr"
+    arg = relative_output(source)
+
+    def call(*flags):
+        return subprocess.run(
+            [compiler, Path(arg).as_posix(), "--safe", "--emit=ir",
+             "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(), *flags],
+            cwd=root, env=env, capture_output=True, timeout=45,
+        )
+
+    for suffix, flags in (("default", ()), ("opt", ("--opt",))):
+        ir = []
+        for style, left, right in (("legacy", "(", ")"), ("bare", " ", " ")):
+            source.write_bytes(PROGRAM.replace("@L", left).replace("@R", right).encode("ascii"))
+            result = call(*flags)
+            assert result.returncode == 0 and result.stdout and not result.stderr, result
+            ir.append(result.stdout)
+            exe = build(f"condition-{style}-{suffix}", arg, *flags)
+            ran = subprocess.run([exe], cwd=work, env=env, capture_output=True, timeout=15)
+            assert (ran.returncode, ran.stdout, ran.stderr) == (42, b"", b""), ran
+        assert ir[0] == ir[1], f"{suffix}: condition spellings lowered to different IR"
+
+    for fragment, message in (
+        ("if {}", b"Expected expression"),
+        ("while {}", b"Expected expression"),
+        ("if true {} else if {}", b"Expected expression"),
+        ("if () {}", b"Expected expression"),
+        ("while (true {}", b"Expected ')'(while condition)"),
+        ("if true;", b"Expected '{'"),
+        ("while true;", b"Expected '{'"),
+        ("if 1 + {}", b"Expected expression"),
+        ("if true {} else {}", None),
+    ):
+        source.write_text("fn main() i64 {\n    " + fragment + "\n    return 42\n}\n", encoding="ascii")
+        result = call()
+        if message is None:
+            assert result.returncode == 0 and not result.stderr, result
+        else:
+            assert result.returncode != 0 and message in result.stderr, result
