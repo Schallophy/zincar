@@ -1000,3 +1000,14 @@ still measures and stops at the first NUL, per the existing `str` contract.
 See `examples/utf8-count.zcr` for a checked script. These are scoped
 operations, not an owning `Text` type: `str` and its C ABI are unchanged,
 and the library does not create any new lifetime or ownership guarantees.
+
+### Copying UTF-8 into an owned buffer
+
+`utf8::append(mut out, src)` (from `lib/utf8.zcr`) validates one complete UTF-8
+segment and appends its exact bytes, including NUL. It returns
+`Appended()`, `Invalid(offset)`, or `StorageError(code)`. The last two leave
+the buffer unchanged. The source can be temporary; the destination holds an
+independent copy and grows only as needed. An empty segment is valid. If the
+buffer initially contains valid UTF-8, successful appends preserve that
+property. Raw byte operations can still invalidate it: this helper does not
+introduce a first-class, returnable `Text` type.
