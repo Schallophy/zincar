@@ -244,3 +244,26 @@ fn gen_text_match(g, s, tc) {
     } else if (join) { emit_label(g, done); }
     return 0;
 }
+
+// Contextual fallback, not a reserved name. Existing functions, including
+// module-qualified ones, retain their ordinary resolution.
+fn discard_syntax(g, e) {
+    let p = n_name(e);
+    let n = n_namelen(e);
+    return name_is(p, n, "discard", 7) && !sig_slot(g, p, n);
+}
+
+fn gen_discard_result(g, e) {
+    let line = n_line(e);
+    if (n_kids(e) != 1) { g_fail(g, line, "discard requires exactly one argument"); }
+    let value = n_child(e);
+    let tc = expr_type(g, value);
+    if (is_text_result(tc)) {
+        g_fail(g, line, "cannot discard owning Result<Text,E>; consume it with match or ?");
+    }
+    if (!enum_instance(tc) || enum_carrier(g, tc) != 2) {
+        g_fail(g, line, "discard requires a non-owning standard Result");
+    }
+    gen_enum(g, value, tc);
+    return 0;
+}
