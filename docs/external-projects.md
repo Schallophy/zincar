@@ -100,7 +100,7 @@ Use `std:io` for a small checked, allocation-free stream interface:
 import "std:io";
 
 fn main() i64 {
-    if (io::write_line(io::STDOUT, "hello") < 0) { return 1; }
+    if (io::println("hello") < 0) { return 1; }
     return 0;
 }
 ```
@@ -111,7 +111,11 @@ error. An interrupted single read can be retried. `io::write_all(fd, bytes)`
 returns bytes written or a negative error; compare its return to the requested
 length. `io::write_text(fd, text)` and `io::write_line(fd, text)` write a
 Zincar `str` without its NUL terminator (the latter appends LF); both return zero
-on success or a negative error. A failed write may have emitted a prefix.
+on success or a negative error. `io::println(text)` and `io::eprintln(text)`
+are the same fallible line operation on standard output and standard error,
+respectively. They always append exactly one LF, even for empty text or text
+that already ends in LF. They do not format, allocate, or flush, and a failed
+write may have emitted a prefix.
 `io::STDIN`, `io::STDOUT`, and `io::STDERR` name the three standard streams.
 The interface does not grant access to startup argument pointers.
 

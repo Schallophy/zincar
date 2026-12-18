@@ -335,6 +335,16 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
+### Writing text to the standard streams (`std:io`)
+
+`io::println(text: str)` and `io::eprintln(text: str)` write to standard
+output and standard error respectively. Both are equivalent to
+`io::write_line(fd, text)` on the corresponding descriptor. They return
+0 on success or a negative I/O error. They append one LF byte even for
+empty text and never remove a preexisting newline. There is no formatting,
+heap allocation, or extra flush. The text and LF are not atomic: a write
+failure may leave a prefix on the stream.
+
 ### Writing a byte view as a line (`std:io`)
 
 `io::write_bytes_line(fd, buf: scoped []u8)` writes the entire view, then
