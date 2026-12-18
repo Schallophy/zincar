@@ -1011,3 +1011,5 @@ independent copy and grows only as needed. An empty segment is valid. If the
 buffer initially contains valid UTF-8, successful appends preserve that
 property. Raw byte operations can still invalidate it: this helper does not
 introduce a first-class, returnable `Text` type.
+
+For storage that itself guarantees valid UTF-8, see [owned Text](owned-text.md).
