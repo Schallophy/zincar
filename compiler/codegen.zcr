@@ -1531,25 +1531,43 @@ fn lookup(g, p, n, line) {
     return e;
 }
 
-// Active call-site loans: the owner binding is exclusive from its argument
-// position until the call returns. The low bit tags a read-only view.
+// Active call-site loans hold the binding (low bit tags readonly) and
+// a compile-time byte range. Range zero is a whole binding. Ordinary
+// accesses consult only the binding; only record loans compare ranges.
 fn borrow_mark(g) { return get64(g + BORROW_ENTRY); }
 fn borrow_pop(g, mark) { put64(g + BORROW_ENTRY, mark); return 0; }
 fn borrow_active(g, b) {
     let n = get64(g + BORROW_ENTRY);
     var i = 0;
     while (i < n) {
-        let tagged = get64(g + BORROW_ENTRY + 8 + i * 8);
+        let tagged = get64(g + BORROW_ENTRY + 8 + i * 16);
         if ((tagged & -2) == b) { return 1 + (tagged & 1); }
         i = i + 1;
     }
     return 0;
 }
-fn borrow_push(g, b, line, read_only) {
-    let n = get64(g + BORROW_ENTRY);
+fn borrow_push_range(g, b, line, read_only, range) {
+    let n = borrow_mark(g);
     if (n >= VARS_MAX) { g_fail(g, line, "too many nested borrows"); }
-    put64(g + BORROW_ENTRY + 8 + n * 8, b | read_only);
+    let entry = g + BORROW_ENTRY + 8 + n * 16;
+    put64(entry, b | read_only);
+    put64(entry + 8, range);
     put64(g + BORROW_ENTRY, n + 1);
+    return 0;
+}
+fn borrow_push(g, b, line, read_only) {
+    return borrow_push_range(g, b, line, read_only, 0);
+}
+fn borrow_overlaps(g, b, range) {
+    let n = borrow_mark(g);
+    for (var i = 0; i < n; i = i + 1) {
+        let entry = g + BORROW_ENTRY + 8 + i * 16;
+        if ((get64(entry) & -2) == b) {
+            let other = get64(entry + 8);
+            if (!range || !other || ((range & 255) < (other >> 8) &&
+                                     (other & 255) < (range >> 8))) { return 1; }
+        }
+    }
     return 0;
 }
 fn reject_active_borrow(g, b, line) {
@@ -1579,9 +1597,8 @@ fn reject_borrow_copy(g, e, line) {
     }
     return 0;
 }
-fn borrow_owner(g, arg, line) {
-    let target = n_child(arg);
-    if (n_kind(arg) != AST_BORROW_MUT || target == 0 || n_kind(target) != 15) {
+fn borrow_owner(g, target, line) {
+    if (!target || n_kind(target) != 15) {
         g_fail(g, line, "mutable borrow requires a named local record owner");
     }
     let b = find_var(g, n_name(target), n_namelen(target));
@@ -1592,11 +1609,16 @@ fn borrow_owner(g, arg, line) {
         g_fail_name(g, line, "", n_name(target), n_namelen(target),
             " is read-only and cannot be mutably borrowed; declare it with var");
     }
-    if (borrow_active(g, b)) {
-        g_fail_name(g, line, "cannot mutably borrow ", n_name(target), n_namelen(target),
-            " while it is already borrowed");
-    }
     return b;
+}
+fn borrow_field_type(g, target, root, root_type, offset, line) {
+    if (target == root) { return root_type; }
+    let parent = borrow_field_type(g, n_child(target), root, root_type, offset, line);
+    let field = field_of(g, parent, n_name(target), n_namelen(target), line);
+    let tc = n_extra(field);
+    if (!is_record(tc)) { g_fail(g, line, "mutable field borrow requires inline record-valued fields"); }
+    put64(offset, get64(offset) + n_blob(field));
+    return tc;
 }
 fn call_has_borrow_arg(e) {
     var a = n_child(e);
@@ -2145,12 +2167,35 @@ fn gen_borrow_arg(g, a, pn, base, slot, line) {
         g_fail_name(g, line, "", n_name(pn), n_namelen(pn),
             " requires a mutable borrow argument (write mut owner)");
     }
-    let owner = borrow_owner(g, a, line);
-    if (get64(owner + 40) != n_extra(pn)) {
+    let target = n_child(a);
+    var root = target;
+    while (root && n_kind(root) == 24) { root = n_child(root); }
+    let owner = borrow_owner(g, root, line);
+    var tc = get64(owner + 40);
+    var off = 0;
+    var range = 0;
+    if (target != root) {
+        if (is_borrow_binding(owner)) {
+            g_fail(g, line, "mutable borrow requires a named local record owner; a borrowed parameter cannot be projected");
+        }
+        let offset = alloc(8);
+        put64(offset, 0);
+        tc = borrow_field_type(g, target, root, tc, offset, line);
+        off = get64(offset);
+        // Nonempty closed inline records in this layout never alias
+        // siblings. Byte overlap is equivalent to path prefix overlap.
+        range = off | ((off + n_extra(record_decl(g, tc, line))) << 8);
+    }
+    if (borrow_overlaps(g, owner, range)) {
+        g_fail_name(g, line, "cannot mutably borrow ", n_name(root), n_namelen(root),
+            " while it is already borrowed (overlapping place)");
+    }
+    if (tc != n_extra(pn)) {
         g_fail(g, line, "mutable borrow argument record type mismatch");
     }
-    borrow_push(g, owner, line, 0);
-    put64(base + slot * 8, as_temp(g, vnew(g, get64(owner + 16), get64(owner + 24))));
+    borrow_push_range(g, owner, line, 0, range);
+    let addr = vnew(g, get64(owner + 16), get64(owner + 24));
+    put64(base + slot * 8, as_temp(g, record_addr_offset(g, addr, off)));
     return 1;
 }
 
@@ -4303,7 +4348,9 @@ fn copy_record(g, dst, src, size) {
 }
 
 fn record_offset(g, base, field) {
-    let off = n_blob(field);
+    return record_addr_offset(g, base, n_blob(field));
+}
+fn record_addr_offset(g, base, off) {
     if (!off) { return base; }
     let tmp = new_tmp(g);
     emit_binop(g, tmp, 1, base, vnew(g, 0, off));
