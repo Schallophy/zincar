@@ -21,10 +21,10 @@ def check(base):
         b'const seed = 38\r\n'
         b'fn noop() {\r\n    return\r\n}\r\n'
         b'fn main() i64 {\r\n'
-        b'    var n = arith::add(\r\n        seed,\r\n        1\r\n    )\r\n'
+        b'    n := arith::add(\r\n        seed,\r\n        1\r\n    )\r\n'
         b'    n = n + 1 /* preserve the physical newline */\r\n'
         b'    noop()\r\n'
-        b'    for (var i = 0; i < 2; i = i + 1) {\r\n'
+        b'    for (i := 0; i < 2; i = i + 1) {\r\n'
         b'        n = n + 1\r\n    }\r\n'
         b'    return n\r\n}\r\n'
     )
