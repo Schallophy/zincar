@@ -288,7 +288,7 @@ Code within an edition always compiles; to change edition, run `zincar migrate`.
 ## 5. Pre-commit checks
 
 ```sh
-./bin/zincar run --native tools/archcheck.zcr -- layers.toml $(find cc ir limits asm0 tests -name '*.py')  # M4: dependency direction
+./bin/zincar run --native tools/archcheck.zcr --raw -- layers.toml $(find cc ir limits asm0 tests -name '*.py')  # M4: dependency direction
 ./bin/zincar test             # contract tests (pre-freeze two-implementation items are handled as history/seed items)
 ```
 
