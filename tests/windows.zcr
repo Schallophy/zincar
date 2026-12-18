@@ -11,6 +11,10 @@
 include "lib/suite.zcr";
 
 const CAP = 1048576;
+// The compiler image can exceed one MiB; keep large captures separate
+// from the small fixtures and check the complete artifact below.
+const CROSS_ASM_CAP = 8388608;
+const CROSS_PE_CAP = 4194304;
 const PE_MIN = 1024;        // the header alone is 0x200; anything smaller is not a PE
 
 fn wz_has(buf, n, s) i64 {
@@ -45,17 +49,17 @@ fn wz_same_file(pa, pb) i64 {
 // cross build must fail the default suite even when no Windows runner exists.
 fn wz_cross(z1, zas, py, env, src, cas, exe, tflag, flag, reserve) i64 {
     let av = alloc(5 * 8);
-    let text = alloc(4194304);
-    let image = alloc(CAP);
+    let text = alloc(CROSS_ASM_CAP);
+    let image = alloc(CROSS_PE_CAP);
     put64(av, z1);
     put64(av + 8, src);
     put64(av + 16, tflag);
     put64(av + 24, flag);
     put64(av + 32, 0);
-    let r = tst_capture(av, env, text, 4194303);
+    let r = tst_capture(av, env, text, CROSS_ASM_CAP - 1);
     let n = tst_len(r);
     let dirs = zcr_strcmp(src, "tests/windows_dir.zcr") == 0;
-    if (tst_code(r) != 0 || wz_has(text, n, "callimp CommandLineToArgvW") == dirs ||
+    if (tst_code(r) != 0 || n >= CROSS_ASM_CAP - 1 || wz_has(text, n, "callimp CommandLineToArgvW") == dirs ||
         (dirs && (!wz_has(text, n, "callimp GetFileInformationByHandleEx") ||
                   !wz_has(text, n, "callimp VirtualFree") || !wz_has(text, n, "callimp VirtualAlloc"))) ||
         wz_has(text, n, "callimp WideCharToMultiByte") == 0 ||
@@ -64,8 +68,8 @@ fn wz_cross(z1, zas, py, env, src, cas, exe, tflag, flag, reserve) i64 {
     put64(av, zas);
     put64(av + 8, cas);
     put64(av + 24, 0);
-    let a = tst_capture(av, env, image, CAP - 1);
-    if (tst_code(a) != 0 || tst_len(a) < PE_MIN ||
+    let a = tst_capture(av, env, image, CROSS_PE_CAP - 1);
+    if (tst_code(a) != 0 || tst_len(a) < PE_MIN || tst_len(a) >= CROSS_PE_CAP - 1 ||
         get64(image + 160) != reserve || get64(image + 168) != 65536 ||
         tst_write_n(exe, image, tst_len(a), env) != 0) { return 0; }
     put64(av, py);
