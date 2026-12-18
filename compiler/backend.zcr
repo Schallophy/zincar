@@ -298,6 +298,7 @@ fn sys_num_of(h, p) {
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return tsel(is_macos(h), 0x20000E6, 7); }
     if (zcr_strcmp(sdata(p), "open_dir") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
+    if (zcr_strcmp(sdata(p), "realtime") == 0) { return tsel(is_macos(h), 33554960, 228); }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -368,6 +369,7 @@ fn sys_num(p) {
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return 2; }
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return 7; }
     if (zcr_strcmp(sdata(p), "open_dir") == 0) { return 2; }
+    if (zcr_strcmp(sdata(p), "realtime") == 0) { return 228; }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -913,6 +915,20 @@ fn e_inst(g, f, x) {
         }
         if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) {
             return e_sys_monotonic_ns(g, f, x);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "realtime") == 0) {
+            let ap = i_argp(x);
+            let mac = is_macos(h);
+            if (mac) { e_ldv(g, "rdi", get64(ap), get64(ap + 8)); }
+            else {
+                e_ldv(g, "rsi", get64(ap), get64(ap + 8));
+                bol(g, "xor edi, edi");
+            }
+            bo_num(g, "    mov eax, ", sys_num_of(h, i_f1(x)));
+            bo(g, "\n    syscall\n");
+            if (mac) { e_norm_sys(g); }
+            if (i_dst(x) >= 0) { e_svd(g, i_dst(x), "rax"); }
+            return 0;
         }
         if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
             return e_sys_open_append(g, f, x);

@@ -1,0 +1,146 @@
+import "std:args";
+import "std:io";
+import "../../lib/path_bytes.zcr";
+
+fn equal(a: scoped []u8, b: scoped []u8) bool {
+    if (len(a) != len(b)) { return false; }
+    for (var i = 0; i < len(a); i = i + 1) {
+        if (a[i] != b[i]) { return false; }
+    }
+    return true;
+}
+
+fn matches(src: scoped []u8, result: path_bytes::Part, want: scoped []u8) bool {
+    match (result) {
+        case Span(offset, count) { return equal(src[offset..offset + count], want); }
+        case None() { return false; }
+        case Invalid() { return false; }
+    }
+    return false;
+}
+
+fn base(style: path_bytes::Style, src: scoped []u8, want: scoped []u8) bool {
+    return matches(src, path_bytes::basename(style, src), want);
+}
+
+fn ext(style: path_bytes::Style, src: scoped []u8, want: scoped []u8) bool {
+    return matches(src, path_bytes::extension(style, src), want);
+}
+
+fn missing(result: path_bytes::Part) bool {
+    match (result) {
+        case None() { return true; }
+        case Span(_, _) { return false; }
+        case Invalid() { return false; }
+    }
+    return false;
+}
+
+fn invalid(result: path_bytes::Part) bool {
+    match (result) {
+        case Invalid() { return true; }
+        case Span(_, _) { return false; }
+        case None() { return false; }
+    }
+    return false;
+}
+
+fn joined(style: path_bytes::Style, left: scoped []u8, right: scoped []u8, want: scoped []u8) bool {
+    var result: [128]u8 = [];
+    result[len(want)] = 255;
+    let count = path_bytes::join(style, view_mut(result), left, right);
+    return count == len(want) && result[count] == 255 && equal(result[0..count], want);
+}
+
+fn lexical(posix: path_bytes::Style, win: path_bytes::Style) i64 {
+    if (!missing(path_bytes::basename(posix, "")) || !missing(path_bytes::basename(posix, "///")) ||
+        !base(posix, "/a/./../", "..") || !base(posix, "a/b///", "b") ||
+        !base(posix, "C:\\a\\b", "C:\\a\\b") || !base(posix, "/词.\xff", "词.\xff")) { return 1; }
+    if (!ext(posix, "/dir.v1/archive.tar.gz///", "gz") || !ext(posix, "/a/.name.ext", "ext") ||
+        !ext(posix, "trailing.", "") || !ext(posix, "a..z", "z") ||
+        !missing(path_bytes::extension(posix, ".")) || !missing(path_bytes::extension(posix, "..")) ||
+        !missing(path_bytes::extension(posix, "...")) || !missing(path_bytes::extension(posix, ".env")) ||
+        !missing(path_bytes::extension(posix, "..cache")) ||
+        !missing(path_bytes::extension(posix, "dir.ext/file"))) { return 2; }
+    if (!base(win, "C:note.txt", "note.txt") || !base(win, "C:/a\\notes.词//", "notes.词") ||
+        !ext(win, "C:note.txt", "txt") || !ext(win, "\\rooted\\a.词\\", "词") ||
+        !missing(path_bytes::basename(win, "C:")) || !missing(path_bytes::basename(win, "d:\\")) ||
+        !missing(path_bytes::basename(win, "\\"))) { return 3; }
+    if (!base(win, "\\\\server\\share\\foo\\", "foo") ||
+        !base(win, "//serve/data/a/b/", "b") || !base(win, "/\\serve/data/tree", "tree") ||
+        !missing(path_bytes::basename(win, "\\\\server\\share")) ||
+        !missing(path_bytes::basename(win, "//server/share//")) ||
+        !missing(path_bytes::extension(win, "//server/share.ROOT")) ||
+        !ext(win, "//server/share.ROOT/file.ext", "ext")) { return 4; }
+    if (!invalid(path_bytes::basename(win, "//server")) ||
+        !invalid(path_bytes::basename(win, "//server/")) ||
+        !invalid(path_bytes::basename(win, "///server/share")) ||
+        !invalid(path_bytes::basename(win, "//server//share")) ||
+        !invalid(path_bytes::extension(win, "//?/C:/note")) ||
+        !invalid(path_bytes::basename(win, "\\\\.\\pipe\\foo")) ||
+        !invalid(path_bytes::basename(posix, "a\0b")) || !invalid(path_bytes::extension(win, "\0"))) { return 5; }
+    return 0;
+}
+
+fn joins(posix: path_bytes::Style, win: path_bytes::Style) i64 {
+    if (!joined(posix, "", "", "") || !joined(posix, "/a//", "", "/a//") ||
+        !joined(posix, "", "/a//", "/a//") || !joined(posix, "//", "./b///", "//./b///") ||
+        !joined(posix, "/one", "../two", "/one/../two") ||
+        !joined(posix, "a", "C:\\leaf", "a/C:\\leaf")) { return 6; }
+    if (!joined(win, "D:", "foo", "D:foo") || !joined(win, "D:", "", "D:") ||
+        !joined(win, "D:foo", "bar", "D:foo\\bar") ||
+        !joined(win, "D:/base", "leaf/", "D:/base\\leaf/") ||
+        !joined(win, "//server/share", "name", "//server/share\\name") ||
+        !joined(win, "\\\\server\\share\\\\", "name", "\\\\server\\share\\\\name") ||
+        !joined(win, "", "\\rooted", "\\rooted") || !joined(win, "", "x:drive", "x:drive")) { return 7; }
+
+    var out: [16]u8 = [];
+    out[0] = 33;
+    let dst = view_mut(out);
+    if (path_bytes::join(posix, dst, "a", "/x") != -22 ||
+        path_bytes::join(win, dst, "a", "C:foo") != -22 ||
+        path_bytes::join(win, dst, "a", "C:/foo") != -22 ||
+        path_bytes::join(win, dst, "a", "\\foo") != -22 ||
+        path_bytes::join(win, dst, "a", "//server/share") != -22 ||
+        path_bytes::join(win, dst, "", "//server") != -22 ||
+        path_bytes::join(posix, dst, "a\0x", "b") != -22 ||
+        path_bytes::join(posix, dst, "a", "\0") != -22 ||
+        path_bytes::join(posix, dst[0..2], "a", "b") != -34 ||
+        path_bytes::join(posix, dst[0..0], "a", "") != -34 ||
+        out[0] != 33 || out[1] != 0) { return 8; }
+    if (path_bytes::join(posix, dst[0..3], "a", "b") != 3 ||
+        path_bytes::join(posix, dst[0..0], "", "") != 0 || !equal(out[0..3], "a/b") ||
+        out[3] != 0) { return 9; }
+
+    var storage: [12]u8 = [97, 98, 99, 100, 101, 102, 103, 104, 0, 0, 0, 0];
+    let writable = view_mut(storage);
+    if (path_bytes::join(posix, writable[0..8], storage[0..2], "z") != -22 ||
+        path_bytes::join(posix, writable[2..8], storage[0..3], "z") != -22 ||
+        path_bytes::join(posix, writable[0..5], "z", storage[3..5]) != -22 ||
+        !equal(storage[0..8], "abcdefgh")) { return 10; }
+    if (path_bytes::join(posix, writable[4..8], storage[0..2], "z") != 4 ||
+        !equal(storage[0..8], "abcdab/z")) { return 11; }
+    return 0;
+}
+
+fn cli(left: scoped []u8, right: scoped []u8) i64 {
+    var result: [8192]u8 = [];
+    let n = path_bytes::join(path_bytes::Style.Windows(), view_mut(result), left, right);
+    if (n < 0) { return 12; }
+    if (io::write_all(io::STDOUT, result[0..n]) != n) { return 13; }
+    return 42;
+}
+
+fn main() i64 {
+    if (args::count() == 3) {
+        let left = args::get(1);
+        return cli(str_view(left), str_view(args::get(2)));
+    }
+    let posix = path_bytes::Style.Posix();
+    let win = path_bytes::Style.Windows();
+    let scan = lexical(posix, win);
+    if (scan != 0) { return scan; }
+    let join = joins(posix, win);
+    if (join != 0) { return join; }
+    return 42;
+}

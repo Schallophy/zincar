@@ -11,7 +11,7 @@ fn win_sys_arity(n) {
     if (zcr_strcmp(n, "getpid") == 0 || zcr_strcmp(n, "monotonic_ns") == 0) { return 0; }
     if (zcr_strcmp(n, "close") == 0 || zcr_strcmp(n, "exit") == 0 ||
         zcr_strcmp(n, "open_dir") == 0 ||
-        zcr_strcmp(n, "unlink") == 0 || zcr_strcmp(n, "chdir") == 0 || zcr_strcmp(n, "mem_alloc") == 0 || zcr_strcmp(n, "sleep_ms") == 0) { return 1; }
+        zcr_strcmp(n, "unlink") == 0 || zcr_strcmp(n, "chdir") == 0 || zcr_strcmp(n, "mem_alloc") == 0 || zcr_strcmp(n, "sleep_ms") == 0 || zcr_strcmp(n, "realtime") == 0) { return 1; }
     if (zcr_strcmp(n, "open") == 0 || zcr_strcmp(n, "open_append") == 0 ||
         zcr_strcmp(n, "create") == 0 || zcr_strcmp(n, "rename") == 0 || zcr_strcmp(n, "stat") == 0 ||
         zcr_strcmp(n, "mkdir") == 0 || zcr_strcmp(n, "mem_free") == 0 ||
@@ -122,6 +122,7 @@ fn e_start_win(g, h, mainf, stack) {
     e_win_import(g, "KERNEL32.dll", "MoveFileExW"); e_win_import(g, "KERNEL32.dll", "DeleteFileW");
     e_win_import(g, "KERNEL32.dll", "CreateDirectoryW"); e_win_import(g, "KERNEL32.dll", "SetCurrentDirectoryW");
     if (win_uses(h, "lock_open")) { e_win_import(g, "KERNEL32.dll", "LockFileEx"); }
+    if (win_uses(h, "realtime")) { e_win_import(g, "KERNEL32.dll", "GetSystemTimePreciseAsFileTime"); }
     if (win_uses(h, "sleep_ms")) { e_win_import(g, "KERNEL32.dll", "Sleep"); }
     if (win_uses(h, "monotonic_ns")) {
         e_win_import(g, "KERNEL32.dll", "QueryPerformanceCounter");
@@ -459,6 +460,13 @@ fn e_win_helpers(g) {
     if (win_uses(get64(g), "open_dir")) { e_win_open_dir(g); }
     if (win_uses(get64(g), "lock_open")) { e_win_lock_open(g); }
     if (win_uses(get64(g), "monotonic_ns")) { e_win_monotonic_ns(g); }
+    if (win_uses(get64(g), "realtime")) {
+        let through = WIN_SHORT_API_FRAME + X86_RET_BYTES;
+        sm_win_helper(g, "realtime", through, through);
+        bo(g, "__zincar_win_realtime:\n    test rcx, rcx\n    jne __zincar_win_realtime_valid\n    mov rax, -14\n    ret\n__zincar_win_realtime_valid:\n    sub rsp, 40\n");
+        e_win_call(g, "GetSystemTimePreciseAsFileTime");
+        bo(g, "    mov eax, 8\n    add rsp, 40\n    ret\n");
+    }
     if (win_uses(get64(g), "sleep_ms")) {
         let through = WIN_SHORT_API_FRAME + X86_RET_BYTES;
         sm_win_helper(g, "sleep_ms", through, through);
