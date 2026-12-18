@@ -377,6 +377,21 @@ def test_safe_option(work, installed):
     must(native.returncode == jit.returncode and native.stdout == jit.stdout,
          "JIT --safe/legacy native mismatch", native)
 
+    legacy = write_script(work / "legacy-raw.zcr",
+                          "fn main() i64 { let storage = alloc(8); return 42; }\n")
+    for runner in (run_default, run_native_option):
+        for flags in ((), ("--opt",)):
+            for opts in (flags, (*flags, "--raw")):
+                result = runner(cli, legacy, flags=opts, cwd=work, timeout=120)
+                must((result.returncode, result.stdout, result.stderr) == (42, b"", b""),
+                     "default and explicit raw mode must both support legacy code", result)
+            checked = runner(cli, legacy, flags=(*flags, "--safe"), cwd=work, timeout=120)
+            must(checked.returncode == 1 and b"requires an unsafe context" in checked.stderr,
+                 "checked run accepted legacy naked allocation", checked)
+        conflict = runner(cli, legacy, flags=("--raw", "--safe"), cwd=work, timeout=120)
+        must(conflict.returncode == 2 and b"mutually exclusive" in conflict.stderr,
+             "conflicting mode selection must fail before compilation", conflict)
+
 
 def test_arguments_and_binary_stdio(work, installed):
     cli = installed / "bin/zincar"
@@ -385,6 +400,11 @@ def test_arguments_and_binary_stdio(work, installed):
     def native(src, *args, input_bytes=None):
         return run_native_option(cli, src, *args, input_bytes=input_bytes, cwd=work, timeout=120)
 
+    src = write_script(work / "mode-arguments.zcr", JIT_CONTRACT["ARGS_SCRIPT"])
+    result = default(src, "--raw", "--safe")
+    must((result.returncode, result.stdout, result.stderr) ==
+         (42, b"--raw\n--safe\n", b""),
+         "options after the script argument divider must be forwarded", result)
     JIT_CONTRACT["exercise"](work, default, run_native=native,
                              cache_snapshot=lambda: snapshot_tree(installed / ".build"))
 

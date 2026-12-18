@@ -2,10 +2,10 @@
 # bin/zincar — build entry point (S6b): one command from .zcr to executable.
 #
 #     zincar <file.zcr> [-o out]
-#     zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=llvm]
-#     zincar run   [file] [--opt] [--safe] -- [args...]   (single-file JIT, Linux x86-64 or macOS arm64)
-#     zincar run --native [file] [--target=T] [--opt] -- [args...]  (legacy native build+exec)
-#     zincar check [file] [--target=T] [--safe]
+#     zincar build [file] [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=llvm]
+#     zincar run   [file] [--opt] [--safe|--raw] -- [args...]   (single-file JIT, Linux x86-64 or macOS arm64)
+#     zincar run --native [file] [--target=T] [--opt] [--safe|--raw] -- [args...]  (legacy native build+exec)
+#     zincar check [file] [--target=T] [--safe|--raw]
 #     zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list]
 #
 # This is the host bootstrap, rewritten from shell to Python so the repository has no
@@ -55,17 +55,18 @@ KNOWN_TARGETS = ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_6
 def usage(success=False):
     stream = sys.stdout if success else sys.stderr
     stream.write(
-        "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
-        "       zincar build [file] [-o out] [--target=T] [--opt] [--safe] [--backend=native|llvm]\n"
-        "       zincar run <file.zcr> [--opt] [--safe] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; writes no cache)\n"
-        "       zincar run --native [file] [--target=T] [--opt] -- [args...]     (legacy native build + exec)\n"
-        "       zincar check [file] [--target=T] [--safe]\n"
+        "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
+        "       zincar build [file] [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=native|llvm]\n"
+        "       zincar run <file.zcr> [--opt] [--safe|--raw] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; writes no cache)\n"
+        "       zincar run --native [file] [--target=T] [--opt] [--safe|--raw] -- [args...]     (legacy native build + exec)\n"
+        "       zincar check [file] [--target=T] [--safe|--raw]\n"
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
         "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--opt] > file.s\n"
         "       zincar emit-coff-asm [file] --target=windows-aarch64 [--opt] > file.s\n"
-        "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64] [--backend=native|llvm] [--safe] [--opt]\n"
-        "       zincar stack-report [file] [--target=T] [--opt] [--stack=NMiB|compiler|auto]\n"
+        "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64] [--backend=native|llvm] [--safe|--raw] [--opt]\n"
+        "       zincar stack-report [file] [--target=T] [--opt] [--safe|--raw] [--stack=NMiB|compiler|auto]\n"
         "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust]\n"
+        "       --safe / --raw  checked subset / raw mode (current default); mutually exclusive\n"
         "       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)\n"
         "       --stack-guard  bound native build/run stack use at runtime\n"
         "       out defaults to <file without .zcr>; -o - writes to stdout\n"
@@ -1060,7 +1061,7 @@ def main(argv):
     out = ""
     target = ""
     opt = False
-    safe = False
+    safety_mode = None
     backend = "native"
     llvm_o = ""
     stack = None
@@ -1101,8 +1102,11 @@ def main(argv):
             if llvm_o not in ("0", "1", "2", "3", "s", "z"):
                 sys.stderr.write("zincar: unknown --llvm-O=%s (expected 0 / 1 / 2 / 3 / s / z)\n" % llvm_o)
                 sys.exit(2)
-        elif a == "--safe":
-            safe = True
+        elif a in ("--safe", "--raw"):
+            if safety_mode is not None and safety_mode != a:
+                sys.stderr.write("zincar: --safe and --raw are mutually exclusive\n")
+                sys.exit(2)
+            safety_mode = a
         elif a == "--":
             prog_args.extend(argv)
             argv = []
@@ -1120,6 +1124,9 @@ def main(argv):
             else:
                 usage()
 
+    # Keep the current default and its cache key. Raw is explicit at the
+    # public boundary only: older compilers and the build driver take --safe.
+    safe = safety_mode == "--safe"
     if native_run and cmd != "run":
         sys.stderr.write("zincar: --native requires the run command\n")
         sys.exit(2)

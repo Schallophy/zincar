@@ -225,6 +225,7 @@ class Publication(unittest.TestCase):
             cached_build(False, 42)
             initial = image.stat().st_mtime_ns
             cached_build(True, 42)
+            cached_build(True, 42, "--raw")
             self.assertEqual(image.stat().st_mtime_ns, initial)
             leaf_time = leaf.stat()
             leaf.write_bytes(leaf.read_bytes().replace(b"42", b"44"))
@@ -239,6 +240,25 @@ class Publication(unittest.TestCase):
             image.write_bytes(published)
             cached_build(False, 44, "--safe")
             cached_build(True, 44, "--safe")
+            cached_build(False, 44, "--raw")
+            cached_build(True, 44)
+            cached_build(False, 44, "--safe")
+            cached_build(True, 44, "--safe")
+
+            legacy = root / "legacy-raw.zcr"
+            legacy.write_bytes(b"fn main() i64 { let storage = alloc(8); return 42; }\n")
+            raw_image = root / "legacy-raw.exe"
+            raw_args = [*cmd, legacy.name, "-o", raw_image.name, "--raw", "--opt"]
+            subprocess.run(raw_args, cwd=root, env=env, check=True)
+            raw_stamp = raw_image.with_name(raw_image.name + ".zincar-cache")
+            before = (raw_image.read_bytes(), raw_stamp.read_bytes())
+            self.assertEqual(subprocess.run([raw_image], cwd=root, env=env).returncode, 42)
+            checked = subprocess.run([*raw_args[:-2], "--safe", "--opt"],
+                                     cwd=root, env=env, capture_output=True)
+            self.assertEqual(checked.returncode, 1)
+            self.assertIn(b"requires an unsafe context", checked.stderr)
+            self.assertEqual((raw_image.read_bytes(), raw_stamp.read_bytes()), before)
+
             # Keep the frame header and one complete record, simulating a
             # short write at a record boundary rather than an invalid header.
             header, record, key_bytes = 40, 1024 + 32, 64

@@ -58,6 +58,26 @@ instead, use `py -3` in place of `python`. For usage, run `.\bin\zincar.cmd --he
 Alternatively, `.\bin\zincar.cmd run first.zcr` runs the file through
 the [installed Windows JIT](jit-windows.md) without creating an executable.
 
+## Checking mode
+
+Use `--safe` to enable the checked subset: raw operations such as naked
+address access require an explicit `unsafe` block. `--raw` explicitly selects
+the current raw default. This is a migration step, not a change to the
+default, a runtime sandbox, or a guarantee of memory safety for all programs.
+
+Both POSIX and Windows launchers accept either option for builds, emission
+and runs, including native and JIT runs. The POSIX `check` command accepts
+either as well. Do not mix them on one command. `--opt` works independently
+of checking mode. For script arguments named `--safe` or `--raw`, place them
+after the run command's `--` separator. Re-run source installation to use
+the updated installed JIT launcher.
+
+The explicit raw spelling and the current default share the same build
+cache entries; a checked build cannot reuse a raw entry. To keep legacy
+behavior explicit before a future default switch, migrate code that needs
+raw mode to `--raw`. New application code should choose `--safe` and use
+small, auditable `unsafe` scopes only where the checked APIs do not suffice.
+
 ## Values, views, and errors
 
 `let` prevents rebinding. For a local record such as `Point { x: 1 }`,
