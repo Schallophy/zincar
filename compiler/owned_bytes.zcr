@@ -6,6 +6,7 @@ const OWN_BYTE_TAG = -301;
 const OWN_FILE_TAG = -304;
 const OWN_TEXT_TAG = -305;
 const OWN_TEXT_PREPARED = -306;
+const OWN_TEXT_RETURNED = -307; // Text carrier may own raw or prepared payload.
 const OWN_TEXT_HEADER = 16;
 const OWN_BYTE_RELEASED = -302;
 const OWN_BYTE_BORROWED = -303;
@@ -183,7 +184,8 @@ fn gen_owner_result_binding(g, s, expr, tag) {
         g_fail(g, line, "bind owned byte results before registering defer");
     }
     let slot = gen_call_sret(g, expr, line, 32);
-    let src = owner_state(g, VT(slot), VN(slot), 0);
+    let status = b2(tag == OWN_TEXT_TAG, OWN_TEXT_RETURNED, 0);
+    let src = owner_state(g, VT(slot), VN(slot), status);
     return owner_bind_storage(g, s, src, tag);
 }
 
@@ -199,7 +201,6 @@ fn owner_move_result(g, expr, line, tag, dst, offset) {
         if (tag == OWN_TEXT_TAG) { g_fail(g, line, "cannot return a read-only Text parameter"); }
         g_fail(g, line, "cannot return a borrowed byte buffer");
     }
-    if (text_prepared(src)) { g_fail(g, line, "cannot return a locally prepared Text"); }
     for (var i = 0; i < 4; i = i + 1) {
         emit_store(g, dst, offset + i * 8, owner_load(g, src, i), 8);
         if (i < 3) { owner_store(g, src, i, owner_zero(g)); }
@@ -273,8 +274,7 @@ fn owner_free(g, base, cap) {
     return 0;
 }
 
-fn owner_drop_backing(g, ptr, base) {
-    if (!text_prepared(ptr)) { return owner_free(g, base, owner_load(g, ptr, 2)); }
+fn text_drop_prepared(g, base) {
     let head = text_head(g, base);
     let refs = new_tmp(g);
     emit_load(g, refs, head, 0, 8);
@@ -287,6 +287,23 @@ fn owner_drop_backing(g, ptr, base) {
     let size = new_tmp(g);
     emit_load(g, size, head, 8, 8);
     owner_free(g, head, vnew(g, 1, size));
+    emit_jump(g, done);
+    emit_label(g, done);
+    return 0;
+}
+
+fn owner_drop_backing(g, ptr, base) {
+    if (text_prepared(ptr)) { return text_drop_prepared(g, base); }
+    if (get64(ptr + 16) != OWN_TEXT_RETURNED) {
+        return owner_free(g, base, owner_load(g, ptr, 2));
+    }
+    let raw = new_lab(g);
+    let done = new_lab(g);
+    sc_guard(g, owner_load(g, ptr, 2), 14, owner_zero(g), raw);
+    text_drop_prepared(g, base);
+    emit_jump(g, done);
+    emit_label(g, raw);
+    owner_free(g, base, owner_load(g, ptr, 2));
     emit_jump(g, done);
     emit_label(g, done);
     return 0;
@@ -415,6 +432,13 @@ fn owner_reserve(g, ptr, need, res, failed) {
     if (text_prepared(ptr)) {
         text_replace_backing(g, ptr, text_reserve_cap(g, ptr, need, ready, too_large), res, failed);
     } else {
+        if (get64(ptr + 16) == OWN_TEXT_RETURNED) {
+            let raw = new_lab(g);
+            sc_guard(g, owner_load(g, ptr, 2), 14, owner_zero(g), raw);
+            text_replace_backing(g, ptr, text_reserve_cap(g, ptr, need, ready, too_large), res, failed);
+            emit_jump(g, ready);
+            emit_label(g, raw);
+        }
         sc_guard(g, need, 12, owner_load(g, ptr, 2), ready);
         let cap = owner_size(g, ptr, need, 0);
         owner_replace(g, ptr, owner_alloc_backing(g, cap, res, failed), cap);
@@ -696,9 +720,14 @@ fn text_swap_checked(g, e, dst, res) {
     if (get64(src + 16) == OWN_BYTE_BORROWED) {
         g_fail(g, line, "text_swap_bytes source must be a local owned byte buffer");
     }
+    var raw_required = 0;
+    if (get64(dst + 16) == OWN_TEXT_RETURNED) { raw_required = new_lab(g); }
     let failed = new_lab(g);
     let invalid = new_lab(g);
     let done = new_lab(g);
+    if (raw_required) {
+        sc_guard(g, owner_load(g, dst, 2), 11, owner_zero(g), raw_required);
+    }
     sc_guard(g, owner_load(g, src, 2), 13, owner_load(g, dst, 3), failed);
     sc_guard(g, owner_load(g, dst, 2), 13, owner_load(g, src, 3), failed);
     text_validate(g, owner_load(g, src, 0), owner_load(g, src, 1), invalid);
@@ -713,6 +742,12 @@ fn text_swap_checked(g, e, dst, res) {
     emit_jump(g, done);
     emit_label(g, failed);
     emit_const(g, res, -34);
+    if (raw_required) {
+        emit_jump(g, done);
+        emit_label(g, raw_required);
+        emit_const(g, res, -22);
+        emit_jump(g, done);
+    }
     emit_label(g, done);
     return 0;
 }

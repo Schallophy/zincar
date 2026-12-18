@@ -2,7 +2,7 @@
 from pathlib import Path
 import subprocess
 
-# Marker pairs define precisely the parentheses removed for the Nova spelling.
+# Marker pairs define precisely the parentheses removed for the bare spelling.
 # The physical lines remain identical for source-mapped IR comparison.
 PROGRAM = """struct Flag { x: i64 }
 var calls: i64 = 0;
