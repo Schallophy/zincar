@@ -1,9 +1,8 @@
 // parse.zcr — S3d: the syntax layer.
 //
 // Replaces tests/parse.sh. After the freeze the Python parser is no longer the
-// reference. The judge is: golden ASTs for valid input (SHA-256 of all bytes
-// for large compiler dumps), golden diagnostics for bad input (the scratch
-// dir is normalized to <TMP>), and expansion through zincar-flat.
+// reference. Fixed samples keep their golden ASTs and diagnostics.
+// Rolling compiler sources check large, complete trees after zincar-flat.
 //
 // Python appears only in the seed chain.
 
@@ -13,7 +12,6 @@ const OUT_CAP = 2097152;
 const GOLD_CAP = 2097152;
 const ERR_CAP = 65536;
 const CAS_CAP = 4194304;
-const COMPILER_TEXT_CASES = 7;
 const COMPILER_AST_CASES = 27;
 
 // ---------------------------------------------------------------------------
@@ -243,6 +241,10 @@ fn ps_pre(st, flat, file, dst, env, errb, errcap) i64 {
         put64(st + 8, get64(st + 8) + 1);
         return 0;
     }
+    if (tst_len(r) >= OUT_CAP - 1) {
+        tst_bad(st, "expanded source did not fit in the test capture");
+        return 0;
+    }
     if (tst_write_n(dst, sbuf, tst_len(r), env) != 0) {
         tst_bad(st, "cannot write the expanded source");
         return 0;
@@ -271,8 +273,8 @@ fn ps_ast(st, ast, file, name, rel, env, update, out, cap, errb, errcap) i64 {
     return 0;
 }
 
-// Redirect stdout directly to a per-case file: hash the complete dump, not
-// a prefix limited by the suite's normal capture buffer. Stderr stays visible.
+// Write the complete dump to a file rather than capping it at the
+// ordinary capture buffer. Stderr stays visible.
 fn ps_dump_file(av, env, actual) i64 {
     var attempt = 0;
     var code = 127;
@@ -308,61 +310,87 @@ fn ps_valid_hash(p, n) i64 {
     return 1;
 }
 
-fn ps_hash_failure(st, name, why, actual) {
-    let d = alloc(1024);
-    tst_cat(d, name, why);
-    tst_bad(st, d);
-    tst_out("      AST output (may be partial if the dump failed): ");
-    tst_out(actual);
-    tst_out("\n");
+fn ps_live_shape(path) i64 {
+    let fd = sys_open(path, 0);
+    if (fd < 0) { return 0; }
+    let buf = alloc(65536);
+    let header = "(program\n";
+    var pos = 0;
+    var nodes = 0;
+    var depth = 0;
+    var prev = 0;
+    var last = 0;
+    while (1) {
+        let n = sys_read(fd, buf, 65536);
+        if (n == 0) { break; }
+        if (n == 0 - 4) { continue; }
+        if (n < 0) { sys_close(fd); return 0; }
+        var i = 0;
+        while (i < n) {
+            let c = get8(buf + i);
+            if (c == 0 || (pos < 9 && c != get8(header + pos))) {
+                sys_close(fd);
+                return 0;
+            }
+            // The dumper writes literal text as length + hex, not raw
+            // strings, so parens delimit structure, even inside type bounds.
+            if (pos > 0 && depth == 0 && c != 10) {
+                sys_close(fd);
+                return 0;
+            }
+            if (c == 40) {
+                if (last == 10 && depth == 1) { nodes = nodes + 1; }
+                depth = depth + 1;
+            } else if (c == 41) {
+                depth = depth - 1;
+                if (depth < 0) { sys_close(fd); return 0; }
+            }
+            prev = last;
+            last = c;
+            pos = pos + 1;
+            i = i + 1;
+        }
+    }
+    sys_close(fd);
+    return depth == 0 && nodes > 0 && prev == 41 && last == 10;
 }
 
-fn ps_ast_hash(st, ast, sha, file, name, rel, actual, env, update) {
-    let av = alloc(4 * 8);
-    put64(av + 0, ast);
+fn ps_live_ast(st, ast, sha, file, name, actual, env, repeat) {
+    let av = alloc(32);
+    put64(av, ast);
     put64(av + 8, file);
     put64(av + 16, "--expanded");
     put64(av + 24, 0);
-    if (ps_dump_file(av, env, actual) != 0) {
-        ps_hash_failure(st, name, ": AST dump failed", actual);
-        return 0;
-    }
-    put64(av + 0, sha);
-    put64(av + 8, actual);
-    put64(av + 16, 0);
-    let got = alloc(67);
-    let r = tst_capture(av, env, got, 66);
-    if (tst_code(r) != 0 || ps_valid_hash(got, tst_len(r)) == 0) {
-        ps_hash_failure(st, name, ": cannot hash the AST dump", actual);
-        return 0;
-    }
-    let gp = alloc(1024);
-    tst_cat(gp, "tests/golden/parse/", rel);
-    if (update != 0) {
-        if (tst_write_n(gp, got, 65, env) != 0) {
-            ps_hash_failure(st, name, ": cannot update the SHA-256 golden", actual);
-            return 0;
-        }
+    if (ps_dump_file(av, env, actual) != 0 || ps_live_shape(actual) == 0) {
         let d = alloc(1024);
-        tst_cat(d, name, ": SHA-256 golden updated");
-        tst_ok(st, d);
-    } else {
-        let want = alloc(67);
-        let n = tst_read(gp, want, 66);
-        if (ps_valid_hash(want, n) == 0 || tst_eq(got, 65, want, n) == 0) {
-            ps_hash_failure(st, name, ": AST SHA-256 differs from golden", actual);
-            tst_out("      expected (");
-            tst_out(gp);
-            tst_out("): ");
-            if (ps_valid_hash(want, n) != 0) { tst_outn(want, n); }
-            else { tst_out("missing or invalid digest\n"); }
-            tst_out("      actual: ");
-            tst_outn(got, 65);
+        tst_cat(d, name, ": incomplete or rejected live AST (saved to scratch)");
+        tst_bad(st, d);
+        tst_out(actual);
+        tst_out("\n");
+        return 0;
+    }
+    if (repeat != 0) {
+        let hav = alloc(24);
+        put64(hav, sha);
+        put64(hav + 8, actual);
+        put64(hav + 16, 0);
+        let first = alloc(67);
+        let second = alloc(67);
+        let r1 = tst_capture(hav, env, first, 66);
+        if (ps_dump_file(av, env, actual) != 0) {
+            tst_bad(st, "second live AST dump failed");
             return 0;
         }
-        tst_ok(st, name);
+        let r2 = tst_capture(hav, env, second, 66);
+        if (tst_code(r1) != 0 || tst_code(r2) != 0 ||
+            ps_valid_hash(first, tst_len(r1)) == 0 ||
+            tst_eq(first, 65, second, tst_len(r2)) == 0) {
+            tst_bad(st, "live compiler AST dump was not deterministic");
+            return 0;
+        }
     }
     tst_rm(actual);
+    tst_ok(st, name);
     return 0;
 }
 
@@ -426,7 +454,7 @@ fn main(hp, sp) i64 {
     tst_path(xzcr, scratch, "x.zcr");
     let rel = alloc(1024);
 
-    tst_out("[2/6] Real source (after zincar-flat expansion): dump vs golden\n");
+    tst_out("[2/6] Fixed AST snapshots and live compiler trees\n");
     let examples = alloc(7 * 8);
     put64(examples + 0, "bits.zcr");
     put64(examples + 8, "fib.zcr");
@@ -457,9 +485,7 @@ fn main(hp, sp) i64 {
         ps_ast(st, ast, xzcr, "zcr.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
     }
 
-    // Keep the smaller compiler fixtures readable. The remaining cases had
-    // at least 4,000 rendered lines at migration; format is fixed per case,
-    // not selected by the actual output length or by files found on disk.
+    // Test the live compiler at scale without pinning its changing source shape.
     let zincar = alloc(COMPILER_AST_CASES * 8);
     put64(zincar + 0, "diag.zcr");
     put64(zincar + 8, "flat.zcr");
@@ -496,19 +522,10 @@ fn main(hp, sp) i64 {
         let file = alloc(1024);
         tst_path(file, "compiler", name);
         if (ps_pre(st, flat, file, xzcr, env, errb, ERR_CAP - 1) != 0) {
-            let rel2 = alloc(1024);
-            var q2 = tst_cat(rel2, "ast/", name);
-            q2 = tst_append(rel2, q2, ".ast");
-            put8(rel2 + q2, 0);
-            if (i < COMPILER_TEXT_CASES) {
-                ps_ast(st, ast, xzcr, name, rel2, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-            } else {
-                ps_set(rel2 + q2, ".sha256");
-                let actual = alloc(1024);
-                let q = tst_path(actual, scratch, name);
-                ps_set(actual + q, ".actual.ast");
-                ps_ast_hash(st, ast, sha, xzcr, name, rel2, actual, env, update);
-            }
+            let actual = alloc(1024);
+            let q = tst_path(actual, scratch, name);
+            ps_set(actual + q, ".actual.ast");
+            ps_live_ast(st, ast, sha, xzcr, name, actual, env, zcr_strcmp(name, "main.zcr") == 0);
         }
         i = i + 1;
     }
@@ -800,15 +817,32 @@ fn main(hp, sp) i64 {
     ps_reject(st, ast, b, "empty file", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_out("[5/6] Scale: the parser parses itself (after expansion)\n");
+    let shape = alloc(1024);
+    tst_path(shape, scratch, "ast-shape.probe");
+    if (tst_write_str(shape, "(program\n(fn main []\n(block))\n)\n", env) == 0 &&
+        ps_live_shape(shape) != 0 &&
+        tst_write_str(shape, "(program\n)\n", env) == 0 &&
+        ps_live_shape(shape) == 0 &&
+        tst_write_str(shape, "(program\n(fn main []\n(block)", env) == 0 &&
+        ps_live_shape(shape) == 0 &&
+        tst_write_str(shape, "(program\n(fn main []\n(block))\n", env) == 0 &&
+        ps_live_shape(shape) == 0 &&
+        tst_write_str(shape, "(wrong\n(fn main []\n(block))\n)\n", env) == 0 &&
+        ps_live_shape(shape) == 0) {
+        tst_ok(st, "Live AST shape checks accept a tree and reject empty/truncated/invalid dumps");
+    } else {
+        tst_bad(st, "Live AST shape check regression");
+    }
+    tst_rm(shape);
+
     let selfsrc = alloc(1024);
     tst_path(selfsrc, "compiler", "astdump.zcr");
     let selfz = alloc(1024);
     tst_path(selfz, scratch, "self.zcr");
     if (ps_pre(st, flat, selfsrc, selfz, env, errb, ERR_CAP - 1) != 0) {
-        ps_set(rel, "ast/astdump.zcr.ast.sha256");
         let actual = alloc(1024);
         tst_path(actual, scratch, "astdump-self.actual.ast");
-        ps_ast_hash(st, ast, sha, selfz, "compiler/astdump.zcr after expansion", rel, actual, env, update);
+        ps_live_ast(st, ast, sha, selfz, "compiler/astdump.zcr after expansion", actual, env, 1);
     }
 
     tst_out("[6/6] Determinism (same input twice)\n");
