@@ -1,0 +1,51 @@
+import "../../lib/utf8.zcr";
+
+fn copy_local(dst: mut owned_bytes) i64 {
+    var source: [4]u8 = [195, 169, 0, 65];
+    match (utf8::append(mut dst, source)) {
+        case Appended() {}
+        case Invalid(at) { return 1; }
+        case StorageError(rc) { return 2; }
+    }
+    source[0] = 0;
+    return 0;
+}
+
+fn owned_count(src: scoped []u8) i64 {
+    match (utf8::count(src)) {
+        case Scalars(n) { return n; }
+        case Invalid(at) { return -1; }
+    }
+    return -2;
+}
+
+fn main() i64 {
+    let dst = owned_bytes(7);
+    if (copy_local(mut dst) != 0 || bytes_len(dst) != 4 ||
+        bytes_read(dst, 0) != 195 || bytes_read(dst, 2) != 0 ||
+        owned_count(bytes_view(dst)) != 3) { return 3; }
+    match (utf8::append(mut dst, str_view("词"))) {
+        case Appended() {}
+        case Invalid(at) { return 4; }
+        case StorageError(rc) { return 5; }
+    }
+    match (utf8::append(mut dst, str_view("A"))) {
+        case Appended() { return 6; }
+        case Invalid(at) { return 7; }
+        case StorageError(rc) { if (rc != -34) { return 8; } }
+    }
+    let bad: []u8 = "x\xe1\x80x";
+    match (utf8::append(mut dst, bad)) {
+        case Appended() { return 9; }
+        case Invalid(at) { if (at != 3) { return 10; } }
+        case StorageError(rc) { return 11; }
+    }
+    match (utf8::append(mut dst, str_view(""))) {
+        case Appended() {}
+        case Invalid(at) { return 12; }
+        case StorageError(rc) { return 13; }
+    }
+    if (bytes_len(dst) != 7 || bytes_read(dst, 3) != 65 ||
+        bytes_read(dst, 4) != 232 || owned_count(bytes_view(dst)) != 4) { return 14; }
+    return 42;
+}

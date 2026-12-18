@@ -1,0 +1,45 @@
+import "../../lib/utf8.zcr";
+
+fn inspect(src: scoped []u8) i64 {
+    match (utf8::count(src)) {
+        case Scalars(n) { return n; }
+        case Invalid(at) { return -1; }
+    }
+    return -2;
+}
+
+fn make(dst: mut owned_bytes) i64 {
+    let src = owned_bytes(6);
+    match (utf8::append(mut src, str_view("猫"))) {
+        case Appended() {}
+        case Invalid(at) { return 1; }
+        case StorageError(rc) { return 2; }
+    }
+    if (bytes_take(dst, src) != 0 || bytes_len(src) != 0) { return 3; }
+    let again: []u8 = "Z";
+    if (bytes_append(src, again) != 0 || bytes_read(src, 0) != 90) { return 4; }
+    return 0;
+}
+
+fn main() i64 {
+    let dst = owned_bytes(6);
+    let small = owned_bytes(1);
+    let source = owned_bytes(6);
+    let empty = owned_bytes(6);
+    let a: []u8 = "A";
+    let b: []u8 = "B";
+    if (bytes_append(dst, a) != 0 || make(mut dst) != 0) { return 10; }
+    if (bytes_len(dst) != 3 || bytes_read(dst, 0) != 231 ||
+        inspect(bytes_view(dst)) != 1) { return 11; }
+
+    if (bytes_append(small, a) != 0 || bytes_reserve(source, 4) != 0 ||
+        bytes_append(source, b) != 0) { return 12; }
+    // The content fits, but this mapping would exceed the destination limit.
+    if (bytes_take(small, source) != -34 || bytes_read(small, 0) != 65 ||
+        bytes_read(source, 0) != 66) { return 13; }
+    if (bytes_take(dst, empty) != 0 || bytes_len(dst) != 0 ||
+        bytes_len(empty) != 0) { return 14; }
+    if (bytes_take(dst, source) != 0 || bytes_len(source) != 0 ||
+        bytes_read(dst, 0) != 66) { return 15; }
+    return 42;
+}
