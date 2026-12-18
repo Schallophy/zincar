@@ -1378,7 +1378,7 @@ fn e_c_shims(g, first, imported) {
 }
 
 fn startup_args_check(h) {
-    if (startup_args_data(h) && c_abi(h)) {
+    if (startup_args_data(h) && c_abi(h) && !c_entry(h)) {
         be_fail("trusted startup arguments require a standalone executable");
     }
     return 0;
@@ -1386,6 +1386,13 @@ fn startup_args_check(h) {
 
 fn be_check(h, guard) {
     startup_args_check(h);
+    if (c_entry(h)) {
+        var d = c_exports(h);
+        while (d && zcr_strcmp(sdata(get64(d + 8)), "hosted_entry") != 0) { d = get64(d); }
+        if (!d || get64(d + 16) != 0 || c_ret(d) != 3) {
+            be_fail("--c-entry requires export C fn hosted_entry() i32");
+        }
+    }
     var mainf = 0;
     let macho_intel = get64(h + 168) == 3;
     var f = fns(h);
@@ -1821,6 +1828,16 @@ fn be_run(h, mainf, stack, model, guard, sink) {
     } else {
         if (c_abi(h)) {
             e_c_header(g, h);
+            if (c_entry(h)) {
+                bo(g, ".globl main\n.type main,@function\nmain:\n");
+                let a = startup_args_data(h);
+                if (a) {
+                    bo(g, "    movsxd rdi, edi\n    lea rax, [rip + ");
+                    bo_sym(g, d_name(a));
+                    bo(g, "]\n    mov [rax], rdi\n    mov [rax+8], rsi\n    mov [rax+16], rdx\n");
+                }
+                bo(g, "    jmp hosted_entry\n.size main, .-main\n");
+            }
             e_c_shims(g, c_exports(h), 0);
             e_c_shims(g, c_imports(h), 1);
         }
