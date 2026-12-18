@@ -297,6 +297,7 @@ fn sys_num_of(h, p) {
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return tsel(is_macos(h), 0 - 1, 228); }
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return tsel(is_macos(h), 0x20000E6, 7); }
+    if (zcr_strcmp(sdata(p), "open_dir") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
     if (zcr_strcmp(sdata(p), "realtime") == 0) { return tsel(is_macos(h), 33554960, 228); }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
@@ -367,6 +368,7 @@ fn sys_num(p) {
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return 228; }
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return 2; }
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return 7; }
+    if (zcr_strcmp(sdata(p), "open_dir") == 0) { return 2; }
     if (zcr_strcmp(sdata(p), "realtime") == 0) { return 228; }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
@@ -930,6 +932,17 @@ fn e_inst(g, f, x) {
         }
         if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
             return e_sys_open_append(g, f, x);
+        }
+        if (zcr_strcmp(sdata(i_f1(x)), "open_dir") == 0) {
+            let ap = i_argp(x);
+            e_ldv(g, "rdi", get64(ap), get64(ap + 8));
+            // O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC, with O_RDONLY == 0.
+            bo_beg(g); bo_num(g, "mov esi, ", tsel(is_macos(h), 17826048, 720896)); bo_end(g);
+            bo_beg(g); bo_num(g, "mov eax, ", sys_num_of(h, i_f1(x))); bo_end(g);
+            bol(g, "syscall");
+            if (is_macos(h)) { e_norm_sys(g); }
+            if (i_dst(x) >= 0) { e_svd(g, i_dst(x), "rax"); }
+            return 0;
         }
         if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
             let ap = i_argp(x);
@@ -1738,6 +1751,8 @@ fn e_gd_helper(g) {
         bol(g, "mov rsi, r8");
         bol(g, "add rsi, 19");
     }
+    bol(g, "cmp rdx, 255");
+    bol(g, "jg __zcr_gd_long_name");
     bol(g, "mov [r9], dl");             // namelen
     bol(g, "mov [r9+1], cl");           // type
     bol(g, "add rdx, 1");
@@ -1756,6 +1771,9 @@ fn e_gd_helper(g) {
     bo(g, "__zcr_gd_fin:\n");
     bol(g, "mov rax, r9");
     bol(g, "sub rax, rbx");
+    bol(g, "jmp __zcr_gd_ret");
+    bo(g, "__zcr_gd_long_name:\n");
+    bol(g, "mov rax, -36");
     bol(g, "jmp __zcr_gd_ret");
     bo(g, "__zcr_gd_zero:\n");
     bol(g, "mov rax, 0");

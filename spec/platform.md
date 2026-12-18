@@ -392,14 +392,16 @@ argument registers. There is no SEH unwind metadata or general C FFI.
   same volume. Creation inherits Windows ACLs; the POSIX mode argument is not
   applied. Stat reports synthetic regular/directory modes, 64-bit byte size
   and Unix mtime (seconds plus nanoseconds at Windows' 100 ns precision).
-- Programs using `getdents` use [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
-  with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` for
-  read-only opens. [GetFileInformationByHandleEx](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-getfileinformationbyhandleex)
-  checks attributes and reads `FileIdBothDirectoryInfo` on that same handle.
-  A final reparse point cannot be enumerated (`-40`); reported entries with
-  this attribute are links, including directory junctions. This does not
-  prevent Windows from resolving reparse points in intermediate components.
-  A regular file returns `-20` from `getdents` without advancing file I/O.
+- Windows x64 `open_dir` uses [CreateFileW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew)
+  with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT` and
+  validates the opened handle using `FileAttributeTagInfo`. It closes and
+  rejects a final reparse point (`-40`) or regular file (`-20`). This does
+  not prevent Windows from resolving reparse points in intermediate components.
+  Ordinary file opens always keep their normal following behavior; referencing
+  directory operations no longer changes File reads. Native enumeration uses
+  `FileIdBothDirectoryInfo` on the same handle. Directory enumeration in the
+  Windows IR interpreter is explicitly unavailable (`-38`), not emulated by
+  reopening a path.
 - A 4 KiB page per active directory holds a cursor and OS records until
   `close`. Reads emit only complete packed UTF-8 entries; `-22` if no entry
   fits, `-36` if the UTF-8 name exceeds 255 bytes, `-84` for invalid UTF-16.
