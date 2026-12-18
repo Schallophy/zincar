@@ -1,49 +1,26 @@
 """Run the staged compiler-private storage and existing Text transfer on Linux."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
-from ir.interp import Interp
-from ir.model import parse
+IR_EVENTS = ROOT / "ir" / "test_memory_events.py"
 
 
-def run(command, want=0):
-    p = subprocess.run(command, cwd=ROOT, capture_output=True, timeout=30)
+def run(command, want=0, data=None):
+    p = subprocess.run(command, cwd=ROOT, input=data, capture_output=True, timeout=30)
     assert p.returncode == want, (command, p.returncode, p.stderr.decode(errors="replace"))
     return p.stdout
 
 
 def check_ir(source, want, expected):
-    model = Interp(parse(source.decode()))
-    alloc, free = model.syscalls["mem_alloc"], model.syscalls["mem_free"]
-    events, live = [], {}
-
-    def track_alloc(size):
-        if size == (1 << 60) + 16:
-            events.append(("oom", size))
-            return -12
-        ptr = alloc(size)
-        assert ptr > 0 and ptr not in live, (ptr, size)
-        live[ptr] = size
-        events.append(("alloc", size))
-        return ptr
-
-    def track_free(ptr, size):
-        assert live.pop(ptr) == size, (ptr, size)
-        code = free(ptr, size)
-        assert code == 0, code
-        events.append(("free", size))
-        return code
-
-    model.syscalls.update(mem_alloc=track_alloc, mem_free=track_free)
-    result = model.call("main", [])
-    assert result == want, (result, events)
-    assert events == expected, events
-    assert not live and not model.mappings, (live, model.mappings)
+    events = json.loads(run([sys.executable, "-I", "-B", IR_EVENTS,
+                             "--want", str(want), "--oom-size", str((1 << 60) + 16)],
+                            data=source))
+    assert [tuple(event) for event in events] == expected, events
 
 
 def staged_events():
