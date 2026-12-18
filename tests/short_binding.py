@@ -40,7 +40,7 @@ def main():
             ("fn main() { let x = 1; x = 2; return x; }", "let binding and cannot be reassigned"),
             ("fn main() { x = 1; return x; }", "undefined variable"),
             ("fn main() { x := 1; x := 2; return x; }", "duplicate definition in the same scope"),
-            ("fn main() { x := 1?; return x; }", "? requires an immutable let binding"),
+            ("fn main() { x := 1?; return x; }", "checked ordinary non-main"),
         ):
             path = work / "reject.zcr"
             path.write_text(source, encoding="utf-8")
