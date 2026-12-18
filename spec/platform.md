@@ -314,7 +314,7 @@ conversion** to a new writable folder. In that folder in Windows Command Prompt:
 
 ```bat
 tests\windows-native.cmd
-bin\zincar.cmd build examples/hello.zcr -o greeting.exe
+bin\zincar.cmd build examples/hello.zcr --raw -o greeting.exe
 greeting.exe
 ```
 
