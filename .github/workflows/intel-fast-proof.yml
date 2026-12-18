@@ -1,0 +1,71 @@
+name: Intel fast CI proof
+
+# This one-off measurement is not a required or default PR check.
+on:
+  push:
+    branches: [ci/intel-fast-proof]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  compare:
+    if: github.repository_id == '1500105818' && github.ref == 'refs/heads/ci/intel-fast-proof'
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - name: Check out the exact measured revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Verify protected producer coordinates and download the pinned archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/Schallophy/zincar"
+          revision="d66f385d8735574e35c96bb406d2c83b89f9a4cb"
+          run="50243372861"
+          artifact="17203350363"
+          digest="sha256:e8f0d5a9f7de750abf1a60d322afee14c9cb9809f4bd43405fd97156421aaee3"
+          gh api "$repo/actions/runs/$run" | jq -e --arg sha "$revision" '
+            .head_sha == $sha and .head_branch == "main" and .event == "push"
+            and .repository.id == 1500105818 and .head_repository.id == 1500105818
+            and .run_attempt == 1 and .conclusion == "success"'
+          gh api "$repo/actions/artifacts/$artifact" | jq -e --arg sha "$revision" --arg digest "$digest" '
+            .expired == false and .digest == $digest and .name == "zincar-frozen-macos-x86_64-1"
+            and .workflow_run.id == 50243372861 and .workflow_run.head_sha == $sha
+            and .workflow_run.repository_id == 1500105818 and .workflow_run.head_repository_id == 1500105818'
+          /usr/bin/time -p gh api "$repo/actions/artifacts/$artifact/zip" > "$RUNNER_TEMP/predecessor.zip"
+      - name: Measure pinned reconstruction, strict tests and fresh install together
+        shell: bash
+        run: |
+          set -euo pipefail
+          for root in strict installed; do
+            git clone --quiet --no-local . "$RUNNER_TEMP/fast-$root"
+            git -C "$RUNNER_TEMP/fast-$root" checkout --quiet --detach "$GITHUB_SHA"
+          done
+          /usr/bin/time -p python -I -B tools/ci_fast_posix.py \
+            --archive "$RUNNER_TEMP/predecessor.zip" \
+            --archive-sha256 e8f0d5a9f7de750abf1a60d322afee14c9cb9809f4bd43405fd97156421aaee3 \
+            --manifest-sha256 c6a63811aa3eaf236a509ddbc38b828e156490e140f17c0d179418269791ddad \
+            --strict-root "$RUNNER_TEMP/fast-strict" \
+            --installed-root "$RUNNER_TEMP/fast-installed"
+      - name: Measure cold, strict and installed reference on the same runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          for root in cold strict installed; do
+            git clone --quiet --no-local . "$RUNNER_TEMP/source-$root"
+            git -C "$RUNNER_TEMP/source-$root" checkout --quiet --detach "$GITHUB_SHA"
+          done
+          (cd "$RUNNER_TEMP/source-cold" && /usr/bin/time -p python -I -B tests/ci_source_install.py cold macos-x86_64)
+          (cd "$RUNNER_TEMP/source-strict" && /usr/bin/time -p ./bin/zincar test -j 4 --trust --strict)
+          (cd "$RUNNER_TEMP/source-installed" && /usr/bin/time -p python -I -B tests/ci_source_install.py installed macos-x86_64)
