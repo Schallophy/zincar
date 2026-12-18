@@ -1,0 +1,74 @@
+import "std:result";
+
+// Both direct read-only call loans and text_view must see the owning
+// descriptor's current payload, regardless of its backing storage layout.
+fn inspect(t: Text, last: i64) i64 {
+    let n = text_len(t);
+    if (n == 0) { return 0; }
+    return inspect_view(text_view(t), last);
+}
+fn inspect_view(bytes: scoped []u8, last: i64) i64 {
+    if (bytes[len(bytes) - 1] != last) { return -1; }
+    return len(bytes);
+}
+fn fixture(short: []u8) i64 {
+    let t = text(4097);
+    if (text_append(t, short) != 0) { return 1; }
+    if (text_append(t, "u") != 0 || inspect(t, 117) != 4) { return 2; }
+    if (text_append(t, "u") != 0 || inspect(t, 117) != 5) { return 10; }
+    let a = t;
+    let b = a;
+    let status = text_append(t, "x");
+    if (status != 0 && status != -12) { return 3; }
+    if (status == -12 && inspect(t, 117) != 5) { return 4; }
+    if (status == 0 && inspect(t, 120) != 6) { return 5; }
+    if (inspect(a, 117) != 5 || inspect(b, 117) != 5) { return 6; }
+    if (status == -12) { return 7; }
+    return 0;
+}
+fn empty_fixture() i64 {
+    let t = text(17);
+    let a = t;
+    if (text_append(a, "Y") != 0) { return 8; }
+    if (inspect(t, 0) != 0 || inspect(a, 89) != 1) { return 9; }
+    return 0;
+}
+fn page_fixture() i64 {
+    var input: [4096]u8 = [];
+    let raw = text(4096);
+    if (text_append(raw, input[0..4096]) != 0 || inspect(raw, 0) != 4096) { return 11; }
+    let prepared = text(4096);
+    if (text_append(prepared, input[0..4096]) != 0) { return 12; }
+    let retained = prepared;
+    if (inspect(retained, 0) != 4096) { return 13; }
+    return 0;
+}
+var noted: i64 = 0;
+fn note_error() i64 { noted = 1; return 0; }
+fn fail_inner() result::Result<i64,i64> { return result::Result<i64,i64>.Err(-73); }
+fn fail_with_snapshot() result::Result<i64,i64> {
+    let t = text();
+    if (text_append(t, "Q") != 0) { return result::Result<i64,i64>.Err(-12); }
+    let a = t;
+    defer note_error();
+    if (inspect(a, 81) != 1) { return result::Result<i64,i64>.Err(-1); }
+    let unreachable = fail_inner()?;
+    return result::Result<i64,i64>.Ok(unreachable);
+}
+fn early_fixture() i64 {
+    match (fail_with_snapshot()) {
+        case Ok(n) { return 14; }
+        case Err(e) { if (e == -73 && noted == 1) { return 0; } return 15; }
+    }
+    return 16;
+}
+fn main() i64 {
+    let short: []u8 = "axz";
+    let r = fixture(short);
+    if (r != 0) { return r; }
+    let e = empty_fixture();
+    if (e != 0) { return e; }
+    let pg = page_fixture();
+    if (pg != 0) { return pg; }
+    return early_fixture();
+}
