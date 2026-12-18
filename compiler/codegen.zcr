@@ -498,6 +498,7 @@ fn sizeof_base(b) {
 fn type_size(g, raw, line) {
     let tc = resolve_bound(g, raw);
     if (tc == 0) { g_fail(g, line, "sizeof requires a type"); }
+    if (is_text_result(tc)) { g_fail(g, line, "Result<Text,E> has no public value layout"); }
     if (tc == LANG_F64) { fp_enable(g, line); return 8; }
     if (tc_is_slice(tc)) { return 16; }             // (ptr, len)
     if (tc_is_arr(tc)) {                            // [N]T
@@ -2215,6 +2216,13 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
 // Slices and enums use the same calling convention: p0 is caller-owned
 // storage, and the callee writes every word before it returns.
 fn gen_call_sret(g, e, line, size) {
+    let slot = new_tmp(g);
+    emit_alloca(g, slot, size);
+    gen_call_sret_at(g, e, line, slot);
+    return vnew(g, 1, slot);
+}
+
+fn gen_call_sret_at(g, e, line, slot) {
     let p = n_name(e);
     let n = n_namelen(e);
     check_borrow_call_raw(g, e, line);
@@ -2238,12 +2246,8 @@ fn gen_call_sret(g, e, line, size) {
     }
     let fnode = get64(sig + 48);
     let nslots = get64(sig + 24);
-    let slot = new_tmp(g);
-    emit_alloca(g, slot, size);
     let argv = gen_args_fn(g, e, fnode, nslots, slot);
-    emit_call(g, 0 - 1, get64(sig + 32), argv, nslots);
-
-    return vnew(g, 1, slot);
+    return emit_call(g, 0 - 1, get64(sig + 32), argv, nslots);
 }
 
 fn gen_call_slice(g, e, line) {

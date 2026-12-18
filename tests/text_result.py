@@ -1,5 +1,6 @@
 """Execute fallible Text ownership on native code and the IR runner."""
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -22,6 +23,10 @@ def exercise(compiler, root, target, work, *, build, env=None):
         assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
         ir = compile_ir(FIXTURE, *flags)
         assert ir.returncode == 0 and not ir.stderr, ir
+        if not flags:
+            wrapper = re.search(rb"^fn forward\(.*?(?=^fn |\Z)", ir.stdout, re.MULTILINE | re.DOTALL)
+            assert wrapper and b"alloca" not in wrapper.group(), wrapper
+            assert b"call relay(" in wrapper.group() and b"call note(" in wrapper.group(), wrapper.group()
         path = work / ("text-result" + suffix + ".ir")
         path.write_bytes(ir.stdout)
         driver = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -39,6 +44,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         (imported + "fn bad(t: result::Result<Text,i64>) i64 { return 0; } fn main() i64 { return 0; }",
          b"not a by-value parameter"),
         (imported + maker + "fn main() i64 { make(); return 0; }", b"consume Result<Text,E>"),
+        (imported + "fn main() i64 { return sizeof(result::Result<Text,i64>); }", b"no public value layout"),
         (imported + maker + "fn main() i64 { let result = make(); return 0; }", b"consume Result<Text,E>"),
         (imported + maker + "fn wrong() result::Result<i64,i32> { let v = make()?; "
          "return result::Result<i64,i32>.Ok(0); } fn main() i64 { return 0; }", b"error type must match exactly"),

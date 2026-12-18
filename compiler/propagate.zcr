@@ -97,6 +97,14 @@ fn gen_try_binding(g, s) {
 const TEXT_RESULT_SLOT = 40;
 
 fn gen_text_result_return(g, e, rt, line) {
+    if (e && n_kind(e) == 18 && expr_type(g, e) == rt) {
+        // Pass the caller's result memory through the ordinary argument
+        // lowering. This is not a tail call: our defers still run.
+        let slot = new_tmp(g);
+        emit_copy(g, slot, vnew(g, 2, 0));
+        gen_call_sret_at(g, e, line, slot);
+        return route_return(g, vnew(g, 0, 0));
+    }
     if (!e || n_kind(e) != 39 || expr_type(g, e) != rt || enum_carrier(g, rt) != 2) {
         g_fail(g, line, "return Result<Text,E>.Ok(local_text) or Result<Text,E>.Err(error)");
     }
