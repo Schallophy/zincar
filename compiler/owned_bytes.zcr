@@ -270,7 +270,9 @@ fn owner_slice(g, a, op) {
     if (op == 4 && ((!tc_is_slice(ty) && !tc_is_arr(ty)) || (ty & 15) != 5)) {
         g_fail(g, n_line(a), "bytes_append requires a byte view or byte array");
     }
-    return gen_slice_as(g, a, n_line(a), 261 | b2(op == 9, SLICE_RW, 0));
+    // Append copies bytes before returning and never publishes their view.
+    if (op == 4) { return gen_slice_checked(g, a, n_line(a), 261, 1); }
+    return gen_slice_as(g, a, n_line(a), 261 | SLICE_RW);
 }
 
 fn owner_append(g, ptr, pr, res, done, failed) {

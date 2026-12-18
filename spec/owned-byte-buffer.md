@@ -101,8 +101,8 @@ to a nested scoped helper, then resume normal use after the call.
 
 A scoped parameter can be indexed, measured, or forwarded to another scoped
 parameter, including as a checked subrange such as `src[lo..hi]`.
-`slice_overlaps`, the source position of `slice_copy`, and `write_view`
-consume it synchronously. The view and its subranges cannot be stored,
+`slice_overlaps`, the source position of `slice_copy`, the input of `bytes_append`,
+and `write_view` consume it synchronously. The view and its subranges cannot be stored,
 returned, converted to an address (even in an unsafe block), or passed to
 an ordinary slice parameter, unsafe function, generic function, FFI, or delayed
 call. Returning copied bytes, lengths or address-free metadata is fine.

@@ -63,7 +63,7 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, Path("lib/checked_int.zcr"),
-            FIXTURES / "utf8.zcr", Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
+            FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,

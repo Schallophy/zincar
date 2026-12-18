@@ -64,3 +64,17 @@ pub fn count(src: scoped []u8) self::Count {
     }
     return self::Count.Scalars(scalars);
 }
+
+pub enum Append { Appended(), Invalid(i64), StorageError(i64) }
+
+// Validate one self-contained UTF-8 segment, then copy its bytes into out.
+// Neither malformed input nor storage failure changes the destination.
+pub fn append(out: mut owned_bytes, src: scoped []u8) self::Append {
+    match (self::count(src)) {
+        case Scalars(n) {}
+        case Invalid(at) { return self::Append.Invalid(at); }
+    }
+    let rc = bytes_append(out, src);
+    if (rc != 0) { return self::Append.StorageError(rc); }
+    return self::Append.Appended();
+}
