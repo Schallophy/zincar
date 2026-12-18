@@ -27,9 +27,9 @@ def exercise(compiler, root, target, work, *, env=None, build=None):
     write(project / "left/same.zcr", "fn left_value() i64 { return 12; }\n")
     write(project / "right/same.zcr", "fn right_value() i64 { return 20; }\n")
 
-    def compile_raw(spelling, label, *, failure=False, source_cwd=False, code_target=target, safe=True):
+    def compile_raw(spelling, label, *, failure=False, source_cwd=False, code_target=target, safe=True, stdlib_root=None):
         args = [compiler, spelling, "--emit=ir", "--target=" + code_target,
-                "--stdlib-root=" + (root / "lib").as_posix()]
+                "--stdlib-root=" + (stdlib_root or root / "lib").as_posix()]
         if safe:
             args.append("--safe")
         if source_cwd:
@@ -136,8 +136,31 @@ fn main() i64 {{
 include "left/../missing relative.zcr";
 fn main() i64 { return 42; }
 """)
-    stderr = compile_raw(str(missing), "missing-import", failure=True)
-    assert b"missing relative.zcr" in stderr and b"cannot read file" in stderr, stderr
+    def missing_at(spelling, origin, line, column, child, **kwargs):
+        stderr = compile_raw(spelling, "missing-source", failure=True, **kwargs)
+        site = f"{origin.name}:{line}:{column}: error: cannot read file: ".encode()
+        assert site in stderr and stderr.rstrip().endswith(child.encode()), stderr
+
+    missing_at(str(missing), missing, 2, 9, "missing relative.zcr")
+    direct = project / "bad import.zcr"
+    # The loader strips the comment without moving the filename on the
+    # physical line. Use a multibyte comment so byte and character columns differ.
+    import_line = '  /* 雪 */ import "./left/../missing relative.zcr";'
+    direct.write_bytes(("module entry;\r\n" + import_line + "\r\n").encode())
+    import_column = import_line.encode().index(b'"') + 1
+    missing_at(str(direct), direct, 2, import_column, "missing relative.zcr")
+    nested = write(project / "left/nested import.zcr",
+                   'module nested;\n\n    import "nested missing.zcr";\n')
+    top = write(project / "transitive missing.zcr",
+                'import "left/nested import.zcr";\nfn main() i64 { return 42; }\n')
+    missing_at(str(top), nested, 3, 12, "nested missing.zcr")
+
+    # A recognized std import still reports the caller if its installed
+    # module file is unavailable. The override is an existing, empty directory.
+    empty_stdlib = project / "empty stdlib"
+    empty_stdlib.mkdir()
+    missing_std = write(project / "missing std.zcr", '// leading line\nimport "std:io";\n')
+    missing_at(str(missing_std), missing_std, 2, 8, "stdio.zcr", stdlib_root=empty_stdlib)
     broken = write(project / "left/bad semantic.zcr", """// first line
 fn broken() i64 { return nonexistent_path_test_symbol; }
 """)
