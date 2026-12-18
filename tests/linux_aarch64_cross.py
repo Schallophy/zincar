@@ -83,14 +83,14 @@ def package(directory):
             (directory / "opt.s").write_bytes(text)
     for name, source in (("zincar1", "compiler/main.zcr"),
                          ("zincar-as", "compiler/as.zcr"), ("mkexe", "tools/mkexe.zcr")):
-        run(CLI, "build", source, TARGET, "--stack=compiler", "-o", directory / name)
+        run(CLI, "build", source, TARGET, "--raw", "--stack=compiler", "-o", directory / name)
 
     # Match the generated getcwd instruction to its actual on-disk opcode.
     # Earlier the register-only decoder encoded this as an unallocated word.
     mkexe = elf(directory / "mkexe")
     entry = struct.unpack_from("<Q", mkexe, 24)[0]
     base = struct.unpack_from("<Q", mkexe, 80)[0]
-    mkasm = run(CLI, "emit-elf-asm", "tools/mkexe.zcr", TARGET, "--stack=compiler")
+    mkasm = run(CLI, "emit-elf-asm", "tools/mkexe.zcr", TARGET, "--raw", "--stack=compiler")
     instructions = [line for row in mkasm.split(b".data\n", 1)[0].splitlines()
                     if (line := row.strip()) and not line.startswith(b".") and not line.endswith(b":")]
     matches = [i for i, line in enumerate(instructions) if line == b"cmp x1, #1024"]
@@ -105,7 +105,7 @@ def package(directory):
     assert denied.returncode == 2 and b"cross output" in denied.stderr
     with tempfile.TemporaryDirectory() as tmp:
         source = Path(tmp) / "unimplemented.zcr"
-        source.write_text("fn main() i64 { return sys_monotonic_ns(); }\n")
+        source.write_text("fn main() i64 { unsafe { return sys_monotonic_ns(); } }\n")
         denied = subprocess.run((CLI, "build", source, TARGET, "-o", Path(tmp) / "bad"),
                                 cwd=ROOT, capture_output=True, timeout=60)
         assert denied.returncode != 0 and b"monotonic_ns is not supported" in denied.stderr

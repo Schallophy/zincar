@@ -26,7 +26,7 @@ fn main() i64 {
         run(CLI, "build", src, "--safe", "--opt", "-o", exe)
         run(exe, code=42)
         dump = work / "astdump"
-        run(CLI, "build", ROOT / "compiler/astdump.zcr", "--stack=compiler", "-o", dump)
+        run(CLI, "build", ROOT / "compiler/astdump.zcr", "--raw", "--stack=compiler", "-o", dump)
         output = run(dump, src).stdout
         assert "un -" in output and "var-ref N" in output and "sizeof i8" in output, output[-1500:]
         for target in ("macos-aarch64", "windows-x86_64"):
