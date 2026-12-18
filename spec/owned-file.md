@@ -64,8 +64,12 @@ provided by this slice.
 ## Propagate errors with `?`
 
 In an ordinary checked function returning the standard `Result<T,i64>`,
-append `?` to a direct File call in an immutable binding. It passes through
-the exact negative errno and runs normal return cleanup:
+append `?` to a direct File call in a checked binding. It passes through
+the exact negative errno and runs normal return cleanup. The short form
+`file := file_open_read(path)?` creates the same immovable File owner, not
+a reassignable descriptor. Scalar results such as
+`count := file_read(file, view_mut(buffer))?` are ordinary inferred mutable
+locals. All existing owner and borrow restrictions still apply:
 
 ```zincar
 import "std:result";

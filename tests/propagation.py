@@ -29,7 +29,7 @@ var closed:i64 = 0;
 fn clean() i64 { closed = closed + 1; return 0; }
 fn empty() option::Option<i64> {
     defer clean();
-    let missing = option::Option<i8>.None()?;
+    missing := option::Option<i8>.None()?;
     return option::Option<i64>.Some(0);
 }
 fn main() i64 {
@@ -51,6 +51,8 @@ fn main() i64 {
             ("generic", "fn f<T>(a:T) option::Option<T> { let x = option::Option<T>.Some(a)?; return option::Option<T>.Some(x); }", "checked ordinary"),
             ("unsafe", "fn f() option::Option<i64> { unsafe { let v = option::Option<i64>.None()?; return option::Option<i64>.Some(v); } }", "outside unsafe"),
             ("var", "fn f() option::Option<i64> { var x = option::Option<i64>.None()?; return option::Option<i64>.Some(x); }", "immutable let"),
+            ("short-for-init", "fn f() option::Option<i64> { for (x := option::Option<i64>.None()?; false; ) {} return option::Option<i64>.Some(4); }", "? is not allowed in a for initializer"),
+            ("short-numeric", "fn f() option::Option<i64> { x := 1?; return option::Option<i64>.Some(4); }", "use match for other types"),
             ("for-init", "fn f() option::Option<i64> { for (let x = option::Option<i64>.None()?; false; ) {} return option::Option<i64>.Some(4); }", "? is not allowed in a for initializer"),
             ("non-tail", "fn f() option::Option<i64> { let x = option::Option<i64>.None()? + 1; return option::Option<i64>.Some(x); }", "end of bind"),
             ("own-lookalike", "enum Option<T> { None, Some(T) } fn f() Option<i64> { let x = Option<i64>.None()?; return Option<i64>.Some(x); }", "use match for other types"),
@@ -58,7 +60,7 @@ fn main() i64 {
 fn f() option::Option<str> {
     var raw:str = 0;
     unsafe { raw = alloc(8); }
-    let x = option::Option<str>.Some(raw)?;
+    x := option::Option<str>.Some(raw)?;
     return option::Option<str>.Some(x);
 }
 """, "points into this function's own alloc"),
