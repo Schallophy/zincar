@@ -11,6 +11,7 @@ const OWN_BYTES_TAKE = 19;
 const OWN_TEXT_INIT = 20;
 const OWN_TEXT_LEN = 21;
 const OWN_TEXT_APPEND = 22;
+const OWN_TEXT_SWAP = 23;
 const OWN_BYTE_MAX = 9223372036854775807;
 
 fn owned_result_tag(rt) {
@@ -42,13 +43,14 @@ fn owner_op(p, n) {
     if (name_is(p, n, "text", 4)) { return OWN_TEXT_INIT; }
     if (name_is(p, n, "text_len", 8)) { return OWN_TEXT_LEN; }
     if (name_is(p, n, "text_append", 11)) { return OWN_TEXT_APPEND; }
+    if (name_is(p, n, "text_swap_bytes", 15)) { return OWN_TEXT_SWAP; }
     return 0;
 }
 
 fn owner_arity(op) {
     if (op == 1 || op == OWN_TEXT_INIT) { return 0; }
     if (op == 6) { return 3; }
-    if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12 || (op >= 14 && op <= 17) || op == OWN_BYTES_TAKE || op == OWN_TEXT_APPEND) { return 2; }
+    if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12 || (op >= 14 && op <= 17) || op == OWN_BYTES_TAKE || op == OWN_TEXT_APPEND || op == OWN_TEXT_SWAP) { return 2; }
     return 1;
 }
 
@@ -428,9 +430,21 @@ fn gen_owner_call(g, e, op) {
     // source arguments. Subsequent occurrences (including reads) are invalid.
     borrow_push(g, b, line, 0);
     if (op == OWN_TEXT_APPEND) { text_append_checked(g, e, ptr, res); }
+    else if (op == OWN_TEXT_SWAP) { text_swap_checked(g, e, ptr, res); }
     else { owner_args(g, e, op, ptr, res); }
     borrow_pop(g, mark);
     return vnew(g, 1, res);
+}
+
+// A decoded ASCII literal has no dynamic source to validate. Scan its
+// compiler-owned bytes, including explicit NUL, without emitting a loop.
+fn text_ascii_literal(e) {
+    if (n_kind(e) != 14) { return 0; }
+    let p = n_blob(e);
+    for (var i = 0; i < n_extra(e); i = i + 1) {
+        if (get8(p + i) > 127) { return 0; }
+    }
+    return 1;
 }
 
 // The Text tag can reach this write path or destruction, never the raw-byte
@@ -445,14 +459,19 @@ fn text_append_checked(g, e, dst, res) {
     else if (n_kind(a) == 14) { pr = gen_read_slice(g, a, n_line(a), 1); }
     else { pr = owner_slice(g, a, 4); }
     let done = new_lab(g);
-    let invalid = new_lab(g);
     let failed = new_lab(g);
-    text_validate(g, vp_a(pr), vp_b(pr), invalid);
+    var invalid = 0;
+    if (!text_ascii_literal(a)) {
+        invalid = new_lab(g);
+        text_validate(g, vp_a(pr), vp_b(pr), invalid);
+    }
     owner_append(g, dst, pr, res, done, failed);
     emit_jump(g, done);
-    emit_label(g, invalid);
-    emit_const(g, res, -84);
-    emit_jump(g, done);
+    if (invalid) {
+        emit_label(g, invalid);
+        emit_const(g, res, -84);
+        emit_jump(g, done);
+    }
     emit_label(g, failed);
     emit_const(g, res, -34);
     emit_label(g, done);
@@ -537,5 +556,34 @@ fn text_validate(g, base, len, invalid) {
     emit_binop(g, i, 1, ix, vnew(g, 0, 1));
     emit_jump(g, scan);
     emit_label(g, valid);
+    return 0;
+}
+
+// After validating the incoming bytes we can exchange mappings. The old
+// text becomes ordinary bytes, available for the next refill.
+fn text_swap_checked(g, e, dst, res) {
+    let line = n_line(e);
+    let src = get64(owner_named(g, n_kid(e, 1), line) + 56);
+    if (get64(src + 16) == OWN_BYTE_BORROWED) {
+        g_fail(g, line, "text_swap_bytes source must be a local owned byte buffer");
+    }
+    let failed = new_lab(g);
+    let invalid = new_lab(g);
+    let done = new_lab(g);
+    sc_guard(g, owner_load(g, src, 2), 13, owner_load(g, dst, 3), failed);
+    sc_guard(g, owner_load(g, dst, 2), 13, owner_load(g, src, 3), failed);
+    text_validate(g, owner_load(g, src, 0), owner_load(g, src, 1), invalid);
+    for (var i = 0; i < 3; i = i + 1) {
+        let old = owner_load(g, dst, i);
+        owner_store(g, dst, i, owner_load(g, src, i));
+        owner_store(g, src, i, old);
+    }
+    emit_jump(g, done);
+    emit_label(g, invalid);
+    emit_const(g, res, -84);
+    emit_jump(g, done);
+    emit_label(g, failed);
+    emit_const(g, res, -34);
+    emit_label(g, done);
     return 0;
 }

@@ -31,6 +31,13 @@ def exercise(compiler, root, target, work, *, build, env=None):
         p = run([sys.executable, "-I", "-B", "-c", driver, str(ROOT), path])
         assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
 
+    literal = work / "text-ascii-literal.zcr"
+    literal.write_text('fn main() i64 { let t = text(); return text_append(t, "ASCII\\0"); }',
+                       encoding="utf-8")
+    literal_ir = compile_ir(literal)
+    assert literal_ir.returncode == 0 and not literal_ir.stderr, literal_ir
+    assert b"-84" not in literal_ir.stdout, literal_ir.stdout
+
     bad = work / "text-owner-reject.zcr"
     for source, diagnostic in (
         ("fn main() i64 { let t = text(); return bytes_write(t, 0, 255); }",
