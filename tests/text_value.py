@@ -21,7 +21,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
 
     for suffix, flags in (("", ()), ("-opt", ("--opt",))):
         p = run([build("text-value" + suffix, FIXTURE, *flags)])
-        assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
+        assert (p.returncode, p.stdout, p.stderr) == (42, "A\0中😀\n\n".encode("utf-8"), b""), p
         ir = compile_ir(FIXTURE, *flags)
         assert ir.returncode == 0 and not ir.stderr, ir
         path = work / ("text-value" + suffix + ".ir")
@@ -29,7 +29,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         driver = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
                   "runpy.run_module('ir.interp', run_name='__main__')")
         p = run([sys.executable, "-I", "-B", "-c", driver, str(ROOT), path])
-        assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
+        assert (p.returncode, p.stdout, p.stderr) == (42, "A\0中😀\n\n".encode("utf-8"), b""), p
 
     literal = work / "text-ascii-literal.zcr"
     literal.write_text('fn main() i64 { let t = text(); return text_append(t, "ASCII\\0"); }',
