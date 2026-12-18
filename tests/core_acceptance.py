@@ -159,7 +159,17 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
 
         stdio = build("std-io", STDIO)
         for data in (b"", b"input", b"a\0b"):
-            verify(stdio, status=0, data=data, output=data + b"|ok\n", errors=b"note\n")
+            expected = b"|ok\n\n" + "词😀\n\n词😀\n\n".encode()
+            verify(stdio, status=0, data=data, output=data + expected, errors=b"note\n")
+        for blocked, status, prefix in (("stdout", 3, b""), ("stderr", 4, b"|ok\n")):
+            with full.open("rb") as readonly:
+                streams = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+                streams[blocked] = readonly
+                result = subprocess.run([stdio], input=b"", cwd=work, env=env,
+                                        timeout=15, **streams)
+                assert result.returncode == status, result
+                assert (result.stdout or b"") == prefix and not result.stderr, result
+        assert full.read_bytes() == b")"
         passed("std-io")
         file_io = build("std-io-file", STDIO_FILE)
         unicode_file = work / "要过滤 !.txt"
