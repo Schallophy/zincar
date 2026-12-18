@@ -14,7 +14,7 @@ from time import perf_counter
 
 ROOT = Path(__file__).resolve().parents[1]
 PY = [sys.executable, "-I", "-B"]
-HOSTS = ("linux-x86_64", "macos-aarch64", "windows-x86_64")
+HOSTS = ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64")
 
 
 def main():
@@ -28,6 +28,7 @@ def main():
     subprocess.run([*PY, "tests/anchor_artifact.py"], cwd=ROOT, check=True)
     with tempfile.TemporaryDirectory(prefix="zincar-anchor-proof-") as tmp:
         artifact = Path(tmp).resolve() / "proof-only-anchor"
+        current = artifact.parent / "current-pair"
         command = [*PY, "tools/anchor_artifact.py"]
         start = perf_counter()
         subprocess.run([*command, "produce", artifact], cwd=ROOT, check=True)
@@ -37,7 +38,9 @@ def main():
         pin = hashlib.sha256((artifact / "manifest.json").read_bytes()).hexdigest()
         start = perf_counter()
         subprocess.run([*command, "verify", artifact, "--manifest-sha256", pin,
-                        "--compare-cold"], cwd=ROOT, check=True)
+                        "--compare-cold", "--result", current], cwd=ROOT, check=True)
+        if {item.name for item in current.iterdir()} != {"compiler", "assembler"}:
+            raise SystemExit("missing verified current tools")
         print(f"Pilot verification plus independent cold: {perf_counter() - start:.3f} s", flush=True)
     print("ANCHOR NATIVE PILOT PASS: scratch deleted; no publication", flush=True)
 
