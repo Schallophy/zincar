@@ -22,9 +22,9 @@
 // abstraction, and the two layout conventions it brings with it.
 //
 // The purpose of each pass:
-//     1. Encode only .text and get its exact length (all jumps are rel32, so the length does not depend on label
+//     1. Measure .text and, when split out, the read-only tail (all jumps are rel32, so the length does not depend on label
 //           values and the first pass needs no symbol table);
-//     2. Now that the .data start is known, walk the whole thing and record every label address;
+//     2. With the full .data start fixed, walk the whole thing and record every label address;
 //     3. With the symbol table complete, emit the real machine code.
 //
 // ## Symbol table: a fixed-size hash table
@@ -126,7 +126,8 @@ fn G_MODE(g)  { return get64(g + 104); }
 fn G_SEG(g)   { return get64(g + 112); }
 fn G_OFF_T(g) { return get64(g + 120); }
 fn G_OFF_D(g) { return get64(g + 128); }
-fn G_OFF_RO(g) { return get64(g + 160); }   // read-only string segment (tail of text)
+fn G_OFF_RO(g) { return get64(g + 160); }   // current read-only tail offset
+fn G_ROLEN(g)  { return get64(g + 424); }   // measured total, stable across later passes
 // +152: whether the input has global variables (.gN data labels). Only then is a writable segment split off;
 // without them the old layout is kept and the bytes of self-hosted/existing artifacts do not change.
 fn G_HASGV(g) { return get64(g + 152); }
@@ -1481,7 +1482,7 @@ fn dir(g, op, opn, a, an) {
 // ---------------------------------------------------------------------------
 // Line parsing
 //
-// All three passes call this; they differ only in mode: 1 only measures the .text length, 2 records labels, 3 emits bytes.
+// All three passes call this: 1 measures code and its read-only tail, 2 records labels, 3 emits bytes.
 // ---------------------------------------------------------------------------
 
 fn has_space(p, n) {
@@ -1553,20 +1554,18 @@ fn seg_off(g) {
 
 fn set_seg(g, s) {
     put64(g + 112, s);
-    //     Mode 1 does not encode .data (its start has to wait for the .text length), so it does not move the
-    //     output position either — otherwise it would overwrite the start of .text with the start of .data.
-    if (G_MODE(g) != 1) {
-        if (s == 1) {
-            asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g));
-            put64(g + 40, G_OFF_T(g));
-        } else if (s == 3) {
-            asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g) + G_TLEN(g) + G_OFF_RO(g));
-            put64(g + 40, G_OFF_RO(g));
-        } else {
-            put64(g + 64, data_va(g));
-            asm_output_plane(g, G_IMG(g), ASM_IMG, xdata_off(g));
-            put64(g + 40, G_OFF_D(g));
-        }
+    if (G_MODE(g) == 1) {
+        // Count each section independently; output addresses are not set yet.
+        put64(g + 40, seg_off(g));
+    } else if (s == 1) {
+        asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g));
+        put64(g + 40, G_OFF_T(g));
+    } else if (s == 3) {
+        asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g) + G_TLEN(g));
+        put64(g + 40, G_OFF_RO(g));
+    } else {
+        asm_output_plane(g, G_IMG(g), ASM_IMG, xdata_off(g));
+        put64(g + 40, G_OFF_D(g));
     }
     return 0;
 }
@@ -1574,10 +1573,8 @@ fn set_seg(g, s) {
 fn label(g, p, n) {
     if (n == 0) { return 0; }
     //     Only labels in the data segment are split by prefix; code labels stay in text.
-    //     pass3 does not record labels, but it must switch segments just the same, otherwise strings would be written
-    //     into data and the segment length would not match pass2.
-    if (G_SEG(g) == 2 && G_HASGV(g) != 0 &&
-        (G_MODE(g) == 2 || G_MODE(g) == 3)) {
+    // All passes classify sections the same way, including when only counting.
+    if (G_SEG(g) == 2 && G_HASGV(g) != 0) {
         if (get8(p) == 46 && get8(p + 1) == 115) { set_seg(g, 3); }
         else { set_seg(g, 2); }
     }
@@ -1642,8 +1639,8 @@ fn proc(g, p0, n0, line) {
         }
     }
 
-    //     Mode 1 only cares about .text: the whole part is skipped once .data is entered.
-    if (G_MODE(g) == 1 && G_SEG(g) == 2 && !same_ci(p, n, ".text", 5)) { return 0; }
+    // Without split data, the first layout pass only needs the code length.
+    if (G_MODE(g) == 1 && !G_HASGV(g) && G_SEG(g) == 2 && !same_ci(p, n, ".text", 5)) { return 0; }
 
     if (get8(p) == 46) {
         let w = first_word(p, n);
@@ -1685,7 +1682,8 @@ fn pass(g, mode) {
         i = e + 1;
     }
     if (mode == 1) {
-        put64(g + 48, G_OFF_T(g));      // .text length: the .data start depends on it
+        put64(g + 48, G_OFF_T(g));
+        put64(g + 424, G_OFF_RO(g));
     }
     return 0;
 }
@@ -2428,16 +2426,16 @@ fn xdata_off(g) {
     if (is_pe(g)) {
         // PE file offsets and RVAs diverge: .rdata sits on the next file-alignment boundary,
         // while its RVA sits on the next section-alignment boundary.
-        return h + align_to(G_TLEN(g) + G_OFF_RO(g), PE_FILE);
+        return h + align_to(G_TLEN(g) + G_ROLEN(g), PE_FILE);
     }
     if (G_HASGV(g) == 0) { return h + G_TLEN(g); }
-    return (h + G_TLEN(g) + G_OFF_RO(g) + 4095) / 4096 * 4096;
+    return (h + G_TLEN(g) + G_ROLEN(g) + 4095) / 4096 * 4096;
 }
 
 // The VA of the data segment. ELF/Mach-O map file offset and VA onto each other; PE does not.
 fn data_va(g) {
     if (is_pe(g)) {
-        return base_of(g) + PE_TEXT_RVA + align_to(G_TLEN(g) + G_OFF_RO(g), PE_SECT);
+        return base_of(g) + PE_TEXT_RVA + align_to(G_TLEN(g) + G_ROLEN(g), PE_SECT);
     }
     return base_of(g) + xdata_off(g);
 }
@@ -2540,8 +2538,8 @@ fn main(h, sp) {
         return 1;
     }
 
-    let g = alloc(424);
-    zcr_memset(g, 0, 424);
+    let g = alloc(432);
+    zcr_memset(g, 0, 432);
 
     //     The target lives at g + 144. The default is linux-x86_64: the output is byte-for-byte identical to the one without the option.
     var ai = 1;
@@ -2668,7 +2666,7 @@ fn main(h, sp) {
 
     //     All three passes must agree on the segment length: a disagreement means some instruction's encoding
     //     depended on a label value, and "the two scans" rest entirely on the length being independent of label values.
-    if (G_OFF_T(g) != G_TLEN(g) || G_OFF_D(g) != dlen) {
+    if (G_OFF_T(g) != G_TLEN(g) || G_OFF_D(g) != dlen || G_OFF_RO(g) != G_ROLEN(g)) {
         zcr_eprintln("zincar-as: internal error: segment length is unstable");
         return 1;
     }
