@@ -760,20 +760,26 @@ fn parse_initializer(p, ann) {
 
 const AST_TRY_BIND = 48;
 
-fn parse_binding(p) {
-    let kw = tk(p, 0);
-    var mutable = 0;
-    if (tk_is_text(kw, "var")) {
-        mutable = 1;
-    }
-    adv(p);
-    let nt = need_ident(p, "(variable name)");
+fn parse_binding(p, short) {
+    let kw = adv(p);
+    var nt = kw;
+    var mutable = 1;
     var tcode = 0;
-    if (at_op(p, ":")) {
-        adv(p);
-        tcode = parse_type(p);
+    if (short) {
+        let colon = adv(p);
+        let eq = adv(p);
+        if (tk_line(colon) != tk_line(eq) || tk_col(colon) + 1 != tk_col(eq)) {
+            enum_error(p, colon, "write := without whitespace between : and =");
+        }
+    } else {
+        mutable = tk_is_text(kw, "var");
+        nt = need_ident(p, "(variable name)");
+        if (at_op(p, ":")) {
+            adv(p);
+            tcode = parse_type(p);
+        }
+        need_op(p, "=", "(binding must be initialized)");
     }
-    need_op(p, "=", "(binding must be initialized)");
     let v = parse_initializer(p, tcode);
     var kind = 5;
     if (eat_op(p, "?")) {
@@ -1133,7 +1139,7 @@ fn parse_stmt(p) {
         return blk;
     }
     if (at_kw(p, "let") || at_kw(p, "var")) {
-        return parse_binding(p);
+        return parse_binding(p, 0);
     }
     if (at_kw(p, "if")) {
         return parse_if(p);
@@ -1181,6 +1187,12 @@ fn parse_stmt(p) {
     }
     if (at_op(p, "{")) {
         return parse_block(p);
+    }
+
+    // Recognize := at local declaration sites without changing lexer tokens or anchor syntax.
+    if (tk_kind(t) == 3 && at_op1(p, ":")) {
+        let eq = tk(p, 2);
+        if (tk_kind(eq) == 5 && tk_is_text(eq, "=")) { return parse_binding(p, 1); }
     }
 
     // Assignment vs expression statement. `==` is a separate token, so an assignment is never mistaken.
