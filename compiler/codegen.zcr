@@ -1512,6 +1512,9 @@ fn find_var(g, p, n) {
         }
         g_fail(g, get64(g + 176), "file owner cannot be copied, passed or returned");
     }
+    if (b && get64(b + 48) == OWN_TEXT_TAG) {
+        g_fail(g, get64(g + 176), "Text may only be named directly by text operations");
+    }
     if (b && get64(b + 48) == OWN_BYTE_TAG) {
         g_fail_name(g, get64(g + 176), "owned bytes ", p, n,
             " may only be named directly by owned-byte operations");
@@ -1702,7 +1705,8 @@ fn gen_str_view(g, e) {
 }
 
 fn is_bytes_view(e) {
-    return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "bytes_view", 10);
+    return n_kind(e) == 18 && (name_is(n_name(e), n_namelen(e), "bytes_view", 10) ||
+        name_is(n_name(e), n_namelen(e), "text_view", 9));
 }
 
 fn view_origin(g, b) { return get8(GFRM(g) + frame_index(g, b)) == 2; }
@@ -2138,7 +2142,7 @@ fn gen_borrow_arg(g, a, pn, base, slot, line) {
 }
 
 fn fn_result_slot(rt) {
-    return rt == OWNED_BYTES_RESULT || tc_is_slice(rt) || is_enum(rt) || is_record(rt);
+    return owned_result_tag(rt) != 0 || tc_is_slice(rt) || is_enum(rt) || is_record(rt);
 }
 
 fn gen_args_fn(g, e, fnode, nslots, slot) {
@@ -3119,7 +3123,7 @@ fn gen_call(g, e, want_dst) {
         g_fail(g, line, "external C calls require unsafe");
     }
     let rt = fn_ret(fnode);
-    if (rt == OWNED_BYTES_RESULT) { g_fail(g, line, "bind an owned byte result with let name = call(...)"); }
+    if (owned_result_tag(rt) != 0) { g_fail(g, line, "bind an owned byte result with let name = call(...)"); }
     if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
     if (c_float(rt) && want_dst) {
         g_fail(g, line, "C float result requires direct C export return");
@@ -3801,14 +3805,15 @@ fn gen_binding(g, s) {
     let line = n_line(s);
     var ann = resolve_bound(g, n_blob(s));
     let init_expr = n_kid(s, 0);
-    if (n_kind(init_expr) == 18 && owner_op(n_name(init_expr), n_namelen(init_expr)) == 1) {
-        return gen_owner_init(g, s, init_expr);
-    }
     if (n_kind(init_expr) == 18) {
-        if (call_ret_type(g, init_expr) == OWNED_BYTES_RESULT) {
-            return gen_owner_result_binding(g, s, init_expr);
-        }
         let op = owner_op(n_name(init_expr), n_namelen(init_expr));
+        if (op == 1 || op == OWN_TEXT_INIT) {
+            return gen_owner_init(g, s, init_expr, op);
+        }
+        if (op == 0) {
+            let tag = owned_result_tag(call_ret_type(g, init_expr));
+            if (tag) { return gen_owner_result_binding(g, s, init_expr, tag); }
+        }
         if (op == 10 || op == 14 || op == 15) { return gen_file_init(g, s, init_expr, op); }
         if (op == 18) {
             if (n_extra(s) || n_blob(s)) { g_fail(g, line, "bind checked close with let status = file_close_checked(file)"); }
@@ -4678,7 +4683,7 @@ fn gen_stmt(g, s) {
 fn gen_return(g, s) {
     let c = n_child(s);
     let rt = get64(g + 216);
-    if (rt == OWNED_BYTES_RESULT) { return gen_owner_return(g, c, n_line(s)); }
+    if (owned_result_tag(rt) != 0) { return gen_owner_return(g, c, n_line(s), owned_result_tag(rt)); }
     if (rt == LANG_F64) {
         if (get64(g + DEFER_HEAD)) { g_fail(g, n_line(s), "defer with f64 return is not supported"); }
         if (!c) { g_fail(g, n_line(s), "missing f64 return value"); }
@@ -4818,7 +4823,7 @@ fn gen_concrete_fn(g, sig) {
     if (rt == LANG_F64 && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "f64 function may not fall through");
     }
-    if (rt == OWNED_BYTES_RESULT && generic_flow(blk) != FLOW_RETURN) {
+    if (owned_result_tag(rt) != 0 && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "owned byte function may not fall through");
     }
     if (is_record(rt) && generic_flow(blk) != FLOW_RETURN) {

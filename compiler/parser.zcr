@@ -1684,6 +1684,7 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
 
 // A return-position marker, not a general type or C ABI spelling.
 const OWNED_BYTES_RESULT = 8192;
+const OWNED_TEXT_RESULT = 16384;
 
 fn parse_fn(p, uns, decl_kind) {
     let kw = adv(p);                               // "fn"
@@ -1750,12 +1751,12 @@ fn parse_fn(p, uns, decl_kind) {
         if ((kind == AST_C_IMPORT || kind == AST_C_EXPORT) && (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "void"))) {
             adv(p);
             rt = C_VOID;
-        } else if (tk_is_text(tk(p, 0), "owned_bytes")) {
+        } else if (tk_is_text(tk(p, 0), "owned_bytes") || tk_is_text(tk(p, 0), "Text")) {
             if (u || kind != 2 || tk_is_text(nt, "main")) {
                 param_error(p, nt, "owned byte results require an ordinary safe non-entry Zincar function");
             }
-            adv(p);
             rt = OWNED_BYTES_RESULT;
+            if (tk_is_text(adv(p), "Text")) { rt = OWNED_TEXT_RESULT; }
         } else { rt = c_signature_type(p, binder, decl_kind); }
         enum_check_public_signature(p, nt, rt);
     }
@@ -2109,6 +2110,7 @@ fn type_name_of(b) {
 }
 
 fn dump_type(p, code) {
+    if (code == OWNED_TEXT_RESULT) { ob(p, "Text"); return 0; }
     if (code == OWNED_BYTES_RESULT) { ob(p, "owned_bytes"); return 0; }
     if (code == LANG_F64) { ob(p, "f64"); return 0; }
     if (is_named(code)) {
