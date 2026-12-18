@@ -256,6 +256,9 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                         cwd=work, env=env, capture_output=True, timeout=30)
                 assert (result.returncode, result.stdout, result.stderr) == (status, b"", b""), result
                 passed(name + " (native and interpreted)")
+        if not windows:
+            exercise("llvm_run_cache.py")(root, cli, work, env=env)
+            passed("llvm-run-cache")
         exercise("time_timestamp.py")(compiler, root, target, work, UTC_TIMESTAMP, build=build, env=env)
         passed("std-time-timestamp (native and interpreted, default and opt)")
         exercise("time_wall.py")(compiler, root, target, work, build=build, env=env,

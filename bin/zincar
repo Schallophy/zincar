@@ -883,6 +883,40 @@ def llvm_build(tools, src, out, target, opt, llvm_o, flags):
     return rc
 
 
+def llvm_run(tools, src, out, target, opt, llvm_o, flags, prog_args):
+    # This backend always rebuilds. Never publish into the native mkexe cache:
+    # concurrent native and LLVM runs must not execute one another's images.
+    with tempfile.TemporaryDirectory(prefix=".llvm-run-", dir=os.path.dirname(out)) as work:
+        staged = os.path.join(work, os.path.basename(out))
+        if llvm_build(tools, src, staged, target, opt, llvm_o, flags) != 0:
+            return 1
+
+        with subprocess.Popen([staged] + prog_args) as child:
+            def forward(signum, frame):
+                try:
+                    child.send_signal(signum)
+                except ProcessLookupError:
+                    pass
+
+            previous = {}
+            try:
+                for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                    if signal.getsignal(sig) != signal.SIG_IGN:
+                        previous[sig] = signal.signal(sig, forward)
+                status = child.wait()
+            finally:
+                for sig, handler in previous.items():
+                    signal.signal(sig, handler)
+    if status < 0:
+        sig = -status
+        # Match execv's shell-visible termination by signal after cleanup.
+        if sig not in (signal.SIGKILL, signal.SIGSTOP):
+            signal.signal(sig, signal.SIG_DFL)
+        os.kill(os.getpid(), sig)
+        return 128 + sig
+    return status
+
+
 def run_rebootstrap():
     tgt = host_target()
     if not tgt:
@@ -1289,16 +1323,10 @@ def main(argv):
         if target == "windows-x86_64":
             run_bin += ".exe"
         if backend == "llvm":
-            try:
-                os.unlink(run_bin)
-            except OSError:
-                pass
-            if llvm_build(tools, src, run_bin, target, opt, llvm_o, flags) != 0:
-                sys.exit(1)
-        else:
-            rc = tools.native_build(src, run_bin, target, flags)
-            if rc != 0:
-                sys.exit(rc)
+            sys.exit(llvm_run(tools, src, run_bin, target, opt, llvm_o, flags, prog_args))
+        rc = tools.native_build(src, run_bin, target, flags)
+        if rc != 0:
+            sys.exit(rc)
         if target == "windows-x86_64":
             wine = wine_runner()
             if not wine:
