@@ -1,0 +1,34 @@
+import "time.zcr";
+
+fn reading(seconds: i64, nanos: i64) bool {
+    match (time::utc_now()) {
+        case Ok(s, n) { return s == seconds && n == nanos; }
+        case Error(code, pos) { return false; }
+    }
+}
+
+fn error(expected: i64) bool {
+    match (time::utc_now()) {
+        case Ok(s, n) { return false; }
+        case Error(code, pos) { return code == expected && pos == -1; }
+    }
+}
+
+fn main() i64 {
+    if (!reading(-1, 999999999)) { return 1; }
+    if (!reading(0, 0)) { return 2; }
+    if (!error(time::INVALID)) { return 3; }
+    if (!error(time::INVALID)) { return 4; }
+    if (!error(time::TIMESTAMP_RANGE)) { return 5; }
+    if (!error(-13)) { return 6; }
+    if (!error(time::WALL_CLOCK_UNSUPPORTED)) { return 7; }
+    if (!reading(-1, 999999900)) { return 8; }
+    if (!reading(0, 0)) { return 9; }
+    if (!reading(1, 234567800)) { return 10; }
+    if (!reading(-11644473600, 0)) { return 11; }
+    if (!reading(time::TIMESTAMP_MAX_SECONDS, 999999900)) { return 12; }
+    if (!error(time::TIMESTAMP_RANGE)) { return 13; }
+    if (!error(time::TIMESTAMP_RANGE)) { return 14; }
+    if (!error(time::TIMESTAMP_RANGE)) { return 15; }
+    return 0;
+}
