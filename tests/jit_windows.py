@@ -33,6 +33,7 @@ def exercise(root, generation, env):
             "logic.zcr": ("fn fib(n:i64) i64 { if (n < 2) { return n; } "
                           "return fib(n-1) + fib(n-2); }\n"
                           "fn main() i64 { if (fib(9) != 34) { return 9; } return 42; }\n"),
+            "legacy-raw.zcr": "fn main() i64 { let storage = alloc(8); return 42; }\n",
             "bad.zcr": "fn main() i64 { return missing; }\n",
             "crash.zcr": "fn main() i64 { var p = 0; unsafe { return get64(p); } }\n",
         }
@@ -69,8 +70,8 @@ def exercise(root, generation, env):
         before = (snapshot(root), snapshot(work))
         require(run_public("--safe", "--opt", "logic.zcr"), 42, b"")
         require(run_public("args.zcr", "--", "with space", "", "--flag",
-                           "unicodé", "amp&bang!"), 42,
-                b"with space\n\n--flag\nunicod\xc3\xa9\namp&bang!\n")
+                           "unicodé", "amp&bang!", "--raw", "--safe"), 42,
+                b"with space\n\n--flag\nunicod\xc3\xa9\namp&bang!\n--raw\n--safe\n")
         # Direct launcher path tests exact Win32 argv round trips, including
         # embedded literal quotes/trailing slashes outside CMD syntax.
         require(subprocess.run([*direct, "args.zcr", "--", 'quote"x', "tail\\", "-"],
@@ -83,6 +84,18 @@ def exercise(root, generation, env):
         crash = run_public("crash.zcr")
         assert crash.returncode == 139, crash
         require(run_public("logic.zcr"), 42, b"")
+        for native in ((), ("--native",)):
+            allow_temp = bool(native)
+            for opt in ((), ("--opt",)):
+                for mode in ((), ("--raw",)):
+                    require(run_public(*native, *opt, *mode, "legacy-raw.zcr",
+                                       allow_temp=allow_temp), 42, b"")
+                checked = run_public(*native, *opt, "--safe", "legacy-raw.zcr",
+                                     allow_temp=allow_temp)
+                assert checked.returncode == 1 and b"requires an unsafe context" in checked.stderr, checked
+            for mode in (("--safe", "--raw"), ("--raw", "--safe")):
+                conflict = run_public(*native, *mode, "legacy-raw.zcr", allow_temp=allow_temp)
+                assert conflict.returncode == 2 and b"mutually exclusive" in conflict.stderr, conflict
         assert before == (snapshot(root), snapshot(work)), "JIT modified installed files or workdir"
         require(run_public("write.zcr", "--", "allowed script file.txt"), 7, b"")
         assert (work / "allowed script file.txt").read_bytes() == b"hello file\n"

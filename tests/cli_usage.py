@@ -46,6 +46,18 @@ class Usage(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
                 self.assertTrue(result.stderr.lower().startswith(b"usage:"))
 
+    def test_safety_modes_cannot_be_combined(self):
+        commands = ("build", "stack-report", "emit-c-abi") if WINDOWS else (
+            "", "build", "check", "run", "stack-report", "emit-c-abi")
+        for command in commands:
+            prefix = (command,) if command else ()
+            for flags in (("--safe", "--raw"), ("--raw", "--safe")):
+                with self.subTest(command=command, flags=flags):
+                    result = self.invoke(*prefix, "missing.zcr", *flags)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertIn(b"--safe and --raw are mutually exclusive", result.stderr)
+
     @unittest.skipUnless(WINDOWS, "requires native cmd.exe quoting")
     def test_help_rejects_explicit_empty_trailing_argument(self):
         for command in ((), ("build",), ("stack-report",)):
