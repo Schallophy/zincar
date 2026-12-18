@@ -49,10 +49,10 @@ than editing history or giving the seed new application-language features.
 
 Small or hand-authored cases keep readable expected output. Some large
 compiler ASTs store only a lowercase SHA-256 plus a trailing LF in
-[`tests/golden/parse/ast/`](../tests/golden/parse/ast/). The digest covers the
-entire expanded AST output, with no whitespace normalization or sampling.
-A mismatch in `./bin/zincar test --strict parse` prints both digests and
-identifies the temporary `.actual.ast` where available.
+[`tests/golden/parse/ast/`](../tests/golden/parse/ast/). Fixed examples and diagnostics retain exact baselines. Live compiler sources are
+expanded and parsed on every run; the suites check output structure and compare
+repeated large dumps of the same source rather than pinning a changing digest.
+A failing AST dump stays in the test scratch directory.
 
 To inspect the complete output on Linux/macOS:
 
@@ -64,11 +64,9 @@ work=$(mktemp -d)
 "$work/zincar-ast" "$work/main.flat.zcr" --expanded > "$work/main.zcr.ast"
 ```
 
-Run in both base and candidate checkouts for a full diff. After verifying
-an intentional change, `./bin/zincar test --update parse` refreshes the
-parser goldens. Regenerate changed pins from a merged tree rather than
-choosing a side's digest. These pins are separate from frozen-source
-provenance and convergence.
+Use the base and candidate checkouts for a full diff. For an intentional change
+to a fixed fixture, use `./bin/zincar test --update parse`. Frozen-source
+provenance, binary fixtures and multi-generation convergence are separate.
 
 ## Notes from the entrance audit
 
