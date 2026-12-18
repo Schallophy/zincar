@@ -161,12 +161,12 @@ fn main() { return wide(); }
         execute(recursive, host)
         if host != "windows-x86_64":
             public = [sys.executable, "bin/zincar"]
-            report = run(public + ["stack-report", str(wide), "--stack=3MiB"]).stdout
+            report = run(public + ["stack-report", str(wide), "--raw", "--stack=3MiB"]).stdout
             assert read_report(report)[0]["explicit_budget"] == "1"
             out = work / "public"
-            run(public + ["build", str(wide), "--stack=3MiB", "-o", str(out)])
+            run(public + ["build", str(wide), "--raw", "--stack=3MiB", "-o", str(out)])
             previous = out.read_bytes()
-            refused = run(public + ["build", str(wide), "--stack=1MiB", "-o", str(out)], 1)
+            refused = run(public + ["build", str(wide), "--raw", "--stack=1MiB", "-o", str(out)], 1)
             assert b"explicit native stack budget" in refused.stderr and out.read_bytes() == previous
             run([str(out.resolve())], 42)
             print("Frame model public CLI: report and rejected rebuild preserve prior executable", flush=True)

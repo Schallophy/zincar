@@ -175,7 +175,7 @@ class Publication(unittest.TestCase):
         system32 = Path(os.environ["SystemRoot"]) / "System32"
         cmd = [system32 / "cmd.exe", "/d", "/v:off", "/c", r"bin\zincar.cmd", "build"]
         env = dict(os.environ, PATH=str(system32))
-        hello = ["examples/hello.zcr", "-o", "installed hello.exe"]
+        hello = ["examples/hello.zcr", "--raw", "-o", "installed hello.exe"]
 
         def build():
             subprocess.run([*cmd, *hello], cwd=root, env=env, check=True)
@@ -324,7 +324,7 @@ class Publication(unittest.TestCase):
             for name in ("zjq.zcr", "zjsonlint.zcr", "jsonparse.zcr", "jsonchars.zcr"):
                 shutil.copyfile(ROOT / example / name, root / example / name)
             exe = root / "installed zjq.exe"
-            subprocess.run([*cmd, (example / "zjq.zcr").as_posix(), "-o", exe.name],
+            subprocess.run([*cmd, (example / "zjq.zcr").as_posix(), "--raw", "-o", exe.name],
                            cwd=root, env=env, check=True)
             smoke = runpy.run_path(str(ROOT / "tests/zjq_smoke.py"))
             smoke["exercise"](exe, root, root, "Windows source installation", env=env)
@@ -477,7 +477,7 @@ class Publication(unittest.TestCase):
         system32 = Path(os.environ["SystemRoot"]) / "System32"
         cmd = [system32 / "cmd.exe", "/d", "/v:off", "/c", r"bin\zincar.cmd", "build"]
         env = dict(os.environ, PATH=str(system32))
-        hello = ["examples/hello.zcr", "-o", "installed hello.exe"]
+        hello = ["examples/hello.zcr", "--raw", "-o", "installed hello.exe"]
 
         def build():
             subprocess.run([*cmd, *hello], cwd=root, env=env, check=True)
