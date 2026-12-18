@@ -256,6 +256,17 @@ fn need_op(p, text, ctx) {
     return 0;
 }
 
+// Only called after a grammar production already consumed a complete
+// statement/declaration. This does not change expression parsing or lexing.
+fn line_end(p) {
+    return tk_line(tk(p, 0)) > tk_line(tk(p, -1)) || at_eof(p);
+}
+
+fn end_stmt(p, ctx) {
+    if (at_op(p, ";") || !line_end(p)) { return need_op(p, ";", ctx); }
+    return 0;
+}
+
 fn need_ident(p, ctx) {
     let t = tk(p, 0);
     if (tk_kind(t) != 3) {
@@ -769,7 +780,7 @@ fn parse_binding(p) {
         if (mutable) { enum_error(p, kw, "? requires an immutable let binding"); }
         kind = AST_TRY_BIND;
     }
-    need_op(p, ";", "(end of bind statement)");
+    end_stmt(p, "(end of bind statement)");
 
     let n = nd_new(p, kind);
     put64(n + 8, tk_line(kw));
@@ -840,7 +851,10 @@ fn parse_for(p) {
         init = for_empty_block(p, line);
     } else {
         let initializer = tk(p, 0);
-        init = parse_stmt(p);            // a binding/assignment, with its own trailing semicolon
+        init = parse_stmt(p);
+        if (!tk_is_text(tk(p, -1), ";")) {
+            need_op(p, ";", "(semicolon after for initializer)");
+        }
         if (get64(init) == AST_TRY_BIND) {
             perr_begin(p, tk_line(initializer), tk_col(initializer));
             w("? is not allowed in a for initializer");
@@ -1012,7 +1026,7 @@ fn is_chain_assign(p, lhs) {
 fn parse_chain_assign(p, lhs, semi) {
     need_op(p, "=", "(assignment)");
     let v = parse_expr(p);
-    if (semi != 0) { need_op(p, ";", "(end of assignment statement)"); }
+    if (semi != 0) { end_stmt(p, "(end of assignment statement)"); }
     let n = nd_new(p, 32);
     put64(n + 8, get64(lhs + 8));      // the line number: the parser has no n_line like codegen
     nd_child(n, lhs);
@@ -1020,7 +1034,7 @@ fn parse_chain_assign(p, lhs, semi) {
     return n;
 }
 
-// semi = 1: an ordinary statement, which requires a trailing semicolon; semi = 0: the step clause of a `for`, whose header ends
+// semi = 1: an ordinary statement, which requires a statement boundary; semi = 0: the step clause of a `for`, whose header ends
 // with `)` instead of a semicolon.
 fn parse_assign(p, semi) {
     let t = tk(p, 0);
@@ -1031,7 +1045,7 @@ fn parse_assign(p, semi) {
         need_op(p, "]", "(subscript)");
         need_op(p, "=", "(index assignment)");
         let v = parse_expr(p);
-        if (semi != 0) { need_op(p, ";", "(end of assignment statement)"); }
+        if (semi != 0) { end_stmt(p, "(end of assignment statement)"); }
         let n = nd_new(p, 21);
         put64(n + 8, tk_line(t));
         nd_set_name(n, tk_ptr(t), tk_len(t));
@@ -1049,7 +1063,7 @@ fn parse_assign(p, semi) {
             if (at_op(p, "=")) {
                 need_op(p, "=", "(field assignment)");
                 let v = parse_expr(p);
-                if (semi != 0) { need_op(p, ";", "(end of assignment statement)"); }
+                if (semi != 0) { end_stmt(p, "(end of assignment statement)"); }
                 let n = nd_new(p, 25);
                 put64(n + 8, tk_line(t));
                 nd_set_name(n, tk_ptr(ft), tk_len(ft));
@@ -1072,7 +1086,7 @@ fn parse_assign(p, semi) {
     }
     need_op(p, "=", "(assignment statement)");
     let v = parse_expr(p);
-    if (semi != 0) { need_op(p, ";", "(end of assignment statement)"); }
+    if (semi != 0) { end_stmt(p, "(end of assignment statement)"); }
     let n = nd_new(p, 6);
     put64(n + 8, tk_line(t));
     nd_set_name(n, tk_ptr(t), tk_len(t));
@@ -1096,7 +1110,7 @@ fn parse_defer(p) {
     let t = adv(p);
     let call = parse_expr(p);
     if (get64(call) != 18) { enum_error(p, t, "defer requires a direct static call"); }
-    need_op(p, ";", "(end of defer)");
+    end_stmt(p, "(end of defer)");
     let n = nd_new(p, AST_DEFER);
     put64(n + 8, tk_line(t));
     nd_child(n, call);
@@ -1137,10 +1151,10 @@ fn parse_stmt(p) {
     if (at_kw(p, "return")) {
         adv(p);
         var v = 0;
-        if (!at_op(p, ";")) {
+        if (!at_op(p, ";") && !(at_op(p, "}") && line_end(p))) {
             v = parse_expr(p);
         }
-        need_op(p, ";", "(end of return statement)");
+        end_stmt(p, "(end of return statement)");
         let n = nd_new(p, 9);
         put64(n + 8, tk_line(t));
         if (v != 0) {
@@ -1155,12 +1169,12 @@ fn parse_stmt(p) {
         }
         adv(p);
         if (is_break) {
-            need_op(p, ";", "(end of break statement)");
+            end_stmt(p, "(end of break statement)");
             let n = nd_new(p, 10);
             put64(n + 8, tk_line(t));
             return n;
         }
-        need_op(p, ";", "(end of continue statement)");
+        end_stmt(p, "(end of continue statement)");
         let m = nd_new(p, 11);
         put64(m + 8, tk_line(t));
         return m;
@@ -1178,7 +1192,7 @@ fn parse_stmt(p) {
 
     let e = parse_expr(p);
     if (is_chain_assign(p, e)) { return parse_chain_assign(p, e, 1); }
-    need_op(p, ";", "(end of expression statement)");
+    end_stmt(p, "(end of expression statement)");
     let n = nd_new(p, 12);
     put64(n + 8, tk_line(t));
     nd_child(n, e);
@@ -1736,7 +1750,7 @@ fn parse_fn(p, uns, decl_kind) {
     // The top bit marks an unsafe fn; the return type is always read through fn_ret.
     put64(fnode + 48, rt | (u << 63));
     if (kind == AST_C_IMPORT) {
-        need_op(p, ";", "(external C declaration has no body)");
+        end_stmt(p, "(external C declaration has no body)");
         return fnode;
     }
 
@@ -1757,7 +1771,7 @@ fn parse_const(p) {
     let nt = need_ident(p, "(constant name)");
     need_op(p, "=", "(constant value)");
     let v = parse_expr(p);
-    need_op(p, ";", "(end of constant declaration)");
+    end_stmt(p, "(end of constant declaration)");
 
     let n = nd_new(p, 19);
     put64(n + 8, tk_line(kw));
@@ -1779,7 +1793,7 @@ fn parse_gvar(p) {
     }
     need_op(p, "=", "(global variables must be initialized)");
     let v = parse_expr(p);
-    need_op(p, ";", "(end of global variable declaration)");
+    end_stmt(p, "(end of global variable declaration)");
 
     let n = nd_new(p, 34);
     put64(n + 8, tk_line(kw));
