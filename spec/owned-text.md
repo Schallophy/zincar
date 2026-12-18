@@ -74,3 +74,28 @@ A statically known ASCII literal still takes the checked storage path, but
 the compiler proves the segment valid from its literal bytes rather than
 generating a runtime UTF-8 scan. Non-ASCII literals use the same strict
 validator as dynamic input.
+
+## Fallible Text results
+
+A safe, ordinary non-entry function can return the standard
+`result::Result<Text,E>` after importing `std:result`; `E` must be a
+concrete integer or `bool`. The authenticated standard carrier is required,
+not a similarly named user enum. Return `Ok(local_text)` to transfer the
+local owner or `Err(error)` to return its scalar error. Both run normal
+cleanup. On success, the callee gives up the Text mapping before cleanup;
+only its new owner may release it.
+
+In a checked function, consume this result directly with
+`let value = make(...)?` at the top of the function body before user
+defers. On success the binding owns the Text, without copying payload.
+On failure the enclosing standard `Result` receives the same error with
+the same error type, and no Text binding is created. Already initialized
+local resources still clean up. The enclosing success type may be Text
+or an existing scalar. Scalar Result propagation into an owning Text
+result is also supported.
+
+The owning carrier cannot be passed, stored, matched as an ordinary
+copyable enum, or discarded. This is a return-and-consume mechanism,
+not general owning enum fields. See
+[text-prefix-result](../examples/text-prefix-result.zcr) for a complete
+script that writes nothing if validation fails.

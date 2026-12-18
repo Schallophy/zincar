@@ -3124,6 +3124,7 @@ fn gen_call(g, e, want_dst) {
     }
     let rt = fn_ret(fnode);
     if (owned_result_tag(rt) != 0) { g_fail(g, line, "bind an owned byte result with let name = call(...)"); }
+    if (is_text_result(rt)) { g_fail(g, line, "consume Result<Text,E> with let name = call(...)?"); }
     if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
     if (c_float(rt) && want_dst) {
         g_fail(g, line, "C float result requires direct C export return");
@@ -4389,6 +4390,7 @@ fn enum_payload_type(tc, field) {
 
 fn gen_enum(g, e, tc) {
     let line = n_line(e);
+    if (is_text_result(tc)) { g_fail(g, line, "consume Result<Text,E> with let name = call(...)?"); }
     if (expr_type(g, e) != tc) { g_fail(g, line, "enum type mismatch"); }
     if (n_kind(e) == 15) {
         let b = lookup(g, n_name(e), n_namelen(e), line);
@@ -4683,6 +4685,7 @@ fn gen_stmt(g, s) {
 fn gen_return(g, s) {
     let c = n_child(s);
     let rt = get64(g + 216);
+    if (is_text_result(rt)) { return gen_text_result_return(g, c, rt, n_line(s)); }
     if (owned_result_tag(rt) != 0) { return gen_owner_return(g, c, n_line(s), owned_result_tag(rt)); }
     if (rt == LANG_F64) {
         if (get64(g + DEFER_HEAD)) { g_fail(g, n_line(s), "defer with f64 return is not supported"); }
@@ -4823,7 +4826,7 @@ fn gen_concrete_fn(g, sig) {
     if (rt == LANG_F64 && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "f64 function may not fall through");
     }
-    if (owned_result_tag(rt) != 0 && generic_flow(blk) != FLOW_RETURN) {
+    if ((owned_result_tag(rt) != 0 || is_text_result(rt)) && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "owned byte function may not fall through");
     }
     if (is_record(rt) && generic_flow(blk) != FLOW_RETURN) {
@@ -4837,7 +4840,7 @@ fn gen_concrete_fn(g, sig) {
     // and the interpreter and the three backends would each have to invent a fallback behaviour.
     if (terminated(g) == 0) {
         if (get64(g + 136) && rt != C_VOID) { g_fail(g, n_line(fnode), "C export may not fall through"); }
-        if (is_enum(rt)) { g_fail(g, n_line(fnode), "enum function may not fall through"); }
+        if (is_enum(rt) && !is_text_result(rt)) { g_fail(g, n_line(fnode), "enum function may not fall through"); }
         // A verified all-return record or f64 body may still have a structural join
         // or emitted dead statements. Keep its unreachable IR tail valid.
         if (tc_is_slice(get64(g + 216))) {

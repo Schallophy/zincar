@@ -1,0 +1,39 @@
+// Add a prefix to validated UTF-8; the caller does not allocate a result buffer.
+import "std:args"
+import "std:result"
+import "../lib/stdio.zcr"
+
+fn build(prefix: scoped []u8, source: scoped []u8) result::Result<Text,i64> {
+    let out = text()
+    let first = text_append(out, prefix)
+    if (first != 0) { return result::Result<Text,i64>.Err(first); }
+    let last = text_append(out, source)
+    if (last != 0) { return result::Result<Text,i64>.Err(last); }
+    return result::Result<Text,i64>.Ok(out)
+}
+
+fn print(prefix: scoped []u8, source: scoped []u8) result::Result<i64,i64> {
+    let value = build(prefix, source)?
+    let rc = io::write_all(io::STDOUT, text_view(value))
+    if (rc < 0) { return result::Result<i64,i64>.Err(rc); }
+    return result::Result<i64,i64>.Ok(rc)
+}
+
+fn main() i64 {
+    if (args::count() != 3) {
+        io::write_line(io::STDERR, "usage: text-prefix-result PREFIX TEXT")
+        return 2
+    }
+    match (print(str_view(args::get(1)), str_view(args::get(2)))) {
+        case Ok(n) { return 0; }
+        case Err(code) {
+            if (code == -84) {
+                io::write_line(io::STDERR, "text-prefix-result: invalid UTF-8")
+            } else {
+                io::write_line(io::STDERR, "text-prefix-result: write or storage failed")
+            }
+            return 1
+        }
+    }
+    return 1
+}
