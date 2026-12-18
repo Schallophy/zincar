@@ -140,17 +140,21 @@ fn gen_owner_result_binding(g, s, expr, tag) {
 }
 
 fn gen_owner_return(g, expr, line, tag) {
+    owner_move_result(g, expr, line, tag, vnew(g, 2, 0), 0);
+    return route_return(g, vnew(g, 0, 0));
+}
+
+fn owner_move_result(g, expr, line, tag, dst, offset) {
     if (!expr || n_kind(expr) != 15) { g_fail(g, line, "return a named local owned byte buffer"); }
     let src = get64(owner_named_tag(g, expr, line, tag) + 56);
     if (get64(src + 16) == OWN_BYTE_BORROWED) {
         g_fail(g, line, "cannot return a borrowed byte buffer");
     }
-    let dst = vnew(g, 2, 0);
     for (var i = 0; i < 4; i = i + 1) {
-        emit_store(g, dst, i * 8, owner_load(g, src, i), 8);
+        emit_store(g, dst, offset + i * 8, owner_load(g, src, i), 8);
         if (i < 3) { owner_store(g, src, i, owner_zero(g)); }
     }
-    return route_return(g, vnew(g, 0, 0));
+    return 0;
 }
 
 fn owner_register(g, ptr, h, kind, line) {

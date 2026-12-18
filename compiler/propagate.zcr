@@ -50,7 +50,8 @@ fn prop_fail(g, rt, carrier, src, line) {
     if (carrier == 1) { tag = prop_tag(g, rt, "None", 4, line); }
     else { tag = prop_tag(g, rt, "Err", 3, line); }
     emit_store(g, dst, 0, vnew(g, 0, tag), 8);
-    let size = type_size(g, rt, line);
+    var size = 16; // an owning Text result's Err exposes only its first two words
+    if (!is_text_result(rt)) { size = type_size(g, rt, line); }
     for (var off = 8; off < size; off = off + 8) {
         var value = vnew(g, 0, 0);
         if (carrier == 2 && off == 8) { value = enum_word(g, src, off); }
@@ -69,6 +70,7 @@ fn gen_try_binding(g, s) {
     let ty = expr_type(g, e);
     let rt = get64(g + 216);
     let carrier = prop_types(g, s, ty, rt);
+    if (is_text_result(ty)) { return gen_text_try(g, s, ty, rt); }
     let frame = expr_frame(g, e);
     let src = gen_enum(g, e, ty);
     var tag = 0;
@@ -88,4 +90,55 @@ fn gen_try_binding(g, s) {
     let binding = declare(g, n_name(s), n_namelen(s), VT(value), VN(value), 0, success, 0, 0);
     if (tc_addr_like(success)) { frame_set(g, binding, frame); }
     return 0;
+}
+
+// The private slot has a tag word and a union of one error word and four
+// owner words. There is no copyable or storable source-language carrier.
+const TEXT_RESULT_SLOT = 40;
+
+fn gen_text_result_return(g, e, rt, line) {
+    if (!e || n_kind(e) != 39 || expr_type(g, e) != rt || enum_carrier(g, rt) != 2) {
+        g_fail(g, line, "return Result<Text,E>.Ok(local_text) or Result<Text,E>.Err(error)");
+    }
+    let decl = struct_by_id(g, enum_decl_id(rt));
+    let variant = find_variant(g, decl, e);
+    let dst = vnew(g, 2, 0);
+    let value = n_child(e);
+    if (name_is(n_name(e), n_namelen(e), "Ok", 2)) {
+        owner_move_result(g, value, line, OWN_TEXT_TAG, dst, 8);
+    } else {
+        let want = enum_type_argument(rt, 1);
+        tc_check_lit(g, line, want, value);
+        let literal = alloc(8);
+        if (!tc_lit(value, literal) && expr_type(g, value) != want) {
+            g_fail(g, line, "typed Result<Text,E> error must match E exactly");
+        }
+        emit_store(g, dst, 8, narrow_int(g, want, gen_expr(g, value)), 8);
+    }
+    emit_store(g, dst, 0, vnew(g, 0, n_extra(variant)), 8);
+    return route_return(g, vnew(g, 0, 0));
+}
+
+fn gen_text_try(g, s, ty, rt) {
+    let e = n_child(s);
+    let line = n_line(s);
+    owner_outer(g, line);
+    let h = get64(g + DEFER_HEAD);
+    if (h && get64(h + 24) >= 0) {
+        g_fail(g, line, "bind owning Text before registering defer");
+    }
+    if (n_kind(e) != 18 || n_blob(s)) {
+        g_fail(g, line, "consume Result<Text,E> with an unannotated let name = call(...)?");
+    }
+    let src = gen_call_sret(g, e, line, TEXT_RESULT_SLOT);
+    let good = new_lab(g);
+    let bad = new_lab(g);
+    let check = own_bin(g, 15, enum_word(g, src, 0), vnew(g, 0, prop_tag(g, ty, "Ok", 2, line)));
+    emit_br(g, check, good, bad);
+    emit_label(g, bad);
+    prop_fail(g, rt, 2, src, line);
+    emit_label(g, good);
+    let payload = own_bin(g, 1, src, vnew(g, 0, 8));
+    let owner = owner_state(g, VT(payload), VN(payload), 0);
+    return owner_bind_storage(g, s, owner, OWN_TEXT_TAG);
 }
