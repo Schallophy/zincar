@@ -4217,6 +4217,66 @@ fn gen_for(g, s) {
     return 0;
 }
 
+fn gen_block_children(g, block) {
+    var c = n_child(block);
+    while (c != 0) {
+        gen_stmt(g, c);
+        c = n_sib(c);
+    }
+    return 0;
+}
+
+fn gen_range_bound(g, e) {
+    let ty = expr_type(g, e);
+    if (!ty && n_kind(e) == 15) { lookup(g, n_name(e), n_namelen(e), n_line(e)); }
+    if (ty != 4) { g_fail(g, n_line(e), "range bounds must be i64"); }
+    let v = gen_expr(g, e);
+    let dst = new_tmp(g);
+    emit_copy(g, dst, v);
+    return vnew(g, 1, dst);
+}
+
+fn gen_for_range(g, s) {
+    // Snapshot both bounds before introducing the index; a live local TEMP
+    // could otherwise be overwritten in the body or by the induction update.
+    let index = gen_range_bound(g, n_kid(s, 0));
+    let limit = gen_range_bound(g, n_kid(s, 1));
+
+    scope_enter(g);
+    declare(g, n_name(s), n_namelen(s), 1, VN(index), 0, 4, 0, 0);
+
+    let lc = new_lab(g);
+    let lb = new_lab(g);
+    let ls = new_lab(g);
+    let lx = new_lab(g);
+
+    emit_jump(g, lc);
+    emit_label(g, lc);
+    let cond = new_tmp(g);
+    emit_binop(g, cond, 11, index, limit);
+    emit_br(g, vnew(g, 1, cond), lb, lx);
+
+    emit_label(g, lb);
+    if (get64(g + 80) >= LOOPS_MAX) {
+        g_fail(g, n_line(s), "Nesting too deep (loop limit of 32 levels)");
+    }
+    let loop = get64(g + 72) + get64(g + 80) * 16;
+    put64(loop, ls);
+    put64(loop + 8, lx);
+    put64(g + 80, get64(g + 80) + 1);
+    // The immutable index and immediate declarations share a scope.
+    gen_block_children(g, n_kid(s, 2));
+    put64(g + 80, get64(g + 80) - 1);
+
+    emit_label(g, ls);
+    // Only cursor < limit reaches this step, so cursor + 1 <= I64_MAX.
+    emit_binop(g, VN(index), 1, index, vnew(g, 0, 1));
+    emit_jump(g, lc);
+    emit_label(g, lx);
+    scope_leave(g);
+    return 0;
+}
+
 // The children of a case node are "one or more value expressions, the last one being a block".
 fn case_block(c) {
     var q = n_child(c);
@@ -4654,11 +4714,7 @@ fn gen_stmt(g, s) {
             }
             put64(g + 232, 1);
         }
-        var c = n_child(s);
-        while (c != 0) {
-            gen_stmt(g, c);
-            c = n_sib(c);
-        }
+        gen_block_children(g, s);
         put64(g + 232, saved);
         scope_leave(g);
         return 0;
@@ -4716,6 +4772,9 @@ fn gen_stmt(g, s) {
     }
     if (k == 27) {
         return gen_for(g, s);
+    }
+    if (k == AST_FOR_RANGE) {
+        return gen_for_range(g, s);
     }
     if (k == 40) { return gen_match(g, s); }
     if (k == 29) {

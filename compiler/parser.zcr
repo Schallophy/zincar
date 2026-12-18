@@ -868,11 +868,60 @@ fn for_empty_block(p, line) {
     return b;
 }
 
+const AST_FOR_RANGE = 52;
+
+fn range_syntax_error(p, msg) {
+    let t = tk(p, 0);
+    perr_begin(p, tk_line(t), tk_col(t));
+    w(msg);
+    w_tok(p);
+    perr_end();
+}
+
+fn parse_for_range(p, line) {
+    let name = need_ident(p, "(range loop index)");
+    let kw = tk(p, 0);
+    if (tk_kind(kw) != 3 || !tk_is_text(kw, "in")) {
+        range_syntax_error(p, "expected 'in' after range loop index");
+    }
+    adv(p);
+    if (at_eof(p) || at_op(p, ".") || at_op(p, "{")) {
+        range_syntax_error(p, "expected lower bound");
+    }
+    let lo = parse_expr(p);
+    let a = tk(p, 0);
+    let b = tk(p, 1);
+    if (!at_op(p, ".") || !at_op1(p, ".") || tk_ptr(b) != tk_ptr(a) + 1 ||
+        tk_line(b) != tk_line(a)) {
+        range_syntax_error(p, "expected adjacent '..' between range loop bounds");
+    }
+    adv(p);
+    adv(p);
+    if (at_op(p, "=")) {
+        range_syntax_error(p, "only half-open ranges with '..' are supported");
+    }
+    if (at_eof(p) || at_op(p, ".") || at_op(p, "{")) {
+        range_syntax_error(p, "expected upper bound");
+    }
+    let hi = parse_bin(p, 1, 1);
+    if (!at_op(p, "{")) {
+        range_syntax_error(p, "expected range loop body");
+    }
+    let n = nd_new(p, AST_FOR_RANGE);
+    put64(n + 8, line);
+    nd_set_name(n, tk_ptr(name), tk_len(name));
+    nd_child(n, lo);
+    nd_child(n, hi);
+    nd_child(n, parse_block(p));
+    return n;
+}
+
 fn parse_for(p) {
     let kw = tk(p, 0);
     adv(p);
-    need_op(p, "(", "(for header)");
     let line = tk_line(kw);
+    if (!at_op(p, "(")) { return parse_for_range(p, line); }
+    adv(p);
 
     var init = 0;
     if (at_op(p, ";")) {
@@ -2333,6 +2382,9 @@ fn ast_dump(p, n, nl) {
         ob(p, "index-expr");
     } else if (k == 27) {
         ob(p, "for");
+    } else if (k == AST_FOR_RANGE) {
+        ob(p, "for-range ");
+        onb(p, get64(n + 16), get64(n + 24));
     } else if (k == 28) {
         ob(p, "slice");
     } else if (k == 29) {

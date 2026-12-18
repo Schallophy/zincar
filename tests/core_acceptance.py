@@ -25,6 +25,8 @@ CHECKED = (
     ("generic-enum-templates", FIXTURES / "generic-enum-templates.zcr", False),
     ("record-local", FIXTURES / "record-local.zcr", False),
     ("short-binding", FIXTURES / "short-binding.zcr", False),
+    ("range-for", FIXTURES / "range-for.zcr", False),
+    ("range-legacy", FIXTURES / "range-legacy.zcr", False),
     ("record-function", FIXTURES / "record-fn.zcr", False),
     ("record-nested", FIXTURES / "record-nested.zcr", False),
     ("value-semantics", FIXTURES / "value-semantics.zcr", False),
