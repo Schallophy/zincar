@@ -975,6 +975,45 @@ fn positive_count(bytes: scoped []u8) i64 {
 }
 ```
 
+## Explicit integer conversion (`lib/checked_int.zcr`)
+
+Import [`lib/checked_int.zcr`](../lib/checked_int.zcr) by path. For a
+source of `i64` or `u64`, choose between two operations:
+
+- **Keep the exact value:** `checked_int::i64_to_u8(n)` (and the
+  corresponding `<source>_to_<target>` functions) returns `Some(n)` only
+  if the mathematical value fits the destination. At width N this means
+  0 through 2^N−1 for unsigned targets, and −2^(N−1) through 2^(N−1)−1 for
+  signed targets. Otherwise it returns `None`. For example, `-1` does
+  not fit `u8` and a `u64` with its high bit set does not fit `i64`.
+  The module covers all 8-, 16-, and 32-bit integer destinations and
+  the two checked, same-width signedness conversions.
+- **Keep only the low bits:** `checked_int::truncate_i64_to_u8(n)`
+  returns `n` modulo 2^8, interpreted as unsigned. The
+  `truncate_<source>_to_<target>` family covers `i8/u8`, `i16/u16`, and
+  `i32/u32`. For signed targets, a residue at least 2^(N−1) is interpreted
+  as residue minus 2^N. Thus `truncate_i64_to_u8(300)` is 44,
+  `truncate_i64_to_u8(-1)` is 255, and `truncate_i64_to_i8(128)` is
+  −128. These operations do not allocate, trap, or require `unsafe`.
+  There is no same-width truncation helper: such a cast would reinterpret
+  bits rather than discard any of them.
+
+Use a source of the matching signedness: for example, call the `u64`
+variant for a value whose high bit can be set. The functions do not
+alter how Zincar generally converts arguments to parameter types.
+A conversion that is always representable, such as `u8` to `i64`, is
+lossless widening and needs neither helper.
+
+This API is additive. [The v0 integer width contract](v0.md#323-integer-width-contract)
+still applies at implicit typed destinations, including in `--safe`
+mode: a runtime 300 assigned directly to `u8` still becomes 44. To migrate
+deliberately, use a checked conversion and handle `None` for external input,
+counts, and sizes; use explicit truncation for intentional packing of
+low bits. Neither changes overflow behavior in the expression evaluated
+*before* conversion. A future compiler change to reject lossy implicit
+conversions must first account for bindings, assignments, parameters,
+returns, globals, fields, and elements; it is not part of these helpers.
+
 ## Checked UTF-8 (`lib/utf8.zcr`)
 
 The module accepts length-bearing scoped byte views, not C strings. Raw bytes
