@@ -974,3 +974,29 @@ fn positive_count(bytes: scoped []u8) i64 {
     return -1;
 }
 ```
+
+## Checked UTF-8 (`lib/utf8.zcr`)
+
+The module accepts length-bearing scoped byte views, not C strings. Raw bytes
+are allowed at the boundary and checked as they are read; an embedded NUL is
+U+0000 rather than a terminator. Callers can pass arrays, byte slices, or
+`str_view(...)` of proven backing such as startup arguments. The last form
+still measures and stops at the first NUL, per the existing `str` contract.
+
+- `utf8::next(bytes, at)` returns `Scalar(codepoint, next_offset)`,
+  `End()` at exactly the input length, `BadOffset()` outside
+  `0..len(bytes)`, or `Invalid(byte_offset)`. Start at a scalar boundary;
+  a continuation byte at `at` is rejected. This call validates one scalar,
+  not the prefix or suffix.
+- `utf8::count(bytes)` validates the whole input and returns `Scalars(n)` or
+  `Invalid(byte_offset)`. This counts Unicode scalar values, not grapheme
+  clusters, display columns, or bytes.
+- Invalid offsets are zero-based: report the first offending byte, or
+  `len(bytes)` if a legal prefix is cut short. Overlong encodings,
+  surrogates, and values above U+10FFFF are invalid. Neither operation
+  modifies, allocates, copies, or retains the input. Results contain integers
+  only. A successful count does not certify a future view of mutable bytes.
+
+See `examples/utf8-count.zcr` for a checked script. These are scoped
+operations, not an owning `Text` type: `str` and its C ABI are unchanged,
+and the library does not create any new lifetime or ownership guarantees.
