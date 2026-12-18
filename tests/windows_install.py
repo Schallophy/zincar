@@ -304,6 +304,7 @@ class Publication(unittest.TestCase):
             compiler, assembler = (cache / tag / name for name in TOOLS)
             assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
             assembler_stdin["exercise"](assembler, cwd=root, env=env)
+            assembler_stdin["exercise_memory"](compiler, "windows-x86_64", cwd=root, env=env)
             subprocess.run(
                 [sys.executable, "-I", "-B", ROOT / "tests/array_ownership.py",
                  compiler, assembler, "windows-x86_64"],

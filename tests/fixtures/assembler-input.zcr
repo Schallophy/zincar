@@ -1,0 +1,35 @@
+include "$RT";
+include "../../compiler/as_input.zcr";
+
+fn main() {
+    let input = alloc(24);
+    zcr_memset(input, 0, 24);
+    if (asm_input_next(ASM_INPUT_MAX / 2 + 1) != ASM_INPUT_MAX ||
+        asm_input_next(ASM_INPUT_MAX) != 0) { return 1; }
+    put64(input + 16, ASM_INPUT_MAX);
+    if (asm_input_grow(input) != ASM_INPUT_OVERFLOW ||
+        get64(input + 16) != ASM_INPUT_MAX) { return 2; }
+    put64(input + 16, 0);
+    let first = asm_input_put(input, 65);
+    if (first != 0) {
+        if (first != ASM_INPUT_OOM || get64(input) || get64(input + 8) || get64(input + 16)) { return 3; }
+        return 11;
+    }
+    let ptr = get64(input);
+    let last = ASM_INPUT_CHUNK - 2;
+    put8(ptr + last, 90);
+    put64(input + 8, last + 1);
+    let next = asm_input_put(input, 88);
+    if (next != 0) {
+        if (next != ASM_INPUT_OOM || get64(input) != ptr ||
+            get64(input + 8) != last + 1 || get64(input + 16) != ASM_INPUT_CHUNK ||
+            get8(ptr) != 65 || get8(ptr + last) != 90) { return 4; }
+        if (asm_input_release(input) != 0 || get64(input) || get64(input + 8) || get64(input + 16)) { return 5; }
+        return 12;
+    }
+    let grown = get64(input);
+    if (ptr == grown || get64(input + 8) != last + 2 || get8(grown) != 65 ||
+        get8(grown + last) != 90 || get8(grown + last + 1) != 88) { return 6; }
+    if (asm_input_release(input) != 0 || get64(input) || get64(input + 8) || get64(input + 16)) { return 7; }
+    return 0;
+}
