@@ -558,15 +558,33 @@ fn enum_argument(p, ctx) {
     return c;
 }
 
+// This discriminator is confined to the two four-bit enum arguments.
+// It does not make Text a scalar, field type or generic function argument.
+const ENUM_TEXT_ARG = 14;
+
+fn is_text_result(tc) {
+    return enum_instance(tc) && enum_type_argument(tc, 0) == ENUM_TEXT_ARG;
+}
+
 fn enum_arguments(p, t, tc) {
     let count = enum_binders(p, tc);
     if (!count) { enum_error(p, t, "enum is not generic"); }
     need_op(p, "<", "(generic enum arguments)");
-    let first = enum_argument(p, "(first enum argument)");
+    var first = 0;
+    if (tk_is_text(tk(p, 0), "Text")) {
+        if (count != 2 || enum_std_carrier(p, tc) != 2) {
+            enum_error(p, t, "owning Text is only supported in the standard Result");
+        }
+        adv(p);
+        first = ENUM_TEXT_ARG;
+    } else { first = enum_argument(p, "(first enum argument)"); }
     var second = 0;
     if (count == 2) {
         need_op(p, ",", "(second enum argument)");
         second = enum_argument(p, "(second enum argument)");
+        if (first == ENUM_TEXT_ARG && (second < 1 || second > 9)) {
+            enum_error(p, t, "Result<Text,E> requires a concrete integer or bool error");
+        }
     }
     need_op(p, ">", "(enum type arguments; use a space before '=')");
     return enum_code(enum_decl_id(tc), first, second);
@@ -1661,6 +1679,7 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
         return 0;
     }
     let code = c_signature_type(p, binder, decl_kind);
+    if (is_text_result(code)) { param_error(p, pt, "Result<Text,E> is not a by-value parameter"); }
     if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) && c_ptr(code) && uns != 1) {
         param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
     }
@@ -1759,6 +1778,9 @@ fn parse_fn(p, uns, decl_kind) {
             if (tk_is_text(adv(p), "Text")) { rt = OWNED_TEXT_RESULT; }
         } else { rt = c_signature_type(p, binder, decl_kind); }
         enum_check_public_signature(p, nt, rt);
+    }
+    if (is_text_result(rt) && (kind != 2 || u || tk_is_text(nt, "main"))) {
+        param_error(p, nt, "Result<Text,E> requires an ordinary safe non-entry function");
     }
     if (binder && !inferable) {
         param_error(p, binder, "cannot infer the type parameter from a return type alone");
@@ -2105,6 +2127,7 @@ fn type_name_of(b) {
     if (b == 9) { return "bool"; }
     if (b == TYPE_PARAM) { return "T"; }
     if (b == 13) { return "E"; }
+    if (b == ENUM_TEXT_ARG) { return "Text"; }
     if (b == 15) { return "str"; }
     return "?";
 }

@@ -498,6 +498,7 @@ fn sizeof_base(b) {
 fn type_size(g, raw, line) {
     let tc = resolve_bound(g, raw);
     if (tc == 0) { g_fail(g, line, "sizeof requires a type"); }
+    if (is_text_result(tc)) { g_fail(g, line, "Result<Text,E> has no public value layout"); }
     if (tc == LANG_F64) { fp_enable(g, line); return 8; }
     if (tc_is_slice(tc)) { return 16; }             // (ptr, len)
     if (tc_is_arr(tc)) {                            // [N]T
@@ -2215,6 +2216,13 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
 // Slices and enums use the same calling convention: p0 is caller-owned
 // storage, and the callee writes every word before it returns.
 fn gen_call_sret(g, e, line, size) {
+    let slot = new_tmp(g);
+    emit_alloca(g, slot, size);
+    gen_call_sret_at(g, e, line, slot);
+    return vnew(g, 1, slot);
+}
+
+fn gen_call_sret_at(g, e, line, slot) {
     let p = n_name(e);
     let n = n_namelen(e);
     check_borrow_call_raw(g, e, line);
@@ -2238,12 +2246,8 @@ fn gen_call_sret(g, e, line, size) {
     }
     let fnode = get64(sig + 48);
     let nslots = get64(sig + 24);
-    let slot = new_tmp(g);
-    emit_alloca(g, slot, size);
     let argv = gen_args_fn(g, e, fnode, nslots, slot);
-    emit_call(g, 0 - 1, get64(sig + 32), argv, nslots);
-
-    return vnew(g, 1, slot);
+    return emit_call(g, 0 - 1, get64(sig + 32), argv, nslots);
 }
 
 fn gen_call_slice(g, e, line) {
@@ -3124,6 +3128,7 @@ fn gen_call(g, e, want_dst) {
     }
     let rt = fn_ret(fnode);
     if (owned_result_tag(rt) != 0) { g_fail(g, line, "bind an owned byte result with let name = call(...)"); }
+    if (is_text_result(rt)) { g_fail(g, line, "consume Result<Text,E> with let name = call(...)?"); }
     if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
     if (c_float(rt) && want_dst) {
         g_fail(g, line, "C float result requires direct C export return");
@@ -4389,6 +4394,7 @@ fn enum_payload_type(tc, field) {
 
 fn gen_enum(g, e, tc) {
     let line = n_line(e);
+    if (is_text_result(tc)) { g_fail(g, line, "consume Result<Text,E> with let name = call(...)?"); }
     if (expr_type(g, e) != tc) { g_fail(g, line, "enum type mismatch"); }
     if (n_kind(e) == 15) {
         let b = lookup(g, n_name(e), n_namelen(e), line);
@@ -4426,6 +4432,7 @@ fn gen_enum(g, e, tc) {
 fn gen_match(g, s) {
     let e = n_child(s);
     let tc = expr_type(g, e);
+    if (is_text_result(tc)) { return gen_text_match(g, s, tc); }
     if (!is_enum(tc)) { g_fail(g, n_line(s), "match requires an enum"); }
     let decl = struct_by_id(g, enum_decl_id(tc));
     let arms = n_sib(e);
@@ -4635,6 +4642,7 @@ fn gen_stmt(g, s) {
         if (get64(g + 80) == 0) {
             g_fail(g, n_line(s), "break is not in any loop");
         }
+        match_owner_leave(g, get64(g + 80));
         emit_jump(g, get64(get64(g + 72) + (get64(g + 80) - 1) * 16 + 8));
         return 0;
     }
@@ -4648,6 +4656,7 @@ fn gen_stmt(g, s) {
         if (ci < 0) {
             g_fail(g, n_line(s), "continue is not in any loop");
         }
+        match_owner_leave(g, ci + 1);
         emit_jump(g, get64(get64(g + 72) + ci * 16));
         return 0;
     }
@@ -4683,6 +4692,7 @@ fn gen_stmt(g, s) {
 fn gen_return(g, s) {
     let c = n_child(s);
     let rt = get64(g + 216);
+    if (is_text_result(rt)) { return gen_text_result_return(g, c, rt, n_line(s)); }
     if (owned_result_tag(rt) != 0) { return gen_owner_return(g, c, n_line(s), owned_result_tag(rt)); }
     if (rt == LANG_F64) {
         if (get64(g + DEFER_HEAD)) { g_fail(g, n_line(s), "defer with f64 return is not supported"); }
@@ -4764,6 +4774,7 @@ fn gen_concrete_fn(g, sig) {
     prop_reset(g, fnode);
     put64(g + 16, 0);                    // ntmp
     put64(g + BORROW_ENTRY, 0);          // no active mutable borrows
+    put64(g + MATCH_OWNER_HEAD, 0);
     put64(g + 24, 1);                    // nlab: L0 is reserved for the entry
     put64(g + 48, 0);                    // nvar
     put64(g + 56, 0);                    // depth
@@ -4823,7 +4834,7 @@ fn gen_concrete_fn(g, sig) {
     if (rt == LANG_F64 && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "f64 function may not fall through");
     }
-    if (owned_result_tag(rt) != 0 && generic_flow(blk) != FLOW_RETURN) {
+    if ((owned_result_tag(rt) != 0 || is_text_result(rt)) && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "owned byte function may not fall through");
     }
     if (is_record(rt) && generic_flow(blk) != FLOW_RETURN) {
@@ -4837,7 +4848,7 @@ fn gen_concrete_fn(g, sig) {
     // and the interpreter and the three backends would each have to invent a fallback behaviour.
     if (terminated(g) == 0) {
         if (get64(g + 136) && rt != C_VOID) { g_fail(g, n_line(fnode), "C export may not fall through"); }
-        if (is_enum(rt)) { g_fail(g, n_line(fnode), "enum function may not fall through"); }
+        if (is_enum(rt) && !is_text_result(rt)) { g_fail(g, n_line(fnode), "enum function may not fall through"); }
         // A verified all-return record or f64 body may still have a structural join
         // or emitted dead statements. Keep its unreachable IR tail valid.
         if (tc_is_slice(get64(g + 216))) {
@@ -5086,7 +5097,7 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     let prog = parse_program(p, c_abi(h) != 0);
 
     // The lowering state (the layout is at the top of this file)
-    let g = alloc(BORROW_STATE_BYTES);             // +216 return type; +224 safe mode; +232 unsafe context
+    let g = alloc(CODEGEN_STATE_BYTES);             // +216 return type; +224 safe mode; +232 unsafe context
     put64(g + 0, h);
     put64(g + 8, 0);
     put64(g + 16, 0);
