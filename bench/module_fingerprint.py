@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Observe function-interface and template-body fingerprints from Zincar's native AST."""
+"""Observe function-interface and template-body fingerprints and record-layout fingerprints from Zincar's native AST."""
 
 import hashlib
 import os
@@ -92,6 +92,116 @@ def hashes(probe, cwd, target):
     return digest("interface", interface), digest("template-bodies", bodies), interface
 
 
+RECORD_SCALAR = r"(?:[iu](?:8|16|32|64)|bool)"
+FIELD = rf"{NAME}:{RECORD_SCALAR}@(0|[1-9][0-9]*)/[1248]"
+RECORD_TYPE = rf"{QUALIFIED}\[(?:8|16|24|32)(?:,{FIELD})+\]"
+CHAIN_TYPE = rf"(?:{RECORD_SCALAR}|{RECORD_TYPE})"
+DEPENDENT = re.compile(rf"dependent ({QUALIFIED})(?: {CHAIN_TYPE})* -> {CHAIN_TYPE}")
+CHAIN_ROOT = b'import "bridge.zcr";\nfn main() i64 { return bridge::exercise(); }\n'
+CHAIN_BRIDGE = b"""module bridge;
+import "leaf.zcr";
+pub fn relay(value: leaf::Packet) leaf::Packet { return value; }
+pub fn exercise() i64 {
+    let sample = leaf::Packet { tag: 3, seq: 5, end: 7 };
+    let output = self::relay(sample);
+    if (output.tag == 3 && output.seq == 5 && output.end == 7) { return 0; }
+    return 1;
+}
+"""
+CHAIN_LEAF = b"""module leaf;
+struct Hidden { field: u8 }
+fn hidden() i64 { return 1; }
+pub struct Packet { tag: u8, seq: u32, end: u16 }
+pub struct Unused { value: u8 }
+"""
+
+
+def check_chain(probe, driver, scratch, target):
+    def stage_chain(label, leaf=CHAIN_LEAF, bridge=CHAIN_BRIDGE, root=CHAIN_ROOT,
+                    leaf_path="leaf.zcr"):
+        dest = scratch / label
+        dest.mkdir()
+        (dest / "root.zcr").write_bytes(root)
+        (dest / "bridge.zcr").write_bytes(bridge)
+        (dest / leaf_path).write_bytes(leaf)
+        return dest
+
+    def observe(dest, layout):
+        run([driver, "build", "root.zcr", "--safe", "-o", "exercise"], dest)
+        run([dest / "exercise"], dest)
+        rows = run([probe, "root.zcr", "--record-chain"], dest).stdout.decode("ascii").splitlines()
+        names = set()
+        for row in rows:
+            match = DEPENDENT.fullmatch(row)
+            need(match is not None, f"unsupported dependent row: {row}")
+            name = match.group(1)
+            need(name not in names, f"duplicate dependent export {name}")
+            names.add(name)
+        records = tuple(sorted(rows))
+        need(records == ("dependent mod.bridge.exercise -> i64",
+                         f"dependent mod.bridge.relay {layout} -> {layout}"),
+             f"{dest.name}: unexpected native record layout: {records!r}")
+        raw = "\n".join((f"zincar-record-chain-probe-v1 dependent {target} checked", *records, ""))
+        return hashlib.sha256(raw.encode("ascii")).hexdigest()
+
+    baseline_layout = "mod.leaf.Packet[16,tag:u8@0/1,seq:u32@4/4,end:u16@8/2]"
+    baseline = observe(stage_chain("record-baseline"), baseline_layout)
+    print(f"dependent record interface {baseline}")
+    edits = (
+        ("record-private-body", b"return 1;", b"return 2;", baseline_layout),
+        ("record-private-layout", b"field: u8", b"field: u64", baseline_layout),
+        ("record-unused-export", b"value: u8", b"value: u64", baseline_layout),
+        ("record-local-id-shift", b"struct Hidden", b"struct Earlier { x: u8 }\nstruct Hidden",
+         baseline_layout),
+        ("record-field-order", b"seq: u32, end: u16", b"end: u16, seq: u32",
+         "mod.leaf.Packet[8,tag:u8@0/1,end:u16@2/2,seq:u32@4/4]"),
+        ("record-field-width", b"tag: u8", b"tag: u16",
+         "mod.leaf.Packet[16,tag:u16@0/2,seq:u32@4/4,end:u16@8/2]"),
+        ("record-field-alignment", b"seq: u32", b"seq: u64",
+         "mod.leaf.Packet[24,tag:u8@0/1,seq:u64@8/8,end:u16@16/2]"),
+    )
+    for label, old, new, expected in edits:
+        bridge = CHAIN_BRIDGE
+        if label == "record-field-order":
+            bridge = change(bridge, b"seq: 5, end: 7", b"end: 7, seq: 5")
+        result = observe(stage_chain(label, change(CHAIN_LEAF, old, new), bridge), expected)
+        need((result == baseline) == (expected == baseline_layout), label)
+        print(f"{label:25s} {'same' if result == baseline else 'changed'}")
+
+    alternate = stage_chain("record-nominal", change(CHAIN_LEAF, b"module leaf;", b"module other;"),
+                            CHAIN_BRIDGE.replace(b"leaf::", b"other::"))
+    need(observe(alternate, baseline_layout.replace("mod.leaf.", "mod.other.")) != baseline,
+         "swapping nominal identity for an identical layout must change fingerprint")
+    print("record-nominal            changed")
+
+    moved = stage_chain("record relocation", b"// formatting only\n" + CHAIN_LEAF,
+                        change(CHAIN_BRIDGE, b'"leaf.zcr"', b'"renamed.zcr"'), leaf_path="renamed.zcr")
+    for path in moved.glob("*.zcr"):
+        os.utime(path, (123456789, 123456789))
+    need(observe(moved, baseline_layout) == baseline, "path, mtime or comment affected record ABI")
+    print("record-path-mtime         same")
+
+    def reject(label, diagnostic, **kwargs):
+        dest = stage_chain("reject-record-" + label, **kwargs)
+        result = run([probe, "root.zcr", "--record-chain"], dest, wanted=2)
+        need(diagnostic in result.stderr, f"wrong record-chain diagnostic: {result.stderr!r}")
+
+    reject("extra-import", b"exactly root -> dependent -> leaf",
+           root=b'import "leaf.zcr";\n' + CHAIN_ROOT)
+    reject("pointer-field", b"record fields must be explicit",
+           leaf=change(CHAIN_LEAF, b"tag: u8", b"tag: *u8"))
+    nested = change(CHAIN_LEAF, b"struct Hidden", b"pub struct Hidden")
+    reject("nested-field", b"record fields must be explicit",
+           leaf=change(nested, b"tag: u8", b"tag: self::Hidden"))
+    reject("slice-signature", b"dependent type must be a scalar or imported public record",
+           bridge=CHAIN_BRIDGE + b"pub fn sample(s: []u8) i64 { return 0; }\n")
+    reject("leaf-function", b"leaf exports must be scalar-field records",
+           leaf=CHAIN_LEAF + b"pub fn sample() i64 { return 0; }\n")
+    reject("bridge-local-record", b"dependent exports must be ordinary safe functions",
+           bridge=CHAIN_BRIDGE + b"pub struct Local { x: u8 }\n")
+    print("PASS: native record ABI, dependent edit matrix, and explicit unsupported forms")
+
+
 def main():
     target = TARGETS.get((platform.system(), platform.machine()))
     need(target is not None, "requires native Linux x86-64 or macOS arm64")
@@ -139,7 +249,8 @@ def main():
         (dependency / "dep.zcr").write_bytes(b"module dep;\npub fn unused() i64 { return 1; }\n")
         result = run([probe, "probe-root.zcr"], dependency, wanted=2)
         need(b"no dependency closure" in result.stderr, "accepted an unmodeled dependency")
-    print("PASS: compiler AST export set, edit matrix, relocatability, and unsupported forms")
+        print("PASS: compiler AST export set, edit matrix, relocatability, and unsupported forms")
+        check_chain(probe, driver, scratch, target)
 
 
 if __name__ == "__main__":
