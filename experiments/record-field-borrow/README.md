@@ -1,9 +1,6 @@
 # Experimental design: exclusive calls on disjoint record fields
 
-Status: proposal and executable acceptance cases, not a language feature.
-The implementation still rejects field arguments. The goal is to express
-in-place updates of independent subrecords without pointers, temporary
-copies, or lifetime annotations.
+Status: implemented. The normative contract is in [mutable-borrow.md](../../spec/mutable-borrow.md).
 
 ```zincar
 struct Counter { value: i64 }
@@ -66,29 +63,6 @@ permitted when the first expression does not itself leave a loan
 active. `transform(mut p, p)` remains rejected; Nova's proposed
 snapshot semantics need separate value-semantics work.
 
-## Suggested implementation boundary
-
-The parser already represents a borrow wrapped around a member expression.
-Start with the resolved place, checked separately from value codegen.
-In `compiler/codegen.zcr`, `borrow_owner`, the active-loan helpers, and
-`gen_borrow_arg` currently track whole local bindings. Extend only mutable
-record argument conflict checks to use the resolved place; existing
-owner-only uses such as scoped views and other existing handle borrows
-must still conservatively conflict. Use existing field layout metadata
-and address lowering, but do not recurse through the ordinary owner
-access check to form a proven disjoint borrow. Restore the loan stack
-at the same call boundary, including nested argument evaluation. For
-raw/untranslated uses of an active root keep the current guard.
-
-When implementing, inspect unoptimized native IR with a simple
-caller that constructs one Pair and calls a two-parameter updater:
-the call should use two addresses computed from the same local storage
-with different constant offsets, not stack/heap copies. Keep IR
-inspection distinct from observable tests; optimization may inline or
-eliminate those addresses. Repeat acceptance in native and IR default
-and optimized modes on all daily CI platforms. Do not couple this to
-production Text changes or compiler golden refreshes until implementation.
-
 ## Run
 
 From the checkout with a compiler built from that checkout:
@@ -98,10 +72,6 @@ python3 -I -B experiments/record-field-borrow/check.py --compiler .build/zincar1
 ```
 
 Pass the actual executable path, e.g. `.build/zincar1.aarch64` on Apple
-Silicon or the installed `zincar1.exe` on Windows. Baseline mode is the
-default: it runs an existing whole-record loan control through Zincar IR,
-then asserts the current diagnostic for projected loans. After implementation
-use `--phase target` to exercise the expected new successes and scoped
-rejections in default and optimized checked IR. The target mode is
-expected to fail against the current compiler, is not enabled in CI,
-and does not claim native or cross-platform verification.
+Silicon or the installed `zincar1.exe` on Windows. Target mode runs the
+new cases in checked IR, with and without optimization; baseline mode is
+for reproducing the original rejection with an older compiler.
