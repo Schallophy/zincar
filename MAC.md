@@ -15,7 +15,7 @@ ships imports and runs it as-is. A newer interpreter is optional:
 
 ```sh
 brew install python@3.12      # optional; pyenv / uv work the same way
-PY=python3.12 ./bin/zincar examples/hello.zcr --target=macos-x86_64
+PY=python3.12 ./bin/zincar examples/hello.zcr --raw --target=macos-x86_64
 ```
 
 `bin/zincar` and `zincarc` both read `PY`; when unset they pick an interpreter of at
@@ -28,7 +28,7 @@ Beyond that only POSIX `sh` is needed (L0 already removed every GNU-only command
 ## 1. What runs today: four suites
 
 ```sh
-./bin/zincar run --native tools/archcheck.zcr -- layers.toml $(find cc ir limits asm0 tests -name '*.py') && ./bin/zincar run --native tools/capcheck.zcr -- compiler/*.zcr && sh tests/ir.zcr
+./bin/zincar run --native tools/archcheck.zcr --raw -- layers.toml $(find cc ir limits asm0 tests -name '*.py') && ./bin/zincar run --native tools/capcheck.zcr --raw -- compiler/*.zcr && sh tests/ir.zcr
 # with lief (pip install lief into any venv):
 bin/zincar test macho
 ```

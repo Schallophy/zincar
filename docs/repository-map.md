@@ -58,8 +58,8 @@ To inspect the complete output on Linux/macOS:
 
 ```sh
 work=$(mktemp -d)
-./bin/zincar build compiler/flat.zcr --stack=compiler -o "$work/zincar-flat"
-./bin/zincar build compiler/astdump.zcr --stack=compiler -o "$work/zincar-ast"
+./bin/zincar build compiler/flat.zcr --raw --stack=compiler -o "$work/zincar-flat"
+./bin/zincar build compiler/astdump.zcr --raw --stack=compiler -o "$work/zincar-ast"
 "$work/zincar-flat" compiler/main.zcr > "$work/main.flat.zcr"
 "$work/zincar-ast" "$work/main.flat.zcr" --expanded > "$work/main.zcr.ast"
 ```
