@@ -1,0 +1,36 @@
+// Count Unicode scalar values in one command-line argument without copying it.
+import "std:args";
+import "../lib/stdio.zcr";
+import "../lib/utf8.zcr";
+include "../lib/writer.zcr";
+
+fn show(src: scoped []u8) i64 {
+    var buffer: [128]u8 = [];
+    let out = view_mut(buffer);
+    match (utf8::count(src)) {
+        case Scalars(n) {
+            wr_init(out, io::STDOUT);
+            wr_num(out, n);
+            wr_str(out, "\n");
+            if (wr_flush(out) < 0) { return 1; }
+            return 0;
+        }
+        case Invalid(at) {
+            wr_init(out, io::STDERR);
+            wr_str(out, "utf8-count: invalid UTF-8 at byte offset ");
+            wr_num(out, at);
+            wr_str(out, "\n");
+            wr_flush(out);
+            return 1;
+        }
+    }
+    return 1;
+}
+
+fn main() i64 {
+    if (args::count() != 2) {
+        io::write_line(io::STDERR, "usage: utf8-count TEXT");
+        return 2;
+    }
+    return show(str_view(args::get(1)));
+}

@@ -1,0 +1,66 @@
+module utf8;
+
+// Invalid reports the first offending byte, or the input length when an
+// otherwise legal prefix is cut short. A cursor must start at a scalar boundary.
+pub enum Step { Scalar(i64, i64), End(), Invalid(i64), BadOffset() }
+pub enum Count { Scalars(i64), Invalid(i64) }
+
+pub fn next(src: scoped []u8, offset: i64) self::Step {
+    let n = len(src);
+    if (offset < 0 || offset > n) { return self::Step.BadOffset(); }
+    if (offset == n) { return self::Step.End(); }
+    let lead = src[offset];
+    if (lead < 128) { return self::Step.Scalar(lead, offset + 1); }
+    var width = 0;
+    var cp: i64 = 0;
+    var lo = 128;
+    var hi = 191;
+    if (lead >= 194 && lead <= 223) {
+        width = 2;
+        cp = lead & 31;
+    } else if (lead >= 224 && lead <= 239) {
+        width = 3;
+        cp = lead & 15;
+        if (lead == 224) { lo = 160; }
+        if (lead == 237) { hi = 159; }
+    } else if (lead >= 240 && lead <= 244) {
+        width = 4;
+        cp = lead & 7;
+        if (lead == 240) { lo = 144; }
+        if (lead == 244) { hi = 143; }
+    } else { return self::Step.Invalid(offset); }
+
+    var i = offset + 1;
+    var rest = width - 1;
+    while (rest > 0) {
+        if (i == n) { return self::Step.Invalid(n); }
+        let b = src[i];
+        if (b < lo || b > hi) { return self::Step.Invalid(i); }
+        cp = (cp << 6) | (b & 63);
+        lo = 128;
+        hi = 191;
+        i = i + 1;
+        rest = rest - 1;
+    }
+    return self::Step.Scalar(cp, i);
+}
+
+// Validate and count Unicode scalar values, not display characters.
+pub fn count(src: scoped []u8) self::Count {
+    var i = 0;
+    var scalars = 0;
+    while (i < len(src)) {
+        if (src[i] < 128) {
+            i = i + 1;
+        } else {
+            match (self::next(src, i)) {
+                case Scalar(cp, end) { i = end; }
+                case Invalid(at) { return self::Count.Invalid(at); }
+                case End() { return self::Count.Invalid(i); }
+                case BadOffset() { return self::Count.Invalid(i); }
+            }
+        }
+        scalars = scalars + 1;
+    }
+    return self::Count.Scalars(scalars);
+}
