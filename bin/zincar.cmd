@@ -16,6 +16,7 @@ if "%~2"=="" goto usage
 set "src=%~2"
 set "out=%~dpn2.exe"
 set "flags="
+set "safety="
 set "stack="
 shift /1
 shift /1
@@ -24,6 +25,7 @@ if "%~1"=="" goto build
 if /i "%~1"=="-o" if not defined cabi goto output
 if /i "%~1"=="--opt" goto opt
 if /i "%~1"=="--safe" goto safe
+if /i "%~1"=="--raw" goto raw
 if defined cabi if /i "%~1"=="--backend" goto abi_backend_value
 if defined cabi if /i "%~1"=="--target" goto abi_target_value
 if defined cabi if /i "%~1"=="--backend=llvm" goto abi_llvm
@@ -56,9 +58,20 @@ set "flags=%flags% --opt"
 shift /1
 goto options
 :safe
-set "flags=%flags% --safe"
+if "%safety%"=="raw" goto safety_conflict
+if not defined safety set "flags=%flags% --safe"
+set "safety=safe"
 shift /1
 goto options
+:raw
+if "%safety%"=="safe" goto safety_conflict
+rem Raw is the existing compiler mode; leave its cache and tool argv unchanged.
+set "safety=raw"
+shift /1
+goto options
+:safety_conflict
+echo zincar: --safe and --raw are mutually exclusive 1>&2
+exit /b 2
 :guard
 if defined report goto usage
 set "flags=%flags% --stack-guard"
@@ -202,9 +215,10 @@ exit /b 0
 call :print_usage 1>&2
 exit /b 2
 :print_usage
-echo Usage: zincar.cmd run [--native] source.zcr [--opt] [--safe] -- [script args...]
-echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe] [--stack NMiB or compiler or auto]
-echo Usage: zincar.cmd build source.zcr [-o program.exe] [--opt] [--safe] [--stack-guard] [--stack NMiB or compiler or auto]
-echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--opt] [--safe]
+echo Usage: zincar.cmd run [--native] source.zcr [--opt] [--safe^|--raw] -- [script args...]
+echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe^|--raw] [--stack NMiB or compiler or auto]
+echo Usage: zincar.cmd build source.zcr [-o program.exe] [--opt] [--safe^|--raw] [--stack-guard] [--stack NMiB or compiler or auto]
+echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--opt] [--safe^|--raw]
+echo        --safe / --raw  checked subset / raw mode ^(current default^); mutually exclusive
 echo        -h, --help  show this help without building
 exit /b 0
