@@ -50,7 +50,7 @@ and the loader is one more process.
 ./foo; test $? -eq 0
 
 # or invoke the driver
-../../bin/zincar examples/hello.zcr
+../../bin/zincar examples/hello.zcr --raw
 ```
 
 ## What is forbidden

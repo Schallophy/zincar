@@ -1,7 +1,5 @@
 // Observation-only front-end client. No compiler or cache format changes.
-include "../../compiler/parser.zcr";
-include "../../compiler/modules.zcr";
-include "../../compiler/ir.zcr";
+include "../../compiler/codegen.zcr";
 include "../../compiler/loader.zcr";
 
 fn fp_reject(message) {
@@ -75,17 +73,135 @@ fn fp_export(f) {
     return 0;
 }
 
+// The declaration-name token carries module identity/visibility. AST names
+// retain that pointer even when the parser assigns a different local struct ID.
+fn fp_find_token(p, decl) {
+    for (var i = 0; i < get64(p + 8) - 1; i = i + 1) {
+        let t = mod_token(p, i);
+        if (tk_ptr(t) == n_name(decl)) { return t; }
+    }
+    fp_reject("declaration has no resolved token");
+    return 0;
+}
+
+fn fp_record(g, p, map, leaf, tc) {
+    let record = struct_by_id(g, tc >> 8);
+    let t = fp_find_token(p, record);
+    if ((get64(t + 48) & 3) != 2 || zcr_strcmp(mod_path(map, t), leaf) != 0) {
+        fp_reject("record in dependent signature must be public and imported from the leaf");
+    }
+    if (n_extra(record) > RECORD_VALUE_BYTES) {
+        fp_reject("imported record exceeds the by-value layout limit");
+    }
+    zcr_write_n(1, n_name(record), n_namelen(record));
+    zcr_print("[");
+    zcr_putn(n_extra(record));
+    var field = n_child(record);
+    while (field != 0) {
+        zcr_print(",");
+        zcr_write_n(1, n_name(field), n_namelen(field));
+        zcr_print(":");
+        fp_type(n_extra(field), 0);
+        zcr_print("@");
+        zcr_putn(n_blob(field));
+        zcr_print("/");
+        // For the scalar-only subset, natural field alignment is its width.
+        zcr_putn(sizeof_base(n_extra(field)));
+        field = n_sib(field);
+    }
+    zcr_print("]");
+    return 0;
+}
+
+fn fp_chain_type(g, p, map, leaf, tc) {
+    if (is_record(tc)) { return fp_record(g, p, map, leaf, tc); }
+    if (tc < 1 || tc > 9) { fp_reject("dependent type must be a scalar or imported public record"); }
+    return fp_type(tc, 0);
+}
+
+fn fp_chain(h, p, map, prog, bridge, leaf, file) {
+    let g = alloc(CODEGEN_STATE_BYTES);
+    zcr_memset(g, 0, CODEGEN_STATE_BYTES);
+    put64(g, h);
+    put64(g + 168, file);
+    put64(g + 184, map);
+    put64(g + 208, prog);
+    // Reject unsupported layouts *before* the production layout pass.
+    var decl = n_child(prog);
+    while (decl != 0) {
+        if (n_kind(decl) == 22) {
+            var field = n_child(decl);
+            if (field == 0) { fp_reject("empty record is unsupported"); }
+            while (field != 0) {
+                let tc = n_extra(field);
+                if (n_kind(field) != 23 || tc < 1 || tc > 9) {
+                    fp_reject("record fields must be explicit integer or bool scalars");
+                }
+                field = n_sib(field);
+            }
+        }
+        decl = n_sib(decl);
+    }
+    layout_structs(g, prog);
+
+    var count = 0;
+    decl = n_child(prog);
+    while (decl != 0) {
+        if (n_name(decl) != 0) {
+            let t = fp_find_token(p, decl);
+            if ((get64(t + 48) & 3) == 2) {
+                let path = mod_path(map, t);
+                if (zcr_strcmp(path, bridge) == 0) {
+                    if (n_kind(decl) != 2 || fn_is_unsafe(decl)) {
+                        fp_reject("dependent exports must be ordinary safe functions");
+                    }
+                    zcr_print("dependent ");
+                    zcr_write_n(1, n_name(decl), n_namelen(decl));
+                    var pn = n_child(decl);
+                    while (pn != 0) {
+                        if (get64(pn + 56) != 0) { fp_reject("parameter mode is unsupported"); }
+                        zcr_print(" ");
+                        fp_chain_type(g, p, map, leaf, n_extra(pn));
+                        pn = n_sib(pn);
+                    }
+                    zcr_print(" -> ");
+                    fp_chain_type(g, p, map, leaf, fn_ret(decl));
+                    zcr_print("\n");
+                    count = count + 1;
+                } else if (zcr_strcmp(path, leaf) != 0 || n_kind(decl) != 22) {
+                    fp_reject("leaf exports must be scalar-field records");
+                }
+            }
+        }
+        decl = n_sib(decl);
+    }
+    if (count == 0) { fp_reject("no dependent exports found"); }
+    return 0;
+}
+
 fn main(h, sp) {
-    if (zcr_argc(sp) != 2) { fp_reject("expected one wrapper with a single leaf import"); }
+    let argc = zcr_argc(sp);
+    let chain = argc == 3 && zcr_strcmp(zcr_argv(sp, 2), "--record-chain") == 0;
+    if (argc != 2 && !chain) { fp_reject("expected wrapper and optional --record-chain"); }
     let file = zcr_argv(sp, 1);
     let loader = alloc(LD_STATE);
     ld_init(loader, alloc(LD_ARENA));
     ld_load(loader, file);
     let map = ld_map(loader);
-    if (get64(loader + 72) != 2 || get64(map + 40) != 1) {
+    let edges = get64(map + 32);
+    if (get64(map + 40) == 0) { fp_reject("expected a local module import"); }
+    var leaf = get64(edges + 8);
+    let bridge = leaf;
+    if (chain) {
+        if (get64(loader + 72) != 3 || get64(map + 40) != 2 ||
+            zcr_strcmp(get64(edges + 24), bridge) != 0 ||
+            (get64(edges + 16) >> 32) != 0 || (get64(edges + 40) >> 32) != 0) {
+            fp_reject("expected exactly root -> dependent -> leaf local import edges");
+        }
+        leaf = get64(edges + 32);
+    } else if (get64(loader + 72) != 2 || get64(map + 40) != 1) {
         fp_reject("probe needs exactly one leaf import and no dependency closure");
     }
-    let leaf = get64(get64(map + 32) + 8);
     let lex_state = alloc(128);
     put64(lex_state + 0, 1);
     put64(lex_state + 8, 1);
@@ -113,22 +229,24 @@ fn main(h, sp) {
     mod_resolve(h, p, map);
     let prog = parse_program(p, 0);
 
-    var exported = 0;
-    for (var i = 0; i < get64(p + 8) - 1; i = i + 1) {
-        let token = mod_token(p, i);
-        // The resolver writes public+1 on declaration-name tokens only.
-        if ((get64(token + 48) & 3) == 2 && zcr_strcmp(mod_path(map, token), leaf) == 0) {
-            var node = get64(prog + 32);
-            // AST declarations retain the exact resolved token's name pointer.
-            while (node != 0 && get64(node + 16) != tk_ptr(token)) {
-                node = get64(node + 40);
+    if (chain) { fp_chain(h, p, map, prog, bridge, leaf, file); } else {
+        var exported = 0;
+        for (var i = 0; i < get64(p + 8) - 1; i = i + 1) {
+            let token = mod_token(p, i);
+            // The resolver writes public+1 on declaration-name tokens only.
+            if ((get64(token + 48) & 3) == 2 && zcr_strcmp(mod_path(map, token), leaf) == 0) {
+                var node = get64(prog + 32);
+                // AST declarations retain the exact resolved token's name pointer.
+                while (node != 0 && get64(node + 16) != tk_ptr(token)) {
+                    node = get64(node + 40);
+                }
+                if (node == 0) { fp_reject("public declaration has no matching AST node"); }
+                fp_export(node);
+                exported = exported + 1;
             }
-            if (node == 0) { fp_reject("public declaration has no matching AST node"); }
-            fp_export(node);
-            exported = exported + 1;
         }
+        if (exported == 0) { fp_reject("no supported exports found"); }
     }
-    if (exported == 0) { fp_reject("no supported exports found"); }
     ast_release(p);
     lx_release(lex_state);
     ld_text_free(loader, file, 1);

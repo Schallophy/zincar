@@ -34,16 +34,56 @@ fingerprints unchanged. The versioned hash domain includes the target
 and checked-build policy. It excludes source paths, line numbers,
 runtime addresses, file mtimes, and parameter name spellings.
 
+## Dependent record-layout observation
+
+The same command also verifies a separate, deliberately narrow
+`root → dependent → leaf` local import chain. In this fixture a dependent
+function passes an imported record by value and returns it. The harness
+builds and executes every positive variant using ordinary checked native
+compilation; the separate probe records the dependent module's public
+signatures. In this mode the leaf exposes only records, the dependent
+exposes only ordinary safe functions, and the only layout-bearing types
+supported in those signatures are public by-value records from the leaf
+with explicit integer or bool fields. Other graph shapes and unsupported
+exports, fields, signatures, and parameter modes are rejected.
+
+In addition to the same resolved AST used in the first experiment, this
+mode runs the real compiler's record layout pass. The observation
+includes the fully qualified resolved type name, ordered field names and
+types, actual byte offsets, scalar alignment (equal to field width in
+this subset), and the record's padded byte size. The probe does not
+serialize local declaration IDs. The digest uses its own versioned
+domain and includes target and checked-build policy. For example:
+
+```text
+dependent mod.bridge.relay mod.leaf.Packet[16,tag:u8@0/1,seq:u32@4/4,end:u16@8/2] -> mod.leaf.Packet[16,tag:u8@0/1,seq:u32@4/4,end:u16@8/2]
+```
+
+| Edit | Dependent ABI observation |
+| --- | --- |
+| Private leaf body, private record layout, or unreferenced public record layout | Same |
+| Prepend an unused record, changing local AST IDs | Same |
+| Reorder fields or change field width/alignment | Different |
+| Change only the leaf's declared module name, with identical record layout | Different |
+| Relocate sources, rename the imported file (same module name), change mtime/comments | Same |
+
+This signal covers type layouts mentioned in the dependent's **public
+signatures**. It intentionally omits types used exclusively inside the
+dependent implementation, body-only dependencies, additional edges,
+and generic or nested layout dependencies. It cannot determine whether
+an existing dependent object may be reused.
+
 ## Limits and future policy
 
-- The experiment only covers one named leaf module without dependencies.
+- The interface/template-body mode covers one named leaf module without dependencies.
   Supported exports are ordinary safe functions with explicitly typed
   integer/boolean signatures, and single-type-parameter generic declarations
   whose signatures use those scalars or their type variable and whose
   bodies just return a parameter. Unsupported exports, signature forms,
   dependent modules, and other template AST forms fail explicitly.
-- Records, enums, pointers, slices, ownership/borrow modes, globals,
-  constants, C ABI, and layout-bearing signatures are not fingerprinted.
+- Enums, pointers, slices, ownership/borrow modes, globals, constants,
+  and C ABI are not fingerprinted. Layout-bearing signatures outside the
+  scalar-field record subset are not fingerprinted.
   An eventual interface must encode nominal type identity and resolved
   layout, including field/variant order, padding, alignment and relevant
   representation modes. Local AST indices or raw type numbers cannot
@@ -51,8 +91,8 @@ runtime addresses, file mtimes, and parameter name spellings.
 - A future cache key needs compiler and IR schema versions, target/ABI,
   safety/optimization/codegen options, logical package/module identity,
   and the relevant dependency fingerprints. This probe does not track
-  imported type layouts, public constants, textual include expansion
-  state, dependency graphs, or names resolved inside arbitrary templates.
+  public constants, textual include expansion state, general dependency
+  graphs, or names resolved inside arbitrary templates.
 - The template digest is **body-only**. Reusing a generic instance would
   at least require its exported signature, body and dependency fingerprints,
   and concrete type arguments. A private helper reachable from a generic
