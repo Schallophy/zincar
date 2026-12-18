@@ -291,7 +291,7 @@ def check_standard(compiler):
             for data in (b"", b"input", b"a\x00b"):
                 io = subprocess.run(["./app"], cwd=app, input=data, capture_output=True, timeout=15)
                 expected = data + b"|ok\n\n" + "词😀\n\n词😀\n\n".encode()
-    assert (io.returncode, io.stdout, io.stderr) == (0, expected, b"note\n"), io
+        assert (io.returncode, io.stdout, io.stderr) == (0, expected, b"note\n"), io
         print("logical std:io: checked stdin/stdout/stderr, empty/binary input and optimized build")
         print("logical standard modules: reserved identity, alias, relocated root and cache bypass")
 
