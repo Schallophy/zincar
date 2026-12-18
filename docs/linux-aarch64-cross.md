@@ -4,7 +4,7 @@ Run the installed Zincar toolchain on a supported POSIX build host
 (Linux x86-64 or macOS arm64) and select the destination explicitly:
 
 ```sh
-zincar build examples/hello.zcr --target=linux-aarch64 -o hello
+zincar build examples/hello.zcr --raw --target=linux-aarch64 -o hello
 # Copy hello to a 64-bit Linux AArch64 machine and run ./hello there.
 ```
 
