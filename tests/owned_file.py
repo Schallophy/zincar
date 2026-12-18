@@ -5,6 +5,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
+FILE_TRY = Path("tests/fixtures/file-try.zcr")
 
 
 # Keep interpreter fault injection out of the test driver's import graph.
@@ -81,22 +82,22 @@ assert events == [
 """
 
 
-def check_try_native(work, build):
+def check_try_native(work, build, *, env=None):
     source = work / "bytes-in"
     output = work / "bytes-out"
     missing = work / "bytes-missing"
     for suffix, flags in (("", ()), ("-opt", ("--opt",))):
-        exe = build("file-try" + suffix, ROOT / "tests/fixtures/file-try.zcr", *flags)
+        exe = build("file-try" + suffix, FILE_TRY, *flags)
         for payload in (b"", bytes(range(256)) * 100):
             source.write_bytes(payload)
             output.write_bytes(b"truncation sentinel")
-            result = subprocess.run([exe, source, output], capture_output=True, timeout=20)
+            result = subprocess.run([exe, source, output], cwd=work, env=env, capture_output=True, timeout=20)
             assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), result
             assert output.read_bytes() == payload
-        result = subprocess.run([exe, missing, output], capture_output=True, timeout=20)
+        result = subprocess.run([exe, missing, output], cwd=work, env=env, capture_output=True, timeout=20)
         assert (result.returncode, result.stdout, result.stderr) == (2, b"", b""), result
         assert output.read_bytes() == payload  # input failure did not reach truncate
-        result = subprocess.run([exe, source, missing / "child"], capture_output=True, timeout=20)
+        result = subprocess.run([exe, source, missing / "child"], cwd=work, env=env, capture_output=True, timeout=20)
         assert (result.returncode, result.stdout, result.stderr) == (2, b"", b""), result
 
 
@@ -153,7 +154,7 @@ fn main() i64 {
             assert (got.returncode, got.stdout, got.stderr) == (42, b"", b""), got
         def build(name, source, *flags):
             exe = work / name
-            subprocess.run([cli, "build", source, "--safe", *flags, "-o", exe], check=True, timeout=90)
+            subprocess.run([cli, "build", source, "--safe", *flags, "-o", exe], cwd=ROOT, check=True, timeout=90)
             return exe
 
         check_try_native(work, build)
@@ -233,7 +234,7 @@ fn main() i64 {
         invalid = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=60)
         assert invalid.returncode and "require --safe" in invalid.stderr, invalid
         for flags in ((), ("--opt",)):
-            ir = subprocess.check_output([compiler, (ROOT / "tests/fixtures/file-try.zcr").as_posix(),
+            ir = subprocess.check_output([compiler, FILE_TRY.as_posix(),
                    "--emit=ir", "--safe", "--stdlib-root=" + (root / "lib").as_posix(),
                    *options, *flags], cwd=root, env=env, text=True, timeout=60)
             subprocess.run([sys.executable, "-I", "-B", "-c", TRY_MODEL, str(ROOT)],
