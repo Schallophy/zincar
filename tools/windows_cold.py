@@ -132,7 +132,7 @@ def verify_public_stack(root):
     print("[7] Public Win64 stack report and hard budget", flush=True)
     driver = [os.environ["COMSPEC"], "/d", "/v:off", "/c", r"bin\zincar.cmd"]
     source = "tests/windows_probe.zcr"
-    report = subprocess.run([*driver, "stack-report", source, "--stack", "48MiB"],
+    report = subprocess.run([*driver, "stack-report", source, "--raw", "--stack", "48MiB"],
                             cwd=root, capture_output=True, timeout=45)
     if report.returncode != 0:
         raise ValueError(f"public stack-report (48 MiB): expected exit 0, got "
@@ -155,7 +155,7 @@ def verify_public_stack(root):
     output = root / "custom-probe.exe"
     same(root / "probe.exe", output)
     before = output.read_bytes()
-    refused = subprocess.run([*driver, "build", source, "--stack", "32MiB", "-o", output.name],
+    refused = subprocess.run([*driver, "build", source, "--raw", "--stack", "32MiB", "-o", output.name],
                              cwd=root, capture_output=True, timeout=45)
     if refused.returncode != 1:
         raise ValueError(f"public build (32 MiB): expected exit 1, got {refused.returncode}; "

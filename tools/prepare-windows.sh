@@ -24,13 +24,13 @@ build() {
     python3 tools/pecheck.py "$dst/$output.exe"
 }
 tool_stack=$(python3 -I -B tools/tool_policy.py)
-build compiler/main.zcr bin/zincar1 "$tool_stack"
-build compiler/as.zcr bin/zincar-as "$tool_stack"
-build examples/hello.zcr hello
+build compiler/main.zcr bin/zincar1 --raw "$tool_stack"
+build compiler/as.zcr bin/zincar-as --raw "$tool_stack"
+build examples/hello.zcr hello --raw
 build examples/fib.zcr fib --opt
 build examples/rename.zcr rename --safe
 build examples/stat.zcr stat --safe
-build tests/windows_probe.zcr probe --stack=48MiB
+build tests/windows_probe.zcr probe --raw --stack=48MiB
 printf 'hello, zincar\n1 + 1 = 2\nzcr_strlen("abcd") = 4\n' >"$dst/tests/hello.out"
 printf 'in\nok' >"$dst/tests/input"
 printf 'err\n' >"$dst/tests/err.out"
