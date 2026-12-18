@@ -1,0 +1,43 @@
+import "../../lib/utf8.zcr";
+
+var cleaned: i64 = 0;
+
+fn note(value: i64) i64 {
+    cleaned = cleaned * 10 + value;
+    return 0;
+}
+
+fn build_text(first: i64) owned_bytes {
+    let lhs = owned_bytes(4);
+    let rhs = owned_bytes(1);
+    defer note(first);
+    match (utf8::append(mut lhs, str_view("中"))) {
+        case Appended() {}
+        case Invalid(at) { return rhs; }
+        case StorageError(rc) { return rhs; }
+    }
+    let suffix: []u8 = "Z";
+    if (bytes_append(rhs, suffix) != 0) { return lhs; }
+    if (first == 1) { return lhs; }
+    return rhs;
+}
+
+fn length(src: scoped []u8) i64 {
+    match (utf8::count(src)) {
+        case Scalars(n) { return n; }
+        case Invalid(at) { return -1; }
+    }
+    return -2;
+}
+
+fn main() i64 {
+    let a = build_text(1);
+    let b = build_text(2);
+    if (cleaned != 12 || bytes_len(a) != 3 || bytes_len(b) != 1 ||
+        bytes_read(a, 0) != 228 || bytes_read(b, 0) != 90 ||
+        length(bytes_view(a)) != 1) { return 1; }
+    if (bytes_reserve(a, 5) != -34 || bytes_reserve(a, 4) != 0 ||
+        bytes_reserve(b, 2) != -34) { return 2; }
+    bytes_release(b);
+    return 42;
+}

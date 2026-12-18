@@ -19,7 +19,8 @@ statements of a nongeneric ordinary safe function, before any registered
 `defer`. Functions returning `f64` cannot declare an owner in this version:
 cleanup does not yet preserve a floating-point return. A new owner is empty
 and allocates nothing. Ordinary syntax cannot
-copy, reassign, return, pass, or directly inspect an owner. An operation's first
+copy, reassign, pass by value, or directly inspect an owner. Returning a
+local owner requires the dedicated result form described below. An operation's first
 argument must name it directly; while a potentially mutating operation is
 being evaluated, its remaining arguments cannot access the same owner.
 
@@ -86,8 +87,34 @@ transfers the mapping and its length/capacity, resets the source to an empty
 reusable owner, and returns zero. Taking from an empty owner replaces the
 destination with that owner's empty storage. No allocation or payload copy
 is performed. Automatic cleanup still applies to both owners; the mapping
-is released by its new owner alone. This does not introduce general
-by-value owner returns, assignment, or a new `Text` type.
+is released by its new owner alone. This does not introduce owner assignment or a new `Text` type.
+
+## Returning a local owner
+
+An ordinary safe non-entry, non-generic function can declare an
+`owned_bytes` result and return a named local owner:
+
+```zincar
+fn make() owned_bytes {
+    let bytes = owned_bytes();
+    return bytes;
+}
+
+fn main() i64 {
+    let bytes = make();
+    return bytes_len(bytes);
+}
+```
+
+Bind the call directly with `let name = call(...)` at the top of an ordinary
+safe body before any user `defer`. Returning an owner moves its allocation
+and capacity limit without allocating or copying payload. The callee still
+runs defers and cleans other locals; the returned mapping is cleaned only by
+its new owner. Discarding the result, using a borrowed or released owner
+as the result, or reaching the end without a return is rejected. This
+result form is not a general first-class type: it cannot appear in a
+record, generic carrier, C ABI signature, or ordinary value expression.
+It guarantees ownership of storage, not that the bytes are valid UTF-8.
 
 ## Call-scoped read-only view
 

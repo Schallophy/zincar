@@ -547,7 +547,7 @@ fn fn_node_of(g, p, n) {
 fn fn_nslots(fnode) {
     var pn = n_child(fnode);
     var k = 0;
-    if (tc_is_slice(fn_ret(fnode)) || is_enum(fn_ret(fnode)) || is_record(fn_ret(fnode))) { k = 1; }
+    if (fn_result_slot(fn_ret(fnode))) { k = 1; }
     while (pn != 0) {
         if (tc_is_slice(n_extra(pn))) {
             k = k + 2;
@@ -2137,6 +2137,10 @@ fn gen_borrow_arg(g, a, pn, base, slot, line) {
     return 1;
 }
 
+fn fn_result_slot(rt) {
+    return rt == OWNED_BYTES_RESULT || tc_is_slice(rt) || is_enum(rt) || is_record(rt);
+}
+
 fn gen_args_fn(g, e, fnode, nslots, slot) {
     let base = vbump(g, nslots * 8);
     let saved_borrow = borrow_mark(g);
@@ -3115,6 +3119,7 @@ fn gen_call(g, e, want_dst) {
         g_fail(g, line, "external C calls require unsafe");
     }
     let rt = fn_ret(fnode);
+    if (rt == OWNED_BYTES_RESULT) { g_fail(g, line, "bind an owned byte result with let name = call(...)"); }
     if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
     if (c_float(rt) && want_dst) {
         g_fail(g, line, "C float result requires direct C export return");
@@ -3800,6 +3805,9 @@ fn gen_binding(g, s) {
         return gen_owner_init(g, s, init_expr);
     }
     if (n_kind(init_expr) == 18) {
+        if (call_ret_type(g, init_expr) == OWNED_BYTES_RESULT) {
+            return gen_owner_result_binding(g, s, init_expr);
+        }
         let op = owner_op(n_name(init_expr), n_namelen(init_expr));
         if (op == 10 || op == 14 || op == 15) { return gen_file_init(g, s, init_expr, op); }
         if (op == 18) {
@@ -4670,6 +4678,7 @@ fn gen_stmt(g, s) {
 fn gen_return(g, s) {
     let c = n_child(s);
     let rt = get64(g + 216);
+    if (rt == OWNED_BYTES_RESULT) { return gen_owner_return(g, c, n_line(s)); }
     if (rt == LANG_F64) {
         if (get64(g + DEFER_HEAD)) { g_fail(g, n_line(s), "defer with f64 return is not supported"); }
         if (!c) { g_fail(g, n_line(s), "missing f64 return value"); }
@@ -4763,7 +4772,7 @@ fn gen_concrete_fn(g, sig) {
     put64(g + 232, fn_is_unsafe(fnode)); // the whole body of an unsafe fn is an unsafe context
     var pn = n_child(fnode);
     var i = 0;
-    if (tc_is_slice(rt) || is_enum(rt) || is_record(rt)) { i = 1; }      // p0 is the hidden return slot address
+    if (fn_result_slot(rt)) { i = 1; }      // p0 is the hidden return slot address
     while (pn != 0) {
         let tc = n_extra(pn);
         if (tc == LANG_F64) { fp_enable(g, n_line(pn)); }
@@ -4808,6 +4817,9 @@ fn gen_concrete_fn(g, sig) {
 
     if (rt == LANG_F64 && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "f64 function may not fall through");
+    }
+    if (rt == OWNED_BYTES_RESULT && generic_flow(blk) != FLOW_RETURN) {
+        g_fail(g, n_line(fnode), "owned byte function may not fall through");
     }
     if (is_record(rt) && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "record function may not fall through");
