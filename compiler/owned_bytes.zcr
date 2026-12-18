@@ -353,57 +353,72 @@ fn owner_replace(g, ptr, fresh, cap) {
     return 0;
 }
 
+// Detach without doubling when the existing payload capacity is enough.
+// Choose the exact need if geometric growth leaves no room for a header.
+fn text_storage_cap(g, ptr, need, old, bad) {
+    let chosen = new_tmp(g);
+    let fit = new_lab(g);
+    let done = new_lab(g);
+    emit_copy(g, chosen, old);
+    sc_guard(g, need, 12, old, fit);
+    emit_copy(g, chosen, owner_size(g, ptr, need, old));
+    emit_jump(g, fit);
+    emit_label(g, fit);
+    let max = vnew(g, 0, OWN_BYTE_MAX - OWN_TEXT_HEADER);
+    let cap = vnew(g, 1, chosen);
+    sc_guard(g, cap, 12, max, done);
+    sc_guard(g, need, 13, max, bad);
+    emit_copy(g, chosen, need);
+    emit_jump(g, done);
+    emit_label(g, done);
+    return cap;
+}
+
+fn text_reserve_cap(g, ptr, need, ready, bad) {
+    let old = own_bin(g, 2, owner_zero(g), owner_load(g, ptr, 2));
+    let prepare = new_lab(g);
+    sc_guard(g, need, 13, old, prepare);
+    let refs = new_tmp(g);
+    let head = text_head(g, owner_load(g, ptr, 0));
+    emit_load(g, refs, head, 0, 8);
+    sc_guard(g, vnew(g, 1, refs), 15, vnew(g, 0, 1), ready);
+    emit_jump(g, prepare);
+    emit_label(g, prepare);
+    return text_storage_cap(g, ptr, need, old, bad);
+}
+
+fn owner_alloc_backing(g, size, res, failed) {
+    let base = owner_sys(g, "mem_alloc", 9, size, 0);
+    let good = new_lab(g);
+    sc_guard(g, base, 13, owner_zero(g), good);
+    emit_copy(g, res, base);
+    emit_jump(g, failed);
+    emit_label(g, good);
+    return base;
+}
+
+fn text_replace_backing(g, ptr, cap, res, failed) {
+    let prefix = vnew(g, 0, OWN_TEXT_HEADER);
+    let size = own_bin(g, 1, cap, prefix);
+    let base = owner_alloc_backing(g, size, res, failed);
+    emit_store(g, base, 0, vnew(g, 0, 1), 8);
+    emit_store(g, base, 8, size, 8);
+    return owner_replace(g, ptr, own_bin(g, 1, base, prefix), own_bin(g, 2, owner_zero(g), cap));
+}
+
 // On ordinary allocation failure only res changes: the old owner and bytes
 // are untouched. Exceeding the configured ceiling does not call the allocator.
 fn owner_reserve(g, ptr, need, res, failed) {
     let ready = new_lab(g);
     let too_large = new_lab(g);
     sc_guard(g, need, 13, owner_load(g, ptr, 3), too_large);
-    let zero = owner_zero(g);
-    var old = 0;
-    let prepared = text_prepared(ptr);
-    if (prepared) {
-        old = own_bin(g, 2, zero, owner_load(g, ptr, 2));
-        let grow = new_lab(g);
-        sc_guard(g, need, 13, old, grow);
-        let refs = new_tmp(g);
-        emit_load(g, refs, text_head(g, owner_load(g, ptr, 0)), 0, 8);
-        sc_guard(g, vnew(g, 1, refs), 15, vnew(g, 0, 1), ready);
-        emit_jump(g, grow);
-        emit_label(g, grow);
-    } else { sc_guard(g, need, 12, owner_load(g, ptr, 2), ready); }
-    var cap = owner_size(g, ptr, need, old);
-    if (prepared) {
-        // Detach within capacity without triggering geometric growth.
-        let use_growth = new_lab(g);
-        let choose = new_lab(g);
-        let chosen = new_tmp(g);
-        emit_copy(g, chosen, cap);
-        sc_guard(g, need, 13, old, use_growth);
-        emit_copy(g, chosen, old);
-        emit_jump(g, use_growth);
-        emit_label(g, use_growth);
-        cap = vnew(g, 1, chosen);
-        sc_guard(g, cap, 12, vnew(g, 0, OWN_BYTE_MAX - OWN_TEXT_HEADER), choose);
-        emit_copy(g, chosen, need);
-        emit_jump(g, choose);
-        emit_label(g, choose);
-        cap = vnew(g, 1, chosen);
-        sc_guard(g, cap, 13, vnew(g, 0, OWN_BYTE_MAX - OWN_TEXT_HEADER), too_large);
+    if (text_prepared(ptr)) {
+        text_replace_backing(g, ptr, text_reserve_cap(g, ptr, need, ready, too_large), res, failed);
+    } else {
+        sc_guard(g, need, 12, owner_load(g, ptr, 2), ready);
+        let cap = owner_size(g, ptr, need, 0);
+        owner_replace(g, ptr, owner_alloc_backing(g, cap, res, failed), cap);
     }
-    var size = cap;
-    if (prepared) { size = own_bin(g, 1, cap, vnew(g, 0, OWN_TEXT_HEADER)); }
-    let base = owner_sys(g, "mem_alloc", 9, size, 0);
-    let good = new_lab(g);
-    sc_guard(g, base, 13, zero, good);
-    emit_copy(g, res, base);
-    emit_jump(g, failed);
-    emit_label(g, good);
-    if (prepared) {
-        emit_store(g, base, 0, vnew(g, 0, 1), 8);
-        emit_store(g, base, 8, size, 8);
-        owner_replace(g, ptr, own_bin(g, 1, base, vnew(g, 0, OWN_TEXT_HEADER)), own_bin(g, 2, zero, cap));
-    } else { owner_replace(g, ptr, base, cap); }
     emit_jump(g, ready);
     emit_label(g, too_large);
     emit_const(g, res, -34);
