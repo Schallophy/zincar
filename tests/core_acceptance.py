@@ -63,7 +63,7 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, Path("lib/checked_int.zcr"),
-            FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
+            FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,
@@ -269,6 +269,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("checked-utf8")
         exercise("owned_transfer.py")(compiler, root, target, work, build=build, env=env)
         passed("owned-byte-transfer")
+        exercise("owned_return.py")(compiler, root, target, work, build=build, env=env)
+        passed("owned-byte-return")
         exercise("path_bytes.py")(compiler, root, target, PATH_BYTES, work, build=build,
                                   cli=cli if source_installed else None, env=env)
         passed("safe-path-bytes")
