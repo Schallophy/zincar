@@ -1,10 +1,10 @@
 # Compiler-private prepared Text storage
 
-`compiler/text_storage.zcr` stages the prepared mapping protocol in Zincar.
-The fixture compiles and runs this module; production codegen does not import
-it. This stage adds no syntax, does not enable Text copying, and changes no
-existing descriptor, allocation, or return ABI. Public `text_swap_bytes`
-still adopts an ordinary raw buffer without allocating.
+`compiler/text_storage.zcr` is the independently compiled staging module
+for the prepared mapping protocol. Production codegen does not import it:
+the narrow prototype described below emits the matching private layout
+directly. Existing descriptors, allocations, and return ABI are unchanged;
+public `text_swap_bytes` still adopts an ordinary raw buffer without allocating.
 
 The candidate slot uses four words: payload pointer, length, capacity, and
 limit. Only a nonempty prepared allocation uses a negative capacity encoding
