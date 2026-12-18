@@ -221,7 +221,7 @@ fn main() { let b = alloc(1073741824); put64(b, 42); return get64(b); }
     assert b"recursion" in denied.stderr and out.read_bytes() == good
     report = invoke([*public, "stack-report", str(tiny), auto]).stdout
     assert proposed(report)[0] == MIB
-    invoke([*public, "run", "--native", str(branch), auto, "--stack-guard", "--", "alternate"], 42)
+    invoke([*public, "run", "--native", str(branch), "--raw", auto, "--stack-guard", "--", "alternate"], 42)
     invoke([*public, "check", str(tiny), auto], 2)
     for flag in ("--emit=ir", "--backend=llvm"):
         rejected = cc(tiny, host, auto, flag, code=2)
