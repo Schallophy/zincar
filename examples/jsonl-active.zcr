@@ -2,6 +2,7 @@
 // Keep these imports relative to match the legacy diagnostic writer include.
 import "std:args";
 import "../lib/stdio.zcr";
+import "../lib/decimal.zcr";
 import "../lib/json.zcr";
 import "../lib/line_reader.zcr";
 include "../lib/writer.zcr";
@@ -115,18 +116,15 @@ fn filter_file(file: mut File(read), limit: i64) i64 {
 }
 
 fn parse_limit(raw: scoped []u8) i64 {
-    if (len(raw) == 0) { return -1; }
-    var n = 0;
-    var i = 0;
-    while (i < len(raw)) {
-        let byte: i64 = raw[i];
-        let digit = byte - 48;
-        if (digit < 0 || digit > 9 ||
-            n > (line_reader::MAX_LINE_BYTES - digit) / 10) { return -1; }
-        n = n * 10 + digit;
-        i = i + 1;
+    let limit: u64 = line_reader::MAX_LINE_BYTES;
+    match (decimal::parse_u64(raw)) {
+        case Value(value) {
+            if (value <= limit) { return value; }
+        }
+        case Invalid(_) {}
+        case Overflow() {}
     }
-    return n;
+    return -1;
 }
 
 fn looks_option(name: scoped []u8) bool {
