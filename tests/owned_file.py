@@ -19,9 +19,13 @@ runner = Interp(parse(ir))
 events = []
 opened = iter((4, 4, 5, -2, 6, 7, 8, 9))  # close fails, yet that number is reused
 runner.syscalls["open"] = lambda *a: next(opened)
+# Explicit close; two ? cleanups; single normal cleanup; two normal
+# cleanups; fallthrough cleanup. Errors must not stop later cleanup, retry
+# a close, or change the function's return value.
+close_results = iter((-4, -5, 0, 0, -4, 0, 0))
 def close(fd):
     events.append(fd)
-    return -4 if len(events) == 1 else 0
+    return next(close_results)
 runner.syscalls["close"] = close
 runner.syscalls["read"] = lambda *a: (_ for _ in ()).throw(AssertionError("unexpected read"))
 runner.syscalls["write"] = lambda fd, ptr, size: events.append("D") or size
@@ -45,24 +49,41 @@ def check_native():
             assert (got.returncode, got.stdout, got.stderr) == (42, b"D", b""), got
         stress = work / "reuse.zcr"
         stress.write_text('''import "std:args";
+import "std:result";
 fn probe(path:str) i64 {
     let file = file_open_read(path);
     return file_status(file);
 }
+fn probe_error(path:str) result::Result<i64,i64> {
+    let first = file_open_read(path);
+    let second = file_open_read(path);
+    if (file_status(first) || file_status(second)) {
+        return result::Result<i64,i64>.Err(7);
+    }
+    let value = result::Result<i64,i64>.Err(19)?;
+    return result::Result<i64,i64>.Ok(value);
+}
 fn main() i64 {
     for (var i = 0; i < 100; i = i + 1) {
         if (probe(args::get(1)) != 0) { return 7; }
+        match (probe_error(args::get(1))) {
+            case Err(n) { if (n != 19) { return 8; } }
+            case Ok(_) { return 9; }
+        }
     }
     return 42;
 }
 ''')
         reuse = work / "reuse"
-        subprocess.run([cli, "build", stress, "--safe", "-o", reuse], check=True)
+
         def small_limit():
             _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
             resource.setrlimit(resource.RLIMIT_NOFILE, (24, hard))
-        got = subprocess.run([reuse, a], preexec_fn=small_limit, capture_output=True)
-        assert got.returncode == 42, got
+
+        for flags in ([], ["--opt"]):
+            subprocess.run([cli, "build", stress, "--safe", *flags, "-o", reuse], check=True)
+            got = subprocess.run([reuse, a], preexec_fn=small_limit, capture_output=True)
+            assert (got.returncode, got.stdout, got.stderr) == (42, b"", b""), got
         payload = bytes(range(256)) * 100
         a.write_bytes(payload)
         for name in ("file-copy", "file-read-all"):
@@ -138,7 +159,7 @@ fn main() i64 {
             assert (got.returncode, got.stdout) == (1, "") and diag in got.stderr, got
         invalid = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=60)
         assert invalid.returncode and "require --safe" in invalid.stderr, invalid
-        print("File owner: early-exit ordering, invalid and zero reads, descriptor recycling, alias rejection PASS",
+        print("File owner: early-exit ordering, automatic close failures, descriptor recycling, alias rejection PASS",
               flush=True)
 
 
