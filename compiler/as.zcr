@@ -35,19 +35,16 @@
 
 include "$RT";
 include "stack.zcr";
+include "as_input.zcr";
 
 // ---------------------------------------------------------------------------
 // Capacity
 //
-// A .cas file is not source in the source language and is not bound by the 256 KiB limit of spec/v0.md: on the
-// self-hosting chain main.cas is already 645 KB. Six times the current scale is reserved here.
-//
-// This block used to be six `fn XXX() { return <number>; }` — a stopgap from before `const` existed:
-// a function could be read like a constant, but every call was a real call. These are compile-time constants now.
+// Assembly source grows independently of the output/image format capacities.
 // ---------------------------------------------------------------------------
 
-const ASM_SRC     = 4194304;      // input size limit
-const ASM_SRC_BUF = 4194304 + 1;  // the buffer keeps one extra byte for zcr_readfile's probe
+const ASM_SRC     = 4194304;      // existing AArch64 input ceiling
+const ASM_SRC_BUF = ASM_SRC + 1;  // additional probe byte for AArch64
 const ASM_TEXT    = 4194304;      // .text size limit
 const ASM_DATA    = 2097152;      // .data size limit
 const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // header + text + data + signature slack
@@ -2511,25 +2508,14 @@ fn asm_cap_row(key, used, cap) {
 
 fn asm_cap_common(g, n, total) {
     zcr_print("zincar-assembler-capacity-v1\n");
-    asm_cap_row("input_bytes", n, ASM_SRC);
+    let target = get64(g + 144);
+    asm_cap_row("input_bytes", n, b2(target == 2 || target == 4, ASM_SRC, 0 - 1));
     asm_cap_row("symbol_slots", sym_count(g), 0 - 1);
     asm_cap_row("symbol_bucket_bytes", sym_buckets(g) * SYMBOL_SLOT_BYTES, 0 - 1);
     var ceiling = 0 - 1;
     if (sym_budget(g) != 0) { ceiling = sym_budget(g); }
     asm_cap_row("symbol_peak_bucket_bytes", sym_peak(g), ceiling);
     asm_cap_row("image_bytes", total, ASM_IMG);
-}
-
-// The JIT drivers pipe the complete x86 assembly stream to this entry.
-fn asm_read_stdin(src) {
-    var n = 0;
-    while (n < ASM_SRC_BUF) {
-        let got = sys_read(0, src + n, ASM_SRC_BUF - n);
-        if (got == 0) { return n; }
-        if (got < 0 && got != -4) { return got; }
-        if (got > 0) { n = n + got; }
-    }
-    return n;
 }
 
 fn main(h, sp) {
@@ -2603,39 +2589,26 @@ fn main(h, sp) {
     if (target == 2 || target == 4) {
         return arm_assemble(file, report, companion, sym_budget(g), target);
     }
-    let src = alloc(ASM_SRC_BUF);
-    let img = alloc(ASM_IMG);
-    let ops = alloc(ASM_OPS);
-
-
-    put64(g + 0, src);
-    put64(g + 16, img);
-    sym_resize(g, SYMBOL_INITIAL_BUCKETS);
-    put64(g + 72, ops);
-
-    var n = 0;
-    if (stdin) { n = asm_read_stdin(src); }
-    else { n = zcr_readfile(file, src, ASM_SRC); }
-    if (n < 0) {
-        zcr_eprintln("zincar-as: cannot read file");
-        return 1;
-    }
-    if (n > ASM_SRC) {
-        zcr_eprintln("zincar-as: file too large (limit 4 MiB)");
-        return 1;
-    }
+    let input = alloc(24);
+    zcr_memset(input, 0, 24);
+    let input_rc = asm_input_file(input, file, stdin);
+    if (input_rc != 0) { return asm_input_error(input, input_rc, 0); }
     if (companion != 0) {
         put64(g + 264, 1);
-        if (n >= ASM_SRC) { a_fail(0, "combined assembly exceeds 4 MiB"); }
-        put8(src + n, 10);
-        n = n + 1;
-        let cn = zcr_readfile(companion, src + n, ASM_SRC - n);
-        if (cn < 0) { a_fail(0, "cannot read companion assembly"); }
-        if (cn > ASM_SRC - n) { a_fail(0, "combined assembly exceeds 4 MiB"); }
-        n = n + cn;
+        let separator = asm_input_put(input, 10);
+        if (separator != 0) { return asm_input_error(input, separator, 1); }
+        let companion_rc = asm_input_file(input, companion, 0);
+        if (companion_rc != 0) { return asm_input_error(input, companion_rc, 1); }
     }
+    let src = get64(input);
+    let n = get64(input + 8);
     put8(src + n, 0);
+    put64(g + 0, src);
     put64(g + 8, n);
+    let img = alloc(ASM_IMG);
+    put64(g + 16, img);
+    sym_resize(g, SYMBOL_INITIAL_BUCKETS);
+    put64(g + 72, alloc(ASM_OPS));
 
     if (is_pe(g)) { pe_coff_comments(src, n); }
     strip_all(src, n);
@@ -2668,6 +2641,7 @@ fn main(h, sp) {
     //     depended on a label value, and "the two scans" rest entirely on the length being independent of label values.
     if (G_OFF_T(g) != G_TLEN(g) || G_OFF_D(g) != dlen || G_OFF_RO(g) != G_ROLEN(g)) {
         zcr_eprintln("zincar-as: internal error: segment length is unstable");
+        asm_input_release(input);
         return 1;
     }
 
@@ -2684,6 +2658,11 @@ fn main(h, sp) {
     } else {
         total = build_elf(g);
     }
+    // PE import table entries borrow names from the assembly input.
+    var groups = 0;
+    if (report && is_pe(g)) { groups = pe_group_count(g); }
+    let released = asm_input_release(input);
+    if (released != 0) { return asm_input_error(input, released, 0); }
     if (report) {
         asm_cap_common(g, n, total);
         // x86 segments occupy the shared image, not independent buffers.
@@ -2694,7 +2673,7 @@ fn main(h, sp) {
             asm_cap_row("import_directives", G_PE_NIMP(g), PE_IMPS);
             asm_cap_row("import_slots", G_PE_NSLOT(g), PE_SLOTS);
             asm_cap_row("absolute_references", G_PE_NABS(g), PE_ABS);
-            asm_cap_row("dll_groups", pe_group_count(g), PE_GROUPS);
+            asm_cap_row("dll_groups", groups, PE_GROUPS);
         }
         return 0;
     }
