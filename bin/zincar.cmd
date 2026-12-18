@@ -65,7 +65,7 @@ shift /1
 goto options
 :raw
 if "%safety%"=="safe" goto safety_conflict
-rem Raw is the existing compiler mode; leave its cache and tool argv unchanged.
+rem Raw is the compiler fallback mode; leave its cache and tool argv unchanged.
 set "safety=raw"
 shift /1
 goto options
@@ -122,6 +122,7 @@ if not exist "%tools%zincar-as.exe" goto missing
 "%tools%zincar-jit.exe" "%tools%zincar1.exe" "%tools%zincar-as.exe" "%stdlib%" %*
 exit /b %errorlevel%
 :build
+if not defined safety set "flags=%flags% --safe"
 if not defined cabi if not defined report if exist "%out%\" goto usage
 rem Use the toolchain repository/kit library, not the project directory.
 for %%I in ("%~dp0..\lib") do set "stdlib=%%~fI"
@@ -219,6 +220,6 @@ echo Usage: zincar.cmd run [--native] source.zcr [--opt] [--safe^|--raw] -- [scr
 echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe^|--raw] [--stack NMiB or compiler or auto]
 echo Usage: zincar.cmd build source.zcr [-o program.exe] [--opt] [--safe^|--raw] [--stack-guard] [--stack NMiB or compiler or auto]
 echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--opt] [--safe^|--raw]
-echo        --safe / --raw  checked subset / raw mode ^(current default^); mutually exclusive
+echo        --safe / --raw  checked subset ^(default^) / raw mode; mutually exclusive
 echo        -h, --help  show this help without building
 exit /b 0

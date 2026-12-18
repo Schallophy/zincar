@@ -164,7 +164,7 @@ plus `experiments/global_var.zcr`, `tests/global.sh` and this document.
 ```sh
 PY=python3.12 tools/bootstrap.py
 # the three sha256 values are equal (the old layout is byte-for-byte unchanged without globals)
-sh bin/zincar run experiments/global_var.zcr
+bin/zincar run experiments/global_var.zcr --raw
 # counter=5 total=45
 ./tests/global.sh
 # 22 pass, 0 fail (three targets, IR parity, safe, static initializer/type/duplicate-name rejection)

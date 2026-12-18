@@ -427,7 +427,7 @@ all four are identical and it exits 0. To reproduce:
 
 ```sh
 PY=python3.12 ./tools/bootstrap.py
-bin/zincar run experiments/slices_proto/run.zcr
+bin/zincar run experiments/slices_proto/run.zcr --raw
 ```
 
 How to read it (do not over-interpret):

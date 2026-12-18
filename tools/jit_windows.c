@@ -466,7 +466,7 @@ int wmain(int argc, wchar_t **argv) {
     if (!source_i || (!native && (guard || (stack && !wcscmp(stack, L"--stack=auto"))))) goto usage;
     unsigned f = 0;
     if (opt) flags[f++] = L"--opt";
-    if (checked) flags[f++] = L"--safe";
+    if (!raw) flags[f++] = L"--safe";
     if (guard) flags[f++] = L"--stack-guard";
     if (stack) flags[f++] = stack;
     DWORD cwd_n = GetCurrentDirectoryW(0, NULL);

@@ -32,9 +32,10 @@ def exercise(root, cli, work, env=None):
         entries = set(cache.iterdir())
         # The diagnostic must come from the real compiler, before invoking
         # clang. This failure regression does not require clang in PATH.
-        checked = invoke("--safe", "--backend=llvm")
-        assert checked.returncode == 1 and not checked.stdout, checked
-        assert b"raw built-in requires an unsafe context" in checked.stderr, checked
+        for mode in ((), ("--safe",)):
+            checked = invoke(*mode, "--backend=llvm")
+            assert checked.returncode == 1 and not checked.stdout, checked
+            assert b"raw built-in requires an unsafe context" in checked.stderr, checked
         assert snapshot(image, receipt) == prior
         assert set(cache.iterdir()) == entries
         cached = invoke("--raw")

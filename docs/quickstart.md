@@ -60,23 +60,21 @@ the [installed Windows JIT](jit-windows.md) without creating an executable.
 
 ## Checking mode
 
-Use `--safe` to enable the checked subset: raw operations such as naked
-address access require an explicit `unsafe` block. `--raw` explicitly selects
-the current raw default. This is a migration step, not a change to the
-default, a runtime sandbox, or a guarantee of memory safety for all programs.
+Zincar checks programs by default. Raw operations such as direct address
+access require an explicit `unsafe` block. `--safe` explicitly selects the
+same checked mode; `--raw` selects unchecked mode for legacy low-level code.
+Checking is not a runtime sandbox or a guarantee of general memory safety.
 
-Both POSIX and Windows launchers accept either option for builds, emission
-and runs, including native and JIT runs. The POSIX `check` command accepts
-either as well. Do not mix them on one command. `--opt` works independently
-of checking mode. For script arguments named `--safe` or `--raw`, place them
-after the run command's `--` separator. Re-run source installation to use
-the updated installed JIT launcher.
+Both launchers accept either option for builds, emission and runs,
+including native and JIT runs. POSIX `check` accepts either too. Do not mix
+them on one command. `--opt` is independent of checking mode. To pass
+`--safe` or `--raw` to a script rather than the compiler, put it after
+the run command's `--` separator. Re-run source installation to update
+installed JIT tools when upgrading.
 
-The explicit raw spelling and the current default share the same build
-cache entries; a checked build cannot reuse a raw entry. To keep legacy
-behavior explicit before a future default switch, migrate code that needs
-raw mode to `--raw`. New application code should choose `--safe` and use
-small, auditable `unsafe` scopes only where the checked APIs do not suffice.
+Default and explicit checked builds share cache entries; neither reuses
+an unchecked entry. New code should use checked APIs and keep `unsafe`
+scopes small. Prefer `--raw` only when deliberately running legacy code.
 
 ## Values, views, and errors
 

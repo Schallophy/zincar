@@ -284,7 +284,7 @@ requires the same tests and byte comparisons, even if a cache already exists:
 
 ```bat
 python -I -B tools/bootstrap.py --install
-bin\zincar.cmd build examples\hello.zcr -o "local hello.exe"
+bin\zincar.cmd build examples\hello.zcr --raw -o "local hello.exe"
 "local hello.exe"
 ```
 
