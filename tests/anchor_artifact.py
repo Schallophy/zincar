@@ -142,6 +142,25 @@ class ArtifactTests(unittest.TestCase):
             cold.assert_not_called()
 
 
+class ProducerContextTests(unittest.TestCase):
+    def test_only_exact_upstream_main_may_publish(self):
+        producer = runpy.run_path(str(ROOT / "tools/ci_anchor_producer.py"))
+        verify = producer["verify_producer_context"]
+        sha = "a" * 40
+        env = {"GITHUB_ACTIONS": "true", "GITHUB_REPOSITORY_ID": "1500105818",
+               "GITHUB_REF": "refs/heads/main", "GITHUB_EVENT_NAME": "push",
+               "GITHUB_SHA": sha, "GITHUB_RUN_ID": "10", "GITHUB_RUN_ATTEMPT": "1"}
+        verify(env, sha)
+        verify({**env, "GITHUB_EVENT_NAME": "workflow_dispatch"}, sha)
+        for key, value in (
+                ("GITHUB_ACTIONS", "false"), ("GITHUB_REPOSITORY_ID", "2"),
+                ("GITHUB_REF", "refs/heads/topic"), ("GITHUB_EVENT_NAME", "pull_request_target"),
+                ("GITHUB_SHA", "b" * 40), ("GITHUB_RUN_ID", "0"),
+                ("GITHUB_RUN_ATTEMPT", "")):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "exact upstream main"):
+                verify({**env, key: value}, sha)
+
+
 class WindowsBootstrapRoutingTests(unittest.TestCase):
     # Portable control-flow coverage: stub only host/audit and the native builds.
     # The hosted Windows recovery lane independently runs the real executables.
