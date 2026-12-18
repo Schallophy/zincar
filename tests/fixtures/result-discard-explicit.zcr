@@ -1,0 +1,36 @@
+import "std:result";
+
+var trace: i64 = 0;
+fn mark(n: i64) i64 {
+    trace = trace * 10 + n;
+    return n;
+}
+
+fn action(n: i64) result::Result<i64,i64> {
+    if (mark(n) == 2) { return result::Result<i64,i64>.Err(-7); }
+    return result::Result<i64,i64>.Ok(n);
+}
+
+fn propagate() result::Result<i64,i64> {
+    let v = action(2)?;
+    return result::Result<i64,i64>.Ok(v);
+}
+
+fn main() i64 {
+    discard(action(1))
+    discard(action(2));
+    let result = action(3);
+    let alias = result;
+    discard(alias);
+    discard(result::Result<i64,i64>.Err(mark(4)));
+    if (trace != 1234) { return 1; }
+    match (alias) {
+        case Ok(v) { if (v != 3) { return 2; } }
+        case Err(_) { return 3; }
+    }
+    match (propagate()) {
+        case Ok(_) { return 4; }
+        case Err(e) { if (e != -7 || trace != 12342) { return 5; } }
+    }
+    return 42;
+}
