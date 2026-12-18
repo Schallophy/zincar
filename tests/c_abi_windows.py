@@ -86,10 +86,11 @@ def verify(repo, fixtures, cmd, env):
         unsafe.write_text('export "C" fn guarded(p:i64) i64 { return get64(p); }\n',
                           encoding="ascii")
         try:
-            assert invoke([*cmd, unsafe.name, "--backend", "llvm"], repo, env)
-            p = subprocess.run(f'{head} {unsafe.name} "--backend=llvm" --safe',
-                               cwd=repo, env=env, capture_output=True, timeout=90)
-            assert p.returncode != 0 and not p.stdout and b"unsafe" in p.stderr, p
+            assert invoke([*cmd, unsafe.name, "--backend", "llvm", "--raw"], repo, env)
+            for flags in ("", " --safe"):
+                p = subprocess.run(f'{head} {unsafe.name} "--backend=llvm"{flags}',
+                                   cwd=repo, env=env, capture_output=True, timeout=90)
+                assert p.returncode == 1 and not p.stdout and b"unsafe" in p.stderr, p
         finally:
             unsafe.unlink()
         for name in ("windows_positions", "pointers", "float_bridge"):

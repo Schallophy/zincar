@@ -5,7 +5,7 @@ implementation that behaves identically. The goal is to stress the language and 
 
 ```sh
 # build from the repo root
-./bin/zincar experiments/real-project/zjq.zcr -o /tmp/zjq
+./bin/zincar experiments/real-project/zjq.zcr --raw -o /tmp/zjq
 
 # pretty by default; -c compact; -q takes a path; omit FILE or pass - to read stdin
 printf '{"a":[1,{"b":"x"}]}' | /tmp/zjq
@@ -16,14 +16,14 @@ python3 tests/zjq_smoke.py
 
 # differential comparison: compile both sides, run 259 cases, compare stdout/stderr/exit codes byte by byte
 # run from the repository root; the driver enters experiments/real-project itself
-bin/zincar run experiments/real-project/run_compare.zcr -- "$PATH"            # full
-bin/zincar run experiments/real-project/run_compare.zcr -- --quick "$PATH"    # skip big inputs
+bin/zincar run experiments/real-project/run_compare.zcr --raw -- "$PATH"            # full
+bin/zincar run experiments/real-project/run_compare.zcr --raw -- --quick "$PATH"    # skip big inputs
 ```
 On Windows x64, from the checkout root:
 
 ```bat
 python -I -B tools/bootstrap.py --install
-bin\zincar.cmd build experiments/real-project/zjq.zcr -o zjq.exe
+bin\zincar.cmd build experiments/real-project/zjq.zcr --raw -o zjq.exe
 zjq.exe --help
 ```
 

@@ -87,12 +87,12 @@ def exercise(root, generation, env):
         for native in ((), ("--native",)):
             allow_temp = bool(native)
             for opt in ((), ("--opt",)):
-                for mode in ((), ("--raw",)):
-                    require(run_public(*native, *opt, *mode, "legacy-raw.zcr",
-                                       allow_temp=allow_temp), 42, b"")
-                checked = run_public(*native, *opt, "--safe", "legacy-raw.zcr",
-                                     allow_temp=allow_temp)
-                assert checked.returncode == 1 and b"requires an unsafe context" in checked.stderr, checked
+                require(run_public(*native, *opt, "--raw", "legacy-raw.zcr",
+                                   allow_temp=allow_temp), 42, b"")
+                for mode in ((), ("--safe",)):
+                    checked = run_public(*native, *opt, *mode, "legacy-raw.zcr",
+                                         allow_temp=allow_temp)
+                    assert checked.returncode == 1 and b"requires an unsafe context" in checked.stderr, checked
             for mode in (("--safe", "--raw"), ("--raw", "--safe")):
                 conflict = run_public(*native, *mode, "legacy-raw.zcr", allow_temp=allow_temp)
                 assert conflict.returncode == 2 and b"mutually exclusive" in conflict.stderr, conflict

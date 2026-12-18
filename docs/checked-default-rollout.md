@@ -1,9 +1,8 @@
 # Checked-by-default rollout
 
-Preview checked mode today with `zincar build FILE --safe`,
-`zincar run FILE --safe -- ARGS...` or, on POSIX, `zincar check FILE --safe`.
-The installed Windows launcher also supports `--safe` for build and run.
-See the [checked hello example](../examples/hello-checked.zcr) and
+Public launchers select checked mode by default. Use `--safe` to name
+that mode explicitly or `--raw` for legacy raw source. See the
+[checked hello example](../examples/hello-checked.zcr) and
 [checking-mode documentation](quickstart.md#checking-mode).
 
 Raw-only compiler tools and legacy bootstrap fixtures deliberately use
@@ -11,8 +10,8 @@ Raw-only compiler tools and legacy bootstrap fixtures deliberately use
 that are emitted by a frozen compiler intact. The raw spelling is a public
 driver option; do not pass it to frozen compilers or change their default.
 
-A future default flip should be one change across the POSIX driver,
-Windows batch driver, and installed Windows run launcher. Before making it:
+The POSIX driver, Windows batch driver and installed Windows run
+launcher share this contract. Their acceptance checks:
 
 - Exercise unqualified and explicit `--safe` build, JIT, native run,
   POSIX check and hosted emission on their supported native hosts. They

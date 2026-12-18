@@ -232,8 +232,15 @@ def pointer_errors(work):
     for source, message in cases:
         f.write_text(source)
         for backend in ("native", "llvm"):
-            run(work, [DRIVER, "emit-c-abi", f, "--backend=" + backend],
+            run(work, [DRIVER, "emit-c-abi", f, "--raw", "--backend=" + backend],
                 reject=True, message=message)
+    # Keep the public checked path as a separate regression: the ordinary
+    # helper cannot receive a raw pointer even before hosted provenance checks.
+    f.write_text('fn helper(x: *u32) {} ' + z + '{ helper(p); }')
+    for backend in ("native", "llvm"):
+        for mode in ([], ["--safe"]):
+            run(work, [DRIVER, "emit-c-abi", f, "--backend=" + backend, *mode],
+                reject=True, message=b"parameter of safe function x is a raw pointer/array")
     print("C borrowed pointer origin, scope and unsupported types: PASS")
 
 
@@ -298,7 +305,8 @@ def float_errors(work):
     for source, message in cases:
         bad.write_text(source)
         for backend in ("native", "llvm"):
-            run(work, [DRIVER, "emit-c-abi", bad, "--backend=" + backend], reject=True, message=message)
+            run(work, [DRIVER, "emit-c-abi", bad, "--raw", "--backend=" + backend],
+                reject=True, message=message)
 
 
 def emit_named(work, emit_cmd, source, backend, opt, target_flag="", cwd=None, env=None):
@@ -433,7 +441,6 @@ def errors(work):
         (entry + '{}', b"C export may not fall through"),
         (entry + '{ return; }', b"C export must return a fixed-width integer expression"),
         (entry + '{ unsafe { return "test"; } }', b"C export must return a fixed-width integer expression"),
-        (decl + entry + '{ return imp(2); }', b"external C calls require unsafe"),
         (decl + entry + '{ unsafe { return imp(); } }', b"requires 1 arguments"),
         (decl + entry + '{ unsafe { return imp("no"); } }', b"C call requires fixed-width integer arguments"),
         (decl + entry + '{ unsafe { return imp(alloc(8)); } }', b"C call requires fixed-width integer arguments"),
@@ -441,6 +448,16 @@ def errors(work):
     for source, message in cases:
         f.write_text(source)
         run(work, [DRIVER, "emit-c-abi", f], reject=True, message=message)
+    # Checked calls are rejected by the general safety checker before the
+    # hosted emitter. Raw still requires an explicit unsafe scope for FFI.
+    f.write_text(decl + entry + '{ return imp(2); }')
+    for backend in ("native", "llvm"):
+        command = [DRIVER, "emit-c-abi", f, "--backend=" + backend]
+        for mode in ([], ["--safe"]):
+            run(work, [*command, *mode], reject=True,
+                message=b"calling an unsafe function requires an unsafe context")
+        run(work, [*command, "--raw"], reject=True,
+            message=b"external C calls require unsafe")
     f.write_text(good)
     run(work, [DRIVER, "check", f], reject=True, message=b"require emit-c-abi")
     run(work, [DRIVER, "emit-elf-asm", f], reject=True, message=b"require emit-c-abi")

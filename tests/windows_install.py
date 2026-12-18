@@ -225,7 +225,7 @@ class Publication(unittest.TestCase):
             cached_build(False, 42)
             initial = image.stat().st_mtime_ns
             cached_build(True, 42)
-            cached_build(True, 42, "--raw")
+            cached_build(True, 42, "--safe")
             self.assertEqual(image.stat().st_mtime_ns, initial)
             leaf_time = leaf.stat()
             leaf.write_bytes(leaf.read_bytes().replace(b"42", b"44"))
@@ -233,7 +233,6 @@ class Publication(unittest.TestCase):
             self.assertEqual(leaf.stat().st_mtime_ns, leaf_time.st_mtime_ns)
             cached_build(False, 44)
             cached_build(True, 44)
-            cached_build(False, 44, "--safe")
             cached_build(True, 44, "--safe")
             stamp.write_bytes(b"incomplete")
             cached_build(False, 44, "--safe")
@@ -241,8 +240,8 @@ class Publication(unittest.TestCase):
             cached_build(False, 44, "--safe")
             cached_build(True, 44, "--safe")
             cached_build(False, 44, "--raw")
-            cached_build(True, 44)
-            cached_build(False, 44, "--safe")
+            cached_build(True, 44, "--raw")
+            cached_build(False, 44)
             cached_build(True, 44, "--safe")
 
             legacy = root / "legacy-raw.zcr"
@@ -253,11 +252,12 @@ class Publication(unittest.TestCase):
             raw_stamp = raw_image.with_name(raw_image.name + ".zincar-cache")
             before = (raw_image.read_bytes(), raw_stamp.read_bytes())
             self.assertEqual(subprocess.run([raw_image], cwd=root, env=env).returncode, 42)
-            checked = subprocess.run([*raw_args[:-2], "--safe", "--opt"],
-                                     cwd=root, env=env, capture_output=True)
-            self.assertEqual(checked.returncode, 1)
-            self.assertIn(b"requires an unsafe context", checked.stderr)
-            self.assertEqual((raw_image.read_bytes(), raw_stamp.read_bytes()), before)
+            for mode in ((), ("--safe",)):
+                checked = subprocess.run([*raw_args[:-2], *mode, "--opt"],
+                                         cwd=root, env=env, capture_output=True)
+                self.assertEqual(checked.returncode, 1)
+                self.assertIn(b"requires an unsafe context", checked.stderr)
+                self.assertEqual((raw_image.read_bytes(), raw_stamp.read_bytes()), before)
 
             # Keep the frame header and one complete record, simulating a
             # short write at a record boundary rather than an invalid header.

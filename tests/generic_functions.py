@@ -117,7 +117,7 @@ def platforms(work, source):
 
 
 def check(work):
-    run(CLI, "build", "compiler/irprint.zcr", "--stack=compiler", "-o", work/"roundtrip")
+    run(CLI, "build", "compiler/irprint.zcr", "--raw", "--stack=compiler", "-o", work/"roundtrip")
     ir = positive(work, "first", FIRST.read_text(encoding="utf-8"))
     syms = Counter(re.findall(r"^fn (gen\.[^(]+)\(", ir, re.M))
     assert syms == Counter("gen.first_or.i16 gen.first_or.u16 gen.first_or.u8 "

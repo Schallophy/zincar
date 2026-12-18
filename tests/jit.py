@@ -339,10 +339,10 @@ def test_functions_branches_strings(work, installed):
         "    let g = gcd(84, 36);\n"
         "    let f = fib(10);\n"
         "    if (g == 12 && f == 55) {\n"
-        "        sys_write(1, \"branch ok\\n\", 10);\n"
+        "        unsafe { sys_write(1, \"branch ok\\n\", 10); }\n"
         "        return 42;\n"
         "    }\n"
-        "    sys_write(1, \"branch bad\\n\", 11);\n"
+        "    unsafe { sys_write(1, \"branch bad\\n\", 11); }\n"
         "    return 1;\n"
         "}\n")
     jit = run_default(cli, src, cwd=work, timeout=30)
@@ -381,13 +381,13 @@ def test_safe_option(work, installed):
                           "fn main() i64 { let storage = alloc(8); return 42; }\n")
     for runner in (run_default, run_native_option):
         for flags in ((), ("--opt",)):
-            for opts in (flags, (*flags, "--raw")):
-                result = runner(cli, legacy, flags=opts, cwd=work, timeout=120)
-                must((result.returncode, result.stdout, result.stderr) == (42, b"", b""),
-                     "default and explicit raw mode must both support legacy code", result)
-            checked = runner(cli, legacy, flags=(*flags, "--safe"), cwd=work, timeout=120)
-            must(checked.returncode == 1 and b"requires an unsafe context" in checked.stderr,
-                 "checked run accepted legacy naked allocation", checked)
+            result = runner(cli, legacy, flags=(*flags, "--raw"), cwd=work, timeout=120)
+            must((result.returncode, result.stdout, result.stderr) == (42, b"", b""),
+                 "explicit raw mode must support legacy code", result)
+            for opts in (flags, (*flags, "--safe")):
+                checked = runner(cli, legacy, flags=opts, cwd=work, timeout=120)
+                must(checked.returncode == 1 and b"requires an unsafe context" in checked.stderr,
+                     "checked run accepted legacy naked allocation", checked)
         conflict = runner(cli, legacy, flags=("--raw", "--safe"), cwd=work, timeout=120)
         must(conflict.returncode == 2 and b"mutually exclusive" in conflict.stderr,
              "conflicting mode selection must fail before compilation", conflict)

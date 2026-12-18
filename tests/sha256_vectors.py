@@ -25,8 +25,9 @@ def main():
             + "    return 0;\n}\n", encoding="utf-8"
         )
         data = bytes((i * 109 + 97) & 255 for i in range(4096))
+        # This exercises the low-level SHA implementation used by bootstrap.
         for flags in ([], ["--opt"]):
-            subprocess.run([str(ROOT / "bin/zincar"), "build", str(src), *flags, "-o", str(exe)],
+            subprocess.run([str(ROOT / "bin/zincar"), "build", str(src), "--raw", *flags, "-o", str(exe)],
                            cwd=ROOT, check=True)
             output = subprocess.check_output([str(exe)])
             assert output[:32].hex() == (
@@ -36,7 +37,7 @@ def main():
             assert len(output) == 32 * len(SIZES)
             for i, n in enumerate(SIZES):
                 assert output[32 * i:32 * (i + 1)] == hashlib.sha256(data[:n]).digest(), (n, flags)
-    print("PASS: shared SHA-256 padding and multiblock vectors, default and --opt")
+    print("PASS: shared SHA-256 padding and multiblock vectors, raw and raw --opt")
 
 
 if __name__ == "__main__":

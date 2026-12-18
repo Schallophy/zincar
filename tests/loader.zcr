@@ -228,46 +228,44 @@ fn ld_path(dst, dir, name, suffix) i64 {
     return p;
 }
 
-// Run the flat tool; write stdout to outpath (for later checks) and compare
-// with the golden. keep != 0 selects --keep-comments.
-// Large self-host files: compare a sha256 of the expanded output, not its full text.
-// The expansion itself is still written to outpath; only the golden is a one-line hash.
-fn ld_hash_flat(st, flat, sha, src, name, rel, env, update, outpath, out, cap, errb, errcap) i64 {
-    let av = alloc(3 * 8);
-    put64(av + 0, flat);
+// Rolling compiler inputs should expand to real source, not a stale snapshot.
+fn ld_live_flat(st, flat, src, name, env, out, cap, other, errb, errcap) {
+    let av = alloc(24);
+    put64(av, flat);
     put64(av + 8, src);
     put64(av + 16, 0);
     let r = tst_capture(av, env, out, cap);
+    let n = tst_len(r);
     if (tst_code(r) != 0) {
         let er = ld_err(av, env, errb, errcap);
-        put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
-        tst_out(name);
-        tst_out(": rejected: ");
         tst_outn(errb, tst_first_line(errb, tst_len(er)));
         tst_out("\n");
+        let d = alloc(1024);
+        tst_cat(d, name, ": live expansion rejected");
+        tst_bad(st, d);
         return 0;
     }
-    let n = tst_len(r);
-    if (tst_write_n(outpath, out, n, env) != 0) {
-        tst_bad(st, "cannot write the expanded output");
+    if (n <= 0 || n >= cap ||
+        (tst_find(out, n, "fn ") < 0 && tst_find(out, n, "const ") < 0)) {
+        let d = alloc(1024);
+        tst_cat(d, name, ": live expansion empty, truncated, or missing declarations");
+        tst_bad(st, d);
         return 0;
     }
-    let hav = alloc(3 * 8);
-    put64(hav + 0, sha);
-    put64(hav + 8, outpath);
-    put64(hav + 16, 0);
-    let hb = alloc(256);
-    let hr = tst_capture(hav, env, hb, 255);
-    if (tst_code(hr) != 0) {
-        tst_bad(st, "cannot hash the expanded output");
-        return 0;
+    if (zcr_strcmp(name, "main.zcr") == 0) {
+        put64(av + 8, "./compiler/main.zcr");
+        let second = tst_capture(av, env, other, cap);
+        if (tst_code(second) != 0 || tst_eq(out, n, other, tst_len(second)) == 0 ||
+            tst_find(out, n, "fn main(") < 0) {
+            tst_bad(st, "live compiler expansion is incomplete or differs by path spelling");
+            return 0;
+        }
     }
-    let hn = tst_trim_nl(hb, tst_len(hr));
-    ld_golden(st, name, rel, hb, hn, env, update);
+    tst_ok(st, name);
     return 0;
 }
 
+// Expand a fixed fixture and compare the exact bytes.
 fn ld_flat(st, flat, src, keep, outpath, name, rel, env, update, out, cap, errb, errcap) i64 {
     let av = alloc(4 * 8);
     put64(av + 0, flat);
@@ -399,8 +397,6 @@ fn main(hp, sp) i64 {
     tst_cat(tflag, "--target=", target);
     let flat = alloc(1024);
     tst_path(flat, scratch, "zincar-flat");
-    let sha = alloc(1024);
-    tst_path(sha, scratch, "sha256");
 
     let out = alloc(OUT_CAP);
     let errb = alloc(ERR_CAP);
@@ -414,12 +410,8 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "S3H");
     }
     tst_ok(st, "compiler/flat.zcr compiled successfully");
-    if (ld_shell(st, tools, scratch, "tools/sha256.zcr", sha, env, tflag) == 0) {
-        return tst_summary(st, "S3H");
-    }
-    tst_ok(st, "tools/sha256.zcr compiled successfully");
 
-    tst_out("[2/6] all source files: expansion result vs golden\n");
+    tst_out("[2/6] fixed snapshots and live compiler expansion\n");
     let examples = alloc(7 * 8);
     put64(examples + 0, "bits.zcr");
     put64(examples + 8, "fib.zcr");
@@ -471,15 +463,13 @@ fn main(hp, sp) i64 {
     put64(zincar + 200, "regalloc.zcr");
     put64(zincar + 208, "backend_windows.zcr");
 
+    let repeat = alloc(OUT_CAP);
     i = 0;
     while (i < 27) {
         let name = get64(zincar + i * 8);
         let file = alloc(1024);
         tst_path(file, "compiler", name);
-        var q = tst_cat(rel, "flat/", name);
-        q = tst_append(rel, q, ".sha256");
-        put8(rel + q, 0);
-        ld_hash_flat(st, flat, sha, file, name, rel, env, update, got, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+        ld_live_flat(st, flat, file, name, env, out, OUT_CAP - 1, repeat, errb, ERR_CAP - 1);
         i = i + 1;
     }
 

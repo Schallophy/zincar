@@ -55,14 +55,14 @@ zjq: path not found: .users[9]
 
 ```sh
 cd <repo-root>
-./bin/zincar experiments/real-project/zjq.zcr -o /tmp/zjq
+./bin/zincar experiments/real-project/zjq.zcr --raw -o /tmp/zjq
 
 printf '{"a":[1,{"b":"x"}]}' | /tmp/zjq
 printf '{"a":[1,{"b":"x"}]}' | /tmp/zjq -c -q '.a[1].b'
 
 # from the repository root
-bin/zincar run experiments/real-project/run_compare.zcr -- "$PATH"            # 259 cases
-bin/zincar run experiments/real-project/run_compare.zcr -- --quick "$PATH"    # 247 cases
+bin/zincar run experiments/real-project/run_compare.zcr --raw -- "$PATH"            # 259 cases
+bin/zincar run experiments/real-project/run_compare.zcr --raw -- --quick "$PATH"    # 247 cases
 ```
 
 > The build must run from the repo root, using the `experiments/real-project/zjq.zcr` path.

@@ -11,6 +11,8 @@ def check():
     with TemporaryDirectory(prefix="zincar-propagation-") as d:
         w = Path(d)
         src = ROOT / "tests/fixtures/propagation-first.zcr"
+        run(CLI, "check", src)
+        assert "checked ordinary" in run(CLI, "check", src, "--raw", code=1).stderr
         data = w / "file"
         data.write_bytes(b"x")
         empty = w / "empty"
@@ -65,7 +67,6 @@ fn f() option::Option<str> {
             assert diagnostic in run(CLI, "check", path, "--safe", code=1).stderr, name
         direct = write(w, "main", IMPORTS + "fn main() i64 { let x = option::Option<i64>.None()?; return x; }")
         assert "non-main" in run(CLI, "check", direct, "--safe", code=1).stderr
-        assert "checked ordinary" in run(CLI, "check", src, code=1).stderr
 
 
 if __name__ == "__main__":
