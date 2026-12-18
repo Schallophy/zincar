@@ -10,10 +10,16 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / "bin/zincar"
 MUT_FIXTURE = ROOT / "tests/fixtures/borrow-mut.zcr"
+FIELDS_FIXTURE = ROOT / "tests/fixtures/borrow-fields.zcr"
 TRY_FIXTURE = ROOT / "tests/fixtures/borrow-try.zcr"
 BASE = (
     "struct S { x:i64 }\n"
     "struct B { y:i64 }\n"
+    "struct Branch { inner:S }\n"
+    "struct Box { left:S, right:Branch }\n"
+    "fn wide(a: mut Box, b: mut S) i64 { return a.left.x + b.x; }\n"
+    "fn wide_rev(a: mut S, b: mut Box) i64 { return a.x + b.left.x; }\n"
+    "fn middle(a: mut Branch, b: mut S) i64 { return a.inner.x + b.x; }\n"
     "fn f(s: mut S, d:i64) i64 { s.x = s.x + d; return s.x; }\n"
     "fn both(a: mut S, b: mut S) i64 { a.x = a.x + 1; b.x = b.x + 2; return a.x + b.x; }\n"
     "fn g(s: S) i64 { return s.x; }\n"
@@ -40,7 +46,18 @@ def check_rejections(work, check_cmd=None, raw_compiler=False, cwd=ROOT, env=Non
         base = list(check_cmd)
         if raw_compiler:
             base.append("--emit=ir")
+    box = "Box { left:S { x:19 }, right:Branch { inner:S { x:20 } } }"
+    local = "fn main() i64 { var p = " + box + "; return "
     cases = (
+        ("duplicate-field", local + "both(mut p.left, mut p.left); }", "overlapping place"),
+        ("whole-then-field", local + "wide(mut p, mut p.left); }", "overlapping place"),
+        ("field-then-whole", local + "wide_rev(mut p.left, mut p); }", "overlapping place"),
+        ("ancestor-field", local + "middle(mut p.right, mut p.right.inner); }", "overlapping place"),
+        ("nested-field-conflict", local + "f(mut p.left, f(mut p.left, 1)); }", "overlapping place"),
+        ("later-sibling-read", local + "f(mut p.left, p.right.inner.x); }", "mutably borrowed"),
+        ("scalar-field", local + "f(mut p.left.x, 1); }", "inline record-valued fields"),
+        ("field-type-mismatch", local + "f(mut p.right, 1); }", "record type mismatch"),
+        ("readonly-field", local.replace("var p", "let p") + "f(mut p.left, 1); }", "read-only"),
         ("readonly-owner",
          "fn main() i64 { let s = S { x: 1 }; return f(mut s, 1); }",
          "read-only and cannot be mutably borrowed"),
@@ -60,7 +77,7 @@ def check_rejections(work, check_cmd=None, raw_compiler=False, cwd=ROOT, env=Non
          "fn main() i64 { var s = S { x: 1 }; return f(mut s, both(mut s, mut s)); }",
          "already borrowed"),
         ("field-owner",
-         "struct Box { inner:S } fn h(b: mut Box) i64 { return f(mut b.inner, 1); } fn main() i64 { return 0; }",
+         "struct InnerBox { inner:S } fn h(b: mut InnerBox) i64 { return f(mut b.inner, 1); } fn main() i64 { return 0; }",
          "mutable borrow requires a named local record owner"),
         ("temporary-owner",
          "fn main() i64 { return f(mut S { x: 1 }, 1); }",
@@ -75,7 +92,7 @@ def check_rejections(work, check_cmd=None, raw_compiler=False, cwd=ROOT, env=Non
          "fn h(s: mut S) i64 { return g(s); } fn main() i64 { var s = S { x: 1 }; return h(mut s); }",
          "mutably borrowed record cannot be copied"),
         ("escape-field-store",
-         "struct Box { inner:S } fn h(s: mut S, b: mut Box) i64 { b.inner = s; return 0; } fn main() i64 { var s = S { x: 1 }; return 0; }",
+         "struct InnerBox { inner:S } fn h(s: mut S, b: mut InnerBox) i64 { b.inner = s; return 0; } fn main() i64 { var s = S { x: 1 }; return 0; }",
          "mutably borrowed record cannot be copied"),
         ("reassign-borrow",
          "fn h(s: mut S) i64 { s = S { x: 4 }; return s.x; } fn main() i64 { var s = S { x: 1 }; return h(mut s); }",
@@ -126,8 +143,8 @@ def compiler_path():
     return None
 
 
-def emit_ir(cwd, compiler, source, work, target=None, env=None, safe=True):
-    args = [str(compiler), str(source), "--emit=ir"]
+def emit_ir(cwd, compiler, source, work, target=None, env=None, safe=True, flags=()):
+    args = [str(compiler), Path(source).as_posix(), "--emit=ir", *flags]
     if safe:
         args.append("--safe")
     lib = Path(cwd).resolve() / "lib"
@@ -139,8 +156,8 @@ def emit_ir(cwd, compiler, source, work, target=None, env=None, safe=True):
     return p.stdout
 
 
-def run_ir(cwd, compiler, source, work, target=None, env=None):
-    ir = emit_ir(cwd, compiler, source, work, target, env)
+def run_ir(cwd, compiler, source, work, target=None, env=None, flags=()):
+    ir = emit_ir(cwd, compiler, source, work, target, env, flags=flags)
     irfile = work / (Path(source).stem + (("-" + target) if target else "") + ".ir")
     irfile.write_text(ir, encoding="utf-8")
     run([sys.executable, "-B", "-m", "ir.interp", str(irfile)], cwd=cwd, env=env, code=42)
@@ -179,6 +196,26 @@ fn main() i64 {
     print("IR shape: callee has no record copy/alloca; caller passes one owner address")
 
 
+def check_field_shape(cwd, compiler, work, target=None, env=None):
+    source = write(work, "field-shape", BASE + """
+fn main() i64 {
+    var p = Box { left:S { x:19 }, right:Branch { inner:S { x:20 } } };
+    return both(mut p.left, mut p.right.inner);
+}
+""")
+    ir = emit_ir(cwd, compiler, source, work, target=target, env=env)
+    main = ir.split("fn main(", 1)[1]
+    args = re.search(r"call both\(([^,]+), ([^)]+)\)", main)
+    assert args is not None, main
+    left, right = [arg.strip() for arg in args.groups()]
+    assert left != right and "mem_alloc" not in ir and "syscall" not in ir, ir
+    assert re.search(rf"(?m)^\s*{re.escape(right)} = {re.escape(left)} \+ 8$", main), main
+    # Five source allocations: Pair literal, its three nested literals and
+    # Pair binding. The projected call consumes addresses only.
+    assert main.count("alloca") == 5, main
+    print("IR shape: field loans are one slot each with no copies or extra storage")
+
+
 def exercise(work, cwd=ROOT, env=None):
     check_rejections(work, cwd=cwd, env=env)
     for flags in ((), ("--safe",), ("--safe", "--opt")):
@@ -191,6 +228,11 @@ def exercise(work, cwd=ROOT, env=None):
         run([CLI, "build", TRY_FIXTURE, *flags, "-o", exe], cwd=cwd, env=env)
         run([exe], cwd=cwd, env=env, code=42)
     print("native checked/propagation borrow-try.zcr => 42")
+    for flags in (("--safe",), ("--safe", "--opt")):
+        exe = work / "borrow-fields"
+        run([CLI, "build", FIELDS_FIXTURE, *flags, "-o", exe], cwd=cwd, env=env)
+        run([exe], cwd=cwd, env=env, code=42)
+    print("native checked/optimized borrow-fields.zcr => 42")
 
     if shutil.which("clang") and sys.platform != "win32":
         for fixture, modes in ((MUT_FIXTURE, (("--safe", "--backend=llvm"),
@@ -207,7 +249,10 @@ def exercise(work, cwd=ROOT, env=None):
     assert cc is not None, "IR check needs .build/test/zincar1 (run the test suite first)"
     for fixture in (MUT_FIXTURE, TRY_FIXTURE):
         run_ir(cwd, cc, fixture, work, env=env)
+    for flags in ((), ("--opt",)):
+        run_ir(cwd, cc, FIELDS_FIXTURE, work, env=env, flags=flags)
     check_ir_shape(cwd, cc, work, env=env)
+    check_field_shape(cwd, cc, work, env=env)
 
     # C ABI rejects borrowed record parameters like every record value.
     cabi = write(work, "cabi", "struct S { x:i64 }\nexport \"C\" fn bridge(s: mut S) i64 { return s.x; }\n")

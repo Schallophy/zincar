@@ -91,12 +91,12 @@ def write(work, name, body):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--compiler", type=Path, required=True)
-    p.add_argument("--phase", choices=("baseline", "target"), default="baseline")
+    p.add_argument("--phase", choices=("baseline", "target"), default="target")
     options = p.parse_args()
     compiler = options.compiler.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="zincar-field-loans-") as directory:
         work = Path(directory)
-        target = HERE / "target.zcr"
+        target = ROOT / "tests/fixtures/borrow-fields.zcr"
         projections = [(write(work, name, body), code) for name, body, code in PROJECTIONS]
         controls = write(work, "whole-record-control", CONTROL)
         for flags in ((), ("--opt",)):
