@@ -232,8 +232,15 @@ def pointer_errors(work):
     for source, message in cases:
         f.write_text(source)
         for backend in ("native", "llvm"):
-            run(work, [DRIVER, "emit-c-abi", f, "--backend=" + backend],
+            run(work, [DRIVER, "emit-c-abi", f, "--raw", "--backend=" + backend],
                 reject=True, message=message)
+    # Keep the public checked path as a separate regression: the ordinary
+    # helper cannot receive a raw pointer even before hosted provenance checks.
+    f.write_text('fn helper(x: *u32) {} ' + z + '{ helper(p); }')
+    for backend in ("native", "llvm"):
+        for mode in ([], ["--safe"]):
+            run(work, [DRIVER, "emit-c-abi", f, "--backend=" + backend, *mode],
+                reject=True, message=b"parameter of safe function x is a raw pointer/array")
     print("C borrowed pointer origin, scope and unsupported types: PASS")
 
 
@@ -298,7 +305,8 @@ def float_errors(work):
     for source, message in cases:
         bad.write_text(source)
         for backend in ("native", "llvm"):
-            run(work, [DRIVER, "emit-c-abi", bad, "--backend=" + backend], reject=True, message=message)
+            run(work, [DRIVER, "emit-c-abi", bad, "--raw", "--backend=" + backend],
+                reject=True, message=message)
 
 
 def emit_named(work, emit_cmd, source, backend, opt, target_flag="", cwd=None, env=None):
