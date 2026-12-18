@@ -12,6 +12,15 @@ pub fn write_all(fd: i64, buf: scoped []u8) i64 { return io_write_all(fd, buf); 
 pub fn write_text(fd: i64, text: str) i64 { return io_write_str(fd, text); }
 pub fn write_line(fd: i64, text: str) i64 { return io_write_line(fd, text); }
 
+// Write the complete view, then one LF. Includes embedded NUL bytes;
+// no allocation or payload copy. Returns 0 or a negative errno.
+pub fn write_bytes_line(fd: i64, buf: scoped []u8) i64 {
+    let n = io_write_all(fd, buf);
+    if (n < 0) { return n; }
+    if (n != len(buf)) { return 0 - 5; }
+    return io_write_str(fd, "\n");
+}
+
 // Open a path for reading. A nonnegative result is owned by the caller.
 // A null path returns -22, and open failures return a normalized negative errno.
 pub fn open_read(path: str) i64 {
