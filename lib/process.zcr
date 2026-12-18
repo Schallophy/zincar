@@ -1,0 +1,170 @@
+module process;
+
+// Synchronous, direct POSIX process execution. See spec/subprocess.md.
+pub enum Outcome {
+    Exited(i64),
+    Signaled(i64),
+    LaunchError(i64),
+    WaitError(i64),
+}
+
+// These routines only read valid Zincar str values, never arbitrary slices or
+// integer addresses. Their terminator is the same one execve itself uses.
+fn env_key_len(s: str) i64 {
+    if (s == 0) { return 0; }
+    unsafe {
+        var i = 0;
+        while (get8(s + i) != 0) {
+            if (get8(s + i) == 61) { return i; }
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+fn keys_equal(left: str, right: str, size: i64) bool {
+    unsafe {
+        for i in 0..size {
+            if (get8(left + i) != get8(right + i)) { return false; }
+        }
+    }
+    return true;
+}
+
+unsafe fn cloexec(fd: i64) i64 {
+    var status = sys_set_cloexec(fd);
+    while (status == -4) { status = sys_set_cloexec(fd); }
+    return status;
+}
+
+unsafe fn child_launch(path: str, argv: i64, envp: i64, rd: i64, wr: i64) {
+    sys_close(rd);
+    let error = sys_execve(path, argv, envp);
+    var word: [1]i64 = [error];
+    var sent = 0;
+    while (sent < 8) {
+        let n = sys_write(wr, ptr(word) + sent, 8 - sent);
+        if (n == -4) { continue; }
+        if (n <= 0) { break; }
+        sent = sent + n;
+    }
+    sys_exit(127);
+}
+
+unsafe fn wait_terminal(pid: i64) i64 {
+    var word: [1]i64 = [];
+    while (true) {
+        let r = sys_wait4(pid, ptr(word), 0, 0);
+        if (r == -4) { continue; }
+        if (r < 0) { return r; }
+        if (r != pid) { return -10; }
+        let status = word[0];
+        if ((status & 255) != 127 && (status & 65535) != 65535) { return status; }
+    }
+    return -5;
+}
+
+unsafe fn launch_error(rd: i64) i64 {
+    var word: [1]i64 = [];
+    var got = 0;
+    while (got < 8) {
+        let n = sys_read(rd, ptr(word) + got, 8 - got);
+        if (n == -4) { continue; }
+        if (n < 0) { return n; }
+        if (n == 0) {
+            if (got == 0) { return 0; }
+            return -5;
+        }
+        got = got + n;
+    }
+    if (word[0] >= 0) { return -5; }
+    return word[0];
+}
+
+unsafe fn spawn_wait(path: str, argv: i64, envp: i64) self::Outcome {
+    var pipe: [2]u32 = [];
+    let made = sys_pipe(ptr(pipe));
+    if (made < 0) { return self::Outcome.LaunchError(made); }
+    let rd: i64 = pipe[0];
+    let wr: i64 = pipe[1];
+    let read_flag = self::cloexec(rd);
+    var flags = read_flag;
+    if (flags == 0) { flags = self::cloexec(wr); }
+    if (flags < 0) {
+        sys_close(rd);
+        sys_close(wr);
+        return self::Outcome.LaunchError(flags);
+    }
+    let parent = sys_getpid();
+    let child = sys_fork();
+    if (child < 0) {
+        sys_close(rd);
+        sys_close(wr);
+        return self::Outcome.LaunchError(child);
+    }
+    // Darwin raw fork does not return the same child-side value as Linux.
+    if (child == 0 || sys_getpid() != parent) {
+        self::child_launch(path, argv, envp, rd, wr);
+        sys_exit(127);
+    }
+    let write_closed = sys_close(wr);
+    // The child may write just one eight-byte error. This fits in the pipe;
+    // it is safe to reap first, even if the parent's close reports failure.
+    let status = self::wait_terminal(child);
+    if (status < 0 || write_closed < 0) {
+        sys_close(rd);
+        if (status < 0) { return self::Outcome.WaitError(status); }
+        return self::Outcome.WaitError(write_closed);
+    }
+    let reported = self::launch_error(rd);
+    sys_close(rd);
+    if (reported < 0) { return self::Outcome.LaunchError(reported); }
+    let signal = status & 127;
+    if (signal != 0) { return self::Outcome.Signaled(signal); }
+    return self::Outcome.Exited((status >> 8) & 255);
+}
+
+// Path is given to execve literally and also becomes argv[0]. Extra args and
+// the entire replacement environment are borrowed for this call. In
+// particular, an empty environment slice means no variables, not inheritance.
+pub fn run(path: str, args: []str, environment: []str) self::Outcome {
+    if (path == 0) { return self::Outcome.LaunchError(-22); }
+    unsafe { if (get8(path) == 0) { return self::Outcome.LaunchError(-22); } }
+    let na = len(args);
+    let ne = len(environment);
+    let max_entries = 1152921504606846972; // (i64.max / 8) - three header/terminator slots.
+    if (na > max_entries || ne > max_entries - na) {
+        return self::Outcome.LaunchError(-7);
+    }
+    for i in 0..na {
+        if (args[i] == 0) { return self::Outcome.LaunchError(-22); }
+    }
+    for i in 0..ne {
+        let key_size = self::env_key_len(environment[i]);
+        if (key_size == 0) { return self::Outcome.LaunchError(-22); }
+        for j in 0..i {
+            if (self::env_key_len(environment[j]) == key_size &&
+                self::keys_equal(environment[i], environment[j], key_size)) {
+                return self::Outcome.LaunchError(-22);
+            }
+        }
+    }
+    let bytes = (na + ne + 3) * 8;
+    unsafe {
+        let table = sys_mem_alloc(bytes);
+        if (table <= 0) {
+            if (table < 0) { return self::Outcome.LaunchError(table); }
+            return self::Outcome.LaunchError(-12);
+        }
+        put64(table, path);
+        for i in 0..na { put64(table + (i + 1) * 8, args[i]); }
+        put64(table + (na + 1) * 8, 0);
+        let envp = table + (na + 2) * 8;
+        for i in 0..ne { put64(envp + i * 8, environment[i]); }
+        put64(envp + ne * 8, 0);
+        let result = self::spawn_wait(path, table, envp);
+        sys_mem_free(table, bytes);
+        return result;
+    }
+    return self::Outcome.LaunchError(-5);
+}

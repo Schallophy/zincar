@@ -326,6 +326,11 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         check_file["exercise"](compiler, root, target, env=env)
         check_file["check_try_native"](work, build, env=env)
         passed("owned-file-lifecycle")
+        if windows:
+            print("CORE SKIP std-process: native Windows subprocesses are unsupported", flush=True)
+        else:
+            exercise("process.py")(compiler, root, target, work, build=build, env=env)
+            passed("std-process (native and interpreted, default and opt)")
         exercise("owned_file_write.py")(compiler, root, target, work, OWNED_FILE_WRITE,
                                         build=build, env=env)
         passed("owned-file-write")

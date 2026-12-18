@@ -193,6 +193,7 @@ class Interp:
             "sleep_ms": self._sys_sleep_ms,
             "open_dir": self._sys_open_dir,
             "realtime": self._sys_realtime,
+            "set_cloexec": self._sys_set_cloexec,
         }
 
     # --- syscalls: really executed, not simulated ---
@@ -560,18 +561,27 @@ class Interp:
         return 0
 
     def _sys_fork(self) -> int:
-        pid = os.fork()
-        if pid == 0:
-            return 0
-        return pid
+        if not hasattr(os, "fork"):
+            return -38
+        try:
+            return os.fork()
+        except OSError as e:
+            return -e.errno
 
     def _sys_execve(self, path: int, argv: int, envp: int) -> int:
         args = self._read_argv(argv)
-        env = self._read_argv(envp)
+        env = {}
+        for entry in self._read_argv(envp):
+            key, sep, value = entry.partition("=")
+            if not sep or not key or key in env:
+                return -22
+            env[key] = value
         try:
             os.execve(self.mem.cstr(path), args, env)
         except OSError as e:
             return -e.errno
+        except ValueError:
+            return -22
         return 0
 
     def _read_argv(self, argv: int) -> list[str]:
@@ -596,10 +606,20 @@ class Interp:
         return wpid
 
     def _sys_pipe(self, fds: int) -> int:
-        r, w = os.pipe()
+        try:
+            r, w = os.pipe()
+        except OSError as e:
+            return -e.errno
         self.mem.store(fds, 0, r, 4)
         self.mem.store(fds, 4, w, 4)
         return 0
+
+    def _sys_set_cloexec(self, fd: int) -> int:
+        try:
+            os.set_inheritable(fd, False)
+            return 0
+        except OSError as e:
+            return -e.errno
 
     def _sys_dup2(self, oldfd: int, newfd: int) -> int:
         try:
