@@ -1,10 +1,10 @@
 # Compiler-private prepared Text storage
 
-`compiler/text_storage.zcr` stages the prepared mapping protocol in Zincar.
-The fixture compiles and runs this module; production codegen does not import
-it. This stage adds no syntax, does not enable Text copying, and changes no
-existing descriptor, allocation, or return ABI. Public `text_swap_bytes`
-still adopts an ordinary raw buffer without allocating.
+`compiler/text_storage.zcr` is the independently compiled staging module
+for the prepared mapping protocol. Production codegen does not import it:
+the narrow prototype described below emits the matching private layout
+directly. Existing descriptors, allocations, and return ABI are unchanged;
+public `text_swap_bytes` still adopts an ordinary raw buffer without allocating.
 
 The candidate slot uses four words: payload pointer, length, capacity, and
 limit. Only a nonempty prepared allocation uses a negative capacity encoding
@@ -47,3 +47,29 @@ lowering and tests for prepare failure propagation, retention through
 calls/cleanup, and mutation of shared values before exposing copy syntax.
 Retain the existing zero-allocation raw adoption and four-word Text /
 40-byte Result carrier.
+
+## Narrow compiler prototype
+
+The compiler now lowers the same private protocol directly to IR for a
+direct-body `let copy = original` whose origin is a direct local
+`let original = text(...)` in the same function. A subsequent snapshot of a
+snapshot is likewise allowed. The original opt-in is found before emitting its
+initial allocation; the copy itself is a retain, not a fallible late upgrade.
+No public constructor takes a storage-mode argument, and no hidden allocation
+takes place at the copy. Empty snapshots do not allocate. Appending validates
+UTF-8 before growth/detach; a failed detach retains both old views.
+
+Only existing nonescaping read-only loans cross a call boundary. The prototype
+rejects copying a Text parameter, any function/Result-returned Text origin,
+nested/mutable/annotated copy bindings, returning a prepared owner (including
+Result payload), and raw swap of a prepared owner. No-copy constructors, raw
+byte mappings, existing no-copy Text returns, and legacy swaps use their old
+paths. There is no general copy, move, snapshot return, or mutable Text loan.
+
+Linux runtime validation: `python3 -I -B tests/text_prepared_local.py`. This
+runs public `zincar build` and binaries, plain and optimized, plus traced IR
+for the same cases. It checks first allocation and within-capacity detach
+(with deterministic injected OOM), unique reuse, reverse owner cleanup,
+ordinary helper loans, early `?`/defer cleanup, and 4096 vs 4112-byte exact
+mapping requests. The separately compiled staging module remains the test of
+the general raw/prepared transition algorithm, not a linked runtime helper.

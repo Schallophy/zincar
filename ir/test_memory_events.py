@@ -19,15 +19,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--want", type=int, required=True, help="expected main result")
     parser.add_argument("--oom-size", type=int, help="inject ENOMEM at this allocation size")
+    parser.add_argument("--oom-match", type=int, default=0,
+                        help="inject only on the Nth matching size (0: all)")
     args = parser.parse_args()
+    if args.oom_match < 0:
+        parser.error("--oom-match must be nonnegative")
     model = Interp(parse(sys.stdin.read()))
     alloc, free = model.syscalls["mem_alloc"], model.syscalls["mem_free"]
     events, live = [], {}
 
+    same_size = 0
+
     def track_alloc(size):
+        nonlocal same_size
         if size == args.oom_size:
-            events.append(("oom", size))
-            return -12
+            same_size += 1
+            if not args.oom_match or args.oom_match == same_size:
+                events.append(("oom", size))
+                return -12
         ptr = alloc(size)
         assert ptr > 0 and ptr not in live, (ptr, size)
         live[ptr] = size
