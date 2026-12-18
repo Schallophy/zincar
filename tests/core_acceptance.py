@@ -34,6 +34,7 @@ CHECKED = (
     ("slice-u16", FIXTURES / "slice-u16.zcr", False),
     ("borrow-mut", FIXTURES / "borrow-mut.zcr", False),
     ("borrow-try", FIXTURES / "borrow-try.zcr", False),
+    ("borrow-fields", FIXTURES / "borrow-fields.zcr", False),
     ("owned-bytes", FIXTURES / "owned-bytes.zcr", False),
 )
 DECIMAL = FIXTURES / "decimal.zcr"
@@ -136,6 +137,11 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             exe = build(name, source, *language_flags)
             verify(exe, *((full, empty, missing) if uses_files else ()))
             passed(name)
+
+        # Exercise both native modes for record field address lowering.
+        alternate = ("--opt",) if windows else ()
+        verify(build("borrow-fields-other-mode", FIXTURES / "borrow-fields.zcr", *alternate))
+        passed("borrow-fields-other-mode")
 
         option_file = work / "optional data"
         option_file.write_bytes(b"*")
