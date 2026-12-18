@@ -1,0 +1,68 @@
+include "../../compiler/text_storage.zcr";
+
+// Model the descriptor presented by the existing zero-allocation raw
+// adoption path. This deliberately does not change or intercept that path.
+unsafe fn ts_fixture_raw(slot: []mut i64, cap: i64) i64 {
+    let p = sys_mem_alloc(cap);
+    if (p <= 0) { return 1; }
+    slot[0] = p;
+    slot[1] = 6;
+    slot[2] = cap;
+    slot[3] = TEXT_STORAGE_MAX;
+    put8(p, 0xe4); put8(p + 1, 0xbd); put8(p + 2, 0xa0);
+    put8(p + 3, 0); put8(p + 4, 0x21); put8(p + 5, 0x0a);
+    return 0;
+}
+
+unsafe fn ts_fixture_line_cap(cap: i64) i64 {
+    var line: [4]i64 = [0, 0, 0, 0];
+    var reader: [4]i64 = [0, 0, 0, 0];
+    let a = view_mut(line);
+    let b = view_mut(reader);
+    var ingress: [4]i64 = [0, 0, 0, 0];
+    let input = view_mut(ingress);
+    a[3] = TEXT_STORAGE_MAX;
+    if (ts_fixture_raw(input, cap) != 0) { return 1; }
+    let incoming = input[0];
+    // Traditional swap can move a raw mapping without preparing or copying.
+    if (ts_swap_unique(a, input) != 0 || a[0] != incoming || input[0] != 0 || a[2] != cap) { return 16; }
+    let raw = a[0];
+    if (ts_retain(b, a) != -95 || b[0] != 0 || a[0] != raw) { return 2; }
+    if (ts_prepare(a, TEXT_STORAGE_MAX) != -34) { return 3; }
+    // IR overrides this exact request; the Linux kernel rejects a mapping
+    // vastly larger than its user address range.
+    if (ts_prepare(a, 1152921504606846976) >= 0) { return 4; }
+    if (a[0] != raw || a[1] != 6 || a[2] != cap || a[3] != TEXT_STORAGE_MAX) { return 5; }
+    if (get8(raw + 4) != 0x21) { return 6; }
+    if (ts_prepare(a, cap) != 0 || a[0] == raw || a[2] != -cap || ts_capacity(a) != cap) { return 7; }
+    let data = a[0];
+    if (ts_prepare(a, cap) != 0 || a[0] != data) { return 8; }
+    if (ts_swap_unique(input, a) != 0 || input[0] != data || a[0] != 0 || input[2] != -cap) { return 17; }
+    if (ts_swap_unique(a, input) != 0 || a[0] != data || input[0] != 0) { return 18; }
+    if (ts_retain(b, a) != 0 || b[0] != data || b[1] != 6 || get64(data - 16) != 2) { return 9; }
+
+    if (ts_swap_unique(input, a) != -16 || a[0] != data || input[0] != 0) { return 19; }
+    // A consumer keeps the old line while the producer reuses its buffer.
+    if (ts_prepare(a, 1152921504606846976) >= 0 || a[0] != data || get64(data - 16) != 2) { return 10; }
+    if (ts_prepare(a, cap) != 0 || a[0] == data || b[0] != data || get64(data - 16) != 1) { return 11; }
+    if (get8(a[0]) != 0xe4 || get8(a[0] + 3) != 0 || get8(a[0] + 5) != 0x0a) { return 12; }
+    put8(a[0] + 4, 0x3f);
+    if (get8(b[0] + 4) != 0x21) { return 13; }
+    if (ts_release(a) != 0 || ts_release(a) != 0 || a[0] != 0 || a[1] != 0 || a[2] != 0) { return 14; }
+    if (ts_release(b) != 0 || b[0] != 0) { return 15; }
+    return 0;
+}
+
+fn main() i64 {
+    unsafe {
+        let a = ts_fixture_line_cap(4095);
+        if (a != 0) { return a; }
+        let b = ts_fixture_line_cap(4096);
+        if (b != 0) { return b + 30; }
+        let c = ts_fixture_line_cap(4097);
+        if (c != 0) { return c + 60; }
+        let d = ts_fixture_line_cap(16384);
+        if (d != 0) { return d + 90; }
+    }
+    return 0;
+}

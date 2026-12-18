@@ -1027,6 +1027,27 @@ low bits. Neither changes overflow behavior in the expression evaluated
 conversions must first account for bindings, assignments, parameters,
 returns, globals, fields, and elements; it is not part of these helpers.
 
+## Explicit i64 arithmetic (`lib/checked_int.zcr`)
+
+Import [`lib/checked_int.zcr`](../lib/checked_int.zcr) by path. For two
+signed 64-bit operands:
+
+- `checked_int::checked_add_i64(a, b)`, `checked_sub_i64(a, b)`, and
+  `checked_mul_i64(a, b)` return `Some(exact_result)` when the mathematical
+  result fits in i64, or `None` on overflow. For example, adding 1 to
+  9223372036854775807 or multiplying −2^63 by −1 returns `None`.
+- `checked_int::wrapping_add_i64(a, b)`, `wrapping_sub_i64(a, b)`, and
+  `wrapping_mul_i64(a, b)` return the low 64 bits of the mathematical result,
+  interpreted as a signed two's-complement number. Adding 1 to
+  9223372036854775807 returns −2^63.
+
+These helpers do not allocate or require `unsafe`. They only check or
+wrap the operation performed on the two supplied i64 values, not the
+expressions used to compute the arguments or implicit conversions to
+i64. Existing plain i64 `+`, `-`, and `*` still wrap, including under
+`--safe`. This API adds neither unsigned arithmetic helpers nor checked
+division/remainder.
+
 ## Checked UTF-8 (`lib/utf8.zcr`)
 
 The module accepts length-bearing scoped byte views, not C strings. Raw bytes
