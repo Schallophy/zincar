@@ -303,7 +303,9 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("safe-path-bytes")
         exercise("raw_handle_authority.py")(compiler, root, target, env=env)
         passed("raw-handle-authority")
-        exercise("owned_file.py")(compiler, root, target, env=env)
+        check_file = runpy.run_path(str(ROOT / "tests/owned_file.py"))
+        check_file["exercise"](compiler, root, target, env=env)
+        check_file["check_try_native"](work, build)
         passed("owned-file-lifecycle")
         exercise("owned_file_write.py")(compiler, root, target, work, OWNED_FILE_WRITE,
                                         build=build, env=env)

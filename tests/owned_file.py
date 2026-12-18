@@ -33,6 +33,73 @@ assert runner.call("main", []) == 42
 assert events == [4, "D", 5, 4, 6, 8, 7, 9], events
 """
 
+TRY_MODEL = r"""
+import importlib
+import sys
+sys.path.insert(0, sys.argv[1])
+Interp = importlib.import_module("ir.interp").Interp
+parse = importlib.import_module("ir.model").parse
+runner = Interp(parse(sys.stdin.read()))
+events = []
+
+def scalar(name, values):
+    results = iter(values)
+    def call(*args):
+        events.append((name, *args))
+        return next(results)
+    return call
+
+open_results = iter((10, -2, 11, 13))
+def open_read(*args):
+    fd = next(open_results)
+    events.append(("open", fd))
+    return fd
+
+write_results = iter((1, -4, 1, -28))
+def write(fd, ptr, size):
+    data = bytes(runner.mem.load(ptr, i, 1) for i in range(size))
+    events.append(("write", fd, data))
+    if fd == 1:
+        return size
+    return next(write_results)
+
+runner.syscalls["open"] = open_read
+runner.syscalls["create"] = lambda *args: events.append(("create", 12)) or 12
+runner.syscalls["open_append"] = lambda *args: events.append(("append", 14)) or 14
+runner.syscalls["read"] = lambda fd, ptr, size: read(fd, size)
+read = scalar("read", (-4, 0))
+runner.syscalls["write"] = write
+runner.syscalls["close"] = scalar("close", (-5, -5, -5, -5, 0))
+assert runner.call("main", []) == 42, events
+assert events == [
+    ("open", 10), ("open", -2), ("close", 10),
+    ("open", 11), ("read", 11, 1), ("write", 1, b"D"), ("close", 11),
+    ("create", 12), ("write", 12, b"ab"), ("write", 12, b"ab"),
+    ("write", 12, b"ab"), ("write", 12, b"b"), ("close", 12),
+    ("open", 13), ("append", 14), ("read", 13, 1), ("close", 14), ("close", 13),
+], events
+"""
+
+
+def check_try_native(work, build):
+    source = work / "bytes-in"
+    output = work / "bytes-out"
+    missing = work / "bytes-missing"
+    for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+        exe = build("file-try" + suffix, ROOT / "tests/fixtures/file-try.zcr", *flags)
+        for payload in (b"", bytes(range(256)) * 100):
+            source.write_bytes(payload)
+            output.write_bytes(b"truncation sentinel")
+            result = subprocess.run([exe, source, output], capture_output=True, timeout=20)
+            assert (result.returncode, result.stdout, result.stderr) == (0, b"", b""), result
+            assert output.read_bytes() == payload
+        result = subprocess.run([exe, missing, output], capture_output=True, timeout=20)
+        assert (result.returncode, result.stdout, result.stderr) == (2, b"", b""), result
+        assert output.read_bytes() == payload  # input failure did not reach truncate
+        result = subprocess.run([exe, source, missing / "child"], capture_output=True, timeout=20)
+        assert (result.returncode, result.stdout, result.stderr) == (2, b"", b""), result
+
+
 def check_native():
     import resource  # POSIX-only descriptor ceiling; portable checks run below.
     cli = ROOT / "bin/zincar"
@@ -84,6 +151,12 @@ fn main() i64 {
             subprocess.run([cli, "build", stress, "--safe", *flags, "-o", reuse], check=True)
             got = subprocess.run([reuse, a], preexec_fn=small_limit, capture_output=True)
             assert (got.returncode, got.stdout, got.stderr) == (42, b"", b""), got
+        def build(name, source, *flags):
+            exe = work / name
+            subprocess.run([cli, "build", source, "--safe", *flags, "-o", exe], check=True, timeout=90)
+            return exe
+
+        check_try_native(work, build)
         payload = bytes(range(256)) * 100
         a.write_bytes(payload)
         for name in ("file-copy", "file-read-all"):
@@ -159,6 +232,25 @@ fn main() i64 {
             assert (got.returncode, got.stdout) == (1, "") and diag in got.stderr, got
         invalid = subprocess.run(command, cwd=root, env=env, capture_output=True, text=True, timeout=60)
         assert invalid.returncode and "require --safe" in invalid.stderr, invalid
+        for flags in ((), ("--opt",)):
+            ir = subprocess.check_output([compiler, (ROOT / "tests/fixtures/file-try.zcr").as_posix(),
+                   "--emit=ir", "--safe", "--stdlib-root=" + (root / "lib").as_posix(),
+                   *options, *flags], cwd=root, env=env, text=True, timeout=60)
+            subprocess.run([sys.executable, "-I", "-B", "-c", TRY_MODEL, str(ROOT)],
+                           input=ir, cwd=root, env=env, text=True, check=True, timeout=20)
+        for signature, tail, diag in (
+            ("i64", 'let f = file_open_read("f")?;', "standard Result with i64 error"),
+            ("result::Result<i64,i32>", 'let f = file_open_read("f")?;', "standard Result with i64 error"),
+            ("result::Result<i64,i64>", 'let f = file_open_read("f")?; let alias = f;', "cannot be copied"),
+            ("result::Result<i64,i64>", 'let f = file_open_read("f")?; let status = file_close_checked(f)?; file_close(f);', "after close"),
+            ("result::Result<i64,i64>", 'let f = file_open_read("f")?; let status: i32 = file_status(f)?;', "annotation must be i64"),
+        ):
+            end = "return 0;" if signature == "i64" else "return " + signature + ".Ok(0);"
+            fixture.write_text('import "std:result";\nfn f() ' + signature + " { " + tail + " " +
+                               end + " }\nfn main() i64 { return 0; }", encoding="ascii")
+            got = subprocess.run([*command, "--safe"], cwd=root, env=env,
+                                 capture_output=True, text=True, timeout=60)
+            assert (got.returncode, got.stdout) == (1, "") and diag in got.stderr, got
         print("File owner: early-exit ordering, automatic close failures, descriptor recycling, alias rejection PASS",
               flush=True)
 
