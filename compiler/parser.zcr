@@ -1180,6 +1180,7 @@ const PARAM_SCOPED_BYTES = 4;
 const PARAM_FILE_READ = 5;
 const PARAM_FILE_WRITE = 6;
 const PARAM_TEXT_READ = 7;
+const PARAM_INPUT_READ = 8;
 
 fn file_borrow_param(k) { return k == PARAM_FILE_READ || k == PARAM_FILE_WRITE; }
 
@@ -1698,6 +1699,15 @@ fn c_signature_type(p, binder, kind) {
 }
 
 fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
+    if (tk_is_text(tk(p, 0), "scoped") && tk_is_text(tk(p, 1), "Input")) {
+        if (decl_kind != 2 || uns || binder || tk_is_text(nt, "main")) {
+            param_error(p, pt, "Input parameters require an ordinary safe non-entry Zincar function");
+        }
+        adv(p);
+        adv(p);
+        put64(pn + 56, PARAM_INPUT_READ);
+        return 0;
+    }
     let scoped = tk_is_text(tk(p, 0), "scoped") && at_op1(p, "[");
     if (scoped) {
         if (decl_kind != 2 || uns || binder || tk_is_text(nt, "main")) {
@@ -2276,6 +2286,8 @@ fn ast_dump(p, n, nl) {
                 ob(p, ": mut File(read)");
             } else if (get64(q + 56) == PARAM_FILE_WRITE) {
                 ob(p, ": mut File(write)");
+            } else if (get64(q + 56) == PARAM_INPUT_READ) {
+                ob(p, ": scoped Input");
             } else if (get64(q + 48) != 0) {
                 ob(p, ": ");
                 if (get64(q + 56) == PARAM_BORROW_MUT) { ob(p, "mut "); }
