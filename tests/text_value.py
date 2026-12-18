@@ -24,6 +24,10 @@ def exercise(compiler, root, target, work, *, build, env=None):
         assert (p.returncode, p.stdout, p.stderr) == (42, "A\0中😀\n\n".encode("utf-8"), b""), p
         ir = compile_ir(FIXTURE, *flags)
         assert ir.returncode == 0 and not ir.stderr, ir
+        read = ir.stdout.split(b"fn measure_text(", 1)[1].split(b"\nfn ", 1)[0]
+        target_read = ir.stdout.split(b"fn measure_alias(", 1)[1].split(b"\nfn ", 1)[0]
+        for body in (read, target_read):
+            assert all(op not in body for op in (b"mem_alloc", b"mem_free", b"alloca", b"store[")), body
         path = work / ("text-value" + suffix + ".ir")
         path.write_bytes(ir.stdout)
         driver = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -52,10 +56,51 @@ def exercise(compiler, root, target, work, *, build, env=None):
          b"expected a named local owned byte buffer"),
         ("fn main() i64 { let t = text(); let leaked: []u8 = text_view(t); return len(leaked); }",
          b"must not escape"),
+        ('fn f(t: Text) i64 { return text_append(t, "x"); } fn main() i64 { return 0; }',
+         b"cannot modify a read-only Text parameter"),
+        ("fn f(t: Text) i64 { let b = owned_bytes(); return text_swap_bytes(t, b); }"
+         " fn main() i64 { return 0; }", b"cannot modify a read-only Text parameter"),
+        ("fn f(t: Text) Text { return t; } fn main() i64 { return 0; }",
+         b"cannot return a read-only Text parameter"),
+        ('import "std:result";\nfn f(t: Text) result::Result<Text,i64> {'
+         " return result::Result<Text,i64>.Ok(t); } fn main() i64 { return 0; }",
+         b"cannot return a read-only Text parameter"),
+        ("fn f(t: Text) []u8 { return text_view(t); } fn main() i64 { return 0; }",
+         b"cannot prove the returned view"),
+        ("fn f(t: Text) i64 { let copy = t; return 0; } fn main() i64 { return 0; }",
+         b"Text may only be named directly"),
+        ("fn f(t: Text) i64 { return text_len(t); } fn main() i64 { return f(1); }",
+         b"expected a named Text owner"),
+        ('fn f(t: Text, k:i64) i64 { return k; }'
+         ' fn main() i64 { let x = text(); return f(x, text_append(x, "q")); }',
+         b"in use by a scoped byte view"),
+        ('fn f(t: Text) i64 { return text_len(t); }'
+         ' fn main() i64 { let x = text(); defer f(x); return 0; }',
+         b"defer cannot capture a Text parameter"),
+        ('fn f(t: Text) i64 { return text_len(t); }'
+         ' fn main() i64 { defer f(0); return 0; }',
+         b"defer cannot capture a Text parameter"),
+        ("fn f<T>(t: Text, other: T) i64 { return 0; } fn main() i64 { return 0; }",
+         b"Text parameters require an ordinary safe non-entry function"),
+        ("unsafe fn f(t: Text) i64 { return 0; } fn main() i64 { return 0; }",
+         b"Text parameters require an ordinary safe non-entry function"),
+        ("fn zcr_f(t: Text) i64 { return 0; } fn main() i64 { return 0; }",
+         b"Text parameters require an ordinary safe non-entry function"),
+        ("fn f(t: mut Text) i64 { return 0; } fn main() i64 { return 0; }",
+         b"Text parameters require an ordinary safe non-entry function"),
+        ("fn main(t: Text) i64 { return 0; }",
+         b"Text parameters require an ordinary safe non-entry function"),
     ):
         bad.write_text(source, encoding="utf-8")
         p = compile_ir(bad)
         assert p.returncode != 0 and diagnostic in p.stderr, p
+
+    for source in ('extern "C" fn f(t: Text) i64;', 'export "C" fn f(t: Text) i64 { return 0; }'):
+        bad.write_text(source, encoding="utf-8")
+        p = subprocess.run([compiler, bad.as_posix(), "--safe", "--c-abi",
+                            "--emit=elf-asm", "--target=linux-x86_64"],
+                           cwd=root, env=env, capture_output=True, timeout=90)
+        assert p.returncode != 0 and b"Text parameters require an ordinary safe non-entry function" in p.stderr, p
 
     join = build("text-join", EXAMPLE, "--opt")
     for args in ((), ("", "猫", "😀"), ("e\u0301", "Hello"), ("界" * 256, "fin")):
@@ -78,4 +123,4 @@ def exercise(compiler, root, target, work, *, build, env=None):
             else:
                 assert (p.returncode, p.stdout, p.stderr) == (
                     0, b"prefix " + sample + b"\n", b""), (sample, p)
-    print("TEXT VALUE PASS: native/IR, no raw mutation, byte-exact join and strict UTF-8 oracle")
+    print("TEXT VALUE PASS: native/IR, read-only Text calls, sealed Text, strict UTF-8 oracle")

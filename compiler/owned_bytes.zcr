@@ -146,8 +146,9 @@ fn gen_owner_return(g, expr, line, tag) {
 
 fn owner_move_result(g, expr, line, tag, dst, offset) {
     if (!expr || n_kind(expr) != 15) { g_fail(g, line, "return a named local owned byte buffer"); }
-    let src = get64(owner_named_tag(g, expr, line, tag) + 56);
+    let src = get64(owner_named_tag(g, expr, line, tag, 0) + 56);
     if (get64(src + 16) == OWN_BYTE_BORROWED) {
+        if (tag == OWN_TEXT_TAG) { g_fail(g, line, "cannot return a read-only Text parameter"); }
         g_fail(g, line, "cannot return a borrowed byte buffer");
     }
     for (var i = 0; i < 4; i = i + 1) {
@@ -169,16 +170,16 @@ fn owner_register(g, ptr, h, kind, line) {
     return 0;
 }
 
-fn owner_named(g, e, line) { return owner_named_tag(g, e, line, OWN_BYTE_TAG); }
+fn owner_named(g, e, line) { return owner_named_tag(g, e, line, OWN_BYTE_TAG, 0); }
 
-fn owner_named_tag(g, e, line, tag) {
-    if (n_kind(e) != 15) { g_fail(g, line, "expected a named local owned byte buffer"); }
-    let b = find_var_raw(g, n_name(e), n_namelen(e));
+fn owner_named_tag(g, e, line, tag, read_only) {
+    var b = 0;
+    if (n_kind(e) == 15) { b = find_var_raw(g, n_name(e), n_namelen(e)); }
     if (!b || get64(b + 48) != tag) {
         if (tag == OWN_TEXT_TAG) { g_fail(g, line, "expected a named Text owner"); }
         g_fail(g, line, "expected a named local owned byte buffer");
     }
-    reject_active_borrow(g, b, line);
+    if (!read_only || borrow_active(g, b) != 2) { reject_active_borrow(g, b, line); }
     if (get64(get64(b + 56) + 16) == OWN_BYTE_RELEASED) {
         g_fail(g, line, "owned bytes cannot be used after release");
     }
@@ -191,7 +192,7 @@ fn gen_owned_bytes_view(g, a) {
     let line = n_line(a);
     if (n_kids(a) != 1) { g_fail(g, line, "bytes_view expects one named local owner"); }
     let tag = b2(name_is(n_name(a), n_namelen(a), "text_view", 9), OWN_TEXT_TAG, OWN_BYTE_TAG);
-    let b = owner_named_tag(g, n_child(a), line, tag);
+    let b = owner_named_tag(g, n_child(a), line, tag, tag == OWN_TEXT_TAG);
     borrow_push(g, b, line, 1);
     let state = get64(b + 56);
     let addr = owner_load(g, state, 0);
@@ -418,8 +419,11 @@ fn gen_owner_call(g, e, op) {
     if (op == 8) { g_fail(g, line, "bytes_release must be a direct statement"); }
     if (n_kids(e) != owner_arity(op)) { g_fail(g, line, "owned-byte operation argument count mismatch"); }
     let tag = b2(op >= OWN_TEXT_LEN, OWN_TEXT_TAG, OWN_BYTE_TAG);
-    let b = owner_named_tag(g, n_kid(e, 0), line, tag);
+    let b = owner_named_tag(g, n_kid(e, 0), line, tag, op == OWN_TEXT_LEN);
     let ptr = get64(b + 56);
+    if (tag == OWN_TEXT_TAG && op != OWN_TEXT_LEN && get64(ptr + 16) == OWN_BYTE_BORROWED) {
+        g_fail(g, line, "cannot modify a read-only Text parameter");
+    }
     if (op == 2 || op == OWN_TEXT_LEN) {
         return owner_load(g, ptr, 1);
     }
