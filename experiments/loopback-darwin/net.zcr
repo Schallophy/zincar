@@ -1,0 +1,123 @@
+// Darwin IPv4 loopback only. Result 1 means yes, 0 no, negative errno failure.
+extern "C" fn loop_socket(family:i32, kind:i32, protocol:i32) i64;
+extern "C" fn loop_close(fd:i32) i64;
+extern "C" fn loop_fcntl(fd:i32, command:i32, arg:i32) i64;
+extern "C" unsafe fn loop_bind(fd:i32, addr:*u8, len:u32) i64;
+extern "C" unsafe fn loop_connect(fd:i32, addr:*u8, len:u32) i64;
+extern "C" unsafe fn loop_setopt(fd:i32, level:i32, name:i32, val:*i32, len:u32) i64;
+extern "C" unsafe fn loop_getopt(fd:i32, level:i32, name:i32, val:*i32, len:*u32) i64;
+extern "C" unsafe fn loop_poll(pfd:*u32, n:u32, ms:i32) i64;
+
+fn net_open(nonblock:i64) i64 {
+    let inet:i32 = 2; let stream:i32 = 1; let zero:i32 = 0;
+    let one:i32 = 1; let setfd:i32 = 2; let getfl:i32 = 3; let setfl:i32 = 4;
+    unsafe {
+        let handle = loop_socket(inet, stream, zero);
+        if (handle < 0) { return handle; }
+        let fd:i32 = handle;
+        // Close-on-exec is set immediately, but not atomically with socket().
+        let clo = loop_fcntl(fd, setfd, one);
+        if (clo < 0) { loop_close(fd); return clo; }
+        if (nonblock != 0) {
+            let flags = loop_fcntl(fd, getfl, zero);
+            if (flags < 0) { loop_close(fd); return flags; }
+            let updated:i32 = flags | 4;
+            let nb = loop_fcntl(fd, setfl, updated);
+            if (nb < 0) { loop_close(fd); return nb; }
+        }
+        return handle;
+    }
+    return -5;
+}
+
+export "C" fn loopback_port_bindable(port:i64) i64 {
+    if (port < 1 || port > 65535) { return -22; }
+    let handle = net_open(0);
+    if (handle < 0) { return handle; }
+    let fd:i32 = handle;
+    // Darwin sockaddr_in: length, AF_INET, big-endian port, 127.0.0.1.
+    var addr:[16]u8 = [16,2,0,0,127,0,0,1,0,0,0,0,0,0,0,0];
+    addr[2] = port >> 8; addr[3] = port & 255;
+    var yes:[1]i32 = [1]; let size:u32 = 16; let osize:u32 = 4;
+    let sol:i32 = 65535; let reuse:i32 = 4;
+    unsafe {
+        let opt = loop_setopt(fd, sol, reuse, ptr(yes), osize);
+        if (opt < 0) { loop_close(fd); return opt; }
+        let r = loop_bind(fd, ptr(addr), size);
+        let closed = loop_close(fd);
+        if (closed < 0) { return closed; }
+        if (r == 0) { return 1; }
+        if (r == -48) { return 0; }
+        return r;
+    }
+    return -5;
+}
+
+fn net_wait(fd:i32, start:i64, limit:i64) i64 {
+    let count:u32 = 1; let sol:i32 = 65535; let so_error:i32 = 4103;
+    var pfd:[2]u32 = [];
+    pfd[0] = fd;
+    var err:[1]i32 = [];
+    var length:[1]u32 = [4];
+    var first = 1;
+    unsafe {
+        while (1) {
+            let now = sys_monotonic_ns();
+            if (now < 0) { return now; }
+            if (now < start) { return -5; }
+            let elapsed = now - start;
+            if (first == 0 && elapsed >= limit) { return 0; }
+            var ms:i32 = 0;
+            if (elapsed < limit) { ms = (limit - elapsed + 999999) / 1000000; }
+            first = 0;
+            pfd[1] = 4; // pollfd.events = POLLOUT, revents = 0
+            let p = loop_poll(ptr(pfd), count, ms);
+            if (p == -4) { continue; }
+            if (p == 0) { continue; }
+            if (p < 0) { return p; }
+            let flags = pfd[1] >> 16;
+            if ((flags & 32) != 0) { return -9; }
+            if (flags == 0) { return -5; }
+            let s = loop_getopt(fd, sol, so_error, ptr(err), ptr(length));
+            if (s == -4) { continue; }
+            if (s < 0) { return s; }
+            if (length[0] != 4 || err[0] < 0) { return -5; }
+            if (err[0] == 0) { return 1; }
+            if (err[0] == 61 || err[0] == 60) { return 0; }
+            let e:i64 = err[0];
+            return 0 - e;
+        }
+    }
+    return -5;
+}
+
+fn net_connect(fd:i32, port:i64, timeout:i64) i64 {
+    var addr:[16]u8 = [16,2,0,0,127,0,0,1,0,0,0,0,0,0,0,0];
+    addr[2] = port >> 8; addr[3] = port & 255;
+    let size:u32 = 16;
+    unsafe {
+        let start = sys_monotonic_ns();
+        if (start < 0) { return start; }
+        let r = loop_connect(fd, ptr(addr), size);
+        if (r == 0 || r == -56) { return 1; }
+        if (r == -61 || r == -60) { return 0; }
+        if (r == -36 || r == -37 || r == -4) {
+            return net_wait(fd, start, timeout * 1000000);
+        }
+        return r;
+    }
+    return -5;
+}
+
+export "C" fn loopback_port_listening(port:i64, timeout_ms:i64) i64 {
+    if (port < 1 || port > 65535 || timeout_ms < 0 || timeout_ms > 2147483647) { return -22; }
+    let handle = net_open(1);
+    if (handle < 0) { return handle; }
+    let fd:i32 = handle;
+    let r = net_connect(fd, port, timeout_ms);
+    unsafe {
+        let closed = loop_close(fd);
+        if (closed < 0) { return closed; }
+    }
+    return r;
+}
