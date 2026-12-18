@@ -4432,6 +4432,7 @@ fn gen_enum(g, e, tc) {
 fn gen_match(g, s) {
     let e = n_child(s);
     let tc = expr_type(g, e);
+    if (is_text_result(tc)) { return gen_text_match(g, s, tc); }
     if (!is_enum(tc)) { g_fail(g, n_line(s), "match requires an enum"); }
     let decl = struct_by_id(g, enum_decl_id(tc));
     let arms = n_sib(e);
@@ -4641,6 +4642,7 @@ fn gen_stmt(g, s) {
         if (get64(g + 80) == 0) {
             g_fail(g, n_line(s), "break is not in any loop");
         }
+        match_owner_leave(g, get64(g + 80));
         emit_jump(g, get64(get64(g + 72) + (get64(g + 80) - 1) * 16 + 8));
         return 0;
     }
@@ -4654,6 +4656,7 @@ fn gen_stmt(g, s) {
         if (ci < 0) {
             g_fail(g, n_line(s), "continue is not in any loop");
         }
+        match_owner_leave(g, ci + 1);
         emit_jump(g, get64(get64(g + 72) + ci * 16));
         return 0;
     }
@@ -4771,6 +4774,7 @@ fn gen_concrete_fn(g, sig) {
     prop_reset(g, fnode);
     put64(g + 16, 0);                    // ntmp
     put64(g + BORROW_ENTRY, 0);          // no active mutable borrows
+    put64(g + MATCH_OWNER_HEAD, 0);
     put64(g + 24, 1);                    // nlab: L0 is reserved for the entry
     put64(g + 48, 0);                    // nvar
     put64(g + 56, 0);                    // depth
@@ -5093,7 +5097,7 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     let prog = parse_program(p, c_abi(h) != 0);
 
     // The lowering state (the layout is at the top of this file)
-    let g = alloc(BORROW_STATE_BYTES);             // +216 return type; +224 safe mode; +232 unsafe context
+    let g = alloc(CODEGEN_STATE_BYTES);             // +216 return type; +224 safe mode; +232 unsafe context
     put64(g + 0, h);
     put64(g + 8, 0);
     put64(g + 16, 0);
