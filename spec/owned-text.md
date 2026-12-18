@@ -5,26 +5,21 @@ distinct from the C-style `str` and the unvalidated `owned_bytes`.
 The empty value has no allocation. Build and consume it in safe code:
 
 ```zincar
-import "lib/stdio.zcr"
+import "std:io"
 
 fn empty() Text {
     let t = text()
     return t
 }
 
-fn print_bytes(t: scoped []u8) i64 {
-    return io::write_all(io::STDOUT, t)
-}
-
 fn main() i64 {
     let message = empty()
     if (text_append(message, "你好") != 0) { return 1; }
-    if (print_bytes(text_view(message)) < 0) { return 1; }
+    if (io::write_bytes_line(io::STDOUT, text_view(message)) < 0) { return 1; }
     return 0
 }
 ```
 
-The example's `io` module is provided by `lib/stdio.zcr`.
 See [text-join](../examples/text-join.zcr) for an executable example
 that validates, joins and writes command-line arguments.
 

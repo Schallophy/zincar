@@ -335,6 +335,19 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
+### Writing a byte view as a line (`std:io`)
+
+`io::write_bytes_line(fd, buf: scoped []u8)` writes the entire view, then
+exactly one LF, including for an empty view. It preserves embedded NUL
+bytes and accepts `text_view(owner)` without copying or allocating a
+newline-extended buffer. The call returns 0 on success or a negative
+errno. It retries interrupted and short writes, treats zero progress as
+`-5`, and does not attempt the LF if writing the body fails. The two
+writes are not atomic: a failure can leave a written prefix.
+
+Use `io::write_all` without a line ending, or `io::write_line` for a
+NUL-terminated `str`.
+
 ### Checked file I/O and automatic close
 
 Use `let file = file_open_read(path)` in a checked function. Read into a
