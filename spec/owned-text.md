@@ -53,3 +53,24 @@ that validates, joins and writes command-line arguments.
 This is not yet a general value type for fields, generic containers,
 copying, named text slicing, normalization, or C ABI. A scoped view of
 Text is an ordinary byte view and a byte subrange need not be valid UTF-8.
+
+## Streaming into Text without a second copy
+
+`text_swap_bytes(text_owner, byte_owner)` validates the byte owner's
+initialized bytes and swaps the two storage mappings without copying
+payload or allocating. The previous Text contents become ordinary bytes,
+and that buffer can be cleared and refilled. The owners keep their respective
+capacity limits. Either transferred capacity exceeding a ceiling returns
+`-34`; malformed incoming UTF-8 returns `-84`. On either error, both
+owners remain unchanged. The byte source must be a named local owner,
+not a borrowed buffer.
+
+[text-lines](../examples/text-lines.zcr) uses this after its growing line
+reader to validate UTF-8 from stdin, preserving LF, CRLF, embedded NUL,
+and an unterminated final line. It emits previous valid lines, then stops
+at a malformed line with its physical line number.
+
+A statically known ASCII literal still takes the checked storage path, but
+the compiler proves the segment valid from its literal bytes rather than
+generating a runtime UTF-8 scan. Non-ASCII literals use the same strict
+validator as dynamic input.
