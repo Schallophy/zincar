@@ -61,6 +61,31 @@ def exercise_file_and_limits(binary):
             run(options, b"{}", b"", 2, b"usage: jsonl-active")
 
 
+def exercise_decimal_limit(binary):
+    usage = b"usage: jsonl-active [--max-line-bytes N] [--] [FILE|-]\n"
+    updated = b'{"active":true}\n'
+    for option, expected in (
+        ("2", (0, updated, b"")),
+        ("0002", (0, updated, b"")),
+        ("0" * 80 + "2", (0, updated, b"")),
+        ("9223372036854775807", (0, updated, b"")),
+        ("09223372036854775807", (0, updated, b"")),
+        ("", (2, b"", usage)),
+        ("+2", (2, b"", usage)),
+        ("-0", (2, b"", usage)),
+        (" 2", (2, b"", usage)),
+        ("2 ", (2, b"", usage)),
+        ("２", (2, b"", usage)),
+        ("9223372036854775808", (2, b"", usage)),
+        ("18446744073709551615", (2, b"", usage)),
+        ("18446744073709551616", (2, b"", usage)),
+        ("9" * 80 + "x", (2, b"", usage)),
+    ):
+        p = subprocess.run([binary, "--max-line-bytes", option], input=b"{}",
+                           capture_output=True, timeout=30)
+        assert (p.returncode, p.stdout, p.stderr) == expected, (option, p)
+
+
 def exercise(binary, *, fixed=False):
     check(binary, b'{}\r\n{"p":1e+090,"k":[true,{"active":null}]}',
           b'{"active":true}\n{"p":1e+090,"k":[true,{"active":null}],"active":true}\n')
@@ -160,5 +185,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve()
     exercise(binary, fixed=args.fixed)
+    if not args.fixed:
+        exercise_decimal_limit(binary)
     if args.bench:
         benchmark(binary, args.reference and args.reference.resolve(), args.mib, args.runs, args.fixed)

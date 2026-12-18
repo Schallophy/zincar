@@ -181,8 +181,18 @@ def native(pair, previous_wrapped):
 
     flags = tool_stack_args(pair[0], NATIVE, wrapped=previous_wrapped, live=True)
     build("compiler/as.zcr", "bin/zincar-as.exe", *flags)
+    assembler = ROOT / "bin/zincar-as.exe"
+    # Keep the same ladder as native_stage: only the first live assembler
+    # depends on the frozen assembler's input capacity. Before using it for
+    # the larger compiler, replay its input and require the same PE bytes.
+    replay = ROOT / "native-as-replay.exe"
+    run(assembler, "native.cas", NATIVE, replay, ROOT)
+    same(assembler, replay)
+    replay.unlink()
+    print("WINDOWS-AS-LADDER PASS: frozen and current assemblers produced identical tooling", flush=True)
+    pair = pair[0], assembler
     build("compiler/main.zcr", "bin/zincar1.exe", *flags)
-    pair = ROOT / "bin/zincar1.exe", ROOT / "bin/zincar-as.exe"
+    pair = ROOT / "bin/zincar1.exe", assembler
     for tool in pair:
         verify_stack(tool, TOOL_POLICY["live_stack_mib"]())
     build("examples/hello.zcr", "hello.exe")
