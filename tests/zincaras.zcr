@@ -380,6 +380,32 @@ fn main(hp, sp) i64 {
         }
     }
 
+    let boundary = alloc(1024);
+    tst_path(boundary, scratch, "split-data.cas");
+    let split = "_start:\n    mov rax, .g0\n    mov rbx, .str1\n    movzx rcx, byte [rbx]\n    mov [rax], rcx\n    mov rdi, [rax]\n    mov rax, 60\n    syscall\n.data\n.g0:\n    .quad 0\n.str0:\n    .zero 4096\n.str1:\n    .byte 42\n";
+    if (tst_write_str(boundary, split, env) != 0) {
+        tst_bad(st, "cannot write split-data.cas");
+    } else {
+        let image = alloc(1024);
+        tst_path(image, scratch, "split-data.elf");
+        put64(av + 0, zas);
+        put64(av + 8, boundary);
+        put64(av + 16, lflag);
+        put64(av + 24, 0);
+        r = tst_capture(av, env, buf, CAP - 1);
+        if (tst_code(r) != 0 || tst_write_n(image, buf, tst_len(r), env) != 0 || tst_chmod_x(image) != 0) {
+            tst_bad(st, "split-data.cas: assembly failed");
+        } else {
+            put64(av + 0, image);
+            put64(av + 8, 0);
+            if (tst_run_quiet(av, env) == 42) {
+                tst_ok(st, "read-only tail crossing a page before writable globals");
+            } else {
+                tst_bad(st, "split-data.cas: expected to read the final string and update the writable global");
+            }
+        }
+    }
+
     let hbin = alloc(1024);
     tst_path(hbin, scratch, "hello.elf");
     put64(av + 0, zas);
