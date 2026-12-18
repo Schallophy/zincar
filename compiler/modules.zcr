@@ -114,9 +114,11 @@ fn mod_headers(h, p, map, count) {
         if (depth == 0 && i + 2 < count && mod_word(t, "module")) {
             let name = mod_token(p, i + 1);
             let end = mod_token(p, i + 2);
-            if (tk_kind(name) == 3 && mod_op(end, ";")) {
+            let explicit = mod_op(end, ";");
+            if (tk_kind(name) == 3 &&
+                (explicit || (tk_line(t) == tk_line(name) && tk_line(end) > tk_line(name)))) {
                 let path = mod_path(map, t);
-                if (tk_line(t) != tk_line(end) || mod_edge(map, 0, path) == 0) {
+                if ((explicit && tk_line(t) != tk_line(end)) || mod_edge(map, 0, path) == 0) {
                     mod_error(p, t, "module declaration requires an imported file and its own line");
                 }
                 if (mod_word(name, "self") || mod_by_name(head, name) != 0 ||
@@ -134,8 +136,8 @@ fn mod_headers(h, p, map, count) {
                 head = m;
                 put64(t, 0);
                 put64(name, 0);
-                put64(end, 0);
-                i = i + 2;
+                if (explicit) { put64(end, 0); }
+                i = i + 1 + explicit;
             }
         }
     }

@@ -10,6 +10,7 @@ Grammar (v0.1, the full version is in spec/v0.md):
     block    := "{" stmt* "}"
     stmt     := "let" IDENT "=" expr ";"
               | "var" IDENT "=" expr ";"
+              | IDENT ":=" expr ";"
               | IDENT "=" expr ";"
               | "if" "(" expr ")" block ["else" (block | stmt)]
               | "while" "(" expr ")" block
@@ -165,6 +166,15 @@ class Parser:
             return (N.Break if tok.text == "break" else N.Continue)(tok.line)
         if tok.is_op("{"):
             return self.parse_block()
+
+        if tok.kind == "ident" and self.peek(1).is_op(":") and self.peek(2).is_op("="):
+            name = self.next()
+            colon, eq = self.next(), self.next()
+            if colon.line != eq.line or colon.col + 1 != eq.col:
+                raise ParseError("write := without whitespace between : and =", colon.line, colon.col)
+            value = self.parse_expr()
+            self.expect_op(";", "(end of bind statement)")
+            return N.Let(name.text, value, mutable=True, line=name.line)
 
         # Assignment versus expression statement: IDENT "=" but "==" is a separate token, no misdetection
         if tok.kind == "ident" and self.peek(1).is_op("="):
