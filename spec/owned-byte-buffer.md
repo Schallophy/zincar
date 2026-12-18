@@ -70,6 +70,25 @@ successful operations such as `bytes_clear`. The private owner state is
 stack-backed, and a borrow passes only an internal address, with no extra
 allocation or byte copy.
 
+## Handing storage to another owner
+
+`bytes_take(dst, src)` replaces the storage of a named destination with
+the storage of a distinct local source. A helper may receive the destination
+as `mut owned_bytes`, build bytes in a local source, then pass the storage
+back without moving the payload. The source cannot be a borrowed buffer or
+the same binding as the destination. Neither owner can have a live borrow
+or have been released.
+
+The operation keeps both capacity limits. It returns `-34` and changes
+neither buffer if the source **capacity**, not only its length, exceeds the
+destination's ceiling. Otherwise it releases the old destination storage,
+transfers the mapping and its length/capacity, resets the source to an empty
+reusable owner, and returns zero. Taking from an empty owner replaces the
+destination with that owner's empty storage. No allocation or payload copy
+is performed. Automatic cleanup still applies to both owners; the mapping
+is released by its new owner alone. This does not introduce general
+by-value owner returns, assignment, or a new `Text` type.
+
 ## Call-scoped read-only view
 
 Use `bytes_view(buffer)` only as an immediate argument to a known safe helper

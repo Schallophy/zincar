@@ -6,6 +6,7 @@ const OWN_BYTE_TAG = -301;
 const OWN_FILE_TAG = -304;
 const OWN_BYTE_RELEASED = -302;
 const OWN_BYTE_BORROWED = -303;
+const OWN_BYTES_TAKE = 19;
 const OWN_BYTE_MAX = 9223372036854775807;
 
 fn owner_op(p, n) {
@@ -27,13 +28,14 @@ fn owner_op(p, n) {
     if (name_is(p, n, "file_write", 10)) { return 16; }
     if (name_is(p, n, "file_write_all", 14)) { return 17; }
     if (name_is(p, n, "file_close_checked", 18)) { return 18; }
+    if (name_is(p, n, "bytes_take", 10)) { return OWN_BYTES_TAKE; }
     return 0;
 }
 
 fn owner_arity(op) {
     if (op == 1) { return 0; }
     if (op == 6) { return 3; }
-    if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12 || (op >= 14 && op <= 17)) { return 2; }
+    if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12 || (op >= 14 && op <= 17) || op == OWN_BYTES_TAKE) { return 2; }
     return 1;
 }
 
@@ -303,10 +305,32 @@ fn owner_copy_to(g, ptr, pr, res, done, failed) {
     return 0;
 }
 
+// Transfer the mapping, not a pointer value visible to user code. The first
+// owner is already exclusively borrowed by this intrinsic. The second must
+// be a distinct local owner, not another caller's borrowed buffer.
+fn owner_take(g, e, dst, failed, done) {
+    let line = n_line(e);
+    let src = get64(owner_named(g, n_kid(e, 1), line) + 56);
+    if (get64(src + 16) == OWN_BYTE_BORROWED) {
+        g_fail(g, line, "bytes_take source must be a local owner, not a borrowed buffer");
+    }
+    sc_guard(g, owner_load(g, src, 2), 13, owner_load(g, dst, 3), failed);
+
+    owner_dispose(g, dst);
+    for (var i = 0; i < 3; i = i + 1) {
+        owner_store(g, dst, i, owner_load(g, src, i));
+        owner_store(g, src, i, owner_zero(g));
+    }
+    emit_jump(g, done);
+    return 0;
+}
+
 fn owner_args(g, e, op, ptr, res) {
     let done = new_lab(g);
     let failed = new_lab(g);
-    if (op == 3) {
+    if (op == OWN_BYTES_TAKE) {
+        owner_take(g, e, ptr, failed, done);
+    } else if (op == 3) {
         let need = owner_integer(g, n_kid(e, 1), "owned bytes capacity must be integer");
         sc_guard(g, need, 11, owner_zero(g), failed);
         owner_reserve(g, ptr, need, res, done);
@@ -326,7 +350,7 @@ fn owner_args(g, e, op, ptr, res) {
 
 fn gen_owner_call(g, e, op) {
     let line = n_line(e);
-    if (op >= 10) { return gen_file_call(g, e, op); }
+    if (op >= 10 && op < OWN_BYTES_TAKE) { return gen_file_call(g, e, op); }
     if (op == 1) { g_fail(g, line, "declare owned bytes with let name = owned_bytes([limit])"); }
     if (op == 8) { g_fail(g, line, "bytes_release must be a direct statement"); }
     if (n_kids(e) != owner_arity(op)) { g_fail(g, line, "owned-byte operation argument count mismatch"); }
