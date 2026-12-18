@@ -32,12 +32,12 @@ primitive outside an explicit unsafe context are all rejected under
 `--safe` and `--safe --opt`. The raw operation already gives an actionable
 `unsafe { ... }` hint.
 
+A missing import reports the importing source and the one-based byte column
+of the opening quote, with the unresolved file named after the error. The
+harness requires the importing line and byte column in both checked modes.
+
 ## Gaps to improve, not pinned as desired behavior
 
-- A missing import currently reports `absent.zcr:1: error: cannot read file`
-  rather than pointing to line 2 of the importing source. The probe prints
-  the observed diagnostic and requires rejection and the missing name; it
-  deliberately allows the source location to improve.
 - Undefined assignment names could suggest an existing similarly named
   binding when unambiguous, or `:=` when a declaration is intended.
   Same-line parsing errors could suggest a line break as well as `;`.
