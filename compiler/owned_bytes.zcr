@@ -4,9 +4,21 @@
 // metadata; none of the private state can be read directly as an expression.
 const OWN_BYTE_TAG = -301;
 const OWN_FILE_TAG = -304;
+const OWN_TEXT_TAG = -305;
 const OWN_BYTE_RELEASED = -302;
 const OWN_BYTE_BORROWED = -303;
+const OWN_BYTES_TAKE = 19;
+const OWN_TEXT_INIT = 20;
+const OWN_TEXT_LEN = 21;
+const OWN_TEXT_APPEND = 22;
+const OWN_TEXT_SWAP = 23;
 const OWN_BYTE_MAX = 9223372036854775807;
+
+fn owned_result_tag(rt) {
+    if (rt == OWNED_BYTES_RESULT) { return OWN_BYTE_TAG; }
+    if (rt == OWNED_TEXT_RESULT) { return OWN_TEXT_TAG; }
+    return 0;
+}
 
 fn owner_op(p, n) {
     if (name_is(p, n, "owned_bytes", 11)) { return 1; }
@@ -27,13 +39,18 @@ fn owner_op(p, n) {
     if (name_is(p, n, "file_write", 10)) { return 16; }
     if (name_is(p, n, "file_write_all", 14)) { return 17; }
     if (name_is(p, n, "file_close_checked", 18)) { return 18; }
+    if (name_is(p, n, "bytes_take", 10)) { return OWN_BYTES_TAKE; }
+    if (name_is(p, n, "text", 4)) { return OWN_TEXT_INIT; }
+    if (name_is(p, n, "text_len", 8)) { return OWN_TEXT_LEN; }
+    if (name_is(p, n, "text_append", 11)) { return OWN_TEXT_APPEND; }
+    if (name_is(p, n, "text_swap_bytes", 15)) { return OWN_TEXT_SWAP; }
     return 0;
 }
 
 fn owner_arity(op) {
-    if (op == 1) { return 0; }
+    if (op == 1 || op == OWN_TEXT_INIT) { return 0; }
     if (op == 6) { return 3; }
-    if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12 || (op >= 14 && op <= 17)) { return 2; }
+    if (op == 3 || op == 4 || op == 5 || op == 9 || op == 12 || (op >= 14 && op <= 17) || op == OWN_BYTES_TAKE || op == OWN_TEXT_APPEND || op == OWN_TEXT_SWAP) { return 2; }
     return 1;
 }
 
@@ -70,7 +87,7 @@ fn owner_outer(g, line) {
     return 0;
 }
 
-fn gen_owner_init(g, s, call) {
+fn gen_owner_init(g, s, call, op) {
     let line = n_line(s);
     owner_outer(g, line);
     if (n_kids(call) > 1 || n_extra(s) || n_blob(s)) {
@@ -88,12 +105,55 @@ fn gen_owner_init(g, s, call) {
         }
         limit = n_extra(arg);
     }
+    let ptr = owner_init_slot(g, limit);
+    let tag = b2(op == OWN_TEXT_INIT, OWN_TEXT_TAG, OWN_BYTE_TAG);
+    return owner_bind_storage(g, s, ptr, tag);
+}
+
+fn owner_init_slot(g, limit) {
     let slot = record_slot(g, 32);
     let ptr = owner_state(g, VT(slot), VN(slot), 0);
     for (var i = 0; i < 3; i = i + 1) { owner_store(g, ptr, i, owner_zero(g)); }
     owner_store(g, ptr, 3, vnew(g, 0, limit));
-    declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, OWN_BYTE_TAG, ptr);
-    owner_register(g, ptr, h, -1, line);
+    return ptr;
+}
+
+fn owner_bind_storage(g, s, ptr, tag) {
+    declare(g, n_name(s), n_namelen(s), 0, 0, 0, 0, tag, ptr);
+    owner_register(g, ptr, get64(g + DEFER_HEAD), -1, n_line(s));
+    return 0;
+}
+
+fn gen_owner_result_binding(g, s, expr, tag) {
+    let line = n_line(s);
+    owner_outer(g, line);
+    if (n_extra(s) || n_blob(s)) {
+        g_fail(g, line, "bind an owned byte result with let name = call(...)");
+    }
+    let h = get64(g + DEFER_HEAD);
+    if (h && get64(h + 24) >= 0) {
+        g_fail(g, line, "bind owned byte results before registering defer");
+    }
+    let slot = gen_call_sret(g, expr, line, 32);
+    let src = owner_state(g, VT(slot), VN(slot), 0);
+    return owner_bind_storage(g, s, src, tag);
+}
+
+fn gen_owner_return(g, expr, line, tag) {
+    owner_move_result(g, expr, line, tag, vnew(g, 2, 0), 0);
+    return route_return(g, vnew(g, 0, 0));
+}
+
+fn owner_move_result(g, expr, line, tag, dst, offset) {
+    if (!expr || n_kind(expr) != 15) { g_fail(g, line, "return a named local owned byte buffer"); }
+    let src = get64(owner_named_tag(g, expr, line, tag) + 56);
+    if (get64(src + 16) == OWN_BYTE_BORROWED) {
+        g_fail(g, line, "cannot return a borrowed byte buffer");
+    }
+    for (var i = 0; i < 4; i = i + 1) {
+        emit_store(g, dst, offset + i * 8, owner_load(g, src, i), 8);
+        if (i < 3) { owner_store(g, src, i, owner_zero(g)); }
+    }
     return 0;
 }
 
@@ -109,10 +169,13 @@ fn owner_register(g, ptr, h, kind, line) {
     return 0;
 }
 
-fn owner_named(g, e, line) {
+fn owner_named(g, e, line) { return owner_named_tag(g, e, line, OWN_BYTE_TAG); }
+
+fn owner_named_tag(g, e, line, tag) {
     if (n_kind(e) != 15) { g_fail(g, line, "expected a named local owned byte buffer"); }
     let b = find_var_raw(g, n_name(e), n_namelen(e));
-    if (!b || get64(b + 48) != OWN_BYTE_TAG) {
+    if (!b || get64(b + 48) != tag) {
+        if (tag == OWN_TEXT_TAG) { g_fail(g, line, "expected a named Text owner"); }
         g_fail(g, line, "expected a named local owned byte buffer");
     }
     reject_active_borrow(g, b, line);
@@ -127,7 +190,8 @@ fn owner_named(g, e, line) {
 fn gen_owned_bytes_view(g, a) {
     let line = n_line(a);
     if (n_kids(a) != 1) { g_fail(g, line, "bytes_view expects one named local owner"); }
-    let b = owner_named(g, n_child(a), line);
+    let tag = b2(name_is(n_name(a), n_namelen(a), "text_view", 9), OWN_TEXT_TAG, OWN_BYTE_TAG);
+    let b = owner_named_tag(g, n_child(a), line, tag);
     borrow_push(g, b, line, 1);
     let state = get64(b + 56);
     let addr = owner_load(g, state, 0);
@@ -270,7 +334,9 @@ fn owner_slice(g, a, op) {
     if (op == 4 && ((!tc_is_slice(ty) && !tc_is_arr(ty)) || (ty & 15) != 5)) {
         g_fail(g, n_line(a), "bytes_append requires a byte view or byte array");
     }
-    return gen_slice_as(g, a, n_line(a), 261 | b2(op == 9, SLICE_RW, 0));
+    // Append copies bytes before returning and never publishes their view.
+    if (op == 4) { return gen_slice_checked(g, a, n_line(a), 261, 1); }
+    return gen_slice_as(g, a, n_line(a), 261 | SLICE_RW);
 }
 
 fn owner_append(g, ptr, pr, res, done, failed) {
@@ -301,10 +367,32 @@ fn owner_copy_to(g, ptr, pr, res, done, failed) {
     return 0;
 }
 
+// Transfer the mapping, not a pointer value visible to user code. The first
+// owner is already exclusively borrowed by this intrinsic. The second must
+// be a distinct local owner, not another caller's borrowed buffer.
+fn owner_take(g, e, dst, failed, done) {
+    let line = n_line(e);
+    let src = get64(owner_named(g, n_kid(e, 1), line) + 56);
+    if (get64(src + 16) == OWN_BYTE_BORROWED) {
+        g_fail(g, line, "bytes_take source must be a local owner, not a borrowed buffer");
+    }
+    sc_guard(g, owner_load(g, src, 2), 13, owner_load(g, dst, 3), failed);
+
+    owner_dispose(g, dst);
+    for (var i = 0; i < 3; i = i + 1) {
+        owner_store(g, dst, i, owner_load(g, src, i));
+        owner_store(g, src, i, owner_zero(g));
+    }
+    emit_jump(g, done);
+    return 0;
+}
+
 fn owner_args(g, e, op, ptr, res) {
     let done = new_lab(g);
     let failed = new_lab(g);
-    if (op == 3) {
+    if (op == OWN_BYTES_TAKE) {
+        owner_take(g, e, ptr, failed, done);
+    } else if (op == 3) {
         let need = owner_integer(g, n_kid(e, 1), "owned bytes capacity must be integer");
         sc_guard(g, need, 11, owner_zero(g), failed);
         owner_reserve(g, ptr, need, res, done);
@@ -324,13 +412,15 @@ fn owner_args(g, e, op, ptr, res) {
 
 fn gen_owner_call(g, e, op) {
     let line = n_line(e);
-    if (op >= 10) { return gen_file_call(g, e, op); }
+    if (op >= 10 && op < OWN_BYTES_TAKE) { return gen_file_call(g, e, op); }
     if (op == 1) { g_fail(g, line, "declare owned bytes with let name = owned_bytes([limit])"); }
+    if (op == OWN_TEXT_INIT) { g_fail(g, line, "declare Text with let name = text([limit])"); }
     if (op == 8) { g_fail(g, line, "bytes_release must be a direct statement"); }
     if (n_kids(e) != owner_arity(op)) { g_fail(g, line, "owned-byte operation argument count mismatch"); }
-    let b = owner_named(g, n_kid(e, 0), line);
+    let tag = b2(op >= OWN_TEXT_LEN, OWN_TEXT_TAG, OWN_BYTE_TAG);
+    let b = owner_named_tag(g, n_kid(e, 0), line, tag);
     let ptr = get64(b + 56);
-    if (op == 2) {
+    if (op == 2 || op == OWN_TEXT_LEN) {
         return owner_load(g, ptr, 1);
     }
     if (op == 7) {
@@ -343,7 +433,161 @@ fn gen_owner_call(g, e, op) {
     // owner_args consumes this explicit name once, before its remaining
     // source arguments. Subsequent occurrences (including reads) are invalid.
     borrow_push(g, b, line, 0);
-    owner_args(g, e, op, ptr, res);
+    if (op == OWN_TEXT_APPEND) { text_append_checked(g, e, ptr, res); }
+    else if (op == OWN_TEXT_SWAP) { text_swap_checked(g, e, ptr, res); }
+    else { owner_args(g, e, op, ptr, res); }
     borrow_pop(g, mark);
     return vnew(g, 1, res);
+}
+
+// A decoded ASCII literal has no dynamic source to validate. Scan its
+// compiler-owned bytes, including explicit NUL, without emitting a loop.
+fn text_ascii_literal(e) {
+    if (n_kind(e) != 14) { return 0; }
+    let p = n_blob(e);
+    for (var i = 0; i < n_extra(e); i = i + 1) {
+        if (get8(p + i) > 127) { return 0; }
+    }
+    return 1;
+}
+
+// The Text tag can reach this write path or destruction, never the raw-byte
+// write, release or mutable-borrow operations. Validate the entire segment
+// before publishing any bytes to the owner.
+fn text_append_checked(g, e, dst, res) {
+    let a = n_kid(e, 1);
+    var pr = 0;
+    if (is_str_view(a)) { pr = gen_str_view(g, a); }
+    else if (is_argv_view(a)) { pr = gen_argv_view(g, a); }
+    else if (is_bytes_view(a)) { pr = gen_owned_bytes_view(g, a); }
+    else if (n_kind(a) == 14) { pr = gen_read_slice(g, a, n_line(a), 1); }
+    else { pr = owner_slice(g, a, 4); }
+    let done = new_lab(g);
+    let failed = new_lab(g);
+    var invalid = 0;
+    if (!text_ascii_literal(a)) {
+        invalid = new_lab(g);
+        text_validate(g, vp_a(pr), vp_b(pr), invalid);
+    }
+    owner_append(g, dst, pr, res, done, failed);
+    emit_jump(g, done);
+    if (invalid) {
+        emit_label(g, invalid);
+        emit_const(g, res, -84);
+        emit_jump(g, done);
+    }
+    emit_label(g, failed);
+    emit_const(g, res, -34);
+    emit_label(g, done);
+    return 0;
+}
+
+fn text_load(g, base, index) {
+    let t = new_tmp(g);
+    emit_load(g, t, own_bin(g, 1, base, index), 0, 1);
+    return vnew(g, 1, t);
+}
+
+fn text_width(g, lead, width, invalid) {
+    let short = new_lab(g);
+    let mid = new_lab(g);
+    let ready = new_lab(g);
+    sc_guard(g, lead, 11, vnew(g, 0, 194), invalid);
+    sc_guard(g, lead, 12, vnew(g, 0, 223), short);
+    sc_guard(g, lead, 12, vnew(g, 0, 239), mid);
+    sc_guard(g, lead, 13, vnew(g, 0, 244), invalid);
+    emit_const(g, width, 4);
+    emit_jump(g, ready);
+    emit_label(g, mid);
+    emit_const(g, width, 3);
+    emit_jump(g, ready);
+    emit_label(g, short);
+    emit_const(g, width, 2);
+    emit_label(g, ready);
+    return 0;
+}
+
+fn text_special(g, lead, want, diff) {
+    return own_bin(g, 3, own_bin(g, 15, lead, vnew(g, 0, want)), vnew(g, 0, diff));
+}
+
+fn text_second(g, lead, byte, invalid) {
+    // Special second-byte limits reject overlong sequences, surrogate code
+    // points, and scalars outside Unicode. All later bytes use 128..191.
+    let lo = own_bin(g, 1, text_special(g, lead, 224, 32), text_special(g, lead, 240, 16));
+    let hi = own_bin(g, 1, text_special(g, lead, 237, 32), text_special(g, lead, 244, 48));
+    sc_guard(g, byte, 11, own_bin(g, 1, vnew(g, 0, 128), lo), invalid);
+    sc_guard(g, byte, 13, own_bin(g, 2, vnew(g, 0, 191), hi), invalid);
+    return 0;
+}
+
+fn text_continuations(g, base, ix, width, invalid) {
+    let rest = new_tmp(g);
+    let cont = new_lab(g);
+    let done = new_lab(g);
+    emit_binop(g, rest, 2, width, vnew(g, 0, 2));
+    emit_label(g, cont);
+    sc_guard(g, vnew(g, 1, rest), 15, owner_zero(g), done);
+    emit_binop(g, VN(ix), 1, ix, vnew(g, 0, 1));
+    let byte = text_load(g, base, ix);
+    sc_guard(g, byte, 11, vnew(g, 0, 128), invalid);
+    sc_guard(g, byte, 13, vnew(g, 0, 191), invalid);
+    emit_binop(g, rest, 2, vnew(g, 1, rest), vnew(g, 0, 1));
+    emit_jump(g, cont);
+    emit_label(g, done);
+    return 0;
+}
+
+fn text_validate(g, base, len, invalid) {
+    let i = new_tmp(g);
+    let scan = new_lab(g);
+    let step = new_lab(g);
+    let valid = new_lab(g);
+    let ix = vnew(g, 1, i);
+    sc_guard(g, len, 11, owner_zero(g), invalid);
+    emit_const(g, i, 0);
+    emit_label(g, scan);
+    sc_guard(g, ix, 14, len, valid);
+    let lead = text_load(g, base, ix);
+    sc_guard(g, lead, 11, vnew(g, 0, 128), step);
+    let width = new_tmp(g);
+    text_width(g, lead, width, invalid);
+    sc_guard(g, vnew(g, 1, width), 13, own_bin(g, 2, len, ix), invalid);
+    emit_binop(g, i, 1, ix, vnew(g, 0, 1));
+    text_second(g, lead, text_load(g, base, ix), invalid);
+    text_continuations(g, base, ix, vnew(g, 1, width), invalid);
+    emit_label(g, step);
+    emit_binop(g, i, 1, ix, vnew(g, 0, 1));
+    emit_jump(g, scan);
+    emit_label(g, valid);
+    return 0;
+}
+
+// After validating the incoming bytes we can exchange mappings. The old
+// text becomes ordinary bytes, available for the next refill.
+fn text_swap_checked(g, e, dst, res) {
+    let line = n_line(e);
+    let src = get64(owner_named(g, n_kid(e, 1), line) + 56);
+    if (get64(src + 16) == OWN_BYTE_BORROWED) {
+        g_fail(g, line, "text_swap_bytes source must be a local owned byte buffer");
+    }
+    let failed = new_lab(g);
+    let invalid = new_lab(g);
+    let done = new_lab(g);
+    sc_guard(g, owner_load(g, src, 2), 13, owner_load(g, dst, 3), failed);
+    sc_guard(g, owner_load(g, dst, 2), 13, owner_load(g, src, 3), failed);
+    text_validate(g, owner_load(g, src, 0), owner_load(g, src, 1), invalid);
+    for (var i = 0; i < 3; i = i + 1) {
+        let old = owner_load(g, dst, i);
+        owner_store(g, dst, i, owner_load(g, src, i));
+        owner_store(g, src, i, old);
+    }
+    emit_jump(g, done);
+    emit_label(g, invalid);
+    emit_const(g, res, -84);
+    emit_jump(g, done);
+    emit_label(g, failed);
+    emit_const(g, res, -34);
+    emit_label(g, done);
+    return 0;
 }
