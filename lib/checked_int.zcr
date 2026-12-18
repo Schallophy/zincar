@@ -126,3 +126,42 @@ pub fn truncate_u64_to_i32(value: u64) i32 {
     if (low >= 2147483648) { return low - 4294967296; }
     return low;
 }
+
+// These guards do not evaluate an overflowing expression. Signed division
+// rounds toward zero; multiplication checks use only nonzero divisors and
+// never divide the signed minimum by -1.
+pub fn checked_add_i64(a: i64, b: i64) option::Option<i64> {
+    if (b > 0 && a > 9223372036854775807 - b) { return option::Option<i64>.None(); }
+    if (b < 0 && a < (-9223372036854775807 - 1) - b) { return option::Option<i64>.None(); }
+    return option::Option<i64>.Some(a + b);
+}
+
+pub fn checked_sub_i64(a: i64, b: i64) option::Option<i64> {
+    if (b > 0 && a < (-9223372036854775807 - 1) + b) { return option::Option<i64>.None(); }
+    if (b < 0 && a > 9223372036854775807 + b) { return option::Option<i64>.None(); }
+    return option::Option<i64>.Some(a - b);
+}
+
+pub fn checked_mul_i64(a: i64, b: i64) option::Option<i64> {
+    if (a == 0 || b == 0) { return option::Option<i64>.Some(0); }
+    let min: i64 = -9223372036854775807 - 1;
+    let max: i64 = 9223372036854775807;
+    if (a > 0) {
+        if (b > 0) {
+            if (a > max / b) { return option::Option<i64>.None(); }
+        } else {
+            if (b < min / a) { return option::Option<i64>.None(); }
+        }
+    } else {
+        if (b > 0) {
+            if (a < min / b) { return option::Option<i64>.None(); }
+        } else {
+            if (a < max / b) { return option::Option<i64>.None(); }
+        }
+    }
+    return option::Option<i64>.Some(a * b);
+}
+
+pub fn wrapping_add_i64(a: i64, b: i64) i64 { return a + b; }
+pub fn wrapping_sub_i64(a: i64, b: i64) i64 { return a - b; }
+pub fn wrapping_mul_i64(a: i64, b: i64) i64 { return a * b; }
