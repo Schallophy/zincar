@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BOOT = runpy.run_path(str(ROOT / "tools/bootstrap.py"))
 AUDIT = runpy.run_path(str(ROOT / "tools/anchor_audit.py"))
 PY = [sys.executable, "-I", "-B", "-S", "-X", "utf8"]
-TARGETS = {"linux-x86_64", "macos-aarch64", "windows-x86_64"}
+TARGETS = {"linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"}
 GATES = ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py")
 OLD = "2026.12.16-af4dba5"
 DYNAMIC = "2026.12.17-4a819fd"
@@ -303,12 +303,22 @@ def cold(sources, target, result=None):
     return BOOT["cold_bootstrap"](target, source_root=sources, result=result)
 
 
-def verify(artifact, sources, target, expected, compare):
+def verify(artifact, sources, target, expected, compare, *, result=None):
     if not DIGEST.fullmatch(expected):
         raise ValueError("supply an authoritative lowercase SHA-256 manifest pin")
+    if result is not None and (result.is_relative_to(sources) or os.path.lexists(result)):
+        raise ValueError("current pair needs a new directory outside the source checkout")
     if not os.path.lexists(artifact):
         print("Frozen artifact missing; using the normal source-only cold bootstrap", flush=True)
-        return cold(sources, target)
+        if result is None:
+            return cold(sources, target)
+        with tempfile.TemporaryDirectory(prefix="zincar-current-", dir=result.parent) as tmp:
+            private = Path(tmp) / "pair"
+            private.mkdir(mode=0o700)
+            code = cold(sources, target, result=private)
+            if code == 0:
+                finish_current(private, result)
+            return code
     started = perf_counter()
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp).resolve()
@@ -337,7 +347,29 @@ def verify(artifact, sources, target, expected, compare):
                 if (receipt / name).read_bytes() != (check / name).read_bytes():
                     raise ValueError(f"fast/cold current {name} bytes differ")
             print("FAST/COLD EXACT MATCH: current compiler and assembler", flush=True)
+        if result is not None:
+            finish_current(receipt, result)
     return 0
+
+
+def finish_current(receipt, result):
+    """Publish both validated files, or leave the requested path untouched."""
+    with tempfile.TemporaryDirectory(prefix="zincar-publish-", dir=result.parent) as tmp:
+        staged = Path(tmp) / "pair"
+        staged.mkdir(mode=0o700)
+        for name in ("compiler", "assembler"):
+            out = staged / name
+            out.write_bytes(read_regular(receipt / name, MAX_TOOL))
+            out.chmod(0o700)
+        # mkdir is exclusive. Do not replace an existing output, even an
+        # empty directory created concurrently. CI always uses private paths.
+        result.mkdir(mode=0o700)
+        try:
+            for name in ("compiler", "assembler"):
+                (staged / name).replace(result / name)
+        except BaseException:
+            shutil.rmtree(result)
+            raise
 
 
 def main(argv):
@@ -352,9 +384,15 @@ def main(argv):
         if name == "verify":
             sub.add_argument("--manifest-sha256", required=True)
             sub.add_argument("--compare-cold", action="store_true")
+            sub.add_argument("--result", type=Path,
+                             help="new directory for the verified current compiler and assembler")
     args = parser.parse_args(argv)
     if target not in TARGETS:
-        raise ValueError("anchor artifact mode requires one of the three native CI hosts")
+        raise ValueError("anchor artifact mode requires a supported native CI host")
+    if target == "macos-x86_64":
+        native_intel = runpy.run_path(str(ROOT / "tests/macho_intel_gate.py"))["native_intel"]
+        if not native_intel():
+            raise ValueError("anchor artifact mode requires untranslated Intel macOS")
     sources = args.source_root.resolve(strict=True)
     artifact = args.artifact.parent.resolve() / args.artifact.name
     if args.command == "produce":
@@ -362,7 +400,10 @@ def main(argv):
             raise ValueError(f"refusing to replace artifact: {artifact}")
         produce(artifact, sources, target)
         return 0
-    return verify(artifact, sources, target, args.manifest_sha256, args.compare_cold)
+    result = (args.result.parent.resolve(strict=True) / args.result.name
+              if args.result is not None else None)
+    return verify(artifact, sources, target, args.manifest_sha256, args.compare_cold,
+                  result=result)
 
 
 if __name__ == "__main__":

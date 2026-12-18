@@ -84,6 +84,44 @@ class ArtifactTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "regular artifact entry"):
             MODE["metadata"](alias, TARGET, SOURCE, self.pin)
 
+    def test_current_pair_is_published_together_or_not_at_all(self):
+        receipt = self.root / "receipt"
+        receipt.mkdir()
+        (receipt / "compiler").write_bytes(b"new compiler")
+        result = self.root / "current"
+        with self.assertRaises(FileNotFoundError):
+            MODE["finish_current"](receipt, result)
+        self.assertFalse(result.exists())
+        (receipt / "assembler").write_bytes(b"new assembler")
+        MODE["finish_current"](receipt, result)
+        self.assertEqual({p.name: p.read_bytes() for p in result.iterdir()},
+                         {"compiler": b"new compiler", "assembler": b"new assembler"})
+        (receipt / "compiler").write_bytes(b"different")
+        with self.assertRaises(FileExistsError):
+            MODE["finish_current"](receipt, result)
+        self.assertEqual((result / "compiler").read_bytes(), b"new compiler")
+
+    def test_missing_artifact_exports_only_successful_cold_pair(self):
+        result = self.root / "current"
+
+        def cold(sources, target, *, result):
+            self.assertEqual((sources, target), (ROOT, TARGET))
+            self.assertTrue(result.is_dir())
+            (result / "compiler").write_bytes(b"compiler")
+            (result / "assembler").write_bytes(b"assembler")
+            return 0
+
+        method = MODE["verify"]
+        with mock.patch.dict(method.__globals__, {"cold": mock.Mock(return_value=1)}):
+            self.assertEqual(method(self.root / "missing", ROOT, TARGET, self.pin, False,
+                                    result=result), 1)
+        self.assertFalse(result.exists())
+        with mock.patch.dict(method.__globals__, {"cold": cold}):
+            self.assertEqual(method(self.root / "missing", ROOT, TARGET, self.pin, False,
+                                    result=result), 0)
+        self.assertEqual((result / "compiler").read_bytes(), b"compiler")
+        self.assertEqual((result / "assembler").read_bytes(), b"assembler")
+
     def test_only_missing_artifact_falls_back(self):
         method = MODE["verify"]
         with mock.patch.dict(method.__globals__, {
