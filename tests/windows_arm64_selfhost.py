@@ -40,12 +40,14 @@ def native(out):
         check_pe(exe.read_bytes(), True)
     runtime = RUNTIME.read_text(encoding="utf-8")
 
-    def compile_with(host, src, exe):
+    def compile_with(host, src, exe, *, file_io=True):
         asm = run([host, src, TARGET, "--emit=coff-asm",
                    "--source-cwd=" + ROOT.as_posix(),
                    "--stdlib-root=" + (ROOT / "lib").as_posix()])
         link(asm.decode("ascii") + runtime, exe, stack=32 * 1024**2)
-        check_pe(exe.read_bytes(), True)
+        # The tiny no-I/O sample need not import CreateFileW. Compiler,
+        # assembler and separate AOT fixture must pass the full import check.
+        check_pe(exe.read_bytes(), generated=file_io)
         return asm
 
     with tempfile.TemporaryDirectory(prefix="native Zincar ARM64 ") as d:
@@ -71,8 +73,20 @@ def native(out):
         example = work / "check.zcr"
         example.write_text("fn main() i64 { return 42; }\n", encoding="ascii")
         exe = work / "check.exe"
-        compile_with(gen3, example, exe)
+        compile_with(gen3, example, exe, file_io=False)
         assert not run([exe], expected=42, cwd=work)
+
+        io_exe = work / "io.exe"
+        compile_with(gen3, "tests/fixtures/windows-arm64-aot.zcr", io_exe)
+        output = work / "文件 with spaces.txt"
+        append = work / "append.txt"
+        scratch = work / "delete.txt"
+        p = subprocess.run([io_exe, "", "测试", output, append, scratch],
+                           cwd=work, capture_output=True, timeout=30)
+        assert (p.returncode, p.stdout, p.stderr) == (42, b"firstsecond", b"arm64 ready"), p
+        assert output.read_bytes() == b"firstsecond"
+        assert append.read_bytes() == b"append"
+        assert not scratch.exists()
 
     print("WINDOWS ARM64 SELFHOST PASS: native generations, assembler and executable")
 
