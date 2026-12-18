@@ -1,0 +1,111 @@
+// Pure lexical operations over bytes. No C strings, filesystem or allocation.
+module path_bytes;
+
+pub enum Style { Posix(), Windows() }
+// Span is an offset and length in the caller's original bytes, not a view.
+pub enum Part { Span(i64, i64), None(), Invalid() }
+
+struct Bounds { first: i64, last: i64 }
+
+fn windows(style: self::Style) bool {
+    match (style) {
+        case Posix() { return false; }
+        case Windows() { return true; }
+    }
+    return false;
+}
+
+fn separator(b: u8, win: bool) bool { return b == 47 || (win && b == 92); }
+
+fn drive(src: scoped []u8) bool {
+    if (len(src) < 2 || src[1] != 58) { return false; }
+    let b = src[0];
+    return (b >= 65 && b <= 90) || (b >= 97 && b <= 122);
+}
+
+// Bytes before a possible basename (drive or complete UNC share). A single
+// initial separator needs no special prefix length; basename scans it.
+fn head(src: scoped []u8, win: bool) i64 {
+    let n = len(src);
+    for (var i = 0; i < n; i = i + 1) {
+        if (src[i] == 0) { return -22; }
+    }
+    if (!win) { return 0; }
+    if (self::drive(src)) { return 2; }
+    if (n < 2 || !self::separator(src[0], win) || !self::separator(src[1], win)) {
+        return 0;
+    }
+
+    var server_end = 2;
+    while (server_end < n && !self::separator(src[server_end], win)) {
+        server_end = server_end + 1;
+    }
+    if (server_end == 2 || server_end == n) { return -22; }
+    // Device namespaces use a one-byte server token, not a UNC server.
+    if (server_end == 3 && (src[2] == 46 || src[2] == 63)) { return -22; }
+    let share_start = server_end + 1;
+    var share_end = share_start;
+    while (share_end < n && !self::separator(src[share_end], win)) {
+        share_end = share_end + 1;
+    }
+    if (share_end == share_start) { return -22; }
+    return share_end;
+}
+
+fn bounds(src: scoped []u8, win: bool) self::Bounds {
+    let prefix = self::head(src, win);
+    if (prefix < 0) { return self::Bounds { first: -1, last: 0 }; }
+    var last = len(src);
+    while (last > prefix && self::separator(src[last - 1], win)) { last = last - 1; }
+    var first = last;
+    while (first > prefix && !self::separator(src[first - 1], win)) { first = first - 1; }
+    return self::Bounds { first: first, last: last };
+}
+
+pub fn basename(style: self::Style, src: scoped []u8) self::Part {
+    let b = self::bounds(src, self::windows(style));
+    if (b.first < 0) { return self::Part.Invalid(); }
+    if (b.first == b.last) { return self::Part.None(); }
+    return self::Part.Span(b.first, b.last - b.first);
+}
+
+pub fn extension(style: self::Style, src: scoped []u8) self::Part {
+    let b = self::bounds(src, self::windows(style));
+    if (b.first < 0) { return self::Part.Invalid(); }
+    var seen_name_byte = false;
+    var dot = -1;
+    for (var i = b.first; i < b.last; i = i + 1) {
+        if (src[i] != 46) { seen_name_byte = true; }
+        else if (seen_name_byte) { dot = i; }
+    }
+    if (dot < 0) { return self::Part.None(); }
+    return self::Part.Span(dot + 1, b.last - dot - 1);
+}
+
+// Join spelling, not paths on disk. Never replace a nonempty left operand
+// with an anchored right operand. All validation precedes the first write.
+pub fn join(style: self::Style, out: []mut u8, left: scoped []u8, right: scoped []u8) i64 {
+    let win = self::windows(style);
+    let na = len(left);
+    let nb = len(right);
+    let left_head = self::head(left, win);
+    let right_head = self::head(right, win);
+    if (left_head < 0 || right_head < 0) { return -22; }
+    if (na > 0 && nb > 0 && (right_head != 0 || self::separator(right[0], win))) { return -22; }
+
+    var extra = 0;
+    if (na > 0 && nb > 0 && !self::separator(left[na - 1], win)) {
+        if (!(win && na == 2 && left_head == 2)) { extra = 1; }
+    }
+    let cap = len(out);
+    if (na > cap || extra > cap - na || nb > cap - na - extra) { return -34; }
+    if (slice_overlaps(out, left) || slice_overlaps(out, right)) { return -22; }
+
+    slice_copy(out, 0, left, 0, na);
+    if (extra != 0) {
+        if (win) { out[na] = 92; }
+        else { out[na] = 47; }
+    }
+    slice_copy(out, na + extra, right, 0, nb);
+    return na + extra + nb;
+}

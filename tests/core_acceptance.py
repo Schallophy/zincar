@@ -44,6 +44,7 @@ OWNED_VIEW = FIXTURES / "owned-bytes-view.zcr"
 OWNED_FILE_WRITE = FIXTURES / "owned-file-write.zcr"
 FILE_BORROW = FIXTURES / "file-borrow.zcr"
 DIRECTORY_OPEN = FIXTURES / "directory-open.zcr"
+PATH_BYTES = FIXTURES / "path-bytes.zcr"
 LINE_FILTER = LINE_READER_EXAMPLES / "line-filter.zcr"
 ARGS = FIXTURES / "startup-args.zcr"
 ARGS_MANY = FIXTURES / "startup-args-many.zcr"
@@ -58,11 +59,13 @@ def windows_sources():
     return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
-            FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW, DIRECTORY_OPEN,
+            FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"),
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,
+            Path("tests/fixtures/time_wall_now.zcr"), Path("tests/fixtures/time_wall_fake.zcr"),
+            Path("tests/fixtures/time_fake_wall_clock.zcr"), Path("tests/fixtures/time_wall_decode.zcr"),
             FIXTURES / "line-reader.zcr", LINE_FILTER,
             LINE_READER_EXAMPLES / "jsonl-transform.zcr",
             GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE)
@@ -234,12 +237,18 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             compiler = root / ".build/test/zincar1"
         exercise("time_timestamp.py")(compiler, root, target, work, UTC_TIMESTAMP, build=build, env=env)
         passed("std-time-timestamp (native and interpreted, default and opt)")
+        exercise("time_wall.py")(compiler, root, target, work, build=build, env=env,
+                                 relative_output=(lambda p: checkout_output(root, p)) if windows else (lambda p: p))
+        passed("std-wall-time")
         exercise("argv_view.py")(compiler, root, target, work, build=build,
                                  cli=cli if source_installed else None, env=env)
         passed("scoped-argv-bytes")
         exercise("str_view.py")(compiler, root, target, work, build=build,
                                 cli=cli if source_installed else None, env=env)
         passed("scoped-str-bytes")
+        exercise("path_bytes.py")(compiler, root, target, PATH_BYTES, work, build=build,
+                                  cli=cli if source_installed else None, env=env)
+        passed("safe-path-bytes")
         exercise("raw_handle_authority.py")(compiler, root, target, env=env)
         passed("raw-handle-authority")
         exercise("owned_file.py")(compiler, root, target, env=env)

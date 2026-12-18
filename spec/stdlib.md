@@ -214,7 +214,8 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/vec.zcr` | 140 | fixed-capacity i64 vector on a region |
 | `lib/strbuf.zcr` | 217 | bounded string builder (decimal / hex / bool) |
 | `lib/map.zcr` | 272 | string -> i64 open-addressing map |
-| `lib/path.zcr` | 130 | join / dir / base / ext / absolute checks |
+| `lib/path.zcr` | 130 | legacy join / dir / base / ext / absolute checks |
+| `lib/path_bytes.zcr` | 111 | checked lexical POSIX/Windows byte paths |
 | `lib/env.zcr` | 96 | environment: count / get / has; borrowed and read-only |
 | `lib/writer.zcr` | 176 | buffered output into a caller-owned []u8 block |
 | `lib/proc.zcr` | 31 | process helpers |
@@ -405,6 +406,55 @@ covers a regular file, a directory, a missing path and nanoseconds.
 The primitive is the first **normalized** entry in the syscall table: one IR name, while each
 backend copies the four fields out of its own target structure (Linux `stat`, Darwin
 `stat64`).
+
+### Checked lexical path bytes
+
+Import [`lib/path_bytes.zcr`](../lib/path_bytes.zcr) by path. Its
+`basename(style, input)` and `extension(style, input)` return a scalar
+`Part.Span(offset, length)` into the input, `Part.None()` if absent, or
+`Part.Invalid()` for rejected bytes/prefixes. No view escapes. The
+`join(style, out, left, right)` API writes only path bytes (no NUL
+terminator) into a caller-owned writable buffer and returns their count.
+The caller can pass a scoped text view such as `str_view(args::get(i))`
+as input. No function opens files, allocates, changes working directory,
+or converts path bytes into a `str`. All three operations reject embedded NUL in the supplied bytes.
+
+| Rule | `Style.Posix()` | `Style.Windows()` |
+| --- | --- | --- |
+| Separators | `/` only; backslash is an ordinary byte | Both `/` and backslash |
+| Inserted join separator | `/` | Backslash, except after a bare drive such as `C:` |
+| Anchored right operand | Leading `/` | A leading separator (including current-drive root), drive-qualified path, or UNC path |
+| Basename root | A separator-only path has no basename | Separator-only root, bare drive, drive root, or a complete UNC share root has no basename |
+
+Trailing separators are ignored for basename/extension. Windows
+`C:leaf` is drive-relative, not `C:\leaf`; joining `C:` with `leaf`
+preserves that difference. A UNC prefix begins with two separators and
+must have a nonempty server and share separated by one separator.
+Both separator spellings may be mixed. Incomplete UNC and the device
+prefixes with one-byte server `?` or `.` are rejected. For
+`C:/dir` joined with `leaf`, the inserted separator is a backslash;
+existing bytes are not respelled. Neither style resolves symlinks,
+eliminates `.`/`..`, or collapses repeated separators. This is not a
+containment check or a guarantee that the operating system accepts the path.
+
+An extension excludes the dot and is taken only from the basename.
+Leading dots alone do not start an extension: `.env` and `..cache` have
+none, but `.config.toml` has `toml`. `name.` has an empty extension;
+`.`, `..`, and dot-only names have none. Offsets and lengths count
+bytes; the utilities do not validate text encoding.
+
+An empty join side adds no separator; a nonempty left side does not
+silently disappear when the right side is anchored. Join rejects that case,
+embedded NUL, invalid Windows prefixes, and output overlap with either
+input (`-22`); insufficient output space returns `-34`. Inputs may
+overlap one another. On failure, output is unchanged; on success, the
+untouched tail keeps its contents. For ordinary fixed-buffer use, the
+two input lengths plus room for one separator is a sufficient capacity
+if those lengths fit; a short buffer can be replaced and retried with
+no partial data to undo. This first API is the precise, allocation-free
+layer. An automatically growing path owner can be added separately
+without changing this contract. The legacy `lib/path.zcr` helpers
+retain their existing rules and interfaces.
 
 ## 13. Directory listing (`lib/dir.zcr`)
 
@@ -606,7 +656,8 @@ subject to the compiler's existing target and CI support.
 
 ### UTC timestamps and RFC 3339
 
-The calendar API is separate from `Instant` and does not read a clock.
+The calendar API is separate from `Instant`. `utc_now()` reads the
+current OS realtime clock; the other operations below do not read it.
 Read or provide Unix seconds and nanoseconds as a pair; it is not a count
 of nanoseconds since the epoch. Supported dates span Gregorian years
 0000–9999, with up to nine fractional digits.
@@ -616,6 +667,7 @@ pub struct Timestamp { seconds: i64, nanoseconds: i64 }
 pub enum TimestampResult { Ok(i64, i64), Error(i64, i64) }
 pub enum TimestampFormat { Written(i64), Need(i64), Error(i64) }
 
+pub fn utc_now() TimestampResult;
 pub fn timestamp_from_unix(seconds: i64, nanoseconds: i64) TimestampResult;
 pub fn parse_rfc3339(src: scoped []u8) TimestampResult;
 pub fn format_rfc3339(value: Timestamp, out: []mut u8) TimestampFormat;
@@ -630,6 +682,10 @@ to either formatter. `Error(code, pos)` uses a zero-based byte position
 text/fields, `TIMESTAMP_RANGE` (-34), `RFC3339_PRECISION` (-10001),
 `RFC3339_LEAP_SECOND` (-10002), and `RFC3339_UNKNOWN_OFFSET` (-10003).
 Negative Unix seconds are valid in `Ok`; never interpret them as errors.
+`utc_now()` uses `-1` as the error position, including OS read failures
+and `WALL_CLOCK_UNSUPPORTED` (-95) on experimental targets without this
+clock. The result may repeat or move backward; use monotonic `now()` when
+measuring or enforcing elapsed time.
 
 `Written(n)` returns the byte count, excluding any terminator (none is
 written). `Need(n)` returns the required size and leaves the whole

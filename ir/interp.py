@@ -192,6 +192,7 @@ class Interp:
             "open_append": self._sys_open_append,
             "sleep_ms": self._sys_sleep_ms,
             "open_dir": self._sys_open_dir,
+            "realtime": self._sys_realtime,
         }
 
     # --- syscalls: really executed, not simulated ---
@@ -247,6 +248,19 @@ class Interp:
             return time.monotonic_ns()
         except OSError as e:
             return -e.errno
+
+    def _sys_realtime(self, out: int) -> int:
+        if out == 0:
+            return -14
+        try:
+            seconds, nanos = divmod(time.time_ns(), 1_000_000_000)
+        except OSError as e:
+            return -(e.errno or 5)
+        if not -(1 << 63) <= seconds < 1 << 63:
+            return -75
+        self.mem.write(out, seconds.to_bytes(8, "little", signed=True) +
+                       nanos.to_bytes(8, "little", signed=True))
+        return 0
 
     def _sys_sleep_ms(self, ms: int) -> int:
         if not 0 < ms <= 60_000:
