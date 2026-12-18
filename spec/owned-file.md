@@ -61,6 +61,43 @@ unsafe raw operations is responsible for the associated handle lifetime.
 No transfer, inherited-handle adoption, locking or directory API is
 provided by this slice.
 
+## Propagate errors with `?`
+
+In an ordinary checked function returning the standard `Result<T,i64>`,
+append `?` to a direct File call in an immutable binding. It passes through
+the exact negative errno and runs normal return cleanup:
+
+```zincar
+import "std:result";
+
+fn copy_one_chunk(src: str, dst: str) result::Result<i64,i64> {
+    let input = file_open_read(src)?;
+    let output = file_open_truncate(dst, 384)?;
+    var buffer: [4096]u8 = [];
+    let count = file_read(input, view_mut(buffer))?;
+    let written = file_write_all(output, buffer[0..count])?;
+    let closed = file_close_checked(output)?;
+    return result::Result<i64,i64>.Ok(written);
+}
+```
+
+This example deliberately copies at most one chunk. Use a nonempty buffer
+and repeat until a successful count of zero for a full copy. A zero-length
+buffer instead returns a successful zero without attempting a read, so
+that zero alone does not establish EOF.
+
+The three open functions bind a File only after successful open. If a later
+open fails, earlier live owners still close. `file_read`, `file_write`,
+`file_write_all`, `file_status` and `file_close_checked` bind the original
+nonnegative result as `i64`. A short successful `file_write` is still a short
+successful write; `?` does not retry it or roll back a written prefix.
+Automatic close discards its own errors and never replaces an earlier
+error. Use checked close with `?` when that close error should be returned
+to the caller. Its File is consumed even on failure, and automatic cleanup
+does not retry. The explicit non-`?` forms retain all existing behavior.
+This syntax does not create a first-class `Result<File,E>` or a transferable
+File value.
+
 ## Scoped File parameters
 
 A known ordinary checked helper can take an exclusive call-duration loan:
