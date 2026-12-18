@@ -63,7 +63,8 @@ def windows_sources():
     return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
-            FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
+            FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
+            FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, U64_ORDER, Path("lib/checked_int.zcr"),
             FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-returned-snapshot.zcr",
             FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
@@ -309,7 +310,9 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("safe-path-bytes")
         exercise("raw_handle_authority.py")(compiler, root, target, env=env)
         passed("raw-handle-authority")
-        exercise("owned_file.py")(compiler, root, target, env=env)
+        check_file = runpy.run_path(str(ROOT / "tests/owned_file.py"))
+        check_file["exercise"](compiler, root, target, env=env)
+        check_file["check_try_native"](work, build, env=env)
         passed("owned-file-lifecycle")
         exercise("owned_file_write.py")(compiler, root, target, work, OWNED_FILE_WRITE,
                                         build=build, env=env)
