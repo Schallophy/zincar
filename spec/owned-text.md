@@ -45,6 +45,26 @@ that validates, joins and writes command-line arguments.
   version is limited to ordinary safe non-entry functions and direct
   bindings before `defer`. Automatic cleanup frees each allocation once.
 
+An ordinary safe, concrete, non-entry function may declare a read-only
+parameter `value: Text`. Pass a named owner or an existing read-only Text
+parameter directly, as in `byte_count(message)`. The argument lends
+storage for the call, without moving ownership, allocating or copying
+payload:
+
+```zincar
+fn byte_count(value: Text) i64 {
+    return text_len(value)
+}
+```
+
+The callee may inspect its length, pass it to another read-only Text
+parameter, or lend a byte view to a scoped consumer. Several simultaneous
+read-only arguments can name the same owner. A mutable operation on that
+owner in a later argument is rejected while the loan is active. The
+callee cannot append, swap storage, copy the binding, return the owner or
+its scoped byte view, capture the parameter in a defer, or pass it to FFI.
+The caller can mutate its owner again once the call completes.
+
 This is not yet a general value type for fields, generic containers,
 copying, named text slicing, normalization, or C ABI. A scoped view of
 Text is an ordinary byte view and a byte subrange need not be valid UTF-8.
