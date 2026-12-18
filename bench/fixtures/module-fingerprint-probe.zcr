@@ -1,0 +1,136 @@
+// Observation-only front-end client. No compiler or cache format changes.
+include "../../compiler/parser.zcr";
+include "../../compiler/modules.zcr";
+include "../../compiler/ir.zcr";
+include "../../compiler/loader.zcr";
+
+fn fp_reject(message) {
+    zcr_eprint("fingerprint probe: ");
+    zcr_eprintln(message);
+    zcr_exit(2);
+    return 0;
+}
+
+fn fp_type(code, generic) {
+    if ((code >= 1 && code <= 9) || (generic && code == TYPE_PARAM)) {
+        zcr_print(type_name_of(code));
+    } else {
+        fp_reject("only explicit integer, bool or generic scalar signatures");
+    }
+    return 0;
+}
+
+fn fp_param(first, expr) {
+    var pn = first;
+    var index = 0;
+    while (pn != 0) {
+        if (get64(pn + 24) == get64(expr + 24) &&
+            zcr_strncmp(get64(pn + 16), get64(expr + 16), get64(expr + 24)) == 0) {
+            return index;
+        }
+        pn = get64(pn + 40);
+        index = index + 1;
+    }
+    fp_reject("generic body can only return a parameter");
+    return -1;
+}
+
+fn fp_export(f) {
+    let kind = get64(f);
+    if ((kind != 2 && kind != FN_TEMPLATE) || fn_is_unsafe(f)) {
+        fp_reject("only ordinary safe functions and simple templates are supported exports");
+    }
+    let generic = kind == FN_TEMPLATE;
+    zcr_print("interface ");
+    zcr_write_n(1, get64(f + 16), get64(f + 24));
+    if (generic) { zcr_print(" generic"); }
+    else { zcr_print(" ordinary"); }
+    var pn = get64(f + 32);
+    while (pn != 0) {
+        if (get64(pn + 56) != 0) { fp_reject("parameter mode is unsupported"); }
+        zcr_print(" ");
+        fp_type(get64(pn + 48), generic);
+        pn = get64(pn + 40);
+    }
+    zcr_print(" -> ");
+    fp_type(fn_ret(f), generic);
+    zcr_print("\n");
+    if (generic) {
+        let body = get64(f + 56);
+        let stmt = get64(body + 32);
+        if (stmt == 0 || get64(stmt) != 9 || get64(stmt + 40) != 0) {
+            fp_reject("generic body must be a single return");
+        }
+        let expr = get64(stmt + 32);
+        if (expr == 0 || get64(expr) != 15 || get64(expr + 40) != 0) {
+            fp_reject("generic body can only return a parameter");
+        }
+        let index = fp_param(get64(f + 32), expr);
+        zcr_print("template ");
+        zcr_write_n(1, get64(f + 16), get64(f + 24));
+        zcr_print(" return-param ");
+        zcr_putn(index);
+        zcr_print("\n");
+    }
+    return 0;
+}
+
+fn main(h, sp) {
+    if (zcr_argc(sp) != 2) { fp_reject("expected one wrapper with a single leaf import"); }
+    let file = zcr_argv(sp, 1);
+    let loader = alloc(LD_STATE);
+    ld_init(loader, alloc(LD_ARENA));
+    ld_load(loader, file);
+    let map = ld_map(loader);
+    if (get64(loader + 72) != 2 || get64(map + 40) != 1) {
+        fp_reject("probe needs exactly one leaf import and no dependency closure");
+    }
+    let leaf = get64(get64(map + 32) + 8);
+    let lex_state = alloc(128);
+    put64(lex_state + 0, 1);
+    put64(lex_state + 8, 1);
+    put64(lex_state + 16, 0);
+    put64(lex_state + 24, file);
+    put64(lex_state + 32, 0);
+    put64(lex_state + 40, get64(loader));
+    put64(lex_state + 48, get64(loader + 8));
+    put64(lex_state + 72, alloc(BLOB_MAX));
+    put64(lex_state + 80, map);
+    lex(lex_state);
+
+    let p = alloc(AST_CONTEXT_BYTES);
+    put64(p, get64(lex_state + 56));
+    put64(p + 8, get64(lex_state + 16));
+    put64(p + 16, 0);
+    put64(p + 24, file);
+    ast_init_growing(p);
+    put64(p + 64, alloc(STRUCT_TAB));
+    put64(p + 56, map);
+
+    let arena = alloc(1048576);
+    set_hp(h, arena);
+    put64(h + IR_HEADER_ARENA_END, arena + 1048576);
+    mod_resolve(h, p, map);
+    let prog = parse_program(p, 0);
+
+    var exported = 0;
+    for (var i = 0; i < get64(p + 8) - 1; i = i + 1) {
+        let token = mod_token(p, i);
+        // The resolver writes public+1 on declaration-name tokens only.
+        if ((get64(token + 48) & 3) == 2 && zcr_strcmp(mod_path(map, token), leaf) == 0) {
+            var node = get64(prog + 32);
+            // AST declarations retain the exact resolved token's name pointer.
+            while (node != 0 && get64(node + 16) != tk_ptr(token)) {
+                node = get64(node + 40);
+            }
+            if (node == 0) { fp_reject("public declaration has no matching AST node"); }
+            fp_export(node);
+            exported = exported + 1;
+        }
+    }
+    if (exported == 0) { fp_reject("no supported exports found"); }
+    ast_release(p);
+    lx_release(lex_state);
+    ld_text_free(loader, file, 1);
+    return 0;
+}
