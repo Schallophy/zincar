@@ -43,6 +43,7 @@ STDIO_FILE = FIXTURES / "stdio-file.zcr"
 OWNED_VIEW = FIXTURES / "owned-bytes-view.zcr"
 OWNED_FILE_WRITE = FIXTURES / "owned-file-write.zcr"
 FILE_BORROW = FIXTURES / "file-borrow.zcr"
+DIRECTORY_OPEN = FIXTURES / "directory-open.zcr"
 PATH_BYTES = FIXTURES / "path-bytes.zcr"
 LINE_FILTER = LINE_READER_EXAMPLES / "line-filter.zcr"
 ARGS = FIXTURES / "startup-args.zcr"
@@ -58,7 +59,7 @@ def windows_sources():
     return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
-            FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW, PATH_BYTES,
+            FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"),
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
@@ -257,6 +258,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("owned-file-write")
         file_borrow["exercise"](compiler, root, target, work, FILE_BORROW, build=build, env=env)
         passed("file-borrow")
+        exercise("directory_open.py")(compiler, root, target, DIRECTORY_OPEN, work, build=build, env=env)
+        passed("explicit-directory-open")
         filter_checks["exercise"](compiler, root, target, LINE_FILTER, env=env)
         passed("ir-growing-line-filter")
         duration["run_interpreted"](root, work, compiler, target, cases, env)
