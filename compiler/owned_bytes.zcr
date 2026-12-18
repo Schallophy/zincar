@@ -5,6 +5,8 @@
 const OWN_BYTE_TAG = -301;
 const OWN_FILE_TAG = -304;
 const OWN_TEXT_TAG = -305;
+const OWN_TEXT_PREPARED = -306;
+const OWN_TEXT_HEADER = 16;
 const OWN_BYTE_RELEASED = -302;
 const OWN_BYTE_BORROWED = -303;
 const OWN_BYTES_TAKE = 19;
@@ -87,6 +89,51 @@ fn owner_outer(g, line) {
     return 0;
 }
 
+// Only a later direct immutable local copy opts this constructor into the
+// private layout. Calls and returned owners do not establish provenance.
+fn text_local_copied(s) {
+    var next = n_sib(s);
+    while (next) {
+        if (n_kind(next) == 9) { return 0; }
+        if (n_kind(next) == 5) {
+            let a = n_child(next);
+            if (!n_blob(next) && !n_extra(next) && n_kind(a) == 15 &&
+                name_is(n_name(a), n_namelen(a), n_name(s), n_namelen(s))) { return 1; }
+            if (name_is(n_name(next), n_namelen(next), n_name(s), n_namelen(s))) { return 0; }
+        }
+        next = n_sib(next);
+    }
+    return 0;
+}
+
+fn text_prepared(ptr) { return get64(ptr + 16) == OWN_TEXT_PREPARED; }
+
+fn text_head(g, base) { return own_bin(g, 2, base, vnew(g, 0, OWN_TEXT_HEADER)); }
+
+fn gen_text_copy(g, s, a) {
+    let line = n_line(s);
+    let src = get64(owner_named_tag(g, a, line, OWN_TEXT_TAG, 0) + 56);
+    owner_outer(g, line);
+    let h = get64(g + DEFER_HEAD);
+    if (h && get64(h + 24) >= 0) { g_fail(g, line, "copy Text before registering defer"); }
+    if (get64(src + 16) == OWN_BYTE_BORROWED) { g_fail(g, line, "Text may only be named directly as a read-only parameter"); }
+    if (!text_prepared(src)) { g_fail(g, line, "copy requires a locally prepared Text origin"); }
+    let dst = owner_init_slot(g, 0);
+    put64(dst + 16, OWN_TEXT_PREPARED);
+    let done = new_lab(g);
+    let base = owner_load(g, src, 0);
+    sc_guard(g, base, 15, owner_zero(g), done);
+    let head = text_head(g, base);
+    let refs = new_tmp(g);
+    emit_load(g, refs, head, 0, 8);
+    // Copies are statically bounded direct bindings, never loop iterations.
+    emit_store(g, head, 0, own_bin(g, 1, vnew(g, 1, refs), vnew(g, 0, 1)), 8);
+    emit_jump(g, done);
+    emit_label(g, done);
+    for (var i = 0; i < 4; i = i + 1) { owner_store(g, dst, i, owner_load(g, src, i)); }
+    return owner_bind_storage(g, s, dst, OWN_TEXT_TAG);
+}
+
 fn gen_owner_init(g, s, call, op) {
     let line = n_line(s);
     owner_outer(g, line);
@@ -107,6 +154,7 @@ fn gen_owner_init(g, s, call, op) {
     }
     let ptr = owner_init_slot(g, limit);
     let tag = b2(op == OWN_TEXT_INIT, OWN_TEXT_TAG, OWN_BYTE_TAG);
+    if (op == OWN_TEXT_INIT && text_local_copied(s)) { put64(ptr + 16, OWN_TEXT_PREPARED); }
     return owner_bind_storage(g, s, ptr, tag);
 }
 
@@ -151,6 +199,7 @@ fn owner_move_result(g, expr, line, tag, dst, offset) {
         if (tag == OWN_TEXT_TAG) { g_fail(g, line, "cannot return a read-only Text parameter"); }
         g_fail(g, line, "cannot return a borrowed byte buffer");
     }
+    if (text_prepared(src)) { g_fail(g, line, "cannot return a locally prepared Text"); }
     for (var i = 0; i < 4; i = i + 1) {
         emit_store(g, dst, offset + i * 8, owner_load(g, src, i), 8);
         if (i < 3) { owner_store(g, src, i, owner_zero(g)); }
@@ -224,13 +273,32 @@ fn owner_free(g, base, cap) {
     return 0;
 }
 
+fn owner_drop_backing(g, ptr, base) {
+    if (!text_prepared(ptr)) { return owner_free(g, base, owner_load(g, ptr, 2)); }
+    let head = text_head(g, base);
+    let refs = new_tmp(g);
+    emit_load(g, refs, head, 0, 8);
+    let last = new_lab(g);
+    let done = new_lab(g);
+    sc_guard(g, vnew(g, 1, refs), 15, vnew(g, 0, 1), last);
+    emit_store(g, head, 0, own_bin(g, 2, vnew(g, 1, refs), vnew(g, 0, 1)), 8);
+    emit_jump(g, done);
+    emit_label(g, last);
+    let size = new_tmp(g);
+    emit_load(g, size, head, 8, 8);
+    owner_free(g, head, vnew(g, 1, size));
+    emit_jump(g, done);
+    emit_label(g, done);
+    return 0;
+}
+
 fn owner_dispose(g, ptr) {
     let live = new_lab(g);
     let done = new_lab(g);
     let base = owner_load(g, ptr, 0);
     emit_br(g, base, live, done);
     emit_label(g, live);
-    owner_free(g, base, owner_load(g, ptr, 2));
+    owner_drop_backing(g, ptr, base);
     emit_jump(g, done);
     emit_label(g, done);
     for (var i = 0; i < 3; i = i + 1) { owner_store(g, ptr, i, owner_zero(g)); }
@@ -252,9 +320,10 @@ fn gen_owner_release(g, e) {
 
 // Compute the new capacity separately from allocation and publication.
 // If doubling would overflow or cross the ceiling, use the exact request.
-fn owner_size(g, ptr, need) {
+fn owner_size(g, ptr, need, known) {
     let size = new_tmp(g);
-    let cap = owner_load(g, ptr, 2);
+    var cap = known;
+    if (!cap) { cap = owner_load(g, ptr, 2); }
     let safe_max = own_bin(g, 10, owner_load(g, ptr, 3), vnew(g, 0, 1));
     let keep = new_lab(g);
     emit_copy(g, size, need);
@@ -276,7 +345,7 @@ fn owner_replace(g, ptr, fresh, cap) {
     sc_copy(g, fresh, zero, old, zero, len, release);
     emit_label(g, release);
     sc_guard(g, old, 15, zero, publish);
-    owner_free(g, old, owner_load(g, ptr, 2));
+    owner_drop_backing(g, ptr, old);
     emit_jump(g, publish);
     emit_label(g, publish);
     owner_store(g, ptr, 0, fresh);
@@ -290,15 +359,51 @@ fn owner_reserve(g, ptr, need, res, failed) {
     let ready = new_lab(g);
     let too_large = new_lab(g);
     sc_guard(g, need, 13, owner_load(g, ptr, 3), too_large);
-    sc_guard(g, need, 12, owner_load(g, ptr, 2), ready);
-    let cap = owner_size(g, ptr, need);
-    let base = owner_sys(g, "mem_alloc", 9, cap, 0);
+    let zero = owner_zero(g);
+    var old = 0;
+    let prepared = text_prepared(ptr);
+    if (prepared) {
+        old = own_bin(g, 2, zero, owner_load(g, ptr, 2));
+        let grow = new_lab(g);
+        sc_guard(g, need, 13, old, grow);
+        let refs = new_tmp(g);
+        emit_load(g, refs, text_head(g, owner_load(g, ptr, 0)), 0, 8);
+        sc_guard(g, vnew(g, 1, refs), 15, vnew(g, 0, 1), ready);
+        emit_jump(g, grow);
+        emit_label(g, grow);
+    } else { sc_guard(g, need, 12, owner_load(g, ptr, 2), ready); }
+    var cap = owner_size(g, ptr, need, old);
+    if (prepared) {
+        // Detach within capacity without triggering geometric growth.
+        let use_growth = new_lab(g);
+        let choose = new_lab(g);
+        let chosen = new_tmp(g);
+        emit_copy(g, chosen, cap);
+        sc_guard(g, need, 13, old, use_growth);
+        emit_copy(g, chosen, old);
+        emit_jump(g, use_growth);
+        emit_label(g, use_growth);
+        cap = vnew(g, 1, chosen);
+        sc_guard(g, cap, 12, vnew(g, 0, OWN_BYTE_MAX - OWN_TEXT_HEADER), choose);
+        emit_copy(g, chosen, need);
+        emit_jump(g, choose);
+        emit_label(g, choose);
+        cap = vnew(g, 1, chosen);
+        sc_guard(g, cap, 13, vnew(g, 0, OWN_BYTE_MAX - OWN_TEXT_HEADER), too_large);
+    }
+    var size = cap;
+    if (prepared) { size = own_bin(g, 1, cap, vnew(g, 0, OWN_TEXT_HEADER)); }
+    let base = owner_sys(g, "mem_alloc", 9, size, 0);
     let good = new_lab(g);
-    sc_guard(g, base, 13, owner_zero(g), good);
+    sc_guard(g, base, 13, zero, good);
     emit_copy(g, res, base);
     emit_jump(g, failed);
     emit_label(g, good);
-    owner_replace(g, ptr, base, cap);
+    if (prepared) {
+        emit_store(g, base, 0, vnew(g, 0, 1), 8);
+        emit_store(g, base, 8, size, 8);
+        owner_replace(g, ptr, own_bin(g, 1, base, vnew(g, 0, OWN_TEXT_HEADER)), own_bin(g, 2, zero, cap));
+    } else { owner_replace(g, ptr, base, cap); }
     emit_jump(g, ready);
     emit_label(g, too_large);
     emit_const(g, res, -34);
@@ -571,6 +676,7 @@ fn text_validate(g, base, len, invalid) {
 // text becomes ordinary bytes, available for the next refill.
 fn text_swap_checked(g, e, dst, res) {
     let line = n_line(e);
+    if (text_prepared(dst)) { g_fail(g, line, "cannot swap locally prepared Text with raw bytes"); }
     let src = get64(owner_named(g, n_kid(e, 1), line) + 56);
     if (get64(src + 16) == OWN_BYTE_BORROWED) {
         g_fail(g, line, "text_swap_bytes source must be a local owned byte buffer");
