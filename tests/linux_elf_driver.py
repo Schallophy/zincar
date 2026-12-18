@@ -195,6 +195,49 @@ raise SystemExit(code)
         run(["./uncached"], app, expected=44)
         stable = subprocess.run(wrapped, cwd=app, env=env, capture_output=True, check=True)
         assert b"is up to date" in stable.stdout
+        # Explicit raw mode is the legacy default, not a new cache key.
+        (app / "legacy.zcr").write_text(
+            "fn main() i64 { let storage = alloc(8); return 42; }\n", encoding="ascii")
+        (app / "ordinary.zcr").write_text("fn main() i64 { return 42; }\n", encoding="ascii")
+        for flags in ([], ["--opt"]):
+            run([cli, "check", "legacy.zcr", *flags], app)
+            run([cli, "check", "legacy.zcr", "--raw", *flags], app)
+            bad = run([cli, "check", "legacy.zcr", "--safe", *flags], app, expected=1)
+            assert b"requires an unsafe context" in bad.stderr
+        (app / "explicit.zcr").write_text(
+            "fn main() i64 { unsafe { let storage = alloc(8); } return 42; }\n",
+            encoding="ascii")
+        run([cli, "check", "explicit.zcr", "--safe", "--opt"], app)
+        build = [cli, "build", "legacy.zcr", "-o", "legacy"]
+        image, receipt = app / "legacy", app / "legacy.mkexe"
+
+        def identity(path):
+            st = path.stat()
+            return st.st_ino, st.st_mtime_ns
+
+        run(build, app)
+        before = identity(image)
+        run([*build, "--raw"], app)
+        assert identity(image) == before
+        saved = (image.read_bytes(), receipt.read_bytes())
+        bad = run([*build, "--safe"], app, expected=1)
+        assert b"requires an unsafe context" in bad.stderr
+        assert (image.read_bytes(), receipt.read_bytes()) == saved
+        run(["./legacy"], app, expected=42)
+        run([*build, "--raw", "--opt"], app)
+        before = identity(image)
+        run([*build, "--opt"], app)
+        assert identity(image) == before
+
+        ordinary = [cli, "build", "ordinary.zcr", "-o", "ordinary"]
+        image = app / "ordinary"
+        run(ordinary, app)
+        for mode, hit in (("--raw", True), ("--safe", False), ("--safe", True), ("--raw", False)):
+            before = identity(image)
+            run([*ordinary, mode], app)
+            assert (identity(image) == before) == hit, mode
+        print("public safety modes: checked rejection, raw/default receipt parity and safe cache separation")
+
         # "$RT" must not match a filename by substring.
         (app / "x$RTy").write_text("fn helper() i64 { return 40; }\n", encoding="ascii")
         entry.write_text('include "x$RTy";\nfn main() i64 { return helper(); }\n', encoding="ascii")
