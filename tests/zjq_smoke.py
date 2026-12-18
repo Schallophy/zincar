@@ -115,7 +115,7 @@ def exercise_lint(exe, cwd, temp, label, env=None):
 def warm_without_seed_interpreter(temp):
     exe = temp / "warm zjq"
     source = "experiments/real-project/zjq.zcr"
-    command = [ZINCAR, "build", source, "-o", exe]
+    command = [ZINCAR, "build", source, "--raw", "-o", exe]
     subprocess.run(command, cwd=ROOT, check=True)
     before = exe.stat()
 
@@ -147,7 +147,7 @@ def main():
             ("subdirectory", EXAMPLE, "zjq.zcr"),
         ):
             exe = temp / f"zjq-{label}"
-            subprocess.run([ZINCAR, "build", source, "-o", exe], cwd=cwd, check=True)
+            subprocess.run([ZINCAR, "build", source, "--raw", "-o", exe], cwd=cwd, check=True)
             exercise(exe, cwd, temp, label)
             lint = temp / f"zjsonlint-{label}"
             lint_src = Path(source).with_name("zjsonlint.zcr")

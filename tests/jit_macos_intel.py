@@ -66,7 +66,7 @@ def main():
         env = dict(os.environ, PATH=str(shim))
         before = (snap(work), snap(installed))
         blocked = run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny file-write*)",
-                       str(cli), "run", "--safe", "--opt", probe.name, "--"],
+                       str(cli), "run", "--opt", probe.name, "--"],
                       cwd=scripts, env=env)
         must((blocked.returncode, blocked.stdout, blocked.stderr) == (42, b"installed\n", b""),
              "Intel JIT first run with filesystem writes denied failed", blocked)

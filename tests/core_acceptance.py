@@ -264,6 +264,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                 passed(name + " (native and interpreted)")
         exercise("checked_arithmetic.py")(compiler, root, target, work, build=build, env=env)
         passed("checked-arithmetic (native and interpreted, default and opt)")
+        exercise("public_checked.py")(root, cli, work, env=env)
+        passed("public-checked-default")
         if not windows:
             exercise("llvm_run_cache.py")(root, cli, work, env=env)
             passed("llvm-run-cache")

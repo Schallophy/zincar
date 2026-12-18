@@ -22,7 +22,7 @@ the user's original streams. Compilation, assembly, and the default runner
 produce no temporary assembly, executable, or cache files. Files explicitly
 written by the script are not restricted.
 
-`--safe` (checked subset) or `--raw` (current raw default), `--opt`, and
+`--safe` (checked subset, the default) or `--raw` (unchecked mode), `--opt`, and
 `--stack=NMiB|compiler` work on both run modes. Do not combine `--safe`
 and `--raw`. Put script arguments with either spelling after `--`.
 `--native` opts into a temporary executable handled by the OS loader, and

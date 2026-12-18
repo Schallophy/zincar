@@ -32,9 +32,9 @@ a few hundred milliseconds when the machine is loaded), so the whole 15-round su
 
 ```sh
 PY=python3.12 ./tools/bootstrap.py          # only needed once; output is in .build/bootstrap/macos-aarch64/
-bin/zincar run experiments/bench/run.zcr --         # 15 rounds by default
-bin/zincar run experiments/bench/run.zcr -- --rounds=15
-bin/zincar run experiments/bench/run.zcr -- --rounds=15 --with-no-regalloc  # two extra columns for attribution
+bin/zincar run experiments/bench/run.zcr --raw --         # 15 rounds by default
+bin/zincar run experiments/bench/run.zcr --raw -- --rounds=15
+bin/zincar run experiments/bench/run.zcr --raw -- --rounds=15 --with-no-regalloc  # two extra columns for attribution
 ```
 
 What `run.py` does:

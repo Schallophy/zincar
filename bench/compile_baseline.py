@@ -18,8 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 HOSTS = {("Darwin", "arm64"): ("macos-aarch64", ".aarch64", "--emit=asm"),
          ("Linux", "x86_64"): ("linux-x86_64", "", "--emit=elf-asm")}
 WORKLOADS = {
-    "self": ("compiler/main.zcr", ("--stack=compiler",)),
-    "zjq": ("experiments/real-project/zjq.zcr", ()),
+    "self": ("compiler/main.zcr", ("--raw", "--stack=compiler")),
+    "zjq": ("experiments/real-project/zjq.zcr", ("--raw",)),
 }
 MARKERS = {
     "compiler/main.zcr": (

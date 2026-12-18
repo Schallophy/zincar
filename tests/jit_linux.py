@@ -100,7 +100,7 @@ def main(argv):
         (shim / "python3").symlink_to(sys.executable)
         env = dict(os.environ, PATH=str(shim))
         before = (snapshot(work), snapshot(installed))
-        cli_args = [str(cli), "run", "--safe", script.name, "--"]
+        cli_args = [str(cli), "run", script.name, "--"]
         prefix = [sys.executable, "-I", "-B", __file__]
         blocked = run([*prefix, "--write-denied", *cli_args], cwd=isolated, env=env, timeout=60)
         if blocked.returncode == 77:

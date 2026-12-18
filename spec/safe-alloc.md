@@ -7,7 +7,7 @@
 
 > Status: **library prototype**. The design comparisons below describe the original experiment.
 > Current verification: run `python3 tools/bootstrap.py`, then
-> `./bin/zincar run experiments/safe_alloc/run.zcr` and `./bin/zincar test safe`.
+> `./bin/zincar run experiments/safe_alloc/run.zcr --raw` and `./bin/zincar test safe`.
 > The current compiler supports fixed arrays with constant-expression bounds (§3.15).
 > This removes the need for a raw allocation in the caller.
 
@@ -357,7 +357,7 @@ that does not use Vec does not pay for Vec's code. Repeated allocation in a long
 ## 9. Reproduction
 
 ```sh
-bin/zincar run experiments/safe_alloc/run.zcr
+bin/zincar run experiments/safe_alloc/run.zcr --raw
 bin/zincar test safe
 
 # look at a single example

@@ -1,6 +1,6 @@
 # regalloc spike — data
 
-> Reproduce: `bin/zincar run experiments/regalloc_proto/reproduce.zcr -- "$PATH"` (artifacts in `/tmp/regalloc-{ir,asm}`).
+> Reproduce: `bin/zincar run experiments/regalloc_proto/reproduce.zcr --raw -- "$PATH"` (artifacts in `/tmp/regalloc-{ir,asm}`).
 > For the methodology and caveats see `README.md` and `spec/regalloc.md §7`.
 
 ## 1. Target functions: allocation units, intervals, spills

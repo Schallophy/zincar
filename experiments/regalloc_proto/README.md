@@ -28,7 +28,7 @@ dataflow analysis it needs is liveness, not reaching definitions. On the three t
 
 ```sh
 PY=python3.12 ./tools/bootstrap.py
-bin/zincar run experiments/regalloc_proto/reproduce.zcr -- "$PATH"
+bin/zincar run experiments/regalloc_proto/reproduce.zcr --raw -- "$PATH"
 
 # self-check (8 bench + the compiler's own IR, if you have already generated zincar.ir)
 python3.12 experiments/regalloc_proto/check.py /tmp/regalloc-ir 8

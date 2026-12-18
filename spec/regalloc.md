@@ -510,7 +510,7 @@ The more important differential comparison is **behavior**, not assembly:
 
 ```sh
 # 8 cases: stdout + exit code must match (--opt / --opt --no-regalloc / the old zincar1)
-bin/zincar run experiments/bench/run.zcr -- --rounds=15   # the stdout/exit differential comparison of the existing script
+bin/zincar run experiments/bench/run.zcr --raw -- --rounds=15   # the stdout/exit differential comparison of the existing script
 # additionally compile with the new zincar2 and compare the 8 artifacts directly
 ```
 
@@ -530,7 +530,7 @@ This is hard evidence that "the stack access of at least one target IR clearly d
 **D. Wall time**
 
 ```sh
-bin/zincar run experiments/bench/run.zcr -- --rounds=15
+bin/zincar run experiments/bench/run.zcr --raw -- --rounds=15
 ```
 
 * The medians of `list` and `strscan` do not slow down by ≥15% (the targets are 15–20% faster);
@@ -728,7 +728,7 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
 
 ```sh
 PY=python3.12 ./tools/bootstrap.py
-bin/zincar run experiments/regalloc_proto/reproduce.zcr -- "$PATH"
+bin/zincar run experiments/regalloc_proto/reproduce.zcr --raw -- "$PATH"
 ```
 
 The prototype **is not** the backend: `emit_demo.py` only prints the emission plan and does not produce an assemblable `.s`;
