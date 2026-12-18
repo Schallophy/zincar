@@ -255,9 +255,13 @@ fn main(h, sp) {
         return 2;
     }
 
-    // IR module state. The arena is allocated in main's frame: cc_front and be_emit both
-    // use it, and it is still printed afterwards, so it must live until the process exits.
-    let arena = alloc(IR_ARENA);
+    // Keep the process-lifetime IR arena out of the stack frame. The OS
+    // reclaims the mapping when the compiler process exits.
+    let arena = sys_mem_alloc(IR_ARENA);
+    if (arena <= 0) {
+        zcr_eprintln("zincar1: cannot allocate the IR arena");
+        return 1;
+    }
     set_hp(h, arena);
     put64(h + IR_HEADER_ARENA_END, arena + IR_ARENA);
     set_strs(h, 0);
