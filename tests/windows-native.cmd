@@ -25,7 +25,7 @@ fc /b tests\move.out destination >nul || goto fail
 
 echo [3] Native compiler, assembler and CLI
 set "check=build and run native hello"
-call bin\zincar.cmd build examples\hello.zcr -o "native hello.exe"
+call bin\zincar.cmd build examples\hello.zcr --raw -o "native hello.exe"
 if not "%errorlevel%"=="0" goto fail
 fc /b hello.exe "native hello.exe" >nul || goto fail
 "native hello.exe" >native.out
@@ -41,29 +41,29 @@ if not "%errorlevel%"=="0" goto fail
 fc /b fib.exe opt.exe >nul || goto fail
 set "check=reject unsupported fork and preserve previous output"
 echo fn main() { return sys_fork(); }>unsupported.zcr
-call bin\zincar.cmd build unsupported.zcr -o opt.exe 2>unsupported.err
+call bin\zincar.cmd build unsupported.zcr --raw -o opt.exe 2>unsupported.err
 if not "%errorlevel%"=="1" goto fail
 findstr /c:"syscall fork is not supported" unsupported.err >nul || goto fail
 fc /b fib.exe opt.exe >nul || goto fail
 
 set "check=build and compare 48 MiB probe"
-call bin\zincar.cmd build tests/windows_probe.zcr --stack 48MiB -o custom-probe.exe
+call bin\zincar.cmd build tests/windows_probe.zcr --raw --stack 48MiB -o custom-probe.exe
 if not "%errorlevel%"=="0" goto fail
 fc /b probe.exe custom-probe.exe >nul || goto fail
 set "check=reject zero stack reserve"
-call bin\zincar.cmd build tests/windows_probe.zcr --stack 0MiB -o custom-probe.exe 2>nul
+call bin\zincar.cmd build tests/windows_probe.zcr --raw --stack 0MiB -o custom-probe.exe 2>nul
 if not "%errorlevel%"=="2" goto fail
 set "check=reject out-of-range reserve and preserve 48 MiB probe"
-call bin\zincar.cmd build tests/windows_probe.zcr --stack 1025MiB -o custom-probe.exe 2>nul
+call bin\zincar.cmd build tests/windows_probe.zcr --raw --stack 1025MiB -o custom-probe.exe 2>nul
 if not "%errorlevel%"=="2" goto fail
 fc /b probe.exe custom-probe.exe >nul || goto fail
 set "check="
 
 echo [4] Native second-generation compiler and assembler
-call bin\zincar.cmd build compiler/main.zcr --stack compiler -o c2.exe
+call bin\zincar.cmd build compiler/main.zcr --raw --stack compiler -o c2.exe
 if not "%errorlevel%"=="0" goto fail
 fc /b bin\zincar1.exe c2.exe >nul || goto fail
-call bin\zincar.cmd build compiler/as.zcr --stack compiler -o a2.exe
+call bin\zincar.cmd build compiler/as.zcr --raw --stack compiler -o a2.exe
 if not "%errorlevel%"=="0" goto fail
 fc /b bin\zincar-as.exe a2.exe >nul || goto fail
 

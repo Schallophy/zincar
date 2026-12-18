@@ -376,8 +376,10 @@ def main(argv):
     driver = os.path.join(out, "bootstrap")
 
     stack = runpy.run_path(os.path.join(ROOT, "tools/tool_policy.py"))["LIVE_COMPILER_STACK"]
+    # The trust driver uses raw startup/ABI operations; keep that mode
+    # explicit at the public launcher boundary.
     rc = subprocess.run([py, os.path.join(ROOT, "bin/zincar"), "build",
-                         os.path.join(ROOT, "tests/bootstrap.zcr"),
+                         os.path.join(ROOT, "tests/bootstrap.zcr"), "--raw",
                          "--target=" + target, stack, "-o", driver], cwd=ROOT).returncode
     if rc != 0:
         return rc
