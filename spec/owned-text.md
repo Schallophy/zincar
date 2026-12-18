@@ -1,0 +1,122 @@
+# Owned UTF-8 text
+
+`Text` owns a length-bearing sequence of valid UTF-8 bytes. It is
+distinct from the C-style `str` and the unvalidated `owned_bytes`.
+The empty value has no allocation. Build and consume it in safe code:
+
+```zincar
+import "lib/stdio.zcr"
+
+fn empty() Text {
+    let t = text()
+    return t
+}
+
+fn print_bytes(t: scoped []u8) i64 {
+    return io::write_all(io::STDOUT, t)
+}
+
+fn main() i64 {
+    let message = empty()
+    if (text_append(message, "你好") != 0) { return 1; }
+    if (print_bytes(text_view(message)) < 0) { return 1; }
+    return 0
+}
+```
+
+The example's `io` module is provided by `lib/stdio.zcr`.
+See [text-join](../examples/text-join.zcr) for an executable example
+that validates, joins and writes command-line arguments.
+
+- `let name = text()` is the ergonomic auto-growing choice. A nonnegative
+  integer literal in `text(limit)` instead supplies a capacity ceiling.
+- `text_len(name)` counts **bytes**, not Unicode scalar values or display
+  characters. Embedded NUL is a byte, not an end marker. A literal, byte
+  slice, byte array, or scoped byte view can be appended.
+- `text_append(name, segment)` returns 0 on success, `-84` for malformed
+  UTF-8, `-34` if capacity would exceed the limit, or the allocator's error.
+  Each segment must be independently valid: truncated multibyte characters
+  are rejected, not deferred into a later segment. A rejected append has
+  no visible effect on existing data or length. Validation is complete
+  before appending. Appending copies the input once into the owner; growth
+  can also copy the previous contents into a new allocation.
+- `text_view(name)` lends initialized bytes to a `scoped []u8` parameter
+  without copying or allocating. The view cannot escape or overlap a mutation
+  of the same owner. The raw byte mutation and release operations do not
+  accept `Text`, even in an unsafe block.
+- `fn make() Text` returns a named local `Text` directly, transferring
+  ownership without allocating or copying the payload. The caller binds
+  the result with `let name = make()`. Like owned byte results, this first
+  version is limited to ordinary safe non-entry functions and direct
+  bindings before `defer`. Automatic cleanup frees each allocation once.
+
+This is not yet a general value type for fields, generic containers,
+copying, named text slicing, normalization, or C ABI. A scoped view of
+Text is an ordinary byte view and a byte subrange need not be valid UTF-8.
+
+## Streaming into Text without a second copy
+
+`text_swap_bytes(text_owner, byte_owner)` validates the byte owner's
+initialized bytes and swaps the two storage mappings without copying
+payload or allocating. The previous Text contents become ordinary bytes,
+and that buffer can be cleared and refilled. The owners keep their respective
+capacity limits. Either transferred capacity exceeding a ceiling returns
+`-34`; malformed incoming UTF-8 returns `-84`. On either error, both
+owners remain unchanged. The byte source must be a named local owner,
+not a borrowed buffer.
+
+[text-lines](../examples/text-lines.zcr) uses this after its growing line
+reader to validate UTF-8 from stdin, preserving LF, CRLF, embedded NUL,
+and an unterminated final line. It emits previous valid lines, then stops
+at a malformed line with its physical line number.
+
+A statically known ASCII literal still takes the checked storage path, but
+the compiler proves the segment valid from its literal bytes rather than
+generating a runtime UTF-8 scan. Non-ASCII literals use the same strict
+validator as dynamic input.
+
+## Fallible Text results
+
+A safe, ordinary non-entry function can return the standard
+`result::Result<Text,E>` after importing `std:result`; `E` must be a
+concrete integer or `bool`. The authenticated standard carrier is required,
+not a similarly named user enum. Return `Ok(local_text)` to transfer the
+local owner or `Err(error)` to return its scalar error. Both run normal
+cleanup. On success, the callee gives up the Text mapping before cleanup;
+only its new owner may release it.
+
+In a checked function, consume this result directly with
+`let value = make(...)?` at the top of the function body before user
+defers. On success the binding owns the Text, without copying payload.
+On failure the enclosing standard `Result` receives the same error with
+the same error type, and no Text binding is created. Already initialized
+local resources still clean up. The enclosing success type may be Text
+or an existing scalar. Scalar Result propagation into an owning Text
+result is also supported.
+
+The owning carrier cannot be passed, stored as an ordinary copyable enum,
+or implicitly discarded. This is a return-and-consume mechanism, not
+general owning enum fields. See
+[text-prefix-result](../examples/text-prefix-result.zcr) for a complete
+script that writes nothing if validation fails.
+
+A wrapper may also return a direct call with the identical owning result
+type: `return make(...)`. The callee writes the result into the caller's
+destination without creating an intermediate result slot. The wrapper's
+cleanup and defers still run; this does not promise a tail call.
+
+### Consuming match
+
+`match (make(...))` evaluates a direct owning Result call once and requires
+both `Ok` and `Err` arms. `Ok(value)` binds a Text owner visible only in
+that arm; `Ok(_)` discards it with the same cleanup. The Err arm receives
+only the scalar error and owns no Text. There is no payload copy.
+
+The successful arm's allocation is released on fallthrough, return,
+checked error propagation, or a break/continue that leaves that arm.
+A jump within the arm (for example a break from an inner loop or switch)
+does not release it. A return that transfers the owner to the caller
+empties the local owner before cleanup. Arm cleanup precedes outer
+function defers; nested arms release in reverse entry order. This is
+available in ordinary safe non-generic functions including `main`;
+C export bodies and functions returning `f64` are not supported.
