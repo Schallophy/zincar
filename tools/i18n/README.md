@@ -59,7 +59,7 @@ allowed only when you intend to move source line numbers.
 After the text stabilises, rebuild and update the hashes quoted in
 `README.md`, `MAC.md`, `ARCHITECTURE.md` and `spec/`:
 
-    bin/zincar run tools/baseline_hashes.zcr -- "$PATH"
+    bin/zincar run tools/baseline_hashes.zcr --raw -- "$PATH"
 
 Update only values described as *current*; hashes marked "at Phase 2a/2b"
 are historical records and must stay.

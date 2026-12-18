@@ -64,7 +64,7 @@ def fixture():
 with tempfile.TemporaryDirectory(prefix="zincar-f64-ir-") as d:
     work = Path(d)
     driver = work / "asmprint"
-    run(ROOT / "bin/zincar", "build", ROOT / "compiler/asmprint.zcr", "--stack=compiler", "-o", driver)
+    run(ROOT / "bin/zincar", "build", ROOT / "compiler/asmprint.zcr", "--raw", "--stack=compiler", "-o", driver)
     sample = work / "sample.ir"
     sample.write_text(fixture())
     cas = work / "sample.cas"

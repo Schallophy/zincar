@@ -17,7 +17,7 @@ See the [platform notes](spec/platform.md) for specific targets and limits.
 
 ```sh
 python3 tools/bootstrap.py --install
-./bin/zincar build examples/hello.zcr -o hello
+./bin/zincar build examples/hello-checked.zcr --safe -o hello
 ./hello
 ```
 
@@ -25,7 +25,7 @@ python3 tools/bootstrap.py --install
 
 ```powershell
 python tools/bootstrap.py --install
-.\bin\zincar.cmd build examples/hello.zcr -o hello.exe
+.\bin\zincar.cmd build examples/hello-checked.zcr --safe -o hello.exe
 .\hello.exe
 ```
 
