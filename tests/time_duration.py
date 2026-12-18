@@ -27,6 +27,7 @@ def sources(root, work):
     fake = work / "injected-time"
     fake.mkdir()
     shutil.copyfile(root / "lib/time.zcr", fake / "time.zcr")
+    shutil.copyfile(root / "lib/time_wall_clock.zcr", fake / "time_wall_clock.zcr")
     shutil.copyfile(root / CLOCK, fake / "time_clock.zcr")
     shutil.copyfile(root / FAKE, fake / "main.zcr")
     return root / REAL, fake / "main.zcr"
