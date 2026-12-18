@@ -2026,7 +2026,8 @@ fn builtin_meta(p, n) {
         name_is(p, n, "f64_to_bits", 11) || name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "argv_view", 9) || name_is(p, n, "str_view", 8) ||
         name_is(p, n, "__zcr_arg_text", 14)) { return 4; }
-    if (name_is(p, n, "__zcr_args_snapshot", 19)) { return 1; }
+    if (name_is(p, n, "__zcr_args_snapshot", 19) ||
+        name_is(p, n, "__zcr_hosted_envp", 17)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
     if (name_is(p, n, "slice_copy", 10)) { return 20; }
@@ -3025,7 +3026,10 @@ fn gen_fp(g, e) {
 fn gen_args_snapshot(g) {
     let h = GH(g);
     let sym = startup_args_name(h);
-    if (data_find(h, sym) == 0) { data_new(h, sym, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 16); }
+    if (data_find(h, sym) == 0) {
+        let zero = "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+        data_new(h, sym, zero, 16 + 8 * c_entry(h));
+    }
     let t = new_tmp(g);
     emit_global(g, t, sym);
     return vnew(g, 1, t);
@@ -3111,6 +3115,13 @@ fn gen_call(g, e, want_dst) {
             g_fail_name(g, line, "", p, n, " has no return value, cannot be used in an expression");
         }
         if (name_is(p, n, "__zcr_args_snapshot", 19)) { return gen_args_snapshot(g); }
+        if (name_is(p, n, "__zcr_hosted_envp", 17)) {
+            if (!c_entry(GH(g))) { g_fail(g, line, "hosted environment requires --c-entry"); }
+            let snapshot = gen_args_snapshot(g);
+            let env = new_tmp(g);
+            emit_load(g, env, snapshot, 16, 8);
+            return vnew(g, 1, env);
+        }
         if (is_arg_text(e)) { return gen_argv_address(g, e, 0); }
         if (name_is(p, n, "panic", 5)) {
             return gen_panic(g, e, line);
