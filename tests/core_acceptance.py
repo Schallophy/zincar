@@ -37,6 +37,7 @@ CHECKED = (
     ("owned-bytes", FIXTURES / "owned-bytes.zcr", False),
 )
 DECIMAL = FIXTURES / "decimal.zcr"
+CHECKED_INT = FIXTURES / "checked-int.zcr"
 STDIO = FIXTURES / "stdio-first.zcr"
 JSON = FIXTURES / "json.zcr"
 UTC_TIMESTAMP = FIXTURES / "time_timestamp.zcr"
@@ -61,7 +62,7 @@ def windows_sources():
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
-            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"),
+            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, Path("lib/checked_int.zcr"),
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,
@@ -236,6 +237,22 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         source_installed = compiler is not None
         if compiler is None:
             compiler = root / ".build/test/zincar1"
+        for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            name = "checked-int" + suffix
+            verify(build(name, CHECKED_INT, "--safe", *flags), status=0)
+            ir = work / (name + ".ir")
+            result = subprocess.run(
+                [compiler, CHECKED_INT.as_posix(), "--safe", "--emit=ir", "--target=" + target,
+                 "--stdlib-root=" + (root / "lib").as_posix(), *flags],
+                cwd=root, env=env, capture_output=True, timeout=90, check=True)
+            assert result.stdout and not result.stderr, result
+            ir.write_bytes(result.stdout)
+            driver = ("import importlib,sys; sys.path.insert(0,sys.argv[1]); "
+                      "sys.exit(importlib.import_module('ir.interp').main(['interp.py',sys.argv[2]]))")
+            result = subprocess.run([sys.executable, "-I", "-B", "-c", driver, str(ROOT), ir],
+                                    cwd=work, env=env, capture_output=True, timeout=30, check=True)
+            assert not result.stdout and not result.stderr, result
+            passed(name + " (native and interpreted)")
         exercise("time_timestamp.py")(compiler, root, target, work, UTC_TIMESTAMP, build=build, env=env)
         passed("std-time-timestamp (native and interpreted, default and opt)")
         exercise("time_wall.py")(compiler, root, target, work, build=build, env=env,
