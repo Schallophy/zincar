@@ -99,3 +99,8 @@ copyable enum, or discarded. This is a return-and-consume mechanism,
 not general owning enum fields. See
 [text-prefix-result](../examples/text-prefix-result.zcr) for a complete
 script that writes nothing if validation fails.
+
+A wrapper may also return a direct call with the identical owning result
+type: `return make(...)`. The callee writes the result into the caller's
+destination without creating an intermediate result slot. The wrapper's
+cleanup and defers still run; this does not promise a tail call.
