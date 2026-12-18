@@ -19,7 +19,8 @@ statements of a nongeneric ordinary safe function, before any registered
 `defer`. Functions returning `f64` cannot declare an owner in this version:
 cleanup does not yet preserve a floating-point return. A new owner is empty
 and allocates nothing. Ordinary syntax cannot
-copy, reassign, return, pass, or directly inspect an owner. An operation's first
+copy, reassign, pass by value, or directly inspect an owner. Returning a
+local owner requires the dedicated result form described below. An operation's first
 argument must name it directly; while a potentially mutating operation is
 being evaluated, its remaining arguments cannot access the same owner.
 
@@ -70,6 +71,51 @@ successful operations such as `bytes_clear`. The private owner state is
 stack-backed, and a borrow passes only an internal address, with no extra
 allocation or byte copy.
 
+## Handing storage to another owner
+
+`bytes_take(dst, src)` replaces the storage of a named destination with
+the storage of a distinct local source. A helper may receive the destination
+as `mut owned_bytes`, build bytes in a local source, then pass the storage
+back without moving the payload. The source cannot be a borrowed buffer or
+the same binding as the destination. Neither owner can have a live borrow
+or have been released.
+
+The operation keeps both capacity limits. It returns `-34` and changes
+neither buffer if the source **capacity**, not only its length, exceeds the
+destination's ceiling. Otherwise it releases the old destination storage,
+transfers the mapping and its length/capacity, resets the source to an empty
+reusable owner, and returns zero. Taking from an empty owner replaces the
+destination with that owner's empty storage. No allocation or payload copy
+is performed. Automatic cleanup still applies to both owners; the mapping
+is released by its new owner alone. This does not introduce owner assignment or a new `Text` type.
+
+## Returning a local owner
+
+An ordinary safe non-entry, non-generic function can declare an
+`owned_bytes` result and return a named local owner:
+
+```zincar
+fn make() owned_bytes {
+    let bytes = owned_bytes();
+    return bytes;
+}
+
+fn main() i64 {
+    let bytes = make();
+    return bytes_len(bytes);
+}
+```
+
+Bind the call directly with `let name = call(...)` at the top of an ordinary
+safe body before any user `defer`. Returning an owner moves its allocation
+and capacity limit without allocating or copying payload. The callee still
+runs defers and cleans other locals; the returned mapping is cleaned only by
+its new owner. Discarding the result, using a borrowed or released owner
+as the result, or reaching the end without a return is rejected. This
+result form is not a general first-class type: it cannot appear in a
+record, generic carrier, C ABI signature, or ordinary value expression.
+It guarantees ownership of storage, not that the bytes are valid UTF-8.
+
 ## Call-scoped read-only view
 
 Use `bytes_view(buffer)` only as an immediate argument to a known safe helper
@@ -101,8 +147,8 @@ to a nested scoped helper, then resume normal use after the call.
 
 A scoped parameter can be indexed, measured, or forwarded to another scoped
 parameter, including as a checked subrange such as `src[lo..hi]`.
-`slice_overlaps`, the source position of `slice_copy`, and `write_view`
-consume it synchronously. The view and its subranges cannot be stored,
+`slice_overlaps`, the source position of `slice_copy`, the input of `bytes_append`,
+and `write_view` consume it synchronously. The view and its subranges cannot be stored,
 returned, converted to an address (even in an unsafe block), or passed to
 an ordinary slice parameter, unsafe function, generic function, FFI, or delayed
 call. Returning copied bytes, lengths or address-free metadata is fine.
