@@ -80,9 +80,22 @@ sources (even a backend with a platform in its filename), source
 bootstrapping, frozen inputs, workflow or router files, or unknown paths
 run all four. A missing router, failed fetch, moved PR merge ref or
 unverified diff also runs all four. Pushes to main and manual workflow
-runs still run all four. Every selected native job still runs its
-independent cold and installed phases. The Linux AArch64 pilot remains
-separate with its existing narrow path-filtered PR and manual triggers.
+runs still run all four. The Linux AArch64 pilot remains separate with
+its existing narrow path-filtered PR and manual triggers.
+
+## Intel macOS predecessor reuse
+
+For an eligible PR, the native Intel job can reuse the frozen
+predecessor pinned by the trusted base. The runner verifies the archive
+and manifest before using them, then runs strict tests and native
+installed acceptance, including JIT. Look for the completed
+**Verified Intel predecessor, strict tests and clean installed acceptance**
+step to distinguish reuse from a full cold run. The green Intel
+platform check alone does not tell you which path ran.
+
+Ineligible changes, main pushes, manual runs and an unavailable pinned
+artifact take the source path. A present artifact with invalid metadata
+or a mismatched digest fails verification; it is not silently trusted.
 
 When considering a new allowlist entry, check cross-target tests, the
 bootstrap chain and other platforms' installation inputs first. Naming
