@@ -1,0 +1,54 @@
+// Future acceptance: record-valued projections of mutable named locals.
+import "std:result";
+
+struct Cell { value: i64 }
+struct Branch { inner: Cell }
+struct Pair { left: Cell, right: Branch }
+
+var trace: i64 = 0;
+
+fn mark(n: i64) i64 {
+    trace = trace * 10 + n;
+    return n;
+}
+
+fn add(c: mut Cell, n: i64) i64 {
+    c.value = c.value + n;
+    return c.value;
+}
+
+fn dual(a: mut Cell, delta: i64, b: mut Cell, n: i64) i64 {
+    defer mark(4);
+    add(mut a, delta);
+    add(mut b, n);
+    return a.value + b.value;
+}
+
+fn fail(c: mut Cell) result::Result<i64,i64> {
+    defer mark(5);
+    add(mut c, 7);
+    let n = result::Result<i64,i64>.Err(6)?;
+    return result::Result<i64,i64>.Ok(n);
+}
+
+fn main() i64 {
+    var p = Pair { left: Cell { value: 10 }, right: Branch { inner: Cell { value: 20 } } };
+    // Same root, different field paths; read before the first loan.
+    let before = p.left.value;
+    if (before != 10 || dual(mut p.left, mark(1), mut p.right.inner, mark(2)) != 33) { return 1; }
+    if (trace != 124 || p.left.value != 11 || p.right.inner.value != 22) { return 2; }
+
+    // The earlier argument loan remains active in a nested call, but
+    // the disjoint right path can be borrowed and released there.
+    if (add(mut p.left, add(mut p.right.inner, 3)) != 36) { return 3; }
+    if (p.right.inner.value != 25) { return 4; }
+
+    match (fail(mut p.right.inner)) {
+        case Ok(_) { return 5; }
+        case Err(e) {
+            if (e != 6 || trace != 1245 || p.right.inner.value != 32) { return 6; }
+        }
+    }
+    if (add(mut p.right.inner, 10) != 42 || p.left.value != 36) { return 7; }
+    return 42;
+}
