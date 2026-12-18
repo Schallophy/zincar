@@ -65,7 +65,7 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, U64_ORDER, Path("lib/checked_int.zcr"),
-            FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
+            FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
             Path("tests/fixtures/append.zcr"),
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,
@@ -288,6 +288,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("owned-byte-return")
         exercise("text_value.py")(compiler, root, target, work, build=build, env=env)
         passed("owned-text")
+        exercise("text_prepared_local.py")(compiler, root, target, work, build=build, env=env)
+        passed("owned-text-prepared-local")
         exercise("text_stream.py")(compiler, root, target, work, build=build, env=env)
         passed("owned-text-stream")
         exercise("text_result.py")(compiler, root, target, work, build=build, env=env)

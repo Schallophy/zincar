@@ -37,7 +37,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         ("fn main() i64 { match (make()) { case Ok(t) {} case Err(_) {} } return text_len(t); }",
          b"expected a named Text owner"),
         ("fn main() i64 { match (make()) { case Ok(t) { let rest = t; } case Err(_) {} } return 0; }",
-         b"Text may only be named directly by text operations"),
+         b"require a direct safe function body statement"),
         ("fn f() f64 { match (make()) { case Ok(t) {} case Err(_) {} } return f64_from_i64(0); } "
          "fn main() i64 { return 0; }", (b"ordinary f64 requires standalone Linux" if target == "macos-x86_64"
           else b"without an f64 result")),
