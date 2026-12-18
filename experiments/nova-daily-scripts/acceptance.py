@@ -85,15 +85,13 @@ def diagnostic_examples(work, flags):
         if name == "unsafe-context":
             assert b"unsafe {" in p.stderr, p.stderr
 
-    # Record the current import diagnostic without making its inaccurate
-    # location an expected behavior. A better diagnostic may pass this probe
-    # while moving the location from the missing file to the import site.
+    # A missing file should point to the import site, not the absent file.
     path = work / "bad-import.zcr"
     path.write_bytes(b'import "std:io"\nimport "absent.zcr"\n\nfn main() i64 { return 0; }\n')
     p = run([*DRIVER, "check", path, "--safe", *flags], work, timeout=120)
-    assert p.returncode != 0 and not p.stdout and b"absent.zcr" in p.stderr, p
-    suffix = " --opt" if flags else ""
-    print(f"import location probe{suffix}: {p.stderr.decode('utf-8', 'replace').strip()}", flush=True)
+    assert p.returncode != 0 and not p.stdout, p
+    assert b"bad-import.zcr:2:8: error: cannot read file: " in p.stderr, p.stderr
+    assert p.stderr.rstrip().endswith(b"absent.zcr"), p.stderr
 
 
 def main():
