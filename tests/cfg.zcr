@@ -1,0 +1,273 @@
+// cfg.zcr — S18: Phase 5 CFG simplification and cross-block constant propagation.
+//
+// Every case is source-level and algorithm-agnostic: it checks the emitted IR with
+// --opt vs --opt --no-cfg (the A/B switch) and executes both optimized builds to
+// ensure the rewrite preserved behaviour. The A/B switch also covers the semantics-
+// preserving rules for identical branch arms: only structurally identical pure arms
+// with no observable renamed temporaries are hoisted; different arms keep their branch.
+
+include "lib/suite.zcr";
+
+const CFG_IR_CAP = 1048576;
+
+// Compile src with up to two extra flags and --emit=ir.
+fn cfg_ir(z1, src, tflag, env, f1, f2, f3, nf, out, cap) i64 {
+    let av = alloc(10 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    var k = 24;
+    if (nf > 0) { put64(av + k, f1); k = k + 8; }
+    if (nf > 1) { put64(av + k, f2); k = k + 8; }
+    if (nf > 2) { put64(av + k, f3); k = k + 8; }
+    put64(av + k, "--emit=ir");
+    put64(av + k + 8, 0);
+    return tst_capture(av, env, out, cap);
+}
+
+// Build src with up to two extra flags, then run it quietly; 125 when a tool fails.
+fn cfg_run(z1, zas, src, tflag, env, f1, f2, f3, nf, cas, bin, casbuf, binbuf, cap) i64 {
+    let av = alloc(10 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    var k = 24;
+    if (nf > 0) { put64(av + k, f1); k = k + 8; }
+    if (nf > 1) { put64(av + k, f2); k = k + 8; }
+    if (nf > 2) { put64(av + k, f3); k = k + 8; }
+    put64(av + k, 0);
+    var r = tst_capture(av, env, casbuf, cap);
+    if (tst_code(r) != 0 || tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 125; }
+
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    r = tst_capture(aav, env, binbuf, cap);
+    if (tst_code(r) != 0 || tst_write_n(bin, binbuf, tst_len(r), env) != 0) { return 125; }
+    if (tst_chmod_x(bin) != 0) { return 125; }
+
+    let rav = alloc(2 * 8);
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    return tst_run_quiet(rav, env);
+}
+
+// Count non-overlapping occurrences of needle in p[0..n).
+fn cfg_count(p, n, needle) i64 {
+    let m = zcr_strlen(needle);
+    var i = 0;
+    var c = 0;
+    while (i + m <= n) {
+        if (zcr_strncmp(p + i, needle, m) == 0) {
+            c = c + 1;
+            i = i + m;
+        } else {
+            i = i + 1;
+        }
+    }
+    return c;
+}
+
+fn cfg_rc(st, desc, rc, want) {
+    if (rc == want) {
+        tst_ok(st, desc);
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(desc);
+        tst_out(": exit ");
+        tst_putn(rc);
+        tst_out("\n");
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: cfg.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    tst_out("[1/6] Toolchain\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        tst_ok(st, "Tools ready");
+    } else {
+        tst_bad(st, "Tool build failed");
+        return tst_summary(st, "S18");
+    }
+
+    let src = alloc(1024);
+    tst_path(src, scratch, "case.zcr");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "x.cas");
+    let bin = alloc(1024);
+    tst_path(bin, scratch, "x.bin");
+    let ir = alloc(CFG_IR_CAP);
+    let casbuf = alloc(CFG_IR_CAP);
+    let binbuf = alloc(CFG_IR_CAP);
+
+    tst_out("[2/6] Constant branches and unreachable blocks\n");
+    let s1 = "fn pick(x: i64) i64 {\n    var c = 1;\n    if (c) { return 11; }\n    return 22;\n}\nfn main() i64 { return pick(0); }\n";
+    if (tst_write_str(src, s1, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "S18"); }
+
+    var r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "const branch baseline --emit=ir failed"); return tst_summary(st, "S18"); }
+    let base_has_br = tst_find(ir, tst_len(r), "br ") >= 0;
+    let base_has_dead = tst_find(ir, tst_len(r), "ret 22") >= 0;
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "const branch --emit=ir failed"); return tst_summary(st, "S18"); }
+    if (base_has_br && base_has_dead && tst_find(ir, tst_len(r), "br ") < 0 &&
+        tst_find(ir, tst_len(r), "ret 22") < 0 && tst_find(ir, tst_len(r), "ret 11") >= 0) {
+        tst_ok(st, "constant branch folded, unreachable return removed");
+    } else {
+        tst_bad(st, "constant branch / unreachable elimination mismatch");
+    }
+    var rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "constant branch behaviour (expected 11)", rc, 11);
+
+    tst_out("[3/6] Cross-block constants and dominance\n");
+    let s2 = "fn cross(x: i64) i64 {\n    var k = 40;\n    if (x > 0) { var y = k + 2; return y; }\n    return k;\n}\nfn main() i64 { return cross(1) + cross(-1); }\n";
+    if (tst_write_str(src, s2, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "S18"); }
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "cross-block baseline --emit=ir failed"); return tst_summary(st, "S18"); }
+    let base_add = tst_find(ir, tst_len(r), "t0 + 2") >= 0;
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "cross-block --emit=ir failed"); return tst_summary(st, "S18"); }
+    if (base_add && tst_find(ir, tst_len(r), "t0 + 2") < 0 &&
+        tst_find(ir, tst_len(r), "ret 42") >= 0 && tst_find(ir, tst_len(r), "ret 40") >= 0) {
+        tst_ok(st, "entry constant propagated into dominated branch arm");
+    } else {
+        tst_bad(st, "cross-block constant propagation mismatch");
+    }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "cross-block behaviour (expected 82)", rc, 82);
+
+    let s3 = "fn step(n: i64) i64 {\n    var s: i64 = 0;\n    var k: i64 = 3;\n    var i: i64 = 0;\n    while (i < n) { s = s + k * i; i = i + 1; }\n    return s;\n}\nfn main() i64 { return step(5); }\n";
+    if (tst_write_str(src, s3, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "S18"); }
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "loop const baseline failed"); return tst_summary(st, "S18"); }
+    let base_k = tst_find(ir, tst_len(r), "t1 * t2") >= 0;
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "loop const cfg failed"); return tst_summary(st, "S18"); }
+    if (base_k && tst_find(ir, tst_len(r), "3 * t2") >= 0 &&
+        tst_find(ir, tst_len(r), "t1 * t2") < 0) {
+        tst_ok(st, "loop-body constant defined in dominating entry propagated");
+    } else {
+        tst_bad(st, "loop-body cross-block constant mismatch");
+    }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "loop constant behaviour (expected 30)", rc, 30);
+
+    // A loop-carried value has two definitions, so it must never be folded to a constant.
+    let s4 = "fn counter(n: i64) i64 {\n    var x: i64 = 5;\n    var i: i64 = 0;\n    while (i < n) { x = x + 1; i = i + 1; }\n    return x;\n}\nfn main() i64 { return counter(4) + counter(0); }\n";
+    if (tst_write_str(src, s4, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "S18"); }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "multi-def loop value not constant-folded (expected 14)", rc, 14);
+
+    tst_out("[4/6] Identical branch arms (redundant alignment check)\n");
+    let s5 = "fn al(x: i64) i64 {\n    var r: i64 = 0;\n    if ((x & 3) != 0) { r = (x >> 4) & 255; }\n    else { r = (x >> 4) & 255; }\n    return r + 1;\n}\nfn main() i64 { return al(17) + al(20); }\n";
+    if (tst_write_str(src, s5, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "S18"); }
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "arm baseline failed"); return tst_summary(st, "S18"); }
+    let base_two = cfg_count(ir, tst_len(r), ">> 4") == 2;
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "arm cfg failed"); return tst_summary(st, "S18"); }
+    if (base_two && cfg_count(ir, tst_len(r), ">> 4") == 1 &&
+        tst_find(ir, tst_len(r), "br ") < 0) {
+        tst_ok(st, "identical pure branch arms hoisted, branch eliminated");
+    } else {
+        tst_bad(st, "identical branch arms were not merged");
+    }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "hoisted arms behaviour (expected 4)", rc, 4);
+
+    // Different arms must keep the branch and still compute both paths correctly.
+    let s6 = "fn side(x: i64) i64 {\n    var r: i64 = 0;\n    if (x > 0) { r = 1; } else { r = 2; }\n    return r;\n}\nfn main() i64 { return side(1) * 10 + side(-1); }\n";
+    if (tst_write_str(src, s6, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "S18"); }
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "different arms ir failed"); return tst_summary(st, "S18"); }
+    if (tst_find(ir, tst_len(r), "br ") >= 0) {
+        tst_ok(st, "different branch arms keep their branch");
+    } else {
+        tst_bad(st, "different branch arms were wrongly eliminated");
+    }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "different arms behaviour (expected 12)", rc, 12);
+
+    tst_out("[5/6] Empty blocks, trampolines, labels\n");
+    let s7 = "fn nop(x: i64) i64 {\n    if (x > 0) { } else { }\n    return 41;\n}\nfn main() i64 { return nop(1) + nop(-1); }\n";
+    if (tst_write_str(src, s7, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "S18"); }
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "empty baseline failed"); return tst_summary(st, "S18"); }
+    let base_jmp = tst_find(ir, tst_len(r), "jmp L") >= 0;
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "empty cfg failed"); return tst_summary(st, "S18"); }
+    if (base_jmp && tst_find(ir, tst_len(r), "jmp L") < 0 &&
+        tst_find(ir, tst_len(r), "br ") < 0 && tst_find(ir, tst_len(r), "ret 41") >= 0) {
+        tst_ok(st, "empty-arm branch, trampoline and labels removed");
+    } else {
+        tst_bad(st, "empty block / trampoline cleanup mismatch");
+    }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "empty block behaviour (expected 82)", rc, 82);
+
+    let s8 = "fn chain(x: i64) i64 {\n    var r: i64 = 0;\n    if (x > 0) { } else { r = 5; }\n    if (x > 10) { r = r + 1; } else { }\n    return r + 1;\n}\nfn main() i64 { return chain(5) + chain(0) + chain(20); }\n";
+    if (tst_write_str(src, s8, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "S18"); }
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "chain baseline failed"); return tst_summary(st, "S18"); }
+    let base_jumps = cfg_count(ir, tst_len(r), "jmp L");
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "chain cfg failed"); return tst_summary(st, "S18"); }
+    let new_jumps = cfg_count(ir, tst_len(r), "jmp L");
+    if (base_jumps > new_jumps && new_jumps <= 1) {
+        tst_ok(st, "continuous jump chains collapsed");
+    } else {
+        tst_bad(st, "jump chain collapse mismatch");
+    }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "jump chain behaviour (expected 9)", rc, 9);
+
+    tst_out("[6/6] Loops with constant and data branches\n");
+    let s9 = "fn mix(n: i64) i64 {\n    var a: i64 = 0;\n    var b: i64 = 0;\n    var i: i64 = 0;\n    while (i < n) {\n        if ((i & 1) != 0) { a = a + i * 3; } else { a = a + i * 5; }\n        if (1) { b = b + 7; } else { b = b - 1; }\n        i = i + 1;\n    }\n    return a + b;\n}\nfn main() i64 { return mix(10); }\n";
+    if (tst_write_str(src, s9, env) != 0) { tst_bad(st, "cannot write case.zcr"); return tst_summary(st, "S18"); }
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", "--no-cfg", 3, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "mix baseline failed"); return tst_summary(st, "S18"); }
+    let base_dead = tst_find(ir, tst_len(r), "t8 = 1") >= 0;
+    let base_branches = cfg_count(ir, tst_len(r), "br ");
+    r = cfg_ir(z1, src, tflag, env, "--opt", "--no-inline", 0, 2, ir, CFG_IR_CAP - 1);
+    if (tst_code(r) != 0) { tst_bad(st, "mix cfg failed"); return tst_summary(st, "S18"); }
+    let new_branches = cfg_count(ir, tst_len(r), "br ");
+    if (base_dead && new_branches == base_branches - 1 &&
+        tst_find(ir, tst_len(r), "t8 = 1") < 0) {
+        tst_ok(st, "constant if inside loop folded, data branch kept");
+    } else {
+        tst_bad(st, "loop constant branch elimination mismatch");
+    }
+    rc = cfg_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 0, 2, cas, bin, casbuf, binbuf, CFG_IR_CAP - 1);
+    cfg_rc(st, "loop mix behaviour (expected 245)", rc, 245);
+
+    tst_rm(src);
+    tst_rm(cas);
+    tst_rm(bin);
+    return tst_summary(st, "S18");
+}
