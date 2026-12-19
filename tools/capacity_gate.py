@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 CI_SOURCE_REFERENCE = 1_048_576  # predecessor envelope, not a runtime capacity
-HISTORICAL_LABEL_MAX = 8192
+HISTORICAL_LABEL_MAX = 16_384
 TOKEN_FIXTURE_SIZE = 167936  # historical reference used as an ordinary stress size
 SINGLE_SOURCE_MAX = 512 * 1024
 
@@ -405,7 +405,7 @@ def verify(target, compiler, assembler):
         # Deliberately leave room for additional downstream assembler symbols.
         # Exceeding the old compiler label limit is not a promise that the new
         # label maximum can be assembled together with function/data symbols.
-        branches = 2850
+        branches = HISTORICAL_LABEL_MAX // 3 + 1
         labels = 3 * branches
         source = "many-labels.zcr"
         (work / source).write_bytes(label_program(branches))
