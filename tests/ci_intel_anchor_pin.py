@@ -1,4 +1,5 @@
 """Exercise protected-base Intel pin admission using real Git merge trees."""
+import json
 import os
 from pathlib import Path
 import shutil
@@ -46,7 +47,9 @@ class TestRouting(unittest.TestCase):
             return out.read_text(encoding="ascii") if out.exists() else ""
 
     def test_eligible_uses_trusted_base(self):
-        self.assertIn("intel_artifact=17287367204\n", self.run_case("docs/usage.md"))
+        trusted = json.loads((ROOT / "tools/ci-intel-anchor.json").read_text(encoding="ascii"))
+        output = self.run_case("docs/usage.md").splitlines()
+        self.assertCountEqual(output, [f"intel_{key}={value}" for key, value in trusted.items()])
 
     def test_missing_pin_and_other_repository_need_source(self):
         self.assertEqual("", self.run_case("docs/usage.md", pinned=False))
