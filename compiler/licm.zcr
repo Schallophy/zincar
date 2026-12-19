@@ -180,10 +180,70 @@ fn licm_used_before(f, l, c, d) {
     return 0;
 }
 
+fn licm_single_def(f, c, d) {
+    var x = fn_head(f);
+    while (x != 0) {
+        if (x != c && i_isdef(x) != 0 && i_dst(x) == d) { return 0; }
+        x = i_next(x);
+    }
+    return 1;
+}
+
+fn licm_same_expr(y, c) {
+    if (ik(y) != 3 || ik(c) != 3) { return 0; }
+    if (i_f1(y) != i_f1(c)) { return 0; }
+    let d = i_dst(y);
+    var s = 0;
+    while (s < 2) {
+        if (vtag(y + 32, s) == 1 && vnum(y + 32, s) == d) { return 0; }
+        if (vtag(y + 32, s) != vtag(c + 32, s) || vnum(y + 32, s) != vnum(c + 32, s)) { return 0; }
+        s = s + 1;
+    }
+    return 1;
+}
+
+// Look for an equivalent pure Binop earlier in the insertion block (same op and operands),
+// which then dominates the insertion point. Redefinitions of the candidate or its operands
+// invalidate it. Returns the candidate dst or -1.
+fn licm_find_same(f, stop, c) {
+    if (stop == 0) { return 0 - 1; }
+    // Find the start of the block that contains `stop` (the insertion point is in this block).
+    var start = fn_head(f);
+    var x = fn_head(f);
+    while (x != 0 && x != stop) {
+        let k = ik(x);
+        if (k == 6 || k == 7 || k == 8 || k == 10) { start = i_next(x); }
+        x = i_next(x);
+    }
+    if (x == 0) { return 0 - 1; }
+    var cand = 0 - 1;
+    var y = start;
+    while (y != 0 && y != stop) {
+        if (licm_same_expr(y, c) != 0 && cand < 0) {
+            cand = i_dst(y);
+        } else if (cand >= 0) {
+            // A later definition of the candidate or of an operand makes it stale.
+            var dead = 0;
+            if (i_isdef(y) != 0) {
+                let d = i_dst(y);
+                if (d == cand) { dead = 1; }
+                var s = 0;
+                while (s < 2) {
+                    if (vtag(c + 32, s) == 1 && vnum(c + 32, s) == d) { dead = 1; }
+                    s = s + 1;
+                }
+            }
+            if (dead != 0) { cand = 0 - 1; }
+        }
+        y = i_next(y);
+    }
+    return cand;
+}
+
 fn licm_ok(f, l, b, c) {
     if (licm_pure(c) == 0) { return 0; }
     let d = i_dst(c);
-    if (d < 0) { return 0; }
+    if (d < 0 || licm_single_def(f, c, d) == 0) { return 0; }
     if (licm_dst_dup(f, l, b, c, d) != 0) { return 0; }
     // dst read-then-written in the loop = a loop-carried value; it cannot be hoisted.
     if (licm_used_before(f, l, c, d) != 0) { return 0; }
@@ -252,9 +312,22 @@ fn licm_try(f, l, b) {
         after = prev;                    // insert directly before L
     }
 
+    var stop = l;
+    if (prev != 0 && licm_is_ctrl(prev)) { stop = prev; }
     var c = i_next(l);
     while (c != 0) {
         if (licm_ok(f, l, b, c) != 0) {
+            let prior = licm_find_same(f, stop, c);
+            // Copy at the known preheader point: replacing every later use
+            // with prior would be unsound if prior is subsequently redefined.
+            if (prior >= 0) {
+                put64(c, 2);                    // Copy
+                put64(c + 16, 0);
+                put64(c + 24, 0);
+                vset(c + 32, 0, 1, prior);
+                vset(c + 32, 1, 0, 0);
+                vset(c + 32, 2, 0, 0);
+            }
             licm_insert(f, c, after);
             return 1;
         }
