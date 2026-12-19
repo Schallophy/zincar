@@ -81,6 +81,7 @@ def windows_sources():
             GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE,
             FIXTURES / "local-tcp.zcr", Path("tests/local_tcp.py"), Path("lib/net.zcr"),
             Path("tests/std_use.py"), Path("tests/local_module_use.py"), Path("tools/now_ms.zcr"),
+            Path("tests/optimizer_values.py"),
             Path("bench/developer_input.zcr"), Path("tools/pecheck.zcr"), FIXTURES / "byte-values.zcr",
             FIXTURES / "byte-snapshot-range.zcr")
 
