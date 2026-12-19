@@ -15,6 +15,7 @@ def exercise(compiler, root, target=None, *, env=None):
         for prefix, call in (
             ("", "sys_close(-1)"),
             ("", "sys_dup2(0, 1)"),
+            ("", "sys_create_exclusive(0, 384)"),
             ('import "std:io";', "io::close(-1)"),
             ('import "std:io";', "io::close_raw(-1)"),
             ('import "std:lock";', "lock::close(-1)"),

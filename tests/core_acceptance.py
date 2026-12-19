@@ -70,7 +70,7 @@ def windows_sources():
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, U64_ORDER, Path("lib/checked_int.zcr"),
             FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-returned-snapshot.zcr",
             FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
-            Path("tests/fixtures/append.zcr"),
+            Path("tests/fixtures/append.zcr"), FIXTURES / "atomic-replace.zcr",
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,
             Path("tests/fixtures/time_wall_now.zcr"), Path("tests/fixtures/time_wall_fake.zcr"),
@@ -348,6 +348,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         append_exe = build("std-append", Path("tests/fixtures/append.zcr"), *language_flags)
         exercise("append.py")(append_exe, work, env=env)
         passed("std-append")
+        exercise("atomic_replace.py")(compiler, root, target, work, build, env=env)
+        passed("atomic-file-replace")
         exercise("append_ir.py")(sys.executable, ROOT, work, env=env)
         passed("ir-std-append")
 

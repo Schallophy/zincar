@@ -296,6 +296,7 @@ fn sys_num_of(h, p) {
     if (zcr_strcmp(sdata(p), "lock_open") == 0) { return tsel(is_macos(h), 0x2000083, 73); }
     if (zcr_strcmp(sdata(p), "monotonic_ns") == 0) { return tsel(is_macos(h), 0 - 1, 228); }
     if (zcr_strcmp(sdata(p), "open_append") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
+    if (zcr_strcmp(sdata(p), "create_exclusive") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
     if (zcr_strcmp(sdata(p), "sleep_ms") == 0) { return tsel(is_macos(h), 0x20000E6, 7); }
     if (zcr_strcmp(sdata(p), "open_dir") == 0) { return tsel(is_macos(h), 0x2000005, 2); }
     if (zcr_strcmp(sdata(p), "realtime") == 0) { return tsel(is_macos(h), 33554960, 228); }
@@ -372,6 +373,7 @@ fn sys_num(p) {
     if (zcr_strcmp(sdata(p), "open_dir") == 0) { return 2; }
     if (zcr_strcmp(sdata(p), "realtime") == 0) { return 228; }
     if (zcr_strcmp(sdata(p), "set_cloexec") == 0) { return 72; }
+    if (zcr_strcmp(sdata(p), "create_exclusive") == 0) { return 2; }
     be_fail("Unknown syscall (not caught by IR validation; internal error)");
     return 0;
 }
@@ -796,18 +798,20 @@ fn e_sys_monotonic_ns(g, f, x) {
 // Open/create in place with OS append mode, write-only; every write on the
 // returned fd goes to the current end (Linux O_APPEND, Darwin O_APPEND).
 // The existing bytes are preserved; mode only applies on creation.
-fn e_sys_open_append(g, f, x) {
+fn e_sys_open_flags(g, x, exclusive) {
     let h = get64(g);
     let ap = i_argp(x);
     e_ldv(g, "rdi", get64(ap), get64(ap + 8));
     e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
     if (is_macos(h)) {
         bol(g, "mov rdx, rsi");
-        bo(g, "    mov esi, 521\n    mov rax, 33554437\n    syscall\n");
+        bo_num(g, "    mov esi, ", tsel(exclusive, 16779777, 521));
+        bo(g, "\n    mov rax, 33554437\n    syscall\n");
         e_norm_sys(g);
     } else {
         bol(g, "mov rdx, rsi");
-        bo(g, "    mov esi, 1089\n    mov eax, 2\n    syscall\n");
+        bo_num(g, "    mov esi, ", tsel(exclusive, 524481, 1089));
+        bo(g, "\n    mov eax, 2\n    syscall\n");
     }
     if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
     return 0;
@@ -932,9 +936,8 @@ fn e_inst(g, f, x) {
             if (i_dst(x) >= 0) { e_svd(g, i_dst(x), "rax"); }
             return 0;
         }
-        if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) {
-            return e_sys_open_append(g, f, x);
-        }
+        if (zcr_strcmp(sdata(i_f1(x)), "open_append") == 0) { return e_sys_open_flags(g, x, 0); }
+        if (zcr_strcmp(sdata(i_f1(x)), "create_exclusive") == 0) { return e_sys_open_flags(g, x, 1); }
         if (zcr_strcmp(sdata(i_f1(x)), "open_dir") == 0) {
             let ap = i_argp(x);
             e_ldv(g, "rdi", get64(ap), get64(ap + 8));
