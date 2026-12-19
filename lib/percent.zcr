@@ -1,0 +1,93 @@
+module percent;
+
+// RFC 3986 unreserved bytes for a URI component, or the HTML form byte rules.
+pub const COMPONENT = 0;
+pub const FORM = 1;
+
+fn unescaped(c: i64, mode: i64) bool {
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        (c >= 48 && c <= 57) || c == 45 || c == 46 || c == 95) { return true; }
+    if (mode == self::COMPONENT) { return c == 126; }
+    return c == 42 || c == 32;
+}
+
+fn hex_digit(n: i64) i64 {
+    if (n < 10) { return n + 48; }
+    return n + 55;
+}
+
+fn nibble(c: i64) i64 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    let folded = c | 32;
+    if (folded >= 97 && folded <= 102) { return folded - 87; }
+    return -1;
+}
+
+pub fn encoded_len(src: scoped []u8, mode: i64) i64 {
+    if (mode != self::COMPONENT && mode != self::FORM) { return -22; }
+    var used = len(src);
+    for i in 0..len(src) {
+        if (!self::unescaped(src[i], mode)) {
+            if (used > 9223372036854775805) { return -34; }
+            used = used + 2;
+        }
+    }
+    return used;
+}
+
+pub fn decoded_len(src: scoped []u8, mode: i64) i64 {
+    if (mode != self::COMPONENT && mode != self::FORM) { return -22; }
+    var i = 0;
+    var used = 0;
+    while (i < len(src)) {
+        if (src[i] == 37) {
+            if (len(src) - i < 3 || self::nibble(src[i + 1]) < 0 || self::nibble(src[i + 2]) < 0) { return -22; }
+            i = i + 2;
+        }
+        i = i + 1;
+        used = used + 1;
+    }
+    return used;
+}
+
+pub fn encode(src: scoped []u8, out: []mut u8, mode: i64) i64 {
+    let need = self::encoded_len(src, mode);
+    if (need < 0) { return need; }
+    if (slice_overlaps(src, out) != 0) { return -22; }
+    if (need > len(out)) { return -34; }
+    var j = 0;
+    for i in 0..len(src) {
+        let c: i64 = src[i];
+        if (self::unescaped(c, mode)) {
+            out[j] = c;
+            if (c == 32) { out[j] = 43; }
+            j = j + 1;
+        } else {
+            out[j] = 37;
+            out[j + 1] = self::hex_digit(c >> 4);
+            out[j + 2] = self::hex_digit(c & 15);
+            j = j + 3;
+        }
+    }
+    return need;
+}
+
+pub fn decode(src: scoped []u8, out: []mut u8, mode: i64) i64 {
+    let need = self::decoded_len(src, mode);
+    if (need < 0) { return need; }
+    if (slice_overlaps(src, out) != 0) { return -22; }
+    if (need > len(out)) { return -34; }
+    var i = 0;
+    var j = 0;
+    while (i < len(src)) {
+        let c: i64 = src[i];
+        if (c == 37) {
+            out[j] = (self::nibble(src[i + 1]) << 4) | self::nibble(src[i + 2]);
+            i = i + 2;
+        } else if (c == 43 && mode == self::FORM) { out[j] = 32; }
+        else { out[j] = c; }
+        i = i + 1;
+        j = j + 1;
+    }
+    return need;
+}

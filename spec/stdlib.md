@@ -1143,3 +1143,69 @@ property. Raw byte operations can still invalidate it: this helper does not
 introduce a first-class, returnable `Text` type.
 
 For storage that itself guarantees valid UTF-8, see [owned Text](owned-text.md).
+
+## Byte encodings (`std:base64`, `std:percent`)
+
+These are checked, allocation-free byte operations, not text, crypto or URL
+parsers. They preserve arbitrary bytes (including NUL), do not validate
+UTF-8 and never add a terminator. All writes are to caller-owned byte
+slices. Successful calls return the number of bytes written; any trailing
+capacity is untouched. A negative result from an encoding/decoding call
+leaves the entire destination unchanged. Nonempty overlapping input and
+output slice ranges are rejected, even if the overlapping bytes would be
+outside the written prefix. Empty and adjacent slices do not overlap.
+
+| Operation | Exact size query | Write into supplied buffer |
+| --- | --- | --- |
+| Base64 encode | `base64::encoded_len(input_len, mode)` | `base64::encode(src, out, mode)` |
+| Base64 decode | `base64::decoded_len(src, mode)` | `base64::decode(src, out, mode)` |
+| Percent encode | `percent::encoded_len(src, mode)` | `percent::encode(src, out, mode)` |
+| Percent decode | `percent::decoded_len(src, mode)` | `percent::decode(src, out, mode)` |
+
+The explicit mode is required. Return `-22` for malformed input, invalid
+mode, negative input length to Base64 sizing, or overlap. Return `-34`
+for signed size overflow or insufficient destination capacity. Decode
+validates before checking capacity; an invalid input does not look like
+an allocation request. All input slice parameters are scoped read-only,
+so a caller can also pass `bytes_view(owner)` directly. A convenience
+layer returning owned output with recoverable failure is not included;
+the existing read-only view and ownership transfer are not a fallible
+uninitialized writable view.
+
+### Base64
+
+`import "std:base64";` selects [RFC 4648](https://www.rfc-editor.org/rfc/rfc4648)
+Base64. Modes are `STANDARD_PADDED`, `STANDARD_UNPADDED`, `URL_PADDED` and
+`URL_UNPADDED`. The standard alphabet uses `+/`; the URL-safe alphabet
+uses `-_`. Padded mode requires the canonical `=` suffix when the input
+has an incomplete final group; unpadded mode rejects any `=`. Both modes
+reject whitespace, mixed alphabets, illegal lengths, misplaced padding and
+nonzero unused tail bits. For example `Zg==` decodes to `f` in padded
+mode, `Zg` does so in unpadded mode, and `Zh==` is rejected. No line
+wrapping is emitted.
+
+```zincar
+import "std:base64";
+
+fn main() i64 {
+    var out: [8]u8 = [];
+    let count = base64::encode("foo", view_mut(out), base64::STANDARD_PADDED);
+    if (count != 4) { return 1; }
+    return 0;
+}
+```
+
+### Percent bytes
+
+`import "std:percent";` operates on one component or form field, **not**
+an entire URL or a sequence of fields. `COMPONENT` leaves only RFC 3986
+unreserved ASCII bytes (`A-Z a-z 0-9 - . _ ~`) literal. Space encodes
+as `%20` and literal `+` decodes as `+`. `FORM` uses the WHATWG
+application/x-www-form-urlencoded byte rules: `A-Z a-z 0-9 * - . _`
+are literal, space encodes as `+`, and raw `+` decodes as space.
+In both modes literal plus encodes as `%2B`, escapes use uppercase
+hex digits on output, and the decoder accepts either hex case. The
+decoder rejects incomplete or invalid `%HH` but otherwise passes raw
+bytes through; an escaped `%2B` decodes to plus in either mode. It does
+not decode the resulting bytes a second time, interpret separators, or
+perform a character encoding conversion.

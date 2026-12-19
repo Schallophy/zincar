@@ -1,0 +1,132 @@
+module base64;
+
+pub const STANDARD_PADDED = 0;
+pub const STANDARD_UNPADDED = 1;
+pub const URL_PADDED = 2;
+pub const URL_UNPADDED = 3;
+
+// Exact output length, or -22 for invalid arguments and -34 for overflow.
+pub fn encoded_len(n: i64, mode: i64) i64 {
+    if (n < 0 || mode < 0 || mode > 3) { return -22; }
+    let groups = n / 3;
+    let rest = n % 3;
+    var tail = 0;
+    if (rest != 0) {
+        tail = 4;
+        if ((mode & 1) != 0) { tail = rest + 1; }
+    }
+    if (groups > (9223372036854775807 - tail) / 4) { return -34; }
+    return groups * 4 + tail;
+}
+
+fn digit(n: i64, mode: i64) i64 {
+    if (n < 26) { return n + 65; }
+    if (n < 52) { return n + 71; }
+    if (n < 62) { return n - 4; }
+    if (mode >= 2) {
+        if (n == 62) { return 45; }
+        return 95;
+    }
+    if (n == 62) { return 43; }
+    return 47;
+}
+
+fn sextet(c: i64, mode: i64) i64 {
+    if (c >= 65 && c <= 90) { return c - 65; }
+    if (c >= 97 && c <= 122) { return c - 71; }
+    if (c >= 48 && c <= 57) { return c + 4; }
+    if (mode >= 2) {
+        if (c == 45) { return 62; }
+        if (c == 95) { return 63; }
+    } else {
+        if (c == 43) { return 62; }
+        if (c == 47) { return 63; }
+    }
+    return -1;
+}
+
+// Validate the selected alphabet, padding shape and unused tail bits.
+pub fn decoded_len(src: scoped []u8, mode: i64) i64 {
+    if (mode < 0 || mode > 3) { return -22; }
+    let n = len(src);
+    var end = n;
+    if ((mode & 1) == 0) {
+        if (n % 4 != 0) { return -22; }
+        if (end > 0 && src[end - 1] == 61) {
+            end = end - 1;
+            if (src[end - 1] == 61) { end = end - 1; }
+        }
+    }
+    let rest = end % 4;
+    if (rest == 1) { return -22; }
+    var i = 0;
+    var last = 0;
+    while (i < end) {
+        last = self::sextet(src[i], mode);
+        if (last < 0) { return -22; }
+        i = i + 1;
+    }
+    if ((rest == 2 && (last & 15) != 0) || (rest == 3 && (last & 3) != 0)) { return -22; }
+    let groups = (end / 4) * 3;
+    if (rest == 0) { return groups; }
+    return groups + rest - 1;
+}
+
+pub fn encode(src: scoped []u8, out: []mut u8, mode: i64) i64 {
+    let need = self::encoded_len(len(src), mode);
+    if (need < 0) { return need; }
+    if (slice_overlaps(src, out) != 0) { return -22; }
+    if (need > len(out)) { return -34; }
+    var i = 0;
+    var j = 0;
+    while (len(src) - i >= 3) {
+        let a: i64 = src[i];
+        let b: i64 = src[i + 1];
+        let c: i64 = src[i + 2];
+        out[j] = self::digit(a >> 2, mode);
+        out[j + 1] = self::digit(((a & 3) << 4) | (b >> 4), mode);
+        out[j + 2] = self::digit(((b & 15) << 2) | (c >> 6), mode);
+        out[j + 3] = self::digit(c & 63, mode);
+        i = i + 3;
+        j = j + 4;
+    }
+    if (i < len(src)) {
+        let a: i64 = src[i];
+        out[j] = self::digit(a >> 2, mode);
+        if (len(src) - i == 2) {
+            let b: i64 = src[i + 1];
+            out[j + 1] = self::digit(((a & 3) << 4) | (b >> 4), mode);
+            out[j + 2] = self::digit((b & 15) << 2, mode);
+        } else {
+            out[j + 1] = self::digit((a & 3) << 4, mode);
+            if ((mode & 1) == 0) { out[j + 2] = 61; }
+        }
+        if ((mode & 1) == 0) { out[j + 3] = 61; }
+    }
+    return need;
+}
+
+pub fn decode(src: scoped []u8, out: []mut u8, mode: i64) i64 {
+    let need = self::decoded_len(src, mode);
+    if (need < 0) { return need; }
+    if (slice_overlaps(src, out) != 0) { return -22; }
+    if (need > len(out)) { return -34; }
+    var i = 0;
+    var j = 0;
+    while (j < need) {
+        let a = self::sextet(src[i], mode);
+        let b = self::sextet(src[i + 1], mode);
+        out[j] = (a << 2) | (b >> 4);
+        j = j + 1;
+        if (j == need) { return need; }
+        let c = self::sextet(src[i + 2], mode);
+        out[j] = ((b & 15) << 4) | (c >> 2);
+        j = j + 1;
+        if (j == need) { return need; }
+        let d = self::sextet(src[i + 3], mode);
+        out[j] = ((c & 3) << 6) | d;
+        j = j + 1;
+        i = i + 4;
+    }
+    return need;
+}

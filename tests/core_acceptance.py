@@ -70,6 +70,7 @@ def windows_sources():
             JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, U64_ORDER, Path("lib/checked_int.zcr"),
             FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-returned-snapshot.zcr",
             FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
+            FIXTURES / "encoding.zcr",
             Path("tests/fixtures/append.zcr"), FIXTURES / "atomic-replace.zcr",
             Path("tests/fixtures/time_duration.zcr"), Path("tests/fixtures/time_duration_fake.zcr"),
             Path("tests/fixtures/time_fake_clock.zcr"), UTC_TIMESTAMP,
@@ -276,6 +277,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                         cwd=work, env=env, capture_output=True, timeout=30)
                 assert (result.returncode, result.stdout, result.stderr) == (status, b"", b""), result
                 passed(name + " (native and interpreted)")
+        exercise("encoding.py")(compiler, root, target, work, build=build, env=env)
+        passed("std-encoding (native and interpreted, default and opt)")
         exercise("condition_parens.py")(
             compiler, root, target, work, build=build, env=env,
             relative_output=(lambda p: checkout_output(root, p)) if windows else (lambda p: p),
