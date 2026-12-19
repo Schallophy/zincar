@@ -1,0 +1,51 @@
+include "@ROOT@/rt/zcr.zcr";
+import "xxhash.zcr";
+
+unsafe fn parse_num(s) i64 {
+    var v = 0;
+    var i = 0;
+    while (get8(s + i) != 0) {
+        v = v * 10 + (get8(s + i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+unsafe fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    var mode: i64 = 32;
+    var len: i64 = 65536;
+    var iters: i64 = 20000;
+    if (argc > 1) { mode = parse_num(zcr_argv(sp, 1)); }
+    if (argc > 2) { len = parse_num(zcr_argv(sp, 2)); }
+    if (argc > 3) { iters = parse_num(zcr_argv(sp, 3)); }
+    if (len > 65536) { len = 65536; }
+
+    var buf: [65536]u8 = [];
+    var st: u32 = 1;
+    var i: i64 = 0;
+    while (i < 65536) {
+        st = st * 1664525 + 1013904223;
+        buf[i] = (st >> 24) & 0xff;
+        i = i + 1;
+    }
+    var acc: u64 = 0;
+    var it: i64 = 0;
+    let p: *u8 = ptr(buf);
+    if (mode == 32) {
+        while (it < iters) {
+            let h: u32 = xxhash::XXH32(p, len, it);
+            acc = acc ^ h;
+            it = it + 1;
+        }
+    } else {
+        while (it < iters) {
+            let h: u64 = xxhash::XXH64(p, len, it);
+            acc = acc ^ h;
+            it = it + 1;
+        }
+    }
+    zcr_putn(acc & 0x7fffffff);
+    zcr_print("\n");
+    return 0;
+}

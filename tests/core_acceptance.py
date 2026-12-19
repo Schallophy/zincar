@@ -82,7 +82,8 @@ def windows_sources():
             FIXTURES / "local-tcp.zcr", Path("tests/local_tcp.py"), Path("lib/net.zcr"),
             Path("tests/std_use.py"), Path("tests/local_module_use.py"), Path("tools/now_ms.zcr"),
             Path("bench/developer_input.zcr"), Path("tools/pecheck.zcr"), FIXTURES / "byte-values.zcr",
-            FIXTURES / "byte-snapshot-range.zcr")
+            FIXTURES / "byte-snapshot-range.zcr",
+            Path("vendor/xxhash/src/xxhash.zcr"), Path("vendor/xxhash/tests/portable.zcr"))
 
 
 def checkout_output(root, output):
@@ -344,6 +345,17 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                      env=env, capture_output=True, timeout=30)
                 assert (run.returncode, run.stdout, run.stderr) == (42, b"", b""), run
         passed("byte-values")
+        xxhash = Path("vendor/xxhash/tests/portable.zcr")
+        for name, flags in (("vendor-xxhash", ()), ("vendor-xxhash-opt", ("--opt",))):
+            app = build(name, xxhash, *flags)
+            p = subprocess.run([app], cwd=work, env=env, capture_output=True, timeout=30)
+            assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
+        if source_installed:
+            p = subprocess.run([*cli, "run", xxhash], cwd=root, env=env,
+                               capture_output=True, timeout=30)
+            assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
+        passed("vendor-xxhash")
+
         exercise("text_stream.py")(compiler, root, target, work, build=build, env=env)
         passed("owned-text-stream")
         exercise("text_result.py")(compiler, root, target, work, build=build, env=env)

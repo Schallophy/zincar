@@ -1,0 +1,29 @@
+import "../src/xxhash.zcr";
+
+// Fixed vectors from the pinned upstream C reference (see diff_ref.c).
+// The inputs span empty, misaligned, short/tail and long paths.
+unsafe fn vector(buf: *u8, n: i64, offset: i64, seed: i64, h32: i64, hi: i64, lo: i64) i64 {
+    let p = buf + offset;
+    var s32: [4]u32 = [0, 1, 2654435761, 123456789];
+    var s64: [4]u64 = [0, 1, 2654435761, 1234567890123456789];
+    let wide = xxhash::XXH64(p, n, s64[seed]);
+    return xxhash::XXH32(p, n, s32[seed]) == h32 &&
+        ((wide >> 32) & 0xffffffff) == hi && (wide & 0xffffffff) == lo;
+}
+
+unsafe fn main() i64 {
+    var buf: [65544]u8 = [];
+    var state: u64 = 0x12345678;
+    for i in 0..65544 {
+        state = (state * 1103515245 + 12345) & 0xffffffff;
+        buf[i] = (state >> 16) & 0xff;
+    }
+    let b: *u8 = ptr(buf);
+    if (!vector(b, 0, 0, 0, 46947589, 4014398263, 1373170073) ||
+        !vector(b, 1, 1, 3, 2360089335, 708912712, 3029861898) ||
+        !vector(b, 16, 3, 2, 2864122096, 502981773, 658655131) ||
+        !vector(b, 33, 7, 1, 2844622183, 2256473181, 3644207692) ||
+        !vector(b, 4096, 2, 3, 3048057462, 3208335949, 2324404158) ||
+        !vector(b, 65536, 7, 0, 3082876065, 2286275354, 786401287)) { return 1; }
+    return 42;
+}
