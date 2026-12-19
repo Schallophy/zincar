@@ -45,5 +45,10 @@ cmp -s "$TMP/same" "$TMP/A" && [ "$rc" -eq 0 ]; check $? "apply empty patch"
 "$TP" apply "$TMP/C2" "$TMP/p1.patch" "$TMP/nope" >/dev/null 2>&1
 [ "$?" -eq 2 ] && [ ! -e "$TMP/nope" ]; check $? "patch mismatch fails without output"
 
+# Missing patch is an error, not an empty patch; do not overwrite a result.
+printf 'preserve\n' > "$TMP/prior"
+"$TP" apply "$TMP/A" "$TMP/absent.patch" "$TMP/prior" >/dev/null 2>&1; rc=$?
+[ "$rc" -eq 2 ] && [ "$(cat "$TMP/prior")" = preserve ]; check $? "missing patch preserves existing output"
+
 echo "patch/merge tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
