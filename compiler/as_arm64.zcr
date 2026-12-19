@@ -492,7 +492,6 @@ fn arm_assemble(file, report, companion, budget, target) {
     put64(g + 400, budget);
     put64(g + 144, target);
     put64(g + 272, target == 4);
-    let src = alloc(ASM_SRC_BUF);
     let code = alloc(ASM_TEXT);
     let data = alloc(ASM_DATA);
     let ro = alloc(ASM_RODATA);
@@ -502,44 +501,41 @@ fn arm_assemble(file, report, companion, budget, target) {
     arm_zero(data, ASM_DATA);
     arm_zero(ro, ASM_RODATA);
     arm_zero(code, ASM_TEXT);
-    put64(g + 0, src);
     put64(g + 16, img);
     sym_resize(g, as_symbol_sizes::INITIAL_BUCKETS);
     asm_output_plane(g, code, ASM_TEXT, 0);
     put64(g + 160, data);
     put64(g + 320, ro);
 
-    var n = 0;
-    if (target == 4 && zcr_strcmp(file, "--stdin") == 0) {
-        while (n <= ASM_SRC) {
-            let got = sys_read(0, src + n, ASM_SRC + 1 - n);
-            if (got != 0 - 4) {
-                if (got < 0) { zcr_eprintln("zincar-as: cannot read stdin"); return 1; }
-                if (got == 0) { break; }
-                n = n + got;
-            }
-        }
-    } else { n = zcr_readfile(file, src, ASM_SRC); }
-    if (n < 0) { zcr_eprintln("zincar-as: cannot read file"); return 1; }
-    if (n > ASM_SRC) { zcr_eprintln("zincar-as: file too large (limit 4 MiB)"); return 1; }
+    // Complete all reads and possible relocations before recording any
+    // symbols: the symbol table borrows names from the final input buffer.
+    let input = alloc(24);
+    zcr_memset(input, 0, 24);
+    let stdin = target == 4 && zcr_strcmp(file, "--stdin") == 0;
+    let input_rc = asm_input_file(input, file, stdin);
+    if (input_rc != 0) { return asm_input_error(input, input_rc, 0); }
     if (companion != 0) {
         put64(g + 344, 1);
-        if (n >= ASM_SRC) { a_fail(0, "combined assembly exceeds 4 MiB"); }
-        put8(src + n, 10);
-        n = n + 1;
-        let cn = zcr_readfile(companion, src + n, ASM_SRC - n);
-        if (cn < 0) { a_fail(0, "cannot read companion assembly"); }
-        if (cn > ASM_SRC - n) { a_fail(0, "combined assembly exceeds 4 MiB"); }
-        n = n + cn;
+        let separator = asm_input_put(input, 10);
+        if (separator != 0) { return asm_input_error(input, separator, 1); }
+        let companion_rc = asm_input_file(input, companion, 0);
+        if (companion_rc != 0) { return asm_input_error(input, companion_rc, 1); }
     }
+    let src = get64(input);
+    let n = get64(input + 8);
     put8(src + n, 0);
+    put64(g + 0, src);
     put64(g + 152, has_gvar_src(src, n));
     arm_pass1(g, src, n);
     asm_output_plane(g, code, ASM_TEXT, 0);
     arm_pass2(g, src, n);
     let startp = "_start";
     let start = sym_get(g, startp, zcr_strlen(startp));
-    if (start < 0) { zcr_eprintln("zincar-as: no _start label"); return 1; }
+    if (start < 0) {
+        asm_input_release(input);
+        zcr_eprintln("zincar-as: no _start label");
+        return 1;
+    }
     var total = 0;
     if (target == 4) {
         if (start < ARM_BASE + arm_hdr(g) || start >= ARM_BASE + arm_hdr(g) + G_TLEN(g)) {
@@ -547,6 +543,8 @@ fn arm_assemble(file, report, companion, budget, target) {
         }
         total = arm_elf(g, start);
     } else { total = arm_build(g, start - (ARM_BASE + arm_hdr(g)), out); }
+    let released = asm_input_release(input);
+    if (released != 0) { return asm_input_error(input, released, 0); }
     if (report) {
         asm_cap_common(g, n, total);
         asm_cap_row("text_bytes", G_TLEN(g), ASM_TEXT);
