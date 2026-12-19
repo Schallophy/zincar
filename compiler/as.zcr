@@ -1181,8 +1181,42 @@ fn arith(g, mp, mn) {
     return 0;
 }
 
+// Parse a signed literal, not a symbol: the shortest encoding must have the
+// same length in all three passes. Bound accumulation before each multiply,
+// since the general numeric parser intentionally allows wrapping i64 values.
+fn imul_literal(g, p, n) {
+    var i = 0;
+    var neg = 0;
+    if (i < n && get8(p) == 45) { neg = 1; i = 1; }
+    else if (i < n && get8(p) == 43) { i = 1; }
+    var base = 10;
+    if (i + 1 < n && get8(p + i) == 48) {
+        let c = lower(get8(p + i + 1));
+        if (c == 120) { base = 16; i = i + 2; }
+        else if (c == 111) { base = 8; i = i + 2; }
+        else if (c == 98) { base = 2; i = i + 2; }
+    }
+    if (i >= n) { a_fail(G_LINE(g), "imul immediate must be an integer literal"); }
+    let lim = 2147483647 + neg;
+    var imm = 0;
+    var too_large = 0;
+    while (i < n) {
+        let d = digit(get8(p + i));
+        if (d < 0 || d >= base) { a_fail(G_LINE(g), "imul immediate must be an integer literal"); }
+        if (too_large == 0) {
+            if (imm > (lim - d) / base) { too_large = 1; }
+            else { imm = imm * base + d; }
+        }
+        i = i + 1;
+    }
+    if (too_large) { a_fail(G_LINE(g), "imul immediate out of signed 32-bit range"); }
+    if (neg) { return 0 - imm; }
+    return imm;
+}
+
 fn imul_ins(g, mp, mn) {
-    need(g, mp, mn, 2);
+    let n = G_NOP(g);
+    if (n != 2 && n != 3) { a_fail(G_LINE(g), "imul requires 2 or 3 operands"); }
     opk(g, 0);
     opk(g, 1);
     if (OP_KIND(g, 0) != 1 || OP_KIND(g, 1) != 1 || OP_W(g, 0) != 64) {
@@ -1190,10 +1224,26 @@ fn imul_ins(g, mp, mn) {
     }
     let d = OP_NUM(g, 0);
     let s = OP_NUM(g, 1);
+    if (n == 2) {
+        rex(g, 1, (d / 8) % 2, 0, (s / 8) % 2);
+        b8(g, 0x0f);
+        b8(g, 0xaf);
+        modrm(g, 3, d, s);
+        return 0;
+    }
+    if (OP_W(g, 1) != 64) { a_fail(G_LINE(g), "imul requires reg64, reg64"); }
+    let slot = OP_SLOT(g, 2);
+    let imm = imul_literal(g, get64(slot), get64(slot + 8));
     rex(g, 1, (d / 8) % 2, 0, (s / 8) % 2);
-    b8(g, 0x0f);
-    b8(g, 0xaf);
-    modrm(g, 3, d, s);
+    if (imm >= 0 - 128 && imm <= 127) {
+        b8(g, 0x6b);
+        modrm(g, 3, d, s);
+        b8(g, low8(imm));
+    } else {
+        b8(g, 0x69);
+        modrm(g, 3, d, s);
+        b32(g, imm);
+    }
     return 0;
 }
 
@@ -1413,7 +1463,7 @@ fn unescape(g, p, n) {
 }
 
 fn numbers(g, p, n, width) {
-    let cnt = sops(g, p, n);
+    let cnt = sops(g, p, n, 0);
     var i = 0;
     while (i < cnt) {
         let v = resolve(g, get64(OP_SLOT(g, i) + 0), get64(OP_SLOT(g, i) + 8));
@@ -1497,7 +1547,7 @@ fn has_space(p, n) {
 //
 // The slot is later rewritten by op() into kind/num/w/disp — both reuse the same memory,
 // and correctness rests on "take the text first, then parse". opk() merges the two steps into one.
-fn sops(g, p, n) {
+fn sops(g, p, n, imul) {
     var cnt = 0;
     var i = 0;
     var start = 0;
@@ -1519,6 +1569,8 @@ fn sops(g, p, n) {
                 put64(OP_SLOT(g, cnt) + 0, p + a);
                 put64(OP_SLOT(g, cnt) + 8, b - a);
                 cnt = cnt + 1;
+            } else if (imul && n != 0) {
+                a_fail(G_LINE(g), "imul operand is empty");
             }
             start = i + 1;
             if (i == n) { break; }
@@ -1656,7 +1708,7 @@ fn proc(g, p0, n0, line) {
     var o = p + w2; var on = n - w2;
     let s3 = skip_ws(o, on);
     o = o + s3; on = on - s3;
-    put64(g + 80, sops(g, o, on));
+    put64(g + 80, sops(g, o, on, same_ci(mn, mnn, "imul", 4)));
     return do_ins(g, mn, mnn);
 }
 

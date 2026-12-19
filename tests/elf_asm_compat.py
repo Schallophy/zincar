@@ -3,6 +3,7 @@ import argparse
 import pathlib
 import re
 import subprocess
+import sys
 import tempfile
 
 
@@ -59,6 +60,58 @@ def verify(compiler, assembler, asm_driver, linker, readelf, root):
             print(f"Linux ELF shared assembly: {name}: native and external exit {status}")
 
 
+def verify_imul(assembler, asm_driver, objcopy, root):
+    ref = pathlib.Path(__file__).resolve().parents[1] / "asm0/zincaras.py"
+    expected = bytes.fromhex("""
+        48 0f af c3 4d 0f af c1
+        48 6b c3 7f 4d 6b ca 80
+        49 69 c3 80 00 00 00 4c 69 e0 7f ff ff ff
+        4d 69 fe ff ff ff 7f 49 69 d0 00 00 00 80
+        48 6b fe 7f c3
+    """)
+    rejected = (
+        ("imul rax", "requires 2 or 3 operands"),
+        ("imul rax, rbx, 1, 2", "requires 2 or 3 operands"),
+        ("imul rax,, rbx, 1", "operand is empty"),
+        ("imul rax, rbx, 1,", "operand is empty"),
+        ("imul eax, rbx, 1", "requires reg64, reg64"),
+        ("imul rax, ebx, 1", "requires reg64, reg64"),
+        ("imul rax, [rbx], 1", "requires reg64, reg64"),
+        ("imul rax, rbx, rcx", "must be an integer literal"),
+        ("imul rax, rbx, _start", "must be an integer literal"),
+        ("imul rax, rbx, 0x", "must be an integer literal"),
+        ("imul rax, rbx, 2147483648", "out of signed 32-bit range"),
+        ("imul rax, rbx, -2147483649", "out of signed 32-bit range"),
+        ("imul rax, rbx, 18446744073709551617", "out of signed 32-bit range"),
+    )
+    with tempfile.TemporaryDirectory(prefix="zincar-imul-") as tmp:
+        work = pathlib.Path(tmp)
+        for name in ("imul-encodings.s", "imul-run.s"):
+            listing = root / name
+            reference = work / "reference"
+            native = run([assembler, str(listing)], work)
+            run([sys.executable, "-I", "-B", str(ref), str(listing), "-o", str(reference)], work)
+            image = native.stdout
+            assert not native.stderr and image == reference.read_bytes(), name
+            if name == "imul-encodings.s":
+                assert image[:4] == b"\x7fELF" and image[120:] == expected, image[120:].hex()
+                (work / "system.s").write_bytes(b".intel_syntax noprefix\n" + listing.read_bytes())
+                run([*asm_driver, "system.s", "-o", "system.o"], work)
+                run([objcopy, "--dump-section", ".text=system.text", "system.o"], work)
+                assert (work / "system.text").read_bytes() == expected
+            else:
+                executable(work / "native", image)
+                p = run([str(work / "native")], work, expected=42)
+                assert not p.stdout and not p.stderr
+        for text, diagnostic in rejected:
+            (work / "bad.s").write_text(".text\n_start:\n    " + text + "\n", encoding="ascii")
+            p = run([assembler, "bad.s"], work, expected=1)
+            q = run([sys.executable, "-I", "-B", str(ref), "bad.s", "-o", "unexpected"], work, expected=1)
+            assert not p.stdout and not q.stdout and not (work / "unexpected").exists(), text
+            assert p.stderr == q.stderr and diagnostic.encode("ascii") in p.stderr, (text, p.stderr, q.stderr)
+    print(f"Linux x86 imul: exact native/Python/system bytes, native arithmetic and {len(rejected)} rejections")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("compiler", type=lambda f: str(pathlib.Path(f).resolve()))
@@ -67,13 +120,15 @@ if __name__ == "__main__":
     p.add_argument("--gnu-as", help="use GNU as instead of Clang")
     p.add_argument("--ld", default="ld")
     p.add_argument("--readelf", default="readelf")
+    p.add_argument("--objcopy", default="objcopy")
     p.add_argument("--self-build", action="store_true")
     a = p.parse_args()
     asm_driver = ([a.gnu_as, "--64"] if a.gnu_as else
                   [a.clang, "--target=x86_64-unknown-linux-gnu",
                    "-c", "-x", "assembler"])
-    verify(a.compiler, a.assembler, asm_driver, a.ld, a.readelf,
-           pathlib.Path(__file__).resolve().parent / "fixtures" / "elf-asm")
+    fixtures = pathlib.Path(__file__).resolve().parent / "fixtures" / "elf-asm"
+    verify(a.compiler, a.assembler, asm_driver, a.ld, a.readelf, fixtures)
+    verify_imul(a.assembler, asm_driver, a.objcopy, fixtures)
 
     if a.self_build:
         repo = pathlib.Path(__file__).resolve().parent.parent
