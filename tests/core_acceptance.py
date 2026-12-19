@@ -80,7 +80,8 @@ def windows_sources():
             LINE_READER_EXAMPLES / "jsonl-transform.zcr",
             GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE,
             FIXTURES / "local-tcp.zcr", Path("tests/local_tcp.py"), Path("lib/net.zcr"),
-            Path("tests/std_use.py"), Path("tests/local_module_use.py"), Path("tools/now_ms.zcr"))
+            Path("tests/std_use.py"), Path("tests/local_module_use.py"), Path("tools/now_ms.zcr"),
+            Path("bench/developer_input.zcr"))
 
 
 def checkout_output(root, output):
@@ -269,6 +270,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         if source_installed:
             exercise("now_ms.py")(root, cli, env=env)
             passed("now-ms-script")
+            exercise("developer_input.py")(root, cli, env=env)
+            passed("developer-input-script")
         if compiler is None:
             compiler = root / ".build/test/zincar1"
         for label, fixture, status in (("checked-int", CHECKED_INT, 0), ("u64-order", U64_ORDER, 42)):
