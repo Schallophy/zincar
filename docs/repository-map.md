@@ -12,6 +12,7 @@ where a change belongs and what should stay reproducible.
 | Standalone historical exhibit | [`seed0/`](../seed0/) | The hand-written ELF hello demonstrates an earlier starting point. It is not a compiler bootstrap input, but its own demonstration and tests are intentional. |
 | Tests and deterministic fixtures | [`tests/`](../tests/), [`tests/fixtures/`](../tests/fixtures/), [`tests/golden/`](../tests/golden/) | These encode observable behavior and regressions. A digest can be a reproducibility check; it is not a disposable build output. |
 | Examples and experiments | [`examples/`](../examples/), [`experiments/`](../experiments/), [`bench/`](../bench/) | Check dependencies and reproduce before retiring anything. Some files double as native acceptance fixtures or performance baselines. |
+| Optional C translation and vendored upstreams | [`translate/`](../translate/), [`vendor/`](../vendor/) | The converter uses pinned Clang LibTooling; the generated sources build with Zincar alone. See [translation](translation.md). |
 | Generated outputs | `.build/`, `.cache/zincar-tests/`, adjacent `*.mkexe` stamps | Local artifacts and receipts, not source replacements or the toolchain provenance. Keep them out of tracked changes. |
 
 ## Verify a change
