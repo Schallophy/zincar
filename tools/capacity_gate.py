@@ -343,18 +343,20 @@ def verify(target, compiler, assembler):
         print("Assembler output spans: arithmetic and lawful near-limit ARM data", flush=True)
         branch_fits = work / "arm-branch-width.zcr"
         branch_fits.write_bytes((
-            'include "../compiler/as_branch.zcr";\n'
+            'import "../compiler/as_branch.zcr";\n'
             'fn main() i64 {\n'
-            '  if (!a_branch_fits(-1048576, A64_COND_REACH) || '
-            '!a_branch_fits(1048572, A64_COND_REACH)) { return 1; }\n'
-            '  if (a_branch_fits(-1048580, A64_COND_REACH) || '
-            'a_branch_fits(1048576, A64_COND_REACH)) { return 2; }\n'
-            '  if (!a_branch_fits(-134217728, A64_BRANCH_REACH) || '
-            '!a_branch_fits(134217724, A64_BRANCH_REACH)) { return 3; }\n'
-            '  if (a_branch_fits(-134217732, A64_BRANCH_REACH) || '
-            'a_branch_fits(134217728, A64_BRANCH_REACH)) { return 4; }\n'
-            '  if (a_branch_fits(-2, A64_COND_REACH) || '
-            'a_branch_fits(2, A64_BRANCH_REACH)) { return 5; }\n'
+            '  let cond = as_branch::A64_COND_REACH;\n'
+            '  let branch = as_branch::A64_BRANCH_REACH;\n'
+            '  if (!as_branch::fits(-1048576, cond) || '
+            '!as_branch::fits(1048572, cond)) { return 1; }\n'
+            '  if (as_branch::fits(-1048580, cond) || '
+            'as_branch::fits(1048576, cond)) { return 2; }\n'
+            '  if (!as_branch::fits(-134217728, branch) || '
+            '!as_branch::fits(134217724, branch)) { return 3; }\n'
+            '  if (as_branch::fits(-134217732, branch) || '
+            'as_branch::fits(134217728, branch)) { return 4; }\n'
+            '  if (as_branch::fits(-2, cond) || '
+            'as_branch::fits(2, branch)) { return 5; }\n'
             '  return 42;\n}\n').encode('ascii'))
         run_fixture(branch_fits.name)
         first, last = (
