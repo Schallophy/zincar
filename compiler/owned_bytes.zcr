@@ -10,8 +10,10 @@ const OWN_TEXT_RETURNED = -307; // Text carrier may own raw or prepared payload.
 const OWN_INPUT_TAG = -308;
 const OWN_BYTE_VALUE_TAG = -309;
 const OWN_BYTE_SNAPSHOT_TAG = -310;
+const OWN_BYTE_SNAPSHOT_VIEW = -311;
 const OWN_BYTE_VALUE_INIT = 26;
 const OWN_BYTE_SNAPSHOT_INIT = 27;
+const OWN_BYTE_SNAPSHOT_NARROW = 28;
 const OWN_TEXT_HEADER = 16;
 const OWN_BYTE_RELEASED = -302;
 const OWN_BYTE_BORROWED = -303;
@@ -59,6 +61,7 @@ fn owner_op(p, n) {
     if (name_is(p, n, "stdin_input", 11)) { return OWN_STDIN_INPUT; }
     if (name_is(p, n, "byte_value", 10)) { return OWN_BYTE_VALUE_INIT; }
     if (name_is(p, n, "byte_snapshot", 13)) { return OWN_BYTE_SNAPSHOT_INIT; }
+    if (name_is(p, n, "bytes_narrow", 12)) { return OWN_BYTE_SNAPSHOT_NARROW; }
     return 0;
 }
 
@@ -122,6 +125,17 @@ fn text_local_copied(s) {
 
 fn text_prepared(ptr) { return get64(ptr + 16) == OWN_TEXT_PREPARED; }
 
+fn byte_snapshot_view(ptr) { return get64(ptr + 16) == OWN_BYTE_SNAPSHOT_VIEW; }
+
+// Snapshot slot 0 always denotes the original backing payload; slot 3
+// stores its view's absolute offset rather than an owner capacity ceiling.
+// Never use this interior address for retaining, disposing, or freeing.
+fn owner_view_base(g, ptr) {
+    let base = owner_load(g, ptr, 0);
+    if (byte_snapshot_view(ptr)) { return own_bin(g, 1, base, owner_load(g, ptr, 3)); }
+    return base;
+}
+
 fn text_head(g, base) { return own_bin(g, 2, base, vnew(g, 0, OWN_TEXT_HEADER)); }
 
 fn gen_text_copy(g, s, a) {
@@ -138,7 +152,8 @@ fn gen_text_copy(g, s, a) {
 // Direct local bindings never grow the live retain count in a loop.
 fn owner_copy_prepared(g, s, src, tag) {
     let dst = owner_init_slot(g, 0);
-    put64(dst + 16, OWN_TEXT_PREPARED);
+    let snapshot = tag == OWN_BYTE_SNAPSHOT_TAG;
+    put64(dst + 16, b2(snapshot, OWN_BYTE_SNAPSHOT_VIEW, OWN_TEXT_PREPARED));
     let done = new_lab(g);
     let base = owner_load(g, src, 0);
     sc_guard(g, base, 15, owner_zero(g), done);
@@ -149,7 +164,8 @@ fn owner_copy_prepared(g, s, src, tag) {
     emit_store(g, head, 0, own_bin(g, 1, vnew(g, 1, refs), vnew(g, 0, 1)), 8);
     emit_jump(g, done);
     emit_label(g, done);
-    for (var i = 0; i < 4; i = i + 1) { owner_store(g, dst, i, owner_load(g, src, i)); }
+    for (var i = 0; i < 3; i = i + 1) { owner_store(g, dst, i, owner_load(g, src, i)); }
+    if (!snapshot || byte_snapshot_view(src)) { owner_store(g, dst, 3, owner_load(g, src, 3)); }
     return owner_bind_storage(g, s, dst, tag);
 }
 
@@ -162,7 +178,7 @@ fn gen_byte_value_copy(g, s, a, tag) {
     }
     let b = byte_buffer_named(g, a, line, 1, 0);
     let src = get64(b + 56);
-    if (get64(b + 48) == OWN_BYTE_TAG || !text_prepared(src)) {
+    if (get64(b + 48) == OWN_BYTE_TAG || (!text_prepared(src) && !byte_snapshot_view(src))) {
         g_fail(g, line, "byte_snapshot requires a byte value or snapshot");
     }
     return owner_copy_prepared(g, s, src, tag);
@@ -221,7 +237,7 @@ fn gen_owner_result_binding(g, s, expr, tag) {
     }
     let slot = gen_call_sret(g, expr, line, 32);
     let status = b2(tag == OWN_TEXT_TAG, OWN_TEXT_RETURNED,
-                    b2(tag == OWN_BYTE_SNAPSHOT_TAG, OWN_TEXT_PREPARED, 0));
+                    b2(tag == OWN_BYTE_SNAPSHOT_TAG, OWN_BYTE_SNAPSHOT_VIEW, 0));
     let src = owner_state(g, VT(slot), VN(slot), status);
     return owner_bind_storage(g, s, src, tag);
 }
@@ -302,7 +318,7 @@ fn gen_owned_bytes_view(g, a) {
     else { b = byte_buffer_named(g, n_child(a), line, 1, 0); }
     borrow_push(g, b, line, 1);
     let state = get64(b + 56);
-    let addr = owner_load(g, state, 0);
+    let addr = owner_view_base(g, state);
     let len = owner_load(g, state, 1);
     return vpair(g, VT(addr), VN(addr), VT(len), VN(len));
 }
@@ -350,7 +366,7 @@ fn text_drop_prepared(g, base) {
 }
 
 fn owner_drop_backing(g, ptr, base) {
-    if (text_prepared(ptr)) { return text_drop_prepared(g, base); }
+    if (text_prepared(ptr) || byte_snapshot_view(ptr)) { return text_drop_prepared(g, base); }
     if (get64(ptr + 16) != OWN_TEXT_RETURNED) {
         return owner_free(g, base, owner_load(g, ptr, 2));
     }
@@ -524,7 +540,7 @@ fn owner_element(g, e, op, ptr, res, failed, done) {
         sc_guard(g, val, 13, vnew(g, 0, 255), failed);
         if (text_prepared(ptr)) { owner_reserve(g, ptr, owner_load(g, ptr, 1), res, done); }
     }
-    let addr = own_bin(g, 1, owner_load(g, ptr, 0), idx);
+    let addr = own_bin(g, 1, owner_view_base(g, ptr), idx);
     if (op == 5) { return emit_load(g, res, addr, 0, 1); }
     return emit_store(g, addr, 0, val, 1);
 }
@@ -614,7 +630,37 @@ fn owner_args(g, e, op, ptr, res) {
     return 0;
 }
 
+// Both endpoints are evaluated before checking or changing the view.
+fn gen_byte_snapshot_narrow(g, e) {
+    let line = n_line(e);
+    if (n_kids(e) != 3) { g_fail(g, line, "bytes_narrow expects a snapshot, start, and end"); }
+    let b = owner_named_tag(g, n_kid(e, 0), line, OWN_BYTE_SNAPSHOT_TAG, 0);
+    let mark = borrow_mark(g);
+    borrow_push(g, b, line, 0);
+    let lo = owner_integer(g, n_kid(e, 1), "byte snapshot start must be integer");
+    let hi = owner_integer(g, n_kid(e, 2), "byte snapshot end must be integer");
+    let ptr = get64(b + 56);
+    let res = new_tmp(g);
+    let bad = new_lab(g);
+    let done = new_lab(g);
+    sc_guard(g, lo, 11, owner_zero(g), bad);
+    sc_guard(g, hi, 11, lo, bad);
+    sc_guard(g, hi, 13, owner_load(g, ptr, 1), bad);
+    // 0 <= lo <= hi <= length; inherited offset + length is bounded by
+    // the original backing and can never overflow even for nested ranges.
+    owner_store(g, ptr, 3, own_bin(g, 1, owner_load(g, ptr, 3), lo));
+    owner_store(g, ptr, 1, own_bin(g, 2, hi, lo));
+    emit_const(g, res, 0);
+    emit_jump(g, done);
+    emit_label(g, bad);
+    emit_const(g, res, -34);
+    emit_label(g, done);
+    borrow_pop(g, mark);
+    return vnew(g, 1, res);
+}
+
 fn gen_owner_call(g, e, op) {
+    if (op == OWN_BYTE_SNAPSHOT_NARROW) { return gen_byte_snapshot_narrow(g, e); }
     let line = n_line(e);
     if ((op >= 10 && op < OWN_BYTES_TAKE) || op == OWN_INPUT_READ) { return gen_file_call(g, e, op); }
     if (op == OWN_STDIN_INPUT) { g_fail(g, line, "stdin_input() requires a direct scoped Input argument"); }
