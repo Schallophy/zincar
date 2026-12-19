@@ -308,8 +308,11 @@ sh tools/prepare-windows.sh ../zincar-kit
 
 The bootstrap rebuilds the frozen compiler and assembler from source, follows
 `bootstrap.lock` in order, then builds the current tools. The kit uses the normal
-`bin/zincar build --target=windows-x86_64` path, checks every PE, and carries the
-current sources alongside the Windows executables. Transfer it **without newline
+`bin/zincar build --target=windows-x86_64` path, checks every PE with a disposable host-native Zincar checker, and carries the
+current sources alongside the Windows executables. To check an individual
+artifact with an installed launcher, use
+`zincar run tools/pecheck.zcr -- FILE.exe`. This inspects structure only; the
+separate Wine integration test still uses its independent reference. Transfer the kit **without newline
 conversion** to a new writable folder. In that folder in Windows Command Prompt:
 
 ```bat

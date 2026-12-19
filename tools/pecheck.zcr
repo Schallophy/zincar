@@ -1,0 +1,365 @@
+use std.args
+use std.io
+include "../lib/strbuf.zcr";
+
+// Structural inspection only. The independent Wine integration test keeps
+// its own parser. Never map executable pages or import the inspected image.
+const IMAGE_BASE = 5368709120
+const FILE_ALIGNMENT = 512
+const SECTION_ALIGNMENT = 4096
+
+fn span(src: scoped []u8, at: i64, size: i64) bool {
+    return at >= 0 && size >= 0 && at <= len(src) && size <= len(src) - at
+}
+
+fn little(src: scoped []u8, at: i64, size: i64) i64 {
+    var word = 0
+    for i in 0..size {
+        let b: i64 = src[at + i]
+        word = word | (b << (8 * i))
+    }
+    return word
+}
+
+fn limit(src: scoped []u8, at: i64, end: i64) i64 {
+    var n = at
+    while n < end && src[n] != 0 { n = n + 1; }
+    return n
+}
+
+fn eq(src: scoped []u8, literal: []u8, insensitive: bool) bool {
+    if len(src) != len(literal) { return false; }
+    for i in 0..len(src) {
+        var b: i64 = src[i]
+        if insensitive && b >= 65 && b <= 90 { b = b + 32; }
+        if b != literal[i] { return false; }
+    }
+    return true
+}
+
+fn invalid(message: str) i64 {
+    io::write_text(io::STDERR, "PE-INVALID: ")
+    io::eprintln(message)
+    return 1
+}
+
+fn max(a: i64, b: i64) i64 {
+    if a > b { return a; }
+    return b
+}
+
+struct Sections { start: i64, count: i64 }
+
+fn rva_offset(src: scoped []u8, table: Sections, at: i64, size: i64) i64 {
+    for i in 0..table.count {
+        let section = table.start + i * 40
+        let vs = little(src, section + 8, 4)
+        let va = little(src, section + 12, 4)
+        let rs = little(src, section + 16, 4)
+        let fp = little(src, section + 20, 4)
+        if at >= va && at - va <= max(vs, rs) && size <= max(vs, rs) - (at - va) {
+            let delta = at - va
+            if delta <= rs && size <= rs - delta && span(src, fp + delta, size) {
+                return fp + delta
+            }
+            return -1
+        }
+    }
+    return -1
+}
+
+// Compare names on their decoded ASCII/replacement ordering. Offsets refer
+// to the same immutable input and were checked for an in-range terminator.
+fn compare(src: scoped []u8, a: i64, b: i64) i64 {
+    var i = 0
+    while true {
+        var av: i64 = src[a + i]
+        var bv: i64 = src[b + i]
+        if av >= 128 { av = 128; }
+        if bv >= 128 { bv = 128; }
+        if av != bv || av == 0 { return av - bv; }
+        i = i + 1
+    }
+    return 0
+}
+
+fn set_offset(items: mut owned_bytes, at: i64, value: i64) i64 {
+    for i in 0..8 {
+        let n = bytes_write(items, at * 8 + i, (value >> (i * 8)) & 255)
+        if n < 0 { return n; }
+    }
+    return 0
+}
+
+fn append_offset(items: mut owned_bytes, value: i64) i64 {
+    var word: [8]u8 = []
+    for i in 0..8 {
+        word[i] = (value >> (i * 8)) & 255
+    }
+    return bytes_append(items, word)
+}
+
+// Heap sorting only moves offsets. It avoids quadratic insertion costs when
+// checking an unusually large import table. Duplicate names are skipped later.
+fn sift(items: mut owned_bytes, src: scoped []u8, top: i64, count: i64) i64 {
+    var i = top
+    while i < count / 2 {
+        var child = i * 2 + 1
+        var next = little(bytes_view(items), child * 8, 8)
+        if child + 1 < count {
+            let other = little(bytes_view(items), (child + 1) * 8, 8)
+            if compare(src, next, other) < 0 {
+                child = child + 1
+                next = other
+            }
+        }
+        let current = little(bytes_view(items), i * 8, 8)
+        if compare(src, current, next) >= 0 { return 0; }
+        if set_offset(mut items, i, next) < 0 || set_offset(mut items, child, current) < 0 {
+            return -1
+        }
+        i = child
+    }
+    return 0
+}
+
+fn sort_imports(items: mut owned_bytes, src: scoped []u8) i64 {
+    let count = bytes_len(items) / 8
+    var top = count / 2
+    while top > 0 {
+        top = top - 1
+        if sift(mut items, src, top, count) < 0 { return -1; }
+    }
+    var size = count
+    while size > 1 {
+        size = size - 1
+        let first = little(bytes_view(items), 0, 8)
+        let last = little(bytes_view(items), size * 8, 8)
+        if set_offset(mut items, 0, last) < 0 || set_offset(mut items, size, first) < 0 ||
+           sift(mut items, src, 0, size) < 0 { return -1; }
+    }
+    return 0
+}
+
+fn imports(src: scoped []u8, table: Sections, opt: i64, names: mut owned_bytes) i64 {
+    let rva = little(src, opt + 120, 4)
+    let size = little(src, opt + 124, 4)
+    if rva == 0 || size == 0 { return invalid("no import directory"); }
+    let directory = rva_offset(src, table, rva, size)
+    if directory < 0 { return invalid("import directory lies outside file data"); }
+    var first = 4294967296
+    var last = 0
+    var seen = 0
+    for i in 0..(size / 20) {
+        let d = directory + i * 20
+        let ilt = little(src, d, 4)
+        let name = little(src, d + 12, 4)
+        let iat = little(src, d + 16, 4)
+        if ilt == 0 && name == 0 && iat == 0 { break; }
+        let dll = rva_offset(src, table, name, 1)
+        if dll < 0 { return invalid("import DLL name lies outside file data"); }
+        let end = limit(src, dll, len(src))
+        if end == len(src) { return invalid("unterminated import DLL name"); }
+        let shell = eq(src[dll..end], "shell32.dll", true)
+        if !shell && !eq(src[dll..end], "kernel32.dll", true) {
+            return invalid("unexpected import DLL")
+        }
+        if iat < first { first = iat; }
+        var j = 0
+        while true {
+            let entry = rva_offset(src, table, ilt + j * 8, 8)
+            if entry < 0 { return invalid("ILT entry lies outside file data"); }
+            let val = little(src, entry, 8)
+            if val == 0 { break; }
+            if val < 0 { return invalid("ordinal imports are not expected here"); }
+            if val > 4294967293 { return invalid("import name lies outside file data"); }
+            let at = rva_offset(src, table, val + 2, 1)
+            if at < 0 { return invalid("import name lies outside file data"); }
+            let stop = limit(src, at, len(src))
+            if stop == len(src) { return invalid("unterminated import name"); }
+            if shell != eq(src[at..stop], "CommandLineToArgvW", false) {
+                return invalid("unexpected import")
+            }
+            let slot = rva_offset(src, table, iat + j * 8, 8)
+            if slot < 0 || little(src, slot, 8) != val {
+                return invalid("IAT entry does not match the ILT")
+            }
+            if eq(src[at..stop], "GetStdHandle", false) { seen = seen | 1; }
+            if eq(src[at..stop], "WriteFile", false) { seen = seen | 2; }
+            if eq(src[at..stop], "ExitProcess", false) { seen = seen | 4; }
+            if append_offset(mut names, at) < 0 { return invalid("cannot store import names"); }
+            j = j + 1
+        }
+        last = max(last, iat + (j + 1) * 8)
+    }
+    if seen != 7 { return invalid("missing required imports"); }
+    if little(src, opt + 208, 4) != first || little(src, opt + 212, 4) < last - first {
+        return invalid("IAT directory does not cover the import slots")
+    }
+    return 0
+}
+
+fn relocations(src: scoped []u8, table: Sections, opt: i64, text: i64, image_size: i64) i64 {
+    let rva = little(src, opt + 152, 4)
+    let size = little(src, opt + 156, 4)
+    if rva == 0 || size == 0 {
+        if ((little(src, opt + 70, 2) & 64) != 0) { return -1; }
+        return 0
+    }
+    var off = rva_offset(src, table, rva, size)
+    if off < 0 { return -1; }
+    let end = off + size
+    let va = little(src, text + 12, 4)
+    let vs = little(src, text + 8, 4)
+    var count = 0
+    while off < end {
+        if end - off < 8 { return -1; }
+        let page = little(src, off, 4)
+        let block = little(src, off + 4, 4)
+        if block < 8 || block > end - off || block % 2 != 0 { return -1; }
+        var p = off + 8
+        while p < off + block {
+            let entry = little(src, p, 2)
+            if entry != 0 {
+                let target = page + (entry & 4095)
+                if entry >> 12 != 10 || target < va || target - va >= vs { return -1; }
+                let datum = rva_offset(src, table, target, 8)
+                if datum < 0 { return -1; }
+                let value = little(src, datum, 8)
+                if value < IMAGE_BASE || value - IMAGE_BASE >= image_size { return -1; }
+                count = count + 1
+            }
+            p = p + 2
+        }
+        off = off + block
+    }
+    if count == 0 { return -1; }
+    return count
+}
+
+fn print_name(src: scoped []u8) i64 {
+    var buf: [3]u8 = []
+    for i in 0..len(src) {
+        let byte = src[i]
+        if byte < 128 {
+            buf[0] = byte
+            if io::write_all(io::STDOUT, buf[0..1]) != 1 { return 1; }
+        } else {
+            // Match Python's ASCII replacement decoding.
+            buf[0] = 239
+            buf[1] = 191
+            buf[2] = 189
+            if io::write_all(io::STDOUT, buf) != 3 { return 1; }
+        }
+    }
+    return 0
+}
+
+fn report(src: scoped []u8, table: Sections, names: scoped []u8, opt: i64, relocs: i64) i64 {
+    var storage: [256]u8 = []
+    let out = strbuf_init(view_mut(storage))
+    strbuf_append(out, "PE-OK: PE32+ x86-64 console, ")
+    strbuf_put_i64(out, len(src))
+    strbuf_append(out, " bytes, sections")
+    if io::write_text(io::STDOUT, strbuf_finish(out)) < 0 { return 1; }
+    for i in 0..table.count {
+        let base = table.start + i * 40
+        var stop = base + 8
+        // Python strips only trailing NULs from the eight-byte name.
+        while stop > base && src[stop - 1] == 0 { stop = stop - 1; }
+        if io::write_text(io::STDOUT, " ") < 0 || print_name(src[base..stop]) != 0 { return 1; }
+        strbuf_reset(out)
+        strbuf_append(out, "(")
+        strbuf_put_hex(out, little(src, base + 8, 4))
+        strbuf_append(out, ")")
+        if io::write_text(io::STDOUT, strbuf_finish(out)) < 0 { return 1; }
+    }
+    if io::write_text(io::STDOUT, ", imports ") < 0 { return 1; }
+    var previous = -1
+    for i in 0..(len(names) / 8) {
+        let offset = little(names, i * 8, 8)
+        if previous >= 0 && compare(src, previous, offset) == 0 { continue; }
+        if previous >= 0 && io::write_text(io::STDOUT, ",") < 0 { return 1; }
+        if print_name(src[offset..limit(src, offset, len(src))]) != 0 { return 1; }
+        previous = offset
+    }
+    if io::write_text(io::STDOUT, "\n") < 0 { return 1; }
+    strbuf_reset(out)
+    strbuf_append(out, "entry=")
+    strbuf_put_hex(out, little(src, opt + 16, 4))
+    strbuf_append(out, " image=")
+    strbuf_put_hex(out, IMAGE_BASE)
+    strbuf_append(out, " image_size=")
+    strbuf_put_hex(out, little(src, opt + 56, 4))
+    strbuf_append(out, " relocs=")
+    strbuf_put_i64(out, relocs)
+    if io::println(strbuf_finish(out)) < 0 { return 1; }
+    return 0
+}
+
+fn check(src: scoped []u8) i64 {
+    let names = owned_bytes()
+    if len(src) < 64 || little(src, 0, 2) != 23117 { return invalid("missing MZ header"); }
+    let pe = little(src, 60, 4)
+    if !span(src, pe, 24) || little(src, pe, 4) != 17744 { return invalid("missing PE signature"); }
+    if little(src, pe + 4, 2) != 34404 { return invalid("machine is not AMD64"); }
+    let opt = pe + 24
+    let opt_size = little(src, pe + 20, 2)
+    if opt_size < 240 || !span(src, opt, opt_size) { return invalid("optional header is too short"); }
+    if little(src, opt, 2) != 523 { return invalid("optional header is not PE32+"); }
+    if little(src, opt + 108, 4) < 16 { return invalid("expected 16 data directories"); }
+    let table = Sections { start: opt + opt_size, count: little(src, pe + 6, 2) }
+    if !span(src, table.start, table.count * 40) { return invalid("section table extends past EOF"); }
+    if little(src, opt + 24, 8) != IMAGE_BASE { return invalid("unexpected image base"); }
+    if little(src, opt + 68, 2) != 3 { return invalid("not a console subsystem image"); }
+    if little(src, opt + 32, 4) != SECTION_ALIGNMENT || little(src, opt + 36, 4) != FILE_ALIGNMENT {
+        return invalid("unexpected section/file alignment")
+    }
+    let image_size = little(src, opt + 56, 4)
+    if image_size % SECTION_ALIGNMENT != 0 { return invalid("SizeOfImage is not section-aligned"); }
+    if little(src, opt + 60, 4) % FILE_ALIGNMENT != 0 { return invalid("SizeOfHeaders is not file-aligned"); }
+
+    var text = -1
+    for i in 0..table.count {
+        let base = table.start + i * 40
+        let va = little(src, base + 12, 4)
+        let vs = little(src, base + 8, 4)
+        let rs = little(src, base + 16, 4)
+        let fp = little(src, base + 20, 4)
+        if rs != 0 && !span(src, fp, rs) { return invalid("section extends past EOF"); }
+        if va % SECTION_ALIGNMENT != 0 { return invalid("section is not aligned"); }
+        if va + max(vs, rs) > image_size { return invalid("section exceeds SizeOfImage"); }
+        if text < 0 && eq(src[base..base + 5], ".text", false) &&
+           little(src, base + 5, 3) == 0 { text = base; }
+    }
+    if text < 0 { return invalid("missing section .text"); }
+    let entry = little(src, opt + 16, 4)
+    if entry < SECTION_ALIGNMENT || entry >= little(src, text + 12, 4) + little(src, text + 8, 4) {
+        return invalid("entry point is outside .text")
+    }
+    if ((little(src, opt + 70, 2) & 256) == 0) { return invalid("NX_COMPAT is not set"); }
+    if imports(src, table, opt, mut names) != 0 { return 1; }
+    if sort_imports(mut names, src) < 0 { return invalid("cannot sort import names"); }
+    let relocs = relocations(src, table, opt, text, image_size)
+    if relocs < 0 { return invalid("malformed base relocation directory"); }
+    return report(src, table, bytes_view(names), opt, relocs)
+}
+
+fn main() i64 {
+    let image = owned_bytes()
+    if args::count() != 2 {
+        io::eprintln("usage: zincar run tools/pecheck.zcr -- FILE.exe")
+        return 2
+    }
+    let file = file_open_read(args::get(1))
+    if file_status(file) != 0 { return invalid("cannot open image"); }
+    var storage: [16384]u8 = []
+    let chunk = view_mut(storage)
+    while true {
+        let n = file_read(file, chunk)
+        if n < 0 { return invalid("cannot read image"); }
+        if n == 0 { break; }
+        if bytes_append(image, chunk[0..n]) < 0 { return invalid("cannot store image"); }
+    }
+    return check(bytes_view(image))
+}
