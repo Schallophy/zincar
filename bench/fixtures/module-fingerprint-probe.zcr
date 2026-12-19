@@ -182,7 +182,10 @@ fn fp_chain(h, p, map, prog, bridge, leaf, file) {
 fn main(h, sp) {
     let argc = zcr_argc(sp);
     let chain = argc == 3 && zcr_strcmp(zcr_argv(sp, 2), "--record-chain") == 0;
-    if (argc != 2 && !chain) { fp_reject("expected wrapper and optional --record-chain"); }
+    let stubs = argc == 3 && zcr_strcmp(zcr_argv(sp, 2), "--with-stubs") == 0;
+    if (argc != 2 && !chain && !stubs) {
+        fp_reject("expected wrapper and optional --record-chain or --with-stubs");
+    }
     let file = zcr_argv(sp, 1);
     let loader = alloc(LD_STATE);
     ld_init(loader, alloc(LD_ARENA));
@@ -199,6 +202,15 @@ fn main(h, sp) {
             fp_reject("expected exactly root -> dependent -> leaf local import edges");
         }
         leaf = get64(edges + 32);
+    } else if (stubs) {
+        let root = get64(edges);
+        for (var i = 0; i < get64(map + 40); i = i + 1) {
+            let edge = edges + 24 * i;
+            if ((get64(edge + 16) >> 32) != 0 ||
+                (i > 0 && zcr_strcmp(get64(edge), root) == 0)) {
+                fp_reject("expected one local wrapper import above local stub dependencies");
+            }
+        }
     } else if (get64(loader + 72) != 2 || get64(map + 40) != 1) {
         fp_reject("probe needs exactly one leaf import and no dependency closure");
     }
