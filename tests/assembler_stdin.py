@@ -1,5 +1,6 @@
-"""Exercise the x86 assembler's growable file, companion and stdin inputs."""
+"""Exercise the native assembler's growable file, companion and stdin inputs."""
 import json
+import platform
 from pathlib import Path
 import subprocess
 import sys
@@ -59,6 +60,44 @@ def exercise(assembler, *, cwd=ROOT, env=None):
         part.write_bytes(row * (PAST_OLD_LIMIT // len(row) + 1) + companion)
         grown = run("--target=linux-x86_64", primary, "--source=" + str(part))
         assert (grown.returncode, grown.stdout, grown.stderr) == (0, base.stdout, b""), grown
+        arm_src = (
+            b".text\n.globl _start\n_start:\n"
+            b"    adrp x1, .g0\n    add x1, x1, :lo12:.g0\n"
+            b"    ldrb w0, [x1]\n    add w0, w0, #1\n    strb w0, [x1]\n"
+            b"    adrp x1, .str0\n    add x1, x1, :lo12:.str0\n"
+            b"    ldrb w1, [x1]\n    add w0, w0, w1\n    ret\n"
+            b".data\n.g0:\n    .ascii \"!\"\n.str0:\n    .ascii \"\\x08\"\n"
+        )
+        arm_part = b".text\ncompanion_marker:\n    ret\n"
+        primary.write_bytes(arm_src)
+        part.write_bytes(arm_part)
+        padding = row * (PAST_OLD_LIMIT // len(row) + 1)
+        for arm_target in ("macos-aarch64", "linux-aarch64"):
+            flag = "--target=" + arm_target
+            companion_arg = "--source=" + str(part)
+            small = run(flag, primary, companion_arg)
+            assert small.returncode == 0 and small.stdout and not small.stderr, small
+            big_file.write_bytes(arm_src + padding)
+            large = run(flag, big_file, companion_arg)
+            want = (0, small.stdout, b"")
+            assert (large.returncode, large.stdout, large.stderr) == want, large
+            if arm_target == "macos-aarch64" and sys.platform == "darwin" and platform.machine() == "arm64":
+                image = work / "large-arm64-macho"
+                image.write_bytes(large.stdout)
+                image.chmod(0o755)
+                proc = subprocess.run([image], cwd=cwd, env=env, capture_output=True, timeout=10)
+                assert (proc.returncode, proc.stdout, proc.stderr) == (42, b"", b""), proc
+            part.write_bytes(padding + arm_part)
+            linked = run(flag, primary, companion_arg)
+            assert (linked.returncode, linked.stdout, linked.stderr) == want, linked
+            part.write_bytes(arm_part)
+            reported = run(flag, big_file, companion_arg, "--capacity-report")
+            size = len(arm_src) + len(padding) + 1 + len(arm_part)
+            assert reported.returncode == 0 and not reported.stderr, reported
+            assert f"input_bytes {size} -".encode() in reported.stdout.splitlines()
+            if arm_target == "linux-aarch64":
+                streamed = run(flag, "--stdin", companion_arg, data=arm_src + padding)
+                assert (streamed.returncode, streamed.stdout, streamed.stderr) == want, streamed
         missing = work / "missing.s"
         bad_source = run(missing)
         assert (bad_source.returncode, bad_source.stdout) == (1, b"") and b"cannot read file" in bad_source.stderr
@@ -67,7 +106,7 @@ def exercise(assembler, *, cwd=ROOT, env=None):
 
     arm = run("--target=macos-aarch64", "--stdin", data=b"")
     assert arm.returncode == 2 and not arm.stdout and b"x86-64" in arm.stderr, arm
-    print("ASSEMBLER STDIN PASS: x86 file/stdin/companion growth, PE parity and error boundaries")
+    print("ASSEMBLER STDIN PASS: x86 and ARM64 file/stdin/companion growth, PE parity and error boundaries")
 
 
 def exercise_memory(compiler, target, *, cwd=ROOT, env=None):

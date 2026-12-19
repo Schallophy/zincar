@@ -4,6 +4,7 @@
 include "ir.zcr";
 
 const LL_HEAP_BYTES = 65536;
+const LL_ROT_TMP_MAX = 4096;
 
 fn ll_fail(msg) {
     zcr_eprint("Backend error: ");
@@ -194,6 +195,124 @@ fn ll_f64(g, x, op, va, vb) {
     return 0;
 }
 
+// A conservative optimized-only rotate recognizer. Each table entry contains
+// the sole definition and its source-order index, or zero/no unique definition.
+// Restrict the proof to earlier instructions in this basic block: IR temporaries
+// are mutable slots, so uniqueness alone does not establish dominance.
+fn ll_rot_prepare(g, f, mx) {
+    put64(g + 136, 0 - 1);
+    let t = get64(g + 128);
+    if (t == 0 || mx < 0 || mx >= LL_ROT_TMP_MAX) { return 0; }
+    var n = 0;
+    while (n <= mx) {
+        put64(t + n * 16, 0); put64(t + n * 16 + 8, 0);
+        n = n + 1;
+    }
+    var x = fn_head(f);
+    var pos = 1;
+    while (x != 0) {
+        let k = ik(x);
+        let d = i_dst(x);
+        if ((k == 1 || k == 2 || k == 3 || k == 4 || k == 9 || k >= 11) && d >= 0 && d <= mx) {
+            let e = t + d * 16;
+            if (get64(e) == 0) {
+                put64(e, x); put64(e + 8, pos);
+            } else {
+                put64(e, 0 - 1);
+            }
+        }
+        x = i_next(x); pos = pos + 1;
+    }
+    put64(g + 136, mx);
+    return 0;
+}
+
+fn ll_rot_def(g, n, before) {
+    if (n < 0 || n > get64(g + 136)) { return 0; }
+    let e = get64(g + 128) + n * 16;
+    let x = get64(e);
+    let pos = get64(e + 8);
+    if (x == 0 || x == 0 - 1 || pos < get64(g + 152) || pos >= before) { return 0; }
+    return e;
+}
+
+fn ll_rot_u32(n) { return n >= 0 && n <= 4294967295; }
+
+fn ll_rot_narrow(g, base, slot, before, depth) {
+    let tag = vtag(base, slot);
+    let num = vnum(base, slot);
+    if (tag == 0) { return ll_rot_u32(num); }
+    if (tag != 1 || depth >= 8) { return 0; }
+    let e = ll_rot_def(g, num, before);
+    if (e == 0) { return 0; }
+    let x = get64(e);
+    let k = ik(x);
+    let pos = get64(e + 8);
+    if (k == 1) { return ll_rot_u32(i_imm(x)); }
+    if (k == 4) {
+        let w = i_f1(x);
+        return w == 1 || w == 2 || w == 4;
+    }
+    if (k == 2) { return ll_rot_narrow(g, x + 32, 0, pos, depth + 1); }
+    if (k != 3) { return 0; }
+    let op = i_f1(x);
+    if (op == 6) {
+        if (ll_rot_narrow(g, x + 32, 0, pos, depth + 1)) { return 1; }
+        return ll_rot_narrow(g, x + 32, 1, pos, depth + 1);
+    }
+    if (op == 7 || op == 8) {
+        if (!ll_rot_narrow(g, x + 32, 0, pos, depth + 1)) { return 0; }
+        return ll_rot_narrow(g, x + 32, 1, pos, depth + 1);
+    }
+    if (op == 10) { return ll_rot_narrow(g, x + 32, 0, pos, depth + 1); }
+    return 0;
+}
+
+// Match ((t << C) & 0xffffffff) | (t >> (32-C)), in either OR order.
+// Shift counts are in 1..31; arithmetic and logical right shifts coincide for
+// the proven nonnegative source. The result is zero-extended, just like the IR.
+fn ll_rot_pair(g, x, ls, rs) {
+    let pos = get64(g + 144);
+    let le = ll_rot_def(g, vnum(x + 32, ls), pos);
+    let re = ll_rot_def(g, vnum(x + 32, rs), pos);
+    if (le == 0 || re == 0) { return 0; }
+    let left = get64(le);
+    let right = get64(re);
+    if (ik(left) != 3 || i_f1(left) != 6 || ik(right) != 3 || i_f1(right) != 10) { return 0; }
+    var ms = 1;
+    if (vtag(left + 32, 0) == 0 && vnum(left + 32, 0) == 4294967295) { ms = 0; }
+    if (vtag(left + 32, ms) != 0 || vnum(left + 32, ms) != 4294967295) { return 0; }
+    if (vtag(left + 32, 1 - ms) != 1) { return 0; }
+    let se = ll_rot_def(g, vnum(left + 32, 1 - ms), get64(le + 8));
+    if (se == 0) { return 0; }
+    let shift = get64(se);
+    if (ik(shift) != 3 || i_f1(shift) != 9) { return 0; }
+    if (vtag(shift + 32, 0) != 1 || vtag(right + 32, 0) != 1) { return 0; }
+    if (vtag(shift + 32, 1) != 0 || vtag(right + 32, 1) != 0) { return 0; }
+    let c = vnum(shift + 32, 1);
+    if (c < 1 || c > 31 || vnum(right + 32, 1) != 32 - c) { return 0; }
+    if (vnum(shift + 32, 0) != vnum(right + 32, 0)) { return 0; }
+    if (!ll_rot_narrow(g, shift + 32, 0, get64(se + 8), 0)) { return 0; }
+    if (ll_rot_def(g, vnum(right + 32, 0), get64(re + 8)) == 0) { return 0; }
+    let l = ll_op(g, shift + 32, 0);
+    let t = ll_new(g);
+    bo_num(g, "  %v", t); bo_num(g, " = trunc i64 %v", l); bo(g, " to i32\n");
+    let r = ll_new(g);
+    bo_num(g, "  %v", r); bo_num(g, " = call i32 @llvm.fshl.i32(i32 %v", t);
+    bo_num(g, ", i32 %v", t); bo_num(g, ", i32 ", c); bo(g, ")\n");
+    let z = ll_new(g);
+    bo_num(g, "  %v", z); bo_num(g, " = zext i32 %v", r); bo(g, " to i64\n");
+    ll_st(g, i_dst(x), z);
+    put64(g + 120, 1);
+    return 1;
+}
+
+fn ll_try_rot32(g, x) {
+    if (get64(g + 136) < 0 || vtag(x + 32, 0) != 1 || vtag(x + 32, 1) != 1) { return 0; }
+    if (ll_rot_pair(g, x, 0, 1)) { return 1; }
+    return ll_rot_pair(g, x, 1, 0);
+}
+
 fn ll_inst(g, f, x) {
     let k = ik(x);
     if (k == 1) {                        // Const
@@ -213,6 +332,7 @@ fn ll_inst(g, f, x) {
     }
     if (k == 3) {                        // Binop
         let op = i_f1(x);
+        if (op == 7 && ll_try_rot32(g, x)) { return 0; }
         let va = ll_op(g, x + 32, 0);
         let vb = ll_op(g, x + 32, 1);
         if (ir_f64(op)) { return ll_f64(g, x, op, va, vb); }
@@ -915,6 +1035,8 @@ fn ll_exported(h, name) {
 fn ll_func(g, f) {
     put64(g + 80, 0);
     let mx = ll_maxtmp(f);
+    ll_rot_prepare(g, f, mx);
+    put64(g + 144, 1); put64(g + 152, 1);
     if (ll_exported(get64(g), fn_name(f))) { bo(g, "define i64 "); }
     else { bo(g, "define internal i64 "); }
     ll_fname(g, get64(g), fn_name(f));
@@ -955,6 +1077,7 @@ fn ll_func(g, f) {
     while (x != 0) {
         let k = ik(x);
         if (k == 6) {
+            put64(g + 152, get64(g + 144));
             if (open != 0) {
                 bo(g, "  br label %");
                 ll_lbl(g, i_f1(x));
@@ -964,9 +1087,12 @@ fn ll_func(g, f) {
             open = 1;
         } else {
             ll_inst(g, f, x);
-            if (k == 7 || k == 8 || k == 10) { open = 0; } else { open = 1; }
+            if (k == 7 || k == 8 || k == 10) {
+                open = 0; put64(g + 152, get64(g + 144) + 1);
+            } else { open = 1; }
         }
         x = i_next(x);
+        put64(g + 144, get64(g + 144) + 1);
     }
     if (open != 0) { bo(g, "  ret i64 0\n"); }
     bo(g, "}\n\n");
@@ -1060,6 +1186,9 @@ fn ll_emit_module(h) {
     put64(g + 88, alloc(IR_ARGS_MAX * 8));
     put64(g + 104, 0);
     put64(g + 112, 0);
+    put64(g + 120, 0);
+    put64(g + 128, 0);
+    if (get64(h + 144) != 0) { put64(g + 128, alloc(LL_ROT_TMP_MAX * 16)); }
 
     let mainf = be_check(h, 0);
     ll_check(h);
@@ -1095,6 +1224,7 @@ fn ll_emit_module(h) {
         ll_func(g, f);
         f = get64(f);
     }
+    if (get64(g + 120) != 0) { bo(g, "declare i32 @llvm.fshl.i32(i32, i32, i32)\n\n"); }
     if (get64(g + 104) != 0) { ll_lock_helper(g); }
     if (get64(g + 112) != 0) { ll_monotonic_helper(g); }
     if (!c_abi(h)) { ll_start(g, mainf); }

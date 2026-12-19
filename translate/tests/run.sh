@@ -1,0 +1,98 @@
+#!/bin/sh
+# Feature-level C -> Zincar translation tests.
+# Requires: clang-18 (reference C compiler), the built zincartr converter,
+# and a built zincar compiler (./bin/zincar from tools/bootstrap.py --install).
+set -u
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ZTR=${ZTR:-"$ROOT/.build/translate/zincartr"}
+ZINCAR=${ZINCAR:-"$ROOT/bin/zincar"}
+CLANG=${CLANG:-/usr/bin/clang-18}
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/ztr-tests.XXXXXX") || exit 1
+trap 'rm -rf "$TMP"' EXIT INT TERM
+fail=0
+pass=0
+
+for src in "$ROOT/translate/tests/cases"/*.c; do
+    name=$(basename "$src" .c)
+    dir="$TMP/$name"
+    mkdir -p "$dir"
+    if ! "$CLANG" -std=c99 --target=x86_64-unknown-linux-gnu -O0 "$src" -o "$dir/ref" >"$dir/clang.log" 2>&1; then
+        echo "FAIL $name: reference C compile failed"; cat "$dir/clang.log"; fail=$((fail+1)); continue
+    fi
+    "$dir/ref"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "FAIL $name: reference C exited $rc"; fail=$((fail+1)); continue
+    fi
+    if ! "$ZTR" "$src" --entry main --module tmod -o "$dir/tmod.zcr" >"$dir/ztr.log" 2>&1; then
+        echo "FAIL $name: conversion failed"; cat "$dir/ztr.log"; fail=$((fail+1)); continue
+    fi
+    cat > "$dir/root.zcr" <<'EOR'
+import "tmod.zcr";
+fn main() i64 {
+    unsafe { return tmod::main(); }
+}
+EOR
+    if ! "$ZINCAR" build "$dir/root.zcr" --target=linux-x86_64 -o "$dir/zin" >"$dir/zincar.log" 2>&1; then
+        echo "FAIL $name: Zincar compile failed"; head -20 "$dir/zincar.log"; fail=$((fail+1)); continue
+    fi
+    "$dir/zin"; zrc=$?
+    if [ "$zrc" -ne 0 ]; then
+        echo "FAIL $name: Zincar program exited $zrc"; fail=$((fail+1)); continue
+    fi
+    echo "PASS $name"
+    pass=$((pass+1))
+done
+
+# Determinism: two runs must produce identical bytes.
+src="$ROOT/translate/tests/cases/int_arith.c"
+"$ZTR" "$src" --entry main --module tmod -o "$TMP/d1.zcr" >/dev/null 2>&1
+"$ZTR" "$src" --entry main --module tmod -o "$TMP/d2.zcr" >/dev/null 2>&1
+if cmp -s "$TMP/d1.zcr" "$TMP/d2.zcr"; then
+    echo "PASS determinism"; pass=$((pass+1))
+else
+    echo "FAIL determinism: outputs differ"; fail=$((fail+1))
+fi
+
+
+# License and comment preservation check.
+printf 'Sample License Line\nSecond line\n' > "$TMP/lic.txt"
+"$ZTR" "$ROOT/translate/tests/cases/multifile.c" --entry main --module tmod \
+    --license-file "$TMP/lic.txt" -o "$TMP/lic.zcr" >"$TMP/lic.log" 2>&1
+rc=$?
+grep -q '^// Sample License Line$' "$TMP/lic.zcr" && \
+grep -q '^// keep this function comment across translation' "$TMP/lic.zcr" && [ "$rc" -eq 0 ]
+check=$?
+if [ "$check" -eq 0 ]; then echo "PASS license/comment preservation"; pass=$((pass+1)); else echo "FAIL license/comment preservation"; fail=$((fail+1)); fi
+
+# Unsupported inputs must fail loudly and must not create an output file.
+for src in "$ROOT/translate/tests/unsupported"/*.c; do
+    name=$(basename "$src" .c)
+    out="$TMP/$name.zcr"
+    rm -f "$out"
+    if "$ZTR" "$src" --entry main --module tmod -o "$out" >"$TMP/$name.log" 2>&1; then
+        echo "FAIL unsupported/$name: conversion unexpectedly succeeded"; fail=$((fail+1)); continue
+    fi
+    if [ -e "$out" ]; then
+        echo "FAIL unsupported/$name: output file was written despite failure"; fail=$((fail+1)); continue
+    fi
+    if ! grep -q "error:" "$TMP/$name.log"; then
+        echo "FAIL unsupported/$name: no diagnostic emitted"; fail=$((fail+1)); continue
+    fi
+    echo "PASS unsupported/$name"; pass=$((pass+1))
+done
+
+# Deterministic randomized differential tests against the Clang reference.
+if command -v python3 >/dev/null 2>&1; then
+    ZTR="$ZTR" ZINCAR="$ZINCAR" CLANG="$CLANG" \
+        python3 "$ROOT/translate/tests/random_diff.py" \
+        --seed "${ZTR_RANDOM_SEED:-20261219}" --count "${ZTR_RANDOM_CASES:-8}"
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+        echo "PASS randomized differential tests"; pass=$((pass+1))
+    else
+        echo "FAIL randomized differential tests"; fail=$((fail+1))
+    fi
+fi
+
+echo "translate tests: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

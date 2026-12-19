@@ -17,6 +17,27 @@
 
 ---
 
+
+The optimizer also handles bounded forward-only leaf CFGs and multi-return
+inlining. Return values still flow through the caller's original destination;
+all cloned labels are fresh, and the original caller/module growth budgets
+apply. LICM may reuse a matching stable integer computation in the same
+preheader, but preserves a distinct destination if later code redefines the
+earlier result.
+
+Local value simplification tracks definition versions for copies. The
+whole-function possible-one mask is a conservative OR over all definitions,
+including loop back edges. Rewrites that change a multiply's upper 32 bits
+require a single definition and exactly one read, which must mask off those
+bits. Integer checks emitted by the frontend are not replaced by a weaker
+source-level arithmetic contract.
+
+After local/loop passes, `cfg.zcr` applies dominance-checked constants and
+simplifies branches, unreachable blocks, trampolines and eligible joins.
+It does not speculate loads, syscalls, division, or other possibly
+observable operations. The object compiler's `--no-cfg` turns off only this
+pass for differential investigation; optimized JIT uses it as well.
+
 ## 0. Conclusion
 
 **The recommended approach is the hybrid one:**

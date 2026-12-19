@@ -3,6 +3,7 @@
 
 include "fnmeta.zcr";
 include "ir.zcr";
+include "regalloc.zcr";
 include "stack_model.zcr";
 include "stack_guard.zcr";
 
@@ -911,6 +912,544 @@ fn e_sys_local_tcp(g, f, x, kind) {
     return 0;
 }
 
+
+// ---------------------------------------------------------------- x86-64 home registers
+//
+// With --opt the ARM64 backend assigns each tN/pN a home register through regalloc.zcr.
+// The same name-level allocator is used here for the x86-64 SysV target (non-Windows, non-C-ABI):
+//   * 5 callee-saved homes: rbx, r12, r13, r14, r15 (indices 0..4);
+//   * non-leaf caller-saved homes: r10, r11 (indices 5..6, nregs = 7);
+//   * leaf functions add rdi, rsi, r8, r9 (indices 7..10, nregs = 11).
+// rax, rcx and rdx stay reserved as emitter scratch registers (accumulator, shift count, division).
+// A value assigned home -1 keeps its old stack slot, so the allocator is always optional.
+
+fn e_rg_enabled(g) {
+    let h = get64(g);
+    // The stack guard reserves r15 for the floor and uses r11 as scratch.
+    return !ng_enabled(g) && !is_windows(h) && !c_abi(h) &&
+        get64(h + 144) != 0 && get64(h + 152) != 0;
+}
+
+fn e_rg_ok(g, f) {
+    if (fn_np(f) > NREG_ARGS) { return 0; }
+    var x = fn_head(f);
+    while (x != 0) {
+        let k = ik(x);
+        if (k < 1 || k > 12) { return 0; }
+        if (k == 3 && (i_f1(x) < 1 || i_f1(x) > 16)) { return 0; }
+        x = i_next(x);
+    }
+    return 1;
+}
+
+fn e_rg_name(k) {
+    if (k == 0) { return "rbx"; }
+    if (k == 1) { return "r12"; }
+    if (k == 2) { return "r13"; }
+    if (k == 3) { return "r14"; }
+    if (k == 4) { return "r15"; }
+    if (k == 5) { return "r10"; }
+    if (k == 6) { return "r11"; }
+    if (k == 7) { return "rdi"; }
+    if (k == 8) { return "rsi"; }
+    if (k == 9) { return "r8"; }
+    return "r9";
+}
+
+fn e_rg_sub(k, width) {
+    if (width == 8) { return e_rg_name(k); }
+    if (width == 4) {
+        if (k == 0) { return "ebx"; }
+        if (k == 1) { return "r12d"; }
+        if (k == 2) { return "r13d"; }
+        if (k == 3) { return "r14d"; }
+        if (k == 4) { return "r15d"; }
+        if (k == 5) { return "r10d"; }
+        if (k == 6) { return "r11d"; }
+        if (k == 7) { return "edi"; }
+        if (k == 8) { return "esi"; }
+        if (k == 9) { return "r8d"; }
+        return "r9d";
+    }
+    if (width == 2) {
+        if (k == 0) { return "bx"; }
+        if (k == 1) { return "r12w"; }
+        if (k == 2) { return "r13w"; }
+        if (k == 3) { return "r14w"; }
+        if (k == 4) { return "r15w"; }
+        if (k == 5) { return "r10w"; }
+        if (k == 6) { return "r11w"; }
+        if (k == 7) { return "di"; }
+        if (k == 8) { return "si"; }
+        if (k == 9) { return "r8w"; }
+        return "r9w";
+    }
+    if (k == 0) { return "bl"; }
+    if (k == 1) { return "r12b"; }
+    if (k == 2) { return "r13b"; }
+    if (k == 3) { return "r14b"; }
+    if (k == 4) { return "r15b"; }
+    if (k == 5) { return "r10b"; }
+    if (k == 6) { return "r11b"; }
+    if (k == 7) { return "dil"; }
+    if (k == 8) { return "sil"; }
+    if (k == 9) { return "r8b"; }
+    return "r9b";
+}
+
+fn e_rg_home(g, tag, num) {
+    if (tag != 1 && tag != 2) { return 0 - 1; }
+    let s = kfind(g, tag, num);
+    if (s < 0) { return 0 - 1; }
+    return get64(get64(g + 104) + s * 8);
+}
+
+fn e_rg_slot_off(g, tag, num) {
+    return 8 * (kfind(g, tag, num) + 1);
+}
+
+// Load an operand directly into a specific register (no home reuse).
+fn e_rg_load_fixed(g, reg, tag, num) {
+    bo_beg(g); bo(g, "mov "); bo(g, reg); bo(g, ", ");
+    if (tag == 0) {
+        bon(g, num);
+    } else {
+        let hv = e_rg_home(g, tag, num);
+        if (hv >= 0) { bo(g, e_rg_name(hv)); }
+        else { bo_num(g, "[rbp-", e_rg_slot_off(g, tag, num)); bo(g, "]"); }
+    }
+    bo_end(g);
+    return reg;
+}
+
+// Resolve an operand to a register name, loading it into `scratch` only when it has no home.
+fn e_rg_get(g, tag, num, scratch) {
+    if (tag == 0) {
+        return e_rg_load_fixed(g, scratch, tag, num);
+    }
+    let hv = e_rg_home(g, tag, num);
+    if (hv >= 0) { return e_rg_name(hv); }
+    return e_rg_load_fixed(g, scratch, tag, num);
+}
+
+// Load op0 into the destination register (home register or scratch) without a redundant self-move.
+fn e_rg_load_dst(g, destReg, destHome, tag, num) {
+    if (tag == 0) {
+        bo_beg(g); bo(g, "mov "); bo(g, destReg); bo(g, ", "); bon(g, num); bo_end(g);
+        return 0;
+    }
+    let hv = e_rg_home(g, tag, num);
+    if (hv >= 0) {
+        if (hv != destHome) {
+            bo_beg(g); bo(g, "mov "); bo(g, destReg); bo(g, ", "); bo(g, e_rg_name(hv)); bo_end(g);
+        }
+    } else {
+        bo_beg(g); bo(g, "mov "); bo(g, destReg); bo(g, ", ");
+        bo_num(g, "[rbp-", e_rg_slot_off(g, tag, num)); bo(g, "]"); bo_end(g);
+    }
+    return 0;
+}
+
+fn e_rg_store_slot(g, dst, reg) {
+    bo_beg(g); bo_num(g, "mov [rbp-", 8 * (kfind(g, 1, dst) + 1));
+    bo(g, "], "); bo(g, reg); bo_end(g);
+    return 0;
+}
+
+fn e_rg_put_rax(g, dst) {
+    if (dst < 0) { return 0; }
+    let hv = e_rg_home(g, 1, dst);
+    if (hv >= 0) {
+        bo_beg(g); bo(g, "mov "); bo(g, e_rg_name(hv)); bo(g, ", rax"); bo_end(g);
+    } else {
+        e_rg_store_slot(g, dst, "rax");
+    }
+    return 0;
+}
+
+fn e_rg_load_mem(g, width) {
+    if (width == 8) {
+        bol(g, "mov rax, [rax]");
+    } else if (width == 4) {
+        bol(g, "mov eax, [rax]");
+    } else if (width == 2) {
+        bo_beg(g); bo(g, "movzx rax, "); be_word_ptr(g); bo(g, "[rax]"); bo_end(g);
+    } else {
+        bo_beg(g); bo(g, "movzx rax, "); be_byte_ptr(g); bo(g, "[rax]"); bo_end(g);
+    }
+    return 0;
+}
+
+fn e_rg_store_val(g, width, ptrReg, tag, num) {
+    var valReg = "";
+    // The in-tree assembler has no r8b..r15b/spl/bpl and its r10w..r15w entries are unreachable,
+    // so sub-word stores first move the value into rcx (cl/cx are always encodable).
+    var direct = 0;
+    if (tag != 0 && width >= 4) {
+        let hv = e_rg_home(g, tag, num);
+        if (hv >= 0) {
+            valReg = e_rg_sub(hv, width);
+            direct = 1;
+        }
+    }
+    if (direct == 0) {
+        if (tag == 0) {
+            bo_beg(g); bo(g, "mov rcx, "); bon(g, num); bo_end(g);
+        } else {
+            let hv = e_rg_home(g, tag, num);
+            if (hv >= 0) {
+                bo_beg(g); bo(g, "mov rcx, "); bo(g, e_rg_name(hv)); bo_end(g);
+            } else {
+                bo_beg(g); bo_num(g, "mov rcx, [rbp-", e_rg_slot_off(g, tag, num)); bo(g, "]"); bo_end(g);
+            }
+        }
+        if (width == 8) { valReg = "rcx"; }
+        else if (width == 4) { valReg = "ecx"; }
+        else if (width == 2) { valReg = "cx"; }
+        else { valReg = "cl"; }
+    }
+    bo_beg(g); bo(g, "mov ["); bo(g, ptrReg); bo(g, "], "); bo(g, valReg); bo_end(g);
+    return 0;
+}
+
+// Resolve a pointer base + constant offset into a register; returns that register name.
+fn e_rg_addr(g, tag, num, off) {
+    var base = e_rg_get(g, tag, num, "rax");
+    if (off == 0) { return base; }
+    bo_beg(g); bo(g, "lea rax, ["); bo(g, base); bo_num(g, "+", off); bo(g, "]"); bo_end(g);
+    return "rax";
+}
+
+fn e_rg_frame_saves(g) {
+    let home = get64(g + 104);
+    let count = get64(g + 16);
+    var mask = 0;
+    var saves = 0;
+    var s = 0;
+    while (s < count) {
+        let hv = get64(home + s * 8);
+        if (hv >= 0 && hv < 5 && (mask & (1 << hv)) == 0) {
+            mask = mask | (1 << hv);
+            saves = saves + 1;
+        }
+        s = s + 1;
+    }
+    put64(g + 152, mask);
+    return saves;
+}
+
+fn e_rg_transfer_saved(g, restore) {
+    let mask = get64(g + 152);
+    let savebase = get64(g + 24) + get64(g + 144);
+    var pos = 0;
+    var r = 0;
+    while (r < 5) {
+        if ((mask & (1 << r)) != 0) {
+            let off = savebase + 8 * (pos + 1);
+            let reg = e_rg_name(r);
+            bo_beg(g);
+            if (restore) {
+                bo(g, "mov "); bo(g, reg); bo_num(g, ", [rbp-", off); bo(g, "]");
+            } else {
+                bo_num(g, "mov [rbp-", off); bo(g, "], "); bo(g, reg);
+            }
+            bo_end(g);
+            pos = pos + 1;
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+fn e_rg_epi(g) {
+    e_rg_transfer_saved(g, 1);
+    bol(g, "mov rsp, rbp");
+    bol(g, "pop rbp");
+    bol(g, "ret");
+    return 0;
+}
+
+fn e_inst_rg_binop(g, x) {
+    let op = i_f1(x);
+    let dst = i_dst(x);
+    let dh = e_rg_home(g, 1, dst);
+    if (op == 4 || op == 5) {        // div / rem: fixed rax/rcx
+        e_rg_load_fixed(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
+        e_rg_load_fixed(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
+        bol(g, "cqo");
+        bol(g, "idiv rcx");
+        if (op == 5) { bol(g, "mov rax, rdx"); }
+        e_rg_put_rax(g, dst);
+        return 0;
+    }
+    if (op == 9 || op == 10) {       // shifts: immediate count or count in cl
+        var dreg = "rax";
+        if (dh >= 0) { dreg = e_rg_name(dh); }
+        if (vtag(x + 32, 1) == 0) {
+            let imm = vnum(x + 32, 1);
+            if (imm >= 0 && imm < 64) {
+                e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
+                bo_beg(g);
+                if (op == 9) { bo(g, "shl "); } else { bo(g, "sar "); }
+                bo(g, dreg); bo(g, ", "); bon(g, imm); bo_end(g);
+                if (dh < 0) { e_rg_store_slot(g, dst, "rax"); }
+                return 0;
+            }
+        }
+        let same = dh >= 0 && e_rg_home(g, vtag(x + 32, 0), vnum(x + 32, 0)) == dh;
+        let cntSame = dh >= 0 && e_rg_home(g, vtag(x + 32, 1), vnum(x + 32, 1)) == dh;
+        if (cntSame != 0 && dh >= 0 && same == 0) {
+            e_rg_load_fixed(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
+            e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
+        } else {
+            e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
+            e_rg_load_fixed(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
+        }
+        bo_beg(g);
+        if (op == 9) { bo(g, "shl "); } else { bo(g, "sar "); }
+        bo(g, dreg); bo(g, ", cl"); bo_end(g);
+        if (dh < 0) { e_rg_store_slot(g, dst, "rax"); }
+        return 0;
+    }
+    if (op >= 11) {                  // comparisons -> 0/1
+        let r0 = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rax");
+        let r1 = e_rg_get(g, vtag(x + 32, 1), vnum(x + 32, 1), "rcx");
+        bo_beg(g); bo(g, "cmp "); bo(g, r0); bo(g, ", "); bo(g, r1); bo_end(g);
+        bo_beg(g); bo(g, "set");
+        if (op == 11) { bo(g, "l"); }
+        else if (op == 12) { bo(g, "le"); }
+        else if (op == 13) { bo(g, "g"); }
+        else if (op == 14) { bo(g, "ge"); }
+        else if (op == 15) { bo(g, "e"); }
+        else { bo(g, "ne"); }
+        bo(g, " al"); bo_end(g);
+        bol(g, "movzx rax, al");
+        e_rg_put_rax(g, dst);
+        return 0;
+    }
+    // add/sub/imul/and/or/xor (op 1,2,3,6,7,8)
+    var dreg = "rax";
+    if (dh >= 0) { dreg = e_rg_name(dh); }
+    // x & 0xffffffff is a zero-extension of the low 32 bits on x86-64:
+    // a 32-bit register move writes the low half and clears the high half.
+    if (op == 6 && vtag(x + 32, 1) == 0 && vnum(x + 32, 1) == 4294967295 &&
+        dh >= 0 && (vtag(x + 32, 0) == 1 || vtag(x + 32, 0) == 2)) {
+        let d32 = e_rg_sub(dh, 4);
+        let h0 = e_rg_home(g, vtag(x + 32, 0), vnum(x + 32, 0));
+        if (h0 >= 0) {
+            bo_beg(g); bo(g, "mov "); bo(g, d32); bo(g, ", "); bo(g, e_rg_sub(h0, 4)); bo_end(g);
+        } else {
+            e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
+            bo_beg(g); bo(g, "mov "); bo(g, d32); bo(g, ", "); bo(g, d32); bo_end(g);
+        }
+        return 0;
+    }
+    let op0IsDst = dh >= 0 && e_rg_home(g, vtag(x + 32, 0), vnum(x + 32, 0)) == dh;
+    let op1IsDst = dh >= 0 && e_rg_home(g, vtag(x + 32, 1), vnum(x + 32, 1)) == dh;
+    if (op == 3 && vtag(x + 32, 1) == 0) {
+        // imul has a three-operand immediate form: imul dst, src, imm32.
+        // The immediate is sign-extended to 64 bits, so this is exact when the
+        // multiplier fits a signed int32. For a wider positive multiplier whose
+        // product is truncated to 32 bits by the following mask, the low 32 bits
+        // are identical for C and C-2^32; the opt layer normalizes such constants
+        // to signed int32 before we get here.
+        let imm = vnum(x + 32, 1);
+        if (imm >= 0 - 2147483648 && imm <= 2147483647) {
+            let h0 = e_rg_home(g, vtag(x + 32, 0), vnum(x + 32, 0));
+            if (h0 >= 0) {
+                bo_beg(g); bo(g, "imul "); bo(g, dreg); bo(g, ", ");
+                bo(g, e_rg_name(h0)); bo(g, ", "); bon(g, imm); bo_end(g);
+            } else {
+                e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
+                bo_beg(g); bo(g, "imul "); bo(g, dreg); bo(g, ", ");
+                bo(g, dreg); bo(g, ", "); bon(g, imm); bo_end(g);
+            }
+            if (dh < 0) { e_rg_store_slot(g, dst, "rax"); }
+            return 0;
+        }
+    }
+    if (vtag(x + 32, 1) == 0 && op != 3) {
+        let imm = vnum(x + 32, 1);
+        if (imm >= 0 - 2147483648 && imm <= 2147483647) {
+            e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
+            bo_beg(g);
+            if (op == 1) { bo(g, "add "); }
+            else if (op == 2) { bo(g, "sub "); }
+            else if (op == 6) { bo(g, "and "); }
+            else if (op == 7) { bo(g, "or "); }
+            else { bo(g, "xor "); }
+            bo(g, dreg); bo(g, ", "); bon(g, imm); bo_end(g);
+            if (dh < 0) { e_rg_store_slot(g, dst, "rax"); }
+            return 0;
+        }
+    }
+    var r1 = "";
+    if (op1IsDst != 0 && dh >= 0 && op0IsDst == 0) {
+        // dst is also the right operand: preserve it before loading the left operand into dst's home.
+        r1 = e_rg_load_fixed(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
+        e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
+    } else {
+        e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
+        r1 = e_rg_get(g, vtag(x + 32, 1), vnum(x + 32, 1), "rcx");
+    }
+    if (op == 1) { bo_beg(g); bo(g, "add "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+    else if (op == 2) { bo_beg(g); bo(g, "sub "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+    else if (op == 3) { bo_beg(g); bo(g, "imul "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+    else if (op == 6) { bo_beg(g); bo(g, "and "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+    else if (op == 7) { bo_beg(g); bo(g, "or "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+    else { bo_beg(g); bo(g, "xor "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+    if (dh < 0) { e_rg_store_slot(g, dst, "rax"); }
+    return 0;
+}
+
+fn e_inst_rg_call(g, x) {
+    let ap = i_argp(x);
+    let na = i_nargs(x);
+    let h = get64(g);
+    var ns = na - NREG_ARGS;
+    let pad = align16(8 * sm_max(ns, 0));
+    let depth = pad + X86_RET_BYTES;
+    sm_call(g, i_f1(x), depth);
+    ng_check(g, depth);
+    if (ns > 0) {
+        bo_beg(g); bo_num(g, "sub rsp, ", pad); bo_end(g);
+        var si = 0;
+        while (si < ns) {
+            let v = ap + (NREG_ARGS + si) * 16;
+            e_rg_load_fixed(g, "rax", get64(v), get64(v + 8));
+            bo_beg(g); bo_num(g, "mov [rsp+", 8 * si); bo(g, "], rax"); bo_end(g);
+            si = si + 1;
+        }
+    }
+    var i = 0;
+    var nr = na;
+    if (nr > NREG_ARGS) { nr = NREG_ARGS; }
+    while (i < nr) {
+        e_rg_load_fixed(g, argreg(h, i), get64(ap + i * 16), get64(ap + i * 16 + 8));
+        i = i + 1;
+    }
+    e_direct_call(g, i_f1(x), 0);
+    if (pad > 0) {
+        bo_beg(g); bo_num(g, "add rsp, ", pad); bo_end(g);
+    }
+    e_rg_put_rax(g, i_dst(x));
+    return 0;
+}
+
+fn e_inst_rg(g, f, x) {
+    let k = ik(x);
+    if (k == 6) {
+        e_local_prefix(g, f);
+        bo(g, "_"); bo_sym(g, i_f1(x)); bo(g, ":\n");
+        return 0;
+    }
+    if (k == 1) {                        // Const
+        let dst = i_dst(x);
+        let hv = e_rg_home(g, 1, dst);
+        if (hv >= 0) {
+            bo_beg(g); bo(g, "mov "); bo(g, e_rg_name(hv)); bo(g, ", "); bon(g, i_imm(x)); bo_end(g);
+        } else {
+            bo_beg(g); bo_num(g, "mov rax, ", i_imm(x)); bo_end(g);
+            e_rg_store_slot(g, dst, "rax");
+        }
+        return 0;
+    }
+    if (k == 2) {                        // Copy
+        let dst = i_dst(x);
+        let dh = e_rg_home(g, 1, dst);
+        if (dh >= 0) {
+            e_rg_load_dst(g, e_rg_name(dh), dh, vtag(x + 32, 0), vnum(x + 32, 0));
+        } else {
+            e_rg_load_fixed(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
+            e_rg_store_slot(g, dst, "rax");
+        }
+        return 0;
+    }
+    if (k == 3) {                        // Binop
+        return e_inst_rg_binop(g, x);
+    }
+    if (k == 4) {                        // Load
+        let ptr = e_rg_addr(g, vtag(x + 32, 0), vnum(x + 32, 0), i_imm(x));
+        bo_beg(g); bo(g, "mov rax, "); bo(g, ptr); bo_end(g);
+        e_rg_load_mem(g, i_f1(x));
+        e_rg_put_rax(g, i_dst(x));
+        return 0;
+    }
+    if (k == 5) {                        // Store
+        let ptr = e_rg_addr(g, vtag(x + 32, 0), vnum(x + 32, 0), i_imm(x));
+        e_rg_store_val(g, i_f1(x), ptr, vtag(x + 32, 1), vnum(x + 32, 1));
+        return 0;
+    }
+    if (k == 11) {                       // Alloca
+        var sz = i_imm(x);
+        if (sz < 1) { sz = 1; }
+        let c = get64(g + 48) + (sz + 15) / 16 * 16;
+        put64(g + 48, c);
+        bo_beg(g); bo_num(g, "lea rax, [rbp-", get64(g + 24) + c); bo(g, "]"); bo_end(g);
+        e_rg_put_rax(g, i_dst(x));
+        return 0;
+    }
+    if (k == 12) {                       // Global
+        bo_beg(g);
+        if (elf_text(g) || e_win_c(get64(g))) { bo(g, "movabs rax, OFFSET "); }
+        else if (macho_intel_text(g)) { bo(g, "lea rax, [rip + "); }
+        else { bo(g, "mov rax, "); }
+        bo_sym(g, i_f1(x));
+        if (macho_intel_text(g)) { bo(g, "]"); }
+        bo_end(g);
+        e_rg_put_rax(g, i_dst(x));
+        return 0;
+    }
+    if (k == 7) {                        // Jump
+        bo_beg(g); bo(g, "jmp "); e_local_prefix(g, f); bo(g, "_");
+        bo_sym(g, i_f1(x)); bo_end(g);
+        return 0;
+    }
+    if (k == 8) {                        // Branch
+        let cond = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rax");
+        bo_beg(g); bo(g, "test "); bo(g, cond); bo(g, ", "); bo(g, cond); bo_end(g);
+        bo_beg(g); bo(g, "jne "); e_local_prefix(g, f); bo(g, "_");
+        bo_sym(g, i_f1(x)); bo_end(g);
+        bo_beg(g); bo(g, "jmp "); e_local_prefix(g, f); bo(g, "_");
+        bo_sym(g, i_imm(x)); bo_end(g);
+        return 0;
+    }
+    if (k == 9) {                        // Call
+        return e_inst_rg_call(g, x);
+    }
+    if (k == 10) {                       // Ret
+        if (i_dst(x) != 0 - 1) {
+            e_rg_load_fixed(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
+        } else {
+            bol(g, "mov rax, 0");
+        }
+        e_rg_epi(g);
+        return 0;
+    }
+    be_fail("Unrecognized IR instruction");
+    return 0;
+}
+
+// Keep default/self-bootstrap assembly compatible with the frozen predecessor.
+fn e_mul_immediate(g, x) {
+    let h = get64(g);
+    if (get64(h + 136) != TGT_LINUX || get64(h + 144) == 0 || i_f1(x) != 3) { return 0; }
+    var slot = 1;
+    while (slot >= 0) {
+        let tag = vtag(x + 32, slot);
+        let value = vnum(x + 32, slot);
+        if (tag == 0 && value >= -2147483648 && value <= 2147483647) {
+            let other = 1 - slot;
+            e_ldv(g, "rax", vtag(x + 32, other), vnum(x + 32, other));
+            bo_beg(g); bo_num(g, "imul rax, rax, ", value); bo_end(g);
+            e_svd(g, i_dst(x), "rax");
+            return 1;
+        }
+        slot = slot - 1;
+    }
+    return 0;
+}
+
 fn e_inst(g, f, x) {
     let k = ik(x);
 
@@ -935,6 +1474,7 @@ fn e_inst(g, f, x) {
     }
 
     if (k == 3) {                        // Binop
+        if (e_mul_immediate(g, x) != 0) { return 0; }
         e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
         e_ldv(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
         e_binop(g, i_f1(x));
@@ -1280,7 +1820,18 @@ fn e_c_prolog(g, frame) {
 fn e_func(g, f) {
     collect_slots(g, f);
     let slots = get64(g + 24);
-    var frame = align16(slots + calc_extra(f));
+    let extra = calc_extra(f);
+    let h = get64(g);
+    var use_rg = 0;
+    if (e_rg_enabled(g) && e_rg_ok(g, f) != 0) {
+        if (ra_plan_with_pool(g, f, 11, 5, 7) != 0) { use_rg = 1; }
+    }
+    var nsaves = 0;
+    if (use_rg != 0) {
+        put64(g + 144, extra);
+        nsaves = e_rg_frame_saves(g);
+    }
+    var frame = align16(slots + extra + 8 * nsaves);
     let win_c = e_win_c(get64(g));
     if (win_c) { frame = frame + e_win_outgoing(f); }
     if (frame > NATIVE_MAX_FRAME) { be_fail("native stack frame is too large"); }
@@ -1316,10 +1867,15 @@ fn e_func(g, f) {
     // no shadow space, so its first stack argument is at rbp+16. Win64 puts 32 bytes of
     // shadow space at the call site, so its first stack argument is at rbp+16+32 = rbp+48.
     // A wrong offset raises no error, it reads the return address or the shadow space instead.
-    let h = get64(g);
     let nreg = nreg_args(h);
     var sbase = 16;
     if (is_windows(h)) { sbase = 48; }
+    if (use_rg != 0) {
+        // Save used callee-saved homes below the slots and alloca area.
+        e_rg_transfer_saved(g, 0);
+    }
+    // Land every incoming argument in its stack slot first (preserves the old stack-slot contract and
+    // frees the ABI argument registers before any home register is loaded, even if a leaf home is rdi/rsi/r8/r9).
     var i = 0;
     while (i < fn_np(f)) {
         if (i < nreg) {
@@ -1333,20 +1889,32 @@ fn e_func(g, f) {
         }
         i = i + 1;
     }
+    if (use_rg != 0) {
+        i = 0;
+        while (i < fn_np(f)) {
+            let hv = e_rg_home(g, 2, i);
+            if (hv >= 0) {
+                bo_beg(g); bo(g, "mov "); bo(g, e_rg_name(hv));
+                bo_num(g, ", [rbp-", 8 * (i + 1)); bo(g, "]"); bo_end(g);
+            }
+            i = i + 1;
+        }
+    }
 
     var x = fn_head(f);
     while (x != 0) {
-        e_inst(g, f, x);
+        if (use_rg != 0) { e_inst_rg(g, f, x); }
+        else { e_inst(g, f, x); }
         sm_after_inst(g, x);
         x = i_next(x);
     }
     // Ending with ret is the IR convention; in case there is none, add a fallback so control flow does not fall off the end of the function.
     if (fn_tail(f) == 0) {
         bol(g, "mov rax, 0");
-        e_epi(g);
+        if (use_rg != 0) { e_rg_epi(g); } else { e_epi(g); }
     } else if (ik(fn_tail(f)) != 10) {
         bol(g, "mov rax, 0");
-        e_epi(g);
+        if (use_rg != 0) { e_rg_epi(g); } else { e_epi(g); }
     }
     if (win_c) { bo(g, ".seh_endproc\n"); }
     return 0;
@@ -1930,6 +2498,9 @@ fn be_run(h, mainf, stack, model, guard, sink) {
     if (is_arm_target(h)) {
         am_emit_module(g, mainf, stack);
     } else {
+        if (e_rg_enabled(g)) {
+            put64(g + 104, alloc(RA_SLOTS_MAX * 8)); // home table (slot index -> register | -1)
+        }
         if (c_abi(h)) {
             e_c_header(g, h);
             if (c_entry(h)) {

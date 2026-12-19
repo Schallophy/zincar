@@ -1,0 +1,41 @@
+include "@ROOT@/rt/zcr.zcr";
+import "xxhash.zcr";
+
+unsafe fn main() i64 {
+    var buf: [65544]u8 = [];
+    var st: u64 = 0x12345678;
+    var i: i64 = 0;
+    while (i < 65544) {
+        st = (st * 1103515245 + 12345) & 0xffffffff;
+        buf[i] = (st >> 16) & 0xff;
+        i = i + 1;
+    }
+    var lens: [24]u64 = [0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 1000, 4096, 65536];
+    var s32: [4]u32 = [0, 1, 2654435761, 123456789];
+    var s64: [4]u64 = [0, 1, 2654435761, 1234567890123456789];
+    var li: i64 = 0;
+    while (li < 24) {
+        var off: i64 = 0;
+        while (off < 8) {
+            var si: i64 = 0;
+            while (si < 4) {
+                let len = lens[li];
+                let p: *u8 = ptr(buf) + off;
+                let h32: u32 = xxhash::XXH32(p, len, s32[si]);
+                let h64: u64 = xxhash::XXH64(p, len, s64[si]);
+                let hi: u32 = (h64 >> 32) & 0xffffffff;
+                let lo: u32 = h64 & 0xffffffff;
+                zcr_putn(len); zcr_print(" ");
+                zcr_putn(off); zcr_print(" ");
+                zcr_putn(si); zcr_print(" ");
+                zcr_putn(h32); zcr_print(" ");
+                zcr_putn(hi); zcr_print(" ");
+                zcr_putn(lo); zcr_print("\n");
+                si = si + 1;
+            }
+            off = off + 1;
+        }
+        li = li + 1;
+    }
+    return 0;
+}

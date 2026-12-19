@@ -310,7 +310,27 @@ fn ra_less(ist, ien, isl, a, b) {
 // the home table pointer in g+104. Returns 1 = allocation succeeded (home[] filled in);
 // 0 = gave up (home[] all -1, the caller uses the old emitter).
 
+// Offset 32 of the backend context is reserved for the allocator's packed
+// target sizes. Keeping them here avoids holding extra live parameters
+// through the CFG/liveness and interval loops when compiling the compiler.
+const RA_POOL = 32;
+
 fn ra_plan(g, f) {
+    return ra_plan_with_pool(g, f, RA_REGS_LEAF, RA_REGS_CALLEE, RA_REGS_ALL);
+}
+
+fn ra_plan_with_pool(g, f, leaf, callee, nonleaf) {
+    put64(g + RA_POOL, leaf | (callee << 8) | (nonleaf << 16));
+    return ra_plan_target(g, f);
+}
+
+fn ra_target_nregs(g, f) {
+    let packed = get64(g + RA_POOL);
+    if (ra_eligible(f) != 0) { return packed & 255; }
+    return packed >> 16;
+}
+
+fn ra_plan_target(g, f) {
     let nslots = get64(g + 16);
     if (nslots > RA_SLOTS_MAX) {
         return 0;
@@ -585,7 +605,7 @@ fn ra_plan(g, f) {
     let ius = alloc(RA_SLOTS_MAX * 8);
     let icr = alloc(RA_SLOTS_MAX * 8);
     var m = 0;
-    let dual = ra_nregs(f) > RA_REGS_CALLEE;
+    let dual = ra_target_nregs(g, f) > ((get64(g + RA_POOL) >> 8) & 255);
     s = 0;
     while (s < nslots) {
         var st = 0 - 1;
@@ -682,18 +702,18 @@ fn ra_plan(g, f) {
         if (ccur != 0) {
             // Crosses a call: only callee-saved (0..8).
             var rr2 = 0;
-            while (rr2 < RA_REGS_CALLEE) {
+            while (rr2 < ((get64(g + RA_POOL) >> 8) & 255)) {
                 if ((busy & (1 << rr2)) == 0) {
                     choice = rr2;
-                    rr2 = RA_REGS_CALLEE;
+                    rr2 = ((get64(g + RA_POOL) >> 8) & 255);
                 } else {
                     rr2 = rr2 + 1;
                 }
             }
         } else {
             // Does not cross a call: prefer caller-saved (9..nregs-1), fall back to callee when full.
-            let nregs = ra_nregs(f);
-            var rr2 = RA_REGS_CALLEE;
+            let nregs = ra_target_nregs(g, f);
+            var rr2 = ((get64(g + RA_POOL) >> 8) & 255);
             while (rr2 < nregs) {
                 if ((busy & (1 << rr2)) == 0) {
                     choice = rr2;
@@ -705,7 +725,7 @@ fn ra_plan(g, f) {
             if (choice < 0) {
                 // A leaf function has no callee pool, so the bound must be clamped to nregs
                 // (otherwise index 8 would map to x16 together with index 7).
-                var hi = RA_REGS_CALLEE;
+                var hi = ((get64(g + RA_POOL) >> 8) & 255);
                 if (nregs < hi) { hi = nregs; }
                 rr2 = 0;
                 while (rr2 < hi) {
@@ -744,10 +764,10 @@ fn ra_plan(g, f) {
             var vhi = 0;
             if (ccur != 0) {
                 vlo = 0;
-                vhi = RA_REGS_CALLEE;
+                vhi = ((get64(g + RA_POOL) >> 8) & 255);
             } else {
-                vlo = RA_REGS_CALLEE;
-                vhi = ra_nregs(f);
+                vlo = ((get64(g + RA_POOL) >> 8) & 255);
+                vhi = ra_target_nregs(g, f);
             }
             k = 0;
             while (k < an) {
@@ -772,9 +792,9 @@ fn ra_plan(g, f) {
             if (vk < 0 && vpass == 0 && ccur == 0) {
                 // No caller-saved candidate: fall back to callee-saved (the cost is one extra save).
                 // A leaf function's bound is nregs, not the size of the callee pool.
-                let nr2 = ra_nregs(f);
+                let nr2 = ra_target_nregs(g, f);
                 vlo = 0;
-                vhi = RA_REGS_CALLEE;
+                vhi = ((get64(g + RA_POOL) >> 8) & 255);
                 if (nr2 < vhi) { vhi = nr2; }
                 k = 0;
                 while (k < an) {
