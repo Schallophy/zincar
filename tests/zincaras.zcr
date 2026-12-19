@@ -8,9 +8,11 @@
 //   - determinism: the same input twice gives the same bytes.
 
 include "lib/suite.zcr";
+include "lib/elf.zcr";
 include "../lib/env.zcr";
 
 const CAP = 4194304;
+const SCALE_CAP = 8388608;
 const HASH_CAP = 256;
 
 fn za_count_nl(buf, n) i64 {
@@ -124,6 +126,106 @@ fn za_cmp_elf(st, zas, sha, src, got, tflag, golden, label, env, buf, cap, rdbuf
     return za_cmp_hash(st, label, h, golden, bytes, env, upd, gbuf, gcap);
 }
 
+// Check the captured file before using it. Reaching the capture ceiling is
+// a failure even if the producing process happens to exit zero.
+fn za_scale_assemble(tool, src, target, env, buf) i64 {
+    let av = alloc(32);
+    put64(av, tool);
+    put64(av + 8, src);
+    put64(av + 16, target);
+    put64(av + 24, 0);
+    let r = tst_capture(av, env, buf, SCALE_CAP - 1);
+    let n = tst_len(r);
+    if (tst_code(r) != 0 || n >= SCALE_CAP - 1 || tst_linux_elf_entry(buf, n) == 0) { return 0; }
+    return n;
+}
+
+fn za_scale_build(st, zas, cas, executable, target, env, buf, peer) i64 {
+    let n = za_scale_assemble(zas, cas, target, env, buf);
+    if (n == 0) {
+        tst_bad(st, "scale: assembly did not yield a complete x86-64 ELF");
+        return 0;
+    }
+    // Spawn the assembler again on the same input; no driver/cache is used.
+    let m = za_scale_assemble(zas, cas, target, env, peer);
+    if (m == 0 || tst_eq(buf, n, peer, m) == 0) {
+        tst_bad(st, "scale: independent assembler outputs differ or failed");
+        return 0;
+    }
+    if (tst_write_n(executable, buf, n, env) != 0 || tst_chmod_x(executable) != 0) {
+        tst_bad(st, "scale: cannot write the generated native tool");
+        return 0;
+    }
+    return n;
+}
+
+fn za_scale_run(file, env, want, expected) i64 {
+    let av = alloc(16);
+    put64(av, file);
+    put64(av + 8, 0);
+    let out = alloc(128);
+    let r = tst_capture_all(av, env, out, 127);
+    return tst_code(r) == want && tst_eq(out, tst_len(r), expected, zcr_strlen(expected));
+}
+
+fn za_scale_compiler(st, zas, executable, target, env, scratch, buf) i64 {
+    let fixture = alloc(1024);
+    tst_path(fixture, scratch, "scale-fib.cas");
+    let program = alloc(1024);
+    tst_path(program, scratch, "scale-fib.elf");
+    let av = alloc(32);
+    put64(av, executable);
+    put64(av + 8, "examples/fib.zcr");
+    put64(av + 16, target);
+    put64(av + 24, 0);
+    let r = tst_capture(av, env, buf, SCALE_CAP - 1);
+    let n = tst_len(r);
+    if (tst_code(r) != 0 || n <= 0 || n >= SCALE_CAP - 1 || get8(buf + n - 1) != 10 ||
+        tst_write_n(fixture, buf, n, env) != 0) {
+        tst_bad(st, "scale: newly assembled compiler did not compile fib");
+        return 0;
+    }
+    let size = za_scale_assemble(zas, fixture, target, env, buf);
+    if (size == 0 || tst_write_n(program, buf, size, env) != 0 || tst_chmod_x(program) != 0 ||
+        za_scale_run(program, env, 55, "") == 0) {
+        tst_bad(st, "scale: output of freshly assembled compiler did not exit 55");
+        return 0;
+    }
+    tst_ok(st, "compiler: reproducible ELF and native fib exit 55");
+    return 0;
+}
+
+fn za_scale_assembler(st, sha, executable, cas, target, env, scratch, buf, n, peer) i64 {
+    // The newly assembled tool consumes the exact same assembly source and
+    // reproduces its entire ELF, not an expected hash from another revision.
+    let m = za_scale_assemble(executable, cas, target, env, peer);
+    if (m == 0 || tst_eq(buf, n, peer, m) == 0) {
+        tst_bad(st, "scale: new assembler did not reproduce its own ELF");
+        return 0;
+    }
+
+    let program = alloc(1024);
+    tst_path(program, scratch, "scale-sum.elf");
+    let size = za_scale_assemble(executable, "asm0/sum.cas", target, env, peer);
+    if (size == 0 || tst_write_n(program, peer, size, env) != 0 || tst_chmod_x(program) != 0) {
+        tst_bad(st, "scale: new assembler did not produce the fixed sum ELF");
+        return 0;
+    }
+    // Preserve the existing fixed encoding oracle as an independent
+    // comparison here too, without refreshing it even under --update.
+    let actual = alloc(HASH_CAP);
+    let expected = alloc(HASH_CAP);
+    let count = tst_read("tests/golden/zincaras/x86_64/elf/sum.sha256", expected, HASH_CAP - 1);
+    if (count <= 0 || tst_trim_nl(expected, count) != 64 ||
+        za_hash(sha, program, actual, env) != 64 || tst_eq(actual, 64, expected, 64) == 0 ||
+        za_scale_run(program, env, 86, "even sum\n") == 0) {
+        tst_bad(st, "scale: new assembler differs from the fixed sum ELF or runtime behavior");
+        return 0;
+    }
+    tst_ok(st, "assembler: reproducible ELF, self-assembly and native sum exit 86");
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -164,8 +266,8 @@ fn main(hp, sp) i64 {
     tst_cat(lflag, "--target=", "linux-x86_64");
     let upd = env_get(sp, "UPDATE") == "1";
 
-    let buf = alloc(CAP);
-    let rbuf = alloc(CAP);
+    let buf = alloc(SCALE_CAP);
+    let rbuf = alloc(SCALE_CAP);
     let gbuf = alloc(65536);
     let got = alloc(1024);
     tst_path(got, scratch, "got.elf");
@@ -249,7 +351,9 @@ fn main(hp, sp) i64 {
     }
     za_cmp_elf(st, zas, shabin, mixcas, got, lflag, "tests/golden/zincaras/x86_64/elf/mix.sha256", "All instructions / positive and negative immediates / three data widths", env, buf, CAP - 1, rbuf, gbuf, 65535, upd);
 
-    tst_out("[4/6] Scale: compiler compiles itself / assembler assembles itself\n");
+    tst_out("[4/6] Scale: complete executable ELF and live compiler / assembler behavior\n");
+    let scale = alloc(1024);
+    tst_path(scale, scratch, "scale-tool.elf");
     let maincas = alloc(1024);
     tst_path(maincas, scratch, "main.cas");
     put64(av + 0, z1);
@@ -257,12 +361,15 @@ fn main(hp, sp) i64 {
     put64(av + 16, lflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    var r = tst_capture(av, env, buf, CAP - 1);
-    if (tst_code(r) != 0 || tst_write_n(maincas, buf, tst_len(r), env) != 0) {
+    var r = tst_capture(av, env, buf, SCALE_CAP - 1);
+    if (tst_code(r) != 0 || tst_len(r) <= 0 || tst_len(r) >= SCALE_CAP - 1 ||
+        get8(buf + tst_len(r) - 1) != 10 || tst_write_n(maincas, buf, tst_len(r), env) != 0) {
         tst_bad(st, "cannot compile compiler/main.zcr");
         return tst_summary(st, "S6");
     }
-    za_cmp_elf(st, zas, shabin, maincas, got, lflag, "tests/golden/zincaras/x86_64/elf/main.sha256", "main.cas (compiler compiles itself)", env, buf, CAP - 1, rbuf, gbuf, 65535, upd);
+    if (za_scale_build(st, zas, maincas, scale, lflag, env, buf, rbuf) > 0) {
+        za_scale_compiler(st, zas, scale, lflag, env, scratch, buf);
+    }
 
     let ascas = alloc(1024);
     tst_path(ascas, scratch, "as.cas");
@@ -271,12 +378,16 @@ fn main(hp, sp) i64 {
     put64(av + 16, lflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    r = tst_capture(av, env, buf, CAP - 1);
-    if (tst_code(r) != 0 || tst_write_n(ascas, buf, tst_len(r), env) != 0) {
+    r = tst_capture(av, env, buf, SCALE_CAP - 1);
+    if (tst_code(r) != 0 || tst_len(r) <= 0 || tst_len(r) >= SCALE_CAP - 1 ||
+        get8(buf + tst_len(r) - 1) != 10 || tst_write_n(ascas, buf, tst_len(r), env) != 0) {
         tst_bad(st, "cannot compile compiler/as.zcr");
         return tst_summary(st, "S6");
     }
-    za_cmp_elf(st, zas, shabin, ascas, got, lflag, "tests/golden/zincaras/x86_64/elf/as.sha256", "assembly of as.zcr (assembler assembling itself)", env, buf, CAP - 1, rbuf, gbuf, 65535, upd);
+    let scale_bytes = za_scale_build(st, zas, ascas, scale, lflag, env, buf, rbuf);
+    if (scale_bytes > 0) {
+        za_scale_assembler(st, shabin, scale, ascas, lflag, env, scratch, buf, scale_bytes, rbuf);
+    }
 
     tst_out("[5/6] What should be rejected must be rejected; diagnostics match golden\n");
     let bodies = alloc(8 * 8);

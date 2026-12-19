@@ -1,0 +1,30 @@
+// Shared structural check for native Linux x86-64 scale-test outputs.
+// The executable entry must be backed by bytes of an executable LOAD segment.
+
+fn tst_linux_elf_entry(p, n) i64 {
+    if (n < 64 || (get64(p) & 4294967295) != 0x464c457f || get8(p + 4) != 2 ||
+        get8(p + 5) != 1 || get8(p + 6) != 1 || (get64(p + 16) & 65535) != 2 ||
+        (get64(p + 18) & 65535) != 62 || (get64(p + 52) & 65535) != 64 || (get64(p + 54) & 65535) != 56) {
+        return 0;
+    }
+    let entry = get64(p + 24);
+    let off = get64(p + 32);
+    let count = (get64(p + 56) & 65535);
+    if (off < 64 || off > n || count > (n - off) / 56) { return 0; }
+    var i = 0;
+    while (i < count) {
+        let ph = p + off + i * 56;
+        if ((get64(ph) & 4294967295) == 1 && (get8(ph + 4) & 1)) {
+            let start = get64(ph + 8);
+            let va = get64(ph + 16);
+            let file = get64(ph + 32);
+            let mem = get64(ph + 40);
+            if (start >= 0 && start <= n && file > 0 && file <= n - start && mem >= file &&
+                va >= 0 && entry >= va && entry - va < file) {
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
