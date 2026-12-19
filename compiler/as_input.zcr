@@ -7,21 +7,21 @@ const ASM_INPUT_OOM = 2;
 const ASM_INPUT_OVERFLOW = 3;
 const ASM_INPUT_UNMAP = 4;
 
-fn asm_input_next(cap) {
+fn asm_input_next(cap: i64) i64 {
     if (cap == 0) { return ASM_INPUT_CHUNK; }
     if (cap == ASM_INPUT_MAX) { return 0; }
     if (cap > ASM_INPUT_MAX / 2) { return ASM_INPUT_MAX; }
     return cap * 2;
 }
 
-fn asm_input_release(input) {
+fn asm_input_release(input: i64) i64 {
     let base = get64(input);
     if (base != 0 && sys_mem_free(base, get64(input + 16)) != 0) { return ASM_INPUT_UNMAP; }
     zcr_memset(input, 0, 24);
     return 0;
 }
 
-fn asm_input_grow(input) {
+fn asm_input_grow(input: i64) i64 {
     let cap = get64(input + 16);
     let new_cap = asm_input_next(cap);
     if (new_cap == 0) { return ASM_INPUT_OVERFLOW; }
@@ -40,7 +40,7 @@ fn asm_input_grow(input) {
     return 0;
 }
 
-fn asm_input_put(input, byte) {
+fn asm_input_put(input: i64, byte: i64) i64 {
     let n = get64(input + 8);
     if (n >= get64(input + 16) - 1) {
         let rc = asm_input_grow(input);
@@ -51,7 +51,7 @@ fn asm_input_put(input, byte) {
     return 0;
 }
 
-fn asm_input_read(input, fd) {
+fn asm_input_read(input: i64, fd: i64) i64 {
     let probe = alloc(8);
     if (get64(input) == 0) {
         let rc = asm_input_grow(input);
@@ -81,7 +81,7 @@ fn asm_input_read(input, fd) {
     return ASM_INPUT_READ;
 }
 
-fn asm_input_file(input, file, stdin) {
+fn asm_input_file(input: i64, file: i64, stdin: i64) i64 {
     if (stdin) { return asm_input_read(input, 0); }
     let fd = sys_open(file, 0);
     if (fd < 0) { return ASM_INPUT_READ; }
@@ -90,7 +90,7 @@ fn asm_input_file(input, file, stdin) {
     return rc;
 }
 
-fn asm_input_error(input, code, companion) {
+fn asm_input_error(input: i64, code: i64, companion: i64) i64 {
     asm_input_release(input);
     if (code == ASM_INPUT_OOM) { zcr_eprintln("zincar-as: cannot allocate assembly input"); }
     else if (code == ASM_INPUT_OVERFLOW) { zcr_eprintln("zincar-as: assembly input size overflow"); }
