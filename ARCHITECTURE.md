@@ -356,8 +356,21 @@ Three categories cleaned up this round:
 | Dependency | Problem | Now |
 |---|---|---|
 | `sha256sum` | macOS only has `shasum` / `openssl` | `tools/sha256.zcr`, the Zincar implementation (formerly three host fallbacks), exit 2 if none exists (never prints an empty string) |
-| `date +%s%N` | BSD does not know `%N` | `tools/now_ms.py` (host time in Python) |
+| `date +%s%N` | BSD does not know `%N` | `zincar run tools/now_ms.zcr` (UTC epoch milliseconds) |
 | `sed -i` | GNU makes the suffix optional, BSD requires an argument | temp file + `mv` (POSIX) |
+
+From the repository root, using an installed toolchain:
+
+```sh
+./bin/zincar run tools/now_ms.zcr
+```
+
+No arguments are required. The output is one signed decimal number followed
+by LF: wall-clock time in whole milliseconds since 1970-01-01 UTC, rounded
+down. Like the old host-clock helper it can move backward; use the monotonic
+clock for elapsed time. This is a developer utility, not part of bootstrap.
+To verify the script via the installed launcher, run
+`python3 -I -B tests/now_ms.py`.
 
 `stat -c %Y || stat -f %m` was already written both ways; no change needed.
 

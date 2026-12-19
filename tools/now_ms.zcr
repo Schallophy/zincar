@@ -1,0 +1,40 @@
+use std.io
+use std.time
+
+// Timestamp seconds are floor-based and nanos are always nonnegative.
+// Do not convert the whole timestamp to nanoseconds: the calendar range
+// fits in i64 milliseconds but extends beyond i64 nanoseconds.
+fn write_epoch_ms(seconds: i64, nanos: i64) i64 {
+    let ms = seconds * 1000 + nanos / 1000000
+    var value = ms
+    if ms < 0 { value = 0 - ms; }
+
+    var storage: [16]u8 = []
+    let out = view_mut(storage)
+    var at = len(out)
+    while true {
+        at = at - 1
+        out[at] = 48 + value % 10
+        value = value / 10
+        if value == 0 { break; }
+    }
+    if ms < 0 {
+        at = at - 1
+        out[at] = 45
+    }
+    if io::write_bytes_line(io::STDOUT, out[at..len(out)]) < 0 {
+        io::eprintln("now_ms: cannot write timestamp")
+        return 1
+    }
+    return 0
+}
+
+fn main() i64 {
+    match (time::utc_now()) {
+        case Ok(seconds, nanos) { return write_epoch_ms(seconds, nanos); }
+        case Error(code, pos) {
+            io::eprintln("now_ms: cannot read UTC clock")
+            return 1
+        }
+    }
+}
