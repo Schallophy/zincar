@@ -2,7 +2,7 @@
 //
 // Replaces tests/asm.sh. After the freeze the Python backend is no longer the
 // reference. Three layers: golden assembly, interpreter/machine-code agreement,
-// and the golden baseline for the old compiler.
+// and deterministic assembly for runnable large compiler tools.
 //
 // The suite needs a Linux host to execute an x86-64 ELF; other hosts skip with
 // the same message the shell printed.
@@ -223,38 +223,164 @@ fn as_cmp_ir(st, be, ir, name, rel, env, update, out, cap, errb, errcap) i64 {
     return 0;
 }
 
-// Backend output hash, compared with the golden.
-fn as_cmp_hash(st, be, sha, ir, name, rel, env, update, out, cap, tmpcas, errb, errcap) i64 {
-    let av = alloc(5 * 8);
-    put64(av + 0, be);
-    put64(av + 8, ir);
+// The standalone IR backend chooses the ordinary application stack;
+// the large tools need the explicit compiler stack. Permit exactly the
+// two leading startup reserve numbers to differ, not any generated code.
+fn as_scale_digits(p, n, at) i64 {
+    var i = at;
+    while (i < n && get8(p + i) >= 48 && get8(p + i) <= 57) { i = i + 1; }
+    if (i == at || i >= n || get8(p + i) != 10) { return -1; }
+    return i;
+}
+
+fn as_scale_same_body(p, n, q, m) i64 {
+    let start1 = "    mov esi, ";
+    let start2 = "    add rax, ";
+    // Search only within a small startup window, never inside the user
+    // program or data. The labels and all non-reserve bytes must match.
+    if (n < 256 || m < 256) { return 0; }
+    let i1 = tst_find_from(p, 0, 256, start1);
+    let j1 = tst_find_from(q, 0, 256, start1);
+    if (i1 < 0 || j1 < 0) { return 0; }
+    let a = i1 + zcr_strlen(start1);
+    let b = j1 + zcr_strlen(start1);
+    let ea = as_scale_digits(p, n, a);
+    let eb = as_scale_digits(q, m, b);
+    if (ea < 0 || eb < 0 || tst_eq(p, a, q, b) == 0) { return 0; }
+
+    let i2 = tst_find_from(p, ea, 256, start2);
+    let j2 = tst_find_from(q, eb, 256, start2);
+    if (i2 < 0 || j2 < 0) { return 0; }
+    let c = i2 + zcr_strlen(start2);
+    let d = j2 + zcr_strlen(start2);
+    let ec = as_scale_digits(p, n, c);
+    let ed = as_scale_digits(q, m, d);
+    if (ec < 0 || ed < 0 || tst_eq(p + ea, c - ea, q + eb, d - eb) == 0 ||
+        tst_eq(p + a, ea - a, p + c, ec - c) == 0 ||
+        tst_eq(q + b, eb - b, q + d, ed - d) == 0 ||
+        tst_eq(p + a, ea - a, q + b, eb - b) == 1) {
+        return 0;
+    }
+    return tst_eq(p + ec, n - ec, q + ed, m - ed);
+}
+
+fn as_scale_elf(p, n) i64 {
+    if (n < 64 || (get64(p) & 4294967295) != 0x464c457f || get8(p + 4) != 2 ||
+        get8(p + 5) != 1 || get8(p + 6) != 1 || (get64(p + 16) & 65535) != 2 ||
+        (get64(p + 18) & 65535) != 62 || (get64(p + 52) & 65535) != 64 || (get64(p + 54) & 65535) != 56) {
+        return 0;
+    }
+    let entry = get64(p + 24);
+    let off = get64(p + 32);
+    let count = (get64(p + 56) & 65535);
+    if (off < 64 || off > n || count > (n - off) / 56) { return 0; }
+    var i = 0;
+    while (i < count) {
+        let ph = p + off + i * 56;
+        if ((get64(ph) & 4294967295) == 1 && (get8(ph + 4) & 1)) {
+            let start = get64(ph + 8);
+            let va = get64(ph + 16);
+            let file = get64(ph + 32);
+            let mem = get64(ph + 40);
+            if (start >= 0 && start <= n && file > 0 && file <= n - start && mem >= file &&
+                va >= 0 && entry >= va && entry - va < file) {
+                return 1;
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn as_scale_assemble(zas, env, cas, buf) i64 {
+    let av = alloc(32);
+    put64(av, zas);
+    put64(av + 8, cas);
     put64(av + 16, "--target=linux-x86_64");
     put64(av + 24, 0);
-    let r = tst_capture(av, env, out, cap);
-    if (tst_code(r) != 0) {
-        let er = as_err(av, env, errb, errcap);
-        put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
-        tst_out(name);
-        tst_out(": backend rejected: ");
-        tst_outn(errb, tst_first_line(errb, tst_len(er)));
-        tst_out("\n");
+    let r = tst_capture(av, env, buf, CAS_CAP - 1);
+    let n = tst_len(r);
+    if (tst_code(r) != 0 || n >= CAS_CAP - 1 || as_scale_elf(buf, n) == 0) { return 0; }
+    return n;
+}
+
+fn as_scale(st, live, be, zas, src, role, sample, golden, scratch, env, first, peer) i64 {
+    let ir = alloc(1024);
+    tst_path(ir, scratch, "scale.ir");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "scale.cas");
+    let exe = alloc(1024);
+    tst_path(exe, scratch, "scale.bin");
+    let av = alloc(5 * 8);
+    put64(av, live);
+    put64(av + 8, src);
+    put64(av + 16, "--target=linux-x86_64");
+    put64(av + 24, "--emit=ir");
+    put64(av + 32, 0);
+    let input = tst_capture(av, env, first, CAS_CAP - 1);
+    let ni = tst_len(input);
+    if (tst_code(input) != 0 || ni <= 0 || ni >= CAS_CAP - 1 ||
+        tst_write_n(ir, first, ni, env) != 0) {
+        tst_bad(st, "scale: cannot generate complete live-tool IR");
         return 0;
     }
-    if (tst_write_n(tmpcas, out, tst_len(r), env) != 0) {
-        tst_bad(st, "cannot write the assembly");
+
+    put64(av, be);
+    put64(av + 8, ir);
+    put64(av + 24, 0);
+    let a = tst_capture(av, env, first, CAS_CAP - 1);
+    let n = tst_len(a);
+    if (tst_code(a) != 0 || n <= 0 || n >= CAS_CAP - 1 || get8(first + n - 1) != 10 ||
+        tst_find(first, n, "\nmain:") < 0 || tst_find(first, n, role) < 0) {
+        tst_bad(st, "scale: incomplete assembly or missing live-tool labels");
         return 0;
     }
-    let hav = alloc(3 * 8);
-    put64(hav + 0, sha);
-    put64(hav + 8, tmpcas);
-    put64(hav + 16, 0);
-    let hr = tst_capture(hav, env, out, cap);
-    if (tst_code(hr) != 0) {
-        tst_bad(st, "sha256 failed");
+    // Separate runs of the backend executable on identical IR, with no
+    // driver result cache. The first capture is kept intact.
+    let b = tst_capture(av, env, peer, CAS_CAP - 1);
+    if (tst_code(b) != 0 || tst_len(b) >= CAS_CAP - 1 || tst_eq(first, n, peer, tst_len(b)) == 0) {
+        tst_bad(st, "scale: independent backend outputs differ or failed");
         return 0;
     }
-    as_golden(st, name, rel, out, tst_len(hr), env, update);
+    if (tst_write_n(cas, first, n, env) != 0 || as_scale_assemble(zas, env, cas, peer) == 0) {
+        tst_bad(st, "scale: standalone assembly did not yield an executable ELF");
+        return 0;
+    }
+
+    // Build the same source through the driver with a sufficient stack.
+    // Verify that only the reserve operands changed before running its ELF.
+    put64(av, live);
+    put64(av + 8, src);
+    put64(av + 24, "--stack=compiler");
+    let big = tst_capture(av, env, peer, CAS_CAP - 1);
+    let m = tst_len(big);
+    if (tst_code(big) != 0 || m >= CAS_CAP - 1 || as_scale_same_body(first, n, peer, m) == 0) {
+        tst_bad(st, "scale: explicit-stack tool differs outside startup reserve");
+        return 0;
+    }
+    if (tst_write_n(cas, peer, m, env) != 0) {
+        tst_bad(st, "scale: cannot write explicit-stack assembly");
+        return 0;
+    }
+    let elf = as_scale_assemble(zas, env, cas, first);
+    if (elf == 0 || tst_write_n(exe, first, elf, env) != 0 || tst_chmod_x(exe) != 0) {
+        tst_bad(st, "scale: cannot assemble explicit-stack tool");
+        return 0;
+    }
+
+    put64(av, exe);
+    put64(av + 8, sample);
+    put64(av + 16, 0);
+    let run = tst_capture_all(av, env, first, OUT_CAP - 1);
+    let want = tst_read(golden, peer, OUT_CAP - 1);
+    if (tst_code(run) != 0 || tst_len(run) >= OUT_CAP - 1 || want <= 0 ||
+        want >= OUT_CAP - 1 || tst_eq(first, tst_len(run), peer, want) == 0) {
+        tst_bad(st, "scale: produced tool output differs from fixed fixture");
+        return 0;
+    }
+    let label = alloc(1024);
+    tst_cat(label, tst_basename(src), ": complete reproducible assembly and native fixture");
+    tst_ok(st, label);
     return 0;
 }
 
@@ -342,8 +468,6 @@ fn main(hp, sp) i64 {
     tst_path(be, scratch, "zincar-be");
     let zas = alloc(1024);
     tst_path(zas, scratch, "zincar-as");
-    let sha = alloc(1024);
-    tst_path(sha, scratch, "sha256");
 
     let out = alloc(OUT_CAP);
     let errb = alloc(ERR_CAP);
@@ -362,8 +486,7 @@ fn main(hp, sp) i64 {
     // Current backend metadata uses normalized runtime mapping, available
     // from the native source chain, not from the immutable Python seed.
     if (as_tool(st, tools, scratch, "compiler/asmprint.zcr", be, env, tflag) == 0 ||
-        as_tool(st, tools, scratch, "compiler/as.zcr", zas, env, tflag) == 0 ||
-        as_tool(st, tools, scratch, "tools/sha256.zcr", sha, env, tflag) == 0) {
+        as_tool(st, tools, scratch, "compiler/as.zcr", zas, env, tflag) == 0) {
         return tst_summary(st, "S3G");
     }
     tst_ok(st, "zincar-be / zincar-as compiled successfully");
@@ -476,42 +599,16 @@ fn main(hp, sp) i64 {
         i = i + 1;
     }
 
-    tst_out("[4/6] Scale: compiler compiles itself (hash golden)\n");
-    let tmpcas = alloc(1024);
-    tst_path(tmpcas, scratch, "h.cas");
-    let gsrc = alloc(1024);
-    tst_path(gsrc, "compiler", "gen.zcr");
-    let gir = alloc(1024);
-    tst_path(gir, scratch, "cg.ir");
-    let gav = alloc(5 * 8);
-    // This scale fixture is live compiler source, not frozen-seed syntax.
-    // The earliest live anchor already provides normalized memory mapping.
+    tst_out("[4/6] Scale: real Linux compiler tools, complete assembly and runtime\n");
     let live = alloc(1024);
     tst_path(live, tools, "zincar1");
-    put64(gav + 0, live);
-    put64(gav + 8, gsrc);
-    put64(gav + 16, "--emit=ir");
-    put64(gav + 24, tflag);
-    put64(gav + 32, 0);
-    let gr = tst_capture(gav, env, out, OUT_CAP - 1);
-    if (tst_code(gr) != 0 || tst_write_n(gir, out, tst_len(gr), env) != 0) {
-        tst_bad(st, "gen.zcr --emit=ir failed");
-    } else {
-        as_set(rel, "large/gen.sha256");
-        as_cmp_hash(st, be, sha, gir, "IR of gen.zcr", rel, env, update, out, OUT_CAP - 1, tmpcas, errb, ERR_CAP - 1);
-    }
-    let bsrc = alloc(1024);
-    tst_path(bsrc, "compiler", "asmprint.zcr");
-    let bir = alloc(1024);
-    tst_path(bir, scratch, "be.ir");
-    put64(gav + 8, bsrc);
-    let br = tst_capture(gav, env, out, OUT_CAP - 1);
-    if (tst_code(br) != 0 || tst_write_n(bir, out, tst_len(br), env) != 0) {
-        tst_bad(st, "asmprint.zcr --emit=ir failed");
-    } else {
-        as_set(rel, "large/asmprint.sha256");
-        as_cmp_hash(st, be, sha, bir, "asmprint.zcr's IR", rel, env, update, out, OUT_CAP - 1, tmpcas, errb, ERR_CAP - 1);
-    }
+    let scale_first = alloc(CAS_CAP);
+    let scale_peer = alloc(CAS_CAP);
+    as_scale(st, live, be, zas, "compiler/gen.zcr", "\ncc_front:",
+             "examples/fib.zcr", "tests/golden/codegen/ir/fib.ir", scratch, env, scale_first, scale_peer);
+    as_scale(st, live, be, zas, "compiler/asmprint.zcr", "\nbe_emit:",
+             "examples/fib10.ir", "tests/golden/asm/x86_64/ir/fib10.cas",
+             scratch, env, scale_first, scale_peer);
 
     tst_out("[5/6] Reject what must be rejected; pin what must be accepted with golden\n");
     let pos = alloc(1024);
