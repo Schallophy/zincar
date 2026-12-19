@@ -911,6 +911,26 @@ fn e_sys_local_tcp(g, f, x, kind) {
     return 0;
 }
 
+// Keep default/self-bootstrap assembly compatible with the frozen predecessor.
+fn e_mul_immediate(g, x) {
+    let h = get64(g);
+    if (get64(h + 136) != TGT_LINUX || get64(h + 144) == 0 || i_f1(x) != 3) { return 0; }
+    var slot = 1;
+    while (slot >= 0) {
+        let tag = vtag(x + 32, slot);
+        let value = vnum(x + 32, slot);
+        if (tag == 0 && value >= -2147483648 && value <= 2147483647) {
+            let other = 1 - slot;
+            e_ldv(g, "rax", vtag(x + 32, other), vnum(x + 32, other));
+            bo_beg(g); bo_num(g, "imul rax, rax, ", value); bo_end(g);
+            e_svd(g, i_dst(x), "rax");
+            return 1;
+        }
+        slot = slot - 1;
+    }
+    return 0;
+}
+
 fn e_inst(g, f, x) {
     let k = ik(x);
 
@@ -935,6 +955,7 @@ fn e_inst(g, f, x) {
     }
 
     if (k == 3) {                        // Binop
+        if (e_mul_immediate(g, x) != 0) { return 0; }
         e_ldv(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
         e_ldv(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
         e_binop(g, i_f1(x));

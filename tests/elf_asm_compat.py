@@ -118,6 +118,33 @@ def verify_imul(assembler, asm_driver, objcopy, root):
     print(f"Linux x86 imul: exact native/Python/system bytes, native arithmetic and {len(rejected)} rejections")
 
 
+def verify_compiler_imul(compiler, assembler, asm_driver, linker, root):
+    with tempfile.TemporaryDirectory(prefix="zincar-imul-compiler-") as tmp:
+        work = pathlib.Path(tmp)
+        name = "imul-compiler.zcr"
+        (work / name).write_bytes((root / name).read_bytes())
+        target = "--target=linux-x86_64"
+        ordinary = [b"imul rax, rcx"] * 5
+        optimized = [b"imul rax, rax, -2147483648", b"imul rax, rax, 2147483647"] + ordinary[:3]
+        for opts, expected in (([], ordinary), (["--opt"], optimized)):
+            args = [compiler, name, target, "--no-inline", "--no-regalloc", *opts]
+            for form, emit in (("legacy.cas", []), ("standard.s", ["--emit=elf-asm"])):
+                listing = run([*args, *emit], work).stdout
+                assert [line.strip() for line in listing.splitlines()
+                        if line.lstrip().startswith(b"imul ")] == expected, listing
+                (work / form).write_bytes(listing)
+            legacy = run([assembler, "legacy.cas", target], work).stdout
+            native = run([assembler, "standard.s", target], work).stdout
+            assert legacy == native, "standard and legacy compiler output yield different ELF images"
+            executable(work / "native", native)
+            run([*asm_driver, "standard.s", "-o", "system.o"], work)
+            run([linker, "-static", "-e", "_start", "-o", "system", "system.o"], work)
+            for image in ("native", "system"):
+                proc = run([str(work / image)], work, expected=42)
+                assert not proc.stdout and not proc.stderr
+    print("Linux x86 imul: compiler honors signed imm32 bounds and both assembly paths run")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("compiler", type=lambda f: str(pathlib.Path(f).resolve()))
@@ -135,6 +162,7 @@ if __name__ == "__main__":
     fixtures = pathlib.Path(__file__).resolve().parent / "fixtures" / "elf-asm"
     verify(a.compiler, a.assembler, asm_driver, a.ld, a.readelf, fixtures)
     verify_imul(a.assembler, asm_driver, a.objcopy, fixtures)
+    verify_compiler_imul(a.compiler, a.assembler, asm_driver, a.ld, fixtures)
 
     if a.self_build:
         repo = pathlib.Path(__file__).resolve().parent.parent
