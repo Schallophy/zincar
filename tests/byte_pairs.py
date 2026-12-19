@@ -1,0 +1,108 @@
+"""Native behavior, sealed aliases and allocator-fault trace for byte pairs."""
+import json
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = Path("tests/fixtures/byte-pairs.zcr")
+TRACE = ROOT / "ir" / "test_memory_events.py"
+
+CASES = (
+    ("let a=byte_pairs(); let s=byte_pairs_snapshot(a); return byte_pairs_set(s, 0, 0, 2);",
+     b"cannot modify a read-only byte-pair snapshot"),
+    ("let a=byte_pairs(); let s=byte_pairs_snapshot(a); return byte_pairs_push(s, 1, 2);",
+     b"cannot modify a read-only byte-pair snapshot"),
+    ("let a=byte_pairs(); let escaped: []u8=byte_pairs_view(a); return len(escaped);",
+     b"must not escape"),
+    ("let a=byte_pairs(); return byte_pairs_push(a, byte_pairs_get(a, 0, 0), 2);",
+     b"mutably borrowed"),
+    ("let a=byte_pairs(); var copy=a; return 0;",
+     b"may only be named directly"),
+    ("let a=byte_pairs(); return bytes_write(a, 0, 0);",
+     b"expected a named local owned byte buffer"),
+    ("let a=byte_pairs(); if (1) { let snapshot=byte_pairs_snapshot(a); return 0; } return 1;",
+     b"require a direct safe function body"),
+    ("let a=byte_pairs(4611686018427387904); return 0;",
+     b"literal pair count in range"),
+)
+
+
+def exercise(compiler, root, target, work, *, build, env=None):
+    def process(args, *, cwd=work, data=None):
+        return subprocess.run(args, cwd=cwd, env=env, capture_output=True,
+                              input=data, timeout=90)
+
+    def emit(source, flags=()):
+        return process([compiler, source.as_posix(), "--safe", "--emit=ir", "--target=" + target,
+                        "--stdlib-root=" + (root / "lib").as_posix(), *flags], cwd=root)
+
+    def trace(ir, want, *fault):
+        p = process([sys.executable, "-I", "-B", TRACE, "--want", str(want), *fault],
+                    data=ir)
+        assert (p.returncode, p.stderr) == (0, b""), p
+        return json.loads(p.stdout)
+
+    for name, flags in (("byte-pairs", ()), ("byte-pairs-opt", ("--opt",))):
+        exe = build(name, FIXTURE, *flags)
+        result = process([exe])
+        assert (result.returncode, result.stdout, result.stderr) == (42, b"", b""), result
+
+        ir = emit(FIXTURE, flags)
+        assert (ir.returncode, ir.stderr) == (0, b"") and ir.stdout, ir
+        prefix = [["alloc", 18], ["alloc", 20], ["free", 18], ["alloc", 24], ["free", 20]]
+        # Retain/read and exclusive set/push within capacity add no mappings.
+        # Two shared edits each detach once; final owners release each map.
+        assert trace(ir.stdout, 42) == prefix + [
+            ["alloc", 24], ["alloc", 24], ["free", 24], ["free", 24], ["free", 24],
+            ["alloc", 18], ["free", 18], ["alloc", 18], ["free", 18],
+        ]
+        assert trace(ir.stdout, 2, "--oom-size", "18") == [["oom", 18]]
+        assert trace(ir.stdout, 7, "--oom-size", "24", "--oom-match", "2") == prefix + [
+            ["oom", 24], ["free", 24],
+        ]
+
+    source = work / "byte-pairs-reject.zcr"
+    for body, diag in CASES:
+        source.write_text("fn main() i64 {" + body + "}\n", encoding="ascii")
+        failed = emit(source)
+        assert failed.returncode == 1 and not failed.stdout and diag in failed.stderr, failed
+
+    source.write_text(
+        "fn wrong() BytePairSnapshot { let rows=byte_pairs(); return rows; }\n"
+        "fn main() i64 { return 0; }\n", encoding="ascii")
+    failed = emit(source)
+    assert failed.returncode == 1 and b"expected a named BytePairSnapshot owner" in failed.stderr, failed
+
+    source.write_text(
+        "fn probe(a: scoped []u8, v: i64) i64 { return v; }"
+        "fn main() i64 { let a = byte_pairs();"
+        " return probe(byte_pairs_view(a), byte_pairs_set(a, 0, 0, 42)); }\n",
+        encoding="ascii")
+    failed = emit(source)
+    assert failed.returncode == 1 and b"in use by a scoped byte view" in failed.stderr, failed
+    print("BYTE PAIRS PASS: native/IR copy-on-write, sealed owning snapshot, OOM atomicity")
+
+
+def main():
+    target, compiler = {
+        ("linux", "x86_64"): ("linux-x86_64", "zincar1"),
+        ("darwin", "arm64"): ("macos-aarch64", "zincar1.aarch64"),
+        ("darwin", "x86_64"): ("macos-x86_64", "zincar1.macos"),
+    }[(sys.platform, platform.machine())]
+    with tempfile.TemporaryDirectory(prefix="zincar-byte-pairs-") as directory:
+        work = Path(directory)
+
+        def build(name, source, *flags):
+            exe = work / name
+            subprocess.run([ROOT / "bin/zincar", "build", source, "--safe", *flags, "-o", exe],
+                           cwd=ROOT, check=True, timeout=90)
+            return exe
+
+        exercise(ROOT / ".build" / compiler, ROOT, target, work, build=build)
+
+
+if __name__ == "__main__":
+    main()

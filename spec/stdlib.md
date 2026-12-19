@@ -280,6 +280,12 @@ not have.
 
 ---
 
+### Byte-pair value operations
+
+[Byte-pair lists and owning snapshots](byte-pairs.md) are checked language
+operations, not a generic standard-library collection. The document defines
+copy-on-write behavior, scope and cost.
+
 ## 10. Environment access (`lib/env.zcr`)
 
 The process environment is a **borrowed, read-only** block in the initial stack. The file exposes three functions:

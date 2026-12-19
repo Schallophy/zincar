@@ -36,6 +36,7 @@ include "ir.zcr";
 include "generics.zcr";
 include "defer.zcr";
 include "owned_bytes.zcr";
+include "byte_pairs.zcr";
 include "owned_file.zcr";
 include "propagate.zcr";
 
@@ -1516,6 +1517,9 @@ fn find_var(g, p, n) {
     if (b && get64(b + 48) == OWN_INPUT_TAG) {
         g_fail(g, get64(g + 176), "scoped Input cannot be copied, passed by value, stored, rebound or returned");
     }
+    if (b && (get64(b + 48) == OWN_BYTE_PAIRS_TAG || get64(b + 48) == OWN_BYTE_PAIR_SNAPSHOT_TAG)) {
+        g_fail(g, get64(g + 176), "byte pairs and snapshots may only be named directly in byte-pair operations");
+    }
     if (b && get64(b + 48) == OWN_TEXT_TAG) {
         g_fail(g, get64(g + 176), "Text may only be named directly by text operations");
     }
@@ -1732,7 +1736,8 @@ fn gen_str_view(g, e) {
 
 fn is_bytes_view(e) {
     return n_kind(e) == 18 && (name_is(n_name(e), n_namelen(e), "bytes_view", 10) ||
-        name_is(n_name(e), n_namelen(e), "text_view", 9));
+        name_is(n_name(e), n_namelen(e), "text_view", 9) ||
+        name_is(n_name(e), n_namelen(e), "byte_pairs_view", 15));
 }
 
 fn view_origin(g, b) { return get8(GFRM(g) + frame_index(g, b)) == 2; }
@@ -3902,11 +3907,17 @@ fn gen_binding(g, s) {
     if (!n_extra(s) && !n_blob(s) && n_kind(init_expr) == 15) {
         let src = find_var_raw(g, n_name(init_expr), n_namelen(init_expr));
         if (src && get64(src + 48) == OWN_TEXT_TAG) { return gen_text_copy(g, s, init_expr); }
+        if (src && get64(src + 48) == OWN_BYTE_PAIRS_TAG) { return gen_byte_pair_copy(g, s, init_expr, 0); }
     }
     if (n_kind(init_expr) == 18) {
         let op = owner_op(n_name(init_expr), n_namelen(init_expr));
         if (op == 1 || op == OWN_TEXT_INIT) {
             return gen_owner_init(g, s, init_expr, op);
+        }
+        if (op == OWN_BYTE_PAIRS_INIT) { return gen_byte_pair_init(g, s, init_expr); }
+        if (op == OWN_BYTE_PAIRS_SNAPSHOT) {
+            if (n_kids(init_expr) != 1) { g_fail(g, line, "byte_pairs_snapshot expects one named owner"); }
+            return gen_byte_pair_copy(g, s, n_child(init_expr), 1);
         }
         if (op == 0) {
             let tag = owned_result_tag(call_ret_type(g, init_expr));

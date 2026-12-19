@@ -1,0 +1,76 @@
+fn same_start(left: scoped []u8, right: scoped []u8) i64 {
+    if (len(left) != len(right) || len(left) == 0) { return 0; }
+    // Equal one-byte ranges prove the actual backing address is shared.
+    return slice_overlaps(left[0..1], right[0..1])
+}
+
+fn exercise_values() i64 {
+    let original = byte_pairs(4)
+    let first = byte_pairs_push(original, 1, 255)
+    if (first == -12 && byte_pairs_len(original) == 0) { return 2; }
+    if (first != 0 || byte_pairs_push(original, 3, 4) != 0 || byte_pairs_push(original, 5, 6) != 0) {
+        return 1
+    }
+    let copy = original
+    let snapshot = byte_pairs_snapshot(original)
+    if (!same_start(byte_pairs_view(original), byte_pairs_view(copy)) ||
+        !same_start(byte_pairs_view(original), byte_pairs_view(snapshot))) { return 3; }
+    if (byte_pairs_set(copy, 0, 2, 42) != -34 ||
+        byte_pairs_set(copy, -1, 0, 42) != -34 ||
+        byte_pairs_set(copy, 3, 0, 42) != -34 ||
+        byte_pairs_set(copy, 0, 1, 256) != -34 ||
+        byte_pairs_get(snapshot, 99, 1) != -34 ||
+        byte_pairs_get(snapshot, 0, -1) != -34 ||
+        !same_start(byte_pairs_view(original), byte_pairs_view(copy))) { return 4; }
+
+    let edit = byte_pairs_set(copy, 1, 1, 42)
+    if (edit == -12) {
+        // Fault injection targets the COW allocation, never the source.
+        if (byte_pairs_len(copy) != 3 || byte_pairs_len(original) != 3 ||
+            byte_pairs_len(snapshot) != 3 || byte_pairs_get(copy, 1, 1) != 4 ||
+            byte_pairs_get(original, 1, 1) != 4 || byte_pairs_get(snapshot, 1, 1) != 4 ||
+            !same_start(byte_pairs_view(original), byte_pairs_view(copy))) { return 5; }
+        return 7
+    }
+    if (edit != 0 || byte_pairs_get(copy, 1, 1) != 42 ||
+        byte_pairs_get(original, 1, 1) != 4 || byte_pairs_get(snapshot, 1, 1) != 4 ||
+        same_start(byte_pairs_view(original), byte_pairs_view(copy))) { return 6; }
+
+    // No allocation or copy on an exclusive edit and append within capacity.
+    if (byte_pairs_set(copy, 1, 0, 55) != 0 || byte_pairs_push(copy, 0, 255) != 0 ||
+        byte_pairs_push(copy, 7, 8) != -34 || byte_pairs_len(copy) != 4 ||
+        byte_pairs_get(copy, 1, 0) != 55 || byte_pairs_get(copy, 3, 1) != 255) { return 8; }
+
+    if (byte_pairs_set(original, 0, 0, 9) != 0 ||
+        byte_pairs_get(original, 0, 0) != 9 || byte_pairs_get(snapshot, 0, 0) != 1 ||
+        byte_pairs_get(copy, 0, 0) != 1) { return 9; }
+    return 0
+}
+
+fn retain_one() BytePairSnapshot {
+    let source = byte_pairs(1)
+    if (byte_pairs_push(source, 42, 255) != 0) { panic("cannot populate source"); }
+    let view = byte_pairs_snapshot(source)
+    let second = byte_pairs_snapshot(view)
+    return second
+}
+
+fn empty_copy() i64 {
+    let original = byte_pairs(2)
+    let copy = original
+    let snapshot = byte_pairs_snapshot(copy)
+    if (byte_pairs_len(snapshot) != 0 || byte_pairs_push(copy, 1, 2) != 0 ||
+        byte_pairs_len(original) != 0 || byte_pairs_len(snapshot) != 0) { return 10; }
+    return 0
+}
+
+fn main() i64 {
+    let status = exercise_values()
+    if (status != 0) { return status; }
+    if (empty_copy() != 0) { return 11; }
+    let survived = retain_one()
+    let kept = byte_pairs_snapshot(survived)
+    if (byte_pairs_len(kept) != 1 || byte_pairs_get(kept, 0, 1) != 255 ||
+        !same_start(byte_pairs_view(survived), byte_pairs_view(kept))) { return 12; }
+    return byte_pairs_get(kept, 0, 0)
+}
