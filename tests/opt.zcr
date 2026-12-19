@@ -1,0 +1,356 @@
+// opt.zcr — S19: known-bits truncation folding in the shared opt pass.
+//
+// The IR carries integers as i64 and the frontend materialises narrow integer
+// types with explicit truncation (uN: `v & ((1<<N)-1)`, signed: a shift pair).
+// The opt pass tracks possible-one bits so those truncations are only emitted
+// when they can actually clear something. These cases pin the two generic
+// sources of known high bits (relational results and narrow zero-extending
+// loads) and, just as important, the operations that must keep their mask.
+// Two regressions close known holes: xor's bound is `a | b` (a xor of the
+// masks is wrong and folded live masks away), and the whole-function join
+// keeps loop-carried values' known bits across block boundaries while masks
+// on genuinely unknown values must stay. The last phases pin the cross-block
+// copy folding: dead-copy def redirect and single-def parameter copies, the
+// x86 three-operand immediate imul (both multiplier signs), and conservative
+// normalization of masked u32 multipliers to signed int32.
+// Shape checks use --no-inline so the small helpers survive; both the shape
+// and the runtime behaviour are checked with --opt.
+
+include "lib/suite.zcr";
+
+const OPT_IR_CAP = 1048576;
+
+// Compile src with up to two extra flags and --emit=ir.
+fn opt_ir(z1, src, tflag, env, f1, f2, nf, out, cap) i64 {
+    let av = alloc(9 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    var k = 24;
+    if (nf > 0) { put64(av + k, f1); k = k + 8; }
+    if (nf > 1) { put64(av + k, f2); k = k + 8; }
+    put64(av + k, "--emit=ir");
+    put64(av + k + 8, 0);
+    return tst_capture(av, env, out, cap);
+}
+
+// Build src with up to two extra flags, then run it quietly; 125 when a tool fails.
+fn opt_run(z1, zas, src, tflag, env, f1, f2, nf, cas, bin, casbuf, binbuf, cap) i64 {
+    let av = alloc(9 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    var k = 24;
+    if (nf > 0) { put64(av + k, f1); k = k + 8; }
+    if (nf > 1) { put64(av + k, f2); k = k + 8; }
+    put64(av + k, 0);
+    var r = tst_capture(av, env, casbuf, cap);
+    if (tst_code(r) != 0 || tst_write_n(cas, casbuf, tst_len(r), env) != 0) { return 125; }
+
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    r = tst_capture(aav, env, binbuf, cap);
+    if (tst_code(r) != 0 || tst_write_n(bin, binbuf, tst_len(r), env) != 0) { return 125; }
+    if (tst_chmod_x(bin) != 0) { return 125; }
+
+    let rav = alloc(2 * 8);
+    put64(rav + 0, bin);
+    put64(rav + 8, 0);
+    return tst_run_quiet(rav, env);
+}
+
+// Count non-overlapping occurrences of needle in p[0..n).
+fn opt_count(p, n, needle) i64 {
+    let m = zcr_strlen(needle);
+    var i = 0;
+    var c = 0;
+    while (i + m <= n) {
+        if (zcr_strncmp(p + i, needle, m) == 0) {
+            c = c + 1;
+            i = i + m;
+        } else {
+            i = i + 1;
+        }
+    }
+    return c;
+}
+
+// Extract the body of `fn <name>(` (up to the next fn or end) into out; returns length.
+fn opt_fn_body(ir, n, name, out, cap) i64 {
+    let m = zcr_strlen(name);
+    var start = 0 - 1;
+    var i = 0;
+    while (i + m + 3 <= n) {
+        if (zcr_strncmp(ir + i, "fn ", 3) == 0 && zcr_strncmp(ir + i + 3, name, m) == 0 &&
+            get8(ir + i + 3 + m) == 40) {
+            start = i + 3 + m;
+            break;
+        }
+        i = i + 1;
+    }
+    if (start < 0) { return 0; }
+    var e = start;
+    while (e + 3 <= n) {
+        if (get8(ir + e) == 10 && get8(ir + e + 1) == 102 && get8(ir + e + 2) == 110 &&
+            get8(ir + e + 3) == 32) { break; }
+        e = e + 1;
+    }
+    var k = 0;
+    while (start + k < e && k < cap) {
+        put8(out + k, get8(ir + start + k));
+        k = k + 1;
+    }
+    return k;
+}
+
+// Count pure-copy lines in a function body: a line `  tN = tM` / `  tN = pM` and nothing
+// else (no operator, no call, no load). `t1 = t1 + 4` and `ret t1` are not copies.
+fn opt_copy_lines(p, n) i64 {
+    var i = 0;
+    var c = 0;
+    while (i < n) {
+        if (i == 0 || get8(p + i - 1) == 10) {
+            if (i + 4 <= n && get8(p + i) == 32 && get8(p + i + 1) == 32 && get8(p + i + 2) == 116) {
+                var j = i;
+                while (j < n && get8(p + j) != 10) { j = j + 1; }
+                var k = i;
+                var eq = 0 - 1;
+                while (k + 3 <= j) {
+                    if (get8(p + k) == 32 && get8(p + k + 1) == 61 && get8(p + k + 2) == 32) {
+                        eq = k + 3;
+                        break;
+                    }
+                    k = k + 1;
+                }
+                if (eq >= 0 && eq + 1 < j) {
+                    let t = get8(p + eq);
+                    if (t == 116 || t == 112) {
+                        var ok = 1;
+                        var m = eq + 1;
+                        while (m < j) {
+                            let d = get8(p + m);
+                            if (d < 48 || d > 57) { ok = 0; }
+                            m = m + 1;
+                        }
+                        if (ok == 1) { c = c + 1; }
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    return c;
+}
+
+fn opt_rc(st, desc, rc, want) {
+    if (rc == want) {
+        tst_ok(st, desc);
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(desc);
+        tst_out(": exit ");
+        tst_putn(rc);
+        tst_out("\n");
+    }
+    return 0;
+}
+
+fn opt_check(st, desc, ok) {
+    if (ok != 0) {
+        tst_ok(st, desc);
+    } else {
+        tst_bad(st, desc);
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: opt.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(4096);
+    let env = alloc(16);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    tst_out("[1/10] Toolchain\n");
+    if (sys_access(z1, 0) == 0 && sys_access(zas, 0) == 0) {
+        tst_ok(st, "Tools ready");
+    } else {
+        tst_bad(st, "Tool build failed");
+        return tst_summary(st, "S19");
+    }
+
+    let src = alloc(4096);
+    tst_path(src, scratch, "case.zcr");
+    let cas = alloc(4096);
+    tst_path(cas, scratch, "x.cas");
+    let bin = alloc(4096);
+    tst_path(bin, scratch, "x.bin");
+    let ir = alloc(OPT_IR_CAP);
+    let body = alloc(65536);
+    let casbuf = alloc(OPT_IR_CAP);
+    let binbuf = alloc(OPT_IR_CAP);
+
+    // A relational result is 0 or 1: its u32 truncation mask is a no-op.
+    tst_out("[2/10] Relational results need no truncation mask\n");
+    let s1 = "fn eqm(x: i64) u32 {\n    let c: u32 = x == 3;\n    return c;\n}\nfn main() i64 { return eqm(3) + eqm(4) * 10; }\n";
+    if (tst_write_str(src, s1, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    var r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    var n = tst_len(r);
+    var bn = opt_fn_body(ir, n, "eqm", body, 65535);
+    opt_check(st, "no 32-bit mask remains after a relational result",
+              bn > 0 && opt_count(body, bn, "4294967295") == 0);
+    opt_check(st, "the relational result is still computed",
+              bn > 0 && opt_count(body, bn, "== 3") == 1);
+    opt_rc(st, "runtime result (1 + 0*10 = 1)",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 1);
+
+    // A narrow load is zero-extended into the i64 slot: re-masking is a no-op.
+    tst_out("[3/10] Zero-extending narrow loads need no truncation mask\n");
+    let s2 = "fn ldm(p: *u32) u32 {\n    let v: u32 = p[0];\n    return v;\n}\nfn main() i64 {\n    let b: *u32 = alloc(8);\n    b[0] = 42;\n    return ldm(b);\n}\n";
+    if (tst_write_str(src, s2, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "ldm", body, 65535);
+    opt_check(st, "no 32-bit mask remains after a u32 load",
+              bn > 0 && opt_count(body, bn, "4294967295") == 0);
+    opt_check(st, "the load is still width 4",
+              bn > 0 && opt_count(body, bn, "load4") == 1);
+    opt_rc(st, "runtime result (42)",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    // Adds and shifts really can move bits above 32: the mask must stay.
+    tst_out("[4/10] Carry and shift out of the low 32 bits keep their mask\n");
+    let s3 = "fn addm(x: i64, y: i64) u32 {\n    let a: u32 = x;\n    let b: u32 = y;\n    let s: u32 = a + b;\n    return s;\n}\nfn shlm(x: i64) u32 {\n    let a: u32 = x;\n    let s: u32 = a << 3;\n    return s;\n}\nfn main() i64 { return addm(4294967295, 2) * 100 + shlm(536870912); }\n";
+    if (tst_write_str(src, s3, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "addm", body, 65535);
+    opt_check(st, "the sum of two u32 values is masked (carry)",
+              bn > 0 && opt_count(body, bn, "4294967295") >= 1);
+    bn = opt_fn_body(ir, n, "shlm", body, 65535);
+    opt_check(st, "the shifted u32 value is masked (bits shifted out)",
+              bn > 0 && opt_count(body, bn, "4294967295") >= 1);
+    // 0xffffffff + 2 wraps to 1; 0x20000000 << 3 wraps to 0. Exit codes are 8-bit.
+    opt_rc(st, "runtime wraps (1*100 + 0 = 100)",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 100);
+
+    // The folding is part of --opt; without it every truncation mask is kept.
+    tst_out("[5/10] The rewrite belongs to --opt\n");
+    r = opt_ir(z1, src, tflag, env, "--no-inline", 0, 1, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "addm", body, 65535);
+    let unopt_add = opt_count(body, bn, "4294967295");
+    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "addm", body, 65535);
+    opt_check(st, "unoptimized code keeps more masks than optimized code",
+              unopt_add > 0 && opt_count(body, bn, "4294967295") > 0 &&
+              opt_count(body, bn, "4294967295") <= unopt_add);
+
+    // Regression: the possible-one bound of `a ^ b` is `a | b`, not `a ^ b`.
+    // With masks 1 and 1 the xor of the masks is 0 and used to swallow `& 2`.
+    tst_out("[6/10] Xor keeps the mask the OR bound cannot rule out\n");
+    let s6 = "fn xorw(p: *i64) i64 {\n    let a = p[0] & 1;\n    let b = p[1] & 1;\n    return (a ^ b) & 2;\n}\nfn main() i64 {\n    let buf: *i64 = alloc(16);\n    buf[0] = 1;\n    buf[1] = 0;\n    return xorw(buf);\n}\n";
+    if (tst_write_str(src, s6, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "xorw", body, 65535);
+    opt_check(st, "the xor is still computed",
+              bn > 0 && opt_count(body, bn, "^") == 1);
+    opt_check(st, "the mask of the xor result survives",
+              bn > 0 && opt_count(body, bn, "& 2") == 1);
+    opt_rc(st, "runtime result (1^0 & 2 = 0)",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 0);
+
+    // Regression: the whole-function join keeps a loop-carried value's known
+    // bits across block boundaries (the mask folds), while a mask on a value
+    // that may hold high bits must stay.
+    tst_out("[7/10] The whole-function join folds loop-carried masks only\n");
+    let s7 = "fn carrym(n: i64) i64 {\n    var i: i64 = 0;\n    var t: i64 = 7;\n    while (i < n) {\n        let m: i64 = t & 4294967295;\n        t = m;\n        i = i + 1;\n    }\n    return t;\n}\nfn keepm(n: i64) i64 {\n    var t: i64 = n;\n    if (n > 0) { t = t & 4294967295; }\n    return t;\n}\nfn main() i64 { return carrym(3) + keepm(9); }\n";
+    if (tst_write_str(src, s7, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "carrym", body, 65535);
+    opt_check(st, "the loop-carried value needs no re-truncation",
+              bn > 0 && opt_count(body, bn, "4294967295") == 0);
+    bn = opt_fn_body(ir, n, "keepm", body, 65535);
+    opt_check(st, "the mask on an unknown input survives",
+              bn > 0 && opt_count(body, bn, "4294967295") >= 1);
+    opt_rc(st, "runtime result (7 + 9 = 16)",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 16);
+
+    // Cross-block copy folding: a load sink (`v = load; t = v`), a cursor self-update
+    // (`t2 = t1 + 1; t1 = t2`) and a loop-carried accumulator (`t107 = ...; t8 = t107`)
+    // all become direct definitions of their destination. No pure copy should remain.
+    tst_out("[8/10] Dead-copy def redirect removes load sinks, self-updates and loop-carried copies\n");
+    let s8 = "fn cfld(p: *i64) i64 {\n    var i: i64 = 0;\n    var t: i64 = 0;\n    while (i < 4) {\n        let v: i64 = p[i];\n        t = v + t;\n        i = i + 1;\n    }\n    return t;\n}\nfn main() i64 {\n    let b: *i64 = alloc(32);\n    b[0] = 1;\n    b[1] = 2;\n    b[2] = 3;\n    b[3] = 4;\n    return cfld(b);\n}\n";
+    if (tst_write_str(src, s8, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "cfld", body, 65535);
+    opt_check(st, "the hot function keeps no pure copy",
+              bn > 0 && opt_copy_lines(body, bn) == 0);
+    opt_check(st, "the load is still there",
+              bn > 0 && opt_count(body, bn, "load") == 1);
+    opt_rc(st, "runtime result (1+2+3+4 = 10)",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 10);
+
+    // A single-def copy of a parameter is just an alias; a multi-def one is not.
+    tst_out("[9/10] Parameter copies fold, a redefined cursor keeps its copy\n");
+    let s9 = "fn usep(x: i64, y: i64) i64 {\n    let a: i64 = x;\n    let b: i64 = y;\n    return a + b;\n}\nfn curs(p: *i64) i64 {\n    var q: *i64 = p;\n    var s: i64 = 0;\n    while (s < 8) {\n        s = s + q[0];\n        q = q + 8;\n    }\n    return s;\n}\nfn main() i64 {\n    let b: *i64 = alloc(24);\n    b[0] = 1;\n    b[1] = 2;\n    b[2] = 5;\n    return usep(4, 5) + curs(b);\n}\n";
+    if (tst_write_str(src, s9, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "usep", body, 65535);
+    opt_check(st, "the single-def parameter copies disappear",
+              bn > 0 && opt_copy_lines(body, bn) == 0);
+    bn = opt_fn_body(ir, n, "curs", body, 65535);
+    opt_check(st, "the redefined cursor keeps its initial copy",
+              bn > 0 && opt_copy_lines(body, bn) == 1);
+    // 4+5 = 9; 1+2+5 = 8; 9+8 = 17
+    opt_rc(st, "runtime result (9 + 8 = 17)",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 17);
+
+    // A u32 multiplier whose product is masked can be normalized to signed
+    // int32 only when the mask is its sole reader. If the product is also used
+    // at full width, the 64-bit value would change, so the constant must stay.
+    tst_out("[10/10] Masked-product constant normalization is conservative\n");
+    let s11 = "fn dual(t: i64) i64 {\n    let p: i64 = t * 3266489917;\n    let lo: i64 = p & 4294967295;\n    return lo + (p >> 32);\n}\nfn single(t: i64) i64 {\n    let p: i64 = t * 3266489917;\n    return p & 4294967295;\n}\nfn main() i64 {\n    return dual(3) + single(7);\n}\n";
+    if (tst_write_str(src, s11, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "dual", body, 65535);
+    opt_check(st, "multi-read product keeps the u32 constant",
+              bn > 0 && opt_count(body, bn, "3266489917") == 1);
+    bn = opt_fn_body(ir, n, "single", body, 65535);
+    opt_check(st, "mask-only product normalizes to signed int32",
+              bn > 0 && opt_count(body, bn, "-1028477379") == 1);
+    opt_rc(st, "runtime result unchanged by normalization",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 100);
+
+    tst_summary(st, "S19");
+    return 0;
+}

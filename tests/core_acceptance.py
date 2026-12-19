@@ -311,6 +311,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("optional-condition-parens (native and IR-equivalent, default and opt)")
         exercise("checked_arithmetic.py")(compiler, root, target, work, build=build, env=env)
         passed("checked-arithmetic (native and interpreted, default and opt)")
+        exercise("optimizer_values.py")(compiler, root, target, work, build=build, env=env)
+        passed("optimizer-values (native and interpreted, default and opt)")
         exercise("public_checked.py")(root, cli, work, env=env)
         passed("public-checked-default")
         if not windows:
