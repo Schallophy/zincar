@@ -301,13 +301,16 @@ fn ld_read(l, pp, parent, line, column) {
 fn ld_import_path(l, pp, dirn, line, directive) {
     let tp = get64(l + 96);
     let tn = get64(l + 104);
-    let std = sd_std_name(tp, tn);
+    var std = 0;
+    if (directive == 3) { std = sd_std_atom(tp + 4, tn - 4); }
+    else { std = sd_std_name(tp, tn); }
     let root = get64(l + LD_STD_ROOT);
     if (std == 0) {
         ld_path(l, pp, dirn, tp, tn);
         return 0;
     }
-    if (std < 0 || directive != 2) { ld_fail(l, pp, line, "expected import of std:option or std:result or std:io or std:args or std:lock or std:time or std:json or std:process or std:base64 or std:percent or std:net"); }
+    if (std < 0 && directive == 3) { ld_fail(l, pp, line, "unknown standard module in use directive"); }
+    if (std < 0 || directive == 1) { ld_fail(l, pp, line, "expected import of std:option or std:result or std:io or std:args or std:lock or std:time or std:json or std:process or std:base64 or std:percent or std:net"); }
     let path = alloc(SD_PATH);
     let len = sd_std_path(path, get64(l + 160), root, std, get64(l + LD_WINDOWS));
     if (len < 0) { ld_fail(l, pp, line, "standard import requires a configured absolute --stdlib-root"); }
@@ -341,12 +344,13 @@ fn ld_file(l, pp, pl, parent, line, column) {
             sl = sd_strip(src + i, sl, st, ln);
         }
         let directive = sd_match(l + 96, src + i, sl);
+        if (directive < 0) { ld_fail(l, pp, ln, "expected use std.<module>"); }
         if (directive != 0) {
             let tp = get64(l + 96);
             let std = ld_import_path(l, pp, dirn, ln, directive);
             let cp = get64(l + 96);
             let cn = get64(l + 104);
-            if (directive == 2) {
+            if (directive >= 2) {
                 if (ld_same(cp, cn, pp, pl)) {
                     ld_fail(l, pp, ln, "a module cannot import itself");
                 }
@@ -361,7 +365,8 @@ fn ld_file(l, pp, pl, parent, line, column) {
                 put64(l + 152, count + 1);
                 // Leave a token marker at the original position so the frontend
                 // can check that the directive occurred at top level.
-                ld_row(l, "import;", 7, pp, ln);
+                if (directive == 3) { ld_row(l, "use;", 4, pp, ln); }
+                else { ld_row(l, "import;", 7, pp, ln); }
             }
             if (ld_inlist(get64(l + 80), get64(l + 88), cp, cn)) {
                 // The cycle must be stopped before expansion: once inside, seen treats the back edge as

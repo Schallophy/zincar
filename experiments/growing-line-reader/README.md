@@ -66,7 +66,7 @@ only the bytes it needs. For example, select comment records from standard
 input and emit one marker for each match:
 
 ```zincar
-import "std:io";
+use std.io;
 import "../../lib/line_reader.zcr";
 
 fn main() i64 {

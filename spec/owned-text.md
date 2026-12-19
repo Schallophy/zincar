@@ -5,7 +5,7 @@ distinct from the C-style `str` and the unvalidated `owned_bytes`.
 The empty value has no allocation. Build and consume it in safe code:
 
 ```zincar
-import "std:io"
+use std.io
 
 fn empty() Text {
     let t = text()

@@ -618,7 +618,7 @@ call sites even in a `--safe` application. There is no new ownership system.
 
 ## 16. Locking (`std:lock`)
 
-`import "std:lock";` exposes the minimal process-local exclusive lock contract needed by
+`use std.lock;` exposes the minimal process-local exclusive lock contract needed by
 operation locks used to serialize application updates. There are no public operation flags and no
 flock argument spelling in this API:
 
@@ -700,7 +700,7 @@ input first. Duration and Instant arithmetic uses no heap allocation.
 For a monotonic timeout, save one deadline and reuse it across retries.
 
 ~~~zincar
-import "std:time";
+use std.time;
 
 fn main() i64 {
     let deadline = time::instant_add(time::now(), time::duration_ms(200));
@@ -767,7 +767,7 @@ offset is not a named time zone.
 
 ## 18. JSON (`std:json`)
 
-`import "std:json";` provides allocation-free JSON scanning, on-demand value
+`use std.json;` provides allocation-free JSON scanning, on-demand value
 access and structured output in one module. It owns no tree, arena or global
 state: every parser result is a small value record pointing into the caller's
 UTF-8 input bytes, every iterator is a caller-owned byte handle, and the
@@ -1174,7 +1174,7 @@ uninitialized writable view.
 
 ### Base64
 
-`import "std:base64";` selects [RFC 4648](https://www.rfc-editor.org/rfc/rfc4648)
+`use std.base64;` selects [RFC 4648](https://www.rfc-editor.org/rfc/rfc4648)
 Base64. Modes are `STANDARD_PADDED`, `STANDARD_UNPADDED`, `URL_PADDED` and
 `URL_UNPADDED`. The standard alphabet uses `+/`; the URL-safe alphabet
 uses `-_`. Padded mode requires the canonical `=` suffix when the input
@@ -1185,7 +1185,7 @@ mode, `Zg` does so in unpadded mode, and `Zh==` is rejected. No line
 wrapping is emitted.
 
 ```zincar
-import "std:base64";
+use std.base64;
 
 fn main() i64 {
     var out: [8]u8 = [];
@@ -1197,7 +1197,7 @@ fn main() i64 {
 
 ### Percent bytes
 
-`import "std:percent";` operates on one component or form field, **not**
+`use std.percent;` operates on one component or form field, **not**
 an entire URL or a sequence of fields. `COMPONENT` leaves only RFC 3986
 unreserved ASCII bytes (`A-Z a-z 0-9 - . _ ~`) literal. Space encodes
 as `%20` and literal `+` decodes as `+`. `FORM` uses the WHATWG
@@ -1212,8 +1212,8 @@ perform a character encoding conversion.
 ## Local TCP readiness (`std:net`)
 
 ```zincar
-import "std:net";
-import "std:time";
+use std.net;
+use std.time;
 
 fn main() i64 {
     match (net::probe_loopback(8080, time::duration_ms(150))) {

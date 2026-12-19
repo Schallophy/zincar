@@ -98,11 +98,15 @@ fn mod_headers(h, p, map, count) {
     var depth = 0;
     for (var i = 0; i < count - 1; i = i + 1) {
         let t = mod_token(p, i);
-        if (mod_word(t, "import") && mod_op(mod_token(p, i + 1), ";")) {
+        let using = mod_word(t, "use");
+        if ((using || mod_word(t, "import")) && mod_op(mod_token(p, i + 1), ";")) {
             let edges = get64(map + 32);
             for (var j = 0; j < get64(map + 40); j = j + 1) {
                 if ((get64(edges + j * 24 + 16) & 0xFFFFFFFF) == tk_line(t)) {
-                    if (depth != 0) { mod_error(p, t, "import must be at top level"); }
+                    if (depth != 0) {
+                        if (using) { mod_error(p, t, "use must be at top level"); }
+                        mod_error(p, t, "import must be at top level");
+                    }
                     put64(t, 0);
                     put64(mod_token(p, i + 1), 0);
                     break;

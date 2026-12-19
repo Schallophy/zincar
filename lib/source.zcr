@@ -24,21 +24,26 @@ const SD_SEGMENTS = 512;
 
 fn sd_eq(a, b, n) { return zcr_strncmp(a, b, n) == 0; }
 
-// 0 ordinary path, 1 Option, 2 Result, 3 I/O, 4 Args, 5 Lock, 6 Time, 7 JSON, 8 Process, 10 Base64, 11 Percent, -1 reserved but unknown.
+// Stable std IDs; Option and Result also stamp compiler carrier identity.
+fn sd_std_atom(p, n) {
+    if (n == 6 && sd_eq(p, "option", 6)) { return 1; }
+    if (n == 6 && sd_eq(p, "result", 6)) { return 2; }
+    if (n == 2 && sd_eq(p, "io", 2)) { return 3; }
+    if (n == 4 && sd_eq(p, "args", 4)) { return 4; }
+    if (n == 4 && sd_eq(p, "lock", 4)) { return 5; }
+    if (n == 4 && sd_eq(p, "time", 4)) { return 6; }
+    if (n == 4 && sd_eq(p, "json", 4)) { return 7; }
+    if (n == 7 && sd_eq(p, "process", 7)) { return 8; }
+    if (n == 6 && sd_eq(p, "base64", 6)) { return 10; }
+    if (n == 7 && sd_eq(p, "percent", 7)) { return 11; }
+    if (n == 3 && sd_eq(p, "net", 3)) { return 12; }
+    return 0 - 1;
+}
+
+// Quoted import/include operands still reserve only the colon prefix.
 fn sd_std_name(p, n) {
     if (n < 4 || !sd_eq(p, "std:", 4)) { return 0; }
-    if (n == 10 && sd_eq(p, "std:option", 10)) { return 1; }
-    if (n == 10 && sd_eq(p, "std:result", 10)) { return 2; }
-    if (n == 6 && sd_eq(p, "std:io", 6)) { return 3; }
-    if (n == 8 && sd_eq(p, "std:args", 8)) { return 4; }
-    if (n == 8 && sd_eq(p, "std:lock", 8)) { return 5; }
-    if (n == 8 && sd_eq(p, "std:time", 8)) { return 6; }
-    if (n == 8 && sd_eq(p, "std:json", 8)) { return 7; }
-    if (n == 11 && sd_eq(p, "std:process", 11)) { return 8; }
-    if (n == 10 && sd_eq(p, "std:base64", 10)) { return 10; }
-    if (n == 11 && sd_eq(p, "std:percent", 11)) { return 11; }
-    if (n == 7 && sd_eq(p, "std:net", 7)) { return 12; }
-    return 0 - 1;
+    return sd_std_atom(p + 4, n - 4);
 }
 
 // Recognize Windows roots from host launch context, never the output target.
@@ -376,13 +381,29 @@ fn sd_strip(p, n, stp, ln) {
     return end;
 }
 
-// Match one stripped line. Return kind (0, include=1, import=2); out
-// receives the operand pointer and byte length on success.
+fn sd_ident_start(c) {
+    let lower = c | 32;
+    return (lower >= 97 && lower <= 122) || c == 95;
+}
+
+fn sd_ident_byte(c) {
+    return sd_ident_start(c) || (c >= 48 && c <= 57);
+}
+
+fn sd_directive_end(p, n, start) {
+    var i = start;
+    while (i < n && sd_ws(get8(p + i))) { i = i + 1; }
+    if (i < n && get8(p + i) == 59) { i = i + 1; }
+    while (i < n && sd_ws(get8(p + i))) { i = i + 1; }
+    return i == n || (i + 1 < n && get8(p + i) == 47 && get8(p + i + 1) == 47);
+}
+
+// Match one stripped line. Return kind (0, include=1, import=2, use std=3).
+// A malformed line-initial use std directive returns -1. 'use' alone stays
+// contextual. out receives the operand pointer and byte length on success.
 fn sd_match(out, p, n) {
     var i = 0;
-    while (i < n && sd_ws(get8(p + i))) {
-        i = i + 1;
-    }
+    while (i < n && sd_ws(get8(p + i))) { i = i + 1; }
     var kind = 0;
     if (i + 7 <= n && sd_eq(p + i, "include", 7)) {
         i = i + 7;
@@ -390,44 +411,34 @@ fn sd_match(out, p, n) {
     } else if (i + 6 <= n && sd_eq(p + i, "import", 6)) {
         i = i + 6;
         kind = 2;
+    } else if (i + 3 <= n && sd_eq(p + i, "use", 3)) {
+        i = i + 3;
+        kind = 3;
     } else {
         return 0;
     }
-    if (i >= n || !sd_ws(get8(p + i))) {
-        return 0;
+    if (i >= n || !sd_ws(get8(p + i))) { return 0; }
+    while (i < n && sd_ws(get8(p + i))) { i = i + 1; }
+    if (kind == 3) {
+        if (i + 3 > n || !sd_eq(p + i, "std", 3) ||
+                (i + 3 < n && sd_ident_byte(get8(p + i + 3)))) { return 0; }
+        if (i + 4 >= n || get8(p + i + 3) != 46 || !sd_ident_start(get8(p + i + 4))) {
+            return -1;
+        }
+        let s = i;
+        i = i + 5;
+        while (i < n && sd_ident_byte(get8(p + i))) { i = i + 1; }
+        if (!sd_directive_end(p, n, i)) { return -1; }
+        put64(out, p + s);
+        put64(out + 8, i - s);
+        return kind;
     }
-    while (i < n && sd_ws(get8(p + i))) {
-        i = i + 1;
-    }
-    if (i >= n || get8(p + i) != 34) {
-        return 0;
-    }
+    if (i >= n || get8(p + i) != 34) { return 0; }
     i = i + 1;
     let s = i;
-    while (i < n && get8(p + i) != 34) {
-        i = i + 1;
-    }
-    if (i >= n || i == s) {              // unclosed, or an empty path
-        return 0;
-    }
-    let len = i - s;
-    i = i + 1;
-    while (i < n && sd_ws(get8(p + i))) {
-        i = i + 1;
-    }
-    if (i < n && get8(p + i) == 59) { i = i + 1; }
-    while (i < n && sd_ws(get8(p + i))) {
-        i = i + 1;
-    }
-    if (i == n) {
-        put64(out, p + s);
-        put64(out + 8, len);
-        return kind;
-    }
-    if (i + 1 < n && get8(p + i) == 47 && get8(p + i + 1) == 47) {   // "//"
-        put64(out, p + s);
-        put64(out + 8, len);
-        return kind;
-    }
-    return 0;
+    while (i < n && get8(p + i) != 34) { i = i + 1; }
+    if (i >= n || i == s || !sd_directive_end(p, n, i + 1)) { return 0; }
+    put64(out, p + s);
+    put64(out + 8, i - s);
+    return kind;
 }
