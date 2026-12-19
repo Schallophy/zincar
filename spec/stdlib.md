@@ -1209,3 +1209,44 @@ decoder rejects incomplete or invalid `%HH` but otherwise passes raw
 bytes through; an escaped `%2B` decodes to plus in either mode. It does
 not decode the resulting bytes a second time, interpret separators, or
 perform a character encoding conversion.
+## Local TCP readiness (`std:net`)
+
+```zincar
+import "std:net";
+import "std:time";
+
+fn main() i64 {
+    match (net::probe_loopback(8080, time::duration_ms(150))) {
+        case Ready() { return 0; }
+        case NotReady() { return 1; }
+        case Error(code) { return 2; }
+    }
+}
+```
+
+`probe_loopback(port, timeout)` checks **one IPv4 address, 127.0.0.1, and
+one explicit port** between 1 and 65535. It opens a fresh nonblocking
+TCP socket, attempts a handshake, and closes the socket. It never writes
+application bytes. `Ready` means the TCP handshake completed, not that
+an application protocol is healthy. `NotReady` covers connection refusal
+and deadline expiry. `Error` carries negative errno for invalid arguments,
+OS/clock/close failure, or `UNSUPPORTED` (-38). The operation does not bind
+or reserve a port.
+
+The timeout uses the monotonic clock and is not restarted after interrupted
+or early waits. Zero allows an immediate connection or a nonblocking poll.
+Positive remaining intervals round up to milliseconds for the OS wait;
+normal OS scheduling can delay the return. This deadline does not bound
+the kernel's execution of nonblocking I/O calls or descriptor cleanup.
+The first probe error takes precedence over a close failure; otherwise a
+close failure is reported. Close is never retried (the descriptor may be
+reused by the caller after close).
+
+Native Linux x86-64 requests nonblocking and close-on-exec atomically.
+On native Darwin x86-64 and arm64 the newly opened socket is configured
+before use. The Darwin socket-to-close-on-exec transition is not atomic
+with a concurrent fork/exec by foreign code; callers embedding the library
+in such a process must serialize this transition against foreign spawns.
+IR on POSIX uses a noninheritable Python socket. Native Windows x64,
+LLVM lowering, and Windows IR explicitly report unsupported. No native
+Linux arm64 or Windows arm64 support is promised.

@@ -1242,6 +1242,8 @@ fn am_inst(g, f, x, nx) {
     }
 
     if (k == 13) {                       // Syscall
+        let tcp = local_tcp_sys(sdata(i_f1(x)));
+        if (tcp) { return am_sys_local_tcp(g, f, x, nx, 0, tcp); }
         if (is_windows_arm(get64(g))) { return am_win_sys(g, x, nx); }
         if (is_arm_linux(get64(g))) { return am_linux_syscall(g, f, x, nx, 0); }
         if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
@@ -1714,6 +1716,8 @@ fn am_inst_rg(g, f, x) {
     }
 
     if (k == 13) {                       // Syscall
+        let tcp = local_tcp_sys(sdata(i_f1(x)));
+        if (tcp) { return am_sys_local_tcp(g, f, x, 0, 1, tcp); }
         if (is_arm_linux(get64(g))) { return am_linux_syscall(g, f, x, 0, 1); }
         if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) {
             return am_sys_mem_alloc(g, x, 0, 1);
@@ -2266,6 +2270,84 @@ fn am_sys_open_dir(g, x, nx, rg) {
     else { am_ldv(g, "x0", get64(ap), get64(ap + 8)); }
     // Darwin 0x01100100: O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC.
     bo(g, "    mov x1, #256\n    movk x1, #272, lsl #16\n    mov x16, #5\n    svc #0x80\n    cneg x0, x0, cs\n");
+    if (!rg) { am_cur_clr(g); }
+    if (i_dst(x) >= 0) {
+        if (rg) { am_stdef(g, i_dst(x), "x0"); }
+        else { am_store(g, x, nx); }
+    }
+    return 0;
+}
+
+fn am_tcp_lbl(g, f, n, k) {
+    bo(g, "cfn_"); bo_sym(g, fn_name(f)); bo_num(g, "_tcp_", n); bo_num(g, "_", k);
+}
+
+fn am_tcp_jump(g, f, n, k, op) {
+    if (zcr_strcmp(op, "b") == 0) { bo(g, "    b "); }
+    else { bo(g, "    cset x12, "); bo(g, op + 2); bo(g, "\n    cbnz x12, "); }
+    am_tcp_lbl(g, f, n, k); bo_end(g);
+}
+
+fn am_sys_local_tcp(g, f, x, nx, rg, kind) {
+    let h = get64(g);
+    let n = get64(g + 184);
+    put64(g + 184, n + 1);
+    if (is_windows_arm(h) || is_arm_linux(h)) {
+        aml(g, "mov x0, #-38");
+    } else if (kind == 1) {
+        bo(g, "    mov x0, #2\n    mov x1, #1\n    mov x2, #0\n    mov x16, #97\n    svc #0x80\n    cneg x0, x0, cs\n    cmp x0, #0\n"); am_tcp_jump(g, f, n, 9, "b.lt");
+        bo(g, "    mov x10, x0\n    mov x1, #2\n    mov x2, #1\n    mov x16, #406\n    svc #0x80\n    cneg x0, x0, cs\n    cmp x0, #0\n"); am_tcp_jump(g, f, n, 8, "b.lt");
+        bo(g, "    mov x0, x10\n    mov x1, #4\n    mov x2, #4\n    mov x16, #406\n    svc #0x80\n    cneg x0, x0, cs\n    cmp x0, #0\n"); am_tcp_jump(g, f, n, 8, "b.lt");
+        aml(g, "mov x0, x10"); am_tcp_jump(g, f, n, 9, "b");
+        am_tcp_lbl(g, f, n, 8); bo(g, ":\n    mov x11, x0\n    mov x0, x10\n    mov x16, #399\n    svc #0x80\n    mov x0, x11\n");
+        am_tcp_lbl(g, f, n, 9); bo(g, ":\n");
+    } else {
+        let ap = i_argp(x);
+        var i = 0;
+        while (i < 3) {
+            let arg = ap + i * 16;
+            if (rg) { am_ldop(g, am_argreg(i), get64(arg), get64(arg + 8)); }
+            else { am_ldv(g, am_argreg(i), get64(arg), get64(arg + 8)); }
+            i = i + 1;
+        }
+        sm_extra(g, 16); am_guard_check(g, 16);
+        bo(g, "    sub sp, sp, #16\n    cmp x2, #0\n"); am_tcp_jump(g, f, n, 0, "b.eq");
+        aml(g, "cmp x2, #1"); am_tcp_jump(g, f, n, 1, "b.eq");
+        aml(g, "cmp x2, #2"); am_tcp_jump(g, f, n, 2, "b.eq");
+        aml(g, "cmp x2, #3"); am_tcp_jump(g, f, n, 10, "b.eq");
+        am_tcp_jump(g, f, n, 7, "b");
+
+        am_tcp_lbl(g, f, n, 10); bo(g, ":\n    mov x16, #399\n    svc #0x80\n    cneg x0, x0, cs\n");
+        am_tcp_jump(g, f, n, 9, "b");
+
+        am_tcp_lbl(g, f, n, 0); bo(g, ":\n    cmp x1, #1\n"); am_tcp_jump(g, f, n, 7, "b.lt");
+        bo(g, "    mov x9, #65535\n    cmp x1, x9\n"); am_tcp_jump(g, f, n, 7, "b.gt");
+        bo(g, "    mov x9, #255\n    and x10, x1, x9\n    mov x9, #24\n    lslv x10, x10, x9\n    mov x9, #65280\n    and x11, x1, x9\n    mov x9, #8\n    lslv x11, x11, x9\n    orr x10, x10, x11\n    movk x10, #528\n    movk x10, #127, lsl #32\n    movk x10, #256, lsl #48\n    str x10, [sp]\n    str xzr, [sp, #8]\n    mov x1, sp\n    mov x2, #16\n    mov x16, #409\n    svc #0x80\n    cneg x0, x0, cs\n");
+        am_tcp_jump(g, f, n, 4, "b");
+
+        am_tcp_lbl(g, f, n, 1); bo(g, ":\n    cmp x1, #0\n"); am_tcp_jump(g, f, n, 7, "b.lt");
+        bo(g, "    mov x9, #60000\n    cmp x1, x9\n"); am_tcp_jump(g, f, n, 7, "b.gt");
+        bo(g, "    mov x2, x1\n    movk x0, #4, lsl #32\n    str x0, [sp]\n    mov x0, sp\n    mov x1, #1\n    mov x16, #417\n    svc #0x80\n    cneg x0, x0, cs\n");
+        am_tcp_jump(g, f, n, 9, "b");
+
+        am_tcp_lbl(g, f, n, 2); bo(g, ":\n    mov x9, #0\n    movk x9, #4, lsl #32\n    str x9, [sp]\n    mov x1, #65535\n    mov x2, #4103\n    mov x3, sp\n    add x4, sp, #4\n    mov x16, #118\n    svc #0x80\n    cneg x0, x0, cs\n    cmp x0, #0\n"); am_tcp_jump(g, f, n, 9, "b.lt");
+        bo(g, "    ldr w0, [sp]\n    mov x9, #0\n    sub x0, x9, x0\n");
+
+        am_tcp_lbl(g, f, n, 4); bo(g, ":\n    cmp x0, #0\n"); am_tcp_jump(g, f, n, 5, "b.eq");
+        bo(g, "    mov x9, #-56\n    cmp x0, x9\n"); am_tcp_jump(g, f, n, 5, "b.eq");
+        bo(g, "    mov x9, #-61\n    cmp x0, x9\n"); am_tcp_jump(g, f, n, 6, "b.eq");
+        bo(g, "    mov x9, #-60\n    cmp x0, x9\n"); am_tcp_jump(g, f, n, 6, "b.eq");
+        bo(g, "    mov x9, #-36\n    cmp x0, x9\n"); am_tcp_jump(g, f, n, 3, "b.eq");
+        bo(g, "    mov x9, #-37\n    cmp x0, x9\n"); am_tcp_jump(g, f, n, 3, "b.eq");
+        bo(g, "    mov x9, #-4\n    cmp x0, x9\n"); am_tcp_jump(g, f, n, 3, "b.eq");
+        am_tcp_jump(g, f, n, 9, "b");
+
+        am_tcp_lbl(g, f, n, 3); bo(g, ":\n    mov x0, #2\n"); am_tcp_jump(g, f, n, 9, "b");
+        am_tcp_lbl(g, f, n, 5); bo(g, ":\n    mov x0, #1\n"); am_tcp_jump(g, f, n, 9, "b");
+        am_tcp_lbl(g, f, n, 6); bo(g, ":\n    mov x0, #0\n"); am_tcp_jump(g, f, n, 9, "b");
+        am_tcp_lbl(g, f, n, 7); bo(g, ":\n    mov x0, #-22\n");
+        am_tcp_lbl(g, f, n, 9); bo(g, ":\n    add sp, sp, #16\n");
+    }
     if (!rg) { am_cur_clr(g); }
     if (i_dst(x) >= 0) {
         if (rg) { am_stdef(g, i_dst(x), "x0"); }

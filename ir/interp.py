@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import errno
 import os
+import select
+import socket
 import sys
 import time
 from pathlib import Path
@@ -195,6 +197,8 @@ class Interp:
             "realtime": self._sys_realtime,
             "set_cloexec": self._sys_set_cloexec,
             "create_exclusive": self._sys_create_exclusive,
+            "local_tcp_open": self._sys_local_tcp_open,
+            "local_tcp_step": self._sys_local_tcp_step,
             "unlink": self._sys_unlink,
         }
 
@@ -202,6 +206,50 @@ class Interp:
     #
     # The interpreter does not run "as if it were a program", it runs a real program. That is what makes the
     # self-hosting verification meaningful: the same IR can build a compiler in the interpreter and on bare metal.
+
+    def _sys_local_tcp_open(self) -> int:
+        if os.name == "nt":
+            return -38
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.setblocking(False)
+                # Python sockets are non-inheritable by default.
+                return sock.detach()
+        except OSError as error:
+            return -error.errno
+
+    @staticmethod
+    def _local_tcp_status(error: int) -> int:
+        if error in (0, errno.EISCONN):
+            return 1
+        if error in (errno.ECONNREFUSED, errno.ETIMEDOUT):
+            return 0
+        if error in (errno.EINPROGRESS, errno.EALREADY, errno.EINTR):
+            return 2
+        return -error
+
+    def _sys_local_tcp_step(self, fd: int, arg: int, step: int) -> int:
+        if os.name == "nt":
+            return -38
+        if step == 3:
+            return self._sys_close(fd)
+        if ((step == 0 and not 1 <= arg <= 65535)
+                or (step == 1 and not 0 <= arg <= 60000) or step not in (0, 1, 2)):
+            return -22
+        try:
+            if step == 1:
+                poller = select.poll()
+                poller.register(fd, select.POLLOUT)
+                return int(bool(poller.poll(arg)))
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM, fileno=fd)
+            try:
+                if step == 0:
+                    return self._local_tcp_status(sock.connect_ex(("127.0.0.1", arg)))
+                return self._local_tcp_status(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
+            finally:
+                sock.detach()  # only the explicit close step owns this descriptor
+        except OSError as error:
+            return -error.errno
 
     def _sys_mem_alloc(self, size: int) -> int:
         # Simulate anonymously mapped, zeroed memory within the fixed IR address space.

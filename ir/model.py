@@ -197,7 +197,7 @@ SYS_NAMES = ("read", "write", "open", "close", "exit", "fork", "execve",
              "wait4", "pipe", "dup2", "getpid", "stat", "getdents", "getcwd", "create",
              "rename", "mem_alloc", "mem_free", "lock_open", "monotonic_ns",
              "open_append", "sleep_ms", "open_dir", "realtime", "set_cloexec",
-             "create_exclusive", "unlink")
+             "create_exclusive", "local_tcp_open", "local_tcp_step", "unlink")
 
 INSTRUCTION_TYPES = (Const, Copy, Binop, Load, Store, Label, Jump, Branch,
                      Call, Ret, Alloca, Global, Syscall)
