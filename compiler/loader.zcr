@@ -298,9 +298,35 @@ fn ld_read(l, pp, parent, line, column) {
     return block;
 }
 
+fn ld_registry_find(l, name, len) {
+    let registry = get64(l + LD_REGISTRY);
+    for (var i = 0; i < get64(l + LD_REGISTRY_COUNT); i = i + 1) {
+        let record = registry + i * 32;
+        if (ld_same(name, len, get64(record), get64(record + 8))) { return record; }
+    }
+    return 0;
+}
+
+fn ld_registry_path(l, pp, line, name, len) {
+    let record = ld_registry_find(l, name, len);
+    if (record == 0) {
+        ld_fail(l, pp, line, "unknown local module in use directive (list its file with --module-source)");
+    }
+    put64(l + 96, get64(record + 16));
+    put64(l + 104, get64(record + 24));
+    return 0;
+}
+
+fn ld_use_error(l, pp, line, directive) {
+    if (directive == 0 - 2) { ld_fail(l, pp, line, "expected use <module>"); }
+    ld_fail(l, pp, line, "expected use std.<module>");
+    return 0;
+}
+
 fn ld_import_path(l, pp, dirn, line, directive) {
     let tp = get64(l + 96);
     let tn = get64(l + 104);
+    if (directive == 4) { return ld_registry_path(l, pp, line, tp, tn); }
     var std = 0;
     if (directive == 3) { std = sd_std_atom(tp + 4, tn - 4); }
     else { std = sd_std_name(tp, tn); }
@@ -344,7 +370,7 @@ fn ld_file(l, pp, pl, parent, line, column) {
             sl = sd_strip(src + i, sl, st, ln);
         }
         let directive = sd_match(l + 96, src + i, sl);
-        if (directive < 0) { ld_fail(l, pp, ln, "expected use std.<module>"); }
+        if (directive < 0) { ld_use_error(l, pp, ln, directive); }
         if (directive != 0) {
             let tp = get64(l + 96);
             let std = ld_import_path(l, pp, dirn, ln, directive);
@@ -365,7 +391,7 @@ fn ld_file(l, pp, pl, parent, line, column) {
                 put64(l + 152, count + 1);
                 // Leave a token marker at the original position so the frontend
                 // can check that the directive occurred at top level.
-                if (directive == 3) { ld_row(l, "use;", 4, pp, ln); }
+                if (directive >= 3) { ld_row(l, "use;", 4, pp, ln); }
                 else { ld_row(l, "import;", 7, pp, ln); }
             }
             if (ld_inlist(get64(l + 80), get64(l + 88), cp, cn)) {
@@ -398,9 +424,9 @@ fn ld_file(l, pp, pl, parent, line, column) {
                 // "self-reference" from "a real cycle" by exactly this difference.
                 put64(get64(l + 80) + d * 8, pp);
                 put64(l + 88, d + 1);
-                // tp points just after the opening quote; its offset
+                // For quoted paths, tp follows the opening quote; its offset
                 // is the quote's one-based byte column.
-                ld_file(l, cp, cn, pp, ln, tp - (src + i));
+                ld_file(l, cp, cn, pp, ln, tp - (src + i) + (directive >= 3));
                 put64(l + 88, d);
             }
         } else {
@@ -455,6 +481,8 @@ fn ld_init(l, ar) {
     put64(l + 192, 0);                   // heap-backed expanded-text capacity
     put64(l + LD_STD_ROOT, 0);
     put64(l + LD_WINDOWS, 0);
+    put64(l + LD_REGISTRY, 0);
+    put64(l + LD_REGISTRY_COUNT, 0);
     return 0;
 }
 

@@ -80,7 +80,7 @@ def windows_sources():
             LINE_READER_EXAMPLES / "jsonl-transform.zcr",
             GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE,
             FIXTURES / "local-tcp.zcr", Path("tests/local_tcp.py"), Path("lib/net.zcr"),
-            Path("tests/std_use.py"))
+            Path("tests/std_use.py"), Path("tests/local_module_use.py"))
 
 
 def checkout_output(root, output):
@@ -288,6 +288,11 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         exercise("std_use.py")(compiler, root, target, work, build=build, env=env,
                                relative=(lambda p: checkout_output(root, p)) if windows else (lambda p: p))
         passed("std-use")
+        exercise("local_module_use.py")(
+            compiler, root, target, work, cli=cli, env=env,
+            relative=(lambda p: checkout_output(root, p)) if windows else (lambda p: p),
+        )
+        passed("local-module-use")
         exercise("encoding.py")(compiler, root, target, work, build=build, env=env)
         passed("std-encoding (native and interpreted, default and opt)")
         exercise("condition_parens.py")(
