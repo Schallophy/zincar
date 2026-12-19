@@ -21,8 +21,11 @@ def exercise(root, cli, *, env=None):
     with TemporaryDirectory(prefix="pecheck-script-", dir=root) as raw:
         work = Path(raw)
         image = (work / "hello.exe").relative_to(root)
-        built = command(["build", "examples/hello.zcr", "--target=windows-x86_64", "--raw",
-                         "-o", image], timeout=90)
+        # The installed Windows batch driver already targets Windows and
+        # accepts --target only for emit-c-abi. POSIX must cross-build.
+        target = [] if os.name == "nt" else ["--target=windows-x86_64"]
+        built = command(["build", "examples/hello.zcr", *target, "--raw", "-o", image],
+                        timeout=90)
         assert built.returncode == 0, built
         original = (root / image).read_bytes()
         # Preserved overlay tests both reading across multiple buffer growths
