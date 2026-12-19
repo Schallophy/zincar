@@ -16,12 +16,18 @@ cp tests/windows_probe.zcr tests/windows_dir.zcr "$dst/tests/"
 for batch in bin/zincar.cmd tests/windows-native.cmd; do
     awk '{ sub(/\r$/, ""); printf "%s\r\n", $0 }' "$batch" >"$dst/$batch"
 done
+# Keep fresh-checkout packaging independent of the optional host JIT.
+# Build the same Zincar checker as a disposable host executable once.
+checker_dir=$(mktemp -d "${TMPDIR:-/tmp}/zincar-pecheck.XXXXXX")
+checker=$checker_dir/pecheck
+trap 'rm -f "$checker"; rmdir "$checker_dir"' 0
+bin/zincar build tools/pecheck.zcr --safe -o "$checker"
 build() {
     source=$1
     output=$2
     shift 2
     bin/zincar build "$source" --target=windows-x86_64 "$@" -o - >"$dst/$output.exe"
-    python3 tools/pecheck.py "$dst/$output.exe"
+    "$checker" "$dst/$output.exe"
 }
 tool_stack=$(python3 -I -B tools/tool_policy.py)
 build compiler/main.zcr bin/zincar1 --raw "$tool_stack"

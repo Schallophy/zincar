@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """pecheck -- structural validation for the Windows milestone artifact.
 
-Usage:  python3 tools/pecheck.py FILE.exe [--run | --run-exit=N]
+Usage:  python3 tests/pecheck_reference.py FILE.exe [--run | --run-exit=N]
 
 Checks the PE32+ headers, section table, import directory/IAT and DIR64 base
 relocations. With --run, tries Wine and also requires exit 0 plus "hello, zincar"
