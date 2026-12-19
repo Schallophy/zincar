@@ -143,7 +143,13 @@ the entry's role-specific call, compares full IR from two separate
 `zincar-gen` processes, and requires a byte-identical `zincar-ir` round-trip.
 No expected bytes from an earlier revision are stored for these two inputs.
 Small fixed instruction/diagnostic fixtures still use deliberate goldens.
-The backend and assembler also exercise live sources at scale.
+The Linux backend scale check repeats the actual backend on each complete
+live-tool IR input, compares the full assembly in memory, and assembles it
+to an x86-64 ELF with a file-backed executable entry. A separate direct
+build with the compiler stack must match the standalone backend output
+except for the two startup reserve operands. Only that sufficiently
+provisioned ELF is then run against fixed frontend/backend fixtures.
+The Linux assembler also exercises live sources at scale.
 `driver.zcr` goes further: zincar1 builds zincar2, zincar2 builds zincar3,
 and the three binaries must share one sha256. The frozen bootstrap and
 anchor comparisons are independent of the codegen scale check.
