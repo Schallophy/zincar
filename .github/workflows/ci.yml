@@ -387,6 +387,22 @@ jobs:
           --archive-sha256 "$PINNED_ARCHIVE" --manifest-sha256 "$PINNED_MANIFEST"
           --strict-root ../strict-source --installed-root ../installed-source
 
+      - name: Linux x86-64 hex root experiment (changed paths only)
+        if: ${{ env.CI_TARGET == 'linux-x86_64' && github.event_name == 'pull_request' }}
+        working-directory: strict-source
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if git diff --quiet "$BASE_SHA" HEAD -- \
+              bootstrap/root/x86_64-linux bootstrap/stages/hex1 \
+              bootstrap/stages/assembler tests/hex_root.py; then
+            echo "Linux x86-64 hex root experiment: experimental paths unchanged; skipping"
+            exit 0
+          fi
+          python3 -I -B tests/hex_root.py
+
       - name: Full test suite and trust chain
         if: ${{ runner.os != 'Windows' && env.CI_TARGET != 'macos-x86_64' }}
         working-directory: strict-source

@@ -11,6 +11,8 @@ import tempfile
 ANCHOR = re.compile(r"\d{4}\.\d{2}\.\d{2}-[a-f0-9]{7,40}")
 PINS = "tools/bootstrap_anchors.json"
 SEED_PINS = "tools/bootstrap_seed.json"
+# Reserved bootstrap layout names that are not frozen anchor snapshots.
+RESERVED_BOOTSTRAP_DIRS = frozenset({"root", "stages", "anchors", "legacy"})
 
 
 def verify_seed(root):
@@ -94,8 +96,11 @@ def inventory(root):
     if not names or len(set(names)) != len(names) or not all(ANCHOR.fullmatch(n) for n in names):
         raise ValueError("invalid or duplicate bootstrap.lock anchors")
     actual_dirs = {p.name for p in (root / "bootstrap").iterdir() if p.is_dir()}
-    if actual_dirs != set(names):
-        raise ValueError("bootstrap directories must exactly match the lock chain")
+    extra_dirs = actual_dirs - set(names) - RESERVED_BOOTSTRAP_DIRS
+    missing_dirs = set(names) - actual_dirs
+    if extra_dirs or missing_dirs:
+        raise ValueError("bootstrap directories must exactly match the lock chain: "
+                         f"missing {sorted(missing_dirs)}; extra {sorted(extra_dirs)}")
     pins = json.loads((root / PINS).read_text(encoding="utf-8"))
     if not isinstance(pins, list) or not all(isinstance(pin, dict) for pin in pins):
         raise ValueError("invalid bootstrap anchor pin inventory")
