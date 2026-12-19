@@ -308,14 +308,14 @@ def verify(target, compiler, assembler):
         run_fixture(token_file.name)
         sym_sizes = work / "sym-overlap.zcr"
         sym_sizes.write_bytes((
-            'include "../compiler/as_symbol_sizes.zcr";\n'
+            'use as_symbol_sizes;\n'
             'fn main() i64 {\n'
-            '  if (sym_overlap_bytes(256, 512) != 24576) { return 1; }\n'
-            '  if (sym_overlap_bytes(1 << 56, 1 << 57) != (3 << 61)) { return 2; }\n'
-            '  if (sym_overlap_bytes(1 << 57, 1 << 58) != 0) { return 3; }\n'
-            '  if (sym_overlap_bytes(1 << 57, 1 << 57) != 0) { return 4; }\n'
+            '  if (as_symbol_sizes::overlap_bytes(256, 512) != 24576) { return 1; }\n'
+            '  if (as_symbol_sizes::overlap_bytes(1 << 56, 1 << 57) != (3 << 61)) { return 2; }\n'
+            '  if (as_symbol_sizes::overlap_bytes(1 << 57, 1 << 58) != 0) { return 3; }\n'
+            '  if (as_symbol_sizes::overlap_bytes(1 << 57, 1 << 57) != 0) { return 4; }\n'
             '  return 42;\n}\n').encode("ascii"))
-        run_fixture(sym_sizes.name)
+        run_fixture(sym_sizes.name, "--module-source=../compiler/as_symbol_sizes.zcr")
 
         span = work / "output-span.zcr"
         span.write_bytes((
