@@ -24,6 +24,32 @@ fn mk_ok(st, desc, cond) i64 {
     return 0;
 }
 
+// The driver treats equal timestamps as current. For a same-content rewrite,
+// make a strictly newer timestamp an explicit test precondition rather than
+// assuming the filesystem clock ticks between two operations.
+fn mk_rewrite_newer(path: str, text: str, artifact: str) i64 {
+    let old_s = st_mtime(path);
+    let old_ns = st_nsec(path);
+    let art_s = st_mtime(artifact);
+    let art_ns = st_nsec(artifact);
+    if (old_s < 0 || old_ns < 0 || art_s < 0 || art_ns < 0) { return 0; }
+    var tries = 0;
+    while (tries < 300) {
+        if (fl_put_str(path, FILE_READ, text) != 0) { return 0; }
+        let now_s = st_mtime(path);
+        let now_ns = st_nsec(path);
+        if (now_s < 0 || now_ns < 0) { return 0; }
+        let after_old = now_s > old_s || (now_s == old_s && now_ns > old_ns);
+        let after_art = now_s > art_s || (now_s == art_s && now_ns > art_ns);
+        if (after_old != 0 && after_art != 0) { return 1; }
+        var pause = 0;
+        unsafe { pause = sys_sleep_ms(10); }
+        if (pause != 0 && pause != -4) { return 0; }
+        tries = tries + 1;
+    }
+    return 0;
+}
+
 fn mk_build(z1, zas, src, tflag, out, cas, env) i64 {
     let casbuf = alloc(CAP);
     let img = alloc(CAP);
@@ -203,8 +229,8 @@ fn main(hp, sp) i64 {
     let i3 = mk_drive(drv, z1, zas, target, top, topbin, env, buf, CAP - 1);
     mk_ok(st, "... rebuilds the target", tst_code(i3) == 0 && mk_has(buf, "is up to date") == 0);
     mk_ok(st, "... and the artifact carries the new value", tst_run_quiet(rav2, env) == 12);
-    mk_ok(st, "rewriting the middle with the same text",
-          fl_put_str(mid, FILE_READ, "include \"mk_leaf.zcr\";\n") == 0);
+    mk_ok(st, "rewriting the middle with the same text advances its mtime",
+          mk_rewrite_newer(mid, "include \"mk_leaf.zcr\";\n", topbin) != 0);
     let i4 = mk_drive(drv, z1, zas, target, top, topbin, env, buf, CAP - 1);
     mk_ok(st, "... still rebuilds (its mtime is a dependency)",
           tst_code(i4) == 0 && mk_has(buf, "is up to date") == 0);
