@@ -344,6 +344,10 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                      env=env, capture_output=True, timeout=30)
                 assert (run.returncode, run.stdout, run.stderr) == (42, b"", b""), run
         passed("byte-values")
+        cc_path = Path(compiler)
+        assembler = cc_path.with_name(cc_path.name.replace("zincar1", "zincar-as", 1))
+        exercise("branch_relax.py")(assembler, root, work, env=env)
+        passed("x86-short-branches")
         exercise("text_stream.py")(compiler, root, target, work, build=build, env=env)
         passed("owned-text-stream")
         exercise("text_result.py")(compiler, root, target, work, build=build, env=env)
