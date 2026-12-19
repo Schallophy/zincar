@@ -291,7 +291,9 @@ class Gen:
         lines.append("        void *vr = memcpy(&v32, mb + %d, 4);\n" % r.randrange(0, 20))
         lines.append("        acc = (acc ^ (uint64_t)v32 ^ (uint64_t)(vr == (void *)&v32)) * 1099511628211ull;\n")
         lines.append("        memset(mb + %d, %du, %d);\n" % (r.randrange(0, 12), r.getrandbits(8), r.randrange(1, 6)))
-        lines.append("        acc ^= (uint64_t)memcmp(mb + 1, mb + 20, 5);\n")
+        # C specifies only memcmp's sign, not a byte delta or unit magnitude.
+        lines.append("        int cmp = memcmp(mb + 1, mb + 20, 5);\n")
+        lines.append("        acc ^= (uint64_t)((cmp > 0) - (cmp < 0));\n")
         lines.append("    }\n")
 
         # Loops, arrays, pointers, pointer arithmetic and compound assignment.
