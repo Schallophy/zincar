@@ -1,0 +1,147 @@
+// An owning list of byte pairs and a read-only owning snapshot, deliberately
+// not a general container type. Slots use the existing prepared COW backing.
+// Length/capacity/limit in the private slot are measured in bytes.
+const OWN_BYTE_PAIRS_TAG = -309;
+const OWN_BYTE_PAIR_SNAPSHOT_TAG = -310;
+const OWN_BYTE_PAIRS_INIT = 26;
+const OWN_BYTE_PAIRS_SNAPSHOT = 27;
+const OWN_BYTE_PAIRS_LEN = 28;
+const OWN_BYTE_PAIRS_PUSH = 29;
+const OWN_BYTE_PAIRS_GET = 30;
+const OWN_BYTE_PAIRS_SET = 31;
+
+fn byte_pair_op(p, n) {
+    if (name_is(p, n, "byte_pairs", 10)) { return OWN_BYTE_PAIRS_INIT; }
+    if (name_is(p, n, "byte_pairs_snapshot", 19)) { return OWN_BYTE_PAIRS_SNAPSHOT; }
+    if (name_is(p, n, "byte_pairs_len", 14)) { return OWN_BYTE_PAIRS_LEN; }
+    if (name_is(p, n, "byte_pairs_push", 15)) { return OWN_BYTE_PAIRS_PUSH; }
+    if (name_is(p, n, "byte_pairs_get", 14)) { return OWN_BYTE_PAIRS_GET; }
+    if (name_is(p, n, "byte_pairs_set", 14)) { return OWN_BYTE_PAIRS_SET; }
+    return 0;
+}
+
+fn byte_pair_arity(op) {
+    if (op == OWN_BYTE_PAIRS_INIT) { return 0; }
+    if (op == OWN_BYTE_PAIRS_SET) { return 4; }
+    if (op >= OWN_BYTE_PAIRS_PUSH) { return 3; }
+    return 1;
+}
+
+fn byte_pair_named(g, e, line, write) {
+    var b = 0;
+    if (n_kind(e) == 15) { b = find_var_raw(g, n_name(e), n_namelen(e)); }
+    if (!b || (get64(b + 48) != OWN_BYTE_PAIRS_TAG && get64(b + 48) != OWN_BYTE_PAIR_SNAPSHOT_TAG)) {
+        g_fail(g, line, "expected a named byte-pair list or snapshot");
+    }
+    if (write && get64(b + 48) == OWN_BYTE_PAIR_SNAPSHOT_TAG) {
+        g_fail(g, line, "cannot modify a read-only byte-pair snapshot");
+    }
+    return owner_named_tag(g, e, line, get64(b + 48), !write);
+}
+
+fn byte_pair_init_context(g, s) {
+    let line = n_line(s);
+    owner_outer(g, line);
+    if (n_extra(s) || n_blob(s)) { g_fail(g, line, "bind byte-pair owners with a direct let"); }
+    let h = get64(g + DEFER_HEAD);
+    if (h && get64(h + 24) >= 0) { g_fail(g, line, "bind byte-pair owners before registering defer"); }
+    return 0;
+}
+
+fn gen_byte_pair_init(g, s, call) {
+    let line = n_line(s);
+    byte_pair_init_context(g, s);
+    var limit = (OWN_BYTE_MAX - OWN_TEXT_HEADER) / 2;
+    if (n_kids(call)) {
+        let arg = n_child(call);
+        if (n_kids(call) != 1 || n_kind(arg) != 13 || n_extra(arg) < 0 || n_extra(arg) > limit) {
+            g_fail(g, line, "byte_pairs limit must be a nonnegative literal pair count in range");
+        }
+        limit = n_extra(arg);
+    }
+    let ptr = owner_init_slot(g, limit * 2);
+    put64(ptr + 16, OWN_TEXT_PREPARED);
+    return owner_bind_storage(g, s, ptr, OWN_BYTE_PAIRS_TAG);
+}
+
+fn gen_byte_pair_copy(g, s, arg, snapshot) {
+    byte_pair_init_context(g, s);
+    let b = byte_pair_named(g, arg, n_line(s), 0);
+    let tag = b2(snapshot, OWN_BYTE_PAIR_SNAPSHOT_TAG, OWN_BYTE_PAIRS_TAG);
+    return owner_copy_prepared(g, s, get64(b + 56), tag);
+}
+
+fn pair_byte_range(g, val, high, failed) {
+    sc_guard(g, val, 11, owner_zero(g), failed);
+    sc_guard(g, val, 13, vnew(g, 0, high), failed);
+    return 0;
+}
+
+fn byte_pair_integer(g, e, i) {
+    return owner_integer(g, n_kid(e, i), "byte-pair argument must be integer");
+}
+
+fn gen_byte_pair_push(g, e, ptr, res, failed, done) {
+    let first = byte_pair_integer(g, e, 1);
+    let second = byte_pair_integer(g, e, 2);
+    pair_byte_range(g, first, 255, failed);
+    pair_byte_range(g, second, 255, failed);
+    let len = owner_load(g, ptr, 1);
+    sc_guard(g, len, 13, vnew(g, 0, OWN_BYTE_MAX - 2), failed);
+    let need = own_bin(g, 1, len, vnew(g, 0, 2));
+    owner_reserve(g, ptr, need, res, done);
+    let dst = own_bin(g, 1, owner_load(g, ptr, 0), len);
+    emit_store(g, dst, 0, first, 1);
+    emit_store(g, dst, 1, second, 1);
+    return owner_store(g, ptr, 1, need);
+}
+
+fn byte_pair_offset(g, index, col, len, failed) {
+    sc_guard(g, index, 11, owner_zero(g), failed);
+    sc_guard(g, index, 14, own_bin(g, 10, len, vnew(g, 0, 1)), failed);
+    pair_byte_range(g, col, 1, failed);
+    return own_bin(g, 1, own_bin(g, 1, index, index), col);
+}
+
+fn gen_byte_pair_cell(g, e, op, ptr, res, failed, done) {
+    let index = byte_pair_integer(g, e, 1);
+    let col = byte_pair_integer(g, e, 2);
+    var val = 0;
+    if (op == OWN_BYTE_PAIRS_SET) { val = byte_pair_integer(g, e, 3); }
+    let len = owner_load(g, ptr, 1);
+    let off = byte_pair_offset(g, index, col, len, failed);
+    if (val) {
+        pair_byte_range(g, val, 255, failed);
+        // Publish the write only after successful copy-on-write detachment.
+        // The exclusive path keeps the existing capacity and allocation.
+        owner_reserve(g, ptr, len, res, done);
+    }
+    let addr = own_bin(g, 1, owner_load(g, ptr, 0), off);
+    if (val) { return emit_store(g, addr, 0, val, 1); }
+    return emit_load(g, res, addr, 0, 1);
+}
+
+fn gen_byte_pair_call(g, e, op) {
+    let line = n_line(e);
+    if (op <= OWN_BYTE_PAIRS_SNAPSHOT) { g_fail(g, line, "bind byte-pair owners with a direct let"); }
+    if (n_kids(e) != byte_pair_arity(op)) { g_fail(g, line, "byte-pair operation argument count mismatch"); }
+    let write = op == OWN_BYTE_PAIRS_PUSH || op == OWN_BYTE_PAIRS_SET;
+    let b = byte_pair_named(g, n_child(e), line, write);
+    let ptr = get64(b + 56);
+    if (op == OWN_BYTE_PAIRS_LEN) { return own_bin(g, 10, owner_load(g, ptr, 1), vnew(g, 0, 1)); }
+
+    let mark = borrow_mark(g);
+    borrow_push(g, b, line, !write);
+    let res = new_tmp(g);
+    emit_const(g, res, 0);
+    let failed = new_lab(g);
+    let done = new_lab(g);
+    if (op == OWN_BYTE_PAIRS_PUSH) { gen_byte_pair_push(g, e, ptr, res, failed, done); }
+    else { gen_byte_pair_cell(g, e, op, ptr, res, failed, done); }
+    emit_jump(g, done);
+    emit_label(g, failed);
+    emit_const(g, res, -34);
+    emit_label(g, done);
+    borrow_pop(g, mark);
+    return vnew(g, 1, res);
+}
