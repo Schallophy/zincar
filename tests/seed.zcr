@@ -128,6 +128,51 @@ fn se_build(tool, asm, tflag, src, cas, out, env, obuf, ocap, ebuf, ecap, stats)
     return tst_chmod_x(out);
 }
 
+// Exercise the same stream-and-compare helper as the generation proof.
+fn se_artifact_size(path) i64 {
+    let info = alloc(32);
+    let r = sys_stat(path, info);
+    if (r < 0) { return r; }
+    return get64(info + 8);
+}
+
+fn se_stream_boundary(st, scratch, env, py) i64 {
+    let a = alloc(1024);
+    let b = alloc(1024);
+    tst_path(a, scratch, "seed-stream-a");
+    tst_path(b, scratch, "seed-stream-b");
+    let av = alloc(5 * 8);
+    put64(av + 0, py);
+    put64(av + 8, "-c");
+    put64(av + 16, "import sys; sys.stdout.buffer.write(b'x' * (4 * 1024 * 1024) + sys.argv[1].encode('ascii')); sys.stdout.buffer.flush()");
+    put64(av + 24, "");
+    put64(av + 32, 0);
+    if (tst_output(av, env, a) != 0 || tst_output(av, env, b) != 0 ||
+        se_artifact_size(a) != 4194304 || se_artifact_size(b) != 4194304 ||
+        !tst_files_equal(a, b, env)) {
+        tst_bad(st, "4 MiB artifacts stream completely and compare equal");
+        return 1;
+    }
+    tst_ok(st, "4 MiB artifacts stream completely and compare equal");
+
+    put64(av + 24, "A");
+    if (tst_output(av, env, b) != 0 || se_artifact_size(b) != 4194305 ||
+        tst_files_equal(a, b, env) ||
+        tst_output(av, env, a) != 0 || se_artifact_size(a) != 4194305 ||
+        !tst_files_equal(a, b, env)) {
+        tst_bad(st, "full artifact comparison checks EOF beyond 4 MiB");
+        return 1;
+    }
+    put64(av + 24, "B");
+    if (tst_output(av, env, b) != 0 || se_artifact_size(b) != 4194305 ||
+        tst_files_equal(a, b, env)) {
+        tst_bad(st, "full artifact comparison checks the last byte beyond 4 MiB");
+        return 1;
+    }
+    tst_ok(st, "full artifact comparison checks EOF and the last byte beyond 4 MiB");
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -342,23 +387,24 @@ fn main(hp, sp) i64 {
     }
 
     tst_out("[4/5] Three-generation convergence: zincar1 -> zincar2 -> zincar3\n");
+    // Stream the complete outputs of both tools. The bounded capture above
+    // is only for small diagnostic/fixture output, not self-host artifacts.
+    if (se_stream_boundary(st, scratch, env, py) != 0) {
+        return tst_summary(st, "S10");
+    }
     put64(av + 0, zincar1);
     put64(av + 8, "compiler/main.zcr");
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    r = se_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    let c2n = tst_len(r);
-    if (tst_code(r) != 0 || tst_write_n(c2cas, obuf, c2n, env) != 0) {
+    if (tst_output(av, env, c2cas) != 0) {
         tst_bad(st, "zincar1 cannot compile compiler/main.zcr");
         return tst_summary(st, "S10");
     }
     put64(av + 0, zincaras);
     put64(av + 24, 0);
     put64(av + 8, c2cas);
-    r = se_run(av, env, obuf2, CAP - 1, ebuf, ER_CAP - 1, stats);
-    if (tst_code(r) != 0 || tst_write_n(zincar2, obuf2, tst_len(r), env) != 0 ||
-        tst_chmod_x(zincar2) != 0) {
+    if (tst_output(av, env, zincar2) != 0 || tst_chmod_x(zincar2) != 0) {
         tst_bad(st, "zincar-as cannot assemble zincar2");
         return tst_summary(st, "S10");
     }
@@ -367,26 +413,19 @@ fn main(hp, sp) i64 {
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    r = se_run(av, env, obuf2, CAP - 1, ebuf, ER_CAP - 1, stats);
-    let c3n = tst_len(r);
-    if (tst_code(r) != 0 || tst_write_n(c3cas, obuf2, c3n, env) != 0) {
+    if (tst_output(av, env, c3cas) != 0) {
         tst_bad(st, "zincar2 cannot compile compiler/main.zcr");
         return tst_summary(st, "S10");
     }
     put64(av + 0, zincaras);
     put64(av + 24, 0);
     put64(av + 8, c3cas);
-    r = se_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    if (tst_code(r) != 0 || tst_write_n(zincar3, obuf, tst_len(r), env) != 0 ||
-        tst_chmod_x(zincar3) != 0) {
+    if (tst_output(av, env, zincar3) != 0 || tst_chmod_x(zincar3) != 0) {
         tst_bad(st, "zincar-as cannot assemble zincar3");
         return tst_summary(st, "S10");
     }
 
-    // obuf/obuf2 now hold the zincar3 binary and c3.cas, so re-read both cas files.
-    let m2 = tst_read(c2cas, obuf, CAP - 1);
-    let m3 = tst_read(c3cas, obuf2, CAP - 1);
-    if (m2 >= 0 && m3 >= 0 && tst_eq(obuf, m2, obuf2, m3) != 0) {
+    if (tst_files_equal(c2cas, c3cas, env)) {
         tst_ok(st, "Second and third generation assembly are byte-for-byte identical");
     } else {
         tst_bad(st, "The second and third generation assemblers differ");
