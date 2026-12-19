@@ -10,6 +10,22 @@ fn same_start(left: scoped []u8, right: scoped []u8) i64 {
     return slice_overlaps(left[0..1], right[0..1])
 }
 
+struct Trace { digits: i64 }
+
+fn record_call(trace: mut Trace, digit: i64, result: i64) i64 {
+    trace.digits = trace.digits * 10 + digit
+    return result
+}
+
+fn equal_bytes(left: scoped []u8, right: scoped []u8) i64 {
+    let n = len(left)
+    if (n != len(right)) { return 0; }
+    for i in 0..n {
+        if (left[i] != right[i]) { return 0; }
+    }
+    return 1
+}
+
 fn exercise_values() i64 {
     let original = byte_value(8)
     let pair_0: [2]u8 = [1, 255]
@@ -25,6 +41,23 @@ fn exercise_values() i64 {
     if (!same_start(bytes_view(original), bytes_view(copy)) ||
         !same_start(bytes_view(original), bytes_view(snapshot))) { return 3; }
     let size = bytes_len(copy)
+    let high64: u64 = 0 - 1
+    let high32: u32 = 4294967295
+    let min64: i64 = 0 - 9223372036854775807 - 1
+    var trace = Trace { digits: 0 }
+    if (bytes_write(copy, high64, 8) != -34 ||
+        bytes_write(copy, high32, 8) != -34 ||
+        bytes_write(copy, min64, 8) != -34 ||
+        bytes_write(copy, 0, high64) != -34 ||
+        bytes_write(copy, 0, high32) != -34 ||
+        bytes_write(copy, 0, min64) != -34 ||
+        bytes_read(snapshot, high64) != -34 ||
+        bytes_read(snapshot, high32) != -34 ||
+        bytes_read(snapshot, min64) != -34 ||
+        bytes_write(copy, record_call(mut trace, 1, -1),
+                          record_call(mut trace, 2, 44)) != -34 ||
+        trace.digits != 12 ||
+        !equal_bytes(bytes_view(original), bytes_view(copy))) { return 14; }
     if (bytes_write(copy, cell_at(size, 0, 2), 42) != -34 ||
         bytes_write(copy, cell_at(size, -1, 0), 42) != -34 ||
         bytes_write(copy, cell_at(size, 3, 0), 42) != -34 ||
@@ -39,7 +72,9 @@ fn exercise_values() i64 {
         if ((bytes_len(copy) / 2) != 3 || (bytes_len(original) / 2) != 3 ||
             (bytes_len(snapshot) / 2) != 3 || bytes_read(copy, cell_at(bytes_len(copy), 1, 1)) != 4 ||
             bytes_read(original, cell_at(bytes_len(original), 1, 1)) != 4 || bytes_read(snapshot, cell_at(bytes_len(snapshot), 1, 1)) != 4 ||
-            !same_start(bytes_view(original), bytes_view(copy))) { return 5; }
+            !same_start(bytes_view(original), bytes_view(copy)) ||
+            !equal_bytes(bytes_view(original), bytes_view(copy)) ||
+            !equal_bytes(bytes_view(original), bytes_view(snapshot))) { return 5; }
         return 7
     }
     if (edit != 0 || bytes_read(copy, cell_at(bytes_len(copy), 1, 1)) != 42 ||
@@ -52,6 +87,10 @@ fn exercise_values() i64 {
     if (bytes_write(copy, cell_at(size, 1, 0), 55) != 0 || bytes_append(copy, pair_3) != 0 ||
         bytes_append(copy, pair_4) != -34 || (bytes_len(copy) / 2) != 4 ||
         bytes_read(copy, cell_at(bytes_len(copy), 1, 0)) != 55 || bytes_read(copy, cell_at(bytes_len(copy), 3, 1)) != 255) { return 8; }
+
+    if (bytes_write(copy, record_call(mut trace, 3, 2),
+                          record_call(mut trace, 4, 55)) != 0 ||
+        trace.digits != 1234 || bytes_read(copy, 2) != 55) { return 15; }
 
     if (bytes_write(original, cell_at(size, 0, 0), 9) != 0 ||
         bytes_read(original, cell_at(bytes_len(original), 0, 0)) != 9 || bytes_read(snapshot, cell_at(bytes_len(snapshot), 0, 0)) != 1 ||
