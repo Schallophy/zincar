@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import random
 import runpy
 import shutil
 import signal
@@ -28,6 +27,7 @@ HOSTS = {
     ("Darwin", "x86_64"): ("macos-x86_64", ".macos", "--emit=macho-intel-asm"),
     ("Darwin", "arm64"): ("macos-aarch64", ".aarch64", "--emit=asm"),
 }
+INPUT_TOOL = Path("bench/developer_input.zcr")
 FIXTURE_NAMES = ("developer_startup.zcr", "developer_checksum.zcr")
 PROBE_STDOUT = b"zincar-ready\n"
 JIT_RECEIPT = {"linux-x86_64": "jit-linux-tools.json",
@@ -61,22 +61,43 @@ def artifact(path):
     return {"bytes": size, "sha256": h.hexdigest()}
 
 
-def prepare_input(path, count, seed):
-    # The independent Python oracle, file generation and checksums are all
-    # outside every timed subprocess.
+def prepare_input(path, count, seed, fixture_checkout, *, timeout):
+    # The generator and checksum oracle are outside the benchmark timing.
+    # Keep signed seed magnitude conversion as a CLI adapter, not a
+    # generator; arbitrary Python integer seeds still keep their old bytes.
+    cli = fixture_checkout / "bin/zincar"
+    with path.open("wb") as output:
+        subprocess.run([cli, "run", INPUT_TOOL, "--", str(count), format(abs(seed), "x")],
+                       cwd=fixture_checkout, env=subprocess_env(), stdin=subprocess.DEVNULL,
+                       stdout=output, check=True, timeout=timeout)
+    size = 0
     h = hashlib.sha256()
-    rng = random.Random(seed)
     rolling = 0
-    with path.open("wb") as f:
-        for offset in range(0, count, 65536):
-            data = bytes(rng.getrandbits(8) for _ in range(min(count - offset, 65536)))
+    with path.open("rb") as src:
+        for data in iter(lambda: src.read(65536), b""):
             h.update(data)
-            f.write(data)
+            size += len(data)
             for b in data:
                 rolling = (rolling * 257 + b) % 1000000007
+    if size != count:
+        raise RuntimeError(f"fixture generator wrote {size} bytes, expected {count}")
     expected = f"{rolling:010d}\n".encode("ascii")
     return {"bytes": count, "seed": seed, "generator": "Python Random.getrandbits(8)",
             "sha256": h.hexdigest(), "rolling_checksum": rolling}, expected
+
+
+def generator_checkout(checkout, work, *, timeout):
+    # Historical --ref runs still use today's input recipe. If the selected
+    # snapshot predates it, install the driver revision in a separate export;
+    # never use or change the active checkout's installed toolchain.
+    candidate = checkout / INPUT_TOOL
+    if candidate.is_file() and candidate.read_bytes() == (ROOT / INPUT_TOOL).read_bytes():
+        return checkout
+    driver = work / "fixture-source"
+    snapshot("HEAD", driver)
+    shutil.copyfile(ROOT / INPUT_TOOL, driver / INPUT_TOOL)
+    command([sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"], driver, timeout=timeout)
+    return driver
 
 
 def command(argv, cwd, *, timeout):
@@ -163,7 +184,8 @@ def bench(args, revision, work):
         shutil.copyfile(ROOT / "bench" / name, run_root / name)
     startup, runtime_src = (run_root / name for name in FIXTURE_NAMES)
     payload = run_root / "benchmark-input.bin"
-    data, expected = prepare_input(payload, args.bytes, args.seed)
+    fixture_checkout = generator_checkout(checkout, work, timeout=args.install_timeout)
+    data, expected = prepare_input(payload, args.bytes, args.seed, fixture_checkout, timeout=args.timeout)
     exe = run_root / "baseline-program"
     zcr_flags = ["--safe", "--opt"] if args.opt else ["--safe"]
     backend_flags = ["--backend=" + args.backend]

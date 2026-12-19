@@ -5,7 +5,11 @@ Linux x86-64 and both macOS architectures. It installs a **tracked-only
 snapshot of the selected commit** in a temporary directory, separate from
 existing installed tools and build caches. The input fixtures come from the
 benchmark driver checkout so two compiler revisions use the same workload;
-their checksums are recorded separately. No source-install time is included
+their checksums are recorded separately. The installed Zincar script
+`bench/developer_input.zcr` writes exactly the historical
+`Random.getrandbits(8)` byte stream and Python checksums it outside timing.
+When an older `--ref` lacks this script, setup separately installs the
+benchmark driver revision to run the generator. No source-install time is included
 and the benchmark is not a CI threshold. Run only trusted source revisions:
 setup builds and runs their compiler and launcher.
 

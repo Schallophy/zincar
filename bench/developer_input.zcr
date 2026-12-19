@@ -1,0 +1,129 @@
+use std.args
+import "../lib/decimal.zcr"
+use std.io
+
+// Preserve existing developer-baseline fixtures. Integer seed magnitudes
+// are passed as hex and consumed as little-endian 32-bit words, matching
+// the prior generator. Each output byte uses the high byte of a fresh word.
+const MASK = 4294967295
+const WORDS = 624
+
+fn hex_digit(byte: u8) i64 {
+    if byte >= 48 && byte <= 57 { return byte - 48; }
+    if byte >= 97 && byte <= 102 { return byte - 87; }
+    return -1
+}
+
+fn seed_state(state: []mut i64, hex: scoped []u8) i64 {
+    if len(hex) == 0 { return -1; }
+    for k in 0..len(hex) {
+        if hex_digit(hex[k]) < 0 { return -1; }
+    }
+
+    state[0] = 19650218
+    for i in 1..WORDS {
+        let previous = state[i - 1]
+        state[i] = (1812433253 * (previous ^ (previous >> 30)) + i) & MASK
+    }
+
+    let key_words = (len(hex) - 1) / 8 + 1
+    var rounds = WORDS
+    if key_words > rounds { rounds = key_words; }
+    var i = 1
+    var j = 0
+    for k in 0..rounds {
+        let end = len(hex) - j * 8
+        var start = end - 8
+        if start < 0 { start = 0; }
+        var word = 0
+        for p in start..end {
+            word = word * 16 + hex_digit(hex[p])
+        }
+        let previous = state[i - 1]
+        state[i] = ((state[i] ^ ((previous ^ (previous >> 30)) * 1664525)) + word + j) & MASK
+        i = i + 1
+        if i == WORDS {
+            state[0] = state[WORDS - 1]
+            i = 1
+        }
+        j = j + 1
+        if j == key_words { j = 0; }
+    }
+
+    for k in 0..(WORDS - 1) {
+        let previous = state[i - 1]
+        state[i] = ((state[i] ^ ((previous ^ (previous >> 30)) * 1566083941)) - i) & MASK
+        i = i + 1
+        if i == WORDS {
+            state[0] = state[WORDS - 1]
+            i = 1
+        }
+    }
+    state[0] = 2147483648
+    return 0
+}
+
+fn refresh(state: []mut i64) i64 {
+    for i in 0..WORDS {
+        let mixed = (state[i] & 2147483648) | (state[(i + 1) % WORDS] & 2147483647)
+        var next = state[(i + 397) % WORDS] ^ (mixed >> 1)
+        if ((mixed & 1) != 0) { next = next ^ 2567483615; }
+        state[i] = next
+    }
+    return 0
+}
+
+fn top_byte(value: i64) i64 {
+    var word = value ^ (value >> 11)
+    word = word ^ ((word << 7) & 2636928640)
+    word = word ^ ((word << 15) & 4022730752)
+    word = word ^ (word >> 18)
+    return word >> 24
+}
+
+fn generate(count: i64, seed: scoped []u8) i64 {
+    var storage: [624]i64 = []
+    let state = view_mut(storage)
+    if seed_state(state, seed) < 0 { return 2; }
+
+    var block: [4096]u8 = []
+    let buf = view_mut(block)
+    var left = count
+    var position = WORDS
+    while left > 0 {
+        var length = len(buf)
+        if left < length { length = left; }
+        for i in 0..length {
+            if position == WORDS {
+                refresh(state)
+                position = 0
+            }
+            buf[i] = top_byte(state[position])
+            position = position + 1
+        }
+        if io::write_all(io::STDOUT, buf[0..length]) != length { return 1; }
+        left = left - length
+    }
+    return 0
+}
+
+fn main() i64 {
+    if args::count() == 3 {
+        match (decimal::parse_i64(str_view(args::get(1)))) {
+            case Value(count) {
+                if count >= 0 {
+                    let status = generate(count, str_view(args::get(2)))
+                    if status == 0 { return 0; }
+                    if status == 1 {
+                        io::eprintln("developer_input: cannot write payload")
+                        return 1
+                    }
+                }
+            }
+            case Invalid(offset) {}
+            case Overflow() {}
+        }
+    }
+    io::eprintln("usage: zincar run bench/developer_input.zcr -- COUNT SEED_HEX")
+    return 2
+}
