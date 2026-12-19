@@ -319,15 +319,15 @@ def verify(target, compiler, assembler):
 
         span = work / "output-span.zcr"
         span.write_bytes((
-            'include "../compiler/as_span.zcr";\n'
+            'import "../compiler/as_span.zcr";\n'
             'const BIG = 9223372036854775807;\n'
             'fn main() i64 {\n'
-            '  if (!asm_span_fits(0, 0, 0) || !asm_span_fits(4, 4, 8)) { return 1; }\n'
-            '  if (asm_span_fits(4, 5, 8) || asm_span_fits(9, 0, 8)) { return 2; }\n'
-            '  if (asm_span_fits(-1, 1, 8) || asm_span_fits(0, -1, 8)) { return 3; }\n'
-            '  if (!asm_span_fits(BIG, 0, BIG) || asm_span_fits(BIG, 1, BIG)) { return 4; }\n'
-            '  if (asm_span_end(4, 4, 8) != 8 || asm_span_end(4, 5, 8) != -1) { return 5; }\n'
-            '  if (asm_span_end(BIG, 0, BIG) != BIG || asm_span_end(BIG, 1, BIG) != -1) { return 6; }\n'
+            '  if (!as_span::fits(0, 0, 0) || !as_span::fits(4, 4, 8)) { return 1; }\n'
+            '  if (as_span::fits(4, 5, 8) || as_span::fits(9, 0, 8)) { return 2; }\n'
+            '  if (as_span::fits(-1, 1, 8) || as_span::fits(0, -1, 8)) { return 3; }\n'
+            '  if (!as_span::fits(BIG, 0, BIG) || as_span::fits(BIG, 1, BIG)) { return 4; }\n'
+            '  if (as_span::end(4, 4, 8) != 8 || as_span::end(4, 5, 8) != -1) { return 5; }\n'
+            '  if (as_span::end(BIG, 0, BIG) != BIG || as_span::end(BIG, 1, BIG) != -1) { return 6; }\n'
             '  return 42;\n}\n').encode("ascii"))
         run_fixture(span.name)
         arm_data = work / "lawful-arm-data.cas"

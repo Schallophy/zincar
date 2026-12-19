@@ -17,6 +17,7 @@ const ARM_BASE     = 4294967296;  // 0x100000000
 const ARM_META     = 64;          // chained(56) + exports(8)
 const ASM_RODATA   = 2097152;     // read-only string buffer (same order of magnitude as data)
 
+import "as_span.zcr";
 include "a64_codec.zcr";
 
 const ARM_UUID     = 0x0100000C;  // CPU_TYPE_ARM64
@@ -34,7 +35,7 @@ fn arm_data_align(g, n, align, capacity) {
     let rem = n % align;
     if (rem == 0) { return n; }
     let pad = align - rem;
-    if (!asm_span_fits(n, pad, capacity)) {
+    if (!as_span::fits(n, pad, capacity)) {
         a_fail(G_LINE(g), "ARM alignment exceeds its section buffer");
     }
     return n + pad;
@@ -110,7 +111,7 @@ fn arm_pass1(g, src, n) {
                     if (kind == 2) { put64(sym_slot(g, name, nn) + 24, 2); }
                 }
             } else if (mode == 1) {
-                if (!asm_span_fits(code_len, 4, ASM_TEXT)) {
+                if (!as_span::fits(code_len, 4, ASM_TEXT)) {
                     a_fail(line, "ARM instruction exceeds its text buffer");
                 }
                 code_len = code_len + 4;

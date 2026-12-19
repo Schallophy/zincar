@@ -23,3 +23,17 @@ compile and first-output latency, runtime, and allocation/copy counts where
 observable. A regression in one metric must not be buried by an improvement in
 another. Do not infer a performance promise from a prototype or set a timing
 threshold before measuring a stable workload.
+
+## Migrate compiler source before retiring a spelling
+
+Move live, small dependencies to named imports before removing textual
+includes. Use forms understood by the last frozen source anchor, not just
+by an already installed compiler. For example, a qualified quoted module
+import works for shared assembler span checks without expanding them into
+the caller's namespace. Keep the checks unchanged.
+
+The frozen predecessor still requires a semicolon after a return statement,
+even at the end of a line where the live compiler permits omission. Keep
+those semicolons in live compiler sources until a successor anchor can
+compile the migrated sources. Verify that a cold build crosses the boundary
+and reaches byte-identical generations before retiring compatibility paths.
