@@ -46,7 +46,7 @@ class TestRouting(unittest.TestCase):
             return out.read_text(encoding="ascii") if out.exists() else ""
 
     def test_eligible_uses_trusted_base(self):
-        self.assertIn("intel_artifact=17203350363\n", self.run_case("docs/usage.md"))
+        self.assertIn("intel_artifact=17287367204\n", self.run_case("docs/usage.md"))
 
     def test_missing_pin_and_other_repository_need_source(self):
         self.assertEqual("", self.run_case("docs/usage.md", pinned=False))
