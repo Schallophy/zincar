@@ -50,7 +50,7 @@ def sha256(data):
 
 def decode_hex_text(path):
     """Test-only loader for raw hex0/fixture text (comments and whitespace allowed)."""
-    text = Path(path).read_text(encoding="ascii")
+    text = Path(path).read_text(encoding="utf-8")
     out = bytearray()
     for lineno, raw in enumerate(text.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
@@ -83,7 +83,7 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(sha256(data), HEX1_SHA256)
 
     def test_as0_hex1_has_audit_labels_and_pinned_header_shape(self):
-        text = AS0_HEX1.read_text(encoding="ascii")
+        text = AS0_HEX1.read_text(encoding="utf-8")
         self.assertIn(":reg_table", text)
         self.assertIn(":elf_template", text)
         first = [line for line in text.splitlines()
