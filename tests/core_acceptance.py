@@ -81,7 +81,7 @@ def windows_sources():
             GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE,
             FIXTURES / "local-tcp.zcr", Path("tests/local_tcp.py"), Path("lib/net.zcr"),
             Path("tests/std_use.py"), Path("tests/local_module_use.py"), Path("tools/now_ms.zcr"),
-            Path("bench/developer_input.zcr"), Path("tools/pecheck.zcr"))
+            Path("bench/developer_input.zcr"), Path("tools/pecheck.zcr"), FIXTURES / "byte-values.zcr")
 
 
 def checkout_output(root, output):
@@ -336,6 +336,12 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         passed("owned-text")
         exercise("text_prepared_local.py")(compiler, root, target, work, build=build, env=env)
         passed("owned-text-prepared-local")
+        exercise("byte_values.py")(compiler, root, target, work, build=build, env=env)
+        if source_installed:
+            run = subprocess.run([*cli, "run", FIXTURES / "byte-values.zcr"], cwd=root,
+                                 env=env, capture_output=True, timeout=30)
+            assert (run.returncode, run.stdout, run.stderr) == (42, b"", b""), run
+        passed("byte-values")
         exercise("text_stream.py")(compiler, root, target, work, build=build, env=env)
         passed("owned-text-stream")
         exercise("text_result.py")(compiler, root, target, work, build=build, env=env)

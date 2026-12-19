@@ -1,0 +1,40 @@
+use std.io
+use std.time
+include "../lib/strbuf.zcr";
+
+const COUNT = 65536
+const WRITES = 1048576
+
+fn print_time(name: str, ns: i64) i64 {
+    var storage: [128]u8 = []
+    let out = strbuf_init(view_mut(storage))
+    strbuf_append(out, name)
+    strbuf_put_i64(out, ns)
+    return io::println(strbuf_finish(out))
+}
+
+fn main() i64 {
+    let input = byte_value(131072)
+    let row: [2]u8 = [2, 3]
+    for i in 0..COUNT {
+        if (bytes_append(input, row) != 0) { return 1; }
+    }
+    let t0 = time::monotonic_ns()
+    let edited = input
+    let retained = byte_snapshot(input)
+    let t1 = time::monotonic_ns()
+    if (bytes_write(edited, COUNT + 1, 42) != 0) { return 2; }
+    let t2 = time::monotonic_ns()
+    for i in 0..WRITES {
+        if (bytes_write(edited, (i % COUNT) * 2 + 1, i % 251) != 0) { return 3; }
+    }
+    let t3 = time::monotonic_ns()
+    if (bytes_read(retained, COUNT + 1) != 3 ||
+        bytes_read(input, COUNT + 1) != 3 ||
+        bytes_read(edited, COUNT * 2 - 1) != (WRITES - 1) % 251) { return 4; }
+    if (t0 < 0 || t0 > t1 || t1 > t2 || t2 > t3) { return 5; }
+    if (print_time("retain_two_ns ", t1 - t0) < 0 ||
+        print_time("detach_131072_bytes_ns ", t2 - t1) < 0 ||
+        print_time("exclusive_1048576_sets_ns ", t3 - t2) < 0) { return 6; }
+    return 0
+}

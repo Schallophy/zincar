@@ -8,6 +8,10 @@ const OWN_TEXT_TAG = -305;
 const OWN_TEXT_PREPARED = -306;
 const OWN_TEXT_RETURNED = -307; // Text carrier may own raw or prepared payload.
 const OWN_INPUT_TAG = -308;
+const OWN_BYTE_VALUE_TAG = -309;
+const OWN_BYTE_SNAPSHOT_TAG = -310;
+const OWN_BYTE_VALUE_INIT = 26;
+const OWN_BYTE_SNAPSHOT_INIT = 27;
 const OWN_TEXT_HEADER = 16;
 const OWN_BYTE_RELEASED = -302;
 const OWN_BYTE_BORROWED = -303;
@@ -23,6 +27,7 @@ const OWN_BYTE_MAX = 9223372036854775807;
 fn owned_result_tag(rt) {
     if (rt == OWNED_BYTES_RESULT) { return OWN_BYTE_TAG; }
     if (rt == OWNED_TEXT_RESULT) { return OWN_TEXT_TAG; }
+    if (rt == BYTE_SNAPSHOT_RESULT) { return OWN_BYTE_SNAPSHOT_TAG; }
     return 0;
 }
 
@@ -52,6 +57,8 @@ fn owner_op(p, n) {
     if (name_is(p, n, "text_swap_bytes", 15)) { return OWN_TEXT_SWAP; }
     if (name_is(p, n, "input_read", 10)) { return OWN_INPUT_READ; }
     if (name_is(p, n, "stdin_input", 11)) { return OWN_STDIN_INPUT; }
+    if (name_is(p, n, "byte_value", 10)) { return OWN_BYTE_VALUE_INIT; }
+    if (name_is(p, n, "byte_snapshot", 13)) { return OWN_BYTE_SNAPSHOT_INIT; }
     return 0;
 }
 
@@ -125,6 +132,11 @@ fn gen_text_copy(g, s, a) {
     if (h && get64(h + 24) >= 0) { g_fail(g, line, "copy Text before registering defer"); }
     if (get64(src + 16) == OWN_BYTE_BORROWED) { g_fail(g, line, "Text may only be named directly as a read-only parameter"); }
     if (!text_prepared(src)) { g_fail(g, line, "copy requires a locally prepared Text origin"); }
+    return owner_copy_prepared(g, s, src, OWN_TEXT_TAG);
+}
+
+// Direct local bindings never grow the live retain count in a loop.
+fn owner_copy_prepared(g, s, src, tag) {
     let dst = owner_init_slot(g, 0);
     put64(dst + 16, OWN_TEXT_PREPARED);
     let done = new_lab(g);
@@ -138,14 +150,29 @@ fn gen_text_copy(g, s, a) {
     emit_jump(g, done);
     emit_label(g, done);
     for (var i = 0; i < 4; i = i + 1) { owner_store(g, dst, i, owner_load(g, src, i)); }
-    return owner_bind_storage(g, s, dst, OWN_TEXT_TAG);
+    return owner_bind_storage(g, s, dst, tag);
+}
+
+fn gen_byte_value_copy(g, s, a, tag) {
+    let line = n_line(s);
+    owner_outer(g, line);
+    let h = get64(g + DEFER_HEAD);
+    if (n_extra(s) || n_blob(s) || (h && get64(h + 24) >= 0)) {
+        g_fail(g, line, "bind byte values and snapshots with a direct let before defer");
+    }
+    let b = byte_buffer_named(g, a, line, 1, 0);
+    let src = get64(b + 56);
+    if (get64(b + 48) == OWN_BYTE_TAG || !text_prepared(src)) {
+        g_fail(g, line, "byte_snapshot requires a byte value or snapshot");
+    }
+    return owner_copy_prepared(g, s, src, tag);
 }
 
 fn gen_owner_init(g, s, call, op) {
     let line = n_line(s);
     owner_outer(g, line);
     if (n_kids(call) > 1 || n_extra(s) || n_blob(s)) {
-        g_fail(g, line, "declare owned bytes with let name = owned_bytes([limit])");
+        g_fail(g, line, "declare a byte owner with a direct let binding");
     }
     let h = get64(g + DEFER_HEAD);
     if (h && get64(h + 24) >= 0) {
@@ -160,8 +187,11 @@ fn gen_owner_init(g, s, call, op) {
         limit = n_extra(arg);
     }
     let ptr = owner_init_slot(g, limit);
-    let tag = b2(op == OWN_TEXT_INIT, OWN_TEXT_TAG, OWN_BYTE_TAG);
-    if (op == OWN_TEXT_INIT && text_local_copied(s)) { put64(ptr + 16, OWN_TEXT_PREPARED); }
+    var tag = b2(op == OWN_TEXT_INIT, OWN_TEXT_TAG, OWN_BYTE_TAG);
+    if (op == OWN_BYTE_VALUE_INIT) { tag = OWN_BYTE_VALUE_TAG; }
+    if (op == OWN_BYTE_VALUE_INIT || (op == OWN_TEXT_INIT && text_local_copied(s))) {
+        put64(ptr + 16, OWN_TEXT_PREPARED);
+    }
     return owner_bind_storage(g, s, ptr, tag);
 }
 
@@ -190,7 +220,8 @@ fn gen_owner_result_binding(g, s, expr, tag) {
         g_fail(g, line, "bind owned byte results before registering defer");
     }
     let slot = gen_call_sret(g, expr, line, 32);
-    let status = b2(tag == OWN_TEXT_TAG, OWN_TEXT_RETURNED, 0);
+    let status = b2(tag == OWN_TEXT_TAG, OWN_TEXT_RETURNED,
+                    b2(tag == OWN_BYTE_SNAPSHOT_TAG, OWN_TEXT_PREPARED, 0));
     let src = owner_state(g, VT(slot), VN(slot), status);
     return owner_bind_storage(g, s, src, tag);
 }
@@ -233,6 +264,7 @@ fn owner_named_tag(g, e, line, tag, read_only) {
     if (n_kind(e) == 15) { b = find_var_raw(g, n_name(e), n_namelen(e)); }
     if (!b || get64(b + 48) != tag) {
         if (tag == OWN_TEXT_TAG) { g_fail(g, line, "expected a named Text owner"); }
+        if (tag == OWN_BYTE_SNAPSHOT_TAG) { g_fail(g, line, "expected a named ByteSnapshot owner"); }
         g_fail(g, line, "expected a named local owned byte buffer");
     }
     if (!read_only || borrow_active(g, b) != 2) { reject_active_borrow(g, b, line); }
@@ -242,13 +274,32 @@ fn owner_named_tag(g, e, line, tag, read_only) {
     return b;
 }
 
+// Keep move-only OwnedBytes precision operations separate. These tags only
+// share checked length/read/append/write and call-scoped view operations.
+fn byte_buffer_named(g, e, line, read_only, move_only) {
+    var tag = OWN_BYTE_TAG;
+    if (n_kind(e) == 15) {
+        let b = find_var_raw(g, n_name(e), n_namelen(e));
+        if (b) { tag = get64(b + 48); }
+    }
+    if (move_only || (tag != OWN_BYTE_VALUE_TAG && tag != OWN_BYTE_SNAPSHOT_TAG)) {
+        return owner_named_tag(g, e, line, OWN_BYTE_TAG, 0);
+    }
+    if (tag == OWN_BYTE_SNAPSHOT_TAG && !read_only) {
+        g_fail(g, line, "cannot modify a read-only byte snapshot");
+    }
+    return owner_named_tag(g, e, line, tag, read_only);
+}
+
 // Caller encloses this argument in a borrow mark and ends the borrow after
 // lowering the nonescaping consumer.
 fn gen_owned_bytes_view(g, a) {
     let line = n_line(a);
     if (n_kids(a) != 1) { g_fail(g, line, "bytes_view expects one named local owner"); }
     let tag = b2(name_is(n_name(a), n_namelen(a), "text_view", 9), OWN_TEXT_TAG, OWN_BYTE_TAG);
-    let b = owner_named_tag(g, n_child(a), line, tag, tag == OWN_TEXT_TAG);
+    var b = 0;
+    if (tag == OWN_TEXT_TAG) { b = owner_named_tag(g, n_child(a), line, tag, 1); }
+    else { b = byte_buffer_named(g, n_child(a), line, 1, 0); }
     borrow_push(g, b, line, 1);
     let state = get64(b + 56);
     let addr = owner_load(g, state, 0);
@@ -462,7 +513,7 @@ fn owner_integer(g, e, msg) {
     return gen_expr(g, e);
 }
 
-fn owner_element(g, e, op, ptr, res, failed) {
+fn owner_element(g, e, op, ptr, res, failed, done) {
     let idx = owner_integer(g, n_kid(e, 1), "owned bytes index must be integer");
     var val = 0;
     if (op == 6) { val = owner_integer(g, n_kid(e, 2), "owned byte must be integer"); }
@@ -471,6 +522,7 @@ fn owner_element(g, e, op, ptr, res, failed) {
     if (op == 6) {
         sc_guard(g, val, 11, owner_zero(g), failed);
         sc_guard(g, val, 13, vnew(g, 0, 255), failed);
+        if (text_prepared(ptr)) { owner_reserve(g, ptr, owner_load(g, ptr, 1), res, done); }
     }
     let addr = own_bin(g, 1, owner_load(g, ptr, 0), idx);
     if (op == 5) { return emit_load(g, res, addr, 0, 1); }
@@ -478,6 +530,7 @@ fn owner_element(g, e, op, ptr, res, failed) {
 }
 
 fn owner_slice(g, a, op) {
+    if (op == 4 && is_bytes_view(a)) { return gen_owned_bytes_view(g, a); }
     let ty = expr_type(g, a);
     if (op == 9 && (!tc_is_slice(ty) || !tc_rw_view(ty) || (ty & 15) != 5)) {
         g_fail(g, n_line(a), "bytes_copy_to requires a writable byte view");
@@ -548,7 +601,7 @@ fn owner_args(g, e, op, ptr, res) {
         sc_guard(g, need, 11, owner_zero(g), failed);
         owner_reserve(g, ptr, need, res, done);
     } else if (op == 5 || op == 6) {
-        owner_element(g, e, op, ptr, res, failed);
+        owner_element(g, e, op, ptr, res, failed, done);
     } else {
         let pr = owner_slice(g, n_kid(e, 1), op);
         if (op == 4) { owner_append(g, ptr, pr, res, done, failed); }
@@ -569,8 +622,14 @@ fn gen_owner_call(g, e, op) {
     if (op == OWN_TEXT_INIT) { g_fail(g, line, "declare Text with let name = text([limit])"); }
     if (op == 8) { g_fail(g, line, "bytes_release must be a direct statement"); }
     if (n_kids(e) != owner_arity(op)) { g_fail(g, line, "owned-byte operation argument count mismatch"); }
+    if (op >= OWN_BYTE_VALUE_INIT) { g_fail(g, line, "bind byte values and snapshots with a direct let"); }
     let tag = b2(op >= OWN_TEXT_LEN, OWN_TEXT_TAG, OWN_BYTE_TAG);
-    let b = owner_named_tag(g, n_kid(e, 0), line, tag, op == OWN_TEXT_LEN);
+    var b = 0;
+    if (tag == OWN_TEXT_TAG) { b = owner_named_tag(g, n_kid(e, 0), line, tag, op == OWN_TEXT_LEN); }
+    else {
+        b = byte_buffer_named(g, n_kid(e, 0), line, op == 2 || op == 5,
+                              op != 2 && op != 4 && op != 5 && op != 6);
+    }
     let ptr = get64(b + 56);
     if (tag == OWN_TEXT_TAG && op != OWN_TEXT_LEN && get64(ptr + 16) == OWN_BYTE_BORROWED) {
         g_fail(g, line, "cannot modify a read-only Text parameter");
@@ -587,7 +646,8 @@ fn gen_owner_call(g, e, op) {
     let mark = borrow_mark(g);
     // owner_args consumes this explicit name once, before its remaining
     // source arguments. Subsequent occurrences (including reads) are invalid.
-    borrow_push(g, b, line, 0);
+    let kind = get64(b + 48);
+    borrow_push(g, b, line, op == 5 && (kind == OWN_BYTE_VALUE_TAG || kind == OWN_BYTE_SNAPSHOT_TAG));
     if (op == OWN_TEXT_APPEND) { text_append_checked(g, e, ptr, res); }
     else if (op == OWN_TEXT_SWAP) { text_swap_checked(g, e, ptr, res); }
     else { owner_args(g, e, op, ptr, res); }

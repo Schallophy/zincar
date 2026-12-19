@@ -1250,3 +1250,7 @@ in such a process must serialize this transition against foreign spawns.
 IR on POSIX uses a noninheritable Python socket. Native Windows x64,
 LLVM lowering, and Windows IR explicitly report unsupported. No native
 Linux arm64 or Windows arm64 support is promised.
+
+### Copyable local byte values
+
+See [Local byte values and owning snapshots](byte-values.md) for independent copies, retained read-only snapshots, and the scoped byte-view rules. The existing move-only byte buffer and fixed-capacity operations keep their contracts.
