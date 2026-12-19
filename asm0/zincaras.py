@@ -154,7 +154,7 @@ class Stmt:
         self.kind, self.a, self.b, self.line = kind, a, b, line
 
 
-def split_operands(s):
+def split_operands(s, keep_empty=False):
     """Split on commas, ignoring the ones inside [] and inside """""
     out, cur, depth, instr = [], '', 0, False
     for ch in s:
@@ -169,7 +169,7 @@ def split_operands(s):
             cur = ''
         else:
             cur += ch
-    if cur.strip():
+    if cur.strip() or (keep_empty and out):
         out.append(cur.strip())
     return out
 
@@ -257,6 +257,29 @@ def imports_of(stmts):
     return list(by_dll.items())
 
 
+def imul_literal(token, lineno):
+    """Read an ASCII signed-32 literal, never a pass-dependent symbol."""
+    text = token.strip()
+    neg = text.startswith('-')
+    if text.startswith(('-', '+')):
+        text = text[1:]
+    prefix = text[:2].lower() if text.startswith('0') else ''
+    alphabet = {'0b': '01', '0o': '01234567', '0x': '0123456789abcdefABCDEF'}.get(prefix)
+    if alphabet is None:
+        alphabet, base = '0123456789', 10
+    else:
+        base, text = {'0b': 2, '0o': 8, '0x': 16}[prefix], text[2:]
+    if not text or any(c not in alphabet for c in text):
+        raise AsmError(f'line {lineno}: imul immediate must be an integer literal')
+    text = text.lstrip('0')
+    if len(text) > 32:
+        raise AsmError(f'line {lineno}: imul immediate out of signed 32-bit range')
+    value = int(text or '0', base)
+    if value > 2147483647 + neg:
+        raise AsmError(f'line {lineno}: imul immediate out of signed 32-bit range')
+    return -value if neg else value
+
+
 def parse(path):
     """Cut the source file into a sequence of Stmt. A section switch uses kind='seg'"""
     stmts = []
@@ -295,7 +318,7 @@ def parse(path):
 
         parts = line.split(None, 1)
         mnem = parts[0].lower()
-        ops = split_operands(parts[1]) if len(parts) > 1 else []
+        ops = split_operands(parts[1], keep_empty=(mnem == 'imul')) if len(parts) > 1 else []
         stmts.append(Stmt('ins', mnem, ops, lineno))
     return stmts
 
@@ -525,13 +548,22 @@ class Assembler:
             raise AsmError(f'line {lineno}: unsupported {kind} operand')
 
         if kind == 'imul':
-            need(2)
+            if any(not op for op in ops):
+                raise AsmError(f'line {lineno}: imul operand is empty')
+            if len(ops) not in (2, 3):
+                raise AsmError(f'line {lineno}: imul requires 2 or 3 operands')
             d = self.operand(ops[0], lineno, strict)
             s = self.operand(ops[1], lineno, strict)
-            if d[0] != 'reg' or s[0] != 'reg' or d[2] != 64:
+            if d[0] != 'reg' or s[0] != 'reg' or d[2] != 64 or (len(ops) == 3 and s[2] != 64):
                 raise AsmError(f'line {lineno}: imul requires reg64, reg64')
-            return rex(w=1, r=(d[1] >> 3) & 1, b=(s[1] >> 3) & 1) + \
-                b'\x0f\xaf' + modrm(3, d[1], s[1])
+            prefix = rex(w=1, r=(d[1] >> 3) & 1, b=(s[1] >> 3) & 1)
+            regs = modrm(3, d[1], s[1])
+            if len(ops) == 2:
+                return prefix + b'\x0f\xaf' + regs
+            imm = imul_literal(ops[2], lineno)
+            if -128 <= imm <= 127:
+                return prefix + b'\x6b' + regs + bytes([imm & 0xff])
+            return prefix + b'\x69' + regs + imm32(imm)
 
         if kind in ('idiv', 'div', 'neg', 'not', 'inc', 'dec'):
             need(1)
