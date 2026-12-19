@@ -11,6 +11,20 @@
 > Evidence: the `--emit=ir` output of the 8 benches plus the compiler itself (`compiler/main.zcr`),
 > its IR: 568 functions and 9030 values in total.
 
+## x86-64 SysV native backend
+
+Optimized Linux and Intel macOS native code can also use register homes. The
+shared planner receives a target-specific pool: rbx and r12–r15 are
+callee-saved; r10 and r11 are caller-saved; leaf functions can additionally
+use rdi, rsi, r8 and r9. rax, rcx and rdx remain emitter scratch. A value
+live across a call gets a callee-saved home or its existing stack slot.
+
+The stack emitter remains the fallback for unoptimized code, `--no-regalloc`,
+Windows, C ABI, the stack guard (which reserves r15 and r11), and functions
+with more than six incoming arguments, syscalls or unsupported operations.
+Calls from allocated functions to a callee with stack arguments still follow
+SysV stack layout. This changes neither IR nor default compilation.
+
 ---
 
 ## 0. Conclusion
