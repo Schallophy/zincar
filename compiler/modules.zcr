@@ -12,6 +12,10 @@ fn mod_op(t, s) {
     return tk_kind(t) == 5 && tk_is_text(t, s);
 }
 
+fn mod_kw(t, s) {
+    return tk_kind(t) == 4 && tk_is_text(t, s);
+}
+
 fn mod_path(map, t) {
     return get64(get64(map) + (tk_line(t) - 1) * 8);
 }
@@ -93,56 +97,88 @@ fn mod_add(h, p, m, t, public) {
     return 0;
 }
 
+fn mod_clear_import(p, map, i, t, depth) {
+    let using = mod_word(t, "use");
+    if ((!using && !mod_word(t, "import")) || !mod_op(mod_token(p, i + 1), ";")) { return 0; }
+    let edges = get64(map + 32);
+    for (var j = 0; j < get64(map + 40); j = j + 1) {
+        if ((get64(edges + j * 24 + 16) & 0xFFFFFFFF) == tk_line(t)) {
+            if (depth != 0) {
+                if (using) { mod_error(p, t, "use must be at top level"); }
+                mod_error(p, t, "import must be at top level");
+            }
+            put64(t, 0);
+            put64(mod_token(p, i + 1), 0);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+fn mod_new_header(h, head, name, path, raw) {
+    let m = halloc(h, 64);
+    put64(m, head);
+    put64(m + 8, path);
+    put64(m + 16, tk_ptr(name));
+    put64(m + 24, tk_len(name));
+    put64(m + 32, 0);
+    put64(m + 40, 0);
+    put64(m + 48, 0);
+    put64(m + 56, raw);
+    return m;
+}
+
+fn mod_prefix(p, i, t) {
+    if (mod_kw(t, "unsafe") && i + 3 < get64(p + 8) &&
+        mod_word(mod_token(p, i + 1), "module")) { return i + 1; }
+    return i;
+}
+
+fn mod_header_has_trailing(p, j, end) {
+    if (j + 3 >= get64(p + 8)) { return 0; }
+    let next = mod_token(p, j + 3);
+    return tk_kind(next) != 0 && tk_line(next) == tk_line(end);
+}
+
+fn mod_header(h, p, map, head, i, t) {
+    let j = mod_prefix(p, i, t);
+    if (j + 2 >= get64(p + 8)) { return head; }
+    let mt = mod_token(p, j);
+    if (!mod_word(mt, "module")) { return head; }
+    let name = mod_token(p, j + 1);
+    let end = mod_token(p, j + 2);
+    let explicit = mod_op(end, ";");
+    if (tk_kind(name) != 3 || (!explicit && (tk_line(mt) != tk_line(name) ||
+                                              tk_line(end) <= tk_line(name)))) { return head; }
+    let path = mod_path(map, mt);
+    if (j != i && (tk_line(t) != tk_line(mt) || tk_line(mt) != tk_line(name) ||
+                   mod_path(map, t) != path ||
+                   (explicit && mod_header_has_trailing(p, j, end)))) {
+        mod_error(p, t, "unsafe module declaration must be on its own line");
+    }
+    if ((explicit && tk_line(mt) != tk_line(end)) || mod_edge(map, 0, path) == 0) {
+        mod_error(p, mt, "module declaration requires an imported file and its own line");
+    }
+    if (mod_word(name, "self") || mod_by_name(head, name) != 0 ||
+        mod_by_path(head, path) != 0) { mod_error(p, name, "duplicate or reserved module name"); }
+    let m = mod_new_header(h, head, name, path, j != i);
+    put64(mt, 0);
+    put64(name, 0);
+    if (j != i) { put64(t, 0); }
+    if (explicit) { put64(end, 0); }
+    return m;
+}
+
 fn mod_headers(h, p, map, count) {
     var head = 0;
     var depth = 0;
     for (var i = 0; i < count - 1; i = i + 1) {
         let t = mod_token(p, i);
-        let using = mod_word(t, "use");
-        if ((using || mod_word(t, "import")) && mod_op(mod_token(p, i + 1), ";")) {
-            let edges = get64(map + 32);
-            for (var j = 0; j < get64(map + 40); j = j + 1) {
-                if ((get64(edges + j * 24 + 16) & 0xFFFFFFFF) == tk_line(t)) {
-                    if (depth != 0) {
-                        if (using) { mod_error(p, t, "use must be at top level"); }
-                        mod_error(p, t, "import must be at top level");
-                    }
-                    put64(t, 0);
-                    put64(mod_token(p, i + 1), 0);
-                    break;
-                }
-            }
-        }
+        mod_clear_import(p, map, i, t, depth);
         if (mod_op(t, "{")) { depth = depth + 1; }
         if (mod_op(t, "}")) { depth = depth - 1; }
-        if (depth == 0 && i + 2 < count && mod_word(t, "module")) {
-            let name = mod_token(p, i + 1);
-            let end = mod_token(p, i + 2);
-            let explicit = mod_op(end, ";");
-            if (tk_kind(name) == 3 &&
-                (explicit || (tk_line(t) == tk_line(name) && tk_line(end) > tk_line(name)))) {
-                let path = mod_path(map, t);
-                if ((explicit && tk_line(t) != tk_line(end)) || mod_edge(map, 0, path) == 0) {
-                    mod_error(p, t, "module declaration requires an imported file and its own line");
-                }
-                if (mod_word(name, "self") || mod_by_name(head, name) != 0 ||
-                    mod_by_path(head, path) != 0) {
-                    mod_error(p, name, "duplicate or reserved module name");
-                }
-                let m = halloc(h, 56);
-                put64(m, head);
-                put64(m + 8, path);
-                put64(m + 16, tk_ptr(name));
-                put64(m + 24, tk_len(name));
-                put64(m + 32, 0);
-                put64(m + 40, 0);
-                put64(m + 48, 0);
-                head = m;
-                put64(t, 0);
-                put64(name, 0);
-                if (explicit) { put64(end, 0); }
-                i = i + 1 + explicit;
-            }
+        if (depth == 0 && (mod_word(t, "module") || mod_kw(t, "unsafe"))) {
+            head = mod_header(h, p, map, head, i, t);
         }
     }
     let edges = get64(map + 32);
@@ -190,6 +226,9 @@ fn mod_declarations(h, p, map, count, head) {
         }
         if (tk_kind(decl) == 4 && (tk_is_text(decl, "fn") || tk_is_text(decl, "const") ||
             tk_is_text(decl, "var") || tk_is_text(decl, "struct") || tk_is_text(decl, "enum"))) {
+            if (get64(m + 56) != 0 && tk_is_text(decl, "fn")) {
+                put64(decl + 40, 1);   // implicit unsafe fn from unsafe module
+            }
             let name = mod_token(p, pos + 1);
             if (tk_kind(name) != 3 || mod_path(map, name) != mod_path(map, t)) {
                 mod_error(p, t, "expected a module symbol name");

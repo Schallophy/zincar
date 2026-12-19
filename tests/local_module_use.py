@@ -115,3 +115,84 @@ pub fn value() i64 { return arithmetic::value(); }
         if not windows:
             p = driver("run", main, *cli_listed([geometry]))
             assert p.returncode == 2 and b"requires native build or check" in p.stderr, p
+
+    # Explicit file-level raw authority never makes the functions safe to
+    # call, and never transfers to adjacent imports or their users.
+    unsafe_mod = source("raw-layout.zcr", """// allow raw operations only in this file
+unsafe module raw_layout
+fn backing() i64 {
+    let p = alloc(8);
+    put64(p, 42);
+    let value = get64(p);
+    return value;
+}
+pub fn value() i64 { return self::backing(); }
+pub fn ordinary() i64 { return 42; }
+""")
+    checked = source("checked.zcr", """module checked
+use raw_layout
+pub fn forwarded() i64 {
+    var result = 0;
+    unsafe { result = raw_layout::value(); }
+    return result;
+}
+""")
+    mixed = source("mixed.zcr", """use checked
+use raw_layout
+fn main() i64 {
+    var raw = 0;
+    unsafe { raw = raw_layout::value(); }
+    return checked::forwarded() + raw - 42;
+}
+""")
+    raw_paths = [unsafe_mod, checked]
+    p = preview(mixed, raw_paths)
+    assert p.returncode == 0 and p.stdout and not p.stderr, p
+    if cli:
+        p = driver("build", relative(mixed), *cli_listed(raw_paths), "-o", relative(exe))
+        assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
+        p = subprocess.run([exe], cwd=work, env=env, capture_output=True, timeout=15)
+        assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
+
+    quoted = source("quoted.zcr", """import "raw-explicit.zcr"
+fn main() i64 {
+    var a = 0;
+    unsafe { a = raw_explicit::value(); }
+    return a;
+}
+""")
+    explicit = source("raw-explicit.zcr", "unsafe module raw_explicit;\npub fn value() i64 { return 42; }\n")
+    p = preview(quoted, [])
+    assert p.returncode == 0 and p.stdout and not p.stderr, p
+
+    for name, body, contains in (
+        ("unsafe-caller.zcr", "use raw_layout\nfn main() i64 { return raw_layout::ordinary(); }\n",
+         b"requires an unsafe context"),
+        ("unsafe-unmarked.zcr", "use raw_layout\nfn main() i64 { return alloc(8); }\n",
+         b"unsafe"),
+        ("unsafe-entry.zcr", "unsafe module bad;\nfn main() i64 { return 0; }\n",
+         b"unsafe"),
+    ):
+        p = preview(source(name, body), raw_paths)
+        assert p.returncode == 1 and not p.stdout and contains in p.stderr, p
+
+    source("bad-importer.zcr", "module sibling\nuse raw_layout\npub fn bad() i64 { return raw_layout::ordinary(); }\n")
+    imported = source("raw-transitive.zcr", 'import "bad-importer.zcr";\nfn main() i64 { return 0; }\n')
+    p = preview(imported, [unsafe_mod])
+    assert p.returncode == 1 and not p.stdout and b"requires an unsafe context" in p.stderr, p
+
+    for body, contains in (
+        ("unsafe\nmodule raw_explicit;\npub fn value() i64 { return 42; }\n",
+         b"unsafe module declaration must be on its own line"),
+        ("unsafe module raw_explicit; pub fn value() i64 { return 42; }\n",
+         b"unsafe module declaration must be on its own line"),
+        ("unsafe module raw_explicit;\npub fn value() i64 { return missing; }\n",
+         b"undefined variable missing"),
+        ("unsafe module raw_explicit;\nmodule second;\npub fn value() i64 { return 42; }\n",
+         b"duplicate or reserved module name"),
+    ):
+        explicit.write_bytes(body.encode("ascii"))
+        p = preview(quoted, [])
+        assert p.returncode == 1 and not p.stdout and contains in p.stderr, p
+
+    print("UNSAFE MODULE PASS: checked caller and import boundaries, listed and quoted headers")
