@@ -1253,4 +1253,4 @@ Linux arm64 or Windows arm64 support is promised.
 
 ### Copyable local byte values
 
-See [Local byte values and owning snapshots](byte-values.md) for independent copies, retained read-only snapshots, and the scoped byte-view rules. The existing move-only byte buffer and fixed-capacity operations keep their contracts.
+See [Local byte values and owning snapshots](byte-values.md) for independent copies, retained read-only snapshot ranges, explicit compaction, and the scoped byte-view rules. The existing move-only byte buffer and fixed-capacity operations keep their contracts.

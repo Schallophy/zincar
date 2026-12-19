@@ -1,0 +1,117 @@
+struct Order { digits: i64 }
+
+fn mark(order: mut Order, digit: i64, result: i64) i64 {
+    order.digits = order.digits * 10 + digit
+    return result
+}
+
+fn starts_at(parent: scoped []u8, child: scoped []u8, offset: i64) i64 {
+    if (offset < 0 || offset >= len(parent) || len(child) == 0) { return 0; }
+    return slice_overlaps(parent[offset..offset + 1], child[0..1])
+}
+
+fn subrange() ByteSnapshot {
+    let values = byte_value(12)
+    let seq: [12]u8 = [10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+    if (bytes_append(values, seq) != 0) { panic("init"); }
+    let outer = byte_snapshot(values)
+    let inner = byte_snapshot(outer)
+    if (bytes_narrow(inner, 2, 9) != 0 ||
+        !starts_at(bytes_view(outer), bytes_view(inner), 2)) { panic("outer range"); }
+    let nested = byte_snapshot(inner)
+    if (bytes_narrow(nested, 2, 5) != 0 ||
+        !starts_at(bytes_view(inner), bytes_view(nested), 2) ||
+        !starts_at(bytes_view(values), bytes_view(nested), 4)) { panic("nested range"); }
+
+    let huge: u64 = 0 - 1
+    let hi32: u32 = 4294967295
+    let least: i64 = 0 - 9223372036854775807 - 1
+    var order = Order { digits: 0 }
+    if (bytes_narrow(nested, least, 1) != -34 || bytes_narrow(nested, 0, least) != -34 ||
+        bytes_narrow(nested, 2, 1) != -34 || bytes_narrow(nested, 0, 4) != -34 ||
+        bytes_narrow(nested, huge, huge) != -34 || bytes_narrow(nested, 0, huge) != -34 ||
+        bytes_narrow(nested, hi32, hi32) != -34 || bytes_narrow(nested, 0, hi32) != -34 ||
+        bytes_narrow(nested, mark(mut order, 1, -1), mark(mut order, 2, 1)) != -34 ||
+        order.digits != 12 || bytes_len(nested) != 3 || bytes_read(nested, 0) != 14 ||
+        bytes_read(nested, 2) != 16 || bytes_read(nested, 3) != -34 ||
+        !starts_at(bytes_view(inner), bytes_view(nested), 2)) { panic("no mutation on error"); }
+
+    // Change the source before, inside, and beyond the narrowed window.
+    if (bytes_write(values, 0, 30) != 0 || bytes_write(values, 4, 44) != 0 ||
+        bytes_write(values, 11, 31) != 0 || bytes_read(outer, 0) != 10 ||
+        bytes_read(outer, 11) != 21 || bytes_read(inner, 0) != 12 ||
+        bytes_read(inner, 6) != 18 || bytes_read(nested, 0) != 14 ||
+        starts_at(bytes_view(values), bytes_view(nested), 4)) { panic("source edit"); }
+    return nested
+}
+
+fn retained_empty() ByteSnapshot {
+    let source = byte_value(4)
+    let seq: [4]u8 = [1, 2, 3, 4]
+    if (bytes_append(source, seq) != 0) { panic("seed empty"); }
+    let view = byte_snapshot(source)
+    if (bytes_narrow(view, 4, 4) != 0 || bytes_narrow(view, 0, 0) != 0 ||
+        bytes_narrow(view, 0, 1) != -34 || bytes_len(view) != 0) { panic("edge empty"); }
+    return view
+}
+
+fn compact_status() i64 {
+    let range = subrange()
+    let sibling = byte_snapshot(range)
+    let extra = byte_snapshot(sibling)
+    let small = byte_value(2)
+    let compact = byte_value(3)
+    let occupied = byte_value(4)
+    let sentinel: [1]u8 = [99]
+    var order = Order { digits: 0 }
+    if (bytes_narrow(extra, mark(mut order, 3, 1), mark(mut order, 4, 3)) != 0 ||
+        order.digits != 34 || bytes_len(extra) != 2 || bytes_read(extra, 0) != 15 ||
+        bytes_read(extra, 1) != 16 || !starts_at(bytes_view(sibling), bytes_view(extra), 1)) {
+        return 9
+    }
+    if (bytes_len(range) != 3 || bytes_read(range, 0) != 14 ||
+        bytes_read(range, 1) != 15 || bytes_read(range, 2) != 16 ||
+        !starts_at(bytes_view(range), bytes_view(sibling), 0) ||
+        bytes_append(small, bytes_view(range)) != -34 || bytes_len(small) != 0 ||
+        bytes_append(occupied, sentinel) != 0) { return 1; }
+
+    let result = bytes_append(compact, bytes_view(range))
+    if (result == -12) {
+        if (bytes_len(compact) != 0 || bytes_len(range) != 3 ||
+            bytes_read(range, 0) != 14 || bytes_read(range, 1) != 15 ||
+            bytes_read(range, 2) != 16 ||
+            !starts_at(bytes_view(range), bytes_view(sibling), 0)) { return 2; }
+        return 7
+    }
+    if (result != 0 || starts_at(bytes_view(range), bytes_view(compact), 0) ||
+        bytes_len(compact) != 3 || bytes_read(compact, 1) != 15 || bytes_read(compact, 2) != 16 ||
+        bytes_write(compact, 0, 88) != 0 || bytes_read(range, 0) != 14) { return 3; }
+
+    let again = bytes_append(occupied, bytes_view(range))
+    if (again == -12) {
+        if (bytes_len(occupied) != 1 || bytes_read(occupied, 0) != 99 ||
+            bytes_len(range) != 3 || bytes_read(range, 0) != 14 || bytes_read(range, 2) != 16 ||
+            !starts_at(bytes_view(range), bytes_view(sibling), 0)) { return 4; }
+        return 8
+    }
+    if (again != 0 || bytes_len(occupied) != 4 || bytes_read(occupied, 0) != 99 ||
+        bytes_read(occupied, 1) != 14 || bytes_read(occupied, 3) != 16) { return 5; }
+    return 0
+}
+
+fn main() i64 {
+    let status = compact_status()
+    if (status != 0) { return status; }
+    let empty = retained_empty()
+    let original_empty = byte_value(0)
+    let original_view = byte_snapshot(original_empty)
+    let out = byte_value(0)
+    let marker = byte_value(1)
+    let one: [1]u8 = [7]
+    if (bytes_append(marker, one) != 0) { return 10; }
+    if (bytes_narrow(original_view, 0, 0) != 0 || bytes_read(original_view, 0) != -34 ||
+        bytes_len(empty) != 0 || bytes_read(empty, 0) != -34 ||
+        bytes_append(out, bytes_view(empty)) != 0 || bytes_len(out) != 0 ||
+        bytes_narrow(empty, 0, 0) != 0) { return 6; }
+    return 42
+}
