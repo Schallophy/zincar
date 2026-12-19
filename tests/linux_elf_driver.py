@@ -257,7 +257,7 @@ def check_standard(compiler):
         app = pathlib.Path(raw).resolve()
         entry = app / "main.zcr"
         entry.write_text(
-            'import "std:option";\n'
+            'use std.option;\n'
             f'import "{root}/lib/option.zcr";\n'
             'import "std:result";\n'
             'fn main() i64 { return option::get_or(option::some(42), 0); }\n',

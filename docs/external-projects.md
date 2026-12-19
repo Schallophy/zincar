@@ -80,11 +80,14 @@ with the build stopped if you need one coherent source revision.
 
 
 
-### Standard logical imports
+### Standard-library modules
 
-`import "std:option";`, `import "std:result";`, `import "std:io";`, `import "std:args";`,
-`import "std:lock";`, `import "std:time";` and `import "std:json";` select the
-toolchain's standard library, not a search in the project or in the environment. The
+`use std.option;`, `use std.result;`, `use std.io;`, `use std.args;`,
+`use std.lock;`, `use std.time;` and `use std.json;` select the
+toolchain's standard library, not a search in the project or in the environment.
+The older quoted `import "std:io";` form remains compatible during migration,
+but new code and examples use `use std.io`. A quoted relative path such as
+`import "std.io";` still names a local file, not a standard module. The
 launchers take the root from the checkout or kit; direct `zincar1` callers must
 supply an absolute `--stdlib-root`. Option and Result carrier declarations are checked once, including when the
 same path was also imported ordinarily. A relative lookalike alone is only an ordinary nominal enum.
@@ -92,12 +95,15 @@ A build graph containing a logical import bypasses POSIX artifact caching
 until the cache scanner shares this lookup. Other graphs retain caching.
 The installed Windows cache keys the configured absolute standard root
 and verifies content for every file in the framed consumed-source receipt,
-including resolved standard imports. No implicit imports are introduced.
+including resolved standard imports. No implicit imports are introduced. When targeting older releases
+that do not yet recognize `use std.io`, use their quoted spelling. The
+cross-revision developer benchmark intentionally keeps that spelling in its
+shared input fixtures, so the exact same workload builds on both revisions.
 
 Use `std:io` for a small checked, allocation-free stream interface:
 
 ```zincar
-import "std:io";
+use std.io;
 
 fn main() i64 {
     if (io::println("hello") < 0) { return 1; }
@@ -122,7 +128,7 @@ The interface does not grant access to startup argument pointers.
 ### Experimental standalone startup arguments
 
 Standalone Linux x86-64 and macOS ARM64/Intel executable paths support
-`import "std:args";` with native or LLVM code emission. Windows x64 supports it
+`use std.args;` with native or LLVM code emission. Windows x64 supports it
 in standalone native builds only, using the existing UTF-16 command-line to
 UTF-8 conversion.
 `args::count()` includes argument 0, and `args::get(i)` returns an immutable
@@ -139,8 +145,8 @@ function parameter declared `scoped []u8`. For optional arguments, check
 the ordinal first:
 
 ```zincar
-import "std:args";
-import "std:io";
+use std.args;
+use std.io;
 
 fn echo(input: scoped []u8) i64 {
     return io::write_all(io::STDOUT, input);

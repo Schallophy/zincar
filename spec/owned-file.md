@@ -72,7 +72,7 @@ a reassignable descriptor. Scalar results such as
 locals. All existing owner and borrow restrictions still apply:
 
 ```zincar
-import "std:result";
+use std.result;
 
 fn copy_one_chunk(src: str, dst: str) result::Result<i64,i64> {
     let input = file_open_read(src)?;

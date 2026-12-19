@@ -123,7 +123,7 @@ parameter declared `src: scoped []u8`. Ordinary byte slices, byte arrays and
 literals can still be passed to that helper without changing call syntax.
 
 ```zincar
-import "std:json";
+use std.json;
 
 fn inspect(src: scoped []u8) i64 {
     let value = json::parse(src);

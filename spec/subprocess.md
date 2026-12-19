@@ -1,7 +1,7 @@
 # Synchronous subprocesses (`std:process`)
 
 ```zincar
-import "std:process";
+use std.process;
 
 fn main() i64 {
     let args: [2]str = ["first argument", ""];
