@@ -5,11 +5,13 @@ if /i "%~1"=="--help" goto global_help
 if /i "%~1"=="-h" goto global_help
 if /i "%~1"=="run" goto run
 set "report="
+set "checking="
 set "cabi="
 set "abimode=--emit=coff-asm"
 if /i "%~1"=="emit-c-abi" set "cabi=1"
 if /i "%~1"=="stack-report" set "report=--stack-report"
-if /i not "%~1"=="build" if not defined report if not defined cabi goto usage
+if /i "%~1"=="check" set "checking=1"
+if /i not "%~1"=="build" if not defined checking if not defined report if not defined cabi goto usage
 if /i "%~2"=="--help" goto command_help
 if /i "%~2"=="-h" goto command_help
 if "%~2"=="" goto usage
@@ -17,6 +19,8 @@ set "src=%~2"
 set "out=%~dpn2.exe"
 set "flags="
 set "safety="
+set "listed_flags="
+set "listed_paths="
 set "stack="
 shift /1
 shift /1
@@ -32,6 +36,7 @@ if defined cabi if /i "%~1"=="--backend=llvm" goto abi_llvm
 if defined cabi if /i "%~1"=="--backend=native" goto abi_native
 if defined cabi if /i "%~1"=="--target=windows-x86_64" goto abi_target
 if defined cabi goto usage
+if /i "%~1"=="--module-source" goto module_source
 if /i "%~1"=="--stack-guard" goto guard
 if /i "%~1"=="--stack" goto stack
 goto usage
@@ -72,12 +77,22 @@ goto options
 :safety_conflict
 echo zincar: --safe and --raw are mutually exclusive 1>&2
 exit /b 2
+:module_source
+if defined report goto usage
+if "%~2"=="" goto usage
+set listed_flags=%listed_flags% "--module-source=%~2"
+set listed_paths=%listed_paths% "%~2"
+shift /1
+shift /1
+goto options
 :guard
+if defined checking goto usage
 if defined report goto usage
 set "flags=%flags% --stack-guard"
 shift /1
 goto options
 :stack
+if defined checking goto usage
 if defined stack goto usage
 rem Treat the value as data. Only a validated decimal MiB or the fixed
 rem "compiler"/"auto" words can be expanded into the compiler command line below.
@@ -102,6 +117,7 @@ shift /1
 shift /1
 goto options
 :output
+if defined checking goto usage
 if defined report goto usage
 if "%~2"=="" goto usage
 set "out=%~2"
@@ -125,7 +141,8 @@ exit /b %errorlevel%
 if not defined safety set "flags=%flags% --safe"
 rem cmd's MOVE and DEL need native separators for output and sidecar paths.
 set "out=%out:/=\%"
-if not defined cabi if not defined report if exist "%out%\" goto usage
+if not defined checking if not defined cabi if not defined report if exist "%out%\" goto usage
+if not defined checking if defined listed_paths for %%O in ("%out%") do for %%I in (%listed_paths%) do if /i "%%~fI"=="%%~fO" goto listed_collision
 rem Use the toolchain repository/kit library, not the project directory.
 for %%I in ("%~dp0..\lib") do set "stdlib=%%~fI"
 set "stdlib=%stdlib:\=/%"
@@ -139,16 +156,24 @@ set "tools=%cache%\%generation%\"
 :selected
 if not exist "%tools%zincar1.exe" goto missing
 if defined cabi goto cabi_emit
+if defined checking goto check_selected
 if not exist "%tools%zincar-as.exe" goto missing
 if defined report goto report
 set "receipt="
 set "enablecache="
 set "stamp=%out%.zincar-cache"
+if defined listed_flags goto compile
 if not defined generation goto compile
 "%tools%zincar1.exe" --win-cache-check "%out%" "%stamp%" - "%tools%zincar-as.exe" "%generation%" "%CD%/" "%src%" "--stdlib-root=%stdlib%" %flags% %stack% >nul 2>nul
 if "%errorlevel%"=="0" goto hit
 if "%errorlevel%"=="3" set "enablecache=1"
 goto compile
+:listed_collision
+echo zincar: -o points at a listed module source 1>&2
+exit /b 2
+:check_selected
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=ir "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %flags% %listed_flags% >nul
+exit /b %errorlevel%
 :cabi_emit
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 %abimode% "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" --c-abi %flags%
 exit /b %errorlevel%
@@ -160,7 +185,7 @@ if exist "%tmp%.exe" exit /b 1
 if exist "%tmp%.receipt" exit /b 1
 if exist "%tmp%.stamp" exit /b 1
 if defined enablecache set receipt="--source-receipt=%tmp%.receipt"
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %receipt% %flags% %stack% >"%tmp%.s"
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=coff-asm "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %receipt% %flags% %stack% %listed_flags% >"%tmp%.s"
 if not "%errorlevel%"=="0" goto failed
 "%tools%zincar-as.exe" "%tmp%.s" --target=windows-x86_64 >"%tmp%.exe"
 if not "%errorlevel%"=="0" goto failed
@@ -168,6 +193,7 @@ if defined enablecache if exist "%tmp%.receipt" "%tools%zincar1.exe" --win-cache
 if not "%errorlevel%"=="0" if exist "%tmp%.stamp" del "%tmp%.stamp"
 move /y "%tmp%.exe" "%out%" >nul
 if not "%errorlevel%"=="0" goto failed
+if defined listed_flags if exist "%stamp%" del "%stamp%"
 if exist "%tmp%.stamp" move /y "%tmp%.stamp" "%stamp%" >nul 2>nul
 if exist "%tmp%.stamp" del "%tmp%.stamp"
 if exist "%tmp%.receipt" del "%tmp%.receipt"
@@ -220,7 +246,8 @@ exit /b 2
 :print_usage
 echo Usage: zincar.cmd run [--native] source.zcr [--opt] [--safe^|--raw] -- [script args...]
 echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe^|--raw] [--stack NMiB or compiler or auto]
-echo Usage: zincar.cmd build source.zcr [-o program.exe] [--opt] [--safe^|--raw] [--stack-guard] [--stack NMiB or compiler or auto]
+echo Usage: zincar.cmd check source.zcr [--opt] [--safe^|--raw] [--module-source PATH ...]
+echo Usage: zincar.cmd build source.zcr [--module-source PATH ...] [-o program.exe] [--opt] [--safe^|--raw] [--stack-guard] [--stack NMiB or compiler or auto]
 echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--opt] [--safe^|--raw]
 echo        --safe / --raw  checked subset ^(default^) / raw mode; mutually exclusive
 echo        -h, --help  show this help without building

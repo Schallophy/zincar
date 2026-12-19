@@ -398,8 +398,8 @@ fn sd_directive_end(p, n, start) {
     return i == n || (i + 1 < n && get8(p + i) == 47 && get8(p + i + 1) == 47);
 }
 
-// Match one stripped line. Return kind (0, include=1, import=2, use std=3).
-// A malformed line-initial use std directive returns -1. 'use' alone stays
+// Match one stripped line. Return kind (0, include=1, import=2, use std=3, use local=4).
+// A malformed line-initial use std/local directive returns -1/-2. 'use' alone stays
 // contextual. out receives the operand pointer and byte length on success.
 fn sd_match(out, p, n) {
     var i = 0;
@@ -420,8 +420,17 @@ fn sd_match(out, p, n) {
     if (i >= n || !sd_ws(get8(p + i))) { return 0; }
     while (i < n && sd_ws(get8(p + i))) { i = i + 1; }
     if (kind == 3) {
+        if (i >= n || !sd_ident_start(get8(p + i))) { return 0; }
         if (i + 3 > n || !sd_eq(p + i, "std", 3) ||
-                (i + 3 < n && sd_ident_byte(get8(p + i + 3)))) { return 0; }
+                (i + 3 < n && sd_ident_byte(get8(p + i + 3)))) {
+            let s = i;
+            i = i + 1;
+            while (i < n && sd_ident_byte(get8(p + i))) { i = i + 1; }
+            if (!sd_directive_end(p, n, i)) { return -2; }
+            put64(out, p + s);
+            put64(out + 8, i - s);
+            return 4;
+        }
         if (i + 4 >= n || get8(p + i + 3) != 46 || !sd_ident_start(get8(p + i + 4))) {
             return -1;
         }

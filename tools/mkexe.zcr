@@ -191,7 +191,7 @@ fn mk_scan(st, src, cwd) i64 {
                 // The loader resolves logical std paths using its configured
                 // root. Until this walker takes that same dependency route,
                 // do not publish or reuse a cached executable for this graph.
-                if (kind < 0 || kind == 3 ||
+                if (kind < 0 || kind >= 3 ||
                     sd_std_name(get64(directive), get64(directive + 8)) != 0) { return 1; }
                 let len = sd_path(file, cwd, p, dir, get64(directive), get64(directive + 8));
                 if (len < 0 || mk_push(st, file) != 0) { return 1; }
@@ -265,7 +265,8 @@ fn mk_temp(dst, out, pid, suffix) i64 {
 
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
-    if (argc < 6 || argc > 11) { return mk_usage(); }
+    if (argc < 6 || argc > 523) { return mk_usage(); }
+    var listed = 0;
     var flags = 0;
     var stack = "";
     var stdlib = 0;
@@ -274,11 +275,13 @@ fn main(hp, sp) i64 {
         if (zcr_strcmp(arg, "--opt") == 0) { flags = flags | 1; }
         else if (zcr_strcmp(arg, "--safe") == 0) { flags = flags | 2; }
         else if (zcr_strcmp(arg, "--stack-guard") == 0) { flags = flags | 4; }
+        else if (zcr_strncmp(arg, "--module-source=", 16) == 0) { listed = listed + 1; }
         else if (stdlib == 0 && zcr_strncmp(arg, "--stdlib-root=", 14) == 0) { stdlib = arg; }
         else if (zcr_strncmp(arg, "--stack=", 8) == 0 && get8(stack) == 0 &&
                  zcr_strlen(arg) <= 16) { stack = arg; }
         else { return mk_usage(); }
     }
+    if (listed > 512 || argc > 11 + listed) { return mk_usage(); }
     let cc = zcr_argv(sp, 1);
     let as = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
@@ -301,7 +304,8 @@ fn main(hp, sp) i64 {
     let st = alloc(72);
     put64(st + 64, alloc(MK_FILES * 32));
     put64(st, alloc(MK_FILES * MK_PATH));
-    let complete = mk_scan(st, src, ptr(cwd));
+    var complete = 1;
+    if (listed == 0) { complete = mk_scan(st, src, ptr(cwd)); }
     var key_storage: [MK_KEY_CAP]u8 = [];
     let key = view_mut(key_storage);
     var saved_storage: [MK_KEY_CAP]u8 = [];
@@ -343,7 +347,7 @@ fn main(hp, sp) i64 {
     mk_temp(receipt, out, pid, ".receipt");
     let receipt_arg = alloc(MK_PATH + 18);
     mk_cat(receipt_arg, "--source-receipt=", receipt);
-    let cargv = alloc(12 * 8);
+    let cargv = alloc(524 * 8);
     put64(cargv + 0, cc);
     put64(cargv + 8, src);
     put64(cargv + 16, tf);
@@ -383,6 +387,13 @@ fn main(hp, sp) i64 {
     if (get8(stack) != 0) {
         put64(cargv + narg * 8, stack);
         narg = narg + 1;
+    }
+    for (var i = 6; i < argc; i = i + 1) {
+        let arg = zcr_argv(sp, i);
+        if (zcr_strncmp(arg, "--module-source=", 16) == 0) {
+            put64(cargv + narg * 8, arg);
+            narg = narg + 1;
+        }
     }
     put64(cargv + narg * 8, 0);
     if (mk_run(cc, cargv, asm_text, env) != 0) {

@@ -69,6 +69,7 @@ def usage(success=False):
         "       --safe / --raw  checked subset (default) / raw mode; mutually exclusive\n"
         "       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)\n"
         "       --stack-guard  bound native build/run stack use at runtime\n"
+        "       --module-source PATH  register a named local source (repeat for native build/check of an explicit entry)\n"
         "       out defaults to <file without .zcr>; -o - writes to stdout\n"
         "       T defaults to the host: linux-x86_64 / linux-aarch64 / macos-x86_64 / macos-aarch64\n"
         "       emit-c-abi defaults to linux-x86_64, regardless of the host or manifest\n"
@@ -1102,6 +1103,7 @@ def main(argv):
     stack = None
     stack_guard = False
     native_run = False
+    module_sources = []
     prog_args = []
 
     while argv:
@@ -1112,6 +1114,12 @@ def main(argv):
             out = argv.pop(0)
         elif a.startswith("--target="):
             target = a.split("=", 1)[1]
+        elif a == "--module-source":
+            if not argv or not argv[0]:
+                usage()
+            module_sources.append("--module-source=" + argv.pop(0))
+        elif a.startswith("--module-source="):
+            module_sources.append(a)
         elif a == "--opt":
             opt = True
         elif a.startswith("--backend="):
@@ -1164,6 +1172,10 @@ def main(argv):
     safe = safety_mode != "--raw"
     if native_run and cmd != "run":
         sys.stderr.write("zincar: --native requires the run command\n")
+        sys.exit(2)
+    if module_sources and (cmd not in ("build", "check") or not src
+                           or backend != "native" or target == "windows-aarch64"):
+        sys.stderr.write("zincar: --module-source requires native build or check of an explicit entry (not Windows ARM64)\n")
         sys.exit(2)
     explicit_src = bool(src)
     if cmd == "run" and not native_run:
@@ -1276,7 +1288,7 @@ def main(argv):
             sys.stderr.write("zincar: cannot detect the host toolchain target; cannot build the compiler\n")
             sys.exit(2)
     tools = Tools(tool_target, bootstrap)
-    flags = []
+    flags = list(module_sources)
     if opt:
         flags.append("--opt")
     if safe:
@@ -1343,6 +1355,13 @@ def main(argv):
     if out != "-" and os.path.exists(src) and os.path.exists(out) and os.path.samefile(src, out):
         sys.stderr.write("zincar: -o points at the source file itself: %s\n" % out)
         sys.exit(2)
+
+    for flag in module_sources:
+        listed = flag.split("=", 1)[1]
+        if (out != "-" and os.path.exists(listed) and os.path.exists(out)
+                and os.path.samefile(listed, out)):
+            sys.stderr.write("zincar: -o points at a listed module source: %s\n" % out)
+            sys.exit(2)
 
     if backend == "llvm":
         if out == "-":
