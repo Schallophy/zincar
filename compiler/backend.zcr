@@ -817,6 +817,100 @@ fn e_sys_open_flags(g, x, exclusive) {
     return 0;
 }
 
+fn e_tcp_lbl(g, f, n, k) {
+    e_local_prefix(g, f); bo_num(g, "_tcp_", n); bo_num(g, "_", k);
+}
+
+fn e_tcp_jump(g, f, n, k, op) {
+    bo(g, "    "); bo(g, op); bo(g, " "); e_tcp_lbl(g, f, n, k); bo_end(g);
+}
+
+fn e_sys_local_tcp(g, f, x, kind) {
+    let mac = is_macos(get64(g));
+    let n = e_sys_label(g);
+    if (kind == 1) {
+        if (mac) {
+            bo(g, "    mov rdi, 2\n    mov rsi, 1\n    xor edx, edx\n    mov rax, 33554529\n    syscall\n");
+            e_norm_sys(g);
+            bol(g, "test rax, rax"); e_tcp_jump(g, f, n, 9, "jl");
+            bo(g, "    mov r8, rax\n    mov rdi, rax\n    mov rsi, 2\n    mov rdx, 1\n    mov rax, 33554838\n    syscall\n");
+            e_norm_sys(g);
+            bol(g, "test rax, rax"); e_tcp_jump(g, f, n, 8, "jl");
+            bo(g, "    mov rdi, r8\n    mov rsi, 4\n    mov rdx, 4\n    mov rax, 33554838\n    syscall\n");
+            e_norm_sys(g);
+            bol(g, "test rax, rax"); e_tcp_jump(g, f, n, 8, "jl");
+            bol(g, "mov rax, r8"); e_tcp_jump(g, f, n, 9, "jmp");
+            e_tcp_lbl(g, f, n, 8); bo(g, ":\n    mov r9, rax\n    mov rdi, r8\n    mov rax, 33554831\n    syscall\n    mov rax, r9\n");
+            e_tcp_lbl(g, f, n, 9); bo(g, ":\n");
+        } else {
+            bo(g, "    mov rdi, 2\n    mov rsi, 526337\n    xor edx, edx\n    mov rax, 41\n    syscall\n");
+        }
+    } else {
+        let ap = i_argp(x);
+        e_ldv(g, "rdi", get64(ap), get64(ap + 8));
+        e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
+        e_ldv(g, "rdx", get64(ap + 32), get64(ap + 40));
+        sm_extra(g, 16); ng_check(g, 16);
+        bo(g, "    sub rsp, 16\n    cmp rdx, 0\n"); e_tcp_jump(g, f, n, 0, "je");
+        bol(g, "cmp rdx, 1"); e_tcp_jump(g, f, n, 1, "je");
+        bol(g, "cmp rdx, 2"); e_tcp_jump(g, f, n, 2, "je");
+        bol(g, "cmp rdx, 3"); e_tcp_jump(g, f, n, 10, "je");
+        e_tcp_jump(g, f, n, 7, "jmp");
+
+        e_tcp_lbl(g, f, n, 10); bo(g, ":\n");
+        if (mac) { bo(g, "    mov rax, 33554831\n    syscall\n"); e_norm_sys(g); }
+        else { bo(g, "    mov rax, 3\n    syscall\n"); }
+        e_tcp_jump(g, f, n, 9, "jmp");
+
+        // Connect to the literal IPv4 address 127.0.0.1. Only the port varies.
+        e_tcp_lbl(g, f, n, 0); bo(g, ":\n    cmp rsi, 1\n"); e_tcp_jump(g, f, n, 7, "jl");
+        bol(g, "cmp rsi, 65535"); e_tcp_jump(g, f, n, 7, "jg");
+        bo(g, "    mov rax, rsi\n    and rax, 255\n    shl rax, 24\n    and rsi, 65280\n    shl rsi, 8\n    or rax, rsi\n");
+        if (mac) { bol(g, "or rax, 528"); } else { bol(g, "or rax, 2"); }
+        bo(g, "    mov rsi, 72058139498774528\n    or rax, rsi\n    mov [rsp], rax\n    xor eax, eax\n    mov [rsp+8], rax\n    mov rsi, rsp\n    mov rdx, 16\n");
+        if (mac) { bo(g, "    mov rax, 33554841\n    syscall\n"); e_norm_sys(g); }
+        else { bo(g, "    mov rax, 42\n    syscall\n"); }
+        e_tcp_jump(g, f, n, 4, "jmp");
+
+        // Wait for socket completion, not for any application protocol.
+        e_tcp_lbl(g, f, n, 1); bo(g, ":\n    cmp rsi, 0\n"); e_tcp_jump(g, f, n, 7, "jl");
+        bol(g, "cmp rsi, 60000"); e_tcp_jump(g, f, n, 7, "jg");
+        bo(g, "    mov rdx, rsi\n    mov rax, 17179869184\n    or rax, rdi\n    mov [rsp], rax\n    mov rdi, rsp\n    mov rsi, 1\n");
+        if (mac) { bo(g, "    mov rax, 33554849\n    syscall\n"); e_norm_sys(g); }
+        else { bo(g, "    mov rax, 7\n    syscall\n"); }
+        e_tcp_jump(g, f, n, 9, "jmp");
+
+        // Linux/Darwin use four-byte getsockopt length and SO_ERROR payload.
+        e_tcp_lbl(g, f, n, 2); bo(g, ":\n    mov rax, 17179869184\n    mov [rsp], rax\n    mov r10, rsp\n    lea r8, [rsp+4]\n");
+        if (mac) { bo(g, "    mov rsi, 65535\n    mov rdx, 4103\n    mov rax, 33554550\n    syscall\n"); e_norm_sys(g); }
+        else { bo(g, "    mov rsi, 1\n    mov rdx, 4\n    mov rax, 55\n    syscall\n"); }
+        bol(g, "test rax, rax"); e_tcp_jump(g, f, n, 9, "jl");
+        bo(g, "    mov eax, [rsp]\n    neg rax\n");
+
+        e_tcp_lbl(g, f, n, 4); bo(g, ":\n    test rax, rax\n"); e_tcp_jump(g, f, n, 5, "je");
+        if (mac) { bol(g, "cmp rax, -56"); } else { bol(g, "cmp rax, -106"); }
+        e_tcp_jump(g, f, n, 5, "je");
+        if (mac) { bol(g, "cmp rax, -61"); } else { bol(g, "cmp rax, -111"); }
+        e_tcp_jump(g, f, n, 6, "je");
+        if (mac) { bol(g, "cmp rax, -60"); } else { bol(g, "cmp rax, -110"); }
+        e_tcp_jump(g, f, n, 6, "je");
+        if (mac) { bol(g, "cmp rax, -36"); } else { bol(g, "cmp rax, -115"); }
+        e_tcp_jump(g, f, n, 3, "je");
+        if (mac) { bol(g, "cmp rax, -37"); } else { bol(g, "cmp rax, -114"); }
+        e_tcp_jump(g, f, n, 3, "je");
+        bol(g, "cmp rax, -4"); e_tcp_jump(g, f, n, 3, "je");
+        e_tcp_jump(g, f, n, 9, "jmp");
+
+        e_tcp_lbl(g, f, n, 3); bo(g, ":\n    mov rax, 2\n"); e_tcp_jump(g, f, n, 9, "jmp");
+        e_tcp_lbl(g, f, n, 5); bo(g, ":\n    mov rax, 1\n"); e_tcp_jump(g, f, n, 9, "jmp");
+        e_tcp_lbl(g, f, n, 6); bo(g, ":\n    xor eax, eax\n"); e_tcp_jump(g, f, n, 9, "jmp");
+        e_tcp_lbl(g, f, n, 7); bo(g, ":\n    mov rax, -22\n");
+        e_tcp_lbl(g, f, n, 9); bo(g, ":\n    add rsp, 16\n");
+    }
+    if (i_dst(x) >= 0) { e_svd(g, i_dst(x), "rax"); }
+    return 0;
+}
+
 fn e_inst(g, f, x) {
     let k = ik(x);
 
@@ -916,6 +1010,8 @@ fn e_inst(g, f, x) {
         // g + 0 holds h (be_emit does put64(g, h)), and the target is at h + 136.
         let h = get64(g);
         if (is_windows(h)) { return e_win_sys(g, h, x); }
+        let tcp = local_tcp_sys(sdata(i_f1(x)));
+        if (tcp) { return e_sys_local_tcp(g, f, x, tcp); }
         if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) {
             return e_sys_lock_open(g, f, x);
         }

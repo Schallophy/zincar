@@ -78,7 +78,8 @@ def windows_sources():
             Path("tests/fixtures/time_fake_wall_clock.zcr"), Path("tests/fixtures/time_wall_decode.zcr"),
             FIXTURES / "line-reader.zcr", LINE_FILTER,
             LINE_READER_EXAMPLES / "jsonl-transform.zcr",
-            GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE)
+            GROWING_LINE_EXAMPLE, FIXTURES / "growing-line-fault.zcr", JSONL_ACTIVE,
+            FIXTURES / "local-tcp.zcr", Path("tests/local_tcp.py"), Path("lib/net.zcr"))
 
 
 def checkout_output(root, output):
@@ -147,6 +148,12 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         alternate = ("--opt",) if windows else ()
         verify(build("borrow-fields-other-mode", FIXTURES / "borrow-fields.zcr", *alternate))
         passed("borrow-fields-other-mode")
+
+        native_tcp = runpy.run_path(str(ROOT / "tests" / "local_tcp.py"))["native_run"]
+        for mode, flags in (("default", ()), ("opt", ("--opt",))):
+            native = build("local-tcp-" + mode, FIXTURES / "local-tcp.zcr", *flags)
+            native_tcp(native, target, env=env)
+        passed("local-tcp-unsupported" if windows else "local-tcp-native")
 
         option_file = work / "optional data"
         option_file.write_bytes(b"*")

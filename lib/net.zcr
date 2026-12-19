@@ -1,0 +1,57 @@
+module net;
+import "std:time";
+
+pub enum Readiness { Ready(), NotReady(), Error(i64) }
+pub const INVALID = -22;
+pub const UNSUPPORTED = -38;
+
+fn wait(fd: i64, started: i64, ns: i64) i64 {
+    var first = 1;
+    unsafe {
+        while (1) {
+            let now = sys_monotonic_ns();
+            if (now < 0) { return now; }
+            if (now < started) { return -5; }
+            let elapsed = now - started;
+            if (first == 0 && elapsed >= ns) { return 0; }
+            first = 0;
+            var ms = 0;
+            if (elapsed < ns) {
+                let left = ns - elapsed;
+                if (left >= 60000000000) { ms = 60000; }
+                else { ms = (left + 999999) / 1000000; }
+            }
+            let polled = sys_local_tcp_step(fd, ms, 1);
+            if (polled == -4 || polled == 0) { continue; }
+            if (polled < 0) { return polled; }
+            let value = sys_local_tcp_step(fd, 0, 2);
+            if (value == 2 || value == -4) { continue; }
+            return value;
+        }
+    }
+    return -5;
+}
+
+// TCP handshake only. Never binds or reserves the port, sends no data.
+pub fn probe_loopback(port: i64, timeout: time::Duration) self::Readiness {
+    if (port < 1 || port > 65535) { return self::Readiness.Error(self::INVALID); }
+    let ns = time::duration_as_ns(timeout);
+    if (ns < 0) { return self::Readiness.Error(ns); }
+    unsafe {
+        let fd = sys_local_tcp_open();
+        if (fd < 0) { return self::Readiness.Error(fd); }
+        let start = sys_monotonic_ns();
+        var value = start;
+        if (start >= 0) {
+            value = sys_local_tcp_step(fd, port, 0);
+            if (value == 2) { value = self::wait(fd, start, ns); }
+        }
+        let closed = sys_local_tcp_step(fd, 0, 3);
+        if (value < 0) { return self::Readiness.Error(value); }
+        if (closed < 0) { return self::Readiness.Error(closed); }
+        if (value == 1) { return self::Readiness.Ready(); }
+        if (value == 0) { return self::Readiness.NotReady(); }
+        return self::Readiness.Error(-5);
+    }
+    return self::Readiness.Error(-5);
+}
