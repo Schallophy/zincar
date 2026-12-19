@@ -1,0 +1,89 @@
+#!/bin/sh
+# Verify that the translator targets the current compiler mainline:
+#  - the Clang frontend pin is the tested 18.1.3 release;
+#  - the current compiler implements and tests `unsafe module`;
+#  - a freshly converted module uses `unsafe module` and compiles/runs under
+#    --safe with an explicit unsafe call site, and is rejected without one.
+set -u
+ROOT=$(cd "$(dirname "$0")/../.." && pwd)
+ZTR=${ZTR:-"$ROOT/.build/translate/zincartr"}
+ZINCAR=${ZINCAR:-"$ROOT/bin/zincar"}
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/ztr-sync.XXXXXX") || exit 1
+trap 'rm -rf "$TMP"' EXIT INT TERM
+fail=0
+pass=0
+ok() { if [ "$1" -eq 0 ]; then echo "PASS $2"; pass=$((pass+1)); else echo "FAIL $2"; fail=$((fail+1)); fi; }
+
+"$ZTR" --version > "$TMP/version.log" 2>&1
+ok $? "converter --version runs"
+grep -q "Clang 18.1.3" "$TMP/version.log"; ok $? "converter pins Clang 18.1.3"
+
+grep -q "UNSAFE MODULE PASS" "$ROOT/tests/local_module_use.py"; ok $? "four-platform acceptance covers unsafe module boundaries"
+"$ZINCAR" test safe > "$TMP/safe.log" 2>&1
+ok $? "current compiler safe suite passes (unsafe module behavior)"
+
+cat > "$TMP/sync.c" <<'EOC'
+#include <stdint.h>
+unsigned int mix(unsigned int x) {
+    return (x << 5) | (x >> 27);
+}
+unsigned int probe(uint32_t x) {
+    uint32_t a[3] = {2u, 4u, 8u};
+    uint64_t q = ((uint64_t)(x + 3u) << 32) | x;
+    uint32_t out = 0;
+    switch (a[1]) {
+    case 4u: out = (uint32_t)(q / 1ull) + x; break;
+    default: out = 0; break;
+    }
+    if ((uint64_t)out < (uint64_t)(x + 3u)) out += 1u;
+    return out + (x * 31u);
+}
+int main(void) { return (int)probe(3u); }
+EOC
+"$ZTR" "$TMP/sync.c" --entry mix --entry probe --module syncmod -o "$TMP/syncmod.zcr" > "$TMP/ztr.log" 2>&1
+ok $? "translate sync sample (current mainline constructs)"
+grep -q "^unsafe module syncmod;$" "$TMP/syncmod.zcr"; ok $? "generated module uses unsafe module header"
+if grep -q "^unsafe fn " "$TMP/syncmod.zcr"; then
+    ok 1 "generated module does not repeat unsafe fn"
+else
+    ok 0 "generated module does not repeat unsafe fn"
+fi
+
+cat > "$TMP/root_safe.zcr" <<'EOZ'
+import "syncmod.zcr";
+fn main() i64 {
+    var m: i32 = 0;
+    var p: i32 = 0;
+    unsafe { m = syncmod::mix(3); p = syncmod::probe(3); }
+    if (m != 96) { return 1; }
+    if (p != 99) { return 2; }
+    return 0;
+}
+EOZ
+"$ZINCAR" build "$TMP/root_safe.zcr" --target=linux-x86_64 --safe -o "$TMP/sync_safe" > "$TMP/build.log" 2>&1
+ok $? "current compiler builds generated module constructs under --safe"
+"$TMP/sync_safe"; rc=$?
+[ "$rc" -eq 0 ]; ok $? "generated module returns expected values (exit 0)"
+
+# The installed compiler and the translator must agree on the emitted header
+# and feature surface: a stale generated source that no longer compiles with
+# the current compiler is caught above, and the vendored library must be a
+# fresh conversion of the current translator (checked in vendor/xxhash/tests/run.sh).
+"$ZTR" "$TMP/sync.c" --entry mix --entry probe --module syncmod -o "$TMP/syncmod2.zcr" > "$TMP/ztr2.log" 2>&1 &&
+    cmp -s "$TMP/syncmod.zcr" "$TMP/syncmod2.zcr"
+ok $? "converter output for the current compiler is deterministic"
+
+cat > "$TMP/root_unsafe.zcr" <<'EOZ'
+import "syncmod.zcr";
+fn main() i64 {
+    return syncmod::mix(3);
+}
+EOZ
+if "$ZINCAR" build "$TMP/root_unsafe.zcr" --target=linux-x86_64 --safe -o "$TMP/sync_bad" > "$TMP/reject.log" 2>&1; then
+    ok 1 "exported function is still unsafe for callers"
+else
+    grep -q "unsafe context" "$TMP/reject.log"; ok $? "caller without unsafe is rejected with unsafe-context diagnostic"
+fi
+
+echo "compiler sync check: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

@@ -1,0 +1,779 @@
+# C to Zincar translation and vendored upstream sources
+
+This page documents the first version of the C → Zincar source translator
+(`translate/`, binary `zincartr`) and the vendored-library supply chain used
+to exercise it on real code (`vendor/`). The first real target is the scalar
+`XXH32`/`XXH64` single-shot subset of
+[xxHash](https://github.com/Cyan4973/xxHash).
+
+The goal is not a demo syntax rewrite. Converted source must compile with the
+current Zincar mainline compiler alone, match the C semantics under an explicit
+target and preprocessor configuration, stay readable and deterministic, and be
+maintainable as both the upstream library and the Zincar compiler evolve.
+
+## Dependency boundaries
+
+| Role | Depends on Clang | Depends on Python | Notes |
+| --- | --- | --- | --- |
+| Translator build and execution (`zincartr`) | Yes, Clang/LLVM 18.1.3 LibTooling | No | Development-host tool only |
+| Generated Zincar library (`vendor/*/src/*.zcr`) | **No** | **No** | Compiles with `./bin/zincar` and the Zincar assembler |
+| Zincar compiler, self-bootstrap and released artifacts | **No** | Bootstrap only | Clang never enters the compiler or bootstrap chain |
+| Differential test harnesses | Yes (`clang-18` builds the C reference) | Some | Test side only, never shipped as the library build |
+
+The translator is a C++17 program that links `clang-cpp` and `LLVM` from a
+pinned Clang release (`18.1.3`). Clang only performs C preprocessing, parsing
+and semantic analysis; all language mapping and source emission is ours. The
+generated `.zcr` source is an ordinary Zincar module and does not embed C,
+call libc, or require a C runtime.
+
+The translator itself is not yet self-hosted in Zincar; that is a roadmap item,
+not a hidden dependency. The formal Zincar build never runs `zincartr`.
+
+## Build and run
+
+On Ubuntu 24.04 (the CI image), install the pinned frontend and build tools:
+
+```sh
+sudo apt-get install -y cmake ninja-build clang-18 \
+    libclang-18-dev libclang-cpp18-dev llvm-18-dev
+cmake -S translate -B .build/translate -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build .build/translate
+```
+
+`translate/CMakeLists.txt` requires exactly Clang `18.1.3`
+(`find_package(Clang 18.1.3 EXACT)`), queries `llvm-config-18 --includedir`
+for headers and the clang executable for its resource directory, and fails the
+configure step if they are missing.
+
+Translate a translation unit:
+
+```sh
+.build/translate/zincartr input.c --entry main --module mymod \
+    -DNAME=1 -IDIR --target x86_64-unknown-linux-gnu \
+    --license-file LICENSE -o mymod.zcr
+```
+
+Options:
+
+| Option | Meaning |
+| --- | --- |
+| `-o FILE` | Output Zincar source (required) |
+| `--module NAME` | Zincar module name (default `translated`) |
+| `--entry NAME` | C function to translate; repeatable, required |
+| `-D NAME[=VALUE]`, `-I DIR` | Preprocessor configuration passed to Clang |
+| `--target TRIPLE` | Target ABI/endianness/type widths (default `x86_64-unknown-linux-gnu`) |
+| `--license-file FILE` | Copy a license text into the generated header as comments |
+| `--list-features` | Print the supported/unsupported C feature summary |
+| `--version`, `-h`, `--help` | Tool version and help |
+
+Only definitions reachable from the requested entries are emitted. Macros are
+resolved by Clang preprocessing under the given `-D`/`-I`/target options, so
+unrelated upstream code is not translated unless the entries reference it.
+Every unsupported construct that is reached produces a diagnostic and a
+non-zero exit status; no output file is written on failure.
+
+## Architecture
+
+```
+C source + target/config
+        │
+        ▼
+Clang preprocessing + AST + semantic analysis   (pinned Clang 18.1.3 LibTooling)
+        │
+        ▼
+reachability, dependency and layout checks     (Translator)
+        │
+        ▼
+semantic mapping and deterministic emission    (expr/statement/type emitters)
+        │
+        ▼
+Zincar source module                           (unsafe module + helpers)
+        │
+        ▼
+current Zincar compiler                        (no Clang, no C runtime)
+```
+
+There is no custom intermediate representation. Clang's typed AST is the
+input IR; the translator walks it once to collect reachable functions, globals
+and types, validates C layouts against Zincar's layout rules (alignment
+`min(width, 8)`, record size rounded to 8, no bitfields/unions/embedded arrays
+or unsupported value structs), assigns stable names, then emits statements and
+expressions as text.
+
+Key implementation points:
+
+- **Layout validation.** `ASTRecordLayout` field offsets and record size are
+  compared with the layout Zincar will produce. A layout mismatch is an error,
+  not a silently different ABI.
+- **Integer semantics.** Signed/unsigned widths, integer promotion results,
+  truncation on assignment/argument/return/field write, wrapping arithmetic,
+  unsigned comparisons and division/remainder use explicit helper calls where
+  Zincar's 64-bit register semantics differ from C.
+- **Evaluation order and side effects.** Clang's sequenced AST is lowered to
+  temporaries so side effects stay in C order, including compound assignment,
+  `++`/`--` and pointer updates.
+- **Memcpy to locals.** Small `memcpy(&scalar, src, N)` copies into a local
+  scalar are emitted as explicit byte assembly in target endianness, avoiding
+  a stack `alloc` and per-call copy loop; the unused local allocation is then
+  removed so `XXH_read32`/`XXH_read64` become register arithmetic.
+- **Builtins.** `memcpy`, `memset`, `memcmp`, `bswap32/64`,
+  `rotateleft32/64`, `__builtin_expect`, `__builtin_assume`,
+  `__builtin_assume_aligned`, `__builtin_constant_p`,
+  `__builtin_unreachable` and empty compiler barriers are mapped; other
+  external calls, variadics, indirect calls and function pointers are errors.
+- **Semantic audit and fixes.** A dedicated semantic review covers integer
+  promotions and truncation, signed/unsigned arithmetic and comparisons,
+  pointer arithmetic, evaluation order and short-circuit evaluation, local
+  memory layout/alignment, little-endian byte order, and C undefined behavior
+  (documented as inheriting no new guarantee). Fixes from that audit include:
+  `switch` controlling expressions are converted to their own promoted type
+  instead of signed `int` (high-bit unsigned cases such as `0xFFFFFFFFu` now
+  match); void conditional expressions evaluate the selected arm's side
+  effects (both constant-folded and runtime paths); address-of expression
+  statements keep operand side effects; small-`memcpy` address elision applies
+  only when the call is a standalone statement, preserving the returned
+  pointer in value contexts; generated parameter aliases cannot collide with C
+  locals; `volatile` is rejected instead of silently ignored.
+- **Determinism.** Naming is ordered by source file/line/column with collision
+  suffixes; declarations are emitted in a fixed dependency order; formatting
+  is a deterministic brace-depth pass; output contains no timestamps, random
+  identifiers or absolute source paths.
+
+## Supported C subset
+
+The authoritative list is `zincartr --list-features`. In short:
+
+- Integer family (`_Bool`, signed/unsigned 8/16/32/64-bit), enums, typedefs;
+  no floating point or 128-bit integers.
+- Pointers, pointer arithmetic and comparisons, null, fixed local arrays of
+  scalar elements and array-to-pointer decay.
+- Structs with scalar/pointer fields whose C layout matches Zincar's layout;
+  access through pointers; no bitfields, unions, packed structs, embedded
+  arrays, struct-by-value arguments/returns or function pointers.
+- Functions, direct calls, recursion, `void`; locals and scalar globals with
+  constant initialisers; no global arrays/structs/pointers, VLAs, flexible
+  arrays, variadics, `static` locals, `malloc`/`free`.
+- `if`/`else`, `while`, `do`/`while`, `for`, `switch` without fallthrough,
+  `break`/`continue`; no `goto`/labels, non-empty inline asm or GNU statement
+  expressions.
+- String and character literals (NUL-terminated strings, byte escapes), macros and
+  conditional compilation through Clang preprocessing.
+- `sizeof`/`alignof`, casts between integers and pointers, conditional and
+  logical operators, compound assignment.
+
+All unsupported constructs are diagnosed with `error:` and fail conversion;
+see `translate/tests/unsupported/` (includes `volatile`, which is rejected
+rather than silently losing its semantics).
+
+## The `unsafe module` language mechanism
+
+Generated modules declare one header line:
+
+```zincar
+unsafe module xxhash;
+```
+
+This is equivalent to writing `unsafe fn` on each ordinary function in
+that physical source file. Existing explicit unsafe escapes apply inside
+such functions; parsing, name resolution and other checks still run. This
+does not transfer authority across imports or make any export safe to call.
+Checked callers must use an unsafe context even for a pure exported
+function. The ordinary four-platform core suite checks both quoted and
+explicitly listed module sources, cross-module calls, invalid headers and
+semantic errors. The translator's own sync test verifies that freshly
+generated source accepts explicit unsafe calling and rejects safe calling.
+
+The `--module-source` header check accepts both `module name` and
+`unsafe module name`. A header is one header on its own line; `unsafe` must be
+on the same line as `module`.
+
+This current rule intentionally couples two separate notions: **body
+authorization** inside the module (raw operations allowed without per-function
+`unsafe` blocks) and **caller contracts** of exported functions (must the
+caller enter `unsafe`?). The long-term design in
+[`docs/unsafe-module-contract.md`](unsafe-module-contract.md) separates them:
+module authorization stays an implementation grant, while a function's caller
+contract is declared at the function boundary. A safe export from a raw module
+must still satisfy the real safe contract (safe signature, no local-address
+escape, raw operations only in explicit `unsafe { ... }` blocks justified by
+its invariants), so `unsafe` on exported functions remains meaningful and
+module-internal helpers are not permanently forced to be `unsafe fn`. The
+staged migration, syntax proposal and compiler/translator test plan are in that
+note; no syntax is changed in the current stage.
+
+## Determinism and provenance
+
+- Running `zincartr` twice with the same input, options and binaries produces
+  byte-identical output (tested).
+- The converter binary version and Clang version are printed by `--version` and
+  pinned at build time (`ZTR_VERSION`, `ZTR_CLANG_VERSION`).
+- Generated source starts with the module header, license comments from
+  `--license-file`, and source comments preserved from the C declarations.
+- `vendor/xxhash/vendor.lock` records upstream URL/commit/file hashes, the
+  conversion command and flags, translator/Clang versions, baseline/patched
+  output hashes, and the Zincar compiler commit/language/bootstrap chain used
+  for validation.
+
+## Vendored upstream layout and update workflow
+
+Each vendored library lives under `vendor/<name>/`:
+
+```
+vendor/<name>/
+  upstream/            pinned upstream source files (never edited)
+  baseline/            deterministic converter output (generated)
+  patches/             captured unified text patches of manual edits
+  src/                 final Zincar source = baseline + patches (generated)
+  tests/               conversion, compile, differential, perf, lock checks
+  vendor.lock          provenance and hashes
+  LICENSE              upstream license
+  convert.sh           fixed conversion invocation
+```
+
+For xxHash specifically, `convert.sh` pins entries `XXH32`/`XXH64`, module
+`xxhash`, target `x86_64-unknown-linux-gnu`, and the upstream configuration
+macros `XXH_NO_XXH3`, `XXH_NO_STREAM`, `XXH_FORCE_MEMORY_ACCESS=0`,
+`XXH_CPU_LITTLE_ENDIAN=1`, `NO_CLANG_BUILTIN`. That configuration excludes
+streaming state, XXH3, SIMD dispatch and the CLI; those exclusions are explicit
+in the recorded flags, not silent drops.
+
+Update workflow:
+
+1. Replace/update files under `upstream/` to the new pinned commit and update
+   the license if needed.
+2. Run `vendor/<name>/convert.sh /tmp/new-baseline.zcr` to produce the new
+   converter baseline.
+3. If manual edits exist, run a three-way merge:
+   `vendor/tools/text-patch.sh merge old-baseline old-src new-baseline merged.zcr`.
+   Exit 0 means clean merge (manual edits preserved). Exit 1 writes conflict
+   markers; resolve them, then re-solidify the patch with
+   `vendor/tools/text-patch.sh resolidify new-baseline resolved.zcr patch`.
+4. Replace `baseline/` with the new baseline and `src/` with the merged result,
+   capture/update patches with `text-patch.sh capture`, and refresh hashes in
+   `vendor.lock` and `tests/check-lock.sh`.
+5. Run the full vendored tests. A clean text merge is not proof of semantic
+   correctness: the generated module is recompiled and differentially tested
+   against the C reference with new inputs.
+
+`vendor/tools/text-patch.sh` is intentionally small and uses only the system
+`diff`, `patch` and `diff3`; it neither consults Git history nor defines a
+custom AST/patch format. Manual edits are ordinary lines in `src/`; patches are
+reproducible unified diffs (`capture`, `apply`, `merge`, `resolidify`).
+
+For the current xxHash snapshot the single persistent patch
+`patches/0001-upstream-provenance.patch` only adds provenance comments to the
+generated header. No semantic patches were needed for the scalar XXH32/XXH64
+subset.
+
+The whole update workflow is exercised with two real upstream releases by
+`vendor/xxhash/tests/update-flow.sh` (also run in CI):
+
+```sh
+vendor/xxhash/tests/update-flow.sh   # 22 checks, requires github.com access
+```
+
+It fetches xxHash v0.8.4 (`c87183a7…`) and development revision with version fields 0.8.5 (`2ec67cae…`) into a
+throwaway Git repository, materializes both upstream trees, converts both with
+the current translator, checks that the pinned v0.8.5 baseline matches the
+committed baseline and differs from v0.8.4, applies the persistent patch to
+v0.8.4 and three-way merges it onto the v0.8.5 baseline (clean merge, manual
+lines preserved, result byte-identical to committed `src/xxhash.zcr`), injects a
+manual edit on an upstream-changed line to verify diff3 conflict markers and
+exit status 1, re-solidifies the patch and replays it, compiles and
+differential-tests the merged module against the new C reference (768 cases),
+verifies every version/commit/upstream/baseline/src hash in `vendor.lock` and
+`check-lock.sh`, and finally rebuilds baseline+src in a directory outside any
+Git work tree from only `upstream/`, `convert.sh` and `patches/`, byte for
+byte.
+
+## Synchronisation with the Zincar compiler
+
+The compiler mainline is the source of truth for the language. The translator
+defaults to emitting source for the current mainline syntax, including
+`unsafe module`, and is validated by compiling generated output with the
+installed `./bin/zincar` built from the current compiler sources.
+
+`translate/tests/check-compiler-sync.sh` gates this contract: it checks the
+pinned Clang version, runs the current compiler's safe suite, verifies it
+covers the `unsafe module` feature, converts a probe using the mainline
+constructs emitted by the translator (unsafe module header, local arrays,
+structs, `switch` with unsigned cases, native u64 operations and dynamic
+`ztr_*` helpers), checks the generated header and the absence of duplicated
+`unsafe fn`, builds and runs it under `--safe` with explicit call-site unsafe
+blocks, verifies callers without `unsafe` are still rejected, and checks
+deterministic emission. `vendor/xxhash/tests/run.sh` reconverts upstream with
+the current translator and requires the committed baseline and patched source
+to match byte for byte, then compiles and differentially tests them with the
+current compiler; `update-flow.sh` repeats this for two real releases. Thus a
+compiler syntax/semantic change is caught whether it breaks compiled output or
+leaves committed vendored source stale relative to the current translator.
+When a language change alters generated syntax or compiler rules, update the
+translator, its tests, the vendored baseline/src and affected goldens in the
+same change; never pin generated output to an older compiler.
+
+## Tests and CI
+
+Local checks (Linux x86-64, after `python3 tools/bootstrap.py --install` and
+building `zincartr`):
+
+```sh
+translate/tests/check-compiler-sync.sh # 11 checks: current compiler feature/contract sync
+translate/tests/run.sh                 # 21 feature/determinism/license/unsupported/random cases
+vendor/tools/tests/patch_merge.sh      # 11 patch capture/apply/merge/conflict cases
+vendor/xxhash/tests/check-lock.sh      # provenance hashes and feature assertions
+vendor/xxhash/tests/run.sh             # conversion, patches, build, 768 differential cases
+vendor/xxhash/tests/update-flow.sh     # two-revision fetch/merge/conflict/repro flow (22 checks)
+./bin/zincar test safe                 # checked language tests
+./bin/zincar test -j 4 --strict --trust
+```
+
+`translate/tests/run.sh` includes deterministic randomized differential tests
+(`translate/tests/random_diff.py`) against the pinned Clang reference, not just
+fixed fixtures. Each generated C99 program mixes integer promotions and
+truncation, signed/unsigned arithmetic and comparisons, pointer arithmetic,
+arrays, structs, small `memcpy`/`memset`/`memcmp` (including value-context
+`memcpy` and high-bit switch subjects), loops/`continue`/`do`/`while`,
+short-circuit and conditional side effects, and comma/assignment sequencing,
+compares the checksum with C, and avoids C undefined behavior by construction
+(defined unsigned wraparound, nonzero divisors, masked shift counts). Default
+run uses 8 cases at seed `20261219`; `--count N --seed S` supports longer runs
+(e.g. 40 cases at seed 424242 passed during review).
+
+The compiler side also has independent tests for each general optimization:
+`tests/regalloc.zcr` checks parameterized register pools, `tests/inline.zcr`
+covers multi-block/branchy leaf inlining and loop rejection, `tests/licm.zcr`
+covers invariant hoisting, the single-def guard and shared-expression CSE,
+`tests/cfg.zcr` (S18) covers constant-branch folding, unreachable blocks,
+cross-block constant propagation with dominance, identical branch arms,
+empty-block/trampoline removal and single-predecessor merging, and the full
+strict/trust suite covers copy/bitmask propagation and backend
+immediate/zero-extension forms, including the self-bootstrap chain
+(`S10-BOOTSTRAP PASS`, three identical generations). The implementation and performance notes below describe the original integration experiments; they are not claims about the current default pipeline nor replace current CI.
+
+CI runs these in `.github/workflows/translation.yml` on `ubuntu-24.04` with the
+pinned Clang 18.1.3 packages, bootstrap install, translator build, sync check,
+translator tests, patch/merge tests, lock checks, xxHash build + 768 differential
+cases, the two-revision update flow, and a small benchmark checksum smoke test.
+The main `Zincar CI` workflow remains responsible for the full strict/trust
+suite and other platforms.
+
+## Performance analysis and results
+
+The unified harness `vendor/xxhash/tests/bench.sh` (implemented by `bench.py`)
+builds the same C reference (`clang-18 -O2 -std=c99`) and converted Zincar
+source (`./bin/zincar build --opt`) with identical macros, input buffer, entry
+API and iteration count, and reports XXH32 and XXH64 separately. It also records
+peak RSS (`/usr/bin/time %M`), binary size, compile time and checksums; a
+checksum mismatch fails the run.
+
+```sh
+BENCH_REPS=3 vendor/xxhash/tests/bench.sh 20000 65536
+BENCH_REPS=3 ZINCAR_BACKEND=llvm vendor/xxhash/tests/bench.sh 20000 65536
+```
+
+`ZINCAR_BACKEND` selects `native` (default) or `llvm` and passes
+`--backend=llvm` to `zincar build`; the reference side and the checksum check
+are identical. Measured on this Linux x86-64 container (20000 iterations ×
+65536 bytes, 2.62 GB hashed per process, best of 3 wall-time runs):
+
+| Algorithm | Language | Runtime (s) | Throughput (MiB/s) | Peak RSS (KB) | Binary (bytes) | Compile (ms) | Checksum |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| XXH32 | C (`clang-18 -O2`) | 0.1290 | 9688.8 | 1792 | 16424 | 106.9 | 261519650 |
+| XXH32 | Zincar native (`--opt`) | 0.3652 | 3422.4 | 256 | 9444 | 62.2 | 261519650 |
+| XXH32 | Zincar LLVM (`--opt --backend=llvm`) | 0.1283 | 9742.1 | 1408 | 20744 | 172.5 | 261519650 |
+| XXH64 | C (`clang-18 -O2`) | 0.0658 | 19004.9 | 1792 | 16424 | 106.9 | 1846662818 |
+| XXH64 | Zincar native (`--opt`) | 0.1745 | 7161.4 | 256 | 9444 | 62.2 | 1846662818 |
+| XXH64 | Zincar LLVM (`--opt --backend=llvm`) | 0.0655 | 19090.3 | 1408 | 20744 | 172.5 | 1846662818 |
+
+Both algorithms match the C checksums on both backends. The native backend
+time gap is about 2.83× for XXH32 and 2.66× for XXH64 (from an initial
+documented ~30–40× on the older single combined harness, and 12.8×/8.7× on
+this unified harness after only the helper/memcpy fixes). The LLVM backend
+reaches parity with C `-O2` (within 1% on both algorithms) because its own
+CodeGen/GVN/inlining sees the same IR level as Clang; the LLVM compile time
+above includes the external `clang -O2` invocation and its binary is larger
+because it links LLVM code generation, while native Zincar binaries are
+smaller, peak RSS is lower (no libc runtime) and native compile time is faster
+here.
+
+### Layer-by-layer evidence and bottleneck classification
+
+The gap was analysed from all four layers rather than assumed from source
+appearance:
+
+1. **C assembly (`clang-18 -O2`)**: all round/load helpers are inlined; each
+   loop iteration is four independent load/add/mul/rotate lanes with no calls
+   and values kept in registers.
+2. **Generated Zincar source**: the first version called `XXH32_round` and
+   `XXH_readLE32_align` per lane, wrapped every narrow operation in `ztr_u32`,
+   emitted `let ztr_set_N = expr; x = ztr_set_N` copies, kept a first-iteration
+   flag in `do`/`while`, and used helper calls for unsigned 64-bit comparisons
+   and shifts. The current generated source lowers `do`/`while` to an exact
+   bottom test when no targeting `continue` exists, uses native u64 comparison
+   and masked constant logical shifts, and leaves only C conversion wrappers
+   (`ztr_i32/u32/u64`) that the compiler optimizes away.
+3. **Zincar IR (`--emit=ir --opt`)**: the first hot loop contained eight calls
+   per iteration (4 loads + 4 rounds) and helper call chains. After the general
+   compiler changes the `XXH32_consumeLong`/`XXH64_consumeLong` IR has no calls
+   in the loop: loads and arithmetic are direct, round and read helpers are
+   inlined (including multi-block, multi-return leaves), repeated `a*a`-style
+   invariant expressions are shared by LICM/CSE, and narrow masks/copies are
+   mostly propagated. Residual IR shows branch diamonds left by inlining the
+   alignment-check helper (two arms with identical `load4`), repeated
+   `& 0xffffffff` masks across blocks (since folded by the whole-function
+   known-bits join; see below), and 45 spilled slots in
+   `consumeLong` due to register pressure.
+4. **x86-64 machine code (`emit-elf-asm --opt` → assembler, `objdump -d`)**:
+   the current backend uses the SysV register allocator with parameterized
+   leaf/callee/non-leaf pools, emits immediate `shl/sar` and immediate
+   add/sub/and/or/xor, and uses 32-bit `mov` zero-extension instead of
+   `movabs/and` for `& 0xffffffff` with a home register. Disassembly of the
+   hot loops confirms these forms, but also shows stack spills of
+   accumulators/pointers around the inlined branch diamonds (12 branches per
+   16-byte block versus 1 in C). The internal assembler now relaxes branches
+   to 2-byte rel8 encodings when the displacement fits (see the assembler
+   section below), matching Clang on short forward/backward edges.
+
+Classification of the performance work:
+
+* **Language capability gaps.** Native `u64` relational comparisons are now
+  used directly; dynamic unsigned 64-bit right shift still needs
+  `ztr_ushr64` (Zincar `>>` is arithmetic), and unsigned 64-bit `/`/`%` still
+  need `ztr_udiv64`/`ztr_urem64` because Zincar division is signed (not hot in
+  xxHash). Helper audit: the xxHash output uses only `ztr_i32`, `ztr_u32` and
+  `ztr_u64` conversion wrappers; the unused legacy `ztr_ult64/ule64/ugt64/uge64/shl64`
+  prelude entries were removed. Genuine native additions for unsigned
+  division/remainder and logical right shift remain roadmap items, evaluated
+  before keeping helpers long-term.
+* **Translator generation quality.** Fixed generically: native u64 comparison
+  lowering, constant logical right-shift masking, exact `do`/`while` lowering,
+  little-endian small-`memcpy` direct loads with precise address-use accounting,
+  and the semantic fixes above. Remaining: `ztr_set` temporaries in simple
+  assignments and conversion wrappers around narrow expressions (mostly
+  eliminated by compiler copy/bitmask passes, but avoidable in the emitter).
+* **Compiler optimization gaps.** Implemented generically: copy propagation,
+  bitmask/constant/identity/multiply-by-power-of-two folding, larger and
+  multi-block leaf inlining (rejecting loops/calls/alloc), LICM with single-def
+  safety and shared-expression CSE, parameterized register pools, immediate
+  shifts/ALU forms and 32-bit zero-extension, and cross-block mask propagation
+  (the whole-function known-bits join below). Remaining opportunities:
+  register-pressure/spill reduction and cross-block copy-chain elimination in
+  `consumeLong`. None of these changes are xxHash-specific; no algorithm was
+  replaced by hand-written code.
+
+### Native backend CFG simplification (S18)
+
+`compiler/cfg.zcr` is a general CFG simplification pass derived from the IR
+shape rather than any source pattern. It rebuilds basic blocks on labels with
+explicit fallthrough edges, then iterates to a fixed point:
+
+* single-definition constant analysis with block/instruction dominance
+  (`cfg_val_usable`) so constants propagate across blocks only through
+  dominated uses; constant branches become unconditional jumps, and branches
+  whose two arms are the same block collapse;
+* unreachable-block removal, and redirection of edges through label-only or
+  label-plus-jump trampoline blocks, followed by unused-label removal;
+* identical-arm merging for straight-line side-effect-free arms: when both
+  arms match instruction-for-instruction (with a consistent temp renaming),
+  end at the same join, and no mapped temp is live outside the arms, the true
+  arm is hoisted before the branch and the branch becomes a jump to the join;
+* single-predecessor merging for blocks entered only by a jump from the
+  immediately preceding block.
+
+The pass currently runs after `ind` (`inline -> opt -> licm -> ind -> cfg ->
+dce`). Running it before LICM exposed LICM's layout heuristic (which assumes
+the instruction immediately before a loop label is a real preheader jump) to
+redirected/dead trampoline blocks; the ordering keeps semantics intact until
+that heuristic is made CFG-robust. On the scalar xxHash benchmark the pass
+reduces `XXH32_consumeLong` from 164 lines / 6 branches / 15 jumps to 103
+lines / 1 branch / 1 jump while keeping both checksums unchanged; measured
+XXH32 wall time drops from 0.365 s to about 0.31 s. `tests/cfg.zcr` checks
+each transformation and its runtime behaviour independently (including cases
+that must not be folded, such as loop-carried multi-definition values and
+non-identical arms).
+
+### IR integer type design (review)
+
+The IR carries every integer as i64: instruction records have no width or
+signedness on values, and the source language's `i8/u8/i16/u16/i32/u32` codes
+survive only in the frontend (`sizeof_base`, `narrow_int_bits`) and in
+load/store widths. `narrow_int` materialises narrow types at assignments,
+returns and globals: unsigned as `v & ((1 << N) - 1)`, signed as a shift pair
+`v << (64-N) >> (64-N)`, bool as `v != 0`. Findings from the optimized scalar
+xxHash IR (845 lines):
+
+* 76 `& 4294967295` truncation masks survive `--opt`, 32 of them in
+  `XXH32_consumeLong`. Only one is a static mask-of-mask: the existing
+  known-bits pass (`compiler/opt.zcr`) already folds chains of masks and
+  masks of `& | ^ << >>` results. Of the rest, ~15 were masking values whose
+  high bits were already known clear (relational results: 0/1, and
+  zero-extending narrow loads), and the remaining ones are genuine
+  truncations after `+ - * <<` where the operation can set bits above 32.
+  No sext shift-pairs survive on this unsigned workload.
+* Both backends re-derive the lost semantics independently: the native
+  backend pattern-matches `x & 4294967295` into a 32-bit zero-extending
+  move, and the LLVM backend walks def chains (`ll_is32`) to narrow rotate
+  operands to i32. That is exactly the duplicated recovery the IR design
+  should not require.
+* The mask noise does obstruct analysis more than instruction selection: a
+  range/known-bits pass is the general answer to "is this value already in
+  the low 32", and the optimizer's table is the single place that should
+  hold it. Extending it to relational results (possible-one bits = 1) and
+  narrow zero-extending loads (bits = `(1 << 8*width) - 1`) removes those
+  masks for every backend at once; that is the "minimal type information"
+  decision, and it costs one pass-local table, not an IR format change.
+
+Conclusion: **no IR rewrite and no native fixed-width opcodes**. The i64
+waist stays; narrow-type semantics remain explicit truncations; the shared
+opt pass absorbs the redundant ones via known-bits (S19 tests pin the folds
+and the must-keep cases); and the remaining per-backend pattern matching is
+kept to instruction formation only (choosing `mov eax`/`rol`/`llvm.fshl.i32`),
+not semantic recovery. If the microbenchmarks later show width-related gaps
+beyond this, the next step is a shared width-inference helper used by both
+backends (one def-chain walk, one place), not per-backend recognisers and
+not a typed IR.
+
+### Whole-function known-bits join (S19 follow-up)
+
+The known-bits table from the review above is epoch-stamped per block, which is
+precise inside a block but forgets everything at a boundary. That showed up as
+repeated `t = t & 4294967295` truncations of loop-carried values in
+`XXH32_consumeLong`: every definition already kept the value inside 32 bits,
+but the knowledge did not survive the back-edge. Two generic fixes in
+`compiler/opt.zcr`:
+
+* **Whole-function join.** Per function, the same transfer function is iterated
+  to a fixed point: for every tN, the union of the possible-one bits of all
+  values it can hold anywhere in the function, including loop back-edges.
+  Reads inside the iteration treat not-yet-written names as bottom (0), which
+  keeps the transfer monotone upward and yields the same least fixed point
+  whatever the instruction order; after the fixed point a name never defined in
+  the function (a parameter) reads as unknown, never as zero. The main walk
+  prefers the precise per-block epoch entry and falls back to the join at block
+  boundaries, so a mask whose operand is already known to fit folds across the
+  boundary and loop-carried values are not re-masked each iteration. The epoch
+  table, the join table and the mode travel as one mask-context block instead
+  of four hot-walk parameters: the S10b budget on the compiler itself (spills
+  <= 0.3 per function) is sensitive to parameter growth in the walk, and the
+  packed form keeps the compiler's own spill count at the pre-change level
+  (365 -> 366 while three functions were added).
+* **Xor bound fix (correctness).** The possible-one bound of `a ^ b` is
+  `a | b` — a bit may appear when either side may have it — while the previous
+  `a ^ b` of the two masks under-approximated (both masks 1 give 0) and folded
+  live truncations away. `(a ^ b) & 2` on two `& 1` inputs used to drop the
+  `& 2` and return 1 instead of 0; S19 pins the case with an IR-shape and a
+  runtime check.
+
+A self-copy rule in DCE (`tN = copy tN`) removes the identity moves the fold
+can leave behind. Measured on the scalar xxHash IR (`--emit=ir --opt`):
+surviving `& 4294967295` truncations drop from 76 (pre-S19) to 61 (S19) to
+**51** here (`XXH32_consumeLong` 24 -> 16, `XXH32_endian_align` 12 -> 11,
+`XXH32_finalize` 12 -> 11), one `& 255` disappears, both runtime checksums
+are unchanged, and the perf binary shrinks 7748 -> 7667 bytes. The fixed
+point costs nothing measurable: self-compiling the compiler with `--opt` stays
+at 0.93-0.95 s wall and 31 MB peak RSS.
+
+### Cross-block copy folding (S19 follow-up)
+
+The register allocator is already a linear scan over per-name intervals: it
+sorts `(start, end, slot)`, evicts the least-recently-used weighted interval and
+gives each name one home for its whole life. Two consequences follow from the
+"one home per name" model and the backend's self-move suppression: (a) a name
+that is only a copy of another can be renamed away in the IR at zero cost, and
+(b) any copy that survives should have its two ends allocated the same home so
+the emitted `mov` disappears. The shareable fix is at the IR layer, so both
+backends inherit it instead of each growing its own pattern matcher.
+
+`opt_copy_fold` in `compiler/opt.zcr` applies two semantics-preserving rules,
+repeated to a fixed point because one fold can expose another:
+
+* **Dead-copy definition redirect.** `tX = <def>; tY = copy tX` where `tX` has
+  one definition and this copy is its only read becomes `tY = <def>`. This
+  removes load sinks, loop-cursor self-updates (`t28 = t1 + 4; t1 = t28`) and
+  loop-carried accumulator copies. The chain collapses in a single walk.
+* **Parameter copy propagation.** `tY = copy pN` where `tY` is defined once:
+  since parameters are never redefined, every read of `tY` can read `pN`
+  directly and the copy is dead. A multi-definition `tY` (e.g. a cursor
+  reassigned in a loop) is deliberately kept — its later definitions can hold
+  something other than `pN`.
+
+Both rules require the def and the copy to be adjacent surviving instructions;
+an intervening label or any other touch of the copied name keeps the copy, so
+no value crosses a block boundary on a renamed definition. The pass runs after
+DCE and re-counts uses on every round, keeping the use/def-count tables exact.
+
+Measured on the scalar xxHash IR (`--emit=ir --opt`): pure `tN = tM/pN` copies
+drop from 121 to **66** (−45%), the perf binary shrinks 7667 -> **7420** bytes,
+and both runtime checksums are unchanged. In the hot `XXH32_consumeLong` loop
+the load sinks, cursor self-updates and loop-carried copies all disappear; the
+remaining copies are parameter boundaries (`t1 = p1`) that the allocator's home
+assignment must handle.
+
+**S10b budget review.** The self-build spill guardrail (`spills * 10 <= fns * 3`)
+counts spills over the compiler's own IR, which includes the opt pass itself.
+Adding the seven fold helpers raised the count 366 -> 372 while raising `fns`
+1226 -> 1233; the ratio is a static proxy, not the actual runtime cost of the
+generated code. Rather than loosen the budget, the real register pressure was
+reduced: the tables/epochs the fold walk needs are packed into one context
+pointer (as the earlier mask-context packing did), and the value/count/def-count
+epochs live in that context instead of as live locals in `opt_module`. This
+brought the compiler's own spills to **368/1233** (0.299 per function, below the
+pre-change 366/1226 = 0.299) with the fold's behaviour and output unchanged —
+caught and corrected a wrong-epoch read that had silently weakened the fold
+(pure copies 66 -> 110) before committing. The budget stays strict; a future
+runtime-weighted spill metric (e.g. weighting a spilled slot by its loop-depth
+use count, which `ra_plan` already computes) is noted as a more faithful
+supplement, not a reason to relax the current guardrail.
+
+### Three-operand immediate multiply (instruction selection)
+
+The x86-64 emitter used to materialise every multiply immediate into `rcx`
+(`mov rcx, imm; imul dst, rcx`) even when the multiplier fits a signed int32,
+where `imul dst, src, imm32` encodes the whole operation in one instruction.
+`e_inst_rg_binop` now emits that form when the right operand is an int32
+immediate: the source operand stays in its home register (or is loaded once
+into the destination when it has no home), and no scratch register is touched.
+The three-operand form sign-extends `imm32`, so it is exact for multipliers in
+`[-2^31, 2^31)`; larger constants keep the safe two-operand path.
+
+The new assembly syntax had to be accepted across the whole tool chain to keep
+bootstrapping honest: `compiler/as.zcr`, the byte-identical cold-start
+reference `asm0/zincaras.py`, and the frozen `seed/as.zcr` all gained the
+`REX.W 69 /r imm32` decoder. The seed assembler only needs to *decode* the new
+form — the seed compiler never emits it — so its generated code is unchanged
+and the three-generation bootstrap stays consistent. The `mix` assembler golden
+pins the encoding (positive and negative immediates) and the Python reference
+is byte-checked against the Zsh assembler.
+
+Measured on the scalar xxHash IR: three small-constant multiplies take the
+three-operand form and the perf binary shrinks 7420 -> 7399 bytes.
+
+A follow-up in the shared opt pass extends this to the hot `XXH32_consumeLong`
+multipliers (2246822519, 2654435761), which are wider than int32. The narrow
+integer lowering always follows such a product by `& 0xffffffff`. When that
+mask is the product's **only** read, `c` and `c - 2^32` give the same low 32
+bits, so the constant is normalized to its signed-int32 residue and the emitter
+uses the compact form. The check is deliberately conservative: a product read
+anywhere else at full width keeps its original u32 constant — normalizing it
+would change the 64-bit value. With this, all eight hot-loop multiplies become
+`imul r13, r8, imm32` (the source now also comes straight from its home), the
+binary shrinks further to **7279** bytes and the `mov rcx, imm` count drops
+14 -> 4; both runtime checksums and all 768 xxHash differential cases are
+unchanged. S19 grows to 27 checks (11 phases), pinning both multiplier signs,
+the conservative multi-read case and the normalized single-read case. Compiler
+self-build spills move 368 -> 369, still inside the strict 0.3/function budget
+(369 <= 369.9).
+
+### Internal assembler short-branch relaxation (S6)
+
+`compiler/as.zcr` (and the cold-start reference `asm0/zincaras.py`, kept
+byte-identical) relaxes x86-64 jumps to the 2-byte rel8 form when the
+displacement fits `[-128, 127]`, otherwise rel32. Each round records the
+still-long text jumps during the label pass and tests their targets against
+the finished symbol table; accepted jumps shrink the layout, which can bring
+further jumps into range, so the rounds iterate to a fixed point (monotone:
+shortening only moves targets closer, so an accepted rel8 jump stays valid).
+A bounded 32-round fallback to all-long keeps pathological inputs correct and
+compile time bounded, and the final emission re-verifies that all segment
+lengths match the measured ones.
+
+Forward jumps are judged against the layout after their own shortening (a
+forward target moves closer by the 3/4 saved bytes); backward jumps against
+the current end-of-instruction offset. PE `.stack` metadata is reset with
+every label pass so the relaxation re-scans do not look like duplicate
+directives. Machine code for the compiler image shrinks about 4.5% (13930 of
+~14k jumps on `compiler/main.zcr` relax, 3 rounds to converge); the assembler
+cost is a bounded number of extra label-pass scans (~1.7× on the largest
+input). `tests/zincaras.zcr` adds seven fixtures pinning the exact bytes at
+both sides of the rel8 boundary for forward jumps and taken conditional jumps
+(127/128 bytes), backward `jne` displacements of -128 and -131, and a
+multi-round trampoline cascade, and executes each assembled ELF (padding is
+0xcc so a mis-relaxed branch crashes instead of reaching the exit-42 stub).
+Determinism (two builds byte-identical) is checked on the relaxed output.
+
+### LLVM backend investigation: closing the XXH32 gap
+
+The LLVM backend is an independent code path (`compiler/backend_llvm.zcr`)
+that emits textual LLVM IR; comparing it against Clang isolates frontend IR
+semantics from native backend code generation. The investigation followed the
+same seven steps for both compilers:
+
+1. **Optimization level, target and features.** Both sides use Clang 18.1.3
+   `-O2` (`clang -O2 ... -###` shows identical `-target-cpu x86-64`,
+   `-tune-cpu generic`, `-mrelocation-model pic`, `-vectorize-loops`,
+   `-vectorize-slp`, no extra `-mavx` flags). The Zincar LLVM backend emits
+   unoptimized alloca-based IR and lets `clang -O2` run the single shared
+   pipeline, so optimization configuration is not the difference.
+2. **Pre-optimization IR.** Clang's IR marks `XXH32_round`,
+   `XXH32_readLE32_align` and related helpers `alwaysinline` and keeps narrow
+   integer types (`i32`). Zincar carries every integer as `i64`, wraps narrow
+   values in `and 4294967295`, and expresses rotation as 64-bit
+   `shl/lshr/or` plus masks, so no 32-bit rotate idiom is visible to LLVM.
+3. **Shared optimization pipeline.** Both modules go through the same
+   `clang -O2` pipeline; the generated `XXH32` function is fully inlined on
+   both sides, so the comparison is of equivalent scalar loops.
+4. **Optimized IR.** Clang produces `fshl i32` for the rotation and keeps
+   32-bit arithmetic; Zincar's optimized IR keeps 64-bit shifts, masks and
+   `zext/trunc` chains around each lane.
+5. **Machine loop.** Clang's loop has four independent 32-bit
+   load/add/imul/rotate lanes; Zincar's LLVM-backend loop carried extra
+   64-bit mask/shift instructions per lane.
+6. **Hardware counters** (`perf_event_open`, exclude-kernel, same 20000 ×
+   65536 workload):
+
+   | Build | Cycles | Instructions | Branches | Branch misses | IPC | Runtime (s) |
+   | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+   | C `-O2` | 471,201,326 | 1,557,911,436 | 82,144,600 | 23,864 | 3.31 | 0.1290 |
+   | Zincar LLVM before fix | 636,670,798 | 3,197,173,381 | 82,151,996 | 24,379 | 5.02 | 0.1712 |
+   | Zincar LLVM after fix | 468,961,012 | 1,558,373,396 | 82,132,011 | 24,495 | 3.32 | 0.1283 |
+
+   The pre-fix build executed 2.05× the instructions at higher IPC but took
+   1.35× the cycles; the extra 64-bit mask/shift uops and dependencies were
+   the entire gap.
+7. **Generic fix.** `backend_llvm.zcr` now builds a per-function definition
+   table, proves a value is in `[0, 2^32)` with a bounded recursive range
+   check (`ll_is32`: small loads, in-range constants, copies, masking,
+   bitwise ops and arithmetic right shifts), recognises
+   `((x << c) & 0xffffffff) | (x >> (32 - c))` with `1 <= c < 32` and emits
+   `%l = load i64; %t = trunc i64 %l to i32; %r = call i32 @llvm.fshl.i32(...);
+   %z = zext i32 %r to i64`, declaring `@llvm.fshl.i32` on demand. It is
+   shape-based and contains no xxHash-specific names or constants; LLVM then
+   recovers `rol` in the machine loop and narrows the surrounding arithmetic.
+   `tests/backend.zcr` asserts the emitted `llvm.fshl.i32` and executes
+   `examples/rot32.ir` with `-O2` (exit 70).
+
+**Porting to the native backend (investigated and deferred).** The same
+rotate pattern was implemented in the native backend with a `rol r32, imm`
+instruction and assembler encoding. It compiled, matched the checksum and
+768 differential cases, and reduced executed instructions from 12.22B to
+10.25B (-16%), but measured runtime with the internal assembler regressed
+from ~0.365 s to ~0.407 s. Re-assembling the identical emitted `.s` with
+Clang gave 0.325 s versus 0.40 s for the internal assembler, and shifting
+code placement changed runtime between 0.32 s and 0.45 s. The cause is the
+native assembler's fixed rel32 jumps (5/6 bytes) combined with loop layout
+sensitivity, not the rotate instruction itself: the hot `consumeLong` loop
+still has 12 branches per 16-byte block from the inlined alignment-check
+diamonds versus 1 in C. That experiment was reverted so the native benchmark
+does not regress. CFG simplification of identical branch arms and assembler
+short-branch relaxation have since landed as general compiler changes; loop
+layout sensitivity remains, and rotate fusion can be re-measured on top of
+those.
+
+## Known limitations and roadmap
+
+- Clang 18.1.3 LibTooling is required to build/run the translator; only Linux
+  x86-64 has been exercised end to end here. macOS/Windows translator builds
+  and non-x86/aarch64/big-endian targets are untested.
+- The C subset intentionally rejects many constructs; `--list-features` and
+  diagnostics are the contract. No floats, unions, bitfields, struct-by-value
+  args/returns, function pointers, variadics, indirect calls, `malloc`,
+  non-scalar globals, or `volatile`.
+- The xxHash snapshot covers XXH32/XXH64 one-shot scalar paths only; streaming,
+  XXH3, SIMD and xxhsum are excluded by explicit macro configuration. Next
+  step after the scalar baseline is the full streaming interface and LZ4.
+- The native backend is within ~2.7–2.9× of C `-O2` here; residual
+  bottlenecks are loop layout sensitivity and spills rather than correctness
+  shortcuts or xxHash-specific lowering. The LLVM backend matches C `-O2` on
+  this scalar XXH32/XXH64 workload.
+- The translator is not yet self-hosted; the compiler/assembler self-bootstrap
+  chain does not depend on Clang or the translator.
