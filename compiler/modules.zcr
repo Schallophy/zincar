@@ -12,6 +12,10 @@ fn mod_op(t, s) {
     return tk_kind(t) == 5 && tk_is_text(t, s);
 }
 
+fn mod_kw(t, s) {
+    return tk_kind(t) == 4 && tk_is_text(t, s);
+}
+
 fn mod_path(map, t) {
     return get64(get64(map) + (tk_line(t) - 1) * 8);
 }
@@ -115,21 +119,32 @@ fn mod_headers(h, p, map, count) {
         }
         if (mod_op(t, "{")) { depth = depth + 1; }
         if (mod_op(t, "}")) { depth = depth - 1; }
-        if (depth == 0 && i + 2 < count && mod_word(t, "module")) {
-            let name = mod_token(p, i + 1);
-            let end = mod_token(p, i + 2);
-            let explicit = mod_op(end, ";");
+        var mit = i;
+        if (depth == 0 && i + 3 < count && mod_kw(t, "unsafe") &&
+            mod_word(mod_token(p, i + 1), "module")) {
+            mit = i + 1;
+        }
+        if (depth == 0 && mit + 2 < count && mod_word(mod_token(p, mit), "module")) {
+            let mt = mod_token(p, mit);
+            let name = mod_token(p, mit + 1);
+            let end = mod_token(p, mit + 2);
             if (tk_kind(name) == 3 &&
-                (explicit || (tk_line(t) == tk_line(name) && tk_line(end) > tk_line(name)))) {
-                let path = mod_path(map, t);
-                if ((explicit && tk_line(t) != tk_line(end)) || mod_edge(map, 0, path) == 0) {
-                    mod_error(p, t, "module declaration requires an imported file and its own line");
+                (mod_op(end, ";") || (tk_line(mt) == tk_line(name) && tk_line(end) > tk_line(name)))) {
+                let explicit = mod_op(end, ";");
+                let path = mod_path(map, mt);
+                if (mit != i && (tk_line(t) != tk_line(mt) || tk_line(mt) != tk_line(name) ||
+                                 mod_path(map, t) != path ||
+                                 (explicit && tk_line(mod_token(p, mit + 3)) == tk_line(end)))) {
+                    mod_error(p, t, "unsafe module declaration must be on its own line");
+                }
+                if ((explicit && tk_line(mt) != tk_line(end)) || mod_edge(map, 0, path) == 0) {
+                    mod_error(p, mt, "module declaration requires an imported file and its own line");
                 }
                 if (mod_word(name, "self") || mod_by_name(head, name) != 0 ||
                     mod_by_path(head, path) != 0) {
                     mod_error(p, name, "duplicate or reserved module name");
                 }
-                let m = halloc(h, 56);
+                let m = halloc(h, 64);
                 put64(m, head);
                 put64(m + 8, path);
                 put64(m + 16, tk_ptr(name));
@@ -137,11 +152,13 @@ fn mod_headers(h, p, map, count) {
                 put64(m + 32, 0);
                 put64(m + 40, 0);
                 put64(m + 48, 0);
+                put64(m + 56, mit != i);
                 head = m;
-                put64(t, 0);
+                put64(mt, 0);
                 put64(name, 0);
+                if (mit != i) { put64(t, 0); }
                 if (explicit) { put64(end, 0); }
-                i = i + 1 + explicit;
+                i = mit + 1 + explicit;
             }
         }
     }
@@ -190,6 +207,9 @@ fn mod_declarations(h, p, map, count, head) {
         }
         if (tk_kind(decl) == 4 && (tk_is_text(decl, "fn") || tk_is_text(decl, "const") ||
             tk_is_text(decl, "var") || tk_is_text(decl, "struct") || tk_is_text(decl, "enum"))) {
+            if (get64(m + 56) != 0 && tk_is_text(decl, "fn")) {
+                put64(decl + 40, 1);   // implicit unsafe fn from unsafe module
+            }
             let name = mod_token(p, pos + 1);
             if (tk_kind(name) != 3 || mod_path(map, name) != mod_path(map, t)) {
                 mod_error(p, t, "expected a module symbol name");
