@@ -350,6 +350,185 @@ fn opt_dce(f, c, ep) {
     return killed;
 }
 
+// ---------------------------------------------------------------- Copy folding (cross-block)
+//
+// The block-local propagator rewrites reads through `tY = copy tS`, but the copy itself and
+// its use of `tS` survive across labels. Two rewrites remove the copies the propagator
+// cannot see past a block boundary — both are structural, need no value tracking, and are
+// checked against the same use-count table DCE uses:
+//
+//   B) dead-copy def redirect. `tX = <def...>; tY = tX` where the def and the copy are
+//      adjacent, tX is defined exactly once and read exactly once (by the copy) becomes
+//      `tY = <def...>`. The old `tY` value is not consulted in between (adjacency), and
+//      tX is dead afterwards (single read), so moving the write one instruction earlier
+//      — onto the def that produced the value — is a rename, not a change. This covers
+//      load sinks (`t7 = load4[...]; t8 = t7`), self-updates of a loop cursor
+//      (`t28 = t1 + 4; t1 = t28` → `t1 = t1 + 4`), and loop-carried accumulators
+//      (`t107 = t96 & mask; t8 = t107` → `t8 = t96 & mask`).
+//   A) parameter copy. `tY = copy pN` with tY defined exactly once: pN is never redefined,
+//      so every read of tY can read pN instead and the copy is dead. Require
+//      the straight-line entry prefix to prove it dominates subsequent reads;
+//      later definitions or a control boundary keep the original copy.
+//
+// Chains collapse inside one walk: after a redirect the def instruction is still `prev`,
+// so the next adjacent copy folds onto the same def. The module repeats the pass while it
+// keeps finding folds (a redirect can create a fresh param copy for case A). Restriction:
+// the def and the copy must be adjacent surviving instructions — an intervening Label
+// (block boundary) or any other instruction that touches `tY` keeps the copy in place.
+
+// Shared opt context packs the tables and epochs the module walk needs into
+// one pointer: [count table, def-count table, value epoch, count epoch,
+// def-count generation]. Both the fold walk and the module loop read epochs
+// from here instead of keeping them as live locals — the S10b self-build spill
+// budget is sensitive to live-variable growth in opt_module/opt_copy_fold, as
+// the earlier mask-context packing showed.
+const CC_BYTES = 40;
+fn opt_dcnt(cc, n) {
+    if (n < 0 || n >= OPT_CAP) { return 0; }
+    let dc = get64(cc + 8);
+    if (get64(dc + n * 16 + 8) != get64(cc + 32)) { return 0; }
+    return get64(dc + n * 16);
+}
+
+fn opt_dcnt_dec(cc, n) {
+    if (n < 0 || n >= OPT_CAP) { return 0; }
+    let dc = get64(cc + 8);
+    if (get64(dc + n * 16 + 8) == get64(cc + 32)) {
+        put64(dc + n * 16, get64(dc + n * 16) - 1);
+    }
+    return 0;
+}
+
+// Count definitions per tN for the current generation; dc is [count, generation] per name.
+fn opt_defcount(f, cc) {
+    let dc = get64(cc + 8);
+    let dgen = get64(cc + 32);
+    var x = fn_head(f);
+    while (x != 0) {
+        if (i_isdef(x) != 0) {
+            let d = i_dst(x);
+            if (d >= 0 && d < OPT_CAP) {
+                if (get64(dc + d * 16 + 8) != dgen) {
+                    put64(dc + d * 16, 1);
+                    put64(dc + d * 16 + 8, dgen);
+                } else {
+                    put64(dc + d * 16, get64(dc + d * 16) + 1);
+                }
+            }
+        }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+fn opt_rep_slot(x, slot, from, to_tag, to_num) {
+    if (vtag(x + 32, slot) == 1 && vnum(x + 32, slot) == from) {
+        vset(x + 32, slot, to_tag, to_num);
+    }
+    return 0;
+}
+
+// Replace every read of tN `from` with (to_tag, to_num). The read positions mirror
+// opt_count exactly; a name is never an operand where a parameter would be illegal.
+fn opt_replace_uses(f, from, to_tag, to_num) {
+    var x = fn_head(f);
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 2) {
+            opt_rep_slot(x, 0, from, to_tag, to_num);
+        } else if (k == 3) {
+            opt_rep_slot(x, 0, from, to_tag, to_num);
+            opt_rep_slot(x, 1, from, to_tag, to_num);
+        } else if (k == 4) {
+            opt_rep_slot(x, 0, from, to_tag, to_num);
+        } else if (k == 5) {
+            opt_rep_slot(x, 0, from, to_tag, to_num);
+            opt_rep_slot(x, 1, from, to_tag, to_num);
+        } else if (k == 8) {
+            opt_rep_slot(x, 0, from, to_tag, to_num);
+        } else if (k == 9 || k == 13) {
+            let ap = i_argp(x);
+            var j = 0;
+            while (j < i_nargs(x)) {
+                if (get64(ap + j * 16) == 1 && get64(ap + j * 16 + 8) == from) {
+                    put64(ap + j * 16, to_tag);
+                    put64(ap + j * 16 + 8, to_num);
+                }
+                j = j + 1;
+            }
+        } else if (k == 10) {
+            if (i_dst(x) != 0 - 1) {
+                opt_rep_slot(x, 0, from, to_tag, to_num);
+            }
+        }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+fn opt_unlink(f, prev, x, nx) {
+    if (prev == 0) {
+        put64(f + 24, nx);
+    } else {
+        put64(prev + 104, nx);
+    }
+    if (fn_tail(f) == x) { put64(f + 32, prev); }
+    return 0;
+}
+
+// Fold copies per the two rules above. Returns how many copies were folded.
+fn opt_copy_fold(f, cc) {
+    let c = get64(cc);
+    let ep = get64(cc + 24);             // count epoch (opt_cnt/opt_bump), not the value epoch
+    opt_defcount(f, cc);
+    var folded = 0;
+    var prev = 0;
+    var entry = 1;
+    var x = fn_head(f);
+    while (x != 0) {
+        let nx = i_next(x);
+        let kind = ik(x);
+        if (kind != 2) {
+            if (kind == 6 || kind == 7 || kind == 8 || kind == 10) { entry = 0; }
+            prev = x;
+            x = nx;
+            continue;
+        }
+        let y = i_dst(x);
+        let stag = vtag(x + 32, 0);
+        let snum = vnum(x + 32, 0);
+        if (y < 0 || y >= OPT_CAP) {
+            prev = x;
+            x = nx;
+            continue;
+        }
+        // Case B: the adjacent instruction is tX's unique def and the copy is its only read.
+        if (prev != 0 && stag == 1 && snum >= 0 && snum < OPT_CAP && snum != y &&
+            i_isdef(prev) != 0 && i_dst(prev) == snum &&
+            opt_dcnt(cc, snum) == 1 && opt_cnt(c, snum, ep) == 1) {
+            put64(prev + 8, y);          // the def now writes tY
+            opt_bump(c, snum, 0 - 1, ep);
+            opt_dcnt_dec(cc, snum);
+            // tY loses the copy's def and gains prev's: the count is unchanged.
+            opt_unlink(f, prev, x, nx);
+            folded = folded + 1;
+            x = nx;                      // prev stays: the def is now the fold anchor
+            continue;
+        }
+        // Case A: the entry-prefix copy dominates defined reads of its name.
+        if (entry != 0 && stag == 2 && opt_dcnt(cc, y) == 1) {
+            opt_replace_uses(f, y, 2, snum);
+            opt_unlink(f, prev, x, nx);
+            folded = folded + 1;
+            x = nx;
+            continue;
+        }
+        prev = x;
+        x = nx;
+    }
+    return folded;
+}
+
 // ---------------------------------------------------------------- Algebraic simplification
 //
 // Phase 4a: only the part that needs no CFG.
@@ -683,11 +862,18 @@ fn opt_module(h) {
     let mt = alloc(OPT_MASK_BYTES);
     let ct = alloc(OPT_CPY_BYTES);
     let vt = alloc(OPT_VER_BYTES);
+    let dc = alloc(OPT_CAP * 16);        // def-count table: [count, generation] per tN
     let mc = alloc(MC_BYTES);
     put64(mc, mt);
     put64(mc + 8, alloc(OPT_GMT_BYTES));
     put64(mc + 16, 1);                   // the join table's generation (+1 per function)
     put64(mc + 24, 0);
+    let cc = alloc(CC_BYTES);
+    put64(cc, c);
+    put64(cc + 8, dc);
+    put64(cc + 16, 0);                   // value epoch
+    put64(cc + 24, 0);                   // count epoch
+    put64(cc + 32, 1);                   // def-count generation
 
     // All tables are invalidated by epoch; initial values are 0 and epochs start at 1, so 0 never matches.
     var i = 0;
@@ -700,20 +886,30 @@ fn opt_module(h) {
         i = i + 1;
     }
 
-    var ep = 0;                          // the value table's epoch
-    var cep = 0;                         // the count table's epoch (+1 per counting round)
     var f = fns(h);
     while (f != 0) {
-        opt_join(f, mc);                 // whole-function possible-one fixed point
-        cep = cep + 1;
-        opt_count(f, c, cep);
-        ep = opt_func(f, t, mc, ct, vt, ep);
-        put64(mc + 16, get64(mc + 16) + 1);
-        cep = cep + 1;                   // count again after propagation: constant arguments are no longer references
-        opt_count(f, c, cep);
-        var killed = 1;
-        while (killed != 0) {
-            killed = opt_dce(f, c, cep);
+        // One round: whole-function join, propagation/algebra, DCE, then copy folding.
+        // A non-zero fold count re-runs the round — the redirect can expose a fresh
+        // parameter copy — and the join is recomputed per round because folds rename
+        // definitions. The round ends with a fold attempt that finds nothing.
+        // Epochs live in cc so opt_module keeps only `f` and `more` as live locals.
+        var more = 1;
+        while (more != 0) {
+            opt_join(f, mc);             // whole-function possible-one fixed point
+            put64(cc + 24, get64(cc + 24) + 1);
+            opt_count(f, c, get64(cc + 24));
+            put64(cc + 16, opt_func(f, t, mc, ct, vt, get64(cc + 16)));
+            put64(mc + 16, get64(mc + 16) + 1);
+            put64(cc + 24, get64(cc + 24) + 1);  // count again: constant arguments are no longer references
+            opt_count(f, c, get64(cc + 24));
+            var killed = 1;
+            while (killed != 0) {
+                killed = opt_dce(f, c, get64(cc + 24));
+            }
+            if (opt_copy_fold(f, cc) == 0) {
+                more = 0;
+            }
+            put64(cc + 32, get64(cc + 32) + 1);
         }
         f = get64(f);
     }
