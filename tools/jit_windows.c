@@ -215,6 +215,7 @@ static uintptr_t script_import(const char *dll, const char *name) {
         "QueryPerformanceFrequency", "GetFileInformationByHandleEx", "VirtualFree",
         "WideCharToMultiByte", "VirtualAlloc", "GetCommandLineW", "VirtualQuery",
         "GetEnvironmentStringsW", "FreeEnvironmentStringsW", "LocalFree",
+        "GetSystemTimePreciseAsFileTime", /* std.time utc_now */
     };
     if (strcmp(dll, "SHELL32.dll") == 0 && strcmp(name, "CommandLineToArgvW") == 0) {
         HMODULE mod = LoadLibraryExW(L"shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
