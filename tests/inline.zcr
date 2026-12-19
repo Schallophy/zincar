@@ -237,6 +237,29 @@ fn main(hp, sp) i64 {
         il_bad_rc(st, "discarded return-only inline (expected 42)", rc);
     }
 
+    // A small branchy leaf with multiple returns is inlined by the CFG path.
+    let branch_src = "fn pick(x: i64) i64 { if (x > 0) { return x + 1; } return x - 1; }\nfn main() i64 { return pick(45) + pick(-3); }\n";
+    if (tst_write_str(leaf, branch_src, env) != 0) {
+        tst_bad(st, "cannot write multi-block inline fixture");
+        return tst_summary(st, "S13");
+    }
+    r = il_ir(z1, leaf, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "branch: --opt --emit=ir failed");
+        return tst_summary(st, "S13");
+    }
+    if (tst_find(ir, tst_len(r), "call pick") < 0) {
+        tst_ok(st, "branchy multi-return leaf is inlined");
+    } else {
+        tst_bad(st, "branchy multi-return leaf was not inlined");
+    }
+    rc = il_run(z1, zas, leaf, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    if (rc == 42) {
+        tst_ok(st, "multi-block inline behavior: pick(45) + pick(-3) = 42");
+    } else {
+        il_bad_rc(st, "multi-block inline behavior (expected 42)", rc);
+    }
+
     tst_rm(leaf);
     tst_rm(samelen);
     tst_rm(fib);
