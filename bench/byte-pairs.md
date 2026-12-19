@@ -21,9 +21,9 @@ executions (not a performance guarantee or a CI threshold):
 
 | operation | median | range |
 | --- | ---: | ---: |
-| retain copy + snapshot | 208 ns | 166–250 ns |
-| first shared edit, detaching 131,072 bytes | 76.1 µs | 46.4–99.4 µs |
-| 1,048,576 exclusive edits | 2.68 ms | 2.23–3.24 ms |
+| retain copy + snapshot | 208 ns | 167–291 ns |
+| first shared edit, detaching 131,072 bytes | 76.3 µs | 45.9–99.6 µs |
+| 1,048,576 exclusive edits | 2.60 ms | 2.14–3.25 ms |
 
 The retain time includes timer overhead and is too small to use as a
 standalone throughput comparison. The IR-side ownership test separately
