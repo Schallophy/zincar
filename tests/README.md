@@ -106,7 +106,7 @@ The Python side (`cc/` + `asm0/`) only builds `seed/` and no longer syncs with `
 | `lex.zcr` | S3c | lexing layer: golden tokens / golden diagnostics + determinism |
 | `parse.zcr` | S3d | parsing layer: golden AST / golden diagnostics + zincar-flat expansion |
 | `semantics.zcr` | S3e | semantic contract: expected values hand-written; zincar machine code and the interpreter must both equal them, 6 items |
-| `codegen.zcr` | S3f | lowering layer: golden IR / golden diagnostics + zincar-ir round trip + size/determinism |
+| `codegen.zcr` | S3f | lowering layer: fixed IR and diagnostic goldens; live compiler IR structure, determinism and round-trip |
 | `asm.zcr` | S3g | backend layer: golden assembly + interpreter/machine code + 10 kinds of out-of-range rejected alike + backend compiling itself + end to end + shell capacity |
 | `loader.zcr` | S3h | loading layer: golden expansion / golden diagnostics + 7 kinds of shape + cycle/missing |
 | `driver.zcr` | S3i | driver layer: golden asm/IR/diagnostics + line number restoration + **three-generation sha256 identical** |
@@ -137,11 +137,16 @@ for the same input, either both accept and agree byte-for-byte, or both reject w
 A single implementation cannot detect ambiguity; only two can.
 
 `codegen.zcr` / `asm.zcr` / `driver.zcr` / `zincaras.zcr` have a check no other script has: **compiling itself**.
-The former takes `compiler/gen.zcr` (4042 lines expanded) as input, and both sides generate 8946 lines of IR;
-the latter lowers the same IR into 26352 lines of assembly, plus lowering the 5463 lines of IR from `compiler/asmprint.zcr` (the backend itself)
-as well (15700 lines of assembly). These numbers grow with the implementation — trust the script
-output, do not treat the document as an assertion. `driver.zcr` goes further: zincar1 builds zincar2, zincar2 builds
-zincar3, and the three binaries must share one sha256 — that is bootstrap's only "evidence", not "it ran".
+The codegen scale check uses the expanded live `compiler/astdump.zcr` and
+`compiler/gen.zcr` sources. For each it checks key function definitions and
+the entry's role-specific call, compares full IR from two separate
+`zincar-gen` processes, and requires a byte-identical `zincar-ir` round-trip.
+No expected bytes from an earlier revision are stored for these two inputs.
+Small fixed instruction/diagnostic fixtures still use deliberate goldens.
+The backend and assembler also exercise live sources at scale.
+`driver.zcr` goes further: zincar1 builds zincar2, zincar2 builds zincar3,
+and the three binaries must share one sha256. The frozen bootstrap and
+anchor comparisons are independent of the codegen scale check.
 
 Compiling itself is the cheapest stress test in the comparison set — the input size grows with the implementation automatically.
 
