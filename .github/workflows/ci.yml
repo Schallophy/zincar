@@ -191,6 +191,29 @@ jobs:
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
 
+      - name: Run the modified minimal Windows x64 bootstrap experiment
+        if: env.CI_TARGET == 'windows-x86_64' && github.event_name == 'pull_request'
+        working-directory: cold-source
+        shell: pwsh
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          $commits = @(git rev-parse HEAD 'HEAD^1')
+          if ($LASTEXITCODE -ne 0 -or $commits.Count -ne 2 -or
+              $commits[0] -ne $env:GITHUB_SHA -or $commits[1] -ne $env:PR_BASE) {
+            throw "Cannot verify the checkout and first parent for the Windows experiment."
+          }
+          $paths = @(git diff --name-only --no-renames $commits[1] $commits[0] -- experiments/bootstrap-windows-x64/ tests/windows_hex_root.py)
+          if ($LASTEXITCODE -ne 0) {
+            throw "Cannot classify Windows experiment changes."
+          }
+          if ($paths.Count -gt 0) {
+            python -I -B tests/windows_hex_root.py --require-native -v
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Write-Host "No minimal Windows bootstrap experiment change; not running the experiment."
+          }
+
       - name: Validate PR scope classification against real Git trees
         if: env.CI_TARGET == 'linux-x86_64'
         working-directory: cold-source
