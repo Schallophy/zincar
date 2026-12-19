@@ -8,6 +8,8 @@
 
 include "parser.zcr";
 include "loader.zcr";
+include "ir.zcr";
+include "modules.zcr";
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -15,16 +17,32 @@ include "loader.zcr";
 
 fn main(heap, sp) {
     if (zcr_argc(sp) < 2) {
-        w("Usage: zincar-ast <file.zcr> [--expanded]\n");
+        w("Usage: zincar-ast <file.zcr> [--expanded|--source-tree]\n");
         return 2;
     }
     let file = zcr_argv(sp, 1);
 
-    // Raw reads share the loader's growing buffer. --expanded remains accepted
-    // for existing callers; both forms now read to EOF without a byte quota.
-    let source = ld_read(0, file, 0, 1, 1);
-    let src = source + 16;
-    let n = get64(source);
+    // Raw and --expanded keep the single-file format used by parser fixtures.
+    // --source-tree keeps the loader's path and import map through parsing.
+    let tree = zcr_argc(sp) > 2 && zcr_strcmp(zcr_argv(sp, 2), "--source-tree") == 0;
+    var l = 0;
+    var map = 0;
+    var source = 0;
+    var src = 0;
+    var n = 0;
+    if (tree) {
+        l = alloc(LD_STATE);
+        ld_init(l, alloc(LD_ARENA));
+        if (sd_win_host(zcr_argv(sp, 0))) { put64(l + LD_WINDOWS, 1); }
+        ld_load(l, file);
+        src = get64(l);
+        n = get64(l + 8);
+        map = ld_map(l);
+    } else {
+        source = ld_read(0, file, 0, 1, 1);
+        src = source + 16;
+        n = get64(source);
+    }
 
     let h = alloc(128);
     put64(h + 0, 1);
@@ -35,7 +53,7 @@ fn main(heap, sp) {
     put64(h + 40, src);
     put64(h + 48, n);
     put64(h + 72, alloc(BLOB_MAX));
-    put64(h + 80, 0);            // line map: single-file input
+    put64(h + 80, map);
     lex(h);
 
     let p = alloc(AST_CONTEXT_BYTES);
@@ -45,17 +63,37 @@ fn main(heap, sp) {
     put64(p + 24, file);
     ast_init_growing(p);
     put64(p + 64, alloc(STRUCT_TAB));
-    put64(p + 56, 0);            // line map: single-file input
+    put64(p + 56, map);
     put64(p + 80, alloc(64 * 1024));  // AST output buffer
     put64(p + 88, 0);
     put64(p + 96, 64 * 1024);
 
+    var arena = 0;
+    if (map != 0 && get64(map + 40) != 0) {
+        let ir = alloc(128);
+        arena = sys_mem_alloc(IR_ARENA);
+        if (arena <= 0) {
+            zcr_eprintln("zincar-ast: cannot allocate module arena");
+            return 1;
+        }
+        set_hp(ir, arena);
+        put64(ir + IR_HEADER_ARENA_END, arena + IR_ARENA);
+        put64(ir + IR_HEADER_LINE_MAP, map);
+        set_path(ir, file);
+        set_line(ir, 1);
+        mod_resolve(ir, p, map);
+    }
     let prog = parse_program(p, 0);
     ast_dump(p, prog, 0);
     ob(p, "\n");
     oflush(p);
     ast_release(p);
     lx_release(h);
-    ld_raw_free(0, file, source);
+    if (arena != 0 && sys_mem_free(arena, IR_ARENA) != 0) {
+        zcr_eprintln("zincar-ast: cannot release module arena");
+        return 1;
+    }
+    if (tree) { ld_text_free(l, file, 1); }
+    else { ld_raw_free(0, file, source); }
     return 0;
 }
