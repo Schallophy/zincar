@@ -99,6 +99,12 @@ def verify_imul(assembler, asm_driver, objcopy, root):
                 run([*asm_driver, "system.s", "-o", "system.o"], work)
                 run([objcopy, "--dump-section", ".text=system.text", "system.o"], work)
                 assert (work / "system.text").read_bytes() == expected
+                # The bundled assemblers also accept explicit unary plus,
+                # which GNU as accepts but Clang's Intel parser does not.
+                (work / "plus.s").write_bytes(listing.read_bytes().replace(b"rsi, 0x7f", b"rsi, +0x7f"))
+                assert run([assembler, "plus.s"], work).stdout == image
+                run([sys.executable, "-I", "-B", str(ref), "plus.s", "-o", str(reference)], work)
+                assert reference.read_bytes() == image
             else:
                 executable(work / "native", image)
                 p = run([str(work / "native")], work, expected=42)
