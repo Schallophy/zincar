@@ -414,7 +414,7 @@ fn sym_get(g, p, n) {
     return get64(s + 16);
 }
 
-fn sym_put(g, p, n, addr) {
+fn sym_put(g, p, n, addr, tag) {
     var s = sym_slot(g, p, n);
     if (get64(s + 24) == 0) {
         let used = sym_count(g);
@@ -430,8 +430,8 @@ fn sym_put(g, p, n, addr) {
     if (get64(g + 264) != 0 && get64(s + 24) != 0) {
         a_fail_tok(G_LINE(g), "duplicate label '", p, n);
     }
-    // Slot tag 1 is actual text; every other occupied segment is nontext.
-    put64(s + 24, b2(G_SEG(g) == 1, 1, 2));
+    // Both encoders share occupancy but attach their own section meaning.
+    put64(s + 24, tag);
     put64(s + 0, p);
     put64(s + 8, n);
     put64(s + 16, addr);
@@ -1816,7 +1816,7 @@ fn label(g, p, n) {
     let r = relax_state(g);
     if (r != 0 && relax_phase(r) == 1 && try_int(p, n, g + 136) != 0) { put64(r, 0); }
     if (G_MODE(g) == 2) {
-        sym_put(g, p, n, seg_base(g) + seg_off(g));
+        sym_put(g, p, n, seg_base(g) + seg_off(g), b2(G_SEG(g) == 1, 1, 2));
     }
     return 0;
 }
