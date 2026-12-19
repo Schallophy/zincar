@@ -334,7 +334,7 @@ fn sym_hash(p, n, cap) {
     return h & (cap - 1);
 }
 
-include "as_symbol_sizes.zcr";
+import "as_symbol_sizes.zcr";
 
 fn sym_budget(g) { return get64(g + 400); }
 fn sym_peak(g) { return get64(g + 408); }
@@ -344,7 +344,7 @@ fn sym_budget_arg(p) {
     var i = 0;
     while (get8(p + i) != 0) {
         let digit = get8(p + i) - 48;
-        if (digit < 0 || digit > 9 || n > (SYMBOL_BYTE_MAX - digit) / 10) { return 0; }
+        if (digit < 0 || digit > 9 || n > (as_symbol_sizes::BYTE_MAX - digit) / 10) { return 0; }
         n = n * 10 + digit;
         i = i + 1;
     }
@@ -357,9 +357,9 @@ fn sym_count(g) { return get64(g + 392); }
 fn sym_resize(g, cap) {
     let old = G_SYM(g);
     let old_cap = sym_buckets(g);
-    let peak = sym_overlap_bytes(old_cap, cap);
+    let peak = as_symbol_sizes::overlap_bytes(old_cap, cap);
     if (peak == 0) { a_fail(G_LINE(g), "symbol bucket size overflow"); }
-    if ((cap & (cap - 1)) != 0 || cap < SYMBOL_INITIAL_BUCKETS) {
+    if ((cap & (cap - 1)) != 0 || cap < as_symbol_sizes::INITIAL_BUCKETS) {
         a_fail(G_LINE(g), "invalid symbol bucket count");
     }
     if (sym_budget(g) != 0 && peak > sym_budget(g)) {
@@ -367,7 +367,7 @@ fn sym_resize(g, cap) {
     }
     // Anonymous runtime mappings start zeroed. Copy the full slot including
     // its ARM label kind before releasing the old allocation.
-    let dst = sys_mem_alloc(cap * SYMBOL_SLOT_BYTES);
+    let dst = sys_mem_alloc(cap * as_symbol_sizes::SLOT_BYTES);
     if (dst <= 0) { a_fail(G_LINE(g), "cannot allocate symbol buckets"); }
     var j = 0;
     while (j < old_cap) {
@@ -384,7 +384,7 @@ fn sym_resize(g, cap) {
     put64(g + 24, dst);
     put64(g + 384, cap);
     if (peak > sym_peak(g)) { put64(g + 408, peak); }
-    if (old != 0 && sys_mem_free(old, old_cap * SYMBOL_SLOT_BYTES) != 0) {
+    if (old != 0 && sys_mem_free(old, old_cap * as_symbol_sizes::SLOT_BYTES) != 0) {
         a_fail(G_LINE(g), "cannot release symbol buckets");
     }
     return 0;
@@ -422,7 +422,7 @@ fn sym_put(g, p, n, addr) {
         let cap = sym_buckets(g);
         // A half-full ceiling reduced self-host probe tails at the same final size.
         if (used >= cap / 2) {
-            if (cap > SYMBOL_BYTE_MAX / 2) { a_fail(G_LINE(g), "symbol bucket count overflow"); }
+            if (cap > as_symbol_sizes::BYTE_MAX / 2) { a_fail(G_LINE(g), "symbol bucket count overflow"); }
             sym_resize(g, cap * 2);
             s = sym_slot(g, p, n);
         }
@@ -2511,7 +2511,7 @@ fn asm_cap_common(g, n, total) {
     let target = get64(g + 144);
     asm_cap_row("input_bytes", n, b2(target == 2 || target == 4, ASM_SRC, 0 - 1));
     asm_cap_row("symbol_slots", sym_count(g), 0 - 1);
-    asm_cap_row("symbol_bucket_bytes", sym_buckets(g) * SYMBOL_SLOT_BYTES, 0 - 1);
+    asm_cap_row("symbol_bucket_bytes", sym_buckets(g) * as_symbol_sizes::SLOT_BYTES, 0 - 1);
     var ceiling = 0 - 1;
     if (sym_budget(g) != 0) { ceiling = sym_budget(g); }
     asm_cap_row("symbol_peak_bucket_bytes", sym_peak(g), ceiling);
@@ -2607,7 +2607,7 @@ fn main(h, sp) {
     put64(g + 8, n);
     let img = alloc(ASM_IMG);
     put64(g + 16, img);
-    sym_resize(g, SYMBOL_INITIAL_BUCKETS);
+    sym_resize(g, as_symbol_sizes::INITIAL_BUCKETS);
     put64(g + 72, alloc(ASM_OPS));
 
     if (is_pe(g)) { pe_coff_comments(src, n); }
