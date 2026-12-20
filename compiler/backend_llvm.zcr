@@ -7,6 +7,10 @@ include "ir.zcr";
 
 const LL_HEAP_BYTES = 65536;
 const LL_ROT_TMP_MAX = 4096;
+// Functions with at most this many IR instructions are inlined even when the
+// external optimizer runs no early inlining pass (clang -O0). Larger functions
+// receive an inline hint for the normal inliner to weigh.
+const LL_TINY_INLINE_MAX = 16;
 
 fn ll_fail(msg) {
     zcr_eprint("Backend error: ");
@@ -1184,9 +1188,21 @@ fn ll_exported(h, name) {
     return !c_abi(h);
 }
 
+// Count executable IR instructions, ignoring label markers and their text.
+fn ll_inst_count(f) {
+    var n = 0;
+    var x = fn_head(f);
+    while (x != 0) {
+        if (ik(x) != 6) { n = n + 1; }
+        x = i_next(x);
+    }
+    return n;
+}
+
 fn ll_func(g, f) {
     put64(g + 80, 0);
     let mx = ll_maxtmp(f);
+    let nins = ll_inst_count(f);
     ll_rot_prepare(g, f, mx);
     ll_scalar_prepare(g, f, mx);
     put64(g + 144, 1); put64(g + 152, 1);
@@ -1200,7 +1216,10 @@ fn ll_func(g, f) {
         bo_num(g, "i64 %p", i);
         i = i + 1;
     }
-    bo(g, ")"); ll_c_func_open(g, get64(g));
+    bo(g, ")");
+    if (nins <= LL_TINY_INLINE_MAX) { bo(g, " alwaysinline"); }
+    else { bo(g, " inlinehint"); }
+    ll_c_func_open(g, get64(g));
     i = 0;
     while (i < fn_np(f)) {
         bo_num(g, "  %p", i); bo(g, "_s = alloca i64\n");

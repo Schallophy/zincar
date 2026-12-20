@@ -9,6 +9,7 @@ include "lib/live_main.zcr";
 
 const IR_CAP = 3145728;   // compiler/main.zcr is ~2.1 MB of .cas; 2 MiB truncated it
 const OUT_CAP = 65536;
+const LARGE_MACHO_CAP = 10485760;
 
 fn arm_u32(p) i64 { return get64(p) & 0xffffffff; }
 
@@ -102,6 +103,62 @@ fn arm_compile(z1, zas, src, tflag, flag, cas, out, env, buf, cap) i64 {
     return 1;
 }
 
+fn arm_large_macho(st, z1, zas, tflag, scratch, env, native) {
+    let src = alloc(1024);
+    tst_path(src, scratch, "large-macho.zcr");
+    let asm = alloc(1024);
+    tst_path(asm, scratch, "large-macho.s");
+    let exe = alloc(1024);
+    tst_path(exe, scratch, "large-macho.bin");
+    let buf = alloc(LARGE_MACHO_CAP);
+    let av = alloc(4 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    put64(av + 24, 0);
+    if (tst_write_str(src, "fn main() i64 { return 42; }\n", env) != 0) {
+        tst_bad(st, "cannot write large Mach-O fixture");
+        return 0;
+    }
+    let cr = tst_capture(av, env, buf, IR_CAP - 1);
+    if (tst_code(cr) != 0 || tst_len(cr) > IR_CAP - 128) {
+        tst_bad(st, "cannot compile large Mach-O fixture entry");
+        return 0;
+    }
+    // Use a recognized global prefix and ordinary alignment to exceed 8 MiB
+    // of file-backed writable data with a small assembly input.
+    let data = "\n.data\n.g9000:\n  .ascii \"a\"\n  .p2align 23\n.g9001:\n  .ascii \"b\"\n";
+    let n = tst_append(buf, tst_len(cr), data);
+    if (tst_write_n(asm, buf, n, env) != 0) {
+        tst_bad(st, "cannot write large Mach-O assembly");
+        return 0;
+    }
+    put64(av + 0, zas);
+    put64(av + 8, asm);
+    let image = tst_capture(av, env, buf, LARGE_MACHO_CAP - 1);
+    let bytes = tst_len(image);
+    if (tst_code(image) != 0 || bytes <= 8388608 || bytes >= LARGE_MACHO_CAP - 1 ||
+        arm_fixups(buf, bytes, 4) == 0) {
+        tst_bad(st, "Apple Silicon Mach-O did not grow beyond 8 MiB");
+        return 0;
+    }
+    tst_ok(st, "Apple Silicon Mach-O assembles beyond 8 MiB with valid dyld metadata");
+    if (native != 0) {
+        if (tst_write_n(exe, buf, bytes, env) != 0 || tst_chmod_x(exe) != 0) {
+            tst_bad(st, "cannot install large Apple Silicon Mach-O fixture");
+            return 0;
+        }
+        put64(av + 0, exe);
+        put64(av + 8, 0);
+        if (tst_run_quiet(av, env) == 42) {
+            tst_ok(st, "large Apple Silicon Mach-O exits correctly");
+        } else {
+            tst_bad(st, "large Apple Silicon Mach-O did not exit 42");
+        }
+    }
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -167,7 +224,9 @@ fn main(hp, sp) i64 {
     let archb = alloc(256);
     let osn = arm_uname("-s", osb, env);
     let archn = arm_uname("-m", archb, env);
-    if (osn != 6 || archn != 5 || tst_eq(osb, 6, "Darwin", 6) == 0 || tst_eq(archb, 5, "arm64", 5) == 0) {
+    let native = osn == 6 && archn == 5 && tst_eq(osb, 6, "Darwin", 6) == 1 && tst_eq(archb, 5, "arm64", 5) == 1;
+    arm_large_macho(st, z1, zas, tflag, scratch, env, native);
+    if (!native) {
         tst_out("ARM64 native execution SKIP: requires Apple Silicon macOS (this machine ");
         tst_out(osb);
         tst_out("/");
