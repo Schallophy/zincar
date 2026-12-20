@@ -336,11 +336,11 @@ def verify(target, compiler, assembler):
             b'.text\n_start:\n    ret\n.data\nordinary_data:\n    .ascii "'
             + b"a" * data_bytes + b'"\n'
         )
-        arm_info = parse_report(invoke([assembler, arm_data.name, "--target=macos-aarch64",
-                                        "--capacity-report"], cwd=work).stdout, "assembler")
-        if arm_info["data_bytes"] != (data_bytes, 2 * 1024 * 1024):
-            raise ValueError("ordinary ARM data did not reach the existing near-boundary size")
-        print("Assembler output spans: arithmetic and lawful near-limit ARM data", flush=True)
+        arm_info = assembler_usage(assembler, arm_data, "--target=macos-aarch64", work)
+        if (arm_info["data_bytes"] != (data_bytes, None) or
+                arm_info["rodata_bytes"] != (0, None) or arm_info["image_bytes"][1] is not None):
+            raise ValueError("ordinary ARM data was not measured without a fixed image or section cap")
+        print("Assembler output spans: arithmetic and exact measured ARM data", flush=True)
         branch_fits = work / "arm-branch-width.zcr"
         branch_fits.write_bytes((
             'import "../compiler/as_branch.zcr";\n'
