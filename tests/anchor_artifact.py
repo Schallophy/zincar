@@ -219,6 +219,27 @@ class ProducerContextTests(unittest.TestCase):
 
 
 class WindowsBootstrapRoutingTests(unittest.TestCase):
+    def test_windows_artifact_stage_passes_validated_live_module_registry(self):
+        with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
+            work = Path(tmp).resolve()
+            MODE["stage"](work, "windows-x86_64", ROOT)
+            manifest = Path("compiler/main.modules")
+            self.assertEqual((work / manifest).read_bytes(), (ROOT / manifest).read_bytes())
+            worker = runpy.run_path(str(work / "tools/windows_cold.py"))
+            route = worker["run_native_suite"]
+            mods = worker["TOOL_POLICY"]["live_main_module_args"]()
+            names = (work / manifest).read_text(encoding="ascii").splitlines()
+            self.assertEqual(mods, ["--module-source=" + name for name in names])
+            with mock.patch.dict(os.environ, {"COMSPEC": "cmd.exe"}, clear=True), \
+                    mock.patch.object(subprocess, "run") as run:
+                route(work, mods)
+            run.assert_called_once_with(
+                ["cmd.exe", "/d", "/c", r"tests\windows-native.cmd", "--validated-live-modules"],
+                cwd=work, env={"COMSPEC": "cmd.exe", "ZINCAR_TEST_LIVE_RAW_MODULES": " ".join(mods),
+                               "ZINCAR_TEST_LIVE_CLI_MODULES":
+                                   " ".join("--module-source " + name for name in names)},
+                check=True)
+
     # Portable control-flow coverage: stub only host/audit and the native builds.
     # The hosted Windows recovery lane independently runs the real executables.
     def test_public_install_without_artifact_result_publishes_all_tools(self):
