@@ -760,6 +760,18 @@ fn parse_type(p) {
 // The annotation supplies the type and the binding owns the storage.
 // [] fills all elements with zero; [x, y, ...] gives every element in order.
 fn parse_initializer(p, ann) {
+    if (ann == LANG_F128) {
+        let t = tk(p, 0);
+        if (tk_kind(t) == TK_DECIMAL) { return parse_quad_literal(p, t); }
+        let next = tk(p, 1);
+        if (at_op(p, "-") && tk_kind(next) == TK_DECIMAL) {
+            adv(p);
+            let n = parse_quad_literal(p, next);
+            put64(n + 48, get64(n + 48) ^ (1 << 63));
+            return n;
+        }
+    }
+
     if (at_op(p, "[") == 0) { return parse_expr(p); }
     let t = adv(p);
     if (is_named(ann) || (ann & 256) == 0 || (ann >> 9) == 0) {
@@ -1509,6 +1521,8 @@ fn parse_primary(p, bare_cond) {
         base = n;
     } else if (k == TK_F128) {
         base = parse_quad_literal(p, t);
+    } else if (k == TK_DECIMAL) {
+        param_error(p, t, "a decimal literal needs an explicit f128 suffix or f128 binding annotation");
     } else if (k == 2) {                           // string
         adv(p);
         let n = nd_new(p, 14);

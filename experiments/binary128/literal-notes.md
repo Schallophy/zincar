@@ -11,9 +11,20 @@ The decimal portion is limited to 12,000 bytes and the suffix to four
 literal ASCII characters; a trailing identifier character is rejected.
 Ordinary integers fall back to their existing scanner. Range dots are
 not consumed as a literal; hexadecimal integers such as `0x1f128`
-remain integers. Unsuffixed fractional literals are out of scope.
+remain integers. The only unsuffixed form is described below.
 
 The predecessor can compile the expanded driver after replacing opcode and
 register-spelling branches with bounded table lookups. Its exact report
 for the integrated driver is 16,315 labels out of 16,384. No seed, anchor,
 or capacity limit is changed.
+
+## Annotated binding context
+
+A plain decimal can also initialize an explicitly typed local binding:
+`let x: f128 = 1.25` or `var x: f128 = -1.25`. The token must have
+a fractional digit or an exponent to distinguish it from an ordinary
+integer, and the only accepted prefix is one unary minus. The binding
+annotation supplies the type. There is no default unsuffixed floating
+type; apply the suffix elsewhere, including return expressions, nested
+expressions, parentheses, and reassignment. This does not change f64,
+integer and hexadecimal spellings, or range dots.
