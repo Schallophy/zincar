@@ -401,6 +401,31 @@ jobs:
           ZINCAR_INTEL_COLD_MANIFEST: ${{ steps.intel-cold-proof.outputs.manifest_sha256 }}
         run: python -I -B tests/ci_intel_reuse.py strict
 
+      - name: Run native binary128 value and arithmetic cases
+        if: runner.os != 'Windows'
+        working-directory: installed-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          for case in scalar operators test; do
+            output="$RUNNER_TEMP/zincar-binary128-$case"
+            ./bin/zincar build "experiments/binary128/$case.zcr" --safe --opt -o "$output"
+            "$output"
+          done
+
+      - name: Run Windows native binary128 value and arithmetic cases
+        if: runner.os == 'Windows'
+        working-directory: installed-source
+        shell: pwsh
+        run: |
+          foreach ($case in 'scalar', 'operators', 'test') {
+            $output = Join-Path $env:RUNNER_TEMP "zincar-binary128-$case.exe"
+            & .\bin\zincar.cmd build "experiments/binary128/$case.zcr" --safe --opt -o $output
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $output
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
       - name: Versions
         if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source

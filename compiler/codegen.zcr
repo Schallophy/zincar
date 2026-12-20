@@ -608,6 +608,35 @@ fn quad_intrinsic(p, n) {
     return 0;
 }
 
+// The program's +48 word is set only if the canonical standard module is
+// loaded. Do not add an extra expression walk to other compilations.
+fn quad_loaded(g) { return n_extra(get64(g + 208)) != 0; }
+
+fn quad_expr(g, e) {
+    let k = n_kind(e);
+    if (k == 15) {
+        let b = find_var(g, n_name(e), n_namelen(e));
+        return b && get64(b + 40) == LANG_F128;
+    }
+    if (k == 18) {
+        let name = n_name(e);
+        let size = n_namelen(e);
+        if (quad_intrinsic(name, size) == 1) { return 1; }
+        let sig = sig_slot(g, name, size);
+        return sig && fn_ret(get64(sig + 48)) == LANG_F128;
+    }
+    if (k != 16 && k != 17) { return 0; }
+    let mark = (get64(g + 272) + 1) * 2;
+    let saved = n_blob(e);
+    if (saved == mark || saved == mark + 1) { return saved - mark; }
+    var result = 0;
+    let op = op_of(n_name(e), n_namelen(e));
+    if (k == 17) { result = op == 2 && quad_expr(g, n_child(e)); }
+    else { result = fp_arithmetic(op) && (quad_expr(g, n_child(e)) || quad_expr(g, n_kid(e, 1))); }
+    put64(e + 56, mark + result);
+    return result;
+}
+
 fn call_ret_type(g, e) {
     let p = n_name(e);
     let n = n_namelen(e);
@@ -660,10 +689,12 @@ fn expr_type(g, e) {
             let lb = n_kid(e, 1);
             if (n_kind(la) == 14 && n_kind(lb) == 14) { return STR_TYPE; }  // folded string
         }
+        if (quad_loaded(g) && quad_expr(g, e)) { return LANG_F128; }
         if (fp_expr(g, e)) { return LANG_F64; }
         return 4;
     }
     if (k == 17) {
+        if (quad_loaded(g) && quad_expr(g, e)) { return LANG_F128; }
         if (fp_expr(g, e)) {
             return LANG_F64;
         }
@@ -2013,21 +2044,21 @@ fn prepend_label(g, sym) {
 // ---------------------------------------------------------------------------
 
 fn op_of(p, n) {
-    if (name_is(p, n, "+", 1))  { return 1; }
-    if (name_is(p, n, "-", 1))  { return 2; }
-    if (name_is(p, n, "*", 1))  { return 3; }
-    if (name_is(p, n, "/", 1))  { return 4; }
-    if (name_is(p, n, "%", 1))  { return 5; }
-    if (name_is(p, n, "&", 1))  { return 6; }
-    if (name_is(p, n, "|", 1))  { return 7; }
-    if (name_is(p, n, "^", 1))  { return 8; }
-    if (name_is(p, n, "<<", 2)) { return 9; }
-    if (name_is(p, n, ">>", 2)) { return 10; }
-    if (name_is(p, n, "<", 1))  { return 11; }
-    if (name_is(p, n, "<=", 2)) { return 12; }
-    if (name_is(p, n, ">", 1))  { return 13; }
-    if (name_is(p, n, ">=", 2)) { return 14; }
-    if (name_is(p, n, "==", 2)) { return 15; }
+    if (n == 1) {
+        let c = get8(p);
+        let names = "+-*/%&|^<>";
+        let codes = "\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0d";
+        for (var i = 0; i < 10; i = i + 1) {
+            if (get8(names + i) == c) { return get8(codes + i); }
+        }
+    } else if (n == 2) {
+        let packed = get8(p) | (get8(p + 1) << 8);
+        if (packed == 15420) { return 9; }   // <<
+        if (packed == 15934) { return 10; }  // >>
+        if (packed == 15676) { return 12; }  // <=
+        if (packed == 15678) { return 14; }  // >=
+        if (packed == 15677) { return 15; }  // ==
+    }
     return 16;
 }
 
@@ -2041,11 +2072,11 @@ fn op_of(p, n) {
 fn builtin_meta(p, n) {
     let quad = quad_intrinsic(p, n);
     if (quad) { return b2(quad == 1, 8, 4); }
-    if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12) ||
-        name_is(p, n, "f64_to_bits", 11) || name_is(p, n, "i64_from_f64", 12)) { return 4; }
-    if (name_is(p, n, "argv_view", 9) || name_is(p, n, "str_view", 8) ||
+    if (name_is(p, n, "f64_from_bits", 13) | name_is(p, n, "f64_from_i64", 12) |
+        name_is(p, n, "f64_to_bits", 11) | name_is(p, n, "i64_from_f64", 12)) { return 4; }
+    if (name_is(p, n, "argv_view", 9) | name_is(p, n, "str_view", 8) |
         name_is(p, n, "__zcr_arg_text", 14)) { return 4; }
-    if (name_is(p, n, "__zcr_args_snapshot", 19) ||
+    if (name_is(p, n, "__zcr_args_snapshot", 19) |
         name_is(p, n, "__zcr_hosted_envp", 17)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
@@ -3230,6 +3261,7 @@ fn gen_call(g, e, want_dst) {
         g_fail(g, line, "external C calls require unsafe");
     }
     let rt = fn_ret(fnode);
+    if (rt == LANG_F128) { g_fail(g, line, "f128 value needs a typed destination"); }
     if (owned_result_tag(rt) != 0) { g_fail(g, line, "bind an owned byte result with let name = call(...)"); }
     if (is_text_result(rt)) { g_fail(g, line, "consume Result<Text,E> with let name = call(...)?"); }
     if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
@@ -3687,6 +3719,9 @@ fn gen_expr(g, e) {
     if (k == 16) {                       // binary
         let fa = n_kid(e, 0);
         let fb = n_kid(e, 1);
+        if (quad_loaded(g) && (quad_expr(g, fa) || quad_expr(g, fb))) {
+            return quad_compare(g, e, fa, fb);
+        }
         if (fp_expr(g, fa) || fp_expr(g, fb)) {
             let op = op_of(n_name(e), n_namelen(e));
             if (op < 11 || (op == 16 && !name_is(n_name(e), n_namelen(e), "!=", 2))) {
@@ -4544,9 +4579,85 @@ fn quad_from_bits(g, e, line) {
     return slot;
 }
 
+fn quad_runtime(g, n, rt, line) {
+    let sig = sig_slot(g, n, zcr_strlen(n));
+    if (!sig) { g_fail(g, line, "f128 arithmetic requires use std.binary128"); }
+    let decl = get64(sig + 48);
+    if ((n_kind(decl) != 2) | (get64(sig + 40) != 0) | (fn_ret(decl) != rt) |
+        (get64(sig + 16) != 2) | (get64(sig + 24) != 2 + (rt == LANG_F128))) {
+        g_fail(g, line, "invalid standard binary128 runtime signature");
+    }
+    let a = n_child(decl);
+    let b = n_sib(a);
+    if ((n_extra(a) != LANG_F128) | (n_extra(b) != LANG_F128) | n_blob(a) | n_blob(b)) {
+        g_fail(g, line, "invalid standard binary128 runtime parameters");
+    }
+    return get64(sig + 32);
+}
+
+fn quad_args(g, av, bv, slot) {
+    let base = vbump(g, 24);
+    if (slot) {
+        put64(base, as_temp(g, slot));
+        put64(base + 8, as_temp(g, av));
+        put64(base + 16, as_temp(g, bv));
+    } else {
+        put64(base, as_temp(g, av));
+        put64(base + 8, as_temp(g, bv));
+    }
+    return base;
+}
+
+fn quad_compare(g, e, a, b) {
+    let line = n_line(e);
+    let op = op_of(n_name(e), n_namelen(e));
+    if (op < 11 || (op == 16 && !name_is(n_name(e), n_namelen(e), "!=", 2))) {
+        g_fail(g, line, "f128 arithmetic needs a typed destination; only comparisons yield a scalar");
+    }
+    let sym = quad_runtime(g, "std.binary128.qcmp", 4, line);
+    let av = gen_record(g, a, LANG_F128);
+    let bv = gen_record(g, b, LANG_F128);
+    let tmp = new_tmp(g);
+    emit_call(g, tmp, sym, quad_args(g, av, bv, 0), 2);
+    let c = vnew(g, 1, tmp);
+    let z = vnew(g, 0, 0);
+    if (op == 13) { return own_bin(g, 15, c, vnew(g, 0, 1)); }
+    if (op == 14) {
+        return own_bin(g, 6, own_bin(g, 14, c, z), own_bin(g, 12, c, vnew(g, 0, 1)));
+    }
+    return own_bin(g, op, c, z);
+}
+
+fn quad_arithmetic(g, e, line) {
+    if (n_kind(e) == 17) {
+        let a = gen_record(g, n_child(e), LANG_F128);
+        let out = record_slot(g, 16);
+        emit_store(g, out, 0, own_bin(g, 8, enum_word(g, a, 0), vnew(g, 0, 1 << 63)), 8);
+        emit_store(g, out, 8, enum_word(g, a, 8), 8);
+        return out;
+    }
+    let op = op_of(n_name(e), n_namelen(e));
+    var name = "std.binary128.qadd";
+    if (op == 2) { name = "std.binary128.qsub"; }
+    if (op == 3) { name = "std.binary128.qmul"; }
+    if (op == 4) { name = "std.binary128.qdiv"; }
+    let sym = quad_runtime(g, name, LANG_F128, line);
+    let a = gen_record(g, n_child(e), LANG_F128);
+    let b = gen_record(g, n_kid(e, 1), LANG_F128);
+    let out = record_slot(g, 16);
+    emit_call(g, -1, sym, quad_args(g, a, b, out), 3);
+    return out;
+}
+
 fn gen_record(g, e, tc) {
     let line = n_line(e);
-    if (expr_type(g, e) != tc) { g_fail(g, line, "record type mismatch"); }
+    if (expr_type(g, e) != tc) {
+        if (tc == LANG_F128) { g_fail(g, line, "expected f128; arithmetic requires use std.binary128"); }
+        g_fail(g, line, "record type mismatch");
+    }
+    if (tc == LANG_F128 && (n_kind(e) == 16 || n_kind(e) == 17)) {
+        return quad_arithmetic(g, e, line);
+    }
     if (n_kind(e) == 15) {
         let b = lookup(g, n_name(e), n_namelen(e), line);
         reject_active_borrow(g, b, line);
@@ -5359,6 +5470,7 @@ fn gen_program(g, prog) {
         f = n_sib(f);
     }
 
+    put64(prog + 48, sig_slot(g, "std.binary128.qadd", 18) != 0);
     if (c_abi(GH(g)) && c_exports(GH(g)) == 0) {
         g_fail(g, n_line(n_child(prog)), "C ABI requires at least one export");
     }

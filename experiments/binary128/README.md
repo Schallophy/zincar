@@ -1,34 +1,50 @@
-# Software binary128 experiment
+# Experimental binary128 values
 
-This is an arithmetic experiment for a future first-class `f128`; it does
-not register a type or change the compiler, standard library, or bootstrap.
-The experimental API carries IEEE binary128 interchange bits in two `u64`
-words (high word first), and can round arithmetic without a native 128-bit
-floating-point ABI or any external runtime dependency.
+The standalone Zincar front end recognizes the IEEE binary128 `f128`
+type in locals, ordinary nongeneric parameters, and returns. The internal
+layout is two words, high then low, totaling 16 bytes. Ordinary calls
+copy the value instead of borrowing it. This is not a C ABI spelling.
 
-Addition, subtraction, multiplication, and division round to nearest, ties
-to even, with signed zero and gradual underflow. Invalid operations return
-a canonical quiet NaN; arithmetic does not preserve NaN payloads or provide
-floating-point exception flags. Bit transport preserves all 128 input
-bits. Comparison returns -1, 0, or 1 for ordered values, and 2 for NaN.
-The shift/add and restoring-division loops are reference algorithms rather
-than throughput targets.
+```zincar
+use std.binary128
 
-Run the small, exact regression from the checkout's root:
+fn step(x: f128, delta: f128) f128 {
+    return x + delta
+}
 
-```sh
-./bin/zincar build experiments/binary128/test.zcr --safe --opt -o ./binary128-test
-./binary128-test
+fn main() i64 {
+    let hi: u64 = 4611404543450677248
+    let lo: u64 = 0
+    let one: f128 = f128_from_bits(hi, lo)
+    let two = step(one, one)
+    if two > one { return 0; }
+    return 1
+}
 ```
 
-The assertions distinguish the adjacent binary128 numbers at 1 (which
-collapse to the same binary64 value), check both tie-to-even directions,
-and cover signed zero, overflow, subnormals, infinities, and NaN.
+The opt-in import links the Zincar arithmetic runtime. Its four binary
+operations round to nearest, ties to even, with signed zero and gradual
+underflow. Ordered comparisons, including equality, are false for NaN;
+inequality is true. Arithmetic uses a canonical quiet NaN and does not
+expose exception flags. Bit transport preserves all bits: construct from
+two `u64` words with `f128_from_bits`, or read them with `f128_high_bits`
+and `f128_low_bits`. There is no implicit conversion from integers or
+other floats. This prototype does not add new textual IR operations.
 
-For first-class support, use a distinct scalar type with explicit 16-byte
-layout and a defined internal calling convention. Lower operations to the
-integer runtime first so native, LLVM, and interpreter paths can share the
-same rounding semantics. Do not infer C ABI compatibility from a word
-pair or from the spelling `long double`. Literal parsing must round from
-the source text directly to binary128; converting through binary64 loses
-precision before the program executes.
+Decimal source literals, C ABI use, pointers, record fields, arrays,
+generics, and globals with `f128` are not supported. Do not construct
+decimal literals by widening from binary64.
+
+Compile and run the standalone tests from the checkout's root:
+
+```sh
+for case in scalar operators test; do
+    ./bin/zincar build "experiments/binary128/$case.zcr" --safe --opt -o "./binary128-$case"
+    "./binary128-$case"
+done
+```
+
+These tests distinguish adjacent binary128 numbers at 1 that collapse
+to the same binary64 number. They exercise copy and call semantics,
+comparison against NaN, both directions of ties-to-even, signed zero,
+overflow, and subnormals.

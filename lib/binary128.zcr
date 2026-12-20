@@ -255,3 +255,19 @@ pub fn div(a: self::Bits, b: self::Bits) self::Bits {
     let sticky: u64 = n.hi != 0 || n.lo != 0;
     return self::rounded(s, exp, self::bits(q.hi, q.lo | sticky));
 }
+
+// Compiler runtime entry points. Their f128 signatures match the normal
+// two-word value transport. No operation in this module needs float IR.
+fn unpack(x: f128) self::Bits {
+    return self::bits(f128_high_bits(x), f128_low_bits(x));
+}
+
+fn pack(x: self::Bits) f128 {
+    return f128_from_bits(x.hi, x.lo);
+}
+
+fn qadd(a: f128, b: f128) f128 { return self::pack(self::add(self::unpack(a), self::unpack(b))); }
+fn qsub(a: f128, b: f128) f128 { return self::pack(self::sub(self::unpack(a), self::unpack(b))); }
+fn qmul(a: f128, b: f128) f128 { return self::pack(self::mul(self::unpack(a), self::unpack(b))); }
+fn qdiv(a: f128, b: f128) f128 { return self::pack(self::div(self::unpack(a), self::unpack(b))); }
+fn qcmp(a: f128, b: f128) i64 { return self::compare(self::unpack(a), self::unpack(b)); }

@@ -26,17 +26,16 @@ fn sd_eq(a, b, n) { return zcr_strncmp(a, b, n) == 0; }
 
 // Stable std IDs; Option and Result also stamp compiler carrier identity.
 fn sd_std_atom(p, n) {
-    if (n == 6 && sd_eq(p, "option", 6)) { return 1; }
-    if (n == 6 && sd_eq(p, "result", 6)) { return 2; }
-    if (n == 2 && sd_eq(p, "io", 2)) { return 3; }
-    if (n == 4 && sd_eq(p, "args", 4)) { return 4; }
-    if (n == 4 && sd_eq(p, "lock", 4)) { return 5; }
-    if (n == 4 && sd_eq(p, "time", 4)) { return 6; }
-    if (n == 4 && sd_eq(p, "json", 4)) { return 7; }
-    if (n == 7 && sd_eq(p, "process", 7)) { return 8; }
-    if (n == 6 && sd_eq(p, "base64", 6)) { return 10; }
-    if (n == 7 && sd_eq(p, "percent", 7)) { return 11; }
-    if (n == 3 && sd_eq(p, "net", 3)) { return 12; }
+    // Packed length, stable ID, name. Zero length terminates the table.
+    let table = "\x06\x01option\x06\x02result\x02\x03io\x04\x04args\x04\x05lock\x04\x06time\x04\x07json\x07\x08process\x06\x0abase64\x07\x0bpercent\x03\x0cnet\x09\x0dbinary128\x00";
+    var pos = 0;
+    while (get8(table + pos) != 0) {
+        let width = get8(table + pos);
+        if (width == n && sd_eq(p, table + pos + 2, n)) {
+            return get8(table + pos + 1);
+        }
+        pos = pos + width + 2;
+    }
     return 0 - 1;
 }
 
@@ -171,12 +170,7 @@ fn sd_win_trim(dst, cwd, n, len) {
 fn sd_std_path(dst, cwd, root, tag, windows) {
     if (root == 0) { return 0 - 1; }
     let n = zcr_strlen(root);
-    if (n == 0 || n + 11 >= SD_PATH || (get8(root) != 47 && !(windows && sd_win_anchor(root, n) > 0))) { return 0 - 1; }
-    let raw = alloc(SD_PATH);
-    zcr_memcpy(raw, root, n);
-    var off = n;
-    let last = get8(raw + off - 1);
-    if (last != 47 && !(windows && last == 92)) { put8(raw + off, 47); off = off + 1; }
+    if (n == 0 || n >= SD_PATH || (get8(root) != 47 && !(windows && sd_win_anchor(root, n) > 0))) { return 0 - 1; }
     var name = "option.zcr";
     if (tag == 2) { name = "result.zcr"; }
     if (tag == 3) { name = "stdio.zcr"; }
@@ -188,7 +182,15 @@ fn sd_std_path(dst, cwd, root, tag, windows) {
     if (tag == 10) { name = "base64.zcr"; }
     if (tag == 11) { name = "percent.zcr"; }
     if (tag == 12) { name = "net.zcr"; }
+    if (tag == 13) { name = "binary128.zcr"; }
     let bytes = zcr_strlen(name);
+    // Reserve a separator and a terminator before copying either component.
+    if (n + 1 + bytes >= SD_PATH) { return -1; }
+    let raw = alloc(SD_PATH);
+    zcr_memcpy(raw, root, n);
+    var off = n;
+    let last = get8(raw + off - 1);
+    if (last != 47 && !(windows && last == 92)) { put8(raw + off, 47); off = off + 1; }
     zcr_memcpy(raw + off, name, bytes);
     if (windows) { return sd_win_path(dst, cwd, raw, -1, raw, off + bytes); }
     return sd_path(dst, cwd, raw, -1, raw, off + bytes);
