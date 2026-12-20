@@ -6,19 +6,23 @@ fn docs_capture_file(argv, env, out, cap, path) i64 {
 }
 
 fn docs_sample_tree(scratch, env, out) i64 {
-    let files = alloc(4 * 8);
+    let files = alloc(8 * 8);
     put64(files, "lib/stdio.zcr");
     put64(files + 8, "lib/sliceio.zcr");
     put64(files + 16, "rt/zcr.zcr");
     put64(files + 24, "rt/str.zcr");
+    put64(files + 32, "lib/args.zcr");
+    put64(files + 40, "lib/time.zcr");
+    put64(files + 48, "lib/time_clock.zcr");
+    put64(files + 56, "lib/time_wall_clock.zcr");
     let changed = alloc(8192);
     let path = alloc(1024);
-    for (var i = 0; i < 4; i = i + 1) {
+    for (var i = 0; i < 8; i = i + 1) {
         let source = get64(files + i * 8);
         tst_path(path, scratch, source);
         if (tst_mkdir_parent(path) != 0) { return 1; }
-        let n = tst_read(source, out, 8192);
-        if (n < 0 || n >= 8192) { return 1; }
+        let n = tst_read(source, out, 32768);
+        if (n < 0 || n >= 32768) { return 1; }
         if (i == 0) {
             let old = "Append one LF; preserve any existing newline.";
             let new = "Append one line feed without removing existing ones.";
@@ -69,6 +73,8 @@ fn docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st) i64 {
     let ast = alloc(1024);
     let embed = alloc(1024);
     let index = alloc(1024);
+    let args_index = alloc(1024);
+    let time_index = alloc(1024);
     let catalog = alloc(1024);
     let module = alloc(1024);
     let viewer = alloc(1024);
@@ -78,6 +84,8 @@ fn docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st) i64 {
     tst_path(ast, scratch, "doc-ast");
     tst_path(embed, scratch, "doc-embed");
     tst_path(index, scratch, "doc.index");
+    tst_path(args_index, scratch, "args.index");
+    tst_path(time_index, scratch, "time.index");
     tst_path(catalog, scratch, "doc-catalog.tsv");
     tst_path(module, scratch, "doc_pages.zcr");
     tst_path(viewer, scratch, "doc-viewer");
@@ -90,15 +98,15 @@ fn docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st) i64 {
     let checked = alloc(65536);
     let sh1 = alloc(65536);
     let sh2 = alloc(65536);
-    let av = alloc(8 * 8);
+    let av = alloc(20 * 8);
     let locale_env = alloc(16);
     put64(locale_env, "PATH=");
     put64(locale_env + 8, 0);
     let module_flag = alloc(1050);
     tst_cat(module_flag, "--module-source=", module);
-    let rows = "std.io::println\tAppend one LF; preserve any existing newline. Return 0 or a negative I/O error.\\n\tSynthetic fresh description.\\nSecond line.\\n\nstd.io::eprintln\tEarlier English prose.\\n\tSynthetic stale description.\\n\nstd.io::write_all\tWrite the entire byte view. Return the byte count or a negative error.\\n\tAnother fresh description.\\n\n";
+    let rows = "std.io::println\tAppend one LF; preserve any existing newline. Return 0 or a negative I/O error.\\n\tSynthetic fresh description.\\nSecond line.\\n\nstd.io::eprintln\tEarlier English prose.\\n\tSynthetic stale description.\\n\nstd.io::write_all\tWrite the entire byte view. Return the byte count or a negative error.\\n\tAnother fresh description.\\n\nstd.args::count\tIncludes argv[0] when present. No startup address enters this API.\\n\tSynthetic args count.\\n\nstd.args::get\tEarlier args prose.\\n\tSynthetic stale args prose.\\n\nstd.time::Duration\tA nonnegative span in nanoseconds, or an error code. See `zincar-doc time-guide` for examples.\\n\tSynthetic duration type description.\\n\nstd.time::Timestamp\tPredecessor timestamp prose.\\n\tSynthetic stale timestamp type description.\\n\n";
     let doc_input = alloc(1024);
-    tst_path(doc_input, root, "tools/doc-io-api.zcr");
+    tst_path(doc_input, root, "tools/doc-stdlib-api.zcr");
     if (tst_mkdir(empty) != 0 || docs_sample_tree(copied, env, checked) != 0 ||
         docs_build_options(z1, zas, "compiler/astdump.zcr", target, stdlib, ast, env, 0, 0, 0) != 0 ||
         docs_build(z1, zas, "tools/doc-embed.zcr", target, stdlib, embed, env) != 0) {
@@ -119,6 +127,30 @@ fn docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st) i64 {
     }
     let english_signatures = docs_signatures(english, tst_len(en), sh1);
 
+    let args_english = alloc(65536);
+    put64(av + 24, "args");
+    let args_en = tst_capture(av, env, args_english, 65536);
+    if (tst_code(args_en) != 0 || tst_len(args_en) <= 0 || tst_len(args_en) >= 65536) {
+        tst_bad(st, "read independent English std.args API output from the parser");
+        return 0;
+    }
+    let args_sig = alloc(65536);
+    let args_sig_len = docs_signatures(args_english, tst_len(args_en), args_sig);
+
+    let time_english = alloc(65536);
+    put64(av + 24, "time");
+    let time_en = tst_capture(av, env, time_english, 65536);
+    if (tst_code(time_en) != 0 || tst_len(time_en) <= 0 || tst_len(time_en) >= 65536 ||
+        tst_find(time_english, tst_len(time_en), "pub struct Timestamp { seconds: i64, nanoseconds: i64 }") < 0 ||
+        tst_find(time_english, tst_len(time_en), "pub enum TimestampFormat { Written(i64), Need(i64), Error(i64) }") < 0 ||
+        tst_find(time_english, tst_len(time_en), "std.time_clock::") >= 0 ||
+        tst_find(time_english, tst_len(time_en), "std.time::timestamp_valid") >= 0) {
+        tst_bad(st, "read resolved public std.time types without leaking private helpers");
+        return 0;
+    }
+    let time_sig = alloc(65536);
+    let time_sig_len = docs_signatures(time_english, tst_len(time_en), time_sig);
+
     for (var variant = 0; variant < 2; variant = variant + 1) {
         put64(av, ast);
         put64(av + 8, doc_input);
@@ -132,16 +164,38 @@ fn docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st) i64 {
             tst_bad(st, "extract real source API records and write the temporary translation catalog");
             return 0;
         }
+        put64(av + 24, "args");
+        if (docs_capture_file(av, env, generated, 131072, args_index) != 0) {
+            tst_bad(st, "extract actual std.args API records");
+            return 0;
+        }
+        put64(av + 24, "time");
+        if (docs_capture_file(av, env, generated, 131072, time_index) != 0) {
+            tst_bad(st, "extract actual std.time API records");
+            return 0;
+        }
         put64(av, embed);
-        put64(av + 8, index);
-        put64(av + 16, "zz-TEST");
-        put64(av + 24, catalog);
-        put64(av + 32, "intro");
-        put64(av + 40, "docs/quickstart.md");
-        put64(av + 48, 0);
+        put64(av + 8, "zz-TEST");
+        put64(av + 16, catalog);
+        put64(av + 24, "--api");
+        put64(av + 32, "std.io");
+        put64(av + 40, index);
+        put64(av + 48, "--api");
+        put64(av + 56, "std.args");
+        put64(av + 64, args_index);
+        put64(av + 72, "--api");
+        put64(av + 80, "std.time");
+        put64(av + 88, time_index);
+        put64(av + 96, "--page");
+        put64(av + 104, "intro");
+        put64(av + 112, "docs/quickstart.md");
+        put64(av + 120, "--page");
+        put64(av + 128, "time-guide");
+        put64(av + 136, "spec/time.md");
+        put64(av + 144, 0);
         if (docs_capture_file(av, env, generated, 131072, module) != 0 ||
             docs_build_options(z1, zas, "tools/doc.zcr", target, stdlib, viewer, env, "--safe", module_flag, "--module-source=tools/doc_cli.zcr") != 0 ||
-            tst_rm(catalog) != 0 || tst_rm(index) != 0 || tst_rm(module) != 0) {
+            tst_rm(catalog) != 0 || tst_rm(index) != 0 || tst_rm(args_index) != 0 || tst_rm(time_index) != 0 || tst_rm(module) != 0) {
             tst_bad(st, "compile offline viewer and remove all intermediate doc resources");
             return 0;
         }
@@ -153,6 +207,50 @@ fn docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st) i64 {
             tst_find(localized, tst_len(fresh), "Write text and one LF to standard error.") < 0 ||
             tst_find(localized, tst_len(fresh), "Read up to the length of the buffer.") < 0) {
             tst_bad(st, "offline viewer keeps exact source signatures and per-entry stale and missing fallback");
+            return 0;
+        }
+        let args_default = docs_page(av, viewer, empty, locale_env, checked, 0, "std.args");
+        if (tst_code(args_default) != 0 ||
+            !tst_eq(checked, tst_len(args_default), args_english, tst_len(args_en))) {
+            tst_bad(st, "std.args defaults to exact current English");
+            return 0;
+        }
+        let args_localized = docs_page(av, viewer, empty, locale_env, checked, "zz-TEST", "std.args");
+        if (tst_code(args_localized) != 0 ||
+            !tst_eq(args_sig, args_sig_len, sh2, docs_signatures(checked, tst_len(args_localized), sh2)) ||
+            tst_find(checked, tst_len(args_localized), "Synthetic args count.\n") < 0 ||
+            tst_find(checked, tst_len(args_localized), "Synthetic stale args prose.") >= 0 ||
+            tst_find(checked, tst_len(args_localized), "Returns a borrowed process-lifetime string; null if index is out of range.") < 0) {
+            tst_bad(st, "std.args has independent translation fallback and exact signatures");
+            return 0;
+        }
+        let time_default = docs_page(av, viewer, empty, locale_env, checked, 0, "std.time");
+        if (tst_code(time_default) != 0 ||
+            !tst_eq(checked, tst_len(time_default), time_english, tst_len(time_en))) {
+            tst_bad(st, "std.time defaults to exact resolved declarations and English");
+            return 0;
+        }
+        let time_localized = docs_page(av, viewer, empty, locale_env, checked, "zz-TEST", "std.time");
+        if (tst_code(time_localized) != 0 ||
+            !tst_eq(time_sig, time_sig_len, sh2, docs_signatures(checked, tst_len(time_localized), sh2)) ||
+            tst_find(checked, tst_len(time_localized), "Synthetic duration type description.\n") < 0 ||
+            tst_find(checked, tst_len(time_localized), "Synthetic stale timestamp type description.") >= 0 ||
+            tst_find(checked, tst_len(time_localized), "Absolute time is separate from monotonic Instant.") < 0 ||
+            tst_find(checked, tst_len(time_localized), "A monotonic clock reading, or an error code.") < 0) {
+            tst_bad(st, "std.time keeps exact types with fresh, stale and missing prose fallback");
+            return 0;
+        }
+        let guide = docs_page(av, viewer, empty, locale_env, checked, "zz-TEST", "time-guide");
+        let guide_n = tst_read("spec/time.md", generated, 65536);
+        if (tst_code(guide) != 0 || guide_n <= 0 || !tst_eq(checked, tst_len(guide), generated, guide_n)) {
+            tst_bad(st, "offline time guide is the same checked example source");
+            return 0;
+        }
+        let topics = docs_page(av, viewer, empty, locale_env, checked, 0, "--list");
+        let expected_topics = "Topics:\n  std.io\n  std.args\n  std.time\n  intro\n  time-guide\n";
+        if (tst_code(topics) != 0 ||
+            !tst_eq(checked, tst_len(topics), expected_topics, zcr_strlen(expected_topics))) {
+            tst_bad(st, "module and quickstart topics share the same listing");
             return 0;
         }
         if (variant == 0) {

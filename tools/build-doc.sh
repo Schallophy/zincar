@@ -42,14 +42,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 ./bin/zincar build compiler/astdump.zcr --raw --stack=compiler -o "$work/zincar-ast"
-"$work/zincar-ast" tools/doc-io-api.zcr --public-api-records io "$(pwd -P)/lib" > "$work/stdio.index"
 ./bin/zincar build tools/doc-embed.zcr -o "$work/doc-embed"
-"$work/doc-embed" "$work/stdio.index" "$locale" "$catalog" \
-    intro docs/quickstart.md \
-    reference spec/v0.md \
-    stdlib spec/stdlib.md \
-    script docs/jit-run.md \
-    platform spec/platform.md > "$work/doc_pages.zcr"
+./tools/doc-catalog.sh "$work/zincar-ast" "$work/doc-embed" "$locale" "$catalog" "$work" > "$work/doc_pages.zcr"
 ./bin/zincar build tools/doc.zcr --module-source tools/doc_cli.zcr --module-source "$work/doc_pages.zcr" -o "$work/zincar-doc"
 ./bin/zincar build tools/doc-publish.zcr -o "$work/doc-publish"
 # Publish by rename on the destination filesystem. A failed build or copy

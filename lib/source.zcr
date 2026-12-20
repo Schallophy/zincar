@@ -24,20 +24,48 @@ const SD_SEGMENTS = 512;
 
 fn sd_eq(a, b, n) { return zcr_strncmp(a, b, n) == 0; }
 
-// Stable std IDs; Option and Result also stamp compiler carrier identity.
+// One ordered, iterable std registry. The first byte is the stable ID, then
+// the public atom and source path are NUL-terminated. IDs 1 and 2 stamp the
+// compiler's Option/Result carrier identity; ID 9 intentionally remains unused.
+fn sd_std_row(ordinal) {
+    if (ordinal == 0) { return "\x01option\0option.zcr"; }
+    if (ordinal == 1) { return "\x02result\0result.zcr"; }
+    if (ordinal == 2) { return "\x03io\0stdio.zcr"; }
+    if (ordinal == 3) { return "\x04args\0args.zcr"; }
+    if (ordinal == 4) { return "\x05lock\0lock.zcr"; }
+    if (ordinal == 5) { return "\x06time\0time.zcr"; }
+    if (ordinal == 6) { return "\x07json\0json.zcr"; }
+    if (ordinal == 7) { return "\x08process\0process.zcr"; }
+    if (ordinal == 8) { return "\x0abase64\0base64.zcr"; }
+    if (ordinal == 9) { return "\x0bpercent\0percent.zcr"; }
+    if (ordinal == 10) { return "\x0cnet\0net.zcr"; }
+    return 0;
+}
+
+fn sd_std_file(row) {
+    return row + 2 + zcr_strlen(row + 1);
+}
+
 fn sd_std_atom(p, n) {
-    if (n == 6 && sd_eq(p, "option", 6)) { return 1; }
-    if (n == 6 && sd_eq(p, "result", 6)) { return 2; }
-    if (n == 2 && sd_eq(p, "io", 2)) { return 3; }
-    if (n == 4 && sd_eq(p, "args", 4)) { return 4; }
-    if (n == 4 && sd_eq(p, "lock", 4)) { return 5; }
-    if (n == 4 && sd_eq(p, "time", 4)) { return 6; }
-    if (n == 4 && sd_eq(p, "json", 4)) { return 7; }
-    if (n == 7 && sd_eq(p, "process", 7)) { return 8; }
-    if (n == 6 && sd_eq(p, "base64", 6)) { return 10; }
-    if (n == 7 && sd_eq(p, "percent", 7)) { return 11; }
-    if (n == 3 && sd_eq(p, "net", 3)) { return 12; }
-    return 0 - 1;
+    var ordinal = 0;
+    var row = sd_std_row(ordinal);
+    while (row != 0) {
+        if (n == zcr_strlen(row + 1) && sd_eq(p, row + 1, n)) { return get8(row); }
+        ordinal = ordinal + 1;
+        row = sd_std_row(ordinal);
+    }
+    return -1;
+}
+
+fn sd_std_record(tag) {
+    var ordinal = 0;
+    var row = sd_std_row(ordinal);
+    while (row != 0) {
+        if (get8(row) == tag) { return row; }
+        ordinal = ordinal + 1;
+        row = sd_std_row(ordinal);
+    }
+    return 0;
 }
 
 // Quoted import/include operands still reserve only the colon prefix.
@@ -171,24 +199,16 @@ fn sd_win_trim(dst, cwd, n, len) {
 fn sd_std_path(dst, cwd, root, tag, windows) {
     if (root == 0) { return 0 - 1; }
     let n = zcr_strlen(root);
-    if (n == 0 || n + 11 >= SD_PATH || (get8(root) != 47 && !(windows && sd_win_anchor(root, n) > 0))) { return 0 - 1; }
+    let row = sd_std_record(tag);
+    if (row == 0) { return -1; }
+    let name = sd_std_file(row);
+    let bytes = zcr_strlen(name);
+    if (n == 0 || n + bytes + 1 >= SD_PATH || (get8(root) != 47 && !(windows && sd_win_anchor(root, n) > 0))) { return 0 - 1; }
     let raw = alloc(SD_PATH);
     zcr_memcpy(raw, root, n);
     var off = n;
     let last = get8(raw + off - 1);
     if (last != 47 && !(windows && last == 92)) { put8(raw + off, 47); off = off + 1; }
-    var name = "option.zcr";
-    if (tag == 2) { name = "result.zcr"; }
-    if (tag == 3) { name = "stdio.zcr"; }
-    if (tag == 4) { name = "args.zcr"; }
-    if (tag == 5) { name = "lock.zcr"; }
-    if (tag == 6) { name = "time.zcr"; }
-    if (tag == 7) { name = "json.zcr"; }
-    if (tag == 8) { name = "process.zcr"; }
-    if (tag == 10) { name = "base64.zcr"; }
-    if (tag == 11) { name = "percent.zcr"; }
-    if (tag == 12) { name = "net.zcr"; }
-    let bytes = zcr_strlen(name);
     zcr_memcpy(raw + off, name, bytes);
     if (windows) { return sd_win_path(dst, cwd, raw, -1, raw, off + bytes); }
     return sd_path(dst, cwd, raw, -1, raw, off + bytes);

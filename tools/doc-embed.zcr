@@ -41,7 +41,7 @@ fn emit_page(path: str) i64 {
 }
 
 fn topic_byte(b: i64) bool {
-    return (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46
+    return (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95
 }
 
 fn valid_topic(topic: scoped []u8) bool {
@@ -131,13 +131,16 @@ fn emit_description(key: scoped []u8, english: scoped []u8, catalog: scoped []u8
     return emit_chunk("\n")
 }
 
-fn emit_api(data: scoped []u8, catalog: scoped []u8) i64 {
+fn emit_api(data: scoped []u8, topic: scoped []u8, catalog: scoped []u8) i64 {
     let header = api_field(data, 0, 30)
     if header == len(data) || emit_chunk(data[0..header]) != 0 { return 1; }
     var at = header + 1
+    if at == len(data) { return emit_chunk("No public declarations.\n"); }
     while at < len(data) {
         let key = api_field(data, at, 30)
-        if key == len(data) { return 1; }
+        if key == len(data) || key - at <= len(topic) + 2 { return 1; }
+        if !same_bytes(data[at..at + len(topic)], topic) ||
+           data[at + len(topic)] != 58 || data[at + len(topic) + 1] != 58 { return 1; }
         let sig = api_field(data, key + 1, 30)
         if sig == len(data) { return 1; }
         let desc = api_field(data, sig + 1, 30)
@@ -163,44 +166,60 @@ fn read_file(bytes: mut owned_bytes, path: str) i64 {
 }
 
 
-fn emit_index(path: str, catalog_path: str, with_catalog: bool) i64 {
+fn emit_index(path: str, topic: scoped []u8, catalog: scoped []u8) i64 {
     let data = owned_bytes()
-    let catalog = owned_bytes()
     if read_file(mut data, path) != 0 { return 1; }
-    if with_catalog && read_file(mut catalog, catalog_path) != 0 { return 1; }
-    return emit_api(bytes_view(data), bytes_view(catalog))
+    return emit_api(bytes_view(data), topic, catalog)
+}
+
+fn emit_topic(topic: scoped []u8, locale: scoped []u8, catalog: scoped []u8, path: str, api: bool) i64 {
+    if emit_text("    if self::same(topic, \"") != 0 { return 1; }
+    if emit(topic) != 0 { return 1; }
+    if emit_text("\") {\n") != 0 { return 1; }
+    if api {
+        if emit_text("        let localized = self::same(locale, \"") != 0 { return 1; }
+        if emit(locale) != 0 { return 1; }
+        if emit_text("\") && !self::same(locale, \"en\")\n") != 0 { return 1; }
+        if emit_index(path, topic, catalog) != 0 { return 1; }
+    } else {
+        if emit_page(path) != 0 { return 1; }
+    }
+    return emit_text("        return 0\n    }\n")
 }
 
 fn main() i64 {
     let argc = args::count()
-    let locale = args::get(2)
-    if argc < 6 || argc % 2 != 0 { return 2; }
+    if argc < 6 || (argc - 3) % 3 != 0 { return 2; }
+    let locale = args::get(1)
     if !valid_locale(str_view(locale)) { return 2; }
-    if emit_text("module doc_pages\nuse std.io\n\nfn write_page(bytes: scoped []u8) i64 {\n    if io::write_all(io::STDOUT, bytes) != len(bytes) { return 1; }\n    return 0\n}\n\nfn same(a: scoped []u8, b: scoped []u8) bool {\n    if len(a) != len(b) { return false; }\n    for (var i = 0; i < len(a); i = i + 1) {\n        if a[i] != b[i] { return false; }\n    }\n    return true\n}\n\npub fn show(topic: scoped []u8, locale: scoped []u8) i64 {\n") != 0 { return 1; }
-    if emit_text("    if self::same(topic, \"std.io\") {\n        let localized = self::same(locale, \"") != 0 { return 1; }
-    if emit(str_view(locale)) != 0 { return 1; }
-    if emit_text("\") && !self::same(locale, \"en\")\n") != 0 { return 1; }
-    let catalog = args::get(3)
-    let with_catalog = !same_bytes(str_view(catalog), "")
-    if emit_index(args::get(1), catalog, with_catalog) != 0 {
-        io::eprintln("cannot embed API records or localization catalog")
+    let catalog_path = args::get(2)
+    let catalog = owned_bytes()
+    if !same_bytes(str_view(catalog_path), "") && read_file(mut catalog, catalog_path) != 0 {
+        io::eprintln("cannot read documentation localization catalog")
         return 1
     }
-    if emit_text("        return 0\n    }\n") != 0 { return 1; }
-    for (var i = 4; i < argc; i = i + 2) {
-        let topic = args::get(i)
+
+    // One typed topic registry controls generation and the visible topic list.
+    if emit_text("module doc_pages\nuse std.io\n\nfn write_page(bytes: scoped []u8) i64 {\n    if io::write_all(io::STDOUT, bytes) != len(bytes) { return 1; }\n    return 0\n}\n\nfn same(a: scoped []u8, b: scoped []u8) bool {\n    if len(a) != len(b) { return false; }\n    for (var i = 0; i < len(a); i = i + 1) {\n        if a[i] != b[i] { return false; }\n    }\n    return true\n}\n\npub fn show(topic: scoped []u8, locale: scoped []u8) i64 {\n") != 0 { return 1; }
+    for (var i = 3; i < argc; i = i + 3) {
+        let kind = args::get(i)
+        let topic = args::get(i + 1)
+        let api = same_bytes(str_view(kind), "--api")
+        if !api && !same_bytes(str_view(kind), "--page") { return 2; }
         if !valid_topic(str_view(topic)) { return 2; }
-        if emit_text("    if self::same(topic, \"") != 0 { return 1; }
-        if emit(str_view(topic)) != 0 { return 1; }
-        if emit_text("\") {\n") != 0 { return 1; }
-        if emit_page(args::get(i + 1)) != 0 {
-            io::eprintln("cannot embed documentation resource")
+        for (var j = 4; j < i; j = j + 3) {
+            if same_bytes(str_view(args::get(j)), str_view(topic)) {
+                io::eprintln("duplicate documentation topic")
+                return 2
+            }
+        }
+        if emit_topic(str_view(topic), str_view(locale), bytes_view(catalog), args::get(i + 2), api) != 0 {
+            io::eprintln("cannot embed documentation topic or localization catalog")
             return 1
         }
-        if emit_text("        return 0\n    }\n") != 0 { return 1; }
     }
-    if emit_text("    return 2\n}\n\npub fn topics() i64 {\n    return self::write_page(\"Topics:\\n  std.io\\n") != 0 { return 1; }
-    for (var i = 4; i < argc; i = i + 2) {
+    if emit_text("    return 2\n}\n\npub fn topics() i64 {\n    return self::write_page(\"Topics:\\n") != 0 { return 1; }
+    for (var i = 4; i < argc; i = i + 3) {
         let topic = args::get(i)
         if emit_text("  ") != 0 { return 1; }
         if emit(str_view(topic)) != 0 { return 1; }

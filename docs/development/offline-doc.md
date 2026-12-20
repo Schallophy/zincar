@@ -16,14 +16,19 @@ launch a pager, or write files at runtime; it prints the original Markdown
 to stdout. An unknown topic returns exit status 2 with guidance on stderr.
 A command name resembling a path is just an unknown topic.
 
-Keep the Markdown in the original documentation files. The catalog in
-`tools/build-doc.sh` only maps topic names to those files; regenerate
+Keep the Markdown in the original documentation files. The guide mappings in
+`tools/doc-catalog.sh` point to those files; regenerate
 after modifying the source documentation.
 
-The `std.io` topic is generated with the real module resolver and parser.
-It lists the current public function signatures with adjacent source
-`///` descriptions. It does not yet list constants or other modules.
-Each entry has a stable qualified heading such as `std.io::println`.
+The compiler registry supplies every `std.<module>` topic in registry order.
+The real loader and parser extract public functions, records, enums, constants
+and globals. Adjacent `///` text is used as English prose when present; an
+undocumented declaration still has a signature. Authored guides such as
+`time-guide` are separate topics. The dotted import and legacy quoted
+`std:` spelling refer to the same registry row, not duplicate topics.
+Entries use the canonical `std.<module>::<symbol>` heading, independent
+of the spelling of the source path or any legacy import alias. Use the
+module topic to read its declarations, and the guide topic for examples.
 
 The builder uses the existing source compiler launcher. To install the native
 viewer into an existing directory on PATH, run:
@@ -48,7 +53,7 @@ binary in a separate working directory, with no compiler or Python in PATH.
 
 `./tools/build-doc.sh LOCALE CATALOG` embeds one optional locale alongside
 English. The standalone viewer uses English unless invoked with
-`zincar-doc --locale LOCALE std.io`. Markdown guide pages and CLI diagnostics
+`zincar-doc --locale LOCALE std.args` or the corresponding `std.io` lookup. Markdown guide pages and CLI diagnostics
 remain English in this prototype.
 
 A UTF-8 catalog is a tab-separated file with one row per entry: canonical
