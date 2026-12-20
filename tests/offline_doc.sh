@@ -52,9 +52,11 @@ fi
 {
     printf '%s\t%s\t%s\n' 'std.io::println' 'Append one LF; preserve any existing newline. Return 0 or a negative I/O error.\n' 'Synthetic fresh description.\nSecond line.\n'
     printf '%s\t%s\t%s\n' 'std.io::eprintln' 'Earlier English prose.\n' 'Synthetic stale description.\n'
+    printf '%s\t%s\t%s\n' 'std.io::write_all' 'Write the entire byte view. Return the byte count or a negative error.\n' 'Another fresh description.\n'
 } > "$work/catalog.tsv"
 "$repo/tools/build-doc.sh" zz-TEST "$work/catalog.tsv"
 cp "$repo/.build/zincar-doc" "$work/bin/zincar-doc"
+cp "$work/catalog.tsv" "$work/mutation-catalog.tsv"
 rm "$work/catalog.tsv"
 (
     cd "$work/empty"
@@ -76,7 +78,7 @@ grep -Fx 'Second line.' "$work/localized"
 if grep -F 'Synthetic stale description.' "$work/localized"; then exit 1; fi
 if grep -F 'Append one LF; preserve any existing newline.' "$work/localized"; then exit 1; fi
 grep -Fx 'Write text and one LF to standard error. Return zero or a negative error.' "$work/localized"
-grep -Fx 'Write the entire byte view. Return the byte count or a negative error.' "$work/localized"
+grep -Fx 'Read up to the length of the buffer. Return the byte count, zero at EOF, or a negative error.' "$work/localized"
 grep -E '^## |^pub ' "$work/stdio" > "$work/english-signatures"
 grep -E '^## |^pub ' "$work/localized" > "$work/localized-signatures"
 cmp "$work/english-signatures" "$work/localized-signatures"
@@ -90,3 +92,25 @@ if test "$(uname -s)" = Darwin && test -x /usr/bin/sandbox-exec; then
     /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny file-write*)(deny network*)' \
         "$work/bin/zincar-doc" --locale zz-TEST std.io | cmp "$work/localized" -
 fi
+
+# Rebuild only the catalog-linked page from a changed source tree, without
+# editing the checkout. Only the changed item's previously fresh text expires.
+mkdir "$work/mutated"
+cp -R "$repo/lib" "$repo/rt" "$work/mutated"
+sed 's/Append one LF; preserve any existing newline\./Append one line feed without removing existing ones./' \
+    "$repo/lib/stdio.zcr" > "$work/mutated/lib/stdio.zcr"
+"$work/zincar-ast" "$repo/tools/doc-io-api.zcr" --public-api-records io "$work/mutated/lib" > "$work/mutated.index"
+"$repo/bin/zincar" build "$repo/tools/doc-embed.zcr" -o "$work/doc-embed"
+"$work/doc-embed" "$work/mutated.index" zz-TEST "$work/mutation-catalog.tsv" \
+    intro "$repo/docs/quickstart.md" > "$work/doc_pages.zcr"
+"$repo/bin/zincar" build "$repo/tools/doc.zcr" --module-source "$work/doc_pages.zcr" -o "$work/bin/zincar-doc"
+(
+    cd "$work/empty"
+    PATH="$work/bin" zincar-doc --locale zz-TEST std.io > "$work/mutated-localized"
+)
+grep -Fx 'Append one line feed without removing existing ones. Return 0 or a negative I/O error.' "$work/mutated-localized"
+grep -Fx 'Another fresh description.' "$work/mutated-localized"
+grep -Fx 'Read up to the length of the buffer. Return the byte count, zero at EOF, or a negative error.' "$work/mutated-localized"
+if grep -F 'Synthetic fresh description.' "$work/mutated-localized"; then exit 1; fi
+grep -E '^## |^pub ' "$work/mutated-localized" > "$work/mutated-signatures"
+cmp "$work/english-signatures" "$work/mutated-signatures"
