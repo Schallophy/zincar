@@ -112,6 +112,13 @@ Key implementation points:
 - **Evaluation order and side effects.** Clang's sequenced AST is lowered to
   temporaries so side effects stay in C order, including compound assignment,
   `++`/`--` and pointer updates.
+- **Generated source readability.** A signed decimal literal widened to
+  signed 64 bits is emitted directly, and a comparison used as a condition
+  needs no extra nonzero check. When a C `for` condition needs no preparatory
+  statements, it is emitted as a conditional `while`. A `continue` targeting
+  that loop still runs the C update. Discarded compound-assignment results
+  need no temporary for an ordinary signed 64-bit local; value-producing
+  assignments and narrowing keep their existing conversions.
 - **Memcpy to locals.** Small `memcpy(&scalar, src, N)` copies into a local
   scalar are emitted as explicit byte assembly in target endianness, avoiding
   a stack `alloc` and per-call copy loop; the unused local allocation is then

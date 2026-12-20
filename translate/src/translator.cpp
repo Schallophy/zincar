@@ -1294,21 +1294,10 @@ void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream&
     // natural code shape and avoid an unused result temporary.
     if (auto* bo = dyn_cast<BinaryOperator>(ex)) {
         if (bo->isAssignmentOp()) {
-            std::vector<std::string> pre;
-            // Evaluate lvalue and rhs; assignment result unused.
-            std::string lhsType = "";
-            // emitAssign handles simple statement form via pre + final assignment.
-            // For statements, build inline assignment directly for readability.
             if (isa<CompoundAssignOperator>(bo)) {
-                // Delegate to generic expression path then emit pre/result.
-                Val v = emitExpr(e, pre);
-                for (const auto& p : pre) {
-                    // pre entries may be multi-line blocks; indent them.
-                    out << p << "\n";
-                }
-                if (!v.noCode && !v.code.empty()) {
-                    // The assignment already happened in pre; discard value.
-                }
+                std::vector<std::string> pre;
+                emitExpr(ex, pre, true);
+                for (const auto& p : pre) out << p << "\n";
                 return;
             }
             const Expr* lhs = bo->getLHS();
@@ -1510,37 +1499,20 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
         const Expr* cond = fs->getCond();
         const Expr* inc = fs->getInc();
         loopStack.push_back({fs, inc, inc != nullptr});
-        out << indent(d2) << "while (1) {\n";
+        std::vector<std::string> cpre;
+        std::string test = cond ? emitCondition(cond, cpre) : "1";
+        // When nothing must run before the test, use a direct while condition.
+        // The loop stack still emits the C update before a targeting continue.
+        out << indent(d2) << "while (" << (cpre.empty() ? test : "1") << ") {\n";
         int d3 = d2 + 1;
-        if (cond) {
-            std::vector<std::string> cpre;
-            std::string c = emitCondition(cond, cpre);
+        if (!cpre.empty()) {
             for (const auto& p : cpre) out << p << "\n";
-            out << indent(d3) << "if ((" << c << ") == 0) { break; }\n";
+            out << indent(d3) << "if ((" << test << ") == 0) { break; }\n";
         }
         if (auto* b = dyn_cast<CompoundStmt>(fs->getBody())) {
             for (const Stmt* ch : b->body()) emitStmt(ch, d3, out);
         } else emitStmt(fs->getBody(), d3, out);
-        if (inc) {
-            // Increment as a statement at loop tail.
-            if (auto* bo = dyn_cast<BinaryOperator>(inc->IgnoreParenImpCasts())) {
-                if (bo->isAssignmentOp()) {
-                    std::vector<std::string> dummy;
-                    // Emit as expression statement through a local buffer.
-                    std::ostringstream tmp;
-                    emitExprStatement(inc, d3, tmp);
-                    out << tmp.str();
-                } else {
-                    std::ostringstream tmp;
-                    emitExprStatement(inc, d3, tmp);
-                    out << tmp.str();
-                }
-            } else {
-                std::ostringstream tmp;
-                emitExprStatement(inc, d3, tmp);
-                out << tmp.str();
-            }
-        }
+        if (inc) emitExprStatement(inc, d3, out);
         out << indent(d2) << "}\n";
         loopStack.pop_back();
         out << ind << "}\n";
