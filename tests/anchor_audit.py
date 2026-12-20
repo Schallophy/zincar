@@ -57,6 +57,11 @@ class AnchorInventory(unittest.TestCase):
             AUDIT["append_new"](self.root)
 
     def test_append_uses_exact_prefix_and_detects_unlisted_dir(self):
+        for reserved in ("root", "stages", "anchors", "legacy"):
+            (self.root / "bootstrap" / reserved).mkdir()
+        self.assertEqual(AUDIT["verify"](self.root), self.original)
+        for reserved in ("root", "stages", "anchors", "legacy"):
+            (self.root / "bootstrap" / reserved).rmdir()
         new = "2099.12.31-deadbee"
         dest = self.root / "bootstrap" / new
         prev = self.root / "bootstrap" / self.original[-1]["name"] / "src"
