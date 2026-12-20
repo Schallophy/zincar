@@ -1,0 +1,75 @@
+// Extract one named, top-level ```zincar doctest=NAME Markdown block.
+// This command only extracts source. It never executes a documentation block.
+use std.args
+use std.io
+
+fn equal(a: scoped []u8, b: scoped []u8) bool {
+    if len(a) != len(b) { return false; }
+    for i in 0..len(a) {
+        if a[i] != b[i] { return false; }
+    }
+    return true
+}
+
+fn error(message: str) i64 {
+    io::eprintln(message);
+    return 1
+}
+
+fn emit(doc: scoped []u8, name: scoped []u8) i64 {
+    let marker: []u8 = "```zincar doctest=";
+    var pos = 0;
+    var fenced = false;
+    var selected = false;
+    var start = -1;
+    var end = -1;
+    while pos < len(doc) {
+        let line_start = pos;
+        while (pos < len(doc) && doc[pos] != 10) { pos = pos + 1; }
+        var line_end = pos;
+        if (line_end > line_start && doc[line_end - 1] == 13) { line_end = line_end - 1; }
+        let width = line_end - line_start;
+        if (pos < len(doc)) { pos = pos + 1; }
+        if fenced {
+            if equal(doc[line_start..line_end], "```") {
+                if selected { end = line_start; }
+                selected = false;
+                fenced = false
+            }
+        } else if (width >= 3 && equal(doc[line_start..line_start + 3], "```")) {
+            fenced = true;
+            if (width >= len(marker) && equal(doc[line_start..line_start + len(marker)], marker) &&
+                equal(doc[line_start + len(marker)..line_end], name)) {
+                if start >= 0 { return error("doc example: duplicate name"); }
+                selected = true;
+                start = pos
+            }
+        }
+    }
+    if start < 0 { return error("doc example: not found"); }
+    if end < 0 { return error("doc example: unclosed fence"); }
+    if io::write_all(io::STDOUT, doc[start..end]) != end - start {
+        return error("doc example: output failed")
+    }
+    return 0
+}
+
+fn main() i64 {
+    if (args::count() != 3 || args::get(2) == "") {
+        io::eprintln("usage: doc-example MARKDOWN NAME");
+        return 2
+    }
+    let file = file_open_read(args::get(1));
+    if file_status(file) < 0 { return error("doc example: cannot open Markdown"); }
+    let content = owned_bytes();
+    var chunk: [4096]u8 = [];
+    while 1 {
+        let n = file_read(file, view_mut(chunk));
+        if n < 0 { return error("doc example: read failed"); }
+        if n == 0 { break; }
+        if bytes_append(content, chunk[0..n]) != 0 {
+            return error("doc example: could not buffer Markdown")
+        }
+    }
+    return emit(bytes_view(content), argv_view(2));
+}

@@ -14,16 +14,20 @@ git rev-parse HEAD
 ```
 
 Keep the printed commit ID if you want someone else to reproduce your build.
-Create `first.zcr` in this directory with the following contents:
+Create `first.zcr` in this directory. The file is a complete program:
 
-```text
+```zincar doctest=hello
+use std.io
+
 fn main() i64 {
-    return 42;
+    if io::println("Hello, Zincar!") != 0 { return 1; }
+    return 0
 }
 ```
 
-This program prints nothing. Its exit status is 42, deliberately, to show
-that the resulting native executable actually ran.
+`use std.io` makes the standard input/output module available, and
+`main` is where the program starts. A successful run prints one line
+and returns exit status 0.
 
 ### Linux x86-64 and macOS
 
@@ -32,11 +36,10 @@ Run these commands from a POSIX shell:
 ```sh
 python3 tools/bootstrap.py --install
 ./bin/zincar build first.zcr -o first
-./first; echo "$?"
+./first
 ```
 
-For programs that should report success, return `0` instead. On Apple Silicon
-macOS and Linux x86-64, `./bin/zincar run first.zcr` runs a single file through
+On Apple Silicon macOS and Linux x86-64, `./bin/zincar run first.zcr` runs a single file through
 the installed native JIT without creating a cache or executable. Use
 `./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
 display usage, use `./bin/zincar --help`. See [the installed JIT contract](jit-run.md).
@@ -80,13 +83,14 @@ scopes small. Prefer `--raw` only when deliberately running legacy code.
 
 `let` prevents rebinding. For a local record such as `Point { x: 1 }`,
 `let copy = point;` copies the record's value; a `let` record's fields
-cannot be assigned. By contrast, fixed array bindings share storage on
-assignment, and a slice copies the view, not its elements. For example:
+cannot be assigned. A fixed array owns its elements; a slice holds a view
+of those elements rather than copying them. To modify elements through
+a view, begin with a writable array and use `view_mut`. For example:
 
 ```zincar
-let bytes: [1]u8 = [65];
-let shared = bytes;
-shared[0] = 66; // bytes[0] is now 66
+var bytes: [1]u8 = [65];
+let view = view_mut(bytes);
+view[0] = 66; // bytes[0] is now 66
 ```
 
 For checked `?` propagation, use `use std.option;` or
@@ -95,7 +99,7 @@ declared by your own module still works with explicit `match`; it does not
 enable `?`. The [language spec](../spec/v0.md#checked-early-return-bindings)
 explains which functions and bindings support propagation.
 
-For command-line arguments, import `std:args` and use `args::count()`
+For command-line arguments, write `use std.args` and use `args::count()`
 and `args::get(index)`; index 0 is the program name when present. You
 do not need an unsafe startup-address reader in an ordinary program.
 An out-of-range index returns null. See the
@@ -130,6 +134,10 @@ On Linux and macOS you can use `./bin/zincar check file.zcr` to check a
 program without writing an executable.
 
 ## Tests and upgrades
+
+Run `./bin/zincar test docs` on POSIX to check this page. The native
+extractor reads the named Markdown fence; the test compiles that exact
+source in checked mode and asserts its output and exit status.
 
 - **Linux/macOS:** `python3 tools/bootstrap.py --install` builds and installs
 the compiler, assembler and the installed script tools on Linux x86-64
