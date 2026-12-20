@@ -215,3 +215,63 @@ fn docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st) i64 {
     }
     return 0;
 }
+
+// Exercise the installer publisher directly so a directory can occupy the
+// target after the shell's earlier check, without a timing-dependent race.
+fn docs_publish(z1, zas, target, stdlib, scratch, env, st) i64 {
+    let publisher = alloc(1024);
+    let staged = alloc(1024);
+    let destination = alloc(1024);
+    let protected = alloc(1024);
+    let sandbox = alloc(1024);
+    let nested = alloc(1024);
+    let out = alloc(256);
+    let av = alloc(4 * 8);
+    tst_path(publisher, scratch, "doc-publish");
+    tst_path(staged, scratch, "staged-doc");
+    tst_path(destination, scratch, "published-doc");
+    tst_path(protected, scratch, "directory-occupant");
+    tst_path(sandbox, scratch, "redirected-doc");
+    tst_path(nested, protected, "staged-doc");
+    if (docs_build(z1, zas, "tools/doc-publish.zcr", target, stdlib, publisher, env) != 0 ||
+        tst_mkdir(protected) != 0 || tst_write_str(staged, "new", env) != 0 ||
+        tst_write_str(destination, "old", env) != 0) {
+        tst_bad(st, "prepare native exact-path docs publisher");
+        return 0;
+    }
+    put64(av, publisher);
+    put64(av + 8, staged);
+    put64(av + 16, protected);
+    put64(av + 24, 0);
+    let fail = tst_capture_all(av, env, out, 256);
+    if (tst_code(fail) != 1 || tst_read(staged, out, 256) != 3 ||
+        !tst_eq(out, 3, "new", 3) || sys_access(nested, 0) == 0) {
+        tst_bad(st, "a destination directory cannot consume the staged file");
+        return 0;
+    }
+    put64(av + 16, destination);
+    if (tst_capture_all(av, env, out, 256) != 0 || sys_access(staged, 0) == 0 ||
+        tst_read(destination, out, 256) != 3 || !tst_eq(out, 3, "new", 3)) {
+        tst_bad(st, "exact publish replaces an existing regular file");
+        return 0;
+    }
+    let ln = alloc(5 * 8);
+    put64(ln, "/bin/ln");
+    put64(ln + 8, "-s");
+    put64(ln + 16, protected);
+    put64(ln + 24, sandbox);
+    put64(ln + 32, 0);
+    if (tst_run(ln, env) != 0 || tst_write_str(staged, "again", env) != 0) {
+        tst_bad(st, "prepare symlink to an unrelated directory");
+        return 0;
+    }
+    put64(av + 16, sandbox);
+    if (tst_capture_all(av, env, out, 256) != 0 || sys_access(staged, 0) == 0 ||
+        tst_read(sandbox, out, 256) != 5 || !tst_eq(out, 5, "again", 5) ||
+        sys_access(nested, 0) == 0) {
+        tst_bad(st, "exact publish replaces a symlink without following it into a directory");
+        return 0;
+    }
+    tst_ok(st, "docs publisher replaces the exact path and never moves a file into a directory");
+    return 0;
+}

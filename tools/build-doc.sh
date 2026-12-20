@@ -51,10 +51,11 @@ trap 'exit 1' HUP INT TERM
     script docs/jit-run.md \
     platform spec/platform.md > "$work/doc_pages.zcr"
 ./bin/zincar build tools/doc.zcr --module-source tools/doc_cli.zcr --module-source "$work/doc_pages.zcr" -o "$work/zincar-doc"
+./bin/zincar build tools/doc-publish.zcr -o "$work/doc-publish"
 # Publish by rename on the destination filesystem. A failed build or copy
 # does not replace the previous executable.
 staged=$(mktemp "$install_dir/.zincar-doc.XXXXXX")
 cp "$work/zincar-doc" "$staged"
 chmod 755 "$staged"
-mv -f "$staged" "$install_dir/zincar-doc"
+"$work/doc-publish" "$staged" "$install_dir/zincar-doc"
 staged=
