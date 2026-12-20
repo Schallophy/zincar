@@ -15,16 +15,88 @@ include "modules.zcr";
 // Entry point
 // ---------------------------------------------------------------------------
 
+// This mode consumes the parsed AST and the existing module resolver's
+// visibility marker. Source spans preserve the actual signature spelling.
+fn api_write_comments(p, source, address) {
+    var at = address;
+    while (at > source && get8(at - 1) != 10) { at = at - 1; }
+    let last = at;
+    while (at > source) {
+        var prev = at - 1;
+        while (prev > source && get8(prev - 1) != 10) { prev = prev - 1; }
+        var text = prev;
+        while (text < at && (get8(text) == 32 || get8(text) == 9)) { text = text + 1; }
+        if (at - text < 4 || zcr_strncmp(text, "///", 3) != 0) { break; }
+        at = prev;
+    }
+    while (at < last) {
+        while (at < last && (get8(at) == 32 || get8(at) == 9)) { at = at + 1; }
+        at = at + 3;
+        if (get8(at) == 32) { at = at + 1; }
+        let line = at;
+        while (at < last && get8(at) != 10) { at = at + 1; }
+        onb(p, line, at - line);
+        ob(p, "\n");
+        at = at + 1;
+    }
+    return 0;
+}
+
+fn api_dump(p, prog, source, module_name) {
+    ob(p, "# Public function signatures\n\n");
+    var shown = 0;
+    let ml = zcr_strlen(module_name);
+    var i = 1;
+    var node = get64(prog + 32);
+    while (node != 0) {
+        let kind = get64(node);
+        if (kind == 2 || kind == FN_TEMPLATE) {
+            let name = get64(node + 16);
+            while (i < p_ntok(p) && tk_ptr(mod_token(p, i)) != name) { i = i + 1; }
+            if (i >= p_ntok(p)) { return 1; }
+            let token = mod_token(p, i);
+            if ((get64(token + 48) & 255) == 2 && get64(node + 24) > 5 + ml && zcr_strncmp(name + 4, module_name, ml) == 0 && get8(name + 4 + ml) == 46) {
+                var start_i = i - 1;
+                if (start_i > 0 && mod_kw(mod_token(p, start_i - 1), "unsafe")) { start_i = start_i - 1; }
+                let first = tk_ptr(mod_token(p, start_i));
+                var end_i = i + 1;
+                while (end_i < p_ntok(p) && !mod_op(mod_token(p, end_i), "{")) { end_i = end_i + 1; }
+                if (end_i >= p_ntok(p)) { return 1; }
+                var last = tk_ptr(mod_token(p, end_i));
+                while (last > first && get8(last - 1) <= 32) { last = last - 1; }
+                if (last <= first || first < source) { return 1; }
+                ob(p, "## std.");
+                ob(p, module_name);
+                ob(p, "::");
+                onb(p, name + 5 + ml, get64(node + 24) - 5 - ml);
+                ob(p, "\n\n```zincar\npub ");
+                shown = shown + 1;
+                onb(p, first, last - first);
+                ob(p, "\n```\n\n");
+                api_write_comments(p, source, first);
+                ob(p, "\n");
+            }
+        }
+        node = get64(node + 40);
+    }
+    return shown == 0;
+}
+
 fn main(heap, sp) {
     if (zcr_argc(sp) < 2) {
-        w("Usage: zincar-ast <file.zcr> [--expanded|--source-tree]\n");
+        w("Usage: zincar-ast <file.zcr> [--expanded|--source-tree|--public-api]\n");
         return 2;
     }
     let file = zcr_argv(sp, 1);
 
     // Raw and --expanded keep the single-file format used by parser fixtures.
     // --source-tree keeps the loader's path and import map through parsing.
-    let tree = zcr_argc(sp) > 2 && zcr_strcmp(zcr_argv(sp, 2), "--source-tree") == 0;
+    let api = zcr_argc(sp) > 2 && zcr_strcmp(zcr_argv(sp, 2), "--public-api") == 0;
+    let tree = api || (zcr_argc(sp) > 2 && zcr_strcmp(zcr_argv(sp, 2), "--source-tree") == 0);
+    if (api && zcr_argc(sp) != 5) {
+        zcr_eprintln("Usage: zincar-ast FILE --public-api MODULE ABSOLUTE_LIB_DIR");
+        return 2;
+    }
     var l = 0;
     var map = 0;
     var source = 0;
@@ -33,6 +105,10 @@ fn main(heap, sp) {
     if (tree) {
         l = alloc(LD_STATE);
         ld_init(l, alloc(LD_ARENA));
+        if (api) {
+            ld_setkeep(l, 1);
+            put64(l + LD_STD_ROOT, zcr_argv(sp, 4));
+        }
         if (sd_win_host(zcr_argv(sp, 0))) { put64(l + LD_WINDOWS, 1); }
         ld_load(l, file);
         src = get64(l);
@@ -84,8 +160,15 @@ fn main(heap, sp) {
         mod_resolve(ir, p, map);
     }
     let prog = parse_program(p, 0);
-    ast_dump(p, prog, 0);
-    ob(p, "\n");
+    if (api) {
+        if (api_dump(p, prog, src, zcr_argv(sp, 3))) {
+            zcr_eprintln("zincar-ast: cannot map public signatures to source");
+            return 1;
+        }
+    } else {
+        ast_dump(p, prog, 0);
+        ob(p, "\n");
+    }
     oflush(p);
     ast_release(p);
     lx_release(h);
