@@ -15,6 +15,7 @@
 // CLI only: the temporary probe source includes project files, but no module is imported.
 
 include "lib/suite.zcr";
+include "lib/live_main.zcr";
 
 const CC_CAP = 8388608;   // compiler stdout (.cas)
 const AS_CAP = 4194304;   // assembler stdout (the executable image)
@@ -460,8 +461,13 @@ fn main(hp, sp) i64 {
 
     let zir = alloc(1024);
     ra_path(zir, scratch, "compiler", ".ir");
-    let zav = alloc(5 * 8);
-    ra_argv(z1, "compiler/main.zcr", "--emit=ir", 0, tflag, zav);
+    let zav = alloc((5 + LIVE_MAIN_MODULE_MAX) * 8);
+    let main_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+    let first = ra_argv(z1, "compiler/main.zcr", "--emit=ir", 0, tflag, zav);
+    if (live_main_modules(zav, first, main_flags) == 0) {
+        tst_bad(st, "invalid live compiler module list");
+        return tst_summary(st, "S10B");
+    }
     let zr = ra_cap(zav, env, irbuf, IR_CAP - 1, eb, ER_CAP - 1, stat);
     if (tst_code(zr) != 0) {
         ra_bad_detail(st, "compiler", ": its own IR generation failed", eb, get64(stat));

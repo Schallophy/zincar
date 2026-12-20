@@ -3,6 +3,7 @@ from pathlib import Path
 from math import prod
 import re
 import subprocess
+import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER_STACK = "--stack=compiler"
@@ -14,9 +15,10 @@ def live_main_module_args(*, absolute=False):
     """The explicit source registry for the live compiler entry only."""
     source = LIVE_MAIN_MODULES.read_bytes().decode("ascii").replace("\r\n", "\n")
     names = source.split("\n")[:-1]
-    if (not source.endswith("\n") or not 1 <= len(names) <= 16
+    # Mirror the live compiler's INC_MAX and PATH_MAX, not a recipe-specific ceiling.
+    if (not source.endswith("\n") or not 1 <= len(names) <= 512
             or len(names) != len(set(names))
-            or any(len(name) > 127 or not re.fullmatch(r"compiler/[a-z0-9_]+\.zcr", name)
+            or any(len(name) >= 1024 or not re.fullmatch(r"compiler/[a-z0-9_]+\.zcr", name)
                    or not (ROOT / name).is_file() for name in names)):
         raise ValueError("invalid live compiler module list: compiler/main.modules")
     return ["--module-source=" + (str(ROOT / name) if absolute else name)
@@ -70,5 +72,10 @@ def tool_stack_args(compiler, target_flag, *, wrapped, live=False):
 
 
 if __name__ == "__main__":
-    # The POSIX kit builder already uses the current public CLI.
-    print(LIVE_COMPILER_STACK)
+    if sys.argv[1:] == ["--live-main-module-args"]:
+        print("\n".join(live_main_module_args()))
+    elif len(sys.argv) == 1:
+        # The POSIX kit builder already uses the current public CLI.
+        print(LIVE_COMPILER_STACK)
+    else:
+        sys.exit("usage: tool_policy.py [--live-main-module-args]")

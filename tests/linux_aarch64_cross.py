@@ -9,6 +9,7 @@ import platform
 import runpy
 import struct
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -81,9 +82,12 @@ def package(directory):
         assert b"svc #0\n" in text and b"@PAGE" not in text and b":lo12:" in text
         if name == "opt":
             (directory / "opt.s").write_bytes(text)
+    modules = run(sys.executable, "-I", "-B", "tools/tool_policy.py",
+                  "--live-main-module-args").decode("ascii").splitlines()
     for name, source in (("zincar1", "compiler/main.zcr"),
                          ("zincar-as", "compiler/as.zcr"), ("mkexe", "tools/mkexe.zcr")):
-        run(CLI, "build", source, TARGET, "--raw", "--stack=compiler", "-o", directory / name)
+        extra = modules if source == "compiler/main.zcr" else ()
+        run(CLI, "build", source, TARGET, "--raw", "--stack=compiler", *extra, "-o", directory / name)
 
     # Match the generated getcwd instruction to its actual on-disk opcode.
     # Earlier the register-only decoder encoded this as an unallocated word.

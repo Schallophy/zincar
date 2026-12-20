@@ -16,6 +16,7 @@
 // without trying to force the historical compiler to build live syntax or limits.
 
 include "lib/suite.zcr";
+include "lib/live_main.zcr";
 include "lib/arm64_bridge.zcr";
 
 const CAP = 4194304;
@@ -235,7 +236,7 @@ fn main(hp, sp) i64 {
     let stats = alloc(8);
     put64(stats, 0);
 
-    let av = alloc(10 * 8);
+    let av = alloc((10 + LIVE_MAIN_MODULE_MAX) * 8);
 
     tst_out("[1/5] Seed: cc/ can compile seed/ (Python's sole obligation)\n");
     if (sys_access("seed", 0) != 0) {
@@ -397,7 +398,8 @@ fn main(hp, sp) i64 {
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    if (tst_output(av, env, c2cas) != 0) {
+    let main_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+    if (live_main_modules(av, 4, main_flags) == 0 || tst_output(av, env, c2cas) != 0) {
         tst_bad(st, "zincar1 cannot compile compiler/main.zcr");
         return tst_summary(st, "S10");
     }
@@ -413,7 +415,7 @@ fn main(hp, sp) i64 {
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    if (tst_output(av, env, c3cas) != 0) {
+    if (live_main_modules(av, 4, main_flags) == 0 || tst_output(av, env, c3cas) != 0) {
         tst_bad(st, "zincar2 cannot compile compiler/main.zcr");
         return tst_summary(st, "S10");
     }

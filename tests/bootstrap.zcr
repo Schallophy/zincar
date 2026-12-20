@@ -11,6 +11,7 @@
 //   3. zincar3 builds and runs fib (55), scalar widths (42) and a payload enum (42).
 
 include "lib/suite.zcr";
+include "lib/live_main.zcr";
 include "lib/arm64_bridge.zcr";
 include "../compiler/limits.zcr";
 
@@ -93,56 +94,9 @@ fn boot_build(label, av, tool, src, tflag, out, exec, env, buf, cap) i64 {
     return boot_build_with(label, av, tool, src, tflag, 0, out, exec, env, buf, cap);
 }
 
-// Read the same explicit list as the host launcher. This only supplies
-// current compiler builds; historical anchors retain their original argv.
-const BOOT_MAIN_MODULE_MAX = 16;
-const BOOT_MAIN_MODULE_LINE = 127;
-
-fn boot_main_modules(av, flags) i64 {
-    let path = "compiler/main.modules";
-    let buf = alloc(BOOT_MAIN_MODULE_MAX * (BOOT_MAIN_MODULE_LINE + 2) + 1);
-    let max = BOOT_MAIN_MODULE_MAX * (BOOT_MAIN_MODULE_LINE + 2);
-    let bytes = tst_read(path, buf, max + 1);
-    if (bytes <= 0 || bytes > max || get8(buf + bytes - 1) != 10) { return 0; }
-    var count = 0;
-    var start = 0;
-    while (start < bytes) {
-        if (count == BOOT_MAIN_MODULE_MAX) { return 0; }
-        var end = start;
-        while (get8(buf + end) != 10) { end = end + 1; }
-        let next = end + 1;
-        if (end > start && get8(buf + end - 1) == 13) { end = end - 1; }
-        let n = end - start;
-        if (n < 14 || n > BOOT_MAIN_MODULE_LINE ||
-            zcr_strncmp(buf + start, "compiler/", 9) != 0 ||
-            zcr_strncmp(buf + end - 4, ".zcr", 4) != 0) { return 0; }
-        var i = start + 9;
-        while (i < end - 4) {
-            let c = get8(buf + i);
-            if ((c < 97 || c > 122) && (c < 48 || c > 57) && c != 95) { return 0; }
-            i = i + 1;
-        }
-        let flag = flags + count * (16 + BOOT_MAIN_MODULE_LINE + 1);
-        zcr_memcpy(flag, "--module-source=", 16);
-        zcr_memcpy(flag + 16, buf + start, n);
-        put8(flag + 16 + n, 0);
-        if (sys_access(flag + 16, 0) != 0) { return 0; }
-        var earlier = 0;
-        while (earlier < count) {
-            if (zcr_strcmp(flag, get64(av + (earlier + 4) * 8)) == 0) { return 0; }
-            earlier = earlier + 1;
-        }
-        put64(av + (count + 4) * 8, flag);
-        count = count + 1;
-        start = next;
-    }
-    put64(av + (count + 4) * 8, 0);
-    return count;
-}
-
 fn boot_build_live_main(label, av, tool, tflag, flag, out, env, buf, cap) i64 {
-    let flags = alloc(BOOT_MAIN_MODULE_MAX * (16 + BOOT_MAIN_MODULE_LINE + 1));
-    if (boot_main_modules(av, flags) == 0) {
+    let flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+    if (live_main_modules(av, 4, flags) == 0) {
         tst_out("invalid live compiler module list: compiler/main.modules\n");
         return 1;
     }
@@ -364,7 +318,7 @@ fn main(hp, sp) i64 {
     tst_path(z3, dir, "zincar3");
 
     let pyav = alloc(8 * 8);
-    let cav = alloc((5 + BOOT_MAIN_MODULE_MAX) * 8);
+    let cav = alloc((5 + LIVE_MAIN_MODULE_MAX) * 8);
     let aav = alloc(4 * 8);
     let hav = alloc(4 * 8);
     let rmav = alloc(4 * 8);

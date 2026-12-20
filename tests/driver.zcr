@@ -9,6 +9,7 @@
 //      all three binaries identical.
 
 include "lib/suite.zcr";
+include "lib/live_main.zcr";
 
 const IR_CAP = 3145728;
 const CAP = 524288; // current public edition (see spec/v0.md §7.4)
@@ -256,7 +257,7 @@ fn main(hp, sp) i64 {
     let irpath = alloc(1024);
     let gold = alloc(1024);
     let basep = alloc(256);
-    let av = alloc(6 * 8);
+    let av = alloc((6 + LIVE_MAIN_MODULE_MAX) * 8);
 
     tst_out("[2/6] Artifacts: standard .s against golden and native assembly (linux-x86_64)\n");
     let image = alloc(1024);
@@ -697,12 +698,13 @@ fn main(hp, sp) i64 {
     tst_path(fib, scratch, "fib");
 
     var gen_ok = 1;
+    let main_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
     put64(av + 0, z1);
     put64(av + 8, "compiler/main.zcr");
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    if (tst_output(av, env, z2cas) != 0) { gen_ok = 0; }
+    if (live_main_modules(av, 4, main_flags) == 0 || tst_output(av, env, z2cas) != 0) { gen_ok = 0; }
     if (gen_ok == 1) {
         put64(av + 0, zas);
         put64(av + 8, z2cas);
@@ -716,7 +718,7 @@ fn main(hp, sp) i64 {
         put64(av + 16, tflag);
         put64(av + 24, "--stack=compiler");
         put64(av + 32, 0);
-        if (tst_output(av, env, z3cas) != 0) { gen_ok = 0; }
+        if (live_main_modules(av, 4, main_flags) == 0 || tst_output(av, env, z3cas) != 0) { gen_ok = 0; }
     }
     if (gen_ok == 1) {
         put64(av + 0, zas);

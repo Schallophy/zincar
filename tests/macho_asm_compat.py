@@ -3,6 +3,7 @@ import argparse
 import pathlib
 import platform
 import subprocess
+import sys
 import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -67,8 +68,10 @@ def verify(compiler, assembler, self_build):
         both("compute", 42, b"")
         both("external", 37, b"ARM\n", companion=True)
         if self_build:
+            modules = subprocess.check_output([sys.executable, "-I", "-B", "tools/tool_policy.py",
+                                               "--live-main-module-args"], cwd=REPO).decode("ascii").splitlines()
             (work / "self.s").write_bytes(run(
-                [compiler, "compiler/main.zcr", TARGET, "--stack=compiler"], REPO).stdout)
+                [compiler, "compiler/main.zcr", TARGET, "--stack=compiler", *modules], REPO).stdout)
             # The same compiler .s has two executable consumers and each can
             # compile a source program; invoke them directly, not via a mapper.
             selfpaths = both("self", None, b"")

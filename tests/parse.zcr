@@ -7,6 +7,7 @@
 // Python appears only in the seed chain.
 
 include "lib/suite.zcr";
+include "lib/live_main.zcr";
 
 const OUT_CAP = 2097152;
 const GOLD_CAP = 2097152;
@@ -225,10 +226,15 @@ fn ps_shell(st, tools, scratch, src, out, env, tflag) i64 {
 
 // Expand file into dst with the flat tool. 0 on failure.
 fn ps_pre(st, flat, file, dst, env, errb, errcap) i64 {
-    let av = alloc(4 * 8);
+    let av = alloc((4 + LIVE_MAIN_MODULE_MAX) * 8);
+    let main_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
     put64(av + 0, flat);
     put64(av + 8, file);
     put64(av + 16, 0);
+    if (zcr_strcmp(file, "compiler/main.zcr") == 0 && live_main_modules(av, 2, main_flags) == 0) {
+        tst_bad(st, "invalid live compiler module list");
+        return 0;
+    }
     let sbuf = alloc(OUT_CAP);
     let r = tst_capture(av, env, sbuf, OUT_CAP - 1);
     if (tst_code(r) != 0) {
@@ -356,11 +362,16 @@ fn ps_live_shape(path) i64 {
 }
 
 fn ps_live_ast(st, ast, sha, file, name, actual, env, repeat) {
-    let av = alloc(32);
+    let av = alloc((4 + LIVE_MAIN_MODULE_MAX) * 8);
+    let main_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
     put64(av, ast);
     put64(av + 8, file);
     put64(av + 16, "--source-tree");
     put64(av + 24, 0);
+    if (zcr_strcmp(file, "compiler/main.zcr") == 0 && live_main_modules(av, 3, main_flags) == 0) {
+        tst_bad(st, "invalid live compiler module list");
+        return 0;
+    }
     if (ps_dump_file(av, env, actual) != 0 || ps_live_shape(actual) == 0) {
         let d = alloc(1024);
         tst_cat(d, name, ": incomplete or rejected live AST (saved to scratch)");

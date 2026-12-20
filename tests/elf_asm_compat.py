@@ -4,6 +4,7 @@ import pathlib
 import re
 import subprocess
 import sys
+import sys
 import tempfile
 
 
@@ -207,7 +208,9 @@ if __name__ == "__main__":
     if a.self_build:
         repo = pathlib.Path(__file__).resolve().parent.parent
         src = "compiler/main.zcr"
-        flags = ["--target=linux-x86_64", "--stack=compiler"]
+        modules = run([sys.executable, "-I", "-B", "tools/tool_policy.py",
+                       "--live-main-module-args"], repo).stdout.decode("ascii").splitlines()
+        flags = ["--target=linux-x86_64", "--stack=compiler", *modules]
         with tempfile.TemporaryDirectory(prefix="zincar-elf-self-") as tmp:
             work = pathlib.Path(tmp)
             (work / "shared.s").write_bytes(run(
