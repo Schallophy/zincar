@@ -43,3 +43,19 @@ ordinary, explicitly imported module; it can't provide the operator
 implementations. To use the public qualified methods, import the standard
 module explicitly as before. The compiler records any implicit kernel
 dependency in the source receipt before publishing the compiled output.
+
+## Independent arithmetic conformance
+
+The optional developer oracle builds exact finite-input rational results with
+JavaScript BigInt and rounds them once, directly to IEEE binary128. It does
+not invoke Zincar or JavaScript floating-point arithmetic for a result.
+Its deterministic 3,600 cases cover all four ordinary operators across signs,
+rounding at ties, widely separated exponents, subnormals, gradual underflow,
+and overflow. The fixture rejects an empty or truncated vector stream.
+Non-finite operands and transport are covered separately by the existing
+standalone fixtures. This adds no compiler or installation dependency.
+
+```sh
+node experiments/binary128/independent-vectors.cjs /tmp/zincar-f128-vectors.bin
+./bin/zincar run --safe --opt experiments/binary128/arithmetic-vectors.zcr < /tmp/zincar-f128-vectors.bin
+```
