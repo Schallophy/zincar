@@ -116,6 +116,11 @@ Key implementation points:
   a Zincar keyword requires a rename. When the body modifies a parameter or
   needs its address, the signature stays readable and the body uses a unique
   local copy.
+- **Loop source emission.** The translator decides when the C loop tests,
+  body, and update execute (including the behavior of `continue`). A
+  target-only writer renders the Zincar loop and test guard. It receives
+  the lowered condition and its prerequisite statements separately, so it
+  can put a pure test in the header without moving side effects.
 - **Generated source readability.** A signed decimal literal widened to
   signed 64 bits is emitted directly, and a comparison used as a condition
   needs no extra nonzero check. When a C `for` condition needs no preparatory

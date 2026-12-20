@@ -1,0 +1,80 @@
+#ifndef ZTR_SOURCE_WRITER_H
+#define ZTR_SOURCE_WRITER_H
+
+#include <ostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace ztr {
+
+// Target source syntax only: callers make semantic decisions and supply
+// expressions and statement preludes in evaluation order.
+class SourceWriter {
+public:
+    struct LoopTest {
+        std::string condition;
+        std::vector<std::string> prelude;
+    };
+
+    // Prelude strings are initially unindented. Preserve the historical
+    // prefix of the first line in post-test loops until a common formatter
+    // owns all indentation.
+    enum class PreludePrefix { None, Indent };
+
+    explicit SourceWriter(std::ostream& out) : out(out) {}
+
+    template <class Body>
+    void whileLoop(int depth, std::string_view condition, Body body) {
+        out << prefix(depth) << "while (" << condition << ") {\n";
+        body(depth + 1);
+        out << prefix(depth) << "}\n";
+    }
+
+    template <class Body>
+    void preTestLoop(int depth, const LoopTest& test, Body body) {
+        if (test.prelude.empty()) {
+            whileLoop(depth, test.condition, body);
+            return;
+        }
+        whileLoop(depth, "1", [&](int inner) {
+            breakUnless(inner, test, PreludePrefix::None);
+            body(inner);
+        });
+    }
+
+    void breakUnless(int depth, const LoopTest& test, PreludePrefix preludePrefix) {
+        const std::string ind = prefix(depth);
+        for (const auto& step : test.prelude) {
+            if (preludePrefix == PreludePrefix::Indent) out << ind;
+            out << step << "\n";
+        }
+        out << ind << "if ((" << test.condition << ") == 0) { break; }\n";
+    }
+
+    template <class Body>
+    void ifZero(int depth, std::string_view value, Body body) {
+        out << prefix(depth) << "if (" << value << " == 0) {\n";
+        body(depth + 1);
+        out << prefix(depth) << "}\n";
+    }
+
+    void declareFirstIteration(int depth, std::string_view flag) {
+        out << prefix(depth) << "var " << flag << ": i64 = 1;\n";
+    }
+
+    void clearFirstIteration(int depth, std::string_view flag) {
+        out << prefix(depth) << flag << " = 0;\n";
+    }
+
+private:
+    std::ostream& out;
+
+    static std::string prefix(int depth) {
+        return std::string(static_cast<std::size_t>(depth) * 4, ' ');
+    }
+};
+
+} // namespace ztr
+
+#endif
