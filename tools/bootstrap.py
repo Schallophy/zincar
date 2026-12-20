@@ -66,6 +66,7 @@ def source_inputs(root, windows=False):
         "tools/tool_policy.py",
         "tools/jit_tools.py", "tools/jit_linux.py",
         "bin/zincar", "zincarc", "bootstrap.lock", "tools/bootstrap.py", "tools/capacity_gate.py",
+        "tools/check-label-growth.sh",
         "tools/anchor_audit.py", "tools/bootstrap_anchors.json", "tools/bootstrap_seed.json", "tests/bootstrap_token_anchor.py",
         "tools/mkexe.zcr", "tools/sha256.zcr", "tools/stack_gate.py", "tools/frame_gate.py", "tools/guard_gate.py", "tests/bootstrap.zcr",
     )]

@@ -1,0 +1,379 @@
+// licm.zcr — Phase 4b: hoist loop-invariant code into the preheader.
+//
+// Only **side-effect-free** instructions move: Const / Copy / Global, and Binop other
+// than `/` and `%`. Load/Store/Call/Syscall/Alloca never move (aliasing/side effects/per-iteration alloc).
+//
+// Loop recognition: a Label L, plus a Jump/Branch after it that jumps back to L (a back edge).
+// That is the shape of structured IR; multiple back edges and nested loops are handled in their own ranges.
+//
+// The preheader is not always the instruction before L: a `while` head is often entered
+// through `jmp L`, so an invariant after the `jmp` would be unreachable. Find the last control flow:
+//   * a Jump (targeting L) or Branch (one target is L) → insert before it;
+//   * another Jump/Branch (not targeting L) → don't guess, skip this loop;
+//   * an ordinary instruction → insert directly before L.
+//
+// The invariant test is conservative: every tN operand of the instruction **must not** be
+// defined in the loop body, and the instruction's own dst must not be redefined there. This
+// avoids a dominator tree and never hoists a loop-carried value by mistake.
+include "ir.zcr";
+
+const LICM_BUDGET = 256;             // max moved instructions per function
+
+fn licm_is_ctrl(x) {
+    let k = ik(x);
+    return k == 7 || k == 8;
+}
+
+fn licm_target(x, name) {
+    if (ik(x) == 7 || ik(x) == 8) {
+        if (i_f1(x) == name) { return 1; }
+        if (ik(x) == 8 && i_imm(x) == name) { return 1; }
+    }
+    return 0;
+}
+
+// Only pure Binop is hoisted. Const/Copy are also "side-effect-free", but hoisting them
+// only lengthens live ranges, and the backend can rebuild constants cheaply; the one stable
+// measured win is Binop like address scaling (`i*256` -> `i<<8`).
+fn licm_pure(x) {
+    if (ik(x) != 3) {
+        return 0;
+    }
+    let op = i_f1(x);
+    if (op == 4 || op == 5 || ir_f64(op)) {           // division/modulo not hoisted (0-divisor semantics)
+        return 0;
+    }
+    return 1;
+}
+
+fn licm_find_label(f, stop, name) {
+    var x = fn_head(f);
+    while (x != 0 && x != stop) {
+        if (ik(x) == 6 && i_f1(x) == name) {
+            return x;
+        }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+// This prefix index remembers labels visited in the current scan, never
+// forward targets. The key is the exact IR symbol pointer, not its spelling.
+// A fresh epoch starts each function and every restart after a rewrite.
+const LICM_LABEL_SLOTS = 1024;
+const LICM_LABEL_BYTES = 16 + LICM_LABEL_SLOTS * 16;
+
+fn licm_labels_init(table) {
+    put64(table, 0);
+    var i = 0;
+    while (i < LICM_LABEL_SLOTS) {
+        put64(table + 16 + i * 16, 0);
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn licm_labels_restart(table) {
+    put64(table, get64(table) + 1);
+    put64(table + 8, 0);
+    return 0;
+}
+
+fn licm_label_slot(table, name) {
+    let epoch = get64(table);
+    let mask = LICM_LABEL_SLOTS - 1;
+    var k = ((name >> 3) ^ (name >> 13)) & mask;
+    while (1) {
+        let slot = table + 16 + k * 16;
+        if (get64(slot) != epoch || i_f1(get64(slot + 8)) == name) { return slot; }
+        k = (k + 1) & mask;
+    }
+    return 0;
+}
+
+fn licm_label_remember(table, label) {
+    let count = get64(table + 8);
+    if (count >= LICM_LABEL_SLOTS / 2) { return 0; }
+    let slot = licm_label_slot(table, i_f1(label));
+    let epoch = get64(table);
+    // Keep the first node even for a malformed prefix with duplicate labels.
+    if (get64(slot) != epoch) {
+        put64(slot, epoch);
+        put64(slot + 8, label);
+        put64(table + 8, count + 1);
+    }
+    return 0;
+}
+
+fn licm_label_before(table, f, stop, name) {
+    let slot = licm_label_slot(table, name);
+    if (get64(slot) == get64(table)) { return get64(slot + 8); }
+    // The scratch capacity is not a language limit. An index miss after
+    // saturation must search the prefix, including labels we did not index.
+    if (get64(table + 8) >= LICM_LABEL_SLOTS / 2) { return licm_find_label(f, stop, name); }
+    return 0;
+}
+
+// The last control instruction that targets L. Structured loops have several back
+// edges when they contain continue; the first one is not the loop end. Using the last
+// one makes the scan range cover the whole body.
+fn licm_last_back(f, l) {
+    var x = fn_head(f);
+    var last = 0;
+    while (x != 0) {
+        if (licm_is_ctrl(x) != 0 && licm_target(x, i_f1(l)) != 0) {
+            last = x;
+        }
+        x = i_next(x);
+    }
+    return last;
+}
+
+fn licm_defined(f, l, b, t) {
+    var x = i_next(l);
+    while (x != 0) {
+        if (i_isdef(x) != 0 && i_dst(x) == t) {
+            return 1;
+        }
+        if (x == b) { break; }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+fn licm_dst_dup(f, l, b, c, d) {
+    var x = i_next(l);
+    while (x != 0) {
+        if (x != c && i_isdef(x) != 0 && i_dst(x) == d) {
+            return 1;
+        }
+        if (x == b) { break; }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+fn licm_used_before(f, l, c, d) {
+    var x = i_next(l);
+    while (x != 0 && x != c) {
+        var s = 0;
+        while (s < 3) {
+            if (vtag(x + 32, s) == 1 && vnum(x + 32, s) == d) {
+                return 1;
+            }
+            s = s + 1;
+        }
+        // call/syscall arguments live in the argp array, not in the slots.
+        let k = ik(x);
+        if (k == 9 || k == 13) {
+            let ap = i_argp(x);
+            var j = 0;
+            while (j < i_nargs(x)) {
+                if (get64(ap + j * 16) == 1 && get64(ap + j * 16 + 8) == d) {
+                    return 1;
+                }
+                j = j + 1;
+            }
+        }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+fn licm_single_def(f, c, d) {
+    var x = fn_head(f);
+    while (x != 0) {
+        if (x != c && i_isdef(x) != 0 && i_dst(x) == d) { return 0; }
+        x = i_next(x);
+    }
+    return 1;
+}
+
+fn licm_same_expr(y, c) {
+    if (ik(y) != 3 || ik(c) != 3) { return 0; }
+    if (i_f1(y) != i_f1(c)) { return 0; }
+    let d = i_dst(y);
+    var s = 0;
+    while (s < 2) {
+        if (vtag(y + 32, s) == 1 && vnum(y + 32, s) == d) { return 0; }
+        if (vtag(y + 32, s) != vtag(c + 32, s) || vnum(y + 32, s) != vnum(c + 32, s)) { return 0; }
+        s = s + 1;
+    }
+    return 1;
+}
+
+// Look for an equivalent pure Binop earlier in the insertion block (same op and operands),
+// which then dominates the insertion point. Redefinitions of the candidate or its operands
+// invalidate it. Returns the candidate dst or -1.
+fn licm_find_same(f, stop, c) {
+    if (stop == 0) { return 0 - 1; }
+    // Find the start of the block that contains `stop` (the insertion point is in this block).
+    var start = fn_head(f);
+    var x = fn_head(f);
+    while (x != 0 && x != stop) {
+        let k = ik(x);
+        if (k == 6 || k == 7 || k == 8 || k == 10) { start = i_next(x); }
+        x = i_next(x);
+    }
+    if (x == 0) { return 0 - 1; }
+    var cand = 0 - 1;
+    var y = start;
+    while (y != 0 && y != stop) {
+        if (licm_same_expr(y, c) != 0 && cand < 0) {
+            cand = i_dst(y);
+        } else if (cand >= 0) {
+            // A later definition of the candidate or of an operand makes it stale.
+            var dead = 0;
+            if (i_isdef(y) != 0) {
+                let d = i_dst(y);
+                if (d == cand) { dead = 1; }
+                var s = 0;
+                while (s < 2) {
+                    if (vtag(c + 32, s) == 1 && vnum(c + 32, s) == d) { dead = 1; }
+                    s = s + 1;
+                }
+            }
+            if (dead != 0) { cand = 0 - 1; }
+        }
+        y = i_next(y);
+    }
+    return cand;
+}
+
+fn licm_ok(f, l, b, c) {
+    if (licm_pure(c) == 0) { return 0; }
+    let d = i_dst(c);
+    if (d < 0 || licm_single_def(f, c, d) == 0) { return 0; }
+    if (licm_dst_dup(f, l, b, c, d) != 0) { return 0; }
+    // dst read-then-written in the loop = a loop-carried value; it cannot be hoisted.
+    if (licm_used_before(f, l, c, d) != 0) { return 0; }
+    var s = 0;
+    while (s < 3) {
+        if (vtag(c + 32, s) == 1) {
+            if (licm_defined(f, l, b, vnum(c + 32, s)) != 0) {
+                return 0;
+            }
+        }
+        s = s + 1;
+    }
+    return 1;
+}
+
+fn licm_insert(f, c, after) {
+    // Detach c first (c is always in the function; after never equals c).
+    var p = 0;
+    var x = fn_head(f);
+    while (x != 0 && x != c) {
+        p = x;
+        x = i_next(x);
+    }
+    if (x == 0) { return 0; }
+    let nx = i_next(c);
+    if (p == 0) {
+        put64(f + 24, nx);
+    } else {
+        put64(p + 104, nx);
+    }
+    if (fn_tail(f) == c) {
+        put64(f + 32, p);
+    }
+    if (after == 0) {
+        put64(c + 104, fn_head(f));
+        put64(f + 24, c);
+    } else {
+        put64(c + 104, i_next(after));
+        put64(after + 104, c);
+        if (fn_tail(f) == after) {
+            put64(f + 32, c);
+        }
+    }
+    return 0;
+}
+
+// Returns 1 if one instruction was moved; the caller rescans.
+fn licm_try(f, l, b) {
+    // Find L's predecessor to determine the preheader insertion point.
+    var prev = 0;
+    var prev2 = 0;
+    var x = fn_head(f);
+    while (x != 0 && x != l) {
+        prev2 = prev;
+        prev = x;
+        x = i_next(x);
+    }
+    if (x == 0) { return 0; }
+    var after = 0;
+    if (prev != 0 && licm_is_ctrl(prev)) {
+        if (licm_target(prev, i_f1(l)) == 0) {
+            return 0;                    // predecessor is not control flow into L; don't guess
+        }
+        after = prev2;                   // insert before the jmp/br
+    } else {
+        after = prev;                    // insert directly before L
+    }
+
+    var stop = l;
+    if (prev != 0 && licm_is_ctrl(prev)) { stop = prev; }
+    var c = i_next(l);
+    while (c != 0) {
+        if (licm_ok(f, l, b, c) != 0) {
+            let prior = licm_find_same(f, stop, c);
+            // Copy at the known preheader point: replacing every later use
+            // with prior would be unsound if prior is subsequently redefined.
+            if (prior >= 0) {
+                put64(c, 2);                    // Copy
+                put64(c + 16, 0);
+                put64(c + 24, 0);
+                vset(c + 32, 0, 1, prior);
+                vset(c + 32, 1, 0, 0);
+                vset(c + 32, 2, 0, 0);
+            }
+            licm_insert(f, c, after);
+            return 1;
+        }
+        if (c == b) { break; }
+        c = i_next(c);
+    }
+    return 0;
+}
+
+fn licm_func(f, labels) {
+    var budget = LICM_BUDGET;
+    var changed = 1;
+    while (changed != 0 && budget > 0) {
+        changed = 0;
+        licm_labels_restart(labels);
+        var b = fn_head(f);
+        while (b != 0) {
+            let k = ik(b);
+            if (k == 6) { licm_label_remember(labels, b); }
+            else if (k == 7 || k == 8) {
+                var l = licm_label_before(labels, f, b, i_f1(b));
+                if (l == 0 && k == 8) {
+                    l = licm_label_before(labels, f, b, i_imm(b));
+                }
+                if (l != 0) {
+                    let last = licm_last_back(f, l);
+                    if (b == last && licm_try(f, l, last) != 0) {
+                        budget = budget - 1;
+                        changed = 1;
+                        break;
+                    }
+                }
+            }
+            b = i_next(b);
+        }
+    }
+    return 0;
+}
+
+fn licm_module(h) {
+    let labels = alloc(LICM_LABEL_BYTES);
+    licm_labels_init(labels);
+    var f = fns(h);
+    while (f != 0) {
+        licm_func(f, labels);
+        f = get64(f);
+    }
+    return 0;
+}
