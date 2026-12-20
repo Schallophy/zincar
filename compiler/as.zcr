@@ -45,9 +45,10 @@ import "as_arm64.zcr";
 // Assembly source grows independently of the output/image format capacities.
 // ---------------------------------------------------------------------------
 
-const ASM_TEXT    = 4194304;      // .text size limit
-const ASM_DATA    = 2097152;      // .data size limit
-const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // header + text + data + signature slack
+const ASM_TEXT    = 4194304;      // legacy ARM64 text buffer
+const ASM_DATA    = 2097152;      // legacy ARM64 data buffer
+const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // legacy Mach-O/PE buffer
+const ASM_I64_MAX = 9223372036854775807;
 const ASM_BASE    = 4194304;      // 0x400000
 const ASM_HDR     = 120;          // ELF64 header 64 + one program header 56
 
@@ -626,6 +627,11 @@ fn op(g, k, p0, n0) {
 import "as_span.zcr";
 
 fn asm_out_cap(g) { return get64(g + 416); }
+fn asm_img_cap(g) {
+    if (G_TGT(g) != 0) { return ASM_IMG; }
+    return get64(g + 440);
+}
+fn asm_measuring(g) { return G_TGT(g) == 0 && G_MODE(g) != 3; }
 
 fn asm_output_plane(g, owner, capacity, start) {
     if (!as_span::fits(start, 0, capacity)) {
@@ -641,7 +647,7 @@ fn b8(g, v) {
     if (pos < 0 || pos >= asm_out_cap(g)) {
         a_fail(G_LINE(g), "assembly byte exceeds its output buffer");
     }
-    put8(G_OUT(g) + pos, v);
+    if (!asm_measuring(g)) { put8(G_OUT(g) + pos, v); }
     put64(g + 40, pos + 1);
     return 0;
 }
@@ -1789,17 +1795,17 @@ fn seg_off(g) {
 
 fn set_seg(g, s) {
     put64(g + 112, s);
-    if (G_MODE(g) == 1) {
-        // Count each section independently; output addresses are not set yet.
+    if (G_MODE(g) == 1 || asm_measuring(g)) {
+        // Count each section independently without writing output.
         put64(g + 40, seg_off(g));
     } else if (s == 1) {
-        asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g));
+        asm_output_plane(g, G_IMG(g), asm_img_cap(g), hdr_of(g));
         put64(g + 40, G_OFF_T(g));
     } else if (s == 3) {
-        asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g) + G_TLEN(g));
+        asm_output_plane(g, G_IMG(g), asm_img_cap(g), hdr_of(g) + G_TLEN(g));
         put64(g + 40, G_OFF_RO(g));
     } else {
-        asm_output_plane(g, G_IMG(g), ASM_IMG, xdata_off(g));
+        asm_output_plane(g, G_IMG(g), asm_img_cap(g), xdata_off(g));
         put64(g + 40, G_OFF_D(g));
     }
     return 0;
@@ -1911,7 +1917,9 @@ fn pass(g, mode) {
     put64(g + 120, 0);
     put64(g + 128, 0);
     put64(g + 160, 0);
-    asm_output_plane(g, G_IMG(g), ASM_IMG, hdr_of(g));
+    if (asm_measuring(g)) {
+        put64(g + 416, ASM_I64_MAX - ASM_BASE);
+    } else { asm_output_plane(g, G_IMG(g), asm_img_cap(g), hdr_of(g)); }
     put64(g + 40, 0);
     let src = G_SRC(g);
     let n = G_SRC_N(g);
@@ -1935,9 +1943,24 @@ fn pass(g, mode) {
 // ---------------------------------------------------------------------------
 
 fn asm_image_end(g, offset, width) {
-    let end = as_span::end(offset, width, ASM_IMG);
+    let end = as_span::end(offset, width, asm_img_cap(g));
     if (end < 0) { a_fail(G_LINE(g), "assembly image layout exceeds its output buffer"); }
     return end;
+}
+
+fn elf_size_add(g, start, bytes) {
+    let end = as_span::end(start, bytes, ASM_I64_MAX - ASM_BASE);
+    if (end < 0) { a_fail(G_LINE(g), "ELF image size exceeds representable virtual address"); }
+    return end;
+}
+
+fn elf_data_start(g) {
+    let text = elf_size_add(g, hdr_of(g), G_TLEN(g));
+    if (G_HASGV(g) == 0) { return text; }
+    let ro = elf_size_add(g, text, G_ROLEN(g));
+    let rem = ro % 4096;
+    if (rem == 0) { return ro; }
+    return elf_size_add(g, ro, 4096 - rem);
 }
 
 fn build_elf(g) {
@@ -1953,7 +1976,7 @@ fn build_elf(g) {
     var data_off = hdr + clen;
     var data_filesize = 0;
     if (has != 0) {
-        text_filesize = (hdr + clen + rlen + 4095) / 4096 * 4096;
+        text_filesize = elf_data_start(g);
         data_off = text_filesize;
         data_filesize = dlen;
         asm_image_end(g, data_off, dlen);
@@ -2664,6 +2687,7 @@ fn base_of(g) {
 // The start of the data segment in the file. Without global variables it follows the code directly (old layout);
 // with them it starts after the code page and is mapped separately as RW. The x86-64 Mach-O / ELF pages are both 4 KiB.
 fn xdata_off(g) {
+    if (G_TGT(g) == 0) { return elf_data_start(g); }
     let h = hdr_of(g);
     if (is_pe(g)) {
         // PE file offsets and RVAs diverge: .rdata sits on the next file-alignment boundary,
@@ -2757,7 +2781,7 @@ fn asm_cap_common(g, n, total) {
     var ceiling = 0 - 1;
     if (sym_budget(g) != 0) { ceiling = sym_budget(g); }
     asm_cap_row("symbol_peak_bucket_bytes", sym_peak(g), ceiling);
-    asm_cap_row("image_bytes", total, ASM_IMG);
+    asm_cap_row("image_bytes", total, b2(G_TGT(g) == 0, 0 - 1, asm_img_cap(g)));
 }
 
 fn main(h, sp) {
@@ -2766,8 +2790,8 @@ fn main(h, sp) {
         return 1;
     }
 
-    let g = alloc(440);
-    zcr_memset(g, 0, 440);
+    let g = alloc(448);
+    zcr_memset(g, 0, 448);
     var relax = 0;
 
     //     The target lives at g + 144. The default is linux-x86_64: the output is byte-for-byte identical to the one without the option.
@@ -2854,8 +2878,11 @@ fn main(h, sp) {
     put8(src + n, 0);
     put64(g + 0, src);
     put64(g + 8, n);
-    let img = alloc(ASM_IMG);
-    put64(g + 16, img);
+    var img = 0;
+    if (target != 0) {
+        img = alloc(ASM_IMG);
+        put64(g + 16, img);
+    }
     sym_resize(g, as_symbol_sizes::INITIAL_BUCKETS);
     put64(g + 72, alloc(ASM_OPS));
 
@@ -2903,8 +2930,8 @@ fn main(h, sp) {
                 pass(g, 1);
                 put64(g + 64, data_va(g));
                 pass(g, 2);
-            } else {
-                // Counting passes write scratch bytes to the shared image.
+            } else if (target != 0) {
+                // Counting passes for other targets write scratch bytes to the shared image.
                 // Remove stale all-long bytes from newly exposed file padding.
                 zcr_memset(img, 0, dirty);
             }
@@ -2914,6 +2941,13 @@ fn main(h, sp) {
         a_fail(0, "primary assembly must place _start at the text entry");
     }
     let dlen = G_OFF_D(g);
+    if (target == 0) {
+        let cap = elf_size_add(g, elf_data_start(g), dlen);
+        img = sys_mem_alloc(cap);
+        if (img <= 0) { a_fail(G_LINE(g), "cannot allocate measured ELF image"); }
+        put64(g + 16, img);
+        put64(g + 440, cap);
+    }
     //     The IAT slots are an input of pass 3: a callimp patches its displacement while it is emitted.
     if (is_pe(g)) { pe_prepare(g); }
     pass(g, 3);
