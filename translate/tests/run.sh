@@ -78,6 +78,7 @@ fi
 if "$ZTR" "$ROOT/translate/tests/cases/for_preserve.c" --entry main --module loops \
         -o "$TMP/for-source.zcr" >"$TMP/for-source.log" 2>&1 &&
    grep -Fq 'for (var i: i64 = 1; i <= n; i = (i + 1))' "$TMP/for-source.zcr" &&
+   grep -Fq 'for (step = 0; step < 4; step = (step + 1))' "$TMP/for-source.zcr" &&
    grep -Fq 'for (;;) {' "$TMP/for-source.zcr" &&
    grep -Fq 'while (1) {' "$TMP/for-source.zcr"; then
     echo "PASS native for and fallback source"; pass=$((pass+1))

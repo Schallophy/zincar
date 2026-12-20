@@ -149,6 +149,8 @@ public:
     // statements
     void emitStmt(const clang::Stmt* s, int depth, std::ostringstream& out);
     void emitStmtToPre(const clang::Stmt* s, std::vector<std::string>& pre, int depth);
+    SourceWriter::Assignment lowerAssignmentStatement(const clang::BinaryOperator* bo,
+                                                       std::vector<std::string>& pre);
     void emitExprStatement(const clang::Expr* e, int depth, std::ostringstream& out);
     bool tryEmitSmallMemcpyToLocal(const clang::CallExpr* ce, std::vector<std::string>& pre);
     const clang::VarDecl* smallMemcpyLocalTarget(const clang::CallExpr* ce) const;

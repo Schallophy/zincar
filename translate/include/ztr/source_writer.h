@@ -4,6 +4,7 @@
 #include <ostream>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace ztr {
@@ -32,11 +33,16 @@ public:
         return update.lhs + " = " + update.rhs;
     }
 
+    using ForInitializer = std::variant<std::monostate, Variable, Assignment>;
+
     template <class Body>
-    void forLoop(int depth, const Variable* init, std::string_view condition,
+    void forLoop(int depth, const ForInitializer& init, std::string_view condition,
                  const Assignment* update, Body body) {
         out << prefix(depth) << "for (";
-        if (init) out << "var " << init->name << ": " << init->type << " = " << init->value;
+        if (auto* decl = std::get_if<Variable>(&init))
+            out << "var " << decl->name << ": " << decl->type << " = " << decl->value;
+        else if (auto* store = std::get_if<Assignment>(&init))
+            out << assignment(*store);
         out << ';';
         if (!condition.empty()) out << ' ' << condition;
         out << ';';

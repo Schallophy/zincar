@@ -124,9 +124,10 @@ Key implementation points:
 - **Generated source readability.** A signed decimal literal widened to
   signed 64 bits is emitted directly, and a comparison used as a condition
   needs no extra nonzero check. C `for` stays a Zincar `for` when the
-  initializer is empty or a single ordinary integer declaration with a
-  literal, the condition needs no preparation, and the update is empty or
-  directly increments/decrements an integer local. More complex headers
+  initializer is empty, a single integer declaration with a literal, or
+  an assignment to an ordinary integer local. The condition must need no
+  preparation, and the update must be empty, a simple assignment, or a
+  direct increment/decrement of an ordinary integer local. More complex headers
   still lower to `while`, with required statements and exactly one update
   on a targeting `continue`. Discarded compound-assignment results
   need no temporary for an ordinary signed 64-bit local; value-producing

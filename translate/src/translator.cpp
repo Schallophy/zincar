@@ -1270,6 +1270,15 @@ void Translator::emitStmtToPre(const Stmt* s, std::vector<std::string>& pre, int
     if (!text.empty()) pre.push_back(text);
 }
 
+SourceWriter::Assignment Translator::lowerAssignmentStatement(const BinaryOperator* bo,
+                                                             std::vector<std::string>& pre) {
+    const Expr* lhs = bo->getLHS();
+    const Expr* rhs = bo->getRHS();
+    Val target = emitLValue(lhs, pre, hasSideEffects(rhs));
+    Val value = emitExpr(rhs, pre);
+    return {target.code, convertTo(value, lhs->getType(), pre, rhs->getExprLoc())};
+}
+
 void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream& out) {
     const std::string ind = indent(depth);
     const Expr* ex = e->IgnoreParenImpCasts();
@@ -1291,17 +1300,10 @@ void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream&
                 for (const auto& p : pre) out << p << "\n";
                 return;
             }
-            const Expr* lhs = bo->getLHS();
-            const Expr* rhs = bo->getRHS();
-            bool rhsSide = hasSideEffects(rhs);
-            std::vector<std::string> lp;
-            Val lv = emitLValue(lhs, lp, rhsSide);
-            std::vector<std::string> rp;
-            Val rv = emitExpr(rhs, rp);
-            std::string conv = convertTo(rv, lhs->getType(), rp, rhs->getExprLoc());
-            for (const auto& p : lp) out << p << "\n";
-            for (const auto& p : rp) out << p << "\n";
-            out << ind << lv.code << " = " << conv << ";\n";
+            std::vector<std::string> pre;
+            auto assignment = lowerAssignmentStatement(bo, pre);
+            for (const auto& p : pre) out << p << "\n";
+            out << ind << SourceWriter::assignment(assignment) << ";\n";
             return;
         }
     }
@@ -1470,9 +1472,8 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
         const Expr* condition = fs->getCond();
         const Expr* update = fs->getInc();
 
-        // A first, deliberately narrow direct-header path. Integer literals
-        // need no initializer prelude, and an ordinary local ++/-- can share
-        // the statement lowering without adding any setup to the update slot.
+        // Only header forms with one ordinary local declaration/store can
+        // stay a for, and none may require separate preparatory statements.
         const VarDecl* counter = nullptr;
         if (auto* declaration = dyn_cast_or_null<DeclStmt>(init)) {
             if (declaration->isSingleDecl()) {
@@ -1486,19 +1487,32 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
                 }
             }
         }
+        auto ordinaryLocal = [&](const Expr* e) {
+            if (auto* ref = dyn_cast<DeclRefExpr>(e->IgnoreParenImpCasts())) {
+                if (auto* target = dyn_cast<VarDecl>(ref->getDecl())) {
+                    auto local = locals.find(localKey(target));
+                    IntInfo info;
+                    return local != locals.end() && local->second.storageName.empty() &&
+                           intInfo(target->getType(), info) && !info.isBool;
+                }
+            }
+            return false;
+        };
+        auto directAssignment = [&](const Stmt* stmt) -> const BinaryOperator* {
+            if (const auto* expr = dyn_cast_or_null<Expr>(stmt)) {
+                if (auto* assign = dyn_cast<BinaryOperator>(expr->IgnoreParenImpCasts())) {
+                    if (assign->getOpcode() == BO_Assign && ordinaryLocal(assign->getLHS())) return assign;
+                }
+            }
+            return nullptr;
+        };
+        const auto* initStore = directAssignment(init);
+        const auto* updateStore = directAssignment(update);
         const UnaryOperator* simpleUpdate = nullptr;
         if (update) {
             if (auto* candidate = dyn_cast<UnaryOperator>(update->IgnoreParenImpCasts())) {
-                if (candidate->isIncrementDecrementOp()) {
-                    if (auto* ref = dyn_cast<DeclRefExpr>(candidate->getSubExpr()->IgnoreParenImpCasts())) {
-                        if (auto* target = dyn_cast<VarDecl>(ref->getDecl())) {
-                            auto local = locals.find(localKey(target));
-                            IntInfo info;
-                            if (local != locals.end() && local->second.storageName.empty() &&
-                                intInfo(target->getType(), info) && !info.isBool) simpleUpdate = candidate;
-                        }
-                    }
-                }
+                if (candidate->isIncrementDecrementOp() && ordinaryLocal(candidate->getSubExpr()))
+                    simpleUpdate = candidate;
             }
         }
 
@@ -1510,25 +1524,29 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
             });
             loopStack.pop_back();
         };
-        if ((!init || counter) && (!update || simpleUpdate)) {
-            SourceWriter::Variable variable;
+        if ((!init || counter || initStore) && (!update || simpleUpdate || updateStore)) {
+            SourceWriter::ForInitializer initializer;
             std::vector<std::string> initializerPrelude;
             if (counter) {
                 Val val = emitExpr(counter->getInit(), initializerPrelude);
-                variable = {locals.at(localKey(counter)).zname, zincarType(counter->getType()),
-                            convertTo(val, counter->getType(), initializerPrelude, counter->getLocation())};
+                initializer = SourceWriter::Variable{locals.at(localKey(counter)).zname,
+                    zincarType(counter->getType()),
+                    convertTo(val, counter->getType(), initializerPrelude, counter->getLocation())};
+            } else if (initStore) {
+                initializer = lowerAssignmentStatement(initStore, initializerPrelude);
             }
             auto test = lowerTest(condition);
             SourceWriter::Assignment assignment;
             std::vector<std::string> updatePrelude;
             if (simpleUpdate) emitIncDec(simpleUpdate, updatePrelude, true, &assignment);
+            else if (updateStore) assignment = lowerAssignmentStatement(updateStore, updatePrelude);
             if (test.prelude.empty() && initializerPrelude.empty() && updatePrelude.empty()) {
                 // Zincar's own for executes its update on continue. Appending
                 // a second update in ContinueStmt would change C behavior.
                 loopStack.push_back({fs, nullptr, false});
-                writer.forLoop(depth, counter ? &variable : nullptr,
+                writer.forLoop(depth, initializer,
                                condition ? std::string_view(test.condition) : std::string_view{},
-                               simpleUpdate ? &assignment : nullptr,
+                               update ? &assignment : nullptr,
                                [&](int inner) { emitBody(fs->getBody(), inner); });
                 loopStack.pop_back();
                 return;
@@ -1537,7 +1555,13 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
             // Retain the established block/while path and evaluate the test
             // prelude at every iteration, not just when entering the loop.
             out << ind << "{\n";
-            if (init) emitStmt(init, depth + 1, out);
+            if (initStore) {
+                for (const auto& step : initializerPrelude) out << step << "\n";
+                out << indent(depth + 1)
+                    << SourceWriter::assignment(std::get<SourceWriter::Assignment>(initializer)) << ";\n";
+            } else if (init) {
+                emitStmt(init, depth + 1, out);
+            }
             emitFallback(test, depth + 1);
             out << ind << "}\n";
             return;

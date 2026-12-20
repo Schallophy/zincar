@@ -26,7 +26,21 @@ static long long fallback(void) {
     return counter * 100 + count * 10 + updates;
 }
 
+static long long assignment_headers(void) {
+    long long step = 8, count = 0, updates = 0;
+    for (step = 0; step < 4; step = step + 1) {
+        if (step == 1) continue;
+        count += step;
+    }
+    for (step = 0; step < 3; step = (updates += 1, step + 1)) {
+        if (step == 1) continue;
+        count += step;
+    }
+    return count * 100 + updates * 10 + step;
+}
+
 int main(void) {
     return !(sum_even(10) == 30 && sum_even(0) == 0 &&
-             shadow_and_update() == 9754 && fallback() == 33);
+             shadow_and_update() == 9754 && fallback() == 33 &&
+             assignment_headers() == 733);
 }
