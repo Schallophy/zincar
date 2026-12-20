@@ -41,6 +41,7 @@
 // structure that does not need to know the count in advance. The price is that getting the n-th child means walking; a syntax tree does not need random access.
 
 include "lex.zcr";
+include "quad-literal.zcr";
 include "abi_types.zcr";
 
 // The node kinds. This table is the one source of truth, and the order of the names in the dump corresponds to it one-to-one.
@@ -1487,6 +1488,14 @@ fn parse_record_value(p, t, tc) {
     return value;
 }
 
+const AST_F128_LITERAL = 55;
+
+fn parse_quad_literal(p, t) {
+    adv(p);
+    let n = named_node(p, AST_F128_LITERAL, t);
+    return ql_decode(tk_ptr(t), tk_len(t), n);
+}
+
 fn parse_primary(p, bare_cond) {
     let t = tk(p, 0);
     let k = tk_kind(t);
@@ -1498,6 +1507,8 @@ fn parse_primary(p, bare_cond) {
         put64(n + 8, tk_line(t));
         put64(n + 48, tk_val(t));
         base = n;
+    } else if (k == TK_F128) {
+        base = parse_quad_literal(p, t);
     } else if (k == 2) {                           // string
         adv(p);
         let n = nd_new(p, 14);
@@ -2443,6 +2454,9 @@ fn ast_dump(p, n, nl) {
     } else if (k == 13) {
         ob(p, "int ");
         onum(p, get64(n + 48));
+    } else if (k == AST_F128_LITERAL) {
+        ob(p, "f128-literal ");
+        onb(p, get64(n + 16), get64(n + 24));
     } else if (k == 14) {
         ob(p, "str ");
         onum(p, get64(n + 48));

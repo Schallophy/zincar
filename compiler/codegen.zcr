@@ -614,6 +614,7 @@ fn quad_loaded(g) { return n_extra(get64(g + 208)) != 0; }
 
 fn quad_expr(g, e) {
     let k = n_kind(e);
+    if (k == AST_F128_LITERAL) { return 1; }
     if (k == 15) {
         let b = find_var(g, n_name(e), n_namelen(e));
         return b && get64(b + 40) == LANG_F128;
@@ -670,6 +671,7 @@ fn call_ret_type(g, e) {
 // annotation each decide for themselves. Covers literals, variables, binary/unary, calls, subscripts and members.
 fn expr_type(g, e) {
     let k = n_kind(e);
+    if (k == AST_F128_LITERAL) { return LANG_F128; }
     if (k == AST_RECORD_VALUE) { return n_extra(e); }
     if (k == 39) { return concrete_type(n_extra(e), get64(g + 288)); }
     if (k == 13) { return 4; }              // integer → i64
@@ -694,6 +696,7 @@ fn expr_type(g, e) {
         return 4;
     }
     if (k == 17) {
+        if (n_kind(n_child(e)) == AST_F128_LITERAL && name_is(n_name(e), n_namelen(e), "-", 1)) { return LANG_F128; }
         if (quad_loaded(g) && quad_expr(g, e)) { return LANG_F128; }
         if (fp_expr(g, e)) {
             return LANG_F64;
@@ -4649,11 +4652,22 @@ fn quad_arithmetic(g, e, line) {
     return out;
 }
 
+fn quad_literal(g, e, neg) {
+    let out = record_slot(g, 16);
+    emit_store(g, out, 0, vnew(g, 0, n_extra(e) ^ (neg << 63)), 8);
+    emit_store(g, out, 8, vnew(g, 0, n_blob(e)), 8);
+    return out;
+}
+
 fn gen_record(g, e, tc) {
     let line = n_line(e);
     if (expr_type(g, e) != tc) {
         if (tc == LANG_F128) { g_fail(g, line, "expected f128; arithmetic requires use std.binary128"); }
         g_fail(g, line, "record type mismatch");
+    }
+    if (n_kind(e) == AST_F128_LITERAL) { return quad_literal(g, e, 0); }
+    if (tc == LANG_F128 && n_kind(e) == 17 && n_kind(n_child(e)) == AST_F128_LITERAL) {
+        return quad_literal(g, n_child(e), 1);
     }
     if (tc == LANG_F128 && (n_kind(e) == 16 || n_kind(e) == 17)) {
         return quad_arithmetic(g, e, line);

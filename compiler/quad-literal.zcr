@@ -1,0 +1,203 @@
+// Compile-time exact binary128 conversion. The input is a validated decimal token.
+const ql_BASE = 1073741824;
+const ql_LIMBS = 1536;
+const ql_EXP_CAP = 20000;
+const ql_MAX_NORMAL_EXPONENT = 16383;
+const ql_MAX_DECIMAL_ORDER = 4932;
+
+// These arrays contain little-endian positive integers in base 2^30.
+fn ql_multiply_add(a, n: i64, m: i64, digit: i64) i64 {
+    var carry = digit;
+    var i = 0;
+    while (i < n) {
+        let t = get64(a + (i) * 8) * m + carry;
+        put64(a + (i) * 8, t & (ql_BASE - 1));
+        carry = t >> 30;
+        i = i + 1;
+    }
+    if (carry == 0) { return n; }
+    put64(a + (n) * 8, carry);
+    return n + 1;
+}
+
+fn ql_bit_length(a, size: i64) i64 {
+    var t = get64(a + (size - 1) * 8);
+    var bits = (size - 1) * 30;
+    while (t != 0) {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+fn ql_shift(a, n: i64, bits: i64) i64 {
+    let words = bits / 30;
+    let part = bits % 30;
+    var i = n;
+    while (i > 0) {
+        i = i - 1;
+        put64(a + (i + words) * 8, get64(a + (i) * 8));
+    }
+    while (i < words) {
+        put64(a + (i) * 8, 0);
+        i = i + 1;
+    }
+    if (part == 0) { return n + words; }
+    var carry = 0;
+    while (i < n + words) {
+        let digit = (get64(a + (i) * 8) << part) | carry;
+        put64(a + (i) * 8, digit & (ql_BASE - 1));
+        carry = digit >> 30;
+        i = i + 1;
+    }
+    if (carry == 0) { return i; }
+    put64(a + (i) * 8, carry);
+    return i + 1;
+}
+
+fn ql_compare(a, n: i64, b, m: i64) i64 {
+    if (n < m) { return -1; }
+    if (n > m) { return 1; }
+    var i = n;
+    while (i > 0) {
+        i = i - 1;
+        if (get64(a + (i) * 8) < get64(b + (i) * 8)) { return -1; }
+        if (get64(a + (i) * 8) > get64(b + (i) * 8)) { return 1; }
+    }
+    return 0;
+}
+
+// Valid only when a >= b; the high zero words are then trimmed.
+fn ql_subtract(a, n: i64, b, m: i64) i64 {
+    var borrow = 0;
+    var i = 0;
+    while (i < n) {
+        var t = get64(a + (i) * 8) - borrow;
+        if (i < m) { t = t - get64(b + (i) * 8); }
+        borrow = t < 0;
+        put64(a + (i) * 8, t & (ql_BASE - 1));
+        i = i + 1;
+    }
+    while (i > 0 && get64(a + (i - 1) * 8) == 0) { i = i - 1; }
+    return i;
+}
+
+fn ql_pack_bits(dst, hi, lo) {
+    put64(dst + 48, hi);
+    put64(dst + 56, lo);
+    return dst;
+}
+
+// Round a normalized positive ratio to the selected precision. The
+// caller retains exponent handling; it is not live during long division.
+fn ql_round(a, an, b, m, precision, dst) {
+    var n = ql_subtract(a, an, b, m);
+    var bits = precision;
+    var lo: u64 = 1;
+    // This accumulator stays below 2^50; signed comparison also preserves
+    // byte-identical lowering between the frozen and live compilers.
+    var hi: i64 = 0;
+    while (bits > 0) {
+        n = ql_multiply_add(a, n, 2, 0);
+        var next: u64 = 0;
+        if (ql_compare(a, n, b, m) >= 0) {
+            n = ql_subtract(a, n, b, m);
+            next = 1;
+        }
+        hi = (hi << 1) | ((lo >> 63) & 1);
+        lo = (lo << 1) | next;
+        bits = bits - 1;
+    }
+    let doubled = ql_multiply_add(a, n, 2, 0);
+    let tie = ql_compare(a, doubled, b, m);
+    if (tie > 0 || (tie == 0 && (lo & 1) != 0)) {
+        lo = lo + 1;
+        if (lo == 0) { hi = hi + 1; }
+    }
+    put64(dst + 56, lo);
+    return hi;
+}
+
+fn ql_finish(a, an, b, bn, scale, dst) {
+    var n = an;
+    var m = bn;
+    var e = ql_bit_length(a, n) - ql_bit_length(b, m);
+    if (e < 0) { n = ql_shift(a, n, -e); }
+    else if (e > 0) { m = ql_shift(b, m, e); }
+    if (ql_compare(a, n, b, m) < 0) {
+        n = ql_multiply_add(a, n, 2, 0);
+        e = e - 1;
+    }
+    e = e + scale;
+    if (e > ql_MAX_NORMAL_EXPONENT) { return ql_pack_bits(dst, 9223090561878065152, 0); }
+    if (e < -16495) { return ql_pack_bits(dst, 0, 0); }
+    if (e == -16495) {
+        // q = 0, and a/b >= 1 means at or above the half-ulp boundary.
+        return ql_pack_bits(dst, 0, ql_compare(a, n, b, m) > 0);
+    }
+    var out_exp = e + 16383;
+    var bits = 112;
+    if (e < -16382) {
+        out_exp = 0;
+        bits = e + 16494;
+    }
+    let hi = ql_round(a, n, b, m, bits, dst);
+    let lo = get64(dst + 56);
+    var fraction_hi = hi;
+    if (hi >= 562949953421312 || (out_exp == 0 && hi == 281474976710656)) {
+        out_exp = out_exp + 1;
+        fraction_hi = 0;
+    }
+    return ql_pack_bits(dst, (out_exp << 48) | (fraction_hi & 281474976710655), lo);
+}
+
+// The lexer has already validated the spelling and enforced the byte limit.
+fn ql_decode(text, size, dst) {
+    let a = alloc(ql_LIMBS * 8);
+    let b = alloc(ql_LIMBS * 8);
+    var i = 0;
+    var n = 0;
+    var significant = 0;
+    var fraction = 0;
+    var dot = 0;
+    while (i < size) {
+        let c = get8(text + i);
+        if (((c | 32) == 101)) { break; }
+        i = i + 1;
+        if (c == 46) { dot = 1; continue; }
+        fraction = fraction + dot;
+        if (n == 0 && c == 48) { continue; }
+        significant = significant + 1;
+        n = ql_multiply_add(a, n, 10, c - 48);
+    }
+    var scale = 0;
+    if (i < size) {
+        i = i + 1;
+        let c = get8(text + i);
+        let neg = c == 45;
+        i = i + (neg | (c == 43));
+        while (i < size && scale < ql_EXP_CAP) {
+            scale = scale * 10 + get8(text + i) - 48;
+            i = i + 1;
+        }
+        scale = scale * (1 - 2 * neg);
+    }
+    if (n == 0) { return ql_pack_bits(dst, 0, 0); }
+    scale = scale - fraction;
+    let order = significant - 1 + scale;
+    if (order < -4966) { return ql_pack_bits(dst, 0, 0); }
+    if (order > ql_MAX_DECIMAL_ORDER) { return ql_pack_bits(dst, 9223090561878065152, 0); }
+    put64(b, 1);
+    var m = 1;
+    var j = 0;
+    while (j < scale) {
+        n = ql_multiply_add(a, n, 5, 0);
+        j = j + 1;
+    }
+    j = 0;
+    while (j < -scale) {
+        m = ql_multiply_add(b, m, 5, 0);
+        j = j + 1;
+    }
+    return ql_finish(a, n, b, m, scale, dst);
+}
