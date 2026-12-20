@@ -369,6 +369,17 @@ fn ps_live_ast(st, ast, sha, file, name, actual, env, repeat) {
         tst_out("\n");
         return 0;
     }
+    // The ARM assembler is a named dependency, not an entry file.
+    if (zcr_strcmp(name, "as.zcr") == 0) {
+        let graph = alloc(OUT_CAP);
+        let n = zcr_readfile(actual, graph, OUT_CAP - 1);
+        if (n <= 0 || n >= OUT_CAP - 1 ||
+            tst_find(graph, n, "(fn mod.as_arm64.arm_assemble [") < 0 ||
+            tst_find(graph, n, "(call mod.as_arm64.arm_assemble\n") < 0) {
+            tst_bad(st, "assembler source tree does not contain its named ARM assembler");
+            return 0;
+        }
+    }
     if (repeat != 0) {
         let hav = alloc(24);
         put64(hav, sha);
@@ -496,7 +507,7 @@ fn main(hp, sp) i64 {
     put64(zincar + 48, "backend_windows.zcr");
 
     put64(zincar + 56, "as.zcr");
-    put64(zincar + 64, "as_arm64.zcr");
+    put64(zincar + 64, "jitc.zcr");
     put64(zincar + 72, "asmprint.zcr");
     put64(zincar + 80, "astdump.zcr");
     put64(zincar + 88, "backend.zcr");
