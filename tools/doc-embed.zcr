@@ -1,0 +1,74 @@
+use std.args
+use std.io
+
+// Build-time input is the repository's canonical Markdown. The output module
+// stores exact bytes, not a parallel copy of the documentation.
+fn emit(bytes: scoped []u8) i64 {
+    if io::write_all(io::STDOUT, bytes) != len(bytes) { return 1; }
+    return 0
+}
+
+fn emit_text(line: scoped []u8) i64 {
+    return emit(line)
+}
+
+fn emit_page(path: str) i64 {
+    let input = file_open_read(path)
+    if file_status(input) < 0 { return 1; }
+    let hex: []u8 = "0123456789abcdef"
+    var buf: [256]u8 = []
+    var escaped: [1024]u8 = []
+    while true {
+        let n = file_read(input, view_mut(buf))
+        if n < 0 { return 1; }
+        if n == 0 { return 0; }
+        for (var at = 0; at < n; at = at + 1) {
+            let byte = buf[at]
+            escaped[at * 4] = 92
+            escaped[at * 4 + 1] = 120
+            escaped[at * 4 + 2] = hex[byte / 16]
+            escaped[at * 4 + 3] = hex[byte % 16]
+        }
+        if emit_text("        if self::write_page(\"") != 0 { return 1; }
+        if emit(escaped[0..n * 4]) != 0 { return 1; }
+        if emit_text("\") != 0 { return 1; }\n") != 0 { return 1; }
+    }
+}
+
+fn topic_byte(b: i64) bool {
+    return (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+}
+
+fn valid_topic(topic: scoped []u8) bool {
+    if len(topic) == 0 { return false; }
+    for (var i = 0; i < len(topic); i = i + 1) {
+        if !topic_byte(topic[i]) { return false; }
+    }
+    return true
+}
+
+fn main() i64 {
+    let argc = args::count()
+    if argc < 3 || argc % 2 == 0 { return 2; }
+    if emit_text("module doc_pages\nuse std.io\n\nfn write_page(bytes: scoped []u8) i64 {\n    if io::write_all(io::STDOUT, bytes) != len(bytes) { return 1; }\n    return 0\n}\n\nfn same(a: scoped []u8, b: scoped []u8) bool {\n    if len(a) != len(b) { return false; }\n    for (var i = 0; i < len(a); i = i + 1) {\n        if a[i] != b[i] { return false; }\n    }\n    return true\n}\n\npub fn show(topic: scoped []u8) i64 {\n") != 0 { return 1; }
+    for (var i = 1; i < argc; i = i + 2) {
+        let topic = args::get(i)
+        if !valid_topic(str_view(topic)) { return 2; }
+        if emit_text("    if self::same(topic, \"") != 0 { return 1; }
+        if emit(str_view(topic)) != 0 { return 1; }
+        if emit_text("\") {\n") != 0 { return 1; }
+        if emit_page(args::get(i + 1)) != 0 {
+            io::eprintln("cannot embed documentation resource")
+            return 1
+        }
+        if emit_text("        return 0\n    }\n") != 0 { return 1; }
+    }
+    if emit_text("    return 2\n}\n\npub fn topics() i64 {\n    return self::write_page(\"Topics:\\n") != 0 { return 1; }
+    for (var i = 1; i < argc; i = i + 2) {
+        let topic = args::get(i)
+        if emit_text("  ") != 0 { return 1; }
+        if emit(str_view(topic)) != 0 { return 1; }
+        if emit_text("\\n") != 0 { return 1; }
+    }
+    return emit_text("\")\n}\n")
+}
