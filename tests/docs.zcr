@@ -81,5 +81,31 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "quickstart block stdout or exit status differs");
     }
+    let undef = alloc(1024);
+    tst_path(undef, scratch, "undefined.zcr");
+    put64(av + 0, extractor);
+    put64(av + 8, "docs/quickstart.md");
+    put64(av + 16, "undefined");
+    put64(av + 24, 0);
+    let broken = tst_capture(av, env, buf, 8192);
+    if (tst_code(broken) != 0 || tst_len(broken) == 0 || tst_len(broken) >= 8192 ||
+        tst_write_n(undef, buf, tst_len(broken), env) != 0) {
+        tst_bad(st, "extract the exact documented failing source");
+        return tst_summary(st, "DOCS");
+    }
+    let check = alloc(6 * 8);
+    put64(check + 0, z1);
+    put64(check + 8, undef);
+    put64(check + 16, target);
+    put64(check + 24, stdlib);
+    put64(check + 32, "--safe");
+    put64(check + 40, 0);
+    let failure = tst_capture_all(check, env, buf, 8192);
+    if (tst_code(failure) == 1 && tst_len(failure) < 8192 &&
+        tst_find(buf, tst_len(failure), "undefined.zcr:1:24: semantic error: undefined variable missing") >= 0) {
+        tst_ok(st, "quickstart block fails with the documented diagnostic");
+    } else {
+        tst_bad(st, "quickstart block diagnostic or exit status differs");
+    }
     return tst_summary(st, "DOCS");
 }

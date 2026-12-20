@@ -114,21 +114,15 @@ Errors point to `file:line:column`; the command returns a nonzero status.
 
 In `undefined.zcr`:
 
-```text
+```zincar doctest=undefined
 fn main() i64 { return missing; }
 ```
 
 The compiler reports `undefined.zcr:1:24: semantic error: undefined variable missing`.
 Define `missing` first or return an existing value.
 
-In `semicolon.zcr`:
-
-```text
-fn main() i64 { return 1 }
-```
-
-The compiler reports `semicolon.zcr:1:26: syntax error` and says it expected
-`;` but read `}`. Add the semicolon after `1`.
+Statements on separate lines can omit the semicolon. Keep the semicolon
+when writing a single-line function body, as above.
 
 On Linux and macOS you can use `./bin/zincar check file.zcr` to check a
 program without writing an executable.
@@ -136,8 +130,9 @@ program without writing an executable.
 ## Tests and upgrades
 
 Run `./bin/zincar test docs` on POSIX to check this page. The native
-extractor reads the named Markdown fence; the test compiles that exact
-source in checked mode and asserts its output and exit status.
+extractor reads the named Markdown fences. The test checks the first
+program's output and the undefined-variable diagnostic, using the exact
+source shown above.
 
 - **Linux/macOS:** `python3 tools/bootstrap.py --install` builds and installs
 the compiler, assembler and the installed script tools on Linux x86-64
