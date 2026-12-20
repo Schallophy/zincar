@@ -75,6 +75,11 @@ if printf '    // zincar-source-v1: update-i64\n    x = (y + 1);\n' | "$TMP/rend
     exit 1
 fi
 [ ! -s "$TMP/stale" ]
+if printf '    // zincar-source-v1: update-i64\n    x = (x + 1) * (2);\n' | "$TMP/render" > "$TMP/stale-shape" 2> "$TMP/error"; then
+    echo 'inconsistent outer statement accepted' >&2
+    exit 1
+fi
+[ ! -s "$TMP/stale-shape" ]
 grep -Fq 'inconsistent update body' "$TMP/error"
 if printf '// zincar-source-v1: update-i64' | "$TMP/render" > "$TMP/truncated" 2> "$TMP/error"; then
     echo 'truncated metadata accepted' >&2
