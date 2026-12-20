@@ -7,6 +7,21 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER_STACK = "--stack=compiler"
 
+LIVE_MAIN_MODULES = ROOT / "compiler/main.modules"
+
+
+def live_main_module_args(*, absolute=False):
+    """The explicit source registry for the live compiler entry only."""
+    source = LIVE_MAIN_MODULES.read_bytes().decode("ascii").replace("\r\n", "\n")
+    names = source.split("\n")[:-1]
+    if (not source.endswith("\n") or not 1 <= len(names) <= 16
+            or len(names) != len(set(names))
+            or any(len(name) > 127 or not re.fullmatch(r"compiler/[a-z0-9_]+\.zcr", name)
+                   or not (ROOT / name).is_file() for name in names)):
+        raise ValueError("invalid live compiler module list: compiler/main.modules")
+    return ["--module-source=" + (str(ROOT / name) if absolute else name)
+            for name in names]
+
 
 def live_stack_mib():
     """Read the live pinned-AST and recursive-frame policy; no eval."""

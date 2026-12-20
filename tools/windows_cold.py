@@ -191,7 +191,8 @@ def native(pair, previous_wrapped):
     replay.unlink()
     print("WINDOWS-AS-LADDER PASS: frozen and current assemblers produced identical tooling", flush=True)
     pair = pair[0], assembler
-    build("compiler/main.zcr", "bin/zincar1.exe", *flags)
+    build("compiler/main.zcr", "bin/zincar1.exe", *flags,
+          *TOOL_POLICY["live_main_module_args"]())
     pair = ROOT / "bin/zincar1.exe", assembler
     for tool in pair:
         verify_stack(tool, TOOL_POLICY["live_stack_mib"]())

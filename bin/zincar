@@ -245,11 +245,13 @@ class Tools:
 
     def c1_stale(self):
         return (stale(self.c1, [os.path.join(ROOT, d) for d in ('compiler',)], ".zcr")
-                or os.path.getmtime(os.path.join(ROOT, "lib/source.zcr")) > os.path.getmtime(self.c1))
+                or os.path.getmtime(os.path.join(ROOT, "lib/source.zcr")) > os.path.getmtime(self.c1)
+                or not self.live_main_current(self.c1))
 
     def base_stale(self):
         return (stale(self.base, [os.path.join(ROOT, d) for d in ('compiler', 'rt')], ".zcr")
-                or os.path.getmtime(os.path.join(ROOT, "lib/source.zcr")) > os.path.getmtime(self.base))
+                or os.path.getmtime(os.path.join(ROOT, "lib/source.zcr")) > os.path.getmtime(self.base)
+                or not self.live_main_current(self.base))
 
     def asm_stale(self):
         if not os.path.exists(self.asm):
@@ -442,12 +444,28 @@ class Tools:
         self.set_origin(self.asm, label)
         return 0
 
+    def live_main_args(self):
+        return tool_policy()["live_main_module_args"](absolute=True)
+
+    def live_main_marker(self, module_args):
+        h = hashlib.sha256()
+        for arg in module_args:
+            h.update(os.fsencode(os.path.relpath(arg[16:], ROOT)) + b"\0")
+        return "\nmodules:" + h.hexdigest()
+
+    def live_main_current(self, product):
+        return self.get_origin(product).endswith(self.live_main_marker(self.live_main_args()))
+
+    def set_live_main_origin(self, product, label, module_args):
+        self.set_origin(product, label.split("\n", 1)[0] + self.live_main_marker(module_args))
+
     def build_base(self, compiler, label):
         """Compile compiler/main.zcr with <compiler>; the new zincar-as assembles it."""
+        module_args = self.live_main_args()
         cas = os.path.join(CACHE, "tmp.%d.base.cas" % os.getpid())
         with open(cas, "wb") as fh:
             rc = run([compiler, os.path.join(ROOT, "compiler/main.zcr"),
-                      "--target=" + self.target] + self.tool_stack_args(compiler), stdout=fh)
+                      "--target=" + self.target] + self.tool_stack_args(compiler) + module_args, stdout=fh)
         ok = rc == 0 and self.assemble_to(cas, self.base) == 0
         try:
             os.unlink(cas)
@@ -455,7 +473,7 @@ class Tools:
             pass
         if not ok:
             return 1
-        self.set_origin(self.base, label)
+        self.set_live_main_origin(self.base, label, module_args)
         return 0
 
     def build_test_tools(self, compiler, assembler, label):
@@ -467,10 +485,11 @@ class Tools:
                  os.path.join(d, "zincar-as")),
                 ("compiler/asmprint.zcr", os.path.join(d, "zincar-be"),
                  os.path.join(d, "zincar-as"))):
+            module_args = self.live_main_args() if src == "compiler/main.zcr" else []
             cas = os.path.join(CACHE, "tmp.%d.test.cas" % os.getpid())
             with open(cas, "wb") as fh:
                 rc = run([compiler, os.path.join(ROOT, src),
-                          "--target=" + self.target] + self.tool_stack_args(compiler), stdout=fh)
+                          "--target=" + self.target] + self.tool_stack_args(compiler) + module_args, stdout=fh)
             ok = rc == 0 and self.assemble_by(asm, cas, out) == 0
             try:
                 os.unlink(cas)
@@ -478,7 +497,10 @@ class Tools:
                 pass
             if not ok:
                 return 1
-            self.set_origin(out, label)
+            if module_args:
+                self.set_live_main_origin(out, label, module_args)
+            else:
+                self.set_origin(out, label)
         return 0
     def ensure_asm(self):
         if self.bootstrap != "anchor" and not self.asm_stale():
@@ -535,10 +557,11 @@ class Tools:
             return
         self.ensure_asm()
         self.ensure_base()
+        module_args = self.live_main_args()
         cas = os.path.join(CACHE, "tmp.%d.cas" % os.getpid())
         with open(cas, "wb") as fh:
             rc = run([self.base, os.path.join(ROOT, "compiler/main.zcr"), "--opt",
-                      "--target=" + self.target, tool_policy()["COMPILER_STACK"]], stdout=fh)
+                      "--target=" + self.target, tool_policy()["COMPILER_STACK"]] + module_args, stdout=fh)
         if rc != 0:
             os.unlink(cas)
             sys.exit(1)
@@ -547,7 +570,7 @@ class Tools:
             sys.exit(1)
         os.unlink(cas)
         # The optimized build's origin is the base it came from.
-        self.set_origin(self.c1, "opt:" + self.get_origin(self.base))
+        self.set_live_main_origin(self.c1, "opt:" + self.get_origin(self.base), module_args)
 
     def ensure_mkexe(self):
         if self.target == "linux-aarch64":

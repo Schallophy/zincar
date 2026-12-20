@@ -63,7 +63,7 @@ def source_inputs(root, windows=False):
     """Enumerate the exact source-only bootstrap staging inventory."""
     root = Path(root).resolve()
     files = [root / name for name in (
-        "tools/tool_policy.py",
+        "tools/tool_policy.py", "compiler/main.modules",
         "tools/jit_tools.py", "tools/jit_linux.py",
         "bin/zincar", "zincarc", "bootstrap.lock", "tools/bootstrap.py", "tools/capacity_gate.py",
         "tools/check-label-growth.sh",

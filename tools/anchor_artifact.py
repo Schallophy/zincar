@@ -220,10 +220,11 @@ def verify_posix(work, target, tools, frozen, token_previous, token_pair):
         output.chmod(0o700)
         return code, data
 
-    stack = runpy.run_path(str(work / "tools/tool_policy.py"))["COMPILER_STACK"]
+    policy = runpy.run_path(str(work / "tools/tool_policy.py"))
+    main_flags = [policy["COMPILER_STACK"], *policy["live_main_module_args"]()]
     compiler2, compiler3 = test / "zincar2", test / "zincar3"
-    a, second = compile_file(compiler1, "compiler/main.zcr", compiler2, [stack])
-    b, third = compile_file(compiler2, "compiler/main.zcr", compiler3, [stack])
+    a, second = compile_file(compiler1, "compiler/main.zcr", compiler2, main_flags)
+    b, third = compile_file(compiler2, "compiler/main.zcr", compiler3, main_flags)
     if not second or second != third or second != compiler1.read_bytes() or a != b:
         raise ValueError("current-tool generations do not converge")
     for source, want in (("examples/fib.zcr", 55), ("examples/samples.zcr", 42),
@@ -240,7 +241,7 @@ def verify_posix(work, target, tools, frozen, token_previous, token_pair):
     if tools.build_asm(str(compiler), str(assembler), tools.anchor_label()) != 0:
         raise ValueError("could not reconstruct the public launcher assembler")
     shutil.copy2(compiler1, tools.base)
-    tools.set_origin(tools.base, tools.anchor_label())
+    tools.set_live_main_origin(tools.base, tools.anchor_label(), tools.live_main_args())
     tools.ensure_tools()  # still builds the small seed to preserve launcher behavior
     print(f"Fast public-tool setup (including original seed): {perf_counter() - start:.3f} s", flush=True)
 
