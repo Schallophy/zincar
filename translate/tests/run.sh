@@ -62,6 +62,13 @@ else
     fail=$((fail+1))
 fi
 
+# Run the independent owned-source materializer contract.
+if ZTR="$ZTR" ZINCAR="$ZINCAR" CLANG="$CLANG" sh "$ROOT/translate/tests/source-handoff.sh"; then
+    echo "PASS Zincar source materialization"; pass=$((pass+1))
+else
+    echo "FAIL Zincar source materialization"; fail=$((fail+1))
+fi
+
 # C labels sharing one body use a single native Zincar case list.
 if "$ZTR" "$ROOT/translate/tests/cases/switch_labels.c" --entry main --module shared_labels \
         -o "$TMP/shared-labels.zcr" >"$TMP/shared-labels.log" 2>&1 &&

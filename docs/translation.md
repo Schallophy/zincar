@@ -803,3 +803,33 @@ those.
   this scalar XXH32/XXH64 workload.
 - The translator is not yet self-hosted; the compiler/assembler self-bootstrap
   chain does not depend on Clang or the translator.
+
+### Zincar-owned source notation (experimental)
+
+The plain converter still emits directly compilable Zincar and does not opt
+in to presentation changes. To materialize current presentation syntax,
+build the Zincar renderer once and run the composed translation pipeline:
+
+```sh
+zincar build tools/render-source.zcr --safe --opt -o .build/translate/render-source
+translate/materialize.sh result.zcr input.c --entry main --module translated
+```
+
+The pipeline asks the unchanged C converter to emit portable assignments
+with opt-in v1 metadata. For example, the markup for a discarded signed
+`i64` update accompanies the portable statement `total = (total + delta);`.
+The Zincar renderer alone owns the choice to write `total += delta;`. Its
+`--portable` mode strips consumed metadata while preserving the assignment
+notation. New presentation rules over the same normalized operation can
+ship in the renderer without rebuilding the C converter.
+
+This prototype describes only signed 64-bit named-local updates whose
+result is discarded and whose right operand has no side effects. Conversion
+semantics, value-producing assignments, promotions, pointer arithmetic,
+and evaluation order remain the translator’s responsibility. This is not
+a general formatter or a claim that unrepresented semantics adopt new
+syntax automatically. Unknown versions pass through; a recognized marker
+must agree with its following normalized statement or rendering fails.
+Compile the rendered program normally: metadata does not override type
+checking or grant permission. The composed command stages its output and
+does not replace the destination if translation or rendering fails.
