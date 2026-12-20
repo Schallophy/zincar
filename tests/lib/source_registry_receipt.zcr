@@ -1,0 +1,258 @@
+// Existing receipt wire format: count, digest of records, then path/digest rows.
+const RR_HEADER = 40;
+const RR_PATH = 1024;
+const RR_ROW = 1056;
+const RR_CAP = 40 + 65 * 1056 + 1;
+const RR_OUT = 32768;
+
+fn rr_write(dir, name, contents, env) i64 {
+    let path = alloc(1024);
+    tst_path(path, dir, name);
+    return tst_write_str(path, contents, env);
+}
+
+fn rr_hex(byte) i64 {
+    if (byte >= 97) { return byte - 87; }
+    return byte - 48;
+}
+
+fn rr_digest_eq(bytes, hex) i64 {
+    for (var i = 0; i < 32; i = i + 1) {
+        if (get8(bytes + i) != 16 * rr_hex(get8(hex + 2 * i)) + rr_hex(get8(hex + 2 * i + 1))) { return 0; }
+    }
+    return 1;
+}
+
+// Independent SHA-256 reference values generated with sha256sum, over exact
+// unstripped source bytes and the assembled five-record reference table.
+fn rr_expected(buf, n, names) i64 {
+    if (n != RR_HEADER + 5 * RR_ROW || get64(buf) != 5 ||
+        rr_digest_eq(buf + 8, "e200468a02328d1a3c55fc5eb8adb87ed8aa67cd1ced35f76e361b94da07e4b1") == 0) {
+        return 0;
+    }
+    let digests = alloc(5 * 8);
+    put64(digests, "60a56c47055e8785c8233c704519b6f53f0db8d04261d0001d37effecc366b02");
+    put64(digests + 8, "4be96f3bb65499c354bda4f11ae3e4945fe2895f7d2515aabb3a72e14865454c");
+    put64(digests + 16, "d0c84eb9eb97f4b3888fdffed43ae10fc54dd4b64111b36e1213c3787ca4c38e");
+    put64(digests + 24, "bcccbe5cd701634930147d70502fc5b24b798dbd584e4507eefecc25413fb3af");
+    put64(digests + 32, "b004d84a2369dd20ce56ec13423ae6b1120ae518109d4b25df17de1b47ce8928");
+    for (var i = 0; i < 5; i = i + 1) {
+        let row = buf + RR_HEADER + i * RR_ROW;
+        let path = get64(names + i * 8);
+        let width = zcr_strlen(path);
+        if (tst_eq(row, width, path, width) == 0 || rr_digest_eq(row + RR_PATH, get64(digests + i * 8)) == 0) {
+            return 0;
+        }
+        for (var j = width; j < RR_PATH; j = j + 1) {
+            if (get8(row + j) != 0) { return 0; }
+        }
+    }
+    return 1;
+}
+
+fn rr_admit(st, dir, cc, assembler, env, argv, names, bodies) i64 {
+    let av = alloc(14 * 8);
+    put64(av, cc);
+    put64(av + 8, "--win-cache-seal");
+    put64(av + 16, "app");
+    put64(av + 24, "app.stamp");
+    put64(av + 32, "first.receipt");
+    put64(av + 40, assembler);
+    put64(av + 48, "receipt-regression");
+    put64(av + 56, "");
+    put64(av + 64, "entry.zcr");
+    for (var i = 0; i < 4; i = i + 1) {
+        put64(av + (9 + i) * 8, get64(argv + (5 + i) * 8));
+    }
+    put64(av + 13 * 8, 0);
+    let out = alloc(1024);
+    if (tst_code(tst_capture_in(av, dir, env, out, 1023)) != 0) {
+        tst_bad(st, "receipt admission refuses an exact source set");
+        return 0;
+    }
+    put64(av + 8, "--win-cache-check");
+    if (tst_code(tst_capture_in(av, dir, env, out, 1023)) != 0) {
+        tst_bad(st, "receipt admission cannot reuse the exact source set");
+        return 0;
+    }
+    for (var i = 3; i < 5; i = i + 1) {
+        let name = get64(names + i * 8);
+        let body = get64(bodies + i * 8);
+        let edited = alloc(256);
+        tst_cat(edited, body, "// edited after build\n");
+        if (rr_write(dir, name, edited, env) != 0 ||
+            tst_code(tst_capture_in(av, dir, env, out, 1023)) != 3 ||
+            rr_write(dir, name, body, env) != 0 ||
+            tst_code(tst_capture_in(av, dir, env, out, 1023)) != 0) {
+            tst_bad(st, "receipt admission does not track a transitive or unused source edit");
+            return 0;
+        }
+    }
+    let stamp = alloc(1024);
+    tst_path(stamp, dir, "not-issued.stamp");
+    put64(av + 8, "--win-cache-seal");
+    put64(av + 24, "not-issued.stamp");
+    put64(av + 32, "invalid.receipt");
+    if (rr_write(dir, "invalid.receipt", "Truncated", env) != 0 ||
+        tst_code(tst_capture_in(av, dir, env, out, 1023)) != 3 || sys_access(stamp, 0) == 0) {
+        tst_bad(st, "receipt admission cannot reject an incomplete receipt");
+        return 0;
+    }
+    tst_ok(st, "receipt admission accepts exact inputs and rejects stale or incomplete inputs");
+    return 1;
+}
+
+fn rr_capacity(st, dir, argv, env, cas, n) i64 {
+    let path = alloc(1024);
+    let out = alloc(RR_OUT);
+    tst_path(path, dir, "bad.receipt");
+    put64(argv + 32, "--source-receipt=bad.receipt");
+    put64(argv + 72, "--module-source=duplicate.zcr");
+    put64(argv + 80, 0);
+    let bad = tst_capture_in(argv, dir, env, out, RR_OUT - 1);
+    let message = tst_capture_all_in(argv, dir, env, out, RR_OUT - 1);
+    if (tst_code(bad) != 1 || tst_len(bad) != 0 || sys_access(path, 0) == 0 ||
+        tst_code(message) != 1 || tst_find(out, tst_len(message), "duplicate listed module") < 0) {
+        tst_bad(st, "duplicate module did not reject without publishing a receipt or assembly");
+        return 0;
+    }
+    let duplicatesrc = alloc(1024);
+    tst_path(duplicatesrc, dir, "duplicate.zcr");
+    sys_unlink(duplicatesrc);
+    let options = alloc(60 * 64);
+    let name = alloc(64);
+    let content = alloc(64);
+    let file = alloc(64);
+    for (var i = 0; i < 60; i = i + 1) {
+        let p = tst_append(name, 0, "extra_");
+        let end = tst_append_dec(name, p, i);
+        put8(name + end, 0);
+        tst_cat(file, name, ".zcr");
+        tst_cat(content, "module ", name);
+        let width = zcr_strlen(content);
+        put8(content + width, 10);
+        put8(content + width + 1, 0);
+        if (rr_write(dir, file, content, env) != 0) {
+            tst_bad(st, "cannot write the receipt budget fixture");
+            return 0;
+        }
+        let option = options + i * 64;
+        tst_cat(option, "--module-source=", file);
+        put64(argv + (9 + i) * 8, option);
+    }
+    let option = get64(argv + 68 * 8);
+    put64(argv + 68 * 8, 0);
+    put64(argv + 32, "--source-receipt=boundary.receipt");
+    let boundary = tst_capture_in(argv, dir, env, out, RR_OUT - 1);
+    let receipt = alloc(RR_CAP);
+    tst_path(path, dir, "boundary.receipt");
+    if (tst_code(boundary) != 0 || tst_eq(cas, n, out, tst_len(boundary)) == 0 ||
+        tst_read(path, receipt, RR_CAP) != RR_HEADER + 64 * RR_ROW || get64(receipt) != 64) {
+        tst_bad(st, "64-file receipt boundary does not publish an exact receipt");
+        return 0;
+    }
+    put64(argv + 68 * 8, option);
+    put64(argv + 69 * 8, 0);
+    put64(argv + 32, "--source-receipt=overflow.receipt");
+    let overflow = tst_capture_in(argv, dir, env, out, RR_OUT - 1);
+    tst_path(path, dir, "overflow.receipt");
+    if (tst_code(overflow) != 0 || tst_eq(cas, n, out, tst_len(overflow)) == 0 ||
+        sys_access(path, 0) == 0) {
+        tst_bad(st, "65-file input should still compile, but must not publish a partial receipt");
+        return 0;
+    }
+    tst_ok(st, "duplicate registry rejects and the receipt budget publishes no partial receipt");
+    return 1;
+}
+
+fn rr_check(st, tools, scratch, env) i64 {
+    let dir = alloc(1024);
+    tst_path(dir, scratch, "registry-receipt");
+    if (tst_mkdir(dir) != 0) {
+        tst_bad(st, "cannot create receipt test directory");
+        return 0;
+    }
+    let names = alloc(5 * 8);
+    put64(names, "entry.zcr");
+    put64(names + 8, "arithmetic.zcr");
+    put64(names + 16, "base.zcr");
+    put64(names + 24, "leaf.zcr");
+    put64(names + 32, "unused.zcr");
+    let bodies = alloc(5 * 8);
+    put64(bodies, "use arithmetic\nfn main() i64 { return arithmetic::answer(); }\n");
+    put64(bodies + 8, "/* The loader must hash these original bytes before stripping comments. */\nmodule arithmetic\nuse base\npub fn answer() i64 { return base::amount() + 2; }\n");
+    put64(bodies + 16, "module base\nimport \"leaf.zcr\";\npub fn amount() i64 { return leaf::n(); }\n");
+    put64(bodies + 24, "module leaf\npub fn n() i64 { return 40; }\n");
+    put64(bodies + 32, "module unused\nunparsed unused module body!\n");
+    for (var i = 0; i < 5; i = i + 1) {
+        if (rr_write(dir, get64(names + i * 8), get64(bodies + i * 8), env) != 0) {
+            tst_bad(st, "cannot write receipt test module");
+            return 0;
+        }
+    }
+    if (rr_write(dir, "duplicate.zcr", get64(bodies + 16), env) != 0) {
+        tst_bad(st, "cannot write duplicate receipt test module");
+        return 0;
+    }
+    let cc = alloc(1024);
+    let assembler = alloc(1024);
+    tst_path(cc, tools, "zincar1");
+    tst_path(assembler, tools, "zincar-as");
+    let argv = alloc(70 * 8);
+    put64(argv, cc);
+    put64(argv + 8, "entry.zcr");
+    put64(argv + 16, "--target=linux-x86_64");
+    put64(argv + 24, "--safe");
+    put64(argv + 32, "--source-receipt=first.receipt");
+    put64(argv + 40, "--module-source=unused.zcr");
+    put64(argv + 48, "--module-source=base.zcr");
+    put64(argv + 56, "--module-source=arithmetic.zcr");
+    put64(argv + 64, "--module-source=leaf.zcr");
+    put64(argv + 72, 0);
+    let cas = alloc(RR_OUT);
+    let other = alloc(RR_OUT);
+    let first = tst_capture_in(argv, dir, env, cas, RR_OUT - 1);
+    put64(argv + 32, "--source-receipt=again.receipt");
+    let again = tst_capture_in(argv, dir, env, other, RR_OUT - 1);
+    let path = alloc(1024);
+    let path2 = alloc(1024);
+    let bytes = alloc(RR_CAP);
+    tst_path(path, dir, "first.receipt");
+    tst_path(path2, dir, "again.receipt");
+    let m = tst_read(path, bytes, RR_CAP);
+    let n = tst_len(first);
+    if (tst_code(first) != 0 || tst_code(again) != 0 || n <= 0 ||
+        tst_eq(cas, n, other, tst_len(again)) == 0 || rr_expected(bytes, m, names) == 0 ||
+        tst_files_equal(path, path2, env) == 0) {
+        tst_bad(st, "receipt source order, exact digests, or repeatability mismatch");
+        return 0;
+    }
+    tst_ok(st, "five exact root-first receipt records match independent digests");
+    let asav = alloc(32);
+    tst_path(path, dir, "app.cas");
+    tst_path(path2, dir, "app");
+    put64(asav, assembler);
+    put64(asav + 8, "app.cas");
+    put64(asav + 16, "--target=linux-x86_64");
+    put64(asav + 24, 0);
+    if (tst_write_n(path, cas, n, env) != 0) {
+        tst_bad(st, "cannot write receipt test assembly");
+        return 0;
+    }
+    let built = tst_capture_in(asav, dir, env, other, RR_OUT - 1);
+    if (tst_code(built) != 0 || tst_len(built) <= 0 ||
+        tst_write_n(path2, other, tst_len(built), env) != 0 || tst_chmod_x(path2) != 0) {
+        tst_bad(st, "cannot assemble receipt test program");
+        return 0;
+    }
+    put64(asav, path2);
+    put64(asav + 8, 0);
+    if (tst_run_quiet(asav, env) != 42) {
+        tst_bad(st, "receipt test program did not exit 42");
+        return 0;
+    }
+    tst_ok(st, "source-registry receipt test program exits 42");
+    rr_admit(st, dir, cc, assembler, env, argv, names, bodies);
+    rr_capacity(st, dir, argv, env, cas, n);
+    return 1;
+}
