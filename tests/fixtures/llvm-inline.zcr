@@ -1,0 +1,40 @@
+// Inline hint policy: tiny helpers are force-inlined even without optimizer
+// passes, larger helpers stay eligible for the normal inliner, and recursive
+// tiny helpers remain valid inputs.
+
+fn tiny_add(a: i64, b: i64) i64 {
+    return a + b;
+}
+
+fn tiny_apply(x: i64) i64 {
+    return tiny_add(x, 3) * 2;
+}
+
+fn tiny_rec(n: i64) i64 {
+    if (n <= 0) {
+        return 0;
+    }
+    return n + tiny_rec(n - 1);
+}
+
+fn wide_sum(n: i64) i64 {
+    var total = 0;
+    var i = 0;
+    while (i < n) {
+        var j = 0;
+        while (j < n) {
+            total = total + i * j + j;
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main() i64 {
+    if (tiny_add(4, 5) != 9) { return 1; }
+    if (tiny_apply(4) != 14) { return 2; }
+    if (tiny_rec(10) != 55) { return 3; }
+    if (wide_sum(10) != 2475) { return 4; }
+    return 42;
+}
