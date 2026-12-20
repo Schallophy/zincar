@@ -731,6 +731,11 @@ fn parse_type(p) {
         w_tok(p);
         perr_end();
     }
+    if (tk_is_text(t, "f128")) {
+        if (depth) { param_error(p, t, "f128 pointer types are not supported"); }
+        adv(p);
+        return LANG_F128;
+    }
     if (!depth && tk_is_text(t, "f64") && !type_base_here(p, t)) {
         adv(p);
         return LANG_F64;
@@ -1686,7 +1691,7 @@ fn signature_type(p, binder) {
 // Only declaration-name tokens carry module visibility (set before compaction).
 fn enum_check_public_signature(p, f, tc) {
     if (get64(f + 48) != 2) { return 0; }
-    if (is_record(tc) && (get64(get64(p + 64) + (tc >> 8) * 32 + 16) & 1024)) {
+    if (is_record(tc) && tc != LANG_F128 && (get64(get64(p + 64) + (tc >> 8) * 32 + 16) & 1024)) {
         param_error(p, f, "public signature cannot expose a private record");
     }
     if (!enum_instance(tc)) { return 0; }
@@ -1791,7 +1796,7 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
         param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
     }
     if (borrow_mut) {
-        if (!is_record(code)) {
+        if (code == LANG_F128 || !is_record(code)) {
             param_error(p, pt, "mutable borrow parameters require a record value type");
         }
         if (decl_kind != 2 || uns != 0 || binder) {
@@ -1984,6 +1989,7 @@ fn parse_gvar(p) {
         adv(p);
         tcode = parse_type(p);
         if (tcode == LANG_F64) { param_error(p, nt, "f64 globals are not supported"); }
+        if (tcode == LANG_F128) { param_error(p, nt, "f128 globals are not supported"); }
     }
     need_op(p, "=", "(global variables must be initialized)");
     let v = parse_expr(p);
@@ -2031,6 +2037,7 @@ fn parse_struct(p) {
         need_op(p, ":", "(field type)");
         let tc = parse_type(p);
         if (tc == LANG_F64) { param_error(p, ft, "f64 fields are not supported"); }
+        if (tc == LANG_F128) { param_error(p, ft, "f128 fields are not supported"); }
         no_enum(p, ft, tc);
         if (is_record(tc)) {
             let child = tc >> 8;
@@ -2292,6 +2299,7 @@ fn dump_type(p, code) {
     if (code == OWNED_TEXT_RESULT) { ob(p, "Text"); return 0; }
     if (code == OWNED_BYTES_RESULT) { ob(p, "owned_bytes"); return 0; }
     if (code == LANG_F64) { ob(p, "f64"); return 0; }
+    if (code == LANG_F128) { ob(p, "f128"); return 0; }
     if (is_named(code)) {
         var depth = (code >> 4) & 15;
         while (depth > 0) { ob(p, "*"); depth = depth - 1; }
