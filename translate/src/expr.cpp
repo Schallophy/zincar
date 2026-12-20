@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <fstream>
 #include <functional>
+#include <optional>
 #include <sstream>
 
 #ifndef ZTR_VERSION
@@ -206,6 +207,12 @@ std::string Translator::convertTo(const Val& v, QualType to, std::vector<std::st
 Val Translator::emitLValue(const Expr* e, std::vector<std::string>& pre, bool stabilize) {
     if (!e) { errorNoLoc("missing lvalue expression"); return Val{"0", QualType()}; }
     e = e->IgnoreParens();
+    // A cast can introduce a volatile access even when all declarations
+    // have unqualified types. Don't lower it to an ordinary load/store.
+    if (e->getType().isVolatileQualified()) {
+        error(e->getExprLoc(), "access through a volatile lvalue is not supported");
+        return Val{"0", e->getType()};
+    }
     if (auto* ce = dyn_cast<ConstantExpr>(e)) return emitLValue(ce->getSubExpr(), pre, stabilize);
     if (auto* ew = dyn_cast<ExprWithCleanups>(e)) return emitLValue(ew->getSubExpr(), pre, stabilize);
     if (auto* dr = dyn_cast<DeclRefExpr>(e)) {
@@ -872,6 +879,11 @@ bool Translator::tryEmitSmallMemcpyToLocal(const CallExpr* ce, std::vector<std::
 
 Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool discard) {
     if (!e) return Val{"0", QualType(), true};
+    // Discarded lvalues need not have a Clang lvalue-to-rvalue cast.
+    if (e->isLValue() && e->getType().isVolatileQualified()) {
+        error(e->getExprLoc(), "access through a volatile lvalue is not supported");
+        return Val{"0", e->getType()};
+    }
     if (auto* pe = dyn_cast<ParenExpr>(e)) return emitExpr(pe->getSubExpr(), pre);
     if (auto* ce = dyn_cast<ConstantExpr>(e)) return emitExpr(ce->getSubExpr(), pre);
     if (auto* ew = dyn_cast<ExprWithCleanups>(e)) return emitExpr(ew->getSubExpr(), pre);
@@ -1004,6 +1016,35 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 pre.push_back(lv.code + " = " + tmp + ";");
                 return Val{tmp, lhsQT};
             }
+            // Annotate normalized updates only when C computes and
+            // stores signed 64-bit values, and the discarded result needs no
+            // temporary. Leave pointers, promotions, effects and value contexts
+            // on the explicit expression lowering path.
+            const auto* ref = dyn_cast<DeclRefExpr>(lhs->IgnoreParens());
+            const auto* var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+            auto signed64 = [&](QualType qt) {
+                IntInfo info;
+                return intInfo(qt, info) && !info.isUnsigned && info.bits == 64;
+            };
+            if (discard && !rhsSide && rp.empty() && var && var->hasLocalStorage() &&
+                isSimpleIdent(lv.code) && signed64(lhsQT) && signed64(compLhsQT) &&
+                signed64(compResQT)) {
+                using Op = SourceWriter::CompoundOp;
+                std::optional<Op> format;
+                switch (ca->getOpcode()) {
+                    case BO_AddAssign: format = Op::Add; break;
+                    case BO_SubAssign: format = Op::Subtract; break;
+                    case BO_MulAssign: format = Op::Multiply; break;
+                    case BO_DivAssign: format = Op::Divide; break;
+                    default: break;
+                }
+                if (format) {
+                    std::string value = convertTo(rv, compResQT, rp, rhs->getExprLoc());
+                    for (const auto& step : rp) pre.push_back(step);
+                    pre.push_back(SourceWriter::normalizedUpdate({lv.code, value}, *format, opt.sourceHandoff) + ";");
+                    return Val{"", lhsQT};
+                }
+            }
             // Convert old value to computation LHS type.
             Val oldVal{old, compLhsQT};
             std::string oldConv = convertTo(Val{old, lhsQT}, compLhsQT, rp, lhs->getExprLoc());
@@ -1085,8 +1126,6 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             for (const auto& p : rp) pre.push_back(p);
             // For a discarded update of an ordinary signed 64-bit local,
             // there is no result to capture and no storage narrowing to force.
-            const auto* ref = dyn_cast<DeclRefExpr>(lhs->IgnoreParens());
-            const auto* var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
             IntInfo dest;
             if (discard && var && var->hasLocalStorage() && isSimpleIdent(lv.code) &&
                 intInfo(lhsQT, dest) && dest.bits == 64 && !dest.isUnsigned) {
@@ -1320,6 +1359,23 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             return Val{"", to, true};
         }
         if (kind == CK_LValueToRValue) {
+            // An immediately read integer compound literal has no observable
+            // object identity. Emit its converted initializer at the read,
+            // not a synthetic object. Writes and address-taking still pass
+            // through the lvalue paths and remain unsupported.
+            if (const auto* literal = dyn_cast<CompoundLiteralExpr>(
+                    cast->getSubExpr()->IgnoreParenImpCasts())) {
+                if (isIntegerOrBool(to) && !literal->getType().isVolatileQualified()) {
+                    const Expr* initializer = literal->getInitializer();
+                    if (const auto* list = dyn_cast<InitListExpr>(initializer)) {
+                        initializer = list->getNumInits() == 1 ? list->getInit(0) : nullptr;
+                    }
+                    if (initializer) {
+                        Val value = emitExpr(initializer, pre);
+                        return Val{convertTo(value, to, pre, literal->getExprLoc()), to};
+                    }
+                }
+            }
             Val lv = emitLValue(cast->getSubExpr(), pre, false);
             if (isRecordType(lv.qt) || isArrayType(lv.qt)) {
                 error(cast->getExprLoc(), "aggregate values are not supported in value position");

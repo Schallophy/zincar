@@ -13,6 +13,7 @@ struct Options {
     std::vector<std::string> definitions;
     std::vector<std::string> includeDirs;
     std::string licenseFile;
+    bool sourceHandoff = false;
     bool showHelp = false;
     bool showVersion = false;
     bool listFeatures = false;

@@ -166,20 +166,26 @@ The authoritative list is `zincartr --list-features`. In short:
 - Integer family (`_Bool`, signed/unsigned 8/16/32/64-bit), enums, typedefs;
   no floating point or 128-bit integers.
 - Pointers, pointer arithmetic and comparisons, null, fixed local arrays of
-  scalar elements and array-to-pointer decay.
+  scalar elements and array-to-pointer decay. Dense constant initializers
+  use native Zincar array literals when all values fit the literal syntax.
+  Partial and designated constant arrays of at most 32 elements can use the
+  same notation, with omitted elements set to zero or false. Larger sparse
+  tables and initializers with runtime expressions retain element writes.
 - Structs with scalar/pointer fields whose C layout matches Zincar's layout;
   access through pointers; no bitfields, unions, packed structs, embedded
   arrays, struct-by-value arguments/returns or function pointers.
 - Functions, direct calls, recursion, `void`; locals and scalar globals with
   constant initialisers; no global arrays/structs/pointers, VLAs, flexible
   arrays, variadics, `static` locals, `malloc`/`free`.
-- `if`/`else`, `while`, `do`/`while`, `for`, `switch` without fallthrough,
+- `if`/`else`, `while`, `do`/`while`, `for`,
+  `switch` with at least one numeric case and no executable fallthrough,
   `break`/`continue`; no `goto`/labels, non-empty inline asm or GNU statement
   expressions.
 - String and character literals (NUL-terminated strings, byte escapes), macros and
   conditional compilation through Clang preprocessing.
 - `sizeof`/`alignof`, casts between integers and pointers, conditional and
-  logical operators, compound assignment.
+  logical operators, compound assignment, and compound literals of integer
+  type when read directly as values (not addressed or assigned through).
 
 All unsupported constructs are diagnosed with `error:` and fail conversion;
 see `translate/tests/unsupported/` (includes `volatile`, which is rejected
@@ -797,3 +803,37 @@ those.
   this scalar XXH32/XXH64 workload.
 - The translator is not yet self-hosted; the compiler/assembler self-bootstrap
   chain does not depend on Clang or the translator.
+
+### Zincar-owned source notation (experimental)
+
+The plain converter still emits directly compilable Zincar and does not opt
+in to presentation changes. To materialize current presentation syntax,
+build the Zincar renderer once and run the composed translation pipeline:
+
+```sh
+zincar build tools/render-source.zcr --safe --opt -o .build/translate/render-source
+translate/materialize.sh result.zcr input.c --entry main --module translated
+```
+
+The pipeline asks the unchanged C converter to emit portable assignments
+with opt-in v1 metadata. For example, the markup for a discarded signed
+`i64` update accompanies the portable statement `total = (total + delta);`.
+The Zincar renderer alone owns the choice to write `total += delta;`. Its
+`--portable` mode strips consumed metadata while preserving the assignment
+notation. The renderer can also omit the final semicolon on a validated
+standalone update terminated by LF or CRLF: set `ZINC_SOURCE_STYLE=bare`
+when materializing, or call the renderer with `--bare`. EOF without a
+terminator and all unannotated statements retain their existing syntax.
+New presentation rules over the same normalized operation can
+ship in the renderer without rebuilding the C converter.
+
+This prototype describes only signed 64-bit named-local updates whose
+result is discarded and whose right operand has no side effects. Conversion
+semantics, value-producing assignments, promotions, pointer arithmetic,
+and evaluation order remain the translator’s responsibility. This is not
+a general formatter or a claim that unrepresented semantics adopt new
+syntax automatically. Unknown versions pass through; a recognized marker
+must agree with its following normalized statement or rendering fails.
+Compile the rendered program normally: metadata does not override type
+checking or grant permission. The composed command stages its output and
+does not replace the destination if translation or rendering fails.

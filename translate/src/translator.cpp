@@ -1161,6 +1161,40 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
         }
         std::string zt = zincarType(vd->getType());
         if (zt.empty()) { errorAtDecl(vd, "unsupported array type"); return; }
+        // Use Clang's semantic initializer list: designated elements are
+        // already in index order and omitted slots are zero-initialized.
+        // Cap newly padded literals to avoid inflating large sparse tables.
+        // Initializers with effects retain the write path below.
+        constexpr uint64_t maxPaddedLiteral = 32;
+        if (const auto* list = dyn_cast_or_null<InitListExpr>(init)) {
+            const uint64_t size = cat->getSize().getZExtValue();
+            const unsigned explicitCount = list->getNumInits();
+            if (explicitCount != 0 && explicitCount <= size &&
+                (explicitCount == size || size <= maxPaddedLiteral)) {
+                std::string values;
+                bool literal = true;
+                for (uint64_t i = 0; i < size; ++i) {
+                    const Expr* item = i < explicitCount ? list->getInit(i) : nullptr;
+                    const bool omitted = !item || isa<ImplicitValueInitExpr>(item);
+                    if (omitted && size > maxPaddedLiteral) {
+                        literal = false;
+                        break;
+                    }
+                    long long value = 0;
+                    if (!omitted && (hasSideEffects(item) || !tryEvalInt(item, value) ||
+                                     (ei.isUnsigned && value < 0) || value == INT64_MIN)) {
+                        literal = false;
+                        break;
+                    }
+                    if (!values.empty()) values += ", ";
+                    values += ei.isBool ? (value == 0 ? "false" : "true") : std::to_string(value);
+                }
+                if (literal) {
+                    out << ind << "var " << info.zname << ": " << zt << " = [" << values << "];\n";
+                    return;
+                }
+            }
+        }
         out << ind << "var " << info.zname << ": " << zt << " = [];\n";
         if (!hasInit) return;
         if (auto* sl = dyn_cast<StringLiteral>(init)) {
@@ -1585,19 +1619,27 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
         QualType condType = ss->getCond()->getType();
         std::string subj = convertTo(sv, condType, pre, ss->getCond()->getExprLoc());
         for (const auto& p : pre) out << p << "\n";
-        // collect flattened case bodies from the SwitchCase chain
-        struct CaseItem { const SwitchCase* sc; const CaseStmt* cs; std::vector<const Stmt*> body; };
-        std::vector<CaseItem> items;
-        const CompoundStmt* body = dyn_cast<CompoundStmt>(ss->getBody());
+        struct CaseGroup {
+            std::vector<const SwitchCase*> labels;
+            std::vector<const Stmt*> body;
+        };
+        std::vector<CaseGroup> groups;
+        const auto* body = dyn_cast<CompoundStmt>(ss->getBody());
         if (!body) { error(ss->getBeginLoc(), "unsupported switch body"); return; }
-        // Flatten Clang's representation: each CaseStmt/DefaultStmt is followed by
-        // sibling statements in the CompoundStmt until the next case label.
+        // Clang nests adjacent labels in getSubStmt(). It also places a
+        // label after an explicit null statement as a sibling. Both forms
+        // share one body; a nonempty body still creates a separate group.
         for (const Stmt* ch : body->body()) {
-            if (auto* sc = dyn_cast<SwitchCase>(ch)) {
-                CaseItem it; it.sc = sc; it.cs = dyn_cast<CaseStmt>(sc); items.push_back(it);
-                if (sc->getSubStmt()) items.back().body.push_back(sc->getSubStmt());
-            } else if (!items.empty()) {
-                items.back().body.push_back(ch);
+            if (auto* label = dyn_cast<SwitchCase>(ch)) {
+                if (groups.empty() || !groups.back().body.empty()) groups.emplace_back();
+                const Stmt* sub = label;
+                while (const auto* nested = dyn_cast_or_null<SwitchCase>(sub)) {
+                    groups.back().labels.push_back(nested);
+                    sub = nested->getSubStmt();
+                }
+                if (sub && !isa<NullStmt>(sub)) groups.back().body.push_back(sub);
+            } else if (!groups.empty() && !isa<NullStmt>(ch)) {
+                groups.back().body.push_back(ch);
             }
         }
         auto stmtEndsCase = [&](const Stmt* st) -> bool {
@@ -1628,45 +1670,60 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
             return ends(st, 0);
         };
         bool allowed = true;
-        for (size_t i = 0; i < items.size(); ++i) {
-            bool isLast = (i + 1 == items.size());
-            if (isLast) continue;
-            // Last statement of this case group; switch case body list includes
-            // the SubStmt and following siblings.
-            const Stmt* last = nullptr;
-            for (auto rit = items[i].body.rbegin(); rit != items[i].body.rend(); ++rit) {
-                if (*rit && !isa<NullStmt>(*rit)) { last = *rit; break; }
-            }
-            if (!last || !stmtEndsCase(last)) {
-                error(items[i].sc->getBeginLoc(), "switch fallthrough is not supported by this Zincar translator version");
+        for (size_t i = 0; i + 1 < groups.size(); ++i) {
+            if (groups[i].body.empty() || !stmtEndsCase(groups[i].body.back())) {
+                error(groups[i].labels.front()->getBeginLoc(),
+                      "switch fallthrough is not supported by this Zincar translator version");
                 allowed = false;
             }
         }
         if (!allowed) return;
-        // Default must be last in Zincar switch; reorder C default if needed.
-        std::vector<CaseItem> cases, defaults;
-        for (auto& it : items) {
-            if (it.cs) cases.push_back(it); else defaults.push_back(it);
-        }
-        for (auto& d : defaults) cases.push_back(d);
-        out << ind << "switch (" << subj << ") {\n";
-        for (auto& it : cases) {
-            if (it.cs) {
-                const Expr* lhs = it.cs->getLHS();
-                long long xv = 0;
-                if (!tryEvalInt(lhs, xv)) {
-                    error(lhs->getExprLoc(), "non-constant switch case expression is not supported");
-                    continue;
-                }
-                std::string val = emitBitPattern(static_cast<uint64_t>(xv));
-                out << indent(depth + 1) << "case " << val << " {\n";
-            } else {
-                out << indent(depth + 1) << "default {\n";
-            }
+
+        // Zincar requires default last and cannot put it inside a numeric
+        // case list. If it shares a C group, emit that body's default arm
+        // separately; the numeric aliases still use a single case list.
+        const CaseGroup* defaultGroup = nullptr;
+        auto emitBranchBody = [&](const CaseGroup& group) {
             ++switchDepth;
-            for (const Stmt* st : it.body) emitStmt(st, depth + 2, out);
+            for (const Stmt* st : group.body) emitStmt(st, depth + 2, out);
             --switchDepth;
             out << indent(depth + 1) << "}\n";
+        };
+        bool hasCase = false;
+        out << ind << "switch (" << subj << ") {\n";
+        for (const auto& group : groups) {
+            std::string values;
+            for (const SwitchCase* label : group.labels) {
+                if (auto* cs = dyn_cast<CaseStmt>(label)) {
+                    const Expr* lhs = cs->getLHS();
+                    if (cs->getRHS()) {
+                        error(cs->getBeginLoc(), "GNU switch case ranges are not supported");
+                        continue;
+                    }
+                    long long xv = 0;
+                    if (!tryEvalInt(lhs, xv)) {
+                        error(lhs->getExprLoc(), "non-constant switch case expression is not supported");
+                        continue;
+                    }
+                    if (!values.empty()) values += ", ";
+                    values += emitBitPattern(static_cast<uint64_t>(xv));
+                } else {
+                    defaultGroup = &group;
+                }
+            }
+            if (!values.empty()) {
+                out << indent(depth + 1) << "case " << values << " {\n";
+                emitBranchBody(group);
+                hasCase = true;
+            }
+        }
+        if (!hasCase) {
+            error(ss->getBeginLoc(), "switch requires at least one numeric case for Zincar");
+            return;
+        }
+        if (defaultGroup) {
+            out << indent(depth + 1) << "default {\n";
+            emitBranchBody(*defaultGroup);
         }
         out << ind << "}\n";
         return;
