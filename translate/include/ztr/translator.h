@@ -114,7 +114,7 @@ public:
     void useHelper(const std::string& name);
 
     // expression emission
-    Val emitExpr(const clang::Expr* e, std::vector<std::string>& pre);
+    Val emitExpr(const clang::Expr* e, std::vector<std::string>& pre, bool discard = false);
     Val emitLValue(const clang::Expr* e, std::vector<std::string>& pre, bool stabilize);
     std::string emitLValueAddress(const clang::Expr* e, std::vector<std::string>& pre);
     std::string convertTo(const Val& v, clang::QualType to, std::vector<std::string>& pre,

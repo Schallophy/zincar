@@ -8,6 +8,7 @@
 #include <llvm/ADT/APInt.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <algorithm>
 #include <cctype>
 #include <climits>
 #include <cstdint>
@@ -151,6 +152,13 @@ std::string Translator::convertTo(const Val& v, QualType to, std::vector<std::st
     if (toInt && fromInt) {
         if (toI.isBool && fromI.isBool) return v.code;
         if (!toI.isBool && !fromI.isBool && toI.bits == fromI.bits && toI.isUnsigned == fromI.isUnsigned)
+            return v.code;
+        // A signed C integer constant spelled as a decimal literal already
+        // has exactly the desired value in Zincar's signed 64-bit carrier.
+        // Keep the typed helper for non-literals and unsigned conversions.
+        if (toI.bits == 64 && !toI.isUnsigned && !fromI.isUnsigned &&
+            !fromI.isBool && fromI.bits < 64 && !v.code.empty() &&
+            std::all_of(v.code.begin(), v.code.end(), [](char c) { return c >= '0' && c <= '9'; }))
             return v.code;
         if (toI.isBool) {
             return helperCall("ztr_bool") + "(" + v.code + ")";
@@ -412,6 +420,12 @@ std::string Translator::trivialPointerType(QualType qt) {
 std::string Translator::emitCondition(const Expr* e, std::vector<std::string>& pre) {
     Val v = emitExpr(e, pre);
     if (v.noCode || v.code.empty()) return "0";
+    // C comparisons produce int, but their values are already either 0
+    // or 1. emitComparison encloses the whole expression once.
+    if (const auto* cmp = dyn_cast<BinaryOperator>(e->IgnoreParens())) {
+        if (cmp->isComparisonOp() && v.code.front() == '(' && v.code.back() == ')')
+            return v.code.substr(1, v.code.size() - 2);
+    }
     return "(" + v.code + " != 0)";
 }
 
@@ -854,7 +868,7 @@ bool Translator::tryEmitSmallMemcpyToLocal(const CallExpr* ce, std::vector<std::
     return true;
 }
 
-Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre) {
+Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool discard) {
     if (!e) return Val{"0", QualType(), true};
     if (auto* pe = dyn_cast<ParenExpr>(e)) return emitExpr(pe->getSubExpr(), pre);
     if (auto* ce = dyn_cast<ConstantExpr>(e)) return emitExpr(ce->getSubExpr(), pre);
@@ -1067,6 +1081,16 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre) {
             // Convert result to LHS type and store.
             std::string stored = convertTo(Val{computed, compResQT}, lhsQT, rp, ca->getExprLoc());
             for (const auto& p : rp) pre.push_back(p);
+            // For a discarded update of an ordinary signed 64-bit local,
+            // there is no result to capture and no storage narrowing to force.
+            const auto* ref = dyn_cast<DeclRefExpr>(lhs->IgnoreParens());
+            const auto* var = ref ? dyn_cast<VarDecl>(ref->getDecl()) : nullptr;
+            IntInfo dest;
+            if (discard && var && var->hasLocalStorage() && isSimpleIdent(lv.code) &&
+                intInfo(lhsQT, dest) && dest.bits == 64 && !dest.isUnsigned) {
+                pre.push_back(lv.code + " = " + stored + ";");
+                return Val{"", lhsQT};
+            }
             std::string tmp = freshTemp("ztr_set");
             std::string zt = zincarType(lhsQT);
             if (zt.empty()) zt = "i64";

@@ -43,6 +43,20 @@ EOR
     pass=$((pass+1))
 done
 
+# Source-shape assertions complement the runtime checks in readable.c.
+# Do not freeze formatting, local spellings, or the entire generated file.
+if "$ZTR" "$ROOT/translate/tests/cases/readable.c" --entry sum_even --module readable \
+        -o "$TMP/readable.zcr" >"$TMP/readable.log" 2>&1 &&
+   grep -Eq 'while [(]i <= [[:alnum:]_]+[)]' "$TMP/readable.zcr" &&
+   grep -Eq 'if [(].* != 0[)]' "$TMP/readable.zcr" &&
+   ! grep -Eq '(ztr_i64|ztr_set_|while [(]1[)]|[)] != 0[)] != 0)' "$TMP/readable.zcr"; then
+    echo "PASS readable scalar source"; pass=$((pass+1))
+else
+    echo "FAIL readable scalar source"; cat "$TMP/readable.log"
+    [ ! -f "$TMP/readable.zcr" ] || cat "$TMP/readable.zcr"
+    fail=$((fail+1))
+fi
+
 # Determinism: two runs must produce identical bytes.
 src="$ROOT/translate/tests/cases/int_arith.c"
 "$ZTR" "$src" --entry main --module tmod -o "$TMP/d1.zcr" >/dev/null 2>&1
