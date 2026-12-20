@@ -1431,6 +1431,23 @@ fn parse_bin(p, minp, bare_cond) {
         nd_child(prev, parse_primary(p, bare_cond));
     }
 
+    while (!line_end(p) && ((tk_kind(tk(p, 0)) == 3) & tk_is_text(tk(p, 0), "as"))) {
+        let t = adv(p);
+        let to = adv(p);
+        let quad = tk_is_text(to, "f128");
+        if ((tk_kind(to) != 3) | !(quad | tk_is_text(to, "f64"))) {
+            param_error(p, to, "explicit as conversion supports f128 or f64; use checked helpers for integers");
+        }
+        put64(get64(p + 120) + 48, 1);
+        let cast = nd_new(p, 18);
+        put64(cast + 8, tk_line(t));
+        var spelling = "@cast.f64";
+        if (quad) { spelling = "@cast.f128"; }
+        nd_set_name(cast, spelling, 9 + quad);
+        nd_child(cast, node);
+        node = cast;
+    }
+
     while (1) {
         let pr = bin_prec(p);
         if (pr == 0 || pr < minp) {
@@ -1761,7 +1778,7 @@ fn c_signature_type(p, binder, kind) {
         if (tk_is_text(t, "f64")) { adv(p); return C_F64; }
     }
     let tc = signature_type(p, binder);
-    if (is_record(tc) && kind != 2) {
+    if (is_record(tc) && tc != LANG_F128 && kind != 2) {
         param_error(p, t, "C ABI does not accept record values");
     }
     return tc;
@@ -2004,6 +2021,7 @@ fn parse_const(p) {
 
     let n = nd_new(p, 19);
     put64(n + 8, tk_line(kw));
+    put64(n + 56, tk(p, -1));             // last declaration token, for source-located API output
     nd_set_name(n, tk_ptr(nt), tk_len(nt));
     nd_child(n, v);
     return n;
@@ -2027,6 +2045,7 @@ fn parse_gvar(p) {
 
     let n = nd_new(p, 34);
     put64(n + 8, tk_line(kw));
+    put64(n + 56, tk(p, -1));             // last declaration token, for source-located API output
     nd_set_name(n, tk_ptr(nt), tk_len(nt));
     put64(n + 48, tcode);
     nd_child(n, v);

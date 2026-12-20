@@ -1,0 +1,48 @@
+// One input record contains a, b, c and the correctly rounded result.
+// Each value uses two little-endian 64-bit words, high then low.
+use std.binary128
+use std.io
+
+fn word(bytes: scoped []u8, start: i64) u64 {
+    var value: u64 = 0
+    var i = 0
+    while i < 8 {
+        let byte: u64 = bytes[start + i]
+        value = value | (byte << (i * 8))
+        i = i + 1
+    }
+    return value
+}
+
+fn verify(bytes: scoped []u8) i64 {
+    let a = f128_from_bits(word(bytes, 0), word(bytes, 8))
+    let b = f128_from_bits(word(bytes, 16), word(bytes, 24))
+    let c = f128_from_bits(word(bytes, 32), word(bytes, 40))
+    let actual = binary128::fma(a, b, c)
+    if f128_high_bits(actual) != word(bytes, 48) || f128_low_bits(actual) != word(bytes, 56) {
+        return 1
+    }
+    return 0
+}
+
+fn main() i64 {
+    var raw: [64]u8 = []
+    let record = view_mut(raw)
+    var vectors = 0
+    while true {
+        var used = 0
+        while used < 64 {
+            let got = io::read(io::STDIN, record[used..64])
+            if got < 0 { return 4; }
+            if got == 0 {
+                if used != 0 || vectors == 0 { return 3; }
+                return 0
+            }
+            used = used + got
+        }
+        let rc = verify(record)
+        if rc != 0 { return rc; }
+        vectors = vectors + 1
+    }
+    return 4
+}

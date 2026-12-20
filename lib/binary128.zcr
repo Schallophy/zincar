@@ -1,4 +1,5 @@
 module binary128;
+use std.option
 
 // A software binary128 value with the IEEE interchange layout. No native
 // float operation, host long double, or target runtime helper is required.
@@ -271,3 +272,597 @@ fn qsub(a: f128, b: f128) f128 { return self::pack(self::sub(self::unpack(a), se
 fn qmul(a: f128, b: f128) f128 { return self::pack(self::mul(self::unpack(a), self::unpack(b))); }
 fn qdiv(a: f128, b: f128) f128 { return self::pack(self::div(self::unpack(a), self::unpack(b))); }
 fn qcmp(a: f128, b: f128) i64 { return self::compare(self::unpack(a), self::unpack(b)); }
+
+pub enum Signed { Value(i64), OutOfRange() }
+pub enum Unsigned { Value(u64), OutOfRange() }
+
+// Binary128 can represent every 64-bit integer exactly.
+fn integer_bits(magnitude: u64, negative: bool) self::Bits {
+    if (magnitude == 0) { return self::bits(0, 0); }
+    var n = magnitude;
+    var top = 0;
+    while (n > 1) {
+        n = self::lsr(n, 1);
+        top = top + 1;
+    }
+    let shift = 112 - top;
+    var fraction = self::bits(0, 0);
+    if (shift >= 64) {
+        fraction = self::bits(magnitude << (shift - 64), 0);
+    } else {
+        fraction = self::bits(self::lsr(magnitude, 64 - shift), magnitude << shift);
+    }
+    let sign_word: u64 = negative;
+    let exp_word: u64 = self::BIAS + top;
+    return self::bits((sign_word << 63) | (exp_word << 48) | (fraction.hi & self::FRACTION), fraction.lo);
+}
+
+pub fn from_i64(value: i64) f128 {
+    let word: u64 = value;
+    let zero: u64 = 0;
+    if (value < 0) { return self::pack(self::integer_bits(zero - word, true)); }
+    return self::pack(self::integer_bits(word, false));
+}
+
+pub fn from_u64(value: u64) f128 {
+    return self::pack(self::integer_bits(value, false));
+}
+
+// Preconditions: 0 <= exp <= 63, y is finite and normal. Only the whole
+// magnitude is assembled, so low fractional bits never affect truncation.
+fn integer_magnitude(y: self::Bits, exp: i64) u64 {
+    let high: u64 = (y.hi & self::FRACTION) | self::HIDDEN;
+    if (exp < 48) { return self::lsr(high, 48 - exp); }
+    if (exp == 48) { return high; }
+    let shift = exp - 48;
+    return (high << shift) | self::lsr(y.lo, 64 - shift);
+}
+
+// Range is checked before truncation, consistently with i64_from_f64.
+// Return OutOfRange for NaN, infinity, or x outside [-2^63, 2^63).
+pub fn to_i64(x: f128) self::Signed {
+    let y = self::unpack(x);
+    let exp = self::exponent(y) - self::BIAS;
+    if (exp < 0) { return self::Signed.Value(0); }
+    let negative = self::sign(y) != 0;
+    if (exp >= 63) {
+        if (exp == 63 && negative && (y.hi & self::FRACTION) == 0 && y.lo == 0) {
+            return self::Signed.Value(-9223372036854775807 - 1);
+        }
+        return self::Signed.OutOfRange();
+    }
+    let whole: i64 = self::integer_magnitude(y, exp);
+    if (negative) { return self::Signed.Value(0 - whole); }
+    return self::Signed.Value(whole);
+}
+
+// Accept [-0,+0] and positive finite values below 2^64; negative nonzero
+// values fail the source range test even if they would truncate to zero.
+pub fn to_u64(x: f128) self::Unsigned {
+    let y = self::unpack(x);
+    if (self::sign(y) != 0 && !self::is_zero(y)) { return self::Unsigned.OutOfRange(); }
+    let exp = self::exponent(y) - self::BIAS;
+    if (exp < 0) { return self::Unsigned.Value(0); }
+    if (exp > 63) { return self::Unsigned.OutOfRange(); }
+    return self::Unsigned.Value(self::integer_magnitude(y, exp));
+}
+
+// The original mathematical value must belong to [-2^(width-1),
+// 2^(width-1)) for signed or [0, 2^width) for unsigned. Truncation
+// happens only after that check. width is one of 8, 16, or 32.
+fn checked_small_integer(x: f128, width: i64, signed: bool) self::Signed {
+    let y = self::unpack(x);
+    let negative = self::sign(y) != 0;
+    if (negative && !signed && !self::is_zero(y)) { return self::Signed.OutOfRange(); }
+    let exp = self::exponent(y) - self::BIAS;
+    if (exp < 0) { return self::Signed.Value(0); }
+    let limit = width - signed;
+    if (exp >= limit) {
+        if (exp == limit && negative && signed && ((y.hi & self::FRACTION) | y.lo) == 0) {
+            return self::Signed.Value(0 - (1 << limit));
+        }
+        return self::Signed.OutOfRange();
+    }
+    let whole: i64 = self::integer_magnitude(y, exp);
+    if (negative) { return self::Signed.Value(0 - whole); }
+    return self::Signed.Value(whole);
+}
+
+pub fn to_i8(value: f128) option::Option<i8> {
+    match (self::checked_small_integer(value, 8, true)) {
+        case Value(n) { return option::Option<i8>.Some(n); }
+        case OutOfRange() { return option::Option<i8>.None(); }
+    }
+}
+
+pub fn to_i16(value: f128) option::Option<i16> {
+    match (self::checked_small_integer(value, 16, true)) {
+        case Value(n) { return option::Option<i16>.Some(n); }
+        case OutOfRange() { return option::Option<i16>.None(); }
+    }
+}
+
+pub fn to_i32(value: f128) option::Option<i32> {
+    match (self::checked_small_integer(value, 32, true)) {
+        case Value(n) { return option::Option<i32>.Some(n); }
+        case OutOfRange() { return option::Option<i32>.None(); }
+    }
+}
+
+pub fn to_u8(value: f128) option::Option<u8> {
+    match (self::checked_small_integer(value, 8, false)) {
+        case Value(n) { return option::Option<u8>.Some(n); }
+        case OutOfRange() { return option::Option<u8>.None(); }
+    }
+}
+
+pub fn to_u16(value: f128) option::Option<u16> {
+    match (self::checked_small_integer(value, 16, false)) {
+        case Value(n) { return option::Option<u16>.Some(n); }
+        case OutOfRange() { return option::Option<u16>.None(); }
+    }
+}
+
+pub fn to_u32(value: f128) option::Option<u32> {
+    match (self::checked_small_integer(value, 32, false)) {
+        case Value(n) { return option::Option<u32>.Some(n); }
+        case OutOfRange() { return option::Option<u32>.None(); }
+    }
+}
+
+fn small_float_bits(word: u64, fraction_bits: i64, max_exp: i64,
+                    bias: i64, negative: bool) self::Bits {
+    let one: u64 = 1;
+    let exponent_mask: u64 = max_exp;
+    let hidden: u64 = one << fraction_bits;
+    let mask: u64 = hidden - 1;
+    let field: u64 = self::lsr(word, fraction_bits) & exponent_mask;
+    let sign_word: u64 = negative;
+    let high_sign = sign_word << 63;
+    var fraction = word & mask;
+    var exponent: i64 = field;
+    if (exponent == max_exp) {
+        exponent = self::EXPONENT;
+    } else if (exponent == 0) {
+        if (fraction == 0) { return self::bits(high_sign, 0); }
+        exponent = self::BIAS + 1 - bias;
+        while (fraction < hidden) {
+            fraction = fraction << 1;
+            exponent = exponent - 1;
+        }
+        fraction = fraction & mask;
+    } else {
+        exponent = exponent + self::BIAS - bias;
+    }
+    var widened = self::bits(0, 0);
+    let shift = 112 - fraction_bits;
+    if (shift >= 64) {
+        widened = self::bits(fraction << (shift - 64), 0);
+    } else {
+        widened = self::bits(self::lsr(fraction, 64 - shift), fraction << shift);
+    }
+    return self::bits(high_sign | (exponent << 48) | widened.hi, widened.lo);
+}
+
+// These functions consume IEEE interchange bits, not C ABI scalars.
+// Every binary32/binary64 value widens exactly, including NaN encodings.
+pub fn from_f32_bits(word: u32) f128 {
+    let input: u64 = word;
+    return self::pack(self::small_float_bits(input, 23, 255, 127, self::lsr(input, 31) != 0));
+}
+
+pub fn from_f64_bits(word: u64) f128 {
+    return self::pack(self::small_float_bits(word, 52, 2047, 1023, self::lsr(word, 63) != 0));
+}
+
+// For the supported formats at least 60 bits are discarded. Take a
+// single guard bit plus a sticky predicate from the full 113-bit value.
+fn rounded_small(y: self::Bits, discard: i64) u64 {
+    if (discard > 113) { return 0; }
+    let one: u64 = 1;
+    var kept: u64 = 0;
+    var guard: u64 = 0;
+    var sticky = false;
+    if (discard < 64) {
+        kept = (y.hi << (64 - discard)) | self::lsr(y.lo, discard);
+        guard = self::lsr(y.lo, discard - 1) & one;
+        sticky = (y.lo & ((one << (discard - 1)) - 1)) != 0;
+    } else if (discard == 64) {
+        kept = y.hi;
+        guard = self::lsr(y.lo, 63);
+        sticky = (y.lo << 1) != 0;
+    } else {
+        let cut = discard - 64;
+        kept = self::lsr(y.hi, cut);
+        if (cut == 1) { guard = y.hi & one; }
+        else { guard = self::lsr(y.hi, cut - 1) & one; }
+        sticky = y.lo != 0 || (y.hi & ((one << (cut - 1)) - 1)) != 0;
+    }
+    if (guard != 0 && (sticky || (kept & one) != 0)) { return kept + 1; }
+    return kept;
+}
+
+fn round_float_bits(value: self::Bits, fraction_bits: i64,
+                    max_exp: i64, bias: i64, sign_bit: i64) u64 {
+    let one: u64 = 1;
+    let field = self::exponent(value);
+    let sign_word = self::sign(value) << sign_bit;
+    let exp_word: u64 = max_exp;
+    let infinity = exp_word << fraction_bits;
+    if (field == 0) {
+        // Even the largest binary128 subnormal is too small to affect
+        // rounding to the least binary64 (or binary32) subnormal.
+        return sign_word;
+    }
+    if (field == self::EXPONENT) {
+        if (self::nan(value)) { return infinity | (one << (fraction_bits - 1)); }
+        return sign_word | infinity;
+    }
+    var exp = field - self::BIAS;
+    let low = 1 - bias;
+    let high = max_exp - bias - 1;
+    if (exp > high) { return sign_word | infinity; }
+    let original = self::significand(value, field);
+    let discard = 112 - fraction_bits;
+    if (exp < low) {
+        return sign_word | self::rounded_small(original, discard + low - exp);
+    }
+    let hidden = one << fraction_bits;
+    var rounded = self::rounded_small(original, discard);
+    if (rounded == (hidden << 1)) {
+        rounded = hidden;
+        exp = exp + 1;
+    }
+    if (exp > high) { return sign_word | infinity; }
+    let target: u64 = exp + bias;
+    return sign_word | (target << fraction_bits) | (rounded & (hidden - 1));
+}
+
+// Round to nearest, ties to even. NaNs narrow to positive canonical quiet
+// encodings. Signed zero, infinities and gradual underflow are retained.
+pub fn to_f32_bits(q: f128) u32 {
+    return self::round_float_bits(self::unpack(q), 23, 255, 127, 31);
+}
+
+pub fn to_f64_bits(q: f128) u64 {
+    return self::round_float_bits(self::unpack(q), 52, 2047, 1023, 63);
+}
+
+pub enum Class { Zero(), Subnormal(), Normal(), Infinite(), NaN() }
+
+pub fn classify(value: f128) self::Class {
+    let x = self::unpack(value);
+    let e = self::exponent(x);
+    if (e == 0) {
+        if (self::is_zero(x)) { return self::Class.Zero(); }
+        return self::Class.Subnormal();
+    }
+    if (e == self::EXPONENT) {
+        if (self::nan(x)) { return self::Class.NaN(); }
+        return self::Class.Infinite();
+    }
+    return self::Class.Normal();
+}
+
+pub fn sign_bit(value: f128) bool { return self::sign(self::unpack(value)) != 0; }
+
+pub fn abs(value: f128) f128 {
+    let x = self::unpack(value);
+    return self::pack(self::bits(x.hi & 9223372036854775807, x.lo));
+}
+
+pub fn copy_sign(magnitude: f128, sign_from: f128) f128 {
+    let x = self::unpack(magnitude);
+    let high = (x.hi & 9223372036854775807) | (self::sign(self::unpack(sign_from)) << 63);
+    return self::pack(self::bits(high, x.lo));
+}
+
+fn step(x: self::Bits, up: bool) self::Bits {
+    if (self::nan(x)) { return self::qnan(); }
+    if (self::is_zero(x)) {
+        let negative: u64 = !up;
+        return self::bits(negative << 63, 1);
+    }
+    let negative = self::sign(x) != 0;
+    let add_one = (up && !negative) || (!up && negative);
+    if (add_one) {
+        if (self::exponent(x) == self::EXPONENT) { return x; }
+        return self::plus(x, self::bits(0, 1));
+    }
+    return self::minus(x, self::bits(0, 1));
+}
+
+pub fn next_up(value: f128) f128 { return self::pack(self::step(self::unpack(value), true)); }
+pub fn next_down(value: f128) f128 { return self::pack(self::step(self::unpack(value), false)); }
+
+// One pair of bits of significand * 2^112, indexed from the low end.
+fn sqrt_pair(significand: self::Bits, pair: i64) u64 {
+    if (pair < 56) { return 0; }
+    let shift = (pair - 56) * 2;
+    if (shift == 0) { return significand.lo & 3; }
+    if (shift < 64) { return self::lsr(significand.lo, shift) & 3; }
+    if (shift == 64) { return significand.hi & 3; }
+    return self::lsr(significand.hi, shift - 64) & 3;
+}
+
+// Restoring integer square root of an implicit 226-bit radicand. Root
+// and remainder fit in their two-word slots throughout all 113 steps.
+pub fn sqrt(value: f128) f128 {
+    let x = self::unpack(value);
+    if (self::is_zero(x)) { return value; }
+    if (self::sign(x) != 0 || self::nan(x)) { return self::pack(self::qnan()); }
+    let field = self::exponent(x);
+    if (field == self::EXPONENT) { return value; }
+    let decoded = self::parts(x, field);
+    var exponent = decoded.exponent - self::BIAS;
+    var n = self::bits(decoded.hi, decoded.lo);
+    if ((exponent & 1) != 0) {
+        n = self::shl1(n);
+        exponent = exponent - 1;
+    }
+    var root = self::bits(0, 0);
+    var remainder = self::bits(0, 0);
+    for (var pair = 112; pair >= 0; pair = pair - 1) {
+        let next = self::shl1(self::shl1(remainder));
+        remainder = self::bits(next.hi, next.lo | self::sqrt_pair(n, pair));
+        let twice = self::shl1(root);
+        let four = self::shl1(twice);
+        let trial = self::bits(four.hi, four.lo | 1);
+        root = twice;
+        if (!self::lt(remainder, trial)) {
+            remainder = self::minus(remainder, trial);
+            root = self::bits(root.hi, root.lo | 1);
+        }
+    }
+    // Rounding up is equivalent to remainder > root since the midpoint
+    // (root + 1/2)^2 is not an integer. A positive nonzero result is normal.
+    if (self::lt(root, remainder)) { root = self::plus(root, self::bits(0, 1)); }
+    var output_exp = exponent / 2 + self::BIAS;
+    if (root.hi >= (self::HIDDEN << 1)) {
+        root = self::shr1(root);
+        output_exp = output_exp + 1;
+    }
+    let e: u64 = output_exp;
+    return self::pack(self::bits((e << 48) | (root.hi & self::FRACTION), root.lo));
+}
+
+// Four little-endian limbs hold every bit of a 113-by-113 significand
+// product. Bit 254 is the common normalization point; bit 255 is a carry.
+struct Wide {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+}
+
+fn wide(a: u64, b: u64, c: u64, d: u64) self::Wide {
+    return self::Wide { a: a, b: b, c: c, d: d };
+}
+
+fn wide_left(x: self::Wide) self::Wide {
+    return self::wide(x.a << 1, (x.b << 1) | self::lsr(x.a, 63),
+        (x.c << 1) | self::lsr(x.b, 63), (x.d << 1) | self::lsr(x.c, 63));
+}
+
+fn wide_right_jam(x: self::Wide, count: i64) self::Wide {
+    var v = x;
+    var n = count;
+    if (n >= 256) {
+        let nonzero: u64 = (x.a | x.b | x.c | x.d) != 0;
+        return self::wide(nonzero, 0, 0, 0);
+    }
+    var sticky: u64 = 0;
+    while (n >= 64) {
+        sticky = sticky | v.a;
+        v = self::wide(v.b, v.c, v.d, 0);
+        n = n - 64;
+    }
+    if (n != 0) {
+        sticky = sticky | (v.a << (64 - n));
+        v = self::wide(self::lsr(v.a, n) | (v.b << (64 - n)),
+            self::lsr(v.b, n) | (v.c << (64 - n)),
+            self::lsr(v.c, n) | (v.d << (64 - n)), self::lsr(v.d, n));
+    }
+    let jam: u64 = sticky != 0;
+    return self::wide(v.a | jam, v.b, v.c, v.d);
+}
+
+fn wide_add(x: self::Wide, y: self::Wide) self::Wide {
+    let low = self::plus(self::bits(x.b, x.a), self::bits(y.b, y.a));
+    let carry: u64 = self::lt(low, self::bits(x.b, x.a)) != 0;
+    let high = self::plus(self::plus(self::bits(x.d, x.c), self::bits(y.d, y.c)), self::bits(0, carry));
+    return self::wide(low.lo, low.hi, high.lo, high.hi);
+}
+
+fn wide_sub(x: self::Wide, y: self::Wide) self::Wide {
+    let left = self::bits(x.b, x.a);
+    let right = self::bits(y.b, y.a);
+    let low = self::minus(left, right);
+    let borrow: u64 = self::lt(left, right) != 0;
+    let high = self::minus(self::minus(self::bits(x.d, x.c), self::bits(y.d, y.c)), self::bits(0, borrow));
+    return self::wide(low.lo, low.hi, high.lo, high.hi);
+}
+
+fn wide_less(x: self::Wide, y: self::Wide) bool {
+    if (x.d != y.d) { return x.d < y.d; }
+    if (x.c != y.c) { return x.c < y.c; }
+    return self::lt(self::bits(x.b, x.a), self::bits(y.b, y.a)) != 0;
+}
+
+fn full_product(a: self::Parts, b: self::Parts) self::Wide {
+    var x = self::wide(a.lo, a.hi, 0, 0);
+    var y = self::bits(b.hi, b.lo);
+    var p = self::wide(0, 0, 0, 0);
+    var i = 0;
+    while (i < 113) {
+        if ((y.lo & 1) != 0) { p = self::wide_add(p, x); }
+        x = self::wide_left(x);
+        y = self::shr1(y);
+        i = i + 1;
+    }
+    return p;
+}
+
+// Exact product and sum, followed by one nearest-even rounding. Large
+// exponent gaps discard only bits below the sticky bit. For a gap <= 1,
+// where cancellation can unmask many bits, the shorter operand still
+// has >= 28 zero padding bits, so the alignment is exact.
+fn fused(a: self::Bits, b: self::Bits, c: self::Bits) self::Bits {
+    if (self::nan(a) || self::nan(b) || self::nan(c)) { return self::qnan(); }
+    let ea = self::exponent(a);
+    let eb = self::exponent(b);
+    let ec = self::exponent(c);
+    let zero = self::is_zero(a) || self::is_zero(b);
+    var ps = self::sign(a) ^ self::sign(b);
+    var qs = self::sign(c);
+    if (ea == self::EXPONENT || eb == self::EXPONENT) {
+        if (zero || (ec == self::EXPONENT && ps != qs)) { return self::qnan(); }
+        return self::infinity(ps);
+    }
+    if (ec == self::EXPONENT) { return c; }
+    if (zero) {
+        if (self::is_zero(c)) { return self::bits((ps & qs) << 63, 0); }
+        return c;
+    }
+    let ap = self::parts(a, ea);
+    let bp = self::parts(b, eb);
+    var pe = ap.exponent + bp.exponent - self::BIAS;
+    var p = self::full_product(ap, bp);
+    let carry = self::lsr(p.d, 33) != 0; // Exact product top bit is 224 or 225.
+    pe = pe + carry;
+    var left = 30 - carry;
+    while (left > 0) { p = self::wide_left(p); left = left - 1; }
+
+    if (!self::is_zero(c)) {
+        let cp = self::parts(c, ec);
+        var qe = cp.exponent;
+        // 112 + 142 = 254; 142 = 128 + 14.
+        var q = self::wide(0, 0, cp.lo << 14, (cp.hi << 14) | self::lsr(cp.lo, 50));
+        if (pe < qe || (pe == qe && self::wide_less(p, q))) {
+            let saved = p;
+            p = q;
+            q = saved;
+            let saved_e = pe;
+            pe = qe;
+            qe = saved_e;
+            let saved_s = ps;
+            ps = qs;
+            qs = saved_s;
+        }
+        q = self::wide_right_jam(q, pe - qe);
+        if (ps == qs) { p = self::wide_add(p, q); }
+        else {
+            p = self::wide_sub(p, q);
+            if ((p.a | p.b | p.c | p.d) == 0) { return self::bits(0, 0); }
+            while (self::lsr(p.d, 62) == 0) { p = self::wide_left(p); pe = pe - 1; }
+        }
+    }
+    // Shift by 139 so bit 254 becomes the ordinary extended bit 115.
+    let sticky: u64 = ((p.c << 53) | p.b | p.a) != 0;
+    let sig = self::bits(self::lsr(p.d, 11), self::lsr(p.c, 11) | (p.d << 53) | sticky);
+    return self::rounded(ps, pe, sig);
+}
+
+pub fn fma(a: f128, b: f128, c: f128) f128 {
+    return self::pack(self::fused(self::unpack(a), self::unpack(b), self::unpack(c)));
+}
+
+// Integral rounding stays in the original format. A cut position at most
+// 112 discards only fraction bits, so adding the unit can directly carry
+// from the encoded fraction into the exponent. No integer width limit.
+fn integral(x: self::Bits, mode: i64) self::Bits {
+    if (self::nan(x)) { return self::qnan(); }
+    let e = self::exponent(x) - self::BIAS;
+    if (e >= 112 || self::is_zero(x)) { return x; } // Includes infinities.
+    let s = self::sign(x);
+    let magnitude = self::bits(x.hi & 9223372036854775807, x.lo);
+    let away = (mode == 1 && s != 0) || (mode == 2 && s == 0);
+    if (e < 0) {
+        let half = self::bits((self::BIAS - 1) << 48, 0);
+        if (away || (mode == 3 && self::lt(half, magnitude))) {
+            return self::bits((s << 63) | (self::BIAS << 48), 0);
+        }
+        return self::bits(s << 63, 0);
+    }
+
+    let width = 112 - e;
+    var base = self::bits(magnitude.hi, 0);
+    var unit = self::bits(0, 0);
+    var half = self::bits(0, 0);
+    var odd = false;
+    let one: u64 = 1;
+    if (width < 64) {
+        let bit: u64 = one << width;
+        base = self::bits(magnitude.hi, magnitude.lo & (0 - bit));
+        unit = self::bits(0, bit);
+        half = self::bits(0, one << (width - 1));
+        odd = (base.lo & bit) != 0;
+    } else {
+        let bit: u64 = one << (width - 64);
+        base = self::bits(magnitude.hi & (0 - bit), 0);
+        unit = self::bits(bit, 0);
+        if (width == 64) { half = self::bits(0, one << 63); }
+        else { half = self::bits(one << (width - 65), 0); }
+        odd = e == 0 || (base.hi & bit) != 0;
+    }
+    let fraction = self::minus(magnitude, base);
+    if (!self::is_zero(fraction)) {
+        if (away || (mode == 3 && (self::lt(half, fraction) || (odd && self::same(half, fraction))))) {
+            base = self::plus(base, unit);
+        }
+    }
+    return self::bits(base.hi | (s << 63), base.lo);
+}
+
+pub fn trunc(value: f128) f128 { return self::pack(self::integral(self::unpack(value), 0)); }
+pub fn floor(value: f128) f128 { return self::pack(self::integral(self::unpack(value), 1)); }
+pub fn ceil(value: f128) f128 { return self::pack(self::integral(self::unpack(value), 2)); }
+pub fn round_even(value: f128) f128 { return self::pack(self::integral(self::unpack(value), 3)); }
+
+// Multiply by 2^n and round once, including gradual underflow. Compare
+// n against the representable exponent window before adding it to a
+// finite exponent, so every i64 input is safe without a wrapping sum.
+pub fn scalbn(value: f128, n: i64) f128 {
+    let x = self::unpack(value);
+    if (self::nan(x)) { return self::pack(self::qnan()); }
+    let e = self::exponent(x);
+    if (e == self::EXPONENT || self::is_zero(x)) { return value; }
+    let p = self::parts(x, e);
+    let s = self::sign(x);
+    if (n > self::EXPONENT - 1 - p.exponent) { return self::pack(self::infinity(s)); }
+    if (n < -112 - p.exponent) { return self::pack(self::bits(s << 63, 0)); }
+    return self::pack(self::rounded(s, p.exponent + n, self::extend(self::bits(p.hi, p.lo))));
+}
+
+// Ordinary structs cannot yet contain a typed f128 field. Keep the
+// fraction in its interchange words and expose a typed accessor.
+pub struct Decomposed {
+    fraction_hi: u64,
+    fraction_lo: u64,
+    exponent: i64,
+}
+
+// For finite nonzero x, x = fraction * 2^exponent exactly, with
+// 1/2 <= abs(fraction) < 1. A zero or nonfinite value has exponent 0.
+// NaNs return the same canonical quiet NaN as other math operations.
+pub fn frexp(value: f128) self::Decomposed {
+    let x = self::unpack(value);
+    let e = self::exponent(x);
+    if (self::nan(x)) {
+        let q = self::qnan();
+        return self::Decomposed { fraction_hi: q.hi, fraction_lo: q.lo, exponent: 0 };
+    }
+    if (e == self::EXPONENT || self::is_zero(x)) {
+        return self::Decomposed { fraction_hi: x.hi, fraction_lo: x.lo, exponent: 0 };
+    }
+    let p = self::parts(x, e);
+    let encoded = (self::sign(x) << 63) | ((self::BIAS - 1) << 48) | (p.hi & self::FRACTION);
+    return self::Decomposed { fraction_hi: encoded, fraction_lo: p.lo,
+        exponent: p.exponent - (self::BIAS - 1) };
+}
+
+pub fn frexp_fraction(value: self::Decomposed) f128 {
+    return self::pack(self::bits(value.fraction_hi, value.fraction_lo));
+}
+
+pub fn frexp_exponent(value: self::Decomposed) i64 { return value.exponent; }

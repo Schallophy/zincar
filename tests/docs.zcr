@@ -116,6 +116,26 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "quickstart block diagnostic or exit status differs");
     }
+    tst_path(source, scratch, "utc-normalize.zcr");
+    tst_path(exe, scratch, "utc-normalize");
+    put64(av + 0, extractor);
+    put64(av + 8, "spec/time.md");
+    put64(av + 16, "utc-normalize");
+    put64(av + 24, 0);
+    if (docs_capture_file(av, env, buf, 8192, source) != 0 ||
+        docs_build(z1, zas, source, target, stdlib, exe, env) != 0) {
+        tst_bad(st, "extract and compile the certified std.time example");
+        return tst_summary(st, "DOCS");
+    }
+    put64(av + 0, exe);
+    put64(av + 8, 0);
+    let time_run = tst_capture(av, env, buf, 8192);
+    let expected_utc = "1970-01-01T00:00:00Z\n";
+    if (tst_code(time_run) == 0 && tst_eq(buf, tst_len(time_run), expected_utc, zcr_strlen(expected_utc))) {
+        tst_ok(st, "std.time example normalizes its offset to the documented UTC line");
+    } else {
+        tst_bad(st, "std.time guide example output differs");
+    }
     docs_publish(z1, zas, target, stdlib, scratch, env, st);
     docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st);
     return tst_summary(st, "DOCS");

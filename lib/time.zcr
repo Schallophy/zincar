@@ -2,7 +2,9 @@ module time;
 import "time_clock.zcr";
 import "time_wall_clock.zcr";
 
+/// A nonnegative span in nanoseconds, or an error code. See `zincar-doc time-guide` for examples.
 pub enum Duration { Ok(i64), Error(i64) }
+/// A monotonic clock reading, or an error code. Do not persist it or compare it across clock domains.
 pub enum Instant { Ok(i64), Error(i64) }
 
 pub const INVALID = -22;
@@ -16,7 +18,7 @@ const NS_PER_S = 1000000000;
 const MAX_PARK_MS = 60000;
 const INTERRUPTED = -4;
 
-// Legacy API: nonnegative monotonic nanoseconds or negative errno.
+/// Legacy API: nonnegative monotonic nanoseconds or negative errno.
 pub fn monotonic_ns() i64 {
     return time_clock::read_ns();
 }
@@ -31,6 +33,7 @@ fn checked_error(code: i64) i64 {
     return code;
 }
 
+/// Return whole nanoseconds, or the negative error carried by the duration.
 pub fn duration_as_ns(value: self::Duration) i64 {
     match (value) {
         case Ok(ns) { return self::checked_value(ns); }
@@ -61,9 +64,13 @@ fn from_units(count: i64, scale: i64) self::Duration {
     return self::Duration.Ok(count * scale);
 }
 
+/// Construct a duration from whole nanoseconds; negative input is invalid.
 pub fn duration_ns(ns: i64) self::Duration { return self::duration_result(self::checked_value(ns)); }
+/// Construct a duration from whole microseconds, checking range before conversion.
 pub fn duration_us(us: i64) self::Duration { return self::from_units(us, self::NS_PER_US); }
+/// Construct a duration from whole milliseconds, checking range before conversion.
 pub fn duration_ms(ms: i64) self::Duration { return self::from_units(ms, self::NS_PER_MS); }
+/// Construct a duration from whole seconds, checking range before conversion.
 pub fn duration_seconds(seconds: i64) self::Duration { return self::from_units(seconds, self::NS_PER_S); }
 
 fn floor_units(value: self::Duration, scale: i64) i64 {
@@ -72,8 +79,11 @@ fn floor_units(value: self::Duration, scale: i64) i64 {
     return ns / scale;
 }
 
+/// Convert to whole microseconds, rounding down or preserving an error.
 pub fn duration_as_us_floor(value: self::Duration) i64 { return self::floor_units(value, self::NS_PER_US); }
+/// Convert to whole milliseconds, rounding down or preserving an error.
 pub fn duration_as_ms_floor(value: self::Duration) i64 { return self::floor_units(value, self::NS_PER_MS); }
+/// Convert to whole seconds, rounding down or preserving an error.
 pub fn duration_as_seconds_floor(value: self::Duration) i64 { return self::floor_units(value, self::NS_PER_S); }
 
 fn checked_add(left: i64, right: i64) i64 {
@@ -90,32 +100,40 @@ fn checked_sub(left: i64, right: i64) i64 {
     return left - right;
 }
 
+/// Add two durations; return an error if the total is not representable.
 pub fn duration_add(left: self::Duration, right: self::Duration) self::Duration {
     return self::duration_result(self::checked_add(self::duration_as_ns(left), self::duration_as_ns(right)));
 }
 
+/// Subtract the right duration; negative results are not permitted.
 pub fn duration_sub(left: self::Duration, right: self::Duration) self::Duration {
     return self::duration_result(self::checked_sub(self::duration_as_ns(left), self::duration_as_ns(right)));
 }
 
+/// Read the monotonic clock, not the current calendar time.
 pub fn now() self::Instant { return self::instant_result(self::monotonic_ns()); }
 
+/// Move a monotonic instant forward by a checked duration.
 pub fn instant_add(start: self::Instant, delay: self::Duration) self::Instant {
     return self::instant_result(self::checked_add(self::instant_value(start), self::duration_as_ns(delay)));
 }
 
+/// Move a monotonic instant backward by a checked duration.
 pub fn instant_sub(start: self::Instant, delay: self::Duration) self::Instant {
     return self::instant_result(self::checked_sub(self::instant_value(start), self::duration_as_ns(delay)));
 }
 
+/// Subtract the earlier reading from the later one within one clock domain.
 pub fn duration_since(end: self::Instant, start: self::Instant) self::Duration {
     return self::duration_result(self::checked_sub(self::instant_value(end), self::instant_value(start)));
 }
 
+/// Read the clock and subtract a previous monotonic instant.
 pub fn elapsed_since(start: self::Instant) self::Duration {
     return self::duration_since(self::now(), start);
 }
 
+/// Wait for a monotonic deadline without extending it after an interruption.
 pub fn sleep_until(deadline: self::Instant) i64 {
     let end = self::instant_value(deadline);
     if (end < 0) { return end; }
@@ -134,16 +152,19 @@ pub fn sleep_until(deadline: self::Instant) i64 {
     return 0;
 }
 
+/// Wait for a duration. Zero returns without reading the clock.
 pub fn sleep_for(delay: self::Duration) i64 {
     let ns = self::duration_as_ns(delay);
     if (ns <= 0) { return ns; }
     return self::sleep_until(self::instant_result(self::checked_add(self::monotonic_ns(), ns)));
 }
 
-// Absolute time is separate from monotonic Instant. Seconds use floor division
-// at the epoch, so (-1, 999999999) is one nanosecond before it.
+/// Absolute time is separate from monotonic Instant. Seconds use floor division
+/// at the epoch, so (-1, 999999999) is one nanosecond before it.
 pub struct Timestamp { seconds: i64, nanoseconds: i64 }
+/// Successful Unix seconds and nanoseconds, or a negative error and input byte offset.
 pub enum TimestampResult { Ok(i64, i64), Error(i64, i64) }
+/// Report bytes written, required capacity, or a negative error.
 pub enum TimestampFormat { Written(i64), Need(i64), Error(i64) }
 
 pub const RFC3339_MAX_BYTES = 35;
@@ -165,8 +186,8 @@ fn timestamp_valid(value: self::Timestamp) i64 {
     return 0;
 }
 
-// The public record can also be constructed directly. Formatters validate it
-// at the boundary; no API silently carries, rounds, or truncates nanoseconds.
+/// The public record can also be constructed directly. Formatters validate it
+/// at the boundary; no API silently carries, rounds, or truncates nanoseconds.
 pub fn timestamp_from_unix(seconds: i64, nanoseconds: i64) self::TimestampResult {
     let value = self::Timestamp { seconds: seconds, nanoseconds: nanoseconds };
     let status = self::timestamp_valid(value);
@@ -174,7 +195,7 @@ pub fn timestamp_from_unix(seconds: i64, nanoseconds: i64) self::TimestampResult
     return self::TimestampResult.Ok(value.seconds, value.nanoseconds);
 }
 
-// Read the OS calendar clock; never derive UTC from a monotonic reading.
+/// Read the OS calendar clock; never derive UTC from a monotonic reading.
 pub fn utc_now() self::TimestampResult {
     match (time_wall_clock::read()) {
         case Unix(seconds, nanos) { return self::timestamp_from_unix(seconds, nanos); }
@@ -267,6 +288,7 @@ fn timestamp_digits(src: scoped []u8, pos: i64, n: i64) i64 {
     return value;
 }
 
+/// Parse a complete RFC 3339 timestamp into UTC; an invalid input reports a byte offset.
 pub fn parse_rfc3339(src: scoped []u8) self::TimestampResult {
     let year = self::timestamp_digits(src, 0, 4);
     if (year < 0) { return self::TimestampResult.Error(self::INVALID, 0 - year - 1); }
@@ -415,10 +437,12 @@ fn timestamp_write(value: self::Timestamp, offset_minutes: i64, fixed: bool, out
     return self::TimestampFormat.Written(required);
 }
 
+/// Format an RFC 3339 timestamp in UTC into the caller's buffer.
 pub fn format_rfc3339(value: self::Timestamp, out: []mut u8) self::TimestampFormat {
     return self::timestamp_write(value, 0, false, out);
 }
 
+/// Format with a fixed minute offset; no local time-zone lookup is performed.
 pub fn format_rfc3339_offset(value: self::Timestamp, offset_minutes: i64, out: []mut u8) self::TimestampFormat {
     return self::timestamp_write(value, offset_minutes, true, out);
 }

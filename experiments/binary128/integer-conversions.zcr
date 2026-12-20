@@ -1,0 +1,95 @@
+// Each case contains five little-endian words:
+// op, input word or high word, input low word, validity or expected high word,
+// expected integer word or expected low word.
+use std.binary128
+use std.io
+
+fn word(raw: scoped []u8, start: i64) u64 {
+    var value: u64 = 0
+    var i = 0
+    while i < 8 {
+        let b: u64 = raw[start + i]
+        value = value | (b << (i * 8))
+        i = i + 1
+    }
+    return value
+}
+
+fn bits_are(value: f128, hi: u64, lo: u64) bool {
+    return f128_high_bits(value) == hi && f128_low_bits(value) == lo
+}
+
+fn verify(raw: scoped []u8) bool {
+    let op = word(raw, 0)
+    let a = word(raw, 8)
+    let b = word(raw, 16)
+    let c = word(raw, 24)
+    let d = word(raw, 32)
+    if op == 0 {
+        let x: i64 = a
+        return bits_are(binary128::from_i64(x), c, d) && bits_are(x as f128, c, d)
+    }
+    if op == 1 { return bits_are(binary128::from_u64(a), c, d) && bits_are(a as f128, c, d); }
+    if op == 4 {
+        let x: i8 = a
+        return bits_are(x as f128, c, d)
+    }
+    if op == 5 {
+        let x: i16 = a
+        return bits_are(x as f128, c, d)
+    }
+    if op == 6 {
+        let x: i32 = a
+        return bits_are(x as f128, c, d)
+    }
+    if op == 7 {
+        let x: u8 = a
+        return bits_are(x as f128, c, d)
+    }
+    if op == 8 {
+        let x: u16 = a
+        return bits_are(x as f128, c, d)
+    }
+    if op == 9 {
+        let x: u32 = a
+        return bits_are(x as f128, c, d)
+    }
+    let x = f128_from_bits(a, b)
+    if op == 2 {
+        match (binary128::to_i64(x)) {
+            case Value(signed) {
+                let actual: u64 = signed
+                return c == 1 && actual == d
+            }
+            case OutOfRange() { return c == 0; }
+        }
+    }
+    if op == 3 {
+        match (binary128::to_u64(x)) {
+            case Value(actual) { return c == 1 && actual == d; }
+            case OutOfRange() { return c == 0; }
+        }
+    }
+    return false
+}
+
+fn main() i64 {
+    var storage: [40]u8 = []
+    let raw = view_mut(storage)
+    var count = 0
+    while true {
+        var used = 0
+        while used < 40 {
+            let got = io::read(io::STDIN, raw[used..40])
+            if got < 0 { return 4; }
+            if got == 0 {
+                if used != 0 || count == 0 { return 3; }
+                return 0
+            }
+            used = used + got
+        }
+        if !verify(raw) { return 1; }
+        count = count + 1
+    }
+    return 4
+}

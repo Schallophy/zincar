@@ -1,5 +1,39 @@
 # Standard time library design
 
+## Example: normalize an offset timestamp to UTC
+
+`zincar doc std.time` lists the current public declarations. The examples
+below use those declarations; this one does not consult the system clock.
+
+```zincar doctest=utc-normalize
+use std.io
+use std.time
+
+fn print_utc(value: time::Timestamp) i64 {
+    var storage: [time::RFC3339_MAX_BYTES]u8 = []
+    match (time::format_rfc3339(value, view_mut(storage))) {
+        case Written(count) {
+            if io::write_bytes_line(io::STDOUT, storage[0..count]) != 0 { return 1; }
+            return 0
+        }
+        case Need(required) { return 1; }
+        case Error(code) { return 1; }
+    }
+}
+
+fn main() i64 {
+    let input: []u8 = "1970-01-01T01:00:00+01:00"
+    match (time::parse_rfc3339(input)) {
+        case Ok(seconds, nanoseconds) {
+            return print_utc(time::Timestamp { seconds: seconds, nanoseconds: nanoseconds })
+        }
+        case Error(code, position) { return 1; }
+    }
+}
+```
+
+It prints `1970-01-01T00:00:00Z` followed by one newline.
+
 ## Stage 1 — durations and monotonic deadlines
 
 `Duration` represents whole nanoseconds from 0 through 2^63−1 (approximately

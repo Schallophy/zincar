@@ -42,41 +42,110 @@ fn api_write_comments(p, source, address) {
     return 0;
 }
 
-fn api_dump(p, prog, source, module_name, records) {
-    ob(p, "# Public function signatures\n\n");
+// The parser has already validated the declaration. A function ends its
+// displayed signature before its body; a type includes its declared cases
+// or fields through the matching closing brace. String tokens are not braces.
+fn api_decl_end(p, i, include_body) {
+    var at = i + 1;
+    while (at < p_ntok(p) && !mod_op(mod_token(p, at), "{")) { at = at + 1; }
+    if (at >= p_ntok(p)) { return 0; }
+    if (!include_body) { return tk_ptr(mod_token(p, at)); }
+    var depth = 1;
+    at = at + 1;
+    while (at < p_ntok(p)) {
+        let t = mod_token(p, at);
+        if (mod_op(t, "{")) { depth = depth + 1; }
+        if (mod_op(t, "}")) {
+            depth = depth - 1;
+            if (depth == 0) { return tk_ptr(t) + tk_len(t); }
+        }
+        at = at + 1;
+    }
+    return 0;
+}
+
+// Read the original spelling of a final parser token. Qualified names may
+// have been replaced with a synthesized identifier outside the source text.
+fn api_token_end(source, size, t) {
+    let address = tk_ptr(t);
+    let full_end = source + size;
+    if (address >= source && address <= full_end && tk_len(t) <= full_end - address) {
+        return address + tk_len(t);
+    }
+    var at = source;
+    var line = 1;
+    while (at < full_end && line < tk_line(t)) {
+        if (get8(at) == 10) { line = line + 1; }
+        at = at + 1;
+    }
+    at = at + tk_col(t) - 1;
+    let start = at;
+    while (at >= source && at < full_end) {
+        let b = get8(at);
+        if (!((b >= 48 && b <= 57) || (b >= 65 && b <= 90) ||
+              (b >= 97 && b <= 122) || b == 95 || b == 58)) { break; }
+        at = at + 1;
+    }
+    if (at == start) { return 0; }
+    return at;
+}
+
+fn api_registry() {
+    var ordinal = 0;
+    var row = sd_std_row(ordinal);
+    while (row != 0) {
+        zcr_putn(get8(row));
+        zcr_print("\t");
+        zcr_print(row + 1);
+        zcr_print("\t");
+        zcr_print(sd_std_file(row));
+        zcr_print("\n");
+        ordinal = ordinal + 1;
+        row = sd_std_row(ordinal);
+    }
+    return 0;
+}
+
+fn api_dump(p, prog, source, size, map, module_name, module_path, records) {
+    ob(p, "# Public API\n\n");
     if (records) { onb(p, "\x1e", 1); }
     var shown = 0;
-    let ml = zcr_strlen(module_name);
     var i = 1;
     var node = get64(prog + 32);
     while (node != 0) {
         let kind = get64(node);
-        if (kind == 2 || kind == FN_TEMPLATE) {
+        let type_decl = kind == 22 || kind == 36;
+        let plain_decl = kind == 19 || kind == 34;
+        if (kind == 2 || kind == FN_TEMPLATE || type_decl || plain_decl) {
             let name = get64(node + 16);
             while (i < p_ntok(p) && tk_ptr(mod_token(p, i)) != name) { i = i + 1; }
             if (i >= p_ntok(p)) { return 1; }
             let token = mod_token(p, i);
-            if ((get64(token + 48) & 255) == 2 && get64(node + 24) > 5 + ml && zcr_strncmp(name + 4, module_name, ml) == 0 && get8(name + 4 + ml) == 46) {
+            if ((get64(token + 48) & 255) == 2 && zcr_strcmp(mod_path(map, token), module_path) == 0) {
+                let name_len = get64(node + 24);
+                var symbol = 4;
+                while (symbol < name_len && get8(name + symbol) != 46) { symbol = symbol + 1; }
+                symbol = symbol + 1;
+                if (symbol >= name_len) { return 1; }
                 var start_i = i - 1;
                 if (start_i > 0 && mod_kw(mod_token(p, start_i - 1), "unsafe")) { start_i = start_i - 1; }
                 let first = tk_ptr(mod_token(p, start_i));
-                var end_i = i + 1;
-                while (end_i < p_ntok(p) && !mod_op(mod_token(p, end_i), "{")) { end_i = end_i + 1; }
-                if (end_i >= p_ntok(p)) { return 1; }
-                var last = tk_ptr(mod_token(p, end_i));
+                var last = 0;
+                if (plain_decl) { last = api_token_end(source, size, get64(node + 56)); }
+                else { last = api_decl_end(p, i, type_decl); }
                 while (last > first && get8(last - 1) <= 32) { last = last - 1; }
                 if (last <= first || first < source) { return 1; }
                 if (records) {
                     ob(p, "std.");
                     ob(p, module_name);
                     ob(p, "::");
-                    onb(p, name + 5 + ml, get64(node + 24) - 5 - ml);
+                    onb(p, name + symbol, name_len - symbol);
                     onb(p, "\x1e", 1);
                 }
                 ob(p, "## std.");
                 ob(p, module_name);
                 ob(p, "::");
-                onb(p, name + 5 + ml, get64(node + 24) - 5 - ml);
+                onb(p, name + symbol, name_len - symbol);
                 ob(p, "\n\n```zincar\npub ");
                 shown = shown + 1;
                 onb(p, first, last - first);
@@ -89,7 +158,8 @@ fn api_dump(p, prog, source, module_name, records) {
         }
         node = get64(node + 40);
     }
-    return shown == 0;
+    if (shown == 0 && !records) { ob(p, "No public declarations.\n"); }
+    return 0;
 }
 
 fn main(heap, sp) {
@@ -98,6 +168,7 @@ fn main(heap, sp) {
         return 2;
     }
     let file = zcr_argv(sp, 1);
+    if (zcr_argc(sp) == 2 && zcr_strcmp(file, "--std-registry") == 0) { return api_registry(); }
 
     // Raw and --expanded keep the single-file format used by parser fixtures.
     // --source-tree keeps the loader's path and import map through parsing.
@@ -172,7 +243,12 @@ fn main(heap, sp) {
     }
     let prog = parse_program(p, 0);
     if (api) {
-        if (api_dump(p, prog, src, zcr_argv(sp, 3), records)) {
+        let module_name = zcr_argv(sp, 3);
+        let tag = sd_std_atom(module_name, zcr_strlen(module_name));
+        let module_path = alloc(SD_PATH);
+        if (tag < 1 || sd_std_path(module_path, get64(l + 160), get64(l + LD_STD_ROOT),
+                tag, get64(l + LD_WINDOWS)) <= 0 || !mod_edge(map, 0, module_path) ||
+                api_dump(p, prog, src, n, map, module_name, module_path, records)) {
             zcr_eprintln("zincar-ast: cannot map public signatures to source");
             return 1;
         }

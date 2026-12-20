@@ -1,0 +1,103 @@
+// Five little-endian words: destination, input high/low, validity, expected integer.
+use std.binary128
+use std.io
+
+fn word(raw: scoped []u8, start: i64) u64 {
+    var value: u64 = 0
+    var i = 0
+    while i < 8 {
+        let b: u64 = raw[start + i]
+        value = value | (b << (i * 8))
+        i = i + 1
+    }
+    return value
+}
+
+fn bits_are(value: f128, hi: u64, lo: u64) bool {
+    return f128_high_bits(value) == hi && f128_low_bits(value) == lo
+}
+
+fn verify(raw: scoped []u8) bool {
+    let op = word(raw, 0)
+    let a = word(raw, 8)
+    let b = word(raw, 16)
+    let c = word(raw, 24)
+    let d = word(raw, 32)
+    let x = f128_from_bits(a, b)
+    if op == 0 {
+        match (binary128::to_i8(x)) {
+            case Some(n) {
+                let word: u64 = n
+                return c == 1 && word == d
+            }
+            case None() { return c == 0; }
+        }
+    }
+    if op == 1 {
+        match (binary128::to_i16(x)) {
+            case Some(n) {
+                let word: u64 = n
+                return c == 1 && word == d
+            }
+            case None() { return c == 0; }
+        }
+    }
+    if op == 2 {
+        match (binary128::to_i32(x)) {
+            case Some(n) {
+                let word: u64 = n
+                return c == 1 && word == d
+            }
+            case None() { return c == 0; }
+        }
+    }
+    if op == 3 {
+        match (binary128::to_u8(x)) {
+            case Some(n) {
+                let word: u64 = n
+                return c == 1 && word == d
+            }
+            case None() { return c == 0; }
+        }
+    }
+    if op == 4 {
+        match (binary128::to_u16(x)) {
+            case Some(n) {
+                let word: u64 = n
+                return c == 1 && word == d
+            }
+            case None() { return c == 0; }
+        }
+    }
+    if op == 5 {
+        match (binary128::to_u32(x)) {
+            case Some(n) {
+                let word: u64 = n
+                return c == 1 && word == d
+            }
+            case None() { return c == 0; }
+        }
+    }
+    return false
+}
+
+fn main() i64 {
+    var storage: [40]u8 = []
+    let raw = view_mut(storage)
+    var count = 0
+    while true {
+        var used = 0
+        while used < 40 {
+            let got = io::read(io::STDIN, raw[used..40])
+            if got < 0 { return 4; }
+            if got == 0 {
+                if used != 0 || count == 0 { return 3; }
+                return 0
+            }
+            used = used + got
+        }
+        if !verify(raw) { return 1; }
+        count = count + 1
+    }
+    return 4
+}
