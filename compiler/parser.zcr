@@ -734,6 +734,7 @@ fn parse_type(p) {
     }
     if (tk_is_text(t, "f128")) {
         if (depth) { param_error(p, t, "f128 pointer types are not supported"); }
+        put64(get64(p + 120) + 48, 1);
         adv(p);
         return LANG_F128;
     }
@@ -1503,6 +1504,7 @@ fn parse_record_value(p, t, tc) {
 const AST_F128_LITERAL = 55;
 
 fn parse_quad_literal(p, t) {
+    put64(get64(p + 120) + 48, 1);
     adv(p);
     let n = named_node(p, AST_F128_LITERAL, t);
     return ql_decode(tk_ptr(t), tk_len(t), n);
@@ -1555,6 +1557,9 @@ fn parse_primary(p, bare_cond) {
         } else if (kind == 39 || at_op(p, "(")) {
             need_op(p, "(", "(arguments)");
             let call = nd_new(p, kind);
+            if (tk_len(name) == 14 && tk_is_text(name, "f128_from_bits")) {
+                put64(get64(p + 120) + 48, 1);
+            }
             put64(call + 8, tk_line(t));
             put64(call + 48, tc);
             nd_set_name(call, tk_ptr(name), tk_len(name));

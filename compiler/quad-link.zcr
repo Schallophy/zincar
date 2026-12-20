@@ -1,0 +1,34 @@
+// Append the canonical runtime without granting source-level import scope.
+fn quad_link_source(l, file) {
+    let scratch = alloc(SD_PATH);
+    let len = sd_std_path(scratch, get64(l + 160), get64(l + LD_STD_ROOT), 13, get64(l + LD_WINDOWS));
+    if (len < 0) { ld_fail(l, file, 1, "f128 arithmetic requires a configured absolute --stdlib-root"); }
+    let path = ld_pstr(l, scratch, len);
+    let count = get64(l + 152);
+    let seen = get64(l + 72);
+    if (count >= INC_MAX || seen >= INC_MAX) { ld_fail(l, file, 1, "f128 runtime exceeds the module dependency limit"); }
+    let e = get64(l + 144) + count * 24;
+    put64(e, "");
+    put64(e + 8, path);
+    put64(e + 16, 13 << 32);
+    put64(l + 152, count + 1);
+    if (!ld_inlist(get64(l + 64), seen, path, len)) {
+        put64(get64(l + 64) + seen * 8, path);
+        put64(l + 72, seen + 1);
+        ld_file(l, path, len, 0, 0, 0);
+        put64(l + 128, get64(l + 32));
+    }
+    return 0;
+}
+
+fn cc_front_link(h, l, file, safe, measure) {
+    let start = hp(h);
+    let map = ld_map(l);
+    put64(h + IR_HEADER_LINE_MAP, map);
+    if (!cc_front(h, get64(l), get64(l + 8), file, map, safe, measure | 4)) { return 0; }
+    quad_link_source(l, file);
+    set_hp(h, start);
+    zcr_memset(h + 24, 0, 48);
+    if (c_abi(h)) { zcr_memset(c_abi(h), 0, 16); }
+    return cc_front(h, get64(l), get64(l + 8), file, map, safe, measure);
+}

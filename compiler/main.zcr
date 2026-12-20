@@ -21,6 +21,7 @@
 include "codegen.zcr";
 include "emit.zcr";
 include "loader.zcr";
+include "quad-link.zcr";
 include "module_sources.zcr";
 include "win_build_cache.zcr";
 include "opt.zcr";
@@ -315,13 +316,8 @@ fn main(h, sp) {
     ld_registry_init(l, sp, get64(h + 208));
     ld_load(l, file);
     if (get64(h + 208) != 0) { ld_raw_free(l, file, get64(l + LD_REGISTRY) - 16); }
+    cc_front_link(h, l, file, safe, measure);
     main_source_receipt(l, get64(h + 184));
-    let text = get64(l + 0);
-    let n = get64(l + 8);
-    let map = ld_map(l);
-    put64(h + IR_HEADER_LINE_MAP, map);                 // the IR layer (--emit=ir parsing) needs the map too
-
-    cc_front(h, text, n, file, map, safe, measure);
     startup_args_check(h);
     if (measure == 2) {
         // halloc only advances its aligned cursor, so this is the exact peak

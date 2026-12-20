@@ -28,3 +28,18 @@ annotation supplies the type. There is no default unsuffixed floating
 type; apply the suffix elsewhere, including return expressions, nested
 expressions, parentheses, and reassignment. This does not change f64,
 integer and hexadecimal spellings, or range dots.
+
+## Ordinary operators need no source import
+
+`let z = x + y` works for `f128` operands without a
+`use std.binary128` directive. The same applies to subtraction,
+multiplication, division, and comparisons. Transport and unary minus
+don't need the software arithmetic kernel at all.
+
+If a real operation needs the kernel, the compiler resolves it only from
+the configured standard library. It doesn't grant the source file a
+`binary128::` binding. A local module with the same name remains an
+ordinary, explicitly imported module; it can't provide the operator
+implementations. To use the public qualified methods, import the standard
+module explicitly as before. The compiler records any implicit kernel
+dependency in the source receipt before publishing the compiled output.

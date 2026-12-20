@@ -49,7 +49,7 @@ fn mod_by_path(head, path) {
 fn mod_by_name(head, t) {
     var m = head;
     while (m != 0) {
-        if (tk_len(t) == get64(m + 24) &&
+        if ((tk_len(t) == get64(m + 24)) & !get64(m + 64) &&
             zcr_strncmp(tk_ptr(t), get64(m + 16), tk_len(t)) == 0) { return m; }
         m = get64(m);
     }
@@ -116,8 +116,22 @@ fn mod_clear_import(p, map, i, t, depth) {
     return 0;
 }
 
-fn mod_new_header(h, head, name, path, raw) {
-    let m = halloc(h, 64);
+// An empty source path is reserved for compiler-owned dependency edges.
+fn mod_hidden(map, path) {
+    let base = get64(map + 32);
+    var hidden = 0;
+    for (var i = 0; i < get64(map + 40); i = i + 1) {
+        let e = base + i * 24;
+        if (zcr_strcmp(get64(e + 8), path) == 0) {
+            if (get8(get64(e))) { return 0; }
+            hidden = 1;
+        }
+    }
+    return hidden;
+}
+
+fn mod_new_header(h, head, name, path, raw, hidden) {
+    let m = halloc(h, 72);
     put64(m, head);
     put64(m + 8, path);
     put64(m + 16, tk_ptr(name));
@@ -126,6 +140,7 @@ fn mod_new_header(h, head, name, path, raw) {
     put64(m + 40, 0);
     put64(m + 48, 0);
     put64(m + 56, raw);
+    put64(m + 64, hidden);
     return m;
 }
 
@@ -160,9 +175,10 @@ fn mod_header(h, p, map, head, i, t) {
     if ((explicit && tk_line(mt) != tk_line(end)) || mod_edge(map, 0, path) == 0) {
         mod_error(p, mt, "module declaration requires an imported file and its own line");
     }
-    if (mod_word(name, "self") || mod_by_name(head, name) != 0 ||
+    let hidden = mod_hidden(map, path);
+    if (mod_word(name, "self") || (!hidden && mod_by_name(head, name) != 0) ||
         mod_by_path(head, path) != 0) { mod_error(p, name, "duplicate or reserved module name"); }
-    let m = mod_new_header(h, head, name, path, j != i);
+    let m = mod_new_header(h, head, name, path, j != i, hidden);
     put64(mt, 0);
     put64(name, 0);
     if (j != i) { put64(t, 0); }
