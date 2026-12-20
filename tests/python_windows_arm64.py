@@ -99,12 +99,12 @@ def main():
         if args.native:
             build(FIXTURE, "-o", out)
             assert out.read_bytes() == expected
-            sample = work / "数据 α.bin"
+            sample = work / "\u6570\u636e α.bin"
             sample.write_bytes(b"\xA1")
             pipe = bytes(range(256))
-            p = run([out, "", "with space", "测试", sample, work / "missing.bin"], input=pipe)
+            p = run([out, "", "with space", "\u6d4b\u8bd5", sample, work / "missing.bin"], input=pipe)
             assert (p.returncode, p.stdout, p.stderr) == (42, pipe, b"arm64 ready"), p
-            ir = work / "编译器 input.ir"
+            ir = work / "\u7f16\u8bd1\u5668 input.ir"
             ir.write_bytes(build(toy, TARGET, "--emit=ir").stdout)
             p = run([stage, ir])
             assert p.returncode == 0 and p.stderr == b"" and b"_start" in p.stdout, p

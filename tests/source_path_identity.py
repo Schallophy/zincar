@@ -145,7 +145,7 @@ fn main() i64 { return 42; }
     direct = project / "bad import.zcr"
     # The loader strips the comment without moving the filename on the
     # physical line. Use a multibyte comment so byte and character columns differ.
-    import_line = '  /* 雪 */ import "./left/../missing relative.zcr";'
+    import_line = '  /* \u96ea */ import "./left/../missing relative.zcr";'
     direct.write_bytes(("module entry;\r\n" + import_line + "\r\n").encode())
     import_column = import_line.encode().index(b'"') + 1
     missing_at(str(direct), direct, 2, import_column, "missing relative.zcr")

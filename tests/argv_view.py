@@ -6,7 +6,7 @@ SOURCE = """import "std:args";
 import "std:io";
 
 fn find(needle: scoped []u8) i64 {
-    let text: []u8 = "A词😀Z";
+    let text: []u8 = "A\u8bcd😀Z";
     for (var i = 0; i + len(needle) <= len(text); i = i + 1) {
         var k = 0;
         while (k < len(needle) && text[i + k] == needle[k]) { k = k + 1; }

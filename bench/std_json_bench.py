@@ -34,7 +34,7 @@ PAIRS = 7
 
 SMALL_DOC = {
     "id": "item-1234567890abcdef",
-    "name": "Example 名称",
+    "name": "Example \u540d\u79f0",
     "addedAt": "2000-01-01T07:39:56.000001+00:00",
     "modifiedAt": "2000-01-01T08:00:00.000002+00:00",
     "category": 17,

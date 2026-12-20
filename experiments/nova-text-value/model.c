@@ -139,7 +139,7 @@ static void tests(Policy p) {
     Text a = empty(32), nil = retain_value(a);
     ASSERT(append(&nil, BYTES(""), p) == OK && counts.allocations == 0);
     release(&nil);
-    ASSERT(from_view(&a, BYTES("猫\0"), p) == OK);
+    ASSERT(from_view(&a, BYTES("\xe7\x8c\xab\0"), p) == OK);
     Text b = retain_value(a);
     ASSERT(a.s == b.s && counts.allocations == 1 && counts.retained == 1);
     size_t old_alloc = counts.allocations;
@@ -148,13 +148,13 @@ static void tests(Policy p) {
            counts.retained == 1 && counts.copied == 0);
     fail_alloc = 1;
     ASSERT(append(&b, BYTES("!"), p) == NO_MEMORY && a.s == b.s);
-    ASSERT(equals(&a, BYTES("猫\0")) && equals(&b, BYTES("猫\0")));
+    ASSERT(equals(&a, BYTES("\xe7\x8c\xab\0")) && equals(&b, BYTES("\xe7\x8c\xab\0")));
     fail_alloc = 0;
     ASSERT(append(&b, BYTES("!"), p) == OK);
-    ASSERT(equals(&a, BYTES("猫\0")) && equals(&b, BYTES("猫\0!")));
+    ASSERT(equals(&a, BYTES("\xe7\x8c\xab\0")) && equals(&b, BYTES("\xe7\x8c\xab\0!")));
     ASSERT(a.s != b.s && counts.allocations == old_alloc + 1);
     release(&a);
-    ASSERT(equals(&b, BYTES("猫\0!")));
+    ASSERT(equals(&b, BYTES("\xe7\x8c\xab\0!")));
     old_alloc = counts.allocations;
     ASSERT(append(&b, BYTES("x"), p) == OK);
     ASSERT(counts.allocations == old_alloc + (p == IMMUTABLE));
@@ -162,10 +162,10 @@ static void tests(Policy p) {
                         BYTES("\xf4\x90\x80\x80"), BYTES("\xe2\x82"),
                         BYTES("\x80"), BYTES("\xe0\x80\x80")};
     for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
-        ASSERT(append(&b, bad[i], p) == BAD_UTF8 && equals(&b, BYTES("猫\0!x")));
-    ASSERT(append(&b, BYTES("123456789012345678901234567890123"), p) == RANGE && equals(&b, BYTES("猫\0!x")));
+        ASSERT(append(&b, bad[i], p) == BAD_UTF8 && equals(&b, BYTES("\xe7\x8c\xab\0!x")));
+    ASSERT(append(&b, BYTES("123456789012345678901234567890123"), p) == RANGE && equals(&b, BYTES("\xe7\x8c\xab\0!x")));
     fail_alloc = 1;
-    ASSERT(from_view(&b, BYTES("new"), p) == NO_MEMORY && equals(&b, BYTES("猫\0!x")));
+    ASSERT(from_view(&b, BYTES("new"), p) == NO_MEMORY && equals(&b, BYTES("\xe7\x8c\xab\0!x")));
     fail_alloc = 0;
     release(&b);
     Text c = empty(5);
@@ -242,7 +242,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--bench") == 0) {
         unsigned char medium[1024];
         memset(medium, 'z', sizeof(medium));
-        bench_case("tiny UTF-8", 0, BYTES("猫"), 20000, 4);
+        bench_case("tiny UTF-8", 0, BYTES("\xe7\x8c\xab"), 20000, 4);
         bench_case("medium 32 KiB", 0, (View){medium, sizeof(medium)}, 1000, 32);
         bench_case("snapshot 32 KiB", 1, (View){medium, sizeof(medium)}, 1000, 32);
     } else if (argc != 1) {

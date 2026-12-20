@@ -59,10 +59,10 @@ propagation and consuming match already work for the existing owner.
 Illustrative source target, not accepted syntax today:
 
 ```text
-a := text_from("猫")?
+a := text_from("\xe7\x8c\xab")?
 b := a
 append(mut b, "!")?
-# a == "猫"; b == "猫!"
+# a == "\xe7\x8c\xab"; b == "\xe7\x8c\xab!"
 ```
 
 ## Compare two representations

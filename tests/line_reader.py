@@ -51,7 +51,7 @@ def exercise(reader, line_filter, frames, work, env=None):
     boundary = b'a' * 8187 + b'keep'
     long_line = b'x' * (96 * 1024 - 4) + b'keep'
     records = boundary + b'\r\n\r\n' + long_line + b'\nlast keep\r'
-    file = work / '过滤 source.txt'
+    file = work / '\u8fc7\u6ee4 source.txt'
     file.write_bytes(records)
     expected = (0, boundary + b'\n' + long_line + b'\nlast keep\r\n', b'')
     check('filter file', line_filter, 'keep', file, expected=expected)

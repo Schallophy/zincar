@@ -42,7 +42,7 @@ def exact(p, status, output=b"", error=b""):
 def runtime_examples(exes, work):
     join = exes["text-join"]
     exact(run([join], work), 0, b"\n")
-    exact(run([join, "--", "a b", "", "雪😀"], work), 0, "-- a b  雪😀\n".encode())
+    exact(run([join, "--", "a b", "", "\u96ea😀"], work), 0, "-- a b  \u96ea😀\n".encode())
     if os.name == "posix":
         exact(run([join, "good", b"\xff", "must-not-appear"], work), 2,
               error=b"text-join: invalid UTF-8 argument\n")
@@ -65,9 +65,9 @@ def runtime_examples(exes, work):
     good = b' {"act\\u0069ve":false, "nested":{"active":false},"n":1e+09} '
     changed = good.replace(b"false", b"true", 1) + b"\n"
     exact(run([jsonl, "-"], work, good + b"\r\n{}"), 0, changed + b'{"active":true}\n')
-    # The parser reports BYTE columns, not character counts. "雪" occupies
+    # The parser reports BYTE columns, not character counts. U+96EA occupies
     # three UTF-8 bytes, so the closing brace is byte 8, not character 6.
-    invalid = '{"雪":}'.encode()
+    invalid = '{"\u96ea":}'.encode()
     source.write_bytes(good + b"\r\n" + invalid + b"\r\n{}\n")
     p = run([jsonl, source.name], work, b"ignored stdin")
     assert (p.returncode, p.stdout) == (1, changed), (p.returncode, p.stdout, p.stderr)

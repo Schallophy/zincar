@@ -21,7 +21,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
     for suffix, flags in (("", []), ("-opt", ["--opt"])):
         exe = build("utf8" + suffix, FIXTURE, *flags)
         check([exe], status=42, cwd=work)
-        check([exe, "A词😀"], status=42, cwd=work)
+        check([exe, "A\u8bcd😀"], status=42, cwd=work)
         ir = run([compiler, FIXTURE.as_posix(), "--safe", "--emit=ir",
                   "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(), *flags])
         assert ir.returncode == 0 and not ir.stderr, ir
@@ -58,7 +58,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
     assert alias.returncode != 0 and b"mutably borrowed" in alias.stderr, alias
 
     example = build("utf8-count", EXAMPLE, "--opt")
-    for text in ("", "ASCII", "A词😀", "e\u0301", "👩\u200d💻"):
+    for text in ("", "ASCII", "A\u8bcd😀", "e\u0301", "👩\u200d💻"):
         check([example, text], stdout=f"{len(text)}\n".encode(), cwd=work)
     check([example], status=2, stderr=b"usage: utf8-count TEXT\n", cwd=work)
     if sys.platform != "win32":

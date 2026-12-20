@@ -60,7 +60,7 @@ def verify(directory, rosetta):
     for data in (b"", b"a\0b\xff"):
         p = subprocess.run([directory / "stdio"], cwd=directory, env={}, input=data,
                            capture_output=True, timeout=15)
-        expected = data + b"|ok\n\n" + "词😀\n\n词😀\n\n".encode()
+        expected = data + b"|ok\n\n" + "\u8bcd😀\n\n\u8bcd😀\n\n".encode()
         assert (p.returncode, p.stdout, p.stderr) == (0, expected, b"note\n"), p
     runpy.run_path(str(ROOT / "tests/time.py"))["exercise"](directory / "time", directory, env={})
     label = "untranslated Intel" if native else "Rosetta smoke, not native acceptance"

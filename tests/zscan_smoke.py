@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def exercise(exe, cwd, temp, label, env=None):
-    root = temp / "扫描 root"
+    root = temp / "\u626b\u63cf root"
     below = root / "alpha"
     below.mkdir(parents=True)
     outside = temp / "outside"
@@ -21,8 +21,8 @@ def exercise(exe, cwd, temp, label, env=None):
         "alpha/no-match.txt": b"aaaaa",
         "alpha/b.TXT": b"aaab",          # extension is case-sensitive
         "other.bin": b"aaab",
-        "space and 字.txt": b"prefix aaab",
-        "界.txt": b"aaab",
+        "space and \u5b57.txt": b"prefix aaab",
+        "\u754c.txt": b"aaab",
         "alpha/cross.txt": b"a" * 16384 + b"aab",
         "alpha/data.txt": b"\0aaab\0",   # literal bytes, not NUL-terminated file contents
     }
@@ -59,7 +59,7 @@ def exercise(exe, cwd, temp, label, env=None):
 
     expected = (
         "alpha.txt\nalpha/a.txt\nalpha/cross.txt\nalpha/data.txt\n"
-        "space and 字.txt\n界.txt\n"
+        "space and \u5b57.txt\n\u754c.txt\n"
     ).encode()
     try:
         result = run(text, root)

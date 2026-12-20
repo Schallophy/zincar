@@ -58,8 +58,8 @@ def exercise(compiler, root, target, work, *, build, env=None):
         assert p.returncode != 0 and diagnostic in p.stderr, p
 
     exe = build("text-prefix-result", EXAMPLE, "--opt")
-    p = run([exe, "前:", "猫😀"])
-    assert (p.returncode, p.stdout, p.stderr) == (0, "前:猫😀".encode(), b""), p
+    p = run([exe, "\u524d:", "\u732b😀"])
+    assert (p.returncode, p.stdout, p.stderr) == (0, "\u524d:\u732b😀".encode(), b""), p
     if sys.platform != "win32":
         p = run([exe, b"safe-prefix", b"\xff"])
         assert (p.returncode, p.stdout, p.stderr) == (1, b"", b"text-prefix-result: invalid UTF-8\n"), p
