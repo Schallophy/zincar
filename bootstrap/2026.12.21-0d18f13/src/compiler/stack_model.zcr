@@ -1,0 +1,319 @@
+// Native stack accounting. Coordinates are downward bytes from each
+// function's machine entry; the synthetic entry is the program stack top.
+// The suppressed-output pass records the same layout decisions as emission.
+module stack_model;
+include "ir.zcr";
+
+pub const SM_ROW = 88;
+pub const SM_EDGES = 81921; // independent call-edge analysis budget
+pub const SM_EDGE = 32;
+pub const SM_WIN_HELPERS = 20;
+pub const SM_WIN_HELPER_ROW = 24;
+const SM_RECURSIVE = 1;
+const SM_OPAQUE = 2;
+pub const SM_WIN32 = 4;
+pub const STACK_AUTO = 0 - 1;   // unresolved policy, never passed to an emitter
+
+// State: rows, row count, current row, edges, edge count, reachable reasons,
+// Win helper rows, Win helper count. A helper row is its name, assured
+// reservation and maximum known native depth up to Win32.
+// Row: function, frame, local peak, assured local peak, edge head,
+// assured first edge, entry-prefix live, memoized bound, DFS color, reasons,
+// seen in the assured prefix.
+pub fn sm_init(s, h, rows, count, edges, helpers) {
+    zcr_memset(s, 0, 64);
+    zcr_memset(rows, 0, count * self::SM_ROW);
+    put64(s, rows);
+    put64(s + 24, edges);
+    put64(s + 48, helpers);
+    var n = 1;
+    var f = fns(h);
+    while (f != 0) {
+        put64(rows + n * self::SM_ROW, f);
+        n = n + 1;
+        f = get64(f);
+    }
+    put64(s + 8, n);
+    return 0;
+}
+
+fn sm_fail(msg) {
+    zcr_eprint("zincar1: ");
+    zcr_eprintln(msg);
+    zcr_exit(1);
+    return 0;
+}
+
+fn sm_row(s, id) { return get64(s) + id * self::SM_ROW; }
+fn sm_current(s) { return self::sm_row(s, get64(s + 16)); }
+pub fn sm_max(a, b) { if (a > b) { return a; } return b; }
+
+fn sm_id(s, name) {
+    var i = 1;
+    while (i < get64(s + 8)) {
+        if (fn_name(get64(self::sm_row(s, i))) == name) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+pub fn sm_frame(g, f, depth) {
+    let s = get64(g + 200);
+    if (s == 0) { return 0; }
+    var id = 0;
+    if (f != 0) {
+        id = self::sm_id(s, fn_name(f));
+        if (id < 0) { self::sm_fail("missing native function stack layout"); }
+    }
+    put64(s + 16, id);
+    let row = self::sm_current(s);
+    put64(row + 8, depth);
+    put64(row + 16, depth);
+    put64(row + 24, depth);
+    put64(row + 48, 1);
+    return 0;
+}
+
+pub fn sm_extra(g, extra) {
+    let s = get64(g + 200);
+    if (s == 0) { return 0; }
+    let row = self::sm_current(s);
+    let span = get64(row + 8) + extra;
+    put64(row + 16, self::sm_max(get64(row + 16), span));
+    if (get64(row + 48) != 0) {
+        put64(row + 24, self::sm_max(get64(row + 24), span));
+    }
+    return 0;
+}
+
+// Some helper frames are entered conditionally after a transfer.
+pub fn sm_possible(g, extra) {
+    let s = get64(g + 200);
+    if (s != 0) {
+        let row = self::sm_current(s);
+        put64(row + 16, self::sm_max(get64(row + 16), get64(row + 8) + extra));
+    }
+    return 0;
+}
+
+// Account a known native prefix of the boundary, but never assume the
+// unmodeled portion is bounded or contributes zero.
+pub fn sm_boundary(g, extra, why) {
+    let s = get64(g + 200);
+    if (s != 0) {
+        self::sm_extra(g, extra);
+        let row = self::sm_current(s);
+        put64(row + 72, get64(row + 72) | why);
+    }
+    return 0;
+}
+
+// Generated Win64 wrappers register their own native layout facts from
+// their prologues. Foreign Win32 frames are not known, even when these
+// wrapper bytes are known exactly.
+pub fn sm_win_helper(g, name, assured, peak) {
+    let s = get64(g + 200);
+    if (s == 0) { return 0; }
+    let n = get64(s + 56);
+    if (n >= self::SM_WIN_HELPERS) { self::sm_fail("too many generated Win64 stack helpers"); }
+    let row = get64(s + 48) + n * self::SM_WIN_HELPER_ROW;
+    put64(row, name);
+    put64(row + 8, assured);
+    put64(row + 16, peak);
+    put64(s + 56, n + 1);
+    return 0;
+}
+
+pub fn sm_win_transfer(g, name, depth) {
+    let s = get64(g + 200);
+    if (s == 0) { return 0; }
+    var n = 0;
+    while (n < get64(s + 56)) {
+        let row = get64(s + 48) + n * self::SM_WIN_HELPER_ROW;
+        if (zcr_strcmp(name, get64(row)) == 0) {
+            self::sm_boundary(g, depth + get64(row + 8), self::SM_WIN32);
+            self::sm_possible(g, depth + get64(row + 16));
+            return 0;
+        }
+        n = n + 1;
+    }
+    // Future helpers without facts cannot silently lower the estimate.
+    return self::sm_boundary(g, depth, self::SM_WIN32 | self::SM_OPAQUE);
+}
+
+// depth is the actual outgoing allocation plus the machine transfer cost;
+// the function's own layout remains resident until the callee returns.
+pub fn sm_call_with_slack(g, name, depth, optional) {
+    let s = get64(g + 200);
+    if (s == 0) { return 0; }
+    let row = self::sm_current(s);
+    let dest = self::sm_id(s, name);
+    if (dest < 0) { return self::sm_boundary(g, depth, self::SM_OPAQUE); }
+    let used = get64(s + 32);
+    if (used >= self::SM_EDGES) { self::sm_fail("too many call sites in native stack analysis"); }
+    let e = get64(s + 24) + used * self::SM_EDGE;
+    put64(s + 32, used + 1);
+    put64(e, dest);
+    put64(e + 8, get64(row + 8) + depth);
+    put64(e + 16, get64(row + 32));
+    put64(e + 24, optional);
+    put64(row + 32, e);
+    if (get64(row + 48) != 0) { put64(row + 40, e); }
+    self::sm_extra(g, depth);
+    return 0;
+}
+
+pub fn sm_call(g, name, depth) { return self::sm_call_with_slack(g, name, depth, 0); }
+
+// We only prove an unconditional direct prefix. Do not cross a conditional,
+// jump, return, fault-capable load/store/division, or a call that may not return.
+pub fn sm_after_inst(g, x) {
+    let s = get64(g + 200);
+    if (s == 0) { return 0; }
+    let k = ik(x);
+    if ((k >= 4 && k <= 5) || (k >= 7 && k <= 10) ||
+        k == 13 || (k == 3 && (i_f1(x) == 4 || i_f1(x) == 5))) {
+        put64(self::sm_current(s) + 48, 0);
+    }
+    return 0;
+}
+
+// DAG longest path through direct native bodies. Branches and unresolved
+// reachability are overapproximated. DFS marks any reached cycle separately;
+// its numeric intermediate result is never presented as an upper bound.
+fn sm_visit(s, id) {
+    let row = self::sm_row(s, id);
+    let color = get64(row + 64);
+    if (color == 2) { return get64(row + 56); }
+    if (color == 1) {
+        put64(s + 40, get64(s + 40) | self::SM_RECURSIVE);
+        return get64(row + 16);
+    }
+    put64(row + 64, 1);
+    put64(s + 40, get64(s + 40) | get64(row + 72));
+    var peak = get64(row + 16);
+    var e = get64(row + 32);
+    while (e != 0) {
+        peak = self::sm_max(peak, get64(e + 8) + get64(e + 24) + self::sm_visit(s, get64(e)));
+        e = get64(e + 16);
+    }
+    put64(row + 56, peak);
+    put64(row + 64, 2);
+    return peak;
+}
+
+fn sm_minimum(s) {
+    var next = 0;
+    var depth = 0;
+    var best = 0;
+    while (next >= 0) {
+        let row = self::sm_row(s, next);
+        best = self::sm_max(best, depth + get64(row + 24));
+        if (get64(row + 80) != 0) { return best; }
+        put64(row + 80, 1);
+        let e = get64(row + 40);
+        if (e == 0) { return best; }
+        depth = depth + get64(e + 8);
+        next = get64(e);
+    }
+    return best;
+}
+
+fn sm_field(name, value) {
+    zcr_print(name);
+    zcr_putn(value);
+    zcr_print("\n");
+    return 0;
+}
+
+// Auto is about the whole managed upper bound, never the lower-bound
+// prefix used to reject bad explicit choices. Refuse unknown paths instead
+// of silently inventing a margin or falling back to a guess.
+fn sm_auto_stack(high, unknown) {
+    if (unknown != 0) {
+        zcr_eprint("zincar1: --stack=auto cannot prove a native stack upper bound:");
+        if ((unknown & self::SM_RECURSIVE) != 0) { zcr_eprint(" recursion"); }
+        if ((unknown & self::SM_OPAQUE) != 0) { zcr_eprint(" unresolved-native-call"); }
+        if ((unknown & self::SM_WIN32) != 0) {
+            zcr_eprint(" win32-boundary (automatic reservation is POSIX-only)");
+        }
+        zcr_eprintln("; choose a numeric reserve or omit --stack");
+        zcr_exit(1);
+    }
+    if (high > STACK_MIB * STACK_MAX_MIB) {
+        zcr_eprint("zincar1: --stack=auto proven upper bound ");
+        zcr_eputn(high);
+        zcr_eprintln(" bytes exceeds the supported native reserve");
+        zcr_exit(1);
+    }
+    // Supported platform reserves are integral MiB. Check the upper limit
+    // before rounding and round up to at least the existing minimum.
+    return ((self::sm_max(high, 1) - 1) / STACK_MIB + 1) * STACK_MIB;
+}
+
+pub fn sm_result(s, h, stack, report, explicit) {
+    let high = self::sm_visit(s, 0);
+    let low = self::sm_minimum(s);
+    let unknown = get64(s + 40);
+    let auto = stack == self::STACK_AUTO;
+    var reserve = stack;
+    if (auto) { reserve = self::sm_auto_stack(high, unknown); }
+    if (explicit && low > stack) {
+        zcr_eprint("zincar1: explicit native stack budget ");
+        zcr_eputn(stack);
+        zcr_eprint(" bytes is too small: the unconditional entry path requires at least ");
+        zcr_eputn(low);
+        zcr_eprintln(" bytes");
+        zcr_exit(1);
+    }
+    if (!report) { return reserve; }
+    zcr_print("native-stack-report 1\n");
+    let target = get64(h + 136);
+    if (target == 0) { zcr_print("target linux-x86_64\n"); }
+    else if (target == 1) { zcr_print("target macos-x86_64\n"); }
+    else if (target == 2) { zcr_print("target macos-aarch64\n"); }
+    else { zcr_print("target windows-x86_64\n"); }
+    self::sm_field("optimized ", get64(h + 144));
+    self::sm_field("reserve_bytes ", reserve);
+    self::sm_field("explicit_budget ", explicit);
+    if (auto) { zcr_print("reservation_policy auto\n"); }
+    self::sm_field("proven_minimum_bytes ", low);
+    if ((unknown & self::SM_RECURSIVE) != 0) {
+        zcr_print("direct_graph_upper_bytes unknown\n");
+    } else {
+        self::sm_field("direct_graph_upper_bytes ", high);
+    }
+    if (unknown == 0) { self::sm_field("total_upper_bytes ", high); }
+    else { zcr_print("total_upper_bytes unknown\n"); }
+    if ((unknown & self::SM_RECURSIVE) != 0) { zcr_print("unknown_reason recursion\n"); }
+    if ((unknown & self::SM_OPAQUE) != 0) { zcr_print("unknown_reason unresolved-native-call\n"); }
+    if ((unknown & self::SM_WIN32) != 0) { zcr_print("unknown_reason win32-boundary\n"); }
+    var i = 0;
+    while (i < get64(s + 8)) {
+        let row = self::sm_row(s, i);
+        if (get64(row + 64) != 0) {
+            zcr_print("frame "); self::sm_name(s, i);
+            zcr_print(" "); zcr_putn(get64(row + 8));
+            zcr_print(" "); zcr_putn(get64(row + 16)); zcr_print("\n");
+            var e = get64(row + 32);
+            while (e != 0) {
+                zcr_print("call "); self::sm_name(s, i);
+                zcr_print(" "); self::sm_name(s, get64(e));
+                zcr_print(" "); zcr_putn(get64(e + 8));
+                zcr_print(" "); zcr_putn(get64(e + 24)); zcr_print("\n");
+                e = get64(e + 16);
+            }
+        }
+        i = i + 1;
+    }
+    return reserve;
+}
+
+fn sm_name(s, id) {
+    if (id == 0) { zcr_print("<entry>"); }
+    else {
+        let n = fn_name(get64(self::sm_row(s, id)));
+        zcr_write_n(1, sdata(n), slen(n));
+    }
+    return 0;
+}
