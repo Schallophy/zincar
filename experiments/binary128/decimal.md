@@ -1,6 +1,6 @@
 # Exact decimal-to-binary128 reference parser
 
-`decimal128::parse(text: []u8)` returns `Parsed { status, hi, lo }`, with
+`decimal128::parse(text: scoped []u8)` returns `Parsed { status, hi, lo }`, with
 the IEEE high word first. A zero status means the words are valid;
 overflow returns signed infinity and underflow may return signed zero.
 Malformed input returns `-1`; more than 12,000 input bytes returns

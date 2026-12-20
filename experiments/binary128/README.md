@@ -48,3 +48,28 @@ These tests distinguish adjacent binary128 numbers at 1 that collapse
 to the same binary64 number. They exercise copy and call semantics,
 comparison against NaN, both directions of ties-to-even, signed zero,
 overflow, and subnormals.
+
+## Decimal text
+
+Use the separately linked `std.decimal128` module when converting text.
+This leaves arithmetic-only programs independent of the decimal parser.
+
+```zincar
+use std.binary128
+use std.decimal128
+
+fn main() i64 {
+    let one: f128 = decimal128::from_text("1")
+    let adjacent = decimal128::from_text("1.0000000000000000000000000000000002")
+    if adjacent > one { return 0; }
+    return 1;
+}
+```
+
+`from_text` is a runtime convenience for known-valid ASCII decimal text,
+not a source literal. It rounds directly to binary128, never through
+binary64; malformed or oversized text traps. For external input, call
+`decimal128::parse`, inspect `status` (0 for success, -1 for invalid text,
+-2 for more than 12,000 bytes), and pass only a successful result to
+`decimal128::value`. The parser retains signed zero and rounds overflow
+to signed infinity. See [decimal tests and work limits](decimal.md).
