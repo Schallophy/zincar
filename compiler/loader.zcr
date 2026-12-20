@@ -30,7 +30,7 @@
 // Stripping happens only in memory; the source files in the repository keep their comments as they are.
 // `--keep-comments` takes the old path (expand verbatim), for debugging and differential comparison only; zincar-flat uses it.
 //
-// ## Layout of the state block l (alloc 192)
+// ## Layout of the state block l (LD_STATE)
 //
 //   +0   text   the expanded text
 //   +8   len
@@ -179,11 +179,56 @@ fn ld_text_reserve(l, need, path, line) {
     return 0;
 }
 
+// Both diagnostic columns share one mapping.  It may move only during
+// expansion; the final pointers are published to the frontend by ld_load.
+fn ld_rows_free(l, path, line) {
+    let old = get64(l + 16);
+    if (old != 0 && sys_mem_free(old, get64(l + LD_ROW_BYTES)) != 0) {
+        ld_fail(l, path, line, "cannot release source line map");
+    }
+    put64(l + 16, 0);
+    put64(l + 24, 0);
+    put64(l + LD_ROW_BYTES, 0);
+    return 0;
+}
+
+fn ld_free(l, path, line) {
+    ld_text_free(l, path, line);
+    ld_rows_free(l, path, line);
+    put64(l + 112, 0);
+    put64(l + 120, 0);
+    put64(l + 128, 0);
+    return 0;
+}
+
+fn ld_rows_reserve(l, k, path, line) {
+    // Two i64 values per row: a path pointer and its original line number.
+    if (k >= LD_BYTE_MAX / 16) {
+        ld_fail(l, path, line, "source line map byte extent is not representable");
+    }
+    let need = (k + 1) * 16;
+    let old_bytes = get64(l + LD_ROW_BYTES);
+    if (need <= old_bytes) { return 0; }
+    var initial = old_bytes;
+    if (initial == 0) { initial = 4096; }
+    let bytes = ld_next(initial, need);
+    let fresh = sys_mem_alloc(bytes);
+    if (fresh <= 0) { ld_fail(l, path, line, "cannot allocate source line map"); }
+    let lines = fresh + bytes / 2;
+    if (k != 0) {
+        zcr_memcpy(fresh, get64(l + 16), k * 8);
+        zcr_memcpy(lines, get64(l + 24), k * 8);
+    }
+    ld_rows_free(l, path, line);
+    put64(l + 16, fresh);
+    put64(l + 24, lines);
+    put64(l + LD_ROW_BYTES, bytes);
+    return 0;
+}
+
 fn ld_row(l, p, n, path, line) {
     let k = get64(l + 32);
-    if (k >= LINES_MAX) {
-        ld_fail(l, path, line, "too many lines after expansion (limit 65536)");
-    }
+    ld_rows_reserve(l, k, path, line);
     let used = get64(l + 8);
     let separator = k > 0;
     if (n > LD_BYTE_MAX - used - separator) {
@@ -443,15 +488,12 @@ fn ld_file(l, pp, pl, parent, line, column) {
     return 0;
 }
 
-// Only metadata lives in the caller's arena. Expanded text can move while
-// ld_load is active: ld_row copies from raw source mappings, and path strings
-// and line numbers are in separate fixed metadata. After ld_load only the
-// final mapping is visible to the frontend; release it after all consumers.
+// Paths and expansion bookkeeping live in the caller arena. Expanded text
+// and line metadata can move during ld_load but not after it publishes them.
+// Call ld_free when no consumer still holds text or map references.
 
 fn ld_init(l, ar) {
-    let p1 = ar;
-    let p2 = p1 + LINES_BYTES;
-    let p3 = p2 + LINES_BYTES;
+    let p3 = ar;
     let p4 = p3 + PATH_POOL;
     let p5 = p4 + INC_BYTES;
     let p6 = p5 + INC_BYTES;
@@ -459,8 +501,8 @@ fn ld_init(l, ar) {
     put64(l + 152, 0);                   // module import count (map +40)
     put64(l + 0, 0);
     put64(l + 8, 0);
-    put64(l + 16, p1);                   // line→file
-    put64(l + 24, p2);                   // line→line
+    put64(l + 16, 0);                   // line→file
+    put64(l + 24, 0);                   // line→line
     put64(l + 32, 0);
     put64(l + 40, p3);                   // path pool head
     put64(l + 48, p3);                   // path pool tail (bump)
@@ -472,13 +514,14 @@ fn ld_init(l, ar) {
     put64(l + 96, 0);
     put64(l + 104, 0);
     put64(l + 136, 0);                   // strip comments by default
-    put64(l + 112, p1);                  // descriptor: +0 path +8 line number +16 line count
-    put64(l + 120, p2);
+    put64(l + 112, 0);                  // descriptor: +0 path +8 line number +16 line count
+    put64(l + 120, 0);
     put64(l + 128, 0);
     put64(l + 160, 0);
     put64(l + 168, 0);
     put64(l + 176, 0);
     put64(l + 192, 0);                   // heap-backed expanded-text capacity
+    put64(l + LD_ROW_BYTES, 0);
     put64(l + LD_STD_ROOT, 0);
     put64(l + LD_WINDOWS, 0);
     put64(l + LD_REGISTRY, 0);
@@ -489,7 +532,7 @@ fn ld_init(l, ar) {
 // The diagnostic map descriptor lives in l (l itself is in the caller's frame, outliving ld_load).
 fn ld_map(l) { return l + 112; }
 
-// Expand root. The caller owns the metadata arena and the final text mapping.
+// Expand root. The caller owns the arena and releases the final mappings.
 // The diagnostic map descriptor is l+112 (layout in diag.zcr).
 fn ld_load(l, root) {
     ld_path(l, root, 0 - 1, root, zcr_strlen(root));
