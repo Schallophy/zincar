@@ -1,0 +1,120 @@
+// Build and run the executable example embedded in the checked-in tutorial.
+include "lib/suite.zcr";
+include "lib/offline_doc.zcr";
+
+const DOC_CAP = 2097152;
+
+fn docs_build(z1, zas, source, target, stdlib, out, env) i64 {
+    return docs_build_options(z1, zas, source, target, stdlib, out, env, "--safe", 0);
+}
+
+fn docs_build_options(z1, zas, source, target, stdlib, out, env, mode, module) i64 {
+    let cas = alloc(1024);
+    tst_cat(cas, out, ".cas");
+    let code = alloc(DOC_CAP);
+    let image = alloc(DOC_CAP);
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, source);
+    put64(av + 16, target);
+    put64(av + 24, stdlib);
+    put64(av + 32, "--stack=compiler");
+    var tail = 40;
+    if (mode != 0) { put64(av + tail, mode); tail = tail + 8; }
+    if (module != 0) { put64(av + tail, module); tail = tail + 8; }
+    put64(av + tail, 0);
+    var r = tst_capture(av, env, code, DOC_CAP);
+    if (tst_code(r) != 0 || tst_len(r) >= DOC_CAP) { return 1; }
+    if (tst_write_n(cas, code, tst_len(r), env) != 0) { return 1; }
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, target);
+    put64(av + 24, 0);
+    r = tst_capture(av, env, image, DOC_CAP);
+    if (tst_code(r) != 0 || tst_len(r) >= DOC_CAP) { return 1; }
+    if (tst_write_n(out, image, tst_len(r), env) != 0) { return 1; }
+    return tst_chmod_x(out);
+}
+
+fn main(hp, sp) i64 {
+    if (zcr_argc(sp) < 5) { return 2; }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = alloc(256);
+    tst_cat(target, "--target=", zcr_argv(sp, 3));
+    let envb = alloc(16384);
+    let env = alloc(64);
+    tst_env(envb, env, zcr_argv(sp, 4));
+    let z1 = alloc(1024);
+    let zas = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    tst_path(zas, tools, "zincar-as");
+    let root = alloc(4096);
+    if (sys_getcwd(root, 4096) != 0) { return 2; }
+    let lib = alloc(4224);
+    tst_path(lib, root, "lib");
+    let stdlib = alloc(4352);
+    tst_cat(stdlib, "--stdlib-root=", lib);
+    let extractor = alloc(1024);
+    let source = alloc(1024);
+    let exe = alloc(1024);
+    tst_path(extractor, scratch, "doc-example");
+    tst_path(source, scratch, "hello.zcr");
+    tst_path(exe, scratch, "hello-example");
+    let st = alloc(16);
+    tst_reset(st);
+    if (docs_build(z1, zas, "tools/doc_example.zcr", target, stdlib, extractor, env) != 0) {
+        tst_bad(st, "build native Markdown example extractor");
+        return tst_summary(st, "DOCS");
+    }
+    let buf = alloc(8192);
+    let av = alloc(4 * 8);
+    put64(av + 0, extractor);
+    put64(av + 8, "docs/quickstart.md");
+    put64(av + 16, "hello");
+    put64(av + 24, 0);
+    let extracted = tst_capture(av, env, buf, 8192);
+    if (tst_code(extracted) != 0 || tst_len(extracted) == 0 || tst_len(extracted) >= 8192 ||
+        tst_write_n(source, buf, tst_len(extracted), env) != 0 ||
+        docs_build(z1, zas, source, target, stdlib, exe, env) != 0) {
+        tst_bad(st, "extract and compile the exact checked quickstart block");
+        return tst_summary(st, "DOCS");
+    }
+    put64(av + 0, exe);
+    put64(av + 8, 0);
+    let run = tst_capture(av, env, buf, 8192);
+    let expected = "Hello, Zincar!\n";
+    if (tst_code(run) == 0 && tst_eq(buf, tst_len(run), expected, zcr_strlen(expected))) {
+        tst_ok(st, "quickstart block prints the documented line");
+    } else {
+        tst_bad(st, "quickstart block stdout or exit status differs");
+    }
+    let undef = alloc(1024);
+    tst_path(undef, scratch, "undefined.zcr");
+    put64(av + 0, extractor);
+    put64(av + 8, "docs/quickstart.md");
+    put64(av + 16, "undefined");
+    put64(av + 24, 0);
+    let broken = tst_capture(av, env, buf, 8192);
+    if (tst_code(broken) != 0 || tst_len(broken) == 0 || tst_len(broken) >= 8192 ||
+        tst_write_n(undef, buf, tst_len(broken), env) != 0) {
+        tst_bad(st, "extract the exact documented failing source");
+        return tst_summary(st, "DOCS");
+    }
+    let check = alloc(6 * 8);
+    put64(check + 0, z1);
+    put64(check + 8, undef);
+    put64(check + 16, target);
+    put64(check + 24, stdlib);
+    put64(check + 32, "--safe");
+    put64(check + 40, 0);
+    let failure = tst_capture_all(check, env, buf, 8192);
+    if (tst_code(failure) == 1 && tst_len(failure) < 8192 &&
+        tst_find(buf, tst_len(failure), "undefined.zcr:1:24: semantic error: undefined variable missing") >= 0) {
+        tst_ok(st, "quickstart block fails with the documented diagnostic");
+    } else {
+        tst_bad(st, "quickstart block diagnostic or exit status differs");
+    }
+    docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st);
+    return tst_summary(st, "DOCS");
+}

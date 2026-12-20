@@ -1,0 +1,217 @@
+// Capture a successful native command without accepting a truncated stream.
+fn docs_capture_file(argv, env, out, cap, path) i64 {
+    let r = tst_capture(argv, env, out, cap);
+    if (tst_code(r) != 0 || tst_len(r) == 0 || tst_len(r) >= cap) { return 1; }
+    return tst_write_n(path, out, tst_len(r), env);
+}
+
+fn docs_sample_tree(scratch, env, out) i64 {
+    let files = alloc(4 * 8);
+    put64(files, "lib/stdio.zcr");
+    put64(files + 8, "lib/sliceio.zcr");
+    put64(files + 16, "rt/zcr.zcr");
+    put64(files + 24, "rt/str.zcr");
+    let changed = alloc(8192);
+    let path = alloc(1024);
+    for (var i = 0; i < 4; i = i + 1) {
+        let source = get64(files + i * 8);
+        tst_path(path, scratch, source);
+        if (tst_mkdir_parent(path) != 0) { return 1; }
+        let n = tst_read(source, out, 8192);
+        if (n < 0 || n >= 8192) { return 1; }
+        if (i == 0) {
+            let old = "Append one LF; preserve any existing newline.";
+            let new = "Append one line feed without removing existing ones.";
+            let j = tst_find(out, n, old);
+            if (j < 0 || n + zcr_strlen(new) >= 8192) { return 1; }
+            let end = j + zcr_strlen(old);
+            var o = tst_appendn(changed, 0, out, j);
+            o = tst_append(changed, o, new);
+            o = tst_appendn(changed, o, out + end, n - end);
+            if (tst_write_n(path, changed, o, env) != 0) { return 1; }
+        } else if (tst_write_n(path, out, n, env) != 0) { return 1; }
+    }
+    return 0;
+}
+
+fn docs_page(argv, viewer, isolate, env, buf, locale, topic) i64 {
+    put64(argv, viewer);
+    if (locale != 0) {
+        put64(argv + 8, "--locale");
+        put64(argv + 16, locale);
+        put64(argv + 24, topic);
+        put64(argv + 32, 0);
+    } else {
+        put64(argv + 8, topic);
+        put64(argv + 16, 0);
+    }
+    return tst_capture_in(argv, isolate, env, buf, 65536);
+}
+
+fn docs_signatures(src, n, dst) i64 {
+    var at = 0;
+    var len = 0;
+    while (at < n) {
+        var end = at;
+        while (end < n && get8(src + end) != 10) { end = end + 1; }
+        let size = end - at;
+        if (size >= 4 && (zcr_strncmp(src + at, "pub ", 4) == 0 ||
+            zcr_strncmp(src + at, "## ", 3) == 0)) {
+            len = tst_appendn(dst, len, src + at, size);
+            len = tst_appendn(dst, len, "\n", 1);
+        }
+        at = end + 1;
+    }
+    return len;
+}
+
+fn docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st) i64 {
+    let ast = alloc(1024);
+    let embed = alloc(1024);
+    let index = alloc(1024);
+    let catalog = alloc(1024);
+    let module = alloc(1024);
+    let viewer = alloc(1024);
+    let empty = alloc(1024);
+    let copied = alloc(1024);
+    let lib_copy = alloc(1024);
+    tst_path(ast, scratch, "doc-ast");
+    tst_path(embed, scratch, "doc-embed");
+    tst_path(index, scratch, "doc.index");
+    tst_path(catalog, scratch, "doc-catalog.tsv");
+    tst_path(module, scratch, "doc_pages.zcr");
+    tst_path(viewer, scratch, "doc-viewer");
+    tst_path(empty, scratch, "empty");
+    tst_path(copied, scratch, "changed");
+    tst_path(lib_copy, copied, "lib");
+    let generated = alloc(131072);
+    let english = alloc(65536);
+    let localized = alloc(65536);
+    let checked = alloc(65536);
+    let sh1 = alloc(65536);
+    let sh2 = alloc(65536);
+    let av = alloc(8 * 8);
+    let locale_env = alloc(16);
+    put64(locale_env, "PATH=");
+    put64(locale_env + 8, 0);
+    let module_flag = alloc(1050);
+    tst_cat(module_flag, "--module-source=", module);
+    let rows = "std.io::println\tAppend one LF; preserve any existing newline. Return 0 or a negative I/O error.\\n\tSynthetic fresh description.\\nSecond line.\\n\nstd.io::eprintln\tEarlier English prose.\\n\tSynthetic stale description.\\n\nstd.io::write_all\tWrite the entire byte view. Return the byte count or a negative error.\\n\tAnother fresh description.\\n\n";
+    let doc_input = alloc(1024);
+    tst_path(doc_input, root, "tools/doc-io-api.zcr");
+    if (tst_mkdir(empty) != 0 || docs_sample_tree(copied, env, checked) != 0 ||
+        docs_build_options(z1, zas, "compiler/astdump.zcr", target, stdlib, ast, env, 0, 0) != 0 ||
+        docs_build(z1, zas, "tools/doc-embed.zcr", target, stdlib, embed, env) != 0) {
+        tst_bad(st, "build the native documentation index and embed tools");
+        return 0;
+    }
+
+    put64(av, ast);
+    put64(av + 8, doc_input);
+    put64(av + 16, "--public-api");
+    put64(av + 24, "io");
+    put64(av + 32, lib);
+    put64(av + 40, 0);
+    let en = tst_capture(av, env, english, 65536);
+    if (tst_code(en) != 0 || tst_len(en) <= 0 || tst_len(en) >= 65536) {
+        tst_bad(st, "read independent English API output from the parser");
+        return 0;
+    }
+    let english_signatures = docs_signatures(english, tst_len(en), sh1);
+
+    for (var variant = 0; variant < 2; variant = variant + 1) {
+        put64(av, ast);
+        put64(av + 8, doc_input);
+        put64(av + 16, "--public-api-records");
+        put64(av + 24, "io");
+        put64(av + 32, lib);
+        if (variant != 0) { put64(av + 32, lib_copy); }
+        put64(av + 40, 0);
+        if (docs_capture_file(av, env, generated, 131072, index) != 0 ||
+            tst_write_str(catalog, rows, env) != 0) {
+            tst_bad(st, "extract real source API records and write the temporary translation catalog");
+            return 0;
+        }
+        put64(av, embed);
+        put64(av + 8, index);
+        put64(av + 16, "zz-TEST");
+        put64(av + 24, catalog);
+        put64(av + 32, "intro");
+        put64(av + 40, "docs/quickstart.md");
+        put64(av + 48, 0);
+        if (docs_capture_file(av, env, generated, 131072, module) != 0 ||
+            docs_build_options(z1, zas, "tools/doc.zcr", target, stdlib, viewer, env, "--safe", module_flag) != 0 ||
+            tst_rm(catalog) != 0 || tst_rm(index) != 0 || tst_rm(module) != 0) {
+            tst_bad(st, "compile offline viewer and remove all intermediate doc resources");
+            return 0;
+        }
+        let fresh = docs_page(av, viewer, empty, locale_env, localized, "zz-TEST", "std.io");
+        if (tst_code(fresh) != 0 || tst_len(fresh) <= 0 || tst_len(fresh) >= 65536 ||
+            !tst_eq(sh1, english_signatures, sh2, docs_signatures(localized, tst_len(fresh), sh2)) ||
+            tst_find(localized, tst_len(fresh), "Another fresh description.\n") < 0 ||
+            tst_find(localized, tst_len(fresh), "Synthetic stale description.") >= 0 ||
+            tst_find(localized, tst_len(fresh), "Write text and one LF to standard error.") < 0 ||
+            tst_find(localized, tst_len(fresh), "Read up to the length of the buffer.") < 0) {
+            tst_bad(st, "offline viewer keeps exact source signatures and per-entry stale and missing fallback");
+            return 0;
+        }
+        if (variant == 0) {
+            let plain = docs_page(av, viewer, empty, locale_env, checked, 0, "std.io");
+            let default_english = tst_code(plain) == 0 && tst_eq(checked, tst_len(plain), english, tst_len(en));
+            let intro = docs_page(av, viewer, empty, locale_env, checked, "zz-TEST", "intro");
+            let intro_n = tst_read("docs/quickstart.md", generated, 65536);
+            if (!default_english ||
+                tst_find(localized, tst_len(fresh), "Synthetic fresh description.\nSecond line.\n") < 0 ||
+                tst_code(intro) != 0 || intro_n <= 0 || !tst_eq(checked, tst_len(intro), generated, intro_n)) {
+                tst_bad(st, "offline stdout: fresh translation, exact English default, and untranslated tutorial");
+                return 0;
+            }
+            // Check explicit English separately: the previous buffer was reused for the tutorial.
+            let again = docs_page(av, viewer, empty, locale_env, checked, "en", "std.io");
+            if (tst_code(again) != 0 || !tst_eq(checked, tst_len(again), english, tst_len(en))) {
+                tst_bad(st, "explicit English is byte-identical to the independent parser output");
+                return 0;
+            }
+            put64(av + 16, "qq");
+            let unavailable = tst_capture_all_in(av, empty, locale_env, checked, 65536);
+            if (tst_code(unavailable) != 2 ||
+                !tst_eq(checked, tst_len(unavailable), "Documentation locale is not installed.\n", zcr_strlen("Documentation locale is not installed.\n"))) {
+                tst_bad(st, "unknown locale fails explicitly");
+                return 0;
+            }
+            put64(av + 8, "../../unrelated.md");
+            put64(av + 16, 0);
+            let wrong = tst_capture_all_in(av, empty, locale_env, checked, 65536);
+            if (tst_code(wrong) != 2 ||
+                tst_find(checked, tst_len(wrong), "Unknown documentation topic.") != 0) {
+                tst_bad(st, "unknown topic is not treated as a file path");
+                return 0;
+            }
+            if (zcr_strncmp(target, "--target=macos-", 15) == 0 && sys_access("/usr/bin/sandbox-exec", 0) == 0) {
+                put64(av, "/usr/bin/sandbox-exec");
+                put64(av + 8, "-p");
+                put64(av + 16, "(version 1)(allow default)(deny file-write*)(deny network*)");
+                put64(av + 24, viewer);
+                put64(av + 32, "--locale");
+                put64(av + 40, "zz-TEST");
+                put64(av + 48, "std.io");
+                put64(av + 56, 0);
+                let sandboxed = tst_capture_in(av, empty, locale_env, checked, 65536);
+                if (tst_code(sandboxed) != 0 || !tst_eq(checked, tst_len(sandboxed), localized, tst_len(fresh))) {
+                    tst_bad(st, "macOS offline viewer under no-write and no-network policy");
+                    return 0;
+                }
+                tst_ok(st, "macOS offline viewer completes with filesystem writes and network denied");
+            }
+            tst_ok(st, "offline API, locale fallback and tutorial bytes from an empty cwd and PATH");
+        } else {
+            if (tst_find(localized, tst_len(fresh), "Synthetic fresh description.") >= 0 ||
+                tst_find(localized, tst_len(fresh), "Append one line feed without removing existing ones.") < 0) {
+                tst_bad(st, "mutated source expires only its translation");
+                return 0;
+            }
+            tst_ok(st, "mutating one canonical source description expires only that translation");
+        }
+    }
+    return 0;
+}

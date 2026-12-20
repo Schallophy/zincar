@@ -56,6 +56,7 @@ your host. The Windows implementation has its own
 | I want to… | Start here |
 | --- | --- |
 | Write my first program and read compile errors | [Quick start](docs/quickstart.md) |
+| Look up syntax, APIs, script commands or platforms | [Reference map](docs/reference-map.md) |
 | See real code | [Examples](examples/) or the [streaming JSON Lines filter](examples/jsonl-active.md) |
 | Work in my own project directory | [Working outside the checkout](docs/external-projects.md) |
 | Read the language rules or standard APIs | [Language specification](spec/v0.md) and [standard library](spec/stdlib.md) |

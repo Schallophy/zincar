@@ -1,0 +1,212 @@
+use std.args
+use std.io
+
+// Build-time input is the repository's canonical Markdown. The output module
+// stores exact bytes, not a parallel copy of the documentation.
+fn emit(bytes: scoped []u8) i64 {
+    if io::write_all(io::STDOUT, bytes) != len(bytes) { return 1; }
+    return 0
+}
+
+fn emit_text(line: scoped []u8) i64 {
+    return emit(line)
+}
+
+fn emit_chunk(bytes: scoped []u8) i64 {
+    let hex: []u8 = "0123456789abcdef"
+    var escaped: [1024]u8 = []
+    var pos = 0
+    while pos < len(bytes) {
+        var n = len(bytes) - pos
+        if n > 256 { n = 256; }
+        for (var at = 0; at < n; at = at + 1) {
+            let byte = bytes[pos + at]
+            escaped[at * 4] = 92
+            escaped[at * 4 + 1] = 120
+            escaped[at * 4 + 2] = hex[byte / 16]
+            escaped[at * 4 + 3] = hex[byte % 16]
+        }
+        if emit_text("        if self::write_page(\"") != 0 { return 1; }
+        if emit(escaped[0..n * 4]) != 0 { return 1; }
+        if emit_text("\") != 0 { return 1; }\n") != 0 { return 1; }
+        pos = pos + n
+    }
+    return 0
+}
+
+fn emit_page(path: str) i64 {
+    let data = owned_bytes()
+    if read_file(mut data, path) != 0 { return 1; }
+    return emit_chunk(bytes_view(data))
+}
+
+fn topic_byte(b: i64) bool {
+    return (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46
+}
+
+fn valid_topic(topic: scoped []u8) bool {
+    if len(topic) == 0 { return false; }
+    for (var i = 0; i < len(topic); i = i + 1) {
+        if !topic_byte(topic[i]) { return false; }
+    }
+    return true
+}
+
+fn valid_locale(code: scoped []u8) bool {
+    if len(code) == 0 || code[0] == 45 || code[len(code) - 1] == 45 { return false; }
+    for (var i = 0; i < len(code); i = i + 1) {
+        let b = code[i]
+        if !((b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45) { return false; }
+    }
+    return true
+}
+
+fn api_field(data: scoped []u8, from: i64, separator: i64) i64 {
+    var at = from
+    while at < len(data) && data[at] != separator { at = at + 1; }
+    return at
+}
+
+fn same_bytes(a: scoped []u8, b: scoped []u8) bool {
+    if len(a) != len(b) { return false; }
+    for (var i = 0; i < len(a); i = i + 1) {
+        if a[i] != b[i] { return false; }
+    }
+    return true
+}
+
+fn decode(raw: scoped []u8, dst: []mut u8) i64 {
+    var used = 0
+    var i = 0
+    while i < len(raw) {
+        var byte = raw[i]
+        if byte == 92 {
+            i = i + 1
+            if i == len(raw) { return -1; }
+            byte = raw[i]
+            if byte == 110 { byte = 10; }
+            else if byte == 116 { byte = 9; }
+            else if byte != 92 { return -1; }
+        }
+        if used == len(dst) || byte == 0 || byte == 13 { return -1; }
+        dst[used] = byte
+        used = used + 1
+        i = i + 1
+    }
+    return used
+}
+
+fn emit_description(key: scoped []u8, english: scoped []u8, catalog: scoped []u8) i64 {
+    var candidate: [4096]u8 = []
+    var localized: [4096]u8 = []
+    var found = false
+    var length = 0
+    var at = 0
+    while at < len(catalog) {
+        let end = api_field(catalog, at, 10)
+        let k = api_field(catalog[at..end], 0, 9) + at
+        if k == end { return 1; }
+        let e = api_field(catalog[k + 1..end], 0, 9) + k + 1
+        if e == end { return 1; }
+        if same_bytes(catalog[at..k], key) {
+            if found { return 1; }
+            found = true
+            let n = decode(catalog[k + 1..e], view_mut(candidate))
+            if n < 0 { return 1; }
+            if same_bytes(english, candidate[0..n]) {
+                let m = decode(catalog[e + 1..end], view_mut(localized))
+                if m < 0 { return 1; }
+                length = m
+            }
+        }
+        at = end + 1
+    }
+    if length > 0 {
+        if emit_text("        if localized {\n") != 0 { return 1; }
+        if emit_chunk(localized[0..length]) != 0 { return 1; }
+        if emit_text("        } else {\n") != 0 { return 1; }
+    }
+    if emit_chunk(english) != 0 { return 1; }
+    if length > 0 && emit_text("        }\n") != 0 { return 1; }
+    return emit_chunk("\n")
+}
+
+fn emit_api(data: scoped []u8, catalog: scoped []u8) i64 {
+    let header = api_field(data, 0, 30)
+    if header == len(data) || emit_chunk(data[0..header]) != 0 { return 1; }
+    var at = header + 1
+    while at < len(data) {
+        let key = api_field(data, at, 30)
+        if key == len(data) { return 1; }
+        let sig = api_field(data, key + 1, 30)
+        if sig == len(data) { return 1; }
+        let desc = api_field(data, sig + 1, 30)
+        if desc == len(data) { return 1; }
+        if emit_chunk(data[key + 1..sig]) != 0 { return 1; }
+        if emit_description(data[at..key], data[sig + 1..desc], catalog) != 0 { return 1; }
+        at = desc + 1
+    }
+    return 0
+}
+
+fn read_file(bytes: mut owned_bytes, path: str) i64 {
+    let input = file_open_read(path)
+    if file_status(input) < 0 { return 1; }
+    var chunk: [4096]u8 = []
+    while true {
+        let n = file_read(input, view_mut(chunk))
+        if n < 0 { return 1; }
+        if n == 0 { return 0; }
+        if bytes_len(bytes) + n > 1024 * 1024 { return 1; }
+        if bytes_append(bytes, chunk[0..n]) != 0 { return 1; }
+    }
+}
+
+
+fn emit_index(path: str, catalog_path: str, with_catalog: bool) i64 {
+    let data = owned_bytes()
+    let catalog = owned_bytes()
+    if read_file(mut data, path) != 0 { return 1; }
+    if with_catalog && read_file(mut catalog, catalog_path) != 0 { return 1; }
+    return emit_api(bytes_view(data), bytes_view(catalog))
+}
+
+fn main() i64 {
+    let argc = args::count()
+    let locale = args::get(2)
+    if argc < 6 || argc % 2 != 0 { return 2; }
+    if !valid_locale(str_view(locale)) { return 2; }
+    if emit_text("module doc_pages\nuse std.io\n\nfn write_page(bytes: scoped []u8) i64 {\n    if io::write_all(io::STDOUT, bytes) != len(bytes) { return 1; }\n    return 0\n}\n\nfn same(a: scoped []u8, b: scoped []u8) bool {\n    if len(a) != len(b) { return false; }\n    for (var i = 0; i < len(a); i = i + 1) {\n        if a[i] != b[i] { return false; }\n    }\n    return true\n}\n\npub fn show(topic: scoped []u8, locale: scoped []u8) i64 {\n") != 0 { return 1; }
+    if emit_text("    if self::same(topic, \"std.io\") {\n        let localized = self::same(locale, \"") != 0 { return 1; }
+    if emit(str_view(locale)) != 0 { return 1; }
+    if emit_text("\") && !self::same(locale, \"en\")\n") != 0 { return 1; }
+    let catalog = args::get(3)
+    let with_catalog = !same_bytes(str_view(catalog), "")
+    if emit_index(args::get(1), catalog, with_catalog) != 0 {
+        io::eprintln("cannot embed API records or localization catalog")
+        return 1
+    }
+    if emit_text("        return 0\n    }\n") != 0 { return 1; }
+    for (var i = 4; i < argc; i = i + 2) {
+        let topic = args::get(i)
+        if !valid_topic(str_view(topic)) { return 2; }
+        if emit_text("    if self::same(topic, \"") != 0 { return 1; }
+        if emit(str_view(topic)) != 0 { return 1; }
+        if emit_text("\") {\n") != 0 { return 1; }
+        if emit_page(args::get(i + 1)) != 0 {
+            io::eprintln("cannot embed documentation resource")
+            return 1
+        }
+        if emit_text("        return 0\n    }\n") != 0 { return 1; }
+    }
+    if emit_text("    return 2\n}\n\npub fn topics() i64 {\n    return self::write_page(\"Topics:\\n  std.io\\n") != 0 { return 1; }
+    for (var i = 4; i < argc; i = i + 2) {
+        let topic = args::get(i)
+        if emit_text("  ") != 0 { return 1; }
+        if emit(str_view(topic)) != 0 { return 1; }
+        if emit_text("\\n") != 0 { return 1; }
+    }
+    if emit_text("\")\n}\n\npub fn supports_locale(locale: scoped []u8) bool {\n    return self::same(locale, \"en\") || self::same(locale, \"") != 0 { return 1; }
+    if emit(str_view(locale)) != 0 { return 1; }
+    return emit_text("\")\n}\n")
+}
