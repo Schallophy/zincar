@@ -45,8 +45,8 @@ import "as_arm64.zcr";
 // Assembly source grows independently of the output/image format capacities.
 // ---------------------------------------------------------------------------
 
-const ASM_TEXT    = 4194304;      // legacy ARM64 text buffer
-const ASM_DATA    = 2097152;      // legacy ARM64 data buffer
+const ASM_TEXT    = 4194304;      // legacy ARM64 Mach-O text buffer
+const ASM_DATA    = 2097152;      // legacy ARM64 Mach-O data buffer
 const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // legacy Mach-O/PE buffer
 const ASM_I64_MAX = 9223372036854775807;
 const ASM_BASE    = 4194304;      // 0x400000
@@ -628,10 +628,12 @@ import "as_span.zcr";
 
 fn asm_out_cap(g) { return get64(g + 416); }
 fn asm_img_cap(g) {
-    if (G_TGT(g) != 0) { return ASM_IMG; }
+    if (G_TGT(g) != 0 && G_TGT(g) != 4) { return ASM_IMG; }
     return get64(g + 440);
 }
-fn asm_measuring(g) { return G_TGT(g) == 0 && G_MODE(g) != 3; }
+fn asm_measuring(g) {
+    return (G_TGT(g) == 0 && G_MODE(g) != 3) || (G_TGT(g) == 4 && G_MODE(g) == 1);
+}
 
 fn asm_output_plane(g, owner, capacity, start) {
     if (!as_span::fits(start, 0, capacity)) {
@@ -2781,7 +2783,7 @@ fn asm_cap_common(g, n, total) {
     var ceiling = 0 - 1;
     if (sym_budget(g) != 0) { ceiling = sym_budget(g); }
     asm_cap_row("symbol_peak_bucket_bytes", sym_peak(g), ceiling);
-    asm_cap_row("image_bytes", total, b2(G_TGT(g) == 0, 0 - 1, asm_img_cap(g)));
+    asm_cap_row("image_bytes", total, b2(G_TGT(g) == 0 || G_TGT(g) == 4, 0 - 1, asm_img_cap(g)));
 }
 
 fn main(h, sp) {

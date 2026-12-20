@@ -433,6 +433,77 @@ fn as_large_elf(st, zas, scratch, env) i64 {
     return 0;
 }
 
+// This cross-assembly test checks the projected file and segment layout on
+// the Linux test host; it does not require the host to execute AArch64.
+fn as_large_aarch64_elf(st, zas, scratch, env) i64 {
+    let src = alloc(1024);
+    tst_path(src, scratch, "large-aarch64.s");
+    let exe = alloc(1024);
+    tst_path(exe, scratch, "large-aarch64.elf");
+    let buf = alloc(CAP_BUF);
+    let source = alloc(1024);
+    let size = tst_read("tests/fixtures/linux-aarch64-elf-growth.s", source, 1023);
+    let mark_t = "; @text-padding@";
+    let mark_r = "@readonly-padding@";
+    let mark_w = "@writable-padding@";
+    let mt = tst_find(source, size, mark_t);
+    let mr = tst_find_from(source, mt + zcr_strlen(mark_t), size, mark_r);
+    let mw = tst_find_from(source, mr + zcr_strlen(mark_r), size, mark_w);
+    if (mt < 0 || mr < 0 || mw < 0 || size >= 1023) {
+        tst_bad(st, "cannot read the AArch64 ELF growth template");
+        return 0;
+    }
+    zcr_memcpy(buf, source, mt);
+    var used = mt;
+    let ret = "  ret\n";
+    for (var i = 0; i < 1048576; i = i + 1) {
+        zcr_memcpy(buf + used, ret, 6);
+        used = used + 6;
+    }
+    var from = mt + zcr_strlen(mark_t);
+    zcr_memcpy(buf + used, source + from, mr - from);
+    used = used + mr - from;
+    zcr_memset(buf + used, 97, 2099200);
+    used = used + 2099200;
+    from = mr + zcr_strlen(mark_r);
+    zcr_memcpy(buf + used, source + from, mw - from);
+    used = used + mw - from;
+    zcr_memset(buf + used, 98, 2099200);
+    used = used + 2099200;
+    from = mw + zcr_strlen(mark_w);
+    zcr_memcpy(buf + used, source + from, size - from);
+    used = used + size - from;
+    let av = alloc(4 * 8);
+    put64(av + 0, zas);
+    put64(av + 8, src);
+    put64(av + 16, "--target=linux-aarch64");
+    put64(av + 24, 0);
+    if (tst_write_n(src, buf, used, env) != 0 || tst_output(av, env, exe) != 0) {
+        tst_bad(st, "cannot assemble AArch64 ELF beyond the old section ceilings");
+        return 0;
+    }
+    let n = tst_read(exe, buf, CAP_BUF - 1);
+    let hdr = 232;
+    let ro = hdr + 4194344;
+    let text_end = ro + 2099200;
+    let rw = (text_end + 65535) / 65536 * 65536;
+    if (n != rw + 2099200 ||
+        (get64(buf) & 4294967295) != 0x464c457f || (get64(buf + 18) & 65535) != 183 ||
+        (get64(buf + 56) & 65535) != 3 || get64(buf + 24) != 4294967296 + hdr ||
+        (get64(buf + 68) & 4294967295) != 5 || get64(buf + 96) != text_end ||
+        (get64(buf + 124) & 4294967295) != 6 || get64(buf + 128) != rw ||
+        get64(buf + 152) != 2099200 || get64(buf + 160) != 2099200 ||
+        (get64(buf + hdr + 36) & 4294967295) != 0xd4000001 ||
+        get8(buf + ro) != 97 || get8(buf + text_end - 1) != 97 ||
+        get8(buf + text_end) != 0 || get8(buf + rw - 1) != 0 ||
+        get8(buf + rw) != 98 || get8(buf + n - 1) != 98) {
+        tst_bad(st, "large AArch64 ELF has incorrect segment extents or contents");
+    } else {
+        tst_ok(st, "AArch64 ELF exceeds the old text, read-only and writable section ceilings");
+    }
+    return 0;
+}
+
 fn as_dec(p, n) i64 {
     var i = 0;
     while (i < n && (get8(p + i) == 32 || get8(p + i) == 10 || get8(p + i) == 13 || get8(p + i) == 9)) {
@@ -448,6 +519,14 @@ fn as_dec(p, n) i64 {
 
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
+    if (argc == 4 && zcr_strcmp(zcr_argv(sp, 1), "--aarch64-growth-only") == 0) {
+        let st = alloc(16);
+        let env = alloc(8);
+        put64(env, 0);
+        tst_reset(st);
+        as_large_aarch64_elf(st, zcr_argv(sp, 2), zcr_argv(sp, 3), env);
+        return tst_summary(st, "ARM ELF growth");
+    }
     if (argc < 6) {
         tst_out("usage: asm.zcr <tools> <scratch> <target> <PATH> <python>\n");
         return 2;
@@ -825,6 +904,7 @@ fn main(hp, sp) i64 {
     }
 
     as_large_elf(st, zas, scratch, env);
+    as_large_aarch64_elf(st, zas, scratch, env);
 
     tst_out("Additional: determinism (same input twice, bytes must be identical)\n");
     let d1 = alloc(OUT_CAP);
