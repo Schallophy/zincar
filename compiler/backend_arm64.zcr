@@ -1,3 +1,5 @@
+import "stack_model.zcr";
+
 // backend_arm64.zcr — IR → AArch64 assembly text (native arm64 on macOS)
 //
 // At the freeze point this was the same algorithm as cc/back/aarch64.py; afterwards only zincar changes, and
@@ -671,7 +673,7 @@ fn am_linux_syscall(g, f, x, nx, rg) {
     } else if (n == -8) {
         let ix = get64(g + 184);
         put64(g + 184, ix + 1);
-        sm_extra(g, 128);
+        stack_model::sm_extra(g, 128);
         // newfstatat(AT_FDCWD, path, stack_tmp, 0). The 128-byte AArch64
         // kernel record is not the language ABI; copy only defined fields.
         bo(g, "    sub sp, sp, #128\n    mov x9, x1\n    mov x1, x0\n    mov x0, #-100\n    mov x2, sp\n    mov x3, #0\n");
@@ -756,7 +758,7 @@ fn am_mono_lbl(g, f, n, k) {
 fn am_sys_monotonic_ns(g, f, x, nx, rg) {
     let n = get64(g + 184);
     put64(g + 184, n + 1);
-    sm_extra(g, 16);
+    stack_model::sm_extra(g, 16);
     am_guard_check(g, 16);
     bo(g, "    sub sp, sp, #16\n    mov x0, sp\n    mov x16, #-89\n    svc #0x80\n    cbnz x0, ");
     am_mono_lbl(g, f, n, 0); bo_end(g);
@@ -971,7 +973,7 @@ fn am_sys_pipe(g, f, x, nx, rg) {
     let p = get64(ap + 8);
     if (rg != 0) { am_ldop(g, "x0", get64(ap), p); }
     else { am_ldv(g, "x0", get64(ap), p); }
-    sm_extra(g, 16);
+    stack_model::sm_extra(g, 16);
     am_guard_check(g, 16);
     aml(g, "sub sp, sp, #16");
     aml(g, "str x0, [sp]");
@@ -1011,7 +1013,7 @@ fn am_sys_stat(g, f, x, nx, rg) {
         am_ldv(g, "x1", get64(ap + 16), get64(ap + 24));
     }
     aml(g, "mov x9, x1");         // the caller's record
-    sm_extra(g, NATIVE_STAT_SCRATCH);
+    stack_model::sm_extra(g, NATIVE_STAT_SCRATCH);
     am_guard_check(g, NATIVE_STAT_SCRATCH);
     am_sub_sp(g, NATIVE_STAT_SCRATCH);
     aml(g, "mov x1, sp");
@@ -1263,7 +1265,7 @@ fn am_inst(g, f, x, nx) {
             am_ldv(g, "x0", get64(ap), get64(ap + 8));
             am_ldv(g, "x1", get64(ap + 16), get64(ap + 24));
             am_ldv(g, "x2", get64(ap + 32), get64(ap + 40));
-            sm_possible(g, NATIVE_DIR_SCRATCH);
+            stack_model::sm_possible(g, NATIVE_DIR_SCRATCH);
             aml(g, "bl __zcr_getdents");
             put64(g + 168, 1);
             am_cur_clr(g);
@@ -1320,9 +1322,9 @@ fn am_inst(g, f, x, nx) {
         let ap = i_argp(x);
         let na = i_nargs(x);
         var ns = na - AM_NREG_ARGS;
-        var pad = align16(8 * sm_max(ns, 0));
+        var pad = align16(8 * stack_model::sm_max(ns, 0));
         if (is_windows_arm(get64(g))) { pad = 0; }
-        sm_call(g, i_f1(x), pad);    // BL uses the link register
+        stack_model::sm_call(g, i_f1(x), pad);    // BL uses the link register
         am_guard_check(g, pad);
         if (ns > 0) {
             am_sub_sp(g, pad);
@@ -1683,8 +1685,8 @@ fn am_inst_rg(g, f, x) {
         let ap = i_argp(x);
         let na = i_nargs(x);
         var ns = na - AM_NREG_ARGS;
-        let pad = align16(8 * sm_max(ns, 0));
-        sm_call(g, i_f1(x), pad);    // BL uses the link register
+        let pad = align16(8 * stack_model::sm_max(ns, 0));
+        stack_model::sm_call(g, i_f1(x), pad);    // BL uses the link register
         am_guard_check(g, pad);
         if (ns > 0) {
             am_sub_sp(g, pad);
@@ -1736,7 +1738,7 @@ fn am_inst_rg(g, f, x) {
             am_ldop(g, "x0", get64(ap), get64(ap + 8));
             am_ldop(g, "x1", get64(ap + 16), get64(ap + 24));
             am_ldop(g, "x2", get64(ap + 32), get64(ap + 40));
-            sm_possible(g, NATIVE_DIR_SCRATCH);
+            stack_model::sm_possible(g, NATIVE_DIR_SCRATCH);
             aml(g, "bl __zcr_getdents");
             put64(g + 168, 1);
             if (i_dst(x) != 0 - 1) { am_stdef(g, i_dst(x), "x0"); }
@@ -1835,7 +1837,7 @@ fn am_func(g, f) {
     if (win && frame >= APP_STACK_BYTES) { be_fail("Windows ARM64 frame exceeds the executable stack reserve"); }
     let saves = 16;                       // pair x29/x30 in the prologue
     let depth = frame + saves;
-    sm_frame(g, f, depth);
+    stack_model::sm_frame(g, f, depth);
 
     if (get64(g + 56) != 0) {
         bo(g, "\n");
@@ -1913,14 +1915,14 @@ fn am_func(g, f) {
     if (use_rg != 0) {
         while (x != 0) {
             am_inst_rg(g, f, x);
-            sm_after_inst(g, x);
+            stack_model::sm_after_inst(g, x);
             x = i_next(x);
         }
     } else {
         am_count_uses(g, f);
         while (x != 0) {
             am_inst(g, f, x, i_next(x));
-            sm_after_inst(g, x);
+            stack_model::sm_after_inst(g, x);
             x = i_next(x);
         }
     }
@@ -2037,7 +2039,7 @@ fn am_start(g, mainf, stack) {
     if (guard) { am_guard_init(g, stack); }
     am_mov_imm(g, "x9", stack);
     aml(g, "add x0, x0, x9");
-    sm_frame(g, 0, NATIVE_SHORT_HEADROOM);
+    stack_model::sm_frame(g, 0, NATIVE_SHORT_HEADROOM);
     am_beg(g); bo_num(g, "sub sp, x0, #", NATIVE_SHORT_HEADROOM); bo_end(g);
 
     if (np >= 1) {
@@ -2070,8 +2072,8 @@ fn am_start(g, mainf, stack) {
         }
     }
 
-    let pad = align16(8 * sm_max(np - AM_NREG_ARGS, 0));
-    sm_call(g, fn_name(mainf), pad);
+    let pad = align16(8 * stack_model::sm_max(np - AM_NREG_ARGS, 0));
+    stack_model::sm_call(g, fn_name(mainf), pad);
     am_guard_check(g, pad);
     if (pad > 0) {
         am_sub_sp(g, pad);
@@ -2310,7 +2312,7 @@ fn am_sys_local_tcp(g, f, x, nx, rg, kind) {
             else { am_ldv(g, am_argreg(i), get64(arg), get64(arg + 8)); }
             i = i + 1;
         }
-        sm_extra(g, 16); am_guard_check(g, 16);
+        stack_model::sm_extra(g, 16); am_guard_check(g, 16);
         bo(g, "    sub sp, sp, #16\n    cmp x2, #0\n"); am_tcp_jump(g, f, n, 0, "b.eq");
         aml(g, "cmp x2, #1"); am_tcp_jump(g, f, n, 1, "b.eq");
         aml(g, "cmp x2, #2"); am_tcp_jump(g, f, n, 2, "b.eq");

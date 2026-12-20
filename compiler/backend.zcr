@@ -4,7 +4,7 @@
 include "fnmeta.zcr";
 include "ir.zcr";
 include "regalloc.zcr";
-include "stack_model.zcr";
+import "stack_model.zcr";
 include "stack_guard.zcr";
 
 // Backend-only limits; VAL_MAX also bounds the slot table and diagnostics.
@@ -586,7 +586,7 @@ fn e_sys_stat(g, f, x) {
     e_ldv(g, "rdi", get64(ap), get64(ap + 8));
     e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
     bol(g, "mov r8, rsi");       // the caller's record
-    sm_extra(g, NATIVE_STAT_SCRATCH);
+    stack_model::sm_extra(g, NATIVE_STAT_SCRATCH);
     ng_check(g, NATIVE_STAT_SCRATCH);
     bo_beg(g); bo_num(g, "sub rsp, ", NATIVE_STAT_SCRATCH); bo_end(g);
     bol(g, "mov rsi, rsp");
@@ -777,7 +777,7 @@ fn e_clock_lbl(g, f, n, k) {
 fn e_sys_monotonic_ns(g, f, x) {
     let h = get64(g);
     let n = e_sys_label(g);
-    sm_extra(g, 16);
+    stack_model::sm_extra(g, 16);
     ng_check(g, 16);
     if (is_macos(h)) {
         bo(g, "    sub rsp, 16\n    xor edi, edi\n    xor esi, esi\n    mov rdx, rsp\n    mov eax, 33554548\n    syscall\n");
@@ -851,7 +851,7 @@ fn e_sys_local_tcp(g, f, x, kind) {
         e_ldv(g, "rdi", get64(ap), get64(ap + 8));
         e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
         e_ldv(g, "rdx", get64(ap + 32), get64(ap + 40));
-        sm_extra(g, 16); ng_check(g, 16);
+        stack_model::sm_extra(g, 16); ng_check(g, 16);
         bo(g, "    sub rsp, 16\n    cmp rdx, 0\n"); e_tcp_jump(g, f, n, 0, "je");
         bol(g, "cmp rdx, 1"); e_tcp_jump(g, f, n, 1, "je");
         bol(g, "cmp rdx, 2"); e_tcp_jump(g, f, n, 2, "je");
@@ -1307,9 +1307,9 @@ fn e_inst_rg_call(g, x) {
     let na = i_nargs(x);
     let h = get64(g);
     var ns = na - NREG_ARGS;
-    let pad = align16(8 * sm_max(ns, 0));
+    let pad = align16(8 * stack_model::sm_max(ns, 0));
     let depth = pad + X86_RET_BYTES;
-    sm_call(g, i_f1(x), depth);
+    stack_model::sm_call(g, i_f1(x), depth);
     ng_check(g, depth);
     if (ns > 0) {
         bo_beg(g); bo_num(g, "sub rsp, ", pad); bo_end(g);
@@ -1610,8 +1610,8 @@ fn e_inst(g, f, x) {
             e_ldv(g, "rsi", get64(ap + 16), get64(ap + 24));
             e_ldv(g, "rdx", get64(ap + 32), get64(ap + 40));
             ng_check(g, X86_RET_BYTES);
-            sm_extra(g, X86_RET_BYTES + 8);  // transfer and helper's saved rbx
-            if (is_macos(h)) { sm_possible(g, X86_RET_BYTES + 8 + NATIVE_DIR_SCRATCH); }
+            stack_model::sm_extra(g, X86_RET_BYTES + 8);  // transfer and helper's saved rbx
+            if (is_macos(h)) { stack_model::sm_possible(g, X86_RET_BYTES + 8 + NATIVE_DIR_SCRATCH); }
             bol(g, "call __zcr_getdents");
             put64(g + 176, 1);            // the helper is emitted once, only when used
             if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
@@ -1620,7 +1620,7 @@ fn e_inst(g, f, x) {
         if (is_macos(h) && zcr_strcmp(sdata(i_f1(x)), "pipe") == 0) {
             let ap = i_argp(x);
             e_ldv(g, "rdi", get64(ap), get64(ap + 8));
-            sm_extra(g, 8);                 // saved pointer across Darwin pipe
+            stack_model::sm_extra(g, 8);                 // saved pointer across Darwin pipe
             ng_check(g, 8);
             bol(g, "push rdi");
             bo_beg(g); bo_num(g, "mov rax, ", sys_num_of(h, i_f1(x))); bo_end(g);
@@ -1704,7 +1704,7 @@ fn e_inst(g, f, x) {
             if (wns < 0) { wns = 0; }
             let wpad = align16(WIN_SHADOW_BYTES + 8 * wns);
             let depth = wpad + X86_RET_BYTES;
-            sm_call(g, i_f1(x), depth);
+            stack_model::sm_call(g, i_f1(x), depth);
             ng_check(g, depth);
             if (!e_win_c(h)) {
                 e_win_probe(g, wpad);
@@ -1731,9 +1731,9 @@ fn e_inst(g, f, x) {
             return 0;
         }
         var ns = na - NREG_ARGS;
-        let pad = align16(8 * sm_max(ns, 0));
+        let pad = align16(8 * stack_model::sm_max(ns, 0));
         let depth = pad + X86_RET_BYTES;
-        sm_call(g, i_f1(x), depth);
+        stack_model::sm_call(g, i_f1(x), depth);
         ng_check(g, depth);
         if (ns > 0) {
             // The 7th and beyond travel on the stack. pad must be aligned to 16: rsp must be 16-aligned
@@ -1798,7 +1798,7 @@ fn e_win_outgoing(f) {
     var n = 0;
     var x = fn_head(f);
     while (x) {
-        if (ik(x) == 9) { n = sm_max(n, 8 * sm_max(4, i_nargs(x))); }
+        if (ik(x) == 9) { n = stack_model::sm_max(n, 8 * stack_model::sm_max(4, i_nargs(x))); }
         x = i_next(x);
     }
     return align16(n);
@@ -1836,7 +1836,7 @@ fn e_func(g, f) {
     if (win_c) { frame = frame + e_win_outgoing(f); }
     if (frame > NATIVE_MAX_FRAME) { be_fail("native stack frame is too large"); }
     let depth = frame + X86_SAVED_BP_BYTES;
-    sm_frame(g, f, depth);
+    stack_model::sm_frame(g, f, depth);
     put64(g + 48, 0);                    // alloca cursor
 
     if (get64(g + 56) != 0) {
@@ -1905,7 +1905,7 @@ fn e_func(g, f) {
     while (x != 0) {
         if (use_rg != 0) { e_inst_rg(g, f, x); }
         else { e_inst(g, f, x); }
-        sm_after_inst(g, x);
+        stack_model::sm_after_inst(g, x);
         x = i_next(x);
     }
     // Ending with ret is the IR convention; in case there is none, add a fallback so control flow does not fall off the end of the function.
@@ -1969,7 +1969,7 @@ fn e_c_locations(h, d, table, words) {
             if (i < 4) { loc = i + 8 * (!words && c_float(c_param(d, i))); }
             put64(table + 8 * i, loc);
         }
-        return sm_max(0, n - 4);
+        return stack_model::sm_max(0, n - 4);
     }
     var gp = 0;
     var fp = 0;
@@ -2186,7 +2186,7 @@ fn e_start(g, mainf, stack) {
     // space above rsp on the syscall return path, and with only 16 bytes left the process
     // takes a SIGSEGV at exit (the stack top is exactly the end of the mmap). Linux keeps 16, so its output is unchanged.
     let headroom = tsel(is_macos(h), X86_MAC_HEADROOM, NATIVE_SHORT_HEADROOM);
-    sm_frame(g, 0, headroom);
+    stack_model::sm_frame(g, 0, headroom);
     bo_beg(g); bo_num(g, "lea rsp, [rax-", headroom); bo(g, "]"); bo_end(g);
     if (np >= 1) {
         // By convention the first argument of main is the address of a writable memory block (a
@@ -2227,9 +2227,9 @@ fn e_start(g, mainf, stack) {
     }
     // The 7th and later arguments of main: no caller places them for us, so pad a block of zeros
     // ourselves. The padding is aligned to 16 so the alignment before the call survives.
-    let pad = align16(8 * sm_max(np - NREG_ARGS, 0));
+    let pad = align16(8 * stack_model::sm_max(np - NREG_ARGS, 0));
     let depth = pad + X86_RET_BYTES;
-    sm_call(g, fn_name(mainf), depth);
+    stack_model::sm_call(g, fn_name(mainf), depth);
     ng_check(g, depth);
     if (pad > 0) {
         bo_beg(g); bo_num(g, "sub rsp, ", pad); bo_end(g);
@@ -2545,20 +2545,20 @@ fn be_run(h, mainf, stack, model, guard, sink) {
 
 fn be_emit(h, stack, report, explicit, guard) {
     let mainf = be_check(h, guard);
-    let auto = stack == STACK_AUTO;
+    let auto = stack == stack_model::STACK_AUTO;
     var reserve = stack;
     if (report || explicit || auto) {
         let model = alloc(64);
         let count = ir_fn_count(h) + 1;
-        let rows = fn_meta_alloc(count * SM_ROW);
-        let edges = alloc(SM_EDGES * SM_EDGE);
-        let helpers = alloc(SM_WIN_HELPERS * SM_WIN_HELPER_ROW);
-        sm_init(model, h, rows, count, edges, helpers);
+        let rows = fn_meta_alloc(count * stack_model::SM_ROW);
+        let edges = alloc(stack_model::SM_EDGES * stack_model::SM_EDGE);
+        let helpers = alloc(stack_model::SM_WIN_HELPERS * stack_model::SM_WIN_HELPER_ROW);
+        stack_model::sm_init(model, h, rows, count, edges, helpers);
         // The temporary reserve only sizes the suppressed startup
         // mapping/directive. It does not change per-frame/ABI depth.
         be_run(h, mainf, tsel(auto, APP_STACK_BYTES, stack), model, auto && guard, 0);
-        reserve = sm_result(model, h, stack, report, explicit);
-        fn_meta_free(rows, count * SM_ROW);
+        reserve = stack_model::sm_result(model, h, stack, report, explicit);
+        fn_meta_free(rows, count * stack_model::SM_ROW);
         if (report) { return 0; }
     }
     return be_run(h, mainf, reserve, 0, guard, 0);
