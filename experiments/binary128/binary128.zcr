@@ -1,0 +1,257 @@
+module binary128;
+
+// A software binary128 value with the IEEE interchange layout. No native
+// float operation, host long double, or target runtime helper is required.
+pub struct Bits {
+    hi: u64,
+    lo: u64,
+}
+
+const FRACTION = 281474976710655;
+const HIDDEN = 281474976710656;
+const EXPONENT = 32767;
+const BIAS = 16383;
+const EXT_HIDDEN = 2251799813685248;
+const EXT_CARRY = 4503599627370496;
+
+pub fn bits(hi: u64, lo: u64) self::Bits {
+    return self::Bits { hi: hi, lo: lo };
+}
+
+pub fn high(x: self::Bits) u64 { return x.hi; }
+pub fn low(x: self::Bits) u64 { return x.lo; }
+
+fn is_zero(x: self::Bits) i64 {
+    return (x.hi << 1) == 0 && x.lo == 0;
+}
+
+fn exponent(x: self::Bits) i64 {
+    return (self::lsr(x.hi, 48)) & self::EXPONENT;
+}
+
+fn sign(x: self::Bits) u64 { return self::lsr(x.hi, 63); }
+
+fn nan(x: self::Bits) i64 {
+    return self::exponent(x) == self::EXPONENT && ((x.hi & self::FRACTION) != 0 || x.lo != 0);
+}
+
+fn qnan() self::Bits { return self::bits(9223231299366420480, 0); }
+
+fn infinity(s: u64) self::Bits {
+    return self::bits((s << 63) | 9223090561878065152, 0);
+}
+
+pub fn negate(x: self::Bits) self::Bits {
+    let mask: u64 = 1;
+    let high: u64 = mask << 63;
+    return self::bits(x.hi ^ high, x.lo);
+}
+
+fn significand(x: self::Bits, e: i64) self::Bits {
+    var high: u64 = x.hi & self::FRACTION;
+    if (e != 0) { high = high | self::HIDDEN; }
+    return self::bits(high, x.lo);
+}
+
+fn lt(a: self::Bits, b: self::Bits) i64 {
+    if (a.hi != b.hi) { return a.hi < b.hi; }
+    return a.lo < b.lo;
+}
+
+fn same(a: self::Bits, b: self::Bits) i64 { return a.hi == b.hi && a.lo == b.lo; }
+
+// -1, 0, +1, or 2 for unordered. The signs of zero do not affect comparison.
+pub fn compare(a: self::Bits, b: self::Bits) i64 {
+    if (self::nan(a) || self::nan(b)) { return 2; }
+    if (self::same(a, b) || (self::is_zero(a) && self::is_zero(b))) { return 0; }
+    let sa = self::sign(a);
+    let sb = self::sign(b);
+    if (sa != sb) {
+        if (sa != 0) { return -1; }
+        return 1;
+    }
+    if (self::lt(a, b) == (sa == 0)) { return -1; }
+    return 1;
+}
+
+fn plus(a: self::Bits, b: self::Bits) self::Bits {
+    let low: u64 = a.lo + b.lo;
+    let carry: u64 = low < a.lo;
+    return self::bits(a.hi + b.hi + carry, low);
+}
+
+fn minus(a: self::Bits, b: self::Bits) self::Bits {
+    let borrow: u64 = a.lo < b.lo;
+    return self::bits(a.hi - b.hi - borrow, a.lo - b.lo);
+}
+
+// The working significand has 3 low guard/round/sticky bits.
+fn extend(x: self::Bits) self::Bits {
+    return self::bits((x.hi << 3) | (self::lsr(x.lo, 61)), x.lo << 3);
+}
+
+// Keep each word logical regardless of the expression context.
+fn lsr(word: u64, count: i64) u64 {
+    return (word >> count) & (9223372036854775807 >> (count - 1));
+}
+
+fn shl1(x: self::Bits) self::Bits {
+    return self::bits((x.hi << 1) | (self::lsr(x.lo, 63)), x.lo << 1);
+}
+
+fn shr1(x: self::Bits) self::Bits {
+    return self::bits(self::lsr(x.hi, 1), (self::lsr(x.lo, 1)) | (x.hi << 63));
+}
+
+fn shr_jam(x: self::Bits, k: i64) self::Bits {
+    if (k <= 0) { return x; }
+    if (k < 64) {
+        let s: u64 = (x.lo << (64 - k)) != 0;
+        return self::bits(self::lsr(x.hi, k), (self::lsr(x.lo, k)) | (x.hi << (64 - k)) | s);
+    }
+    if (k == 64) {
+        let s: u64 = x.lo != 0;
+        return self::bits(0, x.hi | s);
+    }
+    if (k < 128) {
+        let s: u64 = x.lo != 0 || (x.hi << (128 - k)) != 0;
+        return self::bits(0, (self::lsr(x.hi, (k - 64))) | s);
+    }
+    let s: u64 = x.hi != 0 || x.lo != 0;
+    return self::bits(0, s);
+}
+
+fn rounded(s: u64, exp0: i64, sig0: self::Bits) self::Bits {
+    var e = exp0;
+    var v = sig0;
+    if (v.hi == 0 && v.lo == 0) { return self::bits(s << 63, 0); }
+    if (v.hi >= self::EXT_CARRY) {
+        v = self::shr_jam(v, 1);
+        e = e + 1;
+    }
+    while (v.hi < self::EXT_HIDDEN && e > 1) {
+        v = self::shl1(v);
+        e = e - 1;
+    }
+    if (e < 1) {
+        v = self::shr_jam(v, 1 - e);
+        e = 1;
+    }
+    let low: u64 = v.lo & 7;
+    v = self::bits(self::lsr(v.hi, 3), (self::lsr(v.lo, 3)) | (v.hi << 61));
+    if (low > 4 || (low == 4 && (v.lo & 1) != 0)) {
+        v = self::plus(v, self::bits(0, 1));
+        if (v.hi >= (self::HIDDEN << 1)) { v = self::shr1(v); e = e + 1; }
+    }
+    if (e >= self::EXPONENT) { return self::infinity(s); }
+    if (v.hi < self::HIDDEN) { e = 0; }
+    let ef: u64 = e;
+    return self::bits((s << 63) | (ef << 48) | (v.hi & self::FRACTION), v.lo);
+}
+
+pub fn add(a: self::Bits, b: self::Bits) self::Bits {
+    if (self::nan(a) || self::nan(b)) { return self::qnan(); }
+    let ea = self::exponent(a);
+    let eb = self::exponent(b);
+    let sa = self::sign(a);
+    let sb = self::sign(b);
+    if (ea == self::EXPONENT) {
+        if (eb == self::EXPONENT && sa != sb) { return self::qnan(); }
+        return a;
+    }
+    if (eb == self::EXPONENT) { return b; }
+    if (self::is_zero(a) && self::is_zero(b)) { return self::bits((sa & sb) << 63, 0); }
+    if (self::is_zero(a)) { return b; }
+    if (self::is_zero(b)) { return a; }
+    var e = ea;
+    var f = eb;
+    if (e == 0) { e = 1; }
+    if (f == 0) { f = 1; }
+    let x = self::extend(self::significand(a, ea));
+    let y = self::extend(self::significand(b, eb));
+    if (e < f || (e == f && self::lt(x, y))) { return self::add(b, a); }
+    let z = self::shr_jam(y, e - f);
+    if (sa == sb) { return self::rounded(sa, e, self::plus(x, z)); }
+    if (e == f && self::same(x, y)) { return self::bits(0, 0); }
+    return self::rounded(sa, e, self::minus(x, z));
+}
+
+pub fn sub(a: self::Bits, b: self::Bits) self::Bits { return self::add(a, self::negate(b)); }
+
+struct Parts {
+    hi: u64,
+    lo: u64,
+    exponent: i64,
+}
+
+// Nonzero finite only: decode and normalize subnormals without rounding.
+fn parts(x: self::Bits, e: i64) self::Parts {
+    var v = self::significand(x, e);
+    var f = e;
+    if (f == 0) {
+        f = 1;
+        while (v.hi < self::HIDDEN) { v = self::shl1(v); f = f - 1; }
+    }
+    return self::Parts { hi: v.hi, lo: v.lo, exponent: f };
+}
+
+pub fn mul(a: self::Bits, b: self::Bits) self::Bits {
+    if (self::nan(a) || self::nan(b)) { return self::qnan(); }
+    let s = self::sign(a) ^ self::sign(b);
+    let e = self::exponent(a);
+    let f = self::exponent(b);
+    let az = self::is_zero(a);
+    let bz = self::is_zero(b);
+    if (e == self::EXPONENT || f == self::EXPONENT) {
+        if (az || bz) { return self::qnan(); }
+        return self::infinity(s);
+    }
+    if (az || bz) { return self::bits(s << 63, 0); }
+    let ap = self::parts(a, e);
+    let bp = self::parts(b, f);
+    let x = self::extend(self::bits(ap.hi, ap.lo));
+    var y = self::bits(bp.hi, bp.lo);
+    var acc = self::bits(0, 0);
+    var sticky: u64 = 0;
+    var i = 0;
+    while (i < 112) {
+        if ((y.lo & 1) != 0) { acc = self::plus(acc, x); }
+        sticky = sticky | (acc.lo & 1);
+        acc = self::shr1(acc);
+        y = self::shr1(y);
+        i = i + 1;
+    }
+    if ((y.lo & 1) != 0) { acc = self::plus(acc, x); }
+    return self::rounded(s, ap.exponent + bp.exponent - self::BIAS, self::bits(acc.hi, acc.lo | sticky));
+}
+
+pub fn div(a: self::Bits, b: self::Bits) self::Bits {
+    if (self::nan(a) || self::nan(b)) { return self::qnan(); }
+    let s = self::sign(a) ^ self::sign(b);
+    let e = self::exponent(a);
+    let f = self::exponent(b);
+    let az = self::is_zero(a);
+    let bz = self::is_zero(b);
+    if ((az && bz) || (e == self::EXPONENT && f == self::EXPONENT)) { return self::qnan(); }
+    if (e == self::EXPONENT || bz) { return self::infinity(s); }
+    if (f == self::EXPONENT || az) { return self::bits(s << 63, 0); }
+    let ap = self::parts(a, e);
+    let bp = self::parts(b, f);
+    var n = self::bits(ap.hi, ap.lo);
+    let d = self::bits(bp.hi, bp.lo);
+    var exp = ap.exponent - bp.exponent + self::BIAS;
+    if (self::lt(n, d)) { n = self::shl1(n); exp = exp - 1; }
+    var q = self::bits(0, 0);
+    var i = 0;
+    while (i < 116) {
+        q = self::shl1(q);
+        if (!self::lt(n, d)) {
+            n = self::minus(n, d);
+            q = self::bits(q.hi, q.lo | 1);
+        }
+        n = self::shl1(n);
+        i = i + 1;
+    }
+    let sticky: u64 = n.hi != 0 || n.lo != 0;
+    return self::rounded(s, exp, self::bits(q.hi, q.lo | sticky));
+}
