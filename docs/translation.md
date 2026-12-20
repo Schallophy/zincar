@@ -112,6 +112,10 @@ Key implementation points:
 - **Evaluation order and side effects.** Clang's sequenced AST is lowered to
   temporaries so side effects stay in C order, including compound assignment,
   `++`/`--` and pointer updates.
+- **Parameter names.** C parameter names are preserved unless a collision or
+  a Zincar keyword requires a rename. When the body modifies a parameter or
+  needs its address, the signature stays readable and the body uses a unique
+  local copy.
 - **Generated source readability.** A signed decimal literal widened to
   signed 64 bits is emitted directly, and a comparison used as a condition
   needs no extra nonzero check. When a C `for` condition needs no preparatory

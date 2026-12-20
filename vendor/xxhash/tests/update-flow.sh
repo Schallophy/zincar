@@ -71,11 +71,15 @@ check $? "merged result equals committed patched source"
 
 # 4. a manual edit on a line changed by upstream must report a conflict
 python3 - "$TMP/src_old.zcr" "$TMP/src_conflict.zcr" <<'PY'
+import re
 import sys
 src = open(sys.argv[1]).read()
-needle = "            let ztr_a_0: *u32 = zarg_acc;\n"
-assert needle in src
-open(sys.argv[2], "w").write(src.replace(needle, needle.rstrip("\n") + " // manual conflict\n", 1))
+# Edit the old-version accumulator alias, without pinning a temporary's
+# counter number or the translator's parameter naming convention.
+pattern = r"^            let ztr_a_[0-9]+: \*u32 = (?:zarg_)?acc;$"
+src, count = re.subn(pattern, lambda m: m[0] + " // manual conflict", src, count=1, flags=re.M)
+assert count == 1
+open(sys.argv[2], "w").write(src)
 PY
 "$TP" merge "$TMP/base_old.zcr" "$TMP/src_conflict.zcr" "$TMP/base_new.zcr" "$TMP/conflict.zcr" >/dev/null 2>&1; rc=$?
 grep -q '^<<<<<<<' "$TMP/conflict.zcr" && [ "$rc" -eq 1 ]
