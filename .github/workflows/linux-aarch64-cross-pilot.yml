@@ -9,6 +9,10 @@ on:
       - tests/jit_linux.py
       - tools/jit_linux.py
       - tests/fixtures/linux-aarch64-cross.zcr
+      - compiler/as.zcr
+      - compiler/as_arm64.zcr
+      - tests/asm.zcr
+      - tests/fixtures/linux-aarch64-elf-growth.s
 
 permissions:
   contents: read
@@ -23,6 +27,12 @@ jobs:
           persist-credentials: false
       - name: Cross-build from source on Linux x86-64
         run: python3 -I -B tests/linux_aarch64_cross.py package "$RUNNER_TEMP/zincar-arm64"
+      - name: Assemble the large AArch64 ELF fixture
+        shell: bash
+        run: |
+          probe="$RUNNER_TEMP/zincar-aarch64-growth"
+          ./bin/zincar build tests/asm.zcr --raw --stack=compiler -o "$probe"
+          "$probe" --aarch64-growth-only "$PWD/.build/zincar-as" "$RUNNER_TEMP/zincar-arm64"
       - uses: actions/upload-artifact@v4
         with:
           name: linux-aarch64-pilot
@@ -45,6 +55,17 @@ jobs:
         run: |
           test "$(uname -m)" = aarch64
           python3 -I -B tests/linux_aarch64_cross.py execute "$RUNNER_TEMP/zincar-arm64"
+      - name: Rebuild and execute the large ELF on native AArch64
+        shell: bash
+        run: |
+          test "$(uname -m)" = aarch64
+          cd "$RUNNER_TEMP/zincar-arm64"
+          ./zincar-as large-aarch64.s --target=linux-aarch64 > rebuilt-large-aarch64.elf
+          cmp large-aarch64.elf rebuilt-large-aarch64.elf
+          chmod +x rebuilt-large-aarch64.elf
+          status=0
+          ./rebuilt-large-aarch64.elf || status=$?
+          test "$status" = 42
       - name: Install fingerprinted cross package on native Linux AArch64
         shell: bash
         run: |
