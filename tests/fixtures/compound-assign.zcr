@@ -1,0 +1,60 @@
+// Evaluates the place (including index), loads once, then evaluates the RHS.
+struct Inner { value: i64 }
+struct Outer { inner: Inner }
+
+var total: i64 = 10
+var trace: i64 = 0
+
+fn idx() i64 {
+    trace = trace * 10 + 1
+    return 1
+}
+
+fn rhs() i64 {
+    trace = trace * 10 + 2
+    total = 90
+    return 3
+}
+
+fn add_field(p: mut Inner) i64 {
+    p.value += 4
+    return p.value
+}
+
+fn main() i64 {
+    var x: i64 = 7
+    x += 5
+    x -= 3
+    x *= -5
+    x /= 2
+    if x != -22 { return 1; }
+
+    var nested = Outer { inner: Inner { value: 19 } }
+    nested.inner.value /= 2
+    if add_field(mut nested.inner) != 13 { return 2; }
+
+    var a: [2]i64 = [4, 5]
+    a[idx()] += rhs()
+    if a[0] != 4 || a[1] != 8 || trace != 12 { return 3; }
+    let v = view_mut(a)
+    (v)[idx()] *= rhs()
+    if a[1] != 24 || trace != 1212 { return 4; }
+
+    total = 10
+    total += rhs()
+    if total != 13 || trace != 12122 { return 5; }
+
+    for (var i: i64 = 0; i < 2; i += 1) { total += 5; }
+    if total != 23 { return 6; }
+
+    var ordinary: i64 = 9223372036854775807
+    ordinary = ordinary + 1
+    var compound: i64 = 9223372036854775807
+    compound += 1
+    if ordinary != -9223372036854775807 - 1 || compound != ordinary { return 7; }
+    compound -= 1
+    if compound != 9223372036854775807 { return 8; }
+    compound *= 2
+    if compound != -2 { return 9; }
+    return 42
+}
