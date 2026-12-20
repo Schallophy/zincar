@@ -28,7 +28,7 @@ GATES = ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py")
 OLD = "2026.12.16-af4dba5"
 DYNAMIC = "2026.12.17-4a819fd"
 FUNCTION_DYNAMIC = "2026.12.17-a826ad7"
-ARTIFACT_FORMAT = "zincar-frozen-anchor-v2"
+ARTIFACT_FORMAT = "zincar-frozen-anchor-v3"
 MAX_TOOL = 16 * 1024 * 1024
 MAX_MANIFEST = 128 * 1024
 DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -71,14 +71,23 @@ def read_regular(path, maximum):
 def tool_names(target):
     ext = ".exe" if target == "windows-x86_64" else ""
     return tuple(name + ext for name in ("compiler", "assembler", "token_predecessor",
-                                         "token_dynamic", "token_assembler"))
+                                         "token_dynamic", "token_assembler",
+                                         "function_compiler", "function_assembler"))
+
+
+def require_transitions(chain):
+    """Require the original adjacent test stages even after a newer freeze."""
+    names = [row["name"] for row in chain]
+    pinned = [OLD, DYNAMIC, FUNCTION_DYNAMIC]
+    if (any(names.count(name) != 1 for name in pinned)
+            or names[names.index(OLD):names.index(OLD) + len(pinned)] != pinned):
+        raise ValueError("artifact requires the pinned lexer/AST and function transitions")
 
 
 def identity(work, target):
     """The source-only recipe, including every text input to the frozen chain."""
     chain = AUDIT["verify"](work)
-    if [row["name"] for row in chain[-3:]] != [OLD, DYNAMIC, FUNCTION_DYNAMIC]:
-        raise ValueError("artifact v2 requires the pinned lexer/AST and function transitions")
+    require_transitions(chain)
     inputs = [work / name for name in (
         "bootstrap.lock", "tools/bootstrap_seed.json", "tools/bootstrap_anchors.json",
         "tools/bootstrap.py", "tools/anchor_audit.py", "tools/anchor_artifact.py",
@@ -128,7 +137,7 @@ def metadata(path, target, source_identity, trusted_sha):
         if entry.name not in missing:
             raise ValueError("unexpected file inventory in anchor artifact")
         missing.remove(entry.name)
-    if missing:
+    if "manifest.json" in missing:
         raise ValueError("unexpected file inventory in anchor artifact")
     raw = read_regular(path / "manifest.json", MAX_MANIFEST)
     if sha(raw) != trusted_sha:
@@ -136,6 +145,11 @@ def metadata(path, target, source_identity, trusted_sha):
     manifest = json.loads(raw)
     if not isinstance(manifest, dict) or json_bytes(manifest) != raw:
         raise ValueError("invalid canonical anchor manifest")
+    if manifest.get("format") == "zincar-frozen-anchor-v2":
+        raise ValueError("anchor artifact v2 has no separate pinned function pair; "
+                         "use a trusted v3 artifact or run source-only cold bootstrap")
+    if missing:
+        raise ValueError("unexpected file inventory in anchor artifact")
     pinned = manifest.pop("tools", None)
     if manifest != source_identity or not isinstance(pinned, dict) or set(pinned) != set(names):
         raise ValueError("anchor source recipe, target, or tool inventory mismatch")
@@ -174,20 +188,24 @@ def worker(work, mode, target):
             stages = work / ".build/anchor"
             compiler_name, assembler_name = "zincar1", "zincar-as"
         token_pair = (stages / DYNAMIC / compiler_name, stages / DYNAMIC / assembler_name)
+        function_pair = (stages / FUNCTION_DYNAMIC / compiler_name,
+                         stages / FUNCTION_DYNAMIC / assembler_name)
         folder.mkdir()
-        for source, name in zip((*pair, stages / OLD / compiler_name, *token_pair), names):
+        for source, name in zip((*pair, stages / OLD / compiler_name, *token_pair,
+                                 *function_pair), names):
             shutil.copyfile(source, folder / name)
     elif mode == "verify-current":
-        compiler, assembler, token_previous, token_compiler, token_assembler = (
-            folder / name for name in names)
+        (compiler, assembler, token_previous, token_compiler, token_assembler,
+         function_compiler, function_assembler) = (folder / name for name in names)
         frozen = (compiler, assembler)
         token_pair = (token_compiler, token_assembler)
+        function_pair = (function_compiler, function_assembler)
         if windows:
             # Existing full Windows current-tool native checks and policy gates.
-            win["verify_current"](frozen, token_previous, token_pair, frozen)
+            win["verify_current"](frozen, token_previous, token_pair, function_pair)
             pair = (work / "bin/zincar1.exe", work / "bin/zincar-as.exe")
         else:
-            pair = verify_posix(work, target, tools, frozen, token_previous, token_pair)
+            pair = verify_posix(work, target, tools, frozen, token_previous, token_pair, function_pair)
         receipt = work / "current-receipt"
         receipt.mkdir()
         BOOT["copy_current"](receipt, *pair)
@@ -195,7 +213,7 @@ def worker(work, mode, target):
         raise ValueError("unknown staged worker phase")
 
 
-def verify_posix(work, target, tools, frozen, token_previous, token_pair):
+def verify_posix(work, target, tools, frozen, token_previous, token_pair, function_pair):
     compiler, assembler = frozen
     start = perf_counter()
     tag = "--target=" + target
@@ -248,7 +266,7 @@ def verify_posix(work, target, tools, frozen, token_previous, token_pair):
     start = perf_counter()
     token = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
     token["verify"](work, target, token_previous, *token_pair)
-    token["verify_functions"](work, target, token_pair[0], *frozen)
+    token["verify_functions"](work, target, token_pair[0], *function_pair)
     for gate in GATES:
         subprocess.run([*PY, "tools/" + gate, target, compiler3, assembler1],
                        cwd=work, check=True)

@@ -69,6 +69,63 @@ class ArtifactTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "file inventory"):
             self.accept()
 
+    def test_old_artifact_cannot_supply_separate_historical_pair(self):
+        obsolete = {**SOURCE, "format": "zincar-frozen-anchor-v2"}
+        tools = {name: MODE["sha"](self.payload[name]) for name in NAMES[:-2]}
+        for name in NAMES[-2:]:
+            (self.artifact / name).unlink()
+        raw = MODE["json_bytes"]({**obsolete, "tools": tools})
+        self.manifest.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "trusted pin"):
+            self.accept()
+        with self.assertRaisesRegex(ValueError, "separate pinned function pair"):
+            self.accept(pin=MODE["sha"](raw))
+
+    def test_historical_transition_pins_remain_adjacent_and_unique(self):
+        pins = [MODE[name] for name in ("OLD", "DYNAMIC", "FUNCTION_DYNAMIC")]
+        validate = MODE["require_transitions"]
+        for names in (["earlier", *pins], ["earlier", *pins, "newer", "latest"]):
+            validate([{"name": name} for name in names])
+        for names in (pins[:-1], list(reversed(pins)), [*pins[:2], "extra", pins[-1]],
+                      [*pins, pins[-1]]):
+            with self.subTest(names=names), self.assertRaisesRegex(ValueError, "pinned"):
+                validate([{"name": name} for name in names])
+
+    def test_verifier_routes_historical_and_latest_pairs_separately(self):
+        historical = self.root / "stages"
+        work = self.root / "zincar-cold-test"
+        work.mkdir()
+        latest = (historical / "latest/cc", historical / "latest/as")
+        latest_dir = latest[0].parent
+        latest_dir.mkdir(parents=True)
+        for path in latest:
+            path.write_bytes(path.name.encode())
+        stages = work / ".build/anchor"
+        for label in (MODE["OLD"], MODE["DYNAMIC"], MODE["FUNCTION_DYNAMIC"]):
+            target = stages / label
+            target.mkdir(parents=True)
+            for name in ("zincar1", "zincar-as"):
+                (target / name).write_bytes((label + name).encode())
+        build = mock.Mock()
+        build.ensure_anchor.return_value = latest
+        verify = mock.Mock(return_value=latest)
+        copy = mock.Mock()
+        worker = MODE["worker"]
+        with mock.patch.dict(worker.__globals__, {
+            "runpy": mock.Mock(run_path=mock.Mock(return_value={"Tools": lambda *_: build})),
+            "verify_posix": verify, "BOOT": {"copy_current": copy},
+        }):
+            worker(work, "build-frozen", TARGET)
+            worker(work, "verify-current", TARGET)
+        path = work / "frozen-tools"
+        verify.assert_called_once_with(work, TARGET, build,
+                                       (path / NAMES[0], path / NAMES[1]), path / NAMES[2],
+                                       (path / NAMES[3], path / NAMES[4]),
+                                       (path / NAMES[5], path / NAMES[6]))
+        self.assertEqual((path / NAMES[0]).read_bytes(), b"cc")
+        self.assertEqual((path / NAMES[5]).read_bytes(), (MODE["FUNCTION_DYNAMIC"] + "zincar1").encode())
+        self.assertEqual((path / NAMES[6]).read_bytes(), (MODE["FUNCTION_DYNAMIC"] + "zincar-as").encode())
+
     def test_symlink_same_bytes_is_not_accepted(self):
         tool = self.artifact / NAMES[0]
         same = self.root / "outside"
