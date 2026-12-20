@@ -398,6 +398,41 @@ fn as_capfile(path, size, env) i64 {
     return tst_write_n(path, buf, o, env);
 }
 
+fn as_large_elf(st, zas, scratch, env) i64 {
+    let src = alloc(1024);
+    tst_path(src, scratch, "large-image.s");
+    let exe = alloc(1024);
+    tst_path(exe, scratch, "large-image.bin");
+    let input = ".text\n_start:\n  jmp .done\n  .zero 7000000\n.done:\n  mov rdi, 42\n  mov rax, 60\n  syscall\n";
+    let av = alloc(5 * 8);
+    put64(av + 0, zas);
+    put64(av + 8, src);
+    put64(av + 16, "--target=linux-x86_64");
+    put64(av + 24, "--relax-branches");
+    put64(av + 32, 0);
+    if (tst_write_str(src, input, env) != 0) {
+        tst_bad(st, "cannot write the large ELF fixture");
+        return 0;
+    }
+    let image = alloc(CAS_CAP);
+    let r = tst_capture(av, env, image, CAS_CAP - 1);
+    let n = tst_len(r);
+    if (tst_code(r) != 0 || n <= 7000000 || n >= CAS_CAP - 1 ||
+        tst_linux_elf_entry(image, n) == 0 || tst_write_n(exe, image, n, env) != 0 ||
+        tst_chmod_x(exe) != 0) {
+        tst_bad(st, "large ELF did not assemble beyond the old output ceiling");
+        return 0;
+    }
+    put64(av + 0, exe);
+    put64(av + 8, 0);
+    if (tst_run_quiet(av, env) != 42) {
+        tst_bad(st, "large ELF did not execute its long branch correctly");
+    } else {
+        tst_ok(st, "ELF larger than the old image ceiling branches and exits correctly");
+    }
+    return 0;
+}
+
 fn as_dec(p, n) i64 {
     var i = 0;
     while (i < n && (get8(p + i) == 32 || get8(p + i) == 10 || get8(p + i) == 13 || get8(p + i) == 9)) {
@@ -788,6 +823,8 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "oversize diagnostic mismatch");
     }
+
+    as_large_elf(st, zas, scratch, env);
 
     tst_out("Additional: determinism (same input twice, bytes must be identical)\n");
     let d1 = alloc(OUT_CAP);
