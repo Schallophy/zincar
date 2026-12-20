@@ -144,7 +144,9 @@ public:
         return true;
     }
     bool VisitUnaryOperator(UnaryOperator* uo) {
-        if (uo->isIncrementDecrementOp()) {
+        if (uo->isIncrementDecrementOp() || uo->getOpcode() == UO_AddrOf) {
+            // A small memcpy can elide address materialization while still
+            // writing to the parameter's local copy.
             const Expr* e = uo->getSubExpr()->IgnoreParenImpCasts();
             if (auto* dr = dyn_cast<DeclRefExpr>(e)) {
                 if (isa<ParmVarDecl>(dr->getDecl())) out.insert(cast<VarDecl>(dr->getDecl()));
@@ -987,20 +989,11 @@ void Translator::emitFunction(const FunctionDecl* fd, std::ostringstream& out) {
             retType = zincarType(fd->getReturnType());
         }
     }
-    // Signature parameter names avoid collisions with copied locals.
+    // Keep the canonical, collision-checked C spelling in the signature.
+    // Only writable/address-taken parameters get a distinct local name.
     std::vector<std::string> sigNames;
-    for (const ParmVarDecl* pv : fd->parameters()) {
-        std::string pn = pv->getName().empty() ? ("arg" + std::to_string(pv->getFunctionScopeIndex())) : pv->getName().str();
-        std::string s = "zarg_" + pn;
-        for (char& ch : s) if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_')) ch = '_';
-        // Ensure unique within the signature and against generated local
-        // names (a C local may legitimately be called e.g. zarg_x while the
-        // parameter x aliases the signature name zarg_x).
-        std::string base = s; int k = 2;
-        while (std::find(sigNames.begin(), sigNames.end(), s) != sigNames.end() ||
-               usedLocalNames.count(s) != 0) s = base + std::to_string(k++);
-        sigNames.push_back(s);
-    }
+    for (const ParmVarDecl* pv : fd->parameters())
+        sigNames.push_back(locals.at(localKey(pv)).zname);
     std::string comment = commentBefore(fd->getLocation());
     if (!comment.empty()) {
         out << comment;
@@ -1034,6 +1027,7 @@ void Translator::emitFunction(const FunctionDecl* fd, std::ostringstream& out) {
                 errorAtDecl(pv, "array parameter copy is not supported");
                 continue;
             }
+            info.zname = sanitizeLocal(sigNames[i] + "_local");
             if (info.addressTaken) {
                 unsigned sizeBytes = Ctx->getTypeSize(pv->getType()) / 8;
                 if (sizeBytes == 0) sizeBytes = 8;
@@ -1044,10 +1038,6 @@ void Translator::emitFunction(const FunctionDecl* fd, std::ostringstream& out) {
             } else {
                 out << "    var " << info.zname << ": " << pt << " = " << sigNames[i] << ";\n";
             }
-        } else {
-            // Alias the signature parameter under its readable local name by
-            // rewriting references to the signature name in lvalue emit.
-            info.zname = sigNames[i];
         }
     }
 

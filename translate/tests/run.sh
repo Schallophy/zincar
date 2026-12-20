@@ -57,6 +57,23 @@ else
     fail=$((fail+1))
 fi
 
+# Parameter names are part of readable output, not a reason to change C semantics.
+if "$ZTR" "$ROOT/translate/tests/cases/parameter_names.c" --entry plain --entry written \
+        --entry addressed --entry reserved --module names -o "$TMP/names.zcr" >"$TMP/names.log" 2>&1 &&
+   grep -Fq 'pub fn plain(n: i64) i64' "$TMP/names.zcr" &&
+   grep -Fq 'pub fn written(n: i64) i64' "$TMP/names.zcr" &&
+   grep -Fq 'pub fn addressed(n: i64) i64' "$TMP/names.zcr" &&
+   grep -Fq 'pub fn reserved(module_v: i64) i64' "$TMP/names.zcr" &&
+   grep -Fq 'var n_local_v: i64 = n;' "$TMP/names.zcr" &&
+   grep -Fq 'let n_local: *i64 = alloc(8);' "$TMP/names.zcr" &&
+   ! grep -Fq 'zarg_' "$TMP/names.zcr"; then
+    echo "PASS readable parameter names"; pass=$((pass+1))
+else
+    echo "FAIL readable parameter names"; cat "$TMP/names.log"
+    [ ! -f "$TMP/names.zcr" ] || cat "$TMP/names.zcr"
+    fail=$((fail+1))
+fi
+
 # Determinism: two runs must produce identical bytes.
 src="$ROOT/translate/tests/cases/int_arith.c"
 "$ZTR" "$src" --entry main --module tmod -o "$TMP/d1.zcr" >/dev/null 2>&1
