@@ -7,6 +7,10 @@ include "ir.zcr";
 
 const LL_HEAP_BYTES = 65536;
 const LL_ROT_TMP_MAX = 4096;
+const LL_ADDR_TMP_MAX = 4096;
+// Zero-initialized arrays up to this many bytes are lowered directly instead
+// of keeping the pointer-walking loop emitted for array initializers.
+const LL_ZERO_INLINE_MAX = 64;
 // Functions with at most this many IR instructions are inlined even when the
 // external optimizer runs no early inlining pass (clang -O0). Larger functions
 // receive an inline hint for the normal inliner to weigh.
@@ -124,6 +128,197 @@ fn ll_ptr(g, base, slot, a) {
     return p;
 }
 
+fn ll_saved(g, v, imm) {
+    if (v >= 0) { bo_num(g, "%v", v); }
+    else { ll_imm(g, imm); }
+    return 0;
+}
+
+// Recover the printed value of an immediate operand, including a temporary
+// that scalar SSA promoted from a constant.
+fn ll_saved_imm(g, base, slot) {
+    if (vtag(base, slot) == 1) {
+        let e = ll_scalar_entry(g, vnum(base, slot));
+        if (e != 0 && get64(e) > 0 && get64(e + 8) < 0) {
+            return get64(e + 24);
+        }
+    }
+    return vnum(base, slot);
+}
+
+// Emit one non-inbounds byte GEP for each non-zero offset component.
+fn ll_gep(g, pb, ov, oi, imm) {
+    var cur = pb;
+    var have = 0;
+    if (ov >= 0) {
+        let p = ll_new(g);
+        bo_num(g, "  %v", p);
+        bo(g, " = getelementptr i8, ptr ");
+        bo_num(g, "%v", cur);
+        bo(g, ", i64 ");
+        bo_num(g, "%v", ov);
+        bo(g, "\n");
+        cur = p;
+        have = 1;
+    } else if (oi != 0) {
+        let p = ll_new(g);
+        bo_num(g, "  %v", p);
+        bo(g, " = getelementptr i8, ptr ");
+        bo_num(g, "%v", cur);
+        bo(g, ", i64 ");
+        ll_imm(g, oi);
+        bo(g, "\n");
+        cur = p;
+        have = 1;
+    }
+    if (imm != 0) {
+        let q = ll_new(g);
+        bo_num(g, "  %v", q);
+        bo(g, " = getelementptr i8, ptr ");
+        bo_num(g, "%v", cur);
+        bo(g, ", i64 ");
+        ll_imm(g, imm);
+        bo(g, "\n");
+        cur = q;
+        have = 1;
+    }
+    if (have == 0) { return pb; }
+    return cur;
+}
+
+// Per-function address provenance table, 64 bytes per temporary. It records
+// the sole definition, its source position, saved operands of a same-block
+// add, and (for a unique Alloca definition) the hoisted alloca index.
+fn ll_addr_entry(g, d) {
+    if (d < 0 || d > get64(g + 192)) { return 0; }
+    return get64(g + 176) + d * 64;
+}
+
+fn ll_addr_prepare(g, f, mx) {
+    put64(g + 192, 0 - 1);
+    if (mx < 0 || mx >= LL_ADDR_TMP_MAX) { return 0; }
+    let t = get64(g + 176);
+    var n = 0;
+    while (n <= mx) {
+        put64(t + n * 64, 0);
+        put64(t + n * 64 + 8, 0);
+        put64(t + n * 64 + 16, 0);
+        put64(t + n * 64 + 24, 0);
+        put64(t + n * 64 + 32, 0);
+        put64(t + n * 64 + 40, 0);
+        put64(t + n * 64 + 48, 0);
+        put64(t + n * 64 + 56, 0);
+        n = n + 1;
+    }
+    var x = fn_head(f);
+    var block = 1;
+    var pos = 1;
+    var ai = 0;
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 6) { block = block + 1; }
+        if (k == 11) {
+            let d = i_dst(x);
+            if (d >= 0 && d <= mx) {
+                let e = t + d * 64;
+                if (get64(e) == 0) {
+                    put64(e, x);
+                    put64(e + 8, block);
+                    put64(e + 16, pos);
+                    put64(e + 56, ai + 1);
+                } else {
+                    put64(e, 0 - 1);
+                    put64(e + 56, 0);
+                }
+            }
+            ai = ai + 1;
+        } else if (i_isdef(x)) {
+            let d = i_dst(x);
+            if (d >= 0 && d <= mx) {
+                let e = t + d * 64;
+                if (get64(e) == 0) {
+                    put64(e, x);
+                    put64(e + 8, block);
+                    put64(e + 16, pos);
+                } else {
+                    put64(e, 0 - 1);
+                    put64(e + 56, 0);
+                }
+            }
+        }
+        if (k == 7 || k == 8 || k == 10) { block = block + 1; }
+        x = i_next(x);
+        pos = pos + 1;
+    }
+    put64(g + 192, mx);
+    return 0;
+}
+
+fn ll_addr_record(g, x, va, vb) {
+    let d = i_dst(x);
+    let e = ll_addr_entry(g, d);
+    if (e == 0 || get64(e) != x) { return 0; }
+    put64(e + 24, va);
+    put64(e + 32, vb);
+    if (va < 0) { put64(e + 40, ll_saved_imm(g, x + 32, 0)); }
+    if (vb < 0) { put64(e + 48, ll_saved_imm(g, x + 32, 1)); }
+    return 0;
+}
+
+// Produce the pointer for a load/store address.
+// 1. A same-block access through an alloca temporary with a provably in-bounds
+//    constant offset is a direct GEP on the hoisted alloca.
+// 2. A single same-block add of a base and an offset becomes inttoptr(base) +
+//    non-inbounds GEP(offset) instead of inttoptr(add(base, offset)).
+// 3. Everything else keeps the original integer-address lowering.
+fn ll_addr_ptr(g, x) {
+    if (vtag(x + 32, 0) == 1) {
+        let d = vnum(x + 32, 0);
+        let e = ll_addr_entry(g, d);
+        if (e != 0 && get64(e) > 0 && get64(e + 8) == get64(g + 184) &&
+            get64(e + 16) < get64(g + 144)) {
+            let def = get64(e);
+            let bid = get64(e + 56);
+            let w = i_f1(x);
+            let off = i_imm(x);
+            if (bid > 0) {
+                let sz = i_imm(def);
+                if (sz > 0 && w > 0 && off >= 0 && w <= sz && off <= sz - w) {
+                    let p = ll_new(g);
+                    bo_num(g, "  %v", p);
+                    bo(g, " = getelementptr i8, ptr %a");
+                    bon(g, bid - 1);
+                    bo(g, ", i64 ");
+                    bon(g, off);
+                    bo(g, "\n");
+                    return p;
+                }
+            }
+            if (ik(def) == 3 && i_f1(def) == 1) {
+                let pb = ll_new(g);
+                bo_num(g, "  %v", pb);
+                bo(g, " = inttoptr i64 ");
+                ll_saved(g, get64(e + 24), get64(e + 40));
+                bo(g, " to ptr\n");
+                return ll_gep(g, pb, get64(e + 32), get64(e + 48), off);
+            }
+        }
+    }
+    let v = ll_op(g, x + 32, 0);
+    var a = v;
+    if (i_imm(x) != 0) {
+        let n = ll_new(g);
+        bo_num(g, "  %v", n);
+        bo(g, " = add i64 ");
+        ll_val(g, x + 32, 0, v);
+        bo(g, ", ");
+        ll_imm(g, i_imm(x));
+        bo(g, "\n");
+        a = n;
+    }
+    return ll_ptr(g, x + 32, 0, a);
+}
+
 fn ll_st(g, dst, v) {
     let e = ll_scalar_entry(g, dst);
     if (e != 0 && get64(e) > 0) {
@@ -150,6 +345,140 @@ fn ll_st_imm(g, dst, imm) {
     ll_imm(g, imm);
     bo_num(g, ", ptr %t", dst);
     bo(g, "_s\n");
+    return 0;
+}
+
+// Check whether a matched zero loop's cursor/end/condition temporaries are
+// referenced after the loop; only then is removing their definitions safe.
+fn ll_zero_later_use(from, d1, d2, d3) {
+    var p = from;
+    while (p != 0) {
+        var s = 0;
+        while (s < 3) {
+            if (vtag(p + 32, s) == 1) {
+                let n = vnum(p + 32, s);
+                if (n == d1 || n == d2 || n == d3) { return 1; }
+            }
+            s = s + 1;
+        }
+        let k = ik(p);
+        if (k == 9 || k == 13) {
+            let ap = i_argp(p);
+            var j = 0;
+            while (j < i_nargs(p)) {
+                if (get64(ap + j * 16) == 1) {
+                    let n = get64(ap + j * 16 + 8);
+                    if (n == d1 || n == d2 || n == d3) { return 1; }
+                }
+                j = j + 1;
+            }
+        }
+        p = i_next(p);
+    }
+    return 0;
+}
+
+// Ensure no branch outside the matched loop targets the removed body label.
+fn ll_zero_body_ref(f, body, x, n8) {
+    var p = fn_head(f);
+    var inside = 0;
+    while (p != 0) {
+        if (p == x) { inside = 1; }
+        if (inside == 0) {
+            let k = ik(p);
+            if ((k == 7 || k == 8) && i_f1(p) == body) { return 1; }
+            if (k == 8 && get64(p + 24) == body) { return 1; }
+        }
+        if (p == n8) { inside = 0; }
+        p = i_next(p);
+    }
+    return 0;
+}
+
+// Recognize the canonical zero-fill loop emitted for `[N]T = []`:
+//   alloca bytes
+//   cursor = base; end = base + bytes; jmp body
+//   body: store width zero at cursor; cursor += width; br cursor != end, body, done
+//   done:
+// The offsets are statically inside the similarly sized alloca, so lowering the
+// loop to direct in-bounds GEP stores preserves its memory semantics.
+fn ll_zero_match(g, f, x) {
+    let dA = i_dst(x);
+    let bytes = i_imm(x);
+    if (dA < 0 || bytes <= 0 || bytes > LL_ZERO_INLINE_MAX) { return 0; }
+    let n1 = i_next(x);
+    if (n1 == 0 || ik(n1) != 2) { return 0; }
+    if (vtag(n1 + 32, 0) != 1 || vnum(n1 + 32, 0) != dA) { return 0; }
+    let dCursor = i_dst(n1);
+    let n2 = i_next(n1);
+    if (n2 == 0 || ik(n2) != 3 || i_f1(n2) != 1) { return 0; }
+    if (vtag(n2 + 32, 0) != 1 || vnum(n2 + 32, 0) != dA) { return 0; }
+    if (vtag(n2 + 32, 1) != 0 || vnum(n2 + 32, 1) != bytes) { return 0; }
+    let dEnd = i_dst(n2);
+    let n3 = i_next(n2);
+    if (n3 == 0 || ik(n3) != 7) { return 0; }
+    let body = i_f1(n3);
+    let n4 = i_next(n3);
+    if (n4 == 0 || ik(n4) != 6 || i_f1(n4) != body) { return 0; }
+    let n5 = i_next(n4);
+    if (n5 == 0 || ik(n5) != 5 || i_imm(n5) != 0) { return 0; }
+    let w = i_f1(n5);
+    if (w != 1 && w != 2 && w != 4 && w != 8) { return 0; }
+    if (vtag(n5 + 32, 0) != 1 || vnum(n5 + 32, 0) != dCursor) { return 0; }
+    if (vtag(n5 + 32, 1) != 0 || vnum(n5 + 32, 1) != 0) { return 0; }
+    let count = bytes / w;
+    if (count * w != bytes) { return 0; }
+    let n6 = i_next(n5);
+    if (n6 == 0 || ik(n6) != 3 || i_f1(n6) != 1 || i_dst(n6) != dCursor) { return 0; }
+    if (vtag(n6 + 32, 0) != 1 || vnum(n6 + 32, 0) != dCursor) { return 0; }
+    if (vtag(n6 + 32, 1) != 0 || vnum(n6 + 32, 1) != w) { return 0; }
+    let n7 = i_next(n6);
+    if (n7 == 0 || ik(n7) != 3 || i_f1(n7) != 16) { return 0; }
+    if (vtag(n7 + 32, 0) != 1 || vnum(n7 + 32, 0) != dCursor) { return 0; }
+    if (vtag(n7 + 32, 1) != 1 || vnum(n7 + 32, 1) != dEnd) { return 0; }
+    let dMore = i_dst(n7);
+    let n8 = i_next(n7);
+    if (n8 == 0 || ik(n8) != 8) { return 0; }
+    if (vtag(n8 + 32, 0) != 1 || vnum(n8 + 32, 0) != dMore) { return 0; }
+    if (i_f1(n8) != body) { return 0; }
+    let done = get64(n8 + 24);
+    let n9 = i_next(n8);
+    if (n9 == 0 || ik(n9) != 6 || i_f1(n9) != done) { return 0; }
+    if (dCursor == dA || dEnd == dA || dMore == dA) { return 0; }
+    if (dEnd == dCursor || dMore == dCursor || dMore == dEnd) { return 0; }
+    if (ll_zero_body_ref(f, body, x, n8) != 0) { return 0; }
+    if (ll_zero_later_use(n9, dCursor, dEnd, dMore) != 0) { return 0; }
+    put64(g + 200, bytes);
+    put64(g + 208, w);
+    put64(g + 216, done);
+    return 8;
+}
+
+fn ll_zero_stores(g, aidx, bytes, w) {
+    var off = 0;
+    while (off < bytes) {
+        var p = 0 - 1;
+        if (off != 0) {
+            p = ll_new(g);
+            bo_num(g, "  %v", p);
+            bo(g, " = getelementptr i8, ptr %a");
+            bon(g, aidx);
+            bo(g, ", i64 ");
+            bon(g, off);
+            bo(g, "\n");
+        }
+        bo(g, "  store ");
+        ll_wty(g, w);
+        bo(g, " 0, ptr ");
+        if (off == 0) {
+            bo(g, "%a");
+            bon(g, aidx);
+        } else {
+            bo_num(g, "%v", p);
+        }
+        bo(g, "\n");
+        off = off + w;
+    }
     return 0;
 }
 
@@ -544,6 +873,7 @@ fn ll_inst(g, f, x) {
         ll_val(g, x + 32, 1, vb);
         bo(g, "\n");
         ll_st(g, i_dst(x), r);
+        if (op == 1) { ll_addr_record(g, x, va, vb); }
         return 0;
     }
     if (k == 6) {                        // Label
@@ -605,19 +935,7 @@ fn ll_inst(g, f, x) {
     }
     if (k == 4) {                        // Load
         let w = i_f1(x);
-        let v = ll_op(g, x + 32, 0);
-        var a = v;
-        if (i_imm(x) != 0) {
-            let n = ll_new(g);
-            bo_num(g, "  %v", n);
-            bo(g, " = add i64 ");
-            ll_val(g, x + 32, 0, v);
-            bo(g, ", ");
-            ll_imm(g, i_imm(x));
-            bo(g, "\n");
-            a = n;
-        }
-        let p = ll_ptr(g, x + 32, 0, a);
+        let p = ll_addr_ptr(g, x);
         let l = ll_new(g);
         bo_num(g, "  %v", l);
         bo(g, " = load "); ll_wty(g, w); bo_num(g, ", ptr %v", p);
@@ -635,20 +953,8 @@ fn ll_inst(g, f, x) {
     }
     if (k == 5) {                        // Store
         let w = i_f1(x);
-        let v = ll_op(g, x + 32, 0);
+        let p = ll_addr_ptr(g, x);
         let val = ll_op(g, x + 32, 1);
-        var a = v;
-        if (i_imm(x) != 0) {
-            let n = ll_new(g);
-            bo_num(g, "  %v", n);
-            bo(g, " = add i64 ");
-            ll_val(g, x + 32, 0, v);
-            bo(g, ", ");
-            ll_imm(g, i_imm(x));
-            bo(g, "\n");
-            a = n;
-        }
-        let p = ll_ptr(g, x + 32, 0, a);
         if (w == 8) {
             bo(g, "  store i64 ");
             ll_val(g, x + 32, 1, val);
@@ -1205,7 +1511,8 @@ fn ll_func(g, f) {
     let nins = ll_inst_count(f);
     ll_rot_prepare(g, f, mx);
     ll_scalar_prepare(g, f, mx);
-    put64(g + 144, 1); put64(g + 152, 1);
+    ll_addr_prepare(g, f, mx);
+    put64(g + 144, 1); put64(g + 152, 1); put64(g + 184, 1);
     if (ll_exported(get64(g), fn_name(f))) { bo(g, "define i64 "); }
     else { bo(g, "define internal i64 "); }
     ll_fname(g, get64(g), fn_name(f));
@@ -1251,8 +1558,45 @@ fn ll_func(g, f) {
     }
     while (x != 0) {
         let k = ik(x);
+        if (k == 11) {
+            let zskip = ll_zero_match(g, f, x);
+            if (zskip > 0) {
+                let aidx = get64(g + 96);
+                let zbytes = get64(g + 200);
+                let zwidth = get64(g + 208);
+                let zdone = get64(g + 216);
+                ll_inst(g, f, x);
+                ll_zero_stores(g, aidx, zbytes, zwidth);
+                bo(g, "  br label %");
+                ll_lbl(g, zdone);
+                bo(g, "\n");
+                open = 1;
+                var skipped = 0;
+                while (skipped < zskip) {
+                    x = i_next(x);
+                    put64(g + 144, get64(g + 144) + 1);
+                    let sk = ik(x);
+                    if (sk == 6) {
+                        put64(g + 152, get64(g + 144));
+                        put64(g + 184, get64(g + 184) + 1);
+                        open = 1;
+                    } else if (sk == 7 || sk == 8 || sk == 10) {
+                        open = 0;
+                        put64(g + 152, get64(g + 144) + 1);
+                        put64(g + 184, get64(g + 184) + 1);
+                    } else {
+                        open = 1;
+                    }
+                    skipped = skipped + 1;
+                }
+                x = i_next(x);
+                put64(g + 144, get64(g + 144) + 1);
+                continue;
+            }
+        }
         if (k == 6) {
             put64(g + 152, get64(g + 144));
+            put64(g + 184, get64(g + 184) + 1);
             if (open != 0) {
                 bo(g, "  br label %");
                 ll_lbl(g, i_f1(x));
@@ -1264,6 +1608,7 @@ fn ll_func(g, f) {
             ll_inst(g, f, x);
             if (k == 7 || k == 8 || k == 10) {
                 open = 0; put64(g + 152, get64(g + 144) + 1);
+                put64(g + 184, get64(g + 184) + 1);
             } else { open = 1; }
         }
         x = i_next(x);
@@ -1364,6 +1709,9 @@ fn ll_emit_module(h) {
     put64(g + 120, 0);
     put64(g + 128, 0);
     put64(g + 160, alloc(LL_ROT_TMP_MAX * 32));
+    put64(g + 176, alloc(LL_ADDR_TMP_MAX * 64));
+    put64(g + 184, 1);
+    put64(g + 192, 0 - 1);
     if (get64(h + 144) != 0) { put64(g + 128, alloc(LL_ROT_TMP_MAX * 16)); }
 
     let mainf = be_check(h, 0);
