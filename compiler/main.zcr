@@ -21,6 +21,7 @@
 include "codegen.zcr";
 include "emit.zcr";
 include "loader.zcr";
+include "quad-link.zcr";
 include "module_sources.zcr";
 include "win_build_cache.zcr";
 include "opt.zcr";
@@ -226,22 +227,22 @@ fn main(h, sp) {
         return 2;
     }
 
-    if (is_arm_linux(h) && (get64(h + 160) != BACKEND_NATIVE || hosted || stack_guard)) {
+    if (is_arm_linux(h) && (get64(h + 160) != BACKEND_NATIVE | hosted | stack_guard)) {
         zcr_eprintln("zincar1: linux-aarch64 requires the native backend without --c-abi or --stack-guard");
         return 2;
     }
-    if (get64(h + 168) == 1 && ((get64(h + 136) != TGT_LINUX && !is_arm_linux(h)) ||
-        get64(h + 160) != BACKEND_NATIVE || do_ir || measure || stack_report)) {
+    if (get64(h + 168) == 1 && ((get64(h + 136) != TGT_LINUX && !is_arm_linux(h)) |
+        get64(h + 160) != BACKEND_NATIVE | do_ir | measure | stack_report)) {
         zcr_eprintln("zincar1: --emit=elf-asm requires Linux native assembly output");
         return 2;
     }
-    if (get64(h + 168) == 2 && ((!is_windows(h) && !is_windows_arm(h)) ||
-        get64(h + 160) != BACKEND_NATIVE || do_ir || measure || stack_report)) {
+    if (get64(h + 168) == 2 && ((!is_windows(h) && !is_windows_arm(h)) |
+        get64(h + 160) != BACKEND_NATIVE | do_ir | measure | stack_report)) {
         zcr_eprintln("zincar1: --emit=coff-asm requires Windows native assembly output");
         return 2;
     }
-    if (get64(h + 168) == 3 && (get64(h + 136) != TGT_MACOS ||
-        get64(h + 160) != BACKEND_NATIVE || do_ir || measure || stack_report || stack_guard)) {
+    if (get64(h + 168) == 3 && (get64(h + 136) != TGT_MACOS |
+        get64(h + 160) != BACKEND_NATIVE | do_ir | measure | stack_report | stack_guard)) {
         zcr_eprintln("zincar1: --emit=macho-intel-asm requires Intel macOS native assembly without --stack-guard");
         return 2;
     }
@@ -249,7 +250,7 @@ fn main(h, sp) {
         zcr_eprintln("zincar1: --stack-guard requires native assembly output");
         return 2;
     }
-    if ((stack != 0 || stack_report) && (do_ir | measure | (get64(h + 160) != BACKEND_NATIVE))) {
+    if ((stack != 0 | stack_report) && (do_ir | measure | (get64(h + 160) != BACKEND_NATIVE))) {
         if (stack_report) { zcr_eprintln("zincar1: --stack-report requires the native backend"); }
         else { zcr_eprintln("zincar1: --stack requires native assembly output"); }
         return 2;
@@ -261,7 +262,7 @@ fn main(h, sp) {
         return 2;
     }
 
-    if (hosted == 2 && ((get64(h + 136) != TGT_LINUX && get64(h + 136) != TGT_ARM) || get64(h + 160) != BACKEND_NATIVE)) {
+    if (hosted == 2 && ((get64(h + 136) != TGT_LINUX && get64(h + 136) != TGT_ARM) | get64(h + 160) != BACKEND_NATIVE)) {
         zcr_eprintln("zincar1: --c-entry requires native Linux x86-64 ELF or macOS arm64 Mach-O");
         return 2;
     }
@@ -315,13 +316,8 @@ fn main(h, sp) {
     ld_registry_init(l, sp, get64(h + 208));
     ld_load(l, file);
     if (get64(h + 208) != 0) { ld_raw_free(l, file, get64(l + LD_REGISTRY) - 16); }
+    cc_front_link(h, l, file, safe, measure);
     main_source_receipt(l, get64(h + 184));
-    let text = get64(l + 0);
-    let n = get64(l + 8);
-    let map = ld_map(l);
-    put64(h + IR_HEADER_LINE_MAP, map);                 // the IR layer (--emit=ir parsing) needs the map too
-
-    cc_front(h, text, n, file, map, safe, measure);
     startup_args_check(h);
     if (measure == 2) {
         // halloc only advances its aligned cursor, so this is the exact peak

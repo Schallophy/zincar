@@ -1,0 +1,58 @@
+// In-memory f128 operators checked against independent little-endian vectors.
+// Stream: seven unsigned 64-bit words: op, a.hi, a.lo, b.hi, b.lo, expected.hi, expected.lo.
+use std.io
+
+fn word(bytes: scoped []u8, start: i64) u64 {
+    var value: u64 = 0
+    var i = 0
+    while i < 8 {
+        let byte: u64 = bytes[start + i]
+        value = value | (byte << (i * 8))
+        i = i + 1
+    }
+    return value
+}
+
+fn verify(bytes: scoped []u8) i64 {
+    let op = word(bytes, 0)
+    let a = f128_from_bits(word(bytes, 8), word(bytes, 16))
+    let b = f128_from_bits(word(bytes, 24), word(bytes, 32))
+    var actual = a
+    if op == 0 {
+        actual = a + b
+    } else if op == 1 {
+        actual = a - b
+    } else if op == 2 {
+        actual = a * b
+    } else if op == 3 {
+        actual = a / b
+    } else {
+        return 2
+    }
+    if f128_high_bits(actual) != word(bytes, 40) || f128_low_bits(actual) != word(bytes, 48) {
+        return 1
+    }
+    return 0
+}
+
+fn main() i64 {
+    var raw: [56]u8 = []
+    let record = view_mut(raw)
+    var vectors = 0
+    while true {
+        var used = 0
+        while used < 56 {
+            let got = io::read(io::STDIN, record[used..56])
+            if got < 0 { return 4; }
+            if got == 0 {
+                if used != 0 || vectors == 0 { return 3; }
+                return 0
+            }
+            used = used + got
+        }
+        let rc = verify(record)
+        if rc != 0 { return rc; }
+        vectors = vectors + 1
+    }
+    return 4
+}

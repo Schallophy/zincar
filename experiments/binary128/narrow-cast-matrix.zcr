@@ -1,0 +1,47 @@
+// Installed numeric suite: signed boundaries, unsigned top bits and
+// dynamically normalized words across all six narrow integer types.
+var evaluations: i64 = 0
+
+fn next(word: u64) u64 {
+    evaluations = evaluations + 1
+    return word
+}
+
+fn signed_widths() bool {
+    let sign8: u64 = 128
+    let sign16: u64 = 32768
+    let sign32: u64 = 2147483648
+    let high: u64 = 1 << 62
+    let min8: i8 = next(high | sign8)
+    let max8: i8 = sign8 - 1
+    let min16: i16 = next(high | sign16)
+    let max16: i16 = sign16 - 1
+    let min32: i32 = next(high | sign32)
+    let max32: i32 = sign32 - 1
+    return min8 as f128 == -128.0f128 && max8 as f128 == 127.0f128 &&
+        min16 as f128 == -32768.0f128 && max16 as f128 == 32767.0f128 &&
+        min32 as f128 == -2147483648.0f128 && max32 as f128 == 2147483647.0f128;
+}
+
+fn pick_u32(word: u64) u32 {
+    let value: u32 = next(word)
+    return value
+}
+
+fn unsigned_widths(word: u64) bool {
+    let top8: u8 = next(word)
+    let top16: u16 = next(word)
+    let zeros: u8 = word << 8
+    return top8 as f128 == 255.0f128 && top16 as f128 == 65535.0f128 &&
+        pick_u32(word) as f128 == 4294967295.0f128 && f128_high_bits(zeros as f128) == 0 &&
+        f128_low_bits(zeros as f128) == 0;
+}
+
+fn main() i64 {
+    let zero: u64 = 0
+    let all: u64 = ~zero
+    if !signed_widths() { return 2; }
+    if !unsigned_widths(all) { return 3; }
+    if evaluations != 6 { return 4; }
+    return 0
+}

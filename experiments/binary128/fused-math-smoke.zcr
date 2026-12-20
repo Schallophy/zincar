@@ -1,0 +1,34 @@
+use std.binary128
+
+fn main() i64 {
+    let zero_word: u64 = 0
+    let all_word: u64 = ~zero_word
+    let max_hi: u64 = 9223090561878065151
+    let max = f128_from_bits(max_hi, all_word)
+    // The rounded multiplication would already be infinite.
+    if binary128::fma(max, 2.0f128, -max) != max { return 1; }
+    let one_word: u64 = 1
+    let least = f128_from_bits(zero_word, one_word)
+    let two_word: u64 = 2
+    let two = f128_from_bits(zero_word, two_word)
+    if binary128::fma(least, 0.5f128, least) != two { return 2; }
+    let sign: u64 = 1 << 63
+    let underflow = binary128::fma(least, 0.5f128, -least)
+    if f128_high_bits(underflow) != sign || f128_low_bits(underflow) != 0 { return 3; }
+    if binary128::round_even(2.5f128) != 2.0f128 { return 4; }
+    if binary128::round_even(-1.5f128) != -2.0f128 { return 5; }
+    if binary128::floor(-least) != -1.0f128 { return 6; }
+    if f128_high_bits(binary128::ceil(-least)) != sign { return 7; }
+    if f128_high_bits(binary128::trunc(-least)) != sign { return 8; }
+    let split = binary128::frexp(-least)
+    if binary128::frexp_fraction(split) != -0.5f128 { return 9; }
+    if binary128::frexp_exponent(split) != -16493 { return 10; }
+    if binary128::scalbn(binary128::frexp_fraction(split), binary128::frexp_exponent(split)) != -least {
+        return 11
+    }
+    if binary128::scalbn(1.0f128, -16495) != 0.0f128 { return 12; }
+    if binary128::scalbn(1.5f128, -16495) != least { return 13; }
+    let min_signed: i64 = -9223372036854775807 - 1
+    if f128_high_bits(binary128::scalbn(-1.0f128, min_signed)) != sign { return 14; }
+    return 0
+}

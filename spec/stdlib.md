@@ -1254,3 +1254,47 @@ Linux arm64 or Windows arm64 support is promised.
 ### Copyable local byte values
 
 See [Local byte values and owning snapshots](byte-values.md) for independent copies, retained read-only snapshot ranges, explicit compaction, and the scoped byte-view rules. The existing move-only byte buffer and fixed-capacity operations keep their contracts.
+
+## Binary128 math (std.binary128)
+
+Use `use std.binary128`. The software operations do not require LLVM, a C
+floating-point library, or an intermediate `f64` value.
+
+- `sqrt(value)` rounds directly to binary128. It preserves signed zero and
+  positive infinity; negative nonzero inputs and NaNs produce canonical quiet
+  NaN.
+- `fma(a, b, c)` rounds `a*b+c` once, after exact multiplication and
+  addition. It may return a finite value even when a separately rounded
+  product would overflow. Exact cancellation yields positive zero; two
+  negative zero terms yield negative zero.
+- `trunc`, `floor`, `ceil`, and `round_even` return
+  integral `f128` values, not fixed-width integers. They preserve signed zero
+  when the result is zero, pass infinities through, and canonicalize NaNs.
+- `scalbn(value, n)` multiplies by `2^n` with one rounding. Every
+  `i64` exponent is accepted, including values that underflow or overflow.
+  `frexp(value)` decomposes without rounding: use `frexp_fraction(split)`
+  and `frexp_exponent(split)`. Nonzero finite fractions have magnitude in
+  [½, 1). Signed zeros and infinities keep their signs and receive exponent
+  zero. A NaN becomes canonical quiet NaN with exponent zero.
+- `to_i64` and `to_u64` check the original input before truncating
+  fraction bits toward zero. They return `Value` or `OutOfRange`.
+  The unsigned function rejects any negative nonzero input. The narrow
+  destinations `to_i8`, `to_i16`, `to_i32`, `to_u8`, `to_u16`, and `to_u32`
+  use the same rule and return a typed `Option<T>`: `Some(integer)` or `None()`.
+  At width N, the admitted source interval is
+  [−2^(N−1), 2^(N−1)) for signed types and [0, 2^N) for unsigned types,
+  including both signs of zero. NaNs and infinities are not in range.
+  Thus `to_i8(127.75f128)` yields 127, but `to_i8(-128.25f128)` and
+  `to_u8(-0.25f128)` fail rather than truncating into the destination range. These are
+  Zincar's checked float-to-integer intervals, not C cast rules or a
+  closed test against the largest integer. The interval includes the
+  signed minimum and excludes the next power of two on the upper side.
+  For example, `-128.0f128` is accepted as `i8`, `128.0f128` is
+  not, and both `-0.0f128` and `0.0f128` convert to unsigned zero.
+- `classify`, `sign_bit`, `abs`, `copy_sign`, `next_up`,
+  and `next_down` provide classification, sign control, and stepping
+  between representable values.
+
+The format interchange helpers operate on `u32` binary32 or `u64`
+binary64 words. `std.decimal128` contains decimal text interchange for
+`f128`; it does not represent decimal128 arithmetic.

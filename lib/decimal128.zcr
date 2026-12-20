@@ -1,0 +1,244 @@
+// Bounded, exact conversion from decimal text to IEEE binary128.
+module decimal128;
+
+pub struct Parsed {
+    status: i64,
+    hi: u64,
+    lo: u64,
+}
+
+const BASE = 1073741824;
+const LIMBS = 1536;
+const LIMIT = 12000;
+const EXP_CAP = 20000;
+
+// These arrays contain little-endian positive integers in base 2^30.
+fn multiply_add(a: []mut i64, n: i64, m: i64, digit: i64) i64 {
+    var carry = digit;
+    var i = 0;
+    while i < n {
+        let t = a[i] * m + carry;
+        a[i] = t & (self::BASE - 1);
+        carry = t >> 30;
+        i = i + 1;
+    }
+    if carry == 0 { return n; }
+    a[n] = carry;
+    return n + 1;
+}
+
+fn bit_length(a: []i64, size: i64) i64 {
+    var t = a[size - 1];
+    var bits = (size - 1) * 30;
+    while t != 0 {
+        bits = bits + 1;
+        t = t >> 1;
+    }
+    return bits;
+}
+
+fn shift(a: []mut i64, n: i64, bits: i64) i64 {
+    let words = bits / 30;
+    let part = bits % 30;
+    var i = n;
+    while i > 0 {
+        i = i - 1;
+        a[i + words] = a[i];
+    }
+    while i < words {
+        a[i] = 0;
+        i = i + 1;
+    }
+    if part == 0 { return n + words; }
+    var carry = 0;
+    while i < n + words {
+        let digit = (a[i] << part) | carry;
+        a[i] = digit & (self::BASE - 1);
+        carry = digit >> 30;
+        i = i + 1;
+    }
+    if carry == 0 { return i; }
+    a[i] = carry;
+    return i + 1;
+}
+
+fn compare(a: []i64, n: i64, b: []i64, m: i64) i64 {
+    if n < m { return -1; }
+    if n > m { return 1; }
+    var i = n;
+    while i > 0 {
+        i = i - 1;
+        if a[i] < b[i] { return -1; }
+        if a[i] > b[i] { return 1; }
+    }
+    return 0;
+}
+
+// Valid only when a >= b; the high zero words are then trimmed.
+fn subtract(a: []mut i64, n: i64, b: []i64, m: i64) i64 {
+    var borrow = 0;
+    var i = 0;
+    while i < n {
+        var t = a[i] - borrow;
+        if i < m { t = t - b[i]; }
+        borrow = t < 0;
+        a[i] = t & (self::BASE - 1);
+        i = i + 1;
+    }
+    while i > 0 && a[i - 1] == 0 { i = i - 1; }
+    return i;
+}
+
+fn pack_bits(hi: u64, lo: u64) self::Parsed {
+    return self::Parsed { status: 0, hi: hi, lo: lo };
+}
+
+fn error(status: i64) self::Parsed {
+    return self::Parsed { status: status, hi: 0, lo: 0 };
+}
+
+fn digit(ch: u8) i64 { return ch >= 48 && ch <= 57; }
+
+// The rational a/b must be positive. Normalize it once, then round on the
+// true binary128 grid, including the constant subnormal quantum 2^-16494.
+fn finish(a: []mut i64, an: i64, b: []mut i64, bn: i64, scale: i64, sign: u64) self::Parsed {
+    var n = an;
+    var m = bn;
+    var e = self::bit_length(a, n) - self::bit_length(b, m);
+    if e < 0 { n = self::shift(a, n, -e); }
+    else if e > 0 { m = self::shift(b, m, e); }
+    if self::compare(a, n, b, m) < 0 {
+        n = self::multiply_add(a, n, 2, 0);
+        e = e - 1;
+    }
+    e = e + scale;
+    if e > 16383 { return self::pack_bits(sign | 9223090561878065152, 0); }
+    if e < -16495 { return self::pack_bits(sign, 0); }
+    if e == -16495 {
+        // q = 0, and a/b >= 1 means at or above the half-ulp boundary.
+        return self::pack_bits(sign, self::compare(a, n, b, m) > 0);
+    }
+    var out_exp = e + 16383;
+    var bits = 112;
+    if e < -16382 {
+        out_exp = 0;
+        bits = e + 16494;
+    }
+    n = self::subtract(a, n, b, m);
+    var lo: u64 = 1;
+    var hi: u64 = 0;
+    let high_bit: u64 = 1 << 63;
+    while bits > 0 {
+        n = self::multiply_add(a, n, 2, 0);
+        var next: u64 = 0;
+        if self::compare(a, n, b, m) >= 0 {
+            n = self::subtract(a, n, b, m);
+            next = 1;
+        }
+        hi = (hi << 1) | ((lo & high_bit) != 0);
+        lo = (lo << 1) | next;
+        bits = bits - 1;
+    }
+    let doubled = self::multiply_add(a, n, 2, 0);
+    let tie = self::compare(a, doubled, b, m);
+    if tie > 0 || (tie == 0 && (lo & 1) != 0) {
+        lo = lo + 1;
+        if lo == 0 { hi = hi + 1; }
+    }
+    if hi >= 562949953421312 || (out_exp == 0 && hi == 281474976710656) {
+        out_exp = out_exp + 1;
+        hi = 0;
+    }
+    return self::pack_bits(sign | (out_exp << 48) | (hi & 281474976710655), lo);
+}
+
+// Grammar: [+-]? (digits[.digits?]? | .digits) ([eE][+-]?digits)?
+// Status 0 means bits are valid (including signed underflow/overflow); -1
+// means malformed input; -2 means the input exceeds the byte limit.
+pub fn parse(text: scoped []u8) self::Parsed {
+    let size = len(text);
+    if size > self::LIMIT { return self::error(-2); }
+    if size == 0 { return self::error(-1); }
+    var i = 0;
+    var sign: u64 = 0;
+    if text[0] == 45 || text[0] == 43 {
+        if text[0] == 45 { sign = 1 << 63; }
+        i = 1;
+    }
+    var a: [self::LIMBS]i64 = [];
+    var b: [self::LIMBS]i64 = [];
+    var n = 0;
+    var digits = 0;
+    var sig = 0;
+    var frac = 0;
+    var after_dot = 0;
+    while i < size {
+        let ch = text[i];
+        if ch == 46 && !after_dot {
+            after_dot = 1;
+        } else if self::digit(ch) {
+            digits = digits + 1;
+            frac = frac + after_dot;
+            if sig != 0 || ch != 48 {
+                sig = sig + 1;
+                n = self::multiply_add(view_mut(a), n, 10, ch - 48);
+            }
+        } else { break; }
+        i = i + 1;
+    }
+    if digits == 0 { return self::error(-1); }
+    var scale = 0;
+    if i < size && (text[i] == 69 || text[i] == 101) {
+        i = i + 1;
+        var neg = 0;
+        if i < size && (text[i] == 43 || text[i] == 45) {
+            neg = text[i] == 45;
+            i = i + 1;
+        }
+        if i == size || !self::digit(text[i]) { return self::error(-1); }
+        while i < size && self::digit(text[i]) {
+            if scale < self::EXP_CAP {
+                scale = scale * 10 + (text[i] - 48);
+                if scale > self::EXP_CAP { scale = self::EXP_CAP; }
+            }
+            i = i + 1;
+        }
+        if neg { scale = -scale; }
+    }
+    if i != size { return self::error(-1); }
+    if n == 0 { return self::pack_bits(sign, 0); }
+    scale = scale - frac;
+    let order = sig - 1 + scale;
+    if order > 4932 { return self::pack_bits(sign | 9223090561878065152, 0); }
+    if order < -4966 { return self::pack_bits(sign, 0); }
+
+    // 10^scale = 5^scale * 2^scale. The binary power stays in the
+    // exponent; only the numerator or denominator needs decimal scaling.
+    b[0] = 1;
+    var m = 1;
+    var j = 0;
+    while j < scale {
+        n = self::multiply_add(view_mut(a), n, 5, 0);
+        j = j + 1;
+    }
+    j = 0;
+    while j < -scale {
+        m = self::multiply_add(view_mut(b), m, 5, 0);
+        j = j + 1;
+    }
+    return self::finish(view_mut(a), n, view_mut(b), m, scale, sign);
+}
+
+/// Return the parsed binary128 number. A nonzero parse status traps.
+/// Untrusted input should use parse and check its status before calling value.
+pub fn value(parsed: self::Parsed) f128 {
+    if parsed.status == -2 { panic("f128 decimal input exceeds 12000 bytes"); }
+    if parsed.status != 0 { panic("invalid f128 decimal text"); }
+    return f128_from_bits(parsed.hi, parsed.lo);
+}
+
+/// Parse ASCII decimal directly to f128, with no intermediate binary64.
+/// Intended for known-valid text; malformed or oversized text traps.
+pub fn from_text(text: scoped []u8) f128 {
+    return self::value(self::parse(text));
+}

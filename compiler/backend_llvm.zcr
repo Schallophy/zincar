@@ -886,6 +886,7 @@ fn ll_c_ty(g, tc) {
     else if (c_ptr(tc)) { bo(g, "ptr"); }
     else if (tc == C_F32) { bo(g, "float"); }
     else if (tc == C_F64) { bo(g, "double"); }
+    else if (tc == LANG_F128) { bo(g, "fp128"); }
     else { bo_num(g, "i", c_bits(tc)); }
 }
 
@@ -893,8 +894,7 @@ fn ll_c_extend(g, tc) {
     if (is_windows(get64(g))) { return 0; }
     let bits = c_bits(tc);
     if (bits == 8 || bits == 16) {
-        if (c_signed(tc)) { bo(g, "signext "); }
-        else { bo(g, "zeroext "); }
+        bo(g, tsel(c_signed(tc), "signext ", "zeroext "));
     }
 }
 
@@ -926,24 +926,61 @@ fn ll_c_float_part(g, prefix, i) {
 fn ll_c_float_convert(g, tc, to_float, src, dst, i) {
     if (tc == C_F32) {
         ll_c_float_part(g, "  %fb", i);
-        if (to_float) { bo(g, " = trunc i64 "); }
-        else { bo(g, " = bitcast float "); }
+        bo(g, tsel(to_float, " = trunc i64 ", " = bitcast float "));
         ll_c_float_part(g, src, i); bo(g, " to i32\n");
         ll_c_float_part(g, dst, i);
-        if (to_float) { bo(g, " = bitcast i32 "); }
-        else { bo(g, " = zext i32 "); }
+        bo(g, tsel(to_float, " = bitcast i32 ", " = zext i32 "));
         ll_c_float_part(g, "%fb", i);
-        if (to_float) { bo(g, " to float\n"); }
-        else { bo(g, " to i64\n"); }
+        bo(g, tsel(to_float, " to float\n", " to i64\n"));
         return 0;
     }
     ll_c_float_part(g, dst, i);
-    if (to_float) { bo(g, " = bitcast i64 "); }
-    else { bo(g, " = bitcast double "); }
+    bo(g, tsel(to_float, " = bitcast i64 ", " = bitcast double "));
     ll_c_float_part(g, src, i);
-    if (to_float) { bo(g, " to double\n"); }
-    else { bo(g, " to i64\n"); }
+    bo(g, tsel(to_float, " to double\n", " to i64\n"));
     return 0;
+}
+
+// Zincar slots store high then low; Linux x86-64 fp128 bits are
+// little endian. Swap the i128 halves explicitly and never perform a
+// host float conversion. External stack/register assignment is LLVM's
+// ordinary SysV fp128 rule, not Zincar's private pointer convention.
+fn ll_c_quad_swap(g, input, i) {
+    ll_c_float_part(g, "  %qh", i); bo(g, " = lshr i128 ");
+    ll_c_float_part(g, input, i); bo(g, ", 64\n");
+    ll_c_float_part(g, "  %ql", i); bo(g, " = shl i128 ");
+    ll_c_float_part(g, input, i); bo(g, ", 64\n");
+    ll_c_float_part(g, "  %qs", i); bo(g, " = or i128 ");
+    ll_c_float_part(g, "%qh", i); bo(g, ", ");
+    ll_c_float_part(g, "%ql", i); bo(g, "\n");
+}
+
+fn ll_c_quad_load(g, slot, out, i) {
+    ll_c_float_part(g, "  %qi", i); bo(g, " = load i128, ptr ");
+    ll_c_float_part(g, slot, i); bo(g, ", align 8\n");
+    ll_c_quad_swap(g, "%qi", i);
+    ll_c_float_part(g, out, i); bo(g, " = bitcast i128 ");
+    ll_c_float_part(g, "%qs", i); bo(g, " to fp128\n");
+}
+
+fn ll_c_quad_store(g, input, slot, i) {
+    ll_c_float_part(g, "  %qi", i); bo(g, " = bitcast fp128 ");
+    ll_c_float_part(g, input, i); bo(g, " to i128\n");
+    ll_c_quad_swap(g, "%qi", i);
+    bo(g, "  store i128 "); ll_c_float_part(g, "%qs", i);
+    bo(g, ", ptr "); ll_c_float_part(g, slot, i); bo(g, ", align 8\n");
+}
+
+fn ll_c_quad_arg(g, imported, i) {
+    ll_c_float_part(g, "  %qp", i);
+    if (imported) {
+        bo_num(g, " = inttoptr i64 %c", i); bo(g, " to ptr\n");
+        return ll_c_quad_load(g, "%qp", "  %n", i);
+    }
+    bo(g, " = alloca i128, align 16\n");
+    ll_c_quad_store(g, "%c", "%qp", i);
+    bo_num(g, "  %n", i); bo_num(g, " = ptrtoint ptr %qp", i);
+    bo(g, " to i64\n");
 }
 
 fn ll_c_func_open(g, h) {
@@ -959,20 +996,27 @@ fn ll_c_wrappers(g, h, imported) {
         let arity = get64(d + 16);
         let rt = c_ret(d);
         let rb = c_bits(rt);
+        let quad_ret = rt == LANG_F128;
         if (imported) {
             bo(g, "declare "); ll_c_signature(g, d, 1); bo(g, "\n");
             bo(g, "define internal i64 "); ll_fname(g, h, sym); bo(g, "(");
+            if (quad_ret) { bo(g, "i64 %qp"); }
             for (var i = 0; i < arity; i = i + 1) {
-                if (i) { bo(g, ", "); }
+                if (i | quad_ret) { bo(g, ", "); }
                 bo_num(g, "i64 %c", i);
             }
             bo(g, ")"); ll_c_func_open(g, h);
         } else {
             bo(g, "define "); ll_c_signature(g, d, 0); ll_c_func_open(g, h);
+            if (quad_ret) {
+                bo(g, "  %qp = alloca i128, align 16\n  %qr = ptrtoint ptr %qp to i64\n");
+            }
         }
         for (var i = 0; i < arity; i = i + 1) {
             let tc = c_param(d, i);
-            if (c_float(tc)) {
+            if (tc == LANG_F128) {
+                ll_c_quad_arg(g, imported, i);
+            } else if (c_float(tc)) {
                 ll_c_float_convert(g, tc, imported, "%c", "  %n", i);
             } else if (c_bits(tc) != 64) {
                 bo_num(g, "  %n", i); bo(g, " = ");
@@ -982,7 +1026,7 @@ fn ll_c_wrappers(g, h, imported) {
                 } else if (imported) {
                     bo_num(g, "trunc i64 %c", i); bo(g, " to "); ll_c_ty(g, tc);
                 } else {
-                    if (c_signed(tc)) { bo(g, "sext "); } else { bo(g, "zext "); }
+                    bo(g, tsel(c_signed(tc), "sext ", "zext "));
                     ll_c_ty(g, tc); bo_num(g, " %c", i); bo(g, " to i64");
                 }
                 bo(g, "\n");
@@ -993,18 +1037,27 @@ fn ll_c_wrappers(g, h, imported) {
         if (imported) { bo(g, "call "); if (ll_target(h) == TGT_ARM) { ll_c_extend(g, rt); } ll_c_ty(g, rt); bo(g, " "); ll_name(g, sym); }
         else { bo(g, "call i64 "); ll_fname(g, h, sym); }
         bo(g, "(");
+        if (!imported && quad_ret) { bo(g, "i64 %qr"); }
         for (var i = 0; i < arity; i = i + 1) {
-            if (i) { bo(g, ", "); }
+            if (i | (!imported & quad_ret)) { bo(g, ", "); }
             let tc = c_param(d, i);
             if (imported) { ll_c_ty(g, tc); bo(g, " "); ll_c_extend(g, tc); }
             else { bo(g, "i64 "); }
-            if (c_bits(tc) == 64) { bo(g, "%c"); } else { bo(g, "%n"); }
+            bo(g, tsel(c_bits(tc) == 64, "%c", "%n"));
             bon(g, i);
         }
         bo(g, ")\n");
         if (rt == C_VOID) {
-            if (imported) { bo(g, "  ret i64 0\n"); }
-            else { bo(g, "  ret void\n"); }
+            bo(g, tsel(imported, "  ret i64 0\n", "  ret void\n"));
+        } else if (quad_ret) {
+            if (imported) {
+                bo(g, "  %qd = inttoptr i64 %qp to ptr\n");
+                ll_c_quad_store(g, "%r", "%qd", -1);
+                bo(g, "  ret i64 0\n");
+            } else {
+                ll_c_quad_load(g, "%qp", "  %qv", -1);
+                bo(g, "  ret fp128 %qv\n");
+            }
         } else if (c_float(rt)) {
             ll_c_float_convert(g, rt, !imported, "%r", "  %v", -1);
             if (imported) { bo(g, "  ret i64 %v\n"); }
@@ -1016,7 +1069,7 @@ fn ll_c_wrappers(g, h, imported) {
         } else if (rb == 64) {
             bo(g, "  ret i64 %r\n");
         } else if (imported) {
-            if (c_signed(rt)) { bo(g, "  %v = sext "); } else { bo(g, "  %v = zext "); }
+            bo(g, tsel(c_signed(rt), "  %v = sext ", "  %v = zext "));
             ll_c_ty(g, rt); bo(g, " %r to i64\n  ret i64 %v\n");
         } else {
             bo(g, "  %v = trunc i64 %r to "); ll_c_ty(g, rt);

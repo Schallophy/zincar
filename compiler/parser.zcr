@@ -41,6 +41,7 @@
 // structure that does not need to know the count in advance. The price is that getting the n-th child means walking; a syntax tree does not need random access.
 
 include "lex.zcr";
+include "quad-literal.zcr";
 include "abi_types.zcr";
 
 // The node kinds. This table is the one source of truth, and the order of the names in the dump corresponds to it one-to-one.
@@ -731,6 +732,12 @@ fn parse_type(p) {
         w_tok(p);
         perr_end();
     }
+    if (tk_is_text(t, "f128")) {
+        if (depth) { param_error(p, t, "f128 pointer types are not supported"); }
+        put64(get64(p + 120) + 48, 1);
+        adv(p);
+        return LANG_F128;
+    }
     if (!depth && tk_is_text(t, "f64") && !type_base_here(p, t)) {
         adv(p);
         return LANG_F64;
@@ -754,6 +761,18 @@ fn parse_type(p) {
 // The annotation supplies the type and the binding owns the storage.
 // [] fills all elements with zero; [x, y, ...] gives every element in order.
 fn parse_initializer(p, ann) {
+    if (ann == LANG_F128) {
+        let t = tk(p, 0);
+        if (tk_kind(t) == TK_DECIMAL) { return parse_quad_literal(p, t); }
+        let next = tk(p, 1);
+        if (at_op(p, "-") && tk_kind(next) == TK_DECIMAL) {
+            adv(p);
+            let n = parse_quad_literal(p, next);
+            put64(n + 48, get64(n + 48) ^ (1 << 63));
+            return n;
+        }
+    }
+
     if (at_op(p, "[") == 0) { return parse_expr(p); }
     let t = adv(p);
     if (is_named(ann) || (ann & 256) == 0 || (ann >> 9) == 0) {
@@ -1356,12 +1375,12 @@ fn bin_prec(p) {
     if (tk_is_text(t, "|"))  { return 3; }
     if (tk_is_text(t, "^"))  { return 4; }
     if (tk_is_text(t, "&"))  { return 5; }
-    if (tk_is_text(t, "==") || tk_is_text(t, "!=")) { return 6; }
-    if (tk_is_text(t, "<") || tk_is_text(t, "<=")
-        || tk_is_text(t, ">") || tk_is_text(t, ">=")) { return 7; }
-    if (tk_is_text(t, "<<") || tk_is_text(t, ">>")) { return 8; }
-    if (tk_is_text(t, "+") || tk_is_text(t, "-")) { return 9; }
-    if (tk_is_text(t, "*") || tk_is_text(t, "/") || tk_is_text(t, "%")) { return 10; }
+    if (tk_is_text(t, "==") | tk_is_text(t, "!=")) { return 6; }
+    if (tk_is_text(t, "<") | tk_is_text(t, "<=")
+        | tk_is_text(t, ">") | tk_is_text(t, ">=")) { return 7; }
+    if (tk_is_text(t, "<<") | tk_is_text(t, ">>")) { return 8; }
+    if (tk_is_text(t, "+") | tk_is_text(t, "-")) { return 9; }
+    if (tk_is_text(t, "*") | tk_is_text(t, "/") | tk_is_text(t, "%")) { return 10; }
     return 0;
 }
 
@@ -1410,6 +1429,23 @@ fn parse_bin(p, minp, bare_cond) {
             k = k + 1;
         }
         nd_child(prev, parse_primary(p, bare_cond));
+    }
+
+    while (!line_end(p) && ((tk_kind(tk(p, 0)) == 3) & tk_is_text(tk(p, 0), "as"))) {
+        let t = adv(p);
+        let to = adv(p);
+        let quad = tk_is_text(to, "f128");
+        if ((tk_kind(to) != 3) | !(quad | tk_is_text(to, "f64"))) {
+            param_error(p, to, "explicit as conversion supports f128 or f64; use checked helpers for integers");
+        }
+        put64(get64(p + 120) + 48, 1);
+        let cast = nd_new(p, 18);
+        put64(cast + 8, tk_line(t));
+        var spelling = "@cast.f64";
+        if (quad) { spelling = "@cast.f128"; }
+        nd_set_name(cast, spelling, 9 + quad);
+        nd_child(cast, node);
+        node = cast;
     }
 
     while (1) {
@@ -1482,6 +1518,15 @@ fn parse_record_value(p, t, tc) {
     return value;
 }
 
+const AST_F128_LITERAL = 55;
+
+fn parse_quad_literal(p, t) {
+    put64(get64(p + 120) + 48, 1);
+    adv(p);
+    let n = named_node(p, AST_F128_LITERAL, t);
+    return ql_decode(tk_ptr(t), tk_len(t), n);
+}
+
 fn parse_primary(p, bare_cond) {
     let t = tk(p, 0);
     let k = tk_kind(t);
@@ -1493,6 +1538,10 @@ fn parse_primary(p, bare_cond) {
         put64(n + 8, tk_line(t));
         put64(n + 48, tk_val(t));
         base = n;
+    } else if (k == TK_F128) {
+        base = parse_quad_literal(p, t);
+    } else if (k == TK_DECIMAL) {
+        param_error(p, t, "a decimal literal needs an explicit f128 suffix or f128 binding annotation");
     } else if (k == 2) {                           // string
         adv(p);
         let n = nd_new(p, 14);
@@ -1525,6 +1574,9 @@ fn parse_primary(p, bare_cond) {
         } else if (kind == 39 || at_op(p, "(")) {
             need_op(p, "(", "(arguments)");
             let call = nd_new(p, kind);
+            if (tk_len(name) == 14 && tk_is_text(name, "f128_from_bits")) {
+                put64(get64(p + 120) + 48, 1);
+            }
             put64(call + 8, tk_line(t));
             put64(call + 48, tc);
             nd_set_name(call, tk_ptr(name), tk_len(name));
@@ -1686,7 +1738,7 @@ fn signature_type(p, binder) {
 // Only declaration-name tokens carry module visibility (set before compaction).
 fn enum_check_public_signature(p, f, tc) {
     if (get64(f + 48) != 2) { return 0; }
-    if (is_record(tc) && (get64(get64(p + 64) + (tc >> 8) * 32 + 16) & 1024)) {
+    if (is_record(tc) && tc != LANG_F128 && (get64(get64(p + 64) + (tc >> 8) * 32 + 16) & 1024)) {
         param_error(p, f, "public signature cannot expose a private record");
     }
     if (!enum_instance(tc)) { return 0; }
@@ -1726,7 +1778,7 @@ fn c_signature_type(p, binder, kind) {
         if (tk_is_text(t, "f64")) { adv(p); return C_F64; }
     }
     let tc = signature_type(p, binder);
-    if (is_record(tc) && kind != 2) {
+    if (is_record(tc) && tc != LANG_F128 && kind != 2) {
         param_error(p, t, "C ABI does not accept record values");
     }
     return tc;
@@ -1791,7 +1843,7 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
         param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
     }
     if (borrow_mut) {
-        if (!is_record(code)) {
+        if (code == LANG_F128 || !is_record(code)) {
             param_error(p, pt, "mutable borrow parameters require a record value type");
         }
         if (decl_kind != 2 || uns != 0 || binder) {
@@ -1985,6 +2037,7 @@ fn parse_gvar(p) {
         adv(p);
         tcode = parse_type(p);
         if (tcode == LANG_F64) { param_error(p, nt, "f64 globals are not supported"); }
+        if (tcode == LANG_F128) { param_error(p, nt, "f128 globals are not supported"); }
     }
     need_op(p, "=", "(global variables must be initialized)");
     let v = parse_expr(p);
@@ -2033,6 +2086,7 @@ fn parse_struct(p) {
         need_op(p, ":", "(field type)");
         let tc = parse_type(p);
         if (tc == LANG_F64) { param_error(p, ft, "f64 fields are not supported"); }
+        if (tc == LANG_F128) { param_error(p, ft, "f128 fields are not supported"); }
         no_enum(p, ft, tc);
         if (is_record(tc)) {
             let child = tc >> 8;
@@ -2294,6 +2348,7 @@ fn dump_type(p, code) {
     if (code == OWNED_TEXT_RESULT) { ob(p, "Text"); return 0; }
     if (code == OWNED_BYTES_RESULT) { ob(p, "owned_bytes"); return 0; }
     if (code == LANG_F64) { ob(p, "f64"); return 0; }
+    if (code == LANG_F128) { ob(p, "f128"); return 0; }
     if (is_named(code)) {
         var depth = (code >> 4) & 15;
         while (depth > 0) { ob(p, "*"); depth = depth - 1; }
@@ -2437,6 +2492,9 @@ fn ast_dump(p, n, nl) {
     } else if (k == 13) {
         ob(p, "int ");
         onum(p, get64(n + 48));
+    } else if (k == AST_F128_LITERAL) {
+        ob(p, "f128-literal ");
+        onb(p, get64(n + 16), get64(n + 24));
     } else if (k == 14) {
         ob(p, "str ");
         onum(p, get64(n + 48));

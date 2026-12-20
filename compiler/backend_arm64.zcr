@@ -236,56 +236,32 @@ fn am_svd(g, dst, reg) {
 // This section is only reached from `am_inst_rg`; the default path (`am_inst`) does not pass through a single byte of it.
 
 fn am_callee_rname(k) {
-    if (k == 0) { return "x19"; }
-    if (k == 1) { return "x20"; }
-    if (k == 2) { return "x21"; }
-    if (k == 3) { return "x22"; }
-    if (k == 4) { return "x23"; }
-    if (k == 5) { return "x24"; }
-    if (k == 6) { return "x25"; }
-    if (k == 7) { return "x26"; }
-    return "x27";
+    let cells = "x19\x00x20\x00x21\x00x22\x00x23\x00x24\x00x25\x00x26\x00x27\x00";
+    var index = k;
+    if ((index < 0) | (index >= 8)) { index = 8; }
+    return cells + index * 4;
 }
 
-// Pool number → register name. When g+112 == 1 it is the leaf pool (all caller-saved); otherwise the non-leaf pool:
-// 0..8 are callee-saved x19..x27, 9..16 are caller-saved x8,x10..x16.
+// Pool number to register name: leaf uses the caller pool directly;
+// non-leaf numbers 0..8 are callee-saved, and 9..16 are caller-saved.
 fn am_rname(g, k) {
-    if (get64(g + 112) == 1) {
-        if (k == 0) { return "x8"; }
-        if (k == 1) { return "x10"; }
-        if (k == 2) { return "x11"; }
-        if (k == 3) { return "x12"; }
-        if (k == 4) { return "x13"; }
-        if (k == 5) { return "x14"; }
-        if (k == 6) { return "x15"; }
-        return "x16";
-    }
-    if (k < 9) {
-        return am_callee_rname(k);
-    }
+    if (get64(g + 112) == 1) { return am_leaf_rname(k); }
+    if (k < 9) { return am_callee_rname(k); }
     return am_leaf_rname(k - 9);
 }
 
 fn am_leaf_rname(k) {
-    if (k == 0) { return "x8"; }
-    if (k == 1) { return "x10"; }
-    if (k == 2) { return "x11"; }
-    if (k == 3) { return "x12"; }
-    if (k == 4) { return "x13"; }
-    if (k == 5) { return "x14"; }
-    if (k == 6) { return "x15"; }
-    return "x16";
+    let cells = "x8\x00\x00x10\x00x11\x00x12\x00x13\x00x14\x00x15\x00x16\x00";
+    var index = k;
+    if ((index < 0) | (index >= 7)) { index = 7; }
+    return cells + index * 4;
 }
 
 fn am_rwname(k) {
-    if (k == 0) { return "w8"; }
-    if (k == 1) { return "w10"; }
-    if (k == 2) { return "w11"; }
-    if (k == 3) { return "w12"; }
-    if (k == 4) { return "w13"; }
-    if (k == 5) { return "w14"; }
-    if (k == 6) { return "w15"; }
-    return "w16";
+    let cells = "w8\x00\x00w10\x00w11\x00w12\x00w13\x00w14\x00w15\x00w16\x00";
+    var index = k;
+    if ((index < 0) | (index >= 7)) { index = 7; }
+    return cells + index * 4;
 }
 
 // 64-bit register name → 32-bit name. Covers the x0/x1 used for spilled values and every register in both pools.

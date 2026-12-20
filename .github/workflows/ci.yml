@@ -401,6 +401,131 @@ jobs:
           ZINCAR_INTEL_COLD_MANIFEST: ${{ steps.intel-cold-proof.outputs.manifest_sha256 }}
         run: python -I -B tests/ci_intel_reuse.py strict
 
+      # The primary ARM Mac and Windows acceptance tests own disposable
+      # install roots. Linux and Intel already retain installed-source.
+      - name: Check out an owned binary128 install tree
+        if: env.CI_TARGET == 'macos-aarch64' || env.CI_TARGET == 'windows-x86_64'
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: numeric-source
+          persist-credentials: false
+
+      - name: Install the exact source revision for binary128 validation
+        if: env.CI_TARGET == 'macos-aarch64' || env.CI_TARGET == 'windows-x86_64'
+        working-directory: numeric-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test ! -e .build
+          start=$(date +%s)
+          python -I -B tools/bootstrap.py --install
+          printf 'Binary128 extra %s source install: %ss\n' "$CI_TARGET" "$(($(date +%s) - start))"
+
+      - name: Run installed binary128 native and JIT cases
+        if: runner.os != 'Windows'
+        working-directory: ${{ env.CI_TARGET == 'macos-aarch64' && 'numeric-source' || 'installed-source' }}
+        shell: bash
+        run: |
+          # Run from the chosen native installation root, not the workflow checkout.
+          set -eu
+          target=$CI_TARGET
+          case "$target" in
+              macos-aarch64)
+                  test -s .build/jit-tools.json
+                  test -x .build/zincar1.aarch64
+                  test -x .build/zincar-as.aarch64
+                  test -x .build/jitc.macos-aarch64
+                  test -x .build/jit_runner.macos-aarch64
+                  ;;
+              linux-x86_64)
+                  test -s .build/jit-linux-tools.json
+                  test -x .build/zincar1
+                  test -x .build/zincar-as
+                  ;;
+              macos-x86_64)
+                  test -x .build/zincar1.macos
+                  test -x .build/zincar-as.macos
+                  ;;
+              *) echo "Unsupported native matrix entry: $target" >&2; exit 2 ;;
+          esac
+          if [ -n "${GITHUB_SHA:-}" ]; then test "$(git rev-parse HEAD)" = "$GITHUB_SHA"; fi
+          test -x ./bin/zincar
+          work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/zincar-f128-ci.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          trap 'exit 1' HUP INT TERM
+          native=0
+          jit=0
+          while read -r mode case extra; do
+              test -z "$extra"
+              case "$case" in ''|*[!a-z0-9-]*) exit 2 ;; esac
+              case "$mode" in native|both) ;; *) exit 2 ;; esac
+              source="experiments/binary128/$case.zcr"
+              test -f "$source"
+              output="$work/$case"
+              printf 'binary128 %s native --safe --opt: %s\n' "$target" "$case"
+              ./bin/zincar build "$source" --safe --opt -o "$output"
+              test -x "$output"
+              "$output"
+              native=$((native + 1))
+              if [ "$mode" = both ]; then
+                  printf 'binary128 %s JIT --safe: %s\n' "$target" "$case"
+                  ./bin/zincar run "$source" --safe
+                  printf 'binary128 %s JIT --safe --opt: %s\n' "$target" "$case"
+                  ./bin/zincar run "$source" --safe --opt
+                  jit=$((jit + 2))
+              fi
+          done < tests/binary128-installed.cases
+          test "$native" -gt 0
+          test "$jit" -gt 0
+          printf 'BINARY128 INSTALLED PASS %s: %s native + %s JIT\n' "$target" "$native" "$jit"
+
+      - name: Run GCC conformance for direct Linux SysV binary128
+        if: env.CI_TARGET == 'linux-x86_64'
+        working-directory: installed-source
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/zincar-f128-cabi"
+          mkdir -p "$scratch"
+          fixture=experiments/binary128/abi-direct.zcr
+          host=experiments/binary128/abi-direct.c
+          for level in 0 2; do
+            flags=(--safe)
+            if [[ "$level" == 2 ]]; then flags+=(--opt); fi
+            ./bin/zincar emit-c-abi "$fixture" --target=linux-x86_64 --backend=llvm "${flags[@]}" > "$scratch/direct.ll"
+            clang -Wno-override-module "-O$level" -c "$scratch/direct.ll" -o "$scratch/direct.o"
+            for gcc_level in 0 2; do
+              gcc -std=gnu11 -Wall -Wextra -Werror "-O$gcc_level" -no-pie "$host" "$scratch/direct.o" -o "$scratch/direct"
+              "$scratch/direct"
+            done
+          done
+          for unsupported in macos-aarch64 windows-x86_64; do
+            if ./bin/zincar emit-c-abi "$fixture" "--target=$unsupported" --backend=llvm --safe > "$scratch/bad" 2> "$scratch/diagnostic"; then
+              exit 1
+            fi
+            test ! -s "$scratch/bad"
+            grep -F 'C f128 requires the Linux x86-64 LLVM backend' "$scratch/diagnostic"
+          done
+          if ./bin/zincar emit-c-abi "$fixture" --target=linux-x86_64 --safe > "$scratch/bad" 2> "$scratch/diagnostic"; then
+            exit 1
+          fi
+          test ! -s "$scratch/bad"
+          grep -F 'C f128 requires the Linux x86-64 LLVM backend' "$scratch/diagnostic"
+          printf '%s\n' 'extern "C" fn c_quad(q: f128) f128; export "C" fn bad(q: f128) f128 { return c_quad(q); }' > "$scratch/unsafe.zcr"
+          if ./bin/zincar emit-c-abi "$scratch/unsafe.zcr" --target=linux-x86_64 --backend=llvm --safe > "$scratch/bad" 2> "$scratch/diagnostic"; then
+            exit 1
+          fi
+          test ! -s "$scratch/bad"
+          grep -F 'requires an unsafe context' "$scratch/diagnostic"
+
+      - name: Run Windows installed binary128 native and JIT cases
+        if: env.CI_TARGET == 'windows-x86_64'
+        working-directory: numeric-source
+        shell: pwsh
+        run: ./tests/binary128-installed.ps1
+
       - name: Versions
         if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source

@@ -500,6 +500,7 @@ fn type_size(g, raw, line) {
     if (tc == 0) { g_fail(g, line, "sizeof requires a type"); }
     if (is_text_result(tc)) { g_fail(g, line, "Result<Text,E> has no public value layout"); }
     if (tc == LANG_F64) { fp_enable(g, line); return 8; }
+    if (tc == LANG_F128) { return 16; }
     if (tc_is_slice(tc)) { return 16; }             // (ptr, len)
     if (tc_is_arr(tc)) {                            // [N]T
         let ew = sizeof_base(tc & 15);
@@ -516,6 +517,7 @@ fn type_size(g, raw, line) {
 
 // Returns the field node; the offset is at +56, the type code at +48.
 fn field_of(g, c, p, n, line) {
+    if (c == LANG_F128) { g_fail(g, line, "f128 has no fields; use an explicit bit conversion"); }
     if (!is_record(c)) { require_unsafe(g, line, "struct member access"); }
     if ((c & 15) != 10) {
         g_fail_name(g, line, "", p, n, " can only be applied to *struct");
@@ -581,21 +583,61 @@ fn fp_expr(g, e) {
         return b && get64(b + 40) == LANG_F64;
     }
     if (k == 18) {
-        if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12)) { return 1; }
+        if (name_is(p, n, "f64_from_bits", 13) | name_is(p, n, "f64_from_i64", 12) | name_is(p, n, "@cast.f64", 9)) { return 1; }
         let sig = sig_slot(g, p, n);
         return sig && fn_ret(get64(sig + 48)) == LANG_F64;
     }
-    if (k != 16 && k != 17) { return 0; }
+    if ((k != 16) & (k != 17)) { return 0; }
     // These two AST node kinds have no payload in +48. Cache only
     // for the current lowering epoch; generic bodies can be revisited
     // with different binding types and must not inherit earlier results.
     let mark = (get64(g + 272) + 1) * 2;
     let saved = get64(e + 48);
-    if (saved == mark || saved == mark + 1) { return saved - mark; }
+    if ((saved == mark) | (saved == mark + 1)) { return saved - mark; }
     var result = 0;
     if (k == 17) { result = name_is(p, n, "-", 1) && fp_expr(g, n_kid(e, 0)); }
     else { result = fp_arithmetic(op_of(p, n)) && (fp_expr(g, n_kid(e, 0)) || fp_expr(g, n_kid(e, 1))); }
     put64(e + 48, mark + result);
+    return result;
+}
+
+fn quad_intrinsic(p, n) {
+    if (name_is(p, n, "f128_from_bits", 14)) { return 1; }
+    if (name_is(p, n, "f128_high_bits", 14)) { return 2; }
+    if (name_is(p, n, "f128_low_bits", 13)) { return 3; }
+    if (name_is(p, n, "@cast.f128", 10)) { return 4; }
+    if (name_is(p, n, "@cast.f64", 9)) { return 5; }
+    return 0;
+}
+
+// Set by parsed f128 types, literals and the raw-bit constructor. This only
+// enables type-directed lowering, not access to the canonical runtime.
+fn quad_present(g) { return n_extra(get64(g + 208)) & 1; }
+
+fn quad_expr(g, e) {
+    let k = n_kind(e);
+    if (k == AST_F128_LITERAL) { return 1; }
+    if (k == 15) {
+        let b = find_var(g, n_name(e), n_namelen(e));
+        return b && get64(b + 40) == LANG_F128;
+    }
+    if (k == 18) {
+        let name = n_name(e);
+        let size = n_namelen(e);
+        let q = quad_intrinsic(name, size);
+        if ((q == 1) | (q == 4)) { return 1; }
+        let sig = sig_slot(g, name, size);
+        return sig && fn_ret(get64(sig + 48)) == LANG_F128;
+    }
+    if ((k != 16) & (k != 17)) { return 0; }
+    let mark = (get64(g + 272) + 1) * 2;
+    let saved = n_blob(e);
+    if ((saved == mark) | (saved == mark + 1)) { return saved - mark; }
+    var result = 0;
+    let op = op_of(n_name(e), n_namelen(e));
+    if (k == 17) { result = op == 2 && quad_expr(g, n_child(e)); }
+    else { result = fp_arithmetic(op) && (quad_expr(g, n_child(e)) || quad_expr(g, n_kid(e, 1))); }
+    put64(e + 56, mark + result);
     return result;
 }
 
@@ -606,6 +648,8 @@ fn call_ret_type(g, e) {
     if (name_is(p, n, "__zcr_arg_text", 14)) { return STR_TYPE; }
     if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12)) { return LANG_F64; }
     if (name_is(p, n, "f64_to_bits", 11)) { return 8; }
+    let quad = quad_intrinsic(p, n);
+    if (quad) { return b2(quad == 5, LANG_F64, b2((quad == 1) | (quad == 4), LANG_F128, 8)); }
     if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "len", 3)) { return 4; }                               // → i64
     if (name_is(p, n, "slice_copy", 10)) { return 4; }                       // → i64
@@ -630,6 +674,7 @@ fn call_ret_type(g, e) {
 // annotation each decide for themselves. Covers literals, variables, binary/unary, calls, subscripts and members.
 fn expr_type(g, e) {
     let k = n_kind(e);
+    if (k == AST_F128_LITERAL) { return LANG_F128; }
     if (k == AST_RECORD_VALUE) { return n_extra(e); }
     if (k == 39) { return concrete_type(n_extra(e), get64(g + 288)); }
     if (k == 13) { return 4; }              // integer → i64
@@ -649,10 +694,13 @@ fn expr_type(g, e) {
             let lb = n_kid(e, 1);
             if (n_kind(la) == 14 && n_kind(lb) == 14) { return STR_TYPE; }  // folded string
         }
+        if (quad_present(g) && quad_expr(g, e)) { return LANG_F128; }
         if (fp_expr(g, e)) { return LANG_F64; }
         return 4;
     }
     if (k == 17) {
+        if (n_kind(n_child(e)) == AST_F128_LITERAL && name_is(n_name(e), n_namelen(e), "-", 1)) { return LANG_F128; }
+        if (quad_present(g) && quad_expr(g, e)) { return LANG_F128; }
         if (fp_expr(g, e)) {
             return LANG_F64;
         }
@@ -1097,7 +1145,7 @@ fn check_bound_expr(g, x) {
         }
         return 0;
     }
-    if (k != 16 && k != 17) {
+    if ((k != 16) & (k != 17)) {
         g_fail(g, n_line(x), "array length must be a constant expression");
     }
     var arg = n_child(x);
@@ -2002,21 +2050,21 @@ fn prepend_label(g, sym) {
 // ---------------------------------------------------------------------------
 
 fn op_of(p, n) {
-    if (name_is(p, n, "+", 1))  { return 1; }
-    if (name_is(p, n, "-", 1))  { return 2; }
-    if (name_is(p, n, "*", 1))  { return 3; }
-    if (name_is(p, n, "/", 1))  { return 4; }
-    if (name_is(p, n, "%", 1))  { return 5; }
-    if (name_is(p, n, "&", 1))  { return 6; }
-    if (name_is(p, n, "|", 1))  { return 7; }
-    if (name_is(p, n, "^", 1))  { return 8; }
-    if (name_is(p, n, "<<", 2)) { return 9; }
-    if (name_is(p, n, ">>", 2)) { return 10; }
-    if (name_is(p, n, "<", 1))  { return 11; }
-    if (name_is(p, n, "<=", 2)) { return 12; }
-    if (name_is(p, n, ">", 1))  { return 13; }
-    if (name_is(p, n, ">=", 2)) { return 14; }
-    if (name_is(p, n, "==", 2)) { return 15; }
+    if (n == 1) {
+        let c = get8(p);
+        let names = "+-*/%&|^<>";
+        let codes = "\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0d";
+        for (var i = 0; i < 10; i = i + 1) {
+            if (get8(names + i) == c) { return get8(codes + i); }
+        }
+    } else if (n == 2) {
+        let packed = get8(p) | (get8(p + 1) << 8);
+        if (packed == 15420) { return 9; }   // <<
+        if (packed == 15934) { return 10; }  // >>
+        if (packed == 15676) { return 12; }  // <=
+        if (packed == 15678) { return 14; }  // >=
+        if (packed == 15677) { return 15; }  // ==
+    }
     return 16;
 }
 
@@ -2028,11 +2076,13 @@ fn op_of(p, n) {
 // plus bit 0 for raw (requires unsafe) and bit 1 for no return value.
 // IR validation and backend lowering remain independently implemented.
 fn builtin_meta(p, n) {
-    if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12) ||
-        name_is(p, n, "f64_to_bits", 11) || name_is(p, n, "i64_from_f64", 12)) { return 4; }
-    if (name_is(p, n, "argv_view", 9) || name_is(p, n, "str_view", 8) ||
+    let quad = quad_intrinsic(p, n);
+    if (quad) { return b2(quad == 1, 8, 4); }
+    if (name_is(p, n, "f64_from_bits", 13) | name_is(p, n, "f64_from_i64", 12) |
+        name_is(p, n, "f64_to_bits", 11) | name_is(p, n, "i64_from_f64", 12)) { return 4; }
+    if (name_is(p, n, "argv_view", 9) | name_is(p, n, "str_view", 8) |
         name_is(p, n, "__zcr_arg_text", 14)) { return 4; }
-    if (name_is(p, n, "__zcr_args_snapshot", 19) ||
+    if (name_is(p, n, "__zcr_args_snapshot", 19) |
         name_is(p, n, "__zcr_hosted_envp", 17)) { return 1; }
     if (name_is(p, n, "panic", 5)) { return 6; }
     if (name_is(p, n, "len", 3)) { return 4; }
@@ -2235,7 +2285,7 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
         } else if (is_record(n_extra(pn))) {
             reject_borrow_copy(g, a, n_line(a));
             let tc = n_extra(pn);
-            let size = n_extra(record_decl(g, tc, n_line(a)));
+            let size = record_bytes(g, tc, n_line(a));
             let src = gen_record(g, a, tc);
             let snapshot = record_slot(g, size);
             copy_record(g, snapshot, src, size);
@@ -2317,6 +2367,9 @@ fn gen_call_sret_at(g, e, line, slot) {
         g_done(" were provided");
     }
     let fnode = get64(sig + 48);
+    if (n_kind(fnode) == AST_C_IMPORT && !get64(g + 232)) {
+        g_fail(g, line, "external C calls require unsafe");
+    }
     let nslots = get64(sig + 24);
     let argv = gen_args_fn(g, e, fnode, nslots, slot);
     return emit_call(g, 0 - 1, get64(sig + 32), argv, nslots);
@@ -2993,12 +3046,12 @@ fn fp_intrinsic(g, e, p, n) {
     let from_bits = name_is(p, n, "f64_from_bits", 13);
     let from_i64 = name_is(p, n, "f64_from_i64", 12);
     let to_bits = name_is(p, n, "f64_to_bits", 11);
-    if (!from_bits && !from_i64 && !to_bits && !name_is(p, n, "i64_from_f64", 12)) { return 0; }
+    if (!(from_bits | from_i64 | to_bits | name_is(p, n, "i64_from_f64", 12))) { return 0; }
     let line = n_line(e);
     fp_enable(g, line);
     if (n_kids(e) != 1) { g_fail(g, line, "f64 conversion takes one argument"); }
     let a = n_kid(e, 0);
-    if (from_bits || from_i64) {
+    if (from_bits | from_i64) {
         let want = 4 + 4 * from_bits;
         if (expr_type(g, a) != want) { g_fail(g, line, "wrong integer type for f64 conversion"); }
         let v = gen_expr(g, a);
@@ -3102,6 +3155,13 @@ fn gen_call(g, e, want_dst) {
 
     if (discard_syntax(g, e)) { g_fail(g, line, "discard is only valid as an expression statement"); }
 
+    let quad = quad_intrinsic(p, n);
+    if ((quad == 1) | (quad == 4)) { g_fail(g, line, "f128 value needs a typed destination"); }
+    if (quad == 5) { return quad_cast(g, e, LANG_F64); }
+    if (quad) {
+        if (n_kids(e) != 1) { g_fail(g, line, "f128 bit extraction takes one argument"); }
+        return enum_word(g, gen_record(g, n_child(e), LANG_F128), (quad - 2) * 8);
+    }
     let fp = fp_intrinsic(g, e, p, n);
     if (fp) { return fp; }
     let ow = owner_op(p, n);
@@ -3211,6 +3271,7 @@ fn gen_call(g, e, want_dst) {
         g_fail(g, line, "external C calls require unsafe");
     }
     let rt = fn_ret(fnode);
+    if (rt == LANG_F128) { g_fail(g, line, "f128 value needs a typed destination"); }
     if (owned_result_tag(rt) != 0) { g_fail(g, line, "bind an owned byte result with let name = call(...)"); }
     if (is_text_result(rt)) { g_fail(g, line, "consume Result<Text,E> with let name = call(...)?"); }
     if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
@@ -3668,6 +3729,9 @@ fn gen_expr(g, e) {
     if (k == 16) {                       // binary
         let fa = n_kid(e, 0);
         let fb = n_kid(e, 1);
+        if (quad_present(g) && (quad_expr(g, fa) || quad_expr(g, fb))) {
+            return quad_compare(g, e, fa, fb);
+        }
         if (fp_expr(g, fa) || fp_expr(g, fb)) {
             let op = op_of(n_name(e), n_namelen(e));
             if (op < 11 || (op == 16 && !name_is(n_name(e), n_namelen(e), "!=", 2))) {
@@ -3948,10 +4012,10 @@ fn gen_binding(g, s) {
 
     if (is_record(ann)) {
         reject_borrow_copy(g, init_expr, line);
-        let d = record_decl(g, ann, line);
+        let size = record_bytes(g, ann, line);
         let value = gen_record(g, init_expr, ann);
-        let slot = record_slot(g, n_extra(d));
-        copy_record(g, slot, value, n_extra(d));
+        let slot = record_slot(g, size);
+        copy_record(g, slot, value, size);
         declare(g, n_name(s), n_namelen(s), VT(slot), VN(slot), n_extra(s), ann, 0, 0);
         return 0;
     }
@@ -4092,7 +4156,7 @@ fn gen_assign(g, s) {
     if (dt == LANG_F64) { return emit_copy(g, get64(b + 24), gen_fp(g, e)); }
     if (is_record(dt)) {
         reject_borrow_copy(g, e, line);
-        let size = n_extra(record_decl(g, dt, line));
+        let size = record_bytes(g, dt, line);
         let src = gen_record(g, e, dt);
         return copy_record(g, vnew(g, get64(b + 16), get64(b + 24)), src, size);
     }
@@ -4460,6 +4524,11 @@ fn record_decl(g, tc, line) {
     return decl;
 }
 
+fn record_bytes(g, tc, line) {
+    if (tc == LANG_F128) { return 16; }
+    return n_extra(record_decl(g, tc, line));
+}
+
 fn record_slot(g, size) {
     let slot = new_tmp(g);
     emit_alloca(g, slot, size);
@@ -4505,15 +4574,172 @@ fn record_store(g, base, field, expr, line) {
     return 0;
 }
 
+fn quad_from_bits(g, e, line) {
+    if (n_kids(e) != 2) { g_fail(g, line, "f128_from_bits takes two u64 words"); }
+    let hi = n_child(e);
+    let lo = n_sib(hi);
+    if (expr_type(g, hi) != 8 || expr_type(g, lo) != 8) {
+        g_fail(g, line, "f128_from_bits requires u64 words");
+    }
+    let a = gen_expr(g, hi);
+    let b = gen_expr(g, lo);
+    let slot = record_slot(g, 16);
+    emit_store(g, slot, 0, a, 8);
+    emit_store(g, slot, 8, b, 8);
+    return slot;
+}
+
+fn quad_runtime(g, n, rt, source, line) {
+    let sig = sig_slot(g, n, zcr_strlen(n));
+    if (!sig) {
+        let prog = get64(g + 208);
+        let flags = n_extra(prog);
+        if (flags & 4) {
+            // The entire first IR pass is discarded before emission.
+            put64(prog + 48, flags | 2);
+            return str_new(GH(g), n, zcr_strlen(n));
+        }
+        g_fail(g, line, "canonical f128 runtime helper is unavailable");
+    }
+    let decl = get64(sig + 48);
+    let argc = 1 + (source == 0);
+    if ((n_kind(decl) != 2) | (get64(sig + 40) != 0) | (fn_ret(decl) != rt) |
+        (get64(sig + 16) != argc) | (get64(sig + 24) != argc + (rt == LANG_F128))) {
+        g_fail(g, line, "invalid standard binary128 runtime signature");
+    }
+    let a = n_child(decl);
+    let b = b2(source == 0, n_sib(a), a);
+    if ((n_extra(a) != b2(source, source, LANG_F128)) | (n_extra(b) != n_extra(a)) | n_blob(a) | n_blob(b)) {
+        g_fail(g, line, "invalid standard binary128 runtime parameters");
+    }
+    return get64(sig + 32);
+}
+
+fn quad_cast(g, e, rt) {
+    let line = n_line(e);
+    let a = n_child(e);
+    if (n_kids(e) != 1) { g_fail(g, line, "floating conversion takes one argument"); }
+    let source = expr_type(g, a);
+    if (rt == LANG_F64) {
+        fp_enable(g, line);
+        if (source != LANG_F128) { g_fail(g, line, "f64 conversion requires f128"); }
+        let sym = quad_runtime(g, "std.binary128.to_f64_bits", 8, LANG_F128, line);
+        let args = vbump(g, 8);
+        put64(args, as_temp(g, gen_record(g, a, LANG_F128)));
+        let result = new_tmp(g);
+        emit_call(g, result, sym, args, 1);
+        return vnew(g, 1, result);
+    }
+    if (source == LANG_F128) { return gen_record(g, a, LANG_F128); }
+    // Compare the full source type code, not tc_base: the latter also
+    // matches pointers, arrays and views of integers. Bool is not numeric.
+    let boolean = (n_kind(a) == 13) & (n_blob(a) == 1);
+    if (boolean | (((source < 1) | (source > 8)) & (source != LANG_F64))) {
+        g_fail(g, line, "f128 conversion requires a scalar integer, f64 or f128");
+    }
+    let carrier = b2(source <= 4, 4, 8);
+    let name = b2(source == LANG_F64, "std.binary128.from_f64_bits",
+        b2(carrier == 4, "std.binary128.from_i64", "std.binary128.from_u64"));
+    let sym = quad_runtime(g, name, LANG_F128, carrier, line);
+    var av = 0;
+    if (source == LANG_F64) { av = gen_fp(g, a); }
+    else { av = narrow_int(g, source, gen_expr(g, a)); }
+    let slot = record_slot(g, 16);
+    let args = vbump(g, 16);
+    put64(args, as_temp(g, slot));
+    put64(args + 8, as_temp(g, av));
+    emit_call(g, -1, sym, args, 2);
+    return slot;
+}
+
+fn quad_args(g, av, bv, slot)
+ {
+    let base = vbump(g, 24);
+    if (slot) {
+        put64(base, as_temp(g, slot));
+        put64(base + 8, as_temp(g, av));
+        put64(base + 16, as_temp(g, bv));
+    } else {
+        put64(base, as_temp(g, av));
+        put64(base + 8, as_temp(g, bv));
+    }
+    return base;
+}
+
+fn quad_compare(g, e, a, b) {
+    let line = n_line(e);
+    let op = op_of(n_name(e), n_namelen(e));
+    if (op < 11 || (op == 16 && !name_is(n_name(e), n_namelen(e), "!=", 2))) {
+        g_fail(g, line, "f128 arithmetic needs a typed destination; only comparisons yield a scalar");
+    }
+    let sym = quad_runtime(g, "std.binary128.qcmp", 4, 0, line);
+    let av = gen_record(g, a, LANG_F128);
+    let bv = gen_record(g, b, LANG_F128);
+    let tmp = new_tmp(g);
+    emit_call(g, tmp, sym, quad_args(g, av, bv, 0), 2);
+    let c = vnew(g, 1, tmp);
+    let z = vnew(g, 0, 0);
+    if (op == 13) { return own_bin(g, 15, c, vnew(g, 0, 1)); }
+    if (op == 14) {
+        return own_bin(g, 6, own_bin(g, 14, c, z), own_bin(g, 12, c, vnew(g, 0, 1)));
+    }
+    return own_bin(g, op, c, z);
+}
+
+fn quad_arithmetic(g, e, line) {
+    if (n_kind(e) == 17) {
+        let a = gen_record(g, n_child(e), LANG_F128);
+        let out = record_slot(g, 16);
+        emit_store(g, out, 0, own_bin(g, 8, enum_word(g, a, 0), vnew(g, 0, 1 << 63)), 8);
+        emit_store(g, out, 8, enum_word(g, a, 8), 8);
+        return out;
+    }
+    let op = op_of(n_name(e), n_namelen(e));
+    var name = "std.binary128.qadd";
+    if (op == 2) { name = "std.binary128.qsub"; }
+    if (op == 3) { name = "std.binary128.qmul"; }
+    if (op == 4) { name = "std.binary128.qdiv"; }
+    let sym = quad_runtime(g, name, LANG_F128, 0, line);
+    let a = gen_record(g, n_child(e), LANG_F128);
+    let b = gen_record(g, n_kid(e, 1), LANG_F128);
+    let out = record_slot(g, 16);
+    emit_call(g, -1, sym, quad_args(g, a, b, out), 3);
+    return out;
+}
+
+fn quad_literal(g, e, neg) {
+    let out = record_slot(g, 16);
+    emit_store(g, out, 0, vnew(g, 0, n_extra(e) ^ (neg << 63)), 8);
+    emit_store(g, out, 8, vnew(g, 0, n_blob(e)), 8);
+    return out;
+}
+
 fn gen_record(g, e, tc) {
     let line = n_line(e);
-    if (expr_type(g, e) != tc) { g_fail(g, line, "record type mismatch"); }
+    if (expr_type(g, e) != tc) {
+        if (tc == LANG_F128) { g_fail(g, line, "expected f128"); }
+        g_fail(g, line, "record type mismatch");
+    }
+    if (n_kind(e) == AST_F128_LITERAL) { return quad_literal(g, e, 0); }
+    if (tc == LANG_F128 && n_kind(e) == 17 && n_kind(n_child(e)) == AST_F128_LITERAL) {
+        return quad_literal(g, n_child(e), 1);
+    }
+    if (tc == LANG_F128 && (n_kind(e) == 16 || n_kind(e) == 17)) {
+        return quad_arithmetic(g, e, line);
+    }
     if (n_kind(e) == 15) {
         let b = lookup(g, n_name(e), n_namelen(e), line);
         reject_active_borrow(g, b, line);
         return vnew(g, get64(b + 16), get64(b + 24));
     }
-    if (n_kind(e) == 18) { return gen_call_sret(g, e, line, n_extra(record_decl(g, tc, line))); }
+    if (n_kind(e) == 18) {
+        if (tc == LANG_F128) {
+            let q = quad_intrinsic(n_name(e), n_namelen(e));
+            if (q == 1) { return quad_from_bits(g, e, line); }
+            if (q == 4) { return quad_cast(g, e, tc); }
+        }
+        return gen_call_sret(g, e, line, record_bytes(g, tc, line));
+    }
     if (n_kind(e) == 24) {
         let parent = n_child(e);
         let pt = expr_type(g, parent);
@@ -4993,7 +5219,7 @@ fn gen_return(g, s) {
     if (c == 0 && get64(g + 288)) {
         g_fail(g, n_line(s), "a generic function must return a value");
     }
-    if (get64(g + 136)) {
+    if (get64(g + 136) && rt != LANG_F128) {
         if (c_float(rt)) { return c_return_float(g, c, rt, n_line(s)); }
         if (c_ptr(rt)) { return c_return_borrow(g, c, n_line(s)); }
         if (rt == C_VOID && c) { g_fail(g, n_line(s), "void C export cannot return a value"); }
@@ -5010,7 +5236,7 @@ fn gen_return(g, s) {
         if (!c) { g_fail(g, n_line(s), "missing record return value"); }
         reject_borrow_copy(g, c, n_line(s));
         let src = gen_record(g, c, rt);
-        copy_record(g, vnew(g, 2, 0), src, n_extra(record_decl(g, rt, n_line(s))));
+        copy_record(g, vnew(g, 2, 0), src, record_bytes(g, rt, n_line(s)));
         return route_return(g, vnew(g, 0, 0));
     }
     if (is_enum(rt)) {
@@ -5216,7 +5442,7 @@ fn safe_check_params(g, f) {
             if (tc_arr_len(t) != 0) {
                 g_fail(g, n_line(pn), "cannot take fixed array ownership as a parameter; use a view");
             }
-            if (!raw && checked && tc_depth(t) >= 1) { raw = pn; }
+            if ((!raw) & checked & (tc_depth(t) >= 1)) { raw = pn; }
         }
         pn = n_sib(pn);
     }
@@ -5238,12 +5464,15 @@ fn c_check_decl(g, f) {
         g_fail(g, n_line(f), "reserved C ABI name prefix: _ or zcr_");
     }
     let rt = fn_ret(f);
-    if (!c_int(rt) && rt != C_VOID && !c_ptr(rt) && !c_float(rt)) {
+    if (!(c_int(rt) | (rt == C_VOID) | c_ptr(rt) | c_float(rt) | (rt == LANG_F128))) {
         g_fail(g, n_line(f), "C ABI requires an explicit fixed-width integer or void result");
     }
+    var quad = rt == LANG_F128;
     var param = n_child(f);
     while (param != 0) {
-        if (!c_int(n_extra(param)) && !c_ptr(n_extra(param)) && !c_float(n_extra(param))) {
+        let tc = n_extra(param);
+        quad = quad | (tc == LANG_F128);
+        if (!(c_int(tc) | c_ptr(tc) | c_float(tc) | (tc == LANG_F128))) {
             g_fail(g, n_line(param), "C ABI requires explicit fixed-width integer or borrowed pointer parameters");
         }
         param = n_sib(param);
@@ -5251,6 +5480,9 @@ fn c_check_decl(g, f) {
     let sig = sig_slot(g, p, n);
     if (get64(sig + 16) > IR_ARGS_MAX) {
         g_fail(g, n_line(f), "C signature exceeds the IR argument limit");
+    }
+    if (quad & ((get64(GH(g) + 136) != TGT_LINUX) | (!backend_llvm_selected(GH(g))))) {
+        g_fail(g, n_line(f), "C f128 requires the Linux x86-64 LLVM backend");
     }
     let d = c_register(GH(g), get64(sig + 32), get64(sig + 16), n_kind(f) == AST_C_EXPORT, rt);
     param = n_child(f);
@@ -5301,10 +5533,10 @@ fn gen_program(g, prog) {
                     arg = n_sib(arg);
                 }
             }
-            if (is_record(fn_ret(f))) { record_decl(g, fn_ret(f), n_line(f)); }
+            if (is_record(fn_ret(f))) { record_bytes(g, fn_ret(f), n_line(f)); }
             var param = n_child(f);
             while (param != 0) {
-                if (is_record(n_extra(param))) { record_decl(g, n_extra(param), n_line(param)); }
+                if (is_record(n_extra(param))) { record_bytes(g, n_extra(param), n_line(param)); }
                 param = n_sib(param);
             }
             borrow_check_decl(g, f);
@@ -5441,10 +5673,12 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 296, 0);
     put64(g + BORROW_ENTRY, 0);
 
+    put64(prog + 48, n_extra(prog) | (measure & 4));
     gen_program(g, prog);
+    let missing = n_extra(prog) & 2;
     // Measure on the real lowering path, after every label has been reserved.
     // Do not print partial results if any earlier capacity/semantic check failed.
-    if (measure == 1) {
+    if ((measure & 3) == 1 && !missing) {
         zcr_putn(n); zcr_print(" - ");
         zcr_putn(get64(lh + 16)); zcr_print(" "); zcr_print("- ");
         zcr_putn(get64(p + 40)); zcr_print(" - ");
@@ -5452,5 +5686,5 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     }
     ast_release(p);
     lx_release(lh);
-    return 0;
+    return missing;
 }

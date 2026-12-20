@@ -1,0 +1,43 @@
+// Name lookup and exact integer conversion without an explicit import.
+var evaluations: i64 = 0
+
+fn f128(x: i64) i64 {
+    evaluations = evaluations + 1
+    return x
+}
+
+fn f64(x: i64) i64 { return x; }
+
+fn main() i64 {
+    let neg = -f128(42) as f128
+    let doubled = neg + f64(-42) as f128
+    if doubled != -84.0f128 || evaluations != 1 { return 1; }
+    let same = neg as f128
+    if f128_high_bits(same) != f128_high_bits(neg) { return 2; }
+    let one: u64 = 1
+    let all: u64 = 0 - one
+    if all as f128 != 18446744073709551615.0f128 { return 3; }
+    if !sign_and_zero_extension() { return 4; }
+    return 0
+}
+
+struct NarrowPair {
+    small: i8,
+    wide: u32,
+}
+
+fn typed(input: i16) f128 { return input as f128; }
+
+fn sign_and_zero_extension() bool {
+    let pair = NarrowPair { small: -128, wide: 4294967295 };
+    var signed: [2]i32 = [-2147483648, 2147483647];
+    var unsigned: [2]u16 = [32768, 65535];
+    let bytes: u8 = 255;
+    let a = typed(-32768);
+    let b = pair.small as f128;
+    let c = pair.wide as f128;
+    let d = signed[0] as f128;
+    let e = view_mut(unsigned)[1] as f128;
+    return a == -32768.0f128 && b == -128.0f128 && c == 4294967295.0f128 &&
+        d == -2147483648.0f128 && e == 65535.0f128 && bytes as f128 == 255.0f128;
+}

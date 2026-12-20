@@ -48,6 +48,7 @@ Classification:
 | `ind.zcr` | --opt hoists `a[i]`'s address chain to the preheader and emits `p += 8` at the loop tail; --no-ind keeps them | `SEM` | switch and behaviour contract for Phase 4c address induction |
 | `global.zcr` | top-level `var` reads/writes/across functions/static initial values; the writable section is split only with globals, checked on x86/ELF too | `SEM` | globals + writable data section; without globals the old layout is byte-identical |
 | `dce.zcr` | reachability from main along Call; --opt removes unreachable functions, --no-dce keeps them | `SEM` | function-level dead code elimination; callees left after inlining are removed too |
+| `binary128-installed.cases` | exact numerical fixtures through the installed AOT and JIT entry points | `SEM` | hosted CI invokes the matrix from each owning install root |
 
 ## Where the new referees live
 

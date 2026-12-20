@@ -280,6 +280,48 @@ fn lx_one(b) {
 //
 // The upper-bound check uses `v > (MAX - d) / 10` (division truncates toward zero, and
 // Python's // is a floor as well); both sides compute the same i64 operations, so the verdict matches.
+const TK_F128 = 7;
+const TK_DECIMAL = 8;
+
+// Look ahead without changing the ordinary integer path. Decimal tokens
+// without suffix carry no type and can only be used in typed bindings.
+// A hexadecimal integer cannot have a decimal suffix.
+fn lx_f128(h) {
+    if (lx_cur(h) == 48 && (lx_at(h, 1) | 32) == 120) { return 0; }
+    var size = 0;
+    while (lx_dig(lx_at(h, size))) { size = size + 1; }
+    var decimal = 0;
+    if (lx_at(h, size) == 46) {
+        size = size + 1;
+        decimal = 2 * lx_dig(lx_at(h, size)) - 1;
+        while (lx_dig(lx_at(h, size))) { size = size + 1; }
+    }
+    var bad = 0;
+    if (((lx_at(h, size) | 32) == 101)) {
+        size = size + 1;
+        let sign = lx_at(h, size);
+        size = size + ((sign == 43) | (sign == 45));
+        bad = !lx_dig(lx_at(h, size));
+        decimal = decimal >= 0;
+        while (lx_dig(lx_at(h, size))) { size = size + 1; }
+    }
+    let suffix = (lx_at(h, size) == 102) & (lx_at(h, size + 1) == 49) &
+        (lx_at(h, size + 2) == 50) & (lx_at(h, size + 3) == 56);
+    let end = size + suffix * 4;
+    let trailing = lx_alnum(lx_at(h, end));
+    if (!suffix && (decimal <= 0 | bad | trailing)) { return 0; }
+    let line = h_line(h);
+    let col = h_col(h);
+    if (bad | trailing) {
+        lx_fail(h, line, col, "invalid f128 literal", 0, 0);
+    }
+    if (size > 12000) { lx_fail(h, line, col, "f128 literal exceeds 12000 bytes", 0, 0); }
+    lx_new(h, TK_DECIMAL - suffix, line, col, h_src(h) + h_i(h), size);
+    put64(h + 32, h_i(h) + end);
+    put64(h + 8, col + end);
+    return 1;
+}
+
 fn lx_num(h) {
     let l0 = h_line(h);
     let c0 = h_col(h);
@@ -481,7 +523,7 @@ fn lex(h) {
             lx_bump(h);
             lx_bump(h);
         } else if (lx_dig(b)) {
-            lx_num(h);
+            if (!lx_f128(h)) { lx_num(h); }
         } else if (b == 34) {
             lx_str(h);
         } else if (lx_alpha(b)) {
