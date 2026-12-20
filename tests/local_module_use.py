@@ -104,9 +104,6 @@ pub fn value() i64 { return arithmetic::value(); }
     p = preview(malformed, [math])
     assert p.returncode == 1 and b"expected use <module>" in p.stderr, p
 
-    p = preview(main, [geometry, math], "--source-receipt=" + str(work / "never.receipt"))
-    assert p.returncode == 2 and b"cannot be combined" in p.stderr and not (work / "never.receipt").exists(), p
-
     if cli:
         before = geometry.read_bytes()
         p = driver("build", relative(main), *cli_listed([geometry, math]), "-o", relative(geometry))

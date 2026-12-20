@@ -55,6 +55,9 @@ include "diag.zcr";
 include "../lib/source.zcr";
 include "../lib/sha256.zcr";
 
+// Name/path spans, raw source digest, and receipt-recorded flag.
+const LD_REGISTRY_ROW = 72;
+
 // ---------------------------------------------------------------------------
 // Errors
 // ---------------------------------------------------------------------------
@@ -261,18 +264,45 @@ fn ld_inlist(arr, cnt, s, n) {
     return 0;
 }
 
-fn ld_receive(l, pp, pl, src, n) {
-    let receipt = get64(l + 168);
-    if (receipt != 0) {
-        let ri = get64(l + 176);
-        if (ri < SD_RECEIPT_FILES && pl < SD_PATH) {
-            let slot = receipt + ri * SD_RECEIPT_RECORD;
-            zcr_memset(slot, 0, SD_PATH);
-            zcr_memcpy(slot, pp, pl);
-            sha256(src, n, slot + SD_PATH);
-        }
-        put64(l + 176, ri + 1);
+fn ld_receipt_slot(l, pp, pl) {
+    let i = get64(l + 176);
+    put64(l + 176, i + 1);
+    if (i >= SD_RECEIPT_FILES || pl >= SD_PATH) { return 0; }
+    let slot = get64(l + 168) + i * SD_RECEIPT_RECORD;
+    zcr_memset(slot, 0, SD_PATH);
+    zcr_memcpy(slot, pp, pl);
+    return slot + SD_PATH;
+}
+
+fn ld_registry_input(l, pp, pl) {
+    let registry = get64(l + LD_REGISTRY);
+    for (var i = 0; i < get64(l + LD_REGISTRY_COUNT); i = i + 1) {
+        let row = registry + i * LD_REGISTRY_ROW;
+        if (ld_same(pp, pl, get64(row + 16), get64(row + 24))) { return row; }
     }
+    return 0;
+}
+
+fn ld_receive(l, pp, pl, src, n) {
+    if (get64(l + 168) == 0) { return 0; }
+    let row = ld_registry_input(l, pp, pl);
+    if (row != 0) {
+        // Registration consumes a header, expansion a body. Both must come
+        // from the same bytes or there is no valid receipt for this run.
+        let digest = alloc(32);
+        sha256(src, n, digest);
+        for (var i = 0; i < 32; i = i + 8) {
+            if (get64(digest + i) != get64(row + 32 + i)) {
+                ld_fail(l, pp, 1, "listed module source changed during compilation");
+            }
+        }
+        put64(row + 64, 1);
+        let slot = ld_receipt_slot(l, pp, pl);
+        if (slot != 0) { zcr_memcpy(slot, digest, 32); }
+        return 0;
+    }
+    let slot = ld_receipt_slot(l, pp, pl);
+    if (slot != 0) { sha256(src, n, slot); }
     return 0;
 }
 
@@ -346,7 +376,7 @@ fn ld_read(l, pp, parent, line, column) {
 fn ld_registry_find(l, name, len) {
     let registry = get64(l + LD_REGISTRY);
     for (var i = 0; i < get64(l + LD_REGISTRY_COUNT); i = i + 1) {
-        let record = registry + i * 32;
+        let record = registry + i * LD_REGISTRY_ROW;
         if (ld_same(name, len, get64(record), get64(record + 8))) { return record; }
     }
     return 0;
