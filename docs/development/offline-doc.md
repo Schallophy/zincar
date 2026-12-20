@@ -25,8 +25,21 @@ It lists the current public function signatures with adjacent source
 `///` descriptions. It does not yet list constants or other modules.
 Each entry has a stable qualified heading such as `std.io::println`.
 
-The builder currently uses the source compiler launcher, but the finished binary does not require that
-launcher or Python. This does not yet add `zincar doc` to the installed CLI.
+The builder uses the existing source compiler launcher. To install the native
+viewer into an existing directory on PATH, run:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+./tools/build-doc.sh --install-dir "$HOME/.local/bin"
+zincar-doc --list
+```
+
+The installer does not edit PATH or shell profiles. You can copy just the
+viewer to another directory on the same platform; no checkout, toolchain or
+Python is required to run it. A failed rebuild does not replace a working
+viewer. Source installation does not automatically build this optional tool,
+and the current launchers do not have a `zincar doc` subcommand. The native
+`doc_cli::dispatch` module can be reused by a future native command driver.
 
 Run `./bin/zincar test docs --strict` on Linux or macOS to verify the standalone
 binary in a separate working directory, with no compiler or Python in PATH.

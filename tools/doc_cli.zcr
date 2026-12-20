@@ -1,0 +1,47 @@
+module doc_cli
+use std.args
+use std.io
+use doc_pages
+
+fn is(bytes: scoped []u8, expected: scoped []u8) bool {
+    if len(bytes) != len(expected) { return false; }
+    for (var i = 0; i < len(bytes); i = i + 1) {
+        if bytes[i] != expected[i] { return false; }
+    }
+    return true
+}
+
+// The first argument is 1 for zincar-doc and 2 for a doc subcommand.
+pub fn dispatch(first: i64, usage: str, unknown_topic: str) i64 {
+    let argc = args::count() - first
+    if argc == 0 { return doc_pages::show("intro", "en"); }
+    if argc == 3 {
+        if !self::is(str_view(args::get(first)), "--locale") { return self::usage_error(usage); }
+        let locale = args::get(first + 1)
+        if !doc_pages::supports_locale(str_view(locale)) {
+            io::eprintln("Documentation locale is not installed.")
+            return 2
+        }
+        return self::show(str_view(args::get(first + 2)), str_view(locale), unknown_topic)
+    }
+    if argc != 1 { return self::usage_error(usage); }
+    let topic = args::get(first)
+    if self::is(str_view(topic), "--list") { return doc_pages::topics(); }
+    if self::is(str_view(topic), "--help") || self::is(str_view(topic), "-h") {
+        io::println(usage)
+        return 0
+    }
+    return self::show(str_view(topic), "en", unknown_topic)
+}
+
+fn usage_error(usage: str) i64 {
+    io::eprintln(usage)
+    return 2
+}
+
+fn show(topic: scoped []u8, locale: scoped []u8, unknown_topic: str) i64 {
+    let result = doc_pages::show(topic, locale)
+    if result == 2 { io::eprintln(unknown_topic); }
+    if result == 1 { io::eprintln("Could not write documentation."); }
+    return result
+}

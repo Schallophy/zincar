@@ -43,6 +43,8 @@ On Apple Silicon macOS and Linux x86-64, `./bin/zincar run first.zcr` runs a sin
 the installed native JIT without creating a cache or executable. Use
 `./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
 display usage, use `./bin/zincar --help`. See [the installed JIT contract](jit-run.md).
+For a guide and reference that work offline, install the optional native
+[`zincar-doc` viewer](development/offline-doc.md).
 
 ### Windows x64
 
