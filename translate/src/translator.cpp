@@ -1161,18 +1161,28 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
         }
         std::string zt = zincarType(vd->getType());
         if (zt.empty()) { errorAtDecl(vd, "unsupported array type"); return; }
-        // Keep dense constant initializers as one native array literal.
-        // Use Clang's converted element values rather than the source tokens.
-        // Sparse lists and evaluation with effects retain the write path below.
+        // Use Clang's semantic initializer list: designated elements are
+        // already in index order and omitted slots are zero-initialized.
+        // Cap newly padded literals to avoid inflating large sparse tables.
+        // Initializers with effects retain the write path below.
+        constexpr uint64_t maxPaddedLiteral = 32;
         if (const auto* list = dyn_cast_or_null<InitListExpr>(init)) {
-            if (list->getNumInits() != 0 && list->getNumInits() == cat->getSize().getZExtValue()) {
+            const uint64_t size = cat->getSize().getZExtValue();
+            const unsigned explicitCount = list->getNumInits();
+            if (explicitCount != 0 && explicitCount <= size &&
+                (explicitCount == size || size <= maxPaddedLiteral)) {
                 std::string values;
                 bool literal = true;
-                for (const Expr* item : list->inits()) {
+                for (uint64_t i = 0; i < size; ++i) {
+                    const Expr* item = i < explicitCount ? list->getInit(i) : nullptr;
+                    const bool omitted = !item || isa<ImplicitValueInitExpr>(item);
+                    if (omitted && size > maxPaddedLiteral) {
+                        literal = false;
+                        break;
+                    }
                     long long value = 0;
-                    if (!item || isa<ImplicitValueInitExpr>(item) ||
-                        hasSideEffects(item) || !tryEvalInt(item, value) ||
-                        (ei.isUnsigned && value < 0) || value == INT64_MIN) {
+                    if (!omitted && (hasSideEffects(item) || !tryEvalInt(item, value) ||
+                                     (ei.isUnsigned && value < 0) || value == INT64_MIN)) {
                         literal = false;
                         break;
                     }

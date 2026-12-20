@@ -49,7 +49,11 @@ if "$ZTR" "$ROOT/translate/tests/cases/array_initializers.c" --entry main --modu
    grep -Fq 'dense: [3]i8 = [5, -7, 127];' "$TMP/arrays.zcr" &&
    grep -Fq 'converted: [3]u8 = [1, 255, 17];' "$TMP/arrays.zcr" &&
    grep -Fq 'truth: [2]bool = [false, true];' "$TMP/arrays.zcr" &&
-   grep -Fq 'partial: [4]i32 = [];' "$TMP/arrays.zcr" &&
+   grep -Fq 'partial: [4]i32 = [9, 6, 0, 0];' "$TMP/arrays.zcr" &&
+   grep -Fq 'designated: [6]u8 = [0, 255, 0, 0, 1, 0];' "$TMP/arrays.zcr" &&
+   grep -Fq 'omitted: [4]bool = [false, false, true, false];' "$TMP/arrays.zcr" &&
+   grep -Fq 'sparse_large: [33]i32 = [];' "$TMP/arrays.zcr" &&
+   grep -Fq 'sparse_effect: [5]i32 = [];' "$TMP/arrays.zcr" &&
    grep -Fq 'effect: [2]i32 = [];' "$TMP/arrays.zcr"; then
     echo "PASS native constant array literals"; pass=$((pass+1))
 else

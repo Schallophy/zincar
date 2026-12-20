@@ -167,8 +167,10 @@ The authoritative list is `zincartr --list-features`. In short:
   no floating point or 128-bit integers.
 - Pointers, pointer arithmetic and comparisons, null, fixed local arrays of
   scalar elements and array-to-pointer decay. Dense constant initializers
-  use native Zincar array literals when all values fit the literal syntax;
-  partial or runtime initializers retain element writes.
+  use native Zincar array literals when all values fit the literal syntax.
+  Partial and designated constant arrays of at most 32 elements can use the
+  same notation, with omitted elements set to zero or false. Larger sparse
+  tables and initializers with runtime expressions retain element writes.
 - Structs with scalar/pointer fields whose C layout matches Zincar's layout;
   access through pointers; no bitfields, unions, packed structs, embedded
   arrays, struct-by-value arguments/returns or function pointers.
