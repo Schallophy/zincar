@@ -1,0 +1,23 @@
+# Zincar repository instructions
+
+## Use Zincar, not Python
+
+- Do not add new Python scripts, tests, build tools, generators, or dependencies. Do not take shortcuts by writing ad hoc Python for repository work that can be done in Zincar or with the existing native tools.
+- Prefer Zincar for new scripts, fixtures, and maintenance tools. If Zincar cannot express the task cleanly, identify the missing language or standard-library capability and address it in a focused change. Do not silently fall back to Python. A standard shell or an existing native tool can orchestrate bootstrap steps before a Zincar executable exists; do not build a second implementation around it.
+- Existing Python bootstrapping, CI, and independent reference tests may be run to verify the baseline during migration. This is not permission to extend the Python production path or add new Python tests. Replace one entry point at a time, verify its behavior, and then remove the replaced production dependency. Keep independently useful oracles and existing verification until an equivalent replacement passes.
+
+## Keep the language and tools in sync
+
+- Update the specification, examples, and relevant tools when changing or retiring syntax. The C translator must target syntax supported by main, preserve source structure where equivalent, and report unsupported semantics rather than silently approximating them.
+- Test the actual entry point and relevant supported backends. Prefer small semantic assertions over rolling source snapshots. Don't weaken checks, relax frozen bootstrap guarantees, or count skipped tests as passes to get green CI. A passing safety corpus is evidence, not a proof.
+- Report what the change does in plain language before referencing a PR number. Distinguish local execution, CI, and anything not run.
+
+## Keep changes isolated
+
+- Use a separate worktree or checkout. Keep the diff focused, preserve other contributors' uncommitted work, and use Conventional Commits.
+- Review the exact head and base before merging. Do not place unrelated or private project material, data, identifiers, or links in public commits, branches, fixtures, or PRs.
+
+## Keep English as the default
+
+- Use English for source comments, documentation, commit messages, PRs, and default diagnostics. Put translations of user-facing messages in the project's internationalization layer, not inline in compiler code or mixed into English docs.
+- Non-English text used explicitly as Unicode test data is not translated UI. Keep it limited to fixtures or examples demonstrating the exact text behavior; do not replace it with ASCII if that would remove coverage.
