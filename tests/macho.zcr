@@ -6,13 +6,14 @@
 //   2. structure: tests/lib/macho_lief.py checks field by field (optional dependency,
 //      skipped and counted when LIEF is absent);
 //   3. default target / unknown target: golden hash + golden diagnostics;
-//   4. the artifact still does not run: the Linux kernel does not accept Mach-O.
+//   4. a measured large image retains its long branch and runs on Intel macOS.
 
 include "lib/suite.zcr";
 include "../lib/env.zcr";
 
 const IR_CAP = 1048576;
 const HASH_CAP = 256;
+const LARGE_IMAGE_CAP = 8388608;
 
 fn mc_str_is(p, lit) i64 {
     return tst_eq(p, zcr_strlen(p), lit, zcr_strlen(lit));
@@ -155,6 +156,48 @@ fn mc_cmp_macho(st, zbe, zas, sha, scratch, ir, tflag, env, buf, cap, rdbuf, cas
     g = tst_append(golden, g, ".sha256");
     put8(golden + g, 0);
     return mc_cmp_hash(st, name, h, golden, bytes, env, upd, gbuf, gcap);
+}
+
+fn mc_measured_capacity(st, zas, scratch, target, env) i64 {
+    let src = alloc(1024);
+    tst_path(src, scratch, "large-macho.s");
+    let exe = alloc(1024);
+    tst_path(exe, scratch, "large-macho.bin");
+    let source = ".text\n_start:\n  jmp .done\n  .zero 7000000\n.done:\n  mov rdi, 42\n  mov rax, 0x2000001\n  syscall\n";
+    if (tst_write_str(src, source, env) != 0) {
+        tst_bad(st, "cannot write large Mach-O fixture");
+        return 0;
+    }
+
+    let buffer = alloc(LARGE_IMAGE_CAP);
+    let av = alloc(5 * 8);
+    put64(av + 0, zas);
+    put64(av + 8, src);
+    put64(av + 16, "--target=macos-x86_64");
+    put64(av + 24, "--relax-branches");
+    put64(av + 32, 0);
+    let r = tst_capture(av, env, buffer, LARGE_IMAGE_CAP - 1);
+    let n = tst_len(r);
+    if (tst_code(r) != 0 || n <= 7000000 || n >= LARGE_IMAGE_CAP - 1 ||
+        get64(buffer) != 0x01000007feedfacf) {
+        tst_bad(st, "Intel Mach-O rejected beyond the previous image capacity");
+        return 0;
+    }
+    tst_ok(st, "Intel Mach-O assembles beyond the previous image capacity");
+    if (mc_str_is(target, "macos-x86_64")) {
+        if (tst_write_n(exe, buffer, n, env) != 0 || tst_chmod_x(exe) != 0) {
+            tst_bad(st, "cannot install large Mach-O fixture");
+            return 0;
+        }
+        put64(av + 0, exe);
+        put64(av + 8, 0);
+        if (tst_run_quiet(av, env) == 42) {
+            tst_ok(st, "large Intel Mach-O branches and exits correctly");
+        } else {
+            tst_bad(st, "large Intel Mach-O did not exit 42");
+        }
+    }
+    return 0;
 }
 
 fn main(hp, sp) i64 {
@@ -329,6 +372,7 @@ fn main(hp, sp) i64 {
         }
     }
 
+    mc_measured_capacity(st, zas, scratch, target, env);
     tst_out("[5/5] default output / unknown target\n");
     let def = alloc(1024);
     tst_path(def, scratch, "def.elf");

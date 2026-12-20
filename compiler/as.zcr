@@ -45,9 +45,7 @@ import "as_arm64.zcr";
 // Assembly source grows independently of the output/image format capacities.
 // ---------------------------------------------------------------------------
 
-const ASM_TEXT    = 4194304;      // legacy ARM64 Mach-O text buffer
-const ASM_DATA    = 2097152;      // legacy ARM64 Mach-O data buffer
-const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // legacy Mach-O/PE buffer
+const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // legacy PE buffer
 const ASM_I64_MAX = 9223372036854775807;
 const ASM_BASE    = 4194304;      // 0x400000
 const ASM_HDR     = 120;          // ELF64 header 64 + one program header 56
@@ -627,12 +625,14 @@ fn op(g, k, p0, n0) {
 import "as_span.zcr";
 
 fn asm_out_cap(g) { return get64(g + 416); }
+fn asm_has_measured_image(g) { return !is_pe(g); }
 fn asm_img_cap(g) {
-    if (G_TGT(g) != 0 && G_TGT(g) != 4) { return ASM_IMG; }
+    if (!asm_has_measured_image(g)) { return ASM_IMG; }
     return get64(g + 440);
 }
 fn asm_measuring(g) {
-    return (G_TGT(g) == 0 && G_MODE(g) != 3) || (G_TGT(g) == 4 && G_MODE(g) == 1);
+    if (G_TGT(g) == 2 || G_TGT(g) == 4) { return G_MODE(g) == 1; }
+    return asm_has_measured_image(g) && G_MODE(g) != 3;
 }
 
 fn asm_output_plane(g, owner, capacity, start) {
@@ -1920,7 +1920,7 @@ fn pass(g, mode) {
     put64(g + 128, 0);
     put64(g + 160, 0);
     if (asm_measuring(g)) {
-        put64(g + 416, ASM_I64_MAX - ASM_BASE);
+        put64(g + 416, ASM_I64_MAX - base_of(g));
     } else { asm_output_plane(g, G_IMG(g), asm_img_cap(g), hdr_of(g)); }
     put64(g + 40, 0);
     let src = G_SRC(g);
@@ -2091,6 +2091,49 @@ fn put64be(p, v) {
 // real segment table is written. A single executable segment is kept for now, because it does not affect correctness,
 // ---------------------------------------------------------------------------
 
+const MACHO_U32_MAX = 4294967295;
+
+fn macho_add(g, start, bytes) {
+    let end = as_span::end(start, bytes, ASM_I64_MAX - MACHO_BASE);
+    if (end < 0) { a_fail(G_LINE(g), "Mach-O layout exceeds representable virtual address"); }
+    return end;
+}
+
+fn macho_page_align(g, n) {
+    let rem = n % MACHO_PAGE;
+    if (rem == 0) { return n; }
+    return macho_add(g, n, MACHO_PAGE - rem);
+}
+
+fn macho_data_start(g) {
+    let text_end = macho_add(g, hdr_of(g), G_TLEN(g));
+    if (G_HASGV(g) == 0) { return text_end; }
+    return macho_page_align(g, macho_add(g, text_end, G_ROLEN(g)));
+}
+
+fn macho_signature_size(g, code_limit) {
+    let size = CS_SUPER_HDR + CS_HASH_OFF + 32 * (code_limit / MACHO_PAGE);
+    if (code_limit > MACHO_U32_MAX || size > MACHO_U32_MAX) {
+        a_fail(G_LINE(g), "Mach-O code signature offset or size exceeds 32 bits");
+    }
+    return size;
+}
+
+fn macho_image_reserve(g, dlen) {
+    let data_start = macho_data_start(g);
+    let body = macho_add(g, data_start, dlen);
+    let min_code_limit = macho_page_align(g, b2(G_HASGV(g) == 0, body, data_start));
+    macho_signature_size(g, min_code_limit);
+    // Pass 3 writes the data before it can be classified as all zero.
+    // Leave room for the biggest representable signature without assuming
+    // a large all-zero section must be present in the file.
+    let max_code_limit = MACHO_U32_MAX / MACHO_PAGE * MACHO_PAGE;
+    var worst = max_code_limit;
+    if (body <= max_code_limit) { worst = macho_page_align(g, body); }
+    let total = macho_add(g, worst, macho_signature_size(g, worst));
+    return b2(body > total, body, total);
+}
+
 fn build_macho(g) {
     let img = G_IMG(g);
     let clen = G_TLEN(g);
@@ -2100,34 +2143,34 @@ fn build_macho(g) {
     let hdr = hdr_of(g);
     //     No global variables: code and strings in one segment (old layout). With global variables: __TEXT holds
     //     code and read-only strings (R-X), __DATA gets a page of its own (R-W).
-    var body = hdr + clen + dlen;
-    var text_filesize = (body + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
-    var data_off = hdr + clen;
+    var data_off = macho_data_start(g);
+    var body = macho_add(g, data_off, dlen);
+    var text_filesize = macho_page_align(g, body);
     var data_filesize = 0;
     var data_vmsize = 0;
     if (has != 0) {
-        text_filesize = (hdr + clen + rlen + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
-        data_off = text_filesize;
-        data_filesize = (dlen + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
+        text_filesize = data_off;
+        data_filesize = macho_page_align(g, dlen);
         data_vmsize = data_filesize;
         asm_image_end(g, data_off, dlen);
         var z = 0;
         while (z < dlen && get8(img + data_off + z) == 0) { z = z + 1; }
         if (z == dlen) { data_filesize = 0; }
-        body = text_filesize + b2(data_filesize != 0, dlen, 0);
+        body = macho_add(g, text_filesize, b2(data_filesize != 0, dlen, 0));
     }
     //     codeLimit is the range the signature covers, rounded up to a page — both ld64's __LINKEDIT start and
     //     codeLimit are page-aligned, and macOS 27's CoreTrust rejects a signature that is not aligned.
-    let code_limit = (body + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
+    let code_limit = macho_page_align(g, body);
     //     BSS: the file ends with text; __LINKEDIT's vmaddr is after the BSS page.
     var link_vm = code_limit;
-    if (has != 0) { link_vm = text_filesize + data_vmsize; }
+    if (has != 0) { link_vm = macho_add(g, text_filesize, data_vmsize); }
     let nslots = code_limit / MACHO_PAGE;
     let cdlen = CS_HASH_OFF + 32 * nslots;
-    let sig_size = CS_SUPER_HDR + cdlen;
+    let sig_size = macho_signature_size(g, code_limit);
     let total = asm_image_end(g, code_limit, sig_size);
     let text_vmsize = text_filesize;
-    let link_vmsize = (sig_size + MACHO_PAGE - 1) / MACHO_PAGE * MACHO_PAGE;
+    let link_vmsize = macho_page_align(g, sig_size);
+    macho_add(g, link_vm, link_vmsize);
 
     zcr_memset(img, 0, hdr);
     //     Zero-fill to page boundaries between code and data and between data and __LINKEDIT (labels are not moved).
@@ -2696,8 +2739,7 @@ fn xdata_off(g) {
         // while its RVA sits on the next section-alignment boundary.
         return h + align_to(G_TLEN(g) + G_ROLEN(g), PE_FILE);
     }
-    if (G_HASGV(g) == 0) { return h + G_TLEN(g); }
-    return (h + G_TLEN(g) + G_ROLEN(g) + 4095) / 4096 * 4096;
+    return macho_data_start(g);
 }
 
 // The VA of the data segment. ELF/Mach-O map file offset and VA onto each other; PE does not.
@@ -2783,7 +2825,7 @@ fn asm_cap_common(g, n, total) {
     var ceiling = 0 - 1;
     if (sym_budget(g) != 0) { ceiling = sym_budget(g); }
     asm_cap_row("symbol_peak_bucket_bytes", sym_peak(g), ceiling);
-    asm_cap_row("image_bytes", total, b2(G_TGT(g) == 0 || G_TGT(g) == 4, 0 - 1, asm_img_cap(g)));
+    asm_cap_row("image_bytes", total, b2(asm_has_measured_image(g), 0 - 1, asm_img_cap(g)));
 }
 
 fn main(h, sp) {
@@ -2881,7 +2923,7 @@ fn main(h, sp) {
     put64(g + 0, src);
     put64(g + 8, n);
     var img = 0;
-    if (target != 0) {
+    if (!asm_has_measured_image(g)) {
         img = alloc(ASM_IMG);
         put64(g + 16, img);
     }
@@ -2932,7 +2974,7 @@ fn main(h, sp) {
                 pass(g, 1);
                 put64(g + 64, data_va(g));
                 pass(g, 2);
-            } else if (target != 0) {
+            } else if (!asm_has_measured_image(g)) {
                 // Counting passes for other targets write scratch bytes to the shared image.
                 // Remove stale all-long bytes from newly exposed file padding.
                 zcr_memset(img, 0, dirty);
@@ -2943,10 +2985,15 @@ fn main(h, sp) {
         a_fail(0, "primary assembly must place _start at the text entry");
     }
     let dlen = G_OFF_D(g);
-    if (target == 0) {
-        let cap = elf_size_add(g, elf_data_start(g), dlen);
+    if (asm_has_measured_image(g)) {
+        var cap = 0;
+        if (is_macho(g)) { cap = macho_image_reserve(g, dlen); }
+        else { cap = elf_size_add(g, elf_data_start(g), dlen); }
         img = sys_mem_alloc(cap);
-        if (img <= 0) { a_fail(G_LINE(g), "cannot allocate measured ELF image"); }
+        if (img <= 0) {
+            if (is_macho(g)) { a_fail(G_LINE(g), "cannot allocate measured Mach-O image"); }
+            a_fail(G_LINE(g), "cannot allocate measured ELF image");
+        }
         put64(g + 16, img);
         put64(g + 440, cap);
     }
