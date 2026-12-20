@@ -1161,6 +1161,30 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
         }
         std::string zt = zincarType(vd->getType());
         if (zt.empty()) { errorAtDecl(vd, "unsupported array type"); return; }
+        // Keep dense constant initializers as one native array literal.
+        // Use Clang's converted element values rather than the source tokens.
+        // Sparse lists and evaluation with effects retain the write path below.
+        if (const auto* list = dyn_cast_or_null<InitListExpr>(init)) {
+            if (list->getNumInits() != 0 && list->getNumInits() == cat->getSize().getZExtValue()) {
+                std::string values;
+                bool literal = true;
+                for (const Expr* item : list->inits()) {
+                    long long value = 0;
+                    if (!item || isa<ImplicitValueInitExpr>(item) ||
+                        hasSideEffects(item) || !tryEvalInt(item, value) ||
+                        (ei.isUnsigned && value < 0) || value == INT64_MIN) {
+                        literal = false;
+                        break;
+                    }
+                    if (!values.empty()) values += ", ";
+                    values += ei.isBool ? (value == 0 ? "false" : "true") : std::to_string(value);
+                }
+                if (literal) {
+                    out << ind << "var " << info.zname << ": " << zt << " = [" << values << "];\n";
+                    return;
+                }
+            }
+        }
         out << ind << "var " << info.zname << ": " << zt << " = [];\n";
         if (!hasInit) return;
         if (auto* sl = dyn_cast<StringLiteral>(init)) {

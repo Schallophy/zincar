@@ -166,7 +166,9 @@ The authoritative list is `zincartr --list-features`. In short:
 - Integer family (`_Bool`, signed/unsigned 8/16/32/64-bit), enums, typedefs;
   no floating point or 128-bit integers.
 - Pointers, pointer arithmetic and comparisons, null, fixed local arrays of
-  scalar elements and array-to-pointer decay.
+  scalar elements and array-to-pointer decay. Dense constant initializers
+  use native Zincar array literals when all values fit the literal syntax;
+  partial or runtime initializers retain element writes.
 - Structs with scalar/pointer fields whose C layout matches Zincar's layout;
   access through pointers; no bitfields, unions, packed structs, embedded
   arrays, struct-by-value arguments/returns or function pointers.

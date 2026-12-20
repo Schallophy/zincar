@@ -43,6 +43,21 @@ EOR
     pass=$((pass+1))
 done
 
+# Constant arrays use native literals without changing fallback initialization.
+if "$ZTR" "$ROOT/translate/tests/cases/array_initializers.c" --entry main --module arrays \
+        -o "$TMP/arrays.zcr" >"$TMP/arrays.log" 2>&1 &&
+   grep -Fq 'dense: [3]i8 = [5, -7, 127];' "$TMP/arrays.zcr" &&
+   grep -Fq 'converted: [3]u8 = [1, 255, 17];' "$TMP/arrays.zcr" &&
+   grep -Fq 'truth: [2]bool = [false, true];' "$TMP/arrays.zcr" &&
+   grep -Fq 'partial: [4]i32 = [];' "$TMP/arrays.zcr" &&
+   grep -Fq 'effect: [2]i32 = [];' "$TMP/arrays.zcr"; then
+    echo "PASS native constant array literals"; pass=$((pass+1))
+else
+    echo "FAIL native constant array literals"; cat "$TMP/arrays.log"
+    [ ! -f "$TMP/arrays.zcr" ] || cat "$TMP/arrays.zcr"
+    fail=$((fail+1))
+fi
+
 # C labels sharing one body use a single native Zincar case list.
 if "$ZTR" "$ROOT/translate/tests/cases/switch_labels.c" --entry main --module shared_labels \
         -o "$TMP/shared-labels.zcr" >"$TMP/shared-labels.log" 2>&1 &&
