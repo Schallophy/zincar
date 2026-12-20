@@ -69,43 +69,60 @@ fn one_operand(src: scoped []u8, from: i64, end: i64) bool {
     return depth == 0 && quote == 0;
 }
 
-// This policy is Zincar-owned. A producer says what was computed, never
-// which spelling to use. Compile the materialized program as usual.
-fn render_update(src: scoped []u8, ending: i64, portable: bool, indent: i64) i64 {
+// Validated spans borrow the caller's source. These coordinates describe the
+// same update regardless of the selected spelling.
+struct Update { lhs_end: i64, op_at: i64, rhs_begin: i64, rhs_end: i64 }
+
+fn bad_update() Update {
+    return Update { lhs_end: -1, op_at: -1, rhs_begin: -1, rhs_end: -1 };
+}
+
+fn read_update(src: scoped []u8, indent: i64) Update {
     let start = leading(src);
-    if (start != indent || start >= len(src) || !identifier_head(src[start])) { return -22; }
+    if (start != indent || start >= len(src) || !identifier_head(src[start])) { return bad_update(); }
     var end = start + 1;
     while (end < len(src) && identifier_tail(src[end])) { end = end + 1; }
-    if (!same_at(src, end, " = (")) { return -22; }
+    if (!same_at(src, end, " = (")) { return bad_update(); }
     let read = end + 4;
     let width = end - start;
-    if (width > len(src) - read) { return -22; }
+    if (width > len(src) - read) { return bad_update(); }
     let op = read + width;
     var i = 0;
     while (i < width) {
-        if (src[start + i] != src[read + i]) { return -22; }
+        if (src[start + i] != src[read + i]) { return bad_update(); }
         i = i + 1;
     }
     if (len(src) - op < 6 || src[op] != 32 || src[op + 2] != 32 ||
-        src[len(src) - 2] != 41 || src[len(src) - 1] != 59) { return -22; }
+        src[len(src) - 2] != 41 || src[len(src) - 1] != 59) { return bad_update(); }
     let token = src[op + 1];
-    if (token != 43 && token != 45 && token != 42 && token != 47) { return -22; }
-    if (!one_operand(src, op + 3, len(src) - 2)) { return -22; }
+    if (token != 43 && token != 45 && token != 42 && token != 47) { return bad_update(); }
+    if (!one_operand(src, op + 3, len(src) - 2)) { return bad_update(); }
+    return Update { lhs_end: end, op_at: op, rhs_begin: op + 3, rhs_end: len(src) - 2 };
+}
+
+// Zincar owns notation; producers do not need to know either sugar.
+fn render_update(src: scoped []u8, ending: i64, portable: bool, bare: bool, indent: i64) i64 {
+    let update = read_update(src, indent);
+    if (update.lhs_end < 0) { return -22; }
     if (portable) {
         if (!write_part(src) || !write_ending(ending)) { return -5; }
         return 0;
     }
-    if (!write_part(src[0..end]) || !write_part(src[op..op + 2]) ||
-        !write_part("= ") || !write_part(src[op + 3..len(src) - 2]) ||
-        !write_part(";") || !write_ending(ending)) { return -5; }
+    if (!write_part(src[0..update.lhs_end]) || !write_part(src[update.op_at..update.op_at + 2]) ||
+        !write_part("= ") || !write_part(src[update.rhs_begin..update.rhs_end])) { return -5; }
+    // Bare only applies to a complete, validated statement with a real line
+    // delimiter. EOF never gets promoted to a newline by the renderer.
+    if ((!bare || ending == line_reader::UNTERMINATED) && !write_part(";")) { return -5; }
+    if (!write_ending(ending)) { return -5; }
     return 0;
 }
 
 fn main() i64 {
     let argc = args::count();
     let portable = argc == 2 && args::get(1) == "--portable";
-    if (argc != 1 && !portable) {
-        io::eprintln("usage: render-source [--portable] < input.zcr > output.zcr");
+    let bare = argc == 2 && args::get(1) == "--bare";
+    if (argc != 1 && !portable && !bare) {
+        io::eprintln("usage: render-source [--portable|--bare] < input.zcr > output.zcr");
         return 2;
     }
     var reader = line_reader::init(io::STDIN);
@@ -127,7 +144,7 @@ fn main() i64 {
             }
             case Line(_, ending) {
                 if (pending >= 0) {
-                    let rc = render_update(bytes_view(bytes), ending, portable, pending);
+                    let rc = render_update(bytes_view(bytes), ending, portable, bare, pending);
                     if (rc == -22) { io::eprintln("render-source: inconsistent update body"); return 1; }
                     if (rc < 0) { io::eprintln("render-source: cannot write output"); return 1; }
                     pending = -1;

@@ -29,5 +29,10 @@ fi
 temp=$(mktemp -d "$(dirname "$output")/.ztr-source.XXXXXX")
 trap 'rm -rf "$temp"' EXIT INT TERM
 "$ZTR" "$@" --source-handoff -o "$temp/input"
-"$ZINC_SOURCE_RENDERER" < "$temp/input" > "$temp/output"
+case "${ZINC_SOURCE_STYLE:-compound}" in
+    compound) "$ZINC_SOURCE_RENDERER" < "$temp/input" > "$temp/output" ;;
+    portable) "$ZINC_SOURCE_RENDERER" --portable < "$temp/input" > "$temp/output" ;;
+    bare) "$ZINC_SOURCE_RENDERER" --bare < "$temp/input" > "$temp/output" ;;
+    *) echo "materialize.sh: unknown ZINC_SOURCE_STYLE: $ZINC_SOURCE_STYLE" >&2; exit 2 ;;
+esac
 mv -f "$temp/output" "$output"

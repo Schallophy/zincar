@@ -40,6 +40,23 @@ cp "$TMP/updates.zcr" "$TMP/portable.zcr"
 ZTR="$ZTR" ZINC_SOURCE_RENDERER="$TMP/render" sh "$ROOT/translate/materialize.sh" \
     "$TMP/pipeline.zcr" "$case_src" --target "$C_TARGET" --entry main --module updates
 cmp "$TMP/modern.zcr" "$TMP/pipeline.zcr"
+"$TMP/render" --bare < "$TMP/handoff.zcr" > "$TMP/bare.zcr"
+ZTR="$ZTR" ZINC_SOURCE_RENDERER="$TMP/render" ZINC_SOURCE_STYLE=bare sh "$ROOT/translate/materialize.sh" \
+    "$TMP/pipeline-bare.zcr" "$case_src" --target "$C_TARGET" --entry main --module updates
+cmp "$TMP/bare.zcr" "$TMP/pipeline-bare.zcr"
+sed -E 's/^([[:space:]]*x [+*/-]= [^;]+)$/\1;/' "$TMP/bare.zcr" > "$TMP/reconstituted.zcr"
+cmp "$TMP/modern.zcr" "$TMP/reconstituted.zcr"
+grep -Eq '^ +x \+= [^;]+$' "$TMP/bare.zcr"
+if grep -Eq '^ +x (\+|-|\*|/)= .*;' "$TMP/bare.zcr"; then
+    echo 'bare renderer retained a line-final semicolon' >&2
+    exit 1
+fi
+printf '// zincar-source-v1: update-i64\r\nx = (x + 1);\r\n' | "$TMP/render" --bare > "$TMP/crlf"
+printf 'x += 1\r\n' > "$TMP/crlf.expected"
+cmp "$TMP/crlf.expected" "$TMP/crlf"
+printf '// zincar-source-v1: update-i64\nx = (x + 1);' | "$TMP/render" --bare > "$TMP/eof"
+printf 'x += 1;' > "$TMP/eof.expected"
+cmp "$TMP/eof.expected" "$TMP/eof"
 printf 'already here\n' > "$TMP/untouched.zcr"
 if ZTR="$ZTR" ZINC_SOURCE_RENDERER="$TMP/render" sh "$ROOT/translate/materialize.sh" \
     "$TMP/untouched.zcr" "$case_src" --target "$C_TARGET" --entry missing; then
@@ -62,7 +79,7 @@ cat > "$TMP/root.zcr" <<'Z'
 import "updates.zcr";
 fn main() i64 { unsafe { return updates::main(); } }
 Z
-for source in "$TMP/portable.zcr" "$TMP/modern.zcr"; do
+for source in "$TMP/portable.zcr" "$TMP/modern.zcr" "$TMP/bare.zcr"; do
     cp "$source" "$TMP/updates.zcr"
     rm -f "$TMP/result" "$TMP/result-opt"
     zinc_build "$TMP/root.zcr" --safe -o "$TMP/result"
@@ -90,4 +107,4 @@ grep -Fq 'missing update body' "$TMP/error"
 printf '// zincar-source-v2: update-i64\nunchanged\r\nlast' > "$TMP/unknown"
 "$TMP/render" < "$TMP/unknown" > "$TMP/unchanged"
 cmp "$TMP/unknown" "$TMP/unchanged"
-echo 'source handoff PASS: one translator, both notations, signed/converted/side-effecting cases'
+echo 'source handoff PASS: one translator, all three notations, signed/converted/side-effecting cases'

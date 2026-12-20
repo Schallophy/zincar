@@ -820,7 +820,11 @@ with opt-in v1 metadata. For example, the markup for a discarded signed
 `i64` update accompanies the portable statement `total = (total + delta);`.
 The Zincar renderer alone owns the choice to write `total += delta;`. Its
 `--portable` mode strips consumed metadata while preserving the assignment
-notation. New presentation rules over the same normalized operation can
+notation. The renderer can also omit the final semicolon on a validated
+standalone update terminated by LF or CRLF: set `ZINC_SOURCE_STYLE=bare`
+when materializing, or call the renderer with `--bare`. EOF without a
+terminator and all unannotated statements retain their existing syntax.
+New presentation rules over the same normalized operation can
 ship in the renderer without rebuilding the C converter.
 
 This prototype describes only signed 64-bit named-local updates whose
