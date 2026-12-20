@@ -11,7 +11,9 @@ for variant in default optimized; do
     if [ "$variant" = optimized ]; then set -- --opt; fi
     "$compiler" tests/fixtures/scalar-ssa.zcr "--target=$target" --emit=llvm --safe "$@" > "$work/$variant.ll"
     if [ "$variant" = default ]; then
-        awk '/^define .*@"arithmetic"\(/ { found=1; body=1 } body && /%t[0-9]+_s = alloca/ { spilled=1 } /^}/ { body=0 } END { exit !(found && !spilled) }' "$work/$variant.ll"
+        for fn in arithmetic calls constants; do
+            awk -v name="$fn" '$0 ~ "^define .*@\"" name "\"\\(" { found=1; body=1 } body && /%t[0-9]+_s = alloca/ { spilled=1 } /^}/ { body=0 } END { exit !(found && !spilled) }' "$work/$variant.ll"
+        done
     fi
     set --
     case "$target" in
