@@ -43,6 +43,18 @@ EOR
     pass=$((pass+1))
 done
 
+# C labels sharing one body use a single native Zincar case list.
+if "$ZTR" "$ROOT/translate/tests/cases/switch_labels.c" --entry main --module shared_labels \
+        -o "$TMP/shared-labels.zcr" >"$TMP/shared-labels.log" 2>&1 &&
+   grep -Fq 'case 1, 2, 3 {' "$TMP/shared-labels.zcr" &&
+   grep -Fq 'case 4, 6 {' "$TMP/shared-labels.zcr"; then
+    echo "PASS shared switch label source"; pass=$((pass+1))
+else
+    echo "FAIL shared switch label source"; cat "$TMP/shared-labels.log"
+    [ ! -f "$TMP/shared-labels.zcr" ] || cat "$TMP/shared-labels.zcr"
+    fail=$((fail+1))
+fi
+
 # Source-shape assertions complement the runtime checks in readable.c.
 # Do not freeze formatting, local spellings, or the entire generated file.
 if "$ZTR" "$ROOT/translate/tests/cases/readable.c" --entry sum_even --module readable \

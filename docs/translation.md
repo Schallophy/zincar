@@ -173,7 +173,8 @@ The authoritative list is `zincartr --list-features`. In short:
 - Functions, direct calls, recursion, `void`; locals and scalar globals with
   constant initialisers; no global arrays/structs/pointers, VLAs, flexible
   arrays, variadics, `static` locals, `malloc`/`free`.
-- `if`/`else`, `while`, `do`/`while`, `for`, `switch` without fallthrough,
+- `if`/`else`, `while`, `do`/`while`, `for`,
+  `switch` with at least one numeric case and no executable fallthrough,
   `break`/`continue`; no `goto`/labels, non-empty inline asm or GNU statement
   expressions.
 - String and character literals (NUL-terminated strings, byte escapes), macros and
