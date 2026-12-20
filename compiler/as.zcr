@@ -45,7 +45,6 @@ import "as_arm64.zcr";
 // Assembly source grows independently of the output/image format capacities.
 // ---------------------------------------------------------------------------
 
-const ASM_IMG     = 8192 + 4194304 + 2097152 + 65536;  // legacy PE buffer
 const ASM_I64_MAX = 9223372036854775807;
 const ASM_BASE    = 4194304;      // 0x400000
 const ASM_HDR     = 120;          // ELF64 header 64 + one program header 56
@@ -86,6 +85,8 @@ const PE_TEXT_RVA = 4096;          // 0x1000: .text is the first section
 const PE_SECT     = 4096;          // section alignment
 const PE_FILE     = 512;           // file alignment
 const PE_HDR      = 512;           // header bytes; also the file offset of .text
+// PE32+ images admitted by the Windows loader are at most 2 GiB.
+const PE_IMAGE_MAX = 2147483648;
 const PE_IMPS     = 64;            // .import directives (one per imported function)
 const PE_IMP_BYTES = 64 * 32;
 const PE_SLOTS    = 64;            // IAT slots: one per unique function name
@@ -625,14 +626,14 @@ fn op(g, k, p0, n0) {
 import "as_span.zcr";
 
 fn asm_out_cap(g) { return get64(g + 416); }
-fn asm_has_measured_image(g) { return !is_pe(g); }
 fn asm_img_cap(g) {
-    if (!asm_has_measured_image(g)) { return ASM_IMG; }
-    return get64(g + 440);
+    let cap = get64(g + 440);
+    if (is_pe(g) && cap == 0) { return PE_IMAGE_MAX; }
+    return cap;
 }
 fn asm_measuring(g) {
     if (G_TGT(g) == 2 || G_TGT(g) == 4) { return G_MODE(g) == 1; }
-    return asm_has_measured_image(g) && G_MODE(g) != 3;
+    return G_MODE(g) != 3;
 }
 
 fn asm_output_plane(g, owner, capacity, start) {
@@ -831,6 +832,14 @@ fn pe_slot_add(g, p, n, rva) {
 
 // A 64-bit absolute label load needs IMAGE_REL_BASED_DIR64 so a relocated image still works.
 fn pe_abs_add(g, off) {
+    if (G_MODE(g) == 3) {
+        let pos = get64(g + 456);
+        if (pos >= G_PE_NABS(g) || get64(G_PE_ABS(g) + pos * 8) != off) {
+            a_fail(G_LINE(g), "internal error: PE relocation differs from its measured layout");
+        }
+        put64(g + 456, pos + 1);
+        return 0;
+    }
     let n = G_PE_NABS(g);
     if (n >= PE_ABS) { a_fail(G_LINE(g), "too many absolute label references (limit 8192)"); }
     put64(G_PE_ABS(g) + n * 8, off);
@@ -1157,7 +1166,7 @@ fn mov(g, mp, mn) {
             b32(g, v);
             return 0;
         }
-        if (G_MODE(g) == 3 && is_pe(g) && is_lit == 0) {
+        if (G_MODE(g) != 1 && is_pe(g) && is_lit == 0) {
             // REX.W + B8+rd, then the 8-byte value. The value is the label address, so a relocated
             // image must record it as IMAGE_REL_BASED_DIR64 (asm0/pe.py does the same).
             pe_abs_add(g, G_OFF_T(g) + 2);
@@ -1802,12 +1811,15 @@ fn set_seg(g, s) {
         put64(g + 40, seg_off(g));
     } else if (s == 1) {
         asm_output_plane(g, G_IMG(g), asm_img_cap(g), hdr_of(g));
+        if (is_pe(g)) { put64(g + 416, G_TLEN(g)); }
         put64(g + 40, G_OFF_T(g));
     } else if (s == 3) {
         asm_output_plane(g, G_IMG(g), asm_img_cap(g), hdr_of(g) + G_TLEN(g));
+        if (is_pe(g)) { put64(g + 416, G_ROLEN(g)); }
         put64(g + 40, G_OFF_RO(g));
     } else {
         asm_output_plane(g, G_IMG(g), asm_img_cap(g), xdata_off(g));
+        if (is_pe(g)) { put64(g + 416, get64(g + 448)); }
         put64(g + 40, G_OFF_D(g));
     }
     return 0;
@@ -1911,7 +1923,7 @@ fn proc(g, p0, n0, line) {
 fn pass(g, mode) {
     put64(g + 104, mode);
     // Repeatable measured metadata, including a single .stack per source.
-    if (mode == 2) { put64(g + 256, 0); }
+    if (mode == 2) { put64(g + 256, 0); put64(g + 208, 0); }
     let r = relax_state(g);
     if (r != 0 && relax_phase(r) == 2) { put64(r + 32, 0); }
     put64(g + 96, b2(mode == 3, 1, 0));
@@ -1920,8 +1932,11 @@ fn pass(g, mode) {
     put64(g + 128, 0);
     put64(g + 160, 0);
     if (asm_measuring(g)) {
-        put64(g + 416, ASM_I64_MAX - base_of(g));
-    } else { asm_output_plane(g, G_IMG(g), asm_img_cap(g), hdr_of(g)); }
+        put64(g + 416, b2(is_pe(g), PE_IMAGE_MAX, ASM_I64_MAX - base_of(g)));
+    } else {
+        asm_output_plane(g, G_IMG(g), asm_img_cap(g), hdr_of(g));
+        if (is_pe(g)) { put64(g + 416, G_TLEN(g)); }
+    }
     put64(g + 40, 0);
     let src = G_SRC(g);
     let n = G_SRC_N(g);
@@ -2618,7 +2633,7 @@ fn pe_section(img, off, name, vsize, va, rawsize, rawptr, chars) {
     return 0;
 }
 
-fn pe_build(g) {
+fn pe_build(g, write) {
     let img = G_IMG(g);
     let text_total = G_TLEN(g) + G_OFF_RO(g);
     let dlen = G_OFF_D(g);
@@ -2636,6 +2651,10 @@ fn pe_build(g) {
     var size_image = rdata_rva + rdata_len;
     if (reloc_len != 0 && reloc_rva + reloc_len > size_image) { size_image = reloc_rva + reloc_len; }
     size_image = align_to(size_image, PE_SECT);
+    if (size_image > PE_IMAGE_MAX) {
+        a_fail(G_LINE(g), "PE32+ virtual image size exceeds 2 GiB");
+    }
+    if (!write) { return total; }
     var nsec = 2;
     if (reloc_len != 0) { nsec = 3; }
 
@@ -2825,7 +2844,7 @@ fn asm_cap_common(g, n, total) {
     var ceiling = 0 - 1;
     if (sym_budget(g) != 0) { ceiling = sym_budget(g); }
     asm_cap_row("symbol_peak_bucket_bytes", sym_peak(g), ceiling);
-    asm_cap_row("image_bytes", total, b2(asm_has_measured_image(g), 0 - 1, asm_img_cap(g)));
+    asm_cap_row("image_bytes", total, b2(is_pe(g), PE_IMAGE_MAX, 0 - 1));
 }
 
 fn main(h, sp) {
@@ -2834,8 +2853,9 @@ fn main(h, sp) {
         return 1;
     }
 
-    let g = alloc(448);
-    zcr_memset(g, 0, 448);
+    // +440 measured image extent, +448 PE data extent, +456 PE relocation replay index.
+    let g = alloc(464);
+    zcr_memset(g, 0, 464);
     var relax = 0;
 
     //     The target lives at g + 144. The default is linux-x86_64: the output is byte-for-byte identical to the one without the option.
@@ -2923,10 +2943,6 @@ fn main(h, sp) {
     put64(g + 0, src);
     put64(g + 8, n);
     var img = 0;
-    if (!asm_has_measured_image(g)) {
-        img = alloc(ASM_IMG);
-        put64(g + 16, img);
-    }
     sym_resize(g, as_symbol_sizes::INITIAL_BUCKETS);
     put64(g + 72, alloc(ASM_OPS));
 
@@ -2960,9 +2976,6 @@ fn main(h, sp) {
         let saved = relax_plan(g, r);
         if (saved != 0) {
             let old_tlen = G_TLEN(g);
-            var dirty = hdr_of(g) + old_tlen + G_ROLEN(g);
-            let data_end = xdata_off(g) + G_OFF_D(g);
-            if (data_end > dirty && G_OFF_D(g) != 0) { dirty = data_end; }
             put64(r, 2);
             relax_clear_symbols(g);
             pass(g, 1);
@@ -2974,10 +2987,6 @@ fn main(h, sp) {
                 pass(g, 1);
                 put64(g + 64, data_va(g));
                 pass(g, 2);
-            } else if (!asm_has_measured_image(g)) {
-                // Counting passes for other targets write scratch bytes to the shared image.
-                // Remove stale all-long bytes from newly exposed file padding.
-                zcr_memset(img, 0, dirty);
             }
         } else { put64(r, 0); }
     }
@@ -2985,7 +2994,7 @@ fn main(h, sp) {
         a_fail(0, "primary assembly must place _start at the text entry");
     }
     let dlen = G_OFF_D(g);
-    if (asm_has_measured_image(g)) {
+    if (!is_pe(g)) {
         var cap = 0;
         if (is_macho(g)) { cap = macho_image_reserve(g, dlen); }
         else { cap = elf_size_add(g, elf_data_start(g), dlen); }
@@ -2997,9 +3006,20 @@ fn main(h, sp) {
         put64(g + 16, img);
         put64(g + 440, cap);
     }
+    if (is_pe(g)) {
+        put64(g + 448, dlen);
+        let cap = pe_build(g, 0);
+        img = sys_mem_alloc(cap);
+        if (img <= 0) { a_fail(G_LINE(g), "cannot allocate measured PE image"); }
+        put64(g + 16, img);
+        put64(g + 440, cap);
+    }
     //     The IAT slots are an input of pass 3: a callimp patches its displacement while it is emitted.
     if (is_pe(g)) { pe_prepare(g); }
     pass(g, 3);
+    if (is_pe(g) && get64(g + 456) != G_PE_NABS(g)) {
+        a_fail(0, "internal error: PE relocation count differs from its measured layout");
+    }
     if (r != 0 && relax_phase(r) == 2 &&
         (get64(r + 48) != 0 || get64(r + 32) != relax_count(r))) {
         a_fail(0, "internal error: short branch emission differs from its verified layout");
@@ -3020,7 +3040,7 @@ fn main(h, sp) {
     //     coincidence of write ordering, not a design. An explicit branch does not have this problem.
     var total = 0;
     if (is_pe(g)) {
-        total = pe_build(g);
+        total = pe_build(g, 1);
     } else if (is_macho(g)) {
         total = build_macho(g);
     } else {
