@@ -15,11 +15,12 @@ for variant in default optimized; do
     fi
     set --
     case "$target" in
-        linux-x86_64) set -- -nostartfiles ;;
-        macos-x86_64|macos-aarch64) ;;
+        linux-x86_64) set -- -nostartfiles -Wl,-e,_start ;;
+        macos-aarch64) set -- -nostartfiles -Wl,-e,_start ;;
+        macos-x86_64) set -- -arch x86_64 ;;
         *) echo "Unsupported LLVM scalar test target: $target" >&2; exit 2 ;;
     esac
-    "$clang_bin" -O0 -Wno-override-module "$@" -Wl,-e,_start "$work/$variant.ll" -o "$work/$variant"
+    "$clang_bin" -O0 -Wno-override-module "$@" "$work/$variant.ll" -o "$work/$variant"
     rc=0
     "$work/$variant" > "$work/stdout" 2> "$work/stderr" || rc=$?
     test "$rc" = 42 && test ! -s "$work/stdout" && test ! -s "$work/stderr"
