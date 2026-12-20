@@ -26,9 +26,9 @@ def exercise(exe, cwd, temp, label, env=None):
 
     matches(output("-c", "-q", ".a[1].b", "-", stdin=b'{"a":[1,{"b":"x"}]}'),
             b'"x"\n', f"{label}: stdin query")
-    sample = temp / "有 空格.json"
-    sample.write_bytes('{"greeting":"你好","total":3}'.encode())
-    matches(output("-c", "-q", ".greeting", sample), '"你好"\n'.encode(),
+    sample = temp / "\u6709 \u7a7a\u683c.json"
+    sample.write_bytes('{"greeting":"\u4f60\u597d","total":3}'.encode())
+    matches(output("-c", "-q", ".greeting", sample), '"\u4f60\u597d"\n'.encode(),
             f"{label}: Unicode filename")
     matches(output("-c", stdin=b"{}"), b"{}\n", f"{label}: compact format")
     exact = b"0" + b" " * 262143
@@ -87,7 +87,7 @@ def assert_checked_build(command, cwd, temp, label, env=None):
     print(f"PASS: {label}: checked build rejects unmarked allocation")
 
 def exercise_lint(exe, cwd, temp, label, env=None):
-    sample = temp / "要检查.json"
+    sample = temp / "\u8981\u68c0\u67e5.json"
 
     def run_lint(*args):
         r = subprocess.run([exe, *args], cwd=cwd, env=env, capture_output=True, timeout=15)

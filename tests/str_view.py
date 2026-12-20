@@ -4,14 +4,14 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = r'''import "std:args";
+SOURCE = '''import "std:args";
 import "std:io";
 
 fn size(bytes: scoped []u8) i64 { return len(bytes); }
 fn byte(bytes: scoped []u8) i64 { return bytes[0]; }
 fn inspect(bytes: scoped []u8) i64 {
     if (io::write_all(io::STDOUT, bytes) != len(bytes)) { return -5; }
-    let text: []u8 = "A词😀Z";
+    let text: []u8 = "A\u8bcd😀Z";
     for (var i = 0; i + len(bytes) <= len(text); i = i + 1) {
         var j = 0;
         while (j < len(bytes) && text[i + j] == bytes[j]) { j = j + 1; }
@@ -26,10 +26,10 @@ fn main() i64 {
     let missing: str = args::get(-1);
     let empty = "";
     let nul: str = 0;
-    let terminated = "x\0tail";
+    let terminated = "x\\0tail";
     if (missing != 0 || empty == 0 || size(str_view(missing)) || size(str_view(empty)) ||
         size(str_view(nul)) || size(str_view(0)) || size(str_view(args::get(99)))) { return 1; }
-    if (size(str_view(terminated)) != 1 || byte(str_view("\xff")) != 255) { return 2; }
+    if (size(str_view(terminated)) != 1 || byte(str_view("\\xff")) != 255) { return 2; }
     if (stable == 0 && size(str_view(stable)) == 0) { return 3; }
     return inspect(str_view(stable)) + 43;
 }
@@ -52,7 +52,7 @@ class CheckedMemory(Memory):
         return super().load(base, off, width)
 
 mod = parse(sys.stdin.read())
-for raw, expected in ((None, 3), ("", 43), ("😀", 47), ("missing", 42), ("词", 44)):
+for raw, expected in ((None, 3), ("", 43), ("😀", 47), ("missing", 42), ("\u8bcd", 44)):
     m = Interp(mod, CheckedMemory())
     argv = m.mem_floor
     payload = argv + 64
@@ -122,7 +122,7 @@ def exercise(compiler, root, target, work, *, build, cli, env=None):
         assert (p.returncode, p.stdout, p.stderr) == expected, p
 
     cases = (([], (3, b"", b"")), ([""], (43, b"", b"")), (["😀"], (47, "😀".encode(), b"")),
-             (["词"], (44, "词".encode(), b"")), (["missing"], (42, b"missing", b"")))
+             (["\u8bcd"], (44, "\u8bcd".encode(), b"")), (["missing"], (42, b"missing", b"")))
     flags = ["--safe", "--emit=ir", "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix()]
     for suffix, opts in (("", []), ("-opt", ["--opt"])):
         exe = build("scoped-text" + suffix, arg, *opts)

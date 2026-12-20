@@ -26,7 +26,7 @@ PAIRS = 7
 
 SMALL_DOC = {
     "id": "item-1234567890abcdef",
-    "name": "Example 名称",
+    "name": "Example \u540d\u79f0",
     "addedAt": "2000-01-01T07:39:56.000001+00:00",
     "modifiedAt": "2000-01-01T08:00:00.000002+00:00",
     "category": 17,
@@ -139,7 +139,7 @@ fn construct_doc(out: []mut u8) i64 {
     if (jsonref::writer_key(w, "id") != 0) { return 0 - 2; }
     if (jsonref::writer_string(w, "item-1234567890abcdef") != 0) { return 0 - 2; }
     if (jsonref::writer_key(w, "name") != 0) { return 0 - 2; }
-    if (jsonref::writer_string(w, "Example 名称") != 0) { return 0 - 2; }
+    if (jsonref::writer_string(w, "Example \xe5\x90\x8d\xe7\xa7\xb0") != 0) { return 0 - 2; }
     if (jsonref::writer_key(w, "addedAt") != 0) { return 0 - 2; }
     if (jsonref::writer_string(w, "2000-01-01T07:39:56.000001+00:00") != 0) { return 0 - 2; }
     if (jsonref::writer_key(w, "modifiedAt") != 0) { return 0 - 2; }
@@ -221,7 +221,7 @@ fn construct_doc(out: []mut u8) i64 {
     if (json::writer_key(mut ws, seen, kind, want, out, -1, "id") != 0) { return 0 - 2; }
     if (json::writer_string(mut ws, seen, kind, want, out, -1, "item-1234567890abcdef") != 0) { return 0 - 2; }
     if (json::writer_key(mut ws, seen, kind, want, out, -1, "name") != 0) { return 0 - 2; }
-    if (json::writer_string(mut ws, seen, kind, want, out, -1, "Example 名称") != 0) { return 0 - 2; }
+    if (json::writer_string(mut ws, seen, kind, want, out, -1, "Example \xe5\x90\x8d\xe7\xa7\xb0") != 0) { return 0 - 2; }
     if (json::writer_key(mut ws, seen, kind, want, out, -1, "addedAt") != 0) { return 0 - 2; }
     if (json::writer_string(mut ws, seen, kind, want, out, -1, "2000-01-01T07:39:56.000001+00:00") != 0) { return 0 - 2; }
     if (json::writer_key(mut ws, seen, kind, want, out, -1, "modifiedAt") != 0) { return 0 - 2; }

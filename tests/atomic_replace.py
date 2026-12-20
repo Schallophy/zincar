@@ -9,7 +9,7 @@ FIXTURE = Path("tests/fixtures/atomic-replace.zcr")
 
 
 def native(exe, work, *, windows=False, env=None):
-    parent = work / "atomic 雪"
+    parent = work / "atomic \u96ea"
     parent.mkdir()
     dest = parent / "data"
     old = b"old bytes"

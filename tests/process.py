@@ -20,7 +20,7 @@ if mode == "signal":
     os.kill(os.getpid(), signal.SIGTERM)
     sys.exit(89)
 
-assert sys.argv[2:] == ["", "two words", ";literal", "$(literal)", "'\"\\", "雪"], sys.argv
+assert sys.argv[2:] == ["", "two words", ";literal", "$(literal)", "'\"\\", "\u96ea"], sys.argv
 assert os.environ["ZCR_CHILD"] == "x=y"
 assert os.environ["ZCR_EMPTY"] == ""
 assert "ZCR_TEST_PARENT_ENV" not in os.environ
@@ -54,7 +54,7 @@ fn main() i64 {
     let empty = blank[0..0];
     let env: [2]str = ["ZCR_CHILD=x=y", "ZCR_EMPTY="];
     let args: [10]str = ["-I", "-B", @CHILD@, "echo", "", "two words",
-                        ";literal", "$(literal)", "'\"\\", "雪"];
+                        ";literal", "$(literal)", "'\"\\", "\xe9\x9b\xaa"];
     if (!expect(process::run(cmd, args, env), 1, 0)) { return 10; }
 
     let exit_127: [5]str = ["-I", "-B", @CHILD@, "exit", "127"];

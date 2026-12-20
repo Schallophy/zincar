@@ -4,8 +4,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-ARGV = ["C:/词", "n.😀"]
-EXPECTED = "C:/词\\n.😀".encode("utf-8")
+ARGV = ["C:/\u8bcd", "n.😀"]
+EXPECTED = "C:/\u8bcd\\n.😀".encode("utf-8")
 
 
 def exercise(compiler, root, target, fixture, work, *, build, cli, env=None):

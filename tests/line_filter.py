@@ -6,7 +6,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 USAGE = b"usage: line-filter [--max-line-bytes N] [--] NEEDLE [FILE|-]\n"
 SPLIT = b"hit" + b"x" * (8191 - 3)
-LONG_NEEDLE = "词" + "x" * 8192
+LONG_NEEDLE = "\u8bcd" + "x" * 8192
 LARGE = LONG_NEEDLE.encode() + b"y" * (384 * 1024) + b"\x00\xff"
 CASES = (
     ("binary split CRLF", ["hit"], SPLIT + b"\r\nignore\r\nhit\x00\xff\r",

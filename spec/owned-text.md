@@ -14,7 +14,7 @@ fn empty() Text {
 
 fn main() i64 {
     let message = empty()
-    if (text_append(message, "你好") != 0) { return 1; }
+    if (text_append(message, "\xe4\xbd\xa0\xe5\xa5\xbd") != 0) { return 1; }
     if (io::write_bytes_line(io::STDOUT, text_view(message)) < 0) { return 1; }
     return 0
 }

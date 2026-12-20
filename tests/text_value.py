@@ -21,7 +21,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
 
     for suffix, flags in (("", ()), ("-opt", ("--opt",))):
         p = run([build("text-value" + suffix, FIXTURE, *flags)])
-        assert (p.returncode, p.stdout, p.stderr) == (42, "A\0中😀\n\n".encode("utf-8"), b""), p
+        assert (p.returncode, p.stdout, p.stderr) == (42, "A\0\u4e2d😀\n\n".encode("utf-8"), b""), p
         ir = compile_ir(FIXTURE, *flags)
         assert ir.returncode == 0 and not ir.stderr, ir
         read = ir.stdout.split(b"fn measure_text(", 1)[1].split(b"\nfn ", 1)[0]
@@ -33,7 +33,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         driver = ("import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
                   "runpy.run_module('ir.interp', run_name='__main__')")
         p = run([sys.executable, "-I", "-B", "-c", driver, str(ROOT), path])
-        assert (p.returncode, p.stdout, p.stderr) == (42, "A\0中😀\n\n".encode("utf-8"), b""), p
+        assert (p.returncode, p.stdout, p.stderr) == (42, "A\0\u4e2d😀\n\n".encode("utf-8"), b""), p
 
     literal = work / "text-ascii-literal.zcr"
     literal.write_text('fn main() i64 { let t = text(); return text_append(t, "ASCII\\0"); }',
@@ -103,7 +103,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         assert p.returncode != 0 and b"Text parameters require an ordinary safe non-entry function" in p.stderr, p
 
     join = build("text-join", EXAMPLE, "--opt")
-    for args in ((), ("", "猫", "😀"), ("e\u0301", "Hello"), ("界" * 256, "fin")):
+    for args in ((), ("", "\u732b", "😀"), ("e\u0301", "Hello"), ("\u754c" * 256, "fin")):
         p = run([join, *args])
         assert (p.returncode, p.stdout, p.stderr) == (0, " ".join(args).encode() + b"\n", b""), p
     if sys.platform != "win32":

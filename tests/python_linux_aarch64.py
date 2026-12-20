@@ -89,15 +89,15 @@ def main():
 
         if not args.inspect_only:
             data = b"\0\xff\r\nZ"
-            relative = "输入 file"
+            relative = "\u8f93\u5165 file"
             (work / relative).write_bytes(data)
             received = bytes(range(256)) * 81
             prefix = (args.emulator,) if args.emulator else ()
-            run = subprocess.run((*prefix, str(binary), "--a 中文", "", relative),
+            run = subprocess.run((*prefix, str(binary), "--a \u4e2d\u6587", "", relative),
                                  input=received, capture_output=True, cwd=work, timeout=60)
             assert run.returncode == 42, run
             assert run.stderr == b"stderr\n", run
-            assert run.stdout == data + "--a 中文".encode() + received, run.stdout[:80]
+            assert run.stdout == data + "--a \u4e2d\u6587".encode() + received, run.stdout[:80]
 
     mode = "ELF only" if args.inspect_only else ("emulated" if args.emulator else "native")
     print(f"Linux AArch64 Python backend PASS ({mode})")

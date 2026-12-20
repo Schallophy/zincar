@@ -50,13 +50,13 @@ def native(artifacts):
         for name in ("plain", "opt"):
             exe = artifacts / (name + ".exe")
             check_pe(exe.read_bytes(), True)
-            path = Path(tmp) / (name + " 文档.txt")
-            append = Path(tmp) / (name + " 追加.txt")
+            path = Path(tmp) / (name + " \u6587\u6863.txt")
+            append = Path(tmp) / (name + " \u8ffd\u52a0.txt")
             failures = {68: "create", 69: "append open", 73: "first write",
                         74: "first close", 75: "second write", 76: "second close",
                         77: "append-only path"}
             for pass_no in range(2):  # missing paths, then existing paths
-                result = run([exe, "", "测试", path, append])
+                result = run([exe, "", "\u6d4b\u8bd5", path, append])
                 assert (result.returncode, result.stdout, result.stderr) == (
                     42, b"firstsecond", b"arm64 ready"), (failures.get(result.returncode), result)
                 assert path.read_bytes() == b"firstsecond"  # each creation truncates

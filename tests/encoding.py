@@ -14,7 +14,7 @@ FIXTURE = ROOT / "tests/fixtures/encoding.zcr"
 def corpus():
     rand = random.Random(4648)
     vectors = [b"", b"f", b"fo", b"foo", b"foob", b"fooba", b"foobar",
-               b" !~*+/%\0", "你🌍".encode(), b"\xfb\xff\xef",
+               b" !~*+/%\0", "\u4f60🌍".encode(), b"\xfb\xff\xef",
                bytes(range(255)), bytes(range(255, 0, -1))]
     vectors += [bytes(rand.randrange(256) for _ in range(rand.randrange(96)))
                 for _ in range(14)]

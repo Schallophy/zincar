@@ -175,7 +175,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
 
         stdio = build("std-io", STDIO)
         for data in (b"", b"input", b"a\0b"):
-            expected = b"|ok\n\n" + "词😀\n\n词😀\n\n".encode()
+            expected = b"|ok\n\n" + "\u8bcd😀\n\n\u8bcd😀\n\n".encode()
             verify(stdio, status=0, data=data, output=data + expected, errors=b"note\n")
         for blocked, status, prefix in (("stdout", 3, b""), ("stderr", 4, b"|ok\n")):
             with full.open("rb") as readonly:
@@ -188,7 +188,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         assert full.read_bytes() == b")"
         passed("std-io")
         file_io = build("std-io-file", STDIO_FILE)
-        unicode_file = work / "要过滤 !.txt"
+        unicode_file = work / "\u8981\u8fc7\u6ee4 !.txt"
         unicode_file.write_bytes(b")")
         verify(file_io, unicode_file, missing, status=0)
         passed("std-io-file")
@@ -208,7 +208,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         # This runs on the actual host, including the source-installed
         # Windows driver, with the same normalized output handling as above.
         # The Windows entry must preserve quoting and normalize UTF-16 argv.
-        payload = '词 😀 "quote" ' + chr(92)
+        payload = '\u8bcd 😀 "quote" ' + chr(92)
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
             verify(build("std-args" + suffix, ARGS, *flags), "with space", "",
                    status=0, output=b"with space\n")

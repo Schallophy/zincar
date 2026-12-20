@@ -50,7 +50,7 @@ export "C" fn hosted_entry() i32 {
     return 42;
 }
 """
-ENV = {"KEY_PREFIX": "decoy", "KEY_EMPTY": "", "KEY": "词😀=a"}
+ENV = {"KEY_PREFIX": "decoy", "KEY_EMPTY": "", "KEY": "\u8bcd😀=a"}
 
 
 def main(compiler):
@@ -71,9 +71,9 @@ def main(compiler):
             with asm.open("wb") as out:
                 subprocess.run([*command, "--c-entry", *flags], stdout=out, check=True)
             subprocess.run([os.getenv("CC", "cc"), *link, asm, "-o", app], check=True)
-            result = subprocess.run([app, "", "词😀"], env=ENV, capture_output=True, timeout=10)
+            result = subprocess.run([app, "", "\u8bcd😀"], env=ENV, capture_output=True, timeout=10)
             assert (result.returncode, result.stdout, result.stderr) == (
-                42, "词😀词😀=a".encode(), b""), result
+                42, "\u8bcd😀\u8bcd😀=a".encode(), b""), result
             assert subprocess.run([app], env=ENV, timeout=10).returncode == 2
             child = subprocess.run([app, "a", "", "/usr/bin/env"], env=ENV,
                                    capture_output=True, timeout=10)

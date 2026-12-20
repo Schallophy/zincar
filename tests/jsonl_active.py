@@ -19,7 +19,7 @@ def check(binary, data, expected, *, status=0, error=b""):
 def exercise_file_and_limits(binary):
     with tempfile.TemporaryDirectory(prefix="jsonl file ") as tmp:
         cwd = Path(tmp)
-        source = cwd / "-input 雪.jsonl"
+        source = cwd / "-input \u96ea.jsonl"
 
         def run(args, data, expected, status=0, error=b"", file=False):
             cmd = [binary, *args]
@@ -36,7 +36,7 @@ def exercise_file_and_limits(binary):
                 (cwd / "renamed").unlink()
 
         out = b'{"active":true}\n'
-        large = b'{"name":"' + "雪😀".encode() * 48000 + b'"}'
+        large = b'{"name":"' + "\u96ea😀".encode() * 48000 + b'"}'
         for file in (False, True):
             run([], b"{}\r\n" + large, out + large[:-1] + b',"active":true}\n', file=file)
             run([], b"{}\n" + large + b"oops\n{}\n", out, 1, b"line 2, byte column ", file)
@@ -135,7 +135,7 @@ def exercise(binary, *, fixed=False):
         assert failed_write.returncode == 1, failed_write
         assert b"line 1: stdout write failed" in failed_write.stderr, failed_write
     if not fixed:
-        payload = "雪😀".encode() * 100000
+        payload = "\u96ea😀".encode() * 100000
         check(binary, b'{"nested":{"x":"' + payload + b'"},"tail":-0}\r\n{}\n',
               b'{"nested":{"x":"' + payload + b'"},"tail":-0,"active":true}\n{"active":true}\n')
         check(binary, b'{}\n{"x":"' + payload + b'"oops}\n', b'{"active":true}\n',

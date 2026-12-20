@@ -119,14 +119,14 @@ def package(directory):
 
 def launch(binary, work, payload):
     binary.chmod(0o755)
-    filename = "输入 file"
+    filename = "\u8f93\u5165 file"
     data = b"\0\xff\r\nZ"
     (work / filename).write_bytes(data)
     run_env = os.environ.copy()
-    result = subprocess.run((binary, "--a 中文", "", filename), cwd=work,
+    result = subprocess.run((binary, "--a \u4e2d\u6587", "", filename), cwd=work,
                             input=payload, capture_output=True, timeout=30, env=run_env)
     assert (result.returncode, result.stdout, result.stderr) == (
-        42, data + "--a 中文".encode() + payload, b"stderr\n"
+        42, data + "--a \u4e2d\u6587".encode() + payload, b"stderr\n"
     ), (result.returncode, result.stdout[:80], result.stderr)
 
 

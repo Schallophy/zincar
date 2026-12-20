@@ -25,8 +25,8 @@ def exercise(compiler, root, target, work, *, build, env=None):
         assert run([sys.executable, "-I", "-B", "-c", driver, str(ROOT), path]) == (42, b"", b"")
 
     exe = build("text-lines", Path("examples/text-lines.zcr"), "--opt")
-    for data in (b"", b"a\0\r\n\nB\r", "猫\r\n😀\n".encode() * 40,
-                 ("中" * 32768 + "\r\nend").encode()):
+    for data in (b"", b"a\0\r\n\nB\r", "\u732b\r\n😀\n".encode() * 40,
+                 ("\u4e2d" * 32768 + "\r\nend").encode()):
         assert run([exe], data) == (0, data, b"")
     assert run([exe], b"good\r\n\xff\nend") == (1, b"good\r\n", b"text-lines: line 2: invalid UTF-8\n")
     print("OWNED TEXT STREAM PASS: exchange rollback, binary endings, long lines and diagnostics")
