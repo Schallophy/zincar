@@ -339,9 +339,27 @@ fn main(hp, sp) i64 {
         tst_bad(st, "seed1 --emit=ir failed");
         return tst_summary(st, "S3B");
     }
-    sh_set(rel, "ir/self.ir");
-    sh_golden(st, "self.ir (front-end output)", rel, out, tst_len(rself), env, update);
-    sh_round(st, ir, selfz, "self.ir (zincar-ir round-trip)", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    // This is live compiler output, not a frozen fixture. Compare a second
+    // compiler process and the entire reader/printer round trip to the first.
+    let expected_len = tst_len(rself);
+    let expected = alloc(OUT_CAP);
+    zcr_memcpy(expected, out, expected_len);
+    let again = tst_capture(av, env, out, OUT_CAP - 1);
+    if (expected_len < 32768 || expected_len >= OUT_CAP - 1 ||
+        tst_code(again) != 0 || !tst_eq(out, tst_len(again), expected, expected_len)) {
+        tst_bad(st, "large compiler IR is missing, truncated, or nondeterministic");
+    } else {
+        tst_ok(st, "independent large compiler IR emissions match");
+    }
+    put64(av + 0, ir);
+    put64(av + 8, selfz);
+    put64(av + 16, 0);
+    let canonical = tst_capture(av, env, out, OUT_CAP - 1);
+    if (tst_code(canonical) != 0 || !tst_eq(out, tst_len(canonical), expected, expected_len)) {
+        tst_bad(st, "lossless round trip of large compiler IR failed");
+    } else {
+        tst_ok(st, "large compiler IR round trips byte-for-byte");
+    }
 
     tst_out("[4/7] Normalize: collapse comments, whitespace, and escapes into a canonical form\n");
     let noisy = alloc(1024);
