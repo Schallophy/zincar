@@ -240,6 +240,70 @@ fn sf_reject(st, z1, env, tflag, scratch, name, msg, src) i64 {
     return 0;
 }
 
+// Check that an invalid division terminates through the language trap, not a
+// host fault or an ordinary successful return. Keep stderr separate from IR.
+fn sf_compound_trap(st, z1, zas, env, tflag, scratch, name, opt, source) i64 {
+    let src = alloc(1024);
+    let cas = alloc(1024);
+    let bin = alloc(1024);
+    sf_path(src, scratch, name, ".zcr");
+    sf_path(cas, scratch, name, ".s");
+    sf_path(bin, scratch, name, ".bin");
+    let err = alloc(ER_CAP);
+    let stat = alloc(16);
+    if (tst_write_str(src, source, env) != 0) {
+        tst_bad(st, "cannot write compound division fixture");
+        return 0;
+    }
+    if (sf_cc(z1, env, tflag, src, "--safe", opt, cas, err, ER_CAP - 1, stat) != 0 ||
+        sf_asm(zas, env, tflag, cas, bin, err, ER_CAP - 1, stat) != 0) {
+        sf_bad_detail(st, name, " build failed", err, get64(stat));
+        return 0;
+    }
+    let av = alloc(16);
+    put64(av, bin);
+    put64(av + 8, 0);
+    let out = alloc(1024);
+    let got = tst_code(sf_cap(av, env, out, 1023, err, ER_CAP - 1, stat));
+    if (got != 1) {
+        sf_bad_exit(st, name, got, 1);
+    } else if (tst_find(err, get64(stat), "invalid compound division") < 0) {
+        sf_bad_detail(st, name, " did not report the compound division trap", err, get64(stat));
+    } else {
+        sf_ok_exit(st, name, got);
+    }
+    return 0;
+}
+
+fn sf_compound_cases(st, z1, zas, env, tflag, scratch) i64 {
+    sf_reject(st, z1, env, tflag, scratch, "compound_expression", "syntax error:",
+        "fn main() i64 { var x: i64 = 1; return (x += 2); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_separated", "syntax error:",
+        "fn main() i64 { var x: i64 = 1; x + = 2; return x; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_increment", "syntax error:",
+        "fn main() i64 { var x: i64 = 1; x++; return x; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_read_only", "requires a mutable binding",
+        "fn main() i64 { let x: i64 = 1; x += 2; return x; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_read_only_array", "semantic error:",
+        "fn main() i64 { let a: [1]i64 = [1]; a[0] += 2; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_read_only_view", "semantic error:",
+        "fn main() i64 { var a: [1]i64 = [1]; let v: []i64 = a; v[0] += 2; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_narrow", "requires an i64 destination and operand",
+        "fn main() i64 { var b: u8 = 250; b += 6; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_unsigned", "requires an i64 destination and operand",
+        "fn main() i64 { var b: u64 = 1; b /= 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_mismatch", "requires an i64 destination and operand",
+        "fn main() i64 { var x: i64 = 1; var b: u8 = 2; x *= b; return x; }\n");
+
+    let zero = "fn divisor() i64 { return 0; }\nfn main() i64 { var a: [1]i64 = [17]; a[0] /= divisor(); return 42; }\n";
+    let overflow = "fn divisor() i64 { return -1; }\nfn main() i64 { var a: [1]i64 = [(-9223372036854775807 - 1)]; a[0] /= divisor(); return 42; }\n";
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero", 0, zero);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_opt", "--opt", zero);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow", 0, overflow);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow_opt", "--opt", overflow);
+    return 0;
+}
+
 // Compile an existing source with optional flags; report success/failure only.
 fn sf_compile(st, z1, env, tflag, scratch, src, x1, x2, okdesc, baddesc) i64 {
     let cas = alloc(1024);
@@ -573,6 +637,8 @@ fn main(hp, sp) i64 {
                 "The *T parameter of an unsafe fn was incorrectly blocked");
         }
     }
+
+    sf_compound_cases(st, z1, zas, env, tflag, scratch);
 
     // --- [4/4] default mode stays raw ---------------------------------------
     tst_out("[4/4] Default mode remains raw; pure safe examples can be compiled\n");
