@@ -9,6 +9,7 @@ import tempfile
 
 CI_SOURCE_REFERENCE = 1_048_576  # predecessor envelope, not a runtime capacity
 HISTORICAL_LABEL_MAX = 16_384
+FORMER_LIVE_LABEL_MAX = 20_480
 TOKEN_FIXTURE_SIZE = 167936  # historical reference used as an ordinary stress size
 SINGLE_SOURCE_MAX = 512 * 1024
 
@@ -27,7 +28,7 @@ def padded(main, size):
 
 
 def parse_usage(stdout):
-    if not re.fullmatch(rb"[0-9]+ - [0-9]+ - [0-9]+ (?:[0-9]+|-) [0-9]+ [0-9]+\r?\n", stdout):
+    if not re.fullmatch(rb"[0-9]+ - [0-9]+ - [0-9]+ (?:[0-9]+|-) [0-9]+ (?:[0-9]+|-)\r?\n", stdout):
         raise ValueError(f"invalid live capacity report: {stdout!r}")
     return [None if word == b"-" else int(word) for word in stdout.split()]
 
@@ -90,9 +91,9 @@ def verify(target, compiler, assembler):
     stats = parse_usage(result.stdout)
     cap = CI_SOURCE_REFERENCE
 
-    label_cap = stats[7]
-    if label_cap <= HISTORICAL_LABEL_MAX:
-        raise ValueError("live generated label limit did not advance past the historical 8192")
+    if stats[7] is not None or stats[6] <= 0:
+        raise ValueError(f"unexpected standalone generated label limit: {stats[6:8]}")
+    print(f"Compiler capacity: {stats[6]} generated IR labels (shared arena)", flush=True)
     print(f"Compiler capacity: live lexer tokens {stats[2]} (dynamic)", flush=True)
     if stats[5] is not None or stats[4] <= 0:
         raise ValueError(f"invalid live dynamic AST report: {stats[4:6]}")
@@ -101,7 +102,6 @@ def verify(target, compiler, assembler):
     # predecessor by tests/bootstrap_token_anchor.py.
     for name, used, maximum in (
         ("source bytes (CI reference, not a runtime limit)", stats[0], CI_SOURCE_REFERENCE),
-        ("generated IR labels", stats[6], label_cap),
     ):
         if not 0 < used < maximum:
             raise ValueError(f"compiler {name}: no usable headroom ({used}/{maximum})")
@@ -410,8 +410,8 @@ def verify(target, compiler, assembler):
         source = "many-labels.zcr"
         (work / source).write_bytes(label_program(branches))
         usage = parse_usage(invoke([compiler, source, flag, "--capacity-usage"], cwd=work).stdout)
-        if not HISTORICAL_LABEL_MAX < usage[6] == labels < label_cap:
-            raise ValueError(f"expected {labels} generated labels, got {usage[6]} / {label_cap}")
+        if not HISTORICAL_LABEL_MAX < usage[6] == labels or usage[7] is not None:
+            raise ValueError(f"expected {labels} generated labels without a separate limit: {usage[6:8]}")
         ir = invoke([compiler, source, flag, "--emit=ir"], cwd=work).stdout
         # IR label identifiers are function-local. Compare scoped
         # definitions and ignore the reserved L0 function entry.
@@ -430,11 +430,11 @@ def verify(target, compiler, assembler):
         print(f"Capacity fixture: {labels} distinct IR labels crossed the old limit and assembled; "
               "native execution returned 42 (assembler symbols are a separate limit)",
               flush=True)
-        # Measure a mixed program at the unchanged IR-label limit, not a
+        # Retain the mixed program at the former IR-label limit, not a
         # label-only assembler microfixture. Each named data function lowers
         # three additional labels; a one-iteration loop adds one vs if/else.
         data_funcs = 900
-        mixed_branches, extra = divmod(label_cap - data_funcs * 3, 3)
+        mixed_branches, extra = divmod(FORMER_LIVE_LABEL_MAX - data_funcs * 3, 3)
         mixed_bytes = label_program(mixed_branches).replace(
             b"if (x) { x = 0; } else { x = 1; }",
             b"for (var j = 0; j < 1; j = j + 1) { x = 1 - x; }", extra)
@@ -446,25 +446,20 @@ def verify(target, compiler, assembler):
         mixed.write_bytes(mixed_bytes)
         measured = parse_usage(invoke([compiler, mixed.name, flag, "--capacity-usage"],
                                       cwd=work).stdout)
-        if measured[6] != label_cap:
-            raise ValueError(f"mixed workload did not reach the exact label limit: {measured}")
+        if measured[6:8] != [FORMER_LIVE_LABEL_MAX, None]:
+            raise ValueError(f"mixed workload did not reach the former label limit: {measured}")
         mixed_cas = work / "mixed-symbol-budget.cas"
         mixed_cas.write_bytes(invoke([compiler, mixed.name, flag], cwd=work).stdout)
         used, ceiling = assembler_usage(assembler, mixed_cas, flag, work)["symbol_slots"]
-        if used <= label_cap or ceiling is not None:
+        if used <= FORMER_LIVE_LABEL_MAX or ceiling is not None:
             raise ValueError(f"mixed workload did not exercise dynamic growth: {used}/{ceiling}")
         run_fixture(mixed.name)
-        print(f"Capacity fixture: exact {label_cap} IR labels, {used} assembler symbols; "
+        print(f"Capacity fixture: exact {FORMER_LIVE_LABEL_MAX} IR labels, {used} assembler symbols; "
               "native execution returned 42", flush=True)
 
-        (work / source).write_bytes(label_program(label_cap // 3 + 1))
-        failed = invoke([compiler, source, flag, "--emit=ir"], cwd=work, check=False)
-        diagnostic = f"too many generated labels (limit {label_cap})".encode()
-        if failed.returncode != 1 or failed.stdout or diagnostic not in failed.stderr:
-            raise ValueError(f"label overflow did not report {diagnostic!r}: "
-                             f"exit {failed.returncode}, stderr {failed.stderr[:512]!r}")
-        print(f"Capacity fixture: generated label overflow above {label_cap} rejected during lowering",
-              flush=True)
+        if target == "linux-x86_64":
+            print(invoke(["sh", "tools/check-label-growth.sh", compiler, assembler]).stdout.decode(),
+                  end="", flush=True)
 
         # Exercise every available active source frame with tiny files.
         # This is also run by the native Windows bootstrap (no cross-run).
