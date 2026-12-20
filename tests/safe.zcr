@@ -169,6 +169,10 @@ fn sf_bad_detail(st, name, what, eb, el) i64 {
 // [2/4] compile with --safe, assemble, run, compare the exit code.
 
 fn sf_run_case(st, z1, zas, env, tflag, scratch, name, want, src) i64 {
+    return sf_run_case_flag(st, z1, zas, env, tflag, scratch, name, want, src, 0);
+}
+
+fn sf_run_case_flag(st, z1, zas, env, tflag, scratch, name, want, src, flag) i64 {
     let srcp = alloc(1024);
     sf_path(srcp, scratch, name, ".zcr");
     let casp = alloc(1024);
@@ -182,7 +186,7 @@ fn sf_run_case(st, z1, zas, env, tflag, scratch, name, want, src) i64 {
         tst_bad(st, "cannot write the fixture");
         return 0;
     }
-    if (sf_cc(z1, env, tflag, srcp, "--safe", 0, casp, eb, ER_CAP - 1, stat) != 0) {
+    if (sf_cc(z1, env, tflag, srcp, "--safe", flag, casp, eb, ER_CAP - 1, stat) != 0) {
         sf_bad_detail(st, name, " compilation failed", eb, get64(stat));
         return 0;
     }
@@ -206,6 +210,10 @@ fn sf_run_case(st, z1, zas, env, tflag, scratch, name, want, src) i64 {
 // [3/4] compile with --safe, expect a rejection carrying msg.
 
 fn sf_reject(st, z1, env, tflag, scratch, name, msg, src) i64 {
+    return sf_reject_flag(st, z1, env, tflag, scratch, name, msg, src, 0);
+}
+
+fn sf_reject_flag(st, z1, env, tflag, scratch, name, msg, src, flag) i64 {
     let srcp = alloc(1024);
     sf_path(srcp, scratch, name, ".zcr");
     let eb = alloc(ER_CAP);
@@ -217,7 +225,7 @@ fn sf_reject(st, z1, env, tflag, scratch, name, msg, src) i64 {
         return 0;
     }
     let av = alloc(8 * 8);
-    sf_argv(z1, srcp, "--safe", 0, tflag, av);
+    sf_argv(z1, srcp, "--safe", flag, tflag, av);
     let r = sf_cap(av, env, ob, 4095, eb, ER_CAP - 1, stat);
     if (tst_code(r) == 0) {
         let d = alloc(512);
@@ -660,6 +668,45 @@ fn main(hp, sp) i64 {
             "--safe and --opt can be combined",
             "--safe --opt failed");
     }
+
+    // Resolve the real standard carriers, never a local enum that just shares their names.
+    let wcwd = alloc(4096);
+    let wlib = alloc(8192);
+    if (sys_getcwd(wcwd, 4096) != 0) {
+        tst_bad(st, "cannot find working directory for while-let checks");
+        return tst_summary(st, "S11");
+    }
+    var wp = tst_append(wlib, 0, "--stdlib-root=");
+    wp = tst_append(wlib, wp, wcwd);
+    wp = tst_append(wlib, wp, "/lib");
+    put8(wlib + wp, 0);
+    // Exercise a real source fixture and compiler diagnostics, not snapshots.
+    {
+        let src = alloc(8192);
+        let n = zcr_readfile("tests/fixtures/while-let.zcr", src, 8191);
+        if (n <= 0 || n >= 8191) {
+            tst_bad(st, "cannot read while-let fixture");
+        } else {
+            put8(src + n, 0);
+            sf_run_case_flag(st, z1, zas, env, tflag, scratch, "while_let", 42, src, wlib);
+        }
+    }
+    sf_reject(st, z1, env, tflag, scratch, "while_let_escape", "undefined variable x",
+        "enum Step { Done, Next(i64) } fn main() i64 { while let Next(x) = Step.Next(7) { break; } return x; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "while_let_readonly", "let binding",
+        "enum Step { Done, Next(i64) } fn main() i64 { while let Next(x) = Step.Next(7) { x = 8; break; } return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "while_let_scalar", "while let requires a tagged enum",
+        "fn main() i64 { while let Next(x) = 7 { break; } return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "while_let_variant", "unknown enum variant",
+        "enum Step { Done, Next(i64) } fn main() i64 { while let Wrong(x) = Step.Next(7) { break; } return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "while_let_arity", "wrong payload count",
+        "enum Step { Done, Next(i64) } fn main() i64 { while let Next() = Step.Next(7) { break; } return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "while_let_shape", "variant binding",
+        "enum Step { Done, Next(i64) } fn main() i64 { while let Next(7) = Step.Next(7) { break; } return 0; }\n");
+    sf_reject_flag(st, z1, env, tflag, scratch, "while_let_result", "while let cannot discard a Result alternative",
+        "use std.result\nfn main() i64 { while let Ok(x) = result::Result<i64,i64>.Err(7) { break; } return 0; }\n", wlib);
+    sf_reject_flag(st, z1, env, tflag, scratch, "while_let_owned_result", "while let cannot discard a Result alternative",
+        "use std.result\nfn make() result::Result<Text,i64> { return result::Result<Text,i64>.Err(7); }\nfn main() i64 { while let Ok(x) = make() { break; } return 0; }\n", wlib);
 
     return tst_summary(st, "S11");
 }

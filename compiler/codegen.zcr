@@ -4174,30 +4174,60 @@ fn gen_if(g, s) {
     return 0;
 }
 
+fn loop_push(g, again, done) {
+    let depth = get64(g + 80);
+    if (depth >= LOOPS_MAX) {
+        g_fail(g, get64(g + 176), "Nesting too deep (loop limit of 32 levels)");
+    }
+    let loop = get64(g + 72) + depth * 16;
+    put64(loop, again);
+    put64(loop + 8, done);
+    put64(g + 80, depth + 1);
+    return 0;
+}
+
 fn gen_while(g, s) {
     let lc = new_lab(g);
     let lb = new_lab(g);
     let lx = new_lab(g);
-
     emit_jump(g, lc);
     emit_label(g, lc);
     let cond = as_temp(g, gen_expr(g, n_kid(s, 0)));
     emit_br(g, cond, lb, lx);
-
     emit_label(g, lb);
-    // The loop stack only has LOOPS_MAX levels, and it **must be checked**. It used to be allocated but never checked, so 33 levels of
-    // nested while would write through the buffer — showing up as a SIGSEGV instead of a diagnostic.
-    // zincar has no growable containers, so a fixed size means "say something when the top is reached".
-    if (get64(g + 80) >= LOOPS_MAX) {
-        g_fail(g, get64(g + 176), "Nesting too deep (loop limit of 32 levels)");
-    }
-    put64(get64(g + 72) + get64(g + 80) * 16, lc);
-    put64(get64(g + 72) + get64(g + 80) * 16 + 8, lx);
-    put64(g + 80, get64(g + 80) + 1);
+    loop_push(g, lc, lx);
     gen_stmt(g, n_kid(s, 1));
     put64(g + 80, get64(g + 80) - 1);
-
     emit_jump(g, lc);
+    emit_label(g, lx);
+    return 0;
+}
+
+fn gen_while_let(g, s) {
+    let e = n_child(s);
+    let body = n_sib(e);
+    let tc = expr_type(g, e);
+    if (owned_result_tag(tc) || is_text_result(tc) ||
+        (is_enum(tc) && enum_std_carrier(n_blob(get64(g + 208)), tc) == 2)) {
+        g_fail(g, n_line(s), "while let cannot discard a Result alternative; use exhaustive match or propagate the error");
+    }
+    if (!is_enum(tc)) { g_fail(g, n_line(s), "while let requires a tagged enum"); }
+    let variant = find_variant(g, struct_by_id(g, enum_decl_id(tc)), body);
+    let frame = expr_frame(g, e);
+    let lc = new_lab(g);
+    let lb = new_lab(g);
+    let lx = new_lab(g);
+    emit_jump(g, lc);
+    emit_label(g, lc);
+    let base = gen_enum(g, e, tc);
+    let eq = new_tmp(g);
+    emit_binop(g, eq, 15, enum_word(g, base, 0), vnew(g, 0, n_extra(variant)));
+    emit_br(g, vnew(g, 1, eq), lb, lx);
+    emit_label(g, lb);
+    loop_push(g, lc, lx);
+    gen_match_arm(g, body, variant, base, tc, frame);
+    put64(g + 80, get64(g + 80) - 1);
+    if (!terminated(g)) { emit_jump(g, lc); }
     emit_label(g, lx);
     return 0;
 }
@@ -4599,6 +4629,29 @@ fn gen_enum(g, e, tc) {
     return base;
 }
 
+fn gen_match_arm(g, a, variant, base, tc, frame) {
+    scope_enter(g);
+    put64(g + 176, n_line(a));
+    var name = n_child(a);
+    var f = n_child(variant);
+    var off = 8;
+    while (name != 0) {
+        // An underscore still occupies one payload position, but creates no local.
+        if (!name_is(n_name(name), n_namelen(name), "_", 1)) {
+            let word = enum_word(g, base, off);
+            own_set(g, VN(word));
+            let b = declare(g, n_name(name), n_namelen(name), 1, VN(word), 0, enum_payload_type(tc, f), 0, 0);
+            if (tc_addr_like(enum_payload_type(tc, f))) { frame_set(g, b, frame); }
+        }
+        off = off + 8;
+        name = n_sib(name);
+        f = n_sib(f);
+    }
+    gen_stmt(g, n_blob(a));
+    scope_leave(g);
+    return 0;
+}
+
 fn gen_match(g, s) {
     let e = n_child(s);
     let tc = expr_type(g, e);
@@ -4637,25 +4690,7 @@ fn gen_match(g, s) {
             emit_br(g, vnew(g, 1, eq), yes, next);
             emit_label(g, yes);
         }
-        scope_enter(g);
-        put64(g + 176, n_line(a));
-        var name = n_child(a);
-        var f = n_child(variant);
-        var off = 8;
-        while (name != 0) {
-            // An underscore still occupies one payload position, but creates no local.
-            if (!name_is(n_name(name), n_namelen(name), "_", 1)) {
-                let word = enum_word(g, base, off);
-                own_set(g, VN(word));
-                let b = declare(g, n_name(name), n_namelen(name), 1, VN(word), 0, enum_payload_type(tc, f), 0, 0);
-                if (tc_addr_like(enum_payload_type(tc, f))) { frame_set(g, b, frame); }
-            }
-            off = off + 8;
-            name = n_sib(name);
-            f = n_sib(f);
-        }
-        gen_stmt(g, n_blob(a));
-        scope_leave(g);
+        gen_match_arm(g, a, variant, base, tc, frame);
         if (!terminated(g)) {
             emit_jump(g, done);
             join = 1;
@@ -4877,6 +4912,7 @@ fn gen_stmt(g, s) {
     if (k == 7) {
         return gen_if(g, s);
     }
+    if (k == AST_WHILE_LET) { return gen_while_let(g, s); }
     if (k == 8) {
         return gen_while(g, s);
     }
