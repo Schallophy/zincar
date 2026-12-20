@@ -16,3 +16,8 @@
 
 - Use a separate worktree or checkout. Keep the diff focused, preserve other contributors' uncommitted work, and use Conventional Commits.
 - Review the exact head and base before merging. Do not place unrelated or private project material, data, identifiers, or links in public commits, branches, fixtures, or PRs.
+
+## Keep English as the default
+
+- Use English for source comments, documentation, commit messages, PRs, and default diagnostics. Put translations of user-facing messages in the project's internationalization layer, not inline in compiler code or mixed into English docs.
+- Non-English text used explicitly as Unicode test data is not translated UI. Keep it limited to fixtures or examples demonstrating the exact text behavior; do not replace it with ASCII if that would remove coverage.
