@@ -4,7 +4,7 @@
 //
 //   1. .zcr -> standard Linux .s and --emit=ir against golden;
 //   2. diagnostics: golden, with the scratch directory normalized to <TMP>;
-//   3. capacity limits: golden diagnostics + a golden assembly hash;
+//   3. source capacity growth: semantic regression and an assembly hash;
 //   4. self-host via the low-level assembler protocol: zincar1 -> zincar2 -> zincar3,
 //      all three binaries identical.
 
@@ -491,13 +491,11 @@ fn main(hp, sp) i64 {
     nn = dv_subst(rbuf, buf, nn, scratch, "<TMP>");
     dv_cmp_buf(st, "relative paths appear verbatim in diagnostics", rbuf, nn, "tests/golden/driver/err/rel.err", env, upd, gbuf, 1048575, 0, 0);
 
-    tst_out("[5/6] source growth crosses old byte limits; 65536 lines remains a limit\n");
+    tst_out("[5/6] source growth crosses old byte and line limits\n");
     let mkfill = alloc(1024);
     tst_path(mkfill, scratch, "mkfill.py");
     let mkcap = alloc(1024);
     tst_path(mkcap, scratch, "mkcap.py");
-    let mklines = alloc(1024);
-    tst_path(mklines, scratch, "mklines.py");
     let exact = alloc(1024);
     tst_path(exact, scratch, "exact.zcr");
     let over = alloc(1024);
@@ -506,16 +504,14 @@ fn main(hp, sp) i64 {
     tst_path(exactcas, scratch, "exact.cas");
     let lines = alloc(1024);
     tst_path(lines, scratch, "lines.zcr");
-    let lineserr = alloc(1024);
-    tst_path(lineserr, scratch, "lines.err");
+    let lines_root = alloc(1024);
+    tst_path(lines_root, scratch, "lines-root.zcr");
     let capdir = alloc(1024);
     tst_path(capdir, scratch, "cap");
 
     let fillsrc = "import sys\np, n = sys.argv[1], int(sys.argv[2])\nhead = \"fn main() {\\n    return\"\ntail = \"0;\\n}\\n\"\npad = n - len(head) - len(tail)\nassert pad >= 1, pad\nopen(p, \"wb\").write((head + \" \" * pad + tail).encode())\n";
     let capsrc = "import os, sys\nd = sys.argv[1]\ndef fill(n, name, head=\"\"):\n    pre = head + \"fn \" + name + \"() { return\"\n    tail = \"0;\\n}\\n\"\n    pad = n - len(pre) - len(tail)\n    assert pad >= 1, pad\n    return pre + \" \" * pad + tail\nopen(os.path.join(d, \"d.zcr\"), \"w\").write(fill(270 * 1024, \"fill_d\"))\nopen(os.path.join(d, \"c.zcr\"), \"w\").write(fill(270 * 1024, \"fill_c\", 'include \"d.zcr\";\\n'))\nopen(os.path.join(d, \"b.zcr\"), \"w\").write(fill(270 * 1024, \"fill_b\", 'include \"c.zcr\";\\n'))\nopen(os.path.join(d, \"a.zcr\"), \"w\").write(fill(270 * 1024, \"main\", 'include \"b.zcr\";\\n'))\n";
-    let linessrc = "import sys\nopen(sys.argv[1], \"w\").write(\"\\n\" * 65536 + \"fn main() { return 0; }\\n\")\n";
-    if (tst_write_str(mkfill, fillsrc, env) != 0 || tst_write_str(mkcap, capsrc, env) != 0 ||
-        tst_write_str(mklines, linessrc, env) != 0) {
+    if (tst_write_str(mkfill, fillsrc, env) != 0 || tst_write_str(mkcap, capsrc, env) != 0) {
         tst_bad(st, "cannot write the capacity fixtures generators");
         return tst_summary(st, "S3I");
     }
@@ -627,27 +623,62 @@ fn main(hp, sp) i64 {
         tst_bad(st, "Expanded byte growth did not produce assembly");
     }
 
-    // More than 65536 lines after expansion.
-    let linav = alloc(4 * 8);
-    put64(linav + 0, py);
-    put64(linav + 8, mklines);
-    put64(linav + 16, lines);
-    put64(linav + 24, 0);
-    if (tst_run_quiet(linav, env) != 0) {
-        tst_bad(st, "cannot generate lines.zcr");
+    // Exercise line-map growth without a Python fixture generator.
+    let padding = 131073;
+    let good_tail = "fn main() i64 { return 42; }\n";
+    zcr_memset(buf, 10, padding);
+    zcr_memcpy(buf + padding, good_tail, zcr_strlen(good_tail));
+    if (tst_write_n(lines, buf, padding + zcr_strlen(good_tail), env) != 0) {
+        tst_bad(st, "cannot write the source line-map growth fixture");
         return tst_summary(st, "S3I");
     }
     put64(cav + 0, z1);
     put64(cav + 8, lines);
     put64(cav + 16, 0);
-    let lr = tst_capture_all(cav, env, buf, IR_CAP - 1);
-    if (tst_write_n(lineserr, buf, tst_len(lr), env) != 0) {
-        tst_bad(st, "cannot write lines.err");
+    let lines_cas = alloc(1024);
+    tst_path(lines_cas, scratch, "lines.cas");
+    let lines_bin = alloc(1024);
+    tst_path(lines_bin, scratch, "lines.bin");
+    put64(cav + 16, tflag);
+    put64(cav + 24, 0);
+    if (tst_output(cav, env, lines_cas) != 0) {
+        tst_bad(st, "line-map growth did not produce assembly");
+    } else {
+        put64(cav + 0, zas);
+        put64(cav + 8, lines_cas);
+        if (tst_output(cav, env, lines_bin) != 0 || tst_chmod_x(lines_bin) != 0) {
+            tst_bad(st, "cannot assemble the source line-map fixture");
+        } else {
+            put64(cav + 0, lines_bin);
+            put64(cav + 8, 0);
+            if (tst_run_quiet(cav, env) == 42) {
+                tst_ok(st, "131074 source lines compile and execute after line-map growth");
+            } else {
+                tst_bad(st, "source line-map fixture did not exit with code 42");
+            }
+        }
+    }
+    put64(cav + 0, z1);
+    put64(cav + 16, 0);
+
+    // An error from another file must still name that file and its original line.
+    let bad_tail = "fn helper() i64 { return missing; }\n";
+    zcr_memset(buf, 10, padding);
+    zcr_memcpy(buf + padding, bad_tail, zcr_strlen(bad_tail));
+    if (tst_write_n(lines, buf, padding + zcr_strlen(bad_tail), env) != 0 ||
+        tst_write_str(lines_root, "// root\ninclude \"lines.zcr\";\nfn main() i64 { return helper(); }\n", env) != 0) {
+        tst_bad(st, "cannot write the source line-map diagnostic fixture");
         return tst_summary(st, "S3I");
     }
-    nn = tst_read(lineserr, buf, IR_CAP - 1);
-    nn = dv_subst(rbuf, buf, nn, scratch, "<TMP>");
-    dv_cmp_buf(st, "line 65537: diagnostics vs golden", rbuf, nn, "tests/golden/driver/cap/lines.err", env, upd, gbuf, 1048575, 0, 0);
+    put64(cav + 8, lines_root);
+    let br = tst_capture_all(cav, env, buf, IR_CAP - 1);
+    var prefix = tst_append(rbuf, 0, lines);
+    prefix = tst_append(rbuf, prefix, ":131074:26: semantic error:");
+    if (tst_code(br) == 1 && tst_len(br) >= prefix && tst_eq(buf, prefix, rbuf, prefix) == 1) {
+        tst_ok(st, "expanded source diagnostic preserves the original path, line and column");
+    } else {
+        tst_bad(st, "expanded source diagnostic lost its original path or coordinates");
+    }
 
     tst_out("[6/6] S4: self-host 3 generations, sha256 must match (");
     tst_out(target);
