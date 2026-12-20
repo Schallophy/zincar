@@ -5,6 +5,7 @@
 // actually executed, and zincar1 -> zincar2 -> zincar3 converging on arm64.
 
 include "lib/suite.zcr";
+include "lib/live_main.zcr";
 
 const IR_CAP = 3145728;   // compiler/main.zcr is ~2.1 MB of .cas; 2 MiB truncated it
 const OUT_CAP = 65536;
@@ -270,7 +271,8 @@ fn main(hp, sp) i64 {
     }
 
     tst_out("[3/6] Run: stdout and exit code\n");
-    let av = alloc(5 * 8);
+    let av = alloc((5 + LIVE_MAIN_MODULE_MAX) * 8);
+    let main_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
     put64(av + 0, hello);
     put64(av + 8, 0);
     let hr = tst_capture(av, env, outb, OUT_CAP - 1);
@@ -373,7 +375,7 @@ fn main(hp, sp) i64 {
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
-    if (tst_output(av, env, c1) != 0) {
+    if (live_main_modules(av, 4, main_flags) == 0 || tst_output(av, env, c1) != 0) {
         tst_bad(st, "compiling compiler/main.zcr for arm64 failed");
         return tst_summary(st, "ARM64");
     }
@@ -450,7 +452,7 @@ fn main(hp, sp) i64 {
         put64(av + 16, tflag);
         put64(av + 24, "--stack=compiler");
         put64(av + 32, 0);
-        if (tst_output(av, env, c2) != 0) { boot = 0; }
+        if (live_main_modules(av, 4, main_flags) == 0 || tst_output(av, env, c2) != 0) { boot = 0; }
     }
     if (boot == 1) {
         put64(av + 0, zas);
@@ -465,7 +467,7 @@ fn main(hp, sp) i64 {
         put64(av + 16, tflag);
         put64(av + 24, "--stack=compiler");
         put64(av + 32, 0);
-        if (tst_output(av, env, c3) != 0) { boot = 0; }
+        if (live_main_modules(av, 4, main_flags) == 0 || tst_output(av, env, c3) != 0) { boot = 0; }
     }
     if (boot == 1) {
         put64(av + 0, zas);

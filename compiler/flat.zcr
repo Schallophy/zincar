@@ -10,6 +10,9 @@
 // the product path is main.zcr — it chains the loader, the frontend and the backend on one pipeline.
 
 include "loader.zcr";
+include "lex.zcr";
+include "module_sources.zcr";
+include "source_tree_options.zcr";
 
 fn main(h, sp) {
     var ai = 1;
@@ -22,14 +25,18 @@ fn main(h, sp) {
         }
     }
     if (zcr_argc(sp) <= ai) {
-        zcr_eprintln("Usage: zincar-flat [--keep-comments] <file.zcr>");
+        zcr_eprintln("Usage: zincar-flat [--keep-comments] <file.zcr> [--module-source=PATH]...");
         return 2;
     }
+    let count = source_tree_module_count(sp, ai + 1);
+    if (count < 0) { return 2; }
     let l = alloc(LD_STATE);
     // The final mapping remains valid after ld_load returns.
     ld_init(l, alloc(LD_ARENA));
     ld_setkeep(l, keep);
+    ld_registry_init(l, sp, count);
     ld_load(l, zcr_argv(sp, ai));
+    if (count > 0) { ld_raw_free(l, zcr_argv(sp, ai), get64(l + LD_REGISTRY) - 16); }
     zcr_write_n(1, get64(l + 0), get64(l + 8));
     ld_free(l, zcr_argv(sp, ai), 1);
     return 0;

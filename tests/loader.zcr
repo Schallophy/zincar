@@ -6,6 +6,7 @@
 // checked case by case.
 
 include "lib/suite.zcr";
+include "lib/live_main.zcr";
 include "lib/source_registry_receipt.zcr";
 
 const HIST_RAW = 524288; // former live raw byte limit
@@ -231,10 +232,15 @@ fn ld_path(dst, dir, name, suffix) i64 {
 
 // Rolling compiler inputs should expand to real source, not a stale snapshot.
 fn ld_live_flat(st, flat, src, name, env, out, cap, other, errb, errcap) {
-    let av = alloc(24);
+    let av = alloc((3 + LIVE_MAIN_MODULE_MAX) * 8);
+    let main_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
     put64(av, flat);
     put64(av + 8, src);
     put64(av + 16, 0);
+    if (zcr_strcmp(name, "main.zcr") == 0 && live_main_modules(av, 2, main_flags) == 0) {
+        tst_bad(st, "invalid live compiler module list");
+        return 0;
+    }
     let r = tst_capture(av, env, out, cap);
     let n = tst_len(r);
     if (tst_code(r) != 0) {

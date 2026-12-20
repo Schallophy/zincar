@@ -87,7 +87,9 @@ def assembler_usage(assembler, cas, flag, cwd, *options):
 
 def verify(target, compiler, assembler):
     flag = f"--target={target}"
-    result = invoke([compiler, "compiler/main.zcr", flag, "--capacity-usage"])
+    modules = invoke([sys.executable, "-I", "-B", "tools/tool_policy.py",
+                      "--live-main-module-args"]).stdout.decode("ascii").splitlines()
+    result = invoke([compiler, "compiler/main.zcr", flag, "--capacity-usage", *modules])
     stats = parse_usage(result.stdout)
     cap = CI_SOURCE_REFERENCE
 
@@ -111,7 +113,7 @@ def verify(target, compiler, assembler):
         if maximum - used < maximum // 10:
             raise ValueError(f"compiler {name}: less than 10% headroom; add a rebuildable source stage")
 
-    ir_argv = [compiler, "compiler/main.zcr", flag, "--ir-arena-usage"]
+    ir_argv = [compiler, "compiler/main.zcr", flag, "--ir-arena-usage", *modules]
     ir = parse_report(invoke(ir_argv).stdout, "ir")
     used, budget = ir["lowering_arena_bytes"]
     if not 0 < used < budget or used % 8:
@@ -210,7 +212,7 @@ def verify(target, compiler, assembler):
         cas = work / "self.cas"
         # Keep the source root relative to the repository cwd, as for ir_argv.
         # Native Windows include resolution expects the same relative form.
-        self_cas = invoke([compiler, "compiler/main.zcr", flag]).stdout
+        self_cas = invoke([compiler, "compiler/main.zcr", flag, *modules]).stdout
         cas.write_bytes(self_cas)
         info = assembler_usage(assembler, cas, flag, work)
         for key, (count, limit) in info.items():
