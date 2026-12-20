@@ -28,8 +28,8 @@ Each entry has a stable qualified heading such as `std.io::println`.
 The builder currently uses the source compiler launcher, but the finished binary does not require that
 launcher or Python. This does not yet add `zincar doc` to the installed CLI.
 
-Run `./tests/offline_doc.sh` on Linux or macOS to verify the standalone
-binary outside the checkout, with no compiler or Python in PATH.
+Run `./bin/zincar test docs --strict` on Linux or macOS to verify the standalone
+binary in a separate working directory, with no compiler or Python in PATH.
 
 ## Optional description catalogs
 

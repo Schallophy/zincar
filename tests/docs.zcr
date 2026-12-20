@@ -1,20 +1,28 @@
 // Build and run the executable example embedded in the checked-in tutorial.
 include "lib/suite.zcr";
+include "lib/offline_doc.zcr";
 
-const DOC_CAP = 524288;
+const DOC_CAP = 2097152;
 
 fn docs_build(z1, zas, source, target, stdlib, out, env) i64 {
+    return docs_build_options(z1, zas, source, target, stdlib, out, env, "--safe", 0);
+}
+
+fn docs_build_options(z1, zas, source, target, stdlib, out, env, mode, module) i64 {
     let cas = alloc(1024);
     tst_cat(cas, out, ".cas");
     let code = alloc(DOC_CAP);
     let image = alloc(DOC_CAP);
-    let av = alloc(6 * 8);
+    let av = alloc(8 * 8);
     put64(av + 0, z1);
     put64(av + 8, source);
     put64(av + 16, target);
     put64(av + 24, stdlib);
-    put64(av + 32, "--safe");
-    put64(av + 40, 0);
+    put64(av + 32, "--stack=compiler");
+    var tail = 40;
+    if (mode != 0) { put64(av + tail, mode); tail = tail + 8; }
+    if (module != 0) { put64(av + tail, module); tail = tail + 8; }
+    put64(av + tail, 0);
     var r = tst_capture(av, env, code, DOC_CAP);
     if (tst_code(r) != 0 || tst_len(r) >= DOC_CAP) { return 1; }
     if (tst_write_n(cas, code, tst_len(r), env) != 0) { return 1; }
@@ -107,5 +115,6 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "quickstart block diagnostic or exit status differs");
     }
+    docs_viewer(z1, zas, target, stdlib, scratch, root, lib, env, st);
     return tst_summary(st, "DOCS");
 }
