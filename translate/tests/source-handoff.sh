@@ -98,6 +98,21 @@ if printf '    // zincar-source-v1: update-i64\n    x = (x + 1) * (2);\n' | "$TM
 fi
 [ ! -s "$TMP/stale-shape" ]
 grep -Fq 'inconsistent update body' "$TMP/error"
+for stale in 'x = (x - 1 + 2);' 'x = (x * 1 + 2);' 'x = (x +  );'; do
+    for mode in --portable --bare; do
+        if printf '// zincar-source-v1: update-i64\n%s\n' "$stale" |
+             "$TMP/render" "$mode" > "$TMP/stale-binding" 2> "$TMP/error"; then
+            echo 'ungrouped or missing operand accepted' >&2
+            exit 1
+        fi
+        [ ! -s "$TMP/stale-binding" ]
+        grep -Fq 'inconsistent update body' "$TMP/error"
+    done
+done
+printf '// zincar-source-v1: update-i64\nx = (x - (1 + 2));\n' |
+    "$TMP/render" --bare > "$TMP/grouped"
+printf 'x -= (1 + 2)\n' > "$TMP/grouped.expected"
+cmp "$TMP/grouped.expected" "$TMP/grouped"
 if printf '// zincar-source-v1: update-i64' | "$TMP/render" > "$TMP/truncated" 2> "$TMP/error"; then
     echo 'truncated metadata accepted' >&2
     exit 1

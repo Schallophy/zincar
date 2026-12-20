@@ -12,7 +12,7 @@ int main(void) {
     long long x = 17;
     int positive = 4;
     x += positive;
-    x -= 5;
+    x -= (long long)positive + 1LL;
     x *= -3;
     x /= 5;
     if (x != -9) return 1;

@@ -46,8 +46,11 @@ fn write_ending(ending: i64) bool {
 
 // Verify that the outer close really belongs to the normalized assignment,
 // rather than to an unrelated expression after an early closing parenthesis.
+// Reject ungrouped operators: x - 1 + 2 is not x -= 1 + 2. The
+// normalized producer groups operators inside the single RHS operand.
 fn one_operand(src: scoped []u8, from: i64, end: i64) bool {
     var depth = 0;
+    var brackets = 0;
     var quote: i64 = 0;
     var escaped = false;
     var i = from;
@@ -62,11 +65,17 @@ fn one_operand(src: scoped []u8, from: i64, end: i64) bool {
         else if (c == 41) {
             if (depth == 0) { return false; }
             depth = depth - 1;
+        } else if (c == 91) { brackets = brackets + 1; }
+        else if (c == 93) {
+            if (brackets == 0) { return false; }
+            brackets = brackets - 1;
         } else if (c == 59) { return false; }
         else if (c == 47 && i + 1 < end && (src[i + 1] == 47 || src[i + 1] == 42)) { return false; }
+        else if (depth == 0 && brackets == 0 &&
+                 !identifier_tail(c) && c != 46 && c != 58) { return false; }
         i = i + 1;
     }
-    return depth == 0 && quote == 0;
+    return from < end && depth == 0 && brackets == 0 && quote == 0;
 }
 
 // Validated spans borrow the caller's source. These coordinates describe the
