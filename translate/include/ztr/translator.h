@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ztr/source_writer.h"
+
 #include "ztr/options.h"
 
 #include <clang/AST/ASTContext.h>
@@ -142,7 +144,7 @@ public:
     bool ensureConvertibleForCall(clang::QualType from, clang::QualType to,
                                   const clang::SourceLocation& loc);
     std::string emitIncDec(const clang::UnaryOperator* uo, std::vector<std::string>& pre,
-                           bool asStatement);
+                           bool asStatement, SourceWriter::Assignment* assignment = nullptr);
 
     // statements
     void emitStmt(const clang::Stmt* s, int depth, std::ostringstream& out);

@@ -47,7 +47,7 @@ done
 # Do not freeze formatting, local spellings, or the entire generated file.
 if "$ZTR" "$ROOT/translate/tests/cases/readable.c" --entry sum_even --module readable \
         -o "$TMP/readable.zcr" >"$TMP/readable.log" 2>&1 &&
-   grep -Eq 'while [(]i <= [[:alnum:]_]+[)]' "$TMP/readable.zcr" &&
+   grep -Eq 'for [(]var i: i64 = 1; i <= [[:alnum:]_]+; i = ' "$TMP/readable.zcr" &&
    grep -Eq 'if [(].* != 0[)]' "$TMP/readable.zcr" &&
    ! grep -Eq '(ztr_i64|ztr_set_|while [(]1[)]|[)] != 0[)] != 0)' "$TMP/readable.zcr"; then
     echo "PASS readable scalar source"; pass=$((pass+1))
@@ -71,6 +71,19 @@ if "$ZTR" "$ROOT/translate/tests/cases/parameter_names.c" --entry plain --entry 
 else
     echo "FAIL readable parameter names"; cat "$TMP/names.log"
     [ ! -f "$TMP/names.zcr" ] || cat "$TMP/names.zcr"
+    fail=$((fail+1))
+fi
+
+# Exercise both native for and while fallback through the same output.
+if "$ZTR" "$ROOT/translate/tests/cases/for_preserve.c" --entry main --module loops \
+        -o "$TMP/for-source.zcr" >"$TMP/for-source.log" 2>&1 &&
+   grep -Fq 'for (var i: i64 = 1; i <= n; i = (i + 1))' "$TMP/for-source.zcr" &&
+   grep -Fq 'for (;;) {' "$TMP/for-source.zcr" &&
+   grep -Fq 'while (1) {' "$TMP/for-source.zcr"; then
+    echo "PASS native for and fallback source"; pass=$((pass+1))
+else
+    echo "FAIL native for and fallback source"; cat "$TMP/for-source.log"
+    [ ! -f "$TMP/for-source.zcr" ] || cat "$TMP/for-source.zcr"
     fail=$((fail+1))
 fi
 

@@ -1466,17 +1466,88 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
             return;
         }
         auto* fs = cast<ForStmt>(s);
+        const Stmt* init = fs->getInit();
+        const Expr* condition = fs->getCond();
+        const Expr* update = fs->getInc();
+
+        // A first, deliberately narrow direct-header path. Integer literals
+        // need no initializer prelude, and an ordinary local ++/-- can share
+        // the statement lowering without adding any setup to the update slot.
+        const VarDecl* counter = nullptr;
+        if (auto* declaration = dyn_cast_or_null<DeclStmt>(init)) {
+            if (declaration->isSingleDecl()) {
+                auto* candidate = dyn_cast<VarDecl>(declaration->getSingleDecl());
+                if (candidate && candidate->getInit() &&
+                    isa<IntegerLiteral>(candidate->getInit()->IgnoreParenImpCasts())) {
+                    auto local = locals.find(localKey(candidate));
+                    IntInfo info;
+                    if (local != locals.end() && local->second.storageName.empty() &&
+                        intInfo(candidate->getType(), info) && !info.isBool) counter = candidate;
+                }
+            }
+        }
+        const UnaryOperator* simpleUpdate = nullptr;
+        if (update) {
+            if (auto* candidate = dyn_cast<UnaryOperator>(update->IgnoreParenImpCasts())) {
+                if (candidate->isIncrementDecrementOp()) {
+                    if (auto* ref = dyn_cast<DeclRefExpr>(candidate->getSubExpr()->IgnoreParenImpCasts())) {
+                        if (auto* target = dyn_cast<VarDecl>(ref->getDecl())) {
+                            auto local = locals.find(localKey(target));
+                            IntInfo info;
+                            if (local != locals.end() && local->second.storageName.empty() &&
+                                intInfo(target->getType(), info) && !info.isBool) simpleUpdate = candidate;
+                        }
+                    }
+                }
+            }
+        }
+
+        auto emitFallback = [&](const SourceWriter::LoopTest& test, int loopDepth) {
+            loopStack.push_back({fs, update, update != nullptr});
+            writer.preTestLoop(loopDepth, test, [&](int inner) {
+                emitBody(fs->getBody(), inner);
+                if (update) emitExprStatement(update, inner, out);
+            });
+            loopStack.pop_back();
+        };
+        if ((!init || counter) && (!update || simpleUpdate)) {
+            SourceWriter::Variable variable;
+            std::vector<std::string> initializerPrelude;
+            if (counter) {
+                Val val = emitExpr(counter->getInit(), initializerPrelude);
+                variable = {locals.at(localKey(counter)).zname, zincarType(counter->getType()),
+                            convertTo(val, counter->getType(), initializerPrelude, counter->getLocation())};
+            }
+            auto test = lowerTest(condition);
+            SourceWriter::Assignment assignment;
+            std::vector<std::string> updatePrelude;
+            if (simpleUpdate) emitIncDec(simpleUpdate, updatePrelude, true, &assignment);
+            if (test.prelude.empty() && initializerPrelude.empty() && updatePrelude.empty()) {
+                // Zincar's own for executes its update on continue. Appending
+                // a second update in ContinueStmt would change C behavior.
+                loopStack.push_back({fs, nullptr, false});
+                writer.forLoop(depth, counter ? &variable : nullptr,
+                               condition ? std::string_view(test.condition) : std::string_view{},
+                               simpleUpdate ? &assignment : nullptr,
+                               [&](int inner) { emitBody(fs->getBody(), inner); });
+                loopStack.pop_back();
+                return;
+            }
+            // No target header can contain the prerequisite statements.
+            // Retain the established block/while path and evaluate the test
+            // prelude at every iteration, not just when entering the loop.
+            out << ind << "{\n";
+            if (init) emitStmt(init, depth + 1, out);
+            emitFallback(test, depth + 1);
+            out << ind << "}\n";
+            return;
+        }
+
         out << ind << "{\n";
         int loopDepth = depth + 1;
-        if (auto* init = fs->getInit()) emitStmt(init, loopDepth, out);
-        const Expr* update = fs->getInc();
-        loopStack.push_back({fs, update, update != nullptr});
-        auto test = lowerTest(fs->getCond());
-        writer.preTestLoop(loopDepth, test, [&](int inner) {
-            emitBody(fs->getBody(), inner);
-            if (update) emitExprStatement(update, inner, out);
-        });
-        loopStack.pop_back();
+        if (init) emitStmt(init, loopDepth, out);
+        auto test = lowerTest(condition);
+        emitFallback(test, loopDepth);
         out << ind << "}\n";
         return;
     }

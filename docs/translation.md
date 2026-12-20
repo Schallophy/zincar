@@ -120,12 +120,15 @@ Key implementation points:
   body, and update execute (including the behavior of `continue`). A
   target-only writer renders the Zincar loop and test guard. It receives
   the lowered condition and its prerequisite statements separately, so it
-  can put a pure test in the header without moving side effects.
+  can put a self-contained test in the header without moving side effects.
 - **Generated source readability.** A signed decimal literal widened to
   signed 64 bits is emitted directly, and a comparison used as a condition
-  needs no extra nonzero check. When a C `for` condition needs no preparatory
-  statements, it is emitted as a conditional `while`. A `continue` targeting
-  that loop still runs the C update. Discarded compound-assignment results
+  needs no extra nonzero check. C `for` stays a Zincar `for` when the
+  initializer is empty or a single ordinary integer declaration with a
+  literal, the condition needs no preparation, and the update is empty or
+  directly increments/decrements an integer local. More complex headers
+  still lower to `while`, with required statements and exactly one update
+  on a targeting `continue`. Discarded compound-assignment results
   need no temporary for an ordinary signed 64-bit local; value-producing
   assignments and narrowing keep their existing conversions.
 - **Memcpy to locals.** Small `memcpy(&scalar, src, N)` copies into a local

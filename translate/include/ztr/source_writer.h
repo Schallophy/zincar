@@ -17,6 +17,35 @@ public:
         std::vector<std::string> prelude;
     };
 
+    struct Variable {
+        std::string name;
+        std::string type;
+        std::string value;
+    };
+
+    struct Assignment {
+        std::string lhs;
+        std::string rhs;
+    };
+
+    static std::string assignment(const Assignment& update) {
+        return update.lhs + " = " + update.rhs;
+    }
+
+    template <class Body>
+    void forLoop(int depth, const Variable* init, std::string_view condition,
+                 const Assignment* update, Body body) {
+        out << prefix(depth) << "for (";
+        if (init) out << "var " << init->name << ": " << init->type << " = " << init->value;
+        out << ';';
+        if (!condition.empty()) out << ' ' << condition;
+        out << ';';
+        if (update) out << ' ' << assignment(*update);
+        out << ") {\n";
+        body(depth + 1);
+        out << prefix(depth) << "}\n";
+    }
+
     // Prelude strings are initially unindented. Preserve the historical
     // prefix of the first line in post-test loops until a common formatter
     // owns all indentation.
