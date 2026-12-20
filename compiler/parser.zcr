@@ -845,9 +845,23 @@ fn parse_if(p) {
     return n;
 }
 
+const AST_WHILE_LET = 53;
+
+fn parse_while_let(p, kw) {
+    let n = nd_new(p, AST_WHILE_LET);
+    put64(n + 8, tk_line(kw));
+    let a = parse_match_pattern(p, need_ident(p, "(while let variant)"));
+    need_op(p, "=", "(while let)");
+    nd_child(n, parse_bin(p, 1, 1));
+    put64(a + 56, parse_block(p));
+    nd_child(n, a);
+    return n;
+}
+
 fn parse_while(p) {
     let kw = tk(p, 0);
     adv(p);
+    if (at_kw(p, "let")) { adv(p); return parse_while_let(p, kw); }
     let cond = parse_condition(p, "(while condition)");
     let body = parse_block(p);
 
@@ -2130,6 +2144,17 @@ fn parse_enum(p) {
     return n;
 }
 
+fn parse_match_pattern(p, t) {
+    let a = named_node(p, 41, t);
+    need_op(p, "(", "(variant bindings)");
+    while (!at_op(p, ")")) {
+        nd_child(a, named_node(p, 42, need_ident(p, "(variant binding)")));
+        if (!eat_op(p, ",")) { break; }
+    }
+    need_op(p, ")", "(variant bindings)");
+    return a;
+}
+
 fn parse_match(p) {
     let n = nd_new(p, 40);
     put64(n + 8, tk_line(adv(p)));
@@ -2145,13 +2170,7 @@ fn parse_match(p) {
         if (param_dup(get64(selector + 40), tk_ptr(t), tk_len(t))) {
             enum_error(p, t, "duplicate match arm");
         }
-        let a = named_node(p, 41, t);
-        need_op(p, "(", "(match bindings)");
-        while (!at_op(p, ")")) {
-            nd_child(a, named_node(p, 42, need_ident(p, "(match binding)")));
-            if (!eat_op(p, ",")) { break; }
-        }
-        need_op(p, ")", "(match bindings)");
+        let a = parse_match_pattern(p, t);
         put64(a + 56, parse_block(p));
         nd_child(n, a);
     }
@@ -2443,6 +2462,8 @@ fn ast_dump(p, n, nl) {
         ob(p, "array-init");
     } else if (k == 38) {
         dump_type(p, get64(n + 48));
+    } else if (k == AST_WHILE_LET) {
+        ob(p, "while-let");
     } else if (k == 40) {
         ob(p, "match");
     } else if (k == AST_TRY_BIND) {
