@@ -97,6 +97,11 @@ def instrument(src):
         path = src / rel
         code = path.read_text(encoding="utf-8")
         for needle, label in points:
+            if needle not in code:
+                needle = {
+                    "    let p = alloc(80);": "    let p = alloc(AST_CONTEXT_BYTES);",
+                    "    let g = alloc(272);": "    let g = alloc(CODEGEN_STATE_BYTES);",
+                }.get(needle, needle)
             code = before(code, needle, label)
         if rel == "compiler/main.zcr":
             needle = "    return 0;\n}"
@@ -149,6 +154,15 @@ def verify_artifact(path, name, cwd, target):
     print(f"  artifact {len(data):,} B SHA-256 {hashlib.sha256(data).hexdigest()[:16]}", flush=True)
 
 
+def live_main_args(snapshot_root):
+    if not (snapshot_root / "compiler/main.modules").is_file():
+        return []
+    policy = snapshot_root / "tools/tool_policy.py"
+    result = invoke([sys.executable, "-I", "-B", policy, "--live-main-module-args"],
+                    snapshot_root, stdout=subprocess.PIPE)
+    return result.stdout.decode("ascii").splitlines()
+
+
 def baseline(opts, temp, ref, target, suffix, emit):
     # Clone/copy time is outside the measured subprocess. "Cold" refers to tool
     # artifacts, not OS page-cache state, which this script does not try to control.
@@ -189,7 +203,8 @@ def baseline(opts, temp, ref, target, suffix, emit):
         probe_cc = temp / "probe-cc"
         # Match the installed compiler's producer, optimization and stack profile.
         base = src / f".build/zincar1.base{suffix}"
-        timed([base, "compiler/main.zcr", target_arg, "--stack=compiler", "--opt"],
+        timed([base, "compiler/main.zcr", target_arg, "--stack=compiler", "--opt",
+               *live_main_args(probe)],
               probe, probe_text)
         timed([assembler, probe_text, target_arg], src, probe_cc)
         probe_cc.chmod(0o755)
@@ -198,25 +213,32 @@ def baseline(opts, temp, ref, target, suffix, emit):
         print(f"\n{name}: {file}", flush=True)
         app = temp / name
         text, artifact = temp / f"{name}.s", temp / f"{name}.direct"
-        fresh_cmd = [driver, "build", file, *flags, *opts_flags, "-o", app]
-        emit_cmd = [cc, file, target_arg, emit, *flags, *opts_flags]
+        module_args = live_main_args(src) if name == "self" else []
+        fresh_cmd = [driver, "build", file, *flags, *opts_flags, *module_args, "-o", app]
+        # Raw is the direct compiler default, not a flag it accepts.
+        cc_flags = [flag for flag in flags if flag != "--raw"]
+        emit_cmd = [cc, file, target_arg, emit, *cc_flags, *opts_flags, *module_args]
         as_cmd = [assembler, text, target_arg]
         timed(fresh_cmd, src)
         warm, cache = [], []
         for _ in range(opts.runs):
             app.unlink()
             warm.append(timed(fresh_cmd, src))
-            before = app.stat()
-            cache.append(timed(fresh_cmd, src))
-            after = app.stat()
-            if (before.st_ino, before.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
-                raise RuntimeError("cache hit unexpectedly rebuilt the output")
+            if not module_args:
+                before = app.stat()
+                cache.append(timed(fresh_cmd, src))
+                after = app.stat()
+                if (before.st_ino, before.st_mtime_ns) != (after.st_ino, after.st_mtime_ns):
+                    raise RuntimeError("cache hit unexpectedly rebuilt the output")
         peak = None
         if opts.rss:
             app.unlink()
             peak = timed(fresh_cmd, src, rss=True)
         summary("warm CLI, forced build", warm, peak)
-        summary("warm CLI, cache hit", cache, timed(fresh_cmd, src, rss=True) if opts.rss else None)
+        if cache:
+            summary("warm CLI, cache hit", cache, timed(fresh_cmd, src, rss=True) if opts.rss else None)
+        else:
+            print("  warm CLI cache hit: not applicable with explicit module sources")
         timed(emit_cmd, src, text)
         timed(as_cmd, src, artifact)
         summary("direct compiler + output", [timed(emit_cmd, src, text) for _ in range(opts.runs)],

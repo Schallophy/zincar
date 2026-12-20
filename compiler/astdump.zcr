@@ -10,6 +10,8 @@ include "parser.zcr";
 include "loader.zcr";
 include "ir.zcr";
 include "modules.zcr";
+include "module_sources.zcr";
+include "source_tree_options.zcr";
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -192,7 +194,14 @@ fn main(heap, sp) {
             put64(l + LD_STD_ROOT, zcr_argv(sp, 4));
         }
         if (sd_win_host(zcr_argv(sp, 0))) { put64(l + LD_WINDOWS, 1); }
+        var count = 0;
+        if (!api) {
+            count = source_tree_module_count(sp, 3);
+            if (count < 0) { return 2; }
+            ld_registry_init(l, sp, count);
+        }
         ld_load(l, file);
+        if (count > 0) { ld_raw_free(l, file, get64(l + LD_REGISTRY) - 16); }
         src = get64(l);
         n = get64(l + 8);
         map = ld_map(l);

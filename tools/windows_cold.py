@@ -170,6 +170,22 @@ def verify_public_stack(root):
     print("WINDOWS-STACK-CLI PASS: 48 MiB report, 32 MiB rejection, unchanged executable", flush=True)
 
 
+def run_native_suite(root, module_args):
+    # Use the already-validated source registry from this native build, not a
+    # second manifest parser launched through cmd.exe's FOR /F subprocess.
+    prefix = "--module-source="
+    if any(not re.fullmatch(r"--module-source=compiler/[a-z0-9_]+\.zcr", option) for option in module_args):
+        raise ValueError("invalid live compiler module argument for Windows native tests")
+    cli_args = " ".join("--module-source " + option[len(prefix):] for option in module_args)
+    raw_args = " ".join(module_args)
+    if not raw_args or len(cli_args) > 8000 or len(raw_args) > 8000:
+        raise ValueError("live compiler module arguments exceed the Windows test command budget")
+    env = {**os.environ, "ZINCAR_TEST_LIVE_CLI_MODULES": cli_args,
+           "ZINCAR_TEST_LIVE_RAW_MODULES": raw_args}
+    subprocess.run([env["COMSPEC"], "/d", "/c", r"tests\windows-native.cmd",
+                    "--validated-live-modules"], cwd=root, env=env, check=True)
+
+
 def native(pair, previous_wrapped):
     # This pair can emit real Win64 code. The resulting compiler/assembler
     # never include the bootstrap bridge. Use them for every fixture.
@@ -191,7 +207,8 @@ def native(pair, previous_wrapped):
     replay.unlink()
     print("WINDOWS-AS-LADDER PASS: frozen and current assemblers produced identical tooling", flush=True)
     pair = pair[0], assembler
-    build("compiler/main.zcr", "bin/zincar1.exe", *flags)
+    live_modules = TOOL_POLICY["live_main_module_args"]()
+    build("compiler/main.zcr", "bin/zincar1.exe", *flags, *live_modules)
     pair = ROOT / "bin/zincar1.exe", assembler
     for tool in pair:
         verify_stack(tool, TOOL_POLICY["live_stack_mib"]())
@@ -210,8 +227,7 @@ def native(pair, previous_wrapped):
     for path in (ROOT / "bin/zincar.cmd", tests / "windows-native.cmd"):
         path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
 
-    subprocess.run([os.environ["COMSPEC"], "/d", "/c", r"tests\windows-native.cmd"],
-                   cwd=ROOT, check=True)
+    run_native_suite(ROOT, live_modules)
     verify_public_stack(ROOT)
     for first, result in ((pair[0], "c2.exe"), (pair[0], "c3.exe"), (pair[1], "a2.exe"),
                           (ROOT / "hello.exe", "again.exe"), (tests / "hello.out", "again.out")):

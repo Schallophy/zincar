@@ -8,6 +8,7 @@
 //   - determinism: the same input twice gives the same bytes.
 
 include "lib/suite.zcr";
+include "lib/live_main.zcr";
 include "lib/elf.zcr";
 include "../lib/env.zcr";
 
@@ -277,7 +278,7 @@ fn main(hp, sp) i64 {
     tst_path(shacas, scratch, "sha256.cas");
     let shabin = alloc(1024);
     tst_path(shabin, scratch, "sha256.bin");
-    let av = alloc(6 * 8);
+    let av = alloc((6 + LIVE_MAIN_MODULE_MAX) * 8);
 
     tst_out("[1/6] Building: seed1 / seed-as -> zincar-as\n");
     var built = 0;
@@ -361,6 +362,11 @@ fn main(hp, sp) i64 {
     put64(av + 16, lflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
+    let main_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+    if (live_main_modules(av, 4, main_flags) == 0) {
+        tst_bad(st, "invalid live compiler module list");
+        return tst_summary(st, "S6");
+    }
     var r = tst_capture(av, env, buf, SCALE_CAP - 1);
     if (tst_code(r) != 0 || tst_len(r) <= 0 || tst_len(r) >= SCALE_CAP - 1 ||
         get8(buf + tst_len(r) - 1) != 10 || tst_write_n(maincas, buf, tst_len(r), env) != 0) {

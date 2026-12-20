@@ -11,6 +11,7 @@
 //   3. zincar3 builds and runs fib (55), scalar widths (42) and a payload enum (42).
 
 include "lib/suite.zcr";
+include "lib/live_main.zcr";
 include "lib/arm64_bridge.zcr";
 include "../compiler/limits.zcr";
 
@@ -91,6 +92,19 @@ fn boot_build_with(label, av, tool, src, tflag, flag, out, exec, env, buf, cap) 
 
 fn boot_build(label, av, tool, src, tflag, out, exec, env, buf, cap) i64 {
     return boot_build_with(label, av, tool, src, tflag, 0, out, exec, env, buf, cap);
+}
+
+fn boot_build_live_main(label, av, tool, tflag, flag, out, env, buf, cap) i64 {
+    let flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+    if (live_main_modules(av, 4, flags) == 0) {
+        tst_out("invalid live compiler module list: compiler/main.modules\n");
+        return 1;
+    }
+    put64(av + 0, tool);
+    put64(av + 8, "compiler/main.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, flag);
+    return boot_file(label, av, env, out, 0, buf, cap);
 }
 
 // Same, but the child chdirs first: an anchor under bootstrap/<name>/src resolves
@@ -304,7 +318,7 @@ fn main(hp, sp) i64 {
     tst_path(z3, dir, "zincar3");
 
     let pyav = alloc(8 * 8);
-    let cav = alloc(5 * 8);
+    let cav = alloc((5 + LIVE_MAIN_MODULE_MAX) * 8);
     let aav = alloc(4 * 8);
     let hav = alloc(4 * 8);
     let rmav = alloc(4 * 8);
@@ -449,8 +463,8 @@ fn main(hp, sp) i64 {
                    tflag, zas, 1, env, buf, CAP - 1) != 0) {
         return boot_finish(1, env, rmav, keep);
     }
-    if (boot_build_with("previous compiler failed to compile compiler/main.zcr", cav, prev1,
-                   "compiler/main.zcr", tflag, flag, z1s, 0, env, buf, CAP - 1) != 0) {
+    if (boot_build_live_main("previous compiler failed to compile compiler/main.zcr", cav, prev1,
+                   tflag, flag, z1s, env, buf, CAP - 1) != 0) {
         return boot_finish(1, env, rmav, keep);
     }
     if (boot_build("current assembler failed to assemble zincar1", aav, zas, z1s,
@@ -468,8 +482,8 @@ fn main(hp, sp) i64 {
     tst_out("  \x1b[32m✓\x1b[0m zincar1 / zincar-as / sha256 ready\n");
 
     tst_out("[3/5] zincar1 / zincar-as assemble zincar2\n");
-    if (boot_build_with("zincar1 failed to compile compiler/main.zcr", cav, z1, "compiler/main.zcr",
-                   tflag, "--stack=compiler", z2s, 0, env, buf, CAP - 1) != 0) {
+    if (boot_build_live_main("zincar1 failed to compile compiler/main.zcr", cav, z1,
+                   tflag, "--stack=compiler", z2s, env, buf, CAP - 1) != 0) {
         return boot_finish(1, env, rmav, keep);
     }
     if (boot_build("zincar-as failed to assemble zincar2", aav, zas, z2s,
@@ -478,8 +492,8 @@ fn main(hp, sp) i64 {
     }
 
     tst_out("[4/5] zincar2 / zincar-as assemble zincar3\n");
-    if (boot_build_with("zincar2 failed to compile compiler/main.zcr", cav, z2, "compiler/main.zcr",
-                   tflag, "--stack=compiler", z3s, 0, env, buf, CAP - 1) != 0) {
+    if (boot_build_live_main("zincar2 failed to compile compiler/main.zcr", cav, z2,
+                   tflag, "--stack=compiler", z3s, env, buf, CAP - 1) != 0) {
         return boot_finish(1, env, rmav, keep);
     }
     if (boot_build("zincar-as failed to assemble zincar3", aav, zas, z3s,

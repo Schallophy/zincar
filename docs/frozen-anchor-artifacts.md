@@ -1,9 +1,12 @@
 # Verified frozen-anchor artifacts (local prototype)
 
-A reusable artifact contains only the last **frozen** anchor's compiler and
-assembler, the bounded token/AST predecessor compiler, and the succeeding
-token/AST compiler and assembler pair. The latter compiler is also the bounded
-predecessor in the function-table witness. It is specific to Linux x86-64, macOS arm64, or Windows x64. It does
+A reusable artifact contains the latest **frozen** anchor's compiler and
+assembler, the bounded token/AST predecessor compiler, the succeeding
+token/AST compiler and assembler, and the pinned function-transition
+compiler and assembler. The token/AST compiler is the predecessor for the
+function-table witness. Later freezes advance only the current build's starting
+pair, not either historical witness. The artifact is specific to Linux x86-64,
+macOS arm64, Intel macOS, or Windows x64. It does
 not cache or publish an installed kit, a PR compiler, a PR binary, or a JIT
 runner. No executable belongs in Git.
 
@@ -18,7 +21,7 @@ python3 -I -B tools/anchor_artifact.py produce /path/to/new-anchor-directory
 This audits the source pins and rebuilds the frozen chain from the Python
 seed in a disposable source-only tree. It never reads a checkout-local
 `.build` and does not compile live PR tools into the artifact. The output is
-a directory of five named tools plus a canonical JSON manifest (format v2). The manifest
+a directory of seven named tools plus a canonical JSON manifest (format v3). The manifest
 binds the host target, ordered anchor provenance and source digests, the
 frozen seed and its build recipe, and each executable's SHA-256 and name.
 
@@ -55,8 +58,10 @@ outputs are discarded. This is not a replacement for installed-tool tests.
 
 If the artifact directory is absent, the verifier runs the ordinary
 source-only cold bootstrap. A present but invalid artifact fails closed,
-rather than quietly falling back. Route intentionally changed recipes
-straight to the existing cold command instead of attempting stale pins.
+rather than quietly falling back. A v2 artifact lacks the separate pinned
+function-transition pair and is not interpreted as v3. Use a newly produced
+and independently pinned v3 artifact, or run the existing source-only cold
+command directly. Route other intentionally changed recipes to cold as well.
 No verification step needs an artifact service or writes to a trusted cache.
 
 Add `--compare-cold` to additionally run an independent full cold bootstrap
@@ -81,12 +86,12 @@ replays while retaining their installation, platform, and JIT checks.
 
 ### Opt-in native pilot
 
-Each existing native CI job (Linux x86-64, macOS arm64, Windows x64) runs
+Each existing native CI job (Linux x86-64, macOS arm64, Intel macOS, Windows x64) runs
 the optional pilot on a PR only when the checked-out merge changes
 `tools/anchor_artifact.py`, `tests/anchor_artifact.py` or
 `tests/anchor_artifact_native.py` relative to its first parent. Set
 `anchor_artifact_pilot: true` on a controlled manual workflow run to exercise
-all three native jobs explicitly. The default manual run and main pushes do
+all four native jobs explicitly. The default manual run and main pushes do
 not run the pilot. No fourth check is added.
 
 For a local native reproduction, use
