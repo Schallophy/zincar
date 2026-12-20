@@ -12,6 +12,8 @@ mkdir "$dst/bin" "$dst/tests"
 cp -R compiler rt lib examples "$dst/"
 cp README.md "$dst/"
 cp tests/windows_probe.zcr tests/windows_dir.zcr "$dst/tests/"
+mkdir "$dst/tests/fixtures"
+cp tests/fixtures/large-pe.s "$dst/tests/fixtures/"
 # Command Prompt expects CRLF. Preserve all compiler and fixture bytes.
 for batch in bin/zincar.cmd tests/windows-native.cmd; do
     awk '{ sub(/\r$/, ""); printf "%s\r\n", $0 }' "$batch" >"$dst/$batch"

@@ -81,6 +81,7 @@ def source_inputs(root, windows=False):
         files.extend(root / name for name in (
             "tools/windows_cold.py", "tools/windows_bridge.cas", "tools/jit_windows.c", "bin/zincar.cmd",
             "tests/windows-native.cmd", "tests/windows_probe.zcr", "tests/windows_dir.zcr", "README.md",
+            "tests/fixtures/large-pe.s",
         ))
     return files
 
