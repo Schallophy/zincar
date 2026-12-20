@@ -283,8 +283,12 @@ the first anchor; it no longer compiles the current source directly.
 ### Capacity telemetry
 
 The staged compiler command `zincar1 FILE --capacity-usage` writes eight fields (source bytes, lexer tokens, AST nodes, generated IR
-labels: used and runtime limit for each). The second and fourth fields are
-`-` because the live source loader and lexer grow on demand. Source-only
+labels: used and runtime limit for each). Fields 2, 4, 6 and 8 are `-` where
+there is no standalone count or byte ceiling. Generated labels are still
+bounded by the shared checked IR arena and the backend’s independent resources.
+The cold bootstrap must still build the live compiler within its frozen
+predecessor’s label budget; the live compiler is tested above the former 20,480
+label cap. Source-only
 CI independently checks the fixed producer references of 1,048,576 source
 bytes and 167,936 tokens, keeping the 10% headroom rule. `zincar1 FILE --ir-arena-usage`
 instead writes a `zincar-ir-capacity-v1` header and one
