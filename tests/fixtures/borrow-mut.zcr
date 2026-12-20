@@ -52,6 +52,58 @@ fn before_borrow(first:i64, s: mut State, d:i64) i64 {
     return s.total;
 }
 
+// By-value mutable parameters reuse scalar slots and never borrow the caller.
+struct ValueParamCounter { value: i64 }
+
+fn value_param_next(mut n: i64) i64 {
+    let before = n
+    n = n + 1
+    { var n = 99; n = n + 1; if n != 100 { return 1; } }
+    if before + 1 != n { return 2; }
+    return n
+}
+
+fn value_param_widths(mut a: i8, mut b: i16, mut c: i32, mut d: u8, mut e: u16, mut f: u32, mut g: u64) i64 {
+    if a != -8 || b != -16 || c != -32 || d != 208 || e != 216 || f != 232 || g != 264 { return 3; }
+    a = -7
+    b = -15
+    c = -31
+    d = 209
+    e = 217
+    f = 233
+    g = 265
+    if a != -7 || b != -15 || c != -31 || d != 209 || e != 217 || f != 233 || g != 265 { return 4; }
+    return 0
+}
+
+fn value_param_mixed(owner: mut ValueParamCounter, mut n: i64) i64 {
+    n = n + 2
+    owner.value = owner.value + n
+    return owner.value
+}
+
+fn value_param_contextual(mut: i64) i64 { return mut; }
+
+fn test_mut_value_params() i64 {
+    var caller: i64 = 41
+    if value_param_next(caller) != 42 { return 5; }
+    if caller != 41 { return 6; }
+
+    var a: i8 = -8
+    var b: i16 = -16
+    var c: i32 = -32
+    var d: u8 = 208
+    var e: u16 = 216
+    var f: u32 = 232
+    var g: u64 = 264
+    if value_param_widths(a, b, c, d, e, f, g) != 0 { return 7; }
+    if a != -8 || b != -16 || c != -32 || d != 208 || e != 216 || f != 232 || g != 264 { return 8; }
+
+    var owner = ValueParamCounter { value: -1 }
+    if value_param_mixed(mut owner, caller) != 42 || owner.value != 42 || caller != 41 { return 9; }
+    return value_param_contextual(42)
+}
+
 fn main() i64 {
     var s = State { count: 0, total: 0 };
     var o = Other { a: 5, b: 1 };
@@ -82,5 +134,6 @@ fn main() i64 {
     if (trace != 78) { return 9; }
 
     if (o.a + o.b + s.count + s.total != 61) { return 10; }
+    if (test_mut_value_params() != 42) { return 11; }
     return 42;
 }
