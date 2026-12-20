@@ -182,7 +182,8 @@ The authoritative list is `zincartr --list-features`. In short:
 - String and character literals (NUL-terminated strings, byte escapes), macros and
   conditional compilation through Clang preprocessing.
 - `sizeof`/`alignof`, casts between integers and pointers, conditional and
-  logical operators, compound assignment.
+  logical operators, compound assignment, and compound literals of integer
+  type when read directly as values (not addressed or assigned through).
 
 All unsupported constructs are diagnosed with `error:` and fail conversion;
 see `translate/tests/unsupported/` (includes `volatile`, which is rejected

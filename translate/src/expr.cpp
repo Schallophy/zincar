@@ -1320,6 +1320,23 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             return Val{"", to, true};
         }
         if (kind == CK_LValueToRValue) {
+            // An immediately read integer compound literal has no observable
+            // object identity. Emit its converted initializer at the read,
+            // not a synthetic object. Writes and address-taking still pass
+            // through the lvalue paths and remain unsupported.
+            if (const auto* literal = dyn_cast<CompoundLiteralExpr>(
+                    cast->getSubExpr()->IgnoreParenImpCasts())) {
+                if (isIntegerOrBool(to) && !literal->getType().isVolatileQualified()) {
+                    const Expr* initializer = literal->getInitializer();
+                    if (const auto* list = dyn_cast<InitListExpr>(initializer)) {
+                        initializer = list->getNumInits() == 1 ? list->getInit(0) : nullptr;
+                    }
+                    if (initializer) {
+                        Val value = emitExpr(initializer, pre);
+                        return Val{convertTo(value, to, pre, literal->getExprLoc()), to};
+                    }
+                }
+            }
             Val lv = emitLValue(cast->getSubExpr(), pre, false);
             if (isRecordType(lv.qt) || isArrayType(lv.qt)) {
                 error(cast->getExprLoc(), "aggregate values are not supported in value position");
