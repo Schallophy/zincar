@@ -80,6 +80,10 @@ fn ll_op(g, base, slot) {
     if (vtag(base, slot) == 0) {
         return 0 - 1;
     }
+    if (vtag(base, slot) == 1) {
+        let e = ll_scalar_entry(g, vnum(base, slot));
+        if (e != 0 && get64(e) > 0) { return get64(e + 8); }
+    }
     let n = ll_new(g);
     bo_num(g, "  %v", n);
     bo(g, " = load i64, ptr ");
@@ -108,6 +112,11 @@ fn ll_ptr(g, base, slot, a) {
 }
 
 fn ll_st(g, dst, v) {
+    let e = ll_scalar_entry(g, dst);
+    if (e != 0 && get64(e) > 0) {
+        put64(e + 8, v);
+        return 0;
+    }
     bo(g, "  store i64 ");
     if (v >= 0) { bo_num(g, "%v", v); } else { bo(g, "0"); }
     bo_num(g, ", ptr %t", dst);
@@ -145,6 +154,59 @@ fn ll_maxtmp(f) {
         x = i_next(x);
     }
     return mx;
+}
+
+// An intentionally narrow prototype: only scalar-only functions, and only
+// integer arithmetic/comparison results. No calls, addressing, or stored
+// values other than the existing internal IR slots are analyzed.
+fn ll_scalar_entry(g, d) {
+    if (d < 0 || d > get64(g + 168)) { return 0; }
+    return get64(g + 160) + d * 16;
+}
+
+fn ll_scalar_prepare(g, f, mx) {
+    put64(g + 168, 0 - 1);
+    if (mx < 0 || mx >= LL_ROT_TMP_MAX || get64(g + 128) != 0) { return 0; }
+    let t = get64(g + 160);
+    var n = 0;
+    while (n <= mx) {
+        put64(t + n * 16, 0);
+        n = n + 1;
+    }
+    var x = fn_head(f);
+    var block = 1;
+    while (x != 0) {
+        let k = ik(x);
+        var uses = 0;
+        if (k == 2 || k == 8 || (k == 10 && i_dst(x) >= 0)) { uses = 1; }
+        if (k == 3) { uses = 2; }
+        if (k != 1 && k != 2 && k != 3 && k != 6 && k != 7 && k != 8 && k != 10) { return 0; }
+        if (k == 6) { block = block + 1; }
+        var a = 0;
+        while (a < uses) {
+            if (vtag(x + 32, a) == 1) {
+                let e = t + vnum(x + 32, a) * 16;
+                if (get64(e) != block) { put64(e, 0 - 1); }
+            }
+            a = a + 1;
+        }
+        if (k == 1 || k == 2 || k == 3) {
+            let d = i_dst(x);
+            if (d < 0 || d > mx) { return 0; }
+            let e = t + d * 16;
+            let op = i_f1(x);
+            if (get64(e) == 0 && k == 3 && !ir_f64(op) &&
+                ((op >= 1 && op <= 3) || (op >= 6 && op <= 10) || (op >= 11 && op <= 16))) {
+                put64(e, block);
+            } else {
+                put64(e, 0 - 1);
+            }
+        }
+        if (k == 7 || k == 8 || k == 10) { block = block + 1; }
+        x = i_next(x);
+    }
+    put64(g + 168, mx);
+    return 0;
 }
 
 fn ll_cmp_text(g, op) {
@@ -1036,6 +1098,7 @@ fn ll_func(g, f) {
     put64(g + 80, 0);
     let mx = ll_maxtmp(f);
     ll_rot_prepare(g, f, mx);
+    ll_scalar_prepare(g, f, mx);
     put64(g + 144, 1); put64(g + 152, 1);
     if (ll_exported(get64(g), fn_name(f))) { bo(g, "define i64 "); }
     else { bo(g, "define internal i64 "); }
@@ -1055,7 +1118,10 @@ fn ll_func(g, f) {
     }
     i = 0;
     while (i <= mx) {
-        bo_num(g, "  %t", i); bo(g, "_s = alloca i64\n");
+        let e = ll_scalar_entry(g, i);
+        if (e == 0 || get64(e) <= 0) {
+            bo_num(g, "  %t", i); bo(g, "_s = alloca i64\n");
+        }
         i = i + 1;
     }
     ll_alloca_entry(g, f);
@@ -1188,6 +1254,7 @@ fn ll_emit_module(h) {
     put64(g + 112, 0);
     put64(g + 120, 0);
     put64(g + 128, 0);
+    put64(g + 160, alloc(LL_ROT_TMP_MAX * 16));
     if (get64(h + 144) != 0) { put64(g + 128, alloc(LL_ROT_TMP_MAX * 16)); }
 
     let mainf = be_check(h, 0);
