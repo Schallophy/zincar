@@ -88,6 +88,27 @@ if not "%errorlevel%"=="0" goto fail
 result.exe
 if not "%errorlevel%"=="42" goto fail
 echo Payload enum compiled by c3 returned 42
+echo Large PE: build on Windows, read relocated data, and exit via IAT
+set "check=large measured PE output"
+(
+  echo .import KERNEL32.dll ExitProcess
+  echo .text
+  echo _start:
+  echo   sub rsp, 40
+  echo   mov rax, .g0
+  echo   movzx rcx, byte [rax]
+  echo   callimp ExitProcess
+  echo   .zero 7000000
+  echo .data
+  echo .g0:
+  echo   .byte 42
+)>large-pe.s
+a2.exe large-pe.s --target=windows-x86_64 >large-pe.exe
+if not "%errorlevel%"=="0" goto fail
+for %%I in (large-pe.exe) do if %%~zI LSS 7000000 goto fail
+large-pe.exe
+if not "%errorlevel%"=="42" goto fail
+set "check="
 echo [6] Directory enumeration: UTF-8, refill, short reads, EOF and junctions
 c3.exe tests/windows_dir.zcr --target=windows-x86_64 --safe >dir.cas
 if not "%errorlevel%"=="0" goto fail
