@@ -611,7 +611,7 @@ std::string Translator::emitUnary(const UnaryOperator* uo, std::vector<std::stri
 }
 
 std::string Translator::emitIncDec(const UnaryOperator* uo, std::vector<std::string>& pre,
-                                   bool asStatement) {
+                                   bool asStatement, SourceWriter::Assignment* assignment) {
     bool inc = (uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PostInc);
     bool prefix = (uo->getOpcode() == UO_PreInc || uo->getOpcode() == UO_PreDec);
     const Expr* sub = uo->getSubExpr();
@@ -651,7 +651,9 @@ std::string Translator::emitIncDec(const UnaryOperator* uo, std::vector<std::str
             pre.push_back("let " + tmp + ": " + zt + " = " + lv.code + ";");
             nw = computeNew(tmp);
         }
-        pre.push_back(lv.code + " = " + nw + ";");
+        SourceWriter::Assignment update{lv.code, nw};
+        if (assignment) *assignment = std::move(update);
+        else pre.push_back(SourceWriter::assignment(update) + ";");
         return "";
     }
     if (prefix) {

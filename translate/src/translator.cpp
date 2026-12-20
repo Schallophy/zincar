@@ -1,4 +1,5 @@
 #include "ztr/translator.h"
+#include "ztr/source_writer.h"
 
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/DeclVisitor.h>
@@ -1269,6 +1270,15 @@ void Translator::emitStmtToPre(const Stmt* s, std::vector<std::string>& pre, int
     if (!text.empty()) pre.push_back(text);
 }
 
+SourceWriter::Assignment Translator::lowerAssignmentStatement(const BinaryOperator* bo,
+                                                             std::vector<std::string>& pre) {
+    const Expr* lhs = bo->getLHS();
+    const Expr* rhs = bo->getRHS();
+    Val target = emitLValue(lhs, pre, hasSideEffects(rhs));
+    Val value = emitExpr(rhs, pre);
+    return {target.code, convertTo(value, lhs->getType(), pre, rhs->getExprLoc())};
+}
+
 void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream& out) {
     const std::string ind = indent(depth);
     const Expr* ex = e->IgnoreParenImpCasts();
@@ -1290,17 +1300,10 @@ void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream&
                 for (const auto& p : pre) out << p << "\n";
                 return;
             }
-            const Expr* lhs = bo->getLHS();
-            const Expr* rhs = bo->getRHS();
-            bool rhsSide = hasSideEffects(rhs);
-            std::vector<std::string> lp;
-            Val lv = emitLValue(lhs, lp, rhsSide);
-            std::vector<std::string> rp;
-            Val rv = emitExpr(rhs, rp);
-            std::string conv = convertTo(rv, lhs->getType(), rp, rhs->getExprLoc());
-            for (const auto& p : lp) out << p << "\n";
-            for (const auto& p : rp) out << p << "\n";
-            out << ind << lv.code << " = " << conv << ";\n";
+            std::vector<std::string> pre;
+            auto assignment = lowerAssignmentStatement(bo, pre);
+            for (const auto& p : pre) out << p << "\n";
+            out << ind << SourceWriter::assignment(assignment) << ";\n";
             return;
         }
     }
@@ -1410,101 +1413,165 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
         out << "\n";
         return;
     }
-    if (auto* ws = dyn_cast<WhileStmt>(s)) {
-        std::vector<std::string> pre;
-        std::string cond = emitCondition(ws->getCond(), pre);
-        loopStack.push_back({ws, nullptr, false});
-        if (pre.empty()) {
-            out << ind << "while (" << cond << ") {\n";
-            if (auto* b = dyn_cast<CompoundStmt>(ws->getBody())) {
-                for (const Stmt* ch : b->body()) emitStmt(ch, depth + 1, out);
-            } else emitStmt(ws->getBody(), depth + 1, out);
-            out << ind << "}\n";
-        } else {
-            out << ind << "while (1) {\n";
-            int d2 = depth + 1;
-            for (const auto& p : pre) out << p << "\n";
-            out << indent(d2) << "if ((" << cond << ") == 0) { break; }\n";
-            if (auto* b = dyn_cast<CompoundStmt>(ws->getBody())) {
-                for (const Stmt* ch : b->body()) emitStmt(ch, d2, out);
-            } else emitStmt(ws->getBody(), d2, out);
-            out << ind << "}\n";
-        }
-        loopStack.pop_back();
-        return;
-    }
-    if (auto* ds = dyn_cast<DoStmt>(s)) {
-        // If the body contains no continue targeting this loop, a bottom-tested
-        // `while (1) { body; if (!cond) break; }` is exact and avoids the
-        // per-iteration first-iteration flag. With a targeting continue the
-        // flag form is kept: continue jumps to the top and must still test the
-        // condition on every iteration after the first.
-        std::function<bool(const Stmt*)> hasLoopContinue = [&](const Stmt* st) -> bool {
-            if (!st) return false;
-            if (isa<ContinueStmt>(st)) return true;
-            if (isa<WhileStmt>(st) || isa<ForStmt>(st) || isa<DoStmt>(st)) return false;
-            for (const Stmt* ch : st->children()) {
-                if (hasLoopContinue(ch)) return true;
+    if (isa<WhileStmt>(s) || isa<DoStmt>(s) || isa<ForStmt>(s)) {
+        SourceWriter writer(out);
+        auto emitBody = [&](const Stmt* body, int inner) {
+            if (auto* block = dyn_cast<CompoundStmt>(body)) {
+                for (const Stmt* child : block->body()) emitStmt(child, inner, out);
+            } else {
+                emitStmt(body, inner, out);
             }
-            return false;
         };
-        loopStack.push_back({ds, nullptr, false});
-        int d2 = depth + 1;
-        if (!hasLoopContinue(ds->getBody())) {
-            out << ind << "while (1) {\n";
-            if (auto* b = dyn_cast<CompoundStmt>(ds->getBody())) {
-                for (const Stmt* ch : b->body()) emitStmt(ch, d2, out);
-            } else emitStmt(ds->getBody(), d2, out);
-            std::vector<std::string> cpre;
-            std::string cond = emitCondition(ds->getCond(), cpre);
-            for (const auto& p : cpre) out << indent(d2) << p << "\n";
-            out << indent(d2) << "if ((" << cond << ") == 0) { break; }\n";
-            out << ind << "}\n";
+        auto lowerTest = [&](const Expr* condition) {
+            SourceWriter::LoopTest test;
+            test.condition = condition ? emitCondition(condition, test.prelude) : "1";
+            return test;
+        };
+        if (auto* ws = dyn_cast<WhileStmt>(s)) {
+            auto test = lowerTest(ws->getCond());
+            loopStack.push_back({ws, nullptr, false});
+            writer.preTestLoop(depth, test, [&](int inner) { emitBody(ws->getBody(), inner); });
             loopStack.pop_back();
             return;
         }
-        std::string flag = freshTemp("ztr_first");
-        out << ind << "var " << flag << ": i64 = 1;\n";
-        out << ind << "while (1) {\n";
-        out << indent(d2) << "if (" << flag << " == 0) {\n";
-        std::vector<std::string> cpre;
-        std::string cond = emitCondition(ds->getCond(), cpre);
-        for (const auto& p : cpre) out << indent(d2 + 1) << p << "\n";
-        out << indent(d2 + 1) << "if ((" << cond << ") == 0) { break; }\n";
-        out << indent(d2) << "}\n";
-        out << indent(d2) << flag << " = 0;\n";
-        if (auto* b = dyn_cast<CompoundStmt>(ds->getBody())) {
-            for (const Stmt* ch : b->body()) emitStmt(ch, d2, out);
-        } else emitStmt(ds->getBody(), d2, out);
-        loopStack.pop_back();
-        out << ind << "}\n";
-        return;
-    }
-    if (auto* fs = dyn_cast<ForStmt>(s)) {
+        if (auto* ds = dyn_cast<DoStmt>(s)) {
+            // A targeting continue must test the condition even when it
+            // bypasses the body tail. A nested loop owns its own continue.
+            std::function<bool(const Stmt*)> hasLoopContinue = [&](const Stmt* st) -> bool {
+                if (!st) return false;
+                if (isa<ContinueStmt>(st)) return true;
+                if (isa<WhileStmt>(st) || isa<ForStmt>(st) || isa<DoStmt>(st)) return false;
+                for (const Stmt* ch : st->children()) {
+                    if (hasLoopContinue(ch)) return true;
+                }
+                return false;
+            };
+            loopStack.push_back({ds, nullptr, false});
+            using PreludePrefix = SourceWriter::PreludePrefix;
+            if (!hasLoopContinue(ds->getBody())) {
+                writer.whileLoop(depth, "1", [&](int inner) {
+                    emitBody(ds->getBody(), inner);
+                    writer.breakUnless(inner, lowerTest(ds->getCond()), PreludePrefix::Indent);
+                });
+            } else {
+                std::string flag = freshTemp("ztr_first");
+                writer.declareFirstIteration(depth, flag);
+                writer.whileLoop(depth, "1", [&](int inner) {
+                    writer.ifZero(inner, flag, [&](int guard) {
+                        writer.breakUnless(guard, lowerTest(ds->getCond()), PreludePrefix::Indent);
+                    });
+                    writer.clearFirstIteration(inner, flag);
+                    emitBody(ds->getBody(), inner);
+                });
+            }
+            loopStack.pop_back();
+            return;
+        }
+        auto* fs = cast<ForStmt>(s);
+        const Stmt* init = fs->getInit();
+        const Expr* condition = fs->getCond();
+        const Expr* update = fs->getInc();
+
+        // Only header forms with one ordinary local declaration/store can
+        // stay a for, and none may require separate preparatory statements.
+        const VarDecl* counter = nullptr;
+        if (auto* declaration = dyn_cast_or_null<DeclStmt>(init)) {
+            if (declaration->isSingleDecl()) {
+                auto* candidate = dyn_cast<VarDecl>(declaration->getSingleDecl());
+                if (candidate && candidate->getInit() &&
+                    isa<IntegerLiteral>(candidate->getInit()->IgnoreParenImpCasts())) {
+                    auto local = locals.find(localKey(candidate));
+                    IntInfo info;
+                    if (local != locals.end() && local->second.storageName.empty() &&
+                        intInfo(candidate->getType(), info) && !info.isBool) counter = candidate;
+                }
+            }
+        }
+        auto ordinaryLocal = [&](const Expr* e) {
+            if (auto* ref = dyn_cast<DeclRefExpr>(e->IgnoreParenImpCasts())) {
+                if (auto* target = dyn_cast<VarDecl>(ref->getDecl())) {
+                    auto local = locals.find(localKey(target));
+                    IntInfo info;
+                    return local != locals.end() && local->second.storageName.empty() &&
+                           intInfo(target->getType(), info) && !info.isBool;
+                }
+            }
+            return false;
+        };
+        auto directAssignment = [&](const Stmt* stmt) -> const BinaryOperator* {
+            if (const auto* expr = dyn_cast_or_null<Expr>(stmt)) {
+                if (auto* assign = dyn_cast<BinaryOperator>(expr->IgnoreParenImpCasts())) {
+                    if (assign->getOpcode() == BO_Assign && ordinaryLocal(assign->getLHS())) return assign;
+                }
+            }
+            return nullptr;
+        };
+        const auto* initStore = directAssignment(init);
+        const auto* updateStore = directAssignment(update);
+        const UnaryOperator* simpleUpdate = nullptr;
+        if (update) {
+            if (auto* candidate = dyn_cast<UnaryOperator>(update->IgnoreParenImpCasts())) {
+                if (candidate->isIncrementDecrementOp() && ordinaryLocal(candidate->getSubExpr()))
+                    simpleUpdate = candidate;
+            }
+        }
+
+        auto emitFallback = [&](const SourceWriter::LoopTest& test, int loopDepth) {
+            loopStack.push_back({fs, update, update != nullptr});
+            writer.preTestLoop(loopDepth, test, [&](int inner) {
+                emitBody(fs->getBody(), inner);
+                if (update) emitExprStatement(update, inner, out);
+            });
+            loopStack.pop_back();
+        };
+        if ((!init || counter || initStore) && (!update || simpleUpdate || updateStore)) {
+            SourceWriter::ForInitializer initializer;
+            std::vector<std::string> initializerPrelude;
+            if (counter) {
+                Val val = emitExpr(counter->getInit(), initializerPrelude);
+                initializer = SourceWriter::Variable{locals.at(localKey(counter)).zname,
+                    zincarType(counter->getType()),
+                    convertTo(val, counter->getType(), initializerPrelude, counter->getLocation())};
+            } else if (initStore) {
+                initializer = lowerAssignmentStatement(initStore, initializerPrelude);
+            }
+            auto test = lowerTest(condition);
+            SourceWriter::Assignment assignment;
+            std::vector<std::string> updatePrelude;
+            if (simpleUpdate) emitIncDec(simpleUpdate, updatePrelude, true, &assignment);
+            else if (updateStore) assignment = lowerAssignmentStatement(updateStore, updatePrelude);
+            if (test.prelude.empty() && initializerPrelude.empty() && updatePrelude.empty()) {
+                // Zincar's own for executes its update on continue. Appending
+                // a second update in ContinueStmt would change C behavior.
+                loopStack.push_back({fs, nullptr, false});
+                writer.forLoop(depth, initializer,
+                               condition ? std::string_view(test.condition) : std::string_view{},
+                               update ? &assignment : nullptr,
+                               [&](int inner) { emitBody(fs->getBody(), inner); });
+                loopStack.pop_back();
+                return;
+            }
+            // No target header can contain the prerequisite statements.
+            // Retain the established block/while path and evaluate the test
+            // prelude at every iteration, not just when entering the loop.
+            out << ind << "{\n";
+            if (initStore) {
+                for (const auto& step : initializerPrelude) out << step << "\n";
+                out << indent(depth + 1)
+                    << SourceWriter::assignment(std::get<SourceWriter::Assignment>(initializer)) << ";\n";
+            } else if (init) {
+                emitStmt(init, depth + 1, out);
+            }
+            emitFallback(test, depth + 1);
+            out << ind << "}\n";
+            return;
+        }
+
         out << ind << "{\n";
-        int d2 = depth + 1;
-        if (fs->getInit()) {
-            if (auto* initStmt = dyn_cast<Stmt>(fs->getInit())) emitStmt(initStmt, d2, out);
-        }
-        const Expr* cond = fs->getCond();
-        const Expr* inc = fs->getInc();
-        loopStack.push_back({fs, inc, inc != nullptr});
-        std::vector<std::string> cpre;
-        std::string test = cond ? emitCondition(cond, cpre) : "1";
-        // When nothing must run before the test, use a direct while condition.
-        // The loop stack still emits the C update before a targeting continue.
-        out << indent(d2) << "while (" << (cpre.empty() ? test : "1") << ") {\n";
-        int d3 = d2 + 1;
-        if (!cpre.empty()) {
-            for (const auto& p : cpre) out << p << "\n";
-            out << indent(d3) << "if ((" << test << ") == 0) { break; }\n";
-        }
-        if (auto* b = dyn_cast<CompoundStmt>(fs->getBody())) {
-            for (const Stmt* ch : b->body()) emitStmt(ch, d3, out);
-        } else emitStmt(fs->getBody(), d3, out);
-        if (inc) emitExprStatement(inc, d3, out);
-        out << indent(d2) << "}\n";
-        loopStack.pop_back();
+        int loopDepth = depth + 1;
+        if (init) emitStmt(init, loopDepth, out);
+        auto test = lowerTest(condition);
+        emitFallback(test, loopDepth);
         out << ind << "}\n";
         return;
     }

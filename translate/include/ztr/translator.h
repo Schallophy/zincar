@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ztr/source_writer.h"
+
 #include "ztr/options.h"
 
 #include <clang/AST/ASTContext.h>
@@ -142,11 +144,13 @@ public:
     bool ensureConvertibleForCall(clang::QualType from, clang::QualType to,
                                   const clang::SourceLocation& loc);
     std::string emitIncDec(const clang::UnaryOperator* uo, std::vector<std::string>& pre,
-                           bool asStatement);
+                           bool asStatement, SourceWriter::Assignment* assignment = nullptr);
 
     // statements
     void emitStmt(const clang::Stmt* s, int depth, std::ostringstream& out);
     void emitStmtToPre(const clang::Stmt* s, std::vector<std::string>& pre, int depth);
+    SourceWriter::Assignment lowerAssignmentStatement(const clang::BinaryOperator* bo,
+                                                       std::vector<std::string>& pre);
     void emitExprStatement(const clang::Expr* e, int depth, std::ostringstream& out);
     bool tryEmitSmallMemcpyToLocal(const clang::CallExpr* ce, std::vector<std::string>& pre);
     const clang::VarDecl* smallMemcpyLocalTarget(const clang::CallExpr* ce) const;
