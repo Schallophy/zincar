@@ -37,5 +37,7 @@ awk -v n="$labels" '$1 == "symbol_slots" && $2 > n && $3 == "-" { valid++ } END 
 chmod +x branches
 status=0
 ./branches > stdout 2> stderr || status=$?
-test "$status" -eq 42 && test ! -s stdout && test ! -s stderr
+test "$status" -eq 42
+test ! -s stdout
+test ! -s stderr
 printf 'Capacity fixture: %s generated labels (above former live cap), native execution returned 42\n' "$labels"
