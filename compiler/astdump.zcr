@@ -42,8 +42,9 @@ fn api_write_comments(p, source, address) {
     return 0;
 }
 
-fn api_dump(p, prog, source, module_name) {
+fn api_dump(p, prog, source, module_name, records) {
     ob(p, "# Public function signatures\n\n");
+    if (records) { onb(p, "\x1e", 1); }
     var shown = 0;
     let ml = zcr_strlen(module_name);
     var i = 1;
@@ -65,6 +66,13 @@ fn api_dump(p, prog, source, module_name) {
                 var last = tk_ptr(mod_token(p, end_i));
                 while (last > first && get8(last - 1) <= 32) { last = last - 1; }
                 if (last <= first || first < source) { return 1; }
+                if (records) {
+                    ob(p, "std.");
+                    ob(p, module_name);
+                    ob(p, "::");
+                    onb(p, name + 5 + ml, get64(node + 24) - 5 - ml);
+                    onb(p, "\x1e", 1);
+                }
                 ob(p, "## std.");
                 ob(p, module_name);
                 ob(p, "::");
@@ -73,8 +81,10 @@ fn api_dump(p, prog, source, module_name) {
                 shown = shown + 1;
                 onb(p, first, last - first);
                 ob(p, "\n```\n\n");
+                if (records) { onb(p, "\x1e", 1); }
                 api_write_comments(p, source, first);
-                ob(p, "\n");
+                if (records) { onb(p, "\x1e", 1); }
+                else { ob(p, "\n"); }
             }
         }
         node = get64(node + 40);
@@ -91,7 +101,8 @@ fn main(heap, sp) {
 
     // Raw and --expanded keep the single-file format used by parser fixtures.
     // --source-tree keeps the loader's path and import map through parsing.
-    let api = zcr_argc(sp) > 2 && zcr_strcmp(zcr_argv(sp, 2), "--public-api") == 0;
+    let records = zcr_argc(sp) > 2 && zcr_strcmp(zcr_argv(sp, 2), "--public-api-records") == 0;
+    let api = records || (zcr_argc(sp) > 2 && zcr_strcmp(zcr_argv(sp, 2), "--public-api") == 0);
     let tree = api || (zcr_argc(sp) > 2 && zcr_strcmp(zcr_argv(sp, 2), "--source-tree") == 0);
     if (api && zcr_argc(sp) != 5) {
         zcr_eprintln("Usage: zincar-ast FILE --public-api MODULE ABSOLUTE_LIB_DIR");
@@ -161,7 +172,7 @@ fn main(heap, sp) {
     }
     let prog = parse_program(p, 0);
     if (api) {
-        if (api_dump(p, prog, src, zcr_argv(sp, 3))) {
+        if (api_dump(p, prog, src, zcr_argv(sp, 3), records)) {
             zcr_eprintln("zincar-ast: cannot map public signatures to source");
             return 1;
         }

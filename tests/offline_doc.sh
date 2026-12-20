@@ -47,3 +47,46 @@ if test "$(uname -s)" = Darwin && test -x /usr/bin/sandbox-exec; then
     /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny file-write*)(deny network*)' \
         "$work/bin/zincar-doc" intro | cmp "$repo/docs/quickstart.md" -
 fi
+
+# Use a synthetic locale to exercise fresh, stale, and absent entries.
+{
+    printf '%s\t%s\t%s\n' 'std.io::println' 'Append one LF; preserve any existing newline. Return 0 or a negative I/O error.\n' 'Synthetic fresh description.\nSecond line.\n'
+    printf '%s\t%s\t%s\n' 'std.io::eprintln' 'Earlier English prose.\n' 'Synthetic stale description.\n'
+} > "$work/catalog.tsv"
+"$repo/tools/build-doc.sh" zz-TEST "$work/catalog.tsv"
+cp "$repo/.build/zincar-doc" "$work/bin/zincar-doc"
+rm "$work/catalog.tsv"
+(
+    cd "$work/empty"
+    PATH="$work/bin" zincar-doc std.io > "$work/localized-default"
+    PATH="$work/bin" zincar-doc --locale en std.io > "$work/explicit-en"
+    PATH="$work/bin" zincar-doc --locale zz-TEST std.io > "$work/localized"
+    PATH="$work/bin" zincar-doc --locale zz-TEST intro > "$work/localized-intro"
+    status=0
+    PATH="$work/bin" zincar-doc --locale qq std.io > "$work/no-locale-out" 2> "$work/no-locale-error" || status=$?
+    test "$status" -eq 2
+    test ! -s "$work/no-locale-out"
+    test -z "$(ls -A)"
+)
+cmp "$work/stdio" "$work/localized-default"
+cmp "$work/stdio" "$work/explicit-en"
+cmp "$work/intro" "$work/localized-intro"
+grep -Fx 'Synthetic fresh description.' "$work/localized"
+grep -Fx 'Second line.' "$work/localized"
+if grep -F 'Synthetic stale description.' "$work/localized"; then exit 1; fi
+if grep -F 'Append one LF; preserve any existing newline.' "$work/localized"; then exit 1; fi
+grep -Fx 'Write text and one LF to standard error. Return zero or a negative error.' "$work/localized"
+grep -Fx 'Write the entire byte view. Return the byte count or a negative error.' "$work/localized"
+grep -E '^## |^pub ' "$work/stdio" > "$work/english-signatures"
+grep -E '^## |^pub ' "$work/localized" > "$work/localized-signatures"
+cmp "$work/english-signatures" "$work/localized-signatures"
+grep -Fx 'Documentation locale is not installed.' "$work/no-locale-error"
+# Compare default English against the compiler's independent human-facing dump.
+"$repo/bin/zincar" build "$repo/compiler/astdump.zcr" --raw --stack=compiler -o "$work/zincar-ast"
+"$work/zincar-ast" "$repo/tools/doc-io-api.zcr" --public-api io "$repo/lib" > "$work/independent-english"
+cmp "$work/stdio" "$work/independent-english"
+
+if test "$(uname -s)" = Darwin && test -x /usr/bin/sandbox-exec; then
+    /usr/bin/sandbox-exec -p '(version 1)(allow default)(deny file-write*)(deny network*)' \
+        "$work/bin/zincar-doc" --locale zz-TEST std.io | cmp "$work/localized" -
+fi

@@ -30,3 +30,20 @@ launcher or Python. This does not yet add `zincar doc` to the installed CLI.
 
 Run `./tests/offline_doc.sh` on Linux or macOS to verify the standalone
 binary outside the checkout, with no compiler or Python in PATH.
+
+## Optional description catalogs
+
+`./tools/build-doc.sh LOCALE CATALOG` embeds one optional locale alongside
+English. The standalone viewer uses English unless invoked with
+`zincar-doc --locale LOCALE std.io`. Markdown guide pages and CLI diagnostics
+remain English in this prototype.
+
+A UTF-8 catalog is a tab-separated file with one row per entry: canonical
+module/item key (for example `std.io::println`), the English source
+description against which the translation was reviewed, then translated
+description. Both descriptions use `\\n` for newlines, `\\t` for tabs and
+`\\\\` for a backslash. Include the final `\\n` in each nonempty description.
+Use LF row endings. The original signature and heading are emitted once,
+are not translatable, and never appear in a translation catalog. If the
+reviewed English differs from the source comment, or an entry or its
+translation is absent, the English description is used for that entry.
