@@ -333,6 +333,91 @@ fn sf_compile(st, z1, env, tflag, scratch, src, x1, x2, okdesc, baddesc) i64 {
     return 0;
 }
 
+// Mutable-value parameter syntax and safety are checked independently of
+// pointer/ownership and compound-assignment cases.
+fn sf_mut_value_reject(st, z1, env, tflag, scratch, name, msg, src, kind) i64 {
+    let srcp = alloc(1024);
+    let eb = alloc(ER_CAP);
+    let ob = alloc(4096);
+    let stat = alloc(16);
+    let av = alloc(8 * 8);
+    sf_path(srcp, scratch, name, ".zcr");
+    if (tst_write_str(srcp, src, env) != 0) {
+        tst_bad(st, "cannot write the mutable value parameter fixture");
+        return 0;
+    }
+    var mode = 0;
+    if (kind == 2) { mode = 1; } // Unsafe access is rejected in checked modes.
+    while (mode < 3) {
+        if (kind == 1) { sf_argv(z1, srcp, "--c-abi", "--emit=elf-asm", "--target=linux-x86_64", av); }
+        else if (mode == 0) { sf_argv(z1, srcp, 0, 0, tflag, av); }
+        else if (mode == 1) { sf_argv(z1, srcp, "--safe", 0, tflag, av); }
+        else { sf_argv(z1, srcp, "--safe", "--opt", tflag, av); }
+        let got = sf_cap(av, env, ob, 4095, eb, ER_CAP - 1, stat);
+        if (tst_code(got) != 1 || tst_len(got) != 0 || tst_find(eb, get64(stat), msg) < 0) {
+            sf_bad_detail(st, name, " was not rejected cleanly", eb, get64(stat));
+            return 0;
+        }
+        if (kind == 1) { break; }
+        mode = mode + 1;
+    }
+    tst_ok(st, name);
+    return 0;
+}
+
+fn sf_mut_value_cases(st, z1, env, tflag, scratch) i64 {
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_readonly", "is read-only",
+        "fn h(n:i64) i64 { n = n + 1; return n; } fn main() i64 { return h(41); }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_borrow_call", "is not a mutable borrow parameter",
+        "fn h(mut n:i64) i64 { return n; } fn main() i64 { var x = 42; return h(mut x); }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_repeated", "repeated mut parameter prefix",
+        "fn h(mut mut n:i64) i64 { return n; } fn main() i64 { return 42; }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_borrow_modifier", "cannot also be a mutable borrow",
+        "struct Box { x:i64 } fn h(mut b:mut Box) i64 { return b.x; } fn main() i64 { return 42; }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_implicit_type", "requires an explicit integer scalar type",
+        "fn h(mut n) i64 { return n; } fn main() i64 { return 42; }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_record", "requires an explicit integer scalar type",
+        "struct Box { x:i64 } fn h(mut b:Box) i64 { return b.x; } fn main() i64 { return 42; }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_slice", "requires an explicit integer scalar type",
+        "fn h(mut b:[]u8) i64 { return 42; } fn main() i64 { return 42; }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_bool", "requires an explicit integer scalar type",
+        "fn h(mut b:bool) i64 { return 42; } fn main() i64 { return 42; }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_entry", "require an ordinary non-entry nongeneric Zincar function",
+        "fn main(mut n:i64) i64 { return n; }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_generic", "require an ordinary non-entry nongeneric Zincar function",
+        "fn h<T>(mut n:i64, arg:T) i64 { return n; } fn main() i64 { return 42; }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_redeclare", "duplicate definition in the same scope",
+        "fn h(mut n:i64) i64 { var n = 4; return n; } fn main() i64 { return h(42); }\n", 0);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_raw", "requires an unsafe context",
+        "fn h(mut n:i64) i64 { return get64(n); } fn main() i64 { return h(42); }\n", 2);
+    sf_mut_value_reject(st, z1, env, tflag, scratch, "mut_value_c_abi", "require an ordinary non-entry nongeneric Zincar function",
+        "export \"C\" fn bridge(mut n:i64) i64 { return n; }\n", 1);
+    return 0;
+}
+
+// The ordinary non-optimized IR must keep just one scalar argument; a writable
+// copy needs no alloca or hidden pointer. Optimized IR may inline the callee.
+fn sf_mut_value_abi(st, z1, env, tflag) i64 {
+    let av = alloc(8 * 8);
+    let ob = alloc(65536);
+    let eb = alloc(ER_CAP);
+    let stat = alloc(16);
+    sf_argv(z1, "tests/fixtures/borrow-mut.zcr", "--safe", "--emit=ir", tflag, av);
+    let got = sf_cap(av, env, ob, 65535, eb, ER_CAP - 1, stat);
+    let start = tst_find(ob, tst_len(got), "fn value_param_next(p0)");
+    if (tst_code(got) != 0 || get64(stat) || start < 0) {
+        sf_bad_detail(st, "mut_value_abi", " cannot find the one-slot value function", eb, get64(stat));
+        return 0;
+    }
+    let end = tst_find_from(ob, start + 1, tst_len(got), "\n\nfn ");
+    if (end < 0 || tst_find_from(ob, start, end, "alloca") >= 0) {
+        tst_bad(st, "mut_value_abi: writable local must not add stack storage");
+        return 0;
+    }
+    tst_ok(st, "mut_value_abi: one scalar argument, no alloca");
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -707,6 +792,8 @@ fn main(hp, sp) i64 {
         "use std.result\nfn main() i64 { while let Ok(x) = result::Result<i64,i64>.Err(7) { break; } return 0; }\n", wlib);
     sf_reject_flag(st, z1, env, tflag, scratch, "while_let_owned_result", "while let cannot discard a Result alternative",
         "use std.result\nfn make() result::Result<Text,i64> { return result::Result<Text,i64>.Err(7); }\nfn main() i64 { while let Ok(x) = make() { break; } return 0; }\n", wlib);
+    sf_mut_value_cases(st, z1, env, tflag, scratch);
+    sf_mut_value_abi(st, z1, env, tflag);
 
     return tst_summary(st, "S11");
 }

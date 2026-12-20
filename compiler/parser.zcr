@@ -1213,6 +1213,7 @@ const PARAM_FILE_READ = 5;
 const PARAM_FILE_WRITE = 6;
 const PARAM_TEXT_READ = 7;
 const PARAM_INPUT_READ = 8;
+const PARAM_VALUE_MUT = 9;
 
 fn file_borrow_param(k) { return k == PARAM_FILE_READ || k == PARAM_FILE_WRITE; }
 
@@ -1812,6 +1813,37 @@ const OWNED_BYTES_RESULT = 8192;
 const OWNED_TEXT_RESULT = 16384;
 const BYTE_SNAPSHOT_RESULT = 32768;
 
+// Contextual prefix: x: mut T is a borrow, mut x: T is a local value.
+fn mutable_value_prefix(p) {
+    return tk_is_text(tk(p, 0), "mut") && tk_kind(tk(p, 1)) == 3;
+}
+
+fn parse_mutable_value(p, fnode) {
+    adv(p);
+    let t = need_ident(p, "(parameter name)");
+    if (tk_is_text(t, "mut")) { param_error(p, t, "repeated mut parameter prefix"); }
+    if (param_dup(get64(fnode + 32), tk_ptr(t), tk_len(t))) {
+        perr_begin(p, tk_line(t), tk_col(t));
+        w("parameter ");
+        wn(tk_ptr(t), tk_len(t));
+        w(" duplicate");
+        perr_end();
+    }
+    if (!eat_op(p, ":")) { param_error(p, t, "mutable value parameter requires an explicit integer scalar type"); }
+    let at = tk(p, 0);
+    if (tk_is_text(at, "mut")) { param_error(p, at, "mutable value parameter cannot also be a mutable borrow"); }
+    let tc = type_base(p, at);
+    if (tk_kind(at) != 3 || tc < 1 || tc > 8) {
+        param_error(p, at, "mutable value parameter requires an explicit integer scalar type");
+    }
+    adv(p);
+    let pn = named_node(p, 3, t);
+    put64(pn + 48, tc);
+    put64(pn + 56, PARAM_VALUE_MUT);
+    nd_child(fnode, pn);
+    return 0;
+}
+
 fn parse_fn(p, uns, decl_kind) {
     let kw = adv(p);                               // "fn"
     let nt = need_ident(p, "(function name)");
@@ -1845,6 +1877,14 @@ fn parse_fn(p, uns, decl_kind) {
 
     if (!at_op(p, ")")) {
         while (1) {
+            if (mutable_value_prefix(p)) {
+                if (decl_kind != 2 || binder || tk_is_text(nt, "main")) {
+                    param_error(p, tk(p, 0), "mutable value parameters require an ordinary non-entry nongeneric Zincar function");
+                }
+                parse_mutable_value(p, fnode);
+                if (!eat_op(p, ",") || at_op(p, ")")) { break; }
+                continue;
+            }
             let pt = need_ident(p, "(parameter name)");
             if (param_dup(get64(fnode + 32), tk_ptr(pt), tk_len(pt))) {
                 perr_begin(p, tk_line(pt), tk_col(pt));
@@ -2320,6 +2360,7 @@ fn ast_dump(p, n, nl) {
             if (first == 0) {
                 ob(p, ", ");
             }
+            if (get64(q + 56) == PARAM_VALUE_MUT) { ob(p, "mut "); }
             onb(p, get64(q + 16), get64(q + 24));
             if (get64(q + 56) == PARAM_BORROW_BYTES) {
                 ob(p, ": mut owned_bytes");
