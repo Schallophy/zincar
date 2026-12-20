@@ -33,6 +33,22 @@ public:
         return update.lhs + " = " + update.rhs;
     }
 
+    enum class CompoundOp { Add, Subtract, Multiply, Divide };
+
+    // Schema v1 describes a discarded read/modify/write of a signed i64
+    // local. Emit portable assignment syntax, independent of printer sugar.
+    static std::string normalizedUpdate(const Assignment& update, CompoundOp op, bool handoff) {
+        std::string_view token;
+        switch (op) {
+            case CompoundOp::Add: token = " + "; break;
+            case CompoundOp::Subtract: token = " - "; break;
+            case CompoundOp::Multiply: token = " * "; break;
+            case CompoundOp::Divide: token = " / "; break;
+        }
+        const std::string marker = handoff ? "// zincar-source-v1: update-i64\n" : "";
+        return marker + assignment({update.lhs, "(" + update.lhs + std::string(token) + update.rhs + ")"});
+    }
+
     using ForInitializer = std::variant<std::monostate, Variable, Assignment>;
 
     template <class Body>

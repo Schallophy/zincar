@@ -31,6 +31,7 @@ void printHelp() {
 "  -I DIR                  preprocessor include directory (repeatable)\n"
 "  --target TRIPLE         Clang target triple (default x86_64-unknown-linux-gnu)\n"
 "  --license-file FILE     preserve a license text in the generated header\n"
+"  --source-handoff        emit versioned metadata for Zincar source rendering\n"
 "  --list-features         print the supported C feature summary\n"
 "  --version               print translator and Clang version\n"
 "  -h, --help              show this help\n";
@@ -72,6 +73,7 @@ bool parseOptions(int argc, char** argv, Options& opt, std::string& error) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { opt.showHelp = true; continue; }
         if (a == "--version") { opt.showVersion = true; continue; }
+        if (a == "--source-handoff") { opt.sourceHandoff = true; continue; }
         if (a == "--list-features") { opt.listFeatures = true; continue; }
         if (a == "-o") { opt.output = need(i, "-o"); if (!error.empty()) return false; continue; }
         if (a.rfind("-o", 0) == 0 && a.size() > 2) { opt.output = a.substr(2); continue; }
