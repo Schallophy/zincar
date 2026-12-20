@@ -206,6 +206,12 @@ std::string Translator::convertTo(const Val& v, QualType to, std::vector<std::st
 Val Translator::emitLValue(const Expr* e, std::vector<std::string>& pre, bool stabilize) {
     if (!e) { errorNoLoc("missing lvalue expression"); return Val{"0", QualType()}; }
     e = e->IgnoreParens();
+    // A cast can introduce a volatile access even when all declarations
+    // have unqualified types. Don't lower it to an ordinary load/store.
+    if (e->getType().isVolatileQualified()) {
+        error(e->getExprLoc(), "access through a volatile lvalue is not supported");
+        return Val{"0", e->getType()};
+    }
     if (auto* ce = dyn_cast<ConstantExpr>(e)) return emitLValue(ce->getSubExpr(), pre, stabilize);
     if (auto* ew = dyn_cast<ExprWithCleanups>(e)) return emitLValue(ew->getSubExpr(), pre, stabilize);
     if (auto* dr = dyn_cast<DeclRefExpr>(e)) {
@@ -872,6 +878,11 @@ bool Translator::tryEmitSmallMemcpyToLocal(const CallExpr* ce, std::vector<std::
 
 Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool discard) {
     if (!e) return Val{"0", QualType(), true};
+    // Discarded lvalues need not have a Clang lvalue-to-rvalue cast.
+    if (e->isLValue() && e->getType().isVolatileQualified()) {
+        error(e->getExprLoc(), "access through a volatile lvalue is not supported");
+        return Val{"0", e->getType()};
+    }
     if (auto* pe = dyn_cast<ParenExpr>(e)) return emitExpr(pe->getSubExpr(), pre);
     if (auto* ce = dyn_cast<ConstantExpr>(e)) return emitExpr(ce->getSubExpr(), pre);
     if (auto* ew = dyn_cast<ExprWithCleanups>(e)) return emitExpr(ew->getSubExpr(), pre);
