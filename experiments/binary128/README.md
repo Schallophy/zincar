@@ -6,8 +6,6 @@ layout is two words, high then low, totaling 16 bytes. Ordinary calls
 copy the value instead of borrowing it. This is not a C ABI spelling.
 
 ```zincar
-use std.binary128
-
 fn step(x: f128, delta: f128) f128 {
     return x + delta
 }
@@ -22,7 +20,8 @@ fn main() i64 {
 }
 ```
 
-The opt-in import links the Zincar arithmetic runtime. Its four binary
+Ordinary operators resolve the canonical Zincar arithmetic runtime on demand,
+without a source import. Its four binary
 operations round to nearest, ties to even, with signed zero and gradual
 underflow. Ordered comparisons, including equality, are false for NaN;
 inequality is true. Arithmetic uses a canonical quiet NaN and does not
@@ -31,9 +30,11 @@ two `u64` words with `f128_from_bits`, or read them with `f128_high_bits`
 and `f128_low_bits`. There is no implicit conversion from integers or
 other floats. This prototype does not add new textual IR operations.
 
-Decimal source literals, C ABI use, pointers, record fields, arrays,
-generics, and globals with `f128` are not supported. Do not construct
-decimal literals by widening from binary64.
+For exact source decimals, use a suffix such as `1.25f128`, or
+write a decimal initializer in an explicitly typed binding such as
+`let x: f128 = 1.25`. See [literal syntax and limits](literal-notes.md). C ABI
+use, pointers, record fields, arrays, generics, and globals with `f128`
+are not supported. Do not construct decimal literals by widening from binary64.
 
 Compile and run the standalone tests from the checkout's root:
 
@@ -48,6 +49,12 @@ These tests distinguish adjacent binary128 numbers at 1 that collapse
 to the same binary64 number. They exercise copy and call semantics,
 comparison against NaN, both directions of ties-to-even, signed zero,
 overflow, and subnormals.
+
+## Installed JIT
+
+With a source-installed toolchain, run the import-free example using
+`./bin/zincar run experiments/binary128/autolink.zcr --safe --opt`. On
+Windows, use the installed `bin\zincar.cmd run` entry point.
 
 ## Decimal text
 

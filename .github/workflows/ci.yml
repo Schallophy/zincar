@@ -401,28 +401,42 @@ jobs:
           ZINCAR_INTEL_COLD_MANIFEST: ${{ steps.intel-cold-proof.outputs.manifest_sha256 }}
         run: python -I -B tests/ci_intel_reuse.py strict
 
-      - name: Run native binary128 value and arithmetic cases
+      - name: Run installed binary128 native and JIT cases
         if: runner.os != 'Windows'
         working-directory: installed-source
         shell: bash
         run: |
           set -euo pipefail
-          for case in scalar operators test text; do
+          for case in scalar operators test text decimal-test literal literal-context transport-unary autolink; do
+            source="experiments/binary128/$case.zcr"
             output="$RUNNER_TEMP/zincar-binary128-$case"
-            ./bin/zincar build "experiments/binary128/$case.zcr" --safe --opt -o "$output"
+            ./bin/zincar build "$source" --safe --opt -o "$output"
             "$output"
           done
+          for case in autolink literal-context transport-unary; do
+            source="experiments/binary128/$case.zcr"
+            ./bin/zincar run "$source" --safe
+            ./bin/zincar run "$source" --safe --opt
+          done
 
-      - name: Run Windows native binary128 value and arithmetic cases
+      - name: Run Windows installed binary128 native and JIT cases
         if: runner.os == 'Windows'
         working-directory: installed-source
         shell: pwsh
         run: |
-          foreach ($case in 'scalar', 'operators', 'test', 'text') {
+          foreach ($case in 'scalar', 'operators', 'test', 'text', 'decimal-test', 'literal', 'literal-context', 'transport-unary', 'autolink') {
+            $source = "experiments/binary128/$case.zcr"
             $output = Join-Path $env:RUNNER_TEMP "zincar-binary128-$case.exe"
-            & .\bin\zincar.cmd build "experiments/binary128/$case.zcr" --safe --opt -o $output
+            & .\bin\zincar.cmd build $source --safe --opt -o $output
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $output
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($case in 'autolink', 'literal-context', 'transport-unary') {
+            $source = "experiments/binary128/$case.zcr"
+            & .\bin\zincar.cmd run $source --safe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & .\bin\zincar.cmd run $source --safe --opt
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 

@@ -2,7 +2,7 @@
 
 `1.0000000000000000000000000000000002f128` lowers directly to the two
 IEEE binary128 words. A plain literal or bit inspection needs no standard
-module import. Arithmetic still follows the base's module policy. Unary
+module import. Arithmetic resolves its canonical module on demand. Unary
 minus on a literal flips its high-word sign directly during compilation.
 
 The scanner recognizes adjacent lowercase `f128` after decimal digits,
@@ -15,7 +15,7 @@ remain integers. The only unsuffixed form is described below.
 
 The predecessor can compile the expanded driver after replacing opcode and
 register-spelling branches with bounded table lookups. Its exact report
-for the integrated driver is 16,315 labels out of 16,384. No seed, anchor,
+for the integrated driver stays within 16,384 labels. No seed, anchor,
 or capacity limit is changed.
 
 ## Annotated binding context
