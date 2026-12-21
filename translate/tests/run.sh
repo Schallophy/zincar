@@ -171,6 +171,10 @@ fi
 if "$ZTR" "$ROOT/translate/tests/cases/uint64_ops.c" --entry main --module u64ops \
         -o "$TMP/u64ops.zcr" >"$TMP/u64ops.log" 2>&1 &&
    grep -Fq 'ushr64(' "$TMP/u64ops.zcr" &&
+   grep -Fq 'ushr64(max, 1)' "$TMP/u64ops.zcr" &&
+   grep -Fq 'ushr64(high, 31)' "$TMP/u64ops.zcr" &&
+   grep -Fq 'ushr64(max, sh)' "$TMP/u64ops.zcr" &&
+   ! grep -Fq '& 9223372036854775807' "$TMP/u64ops.zcr" &&
    grep -Fq 'udiv64(' "$TMP/u64ops.zcr" &&
    grep -Fq 'urem64(' "$TMP/u64ops.zcr" &&
    ! grep -Fq 'ztr_' "$TMP/u64ops.zcr" &&
@@ -179,6 +183,110 @@ if "$ZTR" "$ROOT/translate/tests/cases/uint64_ops.c" --entry main --module u64op
 else
     echo "FAIL native u64 builtins"; cat "$TMP/u64ops.log"
     [ ! -f "$TMP/u64ops.zcr" ] || cat "$TMP/u64ops.zcr"
+    fail=$((fail+1))
+fi
+
+# Constant macro guards, do/while(0), identity operations, conversion
+# composition and negative literals produce readable source without dropping
+# side effects or required C conversions. Runtime behavior is covered by
+# source_polish.c and conversion_polish.c.
+if "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry macro_loop \
+        --module polish -o "$TMP/macro-loop.zcr" >"$TMP/macro-loop.log" 2>&1 &&
+   grep -Fq 'while (i < n) {' "$TMP/macro-loop.zcr" &&
+   grep -Fq 'bytes_local[0] * 3' "$TMP/macro-loop.zcr" &&
+   ! grep -Eq 'while [(]1[)]|(^|[^[:alnum:]_])0 (==|!=) 0' "$TMP/macro-loop.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry once_continue \
+        --module polish -o "$TMP/once-continue.zcr" >"$TMP/once-continue.log" 2>&1 &&
+   grep -Eq 'if [(]first[0-9]+ == 0[)]' "$TMP/once-continue.zcr" &&
+   grep -Fq 'break;' "$TMP/once-continue.zcr" &&
+   ! grep -Eq '(^|[^[:alnum:]_])0 (==|!=) 0' "$TMP/once-continue.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry once_break_outer \
+        --module polish -o "$TMP/once-break.zcr" >"$TMP/once-break.log" 2>&1 &&
+   grep -Fq 'while (1) {' "$TMP/once-break.zcr" &&
+   grep -Fq 'break;' "$TMP/once-break.zcr" &&
+   ! grep -Eq '(^|[^[:alnum:]_])0 (==|!=) 0' "$TMP/once-break.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry once_nested_loop \
+        --module polish -o "$TMP/once-nested.zcr" >"$TMP/once-nested.log" 2>&1 &&
+   grep -Fq 'for (var i: i32 = 0; i < n; i = ' "$TMP/once-nested.zcr" &&
+   ! grep -Fq 'while (1) {' "$TMP/once-nested.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry once_switch \
+        --module polish -o "$TMP/once-switch.zcr" >"$TMP/once-switch.log" 2>&1 &&
+   grep -Fq 'switch (v) {' "$TMP/once-switch.zcr" &&
+   ! grep -Fq 'while (1) {' "$TMP/once-switch.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry truth_builtins \
+        --module polish -o "$TMP/truth-builtins.zcr" >"$TMP/truth-builtins.log" 2>&1 &&
+   grep -Fq 'if (x > 0) {' "$TMP/truth-builtins.zcr" &&
+   grep -Fq 'if (!(x == -1)) {' "$TMP/truth-builtins.zcr" &&
+   ! grep -Fq '!!' "$TMP/truth-builtins.zcr" &&
+   ! grep -Fq '__builtin_expect' "$TMP/truth-builtins.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry truth_expect_cond \
+        --module polish -o "$TMP/truth-expect.zcr" >"$TMP/truth-expect.log" 2>&1 &&
+   grep -Fq 'if (x != 0) {' "$TMP/truth-expect.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry do_cond_side_effect \
+        --module polish -o "$TMP/do-side.zcr" >"$TMP/do-side.log" 2>&1 &&
+   grep -Fq 'while (1) {' "$TMP/do-side.zcr" &&
+   ! grep -Eq '(^|[^[:alnum:]_])0 (==|!=) 0' "$TMP/do-side.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry constant_loops \
+        --module polish -o "$TMP/constant-loops.zcr" >"$TMP/constant-loops.log" 2>&1 &&
+   grep -Fq 'for (var i: i32 = 0;; i = ' "$TMP/constant-loops.zcr" &&
+   grep -Fq 'while (1) {' "$TMP/constant-loops.zcr" &&
+   ! grep -Eq '(^|[^[:alnum:]_])1 != 0|(^|[^[:alnum:]_])0 != 0|while [(]0[)]' "$TMP/constant-loops.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/source_polish.c" --entry empty_blocks \
+        --module polish -o "$TMP/empty-blocks.zcr" >"$TMP/empty-blocks.log" 2>&1 &&
+   grep -Fq 'return 0;' "$TMP/empty-blocks.zcr" &&
+   ! grep -Eq '^[[:space:]]+(if|while|for) ' "$TMP/empty-blocks.zcr"; then
+    echo "PASS constant folding and loop cleanup"; pass=$((pass+1))
+else
+    echo "FAIL constant folding and loop cleanup"
+    cat "$TMP/macro-loop.log" "$TMP/once-continue.log" "$TMP/once-break.log" \
+        "$TMP/once-nested.log" "$TMP/once-switch.log" "$TMP/truth-builtins.log" \
+        "$TMP/truth-expect.log" "$TMP/do-side.log" "$TMP/constant-loops.log" \
+        "$TMP/empty-blocks.log" 2>/dev/null
+    fail=$((fail+1))
+fi
+
+if "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry identity_one \
+        --module polish -o "$TMP/identity.zcr" >"$TMP/identity.log" 2>&1 &&
+   grep -Fq 'return x;' "$TMP/identity.zcr" &&
+   ! grep -Fq '.trunc_' "$TMP/identity.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry identity_many \
+        --module polish -o "$TMP/identity-many.zcr" >"$TMP/identity-many.log" 2>&1 &&
+   grep -Fq 'var f: u32 = x;' "$TMP/identity-many.zcr" &&
+   ! grep -Eq 'seed \+ 0|x - 0|x \* 1|x \| 0|x \^ 0|x << 0|x >> 0|x / 1|x & 0xffffffff' "$TMP/identity-many.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry negative_literal \
+        --module polish -o "$TMP/negative.zcr" >"$TMP/negative.log" 2>&1 &&
+   grep -Fq 'return -7;' "$TMP/negative.zcr" &&
+   ! grep -Fq '(0 - ' "$TMP/negative.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry high_add \
+        --module polish -o "$TMP/high-add.zcr" >"$TMP/high-add.log" 2>&1 &&
+   grep -Fq 'return x - 1;' "$TMP/high-add.zcr" &&
+   ! grep -Fq '.trunc_u64()' "$TMP/high-add.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry high_sub \
+        --module polish -o "$TMP/high-sub.zcr" >"$TMP/high-sub.log" 2>&1 &&
+   grep -Fq 'return x + 1;' "$TMP/high-sub.zcr" &&
+   ! grep -Fq '.trunc_u64()' "$TMP/high-sub.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry high_mul \
+        --module polish -o "$TMP/high-mul.zcr" >"$TMP/high-mul.log" 2>&1 &&
+   grep -Fq 'return x * (' "$TMP/high-mul.zcr" &&
+   ! grep -Fq '.trunc_u64()' "$TMP/high-mul.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry chain_cast \
+        --module polish -o "$TMP/chain.zcr" >"$TMP/chain.log" 2>&1 &&
+   grep -Fq 'return (a + b).trunc_u8();' "$TMP/chain.zcr" &&
+   ! grep -Fq 'trunc_i32' "$TMP/chain.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry conversions_must_stay \
+        --module polish -o "$TMP/required.zcr" >"$TMP/required.log" 2>&1 &&
+   grep -Fq '300.trunc_u8()' "$TMP/required.zcr" &&
+   grep -Fq '(u + 1).trunc_u32()' "$TMP/required.zcr" &&
+   grep -Fq '(s / 2).trunc_i32()' "$TMP/required.zcr" &&
+   grep -Fq '(s >> 1).trunc_i32()' "$TMP/required.zcr" &&
+   grep -Fq '(u + 3).trunc_u32() != 0' "$TMP/required.zcr" &&
+   grep -Fq '(-9223372036854775807 - 1).trunc_u64()' "$TMP/required.zcr"; then
+    echo "PASS conversion and literal cleanup"; pass=$((pass+1))
+else
+    echo "FAIL conversion and literal cleanup"
+    cat "$TMP/identity.log" "$TMP/identity-many.log" "$TMP/negative.log" \
+        "$TMP/high-add.log" "$TMP/high-sub.log" "$TMP/high-mul.log" \
+        "$TMP/chain.log" "$TMP/required.log" 2>/dev/null
     fail=$((fail+1))
 fi
 

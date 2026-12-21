@@ -35,6 +35,7 @@ unsigned int probe(uint32_t x) {
     case 4u: out = (uint32_t)(q / 1ull) + x; break;
     default: out = 0; break;
     }
+    if ((uint32_t)(q / 3ull) == 0u) out += 1u;
     if ((uint64_t)out < (uint64_t)(x + 3u)) out += 1u;
     return out + (x * 31u);
 }

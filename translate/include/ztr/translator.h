@@ -20,6 +20,7 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace clang {
@@ -28,6 +29,10 @@ class CompilerInstance;
 }
 
 namespace ztr {
+
+// Normalize generated expression parentheses using Zincar operator precedence.
+// Returns the input unchanged when the text is not a recognized expression.
+std::string normalizeExpression(const std::string& expr);
 
 // Remove redundant outer parentheses when an expression stands alone.
 inline std::string stripWholeParens(const std::string& s) {
@@ -70,6 +75,12 @@ struct Val {
     std::string code;
     clang::QualType qt;
     bool noCode = false; // expression produced statements only (e.g. cast to void)
+    clang::QualType codeType; // exact static Zincar type when it differs from qt
+    Val() = default;
+    Val(std::string c, clang::QualType q, bool n = false)
+        : code(std::move(c)), qt(q), noCode(n) {}
+    Val(std::string c, clang::QualType q, bool n, clang::QualType ct)
+        : code(std::move(c)), qt(q), noCode(n), codeType(ct) {}
 };
 
 struct LocalInfo {
@@ -139,10 +150,13 @@ public:
     Val emitLValue(const clang::Expr* e, std::vector<std::string>& pre, bool stabilize);
     std::string emitLValueAddress(const clang::Expr* e, std::vector<std::string>& pre);
     std::string convertTo(const Val& v, clang::QualType to, std::vector<std::string>& pre,
-                          const clang::SourceLocation& loc);
+                          const clang::SourceLocation& loc,
+                          clang::QualType* outCodeType = nullptr);
     std::string emitCondition(const clang::Expr* e, std::vector<std::string>& pre);
     bool hasSideEffects(const clang::Expr* e) const;
     bool tryEvalInt(const clang::Expr* e, long long& out) const;
+    bool isTruthValueExpr(const clang::Expr* e) const;
+    bool tryEvalPureInt(const clang::Expr* e, long long& out) const;
     std::string emitPointerAdd(const Val& ptrVal, const Val& idxVal, bool subtract,
                                std::vector<std::string>& pre, const clang::SourceLocation& loc);
     std::string emitPointerDiff(const Val& lhs, const Val& rhs,
@@ -153,8 +167,9 @@ public:
                                  std::vector<std::string>& pre);
     std::string emitComparison(const clang::BinaryOperator* bo, const Val& lhs, const Val& rhs,
                                std::vector<std::string>& pre);
-    std::string emitUnary(const clang::UnaryOperator* uo, std::vector<std::string>& pre);
-    std::string emitCall(const clang::CallExpr* ce, std::vector<std::string>& pre);
+    Val emitUnary(const clang::UnaryOperator* uo, std::vector<std::string>& pre);
+    std::string emitCall(const clang::CallExpr* ce, std::vector<std::string>& pre,
+                         clang::QualType* outCodeType = nullptr);
     std::string emitStringLiteral(const clang::StringLiteral* sl) const;
     std::string emitIntLiteral(const clang::IntegerLiteral* il) const;
     std::string emitBitPattern(unsigned long long v) const;

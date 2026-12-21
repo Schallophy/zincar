@@ -100,7 +100,12 @@ public:
             if (preludePrefix == PreludePrefix::Indent) out << ind;
             out << step << "\n";
         }
-        out << ind << "if ((" << test.condition << ") == 0) { break; }\n";
+        if (test.condition == "1") return;
+        if (test.condition == "0") {
+            out << ind << "break;\n";
+            return;
+        }
+        out << ind << "if (!(" << test.condition << ")) { break; }\n";
     }
 
     template <class Body>
