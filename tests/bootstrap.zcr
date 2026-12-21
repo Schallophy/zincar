@@ -149,6 +149,48 @@ fn boot_build_in(label, cwd, av, tool, src, tflag, flag, out, exec, env, buf, ca
     return 0;
 }
 
+// Anchor builds pass module sources from the snapshot's own compiler/*.modules
+// manifest. Older anchors have no manifest and receive no module flags.
+fn boot_build_in_modules(label, cwd, av, tool, src, tflag, flag, manifest, out, exec, env, buf, cap) i64 {
+    put64(av + 0, tool);
+    put64(av + 8, src);
+    put64(av + 16, tflag);
+    var first = 3;
+    if (flag != 0) {
+        put64(av + 24, flag);
+        first = 4;
+    }
+    let flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+    let count = live_anchor_modules(av, first, flags, cwd, manifest);
+    if (count < 0) {
+        tst_out("invalid anchor compiler module list: ");
+        tst_out(cwd);
+        tst_out("/");
+        tst_out(manifest);
+        tst_out("\n");
+        return 1;
+    }
+    let r = tst_capture_in(av, cwd, env, buf, cap);
+    if (tst_code(r) != 0) {
+        boot_diag(label, buf, tst_len(r));
+        tst_out("      exit=");
+        tst_putn(tst_code(r));
+        tst_out(" bytes=");
+        tst_putn(tst_len(r));
+        tst_out("\n");
+        return 1;
+    }
+    if (tst_write_n(out, buf, tst_len(r), env) != 0) {
+        boot_diag(label, buf, 0);
+        return 2;
+    }
+    if (exec != 0 && tst_chmod_x(out) != 0) {
+        boot_diag(label, buf, 0);
+        return 3;
+    }
+    return 0;
+}
+
 // Before the stack-policy anchor, the compiler rejects the option (exit 2)
 // and already emits the large stack. Do not treat crashes as legacy tools.
 fn boot_stack_code(av, tool, tflag, env, buf) i64 {
@@ -435,16 +477,16 @@ fn main(hp, sp) i64 {
         let probe_code = boot_stack_code(cav, prev1, tflag, env, buf);
         if (probe_code != 0 && probe_code != 2) { return boot_finish(1, env, rmav, keep); }
         let flag = boot_stack_flag(probe_code);
-        if (boot_build_in("anchor as compile failed", src, cav, prev1, as_input,
-                          tflag, flag, ancas_s, 0, env, buf, CAP - 1) != 0) {
+        if (boot_build_in_modules("anchor as compile failed", src, cav, prev1, as_input,
+                                  tflag, flag, "compiler/as.modules", ancas_s, 0, env, buf, CAP - 1) != 0) {
             return boot_finish(1, env, rmav, keep);
         }
         if (boot_build_in("anchor as assemble failed", src, aav, prev_as, ancas_s,
                           tflag, 0, ancas, 1, env, buf, CAP - 1) != 0) {
             return boot_finish(1, env, rmav, keep);
         }
-        if (boot_build_in("anchor main compile failed", src, cav, prev1, mainrel,
-                          tflag, flag, anc1s, 0, env, buf, CAP - 1) != 0) {
+        if (boot_build_in_modules("anchor main compile failed", src, cav, prev1, mainrel,
+                                  tflag, flag, "compiler/main.modules", anc1s, 0, env, buf, CAP - 1) != 0) {
             return boot_finish(1, env, rmav, keep);
         }
         if (boot_build_in("anchor main assemble failed", src, aav, ancas, anc1s,

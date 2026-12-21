@@ -22,8 +22,9 @@ This audits the source pins and rebuilds the frozen chain from the Python
 seed in a disposable source-only tree. It never reads a checkout-local
 `.build` and does not compile live PR tools into the artifact. The output is
 a directory of seven named tools plus a canonical JSON manifest (format v3). The manifest
-binds the host target, ordered anchor provenance and source digests, the
-frozen seed and its build recipe, and each executable's SHA-256 and name.
+binds the host target, ordered anchor provenance and source digests (including
+snapshot-local module manifests), the frozen seed and its build recipe, and
+each executable's SHA-256 and name.
 
 The printed manifest SHA-256 is a **candidate** for review and audit. Its
 presence beside the binaries, or in a PR's comment, artifact, workflow output,

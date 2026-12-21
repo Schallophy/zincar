@@ -79,6 +79,7 @@ def source_inputs(root, windows=False):
     files.extend((root / "seed").glob("*.zcr"))
     for folder in ("bootstrap", "compiler", "rt", "lib", "tests/lib", "examples"):
         files.extend((root / folder).rglob("*.zcr"))
+    files.extend((root / "bootstrap").rglob("*.modules"))
     files.extend((root / "bootstrap").glob("*/PROVENANCE.md"))
     if windows:
         files.extend(root / name for name in (

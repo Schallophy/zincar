@@ -227,6 +227,11 @@ class WindowsBootstrapRoutingTests(unittest.TestCase):
             self.assertEqual((work / manifest).read_bytes(), (ROOT / manifest).read_bytes())
             as_manifest = Path("compiler/as.modules")
             self.assertEqual((work / as_manifest).read_bytes(), (ROOT / as_manifest).read_bytes())
+            snapshot_manifests = sorted((ROOT / "bootstrap").glob("*/src/compiler/*.modules"))
+            self.assertTrue(snapshot_manifests)
+            for source in snapshot_manifests:
+                relative = source.relative_to(ROOT)
+                self.assertEqual((work / relative).read_bytes(), source.read_bytes())
             worker = runpy.run_path(str(work / "tools/windows_cold.py"))
             route = worker["run_native_suite"]
             mods = worker["TOOL_POLICY"]["live_main_module_args"]()

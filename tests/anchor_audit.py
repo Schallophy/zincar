@@ -56,6 +56,66 @@ class AnchorInventory(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "remain the prefix"):
             AUDIT["append_new"](self.root)
 
+    def latest_manifest(self):
+        name = self.original[-1]["name"]
+        manifests = sorted((self.root / "bootstrap" / name / "src" / "compiler").glob("*.modules"))
+        self.assertTrue(manifests)
+        return name, manifests[0]
+
+    def test_manifests_are_allowed_digested_and_keep_old_prefix(self):
+        before_pins = self.pins.read_text(encoding="utf-8")
+        name, manifest = self.latest_manifest()
+        pin = self.original[-1]
+        self.assertEqual(pin["module_files"],
+                         len(list(manifest.parent.glob("*.modules"))))
+        original = manifest.read_bytes()
+        self.assertNotIn(b"compiler/limits.zcr\n", original)
+        manifest.write_bytes(original + b"compiler/limits.zcr\n")
+        with self.assertRaisesRegex(ValueError, "anchor pin mismatch"):
+            AUDIT["verify"](self.root)
+        changed = AUDIT["describe_anchor"](self.root, name)
+        self.assertNotEqual(changed["sha256"], pin["sha256"])
+        self.assertNotEqual(changed["source_bytes"], pin["source_bytes"])
+        self.assertEqual(changed["module_files"], pin["module_files"])
+        manifest.write_bytes(original)
+        self.assertEqual(AUDIT["verify"](self.root), self.original)
+        self.assertEqual(self.pins.read_text(encoding="utf-8"), before_pins)
+
+    def test_snapshot_module_policy_keeps_old_anchors_flag_free(self):
+        policy = runpy.run_path(str(self.root / "tools/tool_policy.py"))
+        old_name = next(pin["name"] for pin in self.original if "module_files" not in pin)
+        old = self.root / "bootstrap" / old_name / "src"
+        self.assertEqual(policy["snapshot_module_args"](old, "as"), [])
+        self.assertEqual(policy["snapshot_module_args"](old, "main"), [])
+        name, manifest = self.latest_manifest()
+        latest = self.root / "bootstrap" / name / "src"
+        main_manifest = manifest.parent / "main.modules"
+        expected = ["--module-source=" + line for line in
+                    main_manifest.read_text(encoding="ascii").splitlines()]
+        self.assertEqual(policy["snapshot_module_args"](latest, "main"), expected)
+
+    def test_invalid_manifest_content_or_location_is_rejected(self):
+        name, manifest = self.latest_manifest()
+        original = manifest.read_bytes()
+        for payload in (b"../escape.zcr\n", b"compiler/missing.zcr\n",
+                        b"compiler/main.zcr", b"compiler/main.zcr\ncompiler/main.zcr\n",
+                        b"\xff\n"):
+            with self.subTest(payload=payload):
+                manifest.write_bytes(payload)
+                with self.assertRaisesRegex(ValueError, "invalid bootstrap module manifest"):
+                    AUDIT["describe_anchor"](self.root, name)
+        manifest.write_bytes(original)
+        nested = manifest.parent / "nested"
+        nested.mkdir()
+        other = nested / manifest.name
+        manifest.rename(other)
+        try:
+            with self.assertRaisesRegex(ValueError, "unexpected bootstrap module manifest"):
+                AUDIT["describe_anchor"](self.root, name)
+        finally:
+            other.rename(manifest)
+            nested.rmdir()
+
     def test_append_uses_exact_prefix_and_detects_unlisted_dir(self):
         new = "2099.12.31-deadbee"
         dest = self.root / "bootstrap" / new
