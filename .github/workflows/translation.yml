@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   translation:
-    name: C translation and xxHash vendor
+    name: C translation and vendored libraries
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -39,6 +39,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build clang-18 \
             libclang-18-dev libclang-cpp18-dev llvm-18-dev time
+          # bin/zincar invokes `clang` for --backend=llvm; pin that name to 18.1.3.
+          test -x /usr/bin/clang-18
+          sudo ln -sf /usr/bin/clang-18 /usr/local/bin/clang
 
       - name: Bootstrap current Zincar compiler
         run: python3 tools/bootstrap.py --install
@@ -68,3 +71,12 @@ jobs:
 
       - name: Benchmark harness smoke test (C vs Zincar checksums)
         run: BENCH_REPS=1 vendor/xxhash/tests/bench.sh 64 1024
+
+      - name: FastLZ lock and provenance checks
+        run: vendor/fastlz/tests/check-lock.sh
+
+      - name: FastLZ conversion, four-backend compile and 1298 differential cases
+        run: vendor/fastlz/tests/run.sh
+
+      - name: FastLZ benchmark harness smoke test (C vs native/LLVM checksums)
+        run: BENCH_REPS=1 BENCH_MODES="1 3" BENCH_LLVM_EXTRA=0 vendor/fastlz/tests/bench.sh 8 16384

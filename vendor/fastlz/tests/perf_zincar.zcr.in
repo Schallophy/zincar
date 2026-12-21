@@ -1,0 +1,76 @@
+include "@ROOT@/rt/zcr.zcr";
+use fastlz
+
+const MAX_INPUT = 131072;
+const MAX_COMP = 140000;
+
+unsafe fn parse_num(s) i64 {
+    var v = 0;
+    var i = 0;
+    while (get8(s + i) != 0) {
+        v = v * 10 + (get8(s + i) - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+unsafe fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    var mode: i64 = 1;
+    var len: i64 = 65536;
+    var iters: i64 = 1000;
+    if (argc > 1) { mode = parse_num(zcr_argv(sp, 1)); }
+    if (argc > 2) { len = parse_num(zcr_argv(sp, 2)); }
+    if (argc > 3) { iters = parse_num(zcr_argv(sp, 3)); }
+    if (len < 16 || len > MAX_INPUT || mode < 1 || mode > 4) { return 3; }
+
+    var input: [131072]u8 = [];
+    var comp: [140000]u8 = [];
+    var out: [131072]u8 = [];
+    let ip: *u8 = ptr(input);
+    let cp: *u8 = ptr(comp);
+    let op: *u8 = ptr(out);
+    var st: u32 = 1;
+    var i: i64 = 0;
+    while (i < len) {
+        st = (st * 1664525 + 1013904223).trunc_u32();
+        let rnd: u8 = ((st >> 24) & 255).trunc_u8();
+        var v: u8 = 0;
+        if ((i & 7) == 0) {
+            v = rnd;
+        } else {
+            v = ((i / 5 + (i & 31) * 3) & 255).trunc_u8();
+        }
+        input[i] = v;
+        i = i + 1;
+    }
+
+    var acc: u32 = 2166136261;
+    var n: i64 = 0;
+    var it: i64 = 0;
+    if (mode <= 2) {
+        while (it < iters) {
+            n = fastlz::fastlz_compress_level(mode.trunc_i32(), ip, len.trunc_i32(), cp).trunc_i64();
+            if (n <= 0 || n > MAX_COMP) { return 2; }
+            let mix: u32 = (acc ^ n.trunc_u32() ^ cp[0].trunc_u32() ^
+                (cp[n - 1].trunc_u32() << 8) ^ it.trunc_u32()).trunc_u32();
+            acc = (mix * 16777619).trunc_u32();
+            it = it + 1;
+        }
+    } else {
+        var level: i64 = 1;
+        if (mode == 4) { level = 2; }
+        n = fastlz::fastlz_compress_level(level.trunc_i32(), ip, len.trunc_i32(), cp).trunc_i64();
+        if (n <= 0 || n > MAX_COMP) { return 2; }
+        while (it < iters) {
+            let m: i64 = fastlz::fastlz_decompress(cp, n.trunc_i32(), op, len.trunc_i32()).trunc_i64();
+            if (m != len) { return 2; }
+            let mix: u32 = (acc ^ m.trunc_u32() ^ op[0].trunc_u32() ^
+                (op[m - 1].trunc_u32() << 8) ^ it.trunc_u32()).trunc_u32();
+            acc = (mix * 16777619).trunc_u32();
+            it = it + 1;
+        }
+    }
+    zcr_putn(acc); zcr_print(" "); zcr_putn(n); zcr_print("\n");
+    return 0;
+}
