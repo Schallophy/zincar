@@ -3513,6 +3513,7 @@ fn fstr_expr_type(g, e) i64 {
 
 fn fstr_kind(tc) i64 {
     if (tc == LANG_F64) { return 5; }
+    if (tc == LANG_F32) { return 6; }
     if (is_named(tc) != 0) { return 0; }
     if (tc_is_string(tc) != 0) { return 4; }
     if (tc_is_slice(tc) != 0) { return 0; }
@@ -3530,7 +3531,7 @@ fn fstr_type_fail(g, line, tc) i64 {
     zcr_eprint("f-string cannot format ");
     if (tc == 0) { zcr_eprint("an untyped expression"); }
     else { zcr_eprint("type "); g_type(tc); }
-    g_done(" (supported types: i8, i16, i32, i64, u8, u16, u32, u64, bool, str, f64)");
+    g_done(" (supported types: i8, i16, i32, i64, u8, u16, u32, u64, bool, str, f32, f64)");
     return 0;
 }
 
@@ -3594,6 +3595,8 @@ fn fstr_eval(g, fstr, st) i64 {
             put64(get64(st + 32) + idx * 8, k);
             if (k == 5) {
                 put64(get64(st + 24) + idx * 8, as_temp(g, gen_fp(g, c)));
+            } else if (k == 6) {
+                put64(get64(st + 24) + idx * 8, as_temp(g, gen_fp32(g, c)));
             } else {
                 put64(get64(st + 24) + idx * 8, as_temp(g, gen_expr(g, c)));
             }
@@ -3619,7 +3622,8 @@ fn fstr_emit_parts(g, fstr, st) i64 {
             else if (k == 2) { fstr_op(g, get64(st + 8), get64(st + 16), "mod.io.io_fmt_u64", get64(st + 0), val); }
             else if (k == 3) { fstr_op(g, get64(st + 8), get64(st + 16), "mod.io.io_fmt_bool", get64(st + 0), val); }
             else if (k == 4) { fstr_op(g, get64(st + 8), get64(st + 16), "io_write_str", get64(st + 0), val); }
-            else { fstr_op(g, get64(st + 8), get64(st + 16), "mod.io.io_fmt_f64", get64(st + 0), val); }
+            else if (k == 5) { fstr_op(g, get64(st + 8), get64(st + 16), "mod.io.io_fmt_f64", get64(st + 0), val); }
+            else { fstr_op(g, get64(st + 8), get64(st + 16), "mod.io.io_fmt_f32", get64(st + 0), val); }
             put64(st + 40, idx + 1);
         }
         c = n_sib(c);

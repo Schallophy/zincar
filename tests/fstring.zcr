@@ -2,8 +2,8 @@
 //
 // The positive fixture covers every cross-target supported static type,
 // escaped braces, all std.io sinks, side-effect order and raw-string
-// compatibility. A second fixture covers ordinary f64 on targets that
-// support it (plus the restriction diagnostic elsewhere). Programs run
+// compatibility. Separate fixtures cover ordinary f64 and f32 on targets
+// that support them (plus the restriction diagnostic elsewhere). Programs run
 // through the native default / --opt / unchecked paths, the IR interpreter
 // and (when clang is available) the LLVM backend. Rejection cases compare
 // exact diagnostics against tests/golden/fstring/err.
@@ -29,7 +29,11 @@ fn fs_want_f64_out() str {
     return "0.3333333333333333\n4.2\n-0 inf -inf nan\n1.7976931348623157e+308 -1.7976931348623157e+308 5e-324\n10000\nbits=4607182418800017408 back=1\nhalf=0.5 paren=9\n0.0001 1e-05 1e+16\n";
 }
 
-fn fs_supports_f64(target) i64 {
+fn fs_want_f32_out() str {
+    return "0.33333334\n4.2\n-0 inf -inf nan\n3.4028235e+38 -3.4028235e+38 1e-45\n10000\nbits=1065353216 back=1\nhalf=0.5 paren=9\n0.0001 1e-05 100000000\n-1.28031695e-36 -0.000106920765\n{x}=1\nABorder=1:1:0.5\n";
+}
+
+fn fs_supports_float(target) i64 {
     if (fs_str_is(target, "linux-x86_64") != 0) { return 1; }
     if (fs_str_is(target, "macos-aarch64") != 0) { return 1; }
     if (fs_str_is(target, "windows-x86_64") != 0) { return 1; }
@@ -328,6 +332,32 @@ fn fs_reject(st, z1, env, tflag, stdlib, scratch, name, src, update,
     return 0;
 }
 
+fn fs_unsupported(st, desc, z1, env, tflag, stdlib, scratch, name, src, needle,
+                   ob, eb, stat) i64 {
+    let srcp = alloc(1024);
+    fs_path(srcp, scratch, name, ".zcr");
+    if (tst_write_str(srcp, src, env) != 0) {
+        tst_bad(st, desc);
+        return 0;
+    }
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, srcp);
+    put64(av + 16, tflag);
+    put64(av + 24, stdlib);
+    put64(av + 32, "--safe");
+    put64(av + 40, "--emit=ir");
+    put64(av + 48, 0);
+    let r = fs_cap(av, env, ob, OUT_CAP - 1, eb, ERR_CAP - 1, stat);
+    if (tst_code(r) == 1 && tst_len(r) == 0 &&
+        tst_find(eb, get64(stat), needle) >= 0) {
+        tst_ok(st, desc);
+    } else {
+        tst_bad(st, desc);
+    }
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -495,7 +525,7 @@ fn main(hp, sp) i64 {
         tst_out("\n");
     }
 
-    if (fs_supports_f64(target) != 0) {
+    if (fs_supports_float(target) != 0) {
         let f64cas = alloc(1024);
         let f64bin = alloc(1024);
         fs_path(f64cas, scratch, "fstring_f64", ".cas");
@@ -540,26 +570,79 @@ fn main(hp, sp) i64 {
                 mode = mode + 1;
             }
         }
-    } else {
-        let f64src = alloc(1024);
-        fs_path(f64src, scratch, "fstring_f64_unsupported", ".zcr");
-        tst_write_str(f64src,
-            "use std.io\nfn main() i64 {\n    let one = f64_from_i64(1);\n    return io::println(f\"{one}\");\n}\n", env);
-        let av = alloc(8 * 8);
-        put64(av + 0, z1);
-        put64(av + 8, f64src);
-        put64(av + 16, tflag);
-        put64(av + 24, stdlib);
-        put64(av + 32, "--safe");
-        put64(av + 40, "--emit=ir");
-        put64(av + 48, 0);
-        let r = fs_cap(av, env, ob, OUT_CAP - 1, eb, ERR_CAP - 1, stat);
-        if (tst_code(r) == 1 && tst_len(r) == 0 &&
-            tst_find(eb, get64(stat), "ordinary f64") >= 0) {
-            tst_ok(st, "f64 f-string keeps the ordinary-f64 target restriction");
-        } else {
-            tst_bad(st, "f64 f-string keeps the ordinary-f64 target restriction");
+
+        let f32cas = alloc(1024);
+        let f32bin = alloc(1024);
+        fs_path(f32cas, scratch, "fstring_f32", ".cas");
+        fs_path(f32bin, scratch, "fstring_f32", ".bin");
+        let f32want = fs_want_f32_out();
+        mode = 0;
+        while (mode < 3) {
+            var label = "f32 f-string default";
+            if (mode == 1) { label = "f32 f-string --opt"; }
+            if (mode == 2) { label = "f32 f-string unchecked"; }
+            if (fs_build(z1, zas, env, tflag, stdlib, "tests/fixtures/fstring_f32.zcr",
+                         f32cas, f32bin, mode, eb, ERR_CAP - 1, stat) == 0) {
+                fs_run_check(st, label, f32bin, env, 42, f32want, "",
+                             ob, OUT_CAP, eb, ERR_CAP, stat);
+            } else {
+                tst_bad(st, label);
+                tst_out("      ");
+                tst_outn(eb, tst_first_line(eb, get64(stat)));
+                tst_out("\n");
+            }
+            mode = mode + 1;
         }
+        let f32ir = alloc(1024);
+        fs_path(f32ir, scratch, "fstring_f32", ".ir");
+        mode = 0;
+        while (mode < 2) {
+            var label = "f32 f-string IR interpreter default";
+            if (mode == 1) { label = "f32 f-string IR interpreter --opt"; }
+            if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_f32.zcr",
+                        f32ir, "--emit=ir", mode, eb, ERR_CAP - 1, stat) == 0) {
+                fs_interp_check(st, label, python, f32ir, env, 42, f32want, "",
+                                ob, OUT_CAP, eb, ERR_CAP, stat);
+            } else {
+                tst_bad(st, label);
+                tst_out("      ");
+                tst_outn(eb, tst_first_line(eb, get64(stat)));
+                tst_out("\n");
+            }
+            mode = mode + 1;
+        }
+        if (have_clang != 0 && (fs_str_is(target, "windows-x86_64") == 0 &&
+            fs_str_is(target, "windows-aarch64") == 0)) {
+            let f32ll = alloc(1024);
+            let f32llbin = alloc(1024);
+            fs_path(f32ll, scratch, "fstring_f32", ".ll");
+            fs_path(f32llbin, scratch, "fstring_f32", ".llbin");
+            mode = 0;
+            while (mode < 2) {
+                var label = "f32 f-string LLVM default";
+                if (mode == 1) { label = "f32 f-string LLVM --opt"; }
+                if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_f32.zcr",
+                            f32ll, "--emit=llvm", mode, eb, ERR_CAP - 1, stat) == 0) {
+                    fs_llvm_check(st, clang, target, f32ll, f32llbin, env, cbuf, CAS_CAP,
+                                  eb, ERR_CAP, stat, label, f32want, "", ob, OUT_CAP);
+                } else {
+                    tst_bad(st, label);
+                    tst_out("      ");
+                    tst_outn(eb, tst_first_line(eb, get64(stat)));
+                    tst_out("\n");
+                }
+                mode = mode + 1;
+            }
+        }
+    } else {
+        fs_unsupported(st, "f64 f-string keeps the ordinary-f64 target restriction",
+            z1, env, tflag, stdlib, scratch, "fstring_f64_unsupported",
+            "use std.io\nfn main() i64 {\n    let one = f64_from_i64(1);\n    return io::println(f\"{one}\");\n}\n",
+            "ordinary f64", ob, eb, stat);
+        fs_unsupported(st, "f32 f-string keeps the ordinary-f32 target restriction",
+            z1, env, tflag, stdlib, scratch, "fstring_f32_unsupported",
+            "use std.io\nfn main() i64 {\n    let one = f32_from_i64(1);\n    return io::println(f\"{one}\");\n}\n",
+            "ordinary f32", ob, eb, stat);
     }
 
     tst_out("[4/5] Compile-time rejection diagnostics\n");

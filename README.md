@@ -76,8 +76,9 @@ your host. The Windows implementation has its own
 Run `python3 tools/bootstrap.py --cold` on Linux/macOS or
 `python tools/bootstrap.py --cold` on Windows. This starts with only
 sources, verifies the frozen chain and discards the temporary outputs.
-It does not repair or install anything. To install a working pair after
-verification, run `--install` as above.
+It shows progress and total elapsed time; add `--verbose` for anchor timings,
+artifact fingerprints, and regression output. It does not repair or install
+anything. To install a working pair, run `--install` as above.
 
 On Linux/macOS, the separate contributor check is
 `./bin/zincar test -j 4 --strict --trust`. Windows runs its own native

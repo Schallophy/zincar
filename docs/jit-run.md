@@ -95,7 +95,7 @@ globals remain on separate non-executable pages. Normal program arguments,
 environment, stdin, stdout and stderr are retained. Missing or incompatible
 installed tools are rejected without repairs or fallback. The Intel path
 inherits the current standalone Intel backend's capabilities (ordinary
-`f64` and C ABI are not enabled by JIT); `--stack=auto`, `--stack-guard`
+`f64`/`f32` and C ABI are not enabled by JIT); `--stack=auto`, `--stack-guard`
 and LLVM are not accepted by the Intel script path.
 
 The installed acceptance checks the public command on native Intel macOS,

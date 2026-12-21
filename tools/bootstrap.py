@@ -12,6 +12,8 @@
 #
 # Python >= 3.9; zincarc also honours PY, so pick it here and pass it in.
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import hashlib
 import os
 import platform
@@ -179,18 +181,75 @@ def build_windows_jit(work):
     return out.read_bytes()
 
 
-def windows_bootstrap(install, *, source_root=None, result=None):
+class ColdReport:
+    """Keep detailed diagnostics without flooding the normal verification output."""
+
+    def __init__(self, target, verbose):
+        self.verbose = verbose
+        self.target = target
+        self.start = perf_counter()
+
+    def progress(self, message):
+        print(message, file=sys.stderr, flush=True)
+
+    def command(self, title, log, command, **kwargs):
+        start = perf_counter()
+        with log.open("wb") as output:
+            result = subprocess.run(command, stdout=output, stderr=subprocess.STDOUT, **kwargs)
+        return title, log, result.returncode, perf_counter() - start
+
+    def finish(self, result):
+        title, log, status, elapsed = result
+        if self.verbose or status:
+            with log.open("rb") as output:
+                if status and not self.verbose:
+                    output.seek(max(0, log.stat().st_size - 4096))
+                for line in output:
+                    print(line.decode("utf-8", errors="replace").rstrip(), file=sys.stderr)
+        if status:
+            raise RuntimeError(f"{title} exited with status {status}")
+        if self.verbose:
+            self.progress(f"  {title}: {elapsed:.2f}s")
+
+    def passed(self):
+        self.progress(f"Cold bootstrap passed ({self.target}, {perf_counter() - self.start:.1f}s). "
+                      "No tools installed.")
+
+
+@contextmanager
+def cold_details(report, path):
+    if report is None or report.verbose:
+        yield
+        return
+    with path.open("w+", encoding="utf-8") as output:
+        try:
+            with redirect_stdout(output), redirect_stderr(output):
+                yield
+        except Exception:
+            output.seek(0)
+            for line in output:
+                print(line, end="", file=sys.stderr)
+            raise
+
+
+def windows_bootstrap(install, *, source_root=None, result=None, report=None):
     """Always rebuild from staged text, even when the same pair is installed."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp)
-        stage_sources(work, windows=True, source_root=source_root)
+        with cold_details(report, work / "sources.log"):
+            stage_sources(work, windows=True, source_root=source_root)
         system = Path(os.environ["SystemRoot"])
         system32 = system / "System32"
         env = {"SystemRoot": str(system), "PATH": str(system32),
                "COMSPEC": str(system32 / "cmd.exe"), "TEMP": tmp, "TMP": tmp}
-        subprocess.run([sys.executable, "-I", "-B", "-S", "-X", "utf8",
-                        "tools/windows_cold.py", "--staged"],
-                       cwd=work, env=env, check=True)
+        command = [sys.executable, "-I", "-B", "-S", "-X", "utf8",
+                   "tools/windows_cold.py", "--staged"]
+        if report is None:
+            subprocess.run(command, cwd=work, env=env, check=True)
+        else:
+            report.progress("[2/2] Rebuild tools and verify native execution")
+            report.finish(report.command("Windows verification", work / "windows.log",
+                                         command, cwd=work, env=env))
         if install:
             compiler = (work / "bin/zincar1.exe").read_bytes()
             assembler = (work / "bin/zincar-as.exe").read_bytes()
@@ -200,6 +259,8 @@ def windows_bootstrap(install, *, source_root=None, result=None):
         cache = Path(ROOT).resolve() / ".build/windows-x86_64"
         release = publish_windows(cache, compiler, assembler, runner)
         print(f"Installed verified Windows tools in {release}")
+    elif report is not None:
+        report.passed()
     else:
         print("Cold bootstrap passed (windows-x86_64); scratch products discarded")
     return 0
@@ -211,27 +272,43 @@ def copy_current(result, compiler, assembler):
         shutil.copyfile(assembler, result / "assembler")
 
 
-def cold_bootstrap(target, *, source_root=None, result=None, prepared=None):
+def cold_bootstrap(target, *, source_root=None, result=None, prepared=None, report=None):
     """Audit the working sources, leaving the caller's build products untouched."""
     with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
         work = Path(tmp)
-        stage_sources(work, source_root=source_root)
+        with cold_details(report, work / "sources.log"):
+            stage_sources(work, source_root=source_root)
+        details = report or ColdReport(target, True)
+        details.progress("[2/4] Rebuild compiler and assembler from source")
         # In particular, never inherit a PYTHONPATH pointing at the working tree,
         # BOOTSTRAP_DIR pointing at a warm cache, or a compiler on the user's PATH.
         env = {"PY": sys.executable, "PATH": os.defpath,
                "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
                "ZINCAR_COLD_TIMING": "1"}
-        for phase, cmd in (("driver rebuild", ["bin/zincar", "rebootstrap"]),
-                           ("independent trust build", ["tools/bootstrap.py"])):
-            start = perf_counter()
-            subprocess.run([sys.executable, *cmd], cwd=work, env=env, check=True)
-            print(f"Bootstrap timing: POSIX {phase} {(perf_counter() - start) * 1000:.0f} ms",
-                  file=sys.stderr, flush=True)
+        details.finish(details.command("Source rebuild", work / "driver.log",
+                                       [sys.executable, "bin/zincar", "rebootstrap"], cwd=work, env=env))
+
+        cache = work / ".build"
+        trust = cache / "bootstrap" / target
+        anchors = cache / "anchor"
+        details.progress("[3/4] Independently rebuild and compare compiler generations")
+        # The independent driver needs the prepared launcher, but the historical
+        # boundary checks use only frozen anchor binaries in their own scratch trees.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            build = worker.submit(details.command, "Independent source rebuild", work / "trust.log",
+                                  [sys.executable, "tools/bootstrap.py"], cwd=work, env=env)
+            with cold_details(report, work / "history.log"):
+                check = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
+                old = anchors / check["OLD"]
+                new = anchors / check["DYNAMIC"]
+                check["verify"](work, target, old / "zincar1", new / "zincar1", new / "zincar-as")
+                functions = anchors / check["FUNCTION_DYNAMIC"]
+                check["verify_functions"](work, target, new / "zincar1",
+                                          functions / "zincar1", functions / "zincar-as")
+            details.finish(build.result())
 
         # Compare both build paths, not just three generations of a single path.
         # The release compiler is optimized; the test pair is the like-for-like one.
-        cache = work / ".build"
-        trust = cache / "bootstrap" / target
         pairs = [
             (cache / f"seed1.{target}", trust / "seed1"),
             (cache / f"seed-as.{target}", trust / "seed-as"),
@@ -245,25 +322,28 @@ def cold_bootstrap(target, *, source_root=None, result=None, prepared=None):
             data = left.read_bytes()
             if not data or data != right.read_bytes():
                 raise ValueError(f"mismatch: {left.relative_to(cache)} vs {right.relative_to(cache)}")
-            print(f"{hashlib.sha256(data).hexdigest()}  {left.relative_to(cache)}")
-        check = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
-        anchors = cache / "anchor"
-        old = anchors / check["OLD"]
-        new = anchors / check["DYNAMIC"]
-        check["verify"](work, target, old / "zincar1", new / "zincar1", new / "zincar-as")
-        functions = anchors / check["FUNCTION_DYNAMIC"]
-        check["verify_functions"](work, target, new / "zincar1",
-                                  functions / "zincar1", functions / "zincar-as")
-        for gate in ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py"):
-            subprocess.run([sys.executable, "-I", "-B", "tools/" + gate, target,
-                            str(trust / "zincar3"), str(trust / "zincar-as")],
-                           cwd=work, env=env, check=True)
+            if details.verbose:
+                print(f"{hashlib.sha256(data).hexdigest()}  {left.relative_to(cache)}")
+        details.progress("[4/4] Verify capacity, stack, and frame behavior")
+        # Each gate owns its test files. Limit parallelism to two jobs so large
+        # compiler fixtures do not multiply the peak working set by four.
+        gates = ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py")
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            checks = [
+                workers.submit(details.command, gate, work / (gate + ".log"),
+                               [sys.executable, "-I", "-B", "tools/" + gate, target,
+                                str(trust / "zincar3"), str(trust / "zincar-as")],
+                               cwd=work, env=env)
+                for gate in gates
+            ]
+            for check in checks:
+                details.finish(check.result())
         copy_current(result, trust / "zincar3", trust / "zincar-as")
         if prepared is not None:
             # Canonicalize only our own temporary root (/var on macOS), not
             # the .build leaf. Consumers reject symlinked tool/cache entries.
             prepared(work.resolve(strict=True) / ".build")
-    print(f"Cold bootstrap passed ({target}); scratch products discarded")
+    details.passed()
     return 0
 
 
@@ -339,11 +419,12 @@ def publish_posix_install(root, target, compiler, assembler):
 
 
 def main(argv):
-    usage = "usage: tools/bootstrap.py [--install | --cold]"
+    usage = "usage: tools/bootstrap.py [--install | --cold [--verbose]]"
     if argv in (["-h"], ["--help"]):
         print(usage)
         return 0
-    if argv not in ([], ["--install"], ["--cold"]):
+    cold = argv in (["--cold"], ["--cold", "--verbose"])
+    if not cold and argv not in ([], ["--install"]):
         print(usage, file=sys.stderr)
         return 2
     install = argv == ["--install"]
@@ -361,14 +442,26 @@ def main(argv):
         sys.stderr.write("Windows: use --cold to verify or --install to install for bin/zincar.cmd.\n")
         return 2
 
-    if argv == ["--cold"] or target == "windows-x86_64":
+    if cold or target == "windows-x86_64":
+        phase = "source inspection"
         try:
-            audit_anchors()
-            if target == "windows-x86_64":
+            if not cold:
+                audit_anchors()
+                phase = "installation"
                 return windows_bootstrap(install)
-            return cold_bootstrap(target)
+            report = ColdReport(target, "--verbose" in argv)
+            report.progress(f"Zincar cold bootstrap ({target})")
+            steps = 2 if target == "windows-x86_64" else 4
+            report.progress(f"[1/{steps}] Check frozen sources")
+            with tempfile.TemporaryDirectory(prefix="zincar-audit-") as tmp:
+                with cold_details(report, Path(tmp) / "audit.log"):
+                    audit_anchors()
+            phase = "verification"
+            if target == "windows-x86_64":
+                return windows_bootstrap(False, report=report)
+            return cold_bootstrap(target, report=report)
         except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-            sys.stderr.write(f"bootstrap {argv[0]} failed: {exc}\n")
+            sys.stderr.write(f"bootstrap {argv[0]} failed during {phase}: {exc}\n")
             return 1
 
     py = python_for_seed()

@@ -190,10 +190,10 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 
 | Not done | Reason |
 |---|---|
-| Runtime printf-style formatting (varargs, format specifiers, width/precision) | compile-time f-string templates cover typed decimal/bool/str output to `std.io`; no runtime format parser is needed |
+| Runtime printf-style formatting (varargs, format specifiers, width/precision) | compile-time f-string templates cover typed scalar/str output to `std.io`; no runtime format parser is needed |
 | The string family (trim / split / search) | same as above. And once they enter rt, the compiler pays for their IR forever |
 | General dynamic arrays / realloc | `lib/vec` and `lib/map` are fixed-capacity region users; resizing and a generic element type wait for a second user |
-| Floating-point formatting | `f64` uses the bit-pattern kernel `lib/f64_format.zcr`; `lib/f32_format.zcr` provides the binary32 bit-pattern kernel, while ordinary `f32` formatting helpers and f-string placeholders are not wired yet |
+| Floating-point formatting | `f64` and `f32` format through the canonical bit-pattern kernels `lib/f64_format.zcr` and `lib/f32_format.zcr` in f-strings where ordinary source values are supported |
 | Environment mutation (`setenv` / `unsetenv`, a global `environ`) | the entry stack is read-only; replacing entries needs an owned copy, which waits for a real user |
 
 ---
@@ -373,10 +373,13 @@ helpers are unchanged.
   contributes nothing); `f64` formats its binary64 bit pattern with the
   canonical shortest round-trip decimal kernel `lib/f64_format.zcr` (`nan`,
   `inf`, `-inf`, `0`, `-0`, fixed notation for `-4 <= E <= 15`, otherwise
-  lowercase scientific). `f64` is accepted only on targets where ordinary
-  `f64` is available; the bit-pattern kernel itself is target-independent.
-  `f32` is not a supported placeholder type yet. Unsupported static types
-  (pointers, structs, enums, arrays, slices, `f32`, or untyped expressions)
+  lowercase scientific); `f32` formats its binary32 bit pattern with the
+  canonical shortest round-trip decimal kernel `lib/f32_format.zcr` (`nan`,
+  `inf`, `-inf`, `0`, `-0`, fixed notation for `-4 <= E <= 8`, otherwise
+  lowercase scientific, at most 15 bytes). `f64` and `f32` are accepted only
+  on targets where their ordinary source type is available; the bit-pattern
+  kernels themselves are target-independent. Unsupported static types
+  (pointers, structs, enums, arrays, slices, or untyped expressions)
   are rejected at compile time. There are no format
   specifiers: no `{x:d}`, colon syntax, width, alignment, precision,
   hex/binary conversion, `!` conversion, or printf-style specifiers. Literal
@@ -401,8 +404,11 @@ helpers are unchanged.
   helpers using small stack buffers and written directly to the descriptor.
   `f64` values are converted with `f64_to_bits` and written through
   `f64_format::write_bits` (see [f64.md](f64.md#binary64-decimal-formatting-kernel)),
-  which uses bounded stack big integers and no floating-point arithmetic or
-  libc formatting. There is no runtime format-string parser, no intermediate
+  while `f32` values pass the low 32-bit pattern from `f32_to_bits` to
+  `f32_format::write_bits` (see [f32.md](f32.md#binary32-decimal-formatting-kernel)).
+  Both kernels use bounded stack big integers and no floating-point arithmetic or libc formatting;
+  `use std.io` supplies both internal providers and their shared `shortest_decimal.zcr`
+  include. There is no runtime format-string parser, no intermediate
   formatted-string allocation, no varargs ABI, and no `std.fmt` module
   required. Existing `io::println(str)` / `io::write_line(fd, str)` behavior
   is unchanged.
@@ -1379,9 +1385,12 @@ without floating-point arithmetic, libc, locale rules, or heap allocation.
 Because the input is a word, the formatter works on all targets and backends,
 including targets without ordinary f32 source support, and produces identical
 bytes everywhere. The canonical text, threshold rationale, and rounding
-contract are in [f32.md](f32.md#binary32-decimal-formatting-kernel). This
-bit-pattern API does not claim ordinary `f32` source values or f-string
-integration.
+contract are in [f32.md](f32.md#binary32-decimal-formatting-kernel). On
+targets where ordinary `f32` source values exist, `use std.io` supplies this
+internal provider automatically and `f"..."` placeholders pass the low 32-bit
+pattern from `f32_to_bits` to `f32_format::write_bits`, respecting the bounded
+output and negative status contracts. The bit-pattern API remains
+target-independent and can be used directly as shown here.
 
 ```zincar
 use f32_format
@@ -1415,3 +1424,9 @@ exponent digits (`1e-05`, `1e+09`, `1e-45`, `3.4028235e+38`). The shared
 bounded stack big-integer engine is in `lib/shortest_decimal.zcr`; the
 longest output is 15 bytes, for example `-1.28031695e-36` or
 `-0.000106920765`.
+
+`use std.io` supplies both `f64_format` and `f32_format` (and their shared
+`shortest_decimal.zcr` include) from the configured standard root. In an
+f-string, an ordinary `f32` value is converted with `f32_to_bits` and written
+through `f32_format::write_bits`; on targets without ordinary `f32` support
+the placeholder is rejected with the ordinary-f32 target restriction.
