@@ -610,6 +610,10 @@ fn call_ret_type(g, e) {
     if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "ushr64", 6) || name_is(p, n, "udiv64", 6) ||
         name_is(p, n, "urem64", 6)) { return 8; }                              // → u64
+    let tt = trunc_target(p, n);
+    if (tt != 0) { return tt; }
+    let ct = checked_target(p, n);
+    if (ct != 0) { return option_enum_tc(g, ct, n_line(e)); }
     if (name_is(p, n, "len", 3)) { return 4; }                               // → i64
     if (name_is(p, n, "slice_copy", 10)) { return 4; }                       // → i64
     if (name_is(p, n, "slice_overlaps", 14)) { return 4; }                   // → i64
@@ -2021,6 +2025,112 @@ fn op_of(p, n) {
 // The builtin function table: each entry corresponds to one IR instruction and has no function body to write.
 // ---------------------------------------------------------------------------
 
+// Explicit scalar conversions. `trunc_*` keeps the low bits of the slot;
+// `checked_*` returns the standard Option<T> for the destination type.
+fn trunc_target(p, n) {
+    if (n < 8) { return 0; }
+    if (name_is(p, n, "trunc_i8", 8)) { return 1; }
+    if (name_is(p, n, "trunc_u8", 8)) { return 5; }
+    if (name_is(p, n, "trunc_i16", 9)) { return 2; }
+    if (name_is(p, n, "trunc_u16", 9)) { return 6; }
+    if (name_is(p, n, "trunc_i32", 9)) { return 3; }
+    if (name_is(p, n, "trunc_u32", 9)) { return 7; }
+    if (name_is(p, n, "trunc_i64", 9)) { return 4; }
+    if (name_is(p, n, "trunc_u64", 9)) { return 8; }
+    return 0;
+}
+
+fn checked_target(p, n) {
+    if (n < 10) { return 0; }
+    if (name_is(p, n, "checked_i8", 10)) { return 1; }
+    if (name_is(p, n, "checked_u8", 10)) { return 5; }
+    if (name_is(p, n, "checked_i16", 11)) { return 2; }
+    if (name_is(p, n, "checked_u16", 11)) { return 6; }
+    if (name_is(p, n, "checked_i32", 11)) { return 3; }
+    if (name_is(p, n, "checked_u32", 11)) { return 7; }
+    if (name_is(p, n, "checked_i64", 11)) { return 4; }
+    if (name_is(p, n, "checked_u64", 11)) { return 8; }
+    return 0;
+}
+
+fn option_decl(g, line) {
+    var s = n_child(get64(g + 208));
+    while (s != 0) {
+        if (n_kind(s) == 36 && (n_blob(s) >> 32) == 1) { return s; }
+        s = n_sib(s);
+    }
+    g_fail(g, line, "checked conversion returns Option<T>; import \"std:option\" first");
+    return 0;
+}
+
+fn option_enum_tc(g, target, line) {
+    let decl = option_decl(g, line);
+    return enum_code(n_blob(decl) & 0xFFFFFFFF, target, 0);
+}
+
+fn option_variant_tag(g, decl, name, len, line) {
+    var v = n_child(decl);
+    while (v != 0) {
+        if (name_is(n_name(v), n_namelen(v), name, len)) { return n_extra(v); }
+        v = n_sib(v);
+    }
+    g_fail(g, line, "standard Option declaration is missing a required variant");
+    return 0;
+}
+
+fn conv_bits(tc) {
+    if (tc == 1 || tc == 5) { return 8; }
+    if (tc == 2 || tc == 6) { return 16; }
+    if (tc == 3 || tc == 7) { return 32; }
+    if (tc == 4 || tc == 8) { return 64; }
+    return 1;
+}
+
+fn conv_is_signed(tc) { return tc >= 1 && tc <= 4; }
+
+// Build a 0/1 IR value: does the mathematical value in `v` fit `dst`?
+// Unsigned bit patterns are tested without signed comparison by shifting.
+fn checked_fit(g, src, dst, v) {
+    var sb = conv_bits(src);
+    let db = conv_bits(dst);
+    if (src == 9) { sb = 1; }
+    if (conv_is_signed(src) != 0) {
+        if (conv_is_signed(dst) != 0) {
+            if (db >= sb) { return vnew(g, 0, 1); }
+            let half = 1 << (db - 1);
+            let c1 = new_tmp(g);
+            emit_binop(g, c1, 14, v, vnew(g, 0, 0 - half));   // v >= dst_min
+            let c2 = new_tmp(g);
+            emit_binop(g, c2, 12, v, vnew(g, 0, half - 1));   // v <= dst_max
+            let both = new_tmp(g);
+            emit_binop(g, both, 6, vnew(g, 1, c1), vnew(g, 1, c2));
+            return vnew(g, 1, both);
+        }
+        let c1 = new_tmp(g);
+        emit_binop(g, c1, 14, v, vnew(g, 0, 0));              // v >= 0
+        if (db == 64) { return vnew(g, 1, c1); }
+        let c2 = new_tmp(g);
+        emit_binop(g, c2, 12, v, vnew(g, 0, (1 << db) - 1));
+        let both = new_tmp(g);
+        emit_binop(g, both, 6, vnew(g, 1, c1), vnew(g, 1, c2));
+        return vnew(g, 1, both);
+    }
+    if (conv_is_signed(dst) != 0) {
+        if (db > sb) { return vnew(g, 0, 1); }
+        let sh = new_tmp(g);
+        emit_binop(g, sh, 10, v, vnew(g, 0, db - 1));
+        let ok = new_tmp(g);
+        emit_binop(g, ok, 15, vnew(g, 1, sh), vnew(g, 0, 0));
+        return vnew(g, 1, ok);
+    }
+    if (db >= sb) { return vnew(g, 0, 1); }
+    let sh = new_tmp(g);
+    emit_binop(g, sh, 10, v, vnew(g, 0, db));
+    let ok = new_tmp(g);
+    emit_binop(g, ok, 15, vnew(g, 1, sh), vnew(g, 0, 0));
+    return vnew(g, 1, ok);
+}
+
 // One row per source builtin. Return -1 for unknown; otherwise arity * 4,
 // plus bit 0 for raw (requires unsafe) and bit 1 for no return value.
 // IR validation and backend lowering remain independently implemented.
@@ -2029,6 +2139,7 @@ fn builtin_meta(p, n) {
         name_is(p, n, "f64_to_bits", 11) || name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "ushr64", 6) || name_is(p, n, "udiv64", 6) ||
         name_is(p, n, "urem64", 6)) { return 8; }
+    if (trunc_target(p, n) != 0 || checked_target(p, n) != 0) { return 4; }
     if (name_is(p, n, "argv_view", 9) || name_is(p, n, "str_view", 8) ||
         name_is(p, n, "__zcr_arg_text", 14)) { return 4; }
     if (name_is(p, n, "__zcr_args_snapshot", 19) ||
@@ -3089,6 +3200,33 @@ fn gen_argv_view(g, e) {
     return vpair(g, VT(addr), VN(addr), VT(n), VN(n));
 }
 
+fn gen_checked(g, e, line, target) i64 {
+    let a = n_kid(e, 0);
+    let src = expr_type(g, a);
+    if (src < 1 || src > 9) { g_fail(g, line, "checked conversion requires an integer or bool value"); }
+    let v = as_temp(g, gen_expr(g, a));
+    let decl = option_decl(g, line);
+    let size = n_extra(decl);
+    let slot = new_tmp(g);
+    emit_alloca(g, slot, size);
+    let base = vnew(g, 1, slot);
+    let none_tag = option_variant_tag(g, decl, "None", 4, line);
+    let some_tag = option_variant_tag(g, decl, "Some", 4, line);
+    emit_store(g, base, 0, vnew(g, 0, none_tag), 8);
+    for (var off = 8; off < size; off = off + 8) {
+        emit_store(g, base, off, vnew(g, 0, 0), 8);
+    }
+    let fit = as_temp(g, checked_fit(g, src, target, v));
+    let yes = new_lab(g);
+    let done = new_lab(g);
+    emit_br(g, fit, yes, done);
+    emit_label(g, yes);
+    emit_store(g, base, 0, vnew(g, 0, some_tag), 8);
+    emit_store(g, base, 8, narrow_int(g, target, v), 8);
+    emit_label(g, done);
+    return base;
+}
+
 // Explicit u64 builtins lower to dedicated Binop opcodes. They accept
 // 64-bit integer slots (and untyped parameters, which are i64 slots) without
 // narrowing or requiring unsafe; narrow operands arrive already extended per
@@ -3196,6 +3334,15 @@ fn gen_call(g, e, want_dst) {
         if (name_is(p, n, "ushr64", 6)) { return gen_u64op(g, e, line, IR_U64_USHR); }
         if (name_is(p, n, "udiv64", 6)) { return gen_u64op(g, e, line, IR_U64_UDIV); }
         if (name_is(p, n, "urem64", 6)) { return gen_u64op(g, e, line, IR_U64_UREM); }
+        let tt = trunc_target(p, n);
+        if (tt != 0) {
+            let a = n_kid(e, 0);
+            let at = expr_type(g, a);
+            if (at < 1 || at > 9) { g_fail(g, line, "trunc conversion requires an integer or bool value"); }
+            return narrow_int(g, tt, gen_expr(g, a));
+        }
+        let ct = checked_target(p, n);
+        if (ct != 0) { return gen_checked(g, e, line, ct); }
         if (is_view_io(p, n)) { return gen_view_io(g, e, line); }
         // sys_*: the name without the prefix is the syscall name in the IR. The number is a platform detail;
         // the IR only knows the name.
@@ -4628,7 +4775,11 @@ fn gen_enum(g, e, tc) {
     }
     let decl = struct_by_id(g, enum_decl_id(tc));
     let size = n_extra(decl);
-    if (n_kind(e) == 18) { return gen_call_sret(g, e, line, size); }
+    if (n_kind(e) == 18) {
+        let ct = checked_target(n_name(e), n_namelen(e));
+        if (ct != 0) { return gen_checked(g, e, line, ct); }
+        return gen_call_sret(g, e, line, size);
+    }
     if (n_kind(e) != 39) { g_fail(g, line, "expected enum value"); }
     let v = find_variant(g, decl, e);
     let t = new_tmp(g);
