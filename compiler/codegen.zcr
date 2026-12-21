@@ -167,6 +167,7 @@ fn require_unsafe(g, line, what) {
 //         9 return 10 break 11 continue 12 expr 13 int 14 str 15 var-ref
 //         16 bin 17 un 18 call ... 27 for 28 slice-range
 //         29 switch 30 case 31 default 32 chain-assign
+//         54 method call (rewritten to an ordinary call before lowering)
 // ---------------------------------------------------------------------------
 
 fn n_kind(n)    { return get64(n + 0); }
@@ -5285,6 +5286,68 @@ fn c_check_decl(g, f) {
     }
 }
 
+// A method-call node already stores the receiver as its first child, so it
+// lowers to the same direct call node as name(receiver, args...). Resolve the
+// target and check arity once for every parsed node before lowering starts.
+fn method_arity_error(g, line, p, nl, want, got) i64 {
+    g_pre(g, line);
+    zcr_eprint("method ");
+    zcr_write_n(2, p, nl);
+    zcr_eprint(" requires ");
+    zcr_eputn(want);
+    zcr_eprint(" arguments including the receiver, but ");
+    zcr_eputn(got);
+    g_done(" were provided");
+    return 0;
+}
+
+fn method_no_receiver(g, line, p, nl) i64 {
+    g_pre(g, line);
+    zcr_eprint("function ");
+    zcr_write_n(2, p, nl);
+    g_done(" takes no parameters and cannot be called as a method");
+    return 0;
+}
+
+fn resolve_method_node(g, n) {
+    let p = n_name(n);
+    let nl = n_namelen(n);
+    let line = n_line(n);
+    let got = n_kids(n);
+    if (is_builtin(p, nl) != 0) {
+        let want = bi_nargs(p, nl);
+        if (want == 0) { method_no_receiver(g, line, p, nl); }
+        if (got != want) { method_arity_error(g, line, p, nl, want, got); }
+    } else {
+        let sig = sig_slot(g, p, nl);
+        if (sig == 0) {
+            g_fail_name(g, line, "undefined method ", p, nl, "");
+        }
+        let want = get64(sig + 16);
+        if (want == 0) { method_no_receiver(g, line, p, nl); }
+        if (got != want) { method_arity_error(g, line, p, nl, want, got); }
+    }
+    put64(n, 18);
+    return 0;
+}
+
+fn resolve_methods(g, n) {
+    if (n == 0) { return 0; }
+    if (n_kind(n) == AST_METHOD) { resolve_method_node(g, n); }
+    var c = n_child(n);
+    while (c != 0) {
+        let next = n_sib(c);
+        resolve_methods(g, c);
+        c = next;
+    }
+    let k = n_kind(n);
+    if (k == 2 || k == FN_TEMPLATE || k == AST_C_EXPORT || k == 41) {
+        // Function bodies and match/while-let arm blocks live at +56.
+        resolve_methods(g, n_blob(n));
+    }
+    return 0;
+}
+
 fn gen_program(g, prog) {
     var signatures = 0;
     var decl = n_child(prog);
@@ -5343,6 +5406,12 @@ fn gen_program(g, prog) {
     if (c_abi(GH(g)) && c_exports(GH(g)) == 0) {
         g_fail(g, n_line(n_child(prog)), "C ABI requires at least one export");
     }
+
+    // Method syntax is static call sugar: resolve each receiver.name(args...)
+    // against the signature table (or builtin table) and turn it into the
+    // ordinary call node name(receiver, args...). This happens after all
+    // signatures are collected and before any body or constant is lowered.
+    resolve_methods(g, prog);
 
     // The second pass: the constants, in order of appearance. They may only reference constants **defined before** them — so a forward
     // reference and a circular reference land on the same diagnostic, with no separate cycle detection needed.

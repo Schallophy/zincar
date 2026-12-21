@@ -538,6 +538,22 @@ fn main(hp, sp) i64 {
     cg_set(relerr, "err/const_nested.err");
     cg_reject(st, gen, neg, "'const is only allowed at the top level'", relerr, scratch, env, update, errb, ERR_CAP - 1);
 
+    tst_write_str(neg, "fn main() {\n    return 1.missing();\n}\n", env);
+    cg_set(relerr, "err/method_undef.err");
+    cg_reject(st, gen, neg, "undefined method", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn add(a, b) { return a + b; }\nfn main() {\n    return 1.add();\n}\n", env);
+    cg_set(relerr, "err/method_arity.err");
+    cg_reject(st, gen, neg, "wrong method argument count", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn f() { return 1; }\nfn main() {\n    return 1.f();\n}\n", env);
+    cg_set(relerr, "err/method_norecv.err");
+    cg_reject(st, gen, neg, "zero-parameter function as method", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
+    tst_write_str(neg, "fn takes(s: str) { return 0; }\nfn main() {\n    return 1.takes();\n}\n", env);
+    cg_set(relerr, "err/method_type.err");
+    cg_reject(st, gen, neg, "wrong method receiver type", relerr, scratch, env, update, errb, ERR_CAP - 1);
+
     tst_out("[5/6] Artifact must be canonical IR (lossless zincar-ir round-trip)\n");
     let canon = alloc(1024);
     put64(canon + 0, "fib");
@@ -583,6 +599,36 @@ fn main(hp, sp) i64 {
             }
         }
         i = i + 1;
+    }
+
+    // Method syntax is call sugar: the same call written directly and with
+    // receiver.name(...) must produce byte-identical IR and side-effect order.
+    {
+        let direct = alloc(1024);
+        tst_path(direct, scratch, "method-direct.zcr");
+        let sugar = alloc(1024);
+        tst_path(sugar, scratch, "method-sugar.zcr");
+        let direct_src = "var trace: i64 = 0;\nfn mark(v: i64) i64 { trace = trace * 10 + v; return v; }\nfn combine(a: i64, b: i64, c: i64) i64 { return a * 100 + b * 10 + c + trace * 1000; }\nfn main() i64 { trace = 0; return combine(mark(1), mark(2), mark(3)); }\n";
+        let sugar_src = "var trace: i64 = 0;\nfn mark(v: i64) i64 { trace = trace * 10 + v; return v; }\nfn combine(a: i64, b: i64, c: i64) i64 { return a * 100 + b * 10 + c + trace * 1000; }\nfn main() i64 { trace = 0; return mark(1).combine(mark(2), mark(3)); }\n";
+        if (tst_write_str(direct, direct_src, env) != 0 ||
+            tst_write_str(sugar, sugar_src, env) != 0) {
+            tst_bad(st, "cannot write the method lowering parity fixtures");
+        } else {
+            let av = alloc(4 * 8);
+            let other = alloc(OUT_CAP);
+            put64(av + 0, gen);
+            put64(av + 8, direct);
+            put64(av + 16, 0);
+            let r1 = tst_capture(av, env, out, OUT_CAP - 1);
+            put64(av + 8, sugar);
+            let r2 = tst_capture(av, env, other, OUT_CAP - 1);
+            if (tst_code(r1) == 0 && tst_code(r2) == 0 &&
+                tst_eq(out, tst_len(r1), other, tst_len(r2)) == 1) {
+                tst_ok(st, "method call and direct call lower to byte-identical IR");
+            } else {
+                tst_bad(st, "method call IR differs from equivalent direct call");
+            }
+        }
     }
 
     tst_out("[6/6] Determinism: same input twice\n");

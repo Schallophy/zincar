@@ -38,6 +38,7 @@ CHECKED = (
     ("borrow-mut", FIXTURES / "borrow-mut.zcr", False),
     ("borrow-try", FIXTURES / "borrow-try.zcr", False),
     ("borrow-fields", FIXTURES / "borrow-fields.zcr", False),
+    ("methods", FIXTURES / "methods.zcr", False),
     ("owned-bytes", FIXTURES / "owned-bytes.zcr", False),
 )
 DECIMAL = FIXTURES / "decimal.zcr"
