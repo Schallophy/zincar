@@ -459,6 +459,11 @@ fn main(hp, sp) i64 {
     lx_set(rel, "tokens/edge-op.zcr.tokens");
     lx_accept(st, lex, f, "edge-op.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
+    tst_path(f, edge, "fstr.zcr");
+    tst_write_str(f, "fn f() { let s = f\"x={x} {{y}} {len(\"ab\")}\"; }\n", env);
+    lx_set(rel, "tokens/edge-fstr.zcr.tokens");
+    lx_accept(st, lex, f, "edge-fstr.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
     tst_path(f, edge, "long.zcr");
     lx_edge_long(f, env);
     lx_set(rel, "tokens/edge-long.zcr.tokens");
@@ -547,6 +552,21 @@ fn main(hp, sp) i64 {
     tst_write_str(b, "fn f() { let a = \\; }\n", env);
     lx_set(relerr, "err/bad15.err");
     lx_reject(st, lex, b, "lone backslash", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad16.zcr");
+    tst_write_str(b, "fn f() { let s = f\"a}b\"; }\n", env);
+    lx_set(relerr, "err/bad16.err");
+    lx_reject(st, lex, b, "stray brace in f-string", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad17.zcr");
+    tst_write_str(b, "fn f() { let s = f\"abc", env);
+    lx_set(relerr, "err/bad17.err");
+    lx_reject(st, lex, b, "unterminated f-string", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad18.zcr");
+    tst_write_str(b, "fn f() { let s = f\"{f\"x\"}\"; }\n", env);
+    lx_set(relerr, "err/bad18.err");
+    lx_reject(st, lex, b, "nested f-string", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_out("[5/5] Determinism (same input twice)\n");
     let d1 = alloc(OUT_CAP);

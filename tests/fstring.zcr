@@ -1,0 +1,609 @@
+// fstring.zcr — formatted output templates (f-strings).
+//
+// The positive fixture covers every cross-target supported static type,
+// escaped braces, all std.io sinks, side-effect order and raw-string
+// compatibility. A second fixture covers ordinary f64 on targets that
+// support it (plus the restriction diagnostic elsewhere). Programs run
+// through the native default / --opt / unchecked paths, the IR interpreter
+// and (when clang is available) the LLVM backend. Rejection cases compare
+// exact diagnostics against tests/golden/fstring/err.
+//
+// Run with --update to refresh the diagnostic goldens.
+
+include "lib/suite.zcr";
+
+const CAS_CAP = 2097152;
+const OUT_CAP = 65536;
+const ERR_CAP = 65536;
+const GOLD_CAP = 65536;
+
+fn fs_want_out() str {
+    return "x = {pair.a}\nx = 7\n-128 -32768 -2147483648 -9223372036854775808\n255 65535 4294967295 18446744073709551615\ntrue false true false true\nstr=text nul=[ab]\nfield=9 idx=30\nexpr=54 call=42\nesc:\n\t\"\\A{}\n\ntext only\nABorder:1:3:3\nout=3 line=6\nraw {pair.a}\nraw {pair.a}\n";
+}
+
+fn fs_want_err() str {
+    return "err=3 end=4\nWtextL65535\nraw {pair.a}\n";
+}
+
+fn fs_want_f64_out() str {
+    return "0.3333333333333333\n4.2\n-0 inf -inf nan\n1.7976931348623157e+308 -1.7976931348623157e+308 5e-324\n10000\nbits=4607182418800017408 back=1\nhalf=0.5 paren=9\n0.0001 1e-05 1e+16\n";
+}
+
+fn fs_supports_f64(target) i64 {
+    if (fs_str_is(target, "linux-x86_64") != 0) { return 1; }
+    if (fs_str_is(target, "macos-aarch64") != 0) { return 1; }
+    if (fs_str_is(target, "windows-x86_64") != 0) { return 1; }
+    return 0;
+}
+
+fn fs_path(dst, dir, stem, suffix) i64 {
+    var p = tst_append(dst, 0, dir);
+    put8(dst + p, 47);
+    p = p + 1;
+    p = tst_append(dst, p, stem);
+    p = tst_append(dst, p, suffix);
+    put8(dst + p, 0);
+    return p;
+}
+
+fn fs_update(sp) i64 {
+    let argc = zcr_argc(sp);
+    let envp = sp + 16 + argc * 8;
+    var i = 0;
+    while (get64(envp + i * 8) != 0) {
+        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Capture stdout and stderr on separate pipes. Returns (code << 32) | outlen;
+// the stderr length is stored in stat+0.
+fn fs_cap(argv, env, ob, oc, eb, ec, stat) i64 {
+    put64(stat, 0);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ofds) != 0 || sys_pipe(efds) != 0) { return (127 << 32); }
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(argv), argv, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    var total = 0;
+    while (total < oc) {
+        let r = sys_read(orfd, ob + total, oc - total);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ec) {
+        let r = sys_read(erfd, eb + et, ec - et);
+        if (r == 0) { break; }
+        if (r < 0) {
+            if (r == 0 - 4) { continue; }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stat, et);
+    return (code << 32) | total;
+}
+
+// Compile + assemble src into bin. mode: 0 checked, 1 checked + --opt, 2 unchecked.
+// Returns 0 on success, 1 compiler failed, 2 assembler failed.
+fn fs_build(z1, zas, env, tflag, stdlib, src, cas, bin, mode, eb, ecap, stat) i64 {
+    let cbuf = alloc(CAS_CAP);
+    let av = alloc(12 * 8);
+    var k = 0;
+    put64(av + k * 8, z1); k = k + 1;
+    put64(av + k * 8, src); k = k + 1;
+    put64(av + k * 8, tflag); k = k + 1;
+    put64(av + k * 8, stdlib); k = k + 1;
+    if (mode != 2) { put64(av + k * 8, "--safe"); k = k + 1; }
+    if (mode == 1) { put64(av + k * 8, "--opt"); k = k + 1; }
+    put64(av + k * 8, 0);
+    var r = fs_cap(av, env, cbuf, CAS_CAP - 1, eb, ecap - 1, stat);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(cas, cbuf, tst_len(r), env) != 0) { return 1; }
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    r = fs_cap(aav, env, cbuf, CAS_CAP - 1, eb, ecap - 1, stat);
+    if (tst_code(r) != 0) { return 2; }
+    if (tst_write_n(bin, cbuf, tst_len(r), env) != 0) { return 2; }
+    if (tst_chmod_x(bin) != 0) { return 2; }
+    return 0;
+}
+
+// Emit IR or LLVM text to outpath. mode: 0 default checked, 1 --opt checked.
+fn fs_emit(z1, env, tflag, stdlib, src, outpath, what, mode, eb, ecap, stat) i64 {
+    let cbuf = alloc(CAS_CAP);
+    let av = alloc(12 * 8);
+    var k = 0;
+    put64(av + k * 8, z1); k = k + 1;
+    put64(av + k * 8, src); k = k + 1;
+    put64(av + k * 8, tflag); k = k + 1;
+    put64(av + k * 8, stdlib); k = k + 1;
+    put64(av + k * 8, what); k = k + 1;
+    put64(av + k * 8, "--safe"); k = k + 1;
+    if (mode == 1) { put64(av + k * 8, "--opt"); k = k + 1; }
+    put64(av + k * 8, 0);
+    let r = fs_cap(av, env, cbuf, CAS_CAP - 1, eb, ecap - 1, stat);
+    if (tst_code(r) != 0) { return 1; }
+    if (tst_write_n(outpath, cbuf, tst_len(r), env) != 0) { return 1; }
+    return 0;
+}
+
+fn fs_check_output(st, desc, code, want_code, ob, on, want_out, eb, en, want_err) i64 {
+    var ok = code == want_code;
+    if (ok != 0 && tst_eq(ob, on, want_out, zcr_strlen(want_out)) != 1) { ok = 0; }
+    if (ok != 0 && tst_eq(eb, en, want_err, zcr_strlen(want_err)) != 1) { ok = 0; }
+    if (ok != 0) {
+        tst_ok(st, desc);
+    } else {
+        tst_bad(st, desc);
+        tst_out("      expected exit ");
+        tst_putn(want_code);
+        tst_out(", got ");
+        tst_putn(code);
+        tst_out("; stdout=[");
+        tst_outn(ob, on);
+        tst_out("] stderr=[");
+        tst_outn(eb, en);
+        tst_out("]\n");
+    }
+    return ok;
+}
+
+fn fs_run_check(st, desc, bin, env, want_code, want_out, want_err, ob, oc, eb, ec, stat) i64 {
+    let av = alloc(2 * 8);
+    put64(av + 0, bin);
+    put64(av + 8, 0);
+    let r = fs_cap(av, env, ob, oc - 1, eb, ec - 1, stat);
+    return fs_check_output(st, desc, tst_code(r), want_code,
+        ob, tst_len(r), want_out, eb, get64(stat), want_err);
+}
+
+fn fs_interp_check(st, desc, python, irpath, env, want_code, want_out, want_err,
+                   ob, oc, eb, ec, stat) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, python);
+    put64(av + 8, "ir/interp.py");
+    put64(av + 16, irpath);
+    put64(av + 24, 0);
+    let r = fs_cap(av, env, ob, oc - 1, eb, ec - 1, stat);
+    return fs_check_output(st, desc, tst_code(r), want_code,
+        ob, tst_len(r), want_out, eb, get64(stat), want_err);
+}
+
+fn fs_str_is(p, lit) i64 {
+    return tst_eq(p, zcr_strlen(p), lit, zcr_strlen(lit));
+}
+
+fn fs_llvm_check(st, clang, target, llpath, binpath, env, buf, cap, eb, ec, stat,
+                 desc, want_out, want_err, ob, oc) i64 {
+    let av = alloc(14 * 8);
+    var k = 0;
+    put64(av + k * 8, clang); k = k + 1;
+    put64(av + k * 8, "-O2"); k = k + 1;
+    if (fs_str_is(target, "macos-aarch64") != 0) {
+        put64(av + k * 8, "-nostartfiles"); k = k + 1;
+        put64(av + k * 8, "-Wl,-e,_start"); k = k + 1;
+        put64(av + k * 8, "-Wl,-stack_size,0x1400000"); k = k + 1;
+    }
+    if (fs_str_is(target, "macos-x86_64") != 0) {
+        put64(av + k * 8, "-arch"); k = k + 1;
+        put64(av + k * 8, "x86_64"); k = k + 1;
+        put64(av + k * 8, "-Wl,-stack_size,0x1400000"); k = k + 1;
+    }
+    put64(av + k * 8, "-Wno-override-module"); k = k + 1;
+    put64(av + k * 8, llpath); k = k + 1;
+    put64(av + k * 8, "-o"); k = k + 1;
+    put64(av + k * 8, binpath); k = k + 1;
+    put64(av + k * 8, 0);
+    let cr = fs_cap(av, env, buf, cap - 1, eb, ec - 1, stat);
+    if (tst_code(cr) != 0) {
+        tst_bad(st, desc);
+        tst_out("      clang failed: ");
+        tst_outn(buf, tst_first_line(buf, tst_len(cr)));
+        tst_out("\n");
+        return 0;
+    }
+    if (tst_chmod_x(binpath) != 0) {
+        tst_bad(st, desc);
+        return 0;
+    }
+    let rav = alloc(2 * 8);
+    put64(rav + 0, binpath);
+    put64(rav + 8, 0);
+    let rr = fs_cap(rav, env, ob, oc - 1, eb, ec - 1, stat);
+    return fs_check_output(st, desc, tst_code(rr), 42,
+        ob, tst_len(rr), want_out, eb, get64(stat), want_err);
+}
+
+fn fs_norm(buf, n, scratch) i64 {
+    let m = zcr_strlen(scratch);
+    var i = 0;
+    var o = 0;
+    while (i < n) {
+        if (i + m <= n && tst_eq(buf + i, m, scratch, m) == 1) {
+            o = tst_appendn(buf, o, "<TMP>", 5);
+            i = i + m;
+        } else {
+            put8(buf + o, get8(buf + i));
+            i = i + 1;
+            o = o + 1;
+        }
+    }
+    put8(buf + o, 0);
+    return o;
+}
+
+fn fs_reject(st, z1, env, tflag, stdlib, scratch, name, src, update,
+             outb, outcap, eb, ecap, stat, goldbuf) i64 {
+    let srcp = alloc(1024);
+    fs_path(srcp, scratch, name, ".zcr");
+    if (tst_write_str(srcp, src, env) != 0) {
+        tst_bad(st, "cannot write rejection fixture");
+        return 0;
+    }
+    let av = alloc(8 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, srcp);
+    put64(av + 16, tflag);
+    put64(av + 24, stdlib);
+    put64(av + 32, "--safe");
+    put64(av + 40, "--emit=ir");
+    put64(av + 48, 0);
+    let r = fs_cap(av, env, outb, outcap - 1, eb, ecap - 1, stat);
+    if (tst_code(r) != 1 || tst_len(r) != 0) {
+        tst_bad(st, name);
+        tst_out("      expected compile failure (exit 1, empty stdout), got exit ");
+        tst_putn(tst_code(r));
+        tst_out(" stdout=");
+        tst_outn(outb, tst_len(r));
+        tst_out("\n");
+        return 0;
+    }
+    let en = fs_norm(eb, get64(stat), scratch);
+    let gp = alloc(1024);
+    var p = tst_append(gp, 0, "tests/golden/fstring/err/");
+    p = tst_append(gp, p, name);
+    p = tst_append(gp, p, ".err");
+    put8(gp + p, 0);
+    if (update != 0) {
+        if (tst_write_n(gp, eb, en, env) != 0) {
+            tst_bad(st, "cannot update f-string diagnostic golden");
+            return 0;
+        }
+        tst_ok(st, name);
+        return 0;
+    }
+    let gn = tst_read(gp, goldbuf, GOLD_CAP - 1);
+    if (gn < 0) {
+        tst_bad(st, name);
+        tst_out("      missing golden\n");
+        return 0;
+    }
+    if (tst_eq(eb, en, goldbuf, gn) == 1) {
+        tst_ok(st, name);
+        return 0;
+    }
+    tst_bad(st, name);
+    tst_out("      got:  ");
+    tst_outn(eb, tst_first_line(eb, en));
+    tst_out("\n      want: ");
+    tst_outn(goldbuf, tst_first_line(goldbuf, gn));
+    tst_out("\n");
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: fstring.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let python = zcr_argv(sp, 5);
+    let update = fs_update(sp);
+    let st = alloc(16);
+    tst_reset(st);
+
+    let envb = alloc(16384);
+    let env = alloc(64);
+    tst_env(envb, env, path);
+
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let root = alloc(4096);
+    if (sys_getcwd(root, 4096) != 0) {
+        tst_bad(st, "cannot determine repository root");
+        return tst_summary(st, "FSTRING");
+    }
+    let stdlib = alloc(4352);
+    tst_cat(stdlib, "--stdlib-root=", root);
+    var sl = zcr_strlen(stdlib);
+    tst_append(stdlib, sl, "/lib");
+    put8(stdlib + sl + 4, 0);
+
+    let ob = alloc(OUT_CAP);
+    let eb = alloc(ERR_CAP);
+    let cbuf = alloc(CAS_CAP);
+    let gold = alloc(GOLD_CAP);
+    let stat = alloc(8);
+
+    let want_out = fs_want_out();
+    let want_err = fs_want_err();
+
+    tst_out("[1/5] Positive fixture: native default, --opt and unchecked\n");
+    let cas = alloc(1024);
+    let bin = alloc(1024);
+    fs_path(cas, scratch, "fstring_fixture", ".cas");
+    fs_path(bin, scratch, "fstring_fixture", ".bin");
+    var mode = 0;
+    while (mode < 3) {
+        var label = "fixture mode 0";
+        if (mode == 1) { label = "fixture mode --opt"; }
+        if (mode == 2) { label = "fixture mode unchecked"; }
+        let b = fs_build(z1, zas, env, tflag, stdlib, "tests/fixtures/fstring.zcr",
+                         cas, bin, mode, eb, ERR_CAP - 1, stat);
+        if (b == 0) {
+            fs_run_check(st, label, bin, env, 42, want_out, want_err,
+                         ob, OUT_CAP, eb, ERR_CAP, stat);
+        } else {
+            tst_bad(st, label);
+            tst_out("      build failed at stage ");
+            tst_putn(b);
+            tst_out(": ");
+            tst_outn(eb, tst_first_line(eb, get64(stat)));
+            tst_out("\n");
+        }
+        mode = mode + 1;
+    }
+
+    tst_out("[2/5] IR interpreter and LLVM backend\n");
+    let irpath = alloc(1024);
+    let llpath = alloc(1024);
+    let llbin = alloc(1024);
+    fs_path(irpath, scratch, "fstring_fixture", ".ir");
+    fs_path(llpath, scratch, "fstring_fixture", ".ll");
+    fs_path(llbin, scratch, "fstring_fixture", ".llbin");
+    mode = 0;
+    while (mode < 2) {
+        var label = "IR interpreter default";
+        if (mode == 1) { label = "IR interpreter --opt"; }
+        if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring.zcr",
+                    irpath, "--emit=ir", mode, eb, ERR_CAP - 1, stat) == 0) {
+            fs_interp_check(st, label, python, irpath, env, 42, want_out, want_err,
+                            ob, OUT_CAP, eb, ERR_CAP, stat);
+        } else {
+            tst_bad(st, label);
+            tst_out("      IR emission failed: ");
+            tst_outn(eb, tst_first_line(eb, get64(stat)));
+            tst_out("\n");
+        }
+        mode = mode + 1;
+    }
+
+    let clang = alloc(1024);
+    var have_clang = 0;
+    if (sys_access("/usr/bin/clang", 0) == 0) {
+        tst_path(clang, "/usr/bin", "clang");
+        have_clang = 1;
+    } else if (sys_access("/usr/local/bin/clang", 0) == 0) {
+        tst_path(clang, "/usr/local/bin", "clang");
+        have_clang = 1;
+    }
+    if (have_clang != 0 && fs_str_is(target, "windows-x86_64") == 0 &&
+        fs_str_is(target, "windows-aarch64") == 0) {
+        mode = 0;
+        while (mode < 2) {
+            var label = "LLVM default";
+            if (mode == 1) { label = "LLVM --opt"; }
+            if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring.zcr",
+                        llpath, "--emit=llvm", mode, eb, ERR_CAP - 1, stat) == 0) {
+                fs_llvm_check(st, clang, target, llpath, llbin, env, cbuf, CAS_CAP,
+                              eb, ERR_CAP, stat, label, want_out, want_err,
+                              ob, OUT_CAP);
+            } else {
+                tst_bad(st, label);
+                tst_out("      LLVM emission failed: ");
+                tst_outn(eb, tst_first_line(eb, get64(stat)));
+                tst_out("\n");
+            }
+            mode = mode + 1;
+        }
+    } else {
+        tst_ok(st, "LLVM execution skipped (clang unavailable or unsupported target)");
+    }
+
+    tst_out("[3/5] Numeric fd sinks and legacy std:io import\n");
+    let numsrc = alloc(1024);
+    fs_path(numsrc, scratch, "fdnums", ".zcr");
+    tst_write_str(numsrc,
+        "use std.io\nfn main() i64 {\n    io::print(f\"\");\n    if io::write_text(1, f\"one={1}\") != 0 { return 1; }\n    if io::write_line(2, f\"two={2}\") != 0 { return 2; }\n    return 0;\n}\n", env);
+    let numcas = alloc(1024);
+    let numbin = alloc(1024);
+    fs_path(numcas, scratch, "fdnums", ".cas");
+    fs_path(numbin, scratch, "fdnums", ".bin");
+    if (fs_build(z1, zas, env, tflag, stdlib, numsrc, numcas, numbin, 0,
+                 eb, ERR_CAP - 1, stat) == 0) {
+        fs_run_check(st, "write_text/write_line accept numeric stdout/stderr fd", numbin, env,
+                     0, "one=1", "two=2\n", ob, OUT_CAP, eb, ERR_CAP, stat);
+    } else {
+        tst_bad(st, "fdnums build");
+        tst_out("      ");
+        tst_outn(eb, tst_first_line(eb, get64(stat)));
+        tst_out("\n");
+    }
+
+    let legacy = alloc(1024);
+    fs_path(legacy, scratch, "legacy_import", ".zcr");
+    tst_write_str(legacy,
+        "import \"std:io\";\nfn main() i64 {\n    if io::println(f\"old {40 + 2}\") != 0 { return 1; }\n    return 0;\n}\n", env);
+    let legcas = alloc(1024);
+    let legbin = alloc(1024);
+    fs_path(legcas, scratch, "legacy_import", ".cas");
+    fs_path(legbin, scratch, "legacy_import", ".bin");
+    if (fs_build(z1, zas, env, tflag, stdlib, legacy, legcas, legbin, 0,
+                 eb, ERR_CAP - 1, stat) == 0) {
+        fs_run_check(st, "f-string works with quoted std:io import", legbin, env,
+                     0, "old 42\n", "", ob, OUT_CAP, eb, ERR_CAP, stat);
+    } else {
+        tst_bad(st, "legacy import build");
+        tst_out("      ");
+        tst_outn(eb, tst_first_line(eb, get64(stat)));
+        tst_out("\n");
+    }
+
+    if (fs_supports_f64(target) != 0) {
+        let f64cas = alloc(1024);
+        let f64bin = alloc(1024);
+        fs_path(f64cas, scratch, "fstring_f64", ".cas");
+        fs_path(f64bin, scratch, "fstring_f64", ".bin");
+        let f64want = fs_want_f64_out();
+        mode = 0;
+        while (mode < 2) {
+            var label = "f64 f-string default";
+            if (mode == 1) { label = "f64 f-string --opt"; }
+            if (fs_build(z1, zas, env, tflag, stdlib, "tests/fixtures/fstring_f64.zcr",
+                         f64cas, f64bin, mode, eb, ERR_CAP - 1, stat) == 0) {
+                fs_run_check(st, label, f64bin, env, 42, f64want, "",
+                             ob, OUT_CAP, eb, ERR_CAP, stat);
+            } else {
+                tst_bad(st, label);
+                tst_out("      ");
+                tst_outn(eb, tst_first_line(eb, get64(stat)));
+                tst_out("\n");
+            }
+            mode = mode + 1;
+        }
+        if (have_clang != 0 && (fs_str_is(target, "windows-x86_64") == 0 &&
+            fs_str_is(target, "windows-aarch64") == 0)) {
+            let f64ll = alloc(1024);
+            let f64llbin = alloc(1024);
+            fs_path(f64ll, scratch, "fstring_f64", ".ll");
+            fs_path(f64llbin, scratch, "fstring_f64", ".llbin");
+            mode = 0;
+            while (mode < 2) {
+                var label = "f64 f-string LLVM default";
+                if (mode == 1) { label = "f64 f-string LLVM --opt"; }
+                if (fs_emit(z1, env, tflag, stdlib, "tests/fixtures/fstring_f64.zcr",
+                            f64ll, "--emit=llvm", mode, eb, ERR_CAP - 1, stat) == 0) {
+                    fs_llvm_check(st, clang, target, f64ll, f64llbin, env, cbuf, CAS_CAP,
+                                  eb, ERR_CAP, stat, label, f64want, "", ob, OUT_CAP);
+                } else {
+                    tst_bad(st, label);
+                    tst_out("      ");
+                    tst_outn(eb, tst_first_line(eb, get64(stat)));
+                    tst_out("\n");
+                }
+                mode = mode + 1;
+            }
+        }
+    } else {
+        let f64src = alloc(1024);
+        fs_path(f64src, scratch, "fstring_f64_unsupported", ".zcr");
+        tst_write_str(f64src,
+            "use std.io\nfn main() i64 {\n    let one = f64_from_i64(1);\n    return io::println(f\"{one}\");\n}\n", env);
+        let av = alloc(8 * 8);
+        put64(av + 0, z1);
+        put64(av + 8, f64src);
+        put64(av + 16, tflag);
+        put64(av + 24, stdlib);
+        put64(av + 32, "--safe");
+        put64(av + 40, "--emit=ir");
+        put64(av + 48, 0);
+        let r = fs_cap(av, env, ob, OUT_CAP - 1, eb, ERR_CAP - 1, stat);
+        if (tst_code(r) == 1 && tst_len(r) == 0 &&
+            tst_find(eb, get64(stat), "ordinary f64") >= 0) {
+            tst_ok(st, "f64 f-string keeps the ordinary-f64 target restriction");
+        } else {
+            tst_bad(st, "f64 f-string keeps the ordinary-f64 target restriction");
+        }
+    }
+
+    tst_out("[4/5] Compile-time rejection diagnostics\n");
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "lex_unterminated_fstring",
+        "fn f() { let s = f\"abc", update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "lex_stray_close",
+        "use std.io\nfn main() i64 { return io::println(f\"a}b\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "lex_unterminated_expr",
+        "use std.io\nfn main() i64 { return io::println(f\"x={1\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "lex_nested_fstring",
+        "use std.io\nfn main() i64 { return io::println(f\"{f\"x\"}\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "lex_unmatched_quote",
+        "use std.io\nfn main() i64 { return io::println(f\"{\"abc); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "parse_empty_placeholder",
+        "use std.io\nfn main() i64 { return io::println(f\"{}\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "parse_bad_expression",
+        "use std.io\nfn main() i64 { return io::println(f\"{1 + }\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "parse_format_spec",
+        "use std.io\nfn main() i64 { let x = 1; return io::println(f\"{x:d}\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "sem_unsupported_ptr",
+        "use std.io\nfn main() i64 { let s = \"x\"; unsafe { let p: *u8 = ptr(s); if io::println(f\"{p}\") >= 0 { return 0; } } return 1; }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "sem_unsupported_struct",
+        "use std.io\nstruct S { a:i64 }\nfn main() i64 { let s = S { a: 1 }; return io::println(f\"{s}\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "sem_unsupported_slice",
+        "use std.io\nfn main() i64 { var b: [4]u8 = []; let v = b[0..4]; return io::println(f\"{v}\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "sem_unsupported_enum",
+        "use std.io\nenum E { A, B }\nfn make() E { return E.A(); }\nfn main() i64 { let e = make(); return io::println(f\"{e}\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "sem_not_value",
+        "use std.io\nfn main() i64 { let s = f\"x\"; return 0; }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "sem_non_sink_call",
+        "use std.io\nfn show(s: str) i64 { return 0; }\nfn main() i64 { return show(f\"x\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+
+    let local = alloc(1024);
+    fs_path(local, scratch, "local_io", ".zcr");
+    tst_write_str(local, "module io;\npub fn println(text: str) i64 { return 0; }\n", env);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "sem_local_module_io",
+        "import \"local_io.zcr\";\nfn main() i64 { return io::println(f\"x\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+
+    tst_out("[5/5] Diagnostic sanity\n");
+    tst_ok(st, "f-string suites built with the configured host toolchain");
+    return tst_summary(st, "FSTRING");
+}

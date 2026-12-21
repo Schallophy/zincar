@@ -48,6 +48,8 @@ SCALAR_CONVERSIONS = FIXTURES / "scalar-conversions.zcr"
 U64_ORDER = FIXTURES / "u64-order.zcr"
 U64_OPS = FIXTURES / "u64-ops.zcr"
 STDIO = FIXTURES / "stdio-first.zcr"
+FSTRING = FIXTURES / "fstring.zcr"
+FSTRING_F64 = FIXTURES / "fstring_f64.zcr"
 JSON = FIXTURES / "json.zcr"
 UTC_TIMESTAMP = FIXTURES / "time_timestamp.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
@@ -67,7 +69,7 @@ ZCAT = Path("examples/zcat.zcr")
 
 def windows_sources():
     """Additional inputs absent from the source-only bootstrap staging list."""
-    return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, ARGS, ARGS_MANY, JSONL, ZSCAN,
+    return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, FSTRING, FSTRING_F64, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
@@ -191,6 +193,42 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                 assert (result.stdout or b"") == prefix and not result.stderr, result
         assert full.read_bytes() == b")"
         passed("std-io")
+        fstring_out = (
+            b"x = {pair.a}\n"
+            b"x = 7\n"
+            b"-128 -32768 -2147483648 -9223372036854775808\n"
+            b"255 65535 4294967295 18446744073709551615\n"
+            b"true false true false true\n"
+            b"str=text nul=[ab]\n"
+            b"field=9 idx=30\n"
+            b"expr=54 call=42\n"
+            b"esc:\n\t\"\\A{}\n\n"
+            b"text only\n"
+            b"ABorder:1:3:3\n"
+            b"out=3 line=6\n"
+            b"raw {pair.a}\n"
+            b"raw {pair.a}\n"
+        )
+        fstring_err = b"err=3 end=4\nWtextL65535\nraw {pair.a}\n"
+        for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            fstr_exe = build("fstring" + suffix, FSTRING, *flags)
+            verify(fstr_exe, status=42, output=fstring_out, errors=fstring_err)
+        passed("fstring")
+        if target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
+            fstring_f64_out = (
+                b"0.3333333333333333\n"
+                b"4.2\n"
+                b"-0 inf -inf nan\n"
+                b"1.7976931348623157e+308 -1.7976931348623157e+308 5e-324\n"
+                b"10000\n"
+                b"bits=4607182418800017408 back=1\n"
+                b"half=0.5 paren=9\n"
+                b"0.0001 1e-05 1e+16\n"
+            )
+            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+                f64_exe = build("fstring-f64" + suffix, FSTRING_F64, *flags)
+                verify(f64_exe, status=42, output=fstring_f64_out, errors=b"")
+            passed("fstring-f64")
         file_io = build("std-io-file", STDIO_FILE)
         unicode_file = work / "\u8981\u8fc7\u6ee4 !.txt"
         unicode_file.write_bytes(b")")

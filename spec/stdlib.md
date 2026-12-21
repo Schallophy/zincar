@@ -101,8 +101,9 @@ zcr_putn(a + b);
 zcr_println("");
 ```
 
-With no format strings, there is no room for bugs like "the format string does not match the arguments" — they are
-checkable by the compiler at compile time, not discovered at runtime.
+With no runtime format strings, there is no room for bugs like "the format string does not match the arguments" —
+f-string templates (see §3.29 of the language specification and the `std:io` section below) are checked and lowered
+by the compiler to these type-directed primitives, not interpreted at runtime.
 
 ---
 
@@ -189,7 +190,7 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 
 | Not done | Reason |
 |---|---|
-| Formatting (printf-style) | the compiler does not use it, the examples do not, the only user is "someone in the future"; wait for the third user |
+| Runtime printf-style formatting (varargs, format specifiers, width/precision) | compile-time f-string templates cover typed decimal/bool/str output to `std.io`; no runtime format parser is needed |
 | The string family (trim / split / search) | same as above. And once they enter rt, the compiler pays for their IR forever |
 | General dynamic arrays / realloc | `lib/vec` and `lib/map` are fixed-capacity region users; resizing and a generic element type wait for a second user |
 | Floating-point formatting | v0 has no floats |
@@ -340,13 +341,68 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
 
 ### Writing text to the standard streams (`std:io`)
 
+`io::print(text: str)` and `io::eprint(text: str)` write text to standard
+output and standard error without adding a line ending.
 `io::println(text: str)` and `io::eprintln(text: str)` write to standard
-output and standard error respectively. Both are equivalent to
-`io::write_line(fd, text)` on the corresponding descriptor. They return
-0 on success or a negative I/O error. They append one LF byte even for
-empty text and never remove a preexisting newline. There is no formatting,
-heap allocation, or extra flush. The text and LF are not atomic: a write
-failure may leave a prefix on the stream.
+output and standard error respectively, equivalent to `io::write_line(fd,
+text)` on the corresponding descriptor. All four return 0 on success or a
+negative I/O error. The line forms append one LF byte even for empty text
+and never remove a preexisting newline. With an ordinary `str` argument
+there is no formatting, heap allocation, or extra flush. The text and LF
+are not atomic: a write failure may leave a prefix on the stream.
+
+#### f-string formatted output (`std:io`)
+
+The text argument of `io::print`, `io::println`, `io::eprint`, `io::eprintln`,
+`io::write_text(fd, ...)` and `io::write_line(fd, ...)` may be an f-string
+template such as `f"x = {x}, ok = {ok}"` (see language specification §3.29).
+An f-string is a format-output template, not a `str` value: assigning it,
+returning it, or passing it to another function is a compile-time error.
+The sink must resolve to the standard `std.io` module (`use std.io` or the
+legacy `import "std:io"`), not a local module with the same name. Raw `str`
+arguments retain the behavior above; `"x = {x}"` remains a literal string.
+`io::write_all`, `io::write_bytes_line`, `io::read`, and the sockets/file
+helpers are unchanged.
+
+- **Supported static types.** `i8`, `i16`, `i32`, `i64` format as signed
+  decimal (including the `i64` minimum); `u8`, `u16`, `u32`, `u64` format as
+  unsigned decimal (including high-bit `u64`); `bool` formats as `true` or
+  `false`; `str` contributes the bytes before its first NUL (a null `str`
+  contributes nothing); `f64` formats its binary64 bit pattern with the
+  canonical shortest round-trip decimal kernel `lib/f64_format.zcr` (`nan`,
+  `inf`, `-inf`, `0`, `-0`, fixed notation for `-4 <= E <= 15`, otherwise
+  lowercase scientific). `f64` is accepted only on targets where ordinary
+  `f64` is available; the bit-pattern kernel itself is target-independent.
+  Unsupported static types (pointers, structs, enums, arrays, slices, or
+  untyped expressions) are rejected at compile time. There are no format
+  specifiers: no `{x:d}`, colon syntax, width, alignment, precision,
+  hex/binary conversion, `!` conversion, or printf-style specifiers. Literal
+  text escapes follow ordinary string rules; `{{` and `}}` emit literal
+  braces; `f""` and text-only templates are valid.
+- **Evaluation and output order.** For `write_text` / `write_line`, the
+  descriptor expression is evaluated first. All placeholder expressions are
+  then evaluated once, in source order left to right, before any output from
+  the template is written. Finally, literal and formatted-value segments are
+  written left to right, followed by one LF for `println`, `eprintln`, and
+  `write_line`. A placeholder expression that itself writes output therefore
+  emits before the outer template's first literal segment.
+- **Status and errors.** The call returns the same status as the current
+  `std.io` text writes: 0 on success or a negative I/O error. Segments are
+  written sequentially with the normal short-write and `EINTR` handling;
+  the first failing write is returned, later segments and the final LF are
+  not attempted, and a prefix may already have been written. Text and LF are
+  not atomic. An empty template with no line ending performs no I/O and
+  returns 0. Literal segments and interpolated `str` values contribute the
+  bytes before the first NUL, the same text rule as `io_write_str`.
+- **Lowering.** Placeholder expressions are formatted by type-directed
+  helpers using small stack buffers and written directly to the descriptor.
+  `f64` values are converted with `f64_to_bits` and written through
+  `f64_format::write_bits` (see [f64.md](f64.md#binary64-decimal-formatting-kernel)),
+  which uses bounded stack big integers and no floating-point arithmetic or
+  libc formatting. There is no runtime format-string parser, no intermediate
+  formatted-string allocation, no varargs ABI, and no `std.fmt` module
+  required. Existing `io::println(str)` / `io::write_line(fd, str)` behavior
+  is unchanged.
 
 ### Writing a byte view as a line (`std:io`)
 

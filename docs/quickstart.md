@@ -123,6 +123,34 @@ An out-of-range index returns null. See the
 [standard library contract](../spec/stdlib.md) for argument lifetime and
 host behavior.
 
+## Formatted output with f-strings
+
+After `use std.io`, an f-string `f"..."` formats expressions directly into
+`io::print`, `io::println`, `io::eprint`, `io::eprintln`, `io::write_text`,
+or `io::write_line`. Plain `"..."` strings never interpolate, and an
+f-string is not a `str` value: it may only appear as the text argument of
+those sink calls.
+
+```zincar
+use std.io
+
+fn main() i64 {
+    let count: u16 = 3;
+    if io::println(f"count = {count}, next = {count + 1}") != 0 { return 1; }
+    return 0;
+}
+```
+
+Supported expression types are signed and unsigned integers (decimal),
+`bool` (`true`/`false`), `str`, and `f64` (canonical decimal text through the
+binary64 bit-pattern kernel, on targets where ordinary `f64` is available).
+`{{` and `}}` print literal braces.
+There are no format specifiers such as `{x:d}` or width/alignment controls.
+All placeholder expressions are evaluated left to right before the template
+writes its literal and formatted segments left to right; the call returns 0
+or a negative I/O error. See the [language specification](../spec/v0.md#329-formatted-output-templates-f-strings)
+and [standard library contract](../spec/stdlib.md#f-string-formatted-output-stdio).
+
 ## Read a compiler diagnostic
 
 From the checkout root, save each example as its indicated file and try to
