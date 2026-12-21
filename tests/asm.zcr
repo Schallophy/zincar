@@ -551,6 +551,56 @@ fn as_rex_bytes(st, zas, scratch, env) i64 {
     return 0;
 }
 
+// Comments, CRLF, tabs, case folding and .gN detection share one scan; equivalent
+// sources must assemble identically, and comment text must not affect layout.
+fn as_layout_equivalence(st, zas, scratch, env) i64 {
+    let src = alloc(1024);
+    let other = alloc(1024);
+    tst_path(src, scratch, "layout-a.s");
+    tst_path(other, scratch, "layout-b.s");
+    let plain = ".text\n_start:\n  MOV rax, 60\n  mov rdi, 7\n  syscall\n.data\n.g1:\n  .quad 123456789\n  .ascii \"semi;quote\\\"slash\\\\\" ; .g9: comment\n";
+    let varied = "  ; leading comment .g8: fake\n\t.text  \n_start:\n\tMOV rax, 60 ; trailing\n\tmov rdi, 7\t\n\tsyscall\n.DATA\n\t.g1:\n\t.QUAD 123456789\n\t.ASCII \"semi;quote\\\"slash\\\\\" ; .g9: not a label";
+    let nocomment = ".text\n_start:\n  mov rax, 60\n  mov rdi, 0\n  syscall\n.data\nmsg:\n  .ascii \"x\"\n";
+    let commented = ".text\n_start:\n  mov rax, 60\n  mov rdi, 0\n  syscall\n.data\nmsg:\n  .ascii \"x\"\n  ; .g9: not a label\n";
+    let av = alloc(5 * 8);
+    put64(av + 0, zas);
+    put64(av + 8, src);
+    put64(av + 16, "--target=linux-x86_64");
+    put64(av + 24, 0);
+    let o1 = alloc(OUT_CAP);
+    let o2 = alloc(OUT_CAP);
+    let targets = alloc(3 * 8);
+    put64(targets + 0, "--target=linux-x86_64");
+    put64(targets + 8, "--target=macos-x86_64");
+    put64(targets + 16, "--target=windows-x86_64");
+    var ok = 1;
+    var ti = 0;
+    while (ti < 3 && ok != 0) {
+        put64(av + 16, get64(targets + ti * 8));
+        if (tst_write_str(src, plain, env) != 0 || tst_write_str(other, varied, env) != 0) { ok = 0; break; }
+        let r1 = tst_capture(av, env, o1, OUT_CAP - 1);
+        put64(av + 8, other);
+        let r2 = tst_capture(av, env, o2, OUT_CAP - 1);
+        if (tst_code(r1) != 0 || tst_code(r2) != 0 ||
+            tst_eq(o1, tst_len(r1), o2, tst_len(r2)) == 0) { ok = 0; break; }
+        if (tst_write_str(src, nocomment, env) != 0 || tst_write_str(other, commented, env) != 0) { ok = 0; break; }
+        put64(av + 8, src);
+        let r3 = tst_capture(av, env, o1, OUT_CAP - 1);
+        put64(av + 8, other);
+        let r4 = tst_capture(av, env, o2, OUT_CAP - 1);
+        if (tst_code(r3) != 0 || tst_code(r4) != 0 ||
+            tst_eq(o1, tst_len(r3), o2, tst_len(r4)) == 0) { ok = 0; break; }
+        put64(av + 8, src);
+        ti = ti + 1;
+    }
+    if (ok == 0) {
+        tst_bad(st, "equivalent comments/whitespace/case sources assemble differently");
+    } else {
+        tst_ok(st, "comment/whitespace/case forms assemble identically on all x86-64 targets");
+    }
+    return 0;
+}
+
 fn as_dec(p, n) i64 {
     var i = 0;
     while (i < n && (get8(p + i) == 32 || get8(p + i) == 10 || get8(p + i) == 13 || get8(p + i) == 9)) {
@@ -953,6 +1003,7 @@ fn main(hp, sp) i64 {
     as_large_elf(st, zas, scratch, env);
     as_large_aarch64_elf(st, zas, scratch, env);
     as_rex_bytes(st, zas, scratch, env);
+    as_layout_equivalence(st, zas, scratch, env);
 
     tst_out("Additional: determinism (same input twice, bytes must be identical)\n");
     let d1 = alloc(OUT_CAP);
