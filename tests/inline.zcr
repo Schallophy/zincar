@@ -1,10 +1,13 @@
-// inline.zcr — S13: Phase 3, inlining of single-basic-block leaf functions.
+// inline.zcr — S13: Phase 3, inlining of leaf and bounded CFG functions.
 //
-// Replaces tests/inline.sh. Pins down four things:
+// Replaces tests/inline.sh. Pins down:
 //   1. --opt really moves the leaf call into the caller;
 //   2. --opt --no-inline keeps the call (an A/B switch);
-//   3. recursive functions and functions with loops/labels are not inlined;
-//   4. the behaviour is the same before and after inlining (stdout/exit code).
+//   3. recursive functions are not inlined; small loop-bearing helpers are
+//      inlined by the native pass, while over-cap helpers stay calls;
+//   4. break/continue/multiple-return loops, non-leaf callees with mapped
+//      call arguments, and fresh labels at repeated call sites stay correct;
+//   5. the behaviour is the same before and after inlining (stdout/exit code).
 
 include "lib/suite.zcr";
 
@@ -179,7 +182,7 @@ fn main(hp, sp) i64 {
         il_bad_rc(st, "same-name length --opt (expected 24)", rc);
     }
 
-    tst_out("[3/3] Not inlined: recursion / loop present\n");
+    tst_out("[3/4] Recursion rejected; bounded loops and calls inline\n");
 
     let fib_src = "fn fib(n) i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); }\nfn main() i64 { return fib(10); }\n";
     if (tst_write_str(fib, fib_src, env) != 0) {
@@ -213,10 +216,10 @@ fn main(hp, sp) i64 {
         tst_bad(st, "sumto: --opt --emit=ir failed");
         return tst_summary(st, "S13");
     }
-    if (tst_find(ir, tst_len(r), "call sumto") >= 0) {
-        tst_ok(st, "sumto with a loop is not inlined");
+    if (tst_find(ir, tst_len(r), "call sumto") < 0) {
+        tst_ok(st, "sumto with a loop is inlined");
     } else {
-        tst_bad(st, "sumto with a loop was inlined (should not be)");
+        tst_bad(st, "sumto with a loop was not inlined");
     }
     rc = il_run(z1, zas, loop, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
     if (rc == 45) {
@@ -258,6 +261,91 @@ fn main(hp, sp) i64 {
         tst_ok(st, "multi-block inline behavior: pick(45) + pick(-3) = 42");
     } else {
         il_bad_rc(st, "multi-block inline behavior (expected 42)", rc);
+    }
+
+    tst_out("[4/4] Loops, calls, label freshness and cost limits\n");
+
+    // Loop helper with continue, break and multiple returns, called twice at
+    // different sites inside a loop: cloned labels must stay unique and every
+    // break/continue/return must target the caller's own inlined copy.
+    let flow_src = "fn pickloop(n: i64) i64 {\n    var i = 0;\n    var acc = 0;\n    while (i < n) {\n        i = i + 1;\n        if ((i & 1) == 0) { continue; }\n        if (i > 7) { break; }\n        acc = acc + i;\n    }\n    if (acc == 16) { return 41; }\n    return acc + 1;\n}\nfn main() i64 {\n    var t = 0;\n    var k = 0;\n    while (k < 3) {\n        t = t + pickloop(20) + pickloop(k + 2);\n        k = k + 1;\n    }\n    if (t == 135) { return 42; }\n    return 7;\n}\n";
+    if (tst_write_str(loop, flow_src, env) != 0) {
+        tst_bad(st, "cannot write loop flow fixture");
+        return tst_summary(st, "S13");
+    }
+    r = il_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "loop flow: --opt --emit=ir failed");
+        return tst_summary(st, "S13");
+    }
+    if (tst_find(ir, tst_len(r), "call pickloop") < 0) {
+        tst_ok(st, "loop-breaking helper at two call sites is inlined with fresh labels");
+    } else {
+        tst_bad(st, "loop-breaking helper still has a call");
+    }
+    rc = il_run(z1, zas, loop, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    if (rc == 42) {
+        tst_ok(st, "inlined break/continue/multi-return loop behavior: exit 42");
+    } else {
+        il_bad_rc(st, "inlined loop flow (expected 42)", rc);
+    }
+
+    // A non-leaf helper (its body contains calls) is still cloned with its
+    // inlined arguments mapped to the caller's call arguments. The recursive
+    // inner function stays a call and rejects recursive inlining cycles.
+    let nonleaf_src = "fn step(x: i64) i64 { if (x <= 0) { return 0; } return step(x - 1) + 1; }\nfn pair(a: i64, b: i64) i64 { return step(a) * 10 + step(b); }\nfn main() i64 { let r = pair(4, 2); if (r == 42) { return 42; } return 7; }\n";
+    if (tst_write_str(loop, nonleaf_src, env) != 0) {
+        tst_bad(st, "cannot write non-leaf inline fixture");
+        return tst_summary(st, "S13");
+    }
+    r = il_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "non-leaf: --opt --emit=ir failed");
+        return tst_summary(st, "S13");
+    }
+    if (tst_find(ir, tst_len(r), "call pair") < 0 &&
+        tst_find(ir, tst_len(r), "call step") >= 0) {
+        tst_ok(st, "non-leaf helper is inlined while its recursive callee stays a call");
+    } else {
+        tst_bad(st, "non-leaf helper or recursive callee handling is wrong");
+    }
+    rc = il_run(z1, zas, loop, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    if (rc == 42) {
+        tst_ok(st, "non-leaf inline argument mapping: pair(4, 2) = 42");
+    } else {
+        il_bad_rc(st, "non-leaf inline (expected 42)", rc);
+    }
+
+    // A loop-bearing helper larger than the per-callee cap stays a call, but
+    // its behavior is unchanged.
+    let big = alloc(16384);
+    var q = tst_append(big, 0, "fn bigloop(n: i64) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n");
+    var bi = 0;
+    while (bi < 500) {
+        q = tst_append(big, q, "        s = s + i;\n");
+        bi = bi + 1;
+    }
+    q = tst_append(big, q, "        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 { let r = bigloop(2); if (r == 500) { return 42; } return 7; }\n");
+    put8(big + q, 0);
+    if (tst_write_str(loop, big, env) != 0) {
+        tst_bad(st, "cannot write over-cap loop fixture");
+        return tst_summary(st, "S13");
+    }
+    r = il_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "over-cap loop: --opt --emit=ir failed");
+        return tst_summary(st, "S13");
+    }
+    if (tst_find(ir, tst_len(r), "call bigloop") >= 0) {
+        tst_ok(st, "loop helper over the per-callee cap is not inlined");
+    } else {
+        tst_bad(st, "over-cap loop helper was inlined (budget ignored)");
+    }
+    rc = il_run(z1, zas, loop, tflag, env, "--opt", "", 1, cas, bin, casbuf, binbuf, IR_CAP - 1);
+    if (rc == 42) {
+        tst_ok(st, "over-cap loop behavior: bigloop(2) = 500, exit 42");
+    } else {
+        il_bad_rc(st, "over-cap loop (expected 42)", rc);
     }
 
     tst_rm(leaf);

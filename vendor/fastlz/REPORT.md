@@ -188,11 +188,47 @@ bytes per second; `Rel. C` is C median time divided by variant median time.
    u64-specific lowering contributes no measurable gain on this workload (in
    contrast to xxHash64's explicit unsigned rotates/shifts).
 
-The native backend IR for the same `--opt` build still contains calls in the
-hot loops: `fastlz1_compress`/`fastlz2_compress` call `flz_literals`, `flz_cmp`
-and `flz1_match`/`flz2_match`, and `fastlz1_decompress`/`fastlz2_decompress`
-call `fastlz_memmove`/`fastlz_memcpy` (loop-bearing helpers the native inliner
-rejects). Those calls plus native loop layout/spill costs account for the
-3.5–4.1× gap. Fixing that belongs in general native inlining/address and
-register-pressure work, not in FastLZ-specific codegen; no compiler changes
-were needed or made for this vendored library.
+The original native backend IR left calls in the hot loops:
+`fastlz1_compress`/`fastlz2_compress` called `flz_literals`, `flz_cmp` and
+`flz1_match`/`flz2_match`, and `fastlz1_decompress`/`fastlz2_decompress`
+called `fastlz_memmove`/`fastlz_memcpy` (loop-bearing helpers the old native
+inliner rejected), accounting for much of the original native gap.
+
+### Native optimization follow-up
+
+A later general optimization pass closed most of that gap without any
+FastLZ-specific codegen:
+
+- the native-only inliner now accepts bounded loops, multiple returns and
+  non-leaf callees under call/edge cost, caller/module and label budgets,
+  using fresh labels and argument-slot remapping;
+- shared IR optimization adds adjacent boolean-negation and mask-chain folds
+  plus bounded per-block CSE;
+- x86 emission adds branch fallthrough elimination, compare/branch flag
+  fusion, direct load/store addressing, immediate compares, commutative
+  in-place binops, `lea` immediate arithmetic, direct byte/word stores, a leaf
+  register pool with a no-division `rdx` home, and register reuse guarded by
+  a dead-after-end check;
+- source formatting and budgets keep the compiler under the 1 MiB capacity
+  gate with 10% headroom, and the spill budget remains passing (421 total
+  spills across 1406 compiler functions).
+
+Re-measured on the same host with
+`BENCH_REPS=5 BENCH_LLVM_EXTRA=0 vendor/fastlz/tests/bench.sh 500 65536`
+(functional checksums identical to the table above):
+
+| Mode | Baseline native `--opt` median (s) | Baseline min (s) | Baseline Rel. C | After native `--opt` median (s) | After min (s) | After Rel. C | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| compress-L1 | 0.692643 | 0.688546 | 0.250 | 0.211886 | 0.208218 | 0.806 | 3.27× |
+| compress-L2 | 0.612336 | 0.606634 | 0.249 | 0.187846 | 0.185781 | 0.808 | 3.26× |
+| decompress-L1 | 0.366792 | 0.362644 | 0.261 | 0.116034 | 0.114784 | 0.775 | 3.16× |
+| decompress-L2 | 0.340252 | 0.339287 | 0.300 | 0.119784 | 0.117230 | 0.872 | 2.84× |
+
+The native `--opt` binary shrank from 15,862 to 12,112 bytes and native
+`--opt` now reaches 0.775–0.872 of C `-O2` throughput (1.15–1.29× slower),
+down from 3.3–4.0× slower in the baseline run. Checksums stayed
+`243421649/36679`, `234013665/35336`, `3935129393/36679` and
+`3935129393/35336` for the four modes. The LLVM `--opt` path remained at or
+above C in the same re-run (1.04–1.20× relative). Residual native cost is
+register-pressure/spill and loop-layout work, which remains general backend
+work rather than library-specific codegen.
