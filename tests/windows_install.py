@@ -499,6 +499,65 @@ class Publication(unittest.TestCase):
 
         verify_native_f32()
 
+        def verify_llvm_float():
+            clang_exe = shutil.which("clang.exe") or str(
+                Path(os.environ["ProgramFiles"]) / "LLVM" / "bin" / "clang.exe")
+            cc_path = cache / tag / TOOLS[0]
+            stdlib = "--stdlib-root=" + (root / "lib").as_posix()
+            cases = (
+                ("f64-llvm-typed", "tests/fixtures/f64/typed.zcr", ["one", "two"], 42, b"", ()),
+                ("f32-llvm-typed", "tests/fixtures/f32/typed.zcr", [], 42, b"", ()),
+                ("f32-llvm-fstring", "tests/fixtures/fstring_f32.zcr", [], 42, None, ()),
+                ("transcend-llvm-bits", "tests/fixtures/transcend_bits.zcr", [], 42, b"",
+                 ("--module-source=lib/transcend.zcr",)),
+            )
+            for name, rel, args, expected, want_stdout, extra in cases:
+                src = root / "llvm-float.zcr"
+                shutil.copyfile(ROOT / rel, src)
+                for opt in ([], ["--opt"]):
+                    tag_name = name + ("-opt" if opt else "")
+                    ll = root / (tag_name + ".ll")
+                    exe = root / (tag_name + ".exe")
+                    with ll.open("wb") as fh:
+                        subprocess.run([str(cc_path), src.name, "--target=windows-x86_64",
+                                        "--emit=llvm", "--safe", stdlib, *extra, *opt],
+                                       cwd=root, env=env, stdout=fh, check=True)
+                    subprocess.run([clang_exe, "--target=x86_64-pc-windows-msvc",
+                                    "-O2" if opt else "-O0", "-fuse-ld=lld",
+                                    "-Wno-override-module", ll.name, "-o", exe.name],
+                                   cwd=root, env=env, capture_output=True, check=True)
+                    result = subprocess.run([exe, *args], cwd=root, env=env, capture_output=True)
+                    output = want_stdout
+                    if want_stdout is None:
+                        output = (
+                            b"0.33333334\n4.2\n-0 inf -inf nan\n"
+                            b"3.4028235e+38 -3.4028235e+38 1e-45\n10000\n"
+                            b"bits=1065353216 back=1\nhalf=0.5 paren=9\n"
+                            b"0.0001 1e-05 100000000\n"
+                            b"-1.28031695e-36 -0.000106920765\n"
+                            b"{x}=1\nABorder=1:1:0.5\n"
+                        )
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (expected, output, b""), result)
+            for trap_name in ("trap_nan", "trap_pos_overflow", "trap_neg_overflow", "trap_inf"):
+                src = root / "llvm-float-trap.zcr"
+                shutil.copyfile(ROOT / "tests/fixtures/f32" / (trap_name + ".zcr"), src)
+                ll = root / (trap_name + "-llvm.ll")
+                exe = root / (trap_name + "-llvm.exe")
+                with ll.open("wb") as fh:
+                    subprocess.run([str(cc_path), src.name, "--target=windows-x86_64",
+                                    "--emit=llvm", "--safe", stdlib, "--opt"],
+                                   cwd=root, env=env, stdout=fh, check=True)
+                subprocess.run([clang_exe, "--target=x86_64-pc-windows-msvc", "-O2",
+                                "-fuse-ld=lld", "-Wno-override-module", ll.name, "-o", exe.name],
+                               cwd=root, env=env, capture_output=True, check=True)
+                result = subprocess.run([exe], cwd=root, env=env, capture_output=True)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertIn(b"i64_from_f32 out of range", result.stderr)
+            print("PASS: Windows source-installed LLVM f64/f32: typed, traps/edges, default/opt, stdio")
+
+        verify_llvm_float()
+
         if os.environ.get("ZINCAR_TEST_COFF") == "1":
             coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
             coff["verify"](root, cache / tag / TOOLS[0], cache / tag / TOOLS[1])

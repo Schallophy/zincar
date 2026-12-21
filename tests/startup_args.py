@@ -83,15 +83,9 @@ def main(with_llvm, llvm_only):
                 error = run([CLI, "emit-c-abi", negative, "--target=" + target, "--backend=" + mode,
                              "--safe"], work, 1)
                 assert not error.stdout and b"trusted startup arguments" in error.stderr
-        for target in ("linux-x86_64", "macos-x86_64", "macos-aarch64"):
+        for target in ("linux-x86_64", "macos-x86_64", "macos-aarch64", "windows-x86_64"):
             run([CLI, "check", fixture, "--target=" + target, "--safe"], work)
-        run([CLI, "check", fixture, "--target=windows-x86_64", "--safe"], work)
-        # Windows LLVM may emit hosted C ABI objects but cannot link a
-        # standalone executable, whether or not Args is referenced.
-        original = app.read_bytes()
-        error = run([CLI, "build", fixture, "--target=windows-x86_64", "--backend=llvm",
-                     "--safe", "-o", app], work, 2)
-        assert b"LLVM backend supports only" in error.stderr and app.read_bytes() == original
+            run([CLI, "check", fixture, "--target=" + target, "--backend=llvm", "--safe"], work)
         windows = work / "args.exe"
         run([CLI, "build", fixture, "--target=windows-x86_64", "--safe", "-o", windows], work)
         assert windows.read_bytes().startswith(b"MZ")

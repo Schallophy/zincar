@@ -1,0 +1,315 @@
+// ---------------------------------------------------------------------------
+const FP_LIMBS = 192;
+const FP_WORDS = 193;
+const FP_BYTES = FP_WORDS * 8;
+
+// Unsigned big integers, base 2^32. Word 0 is the limb count; limbs 1..n are
+// little-endian 32-bit digits stored in i64 words.
+
+unsafe fn fp_bi_zero(x: *i64) {
+    x[0] = 0;
+    return 0;
+}
+
+unsafe fn fp_bi_set_u64(x: *i64, v: i64) {
+    if (v <= 0) {
+        x[0] = 0;
+        return 0;
+    }
+    let lo = v & 4294967295;
+    let hi = ushr64(v, 32).trunc_i64();
+    if (hi == 0) {
+        x[0] = 1;
+        x[1] = lo;
+    } else {
+        x[0] = 2;
+        x[1] = lo;
+        x[2] = hi;
+    }
+    return 0;
+}
+
+unsafe fn fp_bi_copy(dst: *i64, src: *i64) {
+    let n = src[0];
+    dst[0] = n;
+    var i = 0;
+    while (i < n) {
+        dst[1 + i] = src[1 + i];
+        i = i + 1;
+    }
+    return 0;
+}
+
+unsafe fn fp_bi_trim(x: *i64) {
+    var n = x[0];
+    while (n > 0 && x[n] == 0) { n = n - 1; }
+    x[0] = n;
+    return 0;
+}
+
+unsafe fn fp_bi_mul_small(x: *i64, m: i64) {
+    var n = x[0];
+    if (n == 0 || m == 1) { return 0; }
+    if (m == 0) { x[0] = 0; return 0; }
+    var carry = 0;
+    var i = 0;
+    while (i < n) {
+        let cur = x[1 + i] * m + carry;
+        x[1 + i] = cur & 4294967295;
+        carry = ushr64(cur, 32).trunc_i64();
+        i = i + 1;
+    }
+    while (carry > 0) {
+        if (n < FP_LIMBS) {
+            x[1 + n] = carry & 4294967295;
+            n = n + 1;
+            carry = ushr64(carry, 32).trunc_i64();
+        } else {
+            carry = 0;
+        }
+    }
+    x[0] = n;
+    return 0;
+}
+
+unsafe fn fp_bi_add_small(x: *i64, v: i64) {
+    if (v == 0) { return 0; }
+    var n = x[0];
+    var carry = v;
+    var i = 0;
+    while (carry > 0 && i < n) {
+        let cur = x[1 + i] + carry;
+        x[1 + i] = cur & 4294967295;
+        carry = ushr64(cur, 32).trunc_i64();
+        i = i + 1;
+    }
+    while (carry > 0) {
+        if (n < FP_LIMBS) {
+            x[1 + n] = carry & 4294967295;
+            n = n + 1;
+            carry = ushr64(carry, 32).trunc_i64();
+        } else {
+            carry = 0;
+        }
+    }
+    x[0] = n;
+    return 0;
+}
+
+unsafe fn fp_bi_mul_pow10(x: *i64, count: i64) {
+    var left = count;
+    while (left >= 9) {
+        fp_bi_mul_small(x, 1000000000);
+        left = left - 9;
+    }
+    if (left > 0) {
+        var f = 1;
+        var k = 0;
+        while (k < left) { f = f * 10; k = k + 1; }
+        fp_bi_mul_small(x, f);
+    }
+    return 0;
+}
+
+// x = x << bits. Callers guarantee the mathematical bound fits FP_LIMBS.
+unsafe fn fp_bi_shl(x: *i64, bits: i64) {
+    if (bits <= 0 || x[0] == 0) { return 0; }
+    let ws = bits / 32;
+    let rem = bits % 32;
+    var n = x[0];
+    if (ws > 0) {
+        var i = n;
+        while (i > 0) {
+            if (i - 1 + ws < FP_LIMBS) { x[1 + i - 1 + ws] = x[1 + i - 1]; }
+            i = i - 1;
+        }
+        var k = 0;
+        while (k < ws) { x[1 + k] = 0; k = k + 1; }
+        n = n + ws;
+    }
+    if (rem > 0) {
+        var carry = 0;
+        var i = 0;
+        while (i < n) {
+            let cur = (x[1 + i] << rem) | carry;
+            x[1 + i] = cur & 4294967295;
+            carry = ushr64(cur, 32).trunc_i64();
+            i = i + 1;
+        }
+        if (carry > 0 && n < FP_LIMBS) {
+            x[1 + n] = carry;
+            n = n + 1;
+        }
+    }
+    if (n > FP_LIMBS) { n = FP_LIMBS; }
+    x[0] = n;
+    fp_bi_trim(x);
+    return 0;
+}
+
+unsafe fn fp_bi_shr1(x: *i64) {
+    let n = x[0];
+    var carry = 0;
+    var i = n;
+    while (i > 0) {
+        let v = x[i];
+        x[i] = ushr64(v, 1).trunc_i64() | (carry << 31);
+        carry = v & 1;
+        i = i - 1;
+    }
+    fp_bi_trim(x);
+    return 0;
+}
+
+unsafe fn fp_bi_cmp(a: *i64, b: *i64) i64 {
+    let na = a[0];
+    let nb = b[0];
+    if (na < nb) { return 0 - 1; }
+    if (na > nb) { return 1; }
+    var i = na;
+    while (i > 0) {
+        let av = a[i];
+        let bv = b[i];
+        if (av < bv) { return 0 - 1; }
+        if (av > bv) { return 1; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// a = a - b, requiring a >= b.
+unsafe fn fp_bi_sub(a: *i64, b: *i64) {
+    let na = a[0];
+    let nb = b[0];
+    var borrow = 0;
+    var i = 0;
+    while (i < na) {
+        var bv = 0;
+        if (i < nb) { bv = b[i + 1]; }
+        var cur = a[1 + i] - borrow - bv;
+        if (cur < 0) {
+            cur = cur + 4294967296;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        a[1 + i] = cur;
+        i = i + 1;
+    }
+    fp_bi_trim(a);
+    return 0;
+}
+
+unsafe fn fp_bi_bits(x: *i64) i64 {
+    let n = x[0];
+    if (n == 0) { return 0; }
+    let top = x[n];
+    var b = 0;
+    var t = top;
+    while (t > 0) { b = b + 1; t = t >> 1; }
+    return (n - 1) * 32 + b;
+}
+
+unsafe fn fp_bi_from_digits(dst: *i64, digits: *i64, count: i64) {
+    fp_bi_zero(dst);
+    var i = 0;
+    while (i < count) {
+        fp_bi_mul_small(dst, 10);
+        fp_bi_add_small(dst, digits[i]);
+        i = i + 1;
+    }
+    return 0;
+}
+
+
+unsafe fn fp_bi_set_u128(x: *i64, hi: u64, lo: u64) {
+    x[0] = 4;
+    x[1] = (lo & 4294967295).trunc_i64();
+    x[2] = ushr64(lo, 32).trunc_i64();
+    x[3] = (hi & 4294967295).trunc_i64();
+    x[4] = ushr64(hi, 32).trunc_i64();
+    fp_bi_trim(x);
+    return 0;
+}
+
+unsafe fn fp_bi_add(a: *i64, b: *i64) {
+    let na = a[0];
+    let nb = b[0];
+    var n = na;
+    if (nb > n) { n = nb; }
+    var carry = 0;
+    var i = 0;
+    while (i < n) {
+        var av = 0;
+        if (i < na) { av = a[1 + i]; }
+        var bv = 0;
+        if (i < nb) { bv = b[1 + i]; }
+        let cur = av + bv + carry;
+        a[1 + i] = cur & 4294967295;
+        carry = ushr64(cur, 32).trunc_i64();
+        i = i + 1;
+    }
+    while (carry > 0 && n < FP_LIMBS) {
+        a[1 + n] = carry & 4294967295;
+        n = n + 1;
+        carry = ushr64(carry, 32).trunc_i64();
+    }
+    a[0] = n;
+    return 0;
+}
+
+// x = x >> bits (logical, discarding low bits).
+unsafe fn fp_bi_shr_bits(x: *i64, bits: i64) {
+    if (bits <= 0 || x[0] == 0) { return 0; }
+    let ws = bits / 32;
+    let rem = bits % 32;
+    let n = x[0];
+    if (ws >= n) { x[0] = 0; return 0; }
+    let m = n - ws;
+    var i = 0;
+    while (i < m) {
+        let lo = ushr64(x[1 + i + ws], rem).trunc_i64();
+        var v = lo;
+        if (rem > 0 && i + ws + 1 < n) {
+            v = v | ((x[1 + i + ws + 1] << (32 - rem)) & 4294967295);
+        }
+        x[1 + i] = v;
+        i = i + 1;
+    }
+    x[0] = m;
+    fp_bi_trim(x);
+    return 0;
+}
+
+unsafe fn fp_bi_get_bit(x: *i64, idx: i64) i64 {
+    if (idx < 0) { return 0; }
+    let limb = idx / 32;
+    if (limb >= x[0]) { return 0; }
+    let bit = idx % 32;
+    return ushr64(x[1 + limb], bit).trunc_i64() & 1;
+}
+
+// Nonzero when any bit at index < bits is set.
+unsafe fn fp_bi_any_below(x: *i64, bits: i64) i64 {
+    if (bits <= 0 || x[0] == 0) { return 0; }
+    let full = bits / 32;
+    let rem = bits % 32;
+    let n = x[0];
+    var i = 0;
+    while (i < full && i < n) {
+        if (x[1 + i] != 0) { return 1; }
+        i = i + 1;
+    }
+    if (rem > 0 && full < n) {
+        let mask = (1 << rem) - 1;
+        if ((x[1 + full] & mask) != 0) { return 1; }
+    }
+    return 0;
+}
+
+unsafe fn fp_bi_low_u64(x: *i64) u64 {
+    var v: u64 = 0;
+    if (x[0] >= 1) { v = x[1].trunc_u64(); }
+    if (x[0] >= 2) { v = v + x[2].trunc_u64() * 4294967296; }
+    return v;
+}

@@ -22,6 +22,8 @@ set "safety="
 set "listed_flags="
 set "listed_paths="
 set "stack="
+set "use_llvm="
+set "llvm_o=-O0"
 shift /1
 shift /1
 :options
@@ -37,6 +39,10 @@ if defined cabi if /i "%~1"=="--backend=native" goto abi_native
 if defined cabi if /i "%~1"=="--target=windows-x86_64" goto abi_target
 if /i "%~1"=="--module-source" goto module_source
 if defined cabi goto usage
+if /i "%~1"=="--backend=llvm" goto backend_llvm
+if /i "%~1"=="--backend=native" goto backend_native
+if /i "%~1"=="--backend" goto backend_value
+if /i "%~1"=="--target=windows-x86_64" goto target_ok
 if /i "%~1"=="--stack-guard" goto guard
 if /i "%~1"=="--stack" goto stack
 goto usage
@@ -60,6 +66,32 @@ shift /1
 goto options
 :opt
 set "flags=%flags% --opt"
+set "llvm_o=-O2"
+shift /1
+goto options
+:backend_llvm
+set "use_llvm=1"
+shift /1
+goto options
+:backend_native
+set "use_llvm="
+shift /1
+goto options
+:backend_value
+if /i "%~2"=="llvm" goto backend_value_llvm
+if /i "%~2"=="native" goto backend_value_native
+goto usage
+:backend_value_llvm
+set "use_llvm=1"
+shift /1
+shift /1
+goto options
+:backend_value_native
+set "use_llvm="
+shift /1
+shift /1
+goto options
+:target_ok
 shift /1
 goto options
 :safe
@@ -157,6 +189,7 @@ set "tools=%cache%\%generation%\"
 if not exist "%tools%zincar1.exe" goto missing
 if defined cabi goto cabi_emit
 if defined checking goto check_selected
+if defined use_llvm goto llvm_emit
 if not exist "%tools%zincar-as.exe" goto missing
 if defined report goto report
 set "receipt="
@@ -177,6 +210,30 @@ exit /b %errorlevel%
 :cabi_emit
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 %abimode% "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" --c-abi %flags% %listed_flags%
 exit /b %errorlevel%
+:llvm_emit
+set "tmp=%out%.%RANDOM%-%RANDOM%"
+if exist "%tmp%.ll" exit /b 1
+if exist "%tmp%.exe" exit /b 1
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=llvm "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %flags% %listed_flags% >"%tmp%.ll"
+if not "%errorlevel%"=="0" goto failed_llvm
+set "clang="
+if exist "%ProgramFiles%\LLVM\bin\clang.exe" set "clang=%ProgramFiles%\LLVM\bin\clang.exe"
+if not defined clang for %%C in (clang.exe) do if not "%%~$PATH:C"=="" set "clang=%%~$PATH:C"
+if defined clang goto llvm_have_clang
+echo zincar: --backend=llvm requires clang on PATH or in Program Files\LLVM\bin 1>&2
+goto failed_llvm
+:llvm_have_clang
+"%clang%" --target=x86_64-pc-windows-msvc -fuse-ld=lld -Wno-override-module %llvm_o% "%tmp%.ll" -o "%tmp%.exe"
+if not "%errorlevel%"=="0" goto failed_llvm
+move /y "%tmp%.exe" "%out%" >nul
+if not "%errorlevel%"=="0" goto failed_llvm
+if exist "%tmp%.ll" del "%tmp%.ll"
+if exist "%tmp%.exe" del "%tmp%.exe"
+exit /b 0
+:failed_llvm
+if exist "%tmp%.ll" del "%tmp%.ll"
+if exist "%tmp%.exe" del "%tmp%.exe"
+exit /b 1
 :compile
 rem cmd.exe redirection is binary. Never publish a partial PE on failure.
 set "tmp=%out%.%RANDOM%-%RANDOM%"
@@ -247,7 +304,7 @@ exit /b 2
 echo Usage: zincar.cmd run [--native] source.zcr [--opt] [--safe^|--raw] -- [script args...]
 echo Usage: zincar.cmd stack-report source.zcr [--opt] [--safe^|--raw] [--stack NMiB or compiler or auto]
 echo Usage: zincar.cmd check source.zcr [--opt] [--safe^|--raw] [--module-source PATH ...]
-echo Usage: zincar.cmd build source.zcr [--module-source PATH ...] [-o program.exe] [--opt] [--safe^|--raw] [--stack-guard] [--stack NMiB or compiler or auto]
+echo Usage: zincar.cmd build source.zcr [--module-source PATH ...] [-o program.exe] [--backend native or llvm] [--target=windows-x86_64] [--opt] [--safe^|--raw] [--stack-guard] [--stack NMiB or compiler or auto]
 echo Usage: zincar.cmd emit-c-abi source.zcr [--backend native or llvm] [--opt] [--safe^|--raw]
 echo        --safe / --raw  checked subset ^(default^) / raw mode; mutually exclusive
 echo        -h, --help  show this help without building

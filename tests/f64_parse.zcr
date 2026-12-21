@@ -1,0 +1,212 @@
+// f64_parse.zcr — exact binary64 decimal parsing suite (bit-pattern API).
+//
+// Covers special values, signed zero, exact decimal vectors verified against
+// an independent offline rational oracle, long digit strings, tie-to-even and
+// overflow/underflow boundaries, malformed-input offsets, API aliases and
+// round-trip with the binary64 formatting kernel.
+
+use f64_parse
+use f64_format
+include "lib/suite.zcr";
+
+fn fp_ub(v: i64) u64 { return v.trunc_u64(); }
+
+fn fp_ok(s: scoped []u8, want: u64) bool {
+    match (f64_parse::parse_bits(s)) {
+        case Value(v) { return v == want; }
+        case Invalid(_) { return false; }
+    }
+    return false;
+}
+
+fn fp_alias(s: scoped []u8, want: u64) bool {
+    match (f64_parse::f64_parse_bits(s)) {
+        case Value(v) { return v == want; }
+        case Invalid(_) { return false; }
+    }
+    return false;
+}
+
+fn fp_bad(s: scoped []u8, at: i64) bool {
+    match (f64_parse::parse_bits(s)) {
+        case Value(_) { return false; }
+        case Invalid(got) { return got == at; }
+    }
+    return false;
+}
+
+fn fp_buf_ok(buf: []mut u8, n: i64, want: u64) bool {
+    match (f64_parse::parse_bits(buf[0..n])) {
+        case Value(v) { return v == want; }
+        case Invalid(_) { return false; }
+    }
+    return false;
+}
+
+fn fp_roundtrip(bv: u64) bool {
+    var buf: [25]u8 = [];
+    let view = view_mut(buf);
+    let n = f64_format::format_bits(bv, view);
+    if (n <= 0) { return false; }
+    match (f64_parse::parse_bits(view[0..n])) {
+        case Value(v) { return v == bv; }
+        case Invalid(_) { return false; }
+    }
+    return false;
+}
+
+fn main(hp, sp) i64 {
+    let st = alloc(16);
+    tst_reset(st);
+    var ok = 1;
+
+    tst_out("[1/5] special values, signed zero and API surface\n");
+    ok = 1;
+    if (f64_parse::MAX_SIGNIFICANT_DIGITS != 1000) { ok = 0; }
+    if (f64_parse::QNAN != 0x7ff8000000000000) { ok = 0; }
+    if (f64_parse::POSITIVE_INFINITY != 0x7ff0000000000000) { ok = 0; }
+    if (!fp_ok("0", fp_ub(0))) { ok = 0; }
+    if (!fp_ok("-0", fp_ub(0 - 9223372036854775807 - 1))) { ok = 0; }
+    if (!fp_ok("+0", fp_ub(0))) { ok = 0; }
+    if (!fp_ok("0e999999999999999999", fp_ub(0))) { ok = 0; }
+    if (!fp_ok("-0e-999999999999999999", fp_ub(0 - 9223372036854775807 - 1))) { ok = 0; }
+    if (!fp_ok("inf", fp_ub(9218868437227405312))) { ok = 0; }
+    if (!fp_ok("-inf", fp_ub(0 - 4503599627370496))) { ok = 0; }
+    if (!fp_ok("+INF", fp_ub(9218868437227405312))) { ok = 0; }
+    if (!fp_ok("Infinity", fp_ub(9218868437227405312))) { ok = 0; }
+    if (!fp_ok("-INFINITY", fp_ub(0 - 4503599627370496))) { ok = 0; }
+    if (!fp_ok("nan", fp_ub(9221120237041090560))) { ok = 0; }
+    if (!fp_ok("-nan", fp_ub(0 - 2251799813685248))) { ok = 0; }
+    if (!fp_ok("NaN", fp_ub(9221120237041090560))) { ok = 0; }
+    if (!fp_alias("1", fp_ub(4607182418800017408))) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "infinity/NaN spellings, signed zero, constants and alias"); }
+    else { tst_bad(st, "special values or API surface differ"); }
+
+    tst_out("[2/5] exact decimal vectors and rounding boundaries\n");
+    ok = 1;
+    if (!fp_ok("1", fp_ub(4607182418800017408))) { ok = 0; }
+    if (!fp_ok("-1", fp_ub(-4616189618054758400))) { ok = 0; }
+    if (!fp_ok("0.1", fp_ub(4591870180066957722))) { ok = 0; }
+    if (!fp_ok("0.2", fp_ub(4596373779694328218))) { ok = 0; }
+    if (!fp_ok("1.5", fp_ub(4609434218613702656))) { ok = 0; }
+    if (!fp_ok("-2.5", fp_ub(-4610560118520545280))) { ok = 0; }
+    if (!fp_ok(".5", fp_ub(4602678819172646912))) { ok = 0; }
+    if (!fp_ok("5.", fp_ub(4617315517961601024))) { ok = 0; }
+    if (!fp_ok("000001.500000", fp_ub(4609434218613702656))) { ok = 0; }
+    if (!fp_ok("1e-5", fp_ub(4532020583610935537))) { ok = 0; }
+    if (!fp_ok("1E+16", fp_ub(4846369599423283200))) { ok = 0; }
+    if (!fp_ok("1e308", fp_ub(9214871658872686752))) { ok = 0; }
+    if (!fp_ok("1e309", fp_ub(9218868437227405312))) { ok = 0; }
+    if (!fp_ok("-1e309", fp_ub(-4503599627370496))) { ok = 0; }
+    if (!fp_ok("2.2250738585072014e-308", fp_ub(4503599627370496))) { ok = 0; }
+    if (!fp_ok("2.2250738585072011e-308", fp_ub(4503599627370495))) { ok = 0; }
+    if (!fp_ok("5e-324", fp_ub(1))) { ok = 0; }
+    if (!fp_ok("-5e-324", fp_ub(0 - 9223372036854775807))) { ok = 0; }
+    if (!fp_ok("2.4703282292062327e-324", fp_ub(0))) { ok = 0; }
+    if (!fp_ok("2.4703282292062328e-324", fp_ub(1))) { ok = 0; }
+    if (!fp_ok("1.7976931348623157e308", fp_ub(9218868437227405311))) { ok = 0; }
+    if (!fp_ok("1.7976931348623158e308", fp_ub(9218868437227405311))) { ok = 0; }
+    if (!fp_ok("1.797693134862315807937289714053034150799e308", fp_ub(9218868437227405311))) { ok = 0; }
+    if (!fp_ok("1.797693134862315807937289714053034150800e308", fp_ub(9218868437227405312))) { ok = 0; }
+    if (!fp_ok("1.00000000000000011102230246251565404236316680908203125", fp_ub(4607182418800017408))) { ok = 0; }
+    if (!fp_ok("1.000000000000000111022302462515654042363166809082031251", fp_ub(4607182418800017409))) { ok = 0; }
+    if (!fp_ok("9007199254740992", fp_ub(4845873199050653696))) { ok = 0; }
+    if (!fp_ok("9007199254740993", fp_ub(4845873199050653696))) { ok = 0; }
+    if (!fp_ok("18446744073709551616", fp_ub(4895412794951729152))) { ok = 0; }
+    if (!fp_ok("123456.78901234567", fp_ub(4683220299151009997))) { ok = 0; }
+    if (!fp_ok("-123456.78901234567", fp_ub(-4540151737703765811))) { ok = 0; }
+    if (!fp_ok("4.9406564584124654e-324", fp_ub(1))) { ok = 0; }
+    if (!fp_ok("7e-324", fp_ub(1))) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "normal, subnormal, overflow, underflow and tie boundaries"); }
+    else { tst_bad(st, "decimal vector mismatch"); }
+
+    tst_out("[3/5] long digit strings and sticky tie handling\n");
+    ok = 1;
+    // Exact decimal of the midpoint 1 + 2^-53, with trailing zeros and then
+    // beyond the retained budget: ties even at the midpoint, but a nonzero far
+    // digit makes the value strictly larger and rounds up.
+    var digits: [1200]u8 = [];
+    let mid = "1.00000000000000011102230246251565404236316680908203125";
+    var i = 0;
+    while (i < 1100) { digits[i] = 48; i = i + 1; }
+    i = 0;
+    while (i < len(mid)) { digits[i] = mid[i]; i = i + 1; }
+    let dv = view_mut(digits);
+    if (!fp_buf_ok(dv, len(mid), fp_ub(4607182418800017408))) { ok = 0; }
+    while (i < 1100) { digits[i] = 48; i = i + 1; }
+    if (!fp_buf_ok(dv, 1100, fp_ub(4607182418800017408))) { ok = 0; }
+    digits[1100] = 49;
+    if (!fp_buf_ok(dv, 1101, fp_ub(4607182418800017409))) { ok = 0; }
+    // 1 followed by 1000 zeros times 10^-1000 is exactly 1.
+    digits[0] = 49;
+    i = 1;
+    while (i < 1100) { digits[i] = 48; i = i + 1; }
+    digits[1100] = 101;  // 'e'
+    digits[1101] = 45;   // '-'
+    digits[1102] = 49;
+    digits[1103] = 48;
+    digits[1104] = 57;
+    digits[1105] = 57;
+    if (!fp_buf_ok(dv, 1106, fp_ub(4607182418800017408))) { ok = 0; }
+    if (!fp_ok("00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001", fp_ub(4607182418800017408))) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "1000-digit prefix, long exponent and sticky midpoint"); }
+    else { tst_bad(st, "long-input handling differs"); }
+
+    tst_out("[4/5] malformed input offsets\n");
+    ok = 1;
+    if (!fp_bad("", 0)) { ok = 0; }
+    if (!fp_bad("+", 1)) { ok = 0; }
+    if (!fp_bad("-", 1)) { ok = 0; }
+    if (!fp_bad(".", 1)) { ok = 0; }
+    if (!fp_bad("e1", 0)) { ok = 0; }
+    if (!fp_bad("1e", 2)) { ok = 0; }
+    if (!fp_bad("1e+", 3)) { ok = 0; }
+    if (!fp_bad("1e-", 3)) { ok = 0; }
+    if (!fp_bad("1.2.3", 3)) { ok = 0; }
+    if (!fp_bad("1 ", 1)) { ok = 0; }
+    if (!fp_bad(" 1", 0)) { ok = 0; }
+    if (!fp_bad("1x", 1)) { ok = 0; }
+    if (!fp_bad("in", 2)) { ok = 0; }
+    if (!fp_bad("infx", 3)) { ok = 0; }
+    if (!fp_bad("infin", 5)) { ok = 0; }
+    if (!fp_bad("infinite", 7)) { ok = 0; }
+    if (!fp_bad("infinityx", 8)) { ok = 0; }
+    if (!fp_bad("na", 2)) { ok = 0; }
+    if (!fp_bad("nanx", 3)) { ok = 0; }
+    if (!fp_bad("nan()", 3)) { ok = 0; }
+    if (!fp_bad("1\0", 1)) { ok = 0; }
+    if (!fp_bad("1_0", 1)) { ok = 0; }
+    if (!fp_bad("0x1p0", 1)) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "syntax wins over missing digits with exact byte offsets"); }
+    else { tst_bad(st, "invalid offset mismatch"); }
+
+    tst_out("[5/5] round-trip with f64_format\n");
+    ok = 1;
+    var round_bits: [14]u64 = [
+        1, 2, 3, 4503599627370495, 4503599627370496,
+        4607182418800017408, 4607182418800017409,
+        9218868437227405311, 4611686018427387904,
+        4599676419421066581, fp_ub(-4616189618054758400),
+        9218868437227405312, fp_ub(-4503599627370496), 0];
+    var ri = 0;
+    while (ri < 14) {
+        if (!fp_roundtrip(round_bits[ri])) { ok = 0; }
+        ri = ri + 1;
+    }
+    // Deterministic pseudo-random bit patterns (LCG; no host float use).
+    var state: u64 = 88172645463325252;
+    var count = 0;
+    while (count < 120) {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        let bv = state;
+        let expraw = (bv.trunc_i64() >> 52) & 2047;
+        if (expraw != 2047) {
+            if (!fp_roundtrip(bv)) { ok = 0; }
+        }
+        count = count + 1;
+    }
+    if (ok != 0) { tst_ok(st, "shortest decimal round-trips for boundaries and LCG samples"); }
+    else { tst_bad(st, "format/parse round-trip differs"); }
+
+    return tst_summary(st, "F64PARSE");
+}
