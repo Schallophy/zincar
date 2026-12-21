@@ -79,7 +79,7 @@ fn arm_scan(g, src, n, emit) {
     put64(g + 40, 0);
     put64(g + 88, 1);
     while (i < n) {
-        let e = find_nl(src, i, n);
+        let e = as_find_nl(src, i, n);
         var p = src + i;
         let l0 = rtrim(p, e - i);
         let ws = skip_ws(p, l0);
@@ -133,7 +133,7 @@ fn arm_scan(g, src, n, emit) {
                     put64(g + 336, kind);
                     if (emit == 0) {
                         self::arm_record(g, name, nn,
-                            0 - (self::ARM_BASE + self::ARM_HDR + b2(kind == 2, ro_len, data_len)), kind);
+                            0 - (self::ARM_BASE + self::ARM_HDR + as_b2(kind == 2, ro_len, data_len)), kind);
                     }
                 }
             } else if (mode == 1) {
@@ -163,7 +163,7 @@ fn arm_scan(g, src, n, emit) {
     var data_off = ro_base;
     if (G_TGT(g) == 4) {
         let has = G_HASGV(g) != 0;
-        let text_end = self::arm_elf_text_end(g, code_len, b2(has, ro_len, data_len));
+        let text_end = self::arm_elf_text_end(g, code_len, as_b2(has, ro_len, data_len));
         if (has) {
             data_off = self::arm_elf_data_start(g, text_end);
             self::arm_elf_add(g, data_off, data_len);
@@ -181,7 +181,7 @@ fn arm_scan(g, src, n, emit) {
         if (get64(slot + 24) != 0) {
             let a = get64(slot + 16);
             if (a < 0) {
-                let section = b2(get64(slot + 24) == 2, ro_base, data_off);
+                let section = as_b2(get64(slot + 24) == 2, ro_base, data_off);
                 put64(slot + 16, (0 - a - self::ARM_HDR) + section);
             }
         }
@@ -199,7 +199,7 @@ fn arm_pass2(g, src, n) {
     put64(g + 40, 0);
     put64(g + 88, 1);
     while (i < n) {
-        let e = find_nl(src, i, n);
+        let e = as_find_nl(src, i, n);
         var p = src + i;
         let l0 = rtrim(p, e - i);
         let ws = skip_ws(p, l0);
@@ -279,11 +279,11 @@ fn arm_sig(g, sig_off, nslots, text_filesize, out) {
     return 0;
 }
 
-fn arm_map_page(g) { return b2(get64(g + 144) == 4, 65536, self::ARM_PAGE); }
+fn arm_map_page(g) { return as_b2(get64(g + 144) == 4, 65536, self::ARM_PAGE); }
 
 fn arm_hdr(g) {
-    if (get64(g + 144) == 4) { return 176 + b2(G_HASGV(g) != 0, 56, 0); }
-    return self::ARM_HDR + b2(G_HASGV(g) != 0, 72, 0);
+    if (get64(g + 144) == 4) { return 176 + as_b2(G_HASGV(g) != 0, 56, 0); }
+    return self::ARM_HDR + as_b2(G_HASGV(g) != 0, 72, 0);
 }
 
 fn arm_macho_add(g, offset, width) {
@@ -313,7 +313,7 @@ fn arm_macho_reserve(g, data_off, dlen, minimum_link) {
     let sig_off = self::arm_macho_sig_offset(g, worst_link);
     let nslots = (sig_off + self::ARM_PAGE - 1) / self::ARM_PAGE;
     let extent = self::arm_macho_add(g, sig_off, 20 + 96 + 32 * nslots);
-    return b2(body > extent, body, extent);
+    return as_b2(body > extent, body, extent);
 }
 
 fn arm_build(g, entry_off, out) {
@@ -325,7 +325,7 @@ fn arm_build(g, entry_off, out) {
     let has = G_HASGV(g);
     let hdr = self::arm_hdr(g);
     let code_limit = self::arm_macho_add(g, hdr, clen);
-    var text_filesize = self::arm_macho_align(g, self::arm_macho_add(g, code_limit, b2(has != 0, rlen, dlen)));
+    var text_filesize = self::arm_macho_align(g, self::arm_macho_add(g, code_limit, as_b2(has != 0, rlen, dlen)));
     var data_off = code_limit;
     var data_filesize = 0;
     var data_vmsize = 0;
@@ -366,8 +366,8 @@ fn arm_build(g, entry_off, out) {
     put32(img + 4, self::ARM_UUID);
     put32(img + 8, 0);
     put32(img + 12, 2);
-    put32(img + 16, 16 + b2(has != 0, 1, 0));
-    put32(img + 20, 664 + b2(has != 0, 72, 0));
+    put32(img + 16, 16 + as_b2(has != 0, 1, 0));
+    put32(img + 20, 664 + as_b2(has != 0, 72, 0));
     put32(img + 24, self::ARM_FLAGS);
     put32(img + 28, 0);
 
@@ -400,7 +400,7 @@ fn arm_build(g, entry_off, out) {
     put8(img + 194, 84); put8(img + 195, 69);
     put8(img + 196, 88); put8(img + 197, 84);
     put64(img + 208, self::ARM_BASE + hdr);
-    put64(img + 216, clen + b2(has != 0, rlen, dlen));
+    put64(img + 216, clen + as_b2(has != 0, rlen, dlen));
     put32(img + 224, hdr);
     put32(img + 228, 0);
     put32(img + 232, 0); put32(img + 236, 0);
@@ -491,7 +491,7 @@ fn arm_build(g, entry_off, out) {
     put32(fix + 8, 52);    // imports_offset: room for up to four segments
     put32(fix + 12, 52);   // symbols_offset
     put32(fix + 20, 1);    // DYLD_CHAINED_IMPORT
-    put32(fix + 32, 3 + b2(has != 0, 1, 0));  // each seg_info_offset is zero
+    put32(fix + 32, 3 + as_b2(has != 0, 1, 0));  // each seg_info_offset is zero
     self::arm_sig(g, sig_off, nslots, link_off, out);
     return total;
 }
@@ -507,10 +507,10 @@ fn arm_elf(g, entry) {
     let hdr = self::arm_hdr(g);
     let has = G_HASGV(g) != 0;
     let page = self::arm_map_page(g);
-    let text_end = self::arm_elf_text_end(g, G_TLEN(g), b2(has, A_ROLEN(g), A_DLEN(g)));
+    let text_end = self::arm_elf_text_end(g, G_TLEN(g), as_b2(has, A_ROLEN(g), A_DLEN(g)));
     var data_off = text_end;
     if (has) { data_off = get64(g + self::ARM_ELF_DATA_OFFSET); }
-    let size = asm_image_end(g, data_off, b2(has, A_DLEN(g), 0));
+    let size = asm_image_end(g, data_off, as_b2(has, A_DLEN(g), 0));
     zcr_memset(img, 0, hdr);
     put32(img, 0x464c457f); put32(img + 4, 0x00010102);
     put16(img + 16, 2); put16(img + 18, 183); put32(img + 20, 1);
@@ -557,7 +557,7 @@ pub fn arm_assemble(file, report, companion, budget, target) {
     let hdr = self::arm_hdr(g);
     let clen = G_TLEN(g);
     let dlen = A_DLEN(g);
-    let tail = b2(has, A_ROLEN(g), dlen);
+    let tail = as_b2(has, A_ROLEN(g), dlen);
     var data_off = 0;
     var cap = 0;
     if (target == 4) {
@@ -572,7 +572,7 @@ pub fn arm_assemble(file, report, companion, budget, target) {
     } else {
         let end = self::arm_macho_add(g, self::arm_macho_add(g, hdr, clen), tail);
         let link_min = self::arm_macho_align(g, end);
-        data_off = b2(has, link_min, hdr + clen);
+        data_off = as_b2(has, link_min, hdr + clen);
         cap = self::arm_macho_reserve(g, data_off, dlen, link_min);
     }
     // Fresh anonymous pages are zero, including data alignment padding.

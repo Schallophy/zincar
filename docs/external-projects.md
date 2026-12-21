@@ -89,7 +89,10 @@ The older quoted `import "std:io";` form remains compatible during migration,
 but new code and examples use `use std.io`. A quoted relative path such as
 `import "std.io";` still names a local file, not a standard module. The
 launchers take the root from the checkout or kit; direct `zincar1` callers must
-supply an absolute `--stdlib-root`. Option and Result carrier declarations are checked once, including when the
+supply an absolute `--stdlib-root`, or `--embedded-std` to use a toolchain's
+compiled-in read-only source table. The Linux single-binary native driver
+enables the embedded table by default and keeps `--stdlib-root` as the explicit
+filesystem override. Option and Result carrier declarations are checked once, including when the
 same path was also imported ordinarily. A relative lookalike alone is only an ordinary nominal enum.
 A build graph containing a logical import bypasses POSIX artifact caching
 until the cache scanner shares this lookup. Other graphs retain caching.

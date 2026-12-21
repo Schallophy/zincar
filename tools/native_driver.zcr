@@ -1,0 +1,601 @@
+// native_driver.zcr — the single-executable Linux x86-64 AOT proof.
+//
+// One image carries the live compiler (main_core), the live assembler
+// (as_core), and this driver. The driver builds an artifact in memory:
+//
+//   fork -> compiler_main(...) -> pipe      (.s text)
+//   fork -> assembler_main(...) via pipes   (ELF image)
+//   write only the requested output
+//
+// No Python, shell, external compiler/assembler file, temp file, cache
+// sidecar, or checkout runtime dependency is used on this path. Standard
+// imports come from the compiler's read-only embedded source table.
+//
+// Entry points are called directly inside forked children of this same
+// executable; argv/startup stack memory is laid out in memory, so no helper
+// is re-entered from disk. Build scripts compile this file with:
+//
+//   ./bin/zincar build tools/native_driver.zcr --raw --stack=1024MiB \
+//       --module-source compiler/stack_model.zcr \
+//       --module-source compiler/stack.zcr -o <zincar>
+
+include "../compiler/main_core.zcr";
+include "../compiler/as_core.zcr";
+include "../lib/proc.zcr";
+include "../lib/source.zcr";
+
+const ND_PATH = 1024;
+const ND_ARG_MAX = 560;
+const ND_MOD_MAX = 512;
+const ND_CHUNK = 65536;
+const ND_FILE_RUN = 493;
+
+// Parsed option state. Allocated once in main's persistent frame.
+const ND_ST_CMD = 0;        // 0 build, 1 check
+const ND_ST_SRC = 8;
+const ND_ST_OUT = 16;
+const ND_ST_OPT = 24;       // bit 0: --opt
+const ND_ST_SAFE = 32;      // 1 unless --raw
+const ND_ST_STDLIB = 40;    // full --stdlib-root=... argument or 0
+const ND_ST_MODS = 48;      // array of --module-source=... strings
+const ND_ST_NMODS = 56;
+const ND_ST_STACK = 64;     // full --stack=... argument or 0
+const ND_ST_GUARD = 72;
+const ND_ST_SIZE = 80;
+
+fn nd_alloc(n) i64 {
+    var p = 0;
+    unsafe { p = sys_mem_alloc(n); }
+    if (p <= 0) { zcr_exit(1); }
+    return p;
+}
+
+fn nd_dup(s) i64 {
+    let n = zcr_strlen(s);
+    let q = nd_alloc(n + 1);
+    zcr_memcpy(q, s, n);
+    put8(q + n, 0);
+    return q;
+}
+
+fn nd_cat(a, b) i64 {
+    let na = zcr_strlen(a);
+    let nb = zcr_strlen(b);
+    let q = nd_alloc(na + nb + 1);
+    zcr_memcpy(q, a, na);
+    zcr_memcpy(q + na, b, nb);
+    put8(q + na + nb, 0);
+    return q;
+}
+
+fn nd_usage(success) i64 {
+    if (success != 0) {
+        zcr_print("usage: zincar build [file] [-o out] [--target=linux-x86_64] [--opt] [--safe|--raw]\n");
+        zcr_print("       zincar check [file] [--target=linux-x86_64] [--safe|--raw] [--opt]\n");
+        zcr_print("       --module-source PATH        register an explicit local module source\n");
+        zcr_print("       --stack=NMiB|compiler|auto   native stack reserve\n");
+        zcr_print("       --stack-guard                bound user program stack use\n");
+        zcr_print("       --stdlib-root=PATH           debug: use filesystem stdlib instead of embedded std\n");
+        return 0;
+    }
+    zcr_eprint("usage: zincar build [file] [-o out] [--target=linux-x86_64] [--opt] [--safe|--raw]\n");
+    zcr_eprint("       zincar check [file] [--target=linux-x86_64] [--safe|--raw] [--opt]\n");
+    zcr_eprint("       --module-source PATH        register an explicit local module source\n");
+    zcr_eprint("       --stack=NMiB|compiler|auto   native stack reserve\n");
+    zcr_eprint("       --stack-guard                bound user program stack use\n");
+    zcr_eprint("       --stdlib-root=PATH           debug: use filesystem stdlib instead of embedded std\n");
+    return 2;
+}
+
+fn nd_fail(msg, path) i64 {
+    zcr_eprint("zincar: ");
+    zcr_eprint(msg);
+    if (path != 0) {
+        zcr_eprint(": ");
+        zcr_eprint(path);
+    }
+    zcr_eprint("\n");
+    return 1;
+}
+
+fn nd_bad(msg, path) i64 {
+    zcr_eprint("zincar: ");
+    zcr_eprint(msg);
+    if (path != 0) {
+        zcr_eprint(": ");
+        zcr_eprint(path);
+    }
+    zcr_eprint("\n");
+    return 2;
+}
+
+// Growable capture buffer: [base, len, cap], allocated in the caller's frame.
+fn nd_buf_init(b) i64 {
+    put64(b, 0);
+    put64(b + 8, 0);
+    put64(b + 16, 0);
+    return 0;
+}
+
+fn nd_buf_free(b) i64 {
+    let p = get64(b);
+    if (p != 0) {
+        unsafe { sys_mem_free(p, get64(b + 16)); }
+    }
+    put64(b, 0);
+    put64(b + 8, 0);
+    put64(b + 16, 0);
+    return 0;
+}
+
+fn nd_buf_reserve(b, need) i64 {
+    var cap = get64(b + 16);
+    if (need <= cap) { return 0; }
+    var next = cap;
+    if (next < 4096) { next = 4096; }
+    while (next < need) {
+        if (next > 4611686018427387903) { return 1; }
+        next = next * 2;
+    }
+    let fresh = nd_alloc(next);
+    if (cap != 0) {
+        zcr_memcpy(fresh, get64(b), get64(b + 8));
+        unsafe { sys_mem_free(get64(b), cap); }
+    }
+    put64(b, fresh);
+    put64(b + 16, next);
+    return 0;
+}
+
+fn nd_buf_append(b, src, n) i64 {
+    let len = get64(b + 8);
+    if (nd_buf_reserve(b, len + n) != 0) { return 1; }
+    zcr_memcpy(get64(b) + len, src, n);
+    put64(b + 8, len + n);
+    return 0;
+}
+
+fn nd_write_all(fd, p, n) i64 {
+    var done = 0;
+    while (done < n) {
+        var w = 0;
+        unsafe { w = sys_write(fd, p + done, n - done); }
+        if (w == 0 - 4) { continue; }
+        if (w <= 0) { return 0 - 1; }
+        done = done + w;
+    }
+    return 0;
+}
+
+fn nd_read_pipe(fd, b, keep) i64 {
+    let tmp = alloc(ND_CHUNK);
+    while (1) {
+        var n = 0;
+        unsafe { n = sys_read(fd, tmp, ND_CHUNK); }
+        if (n == 0) { return 0; }
+        if (n == 0 - 4) { continue; }
+        if (n < 0) { return n; }
+        if (keep != 0) {
+            if (nd_buf_append(b, tmp, n) != 0) { return 0 - 5; }
+        }
+    }
+    return 0;
+}
+
+fn nd_int_fd(v) i64 {
+    return v & 4294967295;
+}
+
+fn nd_out_fd(v) i64 {
+    return (v >> 32) & 4294967295;
+}
+
+fn nd_wait(pid) i64 {
+    let st = alloc(8);
+    put64(st, 0);
+    var r = 0;
+    unsafe { r = sys_wait4(pid, st, 0, 0); }
+    if (r < 0) { return 120; }
+    return zcr_wait_code(get64(st));
+}
+
+// Allocate a fresh compiler/assembler header block (same 64 KiB anonymous
+// region the normal _start passes as main's first argument).
+fn nd_header_block() i64 {
+    let h = nd_alloc(65536);
+    zcr_memset(h, 0, 65536);
+    return h;
+}
+
+// Lay out a startup argument block in memory:
+//   [argc][argv0]...[argv argc-1][NULL][NULL envp]
+fn nd_startup_args(av, argc) i64 {
+    let sp = nd_alloc(8 * (argc + 2));
+    put64(sp, argc);
+    var i = 0;
+    while (i < argc) {
+        put64(sp + 8 + i * 8, get64(av + i * 8));
+        i = i + 1;
+    }
+    put64(sp + 8 + argc * 8, 0);
+    put64(sp + 16 + argc * 8, 0);
+    return sp;
+}
+
+fn nd_exec_compiler(av, argc) i64 {
+    let sp = nd_startup_args(av, argc);
+    let h = nd_header_block();
+    return compiler_main(h, sp);
+}
+
+fn nd_exec_assembler() i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, "zincar-as");
+    put64(av + 8, "--stdin");
+    put64(av + 16, "--target=linux-x86_64");
+    let sp = nd_startup_args(av, 3);
+    let h = nd_header_block();
+    return assembler_main(h, sp);
+}
+
+// Run compiler_main in a child with stdout captured into b (when keep != 0).
+// Returns the child's exit code, or 120 for a pipe/wait failure. Compiler
+// diagnostics stay on stderr and are inherited by the driver.
+fn nd_run_compiler(av, argc, b, keep) i64 {
+    let fds = alloc(8);
+    put64(fds, 0);
+    if (sys_pipe(fds) != 0) { return 120; }
+    let rfd = nd_int_fd(get64(fds));
+    let wfd = nd_out_fd(get64(fds));
+    var pid = 0;
+    unsafe { pid = zcr_fork(); }
+    if (pid < 0) {
+        sys_close(rfd);
+        sys_close(wfd);
+        return 120;
+    }
+    if (pid == 0) {
+        sys_close(rfd);
+        sys_dup2(wfd, 1);
+        if (wfd != 1) { sys_close(wfd); }
+        let rc = nd_exec_compiler(av, argc);
+        sys_exit(rc);
+    }
+    sys_close(wfd);
+    let rr = nd_read_pipe(rfd, b, keep);
+    sys_close(rfd);
+    let code = nd_wait(pid);
+    if (code != 0) { return code; }
+    if (rr != 0) { return 120; }
+    return 0;
+}
+
+// Feed assembly text to assembler_main through stdin and capture its ELF
+// stdout. A writer child avoids pipe deadlock while the parent drains the
+// image concurrently. Returns 0 on success, 1 on assembler failure, 120 on
+// process/pipe failure.
+fn nd_run_assembler(src, n, b) i64 {
+    let infds = alloc(8);
+    let outfds = alloc(8);
+    put64(infds, 0);
+    put64(outfds, 0);
+    if (sys_pipe(infds) != 0) { return 120; }
+    if (sys_pipe(outfds) != 0) {
+        sys_close(nd_int_fd(get64(infds)));
+        sys_close(nd_out_fd(get64(infds)));
+        return 120;
+    }
+    let in_r = nd_int_fd(get64(infds));
+    let in_w = nd_out_fd(get64(infds));
+    let out_r = nd_int_fd(get64(outfds));
+    let out_w = nd_out_fd(get64(outfds));
+
+    var wpid = 0;
+    unsafe { wpid = zcr_fork(); }
+    if (wpid < 0) {
+        sys_close(in_r); sys_close(in_w);
+        sys_close(out_r); sys_close(out_w);
+        return 120;
+    }
+    if (wpid == 0) {
+        sys_close(in_r);
+        sys_close(out_r);
+        sys_close(out_w);
+        let rc = nd_write_all(in_w, src, n);
+        sys_close(in_w);
+        if (rc != 0) { sys_exit(121); }
+        sys_exit(0);
+    }
+    sys_close(in_w);
+
+    var apid = 0;
+    unsafe { apid = zcr_fork(); }
+    if (apid < 0) {
+        sys_close(in_r);
+        sys_close(out_r);
+        sys_close(out_w);
+        sys_wait4(wpid, 0, 0, 0);
+        return 120;
+    }
+    if (apid == 0) {
+        sys_close(out_r);
+        sys_dup2(in_r, 0);
+        sys_dup2(out_w, 1);
+        if (in_r != 0) { sys_close(in_r); }
+        if (out_w != 1) { sys_close(out_w); }
+        let rc = nd_exec_assembler();
+        sys_exit(rc);
+    }
+    sys_close(in_r);
+    sys_close(out_w);
+
+    let rr = nd_read_pipe(out_r, b, 1);
+    sys_close(out_r);
+    let acode = nd_wait(apid);
+    let wcode = nd_wait(wpid);
+    if (acode != 0) { return 1; }
+    if (rr != 0 || wcode != 0) { return 120; }
+    return 0;
+}
+
+fn nd_getcwd() i64 {
+    let buf = alloc(ND_PATH);
+    put64(buf, 0);
+    var r = 0;
+    unsafe { r = sys_getcwd(buf, ND_PATH); }
+    if (r != 0) { return 0; }
+    let n = zcr_strlen(buf);
+    let out = nd_alloc(n + 1);
+    zcr_memcpy(out, buf, n + 1);
+    return out;
+}
+
+fn nd_basename(s) i64 {
+    var i = 0;
+    var k = 0;
+    while (get8(s + i) != 0) {
+        if (get8(s + i) == 47) { k = i + 1; }
+        i = i + 1;
+    }
+    return s + k;
+}
+
+fn nd_default_out(src) i64 {
+    let base = nd_basename(src);
+    var n = zcr_strlen(base);
+    if (n >= 4 && zcr_strncmp(base + n - 4, ".zcr", 4) == 0) { n = n - 4; }
+    if (n == 0) { return nd_dup("a.out"); }
+    let out = nd_alloc(n + 1);
+    zcr_memcpy(out, base, n);
+    put8(out + n, 0);
+    return out;
+}
+
+fn nd_same_path(cwd, a, b) i64 {
+    if (cwd == 0 || a == 0 || b == 0) { return 0; }
+    let pa = alloc(SD_PATH);
+    let pb = alloc(SD_PATH);
+    let na = sd_path(pa, cwd, a, 0 - 1, a, zcr_strlen(a));
+    let nb = sd_path(pb, cwd, b, 0 - 1, b, zcr_strlen(b));
+    if (na < 0 || nb < 0 || na != nb) { return 0; }
+    if (zcr_strncmp(pa, pb, na) == 0) { return 1; }
+    return 0;
+}
+
+fn nd_reserve_arg(av, argc, value) i64 {
+    if (argc >= ND_ARG_MAX) { return argc; }
+    put64(av + argc * 8, value);
+    return argc + 1;
+}
+
+fn nd_publish(out, p, n) i64 {
+    if (zcr_strcmp(out, "-") == 0) {
+        if (nd_write_all(1, p, n) != 0) { return nd_fail("cannot write output to stdout", 0); }
+        return 0;
+    }
+    var fd = 0;
+    unsafe { fd = sys_create(out, ND_FILE_RUN); }
+    if (fd < 0) { return nd_fail("cannot create output", out); }
+    let w = nd_write_all(fd, p, n);
+    var c = 0;
+    unsafe { c = sys_close(fd); }
+    if (w != 0 || c < 0) { return nd_fail("cannot write output", out); }
+    var ch = 0;
+    unsafe { ch = sys_chmod(out, ND_FILE_RUN); }
+    if (ch != 0) { return nd_fail("cannot make it executable", out); }
+    return 0;
+}
+
+// Build or check one explicit source. `args` state in opt; cwd is physical.
+fn nd_run(opt, cwd, cwd_arg) i64 {
+    let cmd = get64(opt + ND_ST_CMD);
+    let src = get64(opt + ND_ST_SRC);
+    let out = get64(opt + ND_ST_OUT);
+    let flags = get64(opt + ND_ST_OPT);
+    let safe = get64(opt + ND_ST_SAFE);
+    let stdlib = get64(opt + ND_ST_STDLIB);
+    let mods = get64(opt + ND_ST_MODS);
+    let nmods = get64(opt + ND_ST_NMODS);
+    let stack = get64(opt + ND_ST_STACK);
+    let guard = get64(opt + ND_ST_GUARD);
+
+    // Build the compiler argv.
+    let av = nd_alloc(8 * ND_ARG_MAX);
+    var ac = 0;
+    ac = nd_reserve_arg(av, ac, "zincar");
+    ac = nd_reserve_arg(av, ac, src);
+    ac = nd_reserve_arg(av, ac, "--target=linux-x86_64");
+    ac = nd_reserve_arg(av, ac, cwd_arg);
+    if (cmd == 1) {
+        ac = nd_reserve_arg(av, ac, "--emit=ir");
+    } else {
+        ac = nd_reserve_arg(av, ac, "--emit=elf-asm");
+    }
+    if (stdlib != 0) {
+        ac = nd_reserve_arg(av, ac, stdlib);
+    } else {
+        ac = nd_reserve_arg(av, ac, "--embedded-std");
+    }
+    if (safe != 0) { ac = nd_reserve_arg(av, ac, "--safe"); }
+    if (flags != 0) { ac = nd_reserve_arg(av, ac, "--opt"); }
+    if (stack != 0) { ac = nd_reserve_arg(av, ac, stack); }
+    if (guard != 0) { ac = nd_reserve_arg(av, ac, "--stack-guard"); }
+    var mi = 0;
+    while (mi < nmods) {
+        ac = nd_reserve_arg(av, ac, get64(mods + mi * 8));
+        mi = mi + 1;
+    }
+    if (ac >= ND_ARG_MAX) { return nd_fail("too many compiler arguments", 0); }
+
+    let asmbuf = alloc(24);
+    nd_buf_init(asmbuf);
+    let cc = nd_run_compiler(av, ac, asmbuf, 1);
+    if (cc != 0) {
+        nd_buf_free(asmbuf);
+        if (cmd == 1) { return cc; }
+        zcr_eprint("zincar: compile failed: ");
+        zcr_eprintln(src);
+        return 1;
+    }
+    if (cmd == 1) {
+        nd_buf_free(asmbuf);
+        return 0;
+    }
+
+    let img = alloc(24);
+    nd_buf_init(img);
+    let ar = nd_run_assembler(get64(asmbuf), get64(asmbuf + 8), img);
+    nd_buf_free(asmbuf);
+    if (ar != 0) {
+        nd_buf_free(img);
+        if (ar == 1) { return nd_fail("assemble failed", src); }
+        return nd_fail("assembler process failed", src);
+    }
+    let rc = nd_publish(out, get64(img), get64(img + 8));
+    nd_buf_free(img);
+    return rc;
+}
+
+fn main(h, sp) i64 {
+    let argc = zcr_argc(sp);
+    let opt = nd_alloc(ND_ST_SIZE);
+    zcr_memset(opt, 0, ND_ST_SIZE);
+    let mods = nd_alloc(8 * ND_MOD_MAX);
+    put64(opt + ND_ST_MODS, mods);
+    put64(opt + ND_ST_SAFE, 1);
+
+    var ai = 1;
+    var cmd = 0;
+    if (ai < argc) {
+        let a = zcr_argv(sp, ai);
+        if (zcr_strcmp(a, "-h") == 0 || zcr_strcmp(a, "--help") == 0) {
+            return nd_usage(argc == 2);
+        }
+        if (zcr_strcmp(a, "build") == 0) {
+            cmd = 0;
+            ai = ai + 1;
+        } else if (zcr_strcmp(a, "check") == 0) {
+            cmd = 1;
+            ai = ai + 1;
+        } else if (zcr_strcmp(a, "run") == 0) {
+            return nd_bad("run is not implemented in the Linux x86-64 AOT release driver; build and execute the artifact", 0);
+        }
+    }
+    put64(opt + ND_ST_CMD, cmd);
+
+    var safety_mode = 0;        // 0 default, 1 --safe, 2 --raw
+    var saw_stack = 0;
+    var src = 0;
+    var out = 0;
+    while (ai < argc) {
+        let a = zcr_argv(sp, ai);
+        if (zcr_strcmp(a, "-h") == 0 || zcr_strcmp(a, "--help") == 0) {
+            return nd_usage(1);
+        }
+        if (zcr_strcmp(a, "-o") == 0) {
+            ai = ai + 1;
+            if (ai >= argc) { return nd_usage(0); }
+            out = zcr_argv(sp, ai);
+        } else if (zcr_strcmp(a, "--opt") == 0) {
+            put64(opt + ND_ST_OPT, 1);
+        } else if (zcr_strcmp(a, "--safe") == 0) {
+            if (safety_mode == 2) { return nd_bad("--safe and --raw are mutually exclusive", 0); }
+            safety_mode = 1;
+        } else if (zcr_strcmp(a, "--raw") == 0) {
+            if (safety_mode == 1) { return nd_bad("--safe and --raw are mutually exclusive", 0); }
+            safety_mode = 2;
+        } else if (zcr_strcmp(a, "--target=linux-x86_64") == 0) {
+            // default and only supported host target
+        } else if (zcr_strncmp(a, "--target=", 9) == 0) {
+            return nd_bad("unsupported --target (native release driver supports linux-x86_64)", a + 9);
+        } else if (zcr_strcmp(a, "--module-source") == 0) {
+            ai = ai + 1;
+            if (ai >= argc || get8(zcr_argv(sp, ai)) == 0) { return nd_usage(0); }
+            let n = get64(opt + ND_ST_NMODS);
+            if (n >= ND_MOD_MAX) { return nd_bad("too many --module-source options", 0); }
+            put64(mods + n * 8, nd_cat("--module-source=", zcr_argv(sp, ai)));
+            put64(opt + ND_ST_NMODS, n + 1);
+        } else if (zcr_strncmp(a, "--module-source=", 16) == 0) {
+            if (get8(a + 16) == 0) { return nd_usage(0); }
+            let n = get64(opt + ND_ST_NMODS);
+            if (n >= ND_MOD_MAX) { return nd_bad("too many --module-source options", 0); }
+            put64(mods + n * 8, a);
+            put64(opt + ND_ST_NMODS, n + 1);
+        } else if (zcr_strncmp(a, "--stdlib-root=", 14) == 0) {
+            if (get8(a + 14) == 0) { return nd_usage(0); }
+            put64(opt + ND_ST_STDLIB, a);
+        } else if (zcr_strcmp(a, "--stdlib-root") == 0) {
+            ai = ai + 1;
+            if (ai >= argc || get8(zcr_argv(sp, ai)) == 0) { return nd_usage(0); }
+            put64(opt + ND_ST_STDLIB, nd_cat("--stdlib-root=", zcr_argv(sp, ai)));
+        } else if (zcr_strncmp(a, "--stack=", 8) == 0) {
+            if (saw_stack != 0) { return nd_bad("--stack may be specified only once", 0); }
+            if (get8(a + 8) == 0) { return nd_usage(0); }
+            put64(opt + ND_ST_STACK, a);
+            saw_stack = 1;
+        } else if (zcr_strcmp(a, "--stack-guard") == 0) {
+            put64(opt + ND_ST_GUARD, 1);
+        } else if (zcr_strcmp(a, "--backend=native") == 0) {
+            // accepted for CLI parity
+        } else if (zcr_strcmp(a, "--backend=llvm") == 0) {
+            return nd_bad("--backend=llvm requires external Clang and is outside the single-file native proof", 0);
+        } else if (zcr_strncmp(a, "--backend=", 10) == 0) {
+            return nd_bad("unknown --backend (expected native)", a + 10);
+        } else if (zcr_strncmp(a, "--", 2) == 0) {
+            return nd_usage(0);
+        } else if (src == 0) {
+            src = a;
+        } else {
+            return nd_usage(0);
+        }
+        ai = ai + 1;
+    }
+
+    if (safety_mode == 2) { put64(opt + ND_ST_SAFE, 0); }
+    if (src == 0) { return nd_usage(0); }
+    put64(opt + ND_ST_SRC, src);
+
+    if (out == 0) {
+        out = nd_default_out(src);
+    }
+    put64(opt + ND_ST_OUT, out);
+
+    let cwd = nd_getcwd();
+    if (cwd == 0) { return nd_fail("cannot determine current directory", 0); }
+    let cwd_arg = nd_cat("--source-cwd=", cwd);
+
+    if (cmd == 0 && zcr_strcmp(out, "-") != 0) {
+        if (nd_same_path(cwd, src, out) != 0) {
+            return nd_bad("-o points at the source file itself", out);
+        }
+        var mi = 0;
+        while (mi < get64(opt + ND_ST_NMODS)) {
+            let m = get64(mods + mi * 8) + 16;
+            if (nd_same_path(cwd, m, out) != 0) {
+                return nd_bad("-o points at a listed module source", out);
+            }
+            mi = mi + 1;
+        }
+    }
+    return nd_run(opt, cwd, cwd_arg);
+}

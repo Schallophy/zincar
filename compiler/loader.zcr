@@ -54,9 +54,23 @@
 include "diag.zcr";
 include "../lib/source.zcr";
 include "../lib/sha256.zcr";
+include "stdlib_embedded.zcr";
 
 // Name/path spans, raw source digest, and receipt-recorded flag.
 const LD_REGISTRY_ROW = 72;
+
+// The embedded std: provider uses a checkout-free virtual tree:
+//   @stdlib/lib/<name>.zcr  for configured standard modules
+//   @stdlib/rt/zcr.zcr      for runtime includes reached from them
+// The path stays a normal normalized string in the loader pool, so seen and
+// cycle checks share the existing identity rules.
+const LD_EMBED_PREFIX_LEN = 8;
+
+fn ld_is_embedded(pp, pl) i64 {
+    if (pl < LD_EMBED_PREFIX_LEN) { return 0; }
+    if (zcr_strncmp(pp, "@stdlib/", LD_EMBED_PREFIX_LEN) == 0) { return 1; }
+    return 0;
+}
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -398,7 +412,56 @@ fn ld_use_error(l, pp, line, directive) {
     return 0;
 }
 
-fn ld_import_path(l, pp, dirn, line, directive) {
+fn ld_read_embedded(l, pp, pl) i64 {
+    let got = alloc(8);
+    put64(got, 0);
+    let p = emb_std_lookup(pp + LD_EMBED_PREFIX_LEN, pl - LD_EMBED_PREFIX_LEN, got);
+    if (p == 0) { ld_fail(l, pp, 1, "embedded standard source is unavailable"); }
+    let n = get64(got);
+    let block = ld_raw_alloc(l, pp, n);
+    zcr_memcpy(block + 16, p, n);
+    put64(block, n);
+    return block;
+}
+
+fn ld_embed_std_path(l, name, n) i64 {
+    let len = 12 + n;
+    if (len >= SD_PATH) { ld_fail(l, name, 1, "invalid or too long source path (limit 1 KiB)"); return 0; }
+    let path = alloc(SD_PATH);
+    zcr_memcpy(path, "@stdlib/lib/", 12);
+    zcr_memcpy(path + 12, name, n);
+    put8(path + len, 0);
+    put64(l + 96, ld_pstr(l, path, len));
+    put64(l + 104, len);
+    return 0;
+}
+
+fn ld_embedded_relative(l, pp, pl, dirn, tp, tn, line) i64 {
+    if (tn > 0 && get8(tp) == 47) {
+        ld_path(l, pp, dirn, tp, tn);
+        return 0;
+    }
+    if (dirn < 0 || dirn > pl || dirn + tn >= SD_PATH * 3) {
+        ld_fail(l, pp, line, "invalid or too long source path (limit 1 KiB)");
+        return 0;
+    }
+    let raw = alloc(SD_PATH * 3 + 2);
+    zcr_memcpy(raw, pp, dirn);
+    zcr_memcpy(raw + dirn, tp, tn);
+    let path = alloc(SD_PATH);
+    let len = sd_normalize(path, raw, dirn + tn);
+    if (len == 0 - 2) { ld_fail(l, pp, line, "Path nesting too deep (limit 512 segments)"); return 0; }
+    if (len < 0) { ld_fail(l, pp, line, "invalid or too long source path (limit 1 KiB)"); return 0; }
+    if (ld_is_embedded(path, len) == 0) {
+        ld_fail(l, pp, line, "embedded include escapes the standard source tree");
+        return 0;
+    }
+    put64(l + 96, ld_pstr(l, path, len));
+    put64(l + 104, len);
+    return 0;
+}
+
+fn ld_import_path(l, pp, pl, dirn, line, directive) {
     let tp = get64(l + 96);
     let tn = get64(l + 104);
     if (directive == 4) { return ld_registry_path(l, pp, line, tp, tn); }
@@ -407,16 +470,27 @@ fn ld_import_path(l, pp, dirn, line, directive) {
     else { std = sd_std_name(tp, tn); }
     let root = get64(l + LD_STD_ROOT);
     if (std == 0) {
+        if (ld_is_embedded(pp, pl) != 0) { return ld_embedded_relative(l, pp, pl, dirn, tp, tn, line); }
         ld_path(l, pp, dirn, tp, tn);
         return 0;
     }
     if (std < 0 && directive == 3) { ld_fail(l, pp, line, "unknown standard module in use directive"); }
     if (std < 0 || directive == 1) { ld_fail(l, pp, line, "expected import of std:option or std:result or std:io or std:args or std:lock or std:time or std:json or std:process or std:base64 or std:percent or std:net"); }
-    let path = alloc(SD_PATH);
-    let len = sd_std_path(path, get64(l + 160), root, std, get64(l + LD_WINDOWS));
-    if (len < 0) { ld_fail(l, pp, line, "standard import requires a configured absolute --stdlib-root"); }
-    put64(l + 96, ld_pstr(l, path, len));
-    put64(l + 104, len);
+    if (root != 0) {
+        let path = alloc(SD_PATH);
+        let len = sd_std_path(path, get64(l + 160), root, std, get64(l + LD_WINDOWS));
+        if (len < 0) { ld_fail(l, pp, line, "standard import requires a configured absolute --stdlib-root"); }
+        put64(l + 96, ld_pstr(l, path, len));
+        put64(l + 104, len);
+    } else if (get64(l + LD_EMBEDDED) != 0) {
+        let row = sd_std_record(std);
+        if (row == 0) { ld_fail(l, pp, line, "unknown standard module in use directive"); return 0; }
+        let name = sd_std_file(row);
+        ld_embed_std_path(l, name, zcr_strlen(name));
+    } else {
+        ld_fail(l, pp, line, "standard import requires a configured absolute --stdlib-root");
+        return 0;
+    }
     // Only the canonical Option/Result imports stamp a carrier type identity.
     if (std > 2) { return 0; }
     return std;
@@ -426,7 +500,10 @@ fn ld_import_path(l, pp, dirn, line, directive) {
 // pp is the normalized path (a C string in the pool).
 fn ld_file(l, pp, pl, parent, line, column) {
     let dirn = sd_dir_len(pp, pl);
-    let src = ld_read(l, pp, parent, line, column) + 16;
+    var block = 0;
+    if (ld_is_embedded(pp, pl) != 0) { block = ld_read_embedded(l, pp, pl); }
+    else { block = ld_read(l, pp, parent, line, column); }
+    let src = block + 16;
     let n = get64(src - 16);
 
     ld_receive(l, pp, pl, src, n);
@@ -448,7 +525,7 @@ fn ld_file(l, pp, pl, parent, line, column) {
         if (directive < 0) { ld_use_error(l, pp, ln, directive); }
         if (directive != 0) {
             let tp = get64(l + 96);
-            let std = ld_import_path(l, pp, dirn, ln, directive);
+            let std = ld_import_path(l, pp, pl, dirn, ln, directive);
             let cp = get64(l + 96);
             let cn = get64(l + 104);
             if (directive >= 2) {
@@ -556,6 +633,7 @@ fn ld_init(l, ar) {
     put64(l + LD_WINDOWS, 0);
     put64(l + LD_REGISTRY, 0);
     put64(l + LD_REGISTRY_COUNT, 0);
+    put64(l + LD_EMBEDDED, 0);
     return 0;
 }
 
