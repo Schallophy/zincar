@@ -116,6 +116,34 @@ and `value.checked_u8()` (returning `Option<u8>`) to check a value's range
 before storing it; see the [integer width contract](../spec/v0.md#323-integer-width-contract).
 Integer-to-bool destinations require an explicit comparison such as `n != 0`.
 
+### Typed integer literals
+
+Decimal and hexadecimal integer literals may carry an adjacent scalar type
+suffix: `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, or `u64`.
+
+```zincar
+const MASK = 0xFFFFFFFFFFFFFFFFu64;       // u64 max
+const I64_MIN = -9223372036854775808i64; // i64 minimum
+const SMALL: u8 = 255;                   // optional typed const
+fn values() {
+    let bits = 0x8000000000000000i64;    // signed hex bit pattern: i64::MIN
+    let top = 0xFFFFFFFFFFFFFFFFu64;     // unsigned 64-bit all ones
+}
+```
+
+Unsuffixed literals keep the original i64 range rule. A suffixed literal has
+the suffix's static type and exact 64-bit bits: unsigned suffixes accept
+`0..2^W-1` in decimal or hex; decimal signed suffixes accept the signed range
+with a direct leading `-` for the minimum; hexadecimal signed suffixes spell a
+`W`-bit two's-complement pattern (`0xFFi8` is `-1`). Out-of-range and malformed
+suffixes are rejected, and suffixed literals follow the normal lossless
+conversion matrix at typed destinations rather than contextual re-targeting.
+Module `const` declarations may omit the type (the initializer's static type is
+preserved, including suffix/`u64` types) or write `const NAME: T = expr;`
+with a scalar integer or `bool` annotation. See the
+[lexing rules](../spec/v0.md#1-lexing) and
+[`const` rules](../spec/v0.md#313-const) for the exact contract.
+
 Ordinary `f64` and `f32` scalar values are available across the four-platform
 matrix (Linux x86-64, Intel macOS, macOS arm64 and Windows x86-64) on native
 and LLVM backends, as described in [`spec/f64.md`](../spec/f64.md) and

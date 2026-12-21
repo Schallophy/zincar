@@ -1,0 +1,170 @@
+// Typed integer literal fixture: every suffix width, decimal/hex bounds,
+// signed-bit-pattern hex literals, typed constants and f-string formatting.
+// Exit 42 and print one summary line on success.
+use std.io
+
+const MASK = 0xFFFFFFFFFFFFFFFFu64;
+const HIGH64 = 0x8000000000000000u64;
+const I64_MIN = -9223372036854775808i64;
+const I64_MAX = 9223372036854775807i64;
+const U32_MAX_HEX = 0xFFFFFFFFu32;
+const U8_MAX_CONST: u8 = 255;
+const I8_MIN_CONST: i8 = -128;
+const C_BOOL: bool = true;
+const C_CMP: bool = MASK > 0x7FFFFFFFFFFFFFFFu64;
+const C_WRAP: u64 = MASK + 1u64;
+const C_HEX_I64 = 0xFFFFFFFFFFFFFFFFi64;
+const ENUM_STYLE: u32 = 0x80000000u32;
+const PLAIN = 42;
+
+var g_u8: u8 = 0xFFu8;
+var g_i8: i8 = 0x80i8;
+var g_u16: u16 = 0xFFFFu16;
+var g_i16: i16 = 0x8000i16;
+var g_u32: u32 = 0xFFFFFFFFu32;
+var g_i32: i32 = 0x80000000i32;
+var g_u64: u64 = MASK;
+var g_i64: i64 = I64_MIN;
+
+struct All {
+    a: u8,
+    b: i8,
+    c: u16,
+    d: i16,
+    e: u32,
+    f: i32,
+    g: u64,
+    h: i64,
+}
+
+fn echo_u8(x: u8) u8 { return x; }
+fn echo_i8(x: i8) i8 { return x; }
+fn echo_u16(x: u16) u16 { return x; }
+fn echo_i16(x: i16) i16 { return x; }
+fn echo_u32(x: u32) u32 { return x; }
+fn echo_i32(x: i32) i32 { return x; }
+fn echo_u64(x: u64) u64 { return x; }
+fn echo_i64(x: i64) i64 { return x; }
+
+fn check_bounds() i64 {
+    if (0u8 != 0u8 || 255u8 != 0xFFu8 || 0xFFu8 != 255u8) { return 1; }
+    if (-128i8 != 0x80i8 || 127i8 != 0x7Fi8 || 0xFFi8 != -1i8) { return 2; }
+    if (65535u16 != 0xFFFFu16 || -32768i16 != 0x8000i16 || 32767i16 != 0x7FFFi16) { return 3; }
+    if (0xFFFFi16 != -1i16 || 0xFFFFu16 != 65535u16) { return 4; }
+    if (4294967295u32 != 0xFFFFFFFFu32 || -2147483648i32 != 0x80000000i32) { return 5; }
+    if (2147483647i32 != 0x7FFFFFFFi32 || 0xFFFFFFFFi32 != -1i32) { return 6; }
+    if (18446744073709551615u64 != MASK || 0xFFFFFFFFFFFFFFFFu64 != MASK) { return 7; }
+    if (9223372036854775808u64 != HIGH64 || 0x8000000000000000u64 != HIGH64) { return 8; }
+    if (-9223372036854775808i64 != I64_MIN || 0x8000000000000000i64 != I64_MIN) { return 9; }
+    if (9223372036854775807i64 != I64_MAX || 0xFFFFFFFFFFFFFFFFi64 != -1i64) { return 10; }
+    if (-0x7Fi8 != -127i8 || -0xFFi8 != 1i8) { return 11; }
+    if (-0x7FFFi16 != -32767i16 || -0xFFFFi16 != 1i16) { return 12; }
+    if (-0x7FFFFFFFi32 != -2147483647i32 || -0xFFFFFFFFi32 != 1i32) { return 13; }
+    if (-0x7FFFFFFFFFFFFFFFi64 != -9223372036854775807i64) { return 14; }
+    return 0;
+}
+
+fn check_storage() i64 {
+    unsafe {
+        let p: *All = alloc(sizeof(All));
+        p.a = 0xFFu8; p.b = 0x80i8; p.c = 0xFFFFu16; p.d = 0x8000i16;
+        p.e = 0xFFFFFFFFu32; p.f = 0x80000000i32; p.g = MASK; p.h = I64_MIN;
+        if (p.a != 255u8 || p.b != -128i8 || p.c != 65535u16 || p.d != -32768i16) { return 1; }
+        if (p.e != 4294967295u32 || p.f != -2147483648i32) { return 2; }
+        if (p.g != MASK || p.h != I64_MIN) { return 3; }
+    }
+    var arr: [8]u64 = [0u64, 1u64, 0x8000000000000000u64, MASK, 18446744073709551615u64, MASK - 1u64, 42u64, HIGH64];
+    if (arr[0] != 0u64 || arr[1] != 1u64 || arr[2] != HIGH64 || arr[3] != MASK) { return 4; }
+    if (arr[4] != MASK || arr[5] != 0xFFFFFFFFFFFFFFFEu64 || arr[6] != 42u64 || arr[7] != HIGH64) { return 5; }
+    if (g_u8 != 255u8 || g_i8 != -128i8 || g_u16 != 65535u16 || g_i16 != -32768i16) { return 6; }
+    if (g_u32 != 4294967295u32 || g_i32 != -2147483648i32 || g_u64 != MASK || g_i64 != I64_MIN) { return 7; }
+    // Unannotated bindings keep suffix/constant/operation static types.
+    let inf_u8 = 0xFFu8;
+    let inf_i8 = 0x80i8;
+    let inf_u64 = 0xFFFFFFFFFFFFFFFFu64;
+    let inf_i64 = -9223372036854775808i64;
+    let inf_const = MASK;
+    let inf_neg_u64 = -1u64;
+    let inf_neg_u8 = -1u8;
+    if (inf_u8 != 255u8 || inf_i8 != -128i8 || !(inf_u64 > 0x7FFFFFFFFFFFFFFFu64)) { return 8; }
+    if (inf_i64 >= 0i64 || inf_const != MASK || inf_neg_u64 != MASK || inf_neg_u8 != -1) { return 9; }
+    return 0;
+}
+
+fn check_params_returns() i64 {
+    if (echo_u8(255u8) != 255u8 || echo_i8(-128i8) != -128i8) { return 1; }
+    if (echo_u16(65535u16) != 65535u16 || echo_i16(-32768i16) != -32768i16) { return 2; }
+    if (echo_u32(4294967295u32) != 4294967295u32 || echo_i32(-2147483648i32) != -2147483648i32) { return 3; }
+    if (echo_u64(MASK) != MASK || echo_i64(I64_MIN) != I64_MIN) { return 4; }
+    // Lossless widening and explicit truncation across signedness boundaries.
+    let w16: u16 = 255u8;
+    let wi16: i16 = 255u8;
+    let wi64: i64 = 0xFFFFFFFFu32;
+    let wu64: u64 = 1u8;
+    if (w16 != 65535u16 - 65280u16 || wi16 != 255i16 || wi64 != 4294967295i64 || wu64 != 1u64) { return 5; }
+    let low: u8 = MASK.trunc_u8();
+    let signed_low: i8 = 0xFFFFFFFFi32.trunc_i8();
+    let back: u64 = (-1i8).trunc_u64();
+    if (low != 255u8 || signed_low != -1i8 || back != MASK) { return 6; }
+    return 0;
+}
+
+fn check_ops() i64 {
+    let maxu: u64 = MASK;
+    if (maxu + 1u64 != 0u64) { return 1; }
+    if (maxu + MASK != 0xFFFFFFFFFFFFFFFEu64) { return 2; }
+    if (maxu * 2u64 != 0xFFFFFFFFFFFFFFFEu64) { return 3; }
+    if (~0u64 != MASK || ~MASK != 0u64) { return 4; }
+    if (-1u64 != MASK || -0x8000000000000000u64 != HIGH64) { return 5; }
+    if ((maxu & 0xFFu64) != 255u64 || (HIGH64 | 1u64) != 0x8000000000000001u64) { return 6; }
+    if ((MASK ^ MASK) != 0u64 || (MASK ^ HIGH64) != 0x7FFFFFFFFFFFFFFFu64) { return 7; }
+    if ((1u64 << 63) != HIGH64 || (HIGH64 << 1) != 0u64) { return 8; }
+    if ((MASK >> 1) != MASK || ushr64(MASK, 1) != 0x7FFFFFFFFFFFFFFFu64) { return 9; }
+    if (ushr64(HIGH64, 63) != 1u64 || udiv64(MASK, 2u64) != 0x7FFFFFFFFFFFFFFFu64) { return 10; }
+    if (urem64(MASK, 10u64) != 5u64 || (MASK / 2u64) != 0u64) { return 11; }
+    // Signed minimum and wrapping arithmetic.
+    let min64: i64 = I64_MIN;
+    if (min64 != -9223372036854775808i64 || min64 - 1 != I64_MAX) { return 12; }
+    if (min64 + 1 != -9223372036854775807i64 || ~min64 != I64_MAX) { return 13; }
+    if (min64 >> 63 != -1 || -min64 != min64) { return 14; }
+    // Unsigned order: u64 with u64, unsigned narrow values, or nonnegative literals.
+    if (!(MASK > HIGH64) || !(HIGH64 > 0u64) || !(MASK > 1u64)) { return 15; }
+    if (!(MASK > 0) || !(HIGH64 > 0x7FFFFFFFFFFFFFFFu64)) { return 16; }
+    if (!(MASK > U32_MAX_HEX) || !(HIGH64 > 255u8) || !(MASK >= MASK)) { return 17; }
+    if (MASK <= HIGH64 || HIGH64 <= 0u64 || MASK < MASK) { return 18; }
+    // Signed-slot order remains for a typed signed variable (no implicit conversion).
+    let signed_one: i64 = 1;
+    if (!(HIGH64 < signed_one) || MASK > signed_one) { return 19; }
+    if (!(I64_MIN < 0i64) || !(0xFFFFFFFFFFFFFFFFi64 < 0i64)) { return 20; }
+    // Equality compares bits.
+    if (MASK != 0xFFFFFFFFFFFFFFFFu64 || I64_MIN != 0x8000000000000000i64) { return 21; }
+    return 0;
+}
+
+fn check_consts() i64 {
+    if (MASK != 0xFFFFFFFFFFFFFFFFu64 || HIGH64 != 0x8000000000000000u64) { return 1; }
+    if (I64_MIN != -9223372036854775808i64 || I64_MAX != 9223372036854775807i64) { return 2; }
+    if (U32_MAX_HEX != 4294967295u32 || U8_MAX_CONST != 255u8 || I8_MIN_CONST != -128i8) { return 3; }
+    if (!C_BOOL || !C_CMP || C_WRAP != 0u64) { return 4; }
+    if (C_HEX_I64 != -1i64 || ENUM_STYLE != 0x80000000u32) { return 5; }
+    let p64: i64 = PLAIN;
+    if (p64 != 42) { return 6; }
+    return 0;
+}
+
+fn main() i64 {
+    var rc = check_bounds();
+    if (rc != 0) { return 10 + rc; }
+    rc = check_storage();
+    if (rc != 0) { return 20 + rc; }
+    rc = check_params_returns();
+    if (rc != 0) { return 30 + rc; }
+    rc = check_ops();
+    if (rc != 0) { return 40 + rc; }
+    rc = check_consts();
+    if (rc != 0) { return 50 + rc; }
+    if (io::println(f"i8={-128i8} i16={-32768i16} i32={-2147483648i32} i64={I64_MIN} u8={0xFFu8} u16={0xFFFFu16} u32={0xFFFFFFFFu32} u64={MASK} hex={0xFFFFFFFFFFFFFFFFi64} const={U8_MAX_CONST} enum={ENUM_STYLE} flag={C_BOOL}") != 0) {
+        return 60;
+    }
+    return 42;
+}

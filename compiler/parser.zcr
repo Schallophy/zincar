@@ -60,6 +60,8 @@ include "abi_types.zcr";
 //  56 f-string text segment (byte length in extra, decoded bytes in blob)
 const AST_FSTRING = 55;
 const AST_FSTRING_TEXT = 56;
+const LIT_FLAVOR_MASK = 15;
+const LIT_PENDING_NODE = 1073741824;
 
 // ---------------------------------------------------------------------------
 // Output helpers. o = stdout (the artifact), w = stderr (diagnostics) —
@@ -91,21 +93,18 @@ fn onb(p, ptr, n) {
 
 fn onum(p, v) {
     if (v == 0) { onb(p, "0", 1); return 0; }
-    let b = alloc(32);
-    var i = 0;
+    let b = alloc(24);
+    var i = 23;
     var x = v;
-    var neg = 0;
-    if (x < 0) { neg = 1; x = 0 - x; }
-    while (x > 0) {
-        put8(b + i, 48 + (x % 10));
-        i = i + 1;
+    while (x != 0) {
+        var d = x % 10;
+        if (d < 0) { d = 0 - d; }
+        i = i - 1;
+        put8(b + i, 48 + d);
         x = x / 10;
     }
-    if (neg) { onb(p, "-", 1); }
-    while (i > 0) {
-        i = i - 1;
-        onb(p, b + i, 1);
-    }
+    if (v < 0) { i = i - 1; put8(b + i, 45); }
+    onb(p, b + i, 23 - i);
     return 0;
 }
 
@@ -154,6 +153,8 @@ fn tk_col(t)  { return get64(t + 16); }
 fn tk_ptr(t)  { return get64(t + 24); }
 fn tk_len(t)  { return get64(t + 32); }
 fn tk_val(t)  { return get64(t + 40); }
+fn tk_suffix(t) { return get64(t + 48); }
+fn tk_flags(t)  { return get64(t + 56); }
 
 // Consume the current token. eof does not advance — otherwise it would loop forever at the end.
 fn adv(p) {
@@ -1393,6 +1394,49 @@ fn mk_bin(p, op, a, b) {
     return n;
 }
 
+fn parse_lit_signed_fits(suf, v) {
+    let sh = 64 - (8 << (suf - 1));
+    if (v == (0 - (1 << (63 - sh)))) { return 0; }
+    return ((v << sh) >> sh) == v;
+}
+
+fn parse_lit_range_error(p, t) {
+    perr_begin(p, tk_line(t), tk_col(t));
+    w("integer literal ");
+    wn(tk_ptr(t), tk_len(t));
+    w(" is out of range");
+    perr_end();
+    return 0;
+}
+
+fn parse_lit_prefix(p, i0, npre, primtok, base) i64 {
+    var n = npre;
+    if (tk_kind(primtok) != 1) { return n; }
+    var pending = (tk_flags(primtok) & LIT_FLAG_MINUS) != 0;
+    if (get64(base + 0) == 13) {
+        let suf = tk_suffix(primtok);
+        if (suf >= LIT_SUF_I8 && suf <= LIT_SUF_I64 && n > 0) {
+            let optok = get64(p + 0) + (i0 + n - 1) * 64;
+            if (tk_kind(optok) == 5 && tk_is_text(optok, "-")) {
+                var v = get64(base + 48);
+                if (pending) {
+                    v = 0 - v;
+                } else {
+                    let nv = 0 - v;
+                    if (parse_lit_signed_fits(suf, nv) == 0) { parse_lit_range_error(p, primtok); }
+                    v = nv;
+                }
+                put64(base + 48, v);
+                put64(base + 56, get64(base + 56) & LIT_FLAVOR_MASK);
+                n = n - 1;
+                pending = 0;
+            }
+        }
+    }
+    if (pending) { parse_lit_range_error(p, primtok); }
+    return n;
+}
+
 // minp = 1 is the lowest precedence (||). The right operand demands a strictly higher precedence,
 // so operators of the same level are left-associative — completely equivalent to the old "one while loop per level".
 //
@@ -1400,7 +1444,6 @@ fn mk_bin(p, op, a, b) {
 // the number of prefixes is counted first and the nodes are built from the outside in. **Only 2 frames per level of
 // parenthesis nesting** (parse_bin → parse_primary), and the chain of 11 calls disappears completely.
 //
-// The nodes are still allocated from the outside in (the same order as the recursive version), so the error position when the AST node pool runs out is unchanged.
 fn parse_bin(p, minp, bare_cond) {
     let i0 = get64(p + 16);
     var npre = 0;
@@ -1408,10 +1451,12 @@ fn parse_bin(p, minp, bare_cond) {
         adv(p);
         npre = npre + 1;
     }
+    var base = parse_primary(p, bare_cond);
+    npre = parse_lit_prefix(p, i0, npre, get64(p + 0) + (i0 + npre) * 64, base);
 
     var node = 0;
     if (npre == 0) {
-        node = parse_primary(p, bare_cond);
+        node = base;
     } else {
         var prev = 0;                 // the previously allocated node (one level further out)
         var k = 0;
@@ -1428,7 +1473,7 @@ fn parse_bin(p, minp, bare_cond) {
             prev = un;
             k = k + 1;
         }
-        nd_child(prev, parse_primary(p, bare_cond));
+        nd_child(prev, base);
     }
 
     while (1) {
@@ -1577,6 +1622,11 @@ fn parse_primary(p, bare_cond) {
         let n = nd_new(p, 13);
         put64(n + 8, tk_line(t));
         put64(n + 48, tk_val(t));
+        var fl = 0;
+        let suf = tk_suffix(t);
+        if (suf != 0) { fl = suf + 1; }
+        if ((tk_flags(t) & LIT_FLAG_MINUS) != 0) { fl = fl | LIT_PENDING_NODE; }
+        put64(n + 56, fl);
         base = n;
     } else if (k == 2) {                           // string
         adv(p);
@@ -2071,12 +2121,18 @@ fn parse_fn(p, uns, decl_kind) {
 fn parse_const(p) {
     let kw = adv(p);                               // "const"
     let nt = need_ident(p, "(constant name)");
+    var tcode = 0;
+    if (at_op(p, ":")) {
+        adv(p);
+        tcode = parse_type(p);
+    }
     need_op(p, "=", "(constant value)");
     let v = parse_expr(p);
     end_stmt(p, "(end of constant declaration)");
 
     let n = nd_new(p, 19);
     put64(n + 8, tk_line(kw));
+    put64(n + 48, tcode);                 // optional explicit type annotation
     put64(n + 56, tk(p, -1));             // last declaration token, for source-located API output
     nd_set_name(n, tk_ptr(nt), tk_len(nt));
     nd_child(n, v);
@@ -2512,6 +2568,7 @@ fn ast_dump(p, n, nl) {
         // Only this line shows it when the two implementations get it backwards.
         ob(p, "const ");
         onb(p, get64(n + 16), get64(n + 24));
+        if (get64(n + 48) != 0) { ob(p, ": "); dump_type(p, get64(n + 48)); }
     } else if (k == 34) {
         ob(p, "var ");
         onb(p, get64(n + 16), get64(n + 24));
@@ -2551,6 +2608,8 @@ fn ast_dump(p, n, nl) {
     } else if (k == 13) {
         ob(p, "int ");
         onum(p, get64(n + 48));
+        let fl = get64(n + 56) & LIT_FLAVOR_MASK;
+        if (fl >= 2) { ob(p, " "); ob(p, type_name_of(fl - 1)); }
     } else if (k == 14) {
         ob(p, "str ");
         onum(p, get64(n + 48));

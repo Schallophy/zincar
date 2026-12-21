@@ -75,6 +75,21 @@ else
     fail=$((fail+1))
 fi
 
+# Typed enum constants keep their C enum integer type and avoid redundant
+# truncation at matching destinations.
+if "$ZTR" "$ROOT/translate/tests/cases/structs_enums.c" --entry main --module enums \
+        -o "$TMP/enums.zcr" >"$TMP/enums.log" 2>&1 &&
+   grep -Fq 'pub const RED: u32 = 1;' "$TMP/enums.zcr" &&
+   grep -Fq 'pub const BLUE: u32 = 6;' "$TMP/enums.zcr" &&
+   grep -Fq 'var c: u32 = self::BLUE;' "$TMP/enums.zcr" &&
+   ! grep -Eq 'self::(RED|GREEN|BLUE)\.trunc_|(-9223372036854775807 - 1)' "$TMP/enums.zcr"; then
+    echo "PASS typed enum constants"; pass=$((pass+1))
+else
+    echo "FAIL typed enum constants"; cat "$TMP/enums.log"
+    [ ! -f "$TMP/enums.zcr" ] || cat "$TMP/enums.zcr"
+    fail=$((fail+1))
+fi
+
 # Run the independent owned-source materializer contract.
 if ZTR="$ZTR" ZINCAR="$ZINCAR" CLANG="$CLANG" sh "$ROOT/translate/tests/source-handoff.sh"; then
     echo "PASS Zincar source materialization"; pass=$((pass+1))
@@ -259,16 +274,20 @@ if "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry identity_one
    ! grep -Fq '(0 - ' "$TMP/negative.zcr" &&
    "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry high_add \
         --module polish -o "$TMP/high-add.zcr" >"$TMP/high-add.log" 2>&1 &&
-   grep -Fq 'return x - 1;' "$TMP/high-add.zcr" &&
+   grep -Fq 'return x + 0xFFFFFFFFFFFFFFFFu64;' "$TMP/high-add.zcr" &&
    ! grep -Fq '.trunc_u64()' "$TMP/high-add.zcr" &&
    "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry high_sub \
         --module polish -o "$TMP/high-sub.zcr" >"$TMP/high-sub.log" 2>&1 &&
-   grep -Fq 'return x + 1;' "$TMP/high-sub.zcr" &&
+   grep -Fq 'return x - 0xFFFFFFFFFFFFFFFFu64;' "$TMP/high-sub.zcr" &&
    ! grep -Fq '.trunc_u64()' "$TMP/high-sub.zcr" &&
    "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry high_mul \
         --module polish -o "$TMP/high-mul.zcr" >"$TMP/high-mul.log" 2>&1 &&
-   grep -Fq 'return x * (' "$TMP/high-mul.zcr" &&
+   grep -Fq 'return x * 0x9E3779B185EBCA87u64;' "$TMP/high-mul.zcr" &&
    ! grep -Fq '.trunc_u64()' "$TMP/high-mul.zcr" &&
+   "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry negate_min \
+        --module polish -o "$TMP/negate-min.zcr" >"$TMP/negate-min.log" 2>&1 &&
+   grep -Fq 'return 9223372036854775808u64;' "$TMP/negate-min.zcr" &&
+   ! grep -Eq '\.trunc_u64\(\)|-9223372036854775807 - 1' "$TMP/negate-min.zcr" &&
    "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry chain_cast \
         --module polish -o "$TMP/chain.zcr" >"$TMP/chain.log" 2>&1 &&
    grep -Fq 'return (a + b).trunc_u8();' "$TMP/chain.zcr" &&
@@ -280,7 +299,8 @@ if "$ZTR" "$ROOT/translate/tests/cases/conversion_polish.c" --entry identity_one
    grep -Fq '(s / 2).trunc_i32()' "$TMP/required.zcr" &&
    grep -Fq '(s >> 1).trunc_i32()' "$TMP/required.zcr" &&
    grep -Fq '(u + 3).trunc_u32() != 0' "$TMP/required.zcr" &&
-   grep -Fq '(-9223372036854775807 - 1).trunc_u64()' "$TMP/required.zcr"; then
+   grep -Fq 'var high: u64 = 0x8000000000000000u64;' "$TMP/required.zcr" &&
+   ! grep -Eq '\.trunc_u64\(\)|-9223372036854775807 - 1' "$TMP/required.zcr"; then
     echo "PASS conversion and literal cleanup"; pass=$((pass+1))
 else
     echo "FAIL conversion and literal cleanup"

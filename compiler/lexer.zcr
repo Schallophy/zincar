@@ -53,21 +53,18 @@ fn onb(h, ptr, n) {
 
 fn onum(h, v) {
     if (v == 0) { onb(h, "0", 1); return 0; }
-    let b = alloc(32);
-    var i = 0;
+    let b = alloc(24);
+    var i = 23;
     var x = v;
-    var neg = 0;
-    if (x < 0) { neg = 1; x = 0 - x; }
-    while (x > 0) {
-        put8(b + i, 48 + (x % 10));
-        i = i + 1;
+    while (x != 0) {
+        var d = x % 10;
+        if (d < 0) { d = 0 - d; }
+        i = i - 1;
+        put8(b + i, 48 + d);
         x = x / 10;
     }
-    if (neg) { onb(h, "-", 1); }
-    while (i > 0) {
-        i = i - 1;
-        onb(h, b + i, 1);
-    }
+    if (v < 0) { i = i - 1; put8(b + i, 45); }
+    onb(h, b + i, 23 - i);
     return 0;
 }
 
@@ -91,6 +88,18 @@ fn oflush(h) {
     return 0;
 }
 
+fn lx_suffix_name(c) {
+    if (c == LIT_SUF_I8) { return "i8"; }
+    if (c == LIT_SUF_I16) { return "i16"; }
+    if (c == LIT_SUF_I32) { return "i32"; }
+    if (c == LIT_SUF_I64) { return "i64"; }
+    if (c == LIT_SUF_U8) { return "u8"; }
+    if (c == LIT_SUF_U16) { return "u16"; }
+    if (c == LIT_SUF_U32) { return "u32"; }
+    if (c == LIT_SUF_U64) { return "u64"; }
+    return "?";
+}
+
 fn lx_dump(h) {
     ob(h, "tokens ");
     onum(h, get64(h + 16));
@@ -107,6 +116,11 @@ fn lx_dump(h) {
             ob(h, "-");
         } else if (kind == 1) {
             onum(h, get64(t + 40));
+            let suf = get64(t + 48);
+            if (suf != 0) {
+                ob(h, " ");
+                ob(h, lx_suffix_name(suf));
+            }
         } else if (kind == 2) {
             onum(h, get64(t + 56));
             ob(h, " ");

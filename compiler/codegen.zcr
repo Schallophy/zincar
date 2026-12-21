@@ -66,7 +66,7 @@ include "propagate.zcr";
 //   +168 path     source file name
 //   +176 curline  error line number
 //   +184 map      line number map (0 = single file)
-//   +192 consts   constant table (CONSTS_MAX × 24: name, length, value)
+//   +192 consts   constant table (CONSTS_MAX × CONSTS_REC)
 //   +200 nconst
 //   +208 prog     program node (used for struct layout / global variables)
 //   +216 rettype  current function return type
@@ -84,7 +84,7 @@ include "propagate.zcr";
 // Every capacity comes from limits.zcr. This table used to say 256 / 128 KiB / 1 MiB,
 // while the code had long since changed to 1024 / 64 KiB / 512 KiB — the comment lagging behind the code is where fixed-size arrays
 // are most likely to bite (people compute the bounds from the comment). Both sides now have one source.
-//   +192 consts   constant table (256 × 24: name, length, value)
+//   +192 consts   constant table (CONSTS_MAX × CONSTS_REC)
 //   +200 nconst
 // ---------------------------------------------------------------------------
 
@@ -181,6 +181,10 @@ fn n_extra(n)   { return get64(n + 48); }
 fn n_varref_col(n) { return n_extra(n); }
 fn n_blob(n)    { return get64(n + 56); }
 
+fn lit_flavor(e) { return n_blob(e) & 15; }
+fn lit_is_bool(e) { return n_kind(e) == 13 && lit_flavor(e) == 1; }
+fn lit_is_plain(e) { return n_kind(e) == 13 && lit_flavor(e) < 2; }
+
 fn n_kids(n) {
     var c = n_child(n);
     var k = 0;
@@ -273,7 +277,7 @@ fn tc_elem_width(c) {
 // ---------------------------------------------------------------------------
 
 fn is_null_lit(e) {
-    return n_kind(e) == 13 && n_extra(e) == 0;
+    return n_kind(e) == 13 && n_extra(e) == 0 && lit_is_plain(e) != 0;
 }
 
 // 1 = string/non-string mismatch, allowed only inside an unsafe context.
@@ -331,7 +335,7 @@ fn tc_literal_fits(dst, e) i64 {
 // slot type stays i64 for compatibility with existing arithmetic and inference.
 fn tc_expr_is_bool(e) i64 {
     let k = n_kind(e);
-    if (k == 13) { if (n_blob(e) != 0) { return 1; } return 0; }
+    if (k == 13) { return lit_is_bool(e); }
     if (k == 17) {
         if (name_is(n_name(e), n_namelen(e), "!", 1)) { return 1; }
         return 0;
@@ -364,14 +368,13 @@ fn tc_is_int(c) i64 {
     return 0;
 }
 
-// A literal or unary-minus literal. The value is written to out.
 fn tc_lit(e, out) i64 {
-    if (n_kind(e) == 13) {
+    if (n_kind(e) == 13 && lit_is_plain(e) != 0) {
         put64(out, n_extra(e));
         return 1;
     }
     if (n_kind(e) == 17 && name_is(n_name(e), n_namelen(e), "-", 1) &&
-        n_kind(n_kid(e, 0)) == 13) {
+        n_kind(n_kid(e, 0)) == 13 && lit_is_plain(n_kid(e, 0)) != 0) {
         put64(out, 0 - n_extra(n_kid(e, 0)));
         return 1;
     }
@@ -767,7 +770,7 @@ fn expr_type(g, e) {
     let k = n_kind(e);
     if (k == AST_RECORD_VALUE) { return n_extra(e); }
     if (k == 39) { return concrete_type(n_extra(e), get64(g + 288)); }
-    if (k == 13) { return 4; }              // integer (including true/false) → i64
+    if (k == 13) { if (lit_flavor(e) >= 2) { return lit_flavor(e) - 1; } return 4; }
     if (k == 33) { return 4; }              // sizeof → i64
     if (k == 14) { return STR_TYPE; }        // string literal marker
     if (k == 15) {
@@ -775,7 +778,8 @@ fn expr_type(g, e) {
         if (b != 0) { return get64(b + 40); }
         let gv = gv_find(g, n_name(e), n_namelen(e));
         if (gv != 0) { return get64(gv + 24); }   // the declared type of a global variable
-        if (c_find(g, n_name(e), n_namelen(e)) != 0) { return 4; }   // a constant is i64
+        let c = c_find(g, n_name(e), n_namelen(e));
+        if (c != 0) { return get64(c + 24); }   // static type of the constant
         return 0;
     }
     if (k == 16) {                       // binary
@@ -1083,7 +1087,7 @@ fn sig_fill(g, e, f) {
 fn c_find(g, p, n) {
     var k = 0;
     while (k < GNC(g)) {
-        let e = GC(g) + k * 24;
+        let e = GC(g) + k * CONSTS_REC;
         if (get64(e + 8) == n && zcr_strncmp(get64(e), p, n) == 0) {
             return e;
         }
@@ -1092,7 +1096,13 @@ fn c_find(g, p, n) {
     return 0;
 }
 
-fn c_binop(g, o, ol, a, b, line) {
+fn c_ult(a, b) {
+    return (a ^ (1 << 63)) < (b ^ (1 << 63));
+}
+
+fn c_binop(g, x, a, b, line) {
+    let o = n_name(x);
+    let ol = n_namelen(x);
     if (name_is(o, ol, "+", 1)) { return a + b; }
     if (name_is(o, ol, "-", 1)) { return a - b; }
     if (name_is(o, ol, "*", 1)) { return a * b; }
@@ -1109,10 +1119,23 @@ fn c_binop(g, o, ol, a, b, line) {
     if (name_is(o, ol, "^", 1)) { return a ^ b; }
     if (name_is(o, ol, "<<", 2)) { return a << (b & 63); }
     if (name_is(o, ol, ">>", 2)) { return a >> (b & 63); }
-    if (name_is(o, ol, "<", 1))  { return b2(a < b, 1, 0); }
-    if (name_is(o, ol, "<=", 2)) { return b2(a <= b, 1, 0); }
-    if (name_is(o, ol, ">", 1))  { return b2(a > b, 1, 0); }
-    if (name_is(o, ol, ">=", 2)) { return b2(a >= b, 1, 0); }
+    let uns = order_is_unsigned(g, x);
+    if (name_is(o, ol, "<", 1)) {
+        if (uns != 0) { return b2(c_ult(a, b), 1, 0); }
+        return b2(a < b, 1, 0);
+    }
+    if (name_is(o, ol, "<=", 2)) {
+        if (uns != 0) { return b2(c_ult(b, a) == 0, 1, 0); }
+        return b2(a <= b, 1, 0);
+    }
+    if (name_is(o, ol, ">", 1)) {
+        if (uns != 0) { return b2(c_ult(b, a), 1, 0); }
+        return b2(a > b, 1, 0);
+    }
+    if (name_is(o, ol, ">=", 2)) {
+        if (uns != 0) { return b2(c_ult(a, b) == 0, 1, 0); }
+        return b2(a >= b, 1, 0);
+    }
     if (name_is(o, ol, "==", 2)) { return b2(a == b, 1, 0); }
     if (name_is(o, ol, "!=", 2)) { return b2(a != b, 1, 0); }
     g_fail(g, line, "Unknown operator in constant expression");
@@ -1144,20 +1167,18 @@ fn c_try(g, x, out) {
     }
 
     if (k == 16) {                       // binary
-        let o = n_name(x);
-        let ol = n_namelen(x);
         let ta = alloc(8);
         if (c_try(g, n_kid(x, 0), ta) == 0) { return 0; }
 
         // Short-circuiting has to test the left side first: `0 && (1 / 0)` does not divide by zero at run time, and must not at compile time either.
-        if (name_is(o, ol, "&&", 2)) {
+        if (name_is(n_name(x), n_namelen(x), "&&", 2)) {
             if (get64(ta) == 0) { put64(out, 0); return 1; }
             let tb = alloc(8);
             if (c_try(g, n_kid(x, 1), tb) == 0) { return 0; }
             put64(out, b2(get64(tb) != 0, 1, 0));
             return 1;
         }
-        if (name_is(o, ol, "||", 2)) {
+        if (name_is(n_name(x), n_namelen(x), "||", 2)) {
             if (get64(ta) != 0) { put64(out, 1); return 1; }
             let tb = alloc(8);
             if (c_try(g, n_kid(x, 1), tb) == 0) { return 0; }
@@ -1167,7 +1188,7 @@ fn c_try(g, x, out) {
 
         let tc = alloc(8);
         if (c_try(g, n_kid(x, 1), tc) == 0) { return 0; }
-        put64(out, c_binop(g, o, ol, get64(ta), get64(tc), n_line(x)));
+        put64(out, c_binop(g, x, get64(ta), get64(tc), n_line(x)));
         return 1;
     }
 
@@ -1290,19 +1311,33 @@ fn c_add(g, c) {
                     n_name(bad), n_namelen(bad), "");
     }
 
+    let init = n_kid(c, 0);
     let box = alloc(8);
-    if (c_try(g, n_kid(c, 0), box) == 0) {
+    if (c_try(g, init, box) == 0) {
         g_pre(g, line);
         zcr_eprint("constant ");
         zcr_write_n(2, nm, nl);
         zcr_eprint(" value must be a constant expression: an integer literal, a defined constant, or an operation between them");
         g_done("");
     }
+    let ann = n_extra(c);
+    let et = expr_type(g, init);
+    var ctype = et;
+    if (ctype == 0) { ctype = 4; }
+    if (ann != 0) {
+        if (tc_depth(ann) != 0 || (ann & 256) != 0 || is_named(ann) || tc_is_int(ann) == 0) {
+            g_fail(g, line, "constant type must be an integer or bool scalar");
+        }
+        tc_check_lit(g, line, ann, init);
+        if (tc_value_incompatible(ann, et, init) != 0) { tc_fail_init(g, line, ann, et); }
+        ctype = ann;
+    }
 
-    let e = GC(g) + GNC(g) * 24;
+    let e = GC(g) + GNC(g) * CONSTS_REC;
     put64(e + 0, nm);
     put64(e + 8, nl);
     put64(e + 16, get64(box));
+    put64(e + 24, ctype);
     put64(g + 200, GNC(g) + 1);
     return 0;
 }
@@ -1324,6 +1359,14 @@ fn gv_find(g, p, n) {
         }
         k = k + 1;
     }
+    return 0;
+}
+
+fn gv_fail_fit(g, line, tc) {
+    g_pre(g, line);
+    zcr_eprint("global initializer does not fit ");
+    g_type(tc);
+    g_done(" (choose an in-range constant, or truncate at runtime)");
     return 0;
 }
 
@@ -1362,17 +1405,16 @@ fn gv_add(g, v) {
         g_fail(g, line, "Global variables support only i8/u8/i16/u16/i32/u32/i64/u64/bool scalars");
     }
 
+    let iexpr = n_kid(v, 0);
     let box = alloc(8);
-    if (c_try(g, n_kid(v, 0), box) == 0) {
+    if (c_try(g, iexpr, box) == 0) {
         g_fail(g, line, "The initial value of a global variable must be a constant expression (a literal or a defined constant)");
     }
     var iv = get64(box);
-    if (tc_range_ok(tc, iv) == 0) {
-        g_pre(g, line);
-        zcr_eprint("global initializer does not fit ");
-        g_type(tc);
-        g_done(" (choose an in-range constant, or truncate at runtime)");
-    }
+    var ok = 0;
+    if (tc_lit(iexpr, alloc(8)) != 0) { ok = tc_range_ok(tc, iv); }
+    else { ok = tc_value_incompatible(tc, expr_type(g, iexpr), iexpr) == 0; }
+    if (ok == 0) { gv_fail_fit(g, line, tc); }
     if (tb == 1) { iv = (iv << 56) >> 56; }
     else if (tb == 5) { iv = iv & 255; }
     else if (tb == 9) { if (iv != 0) { iv = 1; } else { iv = 0; } }
@@ -2803,7 +2845,7 @@ fn gen_read_slice(g, e, line, wantw) {
         return gen_slice_range(g, e, line, wantw);
     }
 
-    if (k == 13 && n_extra(e) == 0) {       // null slice
+    if (is_null_lit(e) != 0) {       // null slice
         return vpair(g, 0, 0, 0, 0);
     }
 
@@ -3507,7 +3549,7 @@ fn fstr_sink_newline(kind) i64 {
 }
 
 fn fstr_expr_type(g, e) i64 {
-    if (n_kind(e) == 13 && n_blob(e) != 0) { return 9; }
+    if (n_kind(e) == 13 && lit_is_bool(e) != 0) { return 9; }
     return expr_type(g, e);
 }
 
@@ -4318,8 +4360,8 @@ fn gen_expr(g, e) {
             let r = n_kid(e, 1);
             let tl = expr_type(g, l);
             let tr = expr_type(g, r);
-            let lz = n_kind(l) == 13 && n_extra(l) == 0;
-            let rz = n_kind(r) == 13 && n_extra(r) == 0;
+            let lz = is_null_lit(l);
+            let rz = is_null_lit(r);
             var sop = 15;                // ==
             if (name_is(n_name(e), n_namelen(e), "!=", 2)) { sop = 16; }
             if (get64(g + 136)) {
@@ -4352,10 +4394,10 @@ fn gen_expr(g, e) {
             let l = n_kid(e, 0);
             let r = n_kid(e, 1);
             var sn = 0;
-            if (n_kind(r) == 13 && n_extra(r) == 0 &&
+            if (is_null_lit(r) != 0 &&
                 tc_is_slice(expr_type(g, l))) {
                 sn = l;
-            } else if (n_kind(l) == 13 && n_extra(l) == 0 &&
+            } else if (is_null_lit(l) != 0 &&
                        tc_is_slice(expr_type(g, r))) {
                 sn = r;
             }
@@ -4651,7 +4693,7 @@ fn gen_binding(g, s) {
     if (tc_is_string(ty)) {
         let init = n_kid(s, 0);
         let it = expr_type(g, init);
-        let is_null = n_kind(init) == 13 && n_extra(init) == 0;
+        let is_null = is_null_lit(init);
         if (tc_is_string(it) == 0 && is_null == 0) {
             require_unsafe(g, line, "reinterpret as str");
         }

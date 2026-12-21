@@ -668,6 +668,11 @@ fn main(hp, sp) i64 {
     ps_set(rel, "ast/edge-slice64.zcr.ast");
     ps_ast(st, ast, f, "edge-slice64.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
+    tst_path(f, edge, "intlit.zcr");
+    tst_write_str(f, "const MASK: u64 = 0xFFFFFFFFFFFFFFFFu64; const MIN = -9223372036854775808i64;\nfn f() { let a = 0x80i8; let b = 1u32; let c = -0xFFi8; let d = 0x7Fi8; }\n", env);
+    ps_set(rel, "ast/edge-intlit.zcr.ast");
+    ps_ast(st, ast, f, "edge-intlit.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
     tst_out("[4/6] Inputs that should be rejected: position and wording match golden\n");
     let b = alloc(1024);
     let relerr = alloc(1024);
@@ -846,6 +851,31 @@ fn main(hp, sp) i64 {
     tst_write_str(b, "fn f() []missing { return 0; }\n", env);
     ps_set(relerr, "err/bad31.err");
     ps_reject(st, ast, b, "unknown element type in slice return", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad32.zcr");
+    tst_write_str(b, "fn f() { let x = 9223372036854775808i64; }\n", env);
+    ps_set(relerr, "err/bad32.err");
+    ps_reject(st, ast, b, "signed minimum literal needs direct unary minus", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad33.zcr");
+    tst_write_str(b, "fn f() { let x = -(9223372036854775808i64); }\n", env);
+    ps_set(relerr, "err/bad33.err");
+    ps_reject(st, ast, b, "parenthesized minimum literal is still out of range", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad34.zcr");
+    tst_write_str(b, "fn f() { let x = 1 u64; }\n", env);
+    ps_set(relerr, "err/bad34.err");
+    ps_reject(st, ast, b, "separated suffix is not part of the literal", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad35.zcr");
+    tst_write_str(b, "fn f() { let x = -0x80i8; }\n", env);
+    ps_set(relerr, "err/bad35.err");
+    ps_reject(st, ast, b, "hex signed minimum negation overflows", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad36.zcr");
+    tst_write_str(b, "fn f() { let x = -0x8000000000000000i64; }\n", env);
+    ps_set(relerr, "err/bad36.err");
+    ps_reject(st, ast, b, "hex signed i64 minimum negation overflows", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "method-lvalue.zcr");
     tst_write_str(b, "fn f() { x.g() = 1; }\n", env);

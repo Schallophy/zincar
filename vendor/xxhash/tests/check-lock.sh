@@ -52,6 +52,9 @@ assert "\nunsafe module xxhash;\n" in source
 assert re.search(r"^pub fn XXH32\(", source, re.MULTILINE)
 assert re.search(r"^pub fn XXH64\(", source, re.MULTILINE)
 assert "ztr_" not in source
+assert re.search(r"^pub const XXH_unaligned: u32 = 1;$", source, re.MULTILINE)
+assert "0xFFFFFFFFFFFFFFFFu64" in source or "11400714785074694791u64" in source
+assert "(-9223372036854775807 - 1)" not in source
 assert ".trunc_u32()" in source
 print("PASS lock provenance, compiler contract and generated entries")
 PY
