@@ -893,6 +893,13 @@ fn am_binop(g, op) {
         aml(g, "lslv x0, x0, x1");
     } else if (op == 10) {
         aml(g, "asrv x0, x0, x1");
+    } else if (op == IR_U64_USHR) {
+        aml(g, "lsrv x0, x0, x1");
+    } else if (op == IR_U64_UDIV) {
+        aml(g, "udiv x0, x0, x1");
+    } else if (op == IR_U64_UREM) {
+        aml(g, "udiv x2, x0, x1");
+        aml(g, "msub x0, x2, x1, x0");
     } else {
         aml(g, "cmp x0, x1");
         am_beg(g); bo(g, "cset x0, ");
@@ -911,7 +918,7 @@ fn am_binop(g, op) {
 // and `imm` is an immediate that can be encoded directly (the 12-bit form of add/sub/cmp).
 fn am_binop_rg(g, op, rd, ra, rb, imm, hasimm) {
     if (ir_f64(op)) { return am_f64(g, op, rd, ra, rb); }
-    if (op >= 11) {
+    if (op >= 11 && op <= 16) {
         am_beg(g); bo(g, "cmp "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
         am_beg(g); bo(g, "cset "); bo(g, rd); bo(g, ", ");
         if (op == 11) { bo(g, "lt"); }
@@ -950,8 +957,15 @@ fn am_binop_rg(g, op, rd, ra, rb, imm, hasimm) {
         am_beg(g); bo(g, "eor "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
     } else if (op == 9) {
         am_beg(g); bo(g, "lslv "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
-    } else {
+    } else if (op == 10) {
         am_beg(g); bo(g, "asrv "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == IR_U64_USHR) {
+        am_beg(g); bo(g, "lsrv "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == IR_U64_UDIV) {
+        am_beg(g); bo(g, "udiv "); bo(g, rd); bo(g, ", "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+    } else if (op == IR_U64_UREM) {
+        am_beg(g); bo(g, "udiv x2, "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
+        am_beg(g); bo(g, "msub "); bo(g, rd); bo(g, ", x2, "); bo(g, rb); bo(g, ", "); bo(g, ra); bo_end(g);
     }
     return 0;
 }

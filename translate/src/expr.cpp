@@ -492,7 +492,7 @@ std::string Translator::emitShift(const BinaryOperator* bo, const Val& lhs, cons
             unsigned long long mask = (1ULL << (64 - sh)) - 1ULL;
             return "((" + l + " >> " + std::to_string(sh) + ") & " + std::to_string(mask) + ")";
         }
-        return helperCall("ztr_ushr64") + "(" + l + ", " + r + ")";
+        return "ushr64(" + l + ", " + r + ")";
     }
     std::string expr = "(" + l + " >> " + r + ")";
     if (ti.bits < 64 && !ti.isUnsigned) {
@@ -530,7 +530,7 @@ std::string Translator::emitIntegerBinop(const BinaryOperator* bo, const Val& lh
         case BO_Rem: {
             bool isDiv = (op == BO_Div);
             if (ti.bits == 64 && ti.isUnsigned) {
-                return helperCall(isDiv ? "ztr_udiv64" : "ztr_urem64") + "(" + l + ", " + r + ")";
+                return std::string(isDiv ? "udiv64(" : "urem64(") + l + ", " + r + ")";
             }
             std::string expr = "(" + l + (isDiv ? " / " : " % ") + r + ")";
             if (ti.bits < 64) return wrap(expr);
@@ -1089,7 +1089,7 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                                 computed = "((" + l + " >> " + std::to_string(sh) + ") & " + std::to_string(mask) + ")";
                             }
                         } else {
-                            computed = helperCall("ztr_ushr64") + "(" + l + ", " + r + ")";
+                            computed = "ushr64(" + l + ", " + r + ")";
                         }
                     } else {
                         computed = "(" + l + " >> " + r + ")";
@@ -1109,7 +1109,8 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 }
                 if (op == BO_Div || op == BO_Rem) {
                     if (ci.bits == 64 && ci.isUnsigned) {
-                        computed = helperCall(op == BO_Div ? "ztr_udiv64" : "ztr_urem64") + "(" + lvComp.code + ", " + rvComp.code + ")";
+                        computed = std::string(op == BO_Div ? "udiv64(" : "urem64(") +
+                                   lvComp.code + ", " + rvComp.code + ")";
                     } else {
                         expr = "(" + lvComp.code + (op == BO_Div ? " / " : " % ") + rvComp.code + ")";
                         if (ci.bits < 64) computed = helperCall("ztr_" + zincarIntType(compResQT)) + "(" + expr + ")";

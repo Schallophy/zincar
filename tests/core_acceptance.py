@@ -44,6 +44,7 @@ CHECKED = (
 DECIMAL = FIXTURES / "decimal.zcr"
 CHECKED_INT = FIXTURES / "checked-int.zcr"
 U64_ORDER = FIXTURES / "u64-order.zcr"
+U64_OPS = FIXTURES / "u64-ops.zcr"
 STDIO = FIXTURES / "stdio-first.zcr"
 JSON = FIXTURES / "json.zcr"
 UTC_TIMESTAMP = FIXTURES / "time_timestamp.zcr"
@@ -69,7 +70,7 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
             FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
-            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, U64_ORDER, Path("lib/checked_int.zcr"),
+            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
             FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-returned-snapshot.zcr",
             FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
             FIXTURES / "encoding.zcr",
@@ -281,7 +282,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             passed("pecheck-script")
         if compiler is None:
             compiler = root / ".build/test/zincar1"
-        for label, fixture, status in (("checked-int", CHECKED_INT, 0), ("u64-order", U64_ORDER, 42)):
+        for label, fixture, status in (("checked-int", CHECKED_INT, 0), ("u64-order", U64_ORDER, 42),
+                                       ("u64-ops", U64_OPS, 42)):
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 name = label + suffix
                 verify(build(name, fixture, *flags), status=status)

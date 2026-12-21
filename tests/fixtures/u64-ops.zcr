@@ -1,0 +1,69 @@
+// Explicit native u64 operations. Safe code only: no unsafe block is needed.
+fn high_u64() u64 {
+    let one: u64 = 1;
+    return one << 63;
+}
+
+fn max_u64() u64 {
+    let hi = high_u64();
+    return hi + (hi - 1);
+}
+
+fn main() i64 {
+    let hi = high_u64();
+    let max = max_u64();
+    let half_max = hi - 1;
+
+    // Logical right shift over all bit patterns, including masked counts.
+    if (ushr64(max, 0) != max) { return 1; }
+    if (ushr64(max, 1) != half_max) { return 2; }
+    if (ushr64(max, 31) != 8589934591) { return 3; }
+    if (ushr64(max, 63) != 1) { return 4; }
+    if (ushr64(max, 64) != max) { return 5; }
+    if (ushr64(max, 65) != half_max) { return 6; }
+    var sh: i64 = 5;
+    if (ushr64(max, sh) != 576460752303423487) { return 7; }
+    sh = 65;
+    if (ushr64(max, sh) != half_max) { return 8; }
+    let pattern: u64 = hi + 0x7EDCBA9876543210;
+    if (ushr64(pattern, 4) != 1147797409030816545) { return 9; }
+    if (ushr64(hi, 31) != 4294967296) { return 10; }
+    if (ushr64(0 - 1, 63) != 1) { return 11; }
+
+    // Arithmetic >> and signed / % keep their exact old behavior.
+    if ((0 - 8) >> 1 != -4) { return 12; }
+    let neg = -8;
+    if ((neg >> 1) != -4) { return 13; }
+    if (ushr64(neg, 1) != 9223372036854775804) { return 14; }
+    if ((0 - 7) / 2 != -3 || (0 - 7) % 2 != -1) { return 15; }
+    let imin: i64 = -9223372036854775807 - 1;
+    if (imin / 3 != -3074457345618258602 || imin % 3 != -2) { return 16; }
+    if ((imin >> 1) != -4611686018427387904) { return 17; }
+
+    // Unsigned division and remainder across high bits, odd/even divisors and
+    // divisors larger than the dividend.
+    if (udiv64(max, 1) != max || urem64(max, 1) != 0) { return 18; }
+    if (udiv64(max, max) != 1 || urem64(max, max) != 0) { return 19; }
+    if (udiv64(max, 2) != half_max || urem64(max, 2) != 1) { return 20; }
+    if (udiv64(max, 3) != 6148914691236517205 || urem64(max, 3) != 0) { return 21; }
+    if (udiv64(max, 7) != 2635249153387078802 || urem64(max, 7) != 1) { return 22; }
+    if (udiv64(hi, 3) != 3074457345618258602 || urem64(hi, 3) != 2) { return 23; }
+    if (udiv64(hi, max) != 0 || urem64(hi, max) != hi) { return 24; }
+    if (udiv64(half_max, max) != 0 || urem64(half_max, max) != half_max) { return 25; }
+    if (udiv64(max, 5) != 3689348814741910323 || urem64(max, 5) != 0) { return 26; }
+    if (udiv64(100, 7) != 14 || urem64(100, 7) != 2) { return 27; }
+    if (udiv64(hi, 3) == (imin / 3)) { return 28; }
+    if (urem64(hi, 3) == (imin % 3)) { return 29; }
+
+    // The u64 return type participates in unsigned ordering.
+    if (!(udiv64(max, 1) > hi)) { return 30; }
+    if (!(ushr64(max, 1) < hi)) { return 31; }
+    let q = udiv64(hi, 3);
+    if (q != 3074457345618258602) { return 32; }
+    let r = urem64(hi, 3);
+    if (r != 2) { return 33; }
+    let s = ushr64(hi, 31);
+    if (s != 4294967296) { return 34; }
+
+    return 42;
+}

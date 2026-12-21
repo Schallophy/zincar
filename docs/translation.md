@@ -107,8 +107,10 @@ Key implementation points:
   not a silently different ABI.
 - **Integer semantics.** Signed/unsigned widths, integer promotion results,
   truncation on assignment/argument/return/field write, wrapping arithmetic,
-  unsigned comparisons and division/remainder use explicit helper calls where
-  Zincar's 64-bit register semantics differ from C.
+  and unsigned comparisons use explicit helper calls where Zincar's 64-bit
+  register semantics differ from C. Unsigned 64-bit logical right shift and
+  unsigned 64-bit `/`/`%` emit the native safe builtins `ushr64`, `udiv64`
+  and `urem64` (lowered to the `u64.ushr`/`u64.udiv`/`u64.urem` IR Binops).
 - **Evaluation order and side effects.** Clang's sequenced AST is lowered to
   temporaries so side effects stay in C order, including compound assignment,
   `++`/`--` and pointer updates.
@@ -323,8 +325,8 @@ installed `./bin/zincar` built from the current compiler sources.
 pinned Clang version, runs the current compiler's safe suite, verifies it
 covers the `unsafe module` feature, converts a probe using the mainline
 constructs emitted by the translator (unsafe module header, local arrays,
-structs, `switch` with unsigned cases, native u64 operations and dynamic
-`ztr_*` helpers), checks the generated header and the absence of duplicated
+structs, `switch` with unsigned cases, native u64 operations, dynamic
+`ushr64`/`udiv64`/`urem64` builtins and conversion helpers), checks the generated header and the absence of duplicated
 `unsafe fn`, builds and runs it under `--safe` with explicit call-site unsafe
 blocks, verifies callers without `unsafe` are still rejected, and checks
 deterministic emission. `vendor/xxhash/tests/run.sh` reconverts upstream with
@@ -344,7 +346,7 @@ building `zincartr`):
 
 ```sh
 translate/tests/check-compiler-sync.sh # 11 checks: current compiler feature/contract sync
-translate/tests/run.sh                 # 21 feature/determinism/license/unsupported/random cases
+translate/tests/run.sh                 # feature/determinism/license/unsupported/random cases
 vendor/tools/tests/patch_merge.sh      # 11 patch capture/apply/merge/conflict cases
 vendor/xxhash/tests/check-lock.sh      # provenance hashes and feature assertions
 vendor/xxhash/tests/run.sh             # conversion, patches, build, 768 differential cases
@@ -463,14 +465,12 @@ appearance:
 Classification of the performance work:
 
 * **Language capability gaps.** Native `u64` relational comparisons are now
-  used directly; dynamic unsigned 64-bit right shift still needs
-  `ztr_ushr64` (Zincar `>>` is arithmetic), and unsigned 64-bit `/`/`%` still
-  need `ztr_udiv64`/`ztr_urem64` because Zincar division is signed (not hot in
-  xxHash). Helper audit: the xxHash output uses only `ztr_i32`, `ztr_u32` and
-  `ztr_u64` conversion wrappers; the unused legacy `ztr_ult64/ule64/ugt64/uge64/shl64`
-  prelude entries were removed. Genuine native additions for unsigned
-  division/remainder and logical right shift remain roadmap items, evaluated
-  before keeping helpers long-term.
+  used directly. Dynamic unsigned 64-bit right shifts and unsigned 64-bit `/`/`%`
+  now lower to the safe native `ushr64`/`udiv64`/`urem64` builtins (IR Binops
+  `u64.ushr`/`u64.udiv`/`u64.urem`), so the legacy `ztr_ushr64`/`ztr_udiv64`/
+  `ztr_urem64` prelude helpers were removed. Helper audit: the xxHash output
+  uses only `ztr_i32`, `ztr_u32` and `ztr_u64` conversion wrappers; the unused
+  legacy `ztr_ult64/ule64/ugt64/uge64/shl64` prelude entries were removed earlier.
 * **Translator generation quality.** Fixed generically: native u64 comparison
   lowering, constant logical right-shift masking, exact `do`/`while` lowering,
   little-endian small-`memcpy` direct loads with precise address-use accounting,

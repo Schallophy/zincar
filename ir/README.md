@@ -11,7 +11,7 @@ There are only thirteen. Before thinking about a fourteenth, ask first: can the 
 |---|---|---|
 | `Const` | `t0 = 42` | load an immediate |
 | `Copy` | `t0 = t1` | move between registers |
-| `Binop` | `t0 = t1 + t2` | `add` / `sub` / `imul` / `idiv` / `and` / `shl` / `cmp`+`setcc` … |
+| `Binop` | `t0 = t1 + t2` | `add` / `sub` / `imul` / `idiv` / `and` / `shl` / `cmp`+`setcc` …; `u64.ushr` / `u64.udiv` / `u64.urem` use unsigned logical-shift and unsigned divide/remainder |
 | `Load` | `t0 = load[t1 + 8]` / `load1[t1 + 0]` | `mov reg, [reg+8]` / `movzx` |
 | `Store` | `store[t0 + 8] = t1` / `store1[t0 + 0] = t1` | `mov [reg+8], reg` / `mov [reg], r8` |
 | `Label` | `L0:` | record the current position |
@@ -119,7 +119,10 @@ They must agree with `spec/`. Off by one, and bootstrapping blows up in some cor
 - integers: **64-bit signed, two's complement, wrap on overflow** (not UB, but defined behavior)
 - `/` `%`: **truncate toward zero** (C99 semantics); a zero divisor is an **error**, not UB
 - `>>`: **arithmetic shift right** (sign-bit fill)
-- shift amount of `<<` `>>`: take the low 6 bits
+- `u64.ushr`: **logical shift right** of the 64-bit bit pattern (zero fill)
+- `u64.udiv` `u64.urem`: unsigned division and remainder of the 64-bit bit patterns;
+  a zero divisor is an **error** like `/` `%`
+- shift amount of `<<` `>>` `u64.ushr`: take the low 6 bits
 - comparison result: `0` or `1`
 - memory: **little-endian**. `load`/`store` are 8 bytes; `load1`/`store1` are 1 byte,
   read as **zero-extended** to 0..255 (no sign extension — signed bytes are handled by the frontend with subtraction itself)

@@ -14,7 +14,7 @@ fn ir_ok_run(st, file, arg, want, rc) i64 {
     tst_out("  \x1b[32m✓\x1b[0m ");
     tst_out(tst_basename(file));
     tst_out("(");
-    tst_out(arg);
+    if (arg != 0) { tst_out(arg); } else { tst_out("no args"); }
     tst_out(") = ");
     tst_putn(want);
     tst_out(" (exit code ");
@@ -76,7 +76,7 @@ fn ir_interp_case(st, py, file, arg, want, buf, cap, env) i64 {
         tst_out("  \x1b[31m✗\x1b[0m ");
         tst_out(tst_basename(file));
         tst_out("(");
-        tst_out(arg);
+        if (arg != 0) { tst_out(arg); } else { tst_out("no args"); }
         tst_out(") expected ");
         tst_putn(want);
         tst_out(" (exit code ");
@@ -161,6 +161,7 @@ fn main(hp, sp) i64 {
         ir_roundtrip(st, py, get64(examples + i * 8), bigbuf, IR_CAP - 1, env);
         i = i + 1;
     }
+    ir_roundtrip(st, py, "tests/fixtures/u64-ops.ir", bigbuf, IR_CAP - 1, env);
 
     tst_out("[2/3] Interpreted execution\n");
     ir_interp_case(st, py, "examples/fib.ir", "10", 55, outbuf, OUT_CAP - 1, env);
@@ -168,6 +169,7 @@ fn main(hp, sp) i64 {
     ir_interp_case(st, py, "examples/sum.ir", "10", 45, outbuf, OUT_CAP - 1, env);
     ir_interp_case(st, py, "examples/sum.ir", "0", 0, outbuf, OUT_CAP - 1, env);
     ir_interp_case(st, py, "examples/mem.ir", "4096", 66, outbuf, OUT_CAP - 1, env);
+    ir_interp_case(st, py, "tests/fixtures/u64-ops.ir", 0, 42, outbuf, OUT_CAP - 1, env);
 
     let narrow = alloc(1024);
     tst_path(narrow, scratch, "narrow.ir");
@@ -186,6 +188,10 @@ fn main(hp, sp) i64 {
     tst_path(uninit, scratch, "uninit.ir");
     let div0 = alloc(1024);
     tst_path(div0, scratch, "div0.ir");
+    let udiv0 = alloc(1024);
+    tst_path(udiv0, scratch, "udiv0.ir");
+    let urem0 = alloc(1024);
+    tst_path(urem0, scratch, "urem0.ir");
     let args = alloc(1024);
     tst_path(args, scratch, "args.ir");
 
@@ -193,6 +199,8 @@ fn main(hp, sp) i64 {
     if (tst_write_str(bad_label, "fn main():\n  jmp NOPE\n", env) != 0) { wrote = 0; }
     if (tst_write_str(uninit, "fn main():\n  t9 = t0 + 1\n  ret t9\n", env) != 0) { wrote = 0; }
     if (tst_write_str(div0, "fn main():\n  t0 = 7\n  t1 = 0\n  t2 = t0 / t1\n  ret t2\n", env) != 0) { wrote = 0; }
+    if (tst_write_str(udiv0, "fn main():\n  t0 = -1\n  t1 = 0\n  t2 = t0 u64.udiv t1\n  ret t2\n", env) != 0) { wrote = 0; }
+    if (tst_write_str(urem0, "fn main():\n  t0 = -1\n  t1 = 0\n  t2 = t0 u64.urem t1\n  ret t2\n", env) != 0) { wrote = 0; }
     if (tst_write_str(args, "fn main(p0):\n  ret p0\n", env) != 0) { wrote = 0; }
     if (wrote == 0) {
         tst_bad(st, "cannot write the IR fixtures");
@@ -202,11 +210,15 @@ fn main(hp, sp) i64 {
     ir_reject(st, "undefined label", py, bad_label, env);
     ir_reject(st, "read of an uninitialized value", py, uninit, env);
     ir_reject(st, "integer division by zero", py, div0, env);
+    ir_reject(st, "unsigned division by zero", py, udiv0, env);
+    ir_reject(st, "unsigned modulo by zero", py, urem0, env);
     ir_args_case(st, py, args, env);
 
     tst_rm(bad_label);
     tst_rm(uninit);
     tst_rm(div0);
+    tst_rm(udiv0);
+    tst_rm(urem0);
     tst_rm(args);
     return tst_summary(st, "S2-IR");
 }

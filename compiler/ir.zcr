@@ -653,6 +653,12 @@ fn unesc(h, s, n) {
 
 // ---------------------------------------------------------------- syntax
 
+// Explicit unsigned 64-bit arithmetic on bit-pattern operands. They extend
+// the Binop opcode registry without adding a new instruction kind.
+const IR_U64_USHR = 17;
+const IR_U64_UDIV = 18;
+const IR_U64_UREM = 19;
+
 // Reserved disjoint typed f64 binary operations; storage operands are words.
 const IR_F64_FIRST = 32;
 const IR_F64_CMP = 36;
@@ -681,6 +687,8 @@ fn op_code(t, k) {
     if (tk_eq(t, k, ">=", 2)) { return 14; }
     if (tk_eq(t, k, "==", 2)) { return 15; }
     if (tk_eq(t, k, "!=", 2)) { return 16; }
+    let uop = u64_op_code(t, k);
+    if (uop != 0) { return uop; }
     // The printer owns the f64 opcode registry. Keep reading and writing in sync.
     for (var op = IR_F64_FIRST; ir_f64(op); op = op + 1) {
         let spelling = op_text(op);
@@ -705,6 +713,8 @@ fn op_text(c) {
     if (c == 13) { return ">"; }
     if (c == 14) { return ">="; }
     if (c == 15) { return "=="; }
+    let uop = u64_op_text(c);
+    if (uop != 0) { return uop; }
     if (c == 32) { return "f64.add"; }
     if (c == 33) { return "f64.sub"; }
     if (c == 34) { return "f64.mul"; }
@@ -1429,5 +1439,21 @@ fn print_module(h) {
         }
         f = get64(f);
     }
+}
+
+// Kept after the existing IR text layer so the new u64 spellings append to
+// the compiler's string pool instead of shifting older pooled messages.
+fn u64_op_code(t, k) {
+    if (tk_eq(t, k, "u64.ushr", 8)) { return IR_U64_USHR; }
+    if (tk_eq(t, k, "u64.udiv", 8)) { return IR_U64_UDIV; }
+    if (tk_eq(t, k, "u64.urem", 8)) { return IR_U64_UREM; }
+    return 0;
+}
+
+fn u64_op_text(c) {
+    if (c == IR_U64_USHR) { return "u64.ushr"; }
+    if (c == IR_U64_UDIV) { return "u64.udiv"; }
+    if (c == IR_U64_UREM) { return "u64.urem"; }
+    return 0;
 }
 
