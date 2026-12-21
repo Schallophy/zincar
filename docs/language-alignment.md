@@ -26,24 +26,24 @@ threshold before measuring a stable workload.
 
 ## Migrate compiler source before retiring a spelling
 
-Move live dependencies to `use` directives before removing the legacy
-quoted `import` spelling. `use std.<name>` selects a standard-library module;
-`use <module>` selects a local source that the caller lists explicitly with
-`--module-source PATH` or repeated `module = PATH` entries in `zincar.pkg`.
-Bare `use` never searches the filesystem. Keep every live `.zcr` and
-`.zcr.in` source on this canonical form, and pass the matching source list
-through the launchers, manifests, and test harnesses.
+The guidance in this section is now implemented by the live module system:
+`use std.<name>` selects a standard-library module, and `use <module>` selects
+a local source that the caller lists explicitly with `--module-source PATH` or
+repeated `module = PATH` entries in `zincar.pkg`. Bare `use` never searches the
+filesystem. Every live `.zcr` and `.zcr.in` source uses this form, and the
+launchers, manifests and test harnesses pass the matching source lists.
 
-Use forms understood by the last frozen source anchor, not just by an
-already installed compiler. Frozen sources under `bootstrap/`, `seed/`,
-`cc/`, `asm0/` and `seed0/` remain unchanged and may keep the legacy quoted
-form while the anchor chain still compiles them. Keep `import` parsing,
-loading, and module registration working as well: compatibility tests and
-frozen anchor generations still rely on it. Do not retire that support until
-the anchor chain no longer needs it.
+The legacy quoted `import` spelling has been retired from the live loader,
+parser, lexer and toolchain. It now fails with a compile-time diagnostic
+pointing to `use` and `include`. Frozen sources under `bootstrap/`, `seed/`,
+`cc/`, `asm0/` and `seed0/` remain byte-for-byte unchanged; only older frozen
+anchors still contain the quoted form, and each is compiled by its predecessor
+anchor rather than by the live compiler. Keep new source on the canonical
+forms.
 
 The frozen predecessor still requires a semicolon after a return statement,
 even at the end of a line where the live compiler permits omission. Keep
 those semicolons in live compiler sources until a successor anchor can
 compile the migrated sources. Verify that a cold build crosses the boundary
-and reaches byte-identical generations before retiring compatibility paths.
+and reaches byte-identical generations before relying on newer syntax in
+compiler sources.

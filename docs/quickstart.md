@@ -97,8 +97,8 @@ view[0] = 66; // bytes[0] is now 66
 ```
 
 For checked `?` propagation, use `use std.option;` or
-`use std.result;` with `--safe`. A carrier imported by a file path or
-declared by your own module still works with explicit `match`; it does not
+`use std.result;` with `--safe`. A carrier selected from your own listed
+module still works with explicit `match`; it does not
 enable `?`. The [language spec](../spec/v0.md#checked-early-return-bindings)
 explains which functions and bindings support propagation.
 

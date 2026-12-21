@@ -20,8 +20,8 @@ Do not weaken this restriction in a scalar-result improvement.
 
 ## First-party compatibility sample
 
-The baseline survey grep for legacy `std:result` and relative result imports
-found ten direct importers: two examples, seven fixtures, and one experiment
+The baseline survey grep for the former `std:result` and relative result imports
+found ten direct users: two examples, seven fixtures, and one experiment
 (now migrated to `use std.result` or `use result`). Review of direct calls in that sample found propagation
 with `?`, return forwarding, and exhaustive matches, not a bare discarded
 standard Result. This is not a whole-program result-flow analysis: indirect

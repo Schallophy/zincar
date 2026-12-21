@@ -43,41 +43,47 @@ USE = ('// use std.not_a_comment_directive\n'
        'use std.option; // line-final semicolon is optional\n'
        'use std.result\n'
        'use std.io;\n'
-       'import "std.io";\n')
-OLD = 'import "std:io";\nimport "std:option";\nimport "std:result";\n'
+       'use local_io\n')
+REPEATED = 'use std.option;\nuse std.result;\n'
 
 
 def exercise(compiler, root, target, work, *, build, env=None, relative=lambda p: p):
     work = Path(work) / "std-use"
     work.mkdir()
-    (work / "std.io").write_text(
+    local_file = work / "std.io"
+    local_file.write_text(
         "module local_io;\npub fn answer() i64 { return 42; }\n", encoding="ascii")
     # A same-named relative file must not supply a nonexistent standard module.
     (work / "not_registered.zcr").write_text("module not_registered;\n", encoding="ascii")
     std_root = "--stdlib-root=" + (root / "lib").as_posix()
+    local_flag = "--module-source=" + str(relative(local_file))
 
     def source(label, text):
         f = work / (label + ".zcr")
         f.write_bytes(text.encode("ascii"))
         return f
 
-    def preview(f, *args, standard=True):
+    def preview(f, *args, standard=True, local=True):
         options = [std_root] if standard else []
+        if local:
+            options.append(local_flag)
         return subprocess.run([compiler, relative(f), "--safe", "--emit=ir",
                                "--target=" + target, *options, *args],
                               cwd=root, env=env, capture_output=True, timeout=45)
 
     for label, imports, flags in (("use-std-pure", USE, ()),
-                                  ("use-std-mixed", OLD + USE, ("--opt",))):
+                                  ("use-std-mixed", REPEATED + USE, ("--opt",))):
         f = source(label, imports + BODY)
         p = preview(f, *flags)
         assert p.returncode == 0 and p.stdout and not p.stderr, p
-        exe = build(label, relative(f), *flags)
+        exe = build(label, relative(f), *flags, module_sources=(relative(local_file),))
         p = subprocess.run([exe], cwd=work, env=env, capture_output=True, timeout=15)
         assert (p.returncode, p.stdout, p.stderr) == (42, b"use std.io\n", b""), p
     missing = preview(source("unconfigured-root", "use std.io\nfn main() i64 { return 0; }\n"),
-                      standard=False)
+                      standard=False, local=False)
     assert missing.returncode == 1 and b"configured absolute --stdlib-root" in missing.stderr, missing
+    unlisted = preview(source("unlisted-local", "use not_registered\nfn main() i64 { return 0; }\n"))
+    assert unlisted.returncode == 1 and b"unknown local module" in unlisted.stderr, unlisted
 
     main = "\nfn main() i64 { return 0; }\n"
     for label, text, line, diagnostic in (
@@ -96,6 +102,23 @@ def exercise(compiler, root, target, work, *, build, env=None, relative=lambda p
         assert failure.returncode == 1 and not failure.stdout, failure
         assert diagnostic in failure.stderr and (f.name + ":" + str(line) + ":").encode() in failure.stderr, failure
 
+    for label, text, line, diagnostic in (
+        ("legacy-import-std", 'import "std:io";' + main, 1, b"error:"),
+        ("legacy-import-file", 'import "std.io";' + main, 1, b"error:"),
+        ("legacy-import-local", 'fn main() i64 {\n    import "std.io";\n    return 0;\n}\n',
+         2, b"error:"),
+        ("legacy-import-inline", 'fn main() i64 { import "std.io"; return 0; }\n',
+         1, b"lexical error:"),
+    ):
+        f = source(label, text)
+        failure = preview(f)
+        assert failure.returncode == 1 and not failure.stdout, failure
+        assert b"legacy import directive is no longer supported" in failure.stderr, failure
+        assert b"use 'use <module>;'" in failure.stderr, failure
+        assert b'include "path";' in failure.stderr, failure
+        assert diagnostic in failure.stderr, failure
+        assert (f.name + ":" + str(line) + ":").encode() in failure.stderr, failure
+
     # A declared carrier still has to match the canonical shape under the
     # selected toolchain root; using a new spelling cannot bypass the check.
     bad_kit = work / "wrong standard root"
@@ -107,11 +130,12 @@ def exercise(compiler, root, target, work, *, build, env=None, relative=lambda p
     assert failure.returncode == 1 and b"invalid standard carrier declaration" in failure.stderr, failure
 
     # A lookalike still has no standard carrier stamp.
-    (work / "fake-option.zcr").write_text(
+    fake = work / "fake-option.zcr"
+    fake.write_text(
         "module option;\npub enum Option<T> { None, Some(T) }\n", encoding="ascii")
     f = source("file-carrier",
-               'import "fake-option.zcr";\n'
+               'use option\n'
                'fn f() option::Option<i64> { let n = option::Option<i64>.Some(7)?; '
                'return option::Option<i64>.Some(n); }' + main)
-    failure = preview(f)
+    failure = preview(f, "--module-source=" + str(relative(fake)))
     assert failure.returncode == 1 and b"use match for other types" in failure.stderr, failure

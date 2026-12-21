@@ -1,4 +1,4 @@
-"""Exercise raw compiler source spelling and import identity on the installed tool."""
+"""Exercise raw compiler source spelling and dependency identity on the installed tool."""
 import argparse
 import os
 from pathlib import Path
@@ -27,13 +27,15 @@ def exercise(compiler, root, target, work, *, env=None, build=None):
     write(project / "left/same.zcr", "fn left_value() i64 { return 12; }\n")
     write(project / "right/same.zcr", "fn right_value() i64 { return 20; }\n")
 
-    def compile_raw(spelling, label, *, failure=False, source_cwd=False, code_target=target, safe=True, stdlib_root=None):
+    def compile_raw(spelling, label, *, failure=False, source_cwd=False, code_target=target, safe=True, stdlib_root=None, module_sources=()):
         args = [compiler, spelling, "--emit=ir", "--target=" + code_target,
                 "--stdlib-root=" + (stdlib_root or root / "lib").as_posix()]
         if safe:
             args.append("--safe")
         if source_cwd:
             args.append("--source-cwd=" + str(root.resolve()))
+        for module in module_sources:
+            args.append("--module-source=" + str(module))
         if sys.platform == "win32":
             assert "\\" in spelling, (label, spelling)
         proc = subprocess.run(args, cwd=root, env=env, capture_output=True, timeout=90)
@@ -62,7 +64,7 @@ fn main() i64 { return common() + left_value() + right_value(); }
     expect("absolute-dot-basename", str(dot))
 
     legacy_writer = relative_include(project, root / "lib/writer.zcr")
-    mixed = write(project / "mixed runtime.zcr", f"""import "std:io";
+    mixed = write(project / "mixed runtime.zcr", f"""use std.io
 include "{legacy_writer}";
 fn main() i64 {{
     var storage: [64]u8 = [];
@@ -73,10 +75,10 @@ fn main() i64 {{
     return 42;
 }}
 """)
-    # The relative legacy writer and the logical import both include the same
-    # installed rt/zcr.zcr despite distinct spellings. Verify the resulting code.
+    # The relative legacy writer and the standard io module both include the
+    # same installed rt/zcr.zcr despite distinct spellings. Verify the resulting code.
     expect("mixed-runtime-absolute", str(mixed), stdout=b"42")
-    # An explicit physical cwd lets the logical absolute import converge
+    # An explicit physical cwd lets the absolute standard module path converge
     # with the relative source spelling. The installed wrapper supplies it.
     expect("mixed-runtime-relative-cwd", os.path.relpath(mixed, root),
            stdout=b"42", source_cwd=True)
@@ -142,25 +144,38 @@ fn main() i64 { return 42; }
         assert site in stderr and stderr.rstrip().endswith(child.encode()), stderr
 
     missing_at(str(missing), missing, 2, 9, "missing relative.zcr")
-    direct = project / "bad import.zcr"
+    direct = project / "bad include.zcr"
     # The loader strips the comment without moving the filename on the
     # physical line. Use a multibyte comment so byte and character columns differ.
-    import_line = '  /* \u96ea */ import "./left/../missing relative.zcr";'
-    direct.write_bytes(("module entry;\r\n" + import_line + "\r\n").encode())
-    import_column = import_line.encode().index(b'"') + 1
-    missing_at(str(direct), direct, 2, import_column, "missing relative.zcr")
-    nested = write(project / "left/nested import.zcr",
-                   'module nested;\n\n    import "nested missing.zcr";\n')
+    include_line = '  /* \u96ea */ include "./left/../missing relative.zcr";'
+    direct.write_bytes(("module entry;\r\n" + include_line + "\r\n").encode())
+    include_column = include_line.encode().index(b'"') + 1
+    missing_at(str(direct), direct, 2, include_column, "missing relative.zcr")
+    nested = write(project / "left/nested module.zcr",
+                   'module nested;\n\n    include "nested missing.zcr";\n')
     top = write(project / "transitive missing.zcr",
-                'import "left/nested import.zcr";\nfn main() i64 { return 42; }\n')
-    missing_at(str(top), nested, 3, 12, "nested missing.zcr")
+                'use nested\nfn main() i64 { return 42; }\n')
+    missing_at(str(top), nested, 3, 13, "nested missing.zcr", module_sources=[nested])
 
-    # A recognized std import still reports the caller if its installed
+    # A selected standard module still reports the caller if its installed
     # module file is unavailable. The override is an existing, empty directory.
     empty_stdlib = project / "empty stdlib"
     empty_stdlib.mkdir()
-    missing_std = write(project / "missing std.zcr", '// leading line\nimport "std:io";\n')
-    missing_at(str(missing_std), missing_std, 2, 8, "stdio.zcr", stdlib_root=empty_stdlib)
+    missing_std = write(project / "missing std.zcr", '// leading line\nuse std.io\n')
+    missing_at(str(missing_std), missing_std, 2, 5, "stdio.zcr", stdlib_root=empty_stdlib)
+
+    # Retired quoted import directives are compile errors and name the live
+    # alternatives; none may parse as an expression or identifier.
+    for label, text, line, kind in (
+        ("legacy-file-import", '// comment\nimport "common.zcr";\n', 2, b"error:"),
+        ("legacy-std-import", '// comment\nimport "std:io";\n', 2, b"error:"),
+        ("legacy-inline-import", 'fn main() i64 { import "common.zcr"; return 0; }\n', 1, b"lexical error:"),
+    ):
+        f = write(project / (label + ".zcr"), text)
+        stderr = compile_raw(str(f), label, failure=True)
+        assert b"legacy import directive is no longer supported" in stderr, stderr
+        assert b"use 'use <module>;'" in stderr and b'include "path";' in stderr, stderr
+        assert kind in stderr and (f.name + ":" + str(line) + ":").encode() in stderr, stderr
     broken = write(project / "left/bad semantic.zcr", """// first line
 fn broken() i64 { return nonexistent_path_test_symbol; }
 """)
@@ -177,7 +192,7 @@ fn main() i64 { return common() + 32; }
 """)
         expect("posix-literal-backslash", str(literal_backslash))
         expect("cross-target-literal-backslash", str(literal_backslash), code_target="windows-x86_64")
-        # This is the inherited lexical import convention. The OS would
+        # This is the inherited lexical path convention. The OS would
         # traverse left/link/.. into right; the loader resolves left first.
         (project / "right/nested").mkdir()
         (project / "left/link").symlink_to("../right/nested", target_is_directory=True)
@@ -200,7 +215,7 @@ fn main() i64 { return upper_value() + lower_value(); }
         else:
             print("SOURCE PATH NOTE: POSIX filesystem is case-insensitive", flush=True)
     print("SOURCE PATH PASS: raw path spellings, dot segments, distinct basenames, mixed runtime, "
-          "missing import and physical source diagnostic", flush=True)
+          "missing dependency and physical source diagnostic", flush=True)
 
 
 if __name__ == "__main__":
