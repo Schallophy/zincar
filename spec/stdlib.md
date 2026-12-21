@@ -218,6 +218,12 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/f64_format.zcr` | 160 | canonical binary64 bit-pattern decimal formatting |
 | `lib/f32_format.zcr` | 164 | canonical binary32 bit-pattern decimal formatting |
 | `lib/shortest_decimal.zcr` | 407 | shared exact shortest-decimal big-integer include engine |
+| `lib/f64_parse.zcr` | 36 | exact binary64 decimal parsing kernel (bit API) |
+| `lib/f32_parse.zcr` | 36 | exact binary32 decimal parsing kernel (bit API) |
+| `lib/float_parse.zcr` | 375 | shared exact decimal parser (bounded stack big integers) |
+| `lib/float_bigint.zcr` | 316 | shared base-2^32 unsigned big-integer include engine |
+| `lib/math.zcr` | 644 | deterministic bit-pattern abs/round/min/max/sqrt/fma |
+| `lib/transcend.zcr` | 638 | deterministic sin/cos/exp/log/pow bit APIs |
 | `lib/map.zcr` | 272 | string -> i64 open-addressing map |
 | `lib/path.zcr` | 130 | legacy join / dir / base / ext / absolute checks |
 | `lib/path_bytes.zcr` | 111 | checked lexical POSIX/Windows byte paths |
@@ -267,7 +273,7 @@ var r: []u8 = 0;
 unsafe { r = alloc(65536); }
 region_init(r);
 
-let sb = strbuf_new(r, 64);
+let sb = strbuf_new(r, 4);
 strbuf_append(sb, "count=");
 strbuf_put_i64(sb, 42);
 let text = strbuf_finish(sb);       // "count=42"
@@ -1430,3 +1436,74 @@ longest output is 15 bytes, for example `-1.28031695e-36` or
 f-string, an ordinary `f32` value is converted with `f32_to_bits` and written
 through `f32_format::write_bits`; on targets without ordinary `f32` support
 the placeholder is rejected with the ordinary-f32 target restriction.
+
+
+## Binary64 decimal parsing (`lib/f64_parse.zcr`)
+
+Use `use f64_parse` and list `lib/f64_parse.zcr` with
+`--module-source lib/f64_parse.zcr` (or a project manifest). The module parses
+strict decimal text from a `scoped []u8` into an exact binary64 bit pattern
+using bounded stack big integers; it does not use host floating point, libc
+`strtod`, locale state, or heap allocation. It is available on every target
+and backend.
+
+- `parse_bits(src)` and alias `f64_parse_bits(src)` return
+  `f64_parse::Parse.Value(bits: u64)` or `Parse.Invalid(offset: i64)`.
+- Grammar: optional sign, finite digits with optional single decimal point
+  and optional `e`/`E` exponent (at least one digit overall), or
+  ASCII-case-insensitive `inf`/`infinity`/`nan` with optional sign. No
+  whitespace, underscores, hex floats, or NaN payloads. Malformed offsets point
+  at the first invalid or missing byte.
+- Rounding is exact round-to-nearest, ties-to-even with gradual subnormal,
+  overflow-to-infinity, underflow-to-zero and signed-zero/NaN rules. It
+  retains up to 1000 significant digits plus a sticky flag (enough for every
+  binary64 midpoint), handles arbitrary-length inputs, and round-trips all
+  canonical text from `lib/f64_format.zcr`.
+- Constants: `MAX_SIGNIFICANT_DIGITS = 1000`, `QNAN =
+  0x7ff8000000000000`, `POSITIVE_INFINITY = 0x7ff0000000000000`.
+- Shared include engines: `lib/float_parse.zcr` and `lib/float_bigint.zcr`.
+  Full contract: [f64.md](f64.md#binary64-decimal-parsing-kernel).
+
+## Binary32 decimal parsing (`lib/f32_parse.zcr`)
+
+Use `use f32_parse` and list `lib/f32_parse.zcr` with
+`--module-source lib/f32_parse.zcr`. Same grammar, API (`Parse.Value` /
+`Parse.Invalid`), error offsets, exact ties-to-even rounding, and target
+independence as `f64_parse`, with the binary32 pattern in the low 32 bits and
+bits 32..63 zero. Uses at most 160 significant digits plus sticky (every
+binary32 midpoint has fewer than 115 significant decimal digits).
+`MAX_SIGNIFICANT_DIGITS = 160`, `QNAN = 0x7fc00000`,
+`POSITIVE_INFINITY = 0x7f800000`; aliases `f32_parse_bits`. Full contract:
+[f32.md](f32.md#binary32-decimal-parsing-kernel).
+
+## Deterministic math kernels (`lib/math.zcr`, `lib/transcend.zcr`)
+
+`lib/math.zcr` defines target-independent, pure-integer bit APIs for both
+binary64 (`f64_*`) and binary32 (`f32_*`), using `u64` words (binary32 uses
+low 32 bits, returns high bits zero). Use `use math` and
+`--module-source lib/math.zcr`:
+
+- Exact sign/ordering: `f64_abs`, `f64_copysign`, `f64_min`, `f64_max` (and
+  `f32_*`). `min`/`max` ignore a single NaN, return canonical quiet NaN for
+  two NaNs, and order `-0` below `+0`.
+- Integer rounding: `f64_floor`, `f64_ceil`, `f64_trunc`, `f64_round` (and
+  `f32_*`). `round` ties away from zero; NaN/infinity/signed zero preserve
+  input bits where applicable.
+- `f64_sqrt`/`f32_sqrt` correctly rounded round-to-nearest-even; NaN and
+  negative finite inputs return canonical quiet NaN, `±0` preserve sign,
+  `+inf` stays `+inf`.
+- `f64_fma`/`f32_fma` compute `a*b+c` with one exact final rounding using
+  the shared base-2^32 big-integer engine; invalid `0*inf` produces canonical
+  quiet NaN and exact cancellation produces `+0` under round-to-nearest-even.
+
+`lib/transcend.zcr` defines `f64_sin`, `f64_cos`, `f64_exp`, `f64_log`,
+`f64_pow` and `f32_*` bit APIs with one shared pure-Zincar algorithm on the
+four-platform ordinary-f64 matrix, no libm, and no target-specific paths.
+Requires a target with ordinary `f64` support; use `use transcend` and
+`--module-source lib/transcend.zcr`. Accuracy contract: 2 ULP for `sin`,
+`cos`, `exp`, `log` (binary64 and binary32); `pow` 4 ULP binary64 and 2 ULP
+binary32. Special values and `pow` negative/integer rules are exact; results
+are bit-identical across native, LLVM and IR interpreter. Full details and
+non-goals (no long double, no fenv/rounding modes, no implicit mixing, no
+softfloat hot-arithmetic fallback): [f64.md](f64.md#deterministic-math-kernels-libmathzcr-libtranscendzcr)
+and [f32.md](f32.md).

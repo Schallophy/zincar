@@ -1,0 +1,36 @@
+module f32_parse;
+
+include "float_parse.zcr";
+
+// Exact decimal parsing for IEEE-754 binary32 bit patterns.
+//
+// parse_bits accepts strict decimal text (optional sign, digits with optional
+// single fraction, optional decimal exponent, or ASCII case-insensitive
+// inf/infinity/nan) and returns the exact rounded binary32 bit pattern in the
+// low 32 bits of u64, or the offset of the first invalid/missing byte.
+//
+// No floating-point arithmetic, libc strtod, locale, heap allocation, or
+// target-specific rules are used. Rounding is round-to-nearest, ties-to-even,
+// with gradual underflow and overflow to signed infinity. NaN parses to the
+// canonical quiet NaN 0x7fc00000 (the sign bit is preserved for -nan).
+
+pub enum Parse { Value(u64), Invalid(i64) }
+pub const MAX_SIGNIFICANT_DIGITS = 160;
+pub const QNAN = 0x7fc00000;
+pub const POSITIVE_INFINITY = 0x7f800000;
+
+pub fn parse_bits(src: scoped []u8) self::Parse {
+    match (fp_parse_impl(src, 0)) {
+        case Bits(value) { return self::Parse.Value(value); }
+        case Invalid(at) { return self::Parse.Invalid(at); }
+    }
+    return self::Parse.Invalid(0);
+}
+
+pub fn f32_parse_bits(src: scoped []u8) self::Parse {
+    match (self::parse_bits(src)) {
+        case Value(value) { return self::Parse.Value(value); }
+        case Invalid(at) { return self::Parse.Invalid(at); }
+    }
+    return self::Parse.Invalid(0);
+}

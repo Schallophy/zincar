@@ -1,0 +1,29 @@
+// Binary32 decimal parse acceptance fixture (runs on every target).
+use f32_parse
+
+fn f32p_ub(v: i64) u64 { return v.trunc_u64(); }
+fn f32p_ok(s: scoped []u8, want: u64) bool {
+    match (f32_parse::parse_bits(s)) {
+        case Value(v) { return v == want; }
+        case Invalid(_) { return false; }
+    }
+    return false;
+}
+fn f32p_bad(s: scoped []u8, at: i64) bool {
+    match (f32_parse::parse_bits(s)) {
+        case Value(_) { return false; }
+        case Invalid(got) { return got == at; }
+    }
+    return false;
+}
+fn main() i64 {
+    if (!f32p_ok("1", 1065353216)) { return 1; }
+    if (!f32p_ok("-0", 2147483648)) { return 2; }
+    if (!f32p_ok("0.1", 1036831949)) { return 3; }
+    if (!f32p_ok("1e-45", 1)) { return 4; }
+    if (!f32p_ok("3.4028235e38", 2139095039)) { return 5; }
+    if (!f32p_ok("3.4028236e38", 2139095040)) { return 6; }
+    if (!f32p_ok("-nan", 4290772992)) { return 7; }
+    if (!f32p_bad("1e+", 3) || !f32p_bad("1.2.3", 3) || !f32p_bad("infx", 3)) { return 8; }
+    return 42;
+}

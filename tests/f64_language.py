@@ -42,7 +42,7 @@ def host_target():
     }.get((system, machine), "")
 
 
-def emit_ir(source, target, opt):
+def emit_ir(source, target, opt, modules=()):
     names = [".build/test/zincar1"]
     if target == "macos-aarch64":
         names.append(".build/zincar1.aarch64")
@@ -53,6 +53,8 @@ def emit_ir(source, target, opt):
     compiler = next((ROOT / name for name in names if (ROOT / name).is_file()), None)
     assert compiler is not None, ("missing native compiler for IR emission", names)
     args = [str(compiler), str(source), "--emit=ir", "--target=" + target, "--safe"]
+    for module in modules:
+        args.append("--module-source=" + module)
     if opt:
         args.append("--opt")
     p = run(*args)
@@ -113,11 +115,14 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
     p = run(DRIVER, "check", path)
     assert p.returncode != 0 and not p.stdout and b"f64 function may not fall through" in p.stderr, p
     path.write_text("fn main() i64{return i64_from_f64(f64_from_i64(40));}")
-    for target in ("macos-x86_64",):
+    for target in ("macos-x86_64", "windows-x86_64"):
         p = run(DRIVER, "check", path, f"--target={target}")
-        assert p.returncode != 0 and b"ordinary f64" in p.stderr, p
-    p = run(DRIVER, "build", path, "--backend=llvm", "--target=windows-x86_64", "-o", exe)
-    assert p.returncode and b"LLVM backend supports only" in p.stderr, p
+        assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), (target, p)
+    # Intel macOS and standalone Windows LLVM target gates both accept
+    # ordinary f64. Cross-host checks verify LLVM IR emission without linking.
+    ir = work / "f64-windows.ll"
+    p = run(ROOT / ".build/test/zincar1", path, "--emit=llvm", "--target=windows-x86_64", "--safe")
+    assert p.returncode == 0 and b"x86_64-pc-windows-msvc" in p.stdout, p
     path.write_text('export "C" fn value() i64 { return i64_from_f64(f64_from_i64(42)); }')
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
         for backend in ("native", "llvm"):
@@ -148,15 +153,39 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                 p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
                 assert (p.returncode, p.stdout, p.stderr) == (42, F32_FSTRING_OUT, b""), (args, p)
 
-    # Compiler-emitted IR through the reference interpreter, default and --opt.
+    # Compiler-emitted IR through the reference interpreter, default and --opt,
+    # including exact cross-backend agreement for parse/math/transcend bits.
     target = host_target()
-    if target in ("linux-x86_64", "macos-aarch64"):
+    if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
         for opt in (False, True):
             ir = work / ("f32-ir-" + ("opt" if opt else "default") + ".ir")
             ir.write_bytes(emit_ir(F32_TYPED, target, opt))
             p = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "ir/interp.py"), str(ir)],
                                cwd=ROOT, capture_output=True, timeout=120)
             assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (opt, p)
+        for label, fixture, modules in (
+            ("f64-parse", "tests/fixtures/f64/parse.zcr", ("lib/f64_parse.zcr",)),
+            ("f32-parse", "tests/fixtures/f32/parse.zcr", ("lib/f32_parse.zcr",)),
+            ("math-bits", "tests/fixtures/math.zcr", ("lib/math.zcr",)),
+            ("transcend-bits", "tests/fixtures/transcend_bits.zcr", ("lib/transcend.zcr",)),
+        ):
+            for opt in (False, True):
+                ir = work / (label + ("-opt" if opt else "") + ".ir")
+                ir.write_bytes(emit_ir(fixture, target, opt, modules))
+                p = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "ir/interp.py"), str(ir)],
+                                   cwd=ROOT, capture_output=True, timeout=120)
+                assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (label, opt, p)
+        # Native and LLVM produce the same exact deterministic bits as the IR
+        # fixture for the transcendental kernel.
+        for backend in ("native", "llvm"):
+            for opt_index, opt in enumerate(([], ["--opt"])):
+                built = work / f"transcend-bits-{backend}-{opt_index}"
+                p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
+                        "--module-source", "lib/transcend.zcr",
+                        "-o", built, ROOT / "tests/fixtures/transcend_bits.zcr")
+                assert p.returncode == 0, p
+                p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
+                assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (backend, opt, p)
 
     # i64_from_f32 traps are identical across native/LLVM (default, --opt) and IR.
     for trap in F32_TRAPS:
@@ -168,7 +197,7 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                 assert p.returncode == 0, (trap, backend, opt, p)
                 p = run(built)
                 assert p.returncode == 1 and b"i64_from_f32 out of range" in p.stderr, (trap, p)
-        if target in ("linux-x86_64", "macos-aarch64"):
+        if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
             ir = work / (trap.stem + ".ir")
             ir.write_bytes(emit_ir(trap, target, False))
             p = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "ir/interp.py"), str(ir)],
@@ -220,9 +249,9 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
     p = run(DRIVER, "check", path)
     assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
     p = run(DRIVER, "check", path, "--target=macos-x86_64")
-    assert p.returncode != 0 and not p.stdout and b"ordinary f32" in p.stderr, p
-    p = run(DRIVER, "build", path, "--backend=llvm", "--target=windows-x86_64", "-o", exe)
-    assert p.returncode and b"LLVM backend supports only" in p.stderr, p
+    assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
+    p = run(DRIVER, "check", path, "--target=windows-x86_64")
+    assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
     for source, message in (
         ('use std.io\nfn main() i64 { let x = f32_from_i64(1); let s = f"{x}"; return 0; }\n',
          b"f-string is not a value"),
@@ -236,11 +265,11 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
         assert p.returncode != 0 and not p.stdout and message in p.stderr, (source, p)
 
     path.write_text("fn main() i64{return i64_from_f32(f32_from_i64(40));}")
-    for target in ("macos-x86_64",):
+    for target in ("macos-x86_64", "windows-x86_64"):
         p = run(DRIVER, "check", path, f"--target={target}")
-        assert p.returncode != 0 and b"ordinary f32" in p.stderr, p
-    p = run(DRIVER, "build", path, "--backend=llvm", "--target=windows-x86_64", "-o", exe)
-    assert p.returncode and b"LLVM backend supports only" in p.stderr, p
+        assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), (target, p)
+    p = run(ROOT / ".build/test/zincar1", path, "--emit=llvm", "--target=windows-x86_64", "--safe")
+    assert p.returncode == 0 and b"x86_64-pc-windows-msvc" in p.stdout, p
     path.write_text('export "C" fn value() i64 { return i64_from_f32(f32_from_i64(42)); }')
     for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
         for backend in ("native", "llvm"):

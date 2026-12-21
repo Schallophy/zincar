@@ -184,6 +184,52 @@ def _f32_round(value: Fraction, sign: int) -> int:
     return (sign << 31) | q
 
 
+def _f64_round(value: Fraction, sign: int) -> int:
+    """Round a positive exact Fraction to binary64 with ties-to-even."""
+    if value == 0:
+        return sign << 63
+    num = value.numerator
+    den = value.denominator
+    e = num.bit_length() - den.bit_length()
+    if e >= 0:
+        if num < (den << e):
+            e -= 1
+    elif (num << (-e)) < den:
+        e -= 1
+
+    def scaled_round(shift: int) -> int:
+        if shift >= 0:
+            n = num << shift
+            d = den
+        else:
+            n = num
+            d = den << (-shift)
+        q, r = divmod(n, d)
+        twice = r << 1
+        if twice > d or (twice == d and (q & 1)):
+            q += 1
+        return q
+
+    if e >= -1022:
+        q = scaled_round(52 - e)
+        if q == (1 << 53):
+            q >>= 1
+            e += 1
+        if e > 1023:
+            return (sign << 63) | (0x7FF << 52)
+        return (sign << 63) | ((e + 1023) << 52) | (q - (1 << 52))
+    q = scaled_round(1074)
+    if q == 0:
+        return sign << 63
+    if q >= (1 << 52):
+        return (sign << 63) | (1 << 52)
+    return (sign << 63) | q
+
+
+def _f64_to_float(bits: int) -> float:
+    return struct.unpack("<d", (bits & MASK).to_bytes(8, "little"))[0]
+
+
 def _f32_to_float(bits: int) -> float:
     return struct.unpack("<f", (bits & 0xFFFFFFFF).to_bytes(4, "little"))[0]
 
@@ -321,7 +367,110 @@ def _apply_f32_op(op: str, a: int, b: int) -> int:
     raise IRRuntimeError(f"Unknown operator: {op!r}")
 
 
+def _apply_f64_op(op: str, a: int, b: int) -> int:
+    if op == "f64.i64":
+        n = i64(a)
+        sign = 1 if n < 0 else 0
+        mag = -n if n < 0 else n
+        if mag == 0:
+            return 0
+        return _f64_round(Fraction(mag), sign)
+    if op == "f64.to_i64.in_range":
+        sign, kind, value = _f64_decode(a)
+        if kind == "nan" or kind == "inf":
+            raise IRRuntimeError("f64.to_i64.in_range out of range")
+        if kind == "zero":
+            return 0
+        q = value.numerator // value.denominator
+        if sign:
+            q = -q
+        if q < -(1 << 63) or q >= (1 << 63):
+            raise IRRuntimeError("f64.to_i64.in_range out of range")
+        return i64(q)
+    if op == "f64.from_f32":
+        return i64(_f64_from_f32_bits(a))
+    if op in ("f64.lt", "f64.le", "f64.gt", "f64.ge", "f64.eq", "f64.ne"):
+        fa = _f64_to_float(a)
+        fb = _f64_to_float(b)
+        if op == "f64.lt":
+            return int(fa < fb)
+        if op == "f64.le":
+            return int(fa <= fb)
+        if op == "f64.gt":
+            return int(fa > fb)
+        if op == "f64.ge":
+            return int(fa >= fb)
+        if op == "f64.eq":
+            return int(fa == fb)
+        return int(fa != fb)
+
+    sa, ka, va = _f64_decode(a)
+    sb, kb, vb = _f64_decode(b)
+    if op == "f64.add" or op == "f64.sub":
+        if op == "f64.sub":
+            sb ^= 1
+        if ka == "nan" or kb == "nan":
+            return F64_QNAN
+        if ka == "inf" or kb == "inf":
+            if ka == "inf" and kb == "inf":
+                if sa != sb:
+                    return F64_QNAN
+                return (sa << 63) | (0x7FF << 52)
+            if ka == "inf":
+                return (sa << 63) | (0x7FF << 52)
+            return (sb << 63) | (0x7FF << 52)
+        if ka == "zero" and kb == "zero":
+            if sa == 1 and sb == 1:
+                return 1 << 63
+            return 0
+        xa = Fraction(0) if ka == "zero" else va
+        xb = Fraction(0) if kb == "zero" else vb
+        if sa:
+            xa = -xa
+        if sb:
+            xb = -xb
+        total = xa + xb
+        if total == 0:
+            return 0
+        sign = 1 if total < 0 else 0
+        if sign:
+            total = -total
+        return _f64_round(total, sign)
+
+    if op == "f64.mul":
+        sign = sa ^ sb
+        if ka == "nan" or kb == "nan":
+            return F64_QNAN
+        if (ka == "inf" and kb == "zero") or (ka == "zero" and kb == "inf"):
+            return F64_QNAN
+        if ka == "inf" or kb == "inf":
+            return (sign << 63) | (0x7FF << 52)
+        if ka == "zero" or kb == "zero":
+            return sign << 63
+        return i64(_f64_round(va * vb, sign))
+
+    if op == "f64.div":
+        sign = sa ^ sb
+        if ka == "nan" or kb == "nan":
+            return F64_QNAN
+        if (ka == "inf" and kb == "inf") or (ka == "zero" and kb == "zero"):
+            return F64_QNAN
+        if ka == "inf":
+            return (sign << 63) | (0x7FF << 52)
+        if kb == "inf":
+            return sign << 63
+        if kb == "zero":
+            return (sign << 63) | (0x7FF << 52)
+        if ka == "zero":
+            return sign << 63
+        return i64(_f64_round(va / vb, sign))
+
+    raise IRRuntimeError(f"Unknown operator: {op!r}")
+
+
 def apply_binop(op: str, a: int, b: int) -> int:
+    if op.startswith("f64."):
+        return i64(_apply_f64_op(op, a, b))
     if op.startswith("f32.") or op == "f64.from_f32":
         return _apply_f32_op(op, a, b)
     if op == "+":

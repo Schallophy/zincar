@@ -671,9 +671,13 @@ fn ir_f32(op) { return op >= IR_F32_FIRST && op <= 57; }
 fn ir_float(op) { return ir_f64(op) || ir_f32(op); }
 
 // Shared source and raw IR capability. C transport remains separate.
+// Ordinary IEEE f32/f64 are available on standalone Linux x86-64, both macOS
+// targets (native and LLVM) and Windows x86-64 (native and standalone LLVM).
+// The hosted C ABI float transport remains a distinct representation.
 fn ordinary_f64(h) {
+    if (c_abi(h)) { return 0; }
     let t = get64(h + 136);
-    return !c_abi(h) && (t == 0 || t == 2 || (t == 3 && !get64(h + 160)));
+    return t == 0 || t == 1 || t == 2 || t == 3;
 }
 fn ordinary_f32(h) { return ordinary_f64(h); }
 
