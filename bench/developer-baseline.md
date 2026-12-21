@@ -33,7 +33,7 @@ OS caches, fixing CPU frequencies, or process-internal CPU time.
 | Phase | Timing boundary |
 | --- | --- |
 | `launcher_help` | Launch the installed public command with `--help`; measure first stdout byte and exit. This measures launcher startup, not compilation. |
-| `script_jit` | Installed no-cache `zincar run` on a script that emits one known line; measure first stdout byte and exit. This includes in-memory compile/launch, always using the native JIT. Use `--no-jit` when benchmarking a revision that has no native script runner for this host. |
+| `script_jit` | Installed no-cache `zincar run` on a script that emits one known line; measure first stdout byte and exit. This includes in-memory optimized compile/launch, always using the native JIT; `--opt` is accepted and idempotent. Use `--no-jit` when benchmarking a revision that has no native script runner for this host. |
 | `compiler_emit` | Run the installed compiler directly and write native assembly or LLVM IR. The result is hashed after every sample, outside timing. It excludes assembling, linking, launching the program, and artifact cache hits. The default workload is Zincar compiling itself; `--compile-workload zjq` or `kernel` selects a real smaller workload. |
 | `native_runtime` | Build the checksum kernel once, then launch the resulting native executable directly on a deterministic binary file. This captures whole process time and first output (after processing the input), including launch and I/O but never compilation. Both an independent Python rolling checksum and exact stdout bytes are checked. |
 
@@ -47,4 +47,4 @@ publishing a timing for incorrect work.
 
 For compiler stage breakdown, bootstrap timing and cache-hit costs, use
 the existing [compiler baseline](compile-baseline.md). For separate
-installation cost and JIT peak RSS, see the original [JIT benchmark](jit.md).
+installation cost and JIT peak RSS, see the [JIT benchmark](jit.md).
