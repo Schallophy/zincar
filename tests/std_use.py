@@ -46,6 +46,49 @@ USE = ('// use std.not_a_comment_directive\n'
        'use local_io\n')
 REPEATED = 'use std.option;\nuse std.result;\n'
 
+FLOAT = """
+use std.math
+use std.math;
+use std.transcend
+use std.f64_parse;
+use std.f32_parse
+
+fn fp_ub(v: i64) u64 { return v.trunc_u64(); }
+fn fp_close(got: u64, want: u64, max: i64) bool {
+    var d = got.trunc_i64() - want.trunc_i64();
+    if (d < 0) { d = 0 - d; }
+    return d <= max;
+}
+fn main() i64 {
+    if (math::f64_sqrt(4611686018427387904) != 4609047870845172685) { return 1; }
+    if (math::f32_sqrt(1073741824) != 1068827891) { return 2; }
+    if (math::f32_round(1056964608) != 1065353216) { return 3; }
+    if (math::f64_fma(4607182418800017408, 4599075939470750515,
+                      fp_ub(-4616189618054758400)) != fp_ub(-4618891777831180698)) { return 4; }
+    match (f64_parse::parse_bits(str_view("1.5"))) {
+        case Value(bits) { if (bits != 4609434218613702656) { return 5; } }
+        case Invalid(_) { return 6; }
+    }
+    match (f64_parse::parse_bits(str_view("1e+"))) {
+        case Value(_) { return 7; }
+        case Invalid(at) { if (at != 3) { return 8; } }
+    }
+    match (f32_parse::parse_bits(str_view("0.1"))) {
+        case Value(bits) { if (bits != 1036831949) { return 9; } }
+        case Invalid(_) { return 10; }
+    }
+    if (f32_parse::MAX_SIGNIFICANT_DIGITS != 160 || f32_parse::QNAN != 0x7fc00000) { return 11; }
+    if (!fp_close(transcend::f64_sin(4607182418800017408), 4605754516372524270, 2)) { return 12; }
+    if (!fp_close(transcend::f64_cos(4607182418800017408), 4603041830072026764, 2)) { return 13; }
+    if (!fp_close(transcend::f64_exp(4607182418800017408), 4613303445314885481, 2)) { return 14; }
+    if (!fp_close(transcend::f64_log(4611686018427387904), 4604418534313441775, 2)) { return 15; }
+    if (!fp_close(transcend::f64_pow(4611686018427387904, 4602678819172646912), 4609047870845172685, 4)) { return 16; }
+    if (transcend::f64_cos(0) != 4607182418800017408) { return 17; }
+    if (!fp_close(transcend::f32_pow(1091567616, 1056964608), 1077936128, 2)) { return 18; }
+    return 42;
+}
+"""
+
 
 def exercise(compiler, root, target, work, *, build, env=None, relative=lambda p: p):
     work = Path(work) / "std-use"
@@ -63,10 +106,11 @@ def exercise(compiler, root, target, work, *, build, env=None, relative=lambda p
         f.write_bytes(text.encode("ascii"))
         return f
 
-    def preview(f, *args, standard=True, local=True):
+    def preview(f, *args, standard=True, local=True, modules=()):
         options = [std_root] if standard else []
         if local:
             options.append(local_flag)
+        options.extend(modules)
         return subprocess.run([compiler, relative(f), "--safe", "--emit=ir",
                                "--target=" + target, *options, *args],
                               cwd=root, env=env, capture_output=True, timeout=45)
@@ -82,13 +126,61 @@ def exercise(compiler, root, target, work, *, build, env=None, relative=lambda p
     missing = preview(source("unconfigured-root", "use std.io\nfn main() i64 { return 0; }\n"),
                       standard=False, local=False)
     assert missing.returncode == 1 and b"configured absolute --stdlib-root" in missing.stderr, missing
+    missing_math = preview(source("unconfigured-math", "use std.math\nfn main() i64 { return 0; }\n"),
+                           standard=False, local=False)
+    assert missing_math.returncode == 1 and b"configured absolute --stdlib-root" in missing_math.stderr, missing_math
     unlisted = preview(source("unlisted-local", "use not_registered\nfn main() i64 { return 0; }\n"))
     assert unlisted.returncode == 1 and b"unknown local module" in unlisted.stderr, unlisted
+
+    float_source = source("std-float", FLOAT)
+    for label, flags in (("std-float", ()), ("std-float-opt", ("--opt",))):
+        p = preview(float_source, *flags)
+        assert p.returncode == 0 and p.stdout and not p.stderr, p
+        exe = build(label, relative(float_source), *flags)
+        p = subprocess.run([exe], cwd=work, env=env, capture_output=True, timeout=15)
+        assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
+
+    # A public std module is not shadowed by an explicit local module source;
+    # selecting both is a duplicate module declaration.
+    fake_math = work / "explicit-math.zcr"
+    fake_math.write_text(
+        "module math;\npub fn f64_sqrt(bits: u64) u64 { return 0; }\n", encoding="ascii")
+    conflict = source("std-module-conflict", "use std.math\nuse math\nfn main() i64 { return 0; }\n")
+    failure = preview(conflict, modules=("--module-source=" + str(relative(fake_math)),))
+    assert failure.returncode == 1 and not failure.stdout, failure
+    assert b"duplicate or reserved module name" in failure.stderr, failure
+
+    # Internal providers keep the explicit --module-source override rule:
+    # std.io uses the substituted f64_format provider instead of its companion.
+    fake_format = work / "explicit-f64-format.zcr"
+    fake_format.write_text(
+        "module f64_format;\n"
+        "pub fn write_bits(fd: i64, bits: u64) i64 {\n"
+        '    unsafe { sys_write(fd, ptr("!"), 1); }\n'
+        "    return 0;\n"
+        "}\n", encoding="ascii")
+    override = source("std-io-provider-override",
+                      'use std.io\nfn main() i64 {\n'
+                      '    let one = f64_from_i64(1);\n'
+                      '    if io::println(f"{one}") != 0 { return 1; }\n'
+                      '    return 42;\n'
+                      '}\n')
+    p = preview(override, modules=("--module-source=" + str(relative(fake_format)),))
+    assert p.returncode == 0 and p.stdout and not p.stderr, p
+    exe = build("std-io-provider-override", relative(override),
+                module_sources=(relative(fake_format),))
+    p = subprocess.run([exe], cwd=work, env=env, capture_output=True, timeout=15)
+    assert (p.returncode, p.stdout, p.stderr) == (42, b"!\n", b""), p
 
     main = "\nfn main() i64 { return 0; }\n"
     for label, text, line, diagnostic in (
         ("unknown", "use std.not_registered" + main, 1, b"unknown standard module"),
         ("case-sensitive", "use std.IO" + main, 1, b"unknown standard module"),
+        ("internal-f64-format", "use std.f64_format" + main, 1, b"unknown standard module"),
+        ("internal-f32-format", "use std.f32_format" + main, 1, b"unknown standard module"),
+        ("internal-float-parse", "use std.float_parse" + main, 1, b"unknown standard module"),
+        ("internal-float-bigint", "use std.float_bigint" + main, 1, b"unknown standard module"),
+        ("internal-shortest-decimal", "use std.shortest_decimal" + main, 1, b"unknown standard module"),
         ("nested-path", "use std.io.extra" + main, 1, b"expected use std.<module>"),
         ("path-separator", "use std.io/other" + main, 1, b"expected use std.<module>"),
         ("relative-dot", "use std..io" + main, 1, b"expected use std.<module>"),
