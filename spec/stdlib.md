@@ -215,7 +215,9 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/region.zcr` | 101 | caller-owned arena; the backing block is allocated in the caller |
 | `lib/vec.zcr` | 140 | fixed-capacity i64 vector on a region |
 | `lib/strbuf.zcr` | 217 | bounded string builder (decimal / hex / bool) |
-| `lib/f64_format.zcr` | 526 | canonical binary64 bit-pattern decimal formatting |
+| `lib/f64_format.zcr` | 160 | canonical binary64 bit-pattern decimal formatting |
+| `lib/f32_format.zcr` | 164 | canonical binary32 bit-pattern decimal formatting |
+| `lib/shortest_decimal.zcr` | 407 | shared exact shortest-decimal big-integer include engine |
 | `lib/map.zcr` | 272 | string -> i64 open-addressing map |
 | `lib/path.zcr` | 130 | legacy join / dir / base / ext / absolute checks |
 | `lib/path_bytes.zcr` | 111 | checked lexical POSIX/Windows byte paths |
@@ -1365,3 +1367,50 @@ otherwise lowercase scientific notation with explicit sign and at least two
 exponent digits (`1e-05`, `1e+16`, `5e-324`). The formatter uses bounded
 fixed-size stack big integers and never calls `snprintf` or a libc/locale
 conversion.
+
+## Binary32 decimal formatting (`lib/f32_format.zcr`)
+
+Use `use f32_format` and list `lib/f32_format.zcr` with
+`--module-source lib/f32_format.zcr` (or a project manifest). The module
+formats an IEEE-754 binary32 **bit pattern** carried in the low 32 bits of a
+`u64` word (a `u32` pattern widens implicitly; bits 32..63 are ignored)
+without floating-point arithmetic, libc, locale rules, or heap allocation.
+Because the input is a word, the formatter works on all targets and backends,
+including targets without ordinary f32 source support, and produces identical
+bytes everywhere. The canonical text, threshold rationale, and rounding
+contract are in [f32.md](f32.md#binary32-decimal-formatting-kernel). This
+bit-pattern API does not claim ordinary `f32` source values or f-string
+integration.
+
+```zincar
+use f32_format
+
+fn main() i64 {
+    var out: [f32_format::MAX_BYTES]u8 = [];
+    let n = f32_format::format_bits(0x3f800000, view_mut(out));
+    if (n != 1 || out[0] != 49) { return 1; }
+    return 0;
+}
+```
+
+- `formatted_len(bits)` returns the exact length in `1..15`.
+- `format_bits(bits, out)` writes at most `MAX_BYTES` (15) bytes without a
+  NUL and returns the count, or `ERANGE` (`-34`) without touching `out` if
+  capacity is too small.
+- `format_bits_z(bits, out)` also writes a terminating NUL and requires one
+  extra byte, with the same unchanged-on-error rule.
+- `write_bits(fd, bits)` formats into a fixed stack buffer and writes all
+  bytes, returning `0` or the first negative errno; `EINTR` and short writes
+  are retried/continued and zero progress returns `EIO` (`-5`).
+- `f32_format_bits` and `write_f32_bits` are spelling aliases.
+
+NaN formats as `nan` regardless of sign or payload; infinities are `inf`
+and `-inf`; zeros are `0` and `-0`. Other finite values use the shortest
+round-to-nearest-even decimal that reproduces the exact binary32 bit
+pattern (closest at a given length, even final digit on an exact decimal
+tie), with fixed notation for leading-digit exponents `-4 <= E <= 8` and
+otherwise lowercase scientific notation with explicit sign and exactly two
+exponent digits (`1e-05`, `1e+09`, `1e-45`, `3.4028235e+38`). The shared
+bounded stack big-integer engine is in `lib/shortest_decimal.zcr`; the
+longest output is 15 bytes, for example `-1.28031695e-36` or
+`-0.000106920765`.
