@@ -1,34 +1,6 @@
-// codegen.zcr — lowering: AST → IR (S3f)
-//
-// One-to-one with cc/front/codegen.py; the three rules are unchanged:
-//
-// 1. A local variable is a temporary. `var x = 0` binds straight to t0, and `x = x + 1` emits
-//    `t0 = t0 + 1`. No alloca, no memory, no registers.
-// 2. A comparison produces 0/1, not a flag.
-// 3. Control flow only goes downward: if / while are flattened here into labels and jumps.
-//
-// ## The biggest difference of this layer over the previous two: it has state
-//
-// Lexing is "read one character and say one token", parsing is "read one token and build one node";
-// neither has to remember anything across calls. Lowering has to remember a table of variable names, a temporary counter,
-// a string pool — and zincar has no hash tables and no growable containers.
-//
-// Most containers here are fixed-size linear tables; the module-wide function index is hashed:
-//
-//   Variable table   512 entries, scanned backwards; the first same-named one is the nearest binding (shadowing comes for free)
-//   Function table   bounded hash index over stable signature records and live AST pointers
-//   Scope            a stack that only records the starting index of each level; leaving a scope rewinds nvar
-//   String pool      a linked list of a few dozen to a few hundred symbols; a hash table at this scale only brings bugs
-//
-// ## Why build a Module directly instead of assembling the text ourselves
-//
-// The IR text format requires the data segment to come before all functions, but strings are only discovered while compiling functions.
-// The Python version sidesteps this by "building the Module in memory first and printing it all at the end"; the zincar version does the same thing,
-// and reuses ir.zcr's print_module — there is one source of truth for the format, not two.
-//
-// The price is that codegen has to speak ir.zcr's instruction encoding (120-byte records, value slot tags).
-// That trade is worth it: the encoding is a data structure, the format is a contract, and it is the format that hurts to change.
-
+// codegen.zcr — lowering: AST → IR (S3f). One file per stage; fixed-size tables
+// per compiler/limits.zcr. A local variable is a temporary: `var x = 0` binds to
+// t0, comparisons produce 0/1, and control flow flattens to labels and jumps.
 include "fnmeta.zcr";
 include "parser.zcr";
 include "modules.zcr";
@@ -38,56 +10,12 @@ include "defer.zcr";
 include "owned_bytes.zcr";
 include "owned_file.zcr";
 include "propagate.zcr";
-
-// ---------------------------------------------------------------------------
-// State block g
-//
-//   +0   h        IR module state block (the 64 KiB of memory _start provides)
-//   +8   fn       current function record
-//   +16  ntmp     temporary counter
-//   +24  nlab     label counter (from L1 on; L0 is reserved for the function entry)
-//   +32  owned    bitmap of "claimed by some name", TMP_MAX bits (OWNED_BYTES bytes)
-//   +40  vars     variable table (VARS_MAX × 64)
-//   +48  nvar     number of entries in use
-//   +56  depth    current scope depth
-//   +64  sb       starting index per level (SCOPES_MAX × 8)
-//   +72  loops    loop stack (LOOPS_MAX × 16: continue label, break label)
-//   +80  nloop
-//   +88  sigs     function signatures (count × 56)
-//   +96  nsig
-//   +104 syms     linked list of string symbols
-//   +112 sigmask  signature name table mask
-//   +120 sigcap   mapped signature row count
-//   +128 nlabels  generated labels across all functions
-//   +136 exported current body is an explicit C export
-//   +144 vbuf     value records (VBUF_BYTES)
-//   +152 vbump
-//   +160 vend     end address of vbuf
-//   +168 path     source file name
-//   +176 curline  error line number
-//   +184 map      line number map (0 = single file)
-//   +192 consts   constant table (CONSTS_MAX × CONSTS_REC)
-//   +200 nconst
-//   +208 prog     program node (used for struct layout / global variables)
-//   +216 rettype  current function return type
-//   +224 safe     --safe mode
-//   +232 unsafe   whether we are currently in an unsafe context
-//   +240 gvars    global variable table (GLOBALS_MAX × 32: name, length, symbol, type)
-//   +248 ngvars
-//   +256 frame    one byte per variable: 1 = its value may point into this frame (--safe returns)
-//   +264 sigidx   function-name hash slots (power-of-two slots)
-//   +272 epoch    unique current function lowering id; scratch IR can reuse addresses
-//   +280 checking rolling back a concrete template validity check
-//   +288 item     actual type parameter of the current function, or zero
-//   +296 notes    present generic context chain for diagnostics
-//
-// Every capacity comes from limits.zcr. This table used to say 256 / 128 KiB / 1 MiB,
-// while the code had long since changed to 1024 / 64 KiB / 512 KiB — the comment lagging behind the code is where fixed-size arrays
-// are most likely to bite (people compute the bounds from the comment). Both sides now have one source.
-//   +192 consts   constant table (CONSTS_MAX × CONSTS_REC)
-//   +200 nconst
-// ---------------------------------------------------------------------------
-
+// State block g: +0 h, +8 fn, +16 ntmp, +24 nlab, +32 owned, +40 vars, +48 nvar,
+// +56 depth, +64 sb, +72 loops, +80 nloop, +88 sigs, +96 nsig, +104 syms,
+// +112 sigmask, +120 sigcap, +128 nlabels, +136 exported, +144 vbuf, +152 vbump,
+// +160 vend, +168 path, +176 curline, +184 map, +192 consts, +200 nconst, +208 prog,
+// +216 rettype, +224 safe, +232 unsafe, +240 gvars, +248 ngvars, +256 frame,
+// +264 sigidx, +272 epoch, +280 checking, +288 item, +296 notes.
 fn GH(g)  { return get64(g + 0); }
 fn GF(g)  { return get64(g + 8); }
 fn GNV(g) { return get64(g + 48); }
@@ -97,26 +25,15 @@ fn GNC(g) { return get64(g + 200); }
 fn GGV(g) { return get64(g + 240); }
 fn GNGV(g){ return get64(g + 248); }
 fn GFRM(g) { return get64(g + 256); }
-
 // Value record: +0 tag (0 immediate / 1 temporary / 2 parameter), +8 number.
 fn VT(v) { return get64(v + 0); }
 fn VN(v) { return get64(v + 8); }
-
 // Variable entry (64 bytes): +0 name, +8 length, +16 tag, +24 number, +32 writable, +40 type code
 //                      +48 tag2, +56 number2 (slice: ptr in +16/+24, len in +48/+56)
 // Signature entry (56 bytes): +0 name, +8 length, +16 parameter count, +24 IR slot count,
 // +32 IR symbol (or template's instance table), +40 unsafe, +48 live declaration.
 // Symbol entry (32 bytes): +0 next, +8 length, +16 bytes, +24 IR symbol
-
-// ---------------------------------------------------------------------------
-// Errors. The format matches cc/main.py: <file>:<line>: semantic error: <explanation>
-//
-// A diagnostic is part of the contract, not a "close enough" log: tests/codegen.sh compares the two
-// stderr streams byte for byte. So here it is better to write a few extra lines of concatenation than to drop information
-// like the variable name or the parameter count — dropping it keeps the tests green (that was the old grep-based criterion),
-// but the two implementations have already taught the user two different vocabularies.
-// ---------------------------------------------------------------------------
-
+// Error prefix: <file>:<line>: semantic error: <explanation> (contract, not a log).
 fn g_pre_at(g, line, col) {
     generic_notes(g);
     dg_pos(get64(g + 184), get64(g + 168), line);
@@ -127,27 +44,22 @@ fn g_pre_at(g, line, col) {
     zcr_eprint(": semantic error: ");
     return 0;
 }
-
 fn g_pre(g, line) { return g_pre_at(g, line, 0); }
-
 fn g_done(msg) {
     zcr_eprintln(msg);
     zcr_exit(1);
     return 0;
 }
-
 fn g_fail(g, line, msg) {
     g_pre(g, line);
     g_done(msg);
 }
-
 fn g_fail_name(g, line, m1, p, n, m2) {
     g_pre(g, line);
     zcr_eprint(m1);
     zcr_write_n(2, p, n);
     g_done(m2);
 }
-
 // safe mode (--safe): raw operations may only appear in an unsafe context.
 // The default mode does not check; the compiler itself and existing programs behave as before.
 fn require_unsafe(g, line, what) {
@@ -160,16 +72,6 @@ fn require_unsafe(g, line, what) {
     }
     return 0;
 }
-
-// ---------------------------------------------------------------------------
-// AST node access (the layout is in parser.zcr)
-//   kind: 1 program 2 fn 3 param 4 block 5 let 6 assign 7 if 8 while
-//         9 return 10 break 11 continue 12 expr 13 int 14 str 15 var-ref
-//         16 bin 17 un 18 call ... 27 for 28 slice-range
-//         29 switch 30 case 31 default 32 chain-assign
-//         54 method call (rewritten to an ordinary call before lowering)
-// ---------------------------------------------------------------------------
-
 fn n_kind(n)    { return get64(n + 0); }
 fn n_line(n)    { return get64(n + 8); }
 fn n_name(n)    { return get64(n + 16); }
@@ -180,11 +82,9 @@ fn n_extra(n)   { return get64(n + 48); }
 // Kind 15 (variable reference) uses its spare payload word for the column.
 fn n_varref_col(n) { return n_extra(n); }
 fn n_blob(n)    { return get64(n + 56); }
-
 fn lit_flavor(e) { return n_blob(e) & 15; }
 fn lit_is_bool(e) { return n_kind(e) == 13 && lit_flavor(e) == 1; }
 fn lit_is_plain(e) { return n_kind(e) == 13 && lit_flavor(e) < 2; }
-
 fn n_kids(n) {
     var c = n_child(n);
     var k = 0;
@@ -194,7 +94,6 @@ fn n_kids(n) {
     }
     return k;
 }
-
 fn n_kid(n, i) {
     var c = n_child(n);
     var k = 0;
@@ -204,17 +103,10 @@ fn n_kid(n, i) {
     }
     return c;
 }
-
-// ---------------------------------------------------------------------------
-// Type encoding (S5-a/S5-b): low 4 bits base type, bits 4..7 pointer depth, bit8 array flag,
-// bit9+ array length. Only two questions are answered here: can it be subscripted, and how wide is an element.
-// ---------------------------------------------------------------------------
-
 // str is a first-class base type: the address of NUL-terminated bytes. It is not a slice
 // (it carries no length), so it stays a single value; arithmetic between two strings is
 // rejected and concatenation goes through zcr_str_concat.
 const STR_TYPE = 15;
-
 // Integer literal bounds. Named so tools/capcheck does not mistake them for capacities.
 const W_I8_MIN = 0 - 128;
 const W_I8_MAX = 127;
@@ -225,7 +117,6 @@ const W_I32_MAX = 2147483647;
 const W_U8_MAX = 255;
 const W_U16_MAX = 65535;
 const W_U32_MAX = 4294967295;
-
 fn tc_base(c)   { return c & 15; }
 fn tc_depth(c)  { return type_pointer_depth(c); }
 fn tc_is_arr(c) { return ((c >> 8) & 1) != 0 && !is_named(c); }
@@ -234,7 +125,6 @@ fn tc_is_arr(c) { return ((c >> 8) & 1) != 0 && !is_named(c); }
 fn tc_is_string(c) {
     return tc_base(c) == 15 && tc_depth(c) == 0 && ((c >> 8) & 1) == 0;
 }
-
 // `[]T`: the array flag with length 0 (the length of `[N]T` is >= 1; a struct id also occupies bit8, so it is excluded).
 fn tc_is_slice(c) {
     if (c == 0) { return 0; }
@@ -243,12 +133,10 @@ fn tc_is_slice(c) {
     return (c >> 9) == 0;
 }
 fn tc_rw_view(c) { return tc_is_slice(c) && (c & SLICE_RW) != 0; }
-
 fn tc_addr_like(c) {
     if (c == 0) { return 0; }
     return tc_is_arr(c) != 0 || tc_depth(c) >= 1 || tc_is_string(c) != 0;
 }
-
 // The compile-time length of [N]T (bit8 is the array flag, bit9+ is the length). 0 = not an array.
 // A struct's sid also occupies bit8 (`10 | sid << 8`), so a struct base type is not an array;
 // an array length is itself >= 1 (parser.zcr already rejects 0), so 0 is safe to use as a sentinel.
@@ -257,7 +145,6 @@ fn tc_arr_len(c) {
     if (is_named(c)) { return 0; }
     return c >> 9;
 }
-
 // Keep the stride of an indexed element in sync with sizeof, including
 // sign/zero-extension widths. str[i] is a byte, but e.g. []str stores addresses.
 fn tc_elem_width(c) {
@@ -265,21 +152,11 @@ fn tc_elem_width(c) {
     if (tc_depth(et) >= 1 || tc_base(et) == 10) { return 8; }
     return sizeof_base(tc_base(et));
 }
-
-// ---------------------------------------------------------------------------
-// Assignability (S5 type checking)
-//
-// String values and non-string values do not mix implicitly (unsafe is the
-// legacy reinterpretation escape). Numeric and bool conversions are checked
-// at every typed destination in all modes: implicit conversion is accepted
-// only when it is provably lossless for every value of the source type.
-// Explicit .trunc_*() / checked_*() conversions handle everything else.
-// ---------------------------------------------------------------------------
-
+// Assignability: lossless scalar conversions at every destination; unsafe is the
+// explicit string/reinterpretation escape.
 fn is_null_lit(e) {
     return n_kind(e) == 13 && n_extra(e) == 0 && lit_is_plain(e) != 0;
 }
-
 // 1 = string/non-string mismatch, allowed only inside an unsafe context.
 fn tc_mismatch(dst, src) i64 {
     if (dst == 0 || src == 0) { return 0; }        // unknown: inference failed, do not guess
@@ -289,7 +166,6 @@ fn tc_mismatch(dst, src) i64 {
     if (tc_is_string(src) != 0 && tc_is_string(dst) == 0) { return 1; }
     return 0;
 }
-
 // Fixed-width scalar width in bits (bool is a 1-bit unsigned truth value).
 fn tc_width(c) {
     if (c == 1 || c == 5) { return 8; }
@@ -298,7 +174,6 @@ fn tc_width(c) {
     if (c == 4 || c == 8) { return 64; }
     return 1;
 }
-
 // 1 = an implicit numeric/bool conversion would be lossy or change signedness.
 fn tc_numeric_mismatch(dst, src) i64 {
     if (dst == 0 || src == 0 || dst == src) { return 0; }
@@ -323,14 +198,12 @@ fn tc_numeric_mismatch(dst, src) i64 {
     if (dw >= sw) { return 0; }                    // uN -> uM with M >= N
     return 1;
 }
-
 fn tc_literal_fits(dst, e) i64 {
     if (dst < 1 || dst > 9) { return 0; }
     let cell = alloc(8);
     if (tc_lit(e, cell) == 0) { return 0; }
     return tc_range_ok(dst, get64(cell));
 }
-
 // Comparison/logical/! expressions yield a 0/1 truth value even though their
 // slot type stays i64 for compatibility with existing arithmetic and inference.
 fn tc_expr_is_bool(e) i64 {
@@ -348,7 +221,6 @@ fn tc_expr_is_bool(e) i64 {
     }
     return 0;
 }
-
 // 0 = okay, 1 = string/raw mismatch (unsafe escape), 2 = lossy numeric (always rejected).
 fn tc_value_incompatible(dst, src, e) i64 {
     var se = src;
@@ -361,13 +233,11 @@ fn tc_value_incompatible(dst, src, e) i64 {
     }
     return tc_mismatch(dst, se);
 }
-
 fn tc_is_int(c) i64 {
     let b = tc_base(c);
     if (b >= 1 && b <= 9) { return 1; }
     return 0;
 }
-
 fn tc_lit(e, out) i64 {
     if (n_kind(e) == 13 && lit_is_plain(e) != 0) {
         put64(out, n_extra(e));
@@ -380,7 +250,6 @@ fn tc_lit(e, out) i64 {
     }
     return 0;
 }
-
 fn tc_range_ok(c, v) i64 {
     let b = tc_base(c);
     if (b == 1) { if (v >= W_I8_MIN && v <= W_I8_MAX) { return 1; } return 0; }
@@ -394,7 +263,6 @@ fn tc_range_ok(c, v) i64 {
     if (b == 9) { if (v == 0 || v == 1) { return 1; } return 0; }
     return 0;
 }
-
 // Out-of-range literals are always errors; explicit conversions are the
 // deliberate truncation path in every mode.
 fn tc_check_lit(g, line, dst, e) i64 {
@@ -419,14 +287,12 @@ fn tc_check_lit(g, line, dst, e) i64 {
     g_done("() for an explicit conversion)");
     return 0;
 }
-
 fn g_type_base(b) {
     if (b == 10) { zcr_eprint("struct"); return 0; }
     if (b == 11) { zcr_eprint("enum"); return 0; }
     zcr_eprint(type_name_of(b));
     return 0;
 }
-
 fn g_type(c) {
     if (c == LANG_F32) { zcr_eprint("f32"); return 0; }
     if (c == LANG_F64) { zcr_eprint("f64"); return 0; }
@@ -451,7 +317,6 @@ fn g_type(c) {
     g_type_base(c & 15);
     return 0;
 }
-
 fn tc_done(g, dst, src) i64 {
     if (get64(g + 288)) { g_done(" (the template must typecheck for every supported T)"); }
     if (tc_numeric_mismatch(dst, src) != 0) {
@@ -470,7 +335,6 @@ fn tc_done(g, dst, src) i64 {
     g_done(" (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
     return 0;
 }
-
 fn tc_fail_init(g, line, dst, src) i64 {
     g_pre(g, line);
     zcr_eprint("cannot initialize ");
@@ -479,7 +343,6 @@ fn tc_fail_init(g, line, dst, src) i64 {
     g_type(src);
     return tc_done(g, dst, src);
 }
-
 fn tc_fail_ret(g, line, dst, src) i64 {
     g_pre(g, line);
     zcr_eprint("cannot return ");
@@ -488,7 +351,6 @@ fn tc_fail_ret(g, line, dst, src) i64 {
     g_type(dst);
     return tc_done(g, dst, src);
 }
-
 // str is a read-only byte sequence: its bytes may live in the read-only segment, so
 // s[i] = v is rejected. Mutable bytes go through []u8 or a raw *u8.
 fn tc_reject_str_store(g, line, base) i64 {
@@ -497,7 +359,6 @@ fn tc_reject_str_store(g, line, base) i64 {
     }
     return 0;
 }
-
 // Field and element stores go through the same rule. Slice stores stay with
 // gen_slice_operand, which already validates []T / [N]T / string / alloc.
 fn tc_check_store(g, line, dst, val) i64 {
@@ -510,7 +371,6 @@ fn tc_check_store(g, line, dst, val) i64 {
     }
     return 0;
 }
-
 fn tc_fail_assign(g, line, dst, src) i64 {
     g_pre(g, line);
     zcr_eprint("cannot assign ");
@@ -519,7 +379,6 @@ fn tc_fail_assign(g, line, dst, src) i64 {
     g_type(dst);
     return tc_done(g, dst, src);
 }
-
 fn tc_fail_arg(g, line, p, n, idx, dst, src) i64 {
     g_pre(g, line);
     zcr_eprint("argument ");
@@ -532,7 +391,6 @@ fn tc_fail_arg(g, line, p, n, idx, dst, src) i64 {
     g_type(src);
     return tc_done(g, dst, src);
 }
-
 // Drop one level of pointer/array to get the element type. Returns 0 when it cannot be derived.
 fn tc_elem_type(c) {
     if (c == 0) { return 0; }
@@ -547,12 +405,6 @@ fn tc_elem_type(c) {
     }
     return 0;
 }
-
-// ---------------------------------------------------------------------------
-// struct (S5-c): the field offsets are computed once by layout_structs and written back into the field node at +56;
-// the struct size is written back to +48. Member access only accepts `*struct` (one reference is dereferenced automatically).
-// ---------------------------------------------------------------------------
-
 fn field_width(g, tc, line) {
     if (tc_depth(tc) >= 1) { return 8; }        // pointer (including *struct)
     let k = tc & 15;
@@ -565,7 +417,6 @@ fn field_width(g, tc, line) {
     }
     return sizeof_base(k);
 }
-
 fn struct_by_id(g, sid) {
     var s = n_child(get64(g + 208));                 // program node
     while (s != 0) {
@@ -575,13 +426,11 @@ fn struct_by_id(g, sid) {
     g_fail(g, 0, "Internal error: struct id out of bounds");
     return 0;
 }
-
 // Used by typed error propagation; ordinary homonymous enums return zero.
 fn enum_carrier(g, tc) {
     if (!is_enum(tc)) { return 0; }
     return n_blob(struct_by_id(g, enum_decl_id(tc))) >> 32;
 }
-
 // sizeof(T): the byte count at compile time. The struct size has already been written back to +48 by layout_structs.
 fn sizeof_base(b) {
     if (b == 1 || b == 5 || b == 9) { return 1; }   // i8 u8 bool
@@ -590,7 +439,6 @@ fn sizeof_base(b) {
     if (b == 4 || b == 8 || b == 15) { return 8; }  // i64 u64, str (one address)
     return 0;
 }
-
 fn type_size(g, raw, line) {
     let tc = resolve_bound(g, raw);
     if (tc == 0) { g_fail(g, line, "sizeof requires a type"); }
@@ -610,7 +458,6 @@ fn type_size(g, raw, line) {
     if (s == 0) { g_fail(g, line, "sizeof: unknown type"); }
     return s;
 }
-
 // Returns the field node; the offset is at +56, the type code at +48.
 fn field_of(g, c, p, n, line) {
     if (!is_record(c)) { require_unsafe(g, line, "struct member access"); }
@@ -632,14 +479,12 @@ fn field_of(g, c, p, n, line) {
     g_fail_name(g, line, "struct has no fields ", p, n, "");
     return 0;
 }
-
 // Return the live AST node: the later bounds pass updates its signature in place.
 fn fn_node_of(g, p, n) {
     let sig = sig_slot(g, p, n);
     if (sig == 0) { return 0; }
     return get64(sig + 48);
 }
-
 // The IR slot count of a function: a slice parameter takes two slots (ptr, len), everything else takes one;
 // a function returning a slice has an additional hidden slot 0, p0 = the address of the return slot (sret).
 fn fn_nslots(fnode) {
@@ -656,7 +501,6 @@ fn fn_nslots(fnode) {
     }
     return k;
 }
-
 fn is_view_io(p, n) { return name_is(p, n, "read_view", 9) || name_is(p, n, "write_view", 10); }
 // Keep the prototype isolated from the hosted C transport policy.
 fn fp_enable(g, line) {
@@ -664,15 +508,12 @@ fn fp_enable(g, line) {
         g_fail(g, line, "ordinary f64 requires standalone Linux x86-64, macOS or Windows");
     }
 }
-
 fn fp32_enable(g, line) {
     if (!ordinary_f32(GH(g))) {
         g_fail(g, line, "ordinary f32 requires standalone Linux x86-64, macOS or Windows");
     }
 }
-
 fn fp_arithmetic(op) { return op >= 1 && op <= 4; }
-
 // Detect the only syntax forms that can produce ordinary f32/f64 without
 // generic instantiation or asking the general type checker for other values.
 fn fp_kind_of(g, e) {
@@ -726,7 +567,6 @@ fn fp_kind_of(g, e) {
     put64(e + 48, mark + code);
     return result;
 }
-
 fn call_ret_type(g, e) {
     let p = n_name(e);
     let n = n_namelen(e);
@@ -763,7 +603,6 @@ fn call_ret_type(g, e) {
     if (sig == 0) { return 0; }
     return fn_ret(get64(sig + 48));
 }
-
 // The static type of an expression. Returning 0 means "cannot be derived", and is not an error — let [i] / `.` / the
 // annotation each decide for themselves. Covers literals, variables, binary/unary, calls, subscripts and members.
 fn expr_type(g, e) {
@@ -844,7 +683,6 @@ fn expr_type(g, e) {
     }
     return 0;
 }
-
 fn layout_structs(g, prog) {
     var s = n_child(prog);
     while (s != 0) {
@@ -880,13 +718,11 @@ fn layout_structs(g, prog) {
     }
     return 0;
 }
-
 // Comparing a name with a literal: same length and same bytes.
 fn name_is(p, n, lit, ln) {
     if (n != ln) { return 0; }
     return zcr_strncmp(p, lit, ln) == 0;
 }
-
 // The ternary form: zincar has no ?:, so this wrapper turns it into a single call.
 // The comparison must be normalized to 0/1 **here**: the language's `<` already yields an i64 0/1,
 // which matches the IR (spec §3.4), so constant evaluation can use it directly.
@@ -894,11 +730,9 @@ fn b2(c, a, b) {
     if (c != 0) { return a; }
     return b;
 }
-
 // ---------------------------------------------------------------------------
 // Decimal output (does not rely on zcr_putn, because that writes to fd directly)
 // ---------------------------------------------------------------------------
-
 fn put_dec(p, n) {
     if (n == 0) {
         put8(p, 48);
@@ -919,14 +753,6 @@ fn put_dec(p, n) {
     }
     return d;
 }
-
-// ---------------------------------------------------------------------------
-// Linear bump allocation (value records / symbol names / label names)
-//
-// All three of these only grow: an expression's value has to live until its consumer is done,
-// so it cannot be reclaimed like a stack. The limits are hard-coded and checked — an overrun must be an error, not an overwrite.
-// ---------------------------------------------------------------------------
-
 fn vbump(g, n) {
     let p = get64(g + 152);
     let e = p + n;
@@ -939,7 +765,6 @@ fn vbump(g, n) {
     put64(g + 152, (e + 7) / 8 * 8);
     return p;
 }
-
 // Prefix is at most four bytes; an i64 decimal needs at most 20.
 // str_new synchronously copies the formatted bytes into the IR arena.
 fn numbered_symbol(h, prefix, number) {
@@ -949,14 +774,12 @@ fn numbered_symbol(h, prefix, number) {
     zcr_memcpy(buf, prefix, n);
     return str_new(h, buf, n + put_dec(buf + n, number));
 }
-
 fn vnew(g, tag, num) {
     let p = vbump(g, 16);
     put64(p, tag);
     put64(p + 8, num);
     return p;
 }
-
 // A slice value is a pair (ptr, len). The IR has no such type; the frontend treats them as two adjacent
 // ordinary values. Here a small 16-byte box holds the addresses of two V records, without adding any instruction.
 fn vpair(g, t0, n0, t1, n1) {
@@ -967,14 +790,11 @@ fn vpair(g, t0, n0, t1, n1) {
     put64(p + 8, b);
     return p;
 }
-
 fn vp_a(p) { return get64(p); }        // ptr
 fn vp_b(p) { return get64(p + 8); }    // len
-
 // ---------------------------------------------------------------------------
 // Temporaries / labels / the claimed bitmap
 // ---------------------------------------------------------------------------
-
 fn new_tmp(g) {
     let n = get64(g + 16);
     if (n >= TMP_MAX) {
@@ -983,17 +803,14 @@ fn new_tmp(g) {
     put64(g + 16, n + 1);
     return n;
 }
-
 fn own_set(g, t) {
     let p = get64(g + 32) + t / 8;
     put8(p, get8(p) | (1 << (t % 8)));
     return 0;
 }
-
 fn own_has(g, t) {
     return (get8(get64(g + 32) + t / 8) >> (t % 8)) & 1;
 }
-
 fn new_lab(g) {
     let n = get64(g + 24);
     // The shared IR arena bounds storage; there is no separate label quota.
@@ -1006,12 +823,6 @@ fn new_lab(g) {
     let d = put_dec(buf + 1, n);
     return str_new(GH(g), buf, 1 + d);
 }
-
-// ---------------------------------------------------------------------------
-// The function signature index is populated before lowering any function body.
-// The 2x slot capacity keeps at least one empty slot even at the function limit.
-// Collisions compare the actual spelling, and no entries are ever removed.
-// Masking handles wrapped hashes without signed modulo.
 fn sig_index(g, p, n) {
     let mask = get64(g + 112);
     var hash = 5381;
@@ -1032,7 +843,6 @@ fn sig_index(g, p, n) {
     }
     return 0;
 }
-
 fn sig_add(g, f) {
     let p = n_name(f);
     let n = n_namelen(f);
@@ -1051,11 +861,9 @@ fn sig_add(g, f) {
     put64(g + 96, get64(g + 96) + 1);
     return e;
 }
-
 fn sig_slot(g, p, n) {
     return get64(sig_index(g, p, n));
 }
-
 // A transient signature uses the same ABI contract as a published one.
 fn sig_fill(g, e, f) {
     put64(e, n_name(f));
@@ -1074,16 +882,7 @@ fn sig_fill(g, e, f) {
     put64(e + 48, f);
     return 0;
 }
-
-// ---------------------------------------------------------------------------
-// The constant table (`const`, see spec/v0.md §3.13)
-//
-// Evaluation uses **zincar's own operators**, not a second implementation of integer arithmetic. The language's arithmetic semantics
-// (truncating division, arithmetic right shift, i64 wraparound) are already pinned down in spec §3.2/§3.3 and guarded by
-// tests/semantics.sh — writing them a second time here would be a second source of truth, and it would fork sooner or later,
-// and the fork shows up as "the constant computes to -3 while the program computes to -4".
-// ---------------------------------------------------------------------------
-
+// Constant table: evaluated with the language operators themselves.
 fn c_find(g, p, n) {
     var k = 0;
     while (k < GNC(g)) {
@@ -1095,11 +894,9 @@ fn c_find(g, p, n) {
     }
     return 0;
 }
-
 fn c_ult(a, b) {
     return (a ^ (1 << 63)) < (b ^ (1 << 63));
 }
-
 fn c_binop(g, x, a, b, line) {
     let o = n_name(x);
     let ol = n_namelen(x);
@@ -1141,35 +938,26 @@ fn c_binop(g, x, a, b, line) {
     g_fail(g, line, "Unknown operator in constant expression");
     return 0;
 }
-
-// Returning 1 means the constant was computed and written into out; 0 means "this is not a constant expression".
-// A return value is used instead of letting g_fail exit directly, because the caller has to tell the two failures apart:
-// x not being a constant in `alloc(x)` and B not existing in `const A = B;` are not the same thing.
 fn c_try(g, x, out) {
     let k = n_kind(x);
     if (k == AST_FSTRING) { fstr_value_fail(g, n_line(x)); return 0; }
-
     if (k == 13) {                       // integer
         put64(out, n_extra(x));
         return 1;
     }
-
     if (k == 33) {                       // sizeof(T): a compile-time constant
         put64(out, type_size(g, sizeof_node_type(g, x), n_line(x)));
         return 1;
     }
-
     if (k == 15) {                       // variable reference → can only be a constant
         let e = c_find(g, n_name(x), n_namelen(x));
         if (e == 0) { return 0; }
         put64(out, get64(e + 16));
         return 1;
     }
-
     if (k == 16) {                       // binary
         let ta = alloc(8);
         if (c_try(g, n_kid(x, 0), ta) == 0) { return 0; }
-
         // Short-circuiting has to test the left side first: `0 && (1 / 0)` does not divide by zero at run time, and must not at compile time either.
         if (name_is(n_name(x), n_namelen(x), "&&", 2)) {
             if (get64(ta) == 0) { put64(out, 0); return 1; }
@@ -1185,13 +973,11 @@ fn c_try(g, x, out) {
             put64(out, b2(get64(tb) != 0, 1, 0));
             return 1;
         }
-
         let tc = alloc(8);
         if (c_try(g, n_kid(x, 1), tc) == 0) { return 0; }
         put64(out, c_binop(g, x, get64(ta), get64(tc), n_line(x)));
         return 1;
     }
-
     if (k == 17) {                       // unary
         let ta = alloc(8);
         if (c_try(g, n_kid(x, 0), ta) == 0) { return 0; }
@@ -1202,10 +988,8 @@ fn c_try(g, x, out) {
         if (name_is(o, ol, "~", 1)) { put64(out, get64(ta) ^ (0 - 1)); return 1; }
         return 0;
     }
-
     return 0;
 }
-
 // The first identifier in an expression that is not a constant. It is used to make the diagnostic precise:
 // "undefined constant B" is far more useful than "not a constant expression" — the latter makes people think
 // it is a syntax problem, when it is really an ordering problem.
@@ -1225,11 +1009,6 @@ fn c_unfound(g, x) {
     }
     return 0;
 }
-
-// A sizeof node has no name. Its two spare words hold the resolved type
-// and its lowering epoch (+1 leaves zero as the empty marker). Every check
-// or emitted specialization has a unique epoch, including reused scratch IR.
-// Keep the parsed type in +56: each new instance must resolve it from source.
 fn sizeof_node_type(g, x) {
     let epoch = get64(g + 272) + 1;
     if (get64(x + 16) == epoch) { return get64(x + 24); }
@@ -1238,7 +1017,6 @@ fn sizeof_node_type(g, x) {
     put64(x + 24, tc);
     return tc;
 }
-
 // Validate both branches, even when c_try short-circuits the value.
 // A type uses top-level constants, never runtime bindings, calls or loads.
 fn check_bound_expr(g, x) {
@@ -1267,7 +1045,6 @@ fn check_bound_expr(g, x) {
     }
     return 0;
 }
-
 fn resolve_bound(g, raw) {
     let tc = concrete_type(raw, get64(g + 288));
     let x = array_bound_node(get64(g + 208), tc);
@@ -1286,12 +1063,10 @@ fn resolve_bound(g, raw) {
     }
     return (n << 9) | (1 << 8) | tc_base(tc);
 }
-
 fn c_add(g, c) {
     let nm = n_name(c);
     let nl = n_namelen(c);
     let line = n_line(c);
-
     if (c_find(g, nm, nl) != 0) {
         g_fail_name(g, line, "constant ", nm, nl, " duplicate definition");
     }
@@ -1304,13 +1079,11 @@ fn c_add(g, c) {
     if (GNC(g) >= CONSTS_MAX) {
         g_fail(g, line, "too many constants (limit 512)");
     }
-
     let bad = c_unfound(g, n_kid(c, 0));
     if (bad != 0) {
         g_fail_name(g, n_line(bad), "Undefined constant ",
                     n_name(bad), n_namelen(bad), "");
     }
-
     let init = n_kid(c, 0);
     let box = alloc(8);
     if (c_try(g, init, box) == 0) {
@@ -1332,7 +1105,6 @@ fn c_add(g, c) {
         if (tc_value_incompatible(ann, et, init) != 0) { tc_fail_init(g, line, ann, et); }
         ctype = ann;
     }
-
     let e = GC(g) + GNC(g) * CONSTS_REC;
     put64(e + 0, nm);
     put64(e + 8, nl);
@@ -1341,15 +1113,7 @@ fn c_add(g, c) {
     put64(g + 200, GNC(g) + 1);
     return 0;
 }
-
-// ---------------------------------------------------------------------------
-// Global variables (prototype, see spec/global-var.md)
-//
-// Every top-level `var g = 0;` occupies 8 bytes in the data segment, with the symbol name `.gN` (in declaration order).
-// Reading and writing reuse the existing IR: `t = global .gN` takes the address, then `load` / `store` (width 8).
-// So neither the IR nor the two backends need a new instruction — this route only changes the frontend and the assembler's segment table.
-// ---------------------------------------------------------------------------
-
+// Globals: `.gN` symbols in the data segment, read/write via Global + load/store.
 fn gv_find(g, p, n) {
     var k = 0;
     while (k < GNGV(g)) {
@@ -1361,7 +1125,6 @@ fn gv_find(g, p, n) {
     }
     return 0;
 }
-
 fn gv_fail_fit(g, line, tc) {
     g_pre(g, line);
     zcr_eprint("global initializer does not fit ");
@@ -1369,13 +1132,11 @@ fn gv_fail_fit(g, line, tc) {
     g_done(" (choose an in-range constant, or truncate at runtime)");
     return 0;
 }
-
 fn gv_add(g, v) {
     if (is_enum(n_extra(v))) { g_fail(g, n_line(v), "enum globals are not supported"); }
     let nm = n_name(v);
     let nl = n_namelen(v);
     let line = n_line(v);
-
     if (gv_find(g, nm, nl) != 0) {
         g_fail_name(g, line, "global variable ", nm, nl, " duplicate definition");
     }
@@ -1394,7 +1155,6 @@ fn gv_add(g, v) {
         zcr_eputn(GLOBALS_MAX);
         g_done(")");
     }
-
     // Scalars are stored at their natural width: i8/u8/bool 1B, i16/u16 2B, i32/u32 4B, i64/u64 8B.
     // The initial value is truncated/extended to the type at compile time and written into the data segment.
     var tc = n_extra(v);
@@ -1404,7 +1164,6 @@ fn gv_add(g, v) {
         tb < 1 || tb > 9) {
         g_fail(g, line, "Global variables support only i8/u8/i16/u16/i32/u32/i64/u64/bool scalars");
     }
-
     let iexpr = n_kid(v, 0);
     let box = alloc(8);
     if (c_try(g, iexpr, box) == 0) {
@@ -1422,10 +1181,8 @@ fn gv_add(g, v) {
     else if (tb == 6) { iv = iv & 65535; }
     else if (tb == 3) { iv = (iv << 32) >> 32; }
     else if (tb == 7) { iv = iv & 4294967295; }
-
     // The symbol name `.gN` — a different namespace from the `.strN` of strings.
     let sym = numbered_symbol(GH(g), ".g", GNGV(g));
-
     let sz = sizeof_base(tb);
     let init = alloc(8);
     var i = 0;
@@ -1434,7 +1191,6 @@ fn gv_add(g, v) {
         i = i + 1;
     }
     data_new(GH(g), sym, init, sz);
-
     let e = GGV(g) + GNGV(g) * 32;
     put64(e + 0, nm);
     put64(e + 8, nl);
@@ -1443,7 +1199,6 @@ fn gv_add(g, v) {
     put64(g + 248, GNGV(g) + 1);
     return 0;
 }
-
 // The exact type code matters: a pointer to a narrow scalar is still an address.
 fn narrow_int_bits(tc) {
     if (tc == 1 || tc == 5) { return 8; }
@@ -1452,7 +1207,6 @@ fn narrow_int_bits(tc) {
     if (tc == 9) { return 1; }
     return 0;
 }
-
 // Convert an IR operand to the declared integer type in its 64-bit slot.
 fn narrow_int(g, tc, v) {
     let bits = narrow_int_bits(tc);
@@ -1472,7 +1226,6 @@ fn narrow_int(g, tc, v) {
     emit_binop(g, t, 6, v, vnew(g, 0, (1 << bits) - 1));
     return vnew(g, 1, t);
 }
-
 // Narrow IR loads are zero-extended. Restore the source type for signed and boolean reads.
 fn typed_load(g, tc, base, off, width) {
     let t = new_tmp(g);
@@ -1483,7 +1236,6 @@ fn typed_load(g, tc, base, off, width) {
     }
     return v;
 }
-
 fn gen_gvar_read(g, e) {
     let gv = gv_find(g, n_name(e), n_namelen(e));
     let ty = get64(gv + 24);
@@ -1491,14 +1243,6 @@ fn gen_gvar_read(g, e) {
     emit_global(g, a, get64(gv + 16));
     return typed_load(g, ty, vnew(g, 1, a), 0, sizeof_base(ty));
 }
-
-// ---------------------------------------------------------------------------
-// Scopes and variables
-//
-// Shadowing needs no extra machinery: scan backwards, the first hit is the nearest one. A duplicate name in the same scope is an error,
-// and the check covers exactly "from the start of this level to the end".
-// ---------------------------------------------------------------------------
-
 fn scope_enter(g) {
     let d = get64(g + 56);
     if (d >= SCOPES_MAX) {
@@ -1508,29 +1252,24 @@ fn scope_enter(g) {
     put64(g + 56, d + 1);
     return 0;
 }
-
 fn scope_leave(g) {
     let d = get64(g + 56) - 1;
     put64(g + 48, get64(GSB(g) + d * 8));
     put64(g + 56, d);
     return 0;
 }
-
 // The mut flag is 1 for var, 0 for let and -1 for parameters.
 // tag2/num2 are the slice's second value slot (the length). Scalars pass 0, 0.
 const C_BORROW_PARAM = 3;
 const C_BORROW_ARRAY = 4;
 const C_BORROW_ORIGIN = 5;
-
 fn c_borrow_param(b) {
     return b && (get64(b + 48) == C_BORROW_PARAM || get64(b + 48) == C_BORROW_ORIGIN);
 }
-
 const BORROW_MUT_BINDING = 6;
 fn is_borrow_binding(b) {
     return b && get64(b + 48) == BORROW_MUT_BINDING;
 }
-
 // Tail forwarding is the only place that can read an imported pointer result.
 fn c_float_arg(g, a, tc) {
     let b = c_named_binding(g, a);
@@ -1539,7 +1278,6 @@ fn c_float_arg(g, a, tc) {
     }
     return vnew(g, get64(b + 16), get64(b + 24));
 }
-
 fn c_return_float(g, e, rt, line) {
     if (!e) { g_fail(g, line, "missing C float result"); }
     if (n_kind(e) != 18) { return emit_ret(g, c_float_arg(g, e, rt)); }
@@ -1557,7 +1295,6 @@ fn c_return_float(g, e, rt, line) {
     emit_call(g, dst, get64(sig + 32), args, n);
     return emit_ret(g, vnew(g, 1, dst));
 }
-
 fn c_return_import(g, e, line) {
     let sig = sig_slot(g, n_name(e), n_namelen(e));
     if (!sig) { g_fail(g, line, "expected a borrowed C import"); }
@@ -1589,7 +1326,6 @@ fn c_return_import(g, e, line) {
     emit_label(g, other);
     return emit_ret(g, vnew(g, 0, 0));
 }
-
 fn c_return_borrow(g, e, line) {
     if (!e) { g_fail(g, line, "return the original borrowed parameter or null"); }
     if (n_kind(e) == 18) { return c_return_import(g, e, line); }
@@ -1603,12 +1339,10 @@ fn c_return_borrow(g, e, line) {
     }
     g_fail(g, line, "return the original borrowed parameter or null");
 }
-
 fn c_named_binding(g, e) {
     if (n_kind(e) != 15) { return 0; }
     return find_var(g, n_name(e), n_namelen(e));
 }
-
 fn c_pointer_arg(g, a, pt) {
     let line = n_line(a);
     if (!get64(g + 232)) { g_fail(g, line, "C borrowed pointer calls require unsafe"); }
@@ -1626,7 +1360,6 @@ fn c_pointer_arg(g, a, pt) {
     g_fail(g, line, "C pointer requires an original same-type parameter or ptr of an initialized fixed array");
     return 0;
 }
-
 // Borrowed C pointers can only be compared directly to null.
 fn c_pointer_null(g, e, op) {
     let l = n_kid(e, 0);
@@ -1670,7 +1403,6 @@ fn declare(g, p, n, tag, num, mut, tcode, tag2, num2) {
     frame_set(g, e, 0);
     return e;
 }
-
 // Returns 0 when not found, without an error — the caller still has to check the constant table.
 // A return value is used instead of "making lookup exit directly", because "not a local" is a normal path,
 // not an error path.
@@ -1685,7 +1417,6 @@ fn find_var_raw(g, p, n) {
     }
     return 0;
 }
-
 fn find_var(g, p, n) {
     let b = find_var_raw(g, p, n);
     if (b && get64(b + 48) == OWN_FILE_TAG) {
@@ -1709,7 +1440,6 @@ fn find_var(g, p, n) {
     }
     return b;
 }
-
 fn lookup(g, p, n, line) {
     let e = find_var(g, p, n);
     if (e == 0) {
@@ -1717,7 +1447,6 @@ fn lookup(g, p, n, line) {
     }
     return e;
 }
-
 // Active call-site loans hold the binding (low bit tags readonly) and
 // a compile-time byte range. Range zero is a whole binding. Ordinary
 // accesses consult only the binding; only record loans compare ranges.
@@ -1825,174 +1554,257 @@ fn check_borrow_call_raw(g, e, line) {
     }
     return 0;
 }
-
-// ---------------------------------------------------------------------------
-// Frame provenance (--safe)
-//
-// A slice can pass every bounds check and still outlive its storage: a local alloc lives in
-// this frame, and the frame is gone after ret. One byte per variable records "this value may
-// point into the frame". The rule follows alloc, local aliases,
-// pointer extraction, arithmetic and subslices. A call with an address-like result may
-// borrow from any argument. Loads and opaque scalar call results have no provenance.
-// ---------------------------------------------------------------------------
-
+// Frame provenance (header comments): one bitmap byte per local tracks low-bit
+// frame addresses plus element/field content taint and view-origin kinds.
 fn frame_index(g, b) { return (b - get64(g + 40)) / 64; }
-fn frame_get(g, b) { return get8(GFRM(g) + frame_index(g, b)) & 1; }
+fn frame_raw(g, b) { return get8(GFRM(g) + frame_index(g, b)); }
+fn frame_get(g, b) { return frame_raw(g, b) & 1; }
 fn frame_set(g, b, v) { put8(GFRM(g) + frame_index(g, b), v); return 0; }
-fn frame_mark(g, b) { put8(GFRM(g) + frame_index(g, b), 1); return 0; }
+fn frame_mark(g, b) {
+let p = GFRM(g) + frame_index(g, b);
+let v = get8(p);
+if ((v & 7) == 0) { put8(p, v | 1); }
+return 0;
+}
+fn frame_content(g, b) { return frame_raw(g, b) & 16; }
+fn frame_mark_content(g, b) {
+let p = GFRM(g) + frame_index(g, b);
+put8(p, get8(p) | 16);
+return 0;
+}
+fn mark_content_var(g, b) {
+let p = GFRM(g) + frame_index(g, b);
+let v = get8(p);
+put8(p, v | 16);
+if ((v | 16) == v) { return 0; }
+return 1;
+}
 // The scoped binding uses the existing per-variable provenance array. Its
 // address is consumable only by checked operations and scoped parameters.
 fn scoped_bytes_expr(g, e) {
-    var x = e;
-    while (n_kind(x) == 28) { x = n_kid(x, 0); }
-    if (n_kind(x) != 15) { return 0; }
-    let b = find_var_raw(g, n_name(x), n_namelen(x));
-    return b && get8(GFRM(g) + frame_index(g, b)) == 3;
+var x = e;
+while (n_kind(x) == 28) { x = n_kid(x, 0); }
+if (n_kind(x) != 15) { return 0; }
+let b = find_var_raw(g, n_name(x), n_namelen(x));
+return b && (frame_raw(g, b) & 7) == 3;
 }
-
 fn is_argv_view(e) {
-    return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "argv_view", 9);
+return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "argv_view", 9);
 }
-
 fn is_str_view(e) {
-    return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "str_view", 8);
+return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "str_view", 8);
 }
-
 fn is_arg_text(e) {
-    return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "__zcr_arg_text", 14);
+return n_kind(e) == 18 && name_is(n_name(e), n_namelen(e), "__zcr_arg_text", 14);
 }
-
 // A plain str type is not proof. Recognize an exact ordinary, one-return
 // startup accessor (the std.args wrapper), never its module/name spelling.
 fn arg_text_wrapper(g, e) {
-    let sig = sig_slot(g, n_name(e), n_namelen(e));
-    if (!sig || get64(sig + 40)) { return 0; }
-    let f = get64(sig + 48);
-    if (n_kind(f) != 2 || fn_ret(f) != STR_TYPE) { return 0; }
-    let p = n_child(f);
-    if (!p || n_sib(p) || n_extra(p) != 4) { return 0; }
-    let st = n_child(n_blob(f));
-    if (!st || n_sib(st) || n_kind(st) != 9) { return 0; }
-    let result = n_child(st);
-    if (!is_arg_text(result) || n_kids(result) != 1) { return 0; }
-    let idx = n_child(result);
-    return n_kind(idx) == 15 && name_is(n_name(idx), n_namelen(idx), n_name(p), n_namelen(p));
+let sig = sig_slot(g, n_name(e), n_namelen(e));
+if (!sig || get64(sig + 40)) { return 0; }
+let f = get64(sig + 48);
+if (n_kind(f) != 2 || fn_ret(f) != STR_TYPE) { return 0; }
+let p = n_child(f);
+if (!p || n_sib(p) || n_extra(p) != 4) { return 0; }
+let st = n_child(n_blob(f));
+if (!st || n_sib(st) || n_kind(st) != 9) { return 0; }
+let result = n_child(st);
+if (!is_arg_text(result) || n_kids(result) != 1) { return 0; }
+let idx = n_child(result);
+return n_kind(idx) == 15 && name_is(n_name(idx), n_namelen(idx), n_name(p), n_namelen(p));
 }
-
 const PROVEN_STATIC_TEXT = 4;
-
 fn str_view_proven(g, e) {
-    let k = n_kind(e);
-    if (k == 14 || is_null_lit(e)) { return 1; }
-    if (k == 15) {
-        let b = find_var_raw(g, n_name(e), n_namelen(e));
-        return b && get64(b + 40) == STR_TYPE && get8(GFRM(g) + frame_index(g, b)) == PROVEN_STATIC_TEXT;
-    }
-    return is_arg_text(e) || (k == 18 && arg_text_wrapper(g, e));
+let k = n_kind(e);
+if (k == 14 || is_null_lit(e)) { return 1; }
+if (k == 15) {
+let b = find_var_raw(g, n_name(e), n_namelen(e));
+return b && get64(b + 40) == STR_TYPE && (frame_raw(g, b) & 7) == PROVEN_STATIC_TEXT;
 }
-
+return is_arg_text(e) || (k == 18 && arg_text_wrapper(g, e));
+}
 fn declare_scalar(g, s, v, ty, frame) {
-    var origin = frame;
-    if (ty == STR_TYPE && get64(g + 224) && !n_extra(s) && str_view_proven(g, n_child(s))) {
-        origin = PROVEN_STATIC_TEXT;
-    }
-    let b = declare(g, n_name(s), n_namelen(s), VT(v), VN(v), n_extra(s), ty, 0, 0);
-    frame_set(g, b, origin);
-    return 0;
+var origin = frame;
+if (ty == STR_TYPE && get64(g + 224) && !n_extra(s) && str_view_proven(g, n_child(s))) {
+origin = PROVEN_STATIC_TEXT;
 }
-
+let b = declare(g, n_name(s), n_namelen(s), VT(v), VN(v), n_extra(s), ty, 0, 0);
+frame_set(g, b, origin);
+return b;
+}
 fn gen_str_view(g, e) {
-    let line = n_line(e);
-    let value = n_child(e);
-    if (!get64(g + 224) || get64(g + 232)) { g_fail(g, line, "str_view requires checked safe code"); }
-    if (n_kids(e) != 1 || (!is_null_lit(value) && expr_type(g, value) != STR_TYPE)) {
-        g_fail(g, line, "str_view expects one str argument");
-    }
-    if (!str_view_proven(g, value)) { g_fail(g, line, "str_view requires proven literal, null or startup text"); }
-    let address = gen_expr(g, value);
-    let n = gen_strlen_of(g, address);
-    return vpair(g, VT(address), VN(address), VT(n), VN(n));
+let line = n_line(e);
+let value = n_child(e);
+if (!get64(g + 224) || get64(g + 232)) { g_fail(g, line, "str_view requires checked safe code"); }
+if (n_kids(e) != 1 || (!is_null_lit(value) && expr_type(g, value) != STR_TYPE)) {
+g_fail(g, line, "str_view expects one str argument");
 }
-
+if (!str_view_proven(g, value)) { g_fail(g, line, "str_view requires proven literal, null or startup text"); }
+let address = gen_expr(g, value);
+let n = gen_strlen_of(g, address);
+return vpair(g, VT(address), VN(address), VT(n), VN(n));
+}
 fn is_bytes_view(e) {
-    return n_kind(e) == 18 && (name_is(n_name(e), n_namelen(e), "bytes_view", 10) ||
-        name_is(n_name(e), n_namelen(e), "text_view", 9));
+return n_kind(e) == 18 && (name_is(n_name(e), n_namelen(e), "bytes_view", 10) ||
+name_is(n_name(e), n_namelen(e), "text_view", 9));
 }
-
-fn view_origin(g, b) { return get8(GFRM(g) + frame_index(g, b)) == 2; }
-
+fn view_origin(g, b) { return (frame_raw(g, b) & 7) == 2; }
 // A return may only copy proven external storage. Only immutable view bindings
 // are marked; assignments and loop lowering cannot manufacture a proof.
 fn view_return_ok(g, e) i64 {
-    if (!e) { return 1; }
-    let k = n_kind(e);
-    if (k == 14 || is_null_lit(e)) { return 1; }
-    if (k == 15) {
-        let b = find_var(g, n_name(e), n_namelen(e));
-        return b && view_origin(g, b);
-    }
-    if (k == 28) { return view_return_ok(g, n_child(e)); }
-    if ((k == 18 || k == 39) && tc_is_slice(expr_type(g, e))) {
-        var a = n_child(e);
-        while (a) {
-            let ty = expr_type(g, a);
-            if ((tc_is_slice(ty) || tc_addr_like(ty) || is_enum(ty)) && !view_return_ok(g, a)) { return 0; }
-            a = n_sib(a);
-        }
-        return 1;
-    }
-    return 0;
+if (!e) { return 1; }
+let k = n_kind(e);
+if (k == 14 || is_null_lit(e)) { return 1; }
+if (k == 15) {
+let b = find_var(g, n_name(e), n_namelen(e));
+return b && view_origin(g, b);
 }
-
+if (k == 28) { return view_return_ok(g, n_child(e)); }
+if ((k == 18 || k == 39) && tc_is_slice(expr_type(g, e))) {
+var a = n_child(e);
+while (a) {
+let ty = expr_type(g, a);
+if ((tc_is_slice(ty) || tc_addr_like(ty) || is_enum(ty)) && !view_return_ok(g, a)) { return 0; }
+a = n_sib(a);
+}
+return 1;
+}
+return 0;
+}
+fn expr_content_any(g, e) i64 {
+if (e == 0) { return 0; }
+let k = n_kind(e);
+if (k == 15 || k == 20) {
+let b = find_var(g, n_name(e), n_namelen(e));
+if (b == 0) { return 0; }
+return frame_content(g, b) != 0;
+}
+if (k == 24 || k == 26 || k == 28) {
+return expr_content_any(g, n_kid(e, 0));
+}
+if (k == 18 || k == 39) {
+let ty = expr_type(g, e);
+if (!is_enum(ty) && tc_addr_like(ty) == 0) { return 0; }
+var arg = n_child(e);
+while (arg != 0) {
+if (expr_content_any(g, arg) != 0) { return 1; }
+arg = n_sib(arg);
+}
+}
+return 0;
+}
 fn expr_frame_any(g, e) i64 {
-    if (e == 0) { return 0; }
-    let k = n_kind(e);
-    if (k == 18 || k == 39) {
-        let name = n_name(e);
-        let len = n_namelen(e);
-        if (k == 18 && name_is(name, len, "alloc", 5)) { return 1; }
-        if (k == 18 && name_is(name, len, "ptr", 3)) { return expr_frame_any(g, n_child(e)); }
-        let ty = expr_type(g, e);
-        if (!is_enum(ty) && tc_addr_like(ty) == 0) { return 0; }
-        var arg = n_child(e);
-        while (arg != 0) {
-            if (expr_frame_any(g, arg) != 0) { return 1; }
-            arg = n_sib(arg);
-        }
-    }
-    if (k == 16) {
-        let op = op_of(n_name(e), n_namelen(e));
-        if (op >= 11 || name_is(n_name(e), n_namelen(e), "&&", 2) ||
-            name_is(n_name(e), n_namelen(e), "||", 2)) { return 0; }
-        return expr_frame_any(g, n_kid(e, 0)) || expr_frame_any(g, n_kid(e, 1));
-    }
-    if (k == 17 && name_is(n_name(e), n_namelen(e), "!", 1) == 0) {
-        return expr_frame_any(g, n_child(e));
-    }
-    if (k == 15) {
-        let b = find_var(g, n_name(e), n_namelen(e));
-        if (b == 0) { return 0; }
-        return frame_get(g, b);
-    }
-    if (k == 28) { return expr_frame_any(g, n_kid(e, 0)); }
-    return 0;
+if (e == 0) { return 0; }
+let k = n_kind(e);
+if (k == 18 || k == 39) {
+let name = n_name(e);
+let len = n_namelen(e);
+if (k == 18 && name_is(name, len, "alloc", 5)) { return 1; }
+if (k == 18 && name_is(name, len, "ptr", 3)) { return expr_frame_any(g, n_child(e)); }
+let ty = expr_type(g, e);
+if (!is_enum(ty) && tc_addr_like(ty) == 0) { return 0; }
+var arg = n_child(e);
+while (arg != 0) {
+if (expr_frame_any(g, arg) != 0 || expr_content_any(g, arg) != 0) { return 1; }
+arg = n_sib(arg);
 }
-
+}
+if (k == 16) {
+let op = op_of(n_name(e), n_namelen(e));
+if (op >= 11 || name_is(n_name(e), n_namelen(e), "&&", 2) ||
+name_is(n_name(e), n_namelen(e), "||", 2)) { return 0; }
+return expr_frame_any(g, n_kid(e, 0)) || expr_frame_any(g, n_kid(e, 1));
+}
+if (k == 17 && name_is(n_name(e), n_namelen(e), "!", 1) == 0) {
+return expr_frame_any(g, n_child(e));
+}
+if (k == 15) {
+let b = find_var(g, n_name(e), n_namelen(e));
+if (b == 0) { return 0; }
+return frame_get(g, b);
+}
+if (k == 20) {
+let b = find_var(g, n_name(e), n_namelen(e));
+return b && frame_content(g, b);
+}
+if (k == 24 || k == 26) { return expr_content_any(g, n_kid(e, 0)); }
+if (k == 28) { return expr_frame_any(g, n_kid(e, 0)); }
+return 0;
+}
 // Raw provenance enforcement retains the legacy --safe gate. Typed view
 // returns use expr_frame_any directly in every mode.
 fn expr_frame(g, e) i64 {
-    if (get64(g + 224) == 0) { return 0; }
-    return expr_frame_any(g, e);
+if (get64(g + 224) == 0) { return 0; }
+return expr_frame_any(g, e);
 }
-
-// ---------------------------------------------------------------------------
-// The string pool: identical bytes share one symbol, numbered in order of first appearance.
-//
-// Deduplication is not only about space: it makes the output stable. Only when compiling the same source twice yields
-// the same .str0/.str1 can there even be such a thing as "byte-for-byte identical".
-// Every literal gets one extra 0 — zincar has no length field, zcr_strlen can only find the end by looking for a 0.
-// ---------------------------------------------------------------------------
-
+fn mark_content_root(g, e) {
+if (!e) { return 0; }
+let k = n_kind(e);
+if (k == 15 || k == 20) {
+let b = find_var(g, n_name(e), n_namelen(e));
+return b != 0 && mark_content_var(g, b);
+}
+if (k == 18 || k == 24 || k == 26 || k == 28) { return mark_content_root(g, n_kid(e, 0)); }
+return 0;
+}
+fn array_init_content(g, init) {
+var it = n_child(init);
+while (it) {
+if (expr_frame_any(g, it) || expr_content_any(g, it)) { return 1; }
+it = n_sib(it);
+}
+return 0;
+}
+fn frame_scan_mark(g, b, rhs) {
+let p = GFRM(g) + frame_index(g, b); let old = get8(p); var v = old;
+if (expr_frame_any(g, rhs) && (v & 7) == 0) { v = v | 1; }
+if (expr_content_any(g, rhs)) { v = v | 16; }
+put8(p, v); return v != old;
+}
+// Loop-carried closure: walk statements in loops to a fixed point, marking
+// existing outer locals for assignments (and indexed/member content stores).
+fn frame_scan_walk(g, n) {
+if (!n) { return 0; }
+let k = n_kind(n); var ch = 0;
+if (k == 6) {
+let b = find_var(g, n_name(n), n_namelen(n));
+if (b) { return frame_scan_mark(g, b, n_kid(n, 0)); }
+return 0;
+}
+if (k == 21 || k == 25) {
+let rhs = n_kid(n, 1);
+if (!expr_frame_any(g, rhs) && !expr_content_any(g, rhs)) { return 0; }
+if (k == 21) { let b = find_var(g, n_name(n), n_namelen(n)); return b != 0 && mark_content_var(g, b); }
+return mark_content_root(g, n_kid(n, 0));
+}
+if (k == 32 && !n_extra(n)) {
+let lhs = n_kid(n, 0); let rhs = n_kid(n, 1);
+if (n_kind(lhs) == 15) { let b = find_var(g, n_name(lhs), n_namelen(lhs)); return b != 0 && frame_scan_mark(g, b, rhs); }
+if (n_kind(lhs) == 24 || n_kind(lhs) == 26) {
+if (!expr_frame_any(g, rhs) && !expr_content_any(g, rhs)) { return 0; }
+return mark_content_root(g, n_kid(lhs, 0));
+}
+return 0;
+}
+if (k == 5 || k == 48) { return 0; }
+var c = n_child(n);
+while (c) { ch = ch | frame_scan_walk(g, c); c = n_sib(c); }
+if (k == 41) { ch = ch | frame_scan_walk(g, n_blob(n)); }
+return ch;
+}
+fn frame_scan_loop(g, s) {
+if (get64(g + 224) == 0) { return 0; }
+var pass = 0;
+while (pass < VARS_MAX) {
+let nv = GNV(g); let depth = get64(g + 56);
+let ch = frame_scan_walk(g, s);
+put64(g + 48, nv); put64(g + 56, depth);
+if (!ch) { return 0; }
+pass = pass + 1;
+}
+return 0;
+}
+// String pool: deduplicated symbols in first-appearance order; literals keep a trailing 0.
 fn intern(g, p, n) {
     var s = get64(g + 104);
     var k = 0;
@@ -2004,9 +1816,6 @@ fn intern(g, p, n) {
         k = k + 1;
     }
     let sym = numbered_symbol(GH(g), ".str", k);
-    // A literal in the data segment must carry its own trailing 0, and that 0 counts towards the length —
-    // zincar's strings have no length field, zcr_strlen can only find the end by looking for a 0.
-    // Without it the string would keep swallowing bytes until the end of the data segment, and what it reads depends on whatever data happens to follow.
     let z = halloc(GH(g), n + 1);
     zcr_memcpy(z, p, n);
     put8(z + n, 0);
@@ -2019,30 +1828,25 @@ fn intern(g, p, n) {
     put64(g + 104, e);
     return sym;
 }
-
 // ---------------------------------------------------------------------------
 // Instruction emission. The field layout is p_inst in ir.zcr: getting it wrong does not error, it just prints as something else.
 // ---------------------------------------------------------------------------
-
 fn emit_const(g, dst, imm) {
     let x = inst_new(GH(g), GF(g), 1);
     put64(x + 8, dst);
     put64(x + 24, imm);
     return 0;
 }
-
 fn emit_copy(g, dst, v) {
     let x = inst_new(GH(g), GF(g), 2);
     put64(x + 8, dst);
     vset(x + 32, 0, VT(v), VN(v));
     return 0;
 }
-
 // Mixed signed expressions keep the existing signed-slot behavior.
 fn unsigned_order_operand(expr, tc) {
     return (tc >= 5 && tc <= 8) || (n_kind(expr) == 13 && n_extra(expr) >= 0);
 }
-
 fn emit_binop(g, dst, op, av, bv) {
     let x = inst_new(GH(g), GF(g), 3);
     put64(x + 8, dst);
@@ -2051,19 +1855,16 @@ fn emit_binop(g, dst, op, av, bv) {
     vset(x + 32, 1, VT(bv), VN(bv));
     return 0;
 }
-
 fn emit_label(g, sym) {
     let x = inst_new(GH(g), GF(g), 6);
     put64(x + 16, sym);
     return 0;
 }
-
 fn emit_jump(g, sym) {
     let x = inst_new(GH(g), GF(g), 7);
     put64(x + 16, sym);
     return 0;
 }
-
 fn emit_br(g, v, yes, no) {
     let x = inst_new(GH(g), GF(g), 8);
     vset(x + 32, 0, VT(v), VN(v));
@@ -2071,7 +1872,6 @@ fn emit_br(g, v, yes, no) {
     put64(x + 24, no);
     return 0;
 }
-
 fn emit_ret(g, v) {
     let x = inst_new(GH(g), GF(g), 10);
     if (v != 0) {
@@ -2080,7 +1880,6 @@ fn emit_ret(g, v) {
     }
     return 0;
 }
-
 fn emit_load(g, dst, v, off, width) {
     let x = inst_new(GH(g), GF(g), 4);
     put64(x + 8, dst);
@@ -2089,7 +1888,6 @@ fn emit_load(g, dst, v, off, width) {
     put64(x + 24, off);
     return 0;
 }
-
 fn emit_store(g, v, off, src, width) {
     let x = inst_new(GH(g), GF(g), 5);
     put64(x + 16, width);
@@ -2098,21 +1896,18 @@ fn emit_store(g, v, off, src, width) {
     vset(x + 32, 1, VT(src), VN(src));
     return 0;
 }
-
 fn emit_alloca(g, dst, size) {
     let x = inst_new(GH(g), GF(g), 11);
     put64(x + 8, dst);
     put64(x + 24, size);
     return 0;
 }
-
 fn emit_global(g, dst, sym) {
     let x = inst_new(GH(g), GF(g), 12);
     put64(x + 8, dst);
     put64(x + 16, sym);
     return 0;
 }
-
 fn emit_call(g, dst, sym, argv, n) {
     let x = inst_new(GH(g), GF(g), 9);
     put64(x + 8, dst);
@@ -2121,7 +1916,6 @@ fn emit_call(g, dst, sym, argv, n) {
     put64(x + 80, arg_store(g, argv, n));
     return 0;
 }
-
 fn emit_syscall(g, dst, sym, argv, n) {
     let x = inst_new(GH(g), GF(g), 13);
     put64(x + 8, dst);
@@ -2130,7 +1924,6 @@ fn emit_syscall(g, dst, sym, argv, n) {
     put64(x + 80, arg_store(g, argv, n));
     return 0;
 }
-
 // The (tag, num) of the arguments are copied into the arena: once an instruction is built it has to be self-contained,
 // it cannot keep pointing at a scratch area that will change.
 fn arg_store(g, argv, n) {
@@ -2147,7 +1940,6 @@ fn arg_store(g, argv, n) {
     }
     return ap;
 }
-
 fn terminated(g) {
     let x = fn_tail(GF(g));
     if (x == 0) {
@@ -2156,7 +1948,6 @@ fn terminated(g) {
     let k = ik(x);
     return k == 10 || k == 7;
 }
-
 // L0 has to be inserted at the very front of the function body, and by then the function has already been generated.
 // inst_new only appends, so the node is built by hand here and attached to the head of the list.
 fn prepend_label(g, sym) {
@@ -2177,11 +1968,9 @@ fn prepend_label(g, sym) {
     }
     return 0;
 }
-
 // ---------------------------------------------------------------------------
 // Operators: the AST stores the original text, the IR stores a number
 // ---------------------------------------------------------------------------
-
 fn op_of(p, n) {
     if (name_is(p, n, "+", 1))  { return 1; }
     if (name_is(p, n, "-", 1))  { return 2; }
@@ -2200,11 +1989,9 @@ fn op_of(p, n) {
     if (name_is(p, n, "==", 2)) { return 15; }
     return 16;
 }
-
 // ---------------------------------------------------------------------------
 // The builtin function table: each entry corresponds to one IR instruction and has no function body to write.
 // ---------------------------------------------------------------------------
-
 // Explicit scalar conversions. `trunc_*` keeps the low bits of the slot;
 // `checked_*` returns the standard Option<T> for the destination type.
 fn trunc_target(p, n) {
@@ -2219,7 +2006,6 @@ fn trunc_target(p, n) {
     if (name_is(p, n, "trunc_u64", 9)) { return 8; }
     return 0;
 }
-
 fn checked_target(p, n) {
     if (n < 10) { return 0; }
     if (name_is(p, n, "checked_i8", 10)) { return 1; }
@@ -2232,7 +2018,6 @@ fn checked_target(p, n) {
     if (name_is(p, n, "checked_u64", 11)) { return 8; }
     return 0;
 }
-
 fn is_option_decl_name(s) {
     if (s == 0) { return 0; }
     let p = n_name(s);
@@ -2241,7 +2026,6 @@ fn is_option_decl_name(s) {
     if (n > 7 && zcr_strncmp(p + n - 7, ".Option", 7) == 0) { return 1; }
     return 0;
 }
-
 fn option_decl(g, line) {
     var named = 0;
     var s = n_child(get64(g + 208));
@@ -2256,12 +2040,10 @@ fn option_decl(g, line) {
     g_fail(g, line, "checked conversion returns Option<T>; use std.option first");
     return 0;
 }
-
 fn option_enum_tc(g, target, line) {
     let decl = option_decl(g, line);
     return enum_code(n_blob(decl) & 0xFFFFFFFF, target, 0);
 }
-
 fn option_variant_tag(g, decl, name, len, line) {
     var v = n_child(decl);
     while (v != 0) {
@@ -2271,7 +2053,6 @@ fn option_variant_tag(g, decl, name, len, line) {
     g_fail(g, line, "standard Option declaration is missing a required variant");
     return 0;
 }
-
 fn conv_bits(tc) {
     if (tc == 1 || tc == 5) { return 8; }
     if (tc == 2 || tc == 6) { return 16; }
@@ -2279,9 +2060,7 @@ fn conv_bits(tc) {
     if (tc == 4 || tc == 8) { return 64; }
     return 1;
 }
-
 fn conv_is_signed(tc) { return tc >= 1 && tc <= 4; }
-
 // Build a 0/1 IR value: does the mathematical value in `v` fit `dst`?
 // Unsigned bit patterns are tested without signed comparison by shifting.
 fn checked_fit(g, src, dst, v) {
@@ -2324,7 +2103,6 @@ fn checked_fit(g, src, dst, v) {
     emit_binop(g, ok, 15, vnew(g, 1, sh), vnew(g, 0, 0));
     return vnew(g, 1, ok);
 }
-
 // One row per source builtin. Return -1 for unknown; otherwise arity * 4,
 // plus bit 0 for raw (requires unsafe) and bit 1 for no return value.
 // IR validation and backend lowering remain independently implemented.
@@ -2391,31 +2169,25 @@ fn builtin_meta(p, n) {
     if (name_is(p, n, "sys_local_tcp_step", 18)) { return 13; }
     return 0 - 1;
 }
-
 fn is_raw_builtin(p, n) {
     let meta = builtin_meta(p, n);
     return meta >= 0 && (meta & 1) != 0;
 }
-
 fn is_builtin(p, n) {
     return builtin_meta(p, n) >= 0;
 }
-
 fn bi_nargs(p, n) {
     let meta = builtin_meta(p, n);
     if (meta < 0) { return 1; }
     return meta / 4;
 }
-
 fn bi_has_ret(p, n) {
     let meta = builtin_meta(p, n);
     return meta < 0 || (meta & 2) == 0;
 }
-
 // ---------------------------------------------------------------------------
 // Expressions
 // ---------------------------------------------------------------------------
-
 fn as_temp(g, v) {
     // The parameter slots and the condition slot are "value slots", not "operand slots": a Binop can take an immediate directly,
     // but br / call require a definite value in every position.
@@ -2426,7 +2198,6 @@ fn as_temp(g, v) {
     emit_const(g, t, VN(v));
     return vnew(g, 1, t);
 }
-
 fn gen_args(g, e, n) {
     let base = vbump(g, n * 8);
     var a = n_child(e);
@@ -2438,7 +2209,6 @@ fn gen_args(g, e, n) {
     }
     return base;
 }
-
 // A typed parameter checks the argument's static type. Untyped parameters keep the old
 // dynamic behaviour; slices are validated by gen_slice_operand instead.
 fn tc_check_arg(g, e, pn, a, idx) i64 {
@@ -2452,7 +2222,6 @@ fn tc_check_arg(g, e, pn, a, idx) i64 {
     }
     return 0;
 }
-
 // Slot 0 is reserved only for caller-owned aggregate returns. Slices
 // occupy two argument slots. An immutable enum uses one opaque address.
 fn gen_borrow_arg(g, a, pn, base, slot, line) {
@@ -2522,11 +2291,9 @@ fn gen_borrow_arg(g, a, pn, base, slot, line) {
     put64(base + slot * 8, as_temp(g, record_addr_offset(g, addr, off)));
     return 1;
 }
-
 fn fn_result_slot(rt) {
     return owned_result_tag(rt) != 0 || tc_is_slice(rt) || is_enum(rt) || is_record(rt);
 }
-
 fn gen_args_fn(g, e, fnode, nslots, slot) {
     let base = vbump(g, nslots * 8);
     let saved_borrow = borrow_mark(g);
@@ -2595,7 +2362,6 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
     borrow_pop(g, saved_borrow);
     return base;
 }
-
 // Slices and enums use the same calling convention: p0 is caller-owned
 // storage, and the callee writes every word before it returns.
 fn gen_call_sret(g, e, line, size) {
@@ -2604,7 +2370,6 @@ fn gen_call_sret(g, e, line, size) {
     gen_call_sret_at(g, e, line, slot);
     return vnew(g, 1, slot);
 }
-
 fn gen_call_sret_at(g, e, line, slot) {
     let p = n_name(e);
     let n = n_namelen(e);
@@ -2632,7 +2397,6 @@ fn gen_call_sret_at(g, e, line, slot) {
     let argv = gen_args_fn(g, e, fnode, nslots, slot);
     return emit_call(g, 0 - 1, get64(sig + 32), argv, nslots);
 }
-
 fn gen_call_slice(g, e, line) {
     let sp = gen_call_sret(g, e, line, 16);
     let tp = new_tmp(g);
@@ -2641,7 +2405,6 @@ fn gen_call_slice(g, e, line) {
     emit_load(g, tl, sp, 8, 8);
     return vpair(g, 1, tp, 1, tl);
 }
-
 fn gen_logic(g, e, is_and) {
     // Short-circuit evaluation, with the result normalized to 0/1. Both paths write the same temporary —
     // in SSA that needs a phi, in three-address code it is just two ordinary assignments.
@@ -2651,7 +2414,6 @@ fn gen_logic(g, e, is_and) {
     let ln = new_lab(g);
     let le = new_lab(g);
     emit_br(g, a, ly, ln);
-
     emit_label(g, ly);
     if (is_and != 0) {
         let b = gen_expr(g, n_kid(e, 1));
@@ -2660,7 +2422,6 @@ fn gen_logic(g, e, is_and) {
         emit_const(g, t, 1);
     }
     emit_jump(g, le);
-
     emit_label(g, ln);
     if (is_and != 0) {
         emit_const(g, t, 0);
@@ -2671,7 +2432,6 @@ fn gen_logic(g, e, is_and) {
     emit_label(g, le);
     return vnew(g, 1, t);
 }
-
 fn alloc_size(g, e, line) {
     if (n_kids(e) != 1) {
         g_fail(g, line, "alloc requires 1 argument");
@@ -2689,14 +2449,12 @@ fn alloc_size(g, e, line) {
     }
     return size;
 }
-
 fn gen_alloc(g, e, line) {
     let size = alloc_size(g, e, line);
     let t = new_tmp(g);
     emit_alloca(g, t, size);
     return vnew(g, 1, t);
 }
-
 // The "claim/copy" rule for scalar bindings is pulled out on its own for the two slots of a slice: the scalar path stays as it is,
 // and the IR of existing sources does not change by a single byte.
 fn bind_slot(g, v) {
@@ -2715,7 +2473,6 @@ fn bind_slot(g, v) {
     own_set(g, t);
     return vnew(g, 1, t);
 }
-
 // At a typed boundary, checking the stride alone would let []i64 become
 // []str, or a byte buffer become []bool without normalization. A view never
 // converts elements. Intrinsic uses such as len/ptr keep the operand's type.
@@ -2728,9 +2485,7 @@ fn place_writable(g, e) {
     }
     return 0;
 }
-
 fn gen_slice_as(g, e, line, dst) { return gen_slice_checked(g, e, line, dst, 0); }
-
 fn gen_slice_checked(g, e, line, dst, scoped) {
     if (tc_rw_view(dst) && !is_null_lit(e) && !tc_rw_view(expr_type(g, e))) {
         g_fail(g, line, "cannot initialize writable view from read-only storage; use view_mut(var_owner)");
@@ -2757,7 +2512,6 @@ fn gen_slice_checked(g, e, line, dst, scoped) {
     if (scoped) { return gen_read_slice(g, e, line, width); }
     return gen_slice_operand(g, e, line, width);
 }
-
 // An expression that is expected to be []T → (ptr, len). wantw is the target element width in bytes.
 // A view preserves the element count, so all sources (including calls) must match the stride.
 fn gen_slice_operand(g, e, line, wantw) {
@@ -2766,10 +2520,8 @@ fn gen_slice_operand(g, e, line, wantw) {
     }
     return gen_read_slice(g, e, line, wantw);
 }
-
 fn gen_read_slice(g, e, line, wantw) {
     let k = n_kind(e);
-
     if (k == 18 && name_is(n_name(e), n_namelen(e), "view_mut", 8)) {
         if (n_kids(e) != 1) { g_fail(g, line, "view_mut requires exactly one array or view"); }
         let src = n_child(e);
@@ -2780,7 +2532,6 @@ fn gen_read_slice(g, e, line, wantw) {
         if (!place_writable(g, src)) { g_fail(g, line, "view_mut requires writable storage"); }
         return gen_slice_operand(g, src, line, wantw);
     }
-
     if (k == 15) {                          // variable/parameter
         let b = lookup(g, n_name(e), n_namelen(e), line);
         reject_active_borrow(g, b, line);
@@ -2800,7 +2551,6 @@ fn gen_read_slice(g, e, line, wantw) {
         g_fail_name(g, line, "", n_name(e), n_namelen(e),
                     " not a matching slice or [N]T (slice initializer only supports []T, [N]T, string, alloc(N))");
     }
-
     if (k == 24) {                          // slice field p.f: two 8-byte slots
         let bt = expr_type(g, n_kid(e, 0));
         let f = field_of(g, bt, n_name(e), n_namelen(e), line);
@@ -2819,7 +2569,6 @@ fn gen_read_slice(g, e, line, wantw) {
         emit_load(g, tl, base, off + 8, 8);
         return vpair(g, 1, tp, 1, tl);
     }
-
     if (k == 14) {                          // string: the length excludes the trailing 0
         if (wantw != 1) {
             g_fail(g, line, "strings can only initialize []u8 (elements are bytes)");
@@ -2829,7 +2578,6 @@ fn gen_read_slice(g, e, line, wantw) {
         emit_global(g, t, sym);
         return vpair(g, 1, t, 0, n_extra(e));
     }
-
     if (k == 18 && name_is(n_name(e), n_namelen(e), "alloc", 5)) {
         require_unsafe(g, line, "alloc");
         if (wantw != 1) {
@@ -2840,15 +2588,12 @@ fn gen_read_slice(g, e, line, wantw) {
         emit_alloca(g, t, size);
         return vpair(g, 1, t, 0, size);
     }
-
     if (k == 28) {                          // s[a..b]: a range slice, the result is still a slice
         return gen_slice_range(g, e, line, wantw);
     }
-
     if (is_null_lit(e) != 0) {       // null slice
         return vpair(g, 0, 0, 0, 0);
     }
-
     if (k == 18) {
         let rt = call_ret_type(g, e);
         if (tc_is_slice(rt)) {
@@ -2863,7 +2608,6 @@ fn gen_read_slice(g, e, line, wantw) {
     g_fail(g, line, "Slice initial value only supports alloc(N), [N]T, string, []T variable, s[a..b], slice call, or 0");
     return 0;
 }
-
 // len(s): a slice takes the second slot; [N]T takes the compile-time length.
 // len(str): the runtime length, scanned to the NUL. Inline IR, so len() does not
 // depend on $RT and the IR waist does not grow.
@@ -2891,7 +2635,6 @@ fn gen_strlen_of(g, v) i64 {
     emit_label(g, done);
     return vnew(g, 1, n);
 }
-
 // str == str: byte-for-byte content equality. The comparison is inline IR.
 fn gen_str_eq(g, e, eq) i64 {
     let a = as_temp(g, gen_expr(g, n_kid(e, 0)));
@@ -2946,7 +2689,6 @@ fn gen_str_eq(g, e, eq) i64 {
     emit_label(g, done);
     return vnew(g, 1, res);
 }
-
 fn gen_len(g, e, line) {
     let a = n_kid(e, 0);
     if (n_kind(a) == 14) {                  // len("abc") → the compile-time byte count
@@ -2994,7 +2736,6 @@ fn gen_len(g, e, line) {
     g_fail(g, line, "argument to len must be a slice or [N]T variable");
     return 0;
 }
-
 // ptr(s): the address of a slice (the first slot). This is the new raw escape: once you have it, pointer arithmetic
 // takes you back into the unsafe area (spec/slices.md §4.5).
 fn gen_ptr(g, e, line) {
@@ -3047,7 +2788,6 @@ fn gen_ptr(g, e, line) {
     g_fail(g, line, "ptr argument must be a slice, [N]T, string, or alloc(N)");
     return 0;
 }
-
 fn gen_load(g, e, width) {
     if (n_kids(e) != 1) {
         g_fail(g, n_line(e), "load requires 1 argument");
@@ -3057,7 +2797,6 @@ fn gen_load(g, e, width) {
     emit_load(g, t, base, 0, width);
     return vnew(g, 1, t);
 }
-
 fn gen_store(g, e, width) {
     if (n_kids(e) != 2) {
         g_fail(g, n_line(e), "store requires 2 arguments");
@@ -3067,18 +2806,15 @@ fn gen_store(g, e, width) {
     emit_store(g, base, 0, src, width);
     return 0;
 }
-
 fn sc_type_ok(c) i64 {
     if (c == 0) { return 1; }
     if (c >= 1 && c <= 8) { return 1; }
     return 0;
 }
-
 fn sc_unsigned(c) i64 {
     if (c >= 5 && c <= 8) { return 1; }
     return 0;
 }
-
 fn sc_guard(g, av, op, bv, target) i64 {
     let t = new_tmp(g);
     emit_binop(g, t, op, av, bv);
@@ -3087,14 +2823,12 @@ fn sc_guard(g, av, op, bv, target) i64 {
     emit_label(g, next);
     return 0;
 }
-
 fn sc_neg(g, v, unsigned, badarg, badrange) i64 {
     if (unsigned != 0) {
         return sc_guard(g, v, 11, vnew(g, 0, 0), badrange);
     }
     return sc_guard(g, v, 11, vnew(g, 0, 0), badarg);
 }
-
 fn sc_move(g, db, sb, idx) i64 {
     let sa = new_tmp(g);
     emit_binop(g, sa, 1, sb, vnew(g, 1, idx));
@@ -3105,7 +2839,6 @@ fn sc_move(g, db, sb, idx) i64 {
     emit_store(g, vnew(g, 1, da), 0, vnew(g, 1, val), 1);
     return 0;
 }
-
 fn sc_fwd(g, db, sb, cnt, done) i64 {
     let idx = new_tmp(g);
     emit_const(g, idx, 0);
@@ -3121,7 +2854,6 @@ fn sc_fwd(g, db, sb, cnt, done) i64 {
     emit_jump(g, check);
     return 0;
 }
-
 fn sc_back(g, db, sb, cnt, done) i64 {
     let idx = new_tmp(g);
     emit_binop(g, idx, 2, cnt, vnew(g, 0, 1));
@@ -3137,7 +2869,6 @@ fn sc_back(g, db, sb, cnt, done) i64 {
     emit_jump(g, check);
     return 0;
 }
-
 fn sc_copy(g, dptr, doff, sptr, soff, cnt, done) i64 {
     let db = new_tmp(g);
     emit_binop(g, db, 1, dptr, doff);
@@ -3154,14 +2885,7 @@ fn sc_copy(g, dptr, doff, sptr, soff, cnt, done) i64 {
     sc_back(g, vnew(g, 1, db), vnew(g, 1, sb), cnt, done);
     return 0;
 }
-
-// slice_copy(dst, dst_off, src, src_off, count):
-// - dst: writable []mut u8 view; src: []u8/[]mut u8 view or fixed [N]u8 array.
-// - operands evaluate once, left to right; offsets/count are fixed-width integers
-//   (untyped parameters are i64), never narrowed; signed negatives are EINVAL,
-//   unsigned high-bit values and out-of-range spans are ERANGE (-34). Every check
-//   precedes the copy, so failure leaves dst untouched. Overlap is a memmove and
-//   count == 0 does not touch memory.
+// slice_copy: validate once left-to-right; negative -> -22, span/unsigned -> -34, overlap = memmove.
 fn gen_slice_copy(g, e, line) i64 {
     let dn = n_kid(e, 0);
     let don = n_kid(e, 1);
@@ -3191,7 +2915,6 @@ fn gen_slice_copy(g, e, line) i64 {
     let slen = as_temp(g, vp_b(spr));
     let soff = as_temp(g, gen_expr(g, son));
     let cnt = as_temp(g, gen_expr(g, cn));
-
     let res = new_tmp(g);
     emit_const(g, res, 0);
     let badarg = new_lab(g);
@@ -3220,7 +2943,6 @@ fn gen_slice_copy(g, e, line) i64 {
     emit_label(g, done);
     return vnew(g, 1, res);
 }
-
 // slice_overlaps(a, b) i64: 1 when the half-open byte ranges of two byte
 // views/fixed arrays intersect, 0 otherwise. Empty slices overlap nothing.
 // Both operands are evaluated once left to right; no memory is read or written.
@@ -3260,7 +2982,6 @@ fn gen_slice_overlaps(g, e, line) i64 {
     emit_binop(g, res, 6, vnew(g, 1, lens), vnew(g, 1, cross));
     return vnew(g, 1, res);
 }
-
 fn gen_view_io(g, e, line) {
     let read = n_namelen(e) == 9;
     let fd = n_kid(e, 0);
@@ -3293,13 +3014,11 @@ fn gen_view_io(g, e, line) {
     emit_label(g, done);
     return vnew(g, 1, dst);
 }
-
 fn fp_value(g, op, av, bv) {
     let t = new_tmp(g);
     emit_binop(g, t, op, av, bv);
     return vnew(g, 1, t);
 }
-
 fn fp_intrinsic(g, e, p, n) {
     let f64_from_bits = name_is(p, n, "f64_from_bits", 13);
     let f64_from_i64 = name_is(p, n, "f64_from_i64", 12);
@@ -3374,7 +3093,6 @@ fn fp_intrinsic(g, e, p, n) {
     emit_label(g, pass);
     return fp_value(g, 43, v, vnew(g, 0, 0));
 }
-
 fn gen_fp(g, e) {
     let line = n_line(e);
     fp_enable(g, line);
@@ -3391,7 +3109,6 @@ fn gen_fp(g, e) {
     let b = gen_fp(g, n_kid(e, 1));
     return fp_value(g, 31 + op_of(n_name(e), n_namelen(e)), a, b);
 }
-
 fn gen_fp32(g, e) {
     let line = n_line(e);
     fp32_enable(g, line);
@@ -3415,7 +3132,6 @@ fn gen_fp32(g, e) {
     let b = gen_fp32(g, n_kid(e, 1));
     return fp_value(g, 43 + op, a, b);
 }
-
 fn gen_args_snapshot(g) {
     let h = GH(g);
     let sym = startup_args_name(h);
@@ -3427,7 +3143,6 @@ fn gen_args_snapshot(g) {
     emit_global(g, t, sym);
     return vnew(g, 1, t);
 }
-
 // Both startup operations use the checked process pointer table. argv_view
 // traps out of range; the scalar std.args accessor instead returns null.
 fn gen_argv_address(g, e, trap) {
@@ -3462,13 +3177,11 @@ fn gen_argv_address(g, e, trap) {
     }
     return vnew(g, 1, addr);
 }
-
 fn gen_argv_view(g, e) {
     let addr = gen_argv_address(g, e, 1);
     let n = gen_strlen_of(g, addr);
     return vpair(g, VT(addr), VN(addr), VT(n), VN(n));
 }
-
 fn gen_checked(g, e, line, target) i64 {
     let a = n_kid(e, 0);
     let src = expr_type(g, a);
@@ -3495,7 +3208,6 @@ fn gen_checked(g, e, line, target) i64 {
     emit_label(g, done);
     return base;
 }
-
 // Explicit u64 builtins lower to dedicated Binop opcodes. They accept
 // 64-bit integer slots (and untyped parameters, which are i64 slots) without
 // narrowing or requiring unsafe; narrow operands arrive already extended per
@@ -3505,7 +3217,6 @@ fn u64op_type_ok(c) i64 {
     if (c >= 1 && c <= 8) { return 1; }
     return 0;
 }
-
 fn gen_u64op(g, e, line, op) i64 {
     let a = n_kid(e, 0);
     let b = n_kid(e, 1);
@@ -3519,17 +3230,14 @@ fn gen_u64op(g, e, line, op) i64 {
     emit_binop(g, t, op, av, bv);
     return vnew(g, 1, t);
 }
-
 // ---------------------------------------------------------------------------
 // f-strings: format-output templates, not values. A supported std.io sink
 // lowers directly to writes and stack-buffered decimal/bool helpers.
 // ---------------------------------------------------------------------------
-
 fn fstr_value_fail(g, line) i64 {
     g_fail(g, line, "f-string is not a value and is only allowed in calls to io::print, io::println, io::eprint, io::eprintln, io::write_text, or io::write_line");
     return 0;
 }
-
 fn fstr_sink_kind(fnode) i64 {
     if (fn_is_stdio(fnode) == 0) { return 0; }
     let p = n_name(fnode);
@@ -3542,17 +3250,14 @@ fn fstr_sink_kind(fnode) i64 {
     if (name_is(p, n, "mod.io.write_line", 17)) { return 6; }
     return 0;
 }
-
 fn fstr_sink_newline(kind) i64 {
     if (kind == 2 || kind == 4 || kind == 6) { return 1; }
     return 0;
 }
-
 fn fstr_expr_type(g, e) i64 {
     if (n_kind(e) == 13 && lit_is_bool(e) != 0) { return 9; }
     return expr_type(g, e);
 }
-
 fn fstr_kind(tc) i64 {
     if (tc == LANG_F64) { return 5; }
     if (tc == LANG_F32) { return 6; }
@@ -3567,7 +3272,6 @@ fn fstr_kind(tc) i64 {
     if (b == 9) { return 3; }
     return 0;
 }
-
 fn fstr_type_fail(g, line, tc) i64 {
     g_pre(g, line);
     zcr_eprint("f-string cannot format ");
@@ -3576,7 +3280,6 @@ fn fstr_type_fail(g, line, tc) i64 {
     g_done(" (supported types: i8, i16, i32, i64, u8, u16, u32, u64, bool, str, f32, f64)");
     return 0;
 }
-
 fn fstr_call(g, dst, name, a, b) i64 {
     let argv = vbump(g, 16);
     put64(argv, a);
@@ -3584,7 +3287,6 @@ fn fstr_call(g, dst, name, a, b) i64 {
     emit_call(g, dst, str_new(GH(g), name, zcr_strlen(name)), argv, 2);
     return 0;
 }
-
 fn fstr_op(g, status, done, name, a, b) i64 {
     let r = new_tmp(g);
     fstr_call(g, r, name, a, b);
@@ -3599,7 +3301,6 @@ fn fstr_op(g, status, done, name, a, b) i64 {
     emit_label(g, next);
     return 0;
 }
-
 fn fstr_literal(g, fd, p, n, status, done) i64 {
     if (n <= 0) { return 0; }
     let t = new_tmp(g);
@@ -3607,7 +3308,6 @@ fn fstr_literal(g, fd, p, n, status, done) i64 {
     fstr_op(g, status, done, "io_write_str", fd, vnew(g, 1, t));
     return 0;
 }
-
 fn fstr_eval(g, fstr, st) i64 {
     var count = 0;
     var c = n_child(fstr);
@@ -3648,7 +3348,6 @@ fn fstr_eval(g, fstr, st) i64 {
     }
     return 0;
 }
-
 fn fstr_emit_parts(g, fstr, st) i64 {
     put64(st + 40, 0);
     var c = n_child(fstr);
@@ -3672,7 +3371,6 @@ fn fstr_emit_parts(g, fstr, st) i64 {
     }
     return 0;
 }
-
 fn gen_fstring_sink(g, e, fnode, sink, want_dst) i64 {
     let st = alloc(64);
     let first = n_child(e);
@@ -3702,7 +3400,6 @@ fn gen_fstring_sink(g, e, fnode, sink, want_dst) i64 {
     if (want_dst == 0) { return 0; }
     return vnew(g, 1, status);
 }
-
 fn call_fstring_arg(e) i64 {
     var a = n_child(e);
     while (a != 0) {
@@ -3711,190 +3408,173 @@ fn call_fstring_arg(e) i64 {
     }
     return 0;
 }
-
 fn gen_call(g, e, want_dst) {
-    if (is_argv_view(e)) { g_fail(g, n_line(e), "argv_view requires a direct scoped []u8 argument"); }
-    if (is_str_view(e)) { g_fail(g, n_line(e), "str_view requires a direct scoped []u8 argument"); }
-    if (is_bytes_view(e)) {
-        g_fail(g, n_line(e), "bytes_view is only valid as a direct argument to a scoped []u8 parameter");
-    }
-    let p = n_name(e);
-    let n = n_namelen(e);
-    let line = n_line(e);
-
-    if (discard_syntax(g, e)) { g_fail(g, line, "discard is only valid as an expression statement"); }
-
-    let fp = fp_intrinsic(g, e, p, n);
-    if (fp) { return fp; }
-    let ow = owner_op(p, n);
-    if (ow) { return gen_owner_call(g, e, ow); }
-    if (is_builtin(p, n) != 0 && call_has_borrow_arg(e) != 0) {
-        g_fail(g, line, "mutable borrow cannot be passed to a built-in or FFI function");
-    }
-
-    if (is_raw_builtin(p, n) != 0) {
-        require_unsafe(g, line, "raw built-in");
-    }
-
-    if (is_builtin(p, n) != 0) {
-        let want = bi_nargs(p, n);
-        if (n_kids(e) != want) {
-            g_pre(g, line);
-            zcr_write_n(2, p, n);
-            zcr_eprint(" requires ");
-            zcr_eputn(want);
-            zcr_eprint(" arguments, but ");
-            zcr_eputn(n_kids(e));
-            g_done(" were provided");
-        }
-        if (bi_has_ret(p, n) == 0 && want_dst != 0) {
-            g_fail_name(g, line, "", p, n, " has no return value, cannot be used in an expression");
-        }
-        if (name_is(p, n, "__zcr_args_snapshot", 19)) { return gen_args_snapshot(g); }
-        if (name_is(p, n, "__zcr_hosted_envp", 17)) {
-            if (!c_entry(GH(g))) { g_fail(g, line, "hosted environment requires --c-entry"); }
-            let snapshot = gen_args_snapshot(g);
-            let env = new_tmp(g);
-            emit_load(g, env, snapshot, 16, 8);
-            return vnew(g, 1, env);
-        }
-        if (is_arg_text(e)) { return gen_argv_address(g, e, 0); }
-        if (name_is(p, n, "panic", 5)) {
-            return gen_panic(g, e, line);
-        }
-        if (name_is(p, n, "len", 3)) {
-            return gen_len(g, e, line);
-        }
-        if (name_is(p, n, "slice_copy", 10)) {
-            return gen_slice_copy(g, e, line);
-        }
-        if (name_is(p, n, "slice_overlaps", 14)) {
-            return gen_slice_overlaps(g, e, line);
-        }
-        if (name_is(p, n, "ptr", 3)) {
-            return gen_ptr(g, e, line);
-        }
-        if (name_is(p, n, "view_mut", 8)) {
-            g_fail(g, line, "view_mut produces a view, not a scalar");
-        }
-        if (name_is(p, n, "alloc", 5)) {
-            return gen_alloc(g, e, line);
-        }
-        if (name_is(p, n, "get64", 5)) {
-            return gen_load(g, e, 8);
-        }
-        if (name_is(p, n, "get8", 4)) {
-            return gen_load(g, e, 1);
-        }
-        if (name_is(p, n, "put64", 5)) {
-            return gen_store(g, e, 8);
-        }
-        if (name_is(p, n, "put8", 4)) {
-            return gen_store(g, e, 1);
-        }
-        if (name_is(p, n, "ushr64", 6)) { return gen_u64op(g, e, line, IR_U64_USHR); }
-        if (name_is(p, n, "udiv64", 6)) { return gen_u64op(g, e, line, IR_U64_UDIV); }
-        if (name_is(p, n, "urem64", 6)) { return gen_u64op(g, e, line, IR_U64_UREM); }
-        let tt = trunc_target(p, n);
-        if (tt != 0) {
-            let a = n_kid(e, 0);
-            let at = expr_type(g, a);
-            if (at < 1 || at > 9) { g_fail(g, line, "trunc conversion requires an integer or bool value"); }
-            return narrow_int(g, tt, gen_expr(g, a));
-        }
-        let ct = checked_target(p, n);
-        if (ct != 0) { return gen_checked(g, e, line, ct); }
-        if (is_view_io(p, n)) { return gen_view_io(g, e, line); }
-        // sys_*: the name without the prefix is the syscall name in the IR. The number is a platform detail;
-        // the IR only knows the name.
-        let argc = n_kids(e);
-        let argv = gen_args(g, e, argc);
-        let sym = str_new(GH(g), p + 4, n - 4);
-        if (bi_has_ret(p, n) == 0) {
-            emit_syscall(g, 0 - 1, sym, argv, argc);
-            return 0;
-        }
-        let t = new_tmp(g);
-        emit_syscall(g, t, sym, argv, argc);
-        return vnew(g, 1, t);
-    }
-
-    check_borrow_call_raw(g, e, line);
-    let sig = call_sig(g, e);
-    if (sig == 0) {
-        g_fail_name(g, line, "Undefined function ", p, n, "");
-    }
-    if (get64(sig + 40) != 0) {
-        require_unsafe(g, line, "calling an unsafe function");
-    }
-    let want = get64(sig + 16);
-    let argc = n_kids(e);
-    if (argc != want) {
-        g_pre(g, line);
-        zcr_eprint("function ");
-        zcr_write_n(2, p, n);
-        zcr_eprint(" requires ");
-        zcr_eputn(want);
-        zcr_eprint(" arguments, but ");
-        zcr_eputn(argc);
-        g_done(" were provided");
-    }
-    let fnode = get64(sig + 48);
-    let nslots = get64(sig + 24);
-    let sink = fstr_sink_kind(fnode);
-    if (sink != 0) {
-        var fa = 0;
-        if (sink >= 5) {
-            let second = n_sib(n_child(e));
-            if (second != 0 && n_kind(second) == AST_FSTRING) { fa = second; }
-        } else {
-            let only = n_child(e);
-            if (only != 0 && n_kind(only) == AST_FSTRING) { fa = only; }
-        }
-        if (fa != 0) { return gen_fstring_sink(g, e, fnode, sink, want_dst); }
-    }
-    let stray = call_fstring_arg(e);
-    if (stray != 0) { fstr_value_fail(g, n_line(stray)); }
-    if (n_kind(fnode) == AST_C_IMPORT && !get64(g + 232)) {
-        g_fail(g, line, "external C calls require unsafe");
-    }
-    let rt = fn_ret(fnode);
-    if (owned_result_tag(rt) != 0) { g_fail(g, line, "bind an owned byte result with let name = call(...)"); }
-    if (is_text_result(rt)) { g_fail(g, line, "consume Result<Text,E> with let name = call(...)?"); }
-    if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
-    if (c_float(rt) && want_dst) {
-        g_fail(g, line, "C float result requires direct C export return");
-    }
-    if (c_ptr(rt) && want_dst &&
-        (n_kind(fnode) == AST_C_EXPORT || n_kind(fnode) == AST_C_IMPORT)) {
-        g_fail(g, line, "C borrowed results are only available through checked tail forwarding");
-    }
-    let argv = gen_args_fn(g, e, fnode, nslots, -1);
-    var dst = 0 - 1;
-    if (want_dst != 0) {
-        if (rt == C_VOID) { g_fail(g, line, "void C function does not produce a value"); }
-        dst = new_tmp(g);
-    }
-    emit_call(g, dst, get64(sig + 32), argv, nslots);
-    if (want_dst != 0) {
-        let v = vnew(g, 1, dst);
-        if (n_kind(fnode) == AST_C_IMPORT) { return narrow_int(g, rt, v); }
-        return v;
-    }
-    return 0;
+	if (is_argv_view(e)) { g_fail(g, n_line(e), "argv_view requires a direct scoped []u8 argument"); }
+	if (is_str_view(e)) { g_fail(g, n_line(e), "str_view requires a direct scoped []u8 argument"); }
+	if (is_bytes_view(e)) {
+		g_fail(g, n_line(e), "bytes_view is only valid as a direct argument to a scoped []u8 parameter");
+	}
+	let p = n_name(e);
+	let n = n_namelen(e);
+	let line = n_line(e);
+	if (discard_syntax(g, e)) { g_fail(g, line, "discard is only valid as an expression statement"); }
+	let fp = fp_intrinsic(g, e, p, n);
+	if (fp) { return fp; }
+	let ow = owner_op(p, n);
+	if (ow) { return gen_owner_call(g, e, ow); }
+	if (is_builtin(p, n) != 0 && call_has_borrow_arg(e) != 0) {
+		g_fail(g, line, "mutable borrow cannot be passed to a built-in or FFI function");
+	}
+	if (is_raw_builtin(p, n) != 0) {
+		require_unsafe(g, line, "raw built-in");
+	}
+	if (is_builtin(p, n) != 0) {
+		let want = bi_nargs(p, n);
+		if (n_kids(e) != want) {
+			g_pre(g, line);
+			zcr_write_n(2, p, n);
+			zcr_eprint(" requires ");
+			zcr_eputn(want);
+			zcr_eprint(" arguments, but ");
+			zcr_eputn(n_kids(e));
+			g_done(" were provided");
+		}
+		if (bi_has_ret(p, n) == 0 && want_dst != 0) {
+			g_fail_name(g, line, "", p, n, " has no return value, cannot be used in an expression");
+		}
+		if (name_is(p, n, "__zcr_args_snapshot", 19)) { return gen_args_snapshot(g); }
+		if (name_is(p, n, "__zcr_hosted_envp", 17)) {
+			if (!c_entry(GH(g))) { g_fail(g, line, "hosted environment requires --c-entry"); }
+			let snapshot = gen_args_snapshot(g);
+			let env = new_tmp(g);
+			emit_load(g, env, snapshot, 16, 8);
+			return vnew(g, 1, env);
+		}
+		if (is_arg_text(e)) { return gen_argv_address(g, e, 0); }
+		if (name_is(p, n, "panic", 5)) {
+			return gen_panic(g, e, line);
+		}
+		if (name_is(p, n, "len", 3)) {
+			return gen_len(g, e, line);
+		}
+		if (name_is(p, n, "slice_copy", 10)) {
+			return gen_slice_copy(g, e, line);
+		}
+		if (name_is(p, n, "slice_overlaps", 14)) {
+			return gen_slice_overlaps(g, e, line);
+		}
+		if (name_is(p, n, "ptr", 3)) {
+			return gen_ptr(g, e, line);
+		}
+		if (name_is(p, n, "view_mut", 8)) {
+			g_fail(g, line, "view_mut produces a view, not a scalar");
+		}
+		if (name_is(p, n, "alloc", 5)) {
+			return gen_alloc(g, e, line);
+		}
+		if (name_is(p, n, "get64", 5)) {
+			return gen_load(g, e, 8);
+		}
+		if (name_is(p, n, "get8", 4)) {
+			return gen_load(g, e, 1);
+		}
+		if (name_is(p, n, "put64", 5)) {
+			return gen_store(g, e, 8);
+		}
+		if (name_is(p, n, "put8", 4)) {
+			return gen_store(g, e, 1);
+		}
+		if (name_is(p, n, "ushr64", 6)) { return gen_u64op(g, e, line, IR_U64_USHR); }
+		if (name_is(p, n, "udiv64", 6)) { return gen_u64op(g, e, line, IR_U64_UDIV); }
+		if (name_is(p, n, "urem64", 6)) { return gen_u64op(g, e, line, IR_U64_UREM); }
+		let tt = trunc_target(p, n);
+		if (tt != 0) {
+			let a = n_kid(e, 0);
+			let at = expr_type(g, a);
+			if (at < 1 || at > 9) { g_fail(g, line, "trunc conversion requires an integer or bool value"); }
+			return narrow_int(g, tt, gen_expr(g, a));
+		}
+		let ct = checked_target(p, n);
+		if (ct != 0) { return gen_checked(g, e, line, ct); }
+		if (is_view_io(p, n)) { return gen_view_io(g, e, line); }
+		// sys_*: the name without the prefix is the syscall name in the IR. The number is a platform detail;
+		// the IR only knows the name.
+		let argc = n_kids(e);
+		let argv = gen_args(g, e, argc);
+		let sym = str_new(GH(g), p + 4, n - 4);
+		if (bi_has_ret(p, n) == 0) {
+			emit_syscall(g, 0 - 1, sym, argv, argc);
+			return 0;
+		}
+		let t = new_tmp(g);
+		emit_syscall(g, t, sym, argv, argc);
+		return vnew(g, 1, t);
+	}
+	check_borrow_call_raw(g, e, line);
+	let sig = call_sig(g, e);
+	if (sig == 0) {
+		g_fail_name(g, line, "Undefined function ", p, n, "");
+	}
+	if (get64(sig + 40) != 0) {
+		require_unsafe(g, line, "calling an unsafe function");
+	}
+	let want = get64(sig + 16);
+	let argc = n_kids(e);
+	if (argc != want) {
+		g_pre(g, line);
+		zcr_eprint("function ");
+		zcr_write_n(2, p, n);
+		zcr_eprint(" requires ");
+		zcr_eputn(want);
+		zcr_eprint(" arguments, but ");
+		zcr_eputn(argc);
+		g_done(" were provided");
+	}
+	let fnode = get64(sig + 48);
+	let nslots = get64(sig + 24);
+	let sink = fstr_sink_kind(fnode);
+	if (sink != 0) {
+		var fa = 0;
+		if (sink >= 5) {
+			let second = n_sib(n_child(e));
+			if (second != 0 && n_kind(second) == AST_FSTRING) { fa = second; }
+		} else {
+			let only = n_child(e);
+			if (only != 0 && n_kind(only) == AST_FSTRING) { fa = only; }
+		}
+		if (fa != 0) { return gen_fstring_sink(g, e, fnode, sink, want_dst); }
+	}
+	let stray = call_fstring_arg(e);
+	if (stray != 0) { fstr_value_fail(g, n_line(stray)); }
+	if (n_kind(fnode) == AST_C_IMPORT && !get64(g + 232)) {
+		g_fail(g, line, "external C calls require unsafe");
+	}
+	let rt = fn_ret(fnode);
+	if (owned_result_tag(rt) != 0) { g_fail(g, line, "bind an owned byte result with let name = call(...)"); }
+	if (is_text_result(rt)) { g_fail(g, line, "consume Result<Text,E> with let name = call(...)?"); }
+	if (is_enum(rt)) { return gen_call_sret(g, e, line, type_size(g, rt, line)); }
+	if (c_float(rt) && want_dst) {
+		g_fail(g, line, "C float result requires direct C export return");
+	}
+	if (c_ptr(rt) && want_dst &&
+		(n_kind(fnode) == AST_C_EXPORT || n_kind(fnode) == AST_C_IMPORT)) {
+		g_fail(g, line, "C borrowed results are only available through checked tail forwarding");
+	}
+	let argv = gen_args_fn(g, e, fnode, nslots, -1);
+	var dst = 0 - 1;
+	if (want_dst != 0) {
+		if (rt == C_VOID) { g_fail(g, line, "void C function does not produce a value"); }
+		dst = new_tmp(g);
+	}
+	emit_call(g, dst, get64(sig + 32), argv, nslots);
+	if (want_dst != 0) {
+		let v = vnew(g, 1, dst);
+		if (n_kind(fnode) == AST_C_IMPORT) { return narrow_int(g, rt, v); }
+		return v;
+	}
+	return 0;
 }
-
-// ---------------------------------------------------------------------------
-// [N]T bounds check
-//
-// When the p of `p[i]` is [N]T, the frontend automatically inserts `i < 0 || i >= N → trap`. N is the compile-time length
-// recorded in the type code, so no new IR instruction is needed: two comparisons + two br + one failure block.
-// `*T` (depth >= 1) is explicitly unsafe, so **no check is inserted** (consistent with the `*T` semantics of §3.15).
-//
-// The failure block first writes one fixed message and then exits with 1: the exit code is the contract, the message is a diagnostic for humans. Both
-// are existing capabilities (sys_write / sys_exit), the IR waist does not change.
-// ---------------------------------------------------------------------------
-
+// [N]T and []T bounds checks trap through the existing branch/exit shape; *T is unchecked.
 // Build "<file>:<line>: <text>\n" at compile time, using the loader's original-file
 // map. The runtime only sees one data-segment string, so the IR waist does not change.
 fn trap_msg(g, line, tp, tn) i64 {
@@ -3915,7 +3595,6 @@ fn trap_msg(g, line, tp, tn) i64 {
     put8(b + p, 0);
     return b;
 }
-
 fn trap_emit(g, line, tp, tn) i64 {
     if (c_abi(GH(g)) && get64(GH(g) + 136) == 3) {
         emit_syscall(g, -1, str_new(GH(g), ".host.trap", 10), 0, 0);
@@ -3930,24 +3609,20 @@ fn trap_emit(g, line, tp, tn) i64 {
     put64(argv + 8, vnew(g, 1, t));                // the message address
     put64(argv + 16, vnew(g, 0, mlen));
     emit_syscall(g, 0 - 1, str_new(GH(g), "write", 5), argv, 3);
-
     let base = vbump(g, 8);
     put64(base, as_temp(g, vnew(g, 0, 1)));        // exit code 1
     emit_syscall(g, 0 - 1, str_new(GH(g), "exit", 4), base, 1);
     return 0;
 }
-
 fn gen_index_trap(g, line) {
     let s = "index out of bounds";
     return trap_emit(g, line, s, zcr_strlen(s));
 }
-
 // Range slice failure: the same shape as an out-of-bounds index, only the text changes.
 fn gen_slice_trap(g, line) {
     let s = "slice out of range";
     return trap_emit(g, line, s, zcr_strlen(s));
 }
-
 // panic("literal"): compile the source location and text into one fixed message.
 fn gen_panic(g, e, line) i64 {
     let a = n_kid(e, 0);
@@ -3965,7 +3640,6 @@ fn gen_panic(g, e, line) i64 {
     }
     return trap_emit(g, line, tp, tn);
 }
-
 // A range starts from an array or any slice view, including another range. Returns (ptr, len).
 fn gen_range_base(g, e, line, wantw) {
     let k = n_kind(e);
@@ -3991,7 +3665,6 @@ fn gen_range_base(g, e, line, wantw) {
     g_fail(g, line, "Expected an array or slice as the range base");
     return 0;
 }
-
 // s[a..b] → (s.ptr + a*W, b - a). Checks a >= 0, b >= a, b <= len(s).
 // The result is a view on the underlying bytes, not a copy.
 fn gen_slice_range(g, e, line, wantw) {
@@ -4000,33 +3673,27 @@ fn gen_slice_range(g, e, line, wantw) {
     let hi = as_temp(g, gen_expr(g, n_kid(e, 2)));
     let ptr = as_temp(g, vp_a(pr));
     let len = as_temp(g, vp_b(pr));
-
     let ltrap = new_lab(g);
     let lok = new_lab(g);
-
     let t = new_tmp(g);
     emit_binop(g, t, 11, lo, vnew(g, 0, 0));        // lo < 0
     let n1 = new_lab(g);
     emit_br(g, vnew(g, 1, t), ltrap, n1);
     emit_label(g, n1);
-
     let u = new_tmp(g);
     emit_binop(g, u, 11, hi, lo);                   // hi < lo
     let n2 = new_lab(g);
     emit_br(g, vnew(g, 1, u), ltrap, n2);
     emit_label(g, n2);
-
     let v = new_tmp(g);
     emit_binop(g, v, 13, hi, len);                  // hi > len
     let n3 = new_lab(g);
     emit_br(g, vnew(g, 1, v), ltrap, n3);
     emit_label(g, n3);
     emit_jump(g, lok);
-
     emit_label(g, ltrap);
     gen_slice_trap(g, line);
     emit_label(g, lok);
-
     var off = lo;
     if (wantw != 1) {
         let m = new_tmp(g);
@@ -4039,7 +3706,6 @@ fn gen_slice_range(g, e, line, wantw) {
     emit_binop(g, rl, 2, hi, lo);                   // hi - lo
     return vpair(g, 1, rp, 1, rl);
 }
-
 // idx must already be a temporary (the caller guarantees the index expression is evaluated only once).
 fn gen_bounds_check(g, idx, n, line) {
     let ltrap = new_lab(g);
@@ -4057,7 +3723,6 @@ fn gen_bounds_check(g, idx, n, line) {
     emit_label(g, lok);
     return 0;
 }
-
 // The same shape as gen_bounds_check, except that N comes from a value (the len slot of a slice).
 fn gen_bounds_check_v(g, idx, lenv, line) {
     let ltrap = new_lab(g);
@@ -4075,7 +3740,6 @@ fn gen_bounds_check_v(g, idx, lenv, line) {
     emit_label(g, lok);
     return 0;
 }
-
 // p[i]: the address = base + i * width. The width comes from the pointer/array type of base.
 fn checked_index_width(g, c, line) {
     if (tc_is_arr(c) == 0) { require_unsafe(g, line, "raw pointer subscript"); }
@@ -4083,7 +3747,6 @@ fn checked_index_width(g, c, line) {
     if (w == 0) { g_fail(g, line, "unsupported element type for indexing"); }
     return w;
 }
-
 fn index_width(g, e) {
     let b = lookup(g, n_name(e), n_namelen(e), n_line(e));
     let c = get64(b + 40);
@@ -4093,7 +3756,6 @@ fn index_width(g, e) {
     }
     return checked_index_width(g, c, n_line(e));
 }
-
 // The element address of a variable record b: idxnode is the index expression node.
 fn gen_index_addr_var(g, b, idxnode, w, line) {
     let c = get64(b + 40);
@@ -4129,12 +3791,10 @@ fn gen_index_addr_var(g, b, idxnode, w, line) {
     emit_binop(g, a, 1, base, off);                  // base + off
     return vnew(g, 1, a);
 }
-
 fn gen_index_addr(g, e, w) {
     let b = lookup(g, n_name(e), n_namelen(e), n_line(e));
     return gen_index_addr_var(g, b, n_kid(e, 0), w, n_line(e));
 }
-
 // The index of (expr)[i]: the base is an arbitrary expression (member chain, variable), and the width is fixed by its static type.
 fn undefined_var(g, e) {
     g_pre_at(g, n_line(e), n_varref_col(e));
@@ -4142,7 +3802,6 @@ fn undefined_var(g, e) {
     zcr_write_n(2, n_name(e), n_namelen(e));
     g_done("");
 }
-
 fn index_width_e(g, e) {
     let base = n_kid(e, 0);
     let c = expr_type(g, base);
@@ -4156,7 +3815,6 @@ fn index_width_e(g, e) {
     }
     return checked_index_width(g, c, n_line(e));
 }
-
 fn gen_index_addr_e(g, e, w) {
     let c = expr_type(g, n_kid(e, 0));
     if (tc_is_slice(c)) {
@@ -4205,7 +3863,6 @@ fn gen_index_addr_e(g, e, w) {
     emit_binop(g, a, 1, base, off);
     return vnew(g, 1, a);
 }
-
 // A prefix chain may occupy almost the entire token budget. Do not reserve a
 // full gen_expr frame per prefix: on x86 the compiler's main frame plus 65k
 // such calls exceeds STACK_BYTES before the value-record guard can fire.
@@ -4222,13 +3879,11 @@ fn gen_unary(g, e) {
     }
     return vnew(g, 1, t);
 }
-
 fn order_operand(g, v, biased) {
     if (!biased) { return v; }
     // Flipping bit 63 maps unsigned order to signed order.
     return own_bin(g, 8, v, vnew(g, 0, 1 << 63));
 }
-
 fn order_is_unsigned(g, e) {
     let a = n_kid(e, 0);
     let b = n_kid(e, 1);
@@ -4240,275 +3895,260 @@ fn order_is_unsigned(g, e) {
     return (ta == 8 && unsigned_order_operand(b, tb)) ||
            (tb == 8 && unsigned_order_operand(a, ta));
 }
-
 fn gen_order(g, e, op) {
     let biased = order_is_unsigned(g, e);
     let x = order_operand(g, gen_expr(g, n_kid(e, 0)), biased);
     let y = order_operand(g, gen_expr(g, n_kid(e, 1)), biased);
     return own_bin(g, op, x, y);
 }
-
 fn gen_expr(g, e) {
-    let k = n_kind(e);
-    if (k == AST_FSTRING) { return fstr_value_fail(g, n_line(e)); }
-    if (k == AST_BORROW_MUT) {
-        g_fail(g, n_line(e), "mutable borrow is only valid as a direct argument to a mut parameter");
-    }
-    if (k == 39) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
-    if (k == AST_RECORD_VALUE) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
-
-    if (k == 13) {                       // integer
-        return vnew(g, 0, n_extra(e));
-    }
-
-    if (k == 33) {                       // sizeof(T): a compile-time constant
-        let t = new_tmp(g);
-        emit_const(g, t, type_size(g, sizeof_node_type(g, e), n_line(e)));
-        return vnew(g, 1, t);
-    }
-
-    if (k == 14) {                       // string
-        let t = new_tmp(g);
-        let sym = intern(g, n_blob(e), n_extra(e));
-        emit_global(g, t, sym);
-        return vnew(g, 1, t);
-    }
-
-    if (k == 18 || k == 17) {
-        let fpk = fp_kind_of(g, e);
-        if (fpk == LANG_F32) { g_fail(g, n_line(e), "f32 value needs a typed destination"); }
-        if (fpk == LANG_F64) { g_fail(g, n_line(e), "f64 value needs a typed destination"); }
-    }
-    if (k == 15) {                       // variable reference
-        let b = find_var(g, n_name(e), n_namelen(e));
-        if (b != 0) {
-            reject_active_borrow(g, b, n_line(e));
-            if (get64(b + 40) == LANG_F32) { g_fail(g, n_line(e), "f32 value needs a typed destination"); }
-            if (get64(b + 40) == LANG_F64) { g_fail(g, n_line(e), "f64 value needs a typed destination"); }
-            if (c_float(get64(b + 40))) {
-                g_fail(g, n_line(e), "C float cannot be used as an ordinary Zincar value");
-            }
-            if (c_borrow_param(b)) {
-                g_fail(g, n_line(e), "C borrowed pointer cannot escape its original binding");
-            }
-            if (is_enum(get64(b + 40))) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
-            if (is_record(get64(b + 40))) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
-            if (tc_arr_len(get64(b + 40)) != 0) {
-                g_fail(g, n_line(e), "fixed array is not a scalar; use a view or an indexed element");
-            }
-            if (tc_is_slice(get64(b + 40))) {
-                g_fail_name(g, n_line(e), "", n_name(e), n_namelen(e),
-                            " is a slice and cannot be used as a single value (use s[i] or len(s))");
-            }
-            return vnew(g, get64(b + 16), get64(b + 24));
-        }
-        // Not a local → a global variable. Reads and writes both go through Global + load/store, no new IR.
-        let gv = gv_find(g, n_name(e), n_namelen(e));
-        if (gv != 0) {
-            return gen_gvar_read(g, e);
-        }
-        // Still nothing → maybe a constant. Every reference emits a new Const and never reuses the previous
-        // temporary: that value may already have been claimed by `let x = N`, and using it again would mean
-        // "two variables sharing one slot".
-        let c = c_find(g, n_name(e), n_namelen(e));
-        if (c != 0) {
-            let t = new_tmp(g);
-            emit_const(g, t, get64(c + 16));
-            return vnew(g, 1, t);
-        }
-        undefined_var(g, e);
-    }
-
-    if (k == 16) {                       // binary
-        let fa = n_kid(e, 0);
-        let fb = n_kid(e, 1);
-        let fta = fp_kind_of(g, fa);
-        let ftb = fp_kind_of(g, fb);
-        if (fta != 0 || ftb != 0) {
-            let op = op_of(n_name(e), n_namelen(e));
-            let cmp = op >= 11 && op <= 16 &&
-                (op != 16 || name_is(n_name(e), n_namelen(e), "!=", 2));
-            if (!cmp) {
-                if (fta == LANG_F32 || ftb == LANG_F32) {
-                    g_fail(g, n_line(e), "f32 arithmetic needs a typed destination");
-                }
-                g_fail(g, n_line(e), "f64 arithmetic needs a typed destination");
-            }
-            if ((fta == LANG_F32 && ftb == LANG_F64) ||
-                (fta == LANG_F64 && ftb == LANG_F32)) {
-                g_fail(g, n_line(e), "mixing f32 and f64 requires an explicit conversion");
-            }
-            if (fta == LANG_F32 || ftb == LANG_F32) {
-                let a = gen_fp32(g, fa);
-                let b = gen_fp32(g, fb);
-                return fp_value(g, 37 + op, a, b);
-            }
-            let a = gen_fp(g, fa);
-            let b = gen_fp(g, fb);
-            return fp_value(g, 25 + op, a, b);
-        }
-        if (name_is(n_name(e), n_namelen(e), "&&", 2)) {
-            return gen_logic(g, e, 1);
-        }
-        if (name_is(n_name(e), n_namelen(e), "||", 2)) {
-            return gen_logic(g, e, 0);
-        }
-        // String equality is content equality; identity is ptr(s) == ptr(t).
-        if (name_is(n_name(e), n_namelen(e), "==", 2) ||
-            name_is(n_name(e), n_namelen(e), "!=", 2)) {
-            let l = n_kid(e, 0);
-            let r = n_kid(e, 1);
-            let tl = expr_type(g, l);
-            let tr = expr_type(g, r);
-            let lz = is_null_lit(l);
-            let rz = is_null_lit(r);
-            var sop = 15;                // ==
-            if (name_is(n_name(e), n_namelen(e), "!=", 2)) { sop = 16; }
-            if (get64(g + 136)) {
-                let check = c_pointer_null(g, e, sop);
-                if (check) { return check; }
-            }
-            if (lz != 0 && tc_is_string(tr) != 0) {
-                let v = gen_expr(g, r);
-                let t = new_tmp(g);
-                emit_binop(g, t, sop, v, vnew(g, 0, 0));
-                return vnew(g, 1, t);
-            }
-            if (rz != 0 && tc_is_string(tl) != 0) {
-                let v = gen_expr(g, l);
-                let t = new_tmp(g);
-                emit_binop(g, t, sop, v, vnew(g, 0, 0));
-                return vnew(g, 1, t);
-            }
-            if (tc_is_string(tl) != 0 && tc_is_string(tr) != 0) {
-                return gen_str_eq(g, e, name_is(n_name(e), n_namelen(e), "==", 2));
-            }
-            if (tc_is_string(tl) != 0 || tc_is_string(tr) != 0) {
-                g_fail(g, n_line(e), "compare strings with zcr_str_eq(a, b) or ptr(s) == ptr(t)");
-            }
-        }
-        // A null slice comparison: `s == 0` / `s != 0` only looks at the ptr slot (§3.18 §4.4).
-        // Other slice comparisons are undefined; when both sides are slices the normal path is taken and it errors.
-        if (name_is(n_name(e), n_namelen(e), "==", 2) ||
-            name_is(n_name(e), n_namelen(e), "!=", 2)) {
-            let l = n_kid(e, 0);
-            let r = n_kid(e, 1);
-            var sn = 0;
-            if (is_null_lit(r) != 0 &&
-                tc_is_slice(expr_type(g, l))) {
-                sn = l;
-            } else if (is_null_lit(l) != 0 &&
-                       tc_is_slice(expr_type(g, r))) {
-                sn = r;
-            }
-            if (sn != 0) {
-                let pr = gen_slice_operand(g, sn, n_line(sn),
-                                           tc_elem_width(expr_type(g, sn)));
-                let t = new_tmp(g);
-                var op = 15;                 // ==
-                if (name_is(n_name(e), n_namelen(e), "!=", 2)) { op = 16; }
-                emit_binop(g, t, op, vp_a(pr), vnew(g, 0, 0));
-                return vnew(g, 1, t);
-            }
-        }
-        // Two string literals fold into one at compile time. Strings are []u8, so
-        // mixing them with a binary operator is not arithmetic and is rejected below.
-        if (name_is(n_name(e), n_namelen(e), "+", 1)) {
-            let la = n_kid(e, 0);
-            let lb = n_kid(e, 1);
-            if (n_kind(la) == 14 && n_kind(lb) == 14) {
-                let pa = n_blob(la);
-                let na = n_extra(la);
-                let pb = n_blob(lb);
-                let nb = n_extra(lb);
-                // heap, not the frame: a frame buffer here would grow gen_expr's stack
-                // and shift the frontend's depth guardrails.
-                let buf = halloc(GH(g), na + nb + 1);
-                if (buf == 0) {
-                    g_fail(g, n_line(e), "string literal folding: literal pool exhausted");
-                }
-                zcr_memcpy(buf, pa, na);
-                zcr_memcpy(buf + na, pb, nb);
-                put8(buf + na + nb, 0);
-                let sym = intern(g, buf, na + nb);
-                let t = new_tmp(g);
-                emit_global(g, t, sym);
-                return vnew(g, 1, t);
-            }
-        }
-        let op = op_of(n_name(e), n_namelen(e));
-        if (op >= 11 && op <= 14) { return gen_order(g, e, op); }
-        if (op >= 1 && op <= 10) {
-            let ta = expr_type(g, n_kid(e, 0));
-            let tb = expr_type(g, n_kid(e, 1));
-            var bad = 0;
-            if (tc_is_slice(ta) || tc_is_slice(tb) || tc_is_arr(ta) || tc_is_arr(tb)) {
-                bad = 1;
-            } else if ((tc_is_string(ta) || tc_is_string(tb)) &&
-                      (op == 1 || op == 2) &&
-                      (tc_is_string(ta) != 0 && tc_is_string(tb) != 0)) {
-                // Two strings: that is concatenation, which operators do not do. A string
-                // plus an integer stays address arithmetic (string indexing).
-                bad = 1;
-            }
-            if (bad != 0) {
-                g_fail(g, n_line(e), "arrays and strings do not support this operator; for strings use zcr_str_concat(dst, cap, a, b)");
-            }
-        }
-        let a = gen_expr(g, n_kid(e, 0));
-        let b = gen_expr(g, n_kid(e, 1));
-        return own_bin(g, op, a, b);
-    }
-
-    if (k == 17) { return gen_unary(g, e); }
-
-    if (k == 18) {
-        let rt = call_ret_type(g, e);
-        if (is_enum(rt)) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
-        if (is_record(rt)) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
-        if (tc_is_slice(rt)) {
-            g_fail(g, n_line(e), "A function returns a slice, which cannot be used as a single value (bind it to []T first)");
-        }
-        return gen_call(g, e, 1);
-    }
-
-    if (k == 20) {                       // p[i] read
-        let w = index_width(g, e);
-        let a = gen_index_addr(g, e, w);
-        return typed_load(g, expr_type(g, e), a, 0, w);
-    }
-
-    if (k == 24) {                       // p.f read
-        let bt = expr_type(g, n_kid(e, 0));
-        let f = field_of(g, bt, n_name(e), n_namelen(e), n_line(e));
-        if (tc_is_slice(n_extra(f))) {
-            g_fail_name(g, n_line(e), "", n_name(e), n_namelen(e),
-                        " is a slice field, cannot be used as a single value (use p.f[i] / len(p.f))");
-        }
-        let off = n_blob(f);
-        let ty = n_extra(f);
-        if (is_record(ty)) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
-        let w = field_width(g, ty, n_line(e));
-        var base = 0;
-        if (is_record(bt)) { base = gen_record(g, n_kid(e, 0), bt); }
-        else { base = gen_expr(g, n_kid(e, 0)); }
-        return typed_load(g, ty, base, off, w);
-    }
-
-    if (k == 26) {                       // (expr)[i] read
-        let w = index_width_e(g, e);
-        let a = gen_index_addr_e(g, e, w);
-        return typed_load(g, expr_type(g, e), a, 0, w);
-    }
-
-    g_fail(g, n_line(e), "Expression that cannot be lowered");
-    return 0;
+	let k = n_kind(e);
+	if (k == AST_FSTRING) { return fstr_value_fail(g, n_line(e)); }
+	if (k == AST_BORROW_MUT) {
+		g_fail(g, n_line(e), "mutable borrow is only valid as a direct argument to a mut parameter");
+	}
+	if (k == 39) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
+	if (k == AST_RECORD_VALUE) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
+	if (k == 13) {                       // integer
+		return vnew(g, 0, n_extra(e));
+	}
+	if (k == 33) {                       // sizeof(T): a compile-time constant
+		let t = new_tmp(g);
+		emit_const(g, t, type_size(g, sizeof_node_type(g, e), n_line(e)));
+		return vnew(g, 1, t);
+	}
+	if (k == 14) {                       // string
+		let t = new_tmp(g);
+		let sym = intern(g, n_blob(e), n_extra(e));
+		emit_global(g, t, sym);
+		return vnew(g, 1, t);
+	}
+	if (k == 18 || k == 17) {
+		let fpk = fp_kind_of(g, e);
+		if (fpk == LANG_F32) { g_fail(g, n_line(e), "f32 value needs a typed destination"); }
+		if (fpk == LANG_F64) { g_fail(g, n_line(e), "f64 value needs a typed destination"); }
+	}
+	if (k == 15) {                       // variable reference
+		let b = find_var(g, n_name(e), n_namelen(e));
+		if (b != 0) {
+			reject_active_borrow(g, b, n_line(e));
+			if (get64(b + 40) == LANG_F32) { g_fail(g, n_line(e), "f32 value needs a typed destination"); }
+			if (get64(b + 40) == LANG_F64) { g_fail(g, n_line(e), "f64 value needs a typed destination"); }
+			if (c_float(get64(b + 40))) {
+				g_fail(g, n_line(e), "C float cannot be used as an ordinary Zincar value");
+			}
+			if (c_borrow_param(b)) {
+				g_fail(g, n_line(e), "C borrowed pointer cannot escape its original binding");
+			}
+			if (is_enum(get64(b + 40))) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
+			if (is_record(get64(b + 40))) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
+			if (tc_arr_len(get64(b + 40)) != 0) {
+				g_fail(g, n_line(e), "fixed array is not a scalar; use a view or an indexed element");
+			}
+			if (tc_is_slice(get64(b + 40))) {
+				g_fail_name(g, n_line(e), "", n_name(e), n_namelen(e),
+							" is a slice and cannot be used as a single value (use s[i] or len(s))");
+			}
+			return vnew(g, get64(b + 16), get64(b + 24));
+		}
+		// Not a local → a global variable. Reads and writes both go through Global + load/store, no new IR.
+		let gv = gv_find(g, n_name(e), n_namelen(e));
+		if (gv != 0) {
+			return gen_gvar_read(g, e);
+		}
+		// Still nothing → maybe a constant. Every reference emits a new Const and never reuses the previous
+		// temporary: that value may already have been claimed by `let x = N`, and using it again would mean
+		// "two variables sharing one slot".
+		let c = c_find(g, n_name(e), n_namelen(e));
+		if (c != 0) {
+			let t = new_tmp(g);
+			emit_const(g, t, get64(c + 16));
+			return vnew(g, 1, t);
+		}
+		undefined_var(g, e);
+	}
+	if (k == 16) {                       // binary
+		let fa = n_kid(e, 0);
+		let fb = n_kid(e, 1);
+		let fta = fp_kind_of(g, fa);
+		let ftb = fp_kind_of(g, fb);
+		if (fta != 0 || ftb != 0) {
+			let op = op_of(n_name(e), n_namelen(e));
+			let cmp = op >= 11 && op <= 16 &&
+				(op != 16 || name_is(n_name(e), n_namelen(e), "!=", 2));
+			if (!cmp) {
+				if (fta == LANG_F32 || ftb == LANG_F32) {
+					g_fail(g, n_line(e), "f32 arithmetic needs a typed destination");
+				}
+				g_fail(g, n_line(e), "f64 arithmetic needs a typed destination");
+			}
+			if ((fta == LANG_F32 && ftb == LANG_F64) ||
+				(fta == LANG_F64 && ftb == LANG_F32)) {
+				g_fail(g, n_line(e), "mixing f32 and f64 requires an explicit conversion");
+			}
+			if (fta == LANG_F32 || ftb == LANG_F32) {
+				let a = gen_fp32(g, fa);
+				let b = gen_fp32(g, fb);
+				return fp_value(g, 37 + op, a, b);
+			}
+			let a = gen_fp(g, fa);
+			let b = gen_fp(g, fb);
+			return fp_value(g, 25 + op, a, b);
+		}
+		if (name_is(n_name(e), n_namelen(e), "&&", 2)) {
+			return gen_logic(g, e, 1);
+		}
+		if (name_is(n_name(e), n_namelen(e), "||", 2)) {
+			return gen_logic(g, e, 0);
+		}
+		// String equality is content equality; identity is ptr(s) == ptr(t).
+		if (name_is(n_name(e), n_namelen(e), "==", 2) ||
+			name_is(n_name(e), n_namelen(e), "!=", 2)) {
+			let l = n_kid(e, 0);
+			let r = n_kid(e, 1);
+			let tl = expr_type(g, l);
+			let tr = expr_type(g, r);
+			let lz = is_null_lit(l);
+			let rz = is_null_lit(r);
+			var sop = 15;                // ==
+			if (name_is(n_name(e), n_namelen(e), "!=", 2)) { sop = 16; }
+			if (get64(g + 136)) {
+				let check = c_pointer_null(g, e, sop);
+				if (check) { return check; }
+			}
+			if (lz != 0 && tc_is_string(tr) != 0) {
+				let v = gen_expr(g, r);
+				let t = new_tmp(g);
+				emit_binop(g, t, sop, v, vnew(g, 0, 0));
+				return vnew(g, 1, t);
+			}
+			if (rz != 0 && tc_is_string(tl) != 0) {
+				let v = gen_expr(g, l);
+				let t = new_tmp(g);
+				emit_binop(g, t, sop, v, vnew(g, 0, 0));
+				return vnew(g, 1, t);
+			}
+			if (tc_is_string(tl) != 0 && tc_is_string(tr) != 0) {
+				return gen_str_eq(g, e, name_is(n_name(e), n_namelen(e), "==", 2));
+			}
+			if (tc_is_string(tl) != 0 || tc_is_string(tr) != 0) {
+				g_fail(g, n_line(e), "compare strings with zcr_str_eq(a, b) or ptr(s) == ptr(t)");
+			}
+		}
+		// A null slice comparison: `s == 0` / `s != 0` only looks at the ptr slot (§3.18 §4.4).
+		// Other slice comparisons are undefined; when both sides are slices the normal path is taken and it errors.
+		if (name_is(n_name(e), n_namelen(e), "==", 2) ||
+			name_is(n_name(e), n_namelen(e), "!=", 2)) {
+			let l = n_kid(e, 0);
+			let r = n_kid(e, 1);
+			var sn = 0;
+			if (is_null_lit(r) != 0 &&
+				tc_is_slice(expr_type(g, l))) {
+				sn = l;
+			} else if (is_null_lit(l) != 0 &&
+					   tc_is_slice(expr_type(g, r))) {
+				sn = r;
+			}
+			if (sn != 0) {
+				let pr = gen_slice_operand(g, sn, n_line(sn),
+										   tc_elem_width(expr_type(g, sn)));
+				let t = new_tmp(g);
+				var op = 15;                 // ==
+				if (name_is(n_name(e), n_namelen(e), "!=", 2)) { op = 16; }
+				emit_binop(g, t, op, vp_a(pr), vnew(g, 0, 0));
+				return vnew(g, 1, t);
+			}
+		}
+		// Two string literals fold into one at compile time. Strings are []u8, so
+		// mixing them with a binary operator is not arithmetic and is rejected below.
+		if (name_is(n_name(e), n_namelen(e), "+", 1)) {
+			let la = n_kid(e, 0);
+			let lb = n_kid(e, 1);
+			if (n_kind(la) == 14 && n_kind(lb) == 14) {
+				let pa = n_blob(la);
+				let na = n_extra(la);
+				let pb = n_blob(lb);
+				let nb = n_extra(lb);
+				// heap, not the frame: a frame buffer here would grow gen_expr's stack
+				// and shift the frontend's depth guardrails.
+				let buf = halloc(GH(g), na + nb + 1);
+				if (buf == 0) {
+					g_fail(g, n_line(e), "string literal folding: literal pool exhausted");
+				}
+				zcr_memcpy(buf, pa, na);
+				zcr_memcpy(buf + na, pb, nb);
+				put8(buf + na + nb, 0);
+				let sym = intern(g, buf, na + nb);
+				let t = new_tmp(g);
+				emit_global(g, t, sym);
+				return vnew(g, 1, t);
+			}
+		}
+		let op = op_of(n_name(e), n_namelen(e));
+		if (op >= 11 && op <= 14) { return gen_order(g, e, op); }
+		if (op >= 1 && op <= 10) {
+			let ta = expr_type(g, n_kid(e, 0));
+			let tb = expr_type(g, n_kid(e, 1));
+			var bad = 0;
+			if (tc_is_slice(ta) || tc_is_slice(tb) || tc_is_arr(ta) || tc_is_arr(tb)) {
+				bad = 1;
+			} else if ((tc_is_string(ta) || tc_is_string(tb)) &&
+					  (op == 1 || op == 2) &&
+					  (tc_is_string(ta) != 0 && tc_is_string(tb) != 0)) {
+				// Two strings: that is concatenation, which operators do not do. A string
+				// plus an integer stays address arithmetic (string indexing).
+				bad = 1;
+			}
+			if (bad != 0) {
+				g_fail(g, n_line(e), "arrays and strings do not support this operator; for strings use zcr_str_concat(dst, cap, a, b)");
+			}
+		}
+		let a = gen_expr(g, n_kid(e, 0));
+		let b = gen_expr(g, n_kid(e, 1));
+		return own_bin(g, op, a, b);
+	}
+	if (k == 17) { return gen_unary(g, e); }
+	if (k == 18) {
+		let rt = call_ret_type(g, e);
+		if (is_enum(rt)) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
+		if (is_record(rt)) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
+		if (tc_is_slice(rt)) {
+			g_fail(g, n_line(e), "A function returns a slice, which cannot be used as a single value (bind it to []T first)");
+		}
+		return gen_call(g, e, 1);
+	}
+	if (k == 20) {                       // p[i] read
+		let w = index_width(g, e);
+		let a = gen_index_addr(g, e, w);
+		return typed_load(g, expr_type(g, e), a, 0, w);
+	}
+	if (k == 24) {                       // p.f read
+		let bt = expr_type(g, n_kid(e, 0));
+		let f = field_of(g, bt, n_name(e), n_namelen(e), n_line(e));
+		if (tc_is_slice(n_extra(f))) {
+			g_fail_name(g, n_line(e), "", n_name(e), n_namelen(e),
+						" is a slice field, cannot be used as a single value (use p.f[i] / len(p.f))");
+		}
+		let off = n_blob(f);
+		let ty = n_extra(f);
+		if (is_record(ty)) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
+		let w = field_width(g, ty, n_line(e));
+		var base = 0;
+		if (is_record(bt)) { base = gen_record(g, n_kid(e, 0), bt); }
+		else { base = gen_expr(g, n_kid(e, 0)); }
+		return typed_load(g, ty, base, off, w);
+	}
+	if (k == 26) {                       // (expr)[i] read
+		let w = index_width_e(g, e);
+		let a = gen_index_addr_e(g, e, w);
+		return typed_load(g, expr_type(g, e), a, 0, w);
+	}
+	g_fail(g, n_line(e), "Expression that cannot be lowered");
+	return 0;
 }
-
 // ---------------------------------------------------------------------------
 // Statements
 // ---------------------------------------------------------------------------
-
 // Reuse alloca and typed stores, without exposing an untyped pointer.
 fn gen_array_init(g, init, ann) {
     let count = tc_arr_len(ann);
@@ -4558,7 +4198,6 @@ fn gen_array_init(g, init, ann) {
     }
     return base;
 }
-
 // In safe code a fixed bound must come from storage of that exact type.
 // A null pointer is not an empty array: every fixed size is positive.
 fn check_array_source(g, line, dst, e) {
@@ -4567,281 +4206,270 @@ fn check_array_source(g, line, dst, e) {
     }
     return 0;
 }
-
 fn gen_binding(g, s) {
-    let line = n_line(s);
-    var ann = resolve_bound(g, n_blob(s));
-    let init_expr = n_kid(s, 0);
-    if (!n_extra(s) && !n_blob(s) && n_kind(init_expr) == 15) {
-        let src = find_var_raw(g, n_name(init_expr), n_namelen(init_expr));
-        if (src && get64(src + 48) == OWN_TEXT_TAG) { return gen_text_copy(g, s, init_expr); }
-        if (src && get64(src + 48) == OWN_BYTE_VALUE_TAG) {
-            return gen_byte_value_copy(g, s, init_expr, OWN_BYTE_VALUE_TAG);
-        }
-    }
-    if (n_kind(init_expr) == 18) {
-        let op = owner_op(n_name(init_expr), n_namelen(init_expr));
-        if (op == 1 || op == OWN_TEXT_INIT || op == OWN_BYTE_VALUE_INIT) {
-            return gen_owner_init(g, s, init_expr, op);
-        }
-        if (op == OWN_BYTE_SNAPSHOT_INIT) {
-            if (n_kids(init_expr) != 1) { g_fail(g, line, "byte_snapshot expects one named owner"); }
-            return gen_byte_value_copy(g, s, n_child(init_expr), OWN_BYTE_SNAPSHOT_TAG);
-        }
-        if (op == 0) {
-            let tag = owned_result_tag(call_ret_type(g, init_expr));
-            if (tag) { return gen_owner_result_binding(g, s, init_expr, tag); }
-        }
-        if (op == 10 || op == 14 || op == 15) { return gen_file_init(g, s, init_expr, op, 0); }
-        if (op == 18) {
-            if (n_extra(s) || n_blob(s)) { g_fail(g, line, "bind checked close with let status = file_close_checked(file)"); }
-            let val = bind_slot(g, gen_file_release(g, init_expr, 1));
-            declare(g, n_name(s), n_namelen(s), VT(val), VN(val), 0, 0, 0, 0);
-            return 0;
-        }
-    }
-    if (n_kind(init_expr) == 35) {
-        let base = bind_slot(g, gen_array_init(g, init_expr, ann));
-        let b = declare(g, n_name(s), n_namelen(s), VT(base), VN(base), n_extra(s), ann, 0, 0);
-        if (c_abi(GH(g)) && n_extra(s) && tc_arr_len(ann) && !tc_depth(ann) && c_int(tc_elem_type(ann))) {
-            put64(b + 48, C_BORROW_ARRAY);
-        }
-        frame_set(g, b, 1);
-        return 0;
-    }
-
-    // Infer aggregate types before taking the single-word scalar path.
-    if (ann == 0) {
-        let it = expr_type(g, n_kid(s, 0));
-        if (tc_is_slice(it) || is_enum(it) || is_record(it)) { ann = it; }
-    }
-
-    if (is_record(ann)) {
-        reject_borrow_copy(g, init_expr, line);
-        let d = record_decl(g, ann, line);
-        let value = gen_record(g, init_expr, ann);
-        let slot = record_slot(g, n_extra(d));
-        copy_record(g, slot, value, n_extra(d));
-        declare(g, n_name(s), n_namelen(s), VT(slot), VN(slot), n_extra(s), ann, 0, 0);
-        return 0;
-    }
-
-    // Look up the initializer before the new binding can shadow an outer name.
-    let frame = expr_frame_any(g, init_expr);
-    if (is_enum(ann)) {
-        if (n_extra(s)) { g_fail(g, line, "enum bindings require let"); }
-        let a = gen_enum(g, init_expr, ann);
-        let b = declare(g, n_name(s), n_namelen(s), VT(a), VN(a), 0, ann, 0, 0);
-        frame_set(g, b, frame);
-        return 0;
-    }
-    if (tc_is_slice(ann)) {
-        let proven = !n_extra(s) && view_return_ok(g, init_expr);
-        let pr = gen_slice_as(g, n_kid(s, 0), line, ann);
-        let pv = bind_slot(g, vp_a(pr));
-        let lv = bind_slot(g, vp_b(pr));
-        let b = declare(g, n_name(s), n_namelen(s), VT(pv), VN(pv), n_extra(s), ann,
-                         VT(lv), VN(lv));
-        if (proven && !frame) { frame_set(g, b, 2); }
-        else { frame_set(g, b, frame); }
-        return 0;
-    }
-
-    if (ann == 0) {
-        let fpk = fp_kind_of(g, init_expr);
-        if (fpk != 0) { ann = fpk; }
-    }
-    var raw = 0;
-    if (ann == LANG_F32) { raw = gen_fp32(g, init_expr); }
-    else if (ann == LANG_F64) { raw = gen_fp(g, init_expr); }
-    else { raw = gen_expr(g, init_expr); }
-    check_array_source(g, line, ann, init_expr);
-    var ty = ann;                        // an explicit annotation wins
-    if (ty == 0) {
-        ty = expr_type(g, n_kid(s, 0));  // otherwise derive it from the initial value expression
-    }
-    let v = narrow_int(g, ty, raw);
-    var val = v;
-    if (VT(v) == 0) {
-        let t = new_tmp(g);
-        emit_const(g, t, VN(v));
-        // A freshly created temporary is claimed by this name immediately. Without the claim, `let st = i` would treat
-        // i's slot as an unclaimed temporary and take it over — changing i would then change st.
-        // This is not an optimization issue, it is a semantics issue.
-        own_set(g, t);
-        val = vnew(g, 1, t);
-    } else if (VT(v) == 1 && own_has(g, VN(v)) == 0) {
-        own_set(g, VN(v));               // claim: saves one pointless Copy
-    } else {
-        let t = new_tmp(g);
-        emit_copy(g, t, v);
-        own_set(g, t);
-        val = vnew(g, 1, t);
-    }
-    // Check the annotation against the initializer. Only an explicit annotation is checked:
-    // an inferred type comes from the initializer by definition.
-    if (ann != 0 && is_null_lit(n_kid(s, 0)) == 0) {
-        tc_check_lit(g, line, ann, n_kid(s, 0));
-        let it = expr_type(g, n_kid(s, 0));
-        let bad = tc_value_incompatible(ann, it, n_kid(s, 0));
-        if (bad == 2 || (bad == 1 && get64(g + 232) == 0)) {
-            tc_fail_init(g, line, ann, it);
-        }
-    }
-    // safe mode: reinterpreting a non-string value (pointer or integer) as a
-    // NUL-terminated string is a raw operation. 0 is the null string and is allowed.
-    if (tc_is_string(ty)) {
-        let init = n_kid(s, 0);
-        let it = expr_type(g, init);
-        let is_null = is_null_lit(init);
-        if (tc_is_string(it) == 0 && is_null == 0) {
-            require_unsafe(g, line, "reinterpret as str");
-        }
-    }
-    // safe mode: reinterpreting an integer as a pointer is a raw operation.
-    // The literal 0 is the null pointer and is safe.
-    if (ty != 0 && tc_is_arr(ty) == 0 && tc_is_slice(ty) == 0 && tc_depth(ty) >= 1) {
-        if (is_null_lit(n_kid(s, 0)) == 0 &&
-            tc_addr_like(expr_type(g, n_kid(s, 0))) == 0) {
-            require_unsafe(g, line, "reinterpret integer as pointer");
-        }
-    }
-    return declare_scalar(g, s, val, ty, frame);
+	let line = n_line(s);
+	var ann = resolve_bound(g, n_blob(s));
+	let init_expr = n_kid(s, 0);
+	if (!n_extra(s) && !n_blob(s) && n_kind(init_expr) == 15) {
+		let src = find_var_raw(g, n_name(init_expr), n_namelen(init_expr));
+		if (src && get64(src + 48) == OWN_TEXT_TAG) { return gen_text_copy(g, s, init_expr); }
+		if (src && get64(src + 48) == OWN_BYTE_VALUE_TAG) {
+			return gen_byte_value_copy(g, s, init_expr, OWN_BYTE_VALUE_TAG);
+		}
+	}
+	if (n_kind(init_expr) == 18) {
+		let op = owner_op(n_name(init_expr), n_namelen(init_expr));
+		if (op == 1 || op == OWN_TEXT_INIT || op == OWN_BYTE_VALUE_INIT) {
+			return gen_owner_init(g, s, init_expr, op);
+		}
+		if (op == OWN_BYTE_SNAPSHOT_INIT) {
+			if (n_kids(init_expr) != 1) { g_fail(g, line, "byte_snapshot expects one named owner"); }
+			return gen_byte_value_copy(g, s, n_child(init_expr), OWN_BYTE_SNAPSHOT_TAG);
+		}
+		if (op == 0) {
+			let tag = owned_result_tag(call_ret_type(g, init_expr));
+			if (tag) { return gen_owner_result_binding(g, s, init_expr, tag); }
+		}
+		if (op == 10 || op == 14 || op == 15) { return gen_file_init(g, s, init_expr, op, 0); }
+		if (op == 18) {
+			if (n_extra(s) || n_blob(s)) { g_fail(g, line, "bind checked close with let status = file_close_checked(file)"); }
+			let val = bind_slot(g, gen_file_release(g, init_expr, 1));
+			declare(g, n_name(s), n_namelen(s), VT(val), VN(val), 0, 0, 0, 0);
+			return 0;
+		}
+	}
+	if (n_kind(init_expr) == 35) {
+		let base = bind_slot(g, gen_array_init(g, init_expr, ann));
+		let b = declare(g, n_name(s), n_namelen(s), VT(base), VN(base), n_extra(s), ann, 0, 0);
+		if (c_abi(GH(g)) && n_extra(s) && tc_arr_len(ann) && !tc_depth(ann) && c_int(tc_elem_type(ann))) {
+			put64(b + 48, C_BORROW_ARRAY);
+		}
+		frame_set(g, b, 1);
+		if (array_init_content(g, init_expr) != 0) { frame_mark_content(g, b); }
+		return 0;
+	}
+	// Infer aggregate types before taking the single-word scalar path.
+	if (ann == 0) {
+		let it = expr_type(g, n_kid(s, 0));
+		if (tc_is_slice(it) || is_enum(it) || is_record(it)) { ann = it; }
+	}
+	if (is_record(ann)) {
+		reject_borrow_copy(g, init_expr, line);
+		let d = record_decl(g, ann, line);
+		let value = gen_record(g, init_expr, ann);
+		let slot = record_slot(g, n_extra(d));
+		copy_record(g, slot, value, n_extra(d));
+		declare(g, n_name(s), n_namelen(s), VT(slot), VN(slot), n_extra(s), ann, 0, 0);
+		return 0;
+	}
+	// Look up the initializer before the new binding can shadow an outer name.
+	let frame = expr_frame_any(g, init_expr);
+	if (is_enum(ann)) {
+		if (n_extra(s)) { g_fail(g, line, "enum bindings require let"); }
+		let a = gen_enum(g, init_expr, ann);
+		let b = declare(g, n_name(s), n_namelen(s), VT(a), VN(a), 0, ann, 0, 0);
+		frame_set(g, b, frame);
+		return 0;
+	}
+	if (tc_is_slice(ann)) {
+		let proven = !n_extra(s) && view_return_ok(g, init_expr);
+		let pr = gen_slice_as(g, n_kid(s, 0), line, ann);
+		let pv = bind_slot(g, vp_a(pr));
+		let lv = bind_slot(g, vp_b(pr));
+		let b = declare(g, n_name(s), n_namelen(s), VT(pv), VN(pv), n_extra(s), ann,
+						 VT(lv), VN(lv));
+		if (proven && !frame) { frame_set(g, b, 2); }
+		else { frame_set(g, b, frame); }
+		if (expr_content_any(g, init_expr) != 0) { frame_mark_content(g, b); }
+		return 0;
+	}
+	if (ann == 0) {
+		let fpk = fp_kind_of(g, init_expr);
+		if (fpk != 0) { ann = fpk; }
+	}
+	var raw = 0;
+	if (ann == LANG_F32) { raw = gen_fp32(g, init_expr); }
+	else if (ann == LANG_F64) { raw = gen_fp(g, init_expr); }
+	else { raw = gen_expr(g, init_expr); }
+	check_array_source(g, line, ann, init_expr);
+	var ty = ann;                        // an explicit annotation wins
+	if (ty == 0) {
+		ty = expr_type(g, n_kid(s, 0));  // otherwise derive it from the initial value expression
+	}
+	let v = narrow_int(g, ty, raw);
+	var val = v;
+	if (VT(v) == 0) {
+		let t = new_tmp(g);
+		emit_const(g, t, VN(v));
+		// A freshly created temporary is claimed by this name immediately. Without the claim, `let st = i` would treat
+		// i's slot as an unclaimed temporary and take it over — changing i would then change st.
+		// This is not an optimization issue, it is a semantics issue.
+		own_set(g, t);
+		val = vnew(g, 1, t);
+	} else if (VT(v) == 1 && own_has(g, VN(v)) == 0) {
+		own_set(g, VN(v));               // claim: saves one pointless Copy
+	} else {
+		let t = new_tmp(g);
+		emit_copy(g, t, v);
+		own_set(g, t);
+		val = vnew(g, 1, t);
+	}
+	// Check the annotation against the initializer. Only an explicit annotation is checked:
+	// an inferred type comes from the initializer by definition.
+	if (ann != 0 && is_null_lit(n_kid(s, 0)) == 0) {
+		tc_check_lit(g, line, ann, n_kid(s, 0));
+		let it = expr_type(g, n_kid(s, 0));
+		let bad = tc_value_incompatible(ann, it, n_kid(s, 0));
+		if (bad == 2 || (bad == 1 && get64(g + 232) == 0)) {
+			tc_fail_init(g, line, ann, it);
+		}
+	}
+	// safe mode: reinterpreting a non-string value (pointer or integer) as a
+	// NUL-terminated string is a raw operation. 0 is the null string and is allowed.
+	if (tc_is_string(ty)) {
+		let init = n_kid(s, 0);
+		let it = expr_type(g, init);
+		let is_null = is_null_lit(init);
+		if (tc_is_string(it) == 0 && is_null == 0) {
+			require_unsafe(g, line, "reinterpret as str");
+		}
+	}
+	// safe mode: reinterpreting an integer as a pointer is a raw operation.
+	// The literal 0 is the null pointer and is safe.
+	if (ty != 0 && tc_is_arr(ty) == 0 && tc_is_slice(ty) == 0 && tc_depth(ty) >= 1) {
+		if (is_null_lit(n_kid(s, 0)) == 0 &&
+			tc_addr_like(expr_type(g, n_kid(s, 0))) == 0) {
+			require_unsafe(g, line, "reinterpret integer as pointer");
+		}
+	}
+	let b = declare_scalar(g, s, val, ty, frame);
+	if (expr_content_any(g, init_expr) != 0) { frame_mark_content(g, b); }
+	return 0;
 }
-
 fn gen_assign(g, s) {
-    let line = n_line(s);
-    // As with reading, a local shadows a global/constant first. It only falls through to the global when no local exists.
-    let b = find_var(g, n_name(s), n_namelen(s));
-    if (b == 0) {
-        let gv = gv_find(g, n_name(s), n_namelen(s));
-        if (gv != 0) {
-            if (get64(g + 232) == 0 && expr_frame(g, n_kid(s, 0)) != 0) {
-                g_fail(g, line, "storing an address from this function's own alloc in a global");
-            }
-            // A global only accepts scalars; addresses/slices/structs are rejected. Narrow types are truncated on write.
-            let et = expr_type(g, n_kid(s, 0));
-            if (et != 0 && (tc_depth(et) != 0 || tc_is_arr(et) != 0 ||
-                            tc_is_slice(et) != 0 ||
-                            tc_base(et) < 1 || tc_base(et) > 9)) {
-                g_fail(g, line, "global variables only accept scalars");
-            }
-            tc_check_lit(g, line, get64(gv + 24), n_kid(s, 0));
-            let gty = get64(gv + 24);
-            let get_t = expr_type(g, n_kid(s, 0));
-            let gbad = tc_value_incompatible(gty, get_t, n_kid(s, 0));
-            if (gbad == 2 || (gbad == 1 && get64(g + 232) == 0)) {
-                tc_fail_assign(g, line, gty, get_t);
-            }
-            var v = gen_expr(g, n_kid(s, 0));
-            let ty = get64(gv + 24);
-            let sz = sizeof_base(ty);
-            if (sz > 1 || ty == 9) {
-                v = narrow_int(g, ty, v);
-            }
-            let a = new_tmp(g);
-            emit_global(g, a, get64(gv + 16));
-            emit_store(g, vnew(g, 1, a), 0, v, sz);
-            return 0;
-        }
-        g_fail_name(g, line, "undefined variable ", n_name(s), n_namelen(s), "");
-    }
-    reject_active_borrow(g, b, line);
-    if (is_borrow_binding(b)) {
-        g_fail(g, line, "a mutably borrowed record parameter cannot be reassigned; modify its fields");
-    }
-    if (get64(b + 32) <= 0) {
-        if (get64(b + 32) < 0) {
-            g_pre(g, line);
-            zcr_eprint("parameter ");
-            zcr_write_n(2, n_name(s), n_namelen(s));
-            zcr_eprint(" is read-only: first let m = ");
-            zcr_write_n(2, n_name(s), n_namelen(s));
-            g_done("; modify m again");
-        }
-        g_pre(g, line);
-        zcr_write_n(2, n_name(s), n_namelen(s));
-        zcr_eprint(" is a let binding and cannot be reassigned (use var to change ");
-        zcr_write_n(2, n_name(s), n_namelen(s));
-        g_done(" = ...）");
-    }
-
-    let e = n_kid(s, 0);
-
-    // The same annotation check as gen_binding, for reassignment.
-    let dt = get64(b + 40);
-    if (dt == LANG_F32) { return emit_copy(g, get64(b + 24), gen_fp32(g, e)); }
-    if (dt == LANG_F64) { return emit_copy(g, get64(b + 24), gen_fp(g, e)); }
-    if (is_record(dt)) {
-        reject_borrow_copy(g, e, line);
-        let size = n_extra(record_decl(g, dt, line));
-        let src = gen_record(g, e, dt);
-        return copy_record(g, vnew(g, get64(b + 16), get64(b + 24)), src, size);
-    }
-    check_array_source(g, line, dt, e);
-    if (dt != 0 && is_null_lit(e) == 0) {
-        tc_check_lit(g, line, dt, e);
-        let et = expr_type(g, e);
-        let bad = tc_value_incompatible(dt, et, e);
-        if (bad == 2 || (bad == 1 && get64(g + 232) == 0)) {
-            tc_fail_assign(g, line, dt, et);
-        }
-    }
-
-    // safe mode: reinterpreting an integer as a pointer is a raw operation.
-    // The literal 0 is the null pointer and is safe.
-    if (dt != 0 && tc_is_arr(dt) == 0 && tc_is_slice(dt) == 0 && tc_depth(dt) >= 1) {
-        if (is_null_lit(e) == 0 && tc_addr_like(expr_type(g, e)) == 0) {
-            require_unsafe(g, line, "reinterpret integer as pointer");
-        }
-    }
-
-    // A branch may leave either value in the binding.
-    if (expr_frame_any(g, e) != 0) { frame_mark(g, b); }
-
-    // Slice assignment: both slots are copied together (the source may be a variable, [N]u8, a string or alloc).
-    if (tc_is_slice(get64(b + 40))) {
-        let pr = gen_slice_as(g, e, line, get64(b + 40));
-        emit_copy(g, get64(b + 24), vp_a(pr));
-        emit_copy(g, get64(b + 56), vp_b(pr));
-        return 0;
-    }
-
-    let dst = get64(b + 24);
-    if (narrow_int_bits(dt) != 0) {
-        emit_copy(g, dst, narrow_int(g, dt, gen_expr(g, e)));
-        return 0;
-    }
-    let k = n_kind(e);
-
-    // Target-directed evaluation: `x = a + b` is written straight as `t_x = a + b`, with no extra temporary.
-    if (k == 16 && fp_kind_of(g, n_kid(e, 0)) == 0 && fp_kind_of(g, n_kid(e, 1)) == 0 && name_is(n_name(e), n_namelen(e), "&&", 2) == 0
-               && name_is(n_name(e), n_namelen(e), "||", 2) == 0) {
-        let a = gen_expr(g, n_kid(e, 0));
-        let c = gen_expr(g, n_kid(e, 1));
-        emit_binop(g, dst, op_of(n_name(e), n_namelen(e)), a, c);
-        return 0;
-    }
-    if (k == 13) {
-        emit_const(g, dst, n_extra(e));
-        return 0;
-    }
-    let v = gen_expr(g, e);
-    if (VT(v) != 1 || VN(v) != dst) {
-        emit_copy(g, dst, v);
-    }
-    return 0;
+	let line = n_line(s);
+	// As with reading, a local shadows a global/constant first. It only falls through to the global when no local exists.
+	let b = find_var(g, n_name(s), n_namelen(s));
+	if (b == 0) {
+		let gv = gv_find(g, n_name(s), n_namelen(s));
+		if (gv != 0) {
+			if (get64(g + 232) == 0 && expr_frame(g, n_kid(s, 0)) != 0) {
+				g_fail(g, line, "storing an address from this function's own alloc in a global");
+			}
+			// A global only accepts scalars; addresses/slices/structs are rejected. Narrow types are truncated on write.
+			let et = expr_type(g, n_kid(s, 0));
+			if (et != 0 && (tc_depth(et) != 0 || tc_is_arr(et) != 0 ||
+							tc_is_slice(et) != 0 ||
+							tc_base(et) < 1 || tc_base(et) > 9)) {
+				g_fail(g, line, "global variables only accept scalars");
+			}
+			tc_check_lit(g, line, get64(gv + 24), n_kid(s, 0));
+			let gty = get64(gv + 24);
+			let get_t = expr_type(g, n_kid(s, 0));
+			let gbad = tc_value_incompatible(gty, get_t, n_kid(s, 0));
+			if (gbad == 2 || (gbad == 1 && get64(g + 232) == 0)) {
+				tc_fail_assign(g, line, gty, get_t);
+			}
+			var v = gen_expr(g, n_kid(s, 0));
+			let ty = get64(gv + 24);
+			let sz = sizeof_base(ty);
+			if (sz > 1 || ty == 9) {
+				v = narrow_int(g, ty, v);
+			}
+			let a = new_tmp(g);
+			emit_global(g, a, get64(gv + 16));
+			emit_store(g, vnew(g, 1, a), 0, v, sz);
+			return 0;
+		}
+		g_fail_name(g, line, "undefined variable ", n_name(s), n_namelen(s), "");
+	}
+	reject_active_borrow(g, b, line);
+	if (is_borrow_binding(b)) {
+		g_fail(g, line, "a mutably borrowed record parameter cannot be reassigned; modify its fields");
+	}
+	if (get64(b + 32) <= 0) {
+		if (get64(b + 32) < 0) {
+			g_pre(g, line);
+			zcr_eprint("parameter ");
+			zcr_write_n(2, n_name(s), n_namelen(s));
+			zcr_eprint(" is read-only: first let m = ");
+			zcr_write_n(2, n_name(s), n_namelen(s));
+			g_done("; modify m again");
+		}
+		g_pre(g, line);
+		zcr_write_n(2, n_name(s), n_namelen(s));
+		zcr_eprint(" is a let binding and cannot be reassigned (use var to change ");
+		zcr_write_n(2, n_name(s), n_namelen(s));
+		g_done(" = ...）");
+	}
+	let e = n_kid(s, 0);
+	// The same annotation check as gen_binding, for reassignment.
+	let dt = get64(b + 40);
+	if (dt == LANG_F32) { return emit_copy(g, get64(b + 24), gen_fp32(g, e)); }
+	if (dt == LANG_F64) { return emit_copy(g, get64(b + 24), gen_fp(g, e)); }
+	if (is_record(dt)) {
+		reject_borrow_copy(g, e, line);
+		let size = n_extra(record_decl(g, dt, line));
+		let src = gen_record(g, e, dt);
+		return copy_record(g, vnew(g, get64(b + 16), get64(b + 24)), src, size);
+	}
+	check_array_source(g, line, dt, e);
+	if (dt != 0 && is_null_lit(e) == 0) {
+		tc_check_lit(g, line, dt, e);
+		let et = expr_type(g, e);
+		let bad = tc_value_incompatible(dt, et, e);
+		if (bad == 2 || (bad == 1 && get64(g + 232) == 0)) {
+			tc_fail_assign(g, line, dt, et);
+		}
+	}
+	// safe mode: reinterpreting an integer as a pointer is a raw operation.
+	// The literal 0 is the null pointer and is safe.
+	if (dt != 0 && tc_is_arr(dt) == 0 && tc_is_slice(dt) == 0 && tc_depth(dt) >= 1) {
+		if (is_null_lit(e) == 0 && tc_addr_like(expr_type(g, e)) == 0) {
+			require_unsafe(g, line, "reinterpret integer as pointer");
+		}
+	}
+	// A branch may leave either value in the binding.
+	if (expr_frame_any(g, e) != 0) { frame_mark(g, b); }
+	if (expr_content_any(g, e) != 0) { frame_mark_content(g, b); }
+	// Slice assignment: both slots are copied together (the source may be a variable, [N]u8, a string or alloc).
+	if (tc_is_slice(get64(b + 40))) {
+		let pr = gen_slice_as(g, e, line, get64(b + 40));
+		emit_copy(g, get64(b + 24), vp_a(pr));
+		emit_copy(g, get64(b + 56), vp_b(pr));
+		return 0;
+	}
+	let dst = get64(b + 24);
+	if (narrow_int_bits(dt) != 0) {
+		emit_copy(g, dst, narrow_int(g, dt, gen_expr(g, e)));
+		return 0;
+	}
+	let k = n_kind(e);
+	// Target-directed evaluation: `x = a + b` is written straight as `t_x = a + b`, with no extra temporary.
+	if (k == 16 && fp_kind_of(g, n_kid(e, 0)) == 0 && fp_kind_of(g, n_kid(e, 1)) == 0 && name_is(n_name(e), n_namelen(e), "&&", 2) == 0
+			   && name_is(n_name(e), n_namelen(e), "||", 2) == 0) {
+		let a = gen_expr(g, n_kid(e, 0));
+		let c = gen_expr(g, n_kid(e, 1));
+		emit_binop(g, dst, op_of(n_name(e), n_namelen(e)), a, c);
+		return 0;
+	}
+	if (k == 13) {
+		emit_const(g, dst, n_extra(e));
+		return 0;
+	}
+	let v = gen_expr(g, e);
+	if (VT(v) != 1 || VN(v) != dst) {
+		emit_copy(g, dst, v);
+	}
+	return 0;
 }
-
 fn gen_if(g, s) {
     let cond = as_temp(g, gen_expr(g, n_kid(s, 0)));
     let lt = new_lab(g);
     let le = new_lab(g);
     emit_br(g, cond, lt, le);
-
     emit_label(g, lt);
     gen_stmt(g, n_kid(s, 1));
-
     if (n_kid(s, 2) == 0) {
         emit_label(g, le);
         return 0;
@@ -4856,7 +4484,6 @@ fn gen_if(g, s) {
     emit_label(g, lend);
     return 0;
 }
-
 fn loop_push(g, again, done) {
     let depth = get64(g + 80);
     if (depth >= LOOPS_MAX) {
@@ -4868,7 +4495,6 @@ fn loop_push(g, again, done) {
     put64(g + 80, depth + 1);
     return 0;
 }
-
 fn gen_while(g, s) {
     let lc = new_lab(g);
     let lb = new_lab(g);
@@ -4885,7 +4511,6 @@ fn gen_while(g, s) {
     emit_label(g, lx);
     return 0;
 }
-
 fn gen_while_let(g, s) {
     let e = n_child(s);
     let body = n_sib(e);
@@ -4914,24 +4539,19 @@ fn gen_while_let(g, s) {
     emit_label(g, lx);
     return 0;
 }
-
 // for (init; cond; step) body — lowered explicitly, not expanded into a while:
 // `continue` has to jump to the step (not to the condition); the two labels of the loop stack give that directly.
 fn gen_for(g, s) {
     scope_enter(g);                      // the loop variable is only visible inside the for
-
     gen_stmt(g, n_kid(s, 0));            // init
-
     let lc = new_lab(g);
     let lb = new_lab(g);
     let ls = new_lab(g);
     let lx = new_lab(g);
-
     emit_jump(g, lc);
     emit_label(g, lc);
     let cond = as_temp(g, gen_expr(g, n_kid(s, 1)));
     emit_br(g, cond, lb, lx);
-
     emit_label(g, lb);
     if (get64(g + 80) >= LOOPS_MAX) {
         g_fail(g, get64(g + 176), "Nesting too deep (loop limit of 32 levels)");
@@ -4941,16 +4561,13 @@ fn gen_for(g, s) {
     put64(g + 80, get64(g + 80) + 1);
     gen_stmt(g, n_kid(s, 3));            // body
     put64(g + 80, get64(g + 80) - 1);
-
     emit_label(g, ls);
     gen_stmt(g, n_kid(s, 2));            // step
     emit_jump(g, lc);
     emit_label(g, lx);
-
     scope_leave(g);
     return 0;
 }
-
 fn gen_block_children(g, block) {
     var c = n_child(block);
     while (c != 0) {
@@ -4959,7 +4576,6 @@ fn gen_block_children(g, block) {
     }
     return 0;
 }
-
 fn gen_range_bound(g, e) {
     let ty = expr_type(g, e);
     if (!ty && n_kind(e) == 15) { lookup(g, n_name(e), n_namelen(e), n_line(e)); }
@@ -4969,27 +4585,22 @@ fn gen_range_bound(g, e) {
     emit_copy(g, dst, v);
     return vnew(g, 1, dst);
 }
-
 fn gen_for_range(g, s) {
     // Snapshot both bounds before introducing the index; a live local TEMP
     // could otherwise be overwritten in the body or by the induction update.
     let index = gen_range_bound(g, n_kid(s, 0));
     let limit = gen_range_bound(g, n_kid(s, 1));
-
     scope_enter(g);
     declare(g, n_name(s), n_namelen(s), 1, VN(index), 0, 4, 0, 0);
-
     let lc = new_lab(g);
     let lb = new_lab(g);
     let ls = new_lab(g);
     let lx = new_lab(g);
-
     emit_jump(g, lc);
     emit_label(g, lc);
     let cond = new_tmp(g);
     emit_binop(g, cond, 11, index, limit);
     emit_br(g, vnew(g, 1, cond), lb, lx);
-
     emit_label(g, lb);
     if (get64(g + 80) >= LOOPS_MAX) {
         g_fail(g, n_line(s), "Nesting too deep (loop limit of 32 levels)");
@@ -5001,7 +4612,6 @@ fn gen_for_range(g, s) {
     // The immutable index and immediate declarations share a scope.
     gen_block_children(g, n_kid(s, 2));
     put64(g + 80, get64(g + 80) - 1);
-
     emit_label(g, ls);
     // Only cursor < limit reaches this step, so cursor + 1 <= I64_MAX.
     emit_binop(g, VN(index), 1, index, vnew(g, 0, 1));
@@ -5010,7 +4620,6 @@ fn gen_for_range(g, s) {
     scope_leave(g);
     return 0;
 }
-
 // The children of a case node are "one or more value expressions, the last one being a block".
 fn case_block(c) {
     var q = n_child(c);
@@ -5019,11 +4628,6 @@ fn case_block(c) {
     }
     return q;
 }
-
-// switch (e) { case v1, v2 {...} default {...} } — no fallthrough.
-// The shape: evaluate e once, then a chain of `sw == v` tests, with each branch body jumping to Lend at its end.
-// The multiple values of one case are tested in the order they are written, and the first hit short-circuits.
-// The +48 of a case/default node holds the body label, +56 the test label (pure code-generation temporaries).
 fn gen_switch(g, s) {
     let subj = n_kid(s, 0);
     // switch lowers to raw == tests (IR op 15), which for str would compare addresses,
@@ -5033,7 +4637,6 @@ fn gen_switch(g, s) {
     }
     let sw = as_temp(g, gen_expr(g, subj));
     let lend = new_lab(g);
-
     // Give every branch a label first; the test chain has to know where the next test/default body is.
     var c = n_sib(n_kid(s, 0));
     var first_test = 0;
@@ -5048,7 +4651,6 @@ fn gen_switch(g, s) {
         }
         c = n_sib(c);
     }
-
     // The default body label (without a default, fall through to Lend).
     var deflab = lend;
     c = n_sib(n_kid(s, 0));
@@ -5056,13 +4658,11 @@ fn gen_switch(g, s) {
         if (n_kind(c) == 31) { deflab = get64(c + 48); }
         c = n_sib(c);
     }
-
     if (first_test != 0) {
         emit_jump(g, first_test);
     } else {
         emit_jump(g, deflab);
     }
-
     // The test chain: each case is evaluated once, a hit jumps to the body, otherwise the next test.
     c = n_sib(n_kid(s, 0));
     while (c != 0) {
@@ -5091,7 +4691,6 @@ fn gen_switch(g, s) {
         }
         c = n_sib(c);
     }
-
     // The branch bodies are not adjacent: each body ends with a jump to Lend (unless it already returned).
     // A switch also pushes a break target: `break` leaves the switch, `continue` skips this level and
     // keeps looking for the outer loop (the continue slot holds -1 as a sentinel).
@@ -5101,7 +4700,6 @@ fn gen_switch(g, s) {
     put64(get64(g + 72) + get64(g + 80) * 16, 0 - 1);       // continue: transparent
     put64(get64(g + 72) + get64(g + 80) * 16 + 8, lend);    // break: leave the switch
     put64(g + 80, get64(g + 80) + 1);
-
     c = n_sib(n_kid(s, 0));
     while (c != 0) {
         emit_label(g, get64(c + 48));
@@ -5119,7 +4717,6 @@ fn gen_switch(g, s) {
     emit_label(g, lend);
     return 0;
 }
-
 // A value written into a narrow storage slot. bool is normalized to 0/1 here;
 // other widths are truncated by the store itself.
 fn store_value(g, tc, e) i64 {
@@ -5127,11 +4724,9 @@ fn store_value(g, tc, e) i64 {
     if (tc == 9) { v = narrow_int(g, tc, v); }
     return v;
 }
-
 // Local value records use their existing struct byte layout, but an address
 // to their storage never goes through a scalar, argument, or return path.
 const RECORD_VALUE_BYTES = 32;
-
 fn record_decl(g, tc, line) {
     let decl = struct_by_id(g, tc >> 8);
     if (n_child(decl) == 0 || n_extra(decl) > RECORD_VALUE_BYTES) {
@@ -5142,13 +4737,11 @@ fn record_decl(g, tc, line) {
     }
     return decl;
 }
-
 fn record_slot(g, size) {
     let slot = new_tmp(g);
     emit_alloca(g, slot, size);
     return vnew(g, 1, slot);
 }
-
 fn copy_record(g, dst, src, size) {
     // Exact nominal types plus acyclic layout make same-type slots either
     // disjoint or identical, even for private subrecord projections.
@@ -5157,7 +4750,6 @@ fn copy_record(g, dst, src, size) {
     }
     return 0;
 }
-
 fn record_offset(g, base, field) {
     return record_addr_offset(g, base, n_blob(field));
 }
@@ -5167,7 +4759,6 @@ fn record_addr_offset(g, base, off) {
     emit_binop(g, tmp, 1, base, vnew(g, 0, off));
     return vnew(g, 1, tmp);
 }
-
 fn record_store(g, base, field, expr, line) {
     let want = n_extra(field);
     if (is_record(want)) {
@@ -5187,7 +4778,6 @@ fn record_store(g, base, field, expr, line) {
     emit_store(g, base, n_blob(field), value, field_width(g, want, line));
     return 0;
 }
-
 fn gen_record(g, e, tc) {
     let line = n_line(e);
     if (expr_type(g, e) != tc) { g_fail(g, line, "record type mismatch"); }
@@ -5226,7 +4816,6 @@ fn gen_record(g, e, tc) {
     }
     return base;
 }
-
 fn record_writable_member(g, record, line) {
     var root = record;
     while (n_kind(root) == 24) { root = n_child(root); }
@@ -5240,12 +4829,10 @@ fn record_writable_member(g, record, line) {
     }
     return 0;
 }
-
 fn record_store_member(g, record, tc, field, rhs, line) {
     record_writable_member(g, record, line);
     return record_store(g, gen_record(g, record, tc), field, rhs, line);
 }
-
 // Variant names live in the enum, not the module's ordinary symbol table.
 fn find_variant(g, decl, n) {
     var v = n_child(decl);
@@ -5260,13 +4847,11 @@ fn find_variant(g, decl, n) {
     }
     g_fail_name(g, n_line(n), "unknown enum variant ", n_name(n), n_namelen(n), " for this type");
 }
-
 fn enum_word(g, base, off) {
     let t = new_tmp(g);
     emit_load(g, t, base, off, 8);
     return vnew(g, 1, t);
 }
-
 // Only immutable bindings, parameters, calls and constructors produce enum
 // values. Their slots are never exposed as user pointers, even in unsafe code.
 fn enum_payload_type(tc, field) {
@@ -5274,7 +4859,6 @@ fn enum_payload_type(tc, field) {
     if (c == 12 || c == 13) { return enum_type_argument(tc, c == 13); }
     return c;
 }
-
 fn gen_enum(g, e, tc) {
     let line = n_line(e);
     if (is_text_result(tc)) { g_fail(g, line, "consume Result<Text,E> with let name = call(...)?"); }
@@ -5315,7 +4899,6 @@ fn gen_enum(g, e, tc) {
     }
     return base;
 }
-
 fn gen_match_arm(g, a, variant, base, tc, frame) {
     scope_enter(g);
     put64(g + 176, n_line(a));
@@ -5338,7 +4921,6 @@ fn gen_match_arm(g, a, variant, base, tc, frame) {
     scope_leave(g);
     return 0;
 }
-
 fn gen_match(g, s) {
     let e = n_child(s);
     let tc = expr_type(g, e);
@@ -5388,12 +4970,12 @@ fn gen_match(g, s) {
     if (join) { emit_label(g, done); }
     return 0;
 }
-
 fn gen_member_store(g, base_node, member, rhs, line) {
     let bt = expr_type(g, base_node);
     let f = field_of(g, bt, n_name(member), n_namelen(member), line);
     if (is_record(bt)) { return record_store_member(g, base_node, bt, f, rhs, line); }
     let off = n_blob(f);
+    if (expr_frame_any(g, rhs) != 0 || expr_content_any(g, rhs) != 0) { mark_content_root(g, base_node); }
     if (tc_is_slice(n_extra(f))) {   // slice field: both slots are written together
         let base = gen_expr(g, base_node);
         let pr = gen_slice_as(g, rhs, line, n_extra(f));
@@ -5409,13 +4991,20 @@ fn gen_member_store(g, base_node, member, rhs, line) {
     emit_store(g, base, off, v, w);
     return 0;
 }
-
 fn gen_index_store(g, lhs, rhs, line) {
     let direct = n_kind(lhs) == 21;
     var et = 0;
     var ty = 0;
     var w = 0;
     var addr = 0;
+    if (expr_frame_any(g, rhs) != 0 || expr_content_any(g, rhs) != 0) {
+        if (direct) {
+            let b0 = find_var(g, n_name(lhs), n_namelen(lhs));
+            if (b0 != 0) { frame_mark_content(g, b0); }
+        } else {
+            mark_content_root(g, n_kid(lhs, 0));
+        }
+    }
     if (direct) {
         let b = lookup(g, n_name(lhs), n_namelen(lhs), line);
         ty = get64(b + 40);
@@ -5443,7 +5032,6 @@ fn gen_index_store(g, lhs, rhs, line) {
     let val = store_value(g, et, rhs);
     return emit_store(g, addr, 0, val, w);
 }
-
 fn comp_dest_fail(g, line, tc) i64 {
     g_pre(g, line);
     zcr_eprint("compound assignment requires an integer scalar destination, got ");
@@ -5453,7 +5041,6 @@ fn comp_dest_fail(g, line, tc) i64 {
     g_done(" (expected i8/i16/i32/i64/u8/u16/u32/u64)");
     return 0;
 }
-
 fn comp_rhs_fail(g, line, rt) i64 {
     g_pre(g, line);
     zcr_eprint("compound assignment right operand must be an integer or bool scalar, got ");
@@ -5462,7 +5049,6 @@ fn comp_rhs_fail(g, line, rt) i64 {
     g_done("");
     return 0;
 }
-
 fn comp_convert_fail(g, line, dst, src) i64 {
     g_pre(g, line);
     zcr_eprint("compound assignment cannot convert ");
@@ -5476,7 +5062,6 @@ fn comp_convert_fail(g, line, dst, src) i64 {
     g_done("() or write an explicit assignment)");
     return 0;
 }
-
 fn comp_mut_fail(g, line, p, n, mut) i64 {
     g_pre(g, line);
     zcr_eprint("compound assignment requires a mutable binding");
@@ -5494,7 +5079,6 @@ fn comp_mut_fail(g, line, p, n, mut) i64 {
     g_done(" = ...)");
     return 0;
 }
-
 // Validate an assignable integer destination and return its scalar type T.
 fn comp_dest_type(g, lhs, line) i64 {
     let k = n_kind(lhs);
@@ -5556,7 +5140,6 @@ fn comp_dest_type(g, lhs, line) i64 {
     g_fail(g, line, "compound assignment requires an assignable destination");
     return 0;
 }
-
 fn comp_check_rhs(g, line, ty, rhs) i64 {
     let rt = expr_type(g, rhs);
     if (rt < 1 || rt > 9) { comp_rhs_fail(g, line, rt); }
@@ -5566,7 +5149,6 @@ fn comp_check_rhs(g, line, ty, rhs) i64 {
     }
     return 0;
 }
-
 fn comp_div(g, line, ty, a, b) i64 {
     let zero = own_bin(g, 15, b, vnew(g, 0, 0));
     var bad = zero;
@@ -5585,14 +5167,12 @@ fn comp_div(g, line, ty, a, b) i64 {
     if (ty >= 5) { return own_bin(g, 18, a, b); }
     return own_bin(g, 4, a, b);
 }
-
 fn comp_apply(g, line, op, ty, a, b) i64 {
     var value = 0;
     if (op == 4) { value = comp_div(g, line, ty, a, b); }
     else { value = own_bin(g, op, a, b); }
     return narrow_int(g, ty, value);
 }
-
 // Capture the place (including bounds checks) and its old value once, then
 // evaluate the RHS once. The destination type T is one of the eight integer
 // widths; arithmetic wraps at T and division traps before any store.
@@ -5649,146 +5229,146 @@ fn gen_compound_assign(g, s) {
     if (addr != 0) { return emit_store(g, addr, 0, value, width); }
     return emit_copy(g, dst, value);
 }
-
 fn gen_stmt(g, s) {
-    // Keep validating dead statements, but start a separate IR block so
-    // optimizers never confuse their operations with a terminated live block.
-    if (is_record(get64(g + 216)) && terminated(g)) { emit_label(g, new_lab(g)); }
-    put64(g + 176, n_line(s));
-    let k = n_kind(s);
-
-    if (k == AST_DEFER) { return gen_defer(g, s); }
-    if (k == AST_TRY_BIND) { return gen_try_binding(g, s); }
-    if (k == 4) {                        // block: a new scope
-        scope_enter(g);
-        let saved = get64(g + 232);
-        if (get64(s + 48) != 0) {                    // unsafe { ... }
-            if (get64(g + 288)) {
-                g_fail(g, n_line(s), "unsafe blocks are not supported in generic functions");
-            }
-            put64(g + 232, 1);
-        }
-        gen_block_children(g, s);
-        put64(g + 232, saved);
-        scope_leave(g);
-        return 0;
-    }
-    if (k == 5) {
-        return gen_binding(g, s);
-    }
-    if (k == 6) {
-        return gen_assign(g, s);
-    }
-    if (k == 21) { return gen_index_store(g, s, n_kid(s, 1), n_line(s)); }
-    if (k == 25) {
-        return gen_member_store(g, n_kid(s, 0), s, n_kid(s, 1), n_line(s));
-    }
-    if (k == 32) {                       // a general lvalue chain: p.f[i] = v, a[i].f = v …
-        if (n_extra(s)) { return gen_compound_assign(g, s); }
-        let lhs = n_kid(s, 0);
-        let line = n_line(s);
-        let lk = n_kind(lhs);
-        if (lk == 24) {
-            return gen_member_store(g, n_kid(lhs, 0), lhs, n_kid(s, 1), line);
-        }
-        if (lk == 26) { return gen_index_store(g, lhs, n_kid(s, 1), line); }
-        if (lk == 15) {                  // fallback: a bare variable (normally goes through node 6)
-            let b = lookup(g, n_name(lhs), n_namelen(lhs), line);
-            reject_active_borrow(g, b, line);
-            if (is_borrow_binding(b)) {
-                g_fail(g, line, "a mutably borrowed record parameter cannot be reassigned; modify its fields");
-            }
-            if (get64(b + 32) <= 0) {
-                g_pre(g, line);
-                zcr_write_n(2, n_name(lhs), n_namelen(lhs));
-                zcr_eprint(" is a let binding and cannot be reassigned (use var to change ");
-                zcr_write_n(2, n_name(lhs), n_namelen(lhs));
-                g_done(" = ...）");
-            }
-            if (expr_frame_any(g, n_kid(s, 1)) != 0) { frame_mark(g, b); }
-            if (tc_is_slice(get64(b + 40))) {
-                let pr = gen_slice_as(g, n_kid(s, 1), line, get64(b + 40));
-                emit_copy(g, get64(b + 24), vp_a(pr));
-                emit_copy(g, get64(b + 56), vp_b(pr));
-                return 0;
-            }
-            check_array_source(g, line, get64(b + 40), n_kid(s, 1));
-            let v = narrow_int(g, get64(b + 40), gen_expr(g, n_kid(s, 1)));
-            emit_copy(g, get64(b + 24), v);
-            return 0;
-        }
-        g_fail(g, line, "Unassignable lvalue");
-    }
-    if (k == 7) {
-        return gen_if(g, s);
-    }
-    if (k == AST_WHILE_LET) { return gen_while_let(g, s); }
-    if (k == 8) {
-        return gen_while(g, s);
-    }
-    if (k == 27) {
-        return gen_for(g, s);
-    }
-    if (k == AST_FOR_RANGE) {
-        return gen_for_range(g, s);
-    }
-    if (k == 40) { return gen_match(g, s); }
-    if (k == 29) {
-        return gen_switch(g, s);
-    }
-    if (k == 9) { return gen_return(g, s); }
-    if (k == 10) {                       // break
-        if (get64(g + 80) == 0) {
-            g_fail(g, n_line(s), "break is not in any loop");
-        }
-        match_owner_leave(g, get64(g + 80));
-        emit_jump(g, get64(get64(g + 72) + (get64(g + 80) - 1) * 16 + 8));
-        return 0;
-    }
-    if (k == 11) {                       // continue
-        // What a switch pushes on the stack is a -1 sentinel (only a break target); continue skips it
-        // and lands on the nearest real loop.
-        var ci = get64(g + 80) - 1;
-        while (ci >= 0 && get64(get64(g + 72) + ci * 16) == 0 - 1) {
-            ci = ci - 1;
-        }
-        if (ci < 0) {
-            g_fail(g, n_line(s), "continue is not in any loop");
-        }
-        match_owner_leave(g, ci + 1);
-        emit_jump(g, get64(get64(g + 72) + ci * 16));
-        return 0;
-    }
-    if (k == 12) {                       // expression statement
-        let e = n_child(s);
-        if (n_kind(e) == 18) {
-            if (discard_syntax(g, e)) { return gen_discard_result(g, e); }
-            let owner = owner_op(n_name(e), n_namelen(e));
-            if (owner == 8) { return gen_owner_release(g, e); }
-            if (owner == 13) { return gen_file_release(g, e, 0); }
-            let rt = call_ret_type(g, e);
-            if (is_enum(rt)) {
-                gen_enum(g, e, rt);
-            } else if (is_record(rt)) {
-                gen_record(g, e, rt);
-            } else if (tc_is_slice(rt)) {
-                gen_slice_operand(g, e, n_line(e), tc_elem_width(rt));
-            } else {
-                gen_call(g, e, 0);
-            }
-        } else {
-            gen_expr(g, e);              // the result is discarded: the IR has no side effects
-        }
-        return 0;
-    }
-    g_fail(g, n_line(s), "Statement that cannot be lowered");
-    return 0;
+	// Keep validating dead statements, but start a separate IR block so
+	// optimizers never confuse their operations with a terminated live block.
+	if (is_record(get64(g + 216)) && terminated(g)) { emit_label(g, new_lab(g)); }
+	put64(g + 176, n_line(s));
+	let k = n_kind(s);
+	if (k == AST_DEFER) { return gen_defer(g, s); }
+	if (k == AST_TRY_BIND) { return gen_try_binding(g, s); }
+	if (k == 4) {                        // block: a new scope
+		scope_enter(g);
+		let saved = get64(g + 232);
+		if (get64(s + 48) != 0) {                    // unsafe { ... }
+			if (get64(g + 288)) {
+				g_fail(g, n_line(s), "unsafe blocks are not supported in generic functions");
+			}
+			put64(g + 232, 1);
+		}
+		gen_block_children(g, s);
+		put64(g + 232, saved);
+		scope_leave(g);
+		return 0;
+	}
+	if (k == 5) {
+		return gen_binding(g, s);
+	}
+	if (k == 6) {
+		return gen_assign(g, s);
+	}
+	if (k == 21) { return gen_index_store(g, s, n_kid(s, 1), n_line(s)); }
+	if (k == 25) {
+		return gen_member_store(g, n_kid(s, 0), s, n_kid(s, 1), n_line(s));
+	}
+	if (k == 32) {                       // a general lvalue chain: p.f[i] = v, a[i].f = v …
+		if (n_extra(s)) { return gen_compound_assign(g, s); }
+		let lhs = n_kid(s, 0);
+		let line = n_line(s);
+		let lk = n_kind(lhs);
+		if (lk == 24) {
+			return gen_member_store(g, n_kid(lhs, 0), lhs, n_kid(s, 1), line);
+		}
+		if (lk == 26) { return gen_index_store(g, lhs, n_kid(s, 1), line); }
+		if (lk == 15) {                  // fallback: a bare variable (normally goes through node 6)
+			let b = lookup(g, n_name(lhs), n_namelen(lhs), line);
+			reject_active_borrow(g, b, line);
+			if (is_borrow_binding(b)) {
+				g_fail(g, line, "a mutably borrowed record parameter cannot be reassigned; modify its fields");
+			}
+			if (get64(b + 32) <= 0) {
+				g_pre(g, line);
+				zcr_write_n(2, n_name(lhs), n_namelen(lhs));
+				zcr_eprint(" is a let binding and cannot be reassigned (use var to change ");
+				zcr_write_n(2, n_name(lhs), n_namelen(lhs));
+				g_done(" = ...）");
+			}
+			if (expr_frame_any(g, n_kid(s, 1)) != 0) { frame_mark(g, b); }
+			if (expr_content_any(g, n_kid(s, 1)) != 0) { frame_mark_content(g, b); }
+			if (tc_is_slice(get64(b + 40))) {
+				let pr = gen_slice_as(g, n_kid(s, 1), line, get64(b + 40));
+				emit_copy(g, get64(b + 24), vp_a(pr));
+				emit_copy(g, get64(b + 56), vp_b(pr));
+				return 0;
+			}
+			check_array_source(g, line, get64(b + 40), n_kid(s, 1));
+			let v = narrow_int(g, get64(b + 40), gen_expr(g, n_kid(s, 1)));
+			emit_copy(g, get64(b + 24), v);
+			return 0;
+		}
+		g_fail(g, line, "Unassignable lvalue");
+	}
+	if (k == 7) {
+		return gen_if(g, s);
+	}
+	if (k == AST_WHILE_LET) { frame_scan_loop(g, s); return gen_while_let(g, s); }
+	if (k == 8) {
+		frame_scan_loop(g, s);
+		return gen_while(g, s);
+	}
+	if (k == 27) {
+		frame_scan_loop(g, s);
+		return gen_for(g, s);
+	}
+	if (k == AST_FOR_RANGE) {
+		frame_scan_loop(g, s);
+		return gen_for_range(g, s);
+	}
+	if (k == 40) { return gen_match(g, s); }
+	if (k == 29) {
+		return gen_switch(g, s);
+	}
+	if (k == 9) { return gen_return(g, s); }
+	if (k == 10) {                       // break
+		if (get64(g + 80) == 0) {
+			g_fail(g, n_line(s), "break is not in any loop");
+		}
+		match_owner_leave(g, get64(g + 80));
+		emit_jump(g, get64(get64(g + 72) + (get64(g + 80) - 1) * 16 + 8));
+		return 0;
+	}
+	if (k == 11) {                       // continue
+		// What a switch pushes on the stack is a -1 sentinel (only a break target); continue skips it
+		// and lands on the nearest real loop.
+		var ci = get64(g + 80) - 1;
+		while (ci >= 0 && get64(get64(g + 72) + ci * 16) == 0 - 1) {
+			ci = ci - 1;
+		}
+		if (ci < 0) {
+			g_fail(g, n_line(s), "continue is not in any loop");
+		}
+		match_owner_leave(g, ci + 1);
+		emit_jump(g, get64(get64(g + 72) + ci * 16));
+		return 0;
+	}
+	if (k == 12) {                       // expression statement
+		let e = n_child(s);
+		if (n_kind(e) == 18) {
+			if (discard_syntax(g, e)) { return gen_discard_result(g, e); }
+			let owner = owner_op(n_name(e), n_namelen(e));
+			if (owner == 8) { return gen_owner_release(g, e); }
+			if (owner == 13) { return gen_file_release(g, e, 0); }
+			let rt = call_ret_type(g, e);
+			if (is_enum(rt)) {
+				gen_enum(g, e, rt);
+			} else if (is_record(rt)) {
+				gen_record(g, e, rt);
+			} else if (tc_is_slice(rt)) {
+				gen_slice_operand(g, e, n_line(e), tc_elem_width(rt));
+			} else {
+				gen_call(g, e, 0);
+			}
+		} else {
+			gen_expr(g, e);              // the result is discarded: the IR has no side effects
+		}
+		return 0;
+	}
+	g_fail(g, n_line(s), "Statement that cannot be lowered");
+	return 0;
 }
-
 // ---------------------------------------------------------------------------
 // Functions and the program
 // ---------------------------------------------------------------------------
-
 fn gen_return(g, s) {
     let c = n_child(s);
     let rt = get64(g + 216);
@@ -5867,7 +5447,6 @@ fn gen_return(g, s) {
     route_return(g, narrow_int(g, rt, gen_expr(g, c)));
     return 0;
 }
-
 fn fn_has_text_param(fnode) {
     var pn = n_child(fnode);
     while (pn != 0) {
@@ -5876,7 +5455,6 @@ fn fn_has_text_param(fnode) {
     }
     return 0;
 }
-
 fn gen_concrete_fn(g, sig) {
     let value_mark = get64(g + 152);
     let fnode = get64(sig + 48);
@@ -5897,7 +5475,6 @@ fn gen_concrete_fn(g, sig) {
     put64(GSB(g), 0);                    // sb[0] = 0 (written into the array, not over the array pointer)
     put64(g + 80, 0);                    // nloop
     zcr_memset(get64(g + 32), 0, OWNED_BYTES);   // clear the claimed bitmap
-
     let rt = fn_ret(fnode);
     if (rt == LANG_F64) { fp_enable(g, n_line(fnode)); }
     if (rt == LANG_F32) { fp32_enable(g, n_line(fnode)); }
@@ -5948,7 +5525,6 @@ fn gen_concrete_fn(g, sig) {
         }
         pn = n_sib(pn);
     }
-
     // The top of the function body is in the same scope as the parameters, so gen_stmt(block) is not used here.
     let blk = n_blob(fnode);
     var s = n_child(blk);
@@ -5956,7 +5532,6 @@ fn gen_concrete_fn(g, sig) {
         gen_stmt(g, s);
         s = n_sib(s);
     }
-
     if (rt == LANG_F64 && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "f64 function may not fall through");
     }
@@ -5972,7 +5547,6 @@ fn gen_concrete_fn(g, sig) {
     if (get64(g + 288) && generic_flow(blk) != FLOW_RETURN) {
         g_fail(g, n_line(fnode), "a generic function must return a value on all paths");
     }
-
     // Every function has to end with a ret. Otherwise "the function ran off the end" would be legal in the IR,
     // and the interpreter and the three backends would each have to invent a fallback behaviour.
     if (terminated(g) == 0) {
@@ -5998,12 +5572,6 @@ fn gen_concrete_fn(g, sig) {
     put64(g + 232, 0);                   // end of the function, back to the safe context
     return 0;
 }
-
-// The signature rule of safe mode: a safe function cannot have raw pointer/array parameters.
-//
-// Otherwise a safe caller could disguise an integer as *T with `take(5)` — with the argument types unchecked,
-// that is a hole in the safe boundary. The hole is plugged at the signature: for a raw pointer declare an unsafe fn,
-// and safe code calling it naturally enters unsafe; a safe function uses []T.
 fn borrow_check_decl(g, f) {
     var input = 0;
     var pn = n_child(f);
@@ -6033,7 +5601,6 @@ fn borrow_check_decl(g, f) {
     }
     return 0;
 }
-
 fn safe_check_params(g, f) {
     if (tc_arr_len(fn_ret(f)) != 0) {
         g_fail(g, n_line(f), "cannot return fixed array ownership; use a view");
@@ -6059,7 +5626,6 @@ fn safe_check_params(g, f) {
     }
     return 0;
 }
-
 // A C import participates in ordinary signature, arity and duplicate checks,
 // but never becomes a definition. The whitelist is exact, including in unsafe.
 fn c_check_decl(g, f) {
@@ -6090,7 +5656,6 @@ fn c_check_decl(g, f) {
         param = n_sib(param);
     }
 }
-
 // A method-call node already stores the receiver as its first child, so it
 // lowers to the same direct call node as name(receiver, args...). Resolve the
 // target and check arity once for every parsed node before lowering starts.
@@ -6105,7 +5670,6 @@ fn method_arity_error(g, line, p, nl, want, got) i64 {
     g_done(" were provided");
     return 0;
 }
-
 fn method_no_receiver(g, line, p, nl) i64 {
     g_pre(g, line);
     zcr_eprint("function ");
@@ -6113,7 +5677,6 @@ fn method_no_receiver(g, line, p, nl) i64 {
     g_done(" takes no parameters and cannot be called as a method");
     return 0;
 }
-
 fn resolve_method_node(g, n) {
     let p = n_name(n);
     let nl = n_namelen(n);
@@ -6135,7 +5698,6 @@ fn resolve_method_node(g, n) {
     put64(n, 18);
     return 0;
 }
-
 fn resolve_methods(g, n) {
     if (n == 0) { return 0; }
     if (n_kind(n) == AST_METHOD) { resolve_method_node(g, n); }
@@ -6152,7 +5714,6 @@ fn resolve_methods(g, n) {
     }
     return 0;
 }
-
 fn gen_program(g, prog) {
     var signatures = 0;
     var decl = n_child(prog);
@@ -6173,7 +5734,6 @@ fn gen_program(g, prog) {
     put64(g + 112, slots - 1);
     put64(g + 208, prog);
     layout_structs(g, prog);             // the field offsets/sizes are computed first, the function bodies need them
-
     // The first pass: the function signatures. They all have to be collected — a function body may call a function defined later.
     var f = n_child(prog);
     while (f != 0) {
@@ -6209,17 +5769,14 @@ fn gen_program(g, prog) {
         }
         f = n_sib(f);
     }
-
     if (c_abi(GH(g)) && c_exports(GH(g)) == 0) {
         g_fail(g, n_line(n_child(prog)), "C ABI requires at least one export");
     }
-
     // Method syntax is static call sugar: resolve each receiver.name(args...)
     // against the signature table (or builtin table) and turn it into the
     // ordinary call node name(receiver, args...). This happens after all
     // signatures are collected and before any body or constant is lowered.
     resolve_methods(g, prog);
-
     // The second pass: the constants, in order of appearance. They may only reference constants **defined before** them — so a forward
     // reference and a circular reference land on the same diagnostic, with no separate cycle detection needed.
     f = n_child(prog);
@@ -6229,7 +5786,6 @@ fn gen_program(g, prog) {
         }
         f = n_sib(f);
     }
-
     // The third pass: global initializers and signature bounds can use all
     // constants. Resolve lengths before any caller sees the signature,
     // preserving the independent unsafe bit.
@@ -6247,7 +5803,6 @@ fn gen_program(g, prog) {
         }
         f = n_sib(f);
     }
-
     validate_templates(g);
     // Append an instance before lowering its body so recursive calls reuse
     // the same signature. C imports have signatures but never bodies.
@@ -6263,20 +5818,6 @@ fn gen_program(g, prog) {
     fn_meta_free(get64(g + 264), (get64(g + 112) + 1) * 8);
     return 0;
 }
-
-// ---------------------------------------------------------------------------
-// The frontend pipeline: source → IR (the module stays in h)
-//
-// The shell (gen.zcr) and the driver (main.zcr) share this part. It was pulled out of main because
-// a file can only have one main, and the driver has to include the same lowering pass.
-//
-// The token mapping and AST storage are released here. The lowering scope table is local.
-// All these buffers become invalid on return. That is safe: the Module after lowering only points into h's arena
-// (the string pool, the instruction records and the data segment are all halloc'd), and no longer references these temporary tables.
-// This invariant is guarded by the full-chain differential comparison in tests/driver.sh — once it is broken, print_module
-// immediately spits out garbage.
-//
-// map is the line number map of the include expansion (0 = single file); each of the three layers keeps its own copy for its own fail.
 fn cc_front(h, src, n, file, map, safe, measure) {
     // The lexer state (the layout is in lex.zcr)
     let lh = alloc(128);
@@ -6290,7 +5831,6 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(lh + 72, alloc(BLOB_MAX));     // aggregate decoded-string budget, enforced by lex()
     put64(lh + 80, map);
     lex(lh);
-
     // The parser state (the layout is in parser.zcr)
     let p = alloc(AST_CONTEXT_BYTES);
     put64(p + 0, get64(lh + 56));
@@ -6300,12 +5840,10 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     ast_init_growing(p);
     put64(p + 64, alloc(STRUCT_TAB));
     put64(p + 56, map);
-
     if (map != 0 && get64(map + 40) != 0) {
         mod_resolve(h, p, map);
     }
     let prog = parse_program(p, c_abi(h) != 0);
-
     // The lowering state (the layout is at the top of this file)
     let g = alloc(CODEGEN_STATE_BYTES);             // +216 return type; +224 safe mode; +232 unsafe context
     put64(g + 0, h);
@@ -6341,7 +5879,6 @@ fn cc_front(h, src, n, file, map, safe, measure) {
     put64(g + 288, 0);
     put64(g + 296, 0);
     put64(g + BORROW_ENTRY, 0);
-
     gen_program(g, prog);
     // Measure on the real lowering path, after every label has been reserved.
     // Do not print partial results if any earlier capacity/semantic check failed.

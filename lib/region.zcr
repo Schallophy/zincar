@@ -64,33 +64,46 @@ fn region_alloc(r: []mut u8, n: i64) []mut u8 {
     return r[start..end];
 }
 
-fn region_used(r: []mut u8) i64 {
-    if (len(r) < REGION_HDR) {
-        return region_fail_i64();
-    }
+// Validate the header against the actual slice extent before exposing or
+// updating it. Corrupted headers trap instead of producing wrapped counts.
+fn region_ok(r: []mut u8) i64 {
+    if (len(r) < REGION_HDR) { return 0; }
+    var used = 0;
+    var cap = 0;
     unsafe {
-        return get64(ptr(r));
+        used = get64(ptr(r));
+        cap = get64(ptr(r) + 8);
     }
+    if (used < 0 || cap < used || cap > len(r) - REGION_HDR) { return 0; }
+    return 1;
+}
+
+fn region_used(r: []mut u8) i64 {
+    if (region_ok(r) == 0) { return region_fail_i64(); }
+    unsafe { return get64(ptr(r)); }
     return 0;
 }
 
 fn region_capacity(r: []mut u8) i64 {
-    if (len(r) < REGION_HDR) {
-        return region_fail_i64();
-    }
-    unsafe {
-        return get64(ptr(r) + 8);
-    }
+    if (region_ok(r) == 0) { return region_fail_i64(); }
+    unsafe { return get64(ptr(r) + 8); }
     return 0;
 }
 
 fn region_remaining(r: []mut u8) i64 {
-    return region_capacity(r) - region_used(r);
+    if (region_ok(r) == 0) { return region_fail_i64(); }
+    var used = 0;
+    var cap = 0;
+    unsafe {
+        used = get64(ptr(r));
+        cap = get64(ptr(r) + 8);
+    }
+    return cap - used;
 }
 
 // Reclaim all the data. Old slices are not invalidated; using one after reset is an alias.
 fn region_reset(r: []mut u8) {
-    if (len(r) < REGION_HDR) {
+    if (region_ok(r) == 0) {
         let z = region_fail_i64();
         return;
     }

@@ -775,6 +775,16 @@ fn main(hp, sp) i64 {
         "fn leak() []u8 {\n    var a: []u8 = 0;\n    unsafe { a = alloc(4); }\n    return a[0..2];\n}\nfn main() i64 { return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "reject_return_assigned", "points into this function's own alloc",
         "fn leak(s: []u8) []u8 {\n    var t = s;\n    unsafe { t = alloc(4); }\n    return t;\n}\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_loop_carried", "points into this function's own alloc",
+        "fn leak() *u8 { var x: *u8 = 0; var y: *u8 = 0; var i = 0; while (i < 2) { y = x; unsafe { x = alloc(8); } i = i + 1; } return y; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_loop_global", "storing an address from this function's own alloc",
+        "var g = 0;\nfn leak() { var x = 0; var i = 0; while (i < 2) { g = x; unsafe { x = alloc(8); } i = i + 1; } }\nfn main() i64 { leak(); return g; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_array_element_escape", "points into this function's own alloc",
+        "fn leak() str { var a: [1]str = [\"ok\"]; unsafe { var b: [4]u8 = []; a[0] = ptr(b); } return a[0]; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_array_loop_escape", "points into this function's own alloc",
+        "fn leak() i64 { var a: [1]i64 = [0]; var x = 0; var i = 0; while (i < 2) { a[0] = x; unsafe { x = alloc(8); } i = i + 1; } return a[0]; }\nfn main() i64 { return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "reject_field_escape", "points into this function's own alloc",
+        "struct S { n: i64 }\nfn leak() i64 { var p: *S = 0; var x = 0; unsafe { p = alloc(sizeof(S)); var b: [4]u8 = []; p.n = ptr(b); x = p.n; } return x; }\nfn main() i64 { return 0; }\n");
     {
         let sp_src = alloc(1024);
         tst_path(sp_src, scratch, "slice_param.zcr");

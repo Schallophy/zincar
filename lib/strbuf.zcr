@@ -111,7 +111,7 @@ fn strbuf_append(b: []mut u8, s: str) {
         cur = get64(ptr(b) + 0);
         cap = get64(ptr(b) + 8);
     }
-    if (cur < 0 || n < 0 || cur + n + 1 > cap) {
+    if (cur < 0 || n < 0 || n > cap - cur - 1) {
         let z = strbuf_fail();
         return;
     }
@@ -210,6 +210,11 @@ fn strbuf_finish(b: []mut u8) str {
         return 0;
     }
     unsafe {
+        let n = get64(ptr(b));
+        if (get8(ptr(b) + STRBUF_HDR + n) != 0) {
+            let z = strbuf_fail();
+            return 0;
+        }
         let s: str = ptr(b) + STRBUF_HDR;
         return s;
     }
