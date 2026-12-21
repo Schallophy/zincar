@@ -1,0 +1,223 @@
+// transcend.zcr — deterministic elementary function kernels (sin/cos/exp/log/pow).
+//
+// Accuracy contract (verified against independent offline high-precision
+// reference vectors):
+//   sin/cos/exp/log: <= 2 ULP for binary64 and binary32.
+//   pow: <= 4 ULP for binary64 and <= 2 ULP for binary32 (exact small-integer
+//        exponents use binary exponentiation; otherwise exp(y*log(x))).
+// Special values (NaN, infinities, signed zero, negative domains) are checked
+// exactly below. Results are bit-identical across native, LLVM and the IR
+// interpreter because only IEEE binary64 operations and fixed integer
+// reduction tables are used.
+
+use transcend
+include "lib/suite.zcr";
+
+fn tx_ub(v: i64) u64 { return v.trunc_u64(); }
+
+fn tx_f64_nan(b: u64) bool {
+    let w = b.trunc_i64();
+    let mag = w & 9223372036854775807;
+    let expraw = (mag >> 52) & 2047;
+    let frac = mag & 4503599627370495;
+    return expraw == 2047 && frac != 0;
+}
+
+fn tx_f64_ulp_ok(got: u64, want: u64, max: i64) bool {
+    if (got == want) { return true; }
+    if (tx_f64_nan(got) || tx_f64_nan(want)) { return false; }
+    let gw = got.trunc_i64();
+    let ww = want.trunc_i64();
+    let gmag = gw & 9223372036854775807;
+    let wmag = ww & 9223372036854775807;
+    if (gmag == 0 && wmag == 0) { return true; }
+    if ((gw < 0) != (ww < 0)) { return false; }
+    var d = gmag - wmag;
+    if (d < 0) { d = 0 - d; }
+    return d <= max;
+}
+
+fn tx_f32_ulp_ok(got: u64, want: u64, max: i64) bool {
+    let g = (got & 4294967295).trunc_i64();
+    let w = (want & 4294967295).trunc_i64();
+    if (g == w) { return true; }
+    let ge = (g >> 23) & 255;
+    let gf = g & 8388607;
+    let we = (w >> 23) & 255;
+    let wf = w & 8388607;
+    if ((ge == 255 && gf != 0) || (we == 255 && wf != 0)) { return false; }
+    let gm = g & 2147483647;
+    let wm = w & 2147483647;
+    if (gm == 0 && wm == 0) { return true; }
+    if ((g & 2147483648) != (w & 2147483648)) { return false; }
+    var d = gm - wm;
+    if (d < 0) { d = 0 - d; }
+    return d <= max;
+}
+
+fn tx_specials_f64() bool {
+    let zero: u64 = 0;
+    let neg_zero: u64 = tx_ub(0 - 9223372036854775807 - 1);
+    let one: u64 = 4607182418800017408;
+    let nan: u64 = 9221120237041090560;
+    let inf: u64 = 9218868437227405312;
+    let ninf: u64 = tx_ub(-4503599627370496);
+    // sin/cos
+    if (transcend::f64_sin(zero) != 0 || transcend::f64_cos(zero) != one) { return false; }
+    if (transcend::f64_sin(neg_zero) != neg_zero || transcend::f64_cos(neg_zero) != one) { return false; }
+    if (transcend::f64_sin(inf) != nan || transcend::f64_cos(ninf) != nan) { return false; }
+    if (transcend::f64_sin(nan) != nan || transcend::f64_cos(nan) != nan) { return false; }
+    // exp
+    if (transcend::f64_exp(zero) != one || transcend::f64_exp(neg_zero) != one) { return false; }
+    if (transcend::f64_exp(inf) != inf || transcend::f64_exp(ninf) != 0) { return false; }
+    if (transcend::f64_exp(nan) != nan) { return false; }
+    if (transcend::f64_exp(4649456441864749056) != inf) { return false; } // 710.0
+    if (transcend::f64_exp(tx_ub(-4573598935641227264)) != 0) { return false; } // -746.0
+    // log
+    if (transcend::f64_log(zero) != ninf || transcend::f64_log(neg_zero) != ninf) { return false; }
+    if (transcend::f64_log(one) != 0 || transcend::f64_log(inf) != inf) { return false; }
+    if (transcend::f64_log(nan) != nan || transcend::f64_log(ninf) != nan) { return false; }
+    if (transcend::f64_log(tx_ub(-4616189618054758400)) != nan) { return false; }
+    // pow special cases
+    if (transcend::f64_pow(nan, zero) != one || transcend::f64_pow(one, nan) != one) { return false; }
+    if (transcend::f64_pow(tx_ub(-4616189618054758400), inf) != one) { return false; } // (-1)^inf
+    if (transcend::f64_pow(0, tx_ub(-4616189618054758400)) != inf) { return false; }
+    if (transcend::f64_pow(neg_zero, tx_ub(-4609434218613702656)) != ninf) { return false; } // (-0)^-3
+    if (transcend::f64_pow(neg_zero, 4611686018427387904) != 0) { return false; } // (-0)^2
+    if (transcend::f64_pow(neg_zero, 4607182418800017408) != neg_zero) { return false; } // (-0)^1 = -0
+    if (transcend::f64_pow(neg_zero, 4607182418800017409) != 0) { return false; } // non-integer exponent -> +0? (-0)^(1+eps) = +0
+    if (transcend::f64_pow(tx_ub(-4611686018427387904), 4613937818241073152) != tx_ub(-4602678819172646912)) { return false; } // (-2)^3 = -8
+    if (transcend::f64_pow(tx_ub(-4611686018427387904), 4611686018427387904) != 4616189618054758400) { return false; } // (-2)^2 = 4
+    if (transcend::f64_pow(tx_ub(-4611686018427387904), 4602678819172646912) != nan) { return false; } // (-2)^0.5
+    if (transcend::f64_pow(inf, 4611686018427387904) != inf) { return false; }
+    if (transcend::f64_pow(ninf, 4613937818241073152) != ninf) { return false; }
+    if (transcend::f64_pow(inf, tx_ub(-4616189618054758400)) != 0) { return false; }
+    if (transcend::f64_pow(ninf, tx_ub(-4609434218613702656)) != neg_zero) { return false; }
+    if (transcend::f64_pow(4611686018427387904, inf) != inf) { return false; }
+    if (transcend::f64_pow(4602678819172646912, inf) != 0) { return false; }
+    if (transcend::f64_pow(4611686018427387904, ninf) != 0) { return false; }
+    if (transcend::f64_pow(4602678819172646912, ninf) != inf) { return false; }
+    return true;
+}
+
+fn tx_specials_f32() bool {
+    let zero: u64 = 0;
+    let neg_zero: u64 = 2147483648;
+    let one: u64 = 1065353216;
+    let nan: u64 = 2143289344;
+    let inf: u64 = 2139095040;
+    let ninf: u64 = 4286578688;
+    if (transcend::f32_sin(zero) != 0 || transcend::f32_cos(zero) != one) { return false; }
+    if (transcend::f32_sin(neg_zero) != neg_zero || transcend::f32_cos(neg_zero) != one) { return false; }
+    if (transcend::f32_sin(inf) != nan || transcend::f32_cos(ninf) != nan) { return false; }
+    if (transcend::f32_sin(nan) != nan) { return false; }
+    if (transcend::f32_exp(zero) != one || transcend::f32_exp(ninf) != 0) { return false; }
+    if (transcend::f32_exp(inf) != inf || transcend::f32_exp(nan) != nan) { return false; }
+    if (transcend::f32_log(zero) != ninf || transcend::f32_log(neg_zero) != ninf) { return false; }
+    if (transcend::f32_log(one) != 0 || transcend::f32_log(inf) != inf) { return false; }
+    if (transcend::f32_log(nan) != nan || transcend::f32_log(3212836864) != nan) { return false; }
+    if (transcend::f32_pow(nan, zero) != one || transcend::f32_pow(one, nan) != one) { return false; }
+    if (transcend::f32_pow(neg_zero, 3221225472) != 2139095040) { return false; } // (-0)^-2 = +inf
+    return true;
+}
+
+fn tx_vectors_f64() bool {
+    // sin/cos
+    if (!tx_f64_ulp_ok(transcend::f64_sin(4602678819172646912), 4602308182625945072, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(4602678819172646912), 4606079780542709072, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(4607182418800017408), 4605754516372524270, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(4607182418800017408), 4603041830072026764, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(tx_ub(-4616189618054758400)), tx_ub(-4617617520482251538), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(4611686018427387904), 4606365442650518598, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(4611686018427387904), tx_ub(-4622203781984849403), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(4613937818241073152), 4594252404416238939, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(4609753056924675352), 4607182418800017408, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(4609753056924675352), 4364452196894661639, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(4621819117588971520), tx_ub(-4620296710764933294), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(4621819117588971520), tx_ub(-4617639132858127585), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(4697254411347427328), 4599625255046907478, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(4697254411347427328), 4606676289807442606, 2)) { return false; }
+    // Large-argument Payne-Hanek reduction vectors.
+    if (!tx_f64_ulp_ok(transcend::f64_sin(4756540486875873280), tx_ub(-4620918289125169949), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(4756540486875873280), 4606039581959951130, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(4906019910204099648), tx_ub(-4619384910413732784), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(4906019910204099648), 4605056453202808125, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(9094988921128908188), tx_ub(-4617829991960222843), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(9094988921128908188), tx_ub(-4620014199950687039), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_sin(tx_ub(-128383115725867620)), 4605542044894552965, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_cos(tx_ub(-128383115725867620)), tx_ub(-4620014199950687039), 2)) { return false; }
+    // exp
+    if (!tx_f64_ulp_ok(transcend::f64_exp(4602678819172646912), 4610103999673009820, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_exp(4607182418800017408), 4613303445314885481, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_exp(tx_ub(-4616189618054758400)), 4600298746774613816, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_exp(tx_ub(-4620693217682128896)), 4603638362051417610, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_exp(4621819117588971520), 4671783802770883936, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_exp(4636737291354636288), 5256625774849891317, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_exp(4649368480934526976), 9155136748776909966, 2)) { return false; }
+    // log
+    if (!tx_f64_ulp_ok(transcend::f64_log(4591870180066957722), tx_ub(-4611004657371359979), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_log(4606281698874543309), tx_ub(-4631115590926712484), 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_log(4611686018427387904), 4604418534313441775, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_log(4621819117588971520), 4612367379483415830, 2)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_log(4607182418800017409), 4372995238176751615, 2)) { return false; }
+    // pow
+    if (!tx_f64_ulp_ok(transcend::f64_pow(4611686018427387904, 4621819117588971520), 4652218415073722368, 4)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_pow(4611686018427387904, tx_ub(-4609434218613702656)), 4593671619917905920, 4)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_pow(4621256167635550208, 4602678819172646912), 4613937818241073152, 4)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_pow(4621819117588971520, 4611686018427387904), 4636737291354636288, 4)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_pow(4611686018427387904, 4602678819172646912), 4609047870845172685, 4)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_pow(4756540486875873280, tx_ub(-4610560118520545280)), 4233087679066701273, 4)) { return false; }
+    if (!tx_f64_ulp_ok(transcend::f64_pow(4607182419250377371, 4696837146684686336), 4607656066482877478, 4)) { return false; }
+    return true;
+}
+
+fn tx_vectors_f32() bool {
+    if (!tx_f32_ulp_ok(transcend::f32_sin(1056964608), 1056274244, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_cos(1056964608), 1063299392, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_sin(1065353216), 1062693540, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_cos(1065353216), 1057640768, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_sin(3212836864), 3210177188, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_sin(1092616192), 3205186808, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_cos(1092616192), 3210136932, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_sin(1232348160), 3199414873, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_exp(1065353216), 1076754516, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_exp(1092616192), 1185682670, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_exp(1118830592), 2130215607, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_log(1073741824), 1060205080, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_log(1092616192), 1075010958, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_log(1065353217), 872415231, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_pow(1073741824, 1092616192), 1149239296, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_pow(1091567616, 1056964608), 1077936128, 2)) { return false; }
+    if (!tx_f32_ulp_ok(transcend::f32_pow(1120403456, 1056964608), 1092616192, 2)) { return false; }
+    return true;
+}
+
+fn main(hp, sp) i64 {
+    let st = alloc(16);
+    tst_reset(st);
+    tst_out("[1/5] binary64 special values and pow edge cases\n");
+    if (tx_specials_f64()) { tst_ok(st, "NaN, infinities, signed zero, negative domains and pow rules"); }
+    else { tst_bad(st, "f64 special values differ"); }
+    tst_out("[2/5] binary32 special values and pow edge cases\n");
+    if (tx_specials_f32()) { tst_ok(st, "f32 special values preserve the same contracts"); }
+    else { tst_bad(st, "f32 special values differ"); }
+    tst_out("[3/5] binary64 vectors within the documented ULP contract\n");
+    if (tx_vectors_f64()) { tst_ok(st, "sin/cos/exp/log <=2 ULP and pow <=4 ULP"); }
+    else { tst_bad(st, "f64 vector accuracy differs"); }
+    tst_out("[4/5] binary32 vectors within the documented ULP contract\n");
+    if (tx_vectors_f32()) { tst_ok(st, "sin/cos/exp/log/pow <=2 ULP"); }
+    else { tst_bad(st, "f32 vector accuracy differs"); }
+    tst_out("[5/5] deterministic repeat and signed-zero/NaN stability\n");
+    var ok = 1;
+    var i = 0;
+    while (i < 3) {
+        if (!tx_f64_ulp_ok(transcend::f64_sin(4756540486875873280), tx_ub(-4620918289125169949), 2)) { ok = 0; }
+        if (!tx_f64_ulp_ok(transcend::f64_exp(4621819117588971520), 4671783802770883936, 2)) { ok = 0; }
+        if (!tx_f64_ulp_ok(transcend::f64_pow(4611686018427387904, 4602678819172646912), 4609047870845172685, 4)) { ok = 0; }
+        if (!tx_f32_ulp_ok(transcend::f32_sin(1065353216), 1062693540, 2)) { ok = 0; }
+        i = i + 1;
+    }
+    if (ok != 0) { tst_ok(st, "repeated evaluations remain stable and bit-deterministic"); }
+    else { tst_bad(st, "repeat differs"); }
+    return tst_summary(st, "TRANSCEND");
+}

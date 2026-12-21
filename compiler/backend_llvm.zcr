@@ -2309,6 +2309,60 @@ fn ll_sys_realtime(g, h, x) {
     return 0;
 }
 
+fn ll_win_fail(name) {
+    zcr_eprint("Backend error: LLVM standalone Windows does not support syscall ");
+    zcr_eprint(name);
+    zcr_eprintln("");
+    zcr_exit(1);
+    return 0;
+}
+
+fn ll_win_call(g, x, ap, nm, n, tail) {
+    var a0 = 0 - 1;
+    var a1 = 0 - 1;
+    var a2 = 0 - 1;
+    if (n > 0) { a0 = ll_op(g, ap, 0); }
+    if (n > 1) { a1 = ll_op(g, ap + 16, 0); }
+    if (n > 2) { a2 = ll_op(g, ap + 32, 0); }
+    let r = ll_new(g);
+    bo_num(g, "  %v", r);
+    bo(g, " = call i64 @"); bo(g, nm); bo(g, "(");
+    if (n > 0) { bo(g, "i64 "); ll_val(g, ap, 0, a0); }
+    if (n > 1) { bo(g, ", i64 "); ll_val(g, ap + 16, 0, a1); }
+    if (n > 2) { bo(g, ", i64 "); ll_val(g, ap + 32, 0, a2); }
+    if (zcr_strlen(tail) != 0) { bo(g, ", "); bo(g, tail); }
+    bo(g, ")\n");
+    if (i_dst(x) >= 0) { ll_st(g, i_dst(x), r); }
+    return 0;
+}
+
+fn ll_win_helpers(g) {
+    bo(g, "define internal i64 @__zcrw_io(i64 %fd, i64 %buf, i64 %n, i1 %wr) {\n  %neg = icmp slt i64 %fd, 0\n  br i1 %neg, label %badfd, label %chk\nbadfd:\n  ret i64 -9\nchk:\n  %big = icmp ugt i64 %n, 4294967295\n  br i1 %big, label %badn, label %go\nbadn:\n  ret i64 -22\ngo:\n  %le2 = icmp sle i64 %fd, 2\n  %ctl = sub i64 -10, %fd\n  %ctl32 = trunc i64 %ctl to i32\n  %std = call ptr @GetStdHandle(i32 %ctl32)\n  %hp = inttoptr i64 %fd to ptr\n  %h = select i1 %le2, ptr %std, ptr %hp\n  %bp = inttoptr i64 %buf to ptr\n  %n32 = trunc i64 %n to i32\n  %cnt = alloca i32\n  store i32 0, ptr %cnt\n  br i1 %wr, label %dw, label %dr\ndw:\n  %ow = call i32 @WriteFile(ptr %h, ptr %bp, i32 %n32, ptr %cnt, ptr null)\n  %gw = icmp ne i32 %ow, 0\n  %cw = load i32, ptr %cnt\n  %cw64 = zext i32 %cw to i64\n  %rw = select i1 %gw, i64 %cw64, i64 -5\n  ret i64 %rw\ndr:\n  %orr = call i32 @ReadFile(ptr %h, ptr %bp, i32 %n32, ptr %cnt, ptr null)\n  %gr = icmp ne i32 %orr, 0\n  br i1 %gr, label %rok, label %rerr\nrok:\n  %cr = load i32, ptr %cnt\n  %cr64 = zext i32 %cr to i64\n  ret i64 %cr64\nrerr:\n  %err = call i32 @GetLastError()\n  %eof = icmp eq i32 %err, 109\n  %rr = select i1 %eof, i64 0, i64 -5\n  ret i64 %rr\n}\n");
+    bo(g, "define internal i64 @__zcrw_open(i64 %p, i64 %m, i32 %c) {\n  %pb = icmp eq i64 %p, 0\n  br i1 %pb, label %badp, label %conv\nbadp:\n  ret i64 -22\nconv:\n  %buf = alloca [32768 x i16], align 2\n  %src = inttoptr i64 %p to ptr\n  %w = call i32 @MultiByteToWideChar(i32 65001, i32 0, ptr %src, i32 -1, ptr %buf, i32 32768)\n  %wn = icmp sgt i32 %w, 0\n  br i1 %wn, label %okc, label %badc\nbadc:\n  ret i64 -5\nokc:\n  %e0 = icmp eq i64 %m, 0\n  %e1 = icmp eq i64 %m, 1\n  %cr = icmp ne i32 %c, 0\n  %base = select i1 %cr, i32 1073741824, i32 -1073741824\n  %m1 = select i1 %e1, i32 1073741824, i32 %base\n  %acc = select i1 %e0, i32 -2147483648, i32 %m1\n  %disp = select i1 %cr, i32 2, i32 3\n  %h = call ptr @CreateFileW(ptr %buf, i32 %acc, i32 7, ptr null, i32 %disp, i32 128, ptr null)\n  %hi = ptrtoint ptr %h to i64\n  %good = icmp ne i64 %hi, -1\n  br i1 %good, label %ok, label %fail\nok:\n  ret i64 %hi\nfail:\n  %err = call i32 @GetLastError()\n  %e2 = icmp eq i32 %err, 2\n  %e3 = icmp eq i32 %err, 3\n  %miss = or i1 %e2, %e3\n  %e5 = icmp eq i32 %err, 5\n  %e80 = icmp eq i32 %err, 80\n  %e183 = icmp eq i32 %err, 183\n  %ex = or i1 %e80, %e183\n  %r1 = select i1 %ex, i64 -17, i64 -5\n  %r2 = select i1 %e5, i64 -13, i64 %r1\n  %r3 = select i1 %miss, i64 -2, i64 %r2\n  ret i64 %r3\n}\n");
+    bo(g, "define internal i64 @__zcrw_close(i64 %fd) {\n  %neg = icmp slt i64 %fd, 0\n  br i1 %neg, label %bad, label %chk\nbad:\n  ret i64 -9\nchk:\n  %std = icmp sle i64 %fd, 2\n  br i1 %std, label %zero, label %go\nzero:\n  ret i64 0\ngo:\n  %h = inttoptr i64 %fd to ptr\n  %ok = call i32 @CloseHandle(ptr %h)\n  %good = icmp ne i32 %ok, 0\n  %r = select i1 %good, i64 0, i64 -5\n  ret i64 %r\n}\n");
+    bo(g, "define internal i64 @__zcrw_exit(i64 %c) {\n  %c32 = trunc i64 %c to i32\n  call void @ExitProcess(i32 %c32)\n  ret i64 0\n}\n");
+    bo(g, "define internal i64 @__zcrw_pid() {\n  %r = call i32 @GetCurrentProcessId()\n  %z = zext i32 %r to i64\n  ret i64 %z\n}\n");
+    bo(g, "define internal i64 @__zcrw_alloc(i64 %sz) {\n  %bad = icmp sle i64 %sz, 0\n  br i1 %bad, label %ret22, label %go\nret22:\n  ret i64 -22\ngo:\n  %p = call ptr @VirtualAlloc(ptr null, i64 %sz, i32 12288, i32 4)\n  %nz = icmp ne ptr %p, null\n  %v = ptrtoint ptr %p to i64\n  %r = select i1 %nz, i64 %v, i64 -12\n  ret i64 %r\n}\n");
+    bo(g, "define internal i64 @__zcrw_free(i64 %p) {\n  %z = icmp eq i64 %p, 0\n  br i1 %z, label %ret22, label %go\nret22:\n  ret i64 -22\ngo:\n  %q = inttoptr i64 %p to ptr\n  %ok = call i32 @VirtualFree(ptr %q, i64 0, i32 32768)\n  %good = icmp ne i32 %ok, 0\n  %r = select i1 %good, i64 0, i64 -22\n  ret i64 %r\n}\n\n");
+    return 0;
+}
+
+fn ll_sys_win(g, h, x) {
+    let nm = sdata(i_f1(x));
+    let ap = i_argp(x);
+    if (zcr_strcmp(nm, "write") == 0) { return ll_win_call(g, x, ap, "__zcrw_io", 3, "i1 true"); }
+    if (zcr_strcmp(nm, "read") == 0) { return ll_win_call(g, x, ap, "__zcrw_io", 3, "i1 false"); }
+    if (zcr_strcmp(nm, "open") == 0) { return ll_win_call(g, x, ap, "__zcrw_open", 2, "i32 0"); }
+    if (zcr_strcmp(nm, "create") == 0) { return ll_win_call(g, x, ap, "__zcrw_open", 2, "i32 1"); }
+    if (zcr_strcmp(nm, "close") == 0) { return ll_win_call(g, x, ap, "__zcrw_close", 1, ""); }
+    if (zcr_strcmp(nm, "exit") == 0) { return ll_win_call(g, x, ap, "__zcrw_exit", 1, ""); }
+    if (zcr_strcmp(nm, "getpid") == 0) { return ll_win_call(g, x, ap, "__zcrw_pid", 0, ""); }
+    if (zcr_strcmp(nm, "mem_alloc") == 0) { return ll_win_call(g, x, ap, "__zcrw_alloc", 1, ""); }
+    if (zcr_strcmp(nm, "mem_free") == 0) { return ll_win_call(g, x, ap, "__zcrw_free", 1, ""); }
+    ll_win_fail(nm);
+    return 0;
+}
+
 fn ll_sys(g, h, x) {
     if (local_tcp_sys(sdata(i_f1(x)))) {
         if (i_dst(x) >= 0) { ll_st_imm(g, i_dst(x), 0 - 38); }
@@ -2319,6 +2373,7 @@ fn ll_sys(g, h, x) {
         bo(g, "  call void @llvm.trap()\n");
         return 0;
     }
+    if (is_windows(h)) { return ll_sys_win(g, h, x); }
     if (zcr_strcmp(sdata(i_f1(x)), "mem_alloc") == 0) { return ll_sys_mem_alloc(g, h, x); }
     if (zcr_strcmp(sdata(i_f1(x)), "lock_open") == 0) { return ll_sys_lock_open(g, h, x); }
     if (zcr_strcmp(sdata(i_f1(x)), "monotonic_ns") == 0) { return ll_sys_monotonic_ns(g, h, x); }
@@ -2614,8 +2669,8 @@ fn ll_func(g, f) {
 
 fn ll_check(h) {
     let t = get64(h + 136);
-    if (t != TGT_ARM && t != TGT_MACOS && t != TGT_LINUX && !(is_windows(h) && c_abi(h))) {
-        ll_fail("LLVM backend supports only macos-aarch64, macos-x86_64 and linux-x86_64");
+    if (t != TGT_ARM && t != TGT_MACOS && t != TGT_LINUX && !is_windows(h)) {
+        ll_fail("LLVM backend supports only macos-aarch64, macos-x86_64, linux-x86_64 and windows-x86_64");
     }
     return 0;
 }
@@ -2732,6 +2787,21 @@ fn ll_emit_module(h) {
         ll_c_wrappers(g, h, 1);
         ll_c_wrappers(g, h, 0);
     } else {
+        if (is_windows(h)) {
+            bo(g, "declare void @llvm.trap()\n");
+            bo(g, "declare ptr @GetStdHandle(i32)\n");
+            bo(g, "declare i32 @WriteFile(ptr, ptr, i32, ptr, ptr)\n");
+            bo(g, "declare i32 @ReadFile(ptr, ptr, i32, ptr, ptr)\n");
+            bo(g, "declare i32 @CloseHandle(ptr)\n");
+            bo(g, "declare i32 @GetLastError()\n");
+            bo(g, "declare i32 @GetCurrentProcessId()\n");
+            bo(g, "declare ptr @VirtualAlloc(ptr, i64, i32, i32)\n");
+            bo(g, "declare i32 @VirtualFree(ptr, i64, i32)\n");
+            bo(g, "declare void @ExitProcess(i32)\n");
+            bo(g, "declare i32 @MultiByteToWideChar(i32, i32, ptr, i32, ptr, i32)\n");
+            bo(g, "declare ptr @CreateFileW(ptr, i32, i32, ptr, i32, i32, ptr)\n\n");
+            ll_win_helpers(g);
+        }
         bo_num(g, "@__zcr_heap = global [", LL_HEAP_BYTES);
         bo(g, " x i8] zeroinitializer\n\n");
     }

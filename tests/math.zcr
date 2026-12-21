@@ -1,0 +1,249 @@
+// math.zcr — deterministic bit-pattern math kernels (basic operations, sqrt, fma).
+
+use math
+include "lib/suite.zcr";
+
+fn mm_ub(v: i64) u64 { return v.trunc_u64(); }
+
+fn mm_basic_f64() bool {
+    let one: u64 = 4607182418800017408;
+    let two: u64 = 4611686018427387904;
+    let half: u64 = 4602678819172646912;
+    let neg_one: u64 = mm_ub(-4616189618054758400);
+    let nan: u64 = 9221120237041090560;
+    let inf: u64 = 9218868437227405312;
+    let ninf: u64 = mm_ub(-4503599627370496);
+    let neg_zero: u64 = mm_ub(0 - 9223372036854775807 - 1);
+    if (math::f64_abs(neg_one) != one || math::f64_abs(neg_zero) != 0) { return false; }
+    if (math::f64_abs(inf) != inf) { return false; }
+    if (math::f64_copysign(one, neg_one) != neg_one) { return false; }
+    if (math::f64_copysign(neg_one, half) != one) { return false; }
+    if (math::f64_copysign(one, neg_zero) != neg_one) { return false; }
+    // min/max NaN and signed-zero behavior.
+    if (math::f64_min(nan, one) != one || math::f64_min(one, nan) != one) { return false; }
+    if (math::f64_max(nan, one) != one || math::f64_max(one, nan) != one) { return false; }
+    if (math::f64_min(nan, nan) != nan || math::f64_max(nan, nan) != nan) { return false; }
+    if (math::f64_min(0, neg_zero) != neg_zero || math::f64_min(neg_zero, 0) != neg_zero) { return false; }
+    if (math::f64_max(neg_zero, 0) != 0 || math::f64_max(0, neg_zero) != 0) { return false; }
+    if (math::f64_min(ninf, one) != ninf || math::f64_max(inf, one) != inf) { return false; }
+    if (math::f64_min(neg_one, one) != neg_one || math::f64_max(neg_one, one) != one) { return false; }
+    if (math::f64_max(two, one) != two) { return false; }
+    return true;
+}
+
+fn mm_basic_f32() bool {
+    let one: u64 = 1065353216;
+    let two: u64 = 1073741824;
+    let neg_one: u64 = 3212836864;
+    let one_neg: u64 = 4286578688; // -inf
+    let inf: u64 = 2139095040;
+    let nan: u64 = 2143289344;
+    let neg_zero: u64 = 2147483648;
+    if (math::f32_abs(neg_one) != one) { return false; }
+    if (math::f32_copysign(one, neg_one) != neg_one) { return false; }
+    if (math::f32_abs(0x112233443f800000) != 1065353216) { return false; }
+    if (math::f32_min(nan, one) != one || math::f32_max(one, nan) != one) { return false; }
+    if (math::f32_min(nan, nan) != nan || math::f32_max(nan, nan) != nan) { return false; }
+    if (math::f32_min(0, neg_zero) != neg_zero || math::f32_max(0, neg_zero) != 0) { return false; }
+    if (math::f32_min(one_neg, one) != one_neg || math::f32_max(inf, two) != inf) { return false; }
+    return true;
+}
+
+fn mm_round_f64(mode: i64) bool {
+    // mode 0=floor 1=ceil 2=trunc 3=round
+    var b0: u64 = 4600877379321698714; // 0.4
+    var b1: u64 = 4606281698874543309; // 0.9
+    var b2: u64 = mm_ub(-4622494657533077094); // -0.4
+    var b3: u64 = mm_ub(-4617090337980232499); // -0.9
+    var b4: u64 = 4602678819172646912; // 0.5
+    var b5: u64 = mm_ub(-4620693217682128896); // -0.5
+    var b6: u64 = 4609434218613702656; // 1.5
+    var b7: u64 = mm_ub(-4616189618054758400); // -1.0
+    var zero: u64 = 0;
+    var neg_zero: u64 = mm_ub(0 - 9223372036854775807 - 1);
+    var one: u64 = 4607182418800017408;
+    var neg_one: u64 = mm_ub(-4616189618054758400);
+    var two: u64 = 4611686018427387904;
+    var neg_two: u64 = mm_ub(-4611686018427387904);
+    var nan: u64 = 9221120237041090560;
+    var inf: u64 = 9218868437227405312;
+    var out0: u64 = 0;
+    var out1: u64 = 0;
+    var out2: u64 = 0;
+    var out3: u64 = 0;
+    var out4: u64 = 0;
+    var out5: u64 = 0;
+    if (mode == 0) {
+        out0 = math::f64_floor(b0); out1 = math::f64_floor(b1);
+        out2 = math::f64_floor(b2); out3 = math::f64_floor(b3);
+        out4 = math::f64_floor(b4); out5 = math::f64_floor(b5);
+        if (out0 != zero || out1 != zero || out2 != neg_one || out3 != neg_one) { return false; }
+        if (out4 != zero || out5 != neg_one || math::f64_floor(b6) != one) { return false; }
+    } else if (mode == 1) {
+        out0 = math::f64_ceil(b0); out1 = math::f64_ceil(b1);
+        out2 = math::f64_ceil(b2); out3 = math::f64_ceil(b3);
+        out4 = math::f64_ceil(b4); out5 = math::f64_ceil(b5);
+        if (out0 != one || out1 != one || out2 != neg_zero || out3 != neg_zero) { return false; }
+        if (out4 != one || out5 != neg_zero || math::f64_ceil(b6) != two) { return false; }
+    } else if (mode == 2) {
+        out0 = math::f64_trunc(b0); out1 = math::f64_trunc(b1);
+        out2 = math::f64_trunc(b2); out3 = math::f64_trunc(b3);
+        out4 = math::f64_trunc(b4); out5 = math::f64_trunc(b5);
+        if (out0 != zero || out1 != zero || out2 != neg_zero || out3 != neg_zero) { return false; }
+        if (out4 != zero || out5 != neg_zero || math::f64_trunc(b6) != one) { return false; }
+    } else {
+        // Ties away from zero.
+        out0 = math::f64_round(b0); out1 = math::f64_round(b1);
+        out2 = math::f64_round(b2); out3 = math::f64_round(b3);
+        out4 = math::f64_round(b4); out5 = math::f64_round(b5);
+        if (out0 != zero || out1 != one || out2 != neg_zero || out3 != neg_one) { return false; }
+        if (out4 != one || out5 != neg_one || math::f64_round(b6) != two) { return false; }
+    }
+    if (math::f64_floor(b7) != b7 || math::f64_ceil(nan) != nan || math::f64_floor(inf) != inf) { return false; }
+    if (math::f64_round(neg_zero) != neg_zero || math::f64_trunc(neg_zero) != neg_zero) { return false; }
+    if (math::f64_floor(b2) != neg_one || math::f64_trunc(b2) != neg_zero) { return false; }
+    if (math::f64_ceil(b2) != neg_zero || math::f64_round(neg_one) != neg_one) { return false; }
+    if (math::f64_floor(neg_two) != neg_two || math::f64_ceil(neg_two) != neg_two) { return false; }
+    return true;
+}
+
+fn mm_round_f32(mode: i64) bool {
+    var half: u64 = 1056964608; // 0.5
+    var nhalf: u64 = 3204448256; // -0.5
+    var onehalf: u64 = 1069547520; // 1.5
+    var zero: u64 = 0;
+    var neg_zero: u64 = 2147483648;
+    var one: u64 = 1065353216;
+    var neg_one: u64 = 3212836864;
+    var two: u64 = 1073741824;
+    if (mode == 0) {
+        if (math::f32_floor(half) != zero || math::f32_floor(nhalf) != neg_one) { return false; }
+        if (math::f32_floor(onehalf) != one || math::f32_ceil(onehalf) != two) { return false; }
+    } else if (mode == 1) {
+        if (math::f32_ceil(half) != one || math::f32_ceil(nhalf) != neg_zero) { return false; }
+        if (math::f32_ceil(onehalf) != two || math::f32_ceil(zero) != zero) { return false; }
+    } else if (mode == 2) {
+        if (math::f32_trunc(half) != zero || math::f32_trunc(nhalf) != neg_zero) { return false; }
+        if (math::f32_trunc(onehalf) != one || math::f32_trunc(neg_one) != neg_one) { return false; }
+    } else {
+        if (math::f32_round(half) != one || math::f32_round(nhalf) != neg_one) { return false; }
+        if (math::f32_round(onehalf) != two || math::f32_round(neg_zero) != neg_zero) { return false; }
+    }
+    return true;
+}
+
+fn mm_sqrt_f64() bool {
+    if (math::f64_sqrt(0) != 0) { return false; }
+    if (math::f64_sqrt(mm_ub(0 - 9223372036854775807 - 1)) != mm_ub(0 - 9223372036854775807 - 1)) { return false; }
+    if (math::f64_sqrt(4607182418800017408) != 4607182418800017408) { return false; }
+    if (math::f64_sqrt(4611686018427387904) != 4609047870845172685) { return false; }
+    if (math::f64_sqrt(4602678819172646912) != 4604544271217802189) { return false; }
+    if (math::f64_sqrt(1) != 2188749418902061056) { return false; }
+    if (math::f64_sqrt(4503599627370496) != 2305843009213693952) { return false; }
+    if (math::f64_sqrt(9218868437227405311) != 6913025428013711359) { return false; }
+    if (math::f64_sqrt(4607182418800017409) != 4607182418800017408) { return false; }
+    if (math::f64_sqrt(6913025428013711360) != 5760103923406864384) { return false; }
+    if (math::f64_sqrt(9218868437227405312) != 9218868437227405312) { return false; }
+    if (math::f64_sqrt(mm_ub(-4503599627370496)) != 9221120237041090560) { return false; }
+    if (math::f64_sqrt(mm_ub(-4616189618054758400)) != 9221120237041090560) { return false; }
+    if (math::f64_sqrt(9221120237041090560) != 9221120237041090560) { return false; }
+    return true;
+}
+
+fn mm_sqrt_f32() bool {
+    if (math::f32_sqrt(0) != 0) { return false; }
+    if (math::f32_sqrt(2147483648) != 2147483648) { return false; }
+    if (math::f32_sqrt(1065353216) != 1065353216) { return false; }
+    if (math::f32_sqrt(1073741824) != 1068827891) { return false; }
+    if (math::f32_sqrt(1056964608) != 1060439283) { return false; }
+    if (math::f32_sqrt(1) != 439682291) { return false; }
+    if (math::f32_sqrt(8388608) != 536870912) { return false; }
+    if (math::f32_sqrt(2139095039) != 1602224127) { return false; }
+    if (math::f32_sqrt(1065353217) != 1065353216) { return false; }
+    if (math::f32_sqrt(1593835520) != 1328874739) { return false; }
+    if (math::f32_sqrt(2139095040) != 2139095040) { return false; }
+    if (math::f32_sqrt(4286578688) != 2143289344) { return false; }
+    if (math::f32_sqrt(3212836864) != 2143289344) { return false; }
+    if (math::f32_sqrt(2143289344) != 2143289344) { return false; }
+    return true;
+}
+
+fn mm_fma_f64() bool {
+    // Exact vectors from an offline rational fma oracle.
+    if (math::f64_fma(4607182418800017408, 4607182418800017408, 4611686018427387904) != 4613937818241073152) { return false; }
+    if (math::f64_fma(4607182418800017408, 4599075939470750515, mm_ub(-4616189618054758400)) != mm_ub(-4618891777831180698)) { return false; }
+    if (math::f64_fma(4607182418800017409, 4607182418800017409, mm_ub(-4616189618054758398)) != 4138808057553485824) { return false; }
+    if (math::f64_fma(4607182418800017409, 4607182418800017406, mm_ub(-4616189618054758400)) != mm_ub(-5084563979301289984)) { return false; }
+    if (math::f64_fma(1905022642377719808, 2355382605114769408, 1) != 1) { return false; }
+    if (math::f64_fma(9218868437227405311, 4611686018427387904, mm_ub(-4503599627370497)) != 9218868437227405311) { return false; }
+    if (math::f64_fma(mm_ub(0 - 9223372036854775807 - 1), 4607182418800017408, mm_ub(0 - 9223372036854775807 - 1)) != mm_ub(0 - 9223372036854775807 - 1)) { return false; }
+    if (math::f64_fma(9094988921128908188, 118622047889322841, mm_ub(-4616189618054758400)) != 4365777166568779384) { return false; }
+    if (math::f64_fma(4613937818241073152, 4591870180066957722, mm_ub(-4624296097384025293)) != 4359484439294640128) { return false; }
+    if (math::f64_fma(8224372437315593091, mm_ub(-149632544100149449), mm_ub(-7830480399915781004)) != mm_ub(-4503599627370496)) { return false; }
+    if (math::f64_fma(mm_ub(-3110697545495221852), mm_ub(-8528214776641387881), 737452180081462803) != 2201108396301913099) { return false; }
+    if (math::f64_fma(mm_ub(-7351160168396339775), mm_ub(-2274378738987060166), 2229200181075607316) != 4214031443518190806) { return false; }
+    if (math::f64_fma(mm_ub(-2641189807517835507), mm_ub(-142087732700449427), mm_ub(-1614994917187239369)) != 9218868437227405312) { return false; }
+    if (math::f64_fma(5760043378153499862, 2317060078668818786, mm_ub(-3481776863490235271)) != mm_ub(-3481776863490235271)) { return false; }
+    // Special values: canonical NaN, signed infinities, signed zero.
+    let nan: u64 = 9221120237041090560;
+    let inf: u64 = 9218868437227405312;
+    let ninf: u64 = mm_ub(-4503599627370496);
+    if (math::f64_fma(nan, 4607182418800017408, 0) != nan) { return false; }
+    if (math::f64_fma(0, inf, 0) != nan || math::f64_fma(inf, 0, 0) != nan) { return false; }
+    if (math::f64_fma(inf, 4611686018427387904, ninf) != nan) { return false; }
+    if (math::f64_fma(inf, 4611686018427387904, 4607182418800017408) != inf) { return false; }
+    if (math::f64_fma(ninf, 4611686018427387904, 4607182418800017408) != ninf) { return false; }
+    if (math::f64_fma(4611686018427387904, 4613937818241073152, ninf) != ninf) { return false; }
+    if (math::f64_fma(0, 4607182418800017408, 0) != 0) { return false; }
+    if (math::f64_fma(mm_ub(0 - 9223372036854775807 - 1), 4607182418800017408, 0) != 0) { return false; }
+    // Exact cancellation is +0 under round-to-nearest-even.
+    if (math::f64_fma(4607182418800017408, 4607182418800017408, mm_ub(-4616189618054758400)) != 0) { return false; }
+    return true;
+}
+
+fn mm_fma_f32() bool {
+    if (math::f32_fma(1065353216, 1065353216, 1073741824) != 1077936128) { return false; }
+    if (math::f32_fma(3202178634, 274218475, 2302950023) != 2411397947) { return false; }
+    if (math::f32_fma(1690635350, 3806751613, 2408740339) != 4286578688) { return false; }
+    if (math::f32_fma(806402242, 4236372377, 406161897) != 3977437777) { return false; }
+    if (math::f32_fma(4258667012, 741439322, 532090505) != 3935595470) { return false; }
+    if (math::f32_fma(2381518774, 3581912727, 2500127570) != 603112143) { return false; }
+    if (math::f32_fma(1743692343, 1813775370, 1713647171) != 2139095040) { return false; }
+    if (math::f32_fma(1656313477, 536059336, 2807688795) != 1127243611) { return false; }
+    if (math::f32_fma(2139095040, 1073741824, 4286578688) != 2143289344) { return false; }
+    if (math::f32_fma(0, 2139095040, 0) != 2143289344 || math::f32_fma(2139095040, 0, 0) != 2143289344) { return false; }
+    return true;
+}
+
+fn main(hp, sp) i64 {
+    let st = alloc(16);
+    tst_reset(st);
+    tst_out("[1/5] abs, copysign, min/max with NaN and signed-zero rules\n");
+    if (mm_basic_f64() && mm_basic_f32()) { tst_ok(st, "f64 and f32 basic exact operations"); }
+    else { tst_bad(st, "basic exact operations differ"); }
+    tst_out("[2/5] floor, ceil, trunc and ties-away round\n");
+    if (mm_round_f64(0) && mm_round_f64(1) && mm_round_f64(2) && mm_round_f64(3) && mm_round_f64(0)) { tst_ok(st, "f64 rounding modes and special values"); }
+    else { tst_bad(st, "f64 rounding differs"); }
+    if (mm_round_f32(0) && mm_round_f32(1) && mm_round_f32(2) && mm_round_f32(3)) { tst_ok(st, "f32 rounding modes and special values"); }
+    else { tst_bad(st, "f32 rounding differs"); }
+    tst_out("[3/5] correctly rounded sqrt\n");
+    if (mm_sqrt_f64()) { tst_ok(st, "f64 sqrt exact vectors, subnormals, signs and NaN"); }
+    else { tst_bad(st, "f64 sqrt differs"); }
+    if (mm_sqrt_f32()) { tst_ok(st, "f32 sqrt exact vectors, subnormals, signs and NaN"); }
+    else { tst_bad(st, "f32 sqrt differs"); }
+    tst_out("[4/5] correctly rounded fused multiply-add\n");
+    if (mm_fma_f64() && mm_fma_f32()) { tst_ok(st, "f64 and f32 fma vectors and special cases"); }
+    else { tst_bad(st, "fma differs"); }
+    tst_out("[5/5] repeat determinism\n");
+    var i = 0;
+    var ok = 1;
+    while (i < 4) {
+        if (math::f64_fma(4607182418800017408, 4599075939470750515, mm_ub(-4616189618054758400)) != mm_ub(-4618891777831180698)) { ok = 0; }
+        if (math::f64_sqrt(4611686018427387904) != 4609047870845172685) { ok = 0; }
+        if (math::f32_sqrt(1073741824) != 1068827891) { ok = 0; }
+        i = i + 1;
+    }
+    if (ok != 0) { tst_ok(st, "repeated kernel calls are bit-identical"); }
+    else { tst_bad(st, "repeat differs"); }
+    return tst_summary(st, "MATH");
+}

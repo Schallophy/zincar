@@ -1,0 +1,375 @@
+// Shared include fragment for exact decimal-to-binary floating-point parsing.
+// The binary32 (f32_parse) and binary64 (f64_parse) modules include this file
+// after their module declaration and wrap fp_parse_impl in their public enum.
+//
+// No floating-point arithmetic, libc strtod, locale state, heap allocation, or
+// target-specific rules are used. The only storage is fixed local arrays in the
+// parsing frame: a bounded significant-digit buffer and three fixed-capacity
+// unsigned big integers in base 2^32.
+//
+// Rounding is exact round-to-nearest, ties-to-even. Values beyond the finite
+// range round to signed infinity; values below half the smallest subnormal
+// round to signed zero. At most 1000 (binary64) or 160 (binary32) significant
+// decimal digits are retained; later nonzero digits set a sticky flag. Every
+// exact binary rounding midpoint has fewer than 770 (binary64) or 115
+// (binary32) significant decimal digits, so the retained prefix plus sticky
+// bit determines the exact rounded result.
+
+const FP_MAX_DIGITS = 1000;
+const FP_EXP_SAT = 1000000;
+
+include "float_bigint.zcr";
+
+enum FpOutcome { Bits(u64), Invalid(i64) }
+
+// Decode the offset an invalid parse should report. Kept in the shared engine
+// so both modules use identical rules.
+fn fp_lower(c: i64) i64 {
+    if (c >= 65 && c <= 90) { return c + 32; }
+    return c;
+}
+
+// Match a fixed special spelling: kind 0 = "inf", 1 = "inity", 2 = "nan".
+// Case-insensitive. Returns 1 on a prefix match, or -(offset + 1) for the
+// first mismatch/missing byte.
+fn fp_match_special(src: scoped []u8, pos: i64, kind: i64) i64 {
+    let n = len(src);
+    var m = 3;
+    if (kind == 1) { m = 5; }
+    var k = 0;
+    while (k < m) {
+        var want = 105;
+        if (kind == 2) {
+            if (k == 0) { want = 110; }
+            else if (k == 1) { want = 97; }
+            else { want = 110; }
+        } else if (kind == 0) {
+            if (k == 0) { want = 105; }
+            else if (k == 1) { want = 110; }
+            else { want = 102; }
+        } else {
+            if (k == 0) { want = 105; }
+            else if (k == 1) { want = 110; }
+            else if (k == 2) { want = 105; }
+            else if (k == 3) { want = 116; }
+            else { want = 121; }
+        }
+        if (pos + k >= n) { return 0 - (n + 1); }
+        if (fp_lower(src[pos + k]) != want) { return 0 - (pos + k + 1); }
+        k = k + 1;
+    }
+    return 1;
+}
+
+// Core parser. mode 0 = binary32, mode 1 = binary64.
+fn fp_parse_impl(src: scoped []u8, mode: i64) FpOutcome {
+    var max_digits = 160;
+    var frac_bits = 23;
+    var exp_bits = 8;
+    var bias = 127;
+    var emin = 0 - 126;
+    var emax = 127;
+    var min_e10 = 0 - 46;
+    var max_e10 = 38;
+    var sign_shift = 31;
+    var qnan_bits = 2143289344;       // 0x7fc00000
+    var inf_bits = 2139095040;        // 0x7f800000
+    var sign_bit = 2147483648;        // 0x80000000
+    if (mode != 0) {
+        max_digits = 1000;
+        frac_bits = 52;
+        exp_bits = 11;
+        bias = 1023;
+        emin = 0 - 1022;
+        emax = 1023;
+        min_e10 = 0 - 324;
+        max_e10 = 308;
+        sign_shift = 63;
+        qnan_bits = 9221120237041090560;  // 0x7ff8000000000000
+        inf_bits = 9218868437227405312;   // 0x7ff0000000000000
+        sign_bit = 0 - 9223372036854775807 - 1;
+    }
+    let n = len(src);
+    var i = 0;
+    var sign = 0;
+    if (i < n && (src[i] == 43 || src[i] == 45)) {
+        if (src[i] == 45) { sign = 1; }
+        i = i + 1;
+    }
+
+    // Special tokens: inf, infinity, nan (ASCII case-insensitive).
+    if (i < n) {
+        let c0 = fp_lower(src[i]);
+        if (c0 == 105) {  // 'i'
+            let r = fp_match_special(src, i, 0);
+            if (r < 0) {
+                return FpOutcome.Invalid(0 - r - 1);
+            }
+            if (i + 3 == n) {
+                var bits = inf_bits;
+                if (sign != 0) { bits = bits | sign_bit; }
+                return FpOutcome.Bits((bits).trunc_u64());
+            }
+            let r2 = fp_match_special(src, i + 3, 1);
+            if (r2 < 0) {
+                return FpOutcome.Invalid(0 - r2 - 1);
+            }
+            if (i + 8 != n) {
+                return FpOutcome.Invalid(i + 8);
+            }
+            var bits2 = inf_bits;
+            if (sign != 0) { bits2 = bits2 | sign_bit; }
+            return FpOutcome.Bits((bits2).trunc_u64());
+        }
+        if (c0 == 110) {  // 'n'
+            let rn = fp_match_special(src, i, 2);
+            if (rn < 0) {
+                return FpOutcome.Invalid(0 - rn - 1);
+            }
+            if (i + 3 != n) {
+                return FpOutcome.Invalid(i + 3);
+            }
+            var bits3 = qnan_bits;
+            if (sign != 0) { bits3 = bits3 | sign_bit; }
+            return FpOutcome.Bits((bits3).trunc_u64());
+        }
+    }
+
+    var digits: [FP_MAX_DIGITS]u8 = [];
+    var stored = 0;
+    var s = 0;
+    var seen = 0;
+    var sticky = 0;
+    var any_digit = 0;
+    var frac_len = 0;
+
+    // Integer digits.
+    while (i < n && src[i] >= 48 && src[i] <= 57) {
+        let d = src[i] - 48;
+        any_digit = 1;
+        if (seen == 0) {
+            if (d != 0) {
+                seen = 1;
+                digits[stored] = d.trunc_u8();
+                stored = stored + 1;
+                s = 1;
+            }
+        } else {
+            s = s + 1;
+            if (stored < max_digits) {
+                digits[stored] = d.trunc_u8();
+                stored = stored + 1;
+            } else if (d != 0) {
+                sticky = 1;
+            }
+        }
+        i = i + 1;
+    }
+    // Optional fraction.
+    if (i < n && src[i] == 46) {
+        i = i + 1;
+        while (i < n && src[i] >= 48 && src[i] <= 57) {
+            let d = src[i] - 48;
+            any_digit = 1;
+            frac_len = frac_len + 1;
+            if (seen == 0) {
+                if (d != 0) {
+                    seen = 1;
+                    digits[stored] = d.trunc_u8();
+                    stored = stored + 1;
+                    s = 1;
+                }
+            } else {
+                s = s + 1;
+                if (stored < max_digits) {
+                    digits[stored] = d.trunc_u8();
+                    stored = stored + 1;
+                } else if (d != 0) {
+                    sticky = 1;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    if (any_digit == 0) {
+        return FpOutcome.Invalid(i);
+    }
+
+    var exp_value = 0;
+    var exp_neg = 0;
+    if (i < n && (src[i] == 101 || src[i] == 69)) {
+        i = i + 1;
+        if (i < n && (src[i] == 43 || src[i] == 45)) {
+            if (src[i] == 45) { exp_neg = 1; }
+            i = i + 1;
+        }
+        let first = i;
+        var ev = 0;
+        while (i < n && src[i] >= 48 && src[i] <= 57) {
+            if (ev < FP_EXP_SAT) {
+                ev = ev * 10 + (src[i] - 48);
+                if (ev > FP_EXP_SAT) { ev = FP_EXP_SAT; }
+            }
+            i = i + 1;
+        }
+        if (i == first) {
+            return FpOutcome.Invalid(i);
+        }
+        exp_value = ev;
+        if (exp_neg != 0) { exp_value = 0 - exp_value; }
+    }
+    if (i != n) {
+        return FpOutcome.Invalid(i);
+    }
+
+    // Zero keeps its sign regardless of exponent.
+    if (seen == 0) {
+        var zbits = 0;
+        if (sign != 0) { zbits = sign_bit; }
+        return FpOutcome.Bits((zbits).trunc_u64());
+    }
+
+    let dropped = s - stored;
+    let q = exp_value - frac_len + dropped;
+    let e10 = q + stored - 1;
+    if (e10 > max_e10) {
+        var ibits = inf_bits;
+        if (sign != 0) { ibits = ibits | sign_bit; }
+        return FpOutcome.Bits((ibits).trunc_u64());
+    }
+    if (e10 < min_e10) {
+        var zbits2 = 0;
+        if (sign != 0) { zbits2 = sign_bit; }
+        return FpOutcome.Bits((zbits2).trunc_u64());
+    }
+
+    unsafe {
+        // Three fixed big integers live in this frame: A (numerator/remainder),
+        // B (denominator), T (temporary).
+        var store: [FP_LIMBS * 3 + 3]i64 = [];
+        let base: *i64 = ptr(store);
+        let A: *i64 = base;
+        let B: *i64 = base + FP_BYTES;
+        let T: *i64 = base + 2 * FP_BYTES;
+
+        var dstore: [FP_MAX_DIGITS]i64 = [];
+        let dp: *i64 = ptr(dstore);
+        var di = 0;
+        while (di < stored) {
+            dp[di] = digits[di];
+            di = di + 1;
+        }
+        fp_bi_from_digits(A, dp, stored);
+        fp_bi_set_u64(B, 1);
+        if (q >= 0) {
+            fp_bi_mul_pow10(A, q);
+        } else {
+            fp_bi_mul_pow10(B, 0 - q);
+        }
+
+        // Exact floor(log2(A / B)).
+        let ba = fp_bi_bits(A);
+        let bb = fp_bi_bits(B);
+        var e = ba - bb;
+        if (e >= 0) {
+            fp_bi_copy(T, B);
+            fp_bi_shl(T, e);
+            if (fp_bi_cmp(A, T) >= 0) {
+                // E = e
+            } else {
+                e = e - 1;
+            }
+        } else {
+            fp_bi_copy(T, A);
+            fp_bi_shl(T, 0 - e);
+            if (fp_bi_cmp(T, B) < 0) {
+                e = e - 1;
+            }
+        }
+        let E = e;
+
+        if (E > emax) {
+            var ibits2 = inf_bits;
+            if (sign != 0) { ibits2 = ibits2 | sign_bit; }
+            return FpOutcome.Bits((ibits2).trunc_u64());
+        }
+
+        var subnormal = 0;
+        var sshift = 0;
+        if (E < emin) {
+            subnormal = 1;
+            sshift = emin - frac_bits;
+        } else {
+            sshift = E - frac_bits;
+        }
+        // Scale by 2^-sshift: A/B = value.
+        if (sshift < 0) {
+            fp_bi_shl(A, 0 - sshift);
+        } else if (sshift > 0) {
+            fp_bi_shl(B, sshift);
+        }
+
+        // Extract quotient Q (it fits in frac_bits + 2 bits) and remainder.
+        let kmax = frac_bits + 1;
+        fp_bi_copy(T, B);
+        fp_bi_shl(T, kmax);
+        var Q = 0;
+        var k = kmax;
+        while (k >= 0) {
+            if (fp_bi_cmp(A, T) >= 0) {
+                fp_bi_sub(A, T);
+                Q = Q | (1 << k);
+            }
+            if (k > 0) { fp_bi_shr1(T); }
+            k = k - 1;
+        }
+
+        // Round to nearest, ties to even. Sticky digits can only affect an exact
+        // midpoint (the retained prefix is at least 1000/160 digits long).
+        fp_bi_copy(T, A);
+        fp_bi_shl(T, 1);
+        let cmp = fp_bi_cmp(T, B);
+        var up = 0;
+        if (cmp > 0) {
+            up = 1;
+        } else if (cmp == 0) {
+            if (sticky != 0 || (Q & 1) != 0) { up = 1; }
+        }
+        if (up != 0) { Q = Q + 1; }
+
+        var exp_field = 0;
+        var frac_field = 0;
+        let sig_limit = 1 << frac_bits;
+        if (subnormal != 0) {
+            if (Q == 0) {
+                var zbits3 = 0;
+                if (sign != 0) { zbits3 = sign_bit; }
+                return FpOutcome.Bits((zbits3).trunc_u64());
+            }
+            if (Q >= sig_limit) {
+                exp_field = 1;
+                frac_field = 0;
+            } else {
+                exp_field = 0;
+                frac_field = Q;
+            }
+        } else {
+            var ee = E;
+            if (Q >= (sig_limit << 1)) {
+                Q = Q >> 1;
+                ee = ee + 1;
+            }
+            if (ee > emax) {
+                var ibits3 = inf_bits;
+                if (sign != 0) { ibits3 = ibits3 | sign_bit; }
+                return FpOutcome.Bits((ibits3).trunc_u64());
+            }
+            exp_field = ee + bias;
+            frac_field = Q - sig_limit;
+        }
+        var bits = (exp_field << frac_bits) | frac_field;
+        if (sign != 0) { bits = bits | sign_bit; }
+        return FpOutcome.Bits(bits.trunc_u64());
+    }
+    return FpOutcome.Invalid(0);
+}

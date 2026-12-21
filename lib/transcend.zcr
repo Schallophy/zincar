@@ -1,0 +1,638 @@
+module transcend;
+
+include "float_bigint.zcr";
+
+// Deterministic elementary functions on IEEE-754 bit patterns.
+//
+// This module uses one shared pure-Zincar algorithm on all targets: ordinary
+// binary64 arithmetic from the language (IEEE-754 +,-,*,/ and comparisons on
+// supported targets, with no libm calls, no target-specific paths, and no
+// fast-math). Range reduction for sin/cos uses Cody-Waite for moderate
+// arguments and an exact integer Payne-Hanek reduction with a 1408-bit 2/pi
+// table for |x| >= 2^20. exp/log use split constants and fixed-degree
+// polynomials; log uses double-double accumulation and pow special-cases
+// exact small integer exponents with binary exponentiation, otherwise using
+// exp(y*log(x)) with a double-double logarithm/product to keep exponent
+// reduction accurate.
+//
+// Binary32 entries widen the exact argument to binary64, run the same
+// algorithm, and narrow once to binary32. All functions accept and return
+// u64 bit patterns (binary32 uses the low 32 bits).
+//
+// Because the kernels evaluate ordinary f64 operations, importing this module
+// requires a target with ordinary f64 support (the four-platform native/LLVM
+// matrix). For target-independent pure-integer math use lib/math.zcr.
+
+struct TU128 { hi: u64, lo: u64 }
+struct TPh { rbits: u64, quad: i64 }
+struct TDD { hi: u64, lo: u64 }
+
+fn trans_fc(v: i64) f64 { return f64_from_bits(v.trunc_u64()); }
+fn trans_ub(v: i64) u64 { return v.trunc_u64(); }
+
+fn trans_pow2(k: i64) f64 {
+    let bits = (k + 1023) * 4503599627370496;
+    return f64_from_bits(bits.trunc_u64());
+}
+
+fn trans_u64_to_f64(v: u64) f64 {
+    let lo = (v & 4294967295).trunc_i64();
+    let hi = ushr64(v, 32).trunc_i64();
+    return f64_from_i64(hi) * f64_from_i64(4294967296) + f64_from_i64(lo);
+}
+
+fn trans_mul128(a: u64, b: u64) self::TU128 {
+    let mask: u64 = 4294967295;
+    let a0 = a & mask;
+    let a1 = ushr64(a, 32);
+    let b0 = b & mask;
+    let b1 = ushr64(b, 32);
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = ushr64(p00, 32) + (p01 & mask) + (p10 & mask);
+    let lo = (p00 & mask) + ((mid & mask) * 4294967296);
+    let hi = p11 + ushr64(p01, 32) + ushr64(p10, 32) + ushr64(mid, 32);
+    return self::TU128 { hi: hi, lo: lo };
+}
+
+// Multiply a positive big integer by a 53-bit integer.
+unsafe fn trans_ph_mul(P: *i64, W: *i64, m: u64) {
+    let n = W[0];
+    var carry: u64 = 0;
+    var i = 0;
+    while (i < n) {
+        let limb = W[1 + i].trunc_u64();
+        let pr = self::trans_mul128(limb, m);
+        let lo_sum = pr.lo + carry;
+        var ov: u64 = 0;
+        if (lo_sum < pr.lo) { ov = 1; }
+        P[1 + i] = (lo_sum & 4294967295).trunc_i64();
+        carry = pr.hi * 4294967296 + ushr64(lo_sum, 32) + ov * 4294967296;
+        i = i + 1;
+    }
+    var outn = n;
+    while (carry != 0) {
+        P[1 + outn] = (carry & 4294967295).trunc_i64();
+        outn = outn + 1;
+        carry = ushr64(carry, 32);
+    }
+    P[0] = outn;
+    return 0;
+}
+
+fn trans_f_from_words(w0: u64, w1: u64, w2: u64, w3: u64) f64 {
+    let s = self::trans_fc(4318952042648305664); // 2^-64
+    let f0 = self::trans_u64_to_f64(w0);
+    let f1 = self::trans_u64_to_f64(w1);
+    let f2 = self::trans_u64_to_f64(w2);
+    let f3 = self::trans_u64_to_f64(w3);
+    return (f3 + s * (f2 + s * (f1 + s * f0))) * s;
+}
+
+// Exact Payne-Hanek reduction for positive finite binary64 |x| >= 2^20.
+unsafe fn trans_ph_reduce(axbits: u64) self::TPh {
+    // floor((2/pi) * 2^1408), little-endian base-2^32 limbs.
+    var wl: [44]i64 = [346056768, 1704559967, 1592138504, 2850263393,
+        2599695901, 4040145952, 4235946923, 1443049542, 529358088,
+        1811636145, 2320667370, 1023883767, 3957715323, 1965537991,
+        2657085997, 1330003814, 667617719, 1832287951, 1510632735,
+        4012839307, 3724908559, 536385535, 3187222587, 2625920907,
+        2203269620, 965858873, 3026157121, 3919343654, 784024708,
+        3900847605, 2972297022, 4263373596, 164729372, 105459434,
+        1112396512, 3072618042, 3736847713, 4266746795, 1011060801,
+        3680671129, 4113882560, 4230436817, 1313084713, 2734261102];
+    var store: [FP_WORDS * 2 + 2]i64 = [];
+    let base: *i64 = ptr(store);
+    let W: *i64 = base;
+    let P: *i64 = base + FP_BYTES;
+    W[0] = 44;
+    var wi = 0;
+    while (wi < 44) {
+        W[1 + wi] = wl[wi];
+        wi = wi + 1;
+    }
+    let word = axbits.trunc_i64();
+    let expraw = (word >> 52) & 2047;
+    let frac = word & 4503599627370495;
+    let m: u64 = (4503599627370496 + frac).trunc_u64();
+    let p = expraw - 1075;
+    self::trans_ph_mul(P, W, m);
+    let shift = 1408 - p;
+    var fw: [4]u64 = [];
+    var k = 0;
+    while (k < 4) {
+        var v: u64 = 0;
+        var bi = 0;
+        while (bi < 64) {
+            let bit = fp_bi_get_bit(P, shift - 256 + k * 64 + bi);
+            if (bit != 0) {
+                let one: u64 = 1;
+                v = v | (one << bi);
+            }
+            bi = bi + 1;
+        }
+        fw[k] = v;
+        k = k + 1;
+    }
+    let b0 = fp_bi_get_bit(P, shift);
+    let b1 = fp_bi_get_bit(P, shift + 1);
+    let intlow = b0 + 2 * b1;
+    let halfbit = ushr64(fw[3], 63).trunc_i64();
+    var quad = intlow;
+    var r: f64 = self::trans_fc(0);
+    if (halfbit != 0) {
+        // Round the quotient up; remainder = -(1 - F), computed by exact
+        // two's-complement so tiny remainders keep full relative precision.
+        var cw: [4]u64 = [];
+        let all1: u64 = (0 - 1).trunc_u64();
+        var carry: u64 = 1;
+        var ci = 0;
+        while (ci < 4) {
+            let inv = fw[ci] ^ all1;
+            if (carry != 0) {
+                if (inv == all1) {
+                    cw[ci] = 0;
+                    carry = 1;
+                } else {
+                    cw[ci] = inv + 1;
+                    carry = 0;
+                }
+            } else {
+                cw[ci] = inv;
+            }
+            ci = ci + 1;
+        }
+        let mag = self::trans_f_from_words(cw[0], cw[1], cw[2], cw[3]);
+        quad = (intlow + 1) & 3;
+        r = (self::trans_fc(0) - mag) * self::trans_fc(4609753056924675352);
+        return self::TPh { rbits: f64_to_bits(r), quad: quad };
+    }
+    let mag2 = self::trans_f_from_words(fw[0], fw[1], fw[2], fw[3]);
+    r = mag2 * self::trans_fc(4609753056924675352);
+    return self::TPh { rbits: f64_to_bits(r), quad: quad };
+}
+
+fn trans_sin_poly(x: f64) f64 {
+    let x2 = x * x;
+    var p = self::trans_fc(-4951881839228340198); // -1/23!
+    p = self::trans_fc(4311945469071521138) + x2 * p;
+    p = self::trans_fc(-4872062899121471145) + x2 * p;
+    p = self::trans_fc(4389130328383466826) + x2 * p;
+    p = self::trans_fc(-4797767418267846625) + x2 * p;
+    p = self::trans_fc(4460272573143870729) + x2 * p;
+    p = self::trans_fc(-4730215272828025628) + x2 * p;
+    p = self::trans_fc(4523617214285662004) + x2 * p;
+    p = self::trans_fc(-4671919876300759014) + x2 * p;
+    p = self::trans_fc(4575957461383581969) + x2 * p;
+    p = self::trans_fc(-4628199217061079723) + x2 * p;
+    return x + (x * x2) * p;
+}
+
+fn trans_cos_poly(x: f64) f64 {
+    let x2 = x * x;
+    var p = self::trans_fc(-4931214845921462189); // -1/22!
+    p = self::trans_fc(4331992437988917797) + x2 * p;
+    p = self::trans_fc(-4853048094864343657) + x2 * p;
+    p = self::trans_fc(4407590220077447199) + x2 * p;
+    p = self::trans_fc(-4780226356266894179) + x2 * p;
+    p = self::trans_fc(4477122120089393304) + x2 * p;
+    p = self::trans_fc(-4714566979057836196) + x2 * p;
+    p = self::trans_fc(4537941361671905306) + x2 * p;
+    p = self::trans_fc(-4659324094485795817) + x2 * p;
+    p = self::trans_fc(4586165620538955093) + x2 * p;
+    p = self::trans_fc(-4620693217682128896) + x2 * p;
+    return self::trans_fc(4607182418800017408) + x2 * p;
+}
+
+fn trans_near_int(x: f64) i64 {
+    let t = i64_from_f64(x);
+    let ft = f64_from_i64(t);
+    let frac = x - ft;
+    var r = t;
+    if (frac > self::trans_fc(4602678819172646912)) { r = t + 1; }
+    else if (frac < self::trans_fc(-4616189618054758400)) { r = t - 1; }
+    return r;
+}
+
+// Reduce a positive finite binary64 argument and return (r, quadrant).
+fn trans_reduce(axbits: u64) self::TPh {
+    let ax = f64_from_bits(axbits);
+    if (ax < f64_from_i64(1048576)) {
+        let inv = self::trans_fc(4603909380684499075); // 2/pi
+        let k = self::trans_near_int(ax * inv);
+        let kd = f64_from_i64(k);
+        var r = ax - kd * self::trans_fc(4609753056920207360);
+        r = r - kd * self::trans_fc(4472368300499664896);
+        r = r - kd * self::trans_fc(4348896568347574382);
+        var q = k % 4;
+        if (q < 0) { q = q + 4; }
+        return self::TPh { rbits: f64_to_bits(r), quad: q };
+    }
+    var out: self::TPh = self::TPh { rbits: 0, quad: 0 };
+    unsafe { out = self::trans_ph_reduce(axbits); }
+    return out;
+}
+
+fn trans_sin_cos_bits(bits: u64, want_cos: i64) u64 {
+    let word = bits.trunc_i64();
+    let sign = (word < 0);
+    let ax = word & 9223372036854775807;
+    let expraw = (ax >> 52) & 2047;
+    let frac = ax & 4503599627370495;
+    if (expraw == 2047) {
+        if (frac != 0) { return self::trans_ub(9221120237041090560); }
+        return self::trans_ub(9221120237041090560); // sin/cos(+-inf) is NaN
+    }
+    if (ax == 0) {
+        if (want_cos != 0) { return self::trans_ub(4607182418800017408); }
+        if (sign) { return self::trans_ub(0 - 9223372036854775807 - 1); }
+        return self::trans_ub(0);
+    }
+    let red = self::trans_reduce(ax.trunc_u64());
+    let r = f64_from_bits(red.rbits);
+    let s = self::trans_sin_poly(r);
+    let c = self::trans_cos_poly(r);
+    var value: f64 = self::trans_fc(0);
+    if (want_cos != 0) {
+        if (red.quad == 0) { value = c; }
+        else if (red.quad == 1) { value = self::trans_fc(0) - s; }
+        else if (red.quad == 2) { value = self::trans_fc(0) - c; }
+        else { value = s; }
+        return f64_to_bits(value);
+    }
+    if (red.quad == 0) { value = s; }
+    else if (red.quad == 1) { value = c; }
+    else if (red.quad == 2) { value = self::trans_fc(0) - s; }
+    else { value = self::trans_fc(0) - c; }
+    if (sign) { value = self::trans_fc(0) - value; }
+    return f64_to_bits(value);
+}
+
+// ---------------------------------------------------------------------------
+// Double-double helpers used by pow/log so exponent multiplication does not
+// amplify a one-ULP logarithm error. Values are pairs of binary64 bit patterns
+// stored in integer struct fields.
+
+fn trans_mkdd(hi: f64, lo: f64) self::TDD {
+    return self::TDD { hi: f64_to_bits(hi), lo: f64_to_bits(lo) };
+}
+fn trans_ddhi(p: self::TDD) f64 { return f64_from_bits(p.hi); }
+fn trans_ddlo(p: self::TDD) f64 { return f64_from_bits(p.lo); }
+fn trans_dd_from(x: f64) self::TDD { return self::trans_mkdd(x, self::trans_fc(0)); }
+fn trans_dd_to(p: self::TDD) f64 { return self::trans_ddhi(p) + self::trans_ddlo(p); }
+
+fn trans_two_sum(a: f64, b: f64) self::TDD {
+    let s = a + b;
+    let bb = s - a;
+    let err = (a - (s - bb)) + (b - bb);
+    return self::trans_mkdd(s, err);
+}
+
+fn trans_two_prod(a: f64, b: f64) self::TDD {
+    let ab = f64_to_bits(a).trunc_i64();
+    let bb = f64_to_bits(b).trunc_i64();
+    let ahi = f64_from_bits((ab & (0 - 134217728)).trunc_u64());
+    let bhi = f64_from_bits((bb & (0 - 134217728)).trunc_u64());
+    let alo = a - ahi;
+    let blo = b - bhi;
+    let p = a * b;
+    let err = ((ahi * bhi - p) + ahi * blo + alo * bhi) + alo * blo;
+    return self::trans_mkdd(p, err);
+}
+
+fn trans_dd_add(x: self::TDD, y: self::TDD) self::TDD {
+    let s = self::trans_two_sum(self::trans_ddhi(x), self::trans_ddhi(y));
+    let t = self::trans_two_sum(self::trans_ddlo(x), self::trans_ddlo(y));
+    let c = self::trans_two_sum(self::trans_ddhi(s), self::trans_ddlo(s) + self::trans_ddhi(t));
+    return self::trans_mkdd(self::trans_ddhi(c), self::trans_ddlo(c) + self::trans_ddlo(t));
+}
+
+fn trans_dd_neg(x: self::TDD) self::TDD {
+    return self::trans_mkdd(self::trans_fc(0) - self::trans_ddhi(x), self::trans_fc(0) - self::trans_ddlo(x));
+}
+
+fn trans_dd_mul(x: self::TDD, y: self::TDD) self::TDD {
+    let p = self::trans_two_prod(self::trans_ddhi(x), self::trans_ddhi(y));
+    let cross = self::trans_ddhi(x) * self::trans_ddlo(y) + self::trans_ddlo(x) * self::trans_ddhi(y);
+    let c = self::trans_two_sum(self::trans_ddhi(p), self::trans_ddlo(p) + cross);
+    return self::trans_mkdd(self::trans_ddhi(c), self::trans_ddlo(c));
+}
+
+fn trans_log_dd_pos(x: f64) self::TDD {
+    let bits = f64_to_bits(x);
+    let word = bits.trunc_i64();
+    let expraw = (word >> 52) & 2047;
+    let frac = word & 4503599627370495;
+    var e = 0;
+    var mbits = 0;
+    if (expraw == 0) {
+        var t = frac;
+        var b = 0;
+        while (t > 1) { t = t >> 1; b = b + 1; }
+        let shift = 52 - b;
+        let norm = frac << shift;
+        e = b - 1074;
+        mbits = (1023 << 52) | (norm & 4503599627370495);
+    } else {
+        e = expraw - 1023;
+        mbits = (1023 << 52) | frac;
+    }
+    var m = f64_from_bits(mbits.trunc_u64());
+    if (m > self::trans_fc(4609047870845172685)) {
+        m = m * self::trans_fc(4602678819172646912);
+        e = e + 1;
+    }
+    let one = self::trans_fc(4607182418800017408);
+    let z0 = (m - one) / (m + one);
+    let den = self::trans_two_sum(m, one);
+    let zp = self::trans_dd_mul(self::trans_dd_from(z0), den);
+    let diff = self::trans_dd_add(self::trans_dd_from(m - one), self::trans_dd_neg(zp));
+    let corr = self::trans_ddhi(diff) / self::trans_ddhi(den);
+    let z = self::trans_dd_add(self::trans_dd_from(z0), self::trans_dd_from(corr));
+    let z2 = self::trans_dd_mul(z, z);
+    var p = self::trans_mkdd(self::trans_fc(4585498420594159464), self::trans_fc(4342304040716152680));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4585925428558828667), self::trans_fc(-4886765883667177800)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4586426698778222948), self::trans_fc(4338728719272845668)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4587023449039406616), self::trans_fc(4343829069161399832)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4587745830934523688), self::trans_fc(4344551451056516904)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4588638185040256542), self::trans_fc(4336436605907508766)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4589468260255693457), self::trans_fc(4337266681132945681)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4590207312512236308), self::trans_fc(-4876359104220546284)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4591215111030249286), self::trans_fc(-4879854905329903802)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4592670820000712476), self::trans_fc(4349476440122705692)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4594314991293244562), self::trans_fc(4351120611415237778)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4596373779694328218), self::trans_fc(-4870192637038454374)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4599676419421066581), self::trans_fc(4356482039543059797)), self::trans_dd_mul(z2, p));
+    p = self::trans_dd_add(self::trans_mkdd(self::trans_fc(4607182418800017408), self::trans_fc(0)), self::trans_dd_mul(z2, p));
+    let two = self::trans_fc(4611686018427387904);
+    let series = self::trans_dd_mul(self::trans_dd_mul(self::trans_dd_from(two), z), p);
+    if (e == 0) { return series; }
+    let ln2 = self::trans_mkdd(self::trans_fc(4604418534313441775), self::trans_fc(4358002977218854975));
+    let el = self::trans_dd_mul(self::trans_dd_from(f64_from_i64(e)), ln2);
+    return self::trans_dd_add(el, series);
+}
+
+// ---------------------------------------------------------------------------
+// exp and log (binary64 cores).
+
+fn trans_exp_scaled(r: f64, k: i64) f64 {
+    var p = self::trans_fc(4389130328383466826);
+    p = self::trans_fc(4407590220077447199) + r * p;
+    p = self::trans_fc(4425604618586929183) + r * p;
+    p = self::trans_fc(4443145680587881629) + r * p;
+    p = self::trans_fc(4460272573143870729) + r * p;
+    p = self::trans_fc(4477122120089393304) + r * p;
+    p = self::trans_fc(4493156764026750180) + r * p;
+    p = self::trans_fc(4508805057796939612) + r * p;
+    p = self::trans_fc(4523617214285662004) + r * p;
+    p = self::trans_fc(4537941361671905306) + r * p;
+    p = self::trans_fc(4551452160554016794) + r * p;
+    p = self::trans_fc(4564047942368979991) + r * p;
+    p = self::trans_fc(4575957461383581969) + r * p;
+    p = self::trans_fc(4586165620538955093) + r * p;
+    p = self::trans_fc(4595172819793696085) + r * p;
+    p = self::trans_fc(4602678819172646912) + r * p;
+    p = self::trans_fc(4607182418800017408) + r * p;
+    let poly = self::trans_fc(4607182418800017408) + r * p;
+    if (k >= 0 - 1022 && k <= 1023) {
+        return poly * self::trans_pow2(k);
+    }
+    if (k > 1023) {
+        return (poly * self::trans_pow2(1023)) * self::trans_pow2(k - 1023);
+    }
+    let k1 = k + 600;
+    return (poly * self::trans_pow2(k1)) * self::trans_pow2(0 - 600);
+}
+
+fn trans_exp_core(x: f64) f64 {
+    let bits = f64_to_bits(x);
+    let word = bits.trunc_i64();
+    let expraw = (word >> 52) & 2047;
+    let frac = word & 4503599627370495;
+    if (expraw == 2047) {
+        if (frac != 0) { return self::trans_fc(9221120237041090560); }
+        if (word < 0) { return self::trans_fc(0); }
+        return x;
+    }
+    if ((word & 9223372036854775807) == 0) {
+        return self::trans_fc(4607182418800017408);
+    }
+    if (x > self::trans_fc(4649454530587146735)) {
+        if (word < 0) { return self::trans_fc(0); }
+        return self::trans_fc(9218868437227405312);
+    }
+    if (x < self::trans_fc(-4573606559926636463)) {
+        return self::trans_fc(0);
+    }
+    let k = self::trans_near_int(x * self::trans_fc(4609176140021203710));
+    let kd = f64_from_i64(k);
+    var r = x - kd * self::trans_fc(4604418534309625856);
+    r = r - kd * self::trans_fc(4466758255195979776);
+    r = r - kd * self::trans_fc(4327483280552107928);
+    return self::trans_exp_scaled(r, k);
+}
+
+fn trans_exp_dd(p: self::TDD) f64 {
+    let hi = self::trans_ddhi(p);
+    let lo = self::trans_ddlo(p);
+    if (hi > self::trans_fc(4649454530587146735)) {
+        return self::trans_fc(9218868437227405312);
+    }
+    if (hi < self::trans_fc(-4573606559926636463)) {
+        return self::trans_fc(0);
+    }
+    let k = self::trans_near_int(hi * self::trans_fc(4609176140021203710));
+    let kd = f64_from_i64(k);
+    var r = hi - kd * self::trans_fc(4604418534309625856);
+    r = r - kd * self::trans_fc(4466758255195979776);
+    r = r - kd * self::trans_fc(4327483280552107928);
+    r = r + lo;
+    return self::trans_exp_scaled(r, k);
+}
+
+fn trans_log_core(x: f64) f64 {
+    let bits = f64_to_bits(x);
+    let word = bits.trunc_i64();
+    let expraw = (word >> 52) & 2047;
+    let frac = word & 4503599627370495;
+    if (expraw == 2047) {
+        if (frac != 0) { return self::trans_fc(9221120237041090560); }
+        if (word < 0) { return self::trans_fc(9221120237041090560); }
+        return x;
+    }
+    if ((word & 9223372036854775807) == 0) {
+        return self::trans_fc(-4503599627370496);
+    }
+    if (word < 0) { return self::trans_fc(9221120237041090560); }
+    return self::trans_dd_to(self::trans_log_dd_pos(x));
+}
+
+fn trans_is_integer(bits: u64) bool {
+    let word = bits.trunc_i64();
+    let mag = word & 9223372036854775807;
+    let expraw = (mag >> 52) & 2047;
+    let frac = mag & 4503599627370495;
+    if (expraw == 2047) { return false; }
+    if (expraw == 0) { return frac == 0; }
+    let e = expraw - 1023;
+    if (e < 0) { return false; }
+    if (e >= 52) { return true; }
+    let mask = (1 << (52 - e)) - 1;
+    return (frac & mask) == 0;
+}
+
+fn trans_is_odd_integer(bits: u64) bool {
+    let word = bits.trunc_i64();
+    let mag = word & 9223372036854775807;
+    let expraw = (mag >> 52) & 2047;
+    let frac = mag & 4503599627370495;
+    if (expraw == 0 || expraw == 2047) { return false; }
+    let e = expraw - 1023;
+    if (e < 0 || e > 52) { return false; }
+    let sig = (1 << 52) + frac;
+    let shift = 52 - e;
+    if ((sig & ((1 << shift) - 1)) != 0) { return false; }
+    return ((sig >> shift) & 1) != 0;
+}
+
+fn trans_pow_int(x: f64, n: i64) f64 {
+    var base = x;
+    var exp = n;
+    var neg = 0;
+    if (exp < 0) {
+        neg = 1;
+        exp = 0 - exp;
+    }
+    var acc = self::trans_fc(4607182418800017408);
+    while (exp > 0) {
+        if ((exp & 1) != 0) { acc = acc * base; }
+        exp = exp >> 1;
+        if (exp > 0) { base = base * base; }
+    }
+    if (neg != 0) {
+        return self::trans_fc(4607182418800017408) / acc;
+    }
+    return acc;
+}
+
+fn trans_pow_core(xbits: u64, ybits: u64) u64 {
+    let xword = xbits.trunc_i64();
+    let yword = ybits.trunc_i64();
+    let xmag = xword & 9223372036854775807;
+    let ymag = yword & 9223372036854775807;
+    let xsign = (xword < 0);
+    let ysign = (yword < 0);
+    let xexp = (xmag >> 52) & 2047;
+    let yexp = (ymag >> 52) & 2047;
+    let xfrac = xmag & 4503599627370495;
+    let yfrac = ymag & 4503599627370495;
+    let one = self::trans_fc(4607182418800017408);
+    let qnan = self::trans_fc(9221120237041090560);
+
+    // y == 0 (including -0): 1 for every x, even NaN.
+    if (ymag == 0) { return self::trans_ub(4607182418800017408); }
+    // x == +1: 1 for every y, even NaN.
+    if (xword == 4607182418800017408) { return self::trans_ub(4607182418800017408); }
+    if (xexp == 2047 && xfrac != 0) { return f64_to_bits(qnan); }
+    if (yexp == 2047 && yfrac != 0) { return f64_to_bits(qnan); }
+    let xnan = (xexp == 2047 && xfrac != 0);
+    let ynan = (yexp == 2047 && yfrac != 0);
+
+    let yinf = (yexp == 2047 && yfrac == 0);
+    if (yinf) {
+        // |x| compared with 1 by magnitude bits.
+        var cmp = 0;
+        if (xmag > 4607182418800017408) { cmp = 1; }
+        else if (xmag < 4607182418800017408) { cmp = 0 - 1; }
+        if (cmp == 0) { return self::trans_ub(4607182418800017408); }
+        let want_inf = ((cmp > 0) != (ysign));
+        if (want_inf) { return self::trans_ub(9218868437227405312); }
+        return self::trans_ub(0);
+    }
+    let xinf = (xexp == 2047 && xfrac == 0);
+    let xzero = (xmag == 0);
+    let odd = self::trans_is_odd_integer(ybits);
+    let sign_neg = (xsign && odd);
+    if (xzero) {
+        if (ysign) {
+            if (sign_neg) { return (0 - 4503599627370496).trunc_u64(); }
+            return self::trans_ub(9218868437227405312);
+        }
+        if (sign_neg) { return (0 - 9223372036854775807 - 1).trunc_u64(); }
+        return self::trans_ub(0);
+    }
+    if (xinf) {
+        if (ysign) {
+            if (sign_neg) { return (0 - 9223372036854775807 - 1).trunc_u64(); }
+            return self::trans_ub(0);
+        }
+        if (sign_neg) { return (0 - 4503599627370496).trunc_u64(); }
+        return self::trans_ub(9218868437227405312);
+    }
+    if (xsign) {
+        if (!self::trans_is_integer(ybits)) { return f64_to_bits(qnan); }
+    }
+    let axbits = (xmag).trunc_u64();
+    let ax = f64_from_bits(axbits);
+    var result_bits: u64 = 0;
+    // Exact small integer exponents use binary exponentiation.
+    var used_int = 0;
+    if (self::trans_is_integer(ybits)) {
+        let yval = f64_from_bits(ybits);
+        let absy = f64_from_bits(ymag.trunc_u64());
+        if (absy <= f64_from_i64(4096)) {
+            let n = i64_from_f64(yval);
+            let r = self::trans_pow_int(ax, n);
+            result_bits = f64_to_bits(r);
+            used_int = 1;
+        }
+    }
+    if (used_int == 0) {
+        let logp = self::trans_log_dd_pos(ax);
+        let prod = self::trans_dd_mul(self::trans_dd_from(f64_from_bits(ybits)), logp);
+        result_bits = f64_to_bits(self::trans_exp_dd(prod));
+    }
+    if (sign_neg) { result_bits = result_bits | ((0 - 9223372036854775807 - 1).trunc_u64()); }
+    return result_bits;
+}
+
+// ---------------------------------------------------------------------------
+// Public binary64 bit-pattern API.
+
+pub fn f64_sin(bits: u64) u64 { return self::trans_sin_cos_bits(bits, 0); }
+pub fn f64_cos(bits: u64) u64 { return self::trans_sin_cos_bits(bits, 1); }
+pub fn f64_exp(bits: u64) u64 { return f64_to_bits(self::trans_exp_core(f64_from_bits(bits))); }
+pub fn f64_log(bits: u64) u64 { return f64_to_bits(self::trans_log_core(f64_from_bits(bits))); }
+pub fn f64_pow(x: u64, y: u64) u64 { return self::trans_pow_core(x, y); }
+
+// ---------------------------------------------------------------------------
+// Public binary32 bit-pattern API: widen exactly, evaluate in binary64, then
+// narrow once with round-to-nearest, ties-to-even.
+
+fn trans_widen32(bits: u64) u64 {
+    let f = f32_from_bits((bits & 4294967295).trunc_u32());
+    return f64_to_bits(f64_from_f32(f));
+}
+
+fn trans_narrow32(f64bits: u64) u64 {
+    let v = f64_from_bits(f64bits);
+    return f32_to_bits(f32_from_f64(v)).trunc_u64();
+}
+
+pub fn f32_sin(bits: u64) u64 {
+    return self::trans_narrow32(self::f64_sin(self::trans_widen32(bits)));
+}
+pub fn f32_cos(bits: u64) u64 {
+    return self::trans_narrow32(self::f64_cos(self::trans_widen32(bits)));
+}
+pub fn f32_exp(bits: u64) u64 {
+    return self::trans_narrow32(self::f64_exp(self::trans_widen32(bits)));
+}
+pub fn f32_log(bits: u64) u64 {
+    return self::trans_narrow32(self::f64_log(self::trans_widen32(bits)));
+}
+pub fn f32_pow(x: u64, y: u64) u64 {
+    return self::trans_narrow32(self::f64_pow(self::trans_widen32(x), self::trans_widen32(y)));
+}

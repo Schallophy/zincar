@@ -43,8 +43,12 @@ CHECKED = (
 )
 DECIMAL = FIXTURES / "decimal.zcr"
 F64_FORMAT = FIXTURES / "f64/format.zcr"
+F64_PARSE = FIXTURES / "f64/parse.zcr"
 F32_TYPED = FIXTURES / "f32/typed.zcr"
 F32_FORMAT = FIXTURES / "f32/format.zcr"
+F32_PARSE = FIXTURES / "f32/parse.zcr"
+MATH_FIXTURE = FIXTURES / "math.zcr"
+TRANSCEND_FIXTURE = FIXTURES / "transcend.zcr"
 CHECKED_INT = FIXTURES / "checked-int.zcr"
 SCALAR_CONVERSIONS = FIXTURES / "scalar-conversions.zcr"
 U64_ORDER = FIXTURES / "u64-order.zcr"
@@ -72,6 +76,10 @@ SOURCE_MODULES = {
     "tests/fixtures/checked-int.zcr": ("lib/checked_int.zcr",),
     "tests/fixtures/f64/format.zcr": ("lib/f64_format.zcr",),
     "tests/fixtures/f32/format.zcr": ("lib/f32_format.zcr",),
+    "tests/fixtures/f64/parse.zcr": ("lib/f64_parse.zcr",),
+    "tests/fixtures/f32/parse.zcr": ("lib/f32_parse.zcr",),
+    "tests/fixtures/math.zcr": ("lib/math.zcr",),
+    "tests/fixtures/transcend.zcr": ("lib/transcend.zcr",),
     "tests/fixtures/decimal.zcr": ("lib/decimal.zcr",),
     "tests/fixtures/local-tcp.zcr": ("lib/decimal.zcr",),
     "tests/fixtures/path-bytes.zcr": ("lib/path_bytes.zcr",),
@@ -108,7 +116,7 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
             FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
-            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, SCALAR_CONVERSIONS, F32_TYPED, F64_FORMAT, Path("lib/f64_format.zcr"), F32_FORMAT, Path("lib/f32_format.zcr"), Path("lib/shortest_decimal.zcr"), U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
+            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, SCALAR_CONVERSIONS, F32_TYPED, F64_FORMAT, Path("lib/f64_format.zcr"), F32_FORMAT, Path("lib/f32_format.zcr"), Path("lib/shortest_decimal.zcr"), F64_PARSE, F32_PARSE, MATH_FIXTURE, TRANSCEND_FIXTURE, Path("lib/f64_parse.zcr"), Path("lib/f32_parse.zcr"), Path("lib/float_parse.zcr"), Path("lib/float_bigint.zcr"), Path("lib/math.zcr"), Path("lib/transcend.zcr"), U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
             FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-returned-snapshot.zcr",
             FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
             FIXTURES / "encoding.zcr",
@@ -272,7 +280,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             fstr_exe = build("fstring" + suffix, FSTRING, *flags)
             verify(fstr_exe, status=42, output=fstring_out, errors=fstring_err)
         passed("fstring")
-        if target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
+        if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
             fstring_f64_out = (
                 b"0.3333333333333333\n"
                 b"4.2\n"
@@ -407,6 +415,15 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
             verify(build("f32-format" + suffix, F32_FORMAT, *flags), status=42)
             passed("f32-format" + suffix)
+        for label, fixture in (("f64-parse", F64_PARSE), ("f32-parse", F32_PARSE),
+                               ("math", MATH_FIXTURE), ("transcend", TRANSCEND_FIXTURE)):
+            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+                name = label + suffix
+                verify(build(name, fixture, *flags), status=42)
+                passed(name)
+                if not windows:
+                    verify(build(name + "-llvm", fixture, "--backend=llvm", *flags), status=42)
+                    passed(name + "-llvm (LLVM)")
         for label, fixture, status in (("checked-int", CHECKED_INT, 0),
                                        ("scalar-conversions", SCALAR_CONVERSIONS, 42),
                                        ("u64-order", U64_ORDER, 42),
@@ -433,7 +450,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                       ("-llvm-opt", ("--backend=llvm", "--opt"))):
                     verify(build(label + suffix, fixture, *flags), status=status)
                     passed(label + suffix + " (LLVM)")
-        if target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
+        if target in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 name = "f32-typed" + suffix
                 verify(build(name, F32_TYPED, *flags), status=42)

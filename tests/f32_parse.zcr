@@ -1,0 +1,137 @@
+// f32_parse.zcr — exact binary32 decimal parsing suite (bit-pattern API).
+
+use f32_parse
+use f32_format
+include "lib/suite.zcr";
+
+fn fp32_ub(v: i64) u64 { return v.trunc_u64(); }
+
+fn fp32_ok(s: scoped []u8, want: u64) bool {
+    match (f32_parse::parse_bits(s)) {
+        case Value(v) { return v == want; }
+        case Invalid(_) { return false; }
+    }
+    return false;
+}
+
+fn fp32_alias(s: scoped []u8, want: u64) bool {
+    match (f32_parse::f32_parse_bits(s)) {
+        case Value(v) { return v == want; }
+        case Invalid(_) { return false; }
+    }
+    return false;
+}
+
+fn fp32_bad(s: scoped []u8, at: i64) bool {
+    match (f32_parse::parse_bits(s)) {
+        case Value(_) { return false; }
+        case Invalid(got) { return got == at; }
+    }
+    return false;
+}
+
+fn fp32_roundtrip(bv: u64) bool {
+    var buf: [16]u8 = [];
+    let view = view_mut(buf);
+    let n = f32_format::format_bits(bv, view);
+    if (n <= 0) { return false; }
+    match (f32_parse::parse_bits(view[0..n])) {
+        case Value(v) { return v == bv; }
+        case Invalid(_) { return false; }
+    }
+    return false;
+}
+
+fn main(hp, sp) i64 {
+    let st = alloc(16);
+    tst_reset(st);
+    var ok = 1;
+
+    tst_out("[1/4] special values, signed zero and API surface\n");
+    ok = 1;
+    if (f32_parse::MAX_SIGNIFICANT_DIGITS != 160) { ok = 0; }
+    if (f32_parse::QNAN != 0x7fc00000) { ok = 0; }
+    if (f32_parse::POSITIVE_INFINITY != 0x7f800000) { ok = 0; }
+    if (!fp32_ok("0", fp32_ub(0))) { ok = 0; }
+    if (!fp32_ok("-0", fp32_ub(2147483648))) { ok = 0; }
+    if (!fp32_ok("+0e999999", fp32_ub(0))) { ok = 0; }
+    if (!fp32_ok("inf", fp32_ub(2139095040))) { ok = 0; }
+    if (!fp32_ok("-INFINITY", fp32_ub(4286578688))) { ok = 0; }
+    if (!fp32_ok("nan", fp32_ub(2143289344))) { ok = 0; }
+    if (!fp32_ok("-nan", fp32_ub(4290772992))) { ok = 0; }
+    if (!fp32_alias("1", fp32_ub(1065353216))) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "infinity/NaN, signed zero, constants and alias"); }
+    else { tst_bad(st, "special values or API surface differ"); }
+
+    tst_out("[2/4] exact decimal vectors and boundaries\n");
+    ok = 1;
+    if (!fp32_ok("1", fp32_ub(1065353216))) { ok = 0; }
+    if (!fp32_ok("-1", fp32_ub(3212836864))) { ok = 0; }
+    if (!fp32_ok("0.1", fp32_ub(1036831949))) { ok = 0; }
+    if (!fp32_ok("1.5", fp32_ub(1069547520))) { ok = 0; }
+    if (!fp32_ok("-2.5", fp32_ub(3223322624))) { ok = 0; }
+    if (!fp32_ok("1e-45", fp32_ub(1))) { ok = 0; }
+    if (!fp32_ok("1e-46", fp32_ub(0))) { ok = 0; }
+    if (!fp32_ok("7.006492321624085e-46", fp32_ub(0))) { ok = 0; }
+    if (!fp32_ok("7.006492321624086e-46", fp32_ub(1))) { ok = 0; }
+    if (!fp32_ok("3.4028235e38", fp32_ub(2139095039))) { ok = 0; }
+    if (!fp32_ok("3.4028235677973366e38", fp32_ub(2139095039))) { ok = 0; }
+    if (!fp32_ok("3.4028235677973367e38", fp32_ub(2139095040))) { ok = 0; }
+    if (!fp32_ok("3.4028236e38", fp32_ub(2139095040))) { ok = 0; }
+    if (!fp32_ok("-1e99", fp32_ub(4286578688))) { ok = 0; }
+    if (!fp32_ok("16777216", fp32_ub(1266679808))) { ok = 0; }
+    if (!fp32_ok("16777217", fp32_ub(1266679808))) { ok = 0; }
+    if (!fp32_ok("16777218", fp32_ub(1266679809))) { ok = 0; }
+    if (!fp32_ok("16777219", fp32_ub(1266679810))) { ok = 0; }
+    if (!fp32_ok("1.000000059604644775390625", fp32_ub(1065353216))) { ok = 0; }
+    if (!fp32_ok("1.0000000596046447753906251", fp32_ub(1065353217))) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "normal, subnormal, ties and overflow/underflow boundaries"); }
+    else { tst_bad(st, "decimal vector mismatch"); }
+
+    tst_out("[3/4] malformed input offsets\n");
+    ok = 1;
+    if (!fp32_bad("", 0)) { ok = 0; }
+    if (!fp32_bad("+", 1)) { ok = 0; }
+    if (!fp32_bad(".", 1)) { ok = 0; }
+    if (!fp32_bad("1e", 2)) { ok = 0; }
+    if (!fp32_bad("1e+", 3)) { ok = 0; }
+    if (!fp32_bad("1.2.3", 3)) { ok = 0; }
+    if (!fp32_bad(" 1", 0)) { ok = 0; }
+    if (!fp32_bad("1x", 1)) { ok = 0; }
+    if (!fp32_bad("in", 2)) { ok = 0; }
+    if (!fp32_bad("infx", 3)) { ok = 0; }
+    if (!fp32_bad("infinite", 7)) { ok = 0; }
+    if (!fp32_bad("infinityx", 8)) { ok = 0; }
+    if (!fp32_bad("nanx", 3)) { ok = 0; }
+    if (!fp32_bad("1\0", 1)) { ok = 0; }
+    if (!fp32_bad("1..2", 2)) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "syntax errors and missing digits report exact offsets"); }
+    else { tst_bad(st, "invalid offset mismatch"); }
+
+    tst_out("[4/4] round-trip with f32_format\n");
+    ok = 1;
+    var round_bits: [14]u64 = [
+        1, 2, 3, 8388607, 8388608, 1065353216, 1065353217,
+        2139095039, 1073741824, 1036831949, 3212836864,
+        2139095040, 4286578688, 0];
+    var ri = 0;
+    while (ri < 14) {
+        if (!fp32_roundtrip(round_bits[ri])) { ok = 0; }
+        ri = ri + 1;
+    }
+    var state: u64 = 95123456789;
+    var count = 0;
+    while (count < 120) {
+        state = state * 6364136223846793005 + 1442695040888963407;
+        let bv = (state & 4294967295).trunc_u64();
+        let expraw = (bv.trunc_i64() >> 23) & 255;
+        if (expraw != 255) {
+            if (!fp32_roundtrip(bv)) { ok = 0; }
+        }
+        count = count + 1;
+    }
+    if (ok != 0) { tst_ok(st, "shortest decimal round-trips for boundaries and LCG samples"); }
+    else { tst_bad(st, "format/parse round-trip differs"); }
+
+    return tst_summary(st, "F32PARSE");
+}
