@@ -775,7 +775,7 @@ fn ra_plan_target(g,f){
         vlo=0;
         vhi=((get64(g+RA_POOL)>>8)&255);
       }else{
-        vlo=((get64(g+RA_POOL)>>8)&255);
+        vlo=0;
         vhi=ra_target_nregs(g,f);
       }
       k=0;
@@ -783,9 +783,10 @@ fn ra_plan_target(g,f){
         let ii=get64(act+k*8);
         let kr=get64(ireg+ii*8);
         let ks=get64(isl+ii*8);
-        if(kr>=vlo&&kr<vhi&&get64(ius+ii*8)<get64(ius+cur*8)){
-          let e=get64(ien+ii*8);
-          let u=get64(ius+ii*8);
+        let e=get64(ien+ii*8);
+        let u=get64(ius+ii*8);
+        let cu=get64(ius+cur*8);
+        if(kr>=vlo&&kr<vhi&&(u<cu||(u==cu&&u>0&&e>get64(ien+cur*8)))){
           if(vk<0||u<vuses||
             (u==vuses&&e>vend)||
             (u==vuses&&e==vend&&ks>vslot)){
@@ -797,35 +798,6 @@ fn ra_plan_target(g,f){
           }
         }
         k=k+1;
-      }
-      if(vk<0&&vpass==0&&ccur==0){
-                // No caller-saved candidate: fall back to callee-saved (the cost is one extra save).
-                // A leaf function's bound is nregs, not the size of the callee pool.
-        let nr2=ra_target_nregs(g,f);
-        vlo=0;
-        vhi=((get64(g+RA_POOL)>>8)&255);
-        if(nr2<vhi){vhi=nr2;}
-        k=0;
-        while(k<an){
-          let ii=get64(act+k*8);
-          let kr=get64(ireg+ii*8);
-          let ks=get64(isl+ii*8);
-          if(kr>=vlo&&kr<vhi&&get64(ius+ii*8)<get64(ius+cur*8)){
-            let e=get64(ien+ii*8);
-            let u=get64(ius+ii*8);
-            if(vk<0||u<vuses||
-              (u==vuses&&e>vend)||
-              (u==vuses&&e==vend&&ks>vslot)){
-              vk=k;
-              vend=e;
-              vuses=u;
-              vslot=ks;
-              vreg=kr;
-            }
-          }
-          k=k+1;
-        }
-        vpass=1;
       }
       if(vk>=0){
         put64(ireg+cur*8,vreg);

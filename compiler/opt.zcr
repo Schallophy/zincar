@@ -290,19 +290,17 @@ fn opt_dce(f,c,ep){
     let k=ik(x);
     let dst=i_dst(x);
     var dead=0;
-    if((k==1||k==2)&&dst>=0&&dst<OPT_CAP){
-      if(opt_cnt(c,dst,ep)==0){
-        dead=1;
-      }else if(k==2&&vtag(x+32,0)==1&&vnum(x+32,0)==dst){
-        dead=1;// a self-copy defines nothing (counts stay balanced below)
+    if(dst>=0&&dst<OPT_CAP){
+      if(k==1||k==2){
+        if(opt_cnt(c,dst,ep)==0||(k==2&&vtag(x+32,0)==1&&vnum(x+32,0)==dst)){dead=1;}
+      }else if(k==3&&i_f1(x)!=4&&i_f1(x)!=5&&i_f1(x)!=IR_U64_UDIV&&i_f1(x)!=IR_U64_UREM){
+        if(opt_cnt(c,dst,ep)==0){dead=1;}
       }
     }
     if(dead!=0){
-      if(k==2){// the Copy's source loses one reader
-        if(vtag(x+32,0)==1){
-          let n=vnum(x+32,0);
-          if(n<OPT_CAP){opt_bump(c,n,0-1,ep);}
-        }
+      if(k==2||k==3){
+        if(vtag(x+32,0)==1){let n=vnum(x+32,0);if(n<OPT_CAP){opt_bump(c,n,0-1,ep);}}
+        if(k==3&&vtag(x+32,1)==1){let n=vnum(x+32,1);if(n<OPT_CAP){opt_bump(c,n,0-1,ep);}}
       }
       if(prev==0){
         put64(f+24,nx);
@@ -349,7 +347,7 @@ fn opt_dce(f,c,ep){
 // from here instead of keeping them as live locals — the S10b self-build spill
 // budget is sensitive to live-variable growth in opt_module/opt_copy_fold, as
 // the earlier mask-context packing showed.
-const CC_BYTES=40;
+const CC_BYTES=64;
 fn opt_dcnt(cc,n){
   if(n<0||n>=OPT_CAP){return 0;}
   let dc=get64(cc+8);
@@ -1108,6 +1106,38 @@ fn opt_sext(f,mc){
  }
  return 0;
 }
+fn oad_ms1(v){
+ var n=0;var x=v;
+ while(x>1&&(x&1)==0){x=x>>1;n=n+1;}
+ if(x==1&&n>0){return n;}
+ return 0;
+}
+fn opt_mshift(f,c,ep){
+ var x=fn_head(f);
+ while(x!=0){
+  let nx=i_next(x);
+  if(nx!=0&&ik(x)==3&&(i_f1(x)==10||i_f1(x)==IR_U64_USHR)&&vtag(x+32,1)==0){
+   let k=vnum(x+32,1);let d=i_dst(x);
+   if(k>0&&k<64&&d>=0&&d<OPT_CAP&&ik(nx)==3&&i_f1(nx)==6&&
+     !(vtag(x+32,0)==1&&vnum(x+32,0)==d)&&opt_cnt(c,d,ep)==1){
+    var sd=0-1;
+    if(vtag(nx+32,0)==1&&vnum(nx+32,0)==d){sd=0;}
+    else if(vtag(nx+32,1)==1&&vnum(nx+32,1)==d){sd=1;}
+    if(sd>=0&&vtag(nx+32,1-sd)==0){
+     let m=oad_ms1(vnum(nx+32,1-sd)+1);
+     if(m>0&&k+m<64){
+      let op=i_f1(x);
+      put64(x+16,6);vset(x+32,1,0,(1<<(k+m))-1);
+      put64(nx+16,op);vset(nx+32,0,1,d);vset(nx+32,1,0,k);
+      return 1;
+     }
+    }
+   }
+  }
+  x=nx;
+ }
+ return 0;
+}
 fn opt_mul_norm(f,cc){
   let counts=get64(cc);
   let ep=get64(cc+24);
@@ -1409,6 +1439,119 @@ fn opt_unroll_module(h){
  while(f!=0){opt_u_func(h,f,st,lst);f=get64(f);}
  return 0;
 }
+// Drop dead pure self-update chains, then fold block-local affine addresses into load/store offsets.
+fn oad_pur(x){
+ let k=ik(x);
+ if(k==1||k==2){return 1;}
+ if(k==3){let op=i_f1(x);if(op!=4&&op!=5&&op!=IR_U64_UDIV&&op!=IR_U64_UREM&&ir_float(op)==0){return 1;}}
+ return 0;
+}
+fn oad_s1(sc,ep,n,d,sk){
+ if(n<0||n>=OPT_CAP||n==sk){return 0;}
+ let p=sc+n*16;
+ if(get64(p+8)!=ep){put64(p,d);put64(p+8,ep);}else{put64(p,get64(p)+d);}
+ return 0;
+}
+fn oad_si(x,sc,ep,d,sk){
+ let k=ik(x);
+ if(k==2||k==4||(k==10&&i_dst(x)!=0-1)){if(vtag(x+32,0)==1){oad_s1(sc,ep,vnum(x+32,0),d,sk);}}
+ else if(k==3||k==5){
+  if(vtag(x+32,0)==1){oad_s1(sc,ep,vnum(x+32,0),d,sk);}
+  if(vtag(x+32,1)==1){oad_s1(sc,ep,vnum(x+32,1),d,sk);}
+ }else if(k==8){if(vtag(x+32,0)==1){oad_s1(sc,ep,vnum(x+32,0),d,sk);}}
+ else if(k==9||k==13){let ap=i_argp(x);var j=0;while(j<i_nargs(x)){if(get64(ap+j*16)==1){oad_s1(sc,ep,get64(ap+j*16+8),d,sk);}j=j+1;}}
+ return 0;
+}
+fn oad_sd(f,cc){
+ put64(cc+56,get64(cc+56)+1);let ep=get64(cc+56);let sc=get64(cc+48);
+ var x=fn_head(f);
+ while(x!=0){var sk=0-1;if(oad_pur(x)!=0){sk=i_dst(x);}oad_si(x,sc,ep,1,sk);x=i_next(x);}
+ var kd=1;var tot=0;
+ while(kd!=0){
+  kd=0;var pr=0;x=fn_head(f);
+  while(x!=0){
+   let nx=i_next(x);
+   if(oad_pur(x)!=0){
+    let d=i_dst(x);
+    if(d>=0&&d<OPT_CAP&&(get64(sc+d*16+8)!=ep||get64(sc+d*16)==0)){
+     oad_si(x,sc,ep,0-1,d);opt_unlink(f,pr,x,nx);kd=kd+1;tot=tot+1;x=nx;continue;
+    }
+   }
+   pr=x;x=nx;
+  }
+ }
+ return tot;
+}
+const AD_AE=64;const AD_AT=AD_AE+OPT_CAP*8;const AD_AN=AD_AT+OPT_CAP*8;const AD_AO=AD_AN+OPT_CAP*8;const AD_AL=AD_AO+OPT_CAP*8;const AD_BYTES=AD_AL+OPT_CAP*8;
+fn oad_i(ac){zcr_memset(ac+AD_AE,0,OPT_CAP*8);put64(ac,1);put64(ac+8,0);put64(ac+16,0);return 0;}
+fn oad_r(ac){put64(ac,get64(ac)+1);put64(ac+8,0);return 0;}
+fn oad_s(ac,t,rt,rn,off,e){
+ let ae=ac+AD_AE;
+ if(get64(ae+t*8)!=e){let n=get64(ac+8);put64(ac+AD_AL+n*8,t);put64(ac+8,n+1);put64(ae+t*8,e);}
+ put64(ac+AD_AT+t*8,rt);put64(ac+AD_AN+t*8,rn);put64(ac+AD_AO+t*8,off);return 0;
+}
+fn oad_p(ac,R,k,e,keep){
+ let ae=ac+AD_AE;let at=ac+AD_AT;let an=ac+AD_AN;let ao=ac+AD_AO;let al=ac+AD_AL;
+ var i=0;let cnt=get64(ac+8);
+ while(i<cnt){
+  let t=get64(al+i*8);
+  if(get64(ae+t*8)==e&&get64(at+t*8)==1&&get64(an+t*8)==R){if(keep!=0){put64(ao+t*8,get64(ao+t*8)-k);}else{put64(at+t*8,0);}}
+  i=i+1;
+ }
+ return 0;
+}
+fn oad_m(ac,x,e){
+ if(vtag(x+32,0)!=1){return 0;}
+ let t=vnum(x+32,0);
+ if(t<0||t>=OPT_CAP||get64(ac+AD_AE+t*8)!=e||get64(ac+AD_AT+t*8)==0){return 0;}
+ let rt=get64(ac+AD_AT+t*8);let rn=get64(ac+AD_AN+t*8);let off=get64(ac+AD_AO+t*8);let im=i_imm(x);
+ if(im<0-1073741824||im>1073741824||off<0-1073741824||off>1073741824){return 0;}
+ let ni=im+off;if(ni<0-2147483648||ni>2147483647||(rt==1&&rn==t&&ni==im)){return 0;}
+ vset(x+32,0,rt,rn);put64(x+24,ni);put64(ac+16,get64(ac+16)+1);return 1;
+}
+fn oad_d(ac,x,e){
+ let R=i_dst(x);if(R<0||R>=OPT_CAP){return 0;}
+ put64(ac+24,0);let k=ik(x);
+ if(k==2){
+  let st=vtag(x+32,0);let sn=vnum(x+32,0);
+  if(st==2){put64(ac+24,1);put64(ac+32,2);put64(ac+40,sn);put64(ac+48,0);}
+  else if(st==1&&sn>=0&&sn<OPT_CAP){
+   put64(ac+24,1);
+   if(get64(ac+AD_AE+sn*8)==e&&get64(ac+AD_AT+sn*8)!=0){put64(ac+32,get64(ac+AD_AT+sn*8));put64(ac+40,get64(ac+AD_AN+sn*8));put64(ac+48,get64(ac+AD_AO+sn*8));}
+   else{put64(ac+32,1);put64(ac+40,sn);put64(ac+48,0);}
+  }
+ }else if(k==3){
+  let op=i_f1(x);
+  if((op==1||op==2)&&vtag(x+32,0)!=0){
+   var bs=0;var im=0;var ok=0;
+   if(vtag(x+32,1)==0&&(vtag(x+32,0)==1||vtag(x+32,0)==2)){bs=0;im=vnum(x+32,1);ok=1;}
+   else if(op==1&&vtag(x+32,0)==0&&(vtag(x+32,1)==1||vtag(x+32,1)==2)){bs=1;im=vnum(x+32,0);ok=1;}
+   if(ok!=0){
+    let st=vtag(x+32,bs);let sn=vnum(x+32,bs);if(op==2){im=0-im;}
+    if(st==2){put64(ac+24,1);put64(ac+32,2);put64(ac+40,sn);put64(ac+48,im);}
+    else if(sn>=0&&sn<OPT_CAP){
+     put64(ac+24,1);
+     if(get64(ac+AD_AE+sn*8)==e&&get64(ac+AD_AT+sn*8)!=0){put64(ac+32,get64(ac+AD_AT+sn*8));put64(ac+40,get64(ac+AD_AN+sn*8));put64(ac+48,get64(ac+AD_AO+sn*8)+im);}
+     else{put64(ac+32,1);put64(ac+40,sn);put64(ac+48,im);}
+    }
+   }
+  }
+ }
+ let h=get64(ac+24);
+ if(h!=0&&get64(ac+32)==1&&get64(ac+40)==R){oad_p(ac,R,get64(ac+48),e,1);oad_s(ac,R,1,R,0,e);}
+ else{oad_p(ac,R,0,e,0);put64(ac+AD_AT+R*8,0);if(h!=0){oad_s(ac,R,get64(ac+32),get64(ac+40),get64(ac+48),e);}}
+ return 0;
+}
+fn oad(f,ac){
+ put64(ac+16,0);oad_r(ac);var e=get64(ac);var x=fn_head(f);
+ while(x!=0){
+  let k=ik(x);
+  if(k==6||k==7||k==8||k==10){oad_r(ac);e=get64(ac);}
+  else{if(k==4||k==5){oad_m(ac,x,e);}if(i_isdef(x)!=0){oad_d(ac,x,e);}}
+  x=i_next(x);
+ }
+ return get64(ac+16);
+}
 fn opt_module(h){
  let t=alloc(OPT_VAL_BYTES);
  let c=alloc(OPT_CNT_BYTES);
@@ -1427,12 +1570,15 @@ fn opt_module(h){
  put64(cc+16,0);// value epoch
  put64(cc+24,0);// count epoch
  put64(cc+32,1);// def-count generation
+ put64(cc+40,alloc(AD_BYTES));oad_i(get64(cc+40));
+ put64(cc+48,alloc(OPT_CAP*16));put64(cc+56,0);
   // All tables are invalidated by epoch; initial values are 0 and epochs start at 1, so 0 never matches.
  var i=0;
  while(i<OPT_CAP){
   put64(t+i*24+16,0);
   put64(c+i*16+8,0);
   put64(mt+i*16+8,0);
+  put64(get64(cc+48)+i*16+8,0);
   put64(ct+i*32+16,0);
   put64(vt+i*16+8,0);
   i=i+1;
@@ -1469,6 +1615,13 @@ fn opt_module(h){
      put64(cc+24,get64(cc+24)+1);
      opt_count(f,c,get64(cc+24));
     }else if(opt_sink_copy(f,cc)!=0){
+     put64(cc+24,get64(cc+24)+1);
+     opt_count(f,c,get64(cc+24));
+    }else if(opt_mshift(f,c,get64(cc+24))!=0){
+     put64(cc+24,get64(cc+24)+1);
+     opt_count(f,c,get64(cc+24));
+    }else if(oad(f,get64(cc+40))!=0){
+     oad_sd(f,cc);
      put64(cc+24,get64(cc+24)+1);
      opt_count(f,c,get64(cc+24));
     }else{
