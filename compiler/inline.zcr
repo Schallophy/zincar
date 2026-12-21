@@ -106,7 +106,7 @@ fn il_find(h, name) {
     return 0;
 }
 
-fn il_inlinable(f) {
+fn il_inlinable(f, cap) {
     if (zcr_strcmp(sdata(fn_name(f)), "main") == 0) {
         return 0;
     }
@@ -125,7 +125,7 @@ fn il_inlinable(f) {
                 return 0;            // instructions after Ret
             }
             n = n + 1;
-            if (n > INLINE_MAX_INST) {
+            if (n > cap) {
                 return 0;
             }
         } else {
@@ -214,7 +214,7 @@ fn il_seen_label(seen, n, name) {
 // A bounded leaf whose body may contain forward branches and multiple returns,
 // but not loops (a back edge would be duplicated into the caller and is not a
 // natural inline candidate).
-fn il_inlinable_cfg(f) {
+fn il_inlinable_cfg(f, cap) {
     if (zcr_strcmp(sdata(fn_name(f)), "main") == 0) { return 0; }
     let seen = alloc(IL_MAX_LABELS * 8);
     var x = fn_head(f);
@@ -244,7 +244,7 @@ fn il_inlinable_cfg(f) {
         } else {
             return 0;
         }
-        if (n > INLINE_MAX_INST) { return 0; }
+        if (n > cap) { return 0; }
         x = i_next(x);
     }
     if (nret == 0 || ik(fn_tail(f)) != 10) { return 0; }
@@ -392,7 +392,7 @@ fn il_splice(f, prev, x, first, last, after) {
 }
 
 // Returns the number of instructions this function added.
-fn inline_func(h, f, limit) {
+fn inline_func(h, f, limit, cap) {
     var budget = limit;
     var next_temp = il_tmp_max(f) + 1;
     let lstate = alloc(8);
@@ -413,10 +413,10 @@ fn inline_func(h, f, limit) {
             x = after;
             continue;
         }
-        let simple = il_inlinable(callee);
+        let simple = il_inlinable(callee, cap);
         var cost = 0;
         if (simple != 0) { cost = il_count_inst(callee) + 1; }
-        else { cost = il_inlinable_cfg(callee); }
+        else { cost = il_inlinable_cfg(callee, cap); }
         if (cost == 0 || cost > budget) {
             prev = x;
             x = after;
@@ -452,14 +452,21 @@ fn inline_func(h, f, limit) {
     return added;
 }
 
-fn inline_module(h) {
+// Inline leaf callees up to `cap` instructions; inline_module uses the general
+// optimization cap, while the LLVM backend asks for a smaller cap to expose
+// only tiny wrappers for width inference without disturbing larger helpers.
+fn inline_module_cap(h, cap) {
     var total = 0;
     var f = fns(h);
     while (f != 0 && total < INLINE_MODULE_BUDGET) {
         var budget = INLINE_MODULE_BUDGET - total;
         if (budget > INLINE_BUDGET) { budget = INLINE_BUDGET; }
-        total = total + inline_func(h, f, budget);
+        total = total + inline_func(h, f, budget, cap);
         f = get64(f);
     }
     return 0;
+}
+
+fn inline_module(h) {
+    return inline_module_cap(h, INLINE_MAX_INST);
 }

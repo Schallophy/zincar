@@ -4,10 +4,19 @@
 // emitted below.
 
 include "ir.zcr";
+include "inline.zcr";
 
 const LL_HEAP_BYTES = 65536;
 const LL_ROT_TMP_MAX = 4096;
 const LL_ADDR_TMP_MAX = 4096;
+// Width table entry layout: +0 kind, +8 possible-one bits, +16 demand bits,
+// +24 representation kind, +32 unique def, +40 def position, +48 def block,
+// +56 use count, +64 flags, +72/+80 fixed-point scratch; 96 bytes per
+// temporary. The analysis runs on the ordinary (no --opt) path too, because
+// the IR keeps every integer in an i64 slot while the frontend expresses
+// narrow types with explicit masks and shift pairs.
+// Kind-set bits: 1 U8, 2 U16, 4 U32, 8 S8, 16 S16, 32 S32; a value guarantees
+// a kind when every definition fits that range and extension.
 // Zero-initialized arrays up to this many bytes are lowered directly instead
 // of keeping the pointer-walking loop emitted for array initializers.
 const LL_ZERO_INLINE_MAX = 64;
@@ -35,6 +44,563 @@ fn ll_wty(g, w) {
     else if (w == 4) { bo(g, "i32"); }
     else if (w == 2) { bo(g, "i16"); }
     else { bo(g, "i8"); }
+    return 0;
+}
+
+// Bit-width type name for the width analysis (bits are 8, 16, 32 or 64).
+fn ll_ibty(g, bits) {
+    if (bits == 64) { bo(g, "i64"); }
+    else if (bits == 32) { bo(g, "i32"); }
+    else if (bits == 16) { bo(g, "i16"); }
+    else { bo(g, "i8"); }
+    return 0;
+}
+
+// Low `bits` bits set (bits in 0..64); avoids an out-of-range shift.
+fn ll_lowmask(bits) {
+    if (bits <= 0) { return 0; }
+    if (bits >= 64) { return 0 - 1; }
+    return (1 << bits) - 1;
+}
+
+fn ll_bitlen(v) {
+    if (v < 0) { return 64; }
+    if (v == 0) { return 0; }
+    var n = 0;
+    var x = v;
+    while (x != 0) {
+        x = x >> 1;
+        n = n + 1;
+    }
+    return n;
+}
+
+// Canonical kind bits guaranteed by an exact immediate value.
+fn ll_kind_const(v) {
+    var k = 0;
+    if (v >= 0 && v <= 255) { k = k | 1; }
+    if (v >= 0 && v <= ((1 << 16) - 1)) { k = k | 2; }
+    if (v >= 0 && v <= 4294967295) { k = k | 4; }
+    if (v >= 0 - 128 && v <= 127) { k = k | 8; }
+    if (v >= 0 - ((1 << 15)) && v <= ((1 << 15) - 1)) { k = k | 16; }
+    if (v >= 0 - 2147483648 && v <= 2147483647) { k = k | 32; }
+    return k;
+}
+
+// Canonical kinds guaranteed by a value whose set bits are a subset of m.
+fn ll_kind_from_ones(m) {
+    var k = 0;
+    if (m >= 0) {
+        if (m <= 255) { k = k | 1; }
+        if (m <= ((1 << 16) - 1)) { k = k | 2; }
+        if (m <= 4294967295) { k = k | 4; }
+        if (m <= 127) { k = k | 8; }
+        if (m <= ((1 << 15) - 1)) { k = k | 16; }
+        if (m <= 2147483647) { k = k | 32; }
+    }
+    return k;
+}
+
+// One canonical kind bit: narrowest width, unsigned preferred when both exact.
+fn ll_kind_bit(k) {
+    if (k & 1) { return 1; }
+    if (k & 8) { return 8; }
+    if (k & 2) { return 2; }
+    if (k & 16) { return 16; }
+    if (k & 4) { return 4; }
+    if (k & 32) { return 32; }
+    return 0;
+}
+
+fn ll_kind_bits(k) {
+    if ((k & (1 | 8)) != 0) { return 8; }
+    if ((k & (2 | 16)) != 0) { return 16; }
+    if ((k & (4 | 32)) != 0) { return 32; }
+    return 64;
+}
+
+fn ll_w_entry(g, d) {
+    let mx = get64(g + 240);
+    if (mx < 0 || d < 0 || d > mx) { return 0; }
+    return get64(g + 232) + d * 96;
+}
+
+fn ll_rep_bits(g, d) {
+    let e = ll_w_entry(g, d);
+    if (e == 0) { return 64; }
+    let r = get64(e + 24);
+    if (r == 0) { return 64; }
+    return ll_kind_bits(r);
+}
+
+fn ll_rep_signed(g, d) {
+    let e = ll_w_entry(g, d);
+    if (e == 0) { return 0; }
+    let r = get64(e + 24);
+    if ((r & (8 | 16 | 32)) != 0) { return 1; }
+    return 0;
+}
+
+fn ll_w_okind(t, base, slot) {
+    let tag = vtag(base, slot);
+    let num = vnum(base, slot);
+    if (tag == 0) { return ll_kind_const(num); }
+    if (tag == 1 && num >= 0 && num < LL_ROT_TMP_MAX) {
+        return get64(t + num * 96);
+    }
+    return 0;
+}
+
+fn ll_w_oones(t, base, slot) {
+    let tag = vtag(base, slot);
+    let num = vnum(base, slot);
+    if (tag == 0) { return num; }
+    if (tag == 1 && num >= 0 && num < LL_ROT_TMP_MAX) {
+        return get64(t + num * 96 + 8);
+    }
+    return 0 - 1;
+}
+
+// Compute the transfer for one defining instruction into g+288 (kind) and
+// g+296 (possible-one mask). Both are sound over-approximations/under-approximations
+// of the value's guaranteed properties, suitable for a monotone fixed point.
+fn ll_w_transfer(g, t, x) {
+    var ko = 0;
+    var oo = 0 - 1;
+    let k = ik(x);
+    if (k == 1) {
+        let v = i_imm(x);
+        ko = ll_kind_const(v);
+        oo = v;
+    } else if (k == 2) {
+        ko = ll_w_okind(t, x + 32, 0);
+        oo = ll_w_oones(t, x + 32, 0);
+    } else if (k == 3) {
+        let op = i_f1(x);
+        if (ir_f64(op)) {
+            ko = 0; oo = 0 - 1;
+        } else if (op >= 11 && op <= 16) {
+            ko = 63; oo = 1;
+        } else if (op == 6 || op == 7 || op == 8) {
+            let oa = ll_w_oones(t, x + 32, 0);
+            let ob = ll_w_oones(t, x + 32, 1);
+            if (op == 6) { oo = oa & ob; } else { oo = oa | ob; }
+            ko = ll_kind_from_ones(oo) |
+                 (ll_w_okind(t, x + 32, 0) & ll_w_okind(t, x + 32, 1));
+        } else if (op == 9) {
+            let oa = ll_w_oones(t, x + 32, 0);
+            if (vtag(x + 32, 1) == 0) {
+                let c = vnum(x + 32, 1) & 63;
+                oo = oa << c;
+                ko = ll_kind_from_ones(oo);
+            } else {
+                ko = 0; oo = 0 - 1;
+            }
+        } else if (op == 10) {
+            let oa = ll_w_oones(t, x + 32, 0);
+            let ka = ll_w_okind(t, x + 32, 0);
+            if (vtag(x + 32, 1) == 0) {
+                let c = vnum(x + 32, 1) & 63;
+                oo = oa >> c;
+            } else {
+                oo = 0 - 1;
+            }
+            ko = ka;
+            if (vtag(x + 32, 0) == 1 && vtag(x + 32, 1) == 0) {
+                let qe = ll_w_entry(g, vnum(x + 32, 0));
+                if (qe != 0) {
+                    let qf = get64(qe + 64);
+                    if ((qf & 4) != 0) {
+                        let w = qf >> 8;
+                        if (vnum(x + 32, 1) == 64 - w) {
+                            if (w == 8) { ko = ko | 8; }
+                            else if (w == 16) { ko = ko | 16; }
+                            else if (w == 32) { ko = ko | 32; }
+                        }
+                    }
+                }
+            }
+        } else {
+            ko = 0; oo = 0 - 1;
+        }
+    } else if (k == 4) {
+        let w = i_f1(x);
+        if (w == 1) { oo = 255; }
+        else if (w == 2) { oo = 65535; }
+        else if (w == 4) { oo = 4294967295; }
+        else { oo = 0 - 1; }
+        if (w < 8) { ko = ll_kind_from_ones(oo); }
+    }
+    put64(g + 288, ko);
+    put64(g + 296, oo);
+    return 0;
+}
+
+fn ll_w_use_p(t, mx, p) {
+    if (get64(p) == 1) {
+        let n = get64(p + 8);
+        if (n >= 0 && n <= mx) {
+            let e = t + n * 96;
+            put64(e + 56, get64(e + 56) + 1);
+        }
+    }
+    return 0;
+}
+
+fn ll_w_use(t, mx, base, slot) {
+    if (vtag(base, slot) == 1) {
+        let n = vnum(base, slot);
+        if (n >= 0 && n <= mx) {
+            let e = t + n * 96;
+            put64(e + 56, get64(e + 56) + 1);
+        }
+    }
+    return 0;
+}
+
+fn ll_w_mark_def(t, mx, x, d, pos, block) {
+    if (d < 0 || d > mx) { return 0; }
+    let e = t + d * 96;
+    put64(e + 64, get64(e + 64) | 2);
+    if (get64(e + 32) == 0) {
+        put64(e + 32, x);
+        put64(e + 40, pos);
+        put64(e + 48, block);
+    } else {
+        put64(e + 32, 0 - 1);
+    }
+    return 0;
+}
+
+// Mark the canonical signed narrow lowering `(a << k) >> k` with k in {32,48,56}.
+// The outer shift gets S_W in its kind transfer; when the inner shift result is
+// used only here, its own emission is skipped and the outer one copies the low
+// W bits of the source.
+fn ll_w_sext_mark(g, x, pos, block) {
+    if (ik(x) != 3 || i_f1(x) != 10 || vtag(x + 32, 0) != 1 || vtag(x + 32, 1) != 0) { return 0; }
+    let k = vnum(x + 32, 1);
+    var w = 0;
+    if (k == 56) { w = 8; }
+    else if (k == 48) { w = 16; }
+    else if (k == 32) { w = 32; }
+    else { return 0; }
+    let qe = ll_w_entry(g, vnum(x + 32, 0));
+    if (qe == 0) { return 0; }
+    let y = get64(qe + 32);
+    if (y == 0 || y == 0 - 1) { return 0; }
+    if (get64(qe + 48) != block || get64(qe + 40) >= pos) { return 0; }
+    if (ik(y) != 3 || i_f1(y) != 9 || vtag(y + 32, 1) != 0 || vnum(y + 32, 1) != k) { return 0; }
+    put64(qe + 64, get64(qe + 64) | 4 | (w << 8));
+    if (get64(qe + 56) == 1) {
+        put64(qe + 64, get64(qe + 64) | 1);
+    }
+    return 0;
+}
+
+// Demand propagation: record that `bits` low bits of an operand are observed.
+// Returns 1 when the destination's requirement grew.
+fn ll_w_dreq(g, base, slot, bits) {
+    if (bits <= 0 || bits > 64) { return 0; }
+    if (vtag(base, slot) != 1) { return 0; }
+    let e = ll_w_entry(g, vnum(base, slot));
+    if (e == 0) { return 0; }
+    if (bits > get64(e + 16)) {
+        put64(e + 16, bits);
+        return 1;
+    }
+    return 0;
+}
+
+fn ll_w_dreq_p(g, p, bits) {
+    if (get64(p) != 1) { return 0; }
+    let e = ll_w_entry(g, get64(p + 8));
+    if (e == 0) { return 0; }
+    if (bits > get64(e + 16)) {
+        put64(e + 16, bits);
+        return 1;
+    }
+    return 0;
+}
+
+fn ll_w_demand_inst(g, t, mx, x) {
+    let k = ik(x);
+    var changed = 0;
+    if (k == 2) {
+        let d = i_dst(x);
+        if (d >= 0 && d <= mx) {
+            let bits = get64(t + d * 96 + 16);
+            return ll_w_dreq(g, x + 32, 0, bits);
+        }
+        return 0;
+    }
+    if (k == 3) {
+        let op = i_f1(x);
+        let d = i_dst(x);
+        var bits = 0;
+        if (d >= 0 && d <= mx) { bits = get64(t + d * 96 + 16); }
+        if (ir_f64(op)) {
+            changed = ll_w_dreq(g, x + 32, 0, 64) | ll_w_dreq(g, x + 32, 1, 64);
+            return changed;
+        }
+        if (op >= 11 && op <= 16) {
+            changed = ll_w_dreq(g, x + 32, 0, 64) | ll_w_dreq(g, x + 32, 1, 64);
+            return changed;
+        }
+        if (bits == 0) { return 0; }
+        if (op == 1 || op == 2 || op == 3 || op == 7 || op == 8) {
+            changed = ll_w_dreq(g, x + 32, 0, bits) | ll_w_dreq(g, x + 32, 1, bits);
+            return changed;
+        }
+        if (op == 6) {
+            if (vtag(x + 32, 0) == 0 && vtag(x + 32, 1) == 1) {
+                let m = vnum(x + 32, 0) & ll_lowmask(bits);
+                return ll_w_dreq(g, x + 32, 1, ll_bitlen(m));
+            }
+            if (vtag(x + 32, 1) == 0 && vtag(x + 32, 0) == 1) {
+                let m = vnum(x + 32, 1) & ll_lowmask(bits);
+                return ll_w_dreq(g, x + 32, 0, ll_bitlen(m));
+            }
+            changed = ll_w_dreq(g, x + 32, 0, bits) | ll_w_dreq(g, x + 32, 1, bits);
+            return changed;
+        }
+        if (op == 4 || op == 5) {
+            changed = ll_w_dreq(g, x + 32, 0, 64) | ll_w_dreq(g, x + 32, 1, 64);
+            return changed;
+        }
+        if (op == 9) {
+            if (vtag(x + 32, 1) == 0) {
+                let c = vnum(x + 32, 1) & 63;
+                if (bits > c) { return ll_w_dreq(g, x + 32, 0, bits - c); }
+                return 0;
+            }
+            changed = ll_w_dreq(g, x + 32, 0, 64) | ll_w_dreq(g, x + 32, 1, 64);
+            return changed;
+        }
+        if (op == 10) {
+            if (vtag(x + 32, 1) == 0) {
+                let c = vnum(x + 32, 1) & 63;
+                var n = bits + c;
+                if (n > 64) { n = 64; }
+                return ll_w_dreq(g, x + 32, 0, n);
+            }
+            changed = ll_w_dreq(g, x + 32, 0, 64) | ll_w_dreq(g, x + 32, 1, 64);
+            return changed;
+        }
+        changed = ll_w_dreq(g, x + 32, 0, 64) | ll_w_dreq(g, x + 32, 1, 64);
+        return changed;
+    }
+    if (k == 4) {
+        return ll_w_dreq(g, x + 32, 0, 64);
+    }
+    if (k == 5) {
+        changed = ll_w_dreq(g, x + 32, 0, 64);
+        changed = changed | ll_w_dreq(g, x + 32, 1, i_f1(x) * 8);
+        return changed;
+    }
+    if (k == 8) {
+        return ll_w_dreq(g, x + 32, 0, 64);
+    }
+    if (k == 9 || k == 13) {
+        let ap = i_argp(x);
+        var j = 0;
+        while (j < i_nargs(x)) {
+            changed = changed | ll_w_dreq_p(g, ap + j * 16, 64);
+            j = j + 1;
+        }
+        return changed;
+    }
+    if (k == 10) {
+        if (i_dst(x) == 0 - 1) { return 0; }
+        return ll_w_dreq(g, x + 32, 0, 64);
+    }
+    return 0;
+}
+
+fn ll_w_prepare(g, f, mx) {
+    put64(g + 240, 0 - 1);
+    let t = get64(g + 232);
+    if (t == 0 || mx < 0 || mx >= LL_ROT_TMP_MAX) { return 0; }
+    var n = 0;
+    while (n <= mx) {
+        let e = t + n * 96;
+        put64(e + 0, 0);
+        put64(e + 8, 0 - 1);
+        put64(e + 16, 0);
+        put64(e + 24, 0);
+        put64(e + 32, 0);
+        put64(e + 40, 0);
+        put64(e + 48, 0);
+        put64(e + 56, 0);
+        put64(e + 64, 0);
+        put64(e + 72, 0);
+        put64(e + 80, 0);
+        n = n + 1;
+    }
+    put64(g + 240, mx);
+    var x = fn_head(f);
+    var block = 1;
+    var pos = 1;
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 6) { block = block + 1; }
+        if (k == 2) { ll_w_use(t, mx, x + 32, 0); }
+        else if (k == 3) { ll_w_use(t, mx, x + 32, 0); ll_w_use(t, mx, x + 32, 1); }
+        else if (k == 4) { ll_w_use(t, mx, x + 32, 0); }
+        else if (k == 5) { ll_w_use(t, mx, x + 32, 0); ll_w_use(t, mx, x + 32, 1); }
+        else if (k == 8) { ll_w_use(t, mx, x + 32, 0); }
+        else if (k == 9 || k == 13) {
+            let ap = i_argp(x);
+            var j = 0;
+            while (j < i_nargs(x)) { ll_w_use_p(t, mx, ap + j * 16); j = j + 1; }
+        } else if (k == 10 && i_dst(x) != 0 - 1) {
+            ll_w_use(t, mx, x + 32, 0);
+        }
+        if (i_isdef(x)) { ll_w_mark_def(t, mx, x, i_dst(x), pos, block); }
+        if (k == 7 || k == 8 || k == 10) { block = block + 1; }
+        x = i_next(x);
+        pos = pos + 1;
+    }
+    x = fn_head(f);
+    block = 1;
+    pos = 1;
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 6) { block = block + 1; }
+        else if (k == 3) { ll_w_sext_mark(g, x, pos, block); }
+        if (k == 7 || k == 8 || k == 10) { block = block + 1; }
+        x = i_next(x);
+        pos = pos + 1;
+    }
+    // Joint fixed point for guaranteed canonical kinds (growing) and possible-one
+    // bits (shrinking). Both directions start from the conservative bottom/top.
+    var changed = 1;
+    var budget = 64;
+    while (changed != 0 && budget > 0) {
+        changed = 0;
+        budget = budget - 1;
+        n = 0;
+        while (n <= mx) {
+            let e = t + n * 96;
+            put64(e + 72, 63);
+            put64(e + 80, 0);
+            n = n + 1;
+        }
+        x = fn_head(f);
+        while (x != 0) {
+            if (i_isdef(x)) {
+                let d = i_dst(x);
+                if (d >= 0 && d <= mx) {
+                    let e = t + d * 96;
+                    ll_w_transfer(g, t, x);
+                    put64(e + 72, get64(e + 72) & get64(g + 288));
+                    put64(e + 80, get64(e + 80) | get64(g + 296));
+                }
+            }
+            x = i_next(x);
+        }
+        n = 0;
+        while (n <= mx) {
+            let e = t + n * 96;
+            var nk = 0;
+            var no = 0 - 1;
+            if ((get64(e + 64) & 2) != 0) {
+                nk = get64(e + 72);
+                no = get64(e + 80);
+            }
+            if (nk != get64(e + 0) || no != get64(e + 8)) {
+                changed = 1;
+                put64(e + 0, nk);
+                put64(e + 8, no);
+            }
+            n = n + 1;
+        }
+    }
+    // Backward demand fixed point: `need` is a low-bit count (0..64).
+    changed = 1;
+    budget = 64;
+    while (changed != 0 && budget > 0) {
+        changed = 0;
+        budget = budget - 1;
+        x = fn_head(f);
+        while (x != 0) {
+            changed = changed | ll_w_demand_inst(g, t, mx, x);
+            x = i_next(x);
+        }
+    }
+    if (changed != 0) {
+        n = 0;
+        while (n <= mx) {
+            put64(t + n * 96 + 16, 64);
+            n = n + 1;
+        }
+    }
+    n = 0;
+    while (n <= mx) {
+        let e = t + n * 96;
+        let kk = get64(e + 0);
+        var rep = 0;
+        if (kk != 0) {
+            rep = ll_kind_bit(kk);
+        } else if ((get64(e + 64) & 2) != 0) {
+            let nd = get64(e + 16);
+            if (nd > 0 && nd <= 8) { rep = 1; }
+            else if (nd > 8 && nd <= 16) { rep = 2; }
+            else if (nd > 16 && nd <= 32) { rep = 4; }
+        }
+        put64(e + 24, rep);
+        n = n + 1;
+    }
+    // A right shift of a value with no canonical narrow kind cannot be emitted
+    // at a narrower width without changing its high bits; keep its slot wide.
+    // Bitwise operations that consume such a wide value keep their natural i64
+    // shape too, which also lets LLVM form the rotate idioms on the wide path.
+    n = 0;
+    while (n <= mx) {
+        let e = t + n * 96;
+        if (get64(e + 24) != 0) {
+            let dx = get64(e + 32);
+            if (dx > 0 && ik(dx) == 3) {
+                let dop = i_f1(dx);
+                if ((dop == 9 || dop == 10) &&
+                    ll_w_okind(t, dx + 32, 0) == 0) {
+                    put64(e + 24, 0);
+                }
+            }
+        }
+        n = n + 1;
+    }
+    var changed2 = 1;
+    var rounds = 0;
+    while (changed2 != 0 && rounds < 8) {
+        changed2 = 0;
+        rounds = rounds + 1;
+        n = 0;
+        while (n <= mx) {
+            let e = t + n * 96;
+            if (get64(e + 24) != 0) {
+                let dx = get64(e + 32);
+                if (dx > 0 && ik(dx) == 3) {
+                    let dop = i_f1(dx);
+                    if (dop == 6 || dop == 7 || dop == 8) {
+                        var wide = 0;
+                        var s = 0;
+                        while (s < 2) {
+                            if (vtag(dx + 32, s) == 1) {
+                                let oe = ll_w_entry(g, vnum(dx + 32, s));
+                                if (oe != 0 && get64(oe + 24) == 0) { wide = 1; }
+                            }
+                            s = s + 1;
+                        }
+                        if (wide != 0) {
+                            put64(e + 24, 0);
+                            changed2 = 1;
+                        }
+                    }
+                }
+            }
+            n = n + 1;
+        }
+    }
     return 0;
 }
 
@@ -85,21 +651,66 @@ fn ll_slot(g, tag, num) {
     return 0;
 }
 
-// Read an operand into a fresh SSA name. Immediates return -1; the caller prints them directly.
-fn ll_op(g, base, slot) {
-    if (vtag(base, slot) == 0) {
-        return 0 - 1;
+fn ll_imm_signed(v, bits) {
+    if (bits >= 64) { return v; }
+    let sh = 64 - bits;
+    return (v << sh) >> sh;
+}
+
+fn ll_immw(g, v, bits) {
+    ll_imm(g, ll_imm_signed(v, bits));
+    return 0;
+}
+
+fn ll_conv(g, v, from, signed, to) {
+    if (v < 0 || from == to) { return v; }
+    let n = ll_new(g);
+    bo_num(g, "  %v", n);
+    if (to < from) {
+        bo(g, " = trunc "); ll_ibty(g, from); bo_num(g, " %v", v);
+        bo(g, " to "); ll_ibty(g, to); bo(g, "\n");
+    } else {
+        if (signed != 0) { bo(g, " = sext "); } else { bo(g, " = zext "); }
+        ll_ibty(g, from); bo_num(g, " %v", v);
+        bo(g, " to "); ll_ibty(g, to); bo(g, "\n");
     }
-    if (vtag(base, slot) == 1) {
-        let e = ll_scalar_entry(g, vnum(base, slot));
-        if (e != 0 && get64(e) > 0) { return get64(e + 8); }
+    return n;
+}
+
+// Read an operand at a requested bit width. Immediates return -1 and are
+// printed with ll_valw; scalar SSA values and narrow slots are converted only
+// when the requested width differs from the value's inferred representation.
+fn ll_getw(g, base, slot, want) {
+    let tag = vtag(base, slot);
+    if (tag == 0) { return 0 - 1; }
+    if (tag == 1) {
+        let d = vnum(base, slot);
+        let e = ll_scalar_entry(g, d);
+        if (e != 0 && get64(e) > 0) {
+            if (get64(e + 8) < 0) { return 0 - 1; }
+            let sw = ll_rep_bits(g, d);
+            return ll_conv(g, get64(e + 8), sw, ll_rep_signed(g, d), want);
+        }
+        let sw = ll_rep_bits(g, d);
+        let n = ll_new(g);
+        bo_num(g, "  %v", n);
+        bo(g, " = load "); ll_ibty(g, sw); bo(g, ", ptr ");
+        ll_slot(g, 1, d);
+        bo(g, "\n");
+        return ll_conv(g, n, sw, ll_rep_signed(g, d), want);
     }
     let n = ll_new(g);
     bo_num(g, "  %v", n);
     bo(g, " = load i64, ptr ");
-    ll_slot(g, vtag(base, slot), vnum(base, slot));
+    ll_slot(g, 2, vnum(base, slot));
     bo(g, "\n");
-    return n;
+    return ll_conv(g, n, 64, 0, want);
+}
+
+// Read an operand into an i64 SSA name. Immediates return -1; the caller prints them directly.
+fn ll_op(g, base, slot) {
+    if (vtag(base, slot) == 0) { return 0 - 1; }
+    return ll_getw(g, base, slot, 64);
 }
 
 fn ll_val(g, base, slot, v) {
@@ -114,6 +725,15 @@ fn ll_val(g, base, slot, v) {
         }
     } else {
         ll_imm(g, vnum(base, slot));
+    }
+    return 0;
+}
+
+fn ll_valw(g, base, slot, v, bits) {
+    if (v >= 0) {
+        bo_num(g, "%v", v);
+    } else {
+        ll_immw(g, ll_saved_imm(g, base, slot), bits);
     }
     return 0;
 }
@@ -319,17 +939,46 @@ fn ll_addr_ptr(g, x) {
     return ll_ptr(g, x + 32, 0, a);
 }
 
-fn ll_st(g, dst, v) {
+// Store a value already in the destination's representation width.
+fn ll_stw(g, dst, v, bits) {
     let e = ll_scalar_entry(g, dst);
     if (e != 0 && get64(e) > 0) {
         put64(e + 8, v);
         return 0;
     }
-    bo(g, "  store i64 ");
-    if (v >= 0) { bo_num(g, "%v", v); } else { bo(g, "0"); }
-    bo_num(g, ", ptr %t", dst);
-    bo(g, "_s\n");
+    bo(g, "  store "); ll_ibty(g, bits); bo_num(g, " %v", v);
+    bo(g, ", ptr "); ll_slot(g, 1, dst); bo(g, "\n");
     return 0;
+}
+
+// Store/record a value computed at `bits`, truncating if the destination has
+// a narrower inferred representation.
+fn ll_putw(g, dst, v, bits) {
+    let dw = ll_rep_bits(g, dst);
+    var wv = v;
+    var wb = bits;
+    if (wb > dw) {
+        wv = ll_conv(g, wv, wb, 0, dw);
+        wb = dw;
+    }
+    return ll_stw(g, dst, wv, wb);
+}
+
+fn ll_putop(g, dst, base, slot, bits) {
+    let v = ll_getw(g, base, slot, bits);
+    if (v < 0) {
+        ll_st_imm(g, dst, ll_saved_imm(g, base, slot));
+        return 0;
+    }
+    return ll_putw(g, dst, v, bits);
+}
+
+fn ll_st(g, dst, v) {
+    if (v < 0) { return ll_st_imm(g, dst, 0); }
+    let dw = ll_rep_bits(g, dst);
+    if (dw == 64) { return ll_stw(g, dst, v, 64); }
+    let tv = ll_conv(g, v, 64, 0, dw);
+    return ll_stw(g, dst, tv, dw);
 }
 
 // Record an immediate result. Promoted temporaries keep the immediate in their
@@ -341,10 +990,10 @@ fn ll_st_imm(g, dst, imm) {
         put64(e + 24, imm);
         return 0;
     }
-    bo(g, "  store i64 ");
-    ll_imm(g, imm);
-    bo_num(g, ", ptr %t", dst);
-    bo(g, "_s\n");
+    let w = ll_rep_bits(g, dst);
+    bo(g, "  store "); ll_ibty(g, w); bo(g, " ");
+    ll_immw(g, imm, w);
+    bo(g, ", ptr "); ll_slot(g, 1, dst); bo(g, "\n");
     return 0;
 }
 
@@ -539,6 +1188,42 @@ fn ll_ssa_use(t, base, slot, block, pos) {
     return 0;
 }
 
+fn ll_sp_const(t, base, slot, out) {
+    if (vtag(base, slot) == 0) {
+        put64(out, vnum(base, slot));
+        return 1;
+    }
+    if (vtag(base, slot) == 1) {
+        let d = vnum(base, slot);
+        if (d >= 0 && d < LL_ROT_TMP_MAX) {
+            let e = t + d * 32;
+            if (get64(e) > 0 && get64(e + 8) < 0) {
+                put64(out, get64(e + 24));
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+fn ll_fold_binop(op, a, b) {
+    if (op == 1) { return a + b; }
+    if (op == 2) { return a - b; }
+    if (op == 3) { return a * b; }
+    if (op == 6) { return a & b; }
+    if (op == 7) { return a | b; }
+    if (op == 8) { return a ^ b; }
+    if (op == 9) { return a << b; }
+    if (op == 10) { return a >> b; }
+    if (op == 11) { if (a < b) { return 1; } else { return 0; } }
+    if (op == 12) { if (a <= b) { return 1; } else { return 0; } }
+    if (op == 13) { if (a > b) { return 1; } else { return 0; } }
+    if (op == 14) { if (a >= b) { return 1; } else { return 0; } }
+    if (op == 15) { if (a == b) { return 1; } else { return 0; } }
+    if (op == 16) { if (a != b) { return 1; } else { return 0; } }
+    return 0;
+}
+
 fn ll_scalar_prepare(g, f, mx) {
     put64(g + 168, 0 - 1);
     if (mx < 0 || mx >= LL_ROT_TMP_MAX || get64(g + 128) != 0) { return 0; }
@@ -594,6 +1279,19 @@ fn ll_scalar_prepare(g, f, mx) {
                                 if (get64(se) > 0 && get64(se + 8) < 0) {
                                     put64(e + 8, 0 - 1);
                                     put64(e + 24, get64(se + 24));
+                                }
+                            }
+                        }
+                    } else if (k == 3) {
+                        let op = i_f1(x);
+                        if (!ir_f64(op) && op >= 1 && op <= 16 && op != 4 && op != 5) {
+                            if (ll_sp_const(t, x + 32, 0, g + 248) != 0 &&
+                                ll_sp_const(t, x + 32, 1, g + 256) != 0) {
+                                let ca = get64(g + 248);
+                                let cb = get64(g + 256);
+                                if ((op != 9 && op != 10) || (cb >= 0 && cb < 64)) {
+                                    put64(e + 8, 0 - 1);
+                                    put64(e + 24, ll_fold_binop(op, ca, cb));
                                 }
                             }
                         }
@@ -777,6 +1475,184 @@ fn ll_try_rot32(g, x) {
     return ll_rot_pair(g, x, 1, 0);
 }
 
+fn ll_operand_imm(g, base, slot) {
+    if (vtag(base, slot) == 0) { return 1; }
+    if (vtag(base, slot) == 1) {
+        let e = ll_scalar_entry(g, vnum(base, slot));
+        if (e != 0 && get64(e) > 0 && get64(e + 8) < 0) { return 1; }
+    }
+    return 0;
+}
+
+fn ll_operand_kind(g, base, slot) {
+    if (get64(g + 240) < 0) { return 0; }
+    return ll_w_okind(get64(g + 232), base, slot);
+}
+
+fn ll_operand_rep(g, base, slot) {
+    if (vtag(base, slot) == 1) { return ll_rep_bits(g, vnum(base, slot)); }
+    return 64;
+}
+
+fn ll_cmp_wtext(g, op, signed) {
+    if (op == 11) {
+        if (signed != 0) { bo(g, "slt"); } else { bo(g, "ult"); }
+    } else if (op == 12) {
+        if (signed != 0) { bo(g, "sle"); } else { bo(g, "ule"); }
+    } else if (op == 13) {
+        if (signed != 0) { bo(g, "sgt"); } else { bo(g, "ugt"); }
+    } else if (op == 14) {
+        if (signed != 0) { bo(g, "sge"); } else { bo(g, "uge"); }
+    } else if (op == 15) {
+        bo(g, "eq");
+    } else {
+        bo(g, "ne");
+    }
+    return 0;
+}
+
+fn ll_try_cmp_w(g, x, op) {
+    let common = ll_operand_kind(g, x + 32, 0) & ll_operand_kind(g, x + 32, 1);
+    if (common == 0) { return 0; }
+    let w = ll_kind_bits(common);
+    if (w > 32) { return 0; }
+    let kb = ll_kind_bit(common);
+    var sg = 0;
+    if ((kb & (8 | 16 | 32)) != 0) { sg = 1; }
+    let va = ll_getw(g, x + 32, 0, w);
+    let vb = ll_getw(g, x + 32, 1, w);
+    let r = ll_new(g);
+    bo_num(g, "  %v", r);
+    bo(g, " = icmp ");
+    ll_cmp_wtext(g, op, sg);
+    bo(g, " "); ll_ibty(g, w); bo(g, " ");
+    ll_valw(g, x + 32, 0, va, w);
+    bo(g, ", ");
+    ll_valw(g, x + 32, 1, vb, w);
+    bo(g, "\n");
+    let d = i_dst(x);
+    let dw = ll_rep_bits(g, d);
+    let z = ll_new(g);
+    bo_num(g, "  %v", z);
+    bo_num(g, " = zext i1 %v", r);
+    bo(g, " to "); ll_ibty(g, dw); bo(g, "\n");
+    ll_stw(g, d, z, dw);
+    return 1;
+}
+
+fn ll_try_shift_w(g, x, op) {
+    let d = i_dst(x);
+    let dw = ll_rep_bits(g, d);
+    if (dw > 32 || ll_operand_imm(g, x + 32, 1) == 0) { return 0; }
+    let c = ll_saved_imm(g, x + 32, 1) & 63;
+    if (op == 9) {
+        if (c >= dw) { ll_st_imm(g, d, 0); return 1; }
+        let va = ll_getw(g, x + 32, 0, dw);
+        let r = ll_new(g);
+        bo_num(g, "  %v", r);
+        bo(g, " = shl "); ll_ibty(g, dw); bo(g, " ");
+        ll_valw(g, x + 32, 0, va, dw);
+        bo_num(g, ", ", c); bo(g, "\n");
+        ll_putw(g, d, r, dw);
+        return 1;
+    }
+    let ka = ll_operand_kind(g, x + 32, 0);
+    if (ka == 0) { return 0; }
+    let kb = ll_kind_bit(ka);
+    if (kb == 0) { return 0; }
+    let wa = ll_kind_bits(kb);
+    if (wa > 32) { return 0; }
+    var cw = dw;
+    if (wa > cw) { cw = wa; }
+    var sg = 0;
+    if ((kb & (8 | 16 | 32)) != 0) { sg = 1; }
+    if (c >= cw) {
+        if (sg == 0) { ll_st_imm(g, d, 0); return 1; }
+        let va = ll_getw(g, x + 32, 0, cw);
+        let r = ll_new(g);
+        bo_num(g, "  %v", r);
+        bo(g, " = ashr "); ll_ibty(g, cw); bo(g, " ");
+        ll_valw(g, x + 32, 0, va, cw);
+        bo_num(g, ", ", cw - 1); bo(g, "\n");
+        ll_putw(g, d, r, cw);
+        return 1;
+    }
+    let va = ll_getw(g, x + 32, 0, cw);
+    let r = ll_new(g);
+    bo_num(g, "  %v", r);
+    if (sg != 0) { bo(g, " = ashr "); } else { bo(g, " = lshr "); }
+    ll_ibty(g, cw); bo(g, " ");
+    ll_valw(g, x + 32, 0, va, cw);
+    bo_num(g, ", ", c); bo(g, "\n");
+    ll_putw(g, d, r, cw);
+    return 1;
+}
+
+fn ll_try_simple_w(g, x, op) {
+    let d = i_dst(x);
+    let dw = ll_rep_bits(g, d);
+    if (dw > 32) { return 0; }
+    if (op == 6) {
+        let mask = ll_lowmask(dw);
+        if (ll_operand_imm(g, x + 32, 0) != 0) {
+            let c = ll_saved_imm(g, x + 32, 0) & mask;
+            if (c == mask) { ll_putop(g, d, x + 32, 1, dw); return 1; }
+            if (c == 0) { ll_st_imm(g, d, 0); return 1; }
+        }
+        if (ll_operand_imm(g, x + 32, 1) != 0) {
+            let c = ll_saved_imm(g, x + 32, 1) & mask;
+            if (c == mask) { ll_putop(g, d, x + 32, 0, dw); return 1; }
+            if (c == 0) { ll_st_imm(g, d, 0); return 1; }
+        }
+    }
+    let va = ll_getw(g, x + 32, 0, dw);
+    let vb = ll_getw(g, x + 32, 1, dw);
+    let r = ll_new(g);
+    bo_num(g, "  %v", r);
+    bo(g, " = ");
+    if (op == 1) { bo(g, "add"); }
+    else if (op == 2) { bo(g, "sub"); }
+    else if (op == 3) { bo(g, "mul"); }
+    else if (op == 6) { bo(g, "and"); }
+    else if (op == 7) { bo(g, "or"); }
+    else { bo(g, "xor"); }
+    bo(g, " "); ll_ibty(g, dw); bo(g, " ");
+    ll_valw(g, x + 32, 0, va, dw);
+    bo(g, ", ");
+    ll_valw(g, x + 32, 1, vb, dw);
+    bo(g, "\n");
+    ll_putw(g, d, r, dw);
+    return 1;
+}
+
+fn ll_try_sext_outer(g, x) {
+    if (vtag(x + 32, 0) != 1) { return 0; }
+    let q = vnum(x + 32, 0);
+    let qe = ll_w_entry(g, q);
+    if (qe == 0) { return 0; }
+    let qf = get64(qe + 64);
+    if ((qf & 4) == 0) { return 0; }
+    let w = qf >> 8;
+    if (w != 8 && w != 16 && w != 32) { return 0; }
+    if (vtag(x + 32, 1) != 0 || vnum(x + 32, 1) != 64 - w) { return 0; }
+    let y = get64(qe + 32);
+    if (y == 0 || y == 0 - 1 || ik(y) != 3 || i_f1(y) != 9) { return 0; }
+    let d = i_dst(x);
+    let dw = ll_rep_bits(g, d);
+    if (dw <= w) {
+        ll_putop(g, d, y + 32, 0, dw);
+        return 1;
+    }
+    let sv = ll_getw(g, y + 32, 0, w);
+    if (sv < 0) {
+        ll_st_imm(g, d, ll_imm_signed(ll_saved_imm(g, y + 32, 0), w));
+        return 1;
+    }
+    let r = ll_conv(g, sv, w, 1, dw);
+    ll_stw(g, d, r, dw);
+    return 1;
+}
+
 fn ll_inst(g, f, x) {
     let k = ik(x);
     if (k == 1) {                        // Const
@@ -787,40 +1663,26 @@ fn ll_inst(g, f, x) {
         return 0;
     }
     if (k == 2) {                        // Copy
-        // Copy may carry an immediate (e.g. the length in view = array).
-        // ll_op returns -1 for it; ll_val reads the actual operand.
         let d = i_dst(x);
-        let e = ll_scalar_entry(g, d);
-        if (e != 0 && get64(e) > 0) {
-            if (get64(e + 8) < 0) { return 0; }
-            var cv = ll_op(g, x + 32, 0);
-            if (cv < 0) {
-                if (vtag(x + 32, 0) == 1) {
-                    let se = ll_scalar_entry(g, vnum(x + 32, 0));
-                    if (se != 0 && get64(se) > 0 && get64(se + 8) < 0) {
-                        ll_st_imm(g, d, get64(se + 24));
-                        return 0;
-                    }
-                }
-                ll_st_imm(g, d, vnum(x + 32, 0));
-                return 0;
-            }
-            ll_st(g, d, cv);
-            return 0;
-        }
-        let v = ll_op(g, x + 32, 0);
-        bo(g, "  store i64 ");
-        ll_val(g, x + 32, 0, v);
-        bo_num(g, ", ptr %t", d); bo(g, "_s\n");
-        return 0;
+        return ll_putop(g, d, x + 32, 0, ll_rep_bits(g, d));
     }
     if (k == 3) {                        // Binop
+        let d = i_dst(x);
+        let e = ll_scalar_entry(g, d);
+        if (e != 0 && get64(e) > 0 && get64(e + 8) < 0) { return 0; }
+        let we = ll_w_entry(g, d);
+        if (we != 0 && (get64(we + 64) & 1) != 0) { return 0; }
         let op = i_f1(x);
         if (op == 7 && ll_try_rot32(g, x)) { return 0; }
-        let va = ll_op(g, x + 32, 0);
-        let vb = ll_op(g, x + 32, 1);
-        if (ir_f64(op)) { return ll_f64(g, x, op, va, vb); }
+        if (ir_f64(op)) {
+            let fa = ll_op(g, x + 32, 0);
+            let fb = ll_op(g, x + 32, 1);
+            return ll_f64(g, x, op, fa, fb);
+        }
         if (op >= 11) {
+            if (ll_try_cmp_w(g, x, op) != 0) { return 0; }
+            let va = ll_op(g, x + 32, 0);
+            let vb = ll_op(g, x + 32, 1);
             let r = ll_new(g);
             bo_num(g, "  %v", r);
             bo(g, " = icmp ");
@@ -834,10 +1696,14 @@ fn ll_inst(g, f, x) {
             bo_num(g, "  %v", z);
             bo_num(g, " = zext i1 %v", r);
             bo(g, " to i64\n");
-            ll_st(g, i_dst(x), z);
+            ll_st(g, d, z);
             return 0;
         }
         if (op == 9 || op == 10) {
+            if (op == 10 && ll_try_sext_outer(g, x) != 0) { return 0; }
+            if (ll_try_shift_w(g, x, op) != 0) { return 0; }
+            let va = ll_op(g, x + 32, 0);
+            let vb = ll_op(g, x + 32, 1);
             // Shifts of >=64 are poison in LLVM; native takes only the low 6 bits, so align explicitly.
             let m = ll_new(g);
             bo_num(g, "  %v", m);
@@ -852,9 +1718,14 @@ fn ll_inst(g, f, x) {
             ll_val(g, x + 32, 0, va);
             bo_num(g, ", %v", m);
             bo(g, "\n");
-            ll_st(g, i_dst(x), r);
+            ll_st(g, d, r);
             return 0;
         }
+        if (op != 4 && op != 5 && op <= 8) {
+            if (ll_try_simple_w(g, x, op) != 0) { return 0; }
+        }
+        let va = ll_op(g, x + 32, 0);
+        let vb = ll_op(g, x + 32, 1);
         let r = ll_new(g);
         bo_num(g, "  %v", r);
         bo(g, " = ");
@@ -872,7 +1743,7 @@ fn ll_inst(g, f, x) {
         bo(g, ", ");
         ll_val(g, x + 32, 1, vb);
         bo(g, "\n");
-        ll_st(g, i_dst(x), r);
+        ll_st(g, d, r);
         if (op == 1) { ll_addr_record(g, x, va, vb); }
         return 0;
     }
@@ -888,13 +1759,24 @@ fn ll_inst(g, f, x) {
         return 0;
     }
     if (k == 8) {                        // Branch
-        let v = ll_op(g, x + 32, 0);
-        let c = ll_new(g);
-        bo_num(g, "  %v", c);
-        bo(g, " = icmp ne i64 ");
-        ll_val(g, x + 32, 0, v);
-        bo(g, ", 0\n");
-        bo_num(g, "  br i1 %v", c);
+        let w = ll_operand_rep(g, x + 32, 0);
+        if (w <= 32) {
+            let vw = ll_getw(g, x + 32, 0, w);
+            let c = ll_new(g);
+            bo_num(g, "  %v", c);
+            bo(g, " = icmp ne "); ll_ibty(g, w); bo(g, " ");
+            ll_valw(g, x + 32, 0, vw, w);
+            bo(g, ", 0\n");
+            bo_num(g, "  br i1 %v", c);
+        } else {
+            let v = ll_op(g, x + 32, 0);
+            let c = ll_new(g);
+            bo_num(g, "  %v", c);
+            bo(g, " = icmp ne i64 ");
+            ll_val(g, x + 32, 0, v);
+            bo(g, ", 0\n");
+            bo_num(g, "  br i1 %v", c);
+        }
         bo(g, ", label %");
         ll_lbl(g, i_f1(x));
         bo(g, ", label %");
@@ -940,34 +1822,26 @@ fn ll_inst(g, f, x) {
         bo_num(g, "  %v", l);
         bo(g, " = load "); ll_wty(g, w); bo_num(g, ", ptr %v", p);
         bo(g, "\n");
-        var out = l;
-        if (w < 8) {
-            let z = ll_new(g);
-            bo_num(g, "  %v", z);
-            bo(g, " = zext "); ll_wty(g, w); bo_num(g, " %v", l);
-            bo(g, " to i64\n");
-            out = z;
+        let d = i_dst(x);
+        let dw = ll_rep_bits(g, d);
+        if (w == 8) {
+            let out = ll_conv(g, l, 64, 0, dw);
+            ll_stw(g, d, out, dw);
+        } else {
+            let rb = w * 8;
+            let out = ll_conv(g, l, rb, 0, dw);
+            ll_stw(g, d, out, dw);
         }
-        ll_st(g, i_dst(x), out);
         return 0;
     }
     if (k == 5) {                        // Store
         let w = i_f1(x);
         let p = ll_addr_ptr(g, x);
-        let val = ll_op(g, x + 32, 1);
-        if (w == 8) {
-            bo(g, "  store i64 ");
-            ll_val(g, x + 32, 1, val);
-            bo_num(g, ", ptr %v", p); bo(g, "\n");
-        } else {
-            let t = ll_new(g);
-            bo_num(g, "  %v", t);
-            bo(g, " = trunc i64 ");
-            ll_val(g, x + 32, 1, val);
-            bo(g, " to "); ll_wty(g, w); bo(g, "\n");
-            bo(g, "  store "); ll_wty(g, w); bo_num(g, " %v", t);
-            bo_num(g, ", ptr %v", p); bo(g, "\n");
-        }
+        let bits = w * 8;
+        let val = ll_getw(g, x + 32, 1, bits);
+        bo(g, "  store "); ll_ibty(g, bits); bo(g, " ");
+        ll_valw(g, x + 32, 1, val, bits);
+        bo_num(g, ", ptr %v", p); bo(g, "\n");
         return 0;
     }
     if (k == 11) {                       // Alloca
@@ -1510,6 +2384,7 @@ fn ll_func(g, f) {
     let mx = ll_maxtmp(f);
     let nins = ll_inst_count(f);
     ll_rot_prepare(g, f, mx);
+    ll_w_prepare(g, f, mx);
     ll_scalar_prepare(g, f, mx);
     ll_addr_prepare(g, f, mx);
     put64(g + 144, 1); put64(g + 152, 1); put64(g + 184, 1);
@@ -1536,7 +2411,8 @@ fn ll_func(g, f) {
     while (i <= mx) {
         let e = ll_scalar_entry(g, i);
         if (e == 0 || get64(e) <= 0) {
-            bo_num(g, "  %t", i); bo(g, "_s = alloca i64\n");
+            let w = ll_rep_bits(g, i);
+            bo_num(g, "  %t", i); bo(g, "_s = alloca "); ll_ibty(g, w); bo(g, "\n");
         }
         i = i + 1;
     }
@@ -1697,7 +2573,7 @@ fn ll_start(g, mainf) {
 }
 
 fn ll_emit_module(h) {
-    let g = alloc(256);
+    let g = alloc(320);
     put64(g, h);
     put64(g + 224, 0);                 // memory sink unused: emit to stdout
     put64(g + 64, alloc(OUT_BUF));
@@ -1712,10 +2588,17 @@ fn ll_emit_module(h) {
     put64(g + 176, alloc(LL_ADDR_TMP_MAX * 64));
     put64(g + 184, 1);
     put64(g + 192, 0 - 1);
+    put64(g + 232, alloc(LL_ROT_TMP_MAX * 96));
+    put64(g + 240, 0 - 1);
+    put64(g + 248, 0);
+    put64(g + 256, 0);
     if (get64(h + 144) != 0) { put64(g + 128, alloc(LL_ROT_TMP_MAX * 16)); }
 
     let mainf = be_check(h, 0);
     ll_check(h);
+    // Expose tiny conversion wrappers to width inference; larger helpers keep
+    // their calls and attributes for the external LLVM optimizer.
+    if (get64(h + 144) == 0 && c_abi(h) == 0) { inline_module_cap(h, 11); }
 
     bo(g, "; generated by zincar --backend=llvm\n");
     if (is_windows(h)) {
