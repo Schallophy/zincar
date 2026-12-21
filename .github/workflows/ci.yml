@@ -590,42 +590,77 @@ jobs:
           ZINCAR_INTEL_COLD_MANIFEST: ${{ steps.intel-cold-proof.outputs.manifest_sha256 }}
         run: python -I -B tests/ci_intel_reuse.py strict
 
-      - name: Versions
+      - name: Linux extra native, LLVM, ABI and contract tests (4 parallel lanes)
         if: ${{ env.CI_TARGET == 'linux-x86_64' }}
         working-directory: strict-source
+        shell: bash
         run: |
-          python3 --version
-          clang --version | head -1
-
-      - name: Source path identities and diagnostics
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/source_path_identity.py .build/test/zincar1 linux-x86_64
-
-      - name: std:time Linux LLVM runtime (default and --opt)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/time_llvm.py
-
-      - name: LLVM 32-bit rotate (default and --opt)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/llvm_rotate.py
-
-      - name: LLVM scalar SSA (default and --opt)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: sh tools/check-llvm-scalar-ssa.sh .build/test/zincar1 "$CI_TARGET"
-
-      - name: LLVM address lowering (default and --opt)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: sh tools/check-llvm-address.sh .build/test/zincar1 "$CI_TARGET"
-
-      - name: LLVM narrow integer width lowering (default and --opt)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: sh tools/check-llvm-narrow-width.sh .build/test/zincar1 "$CI_TARGET"
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/zincar-extra-XXXXXX")"
+          lane_llvm() {
+            python3 --version
+            clang --version | head -1
+            python3 -I -B tests/source_path_identity.py .build/test/zincar1 linux-x86_64
+            python3 -I -B tests/time_llvm.py
+            python3 -I -B tests/llvm_rotate.py
+            sh tools/check-llvm-scalar-ssa.sh .build/test/zincar1 "$CI_TARGET"
+            sh tools/check-llvm-address.sh .build/test/zincar1 "$CI_TARGET"
+            sh tools/check-llvm-narrow-width.sh .build/test/zincar1 "$CI_TARGET"
+          }
+          lane_contracts() {
+            python3 -I -B tests/generic_functions.py
+            python3 -B tests/generic_enums.py
+            python3 -B tests/ast_chunks.py
+            python3 -B tests/generic_enum_templates.py
+            python3 -B tests/option_result.py
+            python3 -B tests/value_semantics.py
+            python3 -B tests/value_region.py
+            python3 -B tests/record_local.py
+            python3 -B tests/defer.py
+            python3 -B tests/propagation.py
+            python3 -I -B tests/sha256_vectors.py
+            python3 -I -B tests/jsonl_stats.py --llvm-only
+            python3 -I -B tests/startup_args.py --llvm-only
+            python3 -I -B tests/hosted_startup.py .build/test/zincar1
+            python3 -I -B tests/symbol_names.py
+          }
+          lane_native() {
+            python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as linux-x86_64
+            python3 -I -B tests/safe_buffer.py
+            python3 -I -B tests/borrow.py
+            python3 -I -B tests/owned_bytes.py
+            python3 -I -B tests/scoped_bytes.py
+            python3 -I -B tests/json_writer.py
+            python3 -I -B tests/elf_asm_compat.py --self-build .build/test/zincar1 .build/test/zincar-as
+            python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --cross-assembly-only --cross-clang clang
+            python3 tests/zjq_smoke.py
+          }
+          lane_codegen() {
+            python3 -I -B tests/c_abi_linux.py
+            python3 -I -B tests/c_abi_strings.py
+            python3 -I -B tests/f64_sse2.py
+            python3 -I -B tests/f64_ir.py
+            python3 -I -B tests/f64_language.py
+            driver="$RUNNER_TEMP/zincar-shared-elf-driver"
+            ./bin/zincar build tools/mkexe.zcr --raw -o "$driver"
+            python3 -I -B tests/linux_elf_driver.py "$driver" .build/test/zincar1 .build/test/zincar-as
+            python -I -B tests/macho_intel_cross_build.py build .build/intel-cross-aot
+          }
+          ( lane_llvm ) > "$work/llvm.log" 2>&1 & p1=$!
+          ( lane_contracts ) > "$work/contracts.log" 2>&1 & p2=$!
+          ( lane_native ) > "$work/native.log" 2>&1 & p3=$!
+          ( lane_codegen ) > "$work/codegen.log" 2>&1 & p4=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          wait "$p3" || fail=1
+          wait "$p4" || fail=1
+          for name in llvm contracts native codegen; do
+            echo "--- Linux extra lane $name ---"
+            cat "$work/$name.log"
+          done
+          rm -rf "$work"
+          exit "$fail"
 
       - name: Compare native clock cost when std:time changes
         if: ${{ env.CI_TARGET == 'linux-x86_64' && (github.event_name == 'pull_request') }}
@@ -643,265 +678,85 @@ jobs:
           git archive "$BASE_SHA" | tar -x -C "$base_dir"
           python3 -I -B bench/time_clock.py "$base_dir" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Native array ownership and directional I/O
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
+      - name: macOS arm64 extra native, LLVM, ABI and Rosetta tests (4 parallel lanes)
+        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
         working-directory: strict-source
-        run: python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as linux-x86_64
-
-      - name: Safe buffer slice_copy (native, LLVM, IR)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/safe_buffer.py
-
-      - name: Call-site mutable borrow (native, LLVM, IR)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/borrow.py
-
-      - name: Local owned bytes (native, LLVM, IR)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/owned_bytes.py
-
-      - name: Scoped byte views (native, LLVM, IR, rejected escapes)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/scoped_bytes.py
-
-      - name: std:json Writer reference and signal stream
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/json_writer.py
-
-      - name: Checked generic functions
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
+        shell: bash
         run: |
-          python3 -I -B tests/generic_functions.py
-          python3 -B tests/generic_enums.py
-          python3 -B tests/ast_chunks.py
-          python3 -B tests/generic_enum_templates.py
-          python3 -B tests/option_result.py
-          python3 -B tests/value_semantics.py
-          python3 -B tests/value_region.py
-          python3 -B tests/record_local.py
-          python3 -B tests/defer.py
-          python3 -B tests/propagation.py
+          set -euo pipefail
+          work="$(mktemp -d "$RUNNER_TEMP/zincar-extra-XXXXXX")"
+          lane_llvm() {
+            uname -m
+            python3 --version
+            clang --version | head -1
+            python3 -I -B tests/f64_language.py
+            python3 -I -B tests/time_llvm.py
+            python3 -I -B tests/llvm_rotate.py
+            sh tools/check-llvm-scalar-ssa.sh .build/test/zincar1 "$CI_TARGET"
+            sh tools/check-llvm-address.sh .build/test/zincar1 "$CI_TARGET"
+            sh tools/check-llvm-narrow-width.sh .build/test/zincar1 "$CI_TARGET"
+          }
+          lane_native() {
+            python3 -I -B tests/source_path_identity.py .build/test/zincar1 macos-aarch64
+            python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as macos-aarch64
+            python3 -I -B tests/safe_buffer.py
+            python3 -I -B tests/borrow.py
+            python3 -I -B tests/owned_bytes.py
+            python3 -I -B tests/scoped_bytes.py
+            python3 -I -B tests/json_writer.py
+            python3 -I -B tests/macho_asm_compat.py .build/test/zincar1 .build/test/zincar-as --self-build
+          }
+          lane_abi() {
+            python3 -I -B tests/linux_elf_driver.py --external-only .build/mkexe.macos-aarch64 .build/test/zincar1 .build/test/zincar-as
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --rosetta-smoke
+              python3 -I -B tests/startup_args.py --intel-rosetta
+            else
+              echo "::notice::Rosetta unavailable; no Intel Mach-O or startup Args execution performed"
+            fi
+            python3 -I -B tests/c_abi_linux.py --emit-only
+            python3 -I -B tests/startup_args.py --llvm-only
+            python3 -B tests/c_abi_macos.py
+            python3 -B tests/c_abi_strings.py
+            python3 tests/zjq_smoke.py
+          }
+          lane_cross() {
+            python3 -I -B tests/hosted_startup.py .build/test/zincar1
+            python -I -B tests/macho_intel_cross_build.py build .build/intel-cross-aot
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              python -I -B tests/macho_intel_cross_build.py verify .build/intel-cross-aot --rosetta-smoke
+            else
+              echo "::notice::Rosetta unavailable; validated Intel Mach-O format only"
+            fi
+          }
+          ( lane_llvm ) > "$work/llvm.log" 2>&1 & p1=$!
+          ( lane_native ) > "$work/native.log" 2>&1 & p2=$!
+          ( lane_abi ) > "$work/abi.log" 2>&1 & p3=$!
+          ( lane_cross ) > "$work/cross.log" 2>&1 & p4=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          wait "$p3" || fail=1
+          wait "$p4" || fail=1
+          for name in llvm native abi cross; do
+            echo "--- macOS arm64 extra lane $name ---"
+            cat "$work/$name.log"
+          done
+          rm -rf "$work"
+          exit "$fail"
 
-      - name: Shared SHA-256 vectors
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/sha256_vectors.py
-
-      - name: Linux shared ELF assembly
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/elf_asm_compat.py --self-build .build/test/zincar1 .build/test/zincar-as
-
-      - name: Cross-check opt-in Intel Mach-O object relocation
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: >-
-          python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as
-          --cross-assembly-only --cross-clang clang
-
-      - name: Safe JSON Lines statistics (Linux LLVM)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/jsonl_stats.py --llvm-only
-
-      - name: Startup arguments LLVM and target boundaries
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/startup_args.py --llvm-only
-
-      - name: Opt-in native hosted startup
-        if: ${{ env.CI_TARGET == 'linux-x86_64' || env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/hosted_startup.py .build/test/zincar1
-
-      - name: Linux hosted C ABI (native and LLVM)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/c_abi_linux.py
-
-      - name: Hosted C ABI string literal bytes
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/c_abi_strings.py
-
-      - name: Generated symbol names beyond the old scratch limit
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/symbol_names.py
-
-      - name: Linux standalone f64 (native and LLVM)
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: |
-          python3 -I -B tests/f64_sse2.py
-          python3 -I -B tests/f64_ir.py
-          python3 -I -B tests/f64_language.py
-
-      - name: Linux native driver standard assembly
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: |
-          driver="$RUNNER_TEMP/zincar-shared-elf-driver"
-          ./bin/zincar build tools/mkexe.zcr --raw -o "$driver"
-          python3 -I -B tests/linux_elf_driver.py "$driver" .build/test/zincar1 .build/test/zincar-as
-
-      - name: Named-module JSON CLI smoke
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: strict-source
-        run: python3 tests/zjq_smoke.py
-
-      - name: Versions
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: |
-          uname -m
-          python3 --version
-          clang --version | head -1
-
-      - name: Ordinary f64 (native ARM64 and LLVM)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/f64_language.py
-
-      - name: std:time LLVM runtime (default and --opt)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' || env.CI_TARGET == 'macos-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/time_llvm.py
-
-      - name: LLVM 32-bit rotate (default and --opt)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' || env.CI_TARGET == 'macos-x86_64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/llvm_rotate.py
-
-      - name: LLVM scalar SSA (default and --opt)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' || env.CI_TARGET == 'macos-x86_64' }}
-        working-directory: strict-source
-        run: sh tools/check-llvm-scalar-ssa.sh .build/test/zincar1 "$CI_TARGET"
-
-      - name: LLVM address lowering (default and --opt)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' || env.CI_TARGET == 'macos-x86_64' }}
-        working-directory: strict-source
-        run: sh tools/check-llvm-address.sh .build/test/zincar1 "$CI_TARGET"
-
-      - name: LLVM narrow integer width lowering (default and --opt)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' || env.CI_TARGET == 'macos-x86_64' }}
-        working-directory: strict-source
-        run: sh tools/check-llvm-narrow-width.sh .build/test/zincar1 "$CI_TARGET"
-
-      - name: Source path identities and diagnostics
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/source_path_identity.py .build/test/zincar1 macos-aarch64
-
-      - name: Native array ownership and directional I/O
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/array_ownership.py .build/test/zincar1 .build/test/zincar-as macos-aarch64
-
-      - name: Safe buffer slice_copy (native, LLVM, IR)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/safe_buffer.py
-
-      - name: Call-site mutable borrow (native, LLVM, IR)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/borrow.py
-
-      - name: Local owned bytes (native, LLVM, IR)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/owned_bytes.py
-
-      - name: Scoped byte views (native, LLVM, IR, rejected escapes)
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/scoped_bytes.py
-
-      - name: std:json Writer reference and signal stream
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/json_writer.py
-
-      - name: Native external-project module and cache smoke
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        # Reuse the driver built by the preceding native test.
-        run: >-
-          python3 -I -B tests/linux_elf_driver.py --external-only
-          .build/mkexe.macos-aarch64 .build/test/zincar1 .build/test/zincar-as
-
-      - name: macOS ARM64 shared Mach-O assembly
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/macho_asm_compat.py .build/test/zincar1 .build/test/zincar-as --self-build
-
-      - name: Intel Mach-O and startup Args under Rosetta when available
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: |
-          if arch -x86_64 /usr/bin/true 2>/dev/null; then
-            python3 -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --rosetta-smoke
-            python3 -I -B tests/startup_args.py --intel-rosetta
-          else
-            echo "::notice::Rosetta unavailable; no Intel Mach-O or startup Args execution performed"
-          fi
-
-      - name: Hosted C ABI cross-emission to Linux
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/c_abi_linux.py --emit-only
-
-      - name: Startup arguments LLVM and target boundaries
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -I -B tests/startup_args.py --llvm-only
-
-      - name: Hosted Darwin arm64 C ABI with native Clang
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -B tests/c_abi_macos.py
-
-      - name: Hosted C ABI string literal bytes
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 -B tests/c_abi_strings.py
-
-      - name: Named-module JSON CLI smoke
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python3 tests/zjq_smoke.py
-
-      - name: Cross-build standalone Intel Mach-O via the native CLI
-        if: ${{ env.CI_TARGET == 'linux-x86_64' || env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: python -I -B tests/macho_intel_cross_build.py build .build/intel-cross-aot
-
-      - name: Cross-built Intel Mach-O Rosetta smoke when available
-        if: ${{ env.CI_TARGET == 'macos-aarch64' }}
-        working-directory: strict-source
-        run: |
-          if arch -x86_64 /usr/bin/true 2>/dev/null; then
-            python -I -B tests/macho_intel_cross_build.py verify .build/intel-cross-aot --rosetta-smoke
-          else
-            echo "::notice::Rosetta unavailable; validated Intel Mach-O format only"
-          fi
-
-      - name: Native Intel Python seed and Mach-O parity (no Rosetta)
+      - name: macOS x86-64 extra LLVM and Intel parity tests
         if: ${{ env.CI_TARGET == 'macos-x86_64' }}
         working-directory: strict-source
-        run: >-
-          python -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as
-          --seed-parity
-
-
-
+        run: |
+          python3 --version
+          clang --version | head -1
+          python3 -I -B tests/time_llvm.py
+          python3 -I -B tests/llvm_rotate.py
+          sh tools/check-llvm-scalar-ssa.sh .build/test/zincar1 "$CI_TARGET"
+          sh tools/check-llvm-address.sh .build/test/zincar1 "$CI_TARGET"
+          sh tools/check-llvm-narrow-width.sh .build/test/zincar1 "$CI_TARGET"
+          python -I -B tests/macho_intel_gate.py .build/test/zincar1 .build/test/zincar-as --seed-parity
   macos_arm64:
     name: macOS arm64
     needs: scope

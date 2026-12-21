@@ -71,36 +71,71 @@ the fast path alone.
 
 ## CI policy and integration boundary
 
-Keep cold source reconstruction for changes to anchor, seed, bootstrap,
-bridge, trust-recipe and relevant tool-policy sources, plus releases and a
-periodic recovery run. Keep the independent cold comparison as the evidence
-for each approved artifact pin. Never allow PR jobs to publish into the
-trusted artifact namespace. Isolation of PR builds and their tests remains
-required even when the anchor tools themselves are trusted.
+`trusted-anchor.yml` produces a fresh predecessor artifact for every pushed
+`main` revision (and manual main dispatch), not only for path-filtered
+bootstrap edits. Its producer runs with the pinned action SHAs and the
+upstream repository/main/push security checks, and `ci_anchor_producer.py`
+runs a full independent source-only cold build plus byte-for-byte current-tool
+comparison before the upload step. A cold or trust failure on a target stops
+that job before publication, so main cannot advance a bad next predecessor.
+The per-revision concurrency group keeps every pushed revision eligible, and
+the artifacts keep the existing 90-day retention (about 1 MiB per target).
+PRs and forks never have authority to publish.
 
-The hosted pilot does not replace any normal CI phase. Timings for the verification primitive do
-not measure replacing the full installed or strict CI lanes. A narrow
-follow-up can feed the freshly rebuilt, verified current tool pair to those
-existing lanes within the same invocation, avoiding redundant frozen
-replays while retaining their installation, platform, and JIT checks.
+Normal PR jobs use the trusted predecessor through an explicit provenance
+chain rather than a mutable "latest" artifact:
+
+1. The trusted-base routing job queries GitHub Actions metadata for a
+   completed, successful push run on `main` with the exact PR base SHA as
+   `head_sha`, validates repository id `1500105818`, workflow path, run id and
+   attempt, and selects the per-target artifact by its exact name and run
+   membership. It downloads and digest-checks the archive, verifies its
+   inventory/size, and emits the canonical manifest digest as a pin.
+2. Each native job runs `tools/ci_intel_anchor_pin.py --fetch` from its own
+   trusted-base worktree, re-verifies the run and artifact metadata against
+   GitHub, checks the downloaded archive digest and pinned manifest, and
+   stages the exact HEAD source recipe with the trusted verifier. Only a
+   matching recipe proceeds; only then does `anchor_artifact.py verify-current`
+   execute verified frozen bytes to rebuild the exact-HEAD current compiler
+   and assembler and run convergence, token/function witnesses and policy
+   gates.
+3. POSIX jobs run the full strict functional suite and installed JIT/core
+   acceptance against those exact-HEAD tools in bounded parallel lanes.
+   Windows jobs use the existing Windows `verify-current` path and then the
+   real installed CLI/publication/JIT/COFF/C ABI/core lanes; the fast path
+   avoids repeating the source-only `bootstrap --install` rebuild. See
+   [CI phases](ci-phases.md).
+
+If the exact-base artifact is unavailable, expired, not yet produced, offline
+or has a recipe mismatch with the exact HEAD checkout, the native job prints a
+visible cold fallback and runs the existing full source path. Provenance
+contradictions, archive/digest/manifest tampering and unsafe archive
+inventories fail closed rather than silently falling back.
+
+Keep cold source reconstruction on main pushes, scheduled nightly runs, manual
+`workflow_dispatch`, and PRs touching anchor, seed, bootstrap, bridge,
+trust-recipe, policy-gate and CI/provenance sources. Isolation of PR builds
+and their tests remains required even when the anchor tools themselves are
+trusted. No PR-generated artifact is ever accepted as a predecessor.
 
 ### Opt-in native pilot
 
 Each existing native CI job (Linux x86-64, macOS arm64, Intel macOS, Windows x64) runs
 the optional pilot on a PR only when the checked-out merge changes
 `tools/anchor_artifact.py`, `tests/anchor_artifact.py` or
-`tests/anchor_artifact_native.py` relative to its first parent. Set
-`anchor_artifact_pilot: true` on a controlled manual workflow run to exercise
-all four native jobs explicitly. The default manual run and main pushes do
-not run the pilot. No fourth check is added.
+`tests/anchor_artifact_native.py` relative to its first parent. Those paths
+are bootstrap-critical, so the job uses the cold proof. Set
+`anchor_artifact_pilot: true` on a controlled manual workflow run (also cold)
+to exercise all four native jobs explicitly. The default manual run and main
+pushes do not run the pilot. No fourth check is added.
 
 For a local native reproduction, use
 `python -I -B tests/anchor_artifact_native.py windows-x86_64` or pass the
 matching POSIX target. The same-worker manifest pin is for equivalence
 testing only; the bundle is deleted, never published and never used as
-installed or trusted CI input. The normal cold and installed checks stay
-intact. Logs distinguish producer, fast verification, and independent cold
-comparison wall times; none of these is a full installed-CI benchmark.
+installed or trusted CI input. The normal fast/cold checks stay intact. Logs
+distinguish producer, fast verification, and independent cold comparison wall
+times; none of these is a standalone installed-CI benchmark.
 
 The AST reserve is measured on the immutable source that the bounded
 predecessor actually compiles, not on live compiler sources. The native

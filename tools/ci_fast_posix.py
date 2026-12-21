@@ -11,10 +11,11 @@ import hashlib
 import os
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import sys
 import tempfile
-from time import perf_counter
+from time import perf_counter, sleep
 
 ROOT = Path(__file__).resolve().parents[1]
 FROZEN = runpy.run_path(str(ROOT / "tools/anchor_artifact.py"))
@@ -111,6 +112,66 @@ def snapshot(root, target):
     return {k: hashlib.sha256(v).hexdigest() for k, v in read_prepared(d, target).items()}
 
 
+def prepare_installed(root, target, payload):
+    materialize(root, target, payload)
+    stage = root / ".build"
+    FROZEN["BOOT"]["publish_posix_install"](root, target, stage / "test/zincar1",
+                                           stage / "test/zincar-as")
+
+
+def check_unchanged(before, root, target, message):
+    if before != snapshot(root, target):
+        raise ValueError(message)
+
+
+def run_supervised(commands, timeout=1800):
+    """Run independent POSIX test lanes in parallel, bounded by their roots."""
+    active, started = {}, []
+    begin = perf_counter()
+    try:
+        for name, (argv, cwd, log) in commands.items():
+            with log.open("wb") as stream:
+                proc = subprocess.Popen(argv, cwd=cwd, stdout=stream,
+                                        stderr=subprocess.STDOUT, start_new_session=True)
+            started.append(proc)
+            active[proc] = (name, begin + timeout)
+        while active:
+            for proc, (name, deadline) in tuple(active.items()):
+                status = proc.poll()
+                if status is not None:
+                    active.pop(proc)
+                    if status:
+                        raise RuntimeError(f"fast CI {name} lane failed (exit {status})")
+                elif perf_counter() >= deadline:
+                    raise TimeoutError(f"fast CI {name} lane exceeded its deadline")
+            if active:
+                sleep(0.05)
+        return perf_counter() - begin
+    finally:
+        for proc in started:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+        if any(proc.poll() is None for proc in started):
+            sleep(0.2)
+        for proc in started:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                pass
+        for _, (_, _, log) in commands.items():
+            if log.exists():
+                print(f"--- {log.name} ---", flush=True)
+                print(log.read_text(errors="replace"), end="", flush=True)
+
+
 def strict(root, target, payload, jobs):
     materialize(root, target, payload)
     before = snapshot(root, target)
@@ -121,27 +182,20 @@ def strict(root, target, payload, jobs):
     # that redundant --trust replay.
     subprocess.run([*PY, str(root / "bin/zincar"), "test",
                     "-j", str(jobs), "--strict"], cwd=root, check=True)
-    if before != snapshot(root, target):
-        raise ValueError("strict tests rebuilt or changed a prepared current tool")
+    check_unchanged(before, root, target,
+                    "strict tests rebuilt or changed a prepared current tool")
 
 
 def installed(root, target, payload):
-    materialize(root, target, payload)
-    stage = root / ".build"
-    FROZEN["BOOT"]["publish_posix_install"](root, target, stage / "test/zincar1",
-                                           stage / "test/zincar-as")
+    prepare_installed(root, target, payload)
     before = snapshot(root, target)
-    if target == "macos-aarch64":
-        # The real arm64 contract runs the installed JIT acceptance and core
-        # checks. Reuse one freshly prepared install relocation instead of
-        # repeating bootstrap --install from source.
-        subprocess.run([*PY, str(root / "tests/jit.py"), "--with-core",
-                        "--prepared-root", str(root)], cwd=root, check=True)
-    else:
-        tests = runpy.run_path(str(root / "tests/ci_source_install.py"))
-        tests["posix_installed"](target)
-    if before != snapshot(root, target):
-        raise ValueError("native install tests rebuilt or changed a prepared current tool")
+    # The real arm64 contract runs the installed JIT acceptance and core
+    # checks. Reuse one freshly prepared install relocation instead of
+    # repeating bootstrap --install from source.
+    subprocess.run([*PY, str(root / "tests/ci_source_install.py"),
+                    "accept", target], cwd=root, check=True)
+    check_unchanged(before, root, target,
+                    "native install tests rebuilt or changed a prepared current tool")
 
 
 def windows_fast(args, pair, expected):
@@ -206,9 +260,38 @@ def main():
         return
     print(f"FAST DAILY: rebuilt and verified current tools once ({perf_counter()-start:.3f}s)",
           flush=True)
-    strict(args.strict_root, target, payload, args.jobs)
-    if args.installed_root is not None:
-        installed(args.installed_root, target, payload)
+    if args.installed_root is None:
+        strict(args.strict_root, target, payload, args.jobs)
+    else:
+        materialize(args.strict_root, target, payload)
+        prepare_installed(args.installed_root, target, payload)
+        strict_before = snapshot(args.strict_root, target)
+        installed_before = snapshot(args.installed_root, target)
+        # The two checkouts are independent once the exact-HEAD pair is
+        # prepared. Bound both concurrent lanes: the strict pool is halved and
+        # the installed lane runs its real CLI/JIT/core checks alongside it.
+        strict_jobs = max(1, args.jobs // 2)
+        print("note: S10 trust chain skipped on the fast path; verify-current proved "
+              "exact-HEAD convergence and policy gates, and the cold layer keeps --trust",
+              flush=True)
+        lanes_start = perf_counter()
+        with tempfile.TemporaryDirectory(prefix="zincar-fast-lanes-") as directory:
+            logs = Path(directory)
+            commands = {
+                "strict": ([*PY, str(args.strict_root / "bin/zincar"), "test",
+                            "-j", str(strict_jobs), "--strict"],
+                           args.strict_root, logs / "strict.log"),
+                "installed": ([*PY, str(args.installed_root / "tests/ci_source_install.py"),
+                               "accept", target], args.installed_root,
+                              logs / "installed.log"),
+            }
+            run_supervised(commands)
+        print(f"FAST DAILY: concurrent strict({strict_jobs}) + installed lanes "
+              f"({perf_counter()-lanes_start:.3f}s)", flush=True)
+        check_unchanged(strict_before, args.strict_root, target,
+                        "strict tests rebuilt or changed a prepared current tool")
+        check_unchanged(installed_before, args.installed_root, target,
+                        "native install tests rebuilt or changed a prepared current tool")
     print(f"FAST DAILY: {target}; current tools unchanged ({perf_counter()-start:.3f}s)",
           flush=True)
 
