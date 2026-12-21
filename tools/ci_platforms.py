@@ -57,7 +57,8 @@ COLD_PATHS = frozenset({
     b"compiler/limits.zcr", b"examples/hello.zcr", b"tools/tool_policy.py",
     b"tools/windows_cold.py", b"tools/windows_bridge.cas",
     b"tools/capacity_gate.py", b"tools/stack_gate.py", b"tools/frame_gate.py",
-    b"tools/guard_gate.py", b"tests/windows-native.cmd",
+    b"tools/guard_gate.py", b"tools/ci-intel-anchor.json",
+    b"tests/windows-native.cmd",
 })
 
 

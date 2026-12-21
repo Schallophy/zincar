@@ -60,6 +60,9 @@ jobs:
             tools/ci_platforms.py
             tools/ci_intel_anchor_pin.py
             tools/ci_anchor_bundle.py
+            tools/anchor_artifact.py
+            tools/anchor_audit.py
+            tools/bootstrap.py
             tools/ci-intel-anchor.json
           sparse-checkout-cone-mode: false
 
@@ -254,8 +257,10 @@ jobs:
             reason="non-PR event: full cold bootstrap and trust proof"
           elif [[ "$SCOPE_RESULT" != success ]]; then
             reason="PR routing unavailable: full cold bootstrap and trust proof"
+          elif [[ -z "$SCOPE_COLD" ]]; then
+            reason="trusted base router has no layered fast-path decision: full cold proof"
           elif [[ "$SCOPE_COLD" != skip ]]; then
-            reason="${SCOPE_COLD_REASON:-PR routing did not select fast path}: full cold proof"
+            reason="${SCOPE_COLD_REASON:-bootstrap-critical or forced cold proof}: full cold proof"
           elif [[ -z "$pin" ]]; then
             reason="${note:-no verified trusted predecessor pin for exact base}: cold fallback"
           elif [[ ! "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]; then
@@ -391,7 +396,7 @@ jobs:
 
       - name: Select verified fast predecessor or cold fallback
         id: decision
-        if: ${{ !cancelled() && (steps.route-select.outputs.fast_candidate != 'true' || steps.materialize.outputs.trusted_base != 'true' || steps.fetch.outcome == 'success') }}
+        if: ${{ success() && (steps.route-select.outputs.fast_candidate != 'true' || steps.materialize.outputs.trusted_base != 'true' || steps.fetch.outcome == 'success') }}
         shell: bash
         env:
           FAST_CANDIDATE: ${{ steps.route-select.outputs.fast_candidate }}

@@ -551,18 +551,20 @@ def fast_installed(prepared_pairs):
         core_cache = core / ".build/windows-x86_64"
         release = BOOT["publish_windows"](core_cache, compiler, assembler, jit_runner)
         tag = (core_cache / "current").read_text().strip()
-        self = Publication()
         installed = tuple((release / name).read_bytes() for name in INSTALLED_TOOLS)
-        self.assertEqual(key(installed), tag)
-        self.assertFalse(any((core / "bin" / name).exists() for name in INSTALLED_TOOLS))
+        if key(installed) != tag:
+            raise ValueError("fast Windows publication hash mismatch")
+        if any((core / "bin" / name).exists() for name in INSTALLED_TOOLS):
+            raise ValueError("fast Windows publication leaked tools into source bin/")
         native_cache = native / ".build/windows-x86_64"
         copied = BOOT["publish_windows"](native_cache, *installed)
-        self.assertEqual(copied.name, tag)
-        self.assertEqual(tuple((copied / name).read_bytes() for name in INSTALLED_TOOLS), installed)
+        if (copied.name != tag
+                or tuple((copied / name).read_bytes() for name in INSTALLED_TOOLS) != installed):
+            raise ValueError("fast Windows second root publication mismatch")
         workers["run_lanes"](Path(__file__).resolve(), {"core": core, "native": native},
                              parallel=parallel)
         started = perf_counter()
-        self.verify_recovery(core, source_rebuild=False)
+        Publication().verify_recovery(core, source_rebuild=False)
         print(f"WINDOWS FAST INSTALL recovery checks ({perf_counter()-started:.3f}s)", flush=True)
     # The fast path keeps the portable publication and handoff unit contracts.
     loader = unittest.TestLoader()

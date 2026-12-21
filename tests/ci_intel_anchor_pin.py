@@ -1,7 +1,5 @@
 """Exercise trusted predecessor discovery, provenance and exact-recipe checks."""
-import contextlib
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -175,14 +173,18 @@ class PinTests(unittest.TestCase):
         artifact = artifact_doc(Fixtures.archive, run=run)
         expired = artifact_doc(Fixtures.archive, run=run,
                                **{"id": 9002, "expired": True})
-        wrong_run = artifact_doc(Fixtures.archive, run=run,
-                                 **{"id": 9003, "workflow_run": {
-                                     **artifact["workflow_run"], "head_sha": "b" * 40}})
+        other = artifact_doc(Fixtures.archive, run=run,
+                             **{"id": 9003, "name": "unrelated-artifact"})
         selected = TRIAL["select_artifact"](
-            {"artifacts": [expired, wrong_run, artifact]}, run, BASE, TARGET)
+            {"artifacts": [expired, other, artifact]}, run, BASE, TARGET)
         self.assertEqual(selected["id"], artifact["id"])
         self.assertIsNone(TRIAL["select_artifact"](
-            {"artifacts": [expired, wrong_run]}, run, BASE, TARGET))
+            {"artifacts": [expired, other]}, run, BASE, TARGET))
+        wrong_run = artifact_doc(Fixtures.archive, run=run,
+                                 **{"id": 9004, "workflow_run": {
+                                     **artifact["workflow_run"], "head_sha": "b" * 40}})
+        with self.assertRaisesRegex(ValueError, "metadata mismatch"):
+            TRIAL["select_artifact"]({"artifacts": [wrong_run]}, run, BASE, TARGET)
 
 
 class DiscoveryTests(unittest.TestCase):
@@ -392,7 +394,7 @@ class FetchTests(unittest.TestCase):
             values = dict(line.split("=", 1) for line in out.read_text().splitlines())
             self.assertEqual(values["ready"], "true")
             self.assertEqual(values["manifest_sha256"], self.pin["manifest"])
-            self.assertEqual(values["archive_path"], str(archive))
+            self.assertEqual(values["archive_path"], archive.resolve().as_posix())
 
             out.unlink()
             archive.unlink()
@@ -448,7 +450,7 @@ class ScopeRoutingTests(unittest.TestCase):
         return head, merge
 
     def invoke(self, base, head, merge, *, repo="1500105818", ref="main", event="pull_request",
-               pins=None, notes=None):
+               pins=None, notes=None, discover=None):
         out = self.work / "outputs"
         if out.exists():
             out.unlink()
@@ -457,15 +459,24 @@ class ScopeRoutingTests(unittest.TestCase):
         old = os.getcwd()
         try:
             os.chdir(self.work)
+            searched = discover or (lambda base: (pins or {}, notes or {}))
             with mock.patch.dict(os.environ, env), mock.patch.dict(
-                    TRIAL["scope_main"].__globals__,
-                    {"discover": lambda base: (pins or {}, notes or {})}):
+                    TRIAL["scope_main"].__globals__, {"discover": searched}):
                 code = TRIAL["scope_main"](mock.Mock(base=base, head=head, merge=merge,
                                                      actions_output=out))
         finally:
             os.chdir(old)
         self.assertEqual(code, 0)
         return out.read_text(encoding="ascii") if out.exists() else ""
+
+    def test_scope_skips_discovery_for_bootstrap_critical_paths(self):
+        head, merge = self.merge("rt/example.zcr", "runtime change\n")
+        text = self.invoke(self.base, head, merge, discover=mock.Mock(
+            side_effect=AssertionError("must not run")))
+        lines = dict(line.split("=", 1) for line in text.splitlines())
+        self.assertEqual(lines["pred_linux_x86_64"], "")
+        self.assertIn("bootstrap-critical PR", lines["pred_note_linux_x86_64"])
+        self.assertIn("bootstrap-critical PR", lines["pred_note_windows_x86_64"])
 
     def test_scope_emits_exact_base_pins_and_notes_only_for_trusted_pr(self):
         head, merge = self.merge()

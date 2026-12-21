@@ -235,6 +235,7 @@ class Routing(unittest.TestCase):
                      "tools/bootstrap_seed.json", "tools/anchor_artifact.py",
                      "tools/tool_policy.py", "tools/ci_platforms.py",
                      "tools/ci_intel_anchor_pin.py", "tools/ci_fast_posix.py",
+                     "tools/ci-intel-anchor.json",
                      "tools/capacity_gate.py", "tools/windows_cold.py",
                      "tools/windows_bridge.cas", "tests/bootstrap.zcr",
                      "tests/bootstrap_token_anchor.py", "tests/anchor_artifact.py",

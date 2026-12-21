@@ -1,4 +1,4 @@
-# Verified frozen-anchor artifacts (local prototype)
+# Verified frozen-anchor artifacts
 
 A reusable artifact contains the latest **frozen** anchor's compiler and
 assembler, the bounded token/AST predecessor compiler, the succeeding
@@ -25,12 +25,14 @@ a directory of seven named tools plus a canonical JSON manifest (format v3). The
 binds the host target, ordered anchor provenance and source digests, the
 frozen seed and its build recipe, and each executable's SHA-256 and name.
 
-The printed manifest SHA-256 is a **candidate** for review and independent
-pinning. Its presence beside the binaries, or in a PR's comment, artifact,
-workflow output, or metadata, is not approval. The trusted workflow or
-release orchestrator must control which manifest pins it supplies, outside
-any PR-controlled setting. This prototype sets up neither pin distribution
-nor cache publication.
+The printed manifest SHA-256 is a **candidate** for review and audit. Its
+presence beside the binaries, or in a PR's comment, artifact, workflow output,
+or metadata, is not by itself approval. The trusted workflow or release
+orchestrator must control which manifest pins it supplies, outside any
+PR-controlled setting. The main-branch CI producer records the digest after
+an independent cold byte comparison; PR jobs derive and re-verify pins from
+GitHub artifact metadata for the exact trusted main base run, as described
+below.
 
 ## Verify and reconstruct current sources
 

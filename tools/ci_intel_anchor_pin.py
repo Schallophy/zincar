@@ -76,7 +76,7 @@ def safe_output(text):
 def gh_bytes(endpoint):
     try:
         proc = subprocess.run(["gh", "api", endpoint], env=os.environ, check=True,
-                              capture_output=True, timeout=90)
+                              capture_output=True, timeout=30)
     except (OSError, subprocess.SubprocessError) as exc:
         detail = ""
         if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
@@ -220,17 +220,19 @@ def select_artifact(artifacts_doc, run, base, target):
     if not isinstance(artifacts_doc, dict) or not isinstance(artifacts_doc.get("artifacts"), list):
         raise Unavailable("GitHub artifact listing is malformed")
     matches = []
+    expected_name = f"zincar-frozen-{target}-{run['run_attempt']}"
     for artifact in artifacts_doc["artifacts"]:
+        if not isinstance(artifact, dict) or artifact.get("name") != expected_name:
+            continue
         try:
             validate_artifact(artifact, run, base, target)
         except Unavailable:
-            continue
-        except ValueError:
+            # Expired is an explicit, visible cold fallback reason.
             continue
         matches.append(artifact)
     if not matches:
         return None
-    if len({artifact["id"] for artifact in matches}) != 1:
+    if len({artifact["id"] for artifact in matches}) != 1 or len(matches) != 1:
         raise ValueError("duplicate trusted artifact entries for target")
     return matches[0]
 
@@ -339,6 +341,8 @@ def discover(base, targets=TARGETS, request_json=None, request_bytes=None):
         except Unavailable as exc:
             notes[target] = str(exc)
             continue
+        if len(raw) != artifact["size_in_bytes"]:
+            raise ValueError("downloaded predecessor size does not match GitHub metadata")
         entries, manifest_raw = decode_archive(raw, digest, None, target)
         manifest = hashlib.sha256(manifest_raw).hexdigest()
         pins[target] = pin_document(target, run, artifact, base, digest, manifest)
@@ -437,6 +441,8 @@ def prepare(pin_text, base, target, source_root, archive_out,
             or belonging[0].get("name") != artifact.get("name")):
         raise ValueError("trusted artifact listing and metadata disagree")
     raw = request_bytes(f"repos/Schallophy/zincar/actions/artifacts/{pin['artifact']}/zip")
+    if len(raw) != artifact["size_in_bytes"]:
+        raise ValueError("downloaded predecessor size does not match GitHub metadata")
     entries, manifest_raw = decode_archive(raw, pin["archive"], pin["manifest"], target)
     check_recipe(entries, manifest_raw, target, source_root)
     if os.path.lexists(archive_out):
@@ -472,7 +478,7 @@ def fetch_main(args):
     write_pair_outputs({
         "ready": "true",
         "reason": "verified exact-base trusted predecessor and matching source recipe",
-        "archive_path": str(Path(args.archive_out)),
+        "archive_path": Path(args.archive_out).as_posix(),
         "archive_sha256": pin["archive"],
         "manifest_sha256": pin["manifest"],
         "revision": pin["revision"],
