@@ -899,7 +899,11 @@ def llvm_build(tools, src, out, target, opt, llvm_o, flags):
     if rc != 0:
         os.unlink(ll)
         return 1
-    clang = shutil.which("clang")
+    clang = shutil.which("clang") or shutil.which("clang.exe")
+    if not clang and os.environ.get("ProgramFiles"):
+        candidate = os.path.join(os.environ["ProgramFiles"], "LLVM", "bin", "clang.exe")
+        if os.path.isfile(candidate):
+            clang = candidate
     if not clang:
         sys.stderr.write("zincar: --backend=llvm requires clang (not found in PATH)\n")
         os.unlink(ll)
@@ -912,6 +916,8 @@ def llvm_build(tools, src, out, target, opt, llvm_o, flags):
     elif target == "macos-aarch64":
         link = ["-nostartfiles", "-Wl,-e,_start"]
         stack = ["-Wl,-stack_size,0x1400000"]
+    elif target == "windows-x86_64":
+        arch = ["--target=x86_64-pc-windows-msvc", "-fuse-ld=lld"]
     o = "-O0"
     if opt:
         o = "-O2"
@@ -1319,10 +1325,10 @@ def main(argv):
         sys.exit(2)
 
     if backend == "llvm":
-        if target not in ("macos-aarch64", "macos-x86_64", "linux-x86_64"):
-            sys.stderr.write("zincar: LLVM backend supports only macos-aarch64, macos-x86_64 and linux-x86_64 (got %s)\n" % target)
+        if target not in ("macos-aarch64", "macos-x86_64", "linux-x86_64", "windows-x86_64"):
+            sys.stderr.write("zincar: LLVM backend supports only macos-aarch64, macos-x86_64, linux-x86_64 and windows-x86_64 (got %s)\n" % target)
             sys.exit(2)
-        if target == "linux-x86_64" and host_target() != "linux-x86_64":
+        if target == "linux-x86_64" and host_target() != "linux-x86_64" and cmd != "check":
             sys.stderr.write("zincar: LLVM linux-x86_64 must be linked on a Linux host; use zincar1 --backend=llvm to emit .ll\n")
             sys.exit(2)
 

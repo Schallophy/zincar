@@ -116,12 +116,19 @@ and `value.checked_u8()` (returning `Option<u8>`) to check a value's range
 before storing it; see the [integer width contract](../spec/v0.md#323-integer-width-contract).
 Integer-to-bool destinations require an explicit comparison such as `n != 0`.
 
-Ordinary `f64` and `f32` scalar values are available on the targets described
-in [`spec/f64.md`](../spec/f64.md) and [`spec/f32.md`](../spec/f32.md). They
-do not mix implicitly with integers, `bool`, each other, or aggregates; use
-the explicit typed conversion builtins. Both format in f-string placeholders
-on their supported targets through the canonical bit-pattern kernels
-`lib/f64_format.zcr` and `lib/f32_format.zcr`.
+Ordinary `f64` and `f32` scalar values are available across the four-platform
+matrix (Linux x86-64, Intel macOS, macOS arm64 and Windows x86-64) on native
+and LLVM backends, as described in [`spec/f64.md`](../spec/f64.md) and
+[`spec/f32.md`](../spec/f32.md). They do not mix implicitly with integers,
+`bool`, each other, or aggregates; use the explicit typed conversion builtins.
+Both format in f-string placeholders on their supported targets through the
+canonical bit-pattern kernels `lib/f64_format.zcr` and `lib/f32_format.zcr`.
+For deterministic bit-pattern parsing use `lib/f64_parse.zcr` /
+`lib/f32_parse.zcr` (exact decimal to bits with byte-offset errors, no host
+floating point); deterministic bit-pattern math and fused multiply-add are in
+`lib/math.zcr`, and `lib/transcend.zcr` provides sin/cos/exp/log/pow with
+documented ULP bounds on ordinary-f64 targets. Load these explicit modules
+with `--module-source`, like the formatting kernels.
 
 For command-line arguments, write `use std.args` and use `args::count()`
 and `args::get(index)`; index 0 is the program name when present. You

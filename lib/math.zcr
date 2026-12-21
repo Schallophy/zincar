@@ -1,0 +1,644 @@
+module math;
+
+include "float_bigint.zcr";
+
+struct FpU128 { hi: u64, lo: u64 }
+
+// Unsigned 64x64 -> 128-bit product.
+fn fp_mul128(a: u64, b: u64) self::FpU128 {
+    let mask: u64 = 4294967295;
+    let a0 = a & mask;
+    let a1 = ushr64(a, 32);
+    let b0 = b & mask;
+    let b1 = ushr64(b, 32);
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = ushr64(p00, 32) + (p01 & mask) + (p10 & mask);
+    let lo = (p00 & mask) + ((mid & mask) * 4294967296);
+    let hi = p11 + ushr64(p01, 32) + ushr64(p10, 32) + ushr64(mid, 32);
+    return self::FpU128 { hi: hi, lo: lo };
+}
+
+
+
+// Deterministic IEEE-754 bit-pattern math kernels for binary64 and binary32.
+//
+// Every function operates on u64 bit patterns: binary64 uses all 64 bits;
+// binary32 uses the low 32 bits and returns a value with the high 32 bits zero.
+// No floating-point arithmetic, libc/libm, locale state, heap allocation, or
+// target-specific rules are used. Storage is bounded to the current stack
+// frame, so results are bit-identical on every backend and target, including
+// targets without ordinary f32/f64 source support.
+//
+// round() rounds to the nearest integer with ties away from zero (C round
+// semantics). min()/max() ignore a single NaN operand, propagate a canonical
+// quiet NaN when both operands are NaN, and order -0 below +0. sqrt() is
+// correctly rounded round-to-nearest, ties-to-even. fma() computes a*b+c with
+// one exact final rounding and no intermediate rounding.
+
+const MASK32 = 4294967295;
+const MAG64 = 9223372036854775807;
+const MAG32 = 2147483647;
+const F64_QNAN = 9221120237041090560;     // 0x7ff8000000000000
+const F32_QNAN = 2143289344;              // 0x7fc00000
+const F64_INF = 9218868437227405312;      // 0x7ff0000000000000
+const F32_INF = 2139095040;               // 0x7f800000
+
+fn math_pow2_u64(k: i64) u64 {
+    let one: u64 = 1;
+    return one * (1 << k).trunc_u64();
+}
+
+fn math_bitlen_u64(v: u64) i64 {
+    var n = 0;
+    var x = v;
+    while (x != 0) {
+        x = ushr64(x, 1);
+        n = n + 1;
+    }
+    return n;
+}
+
+fn math_is_nan_u64(bits: u64, is64: i64) i64 {
+    let word = bits.trunc_i64();
+    if (is64 != 0) {
+        let mag = word & self::MAG64;
+        let expraw = (mag >> 52) & 2047;
+        let frac = mag & 4503599627370495;
+        if (expraw == 2047 && frac != 0) { return 1; }
+        return 0;
+    }
+    let mag = word & self::MAG32;
+    let expraw = (mag >> 23) & 255;
+    let frac = mag & 8388607;
+    if (expraw == 255 && frac != 0) { return 1; }
+    return 0;
+}
+
+fn math_mask_bits(bits: u64, is64: i64) u64 {
+    if (is64 != 0) { return bits; }
+    return bits & 4294967295;
+}
+
+// ---------------------------------------------------------------------------
+// Exact sign / bit / ordering operations.
+
+fn math_abs(bits: u64, is64: i64) u64 {
+    let word = bits.trunc_i64();
+    if (is64 != 0) { return (word & self::MAG64).trunc_u64(); }
+    return (word & self::MAG32).trunc_u64();
+}
+
+fn math_copysign(mag: u64, sign: u64, is64: i64) u64 {
+    let m = mag.trunc_i64();
+    let s = sign.trunc_i64();
+    if (is64 != 0) {
+        let a = m & self::MAG64;
+        let b = s & (0 - 9223372036854775807 - 1);
+        return (a | b).trunc_u64();
+    }
+    let a2 = m & self::MAG32;
+    let b2 = s & 2147483648;
+    return ((a2 | b2) & self::MASK32).trunc_u64();
+}
+
+// Compare two non-NaN values. -0 is below +0 for min/max selection.
+fn math_cmp_non_nan(a: u64, b: u64, is64: i64) i64 {
+    let wa = a.trunc_i64();
+    let wb = b.trunc_i64();
+    if (is64 != 0) {
+        let sa = (wa < 0);
+        let sb = (wb < 0);
+        let ma = wa & self::MAG64;
+        let mb = wb & self::MAG64;
+        if (ma == 0 && mb == 0) {
+            if (sa == sb) { return 0; }
+            if (sa) { return 0 - 1; }
+            return 1;
+        }
+        if (sa != sb) {
+            if (sa) { return 0 - 1; }
+            return 1;
+        }
+        if (ma < mb) {
+            if (sa) { return 1; }
+            return 0 - 1;
+        }
+        if (ma > mb) {
+            if (sa) { return 0 - 1; }
+            return 1;
+        }
+        return 0;
+    }
+    let sa = ((wa & 2147483648) != 0);
+    let sb = ((wb & 2147483648) != 0);
+    let ma2 = (wa & self::MASK32) & self::MAG32;
+    let mb2 = (wb & self::MASK32) & self::MAG32;
+    if (ma2 == 0 && mb2 == 0) {
+        if (sa == sb) { return 0; }
+        if (sa) { return 0 - 1; }
+        return 1;
+    }
+    if (sa != sb) {
+        if (sa) { return 0 - 1; }
+        return 1;
+    }
+    if (ma2 < mb2) {
+        if (sa) { return 1; }
+        return 0 - 1;
+    }
+    if (ma2 > mb2) {
+        if (sa) { return 0 - 1; }
+        return 1;
+    }
+    return 0;
+}
+
+fn math_minmax(a: u64, b: u64, is64: i64, want_max: i64) u64 {
+    let x = self::math_mask_bits(a, is64);
+    let y = self::math_mask_bits(b, is64);
+    let na = self::math_is_nan_u64(x, is64);
+    let nb = self::math_is_nan_u64(y, is64);
+    var qnan = self::F32_QNAN;
+    if (is64 != 0) { qnan = self::F64_QNAN; }
+    if (na != 0 && nb != 0) { return qnan.trunc_u64(); }
+    if (na != 0) { return y; }
+    if (nb != 0) { return x; }
+    let cmp = self::math_cmp_non_nan(x, y, is64);
+    if (cmp == 0) {
+        // Equal magnitudes: for signed zero, min keeps -0 and max keeps +0.
+        if (is64 != 0) {
+            let sx = (x.trunc_i64() < 0);
+            let sy = (y.trunc_i64() < 0);
+            if (sx != sy) {
+                if (want_max != 0) {
+                    if (sx) { return y; }
+                    return x;
+                }
+                if (sx) { return x; }
+                return y;
+            }
+        } else {
+            let lx = x.trunc_i64();
+            let ly = y.trunc_i64();
+            let sx2 = ((lx & 2147483648) != 0);
+            let sy2 = ((ly & 2147483648) != 0);
+            if (sx2 != sy2) {
+                if (want_max != 0) {
+                    if (sx2) { return y; }
+                    return x;
+                }
+                if (sx2) { return x; }
+                return y;
+            }
+        }
+        return x;
+    }
+    if (want_max != 0) {
+        if (cmp > 0) { return x; }
+        return y;
+    }
+    if (cmp < 0) { return x; }
+    return y;
+}
+
+// ---------------------------------------------------------------------------
+// floor / ceil / trunc / round (ties away from zero). mode: 0 floor, 1 ceil,
+// 2 trunc, 3 round.
+
+fn math_round_bits(bits: u64, is64: i64, mode: i64) u64 {
+    var frac_bits = 23;
+    var bias = 127;
+    var exp_all = 255;
+    var frac_mask = 8388607;
+    var mag_mask = self::MAG32;
+    var sign_bit = 2147483648;
+    var one_bits = 1065353216;
+    if (is64 != 0) {
+        frac_bits = 52;
+        bias = 1023;
+        exp_all = 2047;
+        frac_mask = 4503599627370495;
+        mag_mask = self::MAG64;
+        sign_bit = 0 - 9223372036854775807 - 1;
+        one_bits = 4607182418800017408;
+    }
+    let raw = bits.trunc_i64();
+    var sign = 0;
+    if (is64 != 0) {
+        if (raw < 0) { sign = 1; }
+    } else {
+        if ((raw & 2147483648) != 0) { sign = 1; }
+    }
+    let mag = raw & mag_mask;
+    var exp_bits = 8;
+    if (is64 != 0) { exp_bits = 11; }
+    let exp_mask = (1 << exp_bits) - 1;
+    let exp_raw = (mag >> frac_bits) & exp_mask;
+    let frac = mag & frac_mask;
+    let unchanged = self::math_mask_bits(bits, is64);
+    if (exp_raw == exp_all) {
+        if (frac != 0) { return unchanged; }
+        return unchanged;
+    }
+    if (exp_raw == 0 && frac == 0) { return unchanged; }
+    if (exp_raw != 0) {
+        let e = exp_raw - bias;
+        if (e >= frac_bits) { return unchanged; }
+    }
+    // |x| < 1: floor/ceil may produce +-1; round uses the .5 threshold.
+    var to_one = 0;
+    var e_small = 0 - 1;
+    if (exp_raw != 0) { e_small = exp_raw - bias; }
+    if (exp_raw == 0 || e_small < 0) {
+        if (mode == 0) { if (sign != 0) { to_one = 1; } }
+        else if (mode == 1) { if (sign == 0) { to_one = 1; } }
+        else if (mode == 3) {
+            if (exp_raw != 0 && e_small == 0 - 1) { to_one = 1; }
+        }
+        if (to_one != 0) {
+            var b = one_bits;
+            if (sign != 0) { b = b | sign_bit; }
+            if (is64 == 0) { b = b & self::MASK32; }
+            return b.trunc_u64();
+        }
+        var z = 0;
+        if (sign != 0) { z = sign_bit; }
+        if (is64 == 0) { z = z & self::MASK32; }
+        return z.trunc_u64();
+    }
+    let e2 = exp_raw - bias;
+    let shift = frac_bits - e2;
+    let m = (1 << frac_bits) | frac;
+    let ip = m >> shift;
+    let mask = (1 << shift) - 1;
+    let frac_part = m & mask;
+    var up = 0;
+    if (mode == 0) {
+        if (sign != 0 && frac_part != 0) { up = 1; }
+    } else if (mode == 1) {
+        if (sign == 0 && frac_part != 0) { up = 1; }
+    } else if (mode == 3) {
+        let half = 1 << (shift - 1);
+        if (frac_part >= half) { up = 1; }
+    }
+    let ip2 = ip + up;
+    var out_exp = exp_raw;
+    var out_frac = 0;
+    if (ip2 == (1 << (e2 + 1))) {
+        out_exp = out_exp + 1;
+        out_frac = 0;
+    } else {
+        let mfull = ip2 << shift;
+        out_frac = mfull - (1 << frac_bits);
+    }
+    var out_bits = (out_exp << frac_bits) | out_frac;
+    if (sign != 0) { out_bits = out_bits | sign_bit; }
+    if (is64 == 0) { out_bits = out_bits & self::MASK32; }
+    return out_bits.trunc_u64();
+}
+
+// ---------------------------------------------------------------------------
+// Correctly rounded square root.
+
+fn math_sqrt_bits(bits: u64, is64: i64) u64 {
+    var frac_bits = 23;
+    var bias = 127;
+    var exp_all = 255;
+    var frac_mask = 8388607;
+    var mag_mask = self::MAG32;
+    var sign_bit = 2147483648;
+    var qnan = self::F32_QNAN;
+    if (is64 != 0) {
+        frac_bits = 52;
+        bias = 1023;
+        exp_all = 2047;
+        frac_mask = 4503599627370495;
+        mag_mask = self::MAG64;
+        sign_bit = 0 - 9223372036854775807 - 1;
+        qnan = self::F64_QNAN;
+    }
+    let width = self::math_mask_bits(bits, is64);
+    let raw = width.trunc_i64();
+    var sign = 0;
+    if (is64 != 0) {
+        if (raw < 0) { sign = 1; }
+    } else {
+        if ((raw & 2147483648) != 0) { sign = 1; }
+    }
+    let mag = raw & mag_mask;
+    let exp_raw = ((mag >> frac_bits) & exp_all);
+    let frac = mag & frac_mask;
+    if (exp_raw == exp_all) {
+        if (frac != 0 || sign != 0) { return qnan.trunc_u64(); }
+        return width;
+    }
+    if (exp_raw == 0 && frac == 0) { return width; }
+    if (sign != 0) { return qnan.trunc_u64(); }
+
+    let sub_exp = 1 - bias - frac_bits;
+    var m = frac.trunc_u64();
+    var e = sub_exp;
+    let norm = self::math_pow2_u64(frac_bits);
+    if (exp_raw != 0) {
+        m = norm + frac.trunc_u64();
+        e = exp_raw - bias - frac_bits;
+    }
+    while m < norm {
+        m = m * 2;
+        e = e - 1;
+    }
+    let odd = (e % 2) != 0;
+    if (odd) {
+        m = m * 2;
+        e = e - 1;
+    }
+    let nbits = self::math_bitlen_u64(m);
+    let kscale = frac_bits + 1 - ((nbits + 1) / 2);
+    let shiftbits = 2 * kscale;
+    var nhi: u64 = 0;
+    var nlo: u64 = m;
+    if (shiftbits > 0) {
+        nhi = ushr64(m, 64 - shiftbits);
+        nlo = m * self::math_pow2_u64(shiftbits);
+    }
+    let upper = self::math_pow2_u64(frac_bits + 1);
+    var lo: u64 = 0;
+    var hi: u64 = upper;
+    while lo + 1 < hi {
+        let mid = ushr64(lo + hi, 1);
+        let sq = self::fp_mul128(mid, mid);
+        var le = 0;
+        if (sq.hi < nhi) { le = 1; }
+        else if (sq.hi == nhi && sq.lo <= nlo) { le = 1; }
+        if (le != 0) { lo = mid; } else { hi = mid; }
+    }
+    var q = lo;
+    let sq2 = self::fp_mul128(q, q);
+    var rhi: u64 = 0;
+    var rlo: u64 = 0;
+    if (nlo >= sq2.lo) {
+        rlo = nlo - sq2.lo;
+        rhi = nhi - sq2.hi;
+    } else {
+        rlo = nlo - sq2.lo;
+        rhi = nhi - sq2.hi - 1;
+    }
+    if (rhi != 0 || rlo > q) { q = q + 1; }
+    var result_e = (e / 2) - kscale + frac_bits;
+    if (q >= upper) {
+        q = norm;
+        result_e = result_e + 1;
+    }
+    let exp_field = result_e + bias;
+    let frac_field = q - norm;
+    var out_bits = (exp_field << frac_bits) | frac_field.trunc_i64();
+    if (is64 == 0) { out_bits = out_bits & self::MASK32; }
+    return out_bits.trunc_u64();
+}
+
+// ---------------------------------------------------------------------------
+// Exact fused multiply-add with a single final round-to-nearest-even.
+
+struct MathDec { cls: i64, sign: i64, exp: i64, sig: u64 }
+
+fn math_decode(bits: u64, is64: i64) self::MathDec {
+    let word = bits.trunc_i64();
+    var frac_bits = 23;
+    var bias = 127;
+    var exp_all = 255;
+    var frac_mask = 8388607;
+    var mag_mask = self::MAG32;
+    if (is64 != 0) {
+        frac_bits = 52;
+        bias = 1023;
+        exp_all = 2047;
+        frac_mask = 4503599627370495;
+        mag_mask = self::MAG64;
+    }
+    var sign = 0;
+    if (is64 != 0) {
+        if (word < 0) { sign = 1; }
+    } else {
+        if ((word & 2147483648) != 0) { sign = 1; }
+    }
+    let mag = word & mag_mask;
+    let exp_raw = (mag >> frac_bits) & exp_all;
+    let frac = mag & frac_mask;
+    if (exp_raw == exp_all) {
+        if (frac != 0) { return self::MathDec { cls: 3, sign: sign, exp: 0, sig: 0 }; }
+        return self::MathDec { cls: 2, sign: sign, exp: 0, sig: 0 };
+    }
+    if (exp_raw == 0 && frac == 0) {
+        return self::MathDec { cls: 0, sign: sign, exp: 0, sig: 0 };
+    }
+    if (exp_raw == 0) {
+        return self::MathDec { cls: 1, sign: sign, exp: 1 - bias - frac_bits, sig: frac.trunc_u64() };
+    }
+    let sig = (1 << frac_bits) + frac;
+    return self::MathDec { cls: 1, sign: sign, exp: exp_raw - bias - frac_bits, sig: sig.trunc_u64() };
+}
+
+unsafe fn math_fma_core(a: u64, b: u64, c: u64, is64: i64) u64 {
+    var frac_bits = 23;
+    var bias = 127;
+    var emax = 127;
+    var sign_bit: i64 = 2147483648;
+    var qnan: i64 = self::F32_QNAN;
+    var inf_bits: i64 = self::F32_INF;
+    if (is64 != 0) {
+        frac_bits = 52;
+        bias = 1023;
+        emax = 1023;
+        sign_bit = 0 - 9223372036854775807 - 1;
+        qnan = self::F64_QNAN;
+        inf_bits = self::F64_INF;
+    }
+    let width = self::math_mask_bits(c, is64);
+    let da = self::math_decode(a, is64);
+    let db = self::math_decode(b, is64);
+    let dc = self::math_decode(c, is64);
+    if (da.cls == 3 || db.cls == 3 || dc.cls == 3) { return qnan.trunc_u64(); }
+    if ((da.cls == 0 && db.cls == 2) || (da.cls == 2 && db.cls == 0)) {
+        return qnan.trunc_u64();
+    }
+    let sp = da.sign ^ db.sign;
+    var prod_is_zero = 0;
+    if (da.cls == 0 || db.cls == 0) { prod_is_zero = 1; }
+    if (da.cls == 2 || db.cls == 2) {
+        if (dc.cls == 2 && dc.sign != sp) { return qnan.trunc_u64(); }
+        var ib = inf_bits;
+        if (sp != 0) { ib = ib | sign_bit; }
+        return ib.trunc_u64();
+    }
+    if (dc.cls == 2) {
+        var ib2 = inf_bits;
+        if (dc.sign != 0) { ib2 = ib2 | sign_bit; }
+        return ib2.trunc_u64();
+    }
+    if (prod_is_zero != 0) {
+        if (dc.cls == 0) {
+            var zs = 0;
+            if (sp == dc.sign) { zs = sp; }
+            var zb = 0;
+            if (zs != 0) { zb = sign_bit; }
+            if (is64 == 0) { zb = zb & self::MASK32; }
+            return zb.trunc_u64();
+        }
+        return width;
+    }
+    // Both product and c are finite; product is nonzero.
+    let prod = self::fp_mul128(da.sig, db.sig);
+    let ep = da.exp + db.exp;
+    var ec = ep;
+    var mc: u64 = 0;
+    var sc = sp;
+    if (dc.cls != 0) {
+        ec = dc.exp;
+        mc = dc.sig;
+        sc = dc.sign;
+    }
+    var emin = ep;
+    if (ec < emin) { emin = ec; }
+
+    // Two big integers in the current frame.
+    var store: [FP_WORDS * 2 + 2]i64 = [];
+    let base: *i64 = ptr(store);
+    let A: *i64 = base;
+    let B: *i64 = base + FP_BYTES;
+    fp_bi_set_u128(A, prod.hi, prod.lo);
+    if (ep > emin) { fp_bi_shl(A, ep - emin); }
+    if (mc != 0) {
+        fp_bi_set_u64(B, mc.trunc_i64());
+        if (ec > emin) { fp_bi_shl(B, ec - emin); }
+    } else {
+        fp_bi_zero(B);
+    }
+
+    var signr = sp;
+    if (sp == sc) {
+        fp_bi_add(A, B);
+    } else {
+        let cmp = fp_bi_cmp(A, B);
+        if (cmp == 0) { return 0; }
+        if (cmp < 0) {
+            fp_bi_sub(B, A);
+            fp_bi_copy(A, B);
+            signr = sc;
+        } else {
+            fp_bi_sub(A, B);
+        }
+    }
+
+    let L = fp_bi_bits(A);
+    let E = L - 1 + emin;
+    let min_normal = 1 - bias;
+    var exp_field = 0;
+    var frac_field: u64 = 0;
+    if (E >= min_normal) {
+        let p = frac_bits + 1;
+        let shift = L - p;
+        var q: u64 = 0;
+        if (shift > 0) {
+            fp_bi_copy(B, A);
+            fp_bi_shr_bits(B, shift);
+            q = fp_bi_low_u64(B);
+            let half = fp_bi_get_bit(A, shift - 1);
+            let sticky = fp_bi_any_below(A, shift - 1);
+            if (half != 0 && (sticky != 0 || (q & 1) != 0)) { q = q + 1; }
+        } else if (shift < 0) {
+            fp_bi_copy(B, A);
+            fp_bi_shl(B, 0 - shift);
+            q = fp_bi_low_u64(B);
+        } else {
+            q = fp_bi_low_u64(A);
+        }
+        var ee = E;
+        let upper = self::math_pow2_u64(p);
+        if (q >= upper) {
+            q = self::math_pow2_u64(frac_bits);
+            ee = ee + 1;
+        }
+        if (ee > emax) {
+            var ib3 = inf_bits;
+            if (signr != 0) { ib3 = ib3 | sign_bit; }
+            return ib3.trunc_u64();
+        }
+        exp_field = ee + bias;
+        frac_field = q - self::math_pow2_u64(frac_bits);
+    } else {
+        let s_exp = min_normal - frac_bits;
+        let rshift = s_exp - emin;
+        var q2: u64 = 0;
+        if (rshift > L) {
+            q2 = 0;
+        } else if (rshift > 0) {
+            fp_bi_copy(B, A);
+            fp_bi_shr_bits(B, rshift);
+            q2 = fp_bi_low_u64(B);
+            let half = fp_bi_get_bit(A, rshift - 1);
+            let sticky = fp_bi_any_below(A, rshift - 1);
+            if (half != 0 && (sticky != 0 || (q2 & 1) != 0)) { q2 = q2 + 1; }
+        } else {
+            fp_bi_copy(B, A);
+            if (rshift < 0) { fp_bi_shl(B, 0 - rshift); }
+            q2 = fp_bi_low_u64(B);
+        }
+        if (q2 == 0) {
+            var zbits = 0;
+            if (signr != 0) { zbits = sign_bit; }
+            if (is64 == 0) { zbits = zbits & self::MASK32; }
+            return zbits.trunc_u64();
+        }
+        let lim = self::math_pow2_u64(frac_bits);
+        if (q2 >= lim) {
+            exp_field = 1;
+            frac_field = 0;
+        } else {
+            exp_field = 0;
+            frac_field = q2;
+        }
+    }
+    var out_bits = (exp_field << frac_bits) | frac_field.trunc_i64();
+    if (signr != 0) { out_bits = out_bits | sign_bit; }
+    if (is64 == 0) { out_bits = out_bits & self::MASK32; }
+    return out_bits.trunc_u64();
+}
+
+// ---------------------------------------------------------------------------
+// Public binary64 bit-pattern API.
+
+pub fn f64_abs(bits: u64) u64 { return self::math_abs(bits, 1); }
+pub fn f64_copysign(mag: u64, sign: u64) u64 { return self::math_copysign(mag, sign, 1); }
+pub fn f64_min(a: u64, b: u64) u64 { return self::math_minmax(a, b, 1, 0); }
+pub fn f64_max(a: u64, b: u64) u64 { return self::math_minmax(a, b, 1, 1); }
+pub fn f64_floor(bits: u64) u64 { return self::math_round_bits(bits, 1, 0); }
+pub fn f64_ceil(bits: u64) u64 { return self::math_round_bits(bits, 1, 1); }
+pub fn f64_trunc(bits: u64) u64 { return self::math_round_bits(bits, 1, 2); }
+pub fn f64_round(bits: u64) u64 { return self::math_round_bits(bits, 1, 3); }
+pub fn f64_sqrt(bits: u64) u64 { return self::math_sqrt_bits(bits, 1); }
+pub fn f64_fma(a: u64, b: u64, c: u64) u64 {
+    var r: u64 = 0;
+    unsafe { r = self::math_fma_core(a, b, c, 1); }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Public binary32 bit-pattern API.
+
+pub fn f32_abs(bits: u64) u64 { return self::math_abs(bits, 0); }
+pub fn f32_copysign(mag: u64, sign: u64) u64 { return self::math_copysign(mag, sign, 0); }
+pub fn f32_min(a: u64, b: u64) u64 { return self::math_minmax(a, b, 0, 0); }
+pub fn f32_max(a: u64, b: u64) u64 { return self::math_minmax(a, b, 0, 1); }
+pub fn f32_floor(bits: u64) u64 { return self::math_round_bits(bits, 0, 0); }
+pub fn f32_ceil(bits: u64) u64 { return self::math_round_bits(bits, 0, 1); }
+pub fn f32_trunc(bits: u64) u64 { return self::math_round_bits(bits, 0, 2); }
+pub fn f32_round(bits: u64) u64 { return self::math_round_bits(bits, 0, 3); }
+pub fn f32_sqrt(bits: u64) u64 { return self::math_sqrt_bits(bits, 0); }
+pub fn f32_fma(a: u64, b: u64, c: u64) u64 {
+    var r: u64 = 0;
+    unsafe { r = self::math_fma_core(a, b, c, 0); }
+    return r;
+}
