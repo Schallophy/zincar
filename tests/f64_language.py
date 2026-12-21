@@ -28,6 +28,19 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                 assert p.returncode == 0, p
                 p = run(exe)
                 assert p.returncode == 1 and b"i64_from_f64 out of range" in p.stderr, p
+    # Target-independent bit-pattern kernel through native and LLVM, plus
+    # actual f64 runtime values through the same public API.
+    for backend in ("native", "llvm"):
+        for index, opt in enumerate(([], ["--opt"])):
+            for label, fixture in (("format", "tests/fixtures/f64/format.zcr"),
+                                   ("format-runtime", "tests/fixtures/f64/format_runtime.zcr")):
+                built = work / f"{label}-{backend}-{index}"
+                p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
+                        "-o", built, ROOT / fixture)
+                assert p.returncode == 0, p
+                p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
+                assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (fixture, p)
+
     for source in (
         "fn main() i64{let x:f64=1;return 0;}",
         "fn main() i64{let x:i64=f64_from_i64(1);return x;}",
