@@ -2884,6 +2884,12 @@ fn asm_cap_common(g, n, total) {
 }
 
 fn assembler_main(h, sp) {
+    return assembler_driver_main(h, sp, 0);
+}
+
+// The embedded compiler/assembler driver owns the pipe. Keep standalone
+// Apple Silicon assembler CLI behavior unchanged.
+fn assembler_driver_main(h, sp, internal_pipe) {
     if (zcr_argc(sp) < 2) {
         zcr_eprintln("Usage: zincar-as <file.cas|--stdin> [--target=linux-x86_64|macos-x86_64|macos-aarch64|windows-x86_64] [--capacity-report] [--symbol-memory-budget=BYTES] [--relax-branches]");
         return 1;
@@ -2950,6 +2956,10 @@ fn assembler_main(h, sp) {
         return 2;
     }
     let stdin = zcr_strcmp(file, "--stdin") == 0;
+    if (stdin && get64(g + 144) == 2 && internal_pipe == 0) {
+        zcr_eprintln("zincar-as: --stdin requires an x86-64 target");
+        return 2;
+    }
     let target = get64(g + 144);
     if (target == 2 || target == 4) {
         if (relax != 0) {
