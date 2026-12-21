@@ -42,7 +42,7 @@ number per target, which is enough. Changing platform now touches this one place
 
 | Thing | Belongs to |
 |---|---|
-| Integer semantics (i64, truncating division, arithmetic right shift) | `spec/v0.md §4` |
+| Integer semantics (i64, truncating division, arithmetic right shift, explicit unsigned 64-bit ops) | `spec/v0.md §3 and §4` |
 | IR text format | `spec/v0.md §8` |
 | Capacity limits | `compiler/limits.zcr` (`tools/capcheck.zcr` guards them) |
 

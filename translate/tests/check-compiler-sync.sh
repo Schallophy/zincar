@@ -43,6 +43,11 @@ EOC
 "$ZTR" "$TMP/sync.c" --entry mix --entry probe --module syncmod -o "$TMP/syncmod.zcr" > "$TMP/ztr.log" 2>&1
 ok $? "translate sync sample (current mainline constructs)"
 grep -q "^unsafe module syncmod;$" "$TMP/syncmod.zcr"; ok $? "generated module uses unsafe module header"
+grep -q "udiv64(" "$TMP/syncmod.zcr" &&
+    ! grep -q "ztr_udiv64" "$TMP/syncmod.zcr" &&
+    ! grep -q "ztr_ushr64" "$TMP/syncmod.zcr" &&
+    ! grep -q "ztr_urem64" "$TMP/syncmod.zcr"
+ok $? "generated module uses native u64 builtins without removed helpers"
 if grep -q "^unsafe fn " "$TMP/syncmod.zcr"; then
     ok 1 "generated module does not repeat unsafe fn"
 else

@@ -220,6 +220,22 @@ fn ll_w_transfer(g, t, x) {
                     }
                 }
             }
+        } else if (op == IR_U64_USHR) {
+            let oa = ll_w_oones(t, x + 32, 0);
+            let ka = ll_w_okind(t, x + 32, 0);
+            if (vtag(x + 32, 1) == 0) {
+                let c = vnum(x + 32, 1) & 63;
+                if (c == 0) {
+                    oo = oa;
+                } else {
+                    oo = (oa >> c) & ll_lowmask(64 - c);
+                }
+            } else {
+                oo = 0 - 1;
+            }
+            // Logical right shift keeps zero-extended kinds; signed kinds are
+            // only preserved when the processed possible-one bits prove them.
+            ko = (ka & 7) | ll_kind_from_ones(oo);
         } else {
             ko = 0; oo = 0 - 1;
         }
@@ -363,7 +379,7 @@ fn ll_w_demand_inst(g, t, mx, x) {
             changed = ll_w_dreq(g, x + 32, 0, bits) | ll_w_dreq(g, x + 32, 1, bits);
             return changed;
         }
-        if (op == 4 || op == 5) {
+        if (op == 4 || op == 5 || op == IR_U64_UDIV || op == IR_U64_UREM) {
             changed = ll_w_dreq(g, x + 32, 0, 64) | ll_w_dreq(g, x + 32, 1, 64);
             return changed;
         }
@@ -376,7 +392,7 @@ fn ll_w_demand_inst(g, t, mx, x) {
             changed = ll_w_dreq(g, x + 32, 0, 64) | ll_w_dreq(g, x + 32, 1, 64);
             return changed;
         }
-        if (op == 10) {
+        if (op == 10 || op == IR_U64_USHR) {
             if (vtag(x + 32, 1) == 0) {
                 let c = vnum(x + 32, 1) & 63;
                 var n = bits + c;
@@ -1556,6 +1572,25 @@ fn ll_try_shift_w(g, x, op) {
         ll_putw(g, d, r, dw);
         return 1;
     }
+    if (op == IR_U64_USHR) {
+        let ka = ll_operand_kind(g, x + 32, 0) & 7;
+        if (ka == 0) { return 0; }
+        let kb = ll_kind_bit(ka);
+        if (kb == 0) { return 0; }
+        let wa = ll_kind_bits(kb);
+        if (wa > 32) { return 0; }
+        var cw = dw;
+        if (wa > cw) { cw = wa; }
+        if (c >= cw) { ll_st_imm(g, d, 0); return 1; }
+        let va = ll_getw(g, x + 32, 0, cw);
+        let r = ll_new(g);
+        bo_num(g, "  %v", r);
+        bo(g, " = lshr "); ll_ibty(g, cw); bo(g, " ");
+        ll_valw(g, x + 32, 0, va, cw);
+        bo_num(g, ", ", c); bo(g, "\n");
+        ll_putw(g, d, r, cw);
+        return 1;
+    }
     let ka = ll_operand_kind(g, x + 32, 0);
     if (ka == 0) { return 0; }
     let kb = ll_kind_bit(ka);
@@ -1679,7 +1714,7 @@ fn ll_inst(g, f, x) {
             let fb = ll_op(g, x + 32, 1);
             return ll_f64(g, x, op, fa, fb);
         }
-        if (op >= 11) {
+        if (op >= 11 && op <= 16) {
             if (ll_try_cmp_w(g, x, op) != 0) { return 0; }
             let va = ll_op(g, x + 32, 0);
             let vb = ll_op(g, x + 32, 1);
@@ -1699,7 +1734,7 @@ fn ll_inst(g, f, x) {
             ll_st(g, d, z);
             return 0;
         }
-        if (op == 9 || op == 10) {
+        if (op == 9 || op == 10 || op == IR_U64_USHR) {
             if (op == 10 && ll_try_sext_outer(g, x) != 0) { return 0; }
             if (ll_try_shift_w(g, x, op) != 0) { return 0; }
             let va = ll_op(g, x + 32, 0);
@@ -1713,7 +1748,9 @@ fn ll_inst(g, f, x) {
             let r = ll_new(g);
             bo_num(g, "  %v", r);
             bo(g, " = ");
-            if (op == 9) { bo(g, "shl"); } else { bo(g, "ashr"); }
+            if (op == 9) { bo(g, "shl"); }
+            else if (op == 10) { bo(g, "ashr"); }
+            else { bo(g, "lshr"); }
             bo(g, " i64 ");
             ll_val(g, x + 32, 0, va);
             bo_num(g, ", %v", m);
@@ -1737,6 +1774,8 @@ fn ll_inst(g, f, x) {
         else if (op == 6) { bo(g, "and"); }
         else if (op == 7) { bo(g, "or"); }
         else if (op == 8) { bo(g, "xor"); }
+        else if (op == IR_U64_UDIV) { bo(g, "udiv"); }
+        else if (op == IR_U64_UREM) { bo(g, "urem"); }
         else { bo(g, "add"); }
         bo(g, " i64 ");
         ll_val(g, x + 32, 0, va);

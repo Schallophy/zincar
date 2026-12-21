@@ -546,6 +546,15 @@ fn e_binop(g, op) {
         bol(g, "shl rax, cl");
     } else if (op == 10) {
         bol(g, "sar rax, cl");
+    } else if (op == IR_U64_USHR) {
+        bol(g, "shr rax, cl");
+    } else if (op == IR_U64_UDIV) {
+        bol(g, "xor rdx, rdx");
+        bol(g, "div rcx");
+    } else if (op == IR_U64_UREM) {
+        bol(g, "xor rdx, rdx");
+        bol(g, "div rcx");
+        bol(g, "mov rax, rdx");
     } else {
         bol(g, "cmp rax, rcx");
         bo_beg(g); bo(g, "set");
@@ -936,7 +945,7 @@ fn e_rg_ok(g, f) {
     while (x != 0) {
         let k = ik(x);
         if (k < 1 || k > 12) { return 0; }
-        if (k == 3 && (i_f1(x) < 1 || i_f1(x) > 16)) { return 0; }
+        if (k == 3 && (i_f1(x) < 1 || i_f1(x) > 19)) { return 0; }
         x = i_next(x);
     }
     return 1;
@@ -1173,16 +1182,23 @@ fn e_inst_rg_binop(g, x) {
     let op = i_f1(x);
     let dst = i_dst(x);
     let dh = e_rg_home(g, 1, dst);
-    if (op == 4 || op == 5) {        // div / rem: fixed rax/rcx
+    if (op == 4 || op == 5 || op == IR_U64_UDIV || op == IR_U64_UREM) {
+        // div / rem: fixed rax/rcx; rax:rdx is the dividend pair.
         e_rg_load_fixed(g, "rax", vtag(x + 32, 0), vnum(x + 32, 0));
         e_rg_load_fixed(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
-        bol(g, "cqo");
-        bol(g, "idiv rcx");
-        if (op == 5) { bol(g, "mov rax, rdx"); }
+        if (op == IR_U64_UDIV || op == IR_U64_UREM) {
+            bol(g, "xor rdx, rdx");
+            bol(g, "div rcx");
+        } else {
+            bol(g, "cqo");
+            bol(g, "idiv rcx");
+        }
+        if (op == 5 || op == IR_U64_UREM) { bol(g, "mov rax, rdx"); }
         e_rg_put_rax(g, dst);
         return 0;
     }
-    if (op == 9 || op == 10) {       // shifts: immediate count or count in cl
+    if (op == 9 || op == 10 || op == IR_U64_USHR) {
+        // shifts: immediate count or count in cl
         var dreg = "rax";
         if (dh >= 0) { dreg = e_rg_name(dh); }
         if (vtag(x + 32, 1) == 0) {
@@ -1190,7 +1206,9 @@ fn e_inst_rg_binop(g, x) {
             if (imm >= 0 && imm < 64) {
                 e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
                 bo_beg(g);
-                if (op == 9) { bo(g, "shl "); } else { bo(g, "sar "); }
+                if (op == 9) { bo(g, "shl "); }
+                else if (op == 10) { bo(g, "sar "); }
+                else { bo(g, "shr "); }
                 bo(g, dreg); bo(g, ", "); bon(g, imm); bo_end(g);
                 if (dh < 0) { e_rg_store_slot(g, dst, "rax"); }
                 return 0;
@@ -1206,12 +1224,14 @@ fn e_inst_rg_binop(g, x) {
             e_rg_load_fixed(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
         }
         bo_beg(g);
-        if (op == 9) { bo(g, "shl "); } else { bo(g, "sar "); }
+        if (op == 9) { bo(g, "shl "); }
+        else if (op == 10) { bo(g, "sar "); }
+        else { bo(g, "shr "); }
         bo(g, dreg); bo(g, ", cl"); bo_end(g);
         if (dh < 0) { e_rg_store_slot(g, dst, "rax"); }
         return 0;
     }
-    if (op >= 11) {                  // comparisons -> 0/1
+    if (op >= 11 && op <= 16) {      // comparisons -> 0/1
         let r0 = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rax");
         let r1 = e_rg_get(g, vtag(x + 32, 1), vnum(x + 32, 1), "rcx");
         bo_beg(g); bo(g, "cmp "); bo(g, r0); bo(g, ", "); bo(g, r1); bo_end(g);

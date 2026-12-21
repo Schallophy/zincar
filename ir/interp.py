@@ -121,6 +121,18 @@ def apply_binop(op: str, a: int, b: int) -> int:
         return i64(a << (b & 63))
     if op == ">>":                      # an arithmetic shift, as C implementations conventionally do
         return i64(a >> (b & 63))
+    if op == "u64.ushr":                # logical right shift of the 64-bit pattern
+        return i64((a & MASK) >> (b & 63))
+    if op == "u64.udiv":
+        ub = b & MASK
+        if ub == 0:
+            raise IRRuntimeError("integer division by zero")
+        return i64((a & MASK) // ub)
+    if op == "u64.urem":
+        ub = b & MASK
+        if ub == 0:
+            raise IRRuntimeError("integer modulo zero")
+        return i64((a & MASK) % ub)
     if op == "<":
         return int(a < b)
     if op == "<=":

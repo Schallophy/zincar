@@ -85,7 +85,7 @@ int main(void) {
     if (sw_s(-1) != 1 || sw_s(-2147483648ll) != 2 ||
         sw_s(0) != 3 || sw_s(7) != 4) return 10;
 
-    /* Unsigned 64-bit division/remainder edge values (helper path). */
+    /* Unsigned 64-bit division/remainder edge values (native udiv64/urem64). */
     uint64_t big = 0xFFFFFFFFFFFFFFFFull;
     if (big / 1ull != big) return 11;
     if (big / big != 1ull || big % big != 0ull) return 12;

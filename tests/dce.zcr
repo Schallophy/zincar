@@ -249,6 +249,30 @@ fn main(hp, sp) i64 {
         tst_bad(st, "Mistakenly deleted the return value expression");
     }
 
+    // Unsigned division/remainder can trap on a zero divisor, so DCE must keep
+    // them even when their results are unused; pure logical shift is removable.
+    let trapsrc = "fn f(a: i64) i64 {\n    let q = udiv64(a, 3);\n    let r = urem64(a, 5);\n    let s = ushr64(a, 1);\n    return a;\n}\nfn main() i64 { return f(7); }\n";
+    if (tst_write_str(tmp, trapsrc, env) != 0) {
+        tst_bad(st, "cannot write the trap fixture");
+        return tst_summary(st, "S17");
+    }
+    put64(av + 0, z1);
+    put64(av + 8, tmp);
+    put64(av + 16, "--opt");
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--emit=ir");
+    put64(av + 40, tflag);
+    put64(av + 48, 0);
+    let nt = dc_run(st, av, env, ir1, IR_CAP - 1, "--opt --no-inline --emit=ir failed (trap)");
+    if (nt < 0) { return tst_summary(st, "S17"); }
+    if (dc_in_body(ir1, nt, "fn f(", box, "u64.udiv") >= 0 &&
+        dc_in_body(ir1, nt, "fn f(", box, "u64.urem") >= 0 &&
+        dc_in_body(ir1, nt, "fn f(", box, "u64.ushr") < 0) {
+        tst_ok(st, "Keep trap-capable udiv/urem definitions; delete unused pure ushr");
+    } else {
+        tst_bad(st, "DCE changed unsigned u64 operation liveness");
+    }
+
     // Loop back edge: s = s + i must survive; use counts cannot rely on order.
     put64(av + 0, z1);
     put64(av + 8, loop);

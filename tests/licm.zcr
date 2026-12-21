@@ -288,6 +288,27 @@ fn main(hp, sp) i64 {
         tst_bad(st, "duplicate loop-invariant multiply was not reused");
     }
 
+    // Trap-capable unsigned division/remainder are never hoisted out of a loop.
+    let trap_src = "fn f(a, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + udiv64(a, 3) + urem64(a, 5);\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 { return f(12, 2) % 100; }\n";
+    if (tst_write_str(src, trap_src, env) != 0) {
+        tst_bad(st, "cannot write the trap-preservation fixture");
+        return tst_summary(st, "S14");
+    }
+    put64(av + 16, "--opt");
+    put64(av + 24, "--emit=ir");
+    put64(av + 32, tflag);
+    put64(av + 40, 0);
+    let tr = tst_capture(av, env, ir_opt, IR_CAP - 1);
+    let tlen = tst_len(tr);
+    let body = in_function(ir_opt, tlen, "\nL2:");
+    let ud = in_function(ir_opt, tlen, "u64.udiv");
+    let ur = in_function(ir_opt, tlen, "u64.urem");
+    if (tst_code(tr) == 0 && body >= 0 && ud > body && ur > body) {
+        tst_ok(st, "trap-capable u64.udiv/urem stay in the loop body");
+    } else {
+        tst_bad(st, "trap-capable u64.udiv/urem were hoisted out of the loop");
+    }
+
     tst_rm(src);
     tst_rm(cas);
     tst_rm(bin);

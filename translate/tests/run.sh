@@ -126,6 +126,23 @@ else
     fail=$((fail+1))
 fi
 
+# Native safe u64 builtins replace the removed prelude helpers.
+if "$ZTR" "$ROOT/translate/tests/cases/uint64_ops.c" --entry main --module u64ops \
+        -o "$TMP/u64ops.zcr" >"$TMP/u64ops.log" 2>&1 &&
+   grep -Fq 'ushr64(' "$TMP/u64ops.zcr" &&
+   grep -Fq 'udiv64(' "$TMP/u64ops.zcr" &&
+   grep -Fq 'urem64(' "$TMP/u64ops.zcr" &&
+   ! grep -Eq 'fn ztr_(ushr64|udiv64|urem64)|helperCall' "$TMP/u64ops.zcr" &&
+   ! grep -Fq 'ztr_ushr64' "$TMP/u64ops.zcr" &&
+   ! grep -Fq 'ztr_udiv64' "$TMP/u64ops.zcr" &&
+   ! grep -Fq 'ztr_urem64' "$TMP/u64ops.zcr"; then
+    echo "PASS native u64 builtins"; pass=$((pass+1))
+else
+    echo "FAIL native u64 builtins"; cat "$TMP/u64ops.log"
+    [ ! -f "$TMP/u64ops.zcr" ] || cat "$TMP/u64ops.zcr"
+    fail=$((fail+1))
+fi
+
 # Determinism: two runs must produce identical bytes.
 src="$ROOT/translate/tests/cases/int_arith.c"
 "$ZTR" "$src" --entry main --module tmod -o "$TMP/d1.zcr" >/dev/null 2>&1

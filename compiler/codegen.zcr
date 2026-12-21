@@ -608,6 +608,8 @@ fn call_ret_type(g, e) {
     if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12)) { return LANG_F64; }
     if (name_is(p, n, "f64_to_bits", 11)) { return 8; }
     if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
+    if (name_is(p, n, "ushr64", 6) || name_is(p, n, "udiv64", 6) ||
+        name_is(p, n, "urem64", 6)) { return 8; }                              // → u64
     if (name_is(p, n, "len", 3)) { return 4; }                               // → i64
     if (name_is(p, n, "slice_copy", 10)) { return 4; }                       // → i64
     if (name_is(p, n, "slice_overlaps", 14)) { return 4; }                   // → i64
@@ -2025,6 +2027,8 @@ fn op_of(p, n) {
 fn builtin_meta(p, n) {
     if (name_is(p, n, "f64_from_bits", 13) || name_is(p, n, "f64_from_i64", 12) ||
         name_is(p, n, "f64_to_bits", 11) || name_is(p, n, "i64_from_f64", 12)) { return 4; }
+    if (name_is(p, n, "ushr64", 6) || name_is(p, n, "udiv64", 6) ||
+        name_is(p, n, "urem64", 6)) { return 8; }
     if (name_is(p, n, "argv_view", 9) || name_is(p, n, "str_view", 8) ||
         name_is(p, n, "__zcr_arg_text", 14)) { return 4; }
     if (name_is(p, n, "__zcr_args_snapshot", 19) ||
@@ -3085,6 +3089,30 @@ fn gen_argv_view(g, e) {
     return vpair(g, VT(addr), VN(addr), VT(n), VN(n));
 }
 
+// Explicit u64 builtins lower to dedicated Binop opcodes. They accept
+// 64-bit integer slots (and untyped parameters, which are i64 slots) without
+// narrowing or requiring unsafe; narrow operands arrive already extended per
+// the integer width contract.
+fn u64op_type_ok(c) i64 {
+    if (c == 0) { return 1; }
+    if (c >= 1 && c <= 8) { return 1; }
+    return 0;
+}
+
+fn gen_u64op(g, e, line, op) i64 {
+    let a = n_kid(e, 0);
+    let b = n_kid(e, 1);
+    if (u64op_type_ok(expr_type(g, a)) == 0 ||
+        u64op_type_ok(expr_type(g, b)) == 0) {
+        g_fail(g, line, "u64 operation requires integer arguments");
+    }
+    let av = gen_expr(g, a);
+    let bv = gen_expr(g, b);
+    let t = new_tmp(g);
+    emit_binop(g, t, op, av, bv);
+    return vnew(g, 1, t);
+}
+
 fn gen_call(g, e, want_dst) {
     if (is_argv_view(e)) { g_fail(g, n_line(e), "argv_view requires a direct scoped []u8 argument"); }
     if (is_str_view(e)) { g_fail(g, n_line(e), "str_view requires a direct scoped []u8 argument"); }
@@ -3165,6 +3193,9 @@ fn gen_call(g, e, want_dst) {
         if (name_is(p, n, "put8", 4)) {
             return gen_store(g, e, 1);
         }
+        if (name_is(p, n, "ushr64", 6)) { return gen_u64op(g, e, line, IR_U64_USHR); }
+        if (name_is(p, n, "udiv64", 6)) { return gen_u64op(g, e, line, IR_U64_UDIV); }
+        if (name_is(p, n, "urem64", 6)) { return gen_u64op(g, e, line, IR_U64_UREM); }
         if (is_view_io(p, n)) { return gen_view_io(g, e, line); }
         // sys_*: the name without the prefix is the syscall name in the IR. The number is a platform detail;
         // the IR only knows the name.
