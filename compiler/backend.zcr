@@ -989,7 +989,20 @@ fn e_rg_name(k) {
     if (k == 7) { return "rdi"; }
     if (k == 8) { return "rsi"; }
     if (k == 9) { return "r8"; }
-    return "r9";
+    if (k == 10) { return "r9"; }
+    return "rdx";
+}
+
+fn e_rg_has_div(f) {
+    var x = fn_head(f);
+    while (x != 0) {
+        if (ik(x) == 3) {
+            let op = i_f1(x);
+            if (op == 4 || op == 5 || op == IR_U64_UDIV || op == IR_U64_UREM) { return 1; }
+        }
+        x = i_next(x);
+    }
+    return 0;
 }
 
 fn e_rg_sub(k, width) {
@@ -1005,7 +1018,8 @@ fn e_rg_sub(k, width) {
         if (k == 7) { return "edi"; }
         if (k == 8) { return "esi"; }
         if (k == 9) { return "r8d"; }
-        return "r9d";
+        if (k == 10) { return "r9d"; }
+        return "edx";
     }
     if (width == 2) {
         if (k == 0) { return "bx"; }
@@ -1018,7 +1032,8 @@ fn e_rg_sub(k, width) {
         if (k == 7) { return "di"; }
         if (k == 8) { return "si"; }
         if (k == 9) { return "r8w"; }
-        return "r9w";
+        if (k == 10) { return "r9w"; }
+        return "dx";
     }
     if (k == 0) { return "bl"; }
     if (k == 1) { return "r12b"; }
@@ -1030,7 +1045,8 @@ fn e_rg_sub(k, width) {
     if (k == 7) { return "dil"; }
     if (k == 8) { return "sil"; }
     if (k == 9) { return "r8b"; }
-    return "r9b";
+    if (k == 10) { return "r9b"; }
+    return "dl";
 }
 
 fn e_rg_home(g, tag, num) {
@@ -1103,27 +1119,166 @@ fn e_rg_put_rax(g, dst) {
     return 0;
 }
 
-fn e_rg_load_mem(g, width) {
-    if (width == 8) {
-        bol(g, "mov rax, [rax]");
-    } else if (width == 4) {
-        bol(g, "mov eax, [rax]");
-    } else if (width == 2) {
-        bo_beg(g); bo(g, "movzx rax, "); be_word_ptr(g); bo(g, "[rax]"); bo_end(g);
+fn e_rg_mem(g, base, off) {
+    bo(g, "[");
+    bo(g, base);
+    if (off > 0) { bo_num(g, "+", off); }
+    else if (off < 0) { bon(g, off); }
+    bo(g, "]");
+    return 0;
+}
+
+fn e_rg_rel_jcc(op, inv) {
+    if (op == 11) { if (inv != 0) { return "jge"; } return "jl"; }
+    if (op == 12) { if (inv != 0) { return "jg"; } return "jle"; }
+    if (op == 13) { if (inv != 0) { return "jle"; } return "jg"; }
+    if (op == 14) { if (inv != 0) { return "jl"; } return "jge"; }
+    if (op == 15) { if (inv != 0) { return "jne"; } return "je"; }
+    if (inv != 0) { return "je"; }
+    return "jne";
+}
+
+fn e_rg_branch_emit(g, f, x, jt, jf) {
+    let tl = i_f1(x);
+    let fl = i_imm(x);
+    let nx = i_next(x);
+    let tnext = nx != 0 && ik(nx) == 6 && i_f1(nx) == tl;
+    let fnext = nx != 0 && ik(nx) == 6 && i_f1(nx) == fl;
+    if (tl == fl) {
+        if (tnext) { return 0; }
+        bo_beg(g); bo(g, "jmp "); e_local_prefix(g, f); bo(g, "_");
+        bo_sym(g, tl); bo_end(g);
+        return 0;
+    }
+    if (tnext) {
+        bo_beg(g); bo(g, jf); bo(g, " "); e_local_prefix(g, f); bo(g, "_");
+        bo_sym(g, fl); bo_end(g);
+    } else if (fnext) {
+        bo_beg(g); bo(g, jt); bo(g, " "); e_local_prefix(g, f); bo(g, "_");
+        bo_sym(g, tl); bo_end(g);
     } else {
-        bo_beg(g); bo(g, "movzx rax, "); be_byte_ptr(g); bo(g, "[rax]"); bo_end(g);
+        bo_beg(g); bo(g, jt); bo(g, " "); e_local_prefix(g, f); bo(g, "_");
+        bo_sym(g, tl); bo_end(g);
+        bo_beg(g); bo(g, "jmp "); e_local_prefix(g, f); bo(g, "_");
+        bo_sym(g, fl); bo_end(g);
     }
     return 0;
 }
 
-fn e_rg_store_val(g, width, ptrReg, tag, num) {
+// A comparison result whose only definition and only read are the immediately
+// following Branch can stay in flags: emit `cmp; jcc` instead of materializing
+// the 0/1 temporary. Other uses keep the normal comparison emission.
+fn e_rg_single_def_read(f, t, nx) {
+    var defs = 0;
+    var x = fn_head(f);
+    while (x != 0) {
+        if (i_isdef(x) != 0 && i_dst(x) == t) {
+            defs = defs + 1;
+            if (defs > 1) { return 0; }
+        }
+        let k = ik(x);
+        if (k == 2) {
+            if (vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == t) { return 0; }
+        } else if (k == 3) {
+            if ((vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == t) ||
+                (vtag(x + 32, 1) == 1 && vnum(x + 32, 1) == t)) { return 0; }
+        } else if (k == 4) {
+            if (vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == t) { return 0; }
+        } else if (k == 5) {
+            if ((vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == t) ||
+                (vtag(x + 32, 1) == 1 && vnum(x + 32, 1) == t)) { return 0; }
+        } else if (k == 8) {
+            if (vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == t && x != nx) { return 0; }
+        } else if (k == 9 || k == 13) {
+            let ap = i_argp(x);
+            var j = 0;
+            while (j < i_nargs(x)) {
+                if (get64(ap + j * 16) == 1 && get64(ap + j * 16 + 8) == t) { return 0; }
+                j = j + 1;
+            }
+        } else if (k == 10) {
+            if (i_dst(x) != 0 - 1 && vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == t) { return 0; }
+        }
+        x = i_next(x);
+    }
+    return defs == 1;
+}
+
+fn e_rg_cmp_branch(g, f, x) {
+    if (ik(x) != 3) { return 0; }
+    let op = i_f1(x);
+    if (op < 11 || op > 16) { return 0; }
+    let br = i_next(x);
+    if (br == 0 || ik(br) != 8) { return 0; }
+    let dst = i_dst(x);
+    if (dst < 0) { return 0; }
+    if (vtag(br + 32, 0) != 1 || vnum(br + 32, 0) != dst) { return 0; }
+    if (e_rg_single_def_read(f, dst, br) == 0) { return 0; }
+    return br;
+}
+
+fn e_rg_swap_cmp(op) {
+    if (op == 11) { return 13; }
+    if (op == 12) { return 14; }
+    if (op == 13) { return 11; }
+    if (op == 14) { return 12; }
+    return op;
+}
+
+// Emit the comparison for a relational Binop and return the effective
+// operator (swapped when the immediate is on the left). Uses the compact
+// reg/imm32 form when possible.
+fn e_rg_cmp_setup(g, x) {
+    var op = i_f1(x);
+    if (vtag(x + 32, 1) == 0) {
+        let imm = vnum(x + 32, 1);
+        if (imm >= 0 - 2147483648 && imm <= 2147483647) {
+            let r0 = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rax");
+            bo_beg(g); bo(g, "cmp "); bo(g, r0); bo(g, ", "); bon(g, imm); bo_end(g);
+            return op;
+        }
+    }
+    if (vtag(x + 32, 0) == 0) {
+        let imm = vnum(x + 32, 0);
+        if (imm >= 0 - 2147483648 && imm <= 2147483647) {
+            let r0 = e_rg_get(g, vtag(x + 32, 1), vnum(x + 32, 1), "rax");
+            bo_beg(g); bo(g, "cmp "); bo(g, r0); bo(g, ", "); bon(g, imm); bo_end(g);
+            return e_rg_swap_cmp(op);
+        }
+    }
+    let r0 = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rax");
+    let r1 = e_rg_get(g, vtag(x + 32, 1), vnum(x + 32, 1), "rcx");
+    bo_beg(g); bo(g, "cmp "); bo(g, r0); bo(g, ", "); bo(g, r1); bo_end(g);
+    return op;
+}
+
+fn e_inst_rg_cmp_branch(g, f, x, br) {
+    let op = e_rg_cmp_setup(g, x);
+    e_rg_branch_emit(g, f, br, e_rg_rel_jcc(op, 0), e_rg_rel_jcc(op, 1));
+    return 0;
+}
+
+fn e_rg_load_at(g, width, reg64, reg32, base, off) {
+    if (width == 8) {
+        bo_beg(g); bo(g, "mov "); bo(g, reg64); bo(g, ", "); e_rg_mem(g, base, off); bo_end(g);
+    } else if (width == 4) {
+        bo_beg(g); bo(g, "mov "); bo(g, reg32); bo(g, ", "); e_rg_mem(g, base, off); bo_end(g);
+    } else if (width == 2) {
+        bo_beg(g); bo(g, "movzx "); bo(g, reg64); bo(g, ", "); be_word_ptr(g); e_rg_mem(g, base, off); bo_end(g);
+    } else {
+        bo_beg(g); bo(g, "movzx "); bo(g, reg64); bo(g, ", "); be_byte_ptr(g); e_rg_mem(g, base, off); bo_end(g);
+    }
+    return 0;
+}
+
+fn e_rg_store_val(g, width, base, off, tag, num) {
     var valReg = "";
     // The in-tree assembler has no r8b..r15b/spl/bpl and its r10w..r15w entries are unreachable,
     // so sub-word stores first move the value into rcx (cl/cx are always encodable).
     var direct = 0;
-    if (tag != 0 && width >= 4) {
+    if (tag != 0) {
         let hv = e_rg_home(g, tag, num);
-        if (hv >= 0) {
+        if (hv >= 0 && (width >= 4 || hv == 0 || hv == 7 || hv == 8 || hv == 11)) {
             valReg = e_rg_sub(hv, width);
             direct = 1;
         }
@@ -1144,16 +1299,8 @@ fn e_rg_store_val(g, width, ptrReg, tag, num) {
         else if (width == 2) { valReg = "cx"; }
         else { valReg = "cl"; }
     }
-    bo_beg(g); bo(g, "mov ["); bo(g, ptrReg); bo(g, "], "); bo(g, valReg); bo_end(g);
+    bo_beg(g); bo(g, "mov "); e_rg_mem(g, base, off); bo(g, ", "); bo(g, valReg); bo_end(g);
     return 0;
-}
-
-// Resolve a pointer base + constant offset into a register; returns that register name.
-fn e_rg_addr(g, tag, num, off) {
-    var base = e_rg_get(g, tag, num, "rax");
-    if (off == 0) { return base; }
-    bo_beg(g); bo(g, "lea rax, ["); bo(g, base); bo_num(g, "+", off); bo(g, "]"); bo_end(g);
-    return "rax";
 }
 
 fn e_rg_frame_saves(g) {
@@ -1259,19 +1406,21 @@ fn e_inst_rg_binop(g, x) {
         return 0;
     }
     if (op >= 11 && op <= 16) {      // comparisons -> 0/1
-        let r0 = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rax");
-        let r1 = e_rg_get(g, vtag(x + 32, 1), vnum(x + 32, 1), "rcx");
-        bo_beg(g); bo(g, "cmp "); bo(g, r0); bo(g, ", "); bo(g, r1); bo_end(g);
+        let op2 = e_rg_cmp_setup(g, x);
         bo_beg(g); bo(g, "set");
-        if (op == 11) { bo(g, "l"); }
-        else if (op == 12) { bo(g, "le"); }
-        else if (op == 13) { bo(g, "g"); }
-        else if (op == 14) { bo(g, "ge"); }
-        else if (op == 15) { bo(g, "e"); }
+        if (op2 == 11) { bo(g, "l"); }
+        else if (op2 == 12) { bo(g, "le"); }
+        else if (op2 == 13) { bo(g, "g"); }
+        else if (op2 == 14) { bo(g, "ge"); }
+        else if (op2 == 15) { bo(g, "e"); }
         else { bo(g, "ne"); }
         bo(g, " al"); bo_end(g);
-        bol(g, "movzx rax, al");
-        e_rg_put_rax(g, dst);
+        if (dh >= 0) {
+            bo_beg(g); bo(g, "movzx "); bo(g, e_rg_name(dh)); bo(g, ", al"); bo_end(g);
+        } else {
+            bol(g, "movzx rax, al");
+            e_rg_store_slot(g, dst, "rax");
+        }
         return 0;
     }
     // add/sub/imul/and/or/xor (op 1,2,3,6,7,8)
@@ -1318,6 +1467,17 @@ fn e_inst_rg_binop(g, x) {
     if (vtag(x + 32, 1) == 0 && op != 3) {
         let imm = vnum(x + 32, 1);
         if (imm >= 0 - 2147483648 && imm <= 2147483647) {
+            if (op == 1 || op == 2) {
+                let h0 = e_rg_home(g, vtag(x + 32, 0), vnum(x + 32, 0));
+                var disp = imm;
+                if (op == 2) { disp = 0 - imm; }
+                if (h0 >= 0 && disp >= 0 - 2147483648 && disp <= 2147483647) {
+                    bo_beg(g); bo(g, "lea "); bo(g, dreg); bo(g, ", ");
+                    e_rg_mem(g, e_rg_name(h0), disp); bo_end(g);
+                    if (dh < 0) { e_rg_store_slot(g, dst, "rax"); }
+                    return 0;
+                }
+            }
             e_rg_load_dst(g, dreg, dh, vtag(x + 32, 0), vnum(x + 32, 0));
             bo_beg(g);
             if (op == 1) { bo(g, "add "); }
@@ -1331,6 +1491,18 @@ fn e_inst_rg_binop(g, x) {
         }
     }
     var r1 = "";
+    if (op1IsDst != 0 && dh >= 0 && op0IsDst == 0 &&
+        (op == 1 || op == 3 || op == 6 || op == 7 || op == 8)) {
+        // Commutative op with dst already holding the right operand: keep it
+        // in place and use the left operand as the other source.
+        r1 = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rcx");
+        if (op == 1) { bo_beg(g); bo(g, "add "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+        else if (op == 3) { bo_beg(g); bo(g, "imul "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+        else if (op == 6) { bo_beg(g); bo(g, "and "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+        else if (op == 7) { bo_beg(g); bo(g, "or "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+        else { bo_beg(g); bo(g, "xor "); bo(g, dreg); bo(g, ", "); bo(g, r1); bo_end(g); }
+        return 0;
+    }
     if (op1IsDst != 0 && dh >= 0 && op0IsDst == 0) {
         // dst is also the right operand: preserve it before loading the left operand into dst's home.
         r1 = e_rg_load_fixed(g, "rcx", vtag(x + 32, 1), vnum(x + 32, 1));
@@ -1416,15 +1588,21 @@ fn e_inst_rg(g, f, x) {
         return e_inst_rg_binop(g, x);
     }
     if (k == 4) {                        // Load
-        let ptr = e_rg_addr(g, vtag(x + 32, 0), vnum(x + 32, 0), i_imm(x));
-        bo_beg(g); bo(g, "mov rax, "); bo(g, ptr); bo_end(g);
-        e_rg_load_mem(g, i_f1(x));
-        e_rg_put_rax(g, i_dst(x));
+        let base = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rax");
+        let off = i_imm(x);
+        let dst = i_dst(x);
+        let dh = e_rg_home(g, 1, dst);
+        if (dh >= 0) {
+            e_rg_load_at(g, i_f1(x), e_rg_name(dh), e_rg_sub(dh, 4), base, off);
+        } else {
+            e_rg_load_at(g, i_f1(x), "rax", "eax", base, off);
+            e_rg_store_slot(g, dst, "rax");
+        }
         return 0;
     }
     if (k == 5) {                        // Store
-        let ptr = e_rg_addr(g, vtag(x + 32, 0), vnum(x + 32, 0), i_imm(x));
-        e_rg_store_val(g, i_f1(x), ptr, vtag(x + 32, 1), vnum(x + 32, 1));
+        let base = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rax");
+        e_rg_store_val(g, i_f1(x), base, i_imm(x), vtag(x + 32, 1), vnum(x + 32, 1));
         return 0;
     }
     if (k == 11) {                       // Alloca
@@ -1448,6 +1626,8 @@ fn e_inst_rg(g, f, x) {
         return 0;
     }
     if (k == 7) {                        // Jump
+        let nx = i_next(x);
+        if (nx != 0 && ik(nx) == 6 && i_f1(nx) == i_f1(x)) { return 0; }
         bo_beg(g); bo(g, "jmp "); e_local_prefix(g, f); bo(g, "_");
         bo_sym(g, i_f1(x)); bo_end(g);
         return 0;
@@ -1455,10 +1635,7 @@ fn e_inst_rg(g, f, x) {
     if (k == 8) {                        // Branch
         let cond = e_rg_get(g, vtag(x + 32, 0), vnum(x + 32, 0), "rax");
         bo_beg(g); bo(g, "test "); bo(g, cond); bo(g, ", "); bo(g, cond); bo_end(g);
-        bo_beg(g); bo(g, "jne "); e_local_prefix(g, f); bo(g, "_");
-        bo_sym(g, i_f1(x)); bo_end(g);
-        bo_beg(g); bo(g, "jmp "); e_local_prefix(g, f); bo(g, "_");
-        bo_sym(g, i_imm(x)); bo_end(g);
+        e_rg_branch_emit(g, f, x, "jne", "je");
         return 0;
     }
     if (k == 9) {                        // Call
@@ -1871,7 +2048,9 @@ fn e_func(g, f) {
     let h = get64(g);
     var use_rg = 0;
     if (e_rg_enabled(g) && e_rg_ok(g, f) != 0) {
-        if (ra_plan_with_pool(g, f, 11, 5, 7) != 0) { use_rg = 1; }
+        var leafregs = 11;
+        if (e_rg_has_div(f) == 0) { leafregs = 12; }
+        if (ra_plan_with_pool(g, f, leafregs, 5, 7) != 0) { use_rg = 1; }
     }
     var nsaves = 0;
     if (use_rg != 0) {
@@ -1950,7 +2129,17 @@ fn e_func(g, f) {
 
     var x = fn_head(f);
     while (x != 0) {
-        if (use_rg != 0) { e_inst_rg(g, f, x); }
+        if (use_rg != 0) {
+            let br = e_rg_cmp_branch(g, f, x);
+            if (br != 0) {
+                e_inst_rg_cmp_branch(g, f, x, br);
+                stack_model::sm_after_inst(g, x);
+                stack_model::sm_after_inst(g, br);
+                x = i_next(br);
+                continue;
+            }
+            e_inst_rg(g, f, x);
+        }
         else { e_inst(g, f, x); }
         stack_model::sm_after_inst(g, x);
         x = i_next(x);

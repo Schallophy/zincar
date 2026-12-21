@@ -675,12 +675,16 @@ fn ra_plan_target(g, f) {
         let cur = get64(idx + r * 8);
         let cs = get64(ist + cur * 8);
 
-        // An interval expires only when its end < the current start; equal still counts as overlapping (sharing needs disjoint intervals).
+        // An interval expires when its end <= the current start: a value whose
+        // last use is this instruction can share its home with the result
+        // defined here (read-before-write semantics and the emitters preserve
+        // both operands). Intervals that are both live across the instruction
+        // still overlap because their end is greater than this start.
         var k = 0;
         var nk = 0;
         while (k < an) {
             let ii = get64(act + k * 8);
-            if (get64(ien + ii * 8) >= cs) {
+            if (get64(ien + ii * 8) > cs) {
                 put64(act + nk * 8, ii);
                 nk = nk + 1;
             }

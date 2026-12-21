@@ -286,9 +286,38 @@ fn ra_run2(prog, arg1, arg2, env, ob, oc, eb, ec, stat) i64 {
 
 // ---------------------------------------------------------------------------
 // [5/6] one smoke build+run; mode is one or two flags. Returns the exit code.
+// Compile a behavior fixture with --no-inline so the allocation layer is
+// tested independently of the inliner (mature loop helpers otherwise fold in).
+fn ra_cc_noinline(z1, env, tflag, src, x1, x2, cas, eb, ec, stat) i64 {
+    let ob = alloc(CC_CAP);
+    let av = alloc(8 * 8);
+    var k = 0;
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    k = 2;
+    if (x1 != 0) { put64(av + k * 8, x1); k = k + 1; }
+    if (x2 != 0) { put64(av + k * 8, x2); k = k + 1; }
+    put64(av + k * 8, "--no-inline");
+    k = k + 1;
+    put64(av + k * 8, tflag);
+    k = k + 1;
+    put64(av + k * 8, 0);
+    let r = ra_cap(av, env, ob, CC_CAP - 1, eb, ec, stat);
+    let code = tst_code(r);
+    if (code == 0) {
+        if (tst_write_n(cas, ob, tst_len(r), env) != 0) { return 127; }
+    }
+    return code;
+}
+
 fn ra_smoke(st, z1, as, env, tflag, src, tag, x1, x2, cas, bin, ob, oc, eb, stat) i64 {
-    if (ra_build(z1, as, env, tflag, src, x1, x2, cas, bin, eb, stat) != 0) {
-        ra_bad_detail(st, tag, " compilation failed", eb, get64(stat));
+    let cc = ra_cc_noinline(z1, env, tflag, src, x1, x2, cas, eb, ER_CAP - 1, stat);
+    if (cc != 0 || ra_asm(as, env, tflag, cas, bin, eb, ER_CAP - 1, stat) != 0) {
+        if (cc != 0) {
+            ra_bad_detail(st, tag, " compilation failed", eb, get64(stat));
+        } else {
+            ra_bad_detail(st, tag, " assembly failed", eb, get64(stat));
+        }
         put64(stat + 8, 0);
         return 127;
     }
@@ -602,7 +631,7 @@ fn main(hp, sp) i64 {
     tst_out("[5/6] Behavior: --opt output of leaf/non-leaf functions matches default/disabled allocation\n");
 
     let leaf_src = alloc(4096);
-    p = tst_append(leaf_src, 0, "fn work(a, b) {\n    var i = 0;\n    var s = a;\n    while (i < b) {\n        s = s + a * (i % 7);\n        i = i + 1;\n    }\n    return s;\n}\nfn main() {\n    let r = work(3, 1000);\n    if (r > 0) { return 42; }\n    return 7;\n}\n");
+    p = tst_append(leaf_src, 0, "fn work(a, b) {\n    var i = 0;\n    var s = a;\n    while (i < b) {\n        s = s + a * (i % 7);\n        i = i + 1;\n    }\n    return s;\n}\nfn spin(a, b) {\n    var i = 0;\n    var s = a;\n    while (i < b) {\n        let t = s + a;\n        s = t + i;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() {\n    let r = work(3, 1000);\n    let q = spin(2, 5);\n    if (r > 0 && q == 22) { return 42; }\n    return 7;\n}\n");
     put8(leaf_src + p, 0);
     let nl_src = alloc(4096);
     p = tst_append(nl_src, 0, "fn step(a, b) {\n    return a + b;\n}\nfn inner(a, b) {\n    let t = step(a, b);\n    return t * 2 + a;\n}\nfn nest(n) {\n    var s = 0;\n    var r = 0;\n    var w = n;\n    while (r < n) {\n        s = s + inner(r, w);\n        if (s > 1000000) {\n            return s + w;\n        }\n        r = r + 1;\n    }\n    return s + w;\n}\nfn main() {\n    let a = nest(500);\n    let b = nest(2000);\n    if (a == 374750) {\n        if (b > 1000000) { return 42; }\n    }\n    return 7;\n}\n");
