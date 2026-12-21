@@ -97,13 +97,22 @@ with the build stopped if you need one coherent source revision.
 
 `use std.option`, `use std.result`, `use std.io`, `use std.args`,
 `use std.lock`, `use std.time`, `use std.json`, `use std.process`,
-`use std.base64`, `use std.percent` and `use std.net` select the
+`use std.base64`, `use std.percent`, `use std.net`, `use std.math`,
+`use std.transcend`, `use std.f64_parse` and `use std.f32_parse` select the
 toolchain's standard library, not a search in the project or in the environment.
+The portable float modules resolve their relative `float_parse.zcr` and
+`float_bigint.zcr` include fragments from the same standard root or embedded
+table; those fragments are not public `std.*` modules. The formatting kernels
+`f64_format.zcr` and `f32_format.zcr` remain internal `std.io` providers
+(not `std.f64_format`/`std.f32_format` modules); direct low-level use remains
+available through explicit `use f64_format`/`use f32_format` local sources.
 The launchers take the root from the checkout or kit;
 direct `zincar1` callers must supply an absolute `--stdlib-root`, or
 `--embedded-std` to use a toolchain's compiled-in read-only source table. The
 Linux single-binary native driver enables the embedded table by default and
-keeps `--stdlib-root` as the explicit filesystem override. Option and Result
+keeps `--stdlib-root` as the explicit filesystem override; its table includes
+the portable math/parse modules and their include fragments as well as the
+existing standard modules and internal providers. Option and Result
 carrier declarations are checked once, including when the standard module is
 selected repeatedly. A relative lookalike alone is only an ordinary nominal
 enum. A build graph containing a logical standard module selection or explicit

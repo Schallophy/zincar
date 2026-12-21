@@ -152,12 +152,15 @@ and LLVM backends, as described in [`spec/f64.md`](../spec/f64.md) and
 `bool`, each other, or aggregates; use the explicit typed conversion builtins.
 Both format in f-string placeholders on their supported targets through the
 canonical bit-pattern kernels `lib/f64_format.zcr` and `lib/f32_format.zcr`.
-For deterministic bit-pattern parsing use `lib/f64_parse.zcr` /
-`lib/f32_parse.zcr` (exact decimal to bits with byte-offset errors, no host
+For deterministic bit-pattern parsing use `use std.f64_parse` /
+`use std.f32_parse` (exact decimal to bits with byte-offset errors, no host
 floating point); deterministic bit-pattern math and fused multiply-add are in
-`lib/math.zcr`, and `lib/transcend.zcr` provides sin/cos/exp/log/pow with
-documented ULP bounds on ordinary-f64 targets. Load these explicit modules
-with `--module-source`, like the formatting kernels.
+`std.math`, and `use std.transcend` provides sin/cos/exp/log/pow with
+documented ULP bounds on ordinary-f64 targets. These standard modules are
+resolved from the configured standard root and are also in the native
+single-binary driver's read-only embedded table; the formatting kernels
+remain internal to `std.io` (their direct `--module-source` local form still
+works for low-level kernel tests).
 
 For command-line arguments, write `use std.args` and use `args::count()`
 and `args::get(index)`; index 0 is the program name when present. You
