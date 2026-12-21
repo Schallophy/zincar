@@ -112,7 +112,8 @@ direct `zincar1` callers must supply an absolute `--stdlib-root`, or
 Linux single-binary native driver enables the embedded table by default and
 keeps `--stdlib-root` as the explicit filesystem override; its table includes
 the portable math/parse modules and their include fragments as well as the
-existing standard modules and internal providers. Option and Result
+existing standard modules and internal providers. The Apple Silicon native
+driver uses the same embedded table for `build`, `check` and single-file `run`. Option and Result
 carrier declarations are checked once, including when the standard module is
 selected repeatedly. A relative lookalike alone is only an ordinary nominal
 enum. A build graph containing a logical standard module selection or explicit

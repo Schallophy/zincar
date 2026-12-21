@@ -1360,8 +1360,8 @@ use std.f32_parse
 The normal launchers resolve these from the configured standard root. A release
 image or direct `zincar1` caller with `--embedded-std` resolves them, and their
 relative include fragments, from the read-only embedded source table; the Linux
-and macOS single-binary native AOT drivers enable that table by default. The
-table includes `math`, `transcend`, `f64_parse`, `f32_parse`, their relative
+and macOS native single-binary drivers enable that table by default for
+`build`, `check` and `run`. The table includes `math`, `transcend`, `f64_parse`, `f32_parse`, their relative
 include files `float_parse.zcr` and `float_bigint.zcr`, the existing standard
 modules, and the internal formatting/clock providers. `float_parse.zcr` and
 `float_bigint.zcr` are shared include fragments, not public `std.*` modules;

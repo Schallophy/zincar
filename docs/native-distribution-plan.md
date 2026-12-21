@@ -1,53 +1,26 @@
 # Native release prerequisites
 
-This is a design note, not another installer. The [current source install](quickstart.md)
-is not a single-binary distribution and makes no changes to the user's PATH.
+This is a design note, not a finished installer. The [source install](quickstart.md)
+and Python launcher remain the installer/developer fallback and make no changes to the
+user's PATH.
 
-| Platform | What is installed today |
+| Platform | What is available today |
 | --- | --- |
-| Linux x86-64 and macOS | `tools/bootstrap.py --install` provisions checkout-local compiler/assembler tools under `.build/` and the supported JIT tools/receipt. `bin/zincar` is a Python launcher that locates its checkout and libraries. An intact checkout's real `bin` directory may be placed on PATH; copying or symlinking just the launcher elsewhere is not relocation. Apple Silicon source installation also uses Clang for its JIT helper. |
-| Windows x64 | Source installation uses native Python and the documented Clang/lld/SDK toolchain, then publishes a local tool generation. `bin/zincar.cmd` locates the compiler, assembler, JIT helper and `lib` relative to the batch file or current checkout-local generation. Adding an intact checkout's `bin` to PATH is not the same as copying the batch file into a bin directory. |
-| Experimental targets | Cross-emission or a test runner does not count as a native, installed release. Only claim a release on hosts with an actual build-and-run acceptance test. |
+| Linux x86-64 | The source installer provisions checkout-local tools under `.build/` and the installed JIT pair. A **single native executable** can also be built from the current compiler/assembler core and `tools/native_driver_host.c`; it handles `build`, `check` and single-file `run` with the embedded standard-library table and no runtime checkout, Python, Clang or helper files. `bin/zincar` remains a Python launcher for the source workflow. |
+| macOS arm64 | The same single native executable proof is available on Apple Silicon. The Mach-O uses macOS's system libSystem (no bundled helper) and in-memory `MAP_JIT` execution for `run`. Source installation still uses Clang for its installed JIT helper. |
+| Windows x64 | Source installation uses native Python and the documented Clang/lld/SDK toolchain, then publishes a local tool generation. `bin/zincar.cmd` locates the compiler, assembler, JIT helper and `lib` relative to the batch file or current checkout-local generation. There is no single-binary native entry point yet. |
+| Intel macOS, Linux AArch64, experimental targets | Source installation and/or the cross-installed tool pair remain the supported paths. A cross-emission or a test runner does not count as a native, installed release. Only claim a release on hosts with an actual build-and-run acceptance test. |
 
-**First deliverable: a native AOT-only release proof on Linux x86-64.**
-Use one host-native Zincar command to dispatch `build` to callable current
-compiler and assembler entry points. Do not shell out to the Python
-launcher or to separate compiler/assembler files. Give the compiler a
-read-only embedded provider for `std.` imports, preserving ordinary
-filesystem resolution for application modules. Keep the tested source
-bootstrap and existing source launcher intact. This is smaller and easier
-to verify than attempting to replace bootstrap, CI and JIT packaging in
-one change.
+## Build and use the native single-binary driver
 
-Release proof: copy only the candidate executable into a clean user bin
-directory. Invoke it by name on PATH from a different empty working
-directory, with no checkout, installed helper binaries, Python or Clang
-in PATH. Compile and execute both a trivial program and one using
-`std.io` plus a local source module. Exit status/stdout must match the
-existing native driver; the only files created must be explicitly
-requested outputs. Examine OS dependencies; ordinary platform libraries
-are fine, but a required separately installed launcher or resource
-bundle means the one-file proof has not passed.
-
-After that proof, add the existing isolated JIT execution behind the same
-image. Preserve child-process crash/interrupt handling and platform
-executable-memory protections, e.g. by having the native executable
-re-enter an internal runner mode. Do not unpack a helper to disk on a
-default script run. Opt-in LLVM can still require an external Clang,
-documented separately. A complete one-file distribution also needs real
-Windows and macOS executable acceptance and packaging/signing appropriate to
-each host. A Python freezer, a zip containing multiple tools, or a
-startup extractor does not satisfy the proof above.
-
-## Current native AOT proof
-
-Build the Linux x86-64 entry on Linux x86-64, or set
-`driver=tools/native_driver_macos_arm64.zcr` on Apple Silicon. Use an
-existing source checkout and toolchain for this build:
+The driver is built from the current checkout with the source-installed compiler.
+Clang is required **at build time** to link the C-ABI driver object with the small
+platform host; the resulting binary has no runtime Clang, Python or checkout
+dependency. On Linux x86-64:
 
 ```sh
-driver=tools/native_driver.zcr
-./bin/zincar build "$driver" --raw --stack=1024MiB \
+python3 tools/bootstrap.py --install
+./bin/zincar emit-c-abi tools/native_driver_cabi.zcr --raw --target=linux-x86_64 \
     --module-source tools/native_driver_core.zcr \
     --module-source compiler/stack_model.zcr \
     --module-source compiler/stack.zcr \
@@ -55,30 +28,118 @@ driver=tools/native_driver.zcr
     --module-source compiler/as_span.zcr \
     --module-source compiler/as_symbol_sizes.zcr \
     --module-source compiler/as_branch.zcr \
-    -o .build/zincar-native
+    > .build/native-driver.s
+clang -O2 -static -Wl,-z,noexecstack \
+    tools/native_driver_host.c .build/native-driver.s -o .build/zincar-native
 ```
 
-The resulting executable dispatches `build` and `check` directly to the
-compiler and assembler entry points in its own image, passes compiler
-text and assembler images through in-memory pipes, and writes only the
-requested output. Standard module selections (`use std.io`, `std.option`,
-`std.result`, `std.args`, `std.time`, `std.json`, `std.math`, `std.transcend`,
-`std.f64_parse`, `std.f32_parse`, and the other listed modules) come from a
-read-only source table generated by
-`tools/embed_stdlib.zcr`; the table also carries relative include fragments
-such as `float_parse.zcr` and `float_bigint.zcr`. Local modules still use
-ordinary filesystem resolution and `--module-source`, and `--stdlib-root` still
-selects a filesystem standard root for raw compiler debugging. The native
-driver is stateless: it creates no `.mkexe` or temporary sidecar files.
+On Apple Silicon use `--target=macos-aarch64` for the emission step and link
+without Linux-only flags (`clang -O2 tools/native_driver_host.c .build/native-driver.s
+-o .build/zincar-native`). The previous AOT-only pure-Zincar entries
+(`tools/native_driver.zcr` and `tools/native_driver_macos_arm64.zcr`) remain for the
+original single-command build; the full driver uses the shared C-ABI entry above.
+The host source rejects unsupported build targets with a clear compile-time error. Build-time Clang is an ordinary packaging
+prerequisite on both hosts; Linux needs the usual static C runtime files, and macOS
+links the system libSystem.
 
-`./bin/zincar test native_driver` builds the candidate, copies only the
-executable into a clean bin directory, invokes it by name from an empty
-working directory with only that bin directory in PATH, and checks the
-trivial, `std.io`, `std.time`, and embedded portable
-`std.math`/`std.transcend`/`std.f64_parse`/`std.f32_parse` + local-module
-programs, exit/stdout, directory contents, and executable format. The Linux
-artifact is static ELF; the Apple Silicon Mach-O uses macOS's system libSystem
-and no bundled helper.
-The Python launcher, source bootstrap, anchors and `seed/` remain the
-cold-recovery path. Standalone `run`/JIT, Intel and Windows entry points,
-and release packaging and signing remain future work.
+Copy only the resulting executable into a clean user bin directory, for example as
+`zincar`, and put that directory on PATH:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+cp .build/zincar-native "$HOME/.local/bin/zincar"
+cd /any/application
+zincar build app.zcr -o app       # AOT build, writes only the requested output
+zincar check app.zcr              # compile/check only, writes no files
+zincar run script.zcr -- arg1 arg2
+```
+
+The native binary enables the read-only embedded standard-library table by default
+(`use std.io`, `std.args`, `std.math`, `std.transcend`, `std.f64_parse`,
+`std.f32_parse`, `std.option`, `std.result`, `std.time`, `std.json`, and the other
+listed modules plus their internal include fragments); `--stdlib-root` remains a
+debug override for filesystem standard sources. `build` and `check` still accept
+`--module-source`; single-file `run` uses ordinary relative `include` files and
+rejects an explicit source set, matching the installed JIT contract.
+
+`bin/zincar` is intentionally still the Python/source launcher and recovery entry;
+the build does not replace or automatically dispatch to `.build/zincar-native`.
+The source bootstrap, frozen anchors, `seed/`, `cc/` and `asm0/` remain unchanged as
+the cold-recovery path. The native binary is the beginning of a single-file release
+path, not a replacement installer.
+
+## Runtime model and script contract
+
+The native executable contains the live compiler, assembler and embedded stdlib
+entry points (`tools/native_driver_cabi.zcr` exports them through the C ABI;
+`tools/native_driver_core.zcr` implements the AOT dispatcher and callable entries).
+`build` and `check` delegate to that core; `run` compiles and assembles the script in
+memory in forked children and executes it without touching the filesystem:
+
+- **Linux x86-64:** the assembled ELF is validated (no writable executable LOAD, no
+  interpreter, no executable stack), written into an anonymous `memfd`, sealed
+  immutable and executed by descriptor (`execveat`) in a child process. No ELF file,
+  cache or temporary file exists on disk.
+- **macOS arm64:** the assembled freestanding Mach-O is validated and mapped in a
+  child with `MAP_JIT` writable pages, committed read-execute with `mprotect`, with
+  script globals on a separate non-executable writable page, then entered with the
+  script's startup argv/environment block. The instruction cache is invalidated
+  before entry.
+- **Process boundary:** the script runs in an independent child; stdout, stderr and
+  stdin are inherited, exit codes and terminating signals are propagated (a crash
+  reports `terminated by signal N` and exits `128+N`), and `SIGINT` returns 130
+  without a traceback. Script code is not sandboxed and may perform its own file I/O.
+- **Single-file `run` options:** optimized by default (`--opt` is accepted),
+  `--safe`/`--raw` select checking mode, `--stack=NMiB|compiler` selects the script
+  stack reserve, `--backend=native` and the explicit host `--target` are accepted,
+  and arguments after `--` are forwarded verbatim. Unsupported options fail before
+  compilation with exit 2: non-host targets, `--backend=llvm` (LLVM remains opt-in
+  with an external Clang), `--stack=auto`, `--stack-guard`, `--module-source`,
+  `-o`/`--llvm-O`/`--bootstrap`, removed JIT switches, and bare `run` (reserved for
+  future project mode). The legacy `run --native` cache path is not part of the
+  standalone driver; use `zincar build` and execute the artifact.
+
+The Linux host must permit executable `memfd` and descriptor execution. When policy
+prohibits them, the driver reports the error and suggests an explicit build; there
+is no automatic disk fallback. The kernel write-denial sandbox in tests is an
+acceptance fixture, not a restriction imposed on user scripts.
+
+## Acceptance proof
+
+`./bin/zincar test native_driver` builds the candidate from current sources, copies
+only the executable into a clean bin directory, and invokes it by name from a
+separate working directory with only that bin directory in PATH. It checks the AOT
+`build`/`check` path, embedded `std.io`/`std.time`/portable float providers, explicit
+local module sources, directory contents and executable format, plus single-file
+`run`: trivial and `std.io`/`std.math`/local-include scripts, exact argv with `--`,
+an empty environment, binary stdin/stdout, separate stderr, exit codes, crash signal
+propagation, `--safe`/`--raw`/`--opt`/`--stack`, failure atomicity, unsupported
+option/target diagnostics, and (on Linux) `/proc/self/maps` showing read-exec only
+memfd mappings with no writable-executable page. `tests/jit_linux.py` additionally
+runs the copied binary under kernel filesystem write denial (Landlock or
+bubblewrap), checks argv/binary stdio, crash and Ctrl-C behavior, and snapshots the
+working/install/bin directories and TMPDIR to prove no cache or temp files appear.
+The Linux artifact is a static ELF; the Apple Silicon Mach-O uses macOS's system
+libSystem and no bundled helper.
+
+The Python source installer, frozen anchors and full strict suite remain the
+developer and recovery path; CI runs the native proof on Linux x86-64 and macOS arm64
+and the installed JIT proof on all supported source hosts.
+
+## Remaining work
+
+- **Windows x64:** a native PE host/runner using the same C-ABI core, with UTF-16
+  argv/environment conversion, Windows crash/exception exit mapping, and a clean
+  copied-binary acceptance test.
+- **Intel macOS:** a native host entry and native acceptance execution; Rosetta is
+  only a local smoke test, not an acceptance gate. Linux AArch64 also needs a native
+  host build/run path rather than only a cross-installed tool pair.
+- **Release artifacts and layout:** versioned artifact names, a documented install
+  directory/archive layout, checksums/provenance, and opt-in source-installer
+  publication or PATH guidance. `bin/zincar` can keep its Python launcher until
+  packaging decides whether to dispatch to an installed native binary.
+- **Code signing:** macOS Developer ID signing/notarization and hardened-runtime JIT
+  entitlements if packaged as a hardened app, Windows Authenticode signing, and
+  reproducible release builds.
+- **Opt-in LLVM:** remains an external-Clang path through the source launcher; the
+  single binary intentionally has no bundled LLVM or system assembler dependency.

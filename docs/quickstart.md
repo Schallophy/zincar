@@ -44,6 +44,8 @@ the installed native JIT with optimization enabled by default, without creating 
 executable. Use
 `./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
 display usage, use `./bin/zincar --help`. See [the installed JIT contract](jit-run.md).
+[Optional native driver](native-distribution-plan.md): Linux x86-64, Apple Silicon; build/check/run.
+
 For a guide and reference that work offline, install the optional native
 [`zincar-doc` viewer](development/offline-doc.md).
 
