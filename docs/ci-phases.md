@@ -31,6 +31,18 @@ base commit and resolves exact-base predecessor coordinates:
 - The run must be a completed, successful `push` on `main` of the upstream
   repository id `1500105818`, with the exact PR base SHA as `head_sha` and the
   trusted `.github/workflows/trusted-anchor.yml` path.
+- The effective PR base is the first parent of the exact PR merge commit
+  (`github.sha`), not blindly `github.event.pull_request.base.sha`. GitHub can
+  deliver an event `base.sha` that lags the main tip used for
+  `refs/pull/N/merge`. The router reads the merge commit header, requires
+  exactly two parents whose second is the PR head, and when the first parent
+  differs from `base.sha`, accepts it only when GitHub compare metadata proves
+  it is an ancestor of `main` (`ahead` or `identical`, `behind_by == 0`, and
+  merge base equal to the parent) in repository id `1500105818`. It then checks
+  out the router code at that verified main revision and uses it consistently
+  for diff classification, predecessor discovery, the trusted-base worktree,
+  artifact fetch and recipe validation. If that main parent cannot be verified,
+  the job reports the reason and falls back visibly to the cold proof.
 - The artifact must belong to that run's artifact list, match the exact
   per-target and per-attempt name, be unexpired, and have a matching GitHub
   SHA-256 digest. The routing job downloads and digest-checks the archive,
@@ -44,6 +56,9 @@ base commit and resolves exact-base predecessor coordinates:
   or recipe-mismatch cases take the visible cold fallback.
 - The fast verification code runs from the trusted PR base checkout, never
   from PR-modified verifier code. The exact HEAD tree is consumed as source.
+  When the event's `base.sha` lags the exact merge first parent, the router
+  verifies the merge parent on `main` and checks out that main revision as the
+  trusted base before emitting pins and running the native jobs.
   `tools/anchor_artifact.py verify-current` then builds the exact-HEAD
   compiler/assembler from the verified frozen tools and checks convergence,
   token/function witnesses and the capacity/stack/frame/guard policy gates
@@ -68,6 +83,56 @@ publication, cache, JIT, COFF/C ABI and core lanes concurrently. It avoids the
 from-source `bootstrap --install` rebuild and its full failed-compiler rebuild
 recovery test; those remain in the cold proof.
 
+## Measured fast vs cold timings
+
+These measurements come from real recent `Zincar CI` runs on the four hosted
+runners. Job wall time is `startedAt` to `completedAt` from the Actions API;
+phase times are the step/supervisor prints in the job logs.
+
+| Platform | Pre-refactor cold PR (run `50729920882`, `a4fe8fb`) | Fast trusted predecessor (six all-fast runs after #174) | Cold main/PR proof after #174 (runs `50779512542`, `50774249070`) |
+| --- | ---: | ---: | ---: |
+| Linux x86-64 | 346 s | 146–235 s (median 172 s) | 251–396 s |
+| macOS arm64 | 337 s | 140–173 s (median 160 s) | 234–287 s |
+| macOS x86-64 (Intel) | 418 s | 261–368 s (median 302 s) | 454–466 s |
+| Windows x64 | 453 s | 149–223 s (median 190 s) | 206–231 s |
+
+The six all-fast PR runs were `50733844117`, `50737485009`, `50740785038`,
+`50753825219`, `50755767070` and `50783290926`. For run `50783290926` (PR #187,
+base `e484820`), the phase breakdown was:
+
+- **Linux x86-64 — 155 s total.** Trusted fetch 2 s; `verify-current` rebuild
+  17.7 s; concurrent strict(2) + installed lanes 70.3 s (fast step 88.0 s);
+  extra native/LLVM/ABI/contract lanes 35 s; CI tool unit tests 12 s.
+- **macOS arm64 — 173 s total.** Trusted fetch 3 s; `verify-current` 15.7 s;
+  concurrent strict + installed lanes 103.4 s (fast step 124 s); extra lanes
+  33 s.
+- **macOS x86-64 — 337 s total (the critical path).** Trusted fetch 4 s;
+  `verify-current` 50.3 s; concurrent strict(2) + installed lanes 220.1 s
+  (fast step 274 s); extra LLVM/Intel parity tests 43 s. The installed
+  acceptance lane's core contract took about 195 s on the Intel runner.
+- **Windows x64 — 155 s total.** Trusted fetch 8 s; `verify-current` rebuild of
+  the exact-HEAD pair 26.3 s; fast installed acceptance 127.6 s (parallel
+  core/native lanes 89.1 s); Windows phase tests 5 s.
+
+For comparison, main push `50779512542` (`e484820`) ran the cold proof in
+251 s (Linux), 287 s (macOS arm64), 454 s (macOS x86-64) and 231 s (Windows):
+its largest phases were the clean source install/core contract (87–224 s), the
+Intel live rebuild (224 s), and the Linux dual cold bootstrap plus full
+`--trust --strict` suite (50 s + 53 s). Bootstrap-critical PR `50774249070`
+took 396 s (Linux), 234 s (macOS arm64), 466 s (macOS x86-64) and 206 s
+(Windows); the final #188 cold PR run `50801837158` (which changed the recipe
+input `bin/zincar`) took 466 s, 256 s, 414 s and 214 s respectively.
+
+The main remaining fast-path critical path is the Intel macOS job: its
+nearly sequential `verify-current` rebuild (~45–55 s) and strict/installed
+acceptance lanes (~170–220 s), followed by ~43 s of extra tests. The remaining
+cold-path overhead is dominated by from-source installation/Intel receipt
+rebuild and dual cold bootstraps, which is why the fast path keeps those in the
+layered cold proof instead of repeating them on every PR. Producer timing can
+still cause a visible cold fallback when a PR runs during the roughly 3–4
+minutes after a `main` push before `trusted-anchor.yml` finishes that exact
+base.
+
 ## Cold/layered proof
 
 The cold proof runs the existing phases on all four platforms:
@@ -89,9 +154,15 @@ when PR changes touch any bootstrap-critical input. The audited classes in
 `tools/ci_platforms.py` cover frozen recipe inputs, bootstrap/seed/anchor
 directories and pins, `cc/`, `asm0/`, `rt/`, `ir/`, `limits/`,
 `compiler/limits.zcr`, `examples/hello.zcr`, launchers (`bin/zincar`,
-`zincarc`), tool policy/gates, Windows cold/bridge sources, CI workflow and
-CI/trust scripts, and anchor/bootstrap tests. Normal compiler, library and
-test changes use the fast path.
+`zincarc`), tool policy/gates, Windows cold/bridge sources, the native
+`.github/workflows/ci.yml` and `.github/workflows/trusted-anchor.yml`
+workflows, CI/trust scripts, and anchor/bootstrap tests. Normal compiler,
+library and test changes use the fast path. Edits to unrelated workflow files
+(for example `translation.yml` or the standalone cross-build pilots) still
+select all four native checks because they are unclassified paths, but they do
+not force the cold proof: they cannot alter the native fast path or the
+trusted predecessor producer, so they may use an exact-base trusted predecessor
+after the normal provenance and recipe checks.
 
 Every job publishes a `CI route` notice and summary row stating whether the
 verified trusted-predecessor fast path or the cold proof ran and why. A
@@ -125,15 +196,16 @@ dispatch uses the full cold proof.
 ## Which PRs run each native check?
 
 Pull requests have a small auxiliary Ubuntu **CI scope** check. It runs the
-routing and predecessor-discovery scripts from the PR's **base commit**, not
-from the PR's code. It verifies the exact merge commit and both parents, then
-compares its tree to that base. A rename counts both the retired path and the
-new path, so a change from one platform to another exercises both. The four
+routing and predecessor-discovery scripts from the PR's **base commit** (or
+the verified exact merge first parent when GitHub's event `base.sha` lags it),
+not from the PR's code. It verifies the exact merge commit and both parents,
+then compares its tree to that base. A rename counts both the retired path and
+the new path, so a change from one platform to another exercises both. The four
 native check names stay the same. GitHub can skip an unaffected job before
 allocating its native runner; a skipped check is not a test execution. The
 Actions run Summary and the router's notices show **Skipped (not run)** or
-**Scheduled (not a test result)** for each platform. Check the native job
-itself for its actual result and fast/cold route.
+**Scheduled (not a test result)** for each platform, plus the exact merge base
+used. Check the native job itself for its actual result and fast/cold route.
 
 Only the exact native-only files listed in
 [`tools/ci_platforms.py`](../tools/ci_platforms.py) can narrow CI. For example,

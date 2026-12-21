@@ -92,22 +92,26 @@ chain rather than a mutable "latest" artifact:
    completed, successful push run on `main` with the exact PR base SHA as
    `head_sha`, validates repository id `1500105818`, workflow path, run id and
    attempt, and selects the per-target artifact by its exact name and run
-   membership. It downloads and digest-checks the archive, verifies its
-   inventory/size, and emits the canonical manifest digest as a pin.
+   membership. The base is the first parent of the exact PR merge commit; if
+   GitHub's event `base.sha` lags it, the router first verifies that parent is
+   a main commit (`ahead`/`identical`, `behind_by == 0`, merge base equal to
+   the parent) and checks out that trusted revision before routing. It
+   downloads and digest-checks the archive, verifies its inventory/size, and
+   emits the canonical manifest digest as a pin.
 2. Each native job runs `tools/ci_intel_anchor_pin.py --fetch` from its own
-   trusted-base worktree, re-verifies the run and artifact metadata against
-   GitHub, checks the downloaded archive digest and pinned manifest, and
-   stages the exact HEAD source recipe with the trusted verifier. Only a
-   matching recipe proceeds; only then does `anchor_artifact.py verify-current`
-   execute verified frozen bytes to rebuild the exact-HEAD current compiler
-   and assembler and run convergence, token/function witnesses and policy
-   gates.
+   trusted-base worktree at that same verified base, re-verifies the run and
+   artifact metadata against GitHub, checks the downloaded archive digest and
+   pinned manifest, and stages the exact HEAD source recipe with the trusted
+   verifier. Only a matching recipe proceeds; only then does
+   `anchor_artifact.py verify-current` execute verified frozen bytes to
+   rebuild the exact-HEAD current compiler and assembler and run convergence,
+   token/function witnesses and policy gates.
 3. POSIX jobs run the full strict functional suite and installed JIT/core
    acceptance against those exact-HEAD tools in bounded parallel lanes.
    Windows jobs use the existing Windows `verify-current` path and then the
    real installed CLI/publication/JIT/COFF/C ABI/core lanes; the fast path
    avoids repeating the source-only `bootstrap --install` rebuild. See
-   [CI phases](ci-phases.md).
+   [CI phases](ci-phases.md) for measured fast and cold timings.
 
 If the exact-base artifact is unavailable, expired, not yet produced, offline
 or has a recipe mismatch with the exact HEAD checkout, the native job prints a
@@ -117,9 +121,12 @@ inventories fail closed rather than silently falling back.
 
 Keep cold source reconstruction on main pushes, scheduled nightly runs, manual
 `workflow_dispatch`, and PRs touching anchor, seed, bootstrap, bridge,
-trust-recipe, policy-gate and CI/provenance sources. Isolation of PR builds
-and their tests remains required even when the anchor tools themselves are
-trusted. No PR-generated artifact is ever accepted as a predecessor.
+trust-recipe, policy-gate, CI/provenance sources (`tools/ci_*`, `tools/anchor*`,
+`tests/ci_*`, `tests/anchor*`, and the native `ci.yml` and `trusted-anchor.yml`
+workflows). Unrelated workflow files still run all four native checks through
+the unclassified-path rule, but do not force the cold proof. Isolation of PR
+builds and their tests remains required even when the anchor tools themselves
+are trusted. No PR-generated artifact is ever accepted as a predecessor.
 
 ### Opt-in native pilot
 
