@@ -53,12 +53,20 @@ bool isLiteralCode(const std::string& s) {
 bool hasOuterParens(const std::string& s) {
     return stripOuterParens(s) != s;
 }
-// Parse the positive decimal/hex literals produced by emitIntLiteral.
+// Parse the signed decimal/hex literals produced by emitIntLiteral and
+// emitBitPattern (for example "0xff", "42", "-7").
 bool emittedLiteral(const std::string& s, long long& out) {
     if (s.empty()) return false;
+    bool neg = false;
+    size_t start = 0;
+    if (s[0] == '-') {
+        if (s.size() < 2) return false;
+        neg = true;
+        start = 1;
+    }
     unsigned long long value = 0;
-    if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
-        for (size_t i = 2; i < s.size(); ++i) {
+    if (s.size() > start + 2 && s[start] == '0' && (s[start + 1] == 'x' || s[start + 1] == 'X')) {
+        for (size_t i = start + 2; i < s.size(); ++i) {
             char c = s[i];
             unsigned d;
             if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
@@ -68,24 +76,34 @@ bool emittedLiteral(const std::string& s, long long& out) {
             if (value > (static_cast<unsigned long long>(LLONG_MAX) - d) / 16) return false;
             value = value * 16 + d;
         }
-        out = static_cast<long long>(value);
-        return true;
+    } else {
+        if (start >= s.size()) return false;
+        for (size_t i = start; i < s.size(); ++i) {
+            char c = s[i];
+            if (c < '0' || c > '9') return false;
+            unsigned d = static_cast<unsigned>(c - '0');
+            if (value > (static_cast<unsigned long long>(LLONG_MAX) - d) / 10) return false;
+            value = value * 10 + d;
+        }
     }
-    for (char c : s) {
-        if (c < '0' || c > '9') return false;
-        unsigned d = static_cast<unsigned>(c - '0');
-        if (value > (static_cast<unsigned long long>(LLONG_MAX) - d) / 10) return false;
-        value = value * 10 + d;
-    }
-    out = static_cast<long long>(value);
+    if (neg) out = -static_cast<long long>(value);
+    else out = static_cast<long long>(value);
     return true;
 }
 bool literalFitsInt(IntInfo to, long long v) {
-    if (v < 0) return false;
-    if (to.bits >= 64) return true;
-    unsigned long long uv = static_cast<unsigned long long>(v);
-    if (to.isUnsigned) return uv <= ((1ULL << to.bits) - 1ULL);
-    return uv <= ((1ULL << (to.bits - 1)) - 1ULL);
+    if (to.isBool) return v == 0 || v == 1;
+    if (!to.valid) return false;
+    if (to.bits >= 64) {
+        if (to.isUnsigned) return v >= 0;
+        return true;
+    }
+    if (to.isUnsigned) {
+        if (v < 0) return false;
+        return static_cast<unsigned long long>(v) <= ((1ULL << to.bits) - 1ULL);
+    }
+    long long lo = -(1LL << (to.bits - 1));
+    long long hi = (1LL << (to.bits - 1)) - 1;
+    return v >= lo && v <= hi;
 }
 // Zincar accepts these integer conversions implicitly and losslessly.
 bool implicitIntOk(IntInfo to, IntInfo from) {
@@ -99,6 +117,13 @@ bool implicitIntOk(IntInfo to, IntInfo from) {
     if (to.isUnsigned && from.isUnsigned) return to.bits >= from.bits;
     if (!to.isUnsigned && from.isUnsigned) return to.bits > from.bits;
     return false;
+}
+bool sameIntType(const IntInfo& a, const IntInfo& b) {
+    if (a.isBool || b.isBool) return a.isBool && b.isBool;
+    return a.bits == b.bits && a.isUnsigned == b.isUnsigned;
+}
+clang::QualType effectiveCodeType(const Val& v) {
+    return v.codeType.isNull() ? v.qt : v.codeType;
 }
 std::string truncateConversion(const std::string& code, const std::string& zt) {
     std::string base = (isSimpleIdent(code) || hasOuterParens(code)) ? code : "(" + code + ")";
@@ -115,6 +140,26 @@ bool numericCode(const std::string& code) {
         for (size_t i = 1; i < code.size(); ++i)
             if (code[i] < '0' || code[i] > '9') return false;
         return true;
+    }
+    return false;
+}
+int truncTypeBits(const std::string& zt) {
+    if (zt == "i8" || zt == "u8") return 8;
+    if (zt == "i16" || zt == "u16") return 16;
+    if (zt == "i32" || zt == "u32") return 32;
+    if (zt == "i64" || zt == "u64") return 64;
+    return 0;
+}
+bool trailingTruncation(const std::string& code, std::string& base, std::string& zt) {
+    static const char* names[] = {"i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"};
+    for (const char* name : names) {
+        std::string suffix = std::string(".trunc_") + name + "()";
+        if (code.size() > suffix.size() &&
+            code.compare(code.size() - suffix.size(), suffix.size(), suffix) == 0) {
+            base = code.substr(0, code.size() - suffix.size());
+            zt = name;
+            return true;
+        }
     }
     return false;
 }
@@ -135,29 +180,346 @@ bool wholePostfixBase(const std::string& base) {
     }
     return depth == 0;
 }
-// Inside a bit-preserving narrow operation (+,-,*,&,|,^) followed by a final
-// truncation to the same width, an operand's own top-level truncation is
-// redundant modulo 2^N.
-std::string stripWholeTrunc(const std::string& code, const std::string& zt) {
-    const std::string suffix = ".trunc_" + zt + "()";
+// Compose truncations: trunc_W(trunc_V(x)) == trunc_W(x) when W <= V,
+// because both take the same low W bits regardless of the inner signedness.
+std::string composedTruncation(const std::string& code, const std::string& zt) {
+    int targetBits = truncTypeBits(zt);
     std::string t = code;
-    while (t.size() > suffix.size() &&
-           t.compare(t.size() - suffix.size(), suffix.size(), suffix) == 0) {
-        std::string base = t.substr(0, t.size() - suffix.size());
+    while (targetBits > 0) {
+        std::string core = stripOuterParens(t);
+        std::string base, innerZT;
+        if (!trailingTruncation(core, base, innerZT)) break;
         if (!wholePostfixBase(base)) break;
-        t = base;
+        int innerBits = truncTypeBits(innerZT);
+        if (innerBits > 0 && targetBits <= innerBits) {
+            t = base;
+            continue;
+        }
+        break;
+    }
+    return truncateConversion(t, zt);
+}
+// Inside a bit-preserving narrow operation (+,-,*,&,|,^) followed by a final
+// truncation to width W, an operand's own top-level truncation is redundant
+// when it keeps at least the low W bits.
+std::string stripWholeTrunc(const std::string& code, const std::string& zt) {
+    int targetBits = truncTypeBits(zt);
+    std::string t = code;
+    while (targetBits > 0) {
+        std::string core = stripOuterParens(t);
+        std::string base, innerZT;
+        if (!trailingTruncation(core, base, innerZT)) break;
+        if (!wholePostfixBase(base)) break;
+        int innerBits = truncTypeBits(innerZT);
+        if (innerBits >= targetBits) {
+            t = base;
+            continue;
+        }
+        break;
     }
     return t;
 }
+bool isInt64MinSpelling(const std::string& s) {
+    return stripOuterParens(s) == "-9223372036854775807 - 1";
+}
+bool isNegativeU64LiteralCode(const std::string& code) {
+    std::string core = stripOuterParens(code);
+    std::string base, zt;
+    if (!trailingTruncation(core, base, zt) || zt != "u64") return false;
+    base = stripOuterParens(base);
+    long long value = 0;
+    return (emittedLiteral(base, value) && value < 0) ||
+           isInt64MinSpelling(base);
+}
+std::string wrapUpdateOperand(const std::string& code) {
+    int depth = 0;
+    bool quote = false;
+    bool escaped = false;
+    for (size_t i = 0; i < code.size(); ++i) {
+        char c = code[i];
+        if (quote) {
+            if (escaped) escaped = false;
+            else if (c == '\\') escaped = true;
+            else if (c == '"') quote = false;
+            continue;
+        }
+        if (c == '"') { quote = true; continue; }
+        if (c == '(' || c == '[') { ++depth; continue; }
+        if (c == ')' || c == ']') { --depth; continue; }
+        if (depth == 0) {
+            if (!(std::isalnum(static_cast<unsigned char>(c)) || c == '_' ||
+                  c == '.' || c == ':'))
+                return "(" + code + ")";
+        }
+    }
+    return code;
+}
+bool isU64TypedCode(const Val& v, Translator* t) {
+    IntInfo info;
+    QualType qt = effectiveCodeType(v);
+    if (qt.isNull()) return false;
+    return t->intInfo(qt, info) && !info.isBool && info.bits == 64 && info.isUnsigned;
+}
+
+// Deterministic expression parenthesis normalizer. It parses the expression
+// subset produced by the translator and reprints it with the minimal
+// parentheses required by Zincar's operator precedence, preserving grouping.
+class ExprNormalizer {
+public:
+    static std::string normalize(const std::string& input) {
+        ExprNormalizer en(input);
+        if (!en.lex()) return input;
+        Parsed r = en.parseExpr(1);
+        if (!en.ok || en.toks[en.pos].kind != TokEnd) return input;
+        return r.text;
+    }
+
+private:
+    enum Kind { TokEnd, TokIdent, TokNumber, TokString, TokPunct };
+    struct Token {
+        Kind kind;
+        std::string text;
+    };
+    struct Parsed {
+        std::string text;
+        int prec = 13;
+        bool unaryMinus = false;
+    };
+
+    explicit ExprNormalizer(const std::string& s) : input(s) { toks.push_back({TokEnd, ""}); }
+
+    bool lex() {
+        toks.clear();
+        size_t i = 0;
+        while (i < input.size()) {
+            unsigned char c = static_cast<unsigned char>(input[i]);
+            if (std::isspace(c)) { ++i; continue; }
+            if (c == '"') {
+                size_t start = i++;
+                bool closed = false;
+                while (i < input.size()) {
+                    if (input[i] == '\\') {
+                        if (i + 1 >= input.size()) return false;
+                        i += 2;
+                        continue;
+                    }
+                    if (input[i] == '"') { ++i; closed = true; break; }
+                    ++i;
+                }
+                if (!closed) return false;
+                toks.push_back({TokString, input.substr(start, i - start)});
+                continue;
+            }
+            if (std::isalpha(c) || c == '_') {
+                size_t start = i++;
+                while (i < input.size()) {
+                    unsigned char d = static_cast<unsigned char>(input[i]);
+                    if (!(std::isalnum(d) || d == '_')) break;
+                    ++i;
+                }
+                toks.push_back({TokIdent, input.substr(start, i - start)});
+                continue;
+            }
+            if (std::isdigit(c)) {
+                size_t start = i++;
+                while (i < input.size()) {
+                    unsigned char d = static_cast<unsigned char>(input[i]);
+                    if (!(std::isalnum(d) || d == '_')) break;
+                    ++i;
+                }
+                toks.push_back({TokNumber, input.substr(start, i - start)});
+                continue;
+            }
+            static const char* two[] = {
+                "==", "!=", "<=", ">=", "&&", "||", "<<", ">>", "::"
+            };
+            bool matched = false;
+            if (i + 1 < input.size()) {
+                std::string pair = input.substr(i, 2);
+                for (const char* t : two) {
+                    if (pair == t) {
+                        toks.push_back({TokPunct, pair});
+                        i += 2;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (matched) continue;
+            static const std::string singles = "+-*/%&|^~!<>()[].,?:;=";
+            if (singles.find(static_cast<char>(c)) == std::string::npos) return false;
+            toks.push_back({TokPunct, input.substr(i, 1)});
+            ++i;
+        }
+        toks.push_back({TokEnd, ""});
+        pos = 0;
+        ok = true;
+        return true;
+    }
+
+    bool peekPunct(const char* s) const {
+        return pos < toks.size() && toks[pos].kind == TokPunct && toks[pos].text == s;
+    }
+    bool takePunct(const char* s) {
+        if (!peekPunct(s)) return false;
+        ++pos;
+        return true;
+    }
+    static int binaryPrec(const std::string& op) {
+        if (op == "||") return 1;
+        if (op == "&&") return 2;
+        if (op == "|") return 3;
+        if (op == "^") return 4;
+        if (op == "&") return 5;
+        if (op == "==" || op == "!=") return 6;
+        if (op == "<" || op == "<=" || op == ">" || op == ">=") return 7;
+        if (op == "<<" || op == ">>") return 8;
+        if (op == "+" || op == "-") return 9;
+        if (op == "*" || op == "/" || op == "%") return 10;
+        return 0;
+    }
+
+    Parsed parseExpr(int minPrec) {
+        Parsed left = parseUnary();
+        if (!ok) return {};
+        while (pos < toks.size() && toks[pos].kind == TokPunct) {
+            int prec = binaryPrec(toks[pos].text);
+            if (prec == 0 || prec < minPrec) break;
+            std::string op = toks[pos++].text;
+            Parsed right = parseExpr(prec + 1);
+            if (!ok) return {};
+            std::string lt = left.text;
+            if (left.prec < prec) lt = "(" + lt + ")";
+            std::string rt = right.text;
+            bool arithOp = op == "+" || op == "-" || op == "*" || op == "/" ||
+                           op == "%" || op == "<<" || op == ">>";
+            if (right.prec <= prec || (right.unaryMinus && arithOp))
+                rt = "(" + rt + ")";
+            left.text = lt + " " + op + " " + rt;
+            left.prec = prec;
+            left.unaryMinus = false;
+        }
+        return left;
+    }
+
+    Parsed parseUnary() {
+        if (peekPunct("-") || peekPunct("!") || peekPunct("~") ||
+            peekPunct("&") || peekPunct("*")) {
+            std::string op = toks[pos++].text;
+            Parsed sub = parseUnary();
+            if (!ok) return {};
+            std::string t = sub.text;
+            if (sub.prec < 11 || (op == "-" && sub.unaryMinus)) t = "(" + t + ")";
+            Parsed r;
+            r.text = op + t;
+            r.prec = 11;
+            r.unaryMinus = (op == "-");
+            return r;
+        }
+        return parsePostfix();
+    }
+
+    Parsed parsePostfix() {
+        Parsed base = parsePrimary();
+        if (!ok) return {};
+        while (pos < toks.size() && toks[pos].kind == TokPunct) {
+            if (peekPunct("(")) {
+                ++pos;
+                std::string args;
+                if (!peekPunct(")")) {
+                    while (true) {
+                        Parsed arg = parseExpr(1);
+                        if (!ok) return {};
+                        if (!args.empty()) args += ", ";
+                        args += arg.text;
+                        if (takePunct(",")) continue;
+                        break;
+                    }
+                }
+                if (!takePunct(")")) { ok = false; return {}; }
+                std::string bt = base.text;
+                if (base.prec < 12) bt = "(" + bt + ")";
+                base.text = bt + "(" + args + ")";
+                base.prec = 12;
+                base.unaryMinus = false;
+            } else if (peekPunct("[")) {
+                ++pos;
+                Parsed idx = parseExpr(1);
+                if (!ok) return {};
+                if (!takePunct("]")) { ok = false; return {}; }
+                std::string bt = base.text;
+                if (base.prec < 12) bt = "(" + bt + ")";
+                base.text = bt + "[" + idx.text + "]";
+                base.prec = 12;
+                base.unaryMinus = false;
+            } else if (peekPunct(".")) {
+                ++pos;
+                if (pos >= toks.size() || toks[pos].kind != TokIdent) {
+                    ok = false;
+                    return {};
+                }
+                std::string name = toks[pos++].text;
+                std::string bt = base.text;
+                if (base.prec < 12) bt = "(" + bt + ")";
+                base.text = bt + "." + name;
+                base.prec = 12;
+                base.unaryMinus = false;
+            } else {
+                break;
+            }
+        }
+        return base;
+    }
+
+    Parsed parsePrimary() {
+        if (pos >= toks.size()) { ok = false; return {}; }
+        const Token& t = toks[pos];
+        if (t.kind == TokNumber || t.kind == TokString) {
+            ++pos;
+            return {t.text, 13, false};
+        }
+        if (t.kind == TokIdent) {
+            ++pos;
+            std::string text = t.text;
+            while (peekPunct("::")) {
+                ++pos;
+                if (pos >= toks.size() || toks[pos].kind != TokIdent) {
+                    ok = false;
+                    return {};
+                }
+                text += "::" + toks[pos++].text;
+            }
+            return {text, 13, false};
+        }
+        if (t.kind == TokPunct && t.text == "(") {
+            ++pos;
+            Parsed inner = parseExpr(1);
+            if (!ok) return {};
+            if (!takePunct(")")) { ok = false; return {}; }
+            return inner;
+        }
+        ok = false;
+        return {};
+    }
+
+    const std::string& input;
+    std::vector<Token> toks;
+    size_t pos = 0;
+    bool ok = true;
+};
 } // namespace
+
+std::string normalizeExpression(const std::string& expr) {
+    return ExprNormalizer::normalize(expr);
+}
 
 std::string Translator::emitBitPattern(unsigned long long bits) const {
     int64_t sv = static_cast<int64_t>(bits);
     if (sv >= 0) return std::to_string(sv);
-    if (sv == INT64_MIN) return "(0 - 9223372036854775807 - 1)";
+    if (sv == INT64_MIN) return "(-9223372036854775807 - 1)";
     // magnitude fits signed i64
     unsigned long long mag = 0ULL - bits;
-    return "(0 - " + std::to_string(mag) + ")";
+    return "-" + std::to_string(mag);
 }
 
 std::string Translator::emitIntLiteral(const IntegerLiteral* il) const {
@@ -217,6 +579,37 @@ bool Translator::hasSideEffects(const Expr* e) const {
     return const_cast<Expr*>(e)->HasSideEffects(*Ctx, true);
 }
 
+bool Translator::tryEvalPureInt(const Expr* e, long long& out) const {
+    return e && !hasSideEffects(e) && tryEvalInt(e, out);
+}
+
+bool Translator::isTruthValueExpr(const Expr* e) const {
+    if (!e) return false;
+    for (;;) {
+        if (e->getType()->isBooleanType()) return true;
+        if (auto* pe = dyn_cast<ParenExpr>(e)) { e = pe->getSubExpr(); continue; }
+        if (auto* ce = dyn_cast<ConstantExpr>(e)) { e = ce->getSubExpr(); continue; }
+        if (auto* ew = dyn_cast<ExprWithCleanups>(e)) { e = ew->getSubExpr(); continue; }
+        if (auto* fu = dyn_cast<FullExpr>(e)) { e = fu->getSubExpr(); continue; }
+        break;
+    }
+    if (auto* bo = dyn_cast<BinaryOperator>(e)) {
+        return bo->isComparisonOp() || bo->getOpcode() == BO_LAnd ||
+               bo->getOpcode() == BO_LOr;
+    }
+    if (auto* uo = dyn_cast<UnaryOperator>(e))
+        return uo->getOpcode() == UO_LNot;
+    if (auto* ce = dyn_cast<CallExpr>(e)) {
+        if (const FunctionDecl* callee = ce->getDirectCallee()) {
+            llvm::StringRef name = callee->getName();
+            if ((name == "__builtin_expect" || name == "__builtin_assume_aligned") &&
+                ce->getNumArgs() > 0)
+                return isTruthValueExpr(ce->getArg(0)->IgnoreParenImpCasts());
+        }
+    }
+    return false;
+}
+
 bool Translator::tryEvalInt(const Expr* e, long long& out) const {
     if (!e) return false;
     Expr::EvalResult er;
@@ -238,69 +631,102 @@ bool Translator::ensureConvertibleForCall(QualType from, QualType to, const Sour
 }
 
 std::string Translator::convertTo(const Val& v, QualType to, std::vector<std::string>& pre,
-                                  const SourceLocation& loc) {
-    if (v.noCode) return v.code;
-    if (to.isNull()) return v.code;
+                                  const SourceLocation& loc, QualType* outCodeType) {
+    auto ret = [&](std::string code, QualType codeType) {
+        if (outCodeType) *outCodeType = codeType;
+        return code;
+    };
+    QualType vCodeQT = effectiveCodeType(v);
+    if (v.noCode) return ret(v.code, to);
+    if (to.isNull()) return ret(v.code, vCodeQT);
     QualType ct = to.getCanonicalType();
     QualType from = v.qt.isNull() ? ct : v.qt.getCanonicalType();
-    if (ct->isVoidType()) return v.code;
-    IntInfo toI, fromI;
+    if (ct->isVoidType()) return ret(v.code, ct);
+    IntInfo toI, fromI, codeI;
     bool toInt = intInfo(ct, toI);
     bool fromInt = intInfo(from, fromI);
+    bool codeInt = !vCodeQT.isNull() && intInfo(vCodeQT, codeI);
     bool toPtr = ct->isPointerType();
     bool fromPtr = from->isPointerType();
     if (toInt && fromInt) {
-        if (toI.isBool && fromI.isBool) return v.code;
-        if (!toI.isBool && fromI.isBool && !(toI.bits == 64 && toI.isUnsigned)) return v.code;
+        if (toI.isBool) {
+            if (codeInt && codeI.isBool) return ret(v.code, vCodeQT);
+            if (fromI.isBool) return ret(v.code, v.qt.isNull() ? ct : v.qt);
+            long long lit = 0;
+            if (emittedLiteral(v.code, lit) && literalFitsInt(toI, lit))
+                return ret(v.code, Ctx->LongLongTy);
+            return ret(booleanConversion(v.code), Ctx->BoolTy);
+        }
+        // Prefer the code's actual static type when deciding whether a
+        // conversion is a no-op; it may be narrower than the C expression type.
+        if (codeInt) {
+            if (sameIntType(toI, codeI)) return ret(v.code, vCodeQT);
+            if (!(toI.bits == 64 && toI.isUnsigned) && implicitIntOk(toI, codeI))
+                return ret(v.code, vCodeQT);
+        }
+        if (!toI.isBool && fromI.isBool && !(toI.bits == 64 && toI.isUnsigned))
+            return ret(v.code, vCodeQT);
         bool same = !toI.isBool && !fromI.isBool &&
                     toI.bits == fromI.bits && toI.isUnsigned == fromI.isUnsigned;
-        if (same) return v.code;
-        if (!toI.isBool && !(toI.bits == 64 && toI.isUnsigned) && implicitIntOk(toI, fromI)) return v.code;
-        if (!toI.isBool) {
+        if (same) return ret(v.code, vCodeQT);
+        if (!toI.isBool && !(toI.bits == 64 && toI.isUnsigned) && implicitIntOk(toI, fromI))
+            return ret(v.code, vCodeQT);
+        {
             long long lit = 0;
-            if (emittedLiteral(v.code, lit) && literalFitsInt(toI, lit)) return v.code;
+            if (emittedLiteral(v.code, lit) && literalFitsInt(toI, lit))
+                return ret(v.code, Ctx->LongLongTy);
         }
-        if (toI.isBool) {
-            return booleanConversion(v.code);
+        {
+            std::string core = stripOuterParens(v.code);
+            std::string base, innerZT;
+            if (trailingTruncation(core, base, innerZT)) {
+                std::string litText = stripOuterParens(base);
+                long long lit = 0;
+                if (emittedLiteral(litText, lit) && literalFitsInt(toI, lit))
+                    return ret(base, Ctx->LongLongTy);
+                if (toI.bits == 64 && !toI.isUnsigned &&
+                    isInt64MinSpelling(litText))
+                    return ret(base, Ctx->LongLongTy);
+            }
         }
         std::string zt = zincarIntType(ct);
-        return truncateConversion(v.code, zt);
+        return ret(composedTruncation(v.code, zt), ct);
     }
     if (toPtr) {
         if (fromPtr) {
             std::string tz = zincarType(ct);
             std::string fz = zincarType(from);
-            if (tz == fz) return v.code;
+            if (tz == fz) return ret(v.code, ct);
             std::string tmp = freshTemp("ptr");
-            pre.push_back("let " + tmp + ": " + tz + " = " + v.code + ";");
-            return tmp;
+            pre.push_back("let " + tmp + ": " + tz + " = " + normalizeExpression(v.code) + ";");
+            return ret(tmp, ct);
         }
         if (fromInt) {
-            if (v.code == "0") return "0";
+            if (v.code == "0") return ret("0", ct);
             std::string tz = zincarType(ct);
             std::string tmp = freshTemp("addr");
-            pre.push_back("let " + tmp + ": u64 = " + v.code + ";");
+            pre.push_back("let " + tmp + ": u64 = " + normalizeExpression(v.code) + ";");
             std::string tp = freshTemp("ptr");
             pre.push_back("let " + tp + ": " + tz + " = " + tmp + ";");
-            return tp;
+            return ret(tp, ct);
         }
         error(loc, "cannot convert non-integer/non-pointer value to pointer");
-        return v.code;
+        return ret(v.code, ct);
     }
     if (toInt && fromPtr) {
         std::string raw = freshTemp("raw");
-        pre.push_back("let " + raw + ": u64 = " + v.code + ";");
-        if (toI.isBool) return booleanConversion(raw);
+        pre.push_back("let " + raw + ": u64 = " + normalizeExpression(v.code) + ";");
+        if (toI.isBool) return ret(booleanConversion(raw), Ctx->BoolTy);
         std::string zt = zincarIntType(ct);
-        if (toI.bits == 64) return raw;
-        return truncateConversion(raw, zt);
+        if (toI.bits == 64) return ret(raw, ct);
+        return ret(composedTruncation(raw, zt), ct);
     }
     if (ct->isRecordType() || ct->isArrayType()) {
         error(loc, "copying or converting aggregate values is not supported in v0.1");
-        return v.code;
+        return ret(v.code, ct);
     }
     error(loc, "unsupported conversion from '" + from.getAsString() + "' to '" + ct.getAsString() + "'");
-    return v.code;
+    return ret(v.code, ct);
 }
 
 Val Translator::emitLValue(const Expr* e, std::vector<std::string>& pre, bool stabilize) {
@@ -344,7 +770,6 @@ Val Translator::emitLValue(const Expr* e, std::vector<std::string>& pre, bool st
             error(me->getExprLoc(), "only named struct fields are supported");
             return Val{"0", me->getType()};
         }
-        QualType baseType = me->getBase()->getType();
         std::string baseCode;
         if (me->isArrow()) {
             std::vector<std::string> bpre;
@@ -358,7 +783,7 @@ Val Translator::emitLValue(const Expr* e, std::vector<std::string>& pre, bool st
             if (stabilize || !isSimpleIdent(baseCode)) {
                 std::string tmp = freshTemp("base");
                 std::string zt = zincarType(bv.qt);
-                pre.push_back("let " + tmp + ": " + zt + " = " + baseCode + ";");
+                pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(baseCode) + ";");
                 baseCode = tmp;
             }
         } else {
@@ -396,14 +821,14 @@ Val Translator::emitLValue(const Expr* e, std::vector<std::string>& pre, bool st
         if (needTempBase) {
             std::string tmp = freshTemp("base");
             std::string zt = zincarType(bv.qt);
-            pre.push_back("let " + tmp + ": " + zt + " = " + bcode + ";");
+            pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(bcode) + ";");
             bcode = tmp;
         }
         for (const auto& p : ip) pre.push_back(p);
         std::string icode = iv.code;
         if (!isSimpleIdent(icode) && !numericCode(icode)) {
             std::string itmp = freshTemp("idx");
-            pre.push_back("let " + itmp + ": i64 = " + icode + ";");
+            pre.push_back("let " + itmp + ": i64 = " + normalizeExpression(icode) + ";");
             icode = itmp;
         }
         return Val{bcode + "[" + icode + "]", ase->getType()};
@@ -422,7 +847,7 @@ Val Translator::emitLValue(const Expr* e, std::vector<std::string>& pre, bool st
             if (!isSimpleIdent(pcode) || stabilize) {
                 std::string tmp = freshTemp("ptr");
                 std::string zt = zincarType(pv.qt);
-                pre.push_back("let " + tmp + ": " + zt + " = " + pcode + ";");
+                pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(pcode) + ";");
                 pcode = tmp;
             }
             if (isRecordType(pt)) return Val{pcode, pt};
@@ -497,7 +922,7 @@ std::string Translator::emitLValueAddress(const Expr* e, std::vector<std::string
         if (offset != 0) addr = "(" + basePtr + " + " + std::to_string(offset) + ")";
         std::string zt = trivialPointerType(fd->getType());
         std::string tmp = freshTemp("fieldp");
-        if (!zt.empty()) pre.push_back("let " + tmp + ": " + zt + " = " + addr + ";");
+        if (!zt.empty()) pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(addr) + ";");
         else {
             error(me->getExprLoc(), "unsupported field pointer type");
             return "0";
@@ -525,19 +950,14 @@ std::string Translator::trivialPointerType(QualType qt) {
 std::string Translator::emitCondition(const Expr* e, std::vector<std::string>& pre) {
     Val v = emitExpr(e, pre);
     if (v.noCode || v.code.empty()) return "0";
-    if (!v.qt.isNull() && v.qt->isBooleanType()) return v.code;
-    // C comparisons, logical operators and ! already yield 0/1; strip their
-    // enclosing parentheses before putting them in an if/while condition.
-    if (const auto* cmp = dyn_cast<BinaryOperator>(e->IgnoreParens())) {
-        if ((cmp->isComparisonOp() || cmp->getOpcode() == BO_LAnd || cmp->getOpcode() == BO_LOr) &&
-            v.code.front() == '(' && v.code.back() == ')')
-            return v.code.substr(1, v.code.size() - 2);
-    }
-    if (const auto* uo = dyn_cast<UnaryOperator>(e->IgnoreParens())) {
-        if (uo->getOpcode() == UO_LNot && v.code.front() == '(' && v.code.back() == ')')
-            return v.code.substr(1, v.code.size() - 2);
-    }
-    return "(" + v.code + " != 0)";
+    std::string code = normalizeExpression(v.code);
+    if (code == "0" || code == "false") return "0";
+    if (code == "1" || code == "true") return "1";
+    long long lit = 0;
+    if (emittedLiteral(code, lit)) return lit != 0 ? "1" : "0";
+    if ((!v.qt.isNull() && v.qt->isBooleanType()) || isTruthValueExpr(e))
+        return code;
+    return code + " != 0";
 }
 
 std::string Translator::emitPointerAdd(const Val& ptrVal, const Val& idxVal, bool subtract,
@@ -600,12 +1020,8 @@ std::string Translator::emitShift(const BinaryOperator* bo, const Val& lhs, cons
         long long sh = 0;
         if (tryEvalInt(bo->getRHS(), sh) && sh >= 0 && sh < 64) {
             if (sh == 0) return l;
-            unsigned long long mask = (1ULL << (64 - sh)) - 1ULL;
-            std::string masked = "((" + l + " >> " + std::to_string(sh) + ") & " + std::to_string(mask) + ")";
-            if (numericCode(l)) return truncateConversion(masked, "u64");
-            return masked;
+            return "ushr64(" + l + ", " + std::to_string(sh) + ")";
         }
-        if (numericCode(l)) return truncateConversion("ushr64(" + l + ", " + r + ")", "u64");
         return "ushr64(" + l + ", " + r + ")";
     }
     std::string expr = "(" + l + " >> " + r + ")";
@@ -621,6 +1037,17 @@ std::string Translator::emitIntegerBinop(const BinaryOperator* bo, const Val& lh
     IntInfo ti;
     if (!intInfo(rt, ti)) { error(bo->getExprLoc(), "unsupported arithmetic result type"); return lhs.code; }
     std::string l = lhs.code, r = rhs.code;
+    if (op == BO_Add || op == BO_Sub) {
+        std::string core = stripOuterParens(r);
+        long long rv = 0;
+        if (emittedLiteral(core, rv) && rv < 0) {
+            unsigned long long mag = 0ULL - static_cast<unsigned long long>(rv);
+            if (mag <= static_cast<unsigned long long>(INT64_MAX)) {
+                r = std::to_string(mag);
+                op = (op == BO_Add) ? BO_Sub : BO_Add;
+            }
+        }
+    }
     auto wrap = [&](const std::string& expr) {
         if (ti.bits < 64) return truncateConversion(expr, zincarIntType(rt));
         if (ti.isUnsigned && numericCode(l) && numericCode(r))
@@ -691,50 +1118,105 @@ std::string Translator::emitComparison(const BinaryOperator* bo, const Val& lhs,
         if (!isSimpleIdent(r) && !isLiteralCode(r) && !hasOuterParens(r)) r = "(" + r + ")";
         return "(" + l + " " + opstr + " " + r + ")";
     }
-    IntInfo li, ri;
-    QualType common = lhs.qt;
-    if (!intInfo(common, li)) common = rhs.qt;
-    intInfo(common, li);
-    intInfo(rhs.qt, ri);
     std::string l = lhs.code, r = rhs.code;
-    if (op == BO_EQ || op == BO_NE) {
-        return "(" + l + " " + opstr + " " + r + ")";
-    }
-    // Zincar uses unsigned order when one operand is typed u64 and the other
-    // is an unsigned scalar or a nonnegative literal. C's usual arithmetic
-    // conversions ensure the translated operand text retains that type (or
-    // the literal is nonnegative), so no temporary u64 locals are needed.
+    // Equality and ordering both map directly to Zincar's 64-bit slot
+    // comparisons; C's usual arithmetic conversions are already reflected in
+    // the operand expression types.
     return "(" + l + " " + opstr + " " + r + ")";
 }
 
-std::string Translator::emitUnary(const UnaryOperator* uo, std::vector<std::string>& pre) {
+Val Translator::emitUnary(const UnaryOperator* uo, std::vector<std::string>& pre) {
     QualType rt = uo->getType();
     IntInfo ti;
+    if (uo->getOpcode() == UO_LNot) {
+        const Expr* operand = uo->getSubExpr();
+        const Expr* stripped = operand->IgnoreParens();
+        if (const auto* inner = dyn_cast<UnaryOperator>(stripped);
+            inner && inner->getOpcode() == UO_LNot) {
+            const Expr* innerOperand = inner->getSubExpr();
+            std::vector<std::string> subPre;
+            Val v = emitExpr(innerOperand, subPre);
+            for (const auto& p : subPre) pre.push_back(p);
+            if (isTruthValueExpr(innerOperand) ||
+                (!v.qt.isNull() && v.qt->isBooleanType()) ||
+                (!v.codeType.isNull() && v.codeType->isBooleanType()))
+                return Val{v.code, rt, false, Ctx->BoolTy};
+            return Val{"(" + v.code + " != 0)", rt, false, Ctx->BoolTy};
+        }
+        std::vector<std::string> subPre;
+        Val v = emitExpr(operand, subPre);
+        for (const auto& p : subPre) pre.push_back(p);
+        return Val{"!(" + v.code + ")", rt, false, Ctx->BoolTy};
+    }
     std::vector<std::string> subPre;
     Val v = emitExpr(uo->getSubExpr(), subPre);
     for (const auto& p : subPre) pre.push_back(p);
     switch (uo->getOpcode()) {
         case UO_Minus: {
-            if (!intInfo(rt, ti)) { error(uo->getExprLoc(), "unary minus on unsupported type"); return "0"; }
-            std::string expr = "(0 - " + v.code + ")";
-            if (ti.bits < 64) return truncateConversion(expr, zincarIntType(rt));
-            if (ti.isUnsigned && numericCode(v.code)) return truncateConversion(expr, "u64");
-            return expr;
+            if (!intInfo(rt, ti)) {
+                error(uo->getExprLoc(), "unary minus on unsupported type");
+                return Val{"0", rt};
+            }
+            long long cv = 0;
+            if (!ti.isBool && tryEvalPureInt(uo, cv)) {
+                if (!ti.isUnsigned) {
+                    std::string code;
+                    if (cv >= 0) {
+                        code = std::to_string(cv);
+                    } else {
+                        unsigned long long mag = 0ULL - static_cast<unsigned long long>(cv);
+                        if (mag <= static_cast<unsigned long long>(INT64_MAX))
+                            code = "-" + std::to_string(mag);
+                        else
+                            code = "(-9223372036854775807 - 1)";
+                    }
+                    return Val{code, rt, false, Ctx->LongLongTy};
+                }
+                unsigned long long uv = static_cast<unsigned long long>(cv);
+                if (ti.bits < 64) uv &= (1ULL << ti.bits) - 1ULL;
+                if (uv <= static_cast<unsigned long long>(INT64_MAX)) {
+                    return Val{std::to_string(uv), rt, false, Ctx->LongLongTy};
+                }
+                unsigned long long mag = 0ULL - uv;
+                std::string lit = mag <= static_cast<unsigned long long>(INT64_MAX)
+                    ? "-" + std::to_string(mag)
+                    : "(-9223372036854775807 - 1)";
+                std::string code = truncateConversion(lit, "u64");
+                return Val{code, rt, false, rt};
+            }
+            std::string base = (isSimpleIdent(v.code) || hasOuterParens(v.code))
+                ? v.code : "(" + v.code + ")";
+            std::string expr = "-" + base;
+            if (ti.bits < 64)
+                return Val{truncateConversion(expr, zincarIntType(rt)), rt, false, rt};
+            if (ti.isUnsigned && numericCode(v.code))
+                return Val{truncateConversion(expr, "u64"), rt, false, rt};
+            return Val{expr, rt, false, rt};
         }
-        case UO_Plus:
-            return convertTo(v, rt, pre, uo->getExprLoc());
+        case UO_Plus: {
+            QualType codeType;
+            std::string conv = convertTo(v, rt, pre, uo->getExprLoc(), &codeType);
+            return Val{conv, rt, false, codeType};
+        }
         case UO_Not: {
-            if (!intInfo(rt, ti)) { error(uo->getExprLoc(), "bitwise not on unsupported type"); return "0"; }
-            std::string expr = "(~(" + v.code + "))";
-            if (ti.bits < 64) return truncateConversion(expr, zincarIntType(rt));
-            if (ti.isUnsigned && numericCode(v.code)) return truncateConversion(expr, "u64");
-            return expr;
+            if (!intInfo(rt, ti)) {
+                error(uo->getExprLoc(), "bitwise not on unsupported type");
+                return Val{"0", rt};
+            }
+            std::string base = (isSimpleIdent(v.code) || hasOuterParens(v.code))
+                ? v.code : "(" + v.code + ")";
+            std::string expr = "~" + base;
+            if (ti.bits < 64)
+                return Val{truncateConversion(expr, zincarIntType(rt)), rt, false, rt};
+            if (ti.isUnsigned && numericCode(v.code))
+                return Val{truncateConversion(expr, "u64"), rt, false, rt};
+            return Val{expr, rt, false, rt};
         }
         case UO_LNot:
-            return "((" + v.code + ") == 0)";
+            return Val{"!(" + v.code + ")", rt, false, Ctx->BoolTy};
         default:
             error(uo->getExprLoc(), std::string("unsupported unary operator: ") + UnaryOperator::getOpcodeStr(uo->getOpcode()).str());
-            return "0";
+            return Val{"0", rt};
     }
 }
 
@@ -776,24 +1258,24 @@ std::string Translator::emitIncDec(const UnaryOperator* uo, std::vector<std::str
         std::string nw = computeNew(old);
         if (isPtr || !isSimpleIdent(lv.code)) {
             std::string tmp = freshTemp("old");
-            pre.push_back("let " + tmp + ": " + zt + " = " + lv.code + ";");
+            pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(lv.code) + ";");
             nw = computeNew(tmp);
         }
-        SourceWriter::Assignment update{lv.code, nw};
+        SourceWriter::Assignment update{normalizeExpression(lv.code), normalizeExpression(nw)};
         if (assignment) *assignment = std::move(update);
         else pre.push_back(SourceWriter::assignment(update) + ";");
         return "";
     }
     if (prefix) {
         std::string tmpNew = freshTemp("next");
-        pre.push_back("var " + tmpNew + ": " + zt + " = " + computeNew(lv.code) + ";");
-        pre.push_back(lv.code + " = " + tmpNew + ";");
+        pre.push_back("var " + tmpNew + ": " + zt + " = " + normalizeExpression(computeNew(lv.code)) + ";");
+        pre.push_back(normalizeExpression(lv.code) + " = " + tmpNew + ";");
         return tmpNew;
     }
     std::string tmp = freshTemp("old");
-    pre.push_back("let " + tmp + ": " + zt + " = " + lv.code + ";");
+    pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(lv.code) + ";");
     std::string nw = computeNew(tmp);
-    pre.push_back(lv.code + " = " + nw + ";");
+    pre.push_back(normalizeExpression(lv.code) + " = " + normalizeExpression(nw) + ";");
     return tmp;
 }
 
@@ -820,7 +1302,7 @@ std::vector<Val> Translator::evalCallArgs(const CallExpr* ce, std::vector<std::s
                 std::string zt = zincarType(prev.qt);
                 if (zt.empty()) continue;
                 std::string tmp = freshTemp("arg");
-                pre.push_back("let " + tmp + ": " + zt + " = " + prev.code + ";");
+                pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(prev.code) + ";");
                 prev.code = tmp;
             }
             for (const auto& p : apre) pre.push_back(p);
@@ -830,7 +1312,9 @@ std::vector<Val> Translator::evalCallArgs(const CallExpr* ce, std::vector<std::s
     return vals;
 }
 
-std::string Translator::emitCall(const CallExpr* ce, std::vector<std::string>& pre) {
+std::string Translator::emitCall(const CallExpr* ce, std::vector<std::string>& pre,
+                                 QualType* outCodeType) {
+    if (outCodeType) *outCodeType = ce->getType();
     const Expr* calleeExpr = ce->getCallee()->IgnoreParenImpCasts();
     const DeclRefExpr* dr = dyn_cast<DeclRefExpr>(calleeExpr);
     if (!dr) {
@@ -855,12 +1339,14 @@ std::string Translator::emitCall(const CallExpr* ce, std::vector<std::string>& p
         std::vector<std::string> apre;
         Val av = emitExpr(ce->getArg(0), apre);
         for (const auto& p : apre) pre.push_back(p);
+        if (outCodeType) *outCodeType = effectiveCodeType(av);
         return av.code;
     }
     if (name == "__builtin_constant_p") {
         long long cv = 0;
         bool isC = ce->getNumArgs() > 0 && ce->getArg(0)->isConstantInitializer(*Ctx, false);
         (void)cv;
+        if (outCodeType) *outCodeType = Ctx->LongLongTy;
         return isC ? "1" : "0";
     }
     if (name == "__builtin_assume_aligned") {
@@ -868,6 +1354,7 @@ std::string Translator::emitCall(const CallExpr* ce, std::vector<std::string>& p
         std::vector<std::string> apre;
         Val av = emitExpr(ce->getArg(0), apre);
         for (const auto& p : apre) pre.push_back(p);
+        if (outCodeType) *outCodeType = effectiveCodeType(av);
         return av.code;
     }
     llvm::StringRef helper;
@@ -974,13 +1461,13 @@ bool Translator::tryEmitSmallMemcpyToLocal(const CallExpr* ce, std::vector<std::
         std::string zt = zincarIntType(vd->getType());
         if (!zt.empty()) {
             std::string lp = freshTemp("loadp");
-            pre.push_back("let " + lp + ": *" + zt + " = " + src + ";");
+            pre.push_back("let " + lp + ": *" + zt + " = " + normalizeExpression(src) + ";");
             pre.push_back(srcd + " = " + lp + "[0];");
             return true;
         }
     }
     std::string p = freshTemp("srcp");
-    pre.push_back("let " + p + ": *u8 = " + src + ";");
+    pre.push_back("let " + p + ": *u8 = " + normalizeExpression(src) + ";");
     std::string lhs = srcd;
     std::vector<int> order;
     if (Ctx->getTargetInfo().isLittleEndian()) {
@@ -995,7 +1482,7 @@ bool Translator::tryEmitSmallMemcpyToLocal(const CallExpr* ce, std::vector<std::
         if (k == 0) bytes = term;
         else bytes = "(" + bytes + " | " + term + ")";
     }
-    pre.push_back(lhs + " = " + bytes + ";");
+    pre.push_back(lhs + " = " + normalizeExpression(bytes) + ";");
     return true;
 }
 
@@ -1014,17 +1501,18 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
     if (auto* il = dyn_cast<IntegerLiteral>(e)) {
         std::string code = emitIntLiteral(il);
         IntInfo ii;
-        long long lit = 0;
+        uint64_t raw = il->getValue().getZExtValue();
         if (intInfo(il->getType(), ii) && ii.bits == 64 && ii.isUnsigned &&
-            !emittedLiteral(code, lit)) {
+            raw > static_cast<uint64_t>(INT64_MAX)) {
             // Values above i64::MAX are spelled as a negative two's-complement
-            // expression; mark the slot as unsigned u64 explicitly.
+            // literal; mark the slot as unsigned u64 explicitly.
             code = truncateConversion(code, "u64");
+            return Val{code, il->getType(), false, il->getType()};
         }
-        return Val{code, il->getType()};
+        return Val{code, il->getType(), false, Ctx->LongLongTy};
     }
     if (auto* cl = dyn_cast<CharacterLiteral>(e)) {
-        return Val{emitBitPattern(cl->getValue()), cl->getType()};
+        return Val{emitBitPattern(cl->getValue()), cl->getType(), false, Ctx->LongLongTy};
     }
     if (isa<FloatingLiteral>(e)) {
         error(e->getExprLoc(), "floating-point values are not supported by Zincar v0");
@@ -1034,7 +1522,7 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
         // Direct string expressions occur as decayed arrays in well-formed C;
         // provide a pointer value for convenience.
         QualType pt = Ctx->getPointerType(Ctx->getConstType(Ctx->CharTy));
-        return Val{"ptr(" + emitStringLiteral(sl) + ")", pt};
+        return Val{"ptr(" + emitStringLiteral(sl) + ")", pt, false, pt};
     }
     if (auto* dr = dyn_cast<DeclRefExpr>(e)) {
         if (auto* vd = dyn_cast<VarDecl>(dr->getDecl())) {
@@ -1049,12 +1537,13 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                     error(dr->getExprLoc(), "array used as a value without array-to-pointer decay");
                     return Val{"0", vd->getType()};
                 }
-                if (info.addressTaken) return Val{info.zname + "[0]", vd->getType()};
-                return Val{info.zname, vd->getType()};
+                if (info.addressTaken) return Val{info.zname + "[0]", vd->getType(), false, vd->getType()};
+                return Val{info.zname, vd->getType(), false, vd->getType()};
             }
             if (vd->getDeclContext()->isTranslationUnit()) {
                 auto git = globalNames.find(vd);
-                if (git != globalNames.end()) return Val{"self::" + git->second, vd->getType()};
+                if (git != globalNames.end())
+                    return Val{"self::" + git->second, vd->getType(), false, vd->getType()};
                 error(dr->getExprLoc(), "external or unknown global variable '" + vd->getNameAsString() + "'");
                 return Val{"0", vd->getType()};
             }
@@ -1067,7 +1556,7 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 error(dr->getExprLoc(), "enum constant was not registered");
                 return Val{"0", ec->getType()};
             }
-            return Val{"self::" + it->second, ec->getType()};
+            return Val{"self::" + it->second, ec->getType(), false, Ctx->LongLongTy};
         }
         if (auto* fd = dyn_cast<FunctionDecl>(dr->getDecl())) {
             error(dr->getExprLoc(), "function value '" + fd->getNameAsString() + "' used without a direct call (function pointers unsupported)");
@@ -1079,7 +1568,7 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
     if (auto* uo = dyn_cast<UnaryOperator>(e)) {
         if (uo->getOpcode() == UO_AddrOf) {
             std::string addr = emitLValueAddress(uo->getSubExpr(), pre);
-            return Val{addr, uo->getType()};
+            return Val{addr, uo->getType(), false, uo->getType()};
         }
         if (uo->getOpcode() == UO_Deref) {
             Val lv = emitLValue(uo, pre, false);
@@ -1087,18 +1576,19 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 error(uo->getExprLoc(), "using a struct value directly is not supported in v0.1");
                 return Val{"0", uo->getType()};
             }
-            return Val{lv.code, uo->getType()};
+            return Val{lv.code, uo->getType(), false, uo->getType()};
         }
         if (uo->isIncrementDecrementOp()) {
             std::string code = emitIncDec(uo, pre, false);
-            return Val{code, uo->getType()};
+            return Val{code, uo->getType(), false, uo->getType()};
         }
-        return Val{emitUnary(uo, pre), uo->getType()};
+        return emitUnary(uo, pre);
     }
     if (auto* ce = dyn_cast<CallExpr>(e)) {
-        std::string code = emitCall(ce, pre);
+        QualType callCodeType;
+        std::string code = emitCall(ce, pre, &callCodeType);
         bool noCode = code.empty();
-        return Val{code, ce->getType(), noCode};
+        return Val{code, ce->getType(), noCode, callCodeType};
     }
     if (auto* bo = dyn_cast<BinaryOperator>(e)) {
         // Assignment operators
@@ -1117,9 +1607,9 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 std::string tmp = freshTemp("set");
                 std::string zt = zincarType(lhs->getType());
                 if (zt.empty()) zt = "i64";
-                pre.push_back("let " + tmp + ": " + zt + " = " + conv + ";");
-                pre.push_back(lv.code + " = " + tmp + ";");
-                return Val{tmp, lhs->getType()};
+                pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(conv) + ";");
+                pre.push_back(normalizeExpression(lv.code) + " = " + tmp + ";");
+                return Val{tmp, lhs->getType(), false, lhs->getType()};
             }
             // Compound assignment
             auto* ca = cast<CompoundAssignOperator>(bo);
@@ -1142,14 +1632,14 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 std::string newp = emitPointerAdd(lvp, rv, ca->getOpcode() == BO_SubAssign, rp, ca->getExprLoc());
                 for (const auto& p : rp) pre.push_back(p);
                 if (discard && isSimpleIdent(lv.code)) {
-                    pre.push_back(lv.code + " = " + stripWholeParens(newp) + ";");
+                    pre.push_back(lv.code + " = " + normalizeExpression(newp) + ";");
                     return Val{"", lhsQT, true};
                 }
                 std::string tmp = freshTemp("set");
                 std::string zt = zincarType(lhsQT);
-                pre.push_back("let " + tmp + ": " + zt + " = " + newp + ";");
-                pre.push_back(lv.code + " = " + tmp + ";");
-                return Val{tmp, lhsQT};
+                pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(newp) + ";");
+                pre.push_back(normalizeExpression(lv.code) + " = " + tmp + ";");
+                return Val{tmp, lhsQT, false, lhsQT};
             }
             // Annotate normalized updates only when C computes and
             // stores signed 64-bit values, and the discarded result needs no
@@ -1185,13 +1675,18 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                     if (!typed64 && !numericCode(value) && !already)
                         value = truncateConversion(value, "i64");
                     for (const auto& step : rp) pre.push_back(step);
-                    pre.push_back(SourceWriter::normalizedUpdate({lv.code, value}, *format, opt.sourceHandoff) + ";");
+                    pre.push_back(SourceWriter::normalizedUpdate({lv.code, wrapUpdateOperand(value)}, *format, opt.sourceHandoff) + ";");
                     return Val{"", lhsQT};
                 }
             }
+            IntInfo ci;
+            if (!intInfo(compResQT, ci)) {
+                error(ca->getExprLoc(), "unsupported compound assignment result type");
+                return Val{"0", lhsQT};
+            }
             // Convert old value to computation LHS type.
-            Val oldVal{old, compLhsQT};
-            std::string oldConv = convertTo(Val{old, lhsQT}, compLhsQT, rp, lhs->getExprLoc());
+            QualType oldCodeType;
+            std::string oldConv = convertTo(Val{old, lhsQT}, compLhsQT, rp, lhs->getExprLoc(), &oldCodeType);
             // Build a synthetic operation using a helper lambda mirroring BinaryOperator.
             std::string rhsConv = convertTo(rv, compLhsQT, rp, rhs->getExprLoc());
             // Determine arithmetic op.
@@ -1209,10 +1704,13 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 case BO_ShrAssign: op = BO_Shr; break;
                 default: error(ca->getExprLoc(), "unsupported compound assignment operator"); return Val{"0", lhsQT};
             }
-            IntInfo ci;
-            if (!intInfo(compResQT, ci)) {
-                error(ca->getExprLoc(), "unsupported compound assignment result type");
-                return Val{"0", lhsQT};
+            Val oldProbe{oldConv, compLhsQT, false, oldCodeType};
+            bool bitPreserving = op == BO_Add || op == BO_Sub || op == BO_Mul ||
+                                 op == BO_And || op == BO_Or || op == BO_Xor;
+            if (ci.bits == 64 && ci.isUnsigned && bitPreserving &&
+                isU64TypedCode(oldProbe, this) &&
+                isNegativeU64LiteralCode(rhsConv)) {
+                rhsConv = stripWholeTrunc(rhsConv, "u64");
             }
             Val lvComp{oldConv, compLhsQT};
             Val rvComp{rhsConv, compLhsQT};
@@ -1228,10 +1726,7 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                         long long sh = 0;
                         if (tryEvalInt(ca->getRHS(), sh) && sh >= 0 && sh < 64) {
                             if (sh == 0) computed = l;
-                            else {
-                                unsigned long long mask = (1ULL << (64 - sh)) - 1ULL;
-                                computed = "((" + l + " >> " + std::to_string(sh) + ") & " + std::to_string(mask) + ")";
-                            }
+                            else computed = "ushr64(" + l + ", " + std::to_string(sh) + ")";
                         } else {
                             computed = "ushr64(" + l + ", " + r + ")";
                         }
@@ -1281,39 +1776,58 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             // For a discarded update of an ordinary local, there is no
             // result to capture: write the target directly.
             if (discard && isSimpleIdent(lv.code)) {
-                pre.push_back(lv.code + " = " + stripWholeParens(stored) + ";");
+                pre.push_back(lv.code + " = " + normalizeExpression(stored) + ";");
                 return Val{"", lhsQT, true};
             }
             std::string tmp = freshTemp("set");
             std::string zt = zincarType(lhsQT);
             if (zt.empty()) zt = "i64";
-            pre.push_back("let " + tmp + ": " + zt + " = " + stored + ";");
-            pre.push_back(lv.code + " = " + tmp + ";");
-            return Val{tmp, lhsQT};
+            pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(stored) + ";");
+            pre.push_back(normalizeExpression(lv.code) + " = " + tmp + ";");
+            return Val{tmp, lhsQT, false, lhsQT};
         }
         // Logical operators need short-circuit preservation.
         if (bo->getOpcode() == BO_LAnd || bo->getOpcode() == BO_LOr) {
             bool isAnd = bo->getOpcode() == BO_LAnd;
-            std::vector<std::string> lpre, rpre;
+            auto truthCode = [&](const Val& v, const Expr* src) -> std::string {
+                if ((!v.qt.isNull() && v.qt->isBooleanType()) || isTruthValueExpr(src))
+                    return normalizeExpression(v.code);
+                return normalizeExpression(v.code) + " != 0";
+            };
+            std::vector<std::string> lpre;
             Val lv = emitExpr(bo->getLHS(), lpre);
+            long long lc = 0;
+            bool lconst = lpre.empty() && tryEvalPureInt(bo->getLHS(), lc);
+            if (lconst && ((isAnd && lc == 0) || (!isAnd && lc != 0))) {
+                return Val{isAnd ? "0" : "1", bo->getType(), false, Ctx->LongLongTy};
+            }
+            if (lconst) {
+                // The left operand fixes the short-circuit result; the result
+                // is 0/1 according to the right operand's truth value.
+                Val rv = emitExpr(bo->getRHS(), pre);
+                return Val{truthCode(rv, bo->getRHS()), bo->getType(), false, Ctx->BoolTy};
+            }
+            std::vector<std::string> rpre;
             Val rv = emitExpr(bo->getRHS(), rpre);
+            std::string ltruth = truthCode(lv, bo->getLHS());
+            std::string rtruth = truthCode(rv, bo->getRHS());
             if (rpre.empty()) {
                 for (const auto& p : lpre) pre.push_back(p);
-                std::string l = "(" + lv.code + " != 0)";
-                std::string r = "(" + rv.code + " != 0)";
-                return Val{"(" + l + (isAnd ? " && " : " || ") + r + ")", bo->getType()};
+                return Val{"(" + ltruth + (isAnd ? " && " : " || ") + rtruth + ")",
+                           bo->getType(), false, Ctx->BoolTy};
             }
             // Control-flow lowering for side-effecting right operand.
             for (const auto& p : lpre) pre.push_back(p);
             std::string tmp = freshTemp("logic");
             pre.push_back("var " + tmp + ": i32 = " + std::string(isAnd ? "0" : "1") + ";");
             std::ostringstream block;
-            block << "if (" << (isAnd ? "(" + lv.code + " != 0)" : "(" + lv.code + " == 0)") << ") {\n";
+            std::string lcond = isAnd ? ltruth : "!(" + ltruth + ")";
+            block << "if (" << lcond << ") {\n";
             for (const auto& p : rpre) block << "    " << p << "\n";
-            block << "    if (" << (isAnd ? "" : "!(") << rv.code << " != 0" << (isAnd ? "" : ")") << ") { " << tmp << " = " << (isAnd ? 1 : 0) << "; }\n";
+            block << "    " << tmp << " = " << rtruth << ";\n";
             block << "}";
             pre.push_back(block.str());
-            return Val{tmp, bo->getType()};
+            return Val{tmp, bo->getType(), false, bo->getType()};
         }
         // Comma operator
         if (bo->getOpcode() == BO_Comma) {
@@ -1336,14 +1850,16 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 for (const auto& p : rpre) pre.push_back(p);
                 if (isPointerType(lv.qt) && isPointerType(rv.qt)) {
                     if (bo->getOpcode() == BO_Sub) {
-                        return Val{emitPointerDiff(lv, rv, pre, bo->getExprLoc()), bo->getType()};
+                        return Val{emitPointerDiff(lv, rv, pre, bo->getExprLoc()),
+                                   bo->getType(), false, bo->getType()};
                     }
                     error(bo->getExprLoc(), "addition of two pointers is not valid C");
                     return Val{"0", bo->getType()};
                 }
                 Val pv = isPointerType(lv.qt) ? lv : rv;
                 Val iv = isPointerType(lv.qt) ? rv : lv;
-                return Val{emitPointerAdd(pv, iv, bo->getOpcode() == BO_Sub, pre, bo->getExprLoc()), bo->getType()};
+                return Val{emitPointerAdd(pv, iv, bo->getOpcode() == BO_Sub, pre, bo->getExprLoc()),
+                           bo->getType(), false, bo->getType()};
             }
         }
         // Comparisons
@@ -1356,23 +1872,28 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                     std::string zt = zincarType(lv.qt);
                     if (!zt.empty()) {
                         std::string tmp = freshTemp("cmp");
-                        lpre.push_back("let " + tmp + ": " + zt + " = " + lv.code + ";");
+                        lpre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(lv.code) + ";");
                         lv.code = tmp;
                     }
                 }
             }
             for (const auto& p : lpre) pre.push_back(p);
             for (const auto& p : rpre) pre.push_back(p);
-            return Val{emitComparison(bo, lv, rv, pre), bo->getType()};
+            return Val{emitComparison(bo, lv, rv, pre), bo->getType(), false, Ctx->BoolTy};
         }
         // Shifts
         if (bo->getOpcode() == BO_Shl || bo->getOpcode() == BO_Shr) {
             std::vector<std::string> lpre, rpre;
             Val lv = emitExpr(bo->getLHS(), lpre);
             Val rv = emitExpr(bo->getRHS(), rpre);
+            long long rc = 0;
+            if (rpre.empty() && tryEvalPureInt(bo->getRHS(), rc) && rc == 0) {
+                for (const auto& p : lpre) pre.push_back(p);
+                return Val{lv.code, bo->getType(), false, effectiveCodeType(lv)};
+            }
             for (const auto& p : lpre) pre.push_back(p);
             for (const auto& p : rpre) pre.push_back(p);
-            return Val{emitShift(bo, lv, rv, pre), bo->getType()};
+            return Val{emitShift(bo, lv, rv, pre), bo->getType(), false, bo->getType()};
         }
         // Plain arithmetic / bitwise
         {
@@ -1383,13 +1904,56 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 std::string zt = zincarType(lv.qt);
                 if (!zt.empty()) {
                     std::string tmp = freshTemp("op");
-                    lpre.push_back("let " + tmp + ": " + zt + " = " + lv.code + ";");
+                    lpre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(lv.code) + ";");
                     lv.code = tmp;
                 }
             }
+            long long lc = 0, rc = 0;
+            bool lConst = lpre.empty() && tryEvalPureInt(bo->getLHS(), lc);
+            bool rConst = rpre.empty() && tryEvalPureInt(bo->getRHS(), rc);
+            auto keepLeft = [&]() {
+                for (const auto& p : lpre) pre.push_back(p);
+                return Val{lv.code, bo->getType(), false, effectiveCodeType(lv)};
+            };
+            auto keepRight = [&]() {
+                for (const auto& p : rpre) pre.push_back(p);
+                return Val{rv.code, bo->getType(), false, effectiveCodeType(rv)};
+            };
+            BinaryOperatorKind op = bo->getOpcode();
+            IntInfo ti;
+            bool tiOk = intInfo(bo->getType(), ti);
+            if (op == BO_Add) {
+                if (lConst && lc == 0) return keepRight();
+                if (rConst && rc == 0) return keepLeft();
+            } else if (op == BO_Sub) {
+                if (rConst && rc == 0) return keepLeft();
+            } else if (op == BO_Mul) {
+                if (lConst && lc == 1) return keepRight();
+                if (rConst && rc == 1) return keepLeft();
+            } else if (op == BO_Div) {
+                if (rConst && rc == 1) return keepLeft();
+            } else if (op == BO_And && tiOk) {
+                uint64_t mask = ti.bits >= 64 ? ~0ULL : ((1ULL << ti.bits) - 1ULL);
+                if (lConst && ((static_cast<uint64_t>(lc) & mask) == mask)) return keepRight();
+                if (rConst && ((static_cast<uint64_t>(rc) & mask) == mask)) return keepLeft();
+            } else if (op == BO_Or || op == BO_Xor) {
+                if (lConst && lc == 0) return keepRight();
+                if (rConst && rc == 0) return keepLeft();
+            }
+            // In a 64-bit unsigned arithmetic/bitwise operation, a high-bit u64
+            // literal's negative two's-complement spelling already carries all
+            // 64 bits; the sibling u64-typed operand supplies the result type.
+            if (tiOk && ti.bits == 64 && ti.isUnsigned &&
+                (op == BO_Add || op == BO_Sub || op == BO_Mul ||
+                 op == BO_And || op == BO_Or || op == BO_Xor)) {
+                if (isNegativeU64LiteralCode(lv.code) && isU64TypedCode(rv, this))
+                    lv.code = stripWholeTrunc(lv.code, "u64");
+                if (isNegativeU64LiteralCode(rv.code) && isU64TypedCode(lv, this))
+                    rv.code = stripWholeTrunc(rv.code, "u64");
+            }
             for (const auto& p : lpre) pre.push_back(p);
             for (const auto& p : rpre) pre.push_back(p);
-            return Val{emitIntegerBinop(bo, lv, rv, pre), bo->getType()};
+            return Val{emitIntegerBinop(bo, lv, rv, pre), bo->getType(), false, bo->getType()};
         }
     }
     if (auto* co = dyn_cast<ConditionalOperator>(e)) {
@@ -1401,14 +1965,16 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 std::vector<std::string> cp;
                 Val cvv = emitExpr(chosen, cp);
                 for (const auto& p : cp) pre.push_back(p);
-                if (!cvv.noCode && !cvv.code.empty()) pre.push_back(cvv.code + ";");
+                if (!cvv.noCode && !cvv.code.empty())
+                    pre.push_back(normalizeExpression(cvv.code) + ";");
                 return Val{"", crt, true};
             }
             std::vector<std::string> cp;
             Val cvv = emitExpr(chosen, cp);
-            std::string conv = convertTo(cvv, crt, cp, chosen->getExprLoc());
+            QualType cct;
+            std::string conv = convertTo(cvv, crt, cp, chosen->getExprLoc(), &cct);
             for (const auto& p : cp) pre.push_back(p);
-            return Val{conv, crt};
+            return Val{conv, crt, false, cct};
         }
         std::vector<std::string> cpre;
         std::string cond = emitCondition(co->getCond(), cpre);
@@ -1422,10 +1988,12 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             std::ostringstream b;
             b << "if (" << cond << ") {\n";
             for (const auto& p : tp) b << "    " << p << "\n";
-            if (!tv.noCode && !tv.code.empty()) b << "    " << tv.code << ";\n";
+            if (!tv.noCode && !tv.code.empty())
+                b << "    " << normalizeExpression(tv.code) << ";\n";
             b << "} else {\n";
             for (const auto& p : fp) b << "    " << p << "\n";
-            if (!fv.noCode && !fv.code.empty()) b << "    " << fv.code << ";\n";
+            if (!fv.noCode && !fv.code.empty())
+                b << "    " << normalizeExpression(fv.code) << ";\n";
             b << "}";
             pre.push_back(b.str());
             return Val{"", rt, true};
@@ -1443,11 +2011,11 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
         std::ostringstream b;
         b << "if (" << cond << ") {\n";
         for (const auto& p : tp) b << "    " << p << "\n";
-        b << "    " << tmp << " = " << tc << ";\n} else {\n";
+        b << "    " << tmp << " = " << normalizeExpression(tc) << ";\n} else {\n";
         for (const auto& p : fp) b << "    " << p << "\n";
-        b << "    " << tmp << " = " << fc << ";\n}";
+        b << "    " << tmp << " = " << normalizeExpression(fc) << ";\n}";
         pre.push_back(b.str());
-        return Val{tmp, rt};
+        return Val{tmp, rt, false, rt};
     }
     if (auto* ma = dyn_cast<MemberExpr>(e)) {
         Val lv = emitLValue(ma, pre, false);
@@ -1455,7 +2023,7 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             error(ma->getExprLoc(), "using a struct value directly is not supported in v0.1");
             return Val{"0", ma->getType()};
         }
-        return Val{lv.code, ma->getType()};
+        return Val{lv.code, ma->getType(), false, ma->getType()};
     }
     if (auto* ase = dyn_cast<ArraySubscriptExpr>(e)) {
         Val lv = emitLValue(ase, pre, false);
@@ -1463,7 +2031,7 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             error(ase->getExprLoc(), "using a struct value directly is not supported in v0.1");
             return Val{"0", ase->getType()};
         }
-        return Val{lv.code, ase->getType()};
+        return Val{lv.code, ase->getType(), false, ase->getType()};
     }
     if (auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(e)) {
         if (uett->getKind() == UETT_SizeOf || uett->getKind() == UETT_PreferredAlignOf ||
@@ -1484,16 +2052,18 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                     return Val{"0", e->getType()};
                 }
             }
-            return Val{emitBitPattern(static_cast<uint64_t>(cv)), e->getType()};
+            return Val{emitBitPattern(static_cast<uint64_t>(cv)), e->getType(), false, Ctx->LongLongTy};
         }
         error(e->getExprLoc(), "unsupported unary expression trait");
         return Val{"0", e->getType()};
     }
     if (auto* ive = dyn_cast<ImplicitValueInitExpr>(e)) {
         QualType qt = ive->getType();
-        if (qt->isPointerType()) return Val{"0", qt};
+        if (qt->isPointerType()) return Val{"0", qt, false, qt};
         IntInfo ii;
-        if (intInfo(qt, ii)) return Val{ii.isBool ? "false" : "0", qt};
+        if (intInfo(qt, ii))
+            return Val{ii.isBool ? "false" : "0", qt, false,
+                       ii.isBool ? Ctx->BoolTy : Ctx->LongLongTy};
         error(e->getExprLoc(), "zero-initialization of aggregate values is not supported");
         return Val{"0", qt};
     }
@@ -1524,7 +2094,9 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                     }
                     if (initializer) {
                         Val value = emitExpr(initializer, pre);
-                        return Val{convertTo(value, to, pre, literal->getExprLoc()), to};
+                        QualType cct;
+                        std::string conv = convertTo(value, to, pre, literal->getExprLoc(), &cct);
+                        return Val{conv, to, false, cct};
                     }
                 }
             }
@@ -1533,18 +2105,18 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 error(cast->getExprLoc(), "aggregate values are not supported in value position");
                 return Val{"0", to};
             }
-            return Val{lv.code, to};
+            return Val{lv.code, to, false, to};
         }
         if (kind == CK_ArrayToPointerDecay) {
             const Expr* inner = cast->getSubExpr()->IgnoreParenImpCasts();
             if (auto* sl = dyn_cast<StringLiteral>(inner)) {
-                return Val{"ptr(" + emitStringLiteral(sl) + ")", to};
+                return Val{"ptr(" + emitStringLiteral(sl) + ")", to, false, to};
             }
             if (auto* dr = dyn_cast<DeclRefExpr>(inner)) {
                 if (auto* vd = dyn_cast<VarDecl>(dr->getDecl())) {
                     auto it = locals.find(localKey(vd));
                     if (it != locals.end() && it->second.isArray) {
-                        return Val{"ptr(" + it->second.zname + ")", to};
+                        return Val{"ptr(" + it->second.zname + ")", to, false, to};
                     }
                     if (vd->getDeclContext()->isTranslationUnit()) {
                         error(cast->getExprLoc(), "global array decay is not supported");
@@ -1560,7 +2132,7 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             return Val{"0", to};
         }
         if (kind == CK_NullToPointer) {
-            return Val{"0", to};
+            return Val{"0", to, false, to};
         }
         if (kind == CK_IntegralToFloating || kind == CK_FloatingToIntegral || kind == CK_FloatingCast) {
             error(cast->getExprLoc(), "floating-point conversions are not supported by Zincar v0");
@@ -1573,8 +2145,9 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             std::vector<std::string> subPre;
             Val inner = emitExpr(cast->getSubExpr(), subPre);
             for (const auto& p : subPre) pre.push_back(p);
-            std::string code = convertTo(inner, to, pre, cast->getExprLoc());
-            return Val{code, to};
+            QualType cct;
+            std::string code = convertTo(inner, to, pre, cast->getExprLoc(), &cct);
+            return Val{code, to, false, cct};
         }
         if (kind == CK_UncheckedDerivedToBase || kind == CK_DerivedToBase) {
             error(cast->getExprLoc(), "C++ casts are not supported");

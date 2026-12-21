@@ -54,7 +54,7 @@ pub const XXH_unaligned = 1;
 // @see @ref single_shot_example "Single Shot Example" for an example.
 //
 pub fn XXH32(input: *u8, length: u64, seed: u32) u32 {
-    return self::XXH32_endian_align(input, length, seed, (self::XXH_unaligned).trunc_u32());
+    return self::XXH32_endian_align(input, length, seed, self::XXH_unaligned.trunc_u32());
 }
 
 // !
@@ -74,7 +74,7 @@ pub fn XXH32(input: *u8, length: u64, seed: u32) u32 {
 // @see @ref single_shot_example "Single Shot Example" for an example.
 //
 pub fn XXH64(input: *u8, length: u64, seed: u64) u64 {
-    return self::XXH64_endian_align(input, length, seed, (self::XXH_unaligned).trunc_u32());
+    return self::XXH64_endian_align(input, length, seed, self::XXH_unaligned.trunc_u32());
 }
 
 fn XXH_read32(memPtr: *u8) u32 {
@@ -85,7 +85,7 @@ fn XXH_read32(memPtr: *u8) u32 {
 }
 
 fn XXH_swap32(x: u32) u32 {
-    return (((((x << 24) & 0xff000000) | ((x << 8) & 0x00ff0000)) | ((x >> 8) & 0x0000ff00)) | ((x >> 24) & 0x000000ff)).trunc_u32();
+    return (x << 24 & 0xff000000 | x << 8 & 0x00ff0000 | x >> 8 & 0x0000ff00 | x >> 24 & 0x000000ff).trunc_u32();
 }
 
 fn XXH_readLE32(ptr_v: *u8) u32 {
@@ -93,7 +93,7 @@ fn XXH_readLE32(ptr_v: *u8) u32 {
 }
 
 fn XXH_readLE32_align(ptr_v: *u8, align: u32) u32 {
-    if (align == (self::XXH_unaligned).trunc_u32()) {
+    if (align == self::XXH_unaligned.trunc_u32()) {
         return self::XXH_readLE32(ptr_v);
     } else {
         let ptr0: *u32 = ptr_v;
@@ -103,26 +103,26 @@ fn XXH_readLE32_align(ptr_v: *u8, align: u32) u32 {
 
 fn XXH32_round(acc: u32, input: u32) u32 {
     var acc_local: u32 = acc;
-    acc_local = (acc_local + (input * 2246822519)).trunc_u32();
-    acc_local = ((acc_local << 13) | (acc_local >> 19)).trunc_u32();
+    acc_local = (acc_local + input * 2246822519).trunc_u32();
+    acc_local = (acc_local << 13 | acc_local >> 19).trunc_u32();
     acc_local = (acc_local * 2654435761).trunc_u32();
     return acc_local;
 }
 
 fn XXH32_avalanche(hash: u32) u32 {
     var hash_local: u32 = hash;
-    hash_local = (hash_local ^ (hash_local >> 15)).trunc_u32();
+    hash_local = (hash_local ^ hash_local >> 15).trunc_u32();
     hash_local = (hash_local * 2246822519).trunc_u32();
-    hash_local = (hash_local ^ (hash_local >> 13)).trunc_u32();
+    hash_local = (hash_local ^ hash_local >> 13).trunc_u32();
     hash_local = (hash_local * 3266489917).trunc_u32();
-    hash_local = (hash_local ^ (hash_local >> 16)).trunc_u32();
+    hash_local = (hash_local ^ hash_local >> 16).trunc_u32();
     return hash_local;
 }
 
 fn XXH32_initAccs(acc: *u32, seed: u32) {
-    acc[0] = ((seed + 2654435761) + 2246822519).trunc_u32();
+    acc[0] = (seed + 2654435761 + 2246822519).trunc_u32();
     acc[1] = (seed + 2246822519).trunc_u32();
-    acc[2] = (seed + 0).trunc_u32();
+    acc[2] = seed;
     acc[3] = (seed - 2654435761).trunc_u32();
 }
 
@@ -144,7 +144,7 @@ fn XXH32_consumeLong(acc: *u32, input: *u8, len_v: u64, align: u32) *u8 {
             input_local = input_local + 4;
             a3 = self::XXH32_round(a3, self::XXH_readLE32_align(input_local, align));
             input_local = input_local + 4;
-            if ((input_local < limit) == 0) { break; }
+            if (!(input_local < limit)) { break; }
         }
         acc[0] = a0;
         acc[1] = a1;
@@ -160,7 +160,7 @@ fn XXH32_mergeAccs(acc: *u32) u32 {
         var a1: u32 = acc[1];
         var a2: u32 = acc[2];
         var a3: u32 = acc[3];
-        return (((((a0 << 1) | (a0 >> 31)) + ((a1 << 7) | (a1 >> 25))) + ((a2 << 12) | (a2 >> 20))) + ((a3 << 18) | (a3 >> 14))).trunc_u32();
+        return ((a0 << 1 | a0 >> 31) + (a1 << 7 | a1 >> 25) + (a2 << 12 | a2 >> 20) + (a3 << 18 | a3 >> 14)).trunc_u32();
     }
 }
 
@@ -168,29 +168,21 @@ fn XXH32_finalize(hash: u32, ptr_v: *u8, len_v: u64, align: u32) u32 {
     var hash_local: u32 = hash;
     var ptr_v_local: *u8 = ptr_v;
     var len_v_local: u64 = len_v;
-    {
-        len_v_local = len_v_local & 15;
-        while (len_v_local >= 4) {
-            while (1) {
-                hash_local = (hash_local + (self::XXH_readLE32_align(ptr_v_local, align) * 3266489917)).trunc_u32();
-                ptr_v_local = ptr_v_local + 4;
-                hash_local = (((hash_local << 17) | (hash_local >> 15)) * 668265263).trunc_u32();
-                if (((0 != 0)) == 0) { break; }
-            }
-            len_v_local = len_v_local - 4;
-        }
-        while (len_v_local > 0) {
-            while (1) {
-                let old0: *u8 = ptr_v_local;
-                ptr_v_local = old0 + 1;
-                hash_local = (hash_local + (old0[0] * 374761393)).trunc_u32();
-                hash_local = (((hash_local << 11) | (hash_local >> 21)) * 2654435761).trunc_u32();
-                if (((0 != 0)) == 0) { break; }
-            }
-            len_v_local = len_v_local - 1;
-        }
-        return self::XXH32_avalanche(hash_local);
+    len_v_local = len_v_local & 15;
+    while (len_v_local >= 4) {
+        hash_local = (hash_local + self::XXH_readLE32_align(ptr_v_local, align) * 3266489917).trunc_u32();
+        ptr_v_local = ptr_v_local + 4;
+        hash_local = ((hash_local << 17 | hash_local >> 15) * 668265263).trunc_u32();
+        len_v_local = len_v_local - 4;
     }
+    while (len_v_local > 0) {
+        let old0: *u8 = ptr_v_local;
+        ptr_v_local = old0 + 1;
+        hash_local = (hash_local + old0[0] * 374761393).trunc_u32();
+        hash_local = ((hash_local << 11 | hash_local >> 21) * 2654435761).trunc_u32();
+        len_v_local = len_v_local - 1;
+    }
+    return self::XXH32_avalanche(hash_local);
 }
 
 fn XXH32_endian_align(input: *u8, len_v: u64, seed: u32, align: u32) u32 {
@@ -216,7 +208,7 @@ fn XXH_read64(memPtr: *u8) u64 {
 }
 
 fn XXH_swap64(x: u64) u64 {
-    return ((((((((x << 56) & (0 - 72057594037927936).trunc_u64()) | ((x << 40) & 0x00ff000000000000)) | ((x << 24) & 0x0000ff0000000000)) | ((x << 8) & 0x000000ff00000000)) | (((x >> 8) & 72057594037927935) & 0x00000000ff000000)) | (((x >> 24) & 1099511627775) & 0x0000000000ff0000)) | (((x >> 40) & 16777215) & 0x000000000000ff00)) | (((x >> 56) & 255) & 0x00000000000000ff);
+    return x << 56 & -72057594037927936 | x << 40 & 0x00ff000000000000 | x << 24 & 0x0000ff0000000000 | x << 8 & 0x000000ff00000000 | ushr64(x, 8) & 0x00000000ff000000 | ushr64(x, 24) & 0x0000000000ff0000 | ushr64(x, 40) & 0x000000000000ff00 | ushr64(x, 56) & 0x00000000000000ff;
 }
 
 fn XXH_readLE64(ptr_v: *u8) u64 {
@@ -224,7 +216,7 @@ fn XXH_readLE64(ptr_v: *u8) u64 {
 }
 
 fn XXH_readLE64_align(ptr_v: *u8, align: u32) u64 {
-    if (align == (self::XXH_unaligned).trunc_u32()) {
+    if (align == self::XXH_unaligned.trunc_u32()) {
         return self::XXH_readLE64(ptr_v);
     } else {
         let ptr0: *u64 = ptr_v;
@@ -234,9 +226,9 @@ fn XXH_readLE64_align(ptr_v: *u8, align: u32) u64 {
 
 fn XXH64_round(acc: u64, input: u64) u64 {
     var acc_local: u64 = acc;
-    acc_local = acc_local + (input * (0 - 4417276706812531889).trunc_u64());
-    acc_local = (acc_local << 31) | ((acc_local >> 33) & 2147483647);
-    acc_local = acc_local * (0 - 7046029288634856825).trunc_u64();
+    acc_local = acc_local + input * (-4417276706812531889);
+    acc_local = acc_local << 31 | ushr64(acc_local, 33);
+    acc_local = acc_local * (-7046029288634856825);
     return acc_local;
 }
 
@@ -245,25 +237,25 @@ fn XXH64_mergeRound(acc: u64, val: u64) u64 {
     var val_local: u64 = val;
     val_local = self::XXH64_round(0, val_local);
     acc_local = acc_local ^ val_local;
-    acc_local = (acc_local * (0 - 7046029288634856825).trunc_u64()) + (0 - 8796714831421723037).trunc_u64();
+    acc_local = acc_local * (-7046029288634856825) - 8796714831421723037;
     return acc_local;
 }
 
 fn XXH64_avalanche(hash: u64) u64 {
     var hash_local: u64 = hash;
-    hash_local = hash_local ^ ((hash_local >> 33) & 2147483647);
-    hash_local = hash_local * (0 - 4417276706812531889).trunc_u64();
-    hash_local = hash_local ^ ((hash_local >> 29) & 34359738367);
+    hash_local = hash_local ^ ushr64(hash_local, 33);
+    hash_local = hash_local * (-4417276706812531889);
+    hash_local = hash_local ^ ushr64(hash_local, 29);
     hash_local = hash_local * 1609587929392839161;
-    hash_local = hash_local ^ ((hash_local >> 32) & 4294967295);
+    hash_local = hash_local ^ ushr64(hash_local, 32);
     return hash_local;
 }
 
 fn XXH64_initAccs(acc: *u64, seed: u64) {
-    acc[0] = (seed + (0 - 7046029288634856825).trunc_u64()) + (0 - 4417276706812531889).trunc_u64();
-    acc[1] = seed + (0 - 4417276706812531889).trunc_u64();
-    acc[2] = seed + 0;
-    acc[3] = seed - (0 - 7046029288634856825).trunc_u64();
+    acc[0] = seed - 7046029288634856825 - 4417276706812531889;
+    acc[1] = seed - 4417276706812531889;
+    acc[2] = seed;
+    acc[3] = seed + 7046029288634856825;
 }
 
 fn XXH64_consumeLong(acc: *u64, input: *u8, len_v: u64, align: u32) *u8 {
@@ -284,7 +276,7 @@ fn XXH64_consumeLong(acc: *u64, input: *u8, len_v: u64, align: u32) *u8 {
             input_local = input_local + 8;
             a3 = self::XXH64_round(a3, self::XXH_readLE64_align(input_local, align));
             input_local = input_local + 8;
-            if ((input_local < limit) == 0) { break; }
+            if (!(input_local < limit)) { break; }
         }
         acc[0] = a0;
         acc[1] = a1;
@@ -296,13 +288,11 @@ fn XXH64_consumeLong(acc: *u64, input: *u8, len_v: u64, align: u32) *u8 {
 
 fn XXH64_mergeAccs(acc: *u64) u64 {
     {
-        var h64: u64 = ((((acc[0] << 1) | ((acc[0] >> 63) & 1)) + ((acc[1] << 7) | ((acc[1] >> 57) & 127))) + ((acc[2] << 12) | ((acc[2] >> 52) & 4095))) + ((acc[3] << 18) | ((acc[3] >> 46) & 262143));
-        {
-            h64 = self::XXH64_mergeRound(h64, acc[0]);
-            h64 = self::XXH64_mergeRound(h64, acc[1]);
-            h64 = self::XXH64_mergeRound(h64, acc[2]);
-            h64 = self::XXH64_mergeRound(h64, acc[3]);
-        }
+        var h64: u64 = (acc[0] << 1 | ushr64(acc[0], 63)) + (acc[1] << 7 | ushr64(acc[1], 57)) + (acc[2] << 12 | ushr64(acc[2], 52)) + (acc[3] << 18 | ushr64(acc[3], 46));
+        h64 = self::XXH64_mergeRound(h64, acc[0]);
+        h64 = self::XXH64_mergeRound(h64, acc[1]);
+        h64 = self::XXH64_mergeRound(h64, acc[2]);
+        h64 = self::XXH64_mergeRound(h64, acc[3]);
         return h64;
     }
 }
@@ -316,20 +306,20 @@ fn XXH64_finalize(hash: u64, ptr_v: *u8, len_v: u64, align: u32) u64 {
         var k1: u64 = self::XXH64_round(0, self::XXH_readLE64_align(ptr_v_local, align));
         ptr_v_local = ptr_v_local + 8;
         hash_local = hash_local ^ k1;
-        hash_local = (((hash_local << 27) | ((hash_local >> 37) & 134217727)) * (0 - 7046029288634856825).trunc_u64()) + (0 - 8796714831421723037).trunc_u64();
+        hash_local = (hash_local << 27 | ushr64(hash_local, 37)) * (-7046029288634856825) - 8796714831421723037;
         len_v_local = len_v_local - 8;
     }
     if (len_v_local >= 4) {
-        hash_local = hash_local ^ ((self::XXH_readLE32_align(ptr_v_local, align)).trunc_u64() * (0 - 7046029288634856825).trunc_u64());
+        hash_local = hash_local ^ self::XXH_readLE32_align(ptr_v_local, align).trunc_u64() * (-7046029288634856825);
         ptr_v_local = ptr_v_local + 4;
-        hash_local = (((hash_local << 23) | ((hash_local >> 41) & 8388607)) * (0 - 4417276706812531889).trunc_u64()) + 1609587929392839161;
+        hash_local = (hash_local << 23 | ushr64(hash_local, 41)) * (-4417276706812531889) + 1609587929392839161;
         len_v_local = len_v_local - 4;
     }
     while (len_v_local > 0) {
         let old0: *u8 = ptr_v_local;
         ptr_v_local = old0 + 1;
-        hash_local = hash_local ^ ((old0[0]).trunc_u64() * 2870177450012600261);
-        hash_local = ((hash_local << 11) | ((hash_local >> 53) & 2047)) * (0 - 7046029288634856825).trunc_u64();
+        hash_local = hash_local ^ old0[0].trunc_u64() * 2870177450012600261;
+        hash_local = (hash_local << 11 | ushr64(hash_local, 53)) * (-7046029288634856825);
         len_v_local = len_v_local - 1;
     }
     return self::XXH64_avalanche(hash_local);

@@ -221,7 +221,7 @@ bool Translator::isProjectLoc(const SourceLocation& loc) const {
     if (!fe) return false;
     llvm::StringRef name = fe->getName();
     if (name.empty() || name[0] == '<') return false;
-    if (name.startswith("/usr/") && !name.contains("zincar")) {
+    if (name.starts_with("/usr/") && !name.contains("zincar")) {
         // System headers are normally marked already; this catches resource
         // headers that were not marked as system by a hand-written argument list.
         return false;
@@ -1125,7 +1125,10 @@ void Translator::emitStructsAndConsts(std::ostringstream& out) {
             } else {
                 llvm::APInt v = er.Val.getInt().extOrTrunc(info.bits);
                 if (info.isUnsigned) v = v.zext(64); else v = v.sext(64);
-                lit = emitBitPattern(static_cast<uint64_t>(v.getZExtValue()));
+                uint64_t raw = static_cast<uint64_t>(v.getZExtValue());
+                lit = emitBitPattern(raw);
+                if (info.isUnsigned && info.bits == 64 && raw > static_cast<uint64_t>(INT64_MAX))
+                    lit = "(" + lit + ").trunc_u64()";
             }
         } else {
             lit = "0";
@@ -1231,7 +1234,7 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
                 Val v = emitExpr(ei, p);
                 std::string conv = convertTo(v, elem, p, ei->getExprLoc());
                 for (const auto& ps : p) out << ind << ps << "\n";
-                out << ind << info.zname << "[" << i << "] = " << stripWholeParens(conv) << ";\n";
+                out << ind << info.zname << "[" << i << "] = " << normalizeExpression(conv) << ";\n";
             }
             return;
         }
@@ -1262,7 +1265,7 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
                     Val v = emitExpr(fe, p);
                     std::string conv = convertTo(v, fd->getType(), p, fe->getExprLoc());
                     for (const auto& ps : p) out << ind << ps << "\n";
-                    out << ind << info.zname << "." << fieldName(fd) << " = " << stripWholeParens(conv) << ";\n";
+                    out << ind << info.zname << "." << fieldName(fd) << " = " << normalizeExpression(conv) << ";\n";
                 }
             } else {
                 errorAtDecl(vd, "struct copy initialization is not supported in v0.1; initialize fields explicitly");
@@ -1282,7 +1285,7 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
     std::string initCode = (ptr || !ii.isBool) ? "0" : "false";
     if (hasInit) {
         Val v = emitExpr(init, pre);
-        initCode = stripWholeParens(convertTo(v, vd->getType(), pre, vd->getLocation()));
+        initCode = normalizeExpression(convertTo(v, vd->getType(), pre, vd->getLocation()));
         for (const auto& ps : pre) out << ind << ps << "\n";
     }
     if (info.addressTaken) {
@@ -1318,7 +1321,8 @@ SourceWriter::Assignment Translator::lowerAssignmentStatement(const BinaryOperat
     const Expr* rhs = bo->getRHS();
     Val target = emitLValue(lhs, pre, hasSideEffects(rhs));
     Val value = emitExpr(rhs, pre);
-    return {target.code, stripWholeParens(convertTo(value, lhs->getType(), pre, rhs->getExprLoc()))};
+    return {normalizeExpression(target.code),
+            normalizeExpression(convertTo(value, lhs->getType(), pre, rhs->getExprLoc()))};
 }
 
 void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream& out) {
@@ -1394,13 +1398,18 @@ void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream&
     if (v.noCode || v.code.empty()) return;
     // Null statement expressions need no code generation.
     if (isa<NullStmt>(e)) return;
-    out << ind << v.code << ";\n";
+    out << ind << normalizeExpression(v.code) << ";\n";
 }
 
 void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
     if (!s) return;
     const std::string ind = indent(depth);
     if (auto* cs = dyn_cast<CompoundStmt>(s)) {
+        bool any = false;
+        for (const Stmt* ch : cs->body()) {
+            if (!isa<NullStmt>(ch)) { any = true; break; }
+        }
+        if (!any) return;
         // Blocks are emitted without extra nested braces when they are already
         // introduced by a control construct; emitStmt is always called for an
         // explicit statement block here.
@@ -1420,15 +1429,27 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
         std::string conv = convertTo(v, rqt, pre, rs->getRetValue()->getExprLoc());
         for (const auto& p : pre) out << p << "\n";
         if (v.noCode) { out << ind << "return;\n"; return; }
-        out << ind << "return " << stripWholeParens(conv) << ";\n";
+        out << ind << "return " << normalizeExpression(conv) << ";\n";
         return;
     }
     if (auto* is = dyn_cast<IfStmt>(s)) {
         const Expr* cond = is->getCond();
         long long cv = 0;
-        if (tryEvalInt(cond, cv) && !hasSideEffects(cond)) {
+        if (tryEvalPureInt(cond, cv)) {
             const Stmt* chosen = cv != 0 ? is->getThen() : is->getElse();
-            if (chosen) emitStmt(chosen, depth, out);
+            if (chosen) {
+                bool flattened = false;
+                if (auto* block = dyn_cast<CompoundStmt>(chosen)) {
+                    bool hasDirectDecl = false;
+                    for (const Stmt* ch : block->body())
+                        if (isa<DeclStmt>(ch)) { hasDirectDecl = true; break; }
+                    if (!hasDirectDecl) {
+                        for (const Stmt* ch : block->body()) emitStmt(ch, depth, out);
+                        flattened = true;
+                    }
+                }
+                if (!flattened) emitStmt(chosen, depth, out);
+            }
             return;
         }
         // An assertion lowered to __builtin_assume has no runtime statement;
@@ -1499,9 +1520,16 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
             return test;
         };
         if (auto* ws = dyn_cast<WhileStmt>(s)) {
-            auto test = lowerTest(ws->getCond());
+            long long wc = 0;
+            bool wconst = tryEvalPureInt(ws->getCond(), wc);
+            if (wconst && wc == 0) return;
             loopStack.push_back({ws, nullptr, false});
-            writer.preTestLoop(depth, test, [&](int inner) { emitBody(ws->getBody(), inner); });
+            if (wconst) {
+                writer.whileLoop(depth, "1", [&](int inner) { emitBody(ws->getBody(), inner); });
+            } else {
+                auto test = lowerTest(ws->getCond());
+                writer.preTestLoop(depth, test, [&](int inner) { emitBody(ws->getBody(), inner); });
+            }
             loopStack.pop_back();
             return;
         }
@@ -1517,9 +1545,55 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
                 }
                 return false;
             };
+            std::function<bool(const Stmt*)> hasLoopBreak = [&](const Stmt* st) -> bool {
+                if (!st) return false;
+                if (isa<BreakStmt>(st)) return true;
+                if (isa<WhileStmt>(st) || isa<ForStmt>(st) || isa<DoStmt>(st) ||
+                    isa<SwitchStmt>(st)) return false;
+                for (const Stmt* ch : st->children()) {
+                    if (hasLoopBreak(ch)) return true;
+                }
+                return false;
+            };
+            long long dc = 0;
+            bool dconst = tryEvalPureInt(ds->getCond(), dc);
+            bool hasCont = hasLoopContinue(ds->getBody());
+            bool hasBrk = hasLoopBreak(ds->getBody());
             loopStack.push_back({ds, nullptr, false});
             using PreludePrefix = SourceWriter::PreludePrefix;
-            if (!hasLoopContinue(ds->getBody())) {
+            if (dconst && dc == 0 && !hasCont && !hasBrk) {
+                // do { body } while (0): run the body once. Keep the block when
+                // it declares locals so their scope is preserved.
+                if (auto* block = dyn_cast<CompoundStmt>(ds->getBody())) {
+                    bool hasDirectDecl = false;
+                    for (const Stmt* ch : block->body())
+                        if (isa<DeclStmt>(ch)) { hasDirectDecl = true; break; }
+                    if (hasDirectDecl) {
+                        emitStmt(block, depth, out);
+                    } else {
+                        for (const Stmt* ch : block->body()) emitStmt(ch, depth, out);
+                    }
+                } else {
+                    emitStmt(ds->getBody(), depth, out);
+                }
+            } else if (dconst && dc != 0) {
+                writer.whileLoop(depth, "1", [&](int inner) { emitBody(ds->getBody(), inner); });
+            } else if (dconst && dc == 0 && !hasCont) {
+                writer.whileLoop(depth, "1", [&](int inner) {
+                    emitBody(ds->getBody(), inner);
+                    out << indent(inner) << "break;\n";
+                });
+            } else if (dconst && dc == 0) {
+                std::string flag = freshTemp("first");
+                writer.declareFirstIteration(depth, flag);
+                writer.whileLoop(depth, "1", [&](int inner) {
+                    writer.ifZero(inner, flag, [&](int guard) {
+                        out << indent(guard) << "break;\n";
+                    });
+                    writer.clearFirstIteration(inner, flag);
+                    emitBody(ds->getBody(), inner);
+                });
+            } else if (!hasCont) {
                 writer.whileLoop(depth, "1", [&](int inner) {
                     emitBody(ds->getBody(), inner);
                     writer.breakUnless(inner, lowerTest(ds->getCond()), PreludePrefix::Indent);
@@ -1542,6 +1616,21 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
         const Stmt* init = fs->getInit();
         const Expr* condition = fs->getCond();
         const Expr* update = fs->getInc();
+        long long fcount = 0;
+        bool fconst = condition && tryEvalPureInt(condition, fcount);
+        bool condAlwaysTrue = fconst && fcount != 0;
+        if (fconst && fcount == 0) {
+            if (init) {
+                if (isa<DeclStmt>(init)) {
+                    out << ind << "{\n";
+                    emitStmt(init, depth + 1, out);
+                    out << ind << "}\n";
+                } else {
+                    emitStmt(init, depth, out);
+                }
+            }
+            return;
+        }
 
         // Only header forms with one ordinary local declaration/store can
         // stay a for, and none may require separate preparatory statements.
@@ -1602,11 +1691,12 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
                 Val val = emitExpr(counter->getInit(), initializerPrelude);
                 initializer = SourceWriter::Variable{locals.at(localKey(counter)).zname,
                     zincarType(counter->getType()),
-                    convertTo(val, counter->getType(), initializerPrelude, counter->getLocation())};
+                    normalizeExpression(convertTo(val, counter->getType(), initializerPrelude, counter->getLocation()))};
             } else if (initStore) {
                 initializer = lowerAssignmentStatement(initStore, initializerPrelude);
             }
             auto test = lowerTest(condition);
+            if (condAlwaysTrue) { test.condition = "1"; test.prelude.clear(); }
             SourceWriter::Assignment assignment;
             std::vector<std::string> updatePrelude;
             if (simpleUpdate) emitIncDec(simpleUpdate, updatePrelude, true, &assignment);
@@ -1616,7 +1706,7 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
                 // a second update in ContinueStmt would change C behavior.
                 loopStack.push_back({fs, nullptr, false});
                 writer.forLoop(depth, initializer,
-                               condition ? std::string_view(test.condition) : std::string_view{},
+                               (condition && !condAlwaysTrue) ? std::string_view(test.condition) : std::string_view{},
                                update ? &assignment : nullptr,
                                [&](int inner) { emitBody(fs->getBody(), inner); });
                 loopStack.pop_back();
@@ -1642,6 +1732,7 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
         int loopDepth = depth + 1;
         if (init) emitStmt(init, loopDepth, out);
         auto test = lowerTest(condition);
+        if (condAlwaysTrue) { test.condition = "1"; test.prelude.clear(); }
         emitFallback(test, loopDepth);
         out << ind << "}\n";
         return;
@@ -1654,7 +1745,7 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
         // signed int: converting an unsigned 32-bit subject to int changes the
         // value of cases >= 2^31 and makes them fail to match.
         QualType condType = ss->getCond()->getType();
-        std::string subj = convertTo(sv, condType, pre, ss->getCond()->getExprLoc());
+        std::string subj = normalizeExpression(convertTo(sv, condType, pre, ss->getCond()->getExprLoc()));
         for (const auto& p : pre) out << p << "\n";
         struct CaseGroup {
             std::vector<const SwitchCase*> labels;
