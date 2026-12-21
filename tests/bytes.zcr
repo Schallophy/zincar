@@ -1,0 +1,59 @@
+// bytes.zcr — checked length-carrying byte-view helpers (use bytes).
+include "lib/suite.zcr";
+use bytes;
+
+fn bt(st, desc, ok) i64 {
+    if (ok != 0) { tst_ok(st, desc); } else { tst_bad(st, desc); }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let st = alloc(16);
+    tst_reset(st);
+
+    tst_out("[1/2] equality, order, prefix/suffix and scans\n");
+    bt(st, "equal", bytes::equal("abc", "abc") && !bytes::equal("abc", "abd"));
+    bt(st, "compare", bytes::compare("abc", "abd") == -1 && bytes::compare("b", "ab") == 1 &&
+                      bytes::compare("x", "x") == 0 && bytes::compare("", "") == 0);
+    bt(st, "prefix", bytes::starts_with("hello", "he") && bytes::starts_with("a", "") &&
+                     !bytes::starts_with("he", "hello"));
+    bt(st, "suffix", bytes::ends_with("hello", "lo") && bytes::ends_with("x", "") &&
+                     !bytes::ends_with("lo", "hello"));
+    bt(st, "find byte", bytes::find_byte("a.b.c", 46) == 1 &&
+                       bytes::find_byte_from("a.b.c", 2, 46) == 3 &&
+                       bytes::rfind_byte("a.b.c", 46) == 3 &&
+                       bytes::find_byte_from("abc", -1, 46) == -1);
+    bt(st, "find bytes", bytes::find("abcabc", "bc") == 1 &&
+                        bytes::find_from("abcabc", 2, "bc") == 4 &&
+                        bytes::find("abc", "") == 0 && bytes::find("", "x") == -1 &&
+                        bytes::find("abc", "abcd") == -1);
+    bt(st, "trim offsets", bytes::trim_left("aaab", 97) == 3 &&
+                          bytes::trim_right("baaa", 97) == 1 &&
+                          bytes::trim_ascii_left(" \t\nx") == 3 &&
+                          bytes::trim_ascii_right("x\r\n ") == 1);
+
+    tst_out("[2/2] quoted emission and NUL-terminated copy\n");
+    let sample: []u8 = "a\"\\\n\x01\x7f\xff";
+    bt(st, "quoted length", bytes::quoted_len(sample) == 21);
+    var out: [32]u8 = [];
+    let w = bytes::quote_into(view_mut(out), sample);
+    bt(st, "quoted width", w == 21);
+    bt(st, "quoted bytes", out[0] == 34 && out[1] == 97 && out[2] == 92 && out[3] == 34 &&
+                           out[20] == 34);
+    var guarded: [4]u8 = [7, 7, 7, 7];
+    bt(st, "quoted rejects short destination",
+       bytes::quote_into(view_mut(guarded)[0..2], "a") == -34 &&
+       guarded[0] == 7 && guarded[1] == 7);
+    bt(st, "quoted empty", bytes::quoted_len("") == 2 &&
+       bytes::quote_into(view_mut(guarded), "") == 2 &&
+       guarded[0] == 34 && guarded[1] == 34);
+
+    var s: [4]u8 = [];
+    bt(st, "to_str rejects without NUL room",
+       bytes::to_str(view_mut(s)[0..2], "ab") == -34 && s[0] == 0);
+    bt(st, "to_str copies and terminates",
+       bytes::to_str(view_mut(s), "ab") == 2 && s[0] == 97 && s[1] == 98 && s[2] == 0);
+    bt(st, "to_str empty", bytes::to_str(view_mut(s), "") == 0 && s[0] == 0);
+
+    return tst_summary(st, "BYTES");
+}

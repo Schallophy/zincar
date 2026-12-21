@@ -27,7 +27,13 @@ that validates, joins and writes command-line arguments.
   integer literal in `text(limit)` instead supplies a capacity ceiling.
 - `text_len(name)` counts **bytes**, not Unicode scalar values or display
   characters. Embedded NUL is a byte, not an end marker. A literal, byte
-  slice, byte array, or scoped byte view can be appended.
+  slice, byte array, or scoped byte view can be appended. A direct f-string
+  `text_append(name, f"...")` appends all decoded literal bytes and formatted
+  placeholders from §3.29; builder literal segments preserve embedded NUL,
+  while `str` placeholders contribute the bytes before their first NUL. No
+  `std.io` import is required for integer, `bool`, or `str` placeholders;
+  `f32`/`f64` placeholders use the internal format providers supplied by
+  `use std.io` (or explicitly loaded format modules).
 - `text_append(name, segment)` returns 0 on success, `-84` for malformed
   UTF-8, `-34` if capacity would exceed the limit, or the allocator's error.
   Each segment must be independently valid: truncated multibyte characters
@@ -35,6 +41,15 @@ that validates, joins and writes command-line arguments.
   no visible effect on existing data or length. Validation is complete
   before appending. Appending copies the input once into the owner; growth
   can also copy the previous contents into a new allocation.
+  A formatted append follows the same status order and atomicity: all
+  placeholders are evaluated once left to right while the owner is borrowed
+  (the owner cannot be accessed from a placeholder), every literal and `str`
+  segment is independently validated first (`-84`), then overflow/limit
+  (`-34`) and allocation are checked before one reserve/commit; no partial
+  prefix is published, contents/length (and capacity on failed reserve) stay
+  unchanged on failure, and an all-empty append returns 0 without mutation.
+  Formatting uses stack scratch and copies directly into the owner with no
+  intermediate heap string.
 - `text_view(name)` lends initialized bytes to a `scoped []u8` parameter
   without copying or allocating. The view cannot escape or overlap a mutation
   of the same owner. The raw byte mutation and release operations do not

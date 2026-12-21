@@ -26,10 +26,19 @@ being evaluated, its remaining arguments cannot access the same owner.
 
 - `bytes_len(buffer)` returns the logical byte count.
 - `bytes_reserve(buffer, capacity)` grows if needed without changing length
-  or data. `bytes_append(buffer, src)` appends the entire byte slice or array.
-  These return zero on success, `-34` for negative/overflow/over-limit counts,
-  or the negative allocator error. Reported failure leaves existing contents,
-  length and capacity unchanged. Reserve may retain existing capacity.
+  or data. `bytes_append(buffer, src)` appends the entire byte slice or array,
+  or the complete decoded literal and formatted segments of a direct f-string
+  `bytes_append(buffer, f"...")`. A formatted append evaluates its placeholders
+  once left to right while the owner is borrowed (placeholders cannot access the
+  same owner), accepts the f-string types in §3.29, and formats directly into
+  the reserved storage without an intermediate heap string. Literal segments
+  preserve embedded NUL and arbitrary bytes; `str` placeholders contribute the
+  bytes before their first NUL. These operations return zero on success, `-34`
+  for negative/overflow/over-limit counts, or the negative allocator error.
+  Reported failure leaves existing contents, length and capacity unchanged; a
+  formatted append validates and measures everything before one reserve/commit,
+  so it never leaves a partial formatted prefix. An empty formatted append
+  returns zero without changing the owner, even at its capacity ceiling.
 - `bytes_read(buffer, i)` returns the byte (0–255); `bytes_write(buffer, i, v)`
   returns zero on success. Invalid index/value returns `-34` and does not write.
 - `bytes_copy_to(buffer, out)` copies into a writable slice and returns the
