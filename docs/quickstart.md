@@ -83,6 +83,10 @@ installed JIT tools when upgrading.
 Default and explicit checked builds share cache entries; neither reuses
 an unchecked entry. New code should use checked APIs and keep `unsafe`
 scopes small. Prefer `--raw` only when deliberately running legacy code.
+For the precise boundary of checked guarantees (bounds traps, the raw
+boundary, frame/view provenance, owners and scoped borrows, library handle
+validation, and what remains convention) see the
+[memory-safety guarantee boundary](../spec/memory-safety.md).
 
 ## Values, views, and errors
 

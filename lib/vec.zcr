@@ -22,23 +22,27 @@ fn vec_new(r: []mut u8, cap: i64) []mut u8 {
     return blk;
 }
 
-fn vec_len(v: []mut u8) i64 {
-    if (len(v) < VEC_HDR) {
-        return region_fail_i64();
-    }
+fn vec_ok(v: []mut u8) i64 {
+    if (len(v) < VEC_HDR) { return 0; }
+    var n = 0;
+    var cap = 0;
     unsafe {
-        return get64(ptr(v));
+        n = get64(ptr(v));
+        cap = get64(ptr(v) + 8);
     }
+    if (n < 0 || cap < 1 || cap > (len(v) - VEC_HDR) / 8 || n > cap) { return 0; }
+    return 1;
+}
+
+fn vec_len(v: []mut u8) i64 {
+    if (vec_ok(v) == 0) { return region_fail_i64(); }
+    unsafe { return get64(ptr(v)); }
     return 0;
 }
 
 fn vec_capacity(v: []mut u8) i64 {
-    if (len(v) < VEC_HDR) {
-        return region_fail_i64();
-    }
-    unsafe {
-        return get64(ptr(v) + 8);
-    }
+    if (vec_ok(v) == 0) { return region_fail_i64(); }
+    unsafe { return get64(ptr(v) + 8); }
     return 0;
 }
 
@@ -111,7 +115,7 @@ fn vec_last(v: []mut u8) i64 {
 }
 
 fn vec_clear(v: []mut u8) {
-    if (len(v) < VEC_HDR) {
+    if (vec_ok(v) == 0) {
         let z = region_fail_i64();
         return;
     }

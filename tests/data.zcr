@@ -10,6 +10,7 @@ include "../lib/strbuf.zcr";
 include "../lib/map.zcr";
 include "../lib/vec.zcr";
 include "../lib/path.zcr";
+include "../lib/writer.zcr";
 
 const BUF = 262144;
 
@@ -31,6 +32,100 @@ fn dt_num(st, desc, got, want) i64 {
     return 0;
 }
 
+
+// Corrupt-handle operations must terminate through the library trap, not
+// read or write outside the caller-owned block.
+fn dt_trap_case(k) i64 {
+    if (k == 0) {
+        var raw: [64]u8 = [];
+        let r = region_init(view_mut(raw));
+        r[8] = 255;
+        return region_used(r);
+    }
+    if (k == 1) {
+        var raw: [64]u8 = [];
+        let r = region_init(view_mut(raw));
+        var i = 0;
+        while (i < 8) { r[i] = 255; i = i + 1; }
+        return region_remaining(r);
+    }
+    if (k == 2) {
+        var raw: [128]u8 = [];
+        let r = region_init(view_mut(raw));
+        let v = vec_new(r, 4);
+        v[8] = 255;
+        return vec_len(v);
+    }
+    if (k == 3) {
+        var raw: [128]u8 = [];
+        let r = region_init(view_mut(raw));
+        let v = vec_new(r, 4);
+        v[0] = 9;
+        vec_clear(v);
+        return 0;
+    }
+    if (k == 4) {
+        var raw: [256]u8 = [];
+        let r = region_init(view_mut(raw));
+        let m = map_new(r, 4);
+        var i = 0;
+        while (i < 7) { m[8 + i] = 255; i = i + 1; }
+        m[15] = 127;
+        m[16] = 1;
+        return map_len(m);
+    }
+    if (k == 5) {
+        var raw: [256]u8 = [];
+        let r = region_init(view_mut(raw));
+        let m = map_new(r, 4);
+        map_put(m, "a", 1);
+        var i = 0;
+        while (i < 32) { m[32 + i] = 255; i = i + 1; }
+        return map_get(m, "a", 0);
+    }
+    if (k == 6) {
+        var raw: [64]u8 = [];
+        let r = region_init(view_mut(raw));
+        let b = strbuf_new(r, 16);
+        strbuf_append(b, "hi");
+        b[STRBUF_HDR + 2] = 65;
+        let s = strbuf_finish(b);
+        if (s == 0) { return 0; }
+        return len(s);
+    }
+    if (k == 7) {
+        var raw: [80]u8 = [];
+        let w = view_mut(raw);
+        wr_init(w, 1);
+        wr_bytes(w, w[24..26]);
+        return 0;
+    }
+    if (k == 8) {
+        var raw: [32]u8 = [];
+        let d = view_mut(raw);
+        let p = path_join(d, "ab", "cd");
+        let q = path_join(d, p, "x");
+        if (q == 0) { return 0; }
+        return len(q);
+    }
+    return 0;
+}
+
+fn dt_trapped(k) i64 {
+    let pid = zcr_fork();
+    if (pid == 0) {
+        let fd = sys_open("/dev/null", 1);
+        if (fd >= 0) {
+            sys_dup2(fd, 1);
+            sys_dup2(fd, 2);
+            if (fd > 2) { sys_close(fd); }
+        }
+        dt_trap_case(k);
+        sys_exit(0);
+    }
+    return tst_wait(pid);
+}
+
 fn main(hp, sp) i64 {
     let st = alloc(16);
     tst_reset(st);
@@ -40,7 +135,7 @@ fn main(hp, sp) i64 {
     let r = view_mut(r_storage);
     region_init(r);
 
-    tst_out("[1/4] strbuf: append / decimal / hex / truncate\n");
+    tst_out("[1/5] strbuf: append / decimal / hex / truncate\n");
     let sb = strbuf_new(r, 64);
     strbuf_append(sb, "x=");
     strbuf_put_i64(sb, 0 - 42);
@@ -62,7 +157,7 @@ fn main(hp, sp) i64 {
     strbuf_put_i64(sb, 0 - 9223372036854775807 - 1);
     dt_str(st, "i64 minimum", strbuf_finish(sb), "-9223372036854775808");
 
-    tst_out("[2/4] vec: push / get / set / pop / last / clear\n");
+    tst_out("[2/5] vec: push / get / set / pop / last / clear\n");
     let v = vec_new(r, 4);
     dt_num(st, "empty length", vec_len(v), 0);
     vec_push(v, 10);
@@ -80,7 +175,7 @@ fn main(hp, sp) i64 {
     vec_push(v, 7);
     dt_num(st, "reuse after clear", vec_get(v, 0), 7);
 
-    tst_out("[3/4] map: put / get / update / delete / tombstone / full\n");
+    tst_out("[3/5] map: put / get / update / delete / tombstone / full\n");
     let m = map_new(r, 16);
     dt_num(st, "insert a", map_put(m, "a", 1), 1);
     dt_num(st, "insert b", map_put(m, "b", 2), 1);
@@ -137,10 +232,18 @@ fn main(hp, sp) i64 {
     dt_num(st, "reuse tombstone", map_put(m, "q", 99), 1);
     dt_num(st, "get reused", map_get(m, "q", 0), 99);
     dt_num(st, "length after reuse", map_len(m), 16);
+    let ms = map_new(r, 4);
+    map_put(ms, "a", 1);
+    map_del(ms, "a");
+    dt_num(st, "partial reuse insert", map_put(ms, "b", 2), 1);
+    dt_num(st, "partial reuse length", map_len(ms), 1);
+    dt_num(st, "partial reuse value", map_get(ms, "b", 0), 2);
 
-    tst_out("[4/4] path: join / dir / base / ext / absolute\n");
+    tst_out("[4/5] path: join / dir / base / ext / absolute\n");
     var d_storage:[256]u8 = [];
     let d = view_mut(d_storage);
+    dt_num(st, "join rejects null input", path_join(d, 0, "x") == 0, 1);
+    dt_num(st, "join rejects null right", path_join(d, "x", 0) == 0, 1);
     dt_str(st, "join", path_join(d, "a/b", "c.txt"), "a/b/c.txt");
     dt_str(st, "join trailing slash", path_join(d, "a/", "/b"), "a/b");
     dt_str(st, "join empty left", path_join(d, "", "x"), "x");
@@ -154,5 +257,16 @@ fn main(hp, sp) i64 {
     dt_num(st, "absolute", path_is_abs("/x"), 1);
     dt_num(st, "relative", path_is_abs("x"), 0);
 
+    tst_out("[5/5] malformed handles and overlap traps\n");
+    var tk = 0;
+    while (tk < 9) {
+        let code = dt_trapped(tk);
+        if (code == 1) {
+            tst_ok(st, "corrupt handle case trapped");
+        } else {
+            tst_bad(st, "corrupt handle case did not trap with exit 1");
+        }
+        tk = tk + 1;
+    }
     return tst_summary(st, "S5D");
 }

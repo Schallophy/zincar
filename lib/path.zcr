@@ -77,13 +77,19 @@ fn path_dir(dst: []mut u8, s: str) str {
             if (get8(p + i) == PATH_SLASH) { cut = i; }
             i = i + 1;
         }
-        if (cut + 1 > len(dst)) {
+        let cap = len(dst);
+        if (cut >= cap || cut < 0) {
             let z = path_fail();
             return 0;
         }
-        zcr_memcpy(ptr(dst), p, cut);
-        put8(ptr(dst) + cut, 0);
-        let r: str = ptr(dst);
+        let d = ptr(dst);
+        if (cut > 0 && p < d + cap && d < p + cut) {
+            let z = path_fail();
+            return 0;
+        }
+        zcr_memcpy(d, p, cut);
+        put8(d + cut, 0);
+        let r: str = d;
         return r;
     }
     return 0;
@@ -91,6 +97,7 @@ fn path_dir(dst: []mut u8, s: str) str {
 
 // Join with exactly one '/'; a leading '/' in b does not double an existing separator.
 fn path_join(dst: []mut u8, a: str, b: str) str {
+    if (a == 0 || b == 0) { return 0; }
     var na = 0;
     var nb = 0;
     unsafe {
@@ -109,21 +116,35 @@ fn path_join(dst: []mut u8, a: str, b: str) str {
                 sep = 1;
             }
         }
-        if (na + sep + nb - bskip + 1 > len(dst)) {
+        let cap = len(dst);
+        if (na < 0 || nb < 0 || cap == 0 || na > cap - 1) {
+            let z = path_fail();
+            return 0;
+        }
+        if (sep > cap - 1 - na || bskip > nb || nb - bskip > cap - 1 - na - sep) {
+            let z = path_fail();
+            return 0;
+        }
+        let d = ptr(dst);
+        if (na > 0 && pa < d + cap && d < pa + na) {
+            let z = path_fail();
+            return 0;
+        }
+        if (nb - bskip > 0 && pb + bskip < d + cap && d < pb + nb) {
             let z = path_fail();
             return 0;
         }
         var o = 0;
-        zcr_memcpy(ptr(dst), pa, na);
+        zcr_memcpy(d, pa, na);
         o = na;
         if (sep != 0) {
-            put8(ptr(dst) + o, PATH_SLASH);
+            put8(d + o, PATH_SLASH);
             o = o + 1;
         }
-        zcr_memcpy(ptr(dst) + o, pb + bskip, nb - bskip);
+        zcr_memcpy(d + o, pb + bskip, nb - bskip);
         o = o + nb - bskip;
-        put8(ptr(dst) + o, 0);
-        let r: str = ptr(dst);
+        put8(d + o, 0);
+        let r: str = d;
         return r;
     }
     return 0;

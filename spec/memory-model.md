@@ -3,6 +3,7 @@
 > Historical decision record. For current fixed array ownership, read-only/writable
 > views and return provenance, see [the language specification](v0.md#318-array-views-t-and-mut-t).
 > This record describes the older aliasing model, not current array assignment rules.
+> For the current checked-mode guarantees and limits, see [memory-safety.md](memory-safety.md).
 
 > Status at the time of this record: **Phase 1 (a) + Phase 2 (b) implemented** (2026-12: `[N]T`/`[]T` index and range
 > checks, slices, `ptr`, slice fields, slice returns); **the unsafe boundary is implemented** (`--safe` +

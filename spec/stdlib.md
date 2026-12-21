@@ -162,7 +162,8 @@ wr_len(w); wr_capacity(w); wr_fd(w);
 The why is the same as `region`/`strbuf`: the caller owns the memory, the public functions are safe, and the
 handle is `[]u8` so safe code cannot forge a `*Writer`. There is no zero-capacity/unbuffered mode; a writer with
 no room is a programming error. `wr_flush` delegates the short-write loop to `zcr_write_n`; a failed or partial
-write is fatal instead of silently dropping output.
+write is fatal instead of silently dropping output. `wr_bytes` rejects source/destination overlap
+with the handle, and header/cursor corruption traps through `wr_ok`.
 
 **Why now:** the second user has appeared (tools/tests that write many small pieces), and the contract was already
 fixed. The backend's specialized `bo_*` buffer stays; replacing 40 hot call sites is a separate optimization, not a
@@ -291,7 +292,10 @@ let v = map_get(m, "a", 0);        // 1
 The map does not copy keys: a key must outlive the map (a literal, a caller buffer, or another
 region block). Iteration is explicit: `map_next(m, start)` returns the next used slot, and
 `map_key_at` / `map_val_at` read it. This avoids function pointers and closures, which v0 does
-not have.
+not have. Operations revalidate slice lengths, header capacities, cursors and live/tombstone
+counts before touching memory; malformed headers trap instead of wrapping. Because the handle
+is still a `[]u8`, safe code can corrupt its bytes, so treat it as unique storage and keep
+borrowed keys valid; see [`memory-safety.md`](memory-safety.md).
 
 ---
 

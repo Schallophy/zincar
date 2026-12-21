@@ -8,6 +8,9 @@
 - Looking up script arguments, supported hosts or the no-cache run contract?
   Open the [single-file script guide](jit-run.md).
 - Looking up host and target availability? Open the [platform notes](../spec/platform.md).
+- Looking up checked-mode guarantees, raw boundaries, owners, scoped borrows or
+  library handle limits? Open the
+  [memory-safety guarantee boundary](../spec/memory-safety.md).
 - Looking up ordinary floating-point types, exact decimal parsing, or the
   deterministic bit-pattern math kernels? Open [`spec/f64.md`](../spec/f64.md)
   and [`spec/f32.md`](../spec/f32.md).

@@ -257,7 +257,9 @@ value-semantics array (C).
 A slice returned by `region_alloc` has the lifetime of its backing storage.
 `--safe` checks returns with a statically traceable origin in the current frame. The check
 covers direct local addresses as well as slices, including calls with address-like results
-that receive a local allocation. See the language specification for the limits of this check.
+that receive a local allocation, loop-carried assignments (fixed point) and indexed/member
+content marks for local arrays/slices and direct pointer-root fields. See the language
+specification and [`spec/memory-safety.md`](memory-safety.md) for the exact limits.
 
 **Measured in this repository's own tool:** an early version of `tools/mkexe.zcr` had a helper
 allocate 40 bytes in its own frame and return the raw include-closure state address. The next
@@ -274,8 +276,10 @@ adding an epoch makes it three words, and the ABI has to move. For now it can on
 
 The handle is just `[]u8`. Safe code can do `r[0] = ...` to change the header, and can pass any slice to
 
-`region_alloc`/`vec_push`. Because every operation revalidates against `len(r)`, it **never writes out of bounds**,
-but it does corrupt data; a read-only string also triggers SIGSEGV.
+`region_alloc`/`vec_push`. Every operation revalidates header lengths/capacities/prefix counts
+and corrupted arithmetic traps, so it never writes out of bounds; corrupted payload semantics
+(such as a `map` borrowed-key pointer) remain the caller's responsibility, and a read-only
+literal passed as mutable storage is rejected by the compiler or faults if forced via raw memory.
 To fix this properly you need a real `region` type or a struct by value; both touch the parser /
 
 type encoding / both implementations. The other direction is to make the handle a `*Region`, but see 7.4.
