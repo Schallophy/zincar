@@ -42,6 +42,7 @@ CHECKED = (
     ("owned-bytes", FIXTURES / "owned-bytes.zcr", False),
 )
 DECIMAL = FIXTURES / "decimal.zcr"
+F64_FORMAT = FIXTURES / "f64/format.zcr"
 CHECKED_INT = FIXTURES / "checked-int.zcr"
 SCALAR_CONVERSIONS = FIXTURES / "scalar-conversions.zcr"
 U64_ORDER = FIXTURES / "u64-order.zcr"
@@ -71,7 +72,7 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
             FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
-            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, SCALAR_CONVERSIONS, U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
+            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, SCALAR_CONVERSIONS, F64_FORMAT, Path("lib/f64_format.zcr"), U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
             FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-returned-snapshot.zcr",
             FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
             FIXTURES / "encoding.zcr",
@@ -283,6 +284,9 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             passed("pecheck-script")
         if compiler is None:
             compiler = root / ".build/test/zincar1"
+        for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+            verify(build("f64-format" + suffix, F64_FORMAT, *flags), status=42)
+            passed("f64-format" + suffix)
         for label, fixture, status in (("checked-int", CHECKED_INT, 0),
                                        ("scalar-conversions", SCALAR_CONVERSIONS, 42),
                                        ("u64-order", U64_ORDER, 42),

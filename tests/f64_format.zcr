@@ -1,0 +1,145 @@
+// f64_format.zcr — binary64 bit-pattern decimal formatting suite.
+//
+// Complements tests/fixtures/f64/format.zcr (the large checked-in vector table)
+// with direct semantic and API checks through the standard test harness.
+
+import "../lib/f64_format.zcr";
+include "lib/suite.zcr";
+
+fn fb_bits(v: i64) u64 {
+    return v.trunc_u64();
+}
+
+fn fb_same(buf: []mut u8, n: i64, want: scoped []u8) i64 {
+    if (n != len(want)) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (buf[i] != want[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn fb_one(bv: u64, want: scoped []u8) i64 {
+    var buf: [25]u8 = [];
+    let view = view_mut(buf);
+    let n = f64_format::format_bits(bv, view);
+    if (n <= 0 || n > f64_format::MAX_BYTES) { return 0; }
+    if (fb_same(view, n, want) == 0) { return 0; }
+    if (f64_format::formatted_len(bv) != n) { return 0; }
+    var zbuf: [25]u8 = [];
+    let zview = view_mut(zbuf);
+    if (f64_format::format_bits_z(bv, zview) != n || zbuf[n] != 0) { return 0; }
+    if (fb_same(zview, n, want) == 0) { return 0; }
+    return 1;
+}
+
+fn main(hp, sp) i64 {
+    let st = alloc(16);
+    tst_reset(st);
+    var ok = 1;
+
+    tst_out("[1/4] special values and signed zero\n");
+    ok = 1;
+    if (fb_one(0x0000000000000000, "0") == 0) { ok = 0; }
+    if (fb_one(fb_bits(0 - 9223372036854775807 - 1), "-0") == 0) { ok = 0; }
+    if (fb_one(0x7ff0000000000000, "inf") == 0) { ok = 0; }
+    if (fb_one(fb_bits(-4503599627370496), "-inf") == 0) { ok = 0; }
+    if (fb_one(0x7ff8000000000000, "nan") == 0) { ok = 0; }
+    if (fb_one(fb_bits(-2251799813685248), "nan") == 0) { ok = 0; }
+    if (fb_one(0x7ff0000000000001, "nan") == 0) { ok = 0; }
+    if (fb_one(0x7ff8000000000142, "nan") == 0) { ok = 0; }
+    if (fb_one(fb_bits(-1), "nan") == 0) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "nan/inf/signed zero canonical forms"); }
+    else { tst_bad(st, "special canonical forms differ"); }
+
+    tst_out("[2/4] finite shortest round-trip and notation thresholds\n");
+    ok = 1;
+    if (fb_one(0x3ff0000000000000, "1") == 0) { ok = 0; }
+    if (fb_one(0x4024000000000000, "10") == 0) { ok = 0; }
+    if (fb_one(0x3fd0000000000000, "0.25") == 0) { ok = 0; }
+    if (fb_one(0x3fb999999999999a, "0.1") == 0) { ok = 0; }
+    if (fb_one(0x3fc999999999999a, "0.2") == 0) { ok = 0; }
+    if (fb_one(0x3fd3333333333333, "0.3") == 0) { ok = 0; }
+    if (fb_one(0x3fd5555555555555, "0.3333333333333333") == 0) { ok = 0; }
+    if (fb_one(0x3f1a36e2eb1c432d, "0.0001") == 0) { ok = 0; }
+    if (fb_one(0x3ee4f8b588e368f1, "1e-05") == 0) { ok = 0; }
+    if (fb_one(0x430c6bf526340000, "1000000000000000") == 0) { ok = 0; }
+    if (fb_one(0x430c6bf526340001, "1000000000000000.1") == 0) { ok = 0; }
+    if (fb_one(0x4341c37937e08000, "1e+16") == 0) { ok = 0; }
+    if (fb_one(0x3ff0000000000001, "1.0000000000000002") == 0) { ok = 0; }
+    if (fb_one(0x7fefffffffffffff, "1.7976931348623157e+308") == 0) { ok = 0; }
+    if (fb_one(fb_bits(-4503599627370497), "-1.7976931348623157e+308") == 0) { ok = 0; }
+    if (fb_one(0x0010000000000000, "2.2250738585072014e-308") == 0) { ok = 0; }
+    if (fb_one(0x0000000000000001, "5e-324") == 0) { ok = 0; }
+    if (fb_one(fb_bits(-9223372036854775807), "-5e-324") == 0) { ok = 0; }
+    if (fb_one(0x40fe240c9fcb68cd, "123456.78901234567") == 0) { ok = 0; }
+    if (fb_one(fb_bits(-4540151737703765811), "-123456.78901234567") == 0) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "shortest digits, signs, fixed/scientific thresholds"); }
+    else { tst_bad(st, "finite formatting differs"); }
+
+    tst_out("[3/4] bounded buffer and status contracts\n");
+    let longest = fb_bits(0 - 4503599627370497);
+    var guard: [25]u8 = [];
+    var i = 0;
+    while (i < 25) { guard[i] = 90; i = i + 1; }
+    ok = 1;
+    if (f64_format::formatted_len(longest) != 24) { ok = 0; }
+    if (f64_format::format_bits(longest, view_mut(guard)[0..23]) != f64_format::ERANGE) { ok = 0; }
+    i = 0;
+    while (i < 25) {
+        if (guard[i] != 90) { ok = 0; }
+        i = i + 1;
+    }
+    if (f64_format::format_bits_z(longest, view_mut(guard)[0..24]) != f64_format::ERANGE) { ok = 0; }
+    i = 0;
+    while (i < 25) {
+        if (guard[i] != 90) { ok = 0; }
+        i = i + 1;
+    }
+    var out: [25]u8 = [];
+    if (f64_format::format_bits(longest, view_mut(out)[0..24]) != 24) { ok = 0; }
+    if (fb_same(view_mut(out), 24, "-1.7976931348623157e+308") == 0) { ok = 0; }
+    if (out[24] != 0) { ok = 0; }
+    if (f64_format::format_bits_z(longest, view_mut(out)) != 24 || out[24] != 0) { ok = 0; }
+    if (f64_format::format_bits_z(fb_bits(0), view_mut(out)) != 1 || out[1] != 0) { ok = 0; }
+    if (f64_format::format_bits(fb_bits(0), view_mut(guard)[0..0]) != f64_format::ERANGE) { ok = 0; }
+    if (ok != 0) { tst_ok(st, "exact capacity, ERANGE preservation, NUL termination"); }
+    else { tst_bad(st, "buffer status contract differs"); }
+
+    tst_out("[4/4] fd write status and byte-exact output\n");
+    ok = 1;
+    if (f64_format::write_bits(-1, fb_bits(0)) >= 0) { ok = 0; }
+    let path = alloc(512);
+    tst_path(path, zcr_argv(sp, 2), "f64-format-io.tmp");
+    var fd = 0;
+    unsafe {
+        fd = sys_unlink(path);
+        fd = sys_create(path, 420);
+    }
+    if (fd < 0) {
+        tst_bad(st, "cannot create fd write fixture");
+    } else {
+        if (f64_format::write_bits(fd, fb_bits(1)) != 0) { ok = 0; }
+        if (f64_format::write_f64_bits(fd, fb_bits(-9223372036854775807 - 1)) != 0) { ok = 0; }
+        unsafe { sys_close(fd); }
+        var rfd = 0;
+        unsafe { rfd = sys_open(path, 0); }
+        if (rfd < 0) {
+            ok = 0;
+        } else {
+            var got: [25]u8 = [];
+            let gotv = view_mut(got);
+            let n = read_view(rfd, gotv);
+            unsafe {
+                sys_close(rfd);
+                sys_unlink(path);
+            }
+            if (n != 8 || fb_same(gotv, 8, "5e-324-0") == 0) { ok = 0; }
+        }
+        if (ok != 0) { tst_ok(st, "write_bits success and invalid-fd error"); }
+        else { tst_bad(st, "write_bits status or bytes differ"); }
+    }
+
+    return tst_summary(st, "F64FMT");
+}
