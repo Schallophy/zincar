@@ -188,9 +188,10 @@ fn a_word_add(g, m, rd, rn, rm, imm) {
     return base | (rm << 16) | (rn << 5) | rd;
 }
 
-// Binary64 register numbers are distinct from integer/SP operands.
+// Binary32/binary64 register numbers are distinct from integer/SP operands.
 fn a_fp_reg(p, n) {
-    if (n < 2 || n > 3 || get8(p) != 100) { return 0 - 1; }
+    if (n < 2 || n > 3) { return 0 - 1; }
+    if (get8(p) != 100 && get8(p) != 115) { return 0 - 1; }
     var r = 0;
     for (var i = 1; i < n; i = i + 1) {
         let c = get8(p + i) - 48;
@@ -201,7 +202,63 @@ fn a_fp_reg(p, n) {
     return r;
 }
 
+fn a_fp_is_single(p) { return get8(p) == 115; }
+
+fn a_fp_type_ok(p, q) {
+    return (a_fp_is_single(p) == 1) == (a_fp_is_single(q) == 1);
+}
+
 fn a_fp(g, p, n, cnt) {
+    if (same(p, n, "fcvt", 4)) {
+        if (cnt != 2) { a_fail(G_LINE(g), "float convert operand count"); }
+        let a = A_OPP(g, 0); let b = A_OPP(g, 1);
+        let rd = a_fp_reg(a, A_OPN(g, 0));
+        let rn = a_fp_reg(b, A_OPN(g, 1));
+        if (rd < 0 || rn < 0) { a_fail(G_LINE(g), "float convert register"); }
+        var base = 0;
+        if (a_fp_is_single(a) != 0 && get8(b) == 100) { base = 0x1e624000; }
+        else if (get8(a) == 100 && a_fp_is_single(b) != 0) { base = 0x1e22c000; }
+        else { a_fail(G_LINE(g), "float convert requires mixed single/double registers"); }
+        a_putword(g, base | (rn << 5) | rd);
+        return 1;
+    }
+    if (same(p, n, "fmov", 4)) {
+        if (cnt != 2) { a_fail(G_LINE(g), "float move operand count"); }
+        let a = A_OPP(g, 0); let b = A_OPP(g, 1);
+        let an = A_OPN(g, 0); let bn = A_OPN(g, 1);
+        let c0 = get8(a); let c1 = get8(b);
+        if ((c0 == 115 || c0 == 100) && (c1 == 119 || c1 == 120)) {
+            if ((c0 == 115) != (c1 == 119)) { a_fail(G_LINE(g), "float move register widths differ"); }
+            let rd = a_fp_reg(a, an);
+            let rn = a_regnum(b, bn);
+            if (rd < 0 || rn < 0) { a_fail(G_LINE(g), "float move register"); }
+            var base = 0;
+            if (c0 == 100) { base = 0x9e670000; } else { base = 0x1e270000; }
+            a_putword(g, base | (rn << 5) | rd);
+            return 1;
+        }
+        if ((c0 == 119 || c0 == 120) && (c1 == 115 || c1 == 100)) {
+            if ((c0 == 119) != (c1 == 115)) { a_fail(G_LINE(g), "float move register widths differ"); }
+            let rd = a_regnum(a, an);
+            let rn = a_fp_reg(b, bn);
+            if (rd < 0 || rn < 0) { a_fail(G_LINE(g), "float move register"); }
+            var base = 0;
+            if (c1 == 100) { base = 0x9e660000; } else { base = 0x1e260000; }
+            a_putword(g, base | (rn << 5) | rd);
+            return 1;
+        }
+        let rd2 = a_fp_reg(a, an);
+        let rn2 = a_fp_reg(b, bn);
+        if (rd2 >= 0 && rn2 >= 0 && a_fp_type_ok(a, b) != 0) {
+            var base2 = 0x1e204000;
+            if (get8(a) == 100) { base2 = 0x1e604000; }
+            a_putword(g, base2 | (rn2 << 5) | rd2);
+            return 1;
+        }
+        a_fail(G_LINE(g), "float move requires integer and floating registers");
+        return 0;
+    }
+
     var base = 0;
     if (same(p, n, "fadd", 4)) { base = 0x1e602800; }
     else if (same(p, n, "fsub", 4)) { base = 0x1e603800; }
@@ -210,25 +267,32 @@ fn a_fp(g, p, n, cnt) {
     else if (same(p, n, "fcmp", 4)) { base = 0x1e602000; }
     else if (same(p, n, "scvtf", 5)) { base = 0x9e620000; }
     else if (same(p, n, "fcvtzs", 6)) { base = 0x9e780000; }
-    else if (same(p, n, "fmov", 4)) {
-        if (cnt != 2) { a_fail(G_LINE(g), "binary64 operand count"); }
-        base = 0x9e660000 + (get8(A_OPP(g, 0)) == 100) * 65536;
-    }
     if (!base) { return 0; }
     let cmp = base == 0x1e602000;
     let arith = base < 0x80000000 && !cmp;
-    if (cnt != 2 + arith) { a_fail(G_LINE(g), "binary64 operand count"); }
+    if (cnt != 2 + arith) { a_fail(G_LINE(g), "float operand count"); }
     let a = A_OPP(g, 0); let b = A_OPP(g, 1);
     let an = A_OPN(g, 0); let bn = A_OPN(g, 1);
+    var single = 0;
+    if (same(p, n, "fcvtzs", 6)) {
+        single = a_fp_is_single(b);
+    } else {
+        single = a_fp_is_single(a);
+    }
+    if (single != 0) { base = base - 0x400000; }
     var rd = a_fp_reg(a, an); var rn = a_fp_reg(b, bn); var rm = 0;
     if (arith) { rm = a_fp_reg(A_OPP(g, 2), A_OPN(g, 2)); }
     if (cmp) { rm = rn; rn = rd; rd = 0; }
-    if ((base == 0x9e670000 || base == 0x9e620000) && get8(b) == 120) { rn = a_regnum(b, bn); }
-    if ((base == 0x9e660000 || base == 0x9e780000) && get8(a) == 120) { rd = a_regnum(a, an); }
-    if (base >= 0x80000000 && ((rd >= 0 && rn >= 0) && get8(a) == get8(b))) {
-        a_fail(G_LINE(g), "binary64 transfer requires an integer and a floating register");
+    if ((base == 0x9e670000 || base == 0x9e620000 || base == 0x9e220000) && get8(b) == 120) {
+        rn = a_regnum(b, bn);
     }
-    if (rd < 0 || rn < 0 || rm < 0) { a_fail(G_LINE(g), "binary64 register"); }
+    if ((base == 0x9e660000 || base == 0x9e780000 || base == 0x9e380000) && get8(a) == 120) {
+        rd = a_regnum(a, an);
+    }
+    if (base >= 0x80000000 && ((rd >= 0 && rn >= 0) && get8(a) == get8(b))) {
+        a_fail(G_LINE(g), "float transfer requires an integer and a floating register");
+    }
+    if (rd < 0 || rn < 0 || rm < 0) { a_fail(G_LINE(g), "float register"); }
     a_putword(g, base | (rm << 16) | (rn << 5) | rd);
     return 1;
 }

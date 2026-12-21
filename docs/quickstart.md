@@ -116,6 +116,13 @@ and `value.checked_u8()` (returning `Option<u8>`) to check a value's range
 before storing it; see the [integer width contract](../spec/v0.md#323-integer-width-contract).
 Integer-to-bool destinations require an explicit comparison such as `n != 0`.
 
+Ordinary `f64` and `f32` scalar values are available on the targets described
+in [`spec/f64.md`](../spec/f64.md) and [`spec/f32.md`](../spec/f32.md). They
+do not mix implicitly with integers, `bool`, each other, or aggregates; use
+the explicit typed conversion builtins. The binary32 bit-pattern formatting
+kernel lives in `lib/f32_format.zcr`; ordinary `f32` formatting helpers and
+f-string placeholders are not wired yet.
+
 For command-line arguments, write `use std.args` and use `args::count()`
 and `args::get(index)`; index 0 is the program name when present. You
 do not need an unsafe startup-address reader in an ordinary program.
@@ -144,6 +151,7 @@ fn main() i64 {
 Supported expression types are signed and unsigned integers (decimal),
 `bool` (`true`/`false`), `str`, and `f64` (canonical decimal text through the
 binary64 bit-pattern kernel, on targets where ordinary `f64` is available).
+`f32` formatting is not supported yet.
 `{{` and `}}` print literal braces.
 There are no format specifiers such as `{x:d}` or width/alignment controls.
 All placeholder expressions are evaluated left to right before the template

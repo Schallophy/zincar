@@ -193,7 +193,7 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | Runtime printf-style formatting (varargs, format specifiers, width/precision) | compile-time f-string templates cover typed decimal/bool/str output to `std.io`; no runtime format parser is needed |
 | The string family (trim / split / search) | same as above. And once they enter rt, the compiler pays for their IR forever |
 | General dynamic arrays / realloc | `lib/vec` and `lib/map` are fixed-capacity region users; resizing and a generic element type wait for a second user |
-| Floating-point formatting | v0 has no floats |
+| Floating-point formatting | `f64` uses the bit-pattern kernel `lib/f64_format.zcr`; `lib/f32_format.zcr` provides the binary32 bit-pattern kernel, while ordinary `f32` formatting helpers and f-string placeholders are not wired yet |
 | Environment mutation (`setenv` / `unsetenv`, a global `environ`) | the entry stack is read-only; replacing entries needs an owned copy, which waits for a real user |
 
 ---
@@ -375,8 +375,9 @@ helpers are unchanged.
   `inf`, `-inf`, `0`, `-0`, fixed notation for `-4 <= E <= 15`, otherwise
   lowercase scientific). `f64` is accepted only on targets where ordinary
   `f64` is available; the bit-pattern kernel itself is target-independent.
-  Unsupported static types (pointers, structs, enums, arrays, slices, or
-  untyped expressions) are rejected at compile time. There are no format
+  `f32` is not a supported placeholder type yet. Unsupported static types
+  (pointers, structs, enums, arrays, slices, `f32`, or untyped expressions)
+  are rejected at compile time. There are no format
   specifiers: no `{x:d}`, colon syntax, width, alignment, precision,
   hex/binary conversion, `!` conversion, or printf-style specifiers. Literal
   text escapes follow ordinary string rules; `{{` and `}}` emit literal

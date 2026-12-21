@@ -462,6 +462,35 @@ class Publication(unittest.TestCase):
 
         verify_native_f64()
 
+        def verify_native_f32():
+            for name, argv, expected in (("typed", [], 42),
+                                           ("win64_words", ["one", "two"], 58)):
+                fp_src = root / "f32-smoke.zcr"
+                fp_exe = root / "f32-smoke.exe"
+                shutil.copyfile(ROOT / "tests/fixtures/f32" / (name + ".zcr"), fp_src)
+                for opt in ([], ["--opt"]):
+                    subprocess.run([*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name,
+                                    "--safe", *opt],
+                                   cwd=root, env=env, capture_output=True, check=True)
+                    result = subprocess.run([fp_exe, *argv], cwd=root, env=env,
+                                            capture_output=True)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (expected, b"", b""), result)
+            for name in ("trap_nan", "trap_pos_overflow", "trap_neg_overflow", "trap_inf"):
+                fp_src = root / "f32-trap.zcr"
+                fp_exe = root / "f32-trap.exe"
+                shutil.copyfile(ROOT / "tests/fixtures/f32" / (name + ".zcr"), fp_src)
+                for opt in ([], ["--opt"]):
+                    subprocess.run([*cmd[:-1], "build", fp_src.name, "-o", fp_exe.name,
+                                    "--safe", *opt],
+                                   cwd=root, env=env, capture_output=True, check=True)
+                    result = subprocess.run([fp_exe], cwd=root, env=env, capture_output=True)
+                    self.assertEqual(result.returncode, 1, result)
+                    self.assertIn(b"i64_from_f32 out of range", result.stderr)
+            print("PASS: Windows source-installed native f32: registers, overflow slots, IEEE, and trapping")
+
+        verify_native_f32()
+
         if os.environ.get("ZINCAR_TEST_COFF") == "1":
             coff = runpy.run_path(str(ROOT / "tests/coff_asm_compat.py"))
             coff["verify"](root, cache / tag / TOOLS[0], cache / tag / TOOLS[1])
