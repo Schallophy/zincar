@@ -125,9 +125,10 @@ fn main(hp, sp) i64 {
     put64(av + 0, z1);
     put64(av + 8, src);
     put64(av + 16, "--opt");
-    put64(av + 24, "--emit=ir");
-    put64(av + 32, tflag);
-    put64(av + 40, 0);
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--emit=ir");
+    put64(av + 40, tflag);
+    put64(av + 48, 0);
     var r = tst_capture(av, env, ir_opt, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "--opt --emit=ir failed");
@@ -139,10 +140,11 @@ fn main(hp, sp) i64 {
     put64(av + 0, z1);
     put64(av + 8, src);
     put64(av + 16, "--opt");
-    put64(av + 24, "--no-licm");
-    put64(av + 32, "--emit=ir");
-    put64(av + 40, tflag);
-    put64(av + 48, 0);
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--no-licm");
+    put64(av + 40, "--emit=ir");
+    put64(av + 48, tflag);
+    put64(av + 56, 0);
     r = tst_capture(av, env, ir_nol, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "--opt --no-licm --emit=ir failed");
@@ -266,14 +268,16 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "S14");
     }
     put64(av + 16, "--opt");
-    put64(av + 24, "--emit=ir");
-    put64(av + 32, tflag);
-    put64(av + 40, 0);
-    let dr = tst_capture(av, env, ir_opt, IR_CAP - 1);
-    put64(av + 24, "--no-licm");
+    put64(av + 24, "--no-inline");
     put64(av + 32, "--emit=ir");
     put64(av + 40, tflag);
     put64(av + 48, 0);
+    let dr = tst_capture(av, env, ir_opt, IR_CAP - 1);
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--no-licm");
+    put64(av + 40, "--emit=ir");
+    put64(av + 48, tflag);
+    put64(av + 56, 0);
     let nr = tst_capture(av, env, ir_nol, IR_CAP - 1);
     let dlen = tst_len(dr);
     let nlen = tst_len(nr);
@@ -282,8 +286,9 @@ fn main(hp, sp) i64 {
     if (tst_code(dr) == 0 && tst_code(nr) == 0 && dp >= 0 && np >= 0 &&
         dp < in_function(ir_opt, dlen, "\nL2:") &&
         tst_find_from(ir_opt, dp + 1, dlen, "p0 * p0") < 0 &&
-        tst_find_from(ir_nol, np + 1, nlen, "p0 * p0") >= 0) {
-        tst_ok(st, "duplicate loop-invariant multiply is reused in the preheader");
+        np > in_function(ir_nol, nlen, "\nL2:") &&
+        tst_find_from(ir_nol, np + 1, nlen, "p0 * p0") < 0) {
+        tst_ok(st, "duplicate loop-invariant multiply is shared once");
     } else {
         tst_bad(st, "duplicate loop-invariant multiply was not reused");
     }
@@ -295,9 +300,10 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "S14");
     }
     put64(av + 16, "--opt");
-    put64(av + 24, "--emit=ir");
-    put64(av + 32, tflag);
-    put64(av + 40, 0);
+    put64(av + 24, "--no-inline");
+    put64(av + 32, "--emit=ir");
+    put64(av + 40, tflag);
+    put64(av + 48, 0);
     let tr = tst_capture(av, env, ir_opt, IR_CAP - 1);
     let tlen = tst_len(tr);
     let body = in_function(ir_opt, tlen, "\nL2:");
