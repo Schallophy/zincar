@@ -870,8 +870,53 @@ fn am_f64(g, op, rd, ra, rb) {
     return 0;
 }
 
+fn am_f32(g, op, rd, ra, rb) {
+    let wa = am_wreg(ra);
+    let wb = am_wreg(rb);
+    let wd = am_wreg(rd);
+    if (op == 54) {
+        am_beg(g); bo(g, "scvtf s0, "); bo(g, ra); bo(g, "\n");
+        am_beg(g); bo(g, "fmov "); bo(g, wd); bo(g, ", s0\n");
+        return 0;
+    }
+    if (op == 55) {
+        am_beg(g); bo(g, "fmov s0, "); bo(g, wa); bo(g, "\n");
+        am_beg(g); bo(g, "fcvtzs "); bo(g, rd); bo(g, ", s0\n");
+        return 0;
+    }
+    if (op == 56) {
+        am_beg(g); bo(g, "fmov d0, "); bo(g, ra); bo(g, "\n");
+        am_beg(g); bo(g, "fcvt s0, d0\n");
+        am_beg(g); bo(g, "fmov "); bo(g, wd); bo(g, ", s0\n");
+        return 0;
+    }
+    if (op == 57) {
+        am_beg(g); bo(g, "fmov s0, "); bo(g, wa); bo(g, "\n");
+        am_beg(g); bo(g, "fcvt d0, s0\n");
+        am_beg(g); bo(g, "fmov "); bo(g, rd); bo(g, ", d0\n");
+        return 0;
+    }
+    am_beg(g); bo(g, "fmov s0, "); bo(g, wa); bo(g, "\n");
+    am_beg(g); bo(g, "fmov s1, "); bo(g, wb); bo(g, "\n");
+    if (op < IR_F32_CMP) {
+        am_beg(g); bo(g, "f"); bo(g, op_text(op) + 4); bo(g, " s0, s0, s1\n");
+        am_beg(g); bo(g, "fmov "); bo(g, wd); bo(g, ", s0\n");
+        return 0;
+    }
+    var cc = "ne";
+    if (op == 48) { cc = "lo"; }
+    else if (op == 49) { cc = "ls"; }
+    else if (op == 50) { cc = "gt"; }
+    else if (op == 51) { cc = "ge"; }
+    else if (op == 52) { cc = "eq"; }
+    am_beg(g); bo(g, "fcmp s0, s1\n");
+    am_beg(g); bo(g, "cset "); bo(g, rd); bo(g, ", "); bo(g, cc); bo(g, "\n");
+    return 0;
+}
+
 fn am_binop(g, op) {
     if (ir_f64(op)) { return am_f64(g, op, "x0", "x0", "x1"); }
+    if (ir_f32(op)) { return am_f32(g, op, "x0", "x0", "x1"); }
     if (op == 1) {
         aml(g, "add x0, x0, x1");
     } else if (op == 2) {
@@ -918,6 +963,7 @@ fn am_binop(g, op) {
 // and `imm` is an immediate that can be encoded directly (the 12-bit form of add/sub/cmp).
 fn am_binop_rg(g, op, rd, ra, rb, imm, hasimm) {
     if (ir_f64(op)) { return am_f64(g, op, rd, ra, rb); }
+    if (ir_f32(op)) { return am_f32(g, op, rd, ra, rb); }
     if (op >= 11 && op <= 16) {
         am_beg(g); bo(g, "cmp "); bo(g, ra); bo(g, ", "); bo(g, rb); bo_end(g);
         am_beg(g); bo(g, "cset "); bo(g, rd); bo(g, ", ");

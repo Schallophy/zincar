@@ -18,8 +18,10 @@ import errno
 import os
 import select
 import socket
+import struct
 import sys
 import time
+from fractions import Fraction
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -94,7 +96,234 @@ class Memory:
         return self.buf[a:end].decode("utf-8", "surrogateescape")
 
 
+# ---- IEEE-754 binary32 helpers (exact quotient rounding) ----
+
+F32_QNAN = 0x7FC00000
+F64_QNAN = 0x7FF8000000000000
+
+
+def _f32_decode(bits: int):
+    bits &= 0xFFFFFFFF
+    sign = (bits >> 31) & 1
+    exp = (bits >> 23) & 0xFF
+    frac = bits & 0x7FFFFF
+    if exp == 0xFF:
+        if frac:
+            return sign, "nan", None
+        return sign, "inf", None
+    if exp == 0:
+        if frac == 0:
+            return sign, "zero", None
+        return sign, "finite", Fraction(frac, 1 << 149)
+    sig = (1 << 23) | frac
+    shift = exp - 150
+    if shift >= 0:
+        return sign, "finite", Fraction(sig << shift)
+    return sign, "finite", Fraction(sig, 1 << (-shift))
+
+
+def _f64_decode(bits: int):
+    bits &= MASK
+    sign = (bits >> 63) & 1
+    exp = (bits >> 52) & 0x7FF
+    frac = bits & ((1 << 52) - 1)
+    if exp == 0x7FF:
+        if frac:
+            return sign, "nan", None
+        return sign, "inf", None
+    if exp == 0:
+        if frac == 0:
+            return sign, "zero", None
+        return sign, "finite", Fraction(frac, 1 << 1074)
+    sig = (1 << 52) | frac
+    shift = exp - 1075
+    if shift >= 0:
+        return sign, "finite", Fraction(sig << shift)
+    return sign, "finite", Fraction(sig, 1 << (-shift))
+
+
+def _f32_round(value: Fraction, sign: int) -> int:
+    """Round a positive exact Fraction to binary32 with ties-to-even."""
+    if value == 0:
+        return sign << 31
+    num = value.numerator
+    den = value.denominator
+    e = num.bit_length() - den.bit_length()
+    if e >= 0:
+        if num < (den << e):
+            e -= 1
+    elif (num << (-e)) < den:
+        e -= 1
+
+    def scaled_round(shift: int) -> int:
+        if shift >= 0:
+            n = num << shift
+            d = den
+        else:
+            n = num
+            d = den << (-shift)
+        q, r = divmod(n, d)
+        twice = r << 1
+        if twice > d or (twice == d and (q & 1)):
+            q += 1
+        return q
+
+    if e >= -126:
+        q = scaled_round(23 - e)
+        if q == (1 << 24):
+            q >>= 1
+            e += 1
+        if e > 127:
+            return (sign << 31) | (0xFF << 23)
+        return (sign << 31) | ((e + 127) << 23) | (q - (1 << 23))
+    q = scaled_round(149)
+    if q == 0:
+        return sign << 31
+    if q >= (1 << 23):
+        return (sign << 31) | (1 << 23)
+    return (sign << 31) | q
+
+
+def _f32_to_float(bits: int) -> float:
+    return struct.unpack("<f", (bits & 0xFFFFFFFF).to_bytes(4, "little"))[0]
+
+
+def _f32_from_f64_bits(bits: int) -> int:
+    sign, kind, value = _f64_decode(bits)
+    if kind == "nan":
+        return F32_QNAN
+    if kind == "inf":
+        return (sign << 31) | (0xFF << 23)
+    if kind == "zero":
+        return sign << 31
+    return _f32_round(value, sign)
+
+
+def _f64_from_f32_bits(bits: int) -> int:
+    bits &= 0xFFFFFFFF
+    sign = (bits >> 31) & 1
+    exp = (bits >> 23) & 0xFF
+    frac = bits & 0x7FFFFF
+    if exp == 0xFF:
+        if frac:
+            return F64_QNAN
+        return (sign << 63) | (0x7FF << 52)
+    if exp == 0:
+        if frac == 0:
+            return sign << 63
+        k = frac.bit_length() - 1
+        d_exp = (k - 149) + 1023
+        d_frac = (frac - (1 << k)) << (52 - k)
+        return (sign << 63) | (d_exp << 52) | d_frac
+    return (sign << 63) | ((exp + 896) << 52) | (frac << 29)
+
+
+def _apply_f32_op(op: str, a: int, b: int) -> int:
+    if op == "f32.i64":
+        n = i64(a)
+        sign = 1 if n < 0 else 0
+        mag = -n if n < 0 else n
+        if mag == 0:
+            return 0
+        return _f32_round(Fraction(mag), sign)
+    if op == "f32.to_i64.in_range":
+        sign, kind, value = _f32_decode(a)
+        if kind == "nan" or kind == "inf":
+            raise IRRuntimeError("f32.to_i64.in_range out of range")
+        if kind == "zero":
+            return 0
+        q = value.numerator // value.denominator
+        if sign:
+            q = -q
+        if q < -(1 << 63) or q >= (1 << 63):
+            raise IRRuntimeError("f32.to_i64.in_range out of range")
+        return i64(q)
+    if op == "f32.from_f64":
+        return _f32_from_f64_bits(a)
+    if op == "f64.from_f32":
+        return i64(_f64_from_f32_bits(a))
+    if op in ("f32.lt", "f32.le", "f32.gt", "f32.ge", "f32.eq", "f32.ne"):
+        fa = _f32_to_float(a)
+        fb = _f32_to_float(b)
+        if op == "f32.lt":
+            return int(fa < fb)
+        if op == "f32.le":
+            return int(fa <= fb)
+        if op == "f32.gt":
+            return int(fa > fb)
+        if op == "f32.ge":
+            return int(fa >= fb)
+        if op == "f32.eq":
+            return int(fa == fb)
+        return int(fa != fb)
+
+    sa, ka, va = _f32_decode(a)
+    sb, kb, vb = _f32_decode(b)
+    if op == "f32.add" or op == "f32.sub":
+        if op == "f32.sub":
+            sb ^= 1
+        if ka == "nan" or kb == "nan":
+            return F32_QNAN
+        if ka == "inf" or kb == "inf":
+            if ka == "inf" and kb == "inf":
+                if sa != sb:
+                    return F32_QNAN
+                return (sa << 31) | (0xFF << 23)
+            if ka == "inf":
+                return (sa << 31) | (0xFF << 23)
+            return (sb << 31) | (0xFF << 23)
+        if ka == "zero" and kb == "zero":
+            if sa == 1 and sb == 1:
+                return 0x80000000
+            return 0
+        xa = Fraction(0) if ka == "zero" else va
+        xb = Fraction(0) if kb == "zero" else vb
+        if sa:
+            xa = -xa
+        if sb:
+            xb = -xb
+        total = xa + xb
+        if total == 0:
+            return 0
+        sign = 1 if total < 0 else 0
+        if sign:
+            total = -total
+        return _f32_round(total, sign)
+
+    if op == "f32.mul":
+        sign = sa ^ sb
+        if ka == "nan" or kb == "nan":
+            return F32_QNAN
+        if (ka == "inf" and kb == "zero") or (ka == "zero" and kb == "inf"):
+            return F32_QNAN
+        if ka == "inf" or kb == "inf":
+            return (sign << 31) | (0xFF << 23)
+        if ka == "zero" or kb == "zero":
+            return sign << 31
+        return _f32_round(va * vb, sign)
+
+    if op == "f32.div":
+        sign = sa ^ sb
+        if ka == "nan" or kb == "nan":
+            return F32_QNAN
+        if (ka == "inf" and kb == "inf") or (ka == "zero" and kb == "zero"):
+            return F32_QNAN
+        if ka == "inf":
+            return (sign << 31) | (0xFF << 23)
+        if kb == "inf":
+            return sign << 31
+        if kb == "zero":
+            return (sign << 31) | (0xFF << 23)
+        if ka == "zero":
+            return sign << 31
+        return _f32_round(va / vb, sign)
+
+    raise IRRuntimeError(f"Unknown operator: {op!r}")
+
+
 def apply_binop(op: str, a: int, b: int) -> int:
+    if op.startswith("f32.") or op == "f64.from_f32":
+        return _apply_f32_op(op, a, b)
     if op == "+":
         return i64(a + b)
     if op == "-":

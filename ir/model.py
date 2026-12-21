@@ -207,6 +207,9 @@ BINOPS = frozenset({
     "&", "|", "^", "<<", ">>",
     "<", "<=", ">", ">=", "==", "!=",
     "u64.ushr", "u64.udiv", "u64.urem",
+    "f32.add", "f32.sub", "f32.mul", "f32.div",
+    "f32.lt", "f32.le", "f32.gt", "f32.ge", "f32.eq", "f32.ne",
+    "f32.i64", "f32.to_i64.in_range", "f32.from_f64", "f64.from_f32",
 })
 
 
