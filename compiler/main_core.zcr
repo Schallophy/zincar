@@ -338,6 +338,9 @@ fn compiler_main(h, sp) {
     // Optimization is an explicit switch: the default path (IR text, assembly, hashes) is
     // byte-for-byte unchanged; only with --opt do passes run after cc_front, before printing.
     if (do_opt) {
+        // Drop unreachable functions before the optimizer/inliner; std imports such as
+        // std.io otherwise optimize entire formatting helpers that main never calls.
+        if (do_dce != 0) { dce_module(h); }
         if (do_inline != 0) {
       if (get64(h+160)==BACKEND_NATIVE){ il_mod_ext(h); }
       else { inline_module(h); }
