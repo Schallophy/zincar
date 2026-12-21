@@ -130,8 +130,9 @@ existing prefix and appends records for new stages only. Use
 inventory detects accidental drift, not a deliberate coordinated rewrite of
 both the source and its pins. Keep seed pins immutable and anchor pins append-only in Git.
 
-The cold log reports staged source bytes, each frozen anchor's source size,
-and actual elapsed times. POSIX timings for individual anchors are from
+The default output shows the current phase and total elapsed time. Use
+`--cold --verbose` for the full log. It reports staged source bytes, each frozen anchor's source
+size, and actual elapsed times. POSIX timings for individual anchors are from
 the public driver's empty-cache reconstruction; the independent trust
 reconstruction is timed separately as a whole. Windows reports each native
 or compatibility-built anchor. Timings are elapsed wall time, including the
@@ -152,6 +153,10 @@ Use the desired Python interpreter to invoke the command: it deliberately ignore
 3. The wrapper compares the actual bytes of both seed pairs, both unoptimized tool
    pairs, all three compiler generations and the last two assembly outputs. No
    precomputed compiler hash or retained binary is an input to this check.
+
+Historical boundary tests use the already-built frozen anchors in separate
+scratch directories and can overlap the independent rebuild. After the byte
+comparisons, up to two regression gates run at a time.
 
 The command tests the **working sources**, including local edits. CI runs it on a
 checkout to catch missing source files. It is a recovery test, not a sandbox or a
