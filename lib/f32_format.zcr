@@ -1,0 +1,164 @@
+module f32_format;
+
+include "shortest_decimal.zcr";
+
+// Canonical decimal formatting for IEEE-754 binary32 bit patterns.
+//
+// Input contract: `bits` is a 64-bit word whose low 32 bits hold the binary32
+// pattern (bit 31 sign, bits 30..23 exponent, bits 22..0 fraction); bits
+// 32..63 are ignored. A `u32` bit pattern may be passed directly because it
+// widens to u64, and full words are masked to their low 32 bits.
+//
+// The kernel never evaluates floating-point arithmetic, libc formatting, or
+// locale rules. It uses fixed-size base-10^9 big integers in the current stack
+// frame through the shared shortest_decimal include engine, so output is
+// identical on every target and backend.
+//
+// Canonical text:
+//   NaN (quiet or signaling, any sign/payload)  -> "nan"
+//   +Infinity                                  -> "inf"
+//   -Infinity                                  -> "-inf"
+//   +0                                         -> "0"
+//   -0                                         -> "-0"
+//   other finite values: shortest decimal that rounds back to the exact same
+//   binary32 bit pattern under round-to-nearest, ties-to-even. Among shortest
+//   candidates the closest value to the exact binary value is chosen; an exact
+//   midpoint uses an even final digit. No trailing fractional zero is emitted.
+//     E = decimal exponent of the leading digit (value = d.ddd * 10^E).
+//     Fixed notation is used for -4 <= E <= 8; otherwise scientific notation
+//     is used with a lowercase 'e', explicit '+'/'-', and at least two exponent
+//     digits ("e-05", "e+09", "e-45").
+//   The longest output is 15 bytes ("-1.28031695e-36" or "-0.000106920765").
+
+pub const MAX_BYTES = 15;
+// Error returns use normalized negative errno values.
+pub const ERANGE = 0 - 34;   // destination has fewer bytes than required
+pub const EIO = 0 - 5;       // write made no progress after a short transfer
+
+const MAX_DIGITS = 9;
+const FIXED_MIN = 0 - 4;
+const FIXED_MAX = 8;
+
+unsafe fn fmt_core(bits: u64, dst: []mut u8) i64 {
+    // Keep only the low 32-bit binary32 pattern; sign is bit 31, so the masked
+    // word is a nonnegative i64.
+    let word: i64 = trunc_i64(bits) & 4294967295;
+    var sign = 0;
+    if (((word >> 31) & 1) != 0) { sign = 1; }
+    let expraw = (word >> 23) & 255;
+    let frac = word & 8388607;
+    var w = 0;
+
+    if (expraw == 255) {
+        if (frac != 0) {
+            dst[0] = 110;  // n
+            dst[1] = 97;   // a
+            dst[2] = 110;  // n
+            return 3;
+        }
+        if (sign != 0) {
+            dst[0] = 45;
+            w = 1;
+        }
+        dst[w] = 105;      // i
+        dst[w + 1] = 110;  // n
+        dst[w + 2] = 102;  // f
+        return w + 3;
+    }
+    if (expraw == 0 && frac == 0) {
+        if (sign != 0) {
+            dst[0] = 45;
+            dst[1] = 48;
+            return 2;
+        }
+        dst[0] = 48;
+        return 1;
+    }
+
+    // Decode finite nonzero value = m * 2^e.
+    var m: i64 = 0;
+    var e: i64 = 0;
+    var power_two = 0;
+    if (expraw == 0) {
+        m = frac;
+        e = 0 - 149;
+    } else {
+        m = frac + 8388608;
+        e = expraw - 150;
+        if (frac == 0 && expraw > 1) { power_two = 1; }
+    }
+    return sd_format_finite(sign, m, e, power_two,
+                               self::MAX_DIGITS, self::FIXED_MIN,
+                               self::FIXED_MAX, dst);
+}
+
+// Exact canonical length in bytes, 1..MAX_BYTES.
+pub fn formatted_len(bits: u64) i64 {
+    var tmp: [16]u8 = [];
+    let buf = view_mut(tmp);
+    var n = 0;
+    unsafe { n = self::fmt_core(bits, buf); }
+    return n;
+}
+
+// Format into out without a NUL terminator. Returns the byte count 1..MAX_BYTES,
+// or ERANGE (-34) without modifying out when len(out) is too small.
+pub fn format_bits(bits: u64, out: []mut u8) i64 {
+    var tmp: [16]u8 = [];
+    let buf = view_mut(tmp);
+    var n = 0;
+    unsafe { n = self::fmt_core(bits, buf); }
+    if (n > len(out)) { return self::ERANGE; }
+    var i = 0;
+    while (i < n) {
+        out[i] = buf[i];
+        i = i + 1;
+    }
+    return n;
+}
+
+// Like format_bits, but also writes a terminating NUL at out[n]. Requires
+// len(out) >= n + 1; otherwise returns ERANGE without modifying out.
+pub fn format_bits_z(bits: u64, out: []mut u8) i64 {
+    var tmp: [16]u8 = [];
+    let buf = view_mut(tmp);
+    var n = 0;
+    unsafe { n = self::fmt_core(bits, buf); }
+    if (n + 1 > len(out)) { return self::ERANGE; }
+    var i = 0;
+    while (i < n) {
+        out[i] = buf[i];
+        i = i + 1;
+    }
+    out[n] = 0;
+    return n;
+}
+
+// Format and write all bytes to fd. Returns 0 when every byte was written, or
+// the first negative errno. EINTR is retried, short writes continue the tail,
+// and zero progress returns EIO (-5); a failing call may leave a prefix.
+pub fn write_bits(fd: i64, bits: u64) i64 {
+    var tmp: [16]u8 = [];
+    let buf = view_mut(tmp);
+    var n = 0;
+    unsafe { n = self::fmt_core(bits, buf); }
+    var done = 0;
+    while (done < n) {
+        let r = write_view(fd, buf[done..n]);
+        if (r == 0 - 4) { continue; }
+        if (r < 0) { return r; }
+        if (r == 0) { return self::EIO; }
+        if (r > n - done) { return self::EIO; }
+        done = done + r;
+    }
+    return 0;
+}
+
+// Explicitly named aliases for callers that want the operation in the name.
+pub fn f32_format_bits(bits: u64, out: []mut u8) i64 {
+    return self::format_bits(bits, out);
+}
+
+pub fn write_f32_bits(fd: i64, bits: u64) i64 {
+    return self::write_bits(fd, bits);
+}
