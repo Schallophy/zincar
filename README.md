@@ -44,9 +44,9 @@ distribution, not a standalone one-binary installer.
 - **Check or optimise:** use `--safe` for the checked subset and `--opt`
   to enable optional optimisations. On POSIX, `zincar check FILE` checks
   a file without writing an executable.
-- **Linux single-binary AOT proof:** the stateless `tools/native_driver.zcr`
+- **Linux x86-64 and Apple Silicon single-binary AOT proof:** the native driver
   image handles `build`/`check` with embedded standard-library sources. See
-  [native distribution prerequisites](docs/native-distribution-plan.md#current-linux-x86-64-proof)
+  [native distribution prerequisites](docs/native-distribution-plan.md#current-native-aot-proof)
   for its build command and acceptance test; `./bin/zincar` remains the
   source bootstrap and development launcher.
 
