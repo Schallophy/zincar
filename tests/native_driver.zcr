@@ -1,0 +1,392 @@
+// native_driver.zcr — Linux x86-64 single-native-executable release proof.
+//
+// Builds tools/native_driver.zcr with the cached test toolchain, copies ONLY
+// the resulting executable into a clean user bin directory, and invokes it by
+// name on PATH from a different empty working directory with no checkout,
+// helper tools, Python, or Clang in PATH. It compiles and runs a trivial
+// program and a checked std.io + explicit-module-source program, checks
+// stdout/exit status and exact directory contents, and inspects ELF needs.
+
+include "lib/suite.zcr";
+
+const ND_OUT_CAP = 262144;
+const ND_DIR_MAX = 16;
+
+fn nd_skip(target) i64 {
+    if (zcr_strcmp(target, "linux-x86_64") != 0) {
+        tst_out("NATIVE DRIVER SKIP: requires the Linux x86-64 target\n");
+        return 1;
+    }
+    return 0;
+}
+
+fn nd_name_eq(p, n, s) i64 {
+    let m = zcr_strlen(s);
+    if (n != m) { return 0; }
+    if (n == 0) { return 1; }
+    if (zcr_strncmp(p, s, n) != 0) { return 0; }
+    return 1;
+}
+
+fn nd_copy_file(src, dst) i64 {
+    sys_unlink(dst);
+    let in = sys_open(src, 0);
+    if (in < 0) { return 0; }
+    let out = sys_create(dst, 493);
+    if (out < 0) { sys_close(in); return 0; }
+    let buf = alloc(65536);
+    var ok = 1;
+    while (1) {
+        let n = sys_read(in, buf, 65536);
+        if (n == 0) { break; }
+        if (n < 0 && n == 0 - 4) { continue; }
+        if (n < 0) { ok = 0; break; }
+        var off = 0;
+        while (off < n) {
+            let w = sys_write(out, buf + off, n - off);
+            if (w == 0 - 4) { continue; }
+            if (w <= 0) { ok = 0; break; }
+            off = off + w;
+        }
+        if (ok == 0) { break; }
+    }
+    sys_close(in);
+    sys_close(out);
+    if (ok != 0) {
+        if (sys_chmod(dst, 493) != 0) { ok = 0; }
+    }
+    return ok;
+}
+
+fn nd_elf_static(path) i64 {
+    let buf = alloc(4096);
+    let n = zcr_readfile(path, buf, 4095);
+    if (n < 64) { return 0; }
+    if (get8(buf + 0) != 127 || get8(buf + 1) != 69 || get8(buf + 2) != 76 || get8(buf + 3) != 70) { return 0; }
+    if (get8(buf + 4) != 2 || get8(buf + 5) != 1) { return 0; }   // ELF64 little endian
+    if (get8(buf + 16) != 2 || get8(buf + 18) != 62) { return 0; } // ET_EXEC, EM_X86_64
+    let phoff = get64(buf + 32);
+    let phent = get64(buf + 54) & 65535;
+    let phnum = get64(buf + 56) & 65535;
+    if (phent != 56 || phnum == 0) { return 0; }
+    if (phoff < 0 || phnum > 64 || phoff + phnum * phent > n) { return 0; }
+    var i = 0;
+    var loads = 0;
+    while (i < phnum) {
+        let ph = buf + phoff + i * phent;
+        let kind = get64(ph) & 4294967295;
+        if (kind == 2 || kind == 3) { return 0; } // PT_DYNAMIC / PT_INTERP
+        if (kind == 1) { loads = loads + 1; }
+        i = i + 1;
+    }
+    if (loads == 0) { return 0; }
+    return 1;
+}
+
+fn nd_dir_exact(dir, expected, count) i64 {
+    if (count < 0 || count > ND_DIR_MAX) { return 0; }
+    let fd = sys_open_dir(dir);
+    if (fd < 0) { return 0; }
+    let buf = alloc(16384);
+    let seen = alloc(8 * ND_DIR_MAX);
+    zcr_memset(seen, 0, count * 8);
+    var total = 0;
+    while (1) {
+        let n = sys_getdents(fd, buf, 16384);
+        if (n < 0) { sys_close(fd); return 0; }
+        if (n == 0) { break; }
+        var pos = 0;
+        while (pos < n) {
+            let nl = get8(buf + pos);
+            let name = buf + pos + 2;
+            pos = pos + 3 + nl;
+            if (nl == 1 && get8(name) == 46) { continue; }
+            if (nl == 2 && get8(name) == 46 && get8(name + 1) == 46) { continue; }
+            var found = 0;
+            var i = 0;
+            while (i < count) {
+                if (get8(seen + i) == 0 && nd_name_eq(name, nl, get64(expected + i * 8)) != 0) {
+                    put8(seen + i, 1);
+                    found = 1;
+                    break;
+                }
+                i = i + 1;
+            }
+            if (found == 0) { sys_close(fd); return 0; }
+            total = total + 1;
+        }
+    }
+    sys_close(fd);
+    if (total != count) { return 0; }
+    var i = 0;
+    while (i < count) {
+        if (get8(seen + i) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn nd_run_shell(script, cwd, envp, out, cap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, "/bin/sh");
+    put64(av + 8, "-c");
+    put64(av + 16, script);
+    put64(av + 24, 0);
+    return tst_capture_all_in(av, cwd, envp, out, cap);
+}
+
+fn nd_run_program(prog, cwd, envp, out, cap) i64 {
+    let av = alloc(2 * 8);
+    put64(av + 0, prog);
+    put64(av + 8, 0);
+    return tst_capture_all_in(av, cwd, envp, out, cap);
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: native_driver.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    if (nd_skip(target) != 0) { return 0; }
+
+    let st = alloc(16);
+    tst_reset(st);
+    let envbuf = alloc(8192);
+    let env = alloc(16);
+    tst_env(envbuf, env, path);
+
+    let z1 = alloc(1024);
+    let zas = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    tst_path(zas, tools, "zincar-as");
+
+    let driver_s = alloc(1024);
+    let driver_bin = alloc(1024);
+    tst_path(driver_s, scratch, "native.driver.s");
+    tst_path(driver_bin, scratch, "native.driver");
+
+    tst_out("[1/8] build the single native driver from current sources\n");
+    let cc = alloc(16 * 8);
+    put64(cc + 0, z1);
+    put64(cc + 8, "tools/native_driver.zcr");
+    put64(cc + 16, "--target=linux-x86_64");
+    put64(cc + 24, "--stack=1024MiB");
+    put64(cc + 32, "--module-source=compiler/stack_model.zcr");
+    put64(cc + 40, "--module-source=compiler/stack.zcr");
+    put64(cc + 48, "--module-source=compiler/as_arm64.zcr");
+    put64(cc + 56, "--module-source=compiler/as_span.zcr");
+    put64(cc + 64, "--module-source=compiler/as_symbol_sizes.zcr");
+    put64(cc + 72, "--module-source=compiler/as_branch.zcr");
+    put64(cc + 80, "--emit=elf-asm");
+    put64(cc + 88, 0);
+    let cc_code = tst_output(cc, env, driver_s);
+    if (cc_code == 0) { tst_ok(st, "compiler emits standard Linux assembly"); }
+    else { tst_bad(st, "compiler failed to build tools/native_driver.zcr"); }
+    let asv = alloc(4 * 8);
+    put64(asv + 0, zas);
+    put64(asv + 8, driver_s);
+    put64(asv + 16, "--target=linux-x86_64");
+    put64(asv + 24, 0);
+    var built = 0;
+    if (cc_code == 0) {
+        let ac = tst_output(asv, env, driver_bin);
+        if (ac == 0 && tst_chmod_x(driver_bin) == 0) { built = 1; }
+    }
+    if (built != 0) { tst_ok(st, "assembler produces the single executable"); }
+    else { tst_bad(st, "assembler failed to build the native driver"); return tst_summary(st, "NATIVE"); }
+    if (nd_elf_static(driver_bin) != 0) { tst_ok(st, "driver ELF64 x86-64 is static with no PT_INTERP/PT_DYNAMIC"); }
+    else { tst_bad(st, "driver ELF has dynamic/interpreter needs"); }
+
+    let gen_s = alloc(1024);
+    let gen_bin = alloc(1024);
+    let gen_out = alloc(1024);
+    tst_path(gen_s, scratch, "embed.s");
+    tst_path(gen_bin, scratch, "embed");
+    tst_path(gen_out, scratch, "stdlib_embedded.generated");
+    let gcc = alloc(7 * 8);
+    put64(gcc + 0, z1);
+    put64(gcc + 8, "tools/embed_stdlib.zcr");
+    put64(gcc + 16, "--target=linux-x86_64");
+    put64(gcc + 24, "--emit=elf-asm");
+    put64(gcc + 32, 0);
+    let gac = alloc(4 * 8);
+    put64(gac + 0, zas);
+    put64(gac + 8, gen_s);
+    put64(gac + 16, "--target=linux-x86_64");
+    put64(gac + 24, 0);
+    var sync = 0;
+    if (tst_output(gcc, env, gen_s) == 0 && tst_output(gac, env, gen_bin) == 0 &&
+        tst_chmod_x(gen_bin) == 0) {
+        let gav = alloc(2 * 8);
+        put64(gav + 0, gen_bin);
+        put64(gav + 8, 0);
+        if (tst_output(gav, env, gen_out) == 0 &&
+            tst_files_equal(gen_out, "compiler/stdlib_embedded.zcr", env) != 0) {
+            sync = 1;
+        }
+    }
+    if (sync != 0) { tst_ok(st, "embedded stdlib table matches tools/embed_stdlib.zcr"); }
+    else { tst_bad(st, "embedded stdlib table is stale or generator failed"); }
+    sys_unlink(gen_s);
+    sys_unlink(gen_bin);
+    sys_unlink(gen_out);
+
+    tst_out("[2/8] copy only the executable into a clean bin directory\n");
+    let cleanbin = alloc(1024);
+    let clean_x = alloc(1024);
+    tst_path(cleanbin, scratch, "bin");
+    if (sys_mkdir(cleanbin, 511) != 0 && sys_access(cleanbin, 0) != 0) { return 1; }
+    tst_path(clean_x, cleanbin, "zincar");
+    if (nd_copy_file(driver_bin, clean_x) != 0) { tst_ok(st, "only zincar copied to clean bin"); }
+    else { tst_bad(st, "cannot copy the executable"); return tst_summary(st, "NATIVE"); }
+    sys_unlink(driver_s);
+
+    let clean_envbuf = alloc(2048);
+    let clean_env = alloc(16);
+    tst_env(clean_envbuf, clean_env, cleanbin);
+
+    let work = alloc(1024);
+    tst_path(work, scratch, "work");
+    sys_mkdir(work, 511);
+    let f_trivial = alloc(1024);
+    let f_std = alloc(1024);
+    let f_odd = alloc(1024);
+    let f_bad = alloc(1024);
+    let exe_trivial = alloc(1024);
+    let exe_std = alloc(1024);
+    tst_path(f_trivial, work, "trivial.zcr");
+    tst_path(f_std, work, "stdapp.zcr");
+    tst_path(f_odd, work, "odd-name.zcr");
+    tst_path(f_bad, work, "bad.zcr");
+    tst_path(exe_trivial, work, "trivial");
+    tst_path(exe_std, work, "stdapp");
+    tst_write_str(f_trivial, "fn main() i64 { return 42; }\n", env);
+    tst_write_str(f_odd, "module greeting;\npub fn answer() i64 { return 40; }\n", env);
+    tst_write_str(f_std, "use std.io\nuse greeting\nfn main() i64 {\n    if (io::println(\"native driver std.io\") != 0) { return 1; }\n    return greeting::answer() + 2;\n}\n", env);
+    tst_write_str(f_bad, "fn main() i64 { return missing; }\n", env);
+
+    let out = alloc(ND_OUT_CAP);
+    tst_out("[3/8] trivial program: build by name on PATH, empty cwd, clean env\n");
+    let r1 = nd_run_shell("exec zincar build trivial.zcr -o trivial", work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r1) == 0 && tst_len(r1) == 0) { tst_ok(st, "trivial build exits 0 with empty stdout/stderr"); }
+    else { tst_bad(st, "trivial build failed or printed output"); }
+    let rr1 = nd_run_program(exe_trivial, work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(rr1) == 42 && tst_len(rr1) == 0) { tst_ok(st, "trivial program exits 42 with empty output"); }
+    else { tst_bad(st, "trivial program result mismatch"); }
+    if (nd_elf_static(exe_trivial) != 0) { tst_ok(st, "trivial output is static ELF64 with no runtime dependencies"); }
+    else { tst_bad(st, "trivial output has dynamic/interpreter needs"); }
+
+    tst_out("[4/8] std.io + explicit local module source, default checked mode\n");
+    let r2 = nd_run_shell("exec zincar build stdapp.zcr --module-source odd-name.zcr -o stdapp",
+                          work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r2) == 0 && tst_len(r2) == 0) { tst_ok(st, "stdapp build exits 0 with empty output"); }
+    else { tst_bad(st, "stdapp build failed or printed output"); }
+    let rr2 = nd_run_program(exe_std, work, clean_env, out, ND_OUT_CAP - 1);
+    let want = "native driver std.io\n";
+    if (tst_code(rr2) == 42 && tst_len(rr2) == zcr_strlen(want) &&
+        tst_eq(out, tst_len(rr2), want, zcr_strlen(want)) != 0) {
+        tst_ok(st, "stdapp exits 42 and prints exact stdout");
+    } else { tst_bad(st, "stdapp stdout/exit mismatch"); }
+    if (nd_elf_static(exe_std) != 0) { tst_ok(st, "stdapp output is static ELF64 with no runtime dependencies"); }
+    else { tst_bad(st, "stdapp output has dynamic/interpreter needs"); }
+
+    tst_out("[5/8] exact directory contents and --opt rebuild\n");
+    let names = alloc(6 * 8);
+    put64(names + 0, "trivial.zcr");
+    put64(names + 8, "odd-name.zcr");
+    put64(names + 16, "stdapp.zcr");
+    put64(names + 24, "bad.zcr");
+    put64(names + 32, "trivial");
+    put64(names + 40, "stdapp");
+    if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "only requested sources and outputs exist"); }
+    else { tst_bad(st, "unexpected files created in working directory"); }
+    let r3 = nd_run_shell("exec zincar build stdapp.zcr --module-source odd-name.zcr --target=linux-x86_64 --opt --safe -o stdapp",
+                          work, clean_env, out, ND_OUT_CAP - 1);
+    let rr3 = nd_run_program(exe_std, work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r3) == 0 && tst_len(r3) == 0 && tst_code(rr3) == 42 &&
+        tst_len(rr3) == zcr_strlen(want) && tst_eq(out, tst_len(rr3), want, zcr_strlen(want)) != 0 &&
+        nd_dir_exact(work, names, 6) != 0) {
+        tst_ok(st, "--opt --safe rebuild stays clean and keeps behavior");
+    } else { tst_bad(st, "--opt --safe rebuild failed"); }
+
+    tst_out("[6/8] check succeeds without creating files\n");
+    let r4 = nd_run_shell("exec zincar check stdapp.zcr --module-source odd-name.zcr",
+                          work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r4) == 0 && tst_len(r4) == 0 && nd_dir_exact(work, names, 6) != 0) {
+        tst_ok(st, "check exits 0 and creates no files");
+    } else { tst_bad(st, "clean check failed or created files"); }
+
+    tst_out("[7/8] diagnostics and failed build preserve output and directory\n");
+    let r5 = nd_run_shell("exec zincar check bad.zcr", work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r5) == 1 && tst_find(out, tst_len(r5), "undefined variable missing") >= 0) {
+        tst_ok(st, "invalid check exits 1 with compiler diagnostic");
+    } else { tst_bad(st, "invalid check diagnostic mismatch"); }
+    let r6 = nd_run_shell("exec zincar build bad.zcr -o trivial", work, clean_env, out, ND_OUT_CAP - 1);
+    let rr6 = nd_run_program(exe_trivial, work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r6) == 1 && tst_find(out, tst_len(r6), "compile failed") >= 0 &&
+        tst_code(rr6) == 42 && nd_dir_exact(work, names, 6) != 0) {
+        tst_ok(st, "failed build exits 1, leaves old executable and no temp files");
+    } else { tst_bad(st, "failed build did not preserve output or created files"); }
+
+    tst_out("[8/8] raw mode, explicit target and safety boundary\n");
+    let f_raw = alloc(1024);
+    let exe_raw = alloc(1024);
+    tst_path(f_raw, work, "raw.zcr");
+    tst_path(exe_raw, work, "rawapp");
+    tst_write_str(f_raw, "fn main() i64 { let p = alloc(8); return 42; }\n", env);
+    let r7 = nd_run_shell("exec zincar build raw.zcr -o rawapp", work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r7) == 1 && tst_find(out, tst_len(r7), "requires an unsafe context") >= 0 &&
+        sys_access(exe_raw, 0) != 0) {
+        tst_ok(st, "default checked mode rejects raw allocation");
+    } else { tst_bad(st, "default checked mode did not reject raw allocation"); }
+    let r8 = nd_run_shell("exec zincar build raw.zcr --raw --target=linux-x86_64 -o rawapp",
+                          work, clean_env, out, ND_OUT_CAP - 1);
+    let rr8 = nd_run_program(exe_raw, work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r8) == 0 && tst_len(r8) == 0 && tst_code(rr8) == 42) {
+        tst_ok(st, "--raw with explicit --target=linux-x86_64 builds and runs");
+    } else { tst_bad(st, "--raw build failed"); }
+    sys_unlink(exe_raw);
+    sys_unlink(f_raw);
+    if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "temporary raw test files clean up exactly"); }
+    else { tst_bad(st, "raw test left unexpected files"); }
+
+    let f_fstr = alloc(1024);
+    let exe_fstr = alloc(1024);
+    tst_path(f_fstr, work, "fstr.zcr");
+    tst_path(exe_fstr, work, "fstrapp");
+    tst_write_str(f_fstr, "use std.io\nfn main() i64 {\n    io::println(f\"answer={40 + 2}\");\n    return 42;\n}\n", env);
+    let r9 = nd_run_shell("exec zincar build fstr.zcr -o fstrapp", work, clean_env, out, ND_OUT_CAP - 1);
+    let rr9 = nd_run_program(exe_fstr, work, clean_env, out, ND_OUT_CAP - 1);
+    let fstr_want = "answer=42\n";
+    if (tst_code(r9) == 0 && tst_len(r9) == 0 && tst_code(rr9) == 42 &&
+        tst_len(rr9) == zcr_strlen(fstr_want) &&
+        tst_eq(out, tst_len(rr9), fstr_want, zcr_strlen(fstr_want)) != 0) {
+        tst_ok(st, "f-string through embedded std.io builds and prints exactly");
+    } else { tst_bad(st, "f-string native proof failed"); }
+    sys_unlink(exe_fstr);
+    sys_unlink(f_fstr);
+    if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "f-string test leaves exact directory contents"); }
+    else { tst_bad(st, "f-string test left unexpected files"); }
+
+    let f_time = alloc(1024);
+    let exe_time = alloc(1024);
+    tst_path(f_time, work, "timeapp.zcr");
+    tst_path(exe_time, work, "timeapp");
+    tst_write_str(f_time, "use std.time\nfn main() i64 {\n    if (time::monotonic_ns() < 0) { return 1; }\n    return 42;\n}\n", env);
+    let r10 = nd_run_shell("exec zincar build timeapp.zcr -o timeapp", work, clean_env, out, ND_OUT_CAP - 1);
+    let rr10 = nd_run_program(exe_time, work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r10) == 0 && tst_len(r10) == 0 && tst_code(rr10) == 42 && tst_len(rr10) == 0) {
+        tst_ok(st, "std.time embedded providers build and run");
+    } else { tst_bad(st, "std.time embedded provider proof failed"); }
+    sys_unlink(exe_time);
+    sys_unlink(f_time);
+    if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "std.time test leaves exact directory contents"); }
+    else { tst_bad(st, "std.time test left unexpected files"); }
+
+    return tst_summary(st, "NATIVE DRIVER");
+}

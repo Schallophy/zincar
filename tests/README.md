@@ -113,6 +113,7 @@ The Python side (`cc/` + `asm0/`) only builds `seed/` and no longer syncs with `
 | `stdlib.zcr` | S5a | standard library layering: rt has no orphan functions + the compiler does not depend on lib in reverse + 256 KiB short write |
 | `syscalls.zcr` | S5c | allowlist closed set: golden five-name/sixth-name diagnostics; spec/zincar tables agree; three-argument `sys_open` rejection golden |
 | `zincaras.zcr` | S6 | fixed ELF/diagnostic goldens; complete live ELF, native smoke and exact self-assembly |
+| `native_driver.zcr` | Linux release | single native driver built from current sources; clean-dir/PATH proof with embedded `std.io`/`std.time`, explicit module source, output/ELF checks |
 | `build.zcr` | S6b | build entry: host default target / equivalent to the two-stage build / cache does not lie / error codes / intermediate file cleanup |
 | `target.zcr` | S8a | target abstraction: user entry detects the host / low-level zincar1 stays linux / golden diagnostics / arm64 behaviour |
 | `capacity.zcr` | S9 | capacity guardrails: zincar1/zincar-ast diagnostics do not crash / stack derived from `AST_MAX` / Python reference accounting |
