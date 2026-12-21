@@ -1,0 +1,22 @@
+// Windows-hosted driver core for the standalone native driver.
+//
+// The C host in tools/native_driver_host_windows.c owns CLI dispatch, UTF-16
+// conversion, in-process output capture, the Win32 runtime bridge and
+// in-memory PE execution. It calls the live compiler and assembler entries
+// exported through tools/native_driver_windows_cabi.zcr. Unlike the POSIX
+// core, no fork/pipe/exec syscalls are compiled: the host runs each tool on a
+// large-stack worker thread and supplies the zc_host_* primitives.
+unsafe module native_driver_windows_core
+
+include "../compiler/main_core.zcr";
+include "../compiler/as_core.zcr";
+
+pub fn compiler_entry(h, sp) i64 {
+    let rc: i64 = compiler_main(h, sp);
+    return rc;
+}
+
+pub fn assembler_entry(h, sp) i64 {
+    let rc: i64 = assembler_driver_main(h, sp, 1);
+    return rc;
+}

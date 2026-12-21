@@ -124,7 +124,7 @@ The Python side (`cc/` + `asm0/`) only builds `seed/` and no longer syncs with `
 | `stdlib.zcr` | S5a | standard library layering: rt has no orphan functions + the compiler does not depend on lib in reverse + 256 KiB short write |
 | `syscalls.zcr` | S5c | allowlist closed set: golden five-name/sixth-name diagnostics; spec/zincar tables agree; three-argument `sys_open` rejection golden |
 | `zincaras.zcr` | S6 | fixed ELF/diagnostic goldens; complete live ELF, native smoke and exact self-assembly |
-| `native_driver.zcr` | Linux x86-64 and Apple Silicon | single native binary built from the shared C-ABI driver core plus the platform host; clean-dir/PATH proof for AOT `build`/`check` with embedded `std.io`/`std.time`/portable float modules and single-file `run` with exact argv/stdin/stdout/stderr/exit/signal, option diagnostics, no runtime files, opt-in `--cache` hit/miss/source/flags/corruption/concurrency/no-write behavior and Linux W^X memfd checks |
+| `native_driver.zcr` | Linux x86-64 and Apple Silicon | single native binary built from the shared C-ABI driver core plus the platform host; clean-dir/PATH proof for AOT `build`/`check` with embedded `std.io`/`std.time`/portable float modules and single-file `run` with exact argv/stdin/stdout/stderr/exit/signal, option diagnostics, no runtime files, opt-in `--cache` hit/miss/source/flags/corruption/concurrency/no-write behavior and Linux W^X memfd checks; versioned package layout, manifest/checksum verification and reproducible rebuild |
 | `build.zcr` | S6b | build entry: host default target / equivalent to the two-stage build / cache does not lie / error codes / intermediate file cleanup |
 | `target.zcr` | S8a | target abstraction: user entry detects the host / low-level zincar1 stays linux / golden diagnostics / arm64 behaviour |
 | `capacity.zcr` | S9 | capacity guardrails: zincar1/zincar-ast diagnostics do not crash / stack derived from `AST_MAX` / Python reference accounting |
@@ -199,6 +199,12 @@ applicable, the exact stdout and stderr bytes. Python 3.9 remains the floor.
 | Core checks on all three | Generic functions and enums, local/function/nested records, value semantics, Option/Result, `?` and defer with normal/error file cleanup, `std:io` pipes, native JSONL oracle (plain and optimized), zscan, zcat, CLI usage | Same | Same |
 | Strict/extended | Existing strict/trust suite, negative and IR/LLVM feature tests, named zjq from root and subdirectory, ELF assembly/linker and native C ABI, Intel Mach-O cross-assembly | Existing strict/trust suite, external-project cache/driver, named zjq from root and subdirectory, Mach-O assembly, native Darwin C ABI and Linux C ABI cross-emission | Existing source installation/recovery and cache tests, installed zjq and zjsonlint, COFF and native C ABI; native legacy/cold checks run independently |
 | Independent cold | Python 3.9 plus frozen-input audits; Python 3.12 with isolated interpretation and first-use zscan after cold output disposal | Source-only cold, independent checkout | Source-only cold, independent checkout plus native second/third generation and Windows syscall/stack/directory probes |
+
+On Windows, `tests/jit_windows.py` (called by `tests/windows_install.py`)
+also builds, checksum-verifies and runs the packaged standalone Windows x64
+driver in a clean bin directory with only that directory on PATH, covering AOT
+`build`/`check`, embedded stdlib, in-memory PE `run`, argv/binary stdio,
+trap/exit mapping, option diagnostics and no runtime files.
 
 The core uses checked optimized language fixtures on POSIX (as in the prior
 macOS probes) and checked unoptimized language fixtures on Windows (as in the

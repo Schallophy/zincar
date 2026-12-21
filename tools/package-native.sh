@@ -1,0 +1,464 @@
+#!/bin/sh
+# Package and verify the standalone native Zincar driver.
+#
+#   sh tools/package-native.sh build [OUT_DIR]
+#   sh tools/package-native.sh verify PACKAGE_DIR
+#
+# `build` emits the host C-ABI driver object from the live compiler, links it
+# with the platform C host through Clang (build-time only), and writes a
+# deterministic directory package:
+#
+#   OUT_DIR/zincar-native-<version>-<target>/
+#     bin/zincar[.exe]
+#     LICENSE
+#     native-manifest.json
+#     SHA256SUMS
+#
+# The manifest records the target, source commit, compiler anchor, build
+# toolchain line and the SHA-256/size of each payload file. `verify` checks the
+# checksums and manifest, then (on the matching host) copies only the executable
+# into a clean bin directory and runs embedded-stdlib build/check/run smoke
+# tests with no checkout, Python or Clang on PATH.
+set -eu
+
+usage() {
+    echo 'Usage: sh tools/package-native.sh build [OUT_DIR]' >&2
+    echo '       sh tools/package-native.sh verify PACKAGE_DIR' >&2
+    exit 2
+}
+
+fail() {
+    echo "package-native: $*" >&2
+    exit 1
+}
+
+case "${1-}" in
+    build|verify) ;;
+    -h|--help|'') usage ;;
+    *) usage ;;
+esac
+mode=$1
+case "$mode" in
+    build)
+        if [ "$#" -gt 2 ]; then usage; fi
+        out_dir=${2:-dist}
+        ;;
+    verify)
+        if [ "$#" -ne 2 ]; then usage; fi
+        package_arg=$2
+        ;;
+esac
+
+root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
+cd "$root"
+if [ ! -f compiler/main_core.zcr ] || [ ! -f bootstrap.lock ]; then
+    fail 'run from a Zincar source checkout root'
+fi
+
+host_target() {
+    system=$(uname -s)
+    machine=$(uname -m)
+    case "$system" in
+        Linux)
+            if [ "$machine" = x86_64 ]; then echo linux-x86_64; else echo "unsupported:$system/$machine"; fi
+            ;;
+        Darwin)
+            if [ "$machine" = arm64 ]; then echo macos-aarch64; else echo "unsupported:$system/$machine"; fi
+            ;;
+        MINGW*|MSYS*|CYGWIN*)
+            if [ "$machine" = x86_64 ]; then echo windows-x86_64; else echo "unsupported:$system/$machine"; fi
+            ;;
+        *)
+            echo "unsupported:$system/$machine"
+            ;;
+    esac
+}
+
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}' | tr -d '\r'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}' | tr -d '\r'
+    else
+        fail 'need sha256sum or shasum'
+    fi
+}
+
+sha256_check_dir() {
+    dir=$1
+    if command -v sha256sum >/dev/null 2>&1; then
+        (cd "$dir" && sha256sum -c SHA256SUMS >/dev/null)
+    elif command -v shasum >/dev/null 2>&1; then
+        (cd "$dir" && shasum -a 256 -c SHA256SUMS >/dev/null)
+    else
+        fail 'need sha256sum or shasum'
+    fi
+}
+
+manifest_field() {
+    sed -n "s/^  \"$2\": \"\\(.*\\)\",\$/\\1/p" "$1" | head -n 1
+}
+
+escape_json() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+}
+
+target=$(host_target)
+
+repo_commit() {
+    if command -v git >/dev/null 2>&1; then
+        c=$(git rev-parse HEAD 2>/dev/null | tr -d '\r' || true)
+        if [ -n "$c" ] && [ "${#c}" = 40 ]; then
+            printf '%s\n' "$c"
+            return 0
+        fi
+    fi
+    echo unknown
+}
+
+version_label() {
+    anchor=$(awk '/^chain = / { last = $NF } END { print last }' bootstrap.lock)
+    [ -n "$anchor" ] || anchor=unknown
+    if [ -n "${ZINCAR_NATIVE_VERSION:-}" ]; then
+        version=$ZINCAR_NATIVE_VERSION
+        commit=override
+    else
+        commit=$(repo_commit)
+        if [ "$commit" = unknown ]; then
+            version=$anchor
+        else
+            short=$(printf '%s' "$commit" | cut -c1-12)
+            version="$anchor-g$short"
+        fi
+    fi
+    case "$version" in
+        *[!A-Za-z0-9._+-]*) fail "invalid version label: $version" ;;
+    esac
+}
+
+if [ "$mode" = build ]; then
+    case "$target" in
+        linux-x86_64|macos-aarch64|windows-x86_64) ;;
+        unsupported:Darwin/x86_64)
+            fail 'native single-binary packaging for macos-x86_64 needs a hosted x86-64 Mach-O C ABI; see docs/native-distribution-plan.md'
+            ;;
+        unsupported:Linux/aarch64)
+            fail 'native single-binary packaging for linux-aarch64 needs hosted ELF AArch64 C ABI and native source tools; see docs/native-distribution-plan.md'
+            ;;
+        unsupported:*)
+            fail "no standalone native driver target for this host ($target); see docs/native-distribution-plan.md"
+            ;;
+    esac
+    # Select the installed tool pair. ZINCAR_TOOLS_DIR, ZINCAR_C1 and ZINCAR_AS
+    # are explicit overrides used by CI scratch roots.
+    suffix=
+    if [ "$target" = windows-x86_64 ]; then suffix=.exe; fi
+    tools_dir=${ZINCAR_TOOLS_DIR:-.build}
+    c1=${ZINCAR_C1:-}
+    asm=${ZINCAR_AS:-}
+    if [ -z "$c1" ] || [ -z "$asm" ]; then
+        if [ "$target" = windows-x86_64 ] && [ -f "$tools_dir/windows-x86_64/current" ]; then
+            tag=$(tr -d '\r\n' < "$tools_dir/windows-x86_64/current")
+            if [ -n "$c1" ]; then :; else c1="$tools_dir/windows-x86_64/$tag/zincar1.exe"; fi
+            if [ -n "$asm" ]; then :; else asm="$tools_dir/windows-x86_64/$tag/zincar-as.exe"; fi
+        else
+            if [ -z "$c1" ]; then
+                if [ -x "$tools_dir/zincar1$suffix" ]; then c1="$tools_dir/zincar1$suffix"
+                elif [ -x "$tools_dir/test/zincar1$suffix" ]; then c1="$tools_dir/test/zincar1$suffix"; fi
+            fi
+            if [ -z "$asm" ]; then
+                if [ -x "$tools_dir/zincar-as$suffix" ]; then asm="$tools_dir/zincar-as$suffix"
+                elif [ -x "$tools_dir/test/zincar-as$suffix" ]; then asm="$tools_dir/test/zincar-as$suffix"; fi
+            fi
+        fi
+    fi
+    if [ -z "$c1" ] || [ ! -x "$c1" ]; then
+        fail "compiler tool not found; run tools/bootstrap.py --install or set ZINCAR_C1"
+    fi
+    if [ -z "$asm" ] || [ ! -x "$asm" ]; then
+        fail "assembler tool not found; run tools/bootstrap.py --install or set ZINCAR_AS"
+    fi
+
+    clang=${CLANG:-}
+    if [ -z "$clang" ]; then
+        if [ "$target" = windows-x86_64 ]; then
+            clang=$(command -v clang.exe 2>/dev/null || true)
+            if [ -z "$clang" ] && [ -n "${ProgramFiles:-}" ] && [ -x "$ProgramFiles/LLVM/bin/clang.exe" ]; then
+                clang="$ProgramFiles/LLVM/bin/clang.exe"
+            fi
+        else
+            clang=$(command -v clang 2>/dev/null || command -v cc 2>/dev/null || true)
+        fi
+    fi
+    [ -n "$clang" ] || fail 'Clang is required at driver-build time'
+    if [ "$target" = windows-x86_64 ] && command -v cygpath >/dev/null 2>&1; then
+        c1=$(cygpath -u "$c1")
+        asm=$(cygpath -u "$asm")
+        clang=$(cygpath -u "$clang")
+    fi
+    toolchain=$("$clang" --version | head -n 1 | tr -d '\r')
+    [ -n "$toolchain" ] || toolchain=unknown
+
+    version_label
+    anchor=$(awk '/^chain = / { last = $NF } END { print last }' bootstrap.lock)
+    [ -n "$anchor" ] || anchor=unknown
+    commit=$(repo_commit)
+
+    case "$target" in
+        linux-x86_64)
+            entry=tools/native_driver_cabi.zcr
+            core=tools/native_driver_core.zcr
+            host=tools/native_driver_host.c
+            emit=--emit=elf-asm
+            extra=
+            exe_name=zincar
+            ;;
+        macos-aarch64)
+            entry=tools/native_driver_cabi.zcr
+            core=tools/native_driver_core.zcr
+            host=tools/native_driver_host.c
+            emit=--emit=asm
+            extra=
+            exe_name=zincar
+            ;;
+        windows-x86_64)
+            entry=tools/native_driver_windows_cabi.zcr
+            core=tools/native_driver_windows_core.zcr
+            host=tools/native_driver_host_windows.c
+            emit=--emit=coff-asm
+            extra=--c-host-runtime
+            exe_name=zincar.exe
+            ;;
+    esac
+
+    mkdir -p "$out_dir"
+    pkg="$out_dir/zincar-native-$version-$target"
+    stage=$(mktemp -d "$out_dir/.zincar-native.XXXXXX")
+    cleanup() {
+        rm -rf "$stage"
+    }
+    trap cleanup EXIT HUP INT TERM
+    mkdir -p "$stage/bin" "$stage/work"
+    driver_s="$stage/work/driver.s"
+
+    if [ "$target" = windows-x86_64 ] && command -v cygpath >/dev/null 2>&1; then
+        cwd_arg=$(cygpath -m "$root")
+    else
+        cwd_arg="$root"
+    fi
+    "$c1" "$entry" "--target=$target" "$emit" --c-abi $extra \
+        "--source-cwd=$cwd_arg" \
+        "--module-source=$core" \
+        --module-source=compiler/stack_model.zcr \
+        --module-source=compiler/stack.zcr \
+        --module-source=compiler/as_arm64.zcr \
+        --module-source=compiler/as_span.zcr \
+        --module-source=compiler/as_symbol_sizes.zcr \
+        --module-source=compiler/as_branch.zcr \
+        > "$driver_s"
+
+    out_exe="$stage/bin/$exe_name"
+    case "$target" in
+        linux-x86_64)
+            "$clang" -O2 -c "$host" -o "$stage/work/host.o"
+            "$clang" -c "$driver_s" -o "$stage/work/driver.o"
+            "$clang" -static -Wl,-z,noexecstack -Wl,--build-id=none \
+                "$stage/work/host.o" "$stage/work/driver.o" -o "$out_exe"
+            ;;
+        macos-aarch64)
+            "$clang" -O2 -c "$host" -o "$stage/work/host.o"
+            "$clang" -c "$driver_s" -o "$stage/work/driver.o"
+            "$clang" "$stage/work/host.o" "$stage/work/driver.o" -o "$out_exe"
+            ;;
+        windows-x86_64)
+            "$clang" --target=x86_64-pc-windows-msvc -O2 -c "$host" -o "$stage/work/host.obj"
+            "$clang" --target=x86_64-pc-windows-msvc -c "$driver_s" -o "$stage/work/driver.obj"
+            "$clang" --target=x86_64-pc-windows-msvc -fuse-ld=lld \
+                -Xlinker -entry:wmainCRTStartup -Xlinker -Brepro \
+                "$stage/work/host.obj" "$stage/work/driver.obj" -o "$out_exe"
+            ;;
+    esac
+    chmod 755 "$out_exe"
+    rm -rf "$stage/work"
+    cp LICENSE "$stage/LICENSE"
+
+    manifest="$stage/native-manifest.json"
+    exe_rel="bin/$exe_name"
+    exe_sha=$(sha256_file "$stage/$exe_rel")
+    exe_size=$(wc -c < "$stage/$exe_rel" | tr -d ' \r\n')
+    lic_sha=$(sha256_file "$stage/LICENSE")
+    lic_size=$(wc -c < "$stage/LICENSE" | tr -d ' \r\n')
+    {
+        printf '{\n'
+        printf '  "schema": 1,\n'
+        printf '  "name": "zincar-native",\n'
+        printf '  "version": "%s",\n' "$(escape_json "$version")"
+        printf '  "target": "%s",\n' "$(escape_json "$target")"
+        printf '  "commit": "%s",\n' "$(escape_json "$commit")"
+        printf '  "compiler_anchor": "%s",\n' "$(escape_json "$anchor")"
+        printf '  "toolchain": "%s",\n' "$(escape_json "$toolchain")"
+        printf '  "executable": "%s",\n' "$exe_rel"
+        printf '  "files": [\n'
+        printf '    {"path": "LICENSE", "sha256": "%s", "size": %s},\n' "$lic_sha" "$lic_size"
+        printf '    {"path": "%s", "sha256": "%s", "size": %s}\n' "$exe_rel" "$exe_sha" "$exe_size"
+        printf '  ]\n'
+        printf '}\n'
+    } > "$manifest"
+    manifest_sha=$(sha256_file "$manifest")
+    manifest_size=$(wc -c < "$manifest" | tr -d ' \r\n')
+    {
+        printf '%s  %s\n' "$lic_sha" LICENSE
+        printf '%s  %s\n' "$exe_sha" "$exe_rel"
+        printf '%s  %s\n' "$manifest_sha" native-manifest.json
+    } > "$stage/SHA256SUMS"
+
+    rm -rf "$pkg"
+    mv "$stage" "$pkg"
+    trap - EXIT HUP INT TERM
+    echo "Packaged $pkg"
+    echo "  version=$version target=$target commit=$commit anchor=$anchor"
+    echo "  toolchain=$toolchain"
+    echo "  sha256=$exe_sha ($exe_rel)"
+    exit 0
+fi
+
+# ---------------------------------------------------------------- verify
+pkg=$package_arg
+if [ ! -d "$pkg" ]; then fail "package directory not found: $pkg"; fi
+pkg=$(CDPATH= cd -- "$pkg" && pwd -P)
+[ -f "$pkg/native-manifest.json" ] || fail 'missing native-manifest.json'
+[ -f "$pkg/SHA256SUMS" ] || fail 'missing SHA256SUMS'
+sha256_check_dir "$pkg" || fail 'SHA256SUMS verification failed'
+manifest="$pkg/native-manifest.json"
+m_target=$(manifest_field "$manifest" target)
+m_version=$(manifest_field "$manifest" version)
+m_commit=$(manifest_field "$manifest" commit)
+m_anchor=$(manifest_field "$manifest" compiler_anchor)
+m_exec=$(manifest_field "$manifest" executable)
+[ -n "$m_target" ] && [ -n "$m_version" ] && [ -n "$m_commit" ] || fail 'manifest is missing required fields'
+[ -n "$m_exec" ] || fail 'manifest has no executable'
+[ -f "$pkg/$m_exec" ] || fail "manifest executable is missing: $m_exec"
+if [ "$m_target" = linux-x86_64 ] || [ "$m_target" = macos-aarch64 ]; then
+    [ "$m_exec" = bin/zincar ] || fail "unexpected executable layout: $m_exec"
+elif [ "$m_target" = windows-x86_64 ]; then
+    [ "$m_exec" = bin/zincar.exe ] || fail "unexpected executable layout: $m_exec"
+else
+    fail "unknown target in manifest: $m_target"
+fi
+expected_sha=$(awk -v f="$m_exec" '$2 == f { print $1 }' "$pkg/SHA256SUMS")
+actual_sha=$(sha256_file "$pkg/$m_exec")
+[ -n "$expected_sha" ] && [ "$expected_sha" = "$actual_sha" ] || fail 'manifest executable hash mismatch'
+echo "Verified package: $pkg"
+echo "  version=$m_version target=$m_target commit=$m_commit anchor=$m_anchor"
+echo "  sha256=$actual_sha ($m_exec)"
+if [ "$m_target" != "$target" ]; then
+    echo "Checksum verification only: package target $m_target does not match host $target"
+    exit 0
+fi
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-native-verify.XXXXXX")
+cleanup_verify() {
+    rm -rf "$work"
+}
+trap cleanup_verify EXIT HUP INT TERM
+mkdir -p "$work/bin" "$work/work" "$work/tmp"
+exe_name=${m_exec##*/}
+clean_exe="$work/bin/$exe_name"
+cp "$pkg/$m_exec" "$clean_exe"
+chmod 755 "$clean_exe"
+count=$(ls -A "$work/bin" | wc -l | tr -d ' \r\n')
+[ "$count" = 1 ] || fail 'clean bin directory has unexpected files'
+
+cat > "$work/work/trivial.zcr" <<'EOF'
+fn main() i64 { return 42; }
+EOF
+cat > "$work/work/stdapp.zcr" <<'EOF'
+use std.io
+fn main() i64 {
+    if (io::println("native package") != 0) { return 1; }
+    return 42;
+}
+EOF
+cat > "$work/work/args.zcr" <<'EOF'
+use std.io
+use std.args
+fn main() i64 {
+    var i = 1;
+    while (i < args::count()) {
+        if (io::write_line(io::STDOUT, args::get(i)) < 0) { return 2; }
+        i = i + 1;
+    }
+    return 42;
+}
+EOF
+cat > "$work/work/bad.zcr" <<'EOF'
+fn main() i64 { return missing; }
+EOF
+
+clean_run() {
+    # Invoke from the isolated work directory with only the copied binary on
+    # PATH (plus the Windows system root for the OS loader/temp policy).
+    if [ "$m_target" = windows-x86_64 ]; then
+        ( cd "$work/work" && env -i PATH="$work/bin" PATHEXT='.COM;.EXE;.BAT;.CMD' TMPDIR="$work/tmp" TMP="$work/tmp" TEMP="$work/tmp" SYSTEMROOT="${SYSTEMROOT:-}" WINDIR="${WINDIR:-}" "$@" )
+    else
+        ( cd "$work/work" && env -i PATH="$work/bin" TMPDIR="$work/tmp" TMP="$work/tmp" TEMP="$work/tmp" "$@" )
+    fi
+}
+
+run_driver() {
+    if [ "$m_target" = windows-x86_64 ]; then
+        clean_run "$work/bin/$exe_name" "$@"
+    else
+        clean_run zincar "$@"
+    fi
+}
+
+status=0
+run_driver check trivial.zcr > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 0 ] || fail 'clean check failed'
+[ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'clean check produced output'
+
+status=0
+built_name=stdapp
+if [ "$m_target" = windows-x86_64 ]; then built_name=stdapp.exe; fi
+run_driver build stdapp.zcr -o "$built_name" > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 0 ] || fail 'clean build failed'
+[ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'clean build produced output'
+built="$work/work/$built_name"
+[ -f "$built" ] || fail 'clean build did not create the requested output'
+status=0
+clean_run "$built" > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 42 ] || fail 'built program returned the wrong exit code'
+[ "$(cat "$work/out")" = 'native package' ] || fail 'built program stdout mismatch'
+[ ! -s "$work/err" ] || fail 'built program wrote stderr'
+
+status=0
+run_driver run trivial.zcr > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 42 ] || fail 'clean run returned the wrong exit code'
+[ ! -s "$work/out" ] && [ ! -s "$work/err" ] || fail 'clean run produced output'
+
+status=0
+run_driver run args.zcr -- 'with space' '' tail > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 42 ] || fail 'clean run argv returned the wrong exit code'
+expected=$(printf 'with space\n\ntail')
+[ "$(cat "$work/out")" = "$expected" ] || fail 'clean run argv stdout mismatch'
+[ ! -s "$work/err" ] || fail 'clean run argv wrote stderr'
+
+status=0
+run_driver check bad.zcr > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 1 ] || fail 'invalid check returned the wrong exit code'
+grep -q 'undefined variable missing' "$work/err" || fail 'invalid check diagnostic mismatch'
+
+before_dir=$(ls -A "$work/work" | sort)
+before_tmp=$(ls -A "$work/tmp" | sort)
+before_bin=$(ls -A "$work/bin" | sort)
+status=0
+run_driver run trivial.zcr > "$work/out" 2> "$work/err" || status=$?
+[ "$status" = 42 ] || fail 'repeat clean run failed'
+[ "$before_dir" = "$(ls -A "$work/work" | sort)" ] || fail 'run created files in the working directory'
+[ "$before_tmp" = "$(ls -A "$work/tmp" | sort)" ] || fail 'run created files in the temporary directory'
+[ "$before_bin" = "$(ls -A "$work/bin" | sort)" ] || fail 'run modified the clean bin directory'
+trap - EXIT HUP INT TERM
+rm -rf "$work"
+echo 'Clean-environment verification passed (check/build/run, embedded stdlib, argv, diagnostics, no runtime files).'
+exit 0

@@ -25,6 +25,11 @@ fn win_sys_arity(n) {
     return 0 - 1;
 }
 
+fn win_sys_supported(n) {
+    if (zcr_strcmp(n, "create_exclusive") == 0 || local_tcp_sys(n)) { return 1; }
+    return win_sys_arity(n) >= 0;
+}
+
 fn e_win_sys(g, h, x) {
     if (zcr_strcmp(sdata(i_f1(x)), "create_exclusive") == 0 || local_tcp_sys(sdata(i_f1(x)))) {
         bol(g, "mov rax, -38");
@@ -40,7 +45,11 @@ fn e_win_sys(g, h, x) {
     // be_check has already checked both the name and the arity.
     stack_model::sm_win_transfer(g, sdata(i_f1(x)), WIN_SHADOW_BYTES + X86_RET_BYTES);
     bo_num(g, "    sub rsp, ", WIN_SHADOW_BYTES);
-    bo(g, "\n    call __zincar_win_"); bo_sym(g, i_f1(x));
+    if (c_host_runtime(h)) {
+        bo(g, "\n    call zc_host_"); bo_sym(g, i_f1(x));
+    } else {
+        bo(g, "\n    call __zincar_win_"); bo_sym(g, i_f1(x));
+    }
     bo_num(g, "\n    add rsp, ", WIN_SHADOW_BYTES); bo(g, "\n");
     if (i_dst(x) != 0 - 1) { e_svd(g, i_dst(x), "rax"); }
     return 0;

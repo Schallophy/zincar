@@ -76,6 +76,14 @@ Compiler-emitted checked failures trap instead of using standalone syscalls.
 The Windows installation suite assembles, links, and runs C fixtures
 through both backends and optimization modes.
 
+The standalone driver build uses an internal `--c-host-runtime` switch together
+with `--c-abi` for `windows-x86_64` native output. In that mode the supported
+logical syscalls resolve to `zc_host_*` functions supplied by the host
+executable (Win64 C calling convention) instead of Win32 imports; the ordinary
+hosted C ABI contract above is unchanged and still rejects freestanding
+syscalls unless this explicit driver mode is selected. See
+[the native distribution plan](../docs/native-distribution-plan.md).
+
 ## Contract
 
 * The default output target is Linux x86-64. Explicit targets are
