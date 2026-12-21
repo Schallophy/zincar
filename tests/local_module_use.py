@@ -17,7 +17,7 @@ use std.io
 import "geometry.zcr"
 fn main() i64 {
     io::println("local source set");
-    return geometry::value() + decoy::value();
+    return geometry::value().geometry::add(decoy::value());
 }
 """)
     source("geometry.zcr", "module decoy;\npub fn value() i64 { return 2; }\n")
@@ -26,6 +26,8 @@ fn main() i64 {
 module geometry
 use arithmetic;
 pub fn value() i64 { return arithmetic::value(); }
+pub fn add(a: i64, b: i64) i64 { return a + b; }
+fn hidden() i64 { return 0; }
 """)
     math = source("other.zcr", "module arithmetic;\npub fn value() i64 { return 40; }\n")
     unused = source("bad-unused.zcr", "module unused;\nthis is not a valid body!\n")
@@ -74,6 +76,10 @@ pub fn value() i64 { return arithmetic::value(); }
     absent = source("missing.zcr", "use geometry\nfn main() i64 { return 0; }\n")
     p = preview(absent, [])
     assert p.returncode == 1 and b"unknown local module" in p.stderr, p
+
+    private_method = source("private-method.zcr", "use geometry\nfn main() i64 { return 40.geometry::hidden(); }\n")
+    p = preview(private_method, [math, geometry])
+    assert p.returncode == 1 and b"module symbol is private" in p.stderr, p
 
     no_imports = source("empty.zcr", "fn main() i64 { return 0; }\n")
     duplicate = source("dup.zcr", "module arithmetic\n")

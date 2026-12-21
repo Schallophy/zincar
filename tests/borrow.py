@@ -12,6 +12,7 @@ CLI = ROOT / "bin/zincar"
 MUT_FIXTURE = ROOT / "tests/fixtures/borrow-mut.zcr"
 FIELDS_FIXTURE = ROOT / "tests/fixtures/borrow-fields.zcr"
 TRY_FIXTURE = ROOT / "tests/fixtures/borrow-try.zcr"
+METHODS_FIXTURE = ROOT / "tests/fixtures/methods.zcr"
 BASE = (
     "struct S { x:i64 }\n"
     "struct B { y:i64 }\n"
@@ -121,6 +122,18 @@ def check_rejections(work, check_cmd=None, raw_compiler=False, cwd=ROOT, env=Non
         ("generic-call",
          "fn h<T>(x:T) T { return x; } fn main() i64 { var s = S { x: 1 }; return h(mut s); }",
          "ordinary safe Zincar function"),
+        ("method-missing-borrow",
+         "fn main() i64 { var s = S { x: 1 }; return s.f(1); }",
+         "requires a mutable borrow argument"),
+        ("method-overlap",
+         local + "(mut p).wide(mut p.left); }",
+         "overlapping place"),
+        ("method-readonly",
+         "fn main() i64 { let s = S { x: 1 }; return (mut s).f(1); }",
+         "read-only and cannot be mutably borrowed"),
+        ("method-borrowed-copy",
+         "fn h(s: mut S) i64 { return s.g(); } fn main() i64 { var s = S { x: 1 }; return h(mut s); }",
+         "mutably borrowed record cannot be copied"),
     )
     for name, source, message in cases:
         path = write(work, name, BASE + source)
@@ -233,6 +246,11 @@ def exercise(work, cwd=ROOT, env=None):
         run([CLI, "build", FIELDS_FIXTURE, *flags, "-o", exe], cwd=cwd, env=env)
         run([exe], cwd=cwd, env=env, code=42)
     print("native checked/optimized borrow-fields.zcr => 42")
+    for flags in ((), ("--safe",), ("--safe", "--opt")):
+        exe = work / "methods"
+        run([CLI, "build", METHODS_FIXTURE, *flags, "-o", exe], cwd=cwd, env=env)
+        run([exe], cwd=cwd, env=env, code=42)
+    print("native default/checked/optimized methods.zcr => 42")
 
     if shutil.which("clang") and sys.platform != "win32":
         for fixture, modes in ((MUT_FIXTURE, (("--safe", "--backend=llvm"),
@@ -244,11 +262,19 @@ def exercise(work, cwd=ROOT, env=None):
                 run([CLI, "build", fixture, *flags, "-o", exe], cwd=cwd, env=env)
                 run([exe], cwd=cwd, env=env, code=42)
         print("LLVM default/optimized borrow fixtures => 42")
+        for flags in (("--safe", "--backend=llvm"),
+                      ("--safe", "--backend=llvm", "--opt")):
+            exe = work / "methods-llvm"
+            run([CLI, "build", METHODS_FIXTURE, *flags, "-o", exe], cwd=cwd, env=env)
+            run([exe], cwd=cwd, env=env, code=42)
+        print("LLVM checked/optimized methods.zcr => 42")
 
     cc = compiler_path()
     assert cc is not None, "IR check needs .build/test/zincar1 (run the test suite first)"
     for fixture in (MUT_FIXTURE, TRY_FIXTURE):
         run_ir(cwd, cc, fixture, work, env=env)
+    run_ir(cwd, cc, METHODS_FIXTURE, work, env=env)
+    run_ir(cwd, cc, METHODS_FIXTURE, work, env=env, flags=("--opt",))
     for flags in ((), ("--opt",)):
         run_ir(cwd, cc, FIELDS_FIXTURE, work, env=env, flags=flags)
     check_ir_shape(cwd, cc, work, env=env)
