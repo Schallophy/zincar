@@ -513,6 +513,8 @@ fn reg16(p, n) {
     if (n == 3) {
         if (same(p, n, "r8w", 3)) { return 8; }
         if (same(p, n, "r9w", 3)) { return 9; }
+    }
+    if (n == 4) {
         if (same(p, n, "r10w", 4)) { return 10; }
         if (same(p, n, "r11w", 4)) { return 11; }
         if (same(p, n, "r12w", 4)) { return 12; }
@@ -535,6 +537,16 @@ fn reg8(p, n) {
         if (same(p, n, "bpl", 3)) { return 5; }
         if (same(p, n, "sil", 3)) { return 6; }
         if (same(p, n, "dil", 3)) { return 7; }
+        if (same(p, n, "r8b", 3)) { return 8; }
+        if (same(p, n, "r9b", 3)) { return 9; }
+    }
+    if (n == 4) {
+        if (same(p, n, "r10b", 4)) { return 10; }
+        if (same(p, n, "r11b", 4)) { return 11; }
+        if (same(p, n, "r12b", 4)) { return 12; }
+        if (same(p, n, "r13b", 4)) { return 13; }
+        if (same(p, n, "r14b", 4)) { return 14; }
+        if (same(p, n, "r15b", 4)) { return 15; }
     }
     return 0 - 1;
 }
@@ -587,9 +599,42 @@ fn op(g, k, p0, n0) {
                 let tw2 = skip_ws(rp, rn); rp = rp + tw2; rn = rtrim(rp, rn - tw2);
                 let br = reg64(bp, bn);
                 if (br < 0) { a_fail(G_LINE(g), "base address must be a 64-bit register"); }
+                if (c == 43) {
+                    var star = 0;
+                    var m = 0;
+                    while (m < rn) {
+                        if (get8(rp + m) == 42) { star = m + 1; }
+                        m = m + 1;
+                    }
+                    if (star > 0) {
+                        let ir = reg64(rp, star - 1);
+                        var rn2 = rn - star;
+                        let iw = skip_ws(rp + star, rn2);
+                        let scp = rp + star + iw; rn2 = rn2 - iw;
+                        let sc = reg64(scp, rn2);
+                        var scode = 0 - 1;
+                        if (ir >= 0) {
+                            if (same(scp, rn2, "1", 1)) { scode = 0; }
+                            else if (same(scp, rn2, "2", 1)) { scode = 1; }
+                            else if (same(scp, rn2, "4", 1)) { scode = 2; }
+                            else if (same(scp, rn2, "8", 1)) { scode = 3; }
+                        }
+                        if (ir < 0 || scode < 0) { a_fail_tok(G_LINE(g), "Cannot parse memory operand '", p, n); }
+                        put64(slot + 0, 2); put64(slot + 8, br); put64(slot + 24, 0);
+                        put64(slot + 16, (ir + 1) + scode * 256);
+                        return 2;
+                    }
+                    let ir2 = reg64(rp, rn);
+                    if (ir2 >= 0) {
+                        put64(slot + 0, 2); put64(slot + 8, br); put64(slot + 24, 0);
+                        put64(slot + 16, ir2 + 1);
+                        return 2;
+                    }
+                }
                 var d = resolve(g, rp, rn);
                 if (c == 45) { d = 0 - d; }
                 put64(slot + 0, 2); put64(slot + 8, br); put64(slot + 24, d);
+                put64(slot + 16, 0);
                 return 2;
             }
             j = j + 1;
@@ -597,6 +642,7 @@ fn op(g, k, p0, n0) {
         let br2 = reg64(ip, inn);
         if (br2 >= 0) {
             put64(slot + 0, 2); put64(slot + 8, br2); put64(slot + 24, 0);
+            put64(slot + 16, 0);
             return 2;
         }
         a_fail_tok(G_LINE(g), "Cannot parse memory operand '", p, n);
@@ -854,17 +900,25 @@ fn pe_abs_add(g, off) {
 //
 // REX must be generated here in one place: W from the width, B from the base, R from the reg field.
 // A caller that appends its own 0x48 would produce a double REX and misalign the whole instruction.
-fn enc_mem(g, disp, base, rf, w, op) {
+fn enc_mem(g, disp, base, idx, rf, w, op) {
     let b = base % 8;
+    let has = idx != 0;
+    let ir = idx % 256 - 1;
+    let sc = (idx / 256) % 4;
     var mod = 0;
     if (disp == 0 && b != 5) { mod = 0; }
     else if (disp >= 0 - 128 && disp <= 127) { mod = 1; }
     else { mod = 2; }
-    rex(g, w, (rf / 8) % 2, 0, (base / 8) % 2);
+    var rv = w * 8 + ((rf / 8) % 2) * 4 + ((base / 8) % 2);
+    if (has != 0) { rv = rv + ((ir / 8) % 2) * 2; }
+    if (rv != 0 || (w == 0 && (op == 0x88 || op == 0x8a) && rf >= 4 && rf <= 7)) { b8(g, 64 + rv); }
     b8(g, op % 256);
     if (op >= 256) { b8(g, op / 256); }
-    modrm(g, mod, rf, b);
-    if (b == 4) { b8(g, 36); }            // rsp/r12 must carry SIB
+    var rm = b;
+    if (has != 0) { rm = 4; }
+    modrm(g, mod, rf, rm);
+    if (has != 0) { b8(g, sc * 64 + (ir % 8) * 8 + b); }
+    else if (b == 4) { b8(g, 36); }            // rsp/r12 must carry SIB
     if (mod == 1) { b8(g, low8(disp)); }
     else if (mod == 2) { b32(g, disp); }
     return 0;
@@ -1193,7 +1247,7 @@ fn mov(g, mp, mn) {
     // mov reg, [mem]
     if (dk == 1 && sk == 2) {
         let bits = OP_W(g, 0);
-        enc_mem(g, OP_DISP(g, 1), OP_NUM(g, 1), OP_NUM(g, 0),
+        enc_mem(g, OP_DISP(g, 1), OP_NUM(g, 1), OP_W(g, 1), OP_NUM(g, 0),
                 as_b2(bits == 64, 1, 0), as_b2(bits == 8, 0x8a, 0x8b));
         return 0;
     }
@@ -1204,16 +1258,16 @@ fn mov(g, mp, mn) {
         //         A 16-bit write needs the 0x66 operand prefix; REX.W stays 0, the register number still goes through REX.R/B.
         if (OP_W(g, 1) == 16) {
             b8(g, 0x66);
-            enc_mem(g, OP_DISP(g, 0), OP_NUM(g, 0), OP_NUM(g, 1), 0, 0x89);
+            enc_mem(g, OP_DISP(g, 0), OP_NUM(g, 0), OP_W(g, 0), OP_NUM(g, 1), 0, 0x89);
             return 0;
         }
-        enc_mem(g, OP_DISP(g, 0), OP_NUM(g, 0), OP_NUM(g, 1),
+        enc_mem(g, OP_DISP(g, 0), OP_NUM(g, 0), OP_W(g, 0), OP_NUM(g, 1),
                 as_b2(OP_W(g, 1) == 64, 1, 0), as_b2(OP_W(g, 1) == 8, 0x88, 0x89));
         return 0;
     }
     // mov [mem], imm32
     if (dk == 2 && sk == 3) {
-        enc_mem(g, OP_DISP(g, 0), OP_NUM(g, 0), 0, 1, 0xc7);
+        enc_mem(g, OP_DISP(g, 0), OP_NUM(g, 0), OP_W(g, 0), 0, 1, 0xc7);
         b32(g, OP_NUM(g, 1));
         return 0;
     }
@@ -1255,7 +1309,7 @@ fn movzx(g, mp, mn) {
     if (OP_KIND(g, 1) == 2) {
         var opc = 0xb60f;
         if (wide != 0) { opc = 0xb70f; }
-        enc_mem(g, OP_DISP(g, 1), OP_NUM(g, 1), OP_NUM(g, 0), 1, opc);
+        enc_mem(g, OP_DISP(g, 1), OP_NUM(g, 1), OP_W(g, 1), OP_NUM(g, 0), 1, opc);
         return 0;
     }
     if (OP_KIND(g, 1) != 1 || OP_W(g, 1) != 8) {
@@ -1308,7 +1362,7 @@ fn lea_ins(g, mp, mn) {
     if (OP_KIND(g, 0) != 1 || OP_KIND(g, 1) != 2) {
         a_fail(G_LINE(g), "lea requires reg, [mem]");
     }
-    enc_mem(g, OP_DISP(g, 1), OP_NUM(g, 1), OP_NUM(g, 0),
+    enc_mem(g, OP_DISP(g, 1), OP_NUM(g, 1), OP_W(g, 1), OP_NUM(g, 0),
             as_b2(OP_W(g, 0) == 64, 1, 0), 0x8d);
     return 0;
 }
@@ -1416,22 +1470,23 @@ fn imul_ins(g, mp, mn) {
     if (n != 2 && n != 3) { a_fail(G_LINE(g), "imul requires 2 or 3 operands"); }
     opk(g, 0);
     opk(g, 1);
-    if (OP_KIND(g, 0) != 1 || OP_KIND(g, 1) != 1 || OP_W(g, 0) != 64) {
-        a_fail(G_LINE(g), "imul requires reg64, reg64");
+    if (OP_KIND(g, 0) != 1 || OP_KIND(g, 1) != 1 ||
+        (OP_W(g, 0) != 64 && OP_W(g, 0) != 32) || OP_W(g, 1) != OP_W(g, 0)) {
+        a_fail(G_LINE(g), "imul requires matching reg64 or reg32 operands");
     }
+    let w = as_b2(OP_W(g, 0) == 64, 1, 0);
     let d = OP_NUM(g, 0);
     let s = OP_NUM(g, 1);
     if (n == 2) {
-        rex(g, 1, (d / 8) % 2, 0, (s / 8) % 2);
+        rex(g, w, (d / 8) % 2, 0, (s / 8) % 2);
         b8(g, 0x0f);
         b8(g, 0xaf);
         modrm(g, 3, d, s);
         return 0;
     }
-    if (OP_W(g, 1) != 64) { a_fail(G_LINE(g), "imul requires reg64, reg64"); }
     let slot = OP_SLOT(g, 2);
     let imm = imul_literal(g, get64(slot), get64(slot + 8));
-    rex(g, 1, (d / 8) % 2, 0, (s / 8) % 2);
+    rex(g, w, (d / 8) % 2, 0, (s / 8) % 2);
     if (imm >= 0 - 128 && imm <= 127) {
         b8(g, 0x6b);
         modrm(g, 3, d, s);
@@ -1469,22 +1524,25 @@ fn shift(g, mp, mn) {
     need(g, mp, mn, 2);
     opk(g, 0);
     opk(g, 1);
-    if (OP_KIND(g, 0) != 1 || OP_W(g, 0) != 64) {
-        a_fail(G_LINE(g), "target must be a 64-bit register");
+    if (OP_KIND(g, 0) != 1 || (OP_W(g, 0) != 64 && OP_W(g, 0) != 32)) {
+        a_fail(G_LINE(g), "target must be a 64-bit or 32-bit register");
     }
     var ext = 4;
-    if (same_ci(mp, mn, "shr", 3)) { ext = 5; }
+    if (same_ci(mp, mn, "rol", 3)) { ext = 0; }
+    else if (same_ci(mp, mn, "ror", 3)) { ext = 1; }
+    else if (same_ci(mp, mn, "shr", 3)) { ext = 5; }
     else if (same_ci(mp, mn, "sar", 3)) { ext = 7; }
+    let w = as_b2(OP_W(g, 0) == 64, 1, 0);
     let d = OP_NUM(g, 0);
     if (OP_KIND(g, 1) == 3) {
-        rex(g, 1, 0, 0, (d / 8) % 2);
+        rex(g, w, 0, 0, (d / 8) % 2);
         b8(g, 0xc1);
         modrm(g, 3, ext, d);
         b8(g, low8(OP_NUM(g, 1)));
         return 0;
     }
     if (OP_KIND(g, 1) == 1 && OP_W(g, 1) == 8 && OP_NUM(g, 1) == 1) {
-        rex(g, 1, 0, 0, (d / 8) % 2);
+        rex(g, w, 0, 0, (d / 8) % 2);
         b8(g, 0xd3);
         modrm(g, 3, ext, d);
         return 0;
@@ -1610,7 +1668,8 @@ fn ins(g, mp, mn, ip) {
         return unary(g, mp, mn);
     }
     if (same_ci(mp, mn, "shl", 3) || same_ci(mp, mn, "shr", 3) ||
-        same_ci(mp, mn, "sar", 3)) {
+        same_ci(mp, mn, "sar", 3) || same_ci(mp, mn, "rol", 3) ||
+        same_ci(mp, mn, "ror", 3)) {
         return shift(g, mp, mn);
     }
     if (same_ci(mp, mn, "callimp", 7)) {
