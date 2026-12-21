@@ -21,7 +21,15 @@ On Windows x64, install with `python tools/bootstrap.py --install` and run
 - The toolchain creates or updates no compiler cache, temporary file, or executable. It does not
   touch `.build/` or the working directory at runtime.
 - The script itself is not sandboxed: it may read and write files the user points it at.
-- `--opt`, `--safe` and `--stack=NMiB|compiler` are accepted as compiler flags.
+- On macOS and Linux, single-file run enables the native optimizer by default. Early
+  function-level dead-code elimination removes unreachable standard-library code before
+  optimization and assembly, so short scripts pay little compile-time overhead while
+  compute-heavy scripts avoid unoptimized code generation. `--opt` is still accepted
+  explicitly; `--safe` and `--stack=NMiB|compiler` are accepted as compiler flags.
+- Every invocation is stateless: there is no tiering JIT, warm worker, runtime cache, or disk
+  artifact. No cross-run cache or warm-worker mode is part of `zincar run`; any future
+  repeat-run cache or daemon would be an explicit opt-in mode and would not change this default
+  stateless path.
 - There is no LLVM path and no shebang handling in this command.
 
 A bare `zincar run` (no file) is reserved for a future **project mode**. It is not implemented in
@@ -104,8 +112,9 @@ local smoke test only and does not satisfy that native gate.
 
 ## Linux x86-64 implementation
 
-The POSIX `bin/zincar` is still a Python driver. On Linux, the source
-installer publishes the native pair and compatibility manifest:
+The POSIX `bin/zincar` is still a Python driver. On Linux x86-64, the source
+installer publishes the optimized native pair built from the verified
+bootstrap pair, along with a compatibility manifest:
 
 ```text
 .build/

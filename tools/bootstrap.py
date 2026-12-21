@@ -400,6 +400,32 @@ def install_jit_tools(root, target, c1, asm):
           (cache / jt["JITC_NAME"], cache / jt["RUNNER_NAME"]))
 
 
+def build_optimized_linux_pair(root, cache, compiler, assembler, scratch):
+    """Build the optimized release pair from the verified unoptimized tools."""
+    root = Path(root)
+    policy = runpy.run_path(str(root / "tools/tool_policy.py"))
+    stack = policy["LIVE_COMPILER_STACK"]
+
+    def build(src, modules, name):
+        cas = scratch / (name + ".cas")
+        with open(cas, "wb") as fh:
+            command = [str(compiler), str(root / src), "--target=linux-x86_64",
+                       "--opt", stack, *modules]
+            if subprocess.run(command, cwd=root, stdout=fh).returncode != 0:
+                raise RuntimeError("failed to compile optimized Linux " + src)
+        image = scratch / name
+        with open(image, "wb") as fh:
+            command = [str(assembler), str(cas), "--target=linux-x86_64"]
+            if subprocess.run(command, cwd=root, stdout=fh).returncode != 0:
+                raise RuntimeError("failed to assemble optimized Linux " + src)
+        image.chmod(0o755)
+        return image
+
+    opt_asm = build("compiler/as.zcr", policy["live_as_module_args"](absolute=True), "zincar-as")
+    opt_c1 = build("compiler/main.zcr", policy["live_main_module_args"](absolute=True), "zincar1")
+    return opt_c1, opt_asm
+
+
 def publish_posix_install(root, target, compiler, assembler):
     """Publish a previously built tool pair and build fresh host JIT support."""
     cache = Path(root) / ".build"
@@ -407,10 +433,20 @@ def publish_posix_install(root, target, compiler, assembler):
               "macos-aarch64": ".aarch64"}[target]
     c1, asm = (cache / ("zincar1" + suffix), cache / ("zincar-as" + suffix))
     cache.mkdir(parents=True, exist_ok=True)
-    shutil.copy(compiler, c1)
-    c1.chmod(0o755)
-    shutil.copy(assembler, asm)
-    asm.chmod(0o755)
+    release_compiler, release_assembler = Path(compiler), Path(assembler)
+    if target == "linux-x86_64":
+        with tempfile.TemporaryDirectory(prefix=".linux-release-", dir=cache) as tmp:
+            release_compiler, release_assembler = build_optimized_linux_pair(
+                root, cache, compiler, assembler, Path(tmp))
+            shutil.copyfile(release_compiler, c1)
+            c1.chmod(0o755)
+            shutil.copyfile(release_assembler, asm)
+            asm.chmod(0o755)
+    else:
+        shutil.copy(compiler, c1)
+        c1.chmod(0o755)
+        shutil.copy(assembler, asm)
+        asm.chmod(0o755)
     print("Installed to %s / %s" % (c1, asm))
     if target == "linux-x86_64":
         linux_jit = runpy.run_path(str(Path(root) / "tools/jit_linux.py"))
