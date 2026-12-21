@@ -1,0 +1,407 @@
+// Shared include fragment for canonical shortest decimal formatting of
+// IEEE-754 binary floating-point bit patterns. The binary64 (f64_format) and
+// binary32 (f32_format) kernels include this file after their module
+// declaration, decode their words to sign, significand m and binary exponent
+// e, then call sd_format_finite here. No floating-point arithmetic, libc, locale
+// state, heap allocation, or target-specific rules are used; all storage is a
+// fixed local array in the formatting frame.
+
+const SD_BI_BASE = 1000000000;
+const SD_BI_LIMBS = 48;
+const SD_BI_WORDS = 49;
+const SD_BI_BYTES = 392;
+const SD_MAX_DIGITS = 17;
+
+// ---------------------------------------------------------------------------
+// Fixed-capacity unsigned big integers. Word 0 is the limb count; limbs
+// 1..n store little-endian base-10^9 digits. The maximum binary64 expansion is
+// below 38 limbs and binary32 is smaller, so 48 limbs absorb every scaling and
+// margin value.
+
+unsafe fn sd_bi_set_u64(x: *i64, v: i64) {
+    var n = 0;
+    var t = v;
+    while (t > 0) {
+        x[1 + n] = t % SD_BI_BASE;
+        t = t / SD_BI_BASE;
+        n = n + 1;
+    }
+    x[0] = n;
+    return 0;
+}
+
+unsafe fn sd_bi_copy(dst: *i64, src: *i64) {
+    let n = src[0];
+    dst[0] = n;
+    var i = 0;
+    while (i < n) {
+        dst[1 + i] = src[1 + i];
+        i = i + 1;
+    }
+    return 0;
+}
+
+unsafe fn sd_bi_mul_small(x: *i64, f: i64) {
+    if (f == 1) { return 0; }
+    let n = x[0];
+    var carry = 0;
+    var i = 0;
+    while (i < n) {
+        let cur = x[1 + i] * f + carry;
+        x[1 + i] = cur % SD_BI_BASE;
+        carry = cur / SD_BI_BASE;
+        i = i + 1;
+    }
+    var m = n;
+    while (carry > 0) {
+        x[1 + m] = carry % SD_BI_BASE;
+        carry = carry / SD_BI_BASE;
+        m = m + 1;
+    }
+    x[0] = m;
+    return 0;
+}
+
+unsafe fn sd_bi_mul_pow2(x: *i64, bits: i64) {
+    var left = bits;
+    while (left >= 30) {
+        sd_bi_mul_small(x, 1 << 30);
+        left = left - 30;
+    }
+    if (left > 0) {
+        sd_bi_mul_small(x, 1 << left);
+    }
+    return 0;
+}
+
+unsafe fn sd_bi_mul_pow10(x: *i64, count: i64) {
+    if (count <= 0 || x[0] == 0) { return 0; }
+    let chunks = count / 9;
+    let rem = count % 9;
+    if (chunks > 0) {
+        let n = x[0];
+        var i = n;
+        while (i > 0) {
+            x[1 + i - 1 + chunks] = x[1 + i - 1];
+            i = i - 1;
+        }
+        var k = 0;
+        while (k < chunks) {
+            x[1 + k] = 0;
+            k = k + 1;
+        }
+        x[0] = n + chunks;
+    }
+    if (rem > 0) {
+        var factor = 1;
+        var k = 0;
+        while (k < rem) {
+            factor = factor * 10;
+            k = k + 1;
+        }
+        sd_bi_mul_small(x, factor);
+    }
+    return 0;
+}
+
+unsafe fn sd_bi_cmp(a: *i64, b: *i64) i64 {
+    let na = a[0];
+    let nb = b[0];
+    if (na < nb) { return 0 - 1; }
+    if (na > nb) { return 1; }
+    var i = na;
+    while (i > 0) {
+        let av = a[1 + i - 1];
+        let bv = b[1 + i - 1];
+        if (av < bv) { return 0 - 1; }
+        if (av > bv) { return 1; }
+        i = i - 1;
+    }
+    return 0;
+}
+
+// a = a - b, requiring a >= b.
+unsafe fn sd_bi_sub(a: *i64, b: *i64) {
+    let na = a[0];
+    let nb = b[0];
+    var borrow = 0;
+    var i = 0;
+    while (i < na) {
+        var bv = 0;
+        if (i < nb) { bv = b[1 + i]; }
+        var cur = a[1 + i] - borrow - bv;
+        if (cur < 0) {
+            cur = cur + SD_BI_BASE;
+            borrow = 1;
+        } else {
+            borrow = 0;
+        }
+        a[1 + i] = cur;
+        i = i + 1;
+    }
+    var n = na;
+    while (n > 0 && a[1 + n - 1] == 0) {
+        n = n - 1;
+    }
+    a[0] = n;
+    return 0;
+}
+
+unsafe fn sd_bi_div_digit(r: *i64, s: *i64) i64 {
+    var d = 0;
+    while (sd_bi_cmp(r, s) >= 0) {
+        sd_bi_sub(r, s);
+        d = d + 1;
+    }
+    return d;
+}
+
+fn sd_floor_div_log10_2(b: i64) i64 {
+    // 78913 / 262144 approximates log10(2) within 8e-7; for |b| <= 1074 the
+    // estimate is within one decimal exponent of the exact floor.
+    let num = b * 78913;
+    var q = num / 262144;
+    if (num < 0 && num % 262144 != 0) { q = q - 1; }
+    return q;
+}
+
+// Format finite nonzero magnitude m * 2^e with an optional leading '-'.
+//
+// Preconditions:
+//   sign is 0 or 1;
+//   m > 0 and the exact binary value has |value| = m * 2^e;
+//   power_two is 1 only when the lower adjacent value has half the spacing
+//     (an internal power-of-two binade edge), otherwise 0;
+//   1 <= max_digits <= 17;
+//   fixed_min <= fixed_max;
+//   dst has at least the caller's buffer budget (MAX_BYTES).
+//
+// The rounding interval is the exact midpoint interval to the adjacent binary
+// values, inclusive exactly when m is even. It extracts at most max_digits
+// significant digits by exact quotient/remainder steps, checking both adjacent
+// decimal grid candidates at every length. The first round-tripping length is
+// the shortest; among candidates at that length the closest value is chosen,
+// with an even final digit on an exact decimal midpoint.
+unsafe fn sd_format_finite(sign: i64, m: i64, e: i64, power_two: i64,
+                        max_digits: i64, fixed_min: i64, fixed_max: i64,
+                        dst: []mut u8) i64 {
+    var w = 0;
+
+    // Four big integers plus one temporary, all in this function's frame.
+    var store: [245]i64 = [];
+    let base: *i64 = ptr(store);
+    let r: *i64 = base;
+    let s: *i64 = base + SD_BI_BYTES;
+    let mm: *i64 = base + 2 * SD_BI_BYTES;
+    let mp: *i64 = base + 3 * SD_BI_BYTES;
+    let tmp: *i64 = base + 4 * SD_BI_BYTES;
+
+    // Work in units of 2^(e-2): value is 4m, the upper half-ulp margin is 2,
+    // and the lower margin is 1 only at an internal power-of-two binade edge.
+    sd_bi_set_u64(r, m * 4);
+    var low_margin = 2;
+    if (power_two != 0) { low_margin = 1; }
+    if (e >= 2) {
+        let shift = e - 2;
+        sd_bi_set_u64(s, 1);
+        sd_bi_mul_pow2(r, shift);
+        sd_bi_set_u64(mm, low_margin);
+        sd_bi_mul_pow2(mm, shift);
+        sd_bi_set_u64(mp, 2);
+        sd_bi_mul_pow2(mp, shift);
+    } else {
+        sd_bi_set_u64(s, 1);
+        sd_bi_mul_pow2(s, 2 - e);
+        sd_bi_set_u64(mm, low_margin);
+        sd_bi_set_u64(mp, 2);
+    }
+
+    // Estimate floor(log10(value)) from floor(log2(value)), then correct
+    // exactly by scaling powers of ten.
+    var tbits = 0;
+    var tb = m;
+    while (tb > 0) {
+        tbits = tbits + 1;
+        tb = tb >> 1;
+    }
+    let b2 = e + tbits - 1;
+    var E = sd_floor_div_log10_2(b2);
+    if (E >= 0) {
+        sd_bi_mul_pow10(s, E);
+    } else {
+        sd_bi_mul_pow10(r, 0 - E);
+        sd_bi_mul_pow10(mm, 0 - E);
+        sd_bi_mul_pow10(mp, 0 - E);
+    }
+    while (sd_bi_cmp(r, s) < 0) {
+        sd_bi_mul_small(r, 10);
+        sd_bi_mul_small(mm, 10);
+        sd_bi_mul_small(mp, 10);
+        E = E - 1;
+    }
+    sd_bi_copy(tmp, s);
+    sd_bi_mul_small(tmp, 10);
+    while (sd_bi_cmp(r, tmp) >= 0) {
+        sd_bi_mul_small(s, 10);
+        E = E + 1;
+        sd_bi_copy(tmp, s);
+        sd_bi_mul_small(tmp, 10);
+    }
+
+    let inclusive = ((m & 1) == 0);
+    var digits: [SD_MAX_DIGITS]u8 = [];
+    var n = 0;
+    var chosen = 0;
+    while (n < max_digits && chosen == 0) {
+        if (n > 0) {
+            sd_bi_mul_small(r, 10);
+            sd_bi_mul_small(mm, 10);
+            sd_bi_mul_small(mp, 10);
+        }
+        let digit = sd_bi_div_digit(r, s);
+        digits[n] = digit.trunc_u8();
+        n = n + 1;
+
+        let cm = sd_bi_cmp(r, mm);
+        var floor_ok = 0;
+        if (cm < 0 || (cm == 0 && inclusive != 0)) { floor_ok = 1; }
+        sd_bi_copy(tmp, s);
+        sd_bi_sub(tmp, r);
+        let cc = sd_bi_cmp(tmp, mp);
+        var ceil_ok = 0;
+        if (cc < 0 || (cc == 0 && inclusive != 0)) { ceil_ok = 1; }
+
+        if (floor_ok != 0 || ceil_ok != 0) {
+            var up = 0;
+            if (floor_ok != 0 && ceil_ok != 0) {
+                sd_bi_copy(tmp, r);
+                sd_bi_mul_small(tmp, 2);
+                let half = sd_bi_cmp(tmp, s);
+                if (half > 0) {
+                    up = 1;
+                } else if (half == 0 && (digits[n - 1] & 1) != 0) {
+                    up = 1;
+                }
+            } else if (ceil_ok != 0) {
+                up = 1;
+            }
+            if (up != 0) {
+                var j = n - 1;
+                var carry = 1;
+                while (j >= 0 && carry != 0) {
+                    let v = digits[j] + carry;
+                    if (v >= 10) {
+                        digits[j] = 0;
+                        carry = 1;
+                    } else {
+                        digits[j] = v.trunc_u8();
+                        carry = 0;
+                    }
+                    j = j - 1;
+                }
+                if (carry != 0) {
+                    digits[0] = 1;
+                    n = 1;
+                    E = E + 1;
+                }
+            }
+            chosen = 1;
+        }
+    }
+    if (chosen == 0) { return 0; }  // unreachable: max_digits always suffice
+
+    // Canonical form has no trailing zero significant digits.
+    while (n > 1 && digits[n - 1] == 0) {
+        n = n - 1;
+    }
+
+    if (sign != 0) {
+        dst[w] = 45;
+        w = w + 1;
+    }
+
+    if (E >= fixed_min && E <= fixed_max) {
+        if (E >= 0) {
+            let ints = E + 1;
+            if (n <= ints) {
+                var i = 0;
+                while (i < n) {
+                    dst[w] = (48 + digits[i]).trunc_u8();
+                    w = w + 1;
+                    i = i + 1;
+                }
+                var z = n;
+                while (z < ints) {
+                    dst[w] = 48;
+                    w = w + 1;
+                    z = z + 1;
+                }
+            } else {
+                var i = 0;
+                while (i < ints) {
+                    dst[w] = (48 + digits[i]).trunc_u8();
+                    w = w + 1;
+                    i = i + 1;
+                }
+                dst[w] = 46;
+                w = w + 1;
+                while (i < n) {
+                    dst[w] = (48 + digits[i]).trunc_u8();
+                    w = w + 1;
+                    i = i + 1;
+                }
+            }
+        } else {
+            dst[w] = 48;
+            dst[w + 1] = 46;
+            w = w + 2;
+            var z = 0;
+            while (z < 0 - E - 1) {
+                dst[w] = 48;
+                w = w + 1;
+                z = z + 1;
+            }
+            var i = 0;
+            while (i < n) {
+                dst[w] = (48 + digits[i]).trunc_u8();
+                w = w + 1;
+                i = i + 1;
+            }
+        }
+        return w;
+    }
+
+    dst[w] = (48 + digits[0]).trunc_u8();
+    w = w + 1;
+    if (n > 1) {
+        dst[w] = 46;
+        w = w + 1;
+        var i = 1;
+        while (i < n) {
+            dst[w] = (48 + digits[i]).trunc_u8();
+            w = w + 1;
+            i = i + 1;
+        }
+    }
+    dst[w] = 101;
+    w = w + 1;
+    var exp = E;
+    if (exp < 0) {
+        dst[w] = 45;
+        exp = 0 - exp;
+    } else {
+        dst[w] = 43;
+    }
+    w = w + 1;
+    if (exp >= 100) {
+        dst[w] = (48 + exp / 100).trunc_u8();
+        dst[w + 1] = (48 + (exp / 10) % 10).trunc_u8();
+        dst[w + 2] = (48 + exp % 10).trunc_u8();
+        w = w + 3;
+    } else {
+        dst[w] = (48 + exp / 10).trunc_u8();
+        dst[w + 1] = (48 + exp % 10).trunc_u8();
+        w = w + 2;
+    }
+    return w;
+}
