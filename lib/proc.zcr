@@ -39,3 +39,66 @@ fn zcr_wait_code(raw) i64 {
     }
     return (raw >> 8) & 255;
 }
+
+// Test and tool scratch directories live directly in /tmp under a known prefix.
+// Validate the exact shape tst_scratch creates (prefix + numeric PID, optional
+// "-N" collision suffix) so a bad path can never turn cleanup into a broad delete.
+fn zcr_scratch_suffix_ok(path, start) i64 {
+    var i = start;
+    var digits = 0;
+    while (get8(path + i) >= 48 && get8(path + i) <= 57) {
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if (digits == 0) { return 0; }
+    if (get8(path + i) == 0) { return 1; }
+    if (get8(path + i) != 45) { return 0; }
+    i = i + 1;
+    digits = 0;
+    while (get8(path + i) >= 48 && get8(path + i) <= 57) {
+        digits = digits + 1;
+        i = i + 1;
+    }
+    if (digits == 0) { return 0; }
+    return get8(path + i) == 0;
+}
+
+fn zcr_scratch_under(path, prefix) i64 {
+    let plen = zcr_strlen(prefix);
+    if (zcr_strlen(path) <= plen) { return 0; }
+    if (zcr_strncmp(path, prefix, plen) != 0) { return 0; }
+    return zcr_scratch_suffix_ok(path, plen);
+}
+
+fn zcr_scratch_path_ok(path) i64 {
+    if (path == 0) { return 0; }
+    if (zcr_scratch_under(path, "/tmp/zcr-run-") != 0) { return 1; }
+    if (zcr_scratch_under(path, "/tmp/zincar-bootstrap-") != 0) { return 1; }
+    if (zcr_scratch_under(path, "/tmp/zcr-baseline-") != 0) { return 1; }
+    if (zcr_scratch_under(path, "/tmp/zcr-safe-") != 0) { return 1; }
+    if (zcr_scratch_under(path, "/tmp/zcr-slices-") != 0) { return 1; }
+    if (zcr_scratch_under(path, "/tmp/zcr-zjq-") != 0) { return 1; }
+    if (zcr_scratch_under(path, "/tmp/zcr-bench-") != 0) { return 1; }
+    return 0;
+}
+
+// Recursively delete a validated scratch directory by exec'ing /bin/rm directly
+// (no shell). The return value is rm's exit status, or 2 when validation fails.
+fn zcr_rm_rf(path, envp) i64 {
+    if (zcr_scratch_path_ok(path) == 0) { return 2; }
+    let av = alloc(4 * 8);
+    put64(av + 0, "/bin/rm");
+    put64(av + 8, "-rf");
+    put64(av + 16, path);
+    put64(av + 24, 0);
+    let pid = zcr_fork();
+    if (pid < 0) { return 127; }
+    if (pid == 0) {
+        sys_execve("/bin/rm", av, envp);
+        sys_exit(127);
+    }
+    let st = alloc(8);
+    put64(st, 0);
+    if (sys_wait4(pid, st, 0, 0) < 0) { return 127; }
+    return zcr_wait_code(get64(st));
+}

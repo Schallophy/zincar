@@ -249,6 +249,11 @@ fn host_line(label, cmd, env) i64 {
     return 0;
 }
 
+fn bench_finish(code, tmp, env) i64 {
+    if (tl_rm_rf(tmp, env) != 0) { tl_err("bench: cannot remove scratch directory\n"); }
+    return code;
+}
+
 fn main(hp, sp) i64 {
     var target = ptr("macos-aarch64");
     var rounds = 15;
@@ -425,9 +430,9 @@ fn main(hp, sp) i64 {
             let r = tl_capture(av, env, outbuf, CAP - 1);
             if (tl_code(r) != 0) {
                 tl_err("zincar compilation failed\n");
-                return 2;
+                return bench_finish(2, tmp, env);
             }
-            if (tl_write_n(asm, outbuf, tl_len(r), env) != 0) { return 2; }
+            if (tl_write_n(asm, outbuf, tl_len(r), env) != 0) { return bench_finish(2, tmp, env); }
             put64(av + 0, zas);
             put64(av + 8, asm);
             put64(av + 16, "--target=macos-aarch64");
@@ -435,10 +440,10 @@ fn main(hp, sp) i64 {
             let r2 = tl_capture(av, env, outbuf, CAP - 1);
             if (tl_code(r2) != 0) {
                 tl_err("zincar assembly failed\n");
-                return 2;
+                return bench_finish(2, tmp, env);
             }
-            if (tl_write_n(exe, outbuf, tl_len(r2), env) != 0) { return 2; }
-            if (tl_chmod_x(exe) != 0) { return 2; }
+            if (tl_write_n(exe, outbuf, tl_len(r2), env) != 0) { return bench_finish(2, tmp, env); }
+            if (tl_chmod_x(exe) != 0) { return bench_finish(2, tmp, env); }
             put64(exes + v * 8, exe);
             v = v + 1;
         }
@@ -462,7 +467,7 @@ fn main(hp, sp) i64 {
             put64(cav + 56, 0);
             if (tl_run_quiet(cav, env) != 0) {
                 tl_err("clang failed\n");
-                return 2;
+                return bench_finish(2, tmp, env);
             }
             put64(exes + (3 + v) * 8, exe);
             v = v + 1;
@@ -482,7 +487,7 @@ fn main(hp, sp) i64 {
                 tl_out(": variant ");
                 tl_putn(v);
                 tl_out(" differs from zincar\n");
-                return 1;
+                return bench_finish(1, tmp, env);
             }
             v = v + 1;
         }
@@ -563,5 +568,5 @@ fn main(hp, sp) i64 {
     tl_out("verified: ");
     tl_putn(rows);
     tl_out(" cases, zincar / zincar-opt / zincar-opt-norg == clang -O0/-O1/-O2 (stdout bytes + exit code)\n");
-    return 0;
+    return bench_finish(0, tmp, env);
 }

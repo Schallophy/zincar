@@ -6,7 +6,7 @@
 #     zincar run   [file] [--opt] [--safe|--raw] -- [args...]   (single-file JIT, Linux x86-64 or macOS arm64)
 #     zincar run --native [file] [--target=T] [--opt] [--safe|--raw] -- [args...]  (legacy native build+exec)
 #     zincar check [file] [--target=T] [--safe|--raw]
-#     zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list]
+#     zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust] [--keep-scratch]
 #
 # This is the host bootstrap, rewritten from shell to Python so the repository has no
 # shell driver left. Python builds only seed/; everything from zincar1 onwards is Zincar.
@@ -21,10 +21,11 @@ import os
 import shutil
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
-from time import perf_counter
+from time import perf_counter, time
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -66,7 +67,7 @@ def usage(success=False):
         "       zincar emit-coff-asm [file] --target=windows-aarch64 [--opt] > file.s\n"
         "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64] [--backend=native|llvm] [--safe|--raw] [--opt]\n"
         "       zincar stack-report [file] [--target=T] [--opt] [--safe|--raw] [--stack=NMiB|compiler|auto]\n"
-        "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust]\n"
+        "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust] [--keep-scratch]\n"
         "       --safe / --raw  checked subset (default) / raw mode; mutually exclusive\n"
         "       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)\n"
         "       --stack-guard  bound native build/run stack use at runtime\n"
@@ -76,6 +77,8 @@ def usage(success=False):
         "       emit-c-abi defaults to linux-x86_64, regardless of the host or manifest\n"
         "       Windows targets are PE32+ output targets; not probed as Unix-launcher hosts\n"
         "       --bootstrap=auto|self|anchor  auto: previous build, anchor only for cold start/failure\n"
+        "       --keep-scratch  retain zincar test's /tmp/zcr-run-<pid> scratch directory and print its path\n"
+        "                       (ZINCAR_KEEP_SCRATCH=1 is equivalent)\n"
         "       -h, --help                 show this help without building\n"
         "       zincar rebootstrap            rebuild the tools from the anchor chain\n"
     )
@@ -793,11 +796,81 @@ def stamp_hash():
     return h.hexdigest()
 
 
+_STALE_SCRATCH_FALLBACK_SECONDS = 24 * 60 * 60
+_STALE_SCRATCH_NAME = re.compile(
+    r"^(zcr-run|zincar-bootstrap|zcr-baseline)-([1-9][0-9]*)(?:-[1-9][0-9]*)?$")
+
+
+def _pid_is_alive(pid):
+    """True when pid is alive, False when it is gone, None if unsupported."""
+    if os.name != "posix" or not hasattr(os, "kill"):
+        return None
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OverflowError:
+        return False
+    except OSError:
+        return None
+    return True
+
+
+def sweep_stale_test_scratch():
+    """Remove stale scratch directories left in /tmp by an interrupted test run.
+
+    Only directories owned by this UID whose names match prefix + numeric PID
+    are touched. Live processes, symlinks, non-directories and other users'
+    entries are skipped. Failures are ignored so cleanup cannot break a test.
+    """
+    if os.environ.get("ZINCAR_NO_SCRATCH_SWEEP") == "1" or os.name != "posix":
+        return 0
+    try:
+        uid = os.getuid()
+        own_pid = os.getpid()
+        names = os.listdir("/tmp")
+    except (AttributeError, OSError):
+        return 0
+    removed = 0
+    for name in names:
+        match = _STALE_SCRATCH_NAME.match(name)
+        if not match:
+            continue
+        pid = int(match.group(2))
+        if pid == own_pid:
+            continue
+        path = os.path.join("/tmp", name)
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid:
+            continue
+        alive = _pid_is_alive(pid)
+        if alive is True:
+            continue
+        if alive is None:
+            try:
+                if time() - info.st_mtime < _STALE_SCRATCH_FALLBACK_SECONDS:
+                    continue
+            except OSError:
+                continue
+        try:
+            shutil.rmtree(path, ignore_errors=True)
+            removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 def parse_test_args(args):
     jobs = None
     update = False
     strict = False
     trust = False
+    keep = False
     mode = "full"
     names = []
     while args:
@@ -814,6 +887,8 @@ def parse_test_args(args):
             strict = True
         elif a == "--trust":
             trust = True
+        elif a == "--keep-scratch":
+            keep = True
         elif a == "--fast":
             mode = "fast"
         elif a == "--cached":
@@ -831,7 +906,7 @@ def parse_test_args(args):
             usage()
         if jobs < 1:
             usage()
-    return jobs, update, strict, mode, names, trust
+    return jobs, update, strict, mode, names, trust, keep
 
 
 def run_test(args, bootstrap="auto"):
@@ -840,7 +915,10 @@ def run_test(args, bootstrap="auto"):
         sys.stderr.write("zincar: cannot detect --target from the host (%s/%s); specify it explicitly\n"
                          % (os.uname().sysname, os.uname().machine))
         sys.exit(2)
-    jobs_arg, update, strict, mode, names, trust = parse_test_args(list(args))
+    jobs_arg, update, strict, mode, names, trust, keep = parse_test_args(list(args))
+    sweep_stale_test_scratch()
+    if os.environ.get("ZINCAR_KEEP_SCRATCH") == "1":
+        keep = True
     tag = "trust" if trust else "full"
 
     if mode == "cached" and not names:
@@ -877,6 +955,8 @@ def run_test(args, bootstrap="auto"):
         argv.append("--list")
     if trust:
         argv.append("--trust")
+    if keep:
+        argv.append("--keep-scratch")
     argv.extend(names)
 
     rc = subprocess.run(argv, cwd=ROOT).returncode

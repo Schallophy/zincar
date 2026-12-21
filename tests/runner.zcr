@@ -2,7 +2,7 @@
 //
 //   runner <root> <toolchain dir> <target> <PATH> <python> <jobs> [options] [suite...]
 //
-// Options: --list, --strict, --update, --fast.
+// Options: --list, --strict, --update, --fast, --trust, --keep-scratch.
 // Start it in the repository root: suites use relative paths and zincar has no chdir.
 //
 // A suite is compiled by the cached toolchain and run as an ordinary program.
@@ -193,7 +193,26 @@ fn print_file(path) i64 {
 
 fn usage() i64 {
     tst_out("usage: runner <root> <toolchain dir> <target> <PATH> <python> <jobs> [options] [suite...]\n");
+    tst_out("options: --list --strict --update --fast --trust --keep-scratch\n");
     return 2;
+}
+
+// Every exit after scratch creation passes through here. Call only after all
+// suite and S4 child processes have been reaped.
+fn runner_finish(code, scratch, env, keep) i64 {
+    if (keep != 0) {
+        tst_out("runner: kept scratch directory ");
+        tst_out(scratch);
+        tst_out("\n");
+        return code;
+    }
+    let rc = tst_rm_rf(scratch, env);
+    if (rc != 0) {
+        tst_out("runner: cannot remove scratch directory ");
+        tst_out(scratch);
+        tst_out("\n");
+    }
+    return code;
 }
 
 // Context block: keeps start() to three arguments.
@@ -370,6 +389,7 @@ fn main(hp, sp) i64 {
     var update = 0;
     var fast = 0;
     var trust = 0;
+    var keep_scratch = 0;
     var i = 7;
     while (i < argc) {
         let a = zcr_argv(sp, i);
@@ -383,6 +403,8 @@ fn main(hp, sp) i64 {
             fast = 1;
         } else if (eq_str(a, "--trust")) {
             trust = 1;
+        } else if (eq_str(a, "--keep-scratch")) {
+            keep_scratch = 1;
         }
         i = i + 1;
     }
@@ -512,7 +534,7 @@ fn main(hp, sp) i64 {
         copy_file(xz1, tz1, env) != 0 || copy_file(xza, tzas, env) != 0 ||
         copy_file(xbe, tbe, env) != 0) {
         tst_out("runner: cannot copy the toolchain\n");
-        return 2;
+        return runner_finish(2, scratch, env, keep_scratch);
     }
 
     var failures = 0;
@@ -741,6 +763,7 @@ fn main(hp, sp) i64 {
         let st = alloc(8);
         put64(st, 0);
         let pid = sys_wait4(0 - 1, st, 0, 0);
+        if (pid == 0 - 4) { continue; }   // EINTR
         if (pid < 0) { break; }
         var s = 0;
         while (s < slots) {
@@ -821,14 +844,14 @@ fn main(hp, sp) i64 {
             tst_out("\n");
             z = z + 1;
         }
-        return 2;
+        return runner_finish(2, scratch, env, keep_scratch);
     }
     if (failures == 0) {
         tst_out("all passed\n");
-        return 0;
+        return runner_finish(0, scratch, env, keep_scratch);
     }
     tst_out("failures: ");
     tst_putn(failures);
     tst_out("\n");
-    return 1;
+    return runner_finish(1, scratch, env, keep_scratch);
 }

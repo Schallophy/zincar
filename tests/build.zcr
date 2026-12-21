@@ -157,6 +157,134 @@ fn bz_copy_exe(src, dst, env, buf, cap) i64 {
     return tst_chmod_x(dst);
 }
 
+fn bz_count_lines_prefix(buf, n, prefix) i64 {
+    let m = zcr_strlen(prefix);
+    if (m == 0) { return 0; }
+    var count = 0;
+    var i = 0;
+    while (i < n) {
+        var e = i;
+        while (e < n && get8(buf + e) != 10) { e = e + 1; }
+        if (e - i >= m && tst_eq(buf + i, m, prefix, m) != 0) {
+            count = count + 1;
+        }
+        i = e + 1;
+    }
+    return count;
+}
+
+// List /tmp entries with ls so /tmp's macOS symlink is followed, and return
+// the captured length, or -1.
+fn bz_tmp_list(env, buf, cap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, "/bin/ls");
+    put64(av + 8, "-1");
+    put64(av + 16, "/tmp");
+    put64(av + 24, 0);
+    let r = tst_capture(av, env, buf, cap - 1);
+    if (tst_code(r) != 0) { return 0 - 1; }
+    return tst_len(r);
+}
+
+fn bz_tmp_count(prefix, env, buf, cap) i64 {
+    let n = bz_tmp_list(env, buf, cap);
+    if (n < 0) { return 0 - 1; }
+    return bz_count_lines_prefix(buf, n, prefix);
+}
+
+// Copy /tmp/<new basename> to out (NUL-terminated) for the first entry name in
+// after that is not in before.
+fn bz_new_line(before, bn, after, an, out) i64 {
+    var i = 0;
+    while (i < an) {
+        var e = i;
+        while (e < an && get8(after + e) != 10) { e = e + 1; }
+        let len = e - i;
+        if (len > 0) {
+            var found = 0;
+            var j = 0;
+            while (j < bn) {
+                var je = j;
+                while (je < bn && get8(before + je) != 10) { je = je + 1; }
+                if (je - j == len && tst_eq(before + j, je - j, after + i, len) != 0) {
+                    found = 1;
+                }
+                j = je + 1;
+            }
+            if (found == 0 && len < 507) {
+                zcr_memcpy(out, "/tmp/", 5);
+                zcr_memcpy(out + 5, after + i, len);
+                put8(out + 5 + len, 0);
+                return len + 5;
+            }
+        }
+        i = e + 1;
+    }
+    return 0;
+}
+
+fn bz_make_fake_tools(dir, env) i64 {
+    let rc = sys_mkdir(dir, 511);
+    if (rc != 0 && rc != 0 - 17) { return 1; }
+    let names = alloc(5 * 8);
+    put64(names + 0, "seed1");
+    put64(names + 8, "seed-as");
+    put64(names + 16, "zincar1");
+    put64(names + 24, "zincar-as");
+    put64(names + 32, "zincar-be");
+    let body = "#!/bin/sh\nexit 1\n";
+    var i = 0;
+    while (i < 5) {
+        let p = alloc(512);
+        tst_path(p, dir, get64(names + i * 8));
+        if (tst_write_str(p, body, env) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn bz_reap_exit() i64 {
+    let p = zcr_fork();
+    if (p == 0) { sys_exit(0); }
+    if (p < 0) { return 0 - 1; }
+    let st = alloc(8);
+    put64(st, 0);
+    sys_wait4(p, st, 0, 0);
+    return p;
+}
+
+fn bz_kill(pid, env) i64 {
+    let b = alloc(32);
+    let n = tst_append_dec(b, 0, pid);
+    put8(b + n, 0);
+    let av = alloc(5 * 8);
+    put64(av + 0, "/bin/kill");
+    put64(av + 8, "-9");
+    put64(av + 16, b);
+    put64(av + 24, 0);
+    return tst_run(av, env);
+}
+
+// Verify a --keep-scratch run printed one valid retained directory, created
+// exactly one new entry, and clean it with the shared helper before returning.
+fn bz_verify_kept(obuf, n, env, before, after) i64 {
+    let marker = "runner: kept scratch directory ";
+    let at = tst_find(obuf, n, marker);
+    if (at < 0) { return 0; }
+    let s = at + zcr_strlen(marker);
+    var e = s;
+    while (e < n && get8(obuf + e) != 10 && get8(obuf + e) != 13) { e = e + 1; }
+    let plen = e - s;
+    if (plen <= 0 || plen >= 511) { return 0; }
+    let path = alloc(512);
+    zcr_memcpy(path, obuf + s, plen);
+    put8(path + plen, 0);
+    let ok = before >= 0 && after == before + 1 && sys_access(path, 0) == 0;
+    if (sys_access(path, 0) == 0) { tst_rm_rf(path, env); }
+    if (ok == 0 || sys_access(path, 0) == 0) { return 0; }
+    return 1;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -626,14 +754,315 @@ fn main(hp, sp) i64 {
         tst_bad(st, "zincar test --list is missing an entry");
     }
 
+    let ir_before = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
     put64(av + 0, build);
     put64(av + 8, "test");
     put64(av + 16, "ir");
     put64(av + 24, 0);
-    if (tst_run_quiet(av, env) == 0) {
+    let ir_rc = tst_run_quiet(av, env);
+    let ir_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+    if (ir_rc == 0) {
         tst_ok(st, "zincar test ir (run existing suite)");
     } else {
         tst_bad(st, "zincar test ir failed");
+    }
+    if (ir_before >= 0 && ir_after == ir_before) {
+        tst_ok(st, "zincar test ir leaves no new /tmp/zcr-run-* directory");
+    } else {
+        tst_bad(st, "zincar test ir left a /tmp/zcr-run-* directory");
+    }
+
+    // Scratch-directory cleanup, explicit retention and stale-directory sweep.
+    let keep_before = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+    put64(av + 0, build);
+    put64(av + 8, "test");
+    put64(av + 16, "--keep-scratch");
+    put64(av + 24, "cwd");
+    put64(av + 32, 0);
+    let keep_r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let keep_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+    if (tst_code(keep_r) == 0 &&
+        bz_verify_kept(obuf, tst_len(keep_r), env, keep_before, keep_after) != 0) {
+        tst_ok(st, "zincar test --keep-scratch retains one dir and prints its path");
+    } else {
+        tst_bad(st, "zincar test --keep-scratch retention mismatch");
+    }
+
+    let kb = alloc(4096);
+    var kq = tst_append(kb, 0, "PATH=");
+    kq = tst_append(kb, kq, path);
+    put8(kb + kq, 0);
+    kq = kq + 1;
+    let keoff = kq;
+    kq = tst_append(kb, kq, "ZINCAR_KEEP_SCRATCH=1");
+    put8(kb + kq, 0);
+    let kenv = alloc(32);
+    put64(kenv + 0, kb);
+    put64(kenv + 8, kb + keoff);
+    put64(kenv + 16, 0);
+    let kenv_before = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+    put64(av + 0, build);
+    put64(av + 8, "test");
+    put64(av + 16, "cwd");
+    put64(av + 24, 0);
+    let kenv_r = bz_run(av, kenv, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let kenv_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+    if (tst_code(kenv_r) == 0 &&
+        bz_verify_kept(obuf, tst_len(kenv_r), env, kenv_before, kenv_after) != 0) {
+        tst_ok(st, "ZINCAR_KEEP_SCRATCH=1 retains one dir and prints its path");
+    } else {
+        tst_bad(st, "ZINCAR_KEEP_SCRATCH=1 retention mismatch");
+    }
+
+    let fake_tools = alloc(1024);
+    tst_path(fake_tools, scratch, "sc-fake-tools");
+    if (bz_make_fake_tools(fake_tools, env) != 0) {
+        tst_bad(st, "cannot prepare the fake toolchain");
+    } else {
+        let fail_before = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+        put64(av + 0, ".build/runner");
+        put64(av + 8, ".");
+        put64(av + 16, fake_tools);
+        put64(av + 24, target);
+        put64(av + 32, path);
+        put64(av + 40, py);
+        put64(av + 48, "1");
+        put64(av + 56, "ir");
+        put64(av + 64, 0);
+        r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        let fail_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+        if (tst_code(r) == 1 && fail_before >= 0 && fail_after == fail_before) {
+            tst_ok(st, "runner failure exit cleans its scratch directory");
+        } else {
+            tst_bad(st, "runner failure exit left its scratch directory");
+        }
+
+        let missing_tools = alloc(1024);
+        tst_path(missing_tools, scratch, "sc-no-such-tools");
+        let copy_before = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+        put64(av + 0, ".build/runner");
+        put64(av + 8, ".");
+        put64(av + 16, missing_tools);
+        put64(av + 24, target);
+        put64(av + 32, path);
+        put64(av + 40, py);
+        put64(av + 48, "1");
+        put64(av + 56, "ir");
+        put64(av + 64, 0);
+        r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        let copy_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+        if (tst_code(r) == 2 &&
+            tst_find(obuf, tst_len(r), "cannot copy the toolchain") >= 0 &&
+            copy_before >= 0 && copy_after == copy_before) {
+            tst_ok(st, "runner toolchain-copy failure cleans its scratch directory");
+        } else {
+            tst_bad(st, "runner toolchain-copy failure left its scratch directory");
+        }
+
+        let legacy = "tests/zcr-scratch-legacy.sh";
+        if (tst_write_str(legacy, "# legacy shell suite fixture\n", env) == 0) {
+            let strict_before = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+            put64(av + 0, ".build/runner");
+            put64(av + 8, ".");
+            put64(av + 16, fake_tools);
+            put64(av + 24, target);
+            put64(av + 32, path);
+            put64(av + 40, py);
+            put64(av + 48, "2");
+            put64(av + 56, "--fast");
+            put64(av + 64, "--strict");
+            put64(av + 72, 0);
+            r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+            let strict_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
+            tst_rm(legacy);
+            if (tst_code(r) == 2 &&
+                tst_find(obuf, tst_len(r), "strict:") >= 0 &&
+                strict_before >= 0 && strict_after == strict_before) {
+                tst_ok(st, "runner strict failure cleans its scratch directory");
+            } else {
+                tst_bad(st, "runner strict failure left its scratch directory");
+            }
+        } else {
+            tst_bad(st, "cannot write the legacy shell fixture");
+        }
+    }
+
+    // Kill a real runner mid-run; the next `zincar test` must sweep the stale dir.
+    let kill_before_n = bz_tmp_list(env, obuf2, CAP - 1);
+    let test_child = zcr_fork();
+    if (test_child == 0) {
+        let dn = sys_open("/dev/null", 1);
+        if (dn >= 0) {
+            sys_dup2(dn, 1);
+            sys_dup2(dn, 2);
+            if (dn != 1 && dn != 2) { sys_close(dn); }
+        }
+        let cav = alloc(6 * 8);
+        put64(cav + 0, build);
+        put64(cav + 8, "test");
+        put64(cav + 16, "ir");
+        put64(cav + 24, "-j");
+        put64(cav + 32, "1");
+        put64(cav + 40, 0);
+        sys_execve(build, cav, env);
+        sys_exit(127);
+    }
+    let killed_path = alloc(512);
+    var kill_found = 0;
+    var polls = 0;
+    while (polls < 500 && kill_found == 0) {
+        let poll_n = bz_tmp_list(env, obuf, CAP - 1);
+        if (poll_n >= 0 &&
+            bz_new_line(obuf2, kill_before_n, obuf, poll_n, killed_path) > 0) {
+            kill_found = 1;
+        } else {
+            unsafe { sys_sleep_ms(10); }
+            polls = polls + 1;
+        }
+    }
+    var killed_pid = 0;
+    if (kill_found != 0) {
+        var kp = zcr_strlen("/tmp/zcr-run-");
+        while (get8(killed_path + kp) >= 48 && get8(killed_path + kp) <= 57) {
+            killed_pid = killed_pid * 10 + (get8(killed_path + kp) - 48);
+            kp = kp + 1;
+        }
+        if (killed_pid > 0) { bz_kill(killed_pid, env); }
+    } else {
+        bz_kill(test_child, env);
+    }
+    let wst = alloc(8);
+    put64(wst, 0);
+    sys_wait4(test_child, wst, 0, 0);
+    if (kill_found != 0 && killed_pid > 0 && sys_access(killed_path, 0) == 0) {
+        tst_ok(st, "killing a runner mid-run leaves its scratch directory stale");
+    } else {
+        tst_bad(st, "could not leave a stale runner scratch directory");
+    }
+    put64(av + 0, build);
+    put64(av + 8, "test");
+    put64(av + 16, "--list");
+    put64(av + 24, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) == 0 && sys_access(killed_path, 0) != 0) {
+        tst_ok(st, "next zincar test sweeps the killed runner's stale directory");
+    } else {
+        tst_bad(st, "next zincar test did not sweep the stale directory");
+    }
+    if (sys_access(killed_path, 0) == 0) { tst_rm_rf(killed_path, env); }
+
+    // Stale prefixes are swept; active PIDs, symlinks and regular files are not.
+    let dead_run = bz_reap_exit();
+    let dead_boot = bz_reap_exit();
+    let dead_base = bz_reap_exit();
+    let dead_link = bz_reap_exit();
+    let dead_file = bz_reap_exit();
+    let stale_run = alloc(256);
+    var sr = tst_append(stale_run, 0, "/tmp/zcr-run-");
+    sr = tst_append_dec(stale_run, sr, dead_run);
+    put8(stale_run + sr, 0);
+    let stale_boot = alloc(256);
+    var sb = tst_append(stale_boot, 0, "/tmp/zincar-bootstrap-");
+    sb = tst_append_dec(stale_boot, sb, dead_boot);
+    put8(stale_boot + sb, 0);
+    let stale_base = alloc(256);
+    var sba = tst_append(stale_base, 0, "/tmp/zcr-baseline-");
+    sba = tst_append_dec(stale_base, sba, dead_base);
+    put8(stale_base + sba, 0);
+    let live_path = alloc(256);
+    var lp = tst_append(live_path, 0, "/tmp/zcr-run-");
+    lp = tst_append_dec(live_path, lp, sys_getpid());
+    put8(live_path + lp, 0);
+    let link_path = alloc(256);
+    var lk = tst_append(link_path, 0, "/tmp/zcr-run-");
+    lk = tst_append_dec(link_path, lk, dead_link);
+    put8(link_path + lk, 0);
+    let file_path = alloc(256);
+    var fp = tst_append(file_path, 0, "/tmp/zcr-run-");
+    fp = tst_append_dec(file_path, fp, dead_file);
+    put8(file_path + fp, 0);
+    var made_dirs = 1;
+    if (sys_mkdir(stale_run, 448) != 0) { made_dirs = 0; }
+    if (sys_mkdir(stale_boot, 448) != 0) { made_dirs = 0; }
+    if (sys_mkdir(stale_base, 448) != 0) { made_dirs = 0; }
+    if (sys_mkdir(live_path, 448) != 0) { made_dirs = 0; }
+    let nested_file = alloc(512);
+    tst_path(nested_file, stale_run, "nested");
+    tst_write_str(nested_file, "x\n", env);
+    let link_target = alloc(512);
+    tst_path(link_target, scratch, "sc-sweep-link-target");
+    sys_mkdir(link_target, 511);
+    let link_av = alloc(5 * 8);
+    put64(link_av + 0, "/bin/ln");
+    put64(link_av + 8, "-s");
+    put64(link_av + 16, link_target);
+    put64(link_av + 24, link_path);
+    put64(link_av + 32, 0);
+    if (tst_run_quiet(link_av, env) != 0) { made_dirs = 0; }
+    if (tst_write_str(file_path, "not a dir\n", env) != 0) { made_dirs = 0; }
+    put64(av + 0, build);
+    put64(av + 8, "test");
+    put64(av + 16, "--list");
+    put64(av + 24, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (made_dirs != 0 && tst_code(r) == 0 &&
+        sys_access(stale_run, 0) != 0 && sys_access(stale_boot, 0) != 0 &&
+        sys_access(stale_base, 0) != 0 &&
+        sys_access(live_path, 0) == 0 && sys_access(link_path, 0) == 0 &&
+        sys_access(file_path, 0) == 0) {
+        tst_ok(st, "sweep removes dead scratch dirs and skips active, links and files");
+    } else {
+        tst_bad(st, "stale scratch sweep safety mismatch");
+    }
+    tst_rm_rf(live_path, env);
+    tst_rm(link_path);
+    tst_rm(file_path);
+
+    // tests/bootstrap.zcr error exit removes its /tmp/zincar-bootstrap-<pid> dir.
+    let bootbin = alloc(1024);
+    tst_path(bootbin, scratch, "sc-bootstrap");
+    put64(av + 0, build);
+    put64(av + 8, "tests/bootstrap.zcr");
+    put64(av + 16, "--raw");
+    put64(av + 24, tflag);
+    put64(av + 32, "--stack=compiler");
+    put64(av + 40, "-o");
+    put64(av + 48, bootbin);
+    put64(av + 56, 0);
+    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    if (tst_code(r) == 0) {
+        let boot_pid = zcr_fork();
+        if (boot_pid == 0) {
+            let dn = sys_open("/dev/null", 1);
+            if (dn >= 0) {
+                sys_dup2(dn, 1);
+                sys_dup2(dn, 2);
+                if (dn != 1 && dn != 2) { sys_close(dn); }
+            }
+            let bav = alloc(6 * 8);
+            put64(bav + 0, bootbin);
+            put64(bav + 8, "/usr/bin/false");
+            put64(bav + 16, path);
+            put64(bav + 24, target);
+            put64(bav + 32, 0);
+            sys_execve(bootbin, bav, env);
+            sys_exit(127);
+        }
+        let bst = alloc(8);
+        put64(bst, 0);
+        sys_wait4(boot_pid, bst, 0, 0);
+        let bcode = zcr_wait_code(get64(bst));
+        let bscratch = alloc(256);
+        var bq = tst_append(bscratch, 0, "/tmp/zincar-bootstrap-");
+        bq = tst_append_dec(bscratch, bq, boot_pid);
+        put8(bscratch + bq, 0);
+        if (bcode == 1 && sys_access(bscratch, 0) != 0) {
+            tst_ok(st, "bootstrap error exit removes its scratch directory");
+        } else {
+            tst_bad(st, "bootstrap error exit left its scratch directory");
+        }
+    } else {
+        tst_bad(st, "cannot build tests/bootstrap.zcr for scratch cleanup test");
     }
 
     tst_out("[8/8] LLVM backend driver (optional)\n");
