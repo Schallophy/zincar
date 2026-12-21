@@ -315,6 +315,44 @@ fn lx_num_fail(h, l0, c0, suf) {
     return 0;
 }
 
+fn lx_num_suffix(h, l0, c0) i64 {
+    if (!lx_alpha(lx_cur(h))) { return 0; }
+    let s0 = h_i(h);
+    while (lx_alnum(lx_cur(h))) { lx_bump(h); }
+    let sn = h_i(h) - s0;
+    let suf = lx_suffix_code(h_src(h) + s0, sn);
+    if (suf == 0) { lx_fail(h, l0, c0, "Invalid integer literal suffix: ", h_src(h) + s0, sn); }
+    return suf;
+}
+
+fn lx_num_finish(h, l0, c0, st, v0, ov, flags0, suf) i64 {
+    var v = v0;
+    var flags = flags0;
+    if (suf != 0) {
+        if (ov != 0) { lx_num_fail(h, l0, c0, suf); }
+        let bits = 8 << ((suf - 1) & 3);
+        if (suf <= LIT_SUF_I64) {
+            if ((flags & LIT_FLAG_HEX) != 0) {
+                if (bits < 64 && (v >> bits) != 0) { lx_num_fail(h, l0, c0, suf); }
+                if (bits < 64) { let sh = 64 - bits; v = (v << sh) >> sh; }
+            } else {
+                let half = 1 << (bits - 1);
+                if (v == half) { flags = flags | LIT_FLAG_MINUS; }
+                else if (v < 0 || (bits < 64 && v >= half)) { lx_num_fail(h, l0, c0, suf); }
+            }
+        } else if (bits < 64 && (v >> bits) != 0) {
+            lx_num_fail(h, l0, c0, suf);
+        }
+    } else if (ov != 0 || v < 0) {
+        lx_fail(h, l0, c0, "Integer literal is out of i64 range", 0, 0);
+    }
+    let x = lx_new(h, 1, l0, c0, h_src(h) + st, h_i(h) - st);
+    put64(x + 40, v);
+    put64(x + 48, suf);
+    put64(x + 56, flags);
+    return 0;
+}
+
 fn lx_num(h) {
     let l0 = h_line(h);
     let c0 = h_col(h);
@@ -357,41 +395,8 @@ fn lx_num(h) {
         }
     }
 
-    var suf = 0;
-    if (lx_alpha(lx_cur(h))) {
-        let s0 = h_i(h);
-        while (lx_alnum(lx_cur(h))) { lx_bump(h); }
-        let sn = h_i(h) - s0;
-        suf = lx_suffix_code(h_src(h) + s0, sn);
-        if (suf == 0) {
-            lx_fail(h, l0, c0, "Invalid integer literal suffix: ", h_src(h) + s0, sn);
-        }
-    }
-
-    if (suf != 0) {
-        if (ov != 0) { lx_num_fail(h, l0, c0, suf); }
-        let bits = 8 << ((suf - 1) & 3);
-        if (suf <= LIT_SUF_I64) {
-            if ((flags & LIT_FLAG_HEX) != 0) {
-                if (bits < 64 && (v >> bits) != 0) { lx_num_fail(h, l0, c0, suf); }
-                if (bits < 64) { let sh = 64 - bits; v = (v << sh) >> sh; }
-            } else {
-                let half = 1 << (bits - 1);
-                if (v == half) { flags = flags | LIT_FLAG_MINUS; }
-                else if (v < 0 || (bits < 64 && v >= half)) { lx_num_fail(h, l0, c0, suf); }
-            }
-        } else if (bits < 64 && (v >> bits) != 0) {
-            lx_num_fail(h, l0, c0, suf);
-        }
-    } else if (ov != 0 || v < 0) {
-        lx_fail(h, l0, c0, "Integer literal is out of i64 range", 0, 0);
-    }
-
-    let x = lx_new(h, 1, l0, c0, h_src(h) + st, h_i(h) - st);
-    put64(x + 40, v);
-    put64(x + 48, suf);
-    put64(x + 56, flags);
-    return 0;
+    let suf = lx_num_suffix(h, l0, c0);
+    return lx_num_finish(h, l0, c0, st, v, ov, flags, suf);
 }
 
 // Identifiers and keywords: a keyword is just an identifier that spells exactly a table entry, with no separate scanning path.
