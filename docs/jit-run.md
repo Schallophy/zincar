@@ -144,7 +144,9 @@ engine. For this source-launcher path the installed checkout, Python, tools and
 source/manifest metadata remain part of the distribution. The separate standalone
 native single-binary driver on Linux x86-64 removes that runtime dependency for
 `build`, `check` and `run`; see
-[native distribution prerequisites](native-distribution-plan.md).
+[native distribution prerequisites](native-distribution-plan.md). Measured
+single-file run costs for the Python launcher, standalone driver, Node.js and
+Bun on Linux x86-64 are in the [single-file JIT benchmark](../bench/jit.md).
 
 The Linux host must permit executable `memfd` and descriptor execution.
 When policy prohibits these, the launcher reports the error and suggests

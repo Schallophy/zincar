@@ -60,7 +60,9 @@ The native binary enables the read-only embedded standard-library table by defau
 listed modules plus their internal include fragments); `--stdlib-root` remains a
 debug override for filesystem standard sources. `build` and `check` still accept
 `--module-source`; single-file `run` uses ordinary relative `include` files and
-rejects an explicit source set, matching the installed JIT contract.
+rejects an explicit source set, matching the installed JIT contract. Measured
+Linux x86-64 single-file run costs for this driver, the Python launcher, Node.js
+and Bun are in the [single-file JIT benchmark](../bench/jit.md).
 
 `bin/zincar` is intentionally still the Python/source launcher and recovery entry;
 the build does not replace or automatically dispatch to `.build/zincar-native`.
