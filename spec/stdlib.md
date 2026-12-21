@@ -193,7 +193,7 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | Runtime printf-style formatting (varargs, format specifiers, width/precision) | compile-time f-string templates cover typed scalar/str output to `std.io`; no runtime format parser is needed |
 | The string family (trim / split / search) | same as above. And once they enter rt, the compiler pays for their IR forever |
 | General dynamic arrays / realloc | `lib/vec` and `lib/map` are fixed-capacity region users; resizing and a generic element type wait for a second user |
-| Floating-point formatting | `f64` and `f32` format through the canonical bit-pattern kernels `lib/f64_format.zcr` and `lib/f32_format.zcr` in f-strings where ordinary source values are supported |
+| Floating-point formatting | `f64` and `f32` format through the canonical bit-pattern kernels `lib/f64_format.zcr` and `lib/f32_format.zcr`, internal `std.io` providers in f-strings where ordinary source values are supported |
 | Environment mutation (`setenv` / `unsetenv`, a global `environ`) | the entry stack is read-only; replacing entries needs an owned copy, which waits for a real user |
 
 ---
@@ -232,6 +232,11 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/proc.zcr` | 31 | process helpers |
 | `lib/process.zcr` | — | [synchronous subprocesses](subprocess.md) (`std.process`, POSIX) |
 | `lib/tool.zcr` | 289 | test/tool helpers |
+
+The portable float modules `math`, `transcend`, `f64_parse`, and `f32_parse`
+are selectable as `std.math`, `std.transcend`, `std.f64_parse`, and
+`std.f32_parse`; their relative include fragments (`float_parse`, `float_bigint`,
+`shortest_decimal`) are not public `std.*` modules.
 
 The 17 in `rt`: `zcr_strlen` `zcr_write_n` `zcr_print` `zcr_eprint` `zcr_eprintln`
 `zcr_putn_fd` `zcr_putn` `zcr_eputn` `zcr_putc` `zcr_strncmp` `zcr_memcpy`
@@ -414,10 +419,12 @@ helpers are unchanged.
   `f32_format::write_bits` (see [f32.md](f32.md#binary32-decimal-formatting-kernel)).
   Both kernels use bounded stack big integers and no floating-point arithmetic or libc formatting;
   `use std.io` supplies both internal providers and their shared `shortest_decimal.zcr`
-  include. There is no runtime format-string parser, no intermediate
-  formatted-string allocation, no varargs ABI, and no `std.fmt` module
-  required. Existing `io::println(str)` / `io::write_line(fd, str)` behavior
-  is unchanged.
+  include. These formatting kernels stay internal to `std.io` rather than being public
+  `std.f64_format`/`std.f32_format` modules; direct low-level kernel use remains available
+  through the explicit local module form with `--module-source`. There is no runtime
+  format-string parser, no intermediate formatted-string allocation, no varargs ABI, and
+  no `std.fmt` module required. Existing `io::println(str)` / `io::write_line(fd, str)`
+  behavior is unchanged.
 
 ### Writing a byte view as a line (`std.io`)
 
@@ -1338,16 +1345,78 @@ Linux arm64 or Windows arm64 support is promised.
 
 See [Local byte values and owning snapshots](byte-values.md) for independent copies, retained read-only snapshot ranges, explicit compaction, and the scoped byte-view rules. The existing move-only byte buffer and fixed-capacity operations keep their contracts.
 
+## Portable float standard modules (`std.math`, `std.transcend`, `std.f64_parse`, `std.f32_parse`)
+
+The portable bit-pattern float library modules are selected through the standard
+module registry, with their existing module names:
+
+```zincar
+use std.math
+use std.transcend
+use std.f64_parse
+use std.f32_parse
+```
+
+The normal launchers resolve these from the configured standard root. A release
+image or direct `zincar1` caller with `--embedded-std` resolves them, and their
+relative include fragments, from the read-only embedded source table; the Linux
+and macOS single-binary native AOT drivers enable that table by default. The
+table includes `math`, `transcend`, `f64_parse`, `f32_parse`, their relative
+include files `float_parse.zcr` and `float_bigint.zcr`, the existing standard
+modules, and the internal formatting/clock providers. `float_parse.zcr` and
+`float_bigint.zcr` are shared include fragments, not public `std.*` modules;
+`f64_format.zcr`, `f32_format.zcr`, and `shortest_decimal.zcr` remain internal
+`std.io` providers rather than public `std.f64_format`/`std.f32_format` modules.
+
+- **API names and syntax.** `std.math` exports `f64_abs`, `f64_copysign`,
+  `f64_min`, `f64_max`, `f64_floor`, `f64_ceil`, `f64_trunc`, `f64_round`,
+  `f64_sqrt`, `f64_fma`, `f32_abs`, `f32_copysign`, `f32_min`, `f32_max`,
+  `f32_floor`, `f32_ceil`, `f32_trunc`, `f32_round`, `f32_sqrt`, `f32_fma`.
+  `std.transcend` exports `f64_sin`, `f64_cos`, `f64_exp`, `f64_log`, `f64_pow`,
+  `f32_sin`, `f32_cos`, `f32_exp`, `f32_log`, `f32_pow`. `std.f64_parse`
+  exports `Parse` (`Value(u64)` / `Invalid(i64)`), `parse_bits`, alias
+  `f64_parse_bits`, `MAX_SIGNIFICANT_DIGITS = 1000`, `QNAN`, and
+  `POSITIVE_INFINITY`; `std.f32_parse` exports the same names with
+  `MAX_SIGNIFICANT_DIGITS = 160` and binary32 constants. Every bit API takes
+  `u64` words; binary32 uses the low 32 bits and returns zero in bits 32..63.
+- **Targets.** Parsing, formatting kernels, and `std.math` are pure-integer
+  bit-pattern APIs and work on every backend and target, including targets
+  without ordinary float source support. `std.transcend` evaluates ordinary
+  binary64 operations internally, so it requires a target with ordinary `f64`
+  support (the four-platform Linux/macOS/Windows x86-64 and macOS arm64
+  native/LLVM matrix); its binary32 entries require ordinary `f32`/`f64`
+  support and widen/narrow once. `std.f32_parse`/`std.f64_parse` and
+  `std.math` have no such target requirement.
+- **Accuracy.** `std.transcend` guarantees `sin`, `cos`, `exp`, and `log`
+  within 2 ULP for binary64 and binary32; `pow` is within 4 ULP for binary64
+  and 2 ULP for binary32. `std.math` `sqrt` is correctly rounded
+  round-to-nearest-even and `fma` has one exact final round-to-nearest-even
+  rounding. Parsing is exact round-to-nearest, ties-to-even with gradual
+  underflow/overflow boundaries and byte-offset syntax errors. Results are
+  bit-identical across native, LLVM, and the IR interpreter.
+- **Selection and override rules.** Repeating a standard selection such as
+  `use std.math` is idempotent. Selecting both a public `std.*` module and an
+  explicit `--module-source` local module with the same declared module name is
+  a duplicate module error; public standard module names are not shadowed.
+  Explicit `--module-source` entries still override the internal provider
+  modules `f64_format`, `f32_format`, `time_clock`, and `time_wall_clock` for
+  `use std.io` and `use std.time`. Relative includes in a local module selected
+  with `--module-source` resolve relative to that local file, so existing
+  path-based `use math`, `use transcend`, `use f64_parse`, and `use f32_parse`
+  tests and local source sets keep working unchanged.
+
 ## Binary64 decimal formatting (`lib/f64_format.zcr`)
 
-Use `use f64_format` and list `lib/f64_format.zcr` with
-`--module-source lib/f64_format.zcr` (or a project manifest). The module
-formats an IEEE-754 binary64 **bit pattern** (the `u64` returned by
-`f64_to_bits`) without floating-point arithmetic, libc, locale rules, or heap
-allocation. Because the input is a word, the formatter works on all targets
-and backends, including targets without ordinary f64 source support, and
-produces identical bytes everywhere. The full canonical text and rounding
-contract is in [f64.md](f64.md#binary64-decimal-formatting-kernel).
+The formatting kernel is an internal `std.io` provider, not a public
+`std.f64_format` module. For ordinary programs use `use std.io` and an f-string
+on a binary64 value. Direct kernel calls remain available by listing the shared
+source explicitly: `use f64_format` with `--module-source lib/f64_format.zcr`
+(or a project manifest). The module formats an IEEE-754 binary64 **bit pattern**
+(the `u64` returned by `f64_to_bits`) without floating-point arithmetic, libc,
+locale rules, or heap allocation. Because the input is a word, the formatter
+works on all targets and backends, including targets without ordinary f64 source
+support, and produces identical bytes everywhere. The full canonical text and
+rounding contract is in [f64.md](f64.md#binary64-decimal-formatting-kernel).
 
 ```zincar
 use f64_format
@@ -1381,22 +1450,31 @@ exponent digits (`1e-05`, `1e+16`, `5e-324`). The formatter uses bounded
 fixed-size stack big integers and never calls `snprintf` or a libc/locale
 conversion.
 
+`use std.io` supplies the internal `f64_format` provider and its shared
+`shortest_decimal.zcr` include. In an f-string, an ordinary `f64` value is
+converted with `f64_to_bits` and written through `f64_format::write_bits`;
+`f64_format.zcr` is also present in the embedded release table for that
+provider path.
+
 ## Binary32 decimal formatting (`lib/f32_format.zcr`)
 
-Use `use f32_format` and list `lib/f32_format.zcr` with
-`--module-source lib/f32_format.zcr` (or a project manifest). The module
-formats an IEEE-754 binary32 **bit pattern** carried in the low 32 bits of a
-`u64` word (a `u32` pattern widens implicitly; bits 32..63 are ignored)
-without floating-point arithmetic, libc, locale rules, or heap allocation.
-Because the input is a word, the formatter works on all targets and backends,
-including targets without ordinary f32 source support, and produces identical
-bytes everywhere. The canonical text, threshold rationale, and rounding
-contract are in [f32.md](f32.md#binary32-decimal-formatting-kernel). On
-targets where ordinary `f32` source values exist, `use std.io` supplies this
-internal provider automatically and `f"..."` placeholders pass the low 32-bit
-pattern from `f32_to_bits` to `f32_format::write_bits`, respecting the bounded
-output and negative status contracts. The bit-pattern API remains
-target-independent and can be used directly as shown here.
+The formatting kernel is an internal `std.io` provider, not a public
+`std.f32_format` module. For ordinary programs use `use std.io` and an f-string
+on a binary32 value. Direct kernel calls remain available by listing the shared
+source explicitly: `use f32_format` with `--module-source lib/f32_format.zcr`
+(or a project manifest). The module formats an IEEE-754 binary32 **bit pattern**
+carried in the low 32 bits of a `u64` word (a `u32` pattern widens implicitly;
+bits 32..63 are ignored) without floating-point arithmetic, libc, locale rules,
+or heap allocation. Because the input is a word, the formatter works on all
+targets and backends, including targets without ordinary f32 source support,
+and produces identical bytes everywhere. The canonical text, threshold rationale,
+and rounding contract are in
+[f32.md](f32.md#binary32-decimal-formatting-kernel). On targets where ordinary
+`f32` source values exist, `use std.io` supplies this internal provider
+automatically and `f"..."` placeholders pass the low 32-bit pattern from
+`f32_to_bits` to `f32_format::write_bits`, respecting the bounded output and
+negative status contracts. The bit-pattern API remains target-independent and
+can be used directly as shown here.
 
 ```zincar
 use f32_format
@@ -1440,12 +1518,28 @@ the placeholder is rejected with the ordinary-f32 target restriction.
 
 ## Binary64 decimal parsing (`lib/f64_parse.zcr`)
 
-Use `use f64_parse` and list `lib/f64_parse.zcr` with
+Select the public standard module with `use std.f64_parse` (resolved from the
+configured `--stdlib-root` or an embedded table). Existing explicit local source
+sets keep working with `use f64_parse` and
 `--module-source lib/f64_parse.zcr` (or a project manifest). The module parses
 strict decimal text from a `scoped []u8` into an exact binary64 bit pattern
 using bounded stack big integers; it does not use host floating point, libc
 `strtod`, locale state, or heap allocation. It is available on every target
-and backend.
+and backend. Its relative includes `lib/float_parse.zcr` and
+`lib/float_bigint.zcr` resolve from the same standard root (or embedded table)
+and are not public `std.*` modules.
+
+```zincar
+use std.f64_parse
+
+fn f64_roundtrip(src: scoped []u8) i64 {
+    match (f64_parse::parse_bits(src)) {
+        case Value(bits) { if (bits != 4609434218613702656) { return 1; } }
+        case Invalid(_) { return 2; }
+    }
+    return 0;
+}
+```
 
 - `parse_bits(src)` and alias `f64_parse_bits(src)` return
   `f64_parse::Parse.Value(bits: u64)` or `Parse.Invalid(offset: i64)`.
@@ -1466,22 +1560,24 @@ and backend.
 
 ## Binary32 decimal parsing (`lib/f32_parse.zcr`)
 
-Use `use f32_parse` and list `lib/f32_parse.zcr` with
-`--module-source lib/f32_parse.zcr`. Same grammar, API (`Parse.Value` /
-`Parse.Invalid`), error offsets, exact ties-to-even rounding, and target
-independence as `f64_parse`, with the binary32 pattern in the low 32 bits and
-bits 32..63 zero. Uses at most 160 significant digits plus sticky (every
-binary32 midpoint has fewer than 115 significant decimal digits).
-`MAX_SIGNIFICANT_DIGITS = 160`, `QNAN = 0x7fc00000`,
-`POSITIVE_INFINITY = 0x7f800000`; aliases `f32_parse_bits`. Full contract:
+Select the public standard module with `use std.f32_parse`, or keep an explicit
+local source with `use f32_parse` and `--module-source lib/f32_parse.zcr`.
+Same grammar, API (`Parse.Value` / `Parse.Invalid`), error offsets, exact
+ties-to-even rounding, and target independence as `f64_parse`, with the
+binary32 pattern in the low 32 bits and bits 32..63 zero. Uses at most 160
+significant digits plus sticky (every binary32 midpoint has fewer than 115
+significant decimal digits). `MAX_SIGNIFICANT_DIGITS = 160`,
+`QNAN = 0x7fc00000`, `POSITIVE_INFINITY = 0x7f800000`; aliases
+`f32_parse_bits`. Full contract:
 [f32.md](f32.md#binary32-decimal-parsing-kernel).
 
 ## Deterministic math kernels (`lib/math.zcr`, `lib/transcend.zcr`)
 
 `lib/math.zcr` defines target-independent, pure-integer bit APIs for both
 binary64 (`f64_*`) and binary32 (`f32_*`), using `u64` words (binary32 uses
-low 32 bits, returns high bits zero). Use `use math` and
-`--module-source lib/math.zcr`:
+low 32 bits, returns high bits zero). Select it with `use std.math`
+(`use math` with `--module-source lib/math.zcr` remains available for an
+explicit local source set):
 
 - Exact sign/ordering: `f64_abs`, `f64_copysign`, `f64_min`, `f64_max` (and
   `f32_*`). `min`/`max` ignore a single NaN, return canonical quiet NaN for
@@ -1499,11 +1595,15 @@ low 32 bits, returns high bits zero). Use `use math` and
 `lib/transcend.zcr` defines `f64_sin`, `f64_cos`, `f64_exp`, `f64_log`,
 `f64_pow` and `f32_*` bit APIs with one shared pure-Zincar algorithm on the
 four-platform ordinary-f64 matrix, no libm, and no target-specific paths.
-Requires a target with ordinary `f64` support; use `use transcend` and
+Select it with `use std.transcend`. It requires a target with ordinary `f64`
+support; explicit local source sets can still use `use transcend` with
 `--module-source lib/transcend.zcr`. Accuracy contract: 2 ULP for `sin`,
 `cos`, `exp`, `log` (binary64 and binary32); `pow` 4 ULP binary64 and 2 ULP
 binary32. Special values and `pow` negative/integer rules are exact; results
-are bit-identical across native, LLVM and IR interpreter. Full details and
-non-goals (no long double, no fenv/rounding modes, no implicit mixing, no
-softfloat hot-arithmetic fallback): [f64.md](f64.md#deterministic-math-kernels-libmathzcr-libtranscendzcr)
-and [f32.md](f32.md).
+are bit-identical across native, LLVM and IR interpreter. Both `std.math` and
+`std.transcend` include `float_bigint.zcr` relative to the selected standard
+root/embedded table; that include fragment is not a public `std.*` module.
+Full details and non-goals (no long double, no fenv/rounding modes, no implicit
+mixing, no softfloat hot-arithmetic fallback):
+[f64.md](f64.md#deterministic-math-kernels-libmathzcr-libtranscendzcr) and
+[f32.md](f32.md).

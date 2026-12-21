@@ -4,8 +4,10 @@
 // the resulting executable into a clean user bin directory, and invokes it by
 // name on PATH from a different empty working directory with no checkout,
 // helper tools, Python, or Clang in PATH. It compiles and runs a trivial
-// program and a checked std.io + explicit-module-source program, checks
-// stdout/exit status and exact directory contents, and checks the output format.
+// program, a checked std.io + explicit-module-source program, f-string and
+// std.time provider programs, and the embedded portable math/parse/transcend
+// standard modules, checking stdout/exit status, exact directory contents,
+// and the output format.
 
 include "lib/suite.zcr";
 
@@ -415,6 +417,21 @@ fn main(hp, sp) i64 {
     sys_unlink(f_time);
     if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "std.time test leaves exact directory contents"); }
     else { tst_bad(st, "std.time test left unexpected files"); }
+
+    let f_float = alloc(1024);
+    let exe_float = alloc(1024);
+    tst_path(f_float, work, "floatstd.zcr");
+    tst_path(exe_float, work, "floatstd");
+    tst_write_str(f_float, "use std.math\nuse std.transcend\nuse std.f64_parse\nuse std.f32_parse\nfn main() i64 {\n    if (math::f64_sqrt(4611686018427387904) != 4609047870845172685) { return 1; }\n    if (math::f32_round(1056964608) != 1065353216) { return 2; }\n    if (transcend::f64_cos(0) != 4607182418800017408) { return 3; }\n    match (f64_parse::parse_bits(str_view(\"1.5\"))) {\n        case Value(bits) { if (bits != 4609434218613702656) { return 4; } }\n        case Invalid(_) { return 5; }\n    }\n    match (f32_parse::parse_bits(str_view(\"1\"))) {\n        case Value(bits) { if (bits != 1065353216) { return 6; } }\n        case Invalid(_) { return 7; }\n    }\n    return 42;\n}\n", env);
+    let r11 = nd_run_shell("exec zincar build floatstd.zcr -o floatstd", work, clean_env, out, ND_OUT_CAP - 1);
+    let rr11 = nd_run_program(exe_float, work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r11) == 0 && tst_len(r11) == 0 && tst_code(rr11) == 42 && tst_len(rr11) == 0) {
+        tst_ok(st, "std.math/transcend/f64_parse/f32_parse embedded providers build and run");
+    } else { tst_bad(st, "portable float embedded provider proof failed"); }
+    sys_unlink(exe_float);
+    sys_unlink(f_float);
+    if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "portable float test leaves exact directory contents"); }
+    else { tst_bad(st, "portable float test left unexpected files"); }
 
     return tst_summary(st, "NATIVE DRIVER");
 }
