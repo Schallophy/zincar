@@ -158,7 +158,26 @@ values are available. There are no format specifiers and an f-string is not a
 `io::STDIN`, `io::STDOUT`, and `io::STDERR` name the three standard streams.
 The interface does not grant access to startup argument pointers.
 
-### Experimental standalone startup arguments
+### Hosted C interop apps
+
+When an application needs system C libraries (GLFW, OpenGL, SDL3, Vulkan,
+WebGPU shims, or a small C fixture library), use the hosted C ABI flow in
+[the C interop contract](../spec/c-abi.md#building-and-linking-a-pure-zincar-hosted-app).
+`bin/zincar emit-c-abi --c-entry --safe --opt src/main.zcr > app.s` emits a
+CRT entry point for a pure-Zincar `export "C" fn hosted_entry() i32` on
+native Linux x86-64/macOS arm64, and the platform C driver links it with
+`-l...`/`-framework` flags. On Windows, LLVM, or custom startup, emit the
+library translation unit and link a minimal C host entry that forwards to the
+Zincar export. Ordinary `bin/zincar build`/`run` programs stay standalone and
+do not gain libc dependencies.
+
+Opaque handles (`extern "C" opaque Window;`), `str`/`cbytes`/`cstr` string
+and byte-pointer parameters, and `extern "C" fn(...)` function pointers with
+`export "C"` callbacks cover the first GUI/GPU binding milestone. C structs by
+pointer/value, dynamic-loader typed casts and hosted ordinary float arithmetic
+remain documented future extensions in the same specification.
+
+## Experimental standalone startup arguments
 
 Standalone Linux x86-64 and macOS ARM64/Intel executable paths support
 `use std.args;` with native or LLVM code emission. Windows x64 supports it

@@ -207,7 +207,7 @@ def usage(success=False):
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
         "       zincar emit-elf-asm [file] [--target=linux-x86_64] [--opt] > file.s\n"
         "       zincar emit-coff-asm [file] --target=windows-aarch64 [--opt] > file.s\n"
-        "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64] [--backend=native|llvm] [--safe|--raw] [--opt]\n"
+        "       zincar emit-c-abi [file] [--target=linux-x86_64|windows-x86_64|macos-aarch64] [--backend=native|llvm] [--safe|--raw] [--opt] [--c-entry]\n"
         "       zincar stack-report [file] [--target=T] [--opt] [--safe|--raw] [--stack=NMiB|compiler|auto]\n"
         "       zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust] [--keep-scratch]\n"
         "       --safe / --raw  checked subset (default) / raw mode; mutually exclusive\n"
@@ -1442,6 +1442,7 @@ def main(argv):
     native_run = False
     cache = False
     cache_dir = None
+    c_entry = False
     module_sources = []
     prog_args = []
 
@@ -1468,6 +1469,8 @@ def main(argv):
                 sys.exit(2)
         elif a == "--stack-guard":
             stack_guard = True
+        elif a == "--c-entry":
+            c_entry = True
         elif a == "--native":
             native_run = True
         elif a == "--cache":
@@ -1600,6 +1603,9 @@ def main(argv):
         if target not in ("linux-x86_64", "windows-x86_64", "macos-aarch64") or stack is not None or stack_guard or llvm_o:
             sys.stderr.write("zincar: emit-c-abi needs Linux/Windows x86-64 or macOS arm64, no stack or linker options\n")
             sys.exit(2)
+        if c_entry and (backend != "native" or target not in ("linux-x86_64", "macos-aarch64")):
+            sys.stderr.write("zincar: emit-c-abi --c-entry needs native Linux x86-64 or macOS arm64 output\n")
+            sys.exit(2)
         host = host_target()
         if not host:
             sys.stderr.write("zincar: cannot detect host toolchain for emit-c-abi\n")
@@ -1608,8 +1614,12 @@ def main(argv):
         tools.ensure_tools()
         mode = "--emit=llvm" if backend == "llvm" else (
             "--emit=coff-asm" if target == "windows-x86_64" else "--emit=elf-asm" if target == "linux-x86_64" else "--emit=asm")
-        flags = list(module_sources) + (["--opt"] if opt else []) + (["--safe"] if safe else [])
+        flags = list(module_sources) + (["--opt"] if opt else []) + (["--safe"] if safe else []) + (["--c-entry"] if c_entry else [])
         sys.exit(run([tools.c1, src, "--target=" + target, mode, "--c-abi", source_cwd, stdlib_arg()] + flags))
+
+    if c_entry:
+        sys.stderr.write("zincar: --c-entry requires emit-c-abi\n")
+        sys.exit(2)
 
     if cmd == "emit-macho-asm" and (target != "macos-aarch64" or backend != "native"):
         sys.stderr.write("zincar: emit-macho-asm requires the macOS ARM64 native target\n")

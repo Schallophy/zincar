@@ -1,48 +1,12 @@
-// parser.zcr — the zincar implementation of parsing (S3d).
-//
-// Recursive descent with precedence layering, structurally one-to-one with cc/front/parser.py:
-// one function per level, and the call relations between the levels are the precedence table.
-//
-// Unlike the lexer, the product here is a tree, which cannot be compared directly. So the judge is "the canonical text of the tree"
-// (the format is in cc/front/astdump.py): each side prints one and they are compared byte for byte:
-//
-//   $ ./bin/zincar run tools/dumpast.zcr -- x.zcr > a.txt
-//   $ ./zincar-ast x.zcr            > b.txt
-//   $ cmp a.txt b.txt
-//
-// Why it is worth defining one more format: when the IR does not match, you do not know whether the parsing or the lowering is wrong.
-// Comparing the trees first halves the range immediately. Three times already the way out was "being able to look at the intermediate result on its own".
-//
-// ## The layout of the state block p
-//
-//   +0  toks   the token array (filled in by lex.zcr)
-//   +8  ntok   the number of tokens
-//   +16 i      the current token index
-//   +24 file   the file name (for diagnostics)
-//   +32 arena  the bump pointer of the node pool
-//   +40 nnode  the number of nodes allocated
-//   +48 cap    node capacity represented by the directory
-//   +120 program node for printing array-bound types
-//   +128 owned directory bytes
-//   +104 current template binder token, or 0 outside its declaration/body
-//
-// ## The layout of a node record (64 bytes)
-//
-//   +0  kind
-//   +8  line
-//   +16 name     the pointer to the original text of a name / operator
-//   +24 namelen
-//   +32 child    the first child node
-//   +40 sibling  the next sibling
-//   +48 extra    interpreted per kind: the mutable flag of LET, the value of INT, the byte count of STR, the source column of VAR-REF
-//   +56 blob     interpreted per kind: the bytes of STR, the body of FN
-//
-// The children use a "first child + sibling chain" rather than an array: zincar has no growable containers, and a chain is the only
-// structure that does not need to know the count in advance. The price is that getting the n-th child means walking; a syntax tree does not need random access.
-
+// parser.zcr — recursive-descent AST parser for hosted/normal Zincar.
+// State block p: +0 toks, +8 ntok, +16 i, +24 file, +32 arena bump,
+// +40 nnode, +48 cap, +56 map, +64 structs, +72 nstruct, +80/88/96 dump
+// buffer, +104 binder, +112 directory, +120 prog, +128 dir bytes,
+// +136 C fnptr descriptors, +144 count, +152 hosted-C mode.
+// Node (64 bytes): +0 kind, +8 line, +16 name, +24 namelen, +32 child,
+// +40 sibling, +48 extra, +56 blob. Children form first-child/sibling chains.
 include "lex.zcr";
 include "abi_types.zcr";
-
 // The node kinds. This table is the one source of truth, and the order of the names in the dump corresponds to it one-to-one.
 //   1 program  2 fn      3 param   4 block   5 let     6 assign
 //   7 if       8 while   9 return 10 break  11 continue 12 expr
@@ -60,20 +24,20 @@ include "abi_types.zcr";
 //  56 f-string text segment (byte length in extra, decoded bytes in blob)
 const AST_FSTRING = 55;
 const AST_FSTRING_TEXT = 56;
+const AST_C_OPAQUE = 57;
+const AST_C_FNTYPE = 58;
+const C_FNTYPE_MAX = 64;
 const LIT_FLAVOR_MASK = 15;
 const LIT_PENDING_NODE = 1073741824;
-
 // ---------------------------------------------------------------------------
 // Output helpers. o = stdout (the artifact), w = stderr (diagnostics) —
 // mixing them would stir the "artifact" and the "complaints" together, and then redirection is useless.
 //
 // There is **no** ind(d) here any more: the second version of the dump format dropped the indentation (see the comment in ast_dump);
 // decorative whitespace was the only source of O(node count × depth) — 10000 levels is 100 MB.
-
 // stdout goes through a 64 KiB buffer: an AST dump is per token, and writing directly would turn
 // every command-line test into hundreds of thousands of system calls. Diagnostics (w/wn) are not buffered.
 fn ob(p, s) { onb(p, s, zcr_strlen(s)); }
-
 fn onb(p, ptr, n) {
     let cap = get64(p + 96);
     var len = get64(p + 88);
@@ -90,7 +54,6 @@ fn onb(p, ptr, n) {
     put64(p + 88, len + n);
     return 0;
 }
-
 fn onum(p, v) {
     if (v == 0) { onb(p, "0", 1); return 0; }
     let b = alloc(24);
@@ -107,7 +70,6 @@ fn onum(p, v) {
     onb(p, b + i, 23 - i);
     return 0;
 }
-
 fn hexrun(p, ptr, n) {
     let b = alloc(16);
     var k = 0;
@@ -118,7 +80,6 @@ fn hexrun(p, ptr, n) {
     }
     return 0;
 }
-
 fn oflush(p) {
     let len = get64(p + 88);
     if (len > 0) {
@@ -127,16 +88,12 @@ fn oflush(p) {
     }
     return 0;
 }
-
 fn w(s) { zcr_write_n(2, s, zcr_strlen(s)); }
 fn wn(p, n) { zcr_write_n(2, p, n); }
-
 // ---------------------------------------------------------------------------
 // Token access
 // ---------------------------------------------------------------------------
-
 fn p_ntok(p) { return get64(p + 8); }
-
 // The k-th token (k is relative to the current position). Out of range lands on the last token —
 // the last one is always eof, so "out of range" and "at the end" are the same thing, consistent with Python's peek.
 fn tk(p, k) {
@@ -146,7 +103,6 @@ fn tk(p, k) {
     }
     return get64(p + 0) + j * 64;
 }
-
 fn tk_kind(t) { return get64(t + 0); }
 fn tk_line(t) { return get64(t + 8); }
 fn tk_col(t)  { return get64(t + 16); }
@@ -155,7 +111,6 @@ fn tk_len(t)  { return get64(t + 32); }
 fn tk_val(t)  { return get64(t + 40); }
 fn tk_suffix(t) { return get64(t + 48); }
 fn tk_flags(t)  { return get64(t + 56); }
-
 // Consume the current token. eof does not advance — otherwise it would loop forever at the end.
 fn adv(p) {
     let t = tk(p, 0);
@@ -164,7 +119,6 @@ fn adv(p) {
     }
     return t;
 }
-
 fn tk_is_text(t, s) {
     let n = tk_len(t);
     if (n != zcr_strlen(s)) {
@@ -172,7 +126,6 @@ fn tk_is_text(t, s) {
     }
     return zcr_strncmp(tk_ptr(t), s, n) == 0;
 }
-
 fn at_op(p, s) {
     let t = tk(p, 0);
     if (tk_kind(t) != 5) {
@@ -180,7 +133,6 @@ fn at_op(p, s) {
     }
     return tk_is_text(t, s);
 }
-
 // The operator test of peek(1).
 fn at_op1(p, s) {
     let t = tk(p, 1);
@@ -189,7 +141,6 @@ fn at_op1(p, s) {
     }
     return tk_is_text(t, s);
 }
-
 fn at_kw(p, s) {
     let t = tk(p, 0);
     if (tk_kind(t) != 4) {
@@ -197,7 +148,6 @@ fn at_kw(p, s) {
     }
     return tk_is_text(t, s);
 }
-
 // Eat one operator and return its token; return 0 when it is not there (a token address is never 0).
 fn eat_op(p, s) {
     if (!at_op(p, s)) {
@@ -205,9 +155,7 @@ fn eat_op(p, s) {
     }
     return adv(p);
 }
-
 fn at_eof(p) { return tk_kind(tk(p, 0)) == 6; }
-
 // ---------------------------------------------------------------------------
 // Diagnostics
 //
@@ -215,7 +163,6 @@ fn at_eof(p) { return tk_kind(tk(p, 0)) == 6; }
 // can fill the whole file), so any fixed buffer would become a "truncation" convention, and the truncation
 // rule would have to be written twice, once in each implementation. Writing in pieces has no length limit, and so no such convention.
 // ---------------------------------------------------------------------------
-
 fn perr_begin(p, line, col) {
     dg_pos(get64(p + 56), get64(p + 24), line);
     w(":");
@@ -223,13 +170,11 @@ fn perr_begin(p, line, col) {
     w(": syntax error: ");
     return 0;
 }
-
 fn perr_end() {
     w("\n");
     sys_exit(1);
     return 0;
 }
-
 // The "actually read 'tok'" part. The original text of a string token may contain non-ASCII bytes, and
 // printing it directly would make the two implementations (UTF-8 and raw bytes) diverge, so it is fixed to one sentence.
 fn w_tok(p) {
@@ -247,7 +192,6 @@ fn w_tok(p) {
     w("'");
     return 0;
 }
-
 // Expects 'text'ctx, actually read 'tok'
 fn need_op(p, text, ctx) {
     if (at_op(p, text)) {
@@ -263,18 +207,15 @@ fn need_op(p, text, ctx) {
     perr_end();
     return 0;
 }
-
 // Only called after a grammar production already consumed a complete
 // statement/declaration. This does not change expression parsing or lexing.
 fn line_end(p) {
     return tk_line(tk(p, 0)) > tk_line(tk(p, -1)) || at_eof(p);
 }
-
 fn end_stmt(p, ctx) {
     if (at_op(p, ";") || !line_end(p)) { return need_op(p, ";", ctx); }
     return 0;
 }
-
 fn need_ident(p, ctx) {
     let t = tk(p, 0);
     if (tk_kind(t) != 3) {
@@ -287,22 +228,18 @@ fn need_ident(p, ctx) {
     adv(p);
     return t;
 }
-
 // ---------------------------------------------------------------------------
 // Nodes
 // ---------------------------------------------------------------------------
-
 // Pinned AST pages keep published node addresses stable.
 const AST_CHUNK_LOG = 8;
 const AST_CHUNK_NODES = 1 << AST_CHUNK_LOG;
 const AST_CHUNK_MASK = AST_CHUNK_NODES - 1;
 const AST_CHUNK_BYTES = AST_CHUNK_NODES * AST_NODE_BYTES;
-const AST_CONTEXT_BYTES = 136;
-
+const AST_CONTEXT_BYTES = 160;
 // Grow only the directory of pointers; existing syntax pages never move.
 const AST_DIR_INITIAL = 64;
 const AST_DYNAMIC_MAX = (9223372036854775807 >> 9) - ARRAY_MAX - 1; // encoded array-bound ordinal must fit in signed i64
-
 fn ast_init_growing(p) {
     let bytes = AST_DIR_INITIAL * 8;
     let directory = sys_mem_alloc(bytes);
@@ -314,7 +251,6 @@ fn ast_init_growing(p) {
     put64(p + 128, bytes);
     return 0;
 }
-
 fn ast_reserve(p, count) {
     let bytes = get64(p + 128);
     // This is an integer-representation bound, independent of allocation policy.
@@ -334,14 +270,12 @@ fn ast_reserve(p, count) {
     put64(p + 48, next);
     return 0;
 }
-
 fn ast_error(p, msg) {
     let t = tk(p, 0);
     perr_begin(p, tk_line(t), tk_col(t));
     w(msg);
     perr_end();
 }
-
 fn ast_grow(p, count) {
     let mem = sys_mem_alloc(AST_CHUNK_BYTES);
     if (mem <= 0) { ast_error(p, "cannot allocate AST chunk"); }
@@ -349,7 +283,6 @@ fn ast_grow(p, count) {
     put64(p + 32, mem);
     return 0;
 }
-
 fn ast_release(p) {
     let count = (get64(p + 40) + AST_CHUNK_MASK) >> AST_CHUNK_LOG;
     let dir = get64(p + 112);
@@ -359,7 +292,6 @@ fn ast_release(p) {
     sys_mem_free(dir, get64(p + 128));
     return 0;
 }
-
 // The encoding is a node ordinal, independent of memory addresses. A
 // parsed bound usually ends in the current chunk, so probe newest first.
 fn ast_index(p, node) {
@@ -377,13 +309,11 @@ fn ast_index(p, node) {
     }
     ast_error(p, "invalid AST bound node");
 }
-
 fn ast_at(p, id) {
     if (id < 0 || id >= get64(p + 40)) { ast_error(p, "invalid AST bound index"); }
     let chunk = get64(get64(p + 112) + (id >> AST_CHUNK_LOG) * 8);
     return chunk + (id & AST_CHUNK_MASK) * AST_NODE_BYTES;
 }
-
 fn nd_new(p, kind) {
     let count = get64(p + 40);
     if (count >= get64(p + 48)) { ast_reserve(p, count); }
@@ -401,19 +331,16 @@ fn nd_new(p, kind) {
     put64(n + 56, 0);
     return n;
 }
-
 fn nd_set_name(n, ptr, len) {
     put64(n + 16, ptr);
     put64(n + 24, len);
     return 0;
 }
-
 // The return type of an fn node is at +48; the top bit is the `unsafe fn` flag. Every read goes through here,
 // otherwise the type code would carry its sign bit around.
 fn fn_ret(n) { return get64(n + 48) & 4611686018427387903; }
 fn fn_is_unsafe(n) { return (get64(n + 48) >> 63) & 1; }
 fn fn_is_stdio(n) { return (get64(n + 48) >> 62) & 1; }
-
 // Append a child node. A node of the syntax tree has at most a few children, and walking is cheaper than maintaining a tail pointer.
 fn nd_append(parent, tail, c) {
     if (tail == 0) {
@@ -423,7 +350,6 @@ fn nd_append(parent, tail, c) {
     }
     return c;
 }
-
 fn nd_child(parent, c) {
     if (get64(parent + 32) == 0) {
         put64(parent + 32, c);
@@ -436,11 +362,9 @@ fn nd_child(parent, c) {
     put64(q + 40, c);
     return 0;
 }
-
 // ---------------------------------------------------------------------------
 // Statements
 // ---------------------------------------------------------------------------
-
 fn parse_block(p) {
     let lb = tk(p, 0);
     let blk = nd_new(p, 4);
@@ -458,7 +382,6 @@ fn parse_block(p) {
     need_op(p, "}", "");
     return blk;
 }
-
 // ---------------------------------------------------------------------------
 // Type annotations (S5-a): only parsed and recorded, **the semantics do not change** (the value is still i64).
 //
@@ -467,13 +390,11 @@ fn parse_block(p) {
 //   `*u8` = (1 << 4) | 5. From S5-b on the width really takes part in the lowering.
 // This encoding only lives in the AST and codegen does not read it — so the output for source without annotations is unchanged.
 // ---------------------------------------------------------------------------
-
 // ---------------------------------------------------------------------------
 // The struct name table (S5-c). When parsing a type the name has to be resolved to an id first; the table is allocated at the head
 // of the AST arena (parse_program reserves STRUCT_TAB bytes). The name is registered first and the fields are parsed afterwards,
 // so a self-reference like `struct Node { c: *Node }` passes.
 // ---------------------------------------------------------------------------
-
 fn struct_find(p, ptr, len) {
     let tab = get64(p + 64);
     var i = 0;
@@ -487,7 +408,6 @@ fn struct_find(p, ptr, len) {
     }
     return 0 - 1;
 }
-
 fn struct_add(p, ptr, len) {
     if (struct_find(p, ptr, len) >= 0) {
         perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
@@ -510,7 +430,6 @@ fn struct_add(p, ptr, len) {
     put64(p + 72, n + 1);
     return n;
 }
-
 // Base type → 1..9; named type → struct 10 / enum 11 | (id << 8); neither → 0.
 fn type_base(p, t) {
     if (tk_is_text(t, "i8"))  { return 1; }
@@ -525,11 +444,122 @@ fn type_base(p, t) {
     if (tk_is_text(t, "str")) { return 15; }   // NUL-terminated byte address
     let sid = struct_find(p, tk_ptr(t), tk_len(t));
     if (sid >= 0) {
-        return get64(get64(p + 64) + sid * 32 + 24) | (sid << 8);
+        let kind = get64(get64(p + 64) + sid * 32 + 24);
+        if (kind == 12) { return 12 | ((sid + 1) << 12); }
+        return kind | (sid << 8);
     }
     return 0;
 }
-
+// C function pointer descriptors: a linked list rooted at p+136, each node
+// stores the result type at +48, its descriptor id at +56 and parameters as
+// child nodes carrying their type code at +48.
+fn cfn_intern(p, desc) {
+    var d = get64(p + 136);
+    while (d != 0) {
+        if (get64(d + 48) == get64(desc + 48)) {
+            var x = get64(d + 32);
+            var y = get64(desc + 32);
+            while (x != 0 && y != 0 && get64(x + 48) == get64(y + 48)) {
+                x = get64(x + 40);
+                y = get64(y + 40);
+            }
+            if (x == 0 && y == 0) { return 13 | ((get64(d + 56) + 1) << 12); }
+        }
+        d = get64(d + 40);
+    }
+    let id = get64(p + 144);
+    if (id >= C_FNTYPE_MAX) {
+        perr_begin(p, get64(desc + 8), 1);
+        w("too many distinct C function pointer types (limit 64)");
+        perr_end();
+    }
+    put64(desc + 56, id);
+    put64(desc + 40, get64(p + 136));
+    put64(p + 136, desc);
+    put64(p + 144, id + 1);
+    return 13 | ((id + 1) << 12);
+}
+fn cfn_from_fn(prog, f) {
+    let p = get64(prog + 56);
+    let desc = nd_new(p, AST_C_FNTYPE);
+    put64(desc + 8, get64(f + 8));
+    put64(desc + 48, fn_ret(f));
+    var q = get64(f + 32);
+    while (q != 0) {
+        let ch = nd_new(p, 38);
+        put64(ch + 48, get64(q + 48));
+        nd_child(desc, ch);
+        q = get64(q + 40);
+    }
+    return cfn_intern(p, desc);
+}
+fn cfn_desc(prog, tc) {
+    if (!c_fnptr(tc)) { return 0; }
+    let p = get64(prog + 56);
+    let id = c_fnptr_id(tc);
+    var d = get64(p + 136);
+    while (d != 0) {
+        if (get64(d + 56) == id) { return d; }
+        d = get64(d + 40);
+    }
+    return 0;
+}
+fn cfn_ret(d) { return get64(d + 48); }
+fn cfn_count(d) {
+    var n = 0;
+    var q = get64(d + 32);
+    while (q != 0) { n = n + 1; q = get64(q + 40); }
+    return n;
+}
+fn cfn_param(d, i) {
+    var q = get64(d + 32);
+    var m = i;
+    while (q != 0 && m > 0) { q = get64(q + 40); m = m - 1; }
+    return get64(q + 48);
+}
+fn cfn_param_ok(tc) {
+    return c_int(tc) || c_float(tc) || tc == 15 || c_opaque(tc) || c_cstr(tc) || c_cbytes(tc) || c_fnptr(tc);
+}
+fn parse_c_fnptr_type(p) {
+    let start = adv(p);                       // extern
+    adv(p);                                   // "C"
+    adv(p);                                   // fn
+    let desc = nd_new(p, AST_C_FNTYPE);
+    put64(desc + 8, tk_line(start));
+    need_op(p, "(", "(function pointer parameters)");
+    if (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "void") && tk_kind(tk(p, 1)) != 3) {
+        adv(p);
+    } else if (!at_op(p, ")")) {
+        while (1) {
+            let pt = tk(p, 0);
+            let tc = c_signature_type(p, 0, AST_C_IMPORT);
+            if (!cfn_param_ok(tc)) {
+                param_error(p, pt, "C function pointer parameters require fixed-width integers, f32/f64, str, cstr, cbytes, opaque handles or C function pointers");
+            }
+            let ch = nd_new(p, 38);
+            put64(ch + 48, tc);
+            nd_child(desc, ch);
+            if (eat_op(p, ",") == 0 || at_op(p, ")")) { break; }
+        }
+    }
+    need_op(p, ")", "(function pointer parameters)");
+    var rt = 0;
+    if (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "void")) {
+        adv(p);
+        rt = C_VOID;
+    } else {
+        let rtok = tk(p, 0);
+        rt = c_signature_type(p, 0, AST_C_IMPORT);
+        if (rt == 15) {
+            param_error(p, rtok, "C function pointer result cannot be str; use cstr");
+        }
+        if (!(cfn_param_ok(rt) || rt == C_VOID)) {
+            param_error(p, rtok, "C function pointer result requires fixed-width integers, void, f32/f64, cstr, cbytes, opaque handles or C function pointers");
+        }
+    }
+    put64(desc + 48, rt);
+    return cfn_intern(p, desc);
+}
 // The type code of `[]T`: bit8 = the array/slice flag, the length bits are 0 (the length of `[N]T` is >= 1).
 // Both named types store their id starting at bit 8.
 fn is_named(c) { return (c & 15) == 10 || (c & 15) == 11; }
@@ -537,7 +567,6 @@ fn is_enum(c) { return (c & 15) == 11; }
 fn is_record(c) { return (c & 255) == 10; } // bare struct, never *struct
 const AST_RECORD_VALUE = 49;
 const AST_RECORD_FIELD = 50;
-
 fn enum_instance(tc) { return is_enum(tc) && (tc >> 8) >= STRUCT_MAX; }
 fn enum_decl_id(tc) {
     if (enum_instance(tc)) { return ((tc >> 8) - STRUCT_MAX) >> 8; }
@@ -566,15 +595,12 @@ fn enum_argument(p, ctx) {
     if (c != TYPE_PARAM && !enum_scalar(c)) { enum_error(p, t, "generic enum argument must be a concrete scalar"); }
     return c;
 }
-
 // This discriminator is confined to the two four-bit enum arguments.
 // It does not make Text a scalar, field type or generic function argument.
 const ENUM_TEXT_ARG = 14;
-
 fn is_text_result(tc) {
     return enum_instance(tc) && enum_type_argument(tc, 0) == ENUM_TEXT_ARG;
 }
-
 fn enum_arguments(p, t, tc) {
     let count = enum_binders(p, tc);
     if (!count) { enum_error(p, t, "enum is not generic"); }
@@ -598,31 +624,25 @@ fn enum_arguments(p, t, tc) {
     need_op(p, ">", "(enum type arguments; use a space before '=')");
     return enum_code(enum_decl_id(tc), first, second);
 }
-
 fn enum_error(p, t, msg) {
     perr_begin(p, tk_line(t), tk_col(t));
     w(msg);
     perr_end();
 }
-
 fn no_enum(p, t, c) {
     if (is_enum(c)) { enum_error(p, t, "enum cannot be a pointer target, field or element"); }
 }
-
 const SLICE_RW = 16;  // slice-only flag; scalar pointer depth stays unchanged.
-
 fn is_slice_code(c) {
     if (c == 0) { return 0; }
     if (is_named(c)) { return 0; }
     if (((c >> 8) & 1) == 0) { return 0; }
     return (c >> 9) == 0;
 }
-
 fn type_pointer_depth(c) {
     if (is_slice_code(c)) { return 0; }
     return (c >> 4) & 15;
 }
-
 // A literal length stays in the usual 1..ARRAY_MAX range. An expression lives
 // in the same AST arena and is indexed relative to the program node, never by
 // a host address. The parser cannot yet know constants or padded struct sizes.
@@ -633,7 +653,6 @@ fn array_bound_node(prog, tc) {
     }
     return ast_at(get64(prog + 56), (tc >> 9) - ARRAY_MAX - 1);
 }
-
 fn parse_array_bound(p) {
     let nt = tk(p, 0);
     if (tk_kind(nt) == 1 && at_op1(p, "]")) {
@@ -649,7 +668,6 @@ fn parse_array_bound(p) {
     let bound = parse_expr(p);
     return ARRAY_MAX + 1 + ast_index(p, bound);
 }
-
 fn type_base_here(p, t) {
     let binder = get64(p + 104);
     if (binder && tk_len(t) == tk_len(binder) &&
@@ -658,8 +676,17 @@ fn type_base_here(p, t) {
     }
     return type_base(p, t);
 }
-
 fn parse_type(p) {
+    if (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "extern") &&
+        tk_kind(tk(p, 1)) == 2 && tk_is_text(tk(p, 1), "C") &&
+        tk_is_text(tk(p, 2), "fn")) {
+        if (!get64(p + 152)) {
+            perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
+            w("C declarations require emit-c-abi");
+            perr_end();
+        }
+        return parse_c_fnptr_type(p);
+    }
     // `[N]T`: a fixed-length array type. **The length is used for the compile-time bounds check**; semantically it is just
     // an address pointing at N Ts (an array degenerates into a pointer). N takes part in the width derivation and the check of `[i]`.
     //
@@ -679,6 +706,7 @@ fn parse_type(p) {
                 perr_end();
             }
             let b = type_base_here(p, sb);
+            if (c_handle(b)) { param_error(p, sb, "C handle types are not supported as array elements"); }
             no_enum(p, sb, b);
             if (b == 0) {
                 perr_begin(p, tk_line(sb), tk_col(sb));
@@ -707,6 +735,7 @@ fn parse_type(p) {
         if (b == TYPE_PARAM) {
             param_error(p, bt, "fixed arrays cannot have a generic element type; use []T");
         }
+        if (c_handle(b)) { param_error(p, bt, "C handle types are not supported as array elements"); }
         no_enum(p, bt, b);
         if (b == 0) {
             perr_begin(p, tk_line(bt), tk_col(bt));
@@ -740,6 +769,17 @@ fn parse_type(p) {
         w_tok(p);
         perr_end();
     }
+    if (tk_is_text(t, "cstr") || tk_is_text(t, "cbytes")) {
+        if (!get64(p + 152)) {
+            perr_begin(p, tk_line(t), tk_col(t));
+            w("C declarations require emit-c-abi");
+            perr_end();
+        }
+        if (depth) { param_error(p, t, "C pointer handles do not take *"); }
+        adv(p);
+        if (tk_is_text(t, "cstr")) { return C_CSTR; }
+        return C_CBYTES;
+    }
     if (!depth && tk_is_text(t, "f32") && !type_base_here(p, t)) {
         adv(p);
         return LANG_F32;
@@ -752,6 +792,9 @@ fn parse_type(p) {
     if (depth && b == TYPE_PARAM) {
         param_error(p, t, "pointers to type parameters are not supported");
     }
+    if (depth && c_opaque(b)) {
+        param_error(p, t, "an opaque C handle already has pointer representation; use the handle type without *");
+    }
     if (b == 0) {
         perr_begin(p, tk_line(t), tk_col(t));
         w("Unknown type ");
@@ -763,7 +806,6 @@ fn parse_type(p) {
     if (depth > 0) { no_enum(p, t, b); }
     return (depth << 4) | b;
 }
-
 // The annotation supplies the type and the binding owns the storage.
 // [] fills all elements with zero; [x, y, ...] gives every element in order.
 fn parse_initializer(p, ann) {
@@ -788,10 +830,8 @@ fn parse_initializer(p, ann) {
     need_op(p, "]", "(end of array initializer)");
     return init;
 }
-
 const AST_TRY_BIND = 48;
 const AST_METHOD = 54;
-
 fn parse_binding(p, short) {
     let kw = adv(p);
     var nt = kw;
@@ -819,7 +859,6 @@ fn parse_binding(p, short) {
         kind = AST_TRY_BIND;
     }
     end_stmt(p, "(end of bind statement)");
-
     let n = nd_new(p, kind);
     put64(n + 8, tk_line(kw));
     nd_set_name(n, tk_ptr(nt), tk_len(nt));
@@ -828,7 +867,6 @@ fn parse_binding(p, short) {
     nd_child(n, v);
     return n;
 }
-
 // Keep the original parenthesized path and its diagnostics. An unwrapped
 // condition reserves its outer brace for the statement block.
 fn parse_condition(p, ctx) {
@@ -837,13 +875,11 @@ fn parse_condition(p, ctx) {
     need_op(p, ")", ctx);
     return cond;
 }
-
 fn parse_if(p) {
     let kw = tk(p, 0);
     adv(p);
     let cond = parse_condition(p, "(if condition)");
     let then = parse_block(p);
-
     let n = nd_new(p, 7);
     put64(n + 8, tk_line(kw));
     nd_child(n, cond);
@@ -858,9 +894,7 @@ fn parse_if(p) {
     }
     return n;
 }
-
 const AST_WHILE_LET = 53;
-
 fn parse_while_let(p, kw) {
     let n = nd_new(p, AST_WHILE_LET);
     put64(n + 8, tk_line(kw));
@@ -871,21 +905,18 @@ fn parse_while_let(p, kw) {
     nd_child(n, a);
     return n;
 }
-
 fn parse_while(p) {
     let kw = tk(p, 0);
     adv(p);
     if (at_kw(p, "let")) { adv(p); return parse_while_let(p, kw); }
     let cond = parse_condition(p, "(while condition)");
     let body = parse_block(p);
-
     let n = nd_new(p, 8);
     put64(n + 8, tk_line(kw));
     nd_child(n, cond);
     nd_child(n, body);
     return n;
 }
-
 // `for (init; cond; step) block` — pure syntactic sugar, lowered into a while plus explicit jumps.
 // There are always exactly four children: init (a statement, an empty block when empty), cond (an expression, the constant 1 when empty),
 // step (a statement, an empty block when empty), body (block). Fixing it at four keeps holes out of the child chain:
@@ -895,9 +926,7 @@ fn for_empty_block(p, line) {
     put64(b + 8, line);
     return b;
 }
-
 const AST_FOR_RANGE = 52;
-
 fn range_syntax_error(p, msg) {
     let t = tk(p, 0);
     perr_begin(p, tk_line(t), tk_col(t));
@@ -905,7 +934,6 @@ fn range_syntax_error(p, msg) {
     w_tok(p);
     perr_end();
 }
-
 fn parse_for_range(p, line) {
     let name = need_ident(p, "(range loop index)");
     let kw = tk(p, 0);
@@ -943,14 +971,12 @@ fn parse_for_range(p, line) {
     nd_child(n, parse_block(p));
     return n;
 }
-
 fn parse_for(p) {
     let kw = tk(p, 0);
     adv(p);
     let line = tk_line(kw);
     if (!at_op(p, "(")) { return parse_for_range(p, line); }
     adv(p);
-
     var init = 0;
     if (at_op(p, ";")) {
         adv(p);
@@ -967,7 +993,6 @@ fn parse_for(p) {
             perr_end();
         }
     }
-
     var cond = 0;
     if (at_op(p, ";")) {
         cond = nd_new(p, 13);            // an empty condition = always true
@@ -977,12 +1002,11 @@ fn parse_for(p) {
         cond = parse_expr(p);
     }
     need_op(p, ";", "(semicolon after for condition)");
-
     var step = 0;
     if (at_op(p, ")")) {
         step = for_empty_block(p, line);
     } else if (tk_kind(tk(p, 0)) == 3 &&
-               (at_op1(p, "=") || peek_index_assign(p) != 0 || peek_member_assign(p) != 0)) {
+              (at_op1(p, "=") || peek_index_assign(p) != 0 || peek_member_assign(p) != 0)) {
         step = parse_assign(p, 0);       // the step has no trailing semicolon, `)` closes it
     } else {
         let lhs = parse_expr(p);
@@ -996,7 +1020,6 @@ fn parse_for(p) {
     }
     need_op(p, ")", "(for header)");
     let body = parse_block(p);
-
     let n = nd_new(p, 27);
     put64(n + 8, line);
     nd_child(n, init);
@@ -1005,7 +1028,6 @@ fn parse_for(p) {
     nd_child(n, body);
     return n;
 }
-
 // `switch (e) { case v { ... } ... default { ... } }` — no fallthrough,
 // so a case has to be followed by a block and does not need a `break`. The lowering is "a chain of tests + a set of
 // non-adjacent blocks", see gen_switch in codegen.
@@ -1016,11 +1038,9 @@ fn parse_switch(p) {
     let e = parse_expr(p);
     need_op(p, ")", "(switch expression)");
     need_op(p, "{", "(switch body)");
-
     let n = nd_new(p, 29);
     put64(n + 8, tk_line(kw));
     nd_child(n, e);
-
     var ncase = 0;
     var seen_def = 0;
     while (!at_op(p, "}")) {
@@ -1076,7 +1096,6 @@ fn parse_switch(p) {
     }
     return n;
 }
-
 // Does the statement start with `IDENT[...] =`? The boundary between an assignment and an expression statement. Looking at only the one
 // `[` after the identifier is not enough (an arbitrary expression can be inside), so scan to the matching `]` and then check whether
 // what follows is `=`. The scan walks the token stream without building a tree, and costs O(the number of tokens of the index expression).
@@ -1103,7 +1122,6 @@ fn peek_index_assign(p) {
     }
     return 0;
 }
-
 // Does the statement start with `IDENT . IDENT (. IDENT)* =`?
 fn peek_member_assign(p) {
     if (tk_kind(tk(p, 0)) != 3) { return 0; }
@@ -1120,7 +1138,6 @@ fn peek_member_assign(p) {
     }
     return 0;
 }
-
 // The simple forms keep their original AST nodes. For a chain, reuse the
 // expression parser instead of scanning for the closing bracket a second time:
 // a slice field, a call result and a range can all be indexed the same way.
@@ -1137,13 +1154,11 @@ fn compound_op(p) {
     if (tk_is_text(op, "/")) { return 4; }
     return 0;
 }
-
 fn is_chain_assign(p, lhs) {
     let k = get64(lhs + 0);
     if (compound_op(p)) { return k == 15 || k == 20 || k == 24 || k == 26; }
     return (k == 24 || k == 26) && at_op(p, "=");
 }
-
 fn parse_chain_assign(p, lhs, semi) {
     let op = compound_op(p);
     if (op) { adv(p); }
@@ -1157,7 +1172,6 @@ fn parse_chain_assign(p, lhs, semi) {
     nd_child(n, v);
     return n;
 }
-
 // semi = 1: an ordinary statement, which requires a statement boundary; semi = 0: the step clause of a `for`, whose header ends
 // with `)` instead of a semicolon.
 fn parse_assign(p, semi) {
@@ -1217,7 +1231,6 @@ fn parse_assign(p, semi) {
     nd_child(n, v);
     return n;
 }
-
 const AST_DEFER = 47;
 const AST_BORROW_MUT = 51;
 const PARAM_BORROW_MUT = 2;
@@ -1228,9 +1241,7 @@ const PARAM_FILE_WRITE = 6;
 const PARAM_TEXT_READ = 7;
 const PARAM_INPUT_READ = 8;
 const PARAM_VALUE_MUT = 9;
-
 fn file_borrow_param(k) { return k == PARAM_FILE_READ || k == PARAM_FILE_WRITE; }
-
 // Contextual spelling: an ordinary call, binding or assignment named defer
 // stays ordinary. Qualified call heads have been compacted by mod_resolve.
 fn parse_defer(p) {
@@ -1244,11 +1255,9 @@ fn parse_defer(p) {
     nd_child(n, call);
     return n;
 }
-
 fn parse_stmt(p) {
     let t = tk(p, 0);
     if (tk_kind(t) == 3 && tk_is_text(t, "defer") && tk_kind(tk(p, 1)) == 3) { return parse_defer(p); }
-
     if (at_kw(p, "unsafe")) {
         let ut = adv(p);
         if (!at_op(p, "{")) {
@@ -1310,20 +1319,17 @@ fn parse_stmt(p) {
     if (at_op(p, "{")) {
         return parse_block(p);
     }
-
     // Recognize := at local declaration sites without changing lexer tokens or anchor syntax.
     if (tk_kind(t) == 3 && at_op1(p, ":")) {
         let eq = tk(p, 2);
         if (tk_kind(eq) == 5 && tk_is_text(eq, "=")) { return parse_binding(p, 1); }
     }
-
     // Assignment vs expression statement. `==` is a separate token, so an assignment is never mistaken.
     // The subscript of `p[i] = v` may contain an arbitrary expression, so peek_index_assign scans it first.
     if (tk_kind(t) == 3 &&
         (at_op1(p, "=") || peek_index_assign(p) != 0 || peek_member_assign(p) != 0)) {
         return parse_assign(p, 1);
     }
-
     let e = parse_expr(p);
     if (get64(e) == AST_METHOD && (at_op(p, "=") || compound_op(p) != 0)) {
         perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
@@ -1337,34 +1343,9 @@ fn parse_stmt(p) {
     nd_child(n, e);
     return n;
 }
-
-// ---------------------------------------------------------------------------
-// Expressions: precedence climbing
-//
-// This used to be one function per level: parse_or → parse_and → … → parse_mul → parse_unary,
-// eleven levels. Every extra layer of parentheses walked the whole chain again, so **an expression of depth d cost 11d stack frames**.
-// Measured: depth 8000 eats about 25 MiB, 12000 goes straight to SIGSEGV (the stack is the 32 MiB that _start mmaps
-// itself). And the token limit of 65536 allows a shape like `((((…))))` that is 30000 levels deep —
-// that is, the stack hits a wall on **legal input**.
-//
-// The fix: the operators only consult one precedence table, and parse_bin(p, minp, bare_cond) only eats operators of precedence >= minp,
-// recursing on the right operand with `minp = its own precedence + 1` (all of them are left-associative, hence +1).
-// The prefix operators are folded into parse_bin and the parenthesis branch calls parse_bin directly — **every layer of parentheses goes
-// from 11 frames down to 2** (parse_bin → parse_primary), so the depth is no longer limited by the stack, only by the token
-// limit.
-//
-// Why not turn it into a "language-level depth limit": that would amount to writing the stack size into the specification. If an iterative parser
-// or a different backend is used later, that law would keep blocking, while it only describes "what this implementation cannot do".
-//
-// The precedence table is the one source of truth and the two implementations must agree (tests/parse.sh compares them byte for byte):
-//
-//   1  ||            2  &&            3  |             4  ^
-//   5  &             6  == !=         7  < <= > >=
-//   8  << >>         9  + -          10  * / %
-//
-// 0 means "the current position is not a binary operator", and the loop ends on that.
-// ---------------------------------------------------------------------------
-
+// Precedence boundaries: 0 end, 1 ||, 2 &&, 3 |, 4 ^, 5 &, 6 ==/!=,
+// 7 order, 8 << >>, 9 + -, 10 * / %. parse_bin(minp) recurses on the right with
+// precedence+1; parentheses only add parse_bin/parse_primary frames.
 fn bin_prec(p) {
     if (compound_op(p)) { return 0; }
     let t = tk(p, 0);
@@ -1384,7 +1365,6 @@ fn bin_prec(p) {
     if (tk_is_text(t, "*") || tk_is_text(t, "/") || tk_is_text(t, "%")) { return 10; }
     return 0;
 }
-
 fn mk_bin(p, op, a, b) {
     let n = nd_new(p, 16);
     put64(n + 8, tk_line(op));
@@ -1393,13 +1373,11 @@ fn mk_bin(p, op, a, b) {
     nd_child(n, b);
     return n;
 }
-
 fn parse_lit_signed_fits(suf, v) {
     let sh = 64 - (8 << (suf - 1));
     if (v == (0 - (1 << (63 - sh)))) { return 0; }
     return ((v << sh) >> sh) == v;
 }
-
 fn parse_lit_range_error(p, t) {
     perr_begin(p, tk_line(t), tk_col(t));
     w("integer literal ");
@@ -1408,7 +1386,6 @@ fn parse_lit_range_error(p, t) {
     perr_end();
     return 0;
 }
-
 fn parse_lit_prefix(p, i0, npre, primtok, base) i64 {
     var n = npre;
     if (tk_kind(primtok) != 1) { return n; }
@@ -1436,7 +1413,6 @@ fn parse_lit_prefix(p, i0, npre, primtok, base) i64 {
     if (pending) { parse_lit_range_error(p, primtok); }
     return n;
 }
-
 // minp = 1 is the lowest precedence (||). The right operand demands a strictly higher precedence,
 // so operators of the same level are left-associative — completely equivalent to the old "one while loop per level".
 //
@@ -1447,13 +1423,12 @@ fn parse_lit_prefix(p, i0, npre, primtok, base) i64 {
 fn parse_bin(p, minp, bare_cond) {
     let i0 = get64(p + 16);
     var npre = 0;
-    while (at_op(p, "-") || at_op(p, "!") || at_op(p, "~")) {
+    while (at_op(p, "-") || at_op(p, "!") || at_op(p, "~") || at_op(p, "&")) {
         adv(p);
         npre = npre + 1;
     }
     var base = parse_primary(p, bare_cond);
     npre = parse_lit_prefix(p, i0, npre, get64(p + 0) + (i0 + npre) * 64, base);
-
     var node = 0;
     if (npre == 0) {
         node = base;
@@ -1475,7 +1450,6 @@ fn parse_bin(p, minp, bare_cond) {
         }
         nd_child(prev, base);
     }
-
     while (1) {
         let pr = bin_prec(p);
         if (pr == 0 || pr < minp) {
@@ -1486,9 +1460,7 @@ fn parse_bin(p, minp, bare_cond) {
     }
     return node;
 }
-
 fn parse_expr(p) { return parse_bin(p, 1, 0); }
-
 // A type name can also be a local. Require the complete constructor shape.
 fn enum_constructor_ahead(p) {
     if (!at_op(p, "<") || tk_kind(tk(p, 1)) != 3) { return 0; }
@@ -1502,7 +1474,6 @@ fn enum_constructor_ahead(p) {
         tk_kind(tk(p, at + 2)) == 3 &&
         tk_kind(tk(p, at + 3)) == 5 && tk_is_text(tk(p, at + 3), "(");
 }
-
 // Resolve only tokens in a constructor position, and consume its dot.
 fn enum_constructor_type(p, t) {
     if (enum_constructor_ahead(p)) {
@@ -1525,12 +1496,10 @@ fn enum_constructor_type(p, t) {
     adv(p);
     return ct;
 }
-
 // A full named-field prefix disambiguates this from a following block.
 fn record_prefix(p) {
     return at_op(p, "{") && tk_kind(tk(p, 1)) == 3 && tk_is_text(tk(p, 2), ":");
 }
-
 fn parse_record_value(p, t, tc) {
     adv(p);
     let value = named_node(p, AST_RECORD_VALUE, t);
@@ -1545,7 +1514,6 @@ fn parse_record_value(p, t, tc) {
     need_op(p, "}", "(end of record value)");
     return value;
 }
-
 fn parse_fstring(p, start) {
     let node = nd_new(p, AST_FSTRING);
     put64(node + 8, tk_line(start));
@@ -1611,12 +1579,10 @@ fn parse_fstring(p, start) {
     }
     return node;
 }
-
 fn parse_primary(p, bare_cond) {
     let t = tk(p, 0);
     let k = tk_kind(t);
     var base = 0;
-
     if (k == 1) {                                  // integer
         adv(p);
         let n = nd_new(p, 13);
@@ -1712,7 +1678,6 @@ fn parse_primary(p, bare_cond) {
         perr_end();
         return 0;
     }
-
     // The postfix chain applies to every primary expression: `.field` / `[index]` / `[a..b]`.
     // It used to hang only off identifiers, so `f()[i]`, `ptr(s)[i]` and `"abc"[0]` could not be written.
     // Note: when `.` is followed by another `.` it is the `..` of a range slice and must not be eaten as a member access.
@@ -1775,11 +1740,9 @@ fn parse_primary(p, bare_cond) {
         }
     }
 }
-
 // ---------------------------------------------------------------------------
 // Top level
 // ---------------------------------------------------------------------------
-
 fn param_dup(head, ptr, len) {
     var q = head;
     while (q != 0) {
@@ -1790,12 +1753,10 @@ fn param_dup(head, ptr, len) {
     }
     return 0;
 }
-
 // Contextual spellings, not new reserved identifiers. Only the hosted
 // driver opts in; ordinary AST/IR dumps cannot lose calling conventions.
 const AST_C_IMPORT = 44;
 const AST_C_EXPORT = 45;
-
 fn parse_c_decl(p, hosted) {
     let tag = adv(p);
     if (!hosted) {
@@ -1804,9 +1765,30 @@ fn parse_c_decl(p, hosted) {
         perr_end();
     }
     let abi = adv(p);
+    if (tk_kind(abi) != 2 || !tk_is_text(abi, "C")) {
+        perr_begin(p, tk_line(abi), tk_col(abi));
+        w("expected the C ABI string followed by fn or unsafe fn");
+        perr_end();
+    }
+    if (tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "opaque")) {
+        if (!tk_is_text(tag, "extern")) {
+            perr_begin(p, tk_line(tag), tk_col(tag));
+            w("opaque C types are declared with extern, not export");
+            perr_end();
+        }
+        adv(p);
+        let nt = need_ident(p, "(opaque type name)");
+        let sid = struct_add(p, tk_ptr(nt), tk_len(nt));
+        put64(get64(p + 64) + sid * 32 + 24, 12);
+        end_stmt(p, "(end of opaque declaration)");
+        let n = nd_new(p, AST_C_OPAQUE);
+        put64(n + 8, tk_line(tag));
+        nd_set_name(n, tk_ptr(nt), tk_len(nt));
+        return n;
+    }
     let explicit = at_kw(p, "unsafe");
     if (explicit) { adv(p); }
-    if (tk_kind(abi) != 2 || !tk_is_text(abi, "C") || !at_kw(p, "fn")) {
+    if (!at_kw(p, "fn")) {
         perr_begin(p, tk_line(abi), tk_col(abi));
         w("expected the C ABI string followed by fn or unsafe fn");
         perr_end();
@@ -1818,17 +1800,14 @@ fn parse_c_decl(p, hosted) {
     }
     return parse_fn(p, explicit != 0, AST_C_EXPORT);
 }
-
 // Bind a single type variable only for ordinary source declarations.
 const FN_TEMPLATE = 43;
 const TYPE_PARAM = 12;
-
 fn param_error(p, token, msg) {
     perr_begin(p, tk_line(token), tk_col(token));
     w(msg);
     perr_end();
 }
-
 fn signature_type(p, binder) {
     let t = tk(p, 0);
     let tc = parse_type(p);
@@ -1837,7 +1816,6 @@ fn signature_type(p, binder) {
     }
     return tc;
 }
-
 // Only declaration-name tokens carry module visibility (set before compaction).
 fn enum_check_public_signature(p, f, tc) {
     if (get64(f + 48) != 2) { return 0; }
@@ -1849,7 +1827,6 @@ fn enum_check_public_signature(p, f, tc) {
     if (attrs & 1024) { enum_error(p, f, "public signature cannot expose a private generic enum"); }
     return 0;
 }
-
 // The chosen parameter node, not its spelling, carries the return-origin mark.
 fn parse_c_borrow_result(p, fnode, nt, rt, uns) {
     if (uns != 1 || tk_kind(tk(p, 0)) != 3 || !tk_is_text(tk(p, 0), "borrows")) {
@@ -1873,7 +1850,6 @@ fn parse_c_borrow_result(p, fnode, nt, rt, uns) {
     }
     param_error(p, origin, "unknown borrow origin parameter");
 }
-
 fn c_signature_type(p, binder, kind) {
     let t = tk(p, 0);
     if ((kind == AST_C_IMPORT || kind == AST_C_EXPORT) && tk_kind(t) == 3) {
@@ -1886,7 +1862,6 @@ fn c_signature_type(p, binder, kind) {
     }
     return tc;
 }
-
 fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
     if (tk_is_text(tk(p, 0), "scoped") && tk_is_text(tk(p, 1), "Input")) {
         if (decl_kind != 2 || uns || binder || tk_is_text(nt, "main")) {
@@ -1945,6 +1920,9 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
     if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) && c_ptr(code) && uns != 1) {
         param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
     }
+    if (decl_kind == AST_C_EXPORT && (code == 15 || c_cbytes(code) || c_cstr(code)) && uns != 1) {
+        param_error(p, pt, "C string/byte pointer export parameter requires unsafe fn");
+    }
     if (borrow_mut) {
         if (!is_record(code)) {
             param_error(p, pt, "mutable borrow parameters require a record value type");
@@ -1962,17 +1940,14 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
     put64(pn + 48, code);
     return code;
 }
-
 // A return-position marker, not a general type or C ABI spelling.
 const OWNED_BYTES_RESULT = 8192;
 const OWNED_TEXT_RESULT = 16384;
 const BYTE_SNAPSHOT_RESULT = 32768;
-
 // Contextual prefix: x: mut T is a borrow, mut x: T is a local value.
 fn mutable_value_prefix(p) {
     return tk_is_text(tk(p, 0), "mut") && tk_kind(tk(p, 1)) == 3;
 }
-
 fn parse_mutable_value(p, fnode) {
     adv(p);
     let t = need_ident(p, "(parameter name)");
@@ -1998,7 +1973,6 @@ fn parse_mutable_value(p, fnode) {
     nd_child(fnode, pn);
     return 0;
 }
-
 fn parse_fn(p, uns, decl_kind) {
     let kw = adv(p);                               // "fn"
     let nt = need_ident(p, "(function name)");
@@ -2027,11 +2001,9 @@ fn parse_fn(p, uns, decl_kind) {
     }
     put64(p + 104, binder);
     need_op(p, "(", "(parameter table)");
-
     let fnode = nd_new(p, kind);
     put64(fnode + 8, tk_line(kw));
     nd_set_name(fnode, tk_ptr(nt), tk_len(nt));
-
     if (!at_op(p, ")")) {
         while (1) {
             if (mutable_value_prefix(p)) {
@@ -2067,7 +2039,6 @@ fn parse_fn(p, uns, decl_kind) {
         }
     }
     need_op(p, ")", "(parameter table)");
-
     // The return type: after `)` and before `{`. Not writing one means 0 (i64 as before).
     var rt = 0;
     if (!at_op(p, "{") && (kind != AST_C_IMPORT || !at_op(p, ";"))) {
@@ -2075,7 +2046,7 @@ fn parse_fn(p, uns, decl_kind) {
             adv(p);
             rt = C_VOID;
         } else if (tk_is_text(tk(p, 0), "owned_bytes") || tk_is_text(tk(p, 0), "Text") ||
-                   (tk_is_text(tk(p, 0), "ByteSnapshot") && !type_base_here(p, tk(p, 0)))) {
+                  (tk_is_text(tk(p, 0), "ByteSnapshot") && !type_base_here(p, tk(p, 0)))) {
             if (u || kind != 2 || tk_is_text(nt, "main")) {
                 param_error(p, nt, "owned byte results require an ordinary safe non-entry Zincar function");
             }
@@ -2105,7 +2076,6 @@ fn parse_fn(p, uns, decl_kind) {
         end_stmt(p, "(external C declaration has no body)");
         return fnode;
     }
-
     if (!at_op(p, "{")) {
         perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
         w("function ");
@@ -2117,7 +2087,6 @@ fn parse_fn(p, uns, decl_kind) {
     put64(p + 104, 0);
     return fnode;
 }
-
 fn parse_const(p) {
     let kw = adv(p);                               // "const"
     let nt = need_ident(p, "(constant name)");
@@ -2129,7 +2098,6 @@ fn parse_const(p) {
     need_op(p, "=", "(constant value)");
     let v = parse_expr(p);
     end_stmt(p, "(end of constant declaration)");
-
     let n = nd_new(p, 19);
     put64(n + 8, tk_line(kw));
     put64(n + 48, tcode);                 // optional explicit type annotation
@@ -2138,7 +2106,6 @@ fn parse_const(p) {
     nd_child(n, v);
     return n;
 }
-
 // Top-level var (prototype): var g = 0;  /  var g: i64 = 0;
 // It shares the keyword with a local var, but its position is at the top level. The value must be a compile-time constant (static initialization).
 fn parse_gvar(p) {
@@ -2154,7 +2121,6 @@ fn parse_gvar(p) {
     need_op(p, "=", "(global variables must be initialized)");
     let v = parse_expr(p);
     end_stmt(p, "(end of global variable declaration)");
-
     let n = nd_new(p, 34);
     put64(n + 8, tk_line(kw));
     put64(n + 56, tk(p, -1));             // last declaration token, for source-located API output
@@ -2163,19 +2129,16 @@ fn parse_gvar(p) {
     nd_child(n, v);
     return n;
 }
-
 fn parse_struct(p) {
     let kw = adv(p);                               // struct
     let nt = need_ident(p, "(struct name)");
     let sid = struct_add(p, tk_ptr(nt), tk_len(nt));   // register first: this supports `c: *Node`
     put64(get64(p + 64) + sid * 32 + 16, sid | (((get64(nt + 48) & 3) == 1) << 10));
     need_op(p, "{", "(struct field table)");
-
     let s = nd_new(p, 22);
     put64(s + 8, tk_line(kw));
     nd_set_name(s, tk_ptr(nt), tk_len(nt));
     put64(s + 56, sid);
-
     while (!at_op(p, "}")) {
         if (at_eof(p)) {
             perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
@@ -2224,7 +2187,6 @@ fn parse_struct(p) {
     need_op(p, "}", "(struct field table)");
     return s;
 }
-
 // 36 enum(size, id) -> 37 variant(tag) -> 38 payload(type).
 // 39 constructor(type) -> args. 40 match -> selector, 41 arms -> 42 bindings;
 // like functions, each arm keeps its block in +56, separate from its binders.
@@ -2234,12 +2196,10 @@ fn named_node(p, k, t) {
     nd_set_name(n, tk_ptr(t), tk_len(t));
     return n;
 }
-
 fn enum_same_name(a, b) {
     return tk_kind(b) == 3 && tk_len(a) == tk_len(b) &&
         zcr_strncmp(tk_ptr(a), tk_ptr(b), tk_len(a)) == 0;
 }
-
 fn enum_fields(p, v, b1, b2) {
     var fields = 8;
     if (eat_op(p, "(")) {
@@ -2275,19 +2235,16 @@ fn enum_fields(p, v, b1, b2) {
     }
     return fields;
 }
-
 // Carrier bits live on the declaration record, not on its spelling.
 fn enum_std_carrier(p, tc) {
     return (get64(get64(p + 64) + enum_decl_id(tc) * 32 + 16) >> 11) & 3;
 }
-
 fn std_variant(v, name, n, payload) {
     if (v == 0 || get64(v + 24) != n || zcr_strncmp(get64(v + 16), name, n) != 0) { return 0; }
     let f = get64(v + 32);
     if (payload == 0) { return f == 0; }
     return f != 0 && get64(f + 40) == 0 && get64(f + 48) == payload;
 }
-
 fn std_enum_valid(n, standard, binders, variants) {
     if (binders != standard || variants != 2) { return 0; }
     let a = get64(n + 32);
@@ -2299,7 +2256,6 @@ fn std_enum_valid(n, standard, binders, variants) {
     return (std_variant(a, "Ok", 2, 12) && std_variant(b, "Err", 3, 13)) ||
         (std_variant(b, "Ok", 2, 12) && std_variant(a, "Err", 3, 13));
 }
-
 fn parse_enum(p) {
     adv(p);
     let t = need_ident(p, "(enum name)");
@@ -2352,7 +2308,6 @@ fn parse_enum(p) {
     put64(n + 48, size);
     return n;
 }
-
 fn parse_match_pattern(p, t) {
     let a = named_node(p, 41, t);
     need_op(p, "(", "(variant bindings)");
@@ -2363,7 +2318,6 @@ fn parse_match_pattern(p, t) {
     need_op(p, ")", "(variant bindings)");
     return a;
 }
-
 fn parse_match(p) {
     let n = nd_new(p, 40);
     put64(n + 8, tk_line(adv(p)));
@@ -2386,9 +2340,11 @@ fn parse_match(p) {
     adv(p);
     return n;
 }
-
 fn parse_program(p, hosted) {
     put64(p + 104, 0);                     // only nonzero inside a template
+    put64(p + 136, 0);                     // C function pointer descriptor list
+    put64(p + 144, 0);
+    put64(p + 152, hosted);                // C ABI contextual types enabled
     put64(p + 72, 0);
     let prog = nd_new(p, 1);
     put64(prog + 56, p); // owner lives through array-bound resolution and dump
@@ -2430,11 +2386,9 @@ fn parse_program(p, hosted) {
     }
     return prog;
 }
-
 // ---------------------------------------------------------------------------
 // The dump: byte-for-byte the same format as cc/front/astdump.py
 // ---------------------------------------------------------------------------
-
 // nl = "whether this node needs a newline before it" (the root does not, everything else does).
 // From the second version on the depth is no longer printed, so it does not have to be passed down — that is a direct consequence of dropping the indentation.
 // The S5-a type code → text. It is only called for nodes that "have an annotation written", so the dump of source
@@ -2457,7 +2411,6 @@ fn type_name_of(b) {
     if (b == 15) { return "str"; }
     return "?";
 }
-
 fn dump_type(p, code) {
     if (code == BYTE_SNAPSHOT_RESULT) { ob(p, "ByteSnapshot"); return 0; }
     if (code == OWNED_TEXT_RESULT) { ob(p, "Text"); return 0; }
@@ -2501,7 +2454,6 @@ fn dump_type(p, code) {
     ob(p, type_name_of(code & 15));
     return 0;
 }
-
 fn ast_dump(p, n, nl) {
     if (n == 0) {
         return 0;
@@ -2511,10 +2463,8 @@ fn ast_dump(p, n, nl) {
         ob(p, "\n");
     }
     ob(p, "(");
-
     let k = get64(n + 0);
     let line = get64(n + 8);
-
     if (k == 1) {
         ob(p, "program");
     } else if (k == 2 || k == FN_TEMPLATE) {
@@ -2710,7 +2660,6 @@ fn ast_dump(p, n, nl) {
         if (k == AST_RECORD_FIELD) { ob(p, "record-field "); }
         onb(p, get64(n + 16), get64(n + 24));
     }
-
     // The remaining nodes: the children take one line each in order (the parentheses already carry the hierarchy, so no indentation is needed).
     var c = get64(n + 32);
     while (c != 0) {
@@ -2722,4 +2671,3 @@ fn ast_dump(p, n, nl) {
     ob(p, ")");
     return 0;
 }
-

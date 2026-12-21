@@ -56,8 +56,10 @@ fn am_lsym(g, f, label) {
 
 fn am_csym(g, p) {
     let h = get64(g);
-    if (c_abi(h) && c_sig(h, p) && !fn_find(h, p)) { bo(g, "L.zcr.cabi.import."); }
-    else { bo(g, "cfn_"); }
+    if (c_abi(h) && c_sig(h, p) && !fn_find(h, p)) {
+        if (c_indirect(c_sig(h, p))) { bo_sym(g, p); return 0; }
+        bo(g, "L.zcr.cabi.import.");
+    } else { bo(g, "cfn_"); }
     bo_sym(g, p);
 }
 
@@ -731,6 +733,19 @@ fn am_global(g, r, sym) {
     bo_end(g);
 }
 
+fn am_global_sym(g, r, sym) {
+    let pfx = c_fnaddr_pfx();
+    let pl = zcr_strlen(pfx);
+    if (slen(sym) > pl && zcr_strncmp(sdata(sym), pfx, pl) == 0) {
+        let p = sdata(sym) + pl;
+        let n = slen(sym) - pl;
+        am_beg(g); bo(g, "adrp "); bo(g, r); bo(g, ", _"); bo_raw(g, p, n); bo(g, "@PAGE"); bo_end(g);
+        am_beg(g); bo(g, "add "); bo(g, r); bo(g, ", "); bo(g, r); bo(g, ", _"); bo_raw(g, p, n); bo(g, "@PAGEOFF"); bo_end(g);
+        return 0;
+    }
+    return am_global(g, r, sym);
+}
+
 fn am_sys_mem_alloc(g, x, nx, reserved) {
     let ap = i_argp(x);
     if (reserved) { am_ldop(g, "x1", get64(ap), get64(ap + 8)); }
@@ -1298,7 +1313,7 @@ fn am_inst(g, f, x, nx) {
     }
 
     if (k == 12) {                       // Global
-        am_global(g, "x0", i_f1(x));
+        am_global_sym(g, "x0", i_f1(x));
         am_store(g, x, nx);
         return 0;
     }
@@ -1699,7 +1714,7 @@ fn am_inst_rg(g, f, x) {
     }
 
     if (k == 12) {                       // Global
-        am_global(g, "x9", i_f1(x));
+        am_global_sym(g, "x9", i_f1(x));
         am_stdef(g, i_dst(x), "x9");
         return 0;
     }
@@ -2443,7 +2458,7 @@ fn am_sys_open_flags(g, x, nx, rg, exclusive) {
 // of each register bank. The Zincar side always uses the word convention.
 fn am_c_width(tc) {
     if (tc == C_F32) { return 4; }
-    if (c_float(tc) || c_ptr(tc)) { return 8; }
+    if (c_float(tc) || c_ptrlike(tc)) { return 8; }
     return c_bits(tc) / 8;
 }
 
@@ -2504,6 +2519,53 @@ fn am_c_extend(g, tc, dst, src) {
         bo_num(g, "mov x", dst); bo_num(g, ", x", src);
     }
     bo_end(g);
+}
+
+fn am_c_word_locs(n, table) {
+    for (var j = 0; j < n; j = j + 1) {
+        var loc = j;
+        if (j >= AM_NREG_ARGS) { loc = 16 + 8 * (j - AM_NREG_ARGS); }
+        put64(table + j * 8, loc);
+    }
+    return 0;
+}
+
+fn am_c_icall_shims(g, first) {
+    let before = alloc(8 * IR_ARGS_MAX);
+    let after = alloc(8 * IR_ARGS_MAX);
+    var d = first;
+    while (d) {
+        let name = get64(d + 8);
+        let n = get64(d + 16);
+        let nword = n + 1;
+        am_c_word_locs(nword, before);
+        let stash = align16(am_c_locs(d, after, 0));
+        bo_sym(g, name); bo(g, ":\n");
+        aml(g, "stp x29, x30, [sp, #-16]!");
+        aml(g, "mov x29, sp");
+        am_sub_sp(g, stash + align16(nword * 8));
+        for (var j = 0; j < nword; j = j + 1) {
+            let loc = get64(before + j * 8);
+            if (loc < 8) { am_beg(g); bo_num(g, "mov x9, x", loc); bo_end(g); }
+            else { am_c_mem(g, 8, "x29", loc, 1); }
+            am_c_mem(g, 8, "sp", stash + j * 8, 0);
+        }
+        for (var i = 0; i < n; i = i + 1) {
+            let loc = get64(after + i * 8);
+            let tc = c_param(d, i);
+            am_c_mem(g, 8, "sp", stash + (i + 1) * 8, 1);
+            if (loc < 8) { am_c_extend(g, tc, loc, 9); }
+            else if (loc < 16) { am_c_fmove(g, tc, loc - 8, 1, 9); }
+            else { am_c_mem(g, am_c_width(tc), "sp", loc - 16, 0); }
+        }
+        am_c_mem(g, 8, "sp", stash, 1);
+        aml(g, "mov x16, x9");
+        aml(g, "blr x16");
+        if (c_float(c_ret(d))) { am_c_fmove(g, c_ret(d), 0, 0, 0); }
+        am_epi(g);
+        d = get64(d);
+    }
+    return 0;
 }
 
 fn am_c_shims(g, first, imported) {
@@ -2570,6 +2632,7 @@ fn am_emit_module(g, mainf, stack) {
         }
         am_c_shims(g, c_exports(h), 0);
         am_c_shims(g, c_imports(h), 1);
+        am_c_icall_shims(g, c_icalls(h));
     } else if (is_windows_arm(h)) {
         let np = fn_np(mainf);
         if (np > 2) { be_fail("Windows ARM64 main supports at most two parameters"); }

@@ -201,6 +201,123 @@ This check does not verify C storage lifetime or retention. Borrowed call
 results cannot be bound to a new variable, cast, or used as general values.
 
 
+## Opaque external handles
+
+A hosted module can declare an opaque C object type without a definition:
+
+```zincar
+extern "C" opaque Window;
+extern "C" opaque Device;
+
+extern "C" fn window_open() Window;
+extern "C" fn window_close(w: Window) void;
+extern "C" fn device_clear(d: Device, frame: Window) i64;
+
+export "C" fn window_is_open(w: Window) i64 {
+    if (w == 0) { return 0; }
+    return 1;
+}
+```
+
+Opaque declarations are allowed only in hosted C ABI mode, use `extern "C"`,
+share the nominal type namespace with structs and enums, and cannot use
+`export "C"`. A handle is a distinct, nullable, pointer-sized value; C
+prototypes spell it `void *` or an incomplete object pointer such as
+`struct GLFWwindow *`. Copies, assignments, locals, parameters, return
+values, fixed struct/record fields and comparisons with literal `0` or a
+handle of the same type are allowed in safe code. C calls still require the
+normal `unsafe` context. Zincar never dereferences a handle: indexing,
+`*Window`, `get*`/`put*`, arithmetic, unary operators, integer conversions,
+non-zero integer initialization and arrays/slices of handles are rejected.
+A handle transfers no ownership; `0` is null, and the C library owns the
+underlying object and its lifetime.
+
+## C strings and byte buffers
+
+C string and byte-pointer parameters use explicit contextual types:
+
+```zincar
+extern "C" fn puts(s: str) i32;                 // const char *
+extern "C" fn hash(p: cbytes, n: i64) u64;      // const uint8_t *, length
+extern "C" fn version() cstr;                   // returned const char *
+extern "C" fn read_buf() cbytes;                // returned const uint8_t *
+
+export "C" unsafe fn digest(buf: cbytes, n: i64) u64 {
+    return hash(buf, n);
+}
+```
+
+* `str` as a C parameter is a read-only, NUL-terminated `const char *`
+  borrowed for the call. String literals, `str` values, `cstr` handles and
+  literal `0` (null) are accepted. A C export with a `str` parameter must be
+  `unsafe fn`, because the C caller supplies an arbitrary address. A C import
+  cannot return `str`; use `cstr` so the borrowed lifetime stays explicit.
+  Embedded NUL bytes terminate the C view; use `cbytes` plus an explicit length
+  to transport arbitrary bytes.
+* `cbytes` as a C parameter is a read-only `const uint8_t *` borrowed only
+  for the synchronous call. It accepts `str` values/literals, `cstr`/`cbytes`
+  handles, ordinary `[]u8`/`[]mut u8` views, `[N]u8` fixed arrays, allowed
+  `*u8` borrowed pointers or `ptr(...)` forms, and literal `0`. Length is
+  never implicit: pass a separate integer argument such as `len(buf)` or
+  `len(s)`. Scoped views still cannot escape to C. C must not retain, write
+  through or free the pointer.
+* `cstr` is a returned borrowed C string handle (`const char *`). `cbytes`
+  is the corresponding borrowed byte-pointer handle (`const uint8_t *`).
+  Both are nullable, copyable, comparable with `0` or the same handle type,
+  and can be forwarded to `cstr`/`cbytes` C parameters. They do not convert
+  to `str` or `[]u8` in safe code. Byte indexing (`p[i]`), `get8(p)` and
+  pointer arithmetic (`p + i`) require an explicit unsafe context. Zincar
+  infers no length or storage lifetime: C owns the storage and the caller must
+  keep it valid while viewing it. Check a returned handle against `0` before
+  indexing. C exports cannot return `cstr` or `cbytes`; use `*T borrows(p)`
+  for an original buffer or `str` for a NUL-terminated text result. A C export
+  may return `str` from a literal, a `str` parameter or another proven static
+  or caller-owned `str`.
+
+## C function pointers and callbacks
+
+A C function-pointer type is spelled `extern "C" fn(T1, ..., Tn) R` (empty
+`()` or `(void)` for no parameters, and `void` as the result). Parameter and
+result types may be fixed-width integers, `f32`/`f64`, `str` parameters,
+`cstr`, `cbytes`, opaque handles and nested C function pointers; borrowed
+`*T` pointers, records, arrays and `str` results are rejected for now. A
+function-pointer value is a nullable pointer-sized handle: it may be copied,
+stored in locals, parameters, returns and fixed record fields, compared with
+literal `0` or the same type, and passed to or returned from C.
+
+`&name` takes the C ABI address of an `extern "C"` or `export "C"` function
+whose signature matches the pointer type; it is rejected for ordinary Zincar
+functions. A Zincar `export "C"` callback has the platform C ABI even when C
+calls it later with an opaque userdata handle:
+
+```zincar
+extern "C" opaque Window;
+extern "C" fn set_key_callback(cb: extern "C" fn(Window, i32) void, w: Window) void;
+extern "C" fn record_key(w: Window, key: i32) void;
+
+export "C" fn on_key(w: Window, key: i32) void {
+    if (w == 0) { return; }
+    unsafe { record_key(w, key); }
+}
+
+export "C" fn install(w: Window) void {
+    unsafe { set_key_callback(&on_key, w); }
+}
+```
+
+A local variable or parameter of function-pointer type is called directly as
+`f(args...)`. The call requires an `unsafe` context even in `--raw` mode,
+checks arity and argument types, and supports integer, handle, string/buffer
+arguments and C float forwarding rules. Each call lowers to a backend thunk
+that converts the internal word convention to the target C ABI, including
+`f32`/`f64` registers and stack slots, so the same source works with the
+native and LLVM backends on Linux x86-64, macOS arm64 and Windows x64.
+Function pointers have no captures/closures, no generic functions, no
+variadic C signatures, and no nullable-call check: call only after checking
+`f != 0`. A `void` function-pointer call is a statement; non-void float
+results can only be returned directly from a C export, matching the existing
+float transport rule.
+
 ## Floating values: C transport only
 
 On all three hosted targets, both backends support `f32` / `f64`
@@ -227,6 +344,77 @@ integer boundary. The regression covers signed zero, subnormals, infinity,
 quiet-NaN payloads and mixed GP/SSE plus stack arguments.
 
 
+## Building and linking a pure-Zincar hosted app
+
+The existing `bin/zincar emit-c-abi` workflow remains the link boundary. Add
+`--c-entry` to emit a CRT `main` in the Zincar object itself; the source then
+exports `export "C" fn hosted_entry() i32` and needs no C host translation
+unit. This is supported by the native backend for Linux x86-64 and macOS
+arm64. The platform C driver owns linking, system libraries and startup.
+Standalone `bin/zincar build`/`run` programs are unchanged and keep their
+no-libc startup.
+
+On Linux x86-64 or macOS arm64, with a pure-Zincar `app.zcr` exporting
+`hosted_entry() i32`, `--c-entry` removes the need for a C host file:
+
+```sh
+# Linux x86-64, native backend, linked against GLFW/OpenGL (or SDL/Vulkan shims)
+bin/zincar emit-c-abi --c-entry --safe --opt app.zcr > app.s
+cc -no-pie app.s -lglfw -lGL -ldl -lpthread -lm -o app
+./app
+
+# Linux x86-64, library translation unit + minimal C host
+bin/zincar emit-c-abi --safe --opt app.zcr > app.s
+cc -no-pie app.s host.c -lglfw -lGL -ldl -lpthread -lm -o app
+
+# Linux x86-64, LLVM library + minimal C host
+bin/zincar emit-c-abi --backend=llvm --safe --opt app.zcr > app.ll
+clang -O2 -c app.ll -o app.o
+cc -no-pie host.c app.o -lglfw -lGL -ldl -lpthread -lm -o app
+
+# macOS arm64
+bin/zincar emit-c-abi --target=macos-aarch64 --c-entry --safe --opt app.zcr > app.s
+clang app.s -framework Cocoa -framework OpenGL -framework IOKit -o app
+```
+
+For Windows x64, LLVM, or a custom startup, emit a library translation unit
+and link it with a minimal C host entry that contains only startup/forwarding
+logic (no framework core):
+
+```c
+/* host.c: keep this to startup and forwarding only */
+#include <stdint.h>
+extern int32_t app_step(int64_t arg);
+int main(void) { return (int)app_step(0); }
+```
+
+```sh
+# Windows x64 from a kit/Developer Command Prompt using Clang
+bin\zincar.cmd emit-c-abi app.zcr --safe --opt > app.s
+clang --target=x86_64-pc-windows-msvc -c app.s -o app.obj
+clang --target=x86_64-pc-windows-msvc host.c app.obj -o app.exe ^
+  user32.lib gdi32.lib opengl32.lib
+```
+
+Cross-emission on another host uses `--target=...` plus the matching Clang
+target; the generated object is linked on the target platform. A pure-Zincar
+GUI core declares its C library imports and opaque handles
+(`Window`/`Device`/`Context`), passes `str`/`cbytes` buffers and `&callback`
+function pointers to the library, and keeps rendering, event dispatch and
+state in Zincar modules. C host sources are only for platform startup,
+dynamic-loader lookups or thin OS shims that cannot yet be expressed through
+the C ABI surface. Linking more libraries is simply adding their C driver
+flags (`-l...`/`-framework ...`/`*.lib`); no GUI package is needed by the
+Zincar compiler's own tests.
+
+Dynamic library lookup (`dlopen`/`dlsym`, `LoadLibrary`/`GetProcAddress`) is
+not wired into this milestone: opaque library handles and C strings can be
+declared, and function pointers can be passed, returned and called, but
+converting an arbitrary `void *` lookup result into a typed
+`extern "C" fn` needs an explicit typed pointer-cast facility. Until that
+landing, link import libraries directly or expose typed functions from the
+minimal C host stub.
+
 ## Why the scope is this small
 
 Frontend signature collection records imports without synthesizing bodies.
@@ -243,8 +431,23 @@ Internal data layout is **not** a C ABI. The current frontend rounds field
 positions to their storage width (at most eight-byte alignment), rounds a
 struct's total size up to eight bytes, passes a slice as two words and uses
 a hidden result address for slices and enums. None of those representations
-crosses this boundary. Strings, callbacks, aggregates and variadics
-still do not cross it.
+crosses this boundary. Opaque handles, borrowed `str`/`cbytes`/`cstr` views
+and C function pointers cross as single pointer-sized words under the
+contracts above; C structs/unions/enums/arrays by value or pointer, general
+pointer-to-pointer borrows, variadics and ordinary float arithmetic in hosted
+modules still do not cross.
+
+Future FFI extensions needed for a full GPU/windowing stack, in suggested
+order: C struct/union/enum layout and pointer parameters (with `sizeof`,
+`_Alignof` and `offsetof` probes on every target), explicit mutable
+`cbytes`/array pointers, typed function-pointer casts for dynamic GPU loaders,
+ordinary `f32`/`f64` arithmetic in hosted modules for vertex/color math,
+owned/allocator and threading contracts, and WebGPU/wasm linear-memory or
+host-import bindings. A pure-Zincar GLFW/OpenGL or SDL3/WebGPU prototype can
+already be built on the current milestone by linking system libraries and
+using opaque handles, string/buffer parameters, exported callbacks and
+indirect function-pointer calls; the remaining gap for dynamic loaders is
+the typed cast from a looked-up address.
 
 Current native word-call conventions are implementation facts, not evidence
 of C interoperability on untested targets:

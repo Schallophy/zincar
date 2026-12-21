@@ -1971,10 +1971,19 @@ fn ll_inst(g, f, x) {
         return 0;
     }
     if (k == 12) {                       // Global
+        let sym = i_f1(x);
         let r = ll_new(g);
         bo_num(g, "  %v", r);
         bo(g, " = ptrtoint ptr ");
-        ll_name(g, i_f1(x));
+        let pfx = c_fnaddr_pfx();
+        let pl = zcr_strlen(pfx);
+        if (slen(sym) > pl && zcr_strncmp(sdata(sym), pfx, pl) == 0) {
+            bo(g, "@\"");
+            bo_raw(g, sdata(sym) + pl, slen(sym) - pl);
+            bo(g, "\"");
+        } else {
+            ll_name(g, sym);
+        }
         bo(g, " to i64\n");
         ll_st(g, i_dst(x), r);
         return 0;
@@ -2391,7 +2400,7 @@ fn ll_sys(g, h, x) {
 // Typed C wrappers enclose word-based internal functions.
 fn ll_c_ty(g, tc) {
     if (tc == C_VOID) { bo(g, "void"); }
-    else if (c_ptr(tc)) { bo(g, "ptr"); }
+    else if (c_ptrlike(tc)) { bo(g, "ptr"); }
     else if (tc == C_F32) { bo(g, "float"); }
     else if (tc == C_F64) { bo(g, "double"); }
     else { bo_num(g, "i", c_bits(tc)); }
@@ -2484,7 +2493,7 @@ fn ll_c_wrappers(g, h, imported) {
                 ll_c_float_convert(g, tc, imported, "%c", "  %n", i);
             } else if (c_bits(tc) != 64) {
                 bo_num(g, "  %n", i); bo(g, " = ");
-                if (c_ptr(tc)) {
+                if (c_ptrlike(tc)) {
                     if (imported) { bo_num(g, "inttoptr i64 %c", i); bo(g, " to ptr"); }
                     else { bo_num(g, "ptrtoint ptr %c", i); bo(g, " to i64"); }
                 } else if (imported) {
@@ -2517,9 +2526,9 @@ fn ll_c_wrappers(g, h, imported) {
             ll_c_float_convert(g, rt, !imported, "%r", "  %v", -1);
             if (imported) { bo(g, "  ret i64 %v\n"); }
             else { bo(g, "  ret "); ll_c_ty(g, rt); bo(g, " %v\n"); }
-        } else if (c_ptr(rt) && imported) {
+        } else if (c_ptrlike(rt) && imported) {
             bo(g, "  %v = ptrtoint ptr %r to i64\n  ret i64 %v\n");
-        } else if (c_ptr(rt)) {
+        } else if (c_ptrlike(rt)) {
             bo(g, "  %v = inttoptr i64 %r to ptr\n  ret ptr %v\n");
         } else if (rb == 64) {
             bo(g, "  ret i64 %r\n");
@@ -2533,6 +2542,70 @@ fn ll_c_wrappers(g, h, imported) {
         bo(g, "}\n\n");
         d = get64(d);
     }
+}
+
+fn ll_c_icall_wrappers(g, h) {
+    var d = c_icalls(h);
+    while (d) {
+        let sym = get64(d + 8);
+        let arity = get64(d + 16);
+        let rt = c_ret(d);
+        bo(g, "define internal i64 ");
+        ll_fname(g, h, sym);
+        bo(g, "(");
+        for (var i = 0; i <= arity; i = i + 1) {
+            if (i) { bo(g, ", "); }
+            bo_num(g, "i64 %c", i);
+        }
+        bo(g, ")"); ll_c_func_open(g, h);
+        bo(g, "  %target = inttoptr i64 %c0 to ptr\n");
+        for (var i = 0; i < arity; i = i + 1) {
+            let tc = c_param(d, i);
+            let j = i + 1;
+            if (tc == C_F32) {
+                bo_num(g, "  %fb", j); bo_num(g, " = trunc i64 %c", j); bo(g, " to i32\n");
+                bo_num(g, "  %n", j); bo_num(g, " = bitcast i32 %fb", j); bo(g, " to float\n");
+            } else if (tc == C_F64) {
+                bo_num(g, "  %n", j); bo_num(g, " = bitcast i64 %c", j); bo(g, " to double\n");
+            } else if (c_ptrlike(tc)) {
+                bo_num(g, "  %n", j); bo_num(g, " = inttoptr i64 %c", j); bo(g, " to ptr\n");
+            } else if (c_bits(tc) != 64) {
+                bo_num(g, "  %n", j); bo_num(g, " = trunc i64 %c", j);
+                bo(g, " to "); ll_c_ty(g, tc); bo(g, "\n");
+            }
+        }
+        bo(g, "  ");
+        if (rt != C_VOID) { bo(g, "%r = "); }
+        bo(g, "call ");
+        if (rt != C_VOID && ll_target(h) == TGT_ARM) { ll_c_extend(g, rt); }
+        ll_c_ty(g, rt); bo(g, " %target(");
+        for (var i = 0; i < arity; i = i + 1) {
+            if (i) { bo(g, ", "); }
+            let tc = c_param(d, i);
+            let j = i + 1;
+            ll_c_ty(g, tc); bo(g, " "); ll_c_extend(g, tc);
+            if (c_float(tc) || c_ptrlike(tc) || c_bits(tc) != 64) { bo_num(g, "%n", j); }
+            else { bo_num(g, "%c", j); }
+        }
+        bo(g, ")\n");
+        if (rt == C_VOID) {
+            bo(g, "  ret i64 0\n");
+        } else if (rt == C_F32) {
+            bo(g, "  %fbv = bitcast float %r to i32\n  %v = zext i32 %fbv to i64\n  ret i64 %v\n");
+        } else if (rt == C_F64) {
+            bo(g, "  %v = bitcast double %r to i64\n  ret i64 %v\n");
+        } else if (c_ptrlike(rt)) {
+            bo(g, "  %v = ptrtoint ptr %r to i64\n  ret i64 %v\n");
+        } else if (c_bits(rt) == 64) {
+            bo(g, "  ret i64 %r\n");
+        } else {
+            if (c_signed(rt)) { bo(g, "  %v = sext "); } else { bo(g, "  %v = zext "); }
+            ll_c_ty(g, rt); bo(g, " %r to i64\n  ret i64 %v\n");
+        }
+        bo(g, "}\n\n");
+        d = get64(d);
+    }
+    return 0;
 }
 
 fn ll_exported(h, name) {
@@ -2786,6 +2859,7 @@ fn ll_emit_module(h) {
         if (is_windows(h)) { bo(g, "declare void @llvm.trap()\n"); }
         ll_c_wrappers(g, h, 1);
         ll_c_wrappers(g, h, 0);
+        ll_c_icall_wrappers(g, h);
     } else {
         if (is_windows(h)) {
             bo(g, "declare void @llvm.trap()\n");

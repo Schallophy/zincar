@@ -1,0 +1,19 @@
+// Pure-Zincar hosted app entry linked with a small C fixture library through
+// `bin/zincar emit-c-abi --c-entry` and the platform C compiler driver.
+extern "C" opaque Window;
+
+extern "C" fn c_app_open(x: i32) Window;
+extern "C" fn c_app_hash(p: cbytes, n: i64) u64;
+extern "C" fn c_app_strlen(s: str) u64;
+
+export "C" fn hosted_entry() i32 {
+    var w: Window = 0;
+    unsafe {
+        w = c_app_open(1);
+        if (c_app_strlen("zincar") != 6) { return 2; }
+        if (c_app_hash("a\x00b", 3) == 0) { return 3; }
+    }
+    if (w == 0) { return 1; }
+    if (w != 0) { return 42; }
+    return 4;
+}
