@@ -292,6 +292,54 @@ fn test_lossless_implicit() i64 {
     return 0;
 }
 
+fn test_compound_conversions() i64 {
+    let u8v: u8 = 250;
+    let u16v: u16 = 50000;
+    let u32v: u32 = 4000000000;
+    let u64v: u64 = 123456789;
+    let i8v: i8 = -7;
+    let i16v: i16 = -300;
+    let i32v: i32 = -70000;
+    let i64v: i64 = -5;
+    let yes: bool = true;
+
+    var a: u16 = 1;
+    a += u8v;
+    a += u16v;
+    a += 1;
+    a -= yes;
+    if (a != 50251) { return 1; }
+    var b: u32 = 1;
+    b += u8v; b += u16v; b += u32v; b += 1; b += false;
+    if (b != 4000050252) { return 2; }
+    var c: u64 = 1;
+    c += u8v; c += u16v; c += u32v; c += u64v; c += 1;
+    if (c != 4123507041) { return 3; }
+    var d: i32 = 1;
+    d += u8v; d += u16v; d += i8v; d += i16v; d += i32v; d += 1; d += yes;
+    if (d != -20054) { return 4; }
+    var e: i64 = 1;
+    e += u8v; e += u16v; e += u32v; e += i8v; e += i16v;
+    e += i32v; e += i64v; e += 1; e += yes;
+    if (e != 3999979941) { return 5; }
+
+    // Literals at the destination width and explicit conversion results.
+    var f: i8 = 1;
+    f += -1i8;
+    f += 10;
+    f += i8v;
+    if (f != 3) { return 6; }
+    var g: u8 = 1;
+    g += 300.trunc_u8();
+    if (g != 45) { return 7; }
+    g += option::get_or(250.checked_u16(), 0).trunc_u8();
+    if (g != 39) { return 8; }
+    var h: u16 = 5;
+    h += (u8v == 250);
+    if (h != 6) { return 9; }
+    return 0;
+}
+
 fn take_option<T>(o: option::Option<T>) bool {
     match (o) {
         case Some(_) { return true; }
@@ -320,5 +368,7 @@ fn main() i64 {
     if (rc3 != 0) { return 200 + rc3; }
     let rc4 = test_generics();
     if (rc4 != 0) { return 220 + rc4; }
+    let rc5 = test_compound_conversions();
+    if (rc5 != 0) { return 300 + rc5; }
     return 42;
 }

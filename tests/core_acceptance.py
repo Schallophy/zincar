@@ -28,6 +28,7 @@ CHECKED = (
     ("range-for", FIXTURES / "range-for.zcr", False),
     ("range-legacy", FIXTURES / "range-legacy.zcr", False),
     ("compound-assignment", FIXTURES / "compound-assign.zcr", False),
+    ("compound-widths", FIXTURES / "compound-widths.zcr", False),
     ("record-function", FIXTURES / "record-fn.zcr", False),
     ("record-nested", FIXTURES / "record-nested.zcr", False),
     ("value-semantics", FIXTURES / "value-semantics.zcr", False),
@@ -51,6 +52,7 @@ MATH_FIXTURE = FIXTURES / "math.zcr"
 TRANSCEND_FIXTURE = FIXTURES / "transcend.zcr"
 CHECKED_INT = FIXTURES / "checked-int.zcr"
 SCALAR_CONVERSIONS = FIXTURES / "scalar-conversions.zcr"
+COMPOUND_WIDTHS = FIXTURES / "compound-widths.zcr"
 U64_ORDER = FIXTURES / "u64-order.zcr"
 U64_OPS = FIXTURES / "u64-ops.zcr"
 STDIO = FIXTURES / "stdio-first.zcr"
@@ -426,6 +428,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                     passed(name + "-llvm (LLVM)")
         for label, fixture, status in (("checked-int", CHECKED_INT, 0),
                                        ("scalar-conversions", SCALAR_CONVERSIONS, 42),
+                                       ("compound-widths", COMPOUND_WIDTHS, 42),
                                        ("u64-order", U64_ORDER, 42),
                                        ("u64-ops", U64_OPS, 42)):
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
@@ -445,7 +448,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                         cwd=work, env=env, capture_output=True, timeout=30)
                 assert (result.returncode, result.stdout, result.stderr) == (status, b"", b""), result
                 passed(name + " (native and interpreted)")
-            if label == "scalar-conversions" and not windows:
+            if label in ("scalar-conversions", "compound-widths") and not windows:
                 for suffix, flags in (("-llvm", ("--backend=llvm",)),
                                       ("-llvm-opt", ("--backend=llvm", "--opt"))):
                     verify(build(label + suffix, fixture, *flags), status=status)

@@ -1,0 +1,373 @@
+// Compound assignment across every integer scalar width: wrapping arithmetic,
+// width/signedness-aware division, lossless RHS conversion, and all assignable
+// place kinds. Independent of xxHash.
+
+struct Inner { v: i16, u: u8 }
+struct Outer { inner: Inner, w: u64 }
+struct Pair {
+    u8v: u8, i8v: i8, u16v: u16, i16v: i16,
+    u32v: u32, i32v: i32, u64v: u64, i64v: i64,
+}
+struct PtrBox { v: u8, w: u64 }
+
+var g_u8: u8 = 255
+var g_i8: i8 = 127
+var g_u16: u16 = 65535
+var g_i16: i16 = -32768
+var g_u32: u32 = 4294967295
+var g_i32: i32 = 2147483647
+var g_u64: u64 = 9223372036854775808u64
+var g_i64: i64 = 9223372036854775807
+
+var trace: i64 = 0
+var order_total: u16 = 100
+
+fn idx(n: i64) i64 {
+    trace = trace * 10 + n
+    return 1
+}
+
+fn rhs3() u8 {
+    trace = trace * 10 + 2
+    return 3
+}
+
+fn truth() bool { return true; }
+
+fn rhs_u16() u16 {
+    trace = trace * 10 + 2
+    order_total = 999
+    return 7
+}
+
+fn mutate_inner(p: mut Inner, n: i16) i16 {
+    p.v = 99
+    return n
+}
+
+unsafe fn pick(p: *PtrBox, n: i64) *PtrBox {
+    trace = trace * 10 + n
+    return p
+}
+
+unsafe fn mutate_elem(p: *u8) u8 {
+    p[0] = 99
+    return 5
+}
+
+fn mut_u8(mut x: u8) u8 { x += 5; return x; }
+fn mut_i8(mut x: i8) i8 { x -= 1; return x; }
+fn mut_u16(mut x: u16) u16 { x -= 1; return x; }
+fn mut_i16(mut x: i16) i16 { x *= 2; return x; }
+fn mut_u32(mut x: u32) u32 { x *= 4294967295; return x; }
+fn mut_i32(mut x: i32) i32 { x += 1; return x; }
+fn mut_u64(mut x: u64) u64 { x /= 3; return x; }
+fn mut_i64(mut x: i64) i64 { x += 1; return x; }
+
+fn bump_pair(p: mut Pair) i64 {
+    p.u8v += 1
+    p.i8v -= 1
+    p.u16v *= 2
+    p.i16v += 1
+    p.u32v /= 2
+    p.i32v *= 2
+    p.u64v /= 2
+    p.i64v += 1
+    return 0
+}
+
+fn main() i64 {
+    // Basic operations and wrap boundaries for all 8 widths.
+    var u8v: u8 = 250
+    u8v += 10
+    if u8v != 4 { return 1; }
+    u8v -= 10
+    if u8v != 250 { return 2; }
+    u8v *= 2
+    if u8v != 244 { return 3; }
+    u8v /= 3
+    if u8v != 81 { return 4; }
+    u8v = 255; u8v += 1
+    if u8v != 0 { return 5; }
+    u8v = 0; u8v -= 1
+    if u8v != 255 { return 6; }
+    u8v = 200; u8v *= 2
+    if u8v != 144 { return 7; }
+
+    var i8v: i8 = -120
+    i8v += -10
+    if i8v != 126 { return 8; }
+    i8v = 127; i8v += 1
+    if i8v != -128 { return 9; }
+    i8v = -128; i8v -= 1
+    if i8v != 127 { return 10; }
+    i8v = 64; i8v *= 2
+    if i8v != -128 { return 11; }
+    i8v = -128; i8v /= 2
+    if i8v != -64 { return 12; }
+    i8v = -127; i8v /= -1
+    if i8v != 127 { return 13; }
+    i8v = 100; i8v /= -7
+    if i8v != -14 { return 14; }
+    i8v = -7; i8v /= 2
+    if i8v != -3 { return 15; }
+
+    var u16v: u16 = 65535
+    u16v += 1
+    if u16v != 0 { return 16; }
+    u16v -= 1
+    if u16v != 65535 { return 17; }
+    u16v = 300; u16v *= 300
+    if u16v != 24464 { return 18; }
+    u16v /= 3
+    if u16v != 8154 { return 19; }
+
+    var i16v: i16 = -32768
+    i16v += -1
+    if i16v != 32767 { return 20; }
+    i16v += 1
+    if i16v != -32768 { return 21; }
+    i16v /= 2
+    if i16v != -16384 { return 22; }
+    i16v = 30000; i16v *= 2
+    if i16v != -5536 { return 23; }
+
+    var u32v: u32 = 4294967295
+    u32v += 1
+    if u32v != 0 { return 24; }
+    u32v -= 1
+    if u32v != 4294967295 { return 25; }
+    u32v *= 4294967295
+    if u32v != 1 { return 26; }
+    u32v = 4294967295; u32v /= 3
+    if u32v != 1431655765 { return 27; }
+
+    var i32v: i32 = 2147483647
+    i32v += 1
+    if i32v != -2147483648 { return 28; }
+    i32v -= 1
+    if i32v != 2147483647 { return 29; }
+    i32v *= 2
+    if i32v != -2 { return 30; }
+    i32v = -2147483648; i32v /= 2
+    if i32v != -1073741824 { return 31; }
+
+    let hi: u64 = 9223372036854775808u64
+    var u64v: u64 = hi
+    u64v += 1
+    if u64v != 9223372036854775809u64 { return 32; }
+    u64v -= 1
+    if u64v != hi { return 33; }
+    u64v *= 2
+    if u64v != 0 { return 34; }
+    u64v = hi; u64v /= 3
+    if u64v != 3074457345618258602u64 { return 35; }
+    u64v = hi + (hi - 1); u64v /= 3
+    if u64v != 6148914691236517205u64 { return 36; }
+    u64v = hi + (hi - 1); u64v /= hi
+    if u64v != 1 { return 37; }
+
+    var i64v: i64 = -9223372036854775807 - 1
+    i64v += 1
+    if i64v != -9223372036854775807 { return 38; }
+    i64v -= 1
+    if i64v != -9223372036854775807 - 1 { return 39; }
+    i64v /= 2
+    if i64v != -4611686018427387904 { return 40; }
+    i64v = 9223372036854775807; i64v *= 2
+    if i64v != -2 { return 41; }
+    i64v = 100; i64v /= -7
+    if i64v != -14 { return 42; }
+
+    // Lossless RHS conversions: exact, in-range literal, widening, bool, and
+    // explicit truncation results.
+    var cv: u8 = 1
+    let u8s: u8 = 2
+    let u16s: u16 = 3
+    let u32s: u32 = 4
+    let u64s: u64 = 5
+    let i8s: i8 = -1
+    let i16s: i16 = -2
+    let i32s: i32 = -3
+    let i64s: i64 = -4
+    let flag: bool = true
+    cv += u8s; cv += 1u8; cv += 10; cv += flag; cv += (3 < 4); cv += true; cv += false
+    if cv != 17 { return 43; }
+    let n300 = 300
+    cv += n300.trunc_u8()
+    if cv != 61 { return 44; }
+    var w16: u16 = 10
+    w16 += u8s; w16 += u16s; w16 += 1u16; w16 += 2; w16 += flag
+    if w16 != 19 { return 45; }
+    var w32: u32 = 10
+    w32 += u8s; w32 += u16s; w32 += u32s; w32 += 1u32; w32 += 2; w32 += flag
+    if w32 != 23 { return 46; }
+    var w64: u64 = 10
+    w64 += u8s; w64 += u16s; w64 += u32s; w64 += u64s; w64 += 1u64; w64 += 2; w64 += flag
+    if w64 != 28 { return 47; }
+    var s16: i16 = 10
+    s16 += u8s; s16 += i8s; s16 += i16s; s16 += 1i16; s16 += -3; s16 += flag
+    if s16 != 8 { return 48; }
+    var s32: i32 = 10
+    s32 += u8s; s32 += u16s; s32 += i8s; s32 += i16s; s32 += i32s; s32 += 1i32; s32 += 2; s32 += flag
+    if s32 != 13 { return 49; }
+    var s64: i64 = 10
+    s64 += u8s; s64 += u16s; s64 += u32s; s64 += i8s; s64 += i16s; s64 += i32s; s64 += i64s
+    s64 += 1i64; s64 += 2; s64 += flag
+    if s64 != 13 { return 50; }
+    var min8: i8 = -100
+    min8 += -28
+    if min8 != -128 { return 51; }
+    var max8: u8 = 250
+    max8 += 5
+    if max8 != 255 { return 52; }
+    var callflag: u8 = 1
+    callflag += truth()
+    if callflag != 2 { return 94; }
+
+    // Writable value parameters are independent locals.
+    if mut_u8(255) != 4 { return 53; }
+    if mut_i8(-128) != 127 { return 54; }
+    if mut_u16(0) != 65535 { return 55; }
+    if mut_i16(30000) != -5536 { return 56; }
+    if mut_u32(4294967295) != 1 { return 57; }
+    if mut_i32(2147483647) != -2147483648 { return 58; }
+    if mut_u64(hi) != 3074457345618258602u64 { return 59; }
+    if mut_i64(9223372036854775807) != -9223372036854775807 - 1 { return 60; }
+    var caller: u8 = 20
+    if mut_u8(caller) != 25 || caller != 20 { return 61; }
+
+    // Module/global destinations store at natural widths.
+    g_u8 += 1
+    g_i8 += 1
+    g_u16 += 1
+    g_i16 -= 1
+    g_u32 += 1
+    g_i32 += 1
+    g_u64 -= 1
+    g_i64 += 1
+    if g_u8 != 0 || g_i8 != -128 || g_u16 != 0 || g_i16 != 32767 { return 62; }
+    if g_u32 != 0 || g_i32 != -2147483648 { return 63; }
+    if g_u64 != 9223372036854775807u64 || g_i64 != -9223372036854775807 - 1 { return 64; }
+
+    // Record fields: pointer struct, borrowed record parameter, nested value record.
+    var pair = Pair {
+        u8v: 255, i8v: -128, u16v: 40000, i16v: 32767,
+        u32v: 4000000000, i32v: 1073741824,
+        u64v: 9223372036854775808u64, i64v: 9223372036854775807,
+    }
+    if bump_pair(mut pair) != 0 { return 65; }
+    if pair.u8v != 0 || pair.i8v != 127 || pair.u16v != 14464 || pair.i16v != -32768 { return 66; }
+    if pair.u32v != 2000000000 || pair.i32v != -2147483648 { return 67; }
+    if pair.u64v != 4611686018427387904u64 || pair.i64v != -9223372036854775807 - 1 { return 68; }
+
+    var nested = Outer { inner: Inner { v: 32767, u: 250 }, w: hi }
+    nested.inner.v += 1
+    nested.inner.u += 10
+    nested.w /= 2
+    if nested.inner.v != -32768 || nested.inner.u != 4 { return 69; }
+    if nested.w != 4611686018427387904u64 { return 70; }
+
+    unsafe {
+        let pb: *PtrBox = alloc(sizeof(PtrBox))
+        pb.v = 250
+        pb.w = hi
+        pb.v += 10
+        pb.w /= 2
+        if pb.v != 4 || pb.w != 4611686018427387904u64 { return 71; }
+        let pu32: *u32 = alloc(16)
+        pu32[1] = 4294967295
+        pu32[1] += 2
+        if pu32[1] != 1 { return 72; }
+        let pi8: *i8 = alloc(16)
+        pi8[0] = 127
+        pi8[0] += 1
+        if pi8[0] != -128 { return 73; }
+    }
+
+    // Indexed array and view elements of every width.
+    var a8: [2]u8 = [250, 7]
+    a8[0] += 10
+    if a8[0] != 4 { return 74; }
+    var b8: [2]i8 = [127, -128]
+    b8[0] += 1; b8[1] -= 1
+    if b8[0] != -128 || b8[1] != 127 { return 75; }
+    var a16: [2]u16 = [65535, 9]
+    a16[0] += 1
+    if a16[0] != 0 { return 76; }
+    var b16: [2]i16 = [32767, -32768]
+    b16[0] += 1; b16[1] /= 2
+    if b16[0] != -32768 || b16[1] != -16384 { return 77; }
+    var a32: [2]u32 = [4294967295, 3]
+    a32[0] /= 3
+    if a32[0] != 1431655765 { return 78; }
+    var b32: [2]i32 = [-2147483648, 7]
+    b32[0] /= 2; b32[1] *= 2
+    if b32[0] != -1073741824 || b32[1] != 14 { return 79; }
+    var a64: [2]u64 = [9223372036854775808u64, 1]
+    a64[0] /= 3; a64[1] += 9223372036854775808u64
+    if a64[0] != 3074457345618258602u64 { return 80; }
+    if a64[1] != 9223372036854775809u64 { return 81; }
+    var b64: [2]i64 = [-9223372036854775807 - 1, 5]
+    b64[0] /= 2; b64[1] *= 10
+    if b64[0] != -4611686018427387904 || b64[1] != 50 { return 82; }
+
+    var sl: [2]u8 = [200, 1]
+    let sv = view_mut(sl)
+    sv[0] += 100
+    sl[1] *= 5
+    if sl[0] != 44 || sl[1] != 5 { return 83; }
+
+    // Classic for init and update slots on narrow widths.
+    var sum: i64 = 0
+    var fi: u8 = 0
+    for (fi += 1; fi < 4; fi += 1) { sum += 1; }
+    if fi != 4 || sum != 3 { return 84; }
+    var count: i64 = 0
+    for (var k: i16 = -2; k < 2; k += 1) { count += 1; }
+    if count != 4 { return 85; }
+    var acc: u64 = 0
+    for (var j: u64 = 0; j < 3u64; j += 1u64) { acc += j; }
+    if acc != 3u64 { return 86; }
+    var initv: i32 = 1
+    var once: i64 = 0
+    for (initv *= 3; once < 1; once += 1) { }
+    if initv != 3 { return 87; }
+    var farr: [2]u8 = [0, 0]
+    var fi2: i64 = 0
+    for (farr[0] += 1; fi2 < 2; fi2 += 1) { farr[1] += 1; }
+    if farr[0] != 1 || farr[1] != 2 || fi2 != 2 { return 95; }
+    var fobj = Inner { v: 0, u: 0 }
+    var fm: i64 = 0
+    for (var m: i64 = 0; m < 3; fobj.v += 1) { m += 1; fm += 1; }
+    if fobj.v != 3 || fm != 3 { return 96; }
+
+    // Place/RHS evaluation order, once-only place evaluation, and no rollback.
+    var ta: [3]u8 = [4, 5, 6]
+    trace = 0
+    ta[idx(1)] += rhs3()
+    if ta[1] != 8 || trace != 12 { return 88; }
+    let tv = view_mut(ta)
+    trace = 0
+    tv[idx(3)] += rhs3()
+    if ta[1] != 11 || trace != 32 { return 89; }
+    trace = 0
+    order_total = 100
+    order_total += rhs_u16()
+    if order_total != 107 || trace != 2 { return 90; }
+    unsafe {
+        let pb2: *PtrBox = alloc(sizeof(PtrBox))
+        pb2.v = 7
+        trace = 0
+        pick(pb2, 1).v += rhs3()
+        if pb2.v != 10 || trace != 12 { return 91; }
+        let ep: *u8 = ptr(ta) + 2
+        ta[2] += mutate_elem(ep)
+        if ta[2] != 11 { return 92; }
+    }
+    var near = Outer { inner: Inner { v: 10, u: 1 }, w: 2 }
+    near.inner.v += mutate_inner(mut near.inner, 5)
+    if near.inner.v != 15 { return 93; }
+
+    return 42
+}

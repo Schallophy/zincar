@@ -12,6 +12,7 @@ for variant in default optimized; do
     set --
     if [ "$variant" = optimized ]; then set -- --opt; fi
     "$compiler" tests/fixtures/llvm-narrow-width.zcr "--target=$target" --emit=llvm --safe "$@" > "$work/$variant.ll"
+    "$compiler" tests/fixtures/compound-widths.zcr "--target=$target" --emit=llvm --safe "$@" > "$work/compound-$variant.ll"
     if [ "$variant" = default ]; then
         awk '
             index($0, "define ") == 1 && index($0, "@\"rot13\"(") > 0 { body=1; found=1 }
@@ -81,6 +82,13 @@ for variant in default optimized; do
         "$work/$variant-O$opt" > "$work/stdout" 2> "$work/stderr" || rc=$?
         if [ "$rc" != 42 ] || [ -s "$work/stdout" ] || [ -s "$work/stderr" ]; then
             echo "LLVM narrow width $variant -O$opt: FAIL (exit $rc)" >&2
+            exit 1
+        fi
+        "$clang_bin" "-O$opt" -Wno-override-module "$@" "$work/compound-$variant.ll" -o "$work/compound-$variant-O$opt"
+        rc=0
+        "$work/compound-$variant-O$opt" > "$work/stdout" 2> "$work/stderr" || rc=$?
+        if [ "$rc" != 42 ] || [ -s "$work/stdout" ] || [ -s "$work/stderr" ]; then
+            echo "LLVM compound width $variant -O$opt: FAIL (exit $rc)" >&2
             exit 1
         fi
     done

@@ -70,6 +70,11 @@ def check():
             ("nested-temporary", "struct A { row:Row } fn f() i64 { (A { row:Row {tag:0,count:0} }).row.tag = 1; return 0; }", "requires a var binding"),
             ("nested-immutable", "struct A { row:Row } fn f(a:A) i64 { a.row.tag = 1; return 0; }", "requires a var binding"),
             ("nested-wrong-nominal", "struct S { tag:u8, count:i16 } struct A { row:Row } fn f() i64 { let x = A { row:S {tag:0,count:0} }; return 0; }", "record type mismatch"),
+            ("immutable-compound", "fn f() i64 { let r = Row { tag:1, count:1 }; r.tag += 1; return 0; }", "requires a var binding"),
+            ("temporary-compound", "fn f() i64 { (Row { tag:1, count:1 }).tag += 1; return 0; }", "requires a var binding"),
+            ("immutable-param-compound", "fn f(r:Row) i64 { r.tag += 1; return r.tag; }", "requires a var binding"),
+            ("compound-bool", "struct B { flag:bool } fn f() i64 { var b = B { flag:false }; b.flag += 1; return 0; }", "integer scalar destination"),
+            ("nested-let-compound", "struct A { row:Row } fn f() i64 { let a = A { row:Row {tag:0,count:0} }; a.row.tag += 1; return 0; }", "requires a var binding"),
         ):
             src = write(work, name, ROW + body + MAIN)
             assert diagnostic in run(CLI, "check", src, "--safe", code=1).stderr, name
