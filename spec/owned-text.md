@@ -145,4 +145,4 @@ does not release it. A return that transfers the owner to the caller
 empties the local owner before cleanup. Arm cleanup precedes outer
 function defers; nested arms release in reverse entry order. This is
 available in ordinary safe non-generic functions including `main`;
-C export bodies and functions returning `f64` are not supported.
+C export bodies and functions returning `f64` or `f32` are not supported.

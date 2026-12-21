@@ -16,7 +16,7 @@ fn make_bytes() i64 {
 Declare a named owner with `let name = owned_bytes()` or a nonnegative
 integer-literal maximum. In this first version declarations must be direct
 statements of a nongeneric ordinary safe function, before any registered
-`defer`. Functions returning `f64` cannot declare an owner in this version:
+`defer`. Functions returning `f64` or `f32` cannot declare an owner in this version:
 cleanup does not yet preserve a floating-point return. A new owner is empty
 and allocates nothing. Ordinary syntax cannot
 copy, reassign, pass by value, or directly inspect an owner. Returning a

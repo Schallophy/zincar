@@ -664,11 +664,18 @@ const IR_F64_FIRST = 32;
 const IR_F64_CMP = 36;
 fn ir_f64(op) { return op >= IR_F64_FIRST && op <= 43; }
 
+// Ordinary binary32 operations occupy a second disjoint registry.
+const IR_F32_FIRST = 44;
+const IR_F32_CMP = 48;
+fn ir_f32(op) { return op >= IR_F32_FIRST && op <= 57; }
+fn ir_float(op) { return ir_f64(op) || ir_f32(op); }
+
 // Shared source and raw IR capability. C transport remains separate.
 fn ordinary_f64(h) {
     let t = get64(h + 136);
     return !c_abi(h) && (t == 0 || t == 2 || (t == 3 && !get64(h + 160)));
 }
+fn ordinary_f32(h) { return ordinary_f64(h); }
 
 fn op_code(t, k) {
     if (tk_eq(t, k, "+", 1))  { return 1; }
@@ -689,8 +696,12 @@ fn op_code(t, k) {
     if (tk_eq(t, k, "!=", 2)) { return 16; }
     let uop = u64_op_code(t, k);
     if (uop != 0) { return uop; }
-    // The printer owns the f64 opcode registry. Keep reading and writing in sync.
+    // The printer owns the float opcode registries. Keep reading and writing in sync.
     for (var op = IR_F64_FIRST; ir_f64(op); op = op + 1) {
+        let spelling = op_text(op);
+        if (tk_eq(t, k, spelling, zcr_strlen(spelling))) { return op; }
+    }
+    for (var op = IR_F32_FIRST; ir_f32(op); op = op + 1) {
         let spelling = op_text(op);
         if (tk_eq(t, k, spelling, zcr_strlen(spelling))) { return op; }
     }
@@ -727,6 +738,20 @@ fn op_text(c) {
     if (c == 41) { return "f64.ne"; }
     if (c == 42) { return "f64.i64"; }
     if (c == 43) { return "f64.to_i64.in_range"; }
+    if (c == 44) { return "f32.add"; }
+    if (c == 45) { return "f32.sub"; }
+    if (c == 46) { return "f32.mul"; }
+    if (c == 47) { return "f32.div"; }
+    if (c == 48) { return "f32.lt"; }
+    if (c == 49) { return "f32.le"; }
+    if (c == 50) { return "f32.gt"; }
+    if (c == 51) { return "f32.ge"; }
+    if (c == 52) { return "f32.eq"; }
+    if (c == 53) { return "f32.ne"; }
+    if (c == 54) { return "f32.i64"; }
+    if (c == 55) { return "f32.to_i64.in_range"; }
+    if (c == 56) { return "f32.from_f64"; }
+    if (c == 57) { return "f64.from_f32"; }
     return "!=";
 }
 

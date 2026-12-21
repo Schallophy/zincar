@@ -299,7 +299,7 @@ def float_errors(work):
          b"original parameter of the exact type"),
         ('extern "C" fn c(x:f32) f32; export "C" fn z(x:f32) i64 { unsafe { let y = c(x); } return 0; }',
          b"requires direct C export return"),
-        ('fn ordinary(x:f32) i64 { return 0; } export "C" fn z() i64 { return 0; }', b"Unknown type"),
+        ('fn ordinary(x:f128) i64 { return 0; } export "C" fn z() i64 { return 0; }', b"Unknown type"),
         ('export "C" fn z(x:*f32) i64 { return 0; }', b"Unknown type"),
     ]
     for source, message in cases:

@@ -177,7 +177,7 @@ fn ll_w_transfer(g, t, x) {
         oo = ll_w_oones(t, x + 32, 0);
     } else if (k == 3) {
         let op = i_f1(x);
-        if (ir_f64(op)) {
+        if (ir_float(op)) {
             ko = 0; oo = 0 - 1;
         } else if (op >= 11 && op <= 16) {
             ko = 63; oo = 1;
@@ -354,7 +354,7 @@ fn ll_w_demand_inst(g, t, mx, x) {
         let d = i_dst(x);
         var bits = 0;
         if (d >= 0 && d <= mx) { bits = get64(t + d * 96 + 16); }
-        if (ir_f64(op)) {
+        if (ir_float(op)) {
             changed = ll_w_dreq(g, x + 32, 0, 64) | ll_w_dreq(g, x + 32, 1, 64);
             return changed;
         }
@@ -1300,7 +1300,7 @@ fn ll_scalar_prepare(g, f, mx) {
                         }
                     } else if (k == 3) {
                         let op = i_f1(x);
-                        if (!ir_f64(op) && op >= 1 && op <= 16 && op != 4 && op != 5) {
+                        if (!ir_float(op) && op >= 1 && op <= 16 && op != 4 && op != 5) {
                             if (ll_sp_const(t, x + 32, 0, g + 248) != 0 &&
                                 ll_sp_const(t, x + 32, 1, g + 256) != 0) {
                                 let ca = get64(g + 248);
@@ -1688,6 +1688,79 @@ fn ll_try_sext_outer(g, x) {
     return 1;
 }
 
+fn ll_f32_convert(g, x, op, va) {
+    let a = ll_new(g);
+    let b = ll_new(g);
+    if (op == 54) {
+        bo_num(g, "  %v", a); bo(g, " = sitofp i64 ");
+        ll_val(g, x + 32, 0, va); bo(g, " to float\n");
+        bo_num(g, "  %v", b); bo_num(g, " = bitcast float %v", a); bo(g, " to i32\n");
+        let z = ll_new(g);
+        bo_num(g, "  %v", z); bo_num(g, " = zext i32 %v", b); bo(g, " to i64\n");
+        ll_st(g, i_dst(x), z);
+        return 0;
+    }
+    if (op == 55) {
+        bo_num(g, "  %v", a); bo(g, " = trunc i64 ");
+        ll_val(g, x + 32, 0, va); bo(g, " to i32\n");
+        bo_num(g, "  %v", b); bo_num(g, " = bitcast i32 %v", a); bo(g, " to float\n");
+        let z = ll_new(g);
+        bo_num(g, "  %v", z); bo_num(g, " = fptosi float %v", b); bo(g, " to i64\n");
+        ll_st(g, i_dst(x), z);
+        return 0;
+    }
+    if (op == 56) {
+        bo_num(g, "  %v", a); bo(g, " = bitcast i64 ");
+        ll_val(g, x + 32, 0, va); bo(g, " to double\n");
+        bo_num(g, "  %v", b); bo_num(g, " = fptrunc double %v", a); bo(g, " to float\n");
+        let c = ll_new(g);
+        let z = ll_new(g);
+        bo_num(g, "  %v", c); bo_num(g, " = bitcast float %v", b); bo(g, " to i32\n");
+        bo_num(g, "  %v", z); bo_num(g, " = zext i32 %v", c); bo(g, " to i64\n");
+        ll_st(g, i_dst(x), z);
+        return 0;
+    }
+    bo_num(g, "  %v", a); bo(g, " = trunc i64 ");
+    ll_val(g, x + 32, 0, va); bo(g, " to i32\n");
+    bo_num(g, "  %v", b); bo_num(g, " = bitcast i32 %v", a); bo(g, " to float\n");
+    let c2 = ll_new(g);
+    let z2 = ll_new(g);
+    bo_num(g, "  %v", c2); bo_num(g, " = fpext float %v", b); bo(g, " to double\n");
+    bo_num(g, "  %v", z2); bo_num(g, " = bitcast double %v", c2); bo(g, " to i64\n");
+    ll_st(g, i_dst(x), z2);
+    return 0;
+}
+
+fn ll_f32(g, x, op, va, vb) {
+    if (op >= 54) { return ll_f32_convert(g, x, op, va); }
+    let ai = ll_new(g);
+    let a = ll_new(g);
+    let bi = ll_new(g);
+    let b = ll_new(g);
+    let r = ll_new(g);
+    bo_num(g, "  %v", ai); bo(g, " = trunc i64 ");
+    ll_val(g, x + 32, 0, va); bo(g, " to i32\n");
+    bo_num(g, "  %v", a); bo_num(g, " = bitcast i32 %v", ai); bo(g, " to float\n");
+    bo_num(g, "  %v", bi); bo(g, " = trunc i64 ");
+    ll_val(g, x + 32, 1, vb); bo(g, " to i32\n");
+    bo_num(g, "  %v", b); bo_num(g, " = bitcast i32 %v", bi); bo(g, " to float\n");
+    bo_num(g, "  %v", r); bo(g, " = ");
+    if (op < IR_F32_CMP) { bo(g, "f"); }
+    else { bo(g, tsel(op == 53, "fcmp u", "fcmp o")); }
+    bo(g, op_text(op) + 4);
+    bo_num(g, " float %v", a); bo_num(g, ", %v", b); bo(g, "\n");
+    let z = ll_new(g);
+    if (op < IR_F32_CMP) {
+        let rb = ll_new(g);
+        bo_num(g, "  %v", rb); bo_num(g, " = bitcast float %v", r); bo(g, " to i32\n");
+        bo_num(g, "  %v", z); bo_num(g, " = zext i32 %v", rb); bo(g, " to i64\n");
+    } else {
+        bo_num(g, "  %v", z); bo_num(g, " = zext i1 %v", r); bo(g, " to i64\n");
+    }
+    ll_st(g, i_dst(x), z);
+    return 0;
+}
+
 fn ll_inst(g, f, x) {
     let k = ik(x);
     if (k == 1) {                        // Const
@@ -1713,6 +1786,11 @@ fn ll_inst(g, f, x) {
             let fa = ll_op(g, x + 32, 0);
             let fb = ll_op(g, x + 32, 1);
             return ll_f64(g, x, op, fa, fb);
+        }
+        if (ir_f32(op)) {
+            let fa = ll_op(g, x + 32, 0);
+            let fb = ll_op(g, x + 32, 1);
+            return ll_f32(g, x, op, fa, fb);
         }
         if (op >= 11 && op <= 16) {
             if (ll_try_cmp_w(g, x, op) != 0) { return 0; }
