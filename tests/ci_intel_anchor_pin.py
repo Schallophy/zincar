@@ -478,6 +478,17 @@ class ScopeRoutingTests(unittest.TestCase):
         self.assertIn("bootstrap-critical PR", lines["pred_note_linux_x86_64"])
         self.assertIn("bootstrap-critical PR", lines["pred_note_windows_x86_64"])
 
+    def test_scope_discovers_for_unrelated_workflow_edit(self):
+        head, merge = self.merge(".github/workflows/translation.yml", "workflow edit\n")
+        searched = mock.Mock(return_value=({TARGET: {"revision": self.base}},
+                                           {TARGET: "verified"}))
+        text = self.invoke(self.base, head, merge, discover=searched)
+        searched.assert_called_once_with(self.base)
+        lines = dict(line.split("=", 1) for line in text.splitlines())
+        self.assertEqual(json.loads(lines["pred_linux_x86_64"]),
+                         {"revision": self.base})
+        self.assertEqual(lines["pred_note_linux_x86_64"], "verified")
+
     def test_scope_emits_exact_base_pins_and_notes_only_for_trusted_pr(self):
         head, merge = self.merge()
         run = run_doc(base=self.base)
