@@ -1,43 +1,12 @@
-// opt.zcr — Phase 1a: intra-block constant propagation + dead Const/Copy removal.
-//
-// Position: after `cc_front`, before the backend. It consumes and produces the same 13-instruction IR,
-// adds no instruction, knows no target, and does not change the frontend's direct lowering (spec/optimizer.md §2.2, §4).
-//
-// It does two things, both confined to one basic block:
-//
-//   * substitute constants already known in the block into later operands. The state is `tN -> immediate`;
-//     a Label / Jump / Branch / Ret invalidates it (a new block starts from scratch);
-//   * remove Const / Copy with a read count of 0, repeated until a fixed point.
-//
-//   * propagate intra-block copies `tD = copy tS` to later reads of `tD`, guarded by a per-name
-//     definition-version table so a redefinition of `tS` invalidates the alias.
-//
-//   * fold truncation masks (`a & mask`) that cannot clear anything, from a per-block
-//     possible-one table backed by a whole-function join so loop-carried values keep their
-//     known bits across block boundaries.
-//
-// **Not done**: cross-block constant propagation, CSE, cross-block alias tracking,
-// or moving memory accesses.
-//
-// ## Why state is invalidated by "tag" rather than by "definition"
-//
-// The table carries an epoch stamp: every block boundary crossing does `epoch + 1`, and a lookup whose
-// stamp differs counts as unknown. That is cheaper than "clear the whole table at every boundary" and
-// avoids the touched list overflowing in a huge basic block — an overflow is an out-of-bounds write, not
-// an error. Initial values are uniformly 0 and epochs start at 1, so dirty memory is never mistaken for a known constant.
-//
-// ## The boundary of the text parser
-//
-// The optimized result must survive a `zincar-ir` round trip and be feedable to `ir/interp.py`. The latter's
-// `load/store/br` accept only tN/pN: putting an immediate into the base of a load/store or the condition
-// of a br prints fine but does not parse back (spec/optimizer.md §5.2). So bases and conditions may
-// only have a tN replaced by another tN — and this phase's table holds only immediates, i.e. no change.
-//
-// ## Capacity
-//
-// The tables are allocated at a fixed size indexed by tN. The cap is `TMP_MAX` (the frontend guarantees
-// every function's temp number is below it), so a program that compiles cannot overflow here. Numbers above
-// the cap are skipped outright, **without an error** — the optimizer must not break a compilable program.
+// opt.zcr — Phase 1a: shared IR value simplification and dead-code cleanup.
+// Position: after cc_front,before the backend. Consumes and produces the same
+// 13-instruction IR,adds no instruction,and knows no target (spec/optimizer.md §2.2,§4).
+// Per function it iterates whole-function known-bits,intra-block constant/copy propagation,
+// algebraic/folding rules (constant,identity,mul-to-shift,comparison-negation,mask-chain),
+// bounded local CSE,dead Const/Copy removal and cross-block copy folding. Bases and branch
+// conditions only ever become tN/pN so `ir/interp.py` still parses the output.
+// Tables are fixed-size indexed by tN (< TMP_MAX); over-cap names are skipped,never errored.
+// Epoch stamps invalidate table entries at block boundaries without clearing the arrays.
 
 include "ir.zcr";
 
@@ -762,169 +731,76 @@ fn opt_rarg(ap, j, t, ct, vt, e) {
     return 0;
 }
 
-// Invert an integer relational operator (11..16: < <= > >= == !=).
-fn opt_inv_cmp(op) {
-    if (op == 11) { return 14; }
-    if (op == 12) { return 13; }
-    if (op == 13) { return 12; }
-    if (op == 14) { return 11; }
-    if (op == 15) { return 16; }
-    return 15;
+fn opt_bool(f){
+  var prev=0; var x=fn_head(f);
+  while (x!=0){
+    if (ik(x)==3 && prev!=0 && ik(prev)==3 && (i_f1(x)==15 || i_f1(x)==16)){
+      let op=i_f1(x);
+      let p=i_f1(prev); let pd=i_dst(prev);
+      if (vtag(x+32,1)==0 && vnum(x+32,1)==0 && opt_read_slot(x,0,pd)!=0 &&
+        p>=11 && p<=16 && opt_read_slot(prev,0,pd)==0 && opt_read_slot(prev,1,pd)==0){
+        var nop=p;
+        if (op==15){ nop=31-p; if (p<=14){ nop=25-p; } }
+        put64(x+16,nop); put64(x+32,get64(prev+32)); put64(x+40,get64(prev+40));
+        put64(x+48,get64(prev+48)); put64(x+56,get64(prev+56));
+      }
+    }
+    prev=x; x=i_next(x);
+  }
+  return 0;
 }
-
-// Adjacent comparison negation: `tY = tX == 0` (or != 0) where the previous
-// instruction is a relational comparison defining tX. Since a relational
-// result is already 0/1, the pair folds into one relational comparison with
-// the original operands (inverted for == 0). Chains collapse in one walk.
-fn opt_bool_fold(f) {
-    var prev = 0;
-    var x = fn_head(f);
-    while (x != 0) {
-        if (ik(x) == 3 && prev != 0 && ik(prev) == 3) {
-            let op = i_f1(x);
-            if (op == 15 || op == 16) {
-                var s = 0 - 1;
-                if (vtag(x + 32, 0) == 1 && vtag(x + 32, 1) == 0 && vnum(x + 32, 1) == 0) {
-                    s = 0;
-                } else if (vtag(x + 32, 0) == 0 && vnum(x + 32, 0) == 0 && vtag(x + 32, 1) == 1) {
-                    s = 1;
-                }
-                if (s >= 0) {
-                    let p = i_f1(prev);
-                    let pd = i_dst(prev);
-                    if (p >= 11 && p <= 16 && vnum(x + 32, s) == pd &&
-                        !(vtag(prev + 32, 0) == 1 && vnum(prev + 32, 0) == pd) &&
-                        !(vtag(prev + 32, 1) == 1 && vnum(prev + 32, 1) == pd)) {
-                        var nop = p;
-                        if (op == 15) { nop = opt_inv_cmp(p); }
-                        put64(x + 16, nop);
-                        put64(x + 32, get64(prev + 32));
-                        put64(x + 40, get64(prev + 40));
-                        put64(x + 48, get64(prev + 48));
-                        put64(x + 56, get64(prev + 56));
-                    }
-                }
-            }
+fn opt_mask(f){
+  var prev=0; var x=fn_head(f);
+  while (x!=0){
+    if (prev!=0 && ik(prev)==3 && i_f1(prev)==6 && ik(x)==3 && i_f1(x)==6 &&
+      vtag(x+32,1)==0 && vtag(x+32,0)==1 && vnum(x+32,0)==i_dst(prev) &&
+      vtag(prev+32,1)==0 && (vnum(prev+32,1)&vnum(x+32,1))==vnum(x+32,1)){
+      vset(x+32,0,vtag(prev+32,0),vnum(prev+32,0));
+    }
+    prev=x; x=i_next(x);
+  }
+  return 0;
+}
+fn opt_same(y,x){
+  return ik(y)==3 && i_f1(y)==i_f1(x) && vtag(y+32,0)==vtag(x+32,0) &&
+    vnum(y+32,0)==vnum(x+32,0) && vtag(y+32,1)==vtag(x+32,1) && vnum(y+32,1)==vnum(x+32,1);
+}
+fn opt_redef(y,x,od){
+  var z=i_next(y);
+  while (z!=0 && z!=x){
+    if (i_isdef(z)!=0){
+      let d=i_dst(z);
+      if (d==od || opt_read_slot(x,0,d)!=0 || opt_read_slot(x,1,d)!=0){ return 1; }
+    }
+    z=i_next(z);
+  }
+  return 0;
+}
+fn opt_cse(f){
+  let hist=alloc(32*8); var pos=0; var cnt=0; var x=fn_head(f);
+  while (x!=0){
+    let k=ik(x);
+    if (k==6 || k==7 || k==8 || k==10){ pos=0; cnt=0; }
+    else if (k==3){
+      let op=i_f1(x);
+      if (op>=1 && op<=16 && op!=4 && op!=5){
+        var hit=0-1; var t=1;
+        while (t<=cnt && hit < 0){
+          let y=get64(hist+(((pos-t)&31)*8));
+          if (opt_same(y,x)!=0){
+            let yd=i_dst(y);
+            if (opt_read_slot(x,0,yd)==0 && opt_read_slot(x,1,yd)==0 &&
+              opt_redef(y,x,yd)==0){ hit=yd; }
+          }
+          t=t+1;
         }
-        prev = x;
-        x = i_next(x);
+        if (hit>=0){ opt_to_copy(x,1,hit); }
+        else { put64(hist+((pos&31)*8),x); pos=pos+1; if (cnt < 32){ cnt=cnt+1; } }
+      }
     }
-    return 0;
-}
-
-// ---------------------------------------------------------------- Local CSE / mask chains
-
-// For `x = operand & immediate`, write [imm, tag, num, operand_slot] into out.
-fn opt_and_parts(x, out) {
-    if (ik(x) != 3 || i_f1(x) != 6) { return 0; }
-    if (vtag(x + 32, 0) == 0 && vtag(x + 32, 1) != 0) {
-        put64(out, vnum(x + 32, 0));
-        put64(out + 8, vtag(x + 32, 1));
-        put64(out + 16, vnum(x + 32, 1));
-        put64(out + 24, 1);
-        return 1;
-    }
-    if (vtag(x + 32, 1) == 0 && vtag(x + 32, 0) != 0) {
-        put64(out, vnum(x + 32, 1));
-        put64(out + 8, vtag(x + 32, 0));
-        put64(out + 16, vnum(x + 32, 0));
-        put64(out + 24, 0);
-        return 1;
-    }
-    return 0;
-}
-
-// Adjacent mask chain: `t = s & m1; u = t & m2` with `(m1 & m2) == m2`
-// rewrites the second operand to s: `(s & m1) & m2 == s & m2`.
-fn opt_mask_fold(f) {
-    let a = alloc(32);
-    let b = alloc(32);
-    var prev = 0;
-    var x = fn_head(f);
-    while (x != 0) {
-        if (prev != 0 && opt_and_parts(prev, b) != 0 && opt_and_parts(x, a) != 0) {
-            let sd = i_dst(prev);
-            if (get64(a + 8) == 1 && get64(a + 16) == sd &&
-                (get64(b) & get64(a)) == get64(a) &&
-                !(get64(b + 8) == 1 && get64(b + 16) == sd)) {
-                vset(x + 32, get64(a + 24), get64(b + 8), get64(b + 16));
-            }
-        }
-        prev = x;
-        x = i_next(x);
-    }
-    return 0;
-}
-
-fn opt_cse_pure(op) {
-    return op >= 1 && op <= 16 && op != 4 && op != 5;
-}
-
-fn opt_cse_same(y, x) {
-    if (ik(y) != 3 || i_f1(y) != i_f1(x)) { return 0; }
-    if (vtag(y + 32, 0) != vtag(x + 32, 0) || vnum(y + 32, 0) != vnum(x + 32, 0)) { return 0; }
-    if (vtag(y + 32, 1) != vtag(x + 32, 1) || vnum(y + 32, 1) != vnum(x + 32, 1)) { return 0; }
-    return 1;
-}
-
-// Follow-up check for a candidate match: between y (exclusive) and x (exclusive)
-// no definition may touch the candidate dst or an operand read by x.
-fn opt_cse_redefined(y, x, od) {
-    var z = i_next(y);
-    while (z != 0 && z != x) {
-        if (i_isdef(z) != 0) {
-            let d = i_dst(z);
-            if (d == od) { return 1; }
-            if (vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == d) { return 1; }
-            if (vtag(x + 32, 1) == 1 && vnum(x + 32, 1) == d) { return 1; }
-        }
-        z = i_next(z);
-    }
-    return 0;
-}
-
-// Bounded per-block common-subexpression elimination for pure Binops.
-// Remembers the last 32 pure Binop definitions since the block boundary and
-// rewrites an identical later expression to a Copy of the earlier destination
-// when neither the destination nor an operand has been redefined. The existing
-// copy propagation and DCE then remove the temporary copy.
-fn opt_cse(f) {
-    let hist = alloc(32 * 8);
-    var pos = 0;
-    var cnt = 0;
-    var x = fn_head(f);
-    while (x != 0) {
-        let k = ik(x);
-        if (k == 6 || k == 7 || k == 8 || k == 10) {
-            pos = 0;
-            cnt = 0;
-        } else if (k == 3 && opt_cse_pure(i_f1(x)) != 0) {
-            var hit = 0 - 1;
-            var t = 1;
-            while (t <= cnt && hit < 0) {
-                let y = get64(hist + (((pos - t) & 31) * 8));
-                if (opt_cse_same(y, x) != 0) {
-                    let yd = i_dst(y);
-                    var selfref = 0;
-                    if (vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == yd) { selfref = 1; }
-                    if (vtag(x + 32, 1) == 1 && vnum(x + 32, 1) == yd) { selfref = 1; }
-                    if (selfref == 0 && opt_cse_redefined(y, x, yd) == 0) {
-                        hit = yd;
-                    }
-                }
-                t = t + 1;
-            }
-            if (hit >= 0) {
-                opt_to_copy(x, 1, hit);
-            } else {
-                put64(hist + ((pos & 31) * 8), x);
-                pos = pos + 1;
-                if (cnt < 32) { cnt = cnt + 1; }
-            }
-        }
-        x = i_next(x);
-    }
-    return 0;
+    x=i_next(x);
+  }
+  return 0;
 }
 
 // ---------------------------------------------------------------- Propagation
@@ -1160,9 +1036,9 @@ fn opt_module(h) {
         // Epochs live in cc so opt_module keeps only `f` and `more` as live locals.
         var more = 1;
         while (more != 0) {
-            opt_bool_fold(f);
-            opt_mask_fold(f);
-            opt_cse(f);
+      opt_bool(f);
+      opt_mask(f);
+      opt_cse(f);
             opt_join(f, mc);             // whole-function possible-one fixed point
             put64(cc + 24, get64(cc + 24) + 1);
             opt_count(f, c, get64(cc + 24));

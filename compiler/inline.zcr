@@ -1,29 +1,20 @@
-// inline.zcr — Phase 3: single-basic-block leaf-function inlining.
-//
-// Position: after cc_front, before Phase 1a constant propagation. It copies only the 13
-// existing IR instructions, adds no new shape, and knows nothing of the target (spec/optimizer.md §6 Phase 3).
-//
-// Inline only callees that satisfy these conditions:
-//   * not main;
-//   * a single basic block: no Label / Jump / Branch;
-//   * a leaf: no Call / Syscall (a syscall is a side-effect boundary; not moved yet);
-//   * no Alloca (an alloc's lifetime is the function frame, and moving it into the caller changes address reuse);
-//   * exactly one Ret, and it is last;
-//   * non-Ret instructions <= INLINE_MAX_INST.
-//
-// Each caller gets an instruction budget for additions, and the module has a total budget too;
-// exceed either and skip outright — the optimizer must not break a compilable program (TMP_MAX / VAL_MAX / IR_TEXT_MAX).
-//
-// Argument mapping: the callee's pN is replaced directly by the call's argument value
-// (tag/num verbatim), no extra Copy is generated; the callee's tN is shifted into a fresh range in the caller.
+// inline.zcr — Phase 3: bounded leaf/CFG inlining.
+// Position: after cc_front,before Phase 1a optimization. It copies the 13 existing IR
+// instructions and adds no new shape (spec/optimizer.md §6 Phase 3).
+// The default pass inlines single-block leaves (no Label/Jump/Branch/Call/Syscall/Alloca,
+// one trailing Ret,<=INLINE_MAX_INST). The native extended pass also accepts bounded CFG
+// callees with loops,multiple returns and calls (no Alloca/Syscall/recursion),using fresh
+// labels,one exit label for every Ret,and loop/call-weighted costs. Caller and module
+// budgets keep growth bounded (TMP_MAX / VAL_MAX / IR_TEXT_MAX).
+// Arguments map pN directly to the call's argument value; callee tN shift to a fresh range.
 include "ir.zcr";
 
-const INLINE_MAX_INST = 24;          // per-callee cap for the single-block path
-const INLINE_CFG_MAX_INST = 384;     // per-callee cap for native CFG/loop inlining
-const INLINE_BUDGET = 160;           // max instructions added per caller
-const INLINE_NATIVE_BUDGET = 1024;    // native CFG/loop budget per caller
+const INLINE_MAX_INST=24;          // per-callee cap for the single-block path
+const IL_CFG_MAX=384;     // per-callee cap for native CFG/loop inlining
+const INLINE_BUDGET=160;           // max instructions added per caller
+const IL_NAT_CALL=1024;    // native CFG/loop budget per caller
 const INLINE_MODULE_BUDGET = 2048;   // max instructions added per module
-const INLINE_NATIVE_MODULE_BUDGET = 8192;
+const IL_NAT_TOTAL=8192;
 const INLINE_VAL_MAX = 8192;         // same value as backend's VAL_MAX
 
 fn il_alloc(h) {
@@ -49,29 +40,18 @@ fn il_map_slot(x, ap, base, s) {
     return 0;
 }
 
-fn il_map_args(h, c, ap, base) {
-    let na = i_nargs(c);
-    if (na <= 0) { return 0; }
-    let old = i_argp(c);
-    let np = halloc(h, na * 16);
-    var j = 0;
-    while (j < na) {
-        let tag = get64(old + j * 16);
-        let num = get64(old + j * 16 + 8);
-        if (tag == 1) {
-            put64(np + j * 16, 1);
-            put64(np + j * 16 + 8, num + base);
-        } else if (tag == 2 && ap != 0) {
-            put64(np + j * 16, get64(ap + num * 16));
-            put64(np + j * 16 + 8, get64(ap + num * 16 + 8));
-        } else {
-            put64(np + j * 16, tag);
-            put64(np + j * 16 + 8, num);
-        }
-        j = j + 1;
-    }
-    put64(c + 80, np);
-    return 0;
+fn il_args(h,c,ap,base){
+  let na=i_nargs(c);
+  if (na<=0){ return 0; }
+  let old=i_argp(c); let np=halloc(h,na*16); var j=0;
+  while (j < na){
+    let t=get64(old+j*16); let n=get64(old+j*16+8);
+    if (t==1){ put64(np+j*16,1); put64(np+j*16+8,n+base); }
+    else if (t==2 && ap!=0){ put64(np+j*16,get64(ap+n*16)); put64(np+j*16+8,get64(ap+n*16+8)); }
+    else { put64(np+j*16,t); put64(np+j*16+8,n); }
+    j=j+1;
+  }
+  put64(c+80,np); return 0;
 }
 
 // Copy one instruction and map its dst / three operand slots into the caller.
@@ -90,7 +70,7 @@ fn il_clone(h, src, base, ap) {
     il_map_slot(x, ap, base, 0);
     il_map_slot(x, ap, base, 1);
     il_map_slot(x, ap, base, 2);
-    il_map_args(h, x, ap, base);
+  il_args(h,x,ap,base);
     return x;
 }
 
@@ -117,17 +97,14 @@ fn il_tmp_max(f) {
             }
             s = s + 1;
         }
-        let k = ik(x);
-        if (k == 9 || k == 13) {
-            let ap = i_argp(x);
-            var j = 0;
-            while (j < i_nargs(x)) {
-                if (get64(ap + j * 16) == 1 && get64(ap + j * 16 + 8) > m) {
-                    m = get64(ap + j * 16 + 8);
-                }
-                j = j + 1;
-            }
-        }
+    let k=ik(x);
+    if (k==9 || k==13){
+      let ap=i_argp(x); var j=0;
+      while (j < i_nargs(x)){
+        if (get64(ap+j*16)==1 && get64(ap+j*16+8) > m){ m=get64(ap+j*16+8); }
+        j=j+1;
+      }
+    }
         x = i_next(x);
     }
     return m;
@@ -185,7 +162,7 @@ fn il_inlinable(f, cap) {
 // The single-block path above cannot move them; the CFG path below clones labels and
 // redirects every Ret through one exit label, preserving the single-block fast path.
 
-const IL_MAX_LABELS = 128;
+const IL_MAX_LABELS=128;
 
 fn il_has_label(f, name) {
     var x = fn_head(f);
@@ -251,35 +228,28 @@ fn il_seen_label(seen, n, name) {
     return 0;
 }
 
-// 1 when a function body contains a direct call to `name`.
-fn il_calls_fn(f, name) {
-    var x = fn_head(f);
-    while (x != 0) {
-        let k = ik(x);
-        if ((k == 9 || k == 13) && i_f1(x) == name) { return 1; }
-        x = i_next(x);
-    }
-    return 0;
+fn il_calls(f,name){
+  var x=fn_head(f);
+  while (x!=0){
+    let k=ik(x);
+    if ((k==9 || k==13) && i_f1(x)==name){ return 1; }
+    x=i_next(x);
+  }
+  return 0;
 }
 
-// A bounded CFG callee. In the old mode it may contain forward branches and
-// multiple returns but not loops, calls or allocas. The native extended mode
-// also accepts back edges (structured loops) and calls, with cost weights for
-// both; labels are always cloned to fresh names and every Ret exits to one
-// caller label, so break/continue/return stay correct.
-fn il_inlinable_cfg(f, cap, extended) {
+fn il_inlinable_cfg(f,cap,extended){
     if (zcr_strcmp(sdata(fn_name(f)), "main") == 0) { return 0; }
     let seen = alloc(IL_MAX_LABELS * 8);
     var x = fn_head(f);
     var n = 0;
     var nret = 0;
     var nlab = 0;
-    var nback = 0;
-    var ncall = 0;
+  var extra=0;
     while (x != 0) {
         let k = ik(x);
-        if (k == 11 || k == 13) { return 0; }
-        if (k == 9 && extended == 0) { return 0; }
+    if (k==11 || k==13){ return 0; }
+    if (k==9 && extended==0){ return 0; }
         if (k == 10) {
             nret = nret + 1;
         } else if (k == 6) {
@@ -289,27 +259,15 @@ fn il_inlinable_cfg(f, cap, extended) {
             nlab = nlab + 1;
             n = n + 1;
         } else if (k == 7) {
-            if (il_seen_label(seen, nlab, i_f1(x)) != 0) {
-                if (extended == 0) { return 0; }
-                nback = nback + 1;
-            }
+      if (il_seen_label(seen,nlab,i_f1(x))!=0){ if (extended==0){ return 0; } extra=extra+4; }
             n = n + 1;
         } else if (k == 8) {
-            if (il_seen_label(seen, nlab, i_f1(x)) != 0) {
-                if (extended == 0) { return 0; }
-                nback = nback + 1;
-            }
-            if (il_seen_label(seen, nlab, i_imm(x)) != 0) {
-                if (extended == 0) { return 0; }
-                nback = nback + 1;
-            }
+      if (il_seen_label(seen,nlab,i_f1(x))!=0){ if (extended==0){ return 0; } extra=extra+4; }
+      if (il_seen_label(seen,nlab,i_imm(x))!=0){ if (extended==0){ return 0; } extra=extra+4; }
             n = n + 1;
         } else if (k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 12) {
             n = n + 1;
-        } else if (k == 9) {
-            ncall = ncall + 1;
-            n = n + 1;
-        } else {
+    } else if (k==9){ extra=extra+8; n=n+1; } else {
             return 0;
         }
         if (n > cap) { return 0; }
@@ -323,7 +281,7 @@ fn il_inlinable_cfg(f, cap, extended) {
         if (k == 8 && il_seen_label(seen, nlab, i_imm(x)) == 0) { return 0; }
         x = i_next(x);
     }
-    return n + 2 * nret + 1 + 4 * nback + 8 * ncall;
+  return n+2*nret+1+extra;
 }
 
 // Prepare renamed labels for a multi-block inline: maps[0..] holds callee label
@@ -460,7 +418,7 @@ fn il_splice(f, prev, x, first, last, after) {
 }
 
 // Returns the number of instructions this function added.
-fn inline_func(h, f, limit, cap, extended) {
+fn inline_func(h,f,limit,cap,extended){
     var budget = limit;
     var next_temp = il_tmp_max(f) + 1;
     let lstate = alloc(8);
@@ -481,16 +439,14 @@ fn inline_func(h, f, limit, cap, extended) {
             x = after;
             continue;
         }
-        if (extended != 0 && (il_calls_fn(callee, fn_name(callee)) != 0 ||
-                              il_calls_fn(callee, fn_name(f)) != 0)) {
-            prev = x;
-            x = after;
-            continue;
-        }
+    if (extended!=0 && (il_calls(callee,fn_name(callee))!=0 ||
+               il_calls(callee,fn_name(f))!=0)){
+      prev=x; x=after; continue;
+    }
         let simple = il_inlinable(callee, cap);
         var cost = 0;
         if (simple != 0) { cost = il_count_inst(callee) + 1; }
-        else { cost = il_inlinable_cfg(callee, cap, extended); }
+    else { cost=il_inlinable_cfg(callee,cap,extended); }
         if (cost == 0 || cost > budget) {
             prev = x;
             x = after;
@@ -535,7 +491,7 @@ fn inline_module_cap(h, cap) {
     while (f != 0 && total < INLINE_MODULE_BUDGET) {
         var budget = INLINE_MODULE_BUDGET - total;
         if (budget > INLINE_BUDGET) { budget = INLINE_BUDGET; }
-        total = total + inline_func(h, f, budget, cap, 0);
+    total=total+inline_func(h,f,budget,cap,0);
         f = get64(f);
     }
     return 0;
@@ -545,17 +501,13 @@ fn inline_module(h) {
     return inline_module_cap(h, INLINE_MAX_INST);
 }
 
-// Native --opt extension: bounded CFG/loop-bearing and non-leaf callees, with
-// weighted loop/call cost and separate caller/module budgets. LLVM keeps the
-// smaller forward-only pass because its backend has its own inliner.
-fn inline_module_native(h) {
-    var total = 0;
-    var f = fns(h);
-    while (f != 0 && total < INLINE_NATIVE_MODULE_BUDGET) {
-        var budget = INLINE_NATIVE_MODULE_BUDGET - total;
-        if (budget > INLINE_NATIVE_BUDGET) { budget = INLINE_NATIVE_BUDGET; }
-        total = total + inline_func(h, f, budget, INLINE_CFG_MAX_INST, 1);
-        f = get64(f);
-    }
-    return 0;
+fn il_mod_ext(h){
+  var total=0; var f=fns(h);
+  while (f!=0 && total < IL_NAT_TOTAL){
+    var budget=IL_NAT_TOTAL-total;
+    if (budget > IL_NAT_CALL){ budget=IL_NAT_CALL; }
+    total=total+inline_func(h,f,budget,IL_CFG_MAX,1);
+    f=get64(f);
+  }
+  return 0;
 }
