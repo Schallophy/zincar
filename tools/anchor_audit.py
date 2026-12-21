@@ -51,14 +51,17 @@ def describe_anchor(root, name):
     if len(commits) != 1 or not commits[0].startswith(name.split("-", 1)[1]):
         raise ValueError(f"missing or mismatched source commit: {name}")
     directories = {p.relative_to(anchor).as_posix() for p in anchor.iterdir()}
-    if directories != {"PROVENANCE.md", "src"}:
-        raise ValueError(f"unexpected bootstrap anchor paths: {name}")
+    expected = {"PROVENANCE.md", "src"}
+    if directories != expected:
+        raise ValueError(f"unexpected bootstrap anchor paths in bootstrap/{name}: "
+                         f"{sorted(directories ^ expected)}")
     src = anchor / "src"
     if not src.is_dir() or src.resolve() != src:
         raise ValueError(f"expected regular bootstrap source directory: {name}")
     subdirs = {p.name for p in src.iterdir()}
     if subdirs not in ({"compiler", "rt"}, {"compiler", "rt", "lib"}, {"zincar", "rt"}):
-        raise ValueError(f"unexpected bootstrap source trees: {name}")
+        raise ValueError(f"unexpected bootstrap source trees in bootstrap/{name}/src: "
+                         f"{sorted(subdirs)}")
     files = [provenance]
     for path in src.rglob("*"):
         if path.resolve() != path:
