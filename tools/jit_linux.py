@@ -1,21 +1,15 @@
-"""Linux native single-file run using an anonymous, sealed ELF image."""
-import argparse
+"""Linux native single-file run using an anonymous, sealed ELF image.
+
+The launch path deliberately needs only small standard-library modules.  Heavy
+installer-only helpers (argparse, json, platform, pathlib, shutil, subprocess,
+tempfile) are imported lazily so `zincar run` does not pay their startup cost.
+"""
 import errno
 import fcntl
 import hashlib
-import json
 import os
-import platform
-from pathlib import Path
-import resource
-import runpy
-import shutil
-import signal
 import struct
-import subprocess
 import sys
-import tempfile
-from time import monotonic, sleep
 
 DEFAULT_TARGET = "linux-x86_64"
 ARM_TARGET = "linux-aarch64"
@@ -39,29 +33,53 @@ def tool_names(target):
     return TOOLS + ("mkexe",) if target == ARM_TARGET else TOOLS
 
 
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _zcr_names(folder):
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return []
+    return ["%s/%s" % (os.path.basename(folder), name)
+            for name in sorted(names) if name.endswith(".zcr")]
+
+
 def source_state(root, cache, target=DEFAULT_TARGET):
     if target not in ELF_TARGETS:
         raise ValueError("unsupported Linux JIT target: " + target)
-    root = Path(root)
-    hash_file = runpy.run_path(str(root / "tools/jit_tools.py"))["file_sha256"]
-    paths = [root / name for name in ("bin/zincar", "tools/jit_linux.py",
-                                     "lib/source.zcr", "lib/sha256.zcr")]
-    for folder in ("compiler", "rt"):
-        paths.extend(sorted((root / folder).glob("*.zcr")))
+    root = os.fspath(root)
+    cache = os.fspath(cache)
+    names = ["bin/zincar", "tools/jit_linux.py", "lib/source.zcr", "lib/sha256.zcr"]
+    names += _zcr_names(os.path.join(root, "compiler"))
+    names += _zcr_names(os.path.join(root, "rt"))
     if target == ARM_TARGET:
-        paths += [root / "tools/mkexe.zcr", root / "bootstrap.lock"]
-        paths += [p for p in sorted((root / "lib").glob("*.zcr")) if p not in paths]
+        names += ["tools/mkexe.zcr", "bootstrap.lock"]
+        names += [name for name in _zcr_names(os.path.join(root, "lib"))
+                  if name not in names]
     h = hashlib.sha256()
-    for path in paths:
-        h.update(path.relative_to(root).as_posix().encode() + b"\0")
-        h.update(bytes.fromhex(hash_file(path)))
+    for name in names:
+        h.update(name.encode("utf-8") + b"\0")
+        h.update(bytes.fromhex(_sha256_file(os.path.join(root, name))))
     return {
         "schema": 1, "target": target, "version": h.hexdigest(),
-        "tools": {name: hash_file(Path(cache) / name) for name in tool_names(target)},
+        "tools": {name: _sha256_file(os.path.join(cache, name))
+                  for name in tool_names(target)},
     }
 
+
 def write_manifest(root, cache, target=DEFAULT_TARGET):
-    cache = Path(cache)
+    import json
+    import tempfile
+    cache = os.fspath(cache)
     state = source_state(root, cache, target)
     fd, tmp = tempfile.mkstemp(prefix=".jit-linux-tools-", dir=cache)
     try:
@@ -70,7 +88,7 @@ def write_manifest(root, cache, target=DEFAULT_TARGET):
             dst.write("\n")
             dst.flush()
             os.fsync(dst.fileno())
-        os.replace(tmp, cache / MANIFEST)
+        os.replace(tmp, os.path.join(cache, MANIFEST))
     finally:
         try:
             os.unlink(tmp)
@@ -78,16 +96,141 @@ def write_manifest(root, cache, target=DEFAULT_TARGET):
             pass
 
 
+# Minimal JSON reader for the installed manifest.  Importing the standard json
+# module pulls in re and adds noticeable latency to every short `zincar run`;
+# unusual manifests fall back to json.loads below for full compatibility.
+def _parse_manifest_json(text):
+    n = len(text)
+
+    def skip(i):
+        while i < n and text[i] in " \t\r\n":
+            i += 1
+        return i
+
+    def read_string(i):
+        if i >= n or text[i] != '"':
+            raise ValueError("expected string")
+        out = []
+        i += 1
+        escapes = {'"': '"', "\\": "\\", "/": "/", "b": "\b",
+                   "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+        while i < n:
+            c = text[i]
+            if c == '"':
+                return "".join(out), i + 1
+            if c == "\\":
+                i += 1
+                if i >= n:
+                    raise ValueError("unterminated escape")
+                e = text[i]
+                if e in escapes:
+                    out.append(escapes[e])
+                    i += 1
+                elif e == "u":
+                    digits = text[i + 1:i + 5]
+                    if len(digits) != 4 or any(d not in "0123456789abcdefABCDEF" for d in digits):
+                        raise ValueError("invalid unicode escape")
+                    out.append(chr(int(digits, 16)))
+                    i += 5
+                else:
+                    raise ValueError("invalid escape")
+            elif ord(c) < 32:
+                raise ValueError("control character in string")
+            else:
+                out.append(c)
+                i += 1
+        raise ValueError("unterminated string")
+
+    def read_value(i):
+        i = skip(i)
+        if i >= n:
+            raise ValueError("missing value")
+        c = text[i]
+        if c == '"':
+            return read_string(i)
+        if c == "{":
+            obj = {}
+            i = skip(i + 1)
+            if i < n and text[i] == "}":
+                return obj, i + 1
+            while True:
+                i = skip(i)
+                key, i = read_string(i)
+                i = skip(i)
+                if i >= n or text[i] != ":":
+                    raise ValueError("expected colon")
+                value, i = read_value(i + 1)
+                obj[key] = value
+                i = skip(i)
+                if i < n and text[i] == ",":
+                    i += 1
+                    continue
+                if i < n and text[i] == "}":
+                    return obj, i + 1
+                raise ValueError("unterminated object")
+        if c == "[":
+            arr = []
+            i = skip(i + 1)
+            if i < n and text[i] == "]":
+                return arr, i + 1
+            while True:
+                value, i = read_value(i)
+                arr.append(value)
+                i = skip(i)
+                if i < n and text[i] == ",":
+                    i += 1
+                    continue
+                if i < n and text[i] == "]":
+                    return arr, i + 1
+                raise ValueError("unterminated array")
+        if text.startswith("true", i):
+            return True, i + 4
+        if text.startswith("false", i):
+            return False, i + 5
+        if text.startswith("null", i):
+            return None, i + 4
+        start = i
+        if text[i] == "-":
+            i += 1
+        if i >= n or text[i] < "0" or text[i] > "9":
+            raise ValueError("invalid value")
+        if text[i] == "0":
+            i += 1
+        else:
+            while i < n and "0" <= text[i] <= "9":
+                i += 1
+        if i < n and text[i] in ".eE":
+            raise ValueError("unsupported number")
+        return int(text[start:i]), i
+
+    value, i = read_value(0)
+    if skip(i) != n:
+        raise ValueError("trailing data")
+    return value
+
+
+def _load_manifest(path):
+    with open(path, "r", encoding="utf-8") as fh:
+        text = fh.read()
+    try:
+        return _parse_manifest_json(text)
+    except (ValueError, IndexError):
+        import json
+        return json.loads(text)
+
+
 def validate_installed(root, cache, target=DEFAULT_TARGET):
-    cache = Path(cache)
-    manifest = cache / MANIFEST
-    if not manifest.is_file() or any(not (cache / n).is_file() for n in tool_names(target)):
+    cache = os.fspath(cache)
+    manifest = os.path.join(cache, MANIFEST)
+    names = tool_names(target)
+    if not os.path.isfile(manifest) or any(
+            not os.path.isfile(os.path.join(cache, name)) for name in names):
         raise ValueError("installed JIT tools are missing")
-    if any(not os.access(cache / n, os.X_OK) for n in tool_names(target)):
+    if any(not os.access(os.path.join(cache, name), os.X_OK) for name in names):
         raise ValueError("installed JIT tools are not executable")
-    if json.loads(manifest.read_text(encoding="utf-8")) != source_state(root, cache, target):
+    if _load_manifest(manifest) != source_state(root, cache, target):
         raise ValueError("installed JIT tools have a version mismatch")
-    return tuple(str(cache / name) for name in tool_names(target))
+    return tuple(os.path.join(cache, name) for name in names)
 
 
 def memfd(name, mode):
@@ -133,6 +276,8 @@ def check_elf(fd, target=DEFAULT_TARGET):
 
 
 def stop_after_interrupt(pid):
+    import signal
+    from time import monotonic, sleep
     old = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         # SIGINT can be delivered to both processes while waitpid is
@@ -153,12 +298,36 @@ def stop_after_interrupt(pid):
         signal.signal(signal.SIGINT, old)
 
 
+def _wait_child(pid):
+    while True:
+        try:
+            _, status = os.waitpid(pid, 0)
+            return os.waitstatus_to_exitcode(status)
+        except InterruptedError:
+            continue
+        except KeyboardInterrupt:
+            stop_after_interrupt(pid)
+            raise
+
+
+def _run_tool(argv, stdin_fd=None, stdout_fd=None):
+    actions = []
+    if stdin_fd is not None:
+        actions.append((os.POSIX_SPAWN_DUP2, stdin_fd, 0))
+    if stdout_fd is not None:
+        actions.append((os.POSIX_SPAWN_DUP2, stdout_fd, 1))
+    pid = os.posix_spawn(argv[0], argv, os.environ, file_actions=actions)
+    return _wait_child(pid)
+
+
 def exec_image(image, argv):
     # Exec in a child, like the installed Darwin runner. The descriptor and
     # its executable mapping cannot be inherited by grandchildren as an fd.
+    import signal
     pid = os.fork()
     if pid == 0:
         try:
+            import resource
             resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
             for name in ("SIGPIPE", "SIGXFZ", "SIGXFSZ"):
                 sig = getattr(signal, name, None)
@@ -213,15 +382,15 @@ def run_single_file(root, cache, src, cwd, flags, prog_args, target=DEFAULT_TARG
     try:
         assembly = memfd("zincar-assembly", MFD_NOEXEC_SEAL)
         image = memfd("zincar-jit", MFD_EXEC)
-        rc = subprocess.run([compiler, src, "--target=" + target, "--emit=elf-asm",
-                             "--stdlib-root=" + str(Path(root) / "lib"), "--source-cwd=" + cwd,
-                             *flags], stdout=assembly).returncode
+        rc = _run_tool([compiler, src, "--target=" + target, "--emit=elf-asm",
+                        "--stdlib-root=" + os.path.join(os.fspath(root), "lib"),
+                        "--source-cwd=" + cwd, *flags], stdout_fd=assembly)
         if rc != 0:
             return rc if rc > 0 else 128 - rc
         seal(assembly)
         os.lseek(assembly, 0, os.SEEK_SET)
-        rc = subprocess.run([assembler, "--stdin", "--target=" + target],
-                            stdin=assembly, stdout=image).returncode
+        rc = _run_tool([assembler, "--stdin", "--target=" + target],
+                       stdin_fd=assembly, stdout_fd=image)
         if rc != 0:
             return rc if rc > 0 else 128 - rc
         os.close(assembly)
@@ -243,6 +412,11 @@ def run_single_file(root, cache, src, cwd, flags, prog_args, target=DEFAULT_TARG
 
 def install_cross(root, package):
     """Publish a fresh version-paired ARM checkout from a trusted cross-build."""
+    import json
+    import platform
+    import shutil
+    import tempfile
+    from pathlib import Path
     if (platform.system(), platform.machine()) != ("Linux", "aarch64"):
         raise ValueError("cross-package installation requires native Linux AArch64")
     root, package = Path(root), Path(package)
@@ -272,6 +446,8 @@ def install_cross(root, package):
 
 
 if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--install-cross", type=Path, required=True,
                         help="trusted same-source Linux AArch64 cross package")

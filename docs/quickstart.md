@@ -40,7 +40,8 @@ python3 tools/bootstrap.py --install
 ```
 
 On Apple Silicon macOS and Linux x86-64, `./bin/zincar run first.zcr` runs a single file through
-the installed native JIT without creating a cache or executable. Use
+the installed native JIT with optimization enabled by default, without creating a cache or
+executable. Use
 `./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
 display usage, use `./bin/zincar --help`. See [the installed JIT contract](jit-run.md).
 For a guide and reference that work offline, install the optional native

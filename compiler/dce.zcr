@@ -113,50 +113,37 @@ fn dce_func_insns(f) {
     return 0;
 }
 
-fn dce_module(h) {
-    // Clear the marks first and find the entry point. No main means do nothing (not a runnable program).
-    var mainf = 0;
+fn dce_build_table(h, table, mask) i64 {
     var f = fns(h);
-    while (f != 0) {
-        put64(f + 40, 0);
-        if (zcr_strcmp(sdata(fn_name(f)), "main") == 0) {
-            mainf = f;
-        }
-        f = get64(f);
-    }
-    if (mainf == 0) {
-        return 0;
-    }
-
-    let n = ir_fn_count(h);
-    let slots = fn_slot_count(n);
-    let mask = slots - 1;
-    let table = fn_meta_alloc(slots * 8);
-    zcr_memset(table, 0, slots * 8);
-    f = fns(h);
     while (f != 0) {
         let slot = dce_fn_slot(table, mask, fn_name(f));
         if (get64(slot) == 0) { put64(slot, f); }
         f = get64(f);
     }
+    return 0;
+}
 
-    let q = fn_meta_alloc(n * 8);
-    var qn = 0;
-    put64(mainf + 40, 1);
+// Walk calls from main with one byte mark per name-table slot. Marks live
+// beside the table: fn+40 holds the text-parameter flag consumed by inlining.
+fn dce_reach(table, mask, marks, mainf, q) i64 {
+    let main_slot = dce_fn_slot(table, mask, fn_name(mainf));
+    put8(marks + (main_slot - table) / 8, 1);
     put64(q, mainf);
-    qn = 1;
-
+    var qn = 1;
     var qi = 0;
     while (qi < qn) {
-        f = get64(q + qi * 8);
+        let f = get64(q + qi * 8);
         var x = fn_head(f);
         while (x != 0) {
             if (ik(x) == 9) {
-                let callee = get64(dce_fn_slot(table, mask, i_f1(x)));
-                if (callee != 0 && get64(callee + 40) == 0) {
-                    put64(callee + 40, 1);
-                    put64(q + qn * 8, callee);
-                    qn = qn + 1;
+                let slot = dce_fn_slot(table, mask, i_f1(x));
+                if (get64(slot) != 0) {
+                    let mi = (slot - table) / 8;
+                    if (get8(marks + mi) == 0) {
+                        put8(marks + mi, 1);
+                        put64(q + qn * 8, get64(slot));
+                        qn = qn + 1;
+                    }
                 }
             }
             if (x == fn_tail(f)) { break; }
@@ -164,17 +151,17 @@ fn dce_module(h) {
         }
         qi = qi + 1;
     }
+    return 0;
+}
 
-    fn_meta_free(q, n * 8);
-    fn_meta_free(table, slots * 8);
-
-    // Keep only the marked functions; rewire the fns chain and the tail.
+fn dce_filter(h, table, mask, marks) i64 {
     var prev = 0;
     var cur = fns(h);
     var newtail = 0;
     while (cur != 0) {
         let nx = get64(cur);
-        if (get64(cur + 40) != 0) {
+        let slot = dce_fn_slot(table, mask, fn_name(cur));
+        if (get8(marks + (slot - table) / 8) != 0) {
             if (prev == 0) {
                 set_fns(h, cur);
             } else {
@@ -189,6 +176,38 @@ fn dce_module(h) {
         put64(prev, 0);
     }
     set_fns_tail(h, newtail);
+    return 0;
+}
+
+fn dce_module(h) {
+    // Find the entry point first. No main means do nothing (not a runnable program).
+    var mainf = 0;
+    var f = fns(h);
+    while (f != 0) {
+        if (zcr_strcmp(sdata(fn_name(f)), "main") == 0) {
+            mainf = f;
+        }
+        f = get64(f);
+    }
+    if (mainf == 0) {
+        return 0;
+    }
+
+    let n = ir_fn_count(h);
+    let slots = fn_slot_count(n);
+    let mask = slots - 1;
+    let table = fn_meta_alloc(slots * 8);
+    zcr_memset(table, 0, slots * 8);
+    let marks = fn_meta_alloc(slots);
+    zcr_memset(marks, 0, slots);
+    dce_build_table(h, table, mask);
+    let q = fn_meta_alloc(n * 8);
+    dce_reach(table, mask, marks, mainf, q);
+    // Keep only the marked functions; rewire the fns chain and the tail.
+    dce_filter(h, table, mask, marks);
+    fn_meta_free(marks, slots);
+    fn_meta_free(q, n * 8);
+    fn_meta_free(table, slots * 8);
 
     // Intra-function dead temps (pure definitions with no use in the whole function).
     f = fns(h);

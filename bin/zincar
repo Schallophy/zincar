@@ -3,7 +3,7 @@
 #
 #     zincar <file.zcr> [-o out]
 #     zincar build [file] [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=llvm]
-#     zincar run   [file] [--opt] [--safe|--raw] -- [args...]   (single-file JIT, Linux x86-64 or macOS arm64)
+#     zincar run   [file] [--opt] [--safe|--raw] -- [args...]   (single-file JIT, optimized by default)
 #     zincar run --native [file] [--target=T] [--opt] [--safe|--raw] -- [args...]  (legacy native build+exec)
 #     zincar check [file] [--target=T] [--safe|--raw]
 #     zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust] [--keep-scratch]
@@ -16,17 +16,9 @@
 # The manifest is line-based and recognizes name / entry / opt / target / out plus
 # repeated module = PATH entries for explicitly listed local module sources.
 
-import hashlib
 import os
-import shutil
-import re
-import signal
-import stat
-import subprocess
 import sys
-import tempfile
 from time import perf_counter, time
-from pathlib import Path
 
 sys.dont_write_bytecode = True
 
@@ -59,7 +51,7 @@ def usage(success=False):
     stream.write(
         "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=native|llvm]\n"
-        "       zincar run <file.zcr> [--opt] [--safe|--raw] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; writes no cache)\n"
+        "       zincar run <file.zcr> [--opt] [--safe|--raw] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; optimized by default, writes no cache)\n"
         "       zincar run --native [file] [--target=T] [--opt] [--safe|--raw] -- [args...]     (legacy native build + exec)\n"
         "       zincar check [file] [--target=T] [--safe|--raw]\n"
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
@@ -104,6 +96,7 @@ def wine_runner():
     binary is not on PATH. An explicit WINE=... wins; otherwise use PATH, then the
     standard CrossOver locations.
     """
+    import shutil
     explicit = os.environ.get("WINE")
     if explicit:
         return explicit
@@ -122,6 +115,8 @@ def wine_runner():
 
 
 def python_for_seed():
+    import shutil
+    import subprocess
     explicit = os.environ.get("PY")
     if explicit:
         return shutil.which(explicit) or explicit
@@ -164,6 +159,7 @@ def stale(product, sources, suffixes=None):
 
 def run(args, stdout=None, cwd=None):
     """Run a command, letting stderr through; return the exit status."""
+    import subprocess
     return subprocess.run(args, stdout=stdout, cwd=cwd).returncode
 
 
@@ -237,6 +233,7 @@ class Tools:
     def historical_asm(self, src):
         if self.target != "macos-aarch64":
             return src
+        import subprocess
         return subprocess.check_output([
             self.py, os.path.join(ROOT, "asm0", "arm64_bridge.py"),
             src, os.path.join(CACHE, "arm64-bridge")], text=True).rstrip("\n")
@@ -336,6 +333,7 @@ class Tools:
     def ensure_seed(self):
         if not self.seed_stale():
             return
+        import subprocess
         start = perf_counter()
         os.makedirs(CACHE, exist_ok=True)
         for src, final in (("seed/main.zcr", self.seed1), ("seed/as.zcr", self.seedas)):
@@ -463,6 +461,7 @@ class Tools:
         return tool_policy()["live_as_module_args"](absolute=True)
 
     def live_main_marker(self, module_args):
+        import hashlib
         h = hashlib.sha256()
         for arg in module_args:
             h.update(os.fsencode(os.path.relpath(arg[16:], ROOT)) + b"\0")
@@ -589,6 +588,7 @@ class Tools:
         self.set_live_main_origin(self.c1, "opt:" + self.get_origin(self.base), module_args)
 
     def ensure_mkexe(self):
+        import tempfile
         if self.target == "linux-aarch64":
             # ensure_tools authenticated the complete cross-installed set.
             return os.path.join(CACHE, "mkexe")
@@ -609,6 +609,9 @@ class Tools:
         return product
 
     def native_build(self, src, out, target, flags):
+        import shutil
+        import subprocess
+        import tempfile
         driver = self.ensure_mkexe()
         args = [driver, self.c1, self.asm, target, src]
         if out != "-":
@@ -662,6 +665,8 @@ class Tools:
         Store it with the other cached test artifacts."""
         if os.uname().sysname != "Darwin" or os.uname().machine != "arm64":
             return None
+        import shutil
+        import subprocess
         src = os.path.join(ROOT, "tests/lib/runmacho.c")
         out = os.path.join(ROOT, ".cache/zincar-tests/runmacho")
         if os.path.exists(out) and os.path.getmtime(out) >= os.path.getmtime(src):
@@ -747,6 +752,8 @@ def manifest_load(path):
 
 
 def stamp_hash():
+    import hashlib
+    import subprocess
     h = hashlib.sha256()
     roots = ["seed", "compiler", "cc", "asm0", "ir", "limits", "rt", "lib",
              "tests", "tools", "bench", "experiments/bench", "experiments/real-project"]
@@ -797,8 +804,7 @@ def stamp_hash():
 
 
 _STALE_SCRATCH_FALLBACK_SECONDS = 24 * 60 * 60
-_STALE_SCRATCH_NAME = re.compile(
-    r"^(zcr-run|zincar-bootstrap|zcr-baseline)-([1-9][0-9]*)(?:-[1-9][0-9]*)?$")
+_STALE_SCRATCH_PATTERN = r"^(zcr-run|zincar-bootstrap|zcr-baseline)-([1-9][0-9]*)(?:-[1-9][0-9]*)?$"
 
 
 def _pid_is_alive(pid):
@@ -827,6 +833,10 @@ def sweep_stale_test_scratch():
     """
     if os.environ.get("ZINCAR_NO_SCRATCH_SWEEP") == "1" or os.name != "posix":
         return 0
+    import re
+    import shutil
+    import stat
+    pattern = re.compile(_STALE_SCRATCH_PATTERN)
     try:
         uid = os.getuid()
         own_pid = os.getpid()
@@ -835,7 +845,7 @@ def sweep_stale_test_scratch():
         return 0
     removed = 0
     for name in names:
-        match = _STALE_SCRATCH_NAME.match(name)
+        match = pattern.match(name)
         if not match:
             continue
         pid = int(match.group(2))
@@ -910,6 +920,7 @@ def parse_test_args(args):
 
 
 def run_test(args, bootstrap="auto"):
+    import subprocess
     tgt = host_target()
     if not tgt:
         sys.stderr.write("zincar: cannot detect --target from the host (%s/%s); specify it explicitly\n"
@@ -973,6 +984,8 @@ def stdlib_arg():
 
 
 def llvm_build(tools, src, out, target, opt, llvm_o, flags):
+    import shutil
+    import subprocess
     ll = os.path.join(CACHE, "tmp.%d.ll" % os.getpid())
     with open(ll, "wb") as fh:
         rc = run([tools.c1, src, "--backend=llvm", "--target=" + target, "--source-cwd=" + os.getcwd(), stdlib_arg()] + flags, stdout=fh)
@@ -1012,6 +1025,9 @@ def llvm_build(tools, src, out, target, opt, llvm_o, flags):
 
 
 def llvm_run(tools, src, out, target, opt, llvm_o, flags, prog_args):
+    import signal
+    import subprocess
+    import tempfile
     # This backend always rebuilds. Never publish into the native mkexe cache:
     # concurrent native and LLVM runs must not execute one another's images.
     with tempfile.TemporaryDirectory(prefix=".llvm-run-", dir=os.path.dirname(out)) as work:
@@ -1096,9 +1112,14 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
             sys.stderr.write("zincar: single-file JIT run does not support --stack=auto; "
                              "use zincar run --native --stack=auto for automatic stack sizing\n")
             return 2
-        import runpy
-        linux_jit = runpy.run_path(os.path.join(ROOT, "tools/jit_linux.py"))
+        tool = os.path.join(ROOT, "tools/jit_linux.py")
+        with open(tool, "r", encoding="utf-8") as fh:
+            code = compile(fh.read(), tool, "exec")
+        linux_jit = {"__name__": "zincar_jit_linux", "__file__": tool}
+        exec(code, linux_jit)
         return linux_jit["run_single_file"](ROOT, CACHE, src, os.getcwd(), flags, prog_args, target=host)
+    import signal
+    import subprocess
     jt = jit_tools()
     if host == "macos-x86_64":
         if stack == "auto":
@@ -1141,6 +1162,9 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
 
 
 def windows_arm64_aot(cmd, src, out, safe, opt, bootstrap):
+    import subprocess
+    import tempfile
+    from pathlib import Path
     host = "" if os.name == "nt" else host_target()
     if not host:
         sys.stderr.write("zincar: Windows ARM64 AOT requires an existing supported host compiler\n")
@@ -1262,10 +1286,12 @@ def main(argv):
                 sys.stderr.write("zincar: --stack may be specified only once\n")
                 sys.exit(2)
             stack = a.split("=", 1)[1]
-            if stack not in ("compiler", "auto") and (not re.fullmatch(r"[1-9][0-9]{0,3}MiB", stack)
-                                        or int(stack[:-3]) > 1024):
-                sys.stderr.write("zincar: --stack expects 1MiB..1024MiB, compiler or auto\n")
-                sys.exit(2)
+            if stack not in ("compiler", "auto"):
+                digits = stack[:-3] if stack.endswith("MiB") else ""
+                if (not digits or len(digits) > 4 or digits[0] not in "123456789"
+                        or any(c not in "0123456789" for c in digits) or int(digits) > 1024):
+                    sys.stderr.write("zincar: --stack expects 1MiB..1024MiB, compiler or auto\n")
+                    sys.exit(2)
         elif a.startswith("--llvm-O="):
             llvm_o = a.split("=", 1)[1]
             if llvm_o not in ("0", "1", "2", "3", "s", "z"):
@@ -1304,6 +1330,7 @@ def main(argv):
         sys.exit(2)
     explicit_src = bool(src)
     if cmd == "run" and not native_run:
+        opt = True
         if out or llvm_o or bootstrap_explicit:
             sys.stderr.write("zincar: -o, --llvm-O and --bootstrap select build behavior and are not "
                              "supported by single-file JIT run; use zincar build or run --native\n")
@@ -1446,6 +1473,7 @@ def main(argv):
         sys.exit(run([tools.c1, src, "--target=" + target, "--stack-report", source_cwd, stdlib_arg()] + flags))
 
     if cmd == "check":
+        import subprocess
         tools.ensure_tools()
         rc = run([tools.c1, src, "--emit=ir", "--target=" + target, source_cwd, stdlib_arg()] + flags, stdout=subprocess.DEVNULL)
         sys.exit(rc)
