@@ -45,7 +45,7 @@ INTEL_PROTECTED_LIVE = frozenset({
 # Any PR that can change the frozen-source recipe, chain replay, policy gates,
 # or the CI/provenance machinery itself must run the complete cold proof.
 COLD_PREFIXES = (
-    b".github/workflows/", b"bootstrap/", b"seed/", b"cc/", b"asm0/",
+    b"bootstrap/", b"seed/", b"cc/", b"asm0/",
     b"rt/", b"ir/", b"limits/",
 )
 COLD_PATH_PREFIXES = (
@@ -53,6 +53,10 @@ COLD_PATH_PREFIXES = (
     b"tests/anchor", b"tests/ci_", b"tests/windows_install",
 )
 COLD_PATHS = frozenset({
+    # Only the native CI workflow and the trusted predecessor producer are in
+    # the fast-path trust boundary. Other workflow edits still select all four
+    # native checks through the unclassified-path rule, but may use fast mode.
+    b".github/workflows/ci.yml", b".github/workflows/trusted-anchor.yml",
     b"bootstrap.lock", b"bin/zincar", b"zincarc", b"bin/zincar.cmd",
     b"compiler/limits.zcr", b"examples/hello.zcr", b"tools/tool_policy.py",
     b"tools/windows_cold.py", b"tools/windows_bridge.cas",

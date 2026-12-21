@@ -1,12 +1,14 @@
 """Exercise CI routing through the real CLI and real Git merge trees."""
 from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 CLASSIFIER = Path(__file__).resolve().parents[1] / "tools/ci_platforms.py"
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml"
 ALL = {"linux", "macos_arm64", "macos_x64", "windows"}
 LINUX = "tests/jit_linux.py"
 MACOS = "tests/macho_asm_compat.py"
@@ -228,7 +230,8 @@ class Routing(unittest.TestCase):
         self.assertIn("normal PR", self.cold_reason)
 
     def test_bootstrap_critical_paths_require_cold_proof(self):
-        for path in (".github/workflows/ci.yml", "bootstrap.lock", "bootstrap/x/PROVENANCE.md",
+        for path in (".github/workflows/ci.yml", ".github/workflows/trusted-anchor.yml",
+                     "bootstrap.lock", "bootstrap/x/PROVENANCE.md",
                      "seed/main.zcr", "cc/front/lexer.py", "asm0/lexer.py", "rt/zcr.zcr",
                      "ir/parser.py", "limits/parser.py", "compiler/limits.zcr",
                      "examples/hello.zcr", "bin/zincar", "zincarc", "tools/bootstrap.py",
@@ -246,6 +249,44 @@ class Routing(unittest.TestCase):
                 self.route(*self.merge())
                 self.assertEqual(self.cold, "run")
                 self.assertIn("bootstrap-critical path", self.cold_reason)
+
+    def test_unrelated_workflows_select_all_but_do_not_force_cold_proof(self):
+        for path in (".github/workflows/translation.yml",
+                     ".github/workflows/intel-cross-aot.yml"):
+            with self.subTest(path=path):
+                self.write("compiler/backend_windows.zcr", "edit")
+                self.write(path, "unrelated workflow edit")
+                self.assertEqual(self.route(*self.merge())[0], ALL)
+                self.assertEqual(self.cold, "skip")
+                self.assertIn("normal PR", self.cold_reason)
+
+    def test_stale_event_base_requires_normalized_main_merge_parent(self):
+        # Main advanced with a bootstrap-critical workflow change after the PR
+        # branch forked. The event base.sha stays stale, but the merge ref is
+        # built on the newer main commit.
+        self.write(".github/workflows/ci.yml", "newer main workflow")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "newer main")
+        newer_main = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "topic", self.base)
+        self.write(LINUX, "edit")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "candidate")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-b", "merged", newer_main)
+        self.git("merge", "--no-ff", "-q", "-m", "PR merge", "topic")
+        merge = self.git("rev-parse", "HEAD")
+        # The stale event base itself still fails closed when directly checked.
+        self.git("checkout", "--detach", "-q", self.base)
+        platforms, error = self.route(head, merge, expected_base=self.base)
+        self.assertEqual(platforms, ALL)
+        self.assertIn("unverified PR diff", error)
+        self.assertEqual(self.cold, "run")
+        # Using the exact verified merge parent narrows to the PR's own diff.
+        self.git("checkout", "--detach", "-q", newer_main)
+        self.assertEqual(self.route(head, merge, expected_base=newer_main)[0], {"linux"})
+        self.assertEqual(self.cold, "skip")
+        self.assertIn("normal PR", self.cold_reason)
 
     def test_non_pr_unverified_and_forced_requests_run_cold_proof(self):
         self.write("compiler/backend_windows.zcr", "edit")
@@ -274,6 +315,204 @@ class Routing(unittest.TestCase):
                          ("fetch", "--quiet", "--depth=1", "origin", "refs/pull/1/merge")):
                 subprocess.run(["git", *args], cwd=dest, check=True, timeout=30)
             self.assertEqual(self.route(head, merge, cwd=dest)[0], {"linux"})
+
+
+def workflow_step_script(name):
+    lines = WORKFLOW.read_text(encoding="utf-8").splitlines()
+    marker = f"- name: {name}"
+    start = next(i for i, line in enumerate(lines) if line.strip() == marker)
+    run = next(i for i in range(start + 1, len(lines))
+               if lines[i].strip() == "run: |")
+    indent = len(lines[run]) - len(lines[run].lstrip())
+    block = []
+    for line in lines[run + 1:]:
+        stripped = line.lstrip()
+        if stripped and len(line) - len(stripped) <= indent:
+            break
+        block.append(line)
+    margin = min(len(line) - len(line.lstrip()) for line in block if line.strip())
+    return "\n".join(line[margin:] if line.strip() else "" for line in block)
+
+
+@unittest.skipUnless(sys.platform.startswith(("linux", "darwin")),
+                     "POSIX bash workflow route step")
+class WorkflowRouting(unittest.TestCase):
+    def setUp(self):
+        work = TemporaryDirectory(prefix="zincar-ci-workflow-")
+        self.addCleanup(work.cleanup)
+        self.scratch = Path(work.name)
+        self.root = self.scratch / "origin"
+        self.root.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.name", "CI boundary fixture")
+        self.git("config", "user.email", "ci-fixture@example.invalid")
+        self.git("config", "uploadpack.allowReachableSHA1InWant", "true")
+        source = Path(__file__).resolve().parents[1]
+        for name in ("ci_platforms.py", "ci_intel_anchor_pin.py", "ci_anchor_bundle.py",
+                     "anchor_artifact.py", "anchor_audit.py", "bootstrap.py",
+                     "ci-intel-anchor.json"):
+            dest = self.root / "tools" / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source / "tools" / name, dest)
+        for path, data in ((LINUX, "linux"), (MACOS, "macos"),
+                           ("compiler/backend_windows.zcr", "shared backend"),
+                           (".github/workflows/ci.yml", "workflow"),
+                           (".github/workflows/trusted-anchor.yml", "anchor")):
+            self.write(path, data)
+        self.git("add", "--all")
+        self.git("commit", "-qm", "base")
+        self.base = self.git("rev-parse", "HEAD")
+        self.dest = self.scratch / "routing"
+        subprocess.run(["git", "clone", "--quiet", "--no-checkout", "--depth=1",
+                        self.root.resolve().as_uri(), self.dest], check=True, timeout=30)
+        sparse = ("tools/ci_platforms.py\n"
+                  "tools/ci_intel_anchor_pin.py\n"
+                  "tools/ci_anchor_bundle.py\n"
+                  "tools/anchor_artifact.py\n"
+                  "tools/anchor_audit.py\n"
+                  "tools/bootstrap.py\n"
+                  "tools/ci-intel-anchor.json\n")
+        (self.dest / ".git/info/sparse-checkout").write_text(sparse, encoding="ascii")
+        self.git("-C", str(self.dest), "config", "core.sparseCheckout", "true")
+        self.git("-C", str(self.dest), "checkout", "--quiet", "--detach", self.base)
+        self.bin_dir = self.scratch / "bin"
+        self.bin_dir.mkdir()
+        fake = self.bin_dir / "gh"
+        fake.write_text(
+            '#!/bin/sh\n'
+            'case "$2" in\n'
+            '  */compare/*) printf \'%s\\n\' "${FAKE_GH_COMPARE:-}" ;;\n'
+            '  */workflows/trusted-anchor.yml/runs*) printf \'{"workflow_runs":[]}\\n\' ;;\n'
+            '  *) printf \'{}\\n\' ;;\n'
+            'esac\n', encoding="ascii")
+        fake.chmod(0o755)
+        self.script = workflow_step_script(
+            "Compare the exact PR merge tree and resolve exact-base predecessors")
+
+    def git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, check=True, capture_output=True,
+                              text=True, timeout=30).stdout.strip()
+
+    def write(self, name, data):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data, encoding="utf-8")
+
+    def stale_merge(self, number):
+        self.git("checkout", "-q", "-B", "newer-main", self.base)
+        self.write(".github/workflows/ci.yml", "newer main workflow")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "newer main")
+        newer_main = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "topic", self.base)
+        self.write(LINUX, "edit")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "candidate")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "--detach", newer_main)
+        self.git("merge", "--no-ff", "-q", "-m", "PR merge", "topic")
+        merge = self.git("rev-parse", "HEAD")
+        self.git("update-ref", f"refs/pull/{number}/merge", merge)
+        self.git("checkout", "-q", "--detach", self.base)
+        return newer_main, head, merge
+
+    def run_route(self, number, pr_base, head, merge, compare):
+        self.git("-C", str(self.dest), "checkout", "--quiet", "--detach", self.base)
+        output = self.scratch / f"outputs-{number}"
+        if output.exists():
+            output.unlink()
+        env = {
+            **os.environ,
+            "PATH": str(self.bin_dir) + os.pathsep + os.environ.get("PATH", ""),
+            "GH_TOKEN": "fixture",
+            "GITHUB_REPOSITORY_ID": "1500105818",
+            "GITHUB_REPOSITORY": "Schallophy/zincar",
+            "PR_NUMBER": str(number),
+            "PR_BASE": pr_base,
+            "CI_PR_BASE_REF": "main",
+            "CI_PR_BASE_REPO_ID": "1500105818",
+            "PR_HEAD": head,
+            "PR_MERGE": merge,
+            "GITHUB_OUTPUT": str(output),
+            "GITHUB_STEP_SUMMARY": str(self.scratch / f"summary-{number}"),
+            "FAKE_GH_COMPARE": compare,
+        }
+        proc = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", self.script],
+            cwd=self.dest, env=env, capture_output=True, text=True, timeout=60)
+        values = {}
+        if output.exists():
+            values = dict(line.split("=", 1)
+                          for line in output.read_text(encoding="ascii").splitlines()
+                          if "=" in line)
+        return proc, values
+
+    def test_stale_event_base_normalizes_to_verified_main_merge_parent(self):
+        newer_main, head, merge = self.stale_merge(7)
+        proc, values = self.run_route(7, self.base, head, merge, "ahead")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(values["base_sha"], newer_main)
+        self.assertEqual(values["linux"], "run")
+        for name in ("macos_arm64", "macos_x64", "windows"):
+            self.assertEqual(values[name], "skip")
+        self.assertEqual(values["cold"], "skip")
+        self.assertIn("normal PR", values["cold_reason"])
+        self.assertEqual(self.git("-C", str(self.dest), "rev-parse", "HEAD"), newer_main)
+        self.assertIn("Using trusted main base", proc.stdout)
+        summary = self.scratch / "summary-7"
+        report = workflow_step_script("Report scheduled and skipped native checks")
+        report_env = {
+            **os.environ, "GITHUB_STEP_SUMMARY": str(summary),
+            "ROUTE_OUTCOME": "success",
+            "LINUX": values["linux"],
+            "MACOS_ARM64": values["macos_arm64"],
+            "MACOS_X64": values["macos_x64"],
+            "WINDOWS": values["windows"],
+            "COLD": values["cold"],
+            "COLD_REASON": values["cold_reason"],
+            "BASE_SHA": values["base_sha"],
+            "BASE_NOTE": values["base_note"],
+        }
+        reported = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", report],
+            cwd=self.dest, env=report_env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(reported.returncode, 0, reported.stdout + reported.stderr)
+        summary_text = summary.read_text(encoding="utf-8")
+        self.assertIn(f"Exact PR merge base: `{newer_main}`", summary_text)
+        self.assertIn("Skipped (not run)", summary_text)
+
+    def test_unverified_merge_parent_falls_back_cold(self):
+        newer_main, head, merge = self.stale_merge(8)
+        proc, values = self.run_route(8, self.base, head, merge, "")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(values["base_sha"], "")
+        self.assertEqual(values["cold"], "run")
+        self.assertEqual(values["intel_install"], "source")
+        for name in ("linux", "macos_arm64", "macos_x64", "windows"):
+            self.assertEqual(values[name], "run")
+        self.assertEqual(self.git("-C", str(self.dest), "rev-parse", "HEAD"), self.base)
+        self.assertIn("not verified on main", proc.stdout)
+
+    def test_matching_event_base_keeps_base_without_compare_api(self):
+        self.git("checkout", "-q", "-B", "topic", self.base)
+        self.write(MACOS, "edit")
+        self.git("add", "--all")
+        self.git("commit", "-qm", "candidate")
+        head = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "--detach", self.base)
+        self.git("merge", "--no-ff", "-q", "-m", "PR merge", "topic")
+        merge = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/pull/9/merge", merge)
+        self.git("checkout", "-q", "--detach", self.base)
+        proc, values = self.run_route(9, self.base, head, merge, "")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(values["base_sha"], self.base)
+        self.assertEqual(values["macos_arm64"], "run")
+        self.assertEqual(values["macos_x64"], "run")
+        self.assertEqual(values["linux"], "skip")
+        self.assertEqual(values["windows"], "skip")
+        self.assertEqual(values["cold"], "skip")
+        self.assertEqual(self.git("-C", str(self.dest), "rev-parse", "HEAD"), self.base)
 
 
 if __name__ == "__main__":

@@ -41,6 +41,8 @@ jobs:
       intel_install: ${{ steps.route.outputs.intel_install }}
       cold: ${{ steps.route.outputs.cold }}
       cold_reason: ${{ steps.route.outputs.cold_reason }}
+      base_sha: ${{ steps.route.outputs.base_sha }}
+      base_note: ${{ steps.route.outputs.base_note }}
       pred_linux_x86_64: ${{ steps.route.outputs.pred_linux_x86_64 }}
       pred_note_linux_x86_64: ${{ steps.route.outputs.pred_note_linux_x86_64 }}
       pred_macos_aarch64: ${{ steps.route.outputs.pred_macos_aarch64 }}
@@ -73,6 +75,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           CI_PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -89,6 +92,8 @@ jobs:
             echo 'intel_install=source' >> "$GITHUB_OUTPUT"
             echo 'cold=run' >> "$GITHUB_OUTPUT"
             echo 'cold_reason=PR routing unavailable' >> "$GITHUB_OUTPUT"
+            echo 'base_sha=' >> "$GITHUB_OUTPUT"
+            echo 'base_note=' >> "$GITHUB_OUTPUT"
           }
           if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || [[ ! -f tools/ci_platforms.py ]]; then
             fallback
@@ -102,10 +107,66 @@ jobs:
             fallback
             exit 0
           fi
-          python3 -I -B tools/ci_platforms.py --event pull_request --base "$PR_BASE" \
+          # GitHub can report a pull_request base.sha that lags the first parent
+          # GitHub itself used to build refs/pull/N/merge. Normalize only to a
+          # main commit verified in the upstream base repository.
+          parents=()
+          while IFS= read -r line; do
+            [[ -z "$line" ]] && break
+            if [[ "$line" == "parent "* ]]; then
+              parents+=("${line#parent }")
+            fi
+          done < <(git cat-file commit "$PR_MERGE")
+          if [[ ${#parents[@]} -ne 2 || "${parents[1]}" != "$PR_HEAD" ]]; then
+            echo "PR merge commit parents do not match the triggering head; using cold fallback."
+            fallback
+            exit 0
+          fi
+          merge_base="${parents[0]}"
+          if [[ ! "$merge_base" =~ ^[0-9a-f]{40}$ || "$merge_base" == "$PR_HEAD" ]]; then
+            fallback
+            exit 0
+          fi
+          base="$PR_BASE"
+          base_note="event base.sha matches the exact PR merge parent"
+          if [[ "$merge_base" != "$base" ]]; then
+            if [[ ! "$base" =~ ^[0-9a-f]{40}$ || "$CI_PR_BASE_REF" != "main" \
+                  || "$GITHUB_REPOSITORY_ID" != "1500105818" \
+                  || "$GITHUB_REPOSITORY_ID" != "$CI_PR_BASE_REPO_ID" ]]; then
+              echo "PR base.sha lags the merge parent outside the trusted main repository; using cold fallback."
+              fallback
+              exit 0
+            fi
+            if ! git fetch --quiet --no-tags --depth=1 origin "$merge_base"; then
+              fallback
+              exit 0
+            fi
+            if [[ "$(git rev-parse FETCH_HEAD)" != "$merge_base" ]]; then
+              fallback
+              exit 0
+            fi
+            status="$(gh api "repos/$GITHUB_REPOSITORY/compare/${merge_base}...main" \
+              --jq 'select((.status == "ahead" or .status == "identical") and .behind_by == 0 and .merge_base_commit.sha == "'"$merge_base"'") | .status' \
+              2>/dev/null || true)"
+            if [[ -z "$status" ]]; then
+              echo "PR merge parent is not verified on main; using cold fallback."
+              fallback
+              exit 0
+            fi
+            if ! git checkout --quiet --detach "$merge_base" || [[ ! -f tools/ci_platforms.py ]]; then
+              fallback
+              exit 0
+            fi
+            base="$merge_base"
+            base_note="event base.sha $PR_BASE lagged exact merge parent $merge_base on main"
+            echo "::notice title=CI routing — exact merge base::Using trusted main base $merge_base from the exact PR merge parent (event base.sha was $PR_BASE)"
+          fi
+          echo "base_sha=$base" >> "$GITHUB_OUTPUT"
+          echo "base_note=$base_note" >> "$GITHUB_OUTPUT"
+          python3 -I -B tools/ci_platforms.py --event pull_request --base "$base" \
             --head "$PR_HEAD" --merge "$PR_MERGE" --actions-output "$GITHUB_OUTPUT"
           if [[ -f tools/ci_intel_anchor_pin.py ]]; then
-            python3 -I -B tools/ci_intel_anchor_pin.py --base "$PR_BASE" \
+            python3 -I -B tools/ci_intel_anchor_pin.py --base "$base" \
               --head "$PR_HEAD" --merge "$PR_MERGE" --actions-output "$GITHUB_OUTPUT"
           fi
 
@@ -121,6 +182,8 @@ jobs:
           WINDOWS: ${{ steps.route.outputs.windows }}
           COLD: ${{ steps.route.outputs.cold }}
           COLD_REASON: ${{ steps.route.outputs.cold_reason }}
+          BASE_SHA: ${{ steps.route.outputs.base_sha }}
+          BASE_NOTE: ${{ steps.route.outputs.base_note }}
         run: |
           report() {
             local platform="$1" selection="$2" state
@@ -156,6 +219,9 @@ jobs:
           fi
           printf '| %s | %s |\n' 'Cold bootstrap proof' "$cold_state" >> "$GITHUB_STEP_SUMMARY"
           printf '::notice title=CI routing — cold proof::%s\n' "$cold_state"
+          if [[ "$ROUTE_OUTCOME" == success && -n "$BASE_SHA" ]]; then
+            printf '\nExact PR merge base: `%s` (%s)\n' "$BASE_SHA" "${BASE_NOTE:-verified}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   # Only an explicit, successful "skip" permits avoiding a native job.
   # On push/schedule/manual (router skipped) and routing failure, all four run.
@@ -232,7 +298,7 @@ jobs:
           SCOPE_RESULT: ${{ needs.scope.result }}
           SCOPE_COLD: ${{ needs.scope.outputs.cold }}
           SCOPE_COLD_REASON: ${{ needs.scope.outputs.cold_reason }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
           PRED_LINUX: ${{ needs.scope.outputs.pred_linux_x86_64 }}
           NOTE_LINUX: ${{ needs.scope.outputs.pred_note_linux_x86_64 }}
           PRED_ARM64: ${{ needs.scope.outputs.pred_macos_aarch64 }}
@@ -281,8 +347,10 @@ jobs:
         id: materialize
         shell: bash
         env:
+          EVENT: ${{ github.event_name }}
           FAST_CANDIDATE: ${{ steps.route-select.outputs.fast_candidate }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           verify() {
@@ -320,25 +388,48 @@ jobs:
           trusted=false
           base_note="trusted base checkout not needed for the selected route"
           if [[ "$FAST_CANDIDATE" == true ]]; then
-            if ! git -C source cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
-              git -C source fetch --quiet --no-tags --depth=1 origin "$PR_BASE" || true
+            parents=()
+            if [[ "$EVENT" == pull_request ]]; then
+              while IFS= read -r line; do
+                [[ -z "$line" ]] && break
+                if [[ "$line" == "parent "* ]]; then
+                  parents+=("${line#parent }")
+                fi
+              done < <(git -C source cat-file commit "$GITHUB_SHA")
             fi
-            if git -C source cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
-              if [[ -e trusted-base ]]; then
-                base_note="trusted-base path already exists"
-              elif git -C source worktree add --detach ../trusted-base "$PR_BASE" >/dev/null; then
-                if [[ "$(git -C trusted-base rev-parse HEAD)" == "$PR_BASE" ]] &&
-                   [[ -z "$(git -C trusted-base status --porcelain --untracked-files=all)" ]]; then
-                  trusted=true
-                  base_note="trusted base worktree at $PR_BASE"
+            if [[ ${#parents[@]} -ne 2 || "${parents[0]}" != "$PR_BASE" || "${parents[1]}" != "$PR_HEAD" ]]; then
+              base_note="trusted base revision does not match the exact PR merge parents"
+            elif ! git -C source cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              git -C source fetch --quiet --no-tags --depth=1 origin "$PR_BASE" || true
+              if git -C source cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+                if [[ -e trusted-base ]]; then
+                  base_note="trusted-base path already exists"
+                elif git -C source worktree add --detach ../trusted-base "$PR_BASE" >/dev/null; then
+                  if [[ "$(git -C trusted-base rev-parse HEAD)" == "$PR_BASE" ]] &&
+                     [[ -z "$(git -C trusted-base status --porcelain --untracked-files=all)" ]]; then
+                    trusted=true
+                    base_note="trusted base worktree at $PR_BASE"
+                  else
+                    base_note="trusted base worktree identity check failed"
+                  fi
                 else
-                  base_note="trusted base worktree identity check failed"
+                  base_note="trusted base worktree creation failed"
                 fi
               else
-                base_note="trusted base worktree creation failed"
+                base_note="trusted base commit unavailable locally or offline"
+              fi
+            elif [[ -e trusted-base ]]; then
+              base_note="trusted-base path already exists"
+            elif git -C source worktree add --detach ../trusted-base "$PR_BASE" >/dev/null; then
+              if [[ "$(git -C trusted-base rev-parse HEAD)" == "$PR_BASE" ]] &&
+                 [[ -z "$(git -C trusted-base status --porcelain --untracked-files=all)" ]]; then
+                trusted=true
+                base_note="trusted base worktree at $PR_BASE"
+              else
+                base_note="trusted base worktree identity check failed"
               fi
             else
-              base_note="trusted base commit unavailable locally or offline"
+              base_note="trusted base worktree creation failed"
             fi
           fi
           {
@@ -374,7 +465,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
           PRED_LINUX: ${{ needs.scope.outputs.pred_linux_x86_64 }}
           PRED_ARM64: ${{ needs.scope.outputs.pred_macos_aarch64 }}
           PRED_X64: ${{ needs.scope.outputs.pred_macos_x86_64 }}
@@ -445,6 +536,27 @@ jobs:
             printf '::notice title=CI route — %s::Cold bootstrap/source proof: %s\n' "$CI_TARGET" "$reason"
           fi
 
+      - name: Provision strict Linux JIT filesystem write denial
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
+        working-directory: installed-source
+        shell: bash
+        run: |
+          probe="$(mktemp -d "$RUNNER_TEMP/zincar-nowrite.XXXXXX")"
+          if (cd "$probe" && python -I -B "$GITHUB_WORKSPACE/installed-source/tests/jit_linux.py" --write-denied /usr/bin/true); then
+            echo "Kernel Landlock write denial verified"
+          else
+            status=$?
+            if [[ "$status" != 77 ]]; then
+              echo "::error::Landlock write-denial probe failed (exit $status)"
+              exit "$status"
+            fi
+            if ! command -v bwrap >/dev/null; then
+              sudo apt-get update
+              sudo apt-get install -y --no-install-recommends bubblewrap
+            fi
+            echo "Landlock unavailable; installed-JIT test must prove bubblewrap write denial"
+          fi
+
       - name: Fast trusted-predecessor rebuild, strict suite and installed acceptance
         if: ${{ steps.decision.outputs.mode == 'fast' && env.CI_TARGET != 'windows-x86_64' }}
         working-directory: trusted-base
@@ -453,7 +565,7 @@ jobs:
           PRED_ARCHIVE: ${{ steps.fetch.outputs.archive_path }}
           PRED_ARCHIVE_SHA: ${{ steps.fetch.outputs.archive_sha256 }}
           PRED_MANIFEST: ${{ steps.fetch.outputs.manifest_sha256 }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           python -I -B tools/ci_fast_posix.py \
@@ -470,7 +582,7 @@ jobs:
           PRED_ARCHIVE: ${{ steps.fetch.outputs.archive_path }}
           PRED_ARCHIVE_SHA: ${{ steps.fetch.outputs.archive_sha256 }}
           PRED_MANIFEST: ${{ steps.fetch.outputs.manifest_sha256 }}
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_BASE: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           python -I -B tools/ci_fast_posix.py \
@@ -502,27 +614,6 @@ jobs:
         if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-aarch64' }}
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
-
-      - name: Provision strict Linux JIT filesystem write denial
-        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
-        working-directory: installed-source
-        shell: bash
-        run: |
-          probe="$(mktemp -d "$RUNNER_TEMP/zincar-nowrite.XXXXXX")"
-          if (cd "$probe" && python -I -B "$GITHUB_WORKSPACE/installed-source/tests/jit_linux.py" --write-denied /usr/bin/true); then
-            echo "Kernel Landlock write denial verified"
-          else
-            status=$?
-            if [[ "$status" != 77 ]]; then
-              echo "::error::Landlock write-denial probe failed (exit $status)"
-              exit "$status"
-            fi
-            if ! command -v bwrap >/dev/null; then
-              sudo apt-get update
-              sudo apt-get install -y --no-install-recommends bubblewrap
-            fi
-            echo "Landlock unavailable; installed-JIT test must prove bubblewrap write denial"
-          fi
 
       - name: Intel cold source bootstrap and independent verification
         id: intel-cold-proof
@@ -676,7 +767,7 @@ jobs:
         if: ${{ env.CI_TARGET == 'linux-x86_64' && (github.event_name == 'pull_request') }}
         working-directory: strict-source
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ needs.scope.outputs.base_sha || github.event.pull_request.base.sha }}
         run: |
           if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
             git fetch --no-tags --depth=1 origin "$BASE_SHA"
