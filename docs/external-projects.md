@@ -117,11 +117,15 @@ error. An interrupted single read can be retried. `io::write_all(fd, bytes)`
 returns bytes written or a negative error; compare its return to the requested
 length. `io::write_text(fd, text)` and `io::write_line(fd, text)` write a
 Zincar `str` without its NUL terminator (the latter appends LF); both return zero
-on success or a negative error. `io::println(text)` and `io::eprintln(text)`
-are the same fallible line operation on standard output and standard error,
-respectively. They always append exactly one LF, even for empty text or text
-that already ends in LF. They do not format, allocate, or flush, and a failed
-write may have emitted a prefix.
+on success or a negative error. `io::print(text)`, `io::eprint(text)`,
+`io::println(text)` and `io::eprintln(text)` are the corresponding fallible
+stream operations; the line forms always append exactly one LF, even for empty
+text or text that already ends in LF. A raw `str` argument is not formatted,
+allocated, or flushed, and a failed write may have emitted a prefix. Passing an
+f-string such as `f"count = {count}"` to these six sinks formats supported
+scalar/string values directly (see the language specification §3.29); `f64`
+uses the canonical bit-pattern decimal kernel where ordinary `f64` is available.
+There are no format specifiers and an f-string is not a `str` value.
 `io::STDIN`, `io::STDOUT`, and `io::STDERR` name the three standard streams.
 The interface does not grant access to startup argument pointers.
 

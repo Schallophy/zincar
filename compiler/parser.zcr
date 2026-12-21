@@ -56,6 +56,10 @@ include "abi_types.zcr";
 //  35 array initializer; 36..42 enum and match nodes (see parse_enum)
 //  43 generic function (same layout as 2; the signature binds one scalar type parameter)
 //  54 method call (name = method name; child chain = receiver followed by arguments)
+//  55 f-string (child chain alternates text segments and embedded expressions)
+//  56 f-string text segment (byte length in extra, decoded bytes in blob)
+const AST_FSTRING = 55;
+const AST_FSTRING_TEXT = 56;
 
 // ---------------------------------------------------------------------------
 // Output helpers. o = stdout (the artifact), w = stderr (diagnostics) —
@@ -234,6 +238,8 @@ fn w_tok(p) {
         w("end of file");
     } else if (tk_kind(t) == 2) {
         w("string literal");
+    } else if (tk_kind(t) == TK_FSTR) {
+        w("f-string");
     } else {
         wn(tk_ptr(t), tk_len(t));
     }
@@ -403,8 +409,9 @@ fn nd_set_name(n, ptr, len) {
 
 // The return type of an fn node is at +48; the top bit is the `unsafe fn` flag. Every read goes through here,
 // otherwise the type code would carry its sign bit around.
-fn fn_ret(n) { return get64(n + 48) & 9223372036854775807; }
+fn fn_ret(n) { return get64(n + 48) & 4611686018427387903; }
 fn fn_is_unsafe(n) { return (get64(n + 48) >> 63) & 1; }
+fn fn_is_stdio(n) { return (get64(n + 48) >> 62) & 1; }
 
 // Append a child node. A node of the syntax tree has at most a few children, and walking is cheaper than maintaining a tail pointer.
 fn nd_append(parent, tail, c) {
@@ -1490,6 +1497,72 @@ fn parse_record_value(p, t, tc) {
     return value;
 }
 
+fn parse_fstring(p, start) {
+    let node = nd_new(p, AST_FSTRING);
+    put64(node + 8, tk_line(start));
+    put64(node + 48, tk_col(start));
+    var tail = 0;
+    while (1) {
+        let ft = tk(p, 0);
+        if (tk_kind(ft) != TK_FSTR) {
+            perr_begin(p, tk_line(ft), tk_col(ft));
+            w("Expected f-string text");
+            perr_end();
+        }
+        adv(p);
+        let blen = get64(ft + 56);
+        if (blen > 0) {
+            let tx = nd_new(p, AST_FSTRING_TEXT);
+            put64(tx + 8, tk_line(ft));
+            put64(tx + 48, blen);
+            put64(tx + 56, get64(ft + 48));
+            tail = nd_append(node, tail, tx);
+        }
+        if (tk_val(ft) == 0) { break; }
+        let open = tk(p, 0);
+        if (tk_kind(open) != 5 || !tk_is_text(open, "{")) {
+            perr_begin(p, tk_line(open), tk_col(open));
+            w("Expected '{' after f-string text");
+            perr_end();
+        }
+        adv(p);
+        let close = tk(p, 0);
+        if (tk_kind(close) == 5 && tk_is_text(close, "}")) {
+            perr_begin(p, tk_line(open), tk_col(open));
+            w("f-string placeholder must contain an expression");
+            perr_end();
+        }
+        let expr = parse_bin(p, 1, 0);
+        let at = tk(p, 0);
+        if (tk_kind(at) == 5 && tk_is_text(at, ":")) {
+            perr_begin(p, tk_line(at), tk_col(at));
+            w("format specifiers are not supported in f-strings");
+            perr_end();
+        }
+        if (tk_kind(at) == 5 && tk_is_text(at, "!")) {
+            perr_begin(p, tk_line(at), tk_col(at));
+            w("format conversions are not supported in f-strings");
+            perr_end();
+        }
+        if (tk_kind(at) != 5 || !tk_is_text(at, "}")) {
+            perr_begin(p, tk_line(at), tk_col(at));
+            w("Expected '}' to close f-string placeholder");
+            w_tok(p);
+            perr_end();
+        }
+        adv(p);
+        tail = nd_append(node, tail, expr);
+        let next = tk(p, 0);
+        if (tk_kind(next) != TK_FSTR) {
+            perr_begin(p, tk_line(next), tk_col(next));
+            w("Expected f-string text after '}'");
+            w_tok(p);
+            perr_end();
+        }
+    }
+    return node;
+}
+
 fn parse_primary(p, bare_cond) {
     let t = tk(p, 0);
     let k = tk_kind(t);
@@ -1508,6 +1581,8 @@ fn parse_primary(p, bare_cond) {
         put64(n + 48, get64(t + 56));              // the byte count
         put64(n + 56, get64(t + 48));              // the bytes
         base = n;
+    } else if (k == TK_FSTR) {                     // f-string template
+        base = parse_fstring(p, t);
     } else if (k == 3 && tk_is_text(t, "mut") && tk_kind(tk(p, 1)) == 3) {
         let mt = adv(p);
         let child = parse_primary(p, bare_cond);
@@ -1873,6 +1948,8 @@ fn parse_mutable_value(p, fnode) {
 fn parse_fn(p, uns, decl_kind) {
     let kw = adv(p);                               // "fn"
     let nt = need_ident(p, "(function name)");
+    var stdio = 0;
+    if (get64(nt + 56) == 3) { stdio = 1; }
     // The runtime namespace (zcr_*) is raw by convention as a whole: safe code calling it has to enter unsafe.
     // That way a program that includes $RT still compiles under --safe, and only the call sites need marking.
     var u = uns != 0;
@@ -1967,8 +2044,9 @@ fn parse_fn(p, uns, decl_kind) {
     if ((decl_kind == AST_C_EXPORT || decl_kind == AST_C_IMPORT) && c_ptr(rt)) {
         parse_c_borrow_result(p, fnode, nt, rt, uns);
     }
-    // The top bit marks an unsafe fn; the return type is always read through fn_ret.
-    put64(fnode + 48, rt | (u << 63));
+    // Top bit marks unsafe, next bit marks a standard std.io module function;
+    // the return type is always read through fn_ret.
+    put64(fnode + 48, rt | (stdio << 62) | (u << 63));
     if (kind == AST_C_IMPORT) {
         end_stmt(p, "(external C declaration has no body)");
         return fnode;
@@ -2546,6 +2624,13 @@ fn ast_dump(p, n, nl) {
         ob(p, "defer");
     } else if (k == AST_BORROW_MUT) {
         ob(p, "mut");
+    } else if (k == AST_FSTRING) {
+        ob(p, "fstr");
+    } else if (k == AST_FSTRING_TEXT) {
+        ob(p, "fstr-text ");
+        onum(p, get64(n + 48));
+        ob(p, " ");
+        hexrun(p, get64(n + 56), get64(n + 48));
     } else if (k >= 36) {
         if (k == 36) { ob(p, "enum "); }
         if (k == 37) { ob(p, "variant "); }
