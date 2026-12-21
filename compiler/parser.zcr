@@ -55,6 +55,7 @@ include "abi_types.zcr";
 //  34 gvar (a top-level var; prototype, see spec/global-var.md)
 //  35 array initializer; 36..42 enum and match nodes (see parse_enum)
 //  43 generic function (same layout as 2; the signature binds one scalar type parameter)
+//  54 method call (name = method name; child chain = receiver followed by arguments)
 
 // ---------------------------------------------------------------------------
 // Output helpers. o = stdout (the artifact), w = stderr (diagnostics) —
@@ -777,6 +778,7 @@ fn parse_initializer(p, ann) {
 }
 
 const AST_TRY_BIND = 48;
+const AST_METHOD = 54;
 
 fn parse_binding(p, short) {
     let kw = adv(p);
@@ -1222,7 +1224,8 @@ fn file_borrow_param(k) { return k == PARAM_FILE_READ || k == PARAM_FILE_WRITE; 
 fn parse_defer(p) {
     let t = adv(p);
     let call = parse_expr(p);
-    if (get64(call) != 18) { enum_error(p, t, "defer requires a direct static call"); }
+    let ck = get64(call);
+    if (ck != 18 && ck != AST_METHOD) { enum_error(p, t, "defer requires a direct static call"); }
     end_stmt(p, "(end of defer)");
     let n = nd_new(p, AST_DEFER);
     put64(n + 8, tk_line(t));
@@ -1310,6 +1313,11 @@ fn parse_stmt(p) {
     }
 
     let e = parse_expr(p);
+    if (get64(e) == AST_METHOD && (at_op(p, "=") || compound_op(p) != 0)) {
+        perr_begin(p, tk_line(tk(p, 0)), tk_col(tk(p, 0)));
+        w("method call is not an assignable lvalue");
+        perr_end();
+    }
     if (is_chain_assign(p, e)) { return parse_chain_assign(p, e, 1); }
     end_stmt(p, "(end of expression statement)");
     let n = nd_new(p, 12);
@@ -1586,11 +1594,29 @@ fn parse_primary(p, bare_cond) {
         if (at_op(p, ".")) {
             let dt = adv(p);
             let ft = need_ident(p, "(field name)");
-            let m = nd_new(p, 24);
-            put64(m + 8, tk_line(dt));
-            nd_set_name(m, tk_ptr(ft), tk_len(ft));
-            nd_child(m, base);
-            base = m;
+            if (at_op(p, "(")) {
+                let m = nd_new(p, AST_METHOD);
+                put64(m + 8, tk_line(ft));
+                nd_set_name(m, tk_ptr(ft), tk_len(ft));
+                nd_child(m, base);
+                adv(p);
+                if (!at_op(p, ")")) {
+                    while (1) {
+                        nd_child(m, parse_bin(p, 1, 0));
+                        if (eat_op(p, ",") == 0 || at_op(p, ")")) {
+                            break;
+                        }
+                    }
+                }
+                need_op(p, ")", "(method arguments)");
+                base = m;
+            } else {
+                let m = nd_new(p, 24);
+                put64(m + 8, tk_line(dt));
+                nd_set_name(m, tk_ptr(ft), tk_len(ft));
+                nd_child(m, base);
+                base = m;
+            }
         } else if (at_op(p, "[")) {
             let bt = adv(p);
             let idx = parse_expr(p);
@@ -2478,6 +2504,9 @@ fn ast_dump(p, n, nl) {
         onb(p, get64(n + 16), get64(n + 24));
     } else if (k == 26) {
         ob(p, "index-expr");
+    } else if (k == AST_METHOD) {
+        ob(p, "method ");
+        onb(p, get64(n + 16), get64(n + 24));
     } else if (k == 27) {
         ob(p, "for");
     } else if (k == AST_FOR_RANGE) {

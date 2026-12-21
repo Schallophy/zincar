@@ -1,0 +1,85 @@
+struct Pair { a: i64, b: i64 }
+struct Counter { n: i64 }
+struct Named { total: i64 }
+struct Node { value: i64, next: *Node }
+enum Res { Ok(i64), Err(i64) }
+
+fn add(a: i64, b: i64) i64 { return a + b; }
+fn mix3(a: i64, b: i64, c: i64) i64 { return a * 100 + b * 10 + c; }
+fn shift(p: Pair, d: i64) Pair { return Pair { a: p.a + d, b: p.b + d }; }
+fn pair_sum(p: Pair) i64 { return p.a + p.b; }
+fn total(n: Named, k: i64) i64 { return n.total + k; }
+fn make_pair(a: i64, b: i64) Pair { return Pair { a: a, b: b }; }
+fn make_res(v: i64) Res { return Res.Ok(v); }
+fn res_value(r: Res) i64 { match (r) { case Ok(v) { return v; } case Err(e) { return e; } } }
+fn fact(n: i64) i64 { if (n <= 1) { return 1; } return n * (n - 1).fact(); }
+fn identity<T>(x: T) T { return x; }
+fn first_or<T>(xs: []T, fallback: T) T { if (len(xs) == 0) { return fallback; } return xs[0]; }
+fn tail(xs: []i64) []i64 { return xs[1..len(xs)]; }
+fn at(xs: []i64, i: i64) i64 { return xs[i]; }
+fn count(xs: []i64) i64 { return len(xs); }
+fn bump(c: mut Counter, d: i64) i64 { c.n = c.n + d; return c.n; }
+fn forward(c: mut Counter, d: i64) i64 { return (mut c).bump(d); }
+unsafe fn node_value(n: *Node) i64 { return n.value; }
+unsafe fn node_next(n: *Node) *Node { return n.next; }
+
+var trace: i64 = 0;
+fn mark(v: i64) i64 { trace = trace * 10 + v; return v; }
+fn combine3(a: i64, b: i64, c: i64) i64 { return a * 100 + b * 10 + c + trace * 1000; }
+
+fn main() i64 {
+    if (40.add(2) != 42) { return 1; }
+    if (1.mix3(2, 3) != 123) { return 2; }
+    if ((20 + 20).add(2) != 42) { return 3; }
+    if ("abcd".len() != 4) { return 4; }
+
+    let p = make_pair(3, 4);
+    if (p.pair_sum() != 7) { return 5; }
+    if (p.shift(1).shift(2).pair_sum() != 13) { return 6; }
+    if ((Pair { a: 10, b: 20 }).pair_sum() != 30) { return 7; }
+    if (p.shift(5).a.add(2) != 10) { return 8; }
+    let named = Named { total: 40 };
+    if (named.total != 40 || named.total(2) != 42) { return 24; }
+
+    var arr: [3]i64 = [10, 20, 30];
+    if (arr.first_or(99) != 10) { return 9; }
+    if (arr.count() != 3) { return 10; }
+    if (arr.tail().at(1) != 30) { return 11; }
+    if (arr.tail()[0].add(1) != 21) { return 12; }
+    if (arr.tail().len() != 2) { return 13; }
+
+    if (7.make_res().res_value() != 7) { return 14; }
+    if (5.fact() != 120) { return 15; }
+    if (9.identity() != 9) { return 16; }
+    if (arr.first_or(0) != 10) { return 17; }
+
+    var c = Counter { n: 38 };
+    if ((mut c).bump(2) != 40) { return 18; }
+    if ((mut c).forward(2) != 42) { return 19; }
+    if (c.n != 42) { return 20; }
+
+    var nodev = 0;
+    unsafe {
+        let n: *Node = alloc(16);
+        let m: *Node = alloc(16);
+        n.value = 40;
+        n.next = m;
+        m.value = 2;
+        m.next = n;
+        nodev = n.node_next().node_next().node_value();
+        let slots: **Node = alloc(16);
+        slots[0] = m;
+        nodev = nodev + slots[0].node_value();
+    }
+    if (nodev != 42) { return 21; }
+
+    trace = 0;
+    let direct = combine3(mark(1), mark(2), mark(3));
+    let direct_trace = trace;
+    trace = 0;
+    let method = mark(1).combine3(mark(2), mark(3));
+    let method_trace = trace;
+    if (direct != 123123 || method != 123123) { return 22; }
+    if (direct_trace != 123 || method_trace != 123 || trace != 123) { return 23; }
+    return 42;
+}

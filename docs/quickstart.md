@@ -101,6 +101,13 @@ declared by your own module still works with explicit `match`; it does not
 enable `?`. The [language spec](../spec/v0.md#checked-early-return-bindings)
 explains which functions and bindings support propagation.
 
+A call written `receiver.name(args...)` (or `receiver.module::name(args...)`
+for a module function) is static method-call sugar for the existing function
+or builtin call `name(receiver, args...)`; the receiver is evaluated once and
+before the arguments. It does not add dynamic dispatch, traits, or method
+values. See the [method-call rules](../spec/v0.md#328-static-method-calls)
+and [`examples/methods.zcr`](../examples/methods.zcr).
+
 For command-line arguments, write `use std.args` and use `args::count()`
 and `args::get(index)`; index 0 is the program name when present. You
 do not need an unsafe startup-address reader in an ordinary program.
