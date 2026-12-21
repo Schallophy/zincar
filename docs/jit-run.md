@@ -112,9 +112,8 @@ local smoke test only and does not satisfy that native gate.
 
 ## Linux x86-64 implementation
 
-The POSIX `bin/zincar` is still a Python driver. On Linux x86-64, the source
-installer publishes the optimized native pair built from the verified
-bootstrap pair, along with a compatibility manifest:
+The POSIX `bin/zincar` is still a Python driver. On Linux, the source
+installer publishes the native pair and compatibility manifest:
 
 ```text
 .build/
