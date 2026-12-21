@@ -19,7 +19,9 @@ def exercise(root, cli, work, env=None):
         return relative(path).as_posix() if windows else path
 
     def invoke(verb, source, *options):
-        return subprocess.run([*cli, verb, arg(source), *options], cwd=root, env=env,
+        source_env = dict(os.environ if env is None else env)
+        source_env["ZINCAR_NO_NATIVE_DISPATCH"] = "1"
+        return subprocess.run([*cli, verb, arg(source), *options], cwd=root, env=source_env,
                               capture_output=True, timeout=90)
 
     naked = work / "public-raw-load.zcr"

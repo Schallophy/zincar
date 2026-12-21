@@ -5,7 +5,10 @@ Installation here is local to this checkout: it writes tools under `.build/`
 and does not install a system command, change your PATH, or require pip. On
 POSIX, after installation you may add the checkout's `bin/` to your PATH or
 link `bin/zincar` into an existing PATH directory. Keep the checkout with
-its installed tools; the launcher is not a standalone binary.
+its installed tools; when Clang is available on Linux x86-64 or Apple Silicon,
+the installer also builds the standalone native driver and `bin/zincar`
+dispatches supported commands to it. Without Clang, installation still
+succeeds and uses the Python/source launcher and installed JIT path.
 
 ```text
 git clone https://github.com/Schallophy/zincar.git
@@ -41,10 +44,13 @@ python3 tools/bootstrap.py --install
 
 On Apple Silicon macOS and Linux x86-64, `./bin/zincar run first.zcr` runs a single file through
 the installed native JIT with optimization enabled by default, without creating a cache or
-executable. Use
-`./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
+executable; when the standalone native driver is installed and current, `bin/zincar` validates
+and dispatches `run`, `build` and `check` to it (and falls back to the Python launcher when it is
+absent, stale or unsupported). `./bin/zincar run --cache first.zcr` is the explicit opt-in
+repeat-run cache described in [the installed JIT contract](jit-run.md#opt-in-repeat-run-cache).
+Use `./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
 display usage, use `./bin/zincar --help`. See [the installed JIT contract](jit-run.md).
-[Optional native driver](native-distribution-plan.md): Linux x86-64, Apple Silicon; build/check/run.
+[Native driver](native-distribution-plan.md): Linux x86-64, Apple Silicon; build/check/run.
 
 For a guide and reference that work offline, install the optional native
 [`zincar-doc` viewer](development/offline-doc.md).
@@ -80,8 +86,9 @@ them on one command. `--opt` is independent of checking mode. To pass
 the run command's `--` separator. Re-run source installation to update
 installed JIT tools when upgrading.
 
-Default and explicit checked builds share cache entries; neither reuses
-an unchecked entry. New code should use checked APIs and keep `unsafe`
+Default and explicit checked builds share cache entries in the Python source-launch build path;
+neither reuses an unchecked entry. The dispatched standalone native driver builds the requested
+output directly without a sidecar build cache. New code should use checked APIs and keep `unsafe`
 scopes small. Prefer `--raw` only when deliberately running legacy code.
 For the precise boundary of checked guarantees (bounds traps, the raw
 boundary, frame/view provenance, owners and scoped borrows, library handle
@@ -245,8 +252,8 @@ program's output and the undefined-variable diagnostic, using the exact
 source shown above.
 
 - **Linux/macOS:** `python3 tools/bootstrap.py --install` builds and installs
-the compiler, assembler and the installed script tools on Linux x86-64
-  and Apple Silicon.
+the compiler, assembler, installed script tools, and (when Clang is available)
+the standalone native driver on Linux x86-64 and Apple Silicon.
 List suites with `./bin/zincar test --list`. Run the strict
   suite and trust checks with `./bin/zincar test -j 4 --strict --trust`.
   The full suite uses host developer tools such as Clang; see the repository's

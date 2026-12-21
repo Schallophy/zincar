@@ -9,6 +9,8 @@ from pathlib import Path
 import shutil
 import platform
 import runpy
+import stat
+import subprocess
 import sys
 import tempfile
 
@@ -51,6 +53,238 @@ def assert_write_denied(argv):
         os.unlink("jit-write-must-deny")
         raise AssertionError("test kernel sandbox did not deny file creation")
     os.execv(argv[0], argv)
+
+
+def native_dispatch_and_cache_acceptance(work, installed, target, existing):
+    """Exercise installed bin/zincar dispatch, validation fallback and --cache."""
+    if target != "linux-x86_64":
+        return
+    run, must, snapshot = existing["run"], existing["must"], existing["snapshot_tree"]
+    build = installed / ".build"
+    cli = installed / "bin/zincar"
+    manifest = build / "native-driver.json"
+    driver = build / "zincar-native"
+    must(manifest.is_file() and driver.is_file() and os.access(driver, os.X_OK),
+         "bootstrap --install did not publish the standalone native driver")
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    must(metadata.get("schema") == 1 and metadata.get("target") == target,
+         "native driver manifest schema/target mismatch", metadata)
+    saved_manifest = manifest.read_bytes()
+    saved_driver = driver.read_bytes()
+
+    cwd = work / "dispatch cwd"
+    cwd.mkdir()
+    shim = work / "dispatch interpreter"
+    shim.mkdir()
+    (shim / "python3").symlink_to(sys.executable)
+    env = dict(os.environ, PATH=str(shim))
+    script = cwd / "dispatch.zcr"
+    script.write_text('use std.io\nfn main() i64 {\n'
+                      '    io::println("dispatch ok");\n    return 42;\n}\n', encoding="utf-8")
+    moved = []
+    for name in ("zincar1", "zincar-as", "jit-linux-tools.json"):
+        path = build / name
+        if path.exists():
+            hidden = build / (name + ".dispatch-hidden")
+            path.rename(hidden)
+            moved.append((hidden, path))
+    try:
+        # With the source compiler/assembler/JIT manifest hidden, only the
+        # validated standalone driver can satisfy default run/build/check.
+        r = run([str(cli), "run", str(script)], cwd=cwd, env=env, timeout=30)
+        must((r.returncode, r.stdout, r.stderr) == (42, b"dispatch ok\n", b""),
+             "bin/zincar default run did not dispatch to the native driver", r)
+        app = cwd / "dispatched"
+        built = run([str(cli), "build", str(script), "-o", str(app)], cwd=cwd, env=env, timeout=60)
+        must(built.returncode == 0 and built.stdout == b"" and built.stderr == b"" and app.is_file(),
+             "bin/zincar build did not dispatch to the native driver", built)
+        app_run = run([str(app)], cwd=cwd, env=env, timeout=30)
+        must((app_run.returncode, app_run.stdout, app_run.stderr) == (42, b"dispatch ok\n", b""),
+             "dispatched build artifact behavior mismatch", app_run)
+        checked = run([str(cli), "check", str(script)], cwd=cwd, env=env, timeout=60)
+        must(checked.returncode == 0 and checked.stdout == b"" and checked.stderr == b"",
+             "bin/zincar check did not dispatch to the native driver", checked)
+
+        # Opt-in cache: miss/hit, args independence, source/include change,
+        # flag change, corruption recovery, concurrency and no default writes.
+        cache = work / "native run cache"
+        cache.mkdir()
+        cache.chmod(0o700)
+        cache_env = dict(env, ZINCAR_CACHE_DIR=str(cache), ZINCAR_CACHE_DEBUG="1")
+        include = cwd / "part.zcr"
+        include.write_text('fn part() i64 { return 40; }\n', encoding="utf-8")
+        cached_src = cwd / "cached.zcr"
+        cached_src.write_text('use std.io\nuse std.args\ninclude "part.zcr";\n'
+                              'fn main() i64 {\n'
+                              '    if (args::count() > 1) { io::println(args::get(1)); }\n'
+                              '    return part() + 2;\n}\n', encoding="utf-8")
+        first = run([str(cli), "run", "--cache", "cached.zcr", "--", "one"],
+                    cwd=cwd, env=cache_env, timeout=60)
+        must((first.returncode, first.stdout) == (42, b"one\n") and b"run cache miss" in first.stderr,
+             "native run --cache first use was not a clean miss", first)
+        second = run([str(cli), "run", "--cache", "cached.zcr", "--", "two"],
+                     cwd=cwd, env=cache_env, timeout=60)
+        must((second.returncode, second.stdout) == (42, b"two\n") and b"run cache hit" in second.stderr,
+             "native run --cache did not hit for another argument list", second)
+        entries = sorted(cache.glob("*.zrun"))
+        must(len(entries) == 1, "cache did not publish exactly one argument-independent entry", entries)
+        must(stat.S_IMODE(entries[0].stat().st_mode) == 0o600,
+             "cache entry permissions are not 0600")
+        must(not any(p.name.startswith(".tmp.") for p in cache.iterdir()),
+             "cache left temporary files after publication")
+
+        include.write_text('fn part() i64 { return 41; }\n', encoding="utf-8")
+        changed = run([str(cli), "run", "--cache", "cached.zcr"], cwd=cwd, env=cache_env, timeout=60)
+        must((changed.returncode, changed.stdout) == (43, b"") and b"run cache miss" in changed.stderr,
+             "cache reused an entry after an included source changed", changed)
+        hit_changed = run([str(cli), "run", "--cache", "cached.zcr"], cwd=cwd, env=cache_env, timeout=60)
+        must(hit_changed.returncode == 43 and b"run cache hit" in hit_changed.stderr,
+             "cache did not hit after refreshing a changed include", hit_changed)
+
+        stack_run = run([str(cli), "run", "--cache", "--stack=64MiB", "cached.zcr"],
+                        cwd=cwd, env=cache_env, timeout=60)
+        must(stack_run.returncode == 43 and b"run cache miss" in stack_run.stderr,
+             "cache ignored a changed compiler flag", stack_run)
+        stack_hit = run([str(cli), "run", "--cache", "--stack=64MiB", "cached.zcr"],
+                        cwd=cwd, env=cache_env, timeout=60)
+        must(stack_hit.returncode == 43 and b"run cache hit" in stack_hit.stderr,
+             "cache missed an unchanged flag combination", stack_hit)
+
+        cached_src.write_text('fn main() i64 { return 44; }\n', encoding="utf-8")
+        source_changed = run([str(cli), "run", "--cache", "cached.zcr"],
+                             cwd=cwd, env=cache_env, timeout=60)
+        must(source_changed.returncode == 44 and b"run cache miss" in source_changed.stderr,
+             "cache reused an entry after the main source changed", source_changed)
+
+        bad_cache = work / "corrupt cache"
+        bad_cache.mkdir()
+        bad_cache.chmod(0o700)
+        bad_env = dict(env, ZINCAR_CACHE_DIR=str(bad_cache), ZINCAR_CACHE_DEBUG="1")
+        must(run([str(cli), "run", "--cache", "cached.zcr"], cwd=cwd, env=bad_env).returncode == 44,
+             "seed corrupt-cache fixture failed")
+        bad_entry = next(bad_cache.glob("*.zrun"))
+        corrupt = bytearray(bad_entry.read_bytes())
+        corrupt[-1] ^= 0x55
+        bad_entry.write_bytes(bytes(corrupt))
+        recovered = run([str(cli), "run", "--cache", "cached.zcr"], cwd=cwd, env=bad_env, timeout=60)
+        must(recovered.returncode == 44 and b"run cache miss" in recovered.stderr,
+             "corrupt cached artifact was not rejected and rebuilt", recovered)
+        recovered_hit = run([str(cli), "run", "--cache", "cached.zcr"], cwd=cwd, env=bad_env, timeout=60)
+        must(recovered_hit.returncode == 44 and b"run cache hit" in recovered_hit.stderr,
+             "cache was not repaired after corruption fallback", recovered_hit)
+        bad_entry.write_bytes(b"not a cache entry")
+        header_bad = run([str(cli), "run", "--cache", "cached.zcr"], cwd=cwd, env=bad_env, timeout=60)
+        must(header_bad.returncode == 44 and b"run cache miss" in header_bad.stderr,
+             "damaged cache header was not rejected", header_bad)
+
+        conc_cache = work / "concurrent cache"
+        conc_cache.mkdir()
+        conc_cache.chmod(0o700)
+        conc_env = dict(env, ZINCAR_CACHE_DIR=str(conc_cache), ZINCAR_CACHE_DEBUG="1")
+        conc_src = cwd / "concurrent.zcr"
+        conc_src.write_text('use std.io\nfn fib(n: i64) i64 {\n'
+                            '    if (n < 2) { return n; }\n'
+                            '    return fib(n - 1) + fib(n - 2);\n}\n'
+                            'fn main() i64 {\n'
+                            '    var i = 0;\n    var s = 0;\n'
+                            '    while (i < 4000) { s = (s + fib(8)) % 65536; i = i + 1; }\n'
+                            '    io::println(f"{s}");\n    return 42;\n}\n', encoding="utf-8")
+        procs = [subprocess.Popen([str(cli), "run", "--cache", "concurrent.zcr"],
+                                  cwd=cwd, env=conc_env, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE)
+                 for _ in range(4)]
+        replies = [p.communicate(timeout=120) + (p.returncode,) for p in procs]
+        for out, err, code in replies:
+            must(code == 42 and out == b"18464\n" and
+                 (b"run cache hit" in err or b"run cache miss" in err),
+                 "concurrent cache writer produced a wrong result", (code, out, err))
+        must(not any(p.name.startswith(".tmp.") for p in conc_cache.iterdir()),
+             "concurrent cache publication left temporary files")
+        conc_entries = list(conc_cache.glob("*.zrun"))
+        must(len(conc_entries) == 1, "concurrent writers published multiple entries", conc_entries)
+        conc_hit = run([str(cli), "run", "--cache", "concurrent.zcr"], cwd=cwd, env=conc_env, timeout=60)
+        must(conc_hit.returncode == 42 and b"run cache hit" in conc_hit.stderr,
+             "cache entry was not usable after concurrent writers", conc_hit)
+
+        empty_cache = work / "untouched cache"
+        empty_cache.mkdir()
+        empty_cache.chmod(0o700)
+        default_env = dict(env, ZINCAR_CACHE_DIR=str(empty_cache))
+        default = run([str(cli), "run", str(script)], cwd=cwd, env=default_env, timeout=30)
+        must((default.returncode, default.stdout, default.stderr) == (42, b"dispatch ok\n", b""),
+             "default run failed with a cache directory configured", default)
+        must(list(empty_cache.iterdir()) == [],
+             "default run without --cache wrote to the cache directory", list(empty_cache.iterdir()))
+    finally:
+        for hidden, path in moved:
+            if hidden.exists():
+                hidden.rename(path)
+
+    # Validation/fallback behavior after the source tools and manifest return.
+    probe = cwd / "validation.zcr"
+    probe.write_text('use std.io\nfn main() i64 { io::println("fallback"); return 42; }\n',
+                     encoding="utf-8")
+    def fallback_ok(label):
+        reply = run([str(cli), "run", str(probe)], cwd=cwd, env=env, timeout=60)
+        must((reply.returncode, reply.stdout, reply.stderr) == (42, b"fallback\n", b""),
+             "native driver fallback failed: " + label, reply)
+
+    stale = dict(metadata, version="0" * 64)
+    manifest.write_text(json.dumps(stale), encoding="utf-8")
+    try:
+        fallback_ok("stale manifest")
+        must(manifest.read_text(encoding="utf-8") == json.dumps(stale),
+             "stale native manifest was silently repaired")
+    finally:
+        manifest.write_bytes(saved_manifest)
+
+    hidden_manifest = manifest.with_name("native-driver.json.hidden")
+    manifest.rename(hidden_manifest)
+    try:
+        fallback_ok("absent manifest")
+        must(not manifest.exists(), "fallback recreated the absent native manifest")
+    finally:
+        hidden_manifest.rename(manifest)
+
+    unsupported = dict(metadata, target="macos-aarch64")
+    manifest.write_text(json.dumps(unsupported), encoding="utf-8")
+    try:
+        fallback_ok("unsupported target manifest")
+    finally:
+        manifest.write_bytes(saved_manifest)
+
+    corrupt_bytes = bytearray(saved_driver)
+    corrupt_bytes[-1] ^= 0x55
+    driver.write_bytes(bytes(corrupt_bytes))
+    try:
+        before = snapshot(build)
+        reply = run([str(cli), "run", str(probe)], cwd=cwd, env=env, timeout=30)
+        must(reply.returncode == 1 and reply.stdout == b"" and
+             b"installed native driver" in reply.stderr and
+             b"python3 tools/bootstrap.py --install" in reply.stderr,
+             "corrupt native driver did not fail closed with reinstall guidance", reply)
+        must(snapshot(build) == before, "corrupt native driver failure wrote files")
+    finally:
+        driver.write_bytes(saved_driver)
+        driver.chmod(0o755)
+
+    manifest.write_text("{", encoding="utf-8")
+    try:
+        reply = run([str(cli), "run", str(probe)], cwd=cwd, env=env, timeout=30)
+        must(reply.returncode == 1 and b"installed native driver" in reply.stderr and
+             b"python3 tools/bootstrap.py --install" in reply.stderr,
+             "corrupt native manifest did not fail closed", reply)
+    finally:
+        manifest.write_bytes(saved_manifest)
+
+    opt_out_env = dict(env, ZINCAR_NO_NATIVE_DISPATCH="1")
+    fallback = run([str(cli), "run", str(probe)], cwd=cwd, env=opt_out_env, timeout=60)
+    must((fallback.returncode, fallback.stdout) == (42, b"fallback\n"),
+         "ZINCAR_NO_NATIVE_DISPATCH fallback failed", fallback)
+    cache_refused = run([str(cli), "run", "--cache", str(probe)], cwd=cwd, env=opt_out_env, timeout=30)
+    must(cache_refused.returncode == 1 and b"run --cache requires" in cache_refused.stderr,
+         "run --cache without native dispatch did not fail clearly", cache_refused)
+    print("  ok installed native dispatch, validation fallback and opt-in run cache")
 
 
 def native_driver_acceptance(work, installed, target, existing):
@@ -257,7 +491,8 @@ def main(argv):
         manifest_obj["target"] = "linux-aarch64" if target == "linux-x86_64" else "linux-x86_64"
         foreign_manifest = json.dumps(manifest_obj)
         manifest.write_text(foreign_manifest, encoding="utf-8")
-        stale = run([cli, "run", script.name], cwd=isolated)
+        source_env = dict(env, ZINCAR_NO_NATIVE_DISPATCH="1")
+        stale = run([cli, "run", script.name], cwd=isolated, env=source_env)
         must(stale.returncode == 1 and b"version mismatch" in stale.stderr,
              "mismatched installed tools must be rejected", stale)
         must(manifest.read_text(encoding="utf-8") == foreign_manifest, "failed run silently repaired install")
@@ -267,6 +502,7 @@ def main(argv):
         existing["test_safe_option"](work, installed)
         existing["test_arguments_and_binary_stdio"](work, installed)
         existing["test_compile_error_crash_ctrl_c"](work, installed)
+        native_dispatch_and_cache_acceptance(work, installed, target, existing)
         native_driver_acceptance(work, installed, target, existing)
     print(f"INSTALLED LINUX JIT PASS ({target})")
 

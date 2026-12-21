@@ -42,6 +42,18 @@ def host_target():
     return ""
 
 
+NATIVE_DRIVER_TARGETS = ("linux-x86_64", "macos-aarch64")
+NATIVE_DRIVER_MODULES = (
+    "--module-source=tools/native_driver_core.zcr",
+    "--module-source=compiler/stack_model.zcr",
+    "--module-source=compiler/stack.zcr",
+    "--module-source=compiler/as_arm64.zcr",
+    "--module-source=compiler/as_span.zcr",
+    "--module-source=compiler/as_symbol_sizes.zcr",
+    "--module-source=compiler/as_branch.zcr",
+)
+
+
 def python_for_seed():
     explicit = os.environ.get("PY")
     if explicit:
@@ -72,6 +84,7 @@ def source_inputs(root, windows=False):
         "tools/check-label-growth.sh",
         "tools/anchor_audit.py", "tools/bootstrap_anchors.json", "tools/bootstrap_seed.json", "tests/bootstrap_token_anchor.py",
         "tools/mkexe.zcr", "tools/sha256.zcr", "tools/stack_gate.py", "tools/frame_gate.py", "tools/guard_gate.py", "tests/bootstrap.zcr",
+        "tools/native_driver_host.c", "tools/native_driver_cabi.zcr", "tools/native_driver_core.zcr",
     )]
     for folder in ("asm0", "cc", "ir", "limits"):
         files.extend((root / folder).rglob("*.py"))
@@ -348,6 +361,64 @@ def cold_bootstrap(target, *, source_root=None, result=None, prepared=None, repo
     return 0
 
 
+def install_native_driver(root, target, c1, asm):
+    """Build and publish the standalone native driver when the host toolchain permits.
+
+    A missing Clang is a graceful skip: the source installer and Python/JIT
+    launcher remain fully usable. A present Clang with a failing emission or
+    link is an installation error so CI and developers see broken packaging.
+    """
+    if target not in NATIVE_DRIVER_TARGETS:
+        return None
+    root = Path(root)
+    cache = root / ".build"
+    clang = shutil.which("clang")
+    if not clang:
+        print("Standalone native driver skipped: clang not found in PATH")
+        return None
+    driver = runpy.run_path(str(root / "bin/zincar"))
+    cache.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".native-install-", dir=cache) as scratch:
+        tmp = Path(scratch)
+        asm_path = tmp / "native-driver.s"
+        bin_path = tmp / "zincar-native"
+        mode = "--emit=elf-asm" if target == "linux-x86_64" else "--emit=asm"
+        emit_args = [
+            str(c1), "tools/native_driver_cabi.zcr", "--target=" + target, mode,
+            "--c-abi", "--source-cwd=" + str(root.resolve()),
+            "--stdlib-root=" + str((root / "lib").resolve()),
+            *NATIVE_DRIVER_MODULES,
+        ]
+        with open(asm_path, "wb") as out:
+            emitted = subprocess.run(emit_args, cwd=root, stdout=out,
+                                     stderr=subprocess.PIPE)
+        if emitted.returncode != 0:
+            detail = emitted.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError("standalone native driver C-ABI emission failed: " +
+                               (detail.splitlines()[-1] if detail else "exit %d" % emitted.returncode))
+        link_args = [clang, "-O2"]
+        if target == "linux-x86_64":
+            link_args.extend(["-static", "-Wl,-z,noexecstack"])
+        link_args.extend([str(root / "tools/native_driver_host.c"), str(asm_path),
+                          "-o", str(bin_path)])
+        linked = subprocess.run(link_args, cwd=root, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        if linked.returncode != 0:
+            detail = linked.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError("standalone native driver link failed: " +
+                               (detail.splitlines()[-1] if detail else "exit %d" % linked.returncode))
+        bin_path.chmod(0o755)
+        # Publish binary and manifest under one lock so concurrent installs
+        # cannot leave a manifest that describes another generation's bytes.
+        import fcntl
+        lock_path = cache / ".native-install.lock"
+        with open(lock_path, "a+b") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            os.replace(bin_path, cache / driver["NATIVE_DRIVER"])
+            driver["write_native_manifest"](root, cache, target)
+    return cache / driver["NATIVE_DRIVER"]
+
+
 def install_jit_tools(root, target, c1, asm):
     """Build and install version-paired macOS JIT tools during source installation."""
     if target not in ("macos-aarch64", "macos-x86_64"):
@@ -417,6 +488,10 @@ def publish_posix_install(root, target, compiler, assembler):
         linux_jit["write_manifest"](root, cache)
     else:
         install_jit_tools(root, target, c1, asm)
+    if target in NATIVE_DRIVER_TARGETS:
+        native = install_native_driver(root, target, c1, asm)
+        if native is not None:
+            print("Installed standalone native driver:", native)
 
 
 def main(argv):

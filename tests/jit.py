@@ -82,11 +82,14 @@ def install_checkout(copy_root):
     r = run([sys.executable, "-I", "-B", "tools/bootstrap.py", "--install"],
             cwd=copy_root, timeout=240)
     must(r.returncode == 0, "source installation failed", r)
-    for name in ("jitc.macos-aarch64", "jit_runner.macos-aarch64", "jit-tools.json"):
+    for name in ("jitc.macos-aarch64", "jit_runner.macos-aarch64", "jit-tools.json",
+                 "zincar-native", "native-driver.json"):
         p = copy_root / ".build" / name
         must(p.is_file(), "installer did not install .build/" + name, r)
     must(os.access(copy_root / ".build/jit_runner.macos-aarch64", os.X_OK),
          "installed JIT runner is not executable")
+    must(os.access(copy_root / ".build/zincar-native", os.X_OK),
+         "installed native driver is not executable")
     return copy_root
 
 
@@ -220,12 +223,13 @@ def test_uninstalled_and_tool_failures(work, installed):
     manifest = build / "jit-tools.json"
     saved_manifest = manifest.read_bytes()
     saved_jitc = jitc.read_bytes()
+    source_env = {**os.environ, "ZINCAR_NO_NATIVE_DISPATCH": "1"}
 
     backup = work / "runner.saved"
     shutil.move(runner, backup)
     before = snapshot_tree(build)
     try:
-        r = run([str(cli), "run", str(p)], cwd=work, timeout=30)
+        r = run([str(cli), "run", str(p)], cwd=work, timeout=30, env=source_env)
         must(r.returncode == 1 and b"installed JIT tools are missing" in r.stderr and
              b"jit_runner.macos-aarch64" in r.stderr and b"bootstrap.py --install" in r.stderr,
              "missing installed runner did not fail clearly", r)
@@ -239,7 +243,7 @@ def test_uninstalled_and_tool_failures(work, installed):
         data["version"] = "0" * 64
         manifest.write_text(json.dumps(data), encoding="utf-8")
         before = snapshot_tree(build)
-        r = run([str(cli), "run", str(p)], cwd=work, timeout=30)
+        r = run([str(cli), "run", str(p)], cwd=work, timeout=30, env=source_env)
         must(r.returncode == 1 and b"version mismatch" in r.stderr and
              b"bootstrap.py --install" in r.stderr,
              "manifest version mismatch did not fail clearly", r)
@@ -252,13 +256,90 @@ def test_uninstalled_and_tool_failures(work, installed):
         corrupted[-1] ^= 0x55
         jitc.write_bytes(bytes(corrupted))
         before = snapshot_tree(build)
-        r = run([str(cli), "run", str(p)], cwd=work, timeout=30)
+        r = run([str(cli), "run", str(p)], cwd=work, timeout=30, env=source_env)
         must(r.returncode == 1 and b"version mismatch" in r.stderr and
              b"jitc.macos-aarch64" in r.stderr,
              "corrupted installed JIT compiler did not fail clearly", r)
         must(snapshot_tree(build) == before, "tool mismatch failure wrote files")
     finally:
         jitc.write_bytes(saved_jitc)
+
+
+def test_native_driver_validation(work, installed):
+    cli = installed / "bin/zincar"
+    build = installed / ".build"
+    manifest = build / "native-driver.json"
+    driver = build / "zincar-native"
+    must(manifest.is_file() and driver.is_file() and os.access(driver, os.X_OK),
+         "fresh install is missing the standalone native driver")
+    metadata = json.loads(manifest.read_text(encoding="utf-8"))
+    must(metadata.get("schema") == 1 and metadata.get("target") == "macos-aarch64",
+         "native driver manifest schema/target mismatch", metadata)
+    saved_manifest = manifest.read_bytes()
+    saved_driver = driver.read_bytes()
+    script = write_script(work / "native-dispatch.zcr",
+                          'use std.io\nfn main() i64 { io::println("native dispatch"); return 42; }\n')
+    result = run_default(cli, script, cwd=work, timeout=30)
+    must((result.returncode, result.stdout, result.stderr) == (42, b"native dispatch\n", b""),
+         "installed native dispatch failed", result)
+    cache = work / "mac native cache"
+    cache.mkdir()
+    cache.chmod(0o700)
+    cache_env = {**os.environ, "ZINCAR_CACHE_DIR": str(cache), "ZINCAR_CACHE_DEBUG": "1"}
+    first = run([str(cli), "run", "--cache", str(script)], cwd=work, env=cache_env, timeout=30)
+    must((first.returncode, first.stdout) == (42, b"native dispatch\n") and
+         b"run cache miss" in first.stderr,
+         "installed run --cache first use was not a miss", first)
+    second = run([str(cli), "run", "--cache", str(script)], cwd=work, env=cache_env, timeout=30)
+    must((second.returncode, second.stdout) == (42, b"native dispatch\n") and
+         b"run cache hit" in second.stderr,
+         "installed run --cache second use was not a hit", second)
+    for label, mutate in (
+        ("stale", lambda: manifest.write_text(json.dumps({**metadata, "version": "0" * 64}),
+                                             encoding="utf-8")),
+        ("unsupported", lambda: manifest.write_text(json.dumps({**metadata, "target": "linux-x86_64"}),
+                                                   encoding="utf-8")),
+    ):
+        try:
+            mutate()
+            reply = run_default(cli, script, cwd=work, timeout=30)
+            must((reply.returncode, reply.stdout, reply.stderr) == (42, b"native dispatch\n", b""),
+                 "native manifest " + label + " did not fall back to source JIT", reply)
+        finally:
+            manifest.write_bytes(saved_manifest)
+    hidden = manifest.with_name("native-driver.json.hidden")
+    manifest.rename(hidden)
+    try:
+        reply = run_default(cli, script, cwd=work, timeout=30)
+        must((reply.returncode, reply.stdout) == (42, b"native dispatch\n"),
+             "absent native manifest did not fall back to source JIT", reply)
+    finally:
+        hidden.rename(manifest)
+    corrupt = bytearray(saved_driver)
+    corrupt[-1] ^= 0x55
+    driver.write_bytes(bytes(corrupt))
+    try:
+        before = snapshot_tree(build)
+        reply = run_default(cli, script, cwd=work, timeout=30)
+        must(reply.returncode == 1 and reply.stdout == b"" and
+             b"installed native driver" in reply.stderr and
+             b"python3 tools/bootstrap.py --install" in reply.stderr,
+             "corrupt native driver did not fail closed", reply)
+        must(snapshot_tree(build) == before, "corrupt native driver failure wrote files")
+    finally:
+        driver.write_bytes(saved_driver)
+        driver.chmod(0o755)
+    manifest.write_text("{", encoding="utf-8")
+    try:
+        reply = run_default(cli, script, cwd=work, timeout=30)
+        must(reply.returncode == 1 and b"installed native driver" in reply.stderr,
+             "corrupt native manifest did not fail closed", reply)
+    finally:
+        manifest.write_bytes(saved_manifest)
+    opt_out = run([str(cli), "run", "--cache", str(script)], cwd=work, timeout=30,
+                  env={**os.environ, "ZINCAR_NO_NATIVE_DISPATCH": "1"})
+    must(opt_out.returncode == 1 and b"run --cache requires" in opt_out.stderr,
+         "run --cache without native dispatch did not fail clearly", opt_out)
 
 
 def test_migration_and_contract(work, installed):
@@ -515,6 +596,8 @@ def verify_installed_tree(work, installed, with_core):
     print("  ok concurrent bridge publication preserves complete source")
     test_uninstalled_and_tool_failures(work, installed)
     print("  ok missing tools / version mismatch refuse without writes")
+    test_native_driver_validation(work, installed)
+    print("  ok native driver validation, fallback and cache opt-out")
     test_migration_and_contract(work, installed)
     print("  ok single-file vs project mode, --native migration, option errors")
     test_functions_branches_strings(work, installed)

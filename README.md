@@ -38,19 +38,23 @@ distribution, not a standalone one-binary installer.
 - **Build a reusable executable:** use `zincar build FILE -o PROGRAM`. The
   POSIX driver is `./bin/zincar`; the Windows driver is `.\bin\zincar.cmd`.
 - **Run a single file:** use `zincar run FILE -- ARG...` after installation
-  on Linux x86-64, Apple Silicon macOS, or Windows x64. The toolchain
-  creates no temporary executable or build cache during this execution.
-  The program can still write its own output files.
+  on Linux x86-64, Apple Silicon macOS, or Windows x64. By default the toolchain
+  creates no temporary executable or build cache during this execution. On Linux
+  x86-64 and Apple Silicon, `--cache` is an explicit opt-in repeat-run cache; the
+  program can still write its own output files.
 - **Check or optimise:** use `--safe` for the checked subset and `--opt`
   to enable optional optimisations. On POSIX, `zincar check FILE` checks
   a file without writing an executable.
-- **Linux x86-64 and Apple Silicon single-binary driver:** the native executable
-  handles `check`, `build` and single-file `run` with embedded standard-library
-  sources. See
+- **Linux x86-64 and Apple Silicon single-binary driver:** the source installer
+  builds the native executable when Clang is available (skipping it gracefully
+  otherwise), and `./bin/zincar` validates and dispatches `check`, `build` and
+  single-file `run` to it by default, with automatic fallback to the Python/source
+  launcher. The native executable handles those commands with embedded
+  standard-library sources. See
   [native distribution prerequisites](docs/native-distribution-plan.md#build-and-use-the-native-single-binary-driver)
   for its build commands, runtime model and acceptance test; `./bin/zincar`
-  remains the source bootstrap and development launcher. Clang is needed only
-  when building the single executable, not at runtime.
+  remains the source bootstrap, recovery and development launcher. Clang is needed
+  only when building the single executable, not at runtime.
 
 Use `--help` for flags and [the script guide](docs/jit-run.md) for supported
 options and differences between single-file execution and native build/run.

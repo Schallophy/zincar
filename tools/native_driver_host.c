@@ -35,6 +35,7 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -53,6 +54,7 @@
 #define ND_HOST_TARGET "macos-aarch64"
 #define ND_MAP_ANON MAP_ANON
 #include <libkern/OSCacheControl.h>
+#include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <pthread.h>
 #else
@@ -765,6 +767,605 @@ static int nd_exec_image(const unsigned char *img, size_t len,
 
 #endif
 
+/* ---------------------------------------------------------------- run cache */
+
+/* Explicit `run --cache` stores one validated executable image per content key.
+ * The cache is never consulted or written without the flag; every hit checks
+ * the running toolchain digest, the compiler's consumed-source receipt and the
+ * cached image digest before the image is handed to the normal executor. */
+
+#define ND_CACHE_MAGIC "ZCRUN001"
+#define ND_CACHE_FORMAT 1U
+#define ND_CACHE_HEADER 96U
+#define ND_CACHE_PATH_MAX 4096U
+#define ND_CACHE_MAX_IMAGE (512U * 1024U * 1024U)
+#define ND_CACHE_MAX_RECEIPT (40U + 64U * (1024U + 32U))
+#define ND_RECEIPT_HEADER 40U
+#define ND_RECEIPT_PATH 1024U
+#define ND_RECEIPT_DIGEST 32U
+#define ND_RECEIPT_RECORD (ND_RECEIPT_PATH + ND_RECEIPT_DIGEST)
+#define ND_RECEIPT_MAX_FILES 64U
+
+typedef struct {
+    uint32_t h[8];
+    uint64_t total;
+    unsigned char buf[64];
+    size_t used;
+} nd_sha256_ctx;
+
+static const uint32_t nd_sha_k[64] = {
+    0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U,
+    0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+    0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U,
+    0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+    0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU,
+    0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+    0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U,
+    0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+    0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U,
+    0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+    0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U,
+    0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+    0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U,
+    0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+    0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U,
+    0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+};
+
+static uint32_t nd_rotr32(uint32_t x, unsigned n) {
+    return (x >> n) | (x << (32U - n));
+}
+
+static void nd_sha256_block(nd_sha256_ctx *c, const unsigned char *p) {
+    uint32_t w[64];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+               ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; ++i) {
+        uint32_t a = w[i - 15], b = w[i - 2];
+        uint32_t s0 = nd_rotr32(a, 7) ^ nd_rotr32(a, 18) ^ (a >> 3);
+        uint32_t s1 = nd_rotr32(b, 17) ^ nd_rotr32(b, 19) ^ (b >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = c->h[0], b = c->h[1], cc = c->h[2], d = c->h[3];
+    uint32_t e = c->h[4], f = c->h[5], g = c->h[6], h = c->h[7];
+    for (int i = 0; i < 64; ++i) {
+        uint32_t s1 = nd_rotr32(e, 6) ^ nd_rotr32(e, 11) ^ nd_rotr32(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + s1 + ch + nd_sha_k[i] + w[i];
+        uint32_t s0 = nd_rotr32(a, 2) ^ nd_rotr32(a, 13) ^ nd_rotr32(a, 22);
+        uint32_t maj = (a & b) ^ (a & cc) ^ (b & cc);
+        uint32_t t2 = s0 + maj;
+        h = g;
+        g = f;
+        f = e;
+        e = d + t1;
+        d = cc;
+        cc = b;
+        b = a;
+        a = t1 + t2;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d;
+    c->h[4] += e; c->h[5] += f; c->h[6] += g; c->h[7] += h;
+}
+
+static void nd_sha256_init(nd_sha256_ctx *c) {
+    c->h[0] = 0x6a09e667U; c->h[1] = 0xbb67ae85U;
+    c->h[2] = 0x3c6ef372U; c->h[3] = 0xa54ff53aU;
+    c->h[4] = 0x510e527fU; c->h[5] = 0x9b05688cU;
+    c->h[6] = 0x1f83d9abU; c->h[7] = 0x5be0cd19U;
+    c->total = 0;
+    c->used = 0;
+}
+
+static void nd_sha256_update(nd_sha256_ctx *c, const void *data, size_t n) {
+    const unsigned char *p = (const unsigned char *)data;
+    c->total += (uint64_t)n;
+    while (n > 0) {
+        size_t take = 64U - c->used;
+        if (take > n) { take = n; }
+        memcpy(c->buf + c->used, p, take);
+        c->used += take;
+        p += take;
+        n -= take;
+        if (c->used == 64U) {
+            nd_sha256_block(c, c->buf);
+            c->used = 0;
+        }
+    }
+}
+
+static void nd_sha256_final(nd_sha256_ctx *c, unsigned char out[32]) {
+    uint64_t bits = c->total * 8U;
+    size_t i = c->used;
+    c->buf[i++] = 0x80;
+    if (i > 56U) {
+        while (i < 64U) { c->buf[i++] = 0; }
+        nd_sha256_block(c, c->buf);
+        i = 0;
+    }
+    while (i < 56U) { c->buf[i++] = 0; }
+    for (int j = 7; j >= 0; --j) {
+        c->buf[i++] = (unsigned char)((bits >> (j * 8)) & 0xFFU);
+    }
+    nd_sha256_block(c, c->buf);
+    for (int j = 0; j < 8; ++j) {
+        out[j * 4] = (unsigned char)(c->h[j] >> 24);
+        out[j * 4 + 1] = (unsigned char)(c->h[j] >> 16);
+        out[j * 4 + 2] = (unsigned char)(c->h[j] >> 8);
+        out[j * 4 + 3] = (unsigned char)c->h[j];
+    }
+}
+
+static void nd_sha256_buf(const void *data, size_t n, unsigned char out[32]) {
+    nd_sha256_ctx c;
+    nd_sha256_init(&c);
+    nd_sha256_update(&c, data, n);
+    nd_sha256_final(&c, out);
+}
+
+static int nd_sha256_file(const char *path, unsigned char out[32]) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { return -1; }
+    nd_sha256_ctx c;
+    nd_sha256_init(&c);
+    unsigned char tmp[65536];
+    for (;;) {
+        ssize_t n = read(fd, tmp, sizeof(tmp));
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (errno == EINTR) { continue; }
+            close(fd);
+            return -1;
+        }
+        nd_sha256_update(&c, tmp, (size_t)n);
+    }
+    close(fd);
+    nd_sha256_final(&c, out);
+    return 0;
+}
+
+static int nd_sha256_self(unsigned char out[32]) {
+#ifdef ND_LINUX
+    return nd_sha256_file("/proc/self/exe", out);
+#else
+    uint32_t cap = ND_CACHE_PATH_MAX;
+    char *path = (char *)malloc((size_t)cap + 1U);
+    if (path == NULL) { return -1; }
+    if (_NSGetExecutablePath(path, &cap) != 0) {
+        char *grown = (char *)malloc((size_t)cap + 1U);
+        free(path);
+        if (grown == NULL) { return -1; }
+        path = grown;
+        uint32_t have = cap;
+        if (_NSGetExecutablePath(path, &have) != 0) {
+            free(path);
+            return -1;
+        }
+    }
+    int rc = nd_sha256_file(path, out);
+    free(path);
+    return rc;
+#endif
+}
+
+static uint32_t nd_cu32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t nd_cu64(const unsigned char *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i) { v = (v << 8) | p[i]; }
+    return v;
+}
+
+static void nd_put32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)v;
+    p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16);
+    p[3] = (unsigned char)(v >> 24);
+}
+
+static void nd_put64(unsigned char *p, uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+        p[i] = (unsigned char)(v >> (i * 8));
+    }
+}
+
+static void nd_hex32(const unsigned char in[32], char out[65]) {
+    static const char digits[] = "0123456789abcdef";
+    for (int i = 0; i < 32; ++i) {
+        out[i * 2] = digits[in[i] >> 4];
+        out[i * 2 + 1] = digits[in[i] & 15];
+    }
+    out[64] = '\0';
+}
+
+static int nd_cache_debug_enabled(void) {
+    const char *v = getenv("ZINCAR_CACHE_DEBUG");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0;
+}
+
+static void nd_cache_note(const char *what, const char *path) {
+    if (!nd_cache_debug_enabled()) { return; }
+    if (path != NULL) {
+        nd_eprintf("zincar: run cache %s %s\n", what, path);
+    } else {
+        nd_eprintf("zincar: run cache %s\n", what);
+    }
+}
+
+static char *nd_norm_path(const char *cwd, const char *p) {
+    if (p == NULL) { return NULL; }
+    size_t cl = cwd ? strlen(cwd) : 0;
+    size_t pl = strlen(p);
+    if (cl > ND_CACHE_PATH_MAX || pl > ND_CACHE_PATH_MAX) { return NULL; }
+    char *raw = (char *)malloc(cl + pl + 2U);
+    if (raw == NULL) { return NULL; }
+    if (p[0] == '/') {
+        memcpy(raw, p, pl + 1U);
+    } else {
+        size_t o = 0;
+        if (cl > 0) {
+            memcpy(raw, cwd, cl);
+            o = cl;
+            if (raw[o - 1] != '/') { raw[o++] = '/'; }
+        }
+        memcpy(raw + o, p, pl + 1U);
+    }
+    char *out = (char *)malloc(strlen(raw) + 2U);
+    if (out == NULL) { free(raw); return NULL; }
+    int absolute = raw[0] == '/';
+    size_t o = 0;
+    if (absolute) { out[o++] = '/'; }
+    size_t root = o;
+    size_t i = 0;
+    while (raw[i] != '\0') {
+        while (raw[i] == '/') { ++i; }
+        size_t start = i;
+        while (raw[i] != '\0' && raw[i] != '/') { ++i; }
+        size_t n = i - start;
+        if (n == 0) { break; }
+        if (n == 1 && raw[start] == '.') { continue; }
+        if (n == 2 && raw[start] == '.' && raw[start + 1] == '.') {
+            if (o > root) {
+                size_t k = o;
+                while (k > root && out[k - 1] != '/') { --k; }
+                if (k > root) { --k; }
+                o = k;
+            }
+            continue;
+        }
+        if (o > root && out[o - 1] != '/') { out[o++] = '/'; }
+        if (o + n + 1U >= ND_CACHE_PATH_MAX * 2U) { free(raw); free(out); return NULL; }
+        memcpy(out + o, raw + start, n);
+        o += n;
+    }
+    if (o == 0) { out[o++] = '.'; }
+    out[o] = '\0';
+    free(raw);
+    if (o > ND_CACHE_PATH_MAX) { free(out); return NULL; }
+    return out;
+}
+
+static char *nd_path_join(const char *dir, const char *name) {
+    size_t dl = strlen(dir), nl = strlen(name);
+    char *out = (char *)malloc(dl + nl + 2U);
+    if (out == NULL) { return NULL; }
+    memcpy(out, dir, dl);
+    out[dl] = '/';
+    memcpy(out + dl + 1U, name, nl + 1U);
+    return out;
+}
+
+static int nd_mkdir_p(const char *path) {
+    size_t n = strlen(path);
+    if (n == 0 || n >= ND_CACHE_PATH_MAX) { return -1; }
+    char *tmp = (char *)malloc(n + 1U);
+    if (tmp == NULL) { return -1; }
+    memcpy(tmp, path, n + 1U);
+    for (size_t i = 1; i <= n; ++i) {
+        if (tmp[i] != '/' && tmp[i] != '\0') { continue; }
+        char saved = tmp[i];
+        tmp[i] = '\0';
+        if (tmp[0] != '\0' && strcmp(tmp, "/") != 0) {
+            if (mkdir(tmp, 0700) == 0) {
+                (void)chmod(tmp, 0700);
+            } else if (errno != EEXIST) {
+                free(tmp);
+                return -1;
+            }
+        }
+        tmp[i] = saved;
+    }
+    free(tmp);
+    struct stat st;
+    if (lstat(path, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0022) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static char *nd_cache_dir(const char *cwd, const char *arg_dir) {
+    const char *env_dir = getenv("ZINCAR_CACHE_DIR");
+    const char *base = (arg_dir != NULL && arg_dir[0] != '\0') ? arg_dir :
+                       (env_dir != NULL && env_dir[0] != '\0') ? env_dir : NULL;
+    char *path = NULL;
+    if (base != NULL) {
+        path = nd_norm_path(cwd, base);
+    } else {
+        const char *xdg = getenv("XDG_CACHE_HOME");
+        char *root = NULL;
+        const char *suffix = NULL;
+        if (xdg != NULL && xdg[0] != '\0') {
+            root = nd_norm_path(cwd, xdg);
+            suffix = "zincar/run";
+        } else {
+            const char *home = getenv("HOME");
+            if (home == NULL || home[0] == '\0') { return NULL; }
+            root = nd_norm_path(cwd, home);
+#ifdef ND_MACOS
+            suffix = "Library/Caches/zincar/run";
+#else
+            suffix = ".cache/zincar/run";
+#endif
+        }
+        if (root == NULL) { return NULL; }
+        path = nd_path_join(root, suffix);
+        free(root);
+    }
+    if (path == NULL || strlen(path) >= ND_CACHE_PATH_MAX) {
+        free(path);
+        return NULL;
+    }
+    if (nd_mkdir_p(path) != 0) {
+        free(path);
+        return NULL;
+    }
+    return path;
+}
+
+static int nd_receipt_valid(const unsigned char *receipt, size_t len,
+                            const char *cwd, const char *main_abs,
+                            const unsigned char main_digest[32]) {
+    if (len < ND_RECEIPT_HEADER || len > ND_CACHE_MAX_RECEIPT) { return 0; }
+    uint64_t count = nd_cu64(receipt);
+    if (count < 1U || count > ND_RECEIPT_MAX_FILES) { return 0; }
+    size_t body = (size_t)count * ND_RECEIPT_RECORD;
+    if (len != ND_RECEIPT_HEADER + body) { return 0; }
+    unsigned char digest[32];
+    nd_sha256_buf(receipt + ND_RECEIPT_HEADER, body, digest);
+    if (memcmp(digest, receipt + 8, 32) != 0) { return 0; }
+    int saw_main = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        const unsigned char *rec = receipt + ND_RECEIPT_HEADER + i * ND_RECEIPT_RECORD;
+        const unsigned char *nul = (const unsigned char *)memchr(rec, 0, ND_RECEIPT_PATH);
+        if (nul == NULL || nul == rec) { return 0; }
+        size_t plen = (size_t)(nul - rec);
+        if (plen >= ND_CACHE_PATH_MAX) { return 0; }
+        char path[ND_CACHE_PATH_MAX];
+        memcpy(path, rec, plen);
+        path[plen] = '\0';
+        if (strncmp(path, "@stdlib/", 8) == 0) { continue; }
+        char *full = nd_norm_path(cwd, path);
+        if (full == NULL) { return 0; }
+        int is_main = main_abs != NULL && strcmp(full, main_abs) == 0;
+        unsigned char current[32];
+        int ok = nd_sha256_file(full, current) == 0 &&
+                 memcmp(current, rec + ND_RECEIPT_PATH, 32) == 0;
+        free(full);
+        if (!ok) { return 0; }
+        if (is_main && memcmp(current, main_digest, 32) == 0) { saw_main = 1; }
+    }
+    return main_abs == NULL || saw_main;
+}
+
+static int nd_image_valid(const unsigned char *img, size_t len) {
+#ifdef ND_LINUX
+    return nd_check_elf(img, len) == 0;
+#else
+    nd_macho_image info;
+    return nd_parse_macho(img, len, &info) == 0;
+#endif
+}
+
+static int nd_cache_key(const unsigned char toolchain[32], int safety,
+                        const char *stack_flag, const char *stdlib_flag,
+                        const char *main_abs, const unsigned char main_digest[32],
+                        unsigned char key[32]) {
+    char flags[512];
+    int n = snprintf(flags, sizeof(flags), "target=%s\nmode=%s\nstack=%s\nopt=1\n",
+                     ND_HOST_TARGET, safety == 2 ? "raw" : "safe",
+                     stack_flag != NULL ? stack_flag : "");
+    if (n <= 0 || (size_t)n >= sizeof(flags)) { return -1; }
+    nd_sha256_ctx c;
+    nd_sha256_init(&c);
+    nd_sha256_update(&c, "zincar-run-cache-v1", 20U);
+    nd_sha256_update(&c, toolchain, 32U);
+    nd_sha256_update(&c, flags, (size_t)n);
+    const char *stdlib = stdlib_flag != NULL ? stdlib_flag : "";
+    nd_sha256_update(&c, stdlib, strlen(stdlib) + 1U);
+    nd_sha256_update(&c, main_abs, strlen(main_abs) + 1U);
+    nd_sha256_update(&c, main_digest, 32U);
+    nd_sha256_final(&c, key);
+    return 0;
+}
+
+static int nd_cache_load(const char *dir, const unsigned char key[32],
+                         const char *main_abs, const unsigned char main_digest[32],
+                         unsigned char **img_out, size_t *len_out) {
+    char hex[65];
+    nd_hex32(key, hex);
+    char name[80];
+    snprintf(name, sizeof(name), "%s.zrun", hex);
+    char *path = nd_path_join(dir, name);
+    if (path == NULL) { return 0; }
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    free(path);
+    if (fd < 0) { return 0; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0077) != 0 ||
+        st.st_size < (off_t)ND_CACHE_HEADER ||
+        (uint64_t)st.st_size > (uint64_t)ND_CACHE_MAX_IMAGE + ND_CACHE_HEADER +
+                                ND_CACHE_MAX_RECEIPT + ND_CACHE_PATH_MAX) {
+        close(fd);
+        return 0;
+    }
+    size_t size = (size_t)st.st_size;
+    unsigned char *data = (unsigned char *)malloc(size);
+    if (data == NULL) { close(fd); return 0; }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t n = read(fd, data + got, size - got);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (errno == EINTR) { continue; }
+            break;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got != size) { free(data); return 0; }
+    if (memcmp(data, ND_CACHE_MAGIC, 8) != 0 ||
+        nd_cu32(data + 8) != ND_CACHE_FORMAT || memcmp(data + 16, key, 32) != 0) {
+        free(data);
+        return 0;
+    }
+    const unsigned char *image_sha = data + 48;
+    uint64_t image_len64 = nd_cu64(data + 80);
+    uint32_t cwd_len = nd_cu32(data + 88);
+    uint32_t receipt_len = nd_cu32(data + 92);
+    if (image_len64 > ND_CACHE_MAX_IMAGE || cwd_len < 2U ||
+        cwd_len > ND_CACHE_PATH_MAX || receipt_len < ND_RECEIPT_HEADER ||
+        receipt_len > ND_CACHE_MAX_RECEIPT) {
+        free(data);
+        return 0;
+    }
+    size_t image_len = (size_t)image_len64;
+    if ((size_t)cwd_len + (size_t)receipt_len > size - ND_CACHE_HEADER ||
+        ND_CACHE_HEADER + (size_t)cwd_len + (size_t)receipt_len + image_len != size) {
+        free(data);
+        return 0;
+    }
+    const unsigned char *cwd_bytes = data + ND_CACHE_HEADER;
+    const unsigned char *receipt = cwd_bytes + cwd_len;
+    const unsigned char *image = receipt + receipt_len;
+    if (cwd_bytes[cwd_len - 1U] != '\0' ||
+        memchr(cwd_bytes, 0, cwd_len - 1U) != NULL) {
+        free(data);
+        return 0;
+    }
+    char *cwd = (char *)malloc(cwd_len);
+    if (cwd == NULL) { free(data); return 0; }
+    memcpy(cwd, cwd_bytes, cwd_len);
+    int valid = nd_receipt_valid(receipt, receipt_len, cwd, main_abs, main_digest);
+    free(cwd);
+    if (!valid) { free(data); return 0; }
+    unsigned char digest[32];
+    nd_sha256_buf(image, image_len, digest);
+    if (memcmp(digest, image_sha, 32) != 0 || !nd_image_valid(image, image_len)) {
+        free(data);
+        return 0;
+    }
+    unsigned char *copy = (unsigned char *)malloc(image_len);
+    if (copy == NULL) { free(data); return 0; }
+    memcpy(copy, image, image_len);
+    free(data);
+    *img_out = copy;
+    *len_out = image_len;
+    return 1;
+}
+
+static int nd_cache_publish(const char *dir, const unsigned char key[32],
+                            const char *cwd, const unsigned char *receipt,
+                            size_t receipt_len, const unsigned char *image,
+                            size_t image_len, const char *main_abs,
+                            const unsigned char main_digest[32]) {
+    if (image_len > ND_CACHE_MAX_IMAGE || receipt_len < ND_RECEIPT_HEADER ||
+        receipt_len > ND_CACHE_MAX_RECEIPT) { return -1; }
+    if (!nd_receipt_valid(receipt, receipt_len, cwd, main_abs, main_digest)) {
+        return -1;
+    }
+    size_t cwd_len = strlen(cwd) + 1U;
+    if (cwd_len < 2U || cwd_len > ND_CACHE_PATH_MAX) { return -1; }
+    if (ND_CACHE_HEADER + cwd_len + receipt_len + image_len < image_len) { return -1; }
+    size_t total = ND_CACHE_HEADER + cwd_len + receipt_len + image_len;
+    unsigned char *entry = (unsigned char *)malloc(total);
+    if (entry == NULL) { return -1; }
+    memset(entry, 0, ND_CACHE_HEADER);
+    memcpy(entry, ND_CACHE_MAGIC, 8);
+    nd_put32(entry + 8, ND_CACHE_FORMAT);
+    memcpy(entry + 16, key, 32);
+    nd_sha256_buf(image, image_len, entry + 48);
+    nd_put64(entry + 80, (uint64_t)image_len);
+    nd_put32(entry + 88, (uint32_t)cwd_len);
+    nd_put32(entry + 92, (uint32_t)receipt_len);
+    memcpy(entry + ND_CACHE_HEADER, cwd, cwd_len);
+    memcpy(entry + ND_CACHE_HEADER + cwd_len, receipt, receipt_len);
+    memcpy(entry + ND_CACHE_HEADER + cwd_len + receipt_len, image, image_len);
+
+    char hex[65];
+    nd_hex32(key, hex);
+    char name[80];
+    snprintf(name, sizeof(name), "%s.zrun", hex);
+    char *final_path = nd_path_join(dir, name);
+    if (final_path == NULL) { free(entry); return -1; }
+    char temp_name[128];
+    snprintf(temp_name, sizeof(temp_name), ".tmp.%ld.%s", (long)getpid(), hex);
+    char *temp_path = nd_path_join(dir, temp_name);
+    if (temp_path == NULL) { free(final_path); free(entry); return -1; }
+    int rc = -1;
+    int fd = open(temp_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0) {
+        int ok = fchmod(fd, 0600) == 0 && nd_write_all(fd, entry, total) == 0 &&
+                 fsync(fd) == 0;
+        if (close(fd) != 0) { ok = 0; }
+        if (ok && rename(temp_path, final_path) == 0) {
+            rc = 0;
+        }
+    }
+    if (rc != 0) { (void)unlink(temp_path); }
+    free(temp_path);
+    free(final_path);
+    free(entry);
+    return rc;
+}
+
+static int nd_cache_lock(const char *dir, const unsigned char key[32]) {
+    char hex[65];
+    nd_hex32(key, hex);
+    char name[80];
+    snprintf(name, sizeof(name), "%s.lock", hex);
+    char *path = nd_path_join(dir, name);
+    if (path == NULL) { return -1; }
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+    free(path);
+    if (fd < 0) { return -1; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0077) != 0 ||
+        fchmod(fd, 0600) != 0) {
+        close(fd);
+        return -1;
+    }
+    int r;
+    do {
+        r = flock(fd, LOCK_EX);
+    } while (r != 0 && errno == EINTR);
+    if (r != 0) { close(fd); return -1; }
+    return fd;
+}
+
+static int nd_cache_compile_lock(int fd) {
+    if (fd < 0) { return -1; }
+    (void)flock(fd, LOCK_UN);
+    return close(fd);
+}
+
 /* ---------------------------------------------------------------- run command */
 
 static int nd_parse_stack(const char *v) {
@@ -781,12 +1382,43 @@ static int nd_parse_stack(const char *v) {
     return value >= 1 && value <= 1024;
 }
 
+static char *nd_read_receipt(const char *path, size_t *len_out) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) { return NULL; }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)ND_RECEIPT_HEADER ||
+        (uint64_t)st.st_size > (uint64_t)ND_CACHE_MAX_RECEIPT) {
+        close(fd);
+        return NULL;
+    }
+    size_t size = (size_t)st.st_size;
+    unsigned char *data = (unsigned char *)malloc(size);
+    if (data == NULL) { close(fd); return NULL; }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t n = read(fd, data + got, size - got);
+        if (n == 0) { break; }
+        if (n < 0) {
+            if (errno == EINTR) { continue; }
+            break;
+        }
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got != size) { free(data); return NULL; }
+    *len_out = size;
+    return (char *)data;
+}
+
 static int nd_run_command(int argc, char **argv) {
     const char *src = NULL;
     int safety = 0;
     int saw_stack = 0;
     const char *stack_flag = NULL;
     const char *stdlib_flag = NULL;
+    int use_cache = 0;
+    const char *cache_dir_arg = NULL;
     char **prog = (char **)calloc((size_t)argc + 1U, sizeof(char *));
     if (prog == NULL) { return nd_fail("out of memory"); }
     int nprog = 0;
@@ -798,10 +1430,22 @@ static int nd_run_command(int argc, char **argv) {
             break;
         }
         if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) {
+            free(prog);
             return nd_usage(1);
         }
         if (strcmp(a, "--opt") == 0) {
             /* Single-file run is optimized by default; --opt is idempotent. */
+        } else if (strcmp(a, "--cache") == 0) {
+            use_cache = 1;
+        } else if (strncmp(a, "--cache-dir=", 12) == 0) {
+            if (a[12] == '\0') { free(prog); return nd_usage(0); }
+            cache_dir_arg = a + 12;
+        } else if (strcmp(a, "--cache-dir") == 0) {
+            if (ai + 1 >= argc || argv[ai + 1][0] == '\0') {
+                free(prog);
+                return nd_usage(0);
+            }
+            cache_dir_arg = argv[++ai];
         } else if (strcmp(a, "--safe") == 0) {
             if (safety == 2) { return nd_bad("--safe and --raw are mutually exclusive"); }
             safety = 1;
@@ -865,6 +1509,9 @@ static int nd_run_command(int argc, char **argv) {
         }
         ++ai;
     }
+    if (cache_dir_arg != NULL && !use_cache) {
+        return nd_bad("--cache-dir requires --cache");
+    }
     if (src == NULL) {
         return nd_bad("bare 'zincar run' is reserved for future project mode and is not implemented; "
                       "run a single file: zincar run ./script.zcr -- args, or use 'zincar build' then "
@@ -881,7 +1528,86 @@ static int nd_run_command(int argc, char **argv) {
     if (cwd_flag == NULL) { return nd_fail("out of memory"); }
     snprintf(cwd_flag, cwd_flag_len, "--source-cwd=%s", cwd);
 
-    char *cc_argv[16];
+    char **script_argv = (char **)calloc((size_t)nprog + 2U, sizeof(char *));
+    if (script_argv == NULL) { return nd_fail("out of memory"); }
+    script_argv[0] = (char *)src;
+    for (int i = 0; i < nprog; ++i) { script_argv[1 + i] = prog[i]; }
+    script_argv[1 + nprog] = NULL;
+
+    int cache_ready = 0;
+    int cache_lock = -1;
+    char *cache_dir = NULL;
+    char *receipt_path = NULL;
+    char *main_abs = NULL;
+    unsigned char toolchain[32];
+    unsigned char main_digest[32];
+    unsigned char cache_key[32];
+    if (use_cache) {
+        main_abs = nd_norm_path(cwd, src);
+        if (main_abs == NULL) {
+            nd_cache_note("unavailable: invalid source path", NULL);
+        } else if (nd_sha256_file(main_abs, main_digest) != 0) {
+            nd_cache_note("unavailable: cannot hash source", NULL);
+        } else if (nd_sha256_self(toolchain) != 0) {
+            nd_cache_note("unavailable: cannot hash executable", NULL);
+        } else if (nd_cache_key(toolchain, safety, stack_flag, stdlib_flag,
+                                main_abs, main_digest, cache_key) != 0) {
+            nd_cache_note("unavailable: cannot build key", NULL);
+        } else {
+            cache_dir = nd_cache_dir(cwd, cache_dir_arg);
+            if (cache_dir == NULL) {
+                nd_cache_note("unavailable: cache directory is not private or cannot be created", NULL);
+            } else {
+                cache_ready = 1;
+            }
+        }
+    }
+    if (cache_ready) {
+        unsigned char *hit = NULL;
+        size_t hit_len = 0;
+        if (nd_cache_load(cache_dir, cache_key, main_abs, main_digest, &hit, &hit_len)) {
+            nd_cache_note("hit", cache_dir);
+            int hrc = nd_exec_image(hit, hit_len, script_argv, 1 + nprog);
+            free(hit);
+            free(cwd);
+            free(cwd_flag);
+            free(script_argv);
+            free(prog);
+            free(main_abs);
+            free(cache_dir);
+            return hrc;
+        }
+        cache_lock = nd_cache_lock(cache_dir, cache_key);
+        if (cache_lock < 0) {
+            nd_cache_note("unavailable: cannot lock cache entry", NULL);
+            cache_ready = 0;
+        } else if (nd_cache_load(cache_dir, cache_key, main_abs, main_digest, &hit, &hit_len)) {
+            nd_cache_note("hit", cache_dir);
+            int hrc = nd_exec_image(hit, hit_len, script_argv, 1 + nprog);
+            free(hit);
+            (void)nd_cache_compile_lock(cache_lock);
+            free(cwd);
+            free(cwd_flag);
+            free(script_argv);
+            free(prog);
+            free(main_abs);
+            free(cache_dir);
+            return hrc;
+        } else {
+            nd_cache_note("miss", cache_dir);
+            size_t rp_len = strlen(cache_dir) + 64U;
+            receipt_path = (char *)malloc(rp_len);
+            if (receipt_path == NULL) {
+                cache_ready = 0;
+            } else {
+                snprintf(receipt_path, rp_len, "%s/.receipt.%ld", cache_dir, (long)getpid());
+                (void)unlink(receipt_path);
+            }
+        }
+    }
+
+    char *receipt_flag = NULL;
+    char *cc_argv[20];
     int cn = 0;
     cc_argv[cn++] = (char *)"zincar";
     cc_argv[cn++] = (char *)src;
@@ -892,33 +1618,77 @@ static int nd_run_command(int argc, char **argv) {
     cc_argv[cn++] = (char *)"--opt";
     if (safety != 2) { cc_argv[cn++] = (char *)"--safe"; }
     if (stack_flag != NULL) { cc_argv[cn++] = (char *)stack_flag; }
+    if (cache_ready && receipt_path != NULL) {
+        size_t rfl = strlen(receipt_path) + 32U;
+        receipt_flag = (char *)malloc(rfl);
+        if (receipt_flag != NULL) {
+            snprintf(receipt_flag, rfl, "--source-receipt=%s", receipt_path);
+            cc_argv[cn++] = receipt_flag;
+        } else {
+            cache_ready = 0;
+        }
+    }
     cc_argv[cn] = NULL;
 
     nd_buf asm_buf = {NULL, 0, 0};
     int rc = nd_capture_tool(zc_compiler_main, cn, cc_argv, &asm_buf);
     if (rc != 0) {
         free(asm_buf.data);
+        if (receipt_path != NULL) { (void)unlink(receipt_path); }
+        if (cache_lock >= 0) { (void)nd_cache_compile_lock(cache_lock); }
+        free(receipt_flag);
+        free(receipt_path);
+        free(cwd);
+        free(cwd_flag);
+        free(script_argv);
+        free(prog);
+        free(main_abs);
+        free(cache_dir);
         return rc;
     }
+    free(receipt_flag);
     nd_buf img_buf = {NULL, 0, 0};
     rc = nd_run_assembler(asm_buf.data, asm_buf.len, ND_TARGET_STR, &img_buf);
     free(asm_buf.data);
     if (rc != 0) {
         free(img_buf.data);
+        if (receipt_path != NULL) { (void)unlink(receipt_path); }
+        if (cache_lock >= 0) { (void)nd_cache_compile_lock(cache_lock); }
+        free(receipt_path);
+        free(cwd);
+        free(cwd_flag);
+        free(script_argv);
+        free(prog);
+        free(main_abs);
+        free(cache_dir);
         return rc;
     }
 
-    char **script_argv = (char **)calloc((size_t)nprog + 2U, sizeof(char *));
-    if (script_argv == NULL) { return nd_fail("out of memory"); }
-    script_argv[0] = (char *)src;
-    for (int i = 0; i < nprog; ++i) { script_argv[1 + i] = prog[i]; }
-    script_argv[1 + nprog] = NULL;
+    if (cache_ready && receipt_path != NULL) {
+        size_t receipt_len = 0;
+        char *receipt = nd_read_receipt(receipt_path, &receipt_len);
+        if (receipt != NULL) {
+            if (nd_cache_publish(cache_dir, cache_key, cwd,
+                                 (const unsigned char *)receipt, receipt_len,
+                                 img_buf.data, img_buf.len,
+                                 main_abs, main_digest) != 0) {
+                nd_cache_note("publish failed", cache_dir);
+            }
+            free(receipt);
+        }
+    }
+    if (receipt_path != NULL) { (void)unlink(receipt_path); }
+    if (cache_lock >= 0) { (void)nd_cache_compile_lock(cache_lock); }
+
     rc = nd_exec_image(img_buf.data, img_buf.len, script_argv, 1 + nprog);
     free(img_buf.data);
     free(script_argv);
     free(prog);
     free(cwd);
     free(cwd_flag);
+    free(receipt_path);
+    free(main_abs);
+    free(cache_dir);
     return rc;
 }
 
