@@ -1,0 +1,162 @@
+use tmod
+
+fn mix(h: u64, x: u64) u64 {
+    return (h ^ x) * 1099511628211u64;
+}
+
+fn norm32(b: u32) u32 {
+    if ((b & 0x7f800000u32) == 0x7f800000u32 && (b & 0x007fffffu32) != 0u32) {
+        return 0x7fc00000u32;
+    }
+    return b;
+}
+
+fn norm64(b: u64) u64 {
+    if ((b & 0x7ff0000000000000u64) == 0x7ff0000000000000u64 && (b & 0x000fffffffffffffu64) != 0u64) {
+        return 0x7ff8000000000000u64;
+    }
+    return b;
+}
+
+unsafe fn main() i64 {
+    var h: u64 = 14695981039346656037u64;
+    let p32: [15]u32 = [
+        0x00000000u32, 0x80000000u32, 0x3f800000u32, 0xbf800000u32, 0x3f000000u32,
+        0x7f7fffffu32, 0xff7fffffu32, 0x00000001u32, 0x007fffffu32, 0x00800000u32,
+        0x7f800000u32, 0xff800000u32, 0x7fc12345u32, 0xffc00000u32, 0x40000000u32
+    ];
+    let p64: [12]u64 = [
+        0x0000000000000000u64, 0x8000000000000000u64, 0x3ff0000000000000u64,
+        0xbff0000000000000u64, 0x7fefffffffffffffu64, 0xffefffffffffffffu64,
+        0x0000000000000001u64, 0x000fffffffffffffu64, 0x0010000000000000u64,
+        0x7ff0000000000000u64, 0xfff0000000000000u64, 0x7ff8000000000142u64
+    ];
+    let si: [8]i64 = [
+        0, 1, -1, 16777217, -16777219, 9007199254740993,
+        9223372036854775807, -9223372036854775807 - 1
+    ];
+    let su: [15]u64 = [
+        0u64, 1u64, 2u64, 16777215u64, 16777216u64, 16777217u64, 16777219u64,
+        9007199254740993u64, 9007199254740995u64,
+        0x7fffffffffffffffu64, 0x8000000000000000u64, 0x8000000000000001u64,
+        0x8000000000000400u64, 0x8000000000000800u64, 0xffffffffffffffffu64
+    ];
+    let f32_i64_bits: [11]u32 = [
+        0x00000000u32, 0x80000000u32, 0x3f400000u32, 0xbf400000u32, 0x40600000u32,
+        0xc0600000u32, 0x00000001u32, 0x80000001u32, 0xdf000000u32, 0x5effffffu32,
+        0x4b7fffffu32
+    ];
+    let f64_i64_bits: [10]u64 = [
+        0x0000000000000000u64, 0x8000000000000000u64, 0x3fe0000000000000u64,
+        0xbfe0000000000000u64, 0x400c000000000000u64, 0xc00c000000000000u64,
+        0x0000000000000001u64, 0x8000000000000001u64, 0xc3e0000000000000u64,
+        0x43dfffffffffffffu64
+    ];
+    let f32_u64_bits: [8]u32 = [
+        0x00000000u32, 0x80000000u32, 0x40200000u32, 0x40333333u32,
+        0x5e800000u32, 0x5f000000u32, 0x5f000001u32, 0x5f7fffffu32
+    ];
+    let f64_u64_bits: [8]u64 = [
+        0x0000000000000000u64, 0x8000000000000000u64, 0x4000000000000000u64,
+        0x4007333333333333u64, 0x43d0000000000000u64, 0x43e0000000000000u64,
+        0x43e0000000000001u64, 0x43efffffffffffffu64
+    ];
+    var i: i64 = 0;
+    while (i < 15) {
+        let a: f32 = f32_from_bits(p32[i]);
+        var j: i64 = 0;
+        while (j < 15) {
+            let b: f32 = f32_from_bits(p32[j]);
+            var op: i64 = 1;
+            while (op <= 8) {
+                h = mix(h, norm32(f32_to_bits(tmod::diff_f32_arith(op, a, b))).trunc_u64());
+                op = op + 1;
+            }
+            op = 0;
+            while (op <= 10) {
+                h = mix(h, tmod::diff_f32_pred(op, a, b).trunc_u64());
+                op = op + 1;
+            }
+            h = mix(h, tmod::diff_float_short_circuit(a, b).trunc_u64());
+            j = j + 1;
+        }
+        h = mix(h, norm32(f32_to_bits(tmod::diff_f32_select(a, a, f32_from_bits(p32[(i + 1) % 15])))).trunc_u64());
+        h = mix(h, norm64(f64_to_bits(tmod::diff_f64_from_f32(a))));
+        h = mix(h, tmod::diff_float_while_count(a).trunc_u64());
+        h = mix(h, tmod::diff_float_for_count(a).trunc_u64());
+        h = mix(h, tmod::diff_f32_truth(a).trunc_u64());
+        h = mix(h, tmod::diff_f32_bool_cast(a).trunc_u64());
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 12) {
+        let a: f64 = f64_from_bits(p64[i]);
+        var j: i64 = 0;
+        while (j < 12) {
+            let b: f64 = f64_from_bits(p64[j]);
+            var op: i64 = 1;
+            while (op <= 8) {
+                h = mix(h, norm64(f64_to_bits(tmod::diff_f64_arith(op, a, b))));
+                op = op + 1;
+            }
+            op = 0;
+            while (op <= 10) {
+                h = mix(h, tmod::diff_f64_pred(op, a, b).trunc_u64());
+                op = op + 1;
+            }
+            j = j + 1;
+        }
+        h = mix(h, norm64(f64_to_bits(tmod::diff_f64_select(a, a, f64_from_bits(p64[(i + 1) % 12])))));
+        h = mix(h, norm32(f32_to_bits(tmod::diff_f32_from_f64(a))).trunc_u64());
+        h = mix(h, tmod::diff_float_do_count(a).trunc_u64());
+        h = mix(h, tmod::diff_f64_truth(a).trunc_u64());
+        h = mix(h, tmod::diff_f64_bool_cast(a).trunc_u64());
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 10) {
+        h = mix(h, norm32(f32_to_bits(tmod::diff_f32_constant(i))).trunc_u64());
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 12) {
+        h = mix(h, norm64(f64_to_bits(tmod::diff_f64_constant(i))));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 8) {
+        let v: i64 = si[i];
+        h = mix(h, norm32(f32_to_bits(tmod::diff_f32_from_i64(v))).trunc_u64());
+        h = mix(h, norm64(f64_to_bits(tmod::diff_f64_from_i64(v))));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 15) {
+        let v: u64 = su[i];
+        h = mix(h, norm32(f32_to_bits(tmod::diff_f32_from_u64(v))).trunc_u64());
+        h = mix(h, norm64(f64_to_bits(tmod::diff_f64_from_u64(v))));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 11) {
+        h = mix(h, tmod::diff_f32_to_i64(f32_from_bits(f32_i64_bits[i])).trunc_u64());
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 10) {
+        h = mix(h, tmod::diff_f64_to_i64(f64_from_bits(f64_i64_bits[i])).trunc_u64());
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 8) {
+        h = mix(h, tmod::diff_f32_to_u64(f32_from_bits(f32_u64_bits[i])));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < 8) {
+        h = mix(h, tmod::diff_f64_to_u64(f64_from_bits(f64_u64_bits[i])));
+        i = i + 1;
+    }
+    if (h == @EXPECTED@u64) { return 0; }
+    return 1;
+}

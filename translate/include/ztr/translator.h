@@ -71,6 +71,13 @@ struct IntInfo {
     bool valid = false;
 };
 
+enum class FloatKind {
+    None,
+    F32,
+    F64,
+    Unsupported,
+};
+
 struct Val {
     std::string code;
     clang::QualType qt;
@@ -123,6 +130,12 @@ public:
 
     // types
     bool intInfo(clang::QualType qt, IntInfo& out) const;
+    FloatKind floatKind(clang::QualType qt) const;
+    bool isSupportedFloat(clang::QualType qt) const;
+    std::string floatZeroLiteral(clang::QualType qt) const;
+    std::string floatOneLiteral(clang::QualType qt) const;
+    std::string formatFloatBits(clang::QualType qt, uint64_t bits) const;
+    bool checkFloatFeatures(const clang::Expr* e);
     bool isVoidType(clang::QualType qt) const;
     bool isPointerType(clang::QualType qt) const;
     bool isRecordType(clang::QualType qt) const;
@@ -219,6 +232,7 @@ public:
     std::vector<LoopCtx> loopStack;
     int switchDepth = 0;
     int unsupportedDepth = 0;
+    bool floatEnvReported = false;
 
 private:
     bool hadError = false;

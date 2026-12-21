@@ -56,6 +56,144 @@ EOR
     pass=$((pass+1))
 done
 
+# Scalar float/double cases: reference uses IEEE round-to-nearest without
+# contraction or fast-math; translated modules run on native and LLVM
+# default/--opt configurations where the LLVM host clang is available.
+for src in "$ROOT/translate/tests/cases"/float_*.c; do
+    name=$(basename "$src" .c)
+    dir="$TMP/float-$name"
+    mkdir -p "$dir"
+    if ! "$CLANG" -std=c99 --target=x86_64-unknown-linux-gnu -O2 \
+            -ffp-contract=off -fno-fast-math "$src" -o "$dir/ref" >"$dir/clang.log" 2>&1; then
+        echo "FAIL $name (float): reference C compile failed"; head -20 "$dir/clang.log"; fail=$((fail+1)); continue
+    fi
+    "$dir/ref"; rc=$?
+    if [ "$rc" -ne 0 ]; then
+        echo "FAIL $name (float): reference C exited $rc"; fail=$((fail+1)); continue
+    fi
+    if ! "$ZTR" "$src" --entry main --module tmod -o "$dir/tmod.zcr" >"$dir/ztr.log" 2>&1; then
+        echo "FAIL $name (float): conversion failed"; head -20 "$dir/ztr.log"; fail=$((fail+1)); continue
+    fi
+    if grep -Fq 'ztr_' "$dir/tmod.zcr"; then
+        echo "FAIL $name (float): generated source contains a ztr_ artifact"; fail=$((fail+1)); continue
+    fi
+    cat > "$dir/root.zcr" <<'EOR'
+use tmod
+fn main() i64 {
+    unsafe { return tmod::main(); }
+}
+EOR
+    for cfg in "native-default|" "native-opt|--opt" "llvm-default|--backend=llvm" "llvm-opt|--backend=llvm --opt"; do
+        label=${cfg%%|*}
+        flags=${cfg#*|}
+        case "$label" in
+            llvm-*)
+                if ! command -v clang >/dev/null 2>&1; then
+                    echo "SKIP $name (float, $label): clang unavailable"
+                    continue
+                fi
+                ;;
+        esac
+        # shellcheck disable=SC2086
+        if ! "$ZINCAR" build "$dir/root.zcr" --target=linux-x86_64 $flags \
+                --module-source "$dir/tmod.zcr" -o "$dir/zin-$label" \
+                >"$dir/build-$label.log" 2>&1; then
+            echo "FAIL $name (float, $label): Zincar compile failed"
+            head -20 "$dir/build-$label.log"; fail=$((fail+1)); continue
+        fi
+        "$dir/zin-$label"; zrc=$?
+        if [ "$zrc" -ne 0 ]; then
+            echo "FAIL $name (float, $label): Zincar program exited $zrc"; fail=$((fail+1)); continue
+        fi
+        echo "PASS $name (float, $label)"
+        pass=$((pass+1))
+    done
+done
+
+# Bit-exact float differential checksum against the C reference, exercising
+# f32_to_bits/f64_to_bits output across literals, arithmetic, conversions,
+# comparisons/NaN truthiness, signed zero, subnormals and control flow.
+float_diff_src="$ROOT/translate/tests/float/differential.c"
+float_diff_root="$ROOT/translate/tests/float/root.zcr.in"
+float_diff_entries="diff_f32_arith diff_f64_arith diff_f32_pred diff_f64_pred diff_f32_select diff_f64_select diff_float_short_circuit diff_float_while_count diff_float_do_count diff_float_for_count diff_f32_from_i64 diff_f64_from_i64 diff_f32_from_u64 diff_f64_from_u64 diff_f32_to_i64 diff_f64_to_i64 diff_f32_to_u64 diff_f64_to_u64 diff_f32_from_f64 diff_f64_from_f32 diff_f32_truth diff_f64_truth diff_f32_bool_cast diff_f64_bool_cast diff_f32_constant diff_f64_constant"
+if "$CLANG" -std=c99 -O2 -ffp-contract=off -fno-fast-math -DFLOAT_REF_MAIN \
+        --target=x86_64-unknown-linux-gnu "$float_diff_src" \
+        -o "$TMP/float-diff-ref" >"$TMP/float-diff-c.log" 2>&1 &&
+   "$TMP/float-diff-ref" >"$TMP/float-diff-expected.txt" 2>"$TMP/float-diff-ref.err" &&
+   [ "$(wc -l < "$TMP/float-diff-expected.txt" | tr -d ' ')" -eq 1 ] &&
+   grep -Eq '^[0-9a-f]{16}$' "$TMP/float-diff-expected.txt"; then
+    expected=$(cat "$TMP/float-diff-expected.txt")
+    entry_args=""
+    for entry in $float_diff_entries; do entry_args="$entry_args --entry $entry"; done
+    # shellcheck disable=SC2086
+    if ! "$ZTR" "$float_diff_src" $entry_args --module tmod \
+            -o "$TMP/float-diff-tmod.zcr" >"$TMP/float-diff-ztr.log" 2>&1; then
+        echo "FAIL float differential: conversion failed"; head -20 "$TMP/float-diff-ztr.log"; fail=$((fail+1))
+    elif grep -Fq 'ztr_' "$TMP/float-diff-tmod.zcr"; then
+        echo "FAIL float differential: generated source contains a ztr_ artifact"; fail=$((fail+1))
+    else
+        sed "s/@EXPECTED@/0x${expected}/g" "$float_diff_root" > "$TMP/float-diff-root.zcr"
+        if ! grep -Fq "0x${expected}u64" "$TMP/float-diff-root.zcr"; then
+            echo "FAIL float differential: checksum substitution failed"; fail=$((fail+1))
+        else
+            for cfg in "native-default|" "native-opt|--opt" "llvm-default|--backend=llvm" "llvm-opt|--backend=llvm --opt"; do
+                label=${cfg%%|*}
+                flags=${cfg#*|}
+                case "$label" in
+                    llvm-*)
+                        if ! command -v clang >/dev/null 2>&1; then
+                            echo "SKIP float differential ($label): clang unavailable"
+                            continue
+                        fi
+                        ;;
+                esac
+                # shellcheck disable=SC2086
+                if ! "$ZINCAR" build "$TMP/float-diff-root.zcr" --target=linux-x86_64 $flags \
+                        --module-source "$TMP/float-diff-tmod.zcr" \
+                        -o "$TMP/float-diff-$label" >"$TMP/float-diff-build-$label.log" 2>&1; then
+                    echo "FAIL float differential ($label): Zincar compile failed"
+                    head -20 "$TMP/float-diff-build-$label.log"; fail=$((fail+1)); continue
+                fi
+                "$TMP/float-diff-$label"; drc=$?
+                if [ "$drc" -ne 0 ]; then
+                    echo "FAIL float differential ($label): checksum $expected mismatch (exit $drc)"
+                    fail=$((fail+1)); continue
+                fi
+                echo "PASS float differential ($label): bits match C reference $expected"
+                pass=$((pass+1))
+            done
+        fi
+    fi
+else
+    echo "FAIL float differential: reference compile/run failed"
+    cat "$TMP/float-diff-c.log" 2>/dev/null
+    cat "$TMP/float-diff-ref.err" 2>/dev/null
+    fail=$((fail+1))
+fi
+
+# Float generated-source shape: exact bit literals, explicit condition
+# comparisons and no translator artifact names.
+if "$ZTR" "$ROOT/translate/tests/cases/float_control.c" --entry main --module float_shape \
+        -o "$TMP/float-shape.zcr" >"$TMP/float-shape.log" 2>&1 &&
+   grep -Fq 'f32_from_bits(0x' "$TMP/float-shape.zcr" &&
+   grep -Fq 'f64_from_bits(0x' "$TMP/float-shape.zcr" &&
+   grep -Eq 'if \(.* != f64_from_bits\(0x0000000000000000u64\)\)' "$TMP/float-shape.zcr" &&
+   ! grep -Fq 'ztr_' "$TMP/float-shape.zcr"; then
+    echo "PASS float source shape"; pass=$((pass+1))
+else
+    echo "FAIL float source shape"; cat "$TMP/float-shape.log"
+    [ ! -f "$TMP/float-shape.zcr" ] || cat "$TMP/float-shape.zcr"
+    fail=$((fail+1))
+fi
+
+# Float CLI feature summary and help text advertise the supported subset.
+if "$ZTR" --list-features 2>&1 | grep -Fq 'C float -> f32' &&
+   "$ZTR" --list-features 2>&1 | grep -Fq 'long double' &&
+   "$ZTR" --help 2>&1 | grep -Fq 'Scalar C float/double'; then
+    echo "PASS float CLI feature list"; pass=$((pass+1))
+else
+    echo "FAIL float CLI feature list"; fail=$((fail+1))
+fi
 # Constant arrays use native literals without changing fallback initialization.
 if "$ZTR" "$ROOT/translate/tests/cases/array_initializers.c" --entry main --module arrays \
         -o "$TMP/arrays.zcr" >"$TMP/arrays.log" 2>&1 &&
@@ -310,12 +448,18 @@ else
     fail=$((fail+1))
 fi
 
-# Determinism: two runs must produce identical bytes.
-src="$ROOT/translate/tests/cases/int_arith.c"
-"$ZTR" "$src" --entry main --module tmod -o "$TMP/d1.zcr" >/dev/null 2>&1
-"$ZTR" "$src" --entry main --module tmod -o "$TMP/d2.zcr" >/dev/null 2>&1
-if cmp -s "$TMP/d1.zcr" "$TMP/d2.zcr"; then
-    echo "PASS determinism"; pass=$((pass+1))
+# Determinism: two runs must produce identical bytes for integer and float input.
+det_ok=1
+for det_src in "$ROOT/translate/tests/cases/int_arith.c" \
+               "$ROOT/translate/tests/cases/float_arith.c"; do
+    "$ZTR" "$det_src" --entry main --module tmod -o "$TMP/d1.zcr" >/dev/null 2>&1
+    "$ZTR" "$det_src" --entry main --module tmod -o "$TMP/d2.zcr" >/dev/null 2>&1
+    if ! cmp -s "$TMP/d1.zcr" "$TMP/d2.zcr"; then
+        det_ok=0
+    fi
+done
+if [ "$det_ok" -eq 1 ]; then
+    echo "PASS determinism (integer and float)"; pass=$((pass+1))
 else
     echo "FAIL determinism: outputs differ"; fail=$((fail+1))
 fi
@@ -344,6 +488,27 @@ for src in "$ROOT/translate/tests/unsupported"/*.c; do
     fi
     if ! grep -q "error:" "$TMP/$name.log"; then
         echo "FAIL unsupported/$name: no diagnostic emitted"; fail=$((fail+1)); continue
+    fi
+    expect=""
+    case "$name" in
+        long_double) expect="long double" ;;
+        float_array) expect="floating-point" ;;
+        float_struct) expect="floating-point field" ;;
+        float_pointer) expect="pointers to floating-point" ;;
+        float_pointer_cast) expect="pointers to floating-point" ;;
+        float_address) expect="taking the address of floating-point" ;;
+        float_global) expect="floating-point global" ;;
+        float_libm) expect="external function 'sqrt'" ;;
+        float_math_builtin) expect="external function '__builtin_sqrt'" ;;
+        float_varargs) expect="variadic function" ;;
+        float_complex) expect="complex" ;;
+        float_fenv|float_fenv_round) expect="floating-point environment, rounding-mode" ;;
+        float_nonstandard) expect="only C float and double" ;;
+        float_fpcontract) expect="contraction or fast-math" ;;
+    esac
+    if [ -n "$expect" ] && ! grep -Fq "$expect" "$TMP/$name.log"; then
+        echo "FAIL unsupported/$name: missing diagnostic text: $expect"
+        cat "$TMP/$name.log"; fail=$((fail+1)); continue
     fi
     echo "PASS unsupported/$name"; pass=$((pass+1))
 done

@@ -76,6 +76,58 @@ static const HelperDef kHelpers[] = {
      "    }\n"
      "    return 0;\n"
      "}\n"},
+
+    {"u64_to_f64",
+     "fn u64_to_f64(x: u64) f64 {\n"
+     "    let hi = ushr64(x, 11);\n"
+     "    let lo = x & 2047u64;\n"
+     "    return f64_from_i64(hi.trunc_i64()) * f64_from_i64(2048) + f64_from_i64(lo.trunc_i64());\n"
+     "}\n"},
+    {"u64_to_f32",
+     "fn u64_to_f32(x: u64) f32 {\n"
+     "    if (x == 0u64) { return f32_from_bits(0x00000000u32); }\n"
+     "    var t: u64 = x;\n"
+     "    var k: i64 = 0;\n"
+     "    while (t > 1u64) {\n"
+     "        t = ushr64(t, 1);\n"
+     "        k = k + 1;\n"
+     "    }\n"
+     "    if (k <= 23) { return f32_from_i64(x.trunc_i64()); }\n"
+     "    let shift: i64 = k - 23;\n"
+     "    var sig: u64 = ushr64(x, shift);\n"
+     "    let rem: u64 = x & ((1u64 << shift) - 1u64);\n"
+     "    let half: u64 = 1u64 << (shift - 1);\n"
+     "    if (rem > half || (rem == half && (sig & 1u64) != 0u64)) {\n"
+     "        sig = sig + 1u64;\n"
+     "        if (sig == 16777216u64) {\n"
+     "            sig = ushr64(sig, 1);\n"
+     "            k = k + 1;\n"
+     "        }\n"
+     "    }\n"
+     "    let exp: u64 = (k + 127).trunc_u64();\n"
+     "    let bits: u64 = (exp << 23) | (sig & 8388607u64);\n"
+     "    return f32_from_bits(bits.trunc_u32());\n"
+     "}\n"},
+    {"u64_from_f64",
+     "fn u64_from_f64(x: f64) u64 {\n"
+     "    let signbit: u64 = 0x8000000000000000u64;\n"
+     "    let two63 = f64_from_bits(0x43e0000000000000u64);\n"
+     "    if (x >= two63) {\n"
+     "        let low: i64 = i64_from_f64(x - two63);\n"
+     "        return low.trunc_u64() + signbit;\n"
+     "    }\n"
+     "    return i64_from_f64(x).trunc_u64();\n"
+     "}\n"},
+    {"u64_from_f32",
+     "fn u64_from_f32(x: f32) u64 {\n"
+     "    let signbit: u64 = 0x8000000000000000u64;\n"
+     "    let two63 = f32_from_bits(0x5f000000u32);\n"
+     "    if (x >= two63) {\n"
+     "        let low: i64 = i64_from_f32(x - two63);\n"
+     "        return low.trunc_u64() + signbit;\n"
+     "    }\n"
+     "    return i64_from_f32(x).trunc_u64();\n"
+     "}\n"},
 };
 } // namespace
 

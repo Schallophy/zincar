@@ -3,8 +3,10 @@
 #include <clang/AST/ExprConcepts.h>
 #include <clang/AST/OperationKinds.h>
 #include <clang/AST/Type.h>
+#include <clang/Basic/LangOptions.h>
 #include <clang/Basic/TargetInfo.h>
 #include <clang/Lex/Lexer.h>
+#include <llvm/ADT/APFloat.h>
 #include <llvm/ADT/APInt.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -12,6 +14,7 @@
 #include <cctype>
 #include <climits>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <optional>
@@ -690,6 +693,7 @@ bool Translator::isTruthValueExpr(const Expr* e) const {
 
 bool Translator::tryEvalInt(const Expr* e, long long& out) const {
     if (!e) return false;
+    if (e->getType()->isFloatingType() || e->getType()->isAnyComplexType()) return false;
     Expr::EvalResult er;
     if (!const_cast<Expr*>(e)->EvaluateAsInt(er, *Ctx)) return false;
     if (!er.Val.isInt()) return false;
@@ -726,6 +730,91 @@ std::string Translator::convertTo(const Val& v, QualType to, std::vector<std::st
     bool codeInt = !vCodeQT.isNull() && intInfo(vCodeQT, codeI);
     bool toPtr = ct->isPointerType();
     bool fromPtr = from->isPointerType();
+    FloatKind toFk = floatKind(ct);
+    FloatKind fromFk = floatKind(from);
+    bool toFloat = (toFk == FloatKind::F32 || toFk == FloatKind::F64);
+    bool fromFloat = (fromFk == FloatKind::F32 || fromFk == FloatKind::F64);
+    if (ct->isAnyComplexType() || from->isAnyComplexType()) {
+        error(loc, "complex floating-point conversions are not supported by the Zincar translator");
+        return ret(v.code, ct);
+    }
+    if (ct->isFloatingType() && toFk == FloatKind::Unsupported) {
+        error(loc, "floating-point type '" + ct.getAsString() +
+                   "' is not supported (only C float and double are supported)");
+        return ret(v.code, ct);
+    }
+    if (from->isFloatingType() && fromFk == FloatKind::Unsupported) {
+        error(loc, "floating-point type '" + from.getAsString() +
+                   "' is not supported (only C float and double are supported)");
+        return ret(v.code, ct);
+    }
+    auto pointerToFloatOrComplex = [](QualType qt) {
+        bool indirect = false;
+        while (qt->isPointerType()) {
+            indirect = true;
+            qt = qt->getAs<PointerType>()->getPointeeType();
+        }
+        return indirect && (qt->isFloatingType() || qt->isAnyComplexType());
+    };
+    if (toPtr && pointerToFloatOrComplex(ct)) {
+        error(loc, "pointers to floating-point types are not supported by Zincar");
+        return ret(v.code, ct);
+    }
+    if (fromPtr && pointerToFloatOrComplex(from)) {
+        error(loc, "pointers to floating-point types are not supported by Zincar");
+        return ret(v.code, ct);
+    }
+    if (toFloat) {
+        if (fromFloat) {
+            if (fromFk == toFk) return ret(v.code, ct);
+            if (fromFk == FloatKind::F32 && toFk == FloatKind::F64)
+                return ret("f64_from_f32(" + v.code + ")", ct);
+            return ret("f32_from_f64(" + v.code + ")", ct);
+        }
+        if (fromInt) {
+            if (!fromI.valid) {
+                error(loc, "unsupported integer conversion to floating-point type");
+                return ret(v.code, ct);
+            }
+            if (fromI.bits == 64 && fromI.isUnsigned) {
+                std::string src = (codeInt && codeI.bits == 64 && codeI.isUnsigned && !codeI.isBool)
+                    ? v.code : truncateConversion(v.code, "u64");
+                std::string helper = toFk == FloatKind::F32 ? "u64_to_f32" : "u64_to_f64";
+                return ret(helperCall(helper) + "(" + src + ")", ct);
+            }
+            std::string src = (codeInt && !codeI.isBool && codeI.bits == 64 && !codeI.isUnsigned)
+                ? v.code : truncateConversion(v.code, "i64");
+            std::string builtin = toFk == FloatKind::F32 ? "f32_from_i64" : "f64_from_i64";
+            return ret(builtin + "(" + src + ")", ct);
+        }
+        error(loc, "unsupported conversion from '" + from.getAsString() + "' to floating-point type '" +
+                   ct.getAsString() + "'");
+        return ret(v.code, ct);
+    }
+    if (fromFloat && toInt) {
+        std::string src = v.code;
+        std::string zero = floatZeroLiteral(from);
+        if (toI.isBool) {
+            return ret("(" + src + " != " + zero + ")", Ctx->BoolTy);
+        }
+        if (toI.bits == 64 && toI.isUnsigned) {
+            std::string helper = fromFk == FloatKind::F32 ? "u64_from_f32" : "u64_from_f64";
+            return ret(helperCall(helper) + "(" + src + ")", ct);
+        }
+        std::string builtin = fromFk == FloatKind::F32 ? "i64_from_f32" : "i64_from_f64";
+        std::string call = builtin + "(" + src + ")";
+        if (toI.bits == 64) return ret(call, ct);
+        std::string zt = zincarIntType(ct);
+        if (zt.empty()) {
+            error(loc, "unsupported integer destination for floating-point conversion");
+            return ret(call, ct);
+        }
+        return ret(truncateConversion(call, zt), ct);
+    }
+    if (fromFloat) {
+        error(loc, "cannot convert floating-point value to '" + ct.getAsString() + "'");
+        return ret(v.code, ct);
+    }
     if (toInt && fromInt) {
         if (toI.isBool) {
             if (codeInt && codeI.isBool) return ret(v.code, vCodeQT);
@@ -963,6 +1052,11 @@ std::string Translator::emitLValueAddress(const Expr* e, std::vector<std::string
             if (it != locals.end()) {
                 const LocalInfo& info = it->second;
                 if (info.isStruct) return info.zname;
+                if (vd->getType()->isFloatingType() || vd->getType()->isAnyComplexType()) {
+                    if (!hasErrors())
+                        error(dr->getExprLoc(), "taking the address of a floating-point local is not supported by Zincar (float pointers are unsupported)");
+                    return "0";
+                }
                 if (info.addressTaken) return info.zname;
                 if (info.isArray) {
                     // Address of an array object requires a pointer-to-array type,
@@ -1049,6 +1143,8 @@ std::string Translator::emitCondition(const Expr* e, std::vector<std::string>& p
     if (emittedLiteral(code, lit)) return lit != 0 ? "1" : "0";
     if ((!v.qt.isNull() && v.qt->isBooleanType()) || isTruthValueExpr(e))
         return code;
+    if (isSupportedFloat(v.qt))
+        return normalizeExpression("(" + code + ") != " + floatZeroLiteral(v.qt));
     return code + " != 0";
 }
 
@@ -1233,16 +1329,25 @@ Val Translator::emitUnary(const UnaryOperator* uo, std::vector<std::string>& pre
                 (!v.qt.isNull() && v.qt->isBooleanType()) ||
                 (!v.codeType.isNull() && v.codeType->isBooleanType()))
                 return Val{v.code, rt, false, Ctx->BoolTy};
+            if (isSupportedFloat(v.qt))
+                return Val{"(" + v.code + " != " + floatZeroLiteral(v.qt) + ")", rt, false, Ctx->BoolTy};
             return Val{"(" + v.code + " != 0)", rt, false, Ctx->BoolTy};
         }
         std::vector<std::string> subPre;
         Val v = emitExpr(operand, subPre);
         for (const auto& p : subPre) pre.push_back(p);
+        if (isSupportedFloat(v.qt))
+            return Val{"(" + v.code + " == " + floatZeroLiteral(v.qt) + ")", rt, false, Ctx->BoolTy};
         return Val{"!(" + v.code + ")", rt, false, Ctx->BoolTy};
     }
     std::vector<std::string> subPre;
     Val v = emitExpr(uo->getSubExpr(), subPre);
     for (const auto& p : subPre) pre.push_back(p);
+    if (uo->getOpcode() == UO_Minus && isSupportedFloat(rt)) {
+        std::string base = (isSimpleIdent(v.code) || hasOuterParens(v.code))
+            ? v.code : "(" + v.code + ")";
+        return Val{"-" + base, rt, false, rt};
+    }
     switch (uo->getOpcode()) {
         case UO_Minus: {
             if (!intInfo(rt, ti)) {
@@ -1324,6 +1429,7 @@ std::string Translator::emitIncDec(const UnaryOperator* uo, std::vector<std::str
     QualType qt = lv.qt.isNull() ? sub->getType() : lv.qt;
     std::string zt = zincarType(qt);
     if (zt.empty()) { error(uo->getExprLoc(), "unsupported operand type for ++/--"); return "0"; }
+    bool isFloat = isSupportedFloat(qt);
     bool isPtr = isPointerType(qt);
     unsigned ptrSize = 1;
     if (isPtr) {
@@ -1336,6 +1442,9 @@ std::string Translator::emitIncDec(const UnaryOperator* uo, std::vector<std::str
     }
     std::string op = inc ? " + " : " - ";
     auto computeNew = [&](const std::string& oldExpr) -> std::string {
+        if (isFloat) {
+            return "(" + oldExpr + op + floatOneLiteral(qt) + ")";
+        }
         if (isPtr) {
             if (ptrSize == 1) return oldExpr + op + "1";
             return oldExpr + op + std::to_string(ptrSize);
@@ -1583,6 +1692,18 @@ bool Translator::tryEmitSmallMemcpyToLocal(const CallExpr* ce, std::vector<std::
 
 Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool discard) {
     if (!e) return Val{"0", QualType(), true};
+    if (!e->getType().isNull()) {
+        if (e->getType()->isAnyComplexType()) {
+            error(e->getExprLoc(), "complex floating-point values are not supported by the Zincar translator");
+            return Val{"0", e->getType()};
+        }
+        if (floatKind(e->getType()) == FloatKind::Unsupported) {
+            error(e->getExprLoc(), "floating-point type '" + e->getType().getAsString() +
+                  "' is not supported (only C float and double are supported)");
+            return Val{"0", e->getType()};
+        }
+    }
+    checkFloatFeatures(e);
     // Discarded lvalues need not have a Clang lvalue-to-rvalue cast.
     if (e->isLValue() && e->getType().isVolatileQualified()) {
         error(e->getExprLoc(), "access through a volatile lvalue is not supported");
@@ -1607,9 +1728,25 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
     if (auto* cl = dyn_cast<CharacterLiteral>(e)) {
         return Val{emitBitPattern(cl->getValue()), cl->getType(), false, Ctx->LongLongTy};
     }
-    if (isa<FloatingLiteral>(e)) {
-        error(e->getExprLoc(), "floating-point values are not supported by Zincar v0");
-        return Val{"0", e->getType()};
+    if (auto* fl = dyn_cast<FloatingLiteral>(e)) {
+        FloatKind fk = floatKind(fl->getType());
+        if (fk != FloatKind::F32 && fk != FloatKind::F64) {
+            error(e->getExprLoc(), "floating-point type '" + fl->getType().getAsString() +
+                  "' is not supported (only C float and double are supported)");
+            return Val{"0", fl->getType()};
+        }
+        llvm::APFloat ap = fl->getValue();
+        const llvm::fltSemantics& sem = fk == FloatKind::F32
+            ? llvm::APFloat::IEEEsingle() : llvm::APFloat::IEEEdouble();
+        if (&ap.getSemantics() != &sem) {
+            error(e->getExprLoc(), "unsupported floating-point literal semantics");
+            return Val{"0", fl->getType()};
+        }
+        llvm::APInt bits = ap.bitcastToAPInt();
+        uint64_t raw = fk == FloatKind::F32
+            ? static_cast<uint64_t>(bits.getZExtValue() & 0xffffffffULL)
+            : bits.getZExtValue();
+        return Val{formatFloatBits(fl->getType(), raw), fl->getType(), false, fl->getType()};
     }
     if (auto* sl = dyn_cast<StringLiteral>(e)) {
         // Direct string expressions occur as decayed arrays in well-formed C;
@@ -1735,6 +1872,39 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 std::string tmp = freshTemp("set");
                 std::string zt = zincarType(lhsQT);
                 pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(newp) + ";");
+                pre.push_back(normalizeExpression(lv.code) + " = " + tmp + ";");
+                return Val{tmp, lhsQT, false, lhsQT};
+            }
+            FloatKind compFk = floatKind(compResQT);
+            if (compFk == FloatKind::F32 || compFk == FloatKind::F64) {
+                FloatKind compLhsFk = floatKind(compLhsQT);
+                if (compLhsFk != compFk) {
+                    error(ca->getExprLoc(), "incompatible floating-point compound assignment computation types");
+                    return Val{"0", lhsQT};
+                }
+                const char* ops = nullptr;
+                switch (ca->getOpcode()) {
+                    case BO_AddAssign: ops = " + "; break;
+                    case BO_SubAssign: ops = " - "; break;
+                    case BO_MulAssign: ops = " * "; break;
+                    case BO_DivAssign: ops = " / "; break;
+                    default:
+                        error(ca->getExprLoc(), "unsupported compound assignment operator for floating-point values");
+                        return Val{"0", lhsQT};
+                }
+                std::string oldConv = convertTo(Val{old, lhsQT}, compLhsQT, rp, lhs->getExprLoc());
+                std::string rhsConv = convertTo(rv, compLhsQT, rp, rhs->getExprLoc());
+                std::string computed = "(" + oldConv + ops + rhsConv + ")";
+                std::string stored = convertTo(Val{computed, compResQT, false, compResQT}, lhsQT, rp, ca->getExprLoc());
+                for (const auto& p : rp) pre.push_back(p);
+                if (discard && isSimpleIdent(lv.code)) {
+                    pre.push_back(lv.code + " = " + normalizeExpression(stored) + ";");
+                    return Val{"", lhsQT, true};
+                }
+                std::string tmp = freshTemp("set");
+                std::string zt = zincarType(lhsQT);
+                if (zt.empty()) zt = "i64";
+                pre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(stored) + ";");
                 pre.push_back(normalizeExpression(lv.code) + " = " + tmp + ";");
                 return Val{tmp, lhsQT, false, lhsQT};
             }
@@ -1889,6 +2059,8 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             auto truthCode = [&](const Val& v, const Expr* src) -> std::string {
                 if ((!v.qt.isNull() && v.qt->isBooleanType()) || isTruthValueExpr(src))
                     return normalizeExpression(v.code);
+                if (isSupportedFloat(v.qt))
+                    return normalizeExpression("(" + v.code + " != " + floatZeroLiteral(v.qt) + ")");
                 return normalizeExpression(v.code) + " != 0";
             };
             std::vector<std::string> lpre;
@@ -1910,13 +2082,17 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             std::string rtruth = truthCode(rv, bo->getRHS());
             if (rpre.empty()) {
                 for (const auto& p : lpre) pre.push_back(p);
-                return Val{"(" + ltruth + (isAnd ? " && " : " || ") + rtruth + ")",
+                std::string combined = "((" + ltruth + ") " + (isAnd ? "&&" : "||") +
+                                       " (" + rtruth + "))";
+                return Val{"(" + normalizeExpression(combined) + ")",
                            bo->getType(), false, Ctx->BoolTy};
             }
             // Control-flow lowering for side-effecting right operand.
             for (const auto& p : lpre) pre.push_back(p);
+            bool floatLogic = isSupportedFloat(lv.qt) || isSupportedFloat(rv.qt);
             std::string tmp = freshTemp("logic");
-            pre.push_back("var " + tmp + ": i32 = " + std::string(isAnd ? "0" : "1") + ";");
+            pre.push_back("var " + tmp + ": " + (floatLogic ? "i64" : "i32") + " = " +
+                          std::string(isAnd ? "0" : "1") + ";");
             std::ostringstream block;
             std::string lcond = isAnd ? ltruth : "!(" + ltruth + ")";
             block << "if (" << lcond << ") {\n";
@@ -1964,6 +2140,29 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             std::vector<std::string> lpre, rpre;
             Val lv = emitExpr(bo->getLHS(), lpre);
             Val rv = emitExpr(bo->getRHS(), rpre);
+            if (isSupportedFloat(lv.qt) || isSupportedFloat(rv.qt)) {
+                QualType target = isSupportedFloat(lv.qt) ? lv.qt : rv.qt;
+                if (isSupportedFloat(lv.qt) && isSupportedFloat(rv.qt) &&
+                    floatKind(lv.qt) != floatKind(rv.qt)) {
+                    target = (floatKind(lv.qt) == FloatKind::F64 || floatKind(rv.qt) == FloatKind::F64)
+                        ? Ctx->DoubleTy : Ctx->FloatTy;
+                }
+                std::string l = convertTo(lv, target, lpre, bo->getLHS()->getExprLoc());
+                std::string r = convertTo(rv, target, rpre, bo->getRHS()->getExprLoc());
+                if (!rpre.empty() && !isLiteralCode(l)) {
+                    std::string zt = zincarType(target);
+                    if (!zt.empty()) {
+                        std::string tmp = freshTemp("cmp");
+                        lpre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(l) + ";");
+                        l = tmp;
+                    }
+                }
+                for (const auto& p : lpre) pre.push_back(p);
+                for (const auto& p : rpre) pre.push_back(p);
+                lv = Val{l, target, false, target};
+                rv = Val{r, target, false, target};
+                return Val{emitComparison(bo, lv, rv, pre), bo->getType(), false, Ctx->BoolTy};
+            }
             if (!rpre.empty()) {
                 if (!isLiteralCode(lv.code)) {
                     std::string zt = zincarType(lv.qt);
@@ -1991,6 +2190,44 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
             for (const auto& p : lpre) pre.push_back(p);
             for (const auto& p : rpre) pre.push_back(p);
             return Val{emitShift(bo, lv, rv, pre), bo->getType(), false, bo->getType()};
+        }
+        // Floating-point arithmetic (scalar binary32/binary64). No identity
+        // folding or reassociation: every operator rounds once and preserves
+        // signed zero and NaN behavior.
+        if (isSupportedFloat(bo->getType()) || isSupportedFloat(bo->getLHS()->getType()) ||
+            isSupportedFloat(bo->getRHS()->getType())) {
+            BinaryOperatorKind op = bo->getOpcode();
+            const char* opstr = nullptr;
+            switch (op) {
+                case BO_Add: opstr = " + "; break;
+                case BO_Sub: opstr = " - "; break;
+                case BO_Mul: opstr = " * "; break;
+                case BO_Div: opstr = " / "; break;
+                default:
+                    error(bo->getExprLoc(), "unsupported operator on floating-point values");
+                    return Val{"0", bo->getType()};
+            }
+            QualType rt = bo->getType();
+            if (!isSupportedFloat(rt)) {
+                error(bo->getExprLoc(), "unsupported result type for floating-point arithmetic");
+                return Val{"0", rt};
+            }
+            std::vector<std::string> lpre, rpre;
+            Val lv = emitExpr(bo->getLHS(), lpre);
+            Val rv = emitExpr(bo->getRHS(), rpre);
+            std::string l = convertTo(lv, rt, lpre, bo->getLHS()->getExprLoc());
+            std::string r = convertTo(rv, rt, rpre, bo->getRHS()->getExprLoc());
+            if (!rpre.empty() && !isLiteralCode(l)) {
+                std::string zt = zincarType(rt);
+                if (!zt.empty()) {
+                    std::string tmp = freshTemp("op");
+                    lpre.push_back("let " + tmp + ": " + zt + " = " + normalizeExpression(l) + ";");
+                    l = tmp;
+                }
+            }
+            for (const auto& p : lpre) pre.push_back(p);
+            for (const auto& p : rpre) pre.push_back(p);
+            return Val{"(" + l + opstr + r + ")", rt, false, rt};
         }
         // Plain arithmetic / bitwise
         {
@@ -2098,7 +2335,7 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
         std::string zt = zincarType(rt);
         if (zt.empty()) { error(co->getExprLoc(), "unsupported conditional result type"); return Val{"0", rt}; }
         std::string tmp = freshTemp("cond");
-        std::string zero = (rt->isPointerType() || isIntegerOrBool(rt)) ? "0" : "0";
+        std::string zero = isSupportedFloat(rt) ? floatZeroLiteral(rt) : "0";
         pre.push_back("var " + tmp + ": " + zt + " = " + zero + ";");
         std::vector<std::string> tp, fp;
         Val tv = emitExpr(co->getTrueExpr(), tp);
@@ -2133,10 +2370,23 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
     if (auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(e)) {
         if (uett->getKind() == UETT_SizeOf || uett->getKind() == UETT_PreferredAlignOf ||
             uett->getKind() == UETT_AlignOf) {
+            QualType argType = uett->isArgumentType() ? uett->getArgumentType()
+                                                      : uett->getArgumentExpr()->getType();
+            if (!argType.isNull()) {
+                if (argType->isAnyComplexType()) {
+                    error(e->getExprLoc(), "complex floating-point types are not supported by the Zincar translator");
+                    return Val{"0", e->getType()};
+                }
+                if (floatKind(argType) == FloatKind::Unsupported) {
+                    error(e->getExprLoc(), "floating-point type '" + argType.getAsString() +
+                          "' is not supported (only C float and double are supported)");
+                    return Val{"0", e->getType()};
+                }
+            }
             long long cv = 0;
             if (!tryEvalInt(e, cv)) {
                 // Evaluate alignment through ASTContext for a type argument.
-                QualType qt = uett->getArgumentType();
+                QualType qt = uett->isArgumentType() ? uett->getArgumentType() : QualType();
                 if (!qt.isNull()) {
                     if (uett->getKind() == UETT_SizeOf) {
                         if (!qt->isConstantSizeType()) { error(e->getExprLoc(), "sizeof of non-constant size type is not supported"); return Val{"0", e->getType()}; }
@@ -2157,6 +2407,8 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
     if (auto* ive = dyn_cast<ImplicitValueInitExpr>(e)) {
         QualType qt = ive->getType();
         if (qt->isPointerType()) return Val{"0", qt, false, qt};
+        if (isSupportedFloat(qt))
+            return Val{floatZeroLiteral(qt), qt, false, qt};
         IntInfo ii;
         if (intInfo(qt, ii))
             return Val{ii.isBool ? "false" : "0", qt, false,
@@ -2231,13 +2483,12 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
         if (kind == CK_NullToPointer) {
             return Val{"0", to, false, to};
         }
-        if (kind == CK_IntegralToFloating || kind == CK_FloatingToIntegral || kind == CK_FloatingCast) {
-            error(cast->getExprLoc(), "floating-point conversions are not supported by Zincar v0");
-            return Val{"0", to};
-        }
         if (kind == CK_BitCast || kind == CK_AddressSpaceConversion ||
             kind == CK_IntegralCast || kind == CK_IntegralToPointer || kind == CK_PointerToIntegral ||
-            kind == CK_IntegralToBoolean || kind == CK_BooleanToSignedIntegral ||
+            kind == CK_IntegralToBoolean || kind == CK_FloatingToBoolean ||
+            kind == CK_IntegralToFloating || kind == CK_FloatingToIntegral ||
+            kind == CK_FloatingCast ||
+            kind == CK_BooleanToSignedIntegral ||
             kind == CK_PointerToBoolean || kind == CK_NoOp || kind == CK_LValueBitCast) {
             std::vector<std::string> subPre;
             Val inner = emitExpr(cast->getSubExpr(), subPre);
