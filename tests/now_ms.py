@@ -32,8 +32,12 @@ def sampled_clock(cli, work):
     tool = work / "now_ms.zcr"
     text = (ROOT / TOOL).read_text(encoding="utf-8")
     assert text.count("use std.time") == 1
-    tool.write_text(text.replace("use std.time", 'import "sample.zcr"'), encoding="utf-8")
+    tool.write_text(text.replace("use std.time", "use time"), encoding="utf-8")
     sample = work / "sample.zcr"
+    exe = work / ("now_ms.exe" if os.name == "nt" else "now_ms")
+
+    def path_arg(path):
+        return path.relative_to(ROOT).as_posix() if os.name == "nt" else str(path)
 
     def fixture(expression):
         sample.write_text(
@@ -42,7 +46,12 @@ def sampled_clock(cli, work):
             "pub fn utc_now() self::TimestampResult {\n"
             f"    return self::TimestampResult.{expression};\n"
             "}\n", encoding="ascii")
-        return run(ROOT, cli, tool.relative_to(ROOT) if os.name == "nt" else tool)
+        build = subprocess.run(
+            [*cli, "build", path_arg(tool), "--safe", "--module-source",
+             path_arg(sample), "-o", path_arg(exe)],
+            cwd=ROOT, capture_output=True, timeout=60)
+        assert (build.returncode, build.stderr) == (0, b""), build
+        return subprocess.run([exe], cwd=work, capture_output=True, timeout=30)
 
     for seconds, nanos in ((-62_167_219_200, 0), (-2, 999_999_999),
                            (-1, 999_999_999), (0, 0), (0, 999_999), (0, 1_000_000),

@@ -72,18 +72,25 @@ fn mk_build(z1, zas, src, tflag, out, cas, env) i64 {
 }
 
 // A run of the driver: exit code in the high half, captured stdout length in the low half.
-fn mk_drive(drv, cc, as, target, src, out, env, buf, cap) i64 {
-    let av = alloc(8 * 8);
+fn mk_drive_mods(drv, cc, as, target, src, out, mod1, mod2, env, buf, cap) i64 {
+    let av = alloc(9 * 8);
     put64(av + 0, drv);
     put64(av + 8, cc);
     put64(av + 16, as);
     put64(av + 24, target);
     put64(av + 32, src);
     put64(av + 40, out);
-    put64(av + 48, 0);
+    var k = 6;
+    if (mod1 != 0) { put64(av + k * 8, mod1); k = k + 1; }
+    if (mod2 != 0) { put64(av + k * 8, mod2); k = k + 1; }
+    put64(av + k * 8, 0);
     let r = tst_capture_all(av, env, buf, cap);
     put8(buf + tst_len(r), 0);        // mk_has scans to NUL; the capture is not terminated
     return r;
+}
+
+fn mk_drive(drv, cc, as, target, src, out, env, buf, cap) i64 {
+    return mk_drive_mods(drv, cc, as, target, src, out, 0, 0, env, buf, cap);
 }
 
 // 1 when needle appears inside the NUL-terminated haystack.
@@ -298,6 +305,23 @@ fn main(hp, sp) i64 {
     let g2 = mk_drive(drv, z1, zas, target, ghostp, ghostbin, env, buf, CAP - 1);
     mk_ok(st, "... and the driver still says up to date", tst_code(g2) == 0 && mk_has(buf, "is up to date") == 1);
 
+    let legfile = alloc(1024);
+    tst_path(legfile, scratch, "mk_legacy_file.zcr");
+    let legfilebin = alloc(1024);
+    tst_path(legfilebin, scratch, "mk_legacy_file");
+    let legstd = alloc(1024);
+    tst_path(legstd, scratch, "mk_legacy_std.zcr");
+    let legstdbin = alloc(1024);
+    tst_path(legstdbin, scratch, "mk_legacy_std");
+    fl_put_str(legfile, FILE_READ, "import \"mk_ghostfile.zcr\";\nfn main() i64 { return 0; }\n");
+    let lf1 = mk_drive(drv, z1, zas, target, legfile, legfilebin, env, buf, CAP - 1);
+    mk_ok(st, "a legacy quoted file import is rejected with use/include guidance",
+          tst_code(lf1) == 1 && mk_has(buf, "legacy import directive is no longer supported") == 1);
+    fl_put_str(legstd, FILE_READ, "import \"std:io\";\nfn main() i64 { return 0; }\n");
+    let ls1 = mk_drive(drv, z1, zas, target, legstd, legstdbin, env, buf, CAP - 1);
+    mk_ok(st, "a legacy quoted std import is rejected with use/include guidance",
+          tst_code(ls1) == 1 && mk_has(buf, "legacy import directive is no longer supported") == 1);
+
     let rtp = alloc(1024);
     tst_path(rtp, scratch, "mk_rt.zcr");
     let rtbin = alloc(1024);
@@ -358,7 +382,7 @@ fn main(hp, sp) i64 {
     let ac_fail = mk_drive(drv, z1, as_copy, target, p1, outp, env, buf, CAP - 1);
     mk_ok(st, "an in-place tool change misses the cache and preserves the previous artifact",
           tst_code(ac_fail) == 1 && mk_has(buf, "assemble failed") == 1 && tst_run_quiet(rav, env) == 7);
-    tst_out("[9/9] module imports, visibility and rebuilds\n");
+    tst_out("[9/9] modules, visibility and explicit source registration\n");
     let mod_entry = alloc(1024);
     let mod_lib = alloc(1024);
     let mod_leaf = alloc(1024);
@@ -372,41 +396,50 @@ fn main(hp, sp) i64 {
     let mod_run = alloc(16);
     put64(mod_run, mod_out);
     put64(mod_run + 8, 0);
+    let mod_lib_flag = alloc(1024);
+    let mod_leaf_flag = alloc(1024);
+    let mod_legacy_flag = alloc(1024);
+    tst_cat(mod_lib_flag, "--module-source=", mod_lib);
+    tst_cat(mod_leaf_flag, "--module-source=", mod_leaf);
+    tst_cat(mod_legacy_flag, "--module-source=", mod_legacy);
     mk_ok(st, "write module and legacy include fixtures",
           fl_put_str(mod_leaf, FILE_READ, "module leaf;\npub const bias = 1;\npub fn value() i64 { return self::bias; }\n") == 0 &&
-          fl_put_str(mod_lib, FILE_READ, "module math;\nimport \"mod_leaf.zcr\";\npub struct Box { value: i64 }\npub var count = 39;\nconst one = 1;\nfn secret() i64 { return self::one + leaf::value(); }\npub fn value() i64 { return self::count + self::secret(); }\n") == 0 &&
+          fl_put_str(mod_lib, FILE_READ, "module math;\nuse leaf\npub struct Box { value: i64 }\npub var count = 39;\nconst one = 1;\nfn secret() i64 { return self::one + leaf::value(); }\npub fn value() i64 { return self::count + self::secret(); }\n") == 0 &&
           fl_put_str(mod_legacy, FILE_READ, "const pub = 1;\nfn legacy() i64 { return pub; }\n") == 0 &&
-          fl_put_str(mod_entry, FILE_READ, "include \"mod_legacy.zcr\";\nimport \"mod_lib.zcr\";\nimport \"mod_lib.zcr\";\nfn main() i64 { let b: *math::Box = alloc(8); b.value = math::value(); return b.value + legacy(); }\n") == 0);
-    let m1 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
-    mk_ok(st, "namespaced symbols coexist with legacy include and repeated imports",
+          fl_put_str(mod_entry, FILE_READ, "include \"mod_legacy.zcr\";\nuse math\nuse math\nfn main() i64 { let b: *math::Box = alloc(8); b.value = math::value(); return b.value + legacy(); }\n") == 0);
+    let m1 = mk_drive_mods(drv, z1, zas, target, mod_entry, mod_out, mod_lib_flag, mod_leaf_flag, env, buf, CAP - 1);
+    mk_ok(st, "namespaced symbols coexist with legacy include and repeated module selection",
           tst_code(m1) == 0 && tst_run_quiet(mod_run, env) == 42);
-    let m2 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
-    mk_ok(st, "an unchanged module build hits the cache",
-          tst_code(m2) == 0 && mk_has(buf, "is up to date") == 1);
+    let m2 = mk_drive_mods(drv, z1, zas, target, mod_entry, mod_out, mod_lib_flag, mod_leaf_flag, env, buf, CAP - 1);
+    mk_ok(st, "explicit module sources bypass the executable cache",
+          tst_code(m2) == 0 && mk_has(buf, "is up to date") == 0 && tst_run_quiet(mod_run, env) == 42);
     fl_put_str(mod_leaf, FILE_READ, "module leaf;\npub const bias = 2;\npub fn value() i64 { return self::bias; }\n");
-    let m3 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
-    mk_ok(st, "changing a transitive import rebuilds the executable",
+    let m3 = mk_drive_mods(drv, z1, zas, target, mod_entry, mod_out, mod_lib_flag, mod_leaf_flag, env, buf, CAP - 1);
+    mk_ok(st, "changing a transitive module source rebuilds the executable",
           tst_code(m3) == 0 && tst_run_quiet(mod_run, env) == 43);
-    fl_put_str(mod_entry, FILE_READ, "import \"mod_lib.zcr\";\nfn main() i64 { return math::secret(); }\n");
-    let m4 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    fl_put_str(mod_entry, FILE_READ, "use math\nfn main() i64 { return math::secret(); }\n");
+    let m4 = mk_drive_mods(drv, z1, zas, target, mod_entry, mod_out, mod_lib_flag, mod_leaf_flag, env, buf, CAP - 1);
     mk_ok(st, "private module symbols are inaccessible to importers",
           tst_code(m4) == 1 && mk_has(buf, "module symbol is private") == 1);
-    fl_put_str(mod_entry, FILE_READ, "import \"mod_lib.zcr\";\nfn main() i64 { return leaf::value(); }\n");
-    let m5 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
-    mk_ok(st, "transitive imports do not expose a module to the entry file",
+    fl_put_str(mod_entry, FILE_READ, "use math\nfn main() i64 { return leaf::value(); }\n");
+    let m5 = mk_drive_mods(drv, z1, zas, target, mod_entry, mod_out, mod_lib_flag, mod_leaf_flag, env, buf, CAP - 1);
+    mk_ok(st, "transitive module selection does not expose a module to the entry file",
           tst_code(m5) == 1 && mk_has(buf, "module is not imported by this file") == 1);
-    fl_put_str(mod_entry, FILE_READ, "import \"mod_legacy.zcr\";\nfn main() i64 { return 0; }\n");
-    let m6 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
-    mk_ok(st, "import requires a module declaration",
-          tst_code(m6) == 1 && mk_has(buf, "imported file requires a module declaration") == 1);
-    fl_put_str(mod_entry, FILE_READ, "fn main() i64 {\nimport \"mod_lib.zcr\";\nreturn 0;\n}\n");
-    let m7 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
-    mk_ok(st, "an import inside a function is rejected",
-          tst_code(m7) == 1 && mk_has(buf, "import must be at top level") == 1);
+    fl_put_str(mod_entry, FILE_READ, "fn main() i64 { return 0; }\n");
+    let m6 = mk_drive_mods(drv, z1, zas, target, mod_entry, mod_out, mod_legacy_flag, 0, env, buf, CAP - 1);
+    mk_ok(st, "a listed module source requires a module declaration",
+          tst_code(m6) == 1 && mk_has(buf, "must begin with module") == 1);
+    fl_put_str(mod_entry, FILE_READ, "fn main() i64 {\nuse math\nreturn 0;\n}\n");
+    let m7 = mk_drive_mods(drv, z1, zas, target, mod_entry, mod_out, mod_lib_flag, mod_leaf_flag, env, buf, CAP - 1);
+    mk_ok(st, "a use directive inside a function is rejected",
+          tst_code(m7) == 1 && mk_has(buf, "use must be at top level") == 1);
     fl_put_str(mod_leaf, FILE_READ, "module math;\npub fn value() i64 { return 1; }\n");
-    fl_put_str(mod_entry, FILE_READ, "import \"mod_lib.zcr\";\nfn main() i64 { return 0; }\n");
-    let m8 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    fl_put_str(mod_entry, FILE_READ, "use math\nfn main() i64 { return 0; }\n");
+    let m8 = mk_drive_mods(drv, z1, zas, target, mod_entry, mod_out, mod_lib_flag, mod_leaf_flag, env, buf, CAP - 1);
     mk_ok(st, "two files cannot claim the same module name",
-          tst_code(m8) == 1 && mk_has(buf, "duplicate or reserved module name") == 1);
+          tst_code(m8) == 1 && mk_has(buf, "duplicate listed module") == 1);
+    let m9 = mk_drive(drv, z1, zas, target, mod_entry, mod_out, env, buf, CAP - 1);
+    mk_ok(st, "bare use does not search the filesystem",
+          tst_code(m9) == 1 && mk_has(buf, "unknown local module") == 1);
     return tst_summary(st, "S3j");
 }

@@ -68,12 +68,6 @@ fn sd_std_record(tag) {
     return 0;
 }
 
-// Quoted import/include operands still reserve only the colon prefix.
-fn sd_std_name(p, n) {
-    if (n < 4 || !sd_eq(p, "std:", 4)) { return 0; }
-    return sd_std_atom(p + 4, n - 4);
-}
-
 // Recognize Windows roots from host launch context, never the output target.
 fn sd_win_sep(c) { return c == 47 || c == 92; }
 fn sd_win_anchor(p, n) {
@@ -551,9 +545,10 @@ fn sd_directive_end(p, n, start) {
     return i == n || (i + 1 < n && get8(p + i) == 47 && get8(p + i + 1) == 47);
 }
 
-// Match one stripped line. Return kind (0, include=1, import=2, use std=3, use local=4).
-// A malformed line-initial use std/local directive returns -1/-2. 'use' alone stays
-// contextual. out receives the operand pointer and byte length on success.
+// Match one stripped line. Return kind (0, include=1, use std=3, use local=4).
+// A legacy line-initial import directive returns -3. A malformed line-initial
+// use std/local directive returns -1/-2. 'use' alone stays contextual. out
+// receives the operand pointer and byte length on success.
 fn sd_match(out, p, n) {
     var i = 0;
     while (i < n && sd_ws(get8(p + i))) { i = i + 1; }
@@ -561,9 +556,9 @@ fn sd_match(out, p, n) {
     if (i + 7 <= n && sd_eq(p + i, "include", 7)) {
         i = i + 7;
         kind = 1;
-    } else if (i + 6 <= n && sd_eq(p + i, "import", 6)) {
-        i = i + 6;
-        kind = 2;
+    } else if (i + 6 <= n && sd_eq(p + i, "import", 6) &&
+               (i + 6 == n || sd_ws(get8(p + i + 6)))) {
+        return -3;
     } else if (i + 3 <= n && sd_eq(p + i, "use", 3)) {
         i = i + 3;
         kind = 3;

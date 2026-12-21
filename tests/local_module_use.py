@@ -13,14 +13,14 @@ def exercise(compiler, root, target, work, *, cli, env=None, relative=lambda p: 
         return f
 
     main = source("main.zcr", """use geometry
+use decoy
 use std.io
-import "geometry.zcr"
 fn main() i64 {
     io::println("local source set");
     return geometry::value().geometry::add(decoy::value());
 }
 """)
-    source("geometry.zcr", "module decoy;\npub fn value() i64 { return 2; }\n")
+    decoy = source("geometry.zcr", "module decoy;\npub fn value() i64 { return 2; }\n")
     geometry = source("oddname.zcr", """// not module decoy
 /* header comment */
 module geometry
@@ -57,7 +57,7 @@ fn hidden() i64 { return 0; }
             folder = work / "new place & space"
             folder.mkdir()
             geometry = geometry.rename(folder / "different name.zcr")
-        paths = [math, unused, geometry]
+        paths = [math, unused, decoy, geometry]
         p = preview(main, paths)
         assert p.returncode == 0 and p.stdout and not p.stderr, p
         if cli:
@@ -72,7 +72,7 @@ fn hidden() i64 { return 0; }
             assert not stamp.exists()
 
     # A module-shaped filename is not implicit input, including a real file
-    # beside the entry. Explicit quoted paths remain separate from bare use.
+    # beside the entry. Bare use requires an explicit source registration.
     absent = source("missing.zcr", "use geometry\nfn main() i64 { return 0; }\n")
     p = preview(absent, [])
     assert p.returncode == 1 and b"unknown local module" in p.stderr, p
@@ -110,9 +110,19 @@ fn hidden() i64 { return 0; }
     p = preview(malformed, [math])
     assert p.returncode == 1 and b"expected use <module>" in p.stderr, p
 
+    for label, body in (
+        ("legacy-file-import.zcr", 'import "raw-explicit.zcr"\nfn main() i64 { return 0; }\n'),
+        ("legacy-std-import.zcr", 'import "std:option"\nfn main() i64 { return 0; }\n'),
+    ):
+        f = source(label, body)
+        p = preview(f, [])
+        assert p.returncode == 1 and not p.stdout, p
+        assert b"legacy import directive is no longer supported" in p.stderr, p
+        assert b"use 'use <module>;'" in p.stderr and b'include "path";' in p.stderr, p
+
     if cli:
         before = geometry.read_bytes()
-        p = driver("build", relative(main), *cli_listed([geometry, math]), "-o", relative(geometry))
+        p = driver("build", relative(main), *cli_listed([geometry, math, decoy]), "-o", relative(geometry))
         assert p.returncode == 2 and b"points at a listed module source" in p.stderr, p
         assert geometry.read_bytes() == before
         if not windows:
@@ -120,7 +130,7 @@ fn hidden() i64 { return 0; }
             assert p.returncode == 2 and b"--module-source requires build, check, emit-c-abi or run --native" in p.stderr, p
 
     # Explicit file-level raw authority never makes the functions safe to
-    # call, and never transfers to adjacent imports or their users.
+    # call, and never transfers to adjacent modules or their users.
     unsafe_mod = source("raw-layout.zcr", """// allow raw operations only in this file
 unsafe module raw_layout
 fn backing() i64 {
@@ -157,7 +167,7 @@ fn main() i64 {
         p = subprocess.run([exe], cwd=work, env=env, capture_output=True, timeout=15)
         assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
 
-    quoted = source("quoted.zcr", """import "raw-explicit.zcr"
+    header_entry = source("explicit-entry.zcr", """use raw_explicit
 fn main() i64 {
     var a = 0;
     unsafe { a = raw_explicit::value(); }
@@ -165,7 +175,7 @@ fn main() i64 {
 }
 """)
     explicit = source("raw-explicit.zcr", "unsafe module raw_explicit;\npub fn value() i64 { return 42; }\n")
-    p = preview(quoted, [])
+    p = preview(header_entry, [explicit])
     assert p.returncode == 0 and p.stdout and not p.stderr, p
 
     for name, body, contains in (
@@ -179,23 +189,24 @@ fn main() i64 {
         p = preview(source(name, body), raw_paths)
         assert p.returncode == 1 and not p.stdout and contains in p.stderr, p
 
-    source("bad-importer.zcr", "module sibling\nuse raw_layout\npub fn bad() i64 { return raw_layout::ordinary(); }\n")
-    imported = source("raw-transitive.zcr", 'import "bad-importer.zcr";\nfn main() i64 { return 0; }\n')
-    p = preview(imported, [unsafe_mod])
+    bad_importer = source("bad-importer.zcr",
+                          "module sibling\nuse raw_layout\npub fn bad() i64 { return raw_layout::ordinary(); }\n")
+    imported = source("raw-transitive.zcr", 'use sibling\nfn main() i64 { return 0; }\n')
+    p = preview(imported, [unsafe_mod, bad_importer])
     assert p.returncode == 1 and not p.stdout and b"requires an unsafe context" in p.stderr, p
 
     for body, contains in (
         ("unsafe\nmodule raw_explicit;\npub fn value() i64 { return 42; }\n",
-         b"unsafe module declaration must be on its own line"),
+         b"must begin with module"),
         ("unsafe module raw_explicit; pub fn value() i64 { return 42; }\n",
-         b"unsafe module declaration must be on its own line"),
+         b"must begin with module"),
         ("unsafe module raw_explicit;\npub fn value() i64 { return missing; }\n",
          b"undefined variable missing"),
         ("unsafe module raw_explicit;\nmodule second;\npub fn value() i64 { return 42; }\n",
          b"duplicate or reserved module name"),
     ):
         explicit.write_bytes(body.encode("ascii"))
-        p = preview(quoted, [])
+        p = preview(header_entry, [explicit])
         assert p.returncode == 1 and not p.stdout and contains in p.stderr, p
 
-    print("UNSAFE MODULE PASS: checked caller and import boundaries, listed and quoted headers")
+    print("UNSAFE MODULE PASS: checked caller and module boundaries, listed and explicit headers")

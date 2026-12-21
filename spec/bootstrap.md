@@ -48,7 +48,9 @@ snapshots (`src/compiler` + `src/rt`; anchors cut before the rename keep `src/zi
 sources under `compiler/` and `rt/`, those two `lib/` sources, and `compiler/main.modules`,
 `compiler/as.modules` and `compiler/jitc.modules`. Anchor builds pass module sources from the snapshot
 itself (`--module-source=compiler/...` relative to `src`); older anchors without manifests are built
-without module flags. The first anchor is built by the Python seed; each
+without module flags. Frozen snapshots that predate the import retirement keep their quoted `import`
+sources and are compiled only by their predecessor anchor, never by the live compiler, whose loader
+rejects that retired syntax. The first anchor is built by the Python seed; each
 later one by the previous anchor. `bootstrap.lock` lists the chain; every anchor's
 `PROVENANCE.md` records its source commit, language version and build recipe. Naming is
 `bootstrap/YYYY.MM.DD-<shortsha>/`; anchors are immutable and only ever appended.

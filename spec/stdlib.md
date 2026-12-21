@@ -366,8 +366,8 @@ The text argument of `io::print`, `io::println`, `io::eprint`, `io::eprintln`,
 template such as `f"x = {x}, ok = {ok}"` (see language specification §3.29).
 An f-string is a format-output template, not a `str` value: assigning it,
 returning it, or passing it to another function is a compile-time error.
-The sink must resolve to the standard `std.io` module (`use std.io` or the
-legacy `import "std:io"`), not a local module with the same name. Raw `str`
+The sink must resolve to the standard `std.io` module (`use std.io`),
+not a local module with the same name. Raw `str`
 arguments retain the behavior above; `"x = {x}"` remains a literal string.
 `io::write_all`, `io::write_bytes_line`, `io::read`, and the sockets/file
 helpers are unchanged.

@@ -13,7 +13,7 @@ stage=$5
 lib=$(pwd -P)/lib
 
 # The compiler registry owns identity, ordering and paths. Use the real
-# standard import spelling, then resolve the actual path in the AST tool.
+# standard module selection form, then resolve the actual path in the AST tool.
 "$ast" --std-registry > "$stage/stdlib.tsv"
 test -s "$stage/stdlib.tsv"
 set --

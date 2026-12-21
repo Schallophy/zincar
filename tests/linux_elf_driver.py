@@ -114,13 +114,13 @@ def check_external(driver, compiler, assembler):
         entry = app / "main.zcr"
         entry.write_text(
             'include "$RT";\ninclude "lib/sliceio.zcr";\n'
-            'import "./counter.zcr";\n'
-            f'import "{app}/counter.zcr";\n'
-            'fn main() i64 { return counter::value(); }\n',
+            'include "./counter.zcr";\n'
+            f'include "{app}/counter.zcr";\n'
+            'fn main() i64 { return value(); }\n',
             encoding="ascii")
         counter = app / "counter.zcr"
-        module = 'module counter;\npub fn value() i64 { return %d; }\n'
-        counter.write_text(module % 42, encoding="ascii")
+        plain = "fn value() i64 { return %d; }\n"
+        counter.write_text(plain % 42, encoding="ascii")
         run([cli, "check", "--safe", "main.zcr"], app)
         run([cli, "check", "--safe"], app)
         run([cli, "build", "--safe", "-o", "manifest"], app)
@@ -133,7 +133,7 @@ def check_external(driver, compiler, assembler):
         assert b"is up to date" in run(args, app).stdout
         assert out.stat().st_mtime_ns == stamp.st_mtime_ns
         before = counter.stat()
-        counter.write_text(module % 44, encoding="ascii")
+        counter.write_text(plain % 44, encoding="ascii")
         os.utime(counter, ns=(before.st_atime_ns, before.st_mtime_ns))
         assert counter.stat().st_mtime_ns == before.st_mtime_ns
         assert b"is up to date" not in run(args, app).stdout
@@ -258,7 +258,7 @@ def check_standard(compiler):
         entry = app / "main.zcr"
         entry.write_text(
             'use std.option;\n'
-            f'import "{root}/lib/option.zcr";\n'
+            'use std.option\n'
             'use std.result\n'
             'fn main() i64 { return option::get_or(option::some(42), 0); }\n',
             encoding="ascii")
@@ -281,10 +281,17 @@ def check_standard(compiler):
         malformed = run([compiler, "main.zcr", "--stdlib-root=" + str(kit), "--emit=ir"], app, expected=1)
         assert b"invalid standard carrier declaration" in malformed.stderr
         (app / "lookalike.zcr").write_bytes(option.read_bytes())
+        entry.write_text('use option\nfn main() i64 { return 42; }\n', encoding="ascii")
+        run([compiler, "main.zcr", "--emit=ir", "--module-source=lookalike.zcr"], app)
         entry.write_text('import "lookalike.zcr";\nfn main() i64 { return 42; }\n', encoding="ascii")
-        run([compiler, "main.zcr", "--emit=ir"], app)
+        failed = run([compiler, "main.zcr"], app, expected=1)
+        assert b"legacy import directive" in failed.stderr and b"include" in failed.stderr and b"use" in failed.stderr
+        entry.write_text('import "std:option";\nfn main() i64 { return 42; }\n', encoding="ascii")
+        failed = run([compiler, "main.zcr"], app, expected=1)
+        assert b"legacy import directive" in failed.stderr and b"include" in failed.stderr and b"use" in failed.stderr
         entry.write_text('include "std:option";\nfn main() i64 { return 42; }\n', encoding="ascii")
-        assert b"expected import of std:option or std:result" in run([compiler, "main.zcr"], app, expected=1).stderr
+        failed = run([compiler, "main.zcr"], app, expected=1)
+        assert b"cannot read file" in failed.stderr
         entry.write_bytes((root / "tests/fixtures/stdio-first.zcr").read_bytes())
         for flags in ([], ["--opt"]):
             run([cli, "build", "main.zcr", "-o", "app", "--safe", *flags], app)
@@ -292,8 +299,8 @@ def check_standard(compiler):
                 io = subprocess.run(["./app"], cwd=app, input=data, capture_output=True, timeout=15)
                 expected = data + b"|ok\n\n" + "\u8bcd😀\n\n\u8bcd😀\n\n".encode()
                 assert (io.returncode, io.stdout, io.stderr) == (0, expected, b"note\n"), io
-        print("logical std:io: checked stdin/stdout/stderr, empty/binary input and optimized build")
-        print("logical standard modules: reserved identity, alias, relocated root and cache bypass")
+        print("logical std.io: checked stdin/stdout/stderr, empty/binary input and optimized build")
+        print("logical standard modules: reserved identity, repeated selection, relocated root and cache bypass")
 
 
 def warm_benchmark(old, driver, compiler, assembler):
