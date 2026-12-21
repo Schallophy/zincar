@@ -26,6 +26,9 @@ for src in "$ROOT/translate/tests/cases"/*.c; do
     if ! "$ZTR" "$src" --entry main --module tmod -o "$dir/tmod.zcr" >"$dir/ztr.log" 2>&1; then
         echo "FAIL $name: conversion failed"; cat "$dir/ztr.log"; fail=$((fail+1)); continue
     fi
+    if grep -Fq 'ztr_' "$dir/tmod.zcr"; then
+        echo "FAIL $name: generated source contains a ztr_ artifact name"; fail=$((fail+1)); continue
+    fi
     cat > "$dir/root.zcr" <<'EOR'
 import "tmod.zcr";
 fn main() i64 {
@@ -67,6 +70,19 @@ if ZTR="$ZTR" ZINCAR="$ZINCAR" CLANG="$CLANG" sh "$ROOT/translate/tests/source-h
     echo "PASS Zincar source materialization"; pass=$((pass+1))
 else
     echo "FAIL Zincar source materialization"; fail=$((fail+1))
+fi
+
+# Side-effecting subscripts are evaluated once in compound assignments, while
+# constant indexes and direct statement assignments stay compact.
+if "$ZTR" "$ROOT/translate/tests/cases/sequenced_assignments.c" --entry main --module tmod \
+        -o "$TMP/sequenced.zcr" >"$TMP/sequenced.log" 2>&1 &&
+   grep -Eq 'let idx[0-9]+: i64 = self::next\(\);' "$TMP/sequenced.zcr" &&
+   ! grep -Fq 'ztr_' "$TMP/sequenced.zcr"; then
+    echo "PASS side-effecting subscript temporaries"; pass=$((pass+1))
+else
+    echo "FAIL side-effecting subscript temporaries"; cat "$TMP/sequenced.log"
+    [ ! -f "$TMP/sequenced.zcr" ] || cat "$TMP/sequenced.zcr"
+    fail=$((fail+1))
 fi
 
 # C labels sharing one body use a single native Zincar case list.
@@ -115,8 +131,8 @@ fi
 # Exercise both native for and while fallback through the same output.
 if "$ZTR" "$ROOT/translate/tests/cases/for_preserve.c" --entry main --module loops \
         -o "$TMP/for-source.zcr" >"$TMP/for-source.log" 2>&1 &&
-   grep -Fq 'for (var i: i64 = 1; i <= n; i = (i + 1))' "$TMP/for-source.zcr" &&
-   grep -Fq 'for (step = 0; step < 4; step = (step + 1))' "$TMP/for-source.zcr" &&
+   grep -Fq 'for (var i: i64 = 1; i <= n; i = i + 1)' "$TMP/for-source.zcr" &&
+   grep -Fq 'for (step = 0; step < 4; step = step + 1)' "$TMP/for-source.zcr" &&
    grep -Fq 'for (;;) {' "$TMP/for-source.zcr" &&
    grep -Fq 'while (1) {' "$TMP/for-source.zcr"; then
     echo "PASS native for and fallback source"; pass=$((pass+1))
@@ -132,10 +148,8 @@ if "$ZTR" "$ROOT/translate/tests/cases/uint64_ops.c" --entry main --module u64op
    grep -Fq 'ushr64(' "$TMP/u64ops.zcr" &&
    grep -Fq 'udiv64(' "$TMP/u64ops.zcr" &&
    grep -Fq 'urem64(' "$TMP/u64ops.zcr" &&
-   ! grep -Eq 'fn ztr_(ushr64|udiv64|urem64)|helperCall' "$TMP/u64ops.zcr" &&
-   ! grep -Fq 'ztr_ushr64' "$TMP/u64ops.zcr" &&
-   ! grep -Fq 'ztr_udiv64' "$TMP/u64ops.zcr" &&
-   ! grep -Fq 'ztr_urem64' "$TMP/u64ops.zcr"; then
+   ! grep -Fq 'ztr_' "$TMP/u64ops.zcr" &&
+   ! grep -Eq 'fn ztr_(ushr64|udiv64|urem64)|helperCall' "$TMP/u64ops.zcr"; then
     echo "PASS native u64 builtins"; pass=$((pass+1))
 else
     echo "FAIL native u64 builtins"; cat "$TMP/u64ops.log"

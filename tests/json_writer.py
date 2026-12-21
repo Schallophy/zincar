@@ -78,7 +78,7 @@ fn emit_num(v: i64) i64 {
         var d = x % 10;
         if (d < 0) { d = 0 - d; }
         i = i - 1;
-        b[i] = 48 + d;
+        b[i] = (48 + d).trunc_u8();
         x = x / 10;
     }
     if (i == 24) { i = 23; b[23] = 48; }
@@ -594,7 +594,7 @@ fn fill_lit(dst: []mut u8, off: i64, lit: []u8) i64 {
 
 fn fill_all(dst: []mut u8, v: i64) i64 {
     var i = 0;
-    while (i < len(dst)) { dst[i] = v; i = i + 1; }
+    while (i < len(dst)) { dst[i] = v.trunc_u8(); i = i + 1; }
     return 0;
 }
 

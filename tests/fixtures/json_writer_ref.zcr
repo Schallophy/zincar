@@ -520,27 +520,27 @@ unsafe fn js_hex4_any(src: []u8, a: i64, b: i64) i64 {
 unsafe fn js_put_utf8(out: []mut u8, w: i64, cp: i64) i64 {
     if (cp < 128) {
         if (w >= len(out)) { return self::W_ERANGE; }
-        out[w] = cp;
+        out[w] = cp.trunc_u8();
         return w + 1;
     }
     if (cp < 2048) {
         if (w + 2 > len(out)) { return self::W_ERANGE; }
-        out[w] = 192 + (cp >> 6);
-        out[w + 1] = 128 + (cp & 63);
+        out[w] = (192 + (cp >> 6)).trunc_u8();
+        out[w + 1] = (128 + (cp & 63)).trunc_u8();
         return w + 2;
     }
     if (cp < 65536) {
         if (w + 3 > len(out)) { return self::W_ERANGE; }
-        out[w] = 224 + (cp >> 12);
-        out[w + 1] = 128 + ((cp >> 6) & 63);
-        out[w + 2] = 128 + (cp & 63);
+        out[w] = (224 + (cp >> 12)).trunc_u8();
+        out[w + 1] = (128 + ((cp >> 6) & 63)).trunc_u8();
+        out[w + 2] = (128 + (cp & 63)).trunc_u8();
         return w + 3;
     }
     if (w + 4 > len(out)) { return self::W_ERANGE; }
-    out[w] = 240 + (cp >> 18);
-    out[w + 1] = 128 + ((cp >> 12) & 63);
-    out[w + 2] = 128 + ((cp >> 6) & 63);
-    out[w + 3] = 128 + (cp & 63);
+    out[w] = (240 + (cp >> 18)).trunc_u8();
+    out[w + 1] = (128 + ((cp >> 12) & 63)).trunc_u8();
+    out[w + 2] = (128 + ((cp >> 6) & 63)).trunc_u8();
+    out[w + 3] = (128 + (cp & 63)).trunc_u8();
     return w + 4;
 }
 
@@ -586,7 +586,7 @@ pub fn string_decode(src: []u8, v: self::Value, out: []mut u8) i64 {
                 else if (e == 110) { bv = 10; }
                 else if (e == 114) { bv = 13; }
                 else { bv = 9; }
-                out[w] = bv;
+                out[w] = bv.trunc_u8();
                 w = w + 1;
                 r = r + 1;
                 continue;
@@ -677,14 +677,14 @@ pub fn string_eq(src: []u8, v: self::Value, expected: []u8) i64 {
             var tmp: [4]u8 = [];
             var n = 0;
             if (cp < 128) {
-                tmp[0] = cp; n = 1;
+                tmp[0] = cp.trunc_u8(); n = 1;
             } else if (cp < 2048) {
-                tmp[0] = 192 + (cp >> 6); tmp[1] = 128 + (cp & 63); n = 2;
+                tmp[0] = (192 + (cp >> 6)).trunc_u8(); tmp[1] = (128 + (cp & 63)).trunc_u8(); n = 2;
             } else if (cp < 65536) {
-                tmp[0] = 224 + (cp >> 12); tmp[1] = 128 + ((cp >> 6) & 63); tmp[2] = 128 + (cp & 63); n = 3;
+                tmp[0] = (224 + (cp >> 12)).trunc_u8(); tmp[1] = (128 + ((cp >> 6) & 63)).trunc_u8(); tmp[2] = (128 + (cp & 63)).trunc_u8(); n = 3;
             } else {
-                tmp[0] = 240 + (cp >> 18); tmp[1] = 128 + ((cp >> 12) & 63);
-                tmp[2] = 128 + ((cp >> 6) & 63); tmp[3] = 128 + (cp & 63); n = 4;
+                tmp[0] = (240 + (cp >> 18)).trunc_u8(); tmp[1] = (128 + ((cp >> 12) & 63)).trunc_u8();
+                tmp[2] = (128 + ((cp >> 6) & 63)).trunc_u8(); tmp[3] = (128 + (cp & 63)).trunc_u8(); n = 4;
             }
             var k = 0;
             while (k < n) {
@@ -1216,7 +1216,7 @@ pub fn writer_i64(w: []mut u8, v: i64) i64 {
             var d = n % 10;
             if (d < 0) { d = 0 - d; }
             i = i - 1;
-            tmp[i] = 48 + d;
+            tmp[i] = (48 + d).trunc_u8();
             n = n / 10;
         }
         if (i == 24) { i = 23; tmp[23] = 48; }
@@ -1352,14 +1352,14 @@ unsafe fn w_parsed_string(hp: i64, src: []u8, v: self::Value) i64 {
         }
         var tmp: [4]u8 = [];
         var n = 0;
-        if (cp < 128) { tmp[0] = cp; n = 1; }
+        if (cp < 128) { tmp[0] = cp.trunc_u8(); n = 1; }
         else if (cp < 2048) {
-            tmp[0] = 192 + (cp >> 6); tmp[1] = 128 + (cp & 63); n = 2;
+            tmp[0] = (192 + (cp >> 6)).trunc_u8(); tmp[1] = (128 + (cp & 63)).trunc_u8(); n = 2;
         } else if (cp < 65536) {
-            tmp[0] = 224 + (cp >> 12); tmp[1] = 128 + ((cp >> 6) & 63); tmp[2] = 128 + (cp & 63); n = 3;
+            tmp[0] = (224 + (cp >> 12)).trunc_u8(); tmp[1] = (128 + ((cp >> 6) & 63)).trunc_u8(); tmp[2] = (128 + (cp & 63)).trunc_u8(); n = 3;
         } else {
-            tmp[0] = 240 + (cp >> 18); tmp[1] = 128 + ((cp >> 12) & 63);
-            tmp[2] = 128 + ((cp >> 6) & 63); tmp[3] = 128 + (cp & 63); n = 4;
+            tmp[0] = (240 + (cp >> 18)).trunc_u8(); tmp[1] = (128 + ((cp >> 12) & 63)).trunc_u8();
+            tmp[2] = (128 + ((cp >> 6) & 63)).trunc_u8(); tmp[3] = (128 + (cp & 63)).trunc_u8(); n = 4;
         }
         var k = 0;
         while (k < n) {

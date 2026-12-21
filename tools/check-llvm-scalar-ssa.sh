@@ -60,3 +60,28 @@ for variant in default optimized; do
     done
     echo "LLVM inline hints $variant: PASS"
 done
+root=$(cd "$(dirname "$0")/.." && pwd)
+for variant in default optimized; do
+    set --
+    if [ "$variant" = optimized ]; then set -- --opt; fi
+    "$compiler" "$root/tests/fixtures/scalar-conversions.zcr" "--target=$target" \
+        --emit=llvm --safe "$@" "--stdlib-root=$root/lib" > "$work/conversions-$variant.ll"
+    set --
+    case "$target" in
+        linux-x86_64) ;;
+        macos-aarch64) set -- -nostartfiles -Wl,-e,_start ;;
+        macos-x86_64) set -- -arch x86_64 ;;
+        *) echo "Unsupported target: $target" >&2; exit 2 ;;
+    esac
+    for opt in 0 2 z; do
+        out="$work/conversions-$variant-O$opt"
+        "$clang_bin" "-O$opt" -Wno-override-module "$@" "$work/conversions-$variant.ll" -o "$out"
+        rc=0
+        "$out" > "$work/stdout" 2> "$work/stderr" || rc=$?
+        if [ "$rc" != 42 ] || [ -s "$work/stdout" ] || [ -s "$work/stderr" ]; then
+            echo "LLVM scalar conversions $variant -O$opt: FAIL (exit $rc)" >&2
+            exit 1
+        fi
+    done
+    echo "LLVM scalar conversions $variant: PASS"
+done
