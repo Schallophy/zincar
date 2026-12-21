@@ -113,5 +113,34 @@ else
     grep -q "unsafe context" "$TMP/reject.log"; ok $? "caller without unsafe is rejected with unsafe-context diagnostic"
 fi
 
+cat > "$TMP/sync_float.c" <<'EOC'
+double mixf(float x, double y, unsigned long long u) {
+    double a = (double)x + y * 0.5 + (double)(float)(int)u;
+    a += (double)u;
+    if (a > 0.0) { a = -a; }
+    return a;
+}
+int main(void) { return mixf(1.0f, 2.0, 4ull) < 0.0 ? 0 : 1; }
+EOC
+"$ZTR" "$TMP/sync_float.c" --entry main --module syncfloat -o "$TMP/syncfloat.zcr" > "$TMP/ztrf.log" 2>&1
+ok $? "translate scalar float/double sample"
+grep -q "f32_from_bits(" "$TMP/syncfloat.zcr" &&
+    grep -q "f64_from_bits(" "$TMP/syncfloat.zcr" &&
+    grep -q "f64_from_f32(" "$TMP/syncfloat.zcr" &&
+    grep -q "f32_from_i64(" "$TMP/syncfloat.zcr" &&
+    grep -q "self::u64_to_f64(" "$TMP/syncfloat.zcr" &&
+    ! grep -q "ztr_" "$TMP/syncfloat.zcr"
+ok $? "generated float module uses ordinary f32/f64 builtins without ztr_ names"
+cat > "$TMP/root_float.zcr" <<'EOZ'
+use syncfloat
+fn main() i64 {
+    unsafe { return syncfloat::main(); }
+}
+EOZ
+"$ZINCAR" build "$TMP/root_float.zcr" --target=linux-x86_64 --safe --module-source "$TMP/syncfloat.zcr" -o "$TMP/sync_float" > "$TMP/build_float.log" 2>&1
+ok $? "current compiler builds generated float module under --safe"
+"$TMP/sync_float"; rc=$?
+[ "$rc" -eq 0 ]; ok $? "generated float module returns expected value (exit 0)"
+
 echo "compiler sync check: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

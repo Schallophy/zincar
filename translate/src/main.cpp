@@ -74,6 +74,7 @@ int main(int argc, char** argv) {
     args.push_back("--target=" + opt.target);
     args.push_back("-fsyntax-only");
     args.push_back("-Wno-everything");
+    args.push_back("-ffp-contract=off");
     args.push_back("-fno-color-diagnostics");
     args.push_back("-ferror-limit=0");
     if (ZTR_RESOURCE_DIR[0] != '\0') {

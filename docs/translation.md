@@ -204,6 +204,22 @@ Key implementation points:
   only when the call is a standalone statement, preserving the returned
   pointer in value contexts; generated parameter aliases cannot collide with C
   locals; `volatile` is rejected instead of silently ignored.
+  - **Floating-point semantics.** Scalar C `float`/`double` map to ordinary
+    Zincar `f32`/`f64` only in the supported standalone subset described
+    below. Floating literals are emitted from Clang `APFloat` bits through
+    `f32_from_bits(...u32)` or `f64_from_bits(...u64)` because Zincar has no
+    decimal float literal syntax yet, so decimal rounding, hex floats, signed
+    zero, subnormal values, overflow and underflow follow the selected Clang
+    target exactly. Clang's usual arithmetic conversions insert explicit
+    integer/float and `f32`/`f64` conversions; no implicit mixed-type
+    operation reaches generated source. Floating-point operations are not
+    reassociated, contracted or folded in the translator. Floating C
+    conditions and logical operands lower to explicit nonzero comparisons
+    (NaN is true, signed zero is false) because Zincar has no float
+    truthiness. Unsigned 64-bit conversions that Zincar's signed `i64`
+    builtins cannot express exactly use small natural-named module helpers
+    emitted only when needed. Everything outside this scalar model is
+    diagnosed and fails conversion.
 - **Determinism.** Naming is ordered by source file/line/column with collision
   suffixes; declarations are emitted in a fixed dependency order; formatting
   is a deterministic brace-depth pass; output contains no timestamps, random
@@ -214,7 +230,12 @@ Key implementation points:
 The authoritative list is `zincartr --list-features`. In short:
 
 - Integer family (`_Bool`, signed/unsigned 8/16/32/64-bit), enums, typedefs;
-  no floating point or 128-bit integers.
+  no 128-bit integers.
+- Ordinary scalar floating point in reachable functions: C `float` → Zincar
+  `f32` and `double` → `f64` for local bindings, parameters and returns (not
+  `main`), with supported arithmetic, comparisons, conditions, conversions,
+  assignments and exact bit-pattern literals. See the scalar floating-point
+  subset below for the exact model and rejected constructs.
 - Pointers, pointer arithmetic and comparisons, null, fixed local arrays of
   scalar elements and array-to-pointer decay. Dense constant initializers
   use native Zincar array literals when all values fit the literal syntax.
@@ -233,13 +254,94 @@ The authoritative list is `zincartr --list-features`. In short:
   expressions.
 - String and character literals (NUL-terminated strings, byte escapes), macros and
   conditional compilation through Clang preprocessing.
-- `sizeof`/`alignof`, casts between integers and pointers, conditional and
-  logical operators, compound assignment, and compound literals of integer
-  type when read directly as values (not addressed or assigned through).
+- `sizeof`/`alignof`, casts between integers, pointers and supported floating
+  types, conditional and logical operators, compound assignment, and compound
+  literals of integer type when read directly as values (not addressed or
+  assigned through).
 
 All unsupported constructs are diagnosed with `error:` and fail conversion;
-see `translate/tests/unsupported/` (includes `volatile`, which is rejected
-rather than silently losing its semantics).
+see `translate/tests/unsupported/` (includes `volatile`, `long double`,
+floating-point aggregates/pointers/globals, `_Complex`, math/external calls,
+float varargs and FENV/rounding/contraction pragmas; `volatile` and
+unsupported floating constructs are rejected rather than silently losing
+their semantics).
+
+### Scalar floating-point subset
+
+The translator maps ordinary C scalar `float` to Zincar `f32` and `double`
+to `f64` using Zincar's ordinary standalone float slice (the same scalar
+value model as [`spec/f32.md`](../spec/f32.md) and
+[`spec/f64.md`](../spec/f64.md)). This is a value-level translation, not the
+separate hosted C ABI `f32`/`f64` transport: generated modules use ordinary
+`f32`/`f64` locals, parameters and returns, and that ABI transport remains
+unchanged and distinct. The four-platform standalone target matrix and both
+native and LLVM backends match Zincar's ordinary float support; generated
+`main` must still return an integer.
+
+Supported operations in reachable functions:
+
+- Local `let`/`var` translations with explicit `f32`/`f64` annotations,
+  parameters and returns (including modified parameter copies and direct
+  calls through float-typed signatures, but not `main` return/parameters).
+- Scalar arithmetic `+ - * /`, unary `-`/`+`, comparisons and equality,
+  assignments, compound assignments (`+= -= *= /=`), `++`/`--`, conditional
+  expressions and `sizeof(float)`/`sizeof(double)`.
+- C `if`/`while`/`do`/`for` conditions and logical `! && ||` operands:
+  because Zincar has no float truthiness, the translator emits explicit
+  comparisons such as `(x != f32_from_bits(0x00000000u32))`. This preserves C
+  semantics: NaN is true, `+0`/`-0` are false, and short-circuit evaluation
+  and side effects are retained.
+- C usual arithmetic conversions from Clang's typed AST are materialized
+  with explicit conversions, so generated Zincar never mixes integers,
+  `f32` and `f64` implicitly. Literals use exact IEEE bit patterns emitted as
+  `f32_from_bits(0x...u32)` or `f64_from_bits(0x...u64)` from Clang
+  `APFloat`, covering decimal rounding/hex floats, negative zero, subnormals,
+  infinities/zero from out-of-range decimal constants, and overflow as
+  evaluated by the selected Clang target. There is no decimal float literal
+  syntax in generated Zincar.
+- Integer ↔ floating conversions and `f32` ↔ `f64` conversions use
+  `f32_from_i64`, `f64_from_i64`, `i64_from_f32`, `i64_from_f64`,
+  `f32_from_f64`, `f64_from_f32`, and `f32_from_bits`/`f64_from_bits`.
+  Conversions from unsigned 64-bit integers round to nearest-even through
+  emitted exact helpers `u64_to_f32`/`u64_to_f64`; float-to-unsigned-64
+  conversions through values at or above 2^63 use `u64_from_f32`/
+  `u64_from_f64`. Narrower signed/unsigned integer sources and destinations
+  are adjusted with the translator's existing explicit truncation rules.
+  `_Bool` conversion compares against zero (NaN is true). Out-of-range or NaN
+  floating-to-integer casts are C undefined behavior; the underlying Zincar
+  conversion traps on its valid range, and no new guarantee is added for C
+  UB.
+- Floating literals and arithmetic follow IEEE-754 binary32/binary64
+  round-to-nearest, ties-to-even, with gradual underflow and signed zero.
+  Each generated `+ - * /` is a separate Zincar operation with no fused
+  multiply-add, reassociation, fast-math or algebraic identity folding.
+
+Reference semantics assume the C target's IEEE binary32/binary64 arithmetic
+with no fast-math and no contraction. Differential tests compile the C
+reference with `clang-18 -std=c99 -O2 -ffp-contract=off -fno-fast-math` (and
+the translator invokes Clang with `-ffp-contract=off`), so C contraction/FMA
+differences are avoided and bit-exact comparisons of `f32_to_bits`/
+`f64_to_bits` results, NaN classes, signed zero, subnormals and
+rounding-visible values are deterministic.
+
+Unsupported floating-point constructs are rejected with diagnostics rather
+than approximated:
+
+- `long double`, `_Float16`/`_FloatN`, `__float128` and other non-standard
+  floating types, and C `_Complex` values.
+- Floating-point arrays, slices, struct fields/embedded aggregates, typed
+  float globals, pointers to floating types, and address-taken floating
+  locals.
+- Libm and external function calls (including math builtins such as
+  `__builtin_sqrt`), variadic functions and float varargs.
+- Floating-point environment, rounding-mode, contraction and fast-math
+  pragmas (`#pragma STDC FENV_ACCESS`, `FENV_ROUND`, `FP_CONTRACT ON`,
+  `#pragma clang fp ...`), and any expression carrying non-default
+  rounding/exception/fast-math options. Operations requiring dynamic
+  rounding modes or exception flags are outside the supported scalar model.
+- Function pointers, `goto`/labels, non-empty inline asm, switch fallthrough,
+  GNU statement expressions, unions/bitfields/128-bit integers and other
+  features already listed as unsupported.
 
 ## The `unsafe module` language mechanism
 
@@ -389,7 +491,10 @@ byte.
 The compiler mainline is the source of truth for the language. The translator
 defaults to emitting source for the current mainline syntax, including
 `unsafe module`, and is validated by compiling generated output with the
-installed `./bin/zincar` built from the current compiler sources.
+installed `./bin/zincar` built from the current compiler sources. It also
+translates and builds a scalar float/double probe using the ordinary
+`f32`/`f64` builtins and checks that generated float source introduces no
+`ztr_` names.
 
 `translate/tests/check-compiler-sync.sh` gates this contract: it checks the
 pinned Clang version, runs the current compiler's safe suite, verifies it
@@ -401,7 +506,9 @@ structs, `switch` with unsigned cases, typed enum constants, explicit
 absence of any `ztr_` artifact names), checks the generated header and the absence of duplicated
 `unsafe fn`, builds and runs it under `--safe` with explicit call-site unsafe
 blocks, verifies callers without `unsafe` are still rejected, and checks
-deterministic emission. `vendor/xxhash/tests/run.sh` reconverts upstream with
+deterministic emission. A second scalar float/double sample verifies ordinary
+`f32`/`f64` literals, conversions and conditions compile and run under
+`--safe` with the current compiler. `vendor/xxhash/tests/run.sh` reconverts upstream with
 the current translator and requires the committed baseline and patched source
 to match byte for byte, then compiles and differentially tests them with the
 current compiler; `update-flow.sh` repeats this for two real releases.
@@ -420,7 +527,7 @@ Local checks (Linux x86-64, after `python3 tools/bootstrap.py --install` and
 building `zincartr`):
 
 ```sh
-translate/tests/check-compiler-sync.sh # 12 checks: current compiler feature/contract sync
+translate/tests/check-compiler-sync.sh # 16 checks: current compiler feature/contract sync
 translate/tests/run.sh                 # feature/determinism/license/unsupported/random cases
 vendor/tools/tests/patch_merge.sh      # 12 patch capture/apply/merge/conflict cases
 vendor/xxhash/tests/check-lock.sh      # provenance hashes and feature assertions
@@ -449,6 +556,24 @@ compares the checksum with C, and avoids C undefined behavior by construction
 run uses 8 cases at seed `20261219`; `--count N --seed S` supports longer runs
 (e.g. 40 cases at seed 424242 passed during review).
 
+Floating-point translation coverage is exercised in the same `run.sh`:
+`cases/float_arith.c`, `cases/float_casts.c` and `cases/float_control.c` are
+compiled as C references with `clang-18 -std=c99 -O2 -ffp-contract=off
+-fno-fast-math` and run through the translated module with native
+default/`--opt` and LLVM default/`--opt` when the LLVM host compiler is
+available. `tests/float/differential.c` (reference mode `FLOAT_REF_MAIN`) and
+`tests/float/root.zcr.in` compare a deterministic FNV checksum over
+`f32_to_bits`/`f64_to_bits` results for arithmetic, comparisons/NaN
+truthiness, signed zero, subnormals, rounding-visible constants, compound
+expressions, conditions/loops/short-circuit side effects, and every supported
+int↔float/f32↔f64 conversion across the same four configurations. Unsupported
+floating-point fixtures under `translate/tests/unsupported/` require a
+diagnostic and no output file for long double/non-standard floats, aggregates,
+pointers/address-taken locals, globals, `_Complex`, libm/math builtins,
+varargs and FENV/contraction pragmas. The translator build and generated
+source checks also verify deterministic output and that no `ztr_` artifact
+names are introduced.
+
 The compiler side also has independent tests for each general optimization:
 `tests/regalloc.zcr` checks parameterized register pools, `tests/inline.zcr`
 covers multi-block/branchy leaf inlining plus bounded-loop and non-leaf helper
@@ -464,7 +589,8 @@ immediate/zero-extension forms, including the self-bootstrap chain
 
 CI runs these in `.github/workflows/translation.yml` on `ubuntu-24.04` with the
 pinned Clang 18.1.3 packages, bootstrap install, translator build, sync check,
-translator tests, patch/merge tests, xxHash lock/build + 768 differential cases
+translator tests (including the scalar float cases and bit-exact
+differential checksum across native/LLVM default/`--opt`), patch/merge tests, xxHash lock/build + 768 differential cases
 and two-revision update flow, FastLZ lock/build + 1298 differential/edge cases
 across native and LLVM default/`--opt` builds, plus small xxHash and FastLZ
 benchmark checksum smoke tests. The workflow pins the `clang` command used by
@@ -979,9 +1105,12 @@ those.
   x86-64 has been exercised end to end here. macOS/Windows translator builds
   and non-x86/aarch64/big-endian targets are untested.
 - The C subset intentionally rejects many constructs; `--list-features` and
-  diagnostics are the contract. No floats, unions, bitfields, struct-by-value
+  diagnostics are the contract. Scalar `float`/`double` are supported only in
+  the documented standalone scalar subset; `long double`/non-standard floats,
+  float aggregates/pointers/globals/varargs, `_Complex`, math/external calls,
+  FENV/rounding/contraction pragmas, unions, bitfields, struct-by-value
   args/returns, function pointers, variadics, indirect calls, `malloc`,
-  non-scalar globals, or `volatile`.
+  non-scalar globals, and `volatile` are rejected.
 - The xxHash snapshot covers XXH32/XXH64 one-shot scalar paths only; streaming,
   XXH3, SIMD and xxhsum are excluded by explicit macro configuration. The
   FastLZ snapshot covers the complete block compression/decompression API

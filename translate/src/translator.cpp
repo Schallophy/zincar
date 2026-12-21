@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <sstream>
@@ -39,12 +40,16 @@ static const char* kReservedWords[] = {
     "sys_sleep_ms", "sys_open_dir", "sys_realtime", "sys_set_cloexec",
     "sys_create_exclusive", "sys_local_tcp_open", "sys_local_tcp_step",
     "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "bool", "str",
+    "f32", "f64",
+    "f32_from_bits", "f32_to_bits", "f32_from_i64", "i64_from_f32", "f32_from_f64",
+    "f64_from_bits", "f64_to_bits", "f64_from_i64", "i64_from_f64", "f64_from_f32",
     nullptr
 };
 
 static const char* kHelperNames[] = {
     "rotl32", "rotl64", "bswap32", "bswap64",
     "memcpy", "memset", "memcmp",
+    "u64_to_f32", "u64_to_f64", "u64_from_f32", "u64_from_f64",
     nullptr
 };
 
@@ -172,6 +177,71 @@ public:
     std::set<std::string>& out;
 };
 
+class FloatAuditVisitor : public RecursiveASTVisitor<FloatAuditVisitor> {
+public:
+    explicit FloatAuditVisitor(Translator& t) : T(t) {}
+    bool VisitExpr(Expr* e) {
+        if (!e) return true;
+        QualType qt = e->getType();
+        if (!qt.isNull()) {
+            if (qt->isAnyComplexType()) {
+                T.error(e->getExprLoc(), "complex floating-point values are not supported by the Zincar translator");
+            } else if (T.floatKind(qt) == FloatKind::Unsupported) {
+                T.error(e->getExprLoc(), "floating-point type '" + qt.getAsString() +
+                          "' is not supported (only C float and double are supported)");
+            } else {
+                QualType leaf = qt.getCanonicalType();
+                bool indirect = false;
+                while (leaf->isPointerType() || leaf->isArrayType()) {
+                    indirect = true;
+                    if (leaf->isPointerType()) leaf = leaf->getAs<PointerType>()->getPointeeType();
+                    else leaf = leaf->getAsArrayTypeUnsafe()->getElementType();
+                }
+                bool addrOf = false;
+                if (auto* uo = dyn_cast<UnaryOperator>(e))
+                    addrOf = uo->getOpcode() == UO_AddrOf;
+                if (indirect && !addrOf && !reportedIndirectFloat &&
+                    (leaf->isFloatingType() || leaf->isAnyComplexType())) {
+                    if (qt->isArrayType())
+                        T.error(e->getExprLoc(), "arrays of floating-point values are not supported by Zincar");
+                    else
+                        T.error(e->getExprLoc(), "pointers to floating-point types are not supported by Zincar");
+                    reportedIndirectFloat = true;
+                }
+            }
+        }
+        if (auto* uett = dyn_cast<UnaryExprOrTypeTraitExpr>(e)) {
+            QualType at = uett->isArgumentType() ? uett->getArgumentType()
+                                                 : uett->getArgumentExpr()->getType();
+            if (!at.isNull()) {
+                if (at->isAnyComplexType()) {
+                    T.error(e->getExprLoc(), "complex floating-point types are not supported by the Zincar translator");
+                } else if (T.floatKind(at) == FloatKind::Unsupported) {
+                    T.error(e->getExprLoc(), "floating-point type '" + at.getAsString() +
+                              "' is not supported (only C float and double are supported)");
+                } else {
+                    QualType leaf = at.getCanonicalType();
+                    bool indirect = false;
+                    while (leaf->isPointerType() || leaf->isArrayType()) {
+                        indirect = true;
+                        if (leaf->isPointerType()) leaf = leaf->getAs<PointerType>()->getPointeeType();
+                        else leaf = leaf->getAsArrayTypeUnsafe()->getElementType();
+                    }
+                    if (indirect && !reportedIndirectFloat &&
+                        (leaf->isFloatingType() || leaf->isAnyComplexType())) {
+                        T.error(e->getExprLoc(), "pointers or arrays to floating-point types are not supported by Zincar");
+                        reportedIndirectFloat = true;
+                    }
+                }
+            }
+        }
+        T.checkFloatFeatures(e);
+        return true;
+    }
+    Translator& T;
+    bool reportedIndirectFloat = false;
+};
+
 } // namespace
 
 Translator::Translator(const Options& options) : opt(options) {
@@ -271,6 +341,68 @@ bool Translator::isVoidType(QualType qt) const {
     return qt.getCanonicalType()->isVoidType();
 }
 
+FloatKind Translator::floatKind(QualType qt) const {
+    if (!Ctx || qt.isNull()) return FloatKind::None;
+    QualType canon = qt.getCanonicalType();
+    if (canon->isAnyComplexType()) return FloatKind::None;
+    if (!canon->isFloatingType()) return FloatKind::None;
+    QualType unq = canon.getUnqualifiedType();
+    const BuiltinType* bt = unq->getAs<BuiltinType>();
+    if (!bt) return FloatKind::Unsupported;
+    if (bt->getKind() == BuiltinType::Float) return FloatKind::F32;
+    if (bt->getKind() == BuiltinType::Double) return FloatKind::F64;
+    return FloatKind::Unsupported;
+}
+
+bool Translator::isSupportedFloat(QualType qt) const {
+    FloatKind fk = floatKind(qt);
+    return fk == FloatKind::F32 || fk == FloatKind::F64;
+}
+
+std::string Translator::formatFloatBits(QualType qt, uint64_t bits) const {
+    FloatKind fk = floatKind(qt);
+    char buf[64];
+    if (fk == FloatKind::F32) {
+        std::snprintf(buf, sizeof(buf), "f32_from_bits(0x%08xu32)",
+                      static_cast<unsigned>(bits & 0xffffffffULL));
+    } else if (fk == FloatKind::F64) {
+        std::snprintf(buf, sizeof(buf), "f64_from_bits(0x%016llxu64)",
+                      static_cast<unsigned long long>(bits));
+    } else {
+        return {};
+    }
+    return buf;
+}
+
+std::string Translator::floatZeroLiteral(QualType qt) const {
+    return formatFloatBits(qt, 0);
+}
+
+std::string Translator::floatOneLiteral(QualType qt) const {
+    if (floatKind(qt) == FloatKind::F32) {
+        return formatFloatBits(qt, 0x3f800000ULL);
+    }
+    if (floatKind(qt) == FloatKind::F64) {
+        return formatFloatBits(qt, 0x3ff0000000000000ULL);
+    }
+    return {};
+}
+
+bool Translator::checkFloatFeatures(const Expr* e) {
+    if (!e || !Ctx) return true;
+    if (floatEnvReported) return true;
+    const LangOptions& lo = Ctx->getLangOpts();
+    FPOptions baseline(lo);
+    FPOptions actual = e->getFPFeaturesInEffect(lo);
+    if (actual.getAsOpaqueInt() != baseline.getAsOpaqueInt()) {
+        error(e->getExprLoc(),
+              "floating-point environment, rounding-mode, contraction or fast-math options are not supported by the Zincar translator");
+        floatEnvReported = true;
+        return false;
+    }
+    return true;
+}
+
 bool Translator::isPointerType(QualType qt) const {
     return qt.getCanonicalType()->isPointerType();
 }
@@ -328,7 +460,10 @@ std::string Translator::fieldName(const FieldDecl* fd) const {
 std::string Translator::zincarPointerType(QualType pointee) {
     pointee = pointee.getCanonicalType();
     if (pointee->isVoidType()) return "*u8";
-    return "*" + zincarType(pointee);
+    if (pointee->isFloatingType() || pointee->isAnyComplexType()) return {};
+    std::string inner = zincarType(pointee);
+    if (inner.empty()) return {};
+    return "*" + inner;
 }
 
 std::string Translator::zincarType(QualType qt) {
@@ -343,6 +478,9 @@ std::string Translator::zincarType(QualType qt) {
     }
     IntInfo info;
     if (intInfo(qt, info)) return zincarIntType(qt);
+    if (floatKind(qt) == FloatKind::F32) return "f32";
+    if (floatKind(qt) == FloatKind::F64) return "f64";
+    if (qt->isFloatingType() || qt->isAnyComplexType()) return {};
     if (auto* pt = qt->getAs<PointerType>()) {
         return zincarPointerType(pt->getPointeeType());
     }
@@ -364,8 +502,14 @@ std::string Translator::zincarType(QualType qt) {
 
 bool Translator::checkValueType(QualType qt, const SourceLocation& loc, const char* what) {
     if (qt->isVoidType()) { error(loc, std::string("void is not a ") + what); return false; }
-    if (qt->isFloatingType()) { error(loc, std::string("floating-point ") + what + " is not supported by Zincar"); return false; }
     if (qt->isAnyComplexType()) { error(loc, std::string("complex ") + what + " is not supported"); return false; }
+    FloatKind fk = floatKind(qt);
+    if (fk == FloatKind::Unsupported) {
+        error(loc, std::string("floating-point type '") + qt.getAsString() +
+                   "' is not supported (only C float and double are supported)");
+        return false;
+    }
+    if (fk == FloatKind::F32 || fk == FloatKind::F64) return true;
     if (qt->isFunctionType() || qt->isFunctionPointerType()) {
         error(loc, std::string("function-pointer ") + what + " is not supported"); return false;
     }
@@ -375,6 +519,10 @@ bool Translator::checkValueType(QualType qt, const SourceLocation& loc, const ch
         QualType p = pointeeOf(qt);
         if (p.isVolatileQualified()) { error(loc, "pointer to volatile is not supported"); return false; }
         if (p->isFunctionType()) { error(loc, "pointer to function is not supported"); return false; }
+        if (p->isFloatingType() || p->isAnyComplexType()) {
+            error(loc, "pointers to floating-point types are not supported by Zincar");
+            return false;
+        }
         if (p->isVoidType()) return true;
         if (p->isRecordType()) {
             const RecordDecl* rd = recordOf(p);
@@ -387,8 +535,13 @@ bool Translator::checkValueType(QualType qt, const SourceLocation& loc, const ch
         if (what && std::string(what) == "variable") {
             const ConstantArrayType* cat = dyn_cast<ConstantArrayType>(qt.getCanonicalType());
             if (!cat) { error(loc, "variable-length or incomplete array is not supported"); return false; }
+            QualType elem = cat->getElementType();
+            if (elem->isFloatingType() || elem->isAnyComplexType()) {
+                error(loc, "arrays of floating-point values are not supported by Zincar");
+                return false;
+            }
             IntInfo ei;
-            if (!intInfo(cat->getElementType(), ei)) {
+            if (!intInfo(elem, ei)) {
                 error(loc, "only fixed local arrays of scalar integers are supported");
                 return false;
             }
@@ -423,6 +576,10 @@ bool Translator::validateStructLayout(const RecordDecl* rd, std::string& why) co
         if (fd->isBitField()) { why = "bitfield field '" + fd->getNameAsString() + "' is not supported"; return false; }
         QualType ft = fd->getType();
         if (ft.isVolatileQualified()) { why = "volatile field '" + fd->getNameAsString() + "' is not supported"; return false; }
+        if (ft->isFloatingType() || ft->isAnyComplexType()) {
+            why = "floating-point field '" + fd->getNameAsString() + "' is not supported by Zincar";
+            return false;
+        }
         if (ft->isArrayType()) { why = "array field '" + fd->getNameAsString() + "' is not supported in a Zincar struct"; return false; }
         if (ft->isRecordType()) { why = "by-value struct field '" + fd->getNameAsString() + "' is not supported in v0.1"; return false; }
         IntInfo ii;
@@ -432,8 +589,14 @@ bool Translator::validateStructLayout(const RecordDecl* rd, std::string& why) co
             width = Ctx->getTypeSize(ft) / 8;
             zalign = std::min<unsigned>(width, 8);
         } else if (ft->isPointerType()) {
-            if (ft->getAs<PointerType>()->getPointeeType()->isFunctionType()) {
+            QualType pt = ft->getAs<PointerType>()->getPointeeType();
+            while (pt->isPointerType()) pt = pt->getAs<PointerType>()->getPointeeType();
+            if (pt->isFunctionType()) {
                 why = "function pointer field is not supported"; return false;
+            }
+            if (pt->isFloatingType() || pt->isAnyComplexType()) {
+                why = "pointer to floating-point field '" + fd->getNameAsString() + "' is not supported by Zincar";
+                return false;
             }
             width = Ctx->getTypeSize(ft) / 8;
             zalign = 8;
@@ -572,6 +735,8 @@ void Translator::collectDependencies() {
         collectTypeDependencies(fd->getReturnType());
         for (const ParmVarDecl* pv : fd->parameters()) collectTypeDependencies(pv->getType());
         if (fd->getBody() != nullptr) {
+            FloatAuditVisitor fav(*this);
+            fav.TraverseStmt(fd->getBody());
             DepVisitor dv(*this);
             dv.TraverseStmt(fd->getBody());
             // Also visit declarations directly in the body through the visitor;
@@ -788,6 +953,7 @@ void Translator::ensureFunctionLocals(const FunctionDecl* fd) {
         if (pv->getType().isVolatileQualified()) {
             errorAtDecl(pv, "volatile parameter '" + original + "' is not supported");
         }
+        checkValueType(pv->getType(), pv->getLocation(), "parameter");
         info.zname = sanitizeLocal(original);
         info.isStruct = isRecordType(pv->getType());
         info.isArray = false;
@@ -822,6 +988,13 @@ void Translator::ensureFunctionLocals(const FunctionDecl* fd) {
     };
     walk(fd->getBody());
     collectAddressTaken(fd->getBody());
+    for (auto& pr : locals) {
+        if (pr.second.addressTaken && floatKind(pr.first->getType()) != FloatKind::None) {
+            errorAtDecl(pr.first, "taking the address of floating-point local '" +
+                       pr.first->getNameAsString() + "' is not supported by Zincar (float pointers are unsupported)");
+            pr.second.addressTaken = false;
+        }
+    }
     // Address-of locals used only as the destination of an optimized small
     // memcpy need no materialized stack slot.
     if (fd->getBody()) {
@@ -976,6 +1149,25 @@ void Translator::emitFunction(const FunctionDecl* fd, std::ostringstream& out) {
     tempCounter = 0;
     loopStack.clear();
     switchDepth = 0;
+    floatEnvReported = false;
+    if (fd->isVariadic()) {
+        errorAtDecl(fd, "variadic function '" + fd->getNameAsString() + "' is not supported");
+    }
+    if (fd->hasAttr<StrictFPAttr>()) {
+        errorAtDecl(fd, "floating-point environment or rounding-mode control (FENV_ACCESS/FENV_ROUND) is not supported");
+        floatEnvReported = true;
+    }
+    bool isMainEntry = entrySet.count(fd) != 0 && fd->getNameAsString() == "main";
+    if (isMainEntry) {
+        if (isSupportedFloat(fd->getReturnType()) || floatKind(fd->getReturnType()) == FloatKind::Unsupported) {
+            errorAtDecl(fd, "C main entry point cannot return a floating-point value in Zincar");
+        }
+        for (const ParmVarDecl* pv : fd->parameters()) {
+            if (floatKind(pv->getType()) != FloatKind::None) {
+                errorAtDecl(pv, "C main entry point cannot take floating-point parameters in Zincar");
+            }
+        }
+    }
     ensureFunctionLocals(fd);
     auto fit = funcNames.find(fd);
     std::string name = (fit == funcNames.end()) ? fd->getNameAsString() : fit->second;
@@ -1126,6 +1318,13 @@ void Translator::emitStructsAndConsts(std::ostringstream& out) {
         if (it == globalNames.end()) continue;
         if (vd->getType().isVolatileQualified()) {
             errorAtDecl(vd, "volatile global variable '" + vd->getNameAsString() + "' is not supported");
+            continue;
+        }
+        if (vd->getType()->isFloatingType() || vd->getType()->isAnyComplexType() ||
+            (vd->getType()->isPointerType() &&
+             (pointeeOf(vd->getType())->isFloatingType() || pointeeOf(vd->getType())->isAnyComplexType()))) {
+            errorAtDecl(vd, "floating-point global variable '" + vd->getNameAsString() +
+                            "' is not supported by Zincar (ordinary f32/f64 globals are unavailable)");
             continue;
         }
         IntInfo info;
@@ -1293,15 +1492,20 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
         return;
     }
 
-    // Scalar / pointer / enum local.
+    // Scalar / pointer / enum / supported floating-point local.
     IntInfo ii; bool ptr = isPointerType(vd->getType());
-    if (!intInfo(vd->getType(), ii) && !ptr) {
-        errorAtDecl(vd, "unsupported local type '" + vd->getType().getAsString() + "'");
+    FloatKind fk = floatKind(vd->getType());
+    bool isFloat = (fk == FloatKind::F32 || fk == FloatKind::F64);
+    if (!intInfo(vd->getType(), ii) && !ptr && !isFloat) {
+        if (fk != FloatKind::Unsupported)
+            errorAtDecl(vd, "unsupported local type '" + vd->getType().getAsString() + "'");
         return;
     }
     std::string zt = zincarType(vd->getType());
     if (zt.empty()) { errorAtDecl(vd, "unsupported local type"); return; }
-    std::string initCode = (ptr || !ii.isBool) ? "0" : "false";
+    std::string initCode;
+    if (isFloat) initCode = floatZeroLiteral(vd->getType());
+    else initCode = (ptr || !ii.isBool) ? "0" : "false";
     if (hasInit) {
         Val v = emitExpr(init, pre);
         initCode = normalizeExpression(convertTo(v, vd->getType(), pre, vd->getLocation()));
@@ -1417,6 +1621,16 @@ void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream&
     if (v.noCode || v.code.empty()) return;
     // Null statement expressions need no code generation.
     if (isa<NullStmt>(e)) return;
+    if (isSupportedFloat(v.qt)) {
+        // Zincar float operations require a typed destination; evaluate a
+        // discarded C float expression into a temporary to preserve its side
+        // effects and value computation without using a mixed-type context.
+        std::string zt = zincarType(v.qt);
+        std::string tmp = freshTemp("discard");
+        out << ind << "let " << tmp << ": " << zt << " = "
+            << normalizeExpression(v.code) << ";\n";
+        return;
+    }
     out << ind << normalizeExpression(v.code) << ";\n";
 }
 
