@@ -67,8 +67,8 @@ Zincar repo or installing anything globally.
 ## Reusing native builds
 
 On POSIX the native driver checks the source contents and resolved
-dependencies, in addition to the tool configuration. Changing an imported
-file still invalidates the executable when its mtime is restored. Old
+dependencies, in addition to the tool configuration. Changing a file in the
+include closure still invalidates the executable when its mtime is restored. Old
 stamps are rebuilt. A scan that cannot read the entire closure causes a
 normal build rather than reusing the previous output.
 
@@ -99,21 +99,18 @@ with the build stopped if you need one coherent source revision.
 `use std.lock`, `use std.time`, `use std.json`, `use std.process`,
 `use std.base64`, `use std.percent` and `use std.net` select the
 toolchain's standard library, not a search in the project or in the environment.
-The legacy quoted `import "std:io";` form remains temporarily compatible while
-the transition anchor still uses it, but live code and examples use `use std.io`.
-A quoted relative path such as `import "std.io";` still names a local file, not
-a standard module. The launchers take the root from the checkout or kit;
+The launchers take the root from the checkout or kit;
 direct `zincar1` callers must supply an absolute `--stdlib-root`, or
 `--embedded-std` to use a toolchain's compiled-in read-only source table. The
 Linux single-binary native driver enables the embedded table by default and
 keeps `--stdlib-root` as the explicit filesystem override. Option and Result
-carrier declarations are checked once, including when the same path was also
-imported ordinarily. A relative lookalike alone is only an ordinary nominal
-enum. A build graph containing a logical standard import or explicit module
-source bypasses POSIX artifact caching. The installed Windows cache keys the
-configured absolute standard root and verifies content for every file in the
-framed consumed-source receipt, including resolved standard imports. No
-implicit imports are introduced.
+carrier declarations are checked once, including when the standard module is
+selected repeatedly. A relative lookalike alone is only an ordinary nominal
+enum. A build graph containing a logical standard module selection or explicit
+module source bypasses POSIX artifact caching. The installed Windows cache keys
+the configured absolute standard root and verifies content for every file in
+the framed consumed-source receipt, including resolved standard modules. No
+implicit modules are introduced.
 
 Use `std.io` for a small checked, allocation-free stream interface:
 

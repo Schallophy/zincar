@@ -555,7 +555,7 @@ fn main(hp, sp) i64 {
         tst_ok(st, "integer literal LLVM execution skipped (clang unavailable or unsupported target)");
     }
 
-    tst_out("[3/5] Numeric fd sinks and legacy std:io import\n");
+    tst_out("[3/5] Numeric fd sinks\n");
     let numsrc = alloc(1024);
     fs_path(numsrc, scratch, "fdnums", ".zcr");
     tst_write_str(numsrc,
@@ -570,25 +570,6 @@ fn main(hp, sp) i64 {
                      0, "one=1", "two=2\n", ob, OUT_CAP, eb, ERR_CAP, stat);
     } else {
         tst_bad(st, "fdnums build");
-        tst_out("      ");
-        tst_outn(eb, tst_first_line(eb, get64(stat)));
-        tst_out("\n");
-    }
-
-    let legacy = alloc(1024);
-    fs_path(legacy, scratch, "legacy_import", ".zcr");
-    tst_write_str(legacy,
-        "import \"std:io\";\nfn main() i64 {\n    if io::println(f\"old {40 + 2}\") != 0 { return 1; }\n    return 0;\n}\n", env);
-    let legcas = alloc(1024);
-    let legbin = alloc(1024);
-    fs_path(legcas, scratch, "legacy_import", ".cas");
-    fs_path(legbin, scratch, "legacy_import", ".bin");
-    if (fs_build(z1, zas, env, tflag, stdlib, legacy, legcas, legbin, 0,
-                 eb, ERR_CAP - 1, stat) == 0) {
-        fs_run_check(st, "f-string works with quoted std:io import", legbin, env,
-                     0, "old 42\n", "", ob, OUT_CAP, eb, ERR_CAP, stat);
-    } else {
-        tst_bad(st, "legacy import build");
         tst_out("      ");
         tst_outn(eb, tst_first_line(eb, get64(stat)));
         tst_out("\n");
@@ -762,6 +743,12 @@ fn main(hp, sp) i64 {
     tst_write_str(local, "module io;\npub fn println(text: str) i64 { return 0; }\n", env);
     fs_reject(st, z1, env, tflag, stdlib, scratch, "sem_local_module_io",
         "use io\nfn main() i64 { return io::println(f\"x\"); }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "legacy_import_std",
+        "import \"std:io\";\nfn main() i64 { return 0; }\n",
+        update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
+    fs_reject(st, z1, env, tflag, stdlib, scratch, "legacy_import_file",
+        "import \"old.zcr\";\nfn main() i64 { return 0; }\n",
         update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
 
     tst_out("[5/5] Diagnostic sanity\n");

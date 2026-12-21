@@ -25,10 +25,9 @@ The real loader and parser extract public functions, records, enums, constants
 and globals. Adjacent `///` text is used as English prose when present; an
 undocumented declaration still has a signature. Authored guides such as
 `time-guide` are separate topics. The canonical `use std.<name>` directive
-and the legacy quoted `std:` spelling refer to the same registry row, not
-duplicate topics.
+selects each registry row, not duplicate topics.
 Entries use the canonical `std.<module>::<symbol>` heading, independent
-of the spelling of the source path or any legacy import alias. Use the
+of the spelling of the source path. Use the
 module topic to read its declarations, and the guide topic for examples.
 
 The builder uses the existing source compiler launcher. To install the native
