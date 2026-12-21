@@ -1,0 +1,454 @@
+// types.zcr — neutral type queries, C layout validation against Zincar's
+// layout rules, and Zincar type-name rendering.
+
+const H_S_I8 = 90;
+const H_S_I16 = 91;
+const H_S_I32 = 92;
+const H_S_I64 = 93;
+const H_S_U8 = 94;
+const H_S_U16 = 95;
+const H_S_U32 = 96;
+const H_S_U64 = 97;
+const H_S_BOOL = 98;
+const H_S_VOID = 99;
+const H_S_F32 = 100;
+const H_S_F64 = 101;
+const H_BOOL_TYPE = 102;
+const H_I64_TYPE = 103;
+const H_CUR_FID = 104;
+const H_CUR_RET = 105;
+const H_LOOP_UPDATE = 106;
+
+fn types_init(ctx: i64) {
+    mem_w64(ctx + H_S_I8 * 8, ar_from_lit(ctx, "i8"));
+    mem_w64(ctx + H_S_I16 * 8, ar_from_lit(ctx, "i16"));
+    mem_w64(ctx + H_S_I32 * 8, ar_from_lit(ctx, "i32"));
+    mem_w64(ctx + H_S_I64 * 8, ar_from_lit(ctx, "i64"));
+    mem_w64(ctx + H_S_U8 * 8, ar_from_lit(ctx, "u8"));
+    mem_w64(ctx + H_S_U16 * 8, ar_from_lit(ctx, "u16"));
+    mem_w64(ctx + H_S_U32 * 8, ar_from_lit(ctx, "u32"));
+    mem_w64(ctx + H_S_U64 * 8, ar_from_lit(ctx, "u64"));
+    mem_w64(ctx + H_S_BOOL * 8, ar_from_lit(ctx, "bool"));
+    mem_w64(ctx + H_S_VOID * 8, ar_from_lit(ctx, "void"));
+    mem_w64(ctx + H_S_F32 * 8, ar_from_lit(ctx, "f32"));
+    mem_w64(ctx + H_S_F64 * 8, ar_from_lit(ctx, "f64"));
+    var i = 0;
+    let n = d_count(ctx, H_NTYPES);
+    while (i < n) {
+        let k = ty_kind(ctx, i);
+        if (k == TK_INT) {
+            let b = ty_bits(ctx, i);
+            let u = (ty_flags(ctx, i) & TF_UNSIGNED) != 0;
+            if ((ty_flags(ctx, i) & TF_BOOL) != 0) { mem_w64(ctx + H_BOOL_TYPE * 8, i); }
+            if (b == 64 && u == 0) { mem_w64(ctx + H_I64_TYPE * 8, i); }
+        }
+        i = i + 1;
+    }
+}
+
+fn ty_is_void(ctx: i64, t: i64) i64 {
+    return ty_kind(ctx, t) == TK_VOID;
+}
+
+fn ty_is_ptr(ctx: i64, t: i64) i64 {
+    return ty_kind(ctx, t) == TK_PTR;
+}
+
+fn ty_is_array(ctx: i64, t: i64) i64 {
+    return ty_kind(ctx, t) == TK_ARRAY;
+}
+
+fn ty_is_record(ctx: i64, t: i64) i64 {
+    return ty_kind(ctx, t) == TK_RECORD;
+}
+
+fn ty_is_func(ctx: i64, t: i64) i64 {
+    return ty_kind(ctx, t) == TK_FUNC;
+}
+
+fn ty_is_complex(ctx: i64, t: i64) i64 {
+    return ty_kind(ctx, t) == TK_COMPLEX;
+}
+
+fn ty_is_volatile(ctx: i64, t: i64) i64 {
+    return (ty_flags(ctx, t) & TF_VOLATILE) != 0;
+}
+
+// Returns 1 when t is a supported C integer or enum type.
+fn int_ok(ctx: i64, t: i64) i64 {
+    if (t < 0) { return 0; }
+    let k = ty_kind(ctx, t);
+    if (k != TK_INT && k != TK_ENUM) { return 0; }
+    let b = ty_bits(ctx, t);
+    if (b != 8 && b != 16 && b != 32 && b != 64) { return 0; }
+    return 1;
+}
+
+fn int_bits(ctx: i64, t: i64) i64 {
+    return ty_bits(ctx, t);
+}
+
+fn int_unsigned(ctx: i64, t: i64) i64 {
+    return (ty_flags(ctx, t) & TF_UNSIGNED) != 0;
+}
+
+fn int_bool(ctx: i64, t: i64) i64 {
+    return (ty_flags(ctx, t) & TF_BOOL) != 0;
+}
+
+// 0 none, 1 f32, 2 f64, 3 unsupported float, 4 complex.
+fn float_kind(ctx: i64, t: i64) i64 {
+    if (t < 0) { return 0; }
+    let k = ty_kind(ctx, t);
+    if (k == TK_COMPLEX) { return 4; }
+    if (k != TK_FLOAT) { return 0; }
+    let b = ty_bits(ctx, t);
+    if (b == 32) { return 1; }
+    if (b == 64) { return 2; }
+    return 3;
+}
+
+fn zint_name_h(ctx: i64, t: i64) i64 {
+    if (int_ok(ctx, t) == 0) { return 0; }
+    if (int_bool(ctx, t) != 0) { return mem_r64(ctx + H_S_BOOL * 8); }
+    let b = int_bits(ctx, t);
+    let u = int_unsigned(ctx, t);
+    if (b == 8) { if (u != 0) { return mem_r64(ctx + H_S_U8 * 8); } return mem_r64(ctx + H_S_I8 * 8); }
+    if (b == 16) { if (u != 0) { return mem_r64(ctx + H_S_U16 * 8); } return mem_r64(ctx + H_S_I16 * 8); }
+    if (b == 32) { if (u != 0) { return mem_r64(ctx + H_S_U32 * 8); } return mem_r64(ctx + H_S_I32 * 8); }
+    if (u != 0) { return mem_r64(ctx + H_S_U64 * 8); }
+    return mem_r64(ctx + H_S_I64 * 8);
+}
+
+// Render a Zincar type spelling as an arena handle. Returns 0 for a type the
+// caller should already have rejected.
+fn zincar_type(ctx: i64, t: i64) i64 {
+    if (t < 0) { return 0; }
+    let k = ty_kind(ctx, t);
+    if (k == TK_VOID) { return mem_r64(ctx + H_S_VOID * 8); }
+    if (k == TK_INT || k == TK_ENUM) { return zint_name_h(ctx, t); }
+    if (k == TK_FLOAT) {
+        let fk = float_kind(ctx, t);
+        if (fk == 1) { return mem_r64(ctx + H_S_F32 * 8); }
+        if (fk == 2) { return mem_r64(ctx + H_S_F64 * 8); }
+        return 0;
+    }
+    if (k == TK_PTR) {
+        let pt = ty_elem(ctx, t);
+        if (ty_is_void(ctx, pt) != 0) {
+            return ar_from_lit(ctx, "*u8");
+        }
+        let inner = zincar_type(ctx, pt);
+        if (inner == 0) { return 0; }
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "*");
+        buf_add_handle(ctx, mut b, inner);
+        return buf_finish(ctx, mut b);
+    }
+    if (k == TK_ARRAY) {
+        if ((ty_flags(ctx, t) & TF_ARRAY_INCOMPLETE) != 0) { return 0; }
+        let elem = zincar_type(ctx, ty_elem(ctx, t));
+        if (elem == 0) { return 0; }
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "[");
+        buf_add_i64(ctx, mut b, ty_n(ctx, t));
+        buf_add(ctx, mut b, "]");
+        buf_add_handle(ctx, mut b, elem);
+        return buf_finish(ctx, mut b);
+    }
+    if (k == TK_RECORD) {
+        let rid = ty_ref(ctx, t);
+        if (rid < 0) { return 0; }
+        let names = mem_r64(ctx + H_REC_NAMES * 8);
+        let nm = mem_r64(names + rid * 8);
+        if (nm == 0) { return 0; }
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "self::");
+        buf_add_handle(ctx, mut b, nm);
+        return buf_finish(ctx, mut b);
+    }
+    return 0;
+}
+
+fn ptr_pointee_float(ctx: i64, t: i64) i64 {
+    var p = t;
+    var indirect = 0;
+    while (ty_is_ptr(ctx, p) != 0) {
+        indirect = 1;
+        p = ty_elem(ctx, p);
+    }
+    if (indirect == 0) { return 0; }
+    let fk = float_kind(ctx, p);
+    if (fk != 0) { return 1; }
+    return 0;
+}
+
+fn check_value_type(ctx: i64, t: i64, file: i64, line: i64, col: i64, what: str) i64 {
+    let k = ty_kind(ctx, t);
+    if (k == TK_VOID) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "void is not a ");
+        buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
+        let m = buf_finish(ctx, mut b);
+        err_h(ctx, file, line, col, m);
+        return 0;
+    }
+    if (k == TK_COMPLEX) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "complex ");
+        buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
+        buf_add(ctx, mut b, " is not supported");
+        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        return 0;
+    }
+    let fk = float_kind(ctx, t);
+    if (fk == 3) {
+        let sp = ty_spell(ctx, t);
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "floating-point type '");
+        buf_add_handle(ctx, mut b, sp);
+        buf_add(ctx, mut b, "' is not supported (only C float and double are supported)");
+        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        return 0;
+    }
+    if (fk == 1 || fk == 2) {
+        err_lit(ctx, file, line, col,
+                "scalar floating-point translation is not yet implemented in the Zincar translator");
+        return 0;
+    }
+    if (k == TK_FUNC) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "function-pointer ");
+        buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
+        buf_add(ctx, mut b, " is not supported");
+        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        return 0;
+    }
+    if (k == TK_INT || k == TK_ENUM) {
+        if (int_ok(ctx, t) == 0) {
+            err_lit(ctx, file, line, col, "unsupported integer width");
+            return 0;
+        }
+        return 1;
+    }
+    if (k == TK_PTR) {
+        let p = ty_elem(ctx, t);
+        if (ty_is_volatile(ctx, p) != 0) {
+            err_lit(ctx, file, line, col, "pointer to volatile is not supported");
+            return 0;
+        }
+        if (ty_is_func(ctx, p) != 0) {
+            err_lit(ctx, file, line, col, "pointer to function is not supported");
+            return 0;
+        }
+        if (float_kind(ctx, p) != 0) {
+            err_lit(ctx, file, line, col, "pointers to floating-point types are not supported by Zincar");
+            return 0;
+        }
+        if (ty_is_void(ctx, p) != 0) { return 1; }
+        if (ty_is_record(ctx, p) != 0) {
+            let rid = ty_ref(ctx, p);
+            if (rid < 0 || (rd_flags(ctx, rid) & RDF_COMPLETE) == 0) {
+                err_lit(ctx, file, line, col, "pointer to incomplete record type is not supported");
+                return 0;
+            }
+            return 1;
+        }
+        return check_value_type(ctx, p, file, line, col, "pointer element type");
+    }
+    if (k == TK_ARRAY) {
+        if (what == "variable") {
+            if ((ty_flags(ctx, t) & TF_ARRAY_INCOMPLETE) != 0) {
+                err_lit(ctx, file, line, col, "variable-length or incomplete array is not supported");
+                return 0;
+            }
+            let e = ty_elem(ctx, t);
+            if (float_kind(ctx, e) != 0) {
+                err_lit(ctx, file, line, col, "arrays of floating-point values are not supported by Zincar");
+                return 0;
+            }
+            if (int_ok(ctx, e) == 0) {
+                err_lit(ctx, file, line, col, "only fixed local arrays of scalar integers are supported");
+                return 0;
+            }
+            if (int_ok(ctx, e) != 0 && int_bool(ctx, e) == 0 && ty_is_volatile(ctx, e) != 0) {
+                err_lit(ctx, file, line, col, "volatile array element type is not supported");
+                return 0;
+            }
+            return 1;
+        }
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "unsupported ");
+        buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
+        buf_add(ctx, mut b, " type: array");
+        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        return 0;
+    }
+    if (k == TK_RECORD) {
+        let rid = ty_ref(ctx, t);
+        if (rid < 0 || (rd_flags(ctx, rid) & RDF_COMPLETE) == 0) {
+            err_lit(ctx, file, line, col, "incomplete record type is not supported");
+            return 0;
+        }
+        return 1;
+    }
+    var b = buf_new(ctx);
+    buf_add(ctx, mut b, "unsupported ");
+    buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
+    buf_add(ctx, mut b, " type: ");
+    buf_add_handle(ctx, mut b, ty_spell(ctx, t));
+    err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+    return 0;
+}
+
+// Validate a record's C layout against the layout Zincar produces:
+// alignment min(width, 8), offsets aligned to that, size rounded to 8.
+fn validate_layout(ctx: i64, rid: i64) i64 {
+    let fl = rd_file(ctx, rid);
+    let ll = rd_line(ctx, rid);
+    let cc = rd_col(ctx, rid);
+    let name = rd_name(ctx, rid);
+    let rflags = rd_flags(ctx, rid);
+    if ((rflags & RDF_COMPLETE) == 0) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "struct '");
+        buf_add_handle(ctx, mut b, name);
+        buf_add(ctx, mut b, "' cannot be mapped: record has no definition");
+        err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+        return 0;
+    }
+    if ((rflags & RDF_UNION) != 0) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "struct '");
+        buf_add_handle(ctx, mut b, name);
+        buf_add(ctx, mut b, "' cannot be mapped: union layout is not supported");
+        err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+        return 0;
+    }
+    let fstart = rd_fstart(ctx, rid);
+    let fcount = rd_fcount(ctx, rid);
+    if (fcount == 0) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "struct '");
+        buf_add_handle(ctx, mut b, name);
+        buf_add(ctx, mut b, "' cannot be mapped: empty struct is not supported");
+        err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+        return 0;
+    }
+    var cur = 0;
+    var i = 0;
+    while (i < fcount) {
+        let fid = fstart + i;
+        let ft = fd_type(ctx, fid);
+        let fname = fd_name(ctx, fid);
+        if ((fd_flags(ctx, fid) & FDF_BITFIELD) != 0) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "struct '");
+            buf_add_handle(ctx, mut b, name);
+            buf_add(ctx, mut b, "' cannot be mapped: bitfield field '");
+            buf_add_handle(ctx, mut b, fname);
+            buf_add(ctx, mut b, "' is not supported");
+            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            return 0;
+        }
+        if (ty_is_volatile(ctx, ft) != 0) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "struct '");
+            buf_add_handle(ctx, mut b, name);
+            buf_add(ctx, mut b, "' cannot be mapped: volatile field '");
+            buf_add_handle(ctx, mut b, fname);
+            buf_add(ctx, mut b, "' is not supported");
+            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            return 0;
+        }
+        if (float_kind(ctx, ft) != 0) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "struct '");
+            buf_add_handle(ctx, mut b, name);
+            buf_add(ctx, mut b, "' cannot be mapped: floating-point field '");
+            buf_add_handle(ctx, mut b, fname);
+            buf_add(ctx, mut b, "' is not supported by Zincar");
+            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            return 0;
+        }
+        if (ty_is_array(ctx, ft) != 0) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "struct '");
+            buf_add_handle(ctx, mut b, name);
+            buf_add(ctx, mut b, "' cannot be mapped: array field '");
+            buf_add_handle(ctx, mut b, fname);
+            buf_add(ctx, mut b, "' is not supported in a Zincar struct");
+            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            return 0;
+        }
+        if (ty_is_record(ctx, ft) != 0) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "struct '");
+            buf_add_handle(ctx, mut b, name);
+            buf_add(ctx, mut b, "' cannot be mapped: by-value struct field '");
+            buf_add_handle(ctx, mut b, fname);
+            buf_add(ctx, mut b, "' is not supported");
+            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            return 0;
+        }
+        var width = 0;
+        var zalign = 0;
+        if (int_ok(ctx, ft) != 0) {
+            width = ty_size(ctx, ft);
+            zalign = width;
+            if (zalign > 8) { zalign = 8; }
+        } else if (ty_is_ptr(ctx, ft) != 0) {
+            let p = ty_elem(ctx, ft);
+            if (ty_is_func(ctx, p) != 0) {
+                err_lit(ctx, fl, ll, cc, "function pointer field is not supported");
+                return 0;
+            }
+            if (float_kind(ctx, p) != 0) {
+                err_lit(ctx, fl, ll, cc, "pointer to floating-point field is not supported by Zincar");
+                return 0;
+            }
+            width = ty_size(ctx, ft);
+            zalign = 8;
+        } else {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "struct '");
+            buf_add_handle(ctx, mut b, name);
+            buf_add(ctx, mut b, "' cannot be mapped: unsupported field type for '");
+            buf_add_handle(ctx, mut b, fname);
+            buf_add(ctx, mut b, "'");
+            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            return 0;
+        }
+        let zoff = ((cur + zalign - 1) / zalign) * zalign;
+        let coff = fd_offset(ctx, fid);
+        if (zoff != coff) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "struct '");
+            buf_add_handle(ctx, mut b, name);
+            buf_add(ctx, mut b, "' cannot be mapped: field '");
+            buf_add_handle(ctx, mut b, fname);
+            buf_add(ctx, mut b, "' has C offset ");
+            buf_add_i64(ctx, mut b, coff);
+            buf_add(ctx, mut b, " but Zincar offset ");
+            buf_add_i64(ctx, mut b, zoff);
+            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            return 0;
+        }
+        cur = zoff + width;
+        i = i + 1;
+    }
+    let zsize = ((cur + 7) / 8) * 8;
+    let csize = rd_size(ctx, rid);
+    if (zsize != csize) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "struct '");
+        buf_add_handle(ctx, mut b, name);
+        buf_add(ctx, mut b, "' cannot be mapped: C sizeof is ");
+        buf_add_i64(ctx, mut b, csize);
+        buf_add(ctx, mut b, " but Zincar struct size is ");
+        buf_add_i64(ctx, mut b, zsize);
+        err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+        return 0;
+    }
+    return 1;
+}

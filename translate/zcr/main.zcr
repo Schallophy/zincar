@@ -1,0 +1,190 @@
+// main.zcr — Zincar translator driver for neutral frontend dumps (schema 1).
+//
+// Usage:
+//   zincar-ztr INPUT.dump --entry NAME [-o OUTPUT.zcr] [--module NAME]
+//              [--license-file FILE] [-h|--help] [--version] [--list-features]
+use std.args;
+use std.io;
+
+include "mem.zcr";
+include "buf.zcr";
+include "dump.zcr";
+include "diag.zcr";
+include "types.zcr";
+include "names.zcr";
+include "emit_core.zcr";
+include "emit_expr.zcr";
+include "emit_stmt.zcr";
+
+
+fn read_file_into(path: str, out: mut owned_bytes) i64 {
+    let f = file_open_read(path);
+    if (file_status(f) < 0) { return 0 - 1; }
+    var chunk: [4096]u8 = [];
+    while (true) {
+        let n = file_read(f, view_mut(chunk));
+        if (n < 0) { return 0 - 2; }
+        if (n == 0) { break; }
+        if (bytes_append(out, chunk[0..n]) < 0) { return 0 - 3; }
+    }
+    return 0;
+}
+
+fn print_help() i64 {
+    io::println("usage: zincar-ztr INPUT.dump --entry NAME [-o OUTPUT.zcr] [options]");
+    io::println("");
+    io::println("Translate a neutral C frontend dump (schema 1, produced by zincar-cdump)");
+    io::println("into deterministic Zincar source. Only requested entries and definitions");
+    io::println("they reach are emitted. Generated modules use the mainline");
+    io::println("`unsafe module <name>;` header; run --list-features for the supported subset.");
+    io::println("");
+    io::println("options:");
+    io::println("  -o FILE                 output Zincar source (required)");
+    io::println("  --module NAME           Zincar module name (default: translated)");
+    io::println("  --entry NAME            public C function to translate (repeatable)");
+    io::println("  --license-file FILE     preserve a license text in the generated header");
+    io::println("  --list-features         print the supported C feature summary");
+    io::println("  --version               print translator version");
+    io::println("  -h, --help              show this help");
+    return 0;
+}
+
+fn print_version() i64 {
+    io::println("zincar-ztr 0.1.0 (neutral dump schema 1)");
+    return 0;
+}
+
+fn print_features() i64 {
+    io::println("Supported C subset (Zincar translator phase 1, neutral dump schema 1):");
+    io::println("  - integer types: _Bool, signed/unsigned 8/16/32/64-bit integers, enums, typedefs");
+    io::println("  - scalar functions, direct calls, recursion, void, local/global scalar variables");
+    io::println("  - structured control flow: if/else, while, do/while, for, switch (no fallthrough),");
+    io::println("    break/continue/return; constant-condition folding and readable loop forms");
+    io::println("  - integer/bool arithmetic, comparisons, bitwise/shift operators, compound assignment,");
+    io::println("    ++/--, conditional operator, logical short-circuit, explicit C conversions");
+    io::println("  - pointers, pointer arithmetic/comparisons, fixed local arrays, array-to-pointer decay,");
+    io::println("    structs with scalar/pointer fields when C layout equals Zincar layout");
+    io::println("  - string and character literals, sizeof/alignof evaluated constants");
+    io::println("  - builtins: memcpy, memset, memcmp, bswap32/64, rotateleft32/64,");
+    io::println("    __builtin_assume (dropped), __builtin_expect, __builtin_constant_p,");
+    io::println("    __builtin_unreachable, empty compiler barriers");
+    io::println("Unsupported in this phase (diagnosed, never silently skipped):");
+    io::println("  - scalar floating point and long double, _FloatN, __float128, _Complex,");
+    io::println("    floating-point aggregates/pointers/globals and libm/external calls");
+    io::println("  - unions, bitfields, packed/misaligned layouts, VLA/global arrays,");
+    io::println("    function pointers, variadic functions, goto/labels, non-empty inline asm,");
+    io::println("    switch fallthrough, GNU statement expressions, volatile accesses");
+    return 0;
+}
+
+fn usage_error(msg: str) i64 {
+    io::eprint("zincar-ztr: ");
+    let r = io::write_text(io::STDERR, msg);
+    io::eprint("\n");
+    return 2;
+}
+
+fn run_translate(input: str, output: str, module: str, license: str,
+                 entries: []str, nentries: i64) i64 {
+    let dump_bytes = owned_bytes();
+    if (read_file_into(input, mut dump_bytes) != 0) {
+        io::eprintln("zincar-ztr: cannot read input dump");
+        return 1;
+    }
+    let dlen = bytes_len(dump_bytes);
+    let cap = dlen * 16 + 16777216;
+    let arena = ar_new(cap);
+    if (arena == 0) {
+        io::eprintln("zincar-ztr: cannot allocate translator arena");
+        return 1;
+    }
+    let ctx = ar_alloc(arena, H_SIZE_BYTES);
+    if (ctx == 0 || ar_ok(ctx) == 0) {
+        io::eprintln("zincar-ztr: cannot allocate translator header");
+        return 1;
+    }
+    if (dump_parse(ctx, bytes_view(dump_bytes)) != 0) {
+        io::eprintln("zincar-ztr: malformed or unsupported dump");
+        return 1;
+    }
+    types_init(ctx);
+    names_setup(ctx);
+    if (ar_ok(ctx) == 0) {
+        io::eprintln("zincar-ztr: translator arena exhausted");
+        return 1;
+    }
+    nm_reachability(ctx, entries, nentries);
+    if (tr_failed(ctx) != 0) { return 1; }
+    nm_assign_top(ctx);
+    nm_assign_fields(ctx);
+    if (ar_ok(ctx) == 0) {
+        io::eprintln("zincar-ztr: translator arena exhausted");
+        return 1;
+    }
+    let body = owned_bytes();
+    emit_program_body(ctx, mut body);
+    if (tr_failed(ctx) != 0) { return 1; }
+    if (ar_ok(ctx) == 0) {
+        io::eprintln("zincar-ztr: translator arena exhausted");
+        return 1;
+    }
+    let out = owned_bytes();
+    if (emit_header(ctx, mut out, module, license) != 0) { return 1; }
+    emit_prelude(ctx, mut out);
+    if (append_view(mut out, bytes_view(body)) < 0) {
+        io::eprintln("zincar-ztr: cannot assemble output");
+        return 1;
+    }
+    if (tr_failed(ctx) != 0) { return 1; }
+    if (write_output_file(output, bytes_view(out)) != 0) {
+        io::eprintln("zincar-ztr: cannot write output");
+        return 1;
+    }
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let argc = args::count();
+    var input: str = 0;
+    var output: str = 0;
+    var module: str = "translated";
+    var license: str = 0;
+    var entries: [64]str = [];
+    var nentries = 0;
+    var i = 1;
+    while (i < argc) {
+        let a = args::get(i);
+        if (a == "-h" || a == "--help") { return print_help(); }
+        if (a == "--version") { return print_version(); }
+        if (a == "--list-features") { return print_features(); }
+        if (a == "-o" || a == "--module" || a == "--entry" || a == "--license-file") {
+            if (i + 1 >= argc) {
+                return usage_error("missing argument after option");
+            }
+            i = i + 1;
+            let v = args::get(i);
+            if (a == "-o") { output = v; }
+            else if (a == "--module") { module = v; }
+            else if (a == "--license-file") { license = v; }
+            else {
+                if (nentries >= 64) { return usage_error("too many --entry options"); }
+                entries[nentries] = v;
+                nentries = nentries + 1;
+            }
+            i = i + 1;
+            continue;
+        }
+        if (len(a) > 0 && mstr_byte(a, 0) == 45) {
+            return usage_error("unknown option");
+        }
+        if (input != 0) {
+            return usage_error("only one input dump file is supported");
+        }
+        input = a;
+        i = i + 1;
+    }
+    if (input == 0) { return usage_error("no input dump file"); }
+    if (output == 0) { return usage_error("no output file (-o)"); }
+    if (nentries == 0) { return usage_error("at least one --entry is required"); }
+    return run_translate(input, output, module, license, entries[0..nentries], nentries);
+}

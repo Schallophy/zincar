@@ -1,0 +1,1702 @@
+// emit_expr.zcr — C expression lowering with C evaluation order and
+// explicit conversions/temporaries.
+
+fn node_has_effects(ctx: i64, nid: i64) i64 {
+    if (nid < 0) { return 0; }
+    return (nd_flags(ctx, nid) & NF_SE) != 0;
+}
+
+fn try_eval(ctx: i64, nid: i64) Lit {
+    if (nid >= 0 && (nd_flags(ctx, nid) & NF_EVAL) != 0) {
+        return Lit { kind: 1, bits: nd_eval(ctx, nid), suffix: 0 };
+    }
+    return Lit { kind: 0, bits: 0, suffix: 0 };
+}
+
+fn try_eval_pure(ctx: i64, nid: i64) Lit {
+    if (nid >= 0 && (nd_flags(ctx, nid) & NF_SE) == 0) {
+        return try_eval(ctx, nid);
+    }
+    return Lit { kind: 0, bits: 0, suffix: 0 };
+}
+
+fn node_unwrap(ctx: i64, nid: i64) i64 {
+    var n = nid;
+    while (n >= 0) {
+        let k = nd_kind(ctx, n);
+        if (k == NK_PAREN || k == NK_CONSTANT_EXPR || k == NK_EXPR_CLEANUPS || k == NK_FULL_EXPR) {
+            n = nd_a(ctx, n);
+            continue;
+        }
+        break;
+    }
+    return n;
+}
+
+fn is_truth_value_node(ctx: i64, nid: i64) i64 {
+    let n = node_unwrap(ctx, nid);
+    if (n < 0) { return 0; }
+    let t = nd_type(ctx, n);
+    if (int_ok(ctx, t) != 0 && int_bool(ctx, t) != 0) { return 1; }
+    let k = nd_kind(ctx, n);
+    if (k == NK_BINARY) {
+        let op = nd_e(ctx, n);
+        if (op == BO_EQ || op == BO_NE || op == BO_LT || op == BO_LE ||
+            op == BO_GT || op == BO_GE || op == BO_LAND || op == BO_LOR) { return 1; }
+    }
+    if (k == NK_UNARY && nd_e(ctx, n) == UO_LNOT) { return 1; }
+    if (k == NK_CALL) {
+        let callee = nm_strip_implicit(ctx, nd_a(ctx, n));
+        if (callee >= 0 && nd_kind(ctx, callee) == NK_FUNC_REF) {
+            let nm = nd_s1(ctx, callee);
+            if (ar_eq_lit(nm, "__builtin_expect") != 0 ||
+                ar_eq_lit(nm, "__builtin_assume_aligned") != 0) {
+                let arg = nd_list(ctx, n);
+                if (arg >= 0) { return is_truth_value_node(ctx, arg); }
+            }
+        }
+    }
+    return 0;
+}
+
+fn code_is_ident(ctx: i64, h: i64) i64 {
+    return val_is_simple_ident(ctx, h);
+}
+
+fn code_dot_field(ctx: i64, base: i64, field: i64) i64 {
+    var b = buf_new(ctx);
+    if (val_is_simple_ident(ctx, base) == 0) {
+        buf_add(ctx, mut b, "(");
+        buf_add_handle(ctx, mut b, base);
+        buf_add(ctx, mut b, ")");
+    } else {
+        buf_add_handle(ctx, mut b, base);
+    }
+    buf_add(ctx, mut b, ".");
+    buf_add_handle(ctx, mut b, field);
+    return buf_finish(ctx, mut b);
+}
+
+fn code_dot_suffix(ctx: i64, base: i64, suffix: str) i64 {
+    var b = buf_new(ctx);
+    if (val_is_simple_ident(ctx, base) == 0) {
+        buf_add(ctx, mut b, "(");
+        buf_add_handle(ctx, mut b, base);
+        buf_add(ctx, mut b, ")");
+    } else {
+        buf_add_handle(ctx, mut b, base);
+    }
+    buf_add(ctx, mut b, ".");
+    buf_add(ctx, mut b, suffix);
+    return buf_finish(ctx, mut b);
+}
+
+fn code_index(ctx: i64, base: i64, idx: i64) i64 {
+    var b = buf_new(ctx);
+    if (val_is_simple_ident(ctx, base) == 0) {
+        buf_add(ctx, mut b, "(");
+        buf_add_handle(ctx, mut b, base);
+        buf_add(ctx, mut b, ")");
+    } else {
+        buf_add_handle(ctx, mut b, base);
+    }
+    buf_add(ctx, mut b, "[");
+    buf_add_handle(ctx, mut b, idx);
+    buf_add(ctx, mut b, "]");
+    return buf_finish(ctx, mut b);
+}
+
+fn code_call2(ctx: i64, fn_lit: str, a: i64, b: i64) i64 {
+    var out = buf_new(ctx);
+    buf_add(ctx, mut out, fn_lit);
+    buf_add(ctx, mut out, "(");
+    buf_add_handle(ctx, mut out, a);
+    buf_add(ctx, mut out, ", ");
+    buf_add_handle(ctx, mut out, b);
+    buf_add(ctx, mut out, ")");
+    return buf_finish(ctx, mut out);
+}
+
+fn code_is_zero_lit(ctx: i64, h: i64) i64 {
+    if (ar_eq_lit(h, "0") != 0) { return 1; }
+    if (ar_eq_lit(h, "false") != 0) { return 1; }
+    let lit = lit_parse(ctx, h);
+    if (lit.kind != 0 && lit.bits == 0) { return 1; }
+    return 0;
+}
+
+// --- lvalues and addresses ---
+
+fn emit_lvalue(ctx: i64, nid: i64, pre: mut Pre, stabilize: i64) Val {
+    var n = nid;
+    while (n >= 0) {
+        let kk = nd_kind(ctx, n);
+        if (kk == NK_PAREN || kk == NK_CONSTANT_EXPR || kk == NK_EXPR_CLEANUPS) {
+            n = nd_a(ctx, n);
+            continue;
+        }
+        break;
+    }
+    if (n < 0) {
+        err_lit(ctx, -1, 0, 0, "missing lvalue expression");
+        return val_no_code(0);
+    }
+    let t = nd_type(ctx, n);
+    if (ty_is_volatile(ctx, t) != 0) {
+        err_node_lit(ctx, n, "access through a volatile lvalue is not supported");
+        return val_no_code(t);
+    }
+    let k = nd_kind(ctx, n);
+    if (k == NK_VAR_REF) {
+        let scope = nd_b(ctx, n);
+        if (scope == 0) {
+            let vid = nd_a(ctx, n);
+            if (vid < 0) {
+                err_node_lit(ctx, n, "reference to undeclared local variable");
+                return val_no_code(t);
+            }
+            let flags = lv_get(ctx, vid, LV_FLAGS);
+            let nm = lv_get(ctx, vid, LV_NAME);
+            if ((flags & LVF_STRUCT) != 0 || (flags & LVF_ARRAY) != 0) {
+                return val_handle(ctx, nm, t, t, 13);
+            }
+            if ((flags & LVF_ADDR) != 0) {
+                return val_handle(ctx, code_index(ctx, nm, ar_from_lit(ctx, "0")), t, t, 12);
+            }
+            return val_handle(ctx, nm, t, t, 13);
+        }
+        let gid = nd_a(ctx, n);
+        if (gid < 0 || gid >= d_count(ctx, H_NGLOBALS)) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "external or unknown global variable '");
+            buf_add_handle(ctx, mut b, nd_s1(ctx, n));
+            buf_add(ctx, mut b, "'");
+            err_node_h(ctx, n, buf_finish(ctx, mut b));
+            return val_no_code(t);
+        }
+        let names = mem_r64(ctx + H_GLOB_NAMES * 8);
+        let nm = mem_r64(names + gid * 8);
+        if (nm == 0) {
+            err_node_lit(ctx, n, "unregistered global variable");
+            return val_no_code(t);
+        }
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "self::");
+        buf_add_handle(ctx, mut b, nm);
+        return val_handle(ctx, buf_finish(ctx, mut b), t, t, 13);
+    }
+    if (k == NK_MEMBER) {
+        let fid = nd_b(ctx, n);
+        let field_name = nd_s1(ctx, n);
+        var fname = field_name;
+        if (fid >= 0 && fid < d_count(ctx, H_NFIELDS)) {
+            let names = mem_r64(ctx + H_FIELD_NAMES * 8);
+            let assigned = mem_r64(names + fid * 8);
+            if (assigned != 0) { fname = assigned; }
+        }
+        var base_code = 0;
+        if (nd_e(ctx, n) == 1) {
+            let bv = emit_expr(ctx, nd_a(ctx, n), mut pre, 0);
+            if (ty_is_ptr(ctx, bv.qt) == 0) {
+                err_node_lit(ctx, n, "member access through non-pointer base");
+                return val_no_code(t);
+            }
+            base_code = bv.code;
+            if (stabilize != 0 || val_is_simple_ident(ctx, base_code) == 0) {
+                let tmp = nm_fresh(ctx, "base");
+                let zt = zincar_type(ctx, bv.qt);
+                pre_add(ctx, mut pre, code_let_decl(ctx, tmp, zt, base_code));
+                base_code = tmp;
+            }
+        } else {
+            let bv = emit_lvalue(ctx, nd_a(ctx, n), mut pre, stabilize);
+            if (ty_is_record(ctx, bv.qt) == 0) {
+                err_node_lit(ctx, n, "member access on unsupported base expression");
+                return val_no_code(t);
+            }
+            base_code = bv.code;
+        }
+        return val_handle(ctx, code_dot_field(ctx, base_code, fname), t, t, 12);
+    }
+    if (k == NK_ARRAY_SUBSCRIPT) {
+        var base_n = nd_a(ctx, n);
+        var idx_n = nd_b(ctx, n);
+        let bt = nd_type(ctx, base_n);
+        let it = nd_type(ctx, idx_n);
+        if (ty_is_ptr(ctx, bt) == 0 && ty_is_ptr(ctx, it) != 0) {
+            var tmp = base_n;
+            base_n = idx_n;
+            idx_n = tmp;
+        }
+        var bp = pre_empty();
+        var ip = pre_empty();
+        var bv = emit_expr(ctx, base_n, mut bp, 0);
+        var iv = emit_expr(ctx, idx_n, mut ip, 0);
+        pre_append(ctx, mut pre, bp);
+        if (ty_is_ptr(ctx, bv.qt) == 0) {
+            err_node_lit(ctx, n, "subscripted value is not a pointer");
+            return val_no_code(t);
+        }
+        var bcode = bv.code;
+        var need_base = 0;
+        if (val_is_simple_ident(ctx, bcode) == 0 || ip.head != 0 || stabilize != 0) { need_base = 1; }
+        if (need_base != 0) {
+            let tmp = nm_fresh(ctx, "base");
+            let zt = zincar_type(ctx, bv.qt);
+            pre_add(ctx, mut pre, code_let_decl(ctx, tmp, zt, bcode));
+            bcode = tmp;
+        }
+        pre_append(ctx, mut pre, ip);
+        var icode = iv.code;
+        let ilit = lit_parse(ctx, icode);
+        if (val_is_simple_ident(ctx, icode) == 0 && ilit.kind == 0) {
+            let itmp = nm_fresh(ctx, "idx");
+            var izt = zincar_type(ctx, iv.qt);
+            if (izt == 0) { izt = ar_from_lit(ctx, "i64"); }
+            pre_add(ctx, mut pre, code_let_decl(ctx, itmp, izt, icode));
+            icode = itmp;
+        }
+        return val_handle(ctx, code_index(ctx, bcode, icode), t, t, 12);
+    }
+    if (k == NK_UNARY && nd_e(ctx, n) == UO_DEREF) {
+        var bp = pre_empty();
+        let pv = emit_expr(ctx, nd_a(ctx, n), mut bp, 0);
+        pre_append(ctx, mut pre, bp);
+        if (ty_is_ptr(ctx, pv.qt) == 0) {
+            err_node_lit(ctx, n, "cannot dereference non-pointer value");
+            return val_no_code(t);
+        }
+        let pt = ty_elem(ctx, pv.qt);
+        var pcode = pv.code;
+        if (val_is_simple_ident(ctx, pcode) == 0 || stabilize != 0) {
+            let tmp = nm_fresh(ctx, "ptr");
+            let zt = zincar_type(ctx, pv.qt);
+            pre_add(ctx, mut pre, code_let_decl(ctx, tmp, zt, pcode));
+            pcode = tmp;
+        }
+        if (ty_is_record(ctx, pt) != 0) {
+            return val_handle(ctx, pcode, pt, pt, 13);
+        }
+        return val_handle(ctx, code_index(ctx, pcode, ar_from_lit(ctx, "0")), pt, pt, 12);
+    }
+    err_node_lit(ctx, n, "unsupported lvalue expression");
+    return val_no_code(t);
+}
+
+fn emit_assignment_target_val(ctx: i64, lv: Val, new_code: i64, pre: mut Pre, discard: i64) Val {
+    let qt = lv.qt;
+    if (discard != 0) {
+        pre_add(ctx, mut pre, code_assign_stmt(ctx, lv.code, new_code));
+        return val_no_code(qt);
+    }
+    let tmp = nm_fresh(ctx, "set");
+    let zt = zincar_type(ctx, qt);
+    if (zt == 0) { err_noloc_lit(ctx, "unsupported assignment destination"); return val_no_code(qt); }
+    pre_add(ctx, mut pre, code_let_decl(ctx, tmp, zt, new_code));
+    pre_add(ctx, mut pre, code_assign_stmt(ctx, lv.code, tmp));
+    return val_handle(ctx, tmp, qt, qt, 13);
+}
+
+fn emit_address_val(ctx: i64, nid: i64, pre: mut Pre) i64 {
+    let n = nm_strip_implicit(ctx, nid);
+    if (n < 0) {
+        err_lit(ctx, -1, 0, 0, "cannot take address of expression");
+        return ar_from_lit(ctx, "0");
+    }
+    let k = nd_kind(ctx, n);
+    if (k == NK_VAR_REF) {
+        if (nd_b(ctx, n) == 0) {
+            let vid = nd_a(ctx, n);
+            if (vid < 0) {
+                err_node_lit(ctx, n, "cannot take address of this declaration");
+                return ar_from_lit(ctx, "0");
+            }
+            let t = nd_type(ctx, n);
+            let flags = lv_get(ctx, vid, LV_FLAGS);
+            let nm = lv_get(ctx, vid, LV_NAME);
+            if ((flags & LVF_STRUCT) != 0) { return nm; }
+            if (float_kind(ctx, t) != 0) {
+                err_lit(ctx, nd_file(ctx, n), nd_line(ctx, n), nd_col(ctx, n),
+                        "taking the address of floating-point local is not supported by Zincar (float pointers are unsupported)");
+                return ar_from_lit(ctx, "0");
+            }
+            if ((flags & LVF_ADDR) != 0) { return nm; }
+            if ((flags & LVF_ARRAY) != 0) {
+                err_node_lit(ctx, n, "address of an array object is not supported; use &array[0]");
+                return ar_from_lit(ctx, "0");
+            }
+            err_node_lit(ctx, n, "internal: local variable address was not materialized");
+            return ar_from_lit(ctx, "0");
+        }
+        err_node_lit(ctx, n, "address of a global variable is not supported by Zincar v0");
+        return ar_from_lit(ctx, "0");
+    }
+    if (k == NK_ARRAY_SUBSCRIPT) {
+        var base_n = nd_a(ctx, n);
+        var idx_n = nd_b(ctx, n);
+        let bt = nd_type(ctx, base_n);
+        let it = nd_type(ctx, idx_n);
+        if (ty_is_ptr(ctx, bt) == 0 && ty_is_ptr(ctx, it) != 0) {
+            var tmp = base_n;
+            base_n = idx_n;
+            idx_n = tmp;
+        }
+        let bv = emit_expr(ctx, base_n, mut pre, 0);
+        let iv = emit_expr(ctx, idx_n, mut pre, 0);
+        if (ty_is_ptr(ctx, bv.qt) == 0) {
+            err_node_lit(ctx, n, "subscripted value is not a pointer");
+            return ar_from_lit(ctx, "0");
+        }
+        return emit_pointer_add_code(ctx, bv, iv, 0, nd_line(ctx, n), nd_col(ctx, n));
+    }
+    if (k == NK_MEMBER) {
+        let fid = nd_b(ctx, n);
+        if (fid < 0) {
+            err_node_lit(ctx, n, "unsupported member address");
+            return ar_from_lit(ctx, "0");
+        }
+        let rid = fd_rec(ctx, fid);
+        let offset = fd_offset(ctx, fid);
+        var bp = pre_empty();
+        var base_ptr = 0;
+        if (nd_e(ctx, n) == 1) {
+            let bv = emit_expr(ctx, nd_a(ctx, n), mut bp, 0);
+            base_ptr = bv.code;
+        } else {
+            let bv = emit_lvalue(ctx, nd_a(ctx, n), mut bp, 1);
+            base_ptr = bv.code;
+        }
+        pre_append(ctx, mut pre, bp);
+        let ft = fd_type(ctx, fid);
+        let ptn = pointer_type_name(ctx, ft);
+        if (ptn == 0) {
+            err_node_lit(ctx, n, "unsupported field pointer type");
+            return ar_from_lit(ctx, "0");
+        }
+        var addr = base_ptr;
+        if (offset != 0) {
+            let lhs = val_handle(ctx, base_ptr, nd_type(ctx, n), nd_type(ctx, n), 13);
+            let rhs = val_lit(ctx, "0", i64_code_type(ctx), i64_code_type(ctx));
+            var offh = buf_lit(ctx, "");
+            var ob = buf_new(ctx);
+            buf_add_i64(ctx, mut ob, offset);
+            offh = buf_finish(ctx, mut ob);
+            let rhsv = val_handle(ctx, offh, i64_code_type(ctx), i64_code_type(ctx), 13);
+            let sum = val_bin(ctx, lhs, "+", rhsv, 9, nd_type(ctx, n), nd_type(ctx, n), 0);
+            addr = sum.code;
+        }
+        let tmp = nm_fresh(ctx, "fieldp");
+        pre_add(ctx, mut pre, code_let_decl(ctx, tmp, ptn, addr));
+        return tmp;
+    }
+    if (k == NK_UNARY && nd_e(ctx, n) == UO_DEREF) {
+        let pv = emit_expr(ctx, nd_a(ctx, n), mut pre, 0);
+        return pv.code;
+    }
+    err_node_lit(ctx, n, "cannot take address of expression");
+    return ar_from_lit(ctx, "0");
+}
+
+// --- integer and pointer arithmetic helpers ---
+
+fn emit_pointer_add_code(ctx: i64, ptrv: Val, idxv: Val, subtract: i64, line: i64, col: i64) i64 {
+    let loc_n = -1;
+    let _l = line;
+    let _c = col;
+    let pt = ty_elem(ctx, ptrv.qt);
+    var term = idxv;
+    if (ty_is_void(ctx, pt) != 0) {
+        err_lit(ctx, -1, 0, 0, "arithmetic on void* is not supported");
+        return ptrv.code;
+    }
+    if (ty_is_func(ctx, pt) != 0) {
+        err_lit(ctx, -1, 0, 0, "arithmetic on function pointer is not supported");
+        return ptrv.code;
+    }
+    let size = ty_size(ctx, pt);
+    if (size != 1) {
+        var szb = buf_new(ctx);
+        buf_add_i64(ctx, mut szb, size);
+        let szh = buf_finish(ctx, mut szb);
+        let szv = val_handle(ctx, szh, idxv.qt, idxv.qt, 13);
+        term = val_bin(ctx, idxv, "*", szv, 10, idxv.qt, idxv.qt, 1);
+    }
+    var op = "+";
+    if (subtract != 0) { op = "-"; }
+    let res = val_bin(ctx, ptrv, op, term, 9, ptrv.qt, ptrv.qt, 0);
+    return res.code;
+}
+
+fn emit_pointer_diff_code(ctx: i64, lv: Val, rv: Val, result_t: i64) Val {
+    let pt = ty_elem(ctx, lv.qt);
+    if (ty_is_void(ctx, pt) != 0) {
+        err_lit(ctx, -1, 0, 0, "pointer subtraction on void* is not supported");
+        return val_lit(ctx, "0", result_t, i64_code_type(ctx));
+    }
+    let size = ty_size(ctx, pt);
+    var diff = val_bin(ctx, lv, "-", rv, 9, result_t, result_t, 0);
+    if (size == 1) { return diff; }
+    var szb = buf_new(ctx);
+    buf_add_i64(ctx, mut szb, size);
+    let szv = val_handle(ctx, buf_finish(ctx, mut szb), result_t, result_t, 13);
+    return val_bin(ctx, diff, "/", szv, 10, result_t, result_t, 1);
+}
+
+fn emit_int_binop(ctx: i64, op: i64, lv: Val, rv: Val, rt: i64) Val {
+    let rt_bits = int_bits(ctx, rt);
+    let rt_uns = int_unsigned(ctx, rt) != 0;
+    let zt = zint_name_h(ctx, rt);
+    var opstr = "+";
+    var prec = 9;
+    if (op == BO_ADD) { opstr = "+"; prec = 9; }
+    else if (op == BO_SUB) { opstr = "-"; prec = 9; }
+    else if (op == BO_MUL) { opstr = "*"; prec = 10; }
+    else if (op == BO_AND) { opstr = "&"; prec = 5; }
+    else if (op == BO_OR) { opstr = "|"; prec = 3; }
+    else if (op == BO_XOR) { opstr = "^"; prec = 4; }
+    if (op == BO_DIV || op == BO_REM) {
+        if (rt_bits == 64 && rt_uns != 0) {
+            var fn_lit = "udiv64";
+            if (op == BO_REM) { fn_lit = "urem64"; }
+            let code = code_call2(ctx, fn_lit, lv.code, rv.code);
+            return val_handle(ctx, code, rt, rt, 12);
+        }
+        var b = buf_new(ctx);
+        buf_add_handle(ctx, mut b, lv.code);
+        if (op == BO_DIV) { buf_add(ctx, mut b, " / "); } else { buf_add(ctx, mut b, " % "); }
+        buf_add_handle(ctx, mut b, rv.code);
+        var res = val_handle(ctx, buf_finish(ctx, mut b), rt, rt, 10);
+        if (rt_bits < 64) { return trunc_val(ctx, res, zt, rt); }
+        return res;
+    }
+    var res = val_bin(ctx, lv, opstr, rv, prec, rt, rt, 1);
+    if (rt_bits < 64) {
+        return trunc_val(ctx, res, zt, rt);
+    }
+    if (op != BO_ADD && op != BO_SUB && op != BO_MUL && op != BO_AND && op != BO_OR && op != BO_XOR) {
+        return res;
+    }
+    if (rt_uns != 0) {
+        let ll = lit_parse(ctx, lv.code);
+        let rl = lit_parse(ctx, rv.code);
+        if (ll.kind != 0 && rl.kind != 0) {
+            return trunc_val(ctx, res, zt, rt);
+        }
+    }
+    return res;
+}
+
+fn emit_shift_code(ctx: i64, op: i64, lv: Val, rv: Val, rt: i64) Val {
+    let bits = int_bits(ctx, rt);
+    let uns = int_unsigned(ctx, rt) != 0;
+    let zt = zint_name_h(ctx, rt);
+    if (op == BO_SHL) {
+        var res = val_bin(ctx, lv, "<<", rv, 8, rt, rt, 1);
+        if (bits < 64) { return trunc_val(ctx, res, zt, rt); }
+        if (uns != 0) {
+            let ll = lit_parse(ctx, lv.code);
+            let rl = lit_parse(ctx, rv.code);
+            if (ll.kind != 0 && rl.kind != 0) { return trunc_val(ctx, res, zt, rt); }
+        }
+        return res;
+    }
+    if (bits == 64 && uns != 0) {
+        // Constant shift recognition comes from the caller-provided operand literal.
+        let rlit = lit_parse(ctx, rv.code);
+        if (rlit.kind != 0 && rlit.bits >= 0 && rlit.bits < 64) {
+            if (rlit.bits == 0) {
+                return Val { code: lv.code, qt: rt, code_qt: rt, meta: lv.meta };
+            }
+            var shb = buf_new(ctx);
+            buf_add_i64(ctx, mut shb, rlit.bits);
+            let code = code_call2(ctx, "ushr64", lv.code, buf_finish(ctx, mut shb));
+            return val_handle(ctx, code, rt, rt, 12);
+        }
+        let code = code_call2(ctx, "ushr64", lv.code, rv.code);
+        return val_handle(ctx, code, rt, rt, 12);
+    }
+    var res = val_bin(ctx, lv, ">>", rv, 8, rt, rt, 1);
+    if (bits < 64) { return trunc_val(ctx, res, zt, rt); }
+    return res;
+}
+
+// --- calls ---
+
+const HI_MEMCPY = 1;
+const HI_MEMSET = 2;
+const HI_MEMCMP = 3;
+const HI_BSWAP32 = 4;
+const HI_BSWAP64 = 5;
+const HI_ROTL32 = 6;
+const HI_ROTL64 = 7;
+
+fn use_helper(ctx: i64, hid: i64) {
+    let flags = mem_r64(ctx + H_HELPERS * 8);
+    mem_w64(ctx + H_HELPERS * 8, flags | (1 << hid));
+}
+
+fn helper_id_for_name(ctx: i64, nm: i64) i64 {
+    if (ar_eq_lit(nm, "memcpy") != 0 || ar_eq_lit(nm, "__builtin_memcpy") != 0) { return HI_MEMCPY; }
+    if (ar_eq_lit(nm, "memset") != 0 || ar_eq_lit(nm, "__builtin_memset") != 0) { return HI_MEMSET; }
+    if (ar_eq_lit(nm, "memcmp") != 0 || ar_eq_lit(nm, "__builtin_memcmp") != 0) { return HI_MEMCMP; }
+    if (ar_eq_lit(nm, "__builtin_bswap32") != 0) { return HI_BSWAP32; }
+    if (ar_eq_lit(nm, "__builtin_bswap64") != 0) { return HI_BSWAP64; }
+    if (ar_eq_lit(nm, "__builtin_rotateleft32") != 0 || ar_eq_lit(nm, "__builtin_stdc_rotate_left") != 0) { return HI_ROTL32; }
+    if (ar_eq_lit(nm, "__builtin_rotateleft64") != 0) { return HI_ROTL64; }
+    return 0;
+}
+
+fn helper_name_lit(hid: i64) str {
+    if (hid == HI_MEMCPY) { return "memcpy"; }
+    if (hid == HI_MEMSET) { return "memset"; }
+    if (hid == HI_MEMCMP) { return "memcmp"; }
+    if (hid == HI_BSWAP32) { return "bswap32"; }
+    if (hid == HI_BSWAP64) { return "bswap64"; }
+    if (hid == HI_ROTL32) { return "rotl32"; }
+    return "rotl64";
+}
+
+fn eval_call_args(ctx: i64, call_nid: i64, fid: i64, pre: mut Pre) i64 {
+    var head = 0;
+    var tail = 0;
+    var arg = nd_list(ctx, call_nid);
+    var idx = 0;
+    while (arg >= 0) {
+        var apre = pre_empty();
+        var av = emit_expr(ctx, arg, mut apre, 0);
+        if (fid >= 0 && idx < fn_pcount(ctx, fid)) {
+            let pid = fn_pstart(ctx, fid) + idx;
+            av = convert_to_node(ctx, av, pm_type(ctx, pid), mut apre, arg);
+        }
+        if (apre.head != 0) {
+            var pnode = head;
+            while (pnode != 0) {
+                let pc = mem_r64(pnode);
+                if (pc != 0) {
+                    let pl = lit_parse(ctx, pc);
+                    if (pl.kind == 0) {
+                        let pqt = mem_r64(pnode + 8);
+                        let zt = zincar_type(ctx, pqt);
+                        if (zt != 0) {
+                            let tmp = nm_fresh(ctx, "arg");
+                            pre_add(ctx, mut pre, code_let_decl(ctx, tmp, zt, pc));
+                            mem_w64(pnode, tmp);
+                        }
+                    }
+                }
+                pnode = mem_r64(pnode + 32);
+            }
+            pre_append(ctx, mut pre, apre);
+        }
+        let node = ar_alloc(ctx, 40);
+        if (node == 0) { return 0; }
+        mem_w64(node + 0, av.code);
+        mem_w64(node + 8, av.qt);
+        mem_w64(node + 16, av.code_qt);
+        mem_w64(node + 24, av.meta);
+        mem_w64(node + 32, 0);
+        if (head == 0) { head = node; tail = node; }
+        else { mem_w64(tail + 32, node); tail = node; }
+        idx = idx + 1;
+        arg = nd_next(ctx, arg);
+    }
+    return head;
+}
+
+fn code_call_from_list(ctx: i64, prefix_h: i64, args_head: i64) i64 {
+    var b = buf_new(ctx);
+    buf_add_handle(ctx, mut b, prefix_h);
+    buf_add(ctx, mut b, "(");
+    var node = args_head;
+    var first = 1;
+    while (node != 0) {
+        if (first == 0) { buf_add(ctx, mut b, ", "); }
+        buf_add_handle(ctx, mut b, mem_r64(node));
+        first = 0;
+        node = mem_r64(node + 32);
+    }
+    buf_add(ctx, mut b, ")");
+    return buf_finish(ctx, mut b);
+}
+
+fn call_arg0_val(ctx: i64, call_nid: i64, pre: mut Pre) Val {
+    let arg = nd_list(ctx, call_nid);
+    if (arg < 0) { return val_no_code(nd_type(ctx, call_nid)); }
+    return emit_expr(ctx, arg, mut pre, 0);
+}
+
+fn emit_call(ctx: i64, nid: i64, pre: mut Pre) Val {
+    let callee = nm_strip_implicit(ctx, nd_a(ctx, nid));
+    if (callee < 0 || nd_kind(ctx, callee) != NK_FUNC_REF) {
+        err_node_lit(ctx, nid, "indirect function calls (function pointers) are not supported");
+        return val_no_code(nd_type(ctx, nid));
+    }
+    let name = nd_s1(ctx, callee);
+    let fid = nd_a(ctx, callee);
+    if (ar_eq_lit(name, "__builtin_assume") != 0) {
+        return val_no_code(nd_type(ctx, nid));
+    }
+    if (ar_eq_lit(name, "__builtin_unreachable") != 0) {
+        pre_add(ctx, mut pre, buf_lit(ctx, "panic(\"unreachable\");"));
+        return val_no_code(nd_type(ctx, nid));
+    }
+    if (ar_eq_lit(name, "__builtin_expect") != 0) {
+        let av = call_arg0_val(ctx, nid, mut pre);
+        if (av.code == 0) { return val_lit(ctx, "0", nd_type(ctx, nid), i64_code_type(ctx)); }
+        return Val { code: av.code, qt: nd_type(ctx, nid), code_qt: av.code_qt, meta: av.meta };
+    }
+    if (ar_eq_lit(name, "__builtin_constant_p") != 0) {
+        let arg = nd_list(ctx, nid);
+        var isc = 0;
+        if (arg >= 0 && (nd_flags(ctx, arg) & NF_CONST_INIT) != 0) { isc = 1; }
+        var code = "0";
+        if (isc != 0) { code = "1"; }
+        return val_lit(ctx, code, nd_type(ctx, nid), i64_code_type(ctx));
+    }
+    if (ar_eq_lit(name, "__builtin_assume_aligned") != 0) {
+        let av = call_arg0_val(ctx, nid, mut pre);
+        if (av.code == 0) { return val_lit(ctx, "0", nd_type(ctx, nid), i64_code_type(ctx)); }
+        return Val { code: av.code, qt: nd_type(ctx, nid), code_qt: av.code_qt, meta: av.meta };
+    }
+    let hid = helper_id_for_name(ctx, name);
+    if (hid != 0) {
+        use_helper(ctx, hid);
+        let args_head = eval_call_args(ctx, nid, 0 - 1, mut pre);
+        var hname = ar_from_lit(ctx, "self::memcpy");
+        if (hid == HI_MEMSET) { hname = ar_from_lit(ctx, "self::memset"); }
+        else if (hid == HI_MEMCPY) { hname = ar_from_lit(ctx, "self::memcpy"); }
+        else if (hid == HI_MEMCMP) { hname = ar_from_lit(ctx, "self::memcmp"); }
+        else if (hid == HI_BSWAP32) { hname = ar_from_lit(ctx, "self::bswap32"); }
+        else if (hid == HI_BSWAP64) { hname = ar_from_lit(ctx, "self::bswap64"); }
+        else if (hid == HI_ROTL32) { hname = ar_from_lit(ctx, "self::rotl32"); }
+        else if (hid == HI_ROTL64) { hname = ar_from_lit(ctx, "self::rotl64"); }
+        let code = code_call_from_list(ctx, hname, args_head);
+        return val_handle(ctx, code, nd_type(ctx, nid), nd_type(ctx, nid), 12);
+    }
+    if (fid < 0 || fid >= d_count(ctx, H_NFUNCS) || (fn_flags(ctx, fid) & FNF_BODY) == 0) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "call to external function '");
+        buf_add_handle(ctx, mut b, name);
+        buf_add(ctx, mut b, "' is not supported (no definition is translated)");
+        err_node_h(ctx, nid, buf_finish(ctx, mut b));
+        return val_lit(ctx, "0", nd_type(ctx, nid), i64_code_type(ctx));
+    }
+    if ((fn_flags(ctx, fid) & FNF_VARIADIC) != 0) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "variadic function '");
+        buf_add_handle(ctx, mut b, name);
+        buf_add(ctx, mut b, "' is not supported");
+        err_node_h(ctx, nid, buf_finish(ctx, mut b));
+        return val_lit(ctx, "0", nd_type(ctx, nid), i64_code_type(ctx));
+    }
+    let ret_t = fn_ret(ctx, fid);
+    if (ty_is_record(ctx, ret_t) != 0) {
+        err_node_lit(ctx, nid, "calling a function that returns a struct by value is not supported in v0.1");
+        return val_no_code(nd_type(ctx, nid));
+    }
+    var pi = 0;
+    let ps = fn_pstart(ctx, fid);
+    while (pi < fn_pcount(ctx, fid)) {
+        if (ty_is_record(ctx, pm_type(ctx, ps + pi)) != 0) {
+            err_lit(ctx, pm_file(ctx, ps + pi), pm_line(ctx, ps + pi), pm_col(ctx, ps + pi),
+                    "record parameters by value are not supported in v0.1");
+        }
+        pi = pi + 1;
+    }
+    let args_head = eval_call_args(ctx, nid, fid, mut pre);
+    let names = mem_r64(ctx + H_FUNC_NAMES * 8);
+    let fname = mem_r64(names + fid * 8);
+    if (fname == 0) {
+        err_node_lit(ctx, nid, "callee was not registered");
+        return val_lit(ctx, "0", nd_type(ctx, nid), i64_code_type(ctx));
+    }
+    var prefix = buf_new(ctx);
+    buf_add(ctx, mut prefix, "self::");
+    buf_add_handle(ctx, mut prefix, fname);
+    let ph = buf_finish(ctx, mut prefix);
+    let code = code_call_from_list(ctx, ph, args_head);
+    return val_handle(ctx, code, nd_type(ctx, nid), nd_type(ctx, nid), 12);
+}
+
+// --- main expression lowering ---
+
+fn emit_int_literal_code(ctx: i64, nid: i64) i64 {
+    let raw = nd_a(ctx, nid);
+    let t = nd_type(ctx, nid);
+    let unsigned64 = int_ok(ctx, t) != 0 && int_bits(ctx, t) == 64 && int_unsigned(ctx, t) != 0;
+    let src = nd_s1(ctx, nid);
+    if (ar_len(src) != 0) {
+        var n = ar_len(src);
+        while (n > 0) {
+            let c = ar_byte(src, n - 1);
+            if (c == 117 || c == 85 || c == 108 || c == 76) { n = n - 1; } else { break; }
+        }
+        if (n > 2 && ar_byte(src, 0) == 48 && (ar_byte(src, 1) == 120 || ar_byte(src, 1) == 88) &&
+            (raw >= 0 || unsigned64 != 0)) {
+            var ok = 1;
+            var i = 2;
+            while (i < n) {
+                let c = ar_byte(src, i);
+                if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70))) {
+                    ok = 0;
+                    break;
+                }
+                i = i + 1;
+            }
+            if (ok != 0) {
+                var b = buf_new(ctx);
+                var k = 0;
+                while (k < n) {
+                    buf_putc(ctx, mut b, ar_byte(src, k));
+                    k = k + 1;
+                }
+                if (raw < 0) { buf_add(ctx, mut b, "u64"); }
+                return buf_finish(ctx, mut b);
+            }
+        }
+    }
+    if (raw >= 0) {
+        var b = buf_new(ctx);
+        buf_add_i64(ctx, mut b, raw);
+        return buf_finish(ctx, mut b);
+    }
+    if (unsigned64 != 0) {
+        var b = buf_new(ctx);
+        buf_add_u64_bits(ctx, mut b, raw);
+        buf_add(ctx, mut b, "u64");
+        return buf_finish(ctx, mut b);
+    }
+    return format_signed_i64(ctx, raw);
+}
+
+fn escape_c_string(ctx: i64, bytes_h: i64) i64 {
+    var n = ar_len(bytes_h);
+    if (n > 0 && ar_byte(bytes_h, n - 1) == 0) { n = n - 1; }
+    var b = buf_new(ctx);
+    buf_putc(ctx, mut b, 34);
+    var i = 0;
+    while (i < n) {
+        let c = ar_byte(bytes_h, i);
+        if (c == 92) { buf_add(ctx, mut b, "\\\\"); }
+        else if (c == 34) { buf_add(ctx, mut b, "\\\""); }
+        else if (c == 10) { buf_add(ctx, mut b, "\\n"); }
+        else if (c == 13) { buf_add(ctx, mut b, "\\r"); }
+        else if (c == 9) { buf_add(ctx, mut b, "\\t"); }
+        else if (c >= 32 && c < 127) { buf_putc(ctx, mut b, c); }
+        else {
+            let hex = "0123456789abcdef";
+            buf_add(ctx, mut b, "\\x");
+            buf_putc(ctx, mut b, mstr_byte(hex, (c >> 4) & 15));
+            buf_putc(ctx, mut b, mstr_byte(hex, c & 15));
+        }
+        i = i + 1;
+    }
+    buf_putc(ctx, mut b, 34);
+    return buf_finish(ctx, mut b);
+}
+
+fn truth_val(ctx: i64, v: Val, nid: i64) Val {
+    if (v.code == 0) { return val_lit(ctx, "0", nd_type(ctx, nid), bool_type(ctx)); }
+    if ((int_ok(ctx, v.qt) != 0 && int_bool(ctx, v.qt) != 0) || is_truth_value_node(ctx, nid) != 0) {
+        return Val { code: v.code, qt: v.qt, code_qt: bool_type(ctx), meta: v.meta };
+    }
+    if (float_kind(ctx, v.qt) != 0) {
+        err_node_lit(ctx, nid, "scalar floating-point translation is not yet implemented in the Zincar translator");
+        return v;
+    }
+    return boolean_val(ctx, v, nd_type(ctx, nid));
+}
+
+fn emit_condition(ctx: i64, nid: i64, pre: mut Pre) i64 {
+    let v = emit_expr(ctx, nid, mut pre, 0);
+    if (v.code == 0) { return ar_from_lit(ctx, "0"); }
+    if (ar_eq_lit(v.code, "0") != 0 || ar_eq_lit(v.code, "false") != 0) { return ar_from_lit(ctx, "0"); }
+    if (ar_eq_lit(v.code, "1") != 0 || ar_eq_lit(v.code, "true") != 0) { return ar_from_lit(ctx, "1"); }
+    let lit = lit_parse(ctx, v.code);
+    if (lit.kind != 0) {
+        if (lit.bits != 0) { return ar_from_lit(ctx, "1"); }
+        return ar_from_lit(ctx, "0");
+    }
+    if ((int_ok(ctx, v.qt) != 0 && int_bool(ctx, v.qt) != 0) || is_truth_value_node(ctx, nid) != 0) {
+        return v.code;
+    }
+    if (float_kind(ctx, v.qt) != 0) {
+        err_node_lit(ctx, nid, "scalar floating-point translation is not yet implemented in the Zincar translator");
+        return v.code;
+    }
+    let cmp = boolean_val(ctx, v, bool_type(ctx));
+    return cmp.code;
+}
+
+fn emit_effect(ctx: i64, nid: i64, pre: mut Pre) {
+    if (nid < 0) { return; }
+    let v = emit_expr(ctx, nid, mut pre, 1);
+    if (v.code != 0) {
+        pre_add(ctx, mut pre, code_expr_stmt(ctx, v.code));
+    }
+}
+
+fn emit_incdec_update(ctx: i64, nid: i64, pre: mut Pre) Val {
+    let op = nd_e(ctx, nid);
+    var inc = 0;
+    if (op == UO_PREINC || op == UO_POSTINC) { inc = 1; }
+    let lv = emit_lvalue(ctx, nd_a(ctx, nid), mut pre, 1);
+    let qt = lv.qt;
+    let zt = zincar_type(ctx, qt);
+    if (zt == 0) {
+        err_node_lit(ctx, nid, "unsupported operand type for ++/--");
+        return val_no_code(qt);
+    }
+    let is_ptr = ty_is_ptr(ctx, qt);
+    var ptr_size = 1;
+    if (is_ptr != 0) {
+        let pt = ty_elem(ctx, qt);
+        if (ty_is_void(ctx, pt) != 0 || ty_is_func(ctx, pt) != 0) {
+            err_node_lit(ctx, nid, "pointer increment/decrement on void/function pointer is not supported");
+            return val_no_code(qt);
+        }
+        ptr_size = ty_size(ctx, pt);
+    }
+    if (float_kind(ctx, qt) != 0) {
+        err_node_lit(ctx, nid, "scalar floating-point translation is not yet implemented in the Zincar translator");
+        return val_no_code(qt);
+    }
+    var old_val = val_handle(ctx, lv.code, qt, qt, 13);
+    if (is_ptr != 0) {
+        var oneb = buf_new(ctx);
+        buf_add_i64(ctx, mut oneb, ptr_size);
+        let one = val_handle(ctx, buf_finish(ctx, mut oneb), qt, qt, 13);
+        var opstr = "+";
+        if (inc == 0) { opstr = "-"; }
+        let res = val_bin(ctx, old_val, opstr, one, 9, qt, qt, 0);
+        return val_handle(ctx, res.code, qt, qt, res.meta & VP_PREC);
+    }
+    let one = val_lit(ctx, "1", qt, qt);
+    var opstr = "+";
+    if (inc == 0) { opstr = "-"; }
+    let expr = val_bin(ctx, old_val, opstr, one, 9, qt, qt, 1);
+    if (int_ok(ctx, qt) != 0) {
+        if (int_bool(ctx, qt) != 0) {
+            let b = boolean_val(ctx, expr, qt);
+            return val_handle(ctx, b.code, qt, qt, b.meta & VP_PREC);
+        }
+        if (int_bits(ctx, qt) < 64) {
+            let tr = trunc_val(ctx, expr, zt, qt);
+            return val_handle(ctx, tr.code, qt, qt, tr.meta & VP_PREC);
+        }
+    }
+    return val_handle(ctx, expr.code, qt, qt, expr.meta & VP_PREC);
+}
+
+fn compute_incdec_new(ctx: i64, old_h: i64, qt: i64, is_ptr: i64, ptr_size: i64, inc: i64) Val {
+    if (is_ptr != 0) {
+        var oneb = buf_new(ctx);
+        buf_add_i64(ctx, mut oneb, ptr_size);
+        let oldv = val_handle(ctx, old_h, qt, qt, 13);
+        let one = val_handle(ctx, buf_finish(ctx, mut oneb), qt, qt, 13);
+        var opstr = "+";
+        if (inc == 0) { opstr = "-"; }
+        return val_bin(ctx, oldv, opstr, one, 9, qt, qt, 0);
+    }
+    let oldv = val_handle(ctx, old_h, qt, qt, 13);
+    let one = val_lit(ctx, "1", qt, qt);
+    var opstr = "+";
+    if (inc == 0) { opstr = "-"; }
+    let expr = val_bin(ctx, oldv, opstr, one, 9, qt, qt, 1);
+    if (int_ok(ctx, qt) != 0) {
+        if (int_bool(ctx, qt) != 0) {
+            return boolean_val(ctx, expr, qt);
+        }
+        if (int_bits(ctx, qt) < 64) {
+            let zt = zint_name_h(ctx, qt);
+            return trunc_val(ctx, expr, zt, qt);
+        }
+    }
+    return expr;
+}
+
+fn emit_incdec(ctx: i64, nid: i64, pre: mut Pre, discard: i64) Val {
+    let op = nd_e(ctx, nid);
+    let is_inc = (op == UO_PREINC || op == UO_POSTINC);
+    let is_prefix = (op == UO_PREINC || op == UO_PREDEC);
+    var inc = 0;
+    if (is_inc != 0) { inc = 1; }
+    let lv = emit_lvalue(ctx, nd_a(ctx, nid), mut pre, 1);
+    let qt = lv.qt;
+    let zt = zincar_type(ctx, qt);
+    if (zt == 0) {
+        err_node_lit(ctx, nid, "unsupported operand type for ++/--");
+        return val_no_code(qt);
+    }
+    let is_ptr = ty_is_ptr(ctx, qt);
+    var ptr_size = 1;
+    if (is_ptr != 0) {
+        let pt = ty_elem(ctx, qt);
+        if (ty_is_void(ctx, pt) != 0 || ty_is_func(ctx, pt) != 0) {
+            err_node_lit(ctx, nid, "pointer increment/decrement on void/function pointer is not supported");
+            return val_no_code(qt);
+        }
+        ptr_size = ty_size(ctx, pt);
+    }
+    if (discard != 0) {
+        var nw = 0;
+        if (is_ptr != 0 || val_is_simple_ident(ctx, lv.code) == 0) {
+            let tmp = nm_fresh(ctx, "old");
+            pre_add(ctx, mut pre, code_let_decl(ctx, tmp, zt, lv.code));
+            let nv = compute_incdec_new(ctx, tmp, qt, is_ptr, ptr_size, inc);
+            nw = nv.code;
+        } else {
+            let nv = compute_incdec_new(ctx, lv.code, qt, is_ptr, ptr_size, inc);
+            nw = nv.code;
+        }
+        pre_add(ctx, mut pre, code_assign_stmt(ctx, lv.code, nw));
+        return val_no_code(qt);
+    }
+    if (is_prefix != 0) {
+        let nv = compute_incdec_new(ctx, lv.code, qt, is_ptr, ptr_size, inc);
+        let tmp = nm_fresh(ctx, "next");
+        pre_add(ctx, mut pre, code_var_decl(ctx, tmp, zt, nv.code));
+        pre_add(ctx, mut pre, code_assign_stmt(ctx, lv.code, tmp));
+        return val_handle(ctx, tmp, qt, qt, 13);
+    }
+    let tmp = nm_fresh(ctx, "old");
+    pre_add(ctx, mut pre, code_let_decl(ctx, tmp, zt, lv.code));
+    let nv = compute_incdec_new(ctx, tmp, qt, is_ptr, ptr_size, inc);
+    pre_add(ctx, mut pre, code_assign_stmt(ctx, lv.code, nv.code));
+    return val_handle(ctx, tmp, qt, qt, 13);
+}
+
+fn emit_unary(ctx: i64, nid: i64, pre: mut Pre) Val {
+    let op = nd_e(ctx, nid);
+    let rt = nd_type(ctx, nid);
+    let sub = nd_a(ctx, nid);
+    if (op == UO_LNOT) {
+        let v = emit_expr(ctx, sub, mut pre, 0);
+        if (v.code == 0) { return val_lit(ctx, "1", rt, bool_type(ctx)); }
+        if (float_kind(ctx, v.qt) != 0) {
+            err_node_lit(ctx, nid, "scalar floating-point translation is not yet implemented in the Zincar translator");
+            return val_no_code(rt);
+        }
+        let res = val_unary(ctx, "!", v, rt, bool_type(ctx), 0);
+        return res;
+    }
+    let v = emit_expr(ctx, sub, mut pre, 0);
+    if (op == UO_POS) {
+        return convert_to_node(ctx, v, rt, mut pre, nid);
+    }
+    if (float_kind(ctx, rt) != 0 || float_kind(ctx, v.qt) != 0) {
+        err_node_lit(ctx, nid, "scalar floating-point translation is not yet implemented in the Zincar translator");
+        return val_no_code(rt);
+    }
+    if (op == UO_NEG) {
+        if (int_ok(ctx, rt) == 0) {
+            err_node_lit(ctx, nid, "unary minus on unsupported type");
+            return val_no_code(rt);
+        }
+        if (int_bool(ctx, rt) == 0) {
+            let ev = try_eval_pure(ctx, nid);
+            if (ev.kind != 0) {
+                let tb = int_bits(ctx, rt);
+                let tu = int_unsigned(ctx, rt) != 0;
+                let cv = ev.bits;
+                if (tu == 0) {
+                    var b = buf_new(ctx);
+                    if (cv >= 0) { buf_add_i64(ctx, mut b, cv); }
+                    else { buf_add_i64(ctx, mut b, cv); }
+                    return val_handle(ctx, buf_finish(ctx, mut b), rt, i64_code_type(ctx), 13);
+                }
+                var mask = 0 - 1;
+                if (tb < 64) { mask = (1 << tb) - 1; }
+                let uv = (0 - cv) & mask;
+                if (tb == 64) {
+                    return val_handle(ctx, unsigned64_literal(ctx, uv), rt, int_type_by_shape(ctx, 64, 1, 0), 13);
+                }
+                var b = buf_new(ctx);
+                buf_add_i64(ctx, mut b, uv);
+                return val_handle(ctx, buf_finish(ctx, mut b), rt, i64_code_type(ctx), 13);
+            }
+        }
+        let base = val_unary(ctx, "-", v, rt, rt, 1);
+        if (int_ok(ctx, rt) != 0) {
+            if (int_bits(ctx, rt) < 64) {
+                let zt = zint_name_h(ctx, rt);
+                return trunc_val(ctx, base, zt, rt);
+            }
+            if (int_unsigned(ctx, rt) != 0 && lit_parse(ctx, v.code).kind != 0) {
+                return trunc_val(ctx, base, zint_name_h(ctx, rt), rt);
+            }
+        }
+        return base;
+    }
+    if (op == UO_NOT) {
+        if (int_ok(ctx, rt) == 0) {
+            err_node_lit(ctx, nid, "bitwise not on unsupported type");
+            return val_no_code(rt);
+        }
+        let base = val_unary(ctx, "~", v, rt, rt, 0);
+        if (int_bits(ctx, rt) < 64) {
+            return trunc_val(ctx, base, zint_name_h(ctx, rt), rt);
+        }
+        if (int_unsigned(ctx, rt) != 0 && lit_parse(ctx, v.code).kind != 0) {
+            return trunc_val(ctx, base, zint_name_h(ctx, rt), rt);
+        }
+        return base;
+    }
+    err_node_lit(ctx, nid, "unsupported unary operator");
+    return val_no_code(rt);
+}
+
+fn emit_assignment_expr(ctx: i64, nid: i64, pre: mut Pre, discard: i64) Val {
+    let lhs = nd_a(ctx, nid);
+    let rhs = nd_b(ctx, nid);
+    let op = nd_e(ctx, nid);
+    if (op == BO_ASSIGN) {
+        let rhs_side = node_has_effects(ctx, rhs);
+        let lv = emit_lvalue(ctx, lhs, mut pre, rhs_side);
+        let rv = emit_expr(ctx, rhs, mut pre, 0);
+        let conv = convert_to_node(ctx, rv, nd_type(ctx, lhs), mut pre, rhs);
+        return emit_assignment_target_val(ctx, lv, conv.code, mut pre, discard);
+    }
+    let rhs_side = node_has_effects(ctx, rhs);
+    let lv = emit_lvalue(ctx, lhs, mut pre, rhs_side);
+    let lhs_t = nd_type(ctx, lhs);
+    let comp_lhs_t = nd_c(ctx, nid);
+    let comp_res_t = nd_d(ctx, nid);
+    if (ty_is_ptr(ctx, lhs_t) != 0 && (op == BO_ADD_ASSIGN || op == BO_SUB_ASSIGN)) {
+        let rv = emit_expr(ctx, rhs, mut pre, 0);
+        var subtract = 0;
+        if (op == BO_SUB_ASSIGN) { subtract = 1; }
+        let code = emit_pointer_add_code(ctx, lv, rv, subtract, nd_line(ctx, rhs), nd_col(ctx, rhs));
+        if (discard != 0) {
+            pre_add(ctx, mut pre, code_assign_stmt(ctx, lv.code, code));
+            return val_no_code(lhs_t);
+        }
+        let tmp = nm_fresh(ctx, "set");
+        let zt = zincar_type(ctx, lhs_t);
+        pre_add(ctx, mut pre, code_let_decl(ctx, tmp, zt, code));
+        pre_add(ctx, mut pre, code_assign_stmt(ctx, lv.code, tmp));
+        return val_handle(ctx, tmp, lhs_t, lhs_t, 13);
+    }
+    if (float_kind(ctx, lhs_t) != 0 || float_kind(ctx, comp_res_t) != 0) {
+        err_node_lit(ctx, nid, "scalar floating-point translation is not yet implemented in the Zincar translator");
+        return val_no_code(lhs_t);
+    }
+    let old_lv = val_handle(ctx, lv.code, lhs_t, lhs_t, 13);
+    var old_conv = convert_to_node(ctx, old_lv, comp_lhs_t, mut pre, lhs);
+    let oldtmp = nm_fresh(ctx, "oldv");
+    if (node_has_effects(ctx, rhs) != 0) {
+        let zt = zincar_type(ctx, comp_lhs_t);
+        pre_add(ctx, mut pre, code_let_decl(ctx, oldtmp, zt, old_conv.code));
+        old_conv = val_handle(ctx, oldtmp, comp_lhs_t, comp_lhs_t, 13);
+    }
+    let rv = emit_expr(ctx, rhs, mut pre, 0);
+    let rhs_conv = convert_to_node(ctx, rv, comp_lhs_t, mut pre, rhs);
+    var bop = BO_ADD;
+    if (op == BO_SUB_ASSIGN) { bop = BO_SUB; }
+    else if (op == BO_MUL_ASSIGN) { bop = BO_MUL; }
+    else if (op == BO_DIV_ASSIGN) { bop = BO_DIV; }
+    else if (op == BO_REM_ASSIGN) { bop = BO_REM; }
+    else if (op == BO_AND_ASSIGN) { bop = BO_AND; }
+    else if (op == BO_OR_ASSIGN) { bop = BO_OR; }
+    else if (op == BO_XOR_ASSIGN) { bop = BO_XOR; }
+    else if (op == BO_SHL_ASSIGN) { bop = BO_SHL; }
+    else if (op == BO_SHR_ASSIGN) { bop = BO_SHR; }
+    var computed = val_no_code(comp_res_t);
+    if (bop == BO_SHL || bop == BO_SHR) {
+        computed = emit_shift_code(ctx, bop, old_conv, rhs_conv, comp_res_t);
+    } else {
+        computed = emit_int_binop(ctx, bop, old_conv, rhs_conv, comp_res_t);
+    }
+    let stored = convert_to_node(ctx, computed, lhs_t, mut pre, nid);
+    if (discard != 0) {
+        pre_add(ctx, mut pre, code_assign_stmt(ctx, lv.code, stored.code));
+        return val_no_code(lhs_t);
+    }
+    let set_tmp = nm_fresh(ctx, "set");
+    let zt = zincar_type(ctx, lhs_t);
+    pre_add(ctx, mut pre, code_let_decl(ctx, set_tmp, zt, stored.code));
+    pre_add(ctx, mut pre, code_assign_stmt(ctx, lv.code, set_tmp));
+    return val_handle(ctx, set_tmp, lhs_t, lhs_t, 13);
+}
+
+fn emit_logical(ctx: i64, nid: i64, pre: mut Pre) Val {
+    let op = nd_e(ctx, nid);
+    let is_and = (op == BO_LAND);
+    let lhs = nd_a(ctx, nid);
+    let rhs = nd_b(ctx, nid);
+    let rt = nd_type(ctx, nid);
+    var lpre = pre_empty();
+    let lv = emit_expr(ctx, lhs, mut lpre, 0);
+    let le = try_eval_pure(ctx, lhs);
+    if (lpre.head == 0 && le.kind != 0) {
+        if ((is_and != 0 && le.bits == 0) || (is_and == 0 && le.bits != 0)) {
+            var code = "0";
+            if (is_and == 0) { code = "1"; }
+            return val_lit(ctx, code, rt, i64_code_type(ctx));
+        }
+        var rpre = pre_empty();
+        let rv = emit_expr(ctx, rhs, mut rpre, 0);
+        pre_append(ctx, mut pre, rpre);
+        let tr = truth_val(ctx, rv, rhs);
+        return Val { code: tr.code, qt: rt, code_qt: bool_type(ctx), meta: tr.meta };
+    }
+    var rpre = pre_empty();
+    let rv = emit_expr(ctx, rhs, mut rpre, 0);
+    let lt = truth_val(ctx, lv, lhs);
+    let rtruth = truth_val(ctx, rv, rhs);
+    if (rpre.head == 0) {
+        pre_append(ctx, mut pre, lpre);
+        var opstr = "||";
+        if (is_and != 0) { opstr = "&&"; }
+        return val_bin(ctx, lt, opstr, rtruth, 2, rt, bool_type(ctx), 0);
+    }
+    pre_append(ctx, mut pre, lpre);
+    let tmp = nm_fresh(ctx, "logic");
+    let i32h = mem_r64(ctx + H_S_I32 * 8);
+    var init = "1";
+    if (is_and != 0) { init = "0"; }
+    pre_add(ctx, mut pre, code_var_decl(ctx, tmp, i32h, buf_lit(ctx, init)));
+    var block = buf_new(ctx);
+    buf_add(ctx, mut block, "if (");
+    if (is_and != 0) { buf_add_handle(ctx, mut block, lt.code); }
+    else {
+        buf_add(ctx, mut block, "!(");
+        buf_add_handle(ctx, mut block, lt.code);
+        buf_add(ctx, mut block, ")");
+    }
+    buf_add(ctx, mut block, ") {\n");
+    var pn = rpre.head;
+    while (pn != 0) {
+        buf_add(ctx, mut block, "    ");
+        buf_add_handle(ctx, mut block, mem_r64(pn));
+        buf_add(ctx, mut block, "\n");
+        pn = mem_r64(pn + 8);
+    }
+    buf_add(ctx, mut block, "    ");
+    buf_add_handle(ctx, mut block, tmp);
+    buf_add(ctx, mut block, " = ");
+    buf_add_handle(ctx, mut block, rtruth.code);
+    buf_add(ctx, mut block, ";\n}");
+    pre_add(ctx, mut pre, buf_finish(ctx, mut block));
+    return val_handle(ctx, tmp, rt, rt, 13);
+}
+
+fn emit_comparison(ctx: i64, nid: i64, pre: mut Pre) Val {
+    let op = nd_e(ctx, nid);
+    let lhs = nd_a(ctx, nid);
+    let rhs = nd_b(ctx, nid);
+    let rt = nd_type(ctx, nid);
+    var lpre = pre_empty();
+    var rpre = pre_empty();
+    var lv = emit_expr(ctx, lhs, mut lpre, 0);
+    var rv = emit_expr(ctx, rhs, mut rpre, 0);
+    if (float_kind(ctx, lv.qt) != 0 || float_kind(ctx, rv.qt) != 0) {
+        err_node_lit(ctx, nid, "scalar floating-point translation is not yet implemented in the Zincar translator");
+        return val_no_code(rt);
+    }
+    if (rpre.head != 0) {
+        if (lit_parse(ctx, lv.code).kind == 0) {
+            let zt = zincar_type(ctx, lv.qt);
+            if (zt != 0) {
+                let tmp = nm_fresh(ctx, "cmp");
+                pre_add(ctx, mut lpre, code_let_decl(ctx, tmp, zt, lv.code));
+                lv = val_handle(ctx, tmp, lv.qt, lv.code_qt, 13);
+            }
+        }
+    }
+    pre_append(ctx, mut pre, lpre);
+    pre_append(ctx, mut pre, rpre);
+    var opstr = "==";
+    if (op == BO_NE) { opstr = "!="; }
+    else if (op == BO_LT) { opstr = "<"; }
+    else if (op == BO_LE) { opstr = "<="; }
+    else if (op == BO_GT) { opstr = ">"; }
+    else if (op == BO_GE) { opstr = ">="; }
+    return val_bin(ctx, lv, opstr, rv, 6, rt, bool_type(ctx), 0);
+}
+
+fn emit_conditional(ctx: i64, nid: i64, pre: mut Pre) Val {
+    let rt = nd_type(ctx, nid);
+    let cond = nd_a(ctx, nid);
+    let te = try_eval_pure(ctx, cond);
+    if (te.kind != 0) {
+        if (te.bits != 0) {
+            if (ty_is_void(ctx, rt) != 0) { emit_effect(ctx, nd_b(ctx, nid), mut pre); return val_no_code(rt); }
+            let tv = emit_expr(ctx, nd_b(ctx, nid), mut pre, 0);
+            return convert_to_node(ctx, tv, rt, mut pre, nd_b(ctx, nid));
+        }
+        if (ty_is_void(ctx, rt) != 0) { emit_effect(ctx, nd_c(ctx, nid), mut pre); return val_no_code(rt); }
+        let fv = emit_expr(ctx, nd_c(ctx, nid), mut pre, 0);
+        return convert_to_node(ctx, fv, rt, mut pre, nd_c(ctx, nid));
+    }
+    var cpre = pre_empty();
+    let cond_code = emit_condition(ctx, cond, mut cpre);
+    pre_append(ctx, mut pre, cpre);
+    if (ty_is_void(ctx, rt) != 0) {
+        var tp = pre_empty();
+        var fp = pre_empty();
+        let tv = emit_expr(ctx, nd_b(ctx, nid), mut tp, 1);
+        if (tv.code != 0) { pre_add(ctx, mut tp, code_expr_stmt(ctx, tv.code)); }
+        let fv = emit_expr(ctx, nd_c(ctx, nid), mut fp, 1);
+        if (fv.code != 0) { pre_add(ctx, mut fp, code_expr_stmt(ctx, fv.code)); }
+        var block = buf_new(ctx);
+        buf_add(ctx, mut block, "if (");
+        buf_add_handle(ctx, mut block, cond_code);
+        buf_add(ctx, mut block, ") {\n");
+        var pn = tp.head;
+        while (pn != 0) {
+            buf_add(ctx, mut block, "    ");
+            buf_add_handle(ctx, mut block, mem_r64(pn));
+            buf_add(ctx, mut block, "\n");
+            pn = mem_r64(pn + 8);
+        }
+        buf_add(ctx, mut block, "} else {\n");
+        pn = fp.head;
+        while (pn != 0) {
+            buf_add(ctx, mut block, "    ");
+            buf_add_handle(ctx, mut block, mem_r64(pn));
+            buf_add(ctx, mut block, "\n");
+            pn = mem_r64(pn + 8);
+        }
+        buf_add(ctx, mut block, "}");
+        pre_add(ctx, mut pre, buf_finish(ctx, mut block));
+        return val_no_code(rt);
+    }
+    let zt = zincar_type(ctx, rt);
+    if (zt == 0) {
+        err_node_lit(ctx, nid, "unsupported conditional result type");
+        return val_no_code(rt);
+    }
+    let tmp = nm_fresh(ctx, "cond");
+    pre_add(ctx, mut pre, code_var_decl(ctx, tmp, zt, ar_from_lit(ctx, "0")));
+    var tp = pre_empty();
+    var fp = pre_empty();
+    let tv = emit_expr(ctx, nd_b(ctx, nid), mut tp, 0);
+    let tc = convert_to_node(ctx, tv, rt, mut tp, nd_b(ctx, nid));
+    let fv = emit_expr(ctx, nd_c(ctx, nid), mut fp, 0);
+    let fc = convert_to_node(ctx, fv, rt, mut fp, nd_c(ctx, nid));
+    var block = buf_new(ctx);
+    buf_add(ctx, mut block, "if (");
+    buf_add_handle(ctx, mut block, cond_code);
+    buf_add(ctx, mut block, ") {\n");
+    var pn = tp.head;
+    while (pn != 0) {
+        buf_add(ctx, mut block, "    ");
+        buf_add_handle(ctx, mut block, mem_r64(pn));
+        buf_add(ctx, mut block, "\n");
+        pn = mem_r64(pn + 8);
+    }
+    buf_add(ctx, mut block, "    ");
+    buf_add_handle(ctx, mut block, tmp);
+    buf_add(ctx, mut block, " = ");
+    buf_add_handle(ctx, mut block, tc.code);
+    buf_add(ctx, mut block, ";\n} else {\n");
+    pn = fp.head;
+    while (pn != 0) {
+        buf_add(ctx, mut block, "    ");
+        buf_add_handle(ctx, mut block, mem_r64(pn));
+        buf_add(ctx, mut block, "\n");
+        pn = mem_r64(pn + 8);
+    }
+    buf_add(ctx, mut block, "    ");
+    buf_add_handle(ctx, mut block, tmp);
+    buf_add(ctx, mut block, " = ");
+    buf_add_handle(ctx, mut block, fc.code);
+    buf_add(ctx, mut block, ";\n}");
+    pre_add(ctx, mut pre, buf_finish(ctx, mut block));
+    return val_handle(ctx, tmp, rt, rt, 13);
+}
+
+fn emit_expr(ctx: i64, nid: i64, pre: mut Pre, discard: i64) Val {
+    if (nid < 0) { return val_no_code(0); }
+    let k0 = nd_kind(ctx, nid);
+    if (k0 == NK_PAREN || k0 == NK_CONSTANT_EXPR || k0 == NK_EXPR_CLEANUPS || k0 == NK_FULL_EXPR) {
+        return emit_expr(ctx, nd_a(ctx, nid), mut pre, discard);
+    }
+    let t = nd_type(ctx, nid);
+    if (ty_is_volatile(ctx, t) != 0) {
+        let kk = nd_kind(ctx, nid);
+        if (kk == NK_VAR_REF || kk == NK_MEMBER || kk == NK_ARRAY_SUBSCRIPT ||
+            (kk == NK_UNARY && nd_e(ctx, nid) == UO_DEREF)) {
+            err_node_lit(ctx, nid, "access through a volatile lvalue is not supported");
+            return val_no_code(t);
+        }
+    }
+    if (k0 == NK_NONE) { return val_no_code(0); }
+    if (k0 == NK_INT_LITERAL) {
+        let code = emit_int_literal_code(ctx, nid);
+        var cqt = i64_code_type(ctx);
+        let raw = nd_a(ctx, nid);
+        if (int_ok(ctx, t) != 0 && int_bits(ctx, t) == 64 && int_unsigned(ctx, t) != 0 && raw < 0) {
+            let u = int_type_by_shape(ctx, 64, 1, 0);
+            if (u >= 0) { cqt = u; }
+        }
+        return val_handle(ctx, code, t, cqt, 13);
+    }
+    if (k0 == NK_CHAR_LITERAL) {
+        return val_handle(ctx, format_signed_i64(ctx, nd_a(ctx, nid)), t, i64_code_type(ctx), 13);
+    }
+    if (k0 == NK_FLOAT_LITERAL) {
+        let fk = float_kind(ctx, t);
+        if (fk == 3) {
+            let sp = ty_spell(ctx, t);
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "floating-point type '");
+            buf_add_handle(ctx, mut b, sp);
+            buf_add(ctx, mut b, "' is not supported (only C float and double are supported)");
+            err_node_h(ctx, nid, buf_finish(ctx, mut b));
+        } else {
+            err_node_lit(ctx, nid, "scalar floating-point translation is not yet implemented in the Zincar translator");
+        }
+        return val_no_code(t);
+    }
+    if (k0 == NK_STRING_LITERAL) {
+        let quoted = escape_c_string(ctx, nd_s1(ctx, nid));
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "ptr(");
+        buf_add_handle(ctx, mut b, quoted);
+        buf_add(ctx, mut b, ")");
+        return val_handle(ctx, buf_finish(ctx, mut b), t, t, 12);
+    }
+    if (k0 == NK_VAR_REF) {
+        if (nd_b(ctx, nid) == 0) {
+            let vid = nd_a(ctx, nid);
+            if (vid < 0) {
+                err_node_lit(ctx, nid, "unknown local variable");
+                return val_no_code(t);
+            }
+            let flags = lv_get(ctx, vid, LV_FLAGS);
+            if ((flags & LVF_STRUCT) != 0) {
+                err_node_lit(ctx, nid, "using a struct value directly is not supported in v0.1");
+                return val_no_code(t);
+            }
+            if ((flags & LVF_ARRAY) != 0) {
+                err_node_lit(ctx, nid, "array used as a value without array-to-pointer decay");
+                return val_no_code(t);
+            }
+            let nm = lv_get(ctx, vid, LV_NAME);
+            if ((flags & LVF_ADDR) != 0) {
+                return val_handle(ctx, code_index(ctx, nm, ar_from_lit(ctx, "0")), t, t, 12);
+            }
+            return val_handle(ctx, nm, t, t, 13);
+        }
+        let gid = nd_a(ctx, nid);
+        if (gid < 0 || gid >= d_count(ctx, H_NGLOBALS)) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "external or unknown global variable '");
+            buf_add_handle(ctx, mut b, nd_s1(ctx, nid));
+            buf_add(ctx, mut b, "'");
+            err_node_h(ctx, nid, buf_finish(ctx, mut b));
+            return val_no_code(t);
+        }
+        let names = mem_r64(ctx + H_GLOB_NAMES * 8);
+        let nm = mem_r64(names + gid * 8);
+        if (nm == 0) {
+            err_node_lit(ctx, nid, "external or unknown global variable");
+            return val_no_code(t);
+        }
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "self::");
+        buf_add_handle(ctx, mut b, nm);
+        return val_handle(ctx, buf_finish(ctx, mut b), t, t, 13);
+    }
+    if (k0 == NK_ENUM_REF) {
+        let cid = nd_b(ctx, nid);
+        if (cid < 0 || cid >= d_count(ctx, H_NENUMCONSTS)) {
+            err_node_lit(ctx, nid, "enum constant was not registered");
+            return val_no_code(t);
+        }
+        let names = mem_r64(ctx + H_EC_NAMES * 8);
+        let nm = mem_r64(names + cid * 8);
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "self::");
+        buf_add_handle(ctx, mut b, nm);
+        return val_handle(ctx, buf_finish(ctx, mut b), t, t, 13);
+    }
+    if (k0 == NK_FUNC_REF) {
+        err_node_lit(ctx, nid, "function value used without a direct call (function pointers unsupported)");
+        return val_no_code(t);
+    }
+    if (k0 == NK_DECL_REF_OTHER) {
+        err_node_lit(ctx, nid, "unsupported declaration reference");
+        return val_no_code(t);
+    }
+    if (k0 == NK_UNARY) {
+        let op = nd_e(ctx, nid);
+        if (op == UO_ADDR) {
+            let code = emit_address_val(ctx, nd_a(ctx, nid), mut pre);
+            return val_handle(ctx, code, t, t, 13);
+        }
+        if (op == UO_DEREF) {
+            let lv = emit_lvalue(ctx, nid, mut pre, 0);
+            if (ty_is_record(ctx, lv.qt) != 0) {
+                err_node_lit(ctx, nid, "using a struct value directly is not supported in v0.1");
+                return val_no_code(t);
+            }
+            return Val { code: lv.code, qt: t, code_qt: t, meta: lv.meta };
+        }
+        if (op == UO_PREINC || op == UO_PREDEC || op == UO_POSTINC || op == UO_POSTDEC) {
+            return emit_incdec(ctx, nid, mut pre, discard);
+        }
+        return emit_unary(ctx, nid, mut pre);
+    }
+    if (k0 == NK_CALL) {
+        return emit_call(ctx, nid, mut pre);
+    }
+    if (k0 == NK_BINARY) {
+        let op = nd_e(ctx, nid);
+        if (op >= BO_ASSIGN && op <= BO_SHR_ASSIGN) {
+            return emit_assignment_expr(ctx, nid, mut pre, discard);
+        }
+        if (op == BO_LAND || op == BO_LOR) {
+            return emit_logical(ctx, nid, mut pre);
+        }
+        if (op == BO_COMMA) {
+            emit_effect(ctx, nd_a(ctx, nid), mut pre);
+            return emit_expr(ctx, nd_b(ctx, nid), mut pre, discard);
+        }
+        if (op == BO_EQ || op == BO_NE || op == BO_LT || op == BO_LE ||
+            op == BO_GT || op == BO_GE) {
+            return emit_comparison(ctx, nid, mut pre);
+        }
+        let lhs = nd_a(ctx, nid);
+        let rhs = nd_b(ctx, nid);
+        let lt = nd_type(ctx, lhs);
+        let rt = nd_type(ctx, rhs);
+        if ((op == BO_ADD || op == BO_SUB) &&
+            (ty_is_ptr(ctx, lt) != 0 || ty_is_ptr(ctx, rt) != 0)) {
+            var lpre = pre_empty();
+            var rpre = pre_empty();
+            let lv = emit_expr(ctx, lhs, mut lpre, 0);
+            let rv = emit_expr(ctx, rhs, mut rpre, 0);
+            pre_append(ctx, mut pre, lpre);
+            pre_append(ctx, mut pre, rpre);
+            if (ty_is_ptr(ctx, lv.qt) != 0 && ty_is_ptr(ctx, rv.qt) != 0) {
+                if (op == BO_SUB) {
+                    return emit_pointer_diff_code(ctx, lv, rv, t);
+                }
+                err_node_lit(ctx, nid, "addition of two pointers is not valid C");
+                return val_no_code(t);
+            }
+            if (ty_is_ptr(ctx, lv.qt) != 0) {
+                var subtract = 0;
+                if (op == BO_SUB) { subtract = 1; }
+                let code = emit_pointer_add_code(ctx, lv, rv, subtract, nd_line(ctx, nid), nd_col(ctx, nid));
+                return val_handle(ctx, code, t, t, 9);
+            }
+            let code = emit_pointer_add_code(ctx, rv, lv, 0, nd_line(ctx, nid), nd_col(ctx, nid));
+            return val_handle(ctx, code, t, t, 9);
+        }
+        var lpre = pre_empty();
+        var rpre = pre_empty();
+        var lv = emit_expr(ctx, lhs, mut lpre, 0);
+        var rv = emit_expr(ctx, rhs, mut rpre, 0);
+        if (rpre.head != 0) {
+            if (lit_parse(ctx, lv.code).kind == 0) {
+                let zt = zincar_type(ctx, lv.qt);
+                if (zt != 0) {
+                    let tmp = nm_fresh(ctx, "op");
+                    pre_add(ctx, mut lpre, code_let_decl(ctx, tmp, zt, lv.code));
+                    lv = val_handle(ctx, tmp, lv.qt, lv.code_qt, 13);
+                }
+            }
+        }
+        if (op == BO_SHL || op == BO_SHR) {
+            let re = try_eval_pure(ctx, rhs);
+            if (rpre.head == 0 && re.kind != 0 && re.bits == 0) {
+                pre_append(ctx, mut pre, lpre);
+                return Val { code: lv.code, qt: t, code_qt: lv.code_qt, meta: lv.meta };
+            }
+            pre_append(ctx, mut pre, lpre);
+            pre_append(ctx, mut pre, rpre);
+            return emit_shift_code(ctx, op, lv, rv, t);
+        }
+        // Integer arithmetic / bitwise.
+        let lc = try_eval_pure(ctx, lhs);
+        let rc = try_eval_pure(ctx, rhs);
+        if (lpre.head == 0 && rpre.head == 0) {
+            if (op == BO_ADD && lc.kind != 0 && lc.bits == 0) { return rv; }
+            if (op == BO_ADD && rc.kind != 0 && rc.bits == 0) { return lv; }
+            if (op == BO_SUB && rc.kind != 0 && rc.bits == 0) { return lv; }
+            if (op == BO_MUL && lc.kind != 0 && lc.bits == 1) { return rv; }
+            if (op == BO_MUL && rc.kind != 0 && rc.bits == 1) { return lv; }
+            if (op == BO_DIV && rc.kind != 0 && rc.bits == 1) { return lv; }
+            if ((op == BO_OR || op == BO_XOR) && lc.kind != 0 && lc.bits == 0) { return rv; }
+            if ((op == BO_OR || op == BO_XOR) && rc.kind != 0 && rc.bits == 0) { return lv; }
+            if (op == BO_AND && int_ok(ctx, t) != 0) {
+                let w = int_bits(ctx, t);
+                var mask = 0 - 1;
+                if (w < 64) { mask = (1 << w) - 1; }
+                if (lc.kind != 0 && (lc.bits & mask) == mask) { return rv; }
+                if (rc.kind != 0 && (rc.bits & mask) == mask) { return lv; }
+            }
+        }
+        pre_append(ctx, mut pre, lpre);
+        pre_append(ctx, mut pre, rpre);
+        if (int_ok(ctx, t) == 0) {
+            err_node_lit(ctx, nid, "unsupported arithmetic result type");
+            return val_no_code(t);
+        }
+        return emit_int_binop(ctx, op, lv, rv, t);
+    }
+    if (k0 == NK_CONDITIONAL) {
+        return emit_conditional(ctx, nid, mut pre);
+    }
+    if (k0 == NK_MEMBER) {
+        let lv = emit_lvalue(ctx, nid, mut pre, 0);
+        if (ty_is_record(ctx, lv.qt) != 0) {
+            err_node_lit(ctx, nid, "using a struct value directly is not supported in v0.1");
+            return val_no_code(t);
+        }
+        return Val { code: lv.code, qt: t, code_qt: t, meta: lv.meta };
+    }
+    if (k0 == NK_ARRAY_SUBSCRIPT) {
+        let lv = emit_lvalue(ctx, nid, mut pre, 0);
+        if (ty_is_record(ctx, lv.qt) != 0) {
+            err_node_lit(ctx, nid, "using a struct value directly is not supported in v0.1");
+            return val_no_code(t);
+        }
+        return Val { code: lv.code, qt: t, code_qt: t, meta: lv.meta };
+    }
+    if (k0 == NK_SIZEOF) {
+        let tr = nd_e(ctx, nid);
+        if (tr != TR_SIZEOF && tr != TR_ALIGNOF && tr != TR_PREFERRED_ALIGNOF) {
+            err_node_lit(ctx, nid, "unsupported unary expression trait");
+            return val_no_code(t);
+        }
+        let at = nd_a(ctx, nid);
+        if (float_kind(ctx, at) == 4) {
+            err_node_lit(ctx, nid, "complex floating-point types are not supported by the Zincar translator");
+            return val_no_code(t);
+        }
+        if (float_kind(ctx, at) == 3) {
+            let sp = ty_spell(ctx, at);
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "floating-point type '");
+            buf_add_handle(ctx, mut b, sp);
+            buf_add(ctx, mut b, "' is not supported (only C float and double are supported)");
+            err_node_h(ctx, nid, buf_finish(ctx, mut b));
+            return val_no_code(t);
+        }
+        let ev = try_eval(ctx, nid);
+        if (ev.kind == 0) {
+            err_node_lit(ctx, nid, "unsupported sizeof/alignof expression");
+            return val_no_code(t);
+        }
+        return val_handle(ctx, format_signed_i64(ctx, ev.bits), t, i64_code_type(ctx), 13);
+    }
+    if (k0 == NK_IMPLICIT_VALUE_INIT) {
+        if (ty_is_ptr(ctx, t) != 0) { return val_lit(ctx, "0", t, t); }
+        if (float_kind(ctx, t) != 0) {
+            err_node_lit(ctx, nid, "scalar floating-point translation is not yet implemented in the Zincar translator");
+            return val_no_code(t);
+        }
+        if (int_ok(ctx, t) != 0) {
+            if (int_bool(ctx, t) != 0) { return val_lit(ctx, "false", t, bool_type(ctx)); }
+            return val_lit(ctx, "0", t, i64_code_type(ctx));
+        }
+        err_node_lit(ctx, nid, "zero-initialization of aggregate values is not supported");
+        return val_no_code(t);
+    }
+    if (k0 == NK_CAST) {
+        let ck = nd_e(ctx, nid);
+        let sub = nd_a(ctx, nid);
+        if (ck == CK_TO_VOID) {
+            if (node_has_effects(ctx, sub) != 0) { emit_effect(ctx, sub, mut pre); }
+            return val_no_code(t);
+        }
+        if (ck == CK_LVALUE_TO_RVALUE) {
+            let inner = nm_strip_implicit(ctx, sub);
+            if (inner >= 0 && nd_kind(ctx, inner) == NK_COMPOUND_LITERAL) {
+                let lit_t = nd_type(ctx, inner);
+                if (int_ok(ctx, t) != 0 && ty_is_volatile(ctx, lit_t) == 0) {
+                    var initn = nd_a(ctx, inner);
+                    if (nd_kind(ctx, initn) == NK_INIT_LIST) {
+                        let first = nd_list(ctx, initn);
+                        if (first >= 0 && nd_next(ctx, first) < 0) { initn = first; }
+                        else { initn = -1; }
+                    }
+                    if (initn >= 0) {
+                        let val = emit_expr(ctx, initn, mut pre, 0);
+                        return convert_to_node(ctx, val, t, mut pre, inner);
+                    }
+                }
+            }
+            let lv = emit_lvalue(ctx, sub, mut pre, 0);
+            if (ty_is_record(ctx, lv.qt) != 0 || ty_is_array(ctx, lv.qt) != 0) {
+                err_node_lit(ctx, nid, "aggregate values are not supported in value position");
+                return val_no_code(t);
+            }
+            return Val { code: lv.code, qt: t, code_qt: t, meta: lv.meta };
+        }
+        if (ck == CK_ARRAY_TO_POINTER_DECAY) {
+            let inner = nm_strip_implicit(ctx, sub);
+            if (inner >= 0 && nd_kind(ctx, inner) == NK_STRING_LITERAL) {
+                let quoted = escape_c_string(ctx, nd_s1(ctx, inner));
+                var b = buf_new(ctx);
+                buf_add(ctx, mut b, "ptr(");
+                buf_add_handle(ctx, mut b, quoted);
+                buf_add(ctx, mut b, ")");
+                return val_handle(ctx, buf_finish(ctx, mut b), t, t, 12);
+            }
+            if (inner >= 0 && nd_kind(ctx, inner) == NK_VAR_REF && nd_b(ctx, inner) == 0) {
+                let vid = nd_a(ctx, inner);
+                if (vid >= 0 && (lv_get(ctx, vid, LV_FLAGS) & LVF_ARRAY) != 0) {
+                    var b = buf_new(ctx);
+                    buf_add(ctx, mut b, "ptr(");
+                    buf_add_handle(ctx, mut b, lv_get(ctx, vid, LV_NAME));
+                    buf_add(ctx, mut b, ")");
+                    return val_handle(ctx, buf_finish(ctx, mut b), t, t, 12);
+                }
+            }
+            if (inner >= 0 && nd_kind(ctx, inner) == NK_VAR_REF && nd_b(ctx, inner) == 1) {
+                err_node_lit(ctx, nid, "global array decay is not supported");
+                return val_no_code(t);
+            }
+            err_node_lit(ctx, nid, "unsupported array-to-pointer decay expression");
+            return val_no_code(t);
+        }
+        if (ck == CK_FUNCTION_TO_POINTER_DECAY || ck == CK_BUILTIN_FN_TO_FN_PTR) {
+            err_node_lit(ctx, nid, "function pointers are not supported");
+            return val_no_code(t);
+        }
+        if (ck == CK_NULL_TO_POINTER) {
+            return val_lit(ctx, "0", t, t);
+        }
+        if (ck == CK_BITCAST || ck == CK_ADDRESS_SPACE_CONVERSION || ck == CK_INTEGRAL_CAST ||
+            ck == CK_INTEGRAL_TO_POINTER || ck == CK_POINTER_TO_INTEGRAL ||
+            ck == CK_INTEGRAL_TO_BOOLEAN || ck == CK_FLOATING_TO_BOOLEAN ||
+            ck == CK_INTEGRAL_TO_FLOATING || ck == CK_FLOATING_TO_INTEGRAL ||
+            ck == CK_FLOATING_CAST || ck == CK_BOOLEAN_TO_SIGNED_INTEGRAL ||
+            ck == CK_POINTER_TO_BOOLEAN || ck == CK_NOOP || ck == CK_LVALUE_BITCAST) {
+            let inner = emit_expr(ctx, sub, mut pre, 0);
+            return convert_to_node(ctx, inner, t, mut pre, nid);
+        }
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "unsupported cast kind: ");
+        buf_add_handle(ctx, mut b, nd_s1(ctx, nid));
+        err_node_h(ctx, nid, buf_finish(ctx, mut b));
+        return val_no_code(t);
+    }
+    if (k0 == NK_INIT_LIST) {
+        err_node_lit(ctx, nid, "compound literal / initializer list in expression position is not supported");
+        return val_no_code(t);
+    }
+    if (k0 == NK_COMPOUND_LITERAL) {
+        err_node_lit(ctx, nid, "unsupported expression: CompoundLiteralExpr");
+        return val_no_code(t);
+    }
+    if (k0 == NK_STMT_EXPR) {
+        err_node_lit(ctx, nid, "GNU statement expressions are not supported by the Zincar translator");
+        return val_no_code(t);
+    }
+    if (k0 == NK_OTHER_EXPR) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "unsupported expression: ");
+        buf_add_handle(ctx, mut b, nd_s1(ctx, nid));
+        err_node_h(ctx, nid, buf_finish(ctx, mut b));
+        return val_no_code(t);
+    }
+    err_node_lit(ctx, nid, "unsupported expression");
+    return val_no_code(t);
+}

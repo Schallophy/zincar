@@ -1,0 +1,791 @@
+// dump.zcr — parser and table accessors for the versioned neutral frontend
+// dump (schema 1). The dump is a deterministic token stream produced by
+// zincar-cdump; see translate/zcr/README.md for the complete schema.
+
+// Context header slots (word offsets from the arena base/context).
+const H_NFILES = 0;
+const H_NTYPES = 1;
+const H_NRECORDS = 2;
+const H_NFIELDS = 3;
+const H_NENUMS = 4;
+const H_NENUMCONSTS = 5;
+const H_NTYPEDEFS = 6;
+const H_NFUNCS = 7;
+const H_NPARAMS = 8;
+const H_NGLOBALS = 9;
+const H_NNODES = 10;
+const H_NCOMMENTS = 11;
+
+const H_FILES = 16;
+const H_TYPES = 17;
+const H_RECORDS = 18;
+const H_FIELDS = 19;
+const H_ENUMS = 20;
+const H_ENUMCONSTS = 21;
+const H_TYPEDEFS = 22;
+const H_FUNCS = 23;
+const H_PARAMS = 24;
+const H_GLOBALS = 25;
+const H_NODES = 26;
+const H_COMMENTS = 27;
+
+const H_ENDIAN = 32;
+const H_POINTER_BYTES = 33;
+const H_CHAR_SIGNED = 34;
+const H_PARSE_ERR = 35;
+const H_EMPTY = 36;
+
+const H_ERR = 40;
+
+const H_REC_NAMES = 54;
+const H_FUNC_NAMES = 55;
+const H_GLOB_NAMES = 56;
+const H_EC_NAMES = 57;
+const H_FIELD_NAMES = 58;
+const H_TOP_NAMES = 59;
+const H_TOP_COUNT = 60;
+const H_TOP_CAP = 61;
+
+const H_HELPERS = 64;
+
+const H_SIZE_WORDS = 128;
+const H_SIZE_BYTES = 1024;
+
+// Table record widths in i64 words.
+const TY_W = 9;
+const FL_W = 1;
+const RD_W = 8;
+const FD_W = 8;
+const EN_W = 8;
+const EC_W = 7;
+const TD_W = 5;
+const FN_W = 9;
+const PM_W = 8;
+const GL_W = 8;
+const ND_W = 16;
+const CM_W = 4;
+
+// Type record fields.
+const TY_KIND = 0;
+const TY_FLAGS = 1;
+const TY_BITS = 2;
+const TY_SIZE = 3;
+const TY_ALIGN = 4;
+const TY_ELEM = 5;
+const TY_REF = 6;
+const TY_N = 7;
+const TY_SPELL = 8;
+
+const TK_VOID = 1;
+const TK_INT = 2;
+const TK_FLOAT = 3;
+const TK_PTR = 4;
+const TK_ARRAY = 5;
+const TK_RECORD = 6;
+const TK_FUNC = 7;
+const TK_COMPLEX = 8;
+const TK_ENUM = 9;
+const TK_OTHER = 10;
+
+const TF_VOLATILE = 1;
+const TF_UNSIGNED = 2;
+const TF_BOOL = 4;
+const TF_ARRAY_INCOMPLETE = 8;
+
+// Record fields.
+const RD_NAME = 0;
+const RD_FILE = 1;
+const RD_LINE = 2;
+const RD_COL = 3;
+const RD_FSTART = 4;
+const RD_FCOUNT = 5;
+const RD_SIZE = 6;
+const RD_FLAGS = 7;
+const RDF_UNION = 1;
+const RDF_COMPLETE = 2;
+
+// Field record fields.
+const FD_REC = 0;
+const FD_NAME = 1;
+const FD_TYPE = 2;
+const FD_OFFSET = 3;
+const FD_FLAGS = 4;
+const FD_FILE = 5;
+const FD_LINE = 6;
+const FD_COL = 7;
+const FDF_BITFIELD = 1;
+
+// Enum and enum constant fields.
+const EN_NAME = 0;
+const EN_FILE = 1;
+const EN_LINE = 2;
+const EN_COL = 3;
+const EN_TYPE = 4;
+const EN_CSTART = 5;
+const EN_CCOUNT = 6;
+const EN_FLAGS = 7;
+
+const EC_ENUM = 0;
+const EC_NAME = 1;
+const EC_TYPE = 2;
+const EC_VALUE = 3;
+const EC_FILE = 4;
+const EC_LINE = 5;
+const EC_COL = 6;
+
+// Typedef fields.
+const TD_NAME = 0;
+const TD_TYPE = 1;
+const TD_FILE = 2;
+const TD_LINE = 3;
+const TD_COL = 4;
+
+// Function fields.
+const FN_NAME = 0;
+const FN_RET = 1;
+const FN_FILE = 2;
+const FN_LINE = 3;
+const FN_COL = 4;
+const FN_FLAGS = 5;
+const FN_PSTART = 6;
+const FN_PCOUNT = 7;
+const FN_BODY = 8;
+const FNF_BODY = 1;
+const FNF_VARIADIC = 2;
+const FNF_STATIC = 4;
+const FNF_STRICT_FP = 8;
+
+// Parameter fields.
+const PM_FUNC = 0;
+const PM_VAR = 1;
+const PM_NAME = 2;
+const PM_TYPE = 3;
+const PM_FILE = 4;
+const PM_LINE = 5;
+const PM_COL = 6;
+const PM_FLAGS = 7;
+
+// Global fields.
+const GL_NAME = 0;
+const GL_TYPE = 1;
+const GL_FILE = 2;
+const GL_LINE = 3;
+const GL_COL = 4;
+const GL_FLAGS = 5;
+const GL_INITKIND = 6;
+const GL_INIT = 7;
+const GLF_STATIC = 1;
+const GLF_EXTERN = 2;
+
+// Node fields.
+const ND_KIND = 0;
+const ND_TYPE = 1;
+const ND_FILE = 2;
+const ND_LINE = 3;
+const ND_COL = 4;
+const ND_FLAGS = 5;
+const ND_EVAL = 6;
+const ND_A = 7;
+const ND_B = 8;
+const ND_C = 9;
+const ND_D = 10;
+const ND_E = 11;
+const ND_LIST = 12;
+const ND_NEXT = 13;
+const ND_S1 = 14;
+const ND_S2 = 15;
+
+const NF_SE = 1;
+const NF_EVAL = 2;
+const NF_CONST_INIT = 4;
+const NF_EXPLICIT_CAST = 8;
+
+// Node kinds.
+const NK_COMPOUND = 1;
+const NK_DECL = 2;
+const NK_VAR = 3;
+const NK_RETURN = 4;
+const NK_IF = 5;
+const NK_WHILE = 6;
+const NK_DO = 7;
+const NK_FOR = 8;
+const NK_SWITCH = 9;
+const NK_CASE = 10;
+const NK_DEFAULT = 11;
+const NK_BREAK = 12;
+const NK_CONTINUE = 13;
+const NK_NULL = 14;
+const NK_LABEL = 15;
+const NK_GOTO = 16;
+const NK_ATTRIBUTED = 17;
+const NK_ASM = 18;
+const NK_STMT_EXPR = 19;
+const NK_OTHER_STMT = 20;
+const NK_PAREN = 30;
+const NK_CONSTANT_EXPR = 31;
+const NK_EXPR_CLEANUPS = 32;
+const NK_FULL_EXPR = 33;
+const NK_INT_LITERAL = 34;
+const NK_CHAR_LITERAL = 35;
+const NK_FLOAT_LITERAL = 36;
+const NK_STRING_LITERAL = 37;
+const NK_VAR_REF = 38;
+const NK_FUNC_REF = 39;
+const NK_ENUM_REF = 40;
+const NK_DECL_REF_OTHER = 41;
+const NK_UNARY = 42;
+const NK_BINARY = 43;
+const NK_CALL = 44;
+const NK_CONDITIONAL = 45;
+const NK_MEMBER = 46;
+const NK_ARRAY_SUBSCRIPT = 47;
+const NK_SIZEOF = 48;
+const NK_INIT_LIST = 49;
+const NK_IMPLICIT_VALUE_INIT = 50;
+const NK_COMPOUND_LITERAL = 51;
+const NK_CAST = 52;
+const NK_NONE = 53;
+const NK_OTHER_EXPR = 54;
+
+// Unary, binary, cast, trait codes.
+const UO_NEG = 1;
+const UO_POS = 2;
+const UO_NOT = 3;
+const UO_LNOT = 4;
+const UO_ADDR = 5;
+const UO_DEREF = 6;
+const UO_PREINC = 7;
+const UO_PREDEC = 8;
+const UO_POSTINC = 9;
+const UO_POSTDEC = 10;
+const UO_OTHER = 99;
+
+const BO_ADD = 1;
+const BO_SUB = 2;
+const BO_MUL = 3;
+const BO_DIV = 4;
+const BO_REM = 5;
+const BO_AND = 6;
+const BO_OR = 7;
+const BO_XOR = 8;
+const BO_SHL = 9;
+const BO_SHR = 10;
+const BO_EQ = 11;
+const BO_NE = 12;
+const BO_LT = 13;
+const BO_LE = 14;
+const BO_GT = 15;
+const BO_GE = 16;
+const BO_LAND = 17;
+const BO_LOR = 18;
+const BO_COMMA = 19;
+const BO_ASSIGN = 20;
+const BO_ADD_ASSIGN = 21;
+const BO_SUB_ASSIGN = 22;
+const BO_MUL_ASSIGN = 23;
+const BO_DIV_ASSIGN = 24;
+const BO_REM_ASSIGN = 25;
+const BO_AND_ASSIGN = 26;
+const BO_OR_ASSIGN = 27;
+const BO_XOR_ASSIGN = 28;
+const BO_SHL_ASSIGN = 29;
+const BO_SHR_ASSIGN = 30;
+const BO_OTHER = 99;
+
+const CK_LVALUE_TO_RVALUE = 1;
+const CK_TO_VOID = 2;
+const CK_ARRAY_TO_POINTER_DECAY = 3;
+const CK_FUNCTION_TO_POINTER_DECAY = 4;
+const CK_BUILTIN_FN_TO_FN_PTR = 5;
+const CK_NULL_TO_POINTER = 6;
+const CK_BITCAST = 7;
+const CK_ADDRESS_SPACE_CONVERSION = 8;
+const CK_INTEGRAL_CAST = 9;
+const CK_INTEGRAL_TO_POINTER = 10;
+const CK_POINTER_TO_INTEGRAL = 11;
+const CK_INTEGRAL_TO_BOOLEAN = 12;
+const CK_FLOATING_TO_BOOLEAN = 13;
+const CK_INTEGRAL_TO_FLOATING = 14;
+const CK_FLOATING_TO_INTEGRAL = 15;
+const CK_FLOATING_CAST = 16;
+const CK_BOOLEAN_TO_SIGNED_INTEGRAL = 17;
+const CK_POINTER_TO_BOOLEAN = 18;
+const CK_NOOP = 19;
+const CK_LVALUE_BITCAST = 20;
+const CK_OTHER = 99;
+
+const TR_SIZEOF = 1;
+const TR_ALIGNOF = 2;
+const TR_PREFERRED_ALIGNOF = 3;
+const TR_OTHER = 99;
+
+// Comment fields.
+const CM_FILE = 0;
+const CM_START = 1;
+const CM_END = 2;
+const CM_TEXT = 3;
+
+struct Cur { pos: i64, end: i64 }
+
+fn tw(ctx: i64, slot: i64, id: i64, words: i64, field: i64) i64 {
+    return mem_r64(mem_r64(ctx + slot * 8) + (id * words + field) * 8);
+}
+
+fn tws(ctx: i64, slot: i64, id: i64, words: i64, field: i64, v: i64) {
+    mem_w64(mem_r64(ctx + slot * 8) + (id * words + field) * 8, v);
+}
+
+fn d_count(ctx: i64, slot: i64) i64 {
+    return mem_r64(ctx + slot * 8);
+}
+
+fn file_name(ctx: i64, id: i64) i64 {
+    if (id < 0) { return 0; }
+    return tw(ctx, H_FILES, id, FL_W, 0);
+}
+
+fn ty_kind(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPES, id, TY_W, TY_KIND); }
+fn ty_flags(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPES, id, TY_W, TY_FLAGS); }
+fn ty_bits(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPES, id, TY_W, TY_BITS); }
+fn ty_size(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPES, id, TY_W, TY_SIZE); }
+fn ty_align(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPES, id, TY_W, TY_ALIGN); }
+fn ty_elem(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPES, id, TY_W, TY_ELEM); }
+fn ty_ref(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPES, id, TY_W, TY_REF); }
+fn ty_n(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPES, id, TY_W, TY_N); }
+fn ty_spell(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPES, id, TY_W, TY_SPELL); }
+
+fn rd_name(ctx: i64, id: i64) i64 { return tw(ctx, H_RECORDS, id, RD_W, RD_NAME); }
+fn rd_file(ctx: i64, id: i64) i64 { return tw(ctx, H_RECORDS, id, RD_W, RD_FILE); }
+fn rd_line(ctx: i64, id: i64) i64 { return tw(ctx, H_RECORDS, id, RD_W, RD_LINE); }
+fn rd_col(ctx: i64, id: i64) i64 { return tw(ctx, H_RECORDS, id, RD_W, RD_COL); }
+fn rd_fstart(ctx: i64, id: i64) i64 { return tw(ctx, H_RECORDS, id, RD_W, RD_FSTART); }
+fn rd_fcount(ctx: i64, id: i64) i64 { return tw(ctx, H_RECORDS, id, RD_W, RD_FCOUNT); }
+fn rd_size(ctx: i64, id: i64) i64 { return tw(ctx, H_RECORDS, id, RD_W, RD_SIZE); }
+fn rd_flags(ctx: i64, id: i64) i64 { return tw(ctx, H_RECORDS, id, RD_W, RD_FLAGS); }
+
+fn fd_rec(ctx: i64, id: i64) i64 { return tw(ctx, H_FIELDS, id, FD_W, FD_REC); }
+fn fd_name(ctx: i64, id: i64) i64 { return tw(ctx, H_FIELDS, id, FD_W, FD_NAME); }
+fn fd_type(ctx: i64, id: i64) i64 { return tw(ctx, H_FIELDS, id, FD_W, FD_TYPE); }
+fn fd_offset(ctx: i64, id: i64) i64 { return tw(ctx, H_FIELDS, id, FD_W, FD_OFFSET); }
+fn fd_flags(ctx: i64, id: i64) i64 { return tw(ctx, H_FIELDS, id, FD_W, FD_FLAGS); }
+fn fd_file(ctx: i64, id: i64) i64 { return tw(ctx, H_FIELDS, id, FD_W, FD_FILE); }
+fn fd_line(ctx: i64, id: i64) i64 { return tw(ctx, H_FIELDS, id, FD_W, FD_LINE); }
+fn fd_col(ctx: i64, id: i64) i64 { return tw(ctx, H_FIELDS, id, FD_W, FD_COL); }
+
+fn en_name(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMS, id, EN_W, EN_NAME); }
+fn en_file(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMS, id, EN_W, EN_FILE); }
+fn en_line(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMS, id, EN_W, EN_LINE); }
+fn en_col(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMS, id, EN_W, EN_COL); }
+fn en_type(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMS, id, EN_W, EN_TYPE); }
+fn en_cstart(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMS, id, EN_W, EN_CSTART); }
+fn en_ccount(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMS, id, EN_W, EN_CCOUNT); }
+fn en_flags(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMS, id, EN_W, EN_FLAGS); }
+
+fn ec_enum(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMCONSTS, id, EC_W, EC_ENUM); }
+fn ec_name(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMCONSTS, id, EC_W, EC_NAME); }
+fn ec_type(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMCONSTS, id, EC_W, EC_TYPE); }
+fn ec_value(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMCONSTS, id, EC_W, EC_VALUE); }
+fn ec_file(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMCONSTS, id, EC_W, EC_FILE); }
+fn ec_line(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMCONSTS, id, EC_W, EC_LINE); }
+fn ec_col(ctx: i64, id: i64) i64 { return tw(ctx, H_ENUMCONSTS, id, EC_W, EC_COL); }
+
+fn td_name(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPEDEFS, id, TD_W, TD_NAME); }
+fn td_type(ctx: i64, id: i64) i64 { return tw(ctx, H_TYPEDEFS, id, TD_W, TD_TYPE); }
+
+fn fn_name(ctx: i64, id: i64) i64 { return tw(ctx, H_FUNCS, id, FN_W, FN_NAME); }
+fn fn_ret(ctx: i64, id: i64) i64 { return tw(ctx, H_FUNCS, id, FN_W, FN_RET); }
+fn fn_file(ctx: i64, id: i64) i64 { return tw(ctx, H_FUNCS, id, FN_W, FN_FILE); }
+fn fn_line(ctx: i64, id: i64) i64 { return tw(ctx, H_FUNCS, id, FN_W, FN_LINE); }
+fn fn_col(ctx: i64, id: i64) i64 { return tw(ctx, H_FUNCS, id, FN_W, FN_COL); }
+fn fn_flags(ctx: i64, id: i64) i64 { return tw(ctx, H_FUNCS, id, FN_W, FN_FLAGS); }
+fn fn_pstart(ctx: i64, id: i64) i64 { return tw(ctx, H_FUNCS, id, FN_W, FN_PSTART); }
+fn fn_pcount(ctx: i64, id: i64) i64 { return tw(ctx, H_FUNCS, id, FN_W, FN_PCOUNT); }
+fn fn_body(ctx: i64, id: i64) i64 { return tw(ctx, H_FUNCS, id, FN_W, FN_BODY); }
+
+fn pm_func(ctx: i64, id: i64) i64 { return tw(ctx, H_PARAMS, id, PM_W, PM_FUNC); }
+fn pm_var(ctx: i64, id: i64) i64 { return tw(ctx, H_PARAMS, id, PM_W, PM_VAR); }
+fn pm_name(ctx: i64, id: i64) i64 { return tw(ctx, H_PARAMS, id, PM_W, PM_NAME); }
+fn pm_type(ctx: i64, id: i64) i64 { return tw(ctx, H_PARAMS, id, PM_W, PM_TYPE); }
+fn pm_flags(ctx: i64, id: i64) i64 { return tw(ctx, H_PARAMS, id, PM_W, PM_FLAGS); }
+fn pm_file(ctx: i64, id: i64) i64 { return tw(ctx, H_PARAMS, id, PM_W, PM_FILE); }
+fn pm_line(ctx: i64, id: i64) i64 { return tw(ctx, H_PARAMS, id, PM_W, PM_LINE); }
+fn pm_col(ctx: i64, id: i64) i64 { return tw(ctx, H_PARAMS, id, PM_W, PM_COL); }
+
+fn gl_name(ctx: i64, id: i64) i64 { return tw(ctx, H_GLOBALS, id, GL_W, GL_NAME); }
+fn gl_type(ctx: i64, id: i64) i64 { return tw(ctx, H_GLOBALS, id, GL_W, GL_TYPE); }
+fn gl_file(ctx: i64, id: i64) i64 { return tw(ctx, H_GLOBALS, id, GL_W, GL_FILE); }
+fn gl_line(ctx: i64, id: i64) i64 { return tw(ctx, H_GLOBALS, id, GL_W, GL_LINE); }
+fn gl_col(ctx: i64, id: i64) i64 { return tw(ctx, H_GLOBALS, id, GL_W, GL_COL); }
+fn gl_flags(ctx: i64, id: i64) i64 { return tw(ctx, H_GLOBALS, id, GL_W, GL_FLAGS); }
+fn gl_initkind(ctx: i64, id: i64) i64 { return tw(ctx, H_GLOBALS, id, GL_W, GL_INITKIND); }
+fn gl_init(ctx: i64, id: i64) i64 { return tw(ctx, H_GLOBALS, id, GL_W, GL_INIT); }
+
+fn nd_kind(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_KIND); }
+fn nd_type(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_TYPE); }
+fn nd_file(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_FILE); }
+fn nd_line(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_LINE); }
+fn nd_col(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_COL); }
+fn nd_flags(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_FLAGS); }
+fn nd_eval(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_EVAL); }
+fn nd_a(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_A); }
+fn nd_b(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_B); }
+fn nd_c(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_C); }
+fn nd_d(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_D); }
+fn nd_e(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_E); }
+fn nd_list(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_LIST); }
+fn nd_next(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_NEXT); }
+fn nd_s1(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_S1); }
+fn nd_s2(ctx: i64, id: i64) i64 { return tw(ctx, H_NODES, id, ND_W, ND_S2); }
+
+fn cm_file(ctx: i64, id: i64) i64 { return tw(ctx, H_COMMENTS, id, CM_W, CM_FILE); }
+fn cm_start(ctx: i64, id: i64) i64 { return tw(ctx, H_COMMENTS, id, CM_W, CM_START); }
+fn cm_end(ctx: i64, id: i64) i64 { return tw(ctx, H_COMMENTS, id, CM_W, CM_END); }
+fn cm_text(ctx: i64, id: i64) i64 { return tw(ctx, H_COMMENTS, id, CM_W, CM_TEXT); }
+
+// --- tokenizer over the dump's scoped byte view ---
+
+fn cur_skip(src: scoped []u8, c: mut Cur) {
+    while (c.pos < c.end) {
+        let b = src[c.pos];
+        if (b == 32 || b == 10 || b == 13 || b == 9) { c.pos = c.pos + 1; }
+        else { break; }
+    }
+}
+
+fn cur_word(src: scoped []u8, c: mut Cur, lit: str) i64 {
+    cur_skip(src, mut c);
+    let n = len(lit);
+    if (c.pos + n > c.end) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (src[c.pos + i] != mstr_byte(lit, i)) { return 0; }
+        i = i + 1;
+    }
+    var p = c.pos + n;
+    if (p < c.end) {
+        let b = src[p];
+        if (b != 32 && b != 10 && b != 13 && b != 9) { return 0; }
+    }
+    c.pos = p;
+    return 1;
+}
+
+fn cur_hex_digit(b: i64) i64 {
+    if (b >= 48 && b <= 57) { return b - 48; }
+    if (b >= 97 && b <= 102) { return b - 87; }
+    if (b >= 65 && b <= 70) { return b - 55; }
+    return 0 - 1;
+}
+
+fn cur_int(src: scoped []u8, c: mut Cur) i64 {
+    cur_skip(src, mut c);
+    var neg = 0;
+    if (c.pos < c.end && src[c.pos] == 45) {
+        neg = 1;
+        c.pos = c.pos + 1;
+    }
+    if (c.pos + 1 < c.end && src[c.pos] == 48 &&
+        (src[c.pos + 1] == 120 || src[c.pos + 1] == 88)) {
+        c.pos = c.pos + 2;
+        var v = 0;
+        while (c.pos < c.end) {
+            let b = src[c.pos];
+            var d = 0;
+            d = b;
+            let h = cur_hex_digit(d);
+            if (h < 0) { break; }
+            v = (v << 4) | h;
+            c.pos = c.pos + 1;
+        }
+        if (neg != 0) { return 0 - v; }
+        return v;
+    }
+    var v = 0;
+    while (c.pos < c.end) {
+        let b = src[c.pos];
+        if (b < 48 || b > 57) { break; }
+        var d = 0;
+        d = b;
+        v = v * 10 + (d - 48);
+        c.pos = c.pos + 1;
+    }
+    if (neg != 0) { return 0 - v; }
+    return v;
+}
+
+fn cur_str(src: scoped []u8, c: mut Cur, ctx: i64) i64 {
+    cur_skip(src, mut c);
+    if (c.pos >= c.end || src[c.pos] != 34) { return 0; }
+    c.pos = c.pos + 1;
+    let start = c.pos;
+    // Fast path: no escapes.
+    var p = start;
+    var has_escape = 0;
+    while (p < c.end) {
+        let b = src[p];
+        if (b == 34) { break; }
+        if (b == 92) { has_escape = 1; break; }
+        p = p + 1;
+    }
+    if (has_escape == 0) {
+        if (p >= c.end || src[p] != 34) { return 0; }
+        let n = p - start;
+        c.pos = p + 1;
+        if (n == 0) { return mem_r64(ctx + H_EMPTY * 8); }
+        let h = ar_alloc(ctx, 8 + n + 1);
+        if (h == 0) { return 0; }
+        mem_w64(h, n);
+        var i = 0;
+        while (i < n) {
+            mem_w8(h + 8 + i, src[start + i]);
+            i = i + 1;
+        }
+        mem_w8(h + 8 + n, 0);
+        return h;
+    }
+    var b = buf_new(ctx);
+    var done = 0;
+    while (done == 0 && c.pos < c.end) {
+        let ch = src[c.pos];
+        if (ch == 34) {
+            c.pos = c.pos + 1;
+            done = 1;
+        } else if (ch == 92) {
+            c.pos = c.pos + 1;
+            if (c.pos >= c.end) { return 0; }
+            let e = src[c.pos];
+            c.pos = c.pos + 1;
+            if (e == 110) { buf_putc(ctx, mut b, 10); }
+            else if (e == 114) { buf_putc(ctx, mut b, 13); }
+            else if (e == 116) { buf_putc(ctx, mut b, 9); }
+            else if (e == 92) { buf_putc(ctx, mut b, 92); }
+            else if (e == 34) { buf_putc(ctx, mut b, 34); }
+            else if (e == 120) {
+                if (c.pos + 1 >= c.end) { return 0; }
+                var d1 = 0;
+                d1 = src[c.pos];
+                let h1 = cur_hex_digit(d1);
+                var d2 = 0;
+                d2 = src[c.pos + 1];
+                let h2 = cur_hex_digit(d2);
+                if (h1 < 0 || h2 < 0) { return 0; }
+                buf_putc(ctx, mut b, h1 * 16 + h2);
+                c.pos = c.pos + 2;
+            } else { return 0; }
+        } else {
+            buf_putc(ctx, mut b, ch);
+            c.pos = c.pos + 1;
+        }
+    }
+    if (done == 0) { return 0; }
+    return buf_finish(ctx, mut b);
+}
+
+fn dump_fail(ctx: i64) i64 {
+    mem_w64(ctx + H_PARSE_ERR * 8, 1);
+    return 0 - 1;
+}
+
+// Parse the dump into ctx tables. Returns 0 on success, negative on malformed
+// input. ctx must point at H_SIZE_BYTES already allocated from its arena.
+fn dump_parse(ctx: i64, src: scoped []u8) i64 {
+    var c = Cur { pos: 0, end: len(src) };
+    if (cur_word(src, mut c, "ztrdump") != 1) { return dump_fail(ctx); }
+    if (cur_int(src, mut c) != 1) { return dump_fail(ctx); }
+    if (cur_word(src, mut c, "producer") != 1) { return dump_fail(ctx); }
+    cur_str(src, mut c, ctx);
+    if (cur_word(src, mut c, "clang") != 1) { return dump_fail(ctx); }
+    cur_str(src, mut c, ctx);
+    if (cur_word(src, mut c, "target") != 1) { return dump_fail(ctx); }
+    cur_str(src, mut c, ctx);
+    if (cur_word(src, mut c, "endian") != 1) { return dump_fail(ctx); }
+    mem_w64(ctx + H_ENDIAN * 8, cur_int(src, mut c));
+    if (cur_word(src, mut c, "pointer_bytes") != 1) { return dump_fail(ctx); }
+    mem_w64(ctx + H_POINTER_BYTES * 8, cur_int(src, mut c));
+    if (cur_word(src, mut c, "char_signed") != 1) { return dump_fail(ctx); }
+    mem_w64(ctx + H_CHAR_SIGNED * 8, cur_int(src, mut c));
+    if (cur_word(src, mut c, "counts") != 1) { return dump_fail(ctx); }
+    var i = 0;
+    while (i < 12) {
+        mem_w64(ctx + i * 8, cur_int(src, mut c));
+        i = i + 1;
+    }
+    mem_w64(ctx + H_EMPTY * 8, ar_from_lit(ctx, ""));
+    let nfiles = d_count(ctx, H_NFILES);
+    let ntypes = d_count(ctx, H_NTYPES);
+    let nrecords = d_count(ctx, H_NRECORDS);
+    let nfields = d_count(ctx, H_NFIELDS);
+    let nenum = d_count(ctx, H_NENUMS);
+    let neconst = d_count(ctx, H_NENUMCONSTS);
+    let ntypedefs = d_count(ctx, H_NTYPEDEFS);
+    let nfuncs = d_count(ctx, H_NFUNCS);
+    let nparams = d_count(ctx, H_NPARAMS);
+    let nglobals = d_count(ctx, H_NGLOBALS);
+    let nnodes = d_count(ctx, H_NNODES);
+    let ncomments = d_count(ctx, H_NCOMMENTS);
+    mem_w64(ctx + H_FILES * 8, ar_alloc(ctx, nfiles * FL_W * 8));
+    mem_w64(ctx + H_TYPES * 8, ar_alloc(ctx, ntypes * TY_W * 8));
+    mem_w64(ctx + H_RECORDS * 8, ar_alloc(ctx, nrecords * RD_W * 8));
+    mem_w64(ctx + H_FIELDS * 8, ar_alloc(ctx, nfields * FD_W * 8));
+    mem_w64(ctx + H_ENUMS * 8, ar_alloc(ctx, nenum * EN_W * 8));
+    mem_w64(ctx + H_ENUMCONSTS * 8, ar_alloc(ctx, neconst * EC_W * 8));
+    mem_w64(ctx + H_TYPEDEFS * 8, ar_alloc(ctx, ntypedefs * TD_W * 8));
+    mem_w64(ctx + H_FUNCS * 8, ar_alloc(ctx, nfuncs * FN_W * 8));
+    mem_w64(ctx + H_PARAMS * 8, ar_alloc(ctx, nparams * PM_W * 8));
+    mem_w64(ctx + H_GLOBALS * 8, ar_alloc(ctx, nglobals * GL_W * 8));
+    mem_w64(ctx + H_NODES * 8, ar_alloc(ctx, nnodes * ND_W * 8));
+    mem_w64(ctx + H_COMMENTS * 8, ar_alloc(ctx, ncomments * CM_W * 8));
+    if (ar_ok(ctx) == 0) { return dump_fail(ctx); }
+
+    i = 0;
+    while (i < nfiles) {
+        if (cur_word(src, mut c, "file") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_FILES, i, FL_W, 0, cur_str(src, mut c, ctx));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < ntypes) {
+        if (cur_word(src, mut c, "type") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        var w = 0;
+        while (w < TY_W) {
+            if (w == TY_SPELL) {
+                tws(ctx, H_TYPES, i, TY_W, w, cur_str(src, mut c, ctx));
+            } else {
+                tws(ctx, H_TYPES, i, TY_W, w, cur_int(src, mut c));
+            }
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nrecords) {
+        if (cur_word(src, mut c, "record") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_RECORDS, i, RD_W, RD_NAME, cur_str(src, mut c, ctx));
+        var w = 1;
+        while (w < RD_W) {
+            tws(ctx, H_RECORDS, i, RD_W, w, cur_int(src, mut c));
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nfields) {
+        if (cur_word(src, mut c, "field") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_FIELDS, i, FD_W, FD_REC, cur_int(src, mut c));
+        tws(ctx, H_FIELDS, i, FD_W, FD_NAME, cur_str(src, mut c, ctx));
+        var w = 2;
+        while (w < FD_W) {
+            tws(ctx, H_FIELDS, i, FD_W, w, cur_int(src, mut c));
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nenum) {
+        if (cur_word(src, mut c, "enum") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_ENUMS, i, EN_W, EN_NAME, cur_str(src, mut c, ctx));
+        var w = 1;
+        while (w < EN_W) {
+            tws(ctx, H_ENUMS, i, EN_W, w, cur_int(src, mut c));
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < neconst) {
+        if (cur_word(src, mut c, "enumconst") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_ENUMCONSTS, i, EC_W, EC_ENUM, cur_int(src, mut c));
+        tws(ctx, H_ENUMCONSTS, i, EC_W, EC_NAME, cur_str(src, mut c, ctx));
+        tws(ctx, H_ENUMCONSTS, i, EC_W, EC_TYPE, cur_int(src, mut c));
+        tws(ctx, H_ENUMCONSTS, i, EC_W, EC_VALUE, cur_int(src, mut c));
+        tws(ctx, H_ENUMCONSTS, i, EC_W, EC_FILE, cur_int(src, mut c));
+        tws(ctx, H_ENUMCONSTS, i, EC_W, EC_LINE, cur_int(src, mut c));
+        tws(ctx, H_ENUMCONSTS, i, EC_W, EC_COL, cur_int(src, mut c));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < ntypedefs) {
+        if (cur_word(src, mut c, "typedef") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_TYPEDEFS, i, TD_W, TD_NAME, cur_str(src, mut c, ctx));
+        var w = 1;
+        while (w < TD_W) {
+            tws(ctx, H_TYPEDEFS, i, TD_W, w, cur_int(src, mut c));
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nfuncs) {
+        if (cur_word(src, mut c, "func") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_FUNCS, i, FN_W, FN_NAME, cur_str(src, mut c, ctx));
+        var w = 1;
+        while (w < FN_W) {
+            tws(ctx, H_FUNCS, i, FN_W, w, cur_int(src, mut c));
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nparams) {
+        if (cur_word(src, mut c, "param") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_PARAMS, i, PM_W, PM_FUNC, cur_int(src, mut c));
+        tws(ctx, H_PARAMS, i, PM_W, PM_VAR, cur_int(src, mut c));
+        tws(ctx, H_PARAMS, i, PM_W, PM_NAME, cur_str(src, mut c, ctx));
+        var w = 3;
+        while (w < PM_W) {
+            tws(ctx, H_PARAMS, i, PM_W, w, cur_int(src, mut c));
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nglobals) {
+        if (cur_word(src, mut c, "global") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_GLOBALS, i, GL_W, GL_NAME, cur_str(src, mut c, ctx));
+        tws(ctx, H_GLOBALS, i, GL_W, GL_TYPE, cur_int(src, mut c));
+        tws(ctx, H_GLOBALS, i, GL_W, GL_FILE, cur_int(src, mut c));
+        tws(ctx, H_GLOBALS, i, GL_W, GL_LINE, cur_int(src, mut c));
+        tws(ctx, H_GLOBALS, i, GL_W, GL_COL, cur_int(src, mut c));
+        tws(ctx, H_GLOBALS, i, GL_W, GL_FLAGS, cur_int(src, mut c));
+        tws(ctx, H_GLOBALS, i, GL_W, GL_INITKIND, cur_int(src, mut c));
+        tws(ctx, H_GLOBALS, i, GL_W, GL_INIT, cur_int(src, mut c));
+        i = i + 1;
+    }
+    i = 0;
+    while (i < nnodes) {
+        if (cur_word(src, mut c, "node") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        var w = 0;
+        while (w < ND_W) {
+            if (w == ND_S1 || w == ND_S2) {
+                tws(ctx, H_NODES, i, ND_W, w, cur_str(src, mut c, ctx));
+            } else {
+                tws(ctx, H_NODES, i, ND_W, w, cur_int(src, mut c));
+            }
+            w = w + 1;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < ncomments) {
+        if (cur_word(src, mut c, "comment") != 1) { return dump_fail(ctx); }
+        cur_int(src, mut c);
+        tws(ctx, H_COMMENTS, i, CM_W, CM_FILE, cur_int(src, mut c));
+        tws(ctx, H_COMMENTS, i, CM_W, CM_START, cur_int(src, mut c));
+        tws(ctx, H_COMMENTS, i, CM_W, CM_END, cur_int(src, mut c));
+        tws(ctx, H_COMMENTS, i, CM_W, CM_TEXT, cur_str(src, mut c, ctx));
+        i = i + 1;
+    }
+    if (ar_ok(ctx) == 0) { return dump_fail(ctx); }
+    return 0;
+}

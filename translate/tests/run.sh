@@ -526,5 +526,17 @@ if command -v python3 >/dev/null 2>&1; then
     fi
 fi
 
+# Experimental Zincar neutral-dump translator subset (additive until parity).
+if [ -x "$ROOT/.build/translate/zincar-ztr" ]; then
+    if CDUMP="$ROOT/.build/translate/zincar-cdump" ZTR="$ROOT/.build/translate/zincar-ztr" \
+       ZINCAR="$ZINCAR" CLANG="$CLANG" sh "$ROOT/translate/tests/ztr.sh"; then
+        echo "PASS neutral-dump translator suite"; pass=$((pass+1))
+    else
+        echo "FAIL neutral-dump translator suite"; fail=$((fail+1))
+    fi
+else
+    echo "SKIP neutral-dump translator suite (build .build/translate/zincar-ztr to run)"
+fi
+
 echo "translate tests: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]

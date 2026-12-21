@@ -74,6 +74,41 @@ unrelated upstream code is not translated unless the entries reference it.
 Every unsupported construct that is reached produces a diagnostic and a
 non-zero exit status; no output file is written on failure.
 
+### Experimental neutral-dump translator (Phase 1)
+
+An additive rewrite splits the frontend and translation policy:
+
+- `zincar-cdump` (`translate/src/cdump.cpp`) is a small Clang 18 LibTooling
+  adapter that only preprocesses/parses/semantically analyzes C and emits a
+  deterministic, versioned, neutral AST/type/layout/evaluated-constant/source-
+  comment dump (schema 1). It performs no reachability selection, naming,
+  diagnostics wording, or source emission and dumps no standard-header ASTs.
+- `zincar-ztr` (`translate/zcr/*.zcr`) is written in Zincar, reads that dump,
+  and implements reachability, deterministic naming, layout validation, type
+  mapping, expression/statement lowering with temporaries, diagnostics,
+  helpers, and readable source emission.
+
+Build and invoke it:
+
+```sh
+cmake --build .build/translate        # zincartr + zincar-cdump
+./bin/zincar build translate/zcr/main.zcr -o .build/translate/zincar-ztr
+.build/translate/zincar-cdump input.c --target x86_64-unknown-linux-gnu -o input.dump
+.build/translate/zincar-ztr input.dump --entry main --module mymod -o mymod.zcr
+translate/tests/ztr.sh
+```
+
+The legacy `zincartr`, its tests, source handoff and vendor workflows remain
+unchanged and authoritative until parity. Phase 1 passes the integer, boolean,
+pointer, array, struct, enum, control-flow, function/global, memory-operation
+and unsupported-diagnostic subset; scalar float/double and `--source-handoff`
+remain on the roadmap. The full invocation, schema 1 format, coverage matrix,
+side-by-side LOC measurement and evidence-backed list of missing language/
+library capabilities (and minimal API proposals) are in
+[`translate/zcr/README.md`](../translate/zcr/README.md). The translator tests
+are wired into `translate/tests/run.sh` when `zincar-ztr` is built and the
+binary is built in `.github/workflows/translation.yml` before the suite.
+
 ## Architecture
 
 ```

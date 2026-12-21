@@ -1,0 +1,140 @@
+// buf.zcr — arena-backed temporary byte builder used to assemble expression
+// and type strings. Finished handles are immutable arena strings.
+//
+// The builder itself is a value record with three i64 words (24 bytes). Its
+// growing buffer lives in the translator arena; growth leaves the old chunk
+// unreachable and costs at most twice the final string lengths.
+
+struct Buf { p: i64, len: i64, cap: i64 }
+
+fn buf_new(a: i64) Buf {
+    var b = Buf { p: 0, len: 0, cap: 0 };
+    b.p = ar_alloc(a, 128);
+    if (b.p != 0) { b.cap = 128; }
+    return b;
+}
+
+fn buf_need(a: i64, b: mut Buf, extra: i64) {
+    if (b.p == 0) { return; }
+    if (extra <= b.cap - b.len) { return; }
+    var cap = b.cap;
+    while (cap < b.len + extra) {
+        if (cap > 1073741824) { cap = b.len + extra; }
+        else { cap = cap * 2; }
+    }
+    let fresh = ar_alloc(a, cap);
+    if (fresh == 0) {
+        b.p = 0;
+        b.len = 0;
+        b.cap = 0;
+        return;
+    }
+    mem_copy(fresh, b.p, b.len);
+    b.p = fresh;
+    b.cap = cap;
+}
+
+fn buf_putc(a: i64, b: mut Buf, c: i64) {
+    buf_need(a, mut b, 1);
+    if (b.p == 0) { return; }
+    mem_w8(b.p + b.len, c & 255);
+    b.len = b.len + 1;
+}
+
+fn buf_add(a: i64, b: mut Buf, s: str) {
+    let n = len(s);
+    buf_need(a, mut b, n);
+    if (b.p == 0) { return; }
+    var i = 0;
+    while (i < n) {
+        mem_w8(b.p + b.len + i, mstr_byte(s, i));
+        i = i + 1;
+    }
+    b.len = b.len + n;
+}
+
+fn buf_add_handle(a: i64, b: mut Buf, h: i64) {
+    if (h == 0) { return; }
+    let n = ar_len(h);
+    buf_need(a, mut b, n);
+    if (b.p == 0) { return; }
+    mem_copy(b.p + b.len, h + 8, n);
+    b.len = b.len + n;
+}
+
+fn buf_add_i64(a: i64, b: mut Buf, v: i64) {
+    if (v == 0) {
+        buf_putc(a, mut b, 48);
+        return;
+    }
+    var x = v;
+    if (x < 0) {
+        buf_putc(a, mut b, 45);
+    }
+    var digits: [24]u8 = [];
+    var n = 0;
+    while (x <= 0 - 10 || x >= 10) {
+        var d = x % 10;
+        if (d < 0) { d = 0 - d; }
+        digits[n] = (48 + d).trunc_u8();
+        n = n + 1;
+        x = x / 10;
+    }
+    var d = x;
+    if (d < 0) { d = 0 - d; }
+    digits[n] = (48 + d).trunc_u8();
+    n = n + 1;
+    while (n > 0) {
+        n = n - 1;
+        buf_putc(a, mut b, digits[n]);
+    }
+}
+
+// Fixed-width lowercase hexadecimal digits without a 0x prefix.
+fn buf_add_hex64(a: i64, b: mut Buf, v: i64) {
+    let hex = "0123456789abcdef";
+    var shift = 60;
+    while (shift >= 0) {
+        let nib = (v >> shift) & 15;
+        buf_putc(a, mut b, mstr_byte(hex, nib));
+        shift = shift - 4;
+    }
+}
+
+fn buf_finish(a: i64, b: mut Buf) i64 {
+    if (b.p == 0) { return 0; }
+    return ar_store_bytes(a, b.p, b.len);
+}
+
+fn buf_lit(a: i64, s: str) i64 {
+    var b = buf_new(a);
+    buf_add(a, mut b, s);
+    return buf_finish(a, mut b);
+}
+
+// Decimal digits of a 64-bit bit pattern interpreted as unsigned u64.
+fn buf_add_u64_bits(a: i64, b: mut Buf, v: i64) {
+    if (v >= 0) {
+        buf_add_i64(a, mut b, v);
+        return;
+    }
+    var digits: [24]u8 = [];
+    var n = 0;
+    var x = v;
+    while (x != 0) {
+        let r: u64 = urem64(x, 10);
+        let d: i64 = r.trunc_i64();
+        digits[n] = (48 + d).trunc_u8();
+        n = n + 1;
+        let q: u64 = udiv64(x, 10);
+        x = q.trunc_i64();
+    }
+    if (n == 0) {
+        digits[0] = 48;
+        n = 1;
+    }
+    while (n > 0) {
+        n = n - 1;
+        buf_putc(a, mut b, digits[n]);
+    }
+}

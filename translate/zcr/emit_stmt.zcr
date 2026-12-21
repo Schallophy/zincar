@@ -1,0 +1,1645 @@
+// emit_stmt.zcr — statement lowering, declarations, functions, and program
+// assembly (enums, structs, globals, helpers, comments).
+
+fn emit_line(ctx: i64, out: mut owned_bytes, depth: i64, h: i64) {
+    out_indent(mut out, depth);
+    out_handle(mut out, h);
+    out_nl(mut out);
+}
+
+fn code_alloc_decl(ctx: i64, name: i64, zt: i64, size: i64) i64 {
+    var b = buf_new(ctx);
+    buf_add(ctx, mut b, "let ");
+    buf_add_handle(ctx, mut b, name);
+    buf_add(ctx, mut b, ": *");
+    buf_add_handle(ctx, mut b, zt);
+    buf_add(ctx, mut b, " = alloc(");
+    buf_add_i64(ctx, mut b, size);
+    buf_add(ctx, mut b, ");");
+    return buf_finish(ctx, mut b);
+}
+
+fn code_array_init_decl(ctx: i64, name: i64, zt: i64) i64 {
+    var b = buf_new(ctx);
+    buf_add(ctx, mut b, "var ");
+    buf_add_handle(ctx, mut b, name);
+    buf_add(ctx, mut b, ": ");
+    buf_add_handle(ctx, mut b, zt);
+    buf_add(ctx, mut b, " = [];");
+    return buf_finish(ctx, mut b);
+}
+
+fn code_struct_ptr_decl(ctx: i64, name: i64, rec: i64, size: i64) i64 {
+    var b = buf_new(ctx);
+    buf_add(ctx, mut b, "let ");
+    buf_add_handle(ctx, mut b, name);
+    buf_add(ctx, mut b, ": *self::");
+    buf_add_handle(ctx, mut b, rec);
+    buf_add(ctx, mut b, " = alloc(");
+    buf_add_i64(ctx, mut b, size);
+    buf_add(ctx, mut b, ");");
+    return buf_finish(ctx, mut b);
+}
+
+fn code_field_assign(ctx: i64, base: i64, field: i64, rhs: i64) i64 {
+    var b = buf_new(ctx);
+    buf_add_handle(ctx, mut b, base);
+    buf_add(ctx, mut b, ".");
+    buf_add_handle(ctx, mut b, field);
+    buf_add(ctx, mut b, " = ");
+    buf_add_handle(ctx, mut b, rhs);
+    buf_add(ctx, mut b, ";");
+    return buf_finish(ctx, mut b);
+}
+
+fn code_index_assign(ctx: i64, base: i64, idx: i64, rhs: i64) i64 {
+    var b = buf_new(ctx);
+    buf_add_handle(ctx, mut b, base);
+    buf_add(ctx, mut b, "[");
+    buf_add_i64(ctx, mut b, idx);
+    buf_add(ctx, mut b, "] = ");
+    buf_add_handle(ctx, mut b, rhs);
+    buf_add(ctx, mut b, ";");
+    return buf_finish(ctx, mut b);
+}
+
+fn code_zero_field(ctx: i64, base: i64, field: i64) i64 {
+    return code_field_assign(ctx, base, field, ar_from_lit(ctx, "0"));
+}
+
+fn list_first(ctx: i64, nid: i64) i64 {
+    return nd_list(ctx, nid);
+}
+
+fn unwrap_single_init(ctx: i64, nid: i64) i64 {
+    if (nid < 0) { return nid; }
+    if (nd_kind(ctx, nid) != NK_INIT_LIST) { return nid; }
+    let first = nd_list(ctx, nid);
+    if (first >= 0 && nd_next(ctx, first) < 0) { return first; }
+    return nid;
+}
+
+fn emit_var_decl(ctx: i64, nid: i64, depth: i64, out: mut owned_bytes) {
+    let vid = nd_b(ctx, nid);
+    if (vid < 0) { return; }
+    let t = nd_type(ctx, nid);
+    let flags = lv_get(ctx, vid, LV_FLAGS);
+    let name = lv_get(ctx, vid, LV_NAME);
+    let file = nd_file(ctx, nid);
+    let line = nd_line(ctx, nid);
+    let col = nd_col(ctx, nid);
+    if ((flags & LVF_STATIC) != 0) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "static local variable '");
+        buf_add_handle(ctx, mut b, name);
+        buf_add(ctx, mut b, "' is not supported; use a top-level scalar variable");
+        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        return;
+    }
+    if ((flags & LVF_EXTERN) != 0) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "extern local variable '");
+        buf_add_handle(ctx, mut b, name);
+        buf_add(ctx, mut b, "' is not supported");
+        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        return;
+    }
+    if (ty_is_volatile(ctx, t) != 0) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "volatile variable '");
+        buf_add_handle(ctx, mut b, name);
+        buf_add(ctx, mut b, "' is not supported");
+        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        return;
+    }
+    if (check_value_type(ctx, t, file, line, col, "variable") == 0) { return; }
+    var initn = nd_a(ctx, nid);
+    if ((flags & LVF_ARRAY) != 0) {
+        emit_array_decl(ctx, nid, t, name, initn, depth, mut out);
+        return;
+    }
+    if ((flags & LVF_STRUCT) != 0) {
+        emit_struct_decl(ctx, nid, t, name, initn, depth, mut out);
+        return;
+    }
+    let zt = zincar_type(ctx, t);
+    if (zt == 0) {
+        err_lit(ctx, file, line, col, "unsupported local type");
+        return;
+    }
+    if (initn >= 0) { initn = unwrap_single_init(ctx, initn); }
+    var init_h = ar_from_lit(ctx, "0");
+    if (int_bool(ctx, t) != 0) { init_h = ar_from_lit(ctx, "false"); }
+    if (initn >= 0) {
+        var pre = pre_empty();
+        let v = emit_expr(ctx, initn, mut pre, 0);
+        let conv = convert_to_node(ctx, v, t, mut pre, initn);
+        if (conv.code != 0) { init_h = conv.code; }
+        emit_pre(ctx, mut out, pre, depth);
+    }
+    if ((flags & LVF_ADDR) != 0) {
+        var size = ty_size(ctx, t);
+        if (size <= 0) { size = 8; }
+        emit_line(ctx, mut out, depth, code_alloc_decl(ctx, name, zt, size));
+        emit_line(ctx, mut out, depth, code_index_assign(ctx, name, 0, init_h));
+    } else {
+        emit_line(ctx, mut out, depth, code_var_decl(ctx, name, zt, init_h));
+    }
+}
+
+fn emit_array_decl(ctx: i64, nid: i64, t: i64, name: i64, initn: i64, depth: i64, out: mut owned_bytes) {
+    let elem = ty_elem(ctx, t);
+    let size = ty_n(ctx, t);
+    let zt = zincar_type(ctx, t);
+    if (zt == 0) {
+        err_node_lit(ctx, nid, "unsupported array type");
+        return;
+    }
+    if (initn >= 0 && nd_kind(ctx, initn) == NK_INIT_LIST) {
+        let explicit = nd_e(ctx, initn);
+        if (explicit != 0 && explicit <= size && (explicit == size || size <= 32)) {
+            var literal = 1;
+            var vals = buf_new(ctx);
+            var item = nd_list(ctx, initn);
+            var idx = 0;
+            let minv = 0 - 9223372036854775807 - 1;
+            while (idx < size) {
+                var omitted = 1;
+                if (idx < explicit && item >= 0) {
+                    let ik = nd_kind(ctx, item);
+                    if (ik != NK_NONE && ik != NK_IMPLICIT_VALUE_INIT) { omitted = 0; }
+                }
+                var vbits = 0;
+                if (omitted == 0) {
+                    if (size > 32 || node_has_effects(ctx, item) != 0) { literal = 0; break; }
+                    let ev = try_eval(ctx, item);
+                    if (ev.kind == 0) { literal = 0; break; }
+                    vbits = ev.bits;
+                    if ((int_unsigned(ctx, elem) != 0 && vbits < 0) || vbits == minv) { literal = 0; break; }
+                }
+                if (idx != 0) { buf_add(ctx, mut vals, ", "); }
+                if (omitted != 0) {
+                    if (int_bool(ctx, elem) != 0) { buf_add(ctx, mut vals, "false"); }
+                    else { buf_add(ctx, mut vals, "0"); }
+                } else {
+                    buf_add_handle(ctx, mut vals, format_int_lit(ctx, elem, vbits));
+                }
+                if (idx < explicit && item >= 0) { item = nd_next(ctx, item); }
+                idx = idx + 1;
+            }
+            if (literal != 0) {
+                var b = buf_new(ctx);
+                buf_add(ctx, mut b, "var ");
+                buf_add_handle(ctx, mut b, name);
+                buf_add(ctx, mut b, ": ");
+                buf_add_handle(ctx, mut b, zt);
+                buf_add(ctx, mut b, " = [");
+                buf_add_handle(ctx, mut b, buf_finish(ctx, mut vals));
+                buf_add(ctx, mut b, "];");
+                emit_line(ctx, mut out, depth, buf_finish(ctx, mut b));
+                return;
+            }
+        }
+    }
+    emit_line(ctx, mut out, depth, code_array_init_decl(ctx, name, zt));
+    if (initn < 0) { return; }
+    if (nd_kind(ctx, initn) == NK_STRING_LITERAL) {
+        let bytes = nd_s1(ctx, initn);
+        var i = 0;
+        let nbytes = ar_len(bytes);
+        while (i < nbytes && i < size) {
+            let b = ar_byte(bytes, i);
+            var hb = buf_new(ctx);
+            buf_add_i64(ctx, mut hb, b);
+            emit_line(ctx, mut out, depth, code_index_assign(ctx, name, i, buf_finish(ctx, mut hb)));
+            i = i + 1;
+        }
+        return;
+    }
+    if (nd_kind(ctx, initn) == NK_INIT_LIST) {
+        let explicit = nd_e(ctx, initn);
+        if (explicit > size) {
+            err_node_lit(ctx, initn, "too many initializers for array");
+            return;
+        }
+        var item = nd_list(ctx, initn);
+        var i = 0;
+        while (item >= 0 && i < size) {
+            let ik = nd_kind(ctx, item);
+            if (ik != NK_NONE && ik != NK_IMPLICIT_VALUE_INIT) {
+                var pre = pre_empty();
+                let v = emit_expr(ctx, item, mut pre, 0);
+                let conv = convert_to_node(ctx, v, elem, mut pre, item);
+                emit_pre(ctx, mut out, pre, depth);
+                if (conv.code != 0) {
+                    emit_line(ctx, mut out, depth, code_index_assign(ctx, name, i, conv.code));
+                }
+            }
+            item = nd_next(ctx, item);
+            i = i + 1;
+        }
+        return;
+    }
+    err_node_lit(ctx, initn, "unsupported array initializer; use an initializer list or string literal");
+}
+
+fn emit_struct_decl(ctx: i64, nid: i64, t: i64, name: i64, initn: i64, depth: i64, out: mut owned_bytes) {
+    let rid = ty_ref(ctx, t);
+    if (rid < 0) {
+        err_node_lit(ctx, nid, "unknown record type");
+        return;
+    }
+    let rec_names = mem_r64(ctx + H_REC_NAMES * 8);
+    let rec = mem_r64(rec_names + rid * 8);
+    var size = rd_size(ctx, rid);
+    emit_line(ctx, mut out, depth, code_struct_ptr_decl(ctx, name, rec, size));
+    let fstart = rd_fstart(ctx, rid);
+    let fcount = rd_fcount(ctx, rid);
+    let fnames = mem_r64(ctx + H_FIELD_NAMES * 8);
+    var i = 0;
+    while (i < fcount) {
+        let fname = mem_r64(fnames + (fstart + i) * 8);
+        emit_line(ctx, mut out, depth, code_zero_field(ctx, name, fname));
+        i = i + 1;
+    }
+    if (initn < 0) { return; }
+    if (nd_kind(ctx, initn) != NK_INIT_LIST) {
+        err_node_lit(ctx, initn, "struct copy initialization is not supported in v0.1; initialize fields explicitly");
+        return;
+    }
+    var item = nd_list(ctx, initn);
+    i = 0;
+    while (i < fcount && item >= 0) {
+        let fname = mem_r64(fnames + (fstart + i) * 8);
+        let ft = fd_type(ctx, fstart + i);
+        let ik = nd_kind(ctx, item);
+        if (ik != NK_NONE && ik != NK_IMPLICIT_VALUE_INIT) {
+            var pre = pre_empty();
+            let v = emit_expr(ctx, item, mut pre, 0);
+            let conv = convert_to_node(ctx, v, ft, mut pre, item);
+            emit_pre(ctx, mut out, pre, depth);
+            if (conv.code != 0) {
+                emit_line(ctx, mut out, depth, code_field_assign(ctx, name, fname, conv.code));
+            }
+        }
+        item = nd_next(ctx, item);
+        i = i + 1;
+    }
+}
+
+fn lower_assignment_parts(ctx: i64, bin_nid: i64, pre: mut Pre) Assign {
+    let lhs = nd_a(ctx, bin_nid);
+    let rhs = nd_b(ctx, bin_nid);
+    let lv = emit_lvalue(ctx, lhs, mut pre, node_has_effects(ctx, rhs));
+    let rv = emit_expr(ctx, rhs, mut pre, 0);
+    let conv = convert_to_node(ctx, rv, nd_type(ctx, lhs), mut pre, rhs);
+    return Assign { lhs: lv.code, rhs: conv.code };
+}
+
+fn lower_incdec_parts(ctx: i64, un_nid: i64, pre: mut Pre) Assign {
+    let op = nd_e(ctx, un_nid);
+    var inc = 0;
+    if (op == UO_PREINC || op == UO_POSTINC) { inc = 1; }
+    let lv = emit_lvalue(ctx, nd_a(ctx, un_nid), mut pre, 1);
+    let qt = lv.qt;
+    let is_ptr = ty_is_ptr(ctx, qt);
+    var ptr_size = 1;
+    if (is_ptr != 0) { ptr_size = ty_size(ctx, ty_elem(ctx, qt)); }
+    let nv = compute_incdec_new(ctx, lv.code, qt, is_ptr, ptr_size, inc);
+    return Assign { lhs: lv.code, rhs: nv.code };
+}
+
+fn code_assign_nosemi(ctx: i64, a: Assign) i64 {
+    var b = buf_new(ctx);
+    buf_add_handle(ctx, mut b, a.lhs);
+    buf_add(ctx, mut b, " = ");
+    buf_add_handle(ctx, mut b, a.rhs);
+    return buf_finish(ctx, mut b);
+}
+
+fn emit_expr_stmt(ctx: i64, nid: i64, depth: i64, out: mut owned_bytes) {
+    if (nid < 0) { return; }
+    let ex = nm_strip_implicit(ctx, nid);
+    if (ex >= 0) {
+        let k = nd_kind(ctx, ex);
+        if (k == NK_BINARY) {
+            let op = nd_e(ctx, ex);
+            if (op == BO_ASSIGN) {
+                var pre = pre_empty();
+                let parts = lower_assignment_parts(ctx, ex, mut pre);
+                emit_pre(ctx, mut out, pre, depth);
+                emit_line(ctx, mut out, depth, code_assign_stmt(ctx, parts.lhs, parts.rhs));
+                return;
+            }
+            if (op >= BO_ADD_ASSIGN && op <= BO_SHR_ASSIGN) {
+                var pre = pre_empty();
+                let v = emit_expr(ctx, nid, mut pre, 1);
+                emit_pre(ctx, mut out, pre, depth);
+                if (v.code != 0) { emit_line(ctx, mut out, depth, code_expr_stmt(ctx, v.code)); }
+                return;
+            }
+            if (op == BO_COMMA) {
+                emit_expr_stmt(ctx, nd_a(ctx, ex), depth, mut out);
+                emit_expr_stmt(ctx, nd_b(ctx, ex), depth, mut out);
+                return;
+            }
+        }
+        if (k == NK_UNARY) {
+            let op = nd_e(ctx, ex);
+            if (op == UO_PREINC || op == UO_PREDEC || op == UO_POSTINC || op == UO_POSTDEC) {
+                var pre = pre_empty();
+                let v = emit_expr(ctx, nid, mut pre, 1);
+                emit_pre(ctx, mut out, pre, depth);
+                if (v.code != 0) { emit_line(ctx, mut out, depth, code_expr_stmt(ctx, v.code)); }
+                return;
+            }
+        }
+        if (k == NK_CAST && nd_e(ctx, ex) == CK_TO_VOID) {
+            emit_expr_stmt(ctx, nd_a(ctx, ex), depth, mut out);
+            return;
+        }
+    }
+    var pre = pre_empty();
+    let v = emit_expr(ctx, nid, mut pre, 0);
+    emit_pre(ctx, mut out, pre, depth);
+    if (v.code != 0) { emit_line(ctx, mut out, depth, code_expr_stmt(ctx, v.code)); }
+}
+
+// --- statement structure helpers ---
+
+fn stmt_is_empty(ctx: i64, nid: i64) i64 {
+    if (nid < 0) { return 1; }
+    let k = nd_kind(ctx, nid);
+    if (k == NK_NULL) { return 1; }
+    if (k == NK_COMPOUND) {
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            if (stmt_is_empty(ctx, c) == 0) { return 0; }
+            c = nd_next(ctx, c);
+        }
+        return 1;
+    }
+    if (k == NK_ATTRIBUTED) { return stmt_is_empty(ctx, nd_a(ctx, nid)); }
+    if (k == NK_CALL) {
+        let callee = nm_strip_implicit(ctx, nd_a(ctx, nid));
+        if (callee >= 0 && nd_kind(ctx, callee) == NK_FUNC_REF &&
+            ar_eq_lit(nd_s1(ctx, callee), "__builtin_assume") != 0) { return 1; }
+    }
+    return 0;
+}
+
+fn stmt_block_has_direct_decl(ctx: i64, nid: i64) i64 {
+    if (nid < 0 || nd_kind(ctx, nid) != NK_COMPOUND) { return 0; }
+    var c = nd_list(ctx, nid);
+    while (c >= 0) {
+        if (nd_kind(ctx, c) == NK_DECL) { return 1; }
+        c = nd_next(ctx, c);
+    }
+    return 0;
+}
+
+fn emit_chosen_stmt(ctx: i64, nid: i64, depth: i64, out: mut owned_bytes) {
+    if (nid < 0) { return; }
+    if (nd_kind(ctx, nid) == NK_COMPOUND && stmt_block_has_direct_decl(ctx, nid) == 0) {
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            emit_stmt(ctx, c, depth, mut out);
+            c = nd_next(ctx, c);
+        }
+        return;
+    }
+    emit_stmt(ctx, nid, depth, mut out);
+}
+
+fn emit_body(ctx: i64, body: i64, depth: i64, out: mut owned_bytes) {
+    if (body < 0) { return; }
+    if (nd_kind(ctx, body) == NK_COMPOUND) {
+        var c = nd_list(ctx, body);
+        while (c >= 0) {
+            emit_stmt(ctx, c, depth, mut out);
+            c = nd_next(ctx, c);
+        }
+        return;
+    }
+    emit_stmt(ctx, body, depth, mut out);
+}
+
+fn stmt_has_continue(ctx: i64, nid: i64) i64 {
+    if (nid < 0) { return 0; }
+    let k = nd_kind(ctx, nid);
+    if (k == NK_CONTINUE) { return 1; }
+    if (k == NK_WHILE || k == NK_DO || k == NK_FOR) { return 0; }
+    if (k == NK_COMPOUND) {
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            if (stmt_has_continue(ctx, c) != 0) { return 1; }
+            c = nd_next(ctx, c);
+        }
+        return 0;
+    }
+    if (k == NK_IF) {
+        if (stmt_has_continue(ctx, nd_b(ctx, nid)) != 0) { return 1; }
+        return stmt_has_continue(ctx, nd_c(ctx, nid));
+    }
+    if (k == NK_SWITCH) { return stmt_has_continue(ctx, nd_b(ctx, nid)); }
+    if (k == NK_CASE || k == NK_DEFAULT) { return stmt_has_continue(ctx, nd_c(ctx, nid)); }
+    if (k == NK_LABEL || k == NK_ATTRIBUTED) { return stmt_has_continue(ctx, nd_a(ctx, nid)); }
+    return 0;
+}
+
+fn stmt_has_break(ctx: i64, nid: i64) i64 {
+    if (nid < 0) { return 0; }
+    let k = nd_kind(ctx, nid);
+    if (k == NK_BREAK) { return 1; }
+    if (k == NK_WHILE || k == NK_DO || k == NK_FOR || k == NK_SWITCH) { return 0; }
+    if (k == NK_COMPOUND) {
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            if (stmt_has_break(ctx, c) != 0) { return 1; }
+            c = nd_next(ctx, c);
+        }
+        return 0;
+    }
+    if (k == NK_IF) {
+        if (stmt_has_break(ctx, nd_b(ctx, nid)) != 0) { return 1; }
+        return stmt_has_break(ctx, nd_c(ctx, nid));
+    }
+    if (k == NK_CASE || k == NK_DEFAULT) { return stmt_has_break(ctx, nd_c(ctx, nid)); }
+    if (k == NK_LABEL || k == NK_ATTRIBUTED) { return stmt_has_break(ctx, nd_a(ctx, nid)); }
+    return 0;
+}
+
+fn stmt_ends_case(ctx: i64, nid: i64) i64 {
+    if (nid < 0) { return 0; }
+    let k = nd_kind(ctx, nid);
+    if (k == NK_BREAK || k == NK_RETURN || k == NK_CONTINUE) { return 1; }
+    if (k == NK_COMPOUND) {
+        var last = -1;
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            if (nd_kind(ctx, c) != NK_NULL) { last = c; }
+            c = nd_next(ctx, c);
+        }
+        if (last < 0) { return 0; }
+        return stmt_ends_case(ctx, last);
+    }
+    if (k == NK_IF) {
+        if (nd_c(ctx, nid) < 0) { return 0; }
+        if (stmt_ends_case(ctx, nd_b(ctx, nid)) == 0) { return 0; }
+        return stmt_ends_case(ctx, nd_c(ctx, nid));
+    }
+    return 0;
+}
+
+// --- control-flow statements ---
+
+fn emit_if(ctx: i64, nid: i64, depth: i64, out: mut owned_bytes) {
+    let cond = nd_a(ctx, nid);
+    let te = try_eval_pure(ctx, cond);
+    if (te.kind != 0) {
+        if (te.bits != 0) { emit_chosen_stmt(ctx, nd_b(ctx, nid), depth, mut out); }
+        else { emit_chosen_stmt(ctx, nd_c(ctx, nid), depth, mut out); }
+        return;
+    }
+    if (nd_c(ctx, nid) < 0 && node_has_effects(ctx, cond) == 0 && stmt_is_empty(ctx, nd_b(ctx, nid)) != 0) {
+        return;
+    }
+    var pre = pre_empty();
+    let code = emit_condition(ctx, cond, mut pre);
+    emit_pre(ctx, mut out, pre, depth);
+    out_indent(mut out, depth);
+    out_add(mut out, "if (");
+    out_handle(mut out, code);
+    out_add(mut out, ") {");
+    out_nl(mut out);
+    emit_body(ctx, nd_b(ctx, nid), depth + 1, mut out);
+    out_indent(mut out, depth);
+    out_add(mut out, "}");
+    if (nd_c(ctx, nid) >= 0) {
+        out_add(mut out, " else {");
+        out_nl(mut out);
+        emit_body(ctx, nd_c(ctx, nid), depth + 1, mut out);
+        out_indent(mut out, depth);
+        out_add(mut out, "}");
+    }
+    out_nl(mut out);
+}
+
+fn emit_while(ctx: i64, nid: i64, depth: i64, out: mut owned_bytes) {
+    let cond = nd_a(ctx, nid);
+    let body = nd_b(ctx, nid);
+    let te = try_eval_pure(ctx, cond);
+    if (te.kind != 0 && te.bits == 0) { return; }
+    let old_up = mem_r64(ctx + H_LOOP_UPDATE * 8);
+    mem_w64(ctx + H_LOOP_UPDATE * 8, 0 - 1);
+    if (te.kind != 0) {
+        out_indent(mut out, depth);
+        out_add(mut out, "while (1) {");
+        out_nl(mut out);
+        emit_body(ctx, body, depth + 1, mut out);
+        out_indent(mut out, depth);
+        out_add(mut out, "}");
+        out_nl(mut out);
+    } else {
+        var tpre = pre_empty();
+        let code = emit_condition(ctx, cond, mut tpre);
+        out_indent(mut out, depth);
+        if (tpre.head == 0) {
+            out_add(mut out, "while (");
+            out_handle(mut out, code);
+            out_add(mut out, ") {");
+            out_nl(mut out);
+        } else {
+            out_add(mut out, "while (1) {");
+            out_nl(mut out);
+            emit_pre(ctx, mut out, tpre, depth + 1);
+            out_indent(mut out, depth + 1);
+            out_add(mut out, "if (!(");
+            out_handle(mut out, code);
+            out_add(mut out, ")) { break; }");
+            out_nl(mut out);
+        }
+        emit_body(ctx, body, depth + 1, mut out);
+        out_indent(mut out, depth);
+        out_add(mut out, "}");
+        out_nl(mut out);
+    }
+    mem_w64(ctx + H_LOOP_UPDATE * 8, old_up);
+}
+
+fn emit_do(ctx: i64, nid: i64, depth: i64, out: mut owned_bytes) {
+    let body = nd_a(ctx, nid);
+    let cond = nd_b(ctx, nid);
+    let old_up = mem_r64(ctx + H_LOOP_UPDATE * 8);
+    mem_w64(ctx + H_LOOP_UPDATE * 8, 0 - 1);
+    let te = try_eval_pure(ctx, cond);
+    if (te.kind != 0 && te.bits == 0 &&
+        stmt_has_continue(ctx, body) == 0 && stmt_has_break(ctx, body) == 0) {
+        if (nd_kind(ctx, body) == NK_COMPOUND && stmt_block_has_direct_decl(ctx, body) == 0) {
+            emit_body(ctx, body, depth, mut out);
+        } else {
+            emit_stmt(ctx, body, depth, mut out);
+        }
+        mem_w64(ctx + H_LOOP_UPDATE * 8, old_up);
+        return;
+    }
+    if (te.kind != 0 && te.bits != 0) {
+        out_indent(mut out, depth);
+        out_add(mut out, "while (1) {");
+        out_nl(mut out);
+        emit_body(ctx, body, depth + 1, mut out);
+        out_indent(mut out, depth);
+        out_add(mut out, "}");
+        out_nl(mut out);
+        mem_w64(ctx + H_LOOP_UPDATE * 8, old_up);
+        return;
+    }
+    var tpre = pre_empty();
+    let code = emit_condition(ctx, cond, mut tpre);
+    if (stmt_has_continue(ctx, body) == 0) {
+        out_indent(mut out, depth);
+        out_add(mut out, "while (1) {");
+        out_nl(mut out);
+        emit_body(ctx, body, depth + 1, mut out);
+        emit_pre(ctx, mut out, tpre, depth + 1);
+        out_indent(mut out, depth + 1);
+        out_add(mut out, "if (!(");
+        out_handle(mut out, code);
+        out_add(mut out, ")) { break; }");
+        out_nl(mut out);
+        out_indent(mut out, depth);
+        out_add(mut out, "}");
+        out_nl(mut out);
+    } else {
+        let flag = nm_fresh(ctx, "first");
+        let i64h = mem_r64(ctx + H_S_I64 * 8);
+        out_indent(mut out, depth);
+        out_add(mut out, "var ");
+        out_handle(mut out, flag);
+        out_add(mut out, ": i64 = 1;");
+        out_nl(mut out);
+        out_indent(mut out, depth);
+        out_add(mut out, "while (1) {");
+        out_nl(mut out);
+        out_indent(mut out, depth + 1);
+        out_add(mut out, "if (");
+        out_handle(mut out, flag);
+        out_add(mut out, " == 0) {");
+        out_nl(mut out);
+        emit_pre(ctx, mut out, tpre, depth + 2);
+        out_indent(mut out, depth + 2);
+        out_add(mut out, "if (!(");
+        out_handle(mut out, code);
+        out_add(mut out, ")) { break; }");
+        out_nl(mut out);
+        out_indent(mut out, depth + 1);
+        out_add(mut out, "}");
+        out_nl(mut out);
+        out_indent(mut out, depth + 1);
+        out_handle(mut out, flag);
+        out_add(mut out, " = 0;");
+        out_nl(mut out);
+        emit_body(ctx, body, depth + 1, mut out);
+        out_indent(mut out, depth);
+        out_add(mut out, "}");
+        out_nl(mut out);
+    }
+    mem_w64(ctx + H_LOOP_UPDATE * 8, old_up);
+}
+
+fn emit_for(ctx: i64, nid: i64, depth: i64, out: mut owned_bytes) {
+    let init = nd_a(ctx, nid);
+    let cond = nd_b(ctx, nid);
+    let inc = nd_c(ctx, nid);
+    let body = nd_d(ctx, nid);
+    var cond_always = 0;
+    if (cond >= 0) {
+        let te = try_eval_pure(ctx, cond);
+        if (te.kind != 0) {
+            if (te.bits == 0) {
+                if (init >= 0) {
+                    if (nd_kind(ctx, init) == NK_DECL) {
+                        out_indent(mut out, depth);
+                        out_add(mut out, "{");
+                        out_nl(mut out);
+                        emit_stmt(ctx, init, depth + 1, mut out);
+                        out_indent(mut out, depth);
+                        out_add(mut out, "}");
+                        out_nl(mut out);
+                    } else {
+                        emit_stmt(ctx, init, depth, mut out);
+                    }
+                }
+                return;
+            }
+            cond_always = 1;
+        }
+    }
+    // Identify a native header form.
+    var counter = -1;
+    var init_store = -1;
+    var update_store = -1;
+    var simple_update = -1;
+    if (init >= 0) {
+        if (nd_kind(ctx, init) == NK_DECL) {
+            let first = nd_list(ctx, init);
+            if (first >= 0 && nd_next(ctx, first) < 0 && nd_kind(ctx, first) == NK_VAR) {
+                let init_n = nd_a(ctx, first);
+                if (init_n >= 0 && nd_kind(ctx, nm_strip_implicit(ctx, init_n)) == NK_INT_LITERAL) {
+                    let vid = nd_b(ctx, first);
+                    let vt = nd_type(ctx, first);
+                    if (vid >= 0 && (lv_get(ctx, vid, LV_FLAGS) & (LVF_ADDR | LVF_ARRAY | LVF_STRUCT)) == 0 &&
+                        int_ok(ctx, vt) != 0 && int_bool(ctx, vt) == 0) {
+                        counter = first;
+                    }
+                }
+            }
+        } else {
+            let ex = nm_strip_implicit(ctx, init);
+            if (ex >= 0 && nd_kind(ctx, ex) == NK_BINARY && nd_e(ctx, ex) == BO_ASSIGN) {
+                let lhs = nm_strip_implicit(ctx, nd_a(ctx, ex));
+                if (lhs >= 0 && nd_kind(ctx, lhs) == NK_VAR_REF && nd_b(ctx, lhs) == 0) {
+                    let vid = nd_a(ctx, lhs);
+                    let vt = nd_type(ctx, lhs);
+                    if (vid >= 0 && (lv_get(ctx, vid, LV_FLAGS) & (LVF_ADDR | LVF_ARRAY | LVF_STRUCT)) == 0 &&
+                        int_ok(ctx, vt) != 0 && int_bool(ctx, vt) == 0) {
+                        init_store = ex;
+                    }
+                }
+            }
+        }
+    }
+    if (inc >= 0) {
+        let ex = nm_strip_implicit(ctx, inc);
+        if (ex >= 0) {
+            let k = nd_kind(ctx, ex);
+            if (k == NK_UNARY && (nd_e(ctx, ex) == UO_PREINC || nd_e(ctx, ex) == UO_PREDEC ||
+                nd_e(ctx, ex) == UO_POSTINC || nd_e(ctx, ex) == UO_POSTDEC)) {
+                let sub = nm_strip_implicit(ctx, nd_a(ctx, ex));
+                if (sub >= 0 && nd_kind(ctx, sub) == NK_VAR_REF && nd_b(ctx, sub) == 0) {
+                    let vid = nd_a(ctx, sub);
+                    let vt = nd_type(ctx, sub);
+                    if (vid >= 0 && (lv_get(ctx, vid, LV_FLAGS) & (LVF_ADDR | LVF_ARRAY | LVF_STRUCT)) == 0 &&
+                        int_ok(ctx, vt) != 0 && int_bool(ctx, vt) == 0) {
+                        simple_update = ex;
+                    }
+                }
+            } else if (k == NK_BINARY && nd_e(ctx, ex) == BO_ASSIGN) {
+                let lhs = nm_strip_implicit(ctx, nd_a(ctx, ex));
+                if (lhs >= 0 && nd_kind(ctx, lhs) == NK_VAR_REF && nd_b(ctx, lhs) == 0) {
+                    let vid = nd_a(ctx, lhs);
+                    let vt = nd_type(ctx, lhs);
+                    if (vid >= 0 && (lv_get(ctx, vid, LV_FLAGS) & (LVF_ADDR | LVF_ARRAY | LVF_STRUCT)) == 0 &&
+                        int_ok(ctx, vt) != 0 && int_bool(ctx, vt) == 0) {
+                        update_store = ex;
+                    }
+                }
+            }
+        }
+    }
+    var header_ok = 1;
+    if (init >= 0 && counter < 0 && init_store < 0) { header_ok = 0; }
+    if (inc >= 0 && simple_update < 0 && update_store < 0) { header_ok = 0; }
+    var init_text = buf_new(ctx);
+    var update_text = buf_new(ctx);
+    var holds_update = 0;
+    if (header_ok != 0) {
+        if (counter >= 0) {
+            let cvt = nd_type(ctx, counter);
+            let zt = zincar_type(ctx, cvt);
+            let cname = lv_get(ctx, nd_b(ctx, counter), LV_NAME);
+            var ipre = pre_empty();
+            let v = emit_expr(ctx, nd_a(ctx, counter), mut ipre, 0);
+            let conv = convert_to_node(ctx, v, cvt, mut ipre, nd_a(ctx, counter));
+            if (ipre.head != 0) { header_ok = 0; }
+            buf_add(ctx, mut init_text, "var ");
+            buf_add_handle(ctx, mut init_text, cname);
+            buf_add(ctx, mut init_text, ": ");
+            buf_add_handle(ctx, mut init_text, zt);
+            buf_add(ctx, mut init_text, " = ");
+            buf_add_handle(ctx, mut init_text, conv.code);
+        } else if (init_store >= 0) {
+            var ipre = pre_empty();
+            let parts = lower_assignment_parts(ctx, init_store, mut ipre);
+            if (ipre.head != 0) { header_ok = 0; }
+            buf_add_handle(ctx, mut init_text, code_assign_nosemi(ctx, parts));
+        }
+        if (simple_update >= 0) {
+            var upre = pre_empty();
+            let parts = lower_incdec_parts(ctx, simple_update, mut upre);
+            if (upre.head != 0) { header_ok = 0; }
+            buf_add_handle(ctx, mut update_text, code_assign_nosemi(ctx, parts));
+        } else if (update_store >= 0) {
+            var upre = pre_empty();
+            let parts = lower_assignment_parts(ctx, update_store, mut upre);
+            if (upre.head != 0) { header_ok = 0; }
+            buf_add_handle(ctx, mut update_text, code_assign_nosemi(ctx, parts));
+        }
+    }
+    var testpre = pre_empty();
+    var test_code = ar_from_lit(ctx, "1");
+    if (cond >= 0 && cond_always == 0) {
+        test_code = emit_condition(ctx, cond, mut testpre);
+        if (testpre.head != 0) { header_ok = 0; }
+    }
+    if (header_ok != 0) {
+        out_indent(mut out, depth);
+        out_add(mut out, "for (");
+        out_handle(mut out, buf_finish(ctx, mut init_text));
+        out_add(mut out, ";");
+        if (cond >= 0 && cond_always == 0) {
+            out_add(mut out, " ");
+            out_handle(mut out, test_code);
+        }
+        out_add(mut out, ";");
+        if (inc >= 0) {
+            out_add(mut out, " ");
+            out_handle(mut out, buf_finish(ctx, mut update_text));
+        }
+        out_add(mut out, ") {");
+        out_nl(mut out);
+        let old_up = mem_r64(ctx + H_LOOP_UPDATE * 8);
+        mem_w64(ctx + H_LOOP_UPDATE * 8, 0 - 1);
+        emit_body(ctx, body, depth + 1, mut out);
+        mem_w64(ctx + H_LOOP_UPDATE * 8, old_up);
+        out_indent(mut out, depth);
+        out_add(mut out, "}");
+        out_nl(mut out);
+        return;
+    }
+    // Fallback: preserve C order and re-run the update on targeting continue.
+    var loop_depth = depth;
+    var wrapped = 0;
+    if (init >= 0) {
+        if (nd_kind(ctx, init) == NK_DECL) {
+            out_indent(mut out, depth);
+            out_add(mut out, "{");
+            out_nl(mut out);
+            wrapped = 1;
+            loop_depth = depth + 1;
+            emit_stmt(ctx, init, loop_depth, mut out);
+        } else {
+            emit_stmt(ctx, init, depth, mut out);
+        }
+    }
+    var tpre = pre_empty();
+    var tcode = ar_from_lit(ctx, "1");
+    if (cond >= 0 && cond_always == 0) { tcode = emit_condition(ctx, cond, mut tpre); }
+    out_indent(mut out, loop_depth);
+    if (cond < 0 || (cond_always != 0) || (tpre.head == 0 && ar_eq_lit(tcode, "1") != 0)) {
+        out_add(mut out, "while (1) {");
+        out_nl(mut out);
+    } else if (tpre.head == 0) {
+        out_add(mut out, "while (");
+        out_handle(mut out, tcode);
+        out_add(mut out, ") {");
+        out_nl(mut out);
+    } else {
+        out_add(mut out, "while (1) {");
+        out_nl(mut out);
+        emit_pre(ctx, mut out, tpre, loop_depth + 1);
+        out_indent(mut out, loop_depth + 1);
+        out_add(mut out, "if (!(");
+        out_handle(mut out, tcode);
+        out_add(mut out, ")) { break; }");
+        out_nl(mut out);
+    }
+    let old_up = mem_r64(ctx + H_LOOP_UPDATE * 8);
+    if (inc >= 0) { mem_w64(ctx + H_LOOP_UPDATE * 8, inc); }
+    else { mem_w64(ctx + H_LOOP_UPDATE * 8, 0 - 1); }
+    emit_body(ctx, body, loop_depth + 1, mut out);
+    if (inc >= 0) { emit_expr_stmt(ctx, inc, loop_depth + 1, mut out); }
+    mem_w64(ctx + H_LOOP_UPDATE * 8, old_up);
+    out_indent(mut out, loop_depth);
+    out_add(mut out, "}");
+    out_nl(mut out);
+    if (wrapped != 0) {
+        out_indent(mut out, depth);
+        out_add(mut out, "}");
+        out_nl(mut out);
+    }
+}
+
+// --- switch ---
+
+const SW_G_FIRST_LABEL = 0;
+const SW_G_LAST_LABEL = 1;
+const SW_G_LABEL_COUNT = 2;
+const SW_G_FIRST_BODY = 3;
+const SW_G_LAST_BODY = 4;
+const SW_G_BODY_COUNT = 5;
+const SW_G_W = 6;
+
+fn sw_group_get(base: i64, idx: i64, field: i64) i64 {
+    return mem_r64(base + (idx * SW_G_W + field) * 8);
+}
+
+fn sw_group_set(base: i64, idx: i64, field: i64, v: i64) {
+    mem_w64(base + (idx * SW_G_W + field) * 8, v);
+}
+
+fn emit_switch(ctx: i64, nid: i64, depth: i64, out: mut owned_bytes) {
+    let cond = nd_a(ctx, nid);
+    let body = nd_b(ctx, nid);
+    if (body < 0 || nd_kind(ctx, body) != NK_COMPOUND) {
+        err_node_lit(ctx, nid, "unsupported switch body");
+        return;
+    }
+    var cpre = pre_empty();
+    let cv = emit_expr(ctx, cond, mut cpre, 0);
+    let subj_v = convert_to_node(ctx, cv, nd_type(ctx, cond), mut cpre, cond);
+    emit_pre(ctx, mut out, cpre, depth);
+    var nchildren = 0;
+    var ccnt = nd_list(ctx, body);
+    while (ccnt >= 0) {
+        nchildren = nchildren + 1;
+        ccnt = nd_next(ctx, ccnt);
+    }
+    let max_groups = nchildren + 2;
+    let gbase = ar_alloc(ctx, max_groups * SW_G_W * 8);
+    if (gbase == 0) { return; }
+    var ng = 0;
+    var child = nd_list(ctx, body);
+    while (child >= 0) {
+        let ck = nd_kind(ctx, child);
+        if (ck == NK_CASE || ck == NK_DEFAULT) {
+            if (ng == 0 || sw_group_get(gbase, ng - 1, SW_G_BODY_COUNT) != 0) {
+                sw_group_set(gbase, ng, SW_G_FIRST_LABEL, 0);
+                sw_group_set(gbase, ng, SW_G_LAST_LABEL, 0);
+                sw_group_set(gbase, ng, SW_G_LABEL_COUNT, 0);
+                sw_group_set(gbase, ng, SW_G_FIRST_BODY, 0);
+                sw_group_set(gbase, ng, SW_G_LAST_BODY, 0);
+                sw_group_set(gbase, ng, SW_G_BODY_COUNT, 0);
+                ng = ng + 1;
+            }
+            let gi = ng - 1;
+            var sub = child;
+            while (sub >= 0 &&
+                (nd_kind(ctx, sub) == NK_CASE || nd_kind(ctx, sub) == NK_DEFAULT)) {
+                let ln = ar_alloc(ctx, 16);
+                if (ln == 0) { return; }
+                mem_w64(ln, sub);
+                mem_w64(ln + 8, 0);
+                if (sw_group_get(gbase, gi, SW_G_FIRST_LABEL) == 0) {
+                    sw_group_set(gbase, gi, SW_G_FIRST_LABEL, ln);
+                } else {
+                    mem_w64(sw_group_get(gbase, gi, SW_G_LAST_LABEL) + 8, ln);
+                }
+                sw_group_set(gbase, gi, SW_G_LAST_LABEL, ln);
+                sw_group_set(gbase, gi, SW_G_LABEL_COUNT,
+                             sw_group_get(gbase, gi, SW_G_LABEL_COUNT) + 1);
+                sub = nd_c(ctx, sub);
+            }
+            if (sub >= 0 && nd_kind(ctx, sub) != NK_NULL) {
+                let bn = ar_alloc(ctx, 16);
+                if (bn == 0) { return; }
+                mem_w64(bn, sub);
+                mem_w64(bn + 8, 0);
+                if (sw_group_get(gbase, gi, SW_G_FIRST_BODY) == 0) {
+                    sw_group_set(gbase, gi, SW_G_FIRST_BODY, bn);
+                } else {
+                    mem_w64(sw_group_get(gbase, gi, SW_G_LAST_BODY) + 8, bn);
+                }
+                sw_group_set(gbase, gi, SW_G_LAST_BODY, bn);
+                sw_group_set(gbase, gi, SW_G_BODY_COUNT,
+                             sw_group_get(gbase, gi, SW_G_BODY_COUNT) + 1);
+            }
+        } else if (ng > 0 && nd_kind(ctx, child) != NK_NULL) {
+            let gi = ng - 1;
+            let bn = ar_alloc(ctx, 16);
+            if (bn == 0) { return; }
+            mem_w64(bn, child);
+            mem_w64(bn + 8, 0);
+            if (sw_group_get(gbase, gi, SW_G_FIRST_BODY) == 0) {
+                sw_group_set(gbase, gi, SW_G_FIRST_BODY, bn);
+            } else {
+                mem_w64(sw_group_get(gbase, gi, SW_G_LAST_BODY) + 8, bn);
+            }
+            sw_group_set(gbase, gi, SW_G_LAST_BODY, bn);
+            sw_group_set(gbase, gi, SW_G_BODY_COUNT,
+                         sw_group_get(gbase, gi, SW_G_BODY_COUNT) + 1);
+        }
+        child = nd_next(ctx, child);
+    }
+    // Check for fallthrough between groups.
+    var gi = 0;
+    while (gi + 1 < ng) {
+        var ends = 0;
+        if (sw_group_get(gbase, gi, SW_G_BODY_COUNT) != 0) {
+            ends = stmt_ends_case(ctx, mem_r64(sw_group_get(gbase, gi, SW_G_LAST_BODY)));
+        }
+        if (ends == 0) {
+            let first_lbl = mem_r64(sw_group_get(gbase, gi, SW_G_FIRST_LABEL));
+            err_lit(ctx, nd_file(ctx, first_lbl), nd_line(ctx, first_lbl), nd_col(ctx, first_lbl),
+                    "switch fallthrough is not supported by this Zincar translator version");
+            return;
+        }
+        gi = gi + 1;
+    }
+    out_indent(mut out, depth);
+    out_add(mut out, "switch (");
+    out_handle(mut out, subj_v.code);
+    out_add(mut out, ") {");
+    out_nl(mut out);
+    var has_case = 0;
+    var default_group = 0 - 1;
+    gi = 0;
+    while (gi < ng) {
+        var vals = buf_new(ctx);
+        var any_val = 0;
+        var ln = sw_group_get(gbase, gi, SW_G_FIRST_LABEL);
+        while (ln != 0) {
+            let lbl = mem_r64(ln);
+            if (nd_kind(ctx, lbl) == NK_CASE) {
+                if (nd_b(ctx, lbl) >= 0) {
+                    err_lit(ctx, nd_file(ctx, lbl), nd_line(ctx, lbl), nd_col(ctx, lbl),
+                            "GNU switch case ranges are not supported");
+                } else {
+                    let ev = try_eval(ctx, nd_a(ctx, lbl));
+                    if (ev.kind == 0) {
+                        err_node_lit(ctx, nd_a(ctx, lbl), "non-constant switch case expression is not supported");
+                    } else {
+                        if (any_val != 0) { buf_add(ctx, mut vals, ", "); }
+                        buf_add_handle(ctx, mut vals, format_signed_i64(ctx, ev.bits));
+                        any_val = 1;
+                    }
+                }
+            } else {
+                default_group = gi;
+            }
+            ln = mem_r64(ln + 8);
+        }
+        if (any_val != 0) {
+            out_indent(mut out, depth + 1);
+            out_add(mut out, "case ");
+            out_handle(mut out, buf_finish(ctx, mut vals));
+            out_add(mut out, " {");
+            out_nl(mut out);
+            var bn = sw_group_get(gbase, gi, SW_G_FIRST_BODY);
+            while (bn != 0) {
+                emit_stmt(ctx, mem_r64(bn), depth + 2, mut out);
+                bn = mem_r64(bn + 8);
+            }
+            out_indent(mut out, depth + 1);
+            out_add(mut out, "}");
+            out_nl(mut out);
+            has_case = 1;
+        }
+        gi = gi + 1;
+    }
+    if (has_case == 0) {
+        err_node_lit(ctx, nid, "switch requires at least one numeric case for Zincar");
+        return;
+    }
+    if (default_group >= 0) {
+        out_indent(mut out, depth + 1);
+        out_add(mut out, "default {");
+        out_nl(mut out);
+        var bn = sw_group_get(gbase, default_group, SW_G_FIRST_BODY);
+        while (bn != 0) {
+            emit_stmt(ctx, mem_r64(bn), depth + 2, mut out);
+            bn = mem_r64(bn + 8);
+        }
+        out_indent(mut out, depth + 1);
+        out_add(mut out, "}");
+        out_nl(mut out);
+    }
+    out_indent(mut out, depth);
+    out_add(mut out, "}");
+    out_nl(mut out);
+}
+
+fn emit_stmt(ctx: i64, nid: i64, depth: i64, out: mut owned_bytes) {
+    if (nid < 0) { return; }
+    let k = nd_kind(ctx, nid);
+    if (k == NK_COMPOUND) {
+        if (stmt_is_empty(ctx, nid) != 0) { return; }
+        out_indent(mut out, depth);
+        out_add(mut out, "{");
+        out_nl(mut out);
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            emit_stmt(ctx, c, depth + 1, mut out);
+            c = nd_next(ctx, c);
+        }
+        out_indent(mut out, depth);
+        out_add(mut out, "}");
+        out_nl(mut out);
+        return;
+    }
+    if (k == NK_DECL) {
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            if (nd_kind(ctx, c) == NK_VAR) { emit_var_decl(ctx, c, depth, mut out); }
+            c = nd_next(ctx, c);
+        }
+        return;
+    }
+    if (k == NK_RETURN) {
+        let retn = nd_a(ctx, nid);
+        let rt = mem_r64(ctx + H_CUR_RET * 8);
+        if (retn < 0) {
+            out_indent(mut out, depth);
+            out_add(mut out, "return;");
+            out_nl(mut out);
+            return;
+        }
+        var pre = pre_empty();
+        if (ty_is_void(ctx, rt) != 0) {
+            emit_effect(ctx, retn, mut pre);
+            emit_pre(ctx, mut out, pre, depth);
+            out_indent(mut out, depth);
+            out_add(mut out, "return;");
+            out_nl(mut out);
+            return;
+        }
+        let v = emit_expr(ctx, retn, mut pre, 0);
+        let conv = convert_to_node(ctx, v, rt, mut pre, retn);
+        emit_pre(ctx, mut out, pre, depth);
+        out_indent(mut out, depth);
+        if (conv.code == 0) {
+            out_add(mut out, "return;");
+        } else {
+            out_add(mut out, "return ");
+            out_handle(mut out, conv.code);
+            out_add(mut out, ";");
+        }
+        out_nl(mut out);
+        return;
+    }
+    if (k == NK_IF) { emit_if(ctx, nid, depth, mut out); return; }
+    if (k == NK_WHILE) { emit_while(ctx, nid, depth, mut out); return; }
+    if (k == NK_DO) { emit_do(ctx, nid, depth, mut out); return; }
+    if (k == NK_FOR) { emit_for(ctx, nid, depth, mut out); return; }
+    if (k == NK_SWITCH) { emit_switch(ctx, nid, depth, mut out); return; }
+    if (k == NK_BREAK) {
+        out_indent(mut out, depth);
+        out_add(mut out, "break;");
+        out_nl(mut out);
+        return;
+    }
+    if (k == NK_CONTINUE) {
+        let up = mem_r64(ctx + H_LOOP_UPDATE * 8);
+        if (up >= 0) { emit_expr_stmt(ctx, up, depth, mut out); }
+        out_indent(mut out, depth);
+        out_add(mut out, "continue;");
+        out_nl(mut out);
+        return;
+    }
+    if (k == NK_NULL) { return; }
+    if (k == NK_LABEL || k == NK_GOTO) {
+        err_node_lit(ctx, nid, "goto/labels are not supported by the Zincar translator");
+        return;
+    }
+    if (k == NK_ATTRIBUTED) {
+        emit_stmt(ctx, nd_a(ctx, nid), depth, mut out);
+        return;
+    }
+    if (k == NK_ASM) {
+        if (ar_len(nd_s1(ctx, nid)) != 0) {
+            err_node_lit(ctx, nid, "inline assembly is not supported by the Zincar translator");
+            return;
+        }
+        var outp = nd_list(ctx, nid);
+        while (outp >= 0) {
+            let sub = nm_strip_implicit(ctx, outp);
+            if (sub < 0 || nd_kind(ctx, sub) != NK_VAR_REF) {
+                err_node_lit(ctx, nid, "non-trivial inline assembly operand is not supported");
+                return;
+            }
+            outp = nd_next(ctx, outp);
+        }
+        return;
+    }
+    if (k == NK_STMT_EXPR) {
+        err_node_lit(ctx, nid, "GNU statement expressions are not supported by the Zincar translator");
+        return;
+    }
+    if (k == NK_OTHER_STMT) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "unsupported statement: ");
+        buf_add_handle(ctx, mut b, nd_s1(ctx, nid));
+        err_node_h(ctx, nid, buf_finish(ctx, mut b));
+        return;
+    }
+    if (k == NK_CASE || k == NK_DEFAULT) {
+        err_node_lit(ctx, nid, "misplaced switch case label");
+        return;
+    }
+    if (k >= 30) {
+        emit_expr_stmt(ctx, nid, depth, mut out);
+        return;
+    }
+    err_node_lit(ctx, nid, "unsupported statement");
+}
+
+// --- comments and declaration sections ---
+
+fn comment_trim_copy(ctx: i64, h: i64, from: i64, to: i64) i64 {
+    var a = from;
+    var b = to;
+    while (a < b) {
+        let c = ar_byte(h, a);
+        if (c != 32 && c != 9 && c != 13) { break; }
+        a = a + 1;
+    }
+    while (b > a) {
+        let c = ar_byte(h, b - 1);
+        if (c != 32 && c != 9 && c != 13) { break; }
+        b = b - 1;
+    }
+    var buf = buf_new(ctx);
+    var i = a;
+    while (i < b) {
+        buf_putc(ctx, mut buf, ar_byte(h, i));
+        i = i + 1;
+    }
+    return buf_finish(ctx, mut buf);
+}
+
+fn comment_find(ctx: i64, h: i64, from: i64, to: i64, lit: str) i64 {
+    let m = len(lit);
+    var i = from;
+    while (i + m <= to) {
+        var k = 0;
+        var ok = 1;
+        while (k < m) {
+            if (ar_byte(h, i + k) != mstr_byte(lit, k)) { ok = 0; break; }
+            k = k + 1;
+        }
+        if (ok != 0) { return i; }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn emit_comment_text(ctx: i64, out: mut owned_bytes, text: i64) {
+    let total = ar_len(text);
+    var pos = 0;
+    var in_block = 0;
+    while (pos <= total) {
+        var end = pos;
+        while (end < total && ar_byte(text, end) != 10) { end = end + 1; }
+        let line = comment_trim_copy(ctx, text, pos, end);
+        let n = ar_len(line);
+        if (n >= 2 && ar_byte(line, 0) == 47 && ar_byte(line, 1) == 47) {
+            out_handle(mut out, line);
+            out_nl(mut out);
+        } else {
+            var a = 0;
+            var b = n;
+            if (in_block == 0) {
+                let op = comment_find(ctx, line, 0, n, "/*");
+                if (op < 0) {
+                    if (end >= total) { break; }
+                    pos = end + 1;
+                    continue;
+                }
+                in_block = 1;
+                a = op + 2;
+            }
+            let cl = comment_find(ctx, line, a, b, "*/");
+            var closed = 0;
+            if (cl >= 0) { b = cl; closed = 1; }
+            while (a < b && (ar_byte(line, a) == 32 || ar_byte(line, a) == 9)) { a = a + 1; }
+            if (a < b && ar_byte(line, a) == 42) {
+                a = a + 1;
+                if (a < b && ar_byte(line, a) == 32) { a = a + 1; }
+            }
+            while (b > a && (ar_byte(line, b - 1) == 32 || ar_byte(line, b - 1) == 9)) { b = b - 1; }
+            out_add(mut out, "//");
+            if (a < b) {
+                out_add(mut out, " ");
+                var sub = buf_new(ctx);
+                var k = a;
+                while (k < b) {
+                    buf_putc(ctx, mut sub, ar_byte(line, k));
+                    k = k + 1;
+                }
+                out_handle(mut out, buf_finish(ctx, mut sub));
+            }
+            out_nl(mut out);
+            if (closed != 0) { in_block = 0; }
+        }
+        if (end >= total) { break; }
+        pos = end + 1;
+    }
+}
+
+fn emit_comment_chain(ctx: i64, out: mut owned_bytes, file: i64, at_line: i64) {
+    let n = d_count(ctx, H_NCOMMENTS);
+    var found = 0 - 1;
+    var i = 0;
+    while (i < n) {
+        if (cm_file(ctx, i) == file && cm_end(ctx, i) == at_line - 1) {
+            if (found < 0 || cm_start(ctx, i) < cm_start(ctx, found)) { found = i; }
+        }
+        i = i + 1;
+    }
+    if (found < 0) { return; }
+    emit_comment_chain_for(ctx, mut out, file, cm_start(ctx, found));
+    emit_comment_text(ctx, mut out, cm_text(ctx, found));
+}
+
+fn emit_comment_chain_for(ctx: i64, out: mut owned_bytes, file: i64, start_line: i64) {
+    let n = d_count(ctx, H_NCOMMENTS);
+    var found = 0 - 1;
+    var i = 0;
+    while (i < n) {
+        if (cm_file(ctx, i) == file && cm_end(ctx, i) == start_line - 1) {
+            if (found < 0 || cm_start(ctx, i) < cm_start(ctx, found)) { found = i; }
+        }
+        i = i + 1;
+    }
+    if (found < 0) { return; }
+    emit_comment_chain_for(ctx, mut out, file, cm_start(ctx, found));
+    emit_comment_text(ctx, mut out, cm_text(ctx, found));
+}
+
+fn emit_enum_consts(ctx: i64, out: mut owned_bytes) {
+    var any = 0;
+    var eid = 0;
+    while (eid < d_count(ctx, H_NENUMS)) {
+        if (nm_mark_get(ctx, H_ENUM_MARK, eid) != 0) {
+            let cs = en_cstart(ctx, eid);
+            let cc = en_ccount(ctx, eid);
+            if (cc > 0) {
+                if (any == 0) {
+                    out_add(mut out, "// C enum constants (enum types are represented by their integer type).\n");
+                    any = 1;
+                }
+                let names = mem_r64(ctx + H_EC_NAMES * 8);
+                let et = en_type(ctx, eid);
+                let zt = zint_name_h(ctx, et);
+                var j = 0;
+                while (j < cc) {
+                    let cid = cs + j;
+                    let cname = mem_r64(names + cid * 8);
+                    let val = ec_value(ctx, cid);
+                    let bits = int_bits(ctx, et);
+                    let uns = int_unsigned(ctx, et) != 0;
+                    var lit = 0;
+                    if (uns != 0) {
+                        lit = format_unsigned_width(ctx, val, bits);
+                        if (bits == 64 && val < 0) {
+                            // format_unsigned_width already appends u64 for high-bit u64
+                        }
+                    } else {
+                        lit = format_signed_width(ctx, val, bits);
+                    }
+                    var b = buf_new(ctx);
+                    buf_add(ctx, mut b, "pub const ");
+                    buf_add_handle(ctx, mut b, cname);
+                    buf_add(ctx, mut b, ": ");
+                    buf_add_handle(ctx, mut b, zt);
+                    buf_add(ctx, mut b, " = ");
+                    buf_add_handle(ctx, mut b, lit);
+                    buf_add(ctx, mut b, ";");
+                    out_handle(mut out, buf_finish(ctx, mut b));
+                    out_nl(mut out);
+                    j = j + 1;
+                }
+            }
+        }
+        eid = eid + 1;
+    }
+    if (any != 0) { out_nl(mut out); }
+}
+
+fn emit_structs(ctx: i64, out: mut owned_bytes) {
+    let rec_names = mem_r64(ctx + H_REC_NAMES * 8);
+    let fnames = mem_r64(ctx + H_FIELD_NAMES * 8);
+    var rid = 0;
+    while (rid < d_count(ctx, H_NRECORDS)) {
+        if (nm_mark_get(ctx, H_REC_MARK, rid) != 0) {
+            let name = mem_r64(rec_names + rid * 8);
+            let raw = rd_name(ctx, rid);
+            out_add(mut out, "// C struct ");
+            out_handle(mut out, raw);
+            out_add(mut out, " (layout checked against C on the selected target).\n");
+            out_add(mut out, "pub struct ");
+            out_handle(mut out, name);
+            out_add(mut out, " {\n");
+            let fs = rd_fstart(ctx, rid);
+            let fc = rd_fcount(ctx, rid);
+            var i = 0;
+            while (i < fc) {
+                let fid = fs + i;
+                let ft = zincar_type(ctx, fd_type(ctx, fid));
+                out_add(mut out, "    ");
+                out_handle(mut out, mem_r64(fnames + fid * 8));
+                out_add(mut out, ": ");
+                out_handle(mut out, ft);
+                out_add(mut out, ",\n");
+                i = i + 1;
+            }
+            out_add(mut out, "}\n\n");
+        }
+        rid = rid + 1;
+    }
+}
+
+fn emit_globals(ctx: i64, out: mut owned_bytes) {
+    let names = mem_r64(ctx + H_GLOB_NAMES * 8);
+    var any = 0;
+    var gid = 0;
+    while (gid < d_count(ctx, H_NGLOBALS)) {
+        if (nm_mark_get(ctx, H_GLOB_MARK, gid) != 0) {
+            let name = mem_r64(names + gid * 8);
+            let t = gl_type(ctx, gid);
+            let file = gl_file(ctx, gid);
+            let line = gl_line(ctx, gid);
+            let col = gl_col(ctx, gid);
+            if (ty_is_volatile(ctx, t) != 0) {
+                var b = buf_new(ctx);
+                buf_add(ctx, mut b, "volatile global variable '");
+                buf_add_handle(ctx, mut b, name);
+                buf_add(ctx, mut b, "' is not supported");
+                err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+            } else if (float_kind(ctx, t) != 0) {
+                var b = buf_new(ctx);
+                buf_add(ctx, mut b, "floating-point global variable '");
+                buf_add_handle(ctx, mut b, name);
+                buf_add(ctx, mut b, "' is not supported by Zincar (ordinary f32/f64 globals are unavailable)");
+                err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+            } else if (int_ok(ctx, t) == 0) {
+                var b = buf_new(ctx);
+                buf_add(ctx, mut b, "C global variable '");
+                buf_add_handle(ctx, mut b, name);
+                buf_add(ctx, mut b, "' is not a scalar supported by Zincar globals");
+                err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+            } else if (gl_initkind(ctx, gid) == 2) {
+                var b = buf_new(ctx);
+                buf_add(ctx, mut b, "global variable '");
+                buf_add_handle(ctx, mut b, name);
+                buf_add(ctx, mut b, "' initializer is not a compile-time integer constant");
+                err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+            } else {
+                let zt = zint_name_h(ctx, t);
+                var bits = 0;
+                if (gl_initkind(ctx, gid) == 1) { bits = gl_init(ctx, gid); }
+                let lit = format_int_lit(ctx, t, bits);
+                let flags = gl_flags(ctx, gid);
+                var b = buf_new(ctx);
+                if ((flags & GLF_STATIC) == 0) { buf_add(ctx, mut b, "pub "); }
+                buf_add(ctx, mut b, "var ");
+                buf_add_handle(ctx, mut b, name);
+                buf_add(ctx, mut b, ": ");
+                buf_add_handle(ctx, mut b, zt);
+                buf_add(ctx, mut b, " = ");
+                buf_add_handle(ctx, mut b, lit);
+                buf_add(ctx, mut b, ";");
+                out_handle(mut out, buf_finish(ctx, mut b));
+                out_nl(mut out);
+                any = 1;
+            }
+        }
+        gid = gid + 1;
+    }
+    if (any != 0) { out_nl(mut out); }
+}
+
+// --- helpers and functions ---
+
+fn emit_prelude(ctx: i64, out: mut owned_bytes) {
+    let flags = mem_r64(ctx + H_HELPERS * 8);
+    if (flags == 0) { return; }
+    out_add(mut out, "// ---------------------------------------------------------------------------\n");
+    out_add(mut out, "// C semantic helpers. Emitted only when the translation uses them.\n");
+    out_add(mut out, "// ---------------------------------------------------------------------------\n\n");
+    if ((flags & (1 << HI_ROTL32)) != 0) {
+        out_add(mut out, "fn rotl32(x: u32, r: i64) u32 {\n    let n = r & 31;\n    if (n == 0) { return x; }\n    return ((x << n) | (x >> (32 - n))).trunc_u32();\n}\n\n");
+    }
+    if ((flags & (1 << HI_ROTL64)) != 0) {
+        out_add(mut out, "fn rotl64(x: u64, r: i64) u64 {\n    let n = r & 63;\n    if (n == 0) { return x; }\n    return (x << n) | ushr64(x, 64 - n);\n}\n\n");
+    }
+    if ((flags & (1 << HI_BSWAP32)) != 0) {
+        out_add(mut out, "fn bswap32(x: u32) u32 {\n    let b0: u32 = (x & 255).trunc_u32();\n    let b1: u32 = ((x >> 8) & 255).trunc_u32();\n    let b2: u32 = ((x >> 16) & 255).trunc_u32();\n    let b3: u32 = ((x >> 24) & 255).trunc_u32();\n    return ((b0 << 24) | (b1 << 16) | (b2 << 8) | b3).trunc_u32();\n}\n\n");
+    }
+    if ((flags & (1 << HI_BSWAP64)) != 0) {
+        out_add(mut out, "fn bswap64(x: u64) u64 {\n    let b0: u64 = x & 255;\n    let b1: u64 = (x >> 8) & 255;\n    let b2: u64 = (x >> 16) & 255;\n    let b3: u64 = (x >> 24) & 255;\n    let b4: u64 = (x >> 32) & 255;\n    let b5: u64 = (x >> 40) & 255;\n    let b6: u64 = (x >> 48) & 255;\n    let b7: u64 = (x >> 56) & 255;\n    return (b0 << 56) | (b1 << 48) | (b2 << 40) | (b3 << 32) | (b4 << 24) | (b5 << 16) | (b6 << 8) | b7;\n}\n\n");
+    }
+    if ((flags & (1 << HI_MEMCPY)) != 0) {
+        out_add(mut out, "fn memcpy(dst: *u8, src: *u8, n: i64) *u8 {\n    var i = 0;\n    while (i < n) {\n        dst[i] = src[i];\n        i = i + 1;\n    }\n    return dst;\n}\n\n");
+    }
+    if ((flags & (1 << HI_MEMSET)) != 0) {
+        out_add(mut out, "fn memset(dst: *u8, c: i64, n: i64) *u8 {\n    var i = 0;\n    while (i < n) {\n        dst[i] = c.trunc_u8();\n        i = i + 1;\n    }\n    return dst;\n}\n\n");
+    }
+    if ((flags & (1 << HI_MEMCMP)) != 0) {
+        out_add(mut out, "fn memcmp(a: *u8, b: *u8, n: i64) i32 {\n    var i = 0;\n    while (i < n) {\n        let x = a[i];\n        let y = b[i];\n        if (x != y) { return (x - y).trunc_i32(); }\n        i = i + 1;\n    }\n    return 0;\n}\n\n");
+    }
+}
+
+fn emit_function(ctx: i64, fid: i64, out: mut owned_bytes) {
+    let fname = fn_name(ctx, fid);
+    let ff = fn_flags(ctx, fid);
+    let file = fn_file(ctx, fid);
+    let line = fn_line(ctx, fid);
+    let col = fn_col(ctx, fid);
+    mem_w64(ctx + H_CUR_FID * 8, fid);
+    mem_w64(ctx + H_CUR_RET * 8, fn_ret(ctx, fid));
+    if ((ff & FNF_VARIADIC) != 0) {
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, "variadic function '");
+        buf_add_handle(ctx, mut b, fname);
+        buf_add(ctx, mut b, "' is not supported");
+        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        return;
+    }
+    if ((ff & FNF_STRICT_FP) != 0) {
+        err_lit(ctx, file, line, col,
+                "floating-point environment, rounding-mode, contraction or fast-math options are not supported by the Zincar translator");
+        return;
+    }
+    let entry_names = mem_r64(ctx + H_FUNC_NAMES * 8);
+    let pub_name = mem_r64(entry_names + fid * 8);
+    let entry = nm_mark_get(ctx, H_FUNC_ENTRY, fid);
+    let ret_t = fn_ret(ctx, fid);
+    if (entry != 0 && ar_eq_lit(fname, "main") != 0) {
+        if (float_kind(ctx, ret_t) != 0) {
+            err_lit(ctx, file, line, col, "C main entry point cannot return a floating-point value in Zincar");
+        }
+    }
+    if (nm_lval_setup(ctx, fid) != 0) { return; }
+    let is_void = ty_is_void(ctx, ret_t) != 0;
+    var ret_zt = 0;
+    if (is_void == 0) {
+        if (ty_is_record(ctx, ret_t) != 0) {
+            err_lit(ctx, file, line, col, "returning a record by value is not supported in v0.1");
+        } else if (check_value_type(ctx, ret_t, file, line, col, "return") == 0) {
+            return;
+        } else {
+            ret_zt = zincar_type(ctx, ret_t);
+        }
+    }
+    emit_comment_chain(ctx, mut out, file, line);
+    if (entry != 0) { out_add(mut out, "pub "); }
+    out_add(mut out, "fn ");
+    out_handle(mut out, pub_name);
+    out_add(mut out, "(");
+    let ps = fn_pstart(ctx, fid);
+    let pc = fn_pcount(ctx, fid);
+    var i = 0;
+    while (i < pc) {
+        let vid = pm_var(ctx, ps + i);
+        let pt = pm_type(ctx, ps + i);
+        let pz = zincar_type(ctx, pt);
+        if (i != 0) { out_add(mut out, ", "); }
+        out_handle(mut out, lv_get(ctx, vid, LV_SIG));
+        out_add(mut out, ": ");
+        out_handle(mut out, pz);
+        i = i + 1;
+    }
+    out_add(mut out, ")");
+    if (is_void == 0) {
+        out_add(mut out, " ");
+        out_handle(mut out, ret_zt);
+    }
+    out_add(mut out, " {\n");
+    i = 0;
+    while (i < pc) {
+        let vid = pm_var(ctx, ps + i);
+        let flags = lv_get(ctx, vid, LV_FLAGS);
+        if ((flags & LVF_COPY) != 0) {
+            let pt = pm_type(ctx, ps + i);
+            let pz = zincar_type(ctx, pt);
+            let sig = lv_get(ctx, vid, LV_SIG);
+            let nm = lv_get(ctx, vid, LV_NAME);
+            if ((flags & LVF_ADDR) != 0) {
+                var size = ty_size(ctx, pt);
+                if (size <= 0) { size = 8; }
+                emit_line(ctx, mut out, 1, code_alloc_decl(ctx, nm, pz, size));
+                emit_line(ctx, mut out, 1, code_index_assign(ctx, nm, 0, sig));
+            } else {
+                emit_line(ctx, mut out, 1, code_var_decl(ctx, nm, pz, sig));
+            }
+        }
+        i = i + 1;
+    }
+    let body = fn_body(ctx, fid);
+    if (body >= 0) {
+        if (nd_kind(ctx, body) == NK_COMPOUND) {
+            var c = nd_list(ctx, body);
+            while (c >= 0) {
+                emit_stmt(ctx, c, 1, mut out);
+                c = nd_next(ctx, c);
+            }
+        } else {
+            emit_stmt(ctx, body, 1, mut out);
+        }
+    }
+    out_add(mut out, "}\n\n");
+}
+
+fn emit_program_body(ctx: i64, out: mut owned_bytes) {
+    emit_enum_consts(ctx, mut out);
+    emit_structs(ctx, mut out);
+    emit_globals(ctx, mut out);
+    var fid = 0;
+    while (fid < d_count(ctx, H_NFUNCS)) {
+        if (nm_mark_get(ctx, H_FUNC_MARK, fid) != 0) {
+            emit_function(ctx, fid, mut out);
+        }
+        fid = fid + 1;
+    }
+}
+
+fn append_view(out: mut owned_bytes, data: scoped []u8) i64 {
+    return bytes_append(out, data);
+}
+
+fn emit_header(ctx: i64, out: mut owned_bytes, module: str, license_path: str) i64 {
+    let lic = file_open_read(license_path);
+    out_add(mut out, "// Generated by Zincar Translate (Zincar translator, neutral dump schema 1).\n");
+    out_add(mut out, "// Source semantics: target C ABI layout, two's-complement wraparound for\n");
+    out_add(mut out, "// defined C operations; signed overflow and other C UB inherit no new guarantee.\n");
+    if (license_path != 0) {
+        if (file_status(lic) < 0) {
+            err_noloc_lit(ctx, "cannot read license file");
+            return 0 - 1;
+        }
+        out_add(mut out, "//\n// Upstream license notice (preserved verbatim below):\n");
+        var chunk: [2048]u8 = [];
+        var linebuf = buf_new(ctx);
+        while (true) {
+            let n = file_read(lic, view_mut(chunk));
+            if (n < 0) {
+                err_noloc_lit(ctx, "cannot read license file");
+                return 0 - 1;
+            }
+            if (n == 0) { break; }
+            var i = 0;
+            while (i < n) {
+                let b = chunk[i];
+                if (b == 10) {
+                    out_add(mut out, "// ");
+                    out_handle(mut out, buf_finish(ctx, mut linebuf));
+                    out_nl(mut out);
+                    linebuf = buf_new(ctx);
+                } else if (b != 13) {
+                    buf_putc(ctx, mut linebuf, b);
+                }
+                i = i + 1;
+            }
+        }
+        if (ar_len(buf_finish(ctx, mut linebuf)) > 0) {
+            out_add(mut out, "// ");
+            out_handle(mut out, buf_finish(ctx, mut linebuf));
+            out_nl(mut out);
+        }
+    }
+    out_add(mut out, "\nunsafe module ");
+    out_add(mut out, module);
+    out_add(mut out, ";\n\n");
+    return 0;
+}
+
+fn write_output_file(path: str, data: scoped []u8) i64 {
+    let f = file_open_truncate(path, 420);
+    if (file_status(f) < 0) { return 0 - 1; }
+    let w = file_write_all(f, data);
+    if (w < 0) { return w; }
+    let c = file_close_checked(f);
+    if (c < 0) { return c; }
+    return 0;
+}

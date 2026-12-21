@@ -1,0 +1,224 @@
+// mem.zcr — the only file with raw memory access.
+//
+// The translator uses process-lifetime arena memory for its parsed tables,
+// string pool, and intermediate expression strings. All raw builtins
+// (sys_mem_alloc/sys_mem_free/get8/put8/get64/put64) are confined to the small
+// functions in this file. Every address passed across this boundary designates
+// arena-owned storage with a process lifetime; bounds are maintained by the
+// arena allocator and by the callers' table indices.
+//
+// String handle layout: [len: i64][bytes...][NUL]. Handle 0 is the empty
+// sentinel accepted by ar_str/ar_len/ar_byte; the parser also allocates a real
+// handle for the empty string where a distinct value is needed.
+
+include "../../rt/zcr.zcr";
+
+const AR_DATA_ADJUST = 64;
+const AR_CAP_FIELD = 0;      // relative to the hidden block: capacity
+const AR_USED_FIELD = 8;     // relative to the hidden block: used bytes
+const AR_ERR_FIELD = 16;     // relative to the hidden block: sticky error
+
+fn mem_alloc(n: i64) i64 {
+    var p = 0;
+    unsafe { p = sys_mem_alloc(n); }
+    return p;
+}
+
+fn mem_free(p: i64, n: i64) i64 {
+    var r = 0;
+    unsafe { r = sys_mem_free(p, n); }
+    return r;
+}
+
+fn mem_r8(addr: i64) i64 {
+    var v = 0;
+    unsafe { v = get8(addr); }
+    return v;
+}
+
+fn mem_w8(addr: i64, v: i64) {
+    unsafe { put8(addr, v); }
+}
+
+fn mem_r64(addr: i64) i64 {
+    var v = 0;
+    unsafe { v = get64(addr); }
+    return v;
+}
+
+fn mem_w64(addr: i64, v: i64) {
+    unsafe { put64(addr, v); }
+}
+
+fn mem_copy(dst: i64, src: i64, n: i64) {
+    if (n > 0) {
+        unsafe { zcr_memcpy(dst, src, n); }
+    }
+}
+
+// Allocate a process-lifetime arena with data capacity cap. Returns the data
+// base address (0 on failure).
+fn ar_new(cap: i64) i64 {
+    if (cap <= 0) { return 0; }
+    let block = mem_alloc(cap + AR_DATA_ADJUST);
+    if (block <= 0) { return 0; }
+    mem_w64(block + AR_CAP_FIELD, cap);
+    mem_w64(block + AR_USED_FIELD, 0);
+    mem_w64(block + AR_ERR_FIELD, 0);
+    return block + AR_DATA_ADJUST;
+}
+
+fn ar_ok(a: i64) i64 {
+    if (a == 0) { return 0; }
+    return mem_r64(a - AR_DATA_ADJUST + AR_ERR_FIELD) == 0;
+}
+
+fn ar_used(a: i64) i64 {
+    if (a == 0) { return 0; }
+    return mem_r64(a - AR_DATA_ADJUST + AR_USED_FIELD);
+}
+
+// Bump-allocate n bytes aligned to 8. Returns 0 and latches the arena error on
+// exhaustion or a negative request.
+fn ar_alloc(a: i64, n: i64) i64 {
+    if (a == 0 || n < 0) { return 0; }
+    let need = (n + 7) & (0 - 8);
+    let block = a - AR_DATA_ADJUST;
+    let cap = mem_r64(block + AR_CAP_FIELD);
+    let used = mem_r64(block + AR_USED_FIELD);
+    if (need > cap - used) {
+        mem_w64(block + AR_ERR_FIELD, 1);
+        return 0;
+    }
+    mem_w64(block + AR_USED_FIELD, used + need);
+    return a + used;
+}
+
+// Copy n raw bytes into a new string handle [len][bytes][NUL].
+fn ar_store_bytes(a: i64, src: i64, n: i64) i64 {
+    if (n < 0) { return 0; }
+    let h = ar_alloc(a, 8 + n + 1);
+    if (h == 0) { return 0; }
+    mem_w64(h, n);
+    mem_copy(h + 8, src, n);
+    mem_w8(h + 8 + n, 0);
+    return h;
+}
+
+// Copy a scoped byte view into a new string handle.
+fn ar_from_lit(a: i64, s: str) i64 {
+    let n = len(s);
+    let h = ar_alloc(a, 8 + n + 1);
+    if (h == 0) { return 0; }
+    mem_w64(h, n);
+    var i = 0;
+    while (i < n) {
+        mem_w8(h + 8 + i, mstr_byte(s, i));
+        i = i + 1;
+    }
+    mem_w8(h + 8 + n, 0);
+    return h;
+}
+
+fn ar_from_str(a: i64, s: str) i64 {
+    let n = len(s);
+    let h = ar_alloc(a, 8 + n + 1);
+    if (h == 0) { return 0; }
+    mem_w64(h, n);
+    var i = 0;
+    while (i < n) {
+        mem_w8(h + 8 + i, mstr_byte(s, i));
+        i = i + 1;
+    }
+    mem_w8(h + 8 + n, 0);
+    return h;
+}
+
+fn ar_eq_str(h: i64, s: str) i64 {
+    return ar_str(h) == s;
+}
+
+fn ar_len(h: i64) i64 {
+    if (h == 0) { return 0; }
+    return mem_r64(h);
+}
+
+fn ar_byte(h: i64, i: i64) i64 {
+    if (h == 0) { return 0; }
+    return mem_r8(h + 8 + i);
+}
+
+// NUL-terminated view of a handle's bytes (0 for the empty sentinel).
+fn ar_str(h: i64) str {
+    if (h == 0) { return 0; }
+    var s: str = 0;
+    unsafe { s = h + 8; }
+    return s;
+}
+
+fn ar_eq(h1: i64, h2: i64) i64 {
+    if (h1 == h2) { return 1; }
+    let n1 = ar_len(h1);
+    if (n1 != ar_len(h2)) { return 0; }
+    var i = 0;
+    while (i < n1) {
+        if (ar_byte(h1, i) != ar_byte(h2, i)) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn ar_cmp(h1: i64, h2: i64) i64 {
+    let n1 = ar_len(h1);
+    let n2 = ar_len(h2);
+    var n = n1;
+    if (n2 < n) { n = n2; }
+    var i = 0;
+    while (i < n) {
+        let a = ar_byte(h1, i);
+        let b = ar_byte(h2, i);
+        if (a < b) { return 0 - 1; }
+        if (a > b) { return 1; }
+        i = i + 1;
+    }
+    if (n1 < n2) { return 0 - 1; }
+    if (n1 > n2) { return 1; }
+    return 0;
+}
+
+fn mstr_byte(s: str, i: i64) i64 {
+    if (s == 0) { return 0; }
+    var v = 0;
+    unsafe { v = s[i]; }
+    return v;
+}
+
+fn ar_eq_lit(h: i64, s: str) i64 {
+    let n = len(s);
+    if (n != ar_len(h)) { return 0; }
+    var i = 0;
+    while (i < n) {
+        let c = mstr_byte(s, i);
+        if (ar_byte(h, i) != c) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn ar_cmp_lit(h: i64, s: str) i64 {
+    let n2 = len(s);
+    let n1 = ar_len(h);
+    var n = n1;
+    if (n2 < n) { n = n2; }
+    var i = 0;
+    while (i < n) {
+        let a = ar_byte(h, i);
+        let c = mstr_byte(s, i);
+        if (a < c) { return 0 - 1; }
+        if (a > c) { return 1; }
+        i = i + 1;
+    }
+    if (n1 < n2) { return 0 - 1; }
+    if (n1 > n2) { return 1; }
+    return 0;
+}

@@ -1,0 +1,805 @@
+// names.zcr — reachability selection, deterministic name assignment, local
+// variable preparation, and layout validation triggers.
+
+const H_REC_MARK = 65;
+const H_FUNC_MARK = 66;
+const H_FUNC_ENTRY = 67;
+const H_ENUM_MARK = 68;
+const H_GLOB_MARK = 69;
+const H_LVAR_BASE = 70;
+const H_LVAR_CAP = 71;
+const H_LOCAL_NAMES = 72;
+const H_LOCAL_CAP = 73;
+const H_LOCAL_COUNT = 74;
+const H_TEMP_COUNTER = 75;
+const H_QUEUE = 76;
+const H_QHEAD = 77;
+const H_QTAIL = 78;
+
+const VAR_W = 6;
+const LV_NAME = 0;
+const LV_SIG = 1;
+const LV_TYPE = 2;
+const LV_FLAGS = 3;
+const LVF_STRUCT = 1;
+const LVF_ARRAY = 2;
+const LVF_ADDR = 4;
+const LVF_PARAM = 8;
+const LVF_COPY = 16;
+const LVF_MOD = 32;
+const LVF_STATIC = 64;
+const LVF_EXTERN = 128;
+
+const CAND_W = 7;
+const CD_KIND = 0;
+const CD_ID = 1;
+const CD_ORIG = 2;
+const CD_FILE = 3;
+const CD_LINE = 4;
+const CD_COL = 5;
+const CD_SEQ = 6;
+
+fn lv_get(ctx: i64, vid: i64, field: i64) i64 {
+    let base = mem_r64(ctx + H_LVAR_BASE * 8);
+    return mem_r64(base + (vid * VAR_W + field) * 8);
+}
+
+fn lv_set(ctx: i64, vid: i64, field: i64, v: i64) {
+    let base = mem_r64(ctx + H_LVAR_BASE * 8);
+    mem_w64(base + (vid * VAR_W + field) * 8, v);
+}
+
+fn lv_or(ctx: i64, vid: i64, bit: i64) {
+    if (vid < 0) { return; }
+    lv_set(ctx, vid, LV_FLAGS, lv_get(ctx, vid, LV_FLAGS) | bit);
+}
+
+fn nm_mark_get(ctx: i64, slot: i64, id: i64) i64 {
+    let base = mem_r64(ctx + slot * 8);
+    return mem_r64(base + id * 8);
+}
+
+fn nm_mark_set(ctx: i64, slot: i64, id: i64) {
+    let base = mem_r64(ctx + slot * 8);
+    mem_w64(base + id * 8, 1);
+}
+
+fn nm_reserved(h: i64) i64 {
+    if (h == 0) { return 0; }
+    let s = ar_str(h);
+    if (s == "fn" || s == "let" || s == "var" || s == "if" || s == "else") { return 1; }
+    if (s == "while" || s == "for" || s == "switch" || s == "case" || s == "default") { return 1; }
+    if (s == "return" || s == "break" || s == "continue" || s == "const") { return 1; }
+    if (s == "true" || s == "false" || s == "sizeof" || s == "unsafe") { return 1; }
+    if (s == "struct" || s == "enum" || s == "match" || s == "in" || s == "module") { return 1; }
+    if (s == "import" || s == "pub" || s == "use" || s == "self" || s == "mut") { return 1; }
+    if (s == "as" || s == "std") { return 1; }
+    if (s == "alloc" || s == "len" || s == "ptr") { return 1; }
+    if (s == "get8" || s == "get64" || s == "put8" || s == "put64" || s == "panic") { return 1; }
+    if (s == "slice_copy" || s == "slice_overlaps" || s == "view_mut" || s == "read_view" || s == "write_view") { return 1; }
+    if (s == "ushr64" || s == "udiv64" || s == "urem64") { return 1; }
+    if (s == "sys_read" || s == "sys_write" || s == "sys_open" || s == "sys_close" || s == "sys_exit") { return 1; }
+    if (s == "sys_fork" || s == "sys_execve" || s == "sys_wait4" || s == "sys_pipe" || s == "sys_dup2") { return 1; }
+    if (s == "sys_getpid" || s == "sys_mkdir" || s == "sys_unlink" || s == "sys_chmod" || s == "sys_access") { return 1; }
+    if (s == "sys_chdir" || s == "sys_stat" || s == "sys_getdents" || s == "sys_getcwd" || s == "sys_create") { return 1; }
+    if (s == "sys_rename" || s == "sys_mem_alloc" || s == "sys_mem_free" || s == "sys_lock_open") { return 1; }
+    if (s == "sys_monotonic_ns" || s == "sys_open_append" || s == "sys_sleep_ms" || s == "sys_open_dir") { return 1; }
+    if (s == "sys_realtime" || s == "sys_set_cloexec" || s == "sys_create_exclusive") { return 1; }
+    if (s == "sys_local_tcp_open" || s == "sys_local_tcp_step") { return 1; }
+    if (s == "i8" || s == "i16" || s == "i32" || s == "i64") { return 1; }
+    if (s == "u8" || s == "u16" || s == "u32" || s == "u64") { return 1; }
+    if (s == "bool" || s == "str" || s == "f32" || s == "f64") { return 1; }
+    if (s == "f32_from_bits" || s == "f32_to_bits" || s == "f32_from_i64" || s == "i64_from_f32") { return 1; }
+    if (s == "f32_from_f64" || s == "f64_from_bits" || s == "f64_to_bits" || s == "f64_from_i64") { return 1; }
+    if (s == "i64_from_f64" || s == "f64_from_f32") { return 1; }
+    if (s == "rotl32" || s == "rotl64" || s == "bswap32" || s == "bswap64") { return 1; }
+    if (s == "memcpy" || s == "memset" || s == "memcmp") { return 1; }
+    if (s == "u64_to_f32" || s == "u64_to_f64" || s == "u64_from_f32" || s == "u64_from_f64") { return 1; }
+    return 0;
+}
+
+fn nm_top_has(ctx: i64, h: i64) i64 {
+    let base = mem_r64(ctx + H_TOP_NAMES * 8);
+    let n = mem_r64(ctx + H_TOP_COUNT * 8);
+    var i = 0;
+    while (i < n) {
+        if (ar_eq(mem_r64(base + i * 8), h) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn nm_top_add(ctx: i64, h: i64) {
+    let base = mem_r64(ctx + H_TOP_NAMES * 8);
+    let n = mem_r64(ctx + H_TOP_COUNT * 8);
+    let cap = mem_r64(ctx + H_TOP_CAP * 8);
+    if (n >= cap) { return; }
+    mem_w64(base + n * 8, h);
+    mem_w64(ctx + H_TOP_COUNT * 8, n + 1);
+}
+
+fn nm_local_has(ctx: i64, h: i64) i64 {
+    let base = mem_r64(ctx + H_LOCAL_NAMES * 8);
+    let n = mem_r64(ctx + H_LOCAL_COUNT * 8);
+    var i = 0;
+    while (i < n) {
+        if (ar_eq(mem_r64(base + i * 8), h) != 0) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn nm_local_add(ctx: i64, h: i64) {
+    let base = mem_r64(ctx + H_LOCAL_NAMES * 8);
+    let n = mem_r64(ctx + H_LOCAL_COUNT * 8);
+    let cap = mem_r64(ctx + H_LOCAL_CAP * 8);
+    if (n >= cap) { return; }
+    mem_w64(base + n * 8, h);
+    mem_w64(ctx + H_LOCAL_COUNT * 8, n + 1);
+}
+
+fn nm_taken(ctx: i64, h: i64) i64 {
+    if (nm_reserved(h) != 0) { return 1; }
+    return nm_top_has(ctx, h);
+}
+
+fn nm_ident_char(c: i64) i64 {
+    if (c >= 48 && c <= 57) { return 1; }
+    if (c >= 65 && c <= 90) { return 1; }
+    if (c >= 97 && c <= 122) { return 1; }
+    if (c == 95) { return 1; }
+    return 0;
+}
+
+fn nm_sanitize(ctx: i64, orig: i64, fallback: str) i64 {
+    let n = ar_len(orig);
+    var b = buf_new(ctx);
+    if (n == 0) {
+        buf_add(ctx, mut b, fallback);
+    } else {
+        let s = ar_str(orig);
+        let c0 = mstr_byte(s, 0);
+        if (c0 >= 48 && c0 <= 57) { buf_putc(ctx, mut b, 95); }
+        var i = 0;
+        while (i < n) {
+            var c = mstr_byte(s, i);
+            if (nm_ident_char(c) == 0) { c = 95; }
+            buf_putc(ctx, mut b, c);
+            i = i + 1;
+        }
+    }
+    return buf_finish(ctx, mut b);
+}
+
+fn nm_append_suffix(ctx: i64, base: i64, suffix: str, k: i64) i64 {
+    var b = buf_new(ctx);
+    buf_add_handle(ctx, mut b, base);
+    buf_add(ctx, mut b, suffix);
+    if (k >= 2) { buf_add_i64(ctx, mut b, k); }
+    return buf_finish(ctx, mut b);
+}
+
+fn nm_unique_top(ctx: i64, base: i64) i64 {
+    var name = base;
+    if (nm_taken(ctx, name) == 0) {
+        nm_top_add(ctx, name);
+        return name;
+    }
+    name = nm_append_suffix(ctx, base, "_c", 0);
+    var k = 2;
+    while (nm_taken(ctx, name) != 0) {
+        name = nm_append_suffix(ctx, base, "_c", k);
+        k = k + 1;
+    }
+    nm_top_add(ctx, name);
+    return name;
+}
+
+fn nm_unique_local(ctx: i64, base: i64) i64 {
+    var name = base;
+    var taken = 0;
+    if (nm_reserved(name) != 0 || nm_top_has(ctx, name) != 0 || nm_local_has(ctx, name) != 0) { taken = 1; }
+    if (taken == 0) {
+        nm_local_add(ctx, name);
+        return name;
+    }
+    name = nm_append_suffix(ctx, base, "_v", 0);
+    var k = 2;
+    while (nm_reserved(name) != 0 || nm_top_has(ctx, name) != 0 || nm_local_has(ctx, name) != 0) {
+        name = nm_append_suffix(ctx, base, "_v", k);
+        k = k + 1;
+    }
+    nm_local_add(ctx, name);
+    return name;
+}
+
+fn nm_fresh(ctx: i64, stem: str) i64 {
+    while (true) {
+        var idx = mem_r64(ctx + H_TEMP_COUNTER * 8);
+        mem_w64(ctx + H_TEMP_COUNTER * 8, idx + 1);
+        var b = buf_new(ctx);
+        buf_add(ctx, mut b, stem);
+        buf_add_i64(ctx, mut b, idx);
+        let h = buf_finish(ctx, mut b);
+        if (nm_reserved(h) == 0 && nm_top_has(ctx, h) == 0 && nm_local_has(ctx, h) == 0) {
+            nm_local_add(ctx, h);
+            return h;
+        }
+    }
+    return 0;
+}
+
+fn names_setup(ctx: i64) {
+    let nfiles = d_count(ctx, H_NFILES);
+    let ntypes = d_count(ctx, H_NTYPES);
+    let nrec = d_count(ctx, H_NRECORDS);
+    let nfields = d_count(ctx, H_NFIELDS);
+    let nenum = d_count(ctx, H_NENUMS);
+    let neconst = d_count(ctx, H_NENUMCONSTS);
+    let nfuncs = d_count(ctx, H_NFUNCS);
+    let nparams = d_count(ctx, H_NPARAMS);
+    let nglob = d_count(ctx, H_NGLOBALS);
+    let nnodes = d_count(ctx, H_NNODES);
+    mem_w64(ctx + H_REC_NAMES * 8, ar_alloc(ctx, (nrec + 1) * 8));
+    mem_w64(ctx + H_FUNC_NAMES * 8, ar_alloc(ctx, (nfuncs + 1) * 8));
+    mem_w64(ctx + H_GLOB_NAMES * 8, ar_alloc(ctx, (nglob + 1) * 8));
+    mem_w64(ctx + H_EC_NAMES * 8, ar_alloc(ctx, (neconst + 1) * 8));
+    mem_w64(ctx + H_FIELD_NAMES * 8, ar_alloc(ctx, (nfields + 1) * 8));
+    mem_w64(ctx + H_REC_MARK * 8, ar_alloc(ctx, (nrec + 1) * 8));
+    mem_w64(ctx + H_FUNC_MARK * 8, ar_alloc(ctx, (nfuncs + 1) * 8));
+    mem_w64(ctx + H_FUNC_ENTRY * 8, ar_alloc(ctx, (nfuncs + 1) * 8));
+    mem_w64(ctx + H_ENUM_MARK * 8, ar_alloc(ctx, (nenum + 1) * 8));
+    mem_w64(ctx + H_GLOB_MARK * 8, ar_alloc(ctx, (nglob + 1) * 8));
+    let topcap = nrec + neconst + nglob + nfuncs + 32;
+    mem_w64(ctx + H_TOP_NAMES * 8, ar_alloc(ctx, topcap * 8));
+    mem_w64(ctx + H_TOP_CAP * 8, topcap);
+    mem_w64(ctx + H_TOP_COUNT * 8, 0);
+    let localcap = nparams + nnodes + 64;
+    mem_w64(ctx + H_LOCAL_NAMES * 8, ar_alloc(ctx, localcap * 8));
+    mem_w64(ctx + H_LOCAL_CAP * 8, localcap);
+    mem_w64(ctx + H_LOCAL_COUNT * 8, 0);
+    let varcap = nparams + nnodes + 64;
+    mem_w64(ctx + H_LVAR_BASE * 8, ar_alloc(ctx, varcap * VAR_W * 8));
+    mem_w64(ctx + H_LVAR_CAP * 8, varcap);
+    mem_w64(ctx + H_QUEUE * 8, ar_alloc(ctx, (nfuncs + 1) * 8));
+}
+
+fn nm_type_deps(ctx: i64, t: i64) {
+    let k = ty_kind(ctx, t);
+    if (k == TK_PTR || k == TK_ARRAY) {
+        nm_type_deps(ctx, ty_elem(ctx, t));
+        return;
+    }
+    if (k == TK_ENUM) {
+        let eid = ty_ref(ctx, t);
+        if (eid >= 0 && eid < d_count(ctx, H_NENUMS)) { nm_mark_set(ctx, H_ENUM_MARK, eid); }
+        return;
+    }
+    if (k == TK_RECORD) {
+        let rid = ty_ref(ctx, t);
+        if (rid < 0 || rid >= d_count(ctx, H_NRECORDS)) { return; }
+        if (nm_mark_get(ctx, H_REC_MARK, rid) != 0) { return; }
+        nm_mark_set(ctx, H_REC_MARK, rid);
+        let fs = rd_fstart(ctx, rid);
+        let fc = rd_fcount(ctx, rid);
+        var i = 0;
+        while (i < fc) {
+            nm_type_deps(ctx, fd_type(ctx, fs + i));
+            i = i + 1;
+        }
+    }
+}
+
+fn nm_queue_func(ctx: i64, fid: i64) {
+    if (fid < 0 || fid >= d_count(ctx, H_NFUNCS)) { return; }
+    if (nm_mark_get(ctx, H_FUNC_MARK, fid) != 0) { return; }
+    nm_mark_set(ctx, H_FUNC_MARK, fid);
+    let q = mem_r64(ctx + H_QUEUE * 8);
+    let tail = mem_r64(ctx + H_QTAIL * 8);
+    mem_w64(q + tail * 8, fid);
+    mem_w64(ctx + H_QTAIL * 8, tail + 1);
+}
+
+fn nm_strip_implicit(ctx: i64, nid: i64) i64 {
+    var n = nid;
+    while (n >= 0) {
+        let k = nd_kind(ctx, n);
+        if (k == NK_PAREN || k == NK_CONSTANT_EXPR || k == NK_EXPR_CLEANUPS || k == NK_FULL_EXPR) {
+            n = nd_a(ctx, n);
+            continue;
+        }
+        if (k == NK_CAST && (nd_flags(ctx, n) & NF_EXPLICIT_CAST) == 0) {
+            n = nd_a(ctx, n);
+            continue;
+        }
+        break;
+    }
+    return n;
+}
+
+fn nm_walk(ctx: i64, nid: i64, mode: i64) {
+    if (nid < 0) { return; }
+    let k = nd_kind(ctx, nid);
+    if (mode == 1) {
+        nm_type_deps(ctx, nd_type(ctx, nid));
+        if (k == NK_VAR_REF) {
+            if (nd_b(ctx, nid) == 1 && nd_a(ctx, nid) >= 0 &&
+                nd_a(ctx, nid) < d_count(ctx, H_NGLOBALS)) {
+                nm_mark_set(ctx, H_GLOB_MARK, nd_a(ctx, nid));
+            }
+        } else if (k == NK_FUNC_REF) {
+            let fid = nd_a(ctx, nid);
+            if (fid >= 0 && fid < d_count(ctx, H_NFUNCS) &&
+                (fn_flags(ctx, fid) & FNF_BODY) != 0) {
+                nm_queue_func(ctx, fid);
+            }
+        } else if (k == NK_ENUM_REF) {
+            let eid = nd_a(ctx, nid);
+            if (eid >= 0 && eid < d_count(ctx, H_NENUMS)) { nm_mark_set(ctx, H_ENUM_MARK, eid); }
+        }
+    } else if (mode == 2) {
+        if (k == NK_UNARY) {
+            let op = nd_e(ctx, nid);
+            let sub = nm_strip_implicit(ctx, nd_a(ctx, nid));
+            if (op == UO_ADDR && sub >= 0 && nd_kind(ctx, sub) == NK_VAR_REF &&
+                nd_b(ctx, sub) == 0 && nd_a(ctx, sub) >= 0) {
+                lv_or(ctx, nd_a(ctx, sub), LVF_ADDR);
+            }
+            if ((op == UO_PREINC || op == UO_PREDEC || op == UO_POSTINC || op == UO_POSTDEC) &&
+                sub >= 0 && nd_kind(ctx, sub) == NK_VAR_REF && nd_b(ctx, sub) == 0 &&
+                nd_a(ctx, sub) >= 0) {
+                let vid = nd_a(ctx, sub);
+                if ((lv_get(ctx, vid, LV_FLAGS) & LVF_PARAM) != 0) { lv_or(ctx, vid, LVF_MOD); }
+            }
+        } else if (k == NK_BINARY && nd_e(ctx, nid) >= BO_ASSIGN && nd_e(ctx, nid) <= BO_SHR_ASSIGN) {
+            let lhs = nm_strip_implicit(ctx, nd_a(ctx, nid));
+            if (lhs >= 0 && nd_kind(ctx, lhs) == NK_VAR_REF && nd_b(ctx, lhs) == 0 &&
+                nd_a(ctx, lhs) >= 0) {
+                let vid = nd_a(ctx, lhs);
+                if ((lv_get(ctx, vid, LV_FLAGS) & LVF_PARAM) != 0) { lv_or(ctx, vid, LVF_MOD); }
+            }
+        }
+    }
+
+    if (k == NK_COMPOUND || k == NK_DECL || k == NK_INIT_LIST || k == NK_ASM) {
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            nm_walk(ctx, c, mode);
+            c = nd_next(ctx, c);
+        }
+        return;
+    }
+    if (k == NK_CALL) {
+        nm_walk(ctx, nd_a(ctx, nid), mode);
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            nm_walk(ctx, c, mode);
+            c = nd_next(ctx, c);
+        }
+        return;
+    }
+    if (k == NK_VAR || k == NK_RETURN || k == NK_LABEL || k == NK_ATTRIBUTED ||
+        k == NK_STMT_EXPR || k == NK_PAREN || k == NK_CONSTANT_EXPR ||
+        k == NK_EXPR_CLEANUPS || k == NK_FULL_EXPR || k == NK_UNARY ||
+        k == NK_CAST || k == NK_COMPOUND_LITERAL || k == NK_MEMBER) {
+        nm_walk(ctx, nd_a(ctx, nid), mode);
+        return;
+    }
+    if (k == NK_IF || k == NK_CONDITIONAL || k == NK_CASE) {
+        nm_walk(ctx, nd_a(ctx, nid), mode);
+        nm_walk(ctx, nd_b(ctx, nid), mode);
+        nm_walk(ctx, nd_c(ctx, nid), mode);
+        return;
+    }
+    if (k == NK_WHILE || k == NK_DO || k == NK_SWITCH || k == NK_BINARY ||
+        k == NK_ARRAY_SUBSCRIPT) {
+        nm_walk(ctx, nd_a(ctx, nid), mode);
+        nm_walk(ctx, nd_b(ctx, nid), mode);
+        return;
+    }
+    if (k == NK_FOR) {
+        nm_walk(ctx, nd_a(ctx, nid), mode);
+        nm_walk(ctx, nd_b(ctx, nid), mode);
+        nm_walk(ctx, nd_c(ctx, nid), mode);
+        nm_walk(ctx, nd_d(ctx, nid), mode);
+        return;
+    }
+    if (k == NK_DEFAULT) {
+        nm_walk(ctx, nd_c(ctx, nid), mode);
+        return;
+    }
+}
+
+fn nm_reachability(ctx: i64, entries: []str, nentries: i64) i64 {
+    mem_w64(ctx + H_QHEAD * 8, 0);
+    mem_w64(ctx + H_QTAIL * 8, 0);
+    let nfuncs = d_count(ctx, H_NFUNCS);
+    var ei = 0;
+    while (ei < nentries) {
+        let want = entries[ei];
+        var found = 0;
+        var fid = 0;
+        while (fid < nfuncs) {
+            if ((fn_flags(ctx, fid) & FNF_BODY) != 0 &&
+                ar_eq_str(fn_name(ctx, fid), want) != 0) {
+                found = 1;
+                let eb = mem_r64(ctx + H_FUNC_ENTRY * 8);
+                mem_w64(eb + fid * 8, 1);
+                nm_queue_func(ctx, fid);
+                break;
+            }
+            fid = fid + 1;
+        }
+        if (found == 0) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "entry function '");
+            buf_add_handle(ctx, mut b, ar_from_str(ctx, want));
+            buf_add(ctx, mut b, "' has no definition in this translation unit");
+            err_noloc_h(ctx, buf_finish(ctx, mut b));
+        }
+        ei = ei + 1;
+    }
+    let q = mem_r64(ctx + H_QUEUE * 8);
+    var head = 0;
+    var tail = mem_r64(ctx + H_QTAIL * 8);
+    while (head < tail) {
+        let fid = mem_r64(q + head * 8);
+        head = head + 1;
+        let ret = fn_ret(ctx, fid);
+        nm_type_deps(ctx, ret);
+        let ps = fn_pstart(ctx, fid);
+        let pc = fn_pcount(ctx, fid);
+        var pi = 0;
+        while (pi < pc) {
+            nm_type_deps(ctx, pm_type(ctx, ps + pi));
+            pi = pi + 1;
+        }
+        let body = fn_body(ctx, fid);
+        if (body >= 0) { nm_walk(ctx, body, 1); }
+        tail = mem_r64(ctx + H_QTAIL * 8);
+    }
+    var rid = 0;
+    while (rid < d_count(ctx, H_NRECORDS)) {
+        if (nm_mark_get(ctx, H_REC_MARK, rid) != 0) {
+            validate_layout(ctx, rid);
+        }
+        rid = rid + 1;
+    }
+    return 0;
+}
+
+fn cand_get(base: i64, idx: i64, field: i64) i64 {
+    return mem_r64(base + (idx * CAND_W + field) * 8);
+}
+
+fn cand_set(base: i64, idx: i64, field: i64, v: i64) {
+    mem_w64(base + (idx * CAND_W + field) * 8, v);
+}
+
+fn cand_swap(base: i64, i: i64, j: i64) {
+    var w = 0;
+    while (w < CAND_W) {
+        let a = cand_get(base, i, w);
+        let b = cand_get(base, j, w);
+        cand_set(base, i, w, b);
+        cand_set(base, j, w, a);
+        w = w + 1;
+    }
+}
+
+fn cand_less(ctx: i64, base: i64, i: i64, j: i64) i64 {
+    let fi = cand_get(base, i, CD_FILE);
+    let fj = cand_get(base, j, CD_FILE);
+    if (fi != fj) {
+        let ni = file_name(ctx, fi);
+        let nj = file_name(ctx, fj);
+        let c = ar_cmp(ni, nj);
+        if (c != 0) { return c < 0; }
+    }
+    let li = cand_get(base, i, CD_LINE);
+    let lj = cand_get(base, j, CD_LINE);
+    if (li != lj) { return li < lj; }
+    let ci = cand_get(base, i, CD_COL);
+    let cj = cand_get(base, j, CD_COL);
+    if (ci != cj) { return ci < cj; }
+    let ki = cand_get(base, i, CD_KIND);
+    let kj = cand_get(base, j, CD_KIND);
+    if (ki != kj) { return ki < kj; }
+    let c = ar_cmp(cand_get(base, i, CD_ORIG), cand_get(base, j, CD_ORIG));
+    if (c != 0) { return c < 0; }
+    return cand_get(base, i, CD_SEQ) < cand_get(base, j, CD_SEQ);
+}
+
+fn nm_assign_top(ctx: i64) i64 {
+    let nrec = d_count(ctx, H_NRECORDS);
+    let neconst = d_count(ctx, H_NENUMCONSTS);
+    let nglob = d_count(ctx, H_NGLOBALS);
+    let nfuncs = d_count(ctx, H_NFUNCS);
+    let cap = nrec + neconst + nglob + nfuncs + 4;
+    let base = ar_alloc(ctx, cap * CAND_W * 8);
+    if (base == 0) { return 0 - 1; }
+    var n = 0;
+    var rid = 0;
+    while (rid < nrec) {
+        if (nm_mark_get(ctx, H_REC_MARK, rid) != 0) {
+            var orig = rd_name(ctx, rid);
+            if (ar_len(orig) == 0) {
+                var ti = 0;
+                while (ti < d_count(ctx, H_NTYPEDEFS)) {
+                    let tt = td_type(ctx, ti);
+                    if (ty_kind(ctx, tt) == TK_RECORD && ty_ref(ctx, tt) == rid) {
+                        orig = td_name(ctx, ti);
+                        break;
+                    }
+                    ti = ti + 1;
+                }
+            }
+            if (ar_len(orig) == 0) { orig = ar_from_lit(ctx, "anon_struct"); }
+            cand_set(base, n, CD_KIND, 0);
+            cand_set(base, n, CD_ID, rid);
+            cand_set(base, n, CD_ORIG, orig);
+            cand_set(base, n, CD_FILE, rd_file(ctx, rid));
+            cand_set(base, n, CD_LINE, rd_line(ctx, rid));
+            cand_set(base, n, CD_COL, rd_col(ctx, rid));
+            cand_set(base, n, CD_SEQ, n);
+            n = n + 1;
+        }
+        rid = rid + 1;
+    }
+    var eid = 0;
+    while (eid < d_count(ctx, H_NENUMS)) {
+        if (nm_mark_get(ctx, H_ENUM_MARK, eid) != 0) {
+            let cs = en_cstart(ctx, eid);
+            let cc = en_ccount(ctx, eid);
+            var j = 0;
+            while (j < cc) {
+                let cid = cs + j;
+                cand_set(base, n, CD_KIND, 1);
+                cand_set(base, n, CD_ID, cid);
+                cand_set(base, n, CD_ORIG, ec_name(ctx, cid));
+                cand_set(base, n, CD_FILE, ec_file(ctx, cid));
+                cand_set(base, n, CD_LINE, ec_line(ctx, cid));
+                cand_set(base, n, CD_COL, ec_col(ctx, cid));
+                cand_set(base, n, CD_SEQ, n);
+                n = n + 1;
+                j = j + 1;
+            }
+        }
+        eid = eid + 1;
+    }
+    var gid = 0;
+    while (gid < nglob) {
+        if (nm_mark_get(ctx, H_GLOB_MARK, gid) != 0) {
+            cand_set(base, n, CD_KIND, 2);
+            cand_set(base, n, CD_ID, gid);
+            cand_set(base, n, CD_ORIG, gl_name(ctx, gid));
+            cand_set(base, n, CD_FILE, gl_file(ctx, gid));
+            cand_set(base, n, CD_LINE, gl_line(ctx, gid));
+            cand_set(base, n, CD_COL, gl_col(ctx, gid));
+            cand_set(base, n, CD_SEQ, n);
+            n = n + 1;
+        }
+        gid = gid + 1;
+    }
+    var fid = 0;
+    while (fid < nfuncs) {
+        if (nm_mark_get(ctx, H_FUNC_MARK, fid) != 0) {
+            cand_set(base, n, CD_KIND, 3);
+            cand_set(base, n, CD_ID, fid);
+            cand_set(base, n, CD_ORIG, fn_name(ctx, fid));
+            cand_set(base, n, CD_FILE, fn_file(ctx, fid));
+            cand_set(base, n, CD_LINE, fn_line(ctx, fid));
+            cand_set(base, n, CD_COL, fn_col(ctx, fid));
+            cand_set(base, n, CD_SEQ, n);
+            n = n + 1;
+        }
+        fid = fid + 1;
+    }
+    var i = 1;
+    while (i < n) {
+        var j = i;
+        while (j > 0 && cand_less(ctx, base, j, j - 1) != 0) {
+            cand_swap(base, j, j - 1);
+            j = j - 1;
+        }
+        i = i + 1;
+    }
+    let rec_names = mem_r64(ctx + H_REC_NAMES * 8);
+    let ec_names = mem_r64(ctx + H_EC_NAMES * 8);
+    let glob_names = mem_r64(ctx + H_GLOB_NAMES * 8);
+    let func_names = mem_r64(ctx + H_FUNC_NAMES * 8);
+    i = 0;
+    while (i < n) {
+        let kind = cand_get(base, i, CD_KIND);
+        let id = cand_get(base, i, CD_ID);
+        let orig = cand_get(base, i, CD_ORIG);
+        var base_name = nm_sanitize(ctx, orig, "anon");
+        let name = nm_unique_top(ctx, base_name);
+        if (kind == 0) { mem_w64(rec_names + id * 8, name); }
+        else if (kind == 1) { mem_w64(ec_names + id * 8, name); }
+        else if (kind == 2) { mem_w64(glob_names + id * 8, name); }
+        else { mem_w64(func_names + id * 8, name); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn nm_field_taken(ctx: i64, fs: i64, upto: i64, h: i64) i64 {
+    if (nm_reserved(h) != 0) { return 1; }
+    let names = mem_r64(ctx + H_FIELD_NAMES * 8);
+    var j = fs;
+    while (j < upto) {
+        if (ar_eq(mem_r64(names + j * 8), h) != 0) { return 1; }
+        j = j + 1;
+    }
+    return 0;
+}
+
+fn nm_assign_fields(ctx: i64) {
+    let names = mem_r64(ctx + H_FIELD_NAMES * 8);
+    var rid = 0;
+    while (rid < d_count(ctx, H_NRECORDS)) {
+        let fs = rd_fstart(ctx, rid);
+        let fc = rd_fcount(ctx, rid);
+        var i = 0;
+        while (i < fc) {
+            let fid = fs + i;
+            let base = nm_sanitize(ctx, fd_name(ctx, fid), "field");
+            var name = base;
+            if (nm_field_taken(ctx, fs, fid, name) != 0) {
+                name = nm_append_suffix(ctx, base, "_f", 0);
+                var k = 2;
+                while (nm_field_taken(ctx, fs, fid, name) != 0) {
+                    name = nm_append_suffix(ctx, base, "_f", k);
+                    k = k + 1;
+                }
+            }
+            mem_w64(names + fid * 8, name);
+            i = i + 1;
+        }
+        rid = rid + 1;
+    }
+}
+
+fn nm_local_record(ctx: i64, nid: i64) {
+    let vid = nd_b(ctx, nid);
+    if (vid < 0) { return; }
+    let t = nd_type(ctx, nid);
+    let base = nm_sanitize(ctx, nd_s1(ctx, nid), "tmpvar");
+    let zname = nm_unique_local(ctx, base);
+    var flags = 0;
+    if (ty_is_record(ctx, t) != 0) { flags = flags | LVF_STRUCT; }
+    if (ty_is_array(ctx, t) != 0) { flags = flags | LVF_ARRAY; }
+    if ((nd_flags(ctx, nid) & 8) != 0) { flags = flags | LVF_STATIC; }
+    if ((nd_flags(ctx, nid) & 16) != 0) { flags = flags | LVF_EXTERN; }
+    lv_set(ctx, vid, LV_NAME, zname);
+    lv_set(ctx, vid, LV_SIG, zname);
+    lv_set(ctx, vid, LV_TYPE, t);
+    lv_set(ctx, vid, LV_FLAGS, flags);
+}
+
+fn nm_collect_locals(ctx: i64, nid: i64) {
+    if (nid < 0) { return; }
+    let k = nd_kind(ctx, nid);
+    if (k == NK_DECL) {
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            if (nd_kind(ctx, c) == NK_VAR) { nm_local_record(ctx, c); }
+            c = nd_next(ctx, c);
+        }
+        return;
+    }
+    if (k == NK_COMPOUND) {
+        var c = nd_list(ctx, nid);
+        while (c >= 0) {
+            nm_collect_locals(ctx, c);
+            c = nd_next(ctx, c);
+        }
+        return;
+    }
+    if (k == NK_IF) {
+        nm_collect_locals(ctx, nd_b(ctx, nid));
+        nm_collect_locals(ctx, nd_c(ctx, nid));
+        return;
+    }
+    if (k == NK_WHILE) {
+        nm_collect_locals(ctx, nd_b(ctx, nid));
+        return;
+    }
+    if (k == NK_DO) {
+        nm_collect_locals(ctx, nd_a(ctx, nid));
+        return;
+    }
+    if (k == NK_FOR) {
+        nm_collect_locals(ctx, nd_a(ctx, nid));
+        nm_collect_locals(ctx, nd_d(ctx, nid));
+        return;
+    }
+    if (k == NK_SWITCH) {
+        nm_collect_locals(ctx, nd_b(ctx, nid));
+        return;
+    }
+    if (k == NK_CASE || k == NK_DEFAULT) {
+        nm_collect_locals(ctx, nd_c(ctx, nid));
+        return;
+    }
+    if (k == NK_LABEL || k == NK_ATTRIBUTED) {
+        nm_collect_locals(ctx, nd_a(ctx, nid));
+        return;
+    }
+}
+
+fn nm_param_base(ctx: i64, orig: i64, index: i64) i64 {
+    if (ar_len(orig) != 0) { return nm_sanitize(ctx, orig, "arg"); }
+    var b = buf_new(ctx);
+    buf_add(ctx, mut b, "arg");
+    buf_add_i64(ctx, mut b, index);
+    return buf_finish(ctx, mut b);
+}
+
+// Prepare parameter/local name records for one function. Returns 0 or -1 if a
+// translated signature/type condition fails.
+fn nm_lval_setup(ctx: i64, fid: i64) i64 {
+    mem_w64(ctx + H_LOCAL_COUNT * 8, 0);
+    mem_w64(ctx + H_TEMP_COUNTER * 8, 0);
+    let ps = fn_pstart(ctx, fid);
+    let pc = fn_pcount(ctx, fid);
+    var i = 0;
+    while (i < pc) {
+        let pid = ps + i;
+        let vid = pm_var(ctx, pid);
+        let t = pm_type(ctx, pid);
+        let pfile = pm_file(ctx, pid);
+        let pline = pm_line(ctx, pid);
+        let pcol = pm_col(ctx, pid);
+        let orig_name = pm_name(ctx, pid);
+        let base = nm_param_base(ctx, orig_name, i);
+        let zname = nm_unique_local(ctx, base);
+        var flags = LVF_PARAM;
+        if (ty_is_record(ctx, t) != 0 || ty_is_array(ctx, t) != 0) {
+            err_lit(ctx, pfile, pline, pcol, "passing/returning records by value is not supported in v0.1");
+        }
+        if ((pm_flags(ctx, pid) & 1) != 0 || ty_is_volatile(ctx, t) != 0) {
+            var b = buf_new(ctx);
+            buf_add(ctx, mut b, "volatile parameter '");
+            buf_add_handle(ctx, mut b, zname);
+            buf_add(ctx, mut b, "' is not supported");
+            err_h(ctx, pfile, pline, pcol, buf_finish(ctx, mut b));
+        }
+        if (check_value_type(ctx, t, pfile, pline, pcol, "parameter") == 0) { return 0 - 1; }
+        if (ty_is_record(ctx, t) != 0) { flags = flags | LVF_STRUCT; }
+        if (ty_is_array(ctx, t) != 0) { flags = flags | LVF_ARRAY; }
+        if (vid >= 0) {
+            lv_set(ctx, vid, LV_NAME, zname);
+            lv_set(ctx, vid, LV_SIG, zname);
+            lv_set(ctx, vid, LV_TYPE, t);
+            lv_set(ctx, vid, LV_FLAGS, flags);
+        }
+        i = i + 1;
+    }
+    let body = fn_body(ctx, fid);
+    if (body >= 0) {
+        nm_collect_locals(ctx, body);
+        nm_walk(ctx, body, 2);
+    }
+    i = 0;
+    while (i < pc) {
+        let pid = ps + i;
+        let vid = pm_var(ctx, pid);
+        if (vid >= 0) {
+            let flags = lv_get(ctx, vid, LV_FLAGS);
+            if ((flags & (LVF_ADDR | LVF_MOD)) != 0) {
+                let sig = lv_get(ctx, vid, LV_SIG);
+                var b = buf_new(ctx);
+                buf_add_handle(ctx, mut b, sig);
+                buf_add(ctx, mut b, "_local");
+                let copy_base = buf_finish(ctx, mut b);
+                let copyname = nm_unique_local(ctx, copy_base);
+                lv_set(ctx, vid, LV_NAME, copyname);
+                lv_set(ctx, vid, LV_FLAGS, flags | LVF_COPY);
+            }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
