@@ -119,6 +119,17 @@ and `value.checked_u8()` (returning `Option<u8>`) to check a value's range
 before storing it; see the [integer width contract](../spec/v0.md#323-integer-width-contract).
 Integer-to-bool destinations require an explicit comparison such as `n != 0`.
 
+Compound assignments (`+=`, `-=`, `*=`, `/=`) work on every integer scalar
+destination width (`i8` through `u64`; `bool` is excluded), including writable
+locals, `mut` value parameters, globals, record fields, and indexed array or
+slice elements. The destination type `T` also determines the right-operand
+conversion (`x += y` requires `y` to follow the same lossless-only matrix at
+`T`) and the arithmetic: `+ - *` wrap modulo `2^N` at `T`, while `/=` uses
+signed or unsigned truncating division and traps before writing on a zero
+divisor or signed `MIN_T / -1`. See
+[compound assignment](../spec/v0.md#compound-assignment) and
+[the integer width contract](../spec/v0.md#323-integer-width-contract).
+
 ### Typed integer literals
 
 Decimal and hexadecimal integer literals may carry an adjacent scalar type

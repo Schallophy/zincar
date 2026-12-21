@@ -5444,86 +5444,209 @@ fn gen_index_store(g, lhs, rhs, line) {
     return emit_store(g, addr, 0, val, w);
 }
 
-// Capture the place and its old i64 value before the right operand.
-// Do not regenerate the lvalue after an effectful RHS or a check.
-fn gen_compound_assign(g, s) {
-    let line = n_line(s);
-    let op = n_extra(s);
-    let lhs = n_kid(s, 0);
-    let rhs = n_kid(s, 1);
-    if (expr_type(g, lhs) != 4 || expr_type(g, rhs) != 4) {
-        g_fail(g, line, "compound assignment requires an i64 destination and operand");
-    }
+fn comp_dest_fail(g, line, tc) i64 {
+    g_pre(g, line);
+    zcr_eprint("compound assignment requires an integer scalar destination, got ");
+    if (tc == 0) { zcr_eprint("unknown type"); }
+    else if (tc == 9) { zcr_eprint("bool (bool is excluded; use = with an explicit comparison such as != 0)"); }
+    else { g_type(tc); }
+    g_done(" (expected i8/i16/i32/i64/u8/u16/u32/u64)");
+    return 0;
+}
 
+fn comp_rhs_fail(g, line, rt) i64 {
+    g_pre(g, line);
+    zcr_eprint("compound assignment right operand must be an integer or bool scalar, got ");
+    if (rt == 0) { zcr_eprint("unknown type"); }
+    else { g_type(rt); }
+    g_done("");
+    return 0;
+}
+
+fn comp_convert_fail(g, line, dst, src) i64 {
+    g_pre(g, line);
+    zcr_eprint("compound assignment cannot convert ");
+    g_type(src);
+    zcr_eprint(" to ");
+    g_type(dst);
+    zcr_eprint(" (lossy or signedness-changing implicit conversion; use .trunc_");
+    zcr_eprint(type_name_of(tc_base(dst)));
+    zcr_eprint("() / .checked_");
+    zcr_eprint(type_name_of(tc_base(dst)));
+    g_done("() or write an explicit assignment)");
+    return 0;
+}
+
+fn comp_mut_fail(g, line, p, n, mut) i64 {
+    g_pre(g, line);
+    zcr_eprint("compound assignment requires a mutable binding");
+    if (mut < 0) {
+        zcr_eprint(": parameter ");
+        zcr_write_n(2, p, n);
+        zcr_eprint(" is read-only: first let m = ");
+        zcr_write_n(2, p, n);
+        g_done("; modify m again");
+    }
+    zcr_eprint(": ");
+    zcr_write_n(2, p, n);
+    zcr_eprint(" is a let binding and cannot be reassigned (use var to change ");
+    zcr_write_n(2, p, n);
+    g_done(" = ...)");
+    return 0;
+}
+
+// Validate an assignable integer destination and return its scalar type T.
+fn comp_dest_type(g, lhs, line) i64 {
     let k = n_kind(lhs);
-    var addr = 0;
-    var off = 0;
-    var dst = 0;
+    var ty = 0;
     if (k == 15) {
         let b = find_var(g, n_name(lhs), n_namelen(lhs));
         if (b != 0) {
             reject_active_borrow(g, b, line);
-            if (get64(b + 32) <= 0) { g_fail(g, line, "compound assignment requires a mutable binding"); }
-            dst = get64(b + 24);
-        } else {
-            let v = gv_find(g, n_name(lhs), n_namelen(lhs));
-            if (!v) { g_fail(g, line, "compound assignment requires a mutable global"); }
-            let t = new_tmp(g);
-            emit_global(g, t, get64(v + 16));
-            addr = vnew(g, 1, t);
+            if (is_borrow_binding(b)) {
+                g_fail(g, line, "a mutably borrowed record parameter cannot be reassigned; modify its fields");
+            }
+            ty = get64(b + 40);
+            if (ty < 1 || ty > 8) { comp_dest_fail(g, line, ty); }
+            if (get64(b + 32) <= 0) { comp_mut_fail(g, line, n_name(lhs), n_namelen(lhs), get64(b + 32)); }
+            return ty;
         }
-    } else if (k == 24) {
-        let base = n_kid(lhs, 0);
-        let bt = expr_type(g, base);
+        let v = gv_find(g, n_name(lhs), n_namelen(lhs));
+        if (!v) {
+            if (c_find(g, n_name(lhs), n_namelen(lhs)) != 0) {
+                g_fail_name(g, line, "cannot apply compound assignment to constant ",
+                    n_name(lhs), n_namelen(lhs), "");
+            }
+            g_fail_name(g, line, "undefined variable ", n_name(lhs), n_namelen(lhs), "");
+        }
+        ty = get64(v + 24);
+        if (ty < 1 || ty > 8) { comp_dest_fail(g, line, ty); }
+        return ty;
+    }
+    if (k == 24) {
+        let bn = n_kid(lhs, 0);
+        let bt = expr_type(g, bn);
         let f = field_of(g, bt, n_name(lhs), n_namelen(lhs), line);
-        off = n_blob(f);
-        if (is_record(bt)) {
-            record_writable_member(g, base, line);
-            addr = gen_record(g, base, bt);
-        } else { addr = gen_expr(g, base); }
-    } else {
+        ty = n_extra(f);
+        if (ty < 1 || ty > 8) { comp_dest_fail(g, line, ty); }
+        if (is_record(bt)) { record_writable_member(g, bn, line); }
+        return ty;
+    }
+    if (k == 20 || k == 26) {
         var bt = 0;
         if (k == 20) {
             let b = lookup(g, n_name(lhs), n_namelen(lhs), line);
             bt = get64(b + 40);
-            if (tc_is_arr(bt) && get64(b + 32) <= 0) {
+            if ((tc_is_slice(bt) && !tc_rw_view(bt)) ||
+                (tc_arr_len(bt) != 0 && get64(b + 32) <= 0)) {
                 g_fail(g, line, "cannot write to read-only array or view");
             }
         } else {
-            let base = n_kid(lhs, 0);
-            bt = expr_type(g, base);
-            if (tc_is_arr(bt) && !place_writable(g, base)) {
+            let bn = n_kid(lhs, 0);
+            bt = expr_type(g, bn);
+            if (tc_is_arr(bt) && !place_writable(g, bn)) {
                 g_fail(g, line, "cannot write to read-only array or view");
             }
         }
-        if (tc_is_slice(bt) && !tc_rw_view(bt)) {
-            g_fail(g, line, "cannot write to read-only array or view");
-        }
-        if (k == 20) { addr = gen_index_addr(g, lhs, index_width(g, lhs)); }
-        else { addr = gen_index_addr_e(g, lhs, index_width_e(g, lhs)); }
+        tc_reject_str_store(g, line, bt);
+        ty = tc_elem_type(bt);
+        if (ty < 1 || ty > 8) { comp_dest_fail(g, line, ty); }
+        return ty;
     }
+    g_fail(g, line, "compound assignment requires an assignable destination");
+    return 0;
+}
 
-    let old = new_tmp(g);
-    if (addr) { emit_load(g, old, addr, off, 8); }
-    else { emit_copy(g, old, vnew(g, 1, dst)); }
-    let a = vnew(g, 1, old);
-    let b = gen_expr(g, rhs);
-    if (op == 4) {
-        // A zero divisor or an unrepresentable quotient must not reach
-        // the machine division (especially LLVM sdiv).
-        let zero = own_bin(g, 15, b, vnew(g, 0, 0));
-        let minv = own_bin(g, 15, a, vnew(g, 0, 1 << 63));
-        let neg = own_bin(g, 15, b, vnew(g, 0, -1));
-        let bad = own_bin(g, 7, zero, own_bin(g, 6, minv, neg));
-        let fail = new_lab(g);
-        let good = new_lab(g);
-        emit_br(g, bad, fail, good);
-        emit_label(g, fail);
-        trap_emit(g, line, "invalid compound division", 25);
-        emit_label(g, good);
+fn comp_check_rhs(g, line, ty, rhs) i64 {
+    let rt = expr_type(g, rhs);
+    if (rt < 1 || rt > 9) { comp_rhs_fail(g, line, rt); }
+    tc_check_lit(g, line, ty, rhs);
+    if (tc_value_incompatible(ty, rt, rhs) == 2) {
+        comp_convert_fail(g, line, ty, rt);
     }
-    let value = own_bin(g, op, a, b);
-    if (addr) { return emit_store(g, addr, off, value, 8); }
+    return 0;
+}
+
+fn comp_div(g, line, ty, a, b) i64 {
+    let zero = own_bin(g, 15, b, vnew(g, 0, 0));
+    var bad = zero;
+    if (ty <= 4) {
+        let minv = vnew(g, 0, 0 - (1 << (tc_width(ty) - 1)));
+        let mina = own_bin(g, 15, a, minv);
+        let neg = own_bin(g, 15, b, vnew(g, 0, -1));
+        bad = own_bin(g, 7, zero, own_bin(g, 6, mina, neg));
+    }
+    let fail = new_lab(g);
+    let good = new_lab(g);
+    emit_br(g, bad, fail, good);
+    emit_label(g, fail);
+    trap_emit(g, line, "invalid compound division", 25);
+    emit_label(g, good);
+    if (ty >= 5) { return own_bin(g, 18, a, b); }
+    return own_bin(g, 4, a, b);
+}
+
+fn comp_apply(g, line, op, ty, a, b) i64 {
+    var value = 0;
+    if (op == 4) { value = comp_div(g, line, ty, a, b); }
+    else { value = own_bin(g, op, a, b); }
+    return narrow_int(g, ty, value);
+}
+
+// Capture the place (including bounds checks) and its old value once, then
+// evaluate the RHS once. The destination type T is one of the eight integer
+// widths; arithmetic wraps at T and division traps before any store.
+fn gen_compound_assign(g, s) {
+    let line = n_line(s);
+    let lhs = n_kid(s, 0);
+    let ty = comp_dest_type(g, lhs, line);
+    comp_check_rhs(g, line, ty, n_kid(s, 1));
+    let width = sizeof_base(ty);
+    var addr = 0;
+    var dst = 0;
+    var old = 0;
+    if (n_kind(lhs) == 15) {
+        let b = find_var(g, n_name(lhs), n_namelen(lhs));
+        if (b != 0) {
+            dst = get64(b + 24);
+            let t = new_tmp(g);
+            emit_copy(g, t, vnew(g, 1, dst));
+            old = vnew(g, 1, t);
+        } else {
+            let v = gv_find(g, n_name(lhs), n_namelen(lhs));
+            let a = new_tmp(g);
+            emit_global(g, a, get64(v + 16));
+            addr = vnew(g, 1, a);
+            old = typed_load(g, ty, addr, 0, width);
+        }
+    } else if (n_kind(lhs) == 24) {
+        let bn = n_kid(lhs, 0);
+        let bt = expr_type(g, bn);
+        let off = n_blob(field_of(g, bt, n_name(lhs), n_namelen(lhs), line));
+        var base = 0;
+        if (is_record(bt)) { base = gen_record(g, bn, bt); }
+        else {
+            let bv0 = gen_expr(g, bn);
+            let t = new_tmp(g);
+            emit_copy(g, t, bv0);
+            base = vnew(g, 1, t);
+        }
+        addr = record_addr_offset(g, base, off);
+        old = typed_load(g, ty, addr, 0, width);
+    } else {
+        var w = width;
+        if (n_kind(lhs) == 20) {
+            w = index_width(g, lhs);
+            addr = gen_index_addr(g, lhs, w);
+        } else {
+            w = index_width_e(g, lhs);
+            addr = gen_index_addr_e(g, lhs, w);
+        }
+        old = typed_load(g, ty, addr, 0, width);
+    }
+    let bv = narrow_int(g, ty, gen_expr(g, n_kid(s, 1)));
+    let value = comp_apply(g, line, n_extra(s), ty, old, bv);
+    if (addr != 0) { return emit_store(g, addr, 0, value, width); }
     return emit_copy(g, dst, value);
 }
 

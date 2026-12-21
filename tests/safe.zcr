@@ -296,12 +296,48 @@ fn sf_compound_cases(st, z1, zas, env, tflag, scratch) i64 {
         "fn main() i64 { let a: [1]i64 = [1]; a[0] += 2; return 0; }\n");
     sf_reject(st, z1, env, tflag, scratch, "compound_read_only_view", "semantic error:",
         "fn main() i64 { var a: [1]i64 = [1]; let v: []i64 = a; v[0] += 2; return 0; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "compound_narrow", "requires an i64 destination and operand",
-        "fn main() i64 { var b: u8 = 250; b += 6; return 0; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "compound_unsigned", "requires an i64 destination and operand",
-        "fn main() i64 { var b: u64 = 1; b /= 1; return 0; }\n");
-    sf_reject(st, z1, env, tflag, scratch, "compound_mismatch", "requires an i64 destination and operand",
-        "fn main() i64 { var x: i64 = 1; var b: u8 = 2; x *= b; return x; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_narrow_immutable", "requires a mutable binding",
+        "fn main() i64 { let b: u8 = 250; b += 6; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_readonly_param", "is read-only",
+        "fn f(x: u8) i64 { x += 1; return x; }\nfn main() i64 { return f(1); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_bool", "integer scalar destination",
+        "fn main() i64 { var b: bool = false; b += 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_bool_field", "integer scalar destination",
+        "struct S { b: bool }\nfn main() i64 { var s = S { b: false }; s.b += 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_array_whole", "integer scalar destination",
+        "fn main() i64 { var a: [2]u8 = [1, 2]; a += 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_record_whole", "integer scalar destination",
+        "struct S { v: i64 }\nfn main() i64 { var s = S { v: 1 }; s += 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_pointer_dest", "integer scalar destination",
+        "fn main() i64 { var p: *u8 = 0; p += 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_str_dest", "integer scalar destination",
+        "fn main() i64 { var s: str = \"x\"; s += 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_str_index", "cannot store through str",
+        "fn main() i64 { let s: str = \"abc\"; s[0] += 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_immutable_field", "requires a var binding",
+        "struct S { v: u8 }\nfn main() i64 { let s = S { v: 1 }; s.v += 1; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_borrowed_root", "mutably borrowed record parameter",
+        "struct S { v: u8 }\nfn f(p: mut S) i64 { p += 1; return 0; }\nfn main() i64 { var s = S { v: 1 }; return f(mut s); }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_rhs_lossy", "lossy or signedness-changing",
+        "fn main() i64 { var x: u8 = 1; var y: u16 = 2; x += y; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_rhs_signed_change", "lossy or signedness-changing",
+        "fn main() i64 { var x: u16 = 1; var y: i8 = 2; x += y; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_rhs_suffix", "cannot convert u16 to u8",
+        "fn main() i64 { var x: u8 = 1; x += 1u16; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_rhs_literal", "does not fit u8",
+        "fn main() i64 { var x: u8 = 1; x += 300; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_rhs_pointer", "right operand must be an integer or bool scalar",
+        "fn main() i64 { var x: i64 = 1; var p: *i64 = 0; x += p; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_rhs_string", "right operand must be an integer or bool scalar",
+        "fn main() i64 { var x: i64 = 1; x += \"a\"; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_rhs_explicit", "write an explicit assignment",
+        "fn main() i64 { var x: i8 = 1; var y: i64 = 2; x *= y; return 0; }\n");
+    sf_reject(st, z1, env, tflag, scratch, "compound_const", "constant",
+        "const N = 3;\nfn main() i64 { N += 1; return 0; }\n");
+
+    let widths = "var g: u8 = 255;\nfn bump(mut x: i8) i8 { x += 1; return x; }\nfn main() i64 {\n    var a: u8 = 255; a += 1;\n    var b: i8 = 127; b += 1;\n    g += 1;\n    let hi: u64 = 9223372036854775808u64;\n    var c: u64 = hi; c /= 3;\n    var arr: [2]u16 = [65535, 1];\n    let v = view_mut(arr);\n    v[0] += 1;\n    if a != 0 || b != -128 || g != 0 { return 1; }\n    if c != 3074457345618258602u64 || arr[0] != 0 { return 2; }\n    if bump(127) != -128 { return 3; }\n    return 42;\n}\n";
+    sf_run_case(st, z1, zas, env, tflag, scratch, "compound_widths_safe", 42, widths);
+    sf_run_case_flag(st, z1, zas, env, tflag, scratch, "compound_widths_safe_opt", 42, widths, "--opt");
 
     let zero = "fn divisor() i64 { return 0; }\nfn main() i64 { var a: [1]i64 = [17]; a[0] /= divisor(); return 42; }\n";
     let overflow = "fn divisor() i64 { return -1; }\nfn main() i64 { var a: [1]i64 = [(-9223372036854775807 - 1)]; a[0] /= divisor(); return 42; }\n";
@@ -309,6 +345,38 @@ fn sf_compound_cases(st, z1, zas, env, tflag, scratch) i64 {
     sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_opt", "--opt", zero);
     sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow", 0, overflow);
     sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow_opt", "--opt", overflow);
+
+    let z_u8 = "fn main() i64 { var x: u8 = 200; x /= 0; return 42; }\n";
+    let z_i8 = "fn main() i64 { var x: i8 = 5; x /= 0; return 42; }\n";
+    let z_u16 = "fn main() i64 { var x: u16 = 60000; x /= 0; return 42; }\n";
+    let z_i16 = "fn main() i64 { var x: i16 = 5; x /= 0; return 42; }\n";
+    let z_u32 = "fn main() i64 { var x: u32 = 4000000000; x /= 0; return 42; }\n";
+    let z_i32 = "fn main() i64 { var x: i32 = 5; x /= 0; return 42; }\n";
+    let z_u64 = "fn main() i64 { let hi: u64 = 9223372036854775808u64; var x: u64 = hi; x /= 0; return 42; }\n";
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_u8", 0, z_u8);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_u8_opt", "--opt", z_u8);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_i8", 0, z_i8);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_i8_opt", "--opt", z_i8);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_u16", 0, z_u16);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_u16_opt", "--opt", z_u16);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_i16", 0, z_i16);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_i16_opt", "--opt", z_i16);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_u32", 0, z_u32);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_u32_opt", "--opt", z_u32);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_i32", 0, z_i32);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_i32_opt", "--opt", z_i32);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_u64", 0, z_u64);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_zero_u64_opt", "--opt", z_u64);
+
+    let o_i8 = "fn main() i64 { var x: i8 = -128; x /= -1; return 42; }\n";
+    let o_i16 = "fn main() i64 { var x: i16 = -32768; x /= -1; return 42; }\n";
+    let o_i32 = "fn main() i64 { var x: i32 = -2147483648; x /= -1; return 42; }\n";
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow_i8", 0, o_i8);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow_i8_opt", "--opt", o_i8);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow_i16", 0, o_i16);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow_i16_opt", "--opt", o_i16);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow_i32", 0, o_i32);
+    sf_compound_trap(st, z1, zas, env, tflag, scratch, "compound_overflow_i32_opt", "--opt", o_i32);
     return 0;
 }
 
