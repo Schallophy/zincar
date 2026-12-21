@@ -35,17 +35,20 @@ executable-memory protections, e.g. by having the native executable
 re-enter an internal runner mode. Do not unpack a helper to disk on a
 default script run. Opt-in LLVM can still require an external Clang,
 documented separately. A complete one-file distribution also needs real
-Windows/macOS executable acceptance and packaging/signing appropriate to
+Windows and macOS executable acceptance and packaging/signing appropriate to
 each host. A Python freezer, a zip containing multiple tools, or a
 startup extractor does not satisfy the proof above.
 
-## Current Linux x86-64 proof
+## Current native AOT proof
 
-The first deliverable is implemented by `tools/native_driver.zcr`. Build
-it from a checkout with the existing toolchain:
+Build the Linux x86-64 entry on Linux x86-64, or set
+`driver=tools/native_driver_macos_arm64.zcr` on Apple Silicon. Use an
+existing source checkout and toolchain for this build:
 
 ```sh
-./bin/zincar build tools/native_driver.zcr --raw --stack=1024MiB \
+driver=tools/native_driver.zcr
+./bin/zincar build "$driver" --raw --stack=1024MiB \
+    --module-source tools/native_driver_core.zcr \
     --module-source compiler/stack_model.zcr \
     --module-source compiler/stack.zcr \
     --module-source compiler/as_arm64.zcr \
@@ -70,6 +73,8 @@ is stateless: it creates no `.mkexe` or temporary sidecar files.
 executable into a clean bin directory, invokes it by name from an empty
 working directory with only that bin directory in PATH, and checks the
 trivial and `std.io`/`std.time` + local-module programs, exit/stdout, directory
-contents, and static ELF dependencies. The Python launcher, source
-bootstrap, anchors and `seed/` remain the cold-recovery path; `run`/JIT
-behind this image and Windows/macOS packaging remain future work.
+contents, and executable format. The Linux artifact is static ELF; the
+Apple Silicon Mach-O uses macOS's system libSystem and no bundled helper.
+The Python launcher, source bootstrap, anchors and `seed/` remain the
+cold-recovery path. Standalone `run`/JIT, Intel and Windows entry points,
+and release packaging and signing remain future work.

@@ -1,11 +1,11 @@
-// native_driver.zcr — Linux x86-64 single-native-executable release proof.
+// native_driver.zcr — POSIX single-native-executable release proof.
 //
 // Builds tools/native_driver.zcr with the cached test toolchain, copies ONLY
 // the resulting executable into a clean user bin directory, and invokes it by
 // name on PATH from a different empty working directory with no checkout,
 // helper tools, Python, or Clang in PATH. It compiles and runs a trivial
 // program and a checked std.io + explicit-module-source program, checks
-// stdout/exit status and exact directory contents, and inspects ELF needs.
+// stdout/exit status and exact directory contents, and checks the output format.
 
 include "lib/suite.zcr";
 
@@ -13,8 +13,8 @@ const ND_OUT_CAP = 262144;
 const ND_DIR_MAX = 16;
 
 fn nd_skip(target) i64 {
-    if (zcr_strcmp(target, "linux-x86_64") != 0) {
-        tst_out("NATIVE DRIVER SKIP: requires the Linux x86-64 target\n");
+    if (zcr_strcmp(target, "linux-x86_64") != 0 && zcr_strcmp(target, "macos-aarch64") != 0) {
+        tst_out("NATIVE DRIVER SKIP: requires Linux x86-64 or native Apple Silicon\n");
         return 1;
     }
     return 0;
@@ -81,6 +81,19 @@ fn nd_elf_static(path) i64 {
     }
     if (loads == 0) { return 0; }
     return 1;
+}
+
+fn nd_executable(path, mac) i64 {
+    if (mac == 0) { return nd_elf_static(path); }
+    let hdr = alloc(32);
+    let fd = sys_open(path, 0);
+    if (fd < 0) { return 0; }
+    let n = sys_read(fd, hdr, 32);
+    sys_close(fd);
+    if (n != 32) { return 0; }
+    return (get64(hdr) & 4294967295) == 4277009103 &&
+           (get64(hdr + 4) & 4294967295) == 16777228 &&
+           (get64(hdr + 12) & 4294967295) == 2;
 }
 
 fn nd_dir_exact(dir, expected, count) i64 {
@@ -152,6 +165,15 @@ fn main(hp, sp) i64 {
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
     let path = zcr_argv(sp, 4);
+    let mac = zcr_strcmp(target, "macos-aarch64") == 0;
+    let target_arg = alloc(64);
+    zcr_str_concat(target_arg, 64, "--target=", target);
+    var entry = "tools/native_driver.zcr";
+    var emit = "--emit=elf-asm";
+    if (mac) {
+        entry = "tools/native_driver_macos_arm64.zcr";
+        emit = "--emit=asm";
+    }
     if (nd_skip(target) != 0) { return 0; }
 
     let st = alloc(16);
@@ -173,8 +195,8 @@ fn main(hp, sp) i64 {
     tst_out("[1/8] build the single native driver from current sources\n");
     let cc = alloc(16 * 8);
     put64(cc + 0, z1);
-    put64(cc + 8, "tools/native_driver.zcr");
-    put64(cc + 16, "--target=linux-x86_64");
+    put64(cc + 8, entry);
+    put64(cc + 16, target_arg);
     put64(cc + 24, "--stack=1024MiB");
     put64(cc + 32, "--module-source=compiler/stack_model.zcr");
     put64(cc + 40, "--module-source=compiler/stack.zcr");
@@ -182,15 +204,16 @@ fn main(hp, sp) i64 {
     put64(cc + 56, "--module-source=compiler/as_span.zcr");
     put64(cc + 64, "--module-source=compiler/as_symbol_sizes.zcr");
     put64(cc + 72, "--module-source=compiler/as_branch.zcr");
-    put64(cc + 80, "--emit=elf-asm");
-    put64(cc + 88, 0);
+    put64(cc + 80, "--module-source=tools/native_driver_core.zcr");
+    put64(cc + 88, emit);
+    put64(cc + 96, 0);
     let cc_code = tst_output(cc, env, driver_s);
-    if (cc_code == 0) { tst_ok(st, "compiler emits standard Linux assembly"); }
+    if (cc_code == 0) { tst_ok(st, "compiler emits native assembly"); }
     else { tst_bad(st, "compiler failed to build tools/native_driver.zcr"); }
     let asv = alloc(4 * 8);
     put64(asv + 0, zas);
     put64(asv + 8, driver_s);
-    put64(asv + 16, "--target=linux-x86_64");
+    put64(asv + 16, target_arg);
     put64(asv + 24, 0);
     var built = 0;
     if (cc_code == 0) {
@@ -199,8 +222,8 @@ fn main(hp, sp) i64 {
     }
     if (built != 0) { tst_ok(st, "assembler produces the single executable"); }
     else { tst_bad(st, "assembler failed to build the native driver"); return tst_summary(st, "NATIVE"); }
-    if (nd_elf_static(driver_bin) != 0) { tst_ok(st, "driver ELF64 x86-64 is static with no PT_INTERP/PT_DYNAMIC"); }
-    else { tst_bad(st, "driver ELF has dynamic/interpreter needs"); }
+    if (nd_executable(driver_bin, mac) != 0) { tst_ok(st, "driver matches the expected host executable format"); }
+    else { tst_bad(st, "driver executable format mismatch"); }
 
     let gen_s = alloc(1024);
     let gen_bin = alloc(1024);
@@ -211,13 +234,13 @@ fn main(hp, sp) i64 {
     let gcc = alloc(7 * 8);
     put64(gcc + 0, z1);
     put64(gcc + 8, "tools/embed_stdlib.zcr");
-    put64(gcc + 16, "--target=linux-x86_64");
-    put64(gcc + 24, "--emit=elf-asm");
+    put64(gcc + 16, target_arg);
+    put64(gcc + 24, emit);
     put64(gcc + 32, 0);
     let gac = alloc(4 * 8);
     put64(gac + 0, zas);
     put64(gac + 8, gen_s);
-    put64(gac + 16, "--target=linux-x86_64");
+    put64(gac + 16, target_arg);
     put64(gac + 24, 0);
     var sync = 0;
     if (tst_output(gcc, env, gen_s) == 0 && tst_output(gac, env, gen_bin) == 0 &&
@@ -278,8 +301,8 @@ fn main(hp, sp) i64 {
     let rr1 = nd_run_program(exe_trivial, work, clean_env, out, ND_OUT_CAP - 1);
     if (tst_code(rr1) == 42 && tst_len(rr1) == 0) { tst_ok(st, "trivial program exits 42 with empty output"); }
     else { tst_bad(st, "trivial program result mismatch"); }
-    if (nd_elf_static(exe_trivial) != 0) { tst_ok(st, "trivial output is static ELF64 with no runtime dependencies"); }
-    else { tst_bad(st, "trivial output has dynamic/interpreter needs"); }
+    if (nd_executable(exe_trivial, mac) != 0) { tst_ok(st, "trivial output matches the expected host format"); }
+    else { tst_bad(st, "trivial output has an unexpected executable format"); }
 
     tst_out("[4/8] std.io + explicit local module source, default checked mode\n");
     let r2 = nd_run_shell("exec zincar build stdapp.zcr --module-source odd-name.zcr -o stdapp",
@@ -292,8 +315,8 @@ fn main(hp, sp) i64 {
         tst_eq(out, tst_len(rr2), want, zcr_strlen(want)) != 0) {
         tst_ok(st, "stdapp exits 42 and prints exact stdout");
     } else { tst_bad(st, "stdapp stdout/exit mismatch"); }
-    if (nd_elf_static(exe_std) != 0) { tst_ok(st, "stdapp output is static ELF64 with no runtime dependencies"); }
-    else { tst_bad(st, "stdapp output has dynamic/interpreter needs"); }
+    if (nd_executable(exe_std, mac) != 0) { tst_ok(st, "stdapp output matches the expected host format"); }
+    else { tst_bad(st, "stdapp output has an unexpected executable format"); }
 
     tst_out("[5/8] exact directory contents and --opt rebuild\n");
     let names = alloc(6 * 8);
@@ -305,7 +328,10 @@ fn main(hp, sp) i64 {
     put64(names + 40, "stdapp");
     if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "only requested sources and outputs exist"); }
     else { tst_bad(st, "unexpected files created in working directory"); }
-    let r3 = nd_run_shell("exec zincar build stdapp.zcr --module-source odd-name.zcr --target=linux-x86_64 --opt --safe -o stdapp",
+    let opt_cmd = alloc(256);
+    zcr_str_concat3(opt_cmd, 256, "exec zincar build stdapp.zcr --module-source odd-name.zcr ",
+                    target_arg, " --opt --safe -o stdapp");
+    let r3 = nd_run_shell(opt_cmd,
                           work, clean_env, out, ND_OUT_CAP - 1);
     let rr3 = nd_run_program(exe_std, work, clean_env, out, ND_OUT_CAP - 1);
     if (tst_code(r3) == 0 && tst_len(r3) == 0 && tst_code(rr3) == 42 &&
@@ -344,11 +370,13 @@ fn main(hp, sp) i64 {
         sys_access(exe_raw, 0) != 0) {
         tst_ok(st, "default checked mode rejects raw allocation");
     } else { tst_bad(st, "default checked mode did not reject raw allocation"); }
-    let r8 = nd_run_shell("exec zincar build raw.zcr --raw --target=linux-x86_64 -o rawapp",
+    let raw_cmd = alloc(256);
+    zcr_str_concat3(raw_cmd, 256, "exec zincar build raw.zcr --raw ", target_arg, " -o rawapp");
+    let r8 = nd_run_shell(raw_cmd,
                           work, clean_env, out, ND_OUT_CAP - 1);
     let rr8 = nd_run_program(exe_raw, work, clean_env, out, ND_OUT_CAP - 1);
     if (tst_code(r8) == 0 && tst_len(r8) == 0 && tst_code(rr8) == 42) {
-        tst_ok(st, "--raw with explicit --target=linux-x86_64 builds and runs");
+        tst_ok(st, "--raw with an explicit host target builds and runs");
     } else { tst_bad(st, "--raw build failed"); }
     sys_unlink(exe_raw);
     sys_unlink(f_raw);
