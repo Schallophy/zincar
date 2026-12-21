@@ -97,6 +97,7 @@ SOURCE_MODULES = {
     "experiments/real-project/zjq.zcr": (
         "experiments/real-project/jsonparse.zcr", "experiments/real-project/jsonchars.zcr"),
     "vendor/xxhash/tests/portable.zcr": ("vendor/xxhash/src/xxhash.zcr",),
+    "vendor/fastlz/tests/portable.zcr": ("vendor/fastlz/src/fastlz.zcr",),
 }
 
 
@@ -124,7 +125,8 @@ def windows_sources():
             Path("tests/optimizer_values.py"),
             Path("bench/developer_input.zcr"), Path("tools/pecheck.zcr"), FIXTURES / "byte-values.zcr",
             FIXTURES / "byte-snapshot-range.zcr",
-            Path("vendor/xxhash/src/xxhash.zcr"), Path("vendor/xxhash/tests/portable.zcr"))
+            Path("vendor/xxhash/src/xxhash.zcr"), Path("vendor/xxhash/tests/portable.zcr"),
+            Path("vendor/fastlz/src/fastlz.zcr"), Path("vendor/fastlz/tests/portable.zcr"))
 
 
 def checkout_output(root, output):
@@ -520,6 +522,18 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                cwd=root, env=env, capture_output=True, timeout=30)
             assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
         passed("vendor-xxhash")
+        fastlz = Path("vendor/fastlz/tests/portable.zcr")
+        for name, flags in (("vendor-fastlz", ()), ("vendor-fastlz-opt", ("--opt",))):
+            app = build(name, fastlz, *flags)
+            p = subprocess.run([app], cwd=work, env=env, capture_output=True, timeout=30)
+            assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
+        if source_installed:
+            p = subprocess.run([*cli, "check", fastlz, "--safe",
+                                *tuple(part for module in SOURCE_MODULES[fastlz.as_posix()]
+                                       for part in ("--module-source", module))],
+                               cwd=root, env=env, capture_output=True, timeout=30)
+            assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
+        passed("vendor-fastlz")
 
         exercise("text_stream.py")(compiler, root, target, work, build=build, env=env)
         passed("owned-text-stream")

@@ -1,0 +1,89 @@
+use fastlz
+
+// Fixed vectors from the pinned upstream C reference (see tests/diff_ref.c).
+// Cases span the minimum length, incompressible literals, mixed runs/literals,
+// both levels, the automatic level wrapper and maxout rejection.
+
+unsafe fn fill_input(p: *u8, len: i64, pattern: i64) {
+    var st: u32 = 305419896;
+    var i: i64 = 0;
+    while (i < len) {
+        st = (st * 1664525 + 1013904223).trunc_u32();
+        let rnd: u8 = ((st >> 24) & 255).trunc_u8();
+        var v: u8 = 0;
+        if (pattern == 0) {
+            v = 0;
+        } else if (pattern == 2) {
+            v = (i & 255).trunc_u8();
+        } else if (pattern == 3) {
+            v = rnd;
+        } else {
+            if ((i & 63) < 48) {
+                v = ((((i >> 6) * 29) + ((i & 7) * 11)) & 255).trunc_u8();
+            } else {
+                v = rnd;
+            }
+        }
+        p[i] = v;
+        i = i + 1;
+    }
+}
+
+unsafe fn hash_bytes(p: *u8, n: i64) u32 {
+    var h: u32 = 2166136261;
+    var i: i64 = 0;
+    while (i < n) {
+        let b: u32 = (p[i]).trunc_u32();
+        h = ((h ^ b) * 16777619).trunc_u32();
+        i = i + 1;
+    }
+    return h;
+}
+
+unsafe fn vector(inp: *u8, comp: *u8, dec: *u8, len: i64, pat: i64, mode: i64, want_n: i64, want_chash: i64) bool {
+    fill_input(inp, len, pat);
+    var n: i64 = 0;
+    if (mode == 1) {
+        n = fastlz::fastlz_compress_level(1, inp, len.trunc_i32(), comp).trunc_i64();
+    } else if (mode == 2) {
+        n = fastlz::fastlz_compress_level(2, inp, len.trunc_i32(), comp).trunc_i64();
+    } else {
+        n = fastlz::fastlz_compress(inp, len.trunc_i32(), comp).trunc_i64();
+    }
+    if (n != want_n || hash_bytes(comp, n) != want_chash.trunc_u32()) {
+        return false;
+    }
+    let m: i64 = fastlz::fastlz_decompress(comp, n.trunc_i32(), dec, len.trunc_i32()).trunc_i64();
+    if (m != len) {
+        return false;
+    }
+    var i: i64 = 0;
+    while (i < len) {
+        if (dec[i] != inp[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    let r: i64 = fastlz::fastlz_decompress(comp, n.trunc_i32(), dec, (len - 1).trunc_i32()).trunc_i64();
+    return r == 0;
+}
+
+unsafe fn main() i64 {
+    var inp: [4352]u8 = [];
+    var comp: [4352]u8 = [];
+    var dec: [4352]u8 = [];
+    let p: *u8 = ptr(inp);
+    let c: *u8 = ptr(comp);
+    let d: *u8 = ptr(dec);
+    if (!vector(p, c, d, 16, 0, 1, 17, 1454940286) ||
+        !vector(p, c, d, 16, 3, 2, 17, 2613038593) ||
+        !vector(p, c, d, 97, 5, 2, 46, 3337183744) ||
+        !vector(p, c, d, 256, 2, 2, 264, 3642456701) ||
+        !vector(p, c, d, 4096, 0, 2, 28, 1129258443) ||
+        !vector(p, c, d, 4096, 5, 1, 1702, 206035334) ||
+        !vector(p, c, d, 4096, 5, 2, 1702, 200867430) ||
+        !vector(p, c, d, 4096, 3, 1, 4224, 3379979867)) {
+        return 1;
+    }
+    return 42;
+}

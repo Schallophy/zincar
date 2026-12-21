@@ -1,0 +1,200 @@
+include "@ROOT@/rt/zcr.zcr";
+use fastlz
+
+const GUARD = 32;
+const MAX_INPUT = 131200;
+const MAX_COMP = 140000;
+const MAX_DEC = 131200;
+
+unsafe fn fill_input(p: *u8, len: i64, pattern: i64) {
+    var st: u32 = 305419896;
+    var i: i64 = 0;
+    while (i < len) {
+        st = (st * 1664525 + 1013904223).trunc_u32();
+        let rnd: u8 = ((st >> 24) & 255).trunc_u8();
+        var v: u8 = 0;
+        if (pattern == 0) {
+            v = 0;
+        } else if (pattern == 1) {
+            v = 90;
+        } else if (pattern == 2) {
+            v = (i & 255).trunc_u8();
+        } else if (pattern == 3) {
+            v = rnd;
+        } else if (pattern == 4) {
+            v = ((i / 97) & 255).trunc_u8();
+        } else {
+            if ((i & 63) < 48) {
+                v = ((((i >> 6) * 29) + ((i & 7) * 11)) & 255).trunc_u8();
+            } else {
+                v = rnd;
+            }
+        }
+        p[i] = v;
+        i = i + 1;
+    }
+}
+
+unsafe fn hash_bytes(p: *u8, n: i64) u32 {
+    var h: u32 = 2166136261;
+    var i: i64 = 0;
+    while (i < n) {
+        let b: u32 = (p[i]).trunc_u32();
+        h = ((h ^ b) * 16777619).trunc_u32();
+        i = i + 1;
+    }
+    return h;
+}
+
+unsafe fn fill_bytes(p: *u8, start: i64, n: i64, v: i64) {
+    var i: i64 = 0;
+    let b: u8 = v.trunc_u8();
+    while (i < n) {
+        p[start + i] = b;
+        i = i + 1;
+    }
+}
+
+unsafe fn check_bytes(p: *u8, start: i64, n: i64, v: i64) bool {
+    var i: i64 = 0;
+    let b: u8 = v.trunc_u8();
+    while (i < n) {
+        if (p[start + i] != b) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+unsafe fn main() i64 {
+    var in_store: [131264]u8 = [];
+    var comp_store: [140064]u8 = [];
+    var dec_store: [131264]u8 = [];
+    var lengths: [24]i64 = [16, 17, 31, 32, 33, 63, 64, 65, 97, 127, 128, 255, 256, 511, 512, 1000,
+        4096, 8192, 16384, 32768, 65535, 65536, 65537, 131072];
+    let in_base: *u8 = ptr(in_store);
+    let comp_base: *u8 = ptr(comp_store);
+    let dec_base: *u8 = ptr(dec_store);
+    let in: *u8 = in_base + GUARD;
+    let comp: *u8 = comp_base + GUARD;
+    let dec: *u8 = dec_base + GUARD;
+
+    var li: i64 = 0;
+    while (li < 24) {
+        let len: i64 = lengths[li];
+        var pat: i64 = 0;
+        while (pat < 6) {
+            fill_input(in, len, pat);
+            fill_bytes(in_base, 0, GUARD, 161);
+            fill_bytes(in_base, GUARD + len, GUARD, 162);
+            let ihash: u32 = hash_bytes(in, len);
+            var mode: i64 = 1;
+            while (mode <= 3) {
+                let comp_cap: i64 = len + len / 16 + 128;
+                if (comp_cap > MAX_COMP || len > MAX_DEC) {
+                    zcr_print("FAIL capacity\n");
+                    return 1;
+                }
+                fill_bytes(comp_base, 0, GUARD, 193);
+                fill_bytes(comp_base, GUARD + comp_cap, GUARD, 194);
+                fill_bytes(comp, 0, comp_cap, 204);
+                var n: i64 = 0;
+                if (mode == 1) {
+                    n = fastlz::fastlz_compress_level(1, in, len.trunc_i32(), comp).trunc_i64();
+                } else if (mode == 2) {
+                    n = fastlz::fastlz_compress_level(2, in, len.trunc_i32(), comp).trunc_i64();
+                } else {
+                    n = fastlz::fastlz_compress(in, len.trunc_i32(), comp).trunc_i64();
+                }
+                if (n <= 0 || n > comp_cap ||
+                    !check_bytes(in_base, 0, GUARD, 161) ||
+                    !check_bytes(in_base, GUARD + len, GUARD, 162) ||
+                    !check_bytes(comp_base, 0, GUARD, 193) ||
+                    !check_bytes(comp_base, GUARD + comp_cap, GUARD, 194) ||
+                    !check_bytes(comp, n, comp_cap - n, 204)) {
+                    zcr_print("FAIL compress\n");
+                    return 1;
+                }
+                let chash: u32 = hash_bytes(comp, n);
+                zcr_print("C "); zcr_putn(len); zcr_print(" "); zcr_putn(pat);
+                zcr_print(" "); zcr_putn(mode); zcr_print(" "); zcr_putn(n);
+                zcr_print(" "); zcr_putn(ihash); zcr_print(" "); zcr_putn(chash);
+                zcr_print("\n");
+
+                fill_bytes(dec_base, 0, GUARD, 209);
+                fill_bytes(dec, 0, len, 204);
+                fill_bytes(dec_base, GUARD + len, GUARD, 210);
+                let m: i64 = fastlz::fastlz_decompress(comp, n.trunc_i32(), dec, len.trunc_i32()).trunc_i64();
+                var same: bool = m == len;
+                if (same) {
+                    var j: i64 = 0;
+                    while (j < len) {
+                        if (dec[j] != in[j]) {
+                            same = false;
+                        }
+                        j = j + 1;
+                    }
+                }
+                if (!same ||
+                    !check_bytes(dec_base, 0, GUARD, 209) ||
+                    !check_bytes(dec_base, GUARD + len, GUARD, 210)) {
+                    zcr_print("FAIL decompress\n");
+                    return 1;
+                }
+                zcr_print("D "); zcr_putn(len); zcr_print(" "); zcr_putn(pat);
+                zcr_print(" "); zcr_putn(mode); zcr_print(" "); zcr_putn(m);
+                zcr_print(" "); zcr_putn(hash_bytes(dec, m)); zcr_print("\n");
+
+                let maxout: i64 = len - 1;
+                fill_bytes(dec_base, 0, GUARD, 209);
+                fill_bytes(dec, 0, maxout, 204);
+                fill_bytes(dec_base, GUARD + maxout, GUARD, 227);
+                let r: i64 = fastlz::fastlz_decompress(comp, n.trunc_i32(), dec, maxout.trunc_i32()).trunc_i64();
+                if (r != 0 ||
+                    !check_bytes(dec_base, 0, GUARD, 209) ||
+                    !check_bytes(dec_base, GUARD + maxout, GUARD, 227)) {
+                    zcr_print("FAIL maxout\n");
+                    return 1;
+                }
+                zcr_print("M "); zcr_putn(len); zcr_print(" "); zcr_putn(pat);
+                zcr_print(" "); zcr_putn(mode); zcr_print(" "); zcr_putn(r);
+                zcr_print(" "); zcr_putn(hash_bytes(dec, maxout)); zcr_print("\n");
+                mode = mode + 1;
+            }
+            pat = pat + 1;
+        }
+        li = li + 1;
+    }
+
+    fill_input(in, 64, 3);
+    fill_bytes(comp_base, 0, GUARD, 193);
+    fill_bytes(comp_base, GUARD + 128, GUARD, 194);
+    fill_bytes(comp, 0, 128, 204);
+    let r0: i64 = fastlz::fastlz_compress_level(0, in, 64, comp).trunc_i64();
+    let r3: i64 = fastlz::fastlz_compress_level(3, in, 64, comp).trunc_i64();
+    if (r0 != 0 || r3 != 0 ||
+        !check_bytes(comp_base, 0, GUARD, 193) ||
+        !check_bytes(comp_base, GUARD + 128, GUARD, 194) ||
+        !check_bytes(comp, 0, 128, 204)) {
+        zcr_print("FAIL invalid level\n");
+        return 1;
+    }
+    zcr_print("E "); zcr_putn(r0); zcr_print(" "); zcr_putn(r3);
+    zcr_print(" "); zcr_putn(hash_bytes(comp, 128)); zcr_print("\n");
+
+    fill_bytes(dec_base, 0, GUARD, 209);
+    fill_bytes(dec, 0, 64, 204);
+    fill_bytes(dec_base, GUARD + 64, GUARD, 210);
+    comp[0] = 128;
+    let bad: i64 = fastlz::fastlz_decompress(comp, 1, dec, 64).trunc_i64();
+    if (bad != 0 ||
+        !check_bytes(dec_base, 0, GUARD, 209) ||
+        !check_bytes(dec_base, GUARD + 64, GUARD, 210) ||
+        !check_bytes(dec, 0, 64, 204)) {
+        zcr_print("FAIL invalid compressed level\n");
+        return 1;
+    }
+    zcr_print("F "); zcr_putn(bad); zcr_print(" "); zcr_putn(hash_bytes(dec, 64)); zcr_print("\n");
+    return 0;
+}
