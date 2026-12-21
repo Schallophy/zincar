@@ -522,6 +522,7 @@ fn ra_plan_target(g, f) {
         put64(fl + s * 8, 0 - 1);
         put64(ll + s * 8, 0 - 1);
         put64(uc + s * 8, 0);
+        put8(ldef + RA_LIVE_WORDS * 8 - RA_SLOTS_MAX + s, 0);
         s = s + 1;
     }
 
@@ -579,6 +580,7 @@ fn ra_plan_target(g, f) {
         while (i2 >= get64(bs + b * 8)) {
             // Compute live_before[i] first, then record the endpoints: when a value's last use
             // happens on this instruction, the endpoint must include it, or the next block could reuse its register too early.
+            ra_copy(ldef, lbuf, words);
             ra_xfer(g, get64(iv + i2 * 8), lbuf, words);
             s = 0;
             while (s < nslots) {
@@ -588,6 +590,7 @@ fn ra_plan_target(g, f) {
                     }
                     if (i2 > get64(ll + s * 8)) {
                         put64(ll + s * 8, i2);
+                        put8(ldef + RA_LIVE_WORDS * 8 - RA_SLOTS_MAX + s, 1 - ra_bit(ldef, s));
                     }
                 }
                 s = s + 1;
@@ -675,12 +678,12 @@ fn ra_plan_target(g, f) {
         let cur = get64(idx + r * 8);
         let cs = get64(ist + cur * 8);
 
-        // An interval expires only when its end < the current start; equal still counts as overlapping (sharing needs disjoint intervals).
         var k = 0;
         var nk = 0;
         while (k < an) {
             let ii = get64(act + k * 8);
-            if (get64(ien + ii * 8) >= cs) {
+      if (get64(ien+ii*8) > cs || (get64(ien+ii*8) == cs &&
+        (get64(fd + get64(isl + cur * 8) * 8) != cs || get8(ldef + RA_LIVE_WORDS * 8 - RA_SLOTS_MAX + get64(isl + ii * 8)) != 1))){
                 put64(act + nk * 8, ii);
                 nk = nk + 1;
             }

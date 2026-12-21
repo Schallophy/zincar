@@ -779,24 +779,17 @@ fn opt_redef(y,x,od){
 fn opt_cse(f){
   let hist=alloc(32*8); var pos=0; var cnt=0; var x=fn_head(f);
   while (x!=0){
-    let k=ik(x);
-    if (k==6 || k==7 || k==8 || k==10){ pos=0; cnt=0; }
-    else if (k==3){
-      let op=i_f1(x);
-      if (op>=1 && op<=16 && op!=4 && op!=5){
-        var hit=0-1; var t=1;
-        while (t<=cnt && hit < 0){
-          let y=get64(hist+(((pos-t)&31)*8));
-          if (opt_same(y,x)!=0){
-            let yd=i_dst(y);
-            if (opt_read_slot(x,0,yd)==0 && opt_read_slot(x,1,yd)==0 &&
-              opt_redef(y,x,yd)==0){ hit=yd; }
-          }
-          t=t+1;
-        }
-        if (hit>=0){ opt_to_copy(x,1,hit); }
-        else { put64(hist+((pos&31)*8),x); pos=pos+1; if (cnt < 32){ cnt=cnt+1; } }
+    if (ik(x)==6 || ik(x)==7 || ik(x)==8 || ik(x)==10){ pos=0; cnt=0; }
+    else if (ik(x)==3 && i_f1(x)>=1 && i_f1(x)<=16 && i_f1(x)!=4 && i_f1(x)!=5){
+      var hit=0-1; var t=1;
+      while (t<=cnt && hit < 0){
+        let y=get64(hist+(((pos-t)&31)*8));
+        if (opt_same(y,x)!=0 && opt_read_slot(x,0,i_dst(y))==0 &&
+          opt_read_slot(x,1,i_dst(y))==0 && opt_redef(y,x,i_dst(y))==0){ hit=i_dst(y); }
+        t=t+1;
       }
+      if (hit>=0){ opt_to_copy(x,1,hit); }
+      else { put64(hist+((pos&31)*8),x); pos=pos+1; if (cnt < 32){ cnt=cnt+1; } }
     }
     x=i_next(x);
   }
