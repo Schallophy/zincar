@@ -219,13 +219,13 @@ Re-measured on the same host with
 
 | Mode | Baseline native `--opt` median (s) | Baseline min (s) | Baseline Rel. C | After native `--opt` median (s) | After min (s) | After Rel. C | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| compress-L1 | 0.692643 | 0.688546 | 0.250 | 0.216667 | 0.214912 | 0.804 | 3.20× |
-| compress-L2 | 0.612336 | 0.606634 | 0.249 | 0.190087 | 0.189997 | 0.808 | 3.22× |
-| decompress-L1 | 0.366792 | 0.362644 | 0.261 | 0.120623 | 0.119933 | 0.767 | 3.04× |
-| decompress-L2 | 0.340252 | 0.339287 | 0.300 | 0.125036 | 0.123472 | 0.822 | 2.72× |
+| compress-L1 | 0.692643 | 0.688546 | 0.250 | 0.211886 | 0.208218 | 0.806 | 3.27× |
+| compress-L2 | 0.612336 | 0.606634 | 0.249 | 0.187846 | 0.185781 | 0.808 | 3.26× |
+| decompress-L1 | 0.366792 | 0.362644 | 0.261 | 0.116034 | 0.114784 | 0.775 | 3.16× |
+| decompress-L2 | 0.340252 | 0.339287 | 0.300 | 0.119784 | 0.117230 | 0.872 | 2.84× |
 
 The native `--opt` binary shrank from 15,862 to 12,112 bytes and native
-`--opt` now reaches 0.767–0.822 of C `-O2` throughput (1.22–1.30× slower),
+`--opt` now reaches 0.775–0.872 of C `-O2` throughput (1.15–1.29× slower),
 down from 3.3–4.0× slower in the baseline run. Checksums stayed
 `243421649/36679`, `234013665/35336`, `3935129393/36679` and
 `3935129393/35336` for the four modes. The LLVM `--opt` path remained at or

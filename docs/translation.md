@@ -515,12 +515,12 @@ here.
 After the native optimization follow-up (bounded-loop/non-leaf inlining,
 boolean/mask/CSE folds, branch/memory/register emission and capacity-neutral
 source formatting), the same harness was re-run on the current Linux x86-64
-container: C `clang-18 -O2` measured 0.3419 s XXH32 / 0.1746 s XXH64, native
-`--opt` 0.8952 s / 0.6029 s (2.62× / 3.45× slower than C), and LLVM `--opt`
-0.3363 s / 0.1704 s versus C 0.3388 s / 0.1687 s (parity within noise), with
+container: C `clang-18 -O2` measured 0.3349 s XXH32 / 0.1663 s XXH64, native
+`--opt` 0.8750 s / 0.5802 s (2.61× / 3.49× slower than C), and LLVM `--opt`
+0.3427 s / 0.1748 s versus C 0.3438 s / 0.1742 s (parity within noise), with
 all checksums unchanged. On the same host before the native changes, native
 `--opt` was 2.4083 s XXH32 / 0.8011 s XXH64 with an 8088-byte binary; after
-the changes it is 0.8952 s / 0.6029 s with a 6659-byte binary, so xxHash
+the changes it is 0.8750 s / 0.5802 s with a 6659-byte binary, so xxHash
 improved rather than regressed and the LLVM path stayed at parity.
 
 ### FastLZ compression/decompression (second vendor workload)
@@ -541,38 +541,39 @@ PATH="/tmp/clang18shim:$PATH" BENCH_REPS=5 vendor/fastlz/tests/bench.sh 500 6553
 ```
 
 Measured on the same Linux x86-64 container (Ubuntu 26.04.1, Intel Xeon
-E5-2650L v4 @ 1.70 GHz, 4 vCPUs; C reference and LLVM backend both Clang
-18.1.8; 500 iterations × 65536 bytes = 31.25 MiB per process, median of 5):
+E5-2650L v4 @ 1.70 GHz, 4 vCPUs; C reference Clang 18.1.8 and the LLVM
+backend host `clang` 22.1.2; 500 iterations × 65536 bytes = 31.25 MiB per
+process, median of 5):
 
 | Mode | Build | Median (s) | Min (s) | MiB/s | Rel. C |
 | --- | --- | ---: | ---: | ---: | ---: |
-| compress-L1 | C (`clang-18 -O2`) | 0.174229 | 0.173650 | 179.36 | 1.000 |
-| compress-L1 | Zincar native default | 2.212635 | 2.196659 | 14.12 | 0.079 |
-| compress-L1 | Zincar native `--opt` | 0.216667 | 0.214912 | 144.23 | 0.804 |
-| compress-L1 | Zincar LLVM default | 0.588060 | 0.577066 | 53.14 | 0.296 |
-| compress-L1 | Zincar LLVM `--opt` | 0.167266 | 0.165347 | 186.83 | 1.042 |
-| compress-L2 | C (`clang-18 -O2`) | 0.153603 | 0.152424 | 203.45 | 1.000 |
-| compress-L2 | Zincar native default | 2.083901 | 2.064523 | 15.00 | 0.074 |
-| compress-L2 | Zincar native `--opt` | 0.190087 | 0.189997 | 164.40 | 0.808 |
-| compress-L2 | Zincar LLVM default | 0.532484 | 0.529665 | 58.69 | 0.288 |
-| compress-L2 | Zincar LLVM `--opt` | 0.137354 | 0.137053 | 227.51 | 1.118 |
-| decompress-L1 | C (`clang-18 -O2`) | 0.092493 | 0.092116 | 337.86 | 1.000 |
-| decompress-L1 | Zincar native default | 0.932946 | 0.932059 | 33.50 | 0.099 |
-| decompress-L1 | Zincar native `--opt` | 0.120623 | 0.119933 | 259.07 | 0.767 |
-| decompress-L1 | Zincar LLVM default | 0.323270 | 0.320459 | 96.67 | 0.286 |
-| decompress-L1 | Zincar LLVM `--opt` | 0.077190 | 0.075832 | 404.85 | 1.198 |
-| decompress-L2 | C (`clang-18 -O2`) | 0.102752 | 0.101428 | 304.13 | 1.000 |
-| decompress-L2 | Zincar native default | 0.954923 | 0.941519 | 32.73 | 0.108 |
-| decompress-L2 | Zincar native `--opt` | 0.125036 | 0.123472 | 249.93 | 0.822 |
-| decompress-L2 | Zincar LLVM default | 0.322665 | 0.316431 | 96.85 | 0.318 |
-| decompress-L2 | Zincar LLVM `--opt` | 0.087469 | 0.086420 | 357.27 | 1.175 |
+| compress-L1 | C (`clang-18 -O2`) | 0.170721 | 0.168762 | 183.05 | 1.000 |
+| compress-L1 | Zincar native default | 2.139168 | 2.126355 | 14.61 | 0.080 |
+| compress-L1 | Zincar native `--opt` | 0.211886 | 0.208218 | 147.48 | 0.806 |
+| compress-L1 | Zincar LLVM default | 0.570347 | 0.559367 | 54.79 | 0.299 |
+| compress-L1 | Zincar LLVM `--opt` | 0.163534 | 0.162329 | 191.09 | 1.044 |
+| compress-L2 | C (`clang-18 -O2`) | 0.151706 | 0.149844 | 205.99 | 1.000 |
+| compress-L2 | Zincar native default | 2.025931 | 1.988913 | 15.43 | 0.075 |
+| compress-L2 | Zincar native `--opt` | 0.187846 | 0.185781 | 166.36 | 0.808 |
+| compress-L2 | Zincar LLVM default | 0.517920 | 0.515035 | 60.34 | 0.293 |
+| compress-L2 | Zincar LLVM `--opt` | 0.133552 | 0.132683 | 233.99 | 1.136 |
+| decompress-L1 | C (`clang-18 -O2`) | 0.089946 | 0.089811 | 347.43 | 1.000 |
+| decompress-L1 | Zincar native default | 0.889549 | 0.889357 | 35.13 | 0.101 |
+| decompress-L1 | Zincar native `--opt` | 0.116034 | 0.114784 | 269.32 | 0.775 |
+| decompress-L1 | Zincar LLVM default | 0.317694 | 0.313594 | 98.37 | 0.283 |
+| decompress-L1 | Zincar LLVM `--opt` | 0.076884 | 0.075703 | 406.46 | 1.170 |
+| decompress-L2 | C (`clang-18 -O2`) | 0.104447 | 0.101360 | 299.19 | 1.000 |
+| decompress-L2 | Zincar native default | 0.885381 | 0.876165 | 35.30 | 0.118 |
+| decompress-L2 | Zincar native `--opt` | 0.119784 | 0.117230 | 260.89 | 0.872 |
+| decompress-L2 | Zincar LLVM default | 0.316297 | 0.308060 | 98.80 | 0.330 |
+| decompress-L2 | Zincar LLVM `--opt` | 0.086924 | 0.086101 | 359.51 | 1.202 |
 
 All checksums match exactly on every build and repetition. LLVM `--opt`
 reaches or exceeds C `-O2` throughput (1.04–1.20×) while native `--opt`
-reaches 0.767–0.822 of C (1.22–1.30× slower; native default is 9.3–13.5×
+reaches 0.775–0.872 of C (1.15–1.29× slower; native default is 8.5–13.3×
 slower). Against the pre-follow-up native `--opt` measurements on the same
-host (rel. C 0.245–0.300, 15,862-byte binary), the follow-up is 2.72–3.22×
-faster with a 12,112-byte binary. LLVM default (Clang `-O0`) is 3.5–4.2×
+host (rel. C 0.245–0.300, 15,862-byte binary), the follow-up is 2.84–3.27×
+faster with a 12,112-byte binary. LLVM default (Clang `-O0`) is 3.5–4.1×
 slower than LLVM `--opt`; keeping Clang `-O2` but skipping Zincar `--opt`
 changes results by <1% on compression and ~5.5% on decompress L1, so the
 backend's direct scalar SSA, address and narrow-width IR lowering is the key
