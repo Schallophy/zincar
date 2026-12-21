@@ -204,6 +204,11 @@ fn check_plain(st, fails, fbuf, name, a0, a1, a2, a3, zjq, ref, env, tmp) i64 {
     return check(st, fails, fbuf, name, 0, a0, a1, a2, a3, zjq, ref, env, tmp);
 }
 
+fn compare_finish(code, tmp, env) i64 {
+    if (tl_rm_rf(tmp, env) != 0) { tl_err("zjq compare: cannot remove scratch directory\n"); }
+    return code;
+}
+
 fn main(hp, sp) i64 {
     var quick = 0;
     var ai = 1;
@@ -247,7 +252,7 @@ fn main(hp, sp) i64 {
     put64(bav + 56, 0);
     if (tl_run_quiet(bav, env) != 0) {
         tl_err("[build] FAILED\n");
-        return 2;
+        return compare_finish(2, tmp, env);
     }
     tl_out("[build] cc -> ref\n");
     let cav = alloc(16 * 8);
@@ -262,7 +267,7 @@ fn main(hp, sp) i64 {
     put64(cav + 64, 0);
     if (tl_run_quiet(cav, env) != 0) {
         tl_err("[build] FAILED\n");
-        return 2;
+        return compare_finish(2, tmp, env);
     }
 
     let st = alloc(16);
@@ -446,7 +451,7 @@ fn main(hp, sp) i64 {
             tl_out("\n");
             fi = fi + 1;
         }
-        return 1;
+        return compare_finish(1, tmp, env);
     }
-    return 0;
+    return compare_finish(0, tmp, env);
 }

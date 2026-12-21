@@ -240,13 +240,19 @@ fn boot_uname(flag, av, out, env) i64 {
     return n;
 }
 
-fn boot_finish(code, env, rmav, keep) i64 {
+fn boot_finish(code, env, dir, keep) i64 {
     if (code == 0) {
         tst_out("S10-BOOTSTRAP PASS\n");
     } else {
         tst_out("S10-BOOTSTRAP FAIL\n");
     }
-    if (keep == 0) { tst_run(rmav, env); }
+    if (keep == 0) {
+        if (tst_rm_rf(dir, env) != 0) {
+            tst_out("bootstrap: cannot remove scratch directory ");
+            tst_out(dir);
+            tst_out("\n");
+        }
+    }
     return code;
 }
 
@@ -376,11 +382,6 @@ fn main(hp, sp) i64 {
     let cav = alloc((5 + LIVE_MAIN_MODULE_MAX) * 8);
     let aav = alloc(4 * 8);
     let hav = alloc(4 * 8);
-    let rmav = alloc(4 * 8);
-    put64(rmav + 0, "/bin/rm");
-    put64(rmav + 8, "-rf");
-    put64(rmav + 16, dir);
-    put64(rmav + 24, 0);
 
     tst_out("[1/5] Python compiles only seed/ (");
     tst_out(target);
@@ -393,18 +394,18 @@ fn main(hp, sp) i64 {
     put64(pyav + 40, seed1);
     put64(pyav + 48, 0);
     if (boot_plain("zincarc failed on seed/main.zcr", pyav, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     let as_src = boot_as_source(py, target, ".", "seed/as.zcr", dir, env);
-    if (as_src == 0) { return boot_finish(1, env, rmav, keep); }
+    if (as_src == 0) { return boot_finish(1, env, dir, keep); }
     put64(pyav + 16, as_src);
     put64(pyav + 40, seedas);
     if (boot_plain("zincarc failed on seed/as.zcr", pyav, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (tst_chmod_x(seed1) != 0 || tst_chmod_x(seedas) != 0) {
         boot_diag("cannot mark seed1 / seed-as executable", buf, 0);
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     tst_out("  \x1b[32m✓\x1b[0m seed1 / seed-as ready\n");
 
@@ -473,25 +474,25 @@ fn main(hp, sp) i64 {
             tst_cat(mainrel, "zincar/main.zcr", "");
         }
         let as_input = boot_as_source(py, target, src, asrel, dir, env);
-        if (as_input == 0) { return boot_finish(1, env, rmav, keep); }
+        if (as_input == 0) { return boot_finish(1, env, dir, keep); }
         let probe_code = boot_stack_code(cav, prev1, tflag, env, buf);
-        if (probe_code != 0 && probe_code != 2) { return boot_finish(1, env, rmav, keep); }
+        if (probe_code != 0 && probe_code != 2) { return boot_finish(1, env, dir, keep); }
         let flag = boot_stack_flag(probe_code);
         if (boot_build_in_modules("anchor as compile failed", src, cav, prev1, as_input,
                                   tflag, flag, "compiler/as.modules", ancas_s, 0, env, buf, CAP - 1) != 0) {
-            return boot_finish(1, env, rmav, keep);
+            return boot_finish(1, env, dir, keep);
         }
         if (boot_build_in("anchor as assemble failed", src, aav, prev_as, ancas_s,
                           tflag, 0, ancas, 1, env, buf, CAP - 1) != 0) {
-            return boot_finish(1, env, rmav, keep);
+            return boot_finish(1, env, dir, keep);
         }
         if (boot_build_in_modules("anchor main compile failed", src, cav, prev1, mainrel,
                                   tflag, flag, "compiler/main.modules", anc1s, 0, env, buf, CAP - 1) != 0) {
-            return boot_finish(1, env, rmav, keep);
+            return boot_finish(1, env, dir, keep);
         }
         if (boot_build_in("anchor main assemble failed", src, aav, ancas, anc1s,
                           tflag, 0, anc1, 1, env, buf, CAP - 1) != 0) {
-            return boot_finish(1, env, rmav, keep);
+            return boot_finish(1, env, dir, keep);
         }
         prev1 = anc1;
         prev_as = ancas;
@@ -502,7 +503,7 @@ fn main(hp, sp) i64 {
     }
 
     let probe_code = boot_stack_code(cav, prev1, tflag, env, buf);
-    if (probe_code != 0) { return boot_finish(1, env, rmav, keep); }
+    if (probe_code != 0) { return boot_finish(1, env, dir, keep); }
     // Ask the producer for the target generation's reserve explicitly.
     // The previous compiler's own "compiler" profile is historical.
     let flag = alloc(32);
@@ -512,48 +513,48 @@ fn main(hp, sp) i64 {
     put8(flag + done, 0);
     if (boot_build_live_as("previous compiler failed to compile compiler/as.zcr", cav, prev1,
                    tflag, flag, zcas, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (boot_build("previous assembler failed to assemble zincar-as", aav, prev_as, zcas,
                    tflag, zas, 1, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (boot_build_live_main("previous compiler failed to compile compiler/main.zcr", cav, prev1,
                    tflag, flag, z1s, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (boot_build("current assembler failed to assemble zincar1", aav, zas, z1s,
                    tflag, z1, 1, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (boot_build("zincar1 failed to compile tools/sha256.zcr", cav, z1, "tools/sha256.zcr",
                    tflag, shacas, 0, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (boot_build("zincar-as failed to assemble sha256", aav, zas, shacas,
                    tflag, shabin, 1, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     tst_out("  \x1b[32m✓\x1b[0m zincar1 / zincar-as / sha256 ready\n");
 
     tst_out("[3/5] zincar1 / zincar-as assemble zincar2\n");
     if (boot_build_live_main("zincar1 failed to compile compiler/main.zcr", cav, z1,
                    tflag, "--stack=compiler", z2s, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (boot_build("zincar-as failed to assemble zincar2", aav, zas, z2s,
                    tflag, z2, 1, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
 
     tst_out("[4/5] zincar2 / zincar-as assemble zincar3\n");
     if (boot_build_live_main("zincar2 failed to compile compiler/main.zcr", cav, z2,
                    tflag, "--stack=compiler", z3s, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (boot_build("zincar-as failed to assemble zincar3", aav, zas, z3s,
                    tflag, z3, 1, env, buf, CAP - 1) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
 
     tst_out("[5/5] Convergence and behavior\n");
@@ -561,11 +562,11 @@ fn main(hp, sp) i64 {
     let n3 = tst_read(z3s, rbuf, CAP - 1);
     if (n2 < 0 || n3 < 0) {
         boot_diag("cannot read the second/third-generation assembly", buf, 0);
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (tst_eq(buf, n2, rbuf, n3) == 0) {
         boot_diag("zincar2/zincar3 assembler differs", buf, 0);
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
 
     let h1 = alloc(256);
@@ -575,7 +576,7 @@ fn main(hp, sp) i64 {
     let l2 = boot_hash("sha256 failed on zincar2", hav, shabin, z2, h2, env, rbuf, CAP - 1);
     let l3 = boot_hash("sha256 failed on zincar3", hav, shabin, z3, h3, env, buf, CAP - 1);
     if (l1 < 0 || l2 < 0 || l3 < 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     if (tst_eq(h1, l1, h2, l2) == 0 || tst_eq(h2, l2, h3, l3) == 0) {
         tst_out("  \x1b[31m✗\x1b[0m hash mismatch across three generations: ");
@@ -585,7 +586,7 @@ fn main(hp, sp) i64 {
         tst_out(" / ");
         tst_out(h3);
         tst_out("\n");
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     tst_out("      Three generations have identical sha256: ");
     if (l1 > 16) { tst_outn(h1, 16); } else { tst_out(h1); }
@@ -594,7 +595,7 @@ fn main(hp, sp) i64 {
     if (boot_example(z3, zas, tflag, dir, "fib", "examples/fib.zcr", 55, env, buf) != 0 ||
         boot_example(z3, zas, tflag, dir, "samples", "examples/samples.zcr", 42, env, buf) != 0 ||
         boot_example(z3, zas, tflag, dir, "result", "examples/result.zcr", 42, env, buf) != 0) {
-        return boot_finish(1, env, rmav, keep);
+        return boot_finish(1, env, dir, keep);
     }
     let litsrc = alloc(512);
     tst_path(litsrc, dir, "typed_literals.zcr");
@@ -610,5 +611,5 @@ fn main(hp, sp) i64 {
     tst_out(dir);
     tst_out("\n");
     tst_out("  \x1b[32m✓\x1b[0m Python → seed → zincar1 → zincar2 → zincar3\n");
-    return boot_finish(0, env, rmav, keep);
+    return boot_finish(0, env, dir, keep);
 }

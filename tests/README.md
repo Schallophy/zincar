@@ -15,12 +15,21 @@ The reason is in `ARCHITECTURE.md` §2 M3: if tests depend on internal functions
 ./bin/zincar test --list       # names the runner knows
 ./bin/zincar test --trust      # also run S10 (seed -> anchors -> three generations); CI does
 ./bin/zincar test --strict     # fail while any legacy shell suite remains
+./bin/zincar test --keep-scratch  # retain and print the /tmp/zcr-run-<pid> scratch directory
 ```
 
 `fast` does not verify the Python→seed trust chain, three-generation hashes, cold build, arm64 or
 regalloc/capacity; it is only for day-to-day work. The `cached` pass stamp is accounted by the content hashes of source + tests +
 golden + tool scripts, and any change falls back to the full run; to force a rerun,
 drop `--cached`.
+
+Test and tool scratch directories use fixed `/tmp` prefixes with a PID suffix (`zcr-run-`, `zincar-bootstrap-`,
+`zcr-baseline-`). Every normal and error exit removes the caller's directory through the shared validated
+`/bin/rm -rf` helper after child processes have been reaped. `--keep-scratch` (or `ZINCAR_KEEP_SCRATCH=1`)
+retains the runner directory and prints its path for debugging. Before starting the runner, `zincar test` also
+sweeps stale `/tmp` directories owned by the current user whose owner PID is no longer alive; active PIDs,
+symlinks, non-directories and other users' entries are untouched. Set `ZINCAR_NO_SCRATCH_SWEEP=1` to skip
+the sweep.
 
 The runner (`tests/runner.zcr`) owns the suite table and a task pool. Each completed suite frees a slot.
 `python3 -I -B tests/anchor_audit.py` and `tests/anchor_artifact.py` check frozen anchor inventory,
