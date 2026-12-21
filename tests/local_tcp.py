@@ -154,12 +154,13 @@ def main():
             name = out / f"local-tcp-{index}"
             if sys.platform == "win32":
                 name = name.with_suffix(".exe")
-            subprocess.run([options.cli, "build", FIXTURE, "--safe", *flags, "-o", name],
+            subprocess.run([options.cli, "build", FIXTURE, "--safe", *flags,
+                            "--module-source", "lib/decimal.zcr", "-o", name],
                            cwd=ROOT, check=True, timeout=180)
             native_run(name, options.target)
             ir = name.with_suffix(".ir")
             execute = [options.compiler, FIXTURE, "--safe", "--emit=ir", "--stdlib-root=" + (ROOT / "lib").as_posix(),
-                       f"--target={options.target}", *flags]
+                       "--target=" + options.target, "--module-source=lib/decimal.zcr", *flags]
             ir.write_bytes(subprocess.check_output(execute, cwd=ROOT, timeout=90))
             prefix = [sys.executable, "-I", "-B", "-c", PYMODEL, ROOT, ir]
             exercise([*prefix, "real"], os.name != "nt", limit=os.name != "nt")

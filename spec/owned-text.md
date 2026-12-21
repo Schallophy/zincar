@@ -104,7 +104,7 @@ validator as dynamic input.
 ## Fallible Text results
 
 A safe, ordinary non-entry function can return the standard
-`result::Result<Text,E>` after importing `std:result`; `E` must be a
+`result::Result<Text,E>` after `use std.result`; `E` must be a
 concrete integer or `bool`. The authenticated standard carrier is required,
 not a similarly named user enum. Return `Ok(local_text)` to transfer the
 local owner or `Err(error)` to return its scalar error. Both run normal

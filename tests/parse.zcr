@@ -231,7 +231,16 @@ fn ps_pre(st, flat, file, dst, env, errb, errcap) i64 {
     put64(av + 0, flat);
     put64(av + 8, file);
     put64(av + 16, 0);
-    if (zcr_strcmp(file, "compiler/main.zcr") == 0 && live_main_modules(av, 2, main_flags) == 0) {
+    var module_ok = 1;
+    if (zcr_strncmp(file, "compiler/", 9) == 0) {
+        module_ok = live_main_modules(av, 2, main_flags);
+        if (zcr_strcmp(file, "compiler/as.zcr") == 0 || zcr_strcmp(file, "compiler/as_arm64.zcr") == 0 || zcr_strcmp(file, "compiler/a64_codec.zcr") == 0) {
+            module_ok = live_as_modules(av, 2, main_flags);
+        } else if (zcr_strcmp(file, "compiler/jitc.zcr") == 0) {
+            module_ok = live_jitc_modules(av, 2, main_flags);
+        }
+    }
+    if (module_ok == 0) {
         tst_bad(st, "invalid live compiler module list");
         return 0;
     }
@@ -368,7 +377,16 @@ fn ps_live_ast(st, ast, sha, file, name, actual, env, repeat) {
     put64(av + 8, file);
     put64(av + 16, "--source-tree");
     put64(av + 24, 0);
-    if (zcr_strcmp(file, "compiler/main.zcr") == 0 && live_main_modules(av, 3, main_flags) == 0) {
+    var module_ok = 1;
+    if (zcr_strncmp(file, "compiler/", 9) == 0) {
+        module_ok = live_main_modules(av, 3, main_flags);
+        if (zcr_strcmp(file, "compiler/as.zcr") == 0 || zcr_strcmp(file, "compiler/as_arm64.zcr") == 0 || zcr_strcmp(file, "compiler/a64_codec.zcr") == 0) {
+            module_ok = live_as_modules(av, 3, main_flags);
+        } else if (zcr_strcmp(file, "compiler/jitc.zcr") == 0) {
+            module_ok = live_jitc_modules(av, 3, main_flags);
+        }
+    }
+    if (module_ok == 0) {
         tst_bad(st, "invalid live compiler module list");
         return 0;
     }

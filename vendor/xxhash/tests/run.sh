@@ -39,7 +39,7 @@ check $? "build C reference harness"
 cp "$VENDOR/src/xxhash.zcr" "$TMP/xxhash.zcr"
 sed "s#@ROOT@#$ROOT#g" "$HERE/diff_zincar.zcr.in" > "$TMP/diff_zincar.zcr"
 "$ZINCAR" build "$TMP/diff_zincar.zcr" --target=linux-x86_64 --opt \
-    -o "$TMP/diff_zincar" >"$TMP/zc.log" 2>&1
+    --module-source "$TMP/xxhash.zcr" -o "$TMP/diff_zincar" >"$TMP/zc.log" 2>&1
 check $? "compile converted xxHash with Zincar"
 "$TMP/diff_zincar" > "$TMP/zincar.txt"; check $? "run Zincar harness"
 cmp -s "$TMP/ref.txt" "$TMP/zincar.txt"

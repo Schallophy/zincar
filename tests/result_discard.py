@@ -5,7 +5,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = Path("tests/fixtures/result-discard-explicit.zcr")
-IMPORT = 'import "std:result";\n'
+IMPORT = 'use std.result\n'
 SCALAR = ("fn action() result::Result<i64,i64> { "
           "return result::Result<i64,i64>.Err(-7); }\n")
 OWNED = ("fn action() result::Result<Text,i64> { let t = text(); "
@@ -41,7 +41,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         ("too-many", IMPORT + SCALAR + MAIN % "discard(action(), action());",
          b"discard requires exactly one argument"),
         ("plain-int", MAIN % "discard(42);", b"discard requires a non-owning standard Result"),
-        ("option", 'import "std:option";\n' + MAIN % "discard(option::Option<i64>.None());",
+        ("option", 'use std.option\n' + MAIN % "discard(option::Option<i64>.None());",
          b"discard requires a non-owning standard Result"),
         ("same-name", nominal + fake + MAIN % "discard(action());",
          b"discard requires a non-owning standard Result"),

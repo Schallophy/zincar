@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from generic_functions import CLI, ROOT, run, write
 
-IMPORTS = 'import "std:option";\nimport "std:result";\n'
+IMPORTS = 'use std.option\nuse std.result\n'
 MAIN = "fn main() i64 { return 42; }\n"
 
 

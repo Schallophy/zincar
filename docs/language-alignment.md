@@ -26,11 +26,21 @@ threshold before measuring a stable workload.
 
 ## Migrate compiler source before retiring a spelling
 
-Move live, small dependencies to named imports before removing textual
-includes. Use forms understood by the last frozen source anchor, not just
-by an already installed compiler. For example, a qualified quoted module
-import works for shared assembler span checks without expanding them into
-the caller's namespace. Keep the checks unchanged.
+Move live dependencies to `use` directives before removing the legacy
+quoted `import` spelling. `use std.<name>` selects a standard-library module;
+`use <module>` selects a local source that the caller lists explicitly with
+`--module-source PATH` or repeated `module = PATH` entries in `zincar.pkg`.
+Bare `use` never searches the filesystem. Keep every live `.zcr` and
+`.zcr.in` source on this canonical form, and pass the matching source list
+through the launchers, manifests, and test harnesses.
+
+Use forms understood by the last frozen source anchor, not just by an
+already installed compiler. Frozen sources under `bootstrap/`, `seed/`,
+`cc/`, `asm0/` and `seed0/` remain unchanged and may keep the legacy quoted
+form while the anchor chain still compiles them. Keep `import` parsing,
+loading, and module registration working as well: compatibility tests and
+frozen anchor generations still rely on it. Do not retire that support until
+the anchor chain no longer needs it.
 
 The frozen predecessor still requires a semicolon after a return statement,
 even at the end of a line where the live compiler permits omission. Keep

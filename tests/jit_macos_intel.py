@@ -39,7 +39,7 @@ def main():
             "var n: i64 = 40;\nvar bss: i64 = 0;\n"
             "fn value() i64 { n = n + 1; bss = bss + 1; return n + bss; }\n",
             encoding="utf-8")
-        probe.write_text('include "helper.zcr";\nimport "std:io";\n'
+        probe.write_text('include "helper.zcr";\nuse std.io\n'
                          'fn main() i64 { io::write_line(1, "installed"); return value(); }\n',
                          encoding="utf-8")
         if args.installed_root:

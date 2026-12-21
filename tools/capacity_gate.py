@@ -321,7 +321,7 @@ def verify(target, compiler, assembler):
 
         span = work / "output-span.zcr"
         span.write_bytes((
-            'import "../compiler/as_span.zcr";\n'
+            'use as_span;\n'
             'const BIG = 9223372036854775807;\n'
             'fn main() i64 {\n'
             '  if (!as_span::fits(0, 0, 0) || !as_span::fits(4, 4, 8)) { return 1; }\n'
@@ -331,7 +331,7 @@ def verify(target, compiler, assembler):
             '  if (as_span::end(4, 4, 8) != 8 || as_span::end(4, 5, 8) != -1) { return 5; }\n'
             '  if (as_span::end(BIG, 0, BIG) != BIG || as_span::end(BIG, 1, BIG) != -1) { return 6; }\n'
             '  return 42;\n}\n').encode("ascii"))
-        run_fixture(span.name)
+        run_fixture(span.name, "--module-source=../compiler/as_span.zcr")
         arm_data = work / "lawful-arm-data.cas"
         data_bytes = 2 * 1024 * 1024 - 8
         arm_data.write_bytes(
@@ -345,7 +345,7 @@ def verify(target, compiler, assembler):
         print("Assembler output spans: arithmetic and exact measured ARM data", flush=True)
         branch_fits = work / "arm-branch-width.zcr"
         branch_fits.write_bytes((
-            'import "../compiler/as_branch.zcr";\n'
+            'use as_branch;\n'
             'fn main() i64 {\n'
             '  let cond = as_branch::A64_COND_REACH;\n'
             '  let branch = as_branch::A64_BRANCH_REACH;\n'
@@ -360,7 +360,7 @@ def verify(target, compiler, assembler):
             '  if (as_branch::fits(-2, cond) || '
             'as_branch::fits(2, branch)) { return 5; }\n'
             '  return 42;\n}\n').encode('ascii'))
-        run_fixture(branch_fits.name)
+        run_fixture(branch_fits.name, "--module-source=../compiler/as_branch.zcr")
         first, last = (
             ".text\n.globl _start\n_start:\n    cbnz x0, forward\n"
             "back:\n    b done\nsubr:\n    ret\n",

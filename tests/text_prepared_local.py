@@ -74,7 +74,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
          "cannot swap locally prepared Text with raw bytes"),
         ("fn main() i64 { let a = text(); if (1) { let b = a; return text_len(b); } return 0; }",
          "require a direct safe function body statement"),
-        ('import "std:result";\n'
+        ('use std.result\n'
          "fn f(t: Text) result::Result<Text,i64> {"
          " return result::Result<Text,i64>.Ok(t); }"
          " fn main() i64 { let x = text(); match (f(x)) { case Ok(t) { return text_len(t); }"

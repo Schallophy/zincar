@@ -36,6 +36,7 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                                    ("format-runtime", "tests/fixtures/f64/format_runtime.zcr")):
                 built = work / f"{label}-{backend}-{index}"
                 p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
+                        "--module-source", "lib/f64_format.zcr",
                         "-o", built, ROOT / fixture)
                 assert p.returncode == 0, p
                 p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)

@@ -12,7 +12,8 @@
 //   5. non-leaf functions: behaviour across calls stays the same, the prologue saves the
 //      callee-saved registers with stur and every ret restores them with ldur.
 //
-// CLI only: the temporary probe source includes project files, but no module is imported.
+// CLI only: the temporary probe source includes project files and lists
+// compiler/stack_model.zcr as the backend's named module source.
 
 include "lib/suite.zcr";
 include "lib/live_main.zcr";
@@ -106,14 +107,19 @@ fn ra_argv(z1, src, x1, x2, tflag, av) i64 {
 }
 
 // Compile src into cas; returns the exit code, stderr into eb.
-fn ra_cc_with_stack(z1, env, tflag, src, x1, x2, stack, cas, eb, ec, stat) i64 {
+fn ra_cc_with_stack(z1, env, tflag, src, x1, x2, mod, stack, cas, eb, ec, stat) i64 {
     let ob = alloc(CC_CAP);
     let av = alloc(8 * 8);
-    let end = ra_argv(z1, src, x1, x2, tflag, av);
+    var end = ra_argv(z1, src, x1, x2, tflag, av);
+    if (mod != 0) {
+        put64(av + end * 8, mod);
+        end = end + 1;
+    }
     if (stack != 0) {
         put64(av + end * 8, stack);
-        put64(av + (end + 1) * 8, 0);
+        end = end + 1;
     }
+    put64(av + end * 8, 0);
     let r = ra_cap(av, env, ob, CC_CAP - 1, eb, ec, stat);
     let code = tst_code(r);
     if (code == 0) {
@@ -123,7 +129,7 @@ fn ra_cc_with_stack(z1, env, tflag, src, x1, x2, stack, cas, eb, ec, stat) i64 {
 }
 
 fn ra_cc(z1, env, tflag, src, x1, x2, cas, eb, ec, stat) i64 {
-    return ra_cc_with_stack(z1, env, tflag, src, x1, x2, 0, cas, eb, ec, stat);
+    return ra_cc_with_stack(z1, env, tflag, src, x1, x2, 0, 0, cas, eb, ec, stat);
 }
 
 // Assemble cas into bin; returns the exit code.
@@ -144,14 +150,14 @@ fn ra_asm(as, env, tflag, cas, bin, eb, ec, stat) i64 {
 }
 
 // Compile src with the whole toolchain into a fresh executable at bin.
-fn ra_build_with_stack(z1, as, env, tflag, src, x1, x2, stack, cas, bin, eb, stat) i64 {
-    if (ra_cc_with_stack(z1, env, tflag, src, x1, x2, stack, cas, eb, ER_CAP - 1, stat) != 0) { return 1; }
+fn ra_build_with_stack(z1, as, env, tflag, src, x1, x2, mod, stack, cas, bin, eb, stat) i64 {
+    if (ra_cc_with_stack(z1, env, tflag, src, x1, x2, mod, stack, cas, eb, ER_CAP - 1, stat) != 0) { return 1; }
     if (ra_asm(as, env, tflag, cas, bin, eb, ER_CAP - 1, stat) != 0) { return 2; }
     return 0;
 }
 
 fn ra_build(z1, as, env, tflag, src, x1, x2, cas, bin, eb, stat) i64 {
-    return ra_build_with_stack(z1, as, env, tflag, src, x1, x2, 0, cas, bin, eb, stat);
+    return ra_build_with_stack(z1, as, env, tflag, src, x1, x2, 0, 0, cas, bin, eb, stat);
 }
 
 fn ra_path(dst, scratch, name, suffix) i64 {
@@ -367,6 +373,11 @@ fn main(hp, sp) i64 {
     put64(stat, 0);
     let cas = alloc(1024);
     let bin = alloc(1024);
+    let smod = alloc(1024);
+    var qmod = tst_append(smod, 0, "--module-source=");
+    qmod = tst_append(smod, qmod, root);
+    qmod = tst_append(smod, qmod, "/compiler/stack_model.zcr");
+    put8(smod + qmod, 0);
 
     // --- [2/6] probe compilation --------------------------------------------
     tst_out("[2/6] probe compilation\n");
@@ -404,10 +415,10 @@ fn main(hp, sp) i64 {
     if (tst_write_str(psrc, probe_src, env) != 0) { ok = 0; }
     if (tst_write_str(asrc, all_src, env) != 0) { ok = 0; }
     if (ok != 0) {
-        if (ra_build_with_stack(z1, zas, env, tflag, psrc, 0, 0, "--stack=compiler", pcas, probe, eb, stat) != 0) { ok = 0; }
+        if (ra_build_with_stack(z1, zas, env, tflag, psrc, 0, 0, smod, "--stack=compiler", pcas, probe, eb, stat) != 0) { ok = 0; }
     }
     if (ok != 0) {
-        if (ra_build_with_stack(z1, zas, env, tflag, asrc, 0, 0, "--stack=compiler", acas, rall, eb, stat) != 0) { ok = 0; }
+        if (ra_build_with_stack(z1, zas, env, tflag, asrc, 0, 0, smod, "--stack=compiler", acas, rall, eb, stat) != 0) { ok = 0; }
     }
     if (ok != 0) {
         tst_ok(st, "regalloc.zcr and probe compiled successfully");
@@ -548,9 +559,9 @@ fn main(hp, sp) i64 {
         let ncas = alloc(1024);
         ra_path(ncas, scratch, "ra_norg", ".s");
         var bok = 1;
-        if (ra_build_with_stack(z1, zas, env, tflag, psrc, "--opt", 0, "--stack=compiler", ocas, oprobe, eb, stat) != 0) { bok = 0; }
+        if (ra_build_with_stack(z1, zas, env, tflag, psrc, "--opt", 0, smod, "--stack=compiler", ocas, oprobe, eb, stat) != 0) { bok = 0; }
         if (bok != 0) {
-            if (ra_build_with_stack(z1, zas, env, tflag, psrc, "--opt", "--no-regalloc", "--stack=compiler", ncas, nprobe, eb, stat) != 0) { bok = 0; }
+            if (ra_build_with_stack(z1, zas, env, tflag, psrc, "--opt", "--no-regalloc", smod, "--stack=compiler", ncas, nprobe, eb, stat) != 0) { bok = 0; }
         }
         if (bok == 0) {
             ra_bad_detail(st, "ra_probe", " compilation failed", eb, get64(stat));

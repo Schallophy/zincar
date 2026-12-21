@@ -57,6 +57,8 @@ include "../lib/sha256.zcr";
 
 // Name/path spans, raw source digest, and receipt-recorded flag.
 const LD_REGISTRY_ROW = 72;
+// Maximum internal provider rows selected across standard modules.
+const LD_STD_COMPANIONS = 3;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -392,6 +394,31 @@ fn ld_registry_path(l, pp, line, name, len) {
     return 0;
 }
 
+// Selecting a standard module may supply internal provider modules from the
+// configured standard root (std.io's f64 kernel, std.time's clock providers).
+// Explicit --module-source entries with the same module names take precedence,
+// which keeps test substitution explicit.
+fn ld_std_companions(l, pp, line, tag) {
+    let root = get64(l + LD_STD_ROOT);
+    var ordinal = 0;
+    let count = sd_std_companion_count(tag);
+    while (ordinal < count) {
+        let name = sd_std_companion_name(tag, ordinal);
+        let name_len = zcr_strlen(name);
+        if (ld_registry_find(l, name, name_len) == 0) {
+            let path = alloc(SD_PATH);
+            let len = sd_std_join(path, get64(l + 160), root,
+                                  sd_std_companion_file(tag, ordinal), get64(l + LD_WINDOWS));
+            if (len < 0) {
+                ld_fail(l, pp, line, "standard import requires a configured absolute --stdlib-root");
+            }
+            ld_register_file(l, ld_pstr(l, path, len));
+        }
+        ordinal = ordinal + 1;
+    }
+    return 0;
+}
+
 fn ld_use_error(l, pp, line, directive) {
     if (directive == 0 - 2) { ld_fail(l, pp, line, "expected use <module>"); }
     ld_fail(l, pp, line, "expected use std.<module>");
@@ -415,6 +442,13 @@ fn ld_import_path(l, pp, dirn, line, directive) {
     let path = alloc(SD_PATH);
     let len = sd_std_path(path, get64(l + 160), root, std, get64(l + LD_WINDOWS));
     if (len < 0) { ld_fail(l, pp, line, "standard import requires a configured absolute --stdlib-root"); }
+    // Let the main standard file report first if it is missing; companions are
+    // only meaningful once that module can be expanded.
+    let probe = sys_open(path, 0);
+    if (probe >= 0) {
+        sys_close(probe);
+        ld_std_companions(l, pp, line, std);
+    }
     put64(l + 96, ld_pstr(l, path, len));
     put64(l + 104, len);
     // The standard module id travels on the import edge. Option/Result use it

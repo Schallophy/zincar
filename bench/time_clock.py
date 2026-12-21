@@ -17,7 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
-READ = '''import "std:time";
+READ = '''use std.time
 export "C" fn read_clock() i64 { return time::monotonic_ns(); }
 '''
 HARNESS = r'''
@@ -61,13 +61,13 @@ int main(void) {
     return 0;
 }
 '''
-CLOCK_ONLY = '''import "std:time";
+CLOCK_ONLY = '''use std.time
 fn main() i64 {
     if (time::monotonic_ns() < 0) { return 1; }
     return 0;
 }
 '''
-WAIT = '''import "std:time";
+WAIT = '''use std.time
 fn main() i64 {
     if (time::monotonic_ns() < 0) { return 1; }
     if (time::sleep_for(time::duration_ms(1)) < 0) { return 1; }

@@ -8,8 +8,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = r"""
-import "std:args";
-import "std:io";
+use std.args
+use std.io
 include "ENV_INCLUDE";
 
 fn echo(bytes: scoped []u8) i64 {
@@ -90,7 +90,7 @@ def main(compiler):
                "--c-entry", b"unsafe context")
         reject('export "C" fn hosted_entry() i32 { unsafe { let x = __zcr_hosted_envp(); } return 0; }',
                "--c-abi", b"hosted environment requires --c-entry")
-        reject('import "std:args";\nexport "C" fn hosted_entry() i32 { if (args::count() == 0) { return 1; } return 0; }',
+        reject('use std.args\nexport "C" fn hosted_entry() i32 { if (args::count() == 0) { return 1; } return 0; }',
                "--c-abi", b"trusted startup arguments")
         reject('export "C" fn hosted_entry(i: i32) i32 { return i; }',
                "--c-entry", b"--c-entry requires export C")

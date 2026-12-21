@@ -1,6 +1,6 @@
 # Bounded stream I/O
 
-Import `lib/stream.zcr` as a named module. `stream::copy(src, dest, scratch)` copies
+Use `use stream` with `--module-source lib/stream.zcr`. `stream::copy(src, dest, scratch)` copies
 until EOF using a caller-owned, nonempty `[]u8` scratch buffer. Both descriptors
 are borrowed. `stream::copy_file(path, dest, scratch)` opens and closes its own
 read descriptor, and borrows the output. Neither API requires loading the whole
@@ -16,7 +16,7 @@ not retry a would-block result, make atomically visible changes, or flush to dis
 concatenation, and a nonzero exit for missing/unreadable inputs. On POSIX:
 
 ```sh
-./bin/zincar build examples/zcat.zcr -o /tmp/zcat --safe
+./bin/zincar build examples/zcat.zcr -o /tmp/zcat --safe --module-source lib/stream.zcr
 /tmp/zcat file1 file2
 python3 -I -B tests/zcat_smoke.py
 ```

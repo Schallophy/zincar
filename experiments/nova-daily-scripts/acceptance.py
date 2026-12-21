@@ -85,13 +85,12 @@ def diagnostic_examples(work, flags):
         if name == "unsafe-context":
             assert b"unsafe {" in p.stderr, p.stderr
 
-    # A missing file should point to the import site, not the absent file.
-    path = work / "bad-import.zcr"
-    path.write_bytes(b'import "std:io"\nimport "absent.zcr"\n\nfn main() i64 { return 0; }\n')
+    # An unlisted local module points to the use directive, not a guessed file.
+    path = work / "bad-use.zcr"
+    path.write_bytes(b'use std.io\nuse absent\n\nfn main() i64 { return 0; }\n')
     p = run([*DRIVER, "check", path, "--safe", *flags], work, timeout=120)
     assert p.returncode != 0 and not p.stdout, p
-    assert b"bad-import.zcr:2:8: error: cannot read file: " in p.stderr, p.stderr
-    assert p.stderr.rstrip().endswith(b"absent.zcr"), p.stderr
+    assert b"bad-use.zcr:2:1: error: unknown local module in use directive" in p.stderr, p.stderr
 
 
 def main():
@@ -102,7 +101,12 @@ def main():
             for name, source in SOURCES.items():
                 safe_mode = "opt" if flags else "plain"
                 binary = work / (name + "-" + safe_mode + (".exe" if os.name == "nt" else ""))
-                p = run([*DRIVER, "build", source, "--safe", *flags, "-o", binary], work, timeout=120)
+                modules = []
+                if name in ("line-filter", "jsonl-active"):
+                    modules = ["--module-source", str(ROOT / "lib" / "decimal.zcr"),
+                               "--module-source", str(ROOT / "lib" / "line_reader.zcr")]
+                p = run([*DRIVER, "build", source, "--safe", *flags, *modules,
+                         "-o", binary], work, timeout=120)
                 assert p.returncode == 0, p
                 exes[name] = binary
             runtime_examples(exes, work)

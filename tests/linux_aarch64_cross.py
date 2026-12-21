@@ -84,9 +84,12 @@ def package(directory):
             (directory / "opt.s").write_bytes(text)
     modules = run(sys.executable, "-I", "-B", "tools/tool_policy.py",
                   "--live-main-module-args").decode("ascii").splitlines()
+    as_modules = run(sys.executable, "-I", "-B", "tools/tool_policy.py",
+                     "--live-as-module-args").decode("ascii").splitlines()
     for name, source in (("zincar1", "compiler/main.zcr"),
                          ("zincar-as", "compiler/as.zcr"), ("mkexe", "tools/mkexe.zcr")):
-        extra = modules if source == "compiler/main.zcr" else ()
+        extra = (modules if source == "compiler/main.zcr" else
+                 as_modules if source == "compiler/as.zcr" else ())
         run(CLI, "build", source, TARGET, "--raw", "--stack=compiler", *extra, "-o", directory / name)
 
     # Match the generated getcwd instruction to its actual on-disk opcode.

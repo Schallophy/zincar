@@ -196,12 +196,9 @@ fn sd_win_trim(dst, cwd, n, len) {
     return len;
 }
 
-fn sd_std_path(dst, cwd, root, tag, windows) {
+fn sd_std_join(dst, cwd, root, name, windows) {
     if (root == 0) { return 0 - 1; }
     let n = zcr_strlen(root);
-    let row = sd_std_record(tag);
-    if (row == 0) { return -1; }
-    let name = sd_std_file(row);
     let bytes = zcr_strlen(name);
     if (n == 0 || n + bytes + 1 >= SD_PATH || (get8(root) != 47 && !(windows && sd_win_anchor(root, n) > 0))) { return 0 - 1; }
     let raw = alloc(SD_PATH);
@@ -212,6 +209,34 @@ fn sd_std_path(dst, cwd, root, tag, windows) {
     zcr_memcpy(raw + off, name, bytes);
     if (windows) { return sd_win_path(dst, cwd, raw, -1, raw, off + bytes); }
     return sd_path(dst, cwd, raw, -1, raw, off + bytes);
+}
+
+fn sd_std_path(dst, cwd, root, tag, windows) {
+    let row = sd_std_record(tag);
+    if (row == 0) { return -1; }
+    return sd_std_join(dst, cwd, root, sd_std_file(row), windows);
+}
+
+// Internal provider files for a standard module, resolved only from the
+// configured standard root when that public module is selected.
+fn sd_std_companion_count(tag) {
+    if (tag == 3) { return 1; }
+    if (tag == 6) { return 2; }
+    return 0;
+}
+
+fn sd_std_companion_name(tag, ordinal) {
+    if (tag == 3 && ordinal == 0) { return "f64_format"; }
+    if (tag == 6 && ordinal == 0) { return "time_clock"; }
+    if (tag == 6 && ordinal == 1) { return "time_wall_clock"; }
+    return 0;
+}
+
+fn sd_std_companion_file(tag, ordinal) {
+    if (tag == 3 && ordinal == 0) { return "f64_format.zcr"; }
+    if (tag == 6 && ordinal == 0) { return "time_clock.zcr"; }
+    if (tag == 6 && ordinal == 1) { return "time_wall_clock.zcr"; }
+    return 0;
 }
 
 fn sd_dir_len(p, n) {

@@ -8,21 +8,38 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 COMPILER_STACK = "--stack=compiler"
 
-LIVE_MAIN_MODULES = ROOT / "compiler/main.modules"
+LIVE_MODULE_LISTS = {
+    "main": (ROOT / "compiler/main.modules", "compiler/main.modules"),
+    "as": (ROOT / "compiler/as.modules", "compiler/as.modules"),
+    "jitc": (ROOT / "compiler/jitc.modules", "compiler/jitc.modules"),
+}
 
 
-def live_main_module_args(*, absolute=False):
-    """The explicit source registry for the live compiler entry only."""
-    source = LIVE_MAIN_MODULES.read_bytes().decode("ascii").replace("\r\n", "\n")
+def live_module_args(kind, *, absolute=False):
+    """The explicit source registry for one live compiler-side entry."""
+    manifest, label = LIVE_MODULE_LISTS[kind]
+    source = manifest.read_bytes().decode("ascii").replace("\r\n", "\n")
     names = source.split("\n")[:-1]
     # Mirror the live compiler's INC_MAX and PATH_MAX, not a recipe-specific ceiling.
     if (not source.endswith("\n") or not 1 <= len(names) <= 512
             or len(names) != len(set(names))
             or any(len(name) >= 1024 or not re.fullmatch(r"compiler/[a-z0-9_]+\.zcr", name)
                    or not (ROOT / name).is_file() for name in names)):
-        raise ValueError("invalid live compiler module list: compiler/main.modules")
+        raise ValueError("invalid live compiler module list: " + label)
     return ["--module-source=" + (str(ROOT / name) if absolute else name)
             for name in names]
+
+
+def live_main_module_args(*, absolute=False):
+    return live_module_args("main", absolute=absolute)
+
+
+def live_as_module_args(*, absolute=False):
+    return live_module_args("as", absolute=absolute)
+
+
+def live_jitc_module_args(*, absolute=False):
+    return live_module_args("jitc", absolute=absolute)
 
 
 def live_stack_mib():
@@ -72,10 +89,15 @@ def tool_stack_args(compiler, target_flag, *, wrapped, live=False):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--live-main-module-args"]:
-        print("\n".join(live_main_module_args()))
+    legacy = {
+        "--live-main-module-args": "main",
+        "--live-as-module-args": "as",
+        "--live-jitc-module-args": "jitc",
+    }
+    if len(sys.argv) == 2 and sys.argv[1] in legacy:
+        print("\n".join(live_module_args(legacy[sys.argv[1]])))
     elif len(sys.argv) == 1:
         # The POSIX kit builder already uses the current public CLI.
         print(LIVE_COMPILER_STACK)
     else:
-        sys.exit("usage: tool_policy.py [--live-main-module-args]")
+        sys.exit("usage: tool_policy.py [--live-main-module-args | --live-as-module-args | --live-jitc-module-args]")

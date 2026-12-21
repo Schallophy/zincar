@@ -33,10 +33,12 @@ build() {
 }
 tool_stack=$(python3 -I -B tools/tool_policy.py)
 main_modules=$(python3 -I -B tools/tool_policy.py --live-main-module-args)
+as_modules=$(python3 -I -B tools/tool_policy.py --live-as-module-args)
 # The policy emits one validated, whitespace-free option per line.
 # shellcheck disable=SC2086
 build compiler/main.zcr bin/zincar1 --raw "$tool_stack" $main_modules
-build compiler/as.zcr bin/zincar-as --raw "$tool_stack"
+# shellcheck disable=SC2086
+build compiler/as.zcr bin/zincar-as --raw "$tool_stack" $as_modules
 build examples/hello.zcr hello --raw
 build examples/fib.zcr fib --opt
 build examples/rename.zcr rename --safe

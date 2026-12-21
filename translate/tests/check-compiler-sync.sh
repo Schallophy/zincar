@@ -54,7 +54,7 @@ else
 fi
 
 cat > "$TMP/root_safe.zcr" <<'EOZ'
-import "syncmod.zcr";
+use syncmod
 fn main() i64 {
     var m: i32 = 0;
     var p: i32 = 0;
@@ -64,7 +64,7 @@ fn main() i64 {
     return 0;
 }
 EOZ
-"$ZINCAR" build "$TMP/root_safe.zcr" --target=linux-x86_64 --safe -o "$TMP/sync_safe" > "$TMP/build.log" 2>&1
+"$ZINCAR" build "$TMP/root_safe.zcr" --target=linux-x86_64 --safe --module-source "$TMP/syncmod.zcr" -o "$TMP/sync_safe" > "$TMP/build.log" 2>&1
 ok $? "current compiler builds generated module constructs under --safe"
 "$TMP/sync_safe"; rc=$?
 [ "$rc" -eq 0 ]; ok $? "generated module returns expected values (exit 0)"
@@ -78,12 +78,12 @@ ok $? "current compiler builds generated module constructs under --safe"
 ok $? "converter output for the current compiler is deterministic"
 
 cat > "$TMP/root_unsafe.zcr" <<'EOZ'
-import "syncmod.zcr";
+use syncmod
 fn main() i64 {
     return syncmod::mix(3);
 }
 EOZ
-if "$ZINCAR" build "$TMP/root_unsafe.zcr" --target=linux-x86_64 --safe -o "$TMP/sync_bad" > "$TMP/reject.log" 2>&1; then
+if "$ZINCAR" build "$TMP/root_unsafe.zcr" --target=linux-x86_64 --safe --module-source "$TMP/syncmod.zcr" -o "$TMP/sync_bad" > "$TMP/reject.log" 2>&1; then
     ok 1 "exported function is still unsafe for callers"
 else
     grep -q "unsafe context" "$TMP/reject.log"; ok $? "caller without unsafe is rejected with unsafe-context diagnostic"

@@ -87,6 +87,8 @@ def main():
         for flags in modes:
             exe = Path(d) / "zjsonl"
             subprocess.run([ROOT / "bin/zincar", "build", SOURCE, "--safe", *flags,
+                            "--module-source", "experiments/real-project/jsonparse.zcr",
+                            "--module-source", "experiments/real-project/jsonchars.zcr",
                             "-o", exe], cwd=ROOT, check=True)
             exercise(exe)
 

@@ -63,7 +63,8 @@ def source_inputs(root, windows=False):
     """Enumerate the exact source-only bootstrap staging inventory."""
     root = Path(root).resolve()
     files = [root / name for name in (
-        "tools/tool_policy.py", "compiler/main.modules",
+        "tools/tool_policy.py", "compiler/main.modules", "compiler/as.modules",
+        "compiler/jitc.modules",
         "tools/jit_tools.py", "tools/jit_linux.py",
         "bin/zincar", "zincarc", "bootstrap.lock", "tools/bootstrap.py", "tools/capacity_gate.py",
         "tools/check-label-growth.sh",
@@ -293,8 +294,10 @@ def install_jit_tools(root, target, c1, asm):
         cas = tmp / "jitc.cas"
         jitc = tmp / jt["JITC_NAME"]
         runner = tmp / jt["RUNNER_NAME"]
+        jit_modules = runpy.run_path(str(root / "tools/tool_policy.py"))["live_jitc_module_args"]()
         with open(cas, "wb") as out:
-            rc = subprocess.run([c1, "compiler/jitc.zcr", "--target=macos-aarch64", "--opt", stack],
+            rc = subprocess.run([c1, "compiler/jitc.zcr", "--target=macos-aarch64", "--opt", stack,
+                                 *jit_modules],
                                 cwd=root, stdout=out).returncode
         if rc != 0:
             raise RuntimeError("failed to compile compiler/jitc.zcr with installed compiler")

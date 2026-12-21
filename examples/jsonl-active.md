@@ -1,7 +1,9 @@
 # Streaming JSON Lines: set `active`
 
 ```sh
-./bin/zincar build examples/jsonl-active.zcr --safe --opt -o /tmp/jsonl-active
+./bin/zincar build examples/jsonl-active.zcr --safe --opt \
+    --module-source lib/decimal.zcr --module-source lib/line_reader.zcr \
+    -o /tmp/jsonl-active
 printf '%s\n' '{"id":1,"nested":{"active":false}}' '{"id":2,"active":null}' | /tmp/jsonl-active
 /tmp/jsonl-active --max-line-bytes 1048576 input.jsonl
 python3 -I -B tests/jsonl_active.py /tmp/jsonl-active

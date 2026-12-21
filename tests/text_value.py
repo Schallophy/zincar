@@ -14,9 +14,10 @@ def exercise(compiler, root, target, work, *, build, env=None):
         return subprocess.run(args, cwd=cwd, env=env, capture_output=True, timeout=20)
 
     def compile_ir(source, *flags):
+        extra = ["--module-source=lib/utf8.zcr"] if source == FIXTURE else []
         return subprocess.run(
             [compiler, source.as_posix(), "--safe", "--emit=ir", "--target=" + target,
-             "--stdlib-root=" + (root / "lib").as_posix(), *flags],
+             "--stdlib-root=" + (root / "lib").as_posix(), *extra, *flags],
             cwd=root, env=env, capture_output=True, timeout=90)
 
     for suffix, flags in (("", ()), ("-opt", ("--opt",))):
@@ -62,7 +63,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
          " fn main() i64 { return 0; }", b"cannot modify a read-only Text parameter"),
         ("fn f(t: Text) Text { return t; } fn main() i64 { return 0; }",
          b"cannot return a read-only Text parameter"),
-        ('import "std:result";\nfn f(t: Text) result::Result<Text,i64> {'
+        ('use std.result\nfn f(t: Text) result::Result<Text,i64> {'
          " return result::Result<Text,i64>.Ok(t); } fn main() i64 { return 0; }",
          b"cannot return a read-only Text parameter"),
         ("fn f(t: Text) []u8 { return text_view(t); } fn main() i64 { return 0; }",

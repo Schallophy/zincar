@@ -19,7 +19,7 @@ zinc_build() {
     fi
 }
 
-zinc_build "$ROOT/tools/render-source.zcr" --safe --opt -o "$TMP/render"
+zinc_build "$ROOT/tools/render-source.zcr" --safe --opt --module-source "$ROOT/lib/line_reader.zcr" -o "$TMP/render"
 if [ "${ZTR_HANDOFF_UBSAN:-0}" -eq 1 ]; then
     set -- -fsanitize=undefined -fno-sanitize-recover=all
 else
@@ -76,15 +76,15 @@ if grep -Eq '(narrow|wrapping|indexed).* \+=' "$TMP/modern.zcr" ||
 fi
 
 cat > "$TMP/root.zcr" <<'Z'
-import "updates.zcr";
+use updates
 fn main() i64 { unsafe { return updates::main(); } }
 Z
 for source in "$TMP/portable.zcr" "$TMP/modern.zcr" "$TMP/bare.zcr"; do
     cp "$source" "$TMP/updates.zcr"
     rm -f "$TMP/result" "$TMP/result-opt"
-    zinc_build "$TMP/root.zcr" --safe -o "$TMP/result"
+    zinc_build "$TMP/root.zcr" --safe --module-source "$TMP/updates.zcr" -o "$TMP/result"
     "$TMP/result"
-    zinc_build "$TMP/root.zcr" --safe --opt -o "$TMP/result-opt"
+    zinc_build "$TMP/root.zcr" --safe --opt --module-source "$TMP/updates.zcr" -o "$TMP/result-opt"
     "$TMP/result-opt"
 done
 if printf '    // zincar-source-v1: update-i64\n    x = (y + 1);\n' | "$TMP/render" > "$TMP/stale" 2> "$TMP/error"; then
