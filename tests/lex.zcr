@@ -441,6 +441,11 @@ fn main(hp, sp) i64 {
     lx_set(rel, "tokens/edge-num.zcr.tokens");
     lx_accept(st, lex, f, "edge-num.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
+    tst_path(f, edge, "suffix.zcr");
+    tst_write_str(f, "fn f() { let a = 0u8; let b = 255u8; let c = -1i8; let d = 0x80i8;\n         let e = 0xFFFFFFFFu32; let g = 0xFFFFFFFFFFFFFFFFu64;\n         let h = -9223372036854775808i64; let k = 1 u64; }\n", env);
+    lx_set(rel, "tokens/edge-suffix.zcr.tokens");
+    lx_accept(st, lex, f, "edge-suffix.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
     tst_path(f, edge, "empty.zcr");
     tst_write_str(f, "", env);
     lx_set(rel, "tokens/edge-empty.zcr.tokens");
@@ -569,6 +574,51 @@ fn main(hp, sp) i64 {
     tst_write_str(b, "fn f() { let s = f\"{f\"x\"}\"; }\n", env);
     lx_set(relerr, "err/bad18.err");
     lx_reject(st, lex, b, "nested f-string", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad19.zcr");
+    tst_write_str(b, "fn f() { let a = 123abc; }\n", env);
+    lx_set(relerr, "err/bad19.err");
+    lx_reject(st, lex, b, "letters attached to integer", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad20.zcr");
+    tst_write_str(b, "fn f() { let a = 1u64x; }\n", env);
+    lx_set(relerr, "err/bad20.err");
+    lx_reject(st, lex, b, "trailing characters after suffix", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad21.zcr");
+    tst_write_str(b, "fn f() { let a = 1u128; }\n", env);
+    lx_set(relerr, "err/bad21.err");
+    lx_reject(st, lex, b, "unknown integer suffix", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad22.zcr");
+    tst_write_str(b, "fn f() { let a = 256u8; }\n", env);
+    lx_set(relerr, "err/bad22.err");
+    lx_reject(st, lex, b, "decimal out of range for u8", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad23.zcr");
+    tst_write_str(b, "fn f() { let a = 0x100u8; }\n", env);
+    lx_set(relerr, "err/bad23.err");
+    lx_reject(st, lex, b, "hex out of range for u8", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad24.zcr");
+    tst_write_str(b, "fn f() { let a = 129i8; }\n", env);
+    lx_set(relerr, "err/bad24.err");
+    lx_reject(st, lex, b, "decimal out of range for i8", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad25.zcr");
+    tst_write_str(b, "fn f() { let a = 0x10000000000000000u64; }\n", env);
+    lx_set(relerr, "err/bad25.err");
+    lx_reject(st, lex, b, "hex overflow for u64", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad26.zcr");
+    tst_write_str(b, "fn f() { let a = 18446744073709551616u64; }\n", env);
+    lx_set(relerr, "err/bad26.err");
+    lx_reject(st, lex, b, "decimal overflow for u64", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_path(b, edge, "bad27.zcr");
+    tst_write_str(b, "fn f() { let a = 0x100i8; }\n", env);
+    lx_set(relerr, "err/bad27.err");
+    lx_reject(st, lex, b, "hex out of range for i8", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_out("[5/5] Determinism (same input twice)\n");
     let d1 = alloc(OUT_CAP);

@@ -46,9 +46,9 @@
 //   +16 col
 //   +24 ptr    start of the original text (int: with the 0x prefix; str: inside the quotes)
 //   +32 len    length of the original text
-//   +40 value  value of an int; f-string continues-with-expression flag
-//   +48 blob   unescaped bytes of a str
-//   +56 blen   length of the unescaped bytes of a str
+//   +40 value  an int's 64-bit constant bit pattern; f-string continues-with-expression flag
+//   +48 blob   unescaped bytes of a str; an int's optional suffix type code (0 none, 1..8 scalar)
+//   +56 blen   length of the unescaped bytes of a str; int flags (bit0 hexadecimal, bit1 pending minus)
 //
 // Not squeezing value and blob into one slot: the IR lesson (61-bit truncation) shows that
 // packing that "is good enough in most cases" leaves a hidden limit at the waist.
@@ -59,6 +59,19 @@ include "diag.zcr";
 // f-string literal chunk token. The token's value is 1 when an expression
 // placeholder follows and 0 for the final chunk; blob/blen hold decoded bytes.
 const TK_FSTR = 7;
+
+// Integer suffix type codes in token +48, matching the parser/codegen scalar codes.
+// Integer token flags in +56.
+const LIT_SUF_I8 = 1;
+const LIT_SUF_I16 = 2;
+const LIT_SUF_I32 = 3;
+const LIT_SUF_I64 = 4;
+const LIT_SUF_U8 = 5;
+const LIT_SUF_U16 = 6;
+const LIT_SUF_U32 = 7;
+const LIT_SUF_U64 = 8;
+const LIT_FLAG_HEX = 1;
+const LIT_FLAG_MINUS = 2;         // decimal signed magnitude 2^(width-1), valid only under unary minus
 
 // ---------------------------------------------------------------------------
 // Byte classification. Not "character" classification: zincar only sees bytes, and
@@ -279,18 +292,79 @@ fn lx_one(b) {
 // Scanning the three kinds of token
 // ---------------------------------------------------------------------------
 
-// Integers. Overflow is caught at the lexical level: a token's value is i64, and letting
-// "does not fit" silently wrap around is burying a silent bug at the bottom of the language.
-//
-// The upper-bound check uses `v > (MAX - d) / 10` (division truncates toward zero, and
-// Python's // is a floor as well); both sides compute the same i64 operations, so the verdict matches.
+// Integer suffixes are matched as complete identifiers. Unknown attached
+// text such as 123abc or 1u64x is rejected instead of being split into an int
+// and an identifier; a separated `1 u64` remains two ordinary tokens.
+fn lx_suffix_code(p, n) {
+    if (n == 2) {
+        if (zcr_strncmp(p, "i8", 2) == 0) { return LIT_SUF_I8; }
+        if (zcr_strncmp(p, "u8", 2) == 0) { return LIT_SUF_U8; }
+        return 0;
+    }
+    if (n == 3) {
+        if (zcr_strncmp(p, "i16", 3) == 0) { return LIT_SUF_I16; }
+        if (zcr_strncmp(p, "u16", 3) == 0) { return LIT_SUF_U16; }
+        if (zcr_strncmp(p, "i32", 3) == 0) { return LIT_SUF_I32; }
+        if (zcr_strncmp(p, "u32", 3) == 0) { return LIT_SUF_U32; }
+        if (zcr_strncmp(p, "i64", 3) == 0) { return LIT_SUF_I64; }
+        if (zcr_strncmp(p, "u64", 3) == 0) { return LIT_SUF_U64; }
+        return 0;
+    }
+    return 0;
+}
+
+fn lx_suffix_name(c) {
+    if (c == LIT_SUF_I8) { return "i8"; }
+    if (c == LIT_SUF_I16) { return "i16"; }
+    if (c == LIT_SUF_I32) { return "i32"; }
+    if (c == LIT_SUF_I64) { return "i64"; }
+    if (c == LIT_SUF_U8) { return "u8"; }
+    if (c == LIT_SUF_U16) { return "u16"; }
+    if (c == LIT_SUF_U32) { return "u32"; }
+    if (c == LIT_SUF_U64) { return "u64"; }
+    return "?";
+}
+
+fn lx_suffix_bits(suf) {
+    if (suf == LIT_SUF_I8 || suf == LIT_SUF_U8) { return 8; }
+    if (suf == LIT_SUF_I16 || suf == LIT_SUF_U16) { return 16; }
+    if (suf == LIT_SUF_I32 || suf == LIT_SUF_U32) { return 32; }
+    return 64;
+}
+
+fn lx_sign_extend(v, bits) {
+    if (bits >= 64) { return v; }
+    let sh = 64 - bits;
+    return (v << sh) >> sh;
+}
+
+fn lx_suffix_name_len(c) {
+    if (c == LIT_SUF_I8 || c == LIT_SUF_U8) { return 2; }
+    return 3;
+}
+
+fn lx_num_fail(h, l0, c0, suf) {
+    let n = lx_suffix_name_len(suf);
+    lx_fail(h, l0, c0, "Integer literal is out of range for ",
+            h_src(h) + h_i(h) - n, n);
+    return 0;
+}
+
+// Integers. Unsuffixed literals keep the original i64 lexical range check.
+// Suffixed literals carry their exact 64-bit bit pattern plus a scalar type
+// code; widths are checked according to the suffix and radix. Decimal signed
+// literals reserve only the minimum magnitude 2^(W-1) for a direct unary minus,
+// while hexadecimal signed literals are explicit bit patterns.
 fn lx_num(h) {
     let l0 = h_line(h);
     let c0 = h_col(h);
     let st = h_i(h);
     var v = 0;
+    var ov = 0;
+    var flags = 0;
 
     if (lx_cur(h) == 48 && (lx_at(h, 1) == 120 || lx_at(h, 1) == 88)) {
+        flags = LIT_FLAG_HEX;
         lx_bump(h);
         lx_bump(h);
         if (!lx_hex(lx_cur(h))) {
@@ -298,25 +372,82 @@ fn lx_num(h) {
         }
         while (lx_hex(lx_cur(h))) {
             let d = lx_hexval(lx_cur(h));
-            if (v > (9223372036854775807 - d) / 16) {
-                lx_fail(h, l0, c0, "Integer literal is out of i64 range", 0, 0);
+            if (ov == 0) {
+                if ((v >> 60) != 0) {
+                    ov = 1;
+                } else {
+                    v = v * 16 + d;
+                }
             }
-            v = v * 16 + d;
             lx_bump(h);
         }
     } else {
         while (lx_dig(lx_cur(h))) {
             let d = lx_cur(h) - 48;
-            if (v > (9223372036854775807 - d) / 10) {
-                lx_fail(h, l0, c0, "Integer literal is out of i64 range", 0, 0);
+            if (ov == 0) {
+                if (v < 0 || v > 1844674407370955161) {
+                    ov = 1;
+                } else if (v == 1844674407370955161 && d > 5) {
+                    ov = 1;
+                } else {
+                    v = v * 10 + d;
+                }
             }
-            v = v * 10 + d;
             lx_bump(h);
+        }
+    }
+
+    var suf = 0;
+    if (lx_alpha(lx_cur(h))) {
+        let s0 = h_i(h);
+        while (lx_alnum(lx_cur(h))) {
+            lx_bump(h);
+        }
+        suf = lx_suffix_code(h_src(h) + s0, h_i(h) - s0);
+        if (suf == 0) {
+            lx_fail(h, l0, c0, "Invalid integer literal suffix: ",
+                    h_src(h) + s0, h_i(h) - s0);
+        }
+    }
+
+    if (suf == 0) {
+        if (ov != 0 || v < 0) {
+            lx_fail(h, l0, c0, "Integer literal is out of i64 range", 0, 0);
+        }
+    } else {
+        if (ov != 0) { lx_num_fail(h, l0, c0, suf); }
+        let bits = lx_suffix_bits(suf);
+        if (suf <= LIT_SUF_I64) {
+            if ((flags & LIT_FLAG_HEX) != 0) {
+                if (bits < 64 && (v >> bits) != 0) {
+                    lx_num_fail(h, l0, c0, suf);
+                }
+                v = lx_sign_extend(v, bits);
+            } else if (bits == 64) {
+                if (v == (1 << 63)) {
+                    flags = flags | LIT_FLAG_MINUS;
+                } else if (v < 0) {
+                    lx_num_fail(h, l0, c0, suf);
+                }
+            } else {
+                let half = 1 << (bits - 1);
+                if (v == half) {
+                    flags = flags | LIT_FLAG_MINUS;
+                } else if (v >= half) {
+                    lx_num_fail(h, l0, c0, suf);
+                }
+            }
+        } else {
+            if (bits < 64 && (v >> bits) != 0) {
+                lx_num_fail(h, l0, c0, suf);
+            }
         }
     }
 
     let x = lx_new(h, 1, l0, c0, h_src(h) + st, h_i(h) - st);
     put64(x + 40, v);
+    put64(x + 48, suf);
+    put64(x + 56, flags);
     return 0;
 }
 
