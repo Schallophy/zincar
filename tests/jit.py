@@ -508,56 +508,73 @@ def test_concurrent_bridge_publication(work, installed):
 
 
 
+def verify_installed_tree(work, installed, with_core):
+    test_real_install_acceptance(work, installed)
+    print("  ok relocated source install: read-only cwd/cache, sandbox, user file write")
+    test_concurrent_bridge_publication(work, installed)
+    print("  ok concurrent bridge publication preserves complete source")
+    test_uninstalled_and_tool_failures(work, installed)
+    print("  ok missing tools / version mismatch refuse without writes")
+    test_migration_and_contract(work, installed)
+    print("  ok single-file vs project mode, --native migration, option errors")
+    test_functions_branches_strings(work, installed)
+    print("  ok functions / branches / strings / IR parity")
+    test_safe_option(work, installed)
+    print("  ok --safe")
+    fixture = ROOT / "tests/fixtures/owned-bytes.zcr"
+    owned = run_default(installed / "bin/zincar", fixture,
+                        flags=("--safe", "--opt"), cwd=work, timeout=30)
+    must(owned.returncode == 42 and owned.stdout == b"" and owned.stderr == b"",
+         "default JIT owned-byte borrow mismatch", owned)
+    print("  ok checked owned-byte borrow")
+    view = run_default(installed / "bin/zincar", ROOT / "tests/fixtures/owned-bytes-view.zcr",
+                       flags=("--safe", "--opt"), cwd=work, timeout=30)
+    must(view.returncode == 42 and view.stdout == b'{"name":"Ada","ok":true}' and not view.stderr,
+         "default JIT scoped JSON input mismatch", view)
+
+    test_arguments_and_binary_stdio(work, installed)
+    print("  ok arguments / binary stdin-stdout / exit code")
+    test_compile_error_crash_ctrl_c(work, installed)
+    print("  ok compile error / crash isolation / Ctrl-C")
+    if with_core:
+        assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
+        assembler_stdin["exercise"](installed / ".build/zincar-as.aarch64", cwd=installed)
+        assembler_stdin["exercise_memory"](installed / ".build/zincar1.aarch64",
+                                            "macos-aarch64", cwd=installed)
+        # Stage the same fixture inventory as the Windows source install;
+        # its Python oracles intentionally live in the pristine checkout.
+        core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
+        for source in core["windows_sources"]():
+            (installed / source).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / source, installed / source)
+        core["run_core"](installed, [installed / "bin/zincar"],
+                         compiler=installed / ".build/zincar1.aarch64")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--with-core", action="store_true",
                         help="reuse the freshly installed pair for native core acceptance")
+    parser.add_argument("--prepared-root", type=pathlib.Path,
+                        help="relocate and test an already prepared exact-HEAD install")
     args = parser.parse_args()
     skip_if_not_apple_silicon()
     with tempfile.TemporaryDirectory(prefix="zincar-installed-jit-") as d:
         work = pathlib.Path(d)
-        original = install_checkout(stage_checkout(work / "installed"))
-        installed = original.rename(work / "relocated installed tree").resolve()
-        test_real_install_acceptance(work, installed)
-        print("  ok relocated source install: read-only cwd/cache, sandbox, user file write")
-        test_concurrent_bridge_publication(work, installed)
-        print("  ok concurrent bridge publication preserves complete source")
-        test_uninstalled_and_tool_failures(work, installed)
-        print("  ok missing tools / version mismatch refuse without writes")
-        test_migration_and_contract(work, installed)
-        print("  ok single-file vs project mode, --native migration, option errors")
-        test_functions_branches_strings(work, installed)
-        print("  ok functions / branches / strings / IR parity")
-        test_safe_option(work, installed)
-        print("  ok --safe")
-        fixture = ROOT / "tests/fixtures/owned-bytes.zcr"
-        owned = run_default(installed / "bin/zincar", fixture,
-                            flags=("--safe", "--opt"), cwd=work, timeout=30)
-        must(owned.returncode == 42 and owned.stdout == b"" and owned.stderr == b"",
-             "default JIT owned-byte borrow mismatch", owned)
-        print("  ok checked owned-byte borrow")
-        view = run_default(installed / "bin/zincar", ROOT / "tests/fixtures/owned-bytes-view.zcr",
-                           flags=("--safe", "--opt"), cwd=work, timeout=30)
-        must(view.returncode == 42 and view.stdout == b'{"name":"Ada","ok":true}' and not view.stderr,
-             "default JIT scoped JSON input mismatch", view)
-
-        test_arguments_and_binary_stdio(work, installed)
-        print("  ok arguments / binary stdin-stdout / exit code")
-        test_compile_error_crash_ctrl_c(work, installed)
-        print("  ok compile error / crash isolation / Ctrl-C")
-        if args.with_core:
-            assembler_stdin = runpy.run_path(str(ROOT / "tests/assembler_stdin.py"))
-            assembler_stdin["exercise"](installed / ".build/zincar-as.aarch64", cwd=installed)
-            assembler_stdin["exercise_memory"](installed / ".build/zincar1.aarch64",
-                                                "macos-aarch64", cwd=installed)
-            # Stage the same fixture inventory as the Windows source install;
-            # its Python oracles intentionally live in the pristine checkout.
-            core = runpy.run_path(str(ROOT / "tests/core_acceptance.py"))
-            for source in core["windows_sources"]():
-                (installed / source).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(ROOT / source, installed / source)
-            core["run_core"](installed, [installed / "bin/zincar"],
-                             compiler=installed / ".build/zincar1.aarch64")
+        if args.prepared_root is not None:
+            prepared = args.prepared_root.resolve(strict=True)
+            if not (prepared / ".build").is_dir():
+                raise SystemExit("prepared install is missing .build/")
+            if snapshot_tree(prepared / ".build") == []:
+                raise SystemExit("prepared install .build/ is empty")
+            original = stage_checkout(work / "installed")
+            shutil.copytree(prepared / ".build", original / ".build")
+            installed = original.rename(work / "relocated installed tree").resolve()
+            verify_installed_tree(work, installed, args.with_core)
+        else:
+            original = install_checkout(stage_checkout(work / "installed"))
+            installed = original.rename(work / "relocated installed tree").resolve()
+            verify_installed_tree(work, installed, args.with_core)
     print("INSTALLED JIT PASS")
 
 

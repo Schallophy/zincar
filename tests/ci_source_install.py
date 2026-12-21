@@ -37,7 +37,7 @@ def posix_installed(host):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("phase", choices=("cold", "installed", "verify"))
+    parser.add_argument("phase", choices=("cold", "installed", "verify", "accept"))
     parser.add_argument("target", choices=("linux-x86_64", "macos-aarch64",
                                            "macos-x86_64", "windows-x86_64"))
     args = parser.parse_args()
@@ -58,10 +58,21 @@ def main():
         if actual != expected:
             raise SystemExit(f"CI {args.phase} checkout mismatch: {actual} != {expected}")
     cache = ROOT / ".build"
-    if cache.exists():
+    if args.phase != "accept" and cache.exists():
         raise SystemExit(f"CI {args.phase} requires a clean source checkout without {cache.name}/")
 
     if args.phase == "verify":
+        return
+
+    if args.phase == "accept":
+        if not cache.is_dir():
+            raise SystemExit("CI accept requires a prepared .build/ directory")
+        if host == "macos-aarch64":
+            run("tests/jit.py", "--with-core", "--prepared-root", str(ROOT))
+        elif host == "windows-x86_64":
+            raise SystemExit("Windows fast acceptance uses tests/windows_install.py --prepared-pair")
+        else:
+            posix_installed(host)
         return
 
     if args.phase == "cold":

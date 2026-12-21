@@ -2,113 +2,188 @@
 
 The platform inventory is Linux x86-64, macOS arm64, macOS x86-64 and
 Windows x64. Normal pull requests get one visible `Zincar CI` job for each.
-Each job checks out the exact triggering commit into independent phase
-roots. The cold and clean-installed phases never share a build cache or
-bootstrap receipts:
+The workflow separates two layers:
 
-| Phase | Shared contract | Platform-specific acceptance |
-| --- | --- | --- |
-| Cold source bootstrap | Native host matches the matrix, no preexisting checkout-local tools, rebuild from frozen source, discard cold outputs | Windows native handoff and generation checks are part of its existing cold bootstrap. Linux keeps the Python 3.9 floor and explicit frozen-input audit. |
-| Clean source install and core CLI | Real source install, run native core programs in a temporary area, exact stdout/stderr/status, public CLI checks | The installed JIT runs on Linux x86-64, macOS arm64 and Intel, and Windows x64. Windows also runs generation publication/recovery, cmd.exe quoting and hosted COFF/C ABI checks. |
+- **Normal PR fast path.** A trusted predecessor artifact is produced from an
+  earlier trusted `main` commit and reused to compile the exact PR HEAD source
+  into current tools on that host. The host runs the full functional test suite
+  and installed acceptance against those exact-HEAD tools. It does not replay
+  the historical anchor chain or repeat a from-source bootstrap/install.
+- **Layered cold proof.** The full source-only cold bootstrap, anchor-chain
+  replay, trust suite and clean source installation run on every push to
+  `main`, nightly, manual `workflow_dispatch` runs, and automatically on PRs
+  that touch bootstrap-critical inputs. If the trusted predecessor is missing,
+  expired, not yet produced, offline, or its source recipe does not match the
+  exact HEAD checkout, the affected PR job prints a workflow notice and falls
+  back to this cold/source path.
 
-A third, independent `strict-source` checkout on Linux and macOS keeps
-strict/trust, native and LLVM backend gates, object formats/C ABI and
-platform feature tests. Linux keeps all primary checks on Python 3.9 and
-switches once to Python 3.12 for a fourth independent checkout:
-cold bootstrap, confirming cleanup, then a native zscan build and smoke.
-macOS keeps the existing Rosetta notice and conditional native tests.
-The installed Mac step keeps read-only/sandbox behavior, relocation,
+Both layers keep exact-head functional CI on all four platforms. A cold or
+trust failure on main prevents the trusted producer from uploading a bad next
+predecessor (see below).
+
+## Normal PR fast path
+
+Each native job checks out the exact triggering commit once and materializes
+independent phase worktrees locally with Git worktrees instead of repeated
+network checkouts. On a PR, the routing job also checks out the trusted PR
+base commit and resolves exact-base predecessor coordinates:
+
+- The run must be a completed, successful `push` on `main` of the upstream
+  repository id `1500105818`, with the exact PR base SHA as `head_sha` and the
+  trusted `.github/workflows/trusted-anchor.yml` path.
+- The artifact must belong to that run's artifact list, match the exact
+  per-target and per-attempt name, be unexpired, and have a matching GitHub
+  SHA-256 digest. The routing job downloads and digest-checks the archive,
+  enforces the bounded archive inventory/size rules in
+  `tools/ci_anchor_bundle.py`, and pins the canonical manifest digest.
+- The native job repeats those GitHub API checks from its own trusted-base
+  worktree, downloads the archive, checks the archive digest and manifest pin,
+  decodes it without unpacking to disk, and compares the manifest source recipe
+  against trusted staging of the exact PR HEAD checkout. Any provenance or
+  digest contradiction fails loudly; only unavailable/expired/not-yet-produced
+  or recipe-mismatch cases take the visible cold fallback.
+- The fast verification code runs from the trusted PR base checkout, never
+  from PR-modified verifier code. The exact HEAD tree is consumed as source.
+  `tools/anchor_artifact.py verify-current` then builds the exact-HEAD
+  compiler/assembler from the verified frozen tools and checks convergence,
+  token/function witnesses and the capacity/stack/frame/guard policy gates
+  without replaying the anchor chain. The resulting tools are the
+  compiler-under-test for all subsequent tests.
+
+On POSIX hosts the fast step prepares the independent strict and installed
+checkouts, then runs the strict functional suite (`bin/zincar test --strict`,
+without the layered S10 anchor-chain replay) and the clean installed
+CLI/JIT/core acceptance concurrently in bounded lanes. macOS arm64 uses
+`tests/jit.py --with-core --prepared-root` relocation/acceptance against the prepared install
+instead of repeating `bootstrap --install`. Linux and macOS extra native,
+LLVM, ABI and contract tests run in bounded parallel lanes against the same
+prepared exact-HEAD tools. Linux keeps the Python 3.9 floor for the primary
+fast path and runs the Python 3.12 cold/zscan lane only in the cold proof.
+
+Windows x64 uses the existing frozen-artifact `verify-current` path to build
+and natively verify the exact-HEAD Win64 pair. A fast Windows install then
+stages disposable source roots, builds only the fresh JIT runner, publishes
+the verified generation atomically, and runs the real installed CLI,
+publication, cache, JIT, COFF/C ABI and core lanes concurrently. It avoids the
+from-source `bootstrap --install` rebuild and its full failed-compiler rebuild
+recovery test; those remain in the cold proof.
+
+## Cold/layered proof
+
+The cold proof runs the existing phases on all four platforms:
+
+- Linux x86-64: the Python 3.9 floor plus the Python 3.12 cold bootstrap and
+  zscan smoke (concurrently), clean source install and installed JIT/core
+  acceptance, full `bin/zincar test -j 4 --trust --strict`, and extra tests.
+- macOS arm64: source-only cold bootstrap, clean source install with installed
+  JIT/core acceptance, full `--trust --strict`, and extra tests.
+- macOS x86-64: the same-job Intel cold verification/preparation path,
+  verified live installation/rebuild, independent strict/trust suite and Intel
+  seed/Mach-O parity.
+- Windows x64: cold bootstrap and full source installation with installed
+  CLI/JIT/ABI/core and publication/recovery checks running concurrently.
+
+A cold proof is mandatory on `push` to `main`, the scheduled nightly run,
+manual `workflow_dispatch`, when PR routing is unavailable or unverified, and
+when PR changes touch any bootstrap-critical input. The audited classes in
+`tools/ci_platforms.py` cover frozen recipe inputs, bootstrap/seed/anchor
+directories and pins, `cc/`, `asm0/`, `rt/`, `ir/`, `limits/`,
+`compiler/limits.zcr`, `examples/hello.zcr`, launchers (`bin/zincar`,
+`zincarc`), tool policy/gates, Windows cold/bridge sources, CI workflow and
+CI/trust scripts, and anchor/bootstrap tests. Normal compiler, library and
+test changes use the fast path.
+
+Every job publishes a `CI route` notice and summary row stating whether the
+verified trusted-predecessor fast path or the cold proof ran and why. A
+present artifact whose GitHub metadata, archive inventory, manifest or digest
+is inconsistent fails closed; it is not silently skipped.
+
+## Source installs, JIT and platform contracts
+
+The clean-installed contract still runs the real source installer when the
+cold layer executes, and the fast layer runs the same installed acceptance
+against exact-HEAD tools rebuilt from the trusted predecessor. Installed
+acceptance runs native core programs in a temporary area, checks exact
+stdout/stderr/status and public CLI behavior, and exercises the installed JIT
+on all four hosts. Windows also checks generation publication/recovery, cmd.exe
+quoting and hosted COFF/C ABI checks. Linux must prove filesystem writes are
+denied for the installed script command: it checks Landlock first and
+provisions bubblewrap only if Landlock is unavailable and bubblewrap is absent.
+The native test fails if neither backend can actually enforce write denial.
+
+The Linux x86-64, macOS arm64 and Intel macOS strict-source checkout keeps
+strict/trust, native and LLVM backend gates, object formats/C ABI and platform
+feature tests. macOS keeps the existing Rosetta notice and conditional native
+tests. The installed Mac step keeps read-only/sandbox behavior, relocation,
 bridge publication, errors, signals and no tool-cache writes.
 
-Intel macOS uses GitHub's `macos-15-intel` runner on every pull request.
-The common phases reject non-Intel and translated processes. The strict
-phase executes native Mach-O output from both the frozen Python compiler
-(through the seed assembler) and the current self-hosted pipeline. Linux
-cross-assembly and the macOS arm64 Rosetta smoke remain supplementary;
-neither is a substitute for the native Intel check. To run the matrix on
-demand, dispatch `Zincar CI` (`gh workflow run ci.yml --ref branch`).
-
-The installed JIT contract in `tests/jit_contract.py` accepts launcher
-adapters; it runs actual scripts for arguments, Unicode, binary I/O, exit
-status and optional cache snapshots on the JIT-capable hosts.
-The Linux runner must prove filesystem writes are denied for the installed
-script command: it checks Landlock first and provisions bubblewrap only if
-Landlock is unavailable and bubblewrap is absent. The native test fails if
-neither backend can actually enforce write denial. Windows tests installed
-CMD and the native runner under Win64, including crash isolation, unchanged
-checkout and working trees, and a deliberately unusable temp location.
-
-For local use from a fresh checkout without `.build/`:
-
-```sh
-python3 -I -B tests/ci_source_install.py cold macos-aarch64
-python3 -I -B tests/ci_source_install.py installed macos-aarch64
-```
-
-Use `linux-x86_64`, `macos-x86_64` or `windows-x86_64` on the
-matching native platform.
-A target/host mismatch is an error, never a skip. Windows continues to
-stage its install/recovery in disposable directories. Linux source
-installation writes its tools into that checkout, so rerun from a new one
-rather than deleting an existing work cache.
-
-The visible normal-PR check names are `Linux x86-64`, `macOS arm64`,
-`macOS x86-64` and `Windows x64` in the `Zincar CI` workflow. Individual acceptance phases
-and supplements remain identifiable as steps within each check.
+Intel macOS uses GitHub's `macos-15-intel` runner on every pull request. The
+common phases reject non-Intel and translated processes. To run the matrix on
+demand, dispatch `Zincar CI` (`gh workflow run ci.yml --ref branch`); manual
+dispatch uses the full cold proof.
 
 ## Which PRs run each native check?
 
-Pull requests have a small auxiliary Ubuntu **CI scope** check. It runs
-the routing script from the PR's **base commit**, not from the PR's code.
-It verifies the exact merge commit and both parents, then compares its
-tree to that base. A rename counts both the retired path and the new
-path, so a change from one platform to another exercises both. The
-four native check names stay the same. GitHub can skip an unaffected
-job before allocating its native runner; a skipped check is not a test
-execution. The Actions run Summary and the router’s notices show
-**Skipped (not run)** or **Scheduled (not a test result)** for each
-platform. Check the native job itself for its actual result.
+Pull requests have a small auxiliary Ubuntu **CI scope** check. It runs the
+routing and predecessor-discovery scripts from the PR's **base commit**, not
+from the PR's code. It verifies the exact merge commit and both parents, then
+compares its tree to that base. A rename counts both the retired path and the
+new path, so a change from one platform to another exercises both. The four
+native check names stay the same. GitHub can skip an unaffected job before
+allocating its native runner; a skipped check is not a test execution. The
+Actions run Summary and the router's notices show **Skipped (not run)** or
+**Scheduled (not a test result)** for each platform. Check the native job
+itself for its actual result and fast/cold route.
 
 Only the exact native-only files listed in
-[`tools/ci_platforms.py`](../tools/ci_platforms.py) can narrow CI. For
-example, editing the standalone Windows JIT runner runs Windows;
-editing the Apple Silicon JIT runner runs macOS arm64. macOS-wide changes
-select both macOS arm64 and macOS x86-64. A fixture used exclusively by
-the native Intel seed parity check selects macOS x86-64; shared Mach-O
-and Rosetta inputs are not made Intel-only. Changes to shared compiler
-sources (even a backend with a platform in its filename), source
-bootstrapping, frozen inputs, workflow or router files, or unknown paths
-run all four. A missing router, failed fetch, moved PR merge ref or
-unverified diff also runs all four. Pushes to main and manual workflow
-runs still run all four. The Linux AArch64 pilot remains separate with
-its existing narrow path-filtered PR and manual triggers.
+[`tools/ci_platforms.py`](../tools/ci_platforms.py) can narrow CI. For example,
+editing the standalone Windows JIT runner runs Windows; editing the Apple
+Silicon JIT runner runs macOS arm64. macOS-wide changes select both macOS
+arm64 and macOS x86-64. A fixture used exclusively by the native Intel seed
+parity check selects macOS x86-64; shared Mach-O and Rosetta inputs are not
+made Intel-only. Changes to shared compiler sources (even a backend with a
+platform in its filename), source bootstrapping, frozen inputs, workflow or
+router files, or unknown paths run all four. A missing router, failed fetch,
+moved PR merge ref or unverified diff also runs all four with the cold proof.
+Pushes to main, scheduled runs and manual workflow runs still run full cold
+proof on all four. The Linux AArch64 pilot remains separate with its existing
+narrow path-filtered PR and manual triggers.
 
-## Intel macOS predecessor reuse
+## Trusted predecessor production and provenance
 
-For an eligible PR, the native Intel job can reuse the frozen
-predecessor pinned by the trusted base. The runner verifies the archive
-and manifest before using them, then runs strict tests and native
-installed acceptance, including JIT. Look for the completed
-**Verified Intel predecessor, strict tests and clean installed acceptance**
-step to distinguish reuse from a full cold run. The green Intel
-platform check alone does not tell you which path ran.
+`trusted-anchor.yml` runs on every push to `main` (no path filter) and on
+manual dispatch, with a concurrency group keyed by the exact revision so every
+pushed main revision gets a run. Its producer job is restricted to repository
+id `1500105818`, `refs/heads/main`, and `push`/`workflow_dispatch`; PRs and
+forks have no authority to publish. Pinned action SHAs and artifact upload
+remain unchanged, with 90-day retention (each archive is about 1 MiB).
 
-Ineligible changes, main pushes, manual runs and an unavailable pinned
-artifact take the source path. A present artifact with invalid metadata
-or a mismatched digest fails verification; it is not silently trusted.
+Before upload, `tools/ci_anchor_producer.py` builds the artifact and runs an
+independent source-only cold build plus byte-for-byte comparison of the
+resulting current compiler and assembler. A cold or trust failure stops that
+target before upload, so main never advances a bad next predecessor. PR jobs
+discover the artifact for their exact base SHA; a producer still running,
+an expired artifact, or offline metadata produces the visible cold fallback
+instead of using a mutable "latest" artifact.
 
-When considering a new allowlist entry, check cross-target tests, the
-bootstrap chain and other platforms' installation inputs first. Naming
-a file after a platform is not proof of isolation.
+## Same-job Intel cold preparation
 
+The cold/layered Intel path retains the same-job strict preparation guard. After
+its cold proof passes, the reference CPython 3.12 Intel job can hand strict
+only an explicit inventory of current native compiler/assembler preparation.
+The receipt lives in the runner's private temp directory, is removed after use,
+and is never uploaded or read from a cross-run cache. The cold checkout itself
+never gains a `.build`. The receipt contains neither the test runner, cached
+test conclusions, nor trust results. Other hosts and the normal PR fast path
+use their own exact-HEAD predecessor verification described above.
 
 ## Optional frozen-anchor comparison
 
 The [frozen-anchor artifact pilot](frozen-anchor-artifacts.md) is a local
-comparison on Linux x86-64, macOS arm64 and Windows x64. It is selected
-when a PR changes the artifact producer/verifier or its two acceptance
-tests, or when `anchor_artifact_pilot` is enabled in a manual run. Those
-PR paths are not platform-only, so routing still runs all four native
+comparison on Linux x86-64, macOS arm64 and Windows x64. It is selected when a
+PR changes the artifact producer/verifier or its two acceptance tests, or when
+`anchor_artifact_pilot` is enabled in a manual run. Those PR paths are
+bootstrap-critical and use the cold proof; routing still runs all four native
 jobs. Intel macOS runs its ordinary cold, installed and strict verification;
 only the optional artifact comparison is not supported there.
 

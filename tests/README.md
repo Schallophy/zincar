@@ -211,33 +211,49 @@ version.
 
 ### Windows cold and installed CI phases
 
-The Windows x64 check runs two independent source phases concurrently. Cold
-bootstrap starts from the frozen seed and discards its outputs. Installed
+The Windows x64 cold layer runs two independent source phases concurrently.
+Cold bootstrap starts from the frozen seed and discards its outputs. Installed
 validation builds separately, runs native/CLI/JIT/ABI tests, and exercises
 installation recovery. Each checkout is clean at its own exact Actions SHA;
 neither uses products from the other. The same native Windows Job Object
 bounds both workers and their descendants; timeout or failure fails the check
 and stops remaining workers. The workflow verifies process cleanup separately.
 
+On the normal PR fast path, Windows instead verifies the exact-base trusted
+predecessor metadata and manifest recipe on the trusted base worktree, rebuilds
+and natively verifies the exact-HEAD Win64 pair with `verify-current`, then
+runs `tests/windows_install.py --prepared-pair`. That entrypoint stages two
+disposable source roots, builds only the fresh JIT runner, publishes the
+verified generation atomically, runs the same installed CLI/cache/JIT/COFF/C
+ABI/core lanes concurrently with the Job Object, and keeps non-rebuild
+publication/recovery checks plus portable publication unit contracts. The
+from-source `bootstrap --install` and full failed-compiler rebuild recovery
+remain in the cold layer (`main`, nightly, manual dispatch and
+bootstrap-critical PRs).
+
 To measure serial behavior locally on native Windows, create two separate
 clean checkouts at the same revision. From either checkout, use
 `python -I -B tests/ci_windows_phases.py serial <cold-root> <installed-root>`
 or `parallel` with fresh checkouts. The phase timings exclude runner queueing
 and checkout, so use the full job timing for end-to-end comparisons. The
-required Windows check, platform routing, and optional frozen-anchor proof
-remain the same. No cache or artifact is saved or restored by the phase driver.
+required Windows cold check, platform routing, and optional frozen-anchor
+proof remain the same. No cache or artifact is saved or restored by the phase
+driver.
 
 ### Same-job Intel strict preparation
 
-Routine Intel CI still runs source-only cold bootstrap and its independent
-native proof, the real from-empty source installation, native acceptance,
-full `test -j 4 --trust --strict` in a clean third checkout, and Intel parity.
-After the cold proof passes, the reference CPython 3.12 Intel job can hand
-strict only an explicit inventory of current native compiler/assembler
-preparation. The receipt lives in the runner's private temp directory, is
-removed after use, and is never uploaded or read from a cross-run cache.
-The cold checkout itself never gains a `.build`. The receipt contains neither
-the test runner, cached test conclusions, nor trust results.
+The Intel cold/layered check still runs source-only cold bootstrap and its
+independent native proof, the real from-empty source installation, native
+acceptance, full `test -j 4 --trust --strict` in a clean third checkout, and
+Intel parity. Normal PR fast-path checks instead rebuild exact-HEAD tools from
+the verified trusted predecessor as described in
+[CI phases](../docs/ci-phases.md). After the cold proof passes, the reference
+CPython 3.12 Intel job can hand strict only an explicit inventory of current
+native compiler/assembler preparation. The receipt lives in the runner's
+private temp directory, is removed after use, and is never uploaded or read
+from a cross-run cache. The cold checkout itself never gains a `.build`. The
+receipt contains neither the test runner, cached test conclusions, nor trust
+results.
 
 The receiving checkout verifies the exact revision/tree, immutable input
 pins, temporary job identity, CPython executable identity and every file's

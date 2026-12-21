@@ -2,36 +2,19 @@ name: Trusted frozen anchors
 
 on:
   workflow_dispatch:
+  # Produce a predecessor for every pushed main revision, not only for
+  # bootstrap path changes. PR jobs can then find an artifact whose head_sha
+  # is their exact base SHA; a missing/running producer falls back to cold CI.
   push:
     branches: [main]
-    paths:
-      - '.github/workflows/trusted-anchor.yml'
-      - 'bootstrap.lock'
-      - 'bootstrap/**'
-      - 'seed/**'
-      - 'asm0/**'
-      - 'cc/**'
-      - 'compiler/limits.zcr'
-      - 'ir/**'
-      - 'limits/**'
-      - 'rt/**'
-      - 'bin/zincar'
-      - 'zincarc'
-      - 'tools/anchor*.py'
-      - 'tools/bootstrap*'
-      - 'tools/ci_anchor_producer.py'
-      - 'tools/tool_policy.py'
-      - 'tools/windows_bridge.cas'
-      - 'tools/windows_cold.py'
-      - 'tests/bootstrap.zcr'
-      - 'tests/bootstrap_token_anchor.py'
-      - 'examples/hello.zcr'
 
 permissions:
   contents: read
 
+# Group by exact revision so every pushed main revision gets a run. A single
+# global pending slot would let a newer push cancel an earlier queued revision.
 concurrency:
-  group: zincar-trusted-anchor-main
+  group: zincar-trusted-anchor-${{ github.sha }}
   cancel-in-progress: false
 
 jobs:
@@ -65,6 +48,12 @@ jobs:
       - name: Build predecessor and prove fast/cold parity
         id: produce
         run: python -I -B tools/ci_anchor_producer.py ${{ matrix.target }}
+      # ci_anchor_producer.py already ran an independent source-only cold
+      # build and byte-compared the current compiler/assembler before this
+      # step. A cold/trust failure stops the job and publishes nothing, so
+      # main can never advance a bad predecessor. Artifacts are about 1 MiB
+      # and retained for the maximum 90 days; unavailable/expired artifacts
+      # make PR jobs take the visible cold fallback.
       - name: Publish verified predecessor
         id: upload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
