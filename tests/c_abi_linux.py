@@ -225,7 +225,7 @@ def pointer_errors(work):
         (imp + z + '{ p[1] = 0; }', b"literal subscript [0]"),
         (imp + z + '{ let x = ptr(p); }', b"C borrowed pointer cannot be extracted"),
         ('fn helper(x: *u32) {} ' + z + '{ helper(p); }', escape),
-        ('extern "C" fn integer(x: u64) void; ' + z + '{ integer(p + 0); }', escape),
+        ('extern "C" fn integer(x: u64) void; ' + z + '{ integer((p + 0).trunc_u64()); }', escape),
         (z + '{} export "C" fn caller() void { let a: [1]u32 = []; entry(ptr(a)); }',
          b"C borrowed pointer calls require unsafe"),
     ]

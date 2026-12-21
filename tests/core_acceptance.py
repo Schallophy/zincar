@@ -43,6 +43,7 @@ CHECKED = (
 )
 DECIMAL = FIXTURES / "decimal.zcr"
 CHECKED_INT = FIXTURES / "checked-int.zcr"
+SCALAR_CONVERSIONS = FIXTURES / "scalar-conversions.zcr"
 U64_ORDER = FIXTURES / "u64-order.zcr"
 U64_OPS = FIXTURES / "u64-ops.zcr"
 STDIO = FIXTURES / "stdio-first.zcr"
@@ -70,7 +71,7 @@ def windows_sources():
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
             FILE_BORROW, DIRECTORY_OPEN, PATH_BYTES,
-            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
+            JSON, OWNED_VIEW, DECIMAL, Path("lib/decimal.zcr"), CHECKED_INT, SCALAR_CONVERSIONS, U64_ORDER, U64_OPS, Path("lib/checked_int.zcr"),
             FIXTURES / "utf8.zcr", FIXTURES / "utf8-owned.zcr", FIXTURES / "owned-transfer.zcr", FIXTURES / "owned-return.zcr", FIXTURES / "text-value.zcr", FIXTURES / "text-swap.zcr", FIXTURES / "text-prepared-local.zcr", FIXTURES / "text-returned-snapshot.zcr",
             FIXTURES / "text-result.zcr", FIXTURES / "result-discard-explicit.zcr", FIXTURES / "text-match.zcr", Path("examples/text-prefix-result.zcr"), Path("examples/text-lines.zcr"), Path("examples/text-join.zcr"), Path("lib/utf8.zcr"), Path("examples/utf8-count.zcr"),
             FIXTURES / "encoding.zcr",
@@ -282,7 +283,9 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             passed("pecheck-script")
         if compiler is None:
             compiler = root / ".build/test/zincar1"
-        for label, fixture, status in (("checked-int", CHECKED_INT, 0), ("u64-order", U64_ORDER, 42),
+        for label, fixture, status in (("checked-int", CHECKED_INT, 0),
+                                       ("scalar-conversions", SCALAR_CONVERSIONS, 42),
+                                       ("u64-order", U64_ORDER, 42),
                                        ("u64-ops", U64_OPS, 42)):
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 name = label + suffix
@@ -300,6 +303,11 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                                         cwd=work, env=env, capture_output=True, timeout=30)
                 assert (result.returncode, result.stdout, result.stderr) == (status, b"", b""), result
                 passed(name + " (native and interpreted)")
+            if label == "scalar-conversions" and not windows:
+                for suffix, flags in (("-llvm", ("--backend=llvm",)),
+                                      ("-llvm-opt", ("--backend=llvm", "--opt"))):
+                    verify(build(label + suffix, fixture, *flags), status=status)
+                    passed(label + suffix + " (LLVM)")
         exercise("std_use.py")(compiler, root, target, work, build=build, env=env,
                                relative=(lambda p: checkout_output(root, p)) if windows else (lambda p: p))
         passed("std-use")

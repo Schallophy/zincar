@@ -33,16 +33,6 @@
 
 unsafe module xxhash;
 
-// ---------------------------------------------------------------------------
-// C semantic helpers. Emitted only when the translation uses them.
-// ---------------------------------------------------------------------------
-
-fn ztr_i32(x: i64) i32 { return x; }
-
-fn ztr_u32(x: i64) u32 { return x; }
-
-fn ztr_u64(x: i64) u64 { return x; }
-
 // C enum constants (enum types are represented by their integer type).
 pub const XXH_aligned = 0;
 pub const XXH_unaligned = 1;
@@ -64,9 +54,7 @@ pub const XXH_unaligned = 1;
 // @see @ref single_shot_example "Single Shot Example" for an example.
 //
 pub fn XXH32(input: *u8, length: u64, seed: u32) u32 {
-    {
-        return self::XXH32_endian_align(input, length, seed, self::ztr_u32(self::XXH_unaligned));
-    }
+    return self::XXH32_endian_align(input, length, seed, (self::XXH_unaligned).trunc_u32());
 }
 
 // !
@@ -86,141 +74,93 @@ pub fn XXH32(input: *u8, length: u64, seed: u32) u32 {
 // @see @ref single_shot_example "Single Shot Example" for an example.
 //
 pub fn XXH64(input: *u8, length: u64, seed: u64) u64 {
-    {
-        return self::XXH64_endian_align(input, length, seed, self::ztr_u32(self::XXH_unaligned));
-    }
+    return self::XXH64_endian_align(input, length, seed, (self::XXH_unaligned).trunc_u32());
 }
 
 fn XXH_read32(memPtr: *u8) u32 {
-    {
-        var val: u32 = 0;
-        let ztr_srcp_0: *u8 = memPtr;
-        let ztr_loadp_1: *u32 = ztr_srcp_0;
-        val = ztr_loadp_1[0];
-        return val;
-    }
+    var val: u32 = 0;
+    let loadp0: *u32 = memPtr;
+    val = loadp0[0];
+    return val;
 }
 
 fn XXH_swap32(x: u32) u32 {
-    {
-        return self::ztr_u32((self::ztr_u32((self::ztr_u32((self::ztr_u32((self::ztr_u32((x << 24)) & 0xff000000)) | self::ztr_u32((self::ztr_u32((x << 8)) & self::ztr_u32(0x00ff0000))))) | self::ztr_u32(((x >> 8) & self::ztr_u32(0x0000ff00))))) | self::ztr_u32(((x >> 24) & self::ztr_u32(0x000000ff)))));
-    }
+    return (((((x << 24) & 0xff000000) | ((x << 8) & 0x00ff0000)) | ((x >> 8) & 0x0000ff00)) | ((x >> 24) & 0x000000ff)).trunc_u32();
 }
 
 fn XXH_readLE32(ptr_v: *u8) u32 {
-    {
-        return self::XXH_read32(ptr_v);
-    }
+    return self::XXH_read32(ptr_v);
 }
 
 fn XXH_readLE32_align(ptr_v: *u8, align: u32) u32 {
-    {
-        if (align == self::ztr_u32(self::XXH_unaligned)) {
-            return self::XXH_readLE32(ptr_v);
-        } else {
-            let ztr_p_0: *u32 = ptr_v;
-            return ztr_p_0[0];
-        }
+    if (align == (self::XXH_unaligned).trunc_u32()) {
+        return self::XXH_readLE32(ptr_v);
+    } else {
+        let ptr0: *u32 = ptr_v;
+        return ptr0[0];
     }
 }
 
 fn XXH32_round(acc: u32, input: u32) u32 {
     var acc_local: u32 = acc;
-    {
-        let ztr_set_0: u32 = self::ztr_u32((acc_local + self::ztr_u32((input * 2246822519))));
-        acc_local = ztr_set_0;
-        acc_local = self::ztr_u32((self::ztr_u32((acc_local << 13)) | (acc_local >> self::ztr_i32((32 - 13)))));
-        let ztr_set_1: u32 = self::ztr_u32((acc_local * 2654435761));
-        acc_local = ztr_set_1;
-        return acc_local;
-    }
+    acc_local = (acc_local + (input * 2246822519)).trunc_u32();
+    acc_local = ((acc_local << 13) | (acc_local >> 19)).trunc_u32();
+    acc_local = (acc_local * 2654435761).trunc_u32();
+    return acc_local;
 }
 
 fn XXH32_avalanche(hash: u32) u32 {
     var hash_local: u32 = hash;
-    {
-        let ztr_set_0: u32 = self::ztr_u32((hash_local ^ (hash_local >> 15)));
-        hash_local = ztr_set_0;
-        let ztr_set_1: u32 = self::ztr_u32((hash_local * 2246822519));
-        hash_local = ztr_set_1;
-        let ztr_set_2: u32 = self::ztr_u32((hash_local ^ (hash_local >> 13)));
-        hash_local = ztr_set_2;
-        let ztr_set_3: u32 = self::ztr_u32((hash_local * 3266489917));
-        hash_local = ztr_set_3;
-        let ztr_set_4: u32 = self::ztr_u32((hash_local ^ (hash_local >> 16)));
-        hash_local = ztr_set_4;
-        return hash_local;
-    }
+    hash_local = (hash_local ^ (hash_local >> 15)).trunc_u32();
+    hash_local = (hash_local * 2246822519).trunc_u32();
+    hash_local = (hash_local ^ (hash_local >> 13)).trunc_u32();
+    hash_local = (hash_local * 3266489917).trunc_u32();
+    hash_local = (hash_local ^ (hash_local >> 16)).trunc_u32();
+    return hash_local;
 }
 
 fn XXH32_initAccs(acc: *u32, seed: u32) {
-    {
-        let ztr_x_0: i64 = 0;
-        acc[ztr_x_0] = self::ztr_u32((self::ztr_u32((seed + 2654435761)) + 2246822519));
-        let ztr_x_1: i64 = 1;
-        acc[ztr_x_1] = self::ztr_u32((seed + 2246822519));
-        let ztr_x_2: i64 = 2;
-        acc[ztr_x_2] = self::ztr_u32((seed + self::ztr_u32(0)));
-        let ztr_x_3: i64 = 3;
-        acc[ztr_x_3] = self::ztr_u32((seed - 2654435761));
-    }
+    acc[0] = ((seed + 2654435761) + 2246822519).trunc_u32();
+    acc[1] = (seed + 2246822519).trunc_u32();
+    acc[2] = (seed + 0).trunc_u32();
+    acc[3] = (seed - 2654435761).trunc_u32();
 }
 
 fn XXH32_consumeLong(acc: *u32, input: *u8, len_v: u64, align: u32) *u8 {
     var input_local: *u8 = input;
+    var bEnd: *u8 = input_local + len_v;
+    var limit: *u8 = bEnd - 15;
     {
-        var bEnd: *u8 = (input_local + len_v);
-        var limit: *u8 = (bEnd - 15);
-        {
-            let ztr_x_0: i64 = 0;
-            var a0: u32 = acc[ztr_x_0];
-            let ztr_x_1: i64 = 1;
-            var a1: u32 = acc[ztr_x_1];
-            let ztr_x_2: i64 = 2;
-            var a2: u32 = acc[ztr_x_2];
-            let ztr_x_3: i64 = 3;
-            var a3: u32 = acc[ztr_x_3];
-            while (1) {
-                a0 = self::XXH32_round(a0, self::XXH_readLE32_align(input_local, align));
-                let ztr_set_4: *u8 = (input_local + 4);
-                input_local = ztr_set_4;
-                a1 = self::XXH32_round(a1, self::XXH_readLE32_align(input_local, align));
-                let ztr_set_5: *u8 = (input_local + 4);
-                input_local = ztr_set_5;
-                a2 = self::XXH32_round(a2, self::XXH_readLE32_align(input_local, align));
-                let ztr_set_6: *u8 = (input_local + 4);
-                input_local = ztr_set_6;
-                a3 = self::XXH32_round(a3, self::XXH_readLE32_align(input_local, align));
-                let ztr_set_7: *u8 = (input_local + 4);
-                input_local = ztr_set_7;
-                if ((input_local < limit) == 0) { break; }
-            }
-            let ztr_x_8: i64 = 0;
-            acc[ztr_x_8] = a0;
-            let ztr_x_9: i64 = 1;
-            acc[ztr_x_9] = a1;
-            let ztr_x_10: i64 = 2;
-            acc[ztr_x_10] = a2;
-            let ztr_x_11: i64 = 3;
-            acc[ztr_x_11] = a3;
+        var a0: u32 = acc[0];
+        var a1: u32 = acc[1];
+        var a2: u32 = acc[2];
+        var a3: u32 = acc[3];
+        while (1) {
+            a0 = self::XXH32_round(a0, self::XXH_readLE32_align(input_local, align));
+            input_local = input_local + 4;
+            a1 = self::XXH32_round(a1, self::XXH_readLE32_align(input_local, align));
+            input_local = input_local + 4;
+            a2 = self::XXH32_round(a2, self::XXH_readLE32_align(input_local, align));
+            input_local = input_local + 4;
+            a3 = self::XXH32_round(a3, self::XXH_readLE32_align(input_local, align));
+            input_local = input_local + 4;
+            if ((input_local < limit) == 0) { break; }
         }
-        return input_local;
+        acc[0] = a0;
+        acc[1] = a1;
+        acc[2] = a2;
+        acc[3] = a3;
     }
+    return input_local;
 }
 
 fn XXH32_mergeAccs(acc: *u32) u32 {
     {
-        {
-            let ztr_x_0: i64 = 0;
-            var a0: u32 = acc[ztr_x_0];
-            let ztr_x_1: i64 = 1;
-            var a1: u32 = acc[ztr_x_1];
-            let ztr_x_2: i64 = 2;
-            var a2: u32 = acc[ztr_x_2];
-            let ztr_x_3: i64 = 3;
-            var a3: u32 = acc[ztr_x_3];
-            return self::ztr_u32((self::ztr_u32((self::ztr_u32((self::ztr_u32((self::ztr_u32((a0 << 1)) | (a0 >> self::ztr_i32((32 - 1))))) + self::ztr_u32((self::ztr_u32((a1 << 7)) | (a1 >> self::ztr_i32((32 - 7))))))) + self::ztr_u32((self::ztr_u32((a2 << 12)) | (a2 >> self::ztr_i32((32 - 12))))))) + self::ztr_u32((self::ztr_u32((a3 << 18)) | (a3 >> self::ztr_i32((32 - 18)))))));
-        }
+        var a0: u32 = acc[0];
+        var a1: u32 = acc[1];
+        var a2: u32 = acc[2];
+        var a3: u32 = acc[3];
+        return (((((a0 << 1) | (a0 >> 31)) + ((a1 << 7) | (a1 >> 25))) + ((a2 << 12) | (a2 >> 20))) + ((a3 << 18) | (a3 >> 14))).trunc_u32();
     }
 }
 
@@ -229,231 +169,141 @@ fn XXH32_finalize(hash: u32, ptr_v: *u8, len_v: u64, align: u32) u32 {
     var ptr_v_local: *u8 = ptr_v;
     var len_v_local: u64 = len_v;
     {
-        if (ptr_v_local == (0)) {
-        }
-        {
-            let ztr_set_0: u64 = (len_v_local & self::ztr_u64(15));
-            len_v_local = ztr_set_0;
+        len_v_local = len_v_local & 15;
+        while (len_v_local >= 4) {
             while (1) {
-                let ztr_ua_1: u64 = len_v_local;
-                let ztr_ub_2: u64 = self::ztr_u64(4);
-                if ((ztr_ua_1 >= ztr_ub_2) == 0) { break; }
-                while (1) {
-                    let ztr_set_3: u32 = self::ztr_u32((hash_local + self::ztr_u32((self::XXH_readLE32_align(ptr_v_local, align) * 3266489917))));
-                    hash_local = ztr_set_3;
-                    let ztr_set_4: *u8 = (ptr_v_local + 4);
-                    ptr_v_local = ztr_set_4;
-                    hash_local = self::ztr_u32((self::ztr_u32((self::ztr_u32((hash_local << 17)) | (hash_local >> self::ztr_i32((32 - 17))))) * 668265263));
-                    if (((0 != 0)) == 0) { break; }
-                }
-                let ztr_set_5: u64 = (len_v_local - self::ztr_u64(4));
-                len_v_local = ztr_set_5;
+                hash_local = (hash_local + (self::XXH_readLE32_align(ptr_v_local, align) * 3266489917)).trunc_u32();
+                ptr_v_local = ptr_v_local + 4;
+                hash_local = (((hash_local << 17) | (hash_local >> 15)) * 668265263).trunc_u32();
+                if (((0 != 0)) == 0) { break; }
             }
-            while (1) {
-                let ztr_ua_6: u64 = len_v_local;
-                let ztr_ub_7: u64 = self::ztr_u64(0);
-                if ((ztr_ua_6 > ztr_ub_7) == 0) { break; }
-                while (1) {
-                    let ztr_old_8: *u8 = ptr_v_local;
-                    ptr_v_local = (ztr_old_8 + 1);
-                    let ztr_set_9: u32 = self::ztr_u32((hash_local + self::ztr_u32((self::ztr_u32(ztr_old_8[0]) * 374761393))));
-                    hash_local = ztr_set_9;
-                    hash_local = self::ztr_u32((self::ztr_u32((self::ztr_u32((hash_local << 11)) | (hash_local >> self::ztr_i32((32 - 11))))) * 2654435761));
-                    if (((0 != 0)) == 0) { break; }
-                }
-                len_v_local = (len_v_local - 1);
-            }
-            return self::XXH32_avalanche(hash_local);
+            len_v_local = len_v_local - 4;
         }
+        while (len_v_local > 0) {
+            while (1) {
+                let old0: *u8 = ptr_v_local;
+                ptr_v_local = old0 + 1;
+                hash_local = (hash_local + (old0[0] * 374761393)).trunc_u32();
+                hash_local = (((hash_local << 11) | (hash_local >> 21)) * 2654435761).trunc_u32();
+                if (((0 != 0)) == 0) { break; }
+            }
+            len_v_local = len_v_local - 1;
+        }
+        return self::XXH32_avalanche(hash_local);
     }
 }
 
 fn XXH32_endian_align(input: *u8, len_v: u64, seed: u32, align: u32) u32 {
     var input_local: *u8 = input;
-    {
-        var h32: u32 = 0;
-        if (input_local == (0)) {
-        }
-        let ztr_ua_0: u64 = len_v;
-        let ztr_ub_1: u64 = self::ztr_u64(16);
-        if (ztr_ua_0 >= ztr_ub_1) {
-            var acc: [4]u32 = [];
-            self::XXH32_initAccs(ptr(acc), seed);
-            input_local = self::XXH32_consumeLong(ptr(acc), input_local, len_v, align);
-            h32 = self::XXH32_mergeAccs(ptr(acc));
-        } else {
-            h32 = self::ztr_u32((seed + 374761393));
-        }
-        let ztr_set_2: u32 = self::ztr_u32((h32 + self::ztr_u32(len_v)));
-        h32 = ztr_set_2;
-        return self::XXH32_finalize(h32, input_local, (len_v & self::ztr_u64(15)), align);
+    var h32: u32 = 0;
+    if (len_v >= 16) {
+        var acc: [4]u32 = [];
+        self::XXH32_initAccs(ptr(acc), seed);
+        input_local = self::XXH32_consumeLong(ptr(acc), input_local, len_v, align);
+        h32 = self::XXH32_mergeAccs(ptr(acc));
+    } else {
+        h32 = (seed + 374761393).trunc_u32();
     }
+    h32 = (h32 + len_v).trunc_u32();
+    return self::XXH32_finalize(h32, input_local, len_v & 15, align);
 }
 
 fn XXH_read64(memPtr: *u8) u64 {
-    {
-        var val: u64 = 0;
-        let ztr_srcp_0: *u8 = memPtr;
-        let ztr_loadp_1: *u64 = ztr_srcp_0;
-        val = ztr_loadp_1[0];
-        return val;
-    }
+    var val: u64 = 0;
+    let loadp0: *u64 = memPtr;
+    val = loadp0[0];
+    return val;
 }
 
 fn XXH_swap64(x: u64) u64 {
-    {
-        return (((((((((x << 56) & (0 - 72057594037927936)) | ((x << 40) & 0x00ff000000000000)) | ((x << 24) & 0x0000ff0000000000)) | ((x << 8) & 0x000000ff00000000)) | (((x >> 8) & 72057594037927935) & 0x00000000ff000000)) | (((x >> 24) & 1099511627775) & 0x0000000000ff0000)) | (((x >> 40) & 16777215) & 0x000000000000ff00)) | (((x >> 56) & 255) & 0x00000000000000ff));
-    }
+    return ((((((((x << 56) & (0 - 72057594037927936).trunc_u64()) | ((x << 40) & 0x00ff000000000000)) | ((x << 24) & 0x0000ff0000000000)) | ((x << 8) & 0x000000ff00000000)) | (((x >> 8) & 72057594037927935) & 0x00000000ff000000)) | (((x >> 24) & 1099511627775) & 0x0000000000ff0000)) | (((x >> 40) & 16777215) & 0x000000000000ff00)) | (((x >> 56) & 255) & 0x00000000000000ff);
 }
 
 fn XXH_readLE64(ptr_v: *u8) u64 {
-    {
-        return self::XXH_read64(ptr_v);
-    }
+    return self::XXH_read64(ptr_v);
 }
 
 fn XXH_readLE64_align(ptr_v: *u8, align: u32) u64 {
-    {
-        if (align == self::ztr_u32(self::XXH_unaligned)) {
-            return self::XXH_readLE64(ptr_v);
-        } else {
-            let ztr_p_0: *u64 = ptr_v;
-            return ztr_p_0[0];
-        }
+    if (align == (self::XXH_unaligned).trunc_u32()) {
+        return self::XXH_readLE64(ptr_v);
+    } else {
+        let ptr0: *u64 = ptr_v;
+        return ptr0[0];
     }
 }
 
 fn XXH64_round(acc: u64, input: u64) u64 {
     var acc_local: u64 = acc;
-    {
-        let ztr_set_0: u64 = (acc_local + (input * (0 - 4417276706812531889)));
-        acc_local = ztr_set_0;
-        acc_local = ((acc_local << 31) | ((acc_local >> 33) & 2147483647));
-        let ztr_set_1: u64 = (acc_local * (0 - 7046029288634856825));
-        acc_local = ztr_set_1;
-        return acc_local;
-    }
+    acc_local = acc_local + (input * (0 - 4417276706812531889).trunc_u64());
+    acc_local = (acc_local << 31) | ((acc_local >> 33) & 2147483647);
+    acc_local = acc_local * (0 - 7046029288634856825).trunc_u64();
+    return acc_local;
 }
 
 fn XXH64_mergeRound(acc: u64, val: u64) u64 {
     var acc_local: u64 = acc;
     var val_local: u64 = val;
-    {
-        val_local = self::XXH64_round(self::ztr_u64(0), val_local);
-        let ztr_set_0: u64 = (acc_local ^ val_local);
-        acc_local = ztr_set_0;
-        acc_local = ((acc_local * (0 - 7046029288634856825)) + (0 - 8796714831421723037));
-        return acc_local;
-    }
+    val_local = self::XXH64_round(0, val_local);
+    acc_local = acc_local ^ val_local;
+    acc_local = (acc_local * (0 - 7046029288634856825).trunc_u64()) + (0 - 8796714831421723037).trunc_u64();
+    return acc_local;
 }
 
 fn XXH64_avalanche(hash: u64) u64 {
     var hash_local: u64 = hash;
-    {
-        let ztr_set_0: u64 = (hash_local ^ ((hash_local >> 33) & 2147483647));
-        hash_local = ztr_set_0;
-        let ztr_set_1: u64 = (hash_local * (0 - 4417276706812531889));
-        hash_local = ztr_set_1;
-        let ztr_set_2: u64 = (hash_local ^ ((hash_local >> 29) & 34359738367));
-        hash_local = ztr_set_2;
-        let ztr_set_3: u64 = (hash_local * 1609587929392839161);
-        hash_local = ztr_set_3;
-        let ztr_set_4: u64 = (hash_local ^ ((hash_local >> 32) & 4294967295));
-        hash_local = ztr_set_4;
-        return hash_local;
-    }
+    hash_local = hash_local ^ ((hash_local >> 33) & 2147483647);
+    hash_local = hash_local * (0 - 4417276706812531889).trunc_u64();
+    hash_local = hash_local ^ ((hash_local >> 29) & 34359738367);
+    hash_local = hash_local * 1609587929392839161;
+    hash_local = hash_local ^ ((hash_local >> 32) & 4294967295);
+    return hash_local;
 }
 
 fn XXH64_initAccs(acc: *u64, seed: u64) {
-    {
-        let ztr_x_0: i64 = 0;
-        acc[ztr_x_0] = ((seed + (0 - 7046029288634856825)) + (0 - 4417276706812531889));
-        let ztr_x_1: i64 = 1;
-        acc[ztr_x_1] = (seed + (0 - 4417276706812531889));
-        let ztr_x_2: i64 = 2;
-        acc[ztr_x_2] = (seed + self::ztr_u64(0));
-        let ztr_x_3: i64 = 3;
-        acc[ztr_x_3] = (seed - (0 - 7046029288634856825));
-    }
+    acc[0] = (seed + (0 - 7046029288634856825).trunc_u64()) + (0 - 4417276706812531889).trunc_u64();
+    acc[1] = seed + (0 - 4417276706812531889).trunc_u64();
+    acc[2] = seed + 0;
+    acc[3] = seed - (0 - 7046029288634856825).trunc_u64();
 }
 
 fn XXH64_consumeLong(acc: *u64, input: *u8, len_v: u64, align: u32) *u8 {
     var input_local: *u8 = input;
+    var bEnd: *u8 = input_local + len_v;
+    var limit: *u8 = bEnd - 31;
     {
-        var bEnd: *u8 = (input_local + len_v);
-        var limit: *u8 = (bEnd - 31);
-        {
-            let ztr_x_0: i64 = 0;
-            var a0: u64 = acc[ztr_x_0];
-            let ztr_x_1: i64 = 1;
-            var a1: u64 = acc[ztr_x_1];
-            let ztr_x_2: i64 = 2;
-            var a2: u64 = acc[ztr_x_2];
-            let ztr_x_3: i64 = 3;
-            var a3: u64 = acc[ztr_x_3];
-            while (1) {
-                a0 = self::XXH64_round(a0, self::XXH_readLE64_align(input_local, align));
-                let ztr_set_4: *u8 = (input_local + 8);
-                input_local = ztr_set_4;
-                a1 = self::XXH64_round(a1, self::XXH_readLE64_align(input_local, align));
-                let ztr_set_5: *u8 = (input_local + 8);
-                input_local = ztr_set_5;
-                a2 = self::XXH64_round(a2, self::XXH_readLE64_align(input_local, align));
-                let ztr_set_6: *u8 = (input_local + 8);
-                input_local = ztr_set_6;
-                a3 = self::XXH64_round(a3, self::XXH_readLE64_align(input_local, align));
-                let ztr_set_7: *u8 = (input_local + 8);
-                input_local = ztr_set_7;
-                if ((input_local < limit) == 0) { break; }
-            }
-            let ztr_x_8: i64 = 0;
-            acc[ztr_x_8] = a0;
-            let ztr_x_9: i64 = 1;
-            acc[ztr_x_9] = a1;
-            let ztr_x_10: i64 = 2;
-            acc[ztr_x_10] = a2;
-            let ztr_x_11: i64 = 3;
-            acc[ztr_x_11] = a3;
+        var a0: u64 = acc[0];
+        var a1: u64 = acc[1];
+        var a2: u64 = acc[2];
+        var a3: u64 = acc[3];
+        while (1) {
+            a0 = self::XXH64_round(a0, self::XXH_readLE64_align(input_local, align));
+            input_local = input_local + 8;
+            a1 = self::XXH64_round(a1, self::XXH_readLE64_align(input_local, align));
+            input_local = input_local + 8;
+            a2 = self::XXH64_round(a2, self::XXH_readLE64_align(input_local, align));
+            input_local = input_local + 8;
+            a3 = self::XXH64_round(a3, self::XXH_readLE64_align(input_local, align));
+            input_local = input_local + 8;
+            if ((input_local < limit) == 0) { break; }
         }
-        return input_local;
+        acc[0] = a0;
+        acc[1] = a1;
+        acc[2] = a2;
+        acc[3] = a3;
     }
+    return input_local;
 }
 
 fn XXH64_mergeAccs(acc: *u64) u64 {
     {
+        var h64: u64 = ((((acc[0] << 1) | ((acc[0] >> 63) & 1)) + ((acc[1] << 7) | ((acc[1] >> 57) & 127))) + ((acc[2] << 12) | ((acc[2] >> 52) & 4095))) + ((acc[3] << 18) | ((acc[3] >> 46) & 262143));
         {
-            let ztr_x_0: i64 = 0;
-            let ztr_op_2: u64 = (acc[ztr_x_0] << 1);
-            let ztr_x_1: i64 = 0;
-            let ztr_op_6: u64 = (ztr_op_2 | ((acc[ztr_x_1] >> 63) & 1));
-            let ztr_x_3: i64 = 1;
-            let ztr_op_5: u64 = (acc[ztr_x_3] << 7);
-            let ztr_x_4: i64 = 1;
-            let ztr_op_10: u64 = (ztr_op_6 + (ztr_op_5 | ((acc[ztr_x_4] >> 57) & 127)));
-            let ztr_x_7: i64 = 2;
-            let ztr_op_9: u64 = (acc[ztr_x_7] << 12);
-            let ztr_x_8: i64 = 2;
-            let ztr_op_14: u64 = (ztr_op_10 + (ztr_op_9 | ((acc[ztr_x_8] >> 52) & 4095)));
-            let ztr_x_11: i64 = 3;
-            let ztr_op_13: u64 = (acc[ztr_x_11] << 18);
-            let ztr_x_12: i64 = 3;
-            var h64: u64 = (ztr_op_14 + (ztr_op_13 | ((acc[ztr_x_12] >> 46) & 262143)));
-            {
-                let ztr_arg_16: u64 = h64;
-                let ztr_x_15: i64 = 0;
-                h64 = self::XXH64_mergeRound(ztr_arg_16, acc[ztr_x_15]);
-                let ztr_arg_18: u64 = h64;
-                let ztr_x_17: i64 = 1;
-                h64 = self::XXH64_mergeRound(ztr_arg_18, acc[ztr_x_17]);
-                let ztr_arg_20: u64 = h64;
-                let ztr_x_19: i64 = 2;
-                h64 = self::XXH64_mergeRound(ztr_arg_20, acc[ztr_x_19]);
-                let ztr_arg_22: u64 = h64;
-                let ztr_x_21: i64 = 3;
-                h64 = self::XXH64_mergeRound(ztr_arg_22, acc[ztr_x_21]);
-            }
-            return h64;
+            h64 = self::XXH64_mergeRound(h64, acc[0]);
+            h64 = self::XXH64_mergeRound(h64, acc[1]);
+            h64 = self::XXH64_mergeRound(h64, acc[2]);
+            h64 = self::XXH64_mergeRound(h64, acc[3]);
         }
+        return h64;
     }
 }
 
@@ -461,68 +311,41 @@ fn XXH64_finalize(hash: u64, ptr_v: *u8, len_v: u64, align: u32) u64 {
     var hash_local: u64 = hash;
     var ptr_v_local: *u8 = ptr_v;
     var len_v_local: u64 = len_v;
-    {
-        if (ptr_v_local == (0)) {
-        }
-        let ztr_set_0: u64 = (len_v_local & self::ztr_u64(31));
-        len_v_local = ztr_set_0;
-        while (1) {
-            let ztr_ua_1: u64 = len_v_local;
-            let ztr_ub_2: u64 = self::ztr_u64(8);
-            if ((ztr_ua_1 >= ztr_ub_2) == 0) { break; }
-            var k1: u64 = self::XXH64_round(self::ztr_u64(0), self::XXH_readLE64_align(ptr_v_local, align));
-            let ztr_set_3: *u8 = (ptr_v_local + 8);
-            ptr_v_local = ztr_set_3;
-            let ztr_set_4: u64 = (hash_local ^ k1);
-            hash_local = ztr_set_4;
-            hash_local = ((((hash_local << 27) | ((hash_local >> 37) & 134217727)) * (0 - 7046029288634856825)) + (0 - 8796714831421723037));
-            let ztr_set_5: u64 = (len_v_local - self::ztr_u64(8));
-            len_v_local = ztr_set_5;
-        }
-        let ztr_ua_6: u64 = len_v_local;
-        let ztr_ub_7: u64 = self::ztr_u64(4);
-        if (ztr_ua_6 >= ztr_ub_7) {
-            let ztr_set_8: u64 = (hash_local ^ (self::ztr_u64(self::XXH_readLE32_align(ptr_v_local, align)) * (0 - 7046029288634856825)));
-            hash_local = ztr_set_8;
-            let ztr_set_9: *u8 = (ptr_v_local + 4);
-            ptr_v_local = ztr_set_9;
-            hash_local = ((((hash_local << 23) | ((hash_local >> 41) & 8388607)) * (0 - 4417276706812531889)) + 1609587929392839161);
-            let ztr_set_10: u64 = (len_v_local - self::ztr_u64(4));
-            len_v_local = ztr_set_10;
-        }
-        while (1) {
-            let ztr_ua_11: u64 = len_v_local;
-            let ztr_ub_12: u64 = self::ztr_u64(0);
-            if ((ztr_ua_11 > ztr_ub_12) == 0) { break; }
-            let ztr_old_13: *u8 = ptr_v_local;
-            ptr_v_local = (ztr_old_13 + 1);
-            let ztr_set_14: u64 = (hash_local ^ (self::ztr_u64(ztr_old_13[0]) * 2870177450012600261));
-            hash_local = ztr_set_14;
-            hash_local = (((hash_local << 11) | ((hash_local >> 53) & 2047)) * (0 - 7046029288634856825));
-            len_v_local = (len_v_local - 1);
-        }
-        return self::XXH64_avalanche(hash_local);
+    len_v_local = len_v_local & 31;
+    while (len_v_local >= 8) {
+        var k1: u64 = self::XXH64_round(0, self::XXH_readLE64_align(ptr_v_local, align));
+        ptr_v_local = ptr_v_local + 8;
+        hash_local = hash_local ^ k1;
+        hash_local = (((hash_local << 27) | ((hash_local >> 37) & 134217727)) * (0 - 7046029288634856825).trunc_u64()) + (0 - 8796714831421723037).trunc_u64();
+        len_v_local = len_v_local - 8;
     }
+    if (len_v_local >= 4) {
+        hash_local = hash_local ^ ((self::XXH_readLE32_align(ptr_v_local, align)).trunc_u64() * (0 - 7046029288634856825).trunc_u64());
+        ptr_v_local = ptr_v_local + 4;
+        hash_local = (((hash_local << 23) | ((hash_local >> 41) & 8388607)) * (0 - 4417276706812531889).trunc_u64()) + 1609587929392839161;
+        len_v_local = len_v_local - 4;
+    }
+    while (len_v_local > 0) {
+        let old0: *u8 = ptr_v_local;
+        ptr_v_local = old0 + 1;
+        hash_local = hash_local ^ ((old0[0]).trunc_u64() * 2870177450012600261);
+        hash_local = ((hash_local << 11) | ((hash_local >> 53) & 2047)) * (0 - 7046029288634856825).trunc_u64();
+        len_v_local = len_v_local - 1;
+    }
+    return self::XXH64_avalanche(hash_local);
 }
 
 fn XXH64_endian_align(input: *u8, len_v: u64, seed: u64, align: u32) u64 {
     var input_local: *u8 = input;
-    {
-        var h64: u64 = 0;
-        if (input_local == (0)) {
-        }
-        let ztr_ua_0: u64 = len_v;
-        let ztr_ub_1: u64 = self::ztr_u64(32);
-        if (ztr_ua_0 >= ztr_ub_1) {
-            var acc: [4]u64 = [];
-            self::XXH64_initAccs(ptr(acc), seed);
-            input_local = self::XXH64_consumeLong(ptr(acc), input_local, len_v, align);
-            h64 = self::XXH64_mergeAccs(ptr(acc));
-        } else {
-            h64 = (seed + 2870177450012600261);
-        }
-        let ztr_set_2: u64 = (h64 + len_v);
-        h64 = ztr_set_2;
-        return self::XXH64_finalize(h64, input_local, len_v, align);
+    var h64: u64 = 0;
+    if (len_v >= 32) {
+        var acc: [4]u64 = [];
+        self::XXH64_initAccs(ptr(acc), seed);
+        input_local = self::XXH64_consumeLong(ptr(acc), input_local, len_v, align);
+        h64 = self::XXH64_mergeAccs(ptr(acc));
+    } else {
+        h64 = seed + 2870177450012600261;
     }
+    h64 = h64 + len_v;
+    return self::XXH64_finalize(h64, input_local, len_v, align);
 }

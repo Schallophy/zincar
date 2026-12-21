@@ -44,10 +44,9 @@ EOC
 ok $? "translate sync sample (current mainline constructs)"
 grep -q "^unsafe module syncmod;$" "$TMP/syncmod.zcr"; ok $? "generated module uses unsafe module header"
 grep -q "udiv64(" "$TMP/syncmod.zcr" &&
-    ! grep -q "ztr_udiv64" "$TMP/syncmod.zcr" &&
-    ! grep -q "ztr_ushr64" "$TMP/syncmod.zcr" &&
-    ! grep -q "ztr_urem64" "$TMP/syncmod.zcr"
-ok $? "generated module uses native u64 builtins without removed helpers"
+    ! grep -q "ztr_" "$TMP/syncmod.zcr" &&
+    grep -q "\.trunc_" "$TMP/syncmod.zcr"
+ok $? "generated module uses native u64 builtins and explicit truncation without ztr_ names"
 if grep -q "^unsafe fn " "$TMP/syncmod.zcr"; then
     ok 1 "generated module does not repeat unsafe fn"
 else
@@ -59,7 +58,7 @@ import "syncmod.zcr";
 fn main() i64 {
     var m: i32 = 0;
     var p: i32 = 0;
-    unsafe { m = syncmod::mix(3); p = syncmod::probe(3); }
+    unsafe { m = syncmod::mix(3).trunc_i32(); p = syncmod::probe(3).trunc_i32(); }
     if (m != 96) { return 1; }
     if (p != 99) { return 2; }
     return 0;

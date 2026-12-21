@@ -265,18 +265,18 @@ fn tc_elem_width(c) {
 // ---------------------------------------------------------------------------
 // Assignability (S5 type checking)
 //
-// Annotations used to be recorded but never checked. The checks here are deliberately
-// narrow: string values and non-string values do not mix implicitly. Every other
-// combination keeps the raw behaviour (numeric widths, pointer casts), because the
-// language still has no general cast syntax. `unsafe { ... }` (or an unsafe fn) is the
-// explicit escape hatch, in both raw and --safe mode.
+// String values and non-string values do not mix implicitly (unsafe is the
+// legacy reinterpretation escape). Numeric and bool conversions are checked
+// at every typed destination in all modes: implicit conversion is accepted
+// only when it is provably lossless for every value of the source type.
+// Explicit .trunc_*() / checked_*() conversions handle everything else.
 // ---------------------------------------------------------------------------
 
 fn is_null_lit(e) {
     return n_kind(e) == 13 && n_extra(e) == 0;
 }
 
-// 1 = the two types may not be assigned/passed/returned without an explicit unsafe context.
+// 1 = string/non-string mismatch, allowed only inside an unsafe context.
 fn tc_mismatch(dst, src) i64 {
     if (dst == 0 || src == 0) { return 0; }        // unknown: inference failed, do not guess
     if (dst == src) { return 0; }
@@ -284,6 +284,78 @@ fn tc_mismatch(dst, src) i64 {
     if (tc_is_string(dst) != 0 && tc_is_string(src) == 0) { return 1; }
     if (tc_is_string(src) != 0 && tc_is_string(dst) == 0) { return 1; }
     return 0;
+}
+
+// Fixed-width scalar width in bits (bool is a 1-bit unsigned truth value).
+fn tc_width(c) {
+    if (c == 1 || c == 5) { return 8; }
+    if (c == 2 || c == 6) { return 16; }
+    if (c == 3 || c == 7) { return 32; }
+    if (c == 4 || c == 8) { return 64; }
+    return 1;
+}
+
+// 1 = an implicit numeric/bool conversion would be lossy or change signedness.
+fn tc_numeric_mismatch(dst, src) i64 {
+    if (dst == 0 || src == 0 || dst == src) { return 0; }
+    if (dst < 1 || dst > 9 || src < 1 || src > 9) { return 0; }
+    if (src == 9) { return 0; }                    // bool -> any integer (0/1)
+    if (dst == 9) { return 1; }                    // integer -> bool needs != 0
+    let sw = tc_width(src);
+    let dw = tc_width(dst);
+    let ss = src >= 1 && src <= 4;
+    let ds = dst >= 1 && dst <= 4;
+    if (ss != 0) {
+        if (ds != 0) {
+            if (dw >= sw) { return 0; }
+            return 1;
+        }
+        return 1;                                  // signed -> unsigned is never lossless
+    }
+    if (ds != 0) {
+        if (dw > sw) { return 0; }                 // uN -> iM with M > N
+        return 1;
+    }
+    if (dw >= sw) { return 0; }                    // uN -> uM with M >= N
+    return 1;
+}
+
+fn tc_literal_fits(dst, e) i64 {
+    if (dst < 1 || dst > 9) { return 0; }
+    let cell = alloc(8);
+    if (tc_lit(e, cell) == 0) { return 0; }
+    return tc_range_ok(dst, get64(cell));
+}
+
+// Comparison/logical/! expressions yield a 0/1 truth value even though their
+// slot type stays i64 for compatibility with existing arithmetic and inference.
+fn tc_expr_is_bool(e) i64 {
+    let k = n_kind(e);
+    if (k == 13) { if (n_blob(e) != 0) { return 1; } return 0; }
+    if (k == 17) {
+        if (name_is(n_name(e), n_namelen(e), "!", 1)) { return 1; }
+        return 0;
+    }
+    if (k == 16) {
+        if (name_is(n_name(e), n_namelen(e), "&&", 2) ||
+            name_is(n_name(e), n_namelen(e), "||", 2)) { return 1; }
+        let op = op_of(n_name(e), n_namelen(e));
+        if (op >= 11 && op <= 16) { return 1; }
+    }
+    return 0;
+}
+
+// 0 = okay, 1 = string/raw mismatch (unsafe escape), 2 = lossy numeric (always rejected).
+fn tc_value_incompatible(dst, src, e) i64 {
+    var se = src;
+    if (tc_expr_is_bool(e) != 0) { se = 9; }
+    if (dst == 0 || se == 0 || dst == se) { return 0; }
+    if (dst >= 1 && dst <= 9 && se >= 1 && se <= 9) {
+        if (tc_literal_fits(dst, e) != 0) { return 0; }
+        if (tc_numeric_mismatch(dst, se) != 0) { return 2; }
+        return 0;
+    }
+    return tc_mismatch(dst, se);
 }
 
 fn tc_is_int(c) i64 {
@@ -320,10 +392,10 @@ fn tc_range_ok(c, v) i64 {
     return 0;
 }
 
-// Out-of-range literals require an unsafe context. Dynamic values are normalized
-// to their destination type.
+// Out-of-range literals are always errors; explicit conversions are the
+// deliberate truncation path in every mode.
 fn tc_check_lit(g, line, dst, e) i64 {
-    if (tc_is_int(dst) == 0 || get64(g + 232) != 0) { return 0; }
+    if (tc_is_int(dst) == 0) { return 0; }
     let cell = alloc(8);
     if (tc_lit(e, cell) == 0) { return 0; }
     let v = get64(cell);
@@ -333,8 +405,15 @@ fn tc_check_lit(g, line, dst, e) i64 {
     zcr_eputn(v);
     zcr_eprint(" does not fit ");
     g_type(dst);
-    if (get64(g + 288)) { g_done(tc_hint(g)); }
-    g_done(" (use a value that fits or a wider type; use unsafe { ... } only for deliberate truncation)");
+    if (get64(g + 288)) { g_done(" (the template must typecheck for every supported T)"); }
+    if (tc_base(dst) == 9) {
+        g_done(" (use 0/1, true or false, or an explicit comparison such as != 0)");
+    }
+    zcr_eprint(" (use a value that fits or a wider type; or use .trunc_");
+    zcr_eprint(type_name_of(tc_base(dst)));
+    zcr_eprint("() / .checked_");
+    zcr_eprint(type_name_of(tc_base(dst)));
+    g_done("() for an explicit conversion)");
     return 0;
 }
 
@@ -368,9 +447,23 @@ fn g_type(c) {
     return 0;
 }
 
-fn tc_hint(g) {
-    if (get64(g + 288)) { return " (the template must typecheck for every supported T)"; }
-    return " (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })";
+fn tc_done(g, dst, src) i64 {
+    if (get64(g + 288)) { g_done(" (the template must typecheck for every supported T)"); }
+    if (tc_numeric_mismatch(dst, src) != 0) {
+        if (dst == 9) {
+            g_done(" (integer values do not convert implicitly to bool; compare with != 0)");
+        }
+        let nm = type_name_of(tc_base(dst));
+        zcr_eprint(" (lossy or signedness-changing implicit conversion; use .trunc_");
+        zcr_eprint(nm);
+        zcr_eprint("() for the low bits or .checked_");
+        zcr_eprint(nm);
+        zcr_eprintln("() to check the range)");
+        zcr_exit(1);
+        return 0;
+    }
+    g_done(" (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+    return 0;
 }
 
 fn tc_fail_init(g, line, dst, src) i64 {
@@ -379,8 +472,7 @@ fn tc_fail_init(g, line, dst, src) i64 {
     g_type(dst);
     zcr_eprint(" with ");
     g_type(src);
-    g_done(tc_hint(g));
-    return 0;
+    return tc_done(g, dst, src);
 }
 
 fn tc_fail_ret(g, line, dst, src) i64 {
@@ -389,8 +481,7 @@ fn tc_fail_ret(g, line, dst, src) i64 {
     g_type(src);
     zcr_eprint(" from a function returning ");
     g_type(dst);
-    g_done(tc_hint(g));
-    return 0;
+    return tc_done(g, dst, src);
 }
 
 // str is a read-only byte sequence: its bytes may live in the read-only segment, so
@@ -408,7 +499,8 @@ fn tc_check_store(g, line, dst, val) i64 {
     if (dst == 0 || is_null_lit(val) != 0 || tc_is_slice(dst) != 0) { return 0; }
     tc_check_lit(g, line, dst, val);
     let vt = expr_type(g, val);
-    if (tc_mismatch(dst, vt) != 0 && get64(g + 232) == 0) {
+    let bad = tc_value_incompatible(dst, vt, val);
+    if (bad == 2 || (bad == 1 && get64(g + 232) == 0)) {
         tc_fail_assign(g, line, dst, vt);
     }
     return 0;
@@ -420,8 +512,7 @@ fn tc_fail_assign(g, line, dst, src) i64 {
     g_type(src);
     zcr_eprint(" to ");
     g_type(dst);
-    g_done(tc_hint(g));
-    return 0;
+    return tc_done(g, dst, src);
 }
 
 fn tc_fail_arg(g, line, p, n, idx, dst, src) i64 {
@@ -434,8 +525,7 @@ fn tc_fail_arg(g, line, p, n, idx, dst, src) i64 {
     g_type(dst);
     zcr_eprint(", got ");
     g_type(src);
-    g_done(tc_hint(g));
-    return 0;
+    return tc_done(g, dst, src);
 }
 
 // Drop one level of pointer/array to get the element type. Returns 0 when it cannot be derived.
@@ -610,6 +700,10 @@ fn call_ret_type(g, e) {
     if (name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "ushr64", 6) || name_is(p, n, "udiv64", 6) ||
         name_is(p, n, "urem64", 6)) { return 8; }                              // → u64
+    let tt = trunc_target(p, n);
+    if (tt != 0) { return tt; }
+    let ct = checked_target(p, n);
+    if (ct != 0) { return option_enum_tc(g, ct, n_line(e)); }
     if (name_is(p, n, "len", 3)) { return 4; }                               // → i64
     if (name_is(p, n, "slice_copy", 10)) { return 4; }                       // → i64
     if (name_is(p, n, "slice_overlaps", 14)) { return 4; }                   // → i64
@@ -635,7 +729,7 @@ fn expr_type(g, e) {
     let k = n_kind(e);
     if (k == AST_RECORD_VALUE) { return n_extra(e); }
     if (k == 39) { return concrete_type(n_extra(e), get64(g + 288)); }
-    if (k == 13) { return 4; }              // integer → i64
+    if (k == 13) { return 4; }              // integer (including true/false) → i64
     if (k == 33) { return 4; }              // sizeof → i64
     if (k == 14) { return STR_TYPE; }        // string literal marker
     if (k == 15) {
@@ -653,11 +747,20 @@ fn expr_type(g, e) {
             if (n_kind(la) == 14 && n_kind(lb) == 14) { return STR_TYPE; }  // folded string
         }
         if (fp_expr(g, e)) { return LANG_F64; }
+        let op = op_of(n_name(e), n_namelen(e));
+        if (op >= 11 && op <= 16) { return 4; }
+        let ta = expr_type(g, n_kid(e, 0));
+        let tb = expr_type(g, n_kid(e, 1));
+        if (ta == 8 || tb == 8) { return 8; }
         return 4;
     }
     if (k == 17) {
         if (fp_expr(g, e)) {
             return LANG_F64;
+        }
+        if (name_is(n_name(e), n_namelen(e), "-", 1) ||
+            name_is(n_name(e), n_namelen(e), "~", 1)) {
+            if (expr_type(g, n_kid(e, 0)) == 8) { return 8; }
         }
         return 4;
     }
@@ -2021,6 +2124,126 @@ fn op_of(p, n) {
 // The builtin function table: each entry corresponds to one IR instruction and has no function body to write.
 // ---------------------------------------------------------------------------
 
+// Explicit scalar conversions. `trunc_*` keeps the low bits of the slot;
+// `checked_*` returns the standard Option<T> for the destination type.
+fn trunc_target(p, n) {
+    if (n < 8) { return 0; }
+    if (name_is(p, n, "trunc_i8", 8)) { return 1; }
+    if (name_is(p, n, "trunc_u8", 8)) { return 5; }
+    if (name_is(p, n, "trunc_i16", 9)) { return 2; }
+    if (name_is(p, n, "trunc_u16", 9)) { return 6; }
+    if (name_is(p, n, "trunc_i32", 9)) { return 3; }
+    if (name_is(p, n, "trunc_u32", 9)) { return 7; }
+    if (name_is(p, n, "trunc_i64", 9)) { return 4; }
+    if (name_is(p, n, "trunc_u64", 9)) { return 8; }
+    return 0;
+}
+
+fn checked_target(p, n) {
+    if (n < 10) { return 0; }
+    if (name_is(p, n, "checked_i8", 10)) { return 1; }
+    if (name_is(p, n, "checked_u8", 10)) { return 5; }
+    if (name_is(p, n, "checked_i16", 11)) { return 2; }
+    if (name_is(p, n, "checked_u16", 11)) { return 6; }
+    if (name_is(p, n, "checked_i32", 11)) { return 3; }
+    if (name_is(p, n, "checked_u32", 11)) { return 7; }
+    if (name_is(p, n, "checked_i64", 11)) { return 4; }
+    if (name_is(p, n, "checked_u64", 11)) { return 8; }
+    return 0;
+}
+
+fn is_option_decl_name(s) {
+    if (s == 0) { return 0; }
+    let p = n_name(s);
+    let n = n_namelen(s);
+    if (name_is(p, n, "Option", 6)) { return 1; }
+    if (n > 7 && zcr_strncmp(p + n - 7, ".Option", 7) == 0) { return 1; }
+    return 0;
+}
+
+fn option_decl(g, line) {
+    var named = 0;
+    var s = n_child(get64(g + 208));
+    while (s != 0) {
+        if (n_kind(s) == 36) {
+            if ((n_blob(s) >> 32) == 1) { return s; }
+            if (named == 0 && is_option_decl_name(s) != 0) { named = s; }
+        }
+        s = n_sib(s);
+    }
+    if (named != 0) { return named; }
+    g_fail(g, line, "checked conversion returns Option<T>; import \"std:option\" first");
+    return 0;
+}
+
+fn option_enum_tc(g, target, line) {
+    let decl = option_decl(g, line);
+    return enum_code(n_blob(decl) & 0xFFFFFFFF, target, 0);
+}
+
+fn option_variant_tag(g, decl, name, len, line) {
+    var v = n_child(decl);
+    while (v != 0) {
+        if (name_is(n_name(v), n_namelen(v), name, len)) { return n_extra(v); }
+        v = n_sib(v);
+    }
+    g_fail(g, line, "standard Option declaration is missing a required variant");
+    return 0;
+}
+
+fn conv_bits(tc) {
+    if (tc == 1 || tc == 5) { return 8; }
+    if (tc == 2 || tc == 6) { return 16; }
+    if (tc == 3 || tc == 7) { return 32; }
+    if (tc == 4 || tc == 8) { return 64; }
+    return 1;
+}
+
+fn conv_is_signed(tc) { return tc >= 1 && tc <= 4; }
+
+// Build a 0/1 IR value: does the mathematical value in `v` fit `dst`?
+// Unsigned bit patterns are tested without signed comparison by shifting.
+fn checked_fit(g, src, dst, v) {
+    var sb = conv_bits(src);
+    let db = conv_bits(dst);
+    if (src == 9) { sb = 1; }
+    if (conv_is_signed(src) != 0) {
+        if (conv_is_signed(dst) != 0) {
+            if (db >= sb) { return vnew(g, 0, 1); }
+            let half = 1 << (db - 1);
+            let c1 = new_tmp(g);
+            emit_binop(g, c1, 14, v, vnew(g, 0, 0 - half));   // v >= dst_min
+            let c2 = new_tmp(g);
+            emit_binop(g, c2, 12, v, vnew(g, 0, half - 1));   // v <= dst_max
+            let both = new_tmp(g);
+            emit_binop(g, both, 6, vnew(g, 1, c1), vnew(g, 1, c2));
+            return vnew(g, 1, both);
+        }
+        let c1 = new_tmp(g);
+        emit_binop(g, c1, 14, v, vnew(g, 0, 0));              // v >= 0
+        if (db == 64) { return vnew(g, 1, c1); }
+        let c2 = new_tmp(g);
+        emit_binop(g, c2, 12, v, vnew(g, 0, (1 << db) - 1));
+        let both = new_tmp(g);
+        emit_binop(g, both, 6, vnew(g, 1, c1), vnew(g, 1, c2));
+        return vnew(g, 1, both);
+    }
+    if (conv_is_signed(dst) != 0) {
+        if (db > sb) { return vnew(g, 0, 1); }
+        let sh = new_tmp(g);
+        emit_binop(g, sh, 10, v, vnew(g, 0, db - 1));
+        let ok = new_tmp(g);
+        emit_binop(g, ok, 15, vnew(g, 1, sh), vnew(g, 0, 0));
+        return vnew(g, 1, ok);
+    }
+    if (db >= sb) { return vnew(g, 0, 1); }
+    let sh = new_tmp(g);
+    emit_binop(g, sh, 10, v, vnew(g, 0, db));
+    let ok = new_tmp(g);
+    emit_binop(g, ok, 15, vnew(g, 1, sh), vnew(g, 0, 0));
+    return vnew(g, 1, ok);
+}
+
 // One row per source builtin. Return -1 for unknown; otherwise arity * 4,
 // plus bit 0 for raw (requires unsafe) and bit 1 for no return value.
 // IR validation and backend lowering remain independently implemented.
@@ -2029,6 +2252,7 @@ fn builtin_meta(p, n) {
         name_is(p, n, "f64_to_bits", 11) || name_is(p, n, "i64_from_f64", 12)) { return 4; }
     if (name_is(p, n, "ushr64", 6) || name_is(p, n, "udiv64", 6) ||
         name_is(p, n, "urem64", 6)) { return 8; }
+    if (trunc_target(p, n) != 0 || checked_target(p, n) != 0) { return 4; }
     if (name_is(p, n, "argv_view", 9) || name_is(p, n, "str_view", 8) ||
         name_is(p, n, "__zcr_arg_text", 14)) { return 4; }
     if (name_is(p, n, "__zcr_args_snapshot", 19) ||
@@ -2137,7 +2361,8 @@ fn tc_check_arg(g, e, pn, a, idx) i64 {
     if (pt == 0 || tc_is_slice(pt) != 0 || is_null_lit(a) != 0) { return 0; }
     tc_check_lit(g, n_line(a), pt, a);
     let at = expr_type(g, a);
-    if (tc_mismatch(pt, at) != 0 && get64(g + 232) == 0) {
+    let bad = tc_value_incompatible(pt, at, a);
+    if (bad == 2 || (bad == 1 && get64(g + 232) == 0)) {
         tc_fail_arg(g, n_line(a), n_name(e), n_namelen(e), idx, pt, at);
     }
     return 0;
@@ -3089,6 +3314,33 @@ fn gen_argv_view(g, e) {
     return vpair(g, VT(addr), VN(addr), VT(n), VN(n));
 }
 
+fn gen_checked(g, e, line, target) i64 {
+    let a = n_kid(e, 0);
+    let src = expr_type(g, a);
+    if (src < 1 || src > 9) { g_fail(g, line, "checked conversion requires an integer or bool value"); }
+    let v = as_temp(g, gen_expr(g, a));
+    let decl = option_decl(g, line);
+    let size = n_extra(decl);
+    let slot = new_tmp(g);
+    emit_alloca(g, slot, size);
+    let base = vnew(g, 1, slot);
+    let none_tag = option_variant_tag(g, decl, "None", 4, line);
+    let some_tag = option_variant_tag(g, decl, "Some", 4, line);
+    emit_store(g, base, 0, vnew(g, 0, none_tag), 8);
+    for (var off = 8; off < size; off = off + 8) {
+        emit_store(g, base, off, vnew(g, 0, 0), 8);
+    }
+    let fit = as_temp(g, checked_fit(g, src, target, v));
+    let yes = new_lab(g);
+    let done = new_lab(g);
+    emit_br(g, fit, yes, done);
+    emit_label(g, yes);
+    emit_store(g, base, 0, vnew(g, 0, some_tag), 8);
+    emit_store(g, base, 8, narrow_int(g, target, v), 8);
+    emit_label(g, done);
+    return base;
+}
+
 // Explicit u64 builtins lower to dedicated Binop opcodes. They accept
 // 64-bit integer slots (and untyped parameters, which are i64 slots) without
 // narrowing or requiring unsafe; narrow operands arrive already extended per
@@ -3196,6 +3448,15 @@ fn gen_call(g, e, want_dst) {
         if (name_is(p, n, "ushr64", 6)) { return gen_u64op(g, e, line, IR_U64_USHR); }
         if (name_is(p, n, "udiv64", 6)) { return gen_u64op(g, e, line, IR_U64_UDIV); }
         if (name_is(p, n, "urem64", 6)) { return gen_u64op(g, e, line, IR_U64_UREM); }
+        let tt = trunc_target(p, n);
+        if (tt != 0) {
+            let a = n_kid(e, 0);
+            let at = expr_type(g, a);
+            if (at < 1 || at > 9) { g_fail(g, line, "trunc conversion requires an integer or bool value"); }
+            return narrow_int(g, tt, gen_expr(g, a));
+        }
+        let ct = checked_target(p, n);
+        if (ct != 0) { return gen_checked(g, e, line, ct); }
         if (is_view_io(p, n)) { return gen_view_io(g, e, line); }
         // sys_*: the name without the prefix is the syscall name in the IR. The number is a platform detail;
         // the IR only knows the name.
@@ -4035,7 +4296,8 @@ fn gen_binding(g, s) {
     if (ann != 0 && is_null_lit(n_kid(s, 0)) == 0) {
         tc_check_lit(g, line, ann, n_kid(s, 0));
         let it = expr_type(g, n_kid(s, 0));
-        if (tc_mismatch(ann, it) != 0 && get64(g + 232) == 0) {
+        let bad = tc_value_incompatible(ann, it, n_kid(s, 0));
+        if (bad == 2 || (bad == 1 && get64(g + 232) == 0)) {
             tc_fail_init(g, line, ann, it);
         }
     }
@@ -4078,6 +4340,12 @@ fn gen_assign(g, s) {
                 g_fail(g, line, "global variables only accept scalars");
             }
             tc_check_lit(g, line, get64(gv + 24), n_kid(s, 0));
+            let gty = get64(gv + 24);
+            let get_t = expr_type(g, n_kid(s, 0));
+            let gbad = tc_value_incompatible(gty, get_t, n_kid(s, 0));
+            if (gbad == 2 || (gbad == 1 && get64(g + 232) == 0)) {
+                tc_fail_assign(g, line, gty, get_t);
+            }
             var v = gen_expr(g, n_kid(s, 0));
             let ty = get64(gv + 24);
             let sz = sizeof_base(ty);
@@ -4126,7 +4394,8 @@ fn gen_assign(g, s) {
     if (dt != 0 && is_null_lit(e) == 0) {
         tc_check_lit(g, line, dt, e);
         let et = expr_type(g, e);
-        if (tc_mismatch(dt, et) != 0 && get64(g + 232) == 0) {
+        let bad = tc_value_incompatible(dt, et, e);
+        if (bad == 2 || (bad == 1 && get64(g + 232) == 0)) {
             tc_fail_assign(g, line, dt, et);
         }
     }
@@ -4628,7 +4897,11 @@ fn gen_enum(g, e, tc) {
     }
     let decl = struct_by_id(g, enum_decl_id(tc));
     let size = n_extra(decl);
-    if (n_kind(e) == 18) { return gen_call_sret(g, e, line, size); }
+    if (n_kind(e) == 18) {
+        let ct = checked_target(n_name(e), n_namelen(e));
+        if (ct != 0) { return gen_checked(g, e, line, ct); }
+        return gen_call_sret(g, e, line, size);
+    }
     if (n_kind(e) != 39) { g_fail(g, line, "expected enum value"); }
     let v = find_variant(g, decl, e);
     let t = new_tmp(g);
@@ -4642,10 +4915,10 @@ fn gen_enum(g, e, tc) {
         if (field != 0) {
             let want = enum_payload_type(tc, field);
             let got = expr_type(g, arg);
-            if (want != got && !(want <= 9 && got >= 1 && got <= 9)) {
+            if (want != got && !(want >= 1 && want <= 9 && got >= 1 && got <= 9)) {
                 g_fail(g, n_line(arg), "enum payload type mismatch");
             }
-            if (want <= 9) { tc_check_lit(g, n_line(arg), want, arg); }
+            if (want >= 1 && want <= 9) { tc_check_store(g, n_line(arg), want, arg); }
             word = narrow_int(g, want, gen_expr(g, arg));
             arg = n_sib(arg);
             field = n_sib(field);
@@ -5070,7 +5343,8 @@ fn gen_return(g, s) {
     if (rt != 0 && is_null_lit(c) == 0) {
         tc_check_lit(g, n_line(s), rt, c);
         let it = expr_type(g, c);
-        if (tc_mismatch(rt, it) != 0 && get64(g + 232) == 0) {
+        let bad = tc_value_incompatible(rt, it, c);
+        if (bad == 2 || (bad == 1 && get64(g + 232) == 0)) {
             tc_fail_ret(g, n_line(s), rt, it);
         }
     }

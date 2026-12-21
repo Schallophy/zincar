@@ -1047,42 +1047,54 @@ fn positive_count(bytes: scoped []u8) i64 {
 
 ## Explicit integer conversion (`lib/checked_int.zcr`)
 
-Import [`lib/checked_int.zcr`](../lib/checked_int.zcr) by path. For a
-source of `i64` or `u64`, choose between two operations:
+The language itself provides explicit conversion builtins/methods for every
+integer target: `trunc_i8`/`trunc_u8`/`trunc_i16`/`trunc_u16`/`trunc_i32`/
+`trunc_u32`/`trunc_i64`/`trunc_u64` and `checked_i8`/`checked_u8`/
+`checked_i16`/`checked_u16`/`checked_i32`/`checked_u32`/`checked_i64`/
+`checked_u64`. Both spellings work: `value.trunc_u8()` or `trunc_u8(value)`;
+the receiver is evaluated once. They are safe in every mode and need no
+`unsafe`; see [the integer width contract](v0.md#323-integer-width-contract)
+for the complete implicit-conversion rules and diagnostics.
 
-- **Keep the exact value:** `checked_int::i64_to_u8(n)` (and the
-  corresponding `<source>_to_<target>` functions) returns `Some(n)` only
-  if the mathematical value fits the destination. At width N this means
-  0 through 2^N−1 for unsigned targets, and −2^(N−1) through 2^(N−1)−1 for
-  signed targets. Otherwise it returns `None`. For example, `-1` does
-  not fit `u8` and a `u64` with its high bit set does not fit `i64`.
-  The module covers all 8-, 16-, and 32-bit integer destinations and
-  the two checked, same-width signedness conversions.
-- **Keep only the low bits:** `checked_int::truncate_i64_to_u8(n)`
-  returns `n` modulo 2^8, interpreted as unsigned. The
-  `truncate_<source>_to_<target>` family covers `i8/u8`, `i16/u16`, and
-  `i32/u32`. For signed targets, a residue at least 2^(N−1) is interpreted
-  as residue minus 2^N. Thus `truncate_i64_to_u8(300)` is 44,
-  `truncate_i64_to_u8(-1)` is 255, and `truncate_i64_to_i8(128)` is
-  −128. These operations do not allocate, trap, or require `unsafe`.
-  There is no same-width truncation helper: such a cast would reinterpret
-  bits rather than discard any of them.
+- **Keep only the low bits:** `trunc_<target>` takes the low N bits of the
+  64-bit slot and interprets them in the target signedness. `300.trunc_u8()`
+  is 44, `(-1).trunc_u8()` is 255, `128.trunc_i8()` is -128 and
+  `(-1).trunc_u64()` is the all-ones unsigned value. `trunc_i64`/`trunc_u64`
+  preserve all 64 bits with the target signedness. Truncation always succeeds
+  and does not trap.
+- **Keep the exact value:** `checked_<target>` returns the standard
+  `Option<T>` (import `std:option` or an equivalent in-scope `Option<T>`
+  enum with `Some`/`None`): `Some(converted)` only if the source's
+  mathematical value fits the destination, otherwise `None`. At width N the
+  unsigned range is 0 through 2^N−1 and the signed range is −2^(N−1) through
+  2^(N−1)−1. Source signedness and width matter: `-1` does not fit any
+  unsigned target, a `u64` with its high bit set does not fit `i64`, and
+  same-width signedness changes are checked numerically (`u32` above
+  `i32::MAX` fails `checked_i32`; negative `i32` fails `checked_u32`). The
+  result supports normal `match` and `option::is_some`/`get_or` usage,
+  including generic options.
 
-Use a source of the matching signedness: for example, call the `u64`
-variant for a value whose high bit can be set. The functions do not
-alter how Zincar generally converts arguments to parameter types.
-A conversion that is always representable, such as `u8` to `i64`, is
-lossless widening and needs neither helper.
+Import [`lib/checked_int.zcr`](../lib/checked_int.zcr) by path for the
+compatibility wrappers:
 
-This API is additive. [The v0 integer width contract](v0.md#323-integer-width-contract)
-still applies at implicit typed destinations, including in `--safe`
-mode: a runtime 300 assigned directly to `u8` still becomes 44. To migrate
-deliberately, use a checked conversion and handle `None` for external input,
-counts, and sizes; use explicit truncation for intentional packing of
-low bits. Neither changes overflow behavior in the expression evaluated
-*before* conversion. A future compiler change to reject lossy implicit
-conversions must first account for bindings, assignments, parameters,
-returns, globals, fields, and elements; it is not part of these helpers.
+- `checked_int::i64_to_u8(n)` and `checked_int::u64_to_u8(n)` (and the
+  matching `i8/i16/u16/i32/u32/i64` functions) call the corresponding
+  `checked_<target>` builtin with the declared source type. They preserve
+  the previous public API and Option semantics.
+- `checked_int::truncate_i64_to_u8(n)` and
+  `checked_int::truncate_u64_to_i8(n)` (covering all `i8/u8`, `i16/u16`
+  and `i32/u32` destinations) call `n.trunc_<target>()`. There is no
+  same-width truncation helper in the module; use the target builtin
+  directly when a same-width bit reinterpretation is required.
+
+Lossless widening such as `u8` to `i64` or `u64` to `u64` needs neither
+helper. Lossy narrowing, signedness changes that can lose the value and
+integer-to-`bool` conversions are rejected implicitly at every typed
+destination (bindings, assignments, parameters, returns, globals, fields,
+arrays and enum payloads); migrate deliberately with `checked_*` for
+recoverable input/range handling and `trunc_*` for intentional low-bit
+packing. Conversion does not change overflow behavior in the expression
+evaluated *before* conversion.
 
 ## Explicit i64 arithmetic (`lib/checked_int.zcr`)
 

@@ -29,14 +29,33 @@ class CompilerInstance;
 
 namespace ztr {
 
+// Remove redundant outer parentheses when an expression stands alone.
+inline std::string stripWholeParens(const std::string& s) {
+    std::string t = s;
+    while (t.size() >= 2 && t.front() == '(' && t.back() == ')') {
+        int depth = 0;
+        bool whole = true;
+        for (size_t i = 0; i < t.size(); ++i) {
+            if (t[i] == '(') ++depth;
+            else if (t[i] == ')') {
+                --depth;
+                if (depth == 0 && i + 1 != t.size()) { whole = false; break; }
+            }
+        }
+        if (!whole || depth != 0) break;
+        t = t.substr(1, t.size() - 2);
+    }
+    return t;
+}
+
 inline bool isKnownBuiltinName(llvm::StringRef name, llvm::StringRef& helper) {
-    if (name == "memcpy" || name == "__builtin_memcpy") { helper = "ztr_memcpy"; return true; }
-    if (name == "memset" || name == "__builtin_memset") { helper = "ztr_memset"; return true; }
-    if (name == "memcmp" || name == "__builtin_memcmp") { helper = "ztr_memcmp"; return true; }
-    if (name == "__builtin_bswap32") { helper = "ztr_bswap32"; return true; }
-    if (name == "__builtin_bswap64") { helper = "ztr_bswap64"; return true; }
-    if (name == "__builtin_rotateleft32" || name == "__builtin_stdc_rotate_left") { helper = "ztr_rotl32"; return true; }
-    if (name == "__builtin_rotateleft64") { helper = "ztr_rotl64"; return true; }
+    if (name == "memcpy" || name == "__builtin_memcpy") { helper = "memcpy"; return true; }
+    if (name == "memset" || name == "__builtin_memset") { helper = "memset"; return true; }
+    if (name == "memcmp" || name == "__builtin_memcmp") { helper = "memcmp"; return true; }
+    if (name == "__builtin_bswap32") { helper = "bswap32"; return true; }
+    if (name == "__builtin_bswap64") { helper = "bswap64"; return true; }
+    if (name == "__builtin_rotateleft32" || name == "__builtin_stdc_rotate_left") { helper = "rotl32"; return true; }
+    if (name == "__builtin_rotateleft64") { helper = "rotl64"; return true; }
     return false;
 }
 
@@ -111,7 +130,7 @@ public:
     const clang::VarDecl* localKey(const clang::VarDecl* vd) const;
     std::map<const clang::VarDecl*, const clang::VarDecl*> paramAlias;
     std::string sanitizeLocal(const std::string& name);
-    std::string freshTemp(const std::string& stem = "ztr_tmp");
+    std::string freshTemp(const std::string& stem = "tmp");
     std::string helperCall(const std::string& name);
     void useHelper(const std::string& name);
 

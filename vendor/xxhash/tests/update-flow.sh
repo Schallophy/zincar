@@ -70,16 +70,35 @@ cmp -s "$TMP/merged.zcr" "$VENDOR/src/xxhash.zcr"
 check $? "merged result equals committed patched source"
 
 # 4. a manual edit on a line changed by upstream must report a conflict
-python3 - "$TMP/src_old.zcr" "$TMP/src_conflict.zcr" <<'PY'
+python3 - "$TMP/src_old.zcr" "$TMP/base_new.zcr" "$TMP/src_conflict.zcr" <<'PY'
+import difflib
 import re
 import sys
-src = open(sys.argv[1]).read()
-# Edit the old-version accumulator alias, without pinning a temporary's
-# counter number or the translator's parameter naming convention.
-pattern = r"^            let ztr_a_[0-9]+: \*u32 = (?:zarg_)?acc;$"
-src, count = re.subn(pattern, lambda m: m[0] + " // manual conflict", src, count=1, flags=re.M)
-assert count == 1
-open(sys.argv[2], "w").write(src)
+old = open(sys.argv[1]).read().splitlines(keepends=True)
+new = open(sys.argv[2]).read().splitlines(keepends=True)
+# Pick a generated code line from an old-only/changed hunk so the edit is
+# guaranteed to touch text changed by upstream, independent of temporary
+# naming conventions in the translator.
+sm = difflib.SequenceMatcher(None, old, new)
+chosen = None
+for tag, i1, i2, j1, j2 in sm.get_opcodes():
+    if tag not in ("replace", "delete"):
+        continue
+    for idx in range(i1, i2):
+        line = old[idx]
+        stripped = line.strip()
+        if not stripped or stripped.startswith("//"):
+            continue
+        if re.match(r"^(let|var|fn|pub fn|return|if|while|for|switch|case|default|else|break|continue)\b", stripped) or "=" in stripped:
+            chosen = idx
+            break
+    if chosen is not None:
+        break
+assert chosen is not None
+if not old[chosen].endswith("\n"):
+    old[chosen] += "\n"
+old[chosen] = old[chosen].rstrip("\n") + " // manual conflict\n"
+open(sys.argv[3], "w").write("".join(old))
 PY
 "$TP" merge "$TMP/base_old.zcr" "$TMP/src_conflict.zcr" "$TMP/base_new.zcr" "$TMP/conflict.zcr" >/dev/null 2>&1; rc=$?
 grep -q '^<<<<<<<' "$TMP/conflict.zcr" && [ "$rc" -eq 1 ]

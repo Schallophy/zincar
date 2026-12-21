@@ -215,7 +215,7 @@ fn main(hp, sp) i64 {
 
     // A relational result is 0 or 1: its u32 truncation mask is a no-op.
     tst_out("[2/10] Relational results need no truncation mask\n");
-    let s1 = "fn eqm(x: i64) u32 {\n    let c: u32 = x == 3;\n    return c;\n}\nfn main() i64 { return eqm(3) + eqm(4) * 10; }\n";
+    let s1 = "fn eqm(x: i64) u32 {\n    let c: u32 = (x == 3).trunc_u32();\n    return c;\n}\nfn main() i64 { return eqm(3) + eqm(4) * 10; }\n";
     if (tst_write_str(src, s1, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
     var r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     var n = tst_len(r);
@@ -243,7 +243,7 @@ fn main(hp, sp) i64 {
 
     // Adds and shifts really can move bits above 32: the mask must stay.
     tst_out("[4/10] Carry and shift out of the low 32 bits keep their mask\n");
-    let s3 = "fn addm(x: i64, y: i64) u32 {\n    let a: u32 = x;\n    let b: u32 = y;\n    let s: u32 = a + b;\n    return s;\n}\nfn shlm(x: i64) u32 {\n    let a: u32 = x;\n    let s: u32 = a << 3;\n    return s;\n}\nfn main() i64 { return addm(4294967295, 2) * 100 + shlm(536870912); }\n";
+    let s3 = "fn addm(x: i64, y: i64) u32 {\n    let a: u32 = x.trunc_u32();\n    let b: u32 = y.trunc_u32();\n    let s: u32 = (a + b).trunc_u32();\n    return s;\n}\nfn shlm(x: i64) u32 {\n    let a: u32 = x.trunc_u32();\n    let s: u32 = (a << 3).trunc_u32();\n    return s;\n}\nfn main() i64 { return addm(4294967295, 2) * 100 + shlm(536870912); }\n";
     if (tst_write_str(src, s3, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
     r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);

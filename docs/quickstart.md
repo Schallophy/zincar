@@ -108,6 +108,14 @@ before the arguments. It does not add dynamic dispatch, traits, or method
 values. See the [method-call rules](../spec/v0.md#328-static-method-calls)
 and [`examples/methods.zcr`](../examples/methods.zcr).
 
+Numeric conversions are explicit. Implicit conversions are limited to
+provably lossless widening (`uN -> uM`, `iN -> iM`, `uN -> iM` with strictly
+greater width, and `bool -> integer`) plus in-range literals. Use
+`value.trunc_u8()` (or `trunc_u8(value)`) for intentional low-bit truncation
+and `value.checked_u8()` (returning `Option<u8>`) to check a value's range
+before storing it; see the [integer width contract](../spec/v0.md#323-integer-width-contract).
+Integer-to-bool destinations require an explicit comparison such as `n != 0`.
+
 For command-line arguments, write `use std.args` and use `args::count()`
 and `args::get(index)`; index 0 is the program name when present. You
 do not need an unsafe startup-address reader in an ordinary program.
