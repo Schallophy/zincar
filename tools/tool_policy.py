@@ -42,6 +42,30 @@ def live_jitc_module_args(*, absolute=False):
     return live_module_args("jitc", absolute=absolute)
 
 
+def snapshot_module_args(root, kind):
+    """Read one frozen snapshot's local module manifest, relative to its src root."""
+    root = Path(root).resolve()
+    if kind not in ("main", "as", "jitc"):
+        raise ValueError("unknown compiler module entry: " + str(kind))
+    manifest = root / "compiler" / (kind + ".modules")
+    if not manifest.exists():
+        return []
+    label = "compiler/" + kind + ".modules"
+    if manifest.resolve() != manifest or not manifest.is_file():
+        raise ValueError("expected regular compiler module manifest: " + label)
+    source = manifest.read_bytes().decode("ascii").replace("\r\n", "\n")
+    names = source.split("\n")[:-1]
+    # Mirror the live compiler's INC_MAX and PATH_MAX, and keep every listed
+    # source inside the snapshot itself.
+    if (not source.endswith("\n") or not 1 <= len(names) <= 512
+            or len(names) != len(set(names))
+            or any(len(name) >= 1024 or not re.fullmatch(r"compiler/[a-z0-9_]+\.zcr", name)
+                   or (root / name).resolve() != root / name
+                   or not (root / name).is_file() for name in names)):
+        raise ValueError("invalid snapshot compiler module list: " + label)
+    return ["--module-source=" + name for name in names]
+
+
 def live_stack_mib():
     """Read the live pinned-AST and recursive-frame policy; no eval."""
     limits = (ROOT / "compiler/limits.zcr").read_text(encoding="utf-8")

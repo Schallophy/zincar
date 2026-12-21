@@ -9,6 +9,8 @@ import tempfile
 
 
 ANCHOR = re.compile(r"\d{4}\.\d{2}\.\d{2}-[a-f0-9]{7,40}")
+MODULE_MANIFEST = re.compile(r"compiler/[a-z0-9_]+\.modules")
+MODULE_SOURCE = re.compile(r"compiler/[a-z0-9_]+\.zcr")
 PINS = "tools/bootstrap_anchors.json"
 SEED_PINS = "tools/bootstrap_seed.json"
 
@@ -67,25 +69,49 @@ def describe_anchor(root, name):
         if path.resolve() != path:
             raise ValueError(f"symlink in bootstrap snapshot: {path.relative_to(root)}")
         if not path.is_dir():
-            if not path.is_file() or path.suffix != ".zcr":
-                raise ValueError(f"expected Zincar source: {path.relative_to(root)}")
+            if not path.is_file() or path.suffix not in (".zcr", ".modules"):
+                raise ValueError(f"expected Zincar source or module manifest: {path.relative_to(root)}")
             files.append(path)
     if len(files) < 2:
         raise ValueError(f"empty bootstrap source snapshot: {name}")
     digest = hashlib.sha256()
     source_bytes = 0
+    zcr_files = 0
+    module_files = 0
     for path in sorted(files, key=lambda p: p.relative_to(anchor).as_posix()):
         payload = path.read_bytes()
         if b"\0" in payload:
             raise ValueError(f"binary bootstrap input: {path.relative_to(root)}")
-        payload.decode("utf-8")
+        if path != provenance and path.suffix == ".modules":
+            if not MODULE_MANIFEST.fullmatch(path.relative_to(src).as_posix()):
+                raise ValueError(f"unexpected bootstrap module manifest: {path.relative_to(root)}")
+            try:
+                source = payload.decode("ascii").replace("\r\n", "\n")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"invalid bootstrap module manifest: {path.relative_to(root)}") from exc
+            names = source.split("\n")[:-1]
+            if (not source.endswith("\n") or not 1 <= len(names) <= 512
+                    or len(names) != len(set(names))
+                    or any(len(entry) >= 1024 or not MODULE_SOURCE.fullmatch(entry)
+                           or not (src / entry).is_file()
+                           or (src / entry).resolve() != src / entry
+                           for entry in names)):
+                raise ValueError(f"invalid bootstrap module manifest: {path.relative_to(root)}")
+            module_files += 1
+        else:
+            payload.decode("utf-8")
+        if path != provenance and path.suffix == ".zcr":
+            zcr_files += 1
         # Each path is NUL-terminated and followed by one fixed-width digest.
         digest.update(path.relative_to(anchor).as_posix().encode("utf-8") + b"\0")
         digest.update(hashlib.sha256(payload).digest())
         if path != provenance:
             source_bytes += len(payload)
-    return {"name": name, "source_commit": commits[0], "sha256": digest.hexdigest(),
-            "zcr_files": len(files) - 1, "source_bytes": source_bytes}
+    result = {"name": name, "source_commit": commits[0], "sha256": digest.hexdigest(),
+              "zcr_files": zcr_files, "source_bytes": source_bytes}
+    if module_files:
+        result["module_files"] = module_files
+    return result
 
 
 def inventory(root):
@@ -146,7 +172,8 @@ def report(root, stream):
     pins = verify(root)
     print("Bootstrap source audit: frozen seed and anchor pins verified", file=stream, flush=True)
     for pin in pins:
-        print(f"Bootstrap anchor inputs: {pin['name']} {pin['zcr_files']} files, "
+        modules = f" (+{pin['module_files']} manifests)" if pin.get("module_files") else ""
+        print(f"Bootstrap anchor inputs: {pin['name']} {pin['zcr_files']} files{modules}, "
               f"{pin['source_bytes']} bytes", file=stream, flush=True)
 
 

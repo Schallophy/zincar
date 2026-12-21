@@ -36,21 +36,29 @@ class ToolHandoff(unittest.TestCase):
             BOOT["stage_sources"](root, windows=True)
             stage = runpy.run_path(str(root / "tools/windows_cold.py"))["native_stage"]
             target = "--target=windows-x86_64"
+
+            def modules(name):
+                return ["--module-source=" + line for line in
+                        (root / "compiler" / name).read_text(encoding="ascii").splitlines()]
+
+            as_modules, main_modules = modules("as.modules"), modules("main.modules")
             with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run, \
                     mock.patch("builtins.print"):
                 wrapped = ("prev.exe", "old-as.exe")
                 first = stage("first", root, "compiler/", wrapped, True)
                 self.assertEqual([c.args[0] for c in run.call_args_list], [
-                    [wrapped[0], "compiler/as.zcr", target],
+                    [wrapped[0], "compiler/as.zcr", target, *as_modules],
                     [wrapped[1], "native-stage.cas", target],
-                    [wrapped[0], "compiler/main.zcr", target],
+                    [wrapped[0], "compiler/main.zcr", target, *main_modules],
                     [first[1], "native-stage.cas", target],
                 ])
                 run.reset_mock()
                 stage("next", root, "compiler/", first, False)
-                self.assertEqual([c.args[0] for c in run.call_args_list if c.args[0][0] == first[0]],
-                                 [[first[0], src, target, "--stack=compiler"] for src in
-                                  ("examples/hello.zcr", "compiler/as.zcr", "compiler/main.zcr")])
+                self.assertEqual([c.args[0] for c in run.call_args_list if c.args[0][0] == first[0]], [
+                    [first[0], "examples/hello.zcr", target, "--stack=compiler"],
+                    [first[0], "compiler/as.zcr", target, "--stack=compiler", *as_modules],
+                    [first[0], "compiler/main.zcr", target, "--stack=compiler", *main_modules],
+                ])
 
     def test_only_usage_exit_selects_legacy(self):
         flags = runpy.run_path(str(ROOT / "tools/tool_policy.py"))["tool_stack_args"]

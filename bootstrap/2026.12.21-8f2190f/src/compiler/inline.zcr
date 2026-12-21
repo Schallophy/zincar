@@ -1,0 +1,472 @@
+// inline.zcr — Phase 3: single-basic-block leaf-function inlining.
+//
+// Position: after cc_front, before Phase 1a constant propagation. It copies only the 13
+// existing IR instructions, adds no new shape, and knows nothing of the target (spec/optimizer.md §6 Phase 3).
+//
+// Inline only callees that satisfy these conditions:
+//   * not main;
+//   * a single basic block: no Label / Jump / Branch;
+//   * a leaf: no Call / Syscall (a syscall is a side-effect boundary; not moved yet);
+//   * no Alloca (an alloc's lifetime is the function frame, and moving it into the caller changes address reuse);
+//   * exactly one Ret, and it is last;
+//   * non-Ret instructions <= INLINE_MAX_INST.
+//
+// Each caller gets an instruction budget for additions, and the module has a total budget too;
+// exceed either and skip outright — the optimizer must not break a compilable program (TMP_MAX / VAL_MAX / IR_TEXT_MAX).
+//
+// Argument mapping: the callee's pN is replaced directly by the call's argument value
+// (tag/num verbatim), no extra Copy is generated; the callee's tN is shifted into a fresh range in the caller.
+include "ir.zcr";
+
+const INLINE_MAX_INST = 24;          // per-callee instruction cap
+const INLINE_BUDGET = 160;          // max instructions added per caller
+const INLINE_MODULE_BUDGET = 2048;   // max instructions added per module
+const INLINE_VAL_MAX = 8192;         // same value as backend's VAL_MAX
+
+fn il_alloc(h) {
+    let x = halloc(h, 120);
+    var i = 0;
+    while (i < 15) {
+        put64(x + i * 8, 0);
+        i = i + 1;
+    }
+    put64(x + 8, 0 - 1);             // dst = -1
+    put64(x + 96, curline(h));
+    return x;
+}
+
+fn il_map_slot(x, ap, base, s) {
+    let tag = vtag(x + 32, s);
+    if (tag == 1) {
+        vset(x + 32, s, 1, vnum(x + 32, s) + base);
+    } else if (tag == 2) {
+        let n = vnum(x + 32, s);
+        vset(x + 32, s, get64(ap + n * 16), get64(ap + n * 16 + 8));
+    }
+    return 0;
+}
+
+// Copy one instruction and map its dst / three operand slots into the caller.
+fn il_clone(h, src, base, ap) {
+    let x = il_alloc(h);
+    var i = 0;
+    while (i < 15) {
+        put64(x + i * 8, get64(src + i * 8));
+        i = i + 1;
+    }
+    put64(x + 104, 0);               // next is wired up later
+    let d = i_dst(x);
+    if (d >= 0) {
+        put64(x + 8, d + base);
+    }
+    il_map_slot(x, ap, base, 0);
+    il_map_slot(x, ap, base, 1);
+    il_map_slot(x, ap, base, 2);
+    return x;
+}
+
+fn il_blank_copy(h, dst, src, base, ap) {
+    let c = il_alloc(h);
+    put64(c + 0, 2);                 // Copy
+    put64(c + 8, dst);
+    vset(c + 32, 0, vtag(src + 32, 0), vnum(src + 32, 0));
+    il_map_slot(c, ap, base, 0);
+    return c;
+}
+
+fn il_tmp_max(f) {
+    var m = 0 - 1;
+    var x = fn_head(f);
+    while (x != 0) {
+        if (ik(x) != 10 && i_dst(x) > m) {
+            m = i_dst(x);
+        }
+        var s = 0;
+        while (s < 3) {
+            if (vtag(x + 32, s) == 1 && vnum(x + 32, s) > m) {
+                m = vnum(x + 32, s);
+            }
+            s = s + 1;
+        }
+        x = i_next(x);
+    }
+    return m;
+}
+
+fn il_find(h, name) {
+    var f = fns(h);
+    while (f != 0) {
+        // fn_name / i_f1 are string record pointers, so compare sdata;
+        // record-head comparison false-hits on equal-length, same-low-byte strings.
+        if (zcr_strcmp(sdata(fn_name(f)), sdata(name)) == 0) {
+            return f;
+        }
+        f = get64(f);
+    }
+    return 0;
+}
+
+fn il_inlinable(f, cap) {
+    if (zcr_strcmp(sdata(fn_name(f)), "main") == 0) {
+        return 0;
+    }
+    var x = fn_head(f);
+    var n = 0;
+    var saw_ret = 0;
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 10) {
+            if (saw_ret != 0 || i_next(x) != 0) {
+                return 0;            // multiple Ret, or Ret not last
+            }
+            saw_ret = 1;
+        } else if (k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 12) {
+            if (saw_ret != 0) {
+                return 0;            // instructions after Ret
+            }
+            n = n + 1;
+            if (n > cap) {
+                return 0;
+            }
+        } else {
+            return 0;                // Label/Jump/Branch/Call/Syscall/Alloca
+        }
+        x = i_next(x);
+    }
+    if (saw_ret == 0) {
+        return 0;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------- multi-block inlining
+//
+// Small leaf functions with branches are common (alignment dispatch, bounds checks).
+// The single-block path above cannot move them; the CFG path below clones labels and
+// redirects every Ret through one exit label, preserving the single-block fast path.
+
+const IL_MAX_LABELS = INLINE_MAX_INST;
+
+fn il_has_label(f, name) {
+    var x = fn_head(f);
+    while (x != 0) {
+        if (ik(x) == 6 && i_f1(x) == name) { return 1; }
+        x = i_next(x);
+    }
+    return 0;
+}
+
+// Build a fresh label string "IL<seq>" that is not already used by the caller.
+fn il_fresh_label(h, f, st) {
+    var seq = get64(st);
+    let buf = alloc(64);
+    let tmp = alloc(24);
+    while (1) {
+        put8(buf, 73);
+        put8(buf + 1, 76);
+        var n = 2;
+        if (seq == 0) {
+            put8(buf + 2, 48);
+            n = 3;
+        } else {
+            var k = 0;
+            var v = seq;
+            while (v > 0) {
+                put8(tmp + k, 48 + (v % 10));
+                v = v / 10;
+                k = k + 1;
+            }
+            while (k > 0) {
+                k = k - 1;
+                put8(buf + n, get8(tmp + k));
+                n = n + 1;
+            }
+        }
+        let nm = str_new(h, buf, n);
+        if (il_has_label(f, nm) == 0) {
+            put64(st, seq + 1);
+            return nm;
+        }
+        seq = seq + 1;
+    }
+    return 0;
+}
+
+// Map a callee label pointer to its renamed copy in the caller (0 if absent).
+fn il_map_label(ol, nl, n, old) {
+    var i = 0;
+    while (i < n) {
+        if (get64(ol + i * 8) == old) { return get64(nl + i * 8); }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn il_seen_label(seen, n, name) {
+    var i = 0;
+    while (i < n) {
+        if (get64(seen + i * 8) == name) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// A bounded leaf whose body may contain forward branches and multiple returns,
+// but not loops (a back edge would be duplicated into the caller and is not a
+// natural inline candidate).
+fn il_inlinable_cfg(f, cap) {
+    if (zcr_strcmp(sdata(fn_name(f)), "main") == 0) { return 0; }
+    let seen = alloc(IL_MAX_LABELS * 8);
+    var x = fn_head(f);
+    var n = 0;
+    var nret = 0;
+    var nlab = 0;
+    while (x != 0) {
+        let k = ik(x);
+        if (k == 9 || k == 13 || k == 11) { return 0; }
+        if (k == 10) {
+            nret = nret + 1;
+        } else if (k == 6) {
+            if (il_seen_label(seen, nlab, i_f1(x)) != 0) { return 0; }
+            if (nlab >= IL_MAX_LABELS) { return 0; }
+            put64(seen + nlab * 8, i_f1(x));
+            nlab = nlab + 1;
+            n = n + 1;
+        } else if (k == 7) {
+            if (il_seen_label(seen, nlab, i_f1(x)) != 0) { return 0; }
+            n = n + 1;
+        } else if (k == 8) {
+            if (il_seen_label(seen, nlab, i_f1(x)) != 0) { return 0; }
+            if (il_seen_label(seen, nlab, i_imm(x)) != 0) { return 0; }
+            n = n + 1;
+        } else if (k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 12) {
+            n = n + 1;
+        } else {
+            return 0;
+        }
+        if (n > cap) { return 0; }
+        x = i_next(x);
+    }
+    if (nret == 0 || ik(fn_tail(f)) != 10) { return 0; }
+    x = fn_head(f);
+    while (x != 0) {
+        let k = ik(x);
+        if ((k == 7 || k == 8) && il_seen_label(seen, nlab, i_f1(x)) == 0) { return 0; }
+        if (k == 8 && il_seen_label(seen, nlab, i_imm(x)) == 0) { return 0; }
+        x = i_next(x);
+    }
+    return n + 2 * nret + 1;
+}
+
+// Prepare renamed labels for a multi-block inline: maps[0..] holds callee label
+// pointers, maps[IL_MAX_LABELS*8..] their fresh copies, then nlab and exit label.
+const IL_MAP_NLAB = IL_MAX_LABELS * 16;
+const IL_MAP_EXIT = IL_MAX_LABELS * 16 + 8;
+const IL_MAP_BYTES = IL_MAX_LABELS * 16 + 16;
+
+fn il_cfg_prep(h, f, callee, maps, lstate) {
+    var nlab = 0;
+    var y = fn_head(callee);
+    while (y != 0) {
+        if (ik(y) == 6) {
+            put64(maps + nlab * 8, i_f1(y));
+            put64(maps + IL_MAX_LABELS * 8 + nlab * 8, il_fresh_label(h, f, lstate));
+            nlab = nlab + 1;
+        }
+        y = i_next(y);
+    }
+    put64(maps + IL_MAP_NLAB, nlab);
+    put64(maps + IL_MAP_EXIT, il_fresh_label(h, f, lstate));
+    return 0;
+}
+
+// Clone one callee instruction into the caller, redirecting labels and returns.
+fn il_cfg_one(h, y, x, maps, base, ap) {
+    let k = ik(y);
+    if (k == 8) {
+        let z = il_clone(h, y, base, ap);
+        let nlab = get64(maps + IL_MAP_NLAB);
+        put64(z + 16, il_map_label(maps, maps + IL_MAX_LABELS * 8, nlab, i_f1(y)));
+        put64(z + 24, il_map_label(maps, maps + IL_MAX_LABELS * 8, nlab, i_imm(y)));
+        return z;
+    }
+    if (k == 6 || k == 7) {
+        let z = il_clone(h, y, base, ap);
+        let nlab = get64(maps + IL_MAP_NLAB);
+        put64(z + 16, il_map_label(maps, maps + IL_MAX_LABELS * 8, nlab, i_f1(y)));
+        return z;
+    }
+    return il_clone(h, y, base, ap);
+}
+
+// Clone a multi-block callee at call site x. Returns the first cloned instruction.
+// The call's continuation is still i_next(x); the argument array is i_argp(x).
+fn il_inline_cfg(h, f, x, base, lstate) {
+    let after = i_next(x);
+    let ap = i_argp(x);
+    let callee = il_find(h, i_f1(x));
+    let maps = alloc(IL_MAP_BYTES);
+    il_cfg_prep(h, f, callee, maps, lstate);
+    let exitl = get64(maps + IL_MAP_EXIT);
+    var first = 0;
+    var last = 0;
+    var y = fn_head(callee);
+    while (y != 0) {
+        let k = ik(y);
+        if (k == 10) {
+            if (i_dst(x) >= 0 && i_dst(y) >= 0) {
+                let c = il_blank_copy(h, i_dst(x), y, base, ap);
+                if (first == 0) { first = c; } else { put64(last + 104, c); }
+                last = c;
+            }
+            let z = il_alloc(h);
+            put64(z + 0, 7);             // Jump
+            put64(z + 16, exitl);
+            if (first == 0) { first = z; } else { put64(last + 104, z); }
+            last = z;
+        } else {
+            let z = il_cfg_one(h, y, x, maps, base, ap);
+            if (first == 0) { first = z; } else { put64(last + 104, z); }
+            last = z;
+        }
+        y = i_next(y);
+    }
+    // Exit label continues with the instruction after the call.
+    let ex = il_alloc(h);
+    put64(ex + 0, 6);                    // Label
+    put64(ex + 16, exitl);
+    if (first == 0) { first = ex; } else { put64(last + 104, ex); }
+    last = ex;
+    put64(last + 104, after);
+    return first;
+}
+
+// Clone a single-block leaf callee and wire its continuation. Returns the first cloned
+// instruction (0 when a discarded return-only call adds nothing).
+fn il_simple_clone(h, x, callee, base, ap, after) {
+    var first = 0;
+    var last = 0;
+    var y = fn_head(callee);
+    while (y != 0) {
+        if (ik(y) == 10) { break; }
+        let z = il_clone(h, y, base, ap);
+        if (first == 0) { first = z; } else { put64(last + 104, z); }
+        last = z;
+        y = i_next(y);
+    }
+    if (y != 0 && i_dst(y) != 0 - 1 && i_dst(x) != 0 - 1) {
+        let c = il_blank_copy(h, i_dst(x), y, base, ap);
+        if (first == 0) { first = c; } else { put64(last + 104, c); }
+        last = c;
+    }
+    if (last != 0) { put64(last + 104, after); }
+    return first;
+}
+
+fn il_count_inst(callee) {
+    var cnt = 0;
+    var y = fn_head(callee);
+    while (y != 0) {
+        if (ik(y) != 10) { cnt = cnt + 1; }
+        y = i_next(y);
+    }
+    return cnt;
+}
+
+fn il_splice(f, prev, x, first, last, after) {
+    var splice = first;
+    if (splice == 0) { splice = after; }
+    if (prev == 0) {
+        put64(f + 24, splice);
+    } else {
+        put64(prev + 104, splice);
+    }
+    if (fn_tail(f) == x) {
+        if (last != 0) {
+            put64(f + 32, last);
+        } else {
+            put64(f + 32, prev);
+        }
+    }
+    return 0;
+}
+
+// Returns the number of instructions this function added.
+fn inline_func(h, f, limit, cap) {
+    var budget = limit;
+    var next_temp = il_tmp_max(f) + 1;
+    let lstate = alloc(8);
+    put64(lstate, 0);
+    var added = 0;
+    var prev = 0;
+    var x = fn_head(f);
+    while (x != 0) {
+        let after = i_next(x);
+        if (ik(x) != 9) {
+            prev = x;
+            x = after;
+            continue;
+        }
+        let callee = il_find(h, i_f1(x));
+        if (callee == 0 || callee == f || i_nargs(x) != fn_np(callee)) {
+            prev = x;
+            x = after;
+            continue;
+        }
+        let simple = il_inlinable(callee, cap);
+        var cost = 0;
+        if (simple != 0) { cost = il_count_inst(callee) + 1; }
+        else { cost = il_inlinable_cfg(callee, cap); }
+        if (cost == 0 || cost > budget) {
+            prev = x;
+            x = after;
+            continue;
+        }
+        let cmax = il_tmp_max(callee);
+        if (next_temp + cmax >= INLINE_VAL_MAX || next_temp + cmax >= TMP_MAX) {
+            prev = x;
+            x = after;
+            continue;
+        }
+        let ap = i_argp(x);
+        var first = 0;
+        if (simple != 0) {
+            first = il_simple_clone(h, x, callee, next_temp, ap, after);
+        } else {
+            first = il_inline_cfg(h, f, x, next_temp, lstate);
+        }
+        var last = 0;
+        if (first != 0) {
+            last = first;
+            while (last != 0 && i_next(last) != after) { last = i_next(last); }
+        }
+        il_splice(f, prev, x, first, last, after);
+        if (first != 0) {
+            prev = last;
+        }
+        budget = budget - cost;
+        added = added + cost;
+        next_temp = next_temp + cmax + 1;
+        x = after;
+    }
+    return added;
+}
+
+// Inline leaf callees up to `cap` instructions; inline_module uses the general
+// optimization cap, while the LLVM backend asks for a smaller cap to expose
+// only tiny wrappers for width inference without disturbing larger helpers.
+fn inline_module_cap(h, cap) {
+    var total = 0;
+    var f = fns(h);
+    while (f != 0 && total < INLINE_MODULE_BUDGET) {
+        var budget = INLINE_MODULE_BUDGET - total;
+        if (budget > INLINE_BUDGET) { budget = INLINE_BUDGET; }
+        total = total + inline_func(h, f, budget, cap);
+        f = get64(f);
+    }
+    return 0;
+}
+
+fn inline_module(h) {
+    return inline_module_cap(h, INLINE_MAX_INST);
+}
