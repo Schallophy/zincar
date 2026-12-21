@@ -105,6 +105,73 @@ bool literalFitsInt(IntInfo to, long long v) {
     long long hi = (1LL << (to.bits - 1)) - 1;
     return v >= lo && v <= hi;
 }
+std::string signed64LiteralText(uint64_t bits) {
+    int64_t sv = static_cast<int64_t>(bits);
+    if (sv == INT64_MIN) return "-9223372036854775808i64";
+    return std::to_string(sv) + "i64";
+}
+std::string unsigned64LiteralText(uint64_t bits) {
+    return std::to_string(bits) + "u64";
+}
+// Recognize a simple suffixed literal emitted by this translator, returning
+// its 64-bit two's-complement bits and suffix type.
+bool typedIntLiteral(const std::string& code, uint64_t& bits, IntInfo& info) {
+    struct Suffix { const char* text; unsigned bits; bool isUnsigned; };
+    static const Suffix suffixes[] = {
+        {"i8", 8, false}, {"u8", 8, true},
+        {"i16", 16, false}, {"u16", 16, true},
+        {"i32", 32, false}, {"u32", 32, true},
+        {"i64", 64, false}, {"u64", 64, true},
+    };
+    const Suffix* suffix = nullptr;
+    for (const auto& candidate : suffixes) {
+        size_t n = std::char_traits<char>::length(candidate.text);
+        if (code.size() > n && code.compare(code.size() - n, n, candidate.text) == 0) {
+            suffix = &candidate;
+            break;
+        }
+    }
+    if (!suffix) return false;
+    size_t suffixLen = std::char_traits<char>::length(suffix->text);
+    std::string body = code.substr(0, code.size() - suffixLen);
+    if (body.empty()) return false;
+    bool neg = false;
+    size_t i = 0;
+    if (body[0] == '-') {
+        neg = true;
+        i = 1;
+        if (i >= body.size()) return false;
+    }
+    uint64_t value = 0;
+    if (body.size() >= i + 2 && body[i] == '0' && (body[i + 1] == 'x' || body[i + 1] == 'X')) {
+        if (body.size() == i + 2) return false;
+        for (size_t k = i + 2; k < body.size(); ++k) {
+            char c = body[k];
+            unsigned d;
+            if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') d = static_cast<unsigned>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = static_cast<unsigned>(c - 'A' + 10);
+            else return false;
+            if (value > (UINT64_MAX - d) / 16) return false;
+            value = value * 16 + d;
+        }
+    } else {
+        if (i >= body.size()) return false;
+        for (size_t k = i; k < body.size(); ++k) {
+            char c = body[k];
+            if (c < '0' || c > '9') return false;
+            unsigned d = static_cast<unsigned>(c - '0');
+            if (value > (UINT64_MAX - d) / 10) return false;
+            value = value * 10 + d;
+        }
+    }
+    bits = neg ? (0ULL - value) : value;
+    info = IntInfo{};
+    info.bits = suffix->bits;
+    info.isUnsigned = suffix->isUnsigned;
+    info.valid = true;
+    return true;
+}
 // Zincar accepts these integer conversions implicitly and losslessly.
 bool implicitIntOk(IntInfo to, IntInfo from) {
     if (to.isBool || from.isBool) {
@@ -220,7 +287,10 @@ std::string stripWholeTrunc(const std::string& code, const std::string& zt) {
     return t;
 }
 bool isInt64MinSpelling(const std::string& s) {
-    return stripOuterParens(s) == "-9223372036854775807 - 1";
+    std::string t = stripOuterParens(s);
+    return t == "-9223372036854775807 - 1" ||
+           t == "-9223372036854775808i64" ||
+           t == "0x8000000000000000i64";
 }
 bool isNegativeU64LiteralCode(const std::string& code) {
     std::string core = stripOuterParens(code);
@@ -516,7 +586,7 @@ std::string normalizeExpression(const std::string& expr) {
 std::string Translator::emitBitPattern(unsigned long long bits) const {
     int64_t sv = static_cast<int64_t>(bits);
     if (sv >= 0) return std::to_string(sv);
-    if (sv == INT64_MIN) return "(-9223372036854775807 - 1)";
+    if (sv == INT64_MIN) return "-9223372036854775808i64";
     // magnitude fits signed i64
     unsigned long long mag = 0ULL - bits;
     return "-" + std::to_string(mag);
@@ -525,8 +595,11 @@ std::string Translator::emitBitPattern(unsigned long long bits) const {
 std::string Translator::emitIntLiteral(const IntegerLiteral* il) const {
     llvm::APInt ap = il->getValue();
     uint64_t raw = ap.getZExtValue();
-    // Try to preserve the source hex spelling when it is directly representable
-    // as a positive signed i64 literal in Zincar.
+    IntInfo ii;
+    bool unsigned64 = intInfo(il->getType(), ii) && !ii.isBool &&
+                      ii.bits == 64 && ii.isUnsigned;
+    // Try to preserve the source hex spelling. High-bit unsigned 64-bit
+    // constants take the explicit u64 suffix directly.
     if (SM) {
         bool invalid = false;
         llvm::StringRef text = Lexer::getSourceText(
@@ -534,16 +607,21 @@ std::string Translator::emitIntLiteral(const IntegerLiteral* il) const {
         if (!invalid && !text.empty()) {
             std::string t = text.str();
             while (!t.empty() && (t.back() == 'u' || t.back() == 'U' || t.back() == 'l' || t.back() == 'L')) t.pop_back();
-            if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X') && raw <= static_cast<uint64_t>(INT64_MAX)) {
+            if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X') &&
+                (raw <= static_cast<uint64_t>(INT64_MAX) || unsigned64)) {
                 bool ok = true;
                 for (size_t i = 2; i < t.size(); ++i) {
                     if (!std::isxdigit(static_cast<unsigned char>(t[i]))) { ok = false; break; }
                 }
-                if (ok) return t;
+                if (ok) {
+                    if (raw > static_cast<uint64_t>(INT64_MAX)) return t + "u64";
+                    return t;
+                }
             }
         }
     }
     if (raw <= static_cast<uint64_t>(INT64_MAX)) return std::to_string(raw);
+    if (unsigned64) return std::to_string(raw) + "u64";
     return emitBitPattern(raw);
 }
 
@@ -671,6 +749,20 @@ std::string Translator::convertTo(const Val& v, QualType to, std::vector<std::st
         if (same) return ret(v.code, vCodeQT);
         if (!toI.isBool && !(toI.bits == 64 && toI.isUnsigned) && implicitIntOk(toI, fromI))
             return ret(v.code, vCodeQT);
+        {
+            uint64_t litBits = 0;
+            IntInfo litInfo;
+            if (typedIntLiteral(v.code, litBits, litInfo)) {
+                if (toI.bits == litInfo.bits && toI.isUnsigned == litInfo.isUnsigned)
+                    return ret(v.code, vCodeQT);
+                if (litInfo.bits == 64 && toI.bits == 64) {
+                    if (!toI.isUnsigned && litInfo.isUnsigned)
+                        return ret(signed64LiteralText(litBits), Ctx->LongLongTy);
+                    if (toI.isUnsigned && !litInfo.isUnsigned)
+                        return ret(unsigned64LiteralText(litBits), Ctx->UnsignedLongLongTy);
+                }
+            }
+        }
         {
             long long lit = 0;
             if (emittedLiteral(v.code, lit) && literalFitsInt(toI, lit))
@@ -1168,19 +1260,22 @@ Val Translator::emitUnary(const UnaryOperator* uo, std::vector<std::string>& pre
                         if (mag <= static_cast<unsigned long long>(INT64_MAX))
                             code = "-" + std::to_string(mag);
                         else
-                            code = "(-9223372036854775807 - 1)";
+                            code = "-9223372036854775808i64";
                     }
                     return Val{code, rt, false, Ctx->LongLongTy};
                 }
                 unsigned long long uv = static_cast<unsigned long long>(cv);
                 if (ti.bits < 64) uv &= (1ULL << ti.bits) - 1ULL;
+                if (ti.bits == 64 && ti.isUnsigned) {
+                    return Val{unsigned64LiteralText(uv), rt, false, Ctx->UnsignedLongLongTy};
+                }
                 if (uv <= static_cast<unsigned long long>(INT64_MAX)) {
                     return Val{std::to_string(uv), rt, false, Ctx->LongLongTy};
                 }
                 unsigned long long mag = 0ULL - uv;
                 std::string lit = mag <= static_cast<unsigned long long>(INT64_MAX)
                     ? "-" + std::to_string(mag)
-                    : "(-9223372036854775807 - 1)";
+                    : "-9223372036854775808i64";
                 std::string code = truncateConversion(lit, "u64");
                 return Val{code, rt, false, rt};
             }
@@ -1504,10 +1599,8 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
         uint64_t raw = il->getValue().getZExtValue();
         if (intInfo(il->getType(), ii) && ii.bits == 64 && ii.isUnsigned &&
             raw > static_cast<uint64_t>(INT64_MAX)) {
-            // Values above i64::MAX are spelled as a negative two's-complement
-            // literal; mark the slot as unsigned u64 explicitly.
-            code = truncateConversion(code, "u64");
-            return Val{code, il->getType(), false, il->getType()};
+            // The explicit u64 suffix carries both the bits and the static type.
+            return Val{code, il->getType(), false, Ctx->UnsignedLongLongTy};
         }
         return Val{code, il->getType(), false, Ctx->LongLongTy};
     }
@@ -1556,7 +1649,11 @@ Val Translator::emitExpr(const Expr* e, std::vector<std::string>& pre, bool disc
                 error(dr->getExprLoc(), "enum constant was not registered");
                 return Val{"0", ec->getType()};
             }
-            return Val{"self::" + it->second, ec->getType(), false, Ctx->LongLongTy};
+            QualType et = ec->getType();
+            if (auto* ed = dyn_cast<EnumDecl>(ec->getDeclContext())) {
+                et = QualType(ed->getTypeForDecl(), 0);
+            }
+            return Val{"self::" + it->second, et, false, et};
         }
         if (auto* fd = dyn_cast<FunctionDecl>(dr->getDecl())) {
             error(dr->getExprLoc(), "function value '" + fd->getNameAsString() + "' used without a direct call (function pointers unsupported)");

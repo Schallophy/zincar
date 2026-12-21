@@ -34,8 +34,8 @@
 unsafe module xxhash;
 
 // C enum constants (enum types are represented by their integer type).
-pub const XXH_aligned = 0;
-pub const XXH_unaligned = 1;
+pub const XXH_aligned: u32 = 0;
+pub const XXH_unaligned: u32 = 1;
 
 // !
 // @brief Calculates the 32-bit hash of @p input using xxHash32.
@@ -54,7 +54,7 @@ pub const XXH_unaligned = 1;
 // @see @ref single_shot_example "Single Shot Example" for an example.
 //
 pub fn XXH32(input: *u8, length: u64, seed: u32) u32 {
-    return self::XXH32_endian_align(input, length, seed, self::XXH_unaligned.trunc_u32());
+    return self::XXH32_endian_align(input, length, seed, self::XXH_unaligned);
 }
 
 // !
@@ -74,7 +74,7 @@ pub fn XXH32(input: *u8, length: u64, seed: u32) u32 {
 // @see @ref single_shot_example "Single Shot Example" for an example.
 //
 pub fn XXH64(input: *u8, length: u64, seed: u64) u64 {
-    return self::XXH64_endian_align(input, length, seed, self::XXH_unaligned.trunc_u32());
+    return self::XXH64_endian_align(input, length, seed, self::XXH_unaligned);
 }
 
 fn XXH_read32(memPtr: *u8) u32 {
@@ -93,7 +93,7 @@ fn XXH_readLE32(ptr_v: *u8) u32 {
 }
 
 fn XXH_readLE32_align(ptr_v: *u8, align: u32) u32 {
-    if (align == self::XXH_unaligned.trunc_u32()) {
+    if (align == self::XXH_unaligned) {
         return self::XXH_readLE32(ptr_v);
     } else {
         let ptr0: *u32 = ptr_v;
@@ -208,7 +208,7 @@ fn XXH_read64(memPtr: *u8) u64 {
 }
 
 fn XXH_swap64(x: u64) u64 {
-    return x << 56 & -72057594037927936 | x << 40 & 0x00ff000000000000 | x << 24 & 0x0000ff0000000000 | x << 8 & 0x000000ff00000000 | ushr64(x, 8) & 0x00000000ff000000 | ushr64(x, 24) & 0x0000000000ff0000 | ushr64(x, 40) & 0x000000000000ff00 | ushr64(x, 56) & 0x00000000000000ff;
+    return x << 56 & 0xff00000000000000u64 | x << 40 & 0x00ff000000000000 | x << 24 & 0x0000ff0000000000 | x << 8 & 0x000000ff00000000 | ushr64(x, 8) & 0x00000000ff000000 | ushr64(x, 24) & 0x0000000000ff0000 | ushr64(x, 40) & 0x000000000000ff00 | ushr64(x, 56) & 0x00000000000000ff;
 }
 
 fn XXH_readLE64(ptr_v: *u8) u64 {
@@ -216,7 +216,7 @@ fn XXH_readLE64(ptr_v: *u8) u64 {
 }
 
 fn XXH_readLE64_align(ptr_v: *u8, align: u32) u64 {
-    if (align == self::XXH_unaligned.trunc_u32()) {
+    if (align == self::XXH_unaligned) {
         return self::XXH_readLE64(ptr_v);
     } else {
         let ptr0: *u64 = ptr_v;
@@ -226,9 +226,9 @@ fn XXH_readLE64_align(ptr_v: *u8, align: u32) u64 {
 
 fn XXH64_round(acc: u64, input: u64) u64 {
     var acc_local: u64 = acc;
-    acc_local = acc_local + input * (-4417276706812531889);
+    acc_local = acc_local + input * 14029467366897019727u64;
     acc_local = acc_local << 31 | ushr64(acc_local, 33);
-    acc_local = acc_local * (-7046029288634856825);
+    acc_local = acc_local * 11400714785074694791u64;
     return acc_local;
 }
 
@@ -237,14 +237,14 @@ fn XXH64_mergeRound(acc: u64, val: u64) u64 {
     var val_local: u64 = val;
     val_local = self::XXH64_round(0, val_local);
     acc_local = acc_local ^ val_local;
-    acc_local = acc_local * (-7046029288634856825) - 8796714831421723037;
+    acc_local = acc_local * 11400714785074694791u64 + 9650029242287828579u64;
     return acc_local;
 }
 
 fn XXH64_avalanche(hash: u64) u64 {
     var hash_local: u64 = hash;
     hash_local = hash_local ^ ushr64(hash_local, 33);
-    hash_local = hash_local * (-4417276706812531889);
+    hash_local = hash_local * 14029467366897019727u64;
     hash_local = hash_local ^ ushr64(hash_local, 29);
     hash_local = hash_local * 1609587929392839161;
     hash_local = hash_local ^ ushr64(hash_local, 32);
@@ -252,10 +252,10 @@ fn XXH64_avalanche(hash: u64) u64 {
 }
 
 fn XXH64_initAccs(acc: *u64, seed: u64) {
-    acc[0] = seed - 7046029288634856825 - 4417276706812531889;
-    acc[1] = seed - 4417276706812531889;
+    acc[0] = seed + 11400714785074694791u64 + 14029467366897019727u64;
+    acc[1] = seed + 14029467366897019727u64;
     acc[2] = seed;
-    acc[3] = seed + 7046029288634856825;
+    acc[3] = seed - 11400714785074694791u64;
 }
 
 fn XXH64_consumeLong(acc: *u64, input: *u8, len_v: u64, align: u32) *u8 {
@@ -306,20 +306,20 @@ fn XXH64_finalize(hash: u64, ptr_v: *u8, len_v: u64, align: u32) u64 {
         var k1: u64 = self::XXH64_round(0, self::XXH_readLE64_align(ptr_v_local, align));
         ptr_v_local = ptr_v_local + 8;
         hash_local = hash_local ^ k1;
-        hash_local = (hash_local << 27 | ushr64(hash_local, 37)) * (-7046029288634856825) - 8796714831421723037;
+        hash_local = (hash_local << 27 | ushr64(hash_local, 37)) * 11400714785074694791u64 + 9650029242287828579u64;
         len_v_local = len_v_local - 8;
     }
     if (len_v_local >= 4) {
-        hash_local = hash_local ^ self::XXH_readLE32_align(ptr_v_local, align).trunc_u64() * (-7046029288634856825);
+        hash_local = hash_local ^ self::XXH_readLE32_align(ptr_v_local, align).trunc_u64() * 11400714785074694791u64;
         ptr_v_local = ptr_v_local + 4;
-        hash_local = (hash_local << 23 | ushr64(hash_local, 41)) * (-4417276706812531889) + 1609587929392839161;
+        hash_local = (hash_local << 23 | ushr64(hash_local, 41)) * 14029467366897019727u64 + 1609587929392839161;
         len_v_local = len_v_local - 4;
     }
     while (len_v_local > 0) {
         let old0: *u8 = ptr_v_local;
         ptr_v_local = old0 + 1;
         hash_local = hash_local ^ old0[0].trunc_u64() * 2870177450012600261;
-        hash_local = (hash_local << 11 | ushr64(hash_local, 53)) * (-7046029288634856825);
+        hash_local = (hash_local << 11 | ushr64(hash_local, 53)) * 11400714785074694791u64;
         len_v_local = len_v_local - 1;
     }
     return self::XXH64_avalanche(hash_local);

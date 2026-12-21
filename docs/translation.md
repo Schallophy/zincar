@@ -124,8 +124,11 @@ Key implementation points:
   use `ushr64` for both constant and variable counts, and unsigned 64-bit `/`/`%`
   use the native safe builtins `udiv64` and `urem64` (lowered to
   `u64.ushr`/`u64.udiv`/`u64.urem` IR Binops). High-bit unsigned constants
-  use a signed two's-complement literal where its context supplies `u64`
-  typing, otherwise `(-K).trunc_u64()`, instead of `(0 - K).trunc_u64()`.
+  emit their explicit `u64` suffix (for example `0xFFFFFFFFFFFFFFFFu64`),
+  signed 64-bit minima emit `-9223372036854775808i64`, and enum constants are
+  declared with their C enum integer type so matching destinations need no
+  implicit conversion, instead of the older `(-K).trunc_u64()` or
+  `-9223372036854775807 - 1` spellings.
   Translator-generated helpers
   and temporaries use natural collision-safe names (`tmp0`, `base1`, `idx2`,
   `loadp0`, ...) and never introduce a `ztr_` prefix. C source identifiers are
@@ -392,7 +395,8 @@ installed `./bin/zincar` built from the current compiler sources.
 pinned Clang version, runs the current compiler's safe suite, verifies it
 covers the `unsafe module` feature, converts a probe using the mainline
 constructs emitted by the translator (unsafe module header, local arrays,
-structs, `switch` with unsigned cases, native u64 operations, dynamic
+structs, `switch` with unsigned cases, typed enum constants, explicit
+`u64`/`i64` suffixed high-bit constants, native u64 operations, dynamic
 `ushr64`/`udiv64`/`urem64` builtins, explicit `.trunc_*()` conversions and the
 absence of any `ztr_` artifact names), checks the generated header and the absence of duplicated
 `unsafe fn`, builds and runs it under `--safe` with explicit call-site unsafe
@@ -416,7 +420,7 @@ Local checks (Linux x86-64, after `python3 tools/bootstrap.py --install` and
 building `zincartr`):
 
 ```sh
-translate/tests/check-compiler-sync.sh # 11 checks: current compiler feature/contract sync
+translate/tests/check-compiler-sync.sh # 12 checks: current compiler feature/contract sync
 translate/tests/run.sh                 # feature/determinism/license/unsupported/random cases
 vendor/tools/tests/patch_merge.sh      # 12 patch capture/apply/merge/conflict cases
 vendor/xxhash/tests/check-lock.sh      # provenance hashes and feature assertions

@@ -24,8 +24,15 @@ ok $? "current compiler safe suite passes (unsafe module behavior)"
 
 cat > "$TMP/sync.c" <<'EOC'
 #include <stdint.h>
+typedef enum { SYNC_A = 0, SYNC_B = 1 } SyncMode;
 unsigned int mix(unsigned int x) {
     return (x << 5) | (x >> 27);
+}
+unsigned int pick(SyncMode m) {
+    return (unsigned int)m;
+}
+uint64_t high_sync(uint64_t x) {
+    return x + 0xFFFFFFFFFFFFFFFFULL + 0x8000000000000000ULL;
 }
 unsigned int probe(uint32_t x) {
     uint32_t a[3] = {2u, 4u, 8u};
@@ -41,13 +48,19 @@ unsigned int probe(uint32_t x) {
 }
 int main(void) { return (int)probe(3u); }
 EOC
-"$ZTR" "$TMP/sync.c" --entry mix --entry probe --module syncmod -o "$TMP/syncmod.zcr" > "$TMP/ztr.log" 2>&1
+"$ZTR" "$TMP/sync.c" --entry mix --entry pick --entry high_sync --entry probe \
+    --module syncmod -o "$TMP/syncmod.zcr" > "$TMP/ztr.log" 2>&1
 ok $? "translate sync sample (current mainline constructs)"
 grep -q "^unsafe module syncmod;$" "$TMP/syncmod.zcr"; ok $? "generated module uses unsafe module header"
 grep -q "udiv64(" "$TMP/syncmod.zcr" &&
     ! grep -q "ztr_" "$TMP/syncmod.zcr" &&
-    grep -q "\.trunc_" "$TMP/syncmod.zcr"
-ok $? "generated module uses native u64 builtins and explicit truncation without ztr_ names"
+    grep -q "\.trunc_" "$TMP/syncmod.zcr" &&
+    grep -q "pub const SYNC_B: u32 = 1;" "$TMP/syncmod.zcr" &&
+    grep -q "0xFFFFFFFFFFFFFFFFu64" "$TMP/syncmod.zcr" &&
+    grep -q "0x8000000000000000u64" "$TMP/syncmod.zcr" &&
+    ! grep -Fq "(-9223372036854775807 - 1)" "$TMP/syncmod.zcr" &&
+    ! grep -Eq "\(-[0-9]+\)\.trunc_u64\(\)" "$TMP/syncmod.zcr"
+ok $? "generated module uses native u64 builtins, typed constants/literals and explicit truncation without ztr_ names"
 if grep -q "^unsafe fn " "$TMP/syncmod.zcr"; then
     ok 1 "generated module does not repeat unsafe fn"
 else
@@ -59,9 +72,18 @@ use syncmod
 fn main() i64 {
     var m: i32 = 0;
     var p: i32 = 0;
-    unsafe { m = syncmod::mix(3).trunc_i32(); p = syncmod::probe(3).trunc_i32(); }
+    var h: u64 = 0;
+    var e: u32 = 0;
+    unsafe {
+        m = syncmod::mix(3).trunc_i32();
+        p = syncmod::probe(3).trunc_i32();
+        h = syncmod::high_sync(0);
+        e = syncmod::pick(syncmod::SYNC_B);
+    }
     if (m != 96) { return 1; }
     if (p != 99) { return 2; }
+    if (h != 0x7FFFFFFFFFFFFFFFu64) { return 3; }
+    if (e != 1u32) { return 4; }
     return 0;
 }
 EOZ
@@ -74,7 +96,8 @@ ok $? "current compiler builds generated module constructs under --safe"
 # and feature surface: a stale generated source that no longer compiles with
 # the current compiler is caught above, and the vendored library must be a
 # fresh conversion of the current translator (checked in vendor/xxhash/tests/run.sh).
-"$ZTR" "$TMP/sync.c" --entry mix --entry probe --module syncmod -o "$TMP/syncmod2.zcr" > "$TMP/ztr2.log" 2>&1 &&
+"$ZTR" "$TMP/sync.c" --entry mix --entry pick --entry high_sync --entry probe \
+    --module syncmod -o "$TMP/syncmod2.zcr" > "$TMP/ztr2.log" 2>&1 &&
     cmp -s "$TMP/syncmod.zcr" "$TMP/syncmod2.zcr"
 ok $? "converter output for the current compiler is deterministic"
 

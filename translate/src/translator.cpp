@@ -1077,15 +1077,33 @@ void Translator::emitStructsAndConsts(std::ostringstream& out) {
         for (const EnumConstantDecl* ec : pr.first->enumerators()) {
             auto it = enumConstNames.find(ec);
             if (it == enumConstNames.end()) continue;
-            llvm::APSInt val = ec->getInitVal();
-            std::string lit;
-            if (val.isSigned()) {
-                int64_t sv = val.getExtValue();
-                lit = emitBitPattern(static_cast<uint64_t>(sv));
+            QualType et = pr.first->getTypeForDecl()
+                ? QualType(pr.first->getTypeForDecl(), 0) : ec->getType();
+            IntInfo ei;
+            std::string zt = zincarIntType(et);
+            if (zt.empty()) {
+                intInfo(ec->getType(), ei);
+                zt = zincarIntType(ec->getType());
             } else {
-                lit = emitBitPattern(val.getZExtValue());
+                intInfo(et, ei);
             }
-            out << "pub const " << it->second << " = " << lit << ";\n";
+            if (zt.empty()) zt = "i64";
+            llvm::APSInt val = ec->getInitVal();
+            llvm::APInt bits = val.extOrTrunc(ei.bits ? ei.bits : 64);
+            std::string lit;
+            if (ei.isUnsigned) {
+                uint64_t raw = static_cast<uint64_t>(bits.getZExtValue());
+                if (ei.bits == 64 && raw > static_cast<uint64_t>(INT64_MAX))
+                    lit = std::to_string(raw) + "u64";
+                else
+                    lit = std::to_string(raw);
+            } else {
+                if (ei.bits < 64) bits = bits.sext(64);
+                int64_t sv = static_cast<int64_t>(bits.getZExtValue());
+                if (sv == INT64_MIN) lit = "-9223372036854775808i64";
+                else lit = std::to_string(sv);
+            }
+            out << "pub const " << it->second << ": " << zt << " = " << lit << ";\n";
         }
     }
     if (anyConst) out << "\n";
@@ -1126,9 +1144,10 @@ void Translator::emitStructsAndConsts(std::ostringstream& out) {
                 llvm::APInt v = er.Val.getInt().extOrTrunc(info.bits);
                 if (info.isUnsigned) v = v.zext(64); else v = v.sext(64);
                 uint64_t raw = static_cast<uint64_t>(v.getZExtValue());
-                lit = emitBitPattern(raw);
                 if (info.isUnsigned && info.bits == 64 && raw > static_cast<uint64_t>(INT64_MAX))
-                    lit = "(" + lit + ").trunc_u64()";
+                    lit = std::to_string(raw) + "u64";
+                else
+                    lit = emitBitPattern(raw);
             }
         } else {
             lit = "0";
