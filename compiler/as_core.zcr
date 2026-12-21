@@ -1493,7 +1493,7 @@ fn shift(g, mp, mn) {
     return 0;
 }
 
-// Register-only SSE2 scalar f64 forms. Keep XMM syntax scoped to these
+// Register-only SSE scalar f32/f64 forms. Keep XMM syntax scoped to these
 // instructions: the ordinary operand decoder must never accept it as a GP register.
 fn sse_xmm(p, n) {
     if (n < 4 || n > 5 || !same_ci(p, 3, "xmm", 3)) { return -1; }
@@ -1507,7 +1507,7 @@ fn sse_xmm(p, n) {
 
 // Prefix and opcode, with the mandatory prefix emitted before REX.
 fn sse_op(g, prefix, opcode, wide, reg, rm) {
-    b8(g, prefix);
+    if (prefix != 0) { b8(g, prefix); }
     rex(g, wide, (reg / 8) % 2, 0, (rm / 8) % 2);
     b8(g, 15); b8(g, opcode);
     modrm(g, 3, reg, rm);
@@ -1520,6 +1520,16 @@ fn sse_ins(g, mp, mn, opc) {
     let q = get64(OP_SLOT(g, 1));
     let n = get64(OP_SLOT(g, 0) + 8);
     let m = get64(OP_SLOT(g, 1) + 8);
+    if (opc == 0x100) {
+        let xd = sse_xmm(p, n);
+        let yd = sse_xmm(q, m);
+        let ad = reg32(p, n);
+        let bd = reg32(q, m);
+        if (xd >= 0 && bd >= 0) { return sse_op(g, 0x66, 0x6e, 0, xd, bd); }
+        if (ad >= 0 && yd >= 0) { return sse_op(g, 0x66, 0x7e, 0, yd, ad); }
+        a_fail2(G_LINE(g), mp, mn, " requires scalar register operands");
+        return 0;
+    }
     let x = sse_xmm(p, n);
     let y = sse_xmm(q, m);
     let a = reg64(p, n);
@@ -1531,6 +1541,22 @@ fn sse_ins(g, mp, mn, opc) {
         if (x >= 0 && b >= 0) { return sse_op(g, 0xf2, opc, 1, x, b); }
     } else if (opc == 0x2c) {
         if (a >= 0 && y >= 0) { return sse_op(g, 0xf2, opc, 1, a, y); }
+    } else if (opc >= 0x101 && opc <= 0x105) {
+        if (x >= 0 && y >= 0) {
+            if (opc == 0x101) { return sse_op(g, 0xf3, 0x58, 0, x, y); }
+            if (opc == 0x102) { return sse_op(g, 0xf3, 0x5c, 0, x, y); }
+            if (opc == 0x103) { return sse_op(g, 0xf3, 0x59, 0, x, y); }
+            if (opc == 0x104) { return sse_op(g, 0xf3, 0x5e, 0, x, y); }
+            return sse_op(g, 0, 0x2e, 0, x, y);
+        }
+    } else if (opc == 0x106) {
+        if (x >= 0 && b >= 0) { return sse_op(g, 0xf3, 0x2a, 1, x, b); }
+    } else if (opc == 0x107) {
+        if (a >= 0 && y >= 0) { return sse_op(g, 0xf3, 0x2c, 1, a, y); }
+    } else if (opc == 0x108) {
+        if (x >= 0 && y >= 0) { return sse_op(g, 0xf3, 0x5a, 0, x, y); }
+    } else if (opc == 0x109) {
+        if (x >= 0 && y >= 0) { return sse_op(g, 0xf2, 0x5a, 0, x, y); }
     } else if (x >= 0 && y >= 0) {
         return sse_op(g, as_b2(opc == 0x2e, 0x66, 0xf2), opc, 0, x, y);
     }
@@ -1547,6 +1573,16 @@ fn sse_mnemonic(mp, mn) {
     if (same_ci(mp, mn, "ucomisd", 7)) { return 0x2e; }
     if (same_ci(mp, mn, "cvtsi2sd", 8)) { return 0x2a; }
     if (same_ci(mp, mn, "cvttsd2si", 9)) { return 0x2c; }
+    if (same_ci(mp, mn, "movd", 4)) { return 0x100; }
+    if (same_ci(mp, mn, "addss", 5)) { return 0x101; }
+    if (same_ci(mp, mn, "subss", 5)) { return 0x102; }
+    if (same_ci(mp, mn, "mulss", 5)) { return 0x103; }
+    if (same_ci(mp, mn, "divss", 5)) { return 0x104; }
+    if (same_ci(mp, mn, "ucomiss", 7)) { return 0x105; }
+    if (same_ci(mp, mn, "cvtsi2ss", 8)) { return 0x106; }
+    if (same_ci(mp, mn, "cvttss2si", 9)) { return 0x107; }
+    if (same_ci(mp, mn, "cvtss2sd", 8)) { return 0x108; }
+    if (same_ci(mp, mn, "cvtsd2ss", 8)) { return 0x109; }
     return -1;
 }
 

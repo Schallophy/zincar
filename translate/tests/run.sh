@@ -27,7 +27,16 @@ for src in "$ROOT/translate/tests/cases"/*.c; do
         echo "FAIL $name: conversion failed"; cat "$dir/ztr.log"; fail=$((fail+1)); continue
     fi
     if grep -Fq 'ztr_' "$dir/tmod.zcr"; then
-        echo "FAIL $name: generated source contains a ztr_ artifact name"; fail=$((fail+1)); continue
+        invented=""
+        for ident in $(grep -oE 'ztr_[A-Za-z0-9_]*' "$dir/tmod.zcr" | sort -u); do
+            if ! grep -Fqw "$ident" "$src"; then
+                invented=$ident
+                break
+            fi
+        done
+        if [ -n "$invented" ]; then
+            echo "FAIL $name: generated source contains translator-invented $invented"; fail=$((fail+1)); continue
+        fi
     fi
     cat > "$dir/root.zcr" <<'EOR'
 use tmod
@@ -140,6 +149,21 @@ if "$ZTR" "$ROOT/translate/tests/cases/for_preserve.c" --entry main --module loo
 else
     echo "FAIL native for and fallback source"; cat "$TMP/for-source.log"
     [ ! -f "$TMP/for-source.zcr" ] || cat "$TMP/for-source.zcr"
+    fail=$((fail+1))
+fi
+
+# C source identifiers beginning with ztr_ are preserved verbatim.
+if "$ZTR" "$ROOT/translate/tests/cases/source_names.c" --entry main --module source_names \
+        -o "$TMP/source-names.zcr" >"$TMP/source-names.log" 2>&1 &&
+   grep -Fq 'ztr_base' "$TMP/source-names.zcr" &&
+   grep -Fq 'ztr_add' "$TMP/source-names.zcr" &&
+   grep -Fq 'ztr_local' "$TMP/source-names.zcr" &&
+   grep -Fq 'ztr_sum' "$TMP/source-names.zcr" &&
+   ! grep -Eq 'ztr_base_c|ztr_add_c|ztr_local_v|ztr_sum_v' "$TMP/source-names.zcr"; then
+    echo "PASS source names starting with ztr_ are preserved"; pass=$((pass+1))
+else
+    echo "FAIL source names starting with ztr_ are preserved"; cat "$TMP/source-names.log"
+    [ ! -f "$TMP/source-names.zcr" ] || cat "$TMP/source-names.zcr"
     fail=$((fail+1))
 fi
 

@@ -521,8 +521,35 @@ fn e_f64(g, op) {
     return 0;
 }
 
+fn e_f32(g, op) {
+    if (op == 54) { bo(g, "    cvtsi2ss xmm0, rax\n    movd eax, xmm0\n"); return 0; }
+    if (op == 55) { bo(g, "    movd xmm0, eax\n    cvttss2si rax, xmm0\n"); return 0; }
+    if (op == 56) { bo(g, "    movq xmm0, rax\n    cvtsd2ss xmm0, xmm0\n    movd eax, xmm0\n"); return 0; }
+    if (op == 57) { bo(g, "    movd xmm0, eax\n    cvtss2sd xmm0, xmm0\n    movq rax, xmm0\n"); return 0; }
+    bo(g, "    movd xmm0, eax\n    movd xmm1, ecx\n");
+    if (op < IR_F32_CMP) {
+        bo_beg(g);
+        bo(g, op_text(op) + 4); bo(g, "ss");
+        bo(g, " xmm0, xmm1\n    movd eax, xmm0\n");
+    } else {
+        bo(g, "    ucomiss xmm0, xmm1\n    set");
+        if (op == 48) { bo(g, "b"); }
+        else if (op == 49) { bo(g, "be"); }
+        else if (op == 50) { bo(g, "a"); }
+        else if (op == 51) { bo(g, "ae"); }
+        else if (op == 52) { bo(g, "e"); }
+        else { bo(g, "ne"); }
+        bo(g, " al\n");
+        if (op == 53) { bo(g, "    setp cl\n    or al, cl\n"); }
+        else { bo(g, "    setnp cl\n    and al, cl\n"); }
+        bo(g, "    movzx rax, al\n");
+    }
+    return 0;
+}
+
 fn e_binop(g, op) {
     if (ir_f64(op)) { return e_f64(g, op); }
+    if (ir_f32(op)) { return e_f32(g, op); }
     if (op == 1) {
         bol(g, "add rax, rcx");
     } else if (op == 2) {
@@ -2108,6 +2135,9 @@ fn be_check(h, guard) {
             // limit on the count. The syscall instruction reads 6 registers; the kernel never reads the user stack -- a hard fact of the ABI.
             if (ik(x) == 3 && ir_f64(i_f1(x)) && !ordinary_f64(h)) {
                 be_fail("ordinary f64 IR requires standalone Linux, macOS arm64 or Windows native");
+            }
+            if (ik(x) == 3 && ir_f32(i_f1(x)) && !ordinary_f32(h)) {
+                be_fail("ordinary f32 IR requires standalone Linux, macOS arm64 or Windows native");
             }
             if (guard && ik(x) == 9 && fn_find(h, i_f1(x)) == 0) {
                 be_fail("--stack-guard requires a resolved module-native direct call");

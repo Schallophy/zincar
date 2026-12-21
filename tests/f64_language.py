@@ -1,14 +1,49 @@
-"""First ordinary scalar f64 slice: actual native and LLVM driver entry points."""
+"""First ordinary scalar f64/f32 slices: actual native and LLVM driver entry points."""
 from pathlib import Path
+import platform
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "bin/zincar"
+F32_TYPED = ROOT / "tests/fixtures/f32/typed.zcr"
+F32_TRAPS = tuple(ROOT / "tests/fixtures/f32" / name for name in (
+    "trap_nan.zcr", "trap_pos_overflow.zcr", "trap_neg_overflow.zcr", "trap_inf.zcr"))
 
 
 def run(*args):
     return subprocess.run(args, cwd=ROOT, capture_output=True, timeout=120)
+
+
+def host_target():
+    system = platform.system()
+    machine = platform.machine().lower()
+    return {
+        ("Linux", "x86_64"): "linux-x86_64",
+        ("Darwin", "arm64"): "macos-aarch64",
+        ("Darwin", "x86_64"): "macos-x86_64",
+        ("Windows", "amd64"): "windows-x86_64",
+        ("Windows", "x86_64"): "windows-x86_64",
+    }.get((system, machine), "")
+
+
+def emit_ir(source, target, opt):
+    names = [".build/test/zincar1"]
+    if target == "macos-aarch64":
+        names.append(".build/zincar1.aarch64")
+    elif target == "macos-x86_64":
+        names.append(".build/zincar1.macos")
+    else:
+        names.append(".build/zincar1")
+    compiler = next((ROOT / name for name in names if (ROOT / name).is_file()), None)
+    assert compiler is not None, ("missing native compiler for IR emission", names)
+    args = [str(compiler), str(source), "--emit=ir", "--target=" + target, "--safe"]
+    if opt:
+        args.append("--opt")
+    p = run(*args)
+    assert p.returncode == 0 and not p.stderr, (args, p)
+    return p.stdout
 
 
 with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
@@ -74,4 +109,100 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
         for backend in ("native", "llvm"):
             p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
             assert p.returncode and not p.stdout and b"ordinary f64 requires standalone" in p.stderr, p
-print("Standalone f64 type checks, runtime scalar loop and IEEE edge cases PASS")
+
+    # Ordinary binary32: native and LLVM, default/--opt, checked and raw modes.
+    for backend in ("native", "llvm"):
+        for opt_index, opt in enumerate(([], ["--opt"])):
+            for mode_index, mode in enumerate(([], ["--safe"], ["--raw"])):
+                built = work / f"f32-{backend}-{opt_index}-{mode_index}"
+                args = [DRIVER, "build", *mode, f"--backend={backend}", *opt,
+                        "-o", built, F32_TYPED]
+                p = run(*args)
+                assert p.returncode == 0, (args, p)
+                p = run(built)
+                assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (args, p)
+
+    # Compiler-emitted IR through the reference interpreter, default and --opt.
+    target = host_target()
+    if target in ("linux-x86_64", "macos-aarch64"):
+        for opt in (False, True):
+            ir = work / ("f32-ir-" + ("opt" if opt else "default") + ".ir")
+            ir.write_bytes(emit_ir(F32_TYPED, target, opt))
+            p = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "ir/interp.py"), str(ir)],
+                               cwd=ROOT, capture_output=True, timeout=120)
+            assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (opt, p)
+
+    # i64_from_f32 traps are identical across native/LLVM (default, --opt) and IR.
+    for trap in F32_TRAPS:
+        for backend in ("native", "llvm"):
+            for opt_index, opt in enumerate(([], ["--opt"])):
+                built = work / f"{trap.stem}-{backend}-{opt_index}"
+                p = run(DRIVER, "build", "--safe", f"--backend={backend}", *opt,
+                        "-o", built, trap)
+                assert p.returncode == 0, (trap, backend, opt, p)
+                p = run(built)
+                assert p.returncode == 1 and b"i64_from_f32 out of range" in p.stderr, (trap, p)
+        if target in ("linux-x86_64", "macos-aarch64"):
+            ir = work / (trap.stem + ".ir")
+            ir.write_bytes(emit_ir(trap, target, False))
+            p = subprocess.run([sys.executable, "-I", "-B", str(ROOT / "ir/interp.py"), str(ir)],
+                               cwd=ROOT, capture_output=True, timeout=120)
+            assert p.returncode == 1 and b"i64_from_f32 out of range" in p.stderr, (trap, p)
+
+    # Strict scalar conversion diagnostics and separator rules.
+    for source, message in (
+        ("fn main() i64{let x:f32=1;return 0;}", b"expected f32; use an explicit conversion"),
+        ("fn main() i64{let x:i64=f32_from_i64(1);return x;}", b"f32 value needs a typed destination"),
+        ("fn main() i64{let x=f32_from_i64(1);if(x){return 1;}return 0;}", b"f32 value needs a typed destination"),
+        ("fn main() i64{let x:f32=f32_from_i64(1)+2;return 0;}", b"expected f32; use an explicit conversion"),
+        ("fn f(x:f32) f32{return x;} fn main() i64{f(1);return 0;}", b"expected f32; use an explicit conversion"),
+        ("fn f(x:f32) f64{return x;} fn main() i64{return 0;}", b"expected f64; use an explicit conversion"),
+        ("fn main() i64{if (f32_from_i64(1) == f64_from_i64(1)) { return 1; } return 0;}",
+         b"mixing f32 and f64 requires an explicit conversion"),
+        ("fn main() i64{let x=f32_from_bits(1);return 0;}", b"wrong integer type for f32 conversion"),
+        ("fn main() i64{let u:u32=1;let x=f32_from_i64(u);return 0;}", b"wrong integer type for f32 conversion"),
+        ("fn main() i64{let x=f32_from_f64(f32_from_i64(1));return 0;}", b"wrong float type for f32 conversion"),
+        ("fn main() i64{let x=f64_from_f32(f64_from_i64(1));return 0;}", b"wrong float type for f64 conversion"),
+        ("fn f(x:f32) f32{if(x==f32_from_i64(1)){return x;}} fn main() i64{return 0;}",
+         b"f32 function may not fall through"),
+        ("fn f() f32 { return; } fn main() i64{return 0;}", b"missing f32 return value"),
+        ("fn main() f32{return f32_from_i64(1);}", b"main cannot return f32"),
+        ("fn main(x:f32) i64{return 0;}", b"main cannot take f32"),
+        ("var g:f32=0; fn main() i64{return 0;}", b"f32 globals are not supported"),
+        ("struct S{x:f32} fn main() i64{return 0;}", b"f32 fields are not supported"),
+        ("enum E { V(f32) } fn main() i64{return 0;}", b"f32 payloads are not supported"),
+        ("fn main() i64{let a:[2]f32=[];return 0;}", b"Unknown type f32"),
+        ("fn main() i64{let p:*f32=0;return 0;}", b"Unknown type f32"),
+        ("fn main() i64{let p:[]f32=0;return 0;}", b"Unknown type f32"),
+        ("fn id<T>(x:T) T{return x;} fn main() i64{let x=id(f32_from_i64(1));return 0;}",
+         b"requires a known scalar argument"),
+        ("fn main() i64{var a=f32_from_i64(1);let b=f64_from_i64(2);a=b;return 0;}",
+         b"expected f32; use an explicit conversion"),
+        ("fn delay(x:i64) i64{return x;} fn f() f32 { defer delay(1); return f32_from_i64(1); } fn main() i64{return 0;}",
+         b"defer with f32 return is not supported"),
+    ):
+        path.write_text(source)
+        p = run(DRIVER, "check", path)
+        assert p.returncode != 0 and not p.stdout and message in p.stderr, (source, p)
+    for intrinsic in ("f32_from_bits", "f32_to_bits", "f32_from_i64", "i64_from_f32",
+                      "f32_from_f64", "f64_from_f32"):
+        path.write_text(f"fn {intrinsic}(n:i64) i64{{return n;}} fn main() i64{{return 0;}}")
+        p = run(DRIVER, "check", path)
+        assert p.returncode != 0 and not p.stdout and b"is a built-in function" in p.stderr, p
+    path.write_text('use std.io\nfn main() i64 { let x = f32_from_i64(1); return io::println(f"{x}"); }\n')
+    p = run(DRIVER, "check", path)
+    assert p.returncode != 0 and not p.stdout and b"f-string cannot format type f32" in p.stderr, p
+    assert b", f32)" not in p.stderr, p
+
+    path.write_text("fn main() i64{return i64_from_f32(f32_from_i64(40));}")
+    for target in ("macos-x86_64",):
+        p = run(DRIVER, "check", path, f"--target={target}")
+        assert p.returncode != 0 and b"ordinary f32" in p.stderr, p
+    p = run(DRIVER, "build", path, "--backend=llvm", "--target=windows-x86_64", "-o", exe)
+    assert p.returncode and b"LLVM backend supports only" in p.stderr, p
+    path.write_text('export "C" fn value() i64 { return i64_from_f32(f32_from_i64(42)); }')
+    for target in ("linux-x86_64", "macos-aarch64", "windows-x86_64"):
+        for backend in ("native", "llvm"):
+            p = run(DRIVER, "emit-c-abi", path, f"--target={target}", f"--backend={backend}")
+            assert p.returncode and not p.stdout and b"ordinary f32 requires standalone" in p.stderr, p
+print("Standalone f64/f32 type checks, runtime scalar loop and IEEE edge cases PASS")

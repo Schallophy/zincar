@@ -1,0 +1,139 @@
+// Ordinary scalar binary32 slice: locals, inference, parameters, returns,
+// IEEE arithmetic boundaries, comparisons, and explicit conversions.
+var f32_rounds: i64 = 4;
+
+fn ubits(v: i64) u32 {
+    return v.trunc_u32();
+}
+
+fn add(x: f32, y: f32) f32 {
+    return x + y;
+}
+
+fn mul(x: f32, y: f32) f32 {
+    return x * y;
+}
+
+fn neg(x: f32) f32 {
+    return -x;
+}
+
+fn select(c: i64) f32 {
+    switch (c) {
+        case 1 { return f32_from_i64(1); }
+        default { return f32_from_i64(2); }
+    }
+}
+
+fn main() i64 {
+    let zero = f32_from_i64(0);
+    let one = f32_from_i64(1);
+    let half = f32_from_bits(ubits(0x3f000000));
+    let quarter = f32_from_bits(ubits(0x3e800000));
+    let max_finite = f32_from_bits(ubits(0x7f7fffff));
+    let inf = f32_from_bits(ubits(0x7f800000));
+    let ninf = f32_from_bits(ubits(0xff800000));
+
+    // Inference, locals, parameters, returns, and runtime loop arithmetic.
+    let inferred = add(half, half);
+    if (f32_to_bits(inferred) != ubits(0x3f800000)) { return 1; }
+    var acc = f32_from_bits(ubits(0x3fc00000));
+    var i = 0;
+    while (i < f32_rounds) {
+        acc = add(acc, quarter);
+        i = i + 1;
+    }
+    if (f32_to_bits(acc) != ubits(0x40200000)) { return 2; }
+    if (sizeof(f32) != 4) { return 3; }
+    if (i64_from_f32(select(1)) != 1 || i64_from_f32(select(9)) != 2) { return 4; }
+
+    // Normal arithmetic, division, and unary minus.
+    if (f32_to_bits(f32_from_i64(1) + f32_from_i64(2)) != ubits(0x40400000)) { return 5; }
+    if (f32_to_bits(f32_from_bits(ubits(0x40f00000)) - f32_from_bits(ubits(0x40200000))) != ubits(0x40a00000)) { return 6; }
+    if (f32_to_bits(mul(f32_from_bits(ubits(0x40800000)), half)) != ubits(0x40000000)) { return 7; }
+    if (f32_to_bits(f32_from_bits(ubits(0x40f00000)) / f32_from_bits(ubits(0x40200000))) != ubits(0x40400000)) { return 8; }
+    if (f32_to_bits(neg(one)) != ubits(0xbf800000)) { return 9; }
+
+    // Signed zero and infinities.
+    let nz = neg(zero);
+    if (f32_to_bits(nz) != ubits(0x80000000)) { return 10; }
+    if (nz != zero || !(nz == zero)) { return 11; }
+    if (f32_to_bits(zero + nz) != ubits(0)) { return 12; }
+    if (f32_to_bits(nz + nz) != ubits(0x80000000)) { return 13; }
+    if (f32_to_bits(zero * f32_from_i64(-1)) != ubits(0x80000000)) { return 14; }
+    if (f32_to_bits(one / zero) != ubits(0x7f800000)) { return 15; }
+    if (f32_to_bits(neg(one) / zero) != ubits(0xff800000)) { return 16; }
+    if (f32_to_bits(one / nz) != ubits(0xff800000)) { return 17; }
+    if (!(inf > max_finite) || inf < inf || !(inf >= inf) || !(ninf < max_finite)) { return 18; }
+
+    // Gradual underflow, subnormal rounding, and overflow.
+    let tiny = f32_from_bits(ubits(1));
+    if (f32_to_bits(tiny + tiny) != ubits(2)) { return 19; }
+    if (f32_to_bits(f32_from_bits(ubits(0x007fffff)) + tiny) != ubits(0x00800000)) { return 20; }
+    if (f32_to_bits(mul(tiny, half)) != ubits(0)) { return 21; }
+    if (f32_to_bits(mul(f32_from_bits(ubits(0x80000001)), half)) != ubits(0x80000000)) { return 22; }
+    if (f32_to_bits(max_finite + max_finite) != ubits(0x7f800000)) { return 23; }
+    if (f32_to_bits(mul(max_finite, f32_from_i64(2))) != ubits(0x7f800000)) { return 24; }
+
+    // Ties-to-even in arithmetic and no fused multiply-add contraction.
+    let half_ulp_up = f32_from_bits(ubits(0x33800000));
+    if (f32_to_bits(one + half_ulp_up) != ubits(0x3f800000)) { return 25; }
+    if (f32_to_bits(f32_from_bits(ubits(0x3f800001)) + half_ulp_up) != ubits(0x3f800002)) { return 26; }
+    let a = f32_from_bits(ubits(0x3f800400));
+    let b = f32_from_bits(ubits(0x3f7ff800));
+    if (f32_to_bits(mul(a, b) - one) != ubits(0)) { return 27; }
+
+    // NaN comparisons and unary sign-bit toggle preserve the payload bits.
+    let nan = f32_from_bits(ubits(0x7fc12345));
+    if (!(nan != nan) || nan == nan || nan < one || nan <= one || one > nan || one >= nan) { return 28; }
+    if (f32_to_bits(neg(nan)) != ubits(0xffc12345)) { return 29; }
+    let qnan = zero / zero;
+    if (!(qnan != qnan) || f32_to_bits(inf + ninf) == f32_to_bits(inf) || !(inf + ninf != inf + ninf)) { return 30; }
+
+    // Exact bit reinterprets.
+    let patterns: [8]u32 = [ubits(0), ubits(0x80000000), ubits(0x7fc12345),
+                            ubits(0xffc12345), ubits(0x7f800000), ubits(0xff800000),
+                            ubits(1), ubits(0x7f7fffff)];
+    var p = 0;
+    while (p < 8) {
+        if (f32_to_bits(f32_from_bits(patterns[p])) != patterns[p]) { return 31; }
+        p = p + 1;
+    }
+
+    // i64 <-> f32 rounds to nearest-even and truncates toward zero.
+    if (f32_to_bits(f32_from_i64(16777217)) != ubits(0x4b800000)) { return 32; }
+    if (f32_to_bits(f32_from_i64(16777219)) != ubits(0x4b800002)) { return 33; }
+    if (f32_to_bits(f32_from_i64(-16777217)) != ubits(0xcb800000)) { return 34; }
+    if (f32_to_bits(f32_from_i64(-9223372036854775807 - 1)) != ubits(0xdf000000)) { return 35; }
+    if (f32_to_bits(f32_from_i64(9223372036854775807)) != ubits(0x5f000000)) { return 36; }
+    if (i64_from_f32(f32_from_bits(ubits(0x3fe00000))) != 1) { return 37; }
+    if (i64_from_f32(f32_from_bits(ubits(0xbfe00000))) != -1) { return 38; }
+    if (i64_from_f32(f32_from_bits(ubits(0xbf000000))) != 0) { return 39; }
+    if (i64_from_f32(nz) != 0) { return 40; }
+    if (i64_from_f32(f32_from_bits(ubits(0xdf000000))) != -9223372036854775807 - 1) { return 41; }
+    if (i64_from_f32(f32_from_bits(ubits(0x5effffff))) != 9223371487098961920) { return 42; }
+
+    // f32 <-> f64 widening is exact; narrowing rounds once and handles specials.
+    if (f32_to_bits(f32_from_f64(f64_from_bits(ubits64(0x3fb999999999999a)))) != ubits(0x3dcccccd)) { return 43; }
+    if (f32_to_bits(f32_from_f64(f64_from_bits(ubits64(0x3ff0000000000000)))) != ubits(0x3f800000)) { return 44; }
+    if (f32_to_bits(f32_from_f64(f64_from_bits(ubits64(0x3e70000000000000)))) != ubits(0x33800000)) { return 45; }
+    if (f32_to_bits(f32_from_f64(f64_from_bits(ubits64(0x36a0000000000000)))) != ubits(1)) { return 46; }
+    if (f32_to_bits(f32_from_f64(f64_from_bits(ubits64(0x3690000000000000)))) != ubits(0)) { return 47; }
+    if (f32_to_bits(f32_from_f64(f64_from_bits(ubits64(0x47effffff0000000)))) != ubits(0x7f800000)) { return 48; }
+    if (f32_to_bits(f32_from_f64(f64_from_bits(ubits64(0x7fefffffffffffff)))) != ubits(0x7f800000)) { return 49; }
+    if (f64_to_bits(f64_from_f32(tiny)) != ubits64(0x36a0000000000000)) { return 50; }
+    if (f64_to_bits(f64_from_f32(max_finite)) != ubits64(0x47efffffe0000000)) { return 51; }
+    let sign64: u64 = (1 << 63).trunc_u64();
+    if (f64_to_bits(f64_from_f32(nz)) != sign64) { return 52; }
+    if (f64_to_bits(f64_from_f32(inf)) != ubits64(0x7ff0000000000000)) { return 53; }
+    let dnan = f32_from_f64(f64_from_bits(ubits64(0x7ff8000000000000)));
+    if (!(dnan != dnan)) { return 54; }
+    let f64nan_round = f32_from_f64(f64_from_f32(nan));
+    if (!(f64nan_round != f64nan_round)) { return 55; }
+
+    return 42;
+}
+
+fn ubits64(v: i64) u64 {
+    return v.trunc_u64();
+}

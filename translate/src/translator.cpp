@@ -55,18 +55,9 @@ static std::string trimCopy(const std::string& s) {
     return s.substr(a, b - a);
 }
 
-// Generated source carries no translator-specific identifier prefix. Even a
-// C spelling containing the historical artifact prefix is renamed before it
-// reaches emitted module source.
-static std::string cleanGeneratedName(const std::string& s) {
-    std::string t = s;
-    size_t pos = 0;
-    while ((pos = t.find("ztr_", pos)) != std::string::npos) {
-        t.replace(pos, 4, "c_");
-        pos += 2;
-    }
-    return t;
-}
+// Translator-emitted helpers and temporaries use natural names below and never
+// introduce the historical ztr_ prefix. C source identifiers are preserved as
+// written, including any source name that starts with ztr_.
 
 class ReachVisitor : public RecursiveASTVisitor<ReachVisitor> {
 public:
@@ -686,7 +677,7 @@ void Translator::assignNames() {
                std::make_tuple(b.file, b.line, b.col, b.kind, b.orig);
     });
     auto uniqueName = [&](const std::string& orig) -> std::string {
-        std::string base = cleanGeneratedName(orig.empty() ? "anon" : orig);
+        std::string base = orig.empty() ? "anon" : orig;
         for (char& ch : base) if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_')) ch = '_';
         if (std::isdigit(static_cast<unsigned char>(base[0]))) base = "_" + base;
         auto taken = [&](const std::string& n) {
@@ -714,7 +705,7 @@ void Translator::assignNames() {
         if (!def) continue;
         std::set<std::string> used;
         for (const FieldDecl* fd : def->fields()) {
-            std::string base = cleanGeneratedName(fd->getName().str());
+            std::string base = fd->getName().str();
             if (base.empty()) base = "field";
             auto taken = [&](const std::string& n) { return reserved.count(n) || used.count(n); };
             std::string name = base;
@@ -728,7 +719,7 @@ void Translator::assignNames() {
 }
 
 std::string Translator::sanitizeLocal(const std::string& name) {
-    std::string base = cleanGeneratedName(name.empty() ? "v" : name);
+    std::string base = name.empty() ? "v" : name;
     for (char& ch : base) if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_')) ch = '_';
     if (std::isdigit(static_cast<unsigned char>(base[0]))) base = "_" + base;
     auto taken = [&](const std::string& n) {

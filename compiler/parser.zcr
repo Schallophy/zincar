@@ -739,6 +739,10 @@ fn parse_type(p) {
         w_tok(p);
         perr_end();
     }
+    if (!depth && tk_is_text(t, "f32") && !type_base_here(p, t)) {
+        adv(p);
+        return LANG_F32;
+    }
     if (!depth && tk_is_text(t, "f64") && !type_base_here(p, t)) {
         adv(p);
         return LANG_F64;
@@ -2089,6 +2093,7 @@ fn parse_gvar(p) {
         adv(p);
         tcode = parse_type(p);
         if (tcode == LANG_F64) { param_error(p, nt, "f64 globals are not supported"); }
+        if (tcode == LANG_F32) { param_error(p, nt, "f32 globals are not supported"); }
     }
     need_op(p, "=", "(global variables must be initialized)");
     let v = parse_expr(p);
@@ -2137,6 +2142,7 @@ fn parse_struct(p) {
         need_op(p, ":", "(field type)");
         let tc = parse_type(p);
         if (tc == LANG_F64) { param_error(p, ft, "f64 fields are not supported"); }
+        if (tc == LANG_F32) { param_error(p, ft, "f32 fields are not supported"); }
         no_enum(p, ft, tc);
         if (is_record(tc)) {
             let child = tc >> 8;
@@ -2196,6 +2202,7 @@ fn enum_fields(p, v, b1, b2) {
             } else {
                 c = parse_type(p);
                 if (c == LANG_F64) { enum_error(p, at, "f64 payloads are not supported"); }
+                if (c == LANG_F32) { enum_error(p, at, "f32 payloads are not supported"); }
                 if (b1 && !enum_scalar(c)) { enum_error(p, at, "generic enum payload must be scalar"); }
             }
             // Pointers occupy one word, as do bare integers and str.
@@ -2386,6 +2393,8 @@ fn type_name_of(b) {
     if (b == 7) { return "u32"; }
     if (b == 8) { return "u64"; }
     if (b == 9) { return "bool"; }
+    if (b == LANG_F32) { return "f32"; }
+    if (b == LANG_F64) { return "f64"; }
     if (b == TYPE_PARAM) { return "T"; }
     if (b == 13) { return "E"; }
     if (b == ENUM_TEXT_ARG) { return "Text"; }
@@ -2398,6 +2407,7 @@ fn dump_type(p, code) {
     if (code == OWNED_TEXT_RESULT) { ob(p, "Text"); return 0; }
     if (code == OWNED_BYTES_RESULT) { ob(p, "owned_bytes"); return 0; }
     if (code == LANG_F64) { ob(p, "f64"); return 0; }
+    if (code == LANG_F32) { ob(p, "f32"); return 0; }
     if (is_named(code)) {
         var depth = (code >> 4) & 15;
         while (depth > 0) { ob(p, "*"); depth = depth - 1; }
