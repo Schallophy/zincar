@@ -112,9 +112,11 @@ Key implementation points:
   to Zincar's implicit conversion rules. No conversion helper functions are
   emitted. Unsigned 64-bit logical right shift and unsigned 64-bit `/`/`%`
   emit the native safe builtins `ushr64`, `udiv64` and `urem64` (lowered to the
-  `u64.ushr`/`u64.udiv`/`u64.urem` IR Binops). Generated source contains no
-  `ztr_` helper or temporary names; locals use natural collision-safe names
-  (`tmp0`, `base1`, `idx2`, `loadp0`, ...).
+  `u64.ushr`/`u64.udiv`/`u64.urem` IR Binops). Translator-generated helpers
+  and temporaries use natural collision-safe names (`tmp0`, `base1`, `idx2`,
+  `loadp0`, ...) and never introduce a `ztr_` prefix. C source identifiers are
+  preserved as written, including names that begin with `ztr_`, unless a
+  collision or a Zincar keyword/builtin requires a deterministic suffix.
 - **Evaluation order and side effects.** Clang's sequenced AST is lowered to
   temporaries so side effects stay in C order, including compound assignment,
   `++`/`--` and pointer updates.
