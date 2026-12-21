@@ -112,7 +112,7 @@ fn main(hp, sp) i64 {
     let bin = alloc(1024);
     tst_path(bin, scratch, "x.bin");
 
-    let source = "fn f(base, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + base * base;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 { return f(3, 10); }\n";
+    let source = "fn f(base, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + base * base;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 {\n    let v: *i64 = alloc(16);\n    v[0] = 3;\n    v[1] = 10;\n    return f(v[0], v[1]);\n}\n";
     if (tst_write_str(src, source, env) != 0) {
         tst_bad(st, "cannot write the fixture");
         return tst_summary(st, "S14");
@@ -262,7 +262,7 @@ fn main(hp, sp) i64 {
 
     // Reuse a duplicate pure invariant in the preheader, rather than hoisting
     // two multiplies. Keep a no-LICM comparison to isolate the optimization.
-    let dup_src = "fn f(a, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + a * a + a * a;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 { return f(3, 10); }\n";
+    let dup_src = "fn f(a, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + a * a + a * a;\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 {\n    let v: *i64 = alloc(16);\n    v[0] = 3;\n    v[1] = 10;\n    return f(v[0], v[1]);\n}\n";
     if (tst_write_str(src, dup_src, env) != 0) {
         tst_bad(st, "cannot write duplicate invariant fixture");
         return tst_summary(st, "S14");
@@ -313,6 +313,41 @@ fn main(hp, sp) i64 {
         tst_ok(st, "trap-capable u64.udiv/urem stay in the loop body");
     } else {
         tst_bad(st, "trap-capable u64.udiv/urem were hoisted out of the loop");
+    }
+
+    // A loop body can extend past a direct back edge (an inner loop/latch after it);
+    // a value defined there is loop-carried and must not be hoisted as invariant.
+    tst_out("[4/4] Loop bodies extending past a conditional back edge stay conservative\n");
+    let car_src = "fn f(p: *i64) i64 {\n    var pos = 0;\n    var used = 0;\n    var total = 0;\n    while (1) {\n        if (pos == p[0]) {\n            if (used != 0) { total = total + used; }\n            return total;\n        }\n        while (pos < p[0]) {\n            used = used + 1;\n            pos = pos + 1;\n        }\n    }\n    return 0;\n}\nfn main() i64 {\n    let v: *i64 = alloc(8);\n    v[0] = 4;\n    return f(v);\n}\n";
+    if (tst_write_str(src, car_src, env) != 0) {
+        tst_bad(st, "cannot write the extended-loop fixture");
+        return tst_summary(st, "S14");
+    }
+    put64(av + 0, z1);
+    put64(av + 8, src);
+    put64(av + 16, "--opt");
+    put64(av + 24, tflag);
+    put64(av + 32, 0);
+    r = tst_capture(av, env, casbuf, IR_CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(cas, casbuf, tst_len(r), env) != 0) {
+        tst_bad(st, "extended-loop fixture compile failed");
+    } else {
+        put64(aav + 0, zas);
+        put64(aav + 8, cas);
+        put64(aav + 16, tflag);
+        put64(aav + 24, 0);
+        r = tst_capture(aav, env, binbuf, IR_CAP - 1);
+        if (tst_code(r) != 0 || tst_write_n(bin, binbuf, tst_len(r), env) != 0 || tst_chmod_x(bin) != 0) {
+            tst_bad(st, "extended-loop fixture assemble failed");
+        } else {
+            put64(rav + 0, bin);
+            put64(rav + 8, 0);
+            if (tst_run_quiet(rav, env) == 4) {
+                tst_ok(st, "loop-carried value defined after a conditional back edge stays in the loop");
+            } else {
+                tst_bad(st, "loop-carried value was hoisted past its loop-body definition");
+            }
+        }
     }
 
     tst_rm(src);

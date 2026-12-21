@@ -15,13 +15,11 @@
 // Bounds: all tables are fixed-size. A function outside the block/instruction budget is
 // left untouched (the optimizer must never make a compilable program fail).
 include "ir.zcr";
-
-const CFG_MAX_BLOCKS = 2048;
-const CFG_BLOCK_BYTES = 96;
-const CFG_HASH_SLOTS = 4096;
-const CFG_MAP_MAX = 256;
-const CFG_ROUNDS = 96;
-
+const CFG_MAX_BLOCKS=2048;
+const CFG_BLOCK_BYTES=96;
+const CFG_HASH_SLOTS=4096;
+const CFG_MAP_MAX=256;
+const CFG_ROUNDS=96;
 // Block record (96 bytes):
 //   +0  first instruction
 //   +8  terminator (Jump/Branch/Ret)
@@ -35,1003 +33,955 @@ const CFG_ROUNDS = 96;
 //   +72 scratch
 //   +80 scratch
 //   +88 scratch
-
-
 // State offsets:
 //   +0 def, +8 val, +16 hash, +24 blocks, +32 stack
 //   +40 nb, +48 ep, +56 hep, +64 map, +72 tmp
 //   +80 tmp2, +88 mapn, +96 vis, +104 vstamp
-fn cfg_init_tables(s) {
-    let def = get64(s + 0);
-    let val = get64(s + 8);
-    let hsh = get64(s + 16);
-    put64(s + 40, 0);
-    put64(s + 48, 0);
-    put64(s + 56, 0);
-    put64(s + 72, 0);
-    put64(s + 80, 0);
-    put64(s + 88, 0);
-    // Validity is tracked by an epoch that starts at 1; pre-set every entry's epoch to 0.
-    var i = 0;
-    while (i < TMP_MAX) {
-        put64(def + i * 32 + 16, 0);
-        put64(val + i * 24 + 16, 0);
-        i = i + 1;
-    }
-    i = 0;
-    while (i < CFG_HASH_SLOTS) {
-        put64(hsh + i * 24 + 16, 0);
-        i = i + 1;
-    }
-    return 0;
+fn cfg_init_tables(s){
+  let def=get64(s+0);
+  let val=get64(s+8);
+  let hsh=get64(s+16);
+  put64(s+40,0);
+  put64(s+48,0);
+  put64(s+56,0);
+  put64(s+72,0);
+  put64(s+80,0);
+  put64(s+88,0);
+  // Validity is tracked by an epoch that starts at 1; pre-set every entry's epoch to 0.
+  var i=0;
+  while(i<TMP_MAX){
+    put64(def+i*32+16,0);
+    put64(val+i*24+16,0);
+    i=i+1;
+  }
+  i=0;
+  while(i<CFG_HASH_SLOTS){
+    put64(hsh+i*24+16,0);
+    i=i+1;
+  }
+  return 0;
 }
-
-fn cfg_blocks(s) { return get64(s + 24); }
-fn cfg_block(s, i) { return get64(s + 24) + i * CFG_BLOCK_BYTES; }
-
+fn cfg_blocks(s){return get64(s+24);}
+fn cfg_block(s,i){return get64(s+24)+i*CFG_BLOCK_BYTES;}
 // ---------------------------------------------------------------- label hash
-
-fn cfg_label_add(s, key, bi) {
-    let base = get64(s + 16);
-    let ep = get64(s + 56);
-    var h = ((key >> 4) ^ (key >> 17)) & (CFG_HASH_SLOTS - 1);
-    var probes = 0;
-    while (probes < CFG_HASH_SLOTS) {
-        let p = base + h * 24;
-        if (get64(p + 16) != ep) {
-            put64(p, key);
-            put64(p + 8, bi);
-            put64(p + 16, ep);
-            return 1;
-        }
-        if (get64(p) == key) { return 0; }  // Duplicate label: preserve original IR.
-        h = (h + 1) & (CFG_HASH_SLOTS - 1);
-        probes = probes + 1;
+fn cfg_label_add(s,key,bi){
+  let base=get64(s+16);
+  let ep=get64(s+56);
+  var h=((key>>4)^(key>>17))&(CFG_HASH_SLOTS-1);
+  var probes=0;
+  while(probes<CFG_HASH_SLOTS){
+    let p=base+h*24;
+    if(get64(p+16)!=ep){
+      put64(p,key);
+      put64(p+8,bi);
+      put64(p+16,ep);
+      return 1;
     }
-    return 0;
+    if(get64(p)==key){return 0;}// Duplicate label: preserve original IR.
+    h=(h+1)&(CFG_HASH_SLOTS-1);
+    probes=probes+1;
+  }
+  return 0;
 }
-
-fn cfg_label_find(s, key) {
-    let base = get64(s + 16);
-    let ep = get64(s + 56);
-    var h = ((key >> 4) ^ (key >> 17)) & (CFG_HASH_SLOTS - 1);
-    var probes = 0;
-    while (probes < CFG_HASH_SLOTS) {
-        let p = base + h * 24;
-        if (get64(p + 16) != ep) { return 0 - 1; }
-        if (get64(p) == key) { return get64(p + 8); }
-        h = (h + 1) & (CFG_HASH_SLOTS - 1);
-        probes = probes + 1;
-    }
-    return 0 - 1;
+fn cfg_label_find(s,key){
+  let base=get64(s+16);
+  let ep=get64(s+56);
+  var h=((key>>4)^(key>>17))&(CFG_HASH_SLOTS-1);
+  var probes=0;
+  while(probes<CFG_HASH_SLOTS){
+    let p=base+h*24;
+    if(get64(p+16)!=ep){return 0-1;}
+    if(get64(p)==key){return get64(p+8);}
+    h=(h+1)&(CFG_HASH_SLOTS-1);
+    probes=probes+1;
+  }
+  return 0-1;
 }
-
 // Canonical label name pointer of a block (0 if unlabeled).
-fn cfg_canon_label(s, bi) {
-    let b = cfg_block(s, bi);
-    let li = get64(b + 16);
-    if (li == 0) { return 0; }
-    return i_f1(li);
+fn cfg_canon_label(s,bi){
+  let b=cfg_block(s,bi);
+  let li=get64(b+16);
+  if(li==0){return 0;}
+  return i_f1(li);
 }
-
 // ---------------------------------------------------------------- block build
-
-fn cfg_add_pred(s, bi, pred) {
-    let b = cfg_block(s, bi);
-    let c = get64(b + 24);
-    if (c == 0) { put64(b + 32, pred); }
-    put64(b + 24, c + 1);
-    return 0;
+fn cfg_add_pred(s,bi,pred){
+  let b=cfg_block(s,bi);
+  let c=get64(b+24);
+  if(c==0){put64(b+32,pred);}
+  put64(b+24,c+1);
+  return 0;
 }
-
-fn cfg_build(f, s) {
-    put64(s + 56, get64(s + 56) + 1);
-    let blocks = cfg_blocks(s);
-    var nb = 0;
-    var cur = 0;
-    var newblk = 1;
-    var x = fn_head(f);
-    if (x == 0) { return 0; }
-    while (x != 0) {
-        let k = ik(x);
-        var start = 0;
-        if (newblk != 0) {
-            start = 1;
-        } else if (k == 6) {
-            // A label immediately after another label (no instruction between them)
-            // names the same point: keep both in the current label-only block so the
-            // first label is canonical for every incoming edge.
-            let cb = blocks + cur * CFG_BLOCK_BYTES;
-            if (ik(get64(cb + 8)) != 6) { start = 1; }
-        }
-        if (start != 0) {
-            if (nb >= CFG_MAX_BLOCKS) { return 0; }
-            cur = nb;
-            nb = nb + 1;
-            let b = blocks + cur * CFG_BLOCK_BYTES;
-            put64(b + 0, x);
-            put64(b + 8, x);
-            put64(b + 16, 0);
-            put64(b + 24, 0);
-            put64(b + 32, 0);
-            put64(b + 40, 0);
-            put64(b + 48, 0 - 1);
-            put64(b + 56, 0 - 1);
-            put64(b + 64, 0);
-            put64(b + 72, 0);
-            if (k == 6) {
-                put64(b + 16, x);
-                if (cfg_label_add(s, i_f1(x), cur) == 0) { return 0; }
-            }
-            newblk = 0;
-        } else {
-            let cb = blocks + cur * CFG_BLOCK_BYTES;
-            if (k == 6 && ik(get64(cb + 8)) == 6 && get64(cb + 16) != 0) {
-                if (cfg_label_add(s, i_f1(x), cur) == 0) { return 0; }
-            }
-            put64(cb + 8, x);
-        }
-        if (k == 7 || k == 8 || k == 10) { newblk = 1; }
-        x = i_next(x);
+fn cfg_build(f,s){
+  put64(s+56,get64(s+56)+1);
+  let blocks=cfg_blocks(s);
+  var nb=0;
+  var cur=0;
+  var newblk=1;
+  var x=fn_head(f);
+  if(x==0){return 0;}
+  while(x!=0){
+    let k=ik(x);
+    var start=0;
+    if(newblk!=0){
+      start=1;
+    }else if(k==6){
+      // A label immediately after another label (no instruction between them)
+      // names the same point: keep both in the current label-only block so the
+      // first label is canonical for every incoming edge.
+      let cb=blocks+cur*CFG_BLOCK_BYTES;
+      if(ik(get64(cb+8))!=6){start=1;}
     }
-    var i = 0;
-    while (i < nb) {
-        let b = blocks + i * CFG_BLOCK_BYTES;
-        let last = get64(b + 8);
-        let k = ik(last);
-        var s1 = 0 - 1;
-        var s2 = 0 - 1;
-        if (k == 7) {
-            s1 = cfg_label_find(s, i_f1(last));
-            if (s1 < 0) { return 0; }
-        } else if (k == 8) {
-            s1 = cfg_label_find(s, i_f1(last));
-            s2 = cfg_label_find(s, i_imm(last));
-            if (s1 < 0 || s2 < 0) { return 0; }
-        } else if (k == 10) {
-            // Ret has no successors.
-        } else {
-            // Implicit fallthrough to the next block.
-            if (i + 1 >= nb) { return 0; }
-            s1 = i + 1;
-        }
-        put64(b + 48, s1);
-        put64(b + 56, s2);
-        if (s1 >= 0) { cfg_add_pred(s, s1, i); }
-        if (s2 >= 0) { cfg_add_pred(s, s2, i); }
-        i = i + 1;
+    if(start!=0){
+      if(nb>=CFG_MAX_BLOCKS){return 0;}
+      cur=nb;
+      nb=nb+1;
+      let b=blocks+cur*CFG_BLOCK_BYTES;
+      put64(b+0,x);
+      put64(b+8,x);
+      put64(b+16,0);
+      put64(b+24,0);
+      put64(b+32,0);
+      put64(b+40,0);
+      put64(b+48,0-1);
+      put64(b+56,0-1);
+      put64(b+64,0);
+      put64(b+72,0);
+      if(k==6){
+        put64(b+16,x);
+        if(cfg_label_add(s,i_f1(x),cur)==0){return 0;}
+      }
+      newblk=0;
+    }else{
+      let cb=blocks+cur*CFG_BLOCK_BYTES;
+      if(k==6&&ik(get64(cb+8))==6&&get64(cb+16)!=0){
+        if(cfg_label_add(s,i_f1(x),cur)==0){return 0;}
+      }
+      put64(cb+8,x);
     }
-    // The entry edge is a predecessor of block 0 even though no jump produces it.
-    put64(blocks + 24, get64(blocks + 24) + 1);
-    put64(s + 40, nb);
-    return 1;
+    if(k==7||k==8||k==10){newblk=1;}
+    x=i_next(x);
+  }
+  var i=0;
+  while(i<nb){
+    let b=blocks+i*CFG_BLOCK_BYTES;
+    let last=get64(b+8);
+    let k=ik(last);
+    var s1=0-1;
+    var s2=0-1;
+    if(k==7){
+      s1=cfg_label_find(s,i_f1(last));
+      if(s1<0){return 0;}
+    }else if(k==8){
+      s1=cfg_label_find(s,i_f1(last));
+      s2=cfg_label_find(s,i_imm(last));
+      if(s1<0||s2<0){return 0;}
+    }else if(k==10){
+      // Ret has no successors.
+    }else{
+      // Implicit fallthrough to the next block.
+      if(i+1>=nb){return 0;}
+      s1=i+1;
+    }
+    put64(b+48,s1);
+    put64(b+56,s2);
+    if(s1>=0){cfg_add_pred(s,s1,i);}
+    if(s2>=0){cfg_add_pred(s,s2,i);}
+    i=i+1;
+  }
+  // The entry edge is a predecessor of block 0 even though no jump produces it.
+  put64(blocks+24,get64(blocks+24)+1);
+  put64(s+40,nb);
+  return 1;
 }
-
 // ---------------------------------------------------------------- constants
-
-fn cfg_def_rec(s, num, ep) {
-    let p = get64(s + 0) + num * 32;
-    if (get64(p + 16) != ep) {
-        put64(p + 0, 0);
-        put64(p + 8, 0);
-        put64(p + 16, ep);
-        put64(p + 24, 0 - 1);
-    }
-    return p;
+fn cfg_def_rec(s,num,ep){
+  let p=get64(s+0)+num*32;
+  if(get64(p+16)!=ep){
+    put64(p+0,0);
+    put64(p+8,0);
+    put64(p+16,ep);
+    put64(p+24,0-1);
+  }
+  return p;
 }
-
-fn cfg_def_count(s, num, ep) {
-    if (num < 0 || num >= TMP_MAX) { return 0; }
-    let p = get64(s + 0) + num * 32;
-    if (get64(p + 16) != ep) { return 0; }
-    return get64(p + 8);
+fn cfg_def_count(s,num,ep){
+  if(num<0||num>=TMP_MAX){return 0;}
+  let p=get64(s+0)+num*32;
+  if(get64(p+16)!=ep){return 0;}
+  return get64(p+8);
 }
-
-fn cfg_val_rec(s, num, ep) {
-    let p = get64(s + 8) + num * 24;
-    if (get64(p + 16) != ep) {
-        put64(p + 0, 0);
-        put64(p + 8, 0);
-        put64(p + 16, ep);
-    }
-    return p;
+fn cfg_val_rec(s,num,ep){
+  let p=get64(s+8)+num*24;
+  if(get64(p+16)!=ep){
+    put64(p+0,0);
+    put64(p+8,0);
+    put64(p+16,ep);
+  }
+  return p;
 }
-
-fn cfg_val_get(s, num, ep, out) {
-    if (num < 0 || num >= TMP_MAX) { return 0; }
-    let p = get64(s + 8) + num * 24;
-    if (get64(p + 16) != ep || get64(p) != 1) { return 0; }
-    put64(out, get64(p + 8));
-    return 1;
+fn cfg_val_get(s,num,ep,out){
+  if(num<0||num>=TMP_MAX){return 0;}
+  let p=get64(s+8)+num*24;
+  if(get64(p+16)!=ep||get64(p)!=1){return 0;}
+  put64(out,get64(p+8));
+  return 1;
 }
-
-fn cfg_val_set(s, num, ep, v) {
-    let p = cfg_val_rec(s, num, ep);
-    if (get64(p) == 1) { return 0; }
-    put64(p, 1);
-    put64(p + 8, v);
-    return 1;
+fn cfg_val_set(s,num,ep,v){
+  let p=cfg_val_rec(s,num,ep);
+  if(get64(p)==1){return 0;}
+  put64(p,1);
+  put64(p+8,v);
+  return 1;
 }
-
 // Whether the unique definition of temp `num` is available at instruction `use`
 // in block `usebi`: same-block order, or dominance between blocks.
-fn cfg_val_usable(s, num, ep, usebi, use, out) {
-    if (cfg_def_count(s, num, ep) != 1) { return 0; }
-    let p = get64(s + 0) + num * 32;
-    let dbi = get64(p + 24);
-    let dinst = get64(p);
-    if (dbi == usebi) {
-        if (!cfg_def_before(s, usebi, dinst, use)) { return 0; }
-    } else {
-        if (cfg_dom_blocks(s, dbi, usebi) == 0) { return 0; }
-    }
-    return cfg_val_get(s, num, ep, out);
+fn cfg_val_usable(s,num,ep,usebi,use,out){
+  if(cfg_def_count(s,num,ep)!=1){return 0;}
+  let p=get64(s+0)+num*32;
+  let dbi=get64(p+24);
+  let dinst=get64(p);
+  if(dbi==usebi){
+    if(!cfg_def_before(s,usebi,dinst,use)){return 0;}
+  }else{
+    if(cfg_dom_blocks(s,dbi,usebi)==0){return 0;}
+  }
+  return cfg_val_get(s,num,ep,out);
 }
-
-fn cfg_def_before(s, bi, dinst, use) {
-    if (dinst == 0 || dinst == use) { return 0; }
-    let b = cfg_block(s, bi);
-    let last = get64(b + 8);
-    var x = get64(b + 0);
-    while (x != 0) {
-        if (x == dinst) { return 1; }
-        if (x == use) { return 0; }
-        if (x == last) { break; }
-        x = i_next(x);
-    }
-    return 0;
+fn cfg_def_before(s,bi,dinst,use){
+  if(dinst==0||dinst==use){return 0;}
+  let b=cfg_block(s,bi);
+  let last=get64(b+8);
+  var x=get64(b+0);
+  while(x!=0){
+    if(x==dinst){return 1;}
+    if(x==use){return 0;}
+    if(x==last){break;}
+    x=i_next(x);
+  }
+  return 0;
 }
-
 // True when block d dominates block u (every entry->u path goes through d).
-fn cfg_dom_blocks(s, d, u) {
-    if (d == u) { return 1; }
-    if (d == 0) { return 1; }
-    let stack = get64(s + 32);
-    let vis = get64(s + 96);
-    let stamp = get64(s + 104) + 1;
-    put64(s + 104, stamp);
-    var sp = 1;
-    put64(stack, 0);
-    put64(vis, stamp);
-    while (sp > 0) {
-        sp = sp - 1;
-        let bi = get64(stack + sp * 8);
-        if (bi == d) { continue; }
-        let b = cfg_block(s, bi);
-        var k = 0;
-        while (k < 2) {
-            var to = get64(b + 48);
-            if (k == 1) { to = get64(b + 56); }
-            if (to >= 0 && to != d) {
-                if (to == u) { return 0; }
-                if (get64(vis + to * 8) != stamp) {
-                    put64(vis + to * 8, stamp);
-                    put64(stack + sp * 8, to);
-                    sp = sp + 1;
-                }
-            }
-            k = k + 1;
+fn cfg_dom_blocks(s,d,u){
+  if(d==u){return 1;}
+  if(d==0){return 1;}
+  let stack=get64(s+32);
+  let vis=get64(s+96);
+  let stamp=get64(s+104)+1;
+  put64(s+104,stamp);
+  var sp=1;
+  put64(stack,0);
+  put64(vis,stamp);
+  while(sp>0){
+    sp=sp-1;
+    let bi=get64(stack+sp*8);
+    if(bi==d){continue;}
+    let b=cfg_block(s,bi);
+    var k=0;
+    while(k<2){
+      var to=get64(b+48);
+      if(k==1){to=get64(b+56);}
+      if(to>=0&&to!=d){
+        if(to==u){return 0;}
+        if(get64(vis+to*8)!=stamp){
+          put64(vis+to*8,stamp);
+          put64(stack+sp*8,to);
+          sp=sp+1;
         }
+      }
+      k=k+1;
     }
+  }
+  return 1;
+}
+fn cfg_eval_operand(s,ep,x,slot,out,bi){
+  let tag=vtag(x+32,slot);
+  let num=vnum(x+32,slot);
+  if(tag==0){
+    put64(out,num);
     return 1;
+  }
+  if(tag==1){
+    return cfg_val_usable(s,num,ep,bi,x,out);
+  }
+  return 0;
 }
-
-fn cfg_eval_operand(s, ep, x, slot, out, bi) {
-    let tag = vtag(x + 32, slot);
-    let num = vnum(x + 32, slot);
-    if (tag == 0) {
-        put64(out, num);
-        return 1;
-    }
-    if (tag == 1) {
-        return cfg_val_usable(s, num, ep, bi, x, out);
-    }
-    return 0;
-}
-
 // Evaluate a pure integer operation on constants. Division/modulo are left alone.
-fn cfg_eval_op(op, a, b, out) {
-    if (op == 1) { put64(out, a + b); return 1; }
-    if (op == 2) { put64(out, a - b); return 1; }
-    if (op == 3) { put64(out, a * b); return 1; }
-    if (op == 6) { put64(out, a & b); return 1; }
-    if (op == 7) { put64(out, a | b); return 1; }
-    if (op == 8) { put64(out, a ^ b); return 1; }
-    if (op == 9 || op == 10) {
-        if (b < 0 || b >= 64) { return 0; }
-        if (op == 9) { put64(out, a << b); } else { put64(out, a >> b); }
-        return 1;
-    }
-    if (op == IR_U64_USHR) {
-        if (b < 0 || b >= 64) { return 0; }
-        if (b == 0) {
-            put64(out, a);
-        } else {
-            let mask = (1 << (64 - b)) - 1;
-            put64(out, (a >> b) & mask);
-        }
-        return 1;
-    }
-    if (op >= 11 && op <= 16) {
-        var r = 0;
-        if (op == 11) { if (a < b) { r = 1; } }
-        else if (op == 12) { if (a <= b) { r = 1; } }
-        else if (op == 13) { if (a > b) { r = 1; } }
-        else if (op == 14) { if (a >= b) { r = 1; } }
-        else if (op == 15) { if (a == b) { r = 1; } }
-        else { if (a != b) { r = 1; } }
-        put64(out, r);
-        return 1;
-    }
-    return 0;
-}
-
-// Count definitions and evaluate single-definition constants across the whole function.
-fn cfg_analyze(f, s, ep) {
-    let nb = get64(s + 40);
-    var bi = 0;
-    while (bi < nb) {
-        let b = cfg_block(s, bi);
-        let last = get64(b + 8);
-        var x = get64(b + 0);
-        while (x != 0) {
-            if (i_isdef(x) != 0) {
-                let d = i_dst(x);
-                if (d >= 0 && d < TMP_MAX) {
-                    let p = cfg_def_rec(s, d, ep);
-                    if (get64(p + 8) == 0) {
-                        put64(p, x);
-                        put64(p + 24, bi);
-                    }
-                    put64(p + 8, get64(p + 8) + 1);
-                }
-            }
-            if (x == last) { break; }
-            x = i_next(x);
-        }
-        bi = bi + 1;
-    }
-    let out = s + 72;
-    let a = s + 80;
-    var rounds = 0;
-    var changed = 1;
-    while (changed != 0 && rounds < 32) {
-        changed = 0;
-        rounds = rounds + 1;
-        bi = 0;
-        while (bi < nb) {
-            let b = cfg_block(s, bi);
-            let last = get64(b + 8);
-            var x = get64(b + 0);
-            while (x != 0) {
-                let k = ik(x);
-                let d = i_dst(x);
-                if (d >= 0 && d < TMP_MAX && (k == 1 || k == 2 || k == 3) &&
-                    cfg_def_count(s, d, ep) == 1) {
-                    var got = 0;
-                    var v = 0;
-                    if (k == 1) {
-                        v = i_imm(x);
-                        got = 1;
-                    } else if (k == 2) {
-                        if (cfg_eval_operand(s, ep, x, 0, out, bi) != 0) {
-                            v = get64(out);
-                            got = 1;
-                        }
-                    } else {
-                        if (cfg_eval_operand(s, ep, x, 0, a, bi) != 0 &&
-                            cfg_eval_operand(s, ep, x, 1, out, bi) != 0) {
-                            if (cfg_eval_op(i_f1(x), get64(a), get64(out), out) != 0) {
-                                v = get64(out);
-                                got = 1;
-                            }
-                        }
-                    }
-                    if (got != 0 && cfg_val_get(s, d, ep, out) == 0) {
-                        if (cfg_val_set(s, d, ep, v) != 0) { changed = 1; }
-                    }
-                }
-                if (x == last) { break; }
-                x = i_next(x);
-            }
-            bi = bi + 1;
-        }
-    }
-    return 0;
-}
-
-fn cfg_to_const(x, v) {
-    put64(x + 0, 1);
-    put64(x + 16, 0);
-    put64(x + 24, v);
-    vset(x + 32, 0, 0, 0);
-    vset(x + 32, 1, 0, 0);
-    vset(x + 32, 2, 0, 0);
-    return 0;
-}
-
-fn cfg_branch_known(x, s, ep, out, bi) {
-    let tag = vtag(x + 32, 0);
-    if (tag == 0) {
-        put64(out, vnum(x + 32, 0));
-        return 1;
-    }
-    if (tag == 1) {
-        return cfg_val_usable(s, vnum(x + 32, 0), ep, bi, x, out);
-    }
-    return 0;
-}
-
-fn cfg_clear_slots(x) {
-    vset(x + 32, 0, 0, 0);
-    vset(x + 32, 1, 0, 0);
-    vset(x + 32, 2, 0, 0);
-    return 0;
-}
-
-fn cfg_to_jump(x, target) {
-    put64(x + 0, 7);
-    put64(x + 16, target);
-    put64(x + 24, 0);
-    cfg_clear_slots(x);
-    return 0;
-}
-
-// Fold branches and propagate constants into pure definitions / immediate-safe operands.
-fn cfg_const_rewrite(f, s, ep) {
-    var changed = 0;
-    let out = s + 72;
-    let nb = get64(s + 40);
-    var bi = 0;
-    while (bi < nb) {
-        let b = cfg_block(s, bi);
-        let last = get64(b + 8);
-        var x = get64(b + 0);
-        while (x != 0) {
-            let k = ik(x);
-            if (k == 8) {
-                if (cfg_branch_known(x, s, ep, out, bi) != 0) {
-                    var dest = i_f1(x);
-                    if (get64(out) == 0) { dest = i_imm(x); }
-                    cfg_to_jump(x, dest);
-                    changed = 1;
-                } else if (i_f1(x) == i_imm(x)) {
-                    // Both branch labels name the same block.
-                    cfg_to_jump(x, i_f1(x));
-                    changed = 1;
-                } else {
-                    let lb = cfg_label_find(s, i_f1(x));
-                    let rb = cfg_label_find(s, i_imm(x));
-                    if (lb >= 0 && lb == rb) {
-                        cfg_to_jump(x, i_f1(x));
-                        changed = 1;
-                    }
-                }
-            } else if (k == 2 || k == 3) {
-                let d = i_dst(x);
-                if (d >= 0 && d < TMP_MAX && cfg_def_count(s, d, ep) == 1 &&
-                    cfg_val_usable(s, d, ep, bi, x, out) != 0) {
-                    cfg_to_const(x, get64(out));
-                    changed = 1;
-                }
-            }
-            // Constant uses: substitute only positions that accept an immediate and
-            // never a base address or branch condition.
-            if (k == 3) {
-                if (cfg_subst_const(x, 0, s, ep, bi) != 0) { changed = 1; }
-                if (cfg_subst_const(x, 1, s, ep, bi) != 0) { changed = 1; }
-            } else if (k == 5) {
-                if (cfg_subst_const(x, 1, s, ep, bi) != 0) { changed = 1; }
-            } else if (k == 10 && i_dst(x) != 0 - 1) {
-                if (cfg_subst_const(x, 0, s, ep, bi) != 0) { changed = 1; }
-            } else if (k == 9 || k == 13) {
-                let ap = i_argp(x);
-                var j = 0;
-                while (j < i_nargs(x)) {
-                    if (get64(ap + j * 16) == 1) {
-                        let n = get64(ap + j * 16 + 8);
-                        if (cfg_val_usable(s, n, ep, bi, x, out) != 0) {
-                            put64(ap + j * 16, 0);
-                            put64(ap + j * 16 + 8, get64(out));
-                            changed = 1;
-                        }
-                    }
-                    j = j + 1;
-                }
-            }
-            if (x == last) { break; }
-            x = i_next(x);
-        }
-        bi = bi + 1;
-    }
-    return changed;
-}
-
-fn cfg_subst_const(x, slot, s, ep, bi) {
-    if (vtag(x + 32, slot) != 1) { return 0; }
-    let n = vnum(x + 32, slot);
-    let out = s + 72;
-    if (cfg_val_usable(s, n, ep, bi, x, out) == 0) { return 0; }
-    vset(x + 32, slot, 0, get64(out));
+fn cfg_eval_op(op,a,b,out){
+  if(op==1){put64(out,a+b);return 1;}
+  if(op==2){put64(out,a-b);return 1;}
+  if(op==3){put64(out,a*b);return 1;}
+  if(op==6){put64(out,a&b);return 1;}
+  if(op==7){put64(out,a|b);return 1;}
+  if(op==8){put64(out,a^b);return 1;}
+  if(op==9||op==10){
+    if(b<0||b>=64){return 0;}
+    if(op==9){put64(out,a<<b);}else{put64(out,a>>b);}
     return 1;
+  }
+  if(op==IR_U64_USHR){
+    if(b<0||b>=64){return 0;}
+    if(b==0){
+      put64(out,a);
+    }else{
+      let mask=(1<<(64-b))-1;
+      put64(out,(a>>b)&mask);
+    }
+    return 1;
+  }
+  if(op>=11&&op<=16){
+    var r=0;
+    if(op==11){if(a<b){r=1;}}
+    else if(op==12){if(a<=b){r=1;}}
+    else if(op==13){if(a>b){r=1;}}
+    else if(op==14){if(a>=b){r=1;}}
+    else if(op==15){if(a==b){r=1;}}
+    else{if(a!=b){r=1;}}
+    put64(out,r);
+    return 1;
+  }
+  return 0;
 }
-
+// Count definitions and evaluate single-definition constants across the whole function.
+fn cfg_analyze(f,s,ep){
+  let nb=get64(s+40);
+  var bi=0;
+  while(bi<nb){
+    let b=cfg_block(s,bi);
+    let last=get64(b+8);
+    var x=get64(b+0);
+    while(x!=0){
+      if(i_isdef(x)!=0){
+        let d=i_dst(x);
+        if(d>=0&&d<TMP_MAX){
+          let p=cfg_def_rec(s,d,ep);
+          if(get64(p+8)==0){
+            put64(p,x);
+            put64(p+24,bi);
+          }
+          put64(p+8,get64(p+8)+1);
+        }
+      }
+      if(x==last){break;}
+      x=i_next(x);
+    }
+    bi=bi+1;
+  }
+  let out=s+72;
+  let a=s+80;
+  var rounds=0;
+  var changed=1;
+  while(changed!=0&&rounds<32){
+    changed=0;
+    rounds=rounds+1;
+    bi=0;
+    while(bi<nb){
+      let b=cfg_block(s,bi);
+      let last=get64(b+8);
+      var x=get64(b+0);
+      while(x!=0){
+        let k=ik(x);
+        let d=i_dst(x);
+        if(d>=0&&d<TMP_MAX&&(k==1||k==2||k==3)&&
+          cfg_def_count(s,d,ep)==1){
+          var got=0;
+          var v=0;
+          if(k==1){
+            v=i_imm(x);
+            got=1;
+          }else if(k==2){
+            if(cfg_eval_operand(s,ep,x,0,out,bi)!=0){
+              v=get64(out);
+              got=1;
+            }
+          }else{
+            if(cfg_eval_operand(s,ep,x,0,a,bi)!=0&&
+              cfg_eval_operand(s,ep,x,1,out,bi)!=0){
+              if(cfg_eval_op(i_f1(x),get64(a),get64(out),out)!=0){
+                v=get64(out);
+                got=1;
+              }
+            }
+          }
+          if(got!=0&&cfg_val_get(s,d,ep,out)==0){
+            if(cfg_val_set(s,d,ep,v)!=0){changed=1;}
+          }
+        }
+        if(x==last){break;}
+        x=i_next(x);
+      }
+      bi=bi+1;
+    }
+  }
+  return 0;
+}
+fn cfg_to_const(x,v){
+  put64(x+0,1);
+  put64(x+16,0);
+  put64(x+24,v);
+  vset(x+32,0,0,0);
+  vset(x+32,1,0,0);
+  vset(x+32,2,0,0);
+  return 0;
+}
+fn cfg_branch_known(x,s,ep,out,bi){
+  let tag=vtag(x+32,0);
+  if(tag==0){
+    put64(out,vnum(x+32,0));
+    return 1;
+  }
+  if(tag==1){
+    return cfg_val_usable(s,vnum(x+32,0),ep,bi,x,out);
+  }
+  return 0;
+}
+fn cfg_clear_slots(x){
+  vset(x+32,0,0,0);
+  vset(x+32,1,0,0);
+  vset(x+32,2,0,0);
+  return 0;
+}
+fn cfg_to_jump(x,target){
+  put64(x+0,7);
+  put64(x+16,target);
+  put64(x+24,0);
+  cfg_clear_slots(x);
+  return 0;
+}
+// Fold branches and propagate constants into pure definitions / immediate-safe operands.
+fn cfg_const_rewrite(f,s,ep){
+  var changed=0;
+  let out=s+72;
+  let nb=get64(s+40);
+  var bi=0;
+  while(bi<nb){
+    let b=cfg_block(s,bi);
+    let last=get64(b+8);
+    var x=get64(b+0);
+    while(x!=0){
+      let k=ik(x);
+      if(k==8){
+        if(cfg_branch_known(x,s,ep,out,bi)!=0){
+          var dest=i_f1(x);
+          if(get64(out)==0){dest=i_imm(x);}
+          cfg_to_jump(x,dest);
+          changed=1;
+        }else if(i_f1(x)==i_imm(x)){
+          // Both branch labels name the same block.
+          cfg_to_jump(x,i_f1(x));
+          changed=1;
+        }else{
+          let lb=cfg_label_find(s,i_f1(x));
+          let rb=cfg_label_find(s,i_imm(x));
+          if(lb>=0&&lb==rb){
+            cfg_to_jump(x,i_f1(x));
+            changed=1;
+          }
+        }
+      }else if(k==2||k==3){
+        let d=i_dst(x);
+        if(d>=0&&d<TMP_MAX&&cfg_def_count(s,d,ep)==1&&
+          cfg_val_usable(s,d,ep,bi,x,out)!=0){
+          cfg_to_const(x,get64(out));
+          changed=1;
+        }
+      }
+      // Constant uses: substitute only positions that accept an immediate and
+      // never a base address or branch condition.
+      if(k==3){
+        if(cfg_subst_const(x,0,s,ep,bi)!=0){changed=1;}
+        if(cfg_subst_const(x,1,s,ep,bi)!=0){changed=1;}
+      }else if(k==5){
+        if(cfg_subst_const(x,1,s,ep,bi)!=0){changed=1;}
+      }else if(k==10&&i_dst(x)!=0-1){
+        if(cfg_subst_const(x,0,s,ep,bi)!=0){changed=1;}
+      }else if(k==9||k==13){
+        let ap=i_argp(x);
+        var j=0;
+        while(j<i_nargs(x)){
+          if(get64(ap+j*16)==1){
+            let n=get64(ap+j*16+8);
+            if(cfg_val_usable(s,n,ep,bi,x,out)!=0){
+              put64(ap+j*16,0);
+              put64(ap+j*16+8,get64(out));
+              changed=1;
+            }
+          }
+          j=j+1;
+        }
+      }
+      if(x==last){break;}
+      x=i_next(x);
+    }
+    bi=bi+1;
+  }
+  return changed;
+}
+fn cfg_subst_const(x,slot,s,ep,bi){
+  if(vtag(x+32,slot)!=1){return 0;}
+  let n=vnum(x+32,slot);
+  let out=s+72;
+  if(cfg_val_usable(s,n,ep,bi,x,out)==0){return 0;}
+  vset(x+32,slot,0,get64(out));
+  return 1;
+}
 // ---------------------------------------------------------------- block operations
-
-fn cfg_reach(s) {
-    let stack = get64(s + 32);
-    var sp = 1;
-    put64(stack, 0);
-    put64(cfg_block(s, 0) + 40, 1);
-    while (sp > 0) {
-        sp = sp - 1;
-        let bi = get64(stack + sp * 8);
-        let b = cfg_block(s, bi);
-        var k = 0;
-        while (k < 2) {
-            var to = get64(b + 48);
-            if (k == 1) { to = get64(b + 56); }
-            if (to >= 0 && get64(cfg_block(s, to) + 40) == 0) {
-                put64(cfg_block(s, to) + 40, 1);
-                put64(stack + sp * 8, to);
-                sp = sp + 1;
-            }
-            k = k + 1;
-        }
+fn cfg_reach(s){
+  let stack=get64(s+32);
+  var sp=1;
+  put64(stack,0);
+  put64(cfg_block(s,0)+40,1);
+  while(sp>0){
+    sp=sp-1;
+    let bi=get64(stack+sp*8);
+    let b=cfg_block(s,bi);
+    var k=0;
+    while(k<2){
+      var to=get64(b+48);
+      if(k==1){to=get64(b+56);}
+      if(to>=0&&get64(cfg_block(s,to)+40)==0){
+        put64(cfg_block(s,to)+40,1);
+        put64(stack+sp*8,to);
+        sp=sp+1;
+      }
+      k=k+1;
     }
-    return 0;
+  }
+  return 0;
 }
-
-fn cfg_drop_unreachable(f, s) {
-    let nb = get64(s + 40);
-    var unreachable = 0;
-    var i = 0;
-    while (i < nb) {
-        if (get64(cfg_block(s, i) + 40) == 0) { unreachable = 1; }
-        i = i + 1;
+fn cfg_drop_unreachable(f,s){
+  let nb=get64(s+40);
+  var unreachable=0;
+  var i=0;
+  while(i<nb){
+    if(get64(cfg_block(s,i)+40)==0){unreachable=1;}
+    i=i+1;
+  }
+  if(unreachable==0){return 0;}
+  var prev=0;
+  var changed=0;
+  i=0;
+  while(i<nb){
+    let b=cfg_block(s,i);
+    let term=get64(b+8);
+    let after=i_next(term);
+    if(get64(b+40)==0){
+      if(prev==0){
+        put64(f+24,after);
+      }else{
+        put64(prev+104,after);
+      }
+      if(fn_tail(f)==term){put64(f+32,prev);}
+      changed=1;
+    }else{
+      prev=term;
     }
-    if (unreachable == 0) { return 0; }
-    var prev = 0;
-    var changed = 0;
-    i = 0;
-    while (i < nb) {
-        let b = cfg_block(s, i);
-        let term = get64(b + 8);
-        let after = i_next(term);
-        if (get64(b + 40) == 0) {
-            if (prev == 0) {
-                put64(f + 24, after);
-            } else {
-                put64(prev + 104, after);
-            }
-            if (fn_tail(f) == term) { put64(f + 32, prev); }
-            changed = 1;
-        } else {
-            prev = term;
-        }
-        i = i + 1;
-    }
-    return changed;
+    i=i+1;
+  }
+  return changed;
 }
-
 // Resolve an empty block (a lone Label that falls through, or Labels followed by an
 // unconditional Jump) to the canonical label of the block control ultimately reaches.
 // Returns 0 when the chain cycles or never reaches a labeled block.
-fn cfg_tramp_label(s, bi) {
-    let nb = get64(s + 40);
-    var cur = bi;
-    var steps = 0;
-    while (steps <= nb) {
-        let cb = cfg_block(s, cur);
-        let start = get64(cb + 0);
-        let last = get64(cb + 8);
-        let k = ik(last);
-        var pure = 0;
-        if (k == 7 || k == 6) {
-            pure = 1;
-            var cx = start;
-            while (cx != last) {
-                if (ik(cx) != 6) { pure = 0; break; }
-                cx = i_next(cx);
-            }
-        }
-        if (pure == 0) { return cfg_canon_label(s, cur); }
-        let nxt = get64(cb + 48);
-        if (nxt < 0 || nxt == cur) { return 0; }
-        cur = nxt;
-        steps = steps + 1;
+fn cfg_tramp_label(s,bi){
+  let nb=get64(s+40);
+  var cur=bi;
+  var steps=0;
+  while(steps<=nb){
+    let cb=cfg_block(s,cur);
+    let start=get64(cb+0);
+    let last=get64(cb+8);
+    let k=ik(last);
+    var pure=0;
+    if(k==7||k==6){
+      pure=1;
+      var cx=start;
+      while(cx!=last){
+        if(ik(cx)!=6){pure=0;break;}
+        cx=i_next(cx);
+      }
     }
-    return 0;
+    if(pure==0){return cfg_canon_label(s,cur);}
+    let nxt=get64(cb+48);
+    if(nxt<0||nxt==cur){return 0;}
+    cur=nxt;
+    steps=steps+1;
+  }
+  return 0;
 }
-
-fn cfg_redirect_target(f, s, bi) {
-    let target = cfg_tramp_label(s, bi);
-    if (target == 0) { return 0; }
-    if (target == cfg_canon_label(s, bi)) { return 0; }
-    var changed = 0;
-    var x = fn_head(f);
-    while (x != 0) {
-        let k = ik(x);
-        if (k == 7) {
-            let to = cfg_label_find(s, i_f1(x));
-            if (to == bi) {
-                put64(x + 16, target);
-                changed = 1;
-            }
-        } else if (k == 8) {
-            if (cfg_label_find(s, i_f1(x)) == bi) {
-                put64(x + 16, target);
-                changed = 1;
-            }
-            if (cfg_label_find(s, i_imm(x)) == bi) {
-                put64(x + 24, target);
-                changed = 1;
-            }
-        }
-        x = i_next(x);
+fn cfg_redirect_target(f,s,bi){
+  let target=cfg_tramp_label(s,bi);
+  if(target==0){return 0;}
+  if(target==cfg_canon_label(s,bi)){return 0;}
+  var changed=0;
+  var x=fn_head(f);
+  while(x!=0){
+    let k=ik(x);
+    if(k==7){
+      let to=cfg_label_find(s,i_f1(x));
+      if(to==bi){
+        put64(x+16,target);
+        changed=1;
+      }
+    }else if(k==8){
+      if(cfg_label_find(s,i_f1(x))==bi){
+        put64(x+16,target);
+        changed=1;
+      }
+      if(cfg_label_find(s,i_imm(x))==bi){
+        put64(x+24,target);
+        changed=1;
+      }
     }
-    return changed;
+    x=i_next(x);
+  }
+  return changed;
 }
-
-fn cfg_unlink(f, y) {
-    var p = 0;
-    var x = fn_head(f);
-    while (x != 0 && x != y) {
-        p = x;
-        x = i_next(x);
-    }
-    if (x == 0) { return 0; }
-    let nx = i_next(y);
-    if (p == 0) { put64(f + 24, nx); } else { put64(p + 104, nx); }
-    if (fn_tail(f) == y) { put64(f + 32, p); }
-    return 1;
+fn cfg_unlink(f,y){
+  var p=0;
+  var x=fn_head(f);
+  while(x!=0&&x!=y){
+    p=x;
+    x=i_next(x);
+  }
+  if(x==0){return 0;}
+  let nx=i_next(y);
+  if(p==0){put64(f+24,nx);}else{put64(p+104,nx);}
+  if(fn_tail(f)==y){put64(f+32,p);}
+  return 1;
 }
-
 // Remove Label instructions that no explicit Jump/Branch targets. Labels have no
 // runtime effect; deleting an unreferenced one merges its fallthrough into the
 // preceding block, so the backend's block-based analysis sees straight-line code.
-fn cfg_drop_unused_labels(f, s) {
-    let nb = get64(s + 40);
-    var i = 0;
-    while (i < nb) {
-        put64(cfg_block(s, i) + 72, 0);
-        i = i + 1;
+fn cfg_drop_unused_labels(f,s){
+  let nb=get64(s+40);
+  var i=0;
+  while(i<nb){
+    put64(cfg_block(s,i)+72,0);
+    i=i+1;
+  }
+  i=0;
+  while(i<nb){
+    let b=cfg_block(s,i);
+    let last=get64(b+8);
+    let k=ik(last);
+    if(k==7){
+      let s1=get64(b+48);
+      if(s1>=0){put64(cfg_block(s,s1)+72,1);}
+    }else if(k==8){
+      let s1=get64(b+48);
+      let s2=get64(b+56);
+      if(s1>=0){put64(cfg_block(s,s1)+72,1);}
+      if(s2>=0){put64(cfg_block(s,s2)+72,1);}
     }
-    i = 0;
-    while (i < nb) {
-        let b = cfg_block(s, i);
-        let last = get64(b + 8);
-        let k = ik(last);
-        if (k == 7) {
-            let s1 = get64(b + 48);
-            if (s1 >= 0) { put64(cfg_block(s, s1) + 72, 1); }
-        } else if (k == 8) {
-            let s1 = get64(b + 48);
-            let s2 = get64(b + 56);
-            if (s1 >= 0) { put64(cfg_block(s, s1) + 72, 1); }
-            if (s2 >= 0) { put64(cfg_block(s, s2) + 72, 1); }
-        }
-        i = i + 1;
+    i=i+1;
+  }
+  i=0;
+  while(i<nb){
+    let b=cfg_block(s,i);
+    if(get64(b+72)==0&&get64(b+0)!=0&&ik(get64(b+0))==6){
+      cfg_unlink(f,get64(b+0));
+      return 1;
     }
-    i = 0;
-    while (i < nb) {
-        let b = cfg_block(s, i);
-        if (get64(b + 72) == 0 && get64(b + 0) != 0 && ik(get64(b + 0)) == 6) {
-            cfg_unlink(f, get64(b + 0));
-            return 1;
-        }
-        i = i + 1;
-    }
-    return 0;
+    i=i+1;
+  }
+  return 0;
 }
-
 // Merge a block targeted by exactly one unconditional Jump into its predecessor.
-fn cfg_merge_single(f, s) {
-    let nb = get64(s + 40);
-    var i = 1;
-    while (i < nb) {
-        let b = cfg_block(s, i);
-        if (get64(b + 24) == 1 && get64(b + 0) != 0 && ik(get64(b + 0)) == 6) {
-            let pidx = get64(b + 32);
-            if (pidx >= 0 && pidx != i) {
-                let pb = cfg_block(s, pidx);
-                let pt = get64(pb + 8);
-                if (ik(pt) == 7 && get64(pb + 48) == i &&
-                    i_next(pt) == get64(b + 0)) {
-                    // Remove the predecessor jump and every leading label of the merged block.
-                    cfg_unlink(f, pt);
-                    var x = get64(b + 0);
-                    while (x != 0 && ik(x) == 6) {
-                        let nx = i_next(x);
-                        cfg_unlink(f, x);
-                        x = nx;
-                    }
-                    return 1;
-                }
-            }
+fn cfg_merge_single(f,s){
+  let nb=get64(s+40);
+  var i=1;
+  while(i<nb){
+    let b=cfg_block(s,i);
+    if(get64(b+24)==1&&get64(b+0)!=0&&ik(get64(b+0))==6){
+      let pidx=get64(b+32);
+      if(pidx>=0&&pidx!=i){
+        let pb=cfg_block(s,pidx);
+        let pt=get64(pb+8);
+        if(ik(pt)==7&&get64(pb+48)==i&&
+          i_next(pt)==get64(b+0)){
+          // Remove the predecessor jump and every leading label of the merged block.
+          cfg_unlink(f,pt);
+          var x=get64(b+0);
+          while(x!=0&&ik(x)==6){
+            let nx=i_next(x);
+            cfg_unlink(f,x);
+            x=nx;
+          }
+          return 1;
         }
-        i = i + 1;
+      }
     }
-    return 0;
+    i=i+1;
+  }
+  return 0;
 }
-
 // ---------------------------------------------------------------- identical branch arms
-
 // First instruction of a block after its leading labels.
-fn cfg_block_body(s, bi) {
-    var x = get64(cfg_block(s, bi) + 0);
-    while (x != 0 && ik(x) == 6) { x = i_next(x); }
-    return x;
+fn cfg_block_body(s,bi){
+  var x=get64(cfg_block(s,bi)+0);
+  while(x!=0&&ik(x)==6){x=i_next(x);}
+  return x;
 }
-
 // Match one operand slot of two arm instructions modulo temporary renaming.
-fn cfg_arm_operand(xt, slot, xf, map, nmap) {
-    let tt = vtag(xt + 32, slot);
-    let tf = vtag(xf + 32, slot);
-    if (tt != tf) { return 0; }
-    let vt = vnum(xt + 32, slot);
-    let vf = vnum(xf + 32, slot);
-    if (tt != 1) {
-        if (vt == vf) { return 1; }
-        return 0;
-    }
-    var j = 0;
-    while (j < nmap) {
-        if (get64(map + j * 16) == vt) {
-            if (get64(map + j * 16 + 8) == vf) { return 1; }
-            return 0;
-        }
-        j = j + 1;
-    }
-    // vt is not a renamed arm local; vf must not be one either.
-    j = 0;
-    while (j < nmap) {
-        if (get64(map + j * 16 + 8) == vf) { return 0; }
-        j = j + 1;
-    }
-    if (vt == vf) { return 1; }
+fn cfg_arm_operand(xt,slot,xf,map,nmap){
+  let tt=vtag(xt+32,slot);
+  let tf=vtag(xf+32,slot);
+  if(tt!=tf){return 0;}
+  let vt=vnum(xt+32,slot);
+  let vf=vnum(xf+32,slot);
+  if(tt!=1){
+    if(vt==vf){return 1;}
     return 0;
+  }
+  var j=0;
+  while(j<nmap){
+    if(get64(map+j*16)==vt){
+      if(get64(map+j*16+8)==vf){return 1;}
+      return 0;
+    }
+    j=j+1;
+  }
+  // vt is not a renamed arm local; vf must not be one either.
+  j=0;
+  while(j<nmap){
+    if(get64(map+j*16+8)==vf){return 0;}
+    j=j+1;
+  }
+  if(vt==vf){return 1;}
+  return 0;
 }
-
 // Match two arm instructions and extend the temporary mapping in state.
-fn cfg_arm_inst_same(xt, xf, map, s) {
-    let kt = ik(xt);
-    let kf = ik(xf);
-    if (kt != kf) { return 0; }
-    // Pure, non-trapping, non-allocating instructions only, straight-line arms.
-    if (kt != 1 && kt != 2 && kt != 3 && kt != 12) { return 0; }
-    if (kt == 1) {
-        if (i_imm(xt) != i_imm(xf)) { return 0; }
-    } else if (kt == 2) {
-        if (cfg_arm_operand(xt, 0, xf, map, get64(s + 88)) == 0) { return 0; }
-    } else if (kt == 3) {
-        if (i_f1(xt) != i_f1(xf)) { return 0; }
-        if (i_f1(xt) < 1 || i_f1(xt) > 16 || i_f1(xt) == 4 || i_f1(xt) == 5) { return 0; }
-        if (cfg_arm_operand(xt, 0, xf, map, get64(s + 88)) == 0) { return 0; }
-        if (cfg_arm_operand(xt, 1, xf, map, get64(s + 88)) == 0) { return 0; }
-    } else if (kt == 12) {
-        if (i_f1(xt) != i_f1(xf)) { return 0; }
-    }
-    let dt = i_dst(xt);
-    let df = i_dst(xf);
-    if (dt < 0 || df < 0 || dt >= TMP_MAX || df >= TMP_MAX) { return 0; }
-    let nmap = get64(s + 88);
-    var j = 0;
-    while (j < nmap) {
-        if (get64(map + j * 16) == dt || get64(map + j * 16 + 8) == df ||
-            get64(map + j * 16) == df || get64(map + j * 16 + 8) == dt) { return 0; }
-        j = j + 1;
-    }
-    if (dt != df) {
-        if (nmap >= CFG_MAP_MAX) { return 0; }
-        put64(map + nmap * 16, dt);
-        put64(map + nmap * 16 + 8, df);
-        put64(s + 88, nmap + 1);
-    }
-    return 1;
+fn cfg_arm_inst_same(xt,xf,map,s){
+  let kt=ik(xt);
+  let kf=ik(xf);
+  if(kt!=kf){return 0;}
+  // Pure, non-trapping, non-allocating instructions only, straight-line arms.
+  if(kt!=1&&kt!=2&&kt!=3&&kt!=12){return 0;}
+  if(kt==1){
+    if(i_imm(xt)!=i_imm(xf)){return 0;}
+  }else if(kt==2){
+    if(cfg_arm_operand(xt,0,xf,map,get64(s+88))==0){return 0;}
+  }else if(kt==3){
+    if(i_f1(xt)!=i_f1(xf)){return 0;}
+    if(i_f1(xt)<1||i_f1(xt)>16||i_f1(xt)==4||i_f1(xt)==5){return 0;}
+    if(cfg_arm_operand(xt,0,xf,map,get64(s+88))==0){return 0;}
+    if(cfg_arm_operand(xt,1,xf,map,get64(s+88))==0){return 0;}
+  }else if(kt==12){
+    if(i_f1(xt)!=i_f1(xf)){return 0;}
+  }
+  let dt=i_dst(xt);
+  let df=i_dst(xf);
+  if(dt<0||df<0||dt>=TMP_MAX||df>=TMP_MAX){return 0;}
+  let nmap=get64(s+88);
+  var j=0;
+  while(j<nmap){
+    if(get64(map+j*16)==dt||get64(map+j*16+8)==df||
+      get64(map+j*16)==df||get64(map+j*16+8)==dt){return 0;}
+    j=j+1;
+  }
+  if(dt!=df){
+    if(nmap>=CFG_MAP_MAX){return 0;}
+    put64(map+nmap*16,dt);
+    put64(map+nmap*16+8,df);
+    put64(s+88,nmap+1);
+  }
+  return 1;
 }
-
-fn cfg_arm_match(tstart, tterm, fstart, fterm, map, s) {
-    put64(s + 88, 0);
-    var a = tstart;
-    var b = fstart;
-    while (a != tterm && b != fterm) {
-        if (ik(a) == 6 || ik(b) == 6) { return 0; }
-        if (ik(a) == 7 || ik(a) == 8 || ik(a) == 10 ||
-            ik(b) == 7 || ik(b) == 8 || ik(b) == 10) { return 0; }
-        if (cfg_arm_inst_same(a, b, map, s) == 0) { return 0; }
-        a = i_next(a);
-        b = i_next(b);
-    }
-    if (a != tterm || b != fterm) { return 0; }
-    return 1;
+fn cfg_arm_match(tstart,tterm,fstart,fterm,map,s){
+  put64(s+88,0);
+  var a=tstart;
+  var b=fstart;
+  while(a!=tterm&&b!=fterm){
+    if(ik(a)==6||ik(b)==6){return 0;}
+    if(ik(a)==7||ik(a)==8||ik(a)==10||
+      ik(b)==7||ik(b)==8||ik(b)==10){return 0;}
+    if(cfg_arm_inst_same(a,b,map,s)==0){return 0;}
+    a=i_next(a);
+    b=i_next(b);
+  }
+  if(a!=tterm||b!=fterm){return 0;}
+  return 1;
 }
-
 // Whether instruction x reads any temporary named by one of the mapped arm locals.
-fn cfg_inst_uses_mapped(x, map, nmap) {
-    let k = ik(x);
-    var nslots = 0;
-    if (k == 2) { nslots = 1; }
-    else if (k == 3) { nslots = 2; }
-    else if (k == 4) { nslots = 1; }
-    else if (k == 5) { nslots = 2; }
-    else if (k == 8) { nslots = 1; }
-    else if (k == 10 && i_dst(x) != 0 - 1) { nslots = 1; }
-    var s = 0;
-    while (s < nslots) {
-        if (vtag(x + 32, s) == 1) {
-            let n = vnum(x + 32, s);
-            var j = 0;
-            while (j < nmap) {
-                if (get64(map + j * 16) == n || get64(map + j * 16 + 8) == n) { return 1; }
-                j = j + 1;
-            }
-        }
-        s = s + 1;
+fn cfg_inst_uses_mapped(x,map,nmap){
+  let k=ik(x);
+  var nslots=0;
+  if(k==2){nslots=1;}
+  else if(k==3){nslots=2;}
+  else if(k==4){nslots=1;}
+  else if(k==5){nslots=2;}
+  else if(k==8){nslots=1;}
+  else if(k==10&&i_dst(x)!=0-1){nslots=1;}
+  var s=0;
+  while(s<nslots){
+    if(vtag(x+32,s)==1){
+      let n=vnum(x+32,s);
+      var j=0;
+      while(j<nmap){
+        if(get64(map+j*16)==n||get64(map+j*16+8)==n){return 1;}
+        j=j+1;
+      }
     }
-    if (k == 9 || k == 13) {
-        let ap = i_argp(x);
-        var j = 0;
-        while (j < i_nargs(x)) {
-            if (get64(ap + j * 16) == 1) {
-                let n = get64(ap + j * 16 + 8);
-                var q = 0;
-                while (q < nmap) {
-                    if (get64(map + q * 16) == n || get64(map + q * 16 + 8) == n) { return 1; }
-                    q = q + 1;
-                }
-            }
-            j = j + 1;
+    s=s+1;
+  }
+  if(k==9||k==13){
+    let ap=i_argp(x);
+    var j=0;
+    while(j<i_nargs(x)){
+      if(get64(ap+j*16)==1){
+        let n=get64(ap+j*16+8);
+        var q=0;
+        while(q<nmap){
+          if(get64(map+q*16)==n||get64(map+q*16+8)==n){return 1;}
+          q=q+1;
         }
+      }
+      j=j+1;
     }
-    return 0;
+  }
+  return 0;
 }
-
 // Mapped locals (different names in each arm) must not be observable outside the arms.
-fn cfg_arm_locals_dead(f, s, tbi, fbi, map, nmap) {
-    if (nmap == 0) { return 1; }
-    let ts = get64(cfg_block(s, tbi) + 0);
-    let tt = get64(cfg_block(s, tbi) + 8);
-    let fs = get64(cfg_block(s, fbi) + 0);
-    let ft = get64(cfg_block(s, fbi) + 8);
-    var skip = 0;
-    var x = fn_head(f);
-    while (x != 0) {
-        if (x == ts) { skip = 1; }
-        else if (x == fs) { skip = 2; }
-        if (skip == 0) {
-            if (cfg_inst_uses_mapped(x, map, nmap) != 0) { return 0; }
-        }
-        if (skip == 1 && x == tt) { skip = 0; }
-        else if (skip == 2 && x == ft) { skip = 0; }
-        x = i_next(x);
+fn cfg_arm_locals_dead(f,s,tbi,fbi,map,nmap){
+  if(nmap==0){return 1;}
+  let ts=get64(cfg_block(s,tbi)+0);
+  let tt=get64(cfg_block(s,tbi)+8);
+  let fs=get64(cfg_block(s,fbi)+0);
+  let ft=get64(cfg_block(s,fbi)+8);
+  var skip=0;
+  var x=fn_head(f);
+  while(x!=0){
+    if(x==ts){skip=1;}
+    else if(x==fs){skip=2;}
+    if(skip==0){
+      if(cfg_inst_uses_mapped(x,map,nmap)!=0){return 0;}
     }
-    return 1;
+    if(skip==1&&x==tt){skip=0;}
+    else if(skip==2&&x==ft){skip=0;}
+    x=i_next(x);
+  }
+  return 1;
 }
-
-fn cfg_prev_of(f, y) {
-    var p = 0;
-    var x = fn_head(f);
-    while (x != 0 && x != y) {
-        p = x;
-        x = i_next(x);
-    }
-    if (x == 0) { return 0; }
-    return p;
+fn cfg_prev_of(f,y){
+  var p=0;
+  var x=fn_head(f);
+  while(x!=0&&x!=y){
+    p=x;
+    x=i_next(x);
+  }
+  if(x==0){return 0;}
+  return p;
 }
-
-fn cfg_fold_branch_arms(f, s) {
-    let nb = get64(s + 40);
-    let map = get64(s + 64);
-    var i = 0;
-    while (i < nb) {
-        let b = cfg_block(s, i);
-        let term = get64(b + 8);
-        if (ik(term) == 8) {
-            let tbi = get64(b + 48);
-            let fbi = get64(b + 56);
-            if (tbi >= 0 && fbi >= 0 && tbi != fbi) {
-                let tb = cfg_block(s, tbi);
-                let fb = cfg_block(s, fbi);
-                let tlast = get64(tb + 8);
-                let flast = get64(fb + 8);
-                let tk = ik(tlast);
-                let fk = ik(flast);
-                // Each arm must have this branch as its only predecessor and end either in
-                // an explicit jump or by falling through to the join block.
-                if (get64(tb + 24) == 1 && get64(fb + 24) == 1 &&
-                    (tk == 7 || (tk != 8 && tk != 10)) &&
-                    (fk == 7 || (fk != 8 && fk != 10))) {
-                    let tjoin = get64(tb + 48);
-                    let fjoin = get64(fb + 48);
-                    if (tjoin >= 0 && tjoin == fjoin && tjoin != tbi && tjoin != fbi) {
-                        let joinlab = cfg_canon_label(s, tjoin);
-                        if (joinlab != 0) {
-                            var tend = tlast;
-                            if (tk != 7) { tend = i_next(tlast); }
-                            var fend = flast;
-                            if (fk != 7) { fend = i_next(flast); }
-                            let tstart = cfg_block_body(s, tbi);
-                            let fstart = cfg_block_body(s, fbi);
-                            if (cfg_arm_match(tstart, tend, fstart, fend, map, s) != 0) {
-                                let nmap = get64(s + 88);
-                                if (cfg_arm_locals_dead(f, s, tbi, fbi, map, nmap) != 0) {
-                                    // Hoist the true arm's instructions before the branch, then
-                                    // make the branch an unconditional jump to the shared join.
-                                    if (tstart != tend) {
-                                        let before = cfg_prev_of(f, tstart);
-                                        let lastm = cfg_prev_of(f, tend);
-                                        if (before != 0) { put64(before + 104, tend); }
-                                        let px = cfg_prev_of(f, term);
-                                        put64(lastm + 104, term);
-                                        if (px == 0) {
-                                            put64(f + 24, tstart);
-                                        } else {
-                                            put64(px + 104, tstart);
-                                        }
-                                    }
-                                    cfg_to_jump(term, joinlab);
-                                    return 1;
-                                }
-                            }
-                        }
+fn cfg_fold_branch_arms(f,s){
+  let nb=get64(s+40);
+  let map=get64(s+64);
+  var i=0;
+  while(i<nb){
+    let b=cfg_block(s,i);
+    let term=get64(b+8);
+    if(ik(term)==8){
+      let tbi=get64(b+48);
+      let fbi=get64(b+56);
+      if(tbi>=0&&fbi>=0&&tbi!=fbi){
+        let tb=cfg_block(s,tbi);
+        let fb=cfg_block(s,fbi);
+        let tlast=get64(tb+8);
+        let flast=get64(fb+8);
+        let tk=ik(tlast);
+        let fk=ik(flast);
+        // Each arm must have this branch as its only predecessor and end either in
+        // an explicit jump or by falling through to the join block.
+        if(get64(tb+24)==1&&get64(fb+24)==1&&
+          (tk==7||(tk!=8&&tk!=10))&&
+          (fk==7||(fk!=8&&fk!=10))){
+          let tjoin=get64(tb+48);
+          let fjoin=get64(fb+48);
+          if(tjoin>=0&&tjoin==fjoin&&tjoin!=tbi&&tjoin!=fbi){
+            let joinlab=cfg_canon_label(s,tjoin);
+            if(joinlab!=0){
+              var tend=tlast;
+              if(tk!=7){tend=i_next(tlast);}
+              var fend=flast;
+              if(fk!=7){fend=i_next(flast);}
+              let tstart=cfg_block_body(s,tbi);
+              let fstart=cfg_block_body(s,fbi);
+              if(cfg_arm_match(tstart,tend,fstart,fend,map,s)!=0){
+                let nmap=get64(s+88);
+                if(cfg_arm_locals_dead(f,s,tbi,fbi,map,nmap)!=0){
+                  // Hoist the true arm's instructions before the branch, then
+                  // make the branch an unconditional jump to the shared join.
+                  if(tstart!=tend){
+                    let before=cfg_prev_of(f,tstart);
+                    let lastm=cfg_prev_of(f,tend);
+                    if(before!=0){put64(before+104,tend);}
+                    let px=cfg_prev_of(f,term);
+                    put64(lastm+104,term);
+                    if(px==0){
+                      put64(f+24,tstart);
+                    }else{
+                      put64(px+104,tstart);
                     }
+                  }
+                  cfg_to_jump(term,joinlab);
+                  return 1;
                 }
+              }
             }
+          }
         }
-        i = i + 1;
+      }
     }
-    return 0;
+    i=i+1;
+  }
+  return 0;
 }
-
 // ---------------------------------------------------------------- per function
-
-fn cfg_fix_function(f, s) {
-    var rounds = 0;
-    while (rounds < CFG_ROUNDS) {
-        rounds = rounds + 1;
-        if (cfg_build(f, s) == 0) { return 0; }
-        let ep = get64(s + 48) + 1;
-        put64(s + 48, ep);
-        cfg_analyze(f, s, ep);
-        var changed = cfg_const_rewrite(f, s, ep);
-        if (changed != 0) { continue; }
-        cfg_reach(s);
-        changed = cfg_drop_unreachable(f, s);
-        if (changed != 0) { continue; }
-        let nb = get64(s + 40);
-        var i = 0;
-        while (i < nb) {
-            if (cfg_redirect_target(f, s, i) != 0) {
-                changed = 1;
-                break;
-            }
-            i = i + 1;
-        }
-        if (changed != 0) { continue; }
-        if (cfg_drop_unused_labels(f, s) != 0) { continue; }
-        if (cfg_fold_branch_arms(f, s) != 0) { continue; }
-        if (cfg_merge_single(f, s) != 0) { continue; }
-        return 0;
+fn cfg_fix_function(f,s){
+  var rounds=0;
+  while(rounds<CFG_ROUNDS){
+    rounds=rounds+1;
+    if(cfg_build(f,s)==0){return 0;}
+    let ep=get64(s+48)+1;
+    put64(s+48,ep);
+    cfg_analyze(f,s,ep);
+    var changed=cfg_const_rewrite(f,s,ep);
+    if(changed!=0){continue;}
+    cfg_reach(s);
+    changed=cfg_drop_unreachable(f,s);
+    if(changed!=0){continue;}
+    let nb=get64(s+40);
+    var i=0;
+    while(i<nb){
+      if(cfg_redirect_target(f,s,i)!=0){
+        changed=1;
+        break;
+      }
+      i=i+1;
     }
+    if(changed!=0){continue;}
+    if(cfg_drop_unused_labels(f,s)!=0){continue;}
+    if(cfg_fold_branch_arms(f,s)!=0){continue;}
+    if(cfg_merge_single(f,s)!=0){continue;}
     return 0;
+  }
+  return 0;
 }
-
-fn cfg_module(h) {
-    // All storage is allocated in this frame, which outlives every per-function call.
-    let s = alloc(128);
-    put64(s + 0, alloc((TMP_MAX * 32)));
-    put64(s + 8, alloc((TMP_MAX * 24)));
-    put64(s + 16, alloc((CFG_HASH_SLOTS * 24)));
-    put64(s + 24, alloc(CFG_MAX_BLOCKS * CFG_BLOCK_BYTES));
-    put64(s + 32, alloc((CFG_MAX_BLOCKS * 8)));
-    put64(s + 64, alloc((CFG_MAP_MAX * 16)));
-    put64(s + 96, alloc((CFG_MAX_BLOCKS * 8)));
-    cfg_init_tables(s);
-    var f = fns(h);
-    while (f != 0) {
-        cfg_fix_function(f, s);
-        f = get64(f);
-    }
-    return 0;
+fn cfg_module(h){
+  // All storage is allocated in this frame, which outlives every per-function call.
+  let s=alloc(128);
+  put64(s+0,alloc((TMP_MAX*32)));
+  put64(s+8,alloc((TMP_MAX*24)));
+  put64(s+16,alloc((CFG_HASH_SLOTS*24)));
+  put64(s+24,alloc(CFG_MAX_BLOCKS*CFG_BLOCK_BYTES));
+  put64(s+32,alloc((CFG_MAX_BLOCKS*8)));
+  put64(s+64,alloc((CFG_MAP_MAX*16)));
+  put64(s+96,alloc((CFG_MAX_BLOCKS*8)));
+  cfg_init_tables(s);
+  var f=fns(h);
+  while(f!=0){
+    cfg_fix_function(f,s);
+    f=get64(f);
+  }
+  return 0;
 }

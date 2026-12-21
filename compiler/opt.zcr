@@ -7,182 +7,177 @@
 // conditions only ever become tN/pN so `ir/interp.py` still parses the output.
 // Tables are fixed-size indexed by tN (< TMP_MAX); over-cap names are skipped,never errored.
 // Epoch stamps invalidate table entries at block boundaries without clearing the arrays.
-
 include "ir.zcr";
-
 // Value table: [tag, num, epoch], 24 bytes per entry; only constants are recorded (tag is always 0).
 // Count table: [count, epoch], 16 bytes per entry; the epoch switches per "counting round",
 // which saves clearing the whole table for every function.
-const OPT_CAP = TMP_MAX;
-const OPT_VAL_BYTES = OPT_CAP * 24;
-const OPT_CNT_BYTES = OPT_CAP * 16;
-
-fn opt_tag(t, n, ep) {
-    if (get64(t + n * 24 + 16) != ep) { return 0 - 1; }
-    return get64(t + n * 24);
+const OPT_CAP=TMP_MAX;
+const OPT_VAL_BYTES=OPT_CAP*24;
+const OPT_CNT_BYTES=OPT_CAP*16;
+fn opt_tag(t,n,ep){
+  if(get64(t+n*24+16)!=ep){return 0-1;}
+  return get64(t+n*24);
 }
-fn opt_num(t, n, ep) { return get64(t + n * 24 + 8); }
-fn opt_set(t, n, ep, tag, num) {
-    put64(t + n * 24, tag);
-    put64(t + n * 24 + 8, num);
-    put64(t + n * 24 + 16, ep);
-    return 0;
+fn opt_num(t,n,ep){return get64(t+n*24+8);}
+fn opt_set(t,n,ep,tag,num){
+  put64(t+n*24,tag);
+  put64(t+n*24+8,num);
+  put64(t+n*24+16,ep);
+  return 0;
 }
-fn opt_clr(t, n) {
-    put64(t + n * 24 + 16, 0);           // 0 never equals an epoch (they start at 1)
-    return 0;
+fn opt_clr(t,n){
+  put64(t+n*24+16,0);// 0 never equals an epoch (they start at 1)
+  return 0;
 }
-
 // Known-bits table: [possible-one mask, epoch], 16 bytes per entry. A mask bit of 0 means
 // the value is known to have that bit clear; a mask of -1 means nothing is known. Epochs are
 // shared with the constant table so block boundaries invalidate both together.
-const OPT_MASK_BYTES = OPT_CAP * 16;
+const OPT_MASK_BYTES=OPT_CAP*16;
 // Whole-function join table: [possible-one mask, generation], 16 bytes per entry. The mask
 // is the union of the possible-one bits of every value the name can hold anywhere in the
 // current function (all definitions, including loop back-edges); the generation bumps once
 // per function, so a stale entry is never mistaken for a live one.
-const OPT_GMT_BYTES = OPT_CAP * 16;
+const OPT_GMT_BYTES=OPT_CAP*16;
 // Mask context: [epoch table, join table, join generation, mode], 32 bytes. The hot walk
 // passes this single pointer instead of four words; mode 0 is the main walk (epoch table
 // first, join as the cross-block fallback), mode 1 is the join fixed point (the join
 // itself, seeded at bottom for names defined in this function). Mode 2 disables
 // global facts when the iteration budget is exhausted.
-const MC_BYTES = 32;
-fn opt_mget(mt, n, ep) {
-    if (get64(mt + n * 16 + 8) != ep) { return 0 - 1; }
-    return get64(mt + n * 16);
+const MC_BYTES=32;
+fn opt_mget(mt,n,ep){
+  if(get64(mt+n*16+8)!=ep){return 0-1;}
+  return get64(mt+n*16);
 }
-fn opt_mset(mt, n, ep, v) {
-    put64(mt + n * 16, v);
-    put64(mt + n * 16 + 8, ep);
-    return 0;
+fn opt_mset(mt,n,ep,v){
+  put64(mt+n*16,v);
+  put64(mt+n*16+8,ep);
+  return 0;
 }
 // Join read. opt_join seeds destinations at bottom before iteration. A name with
 // no definition in the function is always unknown, including during iteration.
-fn opt_gget(mc, n) {
-    if (n < 0 || n >= OPT_CAP) { return 0 - 1; }
-    let gmt = get64(mc + 8);
-    if (get64(gmt + n * 16 + 8) != get64(mc + 16)) {
-        return 0 - 1;
-    }
-    return get64(gmt + n * 16);
+fn opt_gget(mc,n){
+  if(n<0||n>=OPT_CAP){return 0-1;}
+  let gmt=get64(mc+8);
+  if(get64(gmt+n*16+8)!=get64(mc+16)){
+    return 0-1;
+  }
+  return get64(gmt+n*16);
 }
 // OR-accumulate one definition's contribution into the join; returns 1 when it grew.
-fn opt_gupd(mc, n, m) {
-    if (n < 0 || n >= OPT_CAP) { return 0; }
-    let gmt = get64(mc + 8);
-    let fg = get64(mc + 16);
-    if (get64(gmt + n * 16 + 8) != fg) {
-        put64(gmt + n * 16, m);
-        put64(gmt + n * 16 + 8, fg);
-        if (m != 0) { return 1; }
-        return 0;
-    }
-    let cur = get64(gmt + n * 16);
-    if ((cur | m) != cur) {
-        put64(gmt + n * 16, cur | m);
-        return 1;
-    }
+fn opt_gupd(mc,n,m){
+  if(n<0||n>=OPT_CAP){return 0;}
+  let gmt=get64(mc+8);
+  let fg=get64(mc+16);
+  if(get64(gmt+n*16+8)!=fg){
+    put64(gmt+n*16,m);
+    put64(gmt+n*16+8,fg);
+    if(m!=0){return 1;}
     return 0;
+  }
+  let cur=get64(gmt+n*16);
+  if((cur|m)!=cur){
+    put64(gmt+n*16,cur|m);
+    return 1;
+  }
+  return 0;
 }
 // Possible-one bits of an operand. Mode 0 prefers the precise per-block epoch entry and
 // falls back to the whole-function join at block boundaries; mode 1 reads the join.
-fn opt_rmask(x, slot, mc, ep) {
-    let tag = vtag(x + 32, slot);
-    let n = vnum(x + 32, slot);
-    if (tag == 0) { return n; }
-    if (tag == 1 && n >= 0 && n < OPT_CAP) {
-        if (get64(mc + 24) == 1) { return opt_gget(mc, n); }
-        let mt = get64(mc);
-        if (get64(mt + n * 16 + 8) == ep) { return opt_mget(mt, n, ep); }
-        if (get64(mc + 24) == 2) { return 0 - 1; }
-        return opt_gget(mc, n);          // cross-block: fall back to the join
-    }
-    return 0 - 1;
+fn opt_rmask(x,slot,mc,ep){
+  let tag=vtag(x+32,slot);
+  let n=vnum(x+32,slot);
+  if(tag==0){return n;}
+  if(tag==1&&n>=0&&n<OPT_CAP){
+    if(get64(mc+24)==1){return opt_gget(mc,n);}
+    let mt=get64(mc);
+    if(get64(mt+n*16+8)==ep){return opt_mget(mt,n,ep);}
+    if(get64(mc+24)==2){return 0-1;}
+    return opt_gget(mc,n);// cross-block: fall back to the join
+  }
+  return 0-1;
 }
 // Record the possible-one bits of the instruction's destination: mode 0 stamps the
 // per-block epoch table, mode 1 OR-accumulates into the whole-function join.
-fn opt_defmask(x, mc, ep, dst) {
-    if (dst < 0 || dst >= OPT_CAP) { return 0; }
-    let k = ik(x);
-    var m = 0 - 1;
-    if (k == 1) {
-        m = i_imm(x);
-    } else if (k == 2) {
-        m = opt_rmask(x, 0, mc, ep);
-    } else if (k == 3) {
-        let op = i_f1(x);
-        if (op == 6) {
-            m = opt_rmask(x, 0, mc, ep) & opt_rmask(x, 1, mc, ep);
-        } else if (op == 7 || op == 8) {
-            // `|` and `^` may both set a bit when either side may have it set.
-            // A xor of the two masks is not a valid bound: both masks may hold a
-            // 1 while the underlying values still differ for some combination.
-            m = opt_rmask(x, 0, mc, ep) | opt_rmask(x, 1, mc, ep);
-        } else if (op == IR_U64_USHR) {
-            if (vtag(x + 32, 1) == 0) {
-                let sh = vnum(x + 32, 1);
-                let a = opt_rmask(x, 0, mc, ep);
-                if (sh >= 0 && sh < 64) {
-                    if (sh == 0) {
-                        m = a;
-                    } else {
-                        let mask = (1 << (64 - sh)) - 1;
-                        m = (a >> sh) & mask;
-                    }
-                }
-            }
-        } else if (op == 9 || op == 10) {
-            if (vtag(x + 32, 1) == 0) {
-                let sh = vnum(x + 32, 1);
-                let a = opt_rmask(x, 0, mc, ep);
-                if (sh >= 0 && sh < 64) {
-                    if (op == 9) {
-                        m = a << sh;
-                    } else if (a >= 0) {
-                        // Sign bit is known clear: arithmetic shift fills zeros.
-                        m = a >> sh;
-                    } else if (sh == 0) {
-                        m = a;
-                    } else {
-                        m = (a >> sh) | ((0 - 1) << (64 - sh));
-                    }
-                }
-            }
-        } else if (op >= 11 && op <= 16) {
-            m = 1;                        // relational operators yield 0 or 1
+fn opt_defmask(x,mc,ep,dst){
+  if(dst<0||dst>=OPT_CAP){return 0;}
+  let k=ik(x);
+  var m=0-1;
+  if(k==1){
+    m=i_imm(x);
+  }else if(k==2){
+    m=opt_rmask(x,0,mc,ep);
+  }else if(k==3){
+    let op=i_f1(x);
+    if(op==6){
+      m=opt_rmask(x,0,mc,ep)&opt_rmask(x,1,mc,ep);
+    }else if(op==7||op==8){
+      // `|` and `^` may both set a bit when either side may have it set.
+      // A xor of the two masks is not a valid bound: both masks may hold a
+      // 1 while the underlying values still differ for some combination.
+      m=opt_rmask(x,0,mc,ep)|opt_rmask(x,1,mc,ep);
+    }else if(op==IR_U64_USHR){
+      if(vtag(x+32,1)==0){
+        let sh=vnum(x+32,1);
+        let a=opt_rmask(x,0,mc,ep);
+        if(sh>=0&&sh<64){
+          if(sh==0){
+            m=a;
+          }else{
+            let mask=(1<<(64-sh))-1;
+            m=(a>>sh)&mask;
+          }
         }
-    } else if (k == 4) {
-        // Narrow loads are zero-extended into the i64 slot, so the high bits
-        // are known clear and a later truncation mask is a no-op.
-        if (i_f1(x) == 1) { m = 255; }
-        else if (i_f1(x) == 2) { m = 65535; }
-        else if (i_f1(x) == 4) { m = 4294967295; }
+      }
+    }else if(op==9||op==10){
+      if(vtag(x+32,1)==0){
+        let sh=vnum(x+32,1);
+        let a=opt_rmask(x,0,mc,ep);
+        if(sh>=0&&sh<64){
+          if(op==9){
+            m=a<<sh;
+          }else if(a>=0){
+            // Sign bit is known clear: arithmetic shift fills zeros.
+            m=a>>sh;
+          }else if(sh==0){
+            m=a;
+          }else{
+            m=(a>>sh)|((0-1)<<(64-sh));
+          }
+        }
+      }
+    }else if(op>=11&&op<=16){
+      m=1;// relational operators yield 0 or 1
     }
-    if (get64(mc + 24) == 1) { return opt_gupd(mc, dst, m); }
-    opt_mset(get64(mc), dst, ep, m);
-    return 0;
+  }else if(k==4){
+    // Narrow loads are zero-extended into the i64 slot, so the high bits
+    // are known clear and a later truncation mask is a no-op.
+    if(i_f1(x)==1){m=255;}
+    else if(i_f1(x)==2){m=65535;}
+    else if(i_f1(x)==4){m=4294967295;}
+  }
+  if(get64(mc+24)==1){return opt_gupd(mc,dst,m);}
+  opt_mset(get64(mc),dst,ep,m);
+  return 0;
 }
 // If `a & mask` is a no-op because a's possible-one bits are all inside mask, rewrite to Copy.
-fn opt_redundant_and(x, mc, ep) {
-    if (vtag(x + 32, 0) == 0 && vtag(x + 32, 1) == 1) {
-        let m1 = opt_rmask(x, 1, mc, ep);
-        let mask = vnum(x + 32, 0);
-        if (m1 >= 0 && (m1 & ((0 - 1) ^ mask)) == 0) {
-            opt_to_copy(x, 1, vnum(x + 32, 1));
-            return 1;
-        }
-    } else if (vtag(x + 32, 1) == 0 && vtag(x + 32, 0) == 1) {
-        let m0 = opt_rmask(x, 0, mc, ep);
-        let mask = vnum(x + 32, 1);
-        if (m0 >= 0 && (m0 & ((0 - 1) ^ mask)) == 0) {
-            opt_to_copy(x, 1, vnum(x + 32, 0));
-            return 1;
-        }
+fn opt_redundant_and(x,mc,ep){
+  if(vtag(x+32,0)==0&&vtag(x+32,1)==1){
+    let m1=opt_rmask(x,1,mc,ep);
+    let mask=vnum(x+32,0);
+    if(m1>=0&&(m1&((0-1)^mask))==0){
+      opt_to_copy(x,1,vnum(x+32,1));
+      return 1;
     }
-    return 0;
+  }else if(vtag(x+32,1)==0&&vtag(x+32,0)==1){
+    let m0=opt_rmask(x,0,mc,ep);
+    let mask=vnum(x+32,1);
+    if(m0>=0&&(m0&((0-1)^mask))==0){
+      opt_to_copy(x,1,vnum(x+32,0));
+      return 1;
+    }
+  }
+  return 0;
 }
-
 // ---------------------------------------------------------------- Whole-function join
 //
 // The epoch table forgets everything at a block boundary, so a loop-carried value is
@@ -191,147 +186,138 @@ fn opt_redundant_and(x, mc, ep) {
 // tN, the union of the possible-one bits of all values it can hold (including back-edges).
 // Only destinations are seeded at bottom. Entries only ever grow. Iterate with a
 // fixed work budget; a partial lattice result must never justify an optimization.
-
-fn opt_join(f, mc) {
-    put64(mc + 24, 1);                   // join mode for the transfer below
-    var x = fn_head(f);
-    while (x != 0) {
-        if (i_isdef(x) != 0) { opt_gupd(mc, i_dst(x), 0); }
-        x = i_next(x);
+fn opt_join(f,mc){
+  put64(mc+24,1);// join mode for the transfer below
+  var x=fn_head(f);
+  while(x!=0){
+    if(i_isdef(x)!=0){opt_gupd(mc,i_dst(x),0);}
+    x=i_next(x);
+  }
+  var changed=1;
+  var budget=64;
+  while(changed!=0&&budget>0){
+    changed=0;
+    budget=budget-1;
+    x=fn_head(f);
+    while(x!=0){
+      if(i_isdef(x)!=0){
+        if(opt_defmask(x,mc,0,i_dst(x))!=0){changed=1;}
+      }
+      x=i_next(x);
     }
-    var changed = 1;
-    var budget = 64;
-    while (changed != 0 && budget > 0) {
-        changed = 0;
-        budget = budget - 1;
-        x = fn_head(f);
-        while (x != 0) {
-            if (i_isdef(x) != 0) {
-                if (opt_defmask(x, mc, 0, i_dst(x)) != 0) { changed = 1; }
-            }
-            x = i_next(x);
-        }
-    }
-    put64(mc + 24, changed * 2);
-    return 0;
+  }
+  put64(mc+24,changed*2);
+  return 0;
 }
-
 // Replace an operand with a known value. slot is relative to the instruction's x+32. With allow_imm == 0
 // only tN/pN are substituted — the table holds no tN aliases, so in practice nothing changes (see the file header).
-fn opt_rw(x, slot, t, ep, allow_imm) {
-    if (vtag(x + 32, slot) != 1) { return 0; }
-    let n = vnum(x + 32, slot);
-    if (n >= OPT_CAP) { return 0; }
-    let tag = opt_tag(t, n, ep);
-    if (tag == 0 - 1) { return 0; }
-    if (tag == 0 && allow_imm == 0) { return 0; }
-    vset(x + 32, slot, tag, opt_num(t, n, ep));
-    return 0;
+fn opt_rw(x,slot,t,ep,allow_imm){
+  if(vtag(x+32,slot)!=1){return 0;}
+  let n=vnum(x+32,slot);
+  if(n>=OPT_CAP){return 0;}
+  let tag=opt_tag(t,n,ep);
+  if(tag==0-1){return 0;}
+  if(tag==0&&allow_imm==0){return 0;}
+  vset(x+32,slot,tag,opt_num(t,n,ep));
+  return 0;
 }
-
 // ---------------------------------------------------------------- Counting
 //
 // Only "read" uses are counted, dst does not count. The rule must match the deletion pass: when a
 // Copy is removed its source is decremented, otherwise a chain of bogus "someone still uses it" is left behind.
-
-fn opt_cnt(c, n, ep) {
-    if (get64(c + n * 16 + 8) != ep) { return 0; }
-    return get64(c + n * 16);
+fn opt_cnt(c,n,ep){
+  if(get64(c+n*16+8)!=ep){return 0;}
+  return get64(c+n*16);
 }
-
-fn opt_bump(c, n, d, ep) {
-    if (get64(c + n * 16 + 8) != ep) {
-        put64(c + n * 16, d);
-        put64(c + n * 16 + 8, ep);
-    } else {
-        put64(c + n * 16, get64(c + n * 16) + d);
-    }
-    return 0;
+fn opt_bump(c,n,d,ep){
+  if(get64(c+n*16+8)!=ep){
+    put64(c+n*16,d);
+    put64(c+n*16+8,ep);
+  }else{
+    put64(c+n*16,get64(c+n*16)+d);
+  }
+  return 0;
 }
-
-fn opt_bump_val(c, base, slot, ep) {
-    if (vtag(base, slot) == 1) {
-        let n = vnum(base, slot);
-        if (n < OPT_CAP) { opt_bump(c, n, 1, ep); }
-    }
-    return 0;
+fn opt_bump_val(c,base,slot,ep){
+  if(vtag(base,slot)==1){
+    let n=vnum(base,slot);
+    if(n<OPT_CAP){opt_bump(c,n,1,ep);}
+  }
+  return 0;
 }
-
-fn opt_count(f, c, ep) {
-    var x = fn_head(f);
-    while (x != 0) {
-        let k = ik(x);
-        if (k == 2) {                        // Copy: reads the source
-            opt_bump_val(c, x + 32, 0, ep);
-        } else if (k == 3) {                 // Binop: reads both operands
-            opt_bump_val(c, x + 32, 0, ep);
-            opt_bump_val(c, x + 32, 1, ep);
-        } else if (k == 4) {                 // Load: reads the base
-            opt_bump_val(c, x + 32, 0, ep);
-        } else if (k == 5) {                 // Store: reads the base and the value
-            opt_bump_val(c, x + 32, 0, ep);
-            opt_bump_val(c, x + 32, 1, ep);
-        } else if (k == 8) {                 // Branch: reads the condition
-            opt_bump_val(c, x + 32, 0, ep);
-        } else if (k == 9 || k == 13) {      // Call / Syscall: reads every tN argument
-            let ap = i_argp(x);
-            var j = 0;
-            while (j < i_nargs(x)) {
-                if (get64(ap + j * 16) == 1) {
-                    let n = get64(ap + j * 16 + 8);
-                    if (n < OPT_CAP) { opt_bump(c, n, 1, ep); }
-                }
-                j = j + 1;
-            }
-        } else if (k == 10) {                // Ret: reads the return value when dst != -1
-            if (i_dst(x) != 0 - 1) {
-                opt_bump_val(c, x + 32, 0, ep);
-            }
+fn opt_count(f,c,ep){
+  var x=fn_head(f);
+  while(x!=0){
+    let k=ik(x);
+    if(k==2){// Copy: reads the source
+      opt_bump_val(c,x+32,0,ep);
+    }else if(k==3){// Binop: reads both operands
+      opt_bump_val(c,x+32,0,ep);
+      opt_bump_val(c,x+32,1,ep);
+    }else if(k==4){// Load: reads the base
+      opt_bump_val(c,x+32,0,ep);
+    }else if(k==5){// Store: reads the base and the value
+      opt_bump_val(c,x+32,0,ep);
+      opt_bump_val(c,x+32,1,ep);
+    }else if(k==8){// Branch: reads the condition
+      opt_bump_val(c,x+32,0,ep);
+    }else if(k==9||k==13){// Call / Syscall: reads every tN argument
+      let ap=i_argp(x);
+      var j=0;
+      while(j<i_nargs(x)){
+        if(get64(ap+j*16)==1){
+          let n=get64(ap+j*16+8);
+          if(n<OPT_CAP){opt_bump(c,n,1,ep);}
         }
-        x = i_next(x);
+        j=j+1;
+      }
+    }else if(k==10){// Ret: reads the return value when dst != -1
+      if(i_dst(x)!=0-1){
+        opt_bump_val(c,x+32,0,ep);
+      }
     }
-    return 0;
+    x=i_next(x);
+  }
+  return 0;
 }
-
 // Remove dead Const/Copy. Returns how many were removed; 0 means nothing moved.
-fn opt_dce(f, c, ep) {
-    var prev = 0;
-    var x = fn_head(f);
-    var killed = 0;
-    while (x != 0) {
-        let nx = i_next(x);
-        let k = ik(x);
-        let dst = i_dst(x);
-        var dead = 0;
-        if ((k == 1 || k == 2) && dst >= 0 && dst < OPT_CAP) {
-            if (opt_cnt(c, dst, ep) == 0) {
-                dead = 1;
-            } else if (k == 2 && vtag(x + 32, 0) == 1 && vnum(x + 32, 0) == dst) {
-                dead = 1;              // a self-copy defines nothing (counts stay balanced below)
-            }
-        }
-        if (dead != 0) {
-            if (k == 2) {                    // the Copy's source loses one reader
-                if (vtag(x + 32, 0) == 1) {
-                    let n = vnum(x + 32, 0);
-                    if (n < OPT_CAP) { opt_bump(c, n, 0 - 1, ep); }
-                }
-            }
-            if (prev == 0) {
-                put64(f + 24, nx);
-            } else {
-                put64(prev + 104, nx);
-            }
-            if (fn_tail(f) == x) { put64(f + 32, prev); }
-            killed = killed + 1;
-        } else {
-            prev = x;
-        }
-        x = nx;
+fn opt_dce(f,c,ep){
+  var prev=0;
+  var x=fn_head(f);
+  var killed=0;
+  while(x!=0){
+    let nx=i_next(x);
+    let k=ik(x);
+    let dst=i_dst(x);
+    var dead=0;
+    if((k==1||k==2)&&dst>=0&&dst<OPT_CAP){
+      if(opt_cnt(c,dst,ep)==0){
+        dead=1;
+      }else if(k==2&&vtag(x+32,0)==1&&vnum(x+32,0)==dst){
+        dead=1;// a self-copy defines nothing (counts stay balanced below)
+      }
     }
-    return killed;
+    if(dead!=0){
+      if(k==2){// the Copy's source loses one reader
+        if(vtag(x+32,0)==1){
+          let n=vnum(x+32,0);
+          if(n<OPT_CAP){opt_bump(c,n,0-1,ep);}
+        }
+      }
+      if(prev==0){
+        put64(f+24,nx);
+      }else{
+        put64(prev+104,nx);
+      }
+      if(fn_tail(f)==x){put64(f+32,prev);}
+      killed=killed+1;
+    }else{
+      prev=x;
+    }
+    x=nx;
+  }
+  return killed;
 }
-
 // ---------------------------------------------------------------- Copy folding (cross-block)
 //
 // The block-local propagator rewrites reads through `tY = copy tS`, but the copy itself and
@@ -357,160 +343,322 @@ fn opt_dce(f, c, ep) {
 // keeps finding folds (a redirect can create a fresh param copy for case A). Restriction:
 // the def and the copy must be adjacent surviving instructions — an intervening Label
 // (block boundary) or any other instruction that touches `tY` keeps the copy in place.
-
 // Shared opt context packs the tables and epochs the module walk needs into
 // one pointer: [count table, def-count table, value epoch, count epoch,
 // def-count generation]. Both the fold walk and the module loop read epochs
 // from here instead of keeping them as live locals — the S10b self-build spill
 // budget is sensitive to live-variable growth in opt_module/opt_copy_fold, as
 // the earlier mask-context packing showed.
-const CC_BYTES = 40;
-fn opt_dcnt(cc, n) {
-    if (n < 0 || n >= OPT_CAP) { return 0; }
-    let dc = get64(cc + 8);
-    if (get64(dc + n * 16 + 8) != get64(cc + 32)) { return 0; }
-    return get64(dc + n * 16);
+const CC_BYTES=40;
+fn opt_dcnt(cc,n){
+  if(n<0||n>=OPT_CAP){return 0;}
+  let dc=get64(cc+8);
+  if(get64(dc+n*16+8)!=get64(cc+32)){return 0;}
+  return get64(dc+n*16);
 }
-
-fn opt_dcnt_dec(cc, n) {
-    if (n < 0 || n >= OPT_CAP) { return 0; }
-    let dc = get64(cc + 8);
-    if (get64(dc + n * 16 + 8) == get64(cc + 32)) {
-        put64(dc + n * 16, get64(dc + n * 16) - 1);
-    }
-    return 0;
+fn opt_dcnt_dec(cc,n){
+  if(n<0||n>=OPT_CAP){return 0;}
+  let dc=get64(cc+8);
+  if(get64(dc+n*16+8)==get64(cc+32)){
+    put64(dc+n*16,get64(dc+n*16)-1);
+  }
+  return 0;
 }
-
 // Count definitions per tN for the current generation; dc is [count, generation] per name.
-fn opt_defcount(f, cc) {
-    let dc = get64(cc + 8);
-    let dgen = get64(cc + 32);
-    var x = fn_head(f);
-    while (x != 0) {
-        if (i_isdef(x) != 0) {
-            let d = i_dst(x);
-            if (d >= 0 && d < OPT_CAP) {
-                if (get64(dc + d * 16 + 8) != dgen) {
-                    put64(dc + d * 16, 1);
-                    put64(dc + d * 16 + 8, dgen);
-                } else {
-                    put64(dc + d * 16, get64(dc + d * 16) + 1);
-                }
-            }
+fn opt_defcount(f,cc){
+  let dc=get64(cc+8);
+  let dgen=get64(cc+32);
+  var x=fn_head(f);
+  while(x!=0){
+    if(i_isdef(x)!=0){
+      let d=i_dst(x);
+      if(d>=0&&d<OPT_CAP){
+        if(get64(dc+d*16+8)!=dgen){
+          put64(dc+d*16,1);
+          put64(dc+d*16+8,dgen);
+        }else{
+          put64(dc+d*16,get64(dc+d*16)+1);
         }
-        x = i_next(x);
+      }
     }
-    return 0;
+    x=i_next(x);
+  }
+  return 0;
 }
-
-fn opt_rep_slot(x, slot, from, to_tag, to_num) {
-    if (vtag(x + 32, slot) == 1 && vnum(x + 32, slot) == from) {
-        vset(x + 32, slot, to_tag, to_num);
-    }
-    return 0;
+fn opt_rep_slot(x,slot,from,to_tag,to_num){
+  if(vtag(x+32,slot)==1&&vnum(x+32,slot)==from){
+    vset(x+32,slot,to_tag,to_num);
+  }
+  return 0;
 }
-
 // Replace every read of tN `from` with (to_tag, to_num). The read positions mirror
 // opt_count exactly; a name is never an operand where a parameter would be illegal.
-fn opt_replace_uses(f, from, to_tag, to_num) {
-    var x = fn_head(f);
-    while (x != 0) {
-        let k = ik(x);
-        if (k == 2) {
-            opt_rep_slot(x, 0, from, to_tag, to_num);
-        } else if (k == 3) {
-            opt_rep_slot(x, 0, from, to_tag, to_num);
-            opt_rep_slot(x, 1, from, to_tag, to_num);
-        } else if (k == 4) {
-            opt_rep_slot(x, 0, from, to_tag, to_num);
-        } else if (k == 5) {
-            opt_rep_slot(x, 0, from, to_tag, to_num);
-            opt_rep_slot(x, 1, from, to_tag, to_num);
-        } else if (k == 8) {
-            opt_rep_slot(x, 0, from, to_tag, to_num);
-        } else if (k == 9 || k == 13) {
-            let ap = i_argp(x);
-            var j = 0;
-            while (j < i_nargs(x)) {
-                if (get64(ap + j * 16) == 1 && get64(ap + j * 16 + 8) == from) {
-                    put64(ap + j * 16, to_tag);
-                    put64(ap + j * 16 + 8, to_num);
-                }
-                j = j + 1;
-            }
-        } else if (k == 10) {
-            if (i_dst(x) != 0 - 1) {
-                opt_rep_slot(x, 0, from, to_tag, to_num);
-            }
+fn opt_replace_uses(f,from,to_tag,to_num){
+  var x=fn_head(f);
+  while(x!=0){
+    let k=ik(x);
+    if(k==2){
+      opt_rep_slot(x,0,from,to_tag,to_num);
+    }else if(k==3){
+      opt_rep_slot(x,0,from,to_tag,to_num);
+      opt_rep_slot(x,1,from,to_tag,to_num);
+    }else if(k==4){
+      opt_rep_slot(x,0,from,to_tag,to_num);
+    }else if(k==5){
+      opt_rep_slot(x,0,from,to_tag,to_num);
+      opt_rep_slot(x,1,from,to_tag,to_num);
+    }else if(k==8){
+      opt_rep_slot(x,0,from,to_tag,to_num);
+    }else if(k==9||k==13){
+      let ap=i_argp(x);
+      var j=0;
+      while(j<i_nargs(x)){
+        if(get64(ap+j*16)==1&&get64(ap+j*16+8)==from){
+          put64(ap+j*16,to_tag);
+          put64(ap+j*16+8,to_num);
         }
-        x = i_next(x);
+        j=j+1;
+      }
+    }else if(k==10){
+      if(i_dst(x)!=0-1){
+        opt_rep_slot(x,0,from,to_tag,to_num);
+      }
     }
-    return 0;
+    x=i_next(x);
+  }
+  return 0;
 }
-
-fn opt_unlink(f, prev, x, nx) {
-    if (prev == 0) {
-        put64(f + 24, nx);
-    } else {
-        put64(prev + 104, nx);
-    }
-    if (fn_tail(f) == x) { put64(f + 32, prev); }
-    return 0;
+fn opt_unlink(f,prev,x,nx){
+  if(prev==0){
+    put64(f+24,nx);
+  }else{
+    put64(prev+104,nx);
+  }
+  if(fn_tail(f)==x){put64(f+32,prev);}
+  return 0;
 }
-
 // Fold copies per the two rules above. Returns how many copies were folded.
-fn opt_copy_fold(f, cc) {
-    let c = get64(cc);
-    let ep = get64(cc + 24);             // count epoch (opt_cnt/opt_bump), not the value epoch
-    opt_defcount(f, cc);
-    var folded = 0;
-    var prev = 0;
-    var entry = 1;
-    var x = fn_head(f);
-    while (x != 0) {
-        let nx = i_next(x);
-        let kind = ik(x);
-        if (kind != 2) {
-            if (kind == 6 || kind == 7 || kind == 8 || kind == 10) { entry = 0; }
-            prev = x;
-            x = nx;
-            continue;
-        }
-        let y = i_dst(x);
-        let stag = vtag(x + 32, 0);
-        let snum = vnum(x + 32, 0);
-        if (y < 0 || y >= OPT_CAP) {
-            prev = x;
-            x = nx;
-            continue;
-        }
-        // Case B: the adjacent instruction is tX's unique def and the copy is its only read.
-        if (prev != 0 && stag == 1 && snum >= 0 && snum < OPT_CAP && snum != y &&
-            i_isdef(prev) != 0 && i_dst(prev) == snum &&
-            opt_dcnt(cc, snum) == 1 && opt_cnt(c, snum, ep) == 1) {
-            put64(prev + 8, y);          // the def now writes tY
-            opt_bump(c, snum, 0 - 1, ep);
-            opt_dcnt_dec(cc, snum);
-            // tY loses the copy's def and gains prev's: the count is unchanged.
-            opt_unlink(f, prev, x, nx);
-            folded = folded + 1;
-            x = nx;                      // prev stays: the def is now the fold anchor
-            continue;
-        }
-        // Case A: the entry-prefix copy dominates defined reads of its name.
-        if (entry != 0 && stag == 2 && opt_dcnt(cc, y) == 1) {
-            opt_replace_uses(f, y, 2, snum);
-            opt_unlink(f, prev, x, nx);
-            folded = folded + 1;
-            x = nx;
-            continue;
-        }
-        prev = x;
-        x = nx;
-    }
-    return folded;
+fn opt_reads(x,d){
+ let k=ik(x);
+ if(k==2||k==4||(k==10&&i_dst(x)!=0-1)){return opt_read_slot(x,0,d);}
+ if(k==3||k==5){return opt_read_slot(x,0,d)+opt_read_slot(x,1,d);}
+ if(k==8){return opt_read_slot(x,0,d);}
+ if(k==9||k==13){let ap=i_argp(x);var j=0;while(j<i_nargs(x)){if(get64(ap+j*16)==1&&get64(ap+j*16+8)==d){return 1;}j=j+1;}}
+ return 0;
 }
-
+fn opt_kill_at(f,t,d){
+ var x=fn_head(f);
+ while(x!=0&&!(ik(x)==6&&i_f1(x)==t)){x=i_next(x);}
+ if(x==0){return 0;}
+ var y=i_next(x);
+ while(y!=0){
+  if(opt_reads(y,d)!=0){return 0;}
+  if(i_isdef(y)!=0&&i_dst(y)==d){return 1;}
+  let ky=ik(y);
+  if(ky==7||ky==8){return 0;}
+  if(ky==10){return 1;}
+  y=i_next(y);
+ }
+ return 0;
+}
+fn opt_dead_scan(f,x,d){
+ let k=ik(x);var y=i_next(x);var n=0;
+ while(y!=0&&n<24){
+  let ky=ik(y);
+  if(ky==6||ky==7||ky==8||ky==10){
+   if((k==1||k==2)&&opt_reads(y,d)==0){
+    if(ky==7&&opt_kill_at(f,i_f1(y),d)!=0){return 1;}
+    if(ky==8&&opt_kill_at(f,i_f1(y),d)!=0&&opt_kill_at(f,i_imm(y),d)!=0){return 1;}
+   }
+   return 0;
+  }
+  if(opt_reads(y,d)!=0){return 0;}
+  if(i_isdef(y)!=0&&i_dst(y)==d){return 1;}
+  y=i_next(y);n=n+1;
+ }
+ return 0;
+}
+fn opt_dead_defs(f){
+ var prev=0;var x=fn_head(f);var killed=0;
+ while(x!=0){
+  let nx=i_next(x);let k=ik(x);
+  if(k==1||k==2||(k==3&&i_f1(x)!=4&&i_f1(x)!=5&&i_f1(x)!=IR_U64_UDIV&&i_f1(x)!=IR_U64_UREM)){
+   let d=i_dst(x);
+   if(d>=0&&d<OPT_CAP&&opt_dead_scan(f,x,d)!=0){opt_unlink(f,prev,x,nx);killed=killed+1;x=nx;continue;}
+  }
+  prev=x;x=nx;
+ }
+ return killed;
+}
+fn opt_read_count(x,d){
+ let k=ik(x);
+ if(k==2||k==4||(k==10&&i_dst(x)!=0-1)){return opt_read_slot(x,0,d);}
+ if(k==3||k==5){return opt_read_slot(x,0,d)+opt_read_slot(x,1,d);}
+ if(k==8){return opt_read_slot(x,0,d);}
+ var c=0;
+ if(k==9||k==13){let ap=i_argp(x);var j=0;while(j<i_nargs(x)){if(get64(ap+j*16)==1&&get64(ap+j*16+8)==d){c=c+1;}j=j+1;}}
+ return c;
+}
+fn opt_chain_prep(f,x,c){
+ let y=i_next(x);
+ if(ik(x)!=3||y==0||i_dst(x)<0||y==x){return 0;}
+ let a=i_dst(x);let op=i_f1(x);
+ var tv=0-1;
+ if(op!=1&&op!=2&&op!=3&&op!=6&&op!=7&&op!=8&&op!=9&&op!=10&&op!=IR_U64_USHR){return 0;}
+ if(vtag(x+32,0)==1&&vtag(x+32,1)==0){tv=vnum(x+32,0);}
+ else if(vtag(x+32,1)==1&&vtag(x+32,0)==0){tv=vnum(x+32,1);}
+ if(tv<0||tv>=OPT_CAP){return 0;}
+ let z=i_next(y);
+ if(ik(y)!=3||i_dst(y)<0||z==0||ik(z)!=2||i_dst(z)!=tv||vtag(z+32,0)!=1||vnum(z+32,0)!=i_dst(y)){return 0;}
+ let b=i_dst(y);
+ if(!((vtag(y+32,0)==1&&vnum(y+32,0)==a&&vtag(y+32,1)==0&&vnum(y+32,1)==4294967295)||(vtag(y+32,1)==1&&vnum(y+32,1)==a&&vtag(y+32,0)==0&&vnum(y+32,0)==4294967295))){return 0;}
+ if(a==tv||b==tv||b==a||b>=OPT_CAP){return 0;}
+ put64(c,a);put64(c+8,tv);put64(c+16,b);put64(c+24,z);put64(c+32,x);put64(c+56,y);
+ return 1;
+}
+fn opt_chain_uses(f,c){
+ let a=get64(c);let b=get64(c+16);
+ var da=0;var ra=0;var db=0;var rb=0;var q=fn_head(f);
+ while(q!=0){
+  if(i_isdef(q)!=0){if(i_dst(q)==a){da=da+1;}if(i_dst(q)==b){db=db+1;}}
+  ra=ra+opt_read_count(q,a);rb=rb+opt_read_count(q,b);
+  q=i_next(q);
+ }
+ if(da==1&&ra==1&&db==1&&rb>=2){put64(c+48,rb);return 1;}
+ return 0;
+}
+fn opt_chain_scan(f,c){
+ let tv=get64(c+8);let b=get64(c+16);
+ let after=i_next(get64(c+24));put64(c+40,after);
+ var w=after;var rep=0;
+ while(w!=0){
+  let k=ik(w);
+  if(k==6||k==7||k==10){break;}
+  if(i_isdef(w)!=0&&i_dst(w)==tv){return 0;}
+  if(k==3){
+   if(vtag(w+32,0)==1&&vnum(w+32,0)==b){vset(w+32,0,1,tv);rep=rep+1;}
+   if(vtag(w+32,1)==1&&vnum(w+32,1)==b){vset(w+32,1,1,tv);rep=rep+1;}
+  }else if(k==2||k==4||k==8){
+   if(vtag(w+32,0)==1&&vnum(w+32,0)==b){vset(w+32,0,1,tv);rep=rep+1;}
+  }else if(k==5){
+   if(vtag(w+32,0)==1&&vnum(w+32,0)==b){vset(w+32,0,1,tv);rep=rep+1;}
+   if(vtag(w+32,1)==1&&vnum(w+32,1)==b){vset(w+32,1,1,tv);rep=rep+1;}
+  }else if(k==9||k==13||k==1||k==11||k==12){
+   if(opt_read_count(w,b)!=0){return 0;}
+  }
+  if(k==8){break;}
+  w=i_next(w);
+ }
+ if(rep+1!=get64(c+48)){return 0;}
+ return 1;
+}
+fn opt_chain_apply(f,c){
+ let x=get64(c+32);let y=get64(c+56);let z=get64(c+24);let tv=get64(c+8);let a=get64(c);
+ put64(x+8,tv);put64(y+8,tv);
+ if(vtag(y+32,0)==1&&vnum(y+32,0)==a){vset(y+32,0,1,tv);}else{vset(y+32,1,1,tv);}
+ put64(y+104,get64(c+40));
+ if(fn_tail(f)==z){put64(f+32,y);}
+ return 0;
+}
+fn opt_chain(f){
+ let c=alloc(64);var x=fn_head(f);
+ while(x!=0){
+  if(ik(x)==3&&opt_chain_prep(f,x,c)!=0&&opt_chain_uses(f,c)!=0&&opt_chain_scan(f,c)!=0){opt_chain_apply(f,c);return 1;}
+  x=i_next(x);
+ }
+ return 0;
+}
+fn opt_sink_match(f,cc,x,c){
+ if(ik(x)!=2){return 0;}
+ let tc=i_dst(x);let ts=vnum(x+32,0);let u=i_next(x);
+ if(tc<0||tc>=OPT_CAP||ts<0||ts>=OPT_CAP||tc==ts||vtag(x+32,0)!=1||u==0||ik(u)!=3||i_dst(u)!=ts||(i_f1(u)!=1&&i_f1(u)!=2)||vtag(u+32,0)!=1||vnum(u+32,0)!=ts||vtag(u+32,1)!=0||opt_dcnt(cc,tc)!=1){return 0;}
+ var y=i_next(u);var r=0;var m=0;
+ while(y!=0){
+  let ky=ik(y);
+  if(ky==6||ky==7||ky==8||ky==10){break;}
+  if(opt_read_count(y,ts)!=0){return 0;}
+  if(i_isdef(y)!=0&&i_dst(y)==ts){return 0;}
+  let cr=opt_read_count(y,tc);
+  if(cr!=0){r=y;m=m+cr;}
+  y=i_next(y);
+ }
+ if(r==0||m<=0||opt_cnt(get64(cc),tc,get64(cc+24))!=m){return 0;}
+ put64(c,tc);put64(c+8,ts);put64(c+16,u);put64(c+24,r);put64(c+32,i_next(u));put64(c+40,i_next(r));put64(c+48,m);
+ return 1;
+}
+fn opt_sink_apply(f,cc,prev,c){
+ let tc=get64(c);let ts=get64(c+8);let m=get64(c+48);
+ if(prev==0){put64(f+24,get64(c+32));}else{put64(prev+104,get64(c+32));}
+ put64(get64(c+16)+104,get64(c+40));put64(get64(c+24)+104,get64(c+16));
+ if(get64(c+40)==0){put64(f+32,get64(c+16));}
+ opt_replace_uses(f,tc,1,ts);
+ let cp=get64(cc);let ep=get64(cc+24);
+ opt_bump(cp,ts,m-1,ep);opt_bump(cp,tc,0-m,ep);opt_dcnt_dec(cc,tc);
+ return get64(c+32);
+}
+fn opt_sink_copy(f,cc){
+ let c=alloc(56);
+ var prev=0;var x=fn_head(f);var changed=0;
+ while(x!=0){
+  let nx=i_next(x);
+  if(opt_sink_match(f,cc,x,c)!=0){
+   x=opt_sink_apply(f,cc,prev,c);changed=changed+1;continue;
+  }
+  prev=x;x=nx;
+ }
+ return changed;
+}
+fn opt_copy_fold(f,cc){
+  let c=get64(cc);
+  let ep=get64(cc+24);// count epoch (opt_cnt/opt_bump), not the value epoch
+  opt_defcount(f,cc);
+  var folded=0;
+  var prev=0;
+  var entry=1;
+  var x=fn_head(f);
+  while(x!=0){
+    let nx=i_next(x);
+    let kind=ik(x);
+    if(kind!=2){
+      if(kind==6||kind==7||kind==8||kind==10){entry=0;}
+      prev=x;
+      x=nx;
+      continue;
+    }
+    let y=i_dst(x);
+    let stag=vtag(x+32,0);
+    let snum=vnum(x+32,0);
+    if(y<0||y>=OPT_CAP){
+      prev=x;
+      x=nx;
+      continue;
+    }
+    // Case B: the adjacent instruction is tX's unique def and the copy is its only read.
+    if(prev!=0&&stag==1&&snum>=0&&snum<OPT_CAP&&snum!=y&&
+      i_isdef(prev)!=0&&i_dst(prev)==snum&&
+      opt_dcnt(cc,snum)==1&&opt_cnt(c,snum,ep)==1){
+      put64(prev+8,y);// the def now writes tY
+      opt_bump(c,snum,0-1,ep);
+      opt_dcnt_dec(cc,snum);
+      // tY loses the copy's def and gains prev's: the count is unchanged.
+      opt_unlink(f,prev,x,nx);
+      folded=folded+1;
+      x=nx;// prev stays: the def is now the fold anchor
+      continue;
+    }
+    // Case A: the entry-prefix copy dominates defined reads of its name.
+    if(entry!=0&&stag==2&&opt_dcnt(cc,y)==1){
+      opt_replace_uses(f,y,2,snum);
+      opt_unlink(f,prev,x,nx);
+      folded=folded+1;
+      x=nx;
+      continue;
+    }
+    prev=x;
+    x=nx;
+  }
+  return folded;
+}
 // ---------------------------------------------------------------- Algebraic simplification
 //
 // Phase 4a: only the part that needs no CFG.
@@ -518,398 +666,377 @@ fn opt_copy_fold(f, cc) {
 //   * identities/zeros: x+0, x-0, x*1, x*0, x&0, x&-1, x|0, x^0, x<<0, x>>0;
 //   * x * 2^k -> x << k (k=1..62; 2^63 is negative, leave it alone).
 // Constant folding of division/modulo and shifts comes later: signed semantics are subtler.
-
-fn opt_pow2(v) {
-    if (v <= 0) { return 0 - 1; }
-    var k = 0;
-    var x = v;
-    while (x > 1) {
-        if ((x & 1) != 0) { return 0 - 1; }
-        x = x >> 1;
-        k = k + 1;
+fn opt_pow2(v){
+  if(v<=0){return 0-1;}
+  var k=0;
+  var x=v;
+  while(x>1){
+    if((x&1)!=0){return 0-1;}
+    x=x>>1;
+    k=k+1;
+  }
+  return k;
+}
+fn opt_to_const(x,v){
+  put64(x+0,1);
+  put64(x+16,0);
+  put64(x+24,v);
+  vset(x+32,0,0,0);
+  vset(x+32,1,0,0);
+  vset(x+32,2,0,0);
+  return 0;
+}
+fn opt_to_copy(x,tag,num){
+  put64(x+0,2);
+  put64(x+16,0);
+  put64(x+24,0);
+  vset(x+32,0,tag,num);
+  vset(x+32,1,0,0);
+  vset(x+32,2,0,0);
+  return 0;
+}
+fn opt_to_shl(x,tag,num,k){
+  put64(x+16,9);// 9 = "<<" (IR operator encoding)
+  vset(x+32,0,tag,num);
+  vset(x+32,1,0,k);
+  vset(x+32,2,0,0);
+  return 0;
+}
+fn opt_fold_const(x){
+  let op=i_f1(x);
+  let a0=vtag(x+32,0);
+  let a1=vtag(x+32,1);
+  if(a0!=0||a1!=0){return 0;}
+  let n0=vnum(x+32,0);
+  let n1=vnum(x+32,1);
+  if(op==1){opt_to_const(x,n0+n1);return 1;}
+  if(op==2){opt_to_const(x,n0-n1);return 1;}
+  if(op==3){opt_to_const(x,n0*n1);return 1;}
+  if(op==6){opt_to_const(x,n0&n1);return 1;}
+  if(op==7){opt_to_const(x,n0|n1);return 1;}
+  if(op==8){opt_to_const(x,n0^n1);return 1;}
+  if((op==9||op==10)&&n1>=0&&n1<64){
+    if(op==9){opt_to_const(x,n0<<n1);}else{opt_to_const(x,n0>>n1);}
+    return 1;
+  }
+  if(op==IR_U64_USHR&&n1>=0&&n1<64){
+    if(n1==0){
+      opt_to_const(x,n0);
+    }else{
+      let mask=(1<<(64-n1))-1;
+      opt_to_const(x,(n0>>n1)&mask);
     }
-    return k;
+    return 1;
+  }
+  return 0;
 }
-
-fn opt_to_const(x, v) {
-    put64(x + 0, 1);
-    put64(x + 16, 0);
-    put64(x + 24, v);
-    vset(x + 32, 0, 0, 0);
-    vset(x + 32, 1, 0, 0);
-    vset(x + 32, 2, 0, 0);
-    return 0;
+fn opt_binop_ident(x){
+  let op=i_f1(x);
+  let a0=vtag(x+32,0);
+  let a1=vtag(x+32,1);
+  let n0=vnum(x+32,0);
+  let n1=vnum(x+32,1);
+  if(op==1){
+    if(a0==0&&n0==0){opt_to_copy(x,a1,n1);return 2;}
+    if(a1==0&&n1==0){opt_to_copy(x,a0,n0);return 2;}
+  }else if(op==2){
+    if(a1==0&&n1==0){opt_to_copy(x,a0,n0);return 2;}
+  }else if(op==3){
+    if((a0==0&&n0==0)||(a1==0&&n1==0)){opt_to_const(x,0);return 1;}
+    if(a0==0&&n0==1){opt_to_copy(x,a1,n1);return 2;}
+    if(a1==0&&n1==1){opt_to_copy(x,a0,n0);return 2;}
+  }else if(op==6){
+    if((a0==0&&n0==0)||(a1==0&&n1==0)){opt_to_const(x,0);return 1;}
+    if(a0==0&&n0==0-1){opt_to_copy(x,a1,n1);return 2;}
+    if(a1==0&&n1==0-1){opt_to_copy(x,a0,n0);return 2;}
+  }else if(op==7||op==8){
+    if(a0==0&&n0==0){opt_to_copy(x,a1,n1);return 2;}
+    if(a1==0&&n1==0){opt_to_copy(x,a0,n0);return 2;}
+  }else if(op==9||op==10||op==IR_U64_USHR){
+    if(a1==0&&n1==0){opt_to_copy(x,a0,n0);return 2;}
+  }
+  return 0;
 }
-
-fn opt_to_copy(x, tag, num) {
-    put64(x + 0, 2);
-    put64(x + 16, 0);
-    put64(x + 24, 0);
-    vset(x + 32, 0, tag, num);
-    vset(x + 32, 1, 0, 0);
-    vset(x + 32, 2, 0, 0);
-    return 0;
-}
-
-fn opt_to_shl(x, tag, num, k) {
-    put64(x + 16, 9);                    // 9 = "<<" (IR operator encoding)
-    vset(x + 32, 0, tag, num);
-    vset(x + 32, 1, 0, k);
-    vset(x + 32, 2, 0, 0);
-    return 0;
-}
-
-fn opt_fold_const(x) {
-    let op = i_f1(x);
-    let a0 = vtag(x + 32, 0);
-    let a1 = vtag(x + 32, 1);
-    if (a0 != 0 || a1 != 0) { return 0; }
-    let n0 = vnum(x + 32, 0);
-    let n1 = vnum(x + 32, 1);
-    if (op == 1) { opt_to_const(x, n0 + n1); return 1; }
-    if (op == 2) { opt_to_const(x, n0 - n1); return 1; }
-    if (op == 3) { opt_to_const(x, n0 * n1); return 1; }
-    if (op == 6) { opt_to_const(x, n0 & n1); return 1; }
-    if (op == 7) { opt_to_const(x, n0 | n1); return 1; }
-    if (op == 8) { opt_to_const(x, n0 ^ n1); return 1; }
-    if ((op == 9 || op == 10) && n1 >= 0 && n1 < 64) {
-        if (op == 9) { opt_to_const(x, n0 << n1); } else { opt_to_const(x, n0 >> n1); }
-        return 1;
-    }
-    if (op == IR_U64_USHR && n1 >= 0 && n1 < 64) {
-        if (n1 == 0) {
-            opt_to_const(x, n0);
-        } else {
-            let mask = (1 << (64 - n1)) - 1;
-            opt_to_const(x, (n0 >> n1) & mask);
-        }
-        return 1;
-    }
-    return 0;
-}
-
-fn opt_binop_ident(x) {
-    let op = i_f1(x);
-    let a0 = vtag(x + 32, 0);
-    let a1 = vtag(x + 32, 1);
-    let n0 = vnum(x + 32, 0);
-    let n1 = vnum(x + 32, 1);
-    if (op == 1) {
-        if (a0 == 0 && n0 == 0) { opt_to_copy(x, a1, n1); return 2; }
-        if (a1 == 0 && n1 == 0) { opt_to_copy(x, a0, n0); return 2; }
-    } else if (op == 2) {
-        if (a1 == 0 && n1 == 0) { opt_to_copy(x, a0, n0); return 2; }
-    } else if (op == 3) {
-        if ((a0 == 0 && n0 == 0) || (a1 == 0 && n1 == 0)) { opt_to_const(x, 0); return 1; }
-        if (a0 == 0 && n0 == 1) { opt_to_copy(x, a1, n1); return 2; }
-        if (a1 == 0 && n1 == 1) { opt_to_copy(x, a0, n0); return 2; }
-    } else if (op == 6) {
-        if ((a0 == 0 && n0 == 0) || (a1 == 0 && n1 == 0)) { opt_to_const(x, 0); return 1; }
-        if (a0 == 0 && n0 == 0 - 1) { opt_to_copy(x, a1, n1); return 2; }
-        if (a1 == 0 && n1 == 0 - 1) { opt_to_copy(x, a0, n0); return 2; }
-    } else if (op == 7 || op == 8) {
-        if (a0 == 0 && n0 == 0) { opt_to_copy(x, a1, n1); return 2; }
-        if (a1 == 0 && n1 == 0) { opt_to_copy(x, a0, n0); return 2; }
-    } else if (op == 9 || op == 10 || op == IR_U64_USHR) {
-        if (a1 == 0 && n1 == 0) { opt_to_copy(x, a0, n0); return 2; }
-    }
-    return 0;
-}
-
 // Returns 0 = unchanged, 1 = folded into a Const (the caller records dst as a constant), 2 = became a Copy/shift.
-fn opt_binop(x) {
-    if (opt_fold_const(x) != 0) { return 1; }
-    let r = opt_binop_ident(x);
-    if (r != 0) { return r; }
-    if (i_f1(x) == 3 && opt_mul_shift(x) != 0) { return 2; }
-    return 0;
+fn opt_binop(x){
+  if(opt_fold_const(x)!=0){return 1;}
+  let r=opt_binop_ident(x);
+  if(r!=0){return r;}
+  if(i_f1(x)==3&&opt_mul_shift(x)!=0){return 2;}
+  return 0;
 }
-
 // Rewrite `x * 2^k` as `x << k` (k = 1..62; 2^63 is negative, leave it alone).
-fn opt_mul_shift(x) {
-    let a0 = vtag(x + 32, 0);
-    let a1 = vtag(x + 32, 1);
-    let n0 = vnum(x + 32, 0);
-    let n1 = vnum(x + 32, 1);
-    var k = 0 - 1;
-    var vt = 0;
-    var vn = 0;
-    if (a0 == 0 && a1 != 0) {
-        k = opt_pow2(n0);
-        vt = a1;
-        vn = n1;
-    } else if (a1 == 0 && a0 != 0) {
-        k = opt_pow2(n1);
-        vt = a0;
-        vn = n0;
-    }
-    if (k > 0) {
-        opt_to_shl(x, vt, vn, k);
-        return 1;
-    }
-    return 0;
+fn opt_mul_shift(x){
+  let a0=vtag(x+32,0);
+  let a1=vtag(x+32,1);
+  let n0=vnum(x+32,0);
+  let n1=vnum(x+32,1);
+  var k=0-1;
+  var vt=0;
+  var vn=0;
+  if(a0==0&&a1!=0){
+    k=opt_pow2(n0);
+    vt=a1;
+    vn=n1;
+  }else if(a1==0&&a0!=0){
+    k=opt_pow2(n1);
+    vt=a0;
+    vn=n0;
+  }
+  if(k>0){
+    opt_to_shl(x,vt,vn,k);
+    return 1;
+  }
+  return 0;
 }
-
 // ---------------------------------------------------------------- Copy propagation
 //
 // Track intra-block register copies `tD = copy tS` and rewrite later reads of tD to tS.
 // Names are not SSA: every definition bumps a per-block version stamp, and an alias entry is
 // valid only while the source version it recorded still matches. A Label/Jump/Branch/Ret
 // advances the block epoch, which invalidates both alias and version entries in O(1).
-
-const OPT_CPY_BYTES = OPT_CAP * 32;
-const OPT_VER_BYTES = OPT_CAP * 16;
-
-fn opt_ver_get(vt, n, e) {
-    if (n < 0 || n >= OPT_CAP) { return 0; }
-    if (get64(vt + n * 16 + 8) != e) { return 0; }
-    return get64(vt + n * 16);
+const OPT_CPY_BYTES=OPT_CAP*32;
+const OPT_VER_BYTES=OPT_CAP*16;
+fn opt_ver_get(vt,n,e){
+  if(n<0||n>=OPT_CAP){return 0;}
+  if(get64(vt+n*16+8)!=e){return 0;}
+  return get64(vt+n*16);
 }
-
-fn opt_cset(ct, dst, src, vt, e) {
-    if (dst < 0 || dst >= OPT_CAP || src < 0 || src >= OPT_CAP) { return 0; }
-    put64(ct + dst * 32, src);
-    put64(ct + dst * 32 + 8, opt_ver_get(vt, src, e));
-    put64(ct + dst * 32 + 16, e);
-    return 0;
+fn opt_cset(ct,dst,src,vt,e){
+  if(dst<0||dst>=OPT_CAP||src<0||src>=OPT_CAP){return 0;}
+  put64(ct+dst*32,src);
+  put64(ct+dst*32+8,opt_ver_get(vt,src,e));
+  put64(ct+dst*32+16,e);
+  return 0;
 }
-
-fn opt_def_begin(ct, vt, dst, e) {
-    if (dst < 0 || dst >= OPT_CAP) { return 0; }
-    if (get64(vt + dst * 16 + 8) != e) {
-        put64(vt + dst * 16, 1);
-        put64(vt + dst * 16 + 8, e);
-    } else {
-        put64(vt + dst * 16, get64(vt + dst * 16) + 1);
-    }
-    put64(ct + dst * 32 + 16, 0);
-    return 0;
+fn opt_def_begin(ct,vt,dst,e){
+  if(dst<0||dst>=OPT_CAP){return 0;}
+  if(get64(vt+dst*16+8)!=e){
+    put64(vt+dst*16,1);
+    put64(vt+dst*16+8,e);
+  }else{
+    put64(vt+dst*16,get64(vt+dst*16)+1);
+  }
+  put64(ct+dst*32+16,0);
+  return 0;
 }
-
-fn opt_alias(ct, vt, n, e) {
-    var cur = n;
-    var steps = 0;
-    while (steps < 8 && cur >= 0 && cur < OPT_CAP) {
-        if (get64(ct + cur * 32 + 16) != e) { return cur; }
-        let src = get64(ct + cur * 32);
-        let sv = get64(ct + cur * 32 + 8);
-        if (src < 0 || src >= OPT_CAP) { return cur; }
-        if (opt_ver_get(vt, src, e) != sv) { return cur; }
-        if (src == cur) { return cur; }
-        cur = src;
-        steps = steps + 1;
-    }
-    return cur;
+fn opt_alias(ct,vt,n,e){
+  var cur=n;
+  var steps=0;
+  while(steps<8&&cur>=0&&cur<OPT_CAP){
+    if(get64(ct+cur*32+16)!=e){return cur;}
+    let src=get64(ct+cur*32);
+    let sv=get64(ct+cur*32+8);
+    if(src<0||src>=OPT_CAP){return cur;}
+    if(opt_ver_get(vt,src,e)!=sv){return cur;}
+    if(src==cur){return cur;}
+    cur=src;
+    steps=steps+1;
+  }
+  return cur;
 }
-
-fn opt_ralias(x, slot, ct, vt, e) {
-    if (vtag(x + 32, slot) != 1) { return 0; }
-    let n = vnum(x + 32, slot);
-    if (n < 0 || n >= OPT_CAP) { return 0; }
-    let r = opt_alias(ct, vt, n, e);
-    if (r != n && r >= 0 && r < OPT_CAP) {
-        vset(x + 32, slot, 1, r);
-    }
-    return 0;
-}
-
-fn opt_rarg(ap, j, t, ct, vt, e) {
-    if (get64(ap + j * 16) != 1) { return 0; }
-    var n = get64(ap + j * 16 + 8);
-    if (n < 0 || n >= OPT_CAP) { return 0; }
-    let r = opt_alias(ct, vt, n, e);
-    if (r != n) {
-        put64(ap + j * 16, 1);
-        put64(ap + j * 16 + 8, r);
-        n = r;
-    }
-    let tag = opt_tag(t, n, e);
-    if (tag != 0 - 1) {
-        put64(ap + j * 16, tag);
-        put64(ap + j * 16 + 8, opt_num(t, n, e));
-    }
-    return 0;
-}
-
-fn opt_bool(f){
-  var prev=0; var x=fn_head(f);
-  while (x!=0){
-    if (ik(x)==3 && prev!=0 && ik(prev)==3 && (i_f1(x)==15 || i_f1(x)==16)){
-      let op=i_f1(x);
-      let p=i_f1(prev); let pd=i_dst(prev);
-      if (vtag(x+32,1)==0 && vnum(x+32,1)==0 && opt_read_slot(x,0,pd)!=0 &&
-        p>=11 && p<=16 && opt_read_slot(prev,0,pd)==0 && opt_read_slot(prev,1,pd)==0){
-        var nop=p;
-        if (op==15){ nop=31-p; if (p<=14){ nop=25-p; } }
-        put64(x+16,nop); put64(x+32,get64(prev+32)); put64(x+40,get64(prev+40));
-        put64(x+48,get64(prev+48)); put64(x+56,get64(prev+56));
-      }
-    }
-    prev=x; x=i_next(x);
+fn opt_ralias(x,slot,ct,vt,e){
+  if(vtag(x+32,slot)!=1){return 0;}
+  let n=vnum(x+32,slot);
+  if(n<0||n>=OPT_CAP){return 0;}
+  let r=opt_alias(ct,vt,n,e);
+  if(r!=n&&r>=0&&r<OPT_CAP){
+    vset(x+32,slot,1,r);
   }
   return 0;
+}
+fn opt_rarg(ap,j,t,ct,vt,e){
+  if(get64(ap+j*16)!=1){return 0;}
+  var n=get64(ap+j*16+8);
+  if(n<0||n>=OPT_CAP){return 0;}
+  let r=opt_alias(ct,vt,n,e);
+  if(r!=n){
+    put64(ap+j*16,1);
+    put64(ap+j*16+8,r);
+    n=r;
+  }
+  let tag=opt_tag(t,n,e);
+  if(tag!=0-1){
+    put64(ap+j*16,tag);
+    put64(ap+j*16+8,opt_num(t,n,e));
+  }
+  return 0;
+}
+fn opt_bool(f){
+ var prev=0;var x=fn_head(f);
+ while(x!=0){
+  if(ik(x)==3&&prev!=0&&ik(prev)==3&&(i_f1(x)==15||i_f1(x)==16)){
+   let op=i_f1(x);
+   let p=i_f1(prev);let pd=i_dst(prev);
+   if(vtag(x+32,1)==0&&vnum(x+32,1)==0&&opt_read_slot(x,0,pd)!=0&&
+    p>=11&&p<=16&&opt_read_slot(prev,0,pd)==0&&opt_read_slot(prev,1,pd)==0){
+    var nop=p;
+    if(op==15){nop=31-p;if(p<=14){nop=25-p;}}
+    put64(x+16,nop);put64(x+32,get64(prev+32));put64(x+40,get64(prev+40));
+    put64(x+48,get64(prev+48));put64(x+56,get64(prev+56));
+   }
+  }
+  prev=x;x=i_next(x);
+ }
+ return 0;
 }
 fn opt_mask(f){
-  var prev=0; var x=fn_head(f);
-  while (x!=0){
-    if (prev!=0 && ik(prev)==3 && i_f1(prev)==6 && ik(x)==3 && i_f1(x)==6 &&
-      vtag(x+32,1)==0 && vtag(x+32,0)==1 && vnum(x+32,0)==i_dst(prev) &&
-      vtag(prev+32,1)==0 && (vnum(prev+32,1)&vnum(x+32,1))==vnum(x+32,1)){
-      vset(x+32,0,vtag(prev+32,0),vnum(prev+32,0));
-    }
-    prev=x; x=i_next(x);
+ var prev=0;var x=fn_head(f);
+ while(x!=0){
+  if(prev!=0&&ik(prev)==3&&i_f1(prev)==6&&ik(x)==3&&i_f1(x)==6&&
+   vtag(x+32,1)==0&&vtag(x+32,0)==1&&vnum(x+32,0)==i_dst(prev)&&
+   vtag(prev+32,1)==0&&(vnum(prev+32,1)&vnum(x+32,1))==vnum(x+32,1)){
+   vset(x+32,0,vtag(prev+32,0),vnum(prev+32,0));
   }
-  return 0;
+  prev=x;x=i_next(x);
+ }
+ return 0;
 }
 fn opt_same(y,x){
-  return ik(y)==3 && i_f1(y)==i_f1(x) && vtag(y+32,0)==vtag(x+32,0) &&
-    vnum(y+32,0)==vnum(x+32,0) && vtag(y+32,1)==vtag(x+32,1) && vnum(y+32,1)==vnum(x+32,1);
+ return ik(y)==3&&i_f1(y)==i_f1(x)&&vtag(y+32,0)==vtag(x+32,0)&&
+  vnum(y+32,0)==vnum(x+32,0)&&vtag(y+32,1)==vtag(x+32,1)&&vnum(y+32,1)==vnum(x+32,1);
 }
 fn opt_redef(y,x,od){
-  var z=i_next(y);
-  while (z!=0 && z!=x){
-    if (i_isdef(z)!=0){
-      let d=i_dst(z);
-      if (d==od || opt_read_slot(x,0,d)!=0 || opt_read_slot(x,1,d)!=0){ return 1; }
-    }
-    z=i_next(z);
+ var z=i_next(y);
+ while(z!=0&&z!=x){
+  if(i_isdef(z)!=0){
+   let d=i_dst(z);
+   if(d==od||opt_read_slot(x,0,d)!=0||opt_read_slot(x,1,d)!=0){return 1;}
   }
-  return 0;
+  z=i_next(z);
+ }
+ return 0;
 }
 fn opt_cse(f){
-  let hist=alloc(32*8); var pos=0; var cnt=0; var x=fn_head(f);
-  while (x!=0){
-    if (ik(x)==6 || ik(x)==7 || ik(x)==8 || ik(x)==10){ pos=0; cnt=0; }
-    else if (ik(x)==3 && i_f1(x)>=1 && i_f1(x)<=16 && i_f1(x)!=4 && i_f1(x)!=5){
-      var hit=0-1; var t=1;
-      while (t<=cnt && hit < 0){
-        let y=get64(hist+(((pos-t)&31)*8));
-        if (opt_same(y,x)!=0 && opt_read_slot(x,0,i_dst(y))==0 &&
-          opt_read_slot(x,1,i_dst(y))==0 && opt_redef(y,x,i_dst(y))==0){ hit=i_dst(y); }
-        t=t+1;
-      }
-      if (hit>=0){ opt_to_copy(x,1,hit); }
-      else { put64(hist+((pos&31)*8),x); pos=pos+1; if (cnt < 32){ cnt=cnt+1; } }
-    }
-    x=i_next(x);
+ let hist=alloc(32*8);var pos=0;var cnt=0;var x=fn_head(f);
+ while(x!=0){
+  if(ik(x)==6||ik(x)==7||ik(x)==8||ik(x)==10){pos=0;cnt=0;}
+  else if(ik(x)==3&&i_f1(x)>=1&&i_f1(x)<=16&&i_f1(x)!=4&&i_f1(x)!=5){
+   var hit=0-1;var t=1;
+   while(t<=cnt&&hit<0){
+    let y=get64(hist+(((pos-t)&31)*8));
+    if(opt_same(y,x)!=0&&opt_read_slot(x,0,i_dst(y))==0&&
+     opt_read_slot(x,1,i_dst(y))==0&&opt_redef(y,x,i_dst(y))==0){hit=i_dst(y);}
+    t=t+1;
+   }
+   if(hit>=0){opt_to_copy(x,1,hit);}
+   else{put64(hist+((pos&31)*8),x);pos=pos+1;if(cnt<32){cnt=cnt+1;}}
   }
-  return 0;
+  x=i_next(x);
+ }
+ return 0;
 }
-
 // ---------------------------------------------------------------- Propagation
-
 // Returns the next epoch. The function entry and every block boundary add 1.
 // A Label means "a new block starts": clear first, then process the instructions after it.
 // A Jump/Branch/Ret means "this block ends": process its own operands first, then clear.
 // Binop step: apply operand propagation, algebraic simplification and record the destination.
-fn opt_binop_step(x, t, mc, ct, vt, e) {
-    let dst = i_dst(x);
-    opt_ralias(x, 0, ct, vt, e);
-    opt_ralias(x, 1, ct, vt, e);
-    opt_rw(x, 0, t, e, 1);
-    opt_rw(x, 1, t, e, 1);
-    var r = opt_binop(x);
-    if (r == 0 && i_f1(x) == 6) {
-        if (opt_redundant_and(x, mc, e) != 0) { r = 2; }
-    }
-    opt_def_begin(ct, vt, dst, e);
-    if (dst >= 0 && dst < OPT_CAP) {
-        if (ik(x) == 2) {
-            // Simplified to a copy/shift operand form.
-            if (vtag(x + 32, 0) == 0) {
-                opt_set(t, dst, e, 0, vnum(x + 32, 0));
-            } else {
-                opt_clr(t, dst);
-                if (vtag(x + 32, 0) == 1) {
-                    let src = vnum(x + 32, 0);
-                    if (src != dst) { opt_cset(ct, dst, src, vt, e); }
-                }
-            }
-        } else if (r == 1) {
-            opt_set(t, dst, e, 0, i_imm(x));
-        } else {
-            opt_clr(t, dst);
+fn opt_binop_step(x,t,mc,ct,vt,e){
+  let dst=i_dst(x);
+  opt_ralias(x,0,ct,vt,e);
+  opt_ralias(x,1,ct,vt,e);
+  opt_rw(x,0,t,e,1);
+  opt_rw(x,1,t,e,1);
+  var r=opt_binop(x);
+  if(r==0&&i_f1(x)==6){
+    if(opt_redundant_and(x,mc,e)!=0){r=2;}
+  }
+  opt_def_begin(ct,vt,dst,e);
+  if(dst>=0&&dst<OPT_CAP){
+    if(ik(x)==2){
+      // Simplified to a copy/shift operand form.
+      if(vtag(x+32,0)==0){
+        opt_set(t,dst,e,0,vnum(x+32,0));
+      }else{
+        opt_clr(t,dst);
+        if(vtag(x+32,0)==1){
+          let src=vnum(x+32,0);
+          if(src!=dst){opt_cset(ct,dst,src,vt,e);}
         }
+      }
+    }else if(r==1){
+      opt_set(t,dst,e,0,i_imm(x));
+    }else{
+      opt_clr(t,dst);
     }
-    opt_defmask(x, mc, e, dst);
-    return 0;
+  }
+  opt_defmask(x,mc,e,dst);
+  return 0;
 }
-
-fn opt_func(f, t, mc, ct, vt, ep) {
-    var e = ep;                          // the parameter is read-only; block boundaries advance the epoch
-    e = e + 1;
-    var x = fn_head(f);
-    while (x != 0) {
-        let nx = i_next(x);
-        let k = ik(x);
-        let dst = i_dst(x);
-        if (k == 6) {                        // Label
-            e = e + 1;
-        } else if (k == 1) {                 // Const
-            opt_def_begin(ct, vt, dst, e);
-            if (dst >= 0 && dst < OPT_CAP) {
-                opt_set(t, dst, e, 0, i_imm(x));
-            }
-            opt_defmask(x, mc, e, dst);
-        } else if (k == 2) {                 // Copy
-            opt_ralias(x, 0, ct, vt, e);
-            opt_rw(x, 0, t, e, 1);
-            opt_def_begin(ct, vt, dst, e);
-            if (dst >= 0 && dst < OPT_CAP) {
-                if (vtag(x + 32, 0) == 0) {
-                    opt_set(t, dst, e, 0, vnum(x + 32, 0));
-                } else {
-                    opt_clr(t, dst);
-                    if (vtag(x + 32, 0) == 1) {
-                        let src = vnum(x + 32, 0);
-                        if (src != dst) { opt_cset(ct, dst, src, vt, e); }
-                    }
-                }
-            }
-            opt_defmask(x, mc, e, dst);
-        } else if (k == 3) {                 // Binop
-            opt_binop_step(x, t, mc, ct, vt, e);
-        } else if (k == 4) {                 // Load: the base cannot be an immediate
-            opt_ralias(x, 0, ct, vt, e);
-            opt_rw(x, 0, t, e, 0);
-            opt_def_begin(ct, vt, dst, e);
-            if (dst >= 0 && dst < OPT_CAP) { opt_clr(t, dst); }
-            opt_defmask(x, mc, e, dst);
-        } else if (k == 5) {                 // Store: the base cannot be an immediate, the value can
-            opt_ralias(x, 0, ct, vt, e);
-            opt_ralias(x, 1, ct, vt, e);
-            opt_rw(x, 0, t, e, 0);
-            opt_rw(x, 1, t, e, 1);
-        } else if (k == 8) {                 // Branch: the condition cannot be an immediate
-            opt_ralias(x, 0, ct, vt, e);
-            opt_rw(x, 0, t, e, 0);
-            e = e + 1;
-        } else if (k == 7) {                 // Jump
-            e = e + 1;
-        } else if (k == 9 || k == 13) {      // Call / Syscall: arguments may be immediates
-            let ap = i_argp(x);
-            var j = 0;
-            while (j < i_nargs(x)) {
-                opt_rarg(ap, j, t, ct, vt, e);
-                j = j + 1;
-            }
-            opt_def_begin(ct, vt, dst, e);
-            if (dst >= 0 && dst < OPT_CAP) { opt_clr(t, dst); }
-            opt_defmask(x, mc, e, dst);
-        } else if (k == 10) {                // Ret: the return value may be an immediate
-            opt_ralias(x, 0, ct, vt, e);
-            opt_rw(x, 0, t, e, 1);
-            e = e + 1;
-        } else if (k == 11 || k == 12) {     // Alloca / Global: defines a tN
-            opt_def_begin(ct, vt, dst, e);
-            if (dst >= 0 && dst < OPT_CAP) { opt_clr(t, dst); }
-            opt_defmask(x, mc, e, dst);
+fn opt_func(f,t,mc,ct,vt,ep){
+  var e=ep;// the parameter is read-only; block boundaries advance the epoch
+  e=e+1;
+  var x=fn_head(f);
+  while(x!=0){
+    let nx=i_next(x);
+    let k=ik(x);
+    let dst=i_dst(x);
+    if(k==6){// Label
+      e=e+1;
+    }else if(k==1){// Const
+      opt_def_begin(ct,vt,dst,e);
+      if(dst>=0&&dst<OPT_CAP){
+        opt_set(t,dst,e,0,i_imm(x));
+      }
+      opt_defmask(x,mc,e,dst);
+    }else if(k==2){// Copy
+      opt_ralias(x,0,ct,vt,e);
+      opt_rw(x,0,t,e,1);
+      opt_def_begin(ct,vt,dst,e);
+      if(dst>=0&&dst<OPT_CAP){
+        if(vtag(x+32,0)==0){
+          opt_set(t,dst,e,0,vnum(x+32,0));
+        }else{
+          opt_clr(t,dst);
+          if(vtag(x+32,0)==1){
+            let src=vnum(x+32,0);
+            if(src!=dst){opt_cset(ct,dst,src,vt,e);}
+          }
         }
-        x = nx;
+      }
+      opt_defmask(x,mc,e,dst);
+    }else if(k==3){// Binop
+      opt_binop_step(x,t,mc,ct,vt,e);
+    }else if(k==4){// Load: the base cannot be an immediate
+      opt_ralias(x,0,ct,vt,e);
+      opt_rw(x,0,t,e,0);
+      opt_def_begin(ct,vt,dst,e);
+      if(dst>=0&&dst<OPT_CAP){opt_clr(t,dst);}
+      opt_defmask(x,mc,e,dst);
+    }else if(k==5){// Store: the base cannot be an immediate, the value can
+      opt_ralias(x,0,ct,vt,e);
+      opt_ralias(x,1,ct,vt,e);
+      opt_rw(x,0,t,e,0);
+      opt_rw(x,1,t,e,1);
+    }else if(k==8){// Branch: the condition cannot be an immediate
+      opt_ralias(x,0,ct,vt,e);
+      opt_rw(x,0,t,e,0);
+      e=e+1;
+    }else if(k==7){// Jump
+      e=e+1;
+    }else if(k==9||k==13){// Call / Syscall: arguments may be immediates
+      let ap=i_argp(x);
+      var j=0;
+      while(j<i_nargs(x)){
+        opt_rarg(ap,j,t,ct,vt,e);
+        j=j+1;
+      }
+      opt_def_begin(ct,vt,dst,e);
+      if(dst>=0&&dst<OPT_CAP){opt_clr(t,dst);}
+      opt_defmask(x,mc,e,dst);
+    }else if(k==10){// Ret: the return value may be an immediate
+      opt_ralias(x,0,ct,vt,e);
+      opt_rw(x,0,t,e,1);
+      e=e+1;
+    }else if(k==11||k==12){// Alloca / Global: defines a tN
+      opt_def_begin(ct,vt,dst,e);
+      if(dst>=0&&dst<OPT_CAP){opt_clr(t,dst);}
+      opt_defmask(x,mc,e,dst);
     }
-    return e;
+    x=nx;
+  }
+  return e;
 }
-
 // ---------------------------------------------------------------- Int32 multiply normalization
 //
 // `t = a * C` with C a u32 constant above INT32_MAX is followed, in the narrow
@@ -921,135 +1048,438 @@ fn opt_func(f, t, mc, ct, vt, ep) {
 // This is deliberately conservative: require a single definition too, and
 // a name read anywhere else keeps its
 // original constant, because the full 64-bit product would then differ.
-
-fn opt_read_slot(x, slot, t) {
-    if (vtag(x + 32, slot) == 1 && vnum(x + 32, slot) == t) { return 1; }
-    return 0;
+fn opt_read_slot(x,slot,t){
+  if(vtag(x+32,slot)==1&&vnum(x+32,slot)==t){return 1;}
+  return 0;
 }
-
 // 1 iff t is read exactly once in the whole function and that read is
 // `t & 0xffffffff` (constant on either side). Operand positions mirror opt_count.
-fn opt_single_use_mask32(f, t) {
-    var reads = 0;
-    var masked = 0;
-    var x = fn_head(f);
-    while (x != 0) {
-        let k = ik(x);
-        var hit = 0;
-        if (k == 2) {
-            hit = opt_read_slot(x, 0, t);
-        } else if (k == 3) {
-            hit = opt_read_slot(x, 0, t) + opt_read_slot(x, 1, t);
-            if (hit != 0 && i_f1(x) == 6 &&
-                ((vtag(x + 32, 0) == 0 && vnum(x + 32, 0) == 4294967295) ||
-                 (vtag(x + 32, 1) == 0 && vnum(x + 32, 1) == 4294967295))) {
-                masked = masked + 1;
-            }
-        } else if (k == 4) {
-            hit = opt_read_slot(x, 0, t);
-        } else if (k == 5) {
-            hit = opt_read_slot(x, 0, t) + opt_read_slot(x, 1, t);
-        } else if (k == 8) {
-            hit = opt_read_slot(x, 0, t);
-        } else if (k == 9 || k == 13) {
-            let ap = i_argp(x);
-            var j = 0;
-            while (j < i_nargs(x)) {
-                if (get64(ap + j * 16) == 1 && get64(ap + j * 16 + 8) == t) { hit = hit + 1; }
-                j = j + 1;
-            }
-        } else if (k == 10) {
-            if (i_dst(x) != 0 - 1) { hit = opt_read_slot(x, 0, t); }
-        }
-        reads = reads + hit;
-        x = i_next(x);
+fn opt_single_use_mask32(f,t){
+  var reads=0;
+  var masked=0;
+  var x=fn_head(f);
+  while(x!=0){
+    let k=ik(x);
+    var hit=0;
+    if(k==2){
+      hit=opt_read_slot(x,0,t);
+    }else if(k==3){
+      hit=opt_read_slot(x,0,t)+opt_read_slot(x,1,t);
+      if(hit!=0&&i_f1(x)==6&&
+        ((vtag(x+32,0)==0&&vnum(x+32,0)==4294967295)||
+        (vtag(x+32,1)==0&&vnum(x+32,1)==4294967295))){
+        masked=masked+1;
+      }
+    }else if(k==4){
+      hit=opt_read_slot(x,0,t);
+    }else if(k==5){
+      hit=opt_read_slot(x,0,t)+opt_read_slot(x,1,t);
+    }else if(k==8){
+      hit=opt_read_slot(x,0,t);
+    }else if(k==9||k==13){
+      let ap=i_argp(x);
+      var j=0;
+      while(j<i_nargs(x)){
+        if(get64(ap+j*16)==1&&get64(ap+j*16+8)==t){hit=hit+1;}
+        j=j+1;
+      }
+    }else if(k==10){
+      if(i_dst(x)!=0-1){hit=opt_read_slot(x,0,t);}
     }
-    if (reads == 1 && masked == 1) { return 1; }
-    return 0;
-}
-
-fn opt_mul_norm(f, cc) {
-    let counts = get64(cc);
-    let ep = get64(cc + 24);
-    var x = fn_head(f);
-    while (x != 0) {
-        if (ik(x) == 3 && i_f1(x) == 3 && vtag(x + 32, 1) == 0) {
-            let c = vnum(x + 32, 1);
-            if (c > 2147483647 && c < 4294967296) {
-                let dst = i_dst(x);
-                if (dst >= 0 && dst < OPT_CAP && opt_dcnt(cc, dst) == 1 &&
-                    opt_cnt(counts, dst, ep) == 1 && opt_single_use_mask32(f, dst) != 0) {
-                    vset(x + 32, 1, 0, c - 4294967296);
-                }
-            }
-        }
-        x = i_next(x);
-    }
-    return 0;
-}
-
-// ---------------------------------------------------------------- Entry
-
-fn opt_module(h){
-  let t=alloc(OPT_VAL_BYTES);
-  let c=alloc(OPT_CNT_BYTES);
-  let mt=alloc(OPT_MASK_BYTES);
-  let ct=alloc(OPT_CPY_BYTES);
-  let vt=alloc(OPT_VER_BYTES);
-  let dc=alloc(OPT_CAP*16); // def-count table: [count, generation] per tN
-  let mc=alloc(MC_BYTES);
-  put64(mc,mt);
-  put64(mc+8,alloc(OPT_GMT_BYTES));
-  put64(mc+16,1); // the join table's generation (+1 per function)
-  put64(mc+24,0);
-  let cc=alloc(CC_BYTES);
-  put64(cc,c);
-  put64(cc+8,dc);
-  put64(cc+16,0); // value epoch
-  put64(cc+24,0); // count epoch
-  put64(cc+32,1); // def-count generation
-
-    // All tables are invalidated by epoch; initial values are 0 and epochs start at 1, so 0 never matches.
-  var i=0;
-  while(i<OPT_CAP){
-    put64(t+i*24+16,0);
-    put64(c+i*16+8,0);
-    put64(mt+i*16+8,0);
-    put64(ct+i*32+16,0);
-    put64(vt+i*16+8,0);
-    i=i+1;
+    reads=reads+hit;
+    x=i_next(x);
   }
-
-  var f=fns(h);
-  while(f!=0){
-        // One round: whole-function join, propagation/algebra, DCE, then copy folding.
-        // A non-zero fold count re-runs the round — the redirect can expose a fresh
-        // parameter copy — and the join is recomputed per round because folds rename
-        // definitions. The round ends with a fold attempt that finds nothing.
-        // Epochs live in cc so opt_module keeps only `f` and `more` as live locals.
-    var more=1;
-    while(more!=0){
-   opt_bool(f);
-   opt_mask(f);
-   opt_cse(f);
-      opt_join(f,mc); // whole-function possible-one fixed point
-      put64(cc+24,get64(cc+24)+1);
-      opt_count(f,c,get64(cc+24));
-      put64(cc+16,opt_func(f,t,mc,ct,vt,get64(cc+16)));
-      put64(mc+16,get64(mc+16)+1);
-      put64(cc+24,get64(cc+24)+1); // count again: constant arguments are no longer references
-      opt_count(f,c,get64(cc+24));
-      var killed=1;
-      while(killed!=0){
-        killed=opt_dce(f,c,get64(cc+24));
+  if(reads==1&&masked==1){return 1;}
+  return 0;
+}
+fn opt_sext(f,mc){
+ var prev=0;var x=fn_head(f);
+ while(x!=0){
+  if(prev!=0&&ik(prev)==3&&i_f1(prev)==9&&ik(x)==3&&(i_f1(x)==10||i_f1(x)==IR_U64_USHR)&&
+   vtag(prev+32,0)==1&&vtag(prev+32,1)==0&&vtag(x+32,0)==1&&vtag(x+32,1)==0&&
+   vnum(x+32,0)==i_dst(prev)&&vnum(x+32,1)==vnum(prev+32,1)){
+   let k=vnum(prev+32,1);
+   if(k>=1&&k<64){
+    let m=opt_gget(mc,vnum(prev+32,0));
+    if(m>=0&&((i_f1(x)==10&&(m>>(63-k))==0)||(i_f1(x)==IR_U64_USHR&&(m>>(64-k))==0))){opt_to_copy(x,1,vnum(prev+32,0));}
+   }
+  }
+  prev=x;x=i_next(x);
+ }
+ return 0;
+}
+fn opt_mul_norm(f,cc){
+  let counts=get64(cc);
+  let ep=get64(cc+24);
+  var x=fn_head(f);
+  while(x!=0){
+    if(ik(x)==3&&i_f1(x)==3&&vtag(x+32,1)==0){
+      let c=vnum(x+32,1);
+      if(c>2147483647&&c<4294967296){
+        let dst=i_dst(x);
+        if(dst>=0&&dst<OPT_CAP&&opt_dcnt(cc,dst)==1&&
+          opt_cnt(counts,dst,ep)==1&&opt_single_use_mask32(f,dst)!=0){
+          vset(x+32,1,0,c-4294967296);
+        }
       }
-      if(opt_copy_fold(f,cc)==0){
-        opt_mul_norm(f,cc);
-        more=0;
-      }
-      put64(cc+32,get64(cc+32)+1);
     }
-    f=get64(f);
+    x=i_next(x);
   }
   return 0;
+}
+const OPT_IPA_P=6;
+const OPT_IPA_MAX=2048;
+fn opt_ipa_sub(y,j,t){
+ var s=0;
+ while(s<3){if(vtag(y+32,s)==2&&vnum(y+32,s)==j){vset(y+32,s,1,t);}s=s+1;}
+ if(ik(y)==9||ik(y)==13){let ap=i_argp(y);var q=0;while(q<i_nargs(y)){if(get64(ap+q*16)==2&&get64(ap+q*16+8)==j){put64(ap+q*16,1);put64(ap+q*16+8,t);}q=q+1;}}
+}
+fn opt_ipa_max(ff){
+ var mx=0-1;var x=fn_head(ff);
+ while(x!=0){
+  if(ik(x)!=10&&i_dst(x)>mx){mx=i_dst(x);}
+  var s=0;while(s<3){if(vtag(x+32,s)==1&&vnum(x+32,s)>mx){mx=vnum(x+32,s);}s=s+1;}
+  if(ik(x)==9||ik(x)==13){let ap=i_argp(x);var q=0;while(q<i_nargs(x)){if(get64(ap+q*16)==1&&get64(ap+q*16+8)>mx){mx=get64(ap+q*16+8);}q=q+1;}}
+  x=i_next(x);
+ }
+ return mx;
+}
+fn opt_ipa_calls(f,fr,ht,st,cv,hs){
+ var x=fn_head(f);
+ while(x!=0){
+  if(ik(x)==9){
+   let nm=i_f1(x);var k=((nm>>4)^(nm>>13))&(hs-1);var idx=0-1;
+   while(get64(ht+k*16)!=0){if(get64(ht+k*16)==nm){idx=get64(ht+k*16+8)-1;break;}k=(k+1)&(hs-1);}
+   if(idx>=0){
+    let cf=get64(fr+idx*8);
+    if(fn_np(cf)==i_nargs(x)&&fn_np(cf)<=OPT_IPA_P){
+     let ap=i_argp(x);var j=0;
+     while(j<i_nargs(x)){
+      let p=idx*OPT_IPA_P+j;
+      if(get64(ap+j*16)==0){let v=get64(ap+j*16+8);if(get8(st+p)==0){put8(st+p,1);put64(cv+p*8,v);}else if(get8(st+p)==1&&get64(cv+p*8)!=v){put8(st+p,2);}}else{put8(st+p,2);}
+      j=j+1;
+     }
+    }
+   }
+  }
+  x=i_next(x);
+ }
+ return 0;
+}
+fn opt_ipa_apply(h,ff,st,cv,i,np){
+ var any=0;var j=0;
+ while(j<np){if(get8(st+i*OPT_IPA_P+j)==1){any=1;}j=j+1;}
+ if(any==0){return 0;}
+ var mx=opt_ipa_max(ff);
+ if(mx+np>=TMP_MAX){return 0;}
+ var old=fn_head(ff);j=0;
+ while(j<np){
+  if(get8(st+i*OPT_IPA_P+j)==1){
+   mx=mx+1;let nd=halloc(h,120);zcr_memset(nd,0,120);
+   put64(nd,1);put64(nd+8,mx);put64(nd+24,get64(cv+(i*OPT_IPA_P+j)*8));
+   if(old!=0){put64(nd+96,get64(old+96));}
+   put64(nd+104,old);
+   if(old!=0){put64(ff+24,nd);}else{put64(ff+24,nd);put64(ff+32,nd);}
+   old=nd;
+   var y=nd;while(y!=0){opt_ipa_sub(y,j,mx);y=i_next(y);}
+  }
+  j=j+1;
+ }
+ return 0;
+}
+fn opt_ipa(h){
+ if(c_abi(h)!=0){return 0;}
+ let nf=ir_fn_count(h);if(nf<=0||nf>OPT_IPA_MAX){return 0;}
+ let hs=OPT_IPA_MAX*2;
+ let ht=alloc(OPT_IPA_MAX*32);zcr_memset(ht,0,OPT_IPA_MAX*32);
+ let fr=alloc(OPT_IPA_MAX*8);var i=0;var f=fns(h);
+ while(f!=0&&i<nf){
+  put64(fr+i*8,f);let nm=fn_name(f);var k=((nm>>4)^(nm>>13))&(hs-1);
+  while(get64(ht+k*16)!=0){k=(k+1)&(hs-1);}
+  put64(ht+k*16,nm);put64(ht+k*16+8,i+1);i=i+1;f=get64(f);
+ }
+ let st=alloc(OPT_IPA_MAX*OPT_IPA_P);zcr_memset(st,0,OPT_IPA_MAX*OPT_IPA_P);
+ let cv=alloc(OPT_IPA_MAX*OPT_IPA_P*8);zcr_memset(cv,0,OPT_IPA_MAX*OPT_IPA_P*8);
+ f=fns(h);
+ while(f!=0){opt_ipa_calls(f,fr,ht,st,cv,hs);f=get64(f);}
+ i=0;
+ while(i<nf){
+  let ff=get64(fr+i*8);let np=fn_np(ff);
+  if(np>0&&np<=OPT_IPA_P&&zcr_strcmp(sdata(fn_name(ff)),"main")!=0){opt_ipa_apply(h,ff,st,cv,i,np);}
+  i=i+1;
+ }
+ return 0;
+}
+fn opt_u_inst(h,k,d,f1,im){
+ let x=halloc(h,120);var i=0;
+ while(i<15){put64(x+i*8,0);i=i+1;}
+ put64(x,k);put64(x+8,d);put64(x+16,f1);put64(x+24,im);put64(x+96,curline(h));
+ return x;
+}
+fn opt_u_max(f){
+ var m=0-1;var x=fn_head(f);
+ while(x!=0){
+  if(ik(x)!=10&&i_dst(x)>m){m=i_dst(x);}
+  var s=0;while(s<3){if(vtag(x+32,s)==1&&vnum(x+32,s)>m){m=vnum(x+32,s);}s=s+1;}
+  if(ik(x)==9||ik(x)==13){let ap=i_argp(x);var j=0;while(j<i_nargs(x)){if(get64(ap+j*16)==1&&get64(ap+j*16+8)>m){m=get64(ap+j*16+8);}j=j+1;}}
+  x=i_next(x);
+ }
+ return m;
+}
+fn opt_u_haslab(f,nm){
+ var x=fn_head(f);
+ while(x!=0){if(ik(x)==6&&i_f1(x)==nm){return 1;}x=i_next(x);}
+ return 0;
+}
+fn opt_u_incd(x,v){
+ if(ik(x)!=3||i_f1(x)!=1||i_dst(x)!=v){return 0;}
+ if(vtag(x+32,0)==1&&vnum(x+32,0)==v&&vtag(x+32,1)==0&&vnum(x+32,1)==1){return 1;}
+ if(vtag(x+32,1)==1&&vnum(x+32,1)==v&&vtag(x+32,0)==0&&vnum(x+32,0)==1){return 1;}
+ return 0;
+}
+fn opt_u_lab(h,f,st){
+ var seq=get64(st);let buf=alloc(32);
+ while(1){
+  put8(buf,85);put8(buf+1,76);var n=2;var tmp=alloc(24);
+  if(seq==0){put8(buf+2,48);n=3;}
+  else{var k=0;var v=seq;while(v>0){put8(tmp+k,48+(v%10));v=v/10;k=k+1;}while(k>0){k=k-1;put8(buf+n,get8(tmp+k));n=n+1;}}
+  let nm=str_new(h,buf,n);
+  if(opt_u_haslab(f,nm)==0){put64(st,seq+1);return nm;}
+  seq=seq+1;
+ }
+ return 0;
+}
+fn opt_u_add(list,st,x){
+ put64(x+104,0);
+ if(get64(st)==0){put64(st,x);}else{put64(get64(st+8)+104,x);}
+ put64(st+8,x);
+ return 0;
+}
+fn opt_u_dead(f,b,src,dst,cnt){
+ var x=i_next(b);
+ while(x!=0){
+  if(opt_read_count(x,src)!=0||opt_read_count(x,dst)!=0||opt_read_count(x,cnt)!=0){return 0;}
+  x=i_next(x);
+ }
+ return 1;
+}
+fn opt_u_i(h,lst,k,d,f1,im){opt_u_add(0,lst,opt_u_inst(h,k,d,f1,im));return 0;}
+fn opt_u_i1(h,lst,k,d,f1,im,t,n){let x=opt_u_inst(h,k,d,f1,im);vset(x+32,0,t,n);opt_u_add(0,lst,x);return 0;}
+fn opt_u_i2(h,lst,k,d,f1,im,t0,n0,t1,n1){let x=opt_u_inst(h,k,d,f1,im);vset(x+32,0,t0,n0);vset(x+32,1,t1,n1);opt_u_add(0,lst,x);return 0;}
+fn opt_u_br(h,lst,t,tl,fl){let x=opt_u_inst(h,8,0-1,tl,fl);vset(x+32,0,1,t);opt_u_add(0,lst,x);return 0;}
+fn opt_u_pair(h,lst,tl,src,dst,off){opt_u_i1(h,lst,4,tl,1,off,1,src);opt_u_i2(h,lst,5,0-1,1,off,1,dst,1,tl);return 0;}
+fn opt_u_inc(h,lst,v,k){opt_u_i2(h,lst,3,v,1,0,1,v,0,k);return 0;}
+fn opt_u_dec(h,lst,c,k,has,msk){opt_u_i2(h,lst,3,c,2,0,1,c,0,k);if(has!=0){opt_u_i2(h,lst,3,c,6,0,1,c,0,msk);}return 0;}
+fn opt_u_match(h,f,l,c){
+ if(ik(l)!=6||get64(l+112)!=0){return 0;}
+ put64(c,i_f1(l));put64(c+72,0);put64(c+80,0);
+ var x=fn_head(f);var pr=0;
+ while(x!=0&&x!=l){pr=x;x=i_next(x);}
+ if(pr==0){return 0;}
+ let pk=ik(pr);
+ if(pk!=7&&pk!=8&&pk!=10){return 0;}
+ var pt=0;
+ if(pk==7&&i_f1(pr)==get64(c)){pt=1;}
+ else if(pk==8&&(i_f1(pr)==get64(c)||i_imm(pr)==get64(c))){pt=1;}
+ if(pt==0){return 0;}
+ put64(c+8,pr);
+ var p=i_next(l);
+ if(p==0||ik(p)!=4||i_f1(p)!=1||i_imm(p)!=0||vtag(p+32,0)!=1){return 0;}
+ put64(c+40,i_dst(p));put64(c+16,vnum(p+32,0));
+ p=i_next(p);if(p==0||opt_u_incd(p,get64(c+16))==0){return 0;}
+ p=i_next(p);if(p==0||ik(p)!=5||i_f1(p)!=1||i_imm(p)!=0||vtag(p+32,0)!=1||vtag(p+32,1)!=1||vnum(p+32,1)!=get64(c+40)){return 0;}
+ put64(c+24,vnum(p+32,0));
+ p=i_next(p);if(p==0||opt_u_incd(p,get64(c+24))==0){return 0;}
+ p=i_next(p);if(p==0||ik(p)!=3||i_f1(p)!=2||vtag(p+32,0)!=1||vtag(p+32,1)!=0||vnum(p+32,1)!=1||i_dst(p)!=vnum(p+32,0)){return 0;}
+ put64(c+32,vnum(p+32,0));
+ p=i_next(p);if(p==0){return 0;}
+ if(ik(p)==3&&i_f1(p)==6&&i_dst(p)==get64(c+32)&&vtag(p+32,0)==1&&vnum(p+32,0)==get64(c+32)&&vtag(p+32,1)==0){
+  put64(c+72,vnum(p+32,1));put64(c+80,1);p=i_next(p);if(p==0){return 0;}
+ }
+ if(ik(p)!=3||i_f1(p)!=15){return 0;}
+ if(!((vtag(p+32,0)==1&&vnum(p+32,0)==get64(c+32)&&vtag(p+32,1)==0&&vnum(p+32,1)==0)||(vtag(p+32,1)==1&&vnum(p+32,1)==get64(c+32)&&vtag(p+32,0)==0&&vnum(p+32,0)==0))){return 0;}
+ let tc=i_dst(p);
+ p=i_next(p);if(p==0||ik(p)!=8||vtag(p+32,0)!=1||vnum(p+32,0)!=tc||i_imm(p)!=get64(c)||i_f1(p)==get64(c)){return 0;}
+ put64(c+48,i_f1(p));put64(c+56,p);
+ let sv=get64(c+16);let dv=get64(c+24);let cv=get64(c+32);let tl=get64(c+40);
+ if(sv==dv||sv==cv||dv==cv||tl==sv||tl==dv||tl==cv){return 0;}
+ put64(c+64,opt_u_dead(f,p,sv,dv,cv));
+ return 1;
+}
+fn opt_u_prep(h,f,c,st){
+ var mx=opt_u_max(f);if(mx+20>=TMP_MAX){return 0;}
+ put64(c+88,mx+1);
+ put64(c+128,opt_u_lab(h,f,st));put64(c+136,opt_u_lab(h,f,st));put64(c+144,opt_u_lab(h,f,st));
+ put64(c+152,opt_u_lab(h,f,st));put64(c+160,opt_u_lab(h,f,st));put64(c+168,opt_u_lab(h,f,st));
+ put64(c+176,opt_u_lab(h,f,st));put64(c+184,opt_u_lab(h,f,st));put64(c+192,opt_u_lab(h,f,st));put64(c+200,opt_u_lab(h,f,st));
+ return 1;
+}
+fn opt_u_redirect(f,b,nm,lpre){
+ var ex=0;var y=fn_head(f);
+ while(y!=0){
+  let ky=ik(y);
+  if(y!=b){
+   if(ky==7&&i_f1(y)==nm){put64(y+16,lpre);ex=ex+1;}
+   else if(ky==8){if(i_f1(y)==nm){put64(y+16,lpre);ex=ex+1;}if(i_imm(y)==nm){put64(y+24,lpre);ex=ex+1;}}
+  }
+  y=i_next(y);
+ }
+ return ex;
+}
+fn opt_u_build(h,f,l,c,lst){
+ if(opt_u_redirect(f,get64(c+56),get64(c),get64(c+128))==0){return 0;}
+ let pst=alloc(16);put64(lst,0);
+ opt_u_i(h,lst,6,0-1,get64(c+128),0);
+ opt_u_i2(h,lst,3,get64(c+88)+9,11,0,1,get64(c+32),0,4);
+ if(get64(c+64)!=0){
+  opt_u_br(h,lst,get64(c+88)+9,get64(c+144),get64(c+136));
+  opt_u_i(h,lst,6,0-1,get64(c+144),0);
+  opt_u_i2(h,lst,3,get64(c+88)+10,12,0,1,get64(c+32),0,0);
+  opt_u_br(h,lst,get64(c+88)+10,get64(c),get64(c+200));
+  opt_u_i(h,lst,6,0-1,get64(c+200),0);
+  opt_u_i2(h,lst,3,get64(c+88)+13,14,0,1,get64(c+32),0,2);
+  opt_u_br(h,lst,get64(c+88)+13,get64(c+160),get64(c+192));
+  opt_u_i(h,lst,6,0-1,get64(c+192),0);
+  opt_u_pair(h,lst,get64(c+88)+7,get64(c+16),get64(c+24),0);
+  opt_u_i(h,lst,7,0-1,get64(c+48),0);
+ }else{
+  opt_u_br(h,lst,get64(c+88)+9,get64(c),get64(c+136));
+ }
+ opt_u_i(h,lst,6,0-1,get64(c+136),0);
+ var k=0;
+ while(k<4){opt_u_pair(h,lst,get64(c+88)+k,get64(c+16),get64(c+24),k);k=k+1;}
+ opt_u_inc(h,lst,get64(c+16),4);opt_u_inc(h,lst,get64(c+24),4);
+ opt_u_dec(h,lst,get64(c+32),4,get64(c+80),get64(c+72));
+ opt_u_i2(h,lst,3,get64(c+88)+11,14,0,1,get64(c+32),0,4);
+ if(get64(c+64)!=0){
+  opt_u_br(h,lst,get64(c+88)+11,get64(c+136),get64(c+152));
+  opt_u_i(h,lst,6,0-1,get64(c+152),0);
+  opt_u_i2(h,lst,3,get64(c+88)+12,14,0,1,get64(c+32),0,2);
+  opt_u_br(h,lst,get64(c+88)+12,get64(c+160),get64(c+168));
+  opt_u_i(h,lst,6,0-1,get64(c+168),0);
+  opt_u_i2(h,lst,3,get64(c+88)+14,15,0,1,get64(c+32),0,0);
+  opt_u_br(h,lst,get64(c+88)+14,get64(c+48),get64(c+176));
+  opt_u_i(h,lst,6,0-1,get64(c+176),0);
+  opt_u_pair(h,lst,get64(c+88)+6,get64(c+16),get64(c+24),0);
+  opt_u_i(h,lst,7,0-1,get64(c+48),0);
+  put64(pst,0);
+  opt_u_i(h,pst,6,0-1,get64(c+160),0);
+  opt_u_pair(h,pst,get64(c+88)+4,get64(c+16),get64(c+24),0);
+  opt_u_pair(h,pst,get64(c+88)+5,get64(c+16),get64(c+24),1);
+  opt_u_i2(h,pst,3,get64(c+88)+15,15,0,1,get64(c+32),0,3);
+  opt_u_br(h,pst,get64(c+88)+15,get64(c+184),get64(c+48));
+  opt_u_i(h,pst,6,0-1,get64(c+184),0);
+  opt_u_pair(h,pst,get64(c+88)+8,get64(c+16),get64(c+24),2);
+  opt_u_i(h,pst,7,0-1,get64(c+48),0);
+  put64(get64(pst+8)+104,i_next(get64(c+56)));
+  put64(get64(c+56)+104,get64(pst));
+  if(fn_tail(f)==get64(c+56)){put64(f+32,get64(pst+8));}
+ }else{
+  opt_u_br(h,lst,get64(c+88)+11,get64(c+136),get64(c+168));
+  opt_u_i(h,lst,6,0-1,get64(c+168),0);
+  opt_u_i2(h,lst,3,get64(c+88)+14,15,0,1,get64(c+32),0,0);
+  opt_u_br(h,lst,get64(c+88)+14,get64(c+48),get64(c));
+ }
+ put64(get64(lst+8)+104,l);put64(get64(c+8)+104,get64(lst));
+ if(fn_tail(f)==get64(c+8)){put64(f+32,get64(lst+8));}
+ put64(l+112,1);
+ return 1;
+}
+fn opt_u_try(h,f,l,st,lst,c){
+ if(opt_u_match(h,f,l,c)==0){return 0;}
+ if(opt_u_prep(h,f,c,st)==0){return 0;}
+ return opt_u_build(h,f,l,c,lst);
+}
+fn opt_u_func(h,f,st,lst){
+ var ch=1;let c=alloc(256);
+ while(ch!=0){
+  ch=0;var x=fn_head(f);
+  while(x!=0){
+   let nx=i_next(x);
+   if(ik(x)==6&&opt_u_try(h,f,x,st,lst,c)!=0){ch=1;break;}
+   x=nx;
+  }
+ }
+ return 0;
+}
+fn opt_unroll_module(h){
+ let st=alloc(8);put64(st,0);
+ let lst=alloc(16);
+ var f=fns(h);
+ while(f!=0){opt_u_func(h,f,st,lst);f=get64(f);}
+ return 0;
+}
+fn opt_module(h){
+ let t=alloc(OPT_VAL_BYTES);
+ let c=alloc(OPT_CNT_BYTES);
+ let mt=alloc(OPT_MASK_BYTES);
+ let ct=alloc(OPT_CPY_BYTES);
+ let vt=alloc(OPT_VER_BYTES);
+ let dc=alloc(OPT_CAP*16);// def-count table: [count, generation] per tN
+ let mc=alloc(MC_BYTES);
+ put64(mc,mt);
+ put64(mc+8,alloc(OPT_GMT_BYTES));
+ put64(mc+16,1);// the join table's generation (+1 per function)
+ put64(mc+24,0);
+ let cc=alloc(CC_BYTES);
+ put64(cc,c);
+ put64(cc+8,dc);
+ put64(cc+16,0);// value epoch
+ put64(cc+24,0);// count epoch
+ put64(cc+32,1);// def-count generation
+  // All tables are invalidated by epoch; initial values are 0 and epochs start at 1, so 0 never matches.
+ var i=0;
+ while(i<OPT_CAP){
+  put64(t+i*24+16,0);
+  put64(c+i*16+8,0);
+  put64(mt+i*16+8,0);
+  put64(ct+i*32+16,0);
+  put64(vt+i*16+8,0);
+  i=i+1;
+ }
+ var f=fns(h);
+ while(f!=0){
+    // One round: whole-function join, propagation/algebra, DCE, then copy folding.
+    // A non-zero fold count re-runs the round — the redirect can expose a fresh
+    // parameter copy — and the join is recomputed per round because folds rename
+    // definitions. The round ends with a fold attempt that finds nothing.
+    // Epochs live in cc so opt_module keeps only `f` and `more` as live locals.
+  var more=1;
+  while(more!=0){
+ opt_bool(f);
+ opt_mask(f);
+ opt_cse(f);
+   opt_join(f,mc);// whole-function possible-one fixed point
+   opt_sext(f,mc);
+   put64(cc+24,get64(cc+24)+1);
+   opt_count(f,c,get64(cc+24));
+   put64(cc+16,opt_func(f,t,mc,ct,vt,get64(cc+16)));
+   put64(mc+16,get64(mc+16)+1);
+   put64(cc+24,get64(cc+24)+1);// count again: constant arguments are no longer references
+   opt_count(f,c,get64(cc+24));
+   var killed=1;
+   while(killed!=0){
+    killed=opt_dce(f,c,get64(cc+24));
+   }
+   if(opt_copy_fold(f,cc)==0){
+    if(opt_dead_defs(f)!=0){
+     put64(cc+24,get64(cc+24)+1);
+     opt_count(f,c,get64(cc+24));
+    }else if(opt_chain(f)!=0){
+     put64(cc+24,get64(cc+24)+1);
+     opt_count(f,c,get64(cc+24));
+    }else if(opt_sink_copy(f,cc)!=0){
+     put64(cc+24,get64(cc+24)+1);
+     opt_count(f,c,get64(cc+24));
+    }else{
+     opt_mul_norm(f,cc);
+     more=0;
+    }
+   }
+   put64(cc+32,get64(cc+32)+1);
+  }
+  f=get64(f);
+ }
+ opt_ipa(h);
+ return 0;
 }

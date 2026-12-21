@@ -245,7 +245,7 @@ fn main(hp, sp) i64 {
 
     // Adds and shifts really can move bits above 32: the mask must stay.
     tst_out("[4/13] Carry and shift out of the low 32 bits keep their mask\n");
-    let s3 = "fn addm(x: i64, y: i64) u32 {\n    let a: u32 = x.trunc_u32();\n    let b: u32 = y.trunc_u32();\n    let s: u32 = (a + b).trunc_u32();\n    return s;\n}\nfn shlm(x: i64) u32 {\n    let a: u32 = x.trunc_u32();\n    let s: u32 = (a << 3).trunc_u32();\n    return s;\n}\nfn main() i64 { return addm(4294967295, 2) * 100 + shlm(536870912); }\n";
+    let s3 = "fn addm(x: i64, y: i64) u32 {\n    let a: u32 = x.trunc_u32();\n    let b: u32 = y.trunc_u32();\n    let s: u32 = (a + b).trunc_u32();\n    return s;\n}\nfn shlm(x: i64) u32 {\n    let a: u32 = x.trunc_u32();\n    let s: u32 = (a << 3).trunc_u32();\n    return s;\n}\nfn main() i64 {\n    let v: *i64 = alloc(24);\n    v[0] = 4294967295;\n    v[1] = 2;\n    v[2] = 536870912;\n    return addm(v[0], v[1]) * 100 + shlm(v[2]);\n}\n";
     if (tst_write_str(src, s3, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
     r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
@@ -340,7 +340,7 @@ fn main(hp, sp) i64 {
     // int32 only when the mask is its sole reader. If the product is also used
     // at full width, the 64-bit value would change, so the constant must stay.
     tst_out("[10/13] Masked-product constant normalization is conservative\n");
-    let s11 = "fn dual(t: i64) i64 {\n    let p: i64 = t * 3266489917;\n    let lo: i64 = p & 4294967295;\n    return lo + (p >> 32);\n}\nfn single(t: i64) i64 {\n    let p: i64 = t * 3266489917;\n    return p & 4294967295;\n}\nfn main() i64 {\n    return dual(3) + single(7);\n}\n";
+    let s11 = "fn dual(t: i64) i64 {\n    let p: i64 = t * 3266489917;\n    let lo: i64 = p & 4294967295;\n    return lo + (p >> 32);\n}\nfn single(t: i64) i64 {\n    let p: i64 = t * 3266489917;\n    return p & 4294967295;\n}\nfn main() i64 {\n    let v: *i64 = alloc(16);\n    v[0] = 3;\n    v[1] = 7;\n    return dual(v[0]) + single(v[1]);\n}\n";
     if (tst_write_str(src, s11, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
     r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
@@ -375,8 +375,8 @@ fn main(hp, sp) i64 {
     opt_rc(st, "runtime masks (-1 -> 8191, 12345 -> 4153)",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
-    tst_out("[13/13] Local CSE merges pure duplicates but respects redefinitions\n");
-    let s14 = "fn twice(a: i64, b: i64) i64 {\n    let p = a * b;\n    let q = a * b;\n    return p + q;\n}\nfn chain(x: i64, y: i64) i64 {\n    var a = x;\n    let p = a + y;\n    a = a + 1;\n    let q = a + y;\n    return p * 100 + q;\n}\nfn main() i64 {\n    let u = twice(3, 4);\n    let v = chain(1, 2);\n    if (u == 24 && v == 304) { return 42; }\n    return 9;\n}\n";
+    tst_out("[13/14] Local CSE merges pure duplicates but respects redefinitions\n");
+    let s14 = "fn twice(a: i64, b: i64) i64 {\n    let p = a * b;\n    let q = a * b;\n    return p + q;\n}\nfn chain(x: i64, y: i64) i64 {\n    var a = x;\n    let p = a + y;\n    a = a + 1;\n    let q = a + y;\n    return p * 100 + q;\n}\nfn main() i64 {\n    let w: *i64 = alloc(32);\n    w[0] = 3;\n    w[1] = 4;\n    w[2] = 1;\n    w[3] = 2;\n    let u = twice(w[0], w[1]);\n    let v = chain(w[2], w[3]);\n    if (u == 24 && v == 304) { return 42; }\n    return 9;\n}\n";
     if (tst_write_str(src, s14, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
     r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
     n = tst_len(r);
@@ -387,6 +387,25 @@ fn main(hp, sp) i64 {
     opt_check(st, "operand redefinition keeps the later expression",
               bn > 0 && opt_count(body, bn, "+ p1") == 2 && opt_count(body, bn, "+") >= 4);
     opt_rc(st, "runtime CSE result (24 and 304)",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    tst_out("[14/14] Multi-constant IPA, REX byte stores, and counted copy-loop unrolling\n");
+    let s15 = "fn rec(a: i64, b: i64, c: i64, d: i64) i64 {\n    return a * 1000 + b * 100 + c * 10 + d;\n}\nfn put4(p: *u8, v: i64) i64 {\n    p[0] = (v % 256).trunc_u8();\n    p[1] = ((v / 256) % 256).trunc_u8();\n    p[2] = ((v / 65536) % 256).trunc_u8();\n    p[3] = ((v / 16777216) % 256).trunc_u8();\n    return 0;\n}\nfn copyf(dest: *u8, src: *u8, n: i64) i64 {\n    var d: *u8 = dest;\n    var s: *u8 = src;\n    var c: u32 = n.trunc_u32();\n    while (1) {\n        let old0: *u8 = d;\n        d = old0 + 1;\n        let ptr1: *u8 = old0;\n        let old2: *u8 = s;\n        s = old2 + 1;\n        ptr1[0] = old2[0];\n        var next3: u32 = (c - 1).trunc_u32();\n        c = next3;\n        if (!(next3 != 0)) { break; }\n    }\n    return 0;\n}\nfn main() i64 {\n    if (rec(1, 2, 3, 4) != 1234) { return 1; }\n    let p: *u8 = alloc(64);\n    let vv: *i64 = alloc(8);\n    vv[0] = 17744;\n    put4(p, vv[0]);\n    if (p[0] != 80 || p[1] != 69 || p[2] != 0 || p[3] != 0) { return 2; }\n    let b: *u8 = alloc(32);\n    var i: i64 = 0;\n    while (i < 32) { b[i] = (i + 1).trunc_u8(); i = i + 1; }\n    copyf(b + 2, b, 5);\n    if (b[0] != 1 || b[1] != 2 || b[2] != 1 || b[3] != 2 || b[4] != 1 || b[5] != 2 || b[6] != 1) { return 3; }\n    var n: i64 = 1;\n    while (n <= 8) {\n        i = 0;\n        while (i < 32) { b[i] = (i + 11).trunc_u8(); i = i + 1; }\n        copyf(b + 16, b, n);\n        i = 0;\n        while (i < n) { if (b[16 + i] != ((i + 11) & 255).trunc_u8()) { return 4; } i = i + 1; }\n        n = n + 1;\n    }\n    return 42;\n}\n";
+    if (tst_write_str(src, s15, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    r = opt_ir(z1, src, tflag, env, "--opt", "--no-inline", 2, ir, OPT_IR_CAP - 1);
+    n = tst_len(r);
+    bn = opt_fn_body(ir, n, "rec", body, 65535);
+    opt_check(st, "constant IPA arguments fold the specialized body",
+              bn > 0 && opt_count(body, bn, "ret 1234") == 1);
+    bn = opt_fn_body(ir, n, "copyf", body, 65535);
+    opt_check(st, "the counted byte-copy loop is unrolled", bn > 0 && opt_count(body, bn, "UL") >= 1);
+    opt_rc(st, "runtime IPA, byte store, and overlapping copy result",
+           opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
+
+    tst_out("[15/15] 32-bit mask zero-extends when source and result share a home\n");
+    let s16 = "fn maskp(x: i64) i64 { return x & 4294967295; }\nfn maskrev(x: i64) i64 { return 4294967295 & x; }\nfn maskcopy(x: i64) i64 { let a = x; return a & 4294967295; }\nfn maskcall(x: i64) i64 { let p = x + 7; return p & 4294967295; }\nfn main() i64 {\n    let v: *i64 = alloc(32);\n    v[0] = 4294967301;\n    v[1] = 4294967301;\n    v[2] = 4294967301;\n    v[3] = 4294967301;\n    if (maskp(v[0]) != 5) { return 1; }\n    if (maskrev(v[1]) != 5) { return 2; }\n    if (maskcopy(v[2]) != 5) { return 3; }\n    if (maskcall(v[3]) != 12) { return 4; }\n    return 42;\n}\n";
+    if (tst_write_str(src, s16, env) != 0) { tst_bad(st, "cannot write case"); return tst_summary(st, "S19"); }
+    opt_rc(st, "runtime masks keep only the low 32 bits",
            opt_run(z1, zas, src, tflag, env, "--opt", "--no-inline", 2, cas, bin, casbuf, binbuf, OPT_IR_CAP - 1), 42);
 
     tst_summary(st, "S19");
