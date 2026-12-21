@@ -43,9 +43,8 @@ static const char* kReservedWords[] = {
 };
 
 static const char* kHelperNames[] = {
-    "ztr_i8", "ztr_i16", "ztr_i32", "ztr_i64", "ztr_u8", "ztr_u16", "ztr_u32", "ztr_u64",
-    "ztr_bool", "ztr_rotl32", "ztr_rotl64",
-    "ztr_bswap32", "ztr_bswap64", "ztr_memcpy", "ztr_memset", "ztr_memcmp",
+    "rotl32", "rotl64", "bswap32", "bswap64",
+    "memcpy", "memset", "memcmp",
     nullptr
 };
 
@@ -54,6 +53,19 @@ static std::string trimCopy(const std::string& s) {
     while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
     while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
     return s.substr(a, b - a);
+}
+
+// Generated source carries no translator-specific identifier prefix. Even a
+// C spelling containing the historical artifact prefix is renamed before it
+// reaches emitted module source.
+static std::string cleanGeneratedName(const std::string& s) {
+    std::string t = s;
+    size_t pos = 0;
+    while ((pos = t.find("ztr_", pos)) != std::string::npos) {
+        t.replace(pos, 4, "c_");
+        pos += 2;
+    }
+    return t;
 }
 
 class ReachVisitor : public RecursiveASTVisitor<ReachVisitor> {
@@ -674,12 +686,11 @@ void Translator::assignNames() {
                std::make_tuple(b.file, b.line, b.col, b.kind, b.orig);
     });
     auto uniqueName = [&](const std::string& orig) -> std::string {
-        std::string base = orig.empty() ? "anon" : orig;
+        std::string base = cleanGeneratedName(orig.empty() ? "anon" : orig);
         for (char& ch : base) if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_')) ch = '_';
         if (std::isdigit(static_cast<unsigned char>(base[0]))) base = "_" + base;
         auto taken = [&](const std::string& n) {
-            return reserved.count(n) || topNames.count(n) || n.rfind("ztr_", 0) == 0 ||
-                   n.rfind("ztr_tmp", 0) == 0;
+            return reserved.count(n) || topNames.count(n);
         };
         std::string name = base;
         if (taken(name)) name = base + "_c";
@@ -703,7 +714,7 @@ void Translator::assignNames() {
         if (!def) continue;
         std::set<std::string> used;
         for (const FieldDecl* fd : def->fields()) {
-            std::string base = fd->getName().str();
+            std::string base = cleanGeneratedName(fd->getName().str());
             if (base.empty()) base = "field";
             auto taken = [&](const std::string& n) { return reserved.count(n) || used.count(n); };
             std::string name = base;
@@ -717,12 +728,11 @@ void Translator::assignNames() {
 }
 
 std::string Translator::sanitizeLocal(const std::string& name) {
-    std::string base = name.empty() ? "v" : name;
+    std::string base = cleanGeneratedName(name.empty() ? "v" : name);
     for (char& ch : base) if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_')) ch = '_';
     if (std::isdigit(static_cast<unsigned char>(base[0]))) base = "_" + base;
     auto taken = [&](const std::string& n) {
-        return reserved.count(n) || topNames.count(n) || usedLocalNames.count(n) ||
-               n.rfind("ztr_tmp", 0) == 0 || n.rfind("ztr_", 0) == 0;
+        return reserved.count(n) || topNames.count(n) || usedLocalNames.count(n);
     };
     std::string n = base;
     if (taken(n)) n = base + "_v";
@@ -734,7 +744,7 @@ std::string Translator::sanitizeLocal(const std::string& name) {
 
 std::string Translator::freshTemp(const std::string& stem) {
     for (;;) {
-        std::string n = stem + "_" + std::to_string(tempCounter++);
+        std::string n = (stem.empty() ? "tmp" : stem) + std::to_string(tempCounter++);
         if (reserved.count(n) || topNames.count(n) || usedLocalNames.count(n) ||
             sourceIdentifiers.count(n)) continue;
         usedLocalNames.insert(n);
@@ -1045,7 +1055,13 @@ void Translator::emitFunction(const FunctionDecl* fd, std::ostringstream& out) {
 
     // Store current signature/local info for body expression lookup.
     std::vector<std::string> pre;
-    if (fd->getBody()) emitStmt(fd->getBody(), 1, out);
+    if (fd->getBody()) {
+        if (auto* block = dyn_cast<CompoundStmt>(fd->getBody())) {
+            for (const Stmt* child : block->body()) emitStmt(child, 1, out);
+        } else {
+            emitStmt(fd->getBody(), 1, out);
+        }
+    }
     out << "}\n\n";
     curFunc = nullptr;
 }
@@ -1224,7 +1240,7 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
                 Val v = emitExpr(ei, p);
                 std::string conv = convertTo(v, elem, p, ei->getExprLoc());
                 for (const auto& ps : p) out << ind << ps << "\n";
-                out << ind << info.zname << "[" << i << "] = " << conv << ";\n";
+                out << ind << info.zname << "[" << i << "] = " << stripWholeParens(conv) << ";\n";
             }
             return;
         }
@@ -1255,7 +1271,7 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
                     Val v = emitExpr(fe, p);
                     std::string conv = convertTo(v, fd->getType(), p, fe->getExprLoc());
                     for (const auto& ps : p) out << ind << ps << "\n";
-                    out << ind << info.zname << "." << fieldName(fd) << " = " << conv << ";\n";
+                    out << ind << info.zname << "." << fieldName(fd) << " = " << stripWholeParens(conv) << ";\n";
                 }
             } else {
                 errorAtDecl(vd, "struct copy initialization is not supported in v0.1; initialize fields explicitly");
@@ -1275,7 +1291,7 @@ void Translator::emitVarDecl(const VarDecl* vd, int depth, std::ostringstream& o
     std::string initCode = (ptr || !ii.isBool) ? "0" : "false";
     if (hasInit) {
         Val v = emitExpr(init, pre);
-        initCode = convertTo(v, vd->getType(), pre, vd->getLocation());
+        initCode = stripWholeParens(convertTo(v, vd->getType(), pre, vd->getLocation()));
         for (const auto& ps : pre) out << ind << ps << "\n";
     }
     if (info.addressTaken) {
@@ -1311,7 +1327,7 @@ SourceWriter::Assignment Translator::lowerAssignmentStatement(const BinaryOperat
     const Expr* rhs = bo->getRHS();
     Val target = emitLValue(lhs, pre, hasSideEffects(rhs));
     Val value = emitExpr(rhs, pre);
-    return {target.code, convertTo(value, lhs->getType(), pre, rhs->getExprLoc())};
+    return {target.code, stripWholeParens(convertTo(value, lhs->getType(), pre, rhs->getExprLoc()))};
 }
 
 void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream& out) {
@@ -1347,6 +1363,13 @@ void Translator::emitExprStatement(const Expr* e, int depth, std::ostringstream&
             std::vector<std::string> pre;
             emitIncDec(uo, pre, true);
             for (const auto& p : pre) out << p << "\n";
+            return;
+        }
+    }
+    if (auto* comma = dyn_cast<BinaryOperator>(ex)) {
+        if (comma->getOpcode() == BO_Comma) {
+            emitExprStatement(comma->getLHS(), depth, out);
+            emitExprStatement(comma->getRHS(), depth, out);
             return;
         }
     }
@@ -1406,7 +1429,7 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
         std::string conv = convertTo(v, rqt, pre, rs->getRetValue()->getExprLoc());
         for (const auto& p : pre) out << p << "\n";
         if (v.noCode) { out << ind << "return;\n"; return; }
-        out << ind << "return " << conv << ";\n";
+        out << ind << "return " << stripWholeParens(conv) << ";\n";
         return;
     }
     if (auto* is = dyn_cast<IfStmt>(s)) {
@@ -1416,6 +1439,28 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
             const Stmt* chosen = cv != 0 ? is->getThen() : is->getElse();
             if (chosen) emitStmt(chosen, depth, out);
             return;
+        }
+        // An assertion lowered to __builtin_assume has no runtime statement;
+        // a side-effect-free condition with an empty body is a no-op too.
+        if (!is->getElse() && !hasSideEffects(cond)) {
+            std::function<bool(const Stmt*)> hasCode = [&](const Stmt* st) -> bool {
+                if (!st) return false;
+                if (isa<NullStmt>(st)) return false;
+                if (auto* cs = dyn_cast<CompoundStmt>(st)) {
+                    for (const Stmt* ch : cs->body()) if (hasCode(ch)) return true;
+                    return false;
+                }
+                if (auto* as = dyn_cast<AttributedStmt>(st)) return hasCode(as->getSubStmt());
+                if (auto* ex = dyn_cast<Expr>(st)) {
+                    if (auto* ce = dyn_cast<CallExpr>(ex->IgnoreParenImpCasts())) {
+                        const FunctionDecl* callee = ce->getDirectCallee();
+                        if (callee && callee->getName() == "__builtin_assume") return false;
+                    }
+                    return true;
+                }
+                return true;
+            };
+            if (!hasCode(is->getThen())) return;
         }
         std::vector<std::string> pre;
         std::string c = emitCondition(cond, pre);
@@ -1489,7 +1534,7 @@ void Translator::emitStmt(const Stmt* s, int depth, std::ostringstream& out) {
                     writer.breakUnless(inner, lowerTest(ds->getCond()), PreludePrefix::Indent);
                 });
             } else {
-                std::string flag = freshTemp("ztr_first");
+                std::string flag = freshTemp("first");
                 writer.declareFirstIteration(depth, flag);
                 writer.whileLoop(depth, "1", [&](int inner) {
                     writer.ifZero(inner, flag, [&](int guard) {

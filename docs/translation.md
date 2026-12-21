@@ -107,10 +107,14 @@ Key implementation points:
   not a silently different ABI.
 - **Integer semantics.** Signed/unsigned widths, integer promotion results,
   truncation on assignment/argument/return/field write, wrapping arithmetic,
-  and unsigned comparisons use explicit helper calls where Zincar's 64-bit
-  register semantics differ from C. Unsigned 64-bit logical right shift and
-  unsigned 64-bit `/`/`%` emit the native safe builtins `ushr64`, `udiv64`
-  and `urem64` (lowered to the `u64.ushr`/`u64.udiv`/`u64.urem` IR Binops).
+  and unsigned comparisons emit explicit `.trunc_<type>()` conversions or
+  `(expr != 0)` for `_Bool` where C always converts; lossless widening is left
+  to Zincar's implicit conversion rules. No conversion helper functions are
+  emitted. Unsigned 64-bit logical right shift and unsigned 64-bit `/`/`%`
+  emit the native safe builtins `ushr64`, `udiv64` and `urem64` (lowered to the
+  `u64.ushr`/`u64.udiv`/`u64.urem` IR Binops). Generated source contains no
+  `ztr_` helper or temporary names; locals use natural collision-safe names
+  (`tmp0`, `base1`, `idx2`, `loadp0`, ...).
 - **Evaluation order and side effects.** Clang's sequenced AST is lowered to
   temporaries so side effects stay in C order, including compound assignment,
   `++`/`--` and pointer updates.
@@ -123,17 +127,27 @@ Key implementation points:
   target-only writer renders the Zincar loop and test guard. It receives
   the lowered condition and its prerequisite statements separately, so it
   can put a self-contained test in the header without moving side effects.
-- **Generated source readability.** A signed decimal literal widened to
-  signed 64 bits is emitted directly, and a comparison used as a condition
-  needs no extra nonzero check. C `for` stays a Zincar `for` when the
-  initializer is empty, a single integer declaration with a literal, or
-  an assignment to an ordinary integer local. The condition must need no
-  preparation, and the update must be empty, a simple assignment, or a
-  direct increment/decrement of an ordinary integer local. More complex headers
-  still lower to `while`, with required statements and exactly one update
-  on a targeting `continue`. Discarded compound-assignment results
-  need no temporary for an ordinary signed 64-bit local; value-producing
-  assignments and narrowing keep their existing conversions.
+- **Generated source readability.** Function bodies are emitted directly
+  without an extra wrapper block, empty `__builtin_assume`/assertion `if`
+  blocks are dropped, and trivial statement-position assignments and
+  compound assignments write the target directly instead of a temporary copy.
+  Constant index expressions stay inline (`acc[0]`) while side-effecting or
+  complex indexes are evaluated once through a named local. Bit-preserving
+  narrow operations share one final `.trunc_*()` instead of nesting one per
+  operand, while comparison/division/shift conversions remain at their exact
+  C points. A signed decimal literal widened to signed 64 bits is emitted
+  directly, and a comparison used as a condition needs no extra nonzero
+  check. C `for` stays a Zincar `for` when the initializer is empty, a single
+  integer declaration with a literal, or an assignment to an ordinary integer
+  local. The condition must need no preparation, and the update must be empty,
+  a simple assignment, or a direct increment/decrement of an ordinary integer
+  local. More complex headers still lower to `while`, with required statements
+  and exactly one update on a targeting `continue`. Discarded
+  compound-assignment results need no temporary for an ordinary local;
+  value-producing assignments and narrowing keep their explicit conversions.
+  The C semantic helpers (`rotl32`, `rotl64`, `bswap32`, `bswap64`, `memcpy`,
+  `memset`, `memcmp`) are ordinary functions with reserved natural names and
+  are emitted only when used.
 - **Memcpy to locals.** Small `memcpy(&scalar, src, N)` copies into a local
   scalar are emitted as explicit byte assembly in target endianness, avoiding
   a stack `alloc` and per-call copy loop; the unused local allocation is then
@@ -326,7 +340,8 @@ pinned Clang version, runs the current compiler's safe suite, verifies it
 covers the `unsafe module` feature, converts a probe using the mainline
 constructs emitted by the translator (unsafe module header, local arrays,
 structs, `switch` with unsigned cases, native u64 operations, dynamic
-`ushr64`/`udiv64`/`urem64` builtins and conversion helpers), checks the generated header and the absence of duplicated
+`ushr64`/`udiv64`/`urem64` builtins, explicit `.trunc_*()` conversions and the
+absence of any `ztr_` artifact names), checks the generated header and the absence of duplicated
 `unsafe fn`, builds and runs it under `--safe` with explicit call-site unsafe
 blocks, verifies callers without `unsafe` are still rejected, and checks
 deterministic emission. `vendor/xxhash/tests/run.sh` reconverts upstream with
@@ -347,7 +362,7 @@ building `zincartr`):
 ```sh
 translate/tests/check-compiler-sync.sh # 11 checks: current compiler feature/contract sync
 translate/tests/run.sh                 # feature/determinism/license/unsupported/random cases
-vendor/tools/tests/patch_merge.sh      # 11 patch capture/apply/merge/conflict cases
+vendor/tools/tests/patch_merge.sh      # 12 patch capture/apply/merge/conflict cases
 vendor/xxhash/tests/check-lock.sh      # provenance hashes and feature assertions
 vendor/xxhash/tests/run.sh             # conversion, patches, build, 768 differential cases
 vendor/xxhash/tests/update-flow.sh     # two-revision fetch/merge/conflict/repro flow (22 checks)
@@ -436,10 +451,12 @@ appearance:
    `XXH_readLE32_align` per lane, wrapped every narrow operation in `ztr_u32`,
    emitted `let ztr_set_N = expr; x = ztr_set_N` copies, kept a first-iteration
    flag in `do`/`while`, and used helper calls for unsigned 64-bit comparisons
-   and shifts. The current generated source lowers `do`/`while` to an exact
-   bottom test when no targeting `continue` exists, uses native u64 comparison
-   and masked constant logical shifts, and leaves only C conversion wrappers
-   (`ztr_i32/u32/u64`) that the compiler optimizes away.
+   and shifts. Generated source is now ordinary hand-written-shaped Zincar:
+   function bodies are flat, statement assignments and compound assignments
+   write directly, constant indexes stay inline, side-effecting indexes use
+   one natural-named local, and narrow conversions appear once at the C
+   conversion points as `.trunc_*()` (for example
+   `acc_local = (acc_local + input * 2246822519).trunc_u32();`).
 3. **Zincar IR (`--emit=ir --opt`)**: the first hot loop contained eight calls
    per iteration (4 loads + 4 rounds) and helper call chains. After the general
    compiler changes the `XXH32_consumeLong`/`XXH64_consumeLong` IR has no calls
@@ -468,15 +485,16 @@ Classification of the performance work:
   used directly. Dynamic unsigned 64-bit right shifts and unsigned 64-bit `/`/`%`
   now lower to the safe native `ushr64`/`udiv64`/`urem64` builtins (IR Binops
   `u64.ushr`/`u64.udiv`/`u64.urem`), so the legacy `ztr_ushr64`/`ztr_udiv64`/
-  `ztr_urem64` prelude helpers were removed. Helper audit: the xxHash output
-  uses only `ztr_i32`, `ztr_u32` and `ztr_u64` conversion wrappers; the unused
-  legacy `ztr_ult64/ule64/ugt64/uge64/shl64` prelude entries were removed earlier.
+  `ztr_urem64` prelude helpers were removed. The conversion helpers and every
+  other `ztr_` artifact name were also removed: current translation uses
+  explicit `.trunc_*()`/`(expr != 0)` conversions and natural helper/temporary
+  names (`rotl32`, `bswap64`, `memcpy`, `loadp0`, ...).
 * **Translator generation quality.** Fixed generically: native u64 comparison
   lowering, constant logical right-shift masking, exact `do`/`while` lowering,
   little-endian small-`memcpy` direct loads with precise address-use accounting,
-  and the semantic fixes above. Remaining: `ztr_set` temporaries in simple
-  assignments and conversion wrappers around narrow expressions (mostly
-  eliminated by compiler copy/bitmask passes, but avoidable in the emitter).
+  direct statement/compound assignments, single-evaluation side-effecting
+  subscripts with inline constant indexes, shared narrow truncations in
+  bit-preserving chains, and the semantic fixes above.
 * **Compiler optimization gaps.** Implemented generically: copy propagation,
   bitmask/constant/identity/multiply-by-power-of-two folding, larger and
   multi-block leaf inlining (rejecting loops/calls/alloc), LICM with single-def
