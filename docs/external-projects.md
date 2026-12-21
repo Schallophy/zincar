@@ -136,8 +136,9 @@ text or text that already ends in LF. A raw `str` argument is not formatted,
 allocated, or flushed, and a failed write may have emitted a prefix. Passing an
 f-string such as `f"count = {count}"` to these six sinks formats supported
 scalar/string values directly (see the language specification §3.29); `f64`
-uses the canonical bit-pattern decimal kernel where ordinary `f64` is available.
-There are no format specifiers and an f-string is not a `str` value.
+and `f32` use the canonical bit-pattern decimal kernels where ordinary float
+values are available. There are no format specifiers and an f-string is not a
+`str` value.
 `io::STDIN`, `io::STDOUT`, and `io::STDERR` name the three standard streams.
 The interface does not grant access to startup argument pointers.
 

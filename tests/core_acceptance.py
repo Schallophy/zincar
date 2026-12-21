@@ -52,6 +52,7 @@ U64_OPS = FIXTURES / "u64-ops.zcr"
 STDIO = FIXTURES / "stdio-first.zcr"
 FSTRING = FIXTURES / "fstring.zcr"
 FSTRING_F64 = FIXTURES / "fstring_f64.zcr"
+FSTRING_F32 = FIXTURES / "fstring_f32.zcr"
 JSON = FIXTURES / "json.zcr"
 UTC_TIMESTAMP = FIXTURES / "time_timestamp.zcr"
 STDIO_FILE = FIXTURES / "stdio-file.zcr"
@@ -101,7 +102,7 @@ SOURCE_MODULES = {
 
 def windows_sources():
     """Additional inputs absent from the source-only bootstrap staging list."""
-    return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, FSTRING, FSTRING_F64, ARGS, ARGS_MANY, JSONL, ZSCAN,
+    return (*[source for _, source, _ in CHECKED], STDIO, STDIO_FILE, FSTRING, FSTRING_F64, FSTRING_F32, ARGS, ARGS_MANY, JSONL, ZSCAN,
             PROJECT / "jsonparse.zcr", PROJECT / "jsonchars.zcr",
             Path("tests/fixtures/lock.zcr"), Path("tests/fixtures/time.zcr"),
             FIXTURES / "owned-file.zcr", OWNED_FILE_WRITE, FIXTURES / "file-try.zcr",
@@ -284,6 +285,23 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                 f64_exe = build("fstring-f64" + suffix, FSTRING_F64, *flags)
                 verify(f64_exe, status=42, output=fstring_f64_out, errors=b"")
             passed("fstring-f64")
+            fstring_f32_out = (
+                b"0.33333334\n"
+                b"4.2\n"
+                b"-0 inf -inf nan\n"
+                b"3.4028235e+38 -3.4028235e+38 1e-45\n"
+                b"10000\n"
+                b"bits=1065353216 back=1\n"
+                b"half=0.5 paren=9\n"
+                b"0.0001 1e-05 100000000\n"
+                b"-1.28031695e-36 -0.000106920765\n"
+                b"{x}=1\n"
+                b"ABorder=1:1:0.5\n"
+            )
+            for suffix, flags in (("", ()), ("-opt", ("--opt",))):
+                f32_exe = build("fstring-f32" + suffix, FSTRING_F32, *flags)
+                verify(f32_exe, status=42, output=fstring_f32_out, errors=b"")
+            passed("fstring-f32")
         file_io = build("std-io-file", STDIO_FILE)
         unicode_file = work / "\u8981\u8fc7\u6ee4 !.txt"
         unicode_file.write_bytes(b")")

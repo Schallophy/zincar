@@ -8,6 +8,20 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 DRIVER = ROOT / "bin/zincar"
 F32_TYPED = ROOT / "tests/fixtures/f32/typed.zcr"
+F32_FSTRING = ROOT / "tests/fixtures/fstring_f32.zcr"
+F32_FSTRING_OUT = (
+    b"0.33333334\n"
+    b"4.2\n"
+    b"-0 inf -inf nan\n"
+    b"3.4028235e+38 -3.4028235e+38 1e-45\n"
+    b"10000\n"
+    b"bits=1065353216 back=1\n"
+    b"half=0.5 paren=9\n"
+    b"0.0001 1e-05 100000000\n"
+    b"-1.28031695e-36 -0.000106920765\n"
+    b"{x}=1\n"
+    b"ABorder=1:1:0.5\n"
+)
 F32_TRAPS = tuple(ROOT / "tests/fixtures/f32" / name for name in (
     "trap_nan.zcr", "trap_pos_overflow.zcr", "trap_neg_overflow.zcr", "trap_inf.zcr"))
 
@@ -122,6 +136,18 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
                 p = run(built)
                 assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), (args, p)
 
+    # Ordinary binary32 f-string formatting through the same public entry points.
+    for backend in ("native", "llvm"):
+        for opt_index, opt in enumerate(([], ["--opt"])):
+            for mode_index, mode in enumerate(([], ["--safe"], ["--raw"])):
+                built = work / f"f32-fstring-{backend}-{opt_index}-{mode_index}"
+                args = [DRIVER, "build", *mode, f"--backend={backend}", *opt,
+                        "-o", built, F32_FSTRING]
+                p = run(*args)
+                assert p.returncode == 0, (args, p)
+                p = subprocess.run([built], cwd=work, capture_output=True, timeout=120)
+                assert (p.returncode, p.stdout, p.stderr) == (42, F32_FSTRING_OUT, b""), (args, p)
+
     # Compiler-emitted IR through the reference interpreter, default and --opt.
     target = host_target()
     if target in ("linux-x86_64", "macos-aarch64"):
@@ -189,10 +215,25 @@ with tempfile.TemporaryDirectory(prefix="zincar-f64-language-") as directory:
         path.write_text(f"fn {intrinsic}(n:i64) i64{{return n;}} fn main() i64{{return 0;}}")
         p = run(DRIVER, "check", path)
         assert p.returncode != 0 and not p.stdout and b"is a built-in function" in p.stderr, p
-    path.write_text('use std.io\nfn main() i64 { let x = f32_from_i64(1); return io::println(f"{x}"); }\n')
+    f32_fstring = 'use std.io\nfn main() i64 { let x = f32_from_i64(1); return io::println(f"{x}"); }\n'
+    path.write_text(f32_fstring)
     p = run(DRIVER, "check", path)
-    assert p.returncode != 0 and not p.stdout and b"f-string cannot format type f32" in p.stderr, p
-    assert b", f32)" not in p.stderr, p
+    assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
+    p = run(DRIVER, "check", path, "--target=macos-x86_64")
+    assert p.returncode != 0 and not p.stdout and b"ordinary f32" in p.stderr, p
+    p = run(DRIVER, "build", path, "--backend=llvm", "--target=windows-x86_64", "-o", exe)
+    assert p.returncode and b"LLVM backend supports only" in p.stderr, p
+    for source, message in (
+        ('use std.io\nfn main() i64 { let x = f32_from_i64(1); let s = f"{x}"; return 0; }\n',
+         b"f-string is not a value"),
+        ('use std.io\nfn main() i64 { let x = f32_from_i64(1); return io::println(f"{x:d}"); }\n',
+         b"format specifiers are not supported"),
+        ('use std.io\nfn show(s: str) i64 { return 0; }\nfn main() i64 { let x = f32_from_i64(1); return show(f"{x}"); }\n',
+         b"f-string is not a value"),
+    ):
+        path.write_text(source)
+        p = run(DRIVER, "check", path)
+        assert p.returncode != 0 and not p.stdout and message in p.stderr, (source, p)
 
     path.write_text("fn main() i64{return i64_from_f32(f32_from_i64(40));}")
     for target in ("macos-x86_64",):
