@@ -693,24 +693,36 @@ static int nd_exec_image(const unsigned char *img, size_t len,
         (void)setrlimit(RLIMIT_CORE, &core);
         nd_reset_child_signals();
         size_t span = (size_t)(info.text_size + info.data_size);
-        void *reserve = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | ND_MAP_ANON, -1, 0);
-        if (reserve == MAP_FAILED) {
-            nd_eprintf("zincar: cannot prepare an anonymous JIT image (%s); use zincar build and execute the artifact\n",
-                       strerror(errno));
-            _exit(1);
+        void *text = NULL;
+        /* XNU rejects MAP_JIT combined with MAP_FIXED. Reserve the contiguous
+         * span, release its text part and remap MAP_JIT at that exact hint.
+         * The remaining reservation becomes the non-JIT writable data page. */
+        for (int attempt = 0; attempt < 4 && text == NULL; ++attempt) {
+            void *reserve = mmap(NULL, span, PROT_NONE, MAP_PRIVATE | ND_MAP_ANON, -1, 0);
+            if (reserve == MAP_FAILED) { break; }
+            if (munmap(reserve, (size_t)info.text_size) != 0) {
+                (void)munmap((unsigned char *)reserve + info.text_size,
+                             (size_t)info.data_size);
+                break;
+            }
+            void *mapped = mmap(reserve, (size_t)info.text_size, PROT_READ | PROT_WRITE,
+                                MAP_PRIVATE | ND_MAP_ANON | MAP_JIT, -1, 0);
+            if (mapped == reserve) { text = reserve; break; }
+            if (mapped != MAP_FAILED) { (void)munmap(mapped, (size_t)info.text_size); }
+            if (info.data_size > 0) {
+                (void)munmap((unsigned char *)reserve + info.text_size,
+                             (size_t)info.data_size);
+            }
         }
-        void *text = mmap(reserve, (size_t)info.text_size, PROT_READ | PROT_WRITE,
-                          MAP_PRIVATE | ND_MAP_ANON | MAP_JIT | MAP_FIXED, -1, 0);
-        if (text == MAP_FAILED) {
+        if (text == NULL) {
             nd_eprintf("zincar: cannot prepare an anonymous JIT image (mmap MAP_JIT failed: %s); use zincar build and execute the artifact\n",
                        strerror(errno));
             _exit(1);
         }
         if (info.data_size > 0) {
-            void *data = mmap((unsigned char *)reserve + info.text_size, (size_t)info.data_size,
-                              PROT_READ | PROT_WRITE, MAP_PRIVATE | ND_MAP_ANON | MAP_FIXED, -1, 0);
-            if (data == MAP_FAILED) {
-                nd_eprintf("zincar: cannot prepare an anonymous JIT image (data mmap failed: %s); use zincar build and execute the artifact\n",
+            if (mprotect((unsigned char *)text + info.text_size, (size_t)info.data_size,
+                         PROT_READ | PROT_WRITE) != 0) {
+                nd_eprintf("zincar: cannot prepare an anonymous JIT image (data mprotect failed: %s); use zincar build and execute the artifact\n",
                            strerror(errno));
                 _exit(1);
             }
@@ -718,7 +730,7 @@ static int nd_exec_image(const unsigned char *img, size_t len,
         pthread_jit_write_protect_np(0);
         memcpy(text, img, (size_t)info.text_size);
         if (info.data_filesize > 0) {
-            memcpy((unsigned char *)reserve + info.text_size, img + info.text_size,
+            memcpy((unsigned char *)text + info.text_size, img + info.text_size,
                    (size_t)info.data_filesize);
         }
         pthread_jit_write_protect_np(1);
