@@ -6,6 +6,20 @@ const LIVE_MAIN_MODULE_LINE = 1023;
 
 const LIVE_MAIN_FLAGS_BYTES = LIVE_MAIN_MODULE_MAX * (16 + LIVE_MAIN_MODULE_LINE + 1);
 
+fn live_module_line_ok(buf, start, end) i64 {
+    let n = end - start;
+    if (n < 14 || n > LIVE_MAIN_MODULE_LINE ||
+        zcr_strncmp(buf + start, "compiler/", 9) != 0 ||
+        zcr_strncmp(buf + end - 4, ".zcr", 4) != 0) { return 0; }
+    var i = start + 9;
+    while (i < end - 4) {
+        let c = get8(buf + i);
+        if ((c < 97 || c > 122) && (c < 48 || c > 57) && c != 95) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
 fn live_modules_from(path, av, first, flags) i64 {
     let buf = alloc(LIVE_MAIN_MODULE_MAX * (LIVE_MAIN_MODULE_LINE + 2) + 1);
     let max = LIVE_MAIN_MODULE_MAX * (LIVE_MAIN_MODULE_LINE + 2);
@@ -20,15 +34,7 @@ fn live_modules_from(path, av, first, flags) i64 {
         let next = end + 1;
         if (end > start && get8(buf + end - 1) == 13) { end = end - 1; }
         let n = end - start;
-        if (n < 14 || n > LIVE_MAIN_MODULE_LINE ||
-            zcr_strncmp(buf + start, "compiler/", 9) != 0 ||
-            zcr_strncmp(buf + end - 4, ".zcr", 4) != 0) { return 0; }
-        var i = start + 9;
-        while (i < end - 4) {
-            let c = get8(buf + i);
-            if ((c < 97 || c > 122) && (c < 48 || c > 57) && c != 95) { return 0; }
-            i = i + 1;
-        }
+        if (live_module_line_ok(buf, start, end) == 0) { return 0; }
         let flag = flags + count * (16 + LIVE_MAIN_MODULE_LINE + 1);
         zcr_memcpy(flag, "--module-source=", 16);
         zcr_memcpy(flag + 16, buf + start, n);
@@ -57,4 +63,52 @@ fn live_as_modules(av, first, flags) i64 {
 
 fn live_jitc_modules(av, first, flags) i64 {
     return live_modules_from("compiler/jitc.modules", av, first, flags);
+}
+
+// Frozen anchor snapshots carry their own compiler/*.modules manifests.
+// Missing manifests select older anchors and yield no module flags; -1 marks
+// a present but invalid manifest (or a source missing inside the snapshot).
+fn live_anchor_modules(av, first, flags, src, manifest_rel) i64 {
+    let manifest = alloc(1024);
+    tst_path(manifest, src, manifest_rel);
+    if (sys_access(manifest, 0) != 0) {
+        put64(av + first * 8, 0);
+        return 0;
+    }
+    let buf = alloc(LIVE_MAIN_MODULE_MAX * (LIVE_MAIN_MODULE_LINE + 2) + 1);
+    let max = LIVE_MAIN_MODULE_MAX * (LIVE_MAIN_MODULE_LINE + 2);
+    let bytes = tst_read(manifest, buf, max + 1);
+    if (bytes <= 0 || bytes > max || get8(buf + bytes - 1) != 10) { return 0 - 1; }
+    let check = alloc(4096);
+    var count = 0;
+    var start = 0;
+    while (start < bytes) {
+        if (count == LIVE_MAIN_MODULE_MAX) { return 0 - 1; }
+        var end = start;
+        while (get8(buf + end) != 10) { end = end + 1; }
+        let next = end + 1;
+        if (end > start && get8(buf + end - 1) == 13) { end = end - 1; }
+        if (live_module_line_ok(buf, start, end) == 0) { return 0 - 1; }
+        let n = end - start;
+        let flag = flags + count * (16 + LIVE_MAIN_MODULE_LINE + 1);
+        zcr_memcpy(flag, "--module-source=", 16);
+        zcr_memcpy(flag + 16, buf + start, n);
+        put8(flag + 16 + n, 0);
+        var cp = tst_cat(check, src, "/");
+        if (cp + n + 1 > 4096) { return 0 - 1; }
+        zcr_memcpy(check + cp, buf + start, n);
+        put8(check + cp + n, 0);
+        if (sys_access(check, 0) != 0) { return 0 - 1; }
+        var earlier = 0;
+        while (earlier < count) {
+            if (zcr_strcmp(flag, get64(av + (earlier + first) * 8)) == 0) { return 0 - 1; }
+            earlier = earlier + 1;
+        }
+        put64(av + (count + first) * 8, flag);
+        count = count + 1;
+        start = next;
+    }
+    if (count == 0) { return 0 - 1; }
+    put64(av + (count + first) * 8, 0);
+    return count;
 }

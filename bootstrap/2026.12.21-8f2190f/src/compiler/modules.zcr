@@ -1,0 +1,300 @@
+// Resolve contextual module syntax before parsing. Qualified references become
+// individual identifier tokens, keeping their original source line and column.
+// The dotted internal names cannot be spelled as ordinary source identifiers.
+
+fn mod_token(p, i) { return get64(p) + i * 64; }
+
+fn mod_word(t, s) {
+    return tk_kind(t) == 3 && tk_is_text(t, s);
+}
+
+fn mod_op(t, s) {
+    return tk_kind(t) == 5 && tk_is_text(t, s);
+}
+
+fn mod_kw(t, s) {
+    return tk_kind(t) == 4 && tk_is_text(t, s);
+}
+
+fn mod_path(map, t) {
+    return get64(get64(map) + (tk_line(t) - 1) * 8);
+}
+
+fn mod_error(p, t, msg) {
+    perr_begin(p, tk_line(t), tk_col(t));
+    w(msg);
+    perr_end();
+}
+
+fn mod_edge(map, from, to) {
+    let base = get64(map + 32);
+    for (var i = 0; i < get64(map + 40); i = i + 1) {
+        let e = base + i * 24;
+        if (zcr_strcmp(get64(e + 8), to) == 0 &&
+            (from == 0 || zcr_strcmp(get64(e), from) == 0)) { return 1; }
+    }
+    return 0;
+}
+
+// A module record stores next, file path, name pointer/length and symbol list.
+fn mod_by_path(head, path) {
+    var m = head;
+    while (m != 0) {
+        if (zcr_strcmp(get64(m + 8), path) == 0) { return m; }
+        m = get64(m);
+    }
+    return 0;
+}
+
+fn mod_by_name(head, t) {
+    var m = head;
+    while (m != 0) {
+        if (tk_len(t) == get64(m + 24) &&
+            zcr_strncmp(tk_ptr(t), get64(m + 16), tk_len(t)) == 0) { return m; }
+        m = get64(m);
+    }
+    return 0;
+}
+
+// A symbol record stores next, source name pointer/length, internal name
+// pointer/length and visibility.
+fn mod_symbol(m, t) {
+    var s = get64(m + 32);
+    while (s != 0) {
+        if (get64(s + 16) == tk_len(t) &&
+            zcr_strncmp(get64(s + 8), tk_ptr(t), tk_len(t)) == 0) { return s; }
+        s = get64(s);
+    }
+    return 0;
+}
+
+fn mod_rename(t, s) {
+    put64(t + 24, get64(s + 24));
+    put64(t + 32, get64(s + 32));
+    return 0;
+}
+
+fn mod_add(h, p, m, t, public) {
+    if (mod_symbol(m, t) != 0) { mod_error(p, t, "duplicate module symbol"); }
+    let ml = get64(m + 24);
+    let nl = tk_len(t);
+    let len = 5 + ml + nl;
+    let name = halloc(h, len);
+    zcr_memcpy(name, "mod.", 4);
+    zcr_memcpy(name + 4, get64(m + 16), ml);
+    put8(name + 4 + ml, 46);
+    zcr_memcpy(name + 5 + ml, tk_ptr(t), nl);
+    let s = halloc(h, 48);
+    put64(s, get64(m + 32));
+    put64(s + 8, tk_ptr(t));
+    put64(s + 16, nl);
+    put64(s + 24, name);
+    put64(s + 32, len);
+    put64(s + 40, public);
+    put64(m + 32, s);
+    mod_rename(t, s);
+    put64(t + 48, public + 1);
+    return 0;
+}
+
+fn mod_clear_import(p, map, i, t, depth) {
+    let using = mod_word(t, "use");
+    if ((!using && !mod_word(t, "import")) || !mod_op(mod_token(p, i + 1), ";")) { return 0; }
+    let edges = get64(map + 32);
+    for (var j = 0; j < get64(map + 40); j = j + 1) {
+        if ((get64(edges + j * 24 + 16) & 0xFFFFFFFF) == tk_line(t)) {
+            if (depth != 0) {
+                if (using) { mod_error(p, t, "use must be at top level"); }
+                mod_error(p, t, "import must be at top level");
+            }
+            put64(t, 0);
+            put64(mod_token(p, i + 1), 0);
+            return 0;
+        }
+    }
+    return 0;
+}
+
+fn mod_new_header(h, head, name, path, raw) {
+    let m = halloc(h, 64);
+    put64(m, head);
+    put64(m + 8, path);
+    put64(m + 16, tk_ptr(name));
+    put64(m + 24, tk_len(name));
+    put64(m + 32, 0);
+    put64(m + 40, 0);
+    put64(m + 48, 0);
+    put64(m + 56, raw);
+    return m;
+}
+
+fn mod_prefix(p, i, t) {
+    if (mod_kw(t, "unsafe") && i + 3 < get64(p + 8) &&
+        mod_word(mod_token(p, i + 1), "module")) { return i + 1; }
+    return i;
+}
+
+fn mod_header_has_trailing(p, j, end) {
+    if (j + 3 >= get64(p + 8)) { return 0; }
+    let next = mod_token(p, j + 3);
+    return tk_kind(next) != 0 && tk_line(next) == tk_line(end);
+}
+
+fn mod_header(h, p, map, head, i, t) {
+    let j = mod_prefix(p, i, t);
+    if (j + 2 >= get64(p + 8)) { return head; }
+    let mt = mod_token(p, j);
+    if (!mod_word(mt, "module")) { return head; }
+    let name = mod_token(p, j + 1);
+    let end = mod_token(p, j + 2);
+    let explicit = mod_op(end, ";");
+    if (tk_kind(name) != 3 || (!explicit && (tk_line(mt) != tk_line(name) ||
+                                              tk_line(end) <= tk_line(name)))) { return head; }
+    let path = mod_path(map, mt);
+    if (j != i && (tk_line(t) != tk_line(mt) || tk_line(mt) != tk_line(name) ||
+                   mod_path(map, t) != path ||
+                   (explicit && mod_header_has_trailing(p, j, end)))) {
+        mod_error(p, t, "unsafe module declaration must be on its own line");
+    }
+    if ((explicit && tk_line(mt) != tk_line(end)) || mod_edge(map, 0, path) == 0) {
+        mod_error(p, mt, "module declaration requires an imported file and its own line");
+    }
+    if (mod_word(name, "self") || mod_by_name(head, name) != 0 ||
+        mod_by_path(head, path) != 0) { mod_error(p, name, "duplicate or reserved module name"); }
+    let m = mod_new_header(h, head, name, path, j != i);
+    put64(mt, 0);
+    put64(name, 0);
+    if (j != i) { put64(t, 0); }
+    if (explicit) { put64(end, 0); }
+    return m;
+}
+
+fn mod_headers(h, p, map, count) {
+    var head = 0;
+    var depth = 0;
+    for (var i = 0; i < count - 1; i = i + 1) {
+        let t = mod_token(p, i);
+        mod_clear_import(p, map, i, t, depth);
+        if (mod_op(t, "{")) { depth = depth + 1; }
+        if (mod_op(t, "}")) { depth = depth - 1; }
+        if (depth == 0 && (mod_word(t, "module") || mod_kw(t, "unsafe"))) {
+            head = mod_header(h, p, map, head, i, t);
+        }
+    }
+    let edges = get64(map + 32);
+    for (var i = 0; i < get64(map + 40); i = i + 1) {
+        let e = edges + i * 24;
+        let m = mod_by_path(head, get64(e + 8));
+        let source = get64(e + 16);
+        if (m == 0) {
+            dg_pos(map, get64(e), source & 0xFFFFFFFF);
+            zcr_eprint(": error: imported file requires a module declaration: ");
+            zcr_eprintln(get64(e + 8));
+            zcr_exit(1);
+        }
+        let standard = source >> 32;
+        if (standard != 0) { put64(m + 40, standard); }
+    }
+    return head;
+}
+
+fn mod_declarations(h, p, map, count, head) {
+    var depth = 0;
+    for (var i = 0; i < count - 1; i = i + 1) {
+        let t = mod_token(p, i);
+        if (mod_op(t, "{")) { depth = depth + 1; }
+        if (mod_op(t, "}")) { depth = depth - 1; }
+        if (depth != 0 || tk_kind(t) == 0) { continue; }
+        // A legacy file can still use pub as an identifier.
+        let public = mod_word(t, "pub") && tk_kind(mod_token(p, i + 1)) == 4;
+        let m = mod_by_path(head, mod_path(map, t));
+        if (m == 0) {
+            if (public) { mod_error(p, t, "pub is only allowed in modules"); }
+            continue;
+        }
+        var decl = t;
+        var pos = i;
+        if (public) {
+            put64(t, 0);
+            pos = pos + 1;
+            decl = mod_token(p, pos);
+        }
+        if (tk_kind(decl) == 4 && tk_is_text(decl, "unsafe")) {
+            pos = pos + 1;
+            if (pos >= count) { mod_error(p, t, "expected a module declaration"); }
+            decl = mod_token(p, pos);
+        }
+        if (tk_kind(decl) == 4 && (tk_is_text(decl, "fn") || tk_is_text(decl, "const") ||
+            tk_is_text(decl, "var") || tk_is_text(decl, "struct") || tk_is_text(decl, "enum"))) {
+            if (get64(m + 56) != 0 && tk_is_text(decl, "fn")) {
+                put64(decl + 40, 1);   // implicit unsafe fn from unsafe module
+            }
+            let name = mod_token(p, pos + 1);
+            if (tk_kind(name) != 3 || mod_path(map, name) != mod_path(map, t)) {
+                mod_error(p, t, "expected a module symbol name");
+            }
+            let standard = get64(m + 40);
+            var carrier = 0;
+            if ((standard == 1 && mod_word(name, "Option")) ||
+                (standard == 2 && mod_word(name, "Result"))) {
+                if (!public || !tk_is_text(decl, "enum")) {
+                    mod_error(p, name, "standard carrier must be a public enum");
+                }
+                carrier = standard;
+                put64(m + 48, 1);
+            }
+            mod_add(h, p, m, name, public);
+            put64(name + 48, get64(name + 48) | (carrier << 8));
+            if (standard != 0) { put64(name + 56, standard); }
+            i = pos + 1;
+        } else if (public) {
+            mod_error(p, t, "pub must precede a function, constant, global, struct or enum");
+        }
+    }
+    var m = head;
+    while (m != 0) {
+        if ((get64(m + 40) == 1 || get64(m + 40) == 2) && get64(m + 48) == 0) {
+            zcr_eprint(get64(m + 8));
+            zcr_eprintln(": error: standard module is missing its public carrier enum");
+            zcr_exit(1);
+        }
+        m = get64(m);
+    }
+    return 0;
+}
+
+fn mod_resolve(h, p, map) {
+    let count = get64(p + 8);
+    let head = mod_headers(h, p, map, count);
+    mod_declarations(h, p, map, count, head);
+    var out = 0;
+    for (var i = 0; i < count; i = i + 1) {
+        let t = mod_token(p, i);
+        if (tk_kind(t) == 0) { continue; }
+        if (tk_kind(t) == 3 && i + 3 < count &&
+            mod_op(mod_token(p, i + 1), ":") && mod_op(mod_token(p, i + 2), ":")) {
+            let name = mod_token(p, i + 3);
+            let path = mod_path(map, t);
+            let own = mod_by_path(head, path);
+            var m = mod_by_name(head, t);
+            if (mod_word(t, "self")) { m = own; }
+            if (m == 0 || (m != own && mod_edge(map, path, get64(m + 8)) == 0)) {
+                mod_error(p, t, "module is not imported by this file");
+            }
+            if (tk_kind(name) != 3 || mod_path(map, name) != path) {
+                mod_error(p, t, "expected a name after ::");
+            }
+            let s = mod_symbol(m, name);
+            if (s == 0) { mod_error(p, name, "unknown module symbol"); }
+            if (m != own && get64(s + 40) == 0) {
+                mod_error(p, name, "module symbol is private");
+            }
+            mod_rename(t, s);
+            i = i + 3;
+        }
+        if (mod_token(p, out) != t) { zcr_memcpy(mod_token(p, out), t, 64); }
+        out = out + 1;
+    }
+    put64(p + 8, out);
+    return 0;
+}

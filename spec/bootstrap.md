@@ -42,7 +42,13 @@ last anchor + its as   ──compile/assemble──▶ compiler/             ─
 ```
 
 `bin/zincar` builds this chain; `tests/bootstrap.zcr` verifies it. Anchors are frozen **source**
-snapshots (`src/compiler` + `src/rt`; anchors cut before the rename keep `src/zincar`), never binaries. The first is built by the Python seed; each
+snapshots (`src/compiler` + `src/rt`; anchors cut before the rename keep `src/zincar`), never binaries. Snapshots that need standard sources include `src/lib/source.zcr` and
+`src/lib/sha256.zcr`; snapshots whose compiler uses named local modules also include their required
+`src/compiler/*.modules` manifests. The transition anchor `2026.12.21-8f2190f` freezes all `.zcr`
+sources under `compiler/` and `rt/`, those two `lib/` sources, and `compiler/main.modules`,
+`compiler/as.modules` and `compiler/jitc.modules`. Anchor builds pass module sources from the snapshot
+itself (`--module-source=compiler/...` relative to `src`); older anchors without manifests are built
+without module flags. The first anchor is built by the Python seed; each
 later one by the previous anchor. `bootstrap.lock` lists the chain; every anchor's
 `PROVENANCE.md` records its source commit, language version and build recipe. Naming is
 `bootstrap/YYYY.MM.DD-<shortsha>/`; anchors are immutable and only ever appended.
@@ -114,8 +120,11 @@ The cold check verifies the frozen first Zincar seed (`seed/*.zcr`) against
 `tools/bootstrap_anchors.json` (including provenance and source paths). It checks
 both the checkout and the staged bytes before compiling them. It
 does not require Git metadata and rejects extra unlisted anchors, a reordered
-chain, missing or added seed inputs, or altered frozen source bytes. These seed
-pins do not cover the historical `seed0/` demo or the Python driver. Git pins
+chain, missing or added seed inputs, or altered frozen source bytes. Snapshot-local
+`src/compiler/*.modules` manifests are permitted and digested with the sources; each must list
+unique `compiler/<name>.zcr` files that exist inside the same snapshot, and malformed manifests or
+unexpected locations are rejected. Older anchors keep their existing pins and digests unchanged.
+These seed pins do not cover the historical `seed0/` demo or the Python driver. Git pins
 frozen files to LF even when the host
 uses `core.autocrlf=true`. The audit reads exact bytes; if an external copy
 or editor rewrites line endings, restore those files from a fresh checkout.
@@ -255,8 +264,10 @@ the entire chain into its own directory rather than trusting the release cache.
 When the compiler source needs a feature it implements, cut a new anchor instead of touching `seed/`:
 
 1. `bin/zincar test --trust` is green with the feature implemented but not used by the compiler source;
-2. copy `compiler/` and `rt/` to `bootstrap/YYYY.MM.DD-<shortsha>/src` (the snapshot keeps
-   `src/compiler`; older anchors still have `src/zincar`, and `bin/zincar` / `tests/bootstrap.zcr`
+2. copy the frozen source inventory to `bootstrap/YYYY.MM.DD-<shortsha>/src`: `compiler/` and `rt/`
+   `.zcr` sources, `lib/source.zcr` and `lib/sha256.zcr` when included by the snapshot, and the
+   required `compiler/*.modules` manifests when the compiler uses named local modules (the snapshot
+   keeps `src/compiler`; older anchors still have `src/zincar`, and `bin/zincar` / `tests/bootstrap.zcr`
    detect the layout per snapshot instead of rewriting the immutable ones);
 3. append the name to `bootstrap.lock`'s `chain` and write `PROVENANCE.md` (source commit, language vN, recipe);
 4. run `bin/zincar test` again: the new anchor is built by the previous one and compiles the current source;

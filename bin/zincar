@@ -294,10 +294,16 @@ class Tools:
             pre = "compiler" if os.path.exists(os.path.join(src, "compiler", "as.zcr")) else "zincar"
 
             stack = self.tool_stack_args(prev1, live=False)
+            try:
+                as_modules = tool_policy()["snapshot_module_args"](src, "as")
+                main_modules = tool_policy()["snapshot_module_args"](src, "main")
+            except ValueError as exc:
+                sys.stderr.write("zincar: %s\n" % exc)
+                sys.exit(2)
             as_cas = os.path.join(d, "as.%d.cas" % os.getpid())
             with open(as_cas, "wb") as fh:
                 asm_src = self.historical_asm(os.path.join(src, pre, "as.zcr"))
-                rc = run([prev1, asm_src, "--target=" + self.target] + stack,
+                rc = run([prev1, asm_src, "--target=" + self.target] + stack + as_modules,
                          cwd=src, stdout=fh)
             if rc != 0:
                 os.unlink(as_cas)
@@ -309,7 +315,7 @@ class Tools:
 
             main_cas = os.path.join(d, "main.%d.cas" % os.getpid())
             with open(main_cas, "wb") as fh:
-                rc = run([prev1, pre + "/main.zcr", "--target=" + self.target] + stack,
+                rc = run([prev1, pre + "/main.zcr", "--target=" + self.target] + stack + main_modules,
                          cwd=src, stdout=fh)
             if rc != 0:
                 os.unlink(main_cas)

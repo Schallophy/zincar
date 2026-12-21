@@ -33,6 +33,15 @@ def report(path):
     print(hashlib.sha256(path.read_bytes()).hexdigest(), path.relative_to(ROOT), flush=True)
 
 
+def anchor_modules(cwd, kind):
+    flags = TOOL_POLICY["snapshot_module_args"](cwd, kind)
+    # Keep snapshot module flags within the same cmd.exe test budget used for
+    # the live compiler registry, including future manifest growth.
+    if flags and len(" ".join(flags)) > 8000:
+        raise ValueError("snapshot compiler module arguments exceed Windows command budget")
+    return flags
+
+
 def bridge(cas):
     """Adapt ONLY the known two-argument entry and five syscall sites.
 
@@ -84,7 +93,8 @@ def stage(name, cwd, prefix, previous):
             subprocess.run([*PYTHON, ROOT / "cc/main.py", src, LEGACY, "--emit=asm",
                             "-o", cas], cwd=cwd, check=True)
         else:
-            run(previous[0], src, LEGACY, cas, cwd)
+            modules = anchor_modules(cwd, path.stem) if prefix == "compiler/" else []
+            run(previous[0], src, LEGACY, cas, cwd, *modules)
             # Follow the original assembler ladder: previous as builds as,
             # new as builds main. Verify the *unmodified* output against
             # asm0 before wrapping either tool. The ELF is never executed.
@@ -110,7 +120,8 @@ def native_stage(name, cwd, prefix, previous, previous_wrapped):
     cas = cwd / "native-stage.cas"
     flags = tool_stack_args(previous[0], NATIVE, wrapped=previous_wrapped)
     for path, by in ((assembler, previous[1]), (compiler, assembler)):
-        run(previous[0], prefix + path.stem + ".zcr", NATIVE, cas, cwd, *flags)
+        modules = anchor_modules(cwd, path.stem) if prefix == "compiler/" else []
+        run(previous[0], prefix + path.stem + ".zcr", NATIVE, cas, cwd, *flags, *modules)
         run(by, cas.name, NATIVE, path, cwd)
         report(path)
     cas.unlink()

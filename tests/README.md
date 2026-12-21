@@ -23,6 +23,8 @@ golden + tool scripts, and any change falls back to the full run; to force a rer
 drop `--cached`.
 
 The runner (`tests/runner.zcr`) owns the suite table and a task pool. Each completed suite frees a slot.
+`python3 -I -B tests/anchor_audit.py` and `tests/anchor_artifact.py` check frozen anchor inventory,
+snapshot-local `compiler/*.modules` manifests, pins, and artifact recipes without running builds.
 The build suite runs from a temporary source copy so its cold build and source timestamp changes stay isolated.
 The static checks and the Python→seed trust chain run serially first.
 `front.zcr` runs as four shards (an optional suite argument; without it every shard runs), because macOS does a ~0.3s scan on the first
