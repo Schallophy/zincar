@@ -5,6 +5,11 @@
 
 include "../../lib/tool.zcr";
 
+fn slices_finish(code, tmp, env) i64 {
+    if (tl_rm_rf(tmp, env) != 0) { tl_err("slices: cannot remove scratch directory\n"); }
+    return code;
+}
+
 fn instruction_lines(cas, n) i64 {
     let lines = alloc(4096 * 8);
     let count = tl_split_lines(cas, n, lines, 4096);
@@ -88,16 +93,16 @@ fn main(hp, sp) i64 {
     put64(av + 24, 0);
     let buf = alloc(2097152);
     var r = tl_capture(av, env, buf, 2097151);
-    if (tl_code(r) != 0) { tl_err("compile failed\n"); return 1; }
+    if (tl_code(r) != 0) { tl_err("compile failed\n"); return slices_finish(1, tmp, env); }
     let cn = tl_len(r);
-    if (tl_write_n(cas, buf, cn, env) != 0) { return 1; }
+    if (tl_write_n(cas, buf, cn, env) != 0) { return slices_finish(1, tmp, env); }
 
     put64(av + 0, zas);
     put64(av + 8, cas);
     r = tl_capture(av, env, buf, 2097151);
-    if (tl_code(r) != 0) { tl_err("assemble failed\n"); return 1; }
-    if (tl_write_n(bin, buf, tl_len(r), env) != 0) { return 1; }
-    if (tl_chmod_x(bin) != 0) { return 1; }
+    if (tl_code(r) != 0) { tl_err("assemble failed\n"); return slices_finish(1, tmp, env); }
+    if (tl_write_n(bin, buf, tl_len(r), env) != 0) { return slices_finish(1, tmp, env); }
+    if (tl_chmod_x(bin) != 0) { return slices_finish(1, tmp, env); }
 
     let rav = alloc(2 * 8);
     put64(rav + 0, bin);
@@ -121,5 +126,5 @@ fn main(hp, sp) i64 {
     tl_out("  IR  total bytes  ");
     tl_putn(tl_len(r));
     tl_out("\n");
-    return 0;
+    return slices_finish(0, tmp, env);
 }
