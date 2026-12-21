@@ -92,67 +92,72 @@ bytes per second; `Rel. C` is C median time divided by variant median time.
 
 | Mode | Build | Binary (B) | Compile (ms) | Median (s) | Min (s) | Variance (s²) | MiB/s | Rel. C | Peak RSS (KB) | Checksum |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| compress-L1 | C-clang18-O2 | 20536 | 486.2 | 0.174497 | 0.173180 | 0.00000097 | 179.09 | 1.000 | 2088 | 243421649/36679 |
-| compress-L1 | Zincar-native-default | 37384 | 224.5 | 2.445584 | 2.441435 | 0.00015381 | 12.78 | 0.071 | 392 | 243421649/36679 |
-| compress-L1 | Zincar-native-opt | 15862 | 224.1 | 0.708878 | 0.697675 | 0.00004933 | 44.08 | 0.246 | 392 | 243421649/36679 |
-| compress-L1 | Zincar-LLVM-default | 38424 | 299.6 | 0.658865 | 0.642741 | 0.00006663 | 47.43 | 0.265 | 2092 | 243421649/36679 |
-| compress-L1 | Zincar-LLVM-opt | 25296 | 747.0 | 0.162213 | 0.159417 | 0.00000279 | 192.65 | 1.076 | 2092 | 243421649/36679 |
-| compress-L1 | Zincar-LLVM-noIRopt-O2 | 30352 | 907.6 | 0.167854 | 0.164734 | 0.00000283 | 186.17 | 1.040 | 2028 | 243421649/36679 |
-| compress-L1 | Zincar-LLVM-opt-O1 | 21200 | 593.9 | 0.163270 | 0.160479 | 0.00000430 | 191.40 | 1.069 | 2092 | 243421649/36679 |
-| compress-L1 | Zincar-LLVM-opt-O3 | 25296 | 750.1 | 0.164766 | 0.164017 | 0.00002446 | 189.66 | 1.059 | 2028 | 243421649/36679 |
-| compress-L2 | C-clang18-O2 | 20536 | 486.2 | 0.154509 | 0.153796 | 0.00000169 | 202.25 | 1.000 | 2088 | 234013665/35336 |
-| compress-L2 | Zincar-native-default | 37384 | 224.5 | 2.324944 | 2.293056 | 0.00100483 | 13.44 | 0.066 | 392 | 234013665/35336 |
-| compress-L2 | Zincar-native-opt | 15862 | 224.1 | 0.617917 | 0.612331 | 0.00021623 | 50.57 | 0.250 | 392 | 234013665/35336 |
-| compress-L2 | Zincar-LLVM-default | 38424 | 299.6 | 0.602394 | 0.596460 | 0.00001469 | 51.88 | 0.256 | 2028 | 234013665/35336 |
-| compress-L2 | Zincar-LLVM-opt | 25296 | 747.0 | 0.146742 | 0.144399 | 0.00000848 | 212.96 | 1.053 | 2028 | 234013665/35336 |
-| compress-L2 | Zincar-LLVM-noIRopt-O2 | 30352 | 907.6 | 0.145947 | 0.144041 | 0.00000179 | 214.12 | 1.059 | 2092 | 234013665/35336 |
-| compress-L2 | Zincar-LLVM-opt-O1 | 21200 | 593.9 | 0.142442 | 0.140943 | 0.00000103 | 219.39 | 1.085 | 2092 | 234013665/35336 |
-| compress-L2 | Zincar-LLVM-opt-O3 | 25296 | 750.1 | 0.143782 | 0.140104 | 0.00000366 | 217.34 | 1.075 | 2028 | 234013665/35336 |
-| decompress-L1 | C-clang18-O2 | 20536 | 486.2 | 0.091300 | 0.089767 | 0.00000098 | 342.28 | 1.000 | 2156 | 3935129393/36679 |
-| decompress-L1 | Zincar-native-default | 37384 | 224.5 | 1.059646 | 1.048824 | 0.00023847 | 29.49 | 0.086 | 392 | 3935129393/36679 |
-| decompress-L1 | Zincar-native-opt | 15862 | 224.1 | 0.372201 | 0.371363 | 0.00012635 | 83.96 | 0.245 | 392 | 3935129393/36679 |
-| decompress-L1 | Zincar-LLVM-default | 38424 | 299.6 | 0.346843 | 0.340987 | 0.00006506 | 90.10 | 0.263 | 2028 | 3935129393/36679 |
-| decompress-L1 | Zincar-LLVM-opt | 25296 | 747.0 | 0.078459 | 0.077188 | 0.00004935 | 398.30 | 1.164 | 2092 | 3935129393/36679 |
-| decompress-L1 | Zincar-LLVM-noIRopt-O2 | 30352 | 907.6 | 0.082784 | 0.081868 | 0.00000024 | 377.49 | 1.103 | 2088 | 3935129393/36679 |
-| decompress-L1 | Zincar-LLVM-opt-O1 | 21200 | 593.9 | 0.075365 | 0.074069 | 0.00000113 | 414.65 | 1.211 | 2092 | 3935129393/36679 |
-| decompress-L1 | Zincar-LLVM-opt-O3 | 25296 | 750.1 | 0.076438 | 0.075656 | 0.00000049 | 408.83 | 1.194 | 2028 | 3935129393/36679 |
-| decompress-L2 | C-clang18-O2 | 20536 | 486.2 | 0.104487 | 0.103937 | 0.00000020 | 299.08 | 1.000 | 2220 | 3935129393/35336 |
-| decompress-L2 | Zincar-native-default | 37384 | 224.5 | 1.091955 | 1.088686 | 0.00025635 | 28.62 | 0.096 | 392 | 3935129393/35336 |
-| decompress-L2 | Zincar-native-opt | 15862 | 224.1 | 0.363994 | 0.359314 | 0.00001628 | 85.85 | 0.287 | 392 | 3935129393/35336 |
-| decompress-L2 | Zincar-LLVM-default | 38424 | 299.6 | 0.365687 | 0.354638 | 0.00005216 | 85.46 | 0.286 | 2028 | 3935129393/35336 |
-| decompress-L2 | Zincar-LLVM-opt | 25296 | 747.0 | 0.083726 | 0.082959 | 0.00000064 | 373.24 | 1.248 | 2028 | 3935129393/35336 |
-| decompress-L2 | Zincar-LLVM-noIRopt-O2 | 30352 | 907.6 | 0.084407 | 0.083455 | 0.00000066 | 370.23 | 1.238 | 2088 | 3935129393/35336 |
-| decompress-L2 | Zincar-LLVM-opt-O1 | 21200 | 593.9 | 0.086136 | 0.084133 | 0.00001613 | 362.80 | 1.213 | 2092 | 3935129393/35336 |
-| decompress-L2 | Zincar-LLVM-opt-O3 | 25296 | 750.1 | 0.083049 | 0.081428 | 0.00000075 | 376.28 | 1.258 | 2028 | 3935129393/35336 |
+| compress-L1 | C-clang18-O2 | 20536 | 474.4 | 0.171141 | 0.171036 | 0.00000523 | 182.60 | 1.000 | 2092 | 243421649/36679 |
+| compress-L1 | Zincar-native-default | 33442 | 178.7 | 2.165335 | 2.155451 | 0.00002092 | 14.43 | 0.079 | 392 | 243421649/36679 |
+| compress-L1 | Zincar-native-opt | 12673 | 258.4 | 0.186759 | 0.182555 | 0.00000850 | 167.33 | 0.916 | 392 | 243421649/36679 |
+| compress-L1 | Zincar-LLVM-default | 38424 | 270.5 | 0.568151 | 0.565647 | 0.00007105 | 55.00 | 0.301 | 2028 | 243421649/36679 |
+| compress-L1 | Zincar-LLVM-opt | 25296 | 640.7 | 0.159741 | 0.156707 | 0.00000471 | 195.63 | 1.071 | 2028 | 243421649/36679 |
+| compress-L1 | Zincar-LLVM-noIRopt-O2 | 30352 | 879.1 | 0.166065 | 0.162459 | 0.00000522 | 188.18 | 1.031 | 2092 | 243421649/36679 |
+| compress-L1 | Zincar-LLVM-opt-O1 | 21200 | 547.3 | 0.162397 | 0.160455 | 0.00000179 | 192.43 | 1.054 | 2028 | 243421649/36679 |
+| compress-L1 | Zincar-LLVM-opt-O3 | 25296 | 638.3 | 0.159651 | 0.158089 | 0.00000485 | 195.74 | 1.072 | 2092 | 243421649/36679 |
+| compress-L2 | C-clang18-O2 | 20536 | 474.4 | 0.152763 | 0.151463 | 0.00000039 | 204.57 | 1.000 | 2092 | 234013665/35336 |
+| compress-L2 | Zincar-native-default | 33442 | 178.7 | 2.065866 | 2.042894 | 0.00059223 | 15.13 | 0.074 | 392 | 234013665/35336 |
+| compress-L2 | Zincar-native-opt | 12673 | 258.4 | 0.167715 | 0.167280 | 0.00000063 | 186.33 | 0.911 | 392 | 234013665/35336 |
+| compress-L2 | Zincar-LLVM-default | 38424 | 270.5 | 0.538970 | 0.537570 | 0.00003473 | 57.98 | 0.283 | 2088 | 234013665/35336 |
+| compress-L2 | Zincar-LLVM-opt | 25296 | 640.7 | 0.141968 | 0.138418 | 0.00000420 | 220.12 | 1.076 | 2092 | 234013665/35336 |
+| compress-L2 | Zincar-LLVM-noIRopt-O2 | 30352 | 879.1 | 0.143824 | 0.141340 | 0.00000186 | 217.28 | 1.062 | 2092 | 234013665/35336 |
+| compress-L2 | Zincar-LLVM-opt-O1 | 21200 | 547.3 | 0.143835 | 0.141723 | 0.00000104 | 217.26 | 1.062 | 2092 | 234013665/35336 |
+| compress-L2 | Zincar-LLVM-opt-O3 | 25296 | 638.3 | 0.138285 | 0.137987 | 0.00000009 | 225.98 | 1.105 | 2092 | 234013665/35336 |
+| decompress-L1 | C-clang18-O2 | 20536 | 474.4 | 0.090129 | 0.087806 | 0.00000235 | 346.73 | 1.000 | 2216 | 3935129393/36679 |
+| decompress-L1 | Zincar-native-default | 33442 | 178.7 | 0.918423 | 0.908843 | 0.00002658 | 34.03 | 0.098 | 392 | 3935129393/36679 |
+| decompress-L1 | Zincar-native-opt | 12673 | 258.4 | 0.084026 | 0.083381 | 0.00000258 | 371.91 | 1.073 | 392 | 3935129393/36679 |
+| decompress-L1 | Zincar-LLVM-default | 38424 | 270.5 | 0.314109 | 0.307045 | 0.00002955 | 99.49 | 0.287 | 2092 | 3935129393/36679 |
+| decompress-L1 | Zincar-LLVM-opt | 25296 | 640.7 | 0.074610 | 0.073453 | 0.00000073 | 418.84 | 1.208 | 2088 | 3935129393/36679 |
+| decompress-L1 | Zincar-LLVM-noIRopt-O2 | 30352 | 879.1 | 0.081428 | 0.080953 | 0.00000019 | 383.77 | 1.107 | 2092 | 3935129393/36679 |
+| decompress-L1 | Zincar-LLVM-opt-O1 | 21200 | 547.3 | 0.075117 | 0.074767 | 0.00000023 | 416.02 | 1.200 | 2092 | 3935129393/36679 |
+| decompress-L1 | Zincar-LLVM-opt-O3 | 25296 | 638.3 | 0.073503 | 0.071718 | 0.00000071 | 425.15 | 1.226 | 2028 | 3935129393/36679 |
+| decompress-L2 | C-clang18-O2 | 20536 | 474.4 | 0.100792 | 0.099189 | 0.00000144 | 310.04 | 1.000 | 2156 | 3935129393/35336 |
+| decompress-L2 | Zincar-native-default | 33442 | 178.7 | 0.930042 | 0.923394 | 0.00005823 | 33.60 | 0.108 | 392 | 3935129393/35336 |
+| decompress-L2 | Zincar-native-opt | 12673 | 258.4 | 0.094499 | 0.091451 | 0.00000858 | 330.69 | 1.067 | 392 | 3935129393/35336 |
+| decompress-L2 | Zincar-LLVM-default | 38424 | 270.5 | 0.324830 | 0.322932 | 0.00001638 | 96.20 | 0.310 | 2088 | 3935129393/35336 |
+| decompress-L2 | Zincar-LLVM-opt | 25296 | 640.7 | 0.097974 | 0.096750 | 0.00000091 | 318.96 | 1.029 | 2028 | 3935129393/35336 |
+| decompress-L2 | Zincar-LLVM-noIRopt-O2 | 30352 | 879.1 | 0.083187 | 0.081275 | 0.00000076 | 375.66 | 1.212 | 2092 | 3935129393/35336 |
+| decompress-L2 | Zincar-LLVM-opt-O1 | 21200 | 547.3 | 0.099390 | 0.097583 | 0.00000188 | 314.42 | 1.014 | 2088 | 3935129393/35336 |
+| decompress-L2 | Zincar-LLVM-opt-O3 | 25296 | 638.3 | 0.088384 | 0.087120 | 0.00000046 | 353.57 | 1.140 | 2092 | 3935129393/35336 |
 
 ## Interpretation and LLVM backend findings
 
 ### LLVM backend vs C and native
 
-- **LLVM `--opt` reaches or beats C `-O2` on every mode** on this FastLZ block
-  workload: 1.076× (compress L1), 1.053× (compress L2), 1.164× (decompress L1)
-  and 1.248× (decompress L2) relative throughput. Both use the same Clang
+- **LLVM `--opt` reaches or exceeds C `-O2` on every mode** on this FastLZ block
+  workload: 1.071× (compress L1), 1.076× (compress L2), 1.208× (decompress L1)
+  and 1.029× (decompress L2) relative throughput. Both use the same Clang
   18.1.8 frontend here, so the comparison is not a compiler-version artifact.
-- **LLVM default (`clang -O0`) is ~4.1–4.4× slower** than LLVM `--opt` and
-  roughly matches native `--opt` on compress (0.265 vs 0.246 of C for L1)
-  while remaining slightly faster than native `--opt` on decompress (0.263 vs
-  0.245 for L1). This confirms that most of the LLVM path's speed comes from
-  the shared Clang optimization/inlining pipeline over already well-shaped
-  IR; `--backend=llvm` without `--opt` intentionally gives Clang `-O0`.
+- **LLVM default (`clang -O0`) is 3.3–4.2× slower** than LLVM `--opt` and
+  slower than native `--opt` on every mode (0.283–0.310 of C relative versus
+  0.911–1.073 for native `--opt`). This confirms that most of the LLVM path's
+  speed comes from the shared Clang optimization/inlining pipeline over already
+  well-shaped IR; `--backend=llvm` without `--opt` intentionally gives Clang
+  `-O0`.
 - **Zincar `--opt` before the LLVM backend adds only a small increment** for
-  this workload: `--backend=llvm --llvm-O=2` without `--opt` is 3.5% slower on
-  compress L1, 5.5% slower on decompress L1, and within noise (-0.5% to +0.8%)
-  on compress L2/decompress L2. Clang `-O1`, `-O2` and `-O3` all land within
-  noise of each other (compress within ~3%, decompress within ~4%), with no
-  systematic O3 win. The backend's own lowered IR shape is therefore doing the
+  this workload: `--backend=llvm --llvm-O=2` without `--opt` is 4% slower on
+  compress L1, 1% slower on compress L2 and 9% slower on decompress L1, while
+  decompress L2 fluctuates with run noise (in the full run the no-IR-opt row
+  was faster than the IR-opt row). Clang `-O1`, `-O2` and `-O3` land within a
+  few percent of each other, with no systematic O3 win (O3 led decompress-L2
+  in this run). The backend's own lowered IR shape is therefore doing the
   important work before Clang's optimizer runs.
-- **Native default** is 10.4–15.2× slower than C and **native `--opt`** is
-  3.5–4.1× slower than C (0.245–0.287 relative throughput). Native binaries are
-  smallest (15,862 bytes for native `--opt`) and use only ~392 KiB peak RSS
-  versus ~2 MiB for C and LLVM builds; native compilation is also fastest
-  (~224 ms versus ~486 ms C and ~747 ms LLVM `--opt`, where the latter includes
-  the external Clang invocation). The native gap is a code-generation gap, not
-  a correctness gap: all 1298 differential/edge lines match.
+- **Native default** is 9.3–13.5× slower than C and 9.8–12.3× slower than
+  native `--opt`. **Native `--opt`** reaches 0.911–1.073 of C throughput:
+  8–9% slower than C on compression, 7% faster on decompression, and 12.6–18.1%
+  behind LLVM `--opt` on compression-L1/L2 and decompress-L1 while 3.5% faster
+  than LLVM `--opt` on decompress-L2. Native binaries are smallest (12,673
+  bytes for native `--opt` vs 33,442 native default, 38,424 LLVM default and
+  25,296 LLVM `--opt`) and use only ~392 KiB peak RSS versus ~2 MiB for C and
+  LLVM builds; native compilation is also fastest (~258 ms versus ~474 ms C
+  and ~641 ms LLVM `--opt`, where the latter includes the external Clang
+  invocation). The native gap is a code-generation gap, not a correctness gap:
+  all 1298 differential/edge lines match.
 
 ### Which LLVM backend optimizations matter for FastLZ
 
@@ -203,15 +208,37 @@ FastLZ-specific codegen:
   non-leaf callees under call/edge cost, caller/module and label budgets,
   using fresh labels and argument-slot remapping;
 - shared IR optimization adds adjacent boolean-negation and mask-chain folds
-  plus bounded per-block CSE;
+  plus bounded per-block CSE, whole-function known-bits propagation,
+  cross-block copy folding and dead-copy definition redirect;
+- the final parity follow-up adds interprocedural constant-argument
+  specialization for small pure call sites, dead pure-definition elimination
+  across branches, sign-extension shift-pair folding, 32-bit update-chain
+  coalescing, bounded counted copy-loop unrolling, LICM big-constant hoisting
+  plus a second LICM after CFG/DCE (with definitions after a conditional back
+  edge treated as loop-carried), and register-allocation dead Copy/Const
+  skipping;
 - x86 emission adds branch fallthrough elimination, compare/branch flag
   fusion, direct load/store addressing, immediate compares, commutative
-  in-place binops, `lea` immediate arithmetic, direct byte/word stores, a leaf
-  register pool with a no-division `rdx` home, and register reuse guarded by
-  a dead-after-end check;
+  in-place binops, `lea` immediate arithmetic, width/rotate/mask annotations
+  with safe 32-bit `imul`/shift/`lea`/mask lowering, direct byte/word stores,
+  direct spilled const/copy stores, a leaf register pool with a no-division
+  `rdx` home, and register reuse guarded by a dead-after-end check;
+- the internal assembler gained REX byte-register encoding for
+  `spl/bpl/sil/dil` and `r8b..r15b`, indexed/scaled memory operands and 32-bit
+  opcodes. This also fixes the optimized-tool PE-header miscompile: the old
+  `enc_mem` omitted REX for byte registers 4..7 (and mishandled 4-letter
+  word/byte names), corrupting Windows PE header writes when the assembler
+  itself was built with `--opt`. `tests/asm.zcr` (`as_rex_bytes`) pins the REX
+  byte-store and indexed `lea` encodings, `tests/opt.zcr` pins mask
+  zero-extension/byte stores/IPA/unrolling, `tests/licm.zcr` pins the extended
+  loop-body guard, and the optimized host pair produces `PE-OK` output under
+  `tests/pecheck_reference.py`;
 - source formatting and budgets keep the compiler under the 1 MiB capacity
-  gate with 10% headroom, and the spill budget remains passing (421 total
-  spills across 1406 compiler functions).
+  gate with 10% headroom: **939,334 / 1,048,576 source bytes (89.6% used,
+  109,242 free)**, **444 total spills across 1,500 compiler functions**
+  (`4440 <= 4500` for the strict `spills * 10 <= fns * 3` guardrail), and
+  `tools/capacity_gate.py`, `tools/stack_gate.py`, `tools/frame_gate.py` and
+  `tools/guard_gate.py` pass on the freshly bootstrapped pair.
 
 Re-measured on the same host with
 `BENCH_REPS=5 BENCH_LLVM_EXTRA=0 vendor/fastlz/tests/bench.sh 500 65536`
@@ -219,16 +246,18 @@ Re-measured on the same host with
 
 | Mode | Baseline native `--opt` median (s) | Baseline min (s) | Baseline Rel. C | After native `--opt` median (s) | After min (s) | After Rel. C | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| compress-L1 | 0.692643 | 0.688546 | 0.250 | 0.211886 | 0.208218 | 0.806 | 3.27× |
-| compress-L2 | 0.612336 | 0.606634 | 0.249 | 0.187846 | 0.185781 | 0.808 | 3.26× |
-| decompress-L1 | 0.366792 | 0.362644 | 0.261 | 0.116034 | 0.114784 | 0.775 | 3.16× |
-| decompress-L2 | 0.340252 | 0.339287 | 0.300 | 0.119784 | 0.117230 | 0.872 | 2.84× |
+| compress-L1 | 0.692643 | 0.688546 | 0.250 | 0.186759 | 0.182555 | 0.916 | 3.71× |
+| compress-L2 | 0.612336 | 0.606634 | 0.249 | 0.167715 | 0.167280 | 0.911 | 3.65× |
+| decompress-L1 | 0.366792 | 0.362644 | 0.261 | 0.084026 | 0.083381 | 1.073 | 4.37× |
+| decompress-L2 | 0.340252 | 0.339287 | 0.300 | 0.094499 | 0.091451 | 1.067 | 3.60× |
 
-The native `--opt` binary shrank from 15,862 to 12,112 bytes and native
-`--opt` now reaches 0.775–0.872 of C `-O2` throughput (1.15–1.29× slower),
-down from 3.3–4.0× slower in the baseline run. Checksums stayed
-`243421649/36679`, `234013665/35336`, `3935129393/36679` and
+The native `--opt` binary shrank from 15,862 to 12,673 bytes and native
+`--opt` now reaches 0.911–1.073 of C `-O2` throughput (3.60–4.37× faster than
+the pre-follow-up baseline run, which was 3.3–4.0× slower than C). Checksums
+stayed `243421649/36679`, `234013665/35336`, `3935129393/36679` and
 `3935129393/35336` for the four modes. The LLVM `--opt` path remained at or
-above C in the same re-run (1.04–1.20× relative). Residual native cost is
-register-pressure/spill and loop-layout work, which remains general backend
-work rather than library-specific codegen.
+above C in the same re-run (1.03–1.21× relative). Residual native cost is
+register-pressure/spill and loop-layout work, still general backend work rather
+than library-specific codegen; the remaining measured gap is 12.6–18.1% behind
+LLVM `--opt` on compression-L1/L2 and decompress-L1 (decompress-L2 is 3.5%
+faster than LLVM `--opt`).
