@@ -210,8 +210,8 @@ fn main() i64 {
     if (first_or(b, 0) != 0 || fallback_str(b, 0) != 0) { return 2; }
     let bytes: []u8 = 0;
     unsafe {
-        if (first_or(bytes, 298) != 42) { return 3; }
-        if (first_or(bytes, 298) != fallback_u8(bytes, 298)) { return 4; }
+        if (first_or(bytes, 298.trunc_u8()) != 42) { return 3; }
+        if (first_or(bytes, 298.trunc_u8()) != fallback_u8(bytes, 298.trunc_u8())) { return 4; }
     }
     return 42;
 }
@@ -279,7 +279,7 @@ fn extra<T>(x:T) T { if ("temp" == "entry") { return x; } return x; }
     bad("unused_unknown", "fn latent<T>(x:T) T { return no_such_name; }\n" + MAIN,
         "undefined variable no_such_name", "note: checking latent<i8>")
     bad("unused_partial", "fn latent<T>(x:T) T { return x + 1; }\n" + MAIN,
-        "cannot return i64 from a function returning str", "note: checking latent<str>")
+        "cannot return i64 from a function returning i8", "note: checking latent<i8>")
     bad("unused_narrow", "fn latent<T>(x:T) T { return 256; }\n" + MAIN,
         "does not fit i8", "note: checking latent<i8>")
     bad("unused_nested", FIRST_OR + "fn latent<T>(xs:[]T, val:i16) T { return first_or(xs, val); }\n" + MAIN,
@@ -317,7 +317,7 @@ fn extra<T>(x:T) T { if ("temp" == "entry") { return x; } return x; }
     bad("enum_arg", "enum E { Empty } fn id<T>(x:T) T { return x; } fn main() { return id(E.Empty()); }",
         "T requires a known scalar argument")
     bad("unsafe_fn", "unsafe fn id<T>(x:T) T { return x; }\n"+MAIN, "unsafe functions and main cannot be generic")
-    bad("raw_builtin", "fn bad<T>(x:T) T { return get8(x); }\n"+MAIN, "raw built-in")
+    bad("raw_builtin", "fn bad<T>(x:T) i64 { return get8(x); }\n"+MAIN, "raw built-in")
     bad("shadow", "fn id<i32>(x:i32) i32 { return x; }\n"+MAIN, "cannot shadow a known type")
     bad("main", "fn main<T>(x:T) T { return x; }", "unsafe functions and main cannot be generic")
     # Function metadata is input-sized. Requesting a concrete instance is

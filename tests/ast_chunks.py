@@ -15,7 +15,7 @@ fn answer() Slot<i32> {
 """ + ("    0;\n" * 126) + """
     let data:[-(-N) + sizeof(i8)]u8 = [];
     let v:i8 = 0;
-    return Slot<i32>.V(len(data) + width(v) + 35);
+    return Slot<i32>.V((len(data) + width(v) + 35).trunc_i32());
 }
 fn main() i64 {
     match (answer()) { case V(x) { return x; } }
