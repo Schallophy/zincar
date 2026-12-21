@@ -2,9 +2,11 @@
 
 This page documents the first version of the C → Zincar source translator
 (`translate/`, binary `zincartr`) and the vendored-library supply chain used
-to exercise it on real code (`vendor/`). The first real target is the scalar
-`XXH32`/`XXH64` single-shot subset of
-[xxHash](https://github.com/Cyan4973/xxHash).
+to exercise it on real code (`vendor/`). Two libraries are vendored: the
+scalar `XXH32`/`XXH64` single-shot subset of
+[xxHash](https://github.com/Cyan4973/xxHash) and the complete block
+compression/decompression API of
+[FastLZ](https://github.com/ariya/FastLZ).
 
 The goal is not a demo syntax rewrite. Converted source must compile with the
 current Zincar mainline compiler alone, match the C semantics under an explicit
@@ -253,10 +255,12 @@ note; no syntax is changed in the current stage.
   pinned at build time (`ZTR_VERSION`, `ZTR_CLANG_VERSION`).
 - Generated source starts with the module header, license comments from
   `--license-file`, and source comments preserved from the C declarations.
-- `vendor/xxhash/vendor.lock` records upstream URL/commit/file hashes, the
-  conversion command and flags, translator/Clang versions, baseline/patched
-  output hashes, and the Zincar compiler commit/language/bootstrap chain used
-  for validation.
+- `vendor/<name>/vendor.lock` records upstream URL/commit/file hashes, the
+  conversion command and flags, translator/Clang versions, baseline/output
+  hashes, and the Zincar compiler language/bootstrap contract used for
+  validation. `vendor/xxhash/vendor.lock` records one persistent provenance
+  patch; `vendor/fastlz/vendor.lock` records an empty patch list because its
+  converted source needs no manual edits.
 
 ## Vendored upstream layout and update workflow
 
@@ -266,7 +270,7 @@ Each vendored library lives under `vendor/<name>/`:
 vendor/<name>/
   upstream/            pinned upstream source files (never edited)
   baseline/            deterministic converter output (generated)
-  patches/             captured unified text patches of manual edits
+  patches/             optional captured unified text patches of manual edits
   src/                 final Zincar source = baseline + patches (generated)
   tests/               conversion, compile, differential, perf, lock checks
   vendor.lock          provenance and hashes
@@ -281,13 +285,31 @@ macros `XXH_NO_XXH3`, `XXH_NO_STREAM`, `XXH_FORCE_MEMORY_ACCESS=0`,
 streaming state, XXH3, SIMD dispatch and the CLI; those exclusions are explicit
 in the recorded flags, not silent drops.
 
+For FastLZ, `convert.sh` pins all three public entry points
+(`fastlz_compress_level`, `fastlz_decompress`, `fastlz_compress`), module
+`fastlz`, target `x86_64-unknown-linux-gnu`, and the upstream configuration
+macro `FASTLZ_USE_MEMMOVE=0`. Upstream's default copy helper would either call
+external `memmove` or use a fallthrough `switch`; the macro selects upstream's
+pure byte-copy fallback with the same overlap semantics and no external call,
+fallthrough, `goto`, union, floating point or global table. That one flag makes
+the entire compression/decompression implementation translate cleanly with no
+semantic patches. `baseline/fastlz.zcr` and `src/fastlz.zcr` are byte-identical;
+the lock records an empty patch list. `vendor/fastlz/tests/run.sh` checks
+deterministic reconversion, baseline/src identity, compiles the C reference and
+four Zincar configurations (native default/`--opt`, LLVM default/`--opt`), and
+compares 1298 output lines covering varied lengths (16 to 131072), six data
+patterns, levels 1/2 plus the automatic wrapper, guard canaries around input/
+compressed/output buffers, too-small `maxout` rejection, invalid levels and
+fixed portable checksums.
+
 Update workflow:
 
 1. Replace/update files under `upstream/` to the new pinned commit and update
    the license if needed.
 2. Run `vendor/<name>/convert.sh /tmp/new-baseline.zcr` to produce the new
    converter baseline.
-3. If manual edits exist, run a three-way merge:
+3. If manual edits exist, run a three-way merge (FastLZ currently has none, so
+   `src/` is simply copied from `baseline/`):
    `vendor/tools/text-patch.sh merge old-baseline old-src new-baseline merged.zcr`.
    Exit 0 means clean merge (manual edits preserved). Exit 1 writes conflict
    markers; resolve them, then re-solidify the patch with
@@ -307,7 +329,9 @@ reproducible unified diffs (`capture`, `apply`, `merge`, `resolidify`).
 For the current xxHash snapshot the single persistent patch
 `patches/0001-upstream-provenance.patch` only adds provenance comments to the
 generated header. No semantic patches were needed for the scalar XXH32/XXH64
-subset.
+subset. FastLZ likewise needs no semantic patch and keeps no `patches/`
+directory; its pinned commit, source hashes and zero-patch state are recorded
+in `vendor/fastlz/vendor.lock` and enforced by `vendor/fastlz/tests/check-lock.sh`.
 
 The whole update workflow is exercised with two real upstream releases by
 `vendor/xxhash/tests/update-flow.sh` (also run in CI):
@@ -349,12 +373,15 @@ blocks, verifies callers without `unsafe` are still rejected, and checks
 deterministic emission. `vendor/xxhash/tests/run.sh` reconverts upstream with
 the current translator and requires the committed baseline and patched source
 to match byte for byte, then compiles and differentially tests them with the
-current compiler; `update-flow.sh` repeats this for two real releases. Thus a
-compiler syntax/semantic change is caught whether it breaks compiled output or
-leaves committed vendored source stale relative to the current translator.
-When a language change alters generated syntax or compiler rules, update the
-translator, its tests, the vendored baseline/src and affected goldens in the
-same change; never pin generated output to an older compiler.
+current compiler; `update-flow.sh` repeats this for two real releases.
+`vendor/fastlz/tests/run.sh` likewise reconverts FastLZ and requires baseline
+and `src/` to match before compiling and differentially testing all four
+Zincar configurations. Thus a compiler syntax/semantic change is caught whether
+it breaks compiled output or leaves committed vendored source stale relative
+to the current translator. When a language change alters generated syntax or
+compiler rules, update the translator, its tests, the vendored baseline/src and
+affected goldens in the same change; never pin generated output to an older
+compiler.
 
 ## Tests and CI
 
@@ -368,6 +395,9 @@ vendor/tools/tests/patch_merge.sh      # 12 patch capture/apply/merge/conflict c
 vendor/xxhash/tests/check-lock.sh      # provenance hashes and feature assertions
 vendor/xxhash/tests/run.sh             # conversion, patches, build, 768 differential cases
 vendor/xxhash/tests/update-flow.sh     # two-revision fetch/merge/conflict/repro flow (22 checks)
+vendor/fastlz/tests/check-lock.sh      # FastLZ provenance, zero-patch and feature assertions
+vendor/fastlz/tests/run.sh             # conversion, four Zincar builds, 1298 differential/edge lines
+BENCH_REPS=3 vendor/fastlz/tests/bench.sh 500 65536 # full benchmark matrix, checksums verified
 ./bin/zincar test safe                 # checked language tests
 ./bin/zincar test -j 4 --strict --trust
 ```
@@ -397,10 +427,14 @@ immediate/zero-extension forms, including the self-bootstrap chain
 
 CI runs these in `.github/workflows/translation.yml` on `ubuntu-24.04` with the
 pinned Clang 18.1.3 packages, bootstrap install, translator build, sync check,
-translator tests, patch/merge tests, lock checks, xxHash build + 768 differential
-cases, the two-revision update flow, and a small benchmark checksum smoke test.
-The main `Zincar CI` workflow remains responsible for the full strict/trust
-suite and other platforms.
+translator tests, patch/merge tests, xxHash lock/build + 768 differential cases
+and two-revision update flow, FastLZ lock/build + 1298 differential/edge cases
+across native and LLVM default/`--opt` builds, plus small xxHash and FastLZ
+benchmark checksum smoke tests. The workflow pins the `clang` command used by
+`bin/zincar --backend=llvm` to `clang-18`; `tests/core_acceptance.py` also
+compiles and runs the fixed `vendor/xxhash` and `vendor/fastlz` portable
+vectors on all core platforms. The main `Zincar CI` workflow remains
+responsible for the full strict/trust suite and other platforms.
 
 ## Performance analysis and results
 
@@ -440,6 +474,66 @@ above includes the external `clang -O2` invocation and its binary is larger
 because it links LLVM code generation, while native Zincar binaries are
 smaller, peak RSS is lower (no libc runtime) and native compile time is faster
 here.
+
+### FastLZ compression/decompression (second vendor workload)
+
+The second vendored library, FastLZ, exercises a different compute-heavy
+integer/pointer/loop shape: LZ77 hash-table probing, match search, literal
+runs, overlapping match copies and narrow byte/word loads and stores across
+both compression levels and decompression. The unified harness
+`vendor/fastlz/tests/bench.sh` uses the same input buffer, iteration count and
+checksum verification for C `clang-18 -O2` and every Zincar build, and reports
+median/min/variance, throughput, relative throughput, binary size, compile
+time and peak RSS. The full 32-row matrix (including LLVM `-O1`/`-O3` and
+no-Zincar-`--opt` `-O2`) and the IR/backend analysis are in
+[`vendor/fastlz/REPORT.md`](../vendor/fastlz/REPORT.md).
+
+```sh
+PATH="/tmp/clang18shim:$PATH" BENCH_REPS=5 vendor/fastlz/tests/bench.sh 500 65536
+```
+
+Measured on the same Linux x86-64 container (Ubuntu 26.04.1, Intel Xeon
+E5-2650L v4 @ 1.70 GHz, 4 vCPUs; C reference and LLVM backend both Clang
+18.1.8; 500 iterations × 65536 bytes = 31.25 MiB per process, median of 5):
+
+| Mode | Build | Median (s) | Min (s) | MiB/s | Rel. C |
+| --- | --- | ---: | ---: | ---: | ---: |
+| compress-L1 | C (`clang-18 -O2`) | 0.174497 | 0.173180 | 179.09 | 1.000 |
+| compress-L1 | Zincar native default | 2.445584 | 2.441435 | 12.78 | 0.071 |
+| compress-L1 | Zincar native `--opt` | 0.708878 | 0.697675 | 44.08 | 0.246 |
+| compress-L1 | Zincar LLVM default | 0.658865 | 0.642741 | 47.43 | 0.265 |
+| compress-L1 | Zincar LLVM `--opt` | 0.162213 | 0.159417 | 192.65 | 1.076 |
+| compress-L2 | C (`clang-18 -O2`) | 0.154509 | 0.153796 | 202.25 | 1.000 |
+| compress-L2 | Zincar native default | 2.324944 | 2.293056 | 13.44 | 0.066 |
+| compress-L2 | Zincar native `--opt` | 0.617917 | 0.612331 | 50.57 | 0.250 |
+| compress-L2 | Zincar LLVM default | 0.602394 | 0.596460 | 51.88 | 0.256 |
+| compress-L2 | Zincar LLVM `--opt` | 0.146742 | 0.144399 | 212.96 | 1.053 |
+| decompress-L1 | C (`clang-18 -O2`) | 0.091300 | 0.089767 | 342.28 | 1.000 |
+| decompress-L1 | Zincar native default | 1.059646 | 1.048824 | 29.49 | 0.086 |
+| decompress-L1 | Zincar native `--opt` | 0.372201 | 0.371363 | 83.96 | 0.245 |
+| decompress-L1 | Zincar LLVM default | 0.346843 | 0.340987 | 90.10 | 0.263 |
+| decompress-L1 | Zincar LLVM `--opt` | 0.078459 | 0.077188 | 398.30 | 1.164 |
+| decompress-L2 | C (`clang-18 -O2`) | 0.104487 | 0.103937 | 299.08 | 1.000 |
+| decompress-L2 | Zincar native default | 1.091955 | 1.088686 | 28.62 | 0.096 |
+| decompress-L2 | Zincar native `--opt` | 0.363994 | 0.359314 | 85.85 | 0.287 |
+| decompress-L2 | Zincar LLVM default | 0.365687 | 0.354638 | 85.46 | 0.286 |
+| decompress-L2 | Zincar LLVM `--opt` | 0.083726 | 0.082959 | 373.24 | 1.248 |
+
+All checksums match exactly on every build and repetition. LLVM `--opt`
+reaches or exceeds C `-O2` throughput (1.05–1.25×) while native `--opt`
+remains 3.5–4.1× slower than C (native default 10.4–15.2× slower). LLVM
+default (Clang `-O0`) is 4.1–4.4× slower than LLVM `--opt`; keeping Clang
+`-O2` but skipping Zincar `--opt` changes results by <1% on compression and
+~5.5% on decompress L1, so the backend's direct scalar SSA, address and
+narrow-width IR lowering is the key enabler, with Clang's shared optimizer
+inlining the hinted helpers (`alwaysinline` for tiny helpers, `inlinehint` for
+larger loop-bearing helpers). FastLZ has no dynamic unsigned 64-bit
+`ushr64`/`udiv64`/`urem64` operations, so that LLVM optimization contributes
+little here; narrow-width and address lowering matter most. The native gap
+correlates with loop-bearing helpers (`flz_cmp`, `flz_literals`,
+`flz1/2_match`, `fastlz_memmove`) remaining as calls in the native hot loops;
+that is a general native inlining/loop-layout/codegen follow-up, not a
+library-specific change.
 
 ### Layer-by-layer evidence and bottleneck classification
 
@@ -815,12 +909,18 @@ those.
   args/returns, function pointers, variadics, indirect calls, `malloc`,
   non-scalar globals, or `volatile`.
 - The xxHash snapshot covers XXH32/XXH64 one-shot scalar paths only; streaming,
-  XXH3, SIMD and xxhsum are excluded by explicit macro configuration. Next
-  step after the scalar baseline is the full streaming interface and LZ4.
-- The native backend is within ~2.7–2.9× of C `-O2` here; residual
-  bottlenecks are loop layout sensitivity and spills rather than correctness
-  shortcuts or xxHash-specific lowering. The LLVM backend matches C `-O2` on
-  this scalar XXH32/XXH64 workload.
+  XXH3, SIMD and xxhsum are excluded by explicit macro configuration. The
+  FastLZ snapshot covers the complete block compression/decompression API
+  (levels 1/2 and the automatic wrapper) with the pure byte-copy configuration
+  selected by `FASTLZ_USE_MEMMOVE=0`; FastLZ has no streaming API and its CLI
+  examples are intentionally outside the vendored library. Next steps include
+  the xxHash streaming interface and LZ4 block compression.
+- The native backend is within ~2.7–2.9× of C `-O2` on xxHash and ~3–4× on
+  FastLZ; residual bottlenecks are loop layout sensitivity, spills and call/
+  address lowering rather than correctness shortcuts or library-specific
+  lowering. The LLVM backend matches C `-O2` on the scalar XXH32/XXH64 workload
+  and on the FastLZ compression/decompression blocks (see
+  `vendor/fastlz/REPORT.md`).
 - The translator is not yet self-hosted; the compiler/assembler self-bootstrap
   chain does not depend on Clang or the translator.
 
