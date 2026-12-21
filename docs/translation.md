@@ -765,10 +765,10 @@ or special case:
   was verified with `python3 tests/pecheck_reference.py` (`PE-OK`, byte-identical
   PE image).
 
-Final budget on the compiler itself: **939,334 / 1,048,576 source bytes
-(89.6% used, 109,242 free, above the 10% headroom gate)**, **444 spills across
-1,500 functions** (`4440 <= 4500` for `spills * 10 <= fns * 3`), and
-12,792,992 / 67,108,864 bytes of IR lowering arena. `tools/capacity_gate.py`,
+Final budget on the compiler itself: **932,045 / 1,048,576 source bytes
+(88.9% used, 116,531 free, above the 10% headroom gate)**, **444 spills across
+1,505 functions** (`4440 <= 4515` for `spills * 10 <= fns * 3`), and
+12,796,600 / 67,108,864 bytes of IR lowering arena. `tools/capacity_gate.py`,
 `tools/stack_gate.py`, `tools/frame_gate.py` and `tools/guard_gate.py` pass on
 the freshly bootstrapped pair. The remaining FastLZ native gap is concentrated
 in compression L1/L2 and decompress-L1 (12.6–18.1% behind LLVM `--opt`);

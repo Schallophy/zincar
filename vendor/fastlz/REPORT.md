@@ -234,9 +234,9 @@ FastLZ-specific codegen:
   loop-body guard, and the optimized host pair produces `PE-OK` output under
   `tests/pecheck_reference.py`;
 - source formatting and budgets keep the compiler under the 1 MiB capacity
-  gate with 10% headroom: **939,334 / 1,048,576 source bytes (89.6% used,
-  109,242 free)**, **444 total spills across 1,500 compiler functions**
-  (`4440 <= 4500` for the strict `spills * 10 <= fns * 3` guardrail), and
+  gate with 10% headroom: **932,045 / 1,048,576 source bytes (88.9% used,
+  116,531 free)**, **444 total spills across 1,505 compiler functions**
+  (`4440 <= 4515` for the strict `spills * 10 <= fns * 3` guardrail), and
   `tools/capacity_gate.py`, `tools/stack_gate.py`, `tools/frame_gate.py` and
   `tools/guard_gate.py` pass on the freshly bootstrapped pair.
 
