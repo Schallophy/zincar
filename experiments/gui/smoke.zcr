@@ -1,0 +1,78 @@
+// smoke.zcr — silent checked-safe GUI headless smoke fixture (exit 42 on success).
+//
+// Built by tests/core_acceptance.py on Linux, macOS and Windows to prove the
+// portable core, input handling, layout, draw list and software renderer work
+// without a window, GPU, display or OS-specific calls.
+use gui_draw
+use gui_core
+use gui_sw
+
+fn main() i64 {
+    let need = gui_core::arena_words(8, 48, 8);
+    if (need != 768) { return 1; }
+    var mem: [900]i64 = [];
+    var i = 0;
+    while (i < 900) {
+        mem[i] = -555;
+        i = i + 1;
+    }
+    var text: [128]u8 = [];
+    let ui = gui_core::init(view_mut(mem), view_mut(text), 80, 48, 8, 48, 8);
+    if (len(ui) != need) { return 2; }
+
+    let clear = gui_draw::rgba(12, 16, 20, 255);
+    let panel_bg = gui_draw::rgba(30, 60, 90, 255);
+    let ink = gui_draw::rgba(240, 240, 240, 255);
+    gui_core::set_clear(ui, clear);
+    gui_core::node_set_pad_gap(ui, 0, 4, 3);
+    let panel = gui_core::node_add(ui, 0, gui_core::KIND_COLUMN, gui_core::SIZE_AUTO, 0, gui_core::SIZE_AUTO, 0);
+    if (panel != 1) { return 3; }
+    gui_core::node_set_pad_gap(ui, panel, 3, 2);
+    gui_core::node_set_style(ui, panel, panel_bg, ink, ink, 1, 2);
+    gui_core::node_set_flags(ui, panel, gui_core::FLAG_CLIP | gui_core::FLAG_LAYER);
+    gui_core::node_set_opacity(ui, panel, 200);
+    let button = gui_core::node_add(ui, panel, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 36, gui_core::SIZE_FIXED, 16);
+    if (button != 2) { return 4; }
+    gui_core::node_set_flags(ui, button, gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE);
+    gui_core::node_set_style(ui, button, gui_draw::rgba(120, 40, 40, 255), ink, ink, 1, 2);
+    if (gui_core::node_set_text(ui, view_mut(text), button, "Go") != 0) { return 5; }
+    if (gui_core::frame(ui, view_mut(text)) != 1) { return 6; }
+
+    let pr = gui_core::node_rect(ui, panel);
+    if (pr.x != 4 || pr.y != 4 || pr.w != 72 || pr.h != 40) { return 7; }
+    let br = gui_core::node_rect(ui, button);
+    if (br.x != 7 || br.y != 7 || br.w != 36 || br.h != 16) { return 8; }
+
+    var fb: [80 * 48 * 4]u8 = [];
+    var fb2: [80 * 48 * 4]u8 = [];
+    if (gui_sw::render(gui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 80, 48) != 0) { return 9; }
+    if (gui_sw::pixel(view_mut(fb), 80, 48, 50, 30) != gui_draw::rgba(26, 50, 74, 255)) { return 10; }
+    if (gui_sw::pixel(view_mut(fb), 80, 48, 0, 0) != clear) { return 11; }
+
+    gui_core::pointer_move(ui, 12, 10);
+    gui_core::pointer_down(ui, 12, 10, 0);
+    gui_core::pointer_up(ui, 12, 10, 0);
+    if (gui_core::frame(ui, view_mut(text)) != 1) { return 12; }
+    if (gui_core::clicked(ui) != button || gui_core::focus(ui) != button) { return 13; }
+    if (gui_core::frame(ui, view_mut(text)) != 0) { return 14; }
+    if (gui_core::clicked(ui) != -1) { return 15; }
+
+    if (gui_sw::render(gui_core::draw_cmds(ui), view_mut(text), view_mut(fb), 80, 48) != 0) { return 16; }
+    if (gui_sw::render(gui_core::draw_cmds(ui), view_mut(text), view_mut(fb2), 80, 48) != 0) { return 16; }
+    let fa: []u8 = fb;
+    let fb_b: []u8 = fb2;
+    var j = 0;
+    while (j < len(fa)) {
+        if (fa[j] != fb_b[j]) { return 17; }
+        j = j + 1;
+    }
+    if (gui_draw::fnv1a64(fa) != gui_draw::fnv1a64(fb_b)) { return 18; }
+
+    gui_core::resize_event(ui, 96, 56);
+    if (gui_core::frame(ui, view_mut(text)) != 1) { return 19; }
+    let pr2 = gui_core::node_rect(ui, panel);
+    if (pr2.w != 88 || pr2.h != 48) { return 20; }
+    if (mem[need] != -555 || mem[899] != -555) { return 21; }
+    if (gui_core::text_used(ui) != gui_core::TEXT_SLOT) { return 22; }
+    return 42;
+}

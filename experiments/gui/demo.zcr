@@ -1,0 +1,144 @@
+// demo.zcr — runnable headless pure-Zincar GUI example.
+//
+// Build (local modules are passed explicitly):
+//   ./bin/zincar build experiments/gui/demo.zcr --safe \
+//       --module-source experiments/gui/gui_draw.zcr \
+//       --module-source experiments/gui/gui_font.zcr \
+//       --module-source experiments/gui/gui_core.zcr \
+//       --module-source experiments/gui/gui_sw.zcr -o /tmp/gui-demo
+//   /tmp/gui-demo                 # deterministic frame log and checksum
+//   /tmp/gui-demo /tmp/out.ppm    # also write the final framebuffer as binary PPM
+use std.args;
+use std.io;
+use gui_draw;
+use gui_core;
+use gui_sw;
+include "../../lib/file.zcr";
+
+fn line_ok(rc: i64) i64 {
+    if (rc != 0) { return 1; }
+    return 0;
+}
+
+fn write_ppm(path: str, fb: []u8, width: i64, height: i64) i64 {
+    let hdr: []u8 = "P6\n160 80\n255\n";
+    let hdr_len = len(hdr);
+    let pixels = width * height;
+    var ppm: [14 + 160 * 80 * 3]u8 = [];
+    let out = view_mut(ppm);
+    var i = 0;
+    while (i < hdr_len) {
+        out[i] = hdr[i];
+        i = i + 1;
+    }
+    var p = 0;
+    while (p < pixels) {
+        out[hdr_len + p * 3] = fb[p * 4];
+        out[hdr_len + p * 3 + 1] = fb[p * 4 + 1];
+        out[hdr_len + p * 3 + 2] = fb[p * 4 + 2];
+        p = p + 1;
+    }
+    return fl_put(path, 420, out[0..hdr_len + pixels * 3]);
+}
+
+fn main() i64 {
+    let need = gui_core::arena_words(16, 96, 16);
+    var mem: [1500]i64 = [];
+    var text: [256]u8 = [];
+    let text_arena = view_mut(text);
+    let ui = gui_core::init(view_mut(mem), text_arena, 120, 64, 16, 96, 16);
+    if (len(ui) == 0) { return 1; }
+    var si = len(ui);
+    while (si < 1500) {
+        mem[si] = -555;
+        si = si + 1;
+    }
+
+    let clear = gui_draw::rgba(16, 20, 26, 255);
+    let ink = gui_draw::rgba(232, 236, 240, 255);
+    let accent = gui_draw::rgba(64, 120, 190, 255);
+    let field_bg = gui_draw::rgba(34, 40, 50, 255);
+    let panel_bg = gui_draw::rgba(28, 34, 44, 255);
+    gui_core::set_clear(ui, clear);
+    gui_core::node_set_pad_gap(ui, 0, 4, 2);
+
+    let header = gui_core::node_add(ui, 0, gui_core::KIND_LABEL, gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 10);
+    gui_core::node_set_style(ui, header, 0, ink, 0, 0, 0);
+    gui_core::node_set_text(ui, text_arena, header, "Headless GUI");
+
+    let row = gui_core::node_add(ui, 0, gui_core::KIND_ROW, gui_core::SIZE_AUTO, 0, gui_core::SIZE_FIXED, 20);
+    gui_core::node_set_pad_gap(ui, row, 0, 4);
+
+    let button = gui_core::node_add(ui, row, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 44, gui_core::SIZE_FIXED, 20);
+    gui_core::node_set_style(ui, button, accent, ink, ink, 1, 3);
+    gui_core::node_set_flags(ui, button, gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE);
+    gui_core::node_set_text(ui, text_arena, button, "Press");
+
+    let field = gui_core::node_add(ui, row, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 64, gui_core::SIZE_FIXED, 20);
+    gui_core::node_set_style(ui, field, field_bg, ink, ink, 1, 2);
+    gui_core::node_set_pad_gap(ui, field, 3, 0);
+    gui_core::node_set_flags(ui, field, gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE | gui_core::FLAG_EDITABLE);
+    gui_core::node_set_text(ui, text_arena, field, "Name");
+
+    let footer = gui_core::node_add(ui, 0, gui_core::KIND_BOX, gui_core::SIZE_AUTO, 0, gui_core::SIZE_AUTO, 0);
+    gui_core::node_set_pad_gap(ui, footer, 4, 0);
+    gui_core::node_set_style(ui, footer, panel_bg, ink, ink, 1, 4);
+    gui_core::node_set_flags(ui, footer, gui_core::FLAG_CLIP | gui_core::FLAG_LAYER);
+    gui_core::node_set_opacity(ui, footer, 220);
+    gui_core::node_set_text(ui, text_arena, footer, "Ready");
+
+    if (line_ok(io::println(f"gui-demo: headless pure-Zincar UI (arena_words={need}, arena_bytes={need * 8}, text_bytes={len(text_arena)}, framebuffer_bytes={160 * 80 * 4})")) != 0) { return 1; }
+
+    var fb: [160 * 80 * 4]u8 = [];
+    var f = gui_core::frame(ui, text_arena);
+    let d1 = gui_core::last_damage(ui);
+    if (line_ok(io::println(f"frame=1 redraw={f} nodes={gui_core::node_count(ui)} cmds={gui_core::draw_count(ui)} damage=({d1.x},{d1.y},{d1.w},{d1.h}) hot={gui_core::hot(ui)} focus={gui_core::focus(ui)} clicked={gui_core::clicked(ui)}")) != 0) { return 1; }
+
+    gui_core::pointer_move(ui, 20, 26);
+    f = gui_core::frame(ui, text_arena);
+    let d2 = gui_core::last_damage(ui);
+    if (line_ok(io::println(f"frame=2 redraw={f} damage=({d2.x},{d2.y},{d2.w},{d2.h}) hot={gui_core::hot(ui)} focus={gui_core::focus(ui)} clicked={gui_core::clicked(ui)}")) != 0) { return 1; }
+
+    gui_core::pointer_down(ui, 20, 26, 0);
+    gui_core::pointer_up(ui, 20, 26, 0);
+    f = gui_core::frame(ui, text_arena);
+    if (line_ok(io::println(f"frame=3 redraw={f} hot={gui_core::hot(ui)} focus={gui_core::focus(ui)} clicked={gui_core::clicked(ui)} active={gui_core::active(ui)}")) != 0) { return 1; }
+
+    f = gui_core::frame(ui, text_arena);
+    if (line_ok(io::println(f"frame=4 redraw={f} clicked={gui_core::clicked(ui)} frame_count={gui_core::frame_count(ui)}")) != 0) { return 1; }
+
+    gui_core::key_event(ui, gui_core::KEY_TAB, 0, 1);
+    f = gui_core::frame(ui, text_arena);
+    let d5 = gui_core::last_damage(ui);
+    if (line_ok(io::println(f"frame=5 redraw={f} damage=({d5.x},{d5.y},{d5.w},{d5.h}) focus={gui_core::focus(ui)}")) != 0) { return 1; }
+
+    gui_core::text_event(ui, 65);
+    gui_core::text_event(ui, 233);
+    gui_core::text_event(ui, 128512);
+    f = gui_core::frame(ui, text_arena);
+    let field_text = gui_core::node_text(ui, text_arena, field);
+    if (line_ok(io::println(f"frame=6 redraw={f} field_text_len={len(field_text)} text_used={gui_core::text_used(ui)}")) != 0) { return 1; }
+
+    gui_core::pointer_wheel(ui, 20, 26, 0, -120);
+    f = gui_core::frame(ui, text_arena);
+    if (line_ok(io::println(f"frame=7 redraw={f} wheel_target={gui_core::wheel_target(ui)} wheel_dy={gui_core::wheel_dy(ui)}")) != 0) { return 1; }
+
+    gui_core::resize_event(ui, 160, 80);
+    f = gui_core::frame(ui, text_arena);
+    let fr = gui_core::node_rect(ui, footer);
+    let d8 = gui_core::last_damage(ui);
+    if (line_ok(io::println(f"frame=8 redraw={f} viewport={gui_core::viewport_w(ui)}x{gui_core::viewport_h(ui)} footer=({fr.x},{fr.y},{fr.w},{fr.h}) damage=({d8.x},{d8.y},{d8.w},{d8.h})")) != 0) { return 1; }
+
+    let rc = gui_sw::render(gui_core::draw_cmds(ui), text_arena, view_mut(fb), 160, 80);
+    if (rc != 0) { return 2; }
+    let fb_ro: []u8 = fb;
+    let checksum = gui_draw::fnv1a64(fb_ro);
+    if (line_ok(io::println(f"render_status={rc} commands={gui_core::draw_count(ui)} checksum={checksum} sentinel={mem[len(ui)]}")) != 0) { return 1; }
+    if (args::count() >= 2) {
+        let path = args::get(1);
+        let wr = write_ppm(path, fb_ro, 160, 80);
+        if (wr != 0) { return 3; }
+        if (line_ok(io::println("ppm=written")) != 0) { return 1; }
+    }
+    return 0;
+}
