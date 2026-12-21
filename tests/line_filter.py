@@ -147,6 +147,9 @@ def exercise(compiler, root, target, source_fixture, *, env=None, full=False):
     for flags in ([], ["--opt"]):
         ir = subprocess.check_output([compiler, source_fixture.as_posix(), "--emit=ir", "--safe",
                                       "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(),
+                                      "--source-cwd=" + str(root.resolve()),
+                                      "--module-source=lib/decimal.zcr",
+                                      "--module-source=lib/line_reader.zcr",
                                       *flags], cwd=root, env=env, timeout=90)
         subprocess.run(host, input=ir, cwd=root, env=env, timeout=90, check=True)
     print(f"Growing line filter: real IR plain/opt ({'full stress' if full else 'daily'}), "

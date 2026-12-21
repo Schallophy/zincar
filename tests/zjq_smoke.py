@@ -65,8 +65,15 @@ def exercise(exe, cwd, temp, label, env=None):
             (2, b"", b"zjq: invalid path: .key[\n"), f"{label}: invalid path exits 2")
 
 
-def checked_build(command, source, output, cwd, env=None, check=True):
-    return subprocess.run([*command, source, "--safe", "-o", output], cwd=cwd, env=env,
+def module_flags(cwd):
+    root = "" if Path(cwd).resolve() == EXAMPLE.resolve() else "experiments/real-project/"
+    return ["--module-source", root + "jsonparse.zcr",
+            "--module-source", root + "jsonchars.zcr"]
+
+
+def checked_build(command, source, output, cwd, env=None, check=True, modules=()):
+    module_args = [arg for module in modules for arg in ("--module-source", module)]
+    return subprocess.run([*command, source, "--safe", *module_args, "-o", output], cwd=cwd, env=env,
                           check=check, capture_output=not check, timeout=90)
 
 def assert_checked_build(command, cwd, temp, label, env=None):
@@ -113,27 +120,22 @@ def exercise_lint(exe, cwd, temp, label, env=None):
 
 
 def warm_without_seed_interpreter(temp):
-    exe = temp / "warm zjq"
+    exe = temp / "generated zjq"
     source = "experiments/real-project/zjq.zcr"
-    command = [ZINCAR, "build", source, "--raw", "-o", exe]
+    command = [ZINCAR, "build", source, "--raw", *module_flags(ROOT), "-o", exe]
     subprocess.run(command, cwd=ROOT, check=True)
-    before = exe.stat()
 
     empty_path = temp / "no interpreters"
     empty_path.mkdir()
     env = os.environ.copy()
     env.pop("PY", None)
     env["PATH"] = str(empty_path)
-    # Launch the host driver explicitly, but hide all seed interpreter candidates.
-    subprocess.run([sys.executable, *command], cwd=ROOT, env=env, check=True)
-    after = exe.stat()
-    matches((after.st_ino, after.st_mtime_ns), (before.st_ino, before.st_mtime_ns),
-            "warm zjq hit needs no seed interpreter and preserves output")
-    exe.unlink()
+    # Explicit module sources bypass executable caching by specification;
+    # still prove the installed toolchain rebuilds without a seed interpreter.
     subprocess.run([sys.executable, *command], cwd=ROOT, env=env, check=True)
     query = subprocess.run([exe, "-c", "-q", ".n", "-"], cwd=ROOT, env=env,
                            input=b'{"n":42}\n', capture_output=True, check=True)
-    matches(query.stdout, b"42\n", "warm toolchain can compile with no seed interpreter")
+    matches(query.stdout, b"42\n", "installed toolchain compiles explicit module sources without a seed interpreter")
 
 
 def main():
@@ -147,11 +149,13 @@ def main():
             ("subdirectory", EXAMPLE, "zjq.zcr"),
         ):
             exe = temp / f"zjq-{label}"
-            subprocess.run([ZINCAR, "build", source, "--raw", "-o", exe], cwd=cwd, check=True)
+            subprocess.run([ZINCAR, "build", source, "--raw", *module_flags(cwd), "-o", exe],
+                           cwd=cwd, check=True)
             exercise(exe, cwd, temp, label)
             lint = temp / f"zjsonlint-{label}"
             lint_src = Path(source).with_name("zjsonlint.zcr")
-            checked_build(command, lint_src, lint, cwd)
+            checked_build(command, lint_src, lint, cwd,
+                          modules=module_flags(cwd)[1::2])
             exercise_lint(lint, cwd, temp, label)
 
 if __name__ == "__main__":

@@ -8,8 +8,8 @@ from tempfile import TemporaryDirectory
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = b"A\x00\xff\r\nBC"
 MODEL_SOURCE = r'''
-import "std:result";
-import "std:io";
+use std.result
+use std.io
 fn mark() i64 { return io::write_text(io::STDOUT, "D"); }
 fn probe() result::Result<i64,i64> {
     let explicit = file_open_truncate("one", 384);

@@ -413,13 +413,14 @@ def run_case(idx, seed, keep_dir):
         root = os.path.join(tmp, "root.zcr")
         with open(root, "w") as f:
             f.write('include "%s/rt/zcr.zcr";\n' % ROOT)
-            f.write('import "tmod.zcr";\n')
+            f.write('use tmod\n')
             f.write("unsafe fn main() i64 {\n")
             f.write("    let v = tmod::compute();\n")
             f.write('    zcr_putn(v); zcr_print("\\n");\n')
             f.write("    return 0;\n}\n")
         zin = os.path.join(tmp, "zin")
-        p = subprocess.run([ZINCAR, "build", root, "--target=linux-x86_64", "--opt", "-o", zin],
+        p = subprocess.run([ZINCAR, "build", root, "--target=linux-x86_64", "--opt",
+                            "--module-source", mod, "-o", zin],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         if p.returncode != 0:
             return False, "Zincar compile failed:\n" + p.stdout[-3000:]

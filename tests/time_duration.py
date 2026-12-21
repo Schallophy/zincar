@@ -26,19 +26,18 @@ def run(argv, work, env, real):
 def sources(root, work):
     fake = work / "injected-time"
     fake.mkdir()
-    shutil.copyfile(root / "lib/time.zcr", fake / "time.zcr")
-    shutil.copyfile(root / "lib/time_wall_clock.zcr", fake / "time_wall_clock.zcr")
     shutil.copyfile(root / CLOCK, fake / "time_clock.zcr")
     shutil.copyfile(root / FAKE, fake / "main.zcr")
-    return root / REAL, fake / "main.zcr"
+    return root / REAL, fake / "main.zcr", (fake / "time_clock.zcr",)
 
 
 def run_interpreted(root, work, compiler, target, cases, env):
-    for name, source, real in cases:
+    for name, source, real, modules in cases:
         ir = work / (name + ".ir")
+        module_flags = ["--module-source=" + p.as_posix() for p in modules]
         p = subprocess.run(
             [compiler, source.as_posix(), "--safe", "--emit=ir", "--target=" + target,
-             "--stdlib-root=" + (root / "lib").as_posix()],
+             "--stdlib-root=" + (root / "lib").as_posix(), *module_flags],
             cwd=root, env=env, capture_output=True, timeout=90)
         if p.returncode or p.stderr:
             raise AssertionError((name, "IR emission", p.returncode, p.stderr))

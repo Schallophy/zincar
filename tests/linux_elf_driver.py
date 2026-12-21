@@ -259,7 +259,7 @@ def check_standard(compiler):
         entry.write_text(
             'use std.option;\n'
             f'import "{root}/lib/option.zcr";\n'
-            'import "std:result";\n'
+            'use std.result\n'
             'fn main() i64 { return option::get_or(option::some(42), 0); }\n',
             encoding="ascii")
         for _ in range(2):
@@ -269,7 +269,7 @@ def check_standard(compiler):
         missing = run([compiler, "main.zcr"], app, expected=1)
         assert b"configured absolute --stdlib-root" in missing.stderr
         entry.write_text(
-            'import "std:option";\n'
+            'use std.option\n'
             'fn main() i64 { let a: option::Option<i64> = option::Option<i64>.Some(42); '
             'match (a) { case Some(v) { return v; } case None() { return 0; } } }\n', encoding="ascii")
         kit = app / "relocated toolchain !"

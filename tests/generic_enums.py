@@ -55,7 +55,7 @@ fn main() i64 {
         run(CLI, "check", write(work, "ceiling", templates + uses + "fn main() i64 { return 42; }"), "--safe")
 
         lib = work / "option.zcr"
-        app = write(work, "app", '''import "option.zcr";
+        app = write(work, "app", '''use option
 fn main() i64 {
     match (option::value()) {
         case Some(x) { return x; }
@@ -68,10 +68,10 @@ fn main() i64 {
                 "pub fn value() self::Option<i32> { return self::Option<i32>.Some(42); }\n",
                 encoding="utf-8")
             if not vis:
-                assert "public signature cannot expose a private generic enum" in run(CLI, "check", app, code=1).stderr
+                assert "public signature cannot expose a private generic enum" in run(CLI, "check", app, "--module-source", str(lib), code=1).stderr
             else:
                 exe = work / "modular"
-                run(CLI, "build", app, "--safe", "-o", exe)
+                run(CLI, "build", app, "--module-source", str(lib), "--safe", "-o", exe)
                 run(exe, code=42)
 
 

@@ -163,6 +163,17 @@ def live_main_args(snapshot_root):
     return result.stdout.decode("ascii").splitlines()
 
 
+def workload_module_args(snapshot_root, source):
+    if source == "compiler/main.zcr":
+        return live_main_args(snapshot_root)
+    if source == "experiments/real-project/zjq.zcr":
+        path = snapshot_root / source
+        if path.is_file() and b"use jsonparse" in path.read_bytes():
+            return ["--module-source=experiments/real-project/jsonparse.zcr",
+                    "--module-source=experiments/real-project/jsonchars.zcr"]
+    return []
+
+
 def baseline(opts, temp, ref, target, suffix, emit):
     # Clone/copy time is outside the measured subprocess. "Cold" refers to tool
     # artifacts, not OS page-cache state, which this script does not try to control.
@@ -181,7 +192,8 @@ def baseline(opts, temp, ref, target, suffix, emit):
                 cmd = [sys.executable, cold / "tools/bootstrap.py", "--cold"]
             else:
                 file, flags = WORKLOADS["zjq"]
-                cmd = [cold / "bin/zincar", "build", file, *flags, *opts_flags, "-o", cold / "zjq"]
+                cmd = [cold / "bin/zincar", "build", file, *flags, *opts_flags,
+                       *workload_module_args(src, file), "-o", cold / "zjq"]
             if i < opts.cold_runs:
                 samples.append(timed(cmd, cold))
             else:
@@ -191,7 +203,7 @@ def baseline(opts, temp, ref, target, suffix, emit):
             summary(f"cold {mode}", samples, rss)
 
     file, flags = WORKLOADS["zjq"]
-    timed([driver, "build", file, *flags, *opts_flags, "-o", out], src)
+    timed([driver, "build", file, *flags, *opts_flags, *workload_module_args(src, file), "-o", out], src)
     cc = src / f".build/zincar1{suffix}"
     assembler = src / f".build/zincar-as{suffix}"
     target_arg = f"--target={target}"
@@ -213,7 +225,7 @@ def baseline(opts, temp, ref, target, suffix, emit):
         print(f"\n{name}: {file}", flush=True)
         app = temp / name
         text, artifact = temp / f"{name}.s", temp / f"{name}.direct"
-        module_args = live_main_args(src) if name == "self" else []
+        module_args = workload_module_args(src, file)
         fresh_cmd = [driver, "build", file, *flags, *opts_flags, *module_args, "-o", app]
         # Raw is the direct compiler default, not a flag it accepts.
         cc_flags = [flag for flag in flags if flag != "--raw"]

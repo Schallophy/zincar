@@ -17,7 +17,7 @@ external tool. This is different from the Python seed target.
 
 The target supports integer-call ABI including stack arguments, guarded stack
 growth (using Windows stack probes, not Zincar's separate `--stack-guard`),
-unwind information, UTF-8 `std:args`, binary inherited stdio, read/write/open
+unwind information, UTF-8 `std.args`, binary inherited stdio, read/write/open
 and close, file create/truncate and OS append, virtual allocation/free, and
 bounded sleep. File mode bits do not specify Windows ACLs; files use Windows'
 normal security inheritance. Process/mapping and file helpers map only a

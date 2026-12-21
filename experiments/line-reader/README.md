@@ -1,6 +1,6 @@
 # Caller-buffered line reader
 
-Import `lib/line_reader.zcr` by its path. With `init(fd)` and `next`, the caller
+Use `use line_reader` with `--module-source lib/line_reader.zcr`. With `init(fd)` and `next`, the caller
 manages an already open, blocking descriptor (such as stdin). To read a path
 without a numeric descriptor, open it with `file_open_read(path)`, use
 `init_file()`, and pass `mut file` as the second argument to `next_file`.
@@ -13,7 +13,8 @@ raw stdin path.
 - **Across calls.** Keep using the same nonempty scratch storage, preserve its prefetched bytes, and leave the descriptor position alone while using the reader. A refill can fetch bytes from later lines.
 
 ```zincar
-import "../../lib/line_reader.zcr";
+use std.io
+use line_reader
 
 fn consume(fd: i64) i64 {
     var reader = line_reader::init(fd);
@@ -42,7 +43,8 @@ frame-only example uses an 8 KiB scratch buffer and a 256 KiB destination.
 ## Line filter
 
 ```sh
-./bin/zincar build experiments/line-reader/line-filter.zcr --safe --opt -o line-filter
+./bin/zincar build experiments/line-reader/line-filter.zcr --safe --opt \
+    --module-source lib/decimal.zcr --module-source lib/line_reader.zcr -o line-filter
 ./line-filter 'needle' file.txt
 ./line-filter --max-line-bytes 1048576 'needle' -
 ./line-filter -- --max-line-bytes file.txt  # search for the literal option spelling
@@ -75,8 +77,10 @@ mkdir -p "$b/before" "$b/after" experiments/line-reader-baseline
 for tool in line-filter jsonl-transform; do
     git show "a05e25bd0dc2d258d0ca1aa1b856ca424a561b71:experiments/line-reader/$tool.zcr" \
         > "experiments/line-reader-baseline/$tool.zcr"
-    ./bin/zincar build "experiments/line-reader-baseline/$tool.zcr" --safe --opt -o "$b/before/$tool"
-    ./bin/zincar build "experiments/line-reader/$tool.zcr" --safe --opt -o "$b/after/$tool"
+    ./bin/zincar build "experiments/line-reader-baseline/$tool.zcr" --safe --opt \
+        --module-source lib/decimal.zcr --module-source lib/line_reader.zcr -o "$b/before/$tool"
+    ./bin/zincar build "experiments/line-reader/$tool.zcr" --safe --opt \
+        --module-source lib/decimal.zcr --module-source lib/line_reader.zcr -o "$b/after/$tool"
 done
 python3 -I -B experiments/line-reader/bench.py "$b/before" "$b/after"
 ```

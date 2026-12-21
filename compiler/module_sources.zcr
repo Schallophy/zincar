@@ -52,7 +52,10 @@ fn ld_duplicate(path, line, first) {
 }
 
 fn ld_register_file(l, path) {
-    let raw = ld_read(l, path, 0, 0, 0);
+    var raw = 0;
+    let pl = zcr_strlen(path);
+    if (ld_is_embedded(path, pl) != 0) { raw = ld_read_embedded(l, path, pl); }
+    else { raw = ld_read(l, path, 0, 0, 0); }
     let count = get64(l + LD_REGISTRY_COUNT);
     let record = get64(l + LD_REGISTRY) + count * LD_REGISTRY_ROW;
     if (get64(l + 168) != 0) {
@@ -78,9 +81,9 @@ fn ld_register_file(l, path) {
 }
 
 fn ld_registry_init(l, sp, count) {
-    if (count == 0) { return 0; }
-    let memory = ld_raw_alloc(l, "<module sources>", count * LD_REGISTRY_ROW);
+    let memory = ld_raw_alloc(l, "<module sources>", (count + LD_STD_COMPANIONS) * LD_REGISTRY_ROW);
     put64(l + LD_REGISTRY, memory + 16);
+    put64(l + LD_REGISTRY_COUNT, 0);
     for (var i = 1; i < zcr_argc(sp); i = i + 1) {
         let a = zcr_argv(sp, i);
         if (zcr_strncmp(a, "--module-source=", 16) == 0) {

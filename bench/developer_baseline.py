@@ -66,10 +66,17 @@ def prepare_input(path, count, seed, fixture_checkout, *, timeout):
     # Keep signed seed magnitude conversion as a CLI adapter, not a
     # generator; arbitrary Python integer seeds still keep their old bytes.
     cli = fixture_checkout / "bin/zincar"
-    with path.open("wb") as output:
-        subprocess.run([cli, "run", INPUT_TOOL, "--", str(count), format(abs(seed), "x")],
+    with tempfile.TemporaryDirectory(prefix="zincar-input-tool-") as tmp:
+        tool = Path(tmp) / "developer_input"
+        subprocess.run([cli, "build", INPUT_TOOL, "--safe",
+                        "--module-source", "lib/decimal.zcr", "-o", tool],
                        cwd=fixture_checkout, env=subprocess_env(), stdin=subprocess.DEVNULL,
-                       stdout=output, check=True, timeout=timeout)
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True,
+                       timeout=timeout)
+        with path.open("wb") as output:
+            subprocess.run([tool, str(count), format(abs(seed), "x")],
+                           cwd=fixture_checkout, env=subprocess_env(), stdin=subprocess.DEVNULL,
+                           stdout=output, check=True, timeout=timeout)
     size = 0
     h = hashlib.sha256()
     rolling = 0

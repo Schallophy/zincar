@@ -225,19 +225,27 @@ class WindowsBootstrapRoutingTests(unittest.TestCase):
             MODE["stage"](work, "windows-x86_64", ROOT)
             manifest = Path("compiler/main.modules")
             self.assertEqual((work / manifest).read_bytes(), (ROOT / manifest).read_bytes())
+            as_manifest = Path("compiler/as.modules")
+            self.assertEqual((work / as_manifest).read_bytes(), (ROOT / as_manifest).read_bytes())
             worker = runpy.run_path(str(work / "tools/windows_cold.py"))
             route = worker["run_native_suite"]
             mods = worker["TOOL_POLICY"]["live_main_module_args"]()
             names = (work / manifest).read_text(encoding="ascii").splitlines()
+            as_mods = worker["TOOL_POLICY"]["live_as_module_args"]()
+            as_names = (work / as_manifest).read_text(encoding="ascii").splitlines()
             self.assertEqual(mods, ["--module-source=" + name for name in names])
+            self.assertEqual(as_mods, ["--module-source=" + name for name in as_names])
             with mock.patch.dict(os.environ, {"COMSPEC": "cmd.exe"}, clear=True), \
                     mock.patch.object(subprocess, "run") as run:
-                route(work, mods)
+                route(work, mods, as_mods)
             run.assert_called_once_with(
                 ["cmd.exe", "/d", "/c", r"tests\windows-native.cmd", "--validated-live-modules"],
-                cwd=work, env={"COMSPEC": "cmd.exe", "ZINCAR_TEST_LIVE_RAW_MODULES": " ".join(mods),
-                               "ZINCAR_TEST_LIVE_CLI_MODULES":
-                                   " ".join("--module-source " + name for name in names)},
+                cwd=work, env={
+                    "COMSPEC": "cmd.exe",
+                    "ZINCAR_TEST_LIVE_RAW_MODULES": " ".join(mods),
+                    "ZINCAR_TEST_LIVE_CLI_MODULES": " ".join("--module-source " + name for name in names),
+                    "ZINCAR_TEST_LIVE_AS_CLI_MODULES": " ".join("--module-source " + name for name in as_names),
+                    "ZINCAR_TEST_LIVE_AS_RAW_MODULES": " ".join(as_mods)},
                 check=True)
 
     # Portable control-flow coverage: stub only host/audit and the native builds.

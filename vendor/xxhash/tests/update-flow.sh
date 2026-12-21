@@ -120,7 +120,7 @@ check $? "build C reference from $NEW_VERSION"
 mkdir -p "$TMP/diff"
 cp "$TMP/merged.zcr" "$TMP/diff/xxhash.zcr"
 sed "s#@ROOT@#$ROOT#g" "$HERE/diff_zincar.zcr.in" > "$TMP/diff/diff_zincar.zcr"
-"$ZINCAR" build "$TMP/diff/diff_zincar.zcr" --target=linux-x86_64 --opt -o "$TMP/diff/diff_zincar" >"$TMP/zc.log" 2>&1
+"$ZINCAR" build "$TMP/diff/diff_zincar.zcr" --target=linux-x86_64 --opt --module-source "$TMP/diff/xxhash.zcr" -o "$TMP/diff/diff_zincar" >"$TMP/zc.log" 2>&1
 check $? "compile merged module with current Zincar"
 "$TMP/diff_ref" > "$TMP/ref.txt"; "$TMP/diff/diff_zincar" > "$TMP/zin.txt"; rc=$?
 cmp -s "$TMP/ref.txt" "$TMP/zin.txt" && [ "$rc" -eq 0 ]

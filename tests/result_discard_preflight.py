@@ -7,7 +7,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
-IMPORT = 'import "std:result";\n'
+IMPORT = 'use std.result\n'
 SCALAR = ("fn action() result::Result<i64,i64> { "
           "return result::Result<i64,i64>.Err(-7); }\n")
 OWNED = ("fn action() result::Result<Text,i64> { let t = text(); "

@@ -101,13 +101,13 @@ def check_rejections(work):
                       "pub fn append(x: mut owned_bytes, src: []u8) i64 { "
                       "return bytes_append(x, src); }\n", encoding="utf-8")
     module_main = work / "borrow-module-main.zcr"
-    module_main.write_text('import "borrow-module.zcr";\n'
+    module_main.write_text('use bmod\n'
                            "fn main() i64 { let b = owned_bytes(); "
                            "var src: [1]u8 = [42]; "
                            "if (bmod::append(mut b, src[0..1]) != 0) { return 1; } "
                            "return bytes_read(b, 0); }\n", encoding="utf-8")
     exe = work / "borrow-module"
-    run([CLI, "build", module_main, "--safe", "--opt", "-o", exe])
+    run([CLI, "build", module_main, "--module-source", str(module), "--safe", "--opt", "-o", exe])
     run([exe], want=42)
 
 

@@ -36,7 +36,9 @@ def build(target):
     be = tmp / "zincar-be"
     s = tmp / "be.s"
     r = run([str(zincar1), str(ROOT / "compiler" / "asmprint.zcr"),
-             f"--target={target}"], stdout=s.open("wb"))
+             f"--target={target}",
+             f"--module-source={ROOT / 'compiler' / 'stack_model.zcr'}",
+             f"--module-source={ROOT / 'compiler' / 'stack.zcr'}"], stdout=s.open("wb"))
     if r.returncode:
         sys.exit(f"zincar-be build failed: {r.stderr.decode()}")
     r = run([str(zincar_as), str(s), f"--target={target}"], stdout=be.open("wb"))

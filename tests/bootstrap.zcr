@@ -107,6 +107,19 @@ fn boot_build_live_main(label, av, tool, tflag, flag, out, env, buf, cap) i64 {
     return boot_file(label, av, env, out, 0, buf, cap);
 }
 
+fn boot_build_live_as(label, av, tool, tflag, flag, out, env, buf, cap) i64 {
+    let flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+    if (live_as_modules(av, 4, flags) == 0) {
+        tst_out("invalid live compiler module list: compiler/as.modules\n");
+        return 1;
+    }
+    put64(av + 0, tool);
+    put64(av + 8, "compiler/as.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, flag);
+    return boot_file(label, av, env, out, 0, buf, cap);
+}
+
 // Same, but the child chdirs first: an anchor under bootstrap/<name>/src resolves
 // its `$RT` against that snapshot's own rt/.
 fn boot_build_in(label, cwd, av, tool, src, tflag, flag, out, exec, env, buf, cap) i64 {
@@ -455,8 +468,8 @@ fn main(hp, sp) i64 {
     let end = tst_append_dec(flag, at, STACK_BYTES / STACK_MIB);
     let done = tst_append(flag, end, "MiB");
     put8(flag + done, 0);
-    if (boot_build_with("previous compiler failed to compile compiler/as.zcr", cav, prev1,
-                   "compiler/as.zcr", tflag, flag, zcas, 0, env, buf, CAP - 1) != 0) {
+    if (boot_build_live_as("previous compiler failed to compile compiler/as.zcr", cav, prev1,
+                   tflag, flag, zcas, env, buf, CAP - 1) != 0) {
         return boot_finish(1, env, rmav, keep);
     }
     if (boot_build("previous assembler failed to assemble zincar-as", aav, prev_as, zcas,

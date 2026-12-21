@@ -268,14 +268,23 @@ fn fs_reject(st, z1, env, tflag, stdlib, scratch, name, src, update,
         tst_bad(st, "cannot write rejection fixture");
         return 0;
     }
-    let av = alloc(8 * 8);
+    let av = alloc(10 * 8);
     put64(av + 0, z1);
     put64(av + 8, srcp);
     put64(av + 16, tflag);
     put64(av + 24, stdlib);
     put64(av + 32, "--safe");
     put64(av + 40, "--emit=ir");
-    put64(av + 48, 0);
+    var next = 6;
+    if (zcr_strcmp(name, "sem_local_module_io") == 0) {
+        let mp = alloc(1024);
+        tst_cat(mp, scratch, "/local_io.zcr");
+        let mf = alloc(1152);
+        tst_cat(mf, "--module-source=", mp);
+        put64(av + next * 8, mf);
+        next = next + 1;
+    }
+    put64(av + next * 8, 0);
     let r = fs_cap(av, env, outb, outcap - 1, eb, ecap - 1, stat);
     if (tst_code(r) != 1 || tst_len(r) != 0) {
         tst_bad(st, name);
@@ -600,7 +609,7 @@ fn main(hp, sp) i64 {
     fs_path(local, scratch, "local_io", ".zcr");
     tst_write_str(local, "module io;\npub fn println(text: str) i64 { return 0; }\n", env);
     fs_reject(st, z1, env, tflag, stdlib, scratch, "sem_local_module_io",
-        "import \"local_io.zcr\";\nfn main() i64 { return io::println(f\"x\"); }\n",
+        "use io\nfn main() i64 { return io::println(f\"x\"); }\n",
         update, ob, OUT_CAP, eb, ERR_CAP, stat, gold);
 
     tst_out("[5/5] Diagnostic sanity\n");

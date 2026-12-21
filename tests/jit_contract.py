@@ -4,8 +4,8 @@ Adapters own host launch, sandbox, process signals and timeout policy.
 This module checks real observable behavior; it never falls back to native.
 """
 
-ARGS_SCRIPT = """import "std:io";
-import "std:args";
+ARGS_SCRIPT = """use std.io
+use std.args
 fn main() i64 {
     let n = args::count();
     var i = 1;

@@ -16,10 +16,10 @@ def exercise(compiler, root, target=None, *, env=None):
             ("", "sys_close(-1)"),
             ("", "sys_dup2(0, 1)"),
             ("", "sys_create_exclusive(0, 384)"),
-            ('import "std:io";', "io::close(-1)"),
-            ('import "std:io";', "io::close_raw(-1)"),
-            ('import "std:lock";', "lock::close(-1)"),
-            ('import "std:lock";', "lock::close_raw(-1)"),
+            ('use std.io', "io::close(-1)"),
+            ('use std.io', "io::close_raw(-1)"),
+            ('use std.lock', "lock::close(-1)"),
+            ('use std.lock', "lock::close_raw(-1)"),
         ):
             def check(body, *flags):
                 source.write_text(f"{prefix}\nfn main() i64 {{ {body} }}\n", encoding="ascii")
@@ -37,7 +37,7 @@ def exercise(compiler, root, target=None, *, env=None):
         prefix, call = "", "sys_close(-1)"
         legacy = check("return sys_close(-1);")
         assert legacy.returncode == 0, legacy
-        prefix = 'import "std:io";'
+        prefix = 'use std.io'
         normal = check("io::write_line(io::STDOUT, \"ordinary\"); return 42;", "--safe")
         assert normal.returncode == 0, normal
 

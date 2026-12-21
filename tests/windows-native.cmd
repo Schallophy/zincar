@@ -68,15 +68,18 @@ goto build_second_generation
 rem The cold/pilot driver validates the staged registry and supplies the same inputs used to build bin\zincar1.exe.
 if not defined ZINCAR_TEST_LIVE_CLI_MODULES goto fail
 if not defined ZINCAR_TEST_LIVE_RAW_MODULES goto fail
+if not defined ZINCAR_TEST_LIVE_AS_CLI_MODULES goto fail
+if not defined ZINCAR_TEST_LIVE_AS_RAW_MODULES goto fail
 set "live_cli_modules=%ZINCAR_TEST_LIVE_CLI_MODULES%"
 set "live_raw_modules=%ZINCAR_TEST_LIVE_RAW_MODULES%"
+set "as_cli_modules=%ZINCAR_TEST_LIVE_AS_CLI_MODULES%"
 :build_second_generation
 set "check=build and compare native second-generation compiler"
 call bin\zincar.cmd build compiler/main.zcr --raw --stack compiler %live_cli_modules% -o c2.exe
 if not "%errorlevel%"=="0" goto fail
 fc /b bin\zincar1.exe c2.exe >nul || goto fail
 set "check=build and compare native second-generation assembler"
-call bin\zincar.cmd build compiler/as.zcr --raw --stack compiler -o a2.exe
+call bin\zincar.cmd build compiler/as.zcr --raw --stack compiler %as_cli_modules% -o a2.exe
 if not "%errorlevel%"=="0" goto fail
 fc /b bin\zincar-as.exe a2.exe >nul || goto fail
 
@@ -146,22 +149,32 @@ exit /b 1
 setlocal EnableDelayedExpansion
 set "cli_modules="
 set "raw_modules="
+set "as_cli_modules="
 set /a module_count=0
-findstr.exe /r /v /x "compiler/[a-z0-9_][a-z0-9_]*[.]zcr" compiler\main.modules >nul
+call :read_one_manifest compiler\main.modules cli_modules raw_modules main_count || exit /b 1
+call :read_one_manifest compiler\as.modules as_cli_modules unused_modules as_count || exit /b 1
+endlocal & set "live_cli_modules=%cli_modules%" & set "live_raw_modules=%raw_modules%" & set "as_cli_modules=%as_cli_modules%" & exit /b 0
+:read_one_manifest
+setlocal EnableDelayedExpansion
+set "manifest=%~1"
+set "one_cli="
+set "one_raw="
+set /a module_count=0
+findstr.exe /r /v /x "compiler/[a-z0-9_][a-z0-9_]*[.]zcr" "%manifest%" >nul
 if not "!errorlevel!"=="1" exit /b 1
-for /f "delims=" %%M in ('findstr.exe /r /x "compiler/[a-z0-9_][a-z0-9_]*[.]zcr" compiler\main.modules') do (
+for /f "delims=" %%M in ('findstr.exe /r /x "compiler/[a-z0-9_][a-z0-9_]*[.]zcr" "%manifest%"') do (
     set /a module_count+=1
     set "module_path=%%M"
     if not "!module_path:~1023,1!"=="" exit /b 1
     if !module_count! gtr 512 exit /b 1
     if not exist "!module_path!" exit /b 1
-    set "cli_modules=!cli_modules! --module-source %%M"
-    set "raw_modules=!raw_modules! --module-source=%%M"
+    set "one_cli=!one_cli! --module-source %%M"
+    set "one_raw=!one_raw! --module-source=%%M"
     rem cmd.exe permits 8191 characters; reserve space for the fixed invocation.
-    if not "!cli_modules:~8000,1!"=="" (
+    if not "!one_cli:~8000,1!"=="" (
         echo Compiler module arguments exceed the cmd.exe test invocation budget.
         exit /b 1
     )
 )
 if !module_count! lss 1 exit /b 1
-endlocal & set "live_cli_modules=%cli_modules%" & set "live_raw_modules=%raw_modules%" & exit /b 0
+endlocal & set "%~2=%one_cli%" & set "%~3=%one_raw%" & exit /b 0

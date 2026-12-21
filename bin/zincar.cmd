@@ -35,8 +35,8 @@ if defined cabi if /i "%~1"=="--target" goto abi_target_value
 if defined cabi if /i "%~1"=="--backend=llvm" goto abi_llvm
 if defined cabi if /i "%~1"=="--backend=native" goto abi_native
 if defined cabi if /i "%~1"=="--target=windows-x86_64" goto abi_target
-if defined cabi goto usage
 if /i "%~1"=="--module-source" goto module_source
+if defined cabi goto usage
 if /i "%~1"=="--stack-guard" goto guard
 if /i "%~1"=="--stack" goto stack
 goto usage
@@ -175,7 +175,7 @@ exit /b 2
 "%tools%zincar1.exe" "%src%" --target=windows-x86_64 --emit=ir "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" %flags% %listed_flags% >nul
 exit /b %errorlevel%
 :cabi_emit
-"%tools%zincar1.exe" "%src%" --target=windows-x86_64 %abimode% "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" --c-abi %flags%
+"%tools%zincar1.exe" "%src%" --target=windows-x86_64 %abimode% "--stdlib-root=%stdlib%" "--source-cwd=%CD%/" --c-abi %flags% %listed_flags%
 exit /b %errorlevel%
 :compile
 rem cmd.exe redirection is binary. Never publish a partial PE on failure.

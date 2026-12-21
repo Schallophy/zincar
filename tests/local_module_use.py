@@ -117,7 +117,7 @@ fn hidden() i64 { return 0; }
         assert geometry.read_bytes() == before
         if not windows:
             p = driver("run", main, *cli_listed([geometry]))
-            assert p.returncode == 2 and b"requires native build or check" in p.stderr, p
+            assert p.returncode == 2 and b"--module-source requires build, check, emit-c-abi or run --native" in p.stderr, p
 
     # Explicit file-level raw authority never makes the functions safe to
     # call, and never transfers to adjacent imports or their users.

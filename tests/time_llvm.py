@@ -21,34 +21,34 @@ def main():
               ("darwin", "x86_64"): "macos-x86_64"}[host]
     with TemporaryDirectory(prefix="time-llvm-") as directory:
         work = Path(directory)
-        real, fake = duration["sources"](ROOT, work)
-        wall_fake = wall["sources"](ROOT, work)
+        real, fake, fake_modules = duration["sources"](ROOT, work)
+        wall_fake, wall_fake_modules = wall["sources"](ROOT, work)
+        def build_llvm(source, modules=()):
+            args = [str(cli), "build", str(source), "--safe", "--target=" + target,
+                    "--backend=llvm", *flags]
+            for module in modules:
+                args += ["--module-source", str(module)]
+            args += ["-o", str(exe)]
+            subprocess.run(args, cwd=ROOT, check=True, timeout=120)
+
         for name, flags in (("time-llvm", ()), ("time-llvm-opt", ("--opt",))):
             exe = work / name
-            cmd = [str(cli), "build", fixture, "--safe", "--target=" + target,
-                   "--backend=llvm", *flags, "-o", str(exe)]
-            p = subprocess.run(cmd, cwd=ROOT, capture_output=True, timeout=120)
-            if p.returncode != 0:
-                raise AssertionError((
-                    name, "build failed", p.returncode, p.stdout, p.stderr))
+            build_llvm(fixture)
             if not exe.is_file():
                 raise AssertionError((name, "driver did not produce an executable"))
             exercise(exe, work, env=None)
             print(f"STD TIME LLVM PASS: {name} executed artifact", flush=True)
-            for source, actual_clock in ((real, True), (fake, False)):
-                cmd[2] = str(source)
-                subprocess.run(cmd, cwd=ROOT, check=True, timeout=120)
+            for source, actual_clock, source_modules in (
+                    (real, True, ()), (fake, False, fake_modules)):
+                build_llvm(source, source_modules)
                 duration["run"]([exe], work, None, actual_clock)
                 print(f"STD TIME LLVM PASS: {name} {source.name}", flush=True)
-            cmd[2] = "tests/fixtures/time_timestamp.zcr"
-            subprocess.run(cmd, cwd=ROOT, check=True, timeout=120)
+            build_llvm("tests/fixtures/time_timestamp.zcr")
             duration["run"]([exe], work, None, False)
             print(f"STD TIME LLVM PASS: {name} time_timestamp.zcr", flush=True)
-            cmd[2] = "tests/fixtures/time_wall_now.zcr"
-            subprocess.run(cmd, cwd=ROOT, check=True, timeout=120)
+            build_llvm("tests/fixtures/time_wall_now.zcr")
             wall["check_clock"]([exe], work)
-            cmd[2] = str(wall_fake)
-            subprocess.run(cmd, cwd=ROOT, check=True, timeout=120)
+            build_llvm(wall_fake, wall_fake_modules)
             if wall["run"]([exe], work, None, data=wall["SAMPLES"]):
                 raise AssertionError(("unexpected fake clock LLVM output", name))
             print(f"STD TIME LLVM PASS: {name} realtime and injected clock", flush=True)

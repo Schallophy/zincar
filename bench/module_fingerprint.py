@@ -21,7 +21,7 @@ QUALIFIED = rf"mod\.{NAME}\.{NAME}"
 TYPES = r"(?:[iu](?:8|16|32|64)|bool|T)"
 ROW = re.compile(rf"interface ({QUALIFIED}) (ordinary|generic)((?: {TYPES})*) -> ({TYPES})")
 BODY = re.compile(rf"template ({QUALIFIED}) return-param (0|[1-9][0-9]*)")
-WRAPPER = b'import "kernel.zcr";\nfn main() i64 { return 0; }\n'
+WRAPPER = b'use kernel\nfn main() i64 { return 0; }\n'
 EXPECTED = (
     "interface mod.kernel.base ordinary -> i64",
     "interface mod.kernel.marker ordinary -> i64",
@@ -61,8 +61,32 @@ def change(data, before, after):
     return data.replace(before, after)
 
 
+def module_files(cwd):
+    found = []
+    for path in sorted(Path(cwd).glob("*.zcr")):
+        text = re.sub(rb"/\*.*?\*/", lambda m: b"\n" * m.group(0).count(b"\n"),
+                      path.read_bytes(), flags=re.S)
+        for line in text.splitlines():
+            line = line.split(b"//", 1)[0].strip()
+            if not line:
+                continue
+            if re.match(rb"(?:unsafe\s+)?module\s+[A-Za-z_][A-Za-z0-9_]*\s*;?$", line):
+                found.append(path.resolve())
+            break
+    return found
+
+
+def probe_modules(cwd):
+    return ["--module-source=" + str(path) for path in module_files(cwd)]
+
+
+def driver_modules(cwd):
+    return [arg for path in module_files(cwd)
+            for arg in ("--module-source", str(path))]
+
+
 def hashes(probe, cwd, target):
-    rows = run([probe, "probe-root.zcr"], cwd).stdout.decode("ascii").splitlines()
+    rows = run([probe, "probe-root.zcr", *probe_modules(cwd)], cwd).stdout.decode("ascii").splitlines()
     signatures, templates = {}, {}
     for row in rows:
         m = ROW.fullmatch(row)
@@ -97,9 +121,9 @@ FIELD = rf"{NAME}:{RECORD_SCALAR}@(0|[1-9][0-9]*)/[1248]"
 RECORD_TYPE = rf"{QUALIFIED}\[(?:8|16|24|32)(?:,{FIELD})+\]"
 CHAIN_TYPE = rf"(?:{RECORD_SCALAR}|{RECORD_TYPE})"
 DEPENDENT = re.compile(rf"dependent ({QUALIFIED})(?: {CHAIN_TYPE})* -> {CHAIN_TYPE}")
-CHAIN_ROOT = b'import "bridge.zcr";\nfn main() i64 { return bridge::exercise(); }\n'
+CHAIN_ROOT = b'use bridge\nfn main() i64 { return bridge::exercise(); }\n'
 CHAIN_BRIDGE = b"""module bridge;
-import "leaf.zcr";
+use leaf
 pub fn relay(value: leaf::Packet) leaf::Packet { return value; }
 pub fn exercise() i64 {
     let sample = leaf::Packet { tag: 3, seq: 5, end: 7 };
@@ -127,9 +151,11 @@ def check_chain(probe, driver, scratch, target):
         return dest
 
     def observe(dest, layout):
-        run([driver, "build", "root.zcr", "--safe", "-o", "exercise"], dest)
+        run([driver, "build", "root.zcr", "--safe", *driver_modules(dest),
+             "-o", "exercise"], dest)
         run([dest / "exercise"], dest)
-        rows = run([probe, "root.zcr", "--record-chain"], dest).stdout.decode("ascii").splitlines()
+        rows = run([probe, "root.zcr", "--record-chain", *probe_modules(dest)],
+                   dest).stdout.decode("ascii").splitlines()
         names = set()
         for row in rows:
             match = DEPENDENT.fullmatch(row)
@@ -169,13 +195,14 @@ def check_chain(probe, driver, scratch, target):
         print(f"{label:25s} {'same' if result == baseline else 'changed'}")
 
     alternate = stage_chain("record-nominal", change(CHAIN_LEAF, b"module leaf;", b"module other;"),
-                            CHAIN_BRIDGE.replace(b"leaf::", b"other::"))
+                            CHAIN_BRIDGE.replace(b"use leaf", b"use other")
+                            .replace(b"leaf::", b"other::"))
     need(observe(alternate, baseline_layout.replace("mod.leaf.", "mod.other.")) != baseline,
          "swapping nominal identity for an identical layout must change fingerprint")
     print("record-nominal            changed")
 
     moved = stage_chain("record relocation", b"// formatting only\n" + CHAIN_LEAF,
-                        change(CHAIN_BRIDGE, b'"leaf.zcr"', b'"renamed.zcr"'), leaf_path="renamed.zcr")
+                        CHAIN_BRIDGE, leaf_path="renamed.zcr")
     for path in moved.glob("*.zcr"):
         os.utime(path, (123456789, 123456789))
     need(observe(moved, baseline_layout) == baseline, "path, mtime or comment affected record ABI")
@@ -183,11 +210,11 @@ def check_chain(probe, driver, scratch, target):
 
     def reject(label, diagnostic, **kwargs):
         dest = stage_chain("reject-record-" + label, **kwargs)
-        result = run([probe, "root.zcr", "--record-chain"], dest, wanted=2)
+        result = run([probe, "root.zcr", "--record-chain", *probe_modules(dest)], dest, wanted=2)
         need(diagnostic in result.stderr, f"wrong record-chain diagnostic: {result.stderr!r}")
 
     reject("extra-import", b"exactly root -> dependent -> leaf",
-           root=b'import "leaf.zcr";\n' + CHAIN_ROOT)
+           root=b'use leaf\n' + CHAIN_ROOT)
     reject("pointer-field", b"record fields must be explicit",
            leaf=change(CHAIN_LEAF, b"tag: u8", b"tag: *u8"))
     nested = change(CHAIN_LEAF, b"struct Hidden", b"pub struct Hidden")
@@ -212,13 +239,13 @@ def main():
         probe = scratch / "probe"
         run([driver, "build", PROBE, "--raw", "--stack=compiler", "-o", probe], ROOT)
         original = stage(scratch / "baseline", baseline)
-        run([driver, "check", "main.zcr", "--safe"], original)
+        run([driver, "check", "main.zcr", "--safe", *driver_modules(original)], original)
         interface, templates, rows = hashes(probe, original, target)
         need(rows == EXPECTED, f"baseline export set differs: {rows!r}")
         print(f"interface {interface}\ntemplate bodies {templates}")
         for i, (label, old, new, interface_changed, templates_changed) in enumerate(CASES):
             case = stage(scratch / f"variant-{i}", change(baseline, old, new))
-            run([driver, "check", "main.zcr", "--safe"], case)
+            run([driver, "check", "main.zcr", "--safe", *driver_modules(case)], case)
             actual_i, actual_t, _ = hashes(probe, case, target)
             need(((actual_i != interface), (actual_t != templates)) ==
                  (interface_changed, templates_changed), f"{label}: wrong invalidation signal")
@@ -232,7 +259,7 @@ def main():
         # Fail closed, rather than emitting a misleading digest for unsupported forms.
         def rejected(label, data, diagnostic):
             case = stage(scratch / f"reject-{label}", data)
-            result = run([probe, "probe-root.zcr"], case, wanted=2)
+            result = run([probe, "probe-root.zcr", *probe_modules(case)], case, wanted=2)
             need(diagnostic in result.stderr, f"wrong unsupported diagnostic for {label}")
 
         rejected("type", baseline + b"pub fn raw(input: *i64) i64 { return 1; }\n",
@@ -245,9 +272,9 @@ def main():
                                      b"T { if (1) { return left; } return right; }"),
                  b"generic body must be a single return")
         dependency = stage(scratch / "reject-dependency",
-                           change(baseline, b"module kernel;", b'module kernel;\nimport "dep.zcr";'))
+                           change(baseline, b"module kernel;", b'module kernel;\nuse dep'))
         (dependency / "dep.zcr").write_bytes(b"module dep;\npub fn unused() i64 { return 1; }\n")
-        result = run([probe, "probe-root.zcr"], dependency, wanted=2)
+        result = run([probe, "probe-root.zcr", *probe_modules(dependency)], dependency, wanted=2)
         need(b"no dependency closure" in result.stderr, "accepted an unmodeled dependency")
         print("PASS: compiler AST export set, edit matrix, relocatability, and unsupported forms")
         check_chain(probe, driver, scratch, target)

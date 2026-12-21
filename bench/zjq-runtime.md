@@ -3,8 +3,12 @@
 This measures an already-built program, not the compiler or its cache.
 
 ```sh
-./bin/zincar build experiments/real-project/zjq.zcr --raw -o /tmp/zjq-default
-./bin/zincar build experiments/real-project/zjq.zcr --raw -o /tmp/zjq-opt --opt
+./bin/zincar build experiments/real-project/zjq.zcr --raw \
+    --module-source experiments/real-project/jsonparse.zcr \
+    --module-source experiments/real-project/jsonchars.zcr -o /tmp/zjq-default
+./bin/zincar build experiments/real-project/zjq.zcr --raw --opt \
+    --module-source experiments/real-project/jsonparse.zcr \
+    --module-source experiments/real-project/jsonchars.zcr -o /tmp/zjq-opt
 python3 -I -B bench/zjq_runtime.py /tmp/zjq-default /tmp/zjq-opt --pairs 60
 ```
 

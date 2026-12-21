@@ -13,7 +13,8 @@
 # `zincar test` executes tests/runner.zcr, which owns the suite list and the job pool.
 #
 # With file omitted, search upward for zincar.pkg (entry = ...), then src/main.zcr.
-# The manifest is line-based and recognizes exactly five keys: name / entry / opt / target / out.
+# The manifest is line-based and recognizes name / entry / opt / target / out plus
+# repeated module = PATH entries for explicitly listed local module sources.
 
 import hashlib
 import os
@@ -257,7 +258,8 @@ class Tools:
         if not os.path.exists(self.asm):
             return True
         for p in ("compiler/as.zcr", "compiler/as_arm64.zcr", "compiler/a64_codec.zcr",
-                  "compiler/as_branch.zcr",
+                  "compiler/as_branch.zcr", "compiler/as_span.zcr", "compiler/as_symbol_sizes.zcr",
+                  "compiler/as.modules",
                   "compiler/stack.zcr", "compiler/limits.zcr", "lib/sha256.zcr"):
             if os.path.getmtime(os.path.join(ROOT, p)) > os.path.getmtime(self.asm):
                 return True
@@ -430,10 +432,11 @@ class Tools:
 
     def build_asm(self, compiler, assembler, label):
         """Compile compiler/as.zcr with <compiler>, assemble with <assembler>."""
+        module_args = self.live_as_args()
         cas = os.path.join(CACHE, "tmp.%d.asm.cas" % os.getpid())
         with open(cas, "wb") as fh:
             rc = run([compiler, os.path.join(ROOT, "compiler/as.zcr"), "--opt",
-                      "--target=" + self.target] + self.tool_stack_args(compiler), stdout=fh)
+                      "--target=" + self.target] + self.tool_stack_args(compiler) + module_args, stdout=fh)
         ok = rc == 0 and self.assemble_by(assembler, cas, self.asm) == 0
         try:
             os.unlink(cas)
@@ -446,6 +449,9 @@ class Tools:
 
     def live_main_args(self):
         return tool_policy()["live_main_module_args"](absolute=True)
+
+    def live_as_args(self):
+        return tool_policy()["live_as_module_args"](absolute=True)
 
     def live_main_marker(self, module_args):
         h = hashlib.sha256()
@@ -485,7 +491,8 @@ class Tools:
                  os.path.join(d, "zincar-as")),
                 ("compiler/asmprint.zcr", os.path.join(d, "zincar-be"),
                  os.path.join(d, "zincar-as"))):
-            module_args = self.live_main_args() if src == "compiler/main.zcr" else []
+            module_args = (self.live_as_args() if src == "compiler/as.zcr" else
+                           self.live_main_args() if src in ("compiler/main.zcr", "compiler/asmprint.zcr") else [])
             cas = os.path.join(CACHE, "tmp.%d.test.cas" % os.getpid())
             with open(cas, "wb") as fh:
                 rc = run([compiler, os.path.join(ROOT, src),
@@ -712,7 +719,8 @@ def manifest_path():
 
 
 def manifest_load(path):
-    mf = {"entry": None, "name": None, "opt": None, "target": None, "out": None}
+    mf = {"entry": None, "name": None, "opt": None, "target": None, "out": None,
+          "modules": []}
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
             line = line.rstrip("\n")
@@ -721,7 +729,10 @@ def manifest_load(path):
             k, v = line.split("=", 1)
             k = k.strip()
             v = v.strip().strip('"')
-            if k in mf:
+            if k == "module":
+                if v:
+                    mf["modules"].append(v)
+            elif k in mf:
                 mf[k] = v
     return mf
 
@@ -1196,9 +1207,8 @@ def main(argv):
     if native_run and cmd != "run":
         sys.stderr.write("zincar: --native requires the run command\n")
         sys.exit(2)
-    if module_sources and (cmd not in ("build", "check") or not src
-                           or backend != "native" or target == "windows-aarch64"):
-        sys.stderr.write("zincar: --module-source requires native build or check of an explicit entry (not Windows ARM64)\n")
+    if module_sources and (cmd not in ("build", "check", "emit-c-abi") and not (cmd == "run" and native_run)):
+        sys.stderr.write("zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)\n")
         sys.exit(2)
     explicit_src = bool(src)
     if cmd == "run" and not native_run:
@@ -1220,11 +1230,20 @@ def main(argv):
             src = os.path.join(os.path.dirname(mf), m["entry"])
         if not out and m["out"]:
             out = m["out"]
+        base = os.path.dirname(os.path.abspath(mf))
+        for module in m["modules"]:
+            flag = "--module-source=" + os.path.join(base, module)
+            if flag not in module_sources:
+                module_sources.append(flag)
 
     if not src and os.path.isfile("src/main.zcr"):
         src = "src/main.zcr"
     if not src:
         usage()
+    if module_sources and (cmd not in ("build", "check", "emit-c-abi") and not (cmd == "run" and native_run)
+                           or not src or target == "windows-aarch64"):
+        sys.stderr.write("zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)\n")
+        sys.exit(2)
 
     if not target:
         target = "linux-x86_64" if cmd == "emit-c-abi" else host_target()
@@ -1262,7 +1281,7 @@ def main(argv):
         tools.ensure_tools()
         mode = "--emit=llvm" if backend == "llvm" else (
             "--emit=coff-asm" if target == "windows-x86_64" else "--emit=elf-asm" if target == "linux-x86_64" else "--emit=asm")
-        flags = (["--opt"] if opt else []) + (["--safe"] if safe else [])
+        flags = list(module_sources) + (["--opt"] if opt else []) + (["--safe"] if safe else [])
         sys.exit(run([tools.c1, src, "--target=" + target, mode, "--c-abi", source_cwd, stdlib_arg()] + flags))
 
     if cmd == "emit-macho-asm" and (target != "macos-aarch64" or backend != "native"):

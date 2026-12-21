@@ -157,7 +157,9 @@ def exercise(compiler, root, target, *, env=None, workers=1):
         # The raw loader finds relative imports using forward slashes. The
         # installed CLI normalizes paths, but this direct IR invocation does not.
         command = [compiler, src.as_posix(), "--safe", "--emit=ir", "--target=" + target,
-                   "--stdlib-root=" + (root / "lib").as_posix()]
+                   "--stdlib-root=" + (root / "lib").as_posix(),
+                   "--source-cwd=" + str(root.resolve()),
+                   "--module-source=lib/line_reader.zcr"]
         p = subprocess.run(command, cwd=root, env=env, capture_output=True, timeout=90)
         if p.returncode or p.stderr:
             raise AssertionError((command, p.returncode, p.stderr))

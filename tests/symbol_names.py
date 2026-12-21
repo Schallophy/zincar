@@ -16,7 +16,7 @@ def run(*args, status=0):
 
 def source():
     groups = 44
-    lines = ['import "std:args";']
+    lines = ['use std.args']
     for group in range(groups):
         lines.append(f"fn select{group}(x: i64) str {{")
         for case in range(50):

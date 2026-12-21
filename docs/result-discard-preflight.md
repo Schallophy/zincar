@@ -1,7 +1,7 @@
 # Result discard migration preflight
 
 Checked at baseline `d0eb802`. Safe mode accepts a bare call returning
-`std:result.Result<i64,i64>`, including when its result is `Err`. This is not
+`std.result.Result<i64,i64>`, including when its result is `Err`. This is not
 error propagation. An incomplete match is already rejected; an exhaustive
 match with visibly empty arms is the explicit no-op available today:
 
@@ -20,9 +20,9 @@ Do not weaken this restriction in a scalar-result improvement.
 
 ## First-party compatibility sample
 
-`git grep -l -E 'import "std:result"|import .*lib/result\.zcr' -- '*.zcr'`
-listed ten direct importers at the baseline: two examples, seven fixtures,
-and one experiment. Review of direct calls in that sample found propagation
+The baseline survey grep for legacy `std:result` and relative result imports
+found ten direct importers: two examples, seven fixtures, and one experiment
+(now migrated to `use std.result` or `use result`). Review of direct calls in that sample found propagation
 with `?`, return forwarding, and exhaustive matches, not a bare discarded
 standard Result. This is not a whole-program result-flow analysis: indirect
 imports, nested generics and external projects need separate review. Bare

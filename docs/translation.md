@@ -829,7 +829,7 @@ in to presentation changes. To materialize current presentation syntax,
 build the Zincar renderer once and run the composed translation pipeline:
 
 ```sh
-zincar build tools/render-source.zcr --safe --opt -o .build/translate/render-source
+zincar build tools/render-source.zcr --safe --opt --module-source lib/line_reader.zcr -o .build/translate/render-source
 translate/materialize.sh result.zcr input.c --entry main --module translated
 ```
 

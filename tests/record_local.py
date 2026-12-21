@@ -28,18 +28,18 @@ def check():
             run(CLI, "build", ROOT / "tests/fixtures/record-fn.zcr", "--target=" + target, "--safe", "-o", work / (target + "-fn"))
             run(CLI, "build", ROOT / "tests/fixtures/record-nested.zcr", "--target=" + target, "--safe", "-o", work / (target + "-nested"))
         module = work / "model.zcr"
-        exported = 'module model; pub struct Row { n:i64 } pub fn update(r:self::Row) self::Row { return self::Row { n:r.n+2 }; }'
+        exported = 'module model;\npub struct Row { n:i64 } pub fn update(r:self::Row) self::Row { return self::Row { n:r.n+2 }; }'
         module.write_text(exported)
-        client = write(work, "client", 'import "model.zcr";\nfn main() i64 { return model::update(model::Row { n:40 }).n; }')
-        run(CLI, "build", client, "--safe", "-o", work / "module-exe")
+        client = write(work, "client", 'use model\nfn main() i64 { return model::update(model::Row { n:40 }).n; }')
+        run(CLI, "build", client, "--module-source", str(module), "--safe", "-o", work / "module-exe")
         run(work / "module-exe", code=42)
-        module.write_text('module model; struct Hidden { n:i64 } pub struct Outer { h:self::Hidden }')
-        client.write_text('import "model.zcr";\nfn main() i64 { return 42; }')
-        assert "public record field cannot expose a private record" in run(CLI, "check", client, "--safe", code=1).stderr
+        module.write_text('module model;\nstruct Hidden { n:i64 } pub struct Outer { h:self::Hidden }')
+        client.write_text('use model\nfn main() i64 { return 42; }')
+        assert "public record field cannot expose a private record" in run(CLI, "check", client, "--module-source", str(module), "--safe", code=1).stderr
 
         module.write_text(exported.replace("pub struct", "struct"))
-        client.write_text('import "model.zcr";\nfn main() i64 { return 42; }')
-        assert "public signature cannot expose a private record" in run(CLI, "check", client, "--safe", code=1).stderr
+        client.write_text('use model\nfn main() i64 { return 42; }')
+        assert "public signature cannot expose a private record" in run(CLI, "check", client, "--module-source", str(module), "--safe", code=1).stderr
 
         cabi = write(work, "cabi", ROW + 'export "C" fn bridge(r:Row) i64 { return r.tag; }')
         assert "C ABI does not accept record values" in run(CLI, "emit-c-abi", cabi, code=1).stderr

@@ -13,7 +13,7 @@ is not a single-binary distribution and makes no changes to the user's PATH.
 Use one host-native Zincar command to dispatch `build` to callable current
 compiler and assembler entry points. Do not shell out to the Python
 launcher or to separate compiler/assembler files. Give the compiler a
-read-only embedded provider for `std:` imports, preserving ordinary
+read-only embedded provider for `std.` imports, preserving ordinary
 filesystem resolution for application modules. Keep the tested source
 bootstrap and existing source launcher intact. This is smaller and easier
 to verify than attempting to replace bootstrap, CI and JIT packaging in
@@ -23,7 +23,7 @@ Release proof: copy only the candidate executable into a clean user bin
 directory. Invoke it by name on PATH from a different empty working
 directory, with no checkout, installed helper binaries, Python or Clang
 in PATH. Compile and execute both a trivial program and one using
-`std:io` plus a local source module. Exit status/stdout must match the
+`std.io` plus a local source module. Exit status/stdout must match the
 existing native driver; the only files created must be explicitly
 requested outputs. Examine OS dependencies; ordinary platform libraries
 are fine, but a required separately installed launcher or resource
@@ -48,6 +48,10 @@ it from a checkout with the existing toolchain:
 ./bin/zincar build tools/native_driver.zcr --raw --stack=1024MiB \
     --module-source compiler/stack_model.zcr \
     --module-source compiler/stack.zcr \
+    --module-source compiler/as_arm64.zcr \
+    --module-source compiler/as_span.zcr \
+    --module-source compiler/as_symbol_sizes.zcr \
+    --module-source compiler/as_branch.zcr \
     -o .build/zincar-native
 ```
 
@@ -65,7 +69,7 @@ is stateless: it creates no `.mkexe` or temporary sidecar files.
 `./bin/zincar test native_driver` builds the candidate, copies only the
 executable into a clean bin directory, invokes it by name from an empty
 working directory with only that bin directory in PATH, and checks the
-trivial and `std.io` + local-module programs, exit/stdout, directory
+trivial and `std.io`/`std.time` + local-module programs, exit/stdout, directory
 contents, and static ELF dependencies. The Python launcher, source
 bootstrap, anchors and `seed/` remain the cold-recovery path; `run`/JIT
 behind this image and Windows/macOS packaging remain future work.

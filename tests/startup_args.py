@@ -65,13 +65,13 @@ def main(with_llvm, llvm_only):
                 signature = "hp, sp" if legacy else ""
                 raw_check = "unsafe { if (get64(sp) != 2501) { return 5; } }\n" if legacy else ""
                 large.write_text(
-                    'import "std:args";\n'
+                    'use std.args\n'
                     f'fn main({signature}) i64 {{\n{raw_check}{body}return 42;\n}}\n'
                 )
                 run([CLI, "build", large, "-o", app, "--safe", *flags], work)
                 run([app, *(["a"] * 2499), "last"], work, 42)
         negative = work / "negative.zcr"
-        negative.write_text('import "std:args";\nfn main() i64 { return len(args::get(12345, 0)); }\n')
+        negative.write_text('use std.args\nfn main() i64 { return len(args::get(12345, 0)); }\n')
         error = run([CLI, "build", negative, "-o", app, "--safe"], work, 1)
         assert b"requires 1 arguments" in error.stderr
         negative.write_text('fn main() i64 { return __zcr_args_snapshot(); }\n')

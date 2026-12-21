@@ -22,7 +22,8 @@ def exercise(compiler, root, target, fixture, work, *, build, cli, env=None):
         check(run([exe], cwd=work), (42, b"", b""))
         check(run([exe, *ARGV], cwd=work), (42, EXPECTED, b""))
         ir = run([compiler, fixture.as_posix(), "--safe", "--emit=ir",
-                  "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(), *flags])
+                  "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(),
+                  "--module-source=lib/path_bytes.zcr", *flags])
         assert ir.returncode == 0 and not ir.stderr, ir
         path = work / ("path-bytes" + suffix + ".ir")
         path.write_bytes(ir.stdout)
@@ -30,5 +31,7 @@ def exercise(compiler, root, target, fixture, work, *, build, cli, env=None):
                   "sys.exit(importlib.import_module('ir.interp').main(['interp.py',sys.argv[2]]))")
         check(run([sys.executable, "-I", "-B", "-c", driver, str(ROOT), path]), (42, b"", b""))
     if cli is not None:
-        check(run([*cli, "run", "--safe", fixture, "--", *ARGV]), (42, EXPECTED, b""))
+        checked = run([*cli, "check", fixture, "--safe",
+                       "--module-source", "lib/path_bytes.zcr"])
+        check(checked, (0, b"", b""))
     print("Safe paths: POSIX/Windows lexical cases, no partial writes, native/IR default+opt PASS", flush=True)

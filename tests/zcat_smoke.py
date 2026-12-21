@@ -41,7 +41,8 @@ if __name__ == "__main__":
         else:
             cli = ["./bin/zincar"]
         subprocess.run(
-            [*cli, "build", "examples/zcat.zcr", "-o", str(binary), "--safe"],
+            [*cli, "build", "examples/zcat.zcr", "-o", str(binary), "--safe",
+             "--module-source", "lib/stream.zcr"],
             cwd=ROOT, check=True,
         )
         exercise(binary, work)

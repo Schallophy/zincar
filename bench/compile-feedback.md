@@ -19,24 +19,29 @@ python3 -I -B bench/compile_feedback.py --runs 7 --cold-runs 1
 | Row | Input | Expected behavior now | Expected invalidation with future independent module compilation |
 | --- | --- | --- | --- |
 | Cold tools + clean output (optional) | Committed compiler source snapshot with no local tool cache | Build the tools and executable | No prior build products to reuse |
-| Clean output, tools ready | Fresh output path, already prepared tools | Produce the executable and its cache record | Compile the fixture and link it |
-| Warm, no edit | Same sources and output as clean build | Reuse the whole executable; inode, mtime, bytes and cache record unchanged | Reuse the whole executable |
+| Clean output, tools ready | Fresh output path, already prepared tools | Compile the fixture and link the executable | Compile the fixture and link it |
+| Warm, no edit | Same sources and output as clean build | Rebuild the executable without a cache record; executable bytes unchanged | Reuse the whole executable |
 | Private body edit | Leaf helper changes from 10 to 11, same size and timestamp, public signature unchanged | Rebuild the executable; exit status changes from 42 to 43 | Leaf must rebuild; a dependent may reuse type checking if its imported interface is unchanged. Relink; invalidate dependent code if it inlined the changed body |
 | Public signature edit | Leaf export changes result from `i64` to `i32`; existing use is still type-correct | Rebuild the executable even though it still exits 42 | Recheck users of the changed interface; invalidate dependent code where type or ABI assumptions change |
 | Public generic body edit | Export still has the same signature, but selects the other argument | Rebuild the executable; exit status changes from 42 to 43 | Invalidate the affected consumer instantiation (and any dependents of its generated code). Signature alone cannot be the cache identity |
 
 All edits preserve source mtime and only one transitive source file changes.
-The private edit also preserves file size. The script asserts executable and
-cache-record replacement on each edit, checks exit status and no unexpected
-output, then restores the source, rebuilds and compares baseline executable
-bytes exactly. Outside timing, it also makes an incompatible public arity
-change: the compiler must diagnose the stale call, leave the previously
-usable executable and cache record intact, and return failure.
+The private edit also preserves file size. The script asserts executable
+replacement on each edit, checks exit status and no unexpected output, then
+restores the source, rebuilds and compares baseline executable bytes exactly.
+Outside timing, it also makes an incompatible public arity change: the
+compiler must diagnose the stale call, leave the previously usable executable
+intact, and return failure.
 
-**The current cache is for the whole executable.** These checks show that a
-no-change build reuses it and that edited dependencies invalidate it. They
-do not measure or imply reuse of parsed modules, type checks, or generated
-objects. The future-invalidation column specifies requirements, not results.
+**Explicit module sources bypass the whole-executable cache.** The fixture
+lists `bridge.zcr` and `kernel.zcr` with `--module-source` so named `use`
+directives resolve without filesystem lookup; that route rebuilds on every
+invocation and publishes no cache record. These checks therefore measure
+explicit-module rebuild behavior: no-change builds reproduce identical bytes,
+edited dependencies replace the executable, and failed builds preserve the
+previous output. They do not measure or imply reuse of parsed modules, type
+checks, generated objects, or whole-executable cache hits. The
+future-invalidation column specifies requirements, not results.
 
 Reports show sample count, median and range. Filesystem setup, tool warm-up,
 program execution, byte comparison, and restoration are excluded. Cold

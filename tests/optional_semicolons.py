@@ -17,7 +17,7 @@ def check(base):
         '    return a +\n        b\n}\n', encoding="utf-8"
     )
     src.write_bytes(
-        b'import "arith.zcr" // import boundary\r\n'
+        b'use arith // use boundary\r\n'
         b'const seed = 38\r\n'
         b'fn noop() {\r\n    return\r\n}\r\n'
         b'fn main() i64 {\r\n'
@@ -32,7 +32,8 @@ def check(base):
     old.write_text('fn main() i64 {\n    return\n        42;\n}\n', encoding="utf-8")
     exe = base / ("example.exe" if os.name == "nt" else "example")
     for source, flags in ((src, []), (src, ["--opt"]), (old, [])):
-        subprocess.run([*DRIVER, "build", str(source), "--safe", *flags, "-o", str(exe)],
+        subprocess.run([*DRIVER, "build", str(source), "--safe", *flags,
+                        "--module-source", str(helper), "-o", str(exe)],
                        cwd=ROOT, check=True, timeout=120)
         p = subprocess.run([exe], cwd=base, capture_output=True, timeout=20)
         assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p

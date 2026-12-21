@@ -116,8 +116,8 @@ def check_native():
             got = subprocess.run([exe, a, b], capture_output=True)
             assert (got.returncode, got.stdout, got.stderr) == (42, b"D", b""), got
         stress = work / "reuse.zcr"
-        stress.write_text('''import "std:args";
-import "std:result";
+        stress.write_text('''use std.args
+use std.result
 fn probe(path:str) i64 {
     let file = file_open_read(path);
     return file_status(file);
@@ -172,8 +172,8 @@ fn main() i64 {
 def exercise(compiler, root, target, *, env=None):
     with TemporaryDirectory(prefix="owned-file-", dir=root) as d:
         fixture = Path(d) / "fixture.zcr"
-        fixture.write_text('''import "std:result";
-import "std:io";
+        fixture.write_text('''use std.result
+use std.io
 fn mark() i64 { return io::write_text(io::STDOUT, "D"); }
 fn early() result::Result<i64,i64> {
     let one = file_open_read("one");
@@ -253,7 +253,7 @@ fn main() i64 {
             ("result::Result<i64,i64>", 'let f = file_open_read("f")?; let status: i32 = file_status(f)?;', "annotation must be i64"),
         ):
             end = "return 0;" if signature == "i64" else "return " + signature + ".Ok(0);"
-            fixture.write_text('import "std:result";\nfn f() ' + signature + " { " + tail + " " +
+            fixture.write_text('use std.result\nfn f() ' + signature + " { " + tail + " " +
                                end + " }\nfn main() i64 { return 0; }", encoding="ascii")
             got = subprocess.run([*command, "--safe"], cwd=root, env=env,
                                  capture_output=True, text=True, timeout=60)

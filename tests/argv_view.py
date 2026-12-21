@@ -2,8 +2,8 @@
 from pathlib import Path
 import subprocess
 import sys
-SOURCE = """import "std:args";
-import "std:io";
+SOURCE = """use std.args
+use std.io
 
 fn find(needle: scoped []u8) i64 {
     let text: []u8 = "A\u8bcd😀Z";

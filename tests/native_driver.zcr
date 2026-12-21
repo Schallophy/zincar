@@ -171,15 +171,19 @@ fn main(hp, sp) i64 {
     tst_path(driver_bin, scratch, "native.driver");
 
     tst_out("[1/8] build the single native driver from current sources\n");
-    let cc = alloc(12 * 8);
+    let cc = alloc(16 * 8);
     put64(cc + 0, z1);
     put64(cc + 8, "tools/native_driver.zcr");
     put64(cc + 16, "--target=linux-x86_64");
     put64(cc + 24, "--stack=1024MiB");
     put64(cc + 32, "--module-source=compiler/stack_model.zcr");
     put64(cc + 40, "--module-source=compiler/stack.zcr");
-    put64(cc + 48, "--emit=elf-asm");
-    put64(cc + 56, 0);
+    put64(cc + 48, "--module-source=compiler/as_arm64.zcr");
+    put64(cc + 56, "--module-source=compiler/as_span.zcr");
+    put64(cc + 64, "--module-source=compiler/as_symbol_sizes.zcr");
+    put64(cc + 72, "--module-source=compiler/as_branch.zcr");
+    put64(cc + 80, "--emit=elf-asm");
+    put64(cc + 88, 0);
     let cc_code = tst_output(cc, env, driver_s);
     if (cc_code == 0) { tst_ok(st, "compiler emits standard Linux assembly"); }
     else { tst_bad(st, "compiler failed to build tools/native_driver.zcr"); }
@@ -368,6 +372,21 @@ fn main(hp, sp) i64 {
     sys_unlink(f_fstr);
     if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "f-string test leaves exact directory contents"); }
     else { tst_bad(st, "f-string test left unexpected files"); }
+
+    let f_time = alloc(1024);
+    let exe_time = alloc(1024);
+    tst_path(f_time, work, "timeapp.zcr");
+    tst_path(exe_time, work, "timeapp");
+    tst_write_str(f_time, "use std.time\nfn main() i64 {\n    if (time::monotonic_ns() < 0) { return 1; }\n    return 42;\n}\n", env);
+    let r10 = nd_run_shell("exec zincar build timeapp.zcr -o timeapp", work, clean_env, out, ND_OUT_CAP - 1);
+    let rr10 = nd_run_program(exe_time, work, clean_env, out, ND_OUT_CAP - 1);
+    if (tst_code(r10) == 0 && tst_len(r10) == 0 && tst_code(rr10) == 42 && tst_len(rr10) == 0) {
+        tst_ok(st, "std.time embedded providers build and run");
+    } else { tst_bad(st, "std.time embedded provider proof failed"); }
+    sys_unlink(exe_time);
+    sys_unlink(f_time);
+    if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "std.time test leaves exact directory contents"); }
+    else { tst_bad(st, "std.time test left unexpected files"); }
 
     return tst_summary(st, "NATIVE DRIVER");
 }

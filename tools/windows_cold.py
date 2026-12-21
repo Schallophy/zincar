@@ -170,18 +170,24 @@ def verify_public_stack(root):
     print("WINDOWS-STACK-CLI PASS: 48 MiB report, 32 MiB rejection, unchanged executable", flush=True)
 
 
-def run_native_suite(root, module_args):
-    # Use the already-validated source registry from this native build, not a
+def run_native_suite(root, module_args, as_module_args):
+    # Use the already-validated source registries from this native build, not a
     # second manifest parser launched through cmd.exe's FOR /F subprocess.
     prefix = "--module-source="
-    if any(not re.fullmatch(r"--module-source=compiler/[a-z0-9_]+\.zcr", option) for option in module_args):
+    if any(not re.fullmatch(r"--module-source=compiler/[a-z0-9_]+\.zcr", option)
+           for option in (*module_args, *as_module_args)):
         raise ValueError("invalid live compiler module argument for Windows native tests")
-    cli_args = " ".join("--module-source " + option[len(prefix):] for option in module_args)
-    raw_args = " ".join(module_args)
-    if not raw_args or len(cli_args) > 8000 or len(raw_args) > 8000:
+    main_cli = " ".join("--module-source " + option[len(prefix):] for option in module_args)
+    main_raw = " ".join(module_args)
+    as_cli = " ".join("--module-source " + option[len(prefix):] for option in as_module_args)
+    as_raw = " ".join(as_module_args)
+    if (not main_raw or not as_raw or len(main_cli) > 8000 or len(main_raw) > 8000
+            or len(as_cli) > 8000 or len(as_raw) > 8000):
         raise ValueError("live compiler module arguments exceed the Windows test command budget")
-    env = {**os.environ, "ZINCAR_TEST_LIVE_CLI_MODULES": cli_args,
-           "ZINCAR_TEST_LIVE_RAW_MODULES": raw_args}
+    env = {**os.environ, "ZINCAR_TEST_LIVE_CLI_MODULES": main_cli,
+           "ZINCAR_TEST_LIVE_RAW_MODULES": main_raw,
+           "ZINCAR_TEST_LIVE_AS_CLI_MODULES": as_cli,
+           "ZINCAR_TEST_LIVE_AS_RAW_MODULES": as_raw}
     subprocess.run([env["COMSPEC"], "/d", "/c", r"tests\windows-native.cmd",
                     "--validated-live-modules"], cwd=root, env=env, check=True)
 
@@ -196,7 +202,8 @@ def native(pair, previous_wrapped):
         report(ROOT / dest)
 
     flags = tool_stack_args(pair[0], NATIVE, wrapped=previous_wrapped, live=True)
-    build("compiler/as.zcr", "bin/zincar-as.exe", *flags)
+    as_modules = TOOL_POLICY["live_as_module_args"]()
+    build("compiler/as.zcr", "bin/zincar-as.exe", *flags, *as_modules)
     assembler = ROOT / "bin/zincar-as.exe"
     # Keep the same ladder as native_stage: only the first live assembler
     # depends on the frozen assembler's input capacity. Before using it for
@@ -227,7 +234,7 @@ def native(pair, previous_wrapped):
     for path in (ROOT / "bin/zincar.cmd", tests / "windows-native.cmd"):
         path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
 
-    run_native_suite(ROOT, live_modules)
+    run_native_suite(ROOT, live_modules, as_modules)
     verify_public_stack(ROOT)
     for first, result in ((pair[0], "c2.exe"), (pair[0], "c3.exe"), (pair[1], "a2.exe"),
                           (ROOT / "hello.exe", "again.exe"), (tests / "hello.out", "again.out")):

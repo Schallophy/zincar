@@ -1,6 +1,7 @@
 """Fast unit checks for the developer report driver; no compiler setup."""
 from pathlib import Path
 import runpy
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -16,10 +17,15 @@ class BaselineUnit(unittest.TestCase):
             path = Path(temp) / "input"
             runner = BENCH["prepare_input"]
 
-            def payload(argv, *, stdout, **kwargs):
-                self.assertEqual(argv[-5:], ["run", Path("bench/developer_input.zcr"),
-                                              "--", str(len(data)), "10000000000000000"])
+            def payload(argv, *, stdout=None, **kwargs):
+                if len(argv) > 1 and argv[1] == "build":
+                    self.assertEqual(argv[2:5], [Path("bench/developer_input.zcr"),
+                                                 "--safe", "--module-source"])
+                    self.assertEqual(argv[5], "lib/decimal.zcr")
+                    return subprocess.CompletedProcess(argv, 0)
+                self.assertEqual(argv[1:3], [str(len(data)), "10000000000000000"])
                 stdout.write(data)
+                return subprocess.CompletedProcess(argv, 0)
 
             with patch("subprocess.run", side_effect=payload):
                 actual, expected = runner(path, len(data), -(2**64), Path(temp), timeout=5)
