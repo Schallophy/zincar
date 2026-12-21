@@ -4,8 +4,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = '''import "std:args";
-import "std:io";
+SOURCE = '''use std.args
+use std.io
 
 fn size(bytes: scoped []u8) i64 { return len(bytes); }
 fn byte(bytes: scoped []u8) i64 { return bytes[0]; }
@@ -144,11 +144,11 @@ def exercise(compiler, root, target, work, *, build, cli, env=None):
     assert unchecked.returncode == 1 and b"requires checked safe code" in unchecked.stderr, unchecked
 
     fake = work / "not-standard.zcr"
-    fake.write_text('module args; pub fn get(i:i64) str { unsafe { let bad: str=1; return bad; } }',
+    fake.write_text('module args;\npub fn get(i:i64) str { unsafe { let bad: str=1; return bad; } }',
                     encoding="ascii")
-    source.write_text('import "not-standard.zcr";\n' + SIZE + MAIN +
+    source.write_text('use args\n' + SIZE + MAIN +
                       'let s=args::get(1); return size(str_view(s)); }', encoding="ascii")
-    got = run([compiler, arg, *flags])
+    got = run([compiler, arg, *flags, "--module-source=" + fake.as_posix()])
     assert got.returncode == 1 and not got.stdout and b"requires proven" in got.stderr, got
     source.write_text('extern "C" fn foreign() i64;\n'
                       'fn opaque() str { unsafe { let s: str = foreign(); return s; } }\n' +

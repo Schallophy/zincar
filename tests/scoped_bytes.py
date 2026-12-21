@@ -76,7 +76,7 @@ def reject(work):
 
 
 CLEANUP = r'''
-import "std:result";
+use std.result
 
 var trace:i64 = 0;
 fn record(v:i64) i64 { trace = trace + v; return 0; }

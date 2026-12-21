@@ -117,7 +117,7 @@ JIT_CONTRACT = runpy.run_path(str(ROOT / "tests/jit_contract.py"))
 ARGS_SCRIPT = JIT_CONTRACT["ARGS_SCRIPT"]
 
 
-WRITE_SCRIPT = """import "std:args";
+WRITE_SCRIPT = """use std.args
 fn main() i64 {
     if (args::count() < 2) { return 2; }
     let p = args::get(1);
@@ -368,7 +368,7 @@ def test_functions_branches_strings(work, installed):
 def test_safe_option(work, installed):
     cli = installed / "bin/zincar"
     src = write_script(work / "safe.zcr",
-                       'import "std:io";\nfn main() i64 {\n'
+                       'use std.io\nfn main() i64 {\n'
                        '    return io::write_line(io::STDOUT, "safe");\n}\n')
     jit = run_default(cli, src, flags=("--safe",), cwd=work, timeout=30)
     native = run_native_option(cli, src, flags=("--safe",), cwd=work, timeout=120)

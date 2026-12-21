@@ -83,12 +83,21 @@ fn arm_uname(flag, out, env) i64 {
 }
 
 fn arm_compile(z1, zas, src, tflag, flag, cas, out, env, buf, cap) i64 {
-    let av = alloc(5 * 8);
+    let av = alloc((5 + LIVE_MAIN_MODULE_MAX) * 8);
     put64(av + 0, z1);
     put64(av + 8, src);
     put64(av + 16, tflag);
-    put64(av + 24, flag);
-    put64(av + 32, 0);
+    var next = 3;
+    if (flag != 0) {
+        put64(av + 24, flag);
+        next = 4;
+    }
+    if (zcr_strcmp(src, "compiler/as.zcr") == 0) {
+        let module_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+        if (live_as_modules(av, next, module_flags) == 0) { return 0; }
+    } else {
+        put64(av + next * 8, 0);
+    }
     var r = tst_capture(av, env, buf, cap);
     if (tst_code(r) != 0) { return 0; }
     if (tst_write_n(cas, buf, tst_len(r), env) != 0) { return 0; }

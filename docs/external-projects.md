@@ -25,21 +25,34 @@ mkdir -p src
 ```
 
 These commands assume there are no existing `lib` and `rt` entries; do not
-replace your own directories. Use repository-relative imports for your own
-modules; for example, `import "count.zcr";` from `src/main.zcr` addresses
-`src/count.zcr`, which needs a matching module declaration. Include the
-Zincar library from source with a relative directive such as
-`include "../lib/sliceio.zcr";`. The
-[module specification](../spec/v0.md#324-modules) describes visibility and
-name resolution.
+replace your own directories. Name local modules with `use` in source, for
+example `use count` from `src/main.zcr` for a `src/count.zcr` that declares
+`module count`. Bare `use` does not search the filesystem: list the source
+explicitly with `--module-source src/count.zcr`, or declare repeated
+`module = src/count.zcr` lines in `zincar.pkg`. Include the Zincar library
+from source with a relative directive such as `include "../lib/sliceio.zcr";`.
+The [module specification](../spec/v0.md#324-modules) describes visibility,
+name resolution and explicit source registration.
 
-With `entry = src/main.zcr` in the root's `zincar.pkg`:
+For example, with `src/count.zcr` declaring `module count`, `src/main.zcr`
+starting with `use count`, and a root `zincar.pkg` containing:
+
+```ini
+entry = src/main.zcr
+module = src/count.zcr
+```
+
+run:
 
 ```sh
 "$ZINCAR/bin/zincar" check --safe
 "$ZINCAR/bin/zincar" build --safe -o myapp
 "$ZINCAR/bin/zincar" run --native --safe -- arg1  # legacy project manifest build+run
 ```
+
+Without a manifest, pass `--module-source src/count.zcr` on each build or
+check command. Explicit module-source builds bypass the executable cache
+and rebuild each time.
 
 Run the built executable directly in your application's test script and check
 its stdout, stderr, and exit status. `zincar test` runs **Zincar's own**
@@ -82,25 +95,24 @@ with the build stopped if you need one coherent source revision.
 
 ### Standard-library modules
 
-`use std.option;`, `use std.result;`, `use std.io;`, `use std.args;`,
-`use std.lock;`, `use std.time;` and `use std.json;` select the
+`use std.option`, `use std.result`, `use std.io`, `use std.args`,
+`use std.lock`, `use std.time`, `use std.json`, `use std.process`,
+`use std.base64`, `use std.percent` and `use std.net` select the
 toolchain's standard library, not a search in the project or in the environment.
-The older quoted `import "std:io";` form remains compatible during migration,
-but new code and examples use `use std.io`. A quoted relative path such as
-`import "std.io";` still names a local file, not a standard module. The
-launchers take the root from the checkout or kit; direct `zincar1` callers must
-supply an absolute `--stdlib-root`. Option and Result carrier declarations are checked once, including when the
-same path was also imported ordinarily. A relative lookalike alone is only an ordinary nominal enum.
-A build graph containing a logical import bypasses POSIX artifact caching
-until the cache scanner shares this lookup. Other graphs retain caching.
-The installed Windows cache keys the configured absolute standard root
-and verifies content for every file in the framed consumed-source receipt,
-including resolved standard imports. No implicit imports are introduced. When targeting older releases
-that do not yet recognize `use std.io`, use their quoted spelling. The
-cross-revision developer benchmark intentionally keeps that spelling in its
-shared input fixtures, so the exact same workload builds on both revisions.
+The legacy quoted `import "std:io";` form remains temporarily compatible while
+the transition anchor still uses it, but live code and examples use `use std.io`.
+A quoted relative path such as `import "std.io";` still names a local file, not
+a standard module. The launchers take the root from the checkout or kit;
+direct `zincar1` callers must supply an absolute `--stdlib-root`. Option and
+Result carrier declarations are checked once, including when the same path was
+also imported ordinarily. A relative lookalike alone is only an ordinary
+nominal enum. A build graph containing a logical standard import or explicit
+module source bypasses POSIX artifact caching. The installed Windows cache
+keys the configured absolute standard root and verifies content for every file
+in the framed consumed-source receipt, including resolved standard imports. No
+implicit imports are introduced.
 
-Use `std:io` for a small checked, allocation-free stream interface:
+Use `std.io` for a small checked, allocation-free stream interface:
 
 ```zincar
 use std.io;

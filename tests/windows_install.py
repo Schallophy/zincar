@@ -325,21 +325,26 @@ class Publication(unittest.TestCase):
             for name in ("zjq.zcr", "zjsonlint.zcr", "jsonparse.zcr", "jsonchars.zcr"):
                 shutil.copyfile(ROOT / example / name, root / example / name)
             exe = root / "installed zjq.exe"
-            subprocess.run([*cmd, (example / "zjq.zcr").as_posix(), "--raw", "-o", exe.name],
+            zjq_modules = ("experiments/real-project/jsonparse.zcr",
+                           "experiments/real-project/jsonchars.zcr")
+            zjq_module_flags = [arg for module in zjq_modules
+                                for arg in ("--module-source", module)]
+            subprocess.run([*cmd, (example / "zjq.zcr").as_posix(), "--raw",
+                            *zjq_module_flags, "-o", exe.name],
                            cwd=root, env=env, check=True)
             smoke = runpy.run_path(str(ROOT / "tests/zjq_smoke.py"))
             smoke["exercise"](exe, root, root, "Windows source installation", env=env)
             lint = root / "installed zjsonlint.exe"
             smoke["assert_checked_build"](cmd, root, root, "Windows source installation", env=env)
             smoke["checked_build"](cmd, (example / "zjsonlint.zcr").as_posix(), lint.name, root,
-                                   env=env)
+                                   env=env, modules=zjq_modules)
             smoke["exercise_lint"](lint, root, root, "Windows source installation", env=env)
 
             # The installed cmd resolves logical imports from its kit,
             # even when the project path has spaces and an exclamation mark.
             std_src = root / "logical ! standard.zcr"
             std_src.write_text(
-                'import "std:option";\nimport "std:result";\n'
+                'use std.option\nuse std.result\n'
                 'fn main() i64 { if (option::is_some(option::some(42))) { return 42; } return 44; }\n',
                 encoding="ascii")
             std_out = root / "logical ! standard.exe"

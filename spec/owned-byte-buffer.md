@@ -153,7 +153,7 @@ returned, converted to an address (even in an unsafe block), or passed to
 an ordinary slice parameter, unsafe function, generic function, FFI, or delayed
 call. Returning copied bytes, lengths or address-free metadata is fine.
 
-`std:json` consumes these views in its parser, iteration and checked writer
+`std.json` consumes these views in its parser, iteration and checked writer
 paths. `json::Value` and the iterator contain offsets, not views: use those
 offsets only against the original input. The slice-returning `string_raw` and
 `number_raw` still require ordinary input slices. To consume a scoped range,

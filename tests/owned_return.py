@@ -9,8 +9,10 @@ FIXTURE = Path("tests/fixtures/owned-return.zcr")
 
 def exercise(compiler, root, target, work, *, build, env=None):
     def compile_ir(src, *flags):
+        extra = ["--module-source=lib/utf8.zcr"] if src == FIXTURE else []
         return subprocess.run([compiler, src.as_posix(), "--safe", "--emit=ir",
-                               "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(), *flags],
+                               "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(),
+                               *extra, *flags],
                               cwd=root, env=env, capture_output=True, timeout=90)
 
     def verify(command):

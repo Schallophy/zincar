@@ -35,13 +35,16 @@ def write(work, name, source):
     return path
 
 
-def positive(work, name, source):
+def positive(work, name, source, modules=()):
     path = write(work, name, source)
+    cli_flags = [arg for module in modules
+                 for arg in ("--module-source", str(module))]
+    ir_flags = ["--module-source=" + str(module) for module in modules]
     for options in ((), ("--safe",), ("--safe", "--opt")):
         exe = work / (name + "-" + str(len(options)))
-        run(CLI, "build", path, *options, "-o", exe)
+        run(CLI, "build", path, *options, *cli_flags, "-o", exe)
         assert not run(exe, code=42).stderr
-    ir = run(COMPILER, path, "--safe", "--emit=ir").stdout
+    ir = run(COMPILER, path, "--safe", "--emit=ir", *ir_flags).stdout
     irfile = work / (name + ".ir")
     irfile.write_text(ir, encoding="utf-8")
     assert run(work/"roundtrip", irfile).stdout == ir, name
@@ -247,13 +250,13 @@ fn main() i64 {
     write(work, "right", "module right;\npub " +
           FIRST_OR.lstrip().replace("return first;", "return fallback;"))
     both = positive(work, "modules", """
-import "left.zcr";
-import "right.zcr";
+use left
+use right
 fn main() i64 {
     let xs: [1]u8 = [40];
     return left::first_or(xs, 0) + right::first_or(xs, 2);
 }
-""".lstrip())
+""".lstrip(), (work / "left.zcr", work / "right.zcr"))
     assert "fn gen.mod.left.first_or.u8(" in both and "fn gen.mod.right.first_or.u8(" in both
 
     unit = write(work, "unused_equal", 'fn main() i64 { if ("same" == "same") { return 42; } return 1; }\n')
@@ -296,9 +299,10 @@ fn extra<T>(x:T) T { if ("temp" == "entry") { return x; } return x; }
         "pointers to type parameters are not supported")
     bad("generic_array", "fn latent<T>(x:T) T { let a:[1]T = []; return x; }\n"+MAIN,
         "fixed arrays cannot have a generic element type")
-    write(work, "private", "module private;\n" + FIRST_OR)
-    bad("private_import", 'import "private.zcr";\nfn main() { return private::first_or("*", 0); }',
-        "module symbol is private")
+    private = write(work, "private", "module private;\n" + FIRST_OR)
+    private_main = write(work, "private_import", 'use private\nfn main() { return private::first_or("*", 0); }')
+    assert "module symbol is private" in run(CLI, "check", private_main,
+                                             "--module-source", str(private), code=1).stderr
     bad("sign", FIRST_OR+"fn main() { let x:[1]i16=[]; let y:u16=0; return first_or(x,y); }",
         "conflicting T at argument 2: expected i16, got u16")
     bad("range", FIRST_OR+"fn main() { let x:[1]u8=[]; return first_or(x,256); }",

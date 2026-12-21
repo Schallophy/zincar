@@ -9,6 +9,7 @@
 
 include "lib/suite.zcr";
 include "lib/elf.zcr";
+include "lib/live_main.zcr";
 
 const OUT_CAP = 2097152;
 const GOLD_CAP = 2097152;
@@ -169,12 +170,21 @@ fn as_tool(st, tools, scratch, src, out, env, tflag) i64 {
     tst_path(zas, tools, "zincar-as");
     let cas = alloc(1024);
     tst_path(cas, scratch, "t.cas");
-    let av = alloc(5 * 8);
+    let av = alloc((5 + LIVE_MAIN_MODULE_MAX) * 8);
     put64(av + 0, z1);
     put64(av + 8, src);
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
-    put64(av + 32, 0);
+    let module_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+    if (zcr_strcmp(src, "compiler/as.zcr") == 0) {
+        if (live_as_modules(av, 4, module_flags) == 0) {
+            tst_bad(st, "invalid assembler module list");
+            return 0;
+        }
+    } else if (live_main_modules(av, 4, module_flags) == 0) {
+        tst_bad(st, "invalid compiler module list");
+        return 0;
+    }
     let buf = alloc(CAS_CAP);
     let r = tst_capture_all(av, env, buf, CAS_CAP - 1);
     if (tst_code(r) != 0) {
@@ -284,12 +294,16 @@ fn as_scale(st, live, be, zas, src, role, sample, golden, scratch, env, first, p
     tst_path(cas, scratch, "scale.cas");
     let exe = alloc(1024);
     tst_path(exe, scratch, "scale.bin");
-    let av = alloc(5 * 8);
+    let av = alloc((5 + LIVE_MAIN_MODULE_MAX) * 8);
     put64(av, live);
     put64(av + 8, src);
     put64(av + 16, "--target=linux-x86_64");
     put64(av + 24, "--emit=ir");
-    put64(av + 32, 0);
+    let module_flags = alloc(LIVE_MAIN_FLAGS_BYTES);
+    if (live_main_modules(av, 4, module_flags) == 0) {
+        tst_bad(st, "invalid compiler module list");
+        return 0;
+    }
     let input = tst_capture(av, env, first, CAS_CAP - 1);
     let ni = tst_len(input);
     if (tst_code(input) != 0 || ni <= 0 || ni >= CAS_CAP - 1 ||

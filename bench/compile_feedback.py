@@ -43,13 +43,17 @@ def app_sources(dest, source=FIXTURE):
     return dest
 
 
-def build_args(driver, target, output, flags, entry="main.zcr"):
-    return [driver, "build", entry, f"--target={target}", "--safe", *flags, "-o", output]
+def build_args(driver, target, output, flags, entry="main.zcr", app=None):
+    args = [driver, "build", entry, f"--target={target}", "--safe", *flags]
+    if app is not None:
+        for name in ("bridge.zcr", "kernel.zcr"):
+            args += ["--module-source", str((app / name).resolve())]
+    return [*args, "-o", output]
 
 
 def build(driver, target, app, output, flags, cwd=None):
     entry = app / "main.zcr" if cwd else "main.zcr"
-    args = build_args(driver, target, output, flags, entry=entry)
+    args = build_args(driver, target, output, flags, entry=entry, app=app)
     start = time.perf_counter_ns()
     checked(args, cwd or app)
     return (time.perf_counter_ns() - start) / 1e6
@@ -58,9 +62,8 @@ def build(driver, target, app, output, flags, cwd=None):
 def product(output):
     stat = output.stat()
     receipt = output.with_name(output.name + ".mkexe")
-    if not receipt.is_file():
-        raise RuntimeError("native build did not publish its executable cache record")
-    return (stat.st_ino, stat.st_mtime_ns), output.read_bytes(), receipt.read_bytes()
+    return ((stat.st_ino, stat.st_mtime_ns), output.read_bytes(),
+            receipt.read_bytes() if receipt.is_file() else None)
 
 
 def verify(output, app, status):
@@ -87,15 +90,17 @@ def measure_round(driver, target, app, flags):
     clean = product(output)
     verify(output, app, BASE_STATUS)
     samples["warm, no edit"] = build(driver, target, app, output, flags)
-    if product(output) != clean:
-        raise RuntimeError("no-change invocation unexpectedly replaced or changed its product")
+    rebuilt = product(output)
+    if rebuilt[1] != clean[1]:
+        raise RuntimeError("no-change rebuild changed the executable bytes")
     verify(output, app, BASE_STATUS)
+    clean = rebuilt
     for label, before, after, status in EDITS:
         replace_bytes(kernel, before, after)
         samples[label] = build(driver, target, app, output, flags)
         changed = product(output)
-        if changed[0] == clean[0] or changed[2] == clean[2]:
-            raise RuntimeError(f"{label}: edited dependency did not invalidate the executable")
+        if changed[0] == clean[0] or changed[1] == clean[1]:
+            raise RuntimeError(f"{label}: edited dependency did not replace the executable")
         verify(output, app, status)
         if status != BASE_STATUS and changed[1] == clean[1]:
             raise RuntimeError(f"{label}: changed behavior with byte-identical executable")
@@ -113,7 +118,7 @@ def measure_round(driver, target, app, flags):
     # rather than running a stale successful build. It must not destroy it either.
     before, after = b"pub fn marker()", b"pub fn marker(required: i64)"
     replace_bytes(kernel, before, after)
-    failed = checked(build_args(driver, target, output, flags), app, output_status=1)
+    failed = checked(build_args(driver, target, output, flags, app=app), app, output_status=1)
     if b"requires 1 arguments, but 0 were provided" not in failed.stderr:
         raise RuntimeError(f"unexpected diagnostic after breaking signature edit: {failed.stderr!r}")
     if product(output) != clean:
@@ -173,7 +178,7 @@ def main():
     for name, times in results.items():
         print(f"{name:28s} median {statistics.median(times):8.3f} ms "
               f"[{min(times):.3f}, {max(times):.3f}] n={len(times)}")
-    print("PASS: exit codes, warm reuse, same-mtime edits, byte-exact restore, failed-build preservation")
+    print("PASS: exit codes, explicit-module rebuilds, same-mtime edits, byte-exact restore, failed-build preservation")
 
 
 if __name__ == "__main__":

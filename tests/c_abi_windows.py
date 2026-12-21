@@ -129,6 +129,8 @@ def verify(repo, fixtures, cmd, env):
         if module_dir.exists():
             shutil.rmtree(module_dir)
         shutil.copytree(fixtures / "modules", module_dir)
+        module_flags = [arg for name in ("left.zcr", "right.zcr", "leaf.zcr")
+                        for arg in ("--module-source", "cabi-test-modules/" + name)]
         try:
             for backend in ("native", "llvm"):
                 for opt in (False, True):
@@ -138,7 +140,7 @@ def verify(repo, fixtures, cmd, env):
                     obj = work / (tag + ".obj")
                     exe = work / (tag + ".exe")
                     out = invoke([*cmd, "cabi-test-modules/named.zcr", "--safe",
-                                  "--backend", backend, *flags], repo, env)
+                                  *module_flags, "--backend", backend, *flags], repo, env)
                     assert b"__imp_ExitProcess" not in out
                     if backend == "native":
                         assert b".seh_proc" in out and b".note.GNU-stack" not in out
@@ -155,12 +157,13 @@ def verify(repo, fixtures, cmd, env):
                 ("transitive_cabi.zcr", b"module is not imported by this file"),
                 ("private_cabi.zcr", b"module symbol is private"),
             ):
-                p = subprocess.run([*cmd, "cabi-test-modules/" + source, "--safe"],
+                p = subprocess.run([*cmd, "cabi-test-modules/" + source, "--safe",
+                                    *module_flags],
                                    cwd=repo, env=env, capture_output=True, timeout=90)
                 assert p.returncode != 0 and not p.stdout and message in p.stderr, p
             ordinary = work / "modules-ordinary.exe"
             p = subprocess.run([*cmd[:-1], "build", "cabi-test-modules/ordinary.zcr",
-                                "-o", str(ordinary)], cwd=repo, env=env,
+                                *module_flags, "-o", str(ordinary)], cwd=repo, env=env,
                                capture_output=True, timeout=180)
             assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
             p = subprocess.run([str(ordinary)], cwd=work, env=env, capture_output=True, timeout=30)
@@ -170,7 +173,7 @@ def verify(repo, fixtures, cmd, env):
                 ("private.zcr", b"module symbol is private"),
             ):
                 p = subprocess.run([*cmd[:-1], "build", "cabi-test-modules/" + source,
-                                    "-o", str(work / "modules-rejected.exe")],
+                                    *module_flags, "-o", str(work / "modules-rejected.exe")],
                                    cwd=repo, env=env, capture_output=True, timeout=90)
                 assert p.returncode != 0 and not p.stdout and message in p.stderr, p
             print("Windows hosted C ABI: named module resolution (ordinary + C ABI) PASS", flush=True)

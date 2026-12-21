@@ -14,13 +14,14 @@ include "codegen.zcr";
 include "backend.zcr";
 include "backend_arm64.zcr";
 include "loader.zcr";
+include "module_sources.zcr";
 include "opt.zcr";
 include "inline.zcr";
 include "licm.zcr";
 include "ind.zcr";
 include "dce.zcr";
 include "cfg.zcr";
-import "stack.zcr";
+use stack_options;
 include "jit.zcr";
 
 fn jitc_usage() {
@@ -102,7 +103,9 @@ fn main(h, sp) {
     ld_init(l, alloc(LD_ARENA));
     put64(l + 160, cwd);
     put64(l + LD_STD_ROOT, stdlib);
+    ld_registry_init(l, sp, 0);
     ld_load(l, file);
+    if (get64(l + LD_REGISTRY) != 0) { ld_raw_free(l, file, get64(l + LD_REGISTRY) - 16); }
     let text = get64(l + 0);
     let n = get64(l + 8);
     let map = ld_map(l);

@@ -104,8 +104,8 @@ def gen_program(variant):
     g = Gen(variant)
     mod = g.mod
     body = []
-    body.append('import "' + ('jsonref.zcr' if g.old else 'std:json') + '";')
-    body.append('import "std:io";')
+    body.append('use jsonref' if g.old else 'use std.json')
+    body.append('use std.io')
     body.append(emit_helpers())
     # helper functions per case generated with own output buffer local? pass out slice in from main? easier each function has out: []mut u8
     def add_fn(src): body.append(src)
@@ -419,8 +419,9 @@ def build_program(work, variant):
     src = gen_program(variant)
     (d / "prog.zcr").write_text(src, encoding="utf-8")
     exe = d / "prog"
+    module_flags = ["--module-source", str(d / "jsonref.zcr")] if variant == "old" else []
     p = subprocess.run([str(CLI), "build", str(d / "prog.zcr"), "--safe", "--opt",
-                        "-o", str(exe)], cwd=ROOT, capture_output=True, timeout=180)
+                        *module_flags, "-o", str(exe)], cwd=ROOT, capture_output=True, timeout=180)
     if p.returncode:
         raise AssertionError((variant, p.stderr[:3000].decode("utf-8", "replace")))
     p = subprocess.run([str(exe)], cwd=d, capture_output=True, timeout=60)
@@ -441,7 +442,7 @@ def check_reference(work):
     print("byte-exact #83 reference comparison PASS (%d transcript bytes)" % len(new))
 
 
-ABI_SOURCE = r'''import "std:json";
+ABI_SOURCE = r'''use std.json
 export "C" fn z_stream_array(fd: i64) i64 {
     var scratch: [16384]u8 = [];
     var seen_b: [json::WRITER_BITMAP_BYTES]u8 = [];
@@ -583,7 +584,7 @@ def check_signal_stream(work):
 
 
 
-OVERLAP_PROGRAM = r'''import "std:json";
+OVERLAP_PROGRAM = r'''use std.json
 
 fn fill_lit(dst: []mut u8, off: i64, lit: []u8) i64 {
     var i = 0;

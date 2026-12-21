@@ -23,7 +23,8 @@ def exercise(compiler, root, target, work, *, build, env=None):
         check([exe], status=42, cwd=work)
         check([exe, "A\u8bcd😀"], status=42, cwd=work)
         ir = run([compiler, FIXTURE.as_posix(), "--safe", "--emit=ir",
-                  "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(), *flags])
+                  "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(),
+                  "--module-source=lib/utf8.zcr", *flags])
         assert ir.returncode == 0 and not ir.stderr, ir
         ir_path = work / ("utf8" + suffix + ".ir")
         ir_path.write_bytes(ir.stdout)
@@ -33,7 +34,8 @@ def exercise(compiler, root, target, work, *, build, env=None):
         owned_exe = build("utf8-owned" + suffix, OWNED, *flags)
         check([owned_exe], status=42, cwd=work)
         owned_ir = run([compiler, OWNED.as_posix(), "--safe", "--emit=ir",
-                        "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(), *flags])
+                        "--target=" + target, "--stdlib-root=" + (root / "lib").as_posix(),
+                        "--module-source=lib/utf8.zcr", *flags])
         assert owned_ir.returncode == 0 and not owned_ir.stderr, owned_ir
         owned_path = work / ("utf8-owned" + suffix + ".ir")
         owned_path.write_bytes(owned_ir.stdout)

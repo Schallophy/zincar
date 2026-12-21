@@ -32,8 +32,7 @@ def literal(n):
 
 
 def make_source(path, root):
-    module = Path(os.path.relpath(root / "lib/checked_int.zcr", path.parent)).as_posix()
-    rows = ['import "std:option";', f'import "{module}";']
+    rows = ['use std.option', 'use checked_int']
     for name, _ in OPS:
         rows += [
             f"fn check_{name}(a: i64, b: i64, fits: bool, wrap: i64) bool {{",
@@ -78,11 +77,11 @@ def exercise(compiler, root, target, work, *, build, env=None):
     for suffix, flags in (("default", ()), ("opt", ("--opt",))):
         name = "checked-arithmetic-" + suffix
         source_arg = source.relative_to(root) if sys.platform == "win32" else source
-        verify([build(name, source_arg, *flags)], work, env)
+        verify([build(name, source_arg, "--module-source", "lib/checked_int.zcr", *flags)], work, env)
         ir = work / (name + ".ir")
         p = subprocess.run(
             [compiler, source_arg.as_posix(), "--safe", "--emit=ir", "--target=" + target,
-             "--stdlib-root=" + (root / "lib").as_posix(), *flags],
+             "--stdlib-root=" + (root / "lib").as_posix(), "--module-source=lib/checked_int.zcr", *flags],
             cwd=root, env=env, capture_output=True, timeout=90, check=True)
         if p.stderr or not p.stdout:
             raise AssertionError((name, "IR emission", p.stderr))

@@ -8,7 +8,7 @@ translation unit needs to be written. Normal `--c-abi` library mode remains
 unable to access startup arguments or the hosted environment.
 
 The generated entry captures the CRT's original argc, argv and envp before
-tail-calling the Zincar entry function. `std:args` uses its existing checked
+tail-calling the Zincar entry function. `std.args` uses its existing checked
 interfaces. The experimental `lib/host_env.zcr` helper copies a value to
 caller-owned writable storage, returning its byte length (including zero for
 a present empty value), `-2` for missing, `-22` for an empty key or a key

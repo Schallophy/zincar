@@ -13,7 +13,7 @@ is not a single-binary distribution and makes no changes to the user's PATH.
 Use one host-native Zincar command to dispatch `build` to callable current
 compiler and assembler entry points. Do not shell out to the Python
 launcher or to separate compiler/assembler files. Give the compiler a
-read-only embedded provider for `std:` imports, preserving ordinary
+read-only embedded provider for `std.` imports, preserving ordinary
 filesystem resolution for application modules. Keep the tested source
 bootstrap and existing source launcher intact. This is smaller and easier
 to verify than attempting to replace bootstrap, CI and JIT packaging in
@@ -23,7 +23,7 @@ Release proof: copy only the candidate executable into a clean user bin
 directory. Invoke it by name on PATH from a different empty working
 directory, with no checkout, installed helper binaries, Python or Clang
 in PATH. Compile and execute both a trivial program and one using
-`std:io` plus a local source module. Exit status/stdout must match the
+`std.io` plus a local source module. Exit status/stdout must match the
 existing native driver; the only files created must be explicitly
 requested outputs. Examine OS dependencies; ordinary platform libraries
 are fine, but a required separately installed launcher or resource

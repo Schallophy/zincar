@@ -66,8 +66,8 @@ only the bytes it needs. For example, select comment records from standard
 input and emit one marker for each match:
 
 ```zincar
-use std.io;
-import "../../lib/line_reader.zcr";
+use std.io
+use line_reader
 
 fn main() i64 {
     var reader = line_reader::init(io::STDIN);
@@ -145,9 +145,11 @@ on a rejected record. Also add executable internal regressions:
 ```sh
 build=$(mktemp -d)
 git show 10bf0ed182ed1060d3c06dd448980ea7ad0e2807:lib/line_reader.zcr > "$build/line_reader.zcr"
-sed "s@../../lib/line_reader.zcr@$build/line_reader.zcr@" experiments/growing-line-reader/fixed-probe.zcr > "$build/stock.zcr"
-./bin/zincar build "$build/stock.zcr" --safe --opt -o "$build/stock"
-./bin/zincar build experiments/growing-line-reader/growing-probe.zcr --safe --opt -o "$build/growing"
+cp experiments/growing-line-reader/fixed-probe.zcr "$build/stock.zcr"
+./bin/zincar build "$build/stock.zcr" --safe --opt \
+    --module-source "$build/line_reader.zcr" -o "$build/stock"
+./bin/zincar build experiments/growing-line-reader/growing-probe.zcr --safe --opt \
+    --module-source lib/line_reader.zcr -o "$build/growing"
 python3 -I -B experiments/growing-line-reader/verify_bench.py --stock "$build/stock" --candidate "$build/growing" --repeats 13 --mib 48
 ```
 

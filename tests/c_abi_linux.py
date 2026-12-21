@@ -309,8 +309,15 @@ def float_errors(work):
                 reject=True, message=message)
 
 
+def module_flags(source_dir):
+    source_dir = str(source_dir).rstrip("/") + "/"
+    return [arg for name in ("left.zcr", "right.zcr", "leaf.zcr")
+            for arg in ("--module-source", source_dir + name)]
+
+
 def emit_named(work, emit_cmd, source, backend, opt, target_flag="", cwd=None, env=None):
     args = [*emit_cmd, str(source), "--safe", "--backend=" + backend]
+    args += module_flags(source.parent)
     if target_flag:
         args.append(target_flag)
     if opt:
@@ -326,7 +333,8 @@ def check_ordinary_and_errors(work, build_cmd, emit_cmd, source_dir, *,
     run_cwd = cwd or work
     source_dir = str(source_dir).rstrip("/") + "/"
     ordinary = work / "modules-ordinary"
-    args = [*build_cmd, source_dir + "ordinary.zcr", "-o", str(ordinary)]
+    modules = module_flags(source_dir)
+    args = [*build_cmd, source_dir + "ordinary.zcr", *modules, "-o", str(ordinary)]
     p = subprocess.run(args, cwd=run_cwd, env=env, capture_output=True, timeout=180)
     if p.returncode:
         raise AssertionError((args, p.returncode, p.stdout[:200], p.stderr))
@@ -337,11 +345,11 @@ def check_ordinary_and_errors(work, build_cmd, emit_cmd, source_dir, *,
         ("transitive.zcr", b"module is not imported by this file"),
         ("private.zcr", b"module symbol is private"),
     ):
-        args = [*build_cmd, source_dir + source, "-o", str(work / "modules-rejected")]
+        args = [*build_cmd, source_dir + source, *modules, "-o", str(work / "modules-rejected")]
         p = subprocess.run(args, cwd=run_cwd, env=env, capture_output=True, timeout=180)
         if p.returncode not in (1, 2) or p.stdout or message not in p.stderr:
             raise AssertionError((args, p.returncode, p.stdout[:200], p.stderr, message))
-        args = [*emit_cmd, source_dir + source[:-4] + "_cabi.zcr", "--safe"]
+        args = [*emit_cmd, source_dir + source[:-4] + "_cabi.zcr", "--safe", *modules]
         if target_flag:
             args.append(target_flag)
         p = subprocess.run(args, cwd=run_cwd, env=env, capture_output=True, timeout=180)

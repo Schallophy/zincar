@@ -66,8 +66,8 @@ def gen_program(variant):
     old = variant == "old"
     mod = "jsonref" if old else "json"
     L = []
-    L.append(f'import "{"jsonref.zcr" if old else "std:json"}";')
-    L.append('import "std:time";')
+    L.append('use jsonref' if old else 'use std.json')
+    L.append('use std.time')
     L.append('include "../../lib/readfile.zcr";')
     L.append('const IN_CAP = 262144;')
     L.append('const OUT_CAP = 524288;')
@@ -305,8 +305,10 @@ def build(work, variant):
     src = gen_program(variant)
     (work / ("bench_" + variant + ".zcr")).write_text(src, encoding="utf-8")
     exe = work / ("bench_" + variant)
+    module_flags = ["--module-source", str(work / "jsonref.zcr")] if variant == "old" else []
     p = subprocess.run([str(CLI), "build", str(work / ("bench_" + variant + ".zcr")),
-                        "--opt", "-o", str(exe)], cwd=ROOT, capture_output=True, timeout=180)
+                        "--opt", *module_flags, "-o", str(exe)], cwd=ROOT,
+                       capture_output=True, timeout=180)
     if p.returncode:
         raise RuntimeError((variant, p.stderr.decode("utf-8", "replace")[:4000]))
     return exe

@@ -92,7 +92,8 @@ def main():
         with open(zpath, "w") as f:
             f.write(zsrc)
         t0 = time.perf_counter()
-        zcmd = [ZINCAR, "build", zpath, "--target=linux-x86_64", "--opt"]
+        zcmd = [ZINCAR, "build", zpath, "--target=linux-x86_64", "--opt",
+                "--module-source", os.path.join(tmp, "xxhash.zcr")]
         if ZBACKEND == "llvm":
             zcmd.append("--backend=llvm")
         elif ZBACKEND != "native":

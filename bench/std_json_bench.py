@@ -161,10 +161,12 @@ def py_worker_rss(path):
     return int(p.stdout.strip())
 
 
-def build(work, source, name, *flags):
+def build(work, source, name, *flags, modules=()):
     exe = work / name
+    module_flags = [arg for module in modules
+                    for arg in ("--module-source", str(ROOT / module))]
     subprocess.run([str(ROOT / "bin/zincar"), "build", str(ROOT / source), "--opt", *flags,
-                    "-o", str(exe)], cwd=ROOT, check=True, timeout=180)
+                    *module_flags, "-o", str(exe)], cwd=ROOT, check=True, timeout=180)
     return exe
 
 
@@ -188,7 +190,9 @@ def main():
         work = Path(d)
         inputs = write_inputs(work)
         std_exe = build(work, "bench/std_json_bench.zcr", "std_json_bench")
-        old_exe = build(work, "bench/jsonparse_bench.zcr", "jsonparse_bench", "--raw")
+        old_exe = build(work, "bench/jsonparse_bench.zcr", "jsonparse_bench", "--raw",
+                        modules=("experiments/real-project/jsonparse.zcr",
+                                 "experiments/real-project/jsonchars.zcr"))
         bare_rss = peak_rss_kib([PY, "-I", "-B", "-c", "import json; json.loads(b'0'); json.dumps(0)"])
         print("python interpreter baseline RSS %.0f KiB" % bare_rss, flush=True)
 

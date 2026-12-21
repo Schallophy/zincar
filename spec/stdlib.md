@@ -222,7 +222,7 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/env.zcr` | 96 | environment: count / get / has; borrowed and read-only |
 | `lib/writer.zcr` | 176 | buffered output into a caller-owned []u8 block |
 | `lib/proc.zcr` | 31 | process helpers |
-| `lib/process.zcr` | — | [synchronous subprocesses](subprocess.md) (`std:process`, POSIX) |
+| `lib/process.zcr` | — | [synchronous subprocesses](subprocess.md) (`std.process`, POSIX) |
 | `lib/tool.zcr` | 289 | test/tool helpers |
 
 The 17 in `rt`: `zcr_strlen` `zcr_write_n` `zcr_print` `zcr_eprint` `zcr_eprintln`
@@ -339,7 +339,7 @@ names a pointer. The return value is the syscall's: bytes transferred, or the ne
   read/EOF pair, a 256 KiB `io_write_all` through a pipe whose reader is a child, and the
   negative errno on a closed descriptor.
 
-### Writing text to the standard streams (`std:io`)
+### Writing text to the standard streams (`std.io`)
 
 `io::print(text: str)` and `io::eprint(text: str)` write text to standard
 output and standard error without adding a line ending.
@@ -404,7 +404,7 @@ helpers are unchanged.
   required. Existing `io::println(str)` / `io::write_line(fd, str)` behavior
   is unchanged.
 
-### Writing a byte view as a line (`std:io`)
+### Writing a byte view as a line (`std.io`)
 
 `io::write_bytes_line(fd, buf: scoped []u8)` writes the entire view, then
 exactly one LF, including for an empty view. It preserves embedded NUL
@@ -445,7 +445,8 @@ for empty text. Test `text == 0` first if absence matters.
 
 ### Buffered input by physical line
 
-[`lib/line_reader.zcr`](../lib/line_reader.zcr) uses a caller-owned descriptor,
+Use `use line_reader` with `--module-source lib/line_reader.zcr` for
+[`lib/line_reader.zcr`](../lib/line_reader.zcr), which uses a caller-owned descriptor,
 read buffer, and destination buffer. For a checked readable File, use
 `init_file()` and `next_file(mut reader, mut file, scratch, out)` instead; both
 fixed APIs share the same line framing, and the loan cannot close the file.
@@ -492,7 +493,8 @@ backend copies the four fields out of its own target structure (Linux `stat`, Da
 
 ### Checked lexical path bytes
 
-Import [`lib/path_bytes.zcr`](../lib/path_bytes.zcr) by path. Its
+Use `use path_bytes` with `--module-source lib/path_bytes.zcr` for
+[`lib/path_bytes.zcr`](../lib/path_bytes.zcr). Its
 `basename(style, input)` and `extension(style, input)` return a scalar
 `Part.Span(offset, length)` into the input, `Part.None()` if absent, or
 `Part.Invalid()` for rejected bytes/prefixes. No view escapes. The
@@ -673,7 +675,7 @@ Treat the handle as unique storage, not as a copyable record to edit.
 The mapping/address operations therefore use explicit `unsafe` at
 call sites even in a `--safe` application. There is no new ownership system.
 
-## 16. Locking (`std:lock`)
+## 16. Locking (`std.lock`)
 
 `use std.lock;` exposes the minimal process-local exclusive lock contract needed by
 operation locks used to serialize application updates. There are no public operation flags and no
@@ -729,9 +731,9 @@ pub unsafe fn close(handle: i64) i64;  // legacy alias
   while the parent holds the lock during startup and releases it afterward.
 
 
-## 17. Time (`std:time`)
+## 17. Time (`std.time`)
 
-Import `"std:time"`. See the [time design](time.md) for the stage 1 range,
+Write `use std.time`. See the [time design](time.md) for the stage 1 range,
 clock domain, suspend behavior and the supported UTC/RFC 3339 profile.
 
 | API | Result |
@@ -822,7 +824,7 @@ UTC formatting uses `Z`; explicit fixed-offset formatting uses ±hh:mm.
 Leap seconds and unknown-offset `-00:00` are rejected. A fixed numerical
 offset is not a named time zone.
 
-## 18. JSON (`std:json`)
+## 18. JSON (`std.json`)
 
 `use std.json;` provides allocation-free JSON scanning, on-demand value
 access and structured output in one module. It owns no tree, arena or global
@@ -1073,7 +1075,8 @@ rejected overlapping layouts, bitmap aliasing and stream flush boundaries.
 
 ## Checked decimal integers
 
-Import [`lib/decimal.zcr`](../lib/decimal.zcr) by path. The module
+Use `use decimal` and list [`lib/decimal.zcr`](../lib/decimal.zcr) with
+`--module-source lib/decimal.zcr` (or a project manifest). The module
 provides `decimal::parse_i64(bytes)` and `decimal::parse_u64(bytes)` for
 read-only byte views, including direct `argv_view(index)` and
 `bytes_view(owner)` arguments. Parsing borrows the input for the call:
@@ -1090,7 +1093,7 @@ no copy, allocation, terminator scan, or locale rules.
   Invalid syntax takes precedence over overflow, even for a long prefix.
 
 ```zincar
-import "../lib/decimal.zcr";
+use decimal
 
 fn positive_count(bytes: scoped []u8) i64 {
     match (decimal::parse_i64(bytes)) {
@@ -1104,14 +1107,9 @@ fn positive_count(bytes: scoped []u8) i64 {
 
 ## Explicit integer conversion (`lib/checked_int.zcr`)
 
-The language itself provides explicit conversion builtins/methods for every
-integer target: `trunc_i8`/`trunc_u8`/`trunc_i16`/`trunc_u16`/`trunc_i32`/
-`trunc_u32`/`trunc_i64`/`trunc_u64` and `checked_i8`/`checked_u8`/
-`checked_i16`/`checked_u16`/`checked_i32`/`checked_u32`/`checked_i64`/
-`checked_u64`. Both spellings work: `value.trunc_u8()` or `trunc_u8(value)`;
-the receiver is evaluated once. They are safe in every mode and need no
-`unsafe`; see [the integer width contract](v0.md#323-integer-width-contract)
-for the complete implicit-conversion rules and diagnostics.
+Use `use checked_int` and list [`lib/checked_int.zcr`](../lib/checked_int.zcr)
+with `--module-source lib/checked_int.zcr` (or a project manifest). For a
+source of `i64` or `u64`, choose between two operations:
 
 - **Keep only the low bits:** `trunc_<target>` takes the low N bits of the
   64-bit slot and interprets them in the target signedness. `300.trunc_u8()`
@@ -1120,7 +1118,7 @@ for the complete implicit-conversion rules and diagnostics.
   preserve all 64 bits with the target signedness. Truncation always succeeds
   and does not trap.
 - **Keep the exact value:** `checked_<target>` returns the standard
-  `Option<T>` (import `std:option` or an equivalent in-scope `Option<T>`
+  `Option<T>` (`use std.option` or an equivalent in-scope `Option<T>`
   enum with `Some`/`None`): `Some(converted)` only if the source's
   mathematical value fits the destination, otherwise `None`. At width N the
   unsigned range is 0 through 2^N−1 and the signed range is −2^(N−1) through
@@ -1131,7 +1129,8 @@ for the complete implicit-conversion rules and diagnostics.
   result supports normal `match` and `option::is_some`/`get_or` usage,
   including generic options.
 
-Import [`lib/checked_int.zcr`](../lib/checked_int.zcr) by path for the
+Use `use checked_int` and list [`lib/checked_int.zcr`](../lib/checked_int.zcr)
+with `--module-source lib/checked_int.zcr` (or a project manifest) for the
 compatibility wrappers:
 
 - `checked_int::i64_to_u8(n)` and `checked_int::u64_to_u8(n)` (and the
@@ -1155,7 +1154,7 @@ evaluated *before* conversion.
 
 ## Explicit i64 arithmetic (`lib/checked_int.zcr`)
 
-Import [`lib/checked_int.zcr`](../lib/checked_int.zcr) by path. For two
+Use the same `use checked_int` module with `--module-source lib/checked_int.zcr`. For two
 signed 64-bit operands:
 
 - `checked_int::checked_add_i64(a, b)`, `checked_sub_i64(a, b)`, and
@@ -1213,7 +1212,7 @@ introduce a first-class, returnable `Text` type.
 
 For storage that itself guarantees valid UTF-8, see [owned Text](owned-text.md).
 
-## Byte encodings (`std:base64`, `std:percent`)
+## Byte encodings (`std.base64`, `std.percent`)
 
 These are checked, allocation-free byte operations, not text, crypto or URL
 parsers. They preserve arbitrary bytes (including NUL), do not validate
@@ -1278,7 +1277,7 @@ decoder rejects incomplete or invalid `%HH` but otherwise passes raw
 bytes through; an escaped `%2B` decodes to plus in either mode. It does
 not decode the resulting bytes a second time, interpret separators, or
 perform a character encoding conversion.
-## Local TCP readiness (`std:net`)
+## Local TCP readiness (`std.net`)
 
 ```zincar
 use std.net;
@@ -1326,16 +1325,17 @@ See [Local byte values and owning snapshots](byte-values.md) for independent cop
 
 ## Binary64 decimal formatting (`lib/f64_format.zcr`)
 
-Import `lib/f64_format.zcr` by path. The module formats an IEEE-754 binary64
-**bit pattern** (the `u64` returned by `f64_to_bits`) without floating-point
-arithmetic, libc, locale rules, or heap allocation. Because the input is a
-word, the formatter works on all targets and backends, including targets
-without ordinary f64 source support, and produces identical bytes everywhere.
-The full canonical text and rounding contract is in
-[f64.md](f64.md#binary64-decimal-formatting-kernel).
+Use `use f64_format` and list `lib/f64_format.zcr` with
+`--module-source lib/f64_format.zcr` (or a project manifest). The module
+formats an IEEE-754 binary64 **bit pattern** (the `u64` returned by
+`f64_to_bits`) without floating-point arithmetic, libc, locale rules, or heap
+allocation. Because the input is a word, the formatter works on all targets
+and backends, including targets without ordinary f64 source support, and
+produces identical bytes everywhere. The full canonical text and rounding
+contract is in [f64.md](f64.md#binary64-decimal-formatting-kernel).
 
 ```zincar
-import "../lib/f64_format.zcr";
+use f64_format
 
 fn main() i64 {
     var out: [f64_format::MAX_BYTES]u8 = [];

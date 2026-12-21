@@ -4,7 +4,9 @@ Build the checked CLI using the ordinary Zincar driver. It reads stdin,
 so shell redirection works for files and pipes:
 
 ```sh
-bin/zincar build experiments/real-project/zjsonl.zcr --safe --opt -o /tmp/zjsonl
+bin/zincar build experiments/real-project/zjsonl.zcr --safe --opt \
+    --module-source experiments/real-project/jsonparse.zcr \
+    --module-source experiments/real-project/jsonchars.zcr -o /tmp/zjsonl
 printf '%s\n' 'null' 'true' '{"latency":1.4}' | /tmp/zjsonl
 ```
 

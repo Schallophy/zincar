@@ -5,7 +5,9 @@ implementation that behaves identically. The goal is to stress the language and 
 
 ```sh
 # build from the repo root
-./bin/zincar experiments/real-project/zjq.zcr --raw -o /tmp/zjq
+./bin/zincar build experiments/real-project/zjq.zcr --raw \
+    --module-source experiments/real-project/jsonparse.zcr \
+    --module-source experiments/real-project/jsonchars.zcr -o /tmp/zjq
 
 # pretty by default; -c compact; -q takes a path; omit FILE or pass - to read stdin
 printf '{"a":[1,{"b":"x"}]}' | /tmp/zjq
@@ -23,7 +25,9 @@ On Windows x64, from the checkout root:
 
 ```bat
 python -I -B tools/bootstrap.py --install
-bin\zincar.cmd build experiments/real-project/zjq.zcr --raw -o zjq.exe
+bin\zincar.cmd build experiments/real-project/zjq.zcr --raw ^
+    --module-source experiments/real-project/jsonparse.zcr ^
+    --module-source experiments/real-project/jsonchars.zcr -o zjq.exe
 zjq.exe --help
 ```
 
@@ -41,7 +45,9 @@ offset and diagnostic; there is no output pointer or nullable root to check.
 The smoke tests build the validator with `--safe` on POSIX and Windows:
 
 ```sh
-./bin/zincar build experiments/real-project/zjsonlint.zcr --safe -o /tmp/zjsonlint
+./bin/zincar build experiments/real-project/zjsonlint.zcr --safe \
+    --module-source experiments/real-project/jsonparse.zcr \
+    --module-source experiments/real-project/jsonchars.zcr -o /tmp/zjsonlint
 /tmp/zjsonlint experiments/real-project/corpus/valid/array.json
 ```
 

@@ -65,6 +65,35 @@ OPTION_RESULT = Path("examples/option-result.zcr")
 JSONL = PROJECT / "zjsonl.zcr"
 ZSCAN = PROJECT / "zscan.zcr"
 ZCAT = Path("examples/zcat.zcr")
+SOURCE_MODULES = {
+    "tests/fixtures/checked-int.zcr": ("lib/checked_int.zcr",),
+    "tests/fixtures/f64/format.zcr": ("lib/f64_format.zcr",),
+    "tests/fixtures/decimal.zcr": ("lib/decimal.zcr",),
+    "tests/fixtures/local-tcp.zcr": ("lib/decimal.zcr",),
+    "tests/fixtures/path-bytes.zcr": ("lib/path_bytes.zcr",),
+    "tests/fixtures/line-reader.zcr": ("lib/line_reader.zcr",),
+    "tests/fixtures/growing-line-fault.zcr": ("lib/line_reader.zcr",),
+    "tests/fixtures/time_wall_decode.zcr": ("lib/time_wall_clock.zcr",),
+    "tests/fixtures/owned-return.zcr": ("lib/utf8.zcr",),
+    "tests/fixtures/owned-transfer.zcr": ("lib/utf8.zcr",),
+    "tests/fixtures/utf8-owned.zcr": ("lib/utf8.zcr",),
+    "tests/fixtures/utf8.zcr": ("lib/utf8.zcr",),
+    "tests/fixtures/text-value.zcr": ("lib/utf8.zcr",),
+    "experiments/line-reader/line-filter.zcr": ("lib/decimal.zcr", "lib/line_reader.zcr"),
+    "experiments/line-reader/jsonl-transform.zcr": ("lib/line_reader.zcr",),
+    "experiments/growing-line-reader/growing-probe.zcr": ("lib/line_reader.zcr",),
+    "examples/jsonl-active.zcr": ("lib/decimal.zcr", "lib/line_reader.zcr"),
+    "examples/text-lines.zcr": ("lib/line_reader.zcr",),
+    "examples/utf8-count.zcr": ("lib/utf8.zcr",),
+    "examples/zcat.zcr": ("lib/stream.zcr",),
+    "experiments/real-project/zjsonl.zcr": (
+        "experiments/real-project/jsonparse.zcr", "experiments/real-project/jsonchars.zcr"),
+    "experiments/real-project/zjsonlint.zcr": (
+        "experiments/real-project/jsonparse.zcr", "experiments/real-project/jsonchars.zcr"),
+    "experiments/real-project/zjq.zcr": (
+        "experiments/real-project/jsonparse.zcr", "experiments/real-project/jsonchars.zcr"),
+    "vendor/xxhash/tests/portable.zcr": ("vendor/xxhash/src/xxhash.zcr",),
+}
 
 
 def windows_sources():
@@ -126,10 +155,33 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
     with TemporaryDirectory(prefix="core acceptance ", dir=root if windows else None) as directory:
         work = Path(directory).resolve()
 
-        def build(name, source, *flags):
+        def source_modules(source):
+            source_path = Path(source)
+            if not source_path.is_absolute():
+                source_path = root / source_path
+            try:
+                rel = source_path.resolve().relative_to(root.resolve()).as_posix()
+            except ValueError:
+                rel = source_path.as_posix()
+            return SOURCE_MODULES.get(rel, ())
+
+        def raw_module_flags(source):
+            return ["--module-source=" + module for module in source_modules(source)]
+
+        def build(name, source, *flags, module_sources=()):
             exe = work / (name + (".exe" if windows else ""))
             output = checkout_output(root, exe) if windows else exe
-            p = subprocess.run([*cli, "build", source, "--safe", *flags, "-o", output],
+            listed = []
+            seen = set()
+            for module in (*source_modules(source), *module_sources):
+                arg = str(checkout_output(root, Path(module))) if windows else str(module)
+                key = os.path.normcase(os.path.abspath(root / module))
+                if key not in seen:
+                    seen.add(key)
+                    listed.append(arg)
+            module_flags = tuple(part for module in listed
+                                 for part in ("--module-source", module))
+            p = subprocess.run([*cli, "build", source, "--safe", *flags, *module_flags, "-o", output],
                                cwd=root, env=env, capture_output=True, timeout=90)
             if p.returncode:
                 raise AssertionError(
@@ -305,11 +357,15 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
         exercise("time.py")(time_exe, work, env=env)
         passed("std-time")
         duration = runpy.run_path(str(ROOT / "tests/time_duration.py"))
-        real, fake = duration["sources"](root, work)
-        cases = (("std-time-duration", real, True), ("std-time-injected", fake, False))
-        for name, source, actual_clock in cases:
+        real, fake, fake_modules = duration["sources"](root, work)
+        cases = (("std-time-duration", real, True, ()),
+                 ("std-time-injected", fake, False, fake_modules))
+        for name, source, actual_clock, module_paths in cases:
             source_arg = checkout_output(root, source) if windows else source
-            exe = build(name, source_arg, *language_flags)
+            module_args = tuple(arg for path in module_paths
+                                for arg in ("--module-source",
+                                            str(checkout_output(root, path) if windows else path)))
+            exe = build(name, source_arg, *language_flags, *module_args)
             duration["run"]([exe], work, env, actual_clock)
             passed(name)
         source_installed = compiler is not None
@@ -335,7 +391,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                 ir = work / (name + ".ir")
                 result = subprocess.run(
                     [compiler, fixture.as_posix(), "--safe", "--emit=ir", "--target=" + target,
-                     "--stdlib-root=" + (root / "lib").as_posix(), *flags],
+                     "--stdlib-root=" + (root / "lib").as_posix(), *flags,
+                     *raw_module_flags(fixture)],
                     cwd=root, env=env, capture_output=True, timeout=90, check=True)
                 assert result.stdout and not result.stderr, result
                 ir.write_bytes(result.stdout)
@@ -412,9 +469,11 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             p = subprocess.run([app], cwd=work, env=env, capture_output=True, timeout=30)
             assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
         if source_installed:
-            p = subprocess.run([*cli, "run", xxhash], cwd=root, env=env,
-                               capture_output=True, timeout=30)
-            assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
+            p = subprocess.run([*cli, "check", xxhash, "--safe",
+                                *tuple(part for module in SOURCE_MODULES[xxhash.as_posix()]
+                                       for part in ("--module-source", module))],
+                               cwd=root, env=env, capture_output=True, timeout=30)
+            assert (p.returncode, p.stdout, p.stderr) == (0, b"", b""), p
         passed("vendor-xxhash")
 
         exercise("text_stream.py")(compiler, root, target, work, build=build, env=env)

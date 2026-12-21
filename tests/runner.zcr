@@ -118,13 +118,18 @@ fn build_env(envbuf, env, path, update, shard) i64 {
 
 // Compile src with z1 and assemble with zas; leave an executable at out.
 fn build_program(z1, zas, src, tflag, out, env) i64 {
-    let av = alloc(5 * 8);
+    let av = alloc(7 * 8);
     put64(av + 0, z1);
     put64(av + 8, src);
     put64(av + 16, tflag);
     // Test harnesses may hold several large capture buffers simultaneously.
     put64(av + 24, "--stack=compiler");
-    put64(av + 32, 0);
+    var next = 4;
+    if (zcr_strcmp(src, "tests/f64_format.zcr") == 0) {
+        put64(av + next * 8, "--module-source=lib/f64_format.zcr");
+        next = next + 1;
+    }
+    put64(av + next * 8, 0);
     let casbuf = alloc(CAP);
     var r = tst_capture(av, env, casbuf, CAP - 1);
     if (tst_code(r) != 0) { return 1; }

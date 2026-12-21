@@ -36,7 +36,7 @@ sys.stderr.buffer.write(b"child stderr\n")
 '''
 
 SOURCE = r'''
-import "std:process";
+use std.process
 
 fn expect(result: process::Outcome, kind: i64, value: i64) bool {
     match (result) {

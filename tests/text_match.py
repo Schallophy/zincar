@@ -28,7 +28,7 @@ def exercise(compiler, root, target, work, *, build, env=None):
         p = run([sys.executable, "-I", "-B", "-c", driver, str(ROOT), path])
         assert (p.returncode, p.stdout, p.stderr) == (42, b"", b""), p
 
-    header = ('import "std:result";\nfn make() result::Result<Text,i64> { '
+    header = ('use std.result\nfn make() result::Result<Text,i64> { '
               'let t = text(); return result::Result<Text,i64>.Ok(t); } ')
     bad = work / "text-match-reject.zcr"
     for source, diagnostic in (

@@ -30,12 +30,13 @@ for src in "$ROOT/translate/tests/cases"/*.c; do
         echo "FAIL $name: generated source contains a ztr_ artifact name"; fail=$((fail+1)); continue
     fi
     cat > "$dir/root.zcr" <<'EOR'
-import "tmod.zcr";
+use tmod
 fn main() i64 {
     unsafe { return tmod::main(); }
 }
 EOR
-    if ! "$ZINCAR" build "$dir/root.zcr" --target=linux-x86_64 -o "$dir/zin" >"$dir/zincar.log" 2>&1; then
+    if ! "$ZINCAR" build "$dir/root.zcr" --target=linux-x86_64 \
+            --module-source "$dir/tmod.zcr" -o "$dir/zin" >"$dir/zincar.log" 2>&1; then
         echo "FAIL $name: Zincar compile failed"; head -20 "$dir/zincar.log"; fail=$((fail+1)); continue
     fi
     "$dir/zin"; zrc=$?

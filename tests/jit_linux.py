@@ -77,7 +77,7 @@ def main(argv):
         script = isolated / "first use.zcr"
         helper = isolated / "value.zcr"
         helper.write_text('fn value() i64 { return 42; }\n', encoding="utf-8")
-        script.write_text('import "std:io";\ninclude "value.zcr";\n'
+        script.write_text('use std.io\ninclude "value.zcr";\n'
                           'fn main() i64 { io::write_line(1, "installed"); return value(); }\n',
                           encoding="utf-8")
         if args.installed_root is not None:

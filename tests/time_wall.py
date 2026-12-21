@@ -61,27 +61,32 @@ def check_clock(argv, work, env=None):
 def sources(root, work):
     fake = work / "injected-wall"
     fake.mkdir()
-    for name in ("time.zcr", "time_clock.zcr"):
-        shutil.copyfile(root / "lib" / name, fake / name)
     shutil.copyfile(root / PROVIDER, fake / "time_wall_clock.zcr")
     shutil.copyfile(root / FAKE, fake / "main.zcr")
-    return fake / "main.zcr"
+    return fake / "main.zcr", (fake / "time_wall_clock.zcr",)
 
 
 def exercise(compiler, root, target, work, *, build, relative_output, env=None):
-    fake = sources(root, work)
+    fake, fake_modules = sources(root, work)
     for suffix, flags in (("default", ()), ("opt", ("--opt",))):
         for tag, fixture in (("real", FIXTURE), ("fake", fake), ("decode", DECODE)):
             actual = tag == "real"
             name = f"time-wall-{tag}-{suffix}"
+            module_paths = fake_modules if tag == "fake" else ()
+            module_args = tuple(arg for path in module_paths
+                                for arg in ("--module-source", str(relative_output(path))))
             if actual:
-                check_clock([build(name, fixture, *flags)], work, env)
-            elif run([build(name, relative_output(fake) if tag == "fake" else fixture, *flags)],
+                check_clock([build(name, fixture, *flags, *module_args)], work, env)
+            elif run([build(name, relative_output(fake) if tag == "fake" else fixture,
+                            *flags, *module_args)],
                      work, env, data=SAMPLES if tag == "fake" else None):
                 raise AssertionError(("unexpected fake clock output", name))
             ir = work / (name + ".ir")
+            ir_paths = (fake_modules if tag == "fake" else
+                        (Path("lib/time_wall_clock.zcr"),) if tag == "decode" else ())
+            ir_modules = ["--module-source=" + path.as_posix() for path in ir_paths]
             p = subprocess.run([compiler, fixture, "--safe", "--emit=ir", "--target=" + target,
-                                "--stdlib-root=" + (root / "lib").as_posix(), *flags],
+                                "--stdlib-root=" + (root / "lib").as_posix(), *flags, *ir_modules],
                                cwd=root, env=env, capture_output=True, timeout=90)
             if p.returncode or p.stderr or not p.stdout:
                 raise AssertionError((name, "IR emission", p.returncode, p.stderr))

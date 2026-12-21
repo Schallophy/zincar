@@ -46,7 +46,7 @@ fn main() i64 {
         ):
             assert diagnostic in run(CLI, "check", write(w, name, DECL + code), code=1).stderr, name
         lib = w / "option.zcr"
-        app = write(w, "module", 'import "option.zcr";\nfn main() i64 { let n:i8 = 42; let x = option::some(n); return option::unwrap(x,n); }')
+        app = write(w, "module", 'use option\nfn main() i64 { let n:i8 = 42; let x = option::some(n); return option::unwrap(x,n); }')
         for vis in ("pub ", ""):
             lib.write_text("module option;\n" + vis + DECL + """
 pub fn some<T>(n:T) self::Option<T> { return self::Option<T>.Some(n); }
@@ -56,10 +56,10 @@ pub fn unwrap<T>(x:self::Option<T>, fallback:T) T {
 """, encoding="utf-8")
             if vis:
                 exe = w / "module-exe"
-                run(CLI, "build", app, "--safe", "--opt", "-o", exe)
+                run(CLI, "build", app, "--module-source", str(lib), "--safe", "--opt", "-o", exe)
                 run(exe, code=42)
             else:
-                assert "private generic enum" in run(CLI, "check", app, code=1).stderr
+                assert "private generic enum" in run(CLI, "check", app, "--module-source", str(lib), code=1).stderr
 
 
 if __name__ == "__main__":
