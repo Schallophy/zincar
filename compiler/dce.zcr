@@ -15,241 +15,229 @@
 // data-section symbols unreferenced by a reachable `Global` are dropped; no new IR.
 include "fnmeta.zcr";
 include "ir.zcr";
-
 // A fixed index of every function before pruning, at most half full. Use the
 // full spelling to resolve collisions; function/string record identity is not enough.
-
-fn dce_fn_slot(table, mask, name) {
-    let p = sdata(name);
-    let n = slen(name);
-    var hash = 5381;
-    var i = 0;
-    while (i < n) {
-        hash = hash * 33 + get8(p + i);
-        i = i + 1;
-    }
-    var k = hash & mask;
-    while (1) {
-        let slot = table + k * 8;
-        let f = get64(slot);
-        if (f == 0) { return slot; }
-        let sym = fn_name(f);
-        if (slen(sym) == n && zcr_strncmp(sdata(sym), p, n) == 0) { return slot; }
-        k = (k + 1) & mask;
-    }
-    return 0;
+fn dce_fn_slot(table,mask,name){
+  let p=sdata(name);
+  let n=slen(name);
+  var hash=5381;
+  var i=0;
+  while(i<n){
+    hash=hash*33+get8(p+i);
+    i=i+1;
+  }
+  var k=hash&mask;
+  while(1){
+    let slot=table+k*8;
+    let f=get64(slot);
+    if(f==0){return slot;}
+    let sym=fn_name(f);
+    if(slen(sym)==n&&zcr_strncmp(sdata(sym),p,n)==0){return slot;}
+    k=(k+1)&mask;
+  }
+  return 0;
 }
-
 // Pure definition: deleting it cannot change observable behavior (division/modulo keep their semantics, consistent with opt/LICM).
-fn dce_pure(x) {
-    let k = ik(x);
-    if (k == 1 || k == 2 || k == 12) { return 1; }
-    if (k == 3) {
-        let op = i_f1(x);
-        if (op == 4 || op == 5 || op == IR_U64_UDIV || op == IR_U64_UREM) { return 0; }
-        return 1;
-    }
-    return 0;
+fn dce_pure(x){
+  let k=ik(x);
+  if(k==1||k==2||k==12){return 1;}
+  if(k==3){
+    let op=i_f1(x);
+    if(op==4||op==5||op==IR_U64_UDIV||op==IR_U64_UREM){return 0;}
+    return 1;
+  }
+  return 0;
 }
-
-fn dce_count(x, uc) {
-    var s = 0;
-    while (s < 3) {
-        if (vtag(x + 32, s) == 1) {
-            put64(uc + vnum(x + 32, s) * 8, get64(uc + vnum(x + 32, s) * 8) + 1);
-        }
-        s = s + 1;
+fn dce_count(x,uc){
+  var s=0;
+  while(s<3){
+    if(vtag(x+32,s)==1){
+      put64(uc+vnum(x+32,s)*8,get64(uc+vnum(x+32,s)*8)+1);
     }
-    let k = ik(x);
-    if (k == 9 || k == 13) {
-        var j = 0;
-        let ap = i_argp(x);
-        while (j < i_nargs(x)) {
-            if (get64(ap + j * 16) == 1) {
-                let n = get64(ap + j * 16 + 8);
-                put64(uc + n * 8, get64(uc + n * 8) + 1);
-            }
-            j = j + 1;
-        }
+    s=s+1;
+  }
+  let k=ik(x);
+  if(k==9||k==13){
+    var j=0;
+    let ap=i_argp(x);
+    while(j<i_nargs(x)){
+      if(get64(ap+j*16)==1){
+        let n=get64(ap+j*16+8);
+        put64(uc+n*8,get64(uc+n*8)+1);
+      }
+      j=j+1;
     }
-    return 0;
+  }
+  return 0;
 }
-
 // Intra-function dead temp elimination. "Whole-function use count" is the conservative
 // criterion: a pure definition's dst is kept as long as it has any use; after deletion
 // the next round recomputes, so dead chains (a used only by b, b used by none) are
 // collected round by round. Loop back-edge uses count too, so back-edge values survive.
-fn dce_func_insns(f) {
-    let uc = alloc(TMP_MAX * 8);
-    var changed = 1;
-    var round = 0;
-    while (changed != 0 && round < 8) {
-        changed = 0;
-        var i = 0;
-        while (i < TMP_MAX) { put64(uc + i * 8, 0); i = i + 1; }
-        var x = fn_head(f);
-        while (x != 0) {
-            dce_count(x, uc);
-            if (x == fn_tail(f)) { break; }
-            x = i_next(x);
-        }
-        var prev = 0;
-        x = fn_head(f);
-        while (x != 0) {
-            let nx = i_next(x);
-            let d = i_dst(x);
-            if (d >= 0 && dce_pure(x) != 0 && get64(uc + d * 8) == 0) {
-                if (prev == 0) { put64(f + 24, nx); }
-                else { put64(prev + 104, nx); }
-                if (fn_tail(f) == x) { put64(f + 32, prev); }
-                changed = 1;
-            } else {
-                prev = x;
-            }
-            x = nx;
-        }
-        round = round + 1;
+fn dce_func_insns(f){
+  let uc=alloc(TMP_MAX*8);
+  var changed=1;
+  var round=0;
+  while(changed!=0&&round<8){
+    changed=0;
+    var i=0;
+    while(i<TMP_MAX){put64(uc+i*8,0);i=i+1;}
+    var x=fn_head(f);
+    while(x!=0){
+      dce_count(x,uc);
+      if(x==fn_tail(f)){break;}
+      x=i_next(x);
     }
-    return 0;
-}
-
-fn dce_build_table(h, table, mask) i64 {
-    var f = fns(h);
-    while (f != 0) {
-        let slot = dce_fn_slot(table, mask, fn_name(f));
-        if (get64(slot) == 0) { put64(slot, f); }
-        f = get64(f);
+    var prev=0;
+    x=fn_head(f);
+    while(x!=0){
+      let nx=i_next(x);
+      let d=i_dst(x);
+      if(d>=0&&dce_pure(x)!=0&&get64(uc+d*8)==0){
+        if(prev==0){put64(f+24,nx);}
+        else{put64(prev+104,nx);}
+        if(fn_tail(f)==x){put64(f+32,prev);}
+        changed=1;
+      }else{
+        prev=x;
+      }
+      x=nx;
     }
-    return 0;
+    round=round+1;
+  }
+  return 0;
 }
-
+fn dce_build_table(h,table,mask)i64{
+  var f=fns(h);
+  while(f!=0){
+    let slot=dce_fn_slot(table,mask,fn_name(f));
+    if(get64(slot)==0){put64(slot,f);}
+    f=get64(f);
+  }
+  return 0;
+}
 // Walk calls from main with one byte mark per name-table slot. Marks live
 // beside the table: fn+40 holds the text-parameter flag consumed by inlining.
-fn dce_reach(table, mask, marks, mainf, q) i64 {
-    let main_slot = dce_fn_slot(table, mask, fn_name(mainf));
-    put8(marks + (main_slot - table) / 8, 1);
-    put64(q, mainf);
-    var qn = 1;
-    var qi = 0;
-    while (qi < qn) {
-        let f = get64(q + qi * 8);
-        var x = fn_head(f);
-        while (x != 0) {
-            if (ik(x) == 9) {
-                let slot = dce_fn_slot(table, mask, i_f1(x));
-                if (get64(slot) != 0) {
-                    let mi = (slot - table) / 8;
-                    if (get8(marks + mi) == 0) {
-                        put8(marks + mi, 1);
-                        put64(q + qn * 8, get64(slot));
-                        qn = qn + 1;
-                    }
-                }
-            }
-            if (x == fn_tail(f)) { break; }
-            x = i_next(x);
+fn dce_reach(table,mask,marks,mainf,q)i64{
+  let main_slot=dce_fn_slot(table,mask,fn_name(mainf));
+  put8(marks+(main_slot-table)/8,1);
+  put64(q,mainf);
+  var qn=1;
+  var qi=0;
+  while(qi<qn){
+    let f=get64(q+qi*8);
+    var x=fn_head(f);
+    while(x!=0){
+      if(ik(x)==9){
+        let slot=dce_fn_slot(table,mask,i_f1(x));
+        if(get64(slot)!=0){
+          let mi=(slot-table)/8;
+          if(get8(marks+mi)==0){
+            put8(marks+mi,1);
+            put64(q+qn*8,get64(slot));
+            qn=qn+1;
+          }
         }
-        qi = qi + 1;
+      }
+      if(x==fn_tail(f)){break;}
+      x=i_next(x);
     }
-    return 0;
+    qi=qi+1;
+  }
+  return 0;
 }
-
-fn dce_filter(h, table, mask, marks) i64 {
-    var prev = 0;
-    var cur = fns(h);
-    var newtail = 0;
-    while (cur != 0) {
-        let nx = get64(cur);
-        let slot = dce_fn_slot(table, mask, fn_name(cur));
-        if (get8(marks + (slot - table) / 8) != 0) {
-            if (prev == 0) {
-                set_fns(h, cur);
-            } else {
-                put64(prev, cur);
-            }
-            prev = cur;
-            newtail = cur;
-        }
-        cur = nx;
+fn dce_filter(h,table,mask,marks)i64{
+  var prev=0;
+  var cur=fns(h);
+  var newtail=0;
+  while(cur!=0){
+    let nx=get64(cur);
+    let slot=dce_fn_slot(table,mask,fn_name(cur));
+    if(get8(marks+(slot-table)/8)!=0){
+      if(prev==0){
+        set_fns(h,cur);
+      }else{
+        put64(prev,cur);
+      }
+      prev=cur;
+      newtail=cur;
     }
-    if (prev != 0) {
-        put64(prev, 0);
-    }
-    set_fns_tail(h, newtail);
-    return 0;
+    cur=nx;
+  }
+  if(prev!=0){
+    put64(prev,0);
+  }
+  set_fns_tail(h,newtail);
+  return 0;
 }
-
-fn dce_module(h) {
-    // Find the entry point first. No main means do nothing (not a runnable program).
-    var mainf = 0;
-    var f = fns(h);
-    while (f != 0) {
-        if (zcr_strcmp(sdata(fn_name(f)), "main") == 0) {
-            mainf = f;
-        }
-        f = get64(f);
+fn dce_module(h){
+  // Find the entry point first. No main means do nothing (not a runnable program).
+  var mainf=0;
+  var f=fns(h);
+  while(f!=0){
+    if(zcr_strcmp(sdata(fn_name(f)),"main")==0){
+      mainf=f;
     }
-    if (mainf == 0) {
-        return 0;
-    }
-
-    let n = ir_fn_count(h);
-    let slots = fn_slot_count(n);
-    let mask = slots - 1;
-    let table = fn_meta_alloc(slots * 8);
-    zcr_memset(table, 0, slots * 8);
-    let marks = fn_meta_alloc(slots);
-    zcr_memset(marks, 0, slots);
-    dce_build_table(h, table, mask);
-    let q = fn_meta_alloc(n * 8);
-    dce_reach(table, mask, marks, mainf, q);
-    // Keep only the marked functions; rewire the fns chain and the tail.
-    dce_filter(h, table, mask, marks);
-    fn_meta_free(marks, slots);
-    fn_meta_free(q, n * 8);
-    fn_meta_free(table, slots * 8);
-
-    // Intra-function dead temps (pure definitions with no use in the whole function).
-    f = fns(h);
-    while (f != 0) {
-        dce_func_insns(f);
-        f = get64(f);
-    }
-
-    // Data section: keep only symbols referenced by a `Global` instruction of a **reachable**
-    // function. Strings/globals inside unreachable functions disappear with them.
-    var d = datas(h);
-    while (d != 0) {
-        put64(d + 24, 0);
-        d = get64(d);
-    }
-    f = fns(h);
-    while (f != 0) {
-        var x = fn_head(f);
-        let t = fn_tail(f);
-        while (x != 0) {
-            if (ik(x) == 12) {
-                let hit = data_find(h, i_f1(x));
-                if (hit != 0) { put64(hit + 24, 1); }
-            }
-            if (x == t) { break; }
-            x = i_next(x);
-        }
-        f = get64(f);
-    }
-    var dp = 0;
-    d = datas(h);
-    var dtail = 0;
-    while (d != 0) {
-        let dn = get64(d);
-        if (get64(d + 24) != 0) {
-            if (dp == 0) { set_datas(h, d); } else { put64(dp, d); }
-            dp = d;
-            dtail = d;
-        }
-        d = dn;
-    }
-    if (dp != 0) { put64(dp, 0); }
-    set_datas_tail(h, dtail);
+    f=get64(f);
+  }
+  if(mainf==0){
     return 0;
+  }
+  let n=ir_fn_count(h);
+  let slots=fn_slot_count(n);
+  let mask=slots-1;
+  let table=fn_meta_alloc(slots*8);
+  zcr_memset(table,0,slots*8);
+  let marks=fn_meta_alloc(slots);
+  zcr_memset(marks,0,slots);
+  dce_build_table(h,table,mask);
+  let q=fn_meta_alloc(n*8);
+  dce_reach(table,mask,marks,mainf,q);
+  // Keep only the marked functions; rewire the fns chain and the tail.
+  dce_filter(h,table,mask,marks);
+  fn_meta_free(marks,slots);
+  fn_meta_free(q,n*8);
+  fn_meta_free(table,slots*8);
+  // Intra-function dead temps (pure definitions with no use in the whole function).
+  f=fns(h);
+  while(f!=0){
+    dce_func_insns(f);
+    f=get64(f);
+  }
+  // Data section: keep only symbols referenced by a `Global` instruction of a **reachable**
+  // function. Strings/globals inside unreachable functions disappear with them.
+  var d=datas(h);
+  while(d!=0){
+    put64(d+24,0);
+    d=get64(d);
+  }
+  f=fns(h);
+  while(f!=0){
+    var x=fn_head(f);
+    let t=fn_tail(f);
+    while(x!=0){
+      if(ik(x)==12){
+        let hit=data_find(h,i_f1(x));
+        if(hit!=0){put64(hit+24,1);}
+      }
+      if(x==t){break;}
+      x=i_next(x);
+    }
+    f=get64(f);
+  }
+  var dp=0;
+  d=datas(h);
+  var dtail=0;
+  while(d!=0){
+    let dn=get64(d);
+    if(get64(d+24)!=0){
+      if(dp==0){set_datas(h,d);}else{put64(dp,d);}
+      dp=d;
+      dtail=d;
+    }
+    d=dn;
+  }
+  if(dp!=0){put64(dp,0);}
+  set_datas_tail(h,dtail);
+  return 0;
 }

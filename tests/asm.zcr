@@ -518,6 +518,39 @@ fn as_large_aarch64_elf(st, zas, scratch, env) i64 {
     return 0;
 }
 
+// REX byte stores (sil/dil/r8b/r9b) and indexed/immediate LEA encodings.
+fn as_rex_bytes(st, zas, scratch, env) i64 {
+    let src = alloc(1024);
+    tst_path(src, scratch, "rex-bytes.s");
+    let exe = alloc(1024);
+    tst_path(exe, scratch, "rex-bytes.bin");
+    let input = ".text\n_start:\n  sub rsp, 32\n  mov rsi, 136\n  mov [rsp], sil\n  mov rdi, 119\n  mov [rsp+1], dil\n  mov r8, 102\n  mov [rsp+2], r8b\n  mov r9, 85\n  mov [rsp+3], r9b\n  mov eax, [rsp]\n  mov rcx, 1432778632\n  cmp rax, rcx\n  jne fail\n  mov r8, 3\n  mov rdi, 4\n  lea r15, [r8+rdi]\n  cmp r15, 7\n  jne fail\n  lea r10, [r8+rdi*4]\n  cmp r10, 19\n  jne fail\n  lea r11d, [r8+rdi*4]\n  cmp r11, 19\n  jne fail\n  mov rdi, 42\n  mov rax, 60\n  syscall\nfail:\n  mov rdi, 1\n  mov rax, 60\n  syscall\n";
+    let av = alloc(5 * 8);
+    put64(av + 0, zas);
+    put64(av + 8, src);
+    put64(av + 16, "--target=linux-x86_64");
+    put64(av + 24, 0);
+    let image = alloc(CAS_CAP);
+    if (tst_write_str(src, input, env) != 0) {
+        tst_bad(st, "cannot write REX byte-store fixture");
+        return 0;
+    }
+    let r = tst_capture(av, env, image, CAS_CAP - 1);
+    if (tst_code(r) != 0 || tst_write_n(exe, image, tst_len(r), env) != 0 ||
+        tst_chmod_x(exe) != 0) {
+        tst_bad(st, "REX byte-store fixture did not assemble");
+        return 0;
+    }
+    put64(av + 0, exe);
+    put64(av + 8, 0);
+    if (tst_run_quiet(av, env) != 42) {
+        tst_bad(st, "REX byte stores or indexed LEA produced the wrong value");
+    } else {
+        tst_ok(st, "REX byte stores and indexed LEA execute correctly");
+    }
+    return 0;
+}
+
 fn as_dec(p, n) i64 {
     var i = 0;
     while (i < n && (get8(p + i) == 32 || get8(p + i) == 10 || get8(p + i) == 13 || get8(p + i) == 9)) {
@@ -919,6 +952,7 @@ fn main(hp, sp) i64 {
 
     as_large_elf(st, zas, scratch, env);
     as_large_aarch64_elf(st, zas, scratch, env);
+    as_rex_bytes(st, zas, scratch, env);
 
     tst_out("Additional: determinism (same input twice, bytes must be identical)\n");
     let d1 = alloc(OUT_CAP);
