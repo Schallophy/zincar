@@ -1,5 +1,6 @@
 module io;
 
+import "f64_format.zcr";
 include "sliceio.zcr";
 
 // Standard streams are Zincar's portable process descriptors.
@@ -16,10 +17,69 @@ pub fn write_text(fd: i64, text: str) i64 { return io_write_str(fd, text); }
 /// Write text and one additional LF. Return zero or a negative I/O error.
 pub fn write_line(fd: i64, text: str) i64 { return io_write_line(fd, text); }
 
+/// Write text to standard output without adding a line ending. Return 0 or a negative I/O error.
+pub fn print(text: str) i64 { return io_write_str(self::STDOUT, text); }
+/// Write text to standard error without adding a line ending. Return 0 or a negative I/O error.
+pub fn eprint(text: str) i64 { return io_write_str(self::STDERR, text); }
 /// Append one LF; preserve any existing newline. Return 0 or a negative I/O error.
 pub fn println(text: str) i64 { return self::write_line(self::STDOUT, text); }
 /// Write text and one LF to standard error. Return zero or a negative error.
 pub fn eprintln(text: str) i64 { return self::write_line(self::STDERR, text); }
+
+// f-string formatting helpers. Each writes one formatted value to fd and
+// returns 0 or a negative error. The only storage is a small stack buffer;
+// there is no heap allocation, intermediate string, or runtime format parser.
+fn io_fmt_i64(fd: i64, value: i64) i64 {
+    var buf: [24]u8 = [];
+    var i = 24;
+    var neg = 0;
+    var m = value;
+    if (m < 0) { neg = 1; }
+    while (m != 0) {
+        var d = m % 10;
+        if (d < 0) { d = 0 - d; }
+        i = i - 1;
+        buf[i] = (48 + d).trunc_u8();
+        m = m / 10;
+    }
+    if (i == 24) { i = 23; buf[i] = 48; }
+    if (neg != 0) { i = i - 1; buf[i] = 45; }
+    let n = 24 - i;
+    let r = io_write_all(fd, buf[i..24]);
+    if (r < 0) { return r; }
+    if (r != n) { return 0 - 5; }
+    return 0;
+}
+
+fn io_fmt_u64(fd: i64, value: u64) i64 {
+    var buf: [24]u8 = [];
+    var i = 24;
+    var m: u64 = value;
+    if (m == 0) { i = 23; buf[23] = 48; }
+    while (m != 0) {
+        let d: u64 = urem64(m, 10);
+        m = udiv64(m, 10);
+        i = i - 1;
+        buf[i] = (48 + d).trunc_u8();
+    }
+    let n = 24 - i;
+    let r = io_write_all(fd, buf[i..24]);
+    if (r < 0) { return r; }
+    if (r != n) { return 0 - 5; }
+    return 0;
+}
+
+fn io_fmt_bool(fd: i64, value: bool) i64 {
+    if (value != 0) { return io_write_str(fd, "true"); }
+    return io_write_str(fd, "false");
+}
+
+// f64 formatting uses the canonical bit-pattern kernel (lib/f64_format.zcr):
+// ordinary f64 values are passed as the u64 bits from f64_to_bits, so this
+// helper and the kernel work on every backend/target once a value exists.
+fn io_fmt_f64(fd: i64, bits: u64) i64 {
+    return f64_format::write_bits(fd, bits);
+}
 
 /// Write the complete view, then one LF. Includes embedded NUL bytes;
 /// no allocation or payload copy. Returns 0 or a negative errno.

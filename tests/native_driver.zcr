@@ -351,5 +351,23 @@ fn main(hp, sp) i64 {
     if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "temporary raw test files clean up exactly"); }
     else { tst_bad(st, "raw test left unexpected files"); }
 
+    let f_fstr = alloc(1024);
+    let exe_fstr = alloc(1024);
+    tst_path(f_fstr, work, "fstr.zcr");
+    tst_path(exe_fstr, work, "fstrapp");
+    tst_write_str(f_fstr, "use std.io\nfn main() i64 {\n    io::println(f\"answer={40 + 2}\");\n    return 42;\n}\n", env);
+    let r9 = nd_run_shell("exec zincar build fstr.zcr -o fstrapp", work, clean_env, out, ND_OUT_CAP - 1);
+    let rr9 = nd_run_program(exe_fstr, work, clean_env, out, ND_OUT_CAP - 1);
+    let fstr_want = "answer=42\n";
+    if (tst_code(r9) == 0 && tst_len(r9) == 0 && tst_code(rr9) == 42 &&
+        tst_len(rr9) == zcr_strlen(fstr_want) &&
+        tst_eq(out, tst_len(rr9), fstr_want, zcr_strlen(fstr_want)) != 0) {
+        tst_ok(st, "f-string through embedded std.io builds and prints exactly");
+    } else { tst_bad(st, "f-string native proof failed"); }
+    sys_unlink(exe_fstr);
+    sys_unlink(f_fstr);
+    if (nd_dir_exact(work, names, 6) != 0) { tst_ok(st, "f-string test leaves exact directory contents"); }
+    else { tst_bad(st, "f-string test left unexpected files"); }
+
     return tst_summary(st, "NATIVE DRIVER");
 }

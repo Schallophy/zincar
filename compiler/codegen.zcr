@@ -1086,6 +1086,7 @@ fn c_binop(g, o, ol, a, b, line) {
 // x not being a constant in `alloc(x)` and B not existing in `const A = B;` are not the same thing.
 fn c_try(g, x, out) {
     let k = n_kind(x);
+    if (k == AST_FSTRING) { fstr_value_fail(g, n_line(x)); return 0; }
 
     if (k == 13) {                       // integer
         put64(out, n_extra(x));
@@ -3365,6 +3366,194 @@ fn gen_u64op(g, e, line, op) i64 {
     return vnew(g, 1, t);
 }
 
+// ---------------------------------------------------------------------------
+// f-strings: format-output templates, not values. A supported std.io sink
+// lowers directly to writes and stack-buffered decimal/bool helpers.
+// ---------------------------------------------------------------------------
+
+fn fstr_value_fail(g, line) i64 {
+    g_fail(g, line, "f-string is not a value and is only allowed in calls to io::print, io::println, io::eprint, io::eprintln, io::write_text, or io::write_line");
+    return 0;
+}
+
+fn fstr_sink_kind(fnode) i64 {
+    if (fn_is_stdio(fnode) == 0) { return 0; }
+    let p = n_name(fnode);
+    let n = n_namelen(fnode);
+    if (name_is(p, n, "mod.io.print", 12)) { return 1; }
+    if (name_is(p, n, "mod.io.println", 14)) { return 2; }
+    if (name_is(p, n, "mod.io.eprint", 13)) { return 3; }
+    if (name_is(p, n, "mod.io.eprintln", 15)) { return 4; }
+    if (name_is(p, n, "mod.io.write_text", 17)) { return 5; }
+    if (name_is(p, n, "mod.io.write_line", 17)) { return 6; }
+    return 0;
+}
+
+fn fstr_sink_newline(kind) i64 {
+    if (kind == 2 || kind == 4 || kind == 6) { return 1; }
+    return 0;
+}
+
+fn fstr_expr_type(g, e) i64 {
+    if (n_kind(e) == 13 && n_blob(e) != 0) { return 9; }
+    return expr_type(g, e);
+}
+
+fn fstr_kind(tc) i64 {
+    if (tc == LANG_F64) { return 5; }
+    if (is_named(tc) != 0) { return 0; }
+    if (tc_is_string(tc) != 0) { return 4; }
+    if (tc_is_slice(tc) != 0) { return 0; }
+    if (tc_arr_len(tc) != 0) { return 0; }
+    if (tc_depth(tc) != 0) { return 0; }
+    let b = tc_base(tc);
+    if (b >= 1 && b <= 4) { return 1; }
+    if (b >= 5 && b <= 8) { return 2; }
+    if (b == 9) { return 3; }
+    return 0;
+}
+
+fn fstr_type_fail(g, line, tc) i64 {
+    g_pre(g, line);
+    zcr_eprint("f-string cannot format ");
+    if (tc == 0) { zcr_eprint("an untyped expression"); }
+    else { zcr_eprint("type "); g_type(tc); }
+    g_done(" (supported types: i8, i16, i32, i64, u8, u16, u32, u64, bool, str, f64)");
+    return 0;
+}
+
+fn fstr_call(g, dst, name, a, b) i64 {
+    let argv = vbump(g, 16);
+    put64(argv, a);
+    put64(argv + 8, b);
+    emit_call(g, dst, str_new(GH(g), name, zcr_strlen(name)), argv, 2);
+    return 0;
+}
+
+fn fstr_op(g, status, done, name, a, b) i64 {
+    let r = new_tmp(g);
+    fstr_call(g, r, name, a, b);
+    let neg = new_tmp(g);
+    emit_binop(g, neg, 11, vnew(g, 1, r), vnew(g, 0, 0));
+    let fail = new_lab(g);
+    let next = new_lab(g);
+    emit_br(g, vnew(g, 1, neg), fail, next);
+    emit_label(g, fail);
+    emit_copy(g, status, vnew(g, 1, r));
+    emit_jump(g, done);
+    emit_label(g, next);
+    return 0;
+}
+
+fn fstr_literal(g, fd, p, n, status, done) i64 {
+    if (n <= 0) { return 0; }
+    let t = new_tmp(g);
+    emit_global(g, t, intern(g, p, n));
+    fstr_op(g, status, done, "io_write_str", fd, vnew(g, 1, t));
+    return 0;
+}
+
+fn fstr_eval(g, fstr, st) i64 {
+    var count = 0;
+    var c = n_child(fstr);
+    while (c != 0) {
+        if (n_kind(c) != AST_FSTRING_TEXT) { count = count + 1; }
+        c = n_sib(c);
+    }
+    var vals = 0;
+    var kinds = 0;
+    if (count > 0) {
+        vals = vbump(g, count * 8);
+        kinds = vbump(g, count * 8);
+    }
+    put64(st + 24, vals);
+    put64(st + 32, kinds);
+    put64(st + 40, 0);
+    c = n_child(fstr);
+    while (c != 0) {
+        if (n_kind(c) != AST_FSTRING_TEXT) {
+            let tc = fstr_expr_type(g, c);
+            let k = fstr_kind(tc);
+            if (k == 0) {
+                if (tc == 0) { gen_expr(g, c); }
+                fstr_type_fail(g, n_line(c), tc);
+            }
+            let idx = get64(st + 40);
+            put64(get64(st + 32) + idx * 8, k);
+            if (k == 5) {
+                put64(get64(st + 24) + idx * 8, as_temp(g, gen_fp(g, c)));
+            } else {
+                put64(get64(st + 24) + idx * 8, as_temp(g, gen_expr(g, c)));
+            }
+            put64(st + 40, idx + 1);
+        }
+        c = n_sib(c);
+    }
+    return 0;
+}
+
+fn fstr_emit_parts(g, fstr, st) i64 {
+    put64(st + 40, 0);
+    var c = n_child(fstr);
+    while (c != 0) {
+        if (n_kind(c) == AST_FSTRING_TEXT) {
+            fstr_literal(g, get64(st + 0), n_blob(c), n_extra(c),
+                         get64(st + 8), get64(st + 16));
+        } else {
+            let idx = get64(st + 40);
+            let k = get64(get64(st + 32) + idx * 8);
+            let val = get64(get64(st + 24) + idx * 8);
+            if (k == 1) { fstr_op(g, get64(st + 8), get64(st + 16), "mod.io.io_fmt_i64", get64(st + 0), val); }
+            else if (k == 2) { fstr_op(g, get64(st + 8), get64(st + 16), "mod.io.io_fmt_u64", get64(st + 0), val); }
+            else if (k == 3) { fstr_op(g, get64(st + 8), get64(st + 16), "mod.io.io_fmt_bool", get64(st + 0), val); }
+            else if (k == 4) { fstr_op(g, get64(st + 8), get64(st + 16), "io_write_str", get64(st + 0), val); }
+            else { fstr_op(g, get64(st + 8), get64(st + 16), "mod.io.io_fmt_f64", get64(st + 0), val); }
+            put64(st + 40, idx + 1);
+        }
+        c = n_sib(c);
+    }
+    return 0;
+}
+
+fn gen_fstring_sink(g, e, fnode, sink, want_dst) i64 {
+    let st = alloc(64);
+    let first = n_child(e);
+    var fstr = first;
+    if (sink >= 5) {
+        let p0 = n_child(fnode);
+        tc_check_arg(g, e, p0, first, 0);
+        put64(st + 0, as_temp(g, gen_expr(g, first)));
+        fstr = n_sib(first);
+    } else {
+        var dv = 1;
+        if (sink == 3 || sink == 4) { dv = 2; }
+        put64(st + 0, as_temp(g, vnew(g, 0, dv)));
+    }
+    fstr_eval(g, fstr, st);
+    let status = new_tmp(g);
+    emit_const(g, status, 0);
+    put64(st + 8, status);
+    var done = 0;
+    if (n_child(fstr) != 0 || fstr_sink_newline(sink) != 0) { done = new_lab(g); }
+    put64(st + 16, done);
+    fstr_emit_parts(g, fstr, st);
+    if (fstr_sink_newline(sink) != 0) {
+        fstr_literal(g, get64(st + 0), "\n", 1, get64(st + 8), get64(st + 16));
+    }
+    if (done != 0) { emit_label(g, done); }
+    if (want_dst == 0) { return 0; }
+    return vnew(g, 1, status);
+}
+
+fn call_fstring_arg(e) i64 {
+    var a = n_child(e);
+    while (a != 0) {
+        if (n_kind(a) == AST_FSTRING) { return a; }
+        a = n_sib(a);
+    }
+    return 0;
+}
+
 fn gen_call(g, e, want_dst) {
     if (is_argv_view(e)) { g_fail(g, n_line(e), "argv_view requires a direct scoped []u8 argument"); }
     if (is_str_view(e)) { g_fail(g, n_line(e), "str_view requires a direct scoped []u8 argument"); }
@@ -3494,6 +3683,20 @@ fn gen_call(g, e, want_dst) {
     }
     let fnode = get64(sig + 48);
     let nslots = get64(sig + 24);
+    let sink = fstr_sink_kind(fnode);
+    if (sink != 0) {
+        var fa = 0;
+        if (sink >= 5) {
+            let second = n_sib(n_child(e));
+            if (second != 0 && n_kind(second) == AST_FSTRING) { fa = second; }
+        } else {
+            let only = n_child(e);
+            if (only != 0 && n_kind(only) == AST_FSTRING) { fa = only; }
+        }
+        if (fa != 0) { return gen_fstring_sink(g, e, fnode, sink, want_dst); }
+    }
+    let stray = call_fstring_arg(e);
+    if (stray != 0) { fstr_value_fail(g, n_line(stray)); }
     if (n_kind(fnode) == AST_C_IMPORT && !get64(g + 232)) {
         g_fail(g, line, "external C calls require unsafe");
     }
@@ -3889,6 +4092,7 @@ fn gen_order(g, e, op) {
 
 fn gen_expr(g, e) {
     let k = n_kind(e);
+    if (k == AST_FSTRING) { return fstr_value_fail(g, n_line(e)); }
     if (k == AST_BORROW_MUT) {
         g_fail(g, n_line(e), "mutable borrow is only valid as a direct argument to a mut parameter");
     }
@@ -5703,7 +5907,7 @@ fn gen_program(g, prog) {
     f = n_child(prog);
     while (f != 0) {
         if (n_kind(f) == 2) {
-            put64(f + 48, resolve_bound(g, fn_ret(f)) | (fn_is_unsafe(f) << 63));
+            put64(f + 48, resolve_bound(g, fn_ret(f)) | (fn_is_stdio(f) << 62) | (fn_is_unsafe(f) << 63));
             var pn = n_child(f);
             while (pn != 0) {
                 put64(pn + 48, resolve_bound(g, n_extra(pn)));
