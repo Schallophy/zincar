@@ -820,7 +820,7 @@ fn ll_inst(g, f, x) {
         let va = ll_op(g, x + 32, 0);
         let vb = ll_op(g, x + 32, 1);
         if (ir_f64(op)) { return ll_f64(g, x, op, va, vb); }
-        if (op >= 11) {
+        if (op >= 11 && op <= 16) {
             let r = ll_new(g);
             bo_num(g, "  %v", r);
             bo(g, " = icmp ");
@@ -837,7 +837,7 @@ fn ll_inst(g, f, x) {
             ll_st(g, i_dst(x), z);
             return 0;
         }
-        if (op == 9 || op == 10) {
+        if (op == 9 || op == 10 || op == IR_U64_USHR) {
             // Shifts of >=64 are poison in LLVM; native takes only the low 6 bits, so align explicitly.
             let m = ll_new(g);
             bo_num(g, "  %v", m);
@@ -847,7 +847,9 @@ fn ll_inst(g, f, x) {
             let r = ll_new(g);
             bo_num(g, "  %v", r);
             bo(g, " = ");
-            if (op == 9) { bo(g, "shl"); } else { bo(g, "ashr"); }
+            if (op == 9) { bo(g, "shl"); }
+            else if (op == 10) { bo(g, "ashr"); }
+            else { bo(g, "lshr"); }
             bo(g, " i64 ");
             ll_val(g, x + 32, 0, va);
             bo_num(g, ", %v", m);
@@ -866,6 +868,8 @@ fn ll_inst(g, f, x) {
         else if (op == 6) { bo(g, "and"); }
         else if (op == 7) { bo(g, "or"); }
         else if (op == 8) { bo(g, "xor"); }
+        else if (op == IR_U64_UDIV) { bo(g, "udiv"); }
+        else if (op == IR_U64_UREM) { bo(g, "urem"); }
         else { bo(g, "add"); }
         bo(g, " i64 ");
         ll_val(g, x + 32, 0, va);

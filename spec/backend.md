@@ -65,6 +65,7 @@ All 13 IR instructions are implemented on macos-aarch64:
 | `Const` / `Copy` | `store` / `load` |
 | `Binop` 1–10 | `add/sub/mul/sdiv/srem/and/or/xor/shl/ashr` |
 | `Binop` 11–16 | `icmp` + `zext i1 to i64` |
+| `Binop` 17–19 | `lshr` / `udiv` / `urem i64` (`u64.ushr` / `u64.udiv` / `u64.urem`; shift count masked to 6 bits) |
 | `Label/Jump/Branch` | LLVM basic block + `br` |
 | `Call` / `Ret` | `call i64` / `ret i64` |
 | `Load` / `Store` | `load i8/i16/i32/i64` + `zext`; `trunc` + `store` |

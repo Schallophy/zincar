@@ -21,52 +21,6 @@ static const HelperDef kHelpers[] = {
     {"ztr_u64", "fn ztr_u64(x: i64) u64 { return x; }\n"},
     {"ztr_bool", "fn ztr_bool(x: i64) bool { return x != 0; }\n"},
 
-    {"ztr_ushr64",
-     "fn ztr_ushr64(a: i64, sh: i64) u64 {\n"
-     "    if (sh == 0) { return a; }\n"
-     "    let mask = (1 << (64 - sh)) - 1;\n"
-     "    return (a >> sh) & mask;\n"
-     "}\n"},
-    {"ztr_udiv64",
-     "fn ztr_udiv64(a: i64, b: i64) u64 {\n"
-     "    let ub: u64 = b;\n"
-     "    if (ub == 0) { panic(\"division by zero\"); }\n"
-     "    let ua: u64 = a;\n"
-     "    var q: u64 = 0;\n"
-     "    var r: u64 = 0;\n"
-     "    var i = 63;\n"
-     "    while (i >= 0) {\n"
-     "        let carry = (r >> 63) & 1;\n"
-     "        let inbit = (ua >> i) & 1;\n"
-     "        let ubit: u64 = inbit;\n"
-     "        r = (r << 1) | ubit;\n"
-     "        if (carry != 0 || r >= ub) {\n"
-     "            r = r - ub;\n"
-     "            let qbit: u64 = 1 << i;\n"
-     "            q = q | qbit;\n"
-     "        }\n"
-     "        i = i - 1;\n"
-     "    }\n"
-     "    return q;\n"
-     "}\n"},
-    {"ztr_urem64",
-     "fn ztr_urem64(a: i64, b: i64) u64 {\n"
-     "    let ub: u64 = b;\n"
-     "    if (ub == 0) { panic(\"division by zero\"); }\n"
-     "    let ua: u64 = a;\n"
-     "    var r: u64 = 0;\n"
-     "    var i = 63;\n"
-     "    while (i >= 0) {\n"
-     "        let carry = (r >> 63) & 1;\n"
-     "        let inbit = (ua >> i) & 1;\n"
-     "        let ubit: u64 = inbit;\n"
-     "        r = (r << 1) | ubit;\n"
-     "        if (carry != 0 || r >= ub) { r = r - ub; }\n"
-     "        i = i - 1;\n"
-     "    }\n"
-     "    return r;\n"
-     "}\n"},
-
     {"ztr_rotl32",
      "fn ztr_rotl32(x: u32, r: i64) u32 {\n"
      "    if (r == 0) { return x; }\n"

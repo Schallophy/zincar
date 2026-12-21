@@ -30,6 +30,7 @@ static const char* kReservedWords[] = {
     // builtin names and type names cannot be ordinary identifiers
     "alloc", "len", "ptr", "get8", "get64", "put8", "put64", "panic",
     "slice_copy", "slice_overlaps", "view_mut", "read_view", "write_view",
+    "ushr64", "udiv64", "urem64",
     "sys_read", "sys_write", "sys_open", "sys_close", "sys_exit", "sys_fork",
     "sys_execve", "sys_wait4", "sys_pipe", "sys_dup2", "sys_getpid", "sys_mkdir",
     "sys_unlink", "sys_chmod", "sys_access", "sys_chdir", "sys_stat",
@@ -43,7 +44,7 @@ static const char* kReservedWords[] = {
 
 static const char* kHelperNames[] = {
     "ztr_i8", "ztr_i16", "ztr_i32", "ztr_i64", "ztr_u8", "ztr_u16", "ztr_u32", "ztr_u64",
-    "ztr_bool", "ztr_ushr64", "ztr_udiv64", "ztr_urem64", "ztr_rotl32", "ztr_rotl64",
+    "ztr_bool", "ztr_rotl32", "ztr_rotl64",
     "ztr_bswap32", "ztr_bswap64", "ztr_memcpy", "ztr_memset", "ztr_memcmp",
     nullptr
 };
