@@ -40,6 +40,32 @@ INTEL_PROTECTED_LIVE = frozenset({
     b"tests/fixtures/macho-intel/seed-abi.zcr",
 })
 
+# The frozen predecessor manifest hashes these source inputs, and the trusted
+# verifier runs the remaining bootstrap and policy gates from the checkout.
+# Any PR that can change the frozen-source recipe, chain replay, policy gates,
+# or the CI/provenance machinery itself must run the complete cold proof.
+COLD_PREFIXES = (
+    b".github/workflows/", b"bootstrap/", b"seed/", b"cc/", b"asm0/",
+    b"rt/", b"ir/", b"limits/",
+)
+COLD_PATH_PREFIXES = (
+    b"tools/bootstrap", b"tools/anchor", b"tools/ci_", b"tests/bootstrap",
+    b"tests/anchor", b"tests/ci_", b"tests/windows_install",
+)
+COLD_PATHS = frozenset({
+    b"bootstrap.lock", b"bin/zincar", b"zincarc", b"bin/zincar.cmd",
+    b"compiler/limits.zcr", b"examples/hello.zcr", b"tools/tool_policy.py",
+    b"tools/windows_cold.py", b"tools/windows_bridge.cas",
+    b"tools/capacity_gate.py", b"tools/stack_gate.py", b"tools/frame_gate.py",
+    b"tools/guard_gate.py", b"tools/ci-intel-anchor.json",
+    b"tests/windows-native.cmd",
+})
+
+
+def cold_path(path):
+    return (path in COLD_PATHS or path.startswith(COLD_PREFIXES)
+            or path.startswith(COLD_PATH_PREFIXES))
+
 
 def intel_dependency_class(path):
     # Conservative ASCII normal path grammar and explicit typed source classes.
@@ -142,6 +168,26 @@ def intel_install(event, base, head, merge, env):
     return "receipt"
 
 
+def cold_proof(event, base, head, merge, env):
+    """Decide whether the layered full cold bootstrap/trust proof must run."""
+    if event != "pull_request":
+        return True, "non-PR event: full cold bootstrap and trust proof"
+    if env.get("CI_FORCE_COLD") == "true":
+        return True, "cold proof requested by workflow input or PR label"
+    try:
+        paths = changed_paths(base, head, merge)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return True, "unverified PR diff: full cold proof"
+    for path in paths:
+        if cold_path(path):
+            return True, "bootstrap-critical path: " + path.decode("utf-8", "replace")
+    return False, "normal PR: trusted predecessor fast path when available"
+
+
+def safe_output(text):
+    return "".join(ch if 32 <= ord(ch) < 127 and ch not in "\r\n" else "?" for ch in text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--event", required=True)
@@ -156,6 +202,10 @@ def main():
     install = intel_install(args.event, args.base, args.head, args.merge, os.environ)
     print(f"Intel installation routing: {install}", file=sys.stderr)
     values.append(f"intel_install={install}\n")
+    cold, cold_reason = cold_proof(args.event, args.base, args.head, args.merge, os.environ)
+    print(f"Cold proof routing: {'run' if cold else 'skip'}: {cold_reason}", file=sys.stderr)
+    values.append(f"cold={'run' if cold else 'skip'}\n")
+    values.append(f"cold_reason={safe_output(cold_reason)}\n")
     if args.actions_output:
         with args.actions_output.open("a", encoding="ascii") as output:
             output.writelines(values)

@@ -474,7 +474,7 @@ class Publication(unittest.TestCase):
                                   fixtures=ROOT / "tests/fixtures/c-abi")
 
 
-    def verify_recovery(self, root):
+    def verify_recovery(self, root, *, source_rebuild=True):
         self.assertTrue((root / "installed hello.exe").is_file())
         cache = root / ".build/windows-x86_64"
         current = cache / "current"
@@ -502,19 +502,81 @@ class Publication(unittest.TestCase):
         self.assertEqual(current.read_text().strip(), tag)
         seed.write_bytes(original)
 
-        # Retry with a broken current compiler. A cached driver must neither
-        # mask this error nor lose its last working toolchain.
-        (root / "compiler/main.zcr").write_bytes(b"fn broken(\n")
-        failed = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        self.assertNotEqual(failed.returncode, 0)
-        self.assertIn(b"Building seed from Python seed", failed.stdout)
-        self.assertEqual(current.read_text().strip(), tag)
-        self.assertEqual(build(), expected)
-        self.assertEqual((root / hello[-1]).read_bytes(), prior)
+        if source_rebuild:
+            # Retry with a broken current compiler. A cached driver must neither
+            # mask this error nor lose its last working toolchain.
+            (root / "compiler/main.zcr").write_bytes(b"fn broken(\n")
+            failed = subprocess.run(install, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn(b"Building seed from Python seed", failed.stdout)
+            self.assertEqual(current.read_text().strip(), tag)
+            self.assertEqual(build(), expected)
+            self.assertEqual((root / hello[-1]).read_bytes(), prior)
+        else:
+            print("WINDOWS FAST INSTALL: source-rebuild recovery is layered in the cold job",
+                  flush=True)
         current.write_text("../not-a-generation\n")
         rejected = subprocess.run([*cmd, *hello], cwd=root, env=env, capture_output=True)
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn(b"--install", rejected.stderr)
+
+
+def fast_installed(prepared_pairs):
+    """Exact-HEAD installed acceptance without repeating bootstrap --install.
+
+    The pair was rebuilt and verified from a trusted main predecessor for this
+    exact checkout by tools/anchor_artifact.py verify-current. Stage the same
+    disposable source roots, build only the fresh JIT runner, publish the
+    verified generation and run both real installed lanes plus non-rebuild
+    recovery checks. Full from-source installation and failure recovery stay
+    in the cold/layered job.
+    """
+    if sys.platform != "win32":
+        raise RuntimeError("Windows fast installed acceptance requires native Windows")
+    compiler_path, assembler_path = prepared_pairs
+    compiler = compiler_path.read_bytes()
+    assembler = assembler_path.read_bytes()
+    if not compiler or not assembler:
+        raise ValueError("empty verified Windows current pair")
+    workers = runpy.run_path(str(ROOT / "tests/windows_install_workers.py"))
+    parallel = os.environ.get("ZINCAR_WINDOWS_INSTALL_SERIAL") != "1"
+    with workers["scratch"]() as core, workers["scratch"]() as native, \
+            workers["scratch"]() as build:
+        for path in (core, native, build):
+            BOOT["stage_sources"](path, windows=True)
+        started = perf_counter()
+        jit_runner = BOOT["build_windows_jit"](build)
+        print(f"WINDOWS FAST INSTALL built fresh JIT runner ({perf_counter()-started:.3f}s)",
+              flush=True)
+        core_cache = core / ".build/windows-x86_64"
+        release = BOOT["publish_windows"](core_cache, compiler, assembler, jit_runner)
+        tag = (core_cache / "current").read_text().strip()
+        installed = tuple((release / name).read_bytes() for name in INSTALLED_TOOLS)
+        if key(installed) != tag:
+            raise ValueError("fast Windows publication hash mismatch")
+        if any((core / "bin" / name).exists() for name in INSTALLED_TOOLS):
+            raise ValueError("fast Windows publication leaked tools into source bin/")
+        native_cache = native / ".build/windows-x86_64"
+        copied = BOOT["publish_windows"](native_cache, *installed)
+        if (copied.name != tag
+                or tuple((copied / name).read_bytes() for name in INSTALLED_TOOLS) != installed):
+            raise ValueError("fast Windows second root publication mismatch")
+        workers["run_lanes"](Path(__file__).resolve(), {"core": core, "native": native},
+                             parallel=parallel)
+        started = perf_counter()
+        Publication().verify_recovery(core, source_rebuild=False)
+        print(f"WINDOWS FAST INSTALL recovery checks ({perf_counter()-started:.3f}s)", flush=True)
+    # The fast path keeps the portable publication and handoff unit contracts.
+    loader = unittest.TestLoader()
+    suite = unittest.TestSuite()
+    for case in (ToolHandoff, CorePaths, WorkerIsolation):
+        suite.addTests(loader.loadTestsFromTestCase(case))
+    suite.addTest(Publication("test_commit_and_recovery"))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+    print("WINDOWS FAST INSTALL PASS: verified exact-HEAD pair, installed CLI/publication/JIT/core",
+          flush=True)
 
 
 class WorkerIsolation(unittest.TestCase):
@@ -600,5 +662,8 @@ def installed_lane(args):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--installed-lane"]:
         installed_lane(sys.argv[2:])
+    elif sys.argv[1:2] == ["--prepared-pair"]:
+        pair = Path(sys.argv[2]).resolve(strict=True)
+        fast_installed((pair / "compiler.exe", pair / "assembler.exe"))
     else:
         unittest.main(verbosity=2)
