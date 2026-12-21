@@ -46,9 +46,9 @@
 //   +16 col
 //   +24 ptr    start of the original text (int: with the 0x prefix; str: inside the quotes)
 //   +32 len    length of the original text
-//   +40 value  an int's 64-bit constant bit pattern; f-string continues-with-expression flag
-//   +48 blob   unescaped bytes of a str; an int's optional suffix type code (0 none, 1..8 scalar)
-//   +56 blen   length of the unescaped bytes of a str; int flags (bit0 hexadecimal, bit1 pending minus)
+//   +40 value  int bits; f-string continues-with-expression flag
+//   +48 blob   str bytes; int suffix code (0 none, 1..8 scalar)
+//   +56 blen   str byte length; int flags (bit0 hex, bit1 pending minus)
 //
 // Not squeezing value and blob into one slot: the IR lesson (61-bit truncation) shows that
 // packing that "is good enough in most cases" leaves a hidden limit at the waist.
@@ -60,8 +60,6 @@ include "diag.zcr";
 // placeholder follows and 0 for the final chunk; blob/blen hold decoded bytes.
 const TK_FSTR = 7;
 
-// Integer suffix type codes in token +48, matching the parser/codegen scalar codes.
-// Integer token flags in +56.
 const LIT_SUF_I8 = 1;
 const LIT_SUF_I16 = 2;
 const LIT_SUF_I32 = 3;
@@ -292,69 +290,31 @@ fn lx_one(b) {
 // Scanning the three kinds of token
 // ---------------------------------------------------------------------------
 
-// Integer suffixes are matched as complete identifiers. Unknown attached
-// text such as 123abc or 1u64x is rejected instead of being split into an int
-// and an identifier; a separated `1 u64` remains two ordinary tokens.
 fn lx_suffix_code(p, n) {
+    if (n != 2 && n != 3) { return 0; }
+    var k = 0;
+    if (get8(p) == 117) { k = 4; }
+    else if (get8(p) != 105) { return 0; }
     if (n == 2) {
-        if (zcr_strncmp(p, "i8", 2) == 0) { return LIT_SUF_I8; }
-        if (zcr_strncmp(p, "u8", 2) == 0) { return LIT_SUF_U8; }
+        if (get8(p + 1) == 56) { return k + 1; }
         return 0;
     }
-    if (n == 3) {
-        if (zcr_strncmp(p, "i16", 3) == 0) { return LIT_SUF_I16; }
-        if (zcr_strncmp(p, "u16", 3) == 0) { return LIT_SUF_U16; }
-        if (zcr_strncmp(p, "i32", 3) == 0) { return LIT_SUF_I32; }
-        if (zcr_strncmp(p, "u32", 3) == 0) { return LIT_SUF_U32; }
-        if (zcr_strncmp(p, "i64", 3) == 0) { return LIT_SUF_I64; }
-        if (zcr_strncmp(p, "u64", 3) == 0) { return LIT_SUF_U64; }
-        return 0;
-    }
+    let a = get8(p + 1);
+    let b = get8(p + 2);
+    if (a == 49 && b == 54) { return k + 2; }
+    if (a == 51 && b == 50) { return k + 3; }
+    if (a == 54 && b == 52) { return k + 4; }
     return 0;
 }
 
-fn lx_suffix_name(c) {
-    if (c == LIT_SUF_I8) { return "i8"; }
-    if (c == LIT_SUF_I16) { return "i16"; }
-    if (c == LIT_SUF_I32) { return "i32"; }
-    if (c == LIT_SUF_I64) { return "i64"; }
-    if (c == LIT_SUF_U8) { return "u8"; }
-    if (c == LIT_SUF_U16) { return "u16"; }
-    if (c == LIT_SUF_U32) { return "u32"; }
-    if (c == LIT_SUF_U64) { return "u64"; }
-    return "?";
-}
-
-fn lx_suffix_bits(suf) {
-    if (suf == LIT_SUF_I8 || suf == LIT_SUF_U8) { return 8; }
-    if (suf == LIT_SUF_I16 || suf == LIT_SUF_U16) { return 16; }
-    if (suf == LIT_SUF_I32 || suf == LIT_SUF_U32) { return 32; }
-    return 64;
-}
-
-fn lx_sign_extend(v, bits) {
-    if (bits >= 64) { return v; }
-    let sh = 64 - bits;
-    return (v << sh) >> sh;
-}
-
-fn lx_suffix_name_len(c) {
-    if (c == LIT_SUF_I8 || c == LIT_SUF_U8) { return 2; }
-    return 3;
-}
-
 fn lx_num_fail(h, l0, c0, suf) {
-    let n = lx_suffix_name_len(suf);
+    var n = 3;
+    if (suf == LIT_SUF_I8 || suf == LIT_SUF_U8) { n = 2; }
     lx_fail(h, l0, c0, "Integer literal is out of range for ",
             h_src(h) + h_i(h) - n, n);
     return 0;
 }
 
-// Integers. Unsuffixed literals keep the original i64 lexical range check.
-// Suffixed literals carry their exact 64-bit bit pattern plus a scalar type
-// code; widths are checked according to the suffix and radix. Decimal signed
-// literals reserve only the minimum magnitude 2^(W-1) for a direct unary minus,
-// while hexadecimal signed literals are explicit bit patterns.
 fn lx_num(h) {
     let l0 = h_line(h);
     let c0 = h_col(h);
@@ -400,48 +360,31 @@ fn lx_num(h) {
     var suf = 0;
     if (lx_alpha(lx_cur(h))) {
         let s0 = h_i(h);
-        while (lx_alnum(lx_cur(h))) {
-            lx_bump(h);
-        }
-        suf = lx_suffix_code(h_src(h) + s0, h_i(h) - s0);
+        while (lx_alnum(lx_cur(h))) { lx_bump(h); }
+        let sn = h_i(h) - s0;
+        suf = lx_suffix_code(h_src(h) + s0, sn);
         if (suf == 0) {
-            lx_fail(h, l0, c0, "Invalid integer literal suffix: ",
-                    h_src(h) + s0, h_i(h) - s0);
+            lx_fail(h, l0, c0, "Invalid integer literal suffix: ", h_src(h) + s0, sn);
         }
     }
 
-    if (suf == 0) {
-        if (ov != 0 || v < 0) {
-            lx_fail(h, l0, c0, "Integer literal is out of i64 range", 0, 0);
-        }
-    } else {
+    if (suf != 0) {
         if (ov != 0) { lx_num_fail(h, l0, c0, suf); }
-        let bits = lx_suffix_bits(suf);
+        let bits = 8 << ((suf - 1) & 3);
         if (suf <= LIT_SUF_I64) {
             if ((flags & LIT_FLAG_HEX) != 0) {
-                if (bits < 64 && (v >> bits) != 0) {
-                    lx_num_fail(h, l0, c0, suf);
-                }
-                v = lx_sign_extend(v, bits);
-            } else if (bits == 64) {
-                if (v == (1 << 63)) {
-                    flags = flags | LIT_FLAG_MINUS;
-                } else if (v < 0) {
-                    lx_num_fail(h, l0, c0, suf);
-                }
+                if (bits < 64 && (v >> bits) != 0) { lx_num_fail(h, l0, c0, suf); }
+                if (bits < 64) { let sh = 64 - bits; v = (v << sh) >> sh; }
             } else {
                 let half = 1 << (bits - 1);
-                if (v == half) {
-                    flags = flags | LIT_FLAG_MINUS;
-                } else if (v >= half) {
-                    lx_num_fail(h, l0, c0, suf);
-                }
+                if (v == half) { flags = flags | LIT_FLAG_MINUS; }
+                else if (v < 0 || (bits < 64 && v >= half)) { lx_num_fail(h, l0, c0, suf); }
             }
-        } else {
-            if (bits < 64 && (v >> bits) != 0) {
-                lx_num_fail(h, l0, c0, suf);
-            }
+        } else if (bits < 64 && (v >> bits) != 0) {
+            lx_num_fail(h, l0, c0, suf);
         }
+    } else if (ov != 0 || v < 0) {
+        lx_fail(h, l0, c0, "Integer literal is out of i64 range", 0, 0);
     }
 
     let x = lx_new(h, 1, l0, c0, h_src(h) + st, h_i(h) - st);
