@@ -239,55 +239,55 @@ fn il_calls(f,name){
 }
 
 fn il_inlinable_cfg(f,cap,extended){
-    if (zcr_strcmp(sdata(fn_name(f)), "main") == 0) { return 0; }
-    let seen = alloc(IL_MAX_LABELS * 8);
-    var x = fn_head(f);
-    var n = 0;
-    var nret = 0;
-    var nlab = 0;
-    while (x != 0) {
-        let k = ik(x);
-    if (k==11 || k==13){ return 0; }
-    if (k==9 && extended==0){ return 0; }
-        if (k == 10) {
-            nret = nret + 1;
-        } else if (k == 6) {
-            if (il_seen_label(seen, nlab, i_f1(x)) != 0) { return 0; }
-            if (nlab >= IL_MAX_LABELS) { return 0; }
-            put64(seen + nlab * 8, i_f1(x));
-            nlab = nlab + 1;
-            n = n + 1;
-        } else if (k == 7) {
-      n = n + 1;
-      if (il_seen_label(seen,nlab,i_f1(x))!=0){ if (extended==0){ return 0; } n = n + 4; }
-        } else if (k == 8) {
-      n = n + 1;
-      if (il_seen_label(seen,nlab,i_f1(x))!=0){ if (extended==0){ return 0; } n = n + 4; }
-      if (il_seen_label(seen,nlab,i_imm(x))!=0){ if (extended==0){ return 0; } n = n + 4; }
-        } else if (k == 1 || k == 2 || k == 3 || k == 4 || k == 5 || k == 12) {
-            n = n + 1;
-    } else if (k==9){ n = n + 9; } else {
-            return 0;
-        }
-        if (n > cap) { return 0; }
-        x = i_next(x);
+  if(zcr_strcmp(sdata(fn_name(f)),"main")==0){return 0;}
+  let seen=alloc(IL_MAX_LABELS*8);
+  var x=fn_head(f);
+  var n=0;
+  var nret=0;
+  var nlab=0;
+  while(x!=0){
+    let k=ik(x);
+  if(k==11||k==13){return 0;}
+  if(k==9&&extended==0){return 0;}
+    if(k==10){
+      nret=nret+1;
+    }else if(k==6){
+      if(il_seen_label(seen,nlab,i_f1(x))!=0){return 0;}
+      if(nlab>=IL_MAX_LABELS){return 0;}
+      put64(seen+nlab*8,i_f1(x));
+      nlab=nlab+1;
+      n=n+1;
+    }else if(k==7){
+   n=n+1;
+   if(il_seen_label(seen,nlab,i_f1(x))!=0){if(extended==0){return 0;}n=n+4;}
+    }else if(k==8){
+   n=n+1;
+   if(il_seen_label(seen,nlab,i_f1(x))!=0){if(extended==0){return 0;}n=n+4;}
+   if(il_seen_label(seen,nlab,i_imm(x))!=0){if(extended==0){return 0;}n=n+4;}
+    }else if(k==1||k==2||k==3||k==4||k==5||k==12){
+      n=n+1;
+  }else if(k==9){n=n+9;}else{
+      return 0;
     }
-    if (nret == 0 || ik(fn_tail(f)) != 10) { return 0; }
-    x = fn_head(f);
-    while (x != 0) {
-        let k = ik(x);
-        if ((k == 7 || k == 8) && il_seen_label(seen, nlab, i_f1(x)) == 0) { return 0; }
-        if (k == 8 && il_seen_label(seen, nlab, i_imm(x)) == 0) { return 0; }
-        x = i_next(x);
-    }
+    if(n>cap){return 0;}
+    x=i_next(x);
+  }
+  if(nret==0||ik(fn_tail(f))!=10){return 0;}
+  x=fn_head(f);
+  while(x!=0){
+    let k=ik(x);
+    if((k==7||k==8)&&il_seen_label(seen,nlab,i_f1(x))==0){return 0;}
+    if(k==8&&il_seen_label(seen,nlab,i_imm(x))==0){return 0;}
+    x=i_next(x);
+  }
   return n+2*nret+1;
 }
 
 // Prepare renamed labels for a multi-block inline: maps[0..] holds callee label
 // pointers, maps[IL_MAX_LABELS*8..] their fresh copies, then nlab and exit label.
-const IL_MAP_NLAB = IL_MAX_LABELS * 16;
-const IL_MAP_EXIT = IL_MAX_LABELS * 16 + 8;
-const IL_MAP_BYTES = IL_MAX_LABELS * 16 + 16;
+const IL_MAP_NLAB=IL_MAX_LABELS*16;
+const IL_MAP_EXIT=IL_MAX_LABELS*16+8;
+const IL_MAP_BYTES=IL_MAX_LABELS*16+16;
 
 fn il_cfg_prep(h, f, callee, maps, lstate) {
     var nlab = 0;
@@ -418,67 +418,67 @@ fn il_splice(f, prev, x, first, last, after) {
 
 // Returns the number of instructions this function added.
 fn inline_func(h,f,limit,cap,extended){
-    var budget = limit;
-    var next_temp = il_tmp_max(f) + 1;
-    let lstate = alloc(8);
-    put64(lstate, 0);
-    var added = 0;
-    var prev = 0;
-    var x = fn_head(f);
-    while (x != 0) {
-        let after = i_next(x);
-        if (ik(x) != 9) {
-            prev = x;
-            x = after;
-            continue;
-        }
-        let callee = il_find(h, i_f1(x));
-        if (callee == 0 || callee == f || i_nargs(x) != fn_np(callee)) {
-            prev = x;
-            x = after;
-            continue;
-        }
-    if (extended!=0 && (il_calls(callee,fn_name(callee))!=0 ||
-               il_calls(callee,fn_name(f))!=0)){
-      prev=x; x=after; continue;
+  var budget=limit;
+  var next_temp=il_tmp_max(f)+1;
+  let lstate=alloc(8);
+  put64(lstate,0);
+  var added=0;
+  var prev=0;
+  var x=fn_head(f);
+  while(x!=0){
+    let after=i_next(x);
+    if(ik(x)!=9){
+      prev=x;
+      x=after;
+      continue;
     }
-        let simple = il_inlinable(callee, cap);
-        var cost = 0;
-        if (simple != 0) { cost = il_count_inst(callee) + 1; }
-    else { cost=il_inlinable_cfg(callee,cap,extended); }
-        if (cost == 0 || cost > budget) {
-            prev = x;
-            x = after;
-            continue;
-        }
-        let cmax = il_tmp_max(callee);
-        if (next_temp + cmax >= INLINE_VAL_MAX || next_temp + cmax >= TMP_MAX) {
-            prev = x;
-            x = after;
-            continue;
-        }
-        let ap = i_argp(x);
-        var first = 0;
-        if (simple != 0) {
-            first = il_simple_clone(h, x, callee, next_temp, ap, after);
-        } else {
-            first = il_inline_cfg(h, f, x, next_temp, lstate);
-        }
-        var last = 0;
-        if (first != 0) {
-            last = first;
-            while (last != 0 && i_next(last) != after) { last = i_next(last); }
-        }
-        il_splice(f, prev, x, first, last, after);
-        if (first != 0) {
-            prev = last;
-        }
-        budget = budget - cost;
-        added = added + cost;
-        next_temp = next_temp + cmax + 1;
-        x = after;
+    let callee=il_find(h,i_f1(x));
+    if(callee==0||callee==f||i_nargs(x)!=fn_np(callee)){
+      prev=x;
+      x=after;
+      continue;
     }
-    return added;
+  if(extended!=0&&(il_calls(callee,fn_name(callee))!=0||
+       il_calls(callee,fn_name(f))!=0)){
+   prev=x;x=after;continue;
+  }
+    let simple=il_inlinable(callee,cap);
+    var cost=0;
+    if(simple!=0){cost=il_count_inst(callee)+1;}
+  else{cost=il_inlinable_cfg(callee,cap,extended);}
+    if(cost==0||cost>budget){
+      prev=x;
+      x=after;
+      continue;
+    }
+    let cmax=il_tmp_max(callee);
+    if(next_temp+cmax>=INLINE_VAL_MAX||next_temp+cmax>=TMP_MAX){
+      prev=x;
+      x=after;
+      continue;
+    }
+    let ap=i_argp(x);
+    var first=0;
+    if(simple!=0){
+      first=il_simple_clone(h,x,callee,next_temp,ap,after);
+    }else{
+      first=il_inline_cfg(h,f,x,next_temp,lstate);
+    }
+    var last=0;
+    if(first!=0){
+      last=first;
+      while(last!=0&&i_next(last)!=after){last=i_next(last);}
+    }
+    il_splice(f,prev,x,first,last,after);
+    if(first!=0){
+      prev=last;
+    }
+    budget=budget-cost;
+    added=added+cost;
+    next_temp=next_temp+cmax+1;
+    x=after;
+  }
+  return added;
 }
 
 // Inline leaf callees up to `cap` instructions; inline_module uses the general

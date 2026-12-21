@@ -990,66 +990,66 @@ fn opt_mul_norm(f, cc) {
 
 // ---------------------------------------------------------------- Entry
 
-fn opt_module(h) {
-    let t = alloc(OPT_VAL_BYTES);
-    let c = alloc(OPT_CNT_BYTES);
-    let mt = alloc(OPT_MASK_BYTES);
-    let ct = alloc(OPT_CPY_BYTES);
-    let vt = alloc(OPT_VER_BYTES);
-    let dc = alloc(OPT_CAP * 16);        // def-count table: [count, generation] per tN
-    let mc = alloc(MC_BYTES);
-    put64(mc, mt);
-    put64(mc + 8, alloc(OPT_GMT_BYTES));
-    put64(mc + 16, 1);                   // the join table's generation (+1 per function)
-    put64(mc + 24, 0);
-    let cc = alloc(CC_BYTES);
-    put64(cc, c);
-    put64(cc + 8, dc);
-    put64(cc + 16, 0);                   // value epoch
-    put64(cc + 24, 0);                   // count epoch
-    put64(cc + 32, 1);                   // def-count generation
+fn opt_module(h){
+  let t=alloc(OPT_VAL_BYTES);
+  let c=alloc(OPT_CNT_BYTES);
+  let mt=alloc(OPT_MASK_BYTES);
+  let ct=alloc(OPT_CPY_BYTES);
+  let vt=alloc(OPT_VER_BYTES);
+  let dc=alloc(OPT_CAP*16); // def-count table: [count, generation] per tN
+  let mc=alloc(MC_BYTES);
+  put64(mc,mt);
+  put64(mc+8,alloc(OPT_GMT_BYTES));
+  put64(mc+16,1); // the join table's generation (+1 per function)
+  put64(mc+24,0);
+  let cc=alloc(CC_BYTES);
+  put64(cc,c);
+  put64(cc+8,dc);
+  put64(cc+16,0); // value epoch
+  put64(cc+24,0); // count epoch
+  put64(cc+32,1); // def-count generation
 
     // All tables are invalidated by epoch; initial values are 0 and epochs start at 1, so 0 never matches.
-    var i = 0;
-    while (i < OPT_CAP) {
-        put64(t + i * 24 + 16, 0);
-        put64(c + i * 16 + 8, 0);
-        put64(mt + i * 16 + 8, 0);
-        put64(ct + i * 32 + 16, 0);
-        put64(vt + i * 16 + 8, 0);
-        i = i + 1;
-    }
+  var i=0;
+  while(i<OPT_CAP){
+    put64(t+i*24+16,0);
+    put64(c+i*16+8,0);
+    put64(mt+i*16+8,0);
+    put64(ct+i*32+16,0);
+    put64(vt+i*16+8,0);
+    i=i+1;
+  }
 
-    var f = fns(h);
-    while (f != 0) {
+  var f=fns(h);
+  while(f!=0){
         // One round: whole-function join, propagation/algebra, DCE, then copy folding.
         // A non-zero fold count re-runs the round — the redirect can expose a fresh
         // parameter copy — and the join is recomputed per round because folds rename
         // definitions. The round ends with a fold attempt that finds nothing.
         // Epochs live in cc so opt_module keeps only `f` and `more` as live locals.
-        var more = 1;
-        while (more != 0) {
-      opt_bool(f);
-      opt_mask(f);
-      opt_cse(f);
-            opt_join(f, mc);             // whole-function possible-one fixed point
-            put64(cc + 24, get64(cc + 24) + 1);
-            opt_count(f, c, get64(cc + 24));
-            put64(cc + 16, opt_func(f, t, mc, ct, vt, get64(cc + 16)));
-            put64(mc + 16, get64(mc + 16) + 1);
-            put64(cc + 24, get64(cc + 24) + 1);  // count again: constant arguments are no longer references
-            opt_count(f, c, get64(cc + 24));
-            var killed = 1;
-            while (killed != 0) {
-                killed = opt_dce(f, c, get64(cc + 24));
-            }
-            if (opt_copy_fold(f, cc) == 0) {
-                opt_mul_norm(f, cc);
-                more = 0;
-            }
-            put64(cc + 32, get64(cc + 32) + 1);
-        }
-        f = get64(f);
+    var more=1;
+    while(more!=0){
+   opt_bool(f);
+   opt_mask(f);
+   opt_cse(f);
+      opt_join(f,mc); // whole-function possible-one fixed point
+      put64(cc+24,get64(cc+24)+1);
+      opt_count(f,c,get64(cc+24));
+      put64(cc+16,opt_func(f,t,mc,ct,vt,get64(cc+16)));
+      put64(mc+16,get64(mc+16)+1);
+      put64(cc+24,get64(cc+24)+1); // count again: constant arguments are no longer references
+      opt_count(f,c,get64(cc+24));
+      var killed=1;
+      while(killed!=0){
+        killed=opt_dce(f,c,get64(cc+24));
+      }
+      if(opt_copy_fold(f,cc)==0){
+        opt_mul_norm(f,cc);
+        more=0;
+      }
+      put64(cc+32,get64(cc+32)+1);
     }
-    return 0;
+    f=get64(f);
+  }
+  return 0;
 }
