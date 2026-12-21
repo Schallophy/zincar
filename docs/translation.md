@@ -451,8 +451,10 @@ run uses 8 cases at seed `20261219`; `--count N --seed S` supports longer runs
 
 The compiler side also has independent tests for each general optimization:
 `tests/regalloc.zcr` checks parameterized register pools, `tests/inline.zcr`
-covers multi-block/branchy leaf inlining and loop rejection, `tests/licm.zcr`
-covers invariant hoisting, the single-def guard and shared-expression CSE,
+covers multi-block/branchy leaf inlining plus bounded-loop and non-leaf helper
+inlining with cost/label budgets and fresh labels, `tests/opt.zcr` covers
+boolean/mask chain folding and bounded local CSE, `tests/licm.zcr` covers
+invariant hoisting, the single-def guard and shared-expression CSE,
 `tests/cfg.zcr` (S18) covers constant-branch folding, unreachable blocks,
 cross-block constant propagation with dominance, identical branch arms,
 empty-block/trampoline removal and single-predecessor merging, and the full
@@ -510,6 +512,17 @@ because it links LLVM code generation, while native Zincar binaries are
 smaller, peak RSS is lower (no libc runtime) and native compile time is faster
 here.
 
+After the native optimization follow-up (bounded-loop/non-leaf inlining,
+boolean/mask/CSE folds, branch/memory/register emission and capacity-neutral
+source formatting), the same harness was re-run on the current Linux x86-64
+container: C `clang-18 -O2` measured 0.3419 s XXH32 / 0.1746 s XXH64, native
+`--opt` 0.8952 s / 0.6029 s (2.62× / 3.45× slower than C), and LLVM `--opt`
+0.3363 s / 0.1704 s versus C 0.3388 s / 0.1687 s (parity within noise), with
+all checksums unchanged. On the same host before the native changes, native
+`--opt` was 2.4083 s XXH32 / 0.8011 s XXH64 with an 8088-byte binary; after
+the changes it is 0.8952 s / 0.6029 s with a 6659-byte binary, so xxHash
+improved rather than regressed and the LLVM path stayed at parity.
+
 ### FastLZ compression/decompression (second vendor workload)
 
 The second vendored library, FastLZ, exercises a different compute-heavy
@@ -533,42 +546,49 @@ E5-2650L v4 @ 1.70 GHz, 4 vCPUs; C reference and LLVM backend both Clang
 
 | Mode | Build | Median (s) | Min (s) | MiB/s | Rel. C |
 | --- | --- | ---: | ---: | ---: | ---: |
-| compress-L1 | C (`clang-18 -O2`) | 0.174497 | 0.173180 | 179.09 | 1.000 |
-| compress-L1 | Zincar native default | 2.445584 | 2.441435 | 12.78 | 0.071 |
-| compress-L1 | Zincar native `--opt` | 0.708878 | 0.697675 | 44.08 | 0.246 |
-| compress-L1 | Zincar LLVM default | 0.658865 | 0.642741 | 47.43 | 0.265 |
-| compress-L1 | Zincar LLVM `--opt` | 0.162213 | 0.159417 | 192.65 | 1.076 |
-| compress-L2 | C (`clang-18 -O2`) | 0.154509 | 0.153796 | 202.25 | 1.000 |
-| compress-L2 | Zincar native default | 2.324944 | 2.293056 | 13.44 | 0.066 |
-| compress-L2 | Zincar native `--opt` | 0.617917 | 0.612331 | 50.57 | 0.250 |
-| compress-L2 | Zincar LLVM default | 0.602394 | 0.596460 | 51.88 | 0.256 |
-| compress-L2 | Zincar LLVM `--opt` | 0.146742 | 0.144399 | 212.96 | 1.053 |
-| decompress-L1 | C (`clang-18 -O2`) | 0.091300 | 0.089767 | 342.28 | 1.000 |
-| decompress-L1 | Zincar native default | 1.059646 | 1.048824 | 29.49 | 0.086 |
-| decompress-L1 | Zincar native `--opt` | 0.372201 | 0.371363 | 83.96 | 0.245 |
-| decompress-L1 | Zincar LLVM default | 0.346843 | 0.340987 | 90.10 | 0.263 |
-| decompress-L1 | Zincar LLVM `--opt` | 0.078459 | 0.077188 | 398.30 | 1.164 |
-| decompress-L2 | C (`clang-18 -O2`) | 0.104487 | 0.103937 | 299.08 | 1.000 |
-| decompress-L2 | Zincar native default | 1.091955 | 1.088686 | 28.62 | 0.096 |
-| decompress-L2 | Zincar native `--opt` | 0.363994 | 0.359314 | 85.85 | 0.287 |
-| decompress-L2 | Zincar LLVM default | 0.365687 | 0.354638 | 85.46 | 0.286 |
-| decompress-L2 | Zincar LLVM `--opt` | 0.083726 | 0.082959 | 373.24 | 1.248 |
+| compress-L1 | C (`clang-18 -O2`) | 0.174229 | 0.173650 | 179.36 | 1.000 |
+| compress-L1 | Zincar native default | 2.212635 | 2.196659 | 14.12 | 0.079 |
+| compress-L1 | Zincar native `--opt` | 0.216667 | 0.214912 | 144.23 | 0.804 |
+| compress-L1 | Zincar LLVM default | 0.588060 | 0.577066 | 53.14 | 0.296 |
+| compress-L1 | Zincar LLVM `--opt` | 0.167266 | 0.165347 | 186.83 | 1.042 |
+| compress-L2 | C (`clang-18 -O2`) | 0.153603 | 0.152424 | 203.45 | 1.000 |
+| compress-L2 | Zincar native default | 2.083901 | 2.064523 | 15.00 | 0.074 |
+| compress-L2 | Zincar native `--opt` | 0.190087 | 0.189997 | 164.40 | 0.808 |
+| compress-L2 | Zincar LLVM default | 0.532484 | 0.529665 | 58.69 | 0.288 |
+| compress-L2 | Zincar LLVM `--opt` | 0.137354 | 0.137053 | 227.51 | 1.118 |
+| decompress-L1 | C (`clang-18 -O2`) | 0.092493 | 0.092116 | 337.86 | 1.000 |
+| decompress-L1 | Zincar native default | 0.932946 | 0.932059 | 33.50 | 0.099 |
+| decompress-L1 | Zincar native `--opt` | 0.120623 | 0.119933 | 259.07 | 0.767 |
+| decompress-L1 | Zincar LLVM default | 0.323270 | 0.320459 | 96.67 | 0.286 |
+| decompress-L1 | Zincar LLVM `--opt` | 0.077190 | 0.075832 | 404.85 | 1.198 |
+| decompress-L2 | C (`clang-18 -O2`) | 0.102752 | 0.101428 | 304.13 | 1.000 |
+| decompress-L2 | Zincar native default | 0.954923 | 0.941519 | 32.73 | 0.108 |
+| decompress-L2 | Zincar native `--opt` | 0.125036 | 0.123472 | 249.93 | 0.822 |
+| decompress-L2 | Zincar LLVM default | 0.322665 | 0.316431 | 96.85 | 0.318 |
+| decompress-L2 | Zincar LLVM `--opt` | 0.087469 | 0.086420 | 357.27 | 1.175 |
 
 All checksums match exactly on every build and repetition. LLVM `--opt`
-reaches or exceeds C `-O2` throughput (1.05–1.25×) while native `--opt`
-remains 3.5–4.1× slower than C (native default 10.4–15.2× slower). LLVM
-default (Clang `-O0`) is 4.1–4.4× slower than LLVM `--opt`; keeping Clang
-`-O2` but skipping Zincar `--opt` changes results by <1% on compression and
-~5.5% on decompress L1, so the backend's direct scalar SSA, address and
-narrow-width IR lowering is the key enabler, with Clang's shared optimizer
-inlining the hinted helpers (`alwaysinline` for tiny helpers, `inlinehint` for
-larger loop-bearing helpers). FastLZ has no dynamic unsigned 64-bit
-`ushr64`/`udiv64`/`urem64` operations, so that LLVM optimization contributes
-little here; narrow-width and address lowering matter most. The native gap
-correlates with loop-bearing helpers (`flz_cmp`, `flz_literals`,
-`flz1/2_match`, `fastlz_memmove`) remaining as calls in the native hot loops;
-that is a general native inlining/loop-layout/codegen follow-up, not a
-library-specific change.
+reaches or exceeds C `-O2` throughput (1.04–1.20×) while native `--opt`
+reaches 0.767–0.822 of C (1.22–1.30× slower; native default is 9.3–13.5×
+slower). Against the pre-follow-up native `--opt` measurements on the same
+host (rel. C 0.245–0.300, 15,862-byte binary), the follow-up is 2.72–3.22×
+faster with a 12,112-byte binary. LLVM default (Clang `-O0`) is 3.5–4.2×
+slower than LLVM `--opt`; keeping Clang `-O2` but skipping Zincar `--opt`
+changes results by <1% on compression and ~5.5% on decompress L1, so the
+backend's direct scalar SSA, address and narrow-width IR lowering is the key
+enabler, with Clang's shared optimizer inlining the hinted helpers
+(`alwaysinline` for tiny helpers, `inlinehint` for larger loop-bearing
+helpers). FastLZ has no dynamic unsigned 64-bit `ushr64`/`udiv64`/`urem64`
+operations, so that LLVM optimization contributes little here; narrow-width
+and address lowering matter most. The native follow-up closes most of the
+old call-overhead gap by inlining bounded loop-bearing and non-leaf helpers
+(`flz_cmp`, `flz_literals`, `flz1/2_match`, `fastlz_memmove`) under cost and
+label budgets, then applying boolean/mask folds and bounded local CSE plus
+branch fallthrough/flags fusion, direct memory operands, immediate compares,
+commutative binops, `lea` immediate arithmetic, direct byte/word stores, a
+leaf register pool with a no-division `rdx` home, and guarded same-endpoint
+interval reuse. Residual native cost is register pressure/spills and loop
+layout, still general backend follow-up rather than library-specific hacks.
 
 A later source-polish pass (constant `ushr64` shifts, do-while(0) flattening,
 dead branch removal, identity/conversion cleanup and precedence-based
@@ -642,14 +662,17 @@ Classification of the performance work:
   dead-branch folding, precedence-based expression parentheses, and the
   semantic fixes above.
 * **Compiler optimization gaps.** Implemented generically: copy propagation,
-  bitmask/constant/identity/multiply-by-power-of-two folding, larger and
-  multi-block leaf inlining (rejecting loops/calls/alloc), LICM with single-def
-  safety and shared-expression CSE, parameterized register pools, immediate
-  shifts/ALU forms and 32-bit zero-extension, and cross-block mask propagation
-  (the whole-function known-bits join below). Remaining opportunities:
-  register-pressure/spill reduction and cross-block copy-chain elimination in
-  `consumeLong`. None of these changes are xxHash-specific; no algorithm was
-  replaced by hand-written code.
+  bitmask/constant/identity/multiply-by-power-of-two folding, adjacent
+  boolean-negation and mask-chain folding with bounded local CSE, larger and
+  multi-block leaf inlining plus native-only bounded-loop/multi-return/non-leaf
+  inlining under cost/label budgets with fresh labels, LICM with single-def
+  safety and shared-expression CSE, parameterized register pools with leaf
+  `rdx` homes and guarded same-endpoint reuse, branch fallthrough/flags fusion,
+  direct memory forms, immediate compares and ALU forms, direct byte/word
+  stores, and cross-block mask propagation (the whole-function known-bits join
+  below). Remaining opportunities: register-pressure/spill reduction, loop
+  layout and cross-block copy-chain elimination in `consumeLong`. None of these
+  changes are xxHash-specific; no algorithm was replaced by hand-written code.
 
 ### Native backend CFG simplification (S18)
 
