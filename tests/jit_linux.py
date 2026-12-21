@@ -53,6 +53,133 @@ def assert_write_denied(argv):
     os.execv(argv[0], argv)
 
 
+def native_driver_acceptance(work, installed, target, existing):
+    """Build the standalone native driver and exercise its clean `run` path."""
+    if target != "linux-x86_64":
+        print("  note: standalone native single-binary run proof covers Linux x86-64")
+        return
+    must = existing["must"]
+    clang = shutil.which("clang")
+    must(clang, "clang is required to build the standalone native driver")
+    asm = work / "native-driver.s"
+    module_flags = [
+        "--module-source=tools/native_driver_core.zcr",
+        "--module-source=compiler/stack_model.zcr",
+        "--module-source=compiler/stack.zcr",
+        "--module-source=compiler/as_arm64.zcr",
+        "--module-source=compiler/as_span.zcr",
+        "--module-source=compiler/as_symbol_sizes.zcr",
+        "--module-source=compiler/as_branch.zcr",
+    ]
+    emit = existing["run"](
+        [str(installed / "bin/zincar"), "emit-c-abi", "tools/native_driver_cabi.zcr",
+         "--raw", "--target=" + target, *module_flags],
+        cwd=installed, timeout=180)
+    must(emit.returncode == 0 and emit.stdout,
+         "native driver C-ABI emission failed", emit)
+    asm.write_bytes(emit.stdout)
+    driver = work / "native-driver"
+    link = existing["run"](
+        [clang, "-O2", "-static", "-Wl,-z,noexecstack",
+         str(installed / "tools/native_driver_host.c"), str(asm), "-o", str(driver)],
+        cwd=work, timeout=180)
+    must(link.returncode == 0, "native driver link failed", link)
+
+    native_bin = work / "native bin"
+    native_bin.mkdir()
+    native_cli = native_bin / "zincar"
+    shutil.copyfile(driver, native_cli)
+    os.chmod(native_cli, 0o755)
+    must(sorted(os.listdir(native_bin)) == ["zincar"],
+         "clean native bin directory has unexpected files", list(native_bin.iterdir()))
+
+    native_cwd = work / "native cwd"
+    native_cwd.mkdir()
+    tmp_probe = work / "native tmp"
+    tmp_probe.mkdir()
+    helper = native_cwd / "helper.zcr"
+    helper.write_text("fn value() i64 { return 40 + 2; }\n", encoding="utf-8")
+    stdapp = native_cwd / "stdapp.zcr"
+    stdapp.write_text(
+        'use std.io\nuse std.math\ninclude "helper.zcr";\n'
+        'fn main() i64 {\n'
+        '    if (io::write_line(io::STDOUT, "native std") != 0) { return 1; }\n'
+        '    if (math::f64_sqrt(4611686018427387904) != 4609047870845172685) { return 2; }\n'
+        '    if (value() != 42) { return 3; }\n'
+        '    return 42;\n'
+        '}\n', encoding="utf-8")
+    jit_contract = runpy.run_path(str(ROOT / "tests/jit_contract.py"))
+    args_src = native_cwd / "args with space.zcr"
+    args_src.write_text(jit_contract["ARGS_SCRIPT"], encoding="utf-8")
+    filter_src = native_cwd / "filter.zcr"
+    filter_src.write_text(jit_contract["FILTER_SCRIPT"], encoding="utf-8")
+    env = {"PATH": str(native_bin), "TMPDIR": str(tmp_probe),
+           "TMP": str(tmp_probe), "TEMP": str(tmp_probe)}
+    before = (existing["snapshot_tree"](native_cwd),
+              existing["snapshot_tree"](installed),
+              existing["snapshot_tree"](native_bin),
+              existing["snapshot_tree"](tmp_probe))
+
+    clean = existing["run"](["zincar", "run", "stdapp.zcr"],
+                            cwd=native_cwd, env=env, timeout=60)
+    must(clean.returncode == 42 and clean.stdout == b"native std\n" and not clean.stderr,
+         "standalone native driver std.io/std.math/local include run failed", clean)
+    argv = ("--raw", "with space", "", "-", "unicodé")
+    expected = "--raw\nwith space\n\n-\nunicodé\n".encode()
+    args_run = existing["run"](
+        [str(native_cli), "run", "--safe", "--opt", str(args_src), "--", *argv],
+        cwd=native_cwd, env=env, timeout=60)
+    must(args_run.returncode == 42 and args_run.stdout == expected and not args_run.stderr,
+         "standalone native driver argv forwarding failed", args_run)
+    for data in (b"", b"hello filter\nline2", bytes(range(256)) * 20):
+        filt = existing["run"](
+            [str(native_cli), "run", str(filter_src)], cwd=native_cwd, env=env,
+            input_bytes=data, timeout=60)
+        must((filt.returncode, filt.stdout, filt.stderr) == (0, data, b""),
+             "standalone native driver binary stdio failed", filt)
+    for option in ("--target=macos-aarch64", "--backend=llvm", "--stack=auto", "--stack-guard"):
+        invalid = existing["run"]([str(native_cli), "run", option, "stdapp.zcr"],
+                                  cwd=native_cwd, env=env, timeout=60)
+        must(invalid.returncode == 2 and b"JIT" in invalid.stderr and not invalid.stdout,
+             "standalone native driver invalid option", invalid)
+    out_reject = existing["run"](
+        [str(native_cli), "run", "-o", "unexpected", "stdapp.zcr"],
+        cwd=native_cwd, env=env, timeout=60)
+    must(out_reject.returncode == 2 and b"select build behavior" in out_reject.stderr,
+         "standalone native driver rejected -o", out_reject)
+
+    # First-use filesystem write denial with the copied binary alone.
+    cli_args = [str(native_cli), "run", "stdapp.zcr"]
+    prefix = [sys.executable, "-I", "-B", __file__]
+    blocked = existing["run"]([*prefix, "--write-denied", *cli_args],
+                              cwd=native_cwd, env=env, timeout=60)
+    if blocked.returncode == 77:
+        bwrap = shutil.which("bwrap")
+        must(bwrap, "no Landlock or bubblewrap available for strict Linux write-denial test")
+        blocked = existing["run"](
+            [bwrap, "--ro-bind", "/", "/", "--chdir", str(native_cwd), "--",
+             *prefix, "--assert-write-denied", *cli_args],
+            cwd=native_cwd, env=env, timeout=60)
+    must(blocked.returncode == 42 and blocked.stdout == b"native std\n" and not blocked.stderr,
+         "standalone native driver run under filesystem write denial failed", blocked)
+
+    # Reuse the installed-JIT script/crash/Ctrl-C contract against the binary.
+    native_tree = work / "native tree"
+    (native_tree / "bin").mkdir(parents=True)
+    (native_tree / "bin/zincar").symlink_to(native_cli)
+    ctrl_work = work / "native ctrl"
+    ctrl_work.mkdir()
+    existing["test_compile_error_crash_ctrl_c"](ctrl_work, native_tree)
+
+    after = (existing["snapshot_tree"](native_cwd),
+             existing["snapshot_tree"](installed),
+             existing["snapshot_tree"](native_bin),
+             existing["snapshot_tree"](tmp_probe))
+    must(after == before, "standalone native driver wrote files/cache/temp")
+    must(not (native_cwd / "unexpected").exists(), "rejected -o created a file")
+    print("  ok standalone native single-binary run, write denial and signals")
+
+
 def main(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--installed-root", type=Path,
@@ -140,6 +267,7 @@ def main(argv):
         existing["test_safe_option"](work, installed)
         existing["test_arguments_and_binary_stdio"](work, installed)
         existing["test_compile_error_crash_ctrl_c"](work, installed)
+        native_driver_acceptance(work, installed, target, existing)
     print(f"INSTALLED LINUX JIT PASS ({target})")
 
 

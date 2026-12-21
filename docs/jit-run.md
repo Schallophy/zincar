@@ -13,6 +13,17 @@ On Windows x64, install with `python tools/bootstrap.py --install` and run
 `bin\zincar.cmd run script.zcr -- arg1 "arg two"`. See
 [Windows installation and usage](jit-windows.md) for Clang/SDK requirements.
 
+The same single-file `run` contract is also available from the standalone native
+single-binary driver on Linux x86-64 and Apple Silicon macOS. It embeds the compiler,
+assembler and standard-library table (no runtime Python, Clang or checkout), uses
+anonymous sealed `memfd` execution on Linux and `MAP_JIT` in-memory execution on
+macOS arm64, and writes no cache or temporary files. Build it with the commands in
+[native distribution prerequisites](native-distribution-plan.md#build-and-use-the-native-single-binary-driver);
+`bin/zincar` remains the Python/source launcher and development fallback. On that
+binary, `run` rejects non-host targets, external LLVM, `--stack=auto`,
+`--stack-guard`, `--module-source`, and the legacy `run --native` path (use
+`zincar build` and execute the artifact).
+
 `zincar run <file.zcr> -- [args...]` is **single-file temporary script execution**:
 
 - It compiles the file in memory through the existing frontend/IR and the native host
@@ -129,8 +140,11 @@ anonymous `memfd`. The driver checks the ELF layout, seals the image against
 modification, and executes it by file descriptor in a child process. It
 does not write an ELF file to disk, invoke clang or install another tool on
 first use. This is in-memory native compilation, not a hot-code tiering
-engine. The installed checkout, Python, tools and source/manifest metadata
-remain part of this distribution; it is not a single executable distribution.
+engine. For this source-launcher path the installed checkout, Python, tools and
+source/manifest metadata remain part of the distribution. The separate standalone
+native single-binary driver on Linux x86-64 removes that runtime dependency for
+`build`, `check` and `run`; see
+[native distribution prerequisites](native-distribution-plan.md).
 
 The Linux host must permit executable `memfd` and descriptor execution.
 When policy prohibits these, the launcher reports the error and suggests

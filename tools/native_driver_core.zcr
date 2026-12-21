@@ -1,9 +1,11 @@
 unsafe module native_driver_core
 
-// Shared POSIX single-executable AOT driver. Platform entry points supply the
-// compiler/assembler target and assembly format. Each tool runs in a forked
-// child of this executable, with compiler text and executable bytes in pipes.
-// Embedded standard modules remove any runtime checkout dependency.
+// Shared POSIX native driver core for build/check and the compiler/assembler
+// entry points. Platform entry points supply the compiler/assembler target
+// and assembly format. Each tool runs in a forked child of this executable,
+// with compiler text and executable bytes in pipes. Embedded standard modules
+// remove any runtime checkout dependency; tools/native_driver_host.c supplies
+// the C-ABI host and single-file in-memory `run` command.
 
 include "../compiler/main_core.zcr";
 include "../compiler/as_core.zcr";
@@ -58,6 +60,7 @@ fn nd_usage(success, target) i64 {
     if (success != 0) {
         zcr_print(self::nd_cat(self::nd_cat("usage: zincar build FILE [-o OUT] [", target), "] [--opt] [--safe|--raw]\n"));
         zcr_print(self::nd_cat(self::nd_cat("       zincar check FILE [", target), "] [--safe|--raw] [--opt]\n"));
+        zcr_print(self::nd_cat(self::nd_cat("       zincar run FILE [", target), "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n"));
         zcr_print("       --module-source PATH        register an explicit local module source\n");
         zcr_print("       --stack=NMiB|compiler|auto   native stack reserve\n");
         zcr_print("       --stack-guard                bound user program stack use\n");
@@ -66,6 +69,7 @@ fn nd_usage(success, target) i64 {
     }
     zcr_eprint(self::nd_cat(self::nd_cat("usage: zincar build FILE [-o OUT] [", target), "] [--opt] [--safe|--raw]\n"));
     zcr_eprint(self::nd_cat(self::nd_cat("       zincar check FILE [", target), "] [--safe|--raw] [--opt]\n"));
+    zcr_eprint(self::nd_cat(self::nd_cat("       zincar run FILE [", target), "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n"));
     zcr_eprint("       --module-source PATH        register an explicit local module source\n");
     zcr_eprint("       --stack=NMiB|compiler|auto   native stack reserve\n");
     zcr_eprint("       --stack-guard                bound user program stack use\n");
@@ -462,6 +466,17 @@ fn nd_run(opt, cwd_arg, target, emit) i64 {
     return rc;
 }
 
+// Exportable compiler/assembler entry wrappers for the C-ABI driver host.
+pub fn compiler_entry(h, sp) i64 {
+    let rc: i64 = compiler_main(h, sp);
+    return rc;
+}
+
+pub fn assembler_entry(h, sp) i64 {
+    let rc: i64 = assembler_driver_main(h, sp, 1);
+    return rc;
+}
+
 pub fn drive(sp: i64, target: i64, emit: i64) i64 {
     let argc = zcr_argc(sp);
     let opt = self::nd_alloc(self::ND_ST_SIZE);
@@ -484,7 +499,7 @@ pub fn drive(sp: i64, target: i64, emit: i64) i64 {
             cmd = 1;
             ai = ai + 1;
         } else if (zcr_strcmp(a, "run") == 0) {
-            return self::nd_bad("run is not implemented in the standalone AOT driver; use build and execute the artifact", 0);
+            return self::nd_bad("run requires the native driver host built from tools/native_driver_host.c", 0);
         }
     }
     put64(opt + self::ND_ST_CMD, cmd);

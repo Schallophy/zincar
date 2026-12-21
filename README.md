@@ -44,11 +44,13 @@ distribution, not a standalone one-binary installer.
 - **Check or optimise:** use `--safe` for the checked subset and `--opt`
   to enable optional optimisations. On POSIX, `zincar check FILE` checks
   a file without writing an executable.
-- **Linux x86-64 and Apple Silicon single-binary AOT proof:** the native driver
-  image handles `build`/`check` with embedded standard-library sources. See
-  [native distribution prerequisites](docs/native-distribution-plan.md#current-native-aot-proof)
-  for its build command and acceptance test; `./bin/zincar` remains the
-  source bootstrap and development launcher.
+- **Linux x86-64 and Apple Silicon single-binary driver:** the native executable
+  handles `check`, `build` and single-file `run` with embedded standard-library
+  sources. See
+  [native distribution prerequisites](docs/native-distribution-plan.md#build-and-use-the-native-single-binary-driver)
+  for its build commands, runtime model and acceptance test; `./bin/zincar`
+  remains the source bootstrap and development launcher. Clang is needed only
+  when building the single executable, not at runtime.
 
 Use `--help` for flags and [the script guide](docs/jit-run.md) for supported
 options and differences between single-file execution and native build/run.
