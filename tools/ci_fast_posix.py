@@ -1,7 +1,10 @@
-"""Run native POSIX tests with a current pair rebuilt from a pinned predecessor.
+"""Build exact-HEAD tools from a verified trusted-main predecessor and test them.
 
-The caller supplies independent archive and manifest pins from trusted main.
-No PR-generated current tool, receipt, or cache is ever used as a predecessor.
+The caller supplies independent archive and manifest pins discovered from the
+trusted PR base and re-verified on this host against GitHub metadata. No
+PR-generated current tool, receipt, or cache is ever used as a predecessor.
+The verifier code itself runs from the trusted-base checkout; the exact HEAD
+source tree is consumed only as source data.
 """
 import argparse
 import hashlib
@@ -18,6 +21,7 @@ FROZEN = runpy.run_path(str(ROOT / "tools/anchor_artifact.py"))
 BUNDLE = runpy.run_path(str(ROOT / "tools/ci_anchor_bundle.py"))
 PY = [sys.executable, "-I", "-B"]
 SUFFIX = {"linux-x86_64": "", "macos-x86_64": ".macos", "macos-aarch64": ".aarch64"}
+WINDOWS = "windows-x86_64"
 
 
 def revision(root):
@@ -64,14 +68,14 @@ def materialize(root, target, payload):
 
 
 def baseline_inputs(args, target):
-    names = FROZEN["tool_names"](target)
-    image = BUNDLE["read_archive"](args.archive, args.archive_sha256, names)
+    tool_names = FROZEN["tool_names"](target)
+    entries = BUNDLE["read_archive"](args.archive, args.archive_sha256, tool_names)
     with tempfile.TemporaryDirectory(prefix="zincar-frozen-fetch-") as t:
         folder = Path(t).resolve() / "frozen"
-        BUNDLE["stage"](image, folder)
+        BUNDLE["stage"](entries, folder)
         with tempfile.TemporaryDirectory(prefix="zincar-cold-") as d:
             work = Path(d).resolve()
-            recipe = FROZEN["stage"](work, target, args.strict_root)
+            recipe = FROZEN["stage"](work, target, args.source_root)
             verified = FROZEN["metadata"](folder, target, recipe, args.manifest_sha256)
             cache, _ = FROZEN["bundle_dir"](work, target)
             cache.mkdir(mode=0o700)
@@ -80,10 +84,20 @@ def baseline_inputs(args, target):
                 out.write_bytes(data)
                 out.chmod(0o700)
             FROZEN["invoke_worker"](work, target, "verify-current")
+            current = work / "current-receipt"
+            if target == WINDOWS:
+                # The Windows verifier rebuilds and checks the exact-HEAD native
+                # pair directly. Never reuse the frozen tools as the test pair.
+                pair = tuple(FROZEN["read_regular"](current / role, FROZEN["MAX_TOOL"])
+                             for role in ("compiler", "assembler"))
+                built = tuple(FROZEN["read_regular"](work / "bin" / name, FROZEN["MAX_TOOL"])
+                              for name in ("zincar1.exe", "zincar-as.exe"))
+                if pair != built:
+                    raise ValueError("fast proof and current prepared Windows pair disagree")
+                return pair
             # Verify the current checkout's tool generation, convergence,
             # former limits, and policy gates before moving current tools.
             receipts = read_prepared(work / ".build", target)
-            current = work / "current-receipt"
             for cached, role in (("test/zincar1", "compiler"), ("test/zincar-as", "assembler")):
                 if receipts[cached] != FROZEN["read_regular"](current / role, FROZEN["MAX_TOOL"]):
                     raise ValueError("fast proof and current prepared pair disagree")
@@ -100,6 +114,11 @@ def snapshot(root, target):
 def strict(root, target, payload, jobs):
     materialize(root, target, payload)
     before = snapshot(root, target)
+    # verify-current above already proved exact-HEAD convergence, token/function
+    # witnesses and native policy gates without replaying frozen anchors. The
+    # S10 seed/anchor chain is the layered cold proof on main, nightly, manual
+    # runs and bootstrap-critical PRs, so the fast functional suite omits only
+    # that redundant --trust replay.
     subprocess.run([*PY, str(root / "bin/zincar"), "test",
                     "-j", str(jobs), "--strict"], cwd=root, check=True)
     if before != snapshot(root, target):
@@ -112,10 +131,33 @@ def installed(root, target, payload):
     FROZEN["BOOT"]["publish_posix_install"](root, target, stage / "test/zincar1",
                                            stage / "test/zincar-as")
     before = snapshot(root, target)
-    tests = runpy.run_path(str(root / "tests/ci_source_install.py"))
-    tests["posix_installed"](target)
+    if target == "macos-aarch64":
+        # The real arm64 contract runs the installed JIT acceptance and core
+        # checks. Reuse one freshly prepared install relocation instead of
+        # repeating bootstrap --install from source.
+        subprocess.run([*PY, str(root / "tests/jit.py"), "--with-core",
+                        "--prepared-root", str(root)], cwd=root, check=True)
+    else:
+        tests = runpy.run_path(str(root / "tests/ci_source_install.py"))
+        tests["posix_installed"](target)
     if before != snapshot(root, target):
         raise ValueError("native install tests rebuilt or changed a prepared current tool")
+
+
+def windows_fast(args, pair, expected):
+    compiler, assembler = pair
+    with tempfile.TemporaryDirectory(prefix="zincar-fast-pair-") as directory:
+        prepared = Path(directory)
+        compiler_path = prepared / "compiler.exe"
+        assembler_path = prepared / "assembler.exe"
+        compiler_path.write_bytes(compiler)
+        assembler_path.write_bytes(assembler)
+        subprocess.run([*PY, str(args.source_root / "tests/windows_install.py"),
+                        "--prepared-pair", str(prepared)],
+                       cwd=args.source_root, check=True)
+        if compiler_path.read_bytes() != compiler or assembler_path.read_bytes() != assembler:
+            raise ValueError("Windows fast acceptance changed the verified current pair")
+    check_checkout(args.source_root, expected)
 
 
 def main():
@@ -124,33 +166,51 @@ def main():
     p.add_argument("--archive-sha256", required=True)
     p.add_argument("--manifest-sha256", required=True)
     p.add_argument("--strict-root", required=True, type=Path)
+    p.add_argument("--source-root", type=Path,
+                   help="clean exact-HEAD checkout used for source recipe staging")
     p.add_argument("--installed-root", type=Path)
+    p.add_argument("--base-sha", default="")
     p.add_argument("--jobs", type=int, default=4)
     args = p.parse_args()
     target = FROZEN["BOOT"]["host_target"]()
-    if target not in SUFFIX:
-        raise ValueError("fast proof requires a supported native POSIX host")
+    if target not in (*SUFFIX, WINDOWS):
+        raise ValueError("fast proof requires a supported native CI host")
+    if args.base_sha and (ROOT / ".git").exists():
+        check_checkout(ROOT, args.base_sha)
+    elif args.base_sha and os.environ.get("GITHUB_ACTIONS") == "true":
+        raise ValueError("trusted-base verifier checkout is missing Git identity")
     if target == "macos-x86_64":
         native = runpy.run_path(str(ROOT / "tests/macho_intel_gate.py"))["native_intel"]
         if not native():
             raise ValueError("Intel fast proof is not valid under Rosetta")
     args.strict_root = args.strict_root.resolve(strict=True)
-    expected = revision(ROOT)
-    if os.environ.get("GITHUB_ACTIONS") == "true" and expected != os.environ["GITHUB_SHA"]:
-        raise ValueError("fast proof must run on the exact selected merge revision")
-    check_checkout(args.strict_root, expected)
-    if args.installed_root is not None:
+    args.source_root = (args.source_root or args.strict_root).resolve(strict=True)
+    expected = os.environ.get("GITHUB_SHA") if os.environ.get("GITHUB_ACTIONS") == "true" \
+        else revision(args.source_root)
+    check_checkout(args.source_root, expected)
+    if args.strict_root != args.source_root:
+        check_checkout(args.strict_root, expected)
+    if target != WINDOWS and args.installed_root is not None:
         args.installed_root = args.installed_root.resolve(strict=True)
-        if args.installed_root == args.strict_root or target == "macos-aarch64":
-            raise ValueError("installation proof needs an independent Linux or Intel checkout")
+        if args.installed_root == args.strict_root or args.installed_root == args.source_root:
+            raise ValueError("installation proof needs an independent clean checkout")
         check_checkout(args.installed_root, expected)
     start = perf_counter()
     payload = baseline_inputs(args, target)
-    print(f"FAST DAILY: rebuilt and verified current tools once ({perf_counter()-start:.3f}s)", flush=True)
+    if target == WINDOWS:
+        print(f"FAST WINDOWS: rebuilt and verified exact-HEAD native tools once "
+              f"({perf_counter()-start:.3f}s)", flush=True)
+        windows_fast(args, payload, expected)
+        print(f"FAST WINDOWS: {target}; current tools and installed acceptance passed "
+              f"({perf_counter()-start:.3f}s)", flush=True)
+        return
+    print(f"FAST DAILY: rebuilt and verified current tools once ({perf_counter()-start:.3f}s)",
+          flush=True)
     strict(args.strict_root, target, payload, args.jobs)
     if args.installed_root is not None:
         installed(args.installed_root, target, payload)
-    print(f"FAST DAILY: {target}; current tools unchanged ({perf_counter()-start:.3f}s)", flush=True)
+    print(f"FAST DAILY: {target}; current tools unchanged ({perf_counter()-start:.3f}s)",
+          flush=True)
 
 
 if __name__ == "__main__":

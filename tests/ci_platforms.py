@@ -67,6 +67,11 @@ class Routing(unittest.TestCase):
         )
         statuses = dict(line.split("=", 1) for line in path.read_text().splitlines())
         self.assertEqual(statuses.pop("intel_install"), install)
+        self.cold = statuses.pop("cold")
+        self.cold_reason = statuses.pop("cold_reason")
+        self.assertIn(self.cold, {"run", "skip"})
+        self.assertTrue(self.cold_reason)
+        self.assertTrue(self.cold_reason.isascii())
         self.assertEqual(statuses.keys(), ALL)
         self.assertTrue(all(value in {"run", "skip"} for value in statuses.values()))
         return {key for key, value in statuses.items() if value == "run"}, reply.stderr
@@ -214,6 +219,47 @@ class Routing(unittest.TestCase):
         head, merge = self.merge()  # empty tested merge
         self.write("tests/fixtures/untracked.zcr", "not part of verified merge")
         self.route(head, merge)
+
+    def test_normal_source_pr_uses_fast_candidate_not_cold(self):
+        self.write("compiler/backend_windows.zcr", "edit")
+        head, merge = self.merge()
+        self.assertEqual(self.route(head, merge, install="receipt")[0], ALL)
+        self.assertEqual(self.cold, "skip")
+        self.assertIn("normal PR", self.cold_reason)
+
+    def test_bootstrap_critical_paths_require_cold_proof(self):
+        for path in (".github/workflows/ci.yml", "bootstrap.lock", "bootstrap/x/PROVENANCE.md",
+                     "seed/main.zcr", "cc/front/lexer.py", "asm0/lexer.py", "rt/zcr.zcr",
+                     "ir/parser.py", "limits/parser.py", "compiler/limits.zcr",
+                     "examples/hello.zcr", "bin/zincar", "zincarc", "tools/bootstrap.py",
+                     "tools/bootstrap_seed.json", "tools/anchor_artifact.py",
+                     "tools/tool_policy.py", "tools/ci_platforms.py",
+                     "tools/ci_intel_anchor_pin.py", "tools/ci_fast_posix.py",
+                     "tools/capacity_gate.py", "tools/windows_cold.py",
+                     "tools/windows_bridge.cas", "tests/bootstrap.zcr",
+                     "tests/bootstrap_token_anchor.py", "tests/anchor_artifact.py",
+                     "tests/ci_intel_reuse.py", "tests/windows_install.py"):
+            with self.subTest(path=path):
+                self.write("compiler/backend_windows.zcr", "edit")
+                self.write(path, "critical")
+                self.route(*self.merge())
+                self.assertEqual(self.cold, "run")
+                self.assertIn("bootstrap-critical path", self.cold_reason)
+
+    def test_non_pr_unverified_and_forced_requests_run_cold_proof(self):
+        self.write("compiler/backend_windows.zcr", "edit")
+        head, merge = self.merge()
+        for event in ("push", "schedule", "workflow_dispatch"):
+            self.route(head, merge, event=event)
+            self.assertEqual(self.cold, "run")
+            self.assertIn("non-PR", self.cold_reason)
+        bad_head, bad_merge = head, "f" * 40
+        self.route(bad_head, bad_merge)
+        self.assertEqual(self.cold, "run")
+        self.assertIn("unverified PR diff", self.cold_reason)
+        self.route(head, merge, install="receipt", scope_vars={"CI_FORCE_COLD": "true"})
+        self.assertEqual(self.cold, "run")
+        self.assertIn("requested", self.cold_reason)
 
     def test_shallow_ref_fetch(self):
         self.write(LINUX, "edit")

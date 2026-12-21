@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    # Nightly full cold bootstrap and trust/chain proof on all four hosts.
+    - cron: '23 3 * * *'
   workflow_dispatch:
     inputs:
       anchor_artifact_pilot:
@@ -15,7 +18,7 @@ permissions:
   contents: read
 
 # New automatic PR revisions replace the previous run for that PR only.
-# Manual reruns, main pushes and workflow_dispatch runs use unique keys.
+# Manual reruns, main pushes, scheduled and workflow_dispatch runs use unique keys.
 # Different pull requests can still run concurrently or queue for a runner.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.run_attempt == 1 && github.event.pull_request.number || github.run_id }}-${{ github.run_attempt }}
@@ -26,6 +29,9 @@ jobs:
     name: CI scope (auxiliary)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 5
     outputs:
       linux: ${{ steps.route.outputs.linux }}
@@ -33,12 +39,16 @@ jobs:
       macos_x64: ${{ steps.route.outputs.macos_x64 }}
       windows: ${{ steps.route.outputs.windows }}
       intel_install: ${{ steps.route.outputs.intel_install }}
-      intel_run: ${{ steps.route.outputs.intel_run }}
-      intel_attempt: ${{ steps.route.outputs.intel_attempt }}
-      intel_artifact: ${{ steps.route.outputs.intel_artifact }}
-      intel_revision: ${{ steps.route.outputs.intel_revision }}
-      intel_archive: ${{ steps.route.outputs.intel_archive }}
-      intel_manifest: ${{ steps.route.outputs.intel_manifest }}
+      cold: ${{ steps.route.outputs.cold }}
+      cold_reason: ${{ steps.route.outputs.cold_reason }}
+      pred_linux_x86_64: ${{ steps.route.outputs.pred_linux_x86_64 }}
+      pred_note_linux_x86_64: ${{ steps.route.outputs.pred_note_linux_x86_64 }}
+      pred_macos_aarch64: ${{ steps.route.outputs.pred_macos_aarch64 }}
+      pred_note_macos_aarch64: ${{ steps.route.outputs.pred_note_macos_aarch64 }}
+      pred_macos_x86_64: ${{ steps.route.outputs.pred_macos_x86_64 }}
+      pred_note_macos_x86_64: ${{ steps.route.outputs.pred_note_macos_x86_64 }}
+      pred_windows_x86_64: ${{ steps.route.outputs.pred_windows_x86_64 }}
+      pred_note_windows_x86_64: ${{ steps.route.outputs.pred_note_windows_x86_64 }}
     steps:
       - name: Check out the trusted PR base classifier
         uses: actions/checkout@v4
@@ -49,14 +59,17 @@ jobs:
           sparse-checkout: |
             tools/ci_platforms.py
             tools/ci_intel_anchor_pin.py
+            tools/ci_anchor_bundle.py
             tools/ci-intel-anchor.json
           sparse-checkout-cone-mode: false
 
-      - name: Compare the exact PR merge tree without executing PR code
+      - name: Compare the exact PR merge tree and resolve exact-base predecessors
         id: route
         working-directory: routing
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY_ID: ${{ github.repository_id }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           CI_PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
@@ -65,12 +78,14 @@ jobs:
           PR_MERGE: ${{ github.sha }}
         run: |
           fallback() {
-            echo "Routing unavailable; all native checks will run."
+            echo "Routing unavailable; all native checks will run with full cold proof."
             echo 'linux=run' >> "$GITHUB_OUTPUT"
             echo 'macos_arm64=run' >> "$GITHUB_OUTPUT"
             echo 'macos_x64=run' >> "$GITHUB_OUTPUT"
             echo 'windows=run' >> "$GITHUB_OUTPUT"
             echo 'intel_install=source' >> "$GITHUB_OUTPUT"
+            echo 'cold=run' >> "$GITHUB_OUTPUT"
+            echo 'cold_reason=PR routing unavailable' >> "$GITHUB_OUTPUT"
           }
           if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || [[ ! -f tools/ci_platforms.py ]]; then
             fallback
@@ -101,6 +116,8 @@ jobs:
           MACOS_ARM64: ${{ steps.route.outputs.macos_arm64 }}
           MACOS_X64: ${{ steps.route.outputs.macos_x64 }}
           WINDOWS: ${{ steps.route.outputs.windows }}
+          COLD: ${{ steps.route.outputs.cold }}
+          COLD_REASON: ${{ steps.route.outputs.cold_reason }}
         run: |
           report() {
             local platform="$1" selection="$2" state
@@ -127,19 +144,31 @@ jobs:
           report 'macOS arm64' "$MACOS_ARM64"
           report 'macOS x86-64' "$MACOS_X64"
           report 'Windows x64' "$WINDOWS"
+          if [[ "$ROUTE_OUTCOME" == success && "$COLD" == skip ]]; then
+            cold_state='Native jobs verify the exact-base trusted predecessor and use the cold fallback if it is unavailable'
+          elif [[ "$COLD" == run ]]; then
+            cold_state="Full cold bootstrap and trust proof scheduled: ${COLD_REASON:-bootstrap-critical or non-PR event}"
+          else
+            cold_state='Not declared by the trusted base router; native jobs run full cold proof'
+          fi
+          printf '| %s | %s |\n' 'Cold bootstrap proof' "$cold_state" >> "$GITHUB_STEP_SUMMARY"
+          printf '::notice title=CI routing — cold proof::%s\n' "$cold_state"
 
   # Only an explicit, successful "skip" permits avoiding a native job.
-  # On push/manual (router skipped) and routing failure, all three run.
+  # On push/schedule/manual (router skipped) and routing failure, all four run.
   linux:
     name: Linux x86-64
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.linux != 'skip') }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 90
     env:
       CI_TARGET: linux-x86_64
       CI_PYTHON: '3.9'
-      # Independent checkouts own their receipts and interpreter.
+      # Independent worktrees own their build products and interpreter.
       BOOTSTRAP_DIR: ''
       PY: ''
     steps: &native_steps
@@ -182,48 +211,279 @@ jobs:
             tools_usable clang file as ld readelf objdump
           fi
 
-      - name: Check out source in cold-source
+      - name: Check out the exact triggering revision once
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
-          path: cold-source
-          # Retain the tested merge's first parent for the optional PR pilot.
+          path: source
+          # Retain the PR merge's first parent for the trusted base checkout
+          # and the optional cold anchor pilot without extra network checkouts.
           fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
           persist-credentials: false
 
-      - name: Validate PR scope classification against real Git trees
-        if: env.CI_TARGET == 'linux-x86_64'
-        working-directory: cold-source
+      - name: Select fast predecessor candidate or layered cold proof
+        id: route-select
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          SCOPE_COLD: ${{ needs.scope.outputs.cold }}
+          SCOPE_COLD_REASON: ${{ needs.scope.outputs.cold_reason }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PRED_LINUX: ${{ needs.scope.outputs.pred_linux_x86_64 }}
+          NOTE_LINUX: ${{ needs.scope.outputs.pred_note_linux_x86_64 }}
+          PRED_ARM64: ${{ needs.scope.outputs.pred_macos_aarch64 }}
+          NOTE_ARM64: ${{ needs.scope.outputs.pred_note_macos_aarch64 }}
+          PRED_X64: ${{ needs.scope.outputs.pred_macos_x86_64 }}
+          NOTE_X64: ${{ needs.scope.outputs.pred_note_macos_x86_64 }}
+          PRED_WIN: ${{ needs.scope.outputs.pred_windows_x86_64 }}
+          NOTE_WIN: ${{ needs.scope.outputs.pred_note_windows_x86_64 }}
+        run: |
+          set -euo pipefail
+          case "$CI_TARGET" in
+            linux-x86_64) pin="$PRED_LINUX"; note="$NOTE_LINUX" ;;
+            macos-aarch64) pin="$PRED_ARM64"; note="$NOTE_ARM64" ;;
+            macos-x86_64) pin="$PRED_X64"; note="$NOTE_X64" ;;
+            windows-x86_64) pin="$PRED_WIN"; note="$NOTE_WIN" ;;
+            *) echo "::error::unknown CI_TARGET: $CI_TARGET"; exit 1 ;;
+          esac
+          one_line() { printf '%s' "$1" | tr '\r\n' '  '; }
+          cold=true
+          fast_candidate=false
+          if [[ "$EVENT" != pull_request ]]; then
+            reason="non-PR event: full cold bootstrap and trust proof"
+          elif [[ "$SCOPE_RESULT" != success ]]; then
+            reason="PR routing unavailable: full cold bootstrap and trust proof"
+          elif [[ "$SCOPE_COLD" != skip ]]; then
+            reason="${SCOPE_COLD_REASON:-PR routing did not select fast path}: full cold proof"
+          elif [[ -z "$pin" ]]; then
+            reason="${note:-no verified trusted predecessor pin for exact base}: cold fallback"
+          elif [[ ! "$PR_BASE" =~ ^[0-9a-f]{40}$ ]]; then
+            reason="missing PR base revision: cold fallback"
+          else
+            cold=false
+            fast_candidate=true
+            reason="normal PR: verifying trusted predecessor for exact base ${PR_BASE}"
+          fi
+          reason="$(one_line "$reason")"
+          {
+            echo "cold=$cold"
+            echo "fast_candidate=$fast_candidate"
+            echo "reason=$reason"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Materialize exact-HEAD phase worktrees and trusted base locally
+        id: materialize
+        shell: bash
+        env:
+          FAST_CANDIDATE: ${{ steps.route-select.outputs.fast_candidate }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          verify() {
+            local path="$1" commit="$2"
+            if [[ "$(git -C "$path" rev-parse HEAD)" != "$commit" ]]; then
+              echo "::error::$path is not at $commit"
+              exit 1
+            fi
+            if [[ -n "$(git -C "$path" status --porcelain --untracked-files=all)" ]]; then
+              echo "::error::$path is not clean"
+              exit 1
+            fi
+          }
+          create() {
+            local name="$1" commit="$2"
+            if [[ -e "$name" ]]; then
+              echo "::error::checkout path already exists: $name"
+              exit 1
+            fi
+            git -C source worktree add --detach "../$name" "$commit" >/dev/null
+            verify "../$name" "$commit"
+          }
+          verify source "$GITHUB_SHA"
+          if [[ "$CI_TARGET" == windows-x86_64 ]]; then
+            create installed-source "$GITHUB_SHA"
+            create cold-source "$GITHUB_SHA"
+          else
+            create strict-source "$GITHUB_SHA"
+            create installed-source "$GITHUB_SHA"
+            create cold-source "$GITHUB_SHA"
+            if [[ "$CI_TARGET" == linux-x86_64 ]]; then
+              create linux-312-source "$GITHUB_SHA"
+            fi
+          fi
+          trusted=false
+          base_note="trusted base checkout not needed for the selected route"
+          if [[ "$FAST_CANDIDATE" == true ]]; then
+            if ! git -C source cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              git -C source fetch --quiet --no-tags --depth=1 origin "$PR_BASE" || true
+            fi
+            if git -C source cat-file -e "${PR_BASE}^{commit}" 2>/dev/null; then
+              if [[ -e trusted-base ]]; then
+                base_note="trusted-base path already exists"
+              elif git -C source worktree add --detach ../trusted-base "$PR_BASE" >/dev/null; then
+                if [[ "$(git -C trusted-base rev-parse HEAD)" == "$PR_BASE" ]] &&
+                   [[ -z "$(git -C trusted-base status --porcelain --untracked-files=all)" ]]; then
+                  trusted=true
+                  base_note="trusted base worktree at $PR_BASE"
+                else
+                  base_note="trusted base worktree identity check failed"
+                fi
+              else
+                base_note="trusted base worktree creation failed"
+              fi
+            else
+              base_note="trusted base commit unavailable locally or offline"
+            fi
+          fi
+          {
+            echo "trusted_base=$trusted"
+            echo "trusted_base_reason=$base_note"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate CI routing and artifact tool unit tests
+        if: ${{ env.CI_TARGET == 'linux-x86_64' }}
+        working-directory: strict-source
         run: |
           python -I -B tests/ci_platforms.py
           python -I -B tests/ci_intel_anchor_pin.py
           python -I -B tests/ci_anchor_bundle.py
-
-      - name: Audit frozen inputs and anchor artifact validation (Python 3.9)
-        if: env.CI_TARGET == 'linux-x86_64'
-        working-directory: cold-source
-        run: |
           python -I -B tests/anchor_audit.py
           python -I -B tests/anchor_artifact.py
+          python -I -B tests/ci_intel_reuse_test.py
+          python -I -B tests/ci_intel_live_install_test.py
+          python -I -B tests/ci_linux_phases_test.py
+          python -I -B tests/ci_windows_phases_test.py
 
-      - name: Check out source in linux-312-source
-        if: env.CI_TARGET == 'linux-x86_64'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: linux-312-source
-          persist-credentials: false
+      - name: Verify Intel installation receipt rules
+        if: ${{ env.CI_TARGET == 'macos-x86_64' }}
+        working-directory: strict-source
+        run: |
+          python -I -B tests/ci_intel_reuse_test.py
+          python -I -B tests/ci_intel_live_install_test.py
 
-      - name: Set up Linux Python 3.12
+      - name: Verify and download the exact-base trusted predecessor
+        id: fetch
+        if: ${{ steps.route-select.outputs.fast_candidate == 'true' && steps.materialize.outputs.trusted_base == 'true' }}
+        working-directory: trusted-base
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PRED_LINUX: ${{ needs.scope.outputs.pred_linux_x86_64 }}
+          PRED_ARM64: ${{ needs.scope.outputs.pred_macos_aarch64 }}
+          PRED_X64: ${{ needs.scope.outputs.pred_macos_x86_64 }}
+          PRED_WIN: ${{ needs.scope.outputs.pred_windows_x86_64 }}
+        run: |
+          set -euo pipefail
+          case "$CI_TARGET" in
+            linux-x86_64) pin="$PRED_LINUX"; source_root="../strict-source" ;;
+            macos-aarch64) pin="$PRED_ARM64"; source_root="../strict-source" ;;
+            macos-x86_64) pin="$PRED_X64"; source_root="../strict-source" ;;
+            windows-x86_64) pin="$PRED_WIN"; source_root="../installed-source" ;;
+            *) echo "::error::unknown CI_TARGET: $CI_TARGET"; exit 1 ;;
+          esac
+          archive="$RUNNER_TEMP/zincar-predecessor-${CI_TARGET}.zip"
+          rm -f "$archive"
+          python -I -B tools/ci_intel_anchor_pin.py --fetch --target "$CI_TARGET" \
+            --base "$PR_BASE" --pin "$pin" --source-root "$source_root" \
+            --archive-out "$archive" --actions-output "$GITHUB_OUTPUT"
+
+      - name: Select verified fast predecessor or cold fallback
+        id: decision
+        if: ${{ !cancelled() && (steps.route-select.outputs.fast_candidate != 'true' || steps.materialize.outputs.trusted_base != 'true' || steps.fetch.outcome == 'success') }}
+        shell: bash
+        env:
+          FAST_CANDIDATE: ${{ steps.route-select.outputs.fast_candidate }}
+          TRUSTED_BASE: ${{ steps.materialize.outputs.trusted_base }}
+          TRUSTED_BASE_REASON: ${{ steps.materialize.outputs.trusted_base_reason }}
+          FETCH_READY: ${{ steps.fetch.outputs.ready }}
+          FETCH_REASON: ${{ steps.fetch.outputs.reason }}
+          FETCH_RUN: ${{ steps.fetch.outputs.run }}
+          FETCH_ARTIFACT: ${{ steps.fetch.outputs.artifact }}
+          FETCH_REVISION: ${{ steps.fetch.outputs.revision }}
+          ROUTE_REASON: ${{ steps.route-select.outputs.reason }}
+        run: |
+          set -euo pipefail
+          one_line() { printf '%s' "$1" | tr '\r\n' '  '; }
+          mode=cold
+          reason="${ROUTE_REASON:-cold bootstrap/source proof}"
+          if [[ "$FAST_CANDIDATE" == true ]]; then
+            if [[ "$TRUSTED_BASE" != true ]]; then
+              reason="${TRUSTED_BASE_REASON:-trusted base checkout unavailable}: cold fallback"
+            elif [[ "$FETCH_READY" == true ]]; then
+              mode=fast
+              reason="verified trusted predecessor run ${FETCH_RUN} artifact ${FETCH_ARTIFACT} at exact base ${FETCH_REVISION}; recipe matches exact HEAD source; current tools rebuilt from it for functional and installed acceptance (cold chain remains layered)"
+            else
+              reason="${FETCH_REASON:-trusted predecessor unavailable}: cold fallback"
+            fi
+          fi
+          reason="$(one_line "$reason")"
+          {
+            echo "mode=$mode"
+            echo "reason=$reason"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo '### CI route'
+            echo
+            echo '| Phase | Decision | Reason |'
+            echo '| --- | --- | --- |'
+            if [[ "$mode" == fast ]]; then
+              printf '| %s | Fast trusted predecessor | %s |\n' "$CI_TARGET" "$reason"
+            else
+              printf '| %s | Cold bootstrap/source proof | %s |\n' "$CI_TARGET" "$reason"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$mode" == fast ]]; then
+            printf '::notice title=CI route — %s::Fast trusted-predecessor path: %s\n' "$CI_TARGET" "$reason"
+          else
+            printf '::notice title=CI route — %s::Cold bootstrap/source proof: %s\n' "$CI_TARGET" "$reason"
+          fi
+
+      - name: Fast trusted-predecessor rebuild, strict suite and installed acceptance
+        if: ${{ steps.decision.outputs.mode == 'fast' && env.CI_TARGET != 'windows-x86_64' }}
+        working-directory: trusted-base
+        shell: bash
+        env:
+          PRED_ARCHIVE: ${{ steps.fetch.outputs.archive_path }}
+          PRED_ARCHIVE_SHA: ${{ steps.fetch.outputs.archive_sha256 }}
+          PRED_MANIFEST: ${{ steps.fetch.outputs.manifest_sha256 }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          python -I -B tools/ci_fast_posix.py \
+            --archive "$PRED_ARCHIVE" --archive-sha256 "$PRED_ARCHIVE_SHA" \
+            --manifest-sha256 "$PRED_MANIFEST" \
+            --source-root ../strict-source --strict-root ../strict-source \
+            --installed-root ../installed-source --base-sha "$PR_BASE" --jobs 4
+
+      - name: Fast trusted-predecessor Windows rebuild and installed acceptance
+        if: ${{ steps.decision.outputs.mode == 'fast' && env.CI_TARGET == 'windows-x86_64' }}
+        working-directory: trusted-base
+        shell: bash
+        env:
+          PRED_ARCHIVE: ${{ steps.fetch.outputs.archive_path }}
+          PRED_ARCHIVE_SHA: ${{ steps.fetch.outputs.archive_sha256 }}
+          PRED_MANIFEST: ${{ steps.fetch.outputs.manifest_sha256 }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          python -I -B tools/ci_fast_posix.py \
+            --archive "$PRED_ARCHIVE" --archive-sha256 "$PRED_ARCHIVE_SHA" \
+            --manifest-sha256 "$PRED_MANIFEST" \
+            --source-root ../installed-source --strict-root ../installed-source \
+            --base-sha "$PR_BASE"
+
+      - name: Set up Linux Python 3.12 for the cold proof
         id: linux-python312
-        if: env.CI_TARGET == 'linux-x86_64'
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'linux-x86_64' }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           update-environment: false
 
       - name: Run both Linux cold bootstraps and native zscan
-        if: env.CI_TARGET == 'linux-x86_64'
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'linux-x86_64' }}
         working-directory: cold-source
         env:
           PY39: ${{ steps.primary-python.outputs.python-path }}
@@ -234,94 +494,9 @@ jobs:
           "$PY39" -I -B tests/ci_linux_phases.py "$GITHUB_SHA" . ../linux-312-source "$PY39" "$PY312"
 
       - name: Cold source bootstrap (discard all outputs)
-        if: env.CI_TARGET == 'macos-aarch64'
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-aarch64' }}
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
-
-      - name: Retrieve the predecessor pinned by the verified PR base
-        id: intel-predecessor
-        if: ${{ env.CI_TARGET == 'macos-x86_64' && github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.intel_artifact != '' }}
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INTEL_RUN: ${{ needs.scope.outputs.intel_run }}
-          INTEL_ATTEMPT: ${{ needs.scope.outputs.intel_attempt }}
-          INTEL_ARTIFACT: ${{ needs.scope.outputs.intel_artifact }}
-          INTEL_REVISION: ${{ needs.scope.outputs.intel_revision }}
-          INTEL_ARCHIVE: ${{ needs.scope.outputs.intel_archive }}
-        run: |
-          set -euo pipefail
-          repo="repos/Schallophy/zincar"
-          if ! run=$(gh api "$repo/actions/runs/$INTEL_RUN"); then
-            echo "::notice::Pinned run unavailable; keeping full source verification."
-            exit 0
-          fi
-          jq -e --arg sha "$INTEL_REVISION" --arg attempt "$INTEL_ATTEMPT" '
-            .head_sha == $sha and .head_branch == "main" and .event == "push"
-            and .repository.id == 1500105818 and .head_repository.id == 1500105818
-            and .run_attempt == ($attempt | tonumber) and .conclusion == "success"' <<<"$run"
-          if ! asset=$(gh api "$repo/actions/artifacts/$INTEL_ARTIFACT"); then
-            echo "::notice::Pinned artifact unavailable; keeping full source verification."
-            exit 0
-          fi
-          jq -e --arg sha "$INTEL_REVISION" --arg run "$INTEL_RUN" --arg attempt "$INTEL_ATTEMPT" --arg digest "sha256:$INTEL_ARCHIVE" '
-            .digest == $digest and .name == ("zincar-frozen-macos-x86_64-" + $attempt)
-            and .workflow_run.id == ($run | tonumber) and .workflow_run.head_sha == $sha
-            and .workflow_run.repository_id == 1500105818 and .workflow_run.head_repository_id == 1500105818' <<<"$asset"
-          if [[ $(jq -r .expired <<<"$asset") == true ]] || ! gh api "$repo/actions/artifacts/$INTEL_ARTIFACT/zip" > "$RUNNER_TEMP/zincar-predecessor.zip"; then
-            echo "::notice::Pinned artifact expired or download unavailable; keeping full source verification."
-            exit 0
-          fi
-          echo "ready=true" >> "$GITHUB_OUTPUT"
-
-
-      - name: Verify Intel installation receipt rules
-        if: env.CI_TARGET == 'macos-x86_64'
-        working-directory: cold-source
-        run: |
-          python -I -B tests/ci_intel_reuse_test.py
-          python -I -B tests/ci_intel_live_install_test.py
-
-      - name: Intel cold source bootstrap and independent verification
-        id: intel-cold-proof
-        if: ${{ env.CI_TARGET == 'macos-x86_64' && steps.intel-predecessor.outputs.ready != 'true' }}
-        working-directory: cold-source
-        run: python -I -B tests/ci_intel_reuse.py cold
-
-      - name: Select the optional frozen-anchor pilot
-        id: anchor-pilot
-        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.anchor_artifact_pilot) }}
-        working-directory: cold-source
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if git diff --quiet HEAD^1 HEAD -- tools/anchor_artifact.py tests/anchor_artifact.py tests/anchor_artifact_native.py; then
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          else
-            status=$?
-            if [[ "$status" != 1 ]]; then
-              echo "::error::Could not compare the tested PR merge with its base (exit $status)"
-              exit "$status"
-            fi
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Frozen-anchor pilot (compare only, discard all outputs)
-        if: ${{ steps.anchor-pilot.outputs.enabled == 'true' }}
-        working-directory: cold-source
-        run: python -I -B tests/anchor_artifact_native.py ${{ env.CI_TARGET }}
-
-      - name: Check out source in installed-source
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: installed-source
-          persist-credentials: false
 
       - name: Provision strict Linux JIT filesystem write denial
         if: ${{ env.CI_TARGET == 'linux-x86_64' }}
@@ -344,13 +519,47 @@ jobs:
             echo "Landlock unavailable; installed-JIT test must prove bubblewrap write denial"
           fi
 
+      - name: Intel cold source bootstrap and independent verification
+        id: intel-cold-proof
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' }}
+        working-directory: cold-source
+        run: python -I -B tests/ci_intel_reuse.py cold
+
+      - name: Select the optional frozen-anchor pilot
+        id: anchor-pilot
+        if: ${{ steps.decision.outputs.mode == 'cold' && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.anchor_artifact_pilot)) }}
+        working-directory: cold-source
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT_NAME" == workflow_dispatch ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --quiet HEAD^1 HEAD -- tools/anchor_artifact.py tests/anchor_artifact.py tests/anchor_artifact_native.py; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [[ "$status" != 1 ]]; then
+              echo "::error::Could not compare the tested PR merge with its base (exit $status)"
+              exit "$status"
+            fi
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Frozen-anchor pilot (compare only, discard all outputs)
+        if: ${{ steps.decision.outputs.mode == 'cold' && steps.anchor-pilot.outputs.enabled == 'true' }}
+        working-directory: cold-source
+        run: python -I -B tests/anchor_artifact_native.py ${{ env.CI_TARGET }}
+
       - name: Clean source install, native core, CLI and supported JIT
-        if: ${{ env.CI_TARGET != 'windows-x86_64' && env.CI_TARGET != 'macos-x86_64' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET != 'windows-x86_64' && env.CI_TARGET != 'macos-x86_64' }}
         working-directory: installed-source
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
 
       - name: Intel installation and live verification, native core, CLI and JIT
-        if: ${{ env.CI_TARGET == 'macos-x86_64' && steps.intel-predecessor.outputs.ready != 'true' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' }}
         working-directory: installed-source
         env:
           ZINCAR_INTEL_INSTALL_ROUTE: ${{ github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.intel_install == 'receipt' && 'receipt' || 'source' }}
@@ -363,39 +572,19 @@ jobs:
         run: python -I -B tests/ci_windows_phases_test.py
 
       - name: Run Windows cold bootstrap and clean installed validation concurrently
-        if: env.CI_TARGET == 'windows-x86_64'
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'windows-x86_64' }}
         working-directory: installed-source
         run: python -I -B tests/ci_windows_phases.py parallel ../cold-source .
 
-      - name: Check out source in strict-source
-        if: ${{ runner.os != 'Windows' }}
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-          path: strict-source
-          persist-credentials: false
-
-      - name: Verified Intel predecessor, strict tests and clean installed acceptance
-        if: ${{ env.CI_TARGET == 'macos-x86_64' && steps.intel-predecessor.outputs.ready == 'true' }}
-        working-directory: cold-source
-        env:
-          PINNED_ARCHIVE: ${{ needs.scope.outputs.intel_archive }}
-          PINNED_MANIFEST: ${{ needs.scope.outputs.intel_manifest }}
-        run: >-
-          python -I -B tools/ci_fast_posix.py
-          --archive "$RUNNER_TEMP/zincar-predecessor.zip"
-          --archive-sha256 "$PINNED_ARCHIVE" --manifest-sha256 "$PINNED_MANIFEST"
-          --strict-root ../strict-source --installed-root ../installed-source
-
       - name: Full test suite and trust chain
-        if: ${{ runner.os != 'Windows' && env.CI_TARGET != 'macos-x86_64' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && runner.os != 'Windows' && env.CI_TARGET != 'macos-x86_64' }}
         working-directory: strict-source
         run: |
           python -I -B tests/ci_source_install.py verify ${{ env.CI_TARGET }}
           ./bin/zincar test -j 4 --trust --strict
 
       - name: Full Intel test suite and independent trust chain
-        if: ${{ env.CI_TARGET == 'macos-x86_64' && steps.intel-predecessor.outputs.ready != 'true' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' }}
         working-directory: strict-source
         env:
           ZINCAR_INTEL_COLD_MANIFEST: ${{ steps.intel-cold-proof.outputs.manifest_sha256 }}
@@ -444,7 +633,9 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          fi
           if git diff --quiet "$BASE_SHA" HEAD -- lib/time.zcr lib/time_clock.zcr; then
             exit 0
           fi
@@ -710,16 +901,20 @@ jobs:
           --seed-parity
 
 
+
   macos_arm64:
     name: macOS arm64
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.macos_arm64 != 'skip') }}
     runs-on: macos-15
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 80
     env:
       CI_TARGET: macos-aarch64
       CI_PYTHON: '3.12'
-      # Independent checkouts own their receipts and interpreter.
+      # Independent worktrees own their build products and interpreter.
       BOOTSTRAP_DIR: ''
       PY: ''
     steps: *native_steps
@@ -736,7 +931,7 @@ jobs:
     env:
       CI_TARGET: macos-x86_64
       CI_PYTHON: '3.12'
-      # Independent checkouts own their receipts and interpreter.
+      # Independent worktrees own their build products and interpreter.
       BOOTSTRAP_DIR: ''
       PY: ''
     steps: *native_steps
@@ -746,11 +941,14 @@ jobs:
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.windows != 'skip') }}
     runs-on: windows-2025
+    permissions:
+      contents: read
+      actions: read
     timeout-minutes: 65
     env:
       CI_TARGET: windows-x86_64
       CI_PYTHON: '3.12'
-      # Independent checkouts own their receipts and interpreter.
+      # Independent worktrees own their build products and interpreter.
       BOOTSTRAP_DIR: ''
       PY: ''
     steps: *native_steps
