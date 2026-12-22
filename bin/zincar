@@ -451,30 +451,16 @@ class Tools:
             except ValueError as exc:
                 sys.stderr.write("zincar: %s\n" % exc)
                 sys.exit(2)
-            as_cas = os.path.join(d, "as.%d.cas" % os.getpid())
-            with open(as_cas, "wb") as fh:
-                asm_src = self.historical_asm(os.path.join(src, pre, "as.zcr"))
-                rc = run([prev1, asm_src, "--target=" + self.target] + stack + as_modules,
-                         cwd=src, stdout=fh)
-            if rc != 0:
-                os.unlink(as_cas)
+            asm_src = self.historical_asm(os.path.join(src, pre, "as.zcr"))
+            if self.compile_then_assemble(
+                    [prev1, asm_src, "--target=" + self.target] + stack + as_modules,
+                    prev_as, za, cwd=src) != 0:
                 sys.exit(1)
-            if self.assemble_by(prev_as, as_cas, za) != 0:
-                os.unlink(as_cas)
-                sys.exit(1)
-            os.unlink(as_cas)
 
-            main_cas = os.path.join(d, "main.%d.cas" % os.getpid())
-            with open(main_cas, "wb") as fh:
-                rc = run([prev1, pre + "/main.zcr", "--target=" + self.target] + stack + main_modules,
-                         cwd=src, stdout=fh)
-            if rc != 0:
-                os.unlink(main_cas)
+            if self.compile_then_assemble(
+                    [prev1, pre + "/main.zcr", "--target=" + self.target] + stack + main_modules,
+                    za, z1, cwd=src) != 0:
                 sys.exit(1)
-            if self.assemble_by(za, main_cas, z1) != 0:
-                os.unlink(main_cas)
-                sys.exit(1)
-            os.unlink(main_cas)
             if report_timing:
                 sys.stderr.write(f"Bootstrap timing: POSIX anchor {name} "
                                  f"{(perf_counter() - start) * 1000:.0f} ms\n")
@@ -508,37 +494,65 @@ class Tools:
         if os.environ.get("ZINCAR_COLD_TIMING") == "1":
             sys.stderr.write(f"Bootstrap timing: POSIX Python seed {(perf_counter() - start) * 1000:.0f} ms\n")
 
-    def compile_to(self, compiler, src, out, opt=False):
-        tmp = out + ".new.%d" % os.getpid()
-        with open(tmp, "wb") as fh:
-            args = [compiler, os.path.join(ROOT, src), "--target=" + self.target]
-            if opt:
-                args.append("--opt")
-            rc = run(args, stdout=fh)
-        if rc != 0:
-            for p in (tmp,):
+    def capture_stage(self, argv, cwd=None):
+        import subprocess
+        result = subprocess.run(argv, cwd=cwd, stdout=subprocess.PIPE)
+        return result.returncode, result.stdout
+
+    def publish_image(self, out, data):
+        try:
+            if os.path.lexists(out):
                 try:
-                    os.unlink(p)
+                    os.unlink(out)
                 except OSError:
                     pass
+            with open(out, "wb") as fh:
+                fh.write(data)
+            os.chmod(out, 0o755)
+        except OSError:
+            try:
+                os.unlink(out)
+            except OSError:
+                pass
             return 1
         return 0
 
+    def assemble_bytes(self, assembler, data, out, target=None):
+        import subprocess
+        tgt = target or self.target
+        # Feed the assembly through stdin while naming an inherited descriptor:
+        # historical anchor assemblers and the standalone Apple Silicon CLI
+        # only accept a file name, while current x86 assemblers also support
+        # --stdin. /dev/fd/0 works for both without creating an input file.
+        source_arg = "/dev/fd/0" if os.name == "posix" else "--stdin"
+        result = subprocess.run([assembler, source_arg, "--target=" + tgt],
+                                input=data, stdout=subprocess.PIPE)
+        if result.returncode != 0:
+            return 1
+        return self.publish_image(out, result.stdout)
+
+    def compile_then_assemble(self, argv, assembler, out, target=None, cwd=None):
+        rc, cas = self.capture_stage(argv, cwd=cwd)
+        if rc != 0:
+            return 1
+        return self.assemble_bytes(assembler, cas, out, target)
+
+    def compile_to(self, compiler, src, out, opt=False):
+        args = [compiler, os.path.join(ROOT, src), "--target=" + self.target]
+        if opt:
+            args.append("--opt")
+        rc, cas = self.capture_stage(args)
+        if rc != 0:
+            return 1
+        return self.publish_image(out, cas)
+
     def assemble_by(self, assembler, src, out, target=None):
-        tmp = out + ".new.%d" % os.getpid()
         try:
-            with open(tmp, "wb") as fh:
-                rc = run([assembler, src, "--target=" + (target or self.target)], stdout=fh)
-            if rc != 0:
-                return 1
-            replace_atomically(tmp, out)
-            return 0
-        finally:
-            try:
-                if os.path.exists(tmp):
-                    os.unlink(tmp)
-            except OSError:
-                pass
+            with open(src, "rb") as fh:
+                data = fh.read()
+        except OSError:
+            return 1
+        return self.assemble_bytes(assembler, data, out, target)
 
     def assemble_to(self, src, out, emit_target=None):
         # The native assembler writes all four formats, Windows included. asm0/zincaras.py
@@ -591,16 +605,9 @@ class Tools:
     def build_asm(self, compiler, assembler, label):
         """Compile compiler/as.zcr with <compiler>, assemble with <assembler>."""
         module_args = self.live_as_args()
-        cas = os.path.join(CACHE, "tmp.%d.asm.cas" % os.getpid())
-        with open(cas, "wb") as fh:
-            rc = run([compiler, os.path.join(ROOT, "compiler/as.zcr"), "--opt",
-                      "--target=" + self.target] + self.tool_stack_args(compiler) + module_args, stdout=fh)
-        ok = rc == 0 and self.assemble_by(assembler, cas, self.asm) == 0
-        try:
-            os.unlink(cas)
-        except OSError:
-            pass
-        if not ok:
+        argv = [compiler, os.path.join(ROOT, "compiler/as.zcr"), "--opt",
+                "--target=" + self.target] + self.tool_stack_args(compiler) + module_args
+        if self.compile_then_assemble(argv, assembler, self.asm) != 0:
             return 1
         self.set_origin(self.asm, label)
         return 0
@@ -627,16 +634,9 @@ class Tools:
     def build_base(self, compiler, label):
         """Compile compiler/main.zcr with <compiler>; the new zincar-as assembles it."""
         module_args = self.live_main_args()
-        cas = os.path.join(CACHE, "tmp.%d.base.cas" % os.getpid())
-        with open(cas, "wb") as fh:
-            rc = run([compiler, os.path.join(ROOT, "compiler/main.zcr"),
-                      "--target=" + self.target] + self.tool_stack_args(compiler) + module_args, stdout=fh)
-        ok = rc == 0 and self.assemble_to(cas, self.base) == 0
-        try:
-            os.unlink(cas)
-        except OSError:
-            pass
-        if not ok:
+        argv = [compiler, os.path.join(ROOT, "compiler/main.zcr"),
+                "--target=" + self.target] + self.tool_stack_args(compiler) + module_args
+        if self.compile_then_assemble(argv, self.asm, self.base) != 0:
             return 1
         self.set_live_main_origin(self.base, label, module_args)
         return 0
@@ -652,16 +652,9 @@ class Tools:
                  os.path.join(d, "zincar-as"))):
             module_args = (self.live_as_args() if src == "compiler/as.zcr" else
                            self.live_main_args() if src in ("compiler/main.zcr", "compiler/asmprint.zcr") else [])
-            cas = os.path.join(CACHE, "tmp.%d.test.cas" % os.getpid())
-            with open(cas, "wb") as fh:
-                rc = run([compiler, os.path.join(ROOT, src),
-                          "--target=" + self.target] + self.tool_stack_args(compiler) + module_args, stdout=fh)
-            ok = rc == 0 and self.assemble_by(asm, cas, out) == 0
-            try:
-                os.unlink(cas)
-            except OSError:
-                pass
-            if not ok:
+            argv = [compiler, os.path.join(ROOT, src),
+                    "--target=" + self.target] + self.tool_stack_args(compiler) + module_args
+            if self.compile_then_assemble(argv, asm, out) != 0:
                 return 1
             if module_args:
                 self.set_live_main_origin(out, label, module_args)
@@ -724,22 +717,14 @@ class Tools:
         self.ensure_asm()
         self.ensure_base()
         module_args = self.live_main_args()
-        cas = os.path.join(CACHE, "tmp.%d.cas" % os.getpid())
-        with open(cas, "wb") as fh:
-            rc = run([self.base, os.path.join(ROOT, "compiler/main.zcr"), "--opt",
-                      "--target=" + self.target, tool_policy()["COMPILER_STACK"]] + module_args, stdout=fh)
-        if rc != 0:
-            os.unlink(cas)
+        argv = [self.base, os.path.join(ROOT, "compiler/main.zcr"), "--opt",
+                "--target=" + self.target, tool_policy()["COMPILER_STACK"]] + module_args
+        if self.compile_then_assemble(argv, self.asm, self.c1) != 0:
             sys.exit(1)
-        if self.assemble_to(cas, self.c1) != 0:
-            os.unlink(cas)
-            sys.exit(1)
-        os.unlink(cas)
         # The optimized build's origin is the base it came from.
         self.set_live_main_origin(self.c1, "opt:" + self.get_origin(self.base), module_args)
 
     def ensure_mkexe(self):
-        import tempfile
         if self.target == "linux-aarch64":
             # ensure_tools authenticated the complete cross-installed set.
             return os.path.join(CACHE, "mkexe")
@@ -749,31 +734,18 @@ class Tools:
         required = max(os.path.getmtime(p) for p in (source, self.c1, self.asm))
         if os.path.exists(product) and os.path.getmtime(product) >= max(required, newest(deps, ".zcr")):
             return product
-        with tempfile.TemporaryDirectory(prefix="mkexe-", dir=CACHE) as scratch:
-            cas = os.path.join(scratch, "driver.cas")
-            with open(cas, "wb") as fh:
-                rc = run([self.c1, source, "--target=" + self.target, "--opt"], stdout=fh, cwd=ROOT)
-            image = os.path.join(scratch, "driver")
-            if rc != 0 or self.assemble_to(cas, image) != 0:
-                sys.exit(1)
-            os.replace(image, product)
+        rc, cas = self.capture_stage([self.c1, source, "--target=" + self.target, "--opt"], cwd=ROOT)
+        if rc != 0 or self.assemble_bytes(self.asm, cas, product) != 0:
+            sys.exit(1)
         return product
 
     def native_build(self, src, out, target, flags):
-        import shutil
         import subprocess
-        import tempfile
         driver = self.ensure_mkexe()
-        args = [driver, self.c1, self.asm, target, src]
-        if out != "-":
-            return run(args + [out, stdlib_arg()] + flags, stdout=subprocess.DEVNULL)
-        with tempfile.TemporaryDirectory(prefix="stdout-", dir=CACHE) as scratch:
-            output = os.path.join(scratch, "image")
-            rc = run(args + [output, stdlib_arg()] + flags, stdout=subprocess.DEVNULL)
-            if rc == 0:
-                with open(output, "rb") as image:
-                    shutil.copyfileobj(image, sys.stdout.buffer)
-            return rc
+        args = [driver, self.c1, self.asm, target, src, out, stdlib_arg()] + flags
+        if out == "-":
+            return subprocess.run(args).returncode
+        return run(args, stdout=subprocess.DEVNULL)
 
     def ensure_test_tools(self):
         """The suites are calibrated against an unoptimized zincar1/zincar-as, the same
@@ -855,16 +827,9 @@ class Tools:
             newest_dep = max(os.path.getmtime(p) for p in deps)
             if newest_dep <= os.path.getmtime(binp):
                 return binp
-        cas = os.path.join(CACHE, "tmp.%d.runner.cas" % os.getpid())
-        with open(cas, "wb") as fh:
-            rc = run([self.c1, src, "--target=" + self.target, tool_policy()["COMPILER_STACK"]], stdout=fh)
-        if rc != 0:
-            os.unlink(cas)
+        argv = [self.c1, src, "--target=" + self.target, tool_policy()["COMPILER_STACK"]]
+        if self.compile_then_assemble(argv, self.asm, binp) != 0:
             sys.exit(1)
-        if self.assemble_to(cas, binp) != 0:
-            os.unlink(cas)
-            sys.exit(1)
-        os.unlink(cas)
         return binp
 
 
@@ -1137,11 +1102,10 @@ def stdlib_arg():
 def llvm_build(tools, src, out, target, opt, llvm_o, flags):
     import shutil
     import subprocess
-    ll = os.path.join(CACHE, "tmp.%d.ll" % os.getpid())
-    with open(ll, "wb") as fh:
-        rc = run([tools.c1, src, "--backend=llvm", "--target=" + target, "--source-cwd=" + os.getcwd(), stdlib_arg()] + flags, stdout=fh)
-    if rc != 0:
-        os.unlink(ll)
+    emit = [tools.c1, src, "--backend=llvm", "--target=" + target,
+            "--source-cwd=" + os.getcwd(), stdlib_arg()] + flags
+    emitted = subprocess.run(emit, stdout=subprocess.PIPE)
+    if emitted.returncode != 0:
         return 1
     clang = shutil.which("clang") or shutil.which("clang.exe")
     if not clang and os.environ.get("ProgramFiles"):
@@ -1150,7 +1114,6 @@ def llvm_build(tools, src, out, target, opt, llvm_o, flags):
             clang = candidate
     if not clang:
         sys.stderr.write("zincar: --backend=llvm requires clang (not found in PATH)\n")
-        os.unlink(ll)
         return 1
     arch = []
     link = []
@@ -1167,9 +1130,23 @@ def llvm_build(tools, src, out, target, opt, llvm_o, flags):
         o = "-O2"
     if llvm_o:
         o = "-O" + llvm_o
-    rc = run([clang] + arch + [o] + link + stack +
-             ["-Wno-override-module", ll, "-o", out])
-    os.unlink(ll)
+    base = [clang] + arch + [o] + link + stack + ["-Wno-override-module"]
+    if os.name == "posix":
+        # Keep the IR in the pipe on POSIX; Clang still creates its own
+        # private temporary object files internally.
+        rc = subprocess.run(base + ["-x", "ir", "-", "-o", out],
+                            input=emitted.stdout).returncode
+    else:
+        ll = os.path.join(CACHE, "tmp.%d.ll" % os.getpid())
+        try:
+            with open(ll, "wb") as fh:
+                fh.write(emitted.stdout)
+            rc = run(base + [ll, "-o", out])
+        finally:
+            try:
+                os.unlink(ll)
+            except OSError:
+                pass
     if rc == 0:
         os.chmod(out, 0o755)
     return rc

@@ -33,11 +33,19 @@ def exercise(root, cli, work, env=None):
     output = ("-o", arg(image))
     stamp = image.with_name(image.name + (".zincar-cache" if windows else ".mkexe"))
 
+    def no_temps(phase):
+        leftovers = sorted(p.name for p in work.iterdir()
+                           if p.name.startswith("-") or ".mkexe." in p.name
+                           or ".new." in p.name or p.name.endswith(".receipt")
+                           or p.name.endswith(".stamp"))
+        assert not leftovers, (phase, leftovers)
+
     def snapshot():
         return tuple((p.read_bytes(), p.stat().st_mtime_ns) for p in (image, stamp))
 
     raw = invoke("build", naked, *output, "--raw")
     assert raw.returncode == 0 and not raw.stderr, raw
+    no_temps("raw build")
     before = snapshot()
     if windows:
         # Keep the input and first -o in slash spelling. Paths contain
@@ -48,19 +56,27 @@ def exercise(root, cli, work, env=None):
         assert native_spelling.returncode == 0 and not native_spelling.stderr, native_spelling
         assert b"is up to date" in native_spelling.stdout, native_spelling
         assert snapshot() == before
+        no_temps("native spelling")
     for mode in ((), ("--safe",)):
         checked = invoke("build", naked, *output, *mode)
         assert checked.returncode == 1 and b"requires an unsafe context" in checked.stderr, checked
         assert snapshot() == before
+        no_temps("failed checked build")
     for mode in ((), ("--safe",), ("--raw",)):
         built = invoke("build", scoped, *output, *mode)
         assert built.returncode == 0 and not built.stderr, built
+        no_temps("scoped build")
         script = subprocess.run([image], cwd=work, env=env, capture_output=True, timeout=10)
         assert (script.returncode, script.stdout, script.stderr) == (37, b"", b""), script
         if not mode:
             keyed = snapshot()
         elif mode == ("--safe",):
             assert snapshot() == keyed  # default and explicit checked share a receipt
+    if not windows:
+        stdout = invoke("build", scoped, "-o", "-", "--raw")
+        assert stdout.returncode == 0 and not stdout.stderr and stdout.stdout == image.read_bytes(), stdout
+        assert not (work / "-").exists() and not (work / "-.mkexe").exists()
+        no_temps("stdout build")
 
     if not windows:
         assert invoke("check", naked, "--raw").returncode == 0
@@ -74,6 +90,7 @@ def exercise(root, cli, work, env=None):
                       encoding="ascii")
     raw = invoke("emit-c-abi", naked, "--raw")
     assert raw.returncode == 0 and raw.stdout and not raw.stderr, raw
+    no_temps("emit-c-abi")
     assembly = []
     for mode in ((), ("--safe",)):
         checked = invoke("emit-c-abi", naked, *mode)
@@ -83,7 +100,8 @@ def exercise(root, cli, work, env=None):
         assert emitted.returncode == 0 and emitted.stdout and not emitted.stderr, emitted
         assembly.append(emitted.stdout)
     assert assembly[0] == assembly[1]
-    print("PUBLIC CHECKED PASS: build/cache, hosted emission" + ("" if windows else ", check"))
+    no_temps("emit-c-abi modes")
+    print("PUBLIC CHECKED PASS: build/cache, hosted emission" + ("" if windows else ", check") + ", stdout and temp-free builds")
 
 
 if __name__ == "__main__":
