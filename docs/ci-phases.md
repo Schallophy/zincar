@@ -8,13 +8,12 @@ The workflow separates two layers:
   earlier trusted `main` commit and reused to compile the exact PR HEAD source
   into current tools on that host. The host runs the full functional test suite
   and installed acceptance against those exact-HEAD tools. It does not replay
-  the historical anchor chain or repeat a from-source bootstrap/install.
-- **Layered cold proof.** The full source-only cold bootstrap, anchor-chain
-  replay, trust suite and clean source installation run on every push to
+  the native cold root or repeat a from-source bootstrap/install.
+- **Layered cold proof.** The full native source-only cold bootstrap, independent
+  reconstruction, trust suite and clean source installation run on every push to
   `main`, nightly, manual `workflow_dispatch` runs, and automatically on PRs
   that touch bootstrap-critical inputs. If the trusted predecessor is missing,
-  expired, not yet produced, offline, or its source recipe does not match the
-  exact HEAD checkout, the affected PR job prints a workflow notice and falls
+  expired, not yet produced, offline, or a bootstrap-critical recipe changes, the affected PR job prints a workflow notice and falls
   back to this cold/source path.
 
 Both layers keep exact-head functional CI on all four platforms. A cold or
@@ -50,24 +49,25 @@ base commit and resolves exact-base predecessor coordinates:
   `tools/ci_anchor_bundle.py`, and pins the canonical manifest digest.
 - The native job repeats those GitHub API checks from its own trusted-base
   worktree, downloads the archive, checks the archive digest and manifest pin,
-  decodes it without unpacking to disk, and compares the manifest source recipe
-  against trusted staging of the exact PR HEAD checkout. Any provenance or
-  digest contradiction fails loudly; only unavailable/expired/not-yet-produced
-  or recipe-mismatch cases take the visible cold fallback.
+  decodes it without unpacking to disk, and compares the native source
+  inventory and contents against the exact trusted base checkout, not the
+  candidate's changed sources. Any provenance or digest contradiction fails
+  loudly. Unavailable predecessors and bootstrap-critical changes select the
+  visible cold fallback.
 - The fast verification code runs from the trusted PR base checkout, never
   from PR-modified verifier code. The exact HEAD tree is consumed as source.
   When the event's `base.sha` lags the exact merge first parent, the router
   verifies the merge parent on `main` and checks out that main revision as the
   trusted base before emitting pins and running the native jobs.
-  `tools/anchor_artifact.py verify-current` then builds the exact-HEAD
-  compiler/assembler from the verified frozen tools and checks convergence,
-  token/function witnesses and the capacity/stack/frame/guard policy gates
-  without replaying the anchor chain. The resulting tools are the
+  `tools/ci_fast_posix.py` then builds the exact-HEAD compiler and assembler
+  from the verified native base pair, checks current compiler/assembler
+  fixed points, and runs the capacity/stack/frame/guard policy gates without
+  replaying the cold source root. The resulting tools are the
   compiler-under-test for all subsequent tests.
 
 On POSIX hosts the fast step prepares the independent strict and installed
 checkouts, then runs the strict functional suite (`bin/zincar test --strict`,
-without the layered seed/anchor-chain replay) and the clean installed
+without the independent cold-root replay) and the clean installed
 CLI/JIT/core acceptance concurrently in bounded lanes. macOS arm64 uses
 `tests/jit.py --with-core --prepared-root` relocation/acceptance against the prepared install
 instead of repeating `bootstrap --install`. Linux and macOS extra native,
@@ -75,8 +75,8 @@ LLVM, ABI and contract tests run in bounded parallel lanes against the same
 prepared exact-HEAD tools. Linux keeps the Python 3.9 floor for the primary
 fast path and runs the Python 3.12 cold/zscan lane only in the cold proof.
 
-Windows x64 uses the existing frozen-artifact `verify-current` path to build
-and natively verify the exact-HEAD Win64 pair. A fast Windows install then
+Windows x64 reconstructs and natively verifies the exact-HEAD Win64 pair
+from the verified base predecessor. A fast Windows install then
 stages disposable source roots, builds only the fresh JIT runner, publishes
 the verified generation atomically, and runs the real installed CLI,
 publication, cache, JIT, COFF/C ABI and core lanes concurrently. It avoids the
@@ -85,7 +85,7 @@ recovery test; those remain in the cold proof.
 
 ## Measured fast vs cold timings
 
-These measurements come from real recent `Zincar CI` runs on the four hosted
+These historical measurements precede the production-anchor retirement and come from real `Zincar CI` runs on the four hosted
 runners. Job wall time is `startedAt` to `completedAt` from the Actions API;
 phase times are the step/supervisor prints in the job logs.
 
@@ -241,30 +241,24 @@ discover the artifact for their exact base SHA; a producer still running,
 an expired artifact, or offline metadata produces the visible cold fallback
 instead of using a mutable "latest" artifact.
 
-## Same-job Intel cold preparation
+## Native cold preparation
 
-The cold/layered Intel path retains the same-job strict preparation guard. After
-its cold proof passes, the reference CPython 3.12 Intel job can hand strict
-only an explicit inventory of current native compiler/assembler preparation.
-The receipt lives in the runner's private temp directory, is removed after use,
-and is never uploaded or read from a cross-run cache. The cold checkout itself
-never gains a `.build`. The receipt contains neither the test runner, cached
-test conclusions, nor trust results. Other hosts and the normal PR fast path
-use their own exact-HEAD predecessor verification described above.
+The four hosts run independent native source-root and installed verification;
+the two POSIX Mac architectures share the normal strict path. Linux also
+compares the native pairs produced by the two retained acceptance interpreter
+versions and executes zscan. Windows separately verifies its installed native
+generation and the policy gates. The cold source checkout does not acquire
+a checkout-local tool cache.
 
-## Optional frozen-anchor comparison
+## Native predecessor migration proof
 
-The [frozen-anchor artifact pilot](frozen-anchor-artifacts.md) is a local
-comparison on Linux x86-64, macOS arm64 and Windows x64. It is selected when a
-PR changes the artifact producer/verifier or its two acceptance tests, or when
-`anchor_artifact_pilot` is enabled in a manual run. Those PR paths are
-bootstrap-critical and use the cold proof; routing still runs all four native
-jobs. Intel macOS runs its ordinary cold, installed and strict verification;
-only the optional artifact comparison is not supported there.
-
-The pilot creates disposable artifacts and compares them with a separate
-cold-source run. It does not publish an artifact, reuse it in another CI
-phase, or replace any ordinary source-only check.
+A manual `Native source bootstrap` workflow run with
+`checkout_predecessor: true` exercises local native predecessor production
+and exact-current reconstruction on all four hosts. The producer is run on
+a separate local checkout, the consumer verifies its exact source identity
+and reconstructs a different local revision. The test runs functional and
+installed acceptance without uploading the private fixture as a trusted
+main predecessor. Bootstrap-critical changes still run the full cold proof.
 
 ## Intel macOS AOT cross-build
 
