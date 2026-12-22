@@ -3,8 +3,9 @@
 `tools/fmt.zcr` is a deterministic, idempotent `.zcr` source formatter written
 in Zincar. It changes only whitespace and line layout: token bytes, comments,
 strings, f-strings and line-initial directives keep their original contents
-and order. It does not rewrite expressions, add or remove semicolons, or
-change program semantics.
+and order. It does not intentionally rewrite expressions or add or remove
+semicolons. As new syntax is introduced, parser and behavioral regression
+tests are needed to catch whitespace-sensitive changes.
 
 The formatter does **not** claim that every source file in this repository is
 formatted yet. In particular, earlier compiler-source compactions squeezed
@@ -155,3 +156,9 @@ guard; and a corpus including compressed `compiler/` sources and active
 preservation is checked by comparing a whitespace-insensitive skeleton that
 keeps all bytes inside strings, f-strings and comments. No golden snapshot
 files are used.
+
+The suite also builds the production parser and compares its AST output before
+and after formatting standalone examples, including newline-terminated
+statements. This is a differential regression test, not a runtime parser
+check or a proof of equivalence for every input; formatter token re-scanning
+alone cannot establish equivalence where whitespace affects syntax.
