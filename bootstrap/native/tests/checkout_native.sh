@@ -35,22 +35,34 @@ test "$rc" = 55
 cp ".build/native-checkout.$target.sha256" "$work/receipt"
 "$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/warm" > "$work/warm.log" 2>&1
 cmp "$work/receipt" ".build/native-checkout.$target.sha256"
-! grep -F 'Zincar native bootstrap' "$work/warm.log"
+if grep -F 'Zincar native bootstrap' "$work/warm.log"; then
+    echo 'Warm build unexpectedly performed a cold bootstrap.' >&2
+    exit 1
+fi
 rc=0; "$work/warm" || rc=$?
 test "$rc" = 55
 # Source contents and exact membership are both cache inputs.
 cp -p examples/fib.zcr "$work/source-copy"
 printf '\n' >> examples/fib.zcr
 touch -r "$work/source-copy" examples/fib.zcr
-! sh tools/checkout-bootstrap-cache.sh check
+if sh tools/checkout-bootstrap-cache.sh check; then
+    echo 'Invalidated cache unexpectedly accepted.' >&2
+    exit 1
+fi
 cp -p "$work/source-copy" examples/fib.zcr
 cp examples/fib.zcr examples/checkout-cache-probe.zcr
-! sh tools/checkout-bootstrap-cache.sh check
+if sh tools/checkout-bootstrap-cache.sh check; then
+    echo 'Invalidated cache unexpectedly accepted.' >&2
+    exit 1
+fi
 rm examples/checkout-cache-probe.zcr
 sh tools/checkout-bootstrap-cache.sh check
 # An altered cached compiler must not be executed; the normal path rebuilds.
 printf 'invalidated' >> ".build/zincar1$suffix"
-! sh tools/checkout-bootstrap-cache.sh check
+if sh tools/checkout-bootstrap-cache.sh check; then
+    echo 'Invalidated cache unexpectedly accepted.' >&2
+    exit 1
+fi
 "$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/recovered" > "$work/recovered.log" 2>&1
 grep -F 'Zincar native bootstrap' "$work/recovered.log"
 sh tools/checkout-bootstrap-cache.sh check
