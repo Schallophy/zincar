@@ -43,7 +43,8 @@ a second executable or a redundant large disassembly. Reproducibility
 is evidence of consistency, not a proof of freedom from malicious
 compiler behavior.
 
-The seed reaches the real shared **minimal scalar compiler** native
-fixed point. The current production compiler's full Darwin source
-bridge and retirement of existing production bootstrap anchors are
-separate work; this experiment does not change the default installation.
+The cold replay also builds the shared source adapters as native
+programs and compiles the exact live production compiler and assembler
+sources. It verifies byte-identical native production generations and
+runs the standard samples. No old production anchor is used for this
+experiment; the default installation path remains unchanged.

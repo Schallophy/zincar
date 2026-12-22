@@ -23,7 +23,7 @@ native ./hex0 "$root/bootstrap/stages/macos-aarch64/hex1/hex1.hex" hex1.pre
 sign hex1.pre hex1
 native ./hex1 "$root/bootstrap/stages/macos-aarch64/image0/image0.hex1" image0.pre
 sign image0.pre image0
-for fixture in literal scalar control; do
+for fixture in literal scalar control primitives large_frame; do
     native ./image0 "$payloads/$fixture.raw" "$fixture.pre"
     sign "$fixture.pre" "$fixture"
     status=0
