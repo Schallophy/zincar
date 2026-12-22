@@ -15,6 +15,7 @@
 module gui_core;
 
 use gui_draw
+use gui_font
 
 pub const VERSION = 1;
 pub const MAGIC = 0x5A475549;
@@ -43,6 +44,9 @@ pub const FLAG_FOCUSABLE = 4;
 pub const FLAG_EDITABLE = 8;
 pub const FLAG_HIDDEN = 16;
 pub const FLAG_LAYER = 32;
+pub const FLAG_SCROLL = 64;
+pub const FLAG_TOGGLE = 128;
+pub const FLAG_SLIDER = 256;
 
 pub const EV_NONE = 0;
 pub const EV_POINTER_MOVE = 1;
@@ -64,12 +68,29 @@ pub const KEY_TAB = 9;
 pub const KEY_ENTER = 13;
 pub const KEY_ESCAPE = 27;
 pub const KEY_SPACE = 32;
+pub const KEY_END = 35;
+pub const KEY_HOME = 36;
+pub const KEY_LEFT = 37;
+pub const KEY_UP = 38;
+pub const KEY_RIGHT = 39;
+pub const KEY_DOWN = 40;
+pub const KEY_DELETE = 46;
 
 pub const COLOR_BG = 0x101418FF;
 pub const COLOR_FG = 0xE8EAEDFF;
 pub const COLOR_HOVER = 0xFFFFFF40;
 pub const COLOR_ACTIVE = 0x00000040;
 pub const COLOR_FOCUS = 0x4C8DFFFF;
+pub const COLOR_CONTROL = 0x26303CFF;
+pub const COLOR_CONTROL_BORDER = 0x5C6B7EFF;
+pub const COLOR_ACCENT = 0x4C8DFFFF;
+pub const COLOR_TRACK = 0x2F3B4AFF;
+pub const COLOR_SELECTION = 0x4C8DFF66;
+pub const COLOR_CARET = 0xE8EAEDFF;
+
+// Largest accepted slider maximum; keeps value/track rounding products
+// comfortably inside checked i64 arithmetic.
+pub const MAX_SLIDER = 1000000;
 
 // Header word offsets.
 const H_MAGIC = 0;
@@ -112,6 +133,7 @@ const H_WHEEL_TARGET = 36;
 const H_WHEEL_DX = 37;
 const H_WHEEL_DY = 38;
 const H_EV_DROPPED = 39;
+const H_WHEEL_SCROLL = 40;
 
 // Node word offsets.
 const N_PARENT = 0;
@@ -143,6 +165,13 @@ const N_CX = 25;
 const N_CY = 26;
 const N_CW = 27;
 const N_CH = 28;
+// The last three node words are shared by disjoint widget roles.
+const N_SCROLL = 29; // scroll offset (scroll containers)
+const N_VALUE = 29; // value (toggle, slider)
+const N_CARET = 30; // caret byte offset (editable) / slider maximum
+const N_SLIDER_MAX = 30;
+const N_SCROLL_MAX = 30; // cached layout scroll maximum (scroll containers)
+const N_ANCHOR = 31; // selection anchor byte offset (editable)
 
 // A layout rectangle in viewport pixels. Returned by value.
 pub struct Rect {
@@ -204,6 +233,31 @@ fn size_ok(mode: i64, val: i64) bool {
 fn norm_size(mode: i64, val: i64) i64 {
     if (mode == self::SIZE_AUTO) { return 0; }
     return val;
+}
+
+fn sat_add(a: i64, b: i64) i64 {
+    if (b > 0 && a > 9223372036854775807 - b) { return 9223372036854775807; }
+    if (b < 0 && a < -9223372036854775807 - 1 - b) { return -9223372036854775807 - 1; }
+    return a + b;
+}
+
+fn sat_sub(a: i64, b: i64) i64 {
+    if (b > 0 && a < -9223372036854775807 - 1 + b) { return -9223372036854775807 - 1; }
+    if (b < 0 && a > 9223372036854775807 + b) { return 9223372036854775807; }
+    return a - b;
+}
+
+// Saturating multiply for non-negative operands; negative inputs clamp to 0.
+fn sat_mul_pos(a: i64, b: i64) i64 {
+    if (a <= 0 || b <= 0) { return 0; }
+    if (a > 9223372036854775807 / b) { return 9223372036854775807; }
+    return a * b;
+}
+
+fn clamp_i64(v: i64, lo: i64, hi: i64) i64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
 }
 
 // ---------------------------------------------------------------------------
@@ -331,6 +385,7 @@ pub fn init(mem: []mut i64, text: []mut u8, width: i64, height: i64,
     mem[self::H_WHEEL_DX] = 0;
     mem[self::H_WHEEL_DY] = 0;
     mem[self::H_EV_DROPPED] = 0;
+    mem[self::H_WHEEL_SCROLL] = -1;
 
     // Root node 0: a column container filling the viewport, clipping to it.
     let root = node_off;
@@ -395,6 +450,9 @@ pub fn node_add(ui: []mut i64, parent: i64, kind: i64,
     ui[base + self::N_OPACITY] = 255;
     ui[base + self::N_TEXT_OFF] = -1;
     ui[base + self::N_TEXT_LEN] = 0;
+    ui[base + self::N_SCROLL] = 0;
+    ui[base + self::N_CARET] = 0;
+    ui[base + self::N_ANCHOR] = 0;
     let last = ui[pbase + self::N_LAST];
     ui[base + self::N_PREV] = last;
     if (last < 0) {
@@ -548,6 +606,8 @@ pub fn node_set_text(ui: []mut i64, text: []mut u8, id: i64, src: scoped []u8) i
         i = i + 1;
     }
     ui[base + self::N_TEXT_LEN] = n;
+    ui[base + self::N_CARET] = n;
+    ui[base + self::N_ANCHOR] = n;
     self::mark_node_dirty(ui, id);
     return 0;
 }
@@ -569,7 +629,10 @@ pub fn node_append_text(ui: []mut i64, text: []mut u8, id: i64, src: scoped []u8
         text[off + cur + i] = src[i];
         i = i + 1;
     }
-    ui[base + self::N_TEXT_LEN] = cur + add;
+    let new_len = cur + add;
+    ui[base + self::N_TEXT_LEN] = new_len;
+    ui[base + self::N_CARET] = new_len;
+    ui[base + self::N_ANCHOR] = new_len;
     self::mark_node_dirty(ui, id);
     return 0;
 }
@@ -587,7 +650,69 @@ pub fn node_text(ui: []mut i64, text: []mut u8, id: i64) []u8 {
     return ro[off..off + n];
 }
 
-fn text_append_cp(ui: []mut i64, text: []mut u8, id: i64, cp: i64) i64 {
+fn text_snap_index(text: []mut u8, off: i64, pos: i64, limit: i64) i64 {
+    var p = self::clamp_i64(pos, 0, limit);
+    while (p > 0 && p < limit) {
+        let b: i64 = text[off + p];
+        if ((b & 192) != 128) { return p; }
+        p = p - 1;
+    }
+    return p;
+}
+
+fn text_prev_index(text: []mut u8, off: i64, pos: i64, limit: i64) i64 {
+    if (pos <= 0) { return 0; }
+    var p = pos;
+    if (p > limit) { p = limit; }
+    var q = p - 1;
+    while (q > 0) {
+        let b: i64 = text[off + q];
+        if ((b & 192) != 128) { return q; }
+        q = q - 1;
+    }
+    return 0;
+}
+
+fn text_next_index(text: []mut u8, off: i64, pos: i64, limit: i64) i64 {
+    var p = pos;
+    if (p < 0) { p = 0; }
+    if (p >= limit) { return limit; }
+    p = p + 1;
+    while (p < limit) {
+        let b: i64 = text[off + p];
+        if ((b & 192) != 128) { break; }
+        p = p + 1;
+    }
+    return p;
+}
+
+// Clamp a byte offset into the node text and snap it back to a UTF-8 scalar
+// boundary. Positions at or past the end stay at the byte length.
+fn text_clamp_pos(ui: []mut i64, text: []mut u8, id: i64, pos: i64) i64 {
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0) { return 0; }
+    let off = ui[base + self::N_TEXT_OFF];
+    var p = self::clamp_i64(pos, 0, n);
+    if (off < 0 || off + n > len(text)) { return p; }
+    return self::text_snap_index(text, off, p, n);
+}
+
+fn text_store_state(ui: []mut i64, text: []mut u8, id: i64,
+                    anchor: i64, caret: i64) i64 {
+    let base = self::node_base(ui, id);
+    let a = self::text_clamp_pos(ui, text, id, anchor);
+    let c = self::text_clamp_pos(ui, text, id, caret);
+    if (a == ui[base + self::N_ANCHOR] && c == ui[base + self::N_CARET]) {
+        return 0;
+    }
+    ui[base + self::N_ANCHOR] = a;
+    ui[base + self::N_CARET] = c;
+    self::mark_node_dirty(ui, id);
+    return 1;
+}
+
+fn text_insert_cp(ui: []mut i64, text: []mut u8, id: i64, cp: i64) i64 {
     if (cp < 32 || cp > 1114111) { return 0; }
     if (cp >= 55296 && cp <= 57343) { return 0; }
     var enc: [4]u8 = [];
@@ -612,35 +737,137 @@ fn text_append_cp(ui: []mut i64, text: []mut u8, id: i64, cp: i64) i64 {
         n = 4;
     }
     let base = self::node_base(ui, id);
-    var off = ui[base + self::N_TEXT_OFF];
-    if (off < 0) {
-        off = self::ensure_text_slot(ui, text, id);
-        if (off < 0) { return 0; }
+    let cur_len = ui[base + self::N_TEXT_LEN];
+    if (cur_len < 0 || cur_len > self::TEXT_SLOT) { return 0; }
+    let caret = self::text_clamp_pos(ui, text, id, ui[base + self::N_CARET]);
+    let anchor = self::text_clamp_pos(ui, text, id, ui[base + self::N_ANCHOR]);
+    var sel_lo = caret;
+    var sel_hi = caret;
+    if (anchor < caret) { sel_lo = anchor; sel_hi = caret; }
+    else if (caret < anchor) { sel_lo = caret; sel_hi = anchor; }
+    let removed = sel_hi - sel_lo;
+    let remaining = cur_len - removed;
+    if (remaining < 0 || remaining + n > self::TEXT_SLOT) { return 0; }
+    var slot = ui[base + self::N_TEXT_OFF];
+    if (slot < 0) {
+        slot = self::ensure_text_slot(ui, text, id);
+        if (slot < 0) { return 0; }
     }
-    let cur = ui[base + self::N_TEXT_LEN];
-    if (cur < 0 || cur + n > self::TEXT_SLOT) { return 0; }
-    var i = 0;
-    while (i < n) {
-        text[off + cur + i] = enc[i];
-        i = i + 1;
+    if (slot < 0 || slot + self::TEXT_SLOT > len(text)) { return 0; }
+    var len_after = cur_len;
+    if (removed > 0) {
+        var i = 0;
+        while (i < cur_len - sel_hi) {
+            text[slot + sel_lo + i] = text[slot + sel_hi + i];
+            i = i + 1;
+        }
+        len_after = cur_len - removed;
+        ui[base + self::N_TEXT_LEN] = len_after;
     }
-    ui[base + self::N_TEXT_LEN] = cur + n;
+    var j = len_after;
+    while (j > sel_lo) {
+        text[slot + j - 1 + n] = text[slot + j - 1];
+        j = j - 1;
+    }
+    var k = 0;
+    while (k < n) {
+        text[slot + sel_lo + k] = enc[k];
+        k = k + 1;
+    }
+    ui[base + self::N_TEXT_LEN] = len_after + n;
+    let newc = sel_lo + n;
+    ui[base + self::N_CARET] = newc;
+    ui[base + self::N_ANCHOR] = newc;
+    self::mark_node_dirty(ui, id);
     return 1;
 }
 
-fn text_backspace(ui: []mut i64, text: []mut u8, id: i64) i64 {
+// Delete the current selection, or one scalar before (backwards) or after the
+// caret. Returns 1 when text or selection state changed.
+fn text_delete_key(ui: []mut i64, text: []mut u8, id: i64, backwards: i64) i64 {
     let base = self::node_base(ui, id);
+    let cur_len = ui[base + self::N_TEXT_LEN];
+    if (cur_len <= 0) { return 0; }
     let off = ui[base + self::N_TEXT_OFF];
-    let cur = ui[base + self::N_TEXT_LEN];
-    if (off < 0 || cur <= 0) { return 0; }
-    var cut = cur - 1;
-    var cont = true;
-    while (cont && cut > 0) {
-        let b: i64 = text[off + cut];
-        if ((b & 192) == 128) { cut = cut - 1; } else { cont = false; }
+    if (off < 0 || off + cur_len > len(text)) { return 0; }
+    let caret = self::text_clamp_pos(ui, text, id, ui[base + self::N_CARET]);
+    let anchor = self::text_clamp_pos(ui, text, id, ui[base + self::N_ANCHOR]);
+    var sel_lo = caret;
+    var sel_hi = caret;
+    if (anchor < caret) { sel_lo = anchor; sel_hi = caret; }
+    else if (caret < anchor) { sel_lo = caret; sel_hi = anchor; }
+    var start = 0;
+    var end = 0;
+    if (sel_hi > sel_lo) {
+        start = sel_lo;
+        end = sel_hi;
+    } else if (backwards != 0) {
+        if (caret <= 0) {
+            return self::text_store_state(ui, text, id, caret, caret);
+        }
+        start = self::text_prev_index(text, off, caret, cur_len);
+        end = caret;
+    } else {
+        if (caret >= cur_len) {
+            return self::text_store_state(ui, text, id, caret, caret);
+        }
+        start = caret;
+        end = self::text_next_index(text, off, caret, cur_len);
     }
-    ui[base + self::N_TEXT_LEN] = cut;
+    let tail = cur_len - end;
+    var i = 0;
+    while (i < tail) {
+        text[off + start + i] = text[off + end + i];
+        i = i + 1;
+    }
+    let new_len = cur_len - (end - start);
+    ui[base + self::N_TEXT_LEN] = new_len;
+    let newc = self::clamp_i64(start, 0, new_len);
+    ui[base + self::N_CARET] = newc;
+    ui[base + self::N_ANCHOR] = newc;
+    self::mark_node_dirty(ui, id);
     return 1;
+}
+
+// Move the caret by one scalar, optionally extending the selection anchor.
+fn text_step_caret(ui: []mut i64, text: []mut u8, id: i64,
+                   forward: i64, extend: i64) i64 {
+    let base = self::node_base(ui, id);
+    let cur_len = ui[base + self::N_TEXT_LEN];
+    let off = ui[base + self::N_TEXT_OFF];
+    let caret = self::text_clamp_pos(ui, text, id, ui[base + self::N_CARET]);
+    var anchor = self::text_clamp_pos(ui, text, id, ui[base + self::N_ANCHOR]);
+    if (extend == 0 && anchor != caret) {
+        var edge = caret;
+        if (forward == 0 && anchor < caret) { edge = anchor; }
+        if (forward != 0 && anchor > caret) { edge = anchor; }
+        return self::text_store_state(ui, text, id, edge, edge);
+    }
+    var newc = caret;
+    if (cur_len > 0 && off >= 0 && off + cur_len <= len(text)) {
+        if (forward != 0) {
+            newc = self::text_next_index(text, off, caret, cur_len);
+        } else {
+            newc = self::text_prev_index(text, off, caret, cur_len);
+        }
+    } else {
+        newc = 0;
+    }
+    if (extend == 0) { anchor = newc; }
+    return self::text_store_state(ui, text, id, anchor, newc);
+}
+
+fn text_set_edge(ui: []mut i64, text: []mut u8, id: i64,
+                 at_end: i64, extend: i64) i64 {
+    let base = self::node_base(ui, id);
+    let cur_len = ui[base + self::N_TEXT_LEN];
+    let caret = self::text_clamp_pos(ui, text, id, ui[base + self::N_CARET]);
+    var anchor = self::text_clamp_pos(ui, text, id, ui[base + self::N_ANCHOR]);
+    var dest = 0;
+    if (at_end != 0) { dest = cur_len; }
+    if (extend == 0 || anchor == caret) { anchor = caret; }
+    if (extend == 0) { anchor = dest; }
+    return self::text_store_state(ui, text, id, anchor, dest);
 }
 
 // ---------------------------------------------------------------------------
@@ -700,6 +927,198 @@ pub fn resize_event(ui: []mut i64, width: i64, height: i64) i64 {
 }
 
 // ---------------------------------------------------------------------------
+// Scroll containers.
+
+fn scroll_max_node(ui: []mut i64, id: i64) i64 {
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_SCROLL) == 0) { return 0; }
+    let kind = ui[base + self::N_KIND];
+    if (kind != self::KIND_ROW && kind != self::KIND_COLUMN) { return 0; }
+    var m = ui[base + self::N_SCROLL_MAX];
+    if (m < 0) { m = 0; }
+    return m;
+}
+
+// Public scroll inspection and mutation. Scroll containers are ROW/COLUMN
+// nodes with FLAG_SCROLL; the main axis (column vertical, row horizontal) uses
+// a non-negative offset clamped to 0..scroll_max.
+pub fn node_scroll(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_SCROLL) == 0) { return 0; }
+    var s = ui[base + self::N_SCROLL];
+    if (s < 0) { s = 0; }
+    return s;
+}
+
+pub fn scroll_max(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (self::valid_node(ui, id) == 0) { return 0; }
+    return self::scroll_max_node(ui, id);
+}
+
+pub fn scroll_set(ui: []mut i64, id: i64, offset: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    let kind = ui[base + self::N_KIND];
+    if ((flags & self::FLAG_SCROLL) == 0 ||
+        (kind != self::KIND_ROW && kind != self::KIND_COLUMN)) {
+        return self::ERR_ARG;
+    }
+    let max = self::scroll_max_node(ui, id);
+    let v = self::clamp_i64(offset, 0, max);
+    if (v != ui[base + self::N_SCROLL]) {
+        ui[base + self::N_SCROLL] = v;
+        self::mark_node_dirty(ui, id);
+    }
+    return 0;
+}
+
+pub fn scroll_by(ui: []mut i64, id: i64, delta: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    let old = ui[base + self::N_SCROLL];
+    return self::scroll_set(ui, id, self::sat_add(old, delta));
+}
+
+fn shift_subtree(ui: []mut i64, id: i64, dx: i64, dy: i64) {
+    let base = self::node_base(ui, id);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_HIDDEN) != 0) { return; }
+    ui[base + self::N_BX] = self::sat_add(ui[base + self::N_BX], dx);
+    ui[base + self::N_BY] = self::sat_add(ui[base + self::N_BY], dy);
+    ui[base + self::N_CX] = self::sat_add(ui[base + self::N_CX], dx);
+    ui[base + self::N_CY] = self::sat_add(ui[base + self::N_CY], dy);
+    if (ui[base + self::N_KIND] == self::KIND_ROW ||
+        ui[base + self::N_KIND] == self::KIND_COLUMN) {
+        var child = ui[base + self::N_FIRST];
+        while (child >= 0) {
+            self::shift_subtree(ui, child, dx, dy);
+            child = ui[self::node_base(ui, child) + self::N_NEXT];
+        }
+    }
+}
+
+fn shift_descendants(ui: []mut i64, id: i64, dx: i64, dy: i64) {
+    let base = self::node_base(ui, id);
+    var child = ui[base + self::N_FIRST];
+    while (child >= 0) {
+        self::shift_subtree(ui, child, dx, dy);
+        child = ui[self::node_base(ui, child) + self::N_NEXT];
+    }
+}
+
+// Adjust enclosing scroll containers so node id is inside their content rect.
+// Called on keyboard focus traversal; public callers may also invoke it.
+pub fn scroll_ensure_visible(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    var target = id;
+    while (target >= 0) {
+        let parent = ui[self::node_base(ui, target) + self::N_PARENT];
+        if (parent < 0) { break; }
+        let pb = self::node_base(ui, parent);
+        let pf = ui[pb + self::N_FLAGS];
+        let pk = ui[pb + self::N_KIND];
+        if ((pf & self::FLAG_SCROLL) != 0 &&
+            (pk == self::KIND_ROW || pk == self::KIND_COLUMN)) {
+            let tb = self::node_base(ui, id);
+            let tx = ui[tb + self::N_BX];
+            let ty = ui[tb + self::N_BY];
+            let tw = ui[tb + self::N_BW];
+            let th = ui[tb + self::N_BH];
+            let cx = ui[pb + self::N_CX];
+            let cy = ui[pb + self::N_CY];
+            let cw = ui[pb + self::N_CW];
+            let ch = ui[pb + self::N_CH];
+            let max = self::scroll_max_node(ui, parent);
+            let old = self::clamp_i64(ui[pb + self::N_SCROLL], 0, max);
+            var delta = 0;
+            if (pk == self::KIND_COLUMN) {
+                let bottom = self::sat_add(ty, th);
+                let view_bottom = self::sat_add(cy, ch);
+                if (ty < cy) {
+                    delta = self::sat_sub(ty, cy);
+                } else if (bottom > view_bottom) {
+                    delta = self::sat_sub(bottom, view_bottom);
+                }
+            } else {
+                let right = self::sat_add(tx, tw);
+                let view_right = self::sat_add(cx, cw);
+                if (tx < cx) {
+                    delta = self::sat_sub(tx, cx);
+                } else if (right > view_right) {
+                    delta = self::sat_sub(right, view_right);
+                }
+            }
+            if (delta != 0) {
+                let ns = self::clamp_i64(self::sat_add(old, delta), 0, max);
+                if (ns != ui[pb + self::N_SCROLL]) {
+                    ui[pb + self::N_SCROLL] = ns;
+                    let shift = self::sat_sub(old, ns);
+                    if (pk == self::KIND_COLUMN) {
+                        self::shift_descendants(ui, parent, 0, shift);
+                    } else {
+                        self::shift_descendants(ui, parent, shift, 0);
+                    }
+                    self::mark_node_dirty(ui, parent);
+                }
+            }
+        }
+        target = parent;
+    }
+    return 0;
+}
+
+fn find_scroll_node(ui: []mut i64, id: i64, px: i64, py: i64,
+                    cx0: i64, cy0: i64, cx1: i64, cy1: i64) i64 {
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_HIDDEN) != 0) { return -1; }
+    var ncx0 = cx0;
+    var ncy0 = cy0;
+    var ncx1 = cx1;
+    var ncy1 = cy1;
+    if ((flags & self::FLAG_CLIP) != 0 || (flags & self::FLAG_SCROLL) != 0) {
+        let kx0 = ui[base + self::N_CX];
+        let ky0 = ui[base + self::N_CY];
+        let kx1 = self::sat_add(kx0, ui[base + self::N_CW]);
+        let ky1 = self::sat_add(ky0, ui[base + self::N_CH]);
+        if (kx0 > ncx0) { ncx0 = kx0; }
+        if (ky0 > ncy0) { ncy0 = ky0; }
+        if (kx1 < ncx1) { ncx1 = kx1; }
+        if (ky1 < ncy1) { ncy1 = ky1; }
+    }
+    var child = ui[base + self::N_LAST];
+    while (child >= 0) {
+        if (ncx0 < ncx1 && ncy0 < ncy1) {
+            let hit = self::find_scroll_node(ui, child, px, py, ncx0, ncy0, ncx1, ncy1);
+            if (hit >= 0) { return hit; }
+        }
+        child = ui[self::node_base(ui, child) + self::N_PREV];
+    }
+    if ((flags & self::FLAG_SCROLL) != 0) {
+        let kind = ui[base + self::N_KIND];
+        if (kind == self::KIND_ROW || kind == self::KIND_COLUMN) {
+            let bx = ui[base + self::N_BX];
+            let by = ui[base + self::N_BY];
+            let bw = ui[base + self::N_BW];
+            let bh = ui[base + self::N_BH];
+            if (px >= bx && px < self::sat_add(bx, bw) &&
+                py >= by && py < self::sat_add(by, bh) &&
+                px >= cx0 && px < cx1 && py >= cy0 && py < cy1) {
+                return id;
+            }
+        }
+    }
+    return -1;
+}
+
+// ---------------------------------------------------------------------------
 // Hit testing and focus traversal.
 
 fn hit_node(ui: []mut i64, id: i64, px: i64, py: i64,
@@ -711,11 +1130,11 @@ fn hit_node(ui: []mut i64, id: i64, px: i64, py: i64,
     var ncy0 = cy0;
     var ncx1 = cx1;
     var ncy1 = cy1;
-    if ((flags & self::FLAG_CLIP) != 0) {
+    if ((flags & self::FLAG_CLIP) != 0 || (flags & self::FLAG_SCROLL) != 0) {
         let kx0 = ui[base + self::N_CX];
         let ky0 = ui[base + self::N_CY];
-        let kx1 = kx0 + ui[base + self::N_CW];
-        let ky1 = ky0 + ui[base + self::N_CH];
+        let kx1 = self::sat_add(kx0, ui[base + self::N_CW]);
+        let ky1 = self::sat_add(ky0, ui[base + self::N_CH]);
         if (kx0 > ncx0) { ncx0 = kx0; }
         if (ky0 > ncy0) { ncy0 = ky0; }
         if (kx1 < ncx1) { ncx1 = kx1; }
@@ -823,13 +1242,101 @@ fn set_active(ui: []mut i64, id: i64) {
 fn set_focus(ui: []mut i64, id: i64) {
     let old = ui[self::H_FOCUS];
     if (id == old) { return; }
+    if (old >= 0) {
+        let ob = self::node_base(ui, old);
+        if ((ui[ob + self::N_FLAGS] & self::FLAG_EDITABLE) != 0) {
+            var c = ui[ob + self::N_CARET];
+            let n = ui[ob + self::N_TEXT_LEN];
+            if (c < 0) { c = 0; }
+            if (c > n) { c = n; }
+            ui[ob + self::N_CARET] = c;
+            ui[ob + self::N_ANCHOR] = c;
+        }
+    }
     self::damage_node(ui, old);
     self::damage_node(ui, id);
     ui[self::H_FOCUS] = id;
     ui[self::H_DIRTY] = 1;
 }
 
-fn handle_pointer_down(ui: []mut i64, x: i64, y: i64, button: i64) {
+fn toggle_flip(ui: []mut i64, id: i64) {
+    let base = self::node_base(ui, id);
+    var v = 0;
+    if (ui[base + self::N_VALUE] == 0) { v = 1; }
+    ui[base + self::N_VALUE] = v;
+    self::mark_node_dirty(ui, id);
+}
+
+fn slider_max_node(ui: []mut i64, id: i64) i64 {
+    let base = self::node_base(ui, id);
+    var m = ui[base + self::N_SLIDER_MAX];
+    if (m < 0) { m = 0; }
+    if (m > self::MAX_SLIDER) { m = self::MAX_SLIDER; }
+    return m;
+}
+
+fn slider_apply(ui: []mut i64, id: i64, value: i64) i64 {
+    let base = self::node_base(ui, id);
+    let max = self::slider_max_node(ui, id);
+    let nv = self::clamp_i64(value, 0, max);
+    if (nv == ui[base + self::N_VALUE]) { return 0; }
+    ui[base + self::N_VALUE] = nv;
+    self::mark_node_dirty(ui, id);
+    return 1;
+}
+
+fn slider_pointer(ui: []mut i64, id: i64, x: i64) i64 {
+    let base = self::node_base(ui, id);
+    let max = self::slider_max_node(ui, id);
+    if (max <= 0) { return self::slider_apply(ui, id, 0); }
+    let track = ui[base + self::N_BW] - 2 * ui[base + self::N_PAD];
+    if (track <= 0) { return 0; }
+    var local = self::sat_sub(x, ui[base + self::N_BX]);
+    local = self::sat_sub(local, ui[base + self::N_PAD]);
+    local = self::clamp_i64(local, 0, track);
+    let scaled = self::sat_add(self::sat_mul_pos(local, max), track / 2);
+    return self::slider_apply(ui, id, scaled / track);
+}
+
+fn slider_nudge(ui: []mut i64, id: i64, delta: i64) i64 {
+    let base = self::node_base(ui, id);
+    let max = self::slider_max_node(ui, id);
+    let cur = self::clamp_i64(ui[base + self::N_VALUE], 0, max);
+    var nv = cur;
+    if (delta < 0) {
+        if (delta < -9223372036854775807 || cur < -delta) { nv = 0; }
+        else { nv = cur + delta; }
+    } else if (delta > 0) {
+        if (cur > max - delta) { nv = max; }
+        else { nv = cur + delta; }
+    }
+    return self::slider_apply(ui, id, nv);
+}
+
+fn editable_pointer(ui: []mut i64, text: []mut u8, id: i64, x: i64) i64 {
+    let base = self::node_base(ui, id);
+    let adv = gui_font::ADVANCE;
+    var rel = self::sat_sub(x, ui[base + self::N_CX]);
+    if (rel < 0) { rel = 0; }
+    let n = ui[base + self::N_TEXT_LEN];
+    let idx = self::clamp_i64(self::sat_add(rel, adv / 2) / adv, 0, n);
+    return self::text_store_state(ui, text, id, idx, idx);
+}
+
+fn handle_pointer_move(ui: []mut i64, x: i64, y: i64) {
+    self::set_hot(ui, self::hit_test(ui, x, y));
+    let act = ui[self::H_ACTIVE];
+    if (act >= 0) {
+        let flags = ui[self::node_base(ui, act) + self::N_FLAGS];
+        if ((flags & self::FLAG_HIDDEN) == 0 &&
+            (flags & self::FLAG_SLIDER) != 0) {
+            self::slider_pointer(ui, act, x);
+        }
+    }
+}
+
+fn handle_pointer_down(ui: []mut i64, text: []mut u8,
+                       x: i64, y: i64, button: i64) {
     let hit = self::hit_test(ui, x, y);
     self::set_hot(ui, hit);
     if (button != self::BUTTON_LEFT) { return; }
@@ -842,6 +1349,15 @@ fn handle_pointer_down(ui: []mut i64, x: i64, y: i64, button: i64) {
     }
     self::set_focus(ui, nf);
     self::set_active(ui, na);
+    if (hit >= 0) {
+        let flags = ui[self::node_base(ui, hit) + self::N_FLAGS];
+        if ((flags & self::FLAG_SLIDER) != 0) {
+            self::slider_pointer(ui, hit, x);
+        }
+        if ((flags & self::FLAG_EDITABLE) != 0) {
+            self::editable_pointer(ui, text, hit, x);
+        }
+    }
 }
 
 fn handle_pointer_up(ui: []mut i64, x: i64, y: i64, button: i64) {
@@ -850,15 +1366,48 @@ fn handle_pointer_up(ui: []mut i64, x: i64, y: i64, button: i64) {
     if (button != self::BUTTON_LEFT) { return; }
     let cur = ui[self::H_ACTIVE];
     if (cur >= 0) {
-        if (hit == cur) { ui[self::H_CLICKED] = cur; }
+        if (hit == cur) {
+            ui[self::H_CLICKED] = cur;
+            let flags = ui[self::node_base(ui, cur) + self::N_FLAGS];
+            if ((flags & self::FLAG_TOGGLE) != 0) {
+                self::toggle_flip(ui, cur);
+            }
+        }
         self::set_active(ui, -1);
     }
 }
 
 fn handle_wheel(ui: []mut i64, x: i64, y: i64, dx: i64, dy: i64) {
     ui[self::H_WHEEL_TARGET] = self::hit_test(ui, x, y);
-    ui[self::H_WHEEL_DX] = ui[self::H_WHEEL_DX] + dx;
-    ui[self::H_WHEEL_DY] = ui[self::H_WHEEL_DY] + dy;
+    ui[self::H_WHEEL_DX] = self::sat_add(ui[self::H_WHEEL_DX], dx);
+    ui[self::H_WHEEL_DY] = self::sat_add(ui[self::H_WHEEL_DY], dy);
+    if (dx == 0 && dy == 0) { return; }
+    var node = self::find_scroll_node(ui, 0, x, y, 0, 0,
+                                      ui[self::H_VW], ui[self::H_VH]);
+    while (node >= 0) {
+        let nb = self::node_base(ui, node);
+        let nf = ui[nb + self::N_FLAGS];
+        let nk = ui[nb + self::N_KIND];
+        if ((nf & self::FLAG_SCROLL) != 0 &&
+            (nk == self::KIND_ROW || nk == self::KIND_COLUMN)) {
+            var delta = dy;
+            if (nk == self::KIND_ROW) { delta = dx; }
+            if (delta != 0) {
+                let max = self::scroll_max_node(ui, node);
+                if (max > 0) {
+                    let old = self::clamp_i64(ui[nb + self::N_SCROLL], 0, max);
+                    let dest = self::clamp_i64(self::sat_add(old, delta), 0, max);
+                    if (dest != old) {
+                        ui[nb + self::N_SCROLL] = dest;
+                        self::mark_node_dirty(ui, node);
+                        ui[self::H_WHEEL_SCROLL] = node;
+                        return;
+                    }
+                }
+            }
+        }
+        node = ui[nb + self::N_PARENT];
+    }
 }
 
 fn handle_key(ui: []mut i64, text: []mut u8, key: i64, mods: i64, down: i64) {
@@ -873,6 +1422,7 @@ fn handle_key(ui: []mut i64, text: []mut u8, key: i64, mods: i64, down: i64) {
         if ((mods & self::MOD_SHIFT) != 0) { dir = -1; }
         let nf = self::focus_step(ui, ui[self::H_FOCUS], dir);
         self::set_focus(ui, nf);
+        if (nf >= 0) { self::scroll_ensure_visible(ui, nf); }
         return;
     }
     if (key == self::KEY_ESCAPE) {
@@ -884,17 +1434,68 @@ fn handle_key(ui: []mut i64, text: []mut u8, key: i64, mods: i64, down: i64) {
     let base = self::node_base(ui, fid);
     let flags = ui[base + self::N_FLAGS];
     if ((flags & self::FLAG_HIDDEN) != 0) { return; }
-    if (key == self::KEY_BACKSPACE) {
-        if ((flags & self::FLAG_EDITABLE) != 0) {
-            if (self::text_backspace(ui, text, fid) != 0) { self::mark_node_dirty(ui, fid); }
+    var shift = 0;
+    if ((mods & self::MOD_SHIFT) != 0) { shift = 1; }
+    if ((flags & self::FLAG_EDITABLE) != 0) {
+        if (key == self::KEY_BACKSPACE) {
+            self::text_delete_key(ui, text, fid, 1);
+            return;
+        }
+        if (key == self::KEY_DELETE) {
+            self::text_delete_key(ui, text, fid, 0);
+            return;
+        }
+        if (key == self::KEY_LEFT) {
+            self::text_step_caret(ui, text, fid, 0, shift);
+            return;
+        }
+        if (key == self::KEY_RIGHT) {
+            self::text_step_caret(ui, text, fid, 1, shift);
+            return;
+        }
+        if (key == self::KEY_HOME) {
+            self::text_set_edge(ui, text, fid, 0, shift);
+            return;
+        }
+        if (key == self::KEY_END) {
+            self::text_set_edge(ui, text, fid, 1, shift);
+            return;
+        }
+        if (key == self::KEY_ENTER) {
+            ui[self::H_CLICKED] = fid;
+            self::mark_node_dirty(ui, fid);
+            self::set_focus(ui, -1);
+            return;
         }
         return;
     }
+    if ((flags & self::FLAG_SLIDER) != 0) {
+        var step = 1;
+        if (shift != 0) { step = 10; }
+        if (key == self::KEY_LEFT || key == self::KEY_DOWN) {
+            self::slider_nudge(ui, fid, 0 - step);
+            return;
+        }
+        if (key == self::KEY_RIGHT || key == self::KEY_UP) {
+            self::slider_nudge(ui, fid, step);
+            return;
+        }
+        if (key == self::KEY_HOME) {
+            self::slider_apply(ui, fid, 0);
+            return;
+        }
+        if (key == self::KEY_END) {
+            self::slider_apply(ui, fid, self::slider_max_node(ui, fid));
+            return;
+        }
+    }
     if (key == self::KEY_ENTER || key == self::KEY_SPACE) {
-        if ((flags & self::FLAG_EDITABLE) != 0) { return; }
         if ((flags & self::FLAG_INTERACTIVE) != 0) {
             ui[self::H_ACTIVE] = fid;
             ui[self::H_CLICKED] = fid;
+            if ((flags & self::FLAG_TOGGLE) != 0) {
+                self::toggle_flip(ui, fid);
+            }
             self::mark_node_dirty(ui, fid);
         }
         return;
@@ -908,9 +1509,7 @@ fn handle_text(ui: []mut i64, text: []mut u8, cp: i64) {
     let flags = ui[base + self::N_FLAGS];
     if ((flags & self::FLAG_HIDDEN) != 0) { return; }
     if ((flags & self::FLAG_EDITABLE) == 0) { return; }
-    if (self::text_append_cp(ui, text, fid, cp) != 0) {
-        self::mark_node_dirty(ui, fid);
-    }
+    self::text_insert_cp(ui, text, fid, cp);
 }
 
 fn handle_resize(ui: []mut i64, width: i64, height: i64) {
@@ -924,9 +1523,9 @@ fn handle_resize(ui: []mut i64, width: i64, height: i64) {
 fn handle_event(ui: []mut i64, text: []mut u8, kind: i64,
                 a: i64, b: i64, c: i64, d: i64) {
     if (kind == self::EV_POINTER_MOVE) {
-        self::set_hot(ui, self::hit_test(ui, a, b));
+        self::handle_pointer_move(ui, a, b);
     } else if (kind == self::EV_POINTER_DOWN) {
-        self::handle_pointer_down(ui, a, b, c);
+        self::handle_pointer_down(ui, text, a, b, c);
     } else if (kind == self::EV_POINTER_UP) {
         self::handle_pointer_up(ui, a, b, c);
     } else if (kind == self::EV_POINTER_WHEEL) {
@@ -972,6 +1571,9 @@ fn layout_children(ui: []mut i64, id: i64) {
     var avail = ch;
     if (horizontal) { avail = cw; }
     let gap = ui[base + self::N_GAP];
+    let flags = ui[base + self::N_FLAGS];
+    var scrollable = false;
+    if ((flags & self::FLAG_SCROLL) != 0) { scrollable = true; }
 
     // First pass: count visible children and reserve fixed/percent space.
     var child = ui[base + self::N_FIRST];
@@ -992,9 +1594,9 @@ fn layout_children(ui: []mut i64, id: i64) {
                 val = ui[cb + self::N_HVAL];
             }
             if (mode == self::SIZE_FIXED) {
-                used = used + val;
+                used = self::sat_add(used, val);
             } else if (mode == self::SIZE_PERCENT) {
-                used = used + (avail * val) / 100;
+                used = self::sat_add(used, self::sat_mul_pos(avail, val) / 100);
             } else {
                 autos = autos + 1;
             }
@@ -1002,8 +1604,8 @@ fn layout_children(ui: []mut i64, id: i64) {
         child = ui[cb + self::N_NEXT];
     }
     var gaps = 0;
-    if (visible > 1) { gaps = (visible - 1) * gap; }
-    var remaining = avail - used - gaps;
+    if (visible > 1) { gaps = self::sat_mul_pos(visible - 1, gap); }
+    var remaining = self::sat_sub(self::sat_sub(avail, used), gaps);
     if (remaining < 0) { remaining = 0; }
     var base_size = 0;
     var extra = 0;
@@ -1011,10 +1613,25 @@ fn layout_children(ui: []mut i64, id: i64) {
         base_size = remaining / autos;
         extra = remaining % autos;
     }
+    var scroll = 0;
+    if (scrollable) {
+        var content_total = self::sat_add(used, gaps);
+        if (autos > 0) {
+            content_total = self::sat_add(content_total, remaining);
+        }
+        var max_scroll = 0;
+        if (content_total > avail) {
+            max_scroll = self::sat_sub(content_total, avail);
+        }
+        ui[base + self::N_SCROLL_MAX] = max_scroll;
+        scroll = self::clamp_i64(ui[base + self::N_SCROLL], 0, max_scroll);
+        ui[base + self::N_SCROLL] = scroll;
+    }
 
     // Second pass: assign rectangles and recurse into containers.
     var pos = cy;
     if (horizontal) { pos = cx; }
+    if (scrollable) { pos = self::sat_sub(pos, scroll); }
     var auto_index = 0;
     child = ui[base + self::N_FIRST];
     while (child >= 0) {
@@ -1027,7 +1644,7 @@ fn layout_children(ui: []mut i64, id: i64) {
                 if (wmode == self::SIZE_FIXED) {
                     w = wval;
                 } else if (wmode == self::SIZE_PERCENT) {
-                    w = (avail * wval) / 100;
+                    w = self::sat_mul_pos(avail, wval) / 100;
                 } else {
                     w = base_size;
                     if (auto_index < extra) { w = w + 1; }
@@ -1039,7 +1656,7 @@ fn layout_children(ui: []mut i64, id: i64) {
                 if (hmode == self::SIZE_FIXED) {
                     h = hval;
                 } else if (hmode == self::SIZE_PERCENT) {
-                    h = (ch * hval) / 100;
+                    h = self::sat_mul_pos(ch, hval) / 100;
                 } else {
                     h = ch;
                 }
@@ -1047,7 +1664,7 @@ fn layout_children(ui: []mut i64, id: i64) {
                 ui[cb + self::N_BY] = cy;
                 ui[cb + self::N_BW] = w;
                 ui[cb + self::N_BH] = h;
-                pos = pos + w + gap;
+                pos = self::sat_add(self::sat_add(pos, w), gap);
             } else {
                 let hmode = ui[cb + self::N_HMODE];
                 let hval = ui[cb + self::N_HVAL];
@@ -1055,7 +1672,7 @@ fn layout_children(ui: []mut i64, id: i64) {
                 if (hmode == self::SIZE_FIXED) {
                     h = hval;
                 } else if (hmode == self::SIZE_PERCENT) {
-                    h = (avail * hval) / 100;
+                    h = self::sat_mul_pos(avail, hval) / 100;
                 } else {
                     h = base_size;
                     if (auto_index < extra) { h = h + 1; }
@@ -1067,7 +1684,7 @@ fn layout_children(ui: []mut i64, id: i64) {
                 if (wmode == self::SIZE_FIXED) {
                     w = wval;
                 } else if (wmode == self::SIZE_PERCENT) {
-                    w = (cw * wval) / 100;
+                    w = self::sat_mul_pos(cw, wval) / 100;
                 } else {
                     w = cw;
                 }
@@ -1075,7 +1692,7 @@ fn layout_children(ui: []mut i64, id: i64) {
                 ui[cb + self::N_BY] = pos;
                 ui[cb + self::N_BW] = w;
                 ui[cb + self::N_BH] = h;
-                pos = pos + h + gap;
+                pos = self::sat_add(self::sat_add(pos, h), gap);
             }
             self::compute_content(ui, cb);
             let ckind = ui[cb + self::N_KIND];
@@ -1184,20 +1801,92 @@ fn draw_node(ui: []mut i64, id: i64) {
         if (border_w > 0 && (border & 255) != 0) {
             self::emit(ui, gui_draw::OP_BORDER, 0, 0, bw, bh, radius, border_w, border);
         }
+        let tx0 = ui[base + self::N_CX] - bx;
+        let ty0 = ui[base + self::N_CY] - by;
+        let cw0 = ui[base + self::N_CW];
+        let ch0 = ui[base + self::N_CH];
+        let fg = ui[base + self::N_FG];
         let tlen = ui[base + self::N_TEXT_LEN];
-        if (tlen > 0) {
+        let editable = (flags & self::FLAG_EDITABLE) != 0;
+        let toggle = (flags & self::FLAG_TOGGLE) != 0;
+        let slider = (flags & self::FLAG_SLIDER) != 0;
+        if (slider) {
+            let max = self::slider_max_node(ui, id);
+            let value = self::clamp_i64(ui[base + self::N_VALUE], 0, max);
+            if (cw0 > 0 && ch0 > 0) {
+                if (max > 0 && value > 0) {
+                    let fill_w = self::sat_mul_pos(cw0, value) / max;
+                    if (fill_w > 0) {
+                        self::emit(ui, gui_draw::OP_RECT, tx0, ty0, fill_w, ch0,
+                                   self::COLOR_ACCENT, 0, 0);
+                    }
+                }
+                var thumb_w = 4;
+                if (thumb_w > cw0) { thumb_w = cw0; }
+                if (thumb_w > 0) {
+                    var thumb_x = tx0;
+                    if (max > 0) {
+                        thumb_x = self::sat_add(tx0,
+                            self::sat_mul_pos(cw0 - thumb_w, value) / max);
+                    }
+                    self::emit(ui, gui_draw::OP_RECT, thumb_x, ty0, thumb_w, ch0,
+                               self::COLOR_FG, 0, 0);
+                }
+            }
+        }
+        if (toggle) {
+            var ind = ch0;
+            if (ind > 12) { ind = 12; }
+            if (ind < 0) { ind = 0; }
+            if (ind > 0) {
+                let iy = self::sat_add(ty0, (ch0 - ind) / 2);
+                self::emit(ui, gui_draw::OP_BORDER, tx0, iy, ind, ind, 2, 1,
+                           self::COLOR_CONTROL_BORDER);
+                if (ui[base + self::N_VALUE] != 0) {
+                    let inner = ind - 6;
+                    if (inner > 0) {
+                        self::emit(ui, gui_draw::OP_RECT, tx0 + 3, iy + 3,
+                                   inner, inner, self::COLOR_ACCENT, 0, 0);
+                    }
+                }
+            }
+        }
+        if (editable) {
+            self::emit(ui, gui_draw::OP_CLIP_PUSH, tx0, ty0, cw0, ch0, 0, 0, 0);
+            let anchor = self::clamp_i64(ui[base + self::N_ANCHOR], 0, tlen);
+            let caret = self::clamp_i64(ui[base + self::N_CARET], 0, tlen);
+            var sel_lo = anchor;
+            var sel_hi = caret;
+            if (caret < anchor) { sel_lo = caret; sel_hi = anchor; }
+            if (sel_hi > sel_lo) {
+                let sx = self::sat_add(tx0, self::sat_mul_pos(sel_lo, gui_font::ADVANCE));
+                let sw = self::sat_mul_pos(sel_hi - sel_lo, gui_font::ADVANCE);
+                self::emit(ui, gui_draw::OP_RECT, sx, ty0, sw,
+                           gui_font::GLYPH_HEIGHT, self::COLOR_SELECTION, 0, 0);
+            }
+            if (tlen > 0) {
+                let toff = ui[base + self::N_TEXT_OFF];
+                self::emit(ui, gui_draw::OP_TEXT, tx0, ty0, fg, toff, tlen, 1, 0);
+            }
+            if (id == ui[self::H_FOCUS]) {
+                let caret_x = self::sat_add(tx0,
+                    self::sat_mul_pos(caret, gui_font::ADVANCE));
+                self::emit(ui, gui_draw::OP_RECT, caret_x, ty0, 1,
+                           gui_font::GLYPH_HEIGHT, self::COLOR_CARET, 0, 0);
+            }
+            self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+        } else if (tlen > 0) {
             let toff = ui[base + self::N_TEXT_OFF];
-            let fg = ui[base + self::N_FG];
-            let tx = ui[base + self::N_CX] - bx;
-            let ty = ui[base + self::N_CY] - by;
-            self::emit(ui, gui_draw::OP_TEXT, tx, ty, fg, toff, tlen, 1, 0);
+            var tx = tx0;
+            if (toggle) { tx = self::sat_add(tx, 16); }
+            self::emit(ui, gui_draw::OP_TEXT, tx, ty0, fg, toff, tlen, 1, 0);
         }
         if (id == ui[self::H_FOCUS]) {
             self::emit(ui, gui_draw::OP_BORDER, 0, 0, bw, bh, radius, 2, self::COLOR_FOCUS);
         }
     }
     if (kind == self::KIND_ROW || kind == self::KIND_COLUMN) {
-        let clip = (flags & self::FLAG_CLIP) != 0;
+        let clip = (flags & self::FLAG_CLIP) != 0 || (flags & self::FLAG_SCROLL) != 0;
         let cx = ui[base + self::N_CX];
         let cy = ui[base + self::N_CY];
         let cw = ui[base + self::N_CW];
@@ -1239,6 +1928,7 @@ pub fn frame(ui: []mut i64, text: []mut u8) i64 {
     ui[self::H_WHEEL_TARGET] = -1;
     ui[self::H_WHEEL_DX] = 0;
     ui[self::H_WHEEL_DY] = 0;
+    ui[self::H_WHEEL_SCROLL] = -1;
     ui[self::H_ERR] = 0;
     // Fresh layout makes hit testing and damage valid even when events are
     // queued before the first frame.
@@ -1276,6 +1966,206 @@ pub fn frame(ui: []mut i64, text: []mut u8) i64 {
     self::frame_finish_damage(ui);
     ui[self::H_FRAME] = ui[self::H_FRAME] + 1;
     return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Widget constructors and widget state helpers.
+
+// Interactive button leaf: hover/pressed overlays, focus ring, pointer and
+// Enter/Space activation through the standard interactive state machine.
+pub fn button_add(ui: []mut i64, parent: i64, w: i64, h: i64) i64 {
+    let id = self::node_add(ui, parent, self::KIND_BOX,
+                            self::SIZE_FIXED, w, self::SIZE_FIXED, h);
+    if (id < 0) { return id; }
+    self::node_set_style(ui, id, self::COLOR_CONTROL, self::COLOR_FG,
+                         self::COLOR_CONTROL_BORDER, 1, 3);
+    self::node_set_pad_gap(ui, id, 2, 0);
+    self::node_set_flags(ui, id, self::FLAG_INTERACTIVE | self::FLAG_FOCUSABLE);
+    return id;
+}
+
+// Checkbox/toggle leaf with a 0/1 value, a drawn indicator and optional label.
+pub fn toggle_add(ui: []mut i64, parent: i64, w: i64, h: i64) i64 {
+    let id = self::node_add(ui, parent, self::KIND_BOX,
+                            self::SIZE_FIXED, w, self::SIZE_FIXED, h);
+    if (id < 0) { return id; }
+    self::node_set_style(ui, id, self::COLOR_CONTROL, self::COLOR_FG,
+                         self::COLOR_CONTROL_BORDER, 1, 3);
+    self::node_set_pad_gap(ui, id, 2, 0);
+    self::node_set_flags(ui, id,
+                         self::FLAG_INTERACTIVE | self::FLAG_FOCUSABLE |
+                         self::FLAG_TOGGLE);
+    let base = self::node_base(ui, id);
+    ui[base + self::N_VALUE] = 0;
+    return id;
+}
+
+// Slider leaf with an integer value in 0..max_value and a drawn fill/thumb.
+pub fn slider_add(ui: []mut i64, parent: i64, w: i64, h: i64,
+                  max_value: i64) i64 {
+    if (max_value < 0 || max_value > self::MAX_SLIDER) {
+        return self::ERR_ARG;
+    }
+    let id = self::node_add(ui, parent, self::KIND_BOX,
+                            self::SIZE_FIXED, w, self::SIZE_FIXED, h);
+    if (id < 0) { return id; }
+    self::node_set_style(ui, id, self::COLOR_TRACK, self::COLOR_FG,
+                         self::COLOR_CONTROL_BORDER, 1, 2);
+    self::node_set_pad_gap(ui, id, 2, 0);
+    self::node_set_flags(ui, id,
+                         self::FLAG_INTERACTIVE | self::FLAG_FOCUSABLE |
+                         self::FLAG_SLIDER);
+    let base = self::node_base(ui, id);
+    ui[base + self::N_VALUE] = 0;
+    ui[base + self::N_SLIDER_MAX] = max_value;
+    ui[base + self::N_ANCHOR] = 0;
+    return id;
+}
+
+// Focusable editable text field backed by one 64-byte text-arena slot.
+pub fn text_input_add(ui: []mut i64, parent: i64, w: i64, h: i64) i64 {
+    let id = self::node_add(ui, parent, self::KIND_BOX,
+                            self::SIZE_FIXED, w, self::SIZE_FIXED, h);
+    if (id < 0) { return id; }
+    self::node_set_style(ui, id, self::COLOR_CONTROL, self::COLOR_FG,
+                         self::COLOR_CONTROL_BORDER, 1, 2);
+    self::node_set_pad_gap(ui, id, 3, 0);
+    self::node_set_flags(ui, id,
+                         self::FLAG_INTERACTIVE | self::FLAG_FOCUSABLE |
+                         self::FLAG_EDITABLE);
+    let base = self::node_base(ui, id);
+    ui[base + self::N_CARET] = 0;
+    ui[base + self::N_ANCHOR] = 0;
+    return id;
+}
+
+// Scroll container: vertical (COLUMN) when vertical != 0, else horizontal
+// (ROW). FLAG_SCROLL implies clipping to the content rect; the offset is
+// clamped to 0..scroll_max on the main axis.
+pub fn scroll_add(ui: []mut i64, parent: i64, vertical: i64,
+                  w: i64, h: i64) i64 {
+    var kind = self::KIND_ROW;
+    if (vertical != 0) { kind = self::KIND_COLUMN; }
+    let id = self::node_add(ui, parent, kind,
+                            self::SIZE_FIXED, w, self::SIZE_FIXED, h);
+    if (id < 0) { return id; }
+    self::node_set_style(ui, id, 0, self::COLOR_FG,
+                         self::COLOR_CONTROL_BORDER, 1, 0);
+    self::node_set_flags(ui, id, self::FLAG_SCROLL | self::FLAG_CLIP);
+    return id;
+}
+
+pub fn wheel_scroll_target(ui: []mut i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return -1; }
+    return ui[self::H_WHEEL_SCROLL];
+}
+
+pub fn text_caret(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    return self::clamp_i64(ui[base + self::N_CARET], 0, n);
+}
+
+pub fn text_selection_start(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    let a = self::clamp_i64(ui[base + self::N_ANCHOR], 0, n);
+    let c = self::clamp_i64(ui[base + self::N_CARET], 0, n);
+    if (c < a) { return c; }
+    return a;
+}
+
+pub fn text_selection_end(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    let a = self::clamp_i64(ui[base + self::N_ANCHOR], 0, n);
+    let c = self::clamp_i64(ui[base + self::N_CARET], 0, n);
+    if (c > a) { return c; }
+    return a;
+}
+
+// Deterministic pixel width of the node's current UTF-8 bytes using the
+// gui_font ASCII byte advance (6 pixels per byte).
+pub fn text_measure(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0) { return 0; }
+    return self::sat_mul_pos(n, gui_font::ADVANCE);
+}
+
+// Caret pixel offset relative to the content origin.
+pub fn text_caret_x(ui: []mut i64, id: i64) i64 {
+    return self::sat_mul_pos(self::text_caret(ui, id), gui_font::ADVANCE);
+}
+
+pub fn text_set_caret(ui: []mut i64, text: []mut u8, id: i64, pos: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    self::text_store_state(ui, text, id, pos, pos);
+    return 0;
+}
+
+pub fn text_select(ui: []mut i64, text: []mut u8, id: i64,
+                   anchor: i64, caret: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    self::text_store_state(ui, text, id, anchor, caret);
+    return 0;
+}
+
+pub fn node_value(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_TOGGLE) != 0) {
+        if (ui[base + self::N_VALUE] != 0) { return 1; }
+        return 0;
+    }
+    if ((flags & self::FLAG_SLIDER) != 0) {
+        let max = self::slider_max_node(ui, id);
+        return self::clamp_i64(ui[base + self::N_VALUE], 0, max);
+    }
+    return 0;
+}
+
+pub fn slider_max(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_SLIDER) == 0) { return 0; }
+    return self::slider_max_node(ui, id);
+}
+
+pub fn node_set_value(ui: []mut i64, id: i64, value: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_TOGGLE) != 0) {
+        var v = 0;
+        if (value > 0) { v = 1; }
+        if (v != ui[base + self::N_VALUE]) {
+            ui[base + self::N_VALUE] = v;
+            self::mark_node_dirty(ui, id);
+        }
+        return 0;
+    }
+    if ((flags & self::FLAG_SLIDER) != 0) {
+        self::slider_apply(ui, id, value);
+        return 0;
+    }
+    return self::ERR_ARG;
 }
 
 // ---------------------------------------------------------------------------

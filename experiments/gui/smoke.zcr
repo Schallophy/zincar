@@ -95,5 +95,50 @@ fn main() i64 {
     if (gui_gpu::damage_flags(gs) != gui_gpu::DAMAGE_FULL) { return 33; }
     if (mem[need] != -555 || mem[899] != -555) { return 21; }
     if (gui_core::text_used(ui) != gui_core::TEXT_SLOT) { return 22; }
+
+    // Widget/interaction slice: scroll, editable input, toggle and slider.
+    var wmem: [1400]i64 = [];
+    var wtext: [128]u8 = [];
+    let wui = gui_core::init(view_mut(wmem), view_mut(wtext), 120, 80, 12, 96, 8);
+    if (len(wui) == 0) { return 34; }
+    let sc = gui_core::scroll_add(wui, 0, 1, 60, 30);
+    gui_core::node_set_pad_gap(wui, sc, 0, 2);
+    let s1 = gui_core::node_add(wui, sc, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 50, gui_core::SIZE_FIXED, 12);
+    let s2 = gui_core::node_add(wui, sc, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 50, gui_core::SIZE_FIXED, 12);
+    let s3 = gui_core::node_add(wui, sc, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 50, gui_core::SIZE_FIXED, 12);
+    let tf = gui_core::text_input_add(wui, 0, 80, 16);
+    let tg = gui_core::toggle_add(wui, 0, 60, 16);
+    let sl = gui_core::slider_add(wui, 0, 80, 12, 10);
+    if (sc <= 0 || tf <= 0 || tg <= 0 || sl <= 0) { return 35; }
+    if (gui_core::node_set_text(wui, view_mut(wtext), tf, "ab") != 0) { return 36; }
+    if (gui_core::frame(wui, view_mut(wtext)) != 1) { return 37; }
+    if (gui_core::scroll_max(wui, sc) != 10) { return 38; }
+    gui_core::pointer_wheel(wui, 10, 10, 0, 5);
+    if (gui_core::frame(wui, view_mut(wtext)) != 1) { return 39; }
+    if (gui_core::node_scroll(wui, sc) != 5 || gui_core::wheel_scroll_target(wui) != sc) { return 40; }
+    let s2r = gui_core::node_rect(wui, s2);
+    if (s2r.y != 9) { return 41; }
+    gui_core::pointer_down(wui, 10, 38, 0);
+    gui_core::pointer_up(wui, 10, 38, 0);
+    if (gui_core::frame(wui, view_mut(wtext)) != 1) { return 42; }
+    if (gui_core::focus(wui) != tf || gui_core::text_caret(wui, tf) != 1) { return 43; }
+    gui_core::text_event(wui, 90);
+    if (gui_core::frame(wui, view_mut(wtext)) != 1) { return 44; }
+    let wt = gui_core::node_text(wui, view_mut(wtext), tf);
+    if (len(wt) != 3 || wt[0] != 97 || wt[1] != 90 || wt[2] != 98) { return 45; }
+    if (gui_core::text_caret(wui, tf) != 2 || gui_core::text_measure(wui, tf) != 18) { return 46; }
+    gui_core::pointer_down(wui, 10, 54, 0);
+    gui_core::pointer_up(wui, 10, 54, 0);
+    if (gui_core::frame(wui, view_mut(wtext)) != 1) { return 47; }
+    if (gui_core::node_value(wui, tg) != 1) { return 48; }
+    gui_core::pointer_down(wui, 40, 68, 0);
+    gui_core::pointer_up(wui, 40, 68, 0);
+    if (gui_core::frame(wui, view_mut(wtext)) != 1) { return 49; }
+    if (gui_core::node_value(wui, sl) != 5) { return 50; }
+    if (gui_gpu::resize(gs, 120, 80) != 0) { return 51; }
+    let wdmg = gui_core::last_damage(wui);
+    if (gui_gpu::encode(gs, view_mut(gpu_inst), gui_core::draw_cmds(wui),
+                        view_mut(wtext), wdmg.x, wdmg.y, wdmg.w, wdmg.h) != 0) { return 52; }
+    if (gui_gpu::batch_count(gs) < 2 || gui_gpu::instance_count(gs) < 8) { return 53; }
     return 42;
 }
