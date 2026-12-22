@@ -4,6 +4,7 @@
 #   sh tools/package-native.sh build [--from-source] [OUT_DIR]
 #   sh tools/package-native.sh verify PACKAGE_DIR
 #   sh tools/package-native.sh install PACKAGE_DIR BIN_DIRECTORY
+#   sh tools/package-native.sh install --from-source BIN_DIRECTORY
 #
 # `build` emits the host C-ABI driver object from the live compiler, links it
 # with the platform C host through Clang (build-time only), and writes a
@@ -28,6 +29,7 @@ usage() {
     echo 'Usage: sh tools/package-native.sh build [--from-source] [OUT_DIR]' >&2
     echo '       sh tools/package-native.sh verify PACKAGE_DIR' >&2
     echo '       sh tools/package-native.sh install PACKAGE_DIR BIN_DIRECTORY' >&2
+    echo '       sh tools/package-native.sh install --from-source BIN_DIRECTORY' >&2
     exit 2
 }
 
@@ -56,13 +58,25 @@ case "$mode" in
         ;;
     install)
         if [ "$#" -ne 2 ]; then usage; fi
-        package_arg=$1
+        if [ "$1" = --from-source ]; then from_source=1; else package_arg=$1; fi
         install_arg=$2
         ;;
 esac
 
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd -P)
 cd "$root"
+if [ "$mode" = install ] && [ "$from_source" -eq 1 ]; then
+    [ -d "$install_arg" ] && [ ! -L "$install_arg" ] || fail 'installation directory must already exist and must not be a symbolic link'
+    install_dir=$(CDPATH= cd -- "$install_arg" && pwd -P)
+    scratch=$(mktemp -d "${TMPDIR:-/tmp}/zincar-source-install.XXXXXX")
+    trap 'rm -rf -- "$scratch"' EXIT
+    trap 'exit 1' HUP INT TERM
+    sh tools/package-native.sh build --from-source "$scratch/dist"
+    set -- "$scratch"/dist/zincar-native-*
+    [ "$#" -eq 1 ] && [ -d "$1" ] && [ ! -L "$1" ] || fail 'expected one newly built package'
+    sh tools/package-native.sh install "$1" "$install_dir"
+    exit 0
+fi
 if [ "$mode" = build ] && [ ! -f compiler/main_core.zcr ]; then
     fail 'run from a Zincar source checkout root'
 fi

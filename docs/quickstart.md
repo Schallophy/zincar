@@ -1,7 +1,29 @@
 # Your first Zincar program
 
-Start in the root of a source checkout. You need Git and Python 3.9 or later.
-Installation here is local to this checkout: it writes tools under `.build/`
+Start with a source checkout and record its exact revision:
+
+```sh
+git clone https://github.com/Schallophy/zincar.git
+cd zincar
+git rev-parse HEAD
+```
+
+The standalone installer on Linux
+x86-64, Apple Silicon and Windows x64 (Git Bash plus PowerShell 7) does not
+require Python or an existing Zincar compiler. Clang is needed only at the
+hosted driver build (Windows also needs lld and the Windows SDK):
+
+```sh
+mkdir -p "$HOME/.local/bin"
+sh tools/package-native.sh install --from-source "$HOME/.local/bin"
+```
+
+This publishes one verified executable without changing PATH or overwriting a
+different file. Use `zincar check`, `zincar build` and `zincar run` when its
+directory is on PATH. Otherwise invoke the executable by its full path.
+The examples below also describe the checkout launcher, which is still needed
+for development commands and Intel Mac installation. It requires Python
+3.9 or later. Checkout installation is local to the checkout, under `.build/`,
 and does not install a system command, change your PATH, or require pip. On
 POSIX, after installation you may add the checkout's `bin/` to your PATH or
 link `bin/zincar` into an existing PATH directory. Keep the checkout with
@@ -9,12 +31,6 @@ its installed tools; when Clang is available on Linux x86-64 or Apple Silicon,
 the installer also builds the standalone native driver and `bin/zincar`
 dispatches supported commands to it. Without Clang, installation still
 succeeds and uses the Python/source launcher and installed JIT path.
-
-```text
-git clone https://github.com/Schallophy/zincar.git
-cd zincar
-git rev-parse HEAD
-```
 
 Keep the printed commit ID if you want someone else to reproduce your build.
 Create `first.zcr` in this directory. The file is a complete program:
@@ -32,7 +48,22 @@ fn main() i64 {
 `main` is where the program starts. A successful run prints one line
 and returns exit status 0.
 
-### Linux x86-64 and macOS
+### Standalone executable
+
+With the verified standalone executable on PATH:
+
+```sh
+zincar run first.zcr
+zincar check first.zcr
+zincar build first.zcr -o first
+```
+
+On Windows, use `-o first.exe` for the built program. If the selected
+installation directory is not on PATH, invoke its `zincar` (`zincar.exe`
+on Windows) by full path instead. The standalone driver supports these
+commands without the source checkout, Clang or Python at runtime.
+
+### Checkout launcher: Linux x86-64 and macOS
 
 Run these commands from a POSIX shell:
 
@@ -48,7 +79,7 @@ executable. On Windows x64, `.\bin\zincar.cmd run first.zcr` runs the same insta
 When a valid standalone native driver is installed and current on Linux/macOS, `bin/zincar`
 validates and dispatches `run`, `build` and `check` to it (falling back to the Python launcher
 when it is absent, stale or unsupported). On Windows x64, build the standalone
-`zincar.exe` candidate with `sh tools/package-native.sh build` in Git Bash.
+`zincar.exe` candidate with `sh tools/package-native.sh build --from-source` in Git Bash.
 `./bin/zincar run --cache first.zcr` is the explicit opt-in
 repeat-run cache described in [the installed JIT contract](jit-run.md#opt-in-repeat-run-cache).
 Use `./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
@@ -60,7 +91,7 @@ sources, plus versioned packaging and SHA-256 verification.
 For a guide and reference that work offline, install the optional native
 [`zincar-doc` viewer](development/offline-doc.md).
 
-### Windows x64
+### Checkout launcher: Windows x64
 
 With Clang/lld and the Windows SDK available for source installation, run
 these commands from PowerShell in the checkout root:
@@ -77,7 +108,7 @@ instead, use `py -3` in place of `python`. For usage, run `.\bin\zincar.cmd --he
 Alternatively, `.\bin\zincar.cmd run first.zcr` runs the file through
 the [installed Windows JIT](jit-windows.md) without creating an executable.
 A standalone Windows single-binary `zincar.exe` candidate can also be built and
-verified with `sh tools/package-native.sh build` / `verify` from Git Bash (Clang/lld
+verified with `sh tools/package-native.sh build --from-source` / `verify` from Git Bash (Clang/lld
 and the Windows SDK are build-time prerequisites); see
 [native distribution prerequisites](native-distribution-plan.md).
 
