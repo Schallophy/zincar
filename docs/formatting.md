@@ -67,7 +67,7 @@ The formatter never formats the frozen bootstrap inputs: `seed/`, `seed0/`,
 - An explicit path inside a frozen tree (or `bootstrap.lock`) is refused with
   exit 2.
 - A recursive walk skips frozen subtrees, including when a checkout root is
-  recognised by its `bootstrap.lock`.
+  recognised by its native `tools/bootstrap.sh` entry (or historical lock).
 - Relative paths outside a recognised checkout are also checked by their
   first lexical component.
 - Existing parent directories are resolved to their physical location before
