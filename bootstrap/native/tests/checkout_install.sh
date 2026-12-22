@@ -9,9 +9,14 @@ trap 'exit 1' HUP INT TERM
 mkdir "$work/source"
 (cd "$root"; git archive HEAD) | tar -x -C "$work/source" \
     --exclude='bootstrap/20*' --exclude=bootstrap.lock \
-    --exclude=seed --exclude=cc --exclude=asm0 --exclude=zincarc
+    --exclude=seed --exclude=zincarc
 cd "$work/source"
-test ! -e bootstrap.lock && test ! -e seed && test ! -e cc && test ! -e asm0 && test ! -e zincarc
+test ! -e bootstrap.lock && test ! -e seed && test ! -e zincarc
+# Independent test oracles still read this frozen capacity table; do not
+# restore any executable seed sources or historical production snapshots.
+mkdir seed
+git -C "$root" show HEAD:seed/limits.zcr > seed/limits.zcr
+test "$(find seed -type f | wc -l | tr -d ' ')" = 1
 test -d bootstrap/native
 test "$(find bootstrap -maxdepth 1 -type d -name '20*' | wc -l | tr -d ' ')" = 0
 python_command=${PYTHON:-python3}
