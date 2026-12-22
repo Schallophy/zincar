@@ -67,7 +67,8 @@ sh tools/package-native.sh verify dist/zincar-native-<version>-<target>
 
 On Windows, use Git Bash with PowerShell 7 available. The native bootstrap
 rebuilds and checks the compiler and assembler in an isolated directory,
-then the existing packaging stage links the driver using Clang. It requires
+then the existing packaging stage links the driver using Clang. This mode
+rejects an unverified GCC fallback before starting the cold build. It requires
 no prior Zincar, Python, historical source anchors or installed tool cache.
 The package includes `BOOTSTRAP_SOURCE_SHA256SUMS` and records the full
 source-manifest, compiler and assembler SHA-256 fingerprints. These are

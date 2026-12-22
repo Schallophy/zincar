@@ -142,6 +142,34 @@ version_label() {
     esac
 }
 
+select_package_clang() {
+    clang=${CLANG:-}
+    if [ -z "$clang" ]; then
+        if [ "$target" = windows-x86_64 ]; then
+            clang=$(command -v clang.exe 2>/dev/null || true)
+            if [ -z "$clang" ] && [ -n "${ProgramFiles:-}" ] && [ -x "$ProgramFiles/LLVM/bin/clang.exe" ]; then
+                clang="$ProgramFiles/LLVM/bin/clang.exe"
+            fi
+        else
+            clang=$(command -v clang 2>/dev/null || command -v cc 2>/dev/null || true)
+        fi
+    fi
+    [ -n "$clang" ] || fail 'Clang is required at driver-build time'
+    if [ "$target" = windows-x86_64 ] && command -v cygpath >/dev/null 2>&1; then
+        clang=$(cygpath -u "$clang")
+    fi
+    toolchain=$("$clang" --version | head -n 1 | tr -d '\r')
+    [ -n "$toolchain" ] || toolchain=unknown
+    if [ "$from_source" -eq 1 ]; then
+        # The packaged C-ABI host has a Clang acceptance contract. Do not
+        # silently build with an unverified GCC driver in native-source mode.
+        case "$toolchain" in
+            *[Cc][Ll][Aa][Nn][Gg]*) ;;
+            *) fail "native source packaging requires Clang; found $toolchain" ;;
+        esac
+    fi
+}
+
 if [ "$mode" = build ]; then
     case "$target" in
         linux-x86_64|macos-aarch64|windows-x86_64) ;;
@@ -170,6 +198,7 @@ if [ "$mode" = build ]; then
         if [ -n "${ZINCAR_TOOLS_DIR:-}${ZINCAR_C1:-}${ZINCAR_AS:-}" ]; then
             fail '--from-source cannot be combined with installed tool overrides'
         fi
+        select_package_clang
         source_work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-native-package-source.XXXXXX")
         trap 'rm -rf -- "$source_work"' EXIT
         trap 'exit 1' HUP INT TERM
@@ -215,25 +244,11 @@ if [ "$mode" = build ]; then
         fail "assembler tool not found; run tools/bootstrap.py --install or set ZINCAR_AS"
     fi
 
-    clang=${CLANG:-}
-    if [ -z "$clang" ]; then
-        if [ "$target" = windows-x86_64 ]; then
-            clang=$(command -v clang.exe 2>/dev/null || true)
-            if [ -z "$clang" ] && [ -n "${ProgramFiles:-}" ] && [ -x "$ProgramFiles/LLVM/bin/clang.exe" ]; then
-                clang="$ProgramFiles/LLVM/bin/clang.exe"
-            fi
-        else
-            clang=$(command -v clang 2>/dev/null || command -v cc 2>/dev/null || true)
-        fi
-    fi
-    [ -n "$clang" ] || fail 'Clang is required at driver-build time'
+    if [ "$from_source" -eq 0 ]; then select_package_clang; fi
     if [ "$target" = windows-x86_64 ] && command -v cygpath >/dev/null 2>&1; then
         c1=$(cygpath -u "$c1")
         asm=$(cygpath -u "$asm")
-        clang=$(cygpath -u "$clang")
     fi
-    toolchain=$("$clang" --version | head -n 1 | tr -d '\r')
-    [ -n "$toolchain" ] || toolchain=unknown
 
     if [ "$from_source" -eq 1 ]; then
         anchor="native-source-$source_digest"
