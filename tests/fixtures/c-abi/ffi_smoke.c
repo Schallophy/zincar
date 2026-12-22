@@ -7,6 +7,8 @@ typedef int64_t (*CB)(int64_t, void *);
 typedef int64_t (*VoidCB)(void);
 typedef float (*F32CB)(float);
 typedef double (*F64CB)(double);
+typedef int64_t (*ManyCB)(int64_t, int64_t, int64_t, int64_t,
+                          int64_t, int64_t, int64_t, int64_t);
 static CB saved_cb;
 static void *saved_w;
 
@@ -61,6 +63,10 @@ int64_t c_call_cb(CB cb, int64_t v, void *w) { return cb ? cb(v, w) : -1001; }
 float c_apply_f32(F32CB cb, float x) { return cb(x); }
 double c_apply_f64(F64CB cb, double x) { return cb(x); }
 int64_t c_call_void(VoidCB cb) { return cb ? cb() : -1002; }
+int64_t c_call_many(ManyCB cb, int64_t base) {
+    return cb(base, base + 1, base + 2, base + 3,
+              base + 4, base + 5, base + 6, base + 7);
+}
 
 extern void *z_handle_identity(void *);
 extern void *z_null_handle(void);
@@ -94,6 +100,9 @@ extern double z_apply_f64(F64CB, double);
 extern double z_direct_f64(double);
 extern const char *z_greeting(void);
 extern const char *z_echo_str(const char *);
+extern int64_t z_many(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t z_call_many(int64_t);
+extern int64_t z_indirect_many(ManyCB, int64_t);
 
 static float id32(float x) { return x; }
 static double id64(double x) { return x; }
@@ -143,5 +152,8 @@ int main(void) {
 
     if (!str_eq(z_greeting(), "zincar")) return 26;
     if (!str_eq(z_echo_str(msg), msg) || z_echo_str(NULL) != NULL) return 27;
+    if (z_many(1, 2, 3, 4, 5, 6, 7, 8) != 204) return 28;
+    if (z_call_many(10) != 528 || z_indirect_many(&z_many, 10) != 528) return 29;
+    if (z_indirect_many((ManyCB)0, 10) != -1) return 30;
     return 0;
 }
