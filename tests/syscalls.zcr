@@ -128,6 +128,72 @@ fn sy_py(st, py, script, env, buf, cap, okdesc, baddesc) i64 {
     return 0;
 }
 
+
+fn sy_arg_list_ok(p, s, e, arity) i64 {
+    if (arity == 0) {
+        if (s == e) { return 1; }
+        return 0;
+    }
+    var a = s;
+    var k = 0;
+    while (k < arity) {
+        if (a + 2 > e || get8(p + a) != 116 || get8(p + a + 1) != 48) { return 0; }
+        a = a + 2;
+        if (k + 1 < arity) {
+            if (a + 2 > e || get8(p + a) != 44 || get8(p + a + 1) != 32) { return 0; }
+            a = a + 2;
+        }
+        k = k + 1;
+    }
+    if (a != e) { return 0; }
+    return 1;
+}
+
+// Parse the printed IR without storing a whole-output snapshot: require the
+// exact function frame, t0 origin, t1..tN destination sequence, closed-set
+// syscall names/order/arities, and final ret 0.
+fn sy_check_closed(buf, n, names, arities, count) i64 {
+    if (n <= 0 || get8(buf + n - 1) != 10) { return 0; }
+    var pos = 0;
+    var line = 0;
+    while (pos < n) {
+        var e = pos;
+        while (e < n && get8(buf + e) != 10) { e = e + 1; }
+        if (e >= n) { return 0; }
+        if (line == 0) {
+            if (e - pos != 10 || tst_eq(buf + pos, 10, "fn main():", 10) == 0) { return 0; }
+        } else if (line == 1) {
+            if (e - pos != 8 || tst_eq(buf + pos, 8, "  t0 = 0", 8) == 0) { return 0; }
+        } else if (line <= count + 1) {
+            let idx = line - 2;
+            let pre = alloc(64);
+            var pq = tst_append(pre, 0, "  t");
+            pq = tst_append_dec(pre, pq, idx + 1);
+            pq = tst_append(pre, pq, " = syscall ");
+            if (e - pos < pq || tst_eq(buf + pos, pq, pre, pq) == 0) { return 0; }
+            let ns = pos + pq;
+            var lp = ns;
+            while (lp < e && get8(buf + lp) != 40) { lp = lp + 1; }
+            if (lp >= e) { return 0; }
+            let want_name = get64(names + idx * 8);
+            let nl = zcr_strlen(want_name);
+            if (lp - ns != nl || tst_eq(buf + ns, nl, want_name, nl) == 0) { return 0; }
+            var rp = lp + 1;
+            while (rp < e && get8(buf + rp) != 41) { rp = rp + 1; }
+            if (rp >= e || rp != e - 1) { return 0; }
+            if (sy_arg_list_ok(buf, lp + 1, rp, get64(arities + idx * 8)) == 0) { return 0; }
+        } else if (line == count + 2) {
+            if (e - pos != 7 || tst_eq(buf + pos, 7, "  ret 0", 7) == 0) { return 0; }
+        } else {
+            return 0;
+        }
+        line = line + 1;
+        pos = e + 1;
+    }
+    if (line != count + 3) { return 0; }
+    return 1;
+}
+
 fn main(hp, sp) i64 {
     let argc = zcr_argc(sp);
     if (argc < 6) {
@@ -195,35 +261,88 @@ fn main(hp, sp) i64 {
         return tst_summary(st, "S5c");
     }
 
-    tst_out("[2/6] Twenty-one names: the Zincar implementation accepts them, and the output is byte-for-byte identical\n");
+    tst_out("[2/6] Twenty-one names: closed-set IR structure and backend acceptance\n");
     if (tst_write_str(fivep, "fn main():\n  t0 = 0\n  t1 = syscall read(t0, t0, t0)\n  t2 = syscall write(t0, t0, t0)\n  t3 = syscall open(t0, t0)\n  t4 = syscall close(t0)\n  t5 = syscall exit(t0)\n  t6 = syscall fork()\n  t7 = syscall execve(t0, t0, t0)\n  t8 = syscall wait4(t0, t0, t0, t0)\n  t9 = syscall pipe(t0)\n  t10 = syscall dup2(t0, t0)\n  t11 = syscall getpid()\n  t12 = syscall mkdir(t0, t0)\n  t13 = syscall unlink(t0)\n  t14 = syscall chmod(t0, t0)\n  t15 = syscall access(t0, t0)\n  t16 = syscall chdir(t0)\n  t17 = syscall stat(t0, t0)\n  t18 = syscall getdents(t0, t0, t0)\n  t19 = syscall getcwd(t0, t0)\n  t20 = syscall create(t0, t0)\n  t21 = syscall rename(t0, t0)\n  ret 0\n", env) != 0) {
-        tst_bad(st, "cannot write the five-name fixture");
+        tst_bad(st, "cannot write the twenty-one-name fixture");
         return tst_summary(st, "S5c");
     }
+    let names = alloc(21 * 8);
+    put64(names + 0 * 8, "read");
+    put64(names + 1 * 8, "write");
+    put64(names + 2 * 8, "open");
+    put64(names + 3 * 8, "close");
+    put64(names + 4 * 8, "exit");
+    put64(names + 5 * 8, "fork");
+    put64(names + 6 * 8, "execve");
+    put64(names + 7 * 8, "wait4");
+    put64(names + 8 * 8, "pipe");
+    put64(names + 9 * 8, "dup2");
+    put64(names + 10 * 8, "getpid");
+    put64(names + 11 * 8, "mkdir");
+    put64(names + 12 * 8, "unlink");
+    put64(names + 13 * 8, "chmod");
+    put64(names + 14 * 8, "access");
+    put64(names + 15 * 8, "chdir");
+    put64(names + 16 * 8, "stat");
+    put64(names + 17 * 8, "getdents");
+    put64(names + 18 * 8, "getcwd");
+    put64(names + 19 * 8, "create");
+    put64(names + 20 * 8, "rename");
+    let arities = alloc(21 * 8);
+    put64(arities + 0 * 8, 3);
+    put64(arities + 1 * 8, 3);
+    put64(arities + 2 * 8, 2);
+    put64(arities + 3 * 8, 1);
+    put64(arities + 4 * 8, 1);
+    put64(arities + 5 * 8, 0);
+    put64(arities + 6 * 8, 3);
+    put64(arities + 7 * 8, 4);
+    put64(arities + 8 * 8, 1);
+    put64(arities + 9 * 8, 2);
+    put64(arities + 10 * 8, 0);
+    put64(arities + 11 * 8, 2);
+    put64(arities + 12 * 8, 1);
+    put64(arities + 13 * 8, 2);
+    put64(arities + 14 * 8, 2);
+    put64(arities + 15 * 8, 1);
+    put64(arities + 16 * 8, 2);
+    put64(arities + 17 * 8, 3);
+    put64(arities + 18 * 8, 2);
+    put64(arities + 19 * 8, 2);
+    put64(arities + 20 * 8, 2);
     let av = alloc(3 * 8);
     put64(av + 0, zir);
     put64(av + 8, fivep);
     put64(av + 16, 0);
     var r = tst_capture(av, env, buf, CAP - 1);
     let on = tst_len(r);
-    var gn = tst_read("tests/golden/syscalls/five.ir", gbuf, CAP - 1);
+    let r2 = tst_capture(av, env, gbuf, CAP - 1);
     if (tst_code(r) != 0) {
-        tst_bad(st, "zincar side rejected a valid name");
-    } else if (gn >= 0 && tst_eq(gbuf, gn, buf, on) != 0) {
-        tst_ok(st, "all twenty-one names accepted, text matches golden");
-    } else {
-        tst_bad(st, "the printed output for the twenty-one names differs from golden");
-        tst_out("      got ");
-        tst_putn(on);
-        tst_out(" bytes, golden ");
-        tst_putn(gn);
-        tst_out(" bytes\n");
+        tst_bad(st, "zincar-ir rejected a valid name");
+    } else if (sy_check_closed(buf, on, names, arities, 21) == 0) {
+        tst_bad(st, "printed IR is not the closed 21-syscall structure");
         tst_out("      first line: ");
         tst_outn(buf, tst_first_line(buf, on));
         tst_out("\n");
+    } else if (tst_code(r2) != 0 || tst_len(r2) != on || tst_eq(buf, on, gbuf, tst_len(r2)) == 0) {
+        tst_bad(st, "zincar-ir output is not deterministic");
+    } else {
+        tst_ok(st, "all twenty-one names accepted in the exact closed-set IR structure");
+    }
+    put64(av + 0, zbe);
+    put64(av + 8, fivep);
+    put64(av + 16, "--target=linux-x86_64");
+    put64(av + 24, 0);
+    let bsr = tst_capture(av, env, gbuf, CAP - 1);
+    if (tst_code(bsr) == 0 && tst_find(gbuf, tst_len(bsr), "_start:") >= 0 &&
+        tst_find(gbuf, tst_len(bsr), "main:") >= 0 &&
+        tst_find(gbuf, tst_len(bsr), "syscall") >= 0) {
+        tst_ok(st, "backend accepts the same closed syscall set");
+    } else {
+        tst_bad(st, "backend rejected the closed syscall set");
     }
 
-    tst_out("[3/6] Twenty-second name: reject, diagnostics byte-for-byte identical\n");
+    tst_out("[3/6] Twenty-second name: reject, exact inline normalized diagnostics\n");
     if (tst_write_str(sixthp, "fn main():\n  t0 = 1\n  t1 = syscall ioctl(t0, t0)\n  ret 0\n", env) != 0) {
         tst_bad(st, "cannot write the ioctl fixture");
         return tst_summary(st, "S5c");
@@ -237,8 +356,8 @@ fn main(hp, sp) i64 {
     put64(av + 8, sixthp);
     put64(av + 16, "--target=linux-x86_64");
     put64(av + 24, 0);
-    let r2 = sy_err(av, env, ebuf, 65535);
-    let ar = tst_code(r2);
+    let r2x = sy_err(av, env, ebuf, 65535);
+    let ar = tst_code(r2x);
     if (cr != 0 && ar != 0) {
         tst_out("  \x1b[32m✓\x1b[0m both entry points rejected (exit code ");
         tst_putn(cr);
@@ -249,18 +368,23 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "an entry point accepted ioctl");
     }
+    let want_sixth = "<TMP>/sixth.ir: error: function main: unknown syscall 'ioctl' (only read, write, open, close, exit, fork, execve, wait4, pipe, dup2, getpid, mkdir, unlink, chmod, access, chdir, stat, getdents, getcwd, create, rename, mem_alloc, mem_free, lock_open, monotonic_ns, open_append, sleep_ms, open_dir, realtime, set_cloexec, create_exclusive, local_tcp_open, local_tcp_step are allowed)\n";
+    let wsn = zcr_strlen(want_sixth);
     put64(av + 0, zir);
     put64(av + 8, sixthp);
     put64(av + 16, 0);
     r = sy_err(av, env, ebuf, 65535);
     let cnn = sy_norm(norm, ebuf, tst_len(r), scratch);
-    gn = tst_read("tests/golden/syscalls/sixth-ir.err", gbuf, CAP - 1);
-    if (gn >= 0 && tst_eq(gbuf, gn, norm, cnn) != 0) {
-        tst_out("  \x1b[32m✓\x1b[0m IR shell diagnostics vs golden: ");
+    if (cnn == wsn && tst_eq(norm, cnn, want_sixth, wsn) == 1) {
+        tst_out("  \x1b[32m✓\x1b[0m IR shell diagnostics match inline expected: ");
         tst_out(norm);
         put64(st, get64(st) + 1);
     } else {
         tst_bad(st, "IR shell diagnostics differ");
+        tst_out("      got:  ");
+        tst_outn(norm, cnn);
+        tst_out("\n      want: ");
+        tst_out(want_sixth);
     }
     put64(av + 0, zbe);
     put64(av + 8, sixthp);
@@ -268,11 +392,14 @@ fn main(hp, sp) i64 {
     put64(av + 24, 0);
     r = sy_err(av, env, ebuf, 65535);
     let ann = sy_norm(norm, ebuf, tst_len(r), scratch);
-    gn = tst_read("tests/golden/syscalls/sixth-be.err", gbuf, CAP - 1);
-    if (gn >= 0 && tst_eq(gbuf, gn, norm, ann) != 0) {
-        tst_ok(st, "backend shell diagnostics vs golden");
+    if (ann == wsn && tst_eq(norm, ann, want_sixth, wsn) == 1) {
+        tst_ok(st, "backend shell diagnostics match inline expected");
     } else {
         tst_bad(st, "backend shell diagnostics differ");
+        tst_out("      got:  ");
+        tst_outn(norm, ann);
+        tst_out("\n      want: ");
+        tst_out(want_sixth);
     }
 
     tst_out("[4/6] Whitelist in five places: spec / IR / interpreter / two backends\n");
@@ -293,11 +420,16 @@ fn main(hp, sp) i64 {
     put64(av + 16, 0);
     r = sy_err(av, env, ebuf, 65535);
     let o3 = sy_norm(norm, ebuf, tst_len(r), scratch);
-    gn = tst_read("tests/golden/syscalls/open3.err", gbuf, CAP - 1);
-    if (tst_code(r) != 0 && gn >= 0 && tst_eq(gbuf, gn, norm, o3) != 0) {
-        tst_ok(st, "3-arg sys_open rejected; diagnostics match golden");
+    let want_open3 = "<TMP>/open3.zcr:3: semantic error: sys_open requires 2 arguments, but 3 were provided\n";
+    let won = zcr_strlen(want_open3);
+    if (tst_code(r) != 0 && o3 == won && tst_eq(norm, o3, want_open3, won) == 1) {
+        tst_ok(st, "3-arg sys_open rejected; diagnostics match inline expected");
     } else {
         tst_bad(st, "three-arg sys_open: diagnostics differ");
+        tst_out("      got:  ");
+        tst_outn(norm, o3);
+        tst_out("\n      want: ");
+        tst_out(want_open3);
     }
 
     tst_out("[6/6] one create path: the flag lives in the two backends and the interpreter\n");

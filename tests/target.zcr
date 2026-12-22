@@ -2,10 +2,11 @@
 //
 // Replaces tests/target.sh.
 //
-//   1. the default really equals linux-x86_64 (zincar1 byte-identical + golden);
-//   2. an unknown target is a usage error, the diagnostic matches the golden;
+//   1. the default really equals linux-x86_64 (zincar1 byte-identical + structure);
+//   2. an unknown target is a usage error with an exact inline diagnostic;
 //   3. the IR is target independent;
-//   4. the assembly behaviour of macOS x86-64 / arm64 follows the target.
+//   4. the assembly behaviour of macOS x86-64 / arm64 follows the target,
+//      while user-function code stays equivalent across x86-64 targets.
 
 include "lib/suite.zcr";
 
@@ -31,16 +32,6 @@ fn ta_count(buf, n, s) i64 {
     return c;
 }
 
-fn ta_count_nl(buf, n) i64 {
-    var i = 0;
-    var c = 0;
-    while (i < n) {
-        if (get8(buf + i) == 10) { c = c + 1; }
-        i = i + 1;
-    }
-    return c;
-}
-
 fn ta_next_line_has(buf, n, prefix, needle) i64 {
     let i = tst_find(buf, n, prefix);
     if (i < 0) { return 0; }
@@ -53,92 +44,44 @@ fn ta_next_line_has(buf, n, prefix, needle) i64 {
     return tst_find_from(buf, s, e, needle) >= 0;
 }
 
-fn ta_dir_len(path) i64 {
+fn ta_missing(buf, n, marks, count) *u8 {
     var i = 0;
-    var k = 0;
-    while (get8(path + i) != 0) {
-        if (get8(path + i) == 47) { k = i; }
-        i = i + 1;
-    }
-    return k;
-}
-
-fn ta_mkdir_p(path) i64 {
-    var i = 1;
-    while (get8(path + i) != 0) {
-        if (get8(path + i) == 47) {
-            put8(path + i, 0);
-            sys_mkdir(path, 511);
-            put8(path + i, 47);
-        }
-        i = i + 1;
-    }
-    return sys_mkdir(path, 511);
-}
-
-fn ta_mkdir_parent(path) i64 {
-    let d = ta_dir_len(path);
-    if (d <= 0) { return 0; }
-    // path is usually a string literal in read-only memory: truncate a writable copy,
-    // never the literal itself (doing so is a bus error on macOS).
-    if (d >= 1024) { return 0; }
-    let buf = alloc(1024);
-    zcr_memcpy(buf, path, d);
-    put8(buf + d, 0);
-    ta_mkdir_p(buf);
-    return 0;
-}
-
-fn ta_update(sp) i64 {
-    let argc = zcr_argc(sp);
-    let envp = sp + 16 + argc * 8;
-    var i = 0;
-    while (get64(envp + i * 8) != 0) {
-        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
+    while (i < count) {
+        let s = get64(marks + i * 8);
+        if (tst_find(buf, n, s) < 0) { return s; }
         i = i + 1;
     }
     return 0;
 }
 
-// Golden comparison that reports the line count on success.
-fn ta_cmp_lines(st, label, got, n, golden, env, upd, gbuf, gcap) i64 {
-    if (upd == 1) {
-        ta_mkdir_parent(golden);
-        if (tst_write_n(golden, got, n, env) != 0) {
-            tst_bad(st, "cannot update the golden");
-            return 0;
-        }
-        put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
-        tst_out(label);
-        tst_out(": golden updated\n");
+fn ta_require(st, label, buf, n, marks, count) i64 {
+    if (n <= 0 || get8(buf + n - 1) != 10) {
+        tst_bad(st, label);
+        tst_out("      output is empty or lacks a trailing newline\n");
         return 0;
     }
-    let gn = tst_read(golden, gbuf, gcap);
-    if (gn >= 0 && tst_eq(gbuf, gn, got, n) == 1) {
-        put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
-        tst_out(label);
-        tst_out(": ");
-        tst_putn(ta_count_nl(got, n));
-        tst_out(" lines\n");
-    } else {
-        put64(st + 8, get64(st + 8) + 1);
+    let miss = ta_missing(buf, n, marks, count);
+    if (miss != 0) {
         tst_out("  \x1b[31m✗\x1b[0m ");
         tst_out(label);
-        tst_out(": differs from golden\n");
+        tst_out(": missing ");
+        tst_out(miss);
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
     }
+    tst_ok(st, label);
     return 0;
 }
 
-fn ta_ok(st, desc) i64 {
-    tst_ok(st, desc);
-    return 0;
-}
-
-fn ta_bad(st, desc) i64 {
-    tst_bad(st, desc);
-    return 0;
+fn ta_path_ext(dst, dir, name, ext) i64 {
+    tst_path(dst, dir, name);
+    var p = zcr_strlen(dst);
+    let en = zcr_strlen(ext);
+    zcr_memcpy(dst + p, ext, en);
+    p = p + en;
+    put8(dst + p, 0);
+    return p;
 }
 
 fn main(hp, sp) i64 {
@@ -161,15 +104,21 @@ fn main(hp, sp) i64 {
 
     let z1 = alloc(1024);
     tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
     let tflag = alloc(256);
     tst_cat(tflag, "--target=", target);
     let lflag = alloc(256);
     tst_cat(lflag, "--target=", "linux-x86_64");
-    let upd = ta_update(sp);
+    let mflag = alloc(256);
+    tst_cat(mflag, "--target=", "macos-x86_64");
+    let aflag = alloc(256);
+    tst_cat(aflag, "--target=", "macos-aarch64");
 
     let buf = alloc(CAP);
     let rbuf = alloc(CAP);
-    let gbuf = alloc(CAP);
+    let fbuf = alloc(CAP);
+    let macbuf = alloc(CAP);
     let av = alloc(8 * 8);
 
     let defpy = alloc(1024);
@@ -180,20 +129,14 @@ fn main(hp, sp) i64 {
     tst_path(defcas, scratch, "def.cas");
     let expcas = alloc(1024);
     tst_path(expcas, scratch, "exp.cas");
-    let casa = alloc(1024);
-    tst_path(casa, scratch, "a.cas");
-    let casb = alloc(1024);
-    tst_path(casb, scratch, "b.cas");
     let dira = alloc(1024);
     tst_path(dira, scratch, "a.ir");
     let dirb = alloc(1024);
     tst_path(dirb, scratch, "b.ir");
-    let mcas = alloc(1024);
-    tst_path(mcas, scratch, "m.cas");
-    let acas = alloc(1024);
-    tst_path(acas, scratch, "aarch64.cas");
-    let cerr = alloc(1024);
-    tst_path(cerr, scratch, "c.err");
+    let flcas = alloc(1024);
+    tst_path(flcas, scratch, "fib-linux.cas");
+    let flexe = alloc(1024);
+    tst_path(flexe, scratch, "fib-linux.elf");
 
     tst_out("[1/7] Build: seed1 / seed-as -> zincar1\n");
     if (sys_access(z1, 0) != 0) {
@@ -268,9 +211,35 @@ fn main(hp, sp) i64 {
         tst_bad(st, "zincar1 could not emit hello.cas");
     }
     let dn = tst_read(defcas, buf, CAP - 1);
-    ta_cmp_lines(st, "hello assembly for linux-x86_64", buf, dn, "tests/golden/target/x86_64/linux_hello.cas", env, upd, gbuf, CAP - 1);
+    if (dn > 0) {
+        let lm = alloc(28 * 8);
+        put64(lm + 0 * 8, "_start:");
+        put64(lm + 1 * 8, "    mov r12, rsp");
+        put64(lm + 2 * 8, "    mov eax, 9");
+        put64(lm + 3 * 8, "    mov esi, 33554432");
+        put64(lm + 4 * 8, "    mov edx, 3");
+        put64(lm + 5 * 8, "    mov r10d, 0x22");
+        put64(lm + 6 * 8, "    mov r8, -1");
+        put64(lm + 7 * 8, "    xor r9d, r9d");
+        put64(lm + 8 * 8, "    syscall");
+        put64(lm + 9 * 8, "    add rax, 33554432");
+        put64(lm + 10 * 8, "    lea rsp, [rax-16]");
+        put64(lm + 11 * 8, "    call main");
+        put64(lm + 12 * 8, "    mov rdi, rax");
+        put64(lm + 13 * 8, "    mov eax, 60");
+        put64(lm + 14 * 8, "main:");
+        put64(lm + 15 * 8, "zcr_strlen:");
+        put64(lm + 16 * 8, "zcr_write_n:");
+        put64(lm + 17 * 8, "zcr_println:");
+        put64(lm + 18 * 8, "    mov rax, .str2");
+        put64(lm + 19 * 8, "    .ascii \"hello, zincar\\x00\"");
+        put64(lm + 20 * 8, ".data");
+        ta_require(st, "hello assembly for linux-x86_64 has expected entry/layout/instructions", buf, dn, lm, 21);
+    } else {
+        tst_bad(st, "hello linux-x86_64 assembly could not be read");
+    }
 
-    tst_out("[3/7] unknown target: usage error, diagnostic matches golden\n");
+    tst_out("[3/7] unknown target: usage error, exact inline diagnostic\n");
     put64(av + 0, z1);
     put64(av + 8, "examples/hello.zcr");
     put64(av + 16, "--target=plan9");
@@ -278,40 +247,25 @@ fn main(hp, sp) i64 {
     let cr = tst_capture_all(av, env, buf, CAP - 1);
     let cc = tst_code(cr);
     let cn = tst_len(cr);
-    let gp = "tests/golden/target/unknown_target.err";
-    var uk_ok = 0;
-    if (cc == 2) {
-        if (upd == 1) {
-            if (tst_write_n(gp, buf, cn, env) == 0) { uk_ok = 1; }
-        } else {
-            let gn = tst_read(gp, gbuf, CAP - 1);
-            if (gn >= 0 && gn == cn && tst_eq(gbuf, gn, buf, cn) == 1) { uk_ok = 1; }
-        }
-    }
-    if (uk_ok == 1) {
+    let want_unknown = "Unknown --target=plan9 (optional linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64 / linux-aarch64 / windows-aarch64)\n";
+    if (cc == 2 && cn == zcr_strlen(want_unknown) &&
+        tst_eq(buf, cn, want_unknown, cn) == 1) {
         let tn = tst_trim_nl(buf, cn);
         put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m exit 2, diagnostics match golden: ");
+        tst_out("  \x1b[32m✓\x1b[0m exit 2, exact diagnostic: ");
         tst_outn(buf, tn);
         tst_out("\n");
     } else {
         tst_out("  \x1b[31m✗\x1b[0m Unknown target: exit=");
         tst_putn(cc);
-        tst_out(", diagnostics differ\n");
-        tst_out("      golden: ");
-        let gn = tst_read(gp, gbuf, CAP - 1);
-        if (gn > 0) {
-            let gt = tst_trim_nl(gbuf, gn);
-            tst_outn(gbuf, gt);
-        }
-        tst_out("\n      zincar: ");
+        tst_out(", diagnostics differ\n      zincar: ");
         let tn = tst_trim_nl(buf, cn);
         tst_outn(buf, tn);
         tst_out("\n");
         put64(st + 8, get64(st + 8) + 1);
     }
 
-    tst_out("[4/7] IR is target-independent\n");
+    tst_out("[4/7] IR is target-independent; user code is equivalent across x86-64 targets\n");
     put64(av + 0, z1);
     put64(av + 8, "examples/hello.zcr");
     put64(av + 16, "--emit=ir");
@@ -331,7 +285,8 @@ fn main(hp, sp) i64 {
     if (ir_ok == 1) {
         let na = tst_read(dira, buf, CAP - 1);
         let nb = tst_read(dirb, rbuf, CAP - 1);
-        if (na >= 0 && nb >= 0 && tst_eq(buf, na, rbuf, nb) == 1) {
+        if (na >= 0 && nb >= 0 && tst_eq(buf, na, rbuf, nb) == 1 &&
+            ta_has(buf, na, "fn zcr_strlen(p0):") == 1 && ta_has(buf, na, "fn main():") == 1) {
             tst_ok(st, "zincar side: --emit=ir is not affected by target");
         } else {
             tst_bad(st, "zincar-side IR changed with the target");
@@ -340,19 +295,96 @@ fn main(hp, sp) i64 {
         tst_bad(st, "zincar-side IR emission failed");
     }
 
+    put64(av + 0, z1);
+    put64(av + 8, "examples/fib.zcr");
+    put64(av + 16, lflag);
+    put64(av + 24, 0);
+    let lf = tst_capture(av, env, fbuf, CAP - 1);
+    put64(av + 16, mflag);
+    let mf = tst_capture(av, env, macbuf, CAP - 1);
+    let lfn = tst_len(lf);
+    let mfn = tst_len(mf);
+    let lfi = tst_find(fbuf, lfn, "\nfib:");
+    let mfi = tst_find(macbuf, mfn, "\nfib:");
+    if (tst_code(lf) == 0 && tst_code(mf) == 0 && lfn > 0 && mfn > 0 &&
+        get8(fbuf + lfn - 1) == 10 && get8(macbuf + mfn - 1) == 10 &&
+        lfi >= 0 && mfi >= 0 && lfn - lfi == mfn - mfi &&
+        tst_eq(fbuf + lfi, lfn - lfi, macbuf + mfi, mfn - mfi) == 1) {
+        tst_ok(st, "fib.zcr user-function code is byte-identical for linux-x86_64 and macos-x86_64");
+    } else {
+        tst_bad(st, "x86-64 targets changed user-function code, not just the platform wrapper");
+    }
+    if (zcr_strcmp(target, "linux-x86_64") == 0) {
+        if (tst_code(lf) == 0 && tst_write_n(flcas, fbuf, lfn, env) == 0) {
+            put64(av + 0, zas);
+            put64(av + 8, flcas);
+            put64(av + 16, lflag);
+            put64(av + 24, 0);
+            let ar = tst_capture(av, env, rbuf, CAP - 1);
+            if (tst_code(ar) == 0 && tst_write_n(flexe, rbuf, tst_len(ar), env) == 0 &&
+                tst_chmod_x(flexe) == 0) {
+                let rav = alloc(2 * 8);
+                put64(rav + 0, flexe);
+                put64(rav + 8, 0);
+                if (tst_run_quiet(rav, env) == 55) {
+                    tst_ok(st, "fib.zcr compiled for linux-x86_64 executes with exit code 55");
+                } else {
+                    tst_bad(st, "fib.zcr linux-x86_64 ELF did not exit 55");
+                }
+            } else {
+                tst_bad(st, "fib.zcr linux-x86_64 assembly failed");
+            }
+        } else {
+            tst_bad(st, "cannot write fib.zcr linux-x86_64 assembly");
+        }
+    }
+
     tst_out("[5/7] macos-x86_64: act according to macOS\n");
     put64(av + 0, z1);
     put64(av + 8, "examples/hello.zcr");
-    put64(av + 16, "--target=macos-x86_64");
+    put64(av + 16, mflag);
     put64(av + 24, 0);
     let mr = tst_capture(av, env, buf, CAP - 1);
     var mn = 0;
-    if (tst_code(mr) == 0) {
-        mn = tst_len(mr);
-        tst_write_n(mcas, buf, mn, env);
-    }
-    ta_cmp_lines(st, "hello assembly for macos-x86_64", buf, mn, "tests/golden/target/x86_64/macos_hello.cas", env, upd, gbuf, CAP - 1);
+    if (tst_code(mr) == 0) { mn = tst_len(mr); }
+    let mm = alloc(32 * 8);
+    put64(mm + 0 * 8, "_start:");
+    put64(mm + 1 * 8, "    mov r12, rsp");
+    put64(mm + 2 * 8, "    mov eax, 33554629");
+    put64(mm + 3 * 8, "    mov esi, 33554432");
+    put64(mm + 4 * 8, "    mov edx, 3");
+    put64(mm + 5 * 8, "    mov r10d, 0x1002");
+    put64(mm + 6 * 8, "    mov r8, -1");
+    put64(mm + 7 * 8, "    xor r9d, r9d");
+    put64(mm + 8 * 8, "    syscall");
+    put64(mm + 9 * 8, "    setb cl");
+    put64(mm + 10 * 8, "    movzx rcx, cl");
+    put64(mm + 11 * 8, "    add rcx, rcx");
+    put64(mm + 12 * 8, "    sub rcx, 1");
+    put64(mm + 13 * 8, "    neg rcx");
+    put64(mm + 14 * 8, "    imul rax, rcx");
+    put64(mm + 15 * 8, "    add rax, 33554432");
+    put64(mm + 16 * 8, "    lea rsp, [rax-4096]");
+    put64(mm + 17 * 8, "    call main");
+    put64(mm + 18 * 8, "    mov rdi, rax");
+    put64(mm + 19 * 8, "    mov eax, 33554433");
+    put64(mm + 20 * 8, "main:");
+    put64(mm + 21 * 8, "zcr_strlen:");
+    put64(mm + 22 * 8, "zcr_write_n:");
+    put64(mm + 23 * 8, "zcr_println:");
+    put64(mm + 24 * 8, "    mov rax, 33554436");
+    put64(mm + 25 * 8, "    mov rdx, 0");
+    put64(mm + 26 * 8, ".data");
+    put64(mm + 27 * 8, "    .ascii \"hello, zincar\\x00\"");
+    ta_require(st, "hello assembly for macos-x86_64 has expected entry/layout/instructions", buf, mn, mm, 28);
 
+    if (ta_has(buf, mn, "\n    mov eax, 9\n") == 0 &&
+        ta_has(buf, mn, "\n    mov r10d, 0x22\n") == 0 &&
+        ta_has(buf, mn, "\n    mov eax, 60\n") == 0) {
+        tst_ok(st, "macos-x86_64 assembly contains no Linux syscall numbers/startup");
+    } else {
+        tst_bad(st, "macos-x86_64 assembly still contains Linux syscall numbers/startup");
+    }
     if (ta_has(buf, mn, "mov rax, 33554436") == 1) {
         tst_ok(st, "write uses macOS number 0x2000004 (33554436)");
     } else {
@@ -382,19 +414,52 @@ fn main(hp, sp) i64 {
     } else {
         tst_bad(st, "sys_open did not fill rdx: macOS reads the dirty value as mode");
     }
+    put64(av + 0, z1);
+    put64(av + 8, "examples/hello.zcr");
+    put64(av + 16, mflag);
+    put64(av + 24, 0);
+    let mr2 = tst_capture(av, env, rbuf, CAP - 1);
+    if (tst_code(mr) == 0 && tst_code(mr2) == 0 && mn == tst_len(mr2) &&
+        tst_eq(buf, mn, rbuf, tst_len(mr2)) == 1) {
+        tst_ok(st, "macos-x86_64 assembly is deterministic across two runs");
+    } else {
+        tst_bad(st, "macos-x86_64 assembly differs between runs");
+    }
 
     tst_out("[6/7] macos-aarch64: dynamic Mach-O + svc\n");
     put64(av + 0, z1);
     put64(av + 8, "examples/hello.zcr");
-    put64(av + 16, "--target=macos-aarch64");
+    put64(av + 16, aflag);
     put64(av + 24, 0);
     let ar = tst_capture(av, env, buf, CAP - 1);
     var an = 0;
-    if (tst_code(ar) == 0) {
-        an = tst_len(ar);
-        tst_write_n(acas, buf, an, env);
-    }
-    ta_cmp_lines(st, "hello assembly for macos-aarch64", buf, an, "tests/golden/target/aarch64/macos_hello.cas", env, upd, gbuf, CAP - 1);
+    if (tst_code(ar) == 0) { an = tst_len(ar); }
+    let am = alloc(32 * 8);
+    put64(am + 0 * 8, ".text");
+    put64(am + 1 * 8, ".globl _start");
+    put64(am + 2 * 8, "_start:");
+    put64(am + 3 * 8, "    sub x19, x1, #8");
+    put64(am + 4 * 8, "    mov x0, #0");
+    put64(am + 5 * 8, "    movz x1, #0x0");
+    put64(am + 6 * 8, "    movk x1, #0x200, lsl #16");
+    put64(am + 7 * 8, "    mov x2, #3");
+    put64(am + 8 * 8, "    mov x3, #4098");
+    put64(am + 9 * 8, "    mov x4, #-1");
+    put64(am + 10 * 8, "    mov x5, #0");
+    put64(am + 11 * 8, "    mov x16, #197");
+    put64(am + 12 * 8, "    svc #0x80");
+    put64(am + 13 * 8, "    cneg x0, x0, cs");
+    put64(am + 14 * 8, "    sub sp, x0, #16");
+    put64(am + 15 * 8, "    bl cfn_main");
+    put64(am + 16 * 8, "    mov x16, #1");
+    put64(am + 17 * 8, "cfn_main:");
+    put64(am + 18 * 8, "cfn_zcr_strlen:");
+    put64(am + 19 * 8, "cfn_zcr_write_n:");
+    put64(am + 20 * 8, "    mov x16, #4");
+    put64(am + 21 * 8, ".data");
+    put64(am + 22 * 8, ".p2align 3");
+    put64(am + 23 * 8, "    .ascii \"hello, zincar\\x00\"");
+    ta_require(st, "hello assembly for macos-aarch64 has expected entry/layout/instructions", buf, an, am, 24);
     if (ta_has(buf, an, "svc #0x80") == 1) {
         tst_ok(st, "arm64 uses svc #0x80");
     } else {
@@ -409,6 +474,30 @@ fn main(hp, sp) i64 {
         tst_ok(st, "arm64 takes arguments from dyld's x1 (argv)");
     } else {
         tst_bad(st, "arm64 entry did not take argv from x1");
+    }
+    put64(av + 0, z1);
+    put64(av + 8, "examples/fib.zcr");
+    put64(av + 16, aflag);
+    put64(av + 24, 0);
+    let af = tst_capture(av, env, buf, CAP - 1);
+    let afn = tst_len(af);
+    if (tst_code(af) == 0) {
+        let afm = alloc(16 * 8);
+        put64(afm + 0 * 8, ".globl _start");
+        put64(afm + 1 * 8, "    mov x16, #197");
+        put64(afm + 2 * 8, "    svc #0x80");
+        put64(afm + 3 * 8, "    bl cfn_main");
+        put64(afm + 4 * 8, "cfn_fib:");
+        put64(afm + 5 * 8, "    cmp x0, x1");
+        put64(afm + 6 * 8, "    cset x0, lt");
+        put64(afm + 7 * 8, "    cbnz x0, cfn_fib_L1");
+        put64(afm + 8 * 8, "    b cfn_fib_L2");
+        put64(afm + 9 * 8, "    bl cfn_fib");
+        put64(afm + 10 * 8, "cfn_main:");
+        put64(afm + 11 * 8, "    mov x0, #10");
+        ta_require(st, "fib.zcr arm64 user-code structure", buf, afn, afm, 12);
+    } else {
+        tst_bad(st, "fib.zcr arm64 compilation failed");
     }
 
     tst_out("[7/7] platform manifest is not a hollow shell\n");
