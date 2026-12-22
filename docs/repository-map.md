@@ -63,8 +63,10 @@ check the exact source inventory and content digests and all six cached tools
 and origin files before reuse; a mismatch triggers a fresh native build.
 This local cache is not a cold-audit proof. With the historical lock present,
 the legacy automatic, self and anchor routes are unchanged during migration.
-The legacy build/seed/trust test suites and installed single-file JIT
-remain separate until their replacement paths have equivalent coverage.
+The legacy build/seed/trust test suites remain separate until their
+replacement paths have equivalent coverage. On a checkout without the
+historical lock, the transitional source installer also builds the current
+tools via the same native export before publishing its existing host layout.
 
 Ordinary caches and pinned input trees are different. A stale installed
 tool pair can be rebuilt; the auditable native roots, restricted seed sources and verified source

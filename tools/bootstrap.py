@@ -184,7 +184,7 @@ def publish_windows(cache, compiler, assembler, jit_runner=None):
     return release
 
 
-def build_windows_jit(work):
+def build_windows_jit(work, source_root=None):
     """Source installation only; the installed runner needs neither Clang nor Python."""
     clang = shutil.which("clang.exe")
     if clang is None and "ProgramFiles" in os.environ:
@@ -197,7 +197,7 @@ def build_windows_jit(work):
     subprocess.run([clang, "--target=x86_64-pc-windows-msvc", "-fuse-ld=lld", "-O2", "-Wall",
                     "-Wextra", "-Werror", "-Xlinker", "/entry:wmainCRTStartup",
                     "-Xlinker", "/Brepro",
-                    str(work / "tools/jit_windows.c"), "-o", str(out)],
+                    str(Path(source_root or work) / "tools/jit_windows.c"), "-o", str(out)],
                    cwd=work, check=True)
     return out.read_bytes()
 
@@ -485,9 +485,11 @@ def publish_posix_install(root, target, compiler, assembler):
               "macos-aarch64": ".aarch64"}[target]
     c1, asm = (cache / ("zincar1" + suffix), cache / ("zincar-as" + suffix))
     cache.mkdir(parents=True, exist_ok=True)
-    shutil.copy(compiler, c1)
+    if Path(compiler).resolve() != c1.resolve():
+        shutil.copy(compiler, c1)
     c1.chmod(0o755)
-    shutil.copy(assembler, asm)
+    if Path(assembler).resolve() != asm.resolve():
+        shutil.copy(assembler, asm)
     asm.chmod(0o755)
     print("Installed to %s / %s" % (c1, asm))
     if target == "linux-x86_64":
@@ -499,6 +501,32 @@ def publish_posix_install(root, target, compiler, assembler):
         native = install_native_driver(root, target, c1, asm)
         if native is not None:
             print("Installed standalone native driver:", native)
+
+
+def install_from_native_root(target):
+    """Adapt the verified native source export to the existing install layouts."""
+    root = Path(ROOT).resolve()
+    if target != "windows-x86_64":
+        # Publish the same verified current development tools used by AOT.
+        # A later ordinary build must not replace an installed pair behind
+        # the JIT manifest. The unoptimized test pair remains separately
+        # checked against the auditable root by the checkout builder.
+        tools = runpy.run_path(str(root / "bin/zincar"))["Tools"](target, "native")
+        tools.ensure_native_tools()
+        publish_posix_install(root, target, tools.c1, tools.asm)
+        return 0
+    with tempfile.TemporaryDirectory(prefix="zincar-native-install-") as tmp:
+        work = Path(tmp).resolve()
+        pair = work / "verified"
+        subprocess.run(["pwsh", "-NoProfile", "-File", str(root / "tools/bootstrap.ps1"),
+                        "-Toolchain", str(pair)], cwd=root, check=True)
+        (work / "bin").mkdir()
+        runner = build_windows_jit(work, source_root=root)
+        cache = root / ".build/windows-x86_64"
+        release = publish_windows(cache, (pair / "zincar1.exe").read_bytes(),
+                                  (pair / "zincar-as.exe").read_bytes(), runner)
+        print(f"Installed verified Windows tools in {release}")
+    return 0
 
 
 def main(argv):
@@ -520,6 +548,29 @@ def main(argv):
     if not target:
         sys.stderr.write("Unsupported host: %s/%s\n" % (platform.system(), platform.machine()))
         return 2
+
+    # The source-only entry owns cold proof. Keep the historical oracle
+    # available while the lock is present; do not fall back on invalid locks.
+    if not os.path.lexists(os.path.join(ROOT, "bootstrap.lock")):
+        try:
+            if install:
+                return install_from_native_root(target)
+            if cold:
+                if target == "windows-x86_64":
+                    command = ["pwsh", "-NoProfile", "-File",
+                               os.path.join(ROOT, "tools/bootstrap.ps1"), "-Cold"]
+                    if "--verbose" in argv:
+                        command.append("-VerboseOutput")
+                else:
+                    command = ["sh", os.path.join(ROOT, "tools/bootstrap.sh"), "--cold"]
+                    if "--verbose" in argv:
+                        command.append("--verbose")
+                return subprocess.run(command, cwd=ROOT).returncode
+            sys.stderr.write("Use --cold to verify or --install to install native source tools.\n")
+            return 2
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+            sys.stderr.write(f"bootstrap {argv[0]} failed: {exc}\n")
+            return 1
 
     if not argv and target == "windows-x86_64":
         sys.stderr.write("Windows: use --cold to verify or --install to install for bin/zincar.cmd.\n")
