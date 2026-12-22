@@ -178,6 +178,19 @@ class Publication(unittest.TestCase):
             installed = tuple((cache / tag / name).read_bytes() for name in INSTALLED_TOOLS)
             self.assertEqual(key(installed), tag)
             self.assertFalse(any((root / "bin" / name).exists() for name in INSTALLED_TOOLS))
+            if not (root / "bootstrap.lock").exists():
+                # The independent source root has already converged. Exercise all
+                # existing live policy gates with that exact verified installation,
+                # not a historical predecessor or a separately rebuilt pair.
+                generation = cache / tag
+                for gate in ("capacity_gate.py", "stack_gate.py", "frame_gate.py", "guard_gate.py"):
+                    subprocess.run([sys.executable, "-I", "-B", str(ROOT / "tools" / gate),
+                                    "windows-x86_64", str(generation / TOOLS[0]),
+                                    str(generation / TOOLS[1])], cwd=root, check=True)
+                self.assertEqual(tuple((generation / name).read_bytes() for name in INSTALLED_TOOLS),
+                                 installed)
+                print("NATIVE TRUST PASS: Windows current installation and four live policy gates",
+                      flush=True)
 
             # Native selector/JIT probes mutate the installed generation; they
             # cannot share it with core, cache, and the later recovery checks.

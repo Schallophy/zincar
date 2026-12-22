@@ -327,8 +327,8 @@ unsafe fn write_atomic(path, mode, data, n) i64 {
 }
 
 // ---------------------------------------------------------------------------
-// Frozen-path policy. A path under a directory containing bootstrap.lock is
-// compared relative to that repository root; relative paths outside a
+// Frozen-path policy. A path under a directory containing the native bootstrap
+// entry or historical bootstrap.lock is compared relative to that root; relative paths outside a
 // recognised checkout fall back to their first lexical component.
 
 unsafe fn normalize_abs(path, dst, cap) i64 {
@@ -488,6 +488,13 @@ unsafe fn is_frozen_lexical(path) i64 {
         if (sys_access(probe, 0) == 0) {
             root = prefix;
             break;
+        }
+        if (prefix + 20 <= 4096) {
+            zcr_memcpy(probe + prefix, "/tools/bootstrap.sh", 20);
+            if (sys_access(probe, 0) == 0) {
+                root = prefix;
+                break;
+            }
         }
         if (prefix == 0) {
             break;

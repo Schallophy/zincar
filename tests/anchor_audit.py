@@ -3,6 +3,7 @@
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -12,6 +13,7 @@ AUDIT = runpy.run_path(str(REPO / "tools/anchor_audit.py"))
 BOOT = runpy.run_path(str(REPO / "tools/bootstrap.py"))
 
 
+@unittest.skipUnless((REPO / "bootstrap.lock").is_file(), "historical inventory retired")
 class AnchorInventory(unittest.TestCase):
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -137,6 +139,63 @@ class AnchorInventory(unittest.TestCase):
         snapshot = self.pins.read_bytes()
         self.assertEqual(AUDIT["append_new"](self.root), 0)
         self.assertEqual(snapshot, self.pins.read_bytes())
+
+
+class NativeSourceInventory(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve() / "source"
+        self.root.mkdir()
+        for name in ("compiler", "lib", "rt", "examples", "bootstrap/native"):
+            shutil.copytree(REPO / name, self.root / name)
+        (self.root / "tools").mkdir()
+        for name in ("bootstrap.sh", "bootstrap.ps1"):
+            shutil.copy2(REPO / "tools" / name, self.root / "tools" / name)
+        self.manifest = self.root.parent / "sources"
+        self.manifest.write_bytes(self.command("--manifest-only").stdout)
+        self.assertTrue(self.verify())
+        self.assertFalse((self.root / ".build").exists())
+
+    def command(self, *args):
+        return subprocess.run(["sh", "tools/bootstrap.sh", *args], cwd=self.root,
+                              capture_output=True)
+
+    def verify(self):
+        return self.command("--verify-sources", str(self.manifest)).returncode == 0
+
+    def test_native_inventory_is_exact_and_deterministic(self):
+        self.assertEqual(self.command("--manifest-only").stdout, self.manifest.read_bytes())
+        names = self.manifest.read_text().splitlines()
+        self.assertTrue(any("bootstrap/native/" in row for row in names))
+        self.assertTrue(any("compiler/main.zcr" in row for row in names))
+        self.assertFalse(any("bootstrap.lock" in row or "bootstrap/20" in row for row in names))
+        original = self.manifest.read_bytes()
+        self.manifest.write_bytes(original + original.splitlines(keepends=True)[0])
+        self.assertFalse(self.verify())
+
+    def test_changed_added_and_removed_sources_are_rejected(self):
+        source = self.root / "compiler/main.zcr"
+        original = source.read_bytes()
+        source.write_bytes(original + b"\n")
+        self.assertFalse(self.verify())
+        source.write_bytes(original)
+        extra = self.root / "compiler/native-inventory-extra.zcr"
+        extra.write_bytes(b"// additional source\n")
+        self.assertFalse(self.verify())
+        extra.unlink()
+        self.assertTrue(self.verify())
+        source.unlink()
+        self.assertFalse(self.verify())
+
+    def test_redirected_source_is_rejected(self):
+        source = self.root / "compiler/main.zcr"
+        outside = self.root.parent / "source.zcr"
+        outside.write_bytes(source.read_bytes())
+        source.unlink()
+        source.symlink_to(outside)
+        self.assertFalse(self.verify())
+        self.assertNotEqual(self.command("--manifest-only").returncode, 0)
 
 
 if __name__ == "__main__":

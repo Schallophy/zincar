@@ -319,7 +319,11 @@ jobs:
           one_line() { printf '%s' "$1" | tr '\r\n' '  '; }
           cold=true
           fast_candidate=false
-          if [[ "$EVENT" != pull_request ]]; then
+          native_root=false
+          if [[ ! -e source/bootstrap.lock && ! -L source/bootstrap.lock ]]; then
+            native_root=true
+            reason="native source root: independent cold proof and live trust gates"
+          elif [[ "$EVENT" != pull_request ]]; then
             reason="non-PR event: full cold bootstrap and trust proof"
           elif [[ "$SCOPE_RESULT" != success ]]; then
             reason="PR routing unavailable: full cold bootstrap and trust proof"
@@ -339,6 +343,7 @@ jobs:
           reason="$(one_line "$reason")"
           {
             echo "cold=$cold"
+            echo "native_root=$native_root"
             echo "fast_candidate=$fast_candidate"
             echo "reason=$reason"
           } >> "$GITHUB_OUTPUT"
@@ -599,7 +604,7 @@ jobs:
           python-version: '3.12'
           update-environment: false
 
-      - name: Compare Linux historical and native cold bootstraps; run zscan
+      - name: Compare independent Linux cold bootstraps; run zscan
         if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'linux-x86_64' }}
         working-directory: cold-source
         env:
@@ -611,19 +616,19 @@ jobs:
           "$PY39" -I -B tests/ci_linux_phases.py "$GITHUB_SHA" . ../linux-312-source "$PY39" "$PY312"
 
       - name: Cold source bootstrap (discard all outputs)
-        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-aarch64' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && (env.CI_TARGET == 'macos-aarch64' || (env.CI_TARGET == 'macos-x86_64' && steps.route-select.outputs.native_root == 'true')) }}
         working-directory: cold-source
         run: python -I -B tests/ci_source_install.py cold ${{ env.CI_TARGET }}
 
       - name: Intel cold source bootstrap and independent verification
         id: intel-cold-proof
-        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' && steps.route-select.outputs.native_root != 'true' }}
         working-directory: cold-source
         run: python -I -B tests/ci_intel_reuse.py cold
 
       - name: Select the optional frozen-anchor pilot
         id: anchor-pilot
-        if: ${{ steps.decision.outputs.mode == 'cold' && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.anchor_artifact_pilot)) }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && steps.route-select.outputs.native_root != 'true' && (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.anchor_artifact_pilot)) }}
         working-directory: cold-source
         shell: bash
         env:
@@ -650,12 +655,12 @@ jobs:
         run: python -I -B tests/anchor_artifact_native.py ${{ env.CI_TARGET }}
 
       - name: Clean source install, native core, CLI and supported JIT
-        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET != 'windows-x86_64' && env.CI_TARGET != 'macos-x86_64' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET != 'windows-x86_64' && (env.CI_TARGET != 'macos-x86_64' || steps.route-select.outputs.native_root == 'true') }}
         working-directory: installed-source
         run: python -I -B tests/ci_source_install.py installed ${{ env.CI_TARGET }}
 
       - name: Intel installation and live verification, native core, CLI and JIT
-        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' && steps.route-select.outputs.native_root != 'true' }}
         working-directory: installed-source
         env:
           ZINCAR_INTEL_INSTALL_ROUTE: ${{ github.event_name == 'pull_request' && needs.scope.result == 'success' && needs.scope.outputs.intel_install == 'receipt' && 'receipt' || 'source' }}
@@ -673,7 +678,7 @@ jobs:
         run: python -I -B tests/ci_windows_phases.py parallel ../cold-source .
 
       - name: Full test suite and trust chain
-        if: ${{ steps.decision.outputs.mode == 'cold' && runner.os != 'Windows' && env.CI_TARGET != 'macos-x86_64' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && runner.os != 'Windows' && (env.CI_TARGET != 'macos-x86_64' || steps.route-select.outputs.native_root == 'true') }}
         working-directory: strict-source
         run: |
           python -I -B tests/ci_source_install.py verify ${{ env.CI_TARGET }}
@@ -685,7 +690,7 @@ jobs:
         run: ./bin/zincar test native_driver
 
       - name: Full Intel test suite and independent trust chain
-        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' }}
+        if: ${{ steps.decision.outputs.mode == 'cold' && env.CI_TARGET == 'macos-x86_64' && steps.route-select.outputs.native_root != 'true' }}
         working-directory: strict-source
         env:
           ZINCAR_INTEL_COLD_MANIFEST: ${{ steps.intel-cold-proof.outputs.manifest_sha256 }}
