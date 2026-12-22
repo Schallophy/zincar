@@ -67,7 +67,7 @@ base commit and resolves exact-base predecessor coordinates:
 
 On POSIX hosts the fast step prepares the independent strict and installed
 checkouts, then runs the strict functional suite (`bin/zincar test --strict`,
-without the layered S10 anchor-chain replay) and the clean installed
+without the layered seed/anchor-chain replay) and the clean installed
 CLI/JIT/core acceptance concurrently in bounded lanes. macOS arm64 uses
 `tests/jit.py --with-core --prepared-root` relocation/acceptance against the prepared install
 instead of repeating `bootstrap --install`. Linux and macOS extra native,

@@ -21,7 +21,7 @@ Interval = name (including `p0..pN`). 8 registers (the leaf-function increment p
 | `scan` | 20 | 23 | 23 | 0 | 0 | 8 |
 | `mul` | 28 | 31 | 31 | 1 | 1 | 8 |
 
-10 registers (full Phase 2): all three functions are **0 spills** (`mul` peak 9).
+10 registers (full-function allocation): all three functions are **0 spills** (`mul` peak 9).
 
 ## 2. Whole-function allocation (all functions, 8 registers, model estimate)
 

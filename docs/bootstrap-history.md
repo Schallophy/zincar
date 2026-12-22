@@ -24,7 +24,7 @@ for the current source-to-tool contract.
    immutable source anchors. The old Python implementation is a bootstrap
    dependency, **not** a second compiler that tracks current features.
 
-The historical S0–S10 table, timings, capacity measurements, and exact
+The historical development-stage table, timings, capacity measurements, and exact
 case examples are preserved in the
 [previous README at ba0cd80](https://github.com/Schallophy/zincar/blob/ba0cd80b9800cfe1bcd71e62e0cdf0e2ecc23a2c/README.md).
 Its early commands and numbers describe the versions being recorded.

@@ -1,12 +1,12 @@
-# Register allocation (Phase 2 feasibility decision)
+# Register allocation (feasibility decision)
 
-> Status: **Phase 2 (all functions) is implemented**: Phase 2a covers leaf functions (8 caller-saved registers),
-> and Phase 2b covers non-leaf functions (9 callee-saved registers `x19..x27` + 8 caller-saved registers;
+> Status: **whole-function register allocation is implemented**: leaf-function allocation covers leaf functions (8 caller-saved registers),
+> and non-leaf allocation covers non-leaf functions (9 callee-saved registers `x19..x27` + 8 caller-saved registers;
 > only values whose range crosses a `Call`/`Syscall` are forced into callee-saved). Enabled by `--opt`,
-> disabled by `--no-regalloc`. Phase 3/4 (inlining, LICM, address induction) are implemented; see
+> disabled by `--no-regalloc`. Inlining, LICM and address induction are implemented; see
 > [`optimizer.md`](optimizer.md).
-> Date: 2026-12-12 (Phase 2a/2b landed on 2026-12-13)
-> Upstream: Phase 2 of `spec/optimizer.md` §3 (backend stack-slot promotion, arm64 first).
+> Date: 2026-12-12 (leaf-function and non-leaf allocation landed on 2026-12-13)
+> Upstream: the register-allocation stage of `spec/optimizer.md` §3 (backend stack-slot promotion, arm64 first).
 > Prototype: `experiments/regalloc_proto/` (Python, reads `.ir` only, not on the product path).
 > Evidence: the `--emit=ir` output of the 8 benches plus the compiler itself (`compiler/main.zcr`),
 > its IR: 568 functions and 9030 values in total.
@@ -32,7 +32,7 @@ SysV stack layout. This changes neither IR nor default compilation.
 **The minimal form of the recommended option (a): use "name (`tN`/`pN`)" as the allocation unit, compute
 liveness over the CFG, then run linear scanning. No renaming, no SSA, no phi insertion, no reach-def analysis.**
 
-Not being SSA is not the real blocker for Phase 2. The reason is that this backend already uses **name-granularity
+Not being SSA is not the real blocker for register allocation. The reason is that this backend already uses **name-granularity
 storage**: `collect_slots` + `kadd` give every `(tag, num)` exactly **one** stack slot
 (`compiler/backend.zcr:127`), so every definition of the same `tN` writes the same slot and every use reads
 the same slot. Register allocation can reuse this model directly: replace "one name, one slot" with
@@ -40,7 +40,7 @@ the same slot. Register allocation can reuse this model directly: replace "one n
 can share a register** -- this is a liveness question, not a question of which definition
 this use reads.
 
-**The first increment** (smaller than full Phase 2, and it does not touch the ABI or the assembler):
+**The first increment** (smaller than full whole-function allocation, and it does not touch the ABI or the assembler):
 
 > Only allocate for **leaf functions** (no `Call`/`Syscall` in the body), using the 8
 > caller-saved registers `x8, x10..x16`; `x9` stays as scratch for address and slot access.
@@ -55,15 +55,15 @@ Static effect of the prototype on the three target hot loops (real `.s` baseline
 | strscan | `scan:L1` | 113 | 36 | **69** | **0** |
 | matrix | `mul:L7` | 39 | 15 | **25** | **1** |
 
-Estimate for full Phase 2 (all functions) on the 8 cases: with 8 registers every function
+Estimate for whole-function allocation (all functions) on the 8 cases: with 8 registers every function
 has 0–1 spills (only `mul` of the three target functions has 1); with 10 callee-saved registers the count is 0.
 Stack accesses in the hot loop drop to 0–1.
 
-### 0.1 Measured results after landing (Phase 2a, 2026-12-13)
+### 0.1 Measured results after landing (leaf-function allocation, 2026-12-13)
 
 Implementation: `compiler/regalloc.zcr` (CFG + liveness + linear scanning) and
 `am_inst_rg` in `compiler/backend_arm64.zcr`. The whole chain is enabled under `--opt`,
-and `--no-regalloc` disables allocation only, keeping the Phase 1a IR pass.
+and `--no-regalloc` disables allocation only, keeping the intra-block constant propagation and dead-code elimination pass.
 
 | Item | Result |
 |---|---|
@@ -72,15 +72,15 @@ and `--no-regalloc` disables allocation only, keeping the Phase 1a IR pass.
 | Default path (without `--opt`) | IR / assembly / three-generation hash byte-identical |
 | `--opt --no-regalloc` | byte-identical to the `--opt` assembly before the new emitter was wired in |
 | Default arm64 three-generation hash (current) | `670eb727910c29ca26d1b8e0ac77d950cc39e5e3c820031afc67f39a0d827a1a` |
-| `--opt` self-host hash (at Phase 2a) | `50e631a9072be1a3c24d80245c753a1753901e739723106ce471408a77829358` |
+| `--opt` self-host hash (at leaf-function allocation) | `50e631a9072be1a3c24d80245c753a1753901e739723106ce471408a77829358` |
 
 `matrix` still has 2 stack accesses and a smaller wall gain: once the `mul` home pool is full there are still
 spills (estimated 1, measured 2), and `main` is a non-leaf function that does not enter the new path.
 All the gain is concentrated in the three target hot loops; the other 5 cases behave unchanged.
 
-### 0.2 Measured results after landing (Phase 2b, 2026-12-13)
+### 0.2 Measured results after landing (non-leaf allocation, 2026-12-13)
 
-Phase 2b extends allocation from leaf functions to all functions: non-leaf functions additionally open 9 callee-saved
+Non-leaf allocation extends allocation from leaf functions to all functions: non-leaf functions additionally open 9 callee-saved
 registers `x19..x27`, and only values whose ranges cross a `Call`/`Syscall` must live in callee-saved registers;
 other values keep using the 8 caller-saved ones. The callee-saved registers actually used are saved and restored by the backend in the
 prologue/epilogue with the existing `stur/ldur`, the save slots sit at the bottom of the frame, and the assembler
@@ -90,7 +90,7 @@ is unchanged.
 |---|---|
 | Stack accesses in the hot loop (DISASM counts) | `main:L1` of arith/bits/branch/calls → 0; the `fib` body → 0 (the whole function keeps 6 ABI save/restore) |
 | Whole-program wall (against the default baseline) | arith **−32.7%**, branch **−14.9%**, calls **−19.4%** |
-| list / matrix / strscan | leaf functions, already covered by Phase 2a, unchanged by Phase 2b (0 / 2 / 0) |
+| list / matrix / strscan | leaf functions, already covered by leaf-function allocation, unchanged by non-leaf allocation (0 / 2 / 0) |
 | bits / fib | improved only slightly (call/latency bound, target not met) |
 | Default path (without `--opt`) | behavior and golden unchanged; the compiler binary hash moves with the source |
 | Default arm64 three-generation hash | `670eb727910c29ca26d1b8e0ac77d950cc39e5e3c820031afc67f39a0d827a1a` |
@@ -100,7 +100,7 @@ is unchanged.
 call/dependency latency rather than stack access, which register allocation alone cannot eat. This is a deliberate partial
 miss: the C-semantics tests and the protected leaf-function cases do not regress, so there was no rollback.
 
-### 0.3 Companion to Phase 4c: spill cost (2026-12-13)
+### 0.3 Companion to address induction: spill cost (2026-12-13)
 
 Linear scanning used to "spill the range that ends latest, and parameters did not take part in the candidates". Address induction moved the address chain out of
 the loop, so the address values must stay in registers across the whole loop; the old rule sacrificed them first, then the accumulator,
@@ -227,7 +227,7 @@ The trouble of not being SSA only appears in the "per-def vreg" approach.
 
 That is, even with intra-block promotion, `walk`/`scan` still keep nearly half and `mul` still keeps
 the accesses of the loop variables `i/j/k/s` on the stack. Intra-block promotion equally needs an emitter that "uses registers inside the block
-and stores them back on leaving the block" -- and what is really expensive in Phase 2 is **emission** (the ALU eating registers directly,
+and stores them back on leaving the block" -- and what is really expensive in register allocation is **emission** (the ALU eating registers directly,
 calls/returns/arguments, the spill path), not liveness. So
 "starting with 2–4 callee-saved registers inside a block" of `spec/optimizer.md` §8.2 does not pay;
 do the function-level name allocation directly, so that analysis and emission are each written once.
@@ -410,7 +410,7 @@ After the prologue, before L0:
 
 Landing the parameters must happen before any instruction; a parameter is "defined" once at the function entry and is read-only afterwards.
 
-### 4.4 Phase 2b prologue/epilogue and the ABI (implemented)
+### 4.4 Non-leaf prologue/epilogue and the ABI (implemented)
 
 The implementation uses callee-saved `x19..x27` (9 of them) and does not use `x28`:
 
@@ -434,8 +434,8 @@ The implementation uses callee-saved `x19..x27` (9 of them) and does not use `x2
 
 The same algorithm, a different pool: among the callee-saved registers `rbp` is FP, so `rbx, r12, r13, r14,
 r15` are available (5 of them) plus a spill at the call site; `rsp` is 16-aligned; the clobber of `syscall` differs from arm64.
-Phase 2b has only landed on arm64; the same algorithm for x86-64 is still to be implemented, and the two emitters
-share the analysis part (the analysis lives in `compiler/regalloc.zcr` and has no target concepts).
+Non-leaf allocation first landed on arm64; the analysis part is target-independent (it lives in `compiler/regalloc.zcr` and has no
+target concepts), and the x86-64 SysV backend now shares the planner as described at the top of this document.
 
 ### 4.6 Capacity and "best effort"
 
@@ -453,7 +453,7 @@ The optimizer must not make a program that could be compiled unable to compile:
 
 ## 5. Switches and the product path
 
-* `--opt`: the switch of `spec/optimizer.md`, which also turns on Phase 1a and this phase.
+* `--opt`: the switch of `spec/optimizer.md`, which also turns on the intra-block constant propagation + DCE pass and register allocation.
   It is off by default; without `--opt` the IR/assembly is byte-identical to what it was before the optimization was introduced (the three-generation hash follows
   the compiler source, see §0.2 for the current value).
 * `--no-regalloc`: **for debugging only**, so that "the two landings of the same IR" can be A/B compared.
@@ -463,9 +463,9 @@ The optimizer must not make a program that could be compiled unable to compile:
 
 ---
 
-## 6. The first increment (Phase 2a, exact scope)
+## 6. The first increment (leaf-function allocation, exact scope)
 
-> Historical record: this section is the landing scope of Phase 2a. Phase 2b has already extended it to all functions on the same
+> Historical record: this section is the landing scope of leaf-function allocation. Non-leaf allocation has already extended it to all functions on the same
 > `regalloc.zcr` (see §4.4, §7.2), so the "only leaf functions" here
 > is no longer the current behavior.
 
@@ -491,8 +491,8 @@ The optimizer must not make a program that could be compiled unable to compile:
 | `compiler/main.zcr` | parses `--no-regalloc`; `if (do_opt) { put64(h + 144, 1); }` (`h+136` is the target, `h+120` the mapping), `put64(h + 152, do_regalloc)`. The backend reads it with `get64(g)`. |
 | `tests/` | adds `tests/regalloc.sh` (see §6.3) and does not change the existing goldens. |
 
-The analysis part is target-independent; the emission part was written for arm64 first. Phase 2b has wired non-leaf functions into
-the arm64 emitter; the x86 backend is still to be implemented.
+The analysis part is target-independent; the emission part was written for arm64 first. Non-leaf allocation has since wired non-leaf functions into
+the arm64 emitter, and the x86-64 SysV backend now shares the planner.
 
 ### 6.3 Acceptance tests (executable)
 
@@ -563,7 +563,7 @@ cmp /tmp/zincar3.s /tmp/zincar4.s          # the assembly converges under --opt
 $B/zincar-as /tmp/fib.s > /tmp/fib; chmod +x /tmp/fib; /tmp/fib; [ $? -eq 55 ]
 ```
 
-Record the three-generation sha256 under `--opt` as the **new baseline** (the Phase 1a opt baseline will move because
+Record the three-generation sha256 under `--opt` as the **new baseline** (the intra-block optimization baseline will move because
 this path changed; this is a deliberate rebaseline, not a bug).
 
 **F. Self-check of the analysis layer**
@@ -578,14 +578,14 @@ no uninitialized read, and the name/vreg decisions match exactly on the 8 benche
 ### 6.4 If C/D does not meet the target
 
 Keep only `compiler/regalloc.zcr` and the `--no-regalloc` infrastructure, without wiring it into the product path;
-do not turn `--opt` on by default; do not update the goldens/hashes. This is the "keep the capability only" branch of Phase 2,
+do not turn `--opt` on by default; do not update the goldens/hashes. This is the "keep the capability only" branch of register allocation,
 matching the treatment in `spec/optimizer.md` §4.3.
 
 ---
 
 ## 7. Acceptance metrics (8 cases, prototype data)
 
-### 7.1 Phase 2a (leaf functions + 8 caller-saved, implemented)
+### 7.1 Leaf-function allocation (8 caller-saved, implemented)
 
 The instructions/stack accesses of the real `.s` (the `DISASM.md` counting method) and the estimates. **Measured after landing** (see
 §0.1): list `19→0`, strscan `36→0`, matrix `15→2`; the estimates are basically on target,
@@ -606,28 +606,28 @@ For the non-leaf functions (arith/bits/branch/calls/fib) the "estimated" column 
 the new path, and not a single word changes. The "estimated" column of the three target rows is a cost model, and
   the hard gate is the real `.s` count of §6.3 C.
 
-The non-leaf functions such as `main`/`fib`/`bits` still took the old path in Phase 2a; after Phase 2b they
+The non-leaf functions such as `main`/`fib`/`bits` still took the old path in leaf-function allocation; after non-leaf allocation they
 also enter the new path (see §7.2), and the fact that the gain is concentrated in the three leaf-function hot loops is unchanged.
 
-### 7.2 Phase 2b measured (all functions + callee-saved)
+### 7.2 Non-leaf allocation measured (all functions + callee-saved)
 
-Measured on the 8 cases after Phase 2b (`--opt`, counting the stack accesses of the hot loop with the DISASM method):
+Measured on the 8 cases after non-leaf allocation (`--opt`, counting the stack accesses of the hot loop with the DISASM method):
 
-| case | hot region | stack accesses after Phase 2b | whole-program wall (against the default baseline) |
+| case | hot region | stack accesses after non-leaf allocation | whole-program wall (against the default baseline) |
 |---|---|---:|---:|
 | arith | main:L1 | **0** | **−32.7%** |
 | bits | main:L1 | **0** | improved only slightly |
 | branch | main:L1 | **0** | **−14.9%** |
 | calls | main:L1 | **0** | **−19.4%** |
 | fib | the whole `fib` function | **0** (the whole function keeps 6 ABI save/restore) | improved only slightly |
-| list | walk:L1 | 0 (leaf function, already covered by Phase 2a) | unchanged |
-| matrix | mul:L7 | 2 (leaf function, already covered by Phase 2a) | unchanged |
-| strscan | scan:L1 | 0 (leaf function, already covered by Phase 2a) | unchanged |
+| list | walk:L1 | 0 (leaf function, already covered by leaf-function allocation) | unchanged |
+| matrix | mul:L7 | 2 (leaf function, already covered by leaf-function allocation) | unchanged |
+| strscan | scan:L1 | 0 (leaf function, already covered by leaf-function allocation) | unchanged |
 
 `bits`/`fib` are a known partial miss: the fixed cost lies in call/dependency latency, which register allocation
 cannot eat. Recorded honestly, not counted as meeting the target.
 
-The prototype estimate for "full Phase 2" (historical reference, to show the ceiling):
+The prototype estimate for whole-function allocation (historical reference, to show the ceiling):
 
 | case | names | vreg | spills (name/vreg) | peak | baseline stack accesses (model) | after name | hot-loop stack accesses (name) |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -652,7 +652,7 @@ The prototype estimate for "full Phase 2" (historical reference, to show the cei
 * Across all functions with 10 callee-saved registers, the name mode has **22 spills** (397 functions, an average of 0.055
   per function; the two modes together 44), peak pressure 10.
 
-This shows that 10 callee-saved registers are enough for self-hosting. Phase 2b actually used 9
+This shows that 10 callee-saved registers are enough for self-hosting. Non-leaf allocation actually used 9
 (`x19..x27`), still with capacity headroom; the leaf-function increment has a small gain on self-hosting and a small risk as well.
 
 ---
@@ -669,16 +669,16 @@ So correctness can only rest on:
 * The full test suite (200 arguments, stack arguments, syscall, alloca, recursion);
 * Hand-computed boundaries: the register pool being exhausted, spills, 16-byte alignment, callee-saved restoration,
   the x2 of `%`, the `x0` return value, and the x16/x0 of a syscall.
-* The three-generation hash only proves determinism, not correctness (`ARCHITECTURE.md` M6).
+* The three-generation hash only proves determinism, not correctness (`ARCHITECTURE.md` Trust Anchor).
 
-Phase 2a minimized the ABI risk with "leaf functions + caller-saved + no calls";
-after Phase 2b extended it to Call/Syscall/callee-saved, `tests/regalloc.sh` uses non-leaf,
+Leaf-function allocation minimized the ABI risk with "leaf functions + caller-saved + no calls";
+after non-leaf allocation extended it to Call/Syscall/callee-saved, `tests/regalloc.sh` uses non-leaf,
 early-returning, call-chain and syscall-crossing functions to pin the save/restore. **The emitter itself** (direct operands,
 the spill path, parameter landing) is still a hand-written-machine-code-level risk and must be A/B tested case by case.
 
 ### 8.2 The boundary of the interpreter oracle (IR passes and the backend separated)
 
-* The IR passes of Phase 1a/3/4 have an oracle: the optimized IR is fed straight to `ir/interp.py`;
+* The IR passes (intra-block simplification, inlining, constant folding, LICM, address induction) have an oracle: the optimized IR is fed straight to `ir/interp.py`;
 * Register allocation **does not**. Do not assume allocation is correct because "the IR regression passes".
   It is recommended to fix `--no-regalloc` as the backend debug switch and keep a
   dump format of `regalloc_proto` (slot→reg) for diffing.
@@ -687,7 +687,7 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
 
 * Off by default: without `--opt` the IR/assembly is byte-identical to the old path; a change to the compiler source
   still moves its own hash (the current default arm64 three-generation hash `670eb727910c29ca…`).
-* With `--opt` on: the Phase 1a opt baseline moves; this is a **deliberate rebaseline**.
+* With `--opt` on: the `--opt` baseline moves; this is a **deliberate rebaseline**.
   Record the new `--opt` three-generation hash in the same commit, add structural/behavioral
   `--opt` assembly checks to the tests (generated golden snapshots were later retired), and
   **do not** silently bless an allocation bug.
@@ -697,7 +697,7 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
 
 ### 8.4 The assembler
 
-* Phase 2b **deliberately has no** generalized `stp/ldp`: the save area uses `x29`-relative addressing in the frame,
+* Non-leaf allocation **deliberately has no** generalized `stp/ldp`: the save area uses `x29`-relative addressing in the frame,
   with `stur/ldur`, two instructions per register, reusing the existing encodings completely. The gain only affects the function entry/
   exit, not the hot loop; a generalized `stp/ldp` is still an optional pure-performance change later.
 * If `compiler/as_arm64.zcr` is changed later, verify the encoding with a hand-written probe plus `otool -tV`:
@@ -717,10 +717,10 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
 * Parameters `pN` do not take part in the spill choice (§3.4); this is a heuristic, not a semantic requirement, but changing it
   means re-accepting with the stack-access counts of `matrix/strscan`.
 
-### 8.6 Interaction with Phase 1a / the default path
+### 8.6 Interaction with intra-block optimization / the default path
 
-* `--opt` now turns on Phase 1a and Phase 2 together. If Phase 2 has to be rolled back separately,
-  `--no-regalloc` must have the semantics "allocation off only, Phase 1a kept";
+* `--opt` now turns on the intra-block constant propagation + DCE pass and register allocation together. If register allocation has to be rolled back separately,
+  `--no-regalloc` must have the semantics "allocation off only, intra-block optimization kept";
   acceptance test B pins exactly this.
 * The `am_inst` of the default path is not changed by a single line; the new path is a separate function plus a selection point,
   which avoids dirtying the default artifacts.
@@ -755,12 +755,12 @@ count, not the model.
 
 ## 10. Open questions (to answer in the next round)
 
-1. ~~The register pool of full Phase 2: start with 10 callee-saved, or start with 8 +
-   a spill at the call site?~~ **Decided (Phase 2b)**: 9 callee-saved registers `x19..x27`,
+1. ~~The register pool of whole-function allocation: start with 10 callee-saved, or start with 8 +
+   a spill at the call site?~~ **Decided (non-leaf allocation)**: 9 callee-saved registers `x19..x27`,
    zero moves at the call site; save/restore uses `stur/ldur`, and the assembler is unchanged.
 2. ~~The final spelling of `--no-regalloc` and its test ownership~~ **Decided**: `--no-regalloc`,
    a standalone script `tests/regalloc.sh`, not mixed into the default goldens.
-3. ~~Whether the leaf-function increment is worth releasing on its own~~ **Landed (Phase 2a/2b)**: the leaf functions cover
+3. ~~Whether the leaf-function increment is worth releasing on its own~~ **Landed (leaf-function and non-leaf allocation)**: the leaf functions cover
    3/8 of the target hot loops (list +59% / strscan +38% / matrix +28%); across all functions
    it also takes arith −32.7% / branch −14.9% / calls −19.4%, with a partial miss on bits/fib.
 4. The final rule of the spill heuristic: today "latest end first + parameter protection";

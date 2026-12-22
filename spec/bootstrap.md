@@ -2,7 +2,7 @@
 
 > Status: **incremental divergence adopted, 2026-12**.
 > This page defines the responsibility boundaries among `seed/`, `compiler/` and the Python side (`cc/` + `asm0/`),
-> and the order that must be followed when adding a language feature. It is the governing rule above `seed/README.md` and `spec/s5.md §4`;
+> and the order that must be followed when adding a language feature. It is the governing rule above `seed/README.md` and `spec/json-language-features.md §4`;
 > in a conflict, this page wins.
 
 ## 1. Two languages, not one
@@ -286,7 +286,7 @@ the anchor chain is only the cold-start floor and the verified path (`--bootstra
 calibrated against it, and it must not drift with the incremental release builds.
 Each tool records its `origin` (self or anchor) in the cache, so the `--cached` stamp notices a change of
 bootstrap even when the sources did not change. The independent evidence is `bin/zincar test --trust`,
-which runs S10 (seed → anchors → three generations); CI uses it, a local full run skips it (an
+which runs the seed/anchor bootstrap chain (seed → anchors → three generations); CI uses it, a local full run skips it (an
 explicit `test seed` still runs it).
 
 ## 8. Explicitly not done

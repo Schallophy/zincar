@@ -1,17 +1,16 @@
 # Optimization architecture (decision document)
 
-> Status: Phase 1a **is implemented** (`compiler/opt.zcr` + `--opt`, off by default);
-> Phase 2a (arm64 leaf-function register allocation) and Phase 2b (non-leaf functions / callee-saved /
+> Status: **intra-block constant propagation + dead-code elimination are implemented** (`compiler/opt.zcr` + `--opt`, off by default);
+> leaf-function register allocation (arm64) and non-leaf register allocation (callee-saved /
 > call sites) **are both implemented** (`compiler/regalloc.zcr`, part of the same `--opt`,
-> with `--no-regalloc` turning just that off). Phase 3 (inlining single-basic-block leaf functions) **is implemented**
-> (`compiler/inline.zcr`, part of the same `--opt`, with `--no-inline` turning just that off); Phase 4a
-> (constant folding / algebraic simplification / power-of-two multiplication turned into a shift) **is implemented** (`compiler/opt.zcr`,
-> part of the same `--opt`); Phase 4b (LICM, lifting pure Binop only) **is implemented**
-> (`compiler/licm.zcr`, part of the same `--opt`, with `--no-licm` turning just that off); Phase 4c
-> (address induction) **is implemented** (`compiler/ind.zcr`, part of the same `--opt`, with `--no-ind` turning just that off);
-> Phase 4d (function-level + intra-function dead code elimination) **is implemented** (`compiler/dce.zcr`, `--no-dce` turning just that off).
+> with `--no-regalloc` turning just that off). Inlining of single-basic-block leaf functions **is implemented**
+> (`compiler/inline.zcr`, part of the same `--opt`, with `--no-inline` turning just that off); constant folding / algebraic simplification / power-of-two multiplication turned into a shift **is implemented** (`compiler/opt.zcr`,
+> part of the same `--opt`); LICM, lifting pure Binop only, **is implemented**
+> (`compiler/licm.zcr`, part of the same `--opt`, with `--no-licm` turning just that off); address induction **is implemented**
+> (`compiler/ind.zcr`, part of the same `--opt`, with `--no-ind` turning just that off);
+> function-level + intra-function dead code elimination **is implemented** (`compiler/dce.zcr`, `--no-dce` turning just that off).
 > The matching register allocation now **picks the spill candidates by loop weight** (`compiler/regalloc.zcr`).
-> Date: 2026-12-12 (Phase 2a/2b, 3, 4a, 4b, 4c, 4d landed on 2026-12-13)
+> Date: 2026-12-12 (register allocation, inlining, constant folding, LICM, address induction and DCE landed on 2026-12-13)
 > Scope: which layer the optimizations live in, in what order they are done, and what the first increment is.
 > Prototype: `experiments/opt_proto/` (implemented in zincar, see §7).
 
@@ -48,16 +47,16 @@ pass for differential investigation; optimized JIT uses it as well.
 3. The frontend keeps its current "translate literally, do not rewrite" (`spec/v0.md` §5).
    `--emit=ir` still prints the literal frontend translation by default; only with `--opt` does it print/compile the result of the passes.
 
-**The first increment (Phase 1a, implemented)**: intra-block constant propagation + dead `Const`/`Copy` removal,
+**The first increment (intra-block constant propagation + dead-code elimination, implemented)**: intra-block constant propagation + dead `Const`/`Copy` removal,
 enabled explicitly by `--opt`, with the default path byte-identical. The prototype measured the `matrix` median about 6% faster
 (§7), with the other 7 cases within ±3.3%. It does not touch register allocation and does no inlining.
 The implementation lives in `compiler/opt.zcr`, called by `compiler/main.zcr` after `cc_front` when `--opt` is given;
 the current baseline of the default arm64 three-generation hash is `670eb727910c29ca…`, and under `--opt` there is a separate baseline
-(the `--opt` self-host hash `01af2836…`, which includes the register allocation, inlining, folding, LICM and address induction of Phase 2b/3/4a/4b/4c).
+(the `--opt` self-host hash `01af2836…`, which includes register allocation, inlining, constant folding, LICM and address induction).
 
 **The biggest risk**: turning the optimization on by default moves the goldens, the assembly, the three-generation hash and the semantics
 of `--emit=ir` at the same time, and afterwards it is hard to tell an "optimization bug" from an "expected change". So it is first
-made an explicit switch, off by default; once Phase 3/4 are stable, do one deliberate rebaseline and write "on by default" into the edition change.
+made an explicit switch, off by default; once inlining and the loop passes are stable, do one deliberate rebaseline and write "on by default" into the edition change.
 
 ---
 
@@ -88,10 +87,10 @@ How to read it:
 - **Furthest from -O2 are calls (10.6×), list (6.9×) and strscan (3.7×)**.
   After subtracting the common startup base of about 1.9 ms, the pure-compute gap of `calls` is about 18×.
 
-> **The latest snapshot** (2026-12-13, Phase 4c + spill cost) is in
+> **The latest snapshot** (2026-12-13, address induction + spill cost) is in
 > [`experiments/bench/RESULTS-ind-2026-12-13.txt`](../experiments/bench/RESULTS-ind-2026-12-13.txt):
 > `matrix` opt/def **−54.3%**, opt/O2 **0.94** (already faster than clang -O2); `list`
-> −60.4%, `calls` −46.7%, `strscan` −39.2%. The table above is the baseline from before Phase 0/1a and is
+> −60.4%, `calls` −46.7%, `strscan` −39.2%. The table above is the baseline from before the IR optimization passes and is
 > kept as a historical reference.
 
 ### 1.2 What exactly is missing
@@ -161,7 +160,7 @@ The IR passes do the machine-independent semantic rewrites; the backend does the
 | **Determinism/golden/hash** | no change when off; IR/asm/hash change when on | no change when off; asm/hash change when on, the IR golden does not | both change only under `--opt`; the default path stays byte-identical |
 | **Self-hosting (the seed ladder)** | the passes are written in zincar; guard against artifacts exceeding `VAL_MAX`/`IR_TEXT_MAX` | the backend compiles itself, so a regalloc bug is copied into the next generation | the passes self-host per stage; the backend regalloc still needs an A/B against the old zincar1 |
 | **Implementation cost** | one, machine-independent; but the IR analysis has to be written by hand | two backends, many ABI details | the largest total, but each layer only does what belongs to it |
-| **Main beneficiaries** | arith/matrix/strscan (algebra, addresses, loops); calls relies on the Phase 3 inlining | every loop: list, strscan, matrix; the argument moves of calls | all of them, distributed by stage |
+| **Main beneficiaries** | arith/matrix/strscan (algebra, addresses, loops); calls relies on inlining | every loop: list, strscan, matrix; the argument moves of calls | all of them, distributed by stage |
 | **Main risk** | silently changing semantics; wrong non-SSA analysis | register/calling-convention bugs with no IR-level oracle | both have to be maintained; the boundary is easy to blur |
 
 **Conclusion**: choose C. This is not a "do a bit of both" compromise but a **division of labor by the nature of the problem**:
@@ -189,40 +188,40 @@ Every stage keeps the default path "byte-identical without `--opt`" until a deli
 
 | Stage | What changes | What stays the same | Main beneficiaries | Acceptance (8 cases + full suite + hash) |
 |---|---|---|---|---|
-| **Phase 1a** intra-block constant propagation + DCE (**implemented**) | add `compiler/opt.zcr`; add `--opt` to `compiler/main.zcr`; an intra-block state table; dead `Const`/`Copy` removal | the literal frontend translation; the 13 IR instructions; the default IR/asm/hash; the interpreter | matrix (prototype −6.1%); the basic setup | the default path is all green and the hash does not change; the stdout/exit code of the 8 cases matches after `--opt`; the matrix median ≥5%; the others ≤5% slower; the opt IR round-trips; the `--opt` three-generation hash converges |
-| **Phase 2a** (**implemented**) direct-operand emission for leaf functions | add `compiler/regalloc.zcr` (CFG + liveness + linear scanning); the `am_inst_rg` of `backend_arm64.zcr` uses the 8 caller-saved registers (x8, x10–x16, x9 scratch); only leaf functions without call/syscall | the IR bytes; the ABI/assembler; non-leaf functions stay byte-identical | the hot loops of list, strscan, matrix (stack accesses 19→0 / 36→0 / 15→2; wall +59%/+38%/+28%) | the default path is all green and the hash does not change; `--opt --no-regalloc` equals the old `--opt`; `tests/regalloc.sh`; the opt self-host hash `50e631a9… (at Phase 2a)` |
-| **Phase 2b** (**implemented**) non-leaf functions + callee-saved pool | the dual pool of `compiler/regalloc.zcr`: 8 caller-saved for leaf functions, 9 callee-saved (`x19..x27`) + 8 caller-saved for non-leaf functions; only ranges crossing a `Call`/`Syscall` are forced into callee-saved. `backend_arm64.zcr` emits Call/Syscall/Ret, saving and restoring the callee-saved registers actually used with the existing `stur/ldur`, without changing the assembler | the IR bytes, the default path and the goldens; the ABI/assembler are unchanged | the hot loops of arith/branch/calls → 0 stack accesses; wall arith −32.7%, branch −14.9%, calls −19.4%; list/matrix/strscan (leaf functions) unchanged; bits/fib improve only slightly (call/latency bound, a known shortfall) | the default path is all green and the hash does not change; `--opt --no-regalloc` equals the old `--opt`; the behavior of the 8 cases matches; an A/B against the old `zincar1`; `tests/regalloc.sh`; the opt self-host hash `659bb9e1…` |
-| **Phase 3** (**implemented**) inlining small functions | add `compiler/inline.zcr`: only inline a single basic block, leaf (no Call/Syscall/Alloca), with a single trailing Ret; the callee parameters are replaced directly by the call arguments, the tN are shifted into a new number range of the caller, and the return value is one Copy; the `--no-inline` debug switch. Budget: callee ≤24 instructions, ≤160 new per caller, ≤2048 per module, checking `VAL_MAX`/`TMP_MAX` | no new IR instruction; the literal frontend translation; the default path; byte-identical without `--opt` | calls, bits | calls opt/def **−51.8%**, opt/O2 7.78×→**5.90×**; bits −23.1%; the IR of the other 6 cases is the same as with `--no-inline` (calls 34→27, bits 30→29 calls); the behavior of the 8 cases matches; the full suite + `tests/inline.sh` |
-| **Phase 4a** (**implemented**) constant folding + algebraic simplification + powers of two | the `opt_binop` of `compiler/opt.zcr`: folding two immediates of `+ - * & \| ^`; identity/zero elements (x+0, x*1, x*0, x&0, x&-1, x\|0, x^0, x<<0…); `x * 2^k -> x << k` (k=1..62) | no new IR instruction; the literal frontend translation; the default path; the folding of division/modulo/shift is left for later | matrix, arith | matrix opt/def −37.2%, opt/O2 1.29×; arith 1.40×; the behavior of the 8 cases matches; the full suite |
-| **Phase 4b** (**implemented**) LICM | `compiler/licm.zcr`: back edge → loop range; only pure Binop is lifted (no `/` `%`); an operand may not be defined in the loop body and the dst may not be "read before written" inside the loop; recognize the `jmp/br` preheader; a budget of 256 per function | no new IR instruction; the literal frontend translation; the default path; byte-identical without `--opt` | matrix | the matrix inner loop has 1–2 fewer static instructions (L7 18→17, L9 one fewer); at the current load the wall clock stays within noise; the full suite + `tests/licm.sh` |
-| **Phase 4c** (**implemented**) address induction | add `compiler/ind.zcr`: an affine analysis of `base + (i*N+k)*W` (the coefficient must be a constant and one side of the multiply/shift must be a constant); the chain is moved to the preheader and the loop tail does `p += W*step`; the address update is inserted **before** the induction variable update, otherwise the next scan would take the address update for the induction variable. The `--no-ind` debug switch. Only the addresses move, the load/store values are untouched | no new IR instruction; the literal frontend translation; the default path; byte-identical without `--opt` | matrix, bits | matrix opt/def **−22.8%** (11.9 vs 15.3 ms); bits +3.1%; strscan −1.0% (noise); the others ≤1%; the behavior of the 8 cases matches; the full suite + `tests/ind.sh` |
-| **Phase 4c companion** (**implemented**) spill cost | `compiler/regalloc.zcr`: the back-edge difference array computes the loop depth, the weight = 16^depth; the spill candidates are chosen by **weighted use count** (ties break toward the one ending later), and the parameters pN also take part in the candidates | only the home choice changes, not the IR/ABI; `--no-regalloc` falls back to the old emitter | the matrix inner loop (the addresses/accumulator are no longer pushed onto the stack) | without this, address induction nets 0 on matrix: the address chain turns into stack traffic and the accumulator is still spilled. `tests/regalloc.sh` relaxed the total spill count (cold values/parameters may spill), and the hot loop effect is pinned by the bench |
-| **Phase 4d** (**implemented**) function-level + intra-function DCE | add `compiler/dce.zcr`: reachability from `main` along `Call`; delete the unreachable function records and relink the `fns` chain; for the reachable functions also delete the dead temporaries that are **purely defined and unused in the whole function** (at most 8 rounds to collect the dead chains); finally delete the unused data symbols by the `Global` references of the reachable functions; `--no-dce` turns off both layers at once | no new IR instruction; the default path; byte-identical without `--opt` | the compiler itself and every small program that does `include "$RT"` (functions + strings/globals) | the compiler with `--opt`: 571→484 functions; the `--opt` assembly 1,459,373→**1,300,247 B** (−10.9%); the full `--opt` binary 295,668→**262,836** (−11.1%, including the later global-variable and LLVM backend code); 12 of the 19 `$RT` functions of hello are deleted; the full suite + `tests/dce.sh` (including loop back edges) |
-| **Phase 5** (optional, not implemented) aliasing/escape, popcount | needs type/escape information or pattern matching | the same | the struct fields of list; the popcount of bits | evaluated on its own; if the gain/complexity ratio does not meet the bar, it is not done |
+| **Intra-block constant propagation + DCE** (**implemented**) | add `compiler/opt.zcr`; add `--opt` to `compiler/main.zcr`; an intra-block state table; dead `Const`/`Copy` removal | the literal frontend translation; the 13 IR instructions; the default IR/asm/hash; the interpreter | matrix (prototype −6.1%); the basic setup | the default path is all green and the hash does not change; the stdout/exit code of the 8 cases matches after `--opt`; the matrix median ≥5%; the others ≤5% slower; the opt IR round-trips; the `--opt` three-generation hash converges |
+| **Leaf-function register allocation** (**implemented**): direct-operand emission | add `compiler/regalloc.zcr` (CFG + liveness + linear scanning); the `am_inst_rg` of `backend_arm64.zcr` uses the 8 caller-saved registers (x8, x10–x16, x9 scratch); only leaf functions without call/syscall | the IR bytes; the ABI/assembler; non-leaf functions stay byte-identical | the hot loops of list, strscan, matrix (stack accesses 19→0 / 36→0 / 15→2; wall +59%/+38%/+28%) | the default path is all green and the hash does not change; `--opt --no-regalloc` equals the old `--opt`; `tests/regalloc.sh`; the opt self-host hash `50e631a9…` (at leaf-function allocation) |
+| **Non-leaf register allocation** (**implemented**): callee-saved pool | the dual pool of `compiler/regalloc.zcr`: 8 caller-saved for leaf functions, 9 callee-saved (`x19..x27`) + 8 caller-saved for non-leaf functions; only ranges crossing a `Call`/`Syscall` are forced into callee-saved. `backend_arm64.zcr` emits Call/Syscall/Ret, saving and restoring the callee-saved registers actually used with the existing `stur/ldur`, without changing the assembler | the IR bytes, the default path and the goldens; the ABI/assembler are unchanged | the hot loops of arith/branch/calls → 0 stack accesses; wall arith −32.7%, branch −14.9%, calls −19.4%; list/matrix/strscan (leaf functions) unchanged; bits/fib improve only slightly (call/latency bound, a known shortfall) | the default path is all green and the hash does not change; `--opt --no-regalloc` equals the old `--opt`; the behavior of the 8 cases matches; an A/B against the old `zincar1`; `tests/regalloc.sh`; the opt self-host hash `659bb9e1…` |
+| **Inlining small functions** (**implemented**) | add `compiler/inline.zcr`: only inline a single basic block, leaf (no Call/Syscall/Alloca), with a single trailing Ret; the callee parameters are replaced directly by the call arguments, the tN are shifted into a new number range of the caller, and the return value is one Copy; the `--no-inline` debug switch. Budget: callee ≤24 instructions, ≤160 new per caller, ≤2048 per module, checking `VAL_MAX`/`TMP_MAX` | no new IR instruction; the literal frontend translation; the default path; byte-identical without `--opt` | calls, bits | calls opt/def **−51.8%**, opt/O2 7.78×→**5.90×**; bits −23.1%; the IR of the other 6 cases is the same as with `--no-inline` (calls 34→27, bits 30→29 calls); the behavior of the 8 cases matches; the full suite + `tests/inline.sh` |
+| **Constant folding + algebraic simplification + powers of two** (**implemented**) | the `opt_binop` of `compiler/opt.zcr`: folding two immediates of `+ - * & \| ^`; identity/zero elements (x+0, x*1, x*0, x&0, x&-1, x\|0, x^0, x<<0…); `x * 2^k -> x << k` (k=1..62) | no new IR instruction; the literal frontend translation; the default path; the folding of division/modulo/shift is left for later | matrix, arith | matrix opt/def −37.2%, opt/O2 1.29×; arith 1.40×; the behavior of the 8 cases matches; the full suite |
+| **LICM** (**implemented**) | `compiler/licm.zcr`: back edge → loop range; only pure Binop is lifted (no `/` `%`); an operand may not be defined in the loop body and the dst may not be "read before written" inside the loop; recognize the `jmp/br` preheader; a budget of 256 per function | no new IR instruction; the literal frontend translation; the default path; byte-identical without `--opt` | matrix | the matrix inner loop has 1–2 fewer static instructions (L7 18→17, L9 one fewer); at the current load the wall clock stays within noise; the full suite + `tests/licm.sh` |
+| **Address induction** (**implemented**) | add `compiler/ind.zcr`: an affine analysis of `base + (i*N+k)*W` (the coefficient must be a constant and one side of the multiply/shift must be a constant); the chain is moved to the preheader and the loop tail does `p += W*step`; the address update is inserted **before** the induction variable update, otherwise the next scan would take the address update for the induction variable. The `--no-ind` debug switch. Only the addresses move, the load/store values are untouched | no new IR instruction; the literal frontend translation; the default path; byte-identical without `--opt` | matrix, bits | matrix opt/def **−22.8%** (11.9 vs 15.3 ms); bits +3.1%; strscan −1.0% (noise); the others ≤1%; the behavior of the 8 cases matches; the full suite + `tests/ind.sh` |
+| **Spill cost companion to address induction** (**implemented**) | `compiler/regalloc.zcr`: the back-edge difference array computes the loop depth, the weight = 16^depth; the spill candidates are chosen by **weighted use count** (ties break toward the one ending later), and the parameters pN also take part in the candidates | only the home choice changes, not the IR/ABI; `--no-regalloc` falls back to the old emitter | the matrix inner loop (the addresses/accumulator are no longer pushed onto the stack) | without this, address induction nets 0 on matrix: the address chain turns into stack traffic and the accumulator is still spilled. `tests/regalloc.sh` relaxed the total spill count (cold values/parameters may spill), and the hot loop effect is pinned by the bench |
+| **Function-level + intra-function DCE** (**implemented**) | add `compiler/dce.zcr`: reachability from `main` along `Call`; delete the unreachable function records and relink the `fns` chain; for the reachable functions also delete the dead temporaries that are **purely defined and unused in the whole function** (at most 8 rounds to collect the dead chains); finally delete the unused data symbols by the `Global` references of the reachable functions; `--no-dce` turns off both layers at once | no new IR instruction; the default path; byte-identical without `--opt` | the compiler itself and every small program that does `include "$RT"` (functions + strings/globals) | the compiler with `--opt`: 571→484 functions; the `--opt` assembly 1,459,373→**1,300,247 B** (−10.9%); the full `--opt` binary 295,668→**262,836** (−11.1%, including the later global-variable and LLVM backend code); 12 of the 19 `$RT` functions of hello are deleted; the full suite + `tests/dce.sh` (including loop back edges) |
+| **Aliasing/escape and popcount** (optional, not implemented) | needs type/escape information or pattern matching | the same | the struct fields of list; the popcount of bits | evaluated on its own; if the gain/complexity ratio does not meet the bar, it is not done |
 
-**The release toolchain (the two-stage build of `bin/zincar`)**: `seed → BASE (default) → C1 / ASM`,
-where C1 uses the full `--opt`, and ASM is compiled by seed1 with `--opt` and written out by seed-as. C1 is 262,836 B (−11.1%), ASM is 82,260 B (−17%).
-C1 had previously fallen back to `--no-regalloc`, because the behavior changes when regalloc compiles the regalloc pass
+**The release toolchain (the two-stage build of `bin/zincar`)**: the seed builds the base compiler (`zincar1.base`), which builds the optimized compiler (`zincar1`) and the optimized assembler (`zincar-as`),
+where the optimized compiler uses the full `--opt`, and the optimized assembler is compiled by `seed1` with `--opt` and written out by `seed-as`. The optimized compiler is 262,836 B (−11.1%), the optimized assembler is 82,260 B (−17%).
+The optimized compiler had previously fallen back to `--no-regalloc`, because the behavior changes when register allocation compiles the register-allocation pass
 itself; the root cause was that the block-level use/def of `ra_scan` did def before use and dropped the read-modify-write
 of `t = t + x`. After switching to use before def, the probe gives `spill=4/4` and the matrix artifact is
 byte-identical to the default compiler. The regression is in [`regalloc.md` §0.4](regalloc.md) and
 `tests/regalloc.sh [4b/6]`.
 
-### 3.1 The "do not" of each phase
+### 3.1 The "do not" of each pass
 
-- Do not do the Phase 1 constant folding "on the fly" in the frontend. Then `--emit=ir` is no longer a literal translation,
+- Do not do the constant folding "on the fly" in the frontend. Then `--emit=ir` is no longer a literal translation,
   and the goldens of `spec/v0.md` §5 and `tests/codegen.sh` lose their meaning.
 - Do not add a 14th instruction to the IR to represent registers or phi. Registers are a backend resource;
   phi should exist only as an internal structure of a pass and must not enter the text IR (`ir/README.md` §6 says explicitly
   that it is not SSA now, and that a mechanical conversion comes when there really is an optimizer).
-- Do not make `--opt` on by default until Phase 3/4 are stable and one deliberate
+- Do not make `--opt` on by default until inlining and the loop passes are stable and one deliberate
   golden/hash rebaseline is done.
 - Do not let the passes emit text that their own IR reader cannot read back (for example putting an immediate into the base of
   `load[...]` or the condition of `br` -- the current parser rejects that, see §5.2).
 
 ---
 
-## 4. The first increment: the exact definition of Phase 1a (implemented)
+## 4. The first increment: the exact definition of intra-block constant propagation + DCE (implemented)
 
 > Implementation: `compiler/opt.zcr`; the entry is after `cc_front` and before printing/the backend in `compiler/main.zcr`,
 > and it is called only with `--opt`. Off by default, with the default IR/asm byte-identical to the old path
@@ -307,7 +306,7 @@ fails, treat it as a semantic bug and do not merge.
   hashes are all preserved. This is the most important item -- the optimization must not replace every historical baseline at once.
 - The optimization path gets its own structural/inline checks and a recorded opt three-generation hash,
   separate from the default checks, so that "one optimization bug" is never silently written into a baseline.
-- The three-generation hash proves only **determinism**, not that the optimization is correct (`ARCHITECTURE.md` M6).
+- The three-generation hash proves only **determinism**, not that the optimization is correct (`ARCHITECTURE.md` Trust Anchor).
   Turning the optimization on necessarily changes the hash; the new hash is just a new baseline, not "cleaner".
   Correctness still rests on `ir/interp.py`, an A/B against the old zincar1 and hand-computed expectations.
 
@@ -342,15 +341,15 @@ fails, treat it as a semantic bug and do not merge.
 - If SSA is added later, keep it only as an internal representation of a pass and lower it back to `tN` at the end; do not write `phi` into
   the text IR (`ir/README.md` §6).
 - The IR has no types and a pointer can point at any memory; without aliasing information a `load` cannot be lifted out of a loop
-  and a `store` cannot be reordered. The Phase 2 register promotion only promotes scalars that are "already loaded into a temporary",
-  and it leaves the memory accesses alone; promoting a struct field waits for the Phase 5 escape/aliasing information.
+  and a `store` cannot be reordered. Register allocation only promotes scalars that are "already loaded into a temporary",
+  and it leaves the memory accesses alone; promoting a struct field waits for the escape/aliasing information planned for the optional aliasing/escape pass.
 
 ### 5.5 Self-hosting and capacity
 
 - A pass must work within `VAL_MAX` / the temporary limit / `IR_TEXT_MAX`; beyond that it gives up that
   rewrite instead of failing the compile. The "best effort" semantics of the optimizer is important: it must not narrow
   "the language subset that compiles".
-- Inlining (Phase 3) is the easiest to blow up the temporaries and the IR text; it must set an inlining budget (for example at most N
+- Inlining is the easiest to blow up the temporaries and the IR text; it must set an inlining budget (for example at most N
   instructions added per function, inlining only single-basic-block leaves) and skip when the budget is exceeded.
 - With the optimization off by default, `seed/` and the Python side are completely unaffected; the optimization only lives in the active `compiler/`.
   When it is turned on by default, a `seed/` rebaseline must be done first, otherwise the reset capability falls back to an older
@@ -374,7 +373,7 @@ a more complex pass just to smooth out a 1% fluctuation of some case.
 - the bench report gives both a "default" column and a "`--opt`" column, so that the optimization gain is not taken for the current compiler's
   default behavior.
 
-**Later** (once Phase 2/3 are stable):
+**Later** (once register allocation and inlining are stable):
 
 - Do one deliberate edition/rebaseline: write "on by default" into the spec change, update the test expectations
   and record the new three-generation hash;
@@ -444,15 +443,15 @@ This kind of error is exactly why `ir/interp.py` + a machine A/B must exist toge
 
 1. The final spelling of `--opt`: `--opt` (affecting asm and `--emit=ir`) or a separate
    `--emit=ir-opt`? This document is written with the former, for one fewer flag.
-2. ~~Start Phase 2 register allocation from "intra-block stack-slot promotion", or go straight to linear scanning?~~
-   **Decided**: go straight to linear scanning (Phase 2a leaf functions + Phase 2b all functions).
-3. ~~The inlining budget of Phase 3 (the number of instructions added per function, the maximum function body size) must be measured from a real
+2. ~~Start register allocation from "intra-block stack-slot promotion", or go straight to linear scanning?~~
+   **Decided**: go straight to linear scanning (leaf-function allocation first, then all functions).
+3. ~~The inlining budget (the number of instructions added per function, the maximum function body size) must be measured from a real
    self-compilation input of `compiler/main.zcr`, not picked as a number.~~
    **Decided**: callee ≤24 instructions, ≤160 added per caller, ≤2048 for the whole module;
    also check `VAL_MAX` (8192) and `TMP_MAX`. The self-compilation of `compiler/main.zcr --opt` passes.
 4. ~~Whether a `--no-regalloc` debug switch is needed, and in which test it is pinned down.~~
-   **Decided**: `--no-regalloc` lives in `tests/regalloc.sh`; Phase 3 adds
+   **Decided**: `--no-regalloc` lives in `tests/regalloc.sh`; inlining adds
    `--no-inline`, pinned down in `tests/inline.sh`.
 5. When to turn it on by default: calls has dropped from 7.78× to about 5.2× (against clang -O2), matrix 1.29×
-   and arith 1.40×, but is still not close; re-evaluate the edition/rebaseline at Phase 4b.
+   and arith 1.40×, but is still not close; re-evaluate the edition/rebaseline after LICM.
    Before that, `--opt` is only for experiments and the bench.

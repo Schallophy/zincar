@@ -4,7 +4,7 @@
 > targets (macos-aarch64, macos-x86_64, linux-x86_64) have a writable data section.
 > The assembler **splits the section only when the input contains a `.gN` global symbol**;
 > artifacts without global variables stay byte-for-byte identical to the old layout, so the
-> self-hosting chain needs no rebaseline. Evidence: `tests/global.sh` (S16), `experiments/global_var.zcr`,
+> self-hosting chain needs no rebaseline. Evidence: `tests/global.sh`, `experiments/global_var.zcr`,
 > section 5 of this document. This document keeps the route comparison and the implementation details; "what had to be solved before merging" is updated to the actual results.
 
 ## 0. Conclusion
@@ -33,7 +33,7 @@
 | Mach-O only has `__PAGEZERO`/`__TEXT`/`__LINKEDIT` | `compiler/as.zcr`, `compiler/as_arm64.zcr` | Writable data requires a new section |
 | arm64 artifacts are PIE (dyld + `LC_MAIN`), ad-hoc signed | `as_arm64.zcr:ARM_FLAGS`, `arm_sig` | Fixed absolute addresses break under slide; the signature must cover the data |
 | The syscalls are a closed set of five | `spec/v0.md §3.11` | No `mmap`/`mprotect` trick to conjure up a writable page |
-| The Python side is frozen and only compiles `seed/` | `ARCHITECTURE.md §2 M6` | New syntax only travels the syntax ladder; but a change in the assembler's **output format** hits the baselines |
+| The Python side is frozen and only compiles `seed/` | `ARCHITECTURE.md §2 Trust Anchor` | New syntax only travels the syntax ladder; but a change in the assembler's **output format** hits the baselines |
 
 ## 2. Three routes
 
@@ -217,8 +217,8 @@ a Linux ELF); without global variables it is still a single section, byte for by
 
 ### 6.3 Self-hosting/baselines (resolved, no rebaseline)
 
-The first prototype split sections unconditionally, which made stage1 (old `seed-as`) differ from
-stage2/3 (new `zincar-as`). The final implementation instead **picks the layout based on the input**:
+The first prototype split sections unconditionally, which made the first generation (built by the old `seed-as`) differ from
+the second and third generations (built by the new `zincar-as`). The final implementation instead **picks the layout based on the input**:
 
 - The assembler scans the input for `.gN:` labels; without them it takes the old layout entirely;
 - The compiler itself and the existing test programs have no global variables, so the three sha256 values stay equal;
@@ -290,7 +290,7 @@ and the diff was reviewed: only a new AST kind, new constants and shifted line n
 1. **The direction is A**, without introducing a reserved register.
 2. **Merge the frontend + arm64 + x86-64 Mach-O + ELF together**; the assembler splits sections
    conditionally on the `.gN` label, old artifacts keep their bytes, and no seed rebaseline is needed.
-3. `tests/global.sh` is wired into `test.sh` (S16); the platform guard became "run it where it can run,
+3. `tests/global.sh` is wired into `test.sh`; the platform guard became "run it where it can run,
    structurally check ELF on macOS".
 4. **rodata/`__BSS` are done**: arm64 strings go into the read-only text, zero-valued globals use BSS;
    ELF data writes only the real bytes, all-zero means `p_filesz=0`; on x86-64 Mach-O / ELF the strings

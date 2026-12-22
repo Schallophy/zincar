@@ -20,7 +20,7 @@ from irparse import I, T, parse_file
 from regalloc import analyze, build_cfg, loop_blocks, uses
 
 POOLS = {
-    "callee": [f"x{i}" for i in range(19, 29)],       # full Phase 2 (10)
+    "callee": [f"x{i}" for i in range(19, 29)],       # full-function allocation (10)
     "caller": ["x8", "x10", "x11", "x12", "x13", "x14", "x15", "x16"],  # leaf increment (8)
 }
 

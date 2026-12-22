@@ -302,7 +302,7 @@ The three types coexist, each covering a section without replacing the others:
 `*T` is still explicitly unchecked. A slice is an addition, not a replacement. So the `seed/` snapshots and the old `zincar1`
 can still compile the old sources.
 
-The order (consistent with `spec/s5.md` §4 and `seed/README.md`):
+The order (consistent with `spec/json-language-features.md` §4 and `seed/README.md`):
 
 1. Implement `[]T`, slices and
    `len`/`ptr` with the **old syntax** in `compiler/parser.zcr` / `compiler/codegen.zcr`; `compiler/` itself does not write `[]T`;
@@ -312,7 +312,7 @@ The order (consistent with `spec/s5.md` §4 and `seed/README.md`):
 4. Rewrite `experiments/json_safe.zcr` with the new syntax (the goal: `st.n`, `wl` and `cap` disappear from
    the parameter list and the struct; the `w[k]` of `byte_at`/`match_word` becomes `s[i]`), with
    byte-identical output to `json.zcr`;
-5. Re-baseline the stable `compiler/*.zcr` into `seed/` (once at the end of each tier, see `s5.md`).
+5. Re-baseline the stable `compiler/*.zcr` into `seed/` (once at the end of each tier, see `json-language-features.md`).
 
 The key to **avoiding a second language** is: no change to the semantics of `*T`/`[N]T`, no new backend, no new
 IR instruction -- `[]T` is just one type in the same grammar. The Python side does not follow, and does not

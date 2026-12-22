@@ -35,7 +35,7 @@ So they must be structurally blocked **the first time they appear**, not cleaned
 
 ## 2. Six mechanisms
 
-### M1 Narrow Waist
+### Narrow Waist
 
 > Only very few places in the system are allowed to "have to stay stable"; everything else is replaceable. The narrower the waist, the more can be replaced.
 
@@ -73,7 +73,7 @@ close / exit` — five names; `sys_open` takes only two arguments, so there is n
 "One more name" is not convenience; it is one more path for a program to change the host directly, bypassing the compiler. The admission rules for
 adding names are in `spec/v0.md §3.11`, and `tests/syscalls.zcr` keeps the spec and the five tables from diverging.
 
-### M2 The two-implementation law
+### Two-Implementation Law
 
 > **Any boundary with only one implementation is not a boundary.**
 
@@ -85,8 +85,8 @@ An interface with a single implementation always privatises, because nobody obje
 > historical comparison table: it proves the interfaces were once enough, but **it is no longer the acceptance criterion for current zincar**.
 >
 > The second implementation after the freeze is: **the old `zincar1` binary**, **the frozen `ir/interp.py`**,
-> **golden expected output**. zincar may diverge from Python; new optimisations change zincar only. See M6's
-> trust anchor update.
+> **golden expected output**. zincar may diverge from Python; new optimisations change zincar only. See the Trust Anchor's
+> update below.
 
 Landing table (pre-freeze):
 
@@ -106,7 +106,7 @@ Landing table (pre-freeze):
 | syscall allowlist | `SYS_NAMES` in `ir/model.py` + the implementation table in `ir/interp.py` | `sys_ok` in `compiler/ir.zcr` | closed set: anything outside the five names is rejected alike, with byte-identical diagnostics (`tests/syscalls.zcr`) |
 | syscall numbers | `SYS_NUM` in `cc/back/x86_64.py` | `sys_num` in `compiler/backend.zcr` | one table for name→number on both sides; a new platform changes only these two, the layers above stay put |
 | assembler | `asm0/zincaras.py` (Python) | `compiler/as.zcr` (written in zincar) | the same `.cas` gives a byte-identical ELF; the bootstrap chain no longer depends on Python |
-| output format | ELF | Mach-O / PE in S8 | the output layer is replaceable |
+| output format | ELF | Mach-O / PE via the target port | the output layer is replaceable |
 
 **The IR interpreter is the cheapest second implementation, and it is itself a debugger.**
 For the same IR: interpreter right, assembly backend wrong → the bug is in the backend. Without it you can only guess with printf.
@@ -121,14 +121,14 @@ It has already caught three real divergences, and none of them was "someone wrot
 
 That is the real payoff of the two-implementation law: **it does not stop you making mistakes, it forces you to write the vague parts down.**
 
-### M3 Contract tests use the CLI only
+### CLI-Only Contract Tests
 
 > No file under `tests/` **may import a project module**; it may only exec binaries or run command lines.
 
 Consequence: when any layer is rewritten, not one line of the test suite changes.
 That is the only source of the feeling "rewriting is safe" — feelings need structure, not courage.
 
-### M4 Automated dependency direction
+### Automated Dependency Direction
 
 `layers.toml` declares the allowed dependencies, and `tools/archcheck.zcr` runs before commit.
 
@@ -143,7 +143,7 @@ The tool self-checks too: ten samples pin both sides of the criterion (what must
 Otherwise a checker that always returns 0 becomes a new trust problem — worse than no check,
 because it makes people think someone is watching.
 
-### M5 Deletion test
+### Deletion Test
 
 At the end of every stage ask:
 
@@ -154,7 +154,7 @@ At the end of every stage ask:
 
 Still alive after deletion = a real boundary; dead after deletion = this is the core, move it with extra care.
 
-### M6 Trust Anchor
+### Trust Anchor
 
 > **The bootstrap chain does not create trust, it only passes it on.** Every link only guarantees "faithful translation", not "translated correctly". So one link must be off the chain.
 
@@ -231,7 +231,7 @@ Then **delete that block completely** from the source (`grep` is 0) and build th
 
 Conclusion: **"the source is clean" does not mean "recompiling gives a clean binary"; a stable hash only means it stops changing from the second generation on.** Only going off-chain clears it. This is the local form of Thompson's "Reflections on Trusting Trust", not a theoretical exercise.
 
-The same boundary limits M2 as well: two implementations can find **divergence**, not **errors in the consensus**. If the Python and zincar versions give the same wrong answer for the same input, every comparison is green. The injection above was caught by `driver.zcr` only because it activated on the zincar side alone (`bd1 ≠ bd2`); adding it on both sides would be all green.
+The same boundary limits the Two-Implementation Law as well: two implementations can find **divergence**, not **errors in the consensus**. If the Python and zincar versions give the same wrong answer for the same input, every comparison is green. The injection above was caught by `driver.zcr` only because it activated on the zincar side alone (`bd1 ≠ bd2`); adding it on both sides would be all green.
 
 So trust is layered; the lower you go the cheaper and weaker it gets, and all three layers are needed:
 
@@ -240,7 +240,7 @@ hand-calculated expected values / IR interpreter   the only thing that finds "bo
        ↑
 old zincar1 / golden / pre-freeze two implementations   can find divergence
        ↑
-three identical hashes (S4)         can only find "instability"
+three identical hashes (bootstrap chain)   can only find "instability"
 ```
 
 **Operational discipline (2026-12 freeze version)**: for any change to `compiler/codegen.zcr`,
@@ -288,13 +288,13 @@ Code within an edition always compiles; to change edition, run `zincar migrate`.
 ## 5. Pre-commit checks
 
 ```sh
-./bin/zincar run --native tools/archcheck.zcr --raw -- layers.toml $(find cc ir limits asm0 tests -name '*.py')  # M4: dependency direction
+./bin/zincar run --native tools/archcheck.zcr --raw -- layers.toml $(find cc ir limits asm0 tests -name '*.py')  # Automated Dependency Direction
 ./bin/zincar test             # contract tests (pre-freeze two-implementation items are handled as history/seed items)
 ```
 
 No pass, no merge, no exceptions.
 
-M6's check comes in two forms:
+The Trust Anchor check comes in two forms:
 
 - **after the freeze (current)**: build the current `compiler/` with the previous generation `zincar1`, then compare behaviour
   against the old compiler/IR interpreter for the same input; finally run the three-generation hash. The hash only verifies determinism and cannot be a merge criterion on its own.
@@ -319,8 +319,8 @@ zincar/            repository root (the compiler sources are in compiler/)
     front/       lex → parse → AST → lower to IR
     back/        IR → .cas (can be several, each backend independent)
   asm0/          frozen Python assembler: only used for seed/
-  seed/          frozen bootstrap snapshot: Python only builds here (S10 / frozen 2026-12)
-  compiler/          the self-hosted implementation (from S3; limits.zcr is the only source of all capacity limits)
+  seed/          frozen bootstrap snapshot: Python only builds here (seed freeze / frozen 2026-12)
+  compiler/          the self-hosted implementation (limits.zcr is the only source of all capacity limits)
   bin/           build entry (30 lines of shell: start processes, connect pipes, rename — not part of the compiler)
   tests/        contract tests (CLI only)
   bench/        performance baselines (record numbers, prevent unconscious regression)
@@ -336,18 +336,18 @@ When code and spec conflict, change the code, not the spec — unless an edition
 
 **The order cannot be reversed.** Each step assumes the previous one holds; skipping a step means "on the new platform you cannot tell whether the environment or the code is broken".
 
-| Level | Goal | Criterion | Status |
+| Milestone | Goal | Criterion | Status |
 |---|---|---|---|
-| **L0 host compatibility** | the same scripts do not fail on Linux / macOS because of host commands | no GNU-only commands in scripts; hashing and clocks go only through the two wrappers in `tools/` | ✅ |
-| **L1 test grading** | cases the platform cannot do are explicitly skipped and counted | print `N pass, M skip`; M has an expected value, and when M changes someone must explain it | ⬜ |
-| **L2a target abstraction** | the target becomes an explicit input, not "whichever machine the compiler happens to run on" | `--target` parsed in two places, rejected alike with the same diagnostics; default artifacts byte-identical; eight-dimension table (`spec/platform.md`) | ✅ |
-| **L2b target port** | the same source produces an executable for that platform | Mach-O x86-64 first (reusing instruction encoding), then aarch64 | Mach-O x86-64 ✅ (structure + real execution on macOS 27); aarch64 both backends + `compiler/as.zcr` AArch64 encoder ✅ (dynamic Mach-O) |
-| **L3 bootstrap** | walk the three-generation hash on the target platform | target-local `sha256(zincar1) = sha256(zincar2) = sha256(zincar3)` | macos-x86_64 ✅ (`97c15504…`); macos-aarch64 ✅ (`670eb727…`, all zincar tools after cold start) |
+| **Host compatibility** | the same scripts do not fail on Linux / macOS because of host commands | no GNU-only commands in scripts; hashing and clocks go only through the two wrappers in `tools/` | ✅ |
+| **Test skip grading** | cases the platform cannot do are explicitly skipped and counted | print `N pass, M skip`; M has an expected value, and when M changes someone must explain it | ⬜ |
+| **Target abstraction** | the target becomes an explicit input, not "whichever machine the compiler happens to run on" | `--target` parsed in two places, rejected alike with the same diagnostics; default artifacts byte-identical; eight-dimension table (`spec/platform.md`) | ✅ |
+| **Target port (Mach-O)** | the same source produces an executable for that platform | Mach-O x86-64 first (reusing instruction encoding), then aarch64 | Mach-O x86-64 ✅ (structure + real execution on macOS 27); aarch64 both backends + `compiler/as.zcr` AArch64 encoder ✅ (dynamic Mach-O) |
+| **Target bootstrap** | walk the three-generation hash on the target platform | target-local `sha256(zincar1) = sha256(zincar2) = sha256(zincar3)` | macos-x86_64 ✅ (`97c15504…`); macos-aarch64 ✅ (`670eb727…`, all zincar tools after cold start) |
 
-### Why L0 comes first
+### Why host compatibility comes first
 
 When host commands are not portable, the tests on the mac are not "red", they "never finish": `sha256sum` does not exist,
-and `set -e` carries driver.zcr away from the S4 section; `sed -i`'s two syntaxes break case construction;
+and `set -e` carries driver.zcr away from the three-generation bootstrap section; `sed -i`'s two syntaxes break case construction;
 `date +%s%N` prints `%N` literally on BSD, and arithmetic expansion is a syntax error. All of that looks
 like "the code is broken", but the environment is broken — the worst kind of red.
 
@@ -374,10 +374,10 @@ To verify the script via the installed launcher, run
 
 `stat -c %Y || stat -f %m` was already written both ways; no change needed.
 
-### Why L1 must "count"
+### Why test skip grading must "count"
 
 Skipping without counting is a hole in the test net. **A hole is more dangerous than red**: someone fixes red, nobody sees a hole.
-So L1's acceptance is not "the mac is green" but "the mac printed `N pass, M skip`, and M matches
+So the acceptance criterion for test skip grading is not "the mac is green" but "the mac printed `N pass, M skip`, and M matches
 the platform's capabilities". On the day M goes from 37 to 45, someone must be able to say what the extra ones are.
 
 Two kinds of "cannot run" must also be distinguished:
@@ -427,7 +427,7 @@ The signature item also produced a lesson worth writing down: in the round funct
 the same wrong line. "Byte-identical on both sides" fails completely as a ruler here; only comparing against hashlib's standard
 vectors exposes it. What two-sided comparison proves is "the implementations agree", not "the implementation is right".
 
-### The two things L2b hit on landing
+### The two things the Mach-O target port hit on landing
 
 The packaging itself only touched a few dozen lines as expected, but changing the base address (`0x400000` → `0x100000000`) exposed
 two implementations that **happened to work at the old base address**:
@@ -445,7 +445,7 @@ Fixing it changed the bytes of the default ELF artifact (symbol references go fr
 were recomputed — both implementations changed together, so the 21 links are still all green. This is "the baseline follows the correct
 implementation", not a regression.
 
-### L2b's acceptance boundary
+### The Mach-O target port's acceptance boundary
 
 What `tests/macho.zcr` pins is the **structure** (lief field by field) and **byte-identical output on both sides**;
 it **cannot execute artifacts** — the Linux kernel does not recognise Mach-O. So green at this level only says the packaging is not
@@ -457,8 +457,8 @@ left at the top of the stack) are recorded in [`spec/platform.md §4`](spec/plat
 
 `lief` is an optional dependency: without it, skip and count, not red — a hole is more dangerous than red.
 
-### L3 is the finish line
+### Target bootstrap is the finish line
 
-L2 only proves "it can produce programs for that platform". L3 requires walking `zincar1 → zincar2 →
+The target port only proves "it can produce programs for that platform". Target bootstrap requires walking `zincar1 → zincar2 →
 zincar3` locally on the target platform with identical hashes — only that shows the toolchain is self-consistent there, rather than
 "cross-compilation happened to work".

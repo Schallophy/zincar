@@ -335,7 +335,7 @@ that does not use Vec does not pay for Vec's code. Repeated allocation in a long
 3. This page; add one line pointing here in the "further goals" of `spec/v0.md §3.21` and the
    "next step" of `spec/memory-model.md`.
    "next step" of \x01spec/memory-model.md\x01.
-4. If accepted, hook `experiments/safe_alloc/run.zcr` up as its own suite (say S14).
+4. If accepted, hook `experiments/safe_alloc/run.zcr` up as its own test suite.
    **Do not** put the examples in `examples/*.zcr`: those are swept by the golden IR/hash tests in full,
    so every change to the library would force the goldens to be recomputed.
 

@@ -1,6 +1,6 @@
 # Process primitives: syscall and ABI contract
 
-> Status: **design proposal for S7a, not implemented**.
+> Status: **design proposal for the process-primitives milestone, not implemented**.
 > Date: 2026-12-14.
 > Scope: `fork`, `execve`, `wait4`, `pipe`, `dup2`, `getpid` on the current
 > targets. This document is the contract shared by the language spec, IR,
@@ -24,7 +24,7 @@ value in the child, `pipe()` writing a valid fd into the high half of a slot,
 differently on macOS and Linux.
 
 The existing five syscalls (`read`, `write`, `open`, `close`, `exit`) already
-follow the rules below. S7a extends the same contract to process primitives so
+follow the rules below. This milestone extends the same contract to process primitives so
 a shell can be written in Zincar.
 
 ---
@@ -45,7 +45,7 @@ a shell can be written in Zincar.
 - Pointer arguments are i64 addresses. The language has no reference type
   that could carry ownership or bounds for a syscall.
 
-S7a does not change the instruction shape, the six-argument limit, or the
+This milestone does not change the instruction shape, the six-argument limit, or the
 success/failure convention.
 
 ---
@@ -75,7 +75,7 @@ fn sys_getpid() i64;
 These are the kernel-facing functions. Higher-level helpers may wrap them:
 
 - `sys_wait_code(raw)` extracts the normal-exit code as `(raw >> 8) & 0xff`.
-  Signal decoding is deliberately not part of S7a.
+  Signal decoding is deliberately not part of this milestone.
 - A shell helper builds `argv` arrays and opens redirection targets; it does not
   change the syscall contract.
 
@@ -141,7 +141,7 @@ Rules:
   but shells and programs expect it.
 - Every string is NUL-terminated and must remain alive until `execve` returns.
 - `envp` follows the same layout. Passing `0` means an empty environment.
-- S7a passes an empty environment; inheriting the parent environment is
+- This milestone passes an empty environment; inheriting the parent environment is
   deferred (see §11).
 
 ### 5.2 `pipe`
@@ -169,7 +169,7 @@ bytes; it writes exactly 8.
 
 `status` is a 32-bit int written by the kernel. The caller provides at least 8
 bytes and reads the low 32 bits. The encoding (exit vs signal, core dump,
-stopped state) is **platform-specific**. S7a:
+stopped state) is **platform-specific**. This milestone:
 
 - exposes the raw status from `sys_wait4`;
 - defines `sys_wait_code(raw) = (raw >> 8) & 0xff` for a normal exit;
@@ -212,7 +212,7 @@ Mode `0644` is passed as a literal. The shell uses
 - Replaces the image on success; it does not return.
 - On failure it returns `-errno` in the original process.
 - `argv` and `envp` follow §5.1. `argv[0]` should be the command name.
-- File descriptors without `CLOEXEC` survive. S7a does not add `pipe2` or
+- File descriptors without `CLOEXEC` survive. This milestone does not add `pipe2` or
   `F_SETFD`, so the shell closes unused ends explicitly before `execve`.
 
 ### `wait4`
@@ -227,7 +227,7 @@ Mode `0644` is passed as a literal. The shell uses
 ### `pipe`
 
 - Returns two fds in the 8-byte buffer described in §5.2.
-- Both fds are close-on-exec only if the platform/runtime sets it; S7a does
+- Both fds are close-on-exec only if the platform/runtime sets it; this milestone does
   not, so the shell closes them around `execve`.
 - A read after all write ends are closed returns `0` (EOF).
 
@@ -255,7 +255,7 @@ Mode `0644` is passed as a literal. The shell uses
 - `execve` failure is a normal return and must be reported to the shell; do not
   assume success.
 - `fork` can fail (`EAGAIN`/`ENOMEM`); the shell must report it and continue.
-- If a write to a pipe is interrupted, `write` may return `-EINTR`; S7a does
+- If a write to a pipe is interrupted, `write` may return `-EINTR`; this milestone does
   not restart automatically. The shell retries `EINTR` explicitly.
 
 ---
@@ -282,9 +282,9 @@ used for the five existing syscalls.
 
 ---
 
-## 9. S7a milestone: a minimal shell
+## 9. Process-primitives milestone: a minimal shell
 
-The first consumer is a shell written in Zincar. S7a is intentionally small:
+The first consumer is a shell written in Zincar. This milestone is intentionally small:
 
 - execute a command by path (absolute or relative to cwd),
 - pass arguments,
@@ -293,12 +293,12 @@ The first consumer is a shell written in Zincar. S7a is intentionally small:
 - `;` and `&&` sequencing,
 - `exit` status is the last command's normal-exit code.
 
-Not in S7a: variables, globbing, `cd`, `PATH` search, job control, signals,
+Not in this milestone: variables, globbing, `cd`, `PATH` search, job control, signals,
 here-documents, quoting beyond simple whitespace.
 
-`PATH` search and `cd` need `access`/`chdir` and are S7b. Environment
-inheritance is also S7b. S7a tests use absolute paths to helper binaries built
-by the test suite, so no host command names are required.
+`PATH` search and `cd` need `access`/`chdir` and belong to the follow-up environment/filesystem
+milestone. Environment inheritance also belongs there. This milestone's tests use absolute paths
+to helper binaries built by the test suite, so no host command names are required.
 
 Acceptance:
 
@@ -337,13 +337,13 @@ depend on `/bin/sh`, `/bin/echo` or host utilities.
 
 - **Environment inheritance**: native `_start` exposes argc/argv but not envp;
   the LLVM x86 wrapper uses libc `main`, which also does not receive envp.
-  S7b must define `zcr_envp(sp)` (walk past argv's NULL) or another mechanism.
+  The follow-up environment milestone must define `zcr_envp(sp)` (walk past argv's NULL) or another mechanism.
 - **`PATH` search**: needs `access` (macOS 33, Linux 21) and environment.
 - **`chdir`**: macOS 12, Linux 80. Needed for shell `cd`.
 - **Signals and job control**: `kill`, `wait` status decoding, SIGINT/SIGPIPE.
 - **`CLOEXEC`**: `pipe2` is not available on macOS; use `fcntl`/`F_SETFD` or
   explicit closes. Decide before the shell grows.
-- **Terminal raw mode** (editor): `ioctl`/`tcgetattr` are outside S7a.
+- **Terminal raw mode** (editor): `ioctl`/`tcgetattr` are outside this milestone.
 - **`posix_spawn` / `vfork`**: not used. `fork` is the contract.
 - **Windows**: native getpid and file operations (see `spec/platform.md §4.7`);
   process syscalls (`fork`/`execve`/`wait4`/`pipe`/`dup2`) are rejected at compile time.
@@ -357,8 +357,8 @@ depend on `/bin/sh`, `/bin/echo` or host utilities.
 2. Add numbers and wrappers for `fork`, `execve`, `wait4`, `pipe`, `dup2`,
    `getpid` in IR, native backends and LLVM.
 3. Add `tests/process.sh` and make it pass on all three executable targets.
-4. Write the S7a shell and its pipeline/redirection/leak tests.
-5. Only then start S7b: environment, `PATH`, `chdir`, filesystem helpers, and
+4. Write the minimal shell and its pipeline/redirection/leak tests.
+5. Only then start the follow-up milestone: environment, `PATH`, `chdir`, filesystem helpers, and
    the editor/package-manager work.
 
 The existing golden files, default native path and bootstrap chain must remain

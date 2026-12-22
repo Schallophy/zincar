@@ -383,15 +383,15 @@ fn parse_block(p) {
 	return blk;
 }
 // ---------------------------------------------------------------------------
-// Type annotations (S5-a): only parsed and recorded, **the semantics do not change** (the value is still i64).
+// Type annotations: only parsed and recorded, **the semantics do not change** (the value is still i64).
 //
 // It is encoded into one i64: the low 4 bits are the base type, the high 4 bits the number of `*` levels.
 //   0 = no annotation written; 1..9 = i8 i16 i32 i64 u8 u16 u32 u64 bool
-//   `*u8` = (1 << 4) | 5. From S5-b on the width really takes part in the lowering.
+//   `*u8` = (1 << 4) | 5. With fixed-size arrays and indexing, the width really takes part in the lowering.
 // This encoding only lives in the AST and codegen does not read it — so the output for source without annotations is unchanged.
 // ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
-// The struct name table (S5-c). When parsing a type the name has to be resolved to an id first; the table is allocated at the head
+// The struct name table. When parsing a type the name has to be resolved to an id first; the table is allocated at the head
 // of the AST arena (parse_program reserves STRUCT_TAB bytes). The name is registered first and the fields are parsed afterwards,
 // so a self-reference like `struct Node { c: *Node }` passes.
 // ---------------------------------------------------------------------------
@@ -863,7 +863,7 @@ fn parse_binding(p, short) {
 	put64(n + 8, tk_line(kw));
 	nd_set_name(n, tk_ptr(nt), tk_len(nt));
 	put64(n + 48, mutable);
-	put64(n + 56, tcode);            // the type annotation (S5-a only records it, codegen does not read it)
+	put64(n + 56, tcode);            // the type annotation (only records it, codegen does not read it)
 	nd_child(n, v);
 	return n;
 }
@@ -2391,7 +2391,7 @@ fn parse_program(p, hosted) {
 // ---------------------------------------------------------------------------
 // nl = "whether this node needs a newline before it" (the root does not, everything else does).
 // From the second version on the depth is no longer printed, so it does not have to be passed down — that is a direct consequence of dropping the indentation.
-// The S5-a type code → text. It is only called for nodes that "have an annotation written", so the dump of source
+// The type code → text. It is only called for nodes that "have an annotation written", so the dump of source
 // without annotations is byte-for-byte identical to the old version.
 fn type_name_of(b) {
 	if (b == 1) { return "i8"; }

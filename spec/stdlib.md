@@ -181,7 +181,7 @@ The basis is POSIX: `write` allows short writes. Measured: writing 262144 bytes 
 only 65536 and returns. The compiler's product goes through a pipe exactly (`zincar1 x.zcr | zincaras`), and one short write is
 **silent product truncation** — the assembler mostly still assembles, only a few functions are missing.
 
-This is the same reasoning as `zcr_readfile`'s looping reads. The read half was fixed long ago (A2); the write half
+This is the same reasoning as `zcr_readfile`'s looping reads. The read half was fixed long ago; the write half
 has had no one to fix it, because "write" looks more like it always succeeds.
 
 **Rule: all output must go through `zcr_write_n`.** The only place that calls `sys_write` directly is
@@ -669,7 +669,7 @@ does not fit returns `-34` (ERANGE) rather than a silently truncated read — a 
 disambiguated by one extra byte read into a scratch slice. `fl_move(from, to)` is `sys_rename`,
 which is POSIX rename on both targets (Linux 82, Darwin 128): atomic within a filesystem and
 replacing `to` when it exists. `examples/rename.zcr` is the safe acceptance case;
-`tests/fs.zcr` (S5m) checks the move, the replacement, the failures and the read fit rule.
+`tests/fs.zcr` checks the move, the replacement, the failures and the read fit rule.
 
 
 ### Atomic whole-file replacement (POSIX)

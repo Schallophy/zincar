@@ -5,7 +5,7 @@
 > This record describes the older aliasing model, not current array assignment rules.
 > For the current checked-mode guarantees and limits, see [memory-safety.md](memory-safety.md).
 
-> Status at the time of this record: **Phase 1 (a) + Phase 2 (b) implemented** (2026-12: `[N]T`/`[]T` index and range
+> Status at the time of this record: **checked pointers/arrays and slice values are implemented** (2026-12: `[N]T`/`[]T` index and range
 > checks, slices, `ptr`, slice fields, slice returns); **the unsafe boundary is implemented** (`--safe` +
 > `unsafe fn` / `unsafe { ... }`). A safe function's arguments cannot be `*T` / `[N]T`;
 > the region/arena library prototype is in `lib/region.zcr`, `lib/vec.zcr`, `spec/safe-alloc.md`.
@@ -65,7 +65,7 @@ The compiler itself is that bounded block, and is actually easier to review.
 
 | Tier | What it buys | Cost (spec / IR / backend) | Verdict |
 |---|---|---|---|
-| **(a) C-like but checked** | keep `*T` + i64; give pointers a runtime length, check `0 <= i < len` on `p[i]`; check null before dereference; `alloc` results carry a length; statically reject "returning a pointer to this frame" | spec: `§3.9` defines the alloc length and escape, `§3.15` defines out-of-bounds as a **diagnostic** rather than UB. IR: **zero changes in phase 1** — the frontend lowers `p[i]` to `if (i<len) load else trap`. | **Done**: `[N]T`/`[]T` index and range checks; `--safe` puts raw operations (`*T`, alloc, ptr) inside the unsafe boundary, so safe code no longer produces null/frame escape |
+| **(a) C-like but checked** | keep `*T` + i64; give pointers a runtime length, check `0 <= i < len` on `p[i]`; check null before dereference; `alloc` results carry a length; statically reject "returning a pointer to this frame" | spec: `§3.9` defines the alloc length and escape, `§3.15` defines out-of-bounds as a **diagnostic** rather than UB. IR: **zero changes for checked pointers** — the frontend lowers `p[i]` to `if (i<len) load else trap`. | **Done**: `[N]T`/`[]T` index and range checks; `--safe` puts raw operations (`*T`, alloc, ptr) inside the unsafe boundary, so safe code no longer produces null/frame escape |
 | **(b) slices (ptr+len)** | `alloc` returns a slice; indexing is a built-in check; raw pointers only in unsafe; the length travels with the value, killing hand-passed `wl`/`st.n` | a slice is a two-word value → the IR must express `(ptr,len)`, the backend must pass it in two registers/stack slots; struct fields may need slices; the internal ABI changes (the C ABI waist does not) | **Done**: `[]T`, ranges, `ptr`, slice fields, slice returns (sret) |
 | **(c) ownership / borrowing** | compile-time proof of no dangling, no aliasing | needs a full type system + lifetimes + mutability checks, i.e. a different language; spec/IR/backend all rewritten | not in v0 |
 | **(d) GC / RC** | no manual lifetimes | **Rejected**: freestanding has only 5 syscalls, no libc, requires determinism; GC would need new syscalls and nondeterministic pauses | not doing |
@@ -82,9 +82,9 @@ What has to change, in order:
 - **spec**: `§3.9` spells out that alloc results carry a length and that out-of-bounds/null dereference is a **defined failure** (exit
   code + diagnostic, not SIGSEGV); `§3.15` writes the `p[i]` check into the semantics; add the `unsafe` and null
   spellings/semantics; define the frame-escape rule (statically reject returning a pointer to this frame, or a runtime canary).
-- **IR**: phase 1 adds no instruction, the frontend lowers the checks to the existing `br` / comparison / `syscall exit`;
-  phase 2 adds slice values (two temporaries) and the length-carrying `chk_load` / `chk_store`.
-- **backend**: phase 1 only needs the failure block (`sys_exit(1)` + diagnostic, existing capability); phase 2 adds
+- **IR**: checked pointers add no instruction, the frontend lowers the checks to the existing `br` / comparison / `syscall exit`;
+  slices add slice values (two temporaries) and the length-carrying `chk_load` / `chk_store`.
+- **backend**: checked pointers only need the failure block (`sys_exit(1)` + diagnostic, existing capability); slices add
   `(ptr,len)` two-register/two-slot passing and a few new encodings.
 - **The frozen Python side does not move**: the syntax ladder runs only in `compiler/`, matching the 2026-12 freeze.
 
@@ -147,7 +147,7 @@ described in section 3:
 3. `alloc` sizes are still compile-time constants, so "runtime length" covers only **indexing**, not the dynamic n of
   `alloc(n)`.
 
-**Phase 1 implemented (2026-12):** codegen lowers `p[i]` /
+**Checked pointer and array indexing implemented (2026-12):** codegen lowers `p[i]` /
 `p[i] = v` on `[N]T` (static N known) automatically to `if (i < 0 || i >= N) trap` — writing
 `<file>:<line>: index out of bounds` to stderr and exiting with 1, adding no IR instruction (comparison + `br` + failure block).
 The index expression is evaluated once; `*T` explicitly gets no check inserted. The regression net is `tests/front.sh [3b2]`
