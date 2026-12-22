@@ -79,6 +79,7 @@ static void nd_reset_child_signals(void) {
 
 /* The linked Zincar C-ABI object. */
 extern int64_t zc_drive(int64_t sp, int64_t target, int64_t emit);
+extern int64_t zc_fmt_main(int64_t sp, int64_t unused1, int64_t unused2);
 extern int64_t zc_compiler_main(int64_t h, int64_t sp, int64_t unused);
 extern int64_t zc_assembler_main(int64_t h, int64_t sp, int64_t unused);
 extern char **environ;
@@ -165,6 +166,7 @@ static int nd_usage(int success) {
     FILE *out = success ? stdout : stderr;
     fprintf(out, "usage: zincar build FILE [-o OUT] [" ND_TARGET_STR "] [--opt] [--safe|--raw]\n");
     fprintf(out, "       zincar check FILE [" ND_TARGET_STR "] [--safe|--raw] [--opt]\n");
+    fprintf(out, "       zincar fmt [--check|--write] [PATH...]\n");
     fprintf(out, "       zincar run FILE [" ND_TARGET_STR "] [--opt] [--safe|--raw] [--stack=NMiB|compiler] -- [args...]\n");
     fprintf(out, "       --module-source PATH        register an explicit local module source\n");
     fprintf(out, "       --stack=NMiB|compiler|auto   native stack reserve\n");
@@ -1726,12 +1728,20 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "run") == 0) {
         return nd_run_command(argc, argv);
     }
+    const int fmt = argc >= 2 && strcmp(argv[1], "fmt") == 0;
+    if (fmt) {
+        argv[1] = argv[0];
+        ++argv;
+        --argc;
+    }
     uint64_t *sp = nd_startup_block(argc, argv);
     if (sp == NULL) { return nd_fail("out of memory"); }
     int ok = 0;
-    int64_t rc = nd_call_three(zc_drive, (int64_t)(uintptr_t)sp,
-                               (int64_t)(uintptr_t)ND_TARGET_STR,
-                               (int64_t)(uintptr_t)ND_EMIT_STR, &ok);
+    int64_t rc = fmt
+        ? nd_call_three(zc_fmt_main, (int64_t)(uintptr_t)sp, 0, 0, &ok)
+        : nd_call_three(zc_drive, (int64_t)(uintptr_t)sp,
+                        (int64_t)(uintptr_t)ND_TARGET_STR,
+                        (int64_t)(uintptr_t)ND_EMIT_STR, &ok);
     free(sp);
     if (!ok) { return nd_fail("cannot allocate compiler stack"); }
     return (int)(rc & 255);

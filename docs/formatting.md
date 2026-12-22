@@ -16,6 +16,18 @@ tool, tests and documentation.
 
 ## Build and run
 
+The standalone native `zincar` on Linux x86-64 and macOS arm64 includes
+the formatter in the executable:
+
+```sh
+zincar fmt --check lib/utf8.zcr
+zincar fmt --write path/to/file.zcr
+```
+
+The checkout launcher (`./bin/zincar`) and the Windows standalone executable
+do not expose this subcommand. From a checkout, use the shell wrapper below
+or build the standalone formatter directly:
+
 ```sh
 ./bin/zincar build tools/fmt.zcr -o .build/zincar-fmt
 ./.build/zincar-fmt --check lib/utf8.zcr
@@ -30,9 +42,9 @@ directory:
 ./tools/fmt.sh --check lib tools
 ```
 
-The tool is written in Zincar; `tools/fmt.zcr` contains the command line and
-file handling while `tools/fmt_core.zcr` contains the scanner and layout
-printer.
+The tool is written in Zincar. Both entry points use `tools/fmt_cli.zcr`
+for command-line and file handling and `tools/fmt_core.zcr` for scanning
+and layout.
 
 ## Command line
 
