@@ -15,21 +15,31 @@ only and are not half-implemented.
   unchanged. Formatting uses stack scratch and direct copies with no
   intermediate heap string; integer/bool/str builders require no `std.io`
   import. `f32`/`f64` placeholders use the existing canonical format kernels
-  supplied by `use std.io` on supported float targets.
+  supplied by `use std.io` on supported float targets. This is the direct
+  answer to the Phase 1 translator's "mutable formatted builder" gap
+  (`translate/zcr/README.md` item 1); it lets source/diagnostic builders use
+  `text_append(out, f"...")`/`bytes_append(out, f"...")` instead of
+  `out_add`/`buf_add_i64` hand-rolled formatting.
 - **Length-carrying byte views.** `lib/bytes.zcr` adds checked, allocation-free
   helpers over `scoped []u8`: equality, lexical compare, prefix/suffix tests,
   byte and substring scans, trim offsets, C/Zincar-style quoted rendering and
   NUL-terminated copying into caller storage. They accept slices, arrays,
   literals, `Text` views and forwarded scoped parameters without exposing a
-  returned view or new lifetime model.
+  returned view or new lifetime model. This addresses Phase 1 item 2 for lexer/token
+  scanning and emitters; a full general `Bytes`/`Text` view with ordering/slice
+  remains a larger language change.
 - **Small container ergonomics.** `region_alloc_zero` returns a carved zeroed
   byte view with the existing region bounds/trap contract.
   `strbuf_append_bytes` appends a length-bearing byte slice (including embedded
-  NUL), unlike the original NUL-terminated `str`-only append.
+  NUL), unlike the original NUL-terminated `str`-only append. These support
+  Phase 1 item 3 at the fixed-capacity arena layer; a growable owned `Arena`
+  and typed `Vec<T>` remain proposals below.
 - **Compiler budget offset.** The new compiler code was offset by
   behavior-preserving whitespace compaction of `owned_bytes.zcr`,
   `generics.zcr`, `owned_file.zcr` and `propagate.zcr`; the capacity gate remains
-  above its 10% source headroom floor.
+  above its 10% source headroom floor. The IR-synthesis builder functions were
+  split into smaller compiler-source stages so the regalloc spill guardrail
+  still passes.
 
 ## Container audit
 
