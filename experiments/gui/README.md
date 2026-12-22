@@ -1,27 +1,35 @@
 # Pure-Zincar GUI (headless UI core + GPU instance encoder core)
 
-Status: **experimental headless core, widget/interaction subset, GPU encoder and first native
-macOS Metal backend**. The headless core is a portable retained-UI core and deterministic software
-renderer written entirely in checked-safe Zincar with no OS, window, GPU or allocator calls. New
-widgets add clipping scroll containers, a caret/selection-aware UTF-8 text input, and
-button/toggle/slider controls while reusing the existing tree, event queue, draw-list command set
-and software/GPU backends. The GPU encoder adds a backend-neutral, checked-safe GPU instance
-encoder (`gui_gpu.zcr`, 48-byte instances, scissor-aware batches, a 128x48 R8 glyph atlas and
-damage handling) plus an **optional Linux GLFW + OpenGL 3.3 prototype** (`gui_gl_app.zcr` with a
-small C shim). The Linux prototype is compile-tested with the native and LLVM C ABI backends and
-executed against a deterministic host stub in CI. On Linux with GLFW/OpenGL and a display (or
-`xvfb-run`), `run_gl_linux.sh` also runs a real GLFW/OpenGL 3.3 rendered-output and interaction
-validation plus a bounded 3-frame present smoke; this optional local check has been verified under
-Xvfb + Mesa llvmpipe (software rendering) and prints `SKIP` where the libraries or display are
-unavailable, so it is never a CI requirement. **macOS now has its own native backend: Cocoa/AppKit
-+ CAMetalLayer + Metal** (`gui_metal_app.zcr` + `gui_metal_host.m`, no GLFW and no OpenGL), built
-with `emit-c-abi --c-entry`, linked against Foundation/Cocoa/QuartzCore/Metal only, and executed
-on macOS arm64 with offscreen pixel readback assertions, real window/input/resize/close checks and
-measured memory. Windows, WebGPU/wasm, hardware-GPU Linux RSS and the **50 MB GPU RSS target
-remain unimplemented or unverified**; the software-Mesa/Xvfb RSS baseline and the macOS Metal
-measurements are recorded below, and neither is a claim that the 50 MB target is met. On the
-macOS test machine the minimal AppKit + CAMetalLayer floor is already about 53.6 MB peak
-footprint / 75.6 MB max RSS, and the full app measures 59-63 MB footprint / 86-90 MB max RSS.
+Status: **experimental headless core, widget/interaction subset, shared editing/polish
+layer, GPU encoder and first native macOS Metal backend**. The headless core is a portable
+retained-UI core and deterministic software renderer written entirely in checked-safe Zincar
+with no OS, window, GPU or allocator calls. It now includes clipping scroll containers,
+scrollbar layout/drag, a caret/selection-aware UTF-8 text input with bounded undo/redo,
+clipboard and IME composition, multi-line and horizontally scrolled fields, disabled/readonly
+semantics, button/toggle/slider controls with opt-in centered/wrapped labels, checkmark
+rendering and slider ticks, plus headless accessibility-tree and cursor-shape queries. All of
+this reuses the existing tree, event queue, fixed node words, draw-list command set and
+software/GPU backends; new behavior is opt-in flags/APIs or a separate caller-owned history
+arena so existing draw lists and tests stay unchanged. The GPU encoder adds a backend-neutral,
+checked-safe GPU instance encoder (`gui_gpu.zcr`, 48-byte instances, scissor-aware batches, a
+128x48 R8 glyph atlas and damage handling) plus an **optional Linux GLFW + OpenGL 3.3
+prototype** (`gui_gl_app.zcr` with a small C shim). The Linux prototype is compile-tested with
+the native and LLVM C ABI backends and executed against a deterministic host stub in CI. On
+Linux with GLFW/OpenGL and a display (or `xvfb-run`), `run_gl_linux.sh` also runs a real
+GLFW/OpenGL 3.3 rendered-output and interaction validation plus a bounded 3-frame present
+smoke; this optional local check has been verified under Xvfb + Mesa llvmpipe (software
+rendering) and prints `SKIP` where the libraries or display are unavailable, so it is never a
+CI requirement. **macOS now has its own native backend: Cocoa/AppKit + CAMetalLayer + Metal**
+(`gui_metal_app.zcr` + `gui_metal_host.m`, no GLFW and no OpenGL), built with
+`emit-c-abi --c-entry`, linked against Foundation/Cocoa/QuartzCore/Metal only, and executed on
+macOS arm64 with offscreen pixel readback assertions, real window/input/resize/close checks and
+measured memory. The shared editing/polish APIs have not yet been wired into the macOS ObjC or
+Linux GL host loops; see the handoff notes below. Windows, WebGPU/wasm, hardware-GPU Linux RSS
+and the **50 MB GPU RSS target remain unimplemented or unverified**; the software-Mesa/Xvfb RSS
+baseline and the macOS Metal measurements are recorded below, and neither is a claim that the
+50 MB target is met. On the macOS test machine the minimal AppKit + CAMetalLayer floor is
+already about 53.6 MB peak footprint / 75.6 MB max RSS, and the full app measures 59-63 MB
+footprint / 86-90 MB max RSS.
 
 ## Files
 
@@ -29,7 +37,7 @@ footprint / 75.6 MB max RSS, and the full app measures 59-63 MB footprint / 86-9
 | --- | --- |
 | `gui_draw.zcr` | Draw-list format constants, packed RGBA helpers and FNV-1a 64-bit hashing. |
 | `gui_font.zcr` | Built-in 5x7 bitmap font for printable ASCII 32..126 (column-major, bit 0 = top row). |
-| `gui_core.zcr` | Arena header, retained tree, flex layout, style, hit testing, focus, input queue, frame/damage state, scroll/input/control widgets and draw-list emission. |
+| `gui_core.zcr` | Arena header, retained tree, flex layout, style, hit testing, focus, input queue, frame/damage state, scroll/input/control widgets, shared editing/polish APIs, accessibility/cursor queries and draw-list emission. |
 | `gui_sw.zcr` | Integer-only software rasterizer for `gui_draw` command lists into an RGBA8888 framebuffer. |
 | `gui_gpu.zcr` | Checked-safe backend-neutral GPU encoder: draw-list to batches/instances, clip/offset/layer scissor and alpha, glyph atlas, damage flags and bounded capacities. |
 | `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance; covers core, widgets, software renderer and GPU encoder. |
@@ -44,6 +52,7 @@ footprint / 75.6 MB max RSS, and the full app measures 59-63 MB footprint / 86-9
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
 | `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
 | `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
+| `tests/gui_editing.zcr` | shared editing/polish companion suite registered as `gui_editing` (154 items: undo/redo, clipboard, IME, multi-line/horizontal scrolling, disabled/readonly, scrollbars, wrapping/alignment, checkmark/ticks, accessibility/cursor and GPU compatibility; no golden files). |
 | `tests/gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
 | `tests/metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `metal` (78 items: MSL source invariants, key/event mapping, Command shortcut/cursor policy, frame planning, scissor intersection; no GPU or golden files). |
 | `../../tests/fixtures/c-abi/gui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, uploads, draws and callback bridge without a GPU. |
@@ -106,13 +115,19 @@ clicked ids, dirty flag, frame counter, pending and last damage rectangles,
 text capacity/used bytes, clear color, wheel hit/delta/scroll snapshots and
 dropped-event count. The last three node words (previously reserved) are shared
 by disjoint widget roles: scroll offset (scroll containers), control value
-(toggle/slider), slider maximum, text caret byte offset and selection anchor.
-No new arenas, text slots or draw-list commands are required by the widget
-subset.
+(toggle/slider), slider maximum, text caret byte offset and selection anchor;
+for editable fields word 29 stores the horizontal/vertical scroll offset, and
+for sliders word 31 stores the tick count. Header words 41..46 hold the lazy
+IME preedit text-arena slot/len/node/caret and scrollbar drag node/grab offset.
+No new arenas, text slots or draw-list commands are required for the default
+widget subset; a preedit slot (64 bytes) is allocated lazily only when IME
+composition is used, and undo/redo uses a separate optional caller-owned
+history arena (`edit_init`, described below).
 
-Error codes: `ERR_INVALID = -1` (bad handle), `ERR_FULL = -2` (capacity), and
-`ERR_ARG = -3` (bad argument). Node-add and query functions that cannot return
-a negative status return `-1` / zero `Rect` / an empty slice instead.
+Error codes: `ERR_INVALID = -1` (bad handle), `ERR_FULL = -2` (capacity),
+`ERR_ARG = -3` (bad argument), and `ERR_READONLY = -4` (mutation rejected on a
+readonly or disabled editing node). Node-add and query functions that cannot
+return a negative status return `-1` / zero `Rect` / an empty slice instead.
 
 ## Retained tree, layout and style
 
@@ -163,9 +178,16 @@ rect), `FLAG_INTERACTIVE` (pointer hit target and state overlays),
 `FLAG_FOCUSABLE` (Tab order, focus ring), `FLAG_EDITABLE` (text input on the
 focused node), `FLAG_HIDDEN`, `FLAG_LAYER` (wrap node and children in a layer
 command with its bounds and opacity), `FLAG_SCROLL` (scroll container on a
-ROW/COLUMN; implies content-rect clipping), `FLAG_TOGGLE` (0/1 toggle leaf) and
-`FLAG_SLIDER` (integer slider leaf). Widget flags are mutually exclusive on one
-node; helper constructors set the matching defaults.
+ROW/COLUMN; implies content-rect clipping), `FLAG_TOGGLE` (0/1 toggle leaf),
+`FLAG_SLIDER` (integer slider leaf), `FLAG_DISABLED` (suppresses input/focus and
+draws a dim overlay), `FLAG_MULTILINE` (newline editing and vertical scrolling),
+`FLAG_WRAP`, `FLAG_ALIGN_CENTER`, `FLAG_ALIGN_RIGHT` (label/button text layout),
+`FLAG_SCROLLBAR` (draw/drag scrollbar on a scroll container), `FLAG_TICKS`
+(slider tick marks), `FLAG_CHECKMARK` (toggle checkmark glyph) and
+`FLAG_READONLY` (navigation/selection/copy allowed, mutations rejected). Widget
+flags are mutually exclusive on one node; helper constructors set the matching
+defaults. New visual behaviors are opt-in so existing draw lists and pixels are
+unchanged unless a flag/API is used.
 
 The framework draws default state feedback on interactive nodes: hover adds
 `COLOR_HOVER` (`0xFFFFFF40`), active adds `COLOR_ACTIVE` (`0x00000040`), and
@@ -203,32 +225,39 @@ Event semantics (primary button is `BUTTON_LEFT = 0`):
   and damages the scroll container rect. With no scroll container the frame is
   not dirtied. The snapshot resets at the start of each frame.
 - `key_event(key, mods, down)`: on key down, `KEY_TAB` moves focus to the
-  next focusable visible node in pre-order (wrapping; `MOD_SHIFT` moves
-  backwards and scrolls the newly focused node into view), `KEY_ESCAPE`
+  next focusable visible non-disabled node in pre-order (wrapping; `MOD_SHIFT`
+  moves backwards and scrolls the newly focused node into view), `KEY_ESCAPE`
   clears focus, and focused controls receive keys. Editable nodes: `BACKSPACE`
   and `DELETE` remove one UTF-8 scalar (or the selection), `LEFT`/`RIGHT` move
-  by scalar, `HOME`/`END` jump to text edges, `MOD_SHIFT` extends a selection
-  from the anchor, and `ENTER` commits (reports `clicked` for the frame and
-  blurs). Sliders: `LEFT`/`DOWN` and `RIGHT`/`UP` nudge by 1 (10 with Shift),
-  `HOME`/`END` jump to 0/max. Toggle and other interactive non-editable nodes
-  activate on `ENTER`/`SPACE` (setting `active`/`clicked`; toggles also flip
-  their value). Key up for Enter/Space clears `active`.
+  by scalar, `HOME`/`END` jump to text edges (or line edges in multiline
+  fields), `UP`/`DOWN` move between lines in multiline fields, `MOD_SHIFT`
+  extends a selection from the anchor, and `ENTER` commits (reports `clicked`
+  for the frame and blurs) in single-line fields; in multiline fields Enter
+  inserts a newline. With a valid history passed to `frame_ext`, `Ctrl/Meta+Z`
+  undoes, `Ctrl/Meta+Shift+Z` or `Ctrl/Meta+Y` redoes, and `Ctrl/Meta+A`
+  selects all for the focused editable field. Sliders: `LEFT`/`DOWN` and
+  `RIGHT`/`UP` nudge by 1 (10 with Shift), `HOME`/`END` jump to 0/max. Toggle
+  and other interactive non-editable nodes activate on `ENTER`/`SPACE`
+  (setting `active`/`clicked`; toggles also flip their value). Key up for
+  Enter/Space clears `active`.
 - `text_event(codepoint)`: validates a Unicode scalar value (control codes,
-  surrogates and values above `0x10FFFF` are ignored) and inserts its UTF-8
-  encoding at the focused editable node's caret, replacing any selection while
-  the 64-byte slot has room. A full slot rejects the edit without dirtying.
+  surrogates and values above `0x10FFFF` are ignored; `0x0A` is accepted only
+  in `FLAG_MULTILINE` fields) and inserts its UTF-8 encoding at the focused
+  editable node's caret, replacing any selection while the 64-byte slot has
+  room. A full slot rejects the edit without dirtying; readonly/disabled fields
+  ignore events without dirtying.
 - `resize_event(width, height)`: updates the viewport, relayouts, clamps scroll
   offsets and damages the full new viewport.
 
 Hit testing walks the tree front-to-back (last child subtree first, then the
-node itself), skips hidden subtrees, intersects clip rectangles against
-ancestors with `FLAG_CLIP`, and returns the frontmost visible unclipped
+node itself), skips hidden and disabled subtrees, intersects clip rectangles
+against ancestors with `FLAG_CLIP`, and returns the frontmost visible unclipped
 interactive node containing the point. Non-interactive nodes do not block
 children, siblings or earlier overflowing subtrees. Events queued before the
 first frame are hit-tested after a fresh layout pass.
 
 `frame(ui, text)` clears the per-frame `clicked` and wheel snapshot, drains
-events, and returns:
+events using an empty history, and returns:
 
 - `1` when the draw list was rebuilt (dirty was set by init, input state,
   text, tree/style/layout changes, `invalidate` or resize);
@@ -236,6 +265,12 @@ events, and returns:
 - a negative error (`ERR_INVALID`, `ERR_ARG`, or `ERR_FULL` when the command
   capacity is exhausted; an overflow leaves the arena dirty and records
   `last_error`).
+
+`frame_ext(ui, text, hist)` is the same loop with an optional caller-owned
+undo/redo history arena (`hist` may be an empty slice, in which case it behaves
+like `frame`; a non-empty malformed arena returns `ERR_ARG`). Hosts can use
+either entry point; existing tests and hosts that only need the core keep
+calling `frame`.
 
 Damage tracking is conservative: pending damage is the union of clipped node
 rects for changed state/text, or the full viewport for explicit invalidation,
@@ -263,6 +298,18 @@ commands. There are no per-frame allocations, timers or OS calls.
   (`vertical != 0`) or `ROW` scroll container with `FLAG_SCROLL | FLAG_CLIP`
   and a default border. Any `ROW`/`COLUMN` with `FLAG_SCROLL` gets the same
   behavior (clipping is implied even without `FLAG_CLIP`).
+- `scroll_add_bar` creates the same container with `FLAG_SCROLLBAR` enabled.
+  APIs: `scrollbar_visible(ui, id)`, `scrollbar_track(ui, id)` and
+  `scrollbar_thumb(ui, id)` return visibility and viewport-pixel rectangles
+  (`Rect`). The 6-pixel track sits on the right edge of a vertical column or
+  bottom edge of a horizontal row; the thumb has a minimum 8-pixel length and
+  scrolls proportionally to `0..scroll_max`. Left-pointer thumb drag, track
+  click (centres the thumb at the click and clamps), wheel integration and
+  damage reuse the existing pointer/wheel event queue; a separate header drag
+  record means scrollbar drag never steals `active`/`clicked`. Draw commands
+  are one track `OP_RECT` (`COLOR_SCROLLBAR_TRACK`) plus a rounded thumb
+  (`COLOR_SCROLLBAR_THUMB`) emitted after clipped children, so software and GPU
+  backends agree without new opcodes.
 - APIs: `node_scroll(ui, id)`, `scroll_max(ui, id)`, `scroll_set(ui, id, off)`
   (clamps to `0..max`, no-op when unchanged), `scroll_by(ui, id, delta)`
   (saturating add then clamp), `scroll_ensure_visible(ui, id)` and
@@ -271,43 +318,55 @@ commands. There are no per-frame allocations, timers or OS calls.
 - Wheel routing, clipped hit testing, clipped draw-list `OP_CLIP_PUSH`/`POP`,
   content layout offset, conservative scroll damage and Tab focus
   auto-scrolling are described in the layout/input sections above. Scroll
-  arithmetic uses saturating add/sub/multiply helpers.
-- Not implemented yet: scrollbar rendering/dragging, momentum/inertia,
-  programmatic scroll before the first layout frame, scroll-to-node for pointer
-  selection beyond focus traversal, and horizontal/vertical mixed-axis wheel
-  translation.
+  arithmetic uses saturating add/sub/multiply helpers. Disabled scroll
+  containers hide their bar and ignore wheel routing.
+- Not implemented yet: momentum/inertia/kinetic scrolling, scrollbar arrow
+  buttons/theming, programmatic scroll before the first layout frame,
+  scroll-to-node for pointer selection beyond focus traversal, and
+  horizontal/vertical mixed-axis wheel translation.
 
 ### Editable text input
 
 - `text_input_add(ui, parent, w, h)` creates a fixed-size interactive,
   focusable, editable leaf with four-sided padding and a default field style.
   Existing nodes can enable the same behavior with
-  `FLAG_INTERACTIVE | FLAG_FOCUSABLE | FLAG_EDITABLE`.
+  `FLAG_INTERACTIVE | FLAG_FOCUSABLE | FLAG_EDITABLE`; `text_area_add` (or
+  adding `FLAG_MULTILINE`) enables newline editing and vertical scrolling.
 - Storage is one caller-owned 64-byte UTF-8 byte slot in the text arena
   (bounded capacity; no heap). Editing is codepoint-aware: insert UTF-8 text
   events at the caret, replace the selection, Backspace/Delete remove one
   UTF-8 scalar or the selected byte range, and Left/Right/Home/End snap caret
   and selection endpoints to UTF-8 scalar boundaries. Shift+Left/Right/Home/
   End extend selection from the anchor. Clicking places the caret by nearest
-  byte boundary and collapses selection; blur (Escape, focus change, Enter
-  commit) collapses selection. Enter on an editable node sets `clicked` for
-  that frame and blurs.
+  byte boundary (line/column in multiline fields) and collapses selection;
+  blur (Escape, focus change, Enter commit) collapses selection. Enter on a
+  single-line editable node sets `clicked` for that frame and blurs.
 - Inspection/mutation APIs: `text_caret(ui, id)`,
   `text_selection_start(ui, id)`, `text_selection_end(ui, id)` (byte offsets;
   equal when there is no selection), `text_set_caret(ui, text, id, pos)`,
   `text_select(ui, text, id, anchor, caret)`, `text_measure(ui, id)` and
   `text_caret_x(ui, id)`. Measurement and caret x use the built-in 5x7 font's
   fixed 6-pixel byte advance, so non-ASCII bytes count once per byte and render
-  with the existing fallback glyph.
+  with the existing fallback glyph. `text_scroll(ui, id)` reports the bounded
+  horizontal (single-line) or vertical (multiline) scroll offset;
+  `text_line_count`, `text_layout_height`, `text_caret_line`,
+  `text_caret_pos_x` and `text_caret_pos_y` expose line-aware layout/caret
+  mapping. Multi-line lines use `LINE_HEIGHT = 9` (7-pixel glyph + 2 gap).
+- Horizontal scrolling keeps the focused caret visible by shifting text,
+  selection highlights and the caret inside the content clip while satisfying
+  the 64-byte text bound. Multiline fields split on newlines, draw one
+  `OP_TEXT` per non-empty line, render per-line selection rectangles, and
+  scroll vertically to keep the caret line inside the content clip.
 - Draw-list behavior: editable nodes push a content clip, draw the selection
   highlight (`OP_RECT` with `COLOR_SELECTION`) before text, draw text with
-  `OP_TEXT`, draw the 1-pixel focused caret (`OP_RECT` with `COLOR_CARET`) and
-  pop the clip. No new opcodes are needed, so `gui_gpu` consumes widget draw
-  lists unchanged.
-- Not implemented yet: IME/composition, clipboard, undo/redo, horizontal
-  scrolling inside long fields (content is clipped), multi-line editing,
-  shaped glyphs/wrapping, rich text, and per-byte Unicode text measurement
-  beyond the ASCII bitmap font.
+  `OP_TEXT`, draw inline IME preedit text/underline and the 1-pixel focused
+  caret (`OP_RECT` with `COLOR_CARET`) and pop the clip. No new opcodes are
+  needed, so `gui_sw` and `gui_gpu` consume widget draw lists unchanged.
+- Not implemented yet: wrapped editable lines (wrapping applies to labels/buttons),
+  horizontal scrolling inside multiline fields, shaped glyphs/rich text, and
+  per-byte Unicode text measurement beyond the ASCII bitmap font. IME/clipboard/
+  undo are provided as host-callable shared APIs (see below), not yet wired
+  into the macOS ObjC or Linux GL host event loops.
 
 ### Button, toggle and slider controls
 
@@ -316,12 +375,19 @@ commands. There are no per-frame allocations, timers or OS calls.
   existing state machine: hover (`COLOR_HOVER`), pressed (`COLOR_ACTIVE`),
   focus ring (`COLOR_FOCUS`), pointer press/release-inside click, drag-out
   cancel and Enter/Space keyboard activation. Set a label with
-  `node_set_text`; labels draw at the content origin (no centering yet).
+  `node_set_text`; labels draw at the content origin by default. Add
+  `FLAG_ALIGN_CENTER` or `FLAG_ALIGN_RIGHT` for horizontal alignment in the
+  content box, and `FLAG_WRAP` for word/character-wrapped multi-line labels
+  clipped to the content rect (`text_line_count`/`text_layout_height` measure
+  the wrapped result). Defaults stay left-aligned/unwrapped for draw-list
+  compatibility.
 - `toggle_add(ui, parent, w, h)` creates a 0/1 toggle (`FLAG_TOGGLE`). Click
   release inside, or Enter/Space while focused, flips the value; press-and-drag
   out cancels. Draw: default node background/border plus a 12-pixel indicator
   border at the content origin (clamped to content height) and a 6-pixel inset
-  accent square when checked; optional text is shifted 16 pixels right.
+  accent square when checked; optional text is shifted 16 pixels right. With
+  `FLAG_CHECKMARK` the checked state draws a deterministic four-rect check
+  glyph instead of the solid square.
 - `slider_add(ui, parent, w, h, max_value)` creates an integer slider
   (`FLAG_SLIDER`) with `max_value` in `0..MAX_SLIDER` (`1,000,000`). Value is
   stored in 0..max and clamped by `node_set_value` / `node_value` /
@@ -330,9 +396,142 @@ commands. There are no per-frame allocations, timers or OS calls.
   Right/Up nudge by 1 (10 with Shift); Home/End jump to 0/max. Draw: default
   track background/border, accent fill proportional to value and a 4-pixel
   foreground thumb positioned at the value (with overflow-safe rounding).
-- Not implemented yet: disabled states, checkbox checkmark glyph, centered
-  button labels, slider labels/ticks, pointer-cancel revert for sliders, and
-  hover-only vs pressed color theming beyond the existing overlays.
+  Optional tick marks are enabled with `slider_set_ticks(ui, id, count)` (or
+  `FLAG_TICKS` with a default derived count); `slider_ticks` reports the
+  effective count, and ticks draw as 1x3 `COLOR_TICK` rectangles before the
+  thumb.
+- `node_set_disabled` / `FLAG_DISABLED` and `node_set_readonly` /
+  `FLAG_READONLY` provide shared state semantics (see below). Not implemented
+  yet: disabled-specific theming palette, slider pointer-cancel revert, slider
+  value labels, and toggle switch/radio variants beyond the checkbox glyph.
+
+## Shared editing, polish and host hooks
+
+All new behavior is pure checked-safe Zincar in `gui_core` (no OS/GPU/allocator
+calls, zero `unsafe`) and reuses the existing node tree, event queue, header/
+node words and draw commands. Defaults preserve previous draw lists/pixels;
+new features are opt-in via flags/APIs or a separate caller-owned history arena.
+
+### Undo/redo history arena
+
+- `edit_arena_words(nodes, records)` sizes a separate caller-owned `[]mut i64`
+  arena: an 8-word header, 2 words per node (undo/redo heads), and fixed
+  12-word records (link, text length, caret, anchor, 8 packed words = 64 text
+  bytes). `edit_init(mem, nodes, records)` initializes it and returns the used
+  subrange; `edit_valid` validates it. A 1,024-node/64-record arena needs
+  `8 + 2048 + 768 = 2,824` words (22,592 bytes); the 8-node/6-record test arena
+  is 96 words.
+- History is per editable field. Every insertion, deletion, selection
+  replacement, paste, cut, IME commit and keyboard/IME edit records the
+  pre-operation text/caret/anchor snapshot as one entry (per-operation, no
+  typing coalescing). New edits clear that field's redo chain; when the bounded
+  record pool is full the oldest undo entry for the field is dropped. Undo/redo
+  transfer the current snapshot to the opposite chain and restore text/caret/
+  anchor.
+- APIs: `can_undo(ui, hist, id)`, `can_redo(ui, hist, id)`,
+  `undo(ui, text, hist, id)` and `redo(ui, text, hist, id)` return 1 when
+  applied, 0 when no entry exists, or a negative error; `ERR_READONLY` is
+  returned for disabled/readonly fields. `edit_clear(hist, id)` and
+  `edit_clear_all(hist)` release records for cleanup. Focus changes preserve
+  per-field history; they collapse selection and cancel IME preedit. Passing an
+  empty history slice to `frame_ext` disables recording while keeping all
+  editing behavior; host-driven `undo`/`redo` require passing the same arena
+  used while editing. Programmatic `node_set_text`/`node_append_text` are not
+  recorded; call `edit_clear` if replacing text should reset history.
+
+### Clipboard command layer
+
+Hosts own the OS clipboard (macOS `NSPasteboard`, Linux GLFW text helper) and
+pass byte buffers; the core never calls the OS.
+
+- `edit_selected_len(ui, id)` returns the selected byte count.
+- `edit_copy(ui, text, id, out)` copies selection bytes into caller-owned `out`
+  and returns the copied length (0 for no selection, `ERR_FULL` when `out` is
+  too short, `ERR_ARG` for non-editable/hidden nodes, `ERR_READONLY` for
+  disabled nodes). `out` must not alias the node's text slot.
+- `edit_cut(ui, text, hist, id, out)` performs the same bounds check, copies the
+  selection, records one undo snapshot, deletes it and returns the copied
+  length.
+- `edit_paste(ui, text, hist, id, src)` inserts raw bytes at the caret,
+  replacing any selection, as one atomic bounded operation (`ERR_FULL` leaves
+  text/history untouched; `ERR_READONLY` on disabled/readonly nodes).
+- `edit_select_all(ui, text, id)` selects the whole field (allowed on readonly,
+  rejected on disabled).
+
+### IME/preedit composition hooks
+
+- `ime_set_preedit(ui, text, src, caret)` / `ime_update_preedit` set the
+  focused editable field's composition text (up to 64 bytes) and composition
+  caret byte offset; `ime_preedit(ui, text)` returns a bounded read-only view,
+  with `ime_active`, `ime_preedit_len`, `ime_preedit_caret` and
+  `ime_preedit_node` accessors. The first active preedit lazily allocates one
+  64-byte slot from the caller's text arena (reused across updates); oversized
+  input returns `ERR_ARG` without changing the prior preedit, and an exhausted
+  arena returns `ERR_FULL`.
+- `ime_cancel(ui)` clears preedit; `ime_commit(ui, text, hist, src)` clears
+  preedit and inserts committed text at the caret replacing selection with one
+  undo record. Focus change/blur, hiding, disabling, and readonly mode cancel
+  or reject preedit updates. Multi-line fields render preedit inline on the
+  caret line.
+- Rendering reuses `OP_TEXT`/`OP_RECT`: committed prefix/suffix text around the
+  composition, `COLOR_PREEDIT` text, a 1-pixel
+  `COLOR_PREEDIT_UNDERLINE`, and the caret at the composition caret offset,
+  inside the field's content clip.
+
+### Disabled and readonly semantics
+
+- `node_set_disabled(ui, id, flag)` / `node_disabled(ui, id)` toggle
+  `FLAG_DISABLED`. Disabled subtrees are skipped by hit testing, focus
+  traversal and wheel routing; setting disabled clears `hot`/`active`/`focus`/
+  `clicked`/scrollbar drag/IME state in the subtree. Draw suppresses hover/
+  active overlays and focus ring and emits a final `COLOR_DISABLED` overlay
+  (rounded when the node has a radius). Mutations return `ERR_READONLY`.
+- `node_set_readonly(ui, id, flag)` / `node_readonly(ui, id)` toggle
+  `FLAG_READONLY` on editable nodes. Readonly fields remain focusable/hit-
+  testable and support caret movement, selection, select-all and copy (and draw
+  the caret/selection), but typing, Backspace/Delete, paste, cut, IME and undo/
+  redo return `ERR_READONLY` or no-op without dirtying.
+
+### Accessibility and cursor queries
+
+- Role constants: `ROLE_NONE`, `ROLE_GENERIC`, `ROLE_GROUP`, `ROLE_LABEL`,
+  `ROLE_BUTTON`, `ROLE_CHECKBOX`, `ROLE_SLIDER`, `ROLE_TEXT_FIELD`,
+  `ROLE_TEXT_AREA`, `ROLE_SCROLL`. Queries: `a11y_role(ui, id)`,
+  `a11y_name(ui, text, id)`, `a11y_value_text(ui, text, id)`,
+  `a11y_value(ui, id)`, `a11y_disabled`, `a11y_focusable`, `a11y_focused`,
+  `a11y_parent`, `a11y_child_count`, `a11y_child(ui, id, index)` (visible
+  children in order) and `a11y_next(ui, id)` (visible pre-order successor,
+  hidden subtrees skipped). Bounds reuse `node_rect`.
+- Cursor constants match the Metal host policy: `CURSOR_ARROW = 0`,
+  `CURSOR_IBEAM = 1`, `CURSOR_HAND = 2`. `cursor_for_node(ui, id)` returns
+  I-beam for enabled editable nodes, hand for enabled interactive nodes and
+  arrow otherwise (disabled/hidden/plain nodes); `cursor_at(ui, x, y)` combines
+  hit testing with scrollbar-track hits.
+
+### Host-neutral commands and handoff
+
+- `MOD_META = 8` (Command) is accepted alongside `MOD_CTRL`; `edit_command(key,
+  mods)` maps A/C/X/V/Z/Shift+Z/Y to `EDIT_SELECT_ALL/COPY/CUT/PASTE/UNDO/REDO`.
+  `frame_ext` handles undo/redo/select-all key events; copy/cut/paste must be
+  intercepted by the host to supply/consume its clipboard buffer via the
+  clipboard command layer. Existing `frame` remains source-compatible.
+- **macOS Metal handoff (no ObjC host changes in this change):** replace
+  `gui_core::frame(ui, text)` with `gui_core::frame_ext(ui, text, hist)` once a
+  bounded history arena is allocated in the app; allocate a modest host text
+  buffer for `edit_copy`/`edit_cut` and feed NSPasteboard strings to
+  `edit_paste`; implement `NSTextInputClient` callbacks by calling
+  `ime_set_preedit`/`ime_update_preedit`/`ime_cancel`/`ime_commit` and then
+  rendering a frame; use `cursor_at` instead of the local
+  `cursor_for_node` flags policy for disabled/readonly and scrollbar hits; and
+  query `a11y_*` to export an accessibility tree (macOS NSAccessibility bridge
+  still to be written). `gui_metal_plan::edit_action` intentionally keeps its
+  old contract (Cmd+Z still reports `EDIT_NONE` in its existing tests); the app
+  can switch to `gui_core::edit_command` or extend it in a follow-up.
+- **Linux GL handoff (no GL app changes in this change):** same `frame_ext` +
+  history arena + clipboard buffer wiring around GLFW key/char callbacks;
+  `gui_gl_app.zcr` currently maps only navigation/edit keys and forwards chars
+  as `text_event`; add clipboard/IME callbacks and use `cursor_at` with
+  `glfwSetCursor` (cursor objects not yet implemented in the GL host).
 
 ## Draw-list format
 
@@ -420,7 +619,8 @@ the core library.
    pixels.
 
 `tests/gui_widgets.zcr` is the companion headless widget suite (kept separate
-so each compiled suite remains within the runner's 2 MiB capture budget):
+so each compiled suite remains within the runner's capture budget; the runner
+`CAP` was raised from 2 MiB to 4 MiB for the shared core growth):
 
 1. scroll containers: vertical and horizontal content extents, scroll max and
    padding, fixed/percent/auto layout interaction, content-rect clipping in
@@ -443,6 +643,32 @@ so each compiled suite remains within the runner's 2 MiB capture budget):
 fixture (exit status 42) wired into `tests/core_acceptance.py`; it exercises
 the original core/software/GPU scene plus the scroll/text-input/toggle/slider
 widget slice, including GPU encoding of the widget draw list.
+
+`tests/gui_editing.zcr` is the companion shared editing/polish suite (154
+items, deterministic, no golden snapshots):
+
+1. undo/redo history arena sizing/validation, per-operation undo/redo stack,
+   selection replacement, Backspace/Delete, per-field independence, keyboard
+   Ctrl/Meta shortcuts through `frame_ext`, bounded-pool eviction, malformed
+   history rejection; clipboard copy/cut/paste/select-all, buffer bounds,
+   atomic full-slot rejection, readonly/disabled command rejection;
+2. IME preedit set/update/cancel, bounded storage and slot reuse, inline
+   preedit/underline/caret draw commands, commit with undo, focus/disable/
+   readonly cleanup and multi-line composition;
+3. single-line horizontal scrolling with clipped text/selection/caret pixels,
+   Home/End scroll, click mapping, ignored newline events; multi-line line
+   measurement/caret mapping, per-line selection draw, Enter/newline editing,
+   Up/Down/Home/End navigation and vertical caret scrolling;
+4. disabled hover/active/focus cleanup, hit/focus/event suppression, dim
+   overlay pixels, toggle/slider/editable state; readonly focus/navigation,
+   select-all/copy, suppressed mutations and restoration;
+5. vertical/horizontal scrollbar track/thumb geometry, draw commands and
+   software pixels, thumb drag, track click, wheel thumb updates, hidden bars
+   without overflow/disabled containers;
+6. centered/right button labels, word-wrapped label measurement and clipped
+   draw, toggle checkmark glyph, slider ticks/pixels, accessibility roles/names/
+   values/children/pre-order traversal, cursor shape queries, and GPU/software
+   structural acceptance of the new draw lists.
 
 `tests/gpu.zcr` is the GPU encoder suite:
 
@@ -484,6 +710,7 @@ Run the suites with:
 ```sh
 ./bin/zincar test gui --strict --trust          # 460 headless UI items
 ./bin/zincar test gui_widgets --strict --trust  # 195 widget/interaction items
+./bin/zincar test gui_editing --strict --trust  # 154 editing/polish/a11y items
 ./bin/zincar test gpu --strict --trust          # 110 GPU encoder items
 ./bin/zincar test metal --strict --trust        # 78 Metal planning/shader/policy items
 python3 -I -B tests/c_abi_linux.py              # C ABI suite; also emits, links
@@ -502,6 +729,16 @@ bytes), a 256-byte text arena and a 160x80 RGBA framebuffer (51,200 bytes) —
 demo measured **392 KB maximum RSS** with `/usr/bin/time -v` (local
 observation, not a CI guarantee; most of it is the process image and runtime
 stack).
+
+The shared editing/polish layer adds no per-frame allocations and no change to
+the default UI arena/node/draw/event strides. Explicit optional state is: one
+64-byte preedit slot in the text arena allocated lazily only when IME preedit
+is first set and reused thereafter; one 12-word snapshot per history record
+plus an 8-word header and 2 words per node in the caller-owned history arena
+(e.g., 8 nodes/6 records = 96 words = 768 bytes; 1,024 nodes/64 records =
+2,824 words = 22,592 bytes); and six header words used for IME/scrollbar state.
+The runner's compiler-capture buffer `CAP` increased from 2 MiB to 4 MiB solely
+for test compilation (not part of the runtime/UI memory budget).
 
 The Linux GL prototype fixes all storage at startup in `hosted_entry`:
 

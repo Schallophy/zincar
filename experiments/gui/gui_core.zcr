@@ -23,6 +23,7 @@ pub const MAGIC = 0x5A475549;
 pub const ERR_INVALID = -1;
 pub const ERR_FULL = -2;
 pub const ERR_ARG = -3;
+pub const ERR_READONLY = -4;
 
 pub const HDR_WORDS = 64;
 pub const NODE_WORDS = 32;
@@ -47,6 +48,15 @@ pub const FLAG_LAYER = 32;
 pub const FLAG_SCROLL = 64;
 pub const FLAG_TOGGLE = 128;
 pub const FLAG_SLIDER = 256;
+pub const FLAG_DISABLED = 512;
+pub const FLAG_MULTILINE = 1024;
+pub const FLAG_WRAP = 2048;
+pub const FLAG_ALIGN_CENTER = 4096;
+pub const FLAG_ALIGN_RIGHT = 8192;
+pub const FLAG_SCROLLBAR = 16384;
+pub const FLAG_TICKS = 32768;
+pub const FLAG_CHECKMARK = 65536;
+pub const FLAG_READONLY = 131072;
 
 pub const EV_NONE = 0;
 pub const EV_POINTER_MOVE = 1;
@@ -62,6 +72,7 @@ pub const BUTTON_LEFT = 0;
 pub const MOD_SHIFT = 1;
 pub const MOD_CTRL = 2;
 pub const MOD_ALT = 4;
+pub const MOD_META = 8;
 
 pub const KEY_BACKSPACE = 8;
 pub const KEY_TAB = 9;
@@ -75,6 +86,12 @@ pub const KEY_UP = 38;
 pub const KEY_RIGHT = 39;
 pub const KEY_DOWN = 40;
 pub const KEY_DELETE = 46;
+pub const KEY_A = 65;
+pub const KEY_C = 67;
+pub const KEY_V = 86;
+pub const KEY_X = 88;
+pub const KEY_Y = 89;
+pub const KEY_Z = 90;
 
 pub const COLOR_BG = 0x101418FF;
 pub const COLOR_FG = 0xE8EAEDFF;
@@ -87,10 +104,65 @@ pub const COLOR_ACCENT = 0x4C8DFFFF;
 pub const COLOR_TRACK = 0x2F3B4AFF;
 pub const COLOR_SELECTION = 0x4C8DFF66;
 pub const COLOR_CARET = 0xE8EAEDFF;
+pub const COLOR_PREEDIT = 0xE8EAEDFF;
+pub const COLOR_PREEDIT_UNDERLINE = 0x4C8DFFFF;
+pub const COLOR_DISABLED = 0x10141880;
+pub const COLOR_SCROLLBAR_TRACK = 0x00000066;
+pub const COLOR_SCROLLBAR_THUMB = 0x9AAFC4FF;
+pub const COLOR_TICK = 0x5C6B7EFF;
+
+// Multi-line text metrics and interaction constants.
+pub const LINE_HEIGHT = 9;
+pub const SCROLLBAR_SIZE = 6;
+pub const MIN_THUMB = 8;
+pub const MAX_TICKS = 32;
+
+pub const CURSOR_ARROW = 0;
+pub const CURSOR_IBEAM = 1;
+pub const CURSOR_HAND = 2;
+
+pub const ROLE_NONE = 0;
+pub const ROLE_GENERIC = 1;
+pub const ROLE_GROUP = 2;
+pub const ROLE_LABEL = 3;
+pub const ROLE_BUTTON = 4;
+pub const ROLE_CHECKBOX = 5;
+pub const ROLE_SLIDER = 6;
+pub const ROLE_TEXT_FIELD = 7;
+pub const ROLE_TEXT_AREA = 8;
+pub const ROLE_SCROLL = 9;
+
+pub const EDIT_NONE = 0;
+pub const EDIT_SELECT_ALL = 1;
+pub const EDIT_COPY = 2;
+pub const EDIT_CUT = 3;
+pub const EDIT_PASTE = 4;
+pub const EDIT_UNDO = 5;
+pub const EDIT_REDO = 6;
 
 // Largest accepted slider maximum; keeps value/track rounding products
 // comfortably inside checked i64 arithmetic.
 pub const MAX_SLIDER = 1000000;
+
+// Editing-history arena: header + per-node undo/redo heads + fixed records.
+pub const EDIT_HDR_WORDS = 8;
+pub const EDIT_NODE_WORDS = 2;
+pub const EDIT_REC_WORDS = 12;
+const EDIT_MAGIC = 0x5A474548;
+const EDIT_VERSION = 1;
+const EH_MAGIC = 0;
+const EH_VERSION = 1;
+const EH_WORDS = 2;
+const EH_NODE_CAP = 3;
+const EH_REC_CAP = 4;
+const EH_REC_OFF = 5;
+const EH_FREE_HEAD = 6;
+const EH_ERR = 7;
+const ER_NEXT = 0;
+const ER_LEN = 1;
+const ER_CARET = 2;
+const ER_ANCHOR = 3;
+const ER_TEXT = 4;
 
 // Header word offsets.
 const H_MAGIC = 0;
@@ -134,6 +206,12 @@ const H_WHEEL_DX = 37;
 const H_WHEEL_DY = 38;
 const H_EV_DROPPED = 39;
 const H_WHEEL_SCROLL = 40;
+const H_IME_OFF = 41;
+const H_IME_LEN = 42;
+const H_IME_NODE = 43;
+const H_IME_CARET = 44;
+const H_BAR_NODE = 45;
+const H_BAR_GRAB = 46;
 
 // Node word offsets.
 const N_PARENT = 0;
@@ -386,6 +464,12 @@ pub fn init(mem: []mut i64, text: []mut u8, width: i64, height: i64,
     mem[self::H_WHEEL_DY] = 0;
     mem[self::H_EV_DROPPED] = 0;
     mem[self::H_WHEEL_SCROLL] = -1;
+    mem[self::H_IME_OFF] = -1;
+    mem[self::H_IME_LEN] = 0;
+    mem[self::H_IME_NODE] = -1;
+    mem[self::H_IME_CARET] = 0;
+    mem[self::H_BAR_NODE] = -1;
+    mem[self::H_BAR_GRAB] = 0;
 
     // Root node 0: a column container filling the viewport, clipping to it.
     let root = node_off;
@@ -521,8 +605,10 @@ pub fn node_set_flags(ui: []mut i64, id: i64, flags: i64) i64 {
     if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
     if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
     let base = self::node_base(ui, id);
+    let old_flags = ui[base + self::N_FLAGS];
     ui[base + self::N_FLAGS] = flags;
-    if ((flags & self::FLAG_HIDDEN) != 0) {
+    let suppress = (flags & (self::FLAG_HIDDEN | self::FLAG_DISABLED)) != 0;
+    if (suppress) {
         let hot = ui[self::H_HOT];
         if (hot >= 0 && self::in_subtree(ui, hot, id) != 0) { ui[self::H_HOT] = -1; }
         let active = ui[self::H_ACTIVE];
@@ -531,6 +617,21 @@ pub fn node_set_flags(ui: []mut i64, id: i64, flags: i64) i64 {
         if (focus >= 0 && self::in_subtree(ui, focus, id) != 0) { ui[self::H_FOCUS] = -1; }
         let clicked = ui[self::H_CLICKED];
         if (clicked >= 0 && self::in_subtree(ui, clicked, id) != 0) { ui[self::H_CLICKED] = -1; }
+        let bar = ui[self::H_BAR_NODE];
+        if (bar >= 0 && self::in_subtree(ui, bar, id) != 0) {
+            ui[self::H_BAR_NODE] = -1;
+            ui[self::H_BAR_GRAB] = 0;
+        }
+    }
+    let lost_editable = (old_flags & self::FLAG_EDITABLE) != 0 &&
+        (flags & self::FLAG_EDITABLE) == 0;
+    if (suppress || lost_editable || (flags & self::FLAG_READONLY) != 0) {
+        let ime = ui[self::H_IME_NODE];
+        if (ime >= 0 && self::in_subtree(ui, ime, id) != 0) {
+            ui[self::H_IME_LEN] = 0;
+            ui[self::H_IME_CARET] = 0;
+            ui[self::H_IME_NODE] = -1;
+        }
     }
     self::mark_full_dirty(ui);
     return 0;
@@ -591,6 +692,13 @@ fn ensure_text_slot(ui: []mut i64, text: []mut u8, id: i64) i64 {
     return off;
 }
 
+fn ime_cancel_if_node(ui: []mut i64, id: i64) {
+    if (ui[self::H_IME_NODE] != id) { return; }
+    ui[self::H_IME_LEN] = 0;
+    ui[self::H_IME_CARET] = 0;
+    ui[self::H_IME_NODE] = -1;
+}
+
 pub fn node_set_text(ui: []mut i64, text: []mut u8, id: i64, src: scoped []u8) i64 {
     if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
     if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
@@ -608,6 +716,7 @@ pub fn node_set_text(ui: []mut i64, text: []mut u8, id: i64, src: scoped []u8) i
     ui[base + self::N_TEXT_LEN] = n;
     ui[base + self::N_CARET] = n;
     ui[base + self::N_ANCHOR] = n;
+    self::ime_cancel_if_node(ui, id);
     self::mark_node_dirty(ui, id);
     return 0;
 }
@@ -633,6 +742,7 @@ pub fn node_append_text(ui: []mut i64, text: []mut u8, id: i64, src: scoped []u8
     ui[base + self::N_TEXT_LEN] = new_len;
     ui[base + self::N_CARET] = new_len;
     ui[base + self::N_ANCHOR] = new_len;
+    self::ime_cancel_if_node(ui, id);
     self::mark_node_dirty(ui, id);
     return 0;
 }
@@ -712,8 +822,375 @@ fn text_store_state(ui: []mut i64, text: []mut u8, id: i64,
     return 1;
 }
 
-fn text_insert_cp(ui: []mut i64, text: []mut u8, id: i64, cp: i64) i64 {
-    if (cp < 32 || cp > 1114111) { return 0; }
+// ---------------------------------------------------------------------------
+// Bounded per-field undo/redo history arena.
+//
+// The arena is caller-owned and independent of the UI/text arenas:
+//   header (8 words) + per-node undo/redo heads (2 words each) +
+//   fixed 12-word snapshot records (next, len, caret, anchor, 64 text bytes).
+// It is optional: frame() and edit APIs accept an empty slice to skip history.
+
+pub fn edit_arena_words(nodes: i64, records: i64) i64 {
+    if (nodes < 1 || nodes > 1000000 || records < 1 || records > 1000000) {
+        return -1;
+    }
+    return self::EDIT_HDR_WORDS + nodes * self::EDIT_NODE_WORDS +
+        records * self::EDIT_REC_WORDS;
+}
+
+pub fn edit_init(mem: []mut i64, nodes: i64, records: i64) []mut i64 {
+    let none: []mut i64 = 0;
+    let need = self::edit_arena_words(nodes, records);
+    if (need < 0 || need > len(mem)) { return none; }
+    var i = 0;
+    while (i < need) {
+        mem[i] = 0;
+        i = i + 1;
+    }
+    let rec_off = self::EDIT_HDR_WORDS + nodes * self::EDIT_NODE_WORDS;
+    mem[self::EH_MAGIC] = self::EDIT_MAGIC;
+    mem[self::EH_VERSION] = self::EDIT_VERSION;
+    mem[self::EH_WORDS] = need;
+    mem[self::EH_NODE_CAP] = nodes;
+    mem[self::EH_REC_CAP] = records;
+    mem[self::EH_REC_OFF] = rec_off;
+    mem[self::EH_FREE_HEAD] = 0;
+    mem[self::EH_ERR] = 0;
+    var d = 0;
+    while (d < nodes * self::EDIT_NODE_WORDS) {
+        mem[self::EDIT_HDR_WORDS + d] = -1;
+        d = d + 1;
+    }
+    var r = 0;
+    while (r < records) {
+        let rb = rec_off + r * self::EDIT_REC_WORDS;
+        var next = r + 1;
+        if (next >= records) { next = -1; }
+        mem[rb + self::ER_NEXT] = next;
+        r = r + 1;
+    }
+    return mem[0..need];
+}
+
+fn edit_ok(hist: []mut i64) bool {
+    if (len(hist) < self::EDIT_HDR_WORDS) { return false; }
+    if (hist[self::EH_MAGIC] != self::EDIT_MAGIC) { return false; }
+    if (hist[self::EH_VERSION] != self::EDIT_VERSION) { return false; }
+    let nodes = hist[self::EH_NODE_CAP];
+    let recs = hist[self::EH_REC_CAP];
+    if (nodes < 1 || nodes > 1000000 || recs < 1 || recs > 1000000) {
+        return false;
+    }
+    let rec_off = hist[self::EH_REC_OFF];
+    if (rec_off != self::EDIT_HDR_WORDS + nodes * self::EDIT_NODE_WORDS) {
+        return false;
+    }
+    let total = rec_off + recs * self::EDIT_REC_WORDS;
+    if (hist[self::EH_WORDS] != total || total > len(hist)) { return false; }
+    let free = hist[self::EH_FREE_HEAD];
+    if (free < -1 || free >= recs) { return false; }
+    return true;
+}
+
+pub fn edit_valid(hist: []mut i64) i64 {
+    if (self::edit_ok(hist)) { return 1; }
+    return 0;
+}
+
+fn hist_rec_base(hist: []mut i64, idx: i64) i64 {
+    return hist[self::EH_REC_OFF] + idx * self::EDIT_REC_WORDS;
+}
+
+fn hist_dir(hist: []mut i64, id: i64) i64 {
+    return self::EDIT_HDR_WORDS + id * self::EDIT_NODE_WORDS;
+}
+
+fn hist_free_rec(hist: []mut i64, idx: i64) {
+    if (idx < 0) { return; }
+    let rb = self::hist_rec_base(hist, idx);
+    hist[rb + self::ER_NEXT] = hist[self::EH_FREE_HEAD];
+    hist[self::EH_FREE_HEAD] = idx;
+}
+
+fn hist_free_chain(hist: []mut i64, idx: i64) {
+    var cur = idx;
+    while (cur >= 0) {
+        let rb = self::hist_rec_base(hist, cur);
+        let next = hist[rb + self::ER_NEXT];
+        self::hist_free_rec(hist, cur);
+        cur = next;
+    }
+}
+
+pub fn edit_clear(hist: []mut i64, id: i64) i64 {
+    if (!self::edit_ok(hist)) { return self::ERR_INVALID; }
+    if (id < 0 || id >= hist[self::EH_NODE_CAP]) { return self::ERR_ARG; }
+    let dir = self::hist_dir(hist, id);
+    self::hist_free_chain(hist, hist[dir]);
+    self::hist_free_chain(hist, hist[dir + 1]);
+    hist[dir] = -1;
+    hist[dir + 1] = -1;
+    return 0;
+}
+
+pub fn edit_clear_all(hist: []mut i64) i64 {
+    if (!self::edit_ok(hist)) { return self::ERR_INVALID; }
+    let nodes = hist[self::EH_NODE_CAP];
+    var id = 0;
+    while (id < nodes) {
+        self::edit_clear(hist, id);
+        id = id + 1;
+    }
+    return 0;
+}
+
+// Push a snapshot of the node's current text/caret/anchor onto the undo or
+// redo chain. clear_redo != 0 drops the node's redo stack (new edit). Returns
+// 1 when a record was stored, 0 when history is unavailable/full.
+fn hist_push(ui: []mut i64, text: []mut u8, hist: []mut i64, id: i64,
+             which: i64, clear_redo: i64) i64 {
+    if (!self::edit_ok(hist)) { return 0; }
+    if (id < 0 || id >= hist[self::EH_NODE_CAP]) { return 0; }
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    let dir = self::hist_dir(hist, id);
+    if (clear_redo != 0) {
+        self::hist_free_chain(hist, hist[dir + 1]);
+        hist[dir + 1] = -1;
+    }
+    if (hist[self::EH_FREE_HEAD] < 0) {
+        let head_off = dir + which;
+        var cur = hist[head_off];
+        var prev = -1;
+        while (cur >= 0) {
+            let rb = self::hist_rec_base(hist, cur);
+            let next = hist[rb + self::ER_NEXT];
+            if (next < 0) { break; }
+            prev = cur;
+            cur = next;
+        }
+        if (cur < 0) { return 0; }
+        if (prev < 0) { hist[head_off] = -1; }
+        else {
+            let pb = self::hist_rec_base(hist, prev);
+            hist[pb + self::ER_NEXT] = -1;
+        }
+        self::hist_free_rec(hist, cur);
+    }
+    let slot = hist[self::EH_FREE_HEAD];
+    if (slot < 0) { return 0; }
+    let rb = self::hist_rec_base(hist, slot);
+    hist[self::EH_FREE_HEAD] = hist[rb + self::ER_NEXT];
+    let base = self::node_base(ui, id);
+    var n = ui[base + self::N_TEXT_LEN];
+    if (n < 0) { n = 0; }
+    if (n > self::TEXT_SLOT) { n = self::TEXT_SLOT; }
+    let off = ui[base + self::N_TEXT_OFF];
+    let readable = 1;
+    if (off < 0 || off + n > len(text)) {
+        n = 0;
+    }
+    hist[rb + self::ER_LEN] = n;
+    hist[rb + self::ER_CARET] = self::clamp_i64(ui[base + self::N_CARET], 0, n);
+    hist[rb + self::ER_ANCHOR] = self::clamp_i64(ui[base + self::N_ANCHOR], 0, n);
+    var w = 0;
+    while (w < 8) {
+        var word: u64 = 0;
+        var k = 0;
+        while (k < 8) {
+            let bi = w * 8 + k;
+            var b: u64 = 0;
+            if (bi < n && off >= 0 && off + bi < len(text)) {
+                b = text[off + bi].trunc_u64();
+            }
+            word = word | (b << (k * 8).trunc_u64());
+            k = k + 1;
+        }
+        hist[rb + self::ER_TEXT + w] = word.trunc_i64();
+        w = w + 1;
+    }
+    hist[rb + self::ER_NEXT] = hist[dir + which];
+    hist[dir + which] = slot;
+    return readable;
+}
+
+fn hist_apply(ui: []mut i64, text: []mut u8, id: i64, snap: []u8,
+              n: i64, caret: i64, anchor: i64) i64 {
+    let base = self::node_base(ui, id);
+    var slot = ui[base + self::N_TEXT_OFF];
+    if (n > 0) {
+        if (slot < 0) {
+            slot = self::ensure_text_slot(ui, text, id);
+            if (slot < 0) { return slot; }
+        }
+        if (slot + self::TEXT_SLOT > len(text)) { return self::ERR_FULL; }
+        var i = 0;
+        while (i < n) {
+            text[slot + i] = snap[i];
+            i = i + 1;
+        }
+    }
+    ui[base + self::N_TEXT_LEN] = n;
+    let c = self::clamp_i64(caret, 0, n);
+    let a = self::clamp_i64(anchor, 0, n);
+    ui[base + self::N_CARET] = c;
+    ui[base + self::N_ANCHOR] = a;
+    self::mark_node_dirty(ui, id);
+    return 0;
+}
+
+fn edit_can(ui: []mut i64, hist: []mut i64, id: i64, which: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    if (!self::edit_ok(hist)) { return 0; }
+    if (id < 0 || id >= hist[self::EH_NODE_CAP]) { return 0; }
+    let dir = self::hist_dir(hist, id);
+    if (hist[dir + which] < 0) { return 0; }
+    return 1;
+}
+
+pub fn can_undo(ui: []mut i64, hist: []mut i64, id: i64) i64 {
+    return self::edit_can(ui, hist, id, 0);
+}
+
+pub fn can_redo(ui: []mut i64, hist: []mut i64, id: i64) i64 {
+    return self::edit_can(ui, hist, id, 1);
+}
+
+fn hist_step(ui: []mut i64, text: []mut u8, hist: []mut i64, id: i64,
+             from: i64, to: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_EDITABLE) == 0) { return self::ERR_ARG; }
+    if ((flags & (self::FLAG_DISABLED | self::FLAG_READONLY)) != 0) {
+        return self::ERR_READONLY;
+    }
+    if (!self::edit_ok(hist)) { return 0; }
+    if (id < 0 || id >= hist[self::EH_NODE_CAP]) { return 0; }
+    let dir = self::hist_dir(hist, id);
+    let head = hist[dir + from];
+    if (head < 0) { return 0; }
+    let rb = self::hist_rec_base(hist, head);
+    var n = hist[rb + self::ER_LEN];
+    if (n < 0) { n = 0; }
+    if (n > self::TEXT_SLOT) { n = self::TEXT_SLOT; }
+    let old_caret = hist[rb + self::ER_CARET];
+    let old_anchor = hist[rb + self::ER_ANCHOR];
+    var snap: [64]u8 = [];
+    var i = 0;
+    while (i < n) {
+        let w = hist[rb + self::ER_TEXT + i / 8];
+        let word: u64 = w.trunc_u64();
+        let shift = ((i % 8) * 8).trunc_u64();
+        snap[i] = ((word >> shift) & 255).trunc_u8();
+        i = i + 1;
+    }
+    // Reserve a slot before mutating history/free list so restore cannot fail.
+    if (n > 0 && ui[base + self::N_TEXT_OFF] < 0) {
+        let slot = self::ensure_text_slot(ui, text, id);
+        if (slot < 0) { return slot; }
+    }
+    // Pop the source record.
+    let next = hist[rb + self::ER_NEXT];
+    hist[dir + from] = next;
+    self::hist_free_rec(hist, head);
+    // Record the current state on the opposite stack.
+    self::hist_push(ui, text, hist, id, to, 0);
+    let ro: []u8 = snap;
+    let r = self::hist_apply(ui, text, id, ro, n, old_caret, old_anchor);
+    if (r < 0) { return r; }
+    return 1;
+}
+
+pub fn undo(ui: []mut i64, text: []mut u8, hist: []mut i64, id: i64) i64 {
+    return self::hist_step(ui, text, hist, id, 0, 1);
+}
+
+pub fn redo(ui: []mut i64, text: []mut u8, hist: []mut i64, id: i64) i64 {
+    return self::hist_step(ui, text, hist, id, 1, 0);
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 text mutation helpers.
+
+// Insert raw bytes at the caret, replacing any selection, as one bounded
+// operation. Returns 1 when changed, 0 for an empty no-op, or a negative error.
+fn text_insert_bytes(ui: []mut i64, text: []mut u8, hist: []mut i64,
+                     id: i64, src: []u8) i64 {
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & (self::FLAG_DISABLED | self::FLAG_READONLY)) != 0) {
+        return self::ERR_READONLY;
+    }
+    let add = len(src);
+    if (add <= 0) { return 0; }
+    let cur_len = ui[base + self::N_TEXT_LEN];
+    if (cur_len < 0 || cur_len > self::TEXT_SLOT) { return 0; }
+    let caret = self::text_clamp_pos(ui, text, id, ui[base + self::N_CARET]);
+    let anchor = self::text_clamp_pos(ui, text, id, ui[base + self::N_ANCHOR]);
+    var sel_lo = caret;
+    var sel_hi = caret;
+    if (anchor < caret) { sel_lo = anchor; sel_hi = caret; }
+    else if (caret < anchor) { sel_lo = caret; sel_hi = anchor; }
+    let removed = sel_hi - sel_lo;
+    let remaining = cur_len - removed;
+    if (remaining < 0 || remaining + add > self::TEXT_SLOT) {
+        return self::ERR_FULL;
+    }
+    var slot = ui[base + self::N_TEXT_OFF];
+    if (slot < 0) {
+        slot = self::ensure_text_slot(ui, text, id);
+        if (slot < 0) { return slot; }
+    }
+    if (slot < 0 || slot + self::TEXT_SLOT > len(text)) { return self::ERR_FULL; }
+    // Snapshot the inserted bytes so callers may pass a slice that aliases the
+    // node's text slot (for example, node_text(ui, text, id)).
+    var copy_src: [64]u8 = [];
+    var s = 0;
+    while (s < add) {
+        copy_src[s] = src[s];
+        s = s + 1;
+    }
+    self::hist_push(ui, text, hist, id, 0, 1);
+    var len_after = cur_len;
+    if (removed > 0) {
+        var i = 0;
+        while (i < cur_len - sel_hi) {
+            text[slot + sel_lo + i] = text[slot + sel_hi + i];
+            i = i + 1;
+        }
+        len_after = cur_len - removed;
+        ui[base + self::N_TEXT_LEN] = len_after;
+    }
+    var j = len_after;
+    while (j > sel_lo) {
+        text[slot + j - 1 + add] = text[slot + j - 1];
+        j = j - 1;
+    }
+    var k = 0;
+    while (k < add) {
+        text[slot + sel_lo + k] = copy_src[k];
+        k = k + 1;
+    }
+    ui[base + self::N_TEXT_LEN] = len_after + add;
+    let newc = sel_lo + add;
+    ui[base + self::N_CARET] = newc;
+    ui[base + self::N_ANCHOR] = newc;
+    self::mark_node_dirty(ui, id);
+    return 1;
+}
+
+fn text_insert_cp(ui: []mut i64, text: []mut u8, hist: []mut i64, id: i64,
+                  cp: i64) i64 {
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & (self::FLAG_DISABLED | self::FLAG_READONLY)) != 0) { return 0; }
+    if (cp == 10) {
+        if ((flags & self::FLAG_MULTILINE) == 0) { return 0; }
+    } else if (cp < 32 || cp > 1114111) {
+        return 0;
+    }
     if (cp >= 55296 && cp <= 57343) { return 0; }
     var enc: [4]u8 = [];
     var n = 0;
@@ -736,56 +1213,19 @@ fn text_insert_cp(ui: []mut i64, text: []mut u8, id: i64, cp: i64) i64 {
         enc[3] = (128 | (cp & 63)).trunc_u8();
         n = 4;
     }
-    let base = self::node_base(ui, id);
-    let cur_len = ui[base + self::N_TEXT_LEN];
-    if (cur_len < 0 || cur_len > self::TEXT_SLOT) { return 0; }
-    let caret = self::text_clamp_pos(ui, text, id, ui[base + self::N_CARET]);
-    let anchor = self::text_clamp_pos(ui, text, id, ui[base + self::N_ANCHOR]);
-    var sel_lo = caret;
-    var sel_hi = caret;
-    if (anchor < caret) { sel_lo = anchor; sel_hi = caret; }
-    else if (caret < anchor) { sel_lo = caret; sel_hi = anchor; }
-    let removed = sel_hi - sel_lo;
-    let remaining = cur_len - removed;
-    if (remaining < 0 || remaining + n > self::TEXT_SLOT) { return 0; }
-    var slot = ui[base + self::N_TEXT_OFF];
-    if (slot < 0) {
-        slot = self::ensure_text_slot(ui, text, id);
-        if (slot < 0) { return 0; }
-    }
-    if (slot < 0 || slot + self::TEXT_SLOT > len(text)) { return 0; }
-    var len_after = cur_len;
-    if (removed > 0) {
-        var i = 0;
-        while (i < cur_len - sel_hi) {
-            text[slot + sel_lo + i] = text[slot + sel_hi + i];
-            i = i + 1;
-        }
-        len_after = cur_len - removed;
-        ui[base + self::N_TEXT_LEN] = len_after;
-    }
-    var j = len_after;
-    while (j > sel_lo) {
-        text[slot + j - 1 + n] = text[slot + j - 1];
-        j = j - 1;
-    }
-    var k = 0;
-    while (k < n) {
-        text[slot + sel_lo + k] = enc[k];
-        k = k + 1;
-    }
-    ui[base + self::N_TEXT_LEN] = len_after + n;
-    let newc = sel_lo + n;
-    ui[base + self::N_CARET] = newc;
-    ui[base + self::N_ANCHOR] = newc;
-    self::mark_node_dirty(ui, id);
-    return 1;
+    let ro: []u8 = enc;
+    let r = self::text_insert_bytes(ui, text, hist, id, ro[0..n]);
+    if (r > 0) { return 1; }
+    return 0;
 }
 
 // Delete the current selection, or one scalar before (backwards) or after the
 // caret. Returns 1 when text or selection state changed.
-fn text_delete_key(ui: []mut i64, text: []mut u8, id: i64, backwards: i64) i64 {
+fn text_delete_key(ui: []mut i64, text: []mut u8, hist: []mut i64,
+                   id: i64, backwards: i64) i64 {
     let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & (self::FLAG_DISABLED | self::FLAG_READONLY)) != 0) { return 0; }
     let cur_len = ui[base + self::N_TEXT_LEN];
     if (cur_len <= 0) { return 0; }
     let off = ui[base + self::N_TEXT_OFF];
@@ -814,6 +1254,7 @@ fn text_delete_key(ui: []mut i64, text: []mut u8, id: i64, backwards: i64) i64 {
         start = caret;
         end = self::text_next_index(text, off, caret, cur_len);
     }
+    self::hist_push(ui, text, hist, id, 0, 1);
     let tail = cur_len - end;
     var i = 0;
     while (i < tail) {
@@ -868,6 +1309,463 @@ fn text_set_edge(ui: []mut i64, text: []mut u8, id: i64,
     if (extend == 0 || anchor == caret) { anchor = caret; }
     if (extend == 0) { anchor = dest; }
     return self::text_store_state(ui, text, id, anchor, dest);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-line / wrapping helpers (byte based, matching the 5x7 font advance).
+
+fn text_readable(ui: []mut i64, text: []mut u8, id: i64) bool {
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0) { return false; }
+    if (n > self::TEXT_SLOT) { return false; }
+    let off = ui[base + self::N_TEXT_OFF];
+    if (off < 0 || off + n > len(text)) { return false; }
+    return true;
+}
+
+fn line_start(ui: []mut i64, text: []mut u8, id: i64, pos: i64) i64 {
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0) { return 0; }
+    let off = ui[base + self::N_TEXT_OFF];
+    if (off < 0 || off + n > len(text)) { return 0; }
+    var p = self::clamp_i64(pos, 0, n);
+    while (p > 0) {
+        if (text[off + p - 1] == 10) { break; }
+        p = p - 1;
+    }
+    return p;
+}
+
+fn line_end(ui: []mut i64, text: []mut u8, id: i64, pos: i64) i64 {
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0) { return 0; }
+    let off = ui[base + self::N_TEXT_OFF];
+    if (off < 0 || off + n > len(text)) { return 0; }
+    var p = self::clamp_i64(pos, 0, n);
+    while (p < n) {
+        if (text[off + p] == 10) { break; }
+        p = p + 1;
+    }
+    return p;
+}
+
+fn lines_before(ui: []mut i64, text: []mut u8, id: i64, pos: i64) i64 {
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0) { return 0; }
+    let off = ui[base + self::N_TEXT_OFF];
+    if (off < 0 || off + n > len(text)) { return 0; }
+    var p = self::clamp_i64(pos, 0, n);
+    var lines = 0;
+    var i = 0;
+    while (i < p) {
+        if (text[off + i] == 10) { lines = lines + 1; }
+        i = i + 1;
+    }
+    return lines;
+}
+
+fn newline_count(ui: []mut i64, text: []mut u8, id: i64) i64 {
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0) { return 0; }
+    let off = ui[base + self::N_TEXT_OFF];
+    if (off < 0 || off + n > len(text)) { return 0; }
+    var count = 0;
+    var i = 0;
+    while (i < n) {
+        if (text[off + i] == 10) { count = count + 1; }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn line_start_index(ui: []mut i64, text: []mut u8, id: i64, want: i64) i64 {
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0 || want <= 0) { return 0; }
+    let off = ui[base + self::N_TEXT_OFF];
+    if (off < 0 || off + n > len(text)) { return 0; }
+    var line = 0;
+    var start = 0;
+    var i = 0;
+    while (i < n) {
+        if (text[off + i] == 10) {
+            line = line + 1;
+            start = i + 1;
+            if (line >= want) { return start; }
+        }
+        i = i + 1;
+    }
+    return start;
+}
+
+fn line_end_index(ui: []mut i64, text: []mut u8, id: i64, want: i64) i64 {
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0) { return 0; }
+    let off = ui[base + self::N_TEXT_OFF];
+    if (off < 0 || off + n > len(text)) { return 0; }
+    var i = self::line_start_index(ui, text, id, want);
+    while (i < n) {
+        if (text[off + i] == 10) { break; }
+        i = i + 1;
+    }
+    return i;
+}
+
+// End byte of the next wrapped line in [start, end); breaks at the last space
+// when possible, otherwise at max_cols bytes.
+fn wrap_line_end(text: []u8, off: i64, start: i64, end: i64, max_cols: i64) i64 {
+    if (start >= end) { return end; }
+    var cols = 0;
+    var i = start;
+    var last_space = -1;
+    while (i < end && cols < max_cols) {
+        if (text[off + i] == 32) { last_space = i; }
+        cols = cols + 1;
+        i = i + 1;
+    }
+    if (i >= end) { return end; }
+    if (last_space > start) { return last_space; }
+    return i;
+}
+
+fn wrapped_line_count(ui: []mut i64, text: []mut u8, id: i64) i64 {
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    if (n <= 0) { return 0; }
+    let off = ui[base + self::N_TEXT_OFF];
+    if (off < 0 || off + n > len(text)) { return 0; }
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_WRAP) == 0 || (flags & self::FLAG_EDITABLE) != 0) {
+        return self::newline_count(ui, text, id) + 1;
+    }
+    let max_cols = ui[base + self::N_CW] / gui_font::ADVANCE;
+    let cols = self::max_i64_local(max_cols, 1);
+    var count = 1;
+    var start = 0;
+    while (start < n) {
+        var end = start;
+        while (end < n && text[off + end] != 10) { end = end + 1; }
+        var line = start;
+        if (line >= end) {
+            // empty explicit line
+        } else {
+            while (line < end) {
+                let le = self::wrap_line_end(text, off, line, end, cols);
+                if (le > line) { line = le; } else { line = line + 1; }
+                if (line < end) {
+                    count = count + 1;
+                    while (line < end && text[off + line] == 32) { line = line + 1; }
+                }
+            }
+        }
+        if (end >= n) { break; }
+        start = end + 1;
+        count = count + 1;
+    }
+    return count;
+}
+
+fn max_i64_local(a: i64, b: i64) i64 {
+    if (a > b) { return a; }
+    return b;
+}
+
+fn line_move(ui: []mut i64, text: []mut u8, id: i64, delta: i64,
+             extend: i64) i64 {
+    let base = self::node_base(ui, id);
+    var caret = self::text_clamp_pos(ui, text, id, ui[base + self::N_CARET]);
+    var anchor = self::text_clamp_pos(ui, text, id, ui[base + self::N_ANCHOR]);
+    if (self::text_readable(ui, text, id) == false) {
+        return 0;
+    }
+    let n = ui[base + self::N_TEXT_LEN];
+    let off = ui[base + self::N_TEXT_OFF];
+    let ls = self::line_start(ui, text, id, caret);
+    let col = caret - ls;
+    var target = caret;
+    if (delta < 0) {
+        if (ls <= 0) {
+            return 0;
+        }
+        let ps = self::line_start(ui, text, id, ls - 1);
+        let pe = ls - 1;
+        var mut_col = col;
+        if (mut_col > pe - ps) { mut_col = pe - ps; }
+        target = ps + mut_col;
+        target = self::text_snap_index(text, off, target, n);
+        if (target > pe) { target = pe; }
+    } else {
+        let le = self::line_end(ui, text, id, caret);
+        if (le >= n) {
+            return 0;
+        }
+        let ns = le + 1;
+        var ne = ns;
+        while (ne < n && text[off + ne] != 10) { ne = ne + 1; }
+        var mut_col2 = col;
+        if (mut_col2 > ne - ns) { mut_col2 = ne - ns; }
+        target = ns + mut_col2;
+        target = self::text_snap_index(text, off, target, n);
+        if (target > ne) { target = ne; }
+    }
+    if (extend == 0) { anchor = target; }
+    return self::text_store_state(ui, text, id, anchor, target);
+}
+
+fn line_edge(ui: []mut i64, text: []mut u8, id: i64, at_end: i64,
+             extend: i64) i64 {
+    let base = self::node_base(ui, id);
+    let caret = self::text_clamp_pos(ui, text, id, ui[base + self::N_CARET]);
+    var anchor = self::text_clamp_pos(ui, text, id, ui[base + self::N_ANCHOR]);
+    var dest = self::line_start(ui, text, id, caret);
+    if (at_end != 0) { dest = self::line_end(ui, text, id, caret); }
+    if (extend == 0) { anchor = dest; }
+    return self::text_store_state(ui, text, id, anchor, dest);
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard, IME and host-neutral editing commands.
+
+fn edit_node_ok(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_EDITABLE) == 0) { return self::ERR_ARG; }
+    if ((flags & self::FLAG_HIDDEN) != 0) { return self::ERR_ARG; }
+    if ((flags & self::FLAG_DISABLED) != 0) { return self::ERR_READONLY; }
+    return 0;
+}
+
+pub fn edit_command(key: i64, mods: i64) i64 {
+    if ((mods & (self::MOD_CTRL | self::MOD_META)) == 0) { return self::EDIT_NONE; }
+    if (key == self::KEY_A) { return self::EDIT_SELECT_ALL; }
+    if (key == self::KEY_C) { return self::EDIT_COPY; }
+    if (key == self::KEY_X) { return self::EDIT_CUT; }
+    if (key == self::KEY_V) { return self::EDIT_PASTE; }
+    if (key == self::KEY_Z) {
+        if ((mods & self::MOD_SHIFT) != 0) { return self::EDIT_REDO; }
+        return self::EDIT_UNDO;
+    }
+    if (key == self::KEY_Y) { return self::EDIT_REDO; }
+    return self::EDIT_NONE;
+}
+
+pub fn edit_selected_len(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    let a = self::text_selection_start(ui, id);
+    let b = self::text_selection_end(ui, id);
+    return b - a;
+}
+
+pub fn edit_copy(ui: []mut i64, text: []mut u8, id: i64, out: []mut u8) i64 {
+    let ok = self::edit_node_ok(ui, id);
+    if (ok < 0) { return ok; }
+    if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    let a = self::text_selection_start(ui, id);
+    let b = self::text_selection_end(ui, id);
+    let n = b - a;
+    if (n <= 0) { return 0; }
+    if (len(out) < n) { return self::ERR_FULL; }
+    let off = ui[base + self::N_TEXT_OFF];
+    let tlen = ui[base + self::N_TEXT_LEN];
+    if (off < 0 || a < 0 || b > tlen || off + b > len(text)) { return self::ERR_ARG; }
+    var i = 0;
+    while (i < n) {
+        out[i] = text[off + a + i];
+        i = i + 1;
+    }
+    return n;
+}
+
+pub fn edit_select_all(ui: []mut i64, text: []mut u8, id: i64) i64 {
+    let ok = self::edit_node_ok(ui, id);
+    if (ok < 0) { return ok; }
+    if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    self::text_store_state(ui, text, id, 0, ui[base + self::N_TEXT_LEN]);
+    return 0;
+}
+
+pub fn edit_cut(ui: []mut i64, text: []mut u8, hist: []mut i64, id: i64,
+                out: []mut u8) i64 {
+    let ok = self::edit_node_ok(ui, id);
+    if (ok < 0) { return ok; }
+    if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_READONLY) != 0) {
+        return self::ERR_READONLY;
+    }
+    let a = self::text_selection_start(ui, id);
+    let b = self::text_selection_end(ui, id);
+    let n = b - a;
+    if (n <= 0) { return 0; }
+    if (len(out) < n) { return self::ERR_FULL; }
+    let off = ui[base + self::N_TEXT_OFF];
+    let tlen = ui[base + self::N_TEXT_LEN];
+    if (off < 0 || b > tlen || off + b > len(text)) { return self::ERR_ARG; }
+    var i = 0;
+    while (i < n) {
+        out[i] = text[off + a + i];
+        i = i + 1;
+    }
+    self::text_delete_key(ui, text, hist, id, 1);
+    return n;
+}
+
+pub fn edit_paste(ui: []mut i64, text: []mut u8, hist: []mut i64, id: i64,
+                  src: []u8) i64 {
+    let ok = self::edit_node_ok(ui, id);
+    if (ok < 0) { return ok; }
+    if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_READONLY) != 0) {
+        return self::ERR_READONLY;
+    }
+    if (len(src) == 0) { return 0; }
+    let r = self::text_insert_bytes(ui, text, hist, id, src);
+    if (r < 0) { return r; }
+    return 0;
+}
+
+fn ime_ensure_slot(ui: []mut i64, text: []mut u8) i64 {
+    var off = ui[self::H_IME_OFF];
+    if (off >= 0) { return off; }
+    let cap = ui[self::H_TEXT_CAP];
+    off = ui[self::H_TEXT_USED];
+    if (off < 0 || off > cap || off + self::TEXT_SLOT > cap) { return self::ERR_FULL; }
+    if (off + self::TEXT_SLOT > len(text) || !self::text_arena_ok(ui, text)) {
+        return self::ERR_FULL;
+    }
+    ui[self::H_TEXT_USED] = off + self::TEXT_SLOT;
+    ui[self::H_IME_OFF] = off;
+    ui[self::H_IME_LEN] = 0;
+    ui[self::H_IME_CARET] = 0;
+    return off;
+}
+
+fn ime_clear_node(ui: []mut i64) i64 {
+    let old_node = ui[self::H_IME_NODE];
+    let old_len = ui[self::H_IME_LEN];
+    ui[self::H_IME_LEN] = 0;
+    ui[self::H_IME_CARET] = 0;
+    ui[self::H_IME_NODE] = -1;
+    if (old_node >= 0 && old_len > 0) { self::mark_node_dirty(ui, old_node); }
+    return 0;
+}
+
+fn ime_set(ui: []mut i64, text: []mut u8, src: []u8, caret: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    let fid = ui[self::H_FOCUS];
+    if (fid < 0) { return self::ERR_ARG; }
+    let ok = self::edit_node_ok(ui, fid);
+    if (ok < 0) { return ok; }
+    let base = self::node_base(ui, fid);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_READONLY) != 0) {
+        return self::ERR_READONLY;
+    }
+    if (len(src) > self::TEXT_SLOT) { return self::ERR_ARG; }
+    if (len(src) == 0) {
+        self::ime_clear_node(ui);
+        return 0;
+    }
+    let off = self::ime_ensure_slot(ui, text);
+    if (off < 0) { return off; }
+    var i = 0;
+    while (i < len(src)) {
+        text[off + i] = src[i];
+        i = i + 1;
+    }
+    let n = len(src);
+    var c = self::clamp_i64(caret, 0, n);
+    c = self::text_snap_index(text, off, c, n);
+    ui[self::H_IME_LEN] = n;
+    ui[self::H_IME_CARET] = c;
+    ui[self::H_IME_NODE] = fid;
+    self::mark_node_dirty(ui, fid);
+    return 0;
+}
+
+pub fn ime_set_preedit(ui: []mut i64, text: []mut u8, src: []u8, caret: i64) i64 {
+    return self::ime_set(ui, text, src, caret);
+}
+
+pub fn ime_update_preedit(ui: []mut i64, text: []mut u8, src: []u8,
+                          caret: i64) i64 {
+    return self::ime_set(ui, text, src, caret);
+}
+
+pub fn ime_cancel(ui: []mut i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    return self::ime_clear_node(ui);
+}
+
+pub fn ime_commit(ui: []mut i64, text: []mut u8, hist: []mut i64,
+                  src: []u8) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    let fid = ui[self::H_FOCUS];
+    if (fid < 0) { return self::ERR_ARG; }
+    let ok = self::edit_node_ok(ui, fid);
+    if (ok < 0) { self::ime_clear_node(ui); return ok; }
+    let base = self::node_base(ui, fid);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_READONLY) != 0) {
+        self::ime_clear_node(ui);
+        return self::ERR_READONLY;
+    }
+    self::ime_clear_node(ui);
+    if (len(src) == 0) { return 0; }
+    let r = self::text_insert_bytes(ui, text, hist, fid, src);
+    if (r < 0) { return r; }
+    return 0;
+}
+
+pub fn ime_active(ui: []mut i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (ui[self::H_IME_NODE] < 0 || ui[self::H_IME_LEN] <= 0) { return 0; }
+    return 1;
+}
+
+pub fn ime_preedit_len(ui: []mut i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (ui[self::H_IME_NODE] < 0) { return 0; }
+    let n = ui[self::H_IME_LEN];
+    if (n < 0) { return 0; }
+    if (n > self::TEXT_SLOT) { return self::TEXT_SLOT; }
+    return n;
+}
+
+pub fn ime_preedit_caret(ui: []mut i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (ui[self::H_IME_NODE] < 0) { return 0; }
+    let n = self::ime_preedit_len(ui);
+    return self::clamp_i64(ui[self::H_IME_CARET], 0, n);
+}
+
+pub fn ime_preedit_node(ui: []mut i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return -1; }
+    return ui[self::H_IME_NODE];
+}
+
+pub fn ime_preedit(ui: []mut i64, text: []mut u8) []u8 {
+    let none: []u8 = 0;
+    if (self::hdr_ok(ui) == 0) { return none; }
+    if (ui[self::H_IME_NODE] < 0) { return none; }
+    let n = self::ime_preedit_len(ui);
+    let off = ui[self::H_IME_OFF];
+    if (n <= 0 || off < 0) { return none; }
+    if (!self::text_arena_ok(ui, text)) { return none; }
+    if (off + n > len(text)) { return none; }
+    let ro: []u8 = text;
+    return ro[off..off + n];
 }
 
 // ---------------------------------------------------------------------------
@@ -986,6 +1884,161 @@ pub fn scroll_by(ui: []mut i64, id: i64, delta: i64) i64 {
     return self::scroll_set(ui, id, self::sat_add(old, delta));
 }
 
+fn scrollbar_ok_node(ui: []mut i64, id: i64) bool {
+    if (id < 0 || id >= ui[self::H_NODE_COUNT]) { return false; }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_SCROLL) == 0 || (flags & self::FLAG_SCROLLBAR) == 0) {
+        return false;
+    }
+    if ((flags & (self::FLAG_HIDDEN | self::FLAG_DISABLED)) != 0) { return false; }
+    let kind = ui[base + self::N_KIND];
+    if (kind != self::KIND_ROW && kind != self::KIND_COLUMN) { return false; }
+    if (self::scroll_max_node(ui, id) <= 0) { return false; }
+    return true;
+}
+
+fn scrollbar_track_node(ui: []mut i64, id: i64) self::Rect {
+    let base = self::node_base(ui, id);
+    let bx = ui[base + self::N_BX];
+    let by = ui[base + self::N_BY];
+    let bw = ui[base + self::N_BW];
+    let bh = ui[base + self::N_BH];
+    let kind = ui[base + self::N_KIND];
+    if (kind == self::KIND_COLUMN) {
+        var tw = self::SCROLLBAR_SIZE;
+        if (tw > bw) { tw = bw; }
+        if (tw < 0) { tw = 0; }
+        return self::Rect { x: self::sat_sub(self::sat_add(bx, bw), tw),
+                            y: by, w: tw, h: bh };
+    }
+    var th = self::SCROLLBAR_SIZE;
+    if (th > bh) { th = bh; }
+    if (th < 0) { th = 0; }
+    return self::Rect { x: bx, y: self::sat_sub(self::sat_add(by, bh), th),
+                        w: bw, h: th };
+}
+
+fn scrollbar_thumb_node(ui: []mut i64, id: i64) self::Rect {
+    let tr = self::scrollbar_track_node(ui, id);
+    let base = self::node_base(ui, id);
+    let kind = ui[base + self::N_KIND];
+    let vertical = (kind == self::KIND_COLUMN);
+    var track_len = tr.w;
+    if (vertical) { track_len = tr.h; }
+    if (track_len <= 0) { return self::Rect { x: 0, y: 0, w: 0, h: 0 }; }
+    var view_len = ui[base + self::N_CW];
+    if (vertical) { view_len = ui[base + self::N_CH]; }
+    if (view_len < 0) { view_len = 0; }
+    let max = self::scroll_max_node(ui, id);
+    let content_len = self::sat_add(view_len, max);
+    var thumb_len = track_len;
+    if (content_len > 0 && view_len > 0) {
+        thumb_len = self::sat_mul_pos(track_len, view_len) / content_len;
+    }
+    if (thumb_len < self::MIN_THUMB) { thumb_len = self::MIN_THUMB; }
+    if (thumb_len > track_len) { thumb_len = track_len; }
+    let travel = track_len - thumb_len;
+    let scroll = self::clamp_i64(ui[base + self::N_SCROLL], 0, max);
+    var off = 0;
+    if (max > 0 && travel > 0) {
+        off = self::sat_mul_pos(travel, scroll) / max;
+    }
+    if (vertical) {
+        return self::Rect { x: tr.x, y: self::sat_add(tr.y, off),
+                            w: tr.w, h: thumb_len };
+    }
+    return self::Rect { x: self::sat_add(tr.x, off), y: tr.y,
+                        w: thumb_len, h: tr.h };
+}
+
+pub fn scrollbar_visible(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return 0; }
+    if (self::scrollbar_ok_node(ui, id)) { return 1; }
+    return 0;
+}
+
+pub fn scrollbar_track(ui: []mut i64, id: i64) self::Rect {
+    if (self::hdr_ok(ui) == 0 || !self::scrollbar_ok_node(ui, id)) {
+        return self::Rect { x: 0, y: 0, w: 0, h: 0 };
+    }
+    return self::scrollbar_track_node(ui, id);
+}
+
+pub fn scrollbar_thumb(ui: []mut i64, id: i64) self::Rect {
+    if (self::hdr_ok(ui) == 0 || !self::scrollbar_ok_node(ui, id)) {
+        return self::Rect { x: 0, y: 0, w: 0, h: 0 };
+    }
+    return self::scrollbar_thumb_node(ui, id);
+}
+
+fn scrollbar_drag(ui: []mut i64, id: i64, px: i64, py: i64, grab: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || !self::scrollbar_ok_node(ui, id)) {
+        return 0;
+    }
+    let tr = self::scrollbar_track_node(ui, id);
+    let th = self::scrollbar_thumb_node(ui, id);
+    let base = self::node_base(ui, id);
+    let vertical = (ui[base + self::N_KIND] == self::KIND_COLUMN);
+    var track_len = tr.w;
+    var thumb_len = th.w;
+    var p = px;
+    var start = tr.x;
+    if (vertical) {
+        track_len = tr.h;
+        thumb_len = th.h;
+        p = py;
+        start = tr.y;
+    }
+    let travel = track_len - thumb_len;
+    let max = self::scroll_max_node(ui, id);
+    if (travel <= 0 || max <= 0) { return self::scroll_set(ui, id, 0); }
+    var rel = self::sat_sub(p, start);
+    rel = self::sat_sub(rel, grab);
+    rel = self::clamp_i64(rel, 0, travel);
+    let off = (self::sat_add(self::sat_mul_pos(rel, max), travel / 2)) / travel;
+    return self::scroll_set(ui, id, off);
+}
+
+fn find_scrollbar_node(ui: []mut i64, id: i64, px: i64, py: i64,
+                       cx0: i64, cy0: i64, cx1: i64, cy1: i64) i64 {
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & (self::FLAG_HIDDEN | self::FLAG_DISABLED)) != 0) { return -1; }
+    if (self::scrollbar_ok_node(ui, id)) {
+        let tr = self::scrollbar_track_node(ui, id);
+        if (px >= tr.x && px < self::sat_add(tr.x, tr.w) &&
+            py >= tr.y && py < self::sat_add(tr.y, tr.h) &&
+            px >= cx0 && px < cx1 && py >= cy0 && py < cy1) {
+            return id;
+        }
+    }
+    var ncx0 = cx0;
+    var ncy0 = cy0;
+    var ncx1 = cx1;
+    var ncy1 = cy1;
+    if ((flags & self::FLAG_CLIP) != 0 || (flags & self::FLAG_SCROLL) != 0) {
+        let kx0 = ui[base + self::N_CX];
+        let ky0 = ui[base + self::N_CY];
+        let kx1 = self::sat_add(kx0, ui[base + self::N_CW]);
+        let ky1 = self::sat_add(ky0, ui[base + self::N_CH]);
+        if (kx0 > ncx0) { ncx0 = kx0; }
+        if (ky0 > ncy0) { ncy0 = ky0; }
+        if (kx1 < ncx1) { ncx1 = kx1; }
+        if (ky1 < ncy1) { ncy1 = ky1; }
+    }
+    var child = ui[base + self::N_LAST];
+    while (child >= 0) {
+        if (ncx0 < ncx1 && ncy0 < ncy1) {
+            let hit = self::find_scrollbar_node(ui, child, px, py,
+                                                ncx0, ncy0, ncx1, ncy1);
+            if (hit >= 0) { return hit; }
+        }
+        child = ui[self::node_base(ui, child) + self::N_PREV];
+    }
+    return -1;
+}
+
 fn shift_subtree(ui: []mut i64, id: i64, dx: i64, dy: i64) {
     let base = self::node_base(ui, id);
     if ((ui[base + self::N_FLAGS] & self::FLAG_HIDDEN) != 0) { return; }
@@ -1078,7 +2131,7 @@ fn find_scroll_node(ui: []mut i64, id: i64, px: i64, py: i64,
                     cx0: i64, cy0: i64, cx1: i64, cy1: i64) i64 {
     let base = self::node_base(ui, id);
     let flags = ui[base + self::N_FLAGS];
-    if ((flags & self::FLAG_HIDDEN) != 0) { return -1; }
+    if ((flags & (self::FLAG_HIDDEN | self::FLAG_DISABLED)) != 0) { return -1; }
     var ncx0 = cx0;
     var ncy0 = cy0;
     var ncx1 = cx1;
@@ -1125,7 +2178,7 @@ fn hit_node(ui: []mut i64, id: i64, px: i64, py: i64,
             cx0: i64, cy0: i64, cx1: i64, cy1: i64) i64 {
     let base = self::node_base(ui, id);
     let flags = ui[base + self::N_FLAGS];
-    if ((flags & self::FLAG_HIDDEN) != 0) { return -1; }
+    if ((flags & (self::FLAG_HIDDEN | self::FLAG_DISABLED)) != 0) { return -1; }
     var ncx0 = cx0;
     var ncy0 = cy0;
     var ncx1 = cx1;
@@ -1168,10 +2221,10 @@ pub fn hit_test(ui: []mut i64, x: i64, y: i64) i64 {
     return self::hit_node(ui, 0, x, y, 0, 0, ui[self::H_VW], ui[self::H_VH]);
 }
 
-// Next node in pre-order, skipping the subtree of any hidden node.
-fn tree_next(ui: []mut i64, cur: i64) i64 {
+// Next node in pre-order, skipping the subtree of any node matching skip_mask.
+fn tree_next_mask(ui: []mut i64, cur: i64, skip_mask: i64) i64 {
     let base = self::node_base(ui, cur);
-    if ((ui[base + self::N_FLAGS] & self::FLAG_HIDDEN) == 0 &&
+    if ((ui[base + self::N_FLAGS] & skip_mask) == 0 &&
         ui[base + self::N_FIRST] >= 0) {
         return ui[base + self::N_FIRST];
     }
@@ -1184,6 +2237,25 @@ fn tree_next(ui: []mut i64, cur: i64) i64 {
     return -1;
 }
 
+// Next node in pre-order, skipping the subtree of any hidden node.
+fn tree_next(ui: []mut i64, cur: i64) i64 {
+    return self::tree_next_mask(ui, cur, self::FLAG_HIDDEN);
+}
+
+// True when the node or any ancestor is hidden or disabled.
+fn node_effectively_hidden_or_disabled(ui: []mut i64, id: i64) bool {
+    var cur = id;
+    while (cur >= 0) {
+        let b = self::node_base(ui, cur);
+        if ((ui[b + self::N_FLAGS] &
+             (self::FLAG_HIDDEN | self::FLAG_DISABLED)) != 0) {
+            return true;
+        }
+        cur = ui[b + self::N_PARENT];
+    }
+    return false;
+}
+
 // dir > 0: next focusable node after from (wrapping). dir < 0: previous.
 fn focus_step(ui: []mut i64, from: i64, dir: i64) i64 {
     var first = -1;
@@ -1194,7 +2266,8 @@ fn focus_step(ui: []mut i64, from: i64, dir: i64) i64 {
     var cur = 0;
     while (cur >= 0) {
         let base = self::node_base(ui, cur);
-        if ((ui[base + self::N_FLAGS] & self::FLAG_HIDDEN) == 0) {
+        if ((ui[base + self::N_FLAGS] &
+             (self::FLAG_HIDDEN | self::FLAG_DISABLED)) == 0) {
             let focusable = (ui[base + self::N_FLAGS] & self::FLAG_FOCUSABLE) != 0;
             if (focusable) {
                 if (first < 0) { first = cur; }
@@ -1207,7 +2280,8 @@ fn focus_step(ui: []mut i64, from: i64, dir: i64) i64 {
             }
             if (cur == from) { passed = 1; }
         }
-        cur = self::tree_next(ui, cur);
+        cur = self::tree_next_mask(ui, cur,
+                                   self::FLAG_HIDDEN | self::FLAG_DISABLED);
     }
     if (dir > 0) {
         if (candidate >= 0) { return candidate; }
@@ -1252,10 +2326,25 @@ fn set_focus(ui: []mut i64, id: i64) {
             ui[ob + self::N_CARET] = c;
             ui[ob + self::N_ANCHOR] = c;
         }
+        if (ui[self::H_IME_NODE] == old || ui[self::H_IME_LEN] > 0) {
+            let imnode = ui[self::H_IME_NODE];
+            let imlen = ui[self::H_IME_LEN];
+            ui[self::H_IME_LEN] = 0;
+            ui[self::H_IME_CARET] = 0;
+            ui[self::H_IME_NODE] = -1;
+            if (imnode >= 0 && imlen > 0) { self::mark_node_dirty(ui, imnode); }
+        }
+    }
+    var nid = id;
+    if (nid >= 0) {
+        let nb = self::node_base(ui, nid);
+        if ((ui[nb + self::N_FLAGS] & (self::FLAG_HIDDEN | self::FLAG_DISABLED)) != 0) {
+            nid = -1;
+        }
     }
     self::damage_node(ui, old);
-    self::damage_node(ui, id);
-    ui[self::H_FOCUS] = id;
+    self::damage_node(ui, nid);
+    ui[self::H_FOCUS] = nid;
     ui[self::H_DIRTY] = 1;
 }
 
@@ -1313,22 +2402,48 @@ fn slider_nudge(ui: []mut i64, id: i64, delta: i64) i64 {
     return self::slider_apply(ui, id, nv);
 }
 
-fn editable_pointer(ui: []mut i64, text: []mut u8, id: i64, x: i64) i64 {
+fn editable_pointer(ui: []mut i64, text: []mut u8, id: i64,
+                    x: i64, y: i64) i64 {
     let base = self::node_base(ui, id);
     let adv = gui_font::ADVANCE;
-    var rel = self::sat_sub(x, ui[base + self::N_CX]);
-    if (rel < 0) { rel = 0; }
+    let flags = ui[base + self::N_FLAGS];
     let n = ui[base + self::N_TEXT_LEN];
+    if ((flags & self::FLAG_MULTILINE) != 0) {
+        var line = 0;
+        let rel_y = self::sat_sub(y, ui[base + self::N_CY]);
+        var row_y = self::sat_add(rel_y, self::max_i64_local(ui[base + self::N_SCROLL], 0));
+        if (row_y >= 0) { line = row_y / self::LINE_HEIGHT; }
+        let ls = self::line_start_index(ui, text, id, line);
+        let le = self::line_end_index(ui, text, id, line);
+        var rel = self::sat_sub(x, ui[base + self::N_CX]);
+        if (rel < 0) { rel = 0; }
+        let col = self::clamp_i64(self::sat_add(rel, adv / 2) / adv, 0, le - ls);
+        let idx = self::clamp_i64(ls + col, 0, n);
+        return self::text_store_state(ui, text, id, idx, idx);
+    }
+    let scroll = self::max_i64_local(ui[base + self::N_SCROLL], 0);
+    var rel = self::sat_add(self::sat_sub(x, ui[base + self::N_CX]), scroll);
+    if (rel < 0) { rel = 0; }
     let idx = self::clamp_i64(self::sat_add(rel, adv / 2) / adv, 0, n);
     return self::text_store_state(ui, text, id, idx, idx);
 }
 
 fn handle_pointer_move(ui: []mut i64, x: i64, y: i64) {
     self::set_hot(ui, self::hit_test(ui, x, y));
+    let bar = ui[self::H_BAR_NODE];
+    if (bar >= 0) {
+        if (self::scrollbar_ok_node(ui, bar)) {
+            self::scrollbar_drag(ui, bar, x, y, ui[self::H_BAR_GRAB]);
+        } else {
+            ui[self::H_BAR_NODE] = -1;
+            ui[self::H_BAR_GRAB] = 0;
+        }
+        return;
+    }
     let act = ui[self::H_ACTIVE];
     if (act >= 0) {
         let flags = ui[self::node_base(ui, act) + self::N_FLAGS];
-        if ((flags & self::FLAG_HIDDEN) == 0 &&
+        if ((flags & (self::FLAG_HIDDEN | self::FLAG_DISABLED)) == 0 &&
             (flags & self::FLAG_SLIDER) != 0) {
             self::slider_pointer(ui, act, x);
         }
@@ -1340,6 +2455,31 @@ fn handle_pointer_down(ui: []mut i64, text: []mut u8,
     let hit = self::hit_test(ui, x, y);
     self::set_hot(ui, hit);
     if (button != self::BUTTON_LEFT) { return; }
+    let sb = self::find_scrollbar_node(ui, 0, x, y, 0, 0,
+                                       ui[self::H_VW], ui[self::H_VH]);
+    if (sb >= 0) {
+        let th = self::scrollbar_thumb_node(ui, sb);
+        let base = self::node_base(ui, sb);
+        let vertical = (ui[base + self::N_KIND] == self::KIND_COLUMN);
+        var p = x;
+        var ts = th.x;
+        var tlen = th.w;
+        if (vertical) {
+            p = y;
+            ts = th.y;
+            tlen = th.h;
+        }
+        var grab = (tlen + 1) / 2;
+        var on_thumb = false;
+        if (p >= ts && p < self::sat_add(ts, tlen)) {
+            grab = self::sat_sub(p, ts);
+            on_thumb = true;
+        }
+        ui[self::H_BAR_NODE] = sb;
+        ui[self::H_BAR_GRAB] = grab;
+        if (!on_thumb) { self::scrollbar_drag(ui, sb, x, y, grab); }
+        return;
+    }
     var nf = -1;
     var na = -1;
     if (hit >= 0) {
@@ -1355,7 +2495,7 @@ fn handle_pointer_down(ui: []mut i64, text: []mut u8,
             self::slider_pointer(ui, hit, x);
         }
         if ((flags & self::FLAG_EDITABLE) != 0) {
-            self::editable_pointer(ui, text, hit, x);
+            self::editable_pointer(ui, text, hit, x, y);
         }
     }
 }
@@ -1364,6 +2504,12 @@ fn handle_pointer_up(ui: []mut i64, x: i64, y: i64, button: i64) {
     let hit = self::hit_test(ui, x, y);
     self::set_hot(ui, hit);
     if (button != self::BUTTON_LEFT) { return; }
+    let bar = ui[self::H_BAR_NODE];
+    if (bar >= 0) {
+        ui[self::H_BAR_NODE] = -1;
+        ui[self::H_BAR_GRAB] = 0;
+        return;
+    }
     let cur = ui[self::H_ACTIVE];
     if (cur >= 0) {
         if (hit == cur) {
@@ -1410,7 +2556,8 @@ fn handle_wheel(ui: []mut i64, x: i64, y: i64, dx: i64, dy: i64) {
     }
 }
 
-fn handle_key(ui: []mut i64, text: []mut u8, key: i64, mods: i64, down: i64) {
+fn handle_key(ui: []mut i64, text: []mut u8, hist: []mut i64,
+              key: i64, mods: i64, down: i64) {
     if (down == 0) {
         if (key == self::KEY_ENTER || key == self::KEY_SPACE) {
             if (ui[self::H_ACTIVE] >= 0) { self::set_active(ui, -1); }
@@ -1433,16 +2580,33 @@ fn handle_key(ui: []mut i64, text: []mut u8, key: i64, mods: i64, down: i64) {
     if (fid < 0) { return; }
     let base = self::node_base(ui, fid);
     let flags = ui[base + self::N_FLAGS];
-    if ((flags & self::FLAG_HIDDEN) != 0) { return; }
+    if ((flags & (self::FLAG_HIDDEN | self::FLAG_DISABLED)) != 0) { return; }
     var shift = 0;
     if ((mods & self::MOD_SHIFT) != 0) { shift = 1; }
     if ((flags & self::FLAG_EDITABLE) != 0) {
+        let cmd = self::edit_command(key, mods);
+        if (cmd == self::EDIT_SELECT_ALL) {
+            self::edit_select_all(ui, text, fid);
+            return;
+        }
+        if (cmd == self::EDIT_UNDO) {
+            self::undo(ui, text, hist, fid);
+            return;
+        }
+        if (cmd == self::EDIT_REDO) {
+            self::redo(ui, text, hist, fid);
+            return;
+        }
+        if (cmd == self::EDIT_COPY || cmd == self::EDIT_CUT ||
+            cmd == self::EDIT_PASTE) {
+            return;
+        }
         if (key == self::KEY_BACKSPACE) {
-            self::text_delete_key(ui, text, fid, 1);
+            self::text_delete_key(ui, text, hist, fid, 1);
             return;
         }
         if (key == self::KEY_DELETE) {
-            self::text_delete_key(ui, text, fid, 0);
+            self::text_delete_key(ui, text, hist, fid, 0);
             return;
         }
         if (key == self::KEY_LEFT) {
@@ -1453,6 +2617,24 @@ fn handle_key(ui: []mut i64, text: []mut u8, key: i64, mods: i64, down: i64) {
             self::text_step_caret(ui, text, fid, 1, shift);
             return;
         }
+        if ((flags & self::FLAG_MULTILINE) != 0) {
+            if (key == self::KEY_UP) {
+                self::line_move(ui, text, fid, -1, shift);
+                return;
+            }
+            if (key == self::KEY_DOWN) {
+                self::line_move(ui, text, fid, 1, shift);
+                return;
+            }
+            if (key == self::KEY_HOME) {
+                self::line_edge(ui, text, fid, 0, shift);
+                return;
+            }
+            if (key == self::KEY_END) {
+                self::line_edge(ui, text, fid, 1, shift);
+                return;
+            }
+        }
         if (key == self::KEY_HOME) {
             self::text_set_edge(ui, text, fid, 0, shift);
             return;
@@ -1462,6 +2644,10 @@ fn handle_key(ui: []mut i64, text: []mut u8, key: i64, mods: i64, down: i64) {
             return;
         }
         if (key == self::KEY_ENTER) {
+            if ((flags & self::FLAG_MULTILINE) != 0) {
+                self::text_insert_cp(ui, text, hist, fid, 10);
+                return;
+            }
             ui[self::H_CLICKED] = fid;
             self::mark_node_dirty(ui, fid);
             self::set_focus(ui, -1);
@@ -1502,14 +2688,15 @@ fn handle_key(ui: []mut i64, text: []mut u8, key: i64, mods: i64, down: i64) {
     }
 }
 
-fn handle_text(ui: []mut i64, text: []mut u8, cp: i64) {
+fn handle_text(ui: []mut i64, text: []mut u8, hist: []mut i64, cp: i64) {
     let fid = ui[self::H_FOCUS];
     if (fid < 0) { return; }
     let base = self::node_base(ui, fid);
     let flags = ui[base + self::N_FLAGS];
-    if ((flags & self::FLAG_HIDDEN) != 0) { return; }
+    if ((flags & (self::FLAG_HIDDEN | self::FLAG_DISABLED |
+                  self::FLAG_READONLY)) != 0) { return; }
     if ((flags & self::FLAG_EDITABLE) == 0) { return; }
-    self::text_insert_cp(ui, text, fid, cp);
+    self::text_insert_cp(ui, text, hist, fid, cp);
 }
 
 fn handle_resize(ui: []mut i64, width: i64, height: i64) {
@@ -1520,8 +2707,8 @@ fn handle_resize(ui: []mut i64, width: i64, height: i64) {
     self::mark_full_dirty(ui);
 }
 
-fn handle_event(ui: []mut i64, text: []mut u8, kind: i64,
-                a: i64, b: i64, c: i64, d: i64) {
+fn handle_event(ui: []mut i64, text: []mut u8, hist: []mut i64,
+                kind: i64, a: i64, b: i64, c: i64, d: i64) {
     if (kind == self::EV_POINTER_MOVE) {
         self::handle_pointer_move(ui, a, b);
     } else if (kind == self::EV_POINTER_DOWN) {
@@ -1531,9 +2718,9 @@ fn handle_event(ui: []mut i64, text: []mut u8, kind: i64,
     } else if (kind == self::EV_POINTER_WHEEL) {
         self::handle_wheel(ui, a, b, c, d);
     } else if (kind == self::EV_KEY) {
-        self::handle_key(ui, text, a, b, c);
+        self::handle_key(ui, text, hist, a, b, c);
     } else if (kind == self::EV_TEXT) {
-        self::handle_text(ui, text, a);
+        self::handle_text(ui, text, hist, a);
     } else if (kind == self::EV_RESIZE) {
         self::handle_resize(ui, a, b);
     }
@@ -1704,7 +2891,59 @@ fn layout_children(ui: []mut i64, id: i64) {
     }
 }
 
-fn relayout(ui: []mut i64) {
+fn editable_scroll_clamp(ui: []mut i64, text: []mut u8, id: i64) {
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_EDITABLE) == 0) { return; }
+    if ((flags & self::FLAG_HIDDEN) != 0) { return; }
+    let cw = ui[base + self::N_CW];
+    let ch = ui[base + self::N_CH];
+    var scroll = ui[base + self::N_SCROLL];
+    if (scroll < 0) { scroll = 0; }
+    let tlen = ui[base + self::N_TEXT_LEN];
+    let caret = self::clamp_i64(ui[base + self::N_CARET], 0, tlen);
+    if ((flags & self::FLAG_MULTILINE) != 0) {
+        let lines = self::newline_count(ui, text, id) + 1;
+        let last_gap = self::LINE_HEIGHT - gui_font::GLYPH_HEIGHT;
+        var total_h = lines * self::LINE_HEIGHT - last_gap;
+        if (total_h < 0) { total_h = 0; }
+        var maxs = 0;
+        if (total_h > ch) { maxs = total_h - ch; }
+        scroll = self::clamp_i64(scroll, 0, maxs);
+        if (ch > 0) {
+            let line = self::lines_before(ui, text, id, caret);
+            let ct = line * self::LINE_HEIGHT;
+            let cb = ct + gui_font::GLYPH_HEIGHT;
+            if (ct < scroll) { scroll = ct; }
+            if (cb > scroll + ch) { scroll = cb - ch; }
+        }
+        scroll = self::clamp_i64(scroll, 0, maxs);
+    } else {
+        var bytes = tlen;
+        if (ui[self::H_IME_NODE] == id && ui[self::H_IME_LEN] > 0 &&
+            (flags & (self::FLAG_DISABLED | self::FLAG_READONLY)) == 0) {
+            bytes = self::sat_add(bytes, ui[self::H_IME_LEN]);
+        }
+        let total_w = self::sat_mul_pos(bytes, gui_font::ADVANCE);
+        var maxs = 0;
+        if (total_w > cw) { maxs = total_w - cw + 1; }
+        scroll = self::clamp_i64(scroll, 0, maxs);
+        if (cw > 0) {
+            var vis = caret;
+            if (ui[self::H_IME_NODE] == id && ui[self::H_IME_LEN] > 0 &&
+                (flags & (self::FLAG_DISABLED | self::FLAG_READONLY)) == 0) {
+                vis = self::sat_add(vis, self::ime_preedit_caret(ui));
+            }
+            let cpx = self::sat_mul_pos(vis, gui_font::ADVANCE);
+            if (cpx < scroll) { scroll = cpx; }
+            if (cpx > scroll + cw - 1) { scroll = cpx - cw + 1; }
+        }
+        scroll = self::clamp_i64(scroll, 0, maxs);
+    }
+    ui[base + self::N_SCROLL] = scroll;
+}
+
+fn relayout(ui: []mut i64, text: []mut u8) {
     let count = ui[self::H_NODE_COUNT];
     var i = 0;
     while (i < count) {
@@ -1727,6 +2966,11 @@ fn relayout(ui: []mut i64) {
     self::compute_content(ui, root);
     if ((ui[root + self::N_FLAGS] & self::FLAG_HIDDEN) == 0) {
         self::layout_children(ui, 0);
+    }
+    i = 0;
+    while (i < count) {
+        self::editable_scroll_clamp(ui, text, i);
+        i = i + 1;
     }
 }
 
@@ -1763,7 +3007,213 @@ fn emit_box(ui: []mut i64, op_rect: i64, op_round: i64, x: i64, y: i64,
     }
 }
 
-fn draw_node(ui: []mut i64, id: i64) {
+fn effective_ticks(ui: []mut i64, id: i64) i64 {
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_TICKS) == 0) { return 0; }
+    let stored = ui[base + self::N_ANCHOR];
+    if (stored >= 2 && stored <= self::MAX_TICKS) { return stored; }
+    let max = self::slider_max_node(ui, id);
+    if (max <= 0) { return 2; }
+    var count = max + 1;
+    if (count > 11) { count = 11; }
+    if (count < 2) { count = 2; }
+    return count;
+}
+
+fn draw_label_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
+                   tx0: i64, ty0: i64, cw0: i64, ch0: i64, fg: i64,
+                   tlen: i64, flags: i64) {
+    let toff = ui[base + self::N_TEXT_OFF];
+    if (tlen <= 0 || toff < 0) { return; }
+    let toggle = (flags & self::FLAG_TOGGLE) != 0;
+    var ax = tx0;
+    var aw = cw0;
+    if (toggle) {
+        ax = self::sat_add(tx0, 16);
+        aw = cw0 - 16;
+        if (aw < 0) { aw = 0; }
+    }
+    let center = (flags & self::FLAG_ALIGN_CENTER) != 0;
+    let right = (flags & self::FLAG_ALIGN_RIGHT) != 0;
+    let wrap = (flags & self::FLAG_WRAP) != 0;
+    let adv = gui_font::ADVANCE;
+    if (wrap) {
+        self::emit(ui, gui_draw::OP_CLIP_PUSH, tx0, ty0, cw0, ch0, 0, 0, 0);
+        var cols = aw / adv;
+        if (cols < 1) { cols = 1; }
+        var y = ty0;
+        var start = 0;
+        while (start < tlen) {
+            var end = start;
+            while (end < tlen && text[toff + end] != 10) { end = end + 1; }
+            var line = start;
+            while (line < end) {
+                var le = self::wrap_line_end(text, toff, line, end, cols);
+                if (le <= line) { le = line + 1; }
+                let n = le - line;
+                let wpx = self::sat_mul_pos(n, adv);
+                var lx = ax;
+                if (center) { lx = self::sat_add(ax, (aw - wpx) / 2); }
+                else if (right) { lx = self::sat_add(ax, aw - wpx); }
+                if (lx < tx0) { lx = tx0; }
+                self::emit(ui, gui_draw::OP_TEXT, lx, y, fg, toff + line, n, 1, 0);
+                y = self::sat_add(y, self::LINE_HEIGHT);
+                line = le;
+                while (line < end && text[toff + line] == 32) { line = line + 1; }
+            }
+            if (end >= tlen) { break; }
+            start = end + 1;
+            y = self::sat_add(y, self::LINE_HEIGHT);
+        }
+        self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    var tx = ax;
+    if (center || right) {
+        let wpx = self::sat_mul_pos(tlen, adv);
+        if (center) { tx = self::sat_add(ax, (aw - wpx) / 2); }
+        else { tx = self::sat_add(ax, aw - wpx); }
+        if (tx < tx0) { tx = tx0; }
+    }
+    self::emit(ui, gui_draw::OP_TEXT, tx, ty0, fg, toff, tlen, 1, 0);
+}
+
+fn draw_editable_text(ui: []mut i64, text: []mut u8, id: i64, base: i64,
+                      tx0: i64, ty0: i64, cw0: i64, ch0: i64, fg: i64,
+                      tlen: i64, flags: i64) {
+    self::emit(ui, gui_draw::OP_CLIP_PUSH, tx0, ty0, cw0, ch0, 0, 0, 0);
+    let adv = gui_font::ADVANCE;
+    let gh = gui_font::GLYPH_HEIGHT;
+    let anchor = self::clamp_i64(ui[base + self::N_ANCHOR], 0, tlen);
+    let caret = self::clamp_i64(ui[base + self::N_CARET], 0, tlen);
+    var sel_lo = anchor;
+    var sel_hi = caret;
+    if (caret < anchor) { sel_lo = caret; sel_hi = anchor; }
+    let disabled = (flags & self::FLAG_DISABLED) != 0;
+    let readonly = (flags & self::FLAG_READONLY) != 0;
+    let focused = (id == ui[self::H_FOCUS]);
+    var pre_act = false;
+    var plen = 0;
+    var pcaret = 0;
+    var poff = -1;
+    if (!disabled && !readonly && id == ui[self::H_IME_NODE] &&
+        ui[self::H_IME_NODE] == ui[self::H_FOCUS]) {
+        plen = self::ime_preedit_len(ui);
+        if (plen > 0) {
+            pre_act = true;
+            pcaret = self::ime_preedit_caret(ui);
+            poff = ui[self::H_IME_OFF];
+        }
+    }
+    var scroll = ui[base + self::N_SCROLL];
+    if (scroll < 0) { scroll = 0; }
+    let toff = ui[base + self::N_TEXT_OFF];
+    let multiline = (flags & self::FLAG_MULTILINE) != 0;
+    if (!multiline) {
+        if (!disabled && sel_hi > sel_lo) {
+            let sx = self::sat_sub(
+                self::sat_add(tx0, self::sat_mul_pos(sel_lo, adv)), scroll);
+            let sw = self::sat_mul_pos(sel_hi - sel_lo, adv);
+            self::emit(ui, gui_draw::OP_RECT, sx, ty0, sw, gh,
+                       self::COLOR_SELECTION, 0, 0);
+        }
+        if (pre_act) {
+            var base_x = self::sat_sub(tx0, scroll);
+            if (caret > 0 && toff >= 0) {
+                self::emit(ui, gui_draw::OP_TEXT, base_x, ty0, fg, toff,
+                           caret, 1, 0);
+            }
+            let px = self::sat_add(base_x, self::sat_mul_pos(caret, adv));
+            if (plen > 0 && poff >= 0) {
+                self::emit(ui, gui_draw::OP_TEXT, px, ty0, self::COLOR_PREEDIT,
+                           poff, plen, 1, 0);
+                self::emit(ui, gui_draw::OP_RECT, px, ty0 + gh,
+                           self::sat_mul_pos(plen, adv), 1,
+                           self::COLOR_PREEDIT_UNDERLINE, 0, 0);
+            }
+            if (caret < tlen && toff >= 0) {
+                let sx = self::sat_add(px, self::sat_mul_pos(plen, adv));
+                self::emit(ui, gui_draw::OP_TEXT, sx, ty0, fg, toff + caret,
+                           tlen - caret, 1, 0);
+            }
+        } else if (tlen > 0 && toff >= 0) {
+            self::emit(ui, gui_draw::OP_TEXT, self::sat_sub(tx0, scroll), ty0,
+                       fg, toff, tlen, 1, 0);
+        }
+        if (!disabled && focused) {
+            var vis = caret;
+            if (pre_act) { vis = self::sat_add(vis, pcaret); }
+            let caret_x = self::sat_sub(
+                self::sat_add(tx0, self::sat_mul_pos(vis, adv)), scroll);
+            self::emit(ui, gui_draw::OP_RECT, caret_x, ty0, 1, gh,
+                       self::COLOR_CARET, 0, 0);
+        }
+        self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    let total_lines = self::newline_count(ui, text, id) + 1;
+    let caret_line = self::lines_before(ui, text, id, caret);
+    var line = 0;
+    var start = 0;
+    while (line < total_lines) {
+        var end = 0;
+        if (tlen > 0) { end = self::line_end_index(ui, text, id, line); }
+        let y = self::sat_sub(
+            self::sat_add(ty0, line * self::LINE_HEIGHT), scroll);
+        if (!disabled && sel_hi > sel_lo) {
+            var ov_lo = sel_lo;
+            if (ov_lo < start) { ov_lo = start; }
+            var ov_hi = sel_hi;
+            if (ov_hi > end) { ov_hi = end; }
+            if (ov_hi > ov_lo) {
+                let sx = self::sat_add(tx0, self::sat_mul_pos(ov_lo - start, adv));
+                let sw = self::sat_mul_pos(ov_hi - ov_lo, adv);
+                self::emit(ui, gui_draw::OP_RECT, sx, y, sw, gh,
+                           self::COLOR_SELECTION, 0, 0);
+            }
+        }
+        if (line == caret_line && pre_act) {
+            if (caret > start && toff >= 0) {
+                self::emit(ui, gui_draw::OP_TEXT, tx0, y, fg, toff + start,
+                           caret - start, 1, 0);
+            }
+            let px = self::sat_add(tx0,
+                self::sat_mul_pos(caret - start, adv));
+            if (plen > 0 && poff >= 0) {
+                self::emit(ui, gui_draw::OP_TEXT, px, y, self::COLOR_PREEDIT,
+                           poff, plen, 1, 0);
+                self::emit(ui, gui_draw::OP_RECT, px, y + gh,
+                           self::sat_mul_pos(plen, adv), 1,
+                           self::COLOR_PREEDIT_UNDERLINE, 0, 0);
+            }
+            if (end > caret && toff >= 0) {
+                let sx = self::sat_add(px, self::sat_mul_pos(plen, adv));
+                self::emit(ui, gui_draw::OP_TEXT, sx, y, fg, toff + caret,
+                           end - caret, 1, 0);
+            }
+        } else if (end > start && toff >= 0) {
+            self::emit(ui, gui_draw::OP_TEXT, tx0, y, fg, toff + start,
+                       end - start, 1, 0);
+        }
+        if (end >= tlen) { break; }
+        start = end + 1;
+        line = line + 1;
+    }
+    if (!disabled && focused) {
+        let ls = self::line_start_index(ui, text, id, caret_line);
+        var col = caret - ls;
+        if (pre_act) { col = self::sat_add(col, pcaret); }
+        let cx = self::sat_add(tx0, self::sat_mul_pos(col, adv));
+        let cy = self::sat_sub(
+            self::sat_add(ty0, caret_line * self::LINE_HEIGHT), scroll);
+        self::emit(ui, gui_draw::OP_RECT, cx, cy, 1, gh,
+                   self::COLOR_CARET, 0, 0);
+    }
+    self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+}
+
+fn draw_node(ui: []mut i64, text: []mut u8, id: i64) {
     let base = self::node_base(ui, id);
     let flags = ui[base + self::N_FLAGS];
     if ((flags & self::FLAG_HIDDEN) != 0) { return; }
@@ -1774,6 +3224,7 @@ fn draw_node(ui: []mut i64, id: i64) {
     let radius = ui[base + self::N_RADIUS];
     let opacity = ui[base + self::N_OPACITY];
     let kind = ui[base + self::N_KIND];
+    let disabled = (flags & self::FLAG_DISABLED) != 0;
     let layer = (flags & self::FLAG_LAYER) != 0;
     if (layer) {
         self::emit(ui, gui_draw::OP_LAYER_PUSH, id, 0, 0, bw, bh, opacity, 0);
@@ -1784,7 +3235,7 @@ fn draw_node(ui: []mut i64, id: i64) {
             self::emit_box(ui, gui_draw::OP_RECT, gui_draw::OP_ROUNDED_RECT,
                            0, 0, bw, bh, radius, bg);
         }
-        if ((flags & self::FLAG_INTERACTIVE) != 0) {
+        if ((flags & self::FLAG_INTERACTIVE) != 0 && !disabled) {
             var overlay = 0;
             if (id == ui[self::H_ACTIVE]) {
                 overlay = self::COLOR_ACTIVE;
@@ -1821,6 +3272,22 @@ fn draw_node(ui: []mut i64, id: i64) {
                                    self::COLOR_ACCENT, 0, 0);
                     }
                 }
+                let ticks = self::effective_ticks(ui, id);
+                if (ticks >= 2 && cw0 > 0) {
+                    var tk = 0;
+                    while (tk < ticks) {
+                        let tx = self::sat_add(tx0,
+                            self::sat_mul_pos(cw0 - 1, tk) / (ticks - 1));
+                        var th = 3;
+                        if (th > ch0) { th = ch0; }
+                        if (th > 0) {
+                            self::emit(ui, gui_draw::OP_RECT, tx,
+                                       ty0 + ch0 - th, 1, th,
+                                       self::COLOR_TICK, 0, 0);
+                        }
+                        tk = tk + 1;
+                    }
+                }
                 var thumb_w = 4;
                 if (thumb_w > cw0) { thumb_w = cw0; }
                 if (thumb_w > 0) {
@@ -1843,45 +3310,30 @@ fn draw_node(ui: []mut i64, id: i64) {
                 self::emit(ui, gui_draw::OP_BORDER, tx0, iy, ind, ind, 2, 1,
                            self::COLOR_CONTROL_BORDER);
                 if (ui[base + self::N_VALUE] != 0) {
-                    let inner = ind - 6;
-                    if (inner > 0) {
-                        self::emit(ui, gui_draw::OP_RECT, tx0 + 3, iy + 3,
-                                   inner, inner, self::COLOR_ACCENT, 0, 0);
+                    if ((flags & self::FLAG_CHECKMARK) != 0 && ind >= 10) {
+                        let ck = self::COLOR_ACCENT;
+                        self::emit(ui, gui_draw::OP_RECT, tx0 + 2, iy + 5, 2, 2, ck, 0, 0);
+                        self::emit(ui, gui_draw::OP_RECT, tx0 + 4, iy + 7, 2, 2, ck, 0, 0);
+                        self::emit(ui, gui_draw::OP_RECT, tx0 + 6, iy + 5, 2, 2, ck, 0, 0);
+                        self::emit(ui, gui_draw::OP_RECT, tx0 + 8, iy + 3, 2, 2, ck, 0, 0);
+                    } else {
+                        let inner = ind - 6;
+                        if (inner > 0) {
+                            self::emit(ui, gui_draw::OP_RECT, tx0 + 3, iy + 3,
+                                       inner, inner, self::COLOR_ACCENT, 0, 0);
+                        }
                     }
                 }
             }
         }
         if (editable) {
-            self::emit(ui, gui_draw::OP_CLIP_PUSH, tx0, ty0, cw0, ch0, 0, 0, 0);
-            let anchor = self::clamp_i64(ui[base + self::N_ANCHOR], 0, tlen);
-            let caret = self::clamp_i64(ui[base + self::N_CARET], 0, tlen);
-            var sel_lo = anchor;
-            var sel_hi = caret;
-            if (caret < anchor) { sel_lo = caret; sel_hi = anchor; }
-            if (sel_hi > sel_lo) {
-                let sx = self::sat_add(tx0, self::sat_mul_pos(sel_lo, gui_font::ADVANCE));
-                let sw = self::sat_mul_pos(sel_hi - sel_lo, gui_font::ADVANCE);
-                self::emit(ui, gui_draw::OP_RECT, sx, ty0, sw,
-                           gui_font::GLYPH_HEIGHT, self::COLOR_SELECTION, 0, 0);
-            }
-            if (tlen > 0) {
-                let toff = ui[base + self::N_TEXT_OFF];
-                self::emit(ui, gui_draw::OP_TEXT, tx0, ty0, fg, toff, tlen, 1, 0);
-            }
-            if (id == ui[self::H_FOCUS]) {
-                let caret_x = self::sat_add(tx0,
-                    self::sat_mul_pos(caret, gui_font::ADVANCE));
-                self::emit(ui, gui_draw::OP_RECT, caret_x, ty0, 1,
-                           gui_font::GLYPH_HEIGHT, self::COLOR_CARET, 0, 0);
-            }
-            self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+            self::draw_editable_text(ui, text, id, base, tx0, ty0, cw0, ch0,
+                                     fg, tlen, flags);
         } else if (tlen > 0) {
-            let toff = ui[base + self::N_TEXT_OFF];
-            var tx = tx0;
-            if (toggle) { tx = self::sat_add(tx, 16); }
-            self::emit(ui, gui_draw::OP_TEXT, tx, ty0, fg, toff, tlen, 1, 0);
+            self::draw_label_text(ui, text, id, base, tx0, ty0, cw0, ch0,
+                                  fg, tlen, flags);
         }
-        if (id == ui[self::H_FOCUS]) {
+        if (id == ui[self::H_FOCUS] && !disabled) {
             self::emit(ui, gui_draw::OP_BORDER, 0, 0, bw, bh, radius, 2, self::COLOR_FOCUS);
         }
     }
@@ -1901,7 +3353,7 @@ fn draw_node(ui: []mut i64, id: i64) {
                 self::emit(ui, gui_draw::OP_OFFSET_PUSH,
                            ui[cb + self::N_BX] - bx, ui[cb + self::N_BY] - by,
                            0, 0, 0, 0, 0);
-                self::draw_node(ui, child);
+                self::draw_node(ui, text, child);
                 self::emit(ui, gui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
             }
             child = ui[cb + self::N_NEXT];
@@ -1909,6 +3361,23 @@ fn draw_node(ui: []mut i64, id: i64) {
         if (clip) {
             self::emit(ui, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
         }
+        if (self::scrollbar_ok_node(ui, id)) {
+            let tr = self::scrollbar_track_node(ui, id);
+            let th = self::scrollbar_thumb_node(ui, id);
+            self::emit(ui, gui_draw::OP_RECT,
+                       self::sat_sub(tr.x, bx), self::sat_sub(tr.y, by),
+                       tr.w, tr.h,
+                       self::COLOR_SCROLLBAR_TRACK, 0, 0);
+            var rad = 2;
+            if (rad * 2 > th.w || rad * 2 > th.h) { rad = 0; }
+            self::emit_box(ui, gui_draw::OP_RECT, gui_draw::OP_ROUNDED_RECT,
+                           self::sat_sub(th.x, bx), self::sat_sub(th.y, by),
+                           th.w, th.h, rad, self::COLOR_SCROLLBAR_THUMB);
+        }
+    }
+    if (disabled && bw > 0 && bh > 0) {
+        self::emit_box(ui, gui_draw::OP_RECT, gui_draw::OP_ROUNDED_RECT,
+                       0, 0, bw, bh, radius, self::COLOR_DISABLED);
     }
     if (layer) {
         self::emit(ui, gui_draw::OP_LAYER_POP, id, 0, 0, 0, 0, 0, 0);
@@ -1921,9 +3390,10 @@ fn draw_node(ui: []mut i64, id: i64) {
 // Process queued input, rebuild layout and the draw list when dirty, and
 // return 1 if the draw list was rebuilt, 0 if it was already current, or a
 // negative error. clicked and the wheel snapshot always describe this frame.
-pub fn frame(ui: []mut i64, text: []mut u8) i64 {
+pub fn frame_ext(ui: []mut i64, text: []mut u8, hist: []mut i64) i64 {
     if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
     if (!self::text_arena_ok(ui, text)) { return self::ERR_ARG; }
+    if (len(hist) > 0 && !self::edit_ok(hist)) { return self::ERR_ARG; }
     ui[self::H_CLICKED] = -1;
     ui[self::H_WHEEL_TARGET] = -1;
     ui[self::H_WHEEL_DX] = 0;
@@ -1932,7 +3402,7 @@ pub fn frame(ui: []mut i64, text: []mut u8) i64 {
     ui[self::H_ERR] = 0;
     // Fresh layout makes hit testing and damage valid even when events are
     // queued before the first frame.
-    if (ui[self::H_DIRTY] != 0) { self::relayout(ui); }
+    if (ui[self::H_DIRTY] != 0) { self::relayout(ui, text); }
     while (ui[self::H_EV_COUNT] > 0) {
         let head = ui[self::H_EV_HEAD];
         let cap = ui[self::H_EV_CAP];
@@ -1946,17 +3416,17 @@ pub fn frame(ui: []mut i64, text: []mut u8) i64 {
         if (next >= cap) { next = 0; }
         ui[self::H_EV_HEAD] = next;
         ui[self::H_EV_COUNT] = ui[self::H_EV_COUNT] - 1;
-        self::handle_event(ui, text, kind, a, b, c, d);
+        self::handle_event(ui, text, hist, kind, a, b, c, d);
     }
     if (ui[self::H_DIRTY] == 0) {
         self::frame_finish_damage(ui);
         ui[self::H_FRAME] = ui[self::H_FRAME] + 1;
         return 0;
     }
-    self::relayout(ui);
+    self::relayout(ui, text);
     ui[self::H_CMD_COUNT] = 0;
     self::emit(ui, gui_draw::OP_CLEAR, ui[self::H_CLEAR], 0, 0, 0, 0, 0, 0);
-    if (ui[self::H_ERR] == 0) { self::draw_node(ui, 0); }
+    if (ui[self::H_ERR] == 0) { self::draw_node(ui, text, 0); }
     if (ui[self::H_ERR] != 0) {
         self::frame_finish_damage(ui);
         ui[self::H_FRAME] = ui[self::H_FRAME] + 1;
@@ -1966,6 +3436,11 @@ pub fn frame(ui: []mut i64, text: []mut u8) i64 {
     self::frame_finish_damage(ui);
     ui[self::H_FRAME] = ui[self::H_FRAME] + 1;
     return 1;
+}
+
+pub fn frame(ui: []mut i64, text: []mut u8) i64 {
+    let none: []mut i64 = 0;
+    return self::frame_ext(ui, text, none);
 }
 
 // ---------------------------------------------------------------------------
@@ -2055,6 +3530,70 @@ pub fn scroll_add(ui: []mut i64, parent: i64, vertical: i64,
     return id;
 }
 
+// Focusable editable multi-line text area backed by one 64-byte slot.
+pub fn text_area_add(ui: []mut i64, parent: i64, w: i64, h: i64) i64 {
+    let id = self::node_add(ui, parent, self::KIND_BOX,
+                            self::SIZE_FIXED, w, self::SIZE_FIXED, h);
+    if (id < 0) { return id; }
+    self::node_set_style(ui, id, self::COLOR_CONTROL, self::COLOR_FG,
+                         self::COLOR_CONTROL_BORDER, 1, 2);
+    self::node_set_pad_gap(ui, id, 3, 0);
+    self::node_set_flags(ui, id,
+                         self::FLAG_INTERACTIVE | self::FLAG_FOCUSABLE |
+                         self::FLAG_EDITABLE | self::FLAG_MULTILINE);
+    let base = self::node_base(ui, id);
+    ui[base + self::N_CARET] = 0;
+    ui[base + self::N_ANCHOR] = 0;
+    return id;
+}
+
+// Scroll container with an opt-in scrollbar (track/thumb drawn inside the box).
+pub fn scroll_add_bar(ui: []mut i64, parent: i64, vertical: i64,
+                      w: i64, h: i64) i64 {
+    let id = self::scroll_add(ui, parent, vertical, w, h);
+    if (id < 0) { return id; }
+    self::node_set_flags(ui, id,
+                         self::FLAG_SCROLL | self::FLAG_CLIP |
+                         self::FLAG_SCROLLBAR);
+    return id;
+}
+
+pub fn node_set_disabled(ui: []mut i64, id: i64, disabled: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    var flags = ui[base + self::N_FLAGS];
+    if (disabled != 0) { flags = flags | self::FLAG_DISABLED; }
+    else { flags = flags & (0 - 1 - self::FLAG_DISABLED); }
+    return self::node_set_flags(ui, id, flags);
+}
+
+pub fn node_set_readonly(ui: []mut i64, id: i64, readonly: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    var flags = ui[base + self::N_FLAGS];
+    if (readonly != 0) { flags = flags | self::FLAG_READONLY; }
+    else { flags = flags & (0 - 1 - self::FLAG_READONLY); }
+    return self::node_set_flags(ui, id, flags);
+}
+
+pub fn node_disabled(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    if ((ui[self::node_base(ui, id) + self::N_FLAGS] & self::FLAG_DISABLED) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+pub fn node_readonly(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    if ((ui[self::node_base(ui, id) + self::N_FLAGS] & self::FLAG_READONLY) != 0) {
+        return 1;
+    }
+    return 0;
+}
+
 pub fn wheel_scroll_target(ui: []mut i64) i64 {
     if (self::hdr_ok(ui) == 0) { return -1; }
     return ui[self::H_WHEEL_SCROLL];
@@ -2101,9 +3640,60 @@ pub fn text_measure(ui: []mut i64, id: i64) i64 {
     return self::sat_mul_pos(n, gui_font::ADVANCE);
 }
 
-// Caret pixel offset relative to the content origin.
+// Caret pixel offset relative to the content origin (single line / logical).
 pub fn text_caret_x(ui: []mut i64, id: i64) i64 {
     return self::sat_mul_pos(self::text_caret(ui, id), gui_font::ADVANCE);
+}
+
+// Current editable scroll offset on the active axis (horizontal for a
+// single-line field, vertical for a multi-line area).
+pub fn text_scroll(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    let base = self::node_base(ui, id);
+    if ((ui[base + self::N_FLAGS] & self::FLAG_EDITABLE) == 0) { return 0; }
+    var s = ui[base + self::N_SCROLL];
+    if (s < 0) { s = 0; }
+    return s;
+}
+
+pub fn text_line_count(ui: []mut i64, text: []mut u8, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    if (!self::text_arena_ok(ui, text)) { return 0; }
+    return self::wrapped_line_count(ui, text, id);
+}
+
+pub fn text_layout_height(ui: []mut i64, text: []mut u8, id: i64) i64 {
+    let lines = self::text_line_count(ui, text, id);
+    if (lines <= 0) { return 0; }
+    return lines * self::LINE_HEIGHT - (self::LINE_HEIGHT - gui_font::GLYPH_HEIGHT);
+}
+
+pub fn text_caret_line(ui: []mut i64, text: []mut u8, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    if (!self::text_arena_ok(ui, text)) { return 0; }
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    let c = self::clamp_i64(ui[base + self::N_CARET], 0, n);
+    return self::lines_before(ui, text, id, c);
+}
+
+pub fn text_caret_pos_x(ui: []mut i64, text: []mut u8, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    if (!self::text_arena_ok(ui, text)) { return 0; }
+    let base = self::node_base(ui, id);
+    let n = ui[base + self::N_TEXT_LEN];
+    let c = self::clamp_i64(ui[base + self::N_CARET], 0, n);
+    var col = c;
+    if ((ui[base + self::N_FLAGS] & self::FLAG_MULTILINE) != 0) {
+        let ls = self::line_start(ui, text, id, c);
+        col = c - ls;
+    }
+    return self::sat_mul_pos(col, gui_font::ADVANCE);
+}
+
+pub fn text_caret_pos_y(ui: []mut i64, text: []mut u8, id: i64) i64 {
+    if ((self::node_flags(ui, id) & self::FLAG_MULTILINE) == 0) { return 0; }
+    return self::text_caret_line(ui, text, id) * self::LINE_HEIGHT;
 }
 
 pub fn text_set_caret(ui: []mut i64, text: []mut u8, id: i64, pos: i64) i64 {
@@ -2145,6 +3735,33 @@ pub fn slider_max(ui: []mut i64, id: i64) i64 {
     let base = self::node_base(ui, id);
     if ((ui[base + self::N_FLAGS] & self::FLAG_SLIDER) == 0) { return 0; }
     return self::slider_max_node(ui, id);
+}
+
+pub fn slider_set_ticks(ui: []mut i64, id: i64, count: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::ERR_INVALID; }
+    if (self::valid_node(ui, id) == 0) { return self::ERR_ARG; }
+    let base = self::node_base(ui, id);
+    var flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_SLIDER) == 0) { return self::ERR_ARG; }
+    if (count < 0 || count > self::MAX_TICKS) { return self::ERR_ARG; }
+    if (count < 2) {
+        flags = flags & (0 - 1 - self::FLAG_TICKS);
+        ui[base + self::N_ANCHOR] = 0;
+    } else {
+        flags = flags | self::FLAG_TICKS;
+        ui[base + self::N_ANCHOR] = count;
+    }
+    ui[base + self::N_FLAGS] = flags;
+    self::mark_node_dirty(ui, id);
+    return 0;
+}
+
+pub fn slider_ticks(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    if ((ui[self::node_base(ui, id) + self::N_FLAGS] & self::FLAG_SLIDER) == 0) {
+        return 0;
+    }
+    return self::effective_ticks(ui, id);
 }
 
 pub fn node_set_value(ui: []mut i64, id: i64, value: i64) i64 {
@@ -2324,4 +3941,142 @@ pub fn text_capacity(ui: []mut i64) i64 {
 pub fn text_used(ui: []mut i64) i64 {
     if (self::hdr_ok(ui) == 0) { return 0; }
     return ui[self::H_TEXT_USED];
+}
+
+// ---------------------------------------------------------------------------
+// Cursor policy and minimal headless accessibility tree API.
+
+pub fn cursor_for_node(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) {
+        return self::CURSOR_ARROW;
+    }
+    if (self::node_effectively_hidden_or_disabled(ui, id)) {
+        return self::CURSOR_ARROW;
+    }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    if ((flags & self::FLAG_EDITABLE) != 0) { return self::CURSOR_IBEAM; }
+    if ((flags & self::FLAG_INTERACTIVE) != 0) { return self::CURSOR_HAND; }
+    return self::CURSOR_ARROW;
+}
+
+pub fn cursor_at(ui: []mut i64, x: i64, y: i64) i64 {
+    if (self::hdr_ok(ui) == 0) { return self::CURSOR_ARROW; }
+    let sb = self::find_scrollbar_node(ui, 0, x, y, 0, 0,
+                                       ui[self::H_VW], ui[self::H_VH]);
+    if (sb >= 0) { return self::CURSOR_HAND; }
+    let hit = self::hit_test(ui, x, y);
+    if (hit >= 0) { return self::cursor_for_node(ui, hit); }
+    return self::CURSOR_ARROW;
+}
+
+pub fn a11y_role(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) {
+        return self::ROLE_NONE;
+    }
+    let base = self::node_base(ui, id);
+    let flags = ui[base + self::N_FLAGS];
+    let kind = ui[base + self::N_KIND];
+    if ((flags & self::FLAG_EDITABLE) != 0) {
+        if ((flags & self::FLAG_MULTILINE) != 0) { return self::ROLE_TEXT_AREA; }
+        return self::ROLE_TEXT_FIELD;
+    }
+    if ((flags & self::FLAG_SLIDER) != 0) { return self::ROLE_SLIDER; }
+    if ((flags & self::FLAG_TOGGLE) != 0) { return self::ROLE_CHECKBOX; }
+    if ((flags & self::FLAG_INTERACTIVE) != 0) { return self::ROLE_BUTTON; }
+    if ((flags & self::FLAG_SCROLL) != 0 &&
+        (kind == self::KIND_ROW || kind == self::KIND_COLUMN)) {
+        return self::ROLE_SCROLL;
+    }
+    if (kind == self::KIND_LABEL) { return self::ROLE_LABEL; }
+    if (kind == self::KIND_ROW || kind == self::KIND_COLUMN) {
+        return self::ROLE_GROUP;
+    }
+    if (ui[base + self::N_TEXT_LEN] > 0) { return self::ROLE_LABEL; }
+    return self::ROLE_GENERIC;
+}
+
+pub fn a11y_name(ui: []mut i64, text: []mut u8, id: i64) []u8 {
+    return self::node_text(ui, text, id);
+}
+
+pub fn a11y_value_text(ui: []mut i64, text: []mut u8, id: i64) []u8 {
+    let none: []u8 = 0;
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return none; }
+    if ((ui[self::node_base(ui, id) + self::N_FLAGS] & self::FLAG_EDITABLE) == 0) {
+        return none;
+    }
+    return self::node_text(ui, text, id);
+}
+
+pub fn a11y_value(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    let flags = ui[self::node_base(ui, id) + self::N_FLAGS];
+    if ((flags & (self::FLAG_TOGGLE | self::FLAG_SLIDER)) == 0) { return 0; }
+    return self::node_value(ui, id);
+}
+
+pub fn a11y_disabled(ui: []mut i64, id: i64) i64 {
+    return self::node_disabled(ui, id);
+}
+
+pub fn a11y_focusable(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    if (self::node_effectively_hidden_or_disabled(ui, id)) { return 0; }
+    let flags = ui[self::node_base(ui, id) + self::N_FLAGS];
+    if ((flags & self::FLAG_FOCUSABLE) == 0) { return 0; }
+    return 1;
+}
+
+pub fn a11y_focused(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    if (ui[self::H_FOCUS] == id) { return 1; }
+    return 0;
+}
+
+pub fn a11y_parent(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return -1; }
+    return ui[self::node_base(ui, id) + self::N_PARENT];
+}
+
+pub fn a11y_child_count(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return 0; }
+    var count = 0;
+    var child = ui[self::node_base(ui, id) + self::N_FIRST];
+    while (child >= 0) {
+        let cb = self::node_base(ui, child);
+        if ((ui[cb + self::N_FLAGS] & self::FLAG_HIDDEN) == 0) {
+            count = count + 1;
+        }
+        child = ui[cb + self::N_NEXT];
+    }
+    return count;
+}
+
+pub fn a11y_child(ui: []mut i64, id: i64, index: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return -1; }
+    if (index < 0) { return -1; }
+    var cur = 0;
+    var child = ui[self::node_base(ui, id) + self::N_FIRST];
+    while (child >= 0) {
+        let cb = self::node_base(ui, child);
+        if ((ui[cb + self::N_FLAGS] & self::FLAG_HIDDEN) == 0) {
+            if (cur == index) { return child; }
+            cur = cur + 1;
+        }
+        child = ui[cb + self::N_NEXT];
+    }
+    return -1;
+}
+
+// Next visible node in pre-order after id, or -1 at the end.
+pub fn a11y_next(ui: []mut i64, id: i64) i64 {
+    if (self::hdr_ok(ui) == 0 || self::valid_node(ui, id) == 0) { return -1; }
+    var cur = self::tree_next(ui, id);
+    while (cur >= 0) {
+        let cb = self::node_base(ui, cur);
+        if ((ui[cb + self::N_FLAGS] & self::FLAG_HIDDEN) == 0) { return cur; }
+        cur = self::tree_next(ui, cur);
+    }
+    return -1;
 }
