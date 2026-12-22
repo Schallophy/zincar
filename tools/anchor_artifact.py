@@ -29,6 +29,7 @@ OLD = "2026.12.16-af4dba5"
 DYNAMIC = "2026.12.17-4a819fd"
 FUNCTION_DYNAMIC = "2026.12.17-a826ad7"
 ARTIFACT_FORMAT = "zincar-frozen-anchor-v3"
+NATIVE_ARTIFACT_FORMAT = "zincar-native-source-v1"
 MAX_TOOL = 16 * 1024 * 1024
 MAX_MANIFEST = 128 * 1024
 DIGEST = re.compile(r"[a-f0-9]{64}")
@@ -73,6 +74,33 @@ def tool_names(target):
     return tuple(name + ext for name in ("compiler", "assembler", "token_predecessor",
                                          "token_dynamic", "token_assembler",
                                          "function_compiler", "function_assembler"))
+
+
+def native_names(target):
+    ext = ".exe" if target == "windows-x86_64" else ""
+    return ("compiler" + ext, "assembler" + ext, "source.manifest")
+
+
+def native_identity(root, target, revision, source_manifest):
+    """Verify the source inventory using only the exact trusted base checkout."""
+    root = Path(root).resolve(strict=True)
+    if target not in TARGETS or not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("invalid native predecessor target or revision")
+    if os.path.lexists(root / "bootstrap.lock"):
+        raise ValueError("native predecessor requires the native source-root checkout")
+    # Never use the source manifest to choose commands or paths. The root's
+    # own inventory verifier enumerates the allowed files before checking hashes.
+    with tempfile.TemporaryDirectory(prefix="zincar-native-recipe-") as directory:
+        manifest = Path(directory) / "source.manifest"
+        manifest.write_bytes(source_manifest)
+        if target == "windows-x86_64":
+            command = ["pwsh", "-NoProfile", "-File", str(root / "tools/bootstrap.ps1"),
+                       "-VerifySources", str(manifest)]
+        else:
+            command = ["sh", str(root / "tools/bootstrap.sh"), "--verify-sources", str(manifest)]
+        subprocess.run(command, cwd=root, check=True)
+    return {"format": NATIVE_ARTIFACT_FORMAT, "target": target,
+            "revision": revision, "source_manifest_sha256": sha(source_manifest)}
 
 
 def require_transitions(chain):
@@ -131,7 +159,8 @@ def stage(work, target, sources):
 
 def metadata(path, target, source_identity, trusted_sha):
     normal_entry(path, stat.S_ISDIR)
-    names = tool_names(target)
+    names = (native_names(target) if source_identity.get("format") == NATIVE_ARTIFACT_FORMAT
+             else tool_names(target))
     missing = {"manifest.json", *names}
     for entry in path.iterdir():
         if entry.name not in missing:
@@ -161,6 +190,9 @@ def metadata(path, target, source_identity, trusted_sha):
         if sha(data) != pinned[name]:
             raise ValueError(f"anchor tool digest mismatch: {name}")
         verified[name] = data
+    if (source_identity.get("format") == NATIVE_ARTIFACT_FORMAT and
+            sha(verified["source.manifest"]) != source_identity["source_manifest_sha256"]):
+        raise ValueError("native source manifest digest mismatch")
     return verified
 
 

@@ -35,6 +35,51 @@ class ArtifactTests(unittest.TestCase):
     def accept(self, source=SOURCE, pin=None):
         return MODE["metadata"](self.artifact, TARGET, source, pin or self.pin)
 
+    def test_native_receipt_has_exact_pair_and_verified_source_manifest(self):
+        for name in NAMES:
+            (self.artifact / name).unlink()
+        names = MODE["native_names"](TARGET)
+        source = b"source inventory fixture\n"
+        payload = {names[0]: b"current cc", names[1]: b"current as",
+                   "source.manifest": source}
+        identity = {"format": MODE["NATIVE_ARTIFACT_FORMAT"], "target": TARGET,
+                    "revision": "a" * 40, "source_manifest_sha256": MODE["sha"](source)}
+        for name, value in payload.items():
+            (self.artifact / name).write_bytes(value)
+        def write_manifest(content):
+            raw = MODE["json_bytes"]({**identity, "tools":
+                                      {key: MODE["sha"](value) for key, value in content.items()}})
+            self.manifest.write_bytes(raw)
+            return MODE["sha"](raw)
+        pin = write_manifest(payload)
+        self.assertEqual(MODE["metadata"](self.artifact, TARGET, identity, pin), payload)
+        with self.assertRaisesRegex(ValueError, "source recipe"):
+            MODE["metadata"](self.artifact, TARGET, {**identity, "revision": "b" * 40}, pin)
+        # Even a self-consistent tool-digest list cannot replace the separately
+        # verified source-manifest identity.
+        changed = {**payload, "source.manifest": b"changed source inventory"}
+        (self.artifact / "source.manifest").write_bytes(changed["source.manifest"])
+        altered_pin = write_manifest(changed)
+        with self.assertRaisesRegex(ValueError, "source manifest digest"):
+            MODE["metadata"](self.artifact, TARGET, identity, altered_pin)
+        (self.artifact / "token_predecessor").write_bytes(b"unrelated historical tool")
+        with self.assertRaisesRegex(ValueError, "file inventory"):
+            MODE["metadata"](self.artifact, TARGET, identity, altered_pin)
+
+    def test_native_identity_calls_only_the_trusted_source_verifier(self):
+        root = self.root
+        identity = MODE["native_identity"]
+        with mock.patch.object(subprocess, "run") as run:
+            result = identity(root, TARGET, "1" * 40, b"source manifest")
+            args = run.call_args.args[0]
+            self.assertEqual(args[:3], ["sh", str(root / "tools/bootstrap.sh"), "--verify-sources"])
+            self.assertEqual(run.call_args.kwargs, {"cwd": root, "check": True})
+            self.assertEqual(result["source_manifest_sha256"], MODE["sha"](b"source manifest"))
+            self.assertEqual(result["revision"], "1" * 40)
+        (root / "bootstrap.lock").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "native source-root"):
+            identity(root, TARGET, "1" * 40, b"source manifest")
+
     def test_verified_bytes_copied_by_value(self):
         verified = self.accept()
         (self.artifact / NAMES[0]).write_bytes(b"replacement")

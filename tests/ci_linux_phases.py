@@ -60,7 +60,7 @@ def workload(root, sha, python, minor, receipt):
     receipt = receipt.resolve()
     if receipt.is_relative_to(root) or os.path.lexists(receipt):
         raise ValueError("cold pair requires a fresh directory outside the checkout")
-    if minor == 9:
+    if minor == 9 and os.path.lexists(root / "bootstrap.lock"):
         # Keep the full independent historical oracle (including its policy
         # gates) on the Python floor. No prebuilt artifact is supplied.
         absent = receipt.parent / "absent-historical-artifact"
@@ -84,9 +84,10 @@ def workload(root, sha, python, minor, receipt):
                                "cpu_s": cpu.ru_utime + cpu.ru_stime}), flush=True)
 
 
-def compare_pairs(historical, native):
+def compare_pairs(historical, native, *, both_native=False):
     for old_name, new_name in (("compiler", "zincar1"), ("assembler", "zincar-as")):
-        old_path, new_path = historical / old_name, native / new_name
+        old_path = historical / (new_name if both_native else old_name)
+        new_path = native / new_name
         if (not old_path.is_file() or not new_path.is_file() or
                 old_path.is_symlink() or new_path.is_symlink()):
             raise ValueError(f"missing regular cold comparison tool: {old_name}")
@@ -154,6 +155,9 @@ def run_lanes(sha, cold39, cold312, py39, py312):
     py = {9: py39.resolve(strict=True), 12: py312.resolve(strict=True)}
     if py[9] == py[12]:
         raise ValueError("Linux Python lanes require separate interpreters")
+    native = not os.path.lexists(roots[9] / "bootstrap.lock")
+    if native != (not os.path.lexists(roots[12] / "bootstrap.lock")):
+        raise ValueError("cold lanes disagree on source-root selection")
     with tempfile.TemporaryDirectory(prefix="zincar-linux-cold-") as directory:
         commands = {}
         receipts = {}
@@ -165,14 +169,15 @@ def run_lanes(sha, cold39, cold312, py39, py312):
             log = Path(directory) / f"py3{minor}.log"
             env = python_env(python, sha)
             env.update({key: str(scratch) for key in ("TMPDIR", "TEMP", "TMP")})
-            name = "Historical source (Python 3.9)" if minor == 9 else "Native source + Python 3.12 zscan"
+            name = ("Native source (Python 3.9 proof harness)" if native else
+                    "Historical source (Python 3.9)") if minor == 9 else "Native source + Python 3.12 zscan"
             commands[name] = (
                 [python, "-I", "-B", SCRIPT, "--worker", root, sha, python, str(minor), receipts[minor]],
                 root, env, log,
             )
         try:
             elapsed = supervise(commands, parallel=True, timeout=300)
-            compare_pairs(receipts[9], receipts[12])
+            compare_pairs(receipts[9], receipts[12], both_native=native)
         finally:
             for name, (_, _, _, log) in commands.items():
                 if log.exists():
