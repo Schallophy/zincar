@@ -311,6 +311,7 @@ fn header_and_body(start: i64) i64 {
     let size: i64 = bytes + 120
     if self::a64_mode() == 1 { return self::flush_body(start, bytes) }
     if self::windows_mode() == 1 { return self::flush_body(start, bytes) }
+    if self::intel_mode() == 1 { return self::flush_body(start, bytes) }
     // ELF magic, class, byte order, ABI; ET_EXEC, EM_X86_64, EV_CURRENT.
     if bootstrap_io::write_word(282584257676671) < 0 { return 3 }
     if bootstrap_io::write_word(0) < 0 { return 3 }
@@ -336,6 +337,7 @@ fn header_and_body(start: i64) i64 {
 }
 
 fn exit_code() i64 {
+    if self::intel_mode() == 1 { return self::intel_exit() }
     if self::a64_mode() == 1 { return self::a64_darwin_exit() }
     if bootstrap_io::append_byte(184) < 0 { return -2 }
     if bootstrap_io::append_byte(60) < 0 { return -2 }
@@ -1582,6 +1584,7 @@ fn runtime_arity(kind: i64) i64 {
 }
 
 fn runtime_offset(kind: i64) i64 {
+    if self::intel_mode() == 1 { return self::intel_runtime_offset(kind) }
     if self::windows_mode() == 1 { return self::windows_runtime_offset(kind) }
     if self::a64_mode() == 1 { return self::a64_runtime_offset(kind) }
     if kind == 1 { return 0 }
@@ -1816,6 +1819,7 @@ fn runtime_kind(name: i64, end: i64) i64 {
 // replay reassembles that annotated instruction source and compares
 // every emitted byte. Internal relative branches remain unchanged.
 fn runtime_size() i64 {
+    if self::intel_mode() == 1 { return 482 }
     if self::windows_extended() == 1 { return 2317 }
     if self::windows_mode() == 1 { return 637 }
     if self::a64_mode() == 1 { return 536 }
@@ -1823,6 +1827,7 @@ fn runtime_size() i64 {
 }
 
 fn emit_runtime() i64 {
+    if self::intel_mode() == 1 { return self::intel_emit_runtime() }
     if self::windows_mode() == 1 { return self::windows_emit_runtime() }
     if self::a64_mode() == 1 { return self::a64_emit_runtime() }
     // +000: 4883ec0831c031ff
@@ -2945,6 +2950,7 @@ fn bundle_magic(limit: i64) i64 {
     let p3: i64 = self::expect(p2, limit, 82)
     let p4: i64 = self::expect(p3, limit, 49)
     let p5: i64 = self::expect(p4, limit, 10)
+    if self::intel_mode() == 1 { return 1 }
     if self::windows_mode() == 1 { return 1 }
     if self::a64_mode() == 1 { return 1 }
     if p5 == 5 { return 1 }
@@ -3716,6 +3722,7 @@ fn unsafe_body(first: i64, limit: i64, rec: i64, slot: i64, depth: i64) i64 {
 }
 
 fn raw_target(kind: i64, rec: i64) i64 {
+    if self::intel_mode() == 1 && kind > 4 { return -1 }
     if self::windows_mode() == 1 && kind > 4 && self::windows_extended() == 0 { return -1 }
     if self::unsafe_depth(rec) == 0 { return -1 }
     return 0 - kind - 100
@@ -4623,6 +4630,7 @@ fn patch_displacement(field: i64, distance: i64) i64 {
 fn entry_arity_ok(rec: i64) i64 {
     let count: i64 = self::record_arity(rec)
     if count == 0 { return 1 }
+    if self::intel_mode() == 1 { return 0 }
     if self::windows_mode() == 1 && self::windows_extended() == 0 { return 0 }
     if self::unsafe_function_flag(rec) == 0 { return 0 }
     if count >= 1 && count <= 2 { return 1 }
@@ -5341,6 +5349,7 @@ fn a64_emit_runtime() i64 {
 // function map instead of the body. This is a review aid, not an input
 // to either cold chain. Offsets are relative to the raw image entry.
 fn audit_mode() i64 {
+    if self::intel_mode() == 1 && bootstrap_io::buffer_at(3) == 74 { return 1 }
     if self::windows_mode() == 1 && bootstrap_io::buffer_at(3) == 77 { return 1 }
     if self::a64_mode() == 0 { return 0 }
     if bootstrap_io::buffer_at(3) == 68 { return 1 }
@@ -6502,4 +6511,162 @@ fn windows_leave_record(rec: i64) i64 {
     if self::windows_require_success() < 0 { return -2 }
     if bootstrap_io::append_byte(95) < 0 { return -2 }
     return self::frame_leave()
+}
+
+// ZCRI selects direct Darwin Intel x86-64 scalar output. ZCRJ emits
+// an auditable map of the same raw instruction body.
+fn intel_mode() i64 {
+    if bootstrap_io::buffer_at(0) != 90 { return 0 }
+    if bootstrap_io::buffer_at(1) != 67 { return 0 }
+    if bootstrap_io::buffer_at(2) != 82 { return 0 }
+    if bootstrap_io::buffer_at(3) != 73 && bootstrap_io::buffer_at(3) != 74 { return 0 }
+    if bootstrap_io::buffer_at(4) != 10 { return 0 }
+    return 1
+}
+fn intel_exit() i64 {
+    // Darwin Intel exit consumes the same private result in rdi.
+    if bootstrap_io::append_byte(184) < 0 { return -2 }
+    if self::append_u32(33554433) < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    return bootstrap_io::append_byte(5)
+}
+fn intel_runtime_offset(kind: i64) i64 {
+    if kind == 1 { return 0 }
+    if kind == 2 { return 70 }
+    if kind == 3 { return 90 }
+    if kind == 4 { return 109 }
+    if kind == 5 { return 129 }
+    if kind == 6 { return 353 }
+    if kind == 7 { return 357 }
+    if kind == 8 { return 365 }
+    if kind == 9 { return 377 }
+    if kind == 10 { return 399 }
+    return -1
+}
+
+// Exact ordinary Darwin workspace listing, shared private x86 ABI.
+fn intel_emit_runtime() i64 {
+    if self::append_u32(149717832) < 0 { return -2 } // +0
+    if self::append_u32(2303262513) < 0 { return -2 } // +4
+    if self::append_u32(113382) < 0 { return -2 } // +8
+    if self::append_u32(62390272) < 0 { return -2 } // +12
+    if self::append_u32(251789312) < 0 { return -2 } // +16
+    if self::append_u32(1208185605) < 0 { return -2 } // +20
+    if self::append_u32(2202589431) < 0 { return -2 } // +24
+    if self::append_u32(3832872184) < 0 { return -2 } // +28
+    if self::append_u32(33063752) < 0 { return -2 } // +32
+    if self::append_u32(2236094324) < 0 { return -2 } // +36
+    if self::append_u32(1208579264) < 0 { return -2 } // +40
+    if self::append_u32(4294885575) < 0 { return -2 } // +44
+    if self::append_u32(233570303) < 0 { return -2 } // +48
+    if self::append_u32(4290824008) < 0 { return -2 } // +52
+    if self::append_u32(3959422975) < 0 { return -2 } // +56
+    if self::append_u32(79040260) < 0 { return -2 } // +60
+    if self::append_u32(3296938020) < 0 { return -2 } // +64
+    if self::append_u32(2169029384) < 0 { return -2 } // +68
+    if self::append_u32(65535) < 0 { return -2 } // +72
+    if self::append_u32(1451691776) < 0 { return -2 } // +76
+    if self::append_u32(3120562177) < 0 { return -2 } // +80
+    if self::append_u32(1) < 0 { return -2 } // +84
+    if self::append_u32(146408939) < 0 { return -2 } // +88
+    if self::append_u32(1459617792) < 0 { return -2 } // +92
+    if self::append_u32(3907422536) < 0 { return -2 } // +96
+    if self::append_u32(329) < 0 { return -2 } // +100
+    if self::append_u32(147096392) < 0 { return -2 } // +104
+    if self::append_u32(4286662851) < 0 { return -2 } // +108
+    if self::append_u32(255) < 0 { return -2 } // +112
+    if self::append_u32(19891983) < 0 { return -2 } // +116
+    if self::append_u32(28966912) < 0 { return -2 } // +120
+    if self::append_u32(3942645760) < 0 { return -2 } // +124
+    if self::append_u32(571909) < 0 { return -2 } // +128
+    if self::append_u32(1213530112) < 0 { return -2 } // +132
+    if self::append_u32(2202592649) < 0 { return -2 } // +136
+    if self::append_u32(2303205612) < 0 { return -2 } // +140
+    if self::append_u32(2303260797) < 0 { return -2 } // +144
+    if self::append_u32(2303520853) < 0 { return -2 } // +148
+    if self::append_u32(4029238520) < 0 { return -2 } // +152
+    if self::append_u32(265304392) < 0 { return -2 } // +156
+    if self::append_u32(36483) < 0 { return -2 } // +160
+    if self::append_u32(4270410752) < 0 { return -2 } // +164
+    if self::append_u32(1979090248) < 0 { return -2 } // +168
+    if self::append_u32(268484103) < 0 { return -2 } // +172
+    if self::append_u32(166395904) < 0 { return -2 } // +176
+    if self::append_u32(267780424) < 0 { return -2 } // +180
+    if self::append_u32(39816) < 0 { return -2 } // +184
+    if self::append_u32(1971931136) < 0 { return -2 } // +188
+    if self::append_u32(3137286632) < 0 { return -2 } // +192
+    if self::append_u32(3) < 0 { return -2 } // +196
+    if self::append_u32(268614209) < 0 { return -2 } // +200
+    if self::append_u32(3343450112) < 0 { return -2 } // +204
+    if self::append_u32(4294967232) < 0 { return -2 } // +208
+    if self::append_u32(3375449599) < 0 { return -2 } // +212
+    if self::append_u32(50616) < 0 { return -2 } // +216
+    if self::append_u32(1929711362) < 0 { return -2 } // +220
+    if self::append_u32(3640084483) < 0 { return -2 } // +224
+    if self::append_u32(2025882952) < 0 { return -2 } // +228
+    if self::append_u32(1166624879) < 0 { return -2 } // +232
+    if self::append_u32(3984936416) < 0 { return -2 } // +236
+    if self::append_u32(2303211892) < 0 { return -2 } // +240
+    if self::append_u32(4001975495) < 0 { return -2 } // +244
+    if self::append_u32(4243687756) < 0 { return -2 } // +248
+    if self::append_u32(2303501555) < 0 { return -2 } // +252
+    if self::append_u32(4270410991) < 0 { return -2 } // +256
+    if self::append_u32(18872) < 0 { return -2 } // +260
+    if self::append_u32(1929711362) < 0 { return -2 } // +264
+    if self::append_u32(3640084483) < 0 { return -2 } // +268
+    if self::append_u32(1958774088) < 0 { return -2 } // +272
+    if self::append_u32(2106279958) < 0 { return -2 } // +276
+    if self::append_u32(1972062432) < 0 { return -2 } // +280
+    if self::append_u32(4831464) < 0 { return -2 } // +284
+    if self::append_u32(84869632) < 0 { return -2 } // +288
+    if self::append_u32(4148691827) < 0 { return -2 } // +292
+    if self::append_u32(1278077912) < 0 { return -2 } // +296
+    if self::append_u32(1289776523) < 0 { return -2 } // +300
+    if self::append_u32(1223196043) < 0 { return -2 } // +304
+    if self::append_u32(1224230283) < 0 { return -2 } // +308
+    if self::append_u32(1223708043) < 0 { return -2 } // +312
+    if self::append_u32(1946286467) < 0 { return -2 } // +316
+    if self::append_u32(1149848331) < 0 { return -2 } // +320
+    if self::append_u32(2202599477) < 0 { return -2 } // +324
+    if self::append_u32(149620934) < 0 { return -2 } // +328
+    if self::append_u32(893683779) < 0 { return -2 } // +332
+    if self::append_u32(3338619136) < 0 { return -2 } // +336
+    if self::append_u32(3284779057) < 0 { return -2 } // +340
+    if self::append_u32(4274046792) < 0 { return -2 } // +344
+    if self::append_u32(3388997631) < 0 { return -2 } // +348
+    if self::append_u32(4035529923) < 0 { return -2 } // +352
+    if self::append_u32(4001975491) < 0 { return -2 } // +356
+    if self::append_u32(3958540620) < 0 { return -2 } // +360
+    if self::append_u32(4147727428) < 0 { return -2 } // +364
+    if self::append_u32(255932275) < 0 { return -2 } // +368
+    if self::append_u32(4015286) < 0 { return -2 } // +372
+    if self::append_u32(4147727555) < 0 { return -2 } // +376
+    if self::append_u32(2168990579) < 0 { return -2 } // +380
+    if self::append_u32(65534) < 0 { return -2 } // +384
+    if self::append_u32(1092777728) < 0 { return -2 } // +388
+    if self::append_u32(4027528) < 0 { return -2 } // +392
+    if self::append_u32(1287897137) < 0 { return -2 } // +396
+    if self::append_u32(360183609) < 0 { return -2 } // +400
+    if self::append_u32(1223723340) < 0 { return -2 } // +404
+    if self::append_u32(961083433) < 0 { return -2 } // +408
+    if self::append_u32(1208645574) < 0 { return -2 } // +412
+    if self::append_u32(2370433673) < 0 { return -2 } // +416
+    if self::append_u32(3942661492) < 0 { return -2 } // +420
+    if self::append_u32(3234285576) < 0 { return -2 } // +424
+    if self::append_u32(4294967294) < 0 { return -2 } // +428
+    if self::append_u32(3531950275) < 0 { return -2 } // +432
+    if self::append_u32(29305204) < 0 { return -2 } // +436
+    if self::append_u32(3087007744) < 0 { return -2 } // +440
+    if self::append_u32(33554436) < 0 { return -2 } // +444
+    if self::append_u32(57869583) < 0 { return -2 } // +448
+    if self::append_u32(1222178632) < 0 { return -2 } // +452
+    if self::append_u32(1962735747) < 0 { return -2 } // +456
+    if self::append_u32(3229960425) < 0 { return -2 } // +460
+    if self::append_u32(961075070) < 0 { return -2 } // +464
+    if self::append_u32(1221752784) < 0 { return -2 } // +468
+    if self::append_u32(692635137) < 0 { return -2 } // +472
+    if self::append_u32(836203970) < 0 { return -2 } // +476
+    if bootstrap_io::append_byte(192) < 0 { return -2 }
+    if bootstrap_io::append_byte(195) < 0 { return -2 }
+    return 0
 }

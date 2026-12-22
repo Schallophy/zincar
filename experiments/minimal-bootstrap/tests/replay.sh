@@ -61,6 +61,7 @@ replay() (
     cmp compile2 compile3; cmp compile3 compile4
     sh "$root/tests/pe_image0.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/pe-image"
     sh "$root/tests/windows_cross.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/pe-image/writer1" "$(pwd)/win-cross"
+    sh "$root/tests/darwin_intel_cross.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/intel-cross"
     frame "$support" "$c1/asm_input.zcr" "$c1/compile1.zcr" "$c1/source_driver.zcr" > driver-set
     native ./compile2 < driver-set > self-driver
     chmod 755 self-driver
@@ -135,6 +136,13 @@ done
 for file in "$work/first/win-production/"*; do
     cmp "$file" "$work/second/win-production/${file##*/}"
 done
+for file in "$work/first/intel-cross/"*; do
+    cmp "$file" "$work/second/intel-cross/${file##*/}"
+done
+if [ -n "${ZINCAR_BOOTSTRAP_INTEL_OUTPUT:-}" ]; then
+    mkdir -p "$ZINCAR_BOOTSTRAP_INTEL_OUTPUT"
+    cp "$work/first/intel-cross/"*.pre "$work/first/intel-cross/"*.raw "$ZINCAR_BOOTSTRAP_INTEL_OUTPUT/"
+fi
 if [ -n "${ZINCAR_BOOTSTRAP_WIN_OUTPUT:-}" ]; then
     mkdir -p "$ZINCAR_BOOTSTRAP_WIN_OUTPUT"
     cp "$work/first/pe-image/small.exe" "$work/first/pe-image/large.exe" "$ZINCAR_BOOTSTRAP_WIN_OUTPUT/"
