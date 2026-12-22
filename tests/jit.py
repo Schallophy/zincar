@@ -599,8 +599,20 @@ def test_concurrent_bridge_publication(work, installed):
 def verify_installed_tree(work, installed, with_core):
     test_real_install_acceptance(work, installed)
     print("  ok relocated source install: read-only cwd/cache, sandbox, user file write")
-    test_concurrent_bridge_publication(work, installed)
-    print("  ok concurrent bridge publication preserves complete source")
+    if (installed / "bootstrap.lock").exists():
+        test_concurrent_bridge_publication(work, installed)
+        print("  ok concurrent bridge publication preserves complete source")
+    else:
+        # The historical source bridge is not part of the native root.
+        # Exercise that root's existing-output refusal on the live installation.
+        before = snapshot_tree(installed / ".build")
+        occupied = run(["sh", "tools/bootstrap.sh", "--toolchain", ".build"],
+                       cwd=installed)
+        must(occupied.returncode == 2 and b"Output already exists" in occupied.stderr,
+             "native root accepted an occupied output directory", occupied)
+        must(snapshot_tree(installed / ".build") == before,
+             "native source export changed the installed toolchain")
+        print("  ok native source export refuses to replace existing tools")
     test_uninstalled_and_tool_failures(work, installed)
     print("  ok missing tools / version mismatch refuse without writes")
     test_native_driver_validation(work, installed)
