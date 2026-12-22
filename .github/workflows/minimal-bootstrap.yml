@@ -21,6 +21,10 @@ on:
         description: Exercise installed checkout CLI and JIT without historical anchors
         type: boolean
         default: false
+      checkout_predecessor:
+        description: Exercise a real locally verified native predecessor and current source rebuild
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -30,7 +34,7 @@ jobs:
   native-linux:
     name: Auditable root / Linux x86-64
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.checkout_install && 25 || 10 }}
+    timeout-minutes: ${{ (inputs.checkout_predecessor || inputs.checkout_install) && 40 || 10 }}
     steps:
       - uses: actions/checkout@v4
       - name: Replay without historical anchors
@@ -77,7 +81,7 @@ jobs:
           retention-days: 1
       - &legacy_setup
         name: Set up transitional acceptance interpreter (migration only)
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.compare_legacy || inputs.checkout_install) }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.compare_legacy || inputs.checkout_install || inputs.checkout_predecessor) }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -100,11 +104,16 @@ jobs:
         env:
           PYTHON: python
         run: sh bootstrap/native/tests/checkout_install.sh
+      - &predecessor_proof
+        name: Verify native predecessor reconstruction and installed acceptance (migration only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.checkout_predecessor }}
+        shell: bash
+        run: python -I -B tests/anchor_artifact.py --native-proof
   native-macos-intel:
     name: Auditable production root / macOS x86-64
     needs: native-linux
     runs-on: macos-15-intel
-    timeout-minutes: ${{ inputs.checkout_install && 25 || 15 }}
+    timeout-minutes: ${{ (inputs.checkout_predecessor || inputs.checkout_install) && 40 || 15 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -121,11 +130,12 @@ jobs:
       - *legacy_compare
       - *checkout_native
       - *checkout_install
+      - *predecessor_proof
   native-macos-cross:
     name: Auditable production root / macOS arm64
     needs: native-linux
     runs-on: macos-15
-    timeout-minutes: ${{ inputs.checkout_install && 25 || 10 }}
+    timeout-minutes: ${{ (inputs.checkout_predecessor || inputs.checkout_install) && 40 || 10 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -146,11 +156,12 @@ jobs:
       - *legacy_compare
       - *checkout_native
       - *checkout_install
+      - *predecessor_proof
   native-windows-image:
     name: Auditable production root / Windows x64
     needs: native-linux
     runs-on: windows-2025
-    timeout-minutes: ${{ inputs.checkout_install && 25 || 15 }}
+    timeout-minutes: ${{ (inputs.checkout_predecessor || inputs.checkout_install) && 40 || 15 }}
     steps:
       - name: Preserve source line endings
         shell: pwsh
@@ -182,3 +193,4 @@ jobs:
       - *legacy_setup
       - *legacy_compare
       - *checkout_install
+      - *predecessor_proof

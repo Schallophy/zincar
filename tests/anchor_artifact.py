@@ -1,5 +1,7 @@
 """Test authorization and fail-closed behavior without running artifact bytes."""
 import os
+import sys
+import zipfile
 from pathlib import Path
 import runpy
 import subprocess
@@ -388,5 +390,75 @@ class WindowsBootstrapRoutingTests(unittest.TestCase):
             self.assertFalse((root / ".build").exists())
 
 
+def prove_native_predecessor():
+    """Exercise a real local producer and consumer; never publish an artifact."""
+    target = BOOTSTRAP["host_target"]()
+    if target not in ("linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"):
+        raise ValueError("native predecessor proof requires a supported host")
+    with tempfile.TemporaryDirectory(prefix="zincar-native-proof-") as tmp:
+        parent = Path(tmp).resolve()
+        def clone(source, name):
+            dest = parent / name
+            subprocess.run(["git", "-c", "core.autocrlf=false", "clone", "--local",
+                            "--no-hardlinks", "--quiet", str(source), str(dest)], check=True)
+            subprocess.run(["git", "remote", "remove", "origin"], cwd=dest, check=True)
+            return dest
+
+        def commit(root, message):
+            subprocess.run(["git", "-c", "user.name=Bootstrap Test",
+                            "-c", "user.email=bootstrap-test@example.invalid",
+                            "commit", "--quiet", "-m", message], cwd=root, check=True)
+            return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root,
+                                           text=True).strip()
+
+        producer = clone(ROOT, "producer")
+        # Historical inputs are excluded only in this isolated migration fixture.
+        if (producer / "bootstrap.lock").is_file():
+            old = sorted(p.relative_to(producer).as_posix()
+                         for p in (producer / "bootstrap").glob("20*") if p.is_dir())
+            subprocess.run(["git", "rm", "-q", "-r", "bootstrap.lock", *old],
+                           cwd=producer, check=True)
+            base = commit(producer, "test(bootstrap): isolate native source root")
+        else:
+            base = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=producer,
+                                           text=True).strip()
+        verifier = clone(producer, "verifier")
+        current = clone(producer, "current")
+        with (current / "examples/fib.zcr").open("ab") as stream:
+            stream.write(b"\n")
+        subprocess.run(["git", "add", "examples/fib.zcr"], cwd=current, check=True)
+        head = commit(current, "test(bootstrap): rebuild a different source revision")
+        installed = None if target == "windows-x86_64" else clone(current, "installed")
+
+        # This is a private fixture, not an upstream-main producer run.
+        # Discard Actions run identity for local subprocess acceptance only.
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("GITHUB_", "ACTIONS_"))}
+        py = [sys.executable, "-I", "-B"]
+        artifact = parent / "artifact"
+        subprocess.run([*py, "-c",
+                        "import runpy,sys;from pathlib import Path;"
+                        "p=Path(sys.argv[1]);m=runpy.run_path('tools/ci_anchor_producer.py');"
+                        "proof=runpy.run_path('tools/anchor_artifact.py');"
+                        "m['produce_native'](proof,sys.argv[2],sys.argv[3],p,p/'artifact')",
+                        str(parent), target, base], cwd=producer, env=env, check=True)
+        archive = parent / "local-proof.zip"
+        with zipfile.ZipFile(archive, "w") as handle:
+            for path in sorted(artifact.iterdir()):
+                handle.write(path, path.name)
+        args = [*py, "tools/ci_fast_posix.py", "--archive", str(archive),
+                "--archive-sha256", MODE["sha"](archive.read_bytes()),
+                "--manifest-sha256", MODE["sha"]((artifact / "manifest.json").read_bytes()),
+                "--source-root", str(current), "--strict-root", str(current),
+                "--base-sha", base, "--jobs", "2"]
+        if installed is not None:
+            args += ["--installed-root", str(installed)]
+        subprocess.run(args, cwd=verifier, env=env, check=True)
+        print(f"NATIVE PREDECESSOR LOCAL PROOF PASS: {target}; {base} -> {head}")
+
+
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:] == ["--native-proof"]:
+        prove_native_predecessor()
+    else:
+        unittest.main()
