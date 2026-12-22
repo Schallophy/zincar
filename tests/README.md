@@ -36,7 +36,8 @@ The runner (`tests/runner.zcr`) owns the suite table and a task pool. Each compl
 snapshot-local `compiler/*.modules` manifests, pins, and artifact recipes without running builds.
 The build suite runs from a temporary source copy so its cold build and source timestamp changes stay isolated.
 The `fmt` suite checks `tools/fmt.zcr` (formatting fixtures, CLI modes, idempotence,
-token preservation and frozen-path guards); see the [formatting guide](../docs/formatting.md).
+token preservation, parser-AST differential cases and frozen-path guards);
+see the [formatting guide](../docs/formatting.md).
 The static checks and the Python->seed trust chain run serially first.
 `front.zcr` runs as four shards (an optional suite argument; without it every shard runs), because macOS does a ~0.3s scan on the first
 **exec of an executable with a new inode**; splitting into four processes lets those waits overlap. Each section's slice cases

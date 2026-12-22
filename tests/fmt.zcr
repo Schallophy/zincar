@@ -10,7 +10,7 @@ include "lib/suite.zcr";
 include "../lib/stat.zcr";
 
 const BUF = 1048576;
-const CAS_CAP = 2097152;
+const CAS_CAP = 4194304;
 const TINY = 65536;
 
 fn fm_env(envb, env, path) i64 {
@@ -169,7 +169,7 @@ fn fm_cap_in(argv, env, inp, inn, ob, oc, eb, ec, stat) i64 {
     return (code << 32) | total;
 }
 
-fn fm_build(st, tools, scratch, target, env, out, tflag) i64 {
+fn fm_build(st, tools, scratch, target, env, out, tflag, source) i64 {
     let z1 = alloc(1024);
     tst_path(z1, tools, "zincar1");
     let zas = alloc(1024);
@@ -178,7 +178,7 @@ fn fm_build(st, tools, scratch, target, env, out, tflag) i64 {
     tst_path(cas, scratch, "fmt.cas");
     let av = alloc(6 * 8);
     put64(av + 0, z1);
-    put64(av + 8, "tools/fmt.zcr");
+    put64(av + 8, source);
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
     put64(av + 32, 0);
@@ -208,7 +208,6 @@ fn fm_build(st, tools, scratch, target, env, out, tflag) i64 {
         tst_bad(st, "write formatter binary");
         return 0;
     }
-    tst_ok(st, "build tools/fmt.zcr");
     return 1;
 }
 
@@ -564,6 +563,68 @@ fn fm_corpus_one(st, ctx, path) i64 {
     return 0;
 }
 
+// Compare the production parser's AST for a complete input and its formatted
+// copy. Unlike the whitespace-insensitive skeleton, this exercises statement
+// boundaries that depend on newlines.
+fn fm_parser_case(st, ctx, name, input) i64 {
+    let env = get64(ctx + 8);
+    let scratch = get64(ctx + 16);
+    let before = malloc_path(scratch, "parser-before.zcr");
+    let after = malloc_path(scratch, "parser-after.zcr");
+    if (tst_write_str(before, input, env) != 0) {
+        tst_bad(st, name);
+        return 0;
+    }
+    let code = alloc(16);
+    let formatted = get64(ctx + 32);
+    let n = fm_run_file(ctx, before, formatted, BUF - 1, code);
+    if (get64(code) != 0 || get64(code + 8) != 0 ||
+        tst_write_n(after, formatted, n, env) != 0) {
+        tst_bad(st, name);
+        return 0;
+    }
+    let av = get64(ctx + 88);
+    let one = get64(ctx + 40);
+    let two = get64(ctx + 48);
+    put64(av, get64(ctx + 104));
+    put64(av + 8, before);
+    put64(av + 16, 0);
+    let r1 = tst_capture_all(av, env, one, BUF - 1);
+    put64(av + 8, after);
+    let r2 = tst_capture_all(av, env, two, BUF - 1);
+    if (tst_code(r1) == 0 && tst_code(r2) == 0 &&
+        tst_len(r1) > 0 && tst_len(r1) == tst_len(r2) &&
+        tst_eq(one, tst_len(r1), two, tst_len(r2)) != 0) {
+        tst_ok(st, name);
+    } else {
+        tst_bad(st, name);
+        tst_out("      original parser output:\n");
+        tst_indent(one, tst_len(r1));
+        tst_out("      formatted parser output:\n");
+        tst_indent(two, tst_len(r2));
+    }
+    return 0;
+}
+
+// The parser must distinguish a required statement boundary from a space.
+// This negative control prevents a non-running or vacuous oracle from passing.
+fn fm_parser_boundary_control(st, ctx) i64 {
+    let env = get64(ctx + 8);
+    let file = malloc_path(get64(ctx + 16), "parser-boundary.zcr");
+    let src = "fn main() i64 { let x = 1 return x; }\n";
+    if (tst_write_str(file, src, env) != 0) {
+        tst_bad(st, "parser rejects missing newline boundary");
+        return 0;
+    }
+    let av = get64(ctx + 88);
+    put64(av, get64(ctx + 104));
+    put64(av + 8, file);
+    put64(av + 16, 0);
+    let r = tst_capture_all(av, env, get64(ctx + 40), BUF - 1);
+    fm_ok(st, "parser rejects missing newline boundary", tst_code(r) != 0);
+    return 0;
+}
+
 fn malloc_path(dir, name) i64 {
     let p = sys_mem_alloc(1024);
     tst_path(p, dir, name);
@@ -672,9 +733,15 @@ fn main(hp, sp) i64 {
     tst_cat(tflag, "--target=", target);
 
     let fm = malloc_path(scratch, "zincar-fmt");
-    if (fm_build(st, tools, scratch, target, env, fm, tflag) == 0) {
+    if (fm_build(st, tools, scratch, target, env, fm, tflag, "tools/fmt.zcr") == 0) {
         return tst_summary(st, "fmt");
     }
+    tst_ok(st, "build tools/fmt.zcr");
+    let ast = malloc_path(scratch, "zincar-ast");
+    if (fm_build(st, tools, scratch, target, env, ast, tflag, "compiler/astdump.zcr") == 0) {
+        return tst_summary(st, "fmt");
+    }
+    tst_ok(st, "build production parser oracle");
 
     let ctx = alloc(128);
     put64(ctx + 0, fm);
@@ -691,8 +758,9 @@ fn main(hp, sp) i64 {
     let av = alloc(8 * 8);
     put64(ctx + 88, av);
     put64(ctx + 96, alloc(1024));
+    put64(ctx + 104, ast);
 
-    tst_out("[1/7] inline fixtures, spacing, braces and comments\n");
+    tst_out("[1/8] inline fixtures, spacing, braces and comments\n");
     fm_expect_text(st, ctx, "compressed.zcr",
         "fn main() i64{let x=1;if(x>0){x=x+1;}else{x=x-1;}return x;}\n",
         "fn main() i64 {\n    let x = 1;\n    if (x > 0) {\n        x = x + 1;\n    } else {\n        x = x - 1;\n    }\n    return x;\n}\n");
@@ -709,7 +777,7 @@ fn main(hp, sp) i64 {
         "pub struct P{x:i64,y:i64}\nfn f(x:i64) P{return P{x:-x,y:1};}\n",
         "pub struct P {\n    x: i64,\n    y: i64\n}\nfn f(x: i64) P {\n    return P { x: -x, y: 1 };\n}\n");
 
-    tst_out("[2/7] strings, f-strings, comments, operators and layouts\n");
+    tst_out("[2/8] strings, f-strings, comments, operators and layouts\n");
     fm_expect_text(st, ctx, "comments.zcr",
         "// license line\n// second line\n\nfn f() i64{// own line\nvar s=\"a\\n\\\"b\";let t=f\"x={s} {{ok}}\";/* block\ncomment */return 7; // trailing\n}\n",
         "// license line\n// second line\n\nfn f() i64 { // own line\n    var s = \"a\\n\\\"b\";\n    let t = f\"x={s} {{ok}}\"; /* block\ncomment */\n    return 7; // trailing\n}\n");
@@ -730,7 +798,7 @@ fn main(hp, sp) i64 {
         "use std.args\nuse std.io\n\nfn main() i64\n{\n    let x = 1\n    if (x == 1) {\n        x = 2\n    }\n    return x\n}\n",
         "use std.args\nuse std.io\n\nfn main() i64\n{\n    let x = 1\n    if (x == 1) {\n        x = 2\n    }\n    return x\n}\n");
 
-    tst_out("[3/7] stdin/stdout and --check\n");
+    tst_out("[3/8] stdin/stdout and --check\n");
     let code = alloc(16);
     let eb = get64(ctx + 72);
     let stq = get64(ctx + 80);
@@ -798,7 +866,7 @@ fn main(hp, sp) i64 {
         tst_eq(get64(ctx + 32), clen, checkpath, clen) == 1 &&
         get8(get64(ctx + 32) + clen) == 10);
 
-    tst_out("[4/7] --write, permissions, recursion and no partial rewrites\n");
+    tst_out("[4/8] --write, permissions, recursion and no partial rewrites\n");
     let wpath = malloc_path(scratch, "write.zcr");
     tst_write_str(wpath, "fn f(){let x=1;return x;}\n", env);
     sys_chmod(wpath, 416);
@@ -926,7 +994,7 @@ fn main(hp, sp) i64 {
         bn2 == zcr_strlen(badorig) &&
         tst_eq(get64(ctx + 40), bn2, badorig, zcr_strlen(badorig)) == 1);
 
-    tst_out("[5/7] malformed input errors\n");
+    tst_out("[5/8] malformed input errors\n");
     fm_expect_error(st, ctx, "bad_string.zcr", "fn f(){let s=\"oops;}\n");
     fm_expect_error(st, ctx, "bad_escape.zcr", "fn f(){let s=\"\\q\";}\n");
     fm_expect_error(st, ctx, "bad_comment.zcr", "fn f(){}\n/* unterminated\n");
@@ -936,7 +1004,7 @@ fn main(hp, sp) i64 {
     fm_expect_error(st, ctx, "bad_fstr.zcr", "fn f(){let s=f\"bad}\";}\n");
     fm_expect_error(st, ctx, "bad_number.zcr", "fn f(){return 12abc;}\n");
 
-    tst_out("[6/7] frozen-path guard\n");
+    tst_out("[6/8] frozen-path guard\n");
     put64(av + 0, fm);
     put64(av + 8, "--check");
     put64(av + 16, "seed/main.zcr");
@@ -1027,7 +1095,7 @@ fn main(hp, sp) i64 {
         tst_code(r) == 0 && fsn2 == zcr_strlen("fn s(){}\n") &&
         tst_eq(get64(ctx + 32), fsn2, "fn s(){}\n", fsn2) == 1);
 
-    tst_out("[7/7] corpus idempotence and token preservation\n");
+    tst_out("[7/8] corpus idempotence and token preservation\n");
     fm_corpus_one(st, ctx, "compiler/owned_file.zcr");
     fm_corpus_one(st, ctx, "compiler/propagate.zcr");
     fm_corpus_one(st, ctx, "compiler/owned_bytes.zcr");
@@ -1042,6 +1110,19 @@ fn main(hp, sp) i64 {
     fm_write_copy(st, ctx, "compiler/propagate.zcr", "copy_propagate.zcr");
     fm_write_copy(st, ctx, "lib/utf8.zcr", "copy_utf8.zcr");
     fm_write_copy(st, ctx, "tools/render-source.zcr", "copy_render_source.zcr");
+
+    tst_out("[8/8] production parser equivalence\n");
+    fm_parser_boundary_control(st, ctx);
+    fm_parser_case(st, ctx, "parser preserves newline-terminated statements",
+        "fn main() i64 {\n let a = 3\n let b = 4\n if a < b {\n return a + b\n } else {\n return 0\n }\n}\n");
+    fm_parser_case(st, ctx, "parser preserves compact nested control flow",
+        "fn main() i64{var x=0;for(var i=0;i<4;i=i+1){if(i==2){x+=2;}else{x+=1;}}return x;}\n");
+    fm_parser_case(st, ctx, "parser preserves adjacent shorthand and range",
+        "fn main() i64{x:=0;for i in 0..4{x+=i;}return x;}\n");
+    fm_parser_case(st, ctx, "parser preserves comments and continued expressions",
+        "fn main() i64 {\n let x = (1 +\n 2) // comment\n let y = 4\n return x * y\n}\n");
+    fm_parser_case(st, ctx, "parser preserves f-string expressions",
+        "fn main() i64 { let n = 7; let s = f\"number {n}\"; return len(s); }\n");
 
     return tst_summary(st, "fmt");
 }
