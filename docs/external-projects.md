@@ -189,14 +189,16 @@ library translation unit and link a minimal C host entry that forwards to the
 Zincar export. Ordinary `bin/zincar build`/`run` programs stay standalone and
 do not gain libc dependencies.
 
-Opaque handles (`extern "C" opaque Window;`), `str`/`cbytes`/`cstr` string
-and byte-pointer parameters, writable `mut cbytes` buffers, `out` handle slots,
-`cstrs` string-pointer arrays and `extern "C" fn(...)` function pointers with
-`export "C"` callbacks cover the GUI/GPU binding surface; named-module
-`extern "C"`/`export "C"` declarations keep their exact C symbol names. C
-structs by pointer/value, general scalar pointer-to-pointer arrays, typed
-dynamic-loader casts, variadics/Objective-C and hosted ordinary float
-arithmetic remain documented future extensions in the same specification.
+Opaque handles (`extern "C" opaque Window;`), `extern "C" struct`/`union`
+descriptors with `sizeof`/`alignof`/`offsetof` and pointer-field access,
+`str`/`cbytes`/`cstr` string and byte-pointer parameters, writable
+`mut cbytes` buffers, `out` handle slots, `cstrs` string-pointer arrays and
+`extern "C" fn(...)` function pointers with `export "C"` callbacks cover the
+GUI/GPU binding surface; named-module `extern "C"`/`export "C"` declarations
+keep their exact C symbol names. By-value C aggregates and C enums, general
+scalar pointer-to-pointer arrays, typed dynamic-loader casts, variadics/
+Objective-C and hosted ordinary float arithmetic remain documented future
+extensions in the same specification.
 
 ### Experimental standalone startup arguments
 

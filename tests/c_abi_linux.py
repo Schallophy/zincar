@@ -174,6 +174,119 @@ def pointer_linked(work, backend, opt):
           backend, "opt" if opt else "plain", "PASS")
 
 
+def cstruct_linked(work, backend, opt):
+    flags = ["--opt"] if opt else []
+    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "cstructs.zcr", "--safe",
+                         "--backend=" + backend, *flags])
+    if backend == "llvm":
+        for want in (b'declare void @"c_fill_complex"(ptr', b'define i64 @"z_fill_complex"(ptr',
+                     b'call void @"c_fill_complex"(ptr', b'define i64 @"z_size_complex"()',
+                     b'call ptr @"c_link_next"(ptr', b'define ptr @"z_link_forward"(ptr'):
+            assert want in emitted, want
+    else:
+        for want in (b".extern c_fill_complex", b".globl z_fill_complex",
+                     b".globl z_size_complex", b".globl z_link_forward"):
+            assert want in emitted, want
+    path = work / ("cstructs.s" if backend == "native" else "cstructs.ll")
+    path.write_bytes(emitted)
+    obj = work / "cstructs.o"
+    if backend == "native":
+        run(work, ["as", "--64", path, "-o", obj])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", obj])
+    for cc in (CC, CLANG):
+        exe = work / ("cstructs-" + backend + ("-opt" if opt else "-plain") +
+                      ("-clang" if cc == CLANG else "-cc"))
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   SRC / "cstructs.c", obj, "-o", exe])
+        run(work, [exe])
+    print("C extern aggregates, layout queries and pointer field access:",
+          backend, "opt" if opt else "plain", "PASS")
+
+
+def cstruct_errors(work):
+    f = work / "bad-cstruct.zcr"
+    good = 'extern "C" fn ok() i64; export "C" fn z() i64 { return 0; }'
+    raw_cases = [
+        ('extern "C" struct S { a: u32 : 3; } ' + good,
+         b"C bitfields are not supported"),
+        ('extern "C" struct S { a: []u8; } ' + good,
+         b"flexible or incomplete C arrays"),
+        ('extern "C" struct S { a: [0]u8; } ' + good,
+         b"flexible or zero-length C arrays"),
+        ('extern "C" struct S { a: **i32; } ' + good,
+         b"at most one pointer level"),
+        ('extern "C" struct S { a: S; } ' + good,
+         b"layout cycle"),
+        ('struct R { a: u8; } extern "C" struct S { r: R; } ' + good,
+         b"ordinary Zincar record types"),
+        ('extern "C" struct S { a: u8; } struct R { s: S } ' + good,
+         b"ordinary records cannot contain"),
+        ('extern "C" enum E { A } ' + good,
+         b"enum declarations are not supported"),
+        ('export "C" struct S { a: u8; } ' + good,
+         b"declared with extern, not export"),
+        ('extern "C" struct S { a: u8; } extern "C" fn imp(s: S) i64; export "C" fn z() i64 { return 0; }',
+         b"aggregate values by value"),
+        ('extern "C" struct S { a: u8; } export "C" fn imp() S { return 0; }',
+         b"aggregate values by value"),
+        ('extern "C" struct S { a: u8; } extern "C" fn imp(p: *S) i64; export "C" fn z() i64 { return 0; }',
+         b"borrowed pointer declaration requires unsafe fn"),
+        ('extern "C" struct S { a: u8; } export "C" unsafe fn imp(p: *S) *S { return p; }',
+         b"borrows(parameter)"),
+        ('extern "C" struct S { a: u8; } export "C" unsafe fn imp(p: *S) *S { return null; }',
+         b"borrows(parameter)"),
+        ('extern "C" struct S { inner: struct { x: u8; }; } ' + good,
+         b"anonymous nested C struct/union/enum fields"),
+        ('extern "C" struct S __attribute__((packed)) { a: u8; } ' + good,
+         b"layout attributes such as packed/aligned"),
+        ('extern "C" struct S { a: u8; } export "C" unsafe fn f(p: *S) i64 { return p.nope; }',
+         b"has no fields nope"),
+        ('extern "C" struct S { a: u8; } export "C" fn f() i64 { return offsetof(S, missing); }',
+         b"C aggregate has no field missing"),
+        ('extern "C" struct S { a: u8; } export "C" fn f() i64 { return offsetof(*S, a); }',
+         b"offsetof requires an extern"),
+        ('struct R { a: u8; } export "C" fn f() i64 { return alignof(R); }',
+         b"ordinary Zincar records do not have a C layout"),
+        ('extern "C" struct Inner { a: u8; } extern "C" struct Outer { inner: Inner; } '
+         'export "C" unsafe fn f(p: *Outer) void { p.inner = p.inner; }',
+         b"aggregate values cannot be assigned as a whole"),
+        ('extern "C" struct Inner { a: u8; } extern "C" struct Outer { arr: [1]Inner; } '
+         'export "C" unsafe fn f(p: *Outer) void { p.arr[0] = p.arr[0]; }',
+         b"aggregate elements cannot be assigned as a whole"),
+        ('extern "C" struct Inner { a: u8; } extern "C" struct Outer { b: u8; } '
+         'extern "C" unsafe fn c(p: *Inner) void; '
+         'export "C" unsafe fn f(p: *Outer) void { c(p); }',
+         b"matching *Name pointer"),
+        ('extern "C" struct S { a: u8; } extern "C" fn f(cb: extern "C" fn(*S) *S) void; ' + good,
+         b"C function pointer result requires"),
+        ('extern "C" struct S { p: *i32; } '
+         'export "C" unsafe fn f(q: *S) void { var a: [1]i32 = [0]; q.p = ptr(a); }',
+         b"a C aggregate field cannot hold an address from this function's own alloc"),
+    ]
+    for source, message in raw_cases:
+        f.write_text(source)
+        for backend in ("native", "llvm"):
+            run(work, [DRIVER, "emit-c-abi", f, "--safe", "--backend=" + backend],
+                reject=True, message=message)
+    safe_cases = [
+        ('extern "C" struct S { a: u8; } '
+         'export "C" fn f() i64 { var p: *S = 0; return p.a; }',
+         b"struct member access requires an unsafe context"),
+        ('extern "C" struct S { a: u8; } '
+         'export "C" fn f() i64 { var p: *S = 0; p.a = 3; return 0; }',
+         b"struct member access requires an unsafe context"),
+    ]
+    for source, message in safe_cases:
+        f.write_text(source)
+        for backend in ("native", "llvm"):
+            run(work, [DRIVER, "emit-c-abi", f, "--safe", "--backend=" + backend],
+                reject=True, message=message)
+            run(work, [DRIVER, "emit-c-abi", f, "--raw", "--backend=" + backend],
+                reject=False)
+    print("C aggregate declaration, layout and pointer misuse rejection: PASS")
+
+
 def pointer_errors(work):
     f = work / "bad-pointer.zcr"
     imp = 'extern "C" unsafe fn touch(x: *u32) void; '
@@ -681,6 +794,9 @@ def ffi_errors(work):
     f.write_text('export "C" fn z(a: cstr) i64 { return 0; }')
     for verb in ("check", "emit-elf-asm"):
         run(work, [DRIVER, verb, f], reject=True, message=b"require emit-c-abi")
+    f.write_text('fn main() i64 { return alignof(i64); }')
+    for verb in ("check", "emit-elf-asm"):
+        run(work, [DRIVER, verb, f], reject=True, message=b"C layout queries require emit-c-abi")
     print("C handle, function-pointer and buffer misuse rejection: PASS")
 
 
@@ -842,6 +958,10 @@ if __name__ == "__main__":
                                      backend, False, "--target=linux-x86_64")
                 assert b"mod.ffi_shared.c_mod_add" not in emitted and b"c_mod_add" in emitted, backend
             gui_gpu_backend(work, True)
+            for backend in ("native", "llvm"):
+                emitted = run(work, [DRIVER, "emit-c-abi", SRC / "cstructs.zcr", "--safe",
+                                     "--backend=" + backend])
+                assert b"z_size_complex" in emitted and b"c_fill_complex" in emitted, backend
             raise SystemExit(0)
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
                                   target_flag="--target=linux-x86_64")
@@ -855,12 +975,14 @@ if __name__ == "__main__":
                 linked(work, backend, opt)
                 scalar_linked(work, backend, opt)
                 pointer_linked(work, backend, opt)
+                cstruct_linked(work, backend, opt)
                 named_imports_linked(work, backend, opt)
                 ffi_modules_linked(work, backend, opt)
                 ffi_smoke_linked(work, backend, opt)
                 ffi_out_linked(work, backend, opt)
         errors(work)
         pointer_errors(work)
+        cstruct_errors(work)
         ffi_errors(work)
         ffi_out_errors(work)
         ffi_module_errors(work)

@@ -1,0 +1,186 @@
+// Hosted C FFI: extern C structs/unions, C layout queries, pointer field access.
+extern "C" opaque Handle;
+
+extern "C" struct Inner {
+    a: u8;
+    b: i32;
+}
+
+extern "C" struct Nested {
+    inner: Inner;
+    tag: u16;
+}
+
+extern "C" union Value {
+    i: i64;
+    d: f64;
+    bytes: [8]u8;
+}
+
+extern "C" struct Complex {
+    a: u8;
+    b: i32;
+    c: u16;
+    d: u64;
+    inner: Inner;
+    value: Value;
+    arr: [2]Nested;
+    ptr: *i32;
+    name: str;
+    handle: Handle;
+    f: f32;
+    g: f64;
+}
+
+extern "C" struct Link {
+    next: *Link;
+    value: i32;
+}
+
+extern "C" struct Views {
+    text: str;
+    ctext: cstr;
+    bytes: cbytes;
+    handle: Handle;
+}
+
+const COMPLEX_SIZE = sizeof(Complex);
+const NESTED_TAG_OFFSET = offsetof(Nested, tag);
+
+export "C" fn z_size_inner() i64 { return sizeof(Inner); }
+export "C" fn z_align_inner() i64 { return alignof(Inner); }
+export "C" fn z_size_nested() i64 { return sizeof(Nested); }
+export "C" fn z_align_nested() i64 { return _Alignof(Nested); }
+export "C" fn z_size_value() i64 { return sizeof(Value); }
+export "C" fn z_align_value() i64 { return alignof(Value); }
+export "C" fn z_size_complex() i64 { return COMPLEX_SIZE; }
+export "C" fn z_align_complex() i64 { return alignof(Complex); }
+export "C" fn z_size_link() i64 { return sizeof(Link); }
+export "C" fn z_align_link() i64 { return alignof(Link); }
+export "C" fn z_size_views() i64 { return sizeof(Views); }
+export "C" fn z_align_views() i64 { return alignof(Views); }
+export "C" fn z_offset_complex_b() i64 { return offsetof(Complex, b); }
+export "C" fn z_offset_complex_inner() i64 { return offsetof(Complex, inner); }
+export "C" fn z_offset_complex_inner_b() i64 { return offsetof(Complex, inner.b); }
+export "C" fn z_offset_complex_arr() i64 { return offsetof(Complex, arr); }
+export "C" fn z_offset_complex_g() i64 { return offsetof(Complex, g); }
+export "C" fn z_offset_nested_tag() i64 { return NESTED_TAG_OFFSET; }
+export "C" fn z_offset_value_d() i64 { return offsetof(Value, d); }
+export "C" fn z_offset_link_value() i64 { return offsetof(Link, value); }
+export "C" fn z_offset_views_bytes() i64 { return offsetof(Views, bytes); }
+export "C" fn z_array_bound() i64 {
+    let buf: [sizeof(Inner)]u8 = [];
+    return len(buf);
+}
+export "C" fn z_alloc_capacity() i64 {
+    var p: *u8 = 0;
+    unsafe { p = alloc(sizeof(Complex)); }
+    if (p == 0) { return 0; }
+    return sizeof(Complex);
+}
+
+extern "C" unsafe fn c_fill_complex(p: *Complex, seed: i32) void;
+extern "C" unsafe fn c_read_complex(p: *Complex) i64;
+extern "C" unsafe fn c_take_i32(p: *i32) void;
+extern "C" unsafe fn c_take_inner(p: *Inner) void;
+extern "C" unsafe fn c_invoke_inner(cb: extern "C" fn(*Inner, i32) void, p: *Inner, delta: i32) void;
+extern "C" unsafe fn c_link_next(p: *Link, forward: i64) *Link borrows(p);
+
+export "C" unsafe fn z_fill_complex(p: *Complex, q: *i32) i64 {
+    if (p == 0) { return -1; }
+    p.a = 9;
+    p.b = -123456;
+    p.c = 54321;
+    p.d = 7000000000;
+    p.inner.a = 7;
+    p.inner.b = -42;
+    p.value.i = 1234567890123;
+    p.arr[0].inner.a = 1;
+    p.arr[0].inner.b = 2;
+    p.arr[0].tag = 3;
+    p.arr[1].inner.a = 4;
+    p.arr[1].inner.b = 5;
+    p.arr[1].tag = 6;
+    p.ptr = q;
+    p.name = "zincar";
+    p.handle = 0;
+    return p.arr[1].tag + p.inner.b + p.a + p.arr[0].inner.b;
+}
+
+export "C" unsafe fn z_read_complex(p: *Complex) i64 {
+    if (p == 0) { return -1; }
+    return p.a + p.b + p.c + p.inner.a + p.inner.b + p.arr[0].tag + p.arr[1].inner.b;
+}
+
+export "C" unsafe fn z_call_c_fill(p: *Complex, seed: i32) void { c_fill_complex(p, seed); }
+export "C" unsafe fn z_call_c_read(p: *Complex) i64 { return c_read_complex(p); }
+export "C" unsafe fn z_pass_ptr(p: *Complex) void { c_take_i32(p.ptr); }
+
+export "C" unsafe fn z_set_float(p: *Complex, f: f32, d: f64) void {
+    if (p == 0) { return; }
+    p.f = f;
+    p.g = d;
+}
+export "C" unsafe fn z_get_float(p: *Complex) f32 {
+    return p.f;
+}
+
+export "C" unsafe fn z_read_ptr(p: *Complex) i64 {
+    if (p == 0) { return -1; }
+    if (p.ptr == 0) { return 0; }
+    return p.ptr[0];
+}
+
+export "C" unsafe fn z_forward_inner(p: *Inner) void { c_take_inner(p); }
+
+export "C" unsafe fn z_link_sum(p: *Link) i64 {
+    if (p == 0) { return -1; }
+    var q: *Link = p.next;
+    var total: i64 = p.value;
+    if (q != 0) {
+        total = total + q.value;
+    }
+    return total;
+}
+
+export "C" unsafe fn z_link_set_next(p: *Link, next: *Link) void {
+    if (p == 0) { return; }
+    p.next = next;
+}
+
+export "C" unsafe fn z_link_forward(p: *Link, forward: i64) *Link borrows(p) {
+    return c_link_next(p, forward);
+}
+
+export "C" unsafe fn z_link_self(p: *Link) *Link borrows(p) {
+    return p;
+}
+
+export "C" unsafe fn z_cb(p: *Inner, v: i32) void {
+    if (p == 0) { return; }
+    p.b = (p.b + v).trunc_i32();
+}
+
+export "C" unsafe fn z_callback_install(p: *Inner, v: i32) void {
+    c_invoke_inner(&z_cb, p, v);
+}
+
+export "C" unsafe fn z_indirect_cb(cb: extern "C" fn(*Inner, i32) void, p: *Inner, v: i32) void {
+    cb(p, v);
+}
+
+export "C" unsafe fn z_views_ok(p: *Views) i64 {
+    if (p == 0) { return -1; }
+    if (p.text == 0 || p.ctext == 0 || p.bytes == 0) { return -2; }
+    var extra: i64 = 0;
+    if (p.handle != 0) { extra = 1; }
+    return p.text[1] + p.ctext[0] + p.bytes[1] + extra;
+}
+
+export "C" unsafe fn z_set_views(p: *Views, text: str, ctext: cstr, bytes: cbytes) void {
+    if (p == 0) { return; }
+    p.text = text;
+    p.ctext = ctext;
+    p.bytes = bytes;
+    p.handle = 0;
+}
