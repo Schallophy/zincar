@@ -97,6 +97,8 @@ def source_inputs(root, windows=False):
     if windows:
         files.extend(root / name for name in (
             "tools/windows_cold.py", "tools/windows_bridge.cas", "tools/jit_windows.c", "bin/zincar.cmd",
+            "tools/native_driver_windows_cabi.zcr", "tools/native_driver_windows_core.zcr",
+            "tools/native_driver_host_windows.c", "tools/package-native.sh", "LICENSE",
             "tests/windows-native.cmd", "tests/windows_probe.zcr", "tests/windows_dir.zcr", "README.md",
             "tests/fixtures/large-pe.s",
         ))

@@ -391,6 +391,8 @@ class Publication(unittest.TestCase):
             return
 
         runpy.run_path(str(ROOT / "tests/jit_windows.py"))["exercise"](root, cache / tag, env)
+        runpy.run_path(str(ROOT / "tests/jit_windows.py"))["exercise_native_driver"](
+            root, cache / tag, env)
         # A previously installed two-tool generation still builds, and
         # run explains how to add the missing installed JIT component.
         try:

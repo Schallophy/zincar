@@ -14,20 +14,27 @@ On Windows x64, install with `python tools/bootstrap.py --install` and run
 [Windows installation and usage](jit-windows.md) for Clang/SDK requirements.
 
 The same single-file `run` contract is also available from the standalone native
-single-binary driver on Linux x86-64 and Apple Silicon macOS. The source installer
-builds and publishes it automatically when Clang is found (and skips it gracefully
-otherwise); `bin/zincar` validates its manifest/source hash and dispatches `run`,
-`build` and `check` to it by default, falling back to the Python/source launcher
-when it is absent, stale or unsupported. The binary embeds the compiler, assembler
-and standard-library table (no runtime Python, Clang or checkout), uses anonymous
-sealed `memfd` execution on Linux and `MAP_JIT` in-memory execution on macOS arm64,
-and writes no cache or temporary files without `--cache`. Build commands are in
-[native distribution prerequisites](native-distribution-plan.md#build-and-use-the-native-single-binary-driver).
-A corrupt installed native driver or manifest fails closed with reinstall guidance;
-set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the Python/source launcher. On that
-binary, `run` rejects non-host targets, external LLVM, `--stack=auto`,
+single-binary driver on Linux x86-64, Apple Silicon macOS and Windows x64. On
+Linux/macOS the source installer builds and publishes it automatically when
+Clang is found (skipping gracefully otherwise); `bin/zincar` validates its
+manifest/source hash and dispatches `run`, `build` and `check` to it by
+default, falling back to the Python/source launcher when it is absent, stale
+or unsupported. On Windows x64, build the packaged standalone candidate with
+`sh tools/package-native.sh build`. The binary embeds the compiler, assembler
+and standard-library table (no runtime Python, Clang or checkout), uses
+anonymous sealed `memfd` execution on Linux, `MAP_JIT` in-memory execution on
+macOS arm64, and validated in-memory Win32 PE mapping with RX code/RW data and
+exception exit mapping on Windows x64, and writes no cache or temporary files
+without the explicit opt-in `--cache`. Build commands are in
+[native distribution prerequisites](native-distribution-plan.md#build-and-publish-the-native-single-binary-driver).
+A corrupt installed native driver or manifest fails closed with reinstall
+guidance; set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the Python/source
+launcher. On that binary, `run` rejects non-host targets, external LLVM,
+`--stack=auto`,
 `--stack-guard`, `--module-source`, and the legacy `run --native` path (use
-`zincar build` and execute the artifact).
+`zincar build` and execute the artifact). On Windows the script executes in
+the driver process like the installed Windows JIT runner, so fatal script
+faults terminate that invocation with the mapped exit code.
 
 `zincar run <file.zcr> -- [args...]` is **single-file temporary script execution**:
 

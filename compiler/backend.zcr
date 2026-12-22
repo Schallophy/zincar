@@ -2545,15 +2545,20 @@ fn be_check(h,guard){
         be_fail("--stack-guard requires a resolved module-native direct call");
       }
       if(ik(x)==13){
-        if(e_win_c(h)&&zcr_strcmp(sdata(i_f1(x)),".host.trap")!=0){
+        if(e_win_c(h)&&zcr_strcmp(sdata(i_f1(x)),".host.trap")!=0&& !c_host_runtime(h)){
           be_fail("Windows hosted C ABI does not support freestanding syscalls");
         }
         if(is_windows(h)){
           if(guard){be_fail("--stack-guard cannot bound Win32 primitives inside the native stack");}
           let nm=i_f1(x);
-          let count=win_sys_arity(sdata(nm));
-          if(count<0&& !e_win_c(h)){be_fail_win_sys(f,nm);}
-          if(!e_win_c(h)&&count!=i_nargs(x)){be_fail("wrong Win64 syscall arity");}
+          if(c_host_runtime(h)){
+            if(!win_sys_supported(sdata(nm))){be_fail_win_sys(f,nm);}
+            if(i_nargs(x)>4){be_fail("host runtime syscall arguments exceed four");}
+          }else{
+            let count=win_sys_arity(sdata(nm));
+            if(count<0&& !e_win_c(h)){be_fail_win_sys(f,nm);}
+            if(!e_win_c(h)&&count!=i_nargs(x)){be_fail("wrong Win64 syscall arity");}
+          }
         }
         if(i_nargs(x)>6){
           be_fail3(f,i_nargs(x)," arguments exceed the syscall convention (the kernel provides only 6 read-only registers)");

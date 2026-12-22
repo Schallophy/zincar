@@ -45,16 +45,19 @@ distribution, not a standalone one-binary installer.
 - **Check or optimise:** use `--safe` for the checked subset and `--opt`
   to enable optional optimisations. On POSIX, `zincar check FILE` checks
   a file without writing an executable.
-- **Linux x86-64 and Apple Silicon single-binary driver:** the source installer
-  builds the native executable when Clang is available (skipping it gracefully
-  otherwise), and `./bin/zincar` validates and dispatches `check`, `build` and
-  single-file `run` to it by default, with automatic fallback to the Python/source
-  launcher. The native executable handles those commands with embedded
-  standard-library sources. See
-  [native distribution prerequisites](docs/native-distribution-plan.md#build-and-use-the-native-single-binary-driver)
-  for its build commands, runtime model and acceptance test; `./bin/zincar`
-  remains the source bootstrap, recovery and development launcher. Clang is needed
-  only when building the single executable, not at runtime.
+- **Linux x86-64, Apple Silicon macOS and Windows x64 single-binary driver:** the
+  source installer builds and publishes the native executable on Linux/macOS
+  when Clang is available (skipping it gracefully otherwise), and
+  `./bin/zincar` validates and dispatches `check`, `build` and single-file
+  `run` to it by default, with automatic fallback to the Python/source
+  launcher. On Windows x64, `sh tools/package-native.sh build` packages the
+  standalone `zincar.exe` candidate; the native executable handles those
+  commands with embedded standard-library sources. See
+  [native distribution prerequisites](docs/native-distribution-plan.md#build-and-publish-the-native-single-binary-driver)
+  for its build commands, runtime model, packaging and acceptance test;
+  `./bin/zincar` remains the source bootstrap, recovery and development
+  launcher. Clang is needed only when building the single executable, not at
+  runtime.
 
 Use `--help` for flags and [the script guide](docs/jit-run.md) for supported
 options and differences between single-file execution and native build/run.

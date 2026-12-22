@@ -957,7 +957,7 @@ fn main(hp, sp) i64 {
         tst_ok(st, "run tests leave exact script directory contents and no cache/temp files");
     } else { tst_bad(st, "run tests created unexpected files"); }
 
-    tst_out("[13/13] opt-in run cache: hit/miss, source/flags, corruption, concurrency, no-write\n");
+    tst_out("[13/14] opt-in run cache: hit/miss, source/flags, corruption, concurrency, no-write\n");
     let cwork = alloc(1024);
     tst_path(cwork, scratch, "cachework");
     if (sys_mkdir(cwork, 448) != 0 && sys_access(cwork, 0) != 0) { return 1; }
@@ -1168,6 +1168,95 @@ fn main(hp, sp) i64 {
         nd_dir_exact(nwcache, out, 0) != 0) {
         tst_ok(st, "default run without --cache writes no cache files");
     } else { tst_bad(st, "default run wrote to cache or printed diagnostics"); }
+    tst_out("[14/14] package layout, checksums, clean-environment verify and reproducibility\n");
+    let pkgroot1 = alloc(1024);
+    let pkgroot2 = alloc(1024);
+    tst_path(pkgroot1, scratch, "pkg1");
+    tst_path(pkgroot2, scratch, "pkg2");
+    let pkgdir1 = alloc(1024);
+    let pkgdir2 = alloc(1024);
+    zcr_str_concat3(pkgdir1, 1024, pkgroot1, "/zincar-native-ndtest-", target);
+    zcr_str_concat3(pkgdir2, 1024, pkgroot2, "/zincar-native-ndtest-", target);
+    let pkg_env = alloc(12 * 8);
+    let env_c1 = alloc(1024);
+    let env_as = alloc(1024);
+    let env_clang = alloc(1024);
+    zcr_str_concat(env_c1, 1024, "ZINCAR_C1=", z1);
+    zcr_str_concat(env_as, 1024, "ZINCAR_AS=", zas);
+    zcr_str_concat(env_clang, 1024, "CLANG=", clang);
+    var pi = 0;
+    put64(pkg_env + pi * 8, "/usr/bin/env"); pi = pi + 1;
+    put64(pkg_env + pi * 8, "ZINCAR_NATIVE_VERSION=ndtest"); pi = pi + 1;
+    put64(pkg_env + pi * 8, env_c1); pi = pi + 1;
+    put64(pkg_env + pi * 8, env_as); pi = pi + 1;
+    put64(pkg_env + pi * 8, env_clang); pi = pi + 1;
+    put64(pkg_env + pi * 8, "/bin/sh"); pi = pi + 1;
+    put64(pkg_env + pi * 8, "tools/package-native.sh"); pi = pi + 1;
+    put64(pkg_env + pi * 8, "build"); pi = pi + 1;
+    put64(pkg_env + pi * 8, pkgroot1); pi = pi + 1;
+    put64(pkg_env + pi * 8, 0);
+    let pb = nd_capture_io(pkg_env, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
+                           errbuf, 65535, elenp);
+    let pkg_names = alloc(4 * 8);
+    put64(pkg_names + 0, "bin");
+    put64(pkg_names + 8, "LICENSE");
+    put64(pkg_names + 16, "native-manifest.json");
+    put64(pkg_names + 24, "SHA256SUMS");
+    let pkg_bin = alloc(1024);
+    tst_path(pkg_bin, pkgdir1, "bin");
+    let bin_names = alloc(8);
+    put64(bin_names, "zincar");
+    let manifest = alloc(1024);
+    tst_path(manifest, pkgdir1, "native-manifest.json");
+    let sums = alloc(1024);
+    tst_path(sums, pkgdir1, "SHA256SUMS");
+    let mn = zcr_readfile(manifest, out, ND_OUT_CAP - 1);
+    let has_manifest = (mn > 0 && tst_find(out, mn, "\"name\": \"zincar-native\"") >= 0 &&
+                        tst_find(out, mn, "\"version\": \"ndtest\"") >= 0 &&
+                        tst_find(out, mn, target) >= 0 &&
+                        tst_find(out, mn, "\"compiler_anchor\": \"") >= 0 &&
+                        tst_find(out, mn, "\"toolchain\": \"") >= 0);
+    let sn = zcr_readfile(sums, out, ND_OUT_CAP - 1);
+    let has_sums = (sn > 0 && tst_find(out, sn, "  bin/zincar\n") >= 0 &&
+                    tst_find(out, sn, "  native-manifest.json\n") >= 0);
+    if (tst_code(pb) == 0 && nd_dir_exact(pkgdir1, pkg_names, 4) != 0 &&
+        nd_dir_exact(pkg_bin, bin_names, 1) != 0 && has_manifest != 0 && has_sums != 0) {
+        tst_ok(st, "package has exact layout, manifest fields and SHA-256 checksum list");
+    } else {
+        tst_bad(st, "package layout or manifest/checksum content mismatch");
+    }
+    let pkg_verify = alloc(8 * 8);
+    put64(pkg_verify + 0, "/usr/bin/env");
+    put64(pkg_verify + 8, "/bin/sh");
+    put64(pkg_verify + 16, "tools/package-native.sh");
+    put64(pkg_verify + 24, "verify");
+    put64(pkg_verify + 32, pkgdir1);
+    put64(pkg_verify + 40, 0);
+    let pv = nd_capture_io(pkg_verify, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
+                           errbuf, 65535, elenp);
+    if (tst_code(pv) == 0 && tst_len(pv) > 0 && tst_len(pv) < ND_OUT_CAP - 1 &&
+        get64(elenp) == 0 &&
+        tst_find(out, tst_len(pv), "Clean-environment verification passed") >= 0) {
+        tst_ok(st, "package verify passes checksums and clean-environment check/build/run");
+    } else { tst_bad(st, "package clean-environment verification failed"); }
+    put64(pkg_env + 8 * 8, pkgroot2);
+    let pb2 = nd_capture_io(pkg_env, ".", build_env, 0, 0, out, ND_OUT_CAP - 1,
+                            errbuf, 65535, elenp);
+    let exe1 = alloc(1024);
+    let exe2 = alloc(1024);
+    tst_path(exe1, pkg_bin, "zincar");
+    let pkg_bin2 = alloc(1024);
+    tst_path(pkg_bin2, pkgdir2, "bin");
+    tst_path(exe2, pkg_bin2, "zincar");
+    let manifest2 = alloc(1024);
+    tst_path(manifest2, pkgdir2, "native-manifest.json");
+    let sums2 = alloc(1024);
+    tst_path(sums2, pkgdir2, "SHA256SUMS");
+    if (tst_code(pb2) == 0 && tst_files_equal(exe1, exe2, build_env) != 0 &&
+        tst_files_equal(manifest, manifest2, build_env) != 0 &&
+        tst_files_equal(sums, sums2, build_env) != 0) {
+        tst_ok(st, "repeated package build produces byte-identical executable, manifest and sums");
+    } else { tst_bad(st, "repeated package build was not reproducible"); }
 
     return tst_summary(st, "NATIVE DRIVER");
 }

@@ -12,8 +12,11 @@
  *   the freestanding image in a child with MAP_JIT, commit the pages RX and
  *   enter the script's _start with its argv.
  *
- * Supported host targets are Linux x86-64 and macOS arm64. Other hosts fail at
- * build time; AOT cross-output stays available through the source launcher.
+ * Supported host targets are Linux x86-64 and macOS arm64; Windows x64 uses
+ * tools/native_driver_host_windows.c. Other hosts fail at build time; Intel
+ * macOS and Linux AArch64 need the hosted C ABI work described in
+ * docs/native-distribution-plan.md, and AOT cross-output stays available
+ * through the source launcher.
  */
 #if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
@@ -58,11 +61,14 @@
 #include <mach-o/loader.h>
 #include <pthread.h>
 #else
-#error "tools/native_driver_host.c supports only Linux x86-64 and macOS arm64"
+#error "tools/native_driver_host.c supports only Linux x86-64 and macOS arm64; see docs/native-distribution-plan.md for Windows x64 and the Intel macOS/Linux AArch64 hosted C ABI gaps"
 #endif
 
 static void nd_reset_child_signals(void) {
+    signal(SIGINT, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
     signal(SIGPIPE, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
 #ifdef SIGXFZ
     signal(SIGXFZ, SIG_DFL);
 #endif
@@ -268,8 +274,10 @@ static int nd_wait_child(pid_t pid, int report_signal) {
     sigaction(SIGINT, &sa, &old_int);
     sigaction(SIGTERM, &sa, &old_term);
     sigaction(SIGHUP, &sa, &old_hup);
+    int pending_signal = nd_signal;
     nd_signal = 0;
     nd_child = pid;
+    nd_signal = pending_signal;
 
     int status = 0;
     int64_t deadline = 0;
@@ -295,6 +303,7 @@ static int nd_wait_child(pid_t pid, int report_signal) {
         break;
     }
     nd_child = 0;
+    nd_signal = 0;
     sigaction(SIGINT, &old_int, NULL);
     sigaction(SIGTERM, &old_term, NULL);
     sigaction(SIGHUP, &old_hup, NULL);
@@ -308,6 +317,23 @@ static int nd_wait_child(pid_t pid, int report_signal) {
         return 128 + sig;
     }
     return 120;
+}
+
+/* Forward SIGINT/SIGTERM/SIGHUP to the active child. nd_wait_child installs
+ * the handlers before waiting, but installing them just before forking the
+ * script removes the tiny window in which a console Ctrl-C could otherwise
+ * take the driver process before its child exists. */
+static void nd_arm_signal_handlers(void) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = nd_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGHUP, &sa, NULL);
+    nd_signal = 0;
+    nd_child = 0;
 }
 
 /* ---------------------------------------------------------------- byte buffers */
@@ -559,6 +585,7 @@ static int nd_exec_image(const unsigned char *img, size_t len,
         return nd_fail("cannot seal the anonymous JIT image (%s); use zincar build and execute the artifact",
                        strerror(e));
     }
+    nd_arm_signal_handlers();
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
@@ -688,6 +715,7 @@ static int nd_exec_image(const unsigned char *img, size_t len,
     if (nd_parse_macho(img, len, &info) != 0) {
         return nd_fail("cannot prepare an anonymous JIT image (invalid Mach-O executable image)");
     }
+    nd_arm_signal_handlers();
     pid_t pid = fork();
     if (pid < 0) { return nd_fail("cannot fork script: %s", strerror(errno)); }
     if (pid == 0) {

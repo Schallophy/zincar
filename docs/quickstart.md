@@ -44,13 +44,18 @@ python3 tools/bootstrap.py --install
 
 On Apple Silicon macOS and Linux x86-64, `./bin/zincar run first.zcr` runs a single file through
 the installed native JIT with optimization enabled by default, without creating a cache or
-executable; when the standalone native driver is installed and current, `bin/zincar` validates
-and dispatches `run`, `build` and `check` to it (and falls back to the Python launcher when it is
-absent, stale or unsupported). `./bin/zincar run --cache first.zcr` is the explicit opt-in
+executable. On Windows x64, `.\bin\zincar.cmd run first.zcr` runs the same installed JIT path.
+When a valid standalone native driver is installed and current on Linux/macOS, `bin/zincar`
+validates and dispatches `run`, `build` and `check` to it (falling back to the Python launcher
+when it is absent, stale or unsupported). On Windows x64, build the standalone
+`zincar.exe` candidate with `sh tools/package-native.sh build` in Git Bash.
+`./bin/zincar run --cache first.zcr` is the explicit opt-in
 repeat-run cache described in [the installed JIT contract](jit-run.md#opt-in-repeat-run-cache).
 Use `./bin/zincar run --native first.zcr` for the legacy build-and-run path. To
 display usage, use `./bin/zincar --help`. See [the installed JIT contract](jit-run.md).
-[Native driver](native-distribution-plan.md): Linux x86-64, Apple Silicon; build/check/run.
+[Native driver](native-distribution-plan.md): Linux x86-64, Apple Silicon macOS and
+Windows x64; one native executable for build/check/run with embedded standard-library
+sources, plus versioned packaging and SHA-256 verification.
 
 For a guide and reference that work offline, install the optional native
 [`zincar-doc` viewer](development/offline-doc.md).
@@ -71,6 +76,10 @@ Use `python --version` to check the interpreter. If you use the Python launcher
 instead, use `py -3` in place of `python`. For usage, run `.\bin\zincar.cmd --help`.
 Alternatively, `.\bin\zincar.cmd run first.zcr` runs the file through
 the [installed Windows JIT](jit-windows.md) without creating an executable.
+A standalone Windows single-binary `zincar.exe` candidate can also be built and
+verified with `sh tools/package-native.sh build` / `verify` from Git Bash (Clang/lld
+and the Windows SDK are build-time prerequisites); see
+[native distribution prerequisites](native-distribution-plan.md).
 
 ## Checking mode
 
