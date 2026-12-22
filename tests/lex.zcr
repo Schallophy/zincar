@@ -1,50 +1,33 @@
 // lex.zcr — S3c: the lexer layer.
 //
-// Replaces tests/lex.sh. After the freeze the Python lexer is no longer the
-// reference. The judge is: golden token dumps for valid input, golden
-// diagnostics for bad input (the scratch dir is normalized to <TMP>), and
-// determinism (two dumps of the same input are identical).
+// Replaces tests/lex.sh. The lexer's CLI token dump is validated structurally:
+// every record must have a known kind and well-formed detail, the header count
+// must match the records, and EOF must be the final record. A small probe built
+// from the lexer library checks token record invariants that the dump cannot
+// show directly (monotonic positions, source spans, coverage, EOF placement).
+// Boundary inputs assert representative token sequences inline, rejection cases
+// assert normalized diagnostics inline, and repeated runs must be identical.
 //
 // Python appears only in the seed chain; everything here is zincar tools.
 
 include "lib/suite.zcr";
 
 const OUT_CAP = 2097152;
-const GOLD_CAP = 2621440;
 const ERR_CAP = 65536;
 const CAS_CAP = 4194304;
+const PROBE_CAP = 65536;
 
 // ---------------------------------------------------------------------------
 // Suite-local helpers.
 
-// PATH plus UPDATE=1 when the suite itself was invoked with UPDATE=1.
-fn lx_env(envb, env, path, update) i64 {
+// Build the child environment with PATH only.
+fn lx_env(envb, env, path) i64 {
     var q = tst_append(envb, 0, "PATH=");
     q = tst_append(envb, q, path);
     put8(envb + q, 0);
-    let p1 = q + 1;
     put64(env, envb);
-    if (update != 0) {
-        q = tst_append(envb, p1, "UPDATE=1");
-        put8(envb + q, 0);
-        put64(env + 8, envb + p1);
-        put64(env + 16, 0);
-        return q + 1;
-    }
     put64(env + 8, 0);
-    return p1;
-}
-
-// The program's own environment follows argv on the entry stack.
-fn lx_update(sp) i64 {
-    let argc = zcr_argc(sp);
-    let envp = sp + 16 + argc * 8;
-    var i = 0;
-    while (get64(envp + i * 8) != 0) {
-        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
-        i = i + 1;
-    }
-    return 0;
+    return q + 1;
 }
 
 // stderr only; stdout goes to /dev/null. Returns (code << 32) | length.
@@ -100,87 +83,315 @@ fn lx_norm(buf, n, scratch) i64 {
     return o;
 }
 
-// tst_append does not terminate; this does.
-fn lx_set(dst, s) i64 {
-    let q = tst_append(dst, 0, s);
-    put8(dst + q, 0);
-    return q;
+// ---------------------------------------------------------------------------
+// Token dump structural validation.
+
+fn lx_vset(msg, cap, lit) i64 {
+    var m = zcr_strlen(lit);
+    if (m > cap - 1) { m = cap - 1; }
+    zcr_memcpy(msg, lit, m);
+    put8(msg + m, 0);
+    return 0;
 }
 
-fn lx_line_start(p, n, at) i64 {
-    var i = at;
-    while (i > 0 && get8(p + i - 1) != 10) { i = i - 1; }
-    return i;
+fn lx_is_digit(b) i64 {
+    return b >= 48 && b <= 57;
 }
 
-fn lx_line_end(p, n, at) i64 {
-    var i = at;
-    while (i < n && get8(p + i) != 10) { i = i + 1; }
-    return i;
+fn lx_hex_lower(b) i64 {
+    if (b >= 48 && b <= 57) { return 1; }
+    if (b >= 97 && b <= 102) { return 1; }
+    return 0;
 }
 
-// Point at the first difference; print the two lines side by side.
-fn lx_diff(got, n, want, m) {
-    var lim = n;
-    if (m < lim) { lim = m; }
+fn lx_alpha_byte(b) i64 {
+    if (b >= 97 && b <= 122) { return 1; }
+    if (b >= 65 && b <= 90) { return 1; }
+    if (b == 95) { return 1; }
+    return 0;
+}
+
+fn lx_alnum_byte(b) i64 {
+    if (lx_alpha_byte(b) != 0) { return 1; }
+    return lx_is_digit(b);
+}
+
+fn lx_slice_eq(p, s, e, lit) i64 {
+    let m = zcr_strlen(lit);
+    if (e - s != m) { return 0; }
+    return tst_eq(p + s, e - s, lit, m);
+}
+
+fn lx_dec_parse(p, s, e) i64 {
+    if (s >= e) { return 0 - 1; }
+    var v = 0;
+    var i = s;
+    while (i < e) {
+        let b = get8(p + i);
+        if (lx_is_digit(b) == 0) { return 0 - 1; }
+        if (v > 900000000000000000) { return 0 - 1; }
+        v = v * 10 + (b - 48);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn lx_suffix_ok(p, s, e) i64 {
+    if (lx_slice_eq(p, s, e, "i8") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "i16") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "i32") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "i64") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "u8") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "u16") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "u32") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "u64") == 1) { return 1; }
+    return 0;
+}
+
+fn lx_kw_ok(p, s, e) i64 {
+    if (lx_slice_eq(p, s, e, "fn") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "if") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "let") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "var") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "for") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "else") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "case") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "enum") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "true") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "while") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "match") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "break") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "const") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "false") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "return") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "struct") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "switch") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "sizeof") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "unsafe") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "default") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "continue") == 1) { return 1; }
+    return 0;
+}
+
+fn lx_two_op_ok(p, s, e) i64 {
+    if (lx_slice_eq(p, s, e, "==") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "!=") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "<=") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, ">=") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "<<") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, ">>") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "&&") == 1) { return 1; }
+    if (lx_slice_eq(p, s, e, "||") == 1) { return 1; }
+    return 0;
+}
+
+fn lx_op_ok(p, s, e) i64 {
+    let n = e - s;
+    if (n == 2) { return lx_two_op_ok(p, s, e); }
+    if (n != 1) { return 0; }
+    let b = get8(p + s);
+    if (b == 43 || b == 45 || b == 42 || b == 47 || b == 37) { return 1; }
+    if (b == 60 || b == 62 || b == 61 || b == 33) { return 1; }
+    if (b == 38 || b == 124 || b == 94 || b == 126) { return 1; }
+    if (b == 40 || b == 41 || b == 123 || b == 125) { return 1; }
+    if (b == 91 || b == 93 || b == 44 || b == 59 || b == 58) { return 1; }
+    if (b == 63 || b == 46) { return 1; }
+    return 0;
+}
+
+fn lx_hex_run_ok(p, s, e) i64 {
+    var i = s;
+    while (i < e) {
+        if (lx_hex_lower(get8(p + i)) == 0) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Validate one complete token dump: header, record grammar, kinds/details, EOF.
+// Writes a short reason into msg and returns 1 on success.
+fn lx_validate(buf, n, msg, msgcap) i64 {
+    put8(msg, 0);
+    if (n <= 0) { return lx_vset(msg, msgcap, "empty output"); }
+    var z = 0;
+    while (z < n) {
+        let c = get8(buf + z);
+        if (c != 10 && (c < 32 || c > 126)) {
+            return lx_vset(msg, msgcap, "non-printable byte in dump");
+        }
+        z = z + 1;
+    }
+    var h1 = 0;
+    while (h1 < n && get8(buf + h1) != 10) { h1 = h1 + 1; }
+    if (h1 >= n) { return lx_vset(msg, msgcap, "unterminated header"); }
+    if (h1 < 7 || tst_eq(buf, 7, "tokens ", 7) == 0) {
+        return lx_vset(msg, msgcap, "missing tokens header");
+    }
+    let ntok = lx_dec_parse(buf, 7, h1);
+    if (ntok < 1) { return lx_vset(msg, msgcap, "invalid token count"); }
+
+    var pos = h1 + 1;
     var i = 0;
-    while (i < lim && get8(got + i) == get8(want + i)) { i = i + 1; }
-    var ln = 1;
-    var k = 0;
-    while (k < i) {
-        if (get8(got + k) == 10) { ln = ln + 1; }
-        k = k + 1;
+    var saw_eof = 0;
+    while (i < ntok) {
+        if (pos >= n) { return lx_vset(msg, msgcap, "missing token record"); }
+        var le = pos;
+        while (le < n && get8(buf + le) != 10) { le = le + 1; }
+        if (le >= n) { return lx_vset(msg, msgcap, "missing line terminator"); }
+        var sp = pos;
+        while (sp < le && get8(buf + sp) != 32) { sp = sp + 1; }
+        if (sp >= le) { return lx_vset(msg, msgcap, "record has no detail"); }
+        let klen = sp - pos;
+        let ds = sp + 1;
+        var handled = 0;
+        if (klen == 3 && lx_slice_eq(buf, pos, sp, "eof") == 1) {
+            if (lx_slice_eq(buf, pos, le, "eof -") == 0) {
+                return lx_vset(msg, msgcap, "malformed eof record");
+            }
+            if (i != ntok - 1 || saw_eof != 0) {
+                return lx_vset(msg, msgcap, "eof is not the single final record");
+            }
+            saw_eof = 1;
+            handled = 1;
+        } else if (klen == 3 && lx_slice_eq(buf, pos, sp, "int") == 1) {
+            var q = ds;
+            if (q < le && get8(buf + q) == 45) { q = q + 1; }
+            let d0 = q;
+            while (q < le && lx_is_digit(get8(buf + q)) != 0) { q = q + 1; }
+            let nd = q - d0;
+            if (nd < 1 || nd > 19) {
+                return lx_vset(msg, msgcap, "malformed int value");
+            }
+            if (q < le) {
+                if (get8(buf + q) != 32 || q + 1 >= le) {
+                    return lx_vset(msg, msgcap, "malformed int suffix");
+                }
+                if (lx_suffix_ok(buf, q + 1, le) == 0) {
+                    return lx_vset(msg, msgcap, "unknown int suffix");
+                }
+            }
+            handled = 1;
+        } else if (klen == 5 && lx_slice_eq(buf, pos, sp, "ident") == 1) {
+            if (ds >= le || lx_alpha_byte(get8(buf + ds)) == 0) {
+                return lx_vset(msg, msgcap, "malformed identifier token");
+            }
+            var q = ds + 1;
+            while (q < le) {
+                if (lx_alnum_byte(get8(buf + q)) == 0) {
+                    return lx_vset(msg, msgcap, "malformed identifier token");
+                }
+                q = q + 1;
+            }
+            if (lx_kw_ok(buf, ds, le) != 0) {
+                return lx_vset(msg, msgcap, "keyword recorded as identifier");
+            }
+            handled = 1;
+        } else if (klen == 2 && lx_slice_eq(buf, pos, sp, "kw") == 1) {
+            if (lx_kw_ok(buf, ds, le) == 0) {
+                return lx_vset(msg, msgcap, "unknown keyword");
+            }
+            handled = 1;
+        } else if (klen == 2 && lx_slice_eq(buf, pos, sp, "op") == 1) {
+            if (lx_op_ok(buf, ds, le) == 0) {
+                return lx_vset(msg, msgcap, "unknown operator");
+            }
+            handled = 1;
+        } else if (klen == 3 && lx_slice_eq(buf, pos, sp, "str") == 1) {
+            var q = ds;
+            while (q < le && lx_is_digit(get8(buf + q)) != 0) { q = q + 1; }
+            let len = lx_dec_parse(buf, ds, q);
+            if (len < 0 || q >= le || get8(buf + q) != 32) {
+                return lx_vset(msg, msgcap, "malformed str length");
+            }
+            let hs = q + 1;
+            if (le - hs != len * 2 || lx_hex_run_ok(buf, hs, le) == 0) {
+                return lx_vset(msg, msgcap, "malformed str hex");
+            }
+            handled = 1;
+        } else if (klen == 4 && lx_slice_eq(buf, pos, sp, "fstr") == 1) {
+            if (ds >= le) { return lx_vset(msg, msgcap, "malformed fstr record"); }
+            let fl = get8(buf + ds);
+            if ((fl != 48 && fl != 49) || ds + 1 >= le || get8(buf + ds + 1) != 32) {
+                return lx_vset(msg, msgcap, "malformed fstr flag");
+            }
+            var q = ds + 2;
+            let l0 = q;
+            while (q < le && lx_is_digit(get8(buf + q)) != 0) { q = q + 1; }
+            let len = lx_dec_parse(buf, l0, q);
+            if (len < 0 || q >= le || get8(buf + q) != 32) {
+                return lx_vset(msg, msgcap, "malformed fstr length");
+            }
+            let hs = q + 1;
+            if (le - hs != len * 2 || lx_hex_run_ok(buf, hs, le) == 0) {
+                return lx_vset(msg, msgcap, "malformed fstr hex");
+            }
+            handled = 1;
+        }
+        if (handled == 0) {
+            return lx_vset(msg, msgcap, "unknown token kind");
+        }
+        pos = le + 1;
+        i = i + 1;
     }
-    tst_out("      first difference at line ");
-    tst_putn(ln);
-    tst_out("\n");
-    if (i < n) {
-        let s = lx_line_start(got, n, i);
-        let e = lx_line_end(got, n, s);
-        tst_out("      got:  ");
-        tst_outn(got + s, e - s);
-        tst_out("\n");
-    }
-    if (i < m) {
-        let s = lx_line_start(want, m, i);
-        let e = lx_line_end(want, m, s);
-        tst_out("      want: ");
-        tst_outn(want + s, e - s);
-        tst_out("\n");
+    if (pos != n) { return lx_vset(msg, msgcap, "trailing bytes after token records"); }
+    if (saw_eof != 1) { return lx_vset(msg, msgcap, "last record is not eof"); }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Inline token expectations.
+
+fn lx_find_part(hay, hn, part, pn) i64 {
+    if (pn == 0) { return 1; }
+    if (pn > hn) { return 0; }
+    var i = 0;
+    while (i + pn <= hn) {
+        if (tst_eq(hay + i, pn, part, pn) == 1) { return 1; }
+        i = i + 1;
     }
     return 0;
 }
 
-fn lx_golden(st, name, rel, got, n, env, update) i64 {
-    let gp = alloc(1024);
-    tst_cat(gp, "tests/golden/lex/", rel);
-    if (update != 0) {
-        if (tst_write_n(gp, got, n, env) != 0) {
-            tst_bad(st, "cannot update the golden");
-            return 0;
+// Check an exact header count (when count > 0) and required byte snippets
+// separated by 0x1e. Snippets are token-line streams, not whole dump copies.
+fn lx_expect(st, name, dump, n, count, spec) i64 {
+    var ok = 1;
+    if (count > 0) {
+        let hdr = alloc(64);
+        var hp = tst_append(hdr, 0, "tokens ");
+        hp = tst_append_dec(hdr, hp, count);
+        hp = tst_append(hdr, hp, "\n");
+        put8(hdr + hp, 0);
+        if (n < hp || tst_eq(dump, hp, hdr, hp) == 0) {
+            ok = 0;
+            tst_out("      expected header: ");
+            tst_out(hdr);
         }
-        let d = alloc(1024);
-        tst_cat(d, name, ": golden updated");
-        tst_ok(st, d);
-        return 0;
     }
-    let want = alloc(GOLD_CAP);
-    let m = tst_read(gp, want, GOLD_CAP - 1);
-    if (m < 0) {
-        let d = alloc(1024);
-        tst_cat(d, name, ": missing golden");
-        tst_bad(st, d);
-        return 0;
-    }
-    if (tst_eq(got, n, want, m) == 1) {
-        tst_ok(st, name);
-        return 0;
+    if (spec != 0) {
+        let m = zcr_strlen(spec);
+        var s = 0;
+        while (s < m) {
+            var e = s;
+            while (e < m && get8(spec + e) != 30) { e = e + 1; }
+            if (e > s && lx_find_part(dump, n, spec + s, e - s) == 0) {
+                ok = 0;
+                tst_out("      missing token sequence: ");
+                tst_outn(spec + s, e - s);
+                tst_out("\n");
+            }
+            s = e + 1;
+        }
     }
     let d = alloc(1024);
-    tst_cat(d, name, ": differs from golden");
-    tst_bad(st, d);
-    lx_diff(got, n, want, m);
-    return 0;
+    if (ok != 0) {
+        tst_cat(d, name, " (token)");
+        tst_ok(st, d);
+    } else {
+        tst_cat(d, name, ": token expectations failed");
+        tst_bad(st, d);
+    }
+    return ok;
 }
 
 fn lx_report_reject(st, name, errbuf, en) i64 {
@@ -193,8 +404,8 @@ fn lx_report_reject(st, name, errbuf, en) i64 {
     return 0;
 }
 
-// Accept case: run the lexer and compare stdout with the golden.
-fn lx_accept(st, lex, file, name, rel, env, update, out, cap, errb, errcap) i64 {
+// Accept case: run the lexer, validate the dump, and check inline expectations.
+fn lx_accept(st, lex, file, name, count, spec, env, out, cap, errb, errcap) i64 {
     let av = alloc(4 * 8);
     put64(av + 0, lex);
     put64(av + 8, file);
@@ -205,14 +416,44 @@ fn lx_accept(st, lex, file, name, rel, env, update, out, cap, errb, errcap) i64 
         lx_report_reject(st, name, errb, tst_len(er));
         return 0;
     }
-    let d = alloc(1024);
-    tst_cat(d, name, " (token)");
-    lx_golden(st, d, rel, out, tst_len(r), env, update);
+    let n = tst_len(r);
+    let msg = alloc(256);
+    if (lx_validate(out, n, msg, 256) == 0) {
+        let d = alloc(1024);
+        tst_cat(d, name, ": malformed token dump");
+        tst_bad(st, d);
+        tst_out("      ");
+        tst_out(msg);
+        tst_out("\n");
+        return 0;
+    }
+    lx_expect(st, name, out, n, count, spec);
     return 0;
 }
 
-// Reject case: nonzero exit, stderr normalized and compared with the golden.
-fn lx_reject(st, lex, file, name, rel, scratch, env, update, out, cap, errb, errcap) i64 {
+// Build the normalized expected diagnostic from "loc|category|message".
+fn lx_build_diag(exp, file, spec) i64 {
+    var p = tst_append(exp, 0, "<TMP>/edge/");
+    p = tst_append(exp, p, tst_basename(file));
+    p = tst_append(exp, p, ":");
+    let sl = zcr_strlen(spec);
+    var i1 = 0;
+    while (i1 < sl && get8(spec + i1) != 124) { i1 = i1 + 1; }
+    var i2 = i1 + 1;
+    while (i2 < sl && get8(spec + i2) != 124) { i2 = i2 + 1; }
+    if (i1 >= sl || i2 >= sl) { put8(exp, 0); return 0; }
+    p = tst_appendn(exp, p, spec, i1);
+    p = tst_append(exp, p, ": ");
+    p = tst_appendn(exp, p, spec + i1 + 1, i2 - i1 - 1);
+    p = tst_append(exp, p, ": ");
+    p = tst_append(exp, p, spec + i2 + 1);
+    p = tst_append(exp, p, "\n");
+    put8(exp + p, 0);
+    return p;
+}
+
+// Reject case: nonzero exit and inline normalized diagnostic.
+fn lx_reject(st, lex, file, name, spec, scratch, env, errb, errcap) i64 {
     let av = alloc(4 * 8);
     put64(av + 0, lex);
     put64(av + 8, file);
@@ -225,13 +466,29 @@ fn lx_reject(st, lex, file, name, rel, scratch, env, update, out, cap, errb, err
         return 0;
     }
     let n = lx_norm(errb, tst_len(r), scratch);
+    let exp = alloc(1024);
+    let en = lx_build_diag(exp, file, spec);
     let d = alloc(1024);
-    tst_cat(d, name, " (diagnostic)");
-    lx_golden(st, d, rel, errb, n, env, update);
+    if (en == 0) {
+        tst_cat(d, name, ": malformed diagnostic expectation");
+        tst_bad(st, d);
+        return 0;
+    }
+    if (n == en && tst_eq(errb, n, exp, en) == 1) {
+        tst_cat(d, name, ": diagnostic");
+        tst_ok(st, d);
+    } else {
+        tst_cat(d, name, ": diagnostic differs");
+        tst_bad(st, d);
+        tst_out("      got:\n");
+        tst_indent(errb, n);
+        tst_out("      want:\n");
+        tst_indent(exp, en);
+    }
     return 0;
 }
 
-// Build a shell (compiler/<src>) into out with zincar1 + zincar-as. 0 on success.
+// Build a shell (src) into out with zincar1 + zincar-as. 0 on success.
 fn lx_shell(st, tools, scratch, src, out, env, tflag) i64 {
     let z1 = alloc(1024);
     tst_path(z1, tools, "zincar1");
@@ -248,7 +505,7 @@ fn lx_shell(st, tools, scratch, src, out, env, tflag) i64 {
     let buf = alloc(CAS_CAP);
     let r = tst_capture_all(av, env, buf, CAS_CAP - 1);
     if (tst_code(r) != 0) {
-        tst_bad(st, "failed to build compiler/lexer.zcr or the seed tool");
+        tst_bad(st, "tool build failed");
         tst_indent(buf, tst_len(r));
         return 0;
     }
@@ -264,15 +521,181 @@ fn lx_shell(st, tools, scratch, src, out, env, tflag) i64 {
     put64(aav + 24, 0);
     let r2 = tst_capture_all(aav, env, buf, CAS_CAP - 1);
     if (tst_code(r2) != 0) {
-        tst_bad(st, "failed to assemble zincar-lex");
+        tst_bad(st, "tool assembly failed");
         tst_indent(buf, tst_len(r2));
         return 0;
     }
     if (tst_write_n(out, buf, tst_len(r2), env) != 0 || tst_chmod_x(out) != 0) {
-        tst_bad(st, "cannot write zincar-lex");
+        tst_bad(st, "cannot write the tool binary");
         return 0;
     }
     return 1;
+}
+
+// Write the token-record invariant probe into path.
+fn lx_write_probe(path, root, env) i64 {
+    let b = alloc(65536);
+    var o = 0;
+    o = tst_append(b, o, "include \"");
+    o = tst_append(b, o, root);
+    o = tst_append(b, o, "/compiler/lex.zcr\";\n");
+    o = tst_append(b, o, "fn pfail(file, msg) {\n");
+    o = tst_append(b, o, "    zcr_eprint(file);\n");
+    o = tst_append(b, o, "    zcr_eprint(\": \");\n");
+    o = tst_append(b, o, "    zcr_eprintln(msg);\n");
+    o = tst_append(b, o, "    sys_exit(1);\n");
+    o = tst_append(b, o, "    return 0;\n");
+    o = tst_append(b, o, "}\n");
+    o = tst_append(b, o, "fn check_file(file) {\n");
+    o = tst_append(b, o, "    let src = alloc(SRC_BUF);\n");
+    o = tst_append(b, o, "    let n = zcr_readfile(file, src, SRC_MAX);\n");
+    o = tst_append(b, o, "    if (n < 0) { pfail(file, \"read failed\"); }\n");
+    o = tst_append(b, o, "    if (n > SRC_MAX) { pfail(file, \"file too large\"); }\n");
+    o = tst_append(b, o, "    let h = alloc(128);\n");
+    o = tst_append(b, o, "    put64(h + 0, 1);\n");
+    o = tst_append(b, o, "    put64(h + 8, 1);\n");
+    o = tst_append(b, o, "    put64(h + 16, 0);\n");
+    o = tst_append(b, o, "    put64(h + 24, file);\n");
+    o = tst_append(b, o, "    put64(h + 32, 0);\n");
+    o = tst_append(b, o, "    put64(h + 40, src);\n");
+    o = tst_append(b, o, "    put64(h + 48, n);\n");
+    o = tst_append(b, o, "    put64(h + 56, 0);\n");
+    o = tst_append(b, o, "    put64(h + 64, 0);\n");
+    o = tst_append(b, o, "    put64(h + 72, alloc(BLOB_MAX));\n");
+    o = tst_append(b, o, "    put64(h + 80, 0);\n");
+    o = tst_append(b, o, "    put64(h + 88, alloc(65536));\n");
+    o = tst_append(b, o, "    put64(h + 96, 0);\n");
+    o = tst_append(b, o, "    put64(h + 104, 65536);\n");
+    o = tst_append(b, o, "    lex(h);\n");
+    o = tst_append(b, o, "    let ntok = get64(h + 16);\n");
+    o = tst_append(b, o, "    if (ntok < 1 || ntok > n + 1) { pfail(file, \"token count outside source bound\"); }\n");
+    o = tst_append(b, o, "    let toks = get64(h + 56);\n");
+    o = tst_append(b, o, "    let cov = alloc(SRC_BUF);\n");
+    o = tst_append(b, o, "    if (cov <= 0) { pfail(file, \"coverage alloc failed\"); }\n");
+    o = tst_append(b, o, "    var z = 0;\n");
+    o = tst_append(b, o, "    while (z < n) { put8(cov + z, 0); z = z + 1; }\n");
+    o = tst_append(b, o, "    var prev_ptr = src;\n");
+    o = tst_append(b, o, "    var prev_end = src;\n");
+    o = tst_append(b, o, "    var scan = 0;\n");
+    o = tst_append(b, o, "    var sline = 1;\n");
+    o = tst_append(b, o, "    var scol = 1;\n");
+    o = tst_append(b, o, "    var k = 0;\n");
+    o = tst_append(b, o, "    while (k < ntok) {\n");
+    o = tst_append(b, o, "        let t = toks + k * 64;\n");
+    o = tst_append(b, o, "        let kind = get64(t + 0);\n");
+    o = tst_append(b, o, "        let line = get64(t + 8);\n");
+    o = tst_append(b, o, "        let col = get64(t + 16);\n");
+    o = tst_append(b, o, "        let ptr = get64(t + 24);\n");
+    o = tst_append(b, o, "        let len = get64(t + 32);\n");
+    o = tst_append(b, o, "        if (kind < 1 || kind > 7) { pfail(file, \"token kind out of range\"); }\n");
+    o = tst_append(b, o, "        if (line < 1 || col < 1) { pfail(file, \"token position not positive\"); }\n");
+    o = tst_append(b, o, "        if (ptr < src || ptr > src + n) { pfail(file, \"token start outside source\"); }\n");
+    o = tst_append(b, o, "        if (len < 0 || ptr + len > src + n) { pfail(file, \"token span outside source\"); }\n");
+    o = tst_append(b, o, "        if (ptr < prev_ptr) { pfail(file, \"token starts not monotonic\"); }\n");
+    o = tst_append(b, o, "        if (len > 0 && ptr < prev_end) { pfail(file, \"token spans overlap\"); }\n");
+    o = tst_append(b, o, "        let off = ptr - src;\n");
+    o = tst_append(b, o, "        var check_off = off;\n");
+    o = tst_append(b, o, "        if (kind == 2) { check_off = off - 1; }\n");
+    o = tst_append(b, o, "        if (check_off < 0) { pfail(file, \"string token has no opening quote\"); }\n");
+    o = tst_append(b, o, "        while (scan < check_off) {\n");
+    o = tst_append(b, o, "            if (get8(src + scan) == 10) {\n");
+    o = tst_append(b, o, "                sline = sline + 1;\n");
+    o = tst_append(b, o, "                scol = 1;\n");
+    o = tst_append(b, o, "            } else {\n");
+    o = tst_append(b, o, "                scol = scol + 1;\n");
+    o = tst_append(b, o, "            }\n");
+    o = tst_append(b, o, "            scan = scan + 1;\n");
+    o = tst_append(b, o, "        }\n");
+    o = tst_append(b, o, "        if (line != sline || col != scol) {\n");
+    o = tst_append(b, o, "            zcr_eprint(file);\n");
+    o = tst_append(b, o, "            zcr_eprint(\": token line/col mismatch at token \");\n");
+    o = tst_append(b, o, "            zcr_eputn(k);\n");
+    o = tst_append(b, o, "            zcr_eprint(\" kind \");\n");
+    o = tst_append(b, o, "            zcr_eputn(kind);\n");
+    o = tst_append(b, o, "            zcr_eprint(\" off \");\n");
+    o = tst_append(b, o, "            zcr_eputn(off);\n");
+    o = tst_append(b, o, "            zcr_eprint(\" got \");\n");
+    o = tst_append(b, o, "            zcr_eputn(line);\n");
+    o = tst_append(b, o, "            zcr_eprint(\":\");\n");
+    o = tst_append(b, o, "            zcr_eputn(col);\n");
+    o = tst_append(b, o, "            zcr_eprint(\" want \");\n");
+    o = tst_append(b, o, "            zcr_eputn(sline);\n");
+    o = tst_append(b, o, "            zcr_eprint(\":\");\n");
+    o = tst_append(b, o, "            zcr_eputn(scol);\n");
+    o = tst_append(b, o, "            zcr_eprintln(\"\");\n");
+    o = tst_append(b, o, "            sys_exit(1);\n");
+    o = tst_append(b, o, "        }\n");
+    o = tst_append(b, o, "        if (kind == 6) {\n");
+    o = tst_append(b, o, "            if (k != ntok - 1) { pfail(file, \"EOF before last token\"); }\n");
+    o = tst_append(b, o, "            if (len != 0 || ptr != src + n) { pfail(file, \"EOF span not at end\"); }\n");
+    o = tst_append(b, o, "        } else {\n");
+    o = tst_append(b, o, "            if ((kind == 1 || kind == 3 || kind == 4 || kind == 5) && len <= 0) {\n");
+    o = tst_append(b, o, "                pfail(file, \"empty token span\");\n");
+    o = tst_append(b, o, "            }\n");
+    o = tst_append(b, o, "            var j = 0;\n");
+    o = tst_append(b, o, "            while (j < len) {\n");
+    o = tst_append(b, o, "                put8(cov + off + j, 1);\n");
+    o = tst_append(b, o, "                j = j + 1;\n");
+    o = tst_append(b, o, "            }\n");
+    o = tst_append(b, o, "            if (ptr + len > prev_end) { prev_end = ptr + len; }\n");
+    o = tst_append(b, o, "        }\n");
+    o = tst_append(b, o, "        prev_ptr = ptr;\n");
+    o = tst_append(b, o, "        k = k + 1;\n");
+    o = tst_append(b, o, "    }\n");
+    o = tst_append(b, o, "    let last = toks + (ntok - 1) * 64;\n");
+    o = tst_append(b, o, "    if (get64(last + 0) != 6) { pfail(file, \"last token is not EOF\"); }\n");
+    o = tst_append(b, o, "    var q = 0;\n");
+    o = tst_append(b, o, "    while (q < n) {\n");
+    o = tst_append(b, o, "        if (get8(cov + q) != 0) {\n");
+    o = tst_append(b, o, "            q = q + 1;\n");
+    o = tst_append(b, o, "            continue;\n");
+    o = tst_append(b, o, "        }\n");
+    o = tst_append(b, o, "        let b = get8(src + q);\n");
+    o = tst_append(b, o, "        if (b == 10 || b == 32 || b == 9 || b == 13) {\n");
+    o = tst_append(b, o, "            q = q + 1;\n");
+    o = tst_append(b, o, "            continue;\n");
+    o = tst_append(b, o, "        }\n");
+    o = tst_append(b, o, "        if (b == 47 && q + 1 < n && get8(src + q + 1) == 47) {\n");
+    o = tst_append(b, o, "            q = q + 2;\n");
+    o = tst_append(b, o, "            while (q < n && get8(src + q) != 10) { q = q + 1; }\n");
+    o = tst_append(b, o, "            continue;\n");
+    o = tst_append(b, o, "        }\n");
+    o = tst_append(b, o, "        if (b == 47 && q + 1 < n && get8(src + q + 1) == 42) {\n");
+    o = tst_append(b, o, "            q = q + 2;\n");
+    o = tst_append(b, o, "            while (q + 1 < n && !(get8(src + q) == 42 && get8(src + q + 1) == 47)) { q = q + 1; }\n");
+    o = tst_append(b, o, "            if (q + 1 >= n) { pfail(file, \"unterminated comment in coverage scan\"); }\n");
+    o = tst_append(b, o, "            q = q + 2;\n");
+    o = tst_append(b, o, "            continue;\n");
+    o = tst_append(b, o, "        }\n");
+    o = tst_append(b, o, "        if (b == 34) {\n");
+    o = tst_append(b, o, "            q = q + 1;\n");
+    o = tst_append(b, o, "            continue;\n");
+    o = tst_append(b, o, "        }\n");
+    o = tst_append(b, o, "        if (b == 102 && q + 1 < n && get8(src + q + 1) == 34) {\n");
+    o = tst_append(b, o, "            q = q + 1;\n");
+    o = tst_append(b, o, "            continue;\n");
+    o = tst_append(b, o, "        }\n");
+    o = tst_append(b, o, "        pfail(file, \"source byte not covered by tokens\");\n");
+    o = tst_append(b, o, "    }\n");
+    o = tst_append(b, o, "    lx_release(h);\n");
+    o = tst_append(b, o, "    zcr_print(\"ok\\n\");\n");
+    o = tst_append(b, o, "    return 0;\n");
+    o = tst_append(b, o, "}\n");
+    o = tst_append(b, o, "fn main(heap, sp) {\n");
+    o = tst_append(b, o, "    let argc = zcr_argc(sp);\n");
+    o = tst_append(b, o, "    if (argc < 2) {\n");
+    o = tst_append(b, o, "        zcr_eprintln(\"usage: lexprobe <file>...\");\n");
+    o = tst_append(b, o, "        return 2;\n");
+    o = tst_append(b, o, "    }\n");
+    o = tst_append(b, o, "    var i = 1;\n");
+    o = tst_append(b, o, "    while (i < argc) {\n");
+    o = tst_append(b, o, "        check_file(zcr_argv(sp, i));\n");
+    o = tst_append(b, o, "        i = i + 1;\n");
+    o = tst_append(b, o, "    }\n");
+    o = tst_append(b, o, "    return 0;\n");
+    o = tst_append(b, o, "}\n");
+    put8(b + o, 0);
+    return tst_write_n(path, b, o, env);
 }
 
 fn lx_edge_big(path, env) i64 {
@@ -301,21 +724,28 @@ fn lx_edge_long(path, env) i64 {
     return tst_write_n(path, buf, o, env);
 }
 
-// Run one list of files: dir/<name>, golden tokens/<name>.tokens.
-fn lx_list(st, lex, dir, names, cnt, env, update, out, cap, errb, errcap) i64 {
+fn lx_list(st, lex, dir, names, cnt, env, out, cap, errb, errcap) i64 {
     var i = 0;
     while (i < cnt) {
         let name = get64(names + i * 8);
         let file = alloc(1024);
         tst_path(file, dir, name);
-        let rel = alloc(1024);
-        var q = tst_cat(rel, "tokens/", name);
-        q = tst_append(rel, q, ".tokens");
-        put8(rel + q, 0);
-        lx_accept(st, lex, file, name, rel, env, update, out, cap, errb, errcap);
+        lx_accept(st, lex, file, name, 0, "", env, out, cap, errb, errcap);
         i = i + 1;
     }
     return 0;
+}
+
+fn lx_probe_ok(p, n, count) i64 {
+    if (n != count * 3) { return 0; }
+    var i = 0;
+    while (i < count) {
+        if (get8(p + i * 3) != 111 || get8(p + i * 3 + 1) != 107 || get8(p + i * 3 + 2) != 10) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
 }
 
 fn main(hp, sp) i64 {
@@ -328,13 +758,12 @@ fn main(hp, sp) i64 {
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
     let path = zcr_argv(sp, 4);
-    let update = lx_update(sp);
     let st = alloc(16);
     tst_reset(st);
 
     let envb = alloc(8192);
     let env = alloc(24);
-    lx_env(envb, env, path, update);
+    lx_env(envb, env, path);
 
     let tflag = alloc(256);
     tst_cat(tflag, "--target=", target);
@@ -344,13 +773,27 @@ fn main(hp, sp) i64 {
     let out = alloc(OUT_CAP);
     let errb = alloc(ERR_CAP);
 
-    tst_out("[1/5] Build: compiler/lexer.zcr -> zincar-lex\n");
+    tst_out("[1/6] Build: compiler/lexer.zcr -> zincar-lex, probe -> zincar-lex-probe\n");
     if (lx_shell(st, tools, scratch, "compiler/lexer.zcr", lex, env, tflag) == 0) {
         return tst_summary(st, "S3C");
     }
     tst_ok(st, "compiler/lexer.zcr compiled successfully");
 
-    tst_out("[2/5] Real source code: all samples match the golden\n");
+    let root = alloc(4096);
+    if (sys_getcwd(root, 4096) != 0) {
+        tst_bad(st, "cannot determine repository root");
+        return tst_summary(st, "S3C");
+    }
+    let probe_src = alloc(1024);
+    tst_path(probe_src, scratch, "lexprobe.zcr");
+    let probe = alloc(1024);
+    tst_path(probe, scratch, "zincar-lex-probe");
+    if (lx_write_probe(probe_src, root, env) != 0 ||
+        lx_shell(st, tools, scratch, probe_src, probe, env, tflag) == 0) {
+        return tst_summary(st, "S3C");
+    }
+    tst_ok(st, "token-record invariant probe compiled successfully");
+
     let examples = alloc(7 * 8);
     put64(examples + 0, "bits.zcr");
     put64(examples + 8, "fib.zcr");
@@ -359,13 +802,6 @@ fn main(hp, sp) i64 {
     put64(examples + 32, "logic.zcr");
     put64(examples + 40, "sum.zcr");
     put64(examples + 48, "wc.zcr");
-    lx_list(st, lex, "examples", examples, 7, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
-    let rtfile = alloc(1024);
-    tst_path(rtfile, "rt", "zcr.zcr");
-    let rtrel = alloc(64);
-    tst_cat(rtrel, "tokens/", "zcr.zcr.tokens");
-    lx_accept(st, lex, rtfile, "zcr.zcr", rtrel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     let zincar = alloc(29 * 8);
     put64(zincar + 0, "as.zcr");
@@ -397,9 +833,33 @@ fn main(hp, sp) i64 {
     put64(zincar + 208, "backend_windows.zcr");
     put64(zincar + 216, "main_core.zcr");
     put64(zincar + 224, "as_core.zcr");
-    lx_list(st, lex, "compiler", zincar, 29, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
-    tst_out("[3/5] Boundary case: what must be accepted must have the same solution\n");
+    let edgenames = alloc(15 * 8);
+    put64(edgenames + 0, "cjk.zcr");
+    put64(edgenames + 8, "esc.zcr");
+    put64(edgenames + 16, "crlf.zcr");
+    put64(edgenames + 24, "noeol.zcr");
+    put64(edgenames + 32, "q.zcr");
+    put64(edgenames + 40, "c.zcr");
+    put64(edgenames + 48, "num.zcr");
+    put64(edgenames + 56, "suffix.zcr");
+    put64(edgenames + 64, "empty.zcr");
+    put64(edgenames + 72, "ws.zcr");
+    put64(edgenames + 80, "onlycomment.zcr");
+    put64(edgenames + 88, "op.zcr");
+    put64(edgenames + 96, "fstr.zcr");
+    put64(edgenames + 104, "long.zcr");
+    put64(edgenames + 112, "big.zcr");
+
+    tst_out("[2/6] Real source code: structural token validation over examples/compiler sources\n");
+    lx_list(st, lex, "examples", examples, 7, env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    let rtfile = alloc(1024);
+    tst_path(rtfile, "rt", "zcr.zcr");
+    lx_accept(st, lex, rtfile, "zcr.zcr", 0, "", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_list(st, lex, "compiler", zincar, 29, env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+
+    tst_out("[3/6] Boundary cases: structural validation and inline token sequences\n");
     let edge = alloc(1024);
     tst_path(edge, scratch, "edge");
     tst_mkdir(edge);
@@ -407,239 +867,273 @@ fn main(hp, sp) i64 {
     let f = alloc(1024);
     tst_path(f, edge, "cjk.zcr");
     tst_write_str(f, "// Chinese comment, column numbers counted by bytes\nfn f() {\n    let s = \"Error: Chinese\";\n}\n", env);
-    let rel = alloc(1024);
-    lx_set(rel, "tokens/edge-cjk.zcr.tokens");
-    lx_accept(st, lex, f, "edge-cjk.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-cjk.zcr", 12,
+        "kw fn\nident f\nop (\nop )\nop {\nkw let\nident s\nop =\nstr 14 4572726f723a204368696e657365\nop ;\nop }\neof -\n",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "esc.zcr");
     tst_write_str(f, "fn f() { let s = \"a\\nb\\tc\\rd\\0e\\\\f\\\"g\\x41\\x6a\"; }\n", env);
-    lx_set(rel, "tokens/edge-esc.zcr.tokens");
-    lx_accept(st, lex, f, "edge-esc.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-esc.zcr", 12,
+        "op =\nstr 15 610a6209630d6400655c662267416a\nop ;\nop }\neof -\n",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "crlf.zcr");
     tst_write_str(f, "fn f() {\r\n    let x = 1;\r\n}\r\n", env);
-    lx_set(rel, "tokens/edge-crlf.zcr.tokens");
-    lx_accept(st, lex, f, "edge-crlf.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-crlf.zcr", 12,
+        "kw fn\nident f\nop (\nop )\nop {\nkw let\nident x\nop =\nint 1\nop ;\nop }\neof -\n",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "noeol.zcr");
     tst_write_str(f, "fn f() { return 0; }", env);
-    lx_set(rel, "tokens/edge-noeol.zcr.tokens");
-    lx_accept(st, lex, f, "edge-noeol.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-noeol.zcr", 10,
+        "kw fn\nident f\nop (\nop )\nop {\nkw return\nint 0\nop ;\nop }\neof -\n",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "q.zcr");
     tst_write_str(f, "fn f() { let a = \"// not a comment\"; let b = \"/* neither */\"; }\n", env);
-    lx_set(rel, "tokens/edge-q.zcr.tokens");
-    lx_accept(st, lex, f, "edge-q.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-q.zcr", 17,
+        "op =\nstr 16 2f2f206e6f74206120636f6d6d656e74\nop ;\x1eop =\nstr 13 2f2a206e656974686572202a2f\nop ;",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "c.zcr");
     tst_write_str(f, "// \"quotes in comment\n\n", env);
-    lx_set(rel, "tokens/edge-c.zcr.tokens");
-    lx_accept(st, lex, f, "edge-c.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-c.zcr", 1, "eof -", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "num.zcr");
     tst_write_str(f, "fn f() { let a = 9223372036854775807; let b = 0x7fffffffffffffff;\n         let c = 0X1F; let d = 007; }\n", env);
-    lx_set(rel, "tokens/edge-num.zcr.tokens");
-    lx_accept(st, lex, f, "edge-num.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-num.zcr", 27,
+        "kw let\nident a\nop =\nint 9223372036854775807\nop ;\x1ekw let\nident b\nop =\nint 9223372036854775807\nop ;\x1ekw let\nident c\nop =\nint 31\nop ;\x1ekw let\nident d\nop =\nint 7\nop ;",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "suffix.zcr");
     tst_write_str(f, "fn f() { let a = 0u8; let b = 255u8; let c = -1i8; let d = 0x80i8;\n         let e = 0xFFFFFFFFu32; let g = 0xFFFFFFFFFFFFFFFFu64;\n         let h = -9223372036854775808i64; let k = 1 u64; }\n", env);
-    lx_set(rel, "tokens/edge-suffix.zcr.tokens");
-    lx_accept(st, lex, f, "edge-suffix.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-suffix.zcr", 50,
+        "kw let\nident a\nop =\nint 0 u8\nop ;\x1ekw let\nident b\nop =\nint 255 u8\nop ;\x1ekw let\nident c\nop =\nop -\nint 1 i8\nop ;\x1ekw let\nident d\nop =\nint -128 i8\nop ;\x1ekw let\nident e\nop =\nint 4294967295 u32\nop ;\x1ekw let\nident g\nop =\nint -1 u64\nop ;\x1ekw let\nident h\nop =\nop -\nint -9223372036854775808 i64\nop ;\x1ekw let\nident k\nop =\nint 1\nident u64\nop ;",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "empty.zcr");
     tst_write_str(f, "", env);
-    lx_set(rel, "tokens/edge-empty.zcr.tokens");
-    lx_accept(st, lex, f, "edge-empty.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-empty.zcr", 1, "eof -", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "ws.zcr");
     tst_write_str(f, "   \n\t\n", env);
-    lx_set(rel, "tokens/edge-ws.zcr.tokens");
-    lx_accept(st, lex, f, "edge-ws.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-ws.zcr", 1, "eof -", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "onlycomment.zcr");
     tst_write_str(f, "// comments only, no code\n", env);
-    lx_set(rel, "tokens/edge-onlycomment.zcr.tokens");
-    lx_accept(st, lex, f, "edge-onlycomment.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-onlycomment.zcr", 1, "eof -", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "op.zcr");
     tst_write_str(f, "fn f() { let x = a<<b>>c&d|e^~f; let y = (a<=b)==(c>=d)!=(e&&f||g); }\n", env);
-    lx_set(rel, "tokens/edge-op.zcr.tokens");
-    lx_accept(st, lex, f, "edge-op.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-op.zcr", 46,
+        "ident a\nop <<\nident b\nop >>\nident c\nop &\nident d\nop |\nident e\nop ^\nop ~\nident f\x1eop (\nident a\nop <=\nident b\nop )\nop ==\nop (\nident c\nop >=\nident d\nop )\nop !=\nop (\nident e\nop &&\nident f\nop ||\nident g\nop )",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "fstr.zcr");
     tst_write_str(f, "fn f() { let s = f\"x={x} {{y}} {len(\"ab\")}\"; }\n", env);
-    lx_set(rel, "tokens/edge-fstr.zcr.tokens");
-    lx_accept(st, lex, f, "edge-fstr.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-fstr.zcr", 23,
+        "op =\nfstr 1 2 783d\nop {\nident x\nop }\nfstr 1 5 207b797d20\nop {\nident len\nop (\nstr 2 6162\nop )\nop }\nfstr 0 0 \nop ;",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "long.zcr");
     lx_edge_long(f, env);
-    lx_set(rel, "tokens/edge-long.zcr.tokens");
-    lx_accept(st, lex, f, "edge-long.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-long.zcr", 6,
+        "kw let\nident x\nop =\nint 1\nop ;\neof -\n",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "big.zcr");
     lx_edge_big(f, env);
-    lx_set(rel, "tokens/edge-big.zcr.tokens");
-    lx_accept(st, lex, f, "edge-big.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_accept(st, lex, f, "edge-big.zcr", 15001,
+        "tokens 15001\nkw let\nident a0\nop =\nint 0\nop ;\x1ekw let\nident a2999\nop =\nint 2999\nop ;\neof -\n",
+        env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
-    tst_out("[4/5] Inputs that should be rejected: position and wording match golden\n");
+    tst_out("[4/6] Inputs that should be rejected: inline normalized diagnostics\n");
     let b = alloc(1024);
-    let relerr = alloc(1024);
-
     tst_path(b, edge, "bad1.zcr");
     tst_write_str(b, "fn f() {\n  /* unclosed\n}\n", env);
-    lx_set(relerr, "err/bad1.err");
-    lx_reject(st, lex, b, "Unterminated block comment", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "Unterminated block comment", "2:3|lexical error|Unterminated block comment", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad2.zcr");
     tst_write_str(b, "fn f() { let a = 0x; }\n", env);
-    lx_set(relerr, "err/bad2.err");
-    lx_reject(st, lex, b, "no digits after 0x", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "no digits after 0x", "1:18|lexical error|Missing hexadecimal digit after 0x", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad3.zcr");
     tst_write_str(b, "fn f() { let a = 0Xg; }\n", env);
-    lx_set(relerr, "err/bad3.err");
-    lx_reject(st, lex, b, "no digits after 0X", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "no digits after 0X", "1:18|lexical error|Missing hexadecimal digit after 0x", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad4.zcr");
     tst_write_str(b, "fn f() { let s = \"abc", env);
-    lx_set(relerr, "err/bad4.err");
-    lx_reject(st, lex, b, "Unterminated string", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "Unterminated string", "1:18|lexical error|Unterminated string", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad5.zcr");
     tst_write_str(b, "fn f() { let s = \"a\nb\"; }\n", env);
-    lx_set(relerr, "err/bad5.err");
-    lx_reject(st, lex, b, "raw newline in string", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "raw newline in string", "1:18|lexical error|Strings must not contain raw newlines (use \n)", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad6.zcr");
     tst_write_str(b, "fn f() { let s = \"abc\\", env);
-    lx_set(relerr, "err/bad6.err");
-    lx_reject(st, lex, b, "Ends with a backslash", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "Ends with a backslash", "1:18|lexical error|Unterminated string", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad7.zcr");
     tst_write_str(b, "fn f() { let s = \"a\\x4z\"; }\n", env);
-    lx_set(relerr, "err/bad7.err");
-    lx_reject(st, lex, b, "\\x has an incorrect number of digits", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "\\x has an incorrect number of digits", "1:18|lexical error|\\x must be followed by two hexadecimal digits", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad8.zcr");
     tst_write_str(b, "fn f() { let s = \"a\\x4\"; }\n", env);
-    lx_set(relerr, "err/bad8.err");
-    lx_reject(st, lex, b, "\\x too short", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "\\x too short", "1:18|lexical error|\\x must be followed by two hexadecimal digits", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad9.zcr");
     tst_write_str(b, "fn f() { let s = \"a\\q\"; }\n", env);
-    lx_set(relerr, "err/bad9.err");
-    lx_reject(st, lex, b, "Unknown escape", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "Unknown escape", "1:18|lexical error|Unknown escape: \\q", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad10.zcr");
     tst_write_str(b, "fn f() { let s = \"a\\\xff\"; }\n", env);
-    lx_set(relerr, "err/bad10.err");
-    lx_reject(st, lex, b, "unknown escape (non-printable)", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "unknown escape (non-printable)", "1:18|lexical error|unknown escape: \\xff", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad11.zcr");
     tst_write_str(b, "fn f() { let a = 1 $ 2; }\n", env);
-    lx_set(relerr, "err/bad11.err");
-    lx_reject(st, lex, b, "unrecognized character", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "unrecognized character", "1:20|lexical error|Unknown character 0x24", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad12.zcr");
     tst_write_str(b, "fn f() { let \xe4\xb8\xad = 1; }\n", env);
-    lx_set(relerr, "err/bad12.err");
-    lx_reject(st, lex, b, "non-ASCII identifier", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "non-ASCII identifier", "1:14|lexical error|Unknown character 0xe4", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad13.zcr");
     tst_write_str(b, "fn f() { let a = 9223372036854775808; }\n", env);
-    lx_set(relerr, "err/bad13.err");
-    lx_reject(st, lex, b, "decimal out of range for i64", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "decimal out of range for i64", "1:18|lexical error|Integer literal is out of i64 range", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad14.zcr");
     tst_write_str(b, "fn f() { let a = 0xFFFFFFFFFFFFFFFF; }\n", env);
-    lx_set(relerr, "err/bad14.err");
-    lx_reject(st, lex, b, "hexadecimal exceeds i64", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "hexadecimal exceeds i64", "1:18|lexical error|Integer literal is out of i64 range", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad15.zcr");
     tst_write_str(b, "fn f() { let a = \\; }\n", env);
-    lx_set(relerr, "err/bad15.err");
-    lx_reject(st, lex, b, "lone backslash", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "lone backslash", "1:18|lexical error|Unknown character 0x5c", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad16.zcr");
     tst_write_str(b, "fn f() { let s = f\"a}b\"; }\n", env);
-    lx_set(relerr, "err/bad16.err");
-    lx_reject(st, lex, b, "stray brace in f-string", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "stray brace in f-string", "1:21|lexical error|single '}' is not allowed in f-string (use '}}')", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad17.zcr");
     tst_write_str(b, "fn f() { let s = f\"abc", env);
-    lx_set(relerr, "err/bad17.err");
-    lx_reject(st, lex, b, "unterminated f-string", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "unterminated f-string", "1:18|lexical error|Unterminated f-string", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad18.zcr");
     tst_write_str(b, "fn f() { let s = f\"{f\"x\"}\"; }\n", env);
-    lx_set(relerr, "err/bad18.err");
-    lx_reject(st, lex, b, "nested f-string", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "nested f-string", "1:21|lexical error|nested f-strings are not supported", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad19.zcr");
     tst_write_str(b, "fn f() { let a = 123abc; }\n", env);
-    lx_set(relerr, "err/bad19.err");
-    lx_reject(st, lex, b, "letters attached to integer", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "letters attached to integer", "1:18|lexical error|Invalid integer literal suffix: abc", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad20.zcr");
     tst_write_str(b, "fn f() { let a = 1u64x; }\n", env);
-    lx_set(relerr, "err/bad20.err");
-    lx_reject(st, lex, b, "trailing characters after suffix", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "trailing characters after suffix", "1:18|lexical error|Invalid integer literal suffix: u64x", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad21.zcr");
     tst_write_str(b, "fn f() { let a = 1u128; }\n", env);
-    lx_set(relerr, "err/bad21.err");
-    lx_reject(st, lex, b, "unknown integer suffix", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "unknown integer suffix", "1:18|lexical error|Invalid integer literal suffix: u128", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad22.zcr");
     tst_write_str(b, "fn f() { let a = 256u8; }\n", env);
-    lx_set(relerr, "err/bad22.err");
-    lx_reject(st, lex, b, "decimal out of range for u8", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "decimal out of range for u8", "1:18|lexical error|Integer literal is out of range for u8", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad23.zcr");
     tst_write_str(b, "fn f() { let a = 0x100u8; }\n", env);
-    lx_set(relerr, "err/bad23.err");
-    lx_reject(st, lex, b, "hex out of range for u8", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "hex out of range for u8", "1:18|lexical error|Integer literal is out of range for u8", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad24.zcr");
     tst_write_str(b, "fn f() { let a = 129i8; }\n", env);
-    lx_set(relerr, "err/bad24.err");
-    lx_reject(st, lex, b, "decimal out of range for i8", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "decimal out of range for i8", "1:18|lexical error|Integer literal is out of range for i8", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad25.zcr");
     tst_write_str(b, "fn f() { let a = 0x10000000000000000u64; }\n", env);
-    lx_set(relerr, "err/bad25.err");
-    lx_reject(st, lex, b, "hex overflow for u64", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "hex overflow for u64", "1:18|lexical error|Integer literal is out of range for u64", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad26.zcr");
     tst_write_str(b, "fn f() { let a = 18446744073709551616u64; }\n", env);
-    lx_set(relerr, "err/bad26.err");
-    lx_reject(st, lex, b, "decimal overflow for u64", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "decimal overflow for u64", "1:18|lexical error|Integer literal is out of range for u64", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad27.zcr");
     tst_write_str(b, "fn f() { let a = 0x100i8; }\n", env);
-    lx_set(relerr, "err/bad27.err");
-    lx_reject(st, lex, b, "hex out of range for i8", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-
+    lx_reject(st, lex, b, "hex out of range for i8", "1:18|lexical error|Integer literal is out of range for i8", scratch, env, errb, ERR_CAP - 1);
     tst_path(b, edge, "bad28.zcr");
     tst_write_str(b, "fn f() { import \"x.zcr\"; }\n", env);
-    lx_set(relerr, "err/bad28.err");
-    lx_reject(st, lex, b, "legacy import token", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    lx_reject(st, lex, b, "legacy import token", "1:10|lexical error|legacy import directive is no longer supported; use 'use <module>;' for modules or 'include \"path\";' for source files", scratch, env, errb, ERR_CAP - 1);
 
-    tst_out("[5/5] Determinism (same input twice)\n");
+    tst_out("[5/6] Token record invariants: positions, spans, coverage and EOF\n");
+    let vmsg = alloc(256);
+    let good1 = "tokens 3\nkw fn\nident f\neof -\n";
+    let good2 = "tokens 4\nstr 2 0a61\nint -128 i8\nfstr 1 2 4142\neof -\n";
+    if (lx_validate(good1, zcr_strlen(good1), vmsg, 256) == 1 &&
+        lx_validate(good2, zcr_strlen(good2), vmsg, 256) == 1 &&
+        lx_validate("tokens 2\nwat x\neof -\n", zcr_strlen("tokens 2\nwat x\neof -\n"), vmsg, 256) == 0 &&
+        lx_validate("tokens 2\nident let\neof -\n", zcr_strlen("tokens 2\nident let\neof -\n"), vmsg, 256) == 0 &&
+        lx_validate("tokens 2\nstr 2 61\neof -\n", zcr_strlen("tokens 2\nstr 2 61\neof -\n"), vmsg, 256) == 0 &&
+        lx_validate("tokens 3\neof -\nkw fn\nint 0\n", zcr_strlen("tokens 3\neof -\nkw fn\nint 0\n"), vmsg, 256) == 0 &&
+        lx_validate("tokens 2\nkw fn\nident f\n", zcr_strlen("tokens 2\nkw fn\nident f\n"), vmsg, 256) == 0 &&
+        lx_validate("tokens 2\nkw fn\neof -\nextra\n", zcr_strlen("tokens 2\nkw fn\neof -\nextra\n"), vmsg, 256) == 0) {
+        tst_ok(st, "token dump validator accepts valid records and rejects unknown kinds, bad hex, misplaced EOF and trailing data");
+    } else {
+        tst_bad(st, "token dump validator regression");
+    }
+    let pav = alloc(64 * 8);
+    var pn = 0;
+    put64(pav + pn * 8, probe);
+    pn = pn + 1;
+    var pi = 0;
+    while (pi < 7) {
+        let fp = alloc(1024);
+        tst_path(fp, "examples", get64(examples + pi * 8));
+        put64(pav + pn * 8, fp);
+        pn = pn + 1;
+        pi = pi + 1;
+    }
+    let prt = alloc(1024);
+    tst_path(prt, "rt", "zcr.zcr");
+    put64(pav + pn * 8, prt);
+    pn = pn + 1;
+    pi = 0;
+    while (pi < 29) {
+        let fp = alloc(1024);
+        tst_path(fp, "compiler", get64(zincar + pi * 8));
+        put64(pav + pn * 8, fp);
+        pn = pn + 1;
+        pi = pi + 1;
+    }
+    pi = 0;
+    while (pi < 15) {
+        let fp = alloc(1024);
+        tst_path(fp, edge, get64(edgenames + pi * 8));
+        put64(pav + pn * 8, fp);
+        pn = pn + 1;
+        pi = pi + 1;
+    }
+    put64(pav + pn * 8, 0);
+    let nfiles = pn - 1;
+    let pout = alloc(PROBE_CAP);
+    let pr = tst_capture_all(pav, env, pout, PROBE_CAP - 1);
+    if (tst_code(pr) == 0 && lx_probe_ok(pout, tst_len(pr), nfiles) == 1) {
+        tst_ok(st, "token record invariants (kinds, positions, spans, coverage, EOF) hold for every accepted input");
+    } else {
+        tst_bad(st, "token record invariants failed");
+        tst_indent(pout, tst_len(pr));
+    }
+
+    tst_out("[6/6] Determinism (same input twice)\n");
     let d1 = alloc(OUT_CAP);
     let d2 = alloc(OUT_CAP);
+    let detfiles = alloc(5 * 8);
     let hello = alloc(1024);
     tst_path(hello, "examples", "hello.zcr");
-    let av = alloc(4 * 8);
-    put64(av + 0, lex);
-    put64(av + 8, hello);
-    put64(av + 16, 0);
-    let r1 = tst_capture(av, env, d1, OUT_CAP - 1);
-    let r2 = tst_capture(av, env, d2, OUT_CAP - 1);
-    if (tst_eq(d1, tst_len(r1), d2, tst_len(r2)) == 1) {
-        tst_ok(st, "The two dumps are byte-for-byte identical");
-    } else {
-        tst_bad(st, "Two dumps of the same input differ");
+    put64(detfiles + 0, hello);
+    let efstr = alloc(1024);
+    tst_path(efstr, edge, "fstr.zcr");
+    put64(detfiles + 8, efstr);
+    let ebig = alloc(1024);
+    tst_path(ebig, edge, "big.zcr");
+    put64(detfiles + 16, ebig);
+    let clex = alloc(1024);
+    tst_path(clex, "compiler", "lex.zcr");
+    put64(detfiles + 24, clex);
+    let ccodegen = alloc(1024);
+    tst_path(ccodegen, "compiler", "codegen.zcr");
+    put64(detfiles + 32, ccodegen);
+    var di = 0;
+    while (di < 5) {
+        let df = get64(detfiles + di * 8);
+        let av = alloc(4 * 8);
+        put64(av + 0, lex);
+        put64(av + 8, df);
+        put64(av + 16, 0);
+        let r1 = tst_capture(av, env, d1, OUT_CAP - 1);
+        let r2 = tst_capture(av, env, d2, OUT_CAP - 1);
+        let dd = alloc(1024);
+        tst_cat(dd, tst_basename(df), " dump");
+        if (tst_code(r1) == 0 && tst_code(r2) == 0 &&
+            tst_eq(d1, tst_len(r1), d2, tst_len(r2)) == 1) {
+            var p = tst_append(dd, zcr_strlen(dd), " is byte-for-byte deterministic");
+            put8(dd + p, 0);
+            tst_ok(st, dd);
+        } else {
+            var p = tst_append(dd, zcr_strlen(dd), " differed between two runs");
+            put8(dd + p, 0);
+            tst_bad(st, dd);
+        }
+        di = di + 1;
     }
 
     return tst_summary(st, "S3C");

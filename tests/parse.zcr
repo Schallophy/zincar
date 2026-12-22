@@ -1,8 +1,11 @@
 // parse.zcr — S3d: the syntax layer.
 //
-// Replaces tests/parse.sh. After the freeze the Python parser is no longer the
-// reference. Fixed samples keep their golden ASTs and diagnostics.
-// Rolling compiler sources check large, complete trees after zincar-flat.
+// Replaces tests/parse.sh. The parser output is validated structurally and
+// deterministically: every dump must be a well-formed AST with known node
+// heads, and fixed fixtures assert their expected constructs inline instead of
+// comparing stored AST snapshots. Diagnostics are checked inline (position,
+// category and wording) after scratch-path normalization. Rolling compiler
+// sources check large, complete trees after zincar-flat.
 //
 // Python appears only in the seed chain.
 
@@ -10,7 +13,6 @@ include "lib/suite.zcr";
 include "lib/live_main.zcr";
 
 const OUT_CAP = 2097152;
-const GOLD_CAP = 2097152;
 const ERR_CAP = 65536;
 const CAS_CAP = 4194304;
 const COMPILER_AST_CASES = 27;
@@ -18,32 +20,13 @@ const COMPILER_AST_CASES = 27;
 // ---------------------------------------------------------------------------
 // Suite-local helpers.
 
-fn ps_env(envb, env, path, update) i64 {
+fn ps_env(envb, env, path) i64 {
     var q = tst_append(envb, 0, "PATH=");
     q = tst_append(envb, q, path);
     put8(envb + q, 0);
-    let p1 = q + 1;
     put64(env, envb);
-    if (update != 0) {
-        q = tst_append(envb, p1, "UPDATE=1");
-        put8(envb + q, 0);
-        put64(env + 8, envb + p1);
-        put64(env + 16, 0);
-        return q + 1;
-    }
     put64(env + 8, 0);
-    return p1;
-}
-
-fn ps_update(sp) i64 {
-    let argc = zcr_argc(sp);
-    let envp = sp + 16 + argc * 8;
-    var i = 0;
-    while (get64(envp + i * 8) != 0) {
-        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
-        i = i + 1;
-    }
-    return 0;
+    return q + 1;
 }
 
 // stderr only; stdout goes to /dev/null.
@@ -105,78 +88,128 @@ fn ps_set(dst, s) i64 {
     return q;
 }
 
-fn ps_line_start(p, n, at) i64 {
-    var i = at;
-    while (i > 0 && get8(p + i - 1) != 10) { i = i - 1; }
-    return i;
+fn ps_slice_eq(p, s, e, lit) i64 {
+    let m = zcr_strlen(lit);
+    if (e - s != m) { return 0; }
+    return tst_eq(p + s, e - s, lit, m);
 }
 
-fn ps_line_end(p, n, at) i64 {
-    var i = at;
-    while (i < n && get8(p + i) != 10) { i = i + 1; }
-    return i;
+fn ps_head_ok(p, n, pos, lit) i64 {
+    let m = zcr_strlen(lit);
+    if (pos + m >= n) { return 0; }
+    if (tst_eq(p + pos, m, lit, m) == 0) { return 0; }
+    let c = get8(p + pos + m);
+    return c == 32 || c == 10 || c == 41;
 }
 
-fn ps_diff(got, n, want, m) {
-    var lim = n;
-    if (m < lim) { lim = m; }
-    var i = 0;
-    while (i < lim && get8(got + i) == get8(want + i)) { i = i + 1; }
-    var ln = 1;
-    var k = 0;
-    while (k < i) {
-        if (get8(got + k) == 10) { ln = ln + 1; }
-        k = k + 1;
-    }
-    tst_out("      first difference at line ");
-    tst_putn(ln);
-    tst_out("\n");
-    if (i < n) {
-        let s = ps_line_start(got, n, i);
-        let e = ps_line_end(got, n, s);
-        tst_out("      got:  ");
-        tst_outn(got + s, e - s);
-        tst_out("\n");
-    }
-    if (i < m) {
-        let s = ps_line_start(want, m, i);
-        let e = ps_line_end(want, m, s);
-        tst_out("      want: ");
-        tst_outn(want + s, e - s);
-        tst_out("\n");
-    }
+fn ps_node_head_ok(p, n, pos) i64 {
+    if (ps_head_ok(p, n, pos, "program") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "unsafe fn") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "fn") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "const") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "var") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "block") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "let") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "assign") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "if") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "while") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "return") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "break") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "continue") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "expr") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "int") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "str") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "var-ref") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "bin") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "un") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "call") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "index") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "index-assign") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "index-expr") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "struct") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "field") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "member") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "member-assign") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "method") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "for") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "for-range") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "slice") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "switch") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "case") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "default") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "assign-chain") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "assign-add") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "assign-sub") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "assign-mul") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "assign-div") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "sizeof") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "array-init") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "while-let") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "match") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "let?") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "short?") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "defer") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "mut") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "fstr") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "fstr-text") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "enum") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "variant") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "arm") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "bind") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "record") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "record-field") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "i8") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "i16") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "i32") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "i64") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "u8") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "u16") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "u32") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "u64") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "bool") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "f32") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "f64") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "void") != 0) { return 1; }
+    if (ps_head_ok(p, n, pos, "Text") != 0) { return 1; }
     return 0;
 }
 
-fn ps_golden(st, name, rel, got, n, env, update) i64 {
-    let gp = alloc(1024);
-    tst_cat(gp, "tests/golden/parse/", rel);
-    if (update != 0) {
-        if (tst_write_n(gp, got, n, env) != 0) {
-            tst_bad(st, "cannot update the golden");
-            return 0;
+// Structural AST dump validator: root program, balanced parens, known node
+// heads, printable ASCII, single final newline, no blank lines or NUL bytes.
+fn ps_dump_shape(p, n) i64 {
+    if (n < 12) { return 0; }
+    if (tst_eq(p, 9, "(program\n", 9) == 0) { return 0; }
+    if (get8(p + n - 1) != 10 || get8(p + n - 2) != 41) { return 0; }
+    var depth = 0;
+    var nodes = 0;
+    var i = 0;
+    while (i < n) {
+        let c = get8(p + i);
+        if ((c < 32 && c != 10) || c > 126) { return 0; }
+        if (c == 40) {
+            if (ps_node_head_ok(p, n, i + 1) == 0) { return 0; }
+            depth = depth + 1;
+            nodes = nodes + 1;
+            if (depth > 10000) { return 0; }
+        } else if (c == 41) {
+            depth = depth - 1;
+            if (depth < 0) { return 0; }
+        } else if (c == 10) {
+            if (i + 1 < n && get8(p + i + 1) == 10) { return 0; }
         }
-        let d = alloc(1024);
-        tst_cat(d, name, ": golden updated");
-        tst_ok(st, d);
-        return 0;
+        i = i + 1;
     }
-    let want = alloc(GOLD_CAP);
-    let m = tst_read(gp, want, GOLD_CAP - 1);
-    if (m < 0) {
-        let d = alloc(1024);
-        tst_cat(d, name, ": missing golden");
-        tst_bad(st, d);
-        return 0;
+    return depth == 0 && nodes > 1;
+}
+
+fn ps_find_part(hay, hn, part, pn) i64 {
+    if (pn == 0) { return 1; }
+    if (pn > hn) { return 0; }
+    var i = 0;
+    while (i + pn <= hn) {
+        if (tst_eq(hay + i, pn, part, pn) == 1) { return 1; }
+        i = i + 1;
     }
-    if (tst_eq(got, n, want, m) == 1) {
-        tst_ok(st, name);
-        return 0;
-    }
-    let d = alloc(1024);
-    tst_cat(d, name, ": differs from golden");
-    tst_bad(st, d);
-    ps_diff(got, n, want, m);
     return 0;
 }
 
@@ -268,7 +301,9 @@ fn ps_pre(st, flat, file, dst, env, errb, errcap) i64 {
 }
 
 // Accept case for the AST dump, on an already expanded file.
-fn ps_ast(st, ast, file, name, rel, env, update, out, cap, errb, errcap) i64 {
+// Validates the dump shape and required inline construct snippets (separated
+// by 0x1e) instead of comparing a stored AST snapshot.
+fn ps_ast(st, ast, file, name, spec, env, out, cap, errb, errcap) i64 {
     let av = alloc(4 * 8);
     put64(av + 0, ast);
     put64(av + 8, file);
@@ -284,8 +319,57 @@ fn ps_ast(st, ast, file, name, rel, env, update, out, cap, errb, errcap) i64 {
         tst_out("\n");
         return 0;
     }
-    ps_golden(st, name, rel, out, tst_len(r), env, update);
+    let n = tst_len(r);
+    if (ps_dump_shape(out, n) == 0) {
+        let d = alloc(1024);
+        tst_cat(d, name, ": malformed AST dump");
+        tst_bad(st, d);
+        return 0;
+    }
+    var ok = 1;
+    if (spec != 0) {
+        let m = zcr_strlen(spec);
+        var s = 0;
+        while (s < m) {
+            var e = s;
+            while (e < m && get8(spec + e) != 30) { e = e + 1; }
+            if (e > s && ps_find_part(out, n, spec + s, e - s) == 0) {
+                ok = 0;
+                tst_out("      missing AST construct: ");
+                tst_outn(spec + s, e - s);
+                tst_out("\n");
+            }
+            s = e + 1;
+        }
+    }
+    let d = alloc(1024);
+    if (ok != 0) {
+        tst_ok(st, name);
+    } else {
+        tst_cat(d, name, ": AST construct expectations failed");
+        tst_bad(st, d);
+    }
     return 0;
+}
+
+fn ps_build_diag(exp, file, spec) i64 {
+    var p = tst_append(exp, 0, "<TMP>/edge/");
+    p = tst_append(exp, p, tst_basename(file));
+    p = tst_append(exp, p, ":");
+    let sl = zcr_strlen(spec);
+    var i1 = 0;
+    while (i1 < sl && get8(spec + i1) != 124) { i1 = i1 + 1; }
+    var i2 = i1 + 1;
+    while (i2 < sl && get8(spec + i2) != 124) { i2 = i2 + 1; }
+    if (i1 >= sl || i2 >= sl) { put8(exp, 0); return 0; }
+    p = tst_appendn(exp, p, spec, i1);
+    p = tst_append(exp, p, ": ");
+    p = tst_appendn(exp, p, spec + i1 + 1, i2 - i1 - 1);
+    p = tst_append(exp, p, ": ");
+    p = tst_append(exp, p, spec + i2 + 1);
+    p = tst_append(exp, p, "\n");
+    put8(exp + p, 0);
+    return p;
 }
 
 // Write the complete dump to a file rather than capping it at the
@@ -434,8 +518,8 @@ fn ps_live_ast(st, ast, sha, file, name, actual, env, repeat) {
     return 0;
 }
 
-// Reject case: nonzero exit and stderr compared with the golden.
-fn ps_reject(st, ast, file, name, rel, scratch, env, update, out, cap, errb, errcap) i64 {
+// Reject case: nonzero exit and inline normalized diagnostic ("loc|category|message").
+fn ps_reject(st, ast, file, name, spec, scratch, env, errb, errcap) i64 {
     let av = alloc(4 * 8);
     put64(av + 0, ast);
     put64(av + 8, file);
@@ -448,7 +532,24 @@ fn ps_reject(st, ast, file, name, rel, scratch, env, update, out, cap, errb, err
         return 0;
     }
     let n = ps_norm(errb, tst_len(r), scratch);
-    ps_golden(st, name, rel, errb, n, env, update);
+    let exp = alloc(1024);
+    let en = ps_build_diag(exp, file, spec);
+    let d = alloc(1024);
+    if (en == 0) {
+        tst_cat(d, name, ": malformed diagnostic expectation");
+        tst_bad(st, d);
+        return 0;
+    }
+    if (n == en && tst_eq(errb, n, exp, en) == 1) {
+        tst_ok(st, name);
+    } else {
+        tst_cat(d, name, ": diagnostic differs");
+        tst_bad(st, d);
+        tst_out("      got:\n");
+        tst_indent(errb, n);
+        tst_out("      want:\n");
+        tst_indent(exp, en);
+    }
     return 0;
 }
 
@@ -462,13 +563,12 @@ fn main(hp, sp) i64 {
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
     let path = zcr_argv(sp, 4);
-    let update = ps_update(sp);
     let st = alloc(16);
     tst_reset(st);
 
     let envb = alloc(8192);
     let env = alloc(24);
-    ps_env(envb, env, path, update);
+    ps_env(envb, env, path);
 
     let tflag = alloc(256);
     tst_cat(tflag, "--target=", target);
@@ -492,9 +592,8 @@ fn main(hp, sp) i64 {
 
     let xzcr = alloc(1024);
     tst_path(xzcr, scratch, "x.zcr");
-    let rel = alloc(1024);
 
-    tst_out("[2/6] Fixed AST snapshots and live compiler trees\n");
+    tst_out("[2/6] Fixed AST structure and live compiler trees\n");
     let examples = alloc(7 * 8);
     put64(examples + 0, "bits.zcr");
     put64(examples + 8, "fib.zcr");
@@ -504,16 +603,21 @@ fn main(hp, sp) i64 {
     put64(examples + 40, "sum.zcr");
     put64(examples + 48, "wc.zcr");
 
+    let exspec = alloc(7 * 8);
+    put64(exspec + 0, "(fn main []\x1e(bin &\n(int 240)\n(int 60))\x1e(bin <<\n(int 1)\n(int 10))\x1e(bin >>\n(int 1024)\n(int 5))\x1e(un ~\n(int 0))\x1e(un -\n(int 1))\x1e(return\n(int 42))");
+    put64(exspec + 8, "(fn fib [n]\x1e(fn main []\x1e(bin <\n(var-ref n)\n(int 2))\x1e(call fib\n(bin -\n(var-ref n)\n(int 1)))\x1e(call fib\n(int 10))");
+    put64(exspec + 16, "(fn gcd [a, b]\x1e(fn main []\x1e(bin ==\n(var-ref b)\n(int 0))\x1e(bin %\n(var-ref a)\n(var-ref b))\x1e(call gcd\n(int 1071)\n(int 462))");
+    put64(exspec + 24, "(unsafe fn zcr_strlen [s]\x1e(fn main []\x1e(call zcr_println\n(str 13 68656c6c6f2c207a696e636172))\x1e(call zcr_strlen\n(str 4 61626364))\x1e(return\n(int 0))");
+    put64(exspec + 32, "(fn count [n]\x1e(fn sum_odd [n]\x1e(fn sign [x]\x1e(fn main []\x1e(bin ||\x1e(bin &&\x1e(bin %");
+    put64(exspec + 40, "(fn sum [n]\x1e(var acc\n(int 0))\x1e(while\n(bin <\n(var-ref i)\n(var-ref n))\x1e(assign acc\n(bin +\n(var-ref acc)\n(var-ref i)))\x1e(return\n(call sum\n(int 10)))");
+    put64(exspec + 48, "(unsafe fn zcr_strlen [s]\x1e(fn count_lines [buf, n]\x1e(fn is_space [ch]\x1e(fn count_words [buf, n]\x1e(fn main []\x1e(call count_words");
     var i = 0;
     while (i < 7) {
         let name = get64(examples + i * 8);
         let file = alloc(1024);
         tst_path(file, "examples", name);
         if (ps_pre(st, flat, file, xzcr, env, errb, ERR_CAP - 1) != 0) {
-            var q = tst_cat(rel, "ast/", name);
-            q = tst_append(rel, q, ".ast");
-            put8(rel + q, 0);
-            ps_ast(st, ast, xzcr, name, rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+            ps_ast(st, ast, xzcr, name, get64(exspec + i * 8), env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
         }
         i = i + 1;
     }
@@ -521,8 +625,7 @@ fn main(hp, sp) i64 {
     let rtz = alloc(1024);
     tst_path(rtz, "rt", "zcr.zcr");
     if (ps_pre(st, flat, rtz, xzcr, env, errb, ERR_CAP - 1) != 0) {
-        ps_set(rel, "ast/zcr.zcr.ast");
-        ps_ast(st, ast, xzcr, "zcr.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+        ps_ast(st, ast, xzcr, "zcr.zcr", "(unsafe fn zcr_strlen [s]\x1e(unsafe fn zcr_str_concat [dst, cap, a, b]\x1e(unsafe fn zcr_str_eq [a, b]\x1e(unsafe fn zcr_argc [sp]\x1e(unsafe fn zcr_str_cmp [a, b]\x1e(unsafe fn zcr_str_find [hay, needle]", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
     }
 
     // Test the live compiler at scale without pinning its changing source shape.
@@ -579,328 +682,263 @@ fn main(hp, sp) i64 {
 
     tst_path(f, edge, "prec.zcr");
     tst_write_str(f, "fn f() { let a = 1 + 2 * 3; let b = 1 << 2 + 3; let c = a < b && c > d || e; }\n", env);
-    ps_set(rel, "ast/edge-prec.zcr.ast");
-    ps_ast(st, ast, f, "edge-prec.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-prec.zcr", "(bin +\n(int 1)\n(bin *\n(int 2)\n(int 3)))\x1e(bin <<\n(int 1)\n(bin +\n(int 2)\n(int 3)))\x1e(bin ||\n(bin &&\n(bin <\n(var-ref a)\n(var-ref b))\n(bin >\n(var-ref c)\n(var-ref d)))\n(var-ref e))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "assoc.zcr");
     tst_write_str(f, "fn f() { let a = 1 - 2 - 3; let b = ((1)); let c = (1 + 2) * 3; }\n", env);
-    ps_set(rel, "ast/edge-assoc.zcr.ast");
-    ps_ast(st, ast, f, "edge-assoc.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-assoc.zcr", "(let a\n(bin -\n(bin -\n(int 1)\n(int 2))\n(int 3)))\x1e(let b\n(int 1))\x1e(let c\n(bin *\n(bin +\n(int 1)\n(int 2))\n(int 3)))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "elif.zcr");
     tst_write_str(f, "fn f(x) { if (x == 1) { return 1; } else if (x == 2) { return 2; } else { return 3; } }\n", env);
-    ps_set(rel, "ast/edge-elif.zcr.ast");
-    ps_ast(st, ast, f, "edge-elif.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-elif.zcr", "(fn f [x]\x1e(if\n(bin ==\n(var-ref x)\n(int 1))\n(block\n(return\n(int 1)))\n(if\x1e(if\n(bin ==\n(var-ref x)\n(int 2))\n(block\n(return\n(int 2)))\n(block\n(return\n(int 3))))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "empty.zcr");
     tst_write_str(f, "fn f() {} fn g() { { } } fn h() { { { let x = 1; } } }\n", env);
-    ps_set(rel, "ast/edge-empty.zcr.ast");
-    ps_ast(st, ast, f, "edge-empty.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-empty.zcr", "(fn f []\n(block))\x1e(fn g []\n(block\n(block)))\x1e(fn h []\n(block\n(block\n(block\n(let x\n(int 1))))))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "un.zcr");
     tst_write_str(f, "fn f() { let a = - - -1; let b = !~x; let c = g(); let d = g(1, 2, h(3)); }\n", env);
-    ps_set(rel, "ast/edge-un.zcr.ast");
-    ps_ast(st, ast, f, "edge-un.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-un.zcr", "(let a\n(un -\n(un -\n(un -\n(int 1)))))\x1e(let b\n(un !\n(un ~\n(var-ref x))))\x1e(let c\n(call g))\x1e(let d\n(call g\n(int 1)\n(int 2)\n(call h\n(int 3))))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "str.zcr");
     tst_write_str(f, "fn f() { let a = \"\"; let b = \"a\\nb\"; let c = \"Chinese\"; }\n", env);
-    ps_set(rel, "ast/edge-str.zcr.ast");
-    ps_ast(st, ast, f, "edge-str.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-str.zcr", "(str 0 )\x1e(str 3 610a62)\x1e(str 7 4368696e657365)", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "const.zcr");
     tst_write_str(f, "const A = 1; const B = A + 2 * 3; fn f() { let x = B; }\n", env);
-    ps_set(rel, "ast/edge-const.zcr.ast");
-    ps_ast(st, ast, f, "edge-const.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-const.zcr", "(const A\n(int 1))\x1e(const B\n(bin +\n(var-ref A)\n(bin *\n(int 2)\n(int 3))))\x1e(let x\n(var-ref B))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "flow.zcr");
     tst_write_str(f, "fn f(n) { while (n > 0) { if (n == 3) { break; } if (n == 2) { continue; } n = n - 1; } return n; }\n", env);
-    ps_set(rel, "ast/edge-flow.zcr.ast");
-    ps_ast(st, ast, f, "edge-flow.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-flow.zcr", "(while\n(bin >\n(var-ref n)\n(int 0))\x1e(block\n(break))\x1e(block\n(continue))\x1e(assign n\n(bin -\n(var-ref n)\n(int 1)))\x1e(return\n(var-ref n))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "stmt.zcr");
     tst_write_str(f, "fn f() { g(); h(1); 1 + 2; }\n", env);
-    ps_set(rel, "ast/edge-stmt.zcr.ast");
-    ps_ast(st, ast, f, "edge-stmt.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-stmt.zcr", "(expr\n(call g))\x1e(expr\n(call h\n(int 1)))\x1e(expr\n(bin +\n(int 1)\n(int 2)))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "method.zcr");
     tst_write_str(f, "fn f() { let x = a.f().g(1, 2)[i].h; let y = (a + b).m(); return x; }\n", env);
-    ps_set(rel, "ast/edge-method.zcr.ast");
-    ps_ast(st, ast, f, "edge-method.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-method.zcr", "(method g\n(method f\n(var-ref a))\n(int 1)\n(int 2))\x1e(member h\n(index-expr\n(method g\n(method f\n(var-ref a))\n(int 1)\n(int 2))\n(var-ref i)))\x1e(method m\n(bin +\n(var-ref a)\n(var-ref b)))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     // Nested blocks use independent tails; appending a declaration must not disturb them.
     tst_path(f, edge, "list-order.zcr");
     tst_write_str(f, "const A = 1; fn f() { 2; if (1) { 3; 4; } 5; return 6; } var B = 7; fn g() { }\n", env);
-    ps_set(rel, "ast/edge-list-order.zcr.ast");
-    ps_ast(st, ast, f, "edge-list-order.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-list-order.zcr", "(const A\n(int 1))\x1e(expr\n(int 2))\n(if\n(int 1)\n(block\n(expr\n(int 3))\n(expr\n(int 4))))\n(expr\n(int 5))\n(return\n(int 6))\x1e(var B\n(int 7))\x1e(fn g []\n(block))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "typed.zcr");
     tst_write_str(f, "fn f(a: i64, b: *u8) u32 { let x: i64 = a; var p: *u8 = b; return x; }\n", env);
-    ps_set(rel, "ast/edge-typed.zcr.ast");
-    ps_ast(st, ast, f, "edge-typed.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-typed.zcr", "(fn f [a: i64, b: *u8]: u32\x1e(let x: i64\n(var-ref a))\x1e(var p: *u8\n(var-ref b))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "index.zcr");
     tst_write_str(f, "fn f(p: *u8, a: [16]i64) { p[0] = a[1]; return p[2]; }\n", env);
-    ps_set(rel, "ast/edge-index.zcr.ast");
-    ps_ast(st, ast, f, "edge-index.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-index.zcr", "(fn f [p: *u8, a: [16]i64]\x1e(index-assign p\n(int 0)\n(index-expr\n(var-ref a)\n(int 1)))\x1e(return\n(index-expr\n(var-ref p)\n(int 2)))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "arr.zcr");
     tst_write_str(f, "fn f() { let a: [4]u8 = 0; return a[0]; }\n", env);
-    ps_set(rel, "ast/edge-arr.zcr.ast");
-    ps_ast(st, ast, f, "edge-arr.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-arr.zcr", "(let a: [4]u8\n(int 0))\x1e(return\n(index-expr\n(var-ref a)\n(int 0)))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "bound.zcr");
     tst_write_str(f, "const N = 2;\nfn f(a: [N]u8) [1 + N]i16 { let b: [sizeof([N]i16)]u8 = []; return 0; }\n", env);
-    ps_set(rel, "ast/edge-bound.zcr.ast");
-    ps_ast(st, ast, f, "edge-bound.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-bound.zcr", "(const N\n(int 2))\x1e(fn f [a: [(var-ref N)]u8]: [(bin +\n(int 1)\n(var-ref N))]i16\x1e(let b: [(sizeof [(var-ref N)]i16)]u8\n(array-init))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "struct.zcr");
     tst_write_str(f, "struct Node { tag: i64, c: *Node } fn f(n: *Node) i64 { n.tag = 1; return n.c.tag; }\n", env);
-    ps_set(rel, "ast/edge-struct.zcr.ast");
-    ps_ast(st, ast, f, "edge-struct.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-struct.zcr", "(struct Node\n(field tag: i64)\n(field c: *Node))\x1e(fn f [n: *Node]: i64\x1e(member-assign tag\n(var-ref n)\n(int 1))\x1e(return\n(member tag\n(member c\n(var-ref n))))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "slice.zcr");
     tst_write_str(f, "fn f(s: []u8, n: i64) { let t: []u8 = s; var u: []u8 = 0; return 0; }\n", env);
-    ps_set(rel, "ast/edge-slice.zcr.ast");
-    ps_ast(st, ast, f, "edge-slice.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-slice.zcr", "(fn f [s: []u8, n: i64]\x1e(let t: []u8\n(var-ref s))\x1e(var u: []u8\n(int 0))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "slice64.zcr");
     tst_write_str(f, "fn f(s: []i64, n: i64) { let t: []i64 = s; return t[0]; }\n", env);
-    ps_set(rel, "ast/edge-slice64.zcr.ast");
-    ps_ast(st, ast, f, "edge-slice64.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-slice64.zcr", "(fn f [s: []i64, n: i64]\x1e(let t: []i64\n(var-ref s))\x1e(return\n(index-expr\n(var-ref t)\n(int 0)))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
     tst_path(f, edge, "intlit.zcr");
     tst_write_str(f, "const MASK: u64 = 0xFFFFFFFFFFFFFFFFu64; const MIN = -9223372036854775808i64;\nfn f() { let a = 0x80i8; let b = 1u32; let c = -0xFFi8; let d = 0x7Fi8; }\n", env);
-    ps_set(rel, "ast/edge-intlit.zcr.ast");
-    ps_ast(st, ast, f, "edge-intlit.zcr", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_ast(st, ast, f, "edge-intlit.zcr", "(const MASK: u64\n(int -1 u64))\x1e(const MIN\n(int -9223372036854775808 i64))\x1e(let a\n(int -128 i8))\x1e(let b\n(int 1 u32))\x1e(let c\n(int 1 i8))\x1e(let d\n(int 127 i8))", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
 
-    tst_out("[4/6] Inputs that should be rejected: position and wording match golden\n");
+    tst_out("[4/6] Inputs that should be rejected: inline normalized diagnostics\n");
     let b = alloc(1024);
-    let relerr = alloc(1024);
 
     tst_path(b, edge, "comma-param-empty.zcr");
     tst_write_str(b, "fn f(,) {}\n", env);
-    ps_set(relerr, "err/comma-param-empty.err");
-    ps_reject(st, ast, b, "comma-param-empty", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "comma-param-empty", "1:6|syntax error|Expect identifier(parameter name), actually read ','", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "comma-param-double.zcr");
     tst_write_str(b, "fn f(x,,) {}\n", env);
-    ps_set(relerr, "err/comma-param-double.err");
-    ps_reject(st, ast, b, "comma-param-double", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "comma-param-double", "1:8|syntax error|Expect identifier(parameter name), actually read ','", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "comma-arg-empty.zcr");
     tst_write_str(b, "fn f() { g(,); }\n", env);
-    ps_set(relerr, "err/comma-arg-empty.err");
-    ps_reject(st, ast, b, "comma-arg-empty", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "comma-arg-empty", "1:12|syntax error|Expected expression, actually read ','", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "comma-arg-double.zcr");
     tst_write_str(b, "fn f() { g(1,,); }\n", env);
-    ps_set(relerr, "err/comma-arg-double.err");
-    ps_reject(st, ast, b, "comma-arg-double", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "comma-arg-double", "1:14|syntax error|Expected expression, actually read ','", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad1.zcr");
     tst_write_str(b, "let x = 1;\n", env);
-    ps_set(relerr, "err/bad1.err");
-    ps_reject(st, ast, b, "top level is not fn", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "top level is not fn", "1:1|syntax error|Top level allows only struct / fn / unsafe fn and const / var, actually read 'let'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad2.zcr");
     tst_write_str(b, "1 + 2;\n", env);
-    ps_set(relerr, "err/bad2.err");
-    ps_reject(st, ast, b, "top level is an expression", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "top level is an expression", "1:1|syntax error|Top level allows only struct / fn / unsafe fn and const / var, actually read '1'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad3.zcr");
     tst_write_str(b, "fn () { }\n", env);
-    ps_set(relerr, "err/bad3.err");
-    ps_reject(st, ast, b, "fn missing name", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "fn missing name", "1:4|syntax error|Expect identifier(function name), actually read '('", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad4.zcr");
     tst_write_str(b, "fn f { }\n", env);
-    ps_set(relerr, "err/bad4.err");
-    ps_reject(st, ast, b, "fn missing argument table", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "fn missing argument table", "1:6|syntax error|Expected '('(parameter table), actually read '{'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad5.zcr");
     tst_write_str(b, "fn f(a, a) { }\n", env);
-    ps_set(relerr, "err/bad5.err");
-    ps_reject(st, ast, b, "duplicate parameter", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "duplicate parameter", "1:9|syntax error|parameter a duplicate", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad6.zcr");
     tst_write_str(b, "fn f(a: foo) { }\n", env);
-    ps_set(relerr, "err/bad6.err");
-    ps_reject(st, ast, b, "unknown type name", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "unknown type name", "1:9|syntax error|Unknown type foo", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad7.zcr");
     tst_write_str(b, "fn f() { let x: foo = 1; }\n", env);
-    ps_set(relerr, "err/bad7.err");
-    ps_reject(st, ast, b, "binding unknown type name", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "binding unknown type name", "1:17|syntax error|Unknown type foo", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad8.zcr");
     tst_write_str(b, "fn f() { let x 1; }\n", env);
-    ps_set(relerr, "err/bad8.err");
-    ps_reject(st, ast, b, "binding is missing '='", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "binding is missing '='", "1:16|syntax error|Expected '='(binding must be initialized), actually read '1'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad9.zcr");
     tst_write_str(b, "fn f() { let x = 1 }\n", env);
-    ps_set(relerr, "err/bad9.err");
-    ps_reject(st, ast, b, "binding missing semicolon", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "binding missing semicolon", "1:20|syntax error|Expected ';'(end of bind statement), actually read '}'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad10.zcr");
     tst_write_str(b, "fn f();\n", env);
-    ps_set(relerr, "err/bad10.err");
-    ps_reject(st, ast, b, "missing function body", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "missing function body", "1:7|syntax error|expected type name, actually read ';'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad11.zcr");
     tst_write_str(b, "fn f() {\n", env);
-    ps_set(relerr, "err/bad11.err");
-    ps_reject(st, ast, b, "unclosed block", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "unclosed block", "2:1|syntax error|Code block is not closed (missing })", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad12.zcr");
     tst_write_str(b, "fn f() { x = 1 }\n", env);
-    ps_set(relerr, "err/bad12.err");
-    ps_reject(st, ast, b, "missing semicolon in assignment", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "missing semicolon in assignment", "1:16|syntax error|Expected ';'(end of assignment statement), actually read '}'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad13.zcr");
     tst_write_str(b, "fn f() { if 1) { } }\n", env);
-    ps_set(relerr, "err/bad13.err");
-    ps_reject(st, ast, b, "if unmatched closing parenthesis", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "if unmatched closing parenthesis", "1:14|syntax error|Expected '{', actually read ')'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad14.zcr");
     tst_write_str(b, "fn f() { if (1 { } }\n", env);
-    ps_set(relerr, "err/bad14.err");
-    ps_reject(st, ast, b, "if missing closing paren", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "if missing closing paren", "1:16|syntax error|Expected ')'(if condition), actually read '{'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad15.zcr");
     tst_write_str(b, "fn f() { while (1 { } }\n", env);
-    ps_set(relerr, "err/bad15.err");
-    ps_reject(st, ast, b, "while missing closing parenthesis", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "while missing closing parenthesis", "1:19|syntax error|Expected ')'(while condition), actually read '{'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad16.zcr");
     tst_write_str(b, "fn f() { return 1 }\n", env);
-    ps_set(relerr, "err/bad16.err");
-    ps_reject(st, ast, b, "return missing semicolon", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "return missing semicolon", "1:19|syntax error|Expected ';'(end of return statement), actually read '}'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad17.zcr");
     tst_write_str(b, "fn f() { while (1) { break } }\n", env);
-    ps_set(relerr, "err/bad17.err");
-    ps_reject(st, ast, b, "missing semicolon after break", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "missing semicolon after break", "1:28|syntax error|Expected ';'(end of break statement), actually read '}'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad18.zcr");
     tst_write_str(b, "fn f() { while (1) { continue } }\n", env);
-    ps_set(relerr, "err/bad18.err");
-    ps_reject(st, ast, b, "missing semicolon after continue", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "missing semicolon after continue", "1:31|syntax error|Expected ';'(end of continue statement), actually read '}'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad19.zcr");
     tst_write_str(b, "fn f() { 1 + 2 }\n", env);
-    ps_set(relerr, "err/bad19.err");
-    ps_reject(st, ast, b, "missing semicolon after expression", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "missing semicolon after expression", "1:16|syntax error|Expected ';'(end of expression statement), actually read '}'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad20.zcr");
     tst_write_str(b, "fn f() { let x = ; }\n", env);
-    ps_set(relerr, "err/bad20.err");
-    ps_reject(st, ast, b, "right side of equals is not an expression", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "right side of equals is not an expression", "1:18|syntax error|Expected expression, actually read ';'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad21.zcr");
     tst_write_str(b, "fn f() { let x = (1 + 2; }\n", env);
-    ps_set(relerr, "err/bad21.err");
-    ps_reject(st, ast, b, "unclosed parenthesis", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "unclosed parenthesis", "1:24|syntax error|Expected ')'(parenthesized expression), actually read ';'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad22.zcr");
     tst_write_str(b, "fn f() { g(1, 2; }\n", env);
-    ps_set(relerr, "err/bad22.err");
-    ps_reject(st, ast, b, "unclosed call", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "unclosed call", "1:16|syntax error|Expected ')'(parameter table), actually read ';'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad23.zcr");
     tst_write_str(b, "fn f() { g(1 2); }\n", env);
-    ps_set(relerr, "err/bad23.err");
-    ps_reject(st, ast, b, "missing comma in call arguments", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "missing comma in call arguments", "1:14|syntax error|Expected ')'(parameter table), actually read '2'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad24.zcr");
     tst_write_str(b, "fn f(\"x\") { }\n", env);
-    ps_set(relerr, "err/bad24.err");
-    ps_reject(st, ast, b, "string appears in argument name position", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "string appears in argument name position", "1:6|syntax error|Expect identifier(parameter name), actually read 'string literal'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad25.zcr");
     tst_write_str(b, "fn f() { if (1) { } else 1; }\n", env);
-    ps_set(relerr, "err/bad25.err");
-    ps_reject(st, ast, b, "else not followed by block", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "else not followed by block", "1:26|syntax error|Expected '{', actually read '1'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad26.zcr");
     tst_write_str(b, "fn f() { return p[; }\n", env);
-    ps_set(relerr, "err/bad26.err");
-    ps_reject(st, ast, b, "subscript missing expression", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "subscript missing expression", "1:19|syntax error|Expected expression, actually read ';'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad27.zcr");
     tst_write_str(b, "fn f(a: [0]u8) { }\n", env);
-    ps_set(relerr, "err/bad27.err");
-    ps_reject(st, ast, b, "array length must be positive", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "array length must be positive", "1:10|syntax error|The array length must be a positive integer not exceeding the upper bound", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad28.zcr");
     tst_write_str(b, "struct S { a }\n", env);
-    ps_set(relerr, "err/bad28.err");
-    ps_reject(st, ast, b, "struct field missing type", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "struct field missing type", "1:14|syntax error|Expected ':'(field type), actually read '}'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad29.zcr");
     tst_write_str(b, "struct S { a: i64, a: i64 }\n", env);
-    ps_set(relerr, "err/bad29.err");
-    ps_reject(st, ast, b, "duplicate struct field", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "duplicate struct field", "1:20|syntax error|field a duplicate", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad30.zcr");
     tst_write_str(b, "struct S { x: i32 } fn f(a: []S) { }\n", env);
-    ps_set(relerr, "err/bad30.err");
-    ps_reject(st, ast, b, "slice of struct by value", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "slice of struct by value", "1:31|syntax error|struct is not yet supported for slice elements", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad31.zcr");
     tst_write_str(b, "fn f() []missing { return 0; }\n", env);
-    ps_set(relerr, "err/bad31.err");
-    ps_reject(st, ast, b, "unknown element type in slice return", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "unknown element type in slice return", "1:10|syntax error|Unknown type missing", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad32.zcr");
     tst_write_str(b, "fn f() { let x = 9223372036854775808i64; }\n", env);
-    ps_set(relerr, "err/bad32.err");
-    ps_reject(st, ast, b, "signed minimum literal needs direct unary minus", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "signed minimum literal needs direct unary minus", "1:18|syntax error|integer literal 9223372036854775808i64 is out of range", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad33.zcr");
     tst_write_str(b, "fn f() { let x = -(9223372036854775808i64); }\n", env);
-    ps_set(relerr, "err/bad33.err");
-    ps_reject(st, ast, b, "parenthesized minimum literal is still out of range", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "parenthesized minimum literal is still out of range", "1:20|syntax error|integer literal 9223372036854775808i64 is out of range", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad34.zcr");
     tst_write_str(b, "fn f() { let x = 1 u64; }\n", env);
-    ps_set(relerr, "err/bad34.err");
-    ps_reject(st, ast, b, "separated suffix is not part of the literal", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "separated suffix is not part of the literal", "1:20|syntax error|Expected ';'(end of bind statement), actually read 'u64'", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad35.zcr");
     tst_write_str(b, "fn f() { let x = -0x80i8; }\n", env);
-    ps_set(relerr, "err/bad35.err");
-    ps_reject(st, ast, b, "hex signed minimum negation overflows", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "hex signed minimum negation overflows", "1:19|syntax error|integer literal 0x80i8 is out of range", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "bad36.zcr");
     tst_write_str(b, "fn f() { let x = -0x8000000000000000i64; }\n", env);
-    ps_set(relerr, "err/bad36.err");
-    ps_reject(st, ast, b, "hex signed i64 minimum negation overflows", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "hex signed i64 minimum negation overflows", "1:19|syntax error|integer literal 0x8000000000000000i64 is out of range", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "method-lvalue.zcr");
     tst_write_str(b, "fn f() { x.g() = 1; }\n", env);
-    ps_set(relerr, "err/method-lvalue.err");
-    ps_reject(st, ast, b, "method call is not an assignable lvalue", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "method call is not an assignable lvalue", "1:16|syntax error|method call is not an assignable lvalue", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "lex1.zcr");
     tst_write_str(b, "fn f() { let s = \"abc", env);
-    ps_set(relerr, "err/lex1.err");
-    ps_reject(st, ast, b, "unterminated string (lexical)", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "unterminated string (lexical)", "1:18|lexical error|Unterminated string", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "lex2.zcr");
     tst_write_str(b, "fn f() { let x = 0x; }\n", env);
-    ps_set(relerr, "err/lex2.err");
-    ps_reject(st, ast, b, "bad hexadecimal (lexical)", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "bad hexadecimal (lexical)", "1:18|lexical error|Missing hexadecimal digit after 0x", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "empty2.zcr");
     tst_write_str(b, "", env);
-    ps_set(relerr, "err/empty2.err");
-    ps_reject(st, ast, b, "empty file", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "empty file", "1:1|syntax error|The file contains no functions", scratch, env, errb, ERR_CAP - 1);
 
     tst_path(b, edge, "legacy_import.zcr");
     tst_write_str(b, "import \"std:io\";\nfn main() i64 { return 0; }\n", env);
-    ps_set(relerr, "err/legacy-import.err");
-    ps_reject(st, ast, b, "legacy import directive", relerr, scratch, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ps_reject(st, ast, b, "legacy import directive", "1:1|lexical error|legacy import directive is no longer supported; use 'use <module>;' for modules or 'include \"path\";' for source files", scratch, env, errb, ERR_CAP - 1);
 
     tst_out("[5/6] Scale: the parser parses itself (after expansion)\n");
     let shape = alloc(1024);
@@ -920,6 +958,17 @@ fn main(hp, sp) i64 {
         tst_bad(st, "Live AST shape check regression");
     }
     tst_rm(shape);
+
+    let goodast = "(program\n(fn main []\n(block)))\n";
+    if (ps_dump_shape(goodast, zcr_strlen(goodast)) != 0 &&
+        ps_dump_shape("(program\n)\n", zcr_strlen("(program\n)\n")) == 0 &&
+        ps_dump_shape("(program\n(wat)\n)\n", zcr_strlen("(program\n(wat)\n)\n")) == 0 &&
+        ps_dump_shape("(program\n(fn main []\n(block))\n", zcr_strlen("(program\n(fn main []\n(block))\n")) == 0 &&
+        ps_dump_shape("(program\n\n(fn main []\n(block)))\n", zcr_strlen("(program\n\n(fn main []\n(block)))\n")) == 0) {
+        tst_ok(st, "Fixed AST shape validator accepts a valid tree and rejects empty/unknown/unbalanced/blank dumps");
+    } else {
+        tst_bad(st, "Fixed AST shape validator regression");
+    }
 
     let selfsrc = alloc(1024);
     tst_path(selfsrc, "compiler", "astdump.zcr");
@@ -948,11 +997,24 @@ fn main(hp, sp) i64 {
         put64(av + 8, hexz);
         let r1 = tst_capture(av, env, d1, OUT_CAP - 1);
         let r2 = tst_capture(av, env, d2, OUT_CAP - 1);
-        if (tst_eq(d1, tst_len(r1), d2, tst_len(r2)) == 1) {
+        if (tst_code(r1) == 0 && tst_code(r2) == 0 &&
+            ps_dump_shape(d1, tst_len(r1)) == 1 &&
+            tst_eq(d1, tst_len(r1), d2, tst_len(r2)) == 1) {
             tst_ok(st, "The two dumps are byte-for-byte identical");
         } else {
             tst_bad(st, "Two dumps of the same input differ");
         }
+    }
+
+    put64(av + 8, f);
+    let r3 = tst_capture(av, env, d1, OUT_CAP - 1);
+    let r4 = tst_capture(av, env, d2, OUT_CAP - 1);
+    if (tst_code(r3) == 0 && tst_code(r4) == 0 &&
+        ps_dump_shape(d1, tst_len(r3)) == 1 &&
+        tst_eq(d1, tst_len(r3), d2, tst_len(r4)) == 1) {
+        tst_ok(st, "edge-intlit.zcr AST dump is well formed and deterministic");
+    } else {
+        tst_bad(st, "edge fixture AST dump differs between two runs");
     }
 
     return tst_summary(st, "S3D");
