@@ -892,140 +892,126 @@ return 0;
 
 // Synthesize zcr.fmt_i64(p0 = buffer[24], p1 = value) -> start offset.
 // The digits are written right-aligned at buffer[start..24].
-fn fstr_ensure_i64(g)i64{
+fn fstr_ensure_i64_head(g){
 let f=fstr_helper_new(g,"zcr.fmt_i64",11,2);
 if(!f){return 0;}
-let sf=GF(g);
-let st=get64(g+16);
-let sl=get64(g+24);
-let sline=get64(g+176);
+let sf=GF(g);let st=get64(g+16);let sl=get64(g+24);let sline=get64(g+176);
 fstr_helper_begin(g,f);
-put64(g+16,0);
-put64(g+24,1);
-put64(g+176,1);
-let dst=vnew(g,2,0);
-let val=vnew(g,2,1);
-let i=new_tmp(g);
-emit_const(g,i,24);
-let neg=new_tmp(g);
-emit_const(g,neg,0);
-let m=new_tmp(g);
-emit_copy(g,m,val);
-let lneg=new_lab(g);
-let lloop=new_lab(g);
-emit_br(g,own_bin(g,11,vnew(g,1,m),vnew(g,0,0)),lneg,lloop);
-emit_label(g,lneg);
-emit_const(g,neg,1);
-emit_jump(g,lloop);
-emit_label(g,lloop);
+put64(g+16,0);put64(g+24,1);put64(g+176,1);
+let dst=vnew(g,2,0);let val=vnew(g,2,1);
+let ctx=alloc(48);
+put64(ctx,sf);put64(ctx+8,st);put64(ctx+16,sl);put64(ctx+24,sline);
+put64(ctx+32,dst);put64(ctx+40,val);
+return ctx;
+}
+fn fstr_ensure_i64_loop_body(g,i,neg,m,dst,lloop,ldone){
 let lbody=new_lab(g);
-let ldone=new_lab(g);
 emit_br(g,own_bin(g,16,vnew(g,1,m),vnew(g,0,0)),lbody,ldone);
 emit_label(g,lbody);
-let d=new_tmp(g);
-emit_binop(g,d,5,vnew(g,1,m),vnew(g,0,10));
-let lfix=new_lab(g);
-let lput=new_lab(g);
+let d=new_tmp(g);emit_binop(g,d,5,vnew(g,1,m),vnew(g,0,10));
+let lfix=new_lab(g);let lput=new_lab(g);
 emit_br(g,own_bin(g,11,vnew(g,1,d),vnew(g,0,0)),lfix,lput);
-emit_label(g,lfix);
-emit_binop(g,d,2,vnew(g,0,0),vnew(g,1,d));
-emit_label(g,lput);
+emit_label(g,lfix);emit_binop(g,d,2,vnew(g,0,0),vnew(g,1,d));emit_label(g,lput);
 emit_binop(g,i,2,vnew(g,1,i),vnew(g,0,1));
-let ch=new_tmp(g);
-emit_binop(g,ch,1,vnew(g,0,48),vnew(g,1,d));
+let ch=new_tmp(g);emit_binop(g,ch,1,vnew(g,0,48),vnew(g,1,d));
 emit_store(g,own_bin(g,1,dst,vnew(g,1,i)),0,vnew(g,1,ch),1);
-emit_binop(g,m,4,vnew(g,1,m),vnew(g,0,10));
-emit_jump(g,lloop);
+emit_binop(g,m,4,vnew(g,1,m),vnew(g,0,10));emit_jump(g,lloop);
+return 0;
+}
+fn fstr_ensure_i64_body(g,ctx){
+let sf=get64(ctx);let st=get64(ctx+8);let sl=get64(ctx+16);let sline=get64(ctx+24);
+let dst=get64(ctx+32);let val=get64(ctx+40);
+let i=new_tmp(g);emit_const(g,i,24);
+let neg=new_tmp(g);emit_const(g,neg,0);
+let m=new_tmp(g);emit_copy(g,m,val);
+let lneg=new_lab(g);let lloop=new_lab(g);
+emit_br(g,own_bin(g,11,vnew(g,1,m),vnew(g,0,0)),lneg,lloop);
+emit_label(g,lneg);emit_const(g,neg,1);emit_jump(g,lloop);
+emit_label(g,lloop);
+let ldone=new_lab(g);
+fstr_ensure_i64_loop_body(g,i,neg,m,dst,lloop,ldone);
 emit_label(g,ldone);
-let lzero=new_lab(g);
-let lsign=new_lab(g);
+let lzero=new_lab(g);let lsign=new_lab(g);
 emit_br(g,own_bin(g,15,vnew(g,1,i),vnew(g,0,24)),lzero,lsign);
-emit_label(g,lzero);
-emit_const(g,i,23);
-emit_store(g,own_bin(g,1,dst,vnew(g,1,i)),0,vnew(g,0,48),1);
-emit_jump(g,lsign);
+emit_label(g,lzero);emit_const(g,i,23);
+emit_store(g,own_bin(g,1,dst,vnew(g,1,i)),0,vnew(g,0,48),1);emit_jump(g,lsign);
 emit_label(g,lsign);
-let lminus=new_lab(g);
-let lret=new_lab(g);
+let lminus=new_lab(g);let lret=new_lab(g);
 emit_br(g,own_bin(g,16,vnew(g,1,neg),vnew(g,0,0)),lminus,lret);
-emit_label(g,lminus);
-emit_binop(g,i,2,vnew(g,1,i),vnew(g,0,1));
-emit_store(g,own_bin(g,1,dst,vnew(g,1,i)),0,vnew(g,0,45),1);
-emit_jump(g,lret);
-emit_label(g,lret);
-emit_ret(g,vnew(g,1,i));
-put64(g+8,sf);
-put64(g+16,st);
-put64(g+24,sl);
-put64(g+176,sline);
+emit_label(g,lminus);emit_binop(g,i,2,vnew(g,1,i),vnew(g,0,1));
+emit_store(g,own_bin(g,1,dst,vnew(g,1,i)),0,vnew(g,0,45),1);emit_jump(g,lret);
+emit_label(g,lret);emit_ret(g,vnew(g,1,i));
+put64(g+8,sf);put64(g+16,st);put64(g+24,sl);put64(g+176,sline);
+return 0;
+}
+fn fstr_ensure_i64(g)i64{
+let ctx=fstr_ensure_i64_head(g);
+if(!ctx){return 0;}
+fstr_ensure_i64_body(g,ctx);
 return 0;
 }
 
 // Synthesize zcr.fmt_u64(p0 = buffer[24], p1 = value) -> start offset.
-fn fstr_ensure_u64(g)i64{
+fn fstr_ensure_u64_head(g){
 let f=fstr_helper_new(g,"zcr.fmt_u64",11,2);
 if(!f){return 0;}
-let sf=GF(g);
-let st=get64(g+16);
-let sl=get64(g+24);
-let sline=get64(g+176);
+let sf=GF(g);let st=get64(g+16);let sl=get64(g+24);let sline=get64(g+176);
 fstr_helper_begin(g,f);
-put64(g+16,0);
-put64(g+24,1);
-put64(g+176,1);
-let dst=vnew(g,2,0);
-let val=vnew(g,2,1);
-let i=new_tmp(g);
-emit_const(g,i,24);
-let m=new_tmp(g);
-emit_copy(g,m,val);
-let lloop=new_lab(g);
-let lbody=new_lab(g);
-let ldone=new_lab(g);
-emit_label(g,lloop);
+put64(g+16,0);put64(g+24,1);put64(g+176,1);
+let dst=vnew(g,2,0);let val=vnew(g,2,1);
+let ctx=alloc(48);
+put64(ctx,sf);put64(ctx+8,st);put64(ctx+16,sl);put64(ctx+24,sline);
+put64(ctx+32,dst);put64(ctx+40,val);
+return ctx;
+}
+fn fstr_ensure_u64_body(g,ctx){
+let sf=get64(ctx);let st=get64(ctx+8);let sl=get64(ctx+16);let sline=get64(ctx+24);
+let dst=get64(ctx+32);let val=get64(ctx+40);
+let i=new_tmp(g);emit_const(g,i,24);
+let m=new_tmp(g);emit_copy(g,m,val);
+let lloop=new_lab(g);emit_label(g,lloop);
+let lbody=new_lab(g);let ldone=new_lab(g);
 emit_br(g,own_bin(g,16,vnew(g,1,m),vnew(g,0,0)),lbody,ldone);
 emit_label(g,lbody);
-let d=new_tmp(g);
-emit_binop(g,d,IR_U64_UREM,vnew(g,1,m),vnew(g,0,10));
+let d=new_tmp(g);emit_binop(g,d,IR_U64_UREM,vnew(g,1,m),vnew(g,0,10));
 emit_binop(g,i,2,vnew(g,1,i),vnew(g,0,1));
-let ch=new_tmp(g);
-emit_binop(g,ch,1,vnew(g,0,48),vnew(g,1,d));
+let ch=new_tmp(g);emit_binop(g,ch,1,vnew(g,0,48),vnew(g,1,d));
 emit_store(g,own_bin(g,1,dst,vnew(g,1,i)),0,vnew(g,1,ch),1);
 emit_binop(g,m,IR_U64_UDIV,vnew(g,1,m),vnew(g,0,10));
 emit_jump(g,lloop);
 emit_label(g,ldone);
-let lzero=new_lab(g);
-let lret=new_lab(g);
+let lzero=new_lab(g);let lret=new_lab(g);
 emit_br(g,own_bin(g,15,vnew(g,1,i),vnew(g,0,24)),lzero,lret);
-emit_label(g,lzero);
-emit_const(g,i,23);
+emit_label(g,lzero);emit_const(g,i,23);
 emit_store(g,own_bin(g,1,dst,vnew(g,1,i)),0,vnew(g,0,48),1);
-emit_label(g,lret);
-emit_ret(g,vnew(g,1,i));
-put64(g+8,sf);
-put64(g+16,st);
-put64(g+24,sl);
-put64(g+176,sline);
+emit_label(g,lret);emit_ret(g,vnew(g,1,i));
+put64(g+8,sf);put64(g+16,st);put64(g+24,sl);put64(g+176,sline);
+return 0;
+}
+fn fstr_ensure_u64(g)i64{
+let ctx=fstr_ensure_u64_head(g);
+if(!ctx){return 0;}
+fstr_ensure_u64_body(g,ctx);
 return 0;
 }
 
 // Synthesize zcr.fmt_bool(p0 = buffer, p1 = value) -> byte count.
-fn fstr_ensure_bool(g)i64{
+fn fstr_ensure_bool_head(g){
 let f=fstr_helper_new(g,"zcr.fmt_bool",12,2);
 if(!f){return 0;}
-let sf=GF(g);
-let st=get64(g+16);
-let sl=get64(g+24);
-let sline=get64(g+176);
+let sf=GF(g);let st=get64(g+16);let sl=get64(g+24);let sline=get64(g+176);
 fstr_helper_begin(g,f);
-put64(g+16,0);
-put64(g+24,1);
-put64(g+176,1);
-let dst=vnew(g,2,0);
-let val=vnew(g,2,1);
-let ly=new_lab(g);
-let ln=new_lab(g);
-let le=new_lab(g);
+put64(g+16,0);put64(g+24,1);put64(g+176,1);
+let dst=vnew(g,2,0);let val=vnew(g,2,1);
+let ctx=alloc(48);
+put64(ctx,sf);put64(ctx+8,st);put64(ctx+16,sl);put64(ctx+24,sline);
+put64(ctx+32,dst);put64(ctx+40,val);
+return ctx;
+}
+fn fstr_ensure_bool_body(g,ctx){
+let sf=get64(ctx);let st=get64(ctx+8);let sl=get64(ctx+16);let sline=get64(ctx+24);
+let dst=get64(ctx+32);let val=get64(ctx+40);
+let ly=new_lab(g);let ln=new_lab(g);let le=new_lab(g);
 emit_br(g,own_bin(g,16,val,vnew(g,0,0)),ly,ln);
 emit_label(g,ly);
 emit_store(g,dst,0,vnew(g,0,116),1);
@@ -1044,10 +1030,13 @@ emit_store(g,dst,4,vnew(g,0,101),1);
 emit_const(g,n,5);
 emit_label(g,le);
 emit_ret(g,vnew(g,1,n));
-put64(g+8,sf);
-put64(g+16,st);
-put64(g+24,sl);
-put64(g+176,sline);
+put64(g+8,sf);put64(g+16,st);put64(g+24,sl);put64(g+176,sline);
+return 0;
+}
+fn fstr_ensure_bool(g)i64{
+let ctx=fstr_ensure_bool_head(g);
+if(!ctx){return 0;}
+fstr_ensure_bool_body(g,ctx);
 return 0;
 }
 
@@ -1134,34 +1123,13 @@ emit_label(g,cont);
 emit_binop(g,off,1,vnew(g,1,off),n);
 return 0;
 }
-
-fn fstr_owner_append(g,fstr,ptr,res,text)i64{
-let line=n_line(fstr);
-let st=alloc(48);
-fstr_eval(g,fstr,st);
-let count=get64(st+40);
-var lens=0;
-if(count>0){lens=vbump(g,count*8);}
-let total=new_tmp(g);
-emit_const(g,total,0);
-let scratch=new_tmp(g);
-emit_alloca(g,scratch,25);
-let buf=vnew(g,1,scratch);
-let done=new_lab(g);
-let failed=new_lab(g);
-var invalid=0;
-if(text!=0){invalid=new_lab(g);}
-
-// Format once for validation and lengths. Literal and str segments are
-// validated independently; numeric, bool and float output is ASCII.
-var c=n_child(fstr);
-var idx=0;
+fn fstr_owner_prepare(g,fstr,st,lens,buf,text,invalid)i64{
+var c=n_child(fstr);var idx=0;
 while(c!=0){
 if(n_kind(c)==AST_FSTRING_TEXT){
 let n=n_extra(c);
 if(text!=0&&n>0&&fstr_text_ascii(c)==0){
-let t=new_tmp(g);
-emit_global(g,t,intern(g,n_blob(c),n));
+let t=new_tmp(g);emit_global(g,t,intern(g,n_blob(c),n));
 text_validate(g,vnew(g,1,t),vnew(g,0,n),invalid);
 }
 }else{
@@ -1174,10 +1142,10 @@ idx=idx+1;
 }
 c=n_sib(c);
 }
-
-// Accumulate the exact total after validation; overflow/ceiling is -34.
-c=n_child(fstr);
-idx=0;
+return 0;
+}
+fn fstr_owner_measure(g,fstr,lens,total,failed)i64{
+var c=n_child(fstr);var idx=0;
 while(c!=0){
 if(n_kind(c)==AST_FSTRING_TEXT){
 let n=n_extra(c);
@@ -1188,28 +1156,18 @@ idx=idx+1;
 }
 c=n_sib(c);
 }
-let cur=owner_load(g,ptr,1);
-let rem=own_bin(g,2,vnew(g,0,OWN_BYTE_MAX),vnew(g,1,total));
-sc_guard(g,cur,13,rem,failed);
-let need=own_bin(g,1,cur,vnew(g,1,total));
-let cont=new_lab(g);
-let zero_total=own_bin(g,15,vnew(g,1,total),vnew(g,0,0));
-emit_br(g,zero_total,done,cont);
-emit_label(g,cont);
-owner_reserve(g,ptr,need,res,done);
-
-// Commit directly into the reserved owner; no later operation can fail.
+return 0;
+}
+fn fstr_owner_commit(g,fstr,st,lens,ptr,buf,res,done)i64{
 let dbase=owner_load(g,ptr,0);
 let off=new_tmp(g);
 emit_copy(g,off,owner_load(g,ptr,1));
-c=n_child(fstr);
-idx=0;
+var c=n_child(fstr);var idx=0;
 while(c!=0){
 if(n_kind(c)==AST_FSTRING_TEXT){
 let n=n_extra(c);
 if(n>0){
-let t=new_tmp(g);
-emit_global(g,t,intern(g,n_blob(c),n));
+let t=new_tmp(g);emit_global(g,t,intern(g,n_blob(c),n));
 fstr_owner_copy(g,dbase,off,vnew(g,1,t),vnew(g,0,n),done);
 }
 }else{
@@ -1225,6 +1183,39 @@ c=n_sib(c);
 owner_store(g,ptr,1,vnew(g,1,off));
 emit_const(g,res,0);
 emit_jump(g,done);
+return 0;
+}
+fn fstr_owner_reserve_total(g,ptr,total,res,done)i64{
+let cur=owner_load(g,ptr,1);
+let rem=own_bin(g,2,vnew(g,0,OWN_BYTE_MAX),vnew(g,1,total));
+let failed=new_lab(g);
+sc_guard(g,cur,13,rem,failed);
+let need=own_bin(g,1,cur,vnew(g,1,total));
+let cont=new_lab(g);
+let zero_total=own_bin(g,15,vnew(g,1,total),vnew(g,0,0));
+emit_br(g,zero_total,done,cont);
+emit_label(g,cont);
+owner_reserve(g,ptr,need,res,done);
+emit_label(g,failed);
+emit_const(g,res,-34);
+return 0;
+}
+fn fstr_owner_append(g,fstr,ptr,res,text)i64{
+let st=alloc(48);
+fstr_eval(g,fstr,st);
+let count=get64(st+40);
+var lens=0;
+if(count>0){lens=vbump(g,count*8);}
+let total=new_tmp(g);emit_const(g,total,0);
+let scratch=new_tmp(g);emit_alloca(g,scratch,25);
+let buf=vnew(g,1,scratch);
+let done=new_lab(g);let failed=new_lab(g);
+var invalid=0;
+if(text!=0){invalid=new_lab(g);}
+fstr_owner_prepare(g,fstr,st,lens,buf,text,invalid);
+fstr_owner_measure(g,fstr,lens,total,failed);
+fstr_owner_reserve_total(g,ptr,total,res,done);
+fstr_owner_commit(g,fstr,st,lens,ptr,buf,res,done);
 if(invalid!=0){
 emit_label(g,invalid);
 emit_const(g,res,-84);
