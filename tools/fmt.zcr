@@ -453,24 +453,24 @@ unsafe fn first_component_frozen(p, plen) i64 {
     return 0;
 }
 
-unsafe fn is_frozen_path(path) i64 {
+unsafe fn is_frozen_lexical(path) i64 {
     let plen = slen(path);
     if (streq(path, "bootstrap.lock") != 0) {
         return 1;
     }
     let abs = sys_mem_alloc(4096);
     if (abs <= 0) {
-        return 0;
+        return 1;
     }
     let alen = normalize_abs(path, abs, 4096);
     if (alen < 0) {
         sys_mem_free(abs, 4096);
-        return first_component_frozen(path, plen);
+        return 1;
     }
     let probe = sys_mem_alloc(4096);
     if (probe <= 0) {
         sys_mem_free(abs, 4096);
-        return first_component_frozen(path, plen);
+        return 1;
     }
     var root = -1;
     var cut = alen;
@@ -513,6 +513,95 @@ unsafe fn is_frozen_path(path) i64 {
         return first_component_frozen(path, plen);
     }
     return 0;
+}
+
+// Return 1 only for a known, non-symlink directory entry. Unknown types fail
+// closed: stat follows symlinks and cannot safely distinguish them.
+unsafe fn safe_leaf(name, nlen) i64 {
+    let fd = sys_open_dir(".");
+    if (fd < 0) { return 0; }
+    let buf = sys_mem_alloc(65536);
+    if (buf <= 0) { sys_close(fd); return 0; }
+    var safe = 0;
+    var done = 0;
+    while (done == 0) {
+        let n = sys_getdents(fd, buf, 65536);
+        if (n == -4) { continue; }
+        if (n <= 0) { break; }
+        var off = 0;
+        while (off + 3 <= n) {
+            let nl = get8(buf + off);
+            let next = off + 3 + nl;
+            if (next > n) { done = 1; break; }
+            if (bytes_equal(buf + off + 2, nl, name, nlen) != 0) {
+                let kind = get8(buf + off + 1);
+                if (kind != 0 && kind != 10) { safe = 1; }
+                done = 1;
+                break;
+            }
+            off = next;
+        }
+    }
+    sys_mem_free(buf, 65536);
+    sys_close(fd);
+    return safe;
+}
+
+// Resolve existing parent directories physically before applying the frozen
+// tree guard. This prevents aliases such as link-to-seed/file.zcr bypassing
+// the lexical check. The formatter is single-threaded; always restore cwd
+// before returning. A failure to resolve is a refusal, not permission.
+unsafe fn is_frozen_path(path) i64 {
+    if (is_frozen_lexical(path) != 0) { return 1; }
+    let saved = sys_mem_alloc(4096);
+    let parent = sys_mem_alloc(4096);
+    let physical = sys_mem_alloc(4096);
+    if (saved <= 0 || parent <= 0 || physical <= 0) {
+        if (saved > 0) { sys_mem_free(saved, 4096); }
+        if (parent > 0) { sys_mem_free(parent, 4096); }
+        if (physical > 0) { sys_mem_free(physical, 4096); }
+        return 1;
+    }
+    var refused = 1;
+    let n = slen(path);
+    if (n > 0 && n < 4000 && sys_getcwd(saved, 4096) == 0) {
+        var split = n;
+        while (split > 0 && get8(path + split - 1) != 47) {
+            split = split - 1;
+        }
+        if (split == 0) {
+            put8(parent, 46);
+            put8(parent + 1, 0);
+        } else {
+            zcr_memcpy(parent, path, split);
+            put8(parent + split, 0);
+        }
+        let leaf = path + split;
+        let ln = n - split;
+        // Directory paths including a trailing slash are resolved as a whole.
+        if (sys_chdir(path) == 0) {
+            if (sys_getcwd(physical, 4096) == 0) {
+                refused = is_frozen_lexical(physical);
+            }
+            if (sys_chdir(saved) != 0) { refused = 1; }
+        } else if (ln > 0 && sys_chdir(parent) == 0) {
+            if (sys_getcwd(physical, 4096) == 0 &&
+                safe_leaf(leaf, ln) != 0) {
+                let pn = slen(physical);
+                if (pn + ln + 2 < 4096) {
+                    put8(physical + pn, 47);
+                    zcr_memcpy(physical + pn + 1, leaf, ln);
+                    put8(physical + pn + 1 + ln, 0);
+                    refused = is_frozen_lexical(physical);
+                }
+            }
+            if (sys_chdir(saved) != 0) { refused = 1; }
+        }
+    }
+    sys_mem_free(saved, 4096);
+    sys_mem_free(parent, 4096);
+    sys_mem_free(physical, 4096);
+    return refused;
 }
 
 // ---------------------------------------------------------------------------
@@ -558,7 +647,8 @@ unsafe fn walk_dir(dir, targets, dirbuf, statbuf, err) i64 {
             if (nextoff > n) {
                 break;
             }
-            if (nl > 0 && get8(namep) != 46) {
+            let kind = get8(dirbuf + off + 1);
+            if (nl > 0 && get8(namep) != 46 && (kind == 4 || kind == 8)) {
                 if (build_child(child, 4096, dir, namep, nl) >= 0) {
                     if (is_frozen_path(child) == 0) {
                         if (sys_stat(child, statbuf) >= 0) {

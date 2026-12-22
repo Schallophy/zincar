@@ -69,6 +69,12 @@ The formatter never formats the frozen bootstrap inputs: `seed/`, `seed0/`,
   recognised by its `bootstrap.lock`.
 - Relative paths outside a recognised checkout are also checked by their
   first lexical component.
+- Existing parent directories are resolved to their physical location before
+  the guard is applied, so a directory symlink cannot hide a frozen subtree.
+  Explicit symlink files and entries whose type cannot be established are
+  refused; recursive walks skip symlinks and unknown entry types. Path checks
+  fail closed when resolution fails. As with ordinary path-based file tools,
+  do not mutate directory paths concurrently with a formatter run.
 
 ## Style rules
 

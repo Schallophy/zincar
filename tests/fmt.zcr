@@ -995,6 +995,38 @@ fn main(hp, sp) i64 {
         fon == zcr_strlen("fn ok() {}\n") &&
         tst_eq(get64(ctx + 40), fon, "fn ok() {}\n", zcr_strlen("fn ok() {}\n")) == 1);
 
+    // A symlinked parent and a symlinked leaf must not reach frozen files.
+    let alias = malloc_path(fake, "alias");
+    let linkfile = malloc_path(fake, "linked.zcr");
+    let through = malloc_path(alias, "x.zcr");
+    let lav = alloc(5 * 8);
+    put64(lav + 0, "/bin/ln");
+    put64(lav + 8, "-s");
+    put64(lav + 16, fseed);
+    put64(lav + 24, alias);
+    put64(lav + 32, 0);
+    let link1 = tst_run_quiet(lav, env);
+    put64(lav + 16, fsfile);
+    put64(lav + 24, linkfile);
+    let link2 = tst_run_quiet(lav, env);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, through);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "symlinked parent cannot bypass frozen guard",
+        link1 == 0 && tst_code(r) == 2);
+    put64(av + 16, linkfile);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "symlinked leaf is refused",
+        link2 == 0 && tst_code(r) == 2);
+    put64(av + 16, fake);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let fsn2 = tst_read(fsfile, get64(ctx + 32), BUF - 1);
+    fm_ok(st, "recursive walk skips symlinks and preserves frozen target",
+        tst_code(r) == 0 && fsn2 == zcr_strlen("fn s(){}\n") &&
+        tst_eq(get64(ctx + 32), fsn2, "fn s(){}\n", fsn2) == 1);
+
     tst_out("[7/7] corpus idempotence and token preservation\n");
     fm_corpus_one(st, ctx, "compiler/owned_file.zcr");
     fm_corpus_one(st, ctx, "compiler/propagate.zcr");
