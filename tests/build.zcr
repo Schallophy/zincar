@@ -205,37 +205,6 @@ fn bz_find_empty(dir, pattern, env, buf, cap) i64 {
     return tst_len(r) == 0;
 }
 
-// Copy /tmp/<new basename> to out (NUL-terminated) for the first entry name in
-// after that is not in before.
-fn bz_new_line(before, bn, after, an, out) i64 {
-    var i = 0;
-    while (i < an) {
-        var e = i;
-        while (e < an && get8(after + e) != 10) { e = e + 1; }
-        let len = e - i;
-        if (len > 0) {
-            var found = 0;
-            var j = 0;
-            while (j < bn) {
-                var je = j;
-                while (je < bn && get8(before + je) != 10) { je = je + 1; }
-                if (je - j == len && tst_eq(before + j, je - j, after + i, len) != 0) {
-                    found = 1;
-                }
-                j = je + 1;
-            }
-            if (found == 0 && len < 507) {
-                zcr_memcpy(out, "/tmp/", 5);
-                zcr_memcpy(out + 5, after + i, len);
-                put8(out + 5 + len, 0);
-                return len + 5;
-            }
-        }
-        i = e + 1;
-    }
-    return 0;
-}
-
 fn bz_make_fake_tools(dir, env) i64 {
     let rc = sys_mkdir(dir, 511);
     if (rc != 0 && rc != 0 - 17) { return 1; }
@@ -949,7 +918,8 @@ fn main(hp, sp) i64 {
     }
 
     // Kill a real runner mid-run; the next `zincar test` must sweep the stale dir.
-    let kill_before_n = bz_tmp_list(env, obuf2, CAP - 1);
+    // Launch the actual runner directly so its PID is known and no launcher
+    // bootstrap or unrelated scratch directory can race the observation.
     let test_child = zcr_fork();
     if (test_child == 0) {
         let dn = sys_open("/dev/null", 1);
@@ -958,44 +928,38 @@ fn main(hp, sp) i64 {
             sys_dup2(dn, 2);
             if (dn != 1 && dn != 2) { sys_close(dn); }
         }
-        let cav = alloc(6 * 8);
-        put64(cav + 0, build);
-        put64(cav + 8, "test");
-        put64(cav + 16, "ir");
-        put64(cav + 24, "-j");
-        put64(cav + 32, "1");
-        put64(cav + 40, 0);
-        sys_execve(build, cav, env);
+        let cav = alloc(9 * 8);
+        put64(cav + 0, ".build/runner");
+        put64(cav + 8, ".");
+        put64(cav + 16, tools);
+        put64(cav + 24, target);
+        put64(cav + 32, path);
+        put64(cav + 40, py);
+        put64(cav + 48, "1");
+        put64(cav + 56, "ir");
+        put64(cav + 64, 0);
+        sys_execve(".build/runner", cav, env);
         sys_exit(127);
     }
     let killed_path = alloc(512);
+    var kp = tst_append(killed_path, 0, "/tmp/zcr-run-");
+    kp = tst_append_dec(killed_path, kp, test_child);
+    put8(killed_path + kp, 0);
     var kill_found = 0;
     var polls = 0;
-    while (polls < 500 && kill_found == 0) {
-        let poll_n = bz_tmp_list(env, obuf, CAP - 1);
-        if (poll_n >= 0 &&
-            bz_new_line(obuf2, kill_before_n, obuf, poll_n, killed_path) > 0) {
-            kill_found = 1;
-        } else {
-            unsafe { sys_sleep_ms(10); }
-            polls = polls + 1;
+    while (test_child > 0 && polls < 5000 && kill_found == 0) {
+        if (sys_access(killed_path, 0) == 0) {
+            if (bz_kill(test_child, env) == 0) { kill_found = 1; }
+            break;
         }
+        unsafe { sys_sleep_ms(1); }
+        polls = polls + 1;
     }
-    var killed_pid = 0;
-    if (kill_found != 0) {
-        var kp = zcr_strlen("/tmp/zcr-run-");
-        while (get8(killed_path + kp) >= 48 && get8(killed_path + kp) <= 57) {
-            killed_pid = killed_pid * 10 + (get8(killed_path + kp) - 48);
-            kp = kp + 1;
-        }
-        if (killed_pid > 0) { bz_kill(killed_pid, env); }
-    } else {
-        bz_kill(test_child, env);
-    }
+    if (test_child > 0 && kill_found == 0) { bz_kill(test_child, env); }
     let wst = alloc(8);
     put64(wst, 0);
-    sys_wait4(test_child, wst, 0, 0);
-    if (kill_found != 0 && killed_pid > 0 && sys_access(killed_path, 0) == 0) {
+    if (test_child > 0) { sys_wait4(test_child, wst, 0, 0); }
+    if (kill_found != 0 && test_child > 0 && sys_access(killed_path, 0) == 0) {
         tst_ok(st, "killing a runner mid-run leaves its scratch directory stale");
     } else {
         tst_bad(st, "could not leave a stale runner scratch directory");
