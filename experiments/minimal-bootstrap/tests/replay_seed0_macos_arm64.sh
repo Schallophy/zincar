@@ -46,7 +46,7 @@ replay() (
     check image0.pre b8d57d4d564250cf0d0684591f8e2360f9a43ef2e178fd7ca6183ab873af21e5
     sign image0.pre image0
     native ./hex1 "$seed/arm64-darwin.hex1" seed0.raw
-    check seed0.raw 71808738931ef5c29e48cb421ded77a9586ef18e7c658c4d952cef27d8d7162a
+    check seed0.raw ec179683e6bc30fa8948972d4fc21f9b79196e90dbd45bd99a3b768ae8af1e36
     native ./image0 seed0.raw seed0.pre
     sign seed0.pre seed0
 
@@ -66,12 +66,12 @@ replay() (
 
     # Close the source-to-seed proof in the opposite direction. Check
     # both source-derived function offsets and the identical runtime.
-    frame A "$seed/seed0.zcr" "$seed/main.zcr" > seed-source
+    frame A "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$seed/main.zcr" > seed-source
     native ./compiler1 < seed-source > seed0-rebuilt.raw
     cmp seed0.raw seed0-rebuilt.raw
     native ./compiler2 < seed-source > seed0-rebuilt.raw
     cmp seed0.raw seed0-rebuilt.raw
-    frame D "$seed/seed0.zcr" "$seed/main.zcr" > seed-map-source
+    frame D "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$seed/main.zcr" > seed-map-source
     native ./compiler2 < seed-map-source > seed0-map.tsv
     awk '/^# region / && $3 != 0 { print $3 "\t" $4 }' "$seed/arm64-darwin.hex1" > seed0-comment-map.tsv
     cmp seed0-map.tsv seed0-comment-map.tsv

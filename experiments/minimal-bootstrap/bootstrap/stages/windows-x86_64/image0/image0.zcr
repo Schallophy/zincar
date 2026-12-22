@@ -157,13 +157,18 @@ pub unsafe fn build() i64 {
         c = bootstrap_io::read_byte()
     }
     if c != -1 { return 2 }
-    let n = bootstrap_io::buffer_size()
+    return emit(0, bootstrap_io::buffer_size())
+}
+
+pub unsafe fn emit(start: i64, n: i64) i64 {
+    let used: i64 = bootstrap_io::buffer_size()
+    if start < 0 || start > used || n > used - start { return 1 }
     // PE section offsets, file lengths and SizeOfImage are 32-bit fields.
     if n <= 0 || n > 4294967295 - TEXT_RVA - SECTION_ALIGN { return 1 }
     let raw = align(n, FILE_ALIGN)
     let image = TEXT_RVA + align(n, SECTION_ALIGN)
     if header(n, raw, image) < 0 || imports() < 0 { return 2 }
-    if bootstrap_io::flush_range(0, n) < 0 { return 2 }
+    if bootstrap_io::flush_range(start, n) < 0 { return 2 }
     if zeros(raw - n) < 0 { return 2 }
     return 0
 }

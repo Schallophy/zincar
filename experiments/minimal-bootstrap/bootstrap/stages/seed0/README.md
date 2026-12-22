@@ -1,18 +1,26 @@
 # Restricted portable seed compiler
 
-The native Darwin AArch64 seed is literal instruction bytes in
-`arm64-darwin.hex1` (41,340 bytes decoded). It is not a frozen copy of
-the full compiler. The portable restricted frontend in `seed0.zcr` and
-`main.zcr` is its readable source; the target-specific instruction
-emission and checked native I/O block are at the backend boundary.
-No historical compiler binary is necessary for the native cold replay.
+The restricted frontend in seed0.zcr is common to both native seeds.
+It uses checked input-derived token and declaration storage and supports
+modern scalar declarations, named modules, public imports, scoped locals,
+calls, integer operations and control flow. Unsupported syntax fails
+before publishing output. The frontend does not manipulate raw addresses.
 
-The token and declaration registries use input-derived, checked storage.
-The seed supports modern typed scalar declarations, named modules and
-explicit public imports, locals, scoped blocks, function calls, integer
-operations and control flow needed to build the actual shared compiler.
-Unsupported syntax fails before output is written. It is deliberately
-not an independent implementation of the entire Zincar language.
+Each seed contains only the selected instruction backend. The Darwin
+AArch64 image is built from backend_a64.zcr, seed0.zcr, and main.zcr
+(43,004 decoded bytes). Windows x64 uses the shared x86 scalar backend
+backend_x86.zcr, the Windows adapter platform_windows.zcr, the same
+frontend, image0.zcr, and main_windows.zcr (67,584-byte PE32+ image).
+The Windows seed bundles the same source-based image writer, eliminating
+a separate frozen packaging tool. Its ZCRW input compiles framed sources
+directly into PE; ZCRP followed by raw text bytes packages the next
+compiler's already-emitted body. Intel x86-64 can reuse the same scalar
+backend with a different platform adapter.
+
+The literal hex files are restricted compiler seeds only, not frozen
+production compilers. Function offsets in their comments are verified
+from the source-generated audit map; PE annotations are file offsets
+and include separately identified headers, imports, entry and data.
 
 ## Replay and audit
 
@@ -20,31 +28,30 @@ On Apple Silicon:
 
     sh experiments/minimal-bootstrap/tests/replay_seed0_macos_arm64.sh
 
-The test starts twice from the native hex0 literal, decodes hex1, builds
-image0 and the restricted seed, builds the actual shared compiler source,
-then rebuilds that source twice. It also recompiles the seed source
-with the resulting compiler and compares every instruction byte against
-the literal seed. The only platform trust boundary is the ordinary
-macOS system code-signing tool for the executable images.
+On native Windows x64:
+
+    pwsh -File experiments/minimal-bootstrap/tests/replay_seed0_windows_x64.ps1
+
+Each script starts twice from its native literal hex0 root, decodes its
+seed, compiles the actual shared scalar compiler and rebuilds it, then
+reproduces the seed from the current source. The Windows route needs no
+separate image0 predecessor: the seed contains the ordinary PE writer.
+The macOS trust boundary includes ordinary system code signing.
+These tests are intended to verify native generation; cross-output
+consistency alone does not establish native execution.
 
 On Linux x86-64:
 
     sh experiments/minimal-bootstrap/tests/replay.sh
 
-The independent Linux root rebuilds the ARM64 seed from the same
-portable source with three generations of the scalar compiler and
-compares every byte with the literal seed, including the shared runtime.
-The ARM64 function map comes from the scalar compiler's explicit ZCRD
-review transport and is compared with the names/offsets in the hex
-comments. This map is not an input to code generation. Each region
-starts at the indicated raw image offset; words are little-endian.
-The source and map make instruction review tractable without storing
-a second executable or a redundant large disassembly. Reproducibility
-is evidence of consistency, not a proof of freedom from malicious
-compiler behavior.
+The independent Linux root reconstructs both seeds from the same shared
+frontend with independent generations of the scalar compiler. It
+compares the entire output, region maps and runtime helper, and verifies
+the full Linux production compiler and assembler fixed points.
+Reproducibility is evidence of consistency, not a proof of freedom
+from malicious compiler behavior.
 
-The cold replay also builds the shared source adapters as native
-programs and compiles the exact live production compiler and assembler
-sources. It verifies byte-identical native production generations and
-runs the standard samples. No old production anchor is used for this
-experiment; the default installation path remains unchanged.
+The Darwin and Windows cold replay scripts also build the shared source
+adapters and live production compiler and assembler, verify three
+production generations, and run ordinary sample programs. The experimental
+paths do not replace the default installation path.
