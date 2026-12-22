@@ -18,6 +18,7 @@ const H_I64_TYPE = 103;
 const H_CUR_FID = 104;
 const H_CUR_RET = 105;
 const H_LOOP_UPDATE = 106;
+const H_SOURCE_HANDOFF = 107;
 
 fn types_init(ctx: i64) {
     mem_w64(ctx + H_S_I8 * 8, ar_from_lit(ctx, "i8"));
@@ -140,21 +141,14 @@ fn zincar_type(ctx: i64, t: i64) i64 {
         }
         let inner = zincar_type(ctx, pt);
         if (inner == 0) { return 0; }
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "*");
-        buf_add_handle(ctx, mut b, inner);
-        return buf_finish(ctx, mut b);
+        return fmt1_h(ctx, "*", inner, "");
     }
     if (k == TK_ARRAY) {
         if ((ty_flags(ctx, t) & TF_ARRAY_INCOMPLETE) != 0) { return 0; }
         let elem = zincar_type(ctx, ty_elem(ctx, t));
         if (elem == 0) { return 0; }
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "[");
-        buf_add_i64(ctx, mut b, ty_n(ctx, t));
-        buf_add(ctx, mut b, "]");
-        buf_add_handle(ctx, mut b, elem);
-        return buf_finish(ctx, mut b);
+        let prefix = fmt1_h(ctx, "[", fmt_i64_h(ctx, ty_n(ctx, t)), "]");
+        return fmt2_h(ctx, "", prefix, "", elem, "");
     }
     if (k == TK_RECORD) {
         let rid = ty_ref(ctx, t);
@@ -162,10 +156,7 @@ fn zincar_type(ctx: i64, t: i64) i64 {
         let names = mem_r64(ctx + H_REC_NAMES * 8);
         let nm = mem_r64(names + rid * 8);
         if (nm == 0) { return 0; }
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "self::");
-        buf_add_handle(ctx, mut b, nm);
-        return buf_finish(ctx, mut b);
+        return fmt1_h(ctx, "self::", nm, "");
     }
     return 0;
 }
@@ -185,43 +176,25 @@ fn ptr_pointee_float(ctx: i64, t: i64) i64 {
 
 fn check_value_type(ctx: i64, t: i64, file: i64, line: i64, col: i64, what: str) i64 {
     let k = ty_kind(ctx, t);
+    let what_h = ar_from_lit(ctx, what);
     if (k == TK_VOID) {
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "void is not a ");
-        buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
-        let m = buf_finish(ctx, mut b);
-        err_h(ctx, file, line, col, m);
+        err_h(ctx, file, line, col, fmt1_h(ctx, "void is not a ", what_h, ""));
         return 0;
     }
     if (k == TK_COMPLEX) {
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "complex ");
-        buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
-        buf_add(ctx, mut b, " is not supported");
-        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        err_h(ctx, file, line, col, fmt1_h(ctx, "complex ", what_h, " is not supported"));
         return 0;
     }
     let fk = float_kind(ctx, t);
     if (fk == 3) {
-        let sp = ty_spell(ctx, t);
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "floating-point type '");
-        buf_add_handle(ctx, mut b, sp);
-        buf_add(ctx, mut b, "' is not supported (only C float and double are supported)");
-        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        err_h(ctx, file, line, col,
+            fmt1_h(ctx, "floating-point type '", ty_spell(ctx, t),
+                   "' is not supported (only C float and double are supported)"));
         return 0;
     }
-    if (fk == 1 || fk == 2) {
-        err_lit(ctx, file, line, col,
-                "scalar floating-point translation is not yet implemented in the Zincar translator");
-        return 0;
-    }
+    if (fk == 1 || fk == 2) { return 1; }
     if (k == TK_FUNC) {
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "function-pointer ");
-        buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
-        buf_add(ctx, mut b, " is not supported");
-        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        err_h(ctx, file, line, col, fmt1_h(ctx, "function-pointer ", what_h, " is not supported"));
         return 0;
     }
     if (k == TK_INT || k == TK_ENUM) {
@@ -277,11 +250,7 @@ fn check_value_type(ctx: i64, t: i64, file: i64, line: i64, col: i64, what: str)
             }
             return 1;
         }
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "unsupported ");
-        buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
-        buf_add(ctx, mut b, " type: array");
-        err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+        err_h(ctx, file, line, col, fmt1_h(ctx, "unsupported ", what_h, " type: array"));
         return 0;
     }
     if (k == TK_RECORD) {
@@ -292,13 +261,26 @@ fn check_value_type(ctx: i64, t: i64, file: i64, line: i64, col: i64, what: str)
         }
         return 1;
     }
-    var b = buf_new(ctx);
-    buf_add(ctx, mut b, "unsupported ");
-    buf_add_handle(ctx, mut b, ar_from_lit(ctx, what));
-    buf_add(ctx, mut b, " type: ");
-    buf_add_handle(ctx, mut b, ty_spell(ctx, t));
-    err_h(ctx, file, line, col, buf_finish(ctx, mut b));
+    err_h(ctx, file, line, col, fmt2_h(ctx, "unsupported ", what_h, " type: ", ty_spell(ctx, t), ""));
     return 0;
+}
+
+fn layout_offset_msg(ctx: i64, name: i64, fname: i64, coff: i64, zoff: i64) i64 {
+    let out = owned_bytes();
+    if (bytes_append(out,
+            f"struct '{ar_str(name)}' cannot be mapped: field '{ar_str(fname)}' has C offset {coff} but Zincar offset {zoff}") != 0) {
+        return ar_fail(ctx);
+    }
+    return ar_from_view(ctx, bytes_view(out));
+}
+
+fn layout_size_msg(ctx: i64, name: i64, csize: i64, zsize: i64) i64 {
+    let out = owned_bytes();
+    if (bytes_append(out,
+            f"struct '{ar_str(name)}' cannot be mapped: C sizeof is {csize} but Zincar struct size is {zsize}") != 0) {
+        return ar_fail(ctx);
+    }
+    return ar_from_view(ctx, bytes_view(out));
 }
 
 // Validate a record's C layout against the layout Zincar produces:
@@ -310,29 +292,17 @@ fn validate_layout(ctx: i64, rid: i64) i64 {
     let name = rd_name(ctx, rid);
     let rflags = rd_flags(ctx, rid);
     if ((rflags & RDF_COMPLETE) == 0) {
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "struct '");
-        buf_add_handle(ctx, mut b, name);
-        buf_add(ctx, mut b, "' cannot be mapped: record has no definition");
-        err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+        err_h(ctx, fl, ll, cc, fmt1_h(ctx, "struct '", name, "' cannot be mapped: record has no definition"));
         return 0;
     }
     if ((rflags & RDF_UNION) != 0) {
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "struct '");
-        buf_add_handle(ctx, mut b, name);
-        buf_add(ctx, mut b, "' cannot be mapped: union layout is not supported");
-        err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+        err_h(ctx, fl, ll, cc, fmt1_h(ctx, "struct '", name, "' cannot be mapped: union layout is not supported"));
         return 0;
     }
     let fstart = rd_fstart(ctx, rid);
     let fcount = rd_fcount(ctx, rid);
     if (fcount == 0) {
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "struct '");
-        buf_add_handle(ctx, mut b, name);
-        buf_add(ctx, mut b, "' cannot be mapped: empty struct is not supported");
-        err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+        err_h(ctx, fl, ll, cc, fmt1_h(ctx, "struct '", name, "' cannot be mapped: empty struct is not supported"));
         return 0;
     }
     var cur = 0;
@@ -342,53 +312,31 @@ fn validate_layout(ctx: i64, rid: i64) i64 {
         let ft = fd_type(ctx, fid);
         let fname = fd_name(ctx, fid);
         if ((fd_flags(ctx, fid) & FDF_BITFIELD) != 0) {
-            var b = buf_new(ctx);
-            buf_add(ctx, mut b, "struct '");
-            buf_add_handle(ctx, mut b, name);
-            buf_add(ctx, mut b, "' cannot be mapped: bitfield field '");
-            buf_add_handle(ctx, mut b, fname);
-            buf_add(ctx, mut b, "' is not supported");
-            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            err_h(ctx, fl, ll, cc,
+                fmt2_h(ctx, "struct '", name, "' cannot be mapped: bitfield field '", fname, "' is not supported"));
             return 0;
         }
         if (ty_is_volatile(ctx, ft) != 0) {
-            var b = buf_new(ctx);
-            buf_add(ctx, mut b, "struct '");
-            buf_add_handle(ctx, mut b, name);
-            buf_add(ctx, mut b, "' cannot be mapped: volatile field '");
-            buf_add_handle(ctx, mut b, fname);
-            buf_add(ctx, mut b, "' is not supported");
-            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            err_h(ctx, fl, ll, cc,
+                fmt2_h(ctx, "struct '", name, "' cannot be mapped: volatile field '", fname, "' is not supported"));
             return 0;
         }
         if (float_kind(ctx, ft) != 0) {
-            var b = buf_new(ctx);
-            buf_add(ctx, mut b, "struct '");
-            buf_add_handle(ctx, mut b, name);
-            buf_add(ctx, mut b, "' cannot be mapped: floating-point field '");
-            buf_add_handle(ctx, mut b, fname);
-            buf_add(ctx, mut b, "' is not supported by Zincar");
-            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            err_h(ctx, fl, ll, cc,
+                fmt2_h(ctx, "struct '", name, "' cannot be mapped: floating-point field '", fname,
+                       "' is not supported by Zincar"));
             return 0;
         }
         if (ty_is_array(ctx, ft) != 0) {
-            var b = buf_new(ctx);
-            buf_add(ctx, mut b, "struct '");
-            buf_add_handle(ctx, mut b, name);
-            buf_add(ctx, mut b, "' cannot be mapped: array field '");
-            buf_add_handle(ctx, mut b, fname);
-            buf_add(ctx, mut b, "' is not supported in a Zincar struct");
-            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            err_h(ctx, fl, ll, cc,
+                fmt2_h(ctx, "struct '", name, "' cannot be mapped: array field '", fname,
+                       "' is not supported in a Zincar struct"));
             return 0;
         }
         if (ty_is_record(ctx, ft) != 0) {
-            var b = buf_new(ctx);
-            buf_add(ctx, mut b, "struct '");
-            buf_add_handle(ctx, mut b, name);
-            buf_add(ctx, mut b, "' cannot be mapped: by-value struct field '");
-            buf_add_handle(ctx, mut b, fname);
-            buf_add(ctx, mut b, "' is not supported");
-            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            err_h(ctx, fl, ll, cc,
+                fmt2_h(ctx, "struct '", name, "' cannot be mapped: by-value struct field '", fname,
+                       "' is not supported"));
             return 0;
         }
         var width = 0;
@@ -410,28 +358,14 @@ fn validate_layout(ctx: i64, rid: i64) i64 {
             width = ty_size(ctx, ft);
             zalign = 8;
         } else {
-            var b = buf_new(ctx);
-            buf_add(ctx, mut b, "struct '");
-            buf_add_handle(ctx, mut b, name);
-            buf_add(ctx, mut b, "' cannot be mapped: unsupported field type for '");
-            buf_add_handle(ctx, mut b, fname);
-            buf_add(ctx, mut b, "'");
-            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            err_h(ctx, fl, ll, cc,
+                fmt2_h(ctx, "struct '", name, "' cannot be mapped: unsupported field type for '", fname, "'"));
             return 0;
         }
         let zoff = ((cur + zalign - 1) / zalign) * zalign;
         let coff = fd_offset(ctx, fid);
         if (zoff != coff) {
-            var b = buf_new(ctx);
-            buf_add(ctx, mut b, "struct '");
-            buf_add_handle(ctx, mut b, name);
-            buf_add(ctx, mut b, "' cannot be mapped: field '");
-            buf_add_handle(ctx, mut b, fname);
-            buf_add(ctx, mut b, "' has C offset ");
-            buf_add_i64(ctx, mut b, coff);
-            buf_add(ctx, mut b, " but Zincar offset ");
-            buf_add_i64(ctx, mut b, zoff);
-            err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+            err_h(ctx, fl, ll, cc, layout_offset_msg(ctx, name, fname, coff, zoff));
             return 0;
         }
         cur = zoff + width;
@@ -440,14 +374,7 @@ fn validate_layout(ctx: i64, rid: i64) i64 {
     let zsize = ((cur + 7) / 8) * 8;
     let csize = rd_size(ctx, rid);
     if (zsize != csize) {
-        var b = buf_new(ctx);
-        buf_add(ctx, mut b, "struct '");
-        buf_add_handle(ctx, mut b, name);
-        buf_add(ctx, mut b, "' cannot be mapped: C sizeof is ");
-        buf_add_i64(ctx, mut b, csize);
-        buf_add(ctx, mut b, " but Zincar struct size is ");
-        buf_add_i64(ctx, mut b, zsize);
-        err_h(ctx, fl, ll, cc, buf_finish(ctx, mut b));
+        err_h(ctx, fl, ll, cc, layout_size_msg(ctx, name, csize, zsize));
         return 0;
     }
     return 1;

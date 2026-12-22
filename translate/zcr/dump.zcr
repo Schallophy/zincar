@@ -1,6 +1,7 @@
 // dump.zcr — parser and table accessors for the versioned neutral frontend
 // dump (schema 1). The dump is a deterministic token stream produced by
 // zincar-cdump; see translate/zcr/README.md for the complete schema.
+use bytes;
 
 // Context header slots (word offsets from the arena base/context).
 const H_NFILES = 0;
@@ -452,16 +453,10 @@ fn cur_skip(src: scoped []u8, c: mut Cur) {
     }
 }
 
-fn cur_word(src: scoped []u8, c: mut Cur, lit: str) i64 {
+fn cur_word(src: scoped []u8, c: mut Cur, lit: scoped []u8) i64 {
     cur_skip(src, mut c);
-    let n = len(lit);
-    if (c.pos + n > c.end) { return 0; }
-    var i = 0;
-    while (i < n) {
-        if (src[c.pos + i] != mstr_byte(lit, i)) { return 0; }
-        i = i + 1;
-    }
-    var p = c.pos + n;
+    if (!bytes::starts_with(src[c.pos..c.end], lit)) { return 0; }
+    var p = c.pos + len(lit);
     if (p < c.end) {
         let b = src[p];
         if (b != 32 && b != 10 && b != 13 && b != 9) { return 0; }
@@ -519,31 +514,17 @@ fn cur_str(src: scoped []u8, c: mut Cur, ctx: i64) i64 {
     c.pos = c.pos + 1;
     let start = c.pos;
     // Fast path: no escapes.
-    var p = start;
-    var has_escape = 0;
-    while (p < c.end) {
-        let b = src[p];
-        if (b == 34) { break; }
-        if (b == 92) { has_escape = 1; break; }
-        p = p + 1;
-    }
-    if (has_escape == 0) {
-        if (p >= c.end || src[p] != 34) { return 0; }
-        let n = p - start;
-        c.pos = p + 1;
+    let quote_at = bytes::find_byte_from(src, start, 34);
+    if (quote_at < 0 || quote_at > c.end) { return 0; }
+    let slash_at = bytes::find_byte_from(src, start, 92);
+    if (slash_at < 0 || slash_at > quote_at) {
+        let n = quote_at - start;
+        c.pos = quote_at + 1;
         if (n == 0) { return mem_r64(ctx + H_EMPTY * 8); }
-        let h = ar_alloc(ctx, 8 + n + 1);
-        if (h == 0) { return 0; }
-        mem_w64(h, n);
-        var i = 0;
-        while (i < n) {
-            mem_w8(h + 8 + i, src[start + i]);
-            i = i + 1;
-        }
-        mem_w8(h + 8 + n, 0);
-        return h;
+        return ar_from_view(ctx, src[start..quote_at]);
     }
-    var b = buf_new(ctx);
+    let out = owned_bytes();
+    var one: [1]u8 = [];
     var done = 0;
     while (done == 0 && c.pos < c.end) {
         let ch = src[c.pos];
@@ -555,30 +536,30 @@ fn cur_str(src: scoped []u8, c: mut Cur, ctx: i64) i64 {
             if (c.pos >= c.end) { return 0; }
             let e = src[c.pos];
             c.pos = c.pos + 1;
-            if (e == 110) { buf_putc(ctx, mut b, 10); }
-            else if (e == 114) { buf_putc(ctx, mut b, 13); }
-            else if (e == 116) { buf_putc(ctx, mut b, 9); }
-            else if (e == 92) { buf_putc(ctx, mut b, 92); }
-            else if (e == 34) { buf_putc(ctx, mut b, 34); }
+            var ch_out = -1;
+            if (e == 110) { ch_out = 10; }
+            else if (e == 114) { ch_out = 13; }
+            else if (e == 116) { ch_out = 9; }
+            else if (e == 92) { ch_out = 92; }
+            else if (e == 34) { ch_out = 34; }
             else if (e == 120) {
                 if (c.pos + 1 >= c.end) { return 0; }
-                var d1 = 0;
-                d1 = src[c.pos];
-                let h1 = cur_hex_digit(d1);
-                var d2 = 0;
-                d2 = src[c.pos + 1];
-                let h2 = cur_hex_digit(d2);
+                let h1 = cur_hex_digit(src[c.pos]);
+                let h2 = cur_hex_digit(src[c.pos + 1]);
                 if (h1 < 0 || h2 < 0) { return 0; }
-                buf_putc(ctx, mut b, h1 * 16 + h2);
+                ch_out = h1 * 16 + h2;
                 c.pos = c.pos + 2;
             } else { return 0; }
+            one[0] = (ch_out & 255).trunc_u8();
+            if (bytes_append(out, one) != 0) { return 0; }
         } else {
-            buf_putc(ctx, mut b, ch);
+            one[0] = (ch & 255).trunc_u8();
+            if (bytes_append(out, one) != 0) { return 0; }
             c.pos = c.pos + 1;
         }
     }
     if (done == 0) { return 0; }
-    return buf_finish(ctx, mut b);
+    return ar_from_view(ctx, bytes_view(out));
 }
 
 fn dump_fail(ctx: i64) i64 {

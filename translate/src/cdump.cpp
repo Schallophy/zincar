@@ -10,6 +10,7 @@
 #include <clang/AST/Expr.h>
 #include <clang/AST/RawCommentList.h>
 #include <clang/AST/RecordLayout.h>
+#include <clang/AST/RecursiveASTVisitor.h>
 #include <clang/AST/Stmt.h>
 #include <clang/AST/Type.h>
 #include <clang/Frontend/CompilerInstance.h>
@@ -221,6 +222,22 @@ bool isProjectName(llvm::StringRef name) {
     return true;
 }
 
+class FPFeatureVisitor : public RecursiveASTVisitor<FPFeatureVisitor> {
+public:
+    explicit FPFeatureVisitor(ASTContext& ctx) : Ctx(ctx) {}
+    bool VisitExpr(Expr* e) {
+        if (!e || Bad) return true;
+        const LangOptions& lo = Ctx.getLangOpts();
+        FPOptions baseline(lo);
+        FPOptions actual = e->getFPFeaturesInEffect(lo);
+        if (actual.getAsOpaqueInt() != baseline.getAsOpaqueInt()) Bad = true;
+        return true;
+    }
+    bool Bad = false;
+private:
+    ASTContext& Ctx;
+};
+
 class Dumper {
 public:
     Dumper(ASTContext& ctx) : Ctx(ctx), SM(ctx.getSourceManager()) {}
@@ -404,10 +421,10 @@ private:
                 if (!isProjectLoc(fd->getLocation())) continue;
                 const FunctionDecl* canon = fd->getCanonicalDecl();
                 auto it = funcMap.find(canon);
-                bool hasBody = fd->hasBody();
+                bool hasBody = fd->doesThisDeclarationHaveABody();
                 if (it == funcMap.end()) {
                     funcMap[canon] = {ord, fd};
-                } else if (hasBody && !it->second.second->hasBody()) {
+                } else if (hasBody && !it->second.second->doesThisDeclarationHaveABody()) {
                     it->second = {ord, fd};
                 }
             } else if (auto* rd = dyn_cast<RecordDecl>(d)) {
@@ -622,10 +639,15 @@ private:
             fr.ret = typeId(fd->getReturnType());
             Loc l = locOf(fd->getLocation());
             fr.file = l.file; fr.line = l.line; fr.col = l.col;
-            if (fd->hasBody()) fr.flags |= 1;
+            if (fd->doesThisDeclarationHaveABody()) fr.flags |= 1;
             if (fd->isVariadic()) fr.flags |= 2;
             if (fd->getStorageClass() == SC_Static) fr.flags |= 4;
             if (fd->hasAttr<StrictFPAttr>()) fr.flags |= 8;
+            if (fd->doesThisDeclarationHaveABody()) {
+                FPFeatureVisitor fpv(Ctx);
+                fpv.TraverseStmt(fd->getBody());
+                if (fpv.Bad) fr.flags |= 8;
+            }
             fr.pstart = static_cast<long long>(params.size());
             for (const ParmVarDecl* pv : fd->parameters()) {
                 ParamRec pr;
@@ -644,7 +666,7 @@ private:
         // Assign stable parameter var ids for function definitions.
         for (size_t fid = 0; fid < funcDecls.size(); ++fid) {
             const FunctionDecl* fd = funcDecls[fid];
-            if (!fd->hasBody()) continue;
+            if (!fd->doesThisDeclarationHaveABody()) continue;
             long long pidx = 0;
             for (const ParmVarDecl* pv : fd->parameters()) {
                 if (static_cast<size_t>(fid) < funcs.size() &&
@@ -1268,7 +1290,7 @@ private:
     void emitFunctionBodies() {
         for (size_t fid = 0; fid < funcDecls.size(); ++fid) {
             const FunctionDecl* fd = funcDecls[fid];
-            if (!fd->hasBody() || fid >= funcs.size()) continue;
+            if (!fd->doesThisDeclarationHaveABody() || fid >= funcs.size()) continue;
             curFunc = fd;
             varId.clear();
             nextVarId = 0;
