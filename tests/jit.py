@@ -650,7 +650,8 @@ def verify_installed_tree(work, installed, with_core):
             (installed / source).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / source, installed / source)
         core["run_core"](installed, [installed / "bin/zincar"],
-                         compiler=installed / ".build/zincar1.aarch64")
+                         compiler=installed / ".build/zincar1.aarch64",
+                         native_fixture_driver=True)
 
 
 def main():
