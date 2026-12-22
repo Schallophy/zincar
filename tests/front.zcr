@@ -5,7 +5,8 @@
 //   - the IR of fib/sum against the **hand-written** fib10/sum10;
 //   - the interpreter (frozen semantics oracle) vs the real program zincar compiles;
 //   - the canonical IR form round-trips through zincar-ir;
-//   - error diagnostics and line-number mapping against the goldens.
+//   - error diagnostics and line-number mapping checked inline after normalizing
+//     the scratch path (position, category and message).
 //
 // Python appears only in ir/interp.py (the frozen oracle), driven through the
 // command line, never imported.
@@ -31,7 +32,7 @@ const B_CBUF = 0;    // compiler / assembler stdout
 const B_EBUF = 8;    // one process's stderr
 const B_STATS = 16;  // +0 stderr length, +8 stdout length
 const B_OBUF = 24;   // a test program's stdout
-const B_GBUF = 32;   // golden file / re-read IR
+const B_GBUF = 32;   // hand-written IR / re-read IR
 const B_CERR = 40;   // MAXC * CASE_CAP of per-case stderr
 const B_NAMES = 48;
 const B_WANTS = 56;
@@ -797,8 +798,29 @@ fn fv_norm(dst, src, n, tmp) i64 {
     return o;
 }
 
-// [6/6] one fixture must be rejected, with the golden diagnostic.
-fn fv_expect_error(st, tc, env, bufs, scratch, negp, name, src) i64 {
+// Build the normalized expected diagnostic from "loc|category|message".
+fn fv_build_diag(exp, base, spec) i64 {
+    var p = tst_append(exp, 0, "<TMP>/");
+    p = tst_append(exp, p, base);
+    p = tst_append(exp, p, ":");
+    let sl = zcr_strlen(spec);
+    var i1 = 0;
+    while (i1 < sl && get8(spec + i1) != 124) { i1 = i1 + 1; }
+    var i2 = i1 + 1;
+    while (i2 < sl && get8(spec + i2) != 124) { i2 = i2 + 1; }
+    if (i1 >= sl || i2 >= sl) { put8(exp, 0); return 0; }
+    p = tst_appendn(exp, p, spec, i1);
+    p = tst_append(exp, p, ": ");
+    p = tst_appendn(exp, p, spec + i1 + 1, i2 - i1 - 1);
+    p = tst_append(exp, p, ": ");
+    p = tst_append(exp, p, spec + i2 + 1);
+    p = tst_append(exp, p, "\n");
+    put8(exp + p, 0);
+    return p;
+}
+
+// [6/6] one fixture must be rejected, with an inline normalized diagnostic.
+fn fv_expect_error(st, tc, env, bufs, scratch, negp, name, src, spec) i64 {
     let d = alloc(1024);
     let eb = get64(bufs + B_EBUF);
     if (tst_write_str(negp, src, env) != 0) {
@@ -815,10 +837,9 @@ fn fv_expect_error(st, tc, env, bufs, scratch, negp, name, src) i64 {
     }
     let norm = alloc(ER_CAP + 64);
     let nn = fv_norm(norm, eb, tst_len(r), scratch);
-    let gp = alloc(1024);
-    fv_join3(gp, "tests/golden/front/err/", name, ".err");
-    let gn = tst_read(gp, get64(bufs + B_GBUF), GOLD_CAP - 1);
-    if (gn >= 0 && tst_eq(norm, nn, get64(bufs + B_GBUF), gn) != 0) {
+    let exp = alloc(ER_CAP + 64);
+    let xn = fv_build_diag(exp, tst_basename(negp), spec);
+    if (xn > 0 && nn == xn && tst_eq(norm, nn, exp, xn) == 1) {
         var p = tst_append(d, 0, name);
         p = tst_append(d, p, " → ");
         p = tst_appendn(d, p, norm, tst_first_line(norm, nn));
@@ -826,25 +847,21 @@ fn fv_expect_error(st, tc, env, bufs, scratch, negp, name, src) i64 {
         tst_ok(st, d);
     } else {
         var p = tst_append(d, 0, name);
-        p = tst_append(d, p, ": diagnostic differs from golden");
+        p = tst_append(d, p, ": diagnostic differs");
         put8(d + p, 0);
-        if (gn >= 0) {
-            fv_bad(st, d, 0, 0);
-            fv_diff(get64(bufs + B_GBUF), gn, norm, nn);
-        } else {
-            var p2 = tst_append(d, 0, name);
-            p2 = tst_append(d, p2, ": cannot read ");
-            p2 = tst_append(d, p2, gp);
-            put8(d + p2, 0);
-            fv_bad(st, d, 0, 0);
-        }
+        fv_bad(st, d, 0, 0);
+        tst_out("      got:\n");
+        tst_indent(norm, nn);
+        tst_out("      want:\n");
+        tst_indent(exp, xn);
     }
     return 0;
 }
 
-// [6/6] inc / outer: one golden comparison against a fixture with a known path.
-// emit != 0 asks for --emit=ir; passdesc is reported when the file compiles.
-fn fv_golden_err(st, tc, env, bufs, scratch, srcpath, emit, name, okdesc, baddesc, passdesc) i64 {
+// [6/6] inc / outer: inline diagnostic assertion for a fixture with a known
+// source path; emit != 0 asks for --emit=ir.
+fn fv_path_diag(st, tc, env, bufs, scratch, srcpath, emit, name, expect_base,
+                spec, okdesc, baddesc, passdesc) i64 {
     var r = 0;
     if (emit != 0) {
         r = fv_cc(tc, env, bufs, srcpath, "--emit=ir", 0, 0);
@@ -853,14 +870,13 @@ fn fv_golden_err(st, tc, env, bufs, scratch, srcpath, emit, name, okdesc, baddes
     }
     let norm = alloc(ER_CAP + 64);
     let nn = fv_norm(norm, get64(bufs + B_EBUF), tst_len(r), scratch);
-    let gp = alloc(1024);
-    fv_join3(gp, "tests/golden/front/err/", name, ".err");
-    let gn = tst_read(gp, get64(bufs + B_GBUF), GOLD_CAP - 1);
     if (tst_code(r) == 0) {
         fv_bad(st, passdesc, 0, 0);
         return 0;
     }
-    if (gn >= 0 && tst_eq(norm, nn, get64(bufs + B_GBUF), gn) != 0) {
+    let exp = alloc(ER_CAP + 64);
+    let xn = fv_build_diag(exp, expect_base, spec);
+    if (xn > 0 && nn == xn && tst_eq(norm, nn, exp, xn) == 1) {
         tst_ok(st, okdesc);
     } else {
         fv_bad(st, baddesc, norm, nn);
@@ -1599,134 +1615,137 @@ fn main(hp, sp) i64 {
     }
 
     if (run4 != 0) {
-        tst_out("[6/6] Errors that should be reported must be reported (diagnostics match golden)\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "letassign", "fn main() {\n    let x = 1;\n    x = 2;\n    return x;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "undef_var", "fn main() {\n    let x = 1;\n    return y;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "undef_fn", "fn main() {\n    return nope(1);\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "arity", "fn add(a, b) { return a + b; }\nfn main() {\n    return add(1);\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "break", "fn main() {\n    break;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "typed", "fn main() {\n    let x: foo = 1;\n    return x;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "undef_index", "fn main() i64 { let a: [1]u8 = [1]; return a[0] + aa[0]; }");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "index_untyped", "fn main() {\n    let p = 0;\n    return p[0];\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_slice_result", "fn bytes() []u8 { return \"a\"; }\nfn main() i64 { let s: []i64 = bytes(); return len(s); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_slice_argument", "fn words() []u16 { return 0; }\nfn use(s: []u32) i64 { return len(s); }\nfn main() i64 { return use(words()); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_i16_index", "fn main() i64 { var a: [2]i16 = []; a[0] = 32768; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_u32_member", "struct P { value: u32 }\nfn main() i64 { let p: *P = alloc(8); p.value = 4294967296; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "member_untyped", "fn main() {\n    let p = 0;\n    return p.a;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "member_unknown", "struct S { a: i64 }\nfn main() {\n    let p: *S = 0;\n    return p.zz;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "struct_byvalue", "struct A { x: i64 }\nstruct B { a: A, raw: *u8 }\nfn main() { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "alloc_untyped", "fn main() {\n    let p = alloc(8);\n    return p[0];\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "semicolon", "fn main() {\n    let x = 1 return x;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "unclosed", "fn main() {\n    let x = 1;\n    return x;\n\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "dup_fn", "fn f() { return 1; }\nfn f() { return 2; }\nfn main() { return f(); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "string_add", "fn main() {\n    let a = \"a\";\n    let b = \"b\";\n    return a + b;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_add", "fn main() {\n    let s: []u8 = \"ab\";\n    return s + 1;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "string_order", "fn main() {\n    let a = \"a\";\n    let b = \"b\";\n    return a < b;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "string_mixed", "fn main() {\n    let a = \"a\";\n    return a == 1;\n}\n");
+        tst_out("[6/6] Errors that should be reported must be reported (diagnostics checked inline)\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "letassign", "fn main() {\n    let x = 1;\n    x = 2;\n    return x;\n}\n", "3|semantic error|x is a let binding and cannot be reassigned (use var to change x = ...）");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "undef_var", "fn main() {\n    let x = 1;\n    return y;\n}\n", "3:12|semantic error|undefined variable y");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "undef_fn", "fn main() {\n    return nope(1);\n}\n", "2|semantic error|Undefined function nope");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "arity", "fn add(a, b) { return a + b; }\nfn main() {\n    return add(1);\n}\n", "3|semantic error|function add requires 2 arguments, but 1 were provided");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "break", "fn main() {\n    break;\n    return 0;\n}\n", "2|semantic error|break is not in any loop");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "typed", "fn main() {\n    let x: foo = 1;\n    return x;\n}\n", "2:12|syntax error|Unknown type foo");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "undef_index", "fn main() i64 { let a: [1]u8 = [1]; return a[0] + aa[0]; }", "1:51|semantic error|undefined variable aa");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "index_untyped", "fn main() {\n    let p = 0;\n    return p[0];\n}\n", "3|semantic error|Subscript base address is not a pointer/array (write a type annotation first)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_slice_result", "fn bytes() []u8 { return \"a\"; }\nfn main() i64 { let s: []i64 = bytes(); return len(s); }\n", "2|semantic error|returned slice element width does not match target");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_slice_argument", "fn words() []u16 { return 0; }\nfn use(s: []u32) i64 { return len(s); }\nfn main() i64 { return use(words()); }\n", "3|semantic error|returned slice element width does not match target");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_i16_index", "fn main() i64 { var a: [2]i16 = []; a[0] = 32768; return 0; }\n", "1|semantic error|integer literal 32768 does not fit i16 (use a value that fits or a wider type; or use .trunc_i16() / .checked_i16() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_u32_member", "struct P { value: u32 }\nfn main() i64 { let p: *P = alloc(8); p.value = 4294967296; return 0; }\n", "2|semantic error|integer literal 4294967296 does not fit u32 (use a value that fits or a wider type; or use .trunc_u32() / .checked_u32() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "member_untyped", "fn main() {\n    let p = 0;\n    return p.a;\n}\n", "3|semantic error|a can only be applied to *struct");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "member_unknown", "struct S { a: i64 }\nfn main() {\n    let p: *S = 0;\n    return p.zz;\n}\n", "4|semantic error|struct has no fields zz");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "struct_byvalue", "struct A { x: i64 }\nstruct B { a: A, raw: *u8 }\nfn main() { return 0; }\n", "2|semantic error|nested record values require pointer-free fields and at most 32 bytes");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "alloc_untyped", "fn main() {\n    let p = alloc(8);\n    return p[0];\n}\n", "3|semantic error|Subscript base address is not a pointer/array (write a type annotation first)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "semicolon", "fn main() {\n    let x = 1 return x;\n}\n", "2:15|syntax error|Expected ';'(end of bind statement), actually read 'return'");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "unclosed", "fn main() {\n    let x = 1;\n    return x;\n\n", "5:1|syntax error|Code block is not closed (missing })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "dup_fn", "fn f() { return 1; }\nfn f() { return 2; }\nfn main() { return f(); }\n", "2|semantic error|function f duplicate definition");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "string_add", "fn main() {\n    let a = \"a\";\n    let b = \"b\";\n    return a + b;\n}\n", "4|semantic error|arrays and strings do not support this operator; for strings use zcr_str_concat(dst, cap, a, b)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_add", "fn main() {\n    let s: []u8 = \"ab\";\n    return s + 1;\n}\n", "3|semantic error|arrays and strings do not support this operator; for strings use zcr_str_concat(dst, cap, a, b)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "string_order", "fn main() {\n    let a = \"a\";\n    let b = \"b\";\n    return a < b;\n}\n", "4|semantic error|order strings with zcr_str_cmp(a, b)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "string_mixed", "fn main() {\n    let a = \"a\";\n    return a == 1;\n}\n", "3|semantic error|compare strings with zcr_str_eq(a, b) or ptr(s) == ptr(t)");
     }
     if (run3 != 0) {
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_init", "fn main() i64 {\n    let x: i64 = \"abc\";\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_init_str", "fn main() i64 {\n    let s: str = 42;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_ret", "fn g() str {\n    return 42;\n}\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_arg", "fn f(x: i64) i64 {\n    return x;\n}\nfn main() i64 { return f(\"abc\"); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_arg_str", "fn f(s: str) i64 { return len(s); }\nfn main() i64 { return f(42); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_assign", "fn main() i64 {\n    var s: str = \"abc\";\n    s = 42;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_field", "struct P { s: str }\nfn main() i64 {\n    let p: *P = alloc(8);\n    p.s = 42;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_field_chain", "struct A { s: str }\nstruct P { a: *A }\nfn main() i64 {\n    let p: *P = alloc(8);\n    let a: *A = alloc(8);\n    p.a = a;\n    p.a.s = 42;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_elem", "fn main() i64 {\n    var a: [4]i64 = [];\n    a[0] = \"abc\";\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_elem", "fn main() i64 {\n    var s_owner:[4]u8=[]; let s = view_mut(s_owner);\n    s[0] = \"x\";\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_array_str_elem", "fn main() i64 {\n    var a: [2]str = [];\n    a[0] = 42;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_str_elem", "fn main() i64 {\n    var a: [2]str = [];\n    let s = view_mut(a);\n    s[0] = 42;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_from_array", "fn main() i64 {\n    var a: [2]str = [];\n    let s: str = a;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_switch_str", "fn main() i64 {\n    let s = \"a\";\n    switch (s) {\n        case 1 { return 1; }\n    }\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_switch_case", "fn main() i64 {\n    let x = 1;\n    switch (x) {\n        case \"a\" { return 1; }\n    }\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_store", "fn main() i64 {\n    let s: str = \"abc\";\n    s[0] = 120;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_field_store", "struct P { s: str }\nfn main() i64 {\n    let p: *P = alloc(8);\n    p.s = \"abc\";\n    p.s[0] = 120;\n    return 0;\n}\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "scope_after_child", "fn main() i64 { let a = 1; if (a) { let b = 2; } let a = 3; return a; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "scope_nested_dup", "fn main() i64 { if (1) { let a = 1; if (a) { let b = 2; } let a = 3; } return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_string_view", "fn main() i64 { let a: [1]i64 = [0]; let names: []str = a; return len(names); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_rebind", "fn main() i64 { let a: [1]str = [\"small\"]; var out: []u64 = 0; out = a; return len(out); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_signed_range", "fn main() i64 { let a: [2]u16 = [3, 4]; let b: []i16 = a[0..2][0..1]; return b[0]; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_bool_arg", "fn count(s: []bool) i64 { return len(s); }\nfn main() i64 { let a: [1]u8 = [2]; return count(a); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_return_signed", "fn widen(s: []i32) []u32 { return s; }\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_call_signed", "fn identity(s: []i32) []i32 { return s; }\nfn main() i64 { let a: [2]i32 = [3, 4]; let x: []u32 = identity(a); return x[0]; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_literal", "fn main() i64 { let a: []bool = \"x\"; return len(a); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_field", "struct Slots { data: []str }\nfn main() i64 { let p: *Slots = alloc(sizeof(Slots)); let a: [1]u64 = [0]; p.data = a; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_field_read", "struct Slots { data: []str }\nfn main() i64 { let p: *Slots = alloc(sizeof(Slots)); p.data = 0; let s: []u64 = p.data; return len(s); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_alloc", "fn main() i64 { let bits: []bool = alloc(4); return len(bits); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_unsafe_widen", "fn main() i64 { unsafe { let a: [2]u16 = [3, 4]; let x: []u16 = a; let y: []u32 = x; return y[0]; } }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_missing_type", "fn main() i64 { let a = [42]; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_slice", "fn main() i64 { let a: []u8 = []; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_scalar", "fn main() i64 { let a: i64 = []; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_local", "fn main() i64 { let n = 2; let a: [n]i64 = []; return len(a); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_call", "fn cap() i64 { return 2; }\nfn main() i64 { let a: [cap()]u8 = []; return len(a); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_short_call", "fn cap() i64 { return 2; }\nfn main() i64 { return sizeof([1 || cap()]u8); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_too_large", "const N = 1048576;\nfn main() i64 { return sizeof([N + 1]u8); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_zero", "const N = 2;\nfn main() i64 { let a: [N - 2]u8 = []; return len(a); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_negative", "fn main() i64 { return sizeof([-1]i32); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_short_init", "const N = 4;\nfn main() i64 { let a: [N]i32 = [2, 3]; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_forward", "const K = sizeof([N]i16);\nconst N = 2;\nfn main() i64 { return K; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_arg", "fn f() i64 { let a: [NONE]i32 = []; return 0; }\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_return", "fn f() i64 { let a: [1 - 1]i32 = []; return 0; }\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_short", "fn main() i64 { let a: [3]i16 = [1, 2]; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_long", "fn main() i64 { let a: [1]u8 = [1, 2]; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_width", "fn main() i64 { let a: [2]i16 = [0, 32768]; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_type", "fn main() i64 { let a: [1]str = [7]; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_bad_comma", "fn main() i64 { let a: [2]u8 = [1,, 2]; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_bind", "fn main() i64 { let x: u8 = 300; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_bool", "fn main() i64 { let b: bool = 2; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_field", "struct P { b: u8 }\nfn main() i64 { let p: *P = alloc(8); p.b = 300; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_elem", "fn main() i64 { var a: [2]u8 = []; a[0] = 300; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_ret", "fn f() u8 { return 300; }\nfn main() i64 { return f(); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_arg", "fn f(x: u8) i64 { return x; }\nfn main() i64 { return f(300); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_global", "var g: u8 = 300;\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_gassign", "var g: u8 = 0;\nfn main() i64 { g = 300; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_unsafe_lit", "fn main() i64 { unsafe { let x: u8 = 300; return x; } }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_assign", "var g: u8 = 0;\nfn main() i64 { let n = 300; g = n; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_arg", "fn f(x: u8) i64 { return x; }\nfn main() i64 { let n = 300; return f(n); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_ret", "fn f() i32 { let n = 1; return n; }\nfn main() i64 { return f(); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_signed", "fn f(x: u32) i64 { let y: i32 = x; return y; }\nfn main() i64 { return f(1); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_int_bool", "fn main() i64 { let n = 2; let b: bool = n; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_bool_arg", "fn f(b: bool) i64 { return 0; }\nfn main() i64 { let n = 2; return f(n); }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_field", "struct P { b: u8 }\nfn main() i64 { let p: *P = alloc(8); let n = 300; p.b = n; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_elem", "fn main() i64 { var a: [2]u8 = []; let n = 300; a[0] = n; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_int_bool_field", "struct P { flag: bool }\nfn main() i64 { let p: *P = alloc(8); let n = 2; p.flag = n; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_global_const", "const BIG = 300;\nvar g: u8 = BIG;\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_u8_to_i8", "fn main() i64 { let x: i8 = 1u8; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_u16_to_u8", "fn main() i64 { let x: u8 = 1u16; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_u64_to_i64", "fn main() i64 { let x: i64 = 0xFFFFFFFFFFFFFFFFu64; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_i64_to_u64", "fn main() i64 { let x: u64 = 0xFFFFFFFFFFFFFFFFi64; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_u8_to_bool", "fn main() i64 { let b: bool = 1u8; return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_const_ann", "const X: u8 = 1u16;\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_const_type", "const X: str = 1;\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_global_u64", "var g: i64 = 0xFFFFFFFFFFFFFFFFu64;\nfn main() i64 { return 0; }\n");
-        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_arg_u16", "fn f(x: u8) i64 { return x; }\nfn main() i64 { return f(1u16); }\n");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_init", "fn main() i64 {\n    let x: i64 = \"abc\";\n    return 0;\n}\n", "2|semantic error|cannot initialize i64 with str (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_init_str", "fn main() i64 {\n    let s: str = 42;\n    return 0;\n}\n", "2|semantic error|cannot initialize str with i64 (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_ret", "fn g() str {\n    return 42;\n}\nfn main() i64 { return 0; }\n", "2|semantic error|cannot return i64 from a function returning str (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_arg", "fn f(x: i64) i64 {\n    return x;\n}\nfn main() i64 { return f(\"abc\"); }\n", "4|semantic error|argument 1 of f expects i64, got str (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_arg_str", "fn f(s: str) i64 { return len(s); }\nfn main() i64 { return f(42); }\n", "2|semantic error|argument 1 of f expects str, got i64 (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_assign", "fn main() i64 {\n    var s: str = \"abc\";\n    s = 42;\n    return 0;\n}\n", "3|semantic error|cannot assign i64 to str (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_field", "struct P { s: str }\nfn main() i64 {\n    let p: *P = alloc(8);\n    p.s = 42;\n    return 0;\n}\n", "4|semantic error|cannot assign i64 to str (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_field_chain", "struct A { s: str }\nstruct P { a: *A }\nfn main() i64 {\n    let p: *P = alloc(8);\n    let a: *A = alloc(8);\n    p.a = a;\n    p.a.s = 42;\n    return 0;\n}\n", "7|semantic error|cannot assign i64 to str (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_elem", "fn main() i64 {\n    var a: [4]i64 = [];\n    a[0] = \"abc\";\n    return 0;\n}\n", "3|semantic error|cannot assign str to i64 (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_elem", "fn main() i64 {\n    var s_owner:[4]u8=[]; let s = view_mut(s_owner);\n    s[0] = \"x\";\n    return 0;\n}\n", "3|semantic error|cannot assign str to u8 (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_array_str_elem", "fn main() i64 {\n    var a: [2]str = [];\n    a[0] = 42;\n    return 0;\n}\n", "3|semantic error|cannot assign i64 to str (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_slice_str_elem", "fn main() i64 {\n    var a: [2]str = [];\n    let s = view_mut(a);\n    s[0] = 42;\n    return 0;\n}\n", "4|semantic error|cannot assign i64 to str (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_from_array", "fn main() i64 {\n    var a: [2]str = [];\n    let s: str = a;\n    return 0;\n}\n", "3|semantic error|fixed array is not a scalar; use a view or an indexed element");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_switch_str", "fn main() i64 {\n    let s = \"a\";\n    switch (s) {\n        case 1 { return 1; }\n    }\n    return 0;\n}\n", "3|semantic error|switch does not support str; use if (s == value) instead");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_switch_case", "fn main() i64 {\n    let x = 1;\n    switch (x) {\n        case \"a\" { return 1; }\n    }\n    return 0;\n}\n", "4|semantic error|case values must be numbers; str is not supported");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_store", "fn main() i64 {\n    let s: str = \"abc\";\n    s[0] = 120;\n    return 0;\n}\n", "3|semantic error|cannot store through str (strings are read-only; use []u8 or *u8)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "type_str_field_store", "struct P { s: str }\nfn main() i64 {\n    let p: *P = alloc(8);\n    p.s = \"abc\";\n    p.s[0] = 120;\n    return 0;\n}\n", "5|semantic error|cannot store through str (strings are read-only; use []u8 or *u8)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "scope_after_child", "fn main() i64 { let a = 1; if (a) { let b = 2; } let a = 3; return a; }\n", "1|semantic error|variable a duplicate definition in the same scope");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "scope_nested_dup", "fn main() i64 { if (1) { let a = 1; if (a) { let b = 2; } let a = 3; } return 0; }\n", "1|semantic error|variable a duplicate definition in the same scope");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_string_view", "fn main() i64 { let a: [1]i64 = [0]; let names: []str = a; return len(names); }\n", "1|semantic error|cannot view i64 elements as []str (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_rebind", "fn main() i64 { let a: [1]str = [\"small\"]; var out: []u64 = 0; out = a; return len(out); }\n", "1|semantic error|cannot view str elements as []u64 (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_signed_range", "fn main() i64 { let a: [2]u16 = [3, 4]; let b: []i16 = a[0..2][0..1]; return b[0]; }\n", "1|semantic error|cannot view u16 elements as []i16 (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_bool_arg", "fn count(s: []bool) i64 { return len(s); }\nfn main() i64 { let a: [1]u8 = [2]; return count(a); }\n", "2|semantic error|cannot view u8 elements as []bool (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_return_signed", "fn widen(s: []i32) []u32 { return s; }\nfn main() i64 { return 0; }\n", "1|semantic error|cannot view i32 elements as []u32 (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_call_signed", "fn identity(s: []i32) []i32 { return s; }\nfn main() i64 { let a: [2]i32 = [3, 4]; let x: []u32 = identity(a); return x[0]; }\n", "2|semantic error|cannot view i32 elements as []u32 (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_literal", "fn main() i64 { let a: []bool = \"x\"; return len(a); }\n", "1|semantic error|cannot view u8 elements as []bool (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_field", "struct Slots { data: []str }\nfn main() i64 { let p: *Slots = alloc(sizeof(Slots)); let a: [1]u64 = [0]; p.data = a; return 0; }\n", "2|semantic error|cannot view u64 elements as []str (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_field_read", "struct Slots { data: []str }\nfn main() i64 { let p: *Slots = alloc(sizeof(Slots)); p.data = 0; let s: []u64 = p.data; return len(s); }\n", "2|semantic error|cannot view str elements as []u64 (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_alloc", "fn main() i64 { let bits: []bool = alloc(4); return len(bits); }\n", "1|semantic error|cannot view u8 elements as []bool (copy and convert elements or explicitly reinterpret in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "slice_type_unsafe_widen", "fn main() i64 { unsafe { let a: [2]u16 = [3, 4]; let x: []u16 = a; let y: []u32 = x; return y[0]; } }\n", "1|semantic error|x slice element width does not match target");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_missing_type", "fn main() i64 { let a = [42]; return 0; }\n", "1:25|syntax error|array initializer requires an explicit [N]T binding");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_slice", "fn main() i64 { let a: []u8 = []; return 0; }\n", "1:31|syntax error|array initializer requires an explicit [N]T binding");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_scalar", "fn main() i64 { let a: i64 = []; return 0; }\n", "1:30|syntax error|array initializer requires an explicit [N]T binding");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_local", "fn main() i64 { let n = 2; let a: [n]i64 = []; return len(a); }\n", "1|semantic error|array length: n is not a defined constant");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_call", "fn cap() i64 { return 2; }\nfn main() i64 { let a: [cap()]u8 = []; return len(a); }\n", "2|semantic error|array length must be a constant expression");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_short_call", "fn cap() i64 { return 2; }\nfn main() i64 { return sizeof([1 || cap()]u8); }\n", "2|semantic error|array length must be a constant expression");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_too_large", "const N = 1048576;\nfn main() i64 { return sizeof([N + 1]u8); }\n", "2|semantic error|array length must be between 1 and 1048576 inclusive");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_zero", "const N = 2;\nfn main() i64 { let a: [N - 2]u8 = []; return len(a); }\n", "2|semantic error|array length must be between 1 and 1048576 inclusive");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_negative", "fn main() i64 { return sizeof([-1]i32); }\n", "1|semantic error|array length must be between 1 and 1048576 inclusive");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_short_init", "const N = 4;\nfn main() i64 { let a: [N]i32 = [2, 3]; return 0; }\n", "2|semantic error|array initializer expects 4 elements, got 2 (use [] to zero-initialize)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_forward", "const K = sizeof([N]i16);\nconst N = 2;\nfn main() i64 { return K; }\n", "1|semantic error|array length: N is not a defined constant");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_arg", "fn f() i64 { let a: [NONE]i32 = []; return 0; }\nfn main() i64 { return 0; }\n", "1|semantic error|array length: NONE is not a defined constant");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "bound_return", "fn f() i64 { let a: [1 - 1]i32 = []; return 0; }\nfn main() i64 { return 0; }\n", "1|semantic error|array length must be between 1 and 1048576 inclusive");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_short", "fn main() i64 { let a: [3]i16 = [1, 2]; return 0; }\n", "1|semantic error|array initializer expects 3 elements, got 2 (use [] to zero-initialize)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_long", "fn main() i64 { let a: [1]u8 = [1, 2]; return 0; }\n", "1|semantic error|array initializer expects 1 elements, got 2 (use [] to zero-initialize)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_width", "fn main() i64 { let a: [2]i16 = [0, 32768]; return 0; }\n", "1|semantic error|integer literal 32768 does not fit i16 (use a value that fits or a wider type; or use .trunc_i16() / .checked_i16() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_type", "fn main() i64 { let a: [1]str = [7]; return 0; }\n", "1|semantic error|cannot assign i64 to str (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "array_bad_comma", "fn main() i64 { let a: [2]u8 = [1,, 2]; return 0; }\n", "1:35|syntax error|Expected expression, actually read ','");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_bind", "fn main() i64 { let x: u8 = 300; return 0; }\n", "1|semantic error|integer literal 300 does not fit u8 (use a value that fits or a wider type; or use .trunc_u8() / .checked_u8() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_bool", "fn main() i64 { let b: bool = 2; return 0; }\n", "1|semantic error|integer literal 2 does not fit bool (use 0/1, true or false, or an explicit comparison such as != 0)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_field", "struct P { b: u8 }\nfn main() i64 { let p: *P = alloc(8); p.b = 300; return 0; }\n", "2|semantic error|integer literal 300 does not fit u8 (use a value that fits or a wider type; or use .trunc_u8() / .checked_u8() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_elem", "fn main() i64 { var a: [2]u8 = []; a[0] = 300; return 0; }\n", "1|semantic error|integer literal 300 does not fit u8 (use a value that fits or a wider type; or use .trunc_u8() / .checked_u8() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_ret", "fn f() u8 { return 300; }\nfn main() i64 { return f(); }\n", "1|semantic error|integer literal 300 does not fit u8 (use a value that fits or a wider type; or use .trunc_u8() / .checked_u8() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_arg", "fn f(x: u8) i64 { return x; }\nfn main() i64 { return f(300); }\n", "2|semantic error|integer literal 300 does not fit u8 (use a value that fits or a wider type; or use .trunc_u8() / .checked_u8() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_global", "var g: u8 = 300;\nfn main() i64 { return 0; }\n", "1|semantic error|global initializer does not fit u8 (choose an in-range constant, or truncate at runtime)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_gassign", "var g: u8 = 0;\nfn main() i64 { g = 300; return 0; }\n", "2|semantic error|integer literal 300 does not fit u8 (use a value that fits or a wider type; or use .trunc_u8() / .checked_u8() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_unsafe_lit", "fn main() i64 { unsafe { let x: u8 = 300; return x; } }\n", "1|semantic error|integer literal 300 does not fit u8 (use a value that fits or a wider type; or use .trunc_u8() / .checked_u8() for an explicit conversion)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_assign", "var g: u8 = 0;\nfn main() i64 { let n = 300; g = n; return 0; }\n", "2|semantic error|cannot assign i64 to u8 (lossy or signedness-changing implicit conversion; use .trunc_u8() for the low bits or .checked_u8() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_arg", "fn f(x: u8) i64 { return x; }\nfn main() i64 { let n = 300; return f(n); }\n", "2|semantic error|argument 1 of f expects u8, got i64 (lossy or signedness-changing implicit conversion; use .trunc_u8() for the low bits or .checked_u8() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_ret", "fn f() i32 { let n = 1; return n; }\nfn main() i64 { return f(); }\n", "1|semantic error|cannot return i64 from a function returning i32 (lossy or signedness-changing implicit conversion; use .trunc_i32() for the low bits or .checked_i32() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_signed", "fn f(x: u32) i64 { let y: i32 = x; return y; }\nfn main() i64 { return f(1); }\n", "1|semantic error|cannot initialize i32 with u32 (lossy or signedness-changing implicit conversion; use .trunc_i32() for the low bits or .checked_i32() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_int_bool", "fn main() i64 { let n = 2; let b: bool = n; return 0; }\n", "1|semantic error|cannot initialize bool with i64 (integer values do not convert implicitly to bool; compare with != 0)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_bool_arg", "fn f(b: bool) i64 { return 0; }\nfn main() i64 { let n = 2; return f(n); }\n", "2|semantic error|argument 1 of f expects bool, got i64 (integer values do not convert implicitly to bool; compare with != 0)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_field", "struct P { b: u8 }\nfn main() i64 { let p: *P = alloc(8); let n = 300; p.b = n; return 0; }\n", "2|semantic error|cannot assign i64 to u8 (lossy or signedness-changing implicit conversion; use .trunc_u8() for the low bits or .checked_u8() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_elem", "fn main() i64 { var a: [2]u8 = []; let n = 300; a[0] = n; return 0; }\n", "1|semantic error|cannot assign i64 to u8 (lossy or signedness-changing implicit conversion; use .trunc_u8() for the low bits or .checked_u8() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "narrow_int_bool_field", "struct P { flag: bool }\nfn main() i64 { let p: *P = alloc(8); let n = 2; p.flag = n; return 0; }\n", "2|semantic error|cannot assign i64 to bool (integer values do not convert implicitly to bool; compare with != 0)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "width_global_const", "const BIG = 300;\nvar g: u8 = BIG;\nfn main() i64 { return 0; }\n", "2|semantic error|global initializer does not fit u8 (choose an in-range constant, or truncate at runtime)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_u8_to_i8", "fn main() i64 { let x: i8 = 1u8; return 0; }\n", "1|semantic error|cannot initialize i8 with u8 (lossy or signedness-changing implicit conversion; use .trunc_i8() for the low bits or .checked_i8() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_u16_to_u8", "fn main() i64 { let x: u8 = 1u16; return 0; }\n", "1|semantic error|cannot initialize u8 with u16 (lossy or signedness-changing implicit conversion; use .trunc_u8() for the low bits or .checked_u8() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_u64_to_i64", "fn main() i64 { let x: i64 = 0xFFFFFFFFFFFFFFFFu64; return 0; }\n", "1|semantic error|cannot initialize i64 with u64 (lossy or signedness-changing implicit conversion; use .trunc_i64() for the low bits or .checked_i64() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_i64_to_u64", "fn main() i64 { let x: u64 = 0xFFFFFFFFFFFFFFFFi64; return 0; }\n", "1|semantic error|cannot initialize u64 with i64 (lossy or signedness-changing implicit conversion; use .trunc_u64() for the low bits or .checked_u64() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_u8_to_bool", "fn main() i64 { let b: bool = 1u8; return 0; }\n", "1|semantic error|cannot initialize bool with u8 (integer values do not convert implicitly to bool; compare with != 0)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_const_ann", "const X: u8 = 1u16;\nfn main() i64 { return 0; }\n", "1|semantic error|cannot initialize u8 with u16 (lossy or signedness-changing implicit conversion; use .trunc_u8() for the low bits or .checked_u8() to check the range)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_const_type", "const X: str = 1;\nfn main() i64 { return 0; }\n", "1|semantic error|constant type must be an integer or bool scalar");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_global_u64", "var g: i64 = 0xFFFFFFFFFFFFFFFFu64;\nfn main() i64 { return 0; }\n", "1|semantic error|global initializer does not fit i64 (choose an in-range constant, or truncate at runtime)");
+        fv_expect_error(st, tc, env, bufs, scratch, negp, "lit_arg_u16", "fn f(x: u8) i64 { return x; }\nfn main() i64 { return f(1u16); }\n", "2|semantic error|argument 1 of f expects u8, got u16 (lossy or signedness-changing implicit conversion; use .trunc_u8() for the low bits or .checked_u8() to check the range)");
 
         if (tst_write_str(cyc1p, "include \"cyc2.zcr\";\n", env) != 0 ||
             tst_write_str(cyc2p, "include \"cyc1.zcr\";\nfn f() { return 0; }\n", env) != 0) {
             tst_bad(st, "cannot write the circular include fixtures");
         } else {
-            fv_golden_err(st, tc, env, bufs, scratch, cyc1p, 0, "cycle",
-                          "cyclic include rejected", "circular include diagnostics differ",
-                          "Circular include unexpectedly passed");
+            fv_path_diag(st, tc, env, bufs, scratch, cyc1p, 0, "cycle", "cyc2.zcr",
+            "1|error|circular include: cyc1.zcr",
+            "cyclic include rejected", "circular include diagnostics differ",
+            "Circular include unexpectedly passed");
         }
 
         tst_out("note: diagnostic location\n");
         if (tst_write_str(incp, "include \"$RT\";\n\nfn main() {\n    let x = ;\n    return 0;\n}\n", env) != 0) {
             tst_bad(st, "cannot write the inc fixture");
         } else {
-            fv_golden_err(st, tc, env, bufs, scratch, incp, 1, "inc",
-                          "main file line 4 -> reported line 4", "Line number mapping differs",
-                          "Line number mapping differs");
+            fv_path_diag(st, tc, env, bufs, scratch, incp, 1, "inc", "inc.zcr",
+            "4:13|syntax error|Expected expression, actually read ';'",
+            "main file line 4 -> reported line 4", "Line number mapping differs",
+            "Line number mapping differs");
         }
 
         if (tst_write_str(libp, "fn helper(x) {\n    return x + ;\n}\n", env) != 0 ||
             tst_write_str(outerp, "include \"lib.zcr\";\nfn main() { return 0; }\n", env) != 0) {
             tst_bad(st, "cannot write the outer fixtures");
         } else {
-            fv_golden_err(st, tc, env, bufs, scratch, outerp, 1, "outer",
-                          "Subfile error → points to lib.zcr:2", "Subfile positioning differs",
-                          "Subfile positioning differs");
+            fv_path_diag(st, tc, env, bufs, scratch, outerp, 1, "outer", "lib.zcr",
+            "2:16|syntax error|Expected expression, actually read ';'",
+            "Subfile error → points to lib.zcr:2", "Subfile positioning differs",
+            "Subfile positioning differs");
         }
         fv_flush(st, tc, env, bufs);
     }
