@@ -14,6 +14,10 @@ fn mark(tag: str, delta: i64) i64 {
     return order_g;
 }
 
+fn byte_at(src: scoped []u8, i: i64) i64 {
+    return src[i];
+}
+
 fn high_u64() u64 {
     let one: u64 = 1;
     return one << 63;
@@ -63,5 +67,45 @@ fn main() i64 {
     if io::write_text(io::STDERR, f"W{text}") != 0 { return 23; }
     if io::write_line(io::STDERR, f"L{u16v}") != 0 { return 24; }
     if io::write_line(io::STDERR, raw) != 0 { return 25; }
+
+    let built = text();
+    if (text_append(built, f"build:{-9223372036854775807 - 1}:{u64v}:{bt}:{text}:") != 0) { return 27; }
+    if (text_len(built) != 58) { return 28; }
+    if (io::write_bytes_line(io::STDOUT, text_view(built)) != 0) { return 29; }
+    if (text_append(built, f"{mark("C", 4)}\0D") != 0) { return 30; }
+    if (text_len(built) != 61 || byte_at(text_view(built), 58) != 55 ||
+        byte_at(text_view(built), 59) != 0 || byte_at(text_view(built), 60) != 68) { return 31; }
+
+    let rawb = owned_bytes();
+    if (bytes_append(rawb, f"A\0B{u64v}") != 0) { return 32; }
+    if (bytes_len(rawb) != 23 || bytes_read(rawb, 0) != 65 || bytes_read(rawb, 1) != 0 ||
+        bytes_read(rawb, 2) != 66 || bytes_read(rawb, 3) != 49) { return 33; }
+    let highb = owned_bytes();
+    if (bytes_append(highb, f"\xff") != 0 || bytes_len(highb) != 1 ||
+        bytes_read(highb, 0) != 255) { return 34; }
+
+    let lim = text(4);
+    if (text_append(lim, "abc") != 0) { return 35; }
+    if (text_append(lim, f"xy") != -34 || text_len(lim) != 3) { return 36; }
+    if (text_append(lim, f"\xff") != -84 || text_len(lim) != 3) { return 37; }
+    if (text_append(lim, "d") != 0 || text_len(lim) != 4) { return 38; }
+    if (text_append(lim, f"x") != -34 || text_len(lim) != 4) { return 39; }
+    if (text_append(lim, f"") != 0 || text_len(lim) != 4) { return 40; }
+    let nullstr: str = 0;
+    let empty = text();
+    if (text_append(empty, f"[{nullstr}]") != 0 || text_len(empty) != 2) { return 41; }
+    let uni = text();
+    if (text_append(uni, f"\xe4\xb8\xad") != 0 || text_len(uni) != 3) { return 47; }
+    let sn = text();
+    if (text_append(sn, f"[{nulstr}]") != 0 || text_len(sn) != 4) { return 48; }
+
+    order_g = 0;
+    let ordtext = text();
+    if (text_append(ordtext, f"{mark("D", 1)}:{mark("E", 2)}:{order_g}") != 0) { return 43; }
+    if (text_len(ordtext) != 5 || order_g != 3) { return 44; }
+    if (byte_at(text_view(ordtext), 0) != 49 || byte_at(text_view(ordtext), 1) != 58 ||
+        byte_at(text_view(ordtext), 2) != 51 || byte_at(text_view(ordtext), 3) != 58 ||
+        byte_at(text_view(ordtext), 4) != 51) { return 45; }
+    if (io::println(f" built={text_len(built)}") != 0) { return 46; }
     return 42;
 }

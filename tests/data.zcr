@@ -134,6 +134,10 @@ fn main(hp, sp) i64 {
 
     let r = view_mut(r_storage);
     region_init(r);
+    let zeros = region_alloc_zero(r, 4);
+    dt_num(st, "zeroed region byte 0", zeros[0], 0);
+    dt_num(st, "zeroed region byte 3", zeros[3], 0);
+    region_reset(r);
 
     tst_out("[1/5] strbuf: append / decimal / hex / truncate\n");
     let sb = strbuf_new(r, 64);
@@ -144,6 +148,12 @@ fn main(hp, sp) i64 {
     strbuf_putc(sb, 33);
     dt_str(st, "mixed append", strbuf_finish(sb), "x=-42 hex=0xff!");
     dt_num(st, "length", strbuf_len(sb), 15);
+    strbuf_reset(sb);
+    var raw: [3]u8 = [65, 0, 66];
+    strbuf_append_bytes(sb, raw);
+    dt_num(st, "append bytes length", strbuf_len(sb), 3);
+    dt_num(st, "append bytes embedded NUL", strbuf_finish(sb)[1], 0);
+    dt_num(st, "append bytes tail", strbuf_finish(sb)[2], 66);
     strbuf_reset(sb);
     strbuf_append(sb, "abc");
     strbuf_truncate(sb, 2);

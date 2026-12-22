@@ -154,6 +154,38 @@ def check_events(ir):
 check_events(sys.stdin.read())
 '''
 
+FSTRING_FAIL_HOST = r'''
+import importlib
+import sys
+sys.path.insert(0, sys.argv[1])
+interp_module = importlib.import_module("ir.interp")
+model_module = importlib.import_module("ir.model")
+
+interp = interp_module.Interp(model_module.parse(sys.stdin.read()))
+alloc = interp.syscalls["mem_alloc"]
+free = interp.syscalls["mem_free"]
+events = []
+
+def tracked_alloc(n):
+    if n == 15:
+        events.append(("fail", n))
+        return -12
+    events.append(("alloc", n))
+    return alloc(n)
+
+def tracked_free(p, n):
+    code = free(p, n)
+    assert code == 0, (p, n)
+    events.append(("free", n))
+    return code
+
+interp.syscalls.update(mem_alloc=tracked_alloc, mem_free=tracked_free)
+assert interp.call("main", []) == 42
+assert events == [("alloc", 3), ("fail", 15), ("alloc", 3), ("fail", 15),
+                  ("free", 3), ("free", 3)], events
+assert not interp.mappings, interp.mappings
+'''
+
 
 def main():
     with tempfile.TemporaryDirectory(prefix="zincar-owned-bytes-") as tmp:
@@ -180,6 +212,24 @@ def main():
                                 cwd=ROOT, input=compile_ir(compiler, CLEANUP),
                                 capture_output=True, text=True, timeout=180)
         assert events.returncode == 0, events.stderr
+        fstr_fail = work / "fstring-fail.zcr"
+        fstr_fail.write_text(
+            'fn main() i64 {\n'
+            '    let t = text();\n'
+            '    if (text_append(t, "abc") != 0) { return 1; }\n'
+            '    if (text_append(t, f"x={123} y=true") != -12) { return 2; }\n'
+            '    if (text_len(t) != 3) { return 3; }\n'
+            '    let b = owned_bytes();\n'
+            '    let lit: []u8 = "abc";\n'
+            '    if (bytes_append(b, lit) != 0) { return 4; }\n'
+            '    if (bytes_append(b, f"x={123} y=true") != -12) { return 5; }\n'
+            '    if (bytes_len(b) != 3 || bytes_read(b, 0) != 97 || bytes_read(b, 2) != 99) { return 6; }\n'
+            '    return 42;\n'
+            '}\n', encoding="utf-8")
+        failed = subprocess.run([sys.executable, "-I", "-B", "-c", FSTRING_FAIL_HOST, str(ROOT)],
+                                cwd=ROOT, input=compile_ir(compiler, fstr_fail),
+                                capture_output=True, text=True, timeout=180)
+        assert failed.returncode == 0, failed.stderr
         no_owner = work / "plain.zcr"
         no_owner.write_text("fn main() i64 { return 0; }\n", encoding="utf-8")
         plain = compile_ir(compiler, no_owner)

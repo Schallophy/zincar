@@ -206,16 +206,23 @@ host behavior.
 
 After `use std.io`, an f-string `f"..."` formats expressions directly into
 `io::print`, `io::println`, `io::eprint`, `io::eprintln`, `io::write_text`,
-or `io::write_line`. Plain `"..."` strings never interpolate, and an
-f-string is not a `str` value: it may only appear as the text argument of
-those sink calls.
+or `io::write_line`. The same templates append directly to the growable safe
+builders with `text_append(owner, f"...")` and `bytes_append(owner, f"...")`;
+those builder forms need no `std.io` import for integer, `bool`, and `str`
+placeholders (float placeholders use the providers supplied by `use std.io`).
+Builder literals preserve embedded NUL bytes, and a failed append leaves the
+owner unchanged. Plain `"..."` strings never interpolate, and an f-string is
+not a `str` value: it may appear only in those sink calls or as the direct
+second argument of `text_append`/`bytes_append`.
 
 ```zincar
 use std.io
 
 fn main() i64 {
     let count: u16 = 3;
-    if io::println(f"count = {count}, next = {count + 1}") != 0 { return 1; }
+    let message = text();
+    if (text_append(message, f"count = {count}, next = {count + 1}") != 0) { return 1; }
+    if (io::write_bytes_line(io::STDOUT, text_view(message)) != 0) { return 2; }
     return 0;
 }
 ```
@@ -229,7 +236,9 @@ at most 15 bytes).
 There are no format specifiers such as `{x:d}` or width/alignment controls.
 All placeholder expressions are evaluated left to right before the template
 writes its literal and formatted segments left to right; the call returns 0
-or a negative I/O error. See the [language specification](../spec/v0.md#329-formatted-output-templates-f-strings)
+or a negative I/O error. Builder appends also return 0, `-84` for malformed
+Text UTF-8 (leaving the owner unchanged), `-34` for overflow/capacity, or the
+allocator's negative error. See the [language specification](../spec/v0.md#329-formatted-output-templates-f-strings)
 and [standard library contract](../spec/stdlib.md#f-string-formatted-output-stdio).
 
 ## Read a compiler diagnostic

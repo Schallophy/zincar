@@ -282,6 +282,8 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
             b"out=3 line=6\n"
             b"raw {pair.a}\n"
             b"raw {pair.a}\n"
+            b"build:-9223372036854775808:18446744073709551615:true:text:\n"
+            b"CDE built=61\n"
         )
         fstring_err = b"err=3 end=4\nWtextL65535\nraw {pair.a}\n"
         for suffix, flags in (("", ()), ("-opt", ("--opt",))):
@@ -298,6 +300,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                 b"bits=4607182418800017408 back=1\n"
                 b"half=0.5 paren=9\n"
                 b"0.0001 1e-05 1e+16\n"
+                b"0.3333333333333333 0.5\n"
             )
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 f64_exe = build("fstring-f64" + suffix, FSTRING_F64, *flags)
@@ -315,6 +318,7 @@ def run_core(root, cli, *, env=None, compiler=None, growing_ir_workers=1):
                 b"-1.28031695e-36 -0.000106920765\n"
                 b"{x}=1\n"
                 b"ABorder=1:1:0.5\n"
+                b"0.33333334 0.5\n"
             )
             for suffix, flags in (("", ()), ("-opt", ("--opt",))):
                 f32_exe = build("fstring-f32" + suffix, FSTRING_F32, *flags)

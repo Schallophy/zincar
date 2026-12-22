@@ -122,6 +122,36 @@ fn strbuf_append(b: []mut u8, s: str) {
     }
 }
 
+// Append a length-bearing byte view, including embedded NUL bytes.
+fn strbuf_append_bytes(b: []mut u8, s: []u8) {
+    if (strbuf_ok(b) == 0) {
+        let z = strbuf_fail();
+        return;
+    }
+    let n = len(s);
+    if (n == 0) { return; }
+    var cur = 0;
+    var cap = 0;
+    unsafe {
+        cur = get64(ptr(b) + 0);
+        cap = get64(ptr(b) + 8);
+    }
+    if (cur < 0 || n < 0 || cur > cap - 1 || n > cap - cur - 1) {
+        let z = strbuf_fail();
+        return;
+    }
+    let start = STRBUF_HDR + cur;
+    let copied = slice_copy(b[start..start + n], 0, s, 0, n);
+    if (copied != 0) {
+        let z = strbuf_fail();
+        return;
+    }
+    unsafe {
+        put64(ptr(b) + 0, cur + n);
+        put8(ptr(b) + STRBUF_HDR + cur + n, 0);
+    }
+}
+
 fn strbuf_putc(b: []mut u8, c: i64) {
     if (strbuf_ok(b) == 0) {
         let z = strbuf_fail();

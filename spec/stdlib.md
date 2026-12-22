@@ -103,7 +103,9 @@ zcr_println("");
 
 With no runtime format strings, there is no room for bugs like "the format string does not match the arguments" —
 f-string templates (see §3.29 of the language specification and the `std:io` section below) are checked and lowered
-by the compiler to these type-directed primitives, not interpreted at runtime.
+by the compiler to these type-directed primitives, not interpreted at runtime. The same f-string templates can also
+append directly to growable `Text` and `owned_bytes` owners with `text_append(owner, f"...")` and
+`bytes_append(owner, f"...")`; see §3.29 and the owned-buffer/text specifications.
 
 ---
 
@@ -213,9 +215,10 @@ has had no one to fix it, because "write" looks more like it always succeeds.
 | `lib/cwd.zcr` | 39 | current directory over the normalized `sys_getcwd` primitive |
 | `lib/file.zcr` | 94 | whole-file reads/writes and rename over `sys_create`/`sys_open`/`sys_rename` |
 | `lib/atomic_file.zcr` | 101 | checked POSIX whole-file replacement with exclusive sibling staging |
-| `lib/region.zcr` | 101 | caller-owned arena; the backing block is allocated in the caller |
+| `lib/region.zcr` | 111 | caller-owned arena; the backing block is allocated in the caller; `region_alloc_zero` |
 | `lib/vec.zcr` | 140 | fixed-capacity i64 vector on a region |
-| `lib/strbuf.zcr` | 217 | bounded string builder (decimal / hex / bool) |
+| `lib/strbuf.zcr` | 247 | bounded string builder (decimal / hex / bool / length-bearing bytes) |
+| `lib/bytes.zcr` | 206 | checked length-carrying byte-view scans, escapes and NUL-terminated copies |
 | `lib/f64_format.zcr` | 160 | canonical binary64 bit-pattern decimal formatting |
 | `lib/f32_format.zcr` | 164 | canonical binary32 bit-pattern decimal formatting |
 | `lib/shortest_decimal.zcr` | 407 | shared exact shortest-decimal big-integer include engine |
@@ -268,7 +271,7 @@ whole block is reclaimed.
 | File | API | Notes |
 |---|---|---|
 | `lib/vec.zcr` | `vec_new`, `vec_push`, `vec_get`, `vec_set`, `vec_pop`, `vec_last`, `vec_clear`, `vec_len`, `vec_capacity` | element type is `i64`; header + `cap*8` bytes |
-| `lib/strbuf.zcr` | `strbuf_new`, `strbuf_init`, `strbuf_append`, `strbuf_putc`, `strbuf_put_i64`, `strbuf_put_hex`, `strbuf_put_bool`, `strbuf_finish`, `strbuf_len`, `strbuf_capacity`, `strbuf_reset`, `strbuf_truncate` | capacity includes the terminating NUL; overflow traps |
+| `lib/strbuf.zcr` | `strbuf_new`, `strbuf_init`, `strbuf_append`, `strbuf_append_bytes`, `strbuf_putc`, `strbuf_put_i64`, `strbuf_put_hex`, `strbuf_put_bool`, `strbuf_finish`, `strbuf_len`, `strbuf_capacity`, `strbuf_reset`, `strbuf_truncate` | capacity includes the terminating NUL; `strbuf_append_bytes` copies a `[]u8` including embedded NUL; overflow traps |
 | `lib/map.zcr` | `map_new`, `map_put`, `map_get`, `map_has`, `map_del`, `map_len`, `map_capacity`, `map_clear`, `map_slot_used`, `map_key_at`, `map_val_at`, `map_next` | key is a borrowed `str`; value is `i64`; empty key allowed, null key rejected; open addressing + tombstones; no resize |
 | `lib/path.zcr` | `path_is_abs`, `path_base`, `path_ext`, `path_dir`, `path_join` | pure string operations; functions that produce a new string write into a caller `[]u8` |
 
@@ -379,7 +382,11 @@ The sink must resolve to the standard `std.io` module (`use std.io`),
 not a local module with the same name. Raw `str`
 arguments retain the behavior above; `"x = {x}"` remains a literal string.
 `io::write_all`, `io::write_bytes_line`, `io::read`, and the sockets/file
-helpers are unchanged.
+helpers are unchanged. The same template syntax also appends directly to a
+`Text` or `owned_bytes` owner with `text_append(owner, f"...")` and
+`bytes_append(owner, f"...")`; those builder destinations do not require
+`use std.io` for integer/bool/str placeholders and follow the validation,
+atomicity and literal-NUL rules in §3.29 and owned-text/owned-byte-buffer.md.
 
 - **Supported static types.** `i8`, `i16`, `i32`, `i64` format as signed
   decimal (including the `i64` minimum); `u8`, `u16`, `u32`, `u64` format as
@@ -516,6 +523,38 @@ covers a regular file, a directory, a missing path and nanoseconds.
 The primitive is the first **normalized** entry in the syscall table: one IR name, while each
 backend copies the four fields out of its own target structure (Linux `stat`, Darwin
 `stat64`).
+
+### Checked byte views (`lib/bytes.zcr`)
+
+Use `use bytes` with `--module-source lib/bytes.zcr` for
+[`lib/bytes.zcr`](../lib/bytes.zcr). Every input is a `scoped []u8` view
+(slices, fixed arrays, literals, `text_view`, or forwarded scoped parameters),
+so no helper copies, allocates, or returns a view; spans are offsets into the
+caller's original bytes.
+
+- `bytes::equal(a, b)` / `bytes::compare(a, b)` test byte equality and
+  unsigned lexicographic order (`-1`, `0`, `1`).
+- `bytes::starts_with(src, prefix)` / `ends_with(src, suffix)` test prefixes
+  and suffixes.
+- `bytes::find_byte(src, byte)` / `find_byte_from(src, start, byte)` /
+  `rfind_byte(src, byte)` locate one byte; `find(src, needle)` /
+  `find_from(src, start, needle)` locate a byte substring. Missing or invalid
+  starts return `-1`; an empty needle is found at any valid start.
+- `trim_left(src, byte)` / `trim_right(src, byte)` return the first kept
+  offset and the one-past-last kept offset after stripping matching bytes;
+  `trim_ascii_left` / `trim_ascii_right` strip space, tab, LF and CR.
+- `quoted_len(src)` returns the byte count of a double-quoted C/Zincar-style
+  escaped rendering (`\"`, `\\`, `\0`, `\t`, `\n`, `\r`, or lowercase `\xhh`
+  for other control/high bytes; printable ASCII unchanged). `quote_into(out,
+  src)` writes it into a caller `[]mut u8` and returns the byte count, or `-34`
+  without modifying `out` when too small.
+- `to_str(out, src)` copies arbitrary bytes and appends a NUL terminator; it
+  returns the source byte count or `-34` without modifying `out` when it cannot
+  hold the terminator. Embedded NULs are copied, but ordinary `str` operations
+  still stop at the first one.
+
+These are checked convenience operations over existing `[]T`/`scoped []u8`
+and `Text` views; they add no new lifetime model and require no `unsafe`.
 
 ### Checked lexical path bytes
 

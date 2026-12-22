@@ -538,6 +538,7 @@ class Publication(unittest.TestCase):
                             b"0.0001 1e-05 100000000\n"
                             b"-1.28031695e-36 -0.000106920765\n"
                             b"{x}=1\nABorder=1:1:0.5\n"
+                            b"0.33333334 0.5\n"
                         )
                     self.assertEqual((result.returncode, result.stdout, result.stderr),
                                      (expected, output, b""), result)
