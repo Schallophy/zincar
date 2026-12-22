@@ -10,7 +10,6 @@ Each seed contains only the selected instruction backend. The Darwin
 AArch64 image is built from backend_a64.zcr, seed0.zcr, the common Mach-O
 writer, and main_darwin_arm64.zcr (65,600-byte pre-sign image).
 It includes the image writer, so hex0 decodes the packaged seed directly.
-The previous 43,004-byte raw seed remains an independent audit reference.
 Windows x64 uses the shared x86 scalar backend
 backend_x86.zcr, the Windows adapter platform_windows.zcr, the same
 frontend, image0.zcr, and main_windows.zcr (67,584-byte PE32+ image).
@@ -64,9 +63,6 @@ compares the entire output, region maps and runtime helper, and verifies
 the full Linux production compiler and assembler fixed points.
 Reproducibility is evidence of consistency, not a proof of freedom
 from malicious compiler behavior.
-The longer Linux chain is retained as an independent transitional audit
-reference, not as an input to the native export or the new single-seed
-route. Its resulting shared compiler must match the single-seed output.
 
 The Apple Silicon, Intel Mac and Windows cold replay scripts also build the shared source
 adapters and live production compiler and assembler, verify three

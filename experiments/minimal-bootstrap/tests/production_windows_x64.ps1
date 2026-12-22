@@ -14,7 +14,7 @@ $Source = (Resolve-Path -LiteralPath $Source).Path
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $c1 = Join-Path $root 'bootstrap/stages/compile1'
 $bridge = Join-Path $root 'bootstrap/stages/production_bridge'
-$support = Join-Path $root 'bootstrap/stages/compile0/fixtures/bootstrap_support.zcr'
+$support = Join-Path $root 'bootstrap/stages/production_bridge/bootstrap_support.zcr'
 $target = '--target=windows-x86_64'
 New-Item -ItemType Directory -Force -Path $Work | Out-Null
 $Work = (Resolve-Path -LiteralPath $Work).Path

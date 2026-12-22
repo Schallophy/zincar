@@ -34,9 +34,11 @@ replay() (
     ' "$root/bootstrap/root/x86_64-linux/hex0.hex" > hex0
     chmod 755 hex0
     check hex0 a551939f52835132d03f8424a6ad75d9196d7328ebe1c7c02f07910a1869c798
+    native ./hex0 "$root/bootstrap/root/x86_64-linux/hex0.hex" hex0-rebuilt
+    cmp hex0 hex0-rebuilt
     seed="$root/bootstrap/stages/seed0"
     c1="$root/bootstrap/stages/compile1"
-    support="$root/bootstrap/stages/compile0/fixtures/bootstrap_support.zcr"
+    support="$root/bootstrap/stages/production_bridge/bootstrap_support.zcr"
     # The current route has one restricted seed, not a chain of older tools.
     native ./hex0 "$seed/linux-x64.hex0" seed0-linux
     check seed0-linux 3cdd871f55cfe1208dda1869aabb5a14f212f99415c2e98725da4097c354fa9b
@@ -58,25 +60,6 @@ replay() (
     cmp seed0-linux-map.tsv seed0-linux-comment-map.tsv
     echo 'PASS: Linux single restricted seed source and compiler fixed points'
     if [ -z "${ZINCAR_NATIVE_EXPORT:-}" ]; then
-    # Transitional independent reference: never input to the single-seed path.
-    native ./hex0 "$root/bootstrap/stages/hex1/hex1.hex" hex1
-    check hex1 02aedd8acbd305eb04fb904c3b11e34b272128d2c6e5c243a82f6004e4cef241
-    native ./hex1 "$root/bootstrap/stages/as1/as1.hex1" as1
-    check as1 10914a05bec38f8eee267b4c3ad7aac38f6f800b1cd830054481fb9219424e60
-    native ./as1 "$root/bootstrap/stages/compile0/compile0.as1" compile0
-    check compile0 74ae2529845a31a4dc7f23152e59d68b378a12942535cb43f7ada5c0d069e103
-    # as0 is independently checked, not an extra production intermediate.
-    native ./hex1 "$root/bootstrap/stages/assembler/as0.hex1" as0
-    check as0 dc795955b0ecc16918f006904b13bd0d19f049eede2ea511bbd489e2c897857f
-    printf 'mov eax, 60\nmov edi, 42\nsyscall\n' > example.cas
-    native ./as0 example.cas as0-example
-    native ./as1 example.cas as1-example
-    cmp as0-example as1-example
-    rc=0; native ./as0-example || rc=$?; test "$rc" -eq 42
-    native ./compile0 "$c1/compile1.zcr" < "$c1/main.zcr" > reference-compile1
-    chmod 755 reference-compile1
-    native ./reference-compile1 < self-set > reference-compile2
-    cmp compile2 reference-compile2
     sh "$root/tests/pe_image0.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/pe-image"
     sh "$root/tests/windows_cross.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/pe-image/writer1" "$(pwd)/win-cross"
     sh "$root/tests/darwin_intel_cross.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/intel-cross"
@@ -109,15 +92,6 @@ replay() (
     cmp compiler-a64.raw compiler-a64-rebuilt.raw
     native ./compile3 < a64-self-set > compiler-a64-rebuilt.raw
     cmp compiler-a64.raw compiler-a64-rebuilt.raw
-    # Rebuild the literal native seed from its restricted portable source.
-    seed="$root/bootstrap/stages/seed0"
-    frame_target A "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$seed/main.zcr" > seed-set
-    native ./compile1 < seed-set > seed0.raw
-    native ./compile2 < seed-set > seed0-rebuilt.raw
-    cmp seed0.raw seed0-rebuilt.raw
-    native ./compile3 < seed-set > seed0-rebuilt.raw
-    cmp seed0.raw seed0-rebuilt.raw
-    check seed0.raw ec179683e6bc30fa8948972d4fc21f9b79196e90dbd45bd99a3b768ae8af1e36
     # Direct Apple Silicon seed includes the ordinary Mach-O packer.
     image="$root/bootstrap/stages/darwin/image0"
     frame_target A "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$image/macho_image.zcr" "$seed/main_darwin_arm64.zcr" > packed-arm-set
@@ -134,15 +108,8 @@ replay() (
     native ./compile3 < packed-arm-map-set > seed0-arm-map.tsv
     awk '/^# region / && $3 > 696 && $4 != "$strings" && $4 != "$padding" && $4 != "$metadata" { print $3-696 "\t" $4 }' "$seed/macos-arm64.hex0" > seed0-arm-comment-map.tsv
     cmp seed0-arm-map.tsv seed0-arm-comment-map.tsv
-    # Both native hex decoders accept the literal seed bytes.
-    native ./hex0 "$seed/arm64-darwin.hex1" seed0-from-hex.raw
-    cmp seed0.raw seed0-from-hex.raw
-    frame_target D "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$seed/main.zcr" > seed-map-set
-    native ./compile3 < seed-map-set > seed0-map.tsv
-    awk '/^# region / && $3 != 0 { print $3 "\t" $4 }' "$seed/arm64-darwin.hex1" > seed0-comment-map.tsv
-    cmp seed0-map.tsv seed0-comment-map.tsv
     # Both generated raw bodies end in the identical checked runtime.
-    tail -c 536 seed0.raw > seed-runtime.raw
+    tail -c 536 seed0-arm.raw > seed-runtime.raw
     tail -c 536 compiler-a64.raw > compiler-runtime.raw
     cmp seed-runtime.raw compiler-runtime.raw
     printf 'fn main() i64 { return get64(0) }\n' > unsupported.zcr
@@ -168,7 +135,7 @@ if [ -n "${ZINCAR_NATIVE_EXPORT:-}" ]; then
     exit 0
 fi
 replay second
-for f in hex0 hex1 as0 as1 compile0 seed0-linux seed0-linux-rebuilt seed0-linux-map.tsv reference-compile2 compile1 compile2 compile3 compile4 pe-image/writer1 pe-image/small.exe pe-image/large.exe self-driver literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw compiler-a64.raw seed0.raw seed0-map.tsv seed0-arm.pre seed0-arm-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
+for f in hex0 seed0-linux seed0-linux-rebuilt seed0-linux-map.tsv compile1 compile2 compile3 compile4 pe-image/writer1 pe-image/small.exe pe-image/large.exe self-driver literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw compiler-a64.raw seed0-arm.pre seed0-arm-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
     cmp "$work/first/$f" "$work/second/$f"
 done
 if [ -n "${ZINCAR_BOOTSTRAP_A64_OUTPUT:-}" ]; then
