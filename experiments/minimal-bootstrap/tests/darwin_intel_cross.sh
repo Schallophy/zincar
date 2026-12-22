@@ -67,5 +67,5 @@ for fixture in darwin_raw a64_large_frame; do
     cmp "$fixture.raw" "$fixture-again.raw"
     native ./image-linux < "$fixture.raw" > "$fixture.pre"
 done
-tail -c 340 a64_large_frame.raw > production-runtime.raw
+tail -c 353 a64_large_frame.raw > production-runtime.raw
 echo 'PASS: Intel scalar cross images and single-seed source/region reproduction'

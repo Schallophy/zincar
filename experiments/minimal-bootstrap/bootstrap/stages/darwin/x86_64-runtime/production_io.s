@@ -25,6 +25,8 @@ close_file:
     ret
 map_rw:
 .Lmap_rw:
+    test rdi,rdi
+    jle .Lmap_bad
     mov rsi,rdi
     xor edi,edi
     mov edx,3
@@ -32,6 +34,9 @@ map_rw:
     mov r8,-1
     xor r9d,r9d
     darwin 197
+    ret
+.Lmap_bad:
+    mov rax,-22
     ret
 unmap_rw:
     darwin 73

@@ -57,11 +57,12 @@ for f in darwin_raw a64_large_frame; do
     rc=0
     if [ "$f" = darwin_raw ]; then
         native "$d/$f" "$d/file with spaces.bin" || rc=$?
+        if [ "$rc" -ne 42 ]; then printf "Raw Darwin fixture exited %s\n" "$rc" >&2; exit 1; fi
         test ! -e "$d/file with spaces.bin"
     else
         native "$d/$f" || rc=$?
     fi
-    test "$rc" -eq 42
+    if [ "$rc" -ne 42 ]; then printf "Darwin fixture %s exited %s\n" "$f" "$rc" >&2; exit 1; fi
 done
 
 # Exercise the native source adapters before feeding the production source.

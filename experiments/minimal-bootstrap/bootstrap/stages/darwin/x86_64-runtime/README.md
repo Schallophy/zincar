@@ -16,7 +16,7 @@ the common instruction and workspace logic but cannot establish native
 Darwin correctness.
 
 The extended production transport uses the same checked workspace and
-shared x86 activation-arena logic as Windows. Its additional 340-byte
+shared x86 activation-arena logic as Windows. Its additional 353-byte
 production_io.s listing implements normal Darwin file operations,
 read/write mappings, normalized stat (caller record unchanged on error),
 and translation of the LC_MAIN argument registers to the compiler's
