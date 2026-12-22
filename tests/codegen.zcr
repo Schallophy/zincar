@@ -1,48 +1,21 @@
 // codegen.zcr — S3f: the lowering layer (AST -> IR).
 //
 // Replaces tests/codegen.sh. After the freeze the Python codegen is no longer
-// the reference. The judge is: golden IR for valid sources, golden diagnostics
-// for bad semantics, a lossless zincar-ir round trip, and size/determinism.
+// the reference. The judges are: structural, deterministic canonical IR for
+// valid sources; inline diagnostics for bad semantics; a lossless zincar-ir
+// round trip; interpreter behavior; and size/determinism.
 //
-// Include expansion uses zincar-flat; Python only compiles the seed.
+// Include expansion uses zincar-flat; Python only compiles the seed and runs
+// the frozen IR interpreter as a semantic oracle.
 
 include "lib/suite.zcr";
 
 const OUT_CAP = 1048576;
-const GOLD_CAP = 1048576;
 const ERR_CAP = 65536;
 const CAS_CAP = 4194304;
 
 // ---------------------------------------------------------------------------
 // Suite-local helpers.
-
-fn cg_env(envb, env, path, update) i64 {
-    var q = tst_append(envb, 0, "PATH=");
-    q = tst_append(envb, q, path);
-    put8(envb + q, 0);
-    let p1 = q + 1;
-    put64(env, envb);
-    if (update != 0) {
-        q = tst_append(envb, p1, "UPDATE=1");
-        put8(envb + q, 0);
-        put64(env + 8, envb + p1);
-        put64(env + 16, 0);
-        return q + 1;
-    }
-    put64(env + 8, 0);
-    return p1;
-}
-
-fn cg_update(sp) i64 {
-    let argc = zcr_argc(sp);
-    let envp = sp + 16 + argc * 8;
-    var i = 0;
-    while (get64(envp + i * 8) != 0) {
-        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
 
 fn cg_err(argv, envp, buf, cap) i64 {
     let fds = alloc(8);
@@ -93,87 +66,6 @@ fn cg_norm(buf, n, scratch) i64 {
     }
     put8(buf + o, 0);
     return o;
-}
-
-fn cg_set(dst, s) i64 {
-    let q = tst_append(dst, 0, s);
-    put8(dst + q, 0);
-    return q;
-}
-
-fn cg_line_start(p, n, at) i64 {
-    var i = at;
-    while (i > 0 && get8(p + i - 1) != 10) { i = i - 1; }
-    return i;
-}
-
-fn cg_line_end(p, n, at) i64 {
-    var i = at;
-    while (i < n && get8(p + i) != 10) { i = i + 1; }
-    return i;
-}
-
-fn cg_diff(got, n, want, m) {
-    var lim = n;
-    if (m < lim) { lim = m; }
-    var i = 0;
-    while (i < lim && get8(got + i) == get8(want + i)) { i = i + 1; }
-    var ln = 1;
-    var k = 0;
-    while (k < i) {
-        if (get8(got + k) == 10) { ln = ln + 1; }
-        k = k + 1;
-    }
-    tst_out("      first difference at line ");
-    tst_putn(ln);
-    tst_out("\n");
-    if (i < n) {
-        let s = cg_line_start(got, n, i);
-        let e = cg_line_end(got, n, s);
-        tst_out("      got:  ");
-        tst_outn(got + s, e - s);
-        tst_out("\n");
-    }
-    if (i < m) {
-        let s = cg_line_start(want, m, i);
-        let e = cg_line_end(want, m, s);
-        tst_out("      want: ");
-        tst_outn(want + s, e - s);
-        tst_out("\n");
-    }
-    return 0;
-}
-
-fn cg_golden(st, name, rel, got, n, env, update) i64 {
-    let gp = alloc(1024);
-    tst_cat(gp, "tests/golden/codegen/", rel);
-    if (update != 0) {
-        if (tst_write_n(gp, got, n, env) != 0) {
-            tst_bad(st, "cannot update the golden");
-            return 0;
-        }
-        let d = alloc(1024);
-        tst_cat(d, name, ": golden updated");
-        tst_ok(st, d);
-        return 0;
-    }
-    let want = alloc(GOLD_CAP);
-    let m = tst_read(gp, want, GOLD_CAP - 1);
-    if (m < 0) {
-        let d = alloc(1024);
-        tst_cat(d, name, ": missing golden");
-        tst_bad(st, d);
-        return 0;
-    }
-    if (tst_eq(got, n, want, m) == 1) {
-        tst_ok(st, name);
-        return 0;
-    }
-    let d = alloc(1024);
-    tst_cat(d, name, ": differs from golden");
-    tst_bad(st, d);
-    cg_diff(got, n, want, m);
-    return 0;
 }
 
 fn cg_shell(st, tools, scratch, src, out, desc, env, tflag) i64 {
@@ -241,32 +133,140 @@ fn cg_pre(st, flat, src, dst, env, errb, errcap) i64 {
     return 1;
 }
 
-fn cg_one(st, gen, src, name, rel, gotpath, env, update, out, cap, errb, errcap) i64 {
+// Lower src, lower it again independently, and read the generated text back
+// through zincar-ir. Returns the IR length or 0 on failure.
+fn cg_lower_checked(st, gen, ir, src, label, env, out, cap, peer, errb, errcap, irfile) i64 {
     let av = alloc(4 * 8);
     put64(av + 0, gen);
     put64(av + 8, src);
     put64(av + 16, 0);
-    let r = tst_capture(av, env, out, cap);
-    if (tst_code(r) != 0) {
+    let r1 = tst_capture(av, env, out, cap);
+    if (tst_code(r1) != 0) {
         let er = cg_err(av, env, errb, errcap);
         put64(st + 8, get64(st + 8) + 1);
         tst_out("  \x1b[31m✗\x1b[0m ");
-        tst_out(name);
+        tst_out(label);
         tst_out(": lowering failed (exit ");
-        tst_putn(tst_code(r));
+        tst_putn(tst_code(r1));
         tst_out("): ");
         tst_outn(errb, tst_first_line(errb, tst_len(er)));
         tst_out("\n");
         return 0;
     }
-    if (gotpath != 0) {
-        tst_write_n(gotpath, out, tst_len(r), env);
+    let n = tst_len(r1);
+    if (n <= 0 || n >= cap || get8(out + n - 1) != 10) {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": empty, truncated, or unterminated IR\n");
+        return 0;
     }
-    cg_golden(st, name, rel, out, tst_len(r), env, update);
+    let r2 = tst_capture(av, env, peer, cap);
+    if (tst_code(r2) != 0 || tst_len(r2) != n || tst_eq(out, n, peer, n) == 0) {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": repeated lowering differs\n");
+        return 0;
+    }
+    if (tst_write_n(irfile, out, n, env) != 0) {
+        tst_bad(st, "cannot write the generated IR for the reader");
+        return 0;
+    }
+    let iav = alloc(4 * 8);
+    put64(iav + 0, ir);
+    put64(iav + 8, irfile);
+    put64(iav + 16, 0);
+    let r3 = tst_capture(iav, env, peer, cap);
+    if (tst_code(r3) != 0 || tst_len(r3) != n || tst_eq(out, n, peer, n) == 0) {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": IR reader/writer round-trip differs\n");
+        return 0;
+    }
+    let d = alloc(1024);
+    tst_cat(d, label, ": deterministic canonical IR");
+    tst_ok(st, d);
+    return n;
+}
+
+fn cg_expect_ir(st, label, out, n, needles, count) i64 {
+    var i = 0;
+    while (i < count) {
+        let s = get64(needles + i * 8);
+        if (tst_find(out, n, s) < 0) {
+            put64(st + 8, get64(st + 8) + 1);
+            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out(label);
+            tst_out(": missing ");
+            tst_out(s);
+            tst_out("\n");
+            return 0;
+        }
+        i = i + 1;
+    }
+    tst_ok(st, label);
+    return 1;
+}
+
+fn cg_interp(st, py, script, irfile, arg, dir, env, want_code, want_out, label, buf, cap) i64 {
+    let av = alloc(6 * 8);
+    put64(av + 0, py);
+    put64(av + 8, script);
+    put64(av + 16, irfile);
+    var k = 3;
+    if (arg != 0) {
+        put64(av + 24, arg);
+        k = 4;
+    }
+    put64(av + k * 8, 0);
+    var r = 0;
+    if (dir != 0) {
+        r = tst_capture_all_in(av, dir, env, buf, cap);
+    } else {
+        r = tst_capture_all(av, env, buf, cap);
+    }
+    if (tst_code(r) == want_code && tst_eq(buf, tst_len(r), want_out, zcr_strlen(want_out)) == 1) {
+        tst_ok(st, label);
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": interpreter exit ");
+        tst_putn(tst_code(r));
+        tst_out(" output [");
+        tst_outn(buf, tst_len(r));
+        tst_out("]\n");
+    }
     return 0;
 }
 
-fn cg_reject(st, gen, src, label, rel, scratch, env, update, errb, errcap) i64 {
+fn cg_positive(st, gen, ir, src, label, needles, nneedles, env, out, cap, peer,
+               errb, errcap, irfile, py, script, dir, want_code, want_out) i64 {
+    let n = cg_lower_checked(st, gen, ir, src, label, env, out, cap, peer, errb, errcap, irfile);
+    if (n == 0) { return 0; }
+    let d = alloc(1024);
+    tst_cat(d, label, ": structural IR");
+    cg_expect_ir(st, d, out, n, needles, nneedles);
+    let d2 = alloc(1024);
+    tst_cat(d2, label, ": interpreter behavior");
+    cg_interp(st, py, script, irfile, 0, dir, env, want_code, want_out, d2, peer, cap);
+    return n;
+}
+
+fn cg_check_ref(st, label, out, n, path) i64 {
+    let buf = alloc(OUT_CAP);
+    let m = tst_read(path, buf, OUT_CAP - 1);
+    if (m >= 0 && tst_eq(out, n, buf, m) == 1) {
+        tst_ok(st, label);
+        return 1;
+    }
+    tst_bad(st, label);
+    return 0;
+}
+
+fn cg_reject(st, gen, src, label, want, scratch, env, errb, errcap) i64 {
     let av = alloc(4 * 8);
     put64(av + 0, gen);
     put64(av + 8, src);
@@ -291,7 +291,16 @@ fn cg_reject(st, gen, src, label, rel, scratch, env, update, errb, errcap) i64 {
     let n = cg_norm(errb, tst_len(r), scratch);
     let d = alloc(1024);
     tst_cat(d, label, " (diagnostic)");
-    cg_golden(st, d, rel, errb, n, env, update);
+    if (tst_eq(errb, n, want, zcr_strlen(want)) == 1) {
+        tst_ok(st, d);
+    } else {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(d);
+        tst_out(": got [");
+        tst_outn(errb, tst_first_line(errb, n));
+        tst_out("]\n");
+    }
     return 0;
 }
 
@@ -359,13 +368,25 @@ fn main(hp, sp) i64 {
     let scratch = zcr_argv(sp, 2);
     let target = zcr_argv(sp, 3);
     let path = zcr_argv(sp, 4);
-    let update = cg_update(sp);
+    let python = zcr_argv(sp, 5);
     let st = alloc(16);
     tst_reset(st);
 
     let envb = alloc(8192);
     let env = alloc(24);
-    cg_env(envb, env, path, update);
+    tst_env(envb, env, path);
+
+    let pwdav = alloc(3 * 8);
+    put64(pwdav + 0, "/bin/pwd");
+    put64(pwdav + 8, 0);
+    let root = alloc(1024);
+    let pr = tst_capture(pwdav, env, root, 1023);
+    let rn = tst_trim_nl(root, tst_len(pr));
+    put8(root + rn, 0);
+    let interp = alloc(1024);
+    var ip = tst_append(interp, 0, root);
+    ip = tst_append(interp, ip, "/ir/interp.py");
+    put8(interp + ip, 0);
 
     let tflag = alloc(256);
     tst_cat(tflag, "--target=", target);
@@ -377,8 +398,8 @@ fn main(hp, sp) i64 {
     tst_path(ir, scratch, "zincar-ir");
 
     let out = alloc(OUT_CAP);
+    let peer = alloc(OUT_CAP);
     let errb = alloc(ERR_CAP);
-    let rel = alloc(1024);
 
     tst_out("[1/6] Build: seed1 / seed-as -> zincar-flat / zincar-gen / zincar-ir\n");
     if (cg_shell(st, tools, scratch, "compiler/flat.zcr", flat, "zincar flat/gen/ir or seed tool build failed", env, tflag) == 0 ||
@@ -392,62 +413,167 @@ fn main(hp, sp) i64 {
     tst_path(flatout, scratch, "flat.zcr");
     let gotir = alloc(1024);
     tst_path(gotir, scratch, "got.ir");
+    let nd = alloc(16 * 8);
 
-    tst_out("[2/6] golden: all examples .zcr\n");
-    let examples = alloc(7 * 8);
-    put64(examples + 0, "bits.zcr");
-    put64(examples + 8, "fib.zcr");
-    put64(examples + 16, "gcd.zcr");
-    put64(examples + 24, "hello.zcr");
-    put64(examples + 32, "logic.zcr");
-    put64(examples + 40, "sum.zcr");
-    put64(examples + 48, "wc.zcr");
+    let wcdir = alloc(1024);
+    tst_path(wcdir, scratch, "wcdir");
+    tst_mkdir(wcdir);
+    let wcreadme = alloc(1024);
+    tst_path(wcreadme, wcdir, "README.md");
+    if (tst_write_str(wcreadme, "one two\nthree\n", env) != 0) {
+        tst_bad(st, "cannot write the wc interpreter input");
+    }
 
-    var i = 0;
-    while (i < 7) {
-        let name = get64(examples + i * 8);
-        let file = alloc(1024);
-        tst_path(file, "examples", name);
-        let base = alloc(64);
-        var bq = 0;
-        while (get8(name + bq) != 0 && get8(name + bq) != 46) {
-            put8(base + bq, get8(name + bq));
-            bq = bq + 1;
-        }
-        put8(base + bq, 0);
-        let relir = alloc(1024);
-        var rq = tst_cat(relir, "ir/", base);
-        rq = tst_append(relir, rq, ".ir");
-        put8(relir + rq, 0);
-        if (zcr_strcmp(name, "hello.zcr") == 0 || zcr_strcmp(name, "wc.zcr") == 0) {
-            if (cg_pre(st, flat, file, flatout, env, errb, ERR_CAP - 1) != 0) {
-                let dn = alloc(1024);
-                tst_cat(dn, name, " (after expansion)");
-                cg_one(st, gen, flatout, dn, relir, 0, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-            }
-        } else {
-            cg_one(st, gen, file, name, relir, 0, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-        }
-        i = i + 1;
+    tst_out("[2/6] Examples: structural canonical IR and interpreter behavior\n");
+    let src = alloc(1024);
+    var nc = 0;
+
+    tst_path(src, "examples", "bits.zcr");
+    nc = 0;
+    put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+    put64(nd + nc * 8, "240 & 60"); nc = nc + 1;
+    put64(nd + nc * 8, "!= 48"); nc = nc + 1;
+    put64(nd + nc * 8, "1 << 10"); nc = nc + 1;
+    put64(nd + nc * 8, "1024 >> 5"); nc = nc + 1;
+    put64(nd + nc * 8, "0 ^ -1"); nc = nc + 1;
+    put64(nd + nc * 8, "5 ^ 3"); nc = nc + 1;
+    put64(nd + nc * 8, "5 | 2"); nc = nc + 1;
+    put64(nd + nc * 8, "0 - 5"); nc = nc + 1;
+    put64(nd + nc * 8, "br "); nc = nc + 1;
+    put64(nd + nc * 8, "ret 42"); nc = nc + 1;
+    cg_positive(st, gen, ir, src, "bits.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
+                errb, ERR_CAP - 1, gotir, python, interp, 0, 42, "");
+
+    tst_path(src, "examples", "fib.zcr");
+    nc = 0;
+    put64(nd + nc * 8, "fn fib(p0):"); nc = nc + 1;
+    put64(nd + nc * 8, "p0 < 2"); nc = nc + 1;
+    put64(nd + nc * 8, "p0 - 1"); nc = nc + 1;
+    put64(nd + nc * 8, "p0 - 2"); nc = nc + 1;
+    put64(nd + nc * 8, "call fib("); nc = nc + 1;
+    put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+    put64(nd + nc * 8, "t0 = 10"); nc = nc + 1;
+    let fib_n = cg_positive(st, gen, ir, src, "fib.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
+                         errb, ERR_CAP - 1, gotir, python, interp, 0, 55, "");
+    if (fib_n != 0) {
+        cg_check_ref(st, "fib.zcr matches hand-written examples/fib10.ir", out, fib_n, "examples/fib10.ir");
+    }
+
+    tst_path(src, "examples", "gcd.zcr");
+    nc = 0;
+    put64(nd + nc * 8, "fn gcd(p0, p1):"); nc = nc + 1;
+    put64(nd + nc * 8, "p1 == 0"); nc = nc + 1;
+    put64(nd + nc * 8, "p0 % p1"); nc = nc + 1;
+    put64(nd + nc * 8, "call gcd(p1, t1)"); nc = nc + 1;
+    put64(nd + nc * 8, "t0 = 1071"); nc = nc + 1;
+    put64(nd + nc * 8, "t1 = 462"); nc = nc + 1;
+    put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+    cg_positive(st, gen, ir, src, "gcd.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
+                errb, ERR_CAP - 1, gotir, python, interp, 0, 21, "");
+
+    tst_path(src, "examples", "hello.zcr");
+    if (cg_pre(st, flat, src, flatout, env, errb, ERR_CAP - 1) != 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn zcr_strlen("); nc = nc + 1;
+        put64(nd + nc * 8, "fn zcr_println("); nc = nc + 1;
+        put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+        put64(nd + nc * 8, "hello, zincar"); nc = nc + 1;
+        put64(nd + nc * 8, "syscall write("); nc = nc + 1;
+        put64(nd + nc * 8, "1 + 1 = "); nc = nc + 1;
+        put64(nd + nc * 8, "zcr_strlen(\\\"abcd\\\") = "); nc = nc + 1;
+        cg_positive(st, gen, ir, flatout, "hello.zcr (after expansion)", nd, nc, env,
+                    out, OUT_CAP - 1, peer, errb, ERR_CAP - 1, gotir, python, interp, 0, 0,
+                    "hello, zincar\n1 + 1 = 2\nzcr_strlen(\"abcd\") = 4\n");
+    }
+
+    tst_path(src, "examples", "logic.zcr");
+    nc = 0;
+    put64(nd + nc * 8, "fn count(p0):"); nc = nc + 1;
+    put64(nd + nc * 8, "fn sum_odd(p0):"); nc = nc + 1;
+    put64(nd + nc * 8, "fn sign(p0):"); nc = nc + 1;
+    put64(nd + nc * 8, "call count("); nc = nc + 1;
+    put64(nd + nc * 8, "call sum_odd("); nc = nc + 1;
+    put64(nd + nc * 8, "call sign("); nc = nc + 1;
+    put64(nd + nc * 8, "% 2"); nc = nc + 1;
+    put64(nd + nc * 8, "% 3"); nc = nc + 1;
+    put64(nd + nc * 8, "ret 7"); nc = nc + 1;
+    cg_positive(st, gen, ir, src, "logic.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
+                errb, ERR_CAP - 1, gotir, python, interp, 0, 7, "");
+
+    tst_path(src, "examples", "sum.zcr");
+    nc = 0;
+    put64(nd + nc * 8, "fn sum(p0):"); nc = nc + 1;
+    put64(nd + nc * 8, "t1 < p0"); nc = nc + 1;
+    put64(nd + nc * 8, "t0 + t1"); nc = nc + 1;
+    put64(nd + nc * 8, "call sum("); nc = nc + 1;
+    put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+    put64(nd + nc * 8, "t0 = 10"); nc = nc + 1;
+    let sn = cg_positive(st, gen, ir, src, "sum.zcr", nd, nc, env, out, OUT_CAP - 1, peer,
+                         errb, ERR_CAP - 1, gotir, python, interp, 0, 45, "");
+    if (sn != 0) {
+        cg_check_ref(st, "sum.zcr matches hand-written examples/sum10.ir", out, sn, "examples/sum10.ir");
+    }
+
+    tst_path(src, "examples", "wc.zcr");
+    if (cg_pre(st, flat, src, flatout, env, errb, ERR_CAP - 1) != 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn zcr_readfile("); nc = nc + 1;
+        put64(nd + nc * 8, "fn count_lines(p0, p1):"); nc = nc + 1;
+        put64(nd + nc * 8, "fn is_space(p0):"); nc = nc + 1;
+        put64(nd + nc * 8, "fn count_words(p0, p1):"); nc = nc + 1;
+        put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+        put64(nd + nc * 8, "README.md"); nc = nc + 1;
+        put64(nd + nc * 8, "bytes, "); nc = nc + 1;
+        put64(nd + nc * 8, "lines, "); nc = nc + 1;
+        put64(nd + nc * 8, "words"); nc = nc + 1;
+        cg_positive(st, gen, ir, flatout, "wc.zcr (after expansion)", nd, nc, env,
+                    out, OUT_CAP - 1, peer, errb, ERR_CAP - 1, gotir, python, interp, wcdir, 0,
+                    "14 bytes, 2 lines, 3 words\n");
     }
 
     // Lock down declaration-order tags, canonical unused words and sret.
     let enumsrc = alloc(1024);
     tst_path(enumsrc, scratch, "result.zcr");
     tst_write_str(enumsrc, "enum R { Pair(i64, i64), One(i64) }\nfn make(v: i64) R { return R.One(v); }\nfn main() { match (make(42)) { case One(x) { return x; } case Pair(a,b) { return a+b; } } }\n", env);
-    cg_set(rel, "ir/result.ir");
-    cg_one(st, gen, enumsrc, "enum tag, payload words and sret", rel, 0, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    nc = 0;
+    put64(nd + nc * 8, "fn make(p0, p1):"); nc = nc + 1;
+    put64(nd + nc * 8, "alloca 24"); nc = nc + 1;
+    put64(nd + nc * 8, "store[t0 + 0] = 1"); nc = nc + 1;
+    put64(nd + nc * 8, "store[t0 + 8] = p1"); nc = nc + 1;
+    put64(nd + nc * 8, "store[t0 + 16] = 0"); nc = nc + 1;
+    put64(nd + nc * 8, "store[p0 + 0] = t1"); nc = nc + 1;
+    put64(nd + nc * 8, "store[p0 + 8] = t2"); nc = nc + 1;
+    put64(nd + nc * 8, "store[p0 + 16] = t3"); nc = nc + 1;
+    put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+    put64(nd + nc * 8, "t1 = 42"); nc = nc + 1;
+    put64(nd + nc * 8, "call make(t0, t1)"); nc = nc + 1;
+    put64(nd + nc * 8, "t2 == 1"); nc = nc + 1;
+    put64(nd + nc * 8, "load[t0 + 8]"); nc = nc + 1;
+    put64(nd + nc * 8, "load[t0 + 16]"); nc = nc + 1;
+    put64(nd + nc * 8, "t5 + t6"); nc = nc + 1;
+    cg_positive(st, gen, ir, enumsrc, "enum tag, payload words and sret", nd, nc, env,
+                out, OUT_CAP - 1, peer, errb, ERR_CAP - 1, gotir, python, interp, 0, 42, "");
 
     let constsrc = alloc(1024);
     tst_path(constsrc, scratch, "const.zcr");
     tst_write_str(constsrc, "const SRC_CAP = 262144;\nconst KB = 1024;\nconst BUF_CAP = 256 * KB;\n\nfn main() {\n    let p = alloc(BUF_CAP);\n    put8(p, 65);\n    let n = SRC_CAP - 262144;\n    return get8(p) + n;\n}\n", env);
-    cg_set(rel, "ir/const.ir");
-    cg_one(st, gen, constsrc, "const: alloc accepts constant expressions", rel, gotir, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-    let gn = tst_read(gotir, out, OUT_CAP - 1);
-    if (tst_find(out, gn, "SRC_CAP") >= 0 || tst_find(out, gn, "BUF_CAP") >= 0) {
-        tst_bad(st, "const: leftover constant name in IR");
-    } else {
-        tst_ok(st, "const: IR contains only numbers");
+    nc = 0;
+    put64(nd + nc * 8, "alloca 262144"); nc = nc + 1;
+    put64(nd + nc * 8, "store1[t0 + 0] = 65"); nc = nc + 1;
+    put64(nd + nc * 8, "t1 = 262144"); nc = nc + 1;
+    put64(nd + nc * 8, "t2 = t1 - 262144"); nc = nc + 1;
+    put64(nd + nc * 8, "load1[t0 + 0]"); nc = nc + 1;
+    put64(nd + nc * 8, "t4 = t3 + t2"); nc = nc + 1;
+    put64(nd + nc * 8, "ret t4"); nc = nc + 1;
+    let cn = cg_positive(st, gen, ir, constsrc, "const: alloc accepts constant expressions",
+                         nd, nc, env, out, OUT_CAP - 1, peer, errb, ERR_CAP - 1,
+                         gotir, python, interp, 0, 65, "");
+    if (cn != 0) {
+        if (tst_find(out, cn, "SRC_CAP") >= 0 || tst_find(out, cn, "BUF_CAP") >= 0) {
+            tst_bad(st, "const: leftover constant name in IR");
+        } else {
+            tst_ok(st, "const: IR contains only numbers");
+        }
     }
 
     tst_out("[3/6] Scale: deterministic, canonical IR for live compiler tools\n");
@@ -455,121 +581,119 @@ fn main(hp, sp) i64 {
     tst_path(scale_flat, scratch, "scale.zcr");
     let scale_ir = alloc(1024);
     tst_path(scale_ir, scratch, "scale.ir");
-    let scale_peer = alloc(OUT_CAP);
     cg_scale(st, flat, gen, ir, "compiler/astdump.zcr", scale_flat, scale_ir,
-             "\nfn ast_dump(", "call ast_dump(", env, out, scale_peer, errb);
+             "\nfn ast_dump(", "call ast_dump(", env, out, peer, errb);
     cg_scale(st, flat, gen, ir, "compiler/gen.zcr", scale_flat, scale_ir,
-             "\nfn cc_front(", "call cc_front(", env, out, scale_peer, errb);
+             "\nfn cc_front(", "call cc_front(", env, out, peer, errb);
 
-    tst_out("[4/6] what should be rejected must be rejected; diagnostics match golden\n");
+    tst_out("[4/6] what should be rejected must be rejected; inline normalized diagnostics\n");
     let neg = alloc(1024);
     tst_path(neg, scratch, "neg.zcr");
-    let relerr = alloc(1024);
 
     tst_write_str(neg, "fn main() {\n    return 1 + y;\n}\n", env);
-    cg_set(relerr, "err/undef.err");
-    cg_reject(st, gen, neg, "undefined variable", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "undefined variable",
+              "<TMP>/neg.zcr:2:16: semantic error: undefined variable y\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn main() {\n    let x = 1;\n    let x = 2;\n    return x;\n}\n", env);
-    cg_set(relerr, "err/dup.err");
-    cg_reject(st, gen, neg, "duplicate definition in the same scope", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "duplicate definition in the same scope",
+              "<TMP>/neg.zcr:3: semantic error: variable x duplicate definition in the same scope\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn main() {\n    let x = 1;\n    x = 2;\n    return x;\n}\n", env);
-    cg_set(relerr, "err/letassign.err");
-    cg_reject(st, gen, neg, "let cannot be reassigned", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "let cannot be reassigned",
+              "<TMP>/neg.zcr:3: semantic error: x is a let binding and cannot be reassigned (use var to change x = ...）\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn f(a) {\n    a = 1;\n    return a;\n}\nfn main() { return 0; }\n", env);
-    cg_set(relerr, "err/readonly.err");
-    cg_reject(st, gen, neg, "argument is read-only", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "argument is read-only",
+              "<TMP>/neg.zcr:2: semantic error: parameter a is read-only: first let m = a; modify m again\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn main() {\n    break;\n    return 0;\n}\n", env);
-    cg_set(relerr, "err/break.err");
-    cg_reject(st, gen, neg, "break not inside loop", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "break not inside loop",
+              "<TMP>/neg.zcr:2: semantic error: break is not in any loop\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn main() {\n    continue;\n    return 0;\n}\n", env);
-    cg_set(relerr, "err/continue.err");
-    cg_reject(st, gen, neg, "continue not inside a loop", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "continue not inside a loop",
+              "<TMP>/neg.zcr:2: semantic error: continue is not in any loop\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn main() {\n    return nope(1);\n}\n", env);
-    cg_set(relerr, "err/undef_fn.err");
-    cg_reject(st, gen, neg, "undefined function", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "undefined function",
+              "<TMP>/neg.zcr:2: semantic error: Undefined function nope\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn add(a, b) { return a + b; }\nfn main() {\n    return add(1);\n}\n", env);
-    cg_set(relerr, "err/arity.err");
-    cg_reject(st, gen, neg, "wrong number of function arguments", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "wrong number of function arguments",
+              "<TMP>/neg.zcr:3: semantic error: function add requires 2 arguments, but 1 were provided\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn f(n) {\n    let p = alloc(n);\n    return p;\n}\nfn main() { return 0; }\n", env);
-    cg_set(relerr, "err/alloc_dyn.err");
-    cg_reject(st, gen, neg, "alloc size must be a literal or constant", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "alloc size must be a literal or constant",
+              "<TMP>/neg.zcr:2: semantic error: The alloc size must be an integer literal or constant (the stack frame is fixed at function entry)\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn main() {\n    let p = alloc(0);\n    return p;\n}\n", env);
-    cg_set(relerr, "err/alloc_zero.err");
-    cg_reject(st, gen, neg, "alloc size must be positive", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "alloc size must be positive",
+              "<TMP>/neg.zcr:2: semantic error: alloc size must be positive, here is 0\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn main() {\n    let x = put8(0, 1);\n    return x;\n}\n", env);
-    cg_set(relerr, "err/void_expr.err");
-    cg_reject(st, gen, neg, "A call with no return value cannot be used as an expression", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "A call with no return value cannot be used as an expression",
+              "<TMP>/neg.zcr:2: semantic error: put8 has no return value, cannot be used in an expression\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn f() { return 1; }\nfn f() { return 2; }\nfn main() { return 0; }\n", env);
-    cg_set(relerr, "err/dup_fn.err");
-    cg_reject(st, gen, neg, "Duplicate function definition", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "Duplicate function definition",
+              "<TMP>/neg.zcr:2: semantic error: function f duplicate definition\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn alloc(n) { return n; }\nfn main() { return 0; }\n", env);
-    cg_set(relerr, "err/builtin.err");
-    cg_reject(st, gen, neg, "builtin function cannot be defined", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "builtin function cannot be defined",
+              "<TMP>/neg.zcr:1: semantic error: alloc is a built-in function and cannot be defined\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "const A = 1;\nconst A = 2;\nfn main() { return 0; }\n", env);
-    cg_set(relerr, "err/const_dup.err");
-    cg_reject(st, gen, neg, "duplicate const definition", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "duplicate const definition",
+              "<TMP>/neg.zcr:2: semantic error: constant A duplicate definition\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "const A = B;\nfn main() { return A; }\n", env);
-    cg_set(relerr, "err/const_undef.err");
-    cg_reject(st, gen, neg, "const reference undefined", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "const reference undefined",
+              "<TMP>/neg.zcr:1: semantic error: Undefined constant B\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "const f = 1;\nfn f() { return 0; }\n", env);
-    cg_set(relerr, "err/const_fn.err");
-    cg_reject(st, gen, neg, "const has the same name as a function", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "const has the same name as a function",
+              "<TMP>/neg.zcr:1: semantic error: f is already a function name and cannot be used as a constant name\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "const A = \"x\";\nfn main() { return 0; }\n", env);
-    cg_set(relerr, "err/const_str.err");
-    cg_reject(st, gen, neg, "const cannot be a string", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "const cannot be a string",
+              "<TMP>/neg.zcr:1: semantic error: constant A value must be a constant expression: an integer literal, a defined constant, or an operation between them\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn main() {\n    const A = 1;\n    return A;\n}\n", env);
-    cg_set(relerr, "err/const_nested.err");
-    cg_reject(st, gen, neg, "'const is only allowed at the top level'", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "'const is only allowed at the top level'",
+              "<TMP>/neg.zcr:2:5: syntax error: Expected expression, actually read 'const'\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn main() {\n    return 1.missing();\n}\n", env);
-    cg_set(relerr, "err/method_undef.err");
-    cg_reject(st, gen, neg, "undefined method", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "undefined method",
+              "<TMP>/neg.zcr:2: semantic error: undefined method missing\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn add(a, b) { return a + b; }\nfn main() {\n    return 1.add();\n}\n", env);
-    cg_set(relerr, "err/method_arity.err");
-    cg_reject(st, gen, neg, "wrong method argument count", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "wrong method argument count",
+              "<TMP>/neg.zcr:3: semantic error: method add requires 2 arguments including the receiver, but 1 were provided\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn f() { return 1; }\nfn main() {\n    return 1.f();\n}\n", env);
-    cg_set(relerr, "err/method_norecv.err");
-    cg_reject(st, gen, neg, "zero-parameter function as method", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "zero-parameter function as method",
+              "<TMP>/neg.zcr:3: semantic error: function f takes no parameters and cannot be called as a method\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_write_str(neg, "fn takes(s: str) { return 0; }\nfn main() {\n    return 1.takes();\n}\n", env);
-    cg_set(relerr, "err/method_type.err");
-    cg_reject(st, gen, neg, "wrong method receiver type", relerr, scratch, env, update, errb, ERR_CAP - 1);
+    cg_reject(st, gen, neg, "wrong method receiver type",
+              "<TMP>/neg.zcr:3: semantic error: argument 1 of takes expects str, got i64 (string and non-string values do not mix; wrap the reinterpretation in unsafe { ... })\n", scratch, env, errb, ERR_CAP - 1);
 
     tst_out("[5/6] Artifact must be canonical IR (lossless zincar-ir round-trip)\n");
-    let canon = alloc(1024);
+    let canon = alloc(3 * 8);
     put64(canon + 0, "fib");
     put64(canon + 8, "sum");
     put64(canon + 16, "logic");
-    i = 0;
+    var i = 0;
     while (i < 3) {
         let base = get64(canon + i * 8);
-        let src = alloc(1024);
-        tst_path(src, "examples", base);
-        let q = zcr_strlen(src);
-        put8(src + q, 46);
-        put8(src + q + 1, 122);
-        put8(src + q + 2, 99);
-        put8(src + q + 3, 114);
-        put8(src + q + 4, 0);
+        let csrc = alloc(1024);
+        tst_path(csrc, "examples", base);
+        let q = zcr_strlen(csrc);
+        put8(csrc + q, 46);
+        put8(csrc + q + 1, 122);
+        put8(csrc + q + 2, 99);
+        put8(csrc + q + 3, 114);
+        put8(csrc + q + 4, 0);
         let irf = alloc(1024);
         tst_path(irf, scratch, base);
         let q2 = zcr_strlen(irf);
@@ -579,7 +703,7 @@ fn main(hp, sp) i64 {
         put8(irf + q2 + 3, 0);
         let av = alloc(4 * 8);
         put64(av + 0, gen);
-        put64(av + 8, src);
+        put64(av + 8, csrc);
         put64(av + 16, 0);
         let r = tst_capture(av, env, out, OUT_CAP - 1);
         if (tst_code(r) != 0 || tst_write_n(irf, out, tst_len(r), env) != 0) {
