@@ -119,7 +119,7 @@ automatically and expressions are not reordered.
 - **Atomic in-place writes.** Output is fully built in memory first. `--write`
   formats and validates every target before writing any of them, so a format
   error leaves all targets untouched. Each changed file is written to a
-  sibling temporary, synced by close, `chmod`'d to the original permission bits
+  sibling temporary, closed, `chmod`'d to the original permission bits
   (`0777` plus special bits from `stat`), and published by atomic rename.
   Unchanged files are not rewritten.
 - **Line endings.** The formatter detects CRLF versus LF from existing

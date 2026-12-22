@@ -58,6 +58,7 @@ const FMT_CHAR = 11;
 const FMT_NUMBER = 12;
 const FMT_UNMATCH = 13;
 const FMT_UNCLOSED = 14;
+const FMT_TOKEN_CHANGE = 15;
 
 const MAX_IO = 4611686018427387903;
 
@@ -249,6 +250,9 @@ unsafe fn err_message(code) str {
     }
     if (code == FMT_UNMATCH) {
         return "unmatched closing delimiter";
+    }
+    if (code == FMT_TOKEN_CHANGE) {
+        return "formatting would change the token stream";
     }
     if (code == FMT_UNCLOSED) {
         return "unclosed delimiter";
@@ -1680,6 +1684,34 @@ unsafe fn format_tokens(src, n, ts, eol, out, err) i64 {
     return 1;
 }
 
+// Re-scan the result so a spacing rule cannot silently join or split tokens.
+unsafe fn tokens_preserved(src, ts, out, err, eol) i64 {
+    var formatted: [3]i64 = [];
+    let ft = ptr(formatted);
+    let result = get64(out);
+    var ok = scan_tokens(result, get64(out + 8), ft, err, eol);
+    let count = get64(ts + 8);
+    if (ok != 0 && count != get64(ft + 8)) {
+        ok = 0;
+    }
+    var i = 0;
+    while (ok != 0 && i < count) {
+        let a = tok_at(ts, i);
+        let b = tok_at(ft, i);
+        if (get64(a + TOK_KIND) != get64(b + TOK_KIND) ||
+            bytes_equal(src + get64(a + TOK_START), get64(a + TOK_LEN),
+                        result + get64(b + TOK_START), get64(b + TOK_LEN)) == 0) {
+            ok = 0;
+        }
+        i = i + 1;
+    }
+    tl_release(ft);
+    if (ok == 0) {
+        err_set(err, FMT_TOKEN_CHANGE, 1, 1);
+    }
+    return ok;
+}
+
 // Format src[0..n) into out (a 24-byte hb header). Returns 1 on success, 0 on
 // malformed input (err holds code/line/col). On failure out is left empty.
 unsafe fn format_source(src, n, out, err) i64 {
@@ -1707,6 +1739,9 @@ unsafe fn format_source(src, n, out, err) i64 {
     }
     if (ok != 0) {
         ok = format_tokens(src, n, ts, get64(eol), out, err);
+    }
+    if (ok != 0) {
+        ok = tokens_preserved(src, ts, out, err, eol);
     }
     tl_release(ts);
     sys_mem_free(ts, 24);
