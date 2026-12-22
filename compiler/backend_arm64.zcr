@@ -739,6 +739,13 @@ fn am_global_sym(g, r, sym) {
 	if (slen(sym) > pl && zcr_strncmp(sdata(sym), pfx, pl) == 0) {
 		let p = sdata(sym) + pl;
 		let n = slen(sym) - pl;
+		// Mach-O arm64 takes the address of imported C functions through the
+		// GOT; a direct @PAGE/@PAGEOFF fixup cannot resolve a dylib symbol.
+		if (get64(get64(g) + 136) == TGT_ARM) {
+			am_beg(g); bo(g, "adrp "); bo(g, r); bo(g, ", _"); bo_raw(g, p, n); bo(g, "@GOTPAGE"); bo_end(g);
+			am_beg(g); bo(g, "ldr "); bo(g, r); bo(g, ", ["); bo(g, r); bo(g, ", _"); bo_raw(g, p, n); bo(g, "@GOTPAGEOFF]"); bo_end(g);
+			return 0;
+		}
 		am_beg(g); bo(g, "adrp "); bo(g, r); bo(g, ", _"); bo_raw(g, p, n); bo(g, "@PAGE"); bo_end(g);
 		am_beg(g); bo(g, "add "); bo(g, r); bo(g, ", "); bo(g, r); bo(g, ", _"); bo_raw(g, p, n); bo(g, "@PAGEOFF"); bo_end(g);
 		return 0;

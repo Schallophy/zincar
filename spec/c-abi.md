@@ -594,6 +594,10 @@ calling it or forwarding it to C. A non-function-pointer target, a non-pointer
 source expression (including a plain integer), or a declaration outside
 `emit-c-abi` mode is rejected.
 
+On macOS arm64, taking `&name` of an imported C function loads its address
+through the Mach-O GOT (`@GOTPAGE`/`@GOTPAGEOFF`), so dylib functions such as
+`objc_msgSend` or libc symbols can be invoked through a typed function pointer.
+
 A local variable or parameter of function-pointer type is called directly as
 `f(args...)`. The call requires an `unsafe` context even in `--raw` mode,
 checks arity and argument types, and supports integer, handle, string/buffer
