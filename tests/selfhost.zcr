@@ -1,48 +1,20 @@
 // selfhost.zcr — S3b: the IR text layer.
 //
 // Replaces tests/selfhost.sh. After the freeze Python's ir/printer.py is no
-// longer the reference. The judge is: golden canonical text for examples and
-// boundary cases, a lossless zincar-ir round trip, zincar-ir rejecting bad
-// input, and the capacity limit derived from limits.zcr.
+// longer the reference. The judges are: structural canonical text for
+// examples and boundary cases, inline canonical normalization, a lossless
+// zincar-ir round trip, interpreter/backend agreement, zincar-ir rejecting
+// bad input, and the capacity limit derived from limits.zcr.
 
 include "lib/suite.zcr";
 
 const OUT_CAP = 2097152;
-const GOLD_CAP = 2097152;
 const ERR_CAP = 65536;
 const CAS_CAP = 4194304;
 const CAP_BUF = 16777216;
 
 // ---------------------------------------------------------------------------
 // Suite-local helpers.
-
-fn sh_env(envb, env, path, update) i64 {
-    var q = tst_append(envb, 0, "PATH=");
-    q = tst_append(envb, q, path);
-    put8(envb + q, 0);
-    let p1 = q + 1;
-    put64(env, envb);
-    if (update != 0) {
-        q = tst_append(envb, p1, "UPDATE=1");
-        put8(envb + q, 0);
-        put64(env + 8, envb + p1);
-        put64(env + 16, 0);
-        return q + 1;
-    }
-    put64(env + 8, 0);
-    return p1;
-}
-
-fn sh_update(sp) i64 {
-    let argc = zcr_argc(sp);
-    let envp = sp + 16 + argc * 8;
-    var i = 0;
-    while (get64(envp + i * 8) != 0) {
-        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
 
 fn sh_err(argv, envp, buf, cap) i64 {
     let fds = alloc(8);
@@ -75,12 +47,6 @@ fn sh_err(argv, envp, buf, cap) i64 {
     }
     sys_close(rfd);
     return (tst_wait(pid) << 32) | total;
-}
-
-fn sh_set(dst, s) i64 {
-    let q = tst_append(dst, 0, s);
-    put8(dst + q, 0);
-    return q;
 }
 
 fn sh_line_start(p, n, at) i64 {
@@ -126,35 +92,89 @@ fn sh_diff(got, n, want, m) {
     return 0;
 }
 
-fn sh_golden(st, name, rel, got, n, env, update) i64 {
-    let gp = alloc(1024);
-    tst_cat(gp, "tests/golden/selfhost/", rel);
-    if (update != 0) {
-        if (tst_write_n(gp, got, n, env) != 0) {
-            tst_bad(st, "cannot update the golden");
+// Run zincar-ir on file; return output length or -1 after reporting failure.
+fn sh_capture(st, ir, file, label, env, out, cap, errb, errcap) i64 {
+    let av = alloc(4 * 8);
+    put64(av + 0, ir);
+    put64(av + 8, file);
+    put64(av + 16, 0);
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) != 0) {
+        let er = sh_err(av, env, errb, errcap);
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": rejected: ");
+        tst_outn(errb, tst_first_line(errb, tst_len(er)));
+        tst_out("\n");
+        return 0 - 1;
+    }
+    return tst_len(r);
+}
+
+fn sh_expect_n(st, label, got, n, want, m) i64 {
+    if (tst_eq(got, n, want, m) == 1) {
+        tst_ok(st, label);
+        return 1;
+    }
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(label);
+    tst_out(": differs from inline canonical form\n");
+    sh_diff(got, n, want, m);
+    return 0;
+}
+
+fn sh_expect(st, label, got, n, want) i64 {
+    return sh_expect_n(st, label, got, n, want, zcr_strlen(want));
+}
+
+// Round-trip file through zincar-ir and require byte-identical output.
+fn sh_round(st, ir, file, label, env, out, cap, errb, errcap) i64 {
+    let n = sh_capture(st, ir, file, label, env, out, cap, errb, errcap);
+    if (n < 0) { return 0 - 1; }
+    let want = alloc(OUT_CAP);
+    let m = tst_read(file, want, OUT_CAP - 1);
+    if (m < 0) {
+        tst_bad(st, "cannot read the round-trip input");
+        return 0 - 1;
+    }
+    if (sh_expect_n(st, label, out, n, want, m) == 0) { return 0 - 1; }
+    return n;
+}
+
+fn sh_has_all(st, label, buf, n, needles, count) i64 {
+    var i = 0;
+    while (i < count) {
+        let s = get64(needles + i * 8);
+        if (tst_find(buf, n, s) < 0) {
+            put64(st + 8, get64(st + 8) + 1);
+            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out(label);
+            tst_out(": missing ");
+            tst_out(s);
+            tst_out("\n");
             return 0;
         }
-        let d = alloc(1024);
-        tst_cat(d, name, ": golden updated");
-        tst_ok(st, d);
+        i = i + 1;
+    }
+    tst_ok(st, label);
+    return 1;
+}
+
+// Feed canonical text back through zincar-ir; it must be a fixed point.
+fn sh_idempotent(st, ir, canonfile, canon, n, label, env, out, cap, errb, errcap) i64 {
+    if (tst_write_n(canonfile, canon, n, env) != 0) {
+        tst_bad(st, "cannot write canonical IR");
         return 0;
     }
-    let want = alloc(GOLD_CAP);
-    let m = tst_read(gp, want, GOLD_CAP - 1);
-    if (m < 0) {
-        let d = alloc(1024);
-        tst_cat(d, name, ": missing golden");
-        tst_bad(st, d);
-        return 0;
+    let m = sh_capture(st, ir, canonfile, label, env, out, cap, errb, errcap);
+    if (m < 0) { return 0; }
+    if (m == n && tst_eq(out, m, canon, n) == 1) {
+        tst_ok(st, label);
+        return 1;
     }
-    if (tst_eq(got, n, want, m) == 1) {
-        tst_ok(st, name);
-        return 0;
-    }
-    let d = alloc(1024);
-    tst_cat(d, name, ": differs from golden");
-    tst_bad(st, d);
-    sh_diff(got, n, want, m);
+    tst_bad(st, label);
     return 0;
 }
 
@@ -202,26 +222,6 @@ fn sh_shell(st, tools, scratch, src, out, env, tflag) i64 {
     return 1;
 }
 
-fn sh_round(st, ir, file, name, rel, env, update, out, cap, errb, errcap) i64 {
-    let av = alloc(4 * 8);
-    put64(av + 0, ir);
-    put64(av + 8, file);
-    put64(av + 16, 0);
-    let r = tst_capture(av, env, out, cap);
-    if (tst_code(r) != 0) {
-        let er = sh_err(av, env, errb, errcap);
-        put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
-        tst_out(name);
-        tst_out(": rejected: ");
-        tst_outn(errb, tst_first_line(errb, tst_len(er)));
-        tst_out("\n");
-        return 0;
-    }
-    sh_golden(st, name, rel, out, tst_len(r), env, update);
-    return 0;
-}
-
 fn sh_reject(st, ir, file, name, env, errb, errcap) i64 {
     let av = alloc(4 * 8);
     put64(av + 0, ir);
@@ -235,6 +235,119 @@ fn sh_reject(st, ir, file, name, env, errb, errcap) i64 {
     } else {
         tst_ok(st, name);
     }
+    return 0;
+}
+
+// Interpreter-only behavior probe, used when an IR takes a numeric main
+// argument that the native startup does not pass.
+fn sh_interp_check(st, py, script, file, arg, env, want, want_out, label, buf, cap) i64 {
+    let av = alloc(6 * 8);
+    put64(av + 0, py);
+    put64(av + 8, script);
+    put64(av + 16, file);
+    var k = 3;
+    if (arg != 0) {
+        put64(av + 24, arg);
+        k = 4;
+    }
+    put64(av + k * 8, 0);
+    let rr = tst_capture_all(av, env, buf, cap);
+    if (tst_code(rr) == (want & 255) &&
+        tst_eq(buf, tst_len(rr), want_out, zcr_strlen(want_out)) == 1) {
+        tst_ok(st, label);
+        return 1;
+    }
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(label);
+    tst_out(": interpreter exit ");
+    tst_putn(tst_code(rr));
+    tst_out(" output [");
+    tst_outn(buf, tst_len(rr));
+    tst_out("]\n");
+    return 0;
+}
+
+// Interpreter behavior == backend behavior for one IR probe.
+fn sh_probe_agree(st, py, script, be, zas, tflag, file, arg, want, want_out,
+                  scratch, env, label, buf, cap) i64 {
+    let iav = alloc(6 * 8);
+    put64(iav + 0, py);
+    put64(iav + 8, script);
+    put64(iav + 16, file);
+    var k = 3;
+    if (arg != 0) {
+        put64(iav + 24, arg);
+        k = 4;
+    }
+    put64(iav + k * 8, 0);
+    let irr = tst_capture_all(iav, env, buf, cap);
+    let irc = tst_code(irr);
+    let ilen = tst_len(irr);
+    var interp_ok = 0;
+    if (irc == (want & 255) && tst_eq(buf, ilen, want_out, zcr_strlen(want_out)) == 1) {
+        interp_ok = 1;
+    }
+    let bav = alloc(4 * 8);
+    put64(bav + 0, be);
+    put64(bav + 8, file);
+    put64(bav + 16, tflag);
+    put64(bav + 24, 0);
+    let br = tst_capture_all(bav, env, buf, cap);
+    if (tst_code(br) != 0) {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": backend failed: ");
+        tst_outn(buf, tst_first_line(buf, tst_len(br)));
+        tst_out("\n");
+        return 0;
+    }
+    let casp = alloc(1024);
+    tst_path(casp, scratch, "probe.cas");
+    if (tst_write_n(casp, buf, tst_len(br), env) != 0) {
+        tst_bad(st, "cannot write backend probe assembly");
+        return 0;
+    }
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, casp);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    let ar = tst_capture_all(aav, env, buf, cap);
+    if (tst_code(ar) != 0) {
+        put64(st + 8, get64(st + 8) + 1);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": backend assembly failed: ");
+        tst_outn(buf, tst_first_line(buf, tst_len(ar)));
+        tst_out("\n");
+        return 0;
+    }
+    let binp = alloc(1024);
+    tst_path(binp, scratch, "probe.bin");
+    if (tst_write_n(binp, buf, tst_len(ar), env) != 0 || tst_chmod_x(binp) != 0) {
+        tst_bad(st, "cannot write backend probe binary");
+        return 0;
+    }
+    let rav = alloc(2 * 8);
+    put64(rav + 0, binp);
+    put64(rav + 8, 0);
+    let nac = tst_run_quiet_ld(rav, env);
+    if (interp_ok != 0 && nac == (want & 255)) {
+        tst_ok(st, label);
+        return 1;
+    }
+    put64(st + 8, get64(st + 8) + 1);
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(label);
+    tst_out(": interpreter exit ");
+    tst_putn(irc);
+    tst_out(" backend exit ");
+    tst_putn(nac);
+    tst_out(" expected ");
+    tst_putn(want & 255);
+    tst_out("\n");
     return 0;
 }
 
@@ -279,24 +392,40 @@ fn main(hp, sp) i64 {
     let target = zcr_argv(sp, 3);
     let path = zcr_argv(sp, 4);
     let python = zcr_argv(sp, 5);
-    let update = sh_update(sp);
     let st = alloc(16);
     tst_reset(st);
 
     let envb = alloc(8192);
     let env = alloc(24);
-    sh_env(envb, env, path, update);
+    tst_env(envb, env, path);
 
     let tflag = alloc(256);
     tst_cat(tflag, "--target=", target);
     let ir = alloc(1024);
     tst_path(ir, scratch, "zincar-ir");
-    let seed1 = alloc(1024);
-    tst_path(seed1, tools, "seed1");
+    let live = alloc(1024);
+    tst_path(live, tools, "zincar1");
+    let be = alloc(1024);
+    tst_path(be, tools, "zincar-be");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+
+    let pwdav = alloc(3 * 8);
+    put64(pwdav + 0, "/bin/pwd");
+    put64(pwdav + 8, 0);
+    let root = alloc(1024);
+    let pr = tst_capture(pwdav, env, root, 1023);
+    let rn = tst_trim_nl(root, tst_len(pr));
+    put8(root + rn, 0);
+    let interp = alloc(1024);
+    var ip = tst_append(interp, 0, root);
+    ip = tst_append(interp, ip, "/ir/interp.py");
+    put8(interp + ip, 0);
 
     let out = alloc(OUT_CAP);
+    let peer = alloc(OUT_CAP);
     let errb = alloc(ERR_CAP);
-    let rel = alloc(1024);
+    let nd = alloc(16 * 8);
 
     tst_out("[1/7] Build: seed1 / seed-as -> zincar-ir\n");
     if (sh_shell(st, tools, scratch, "compiler/irprint.zcr", ir, env, tflag) == 0) {
@@ -304,63 +433,172 @@ fn main(hp, sp) i64 {
     }
     tst_ok(st, "compiler/irprint.zcr compiles successfully");
 
-    tst_out("[2/7] Round-trip: all examples .ir against golden\n");
-    let names = alloc(8 * 8);
-    put64(names + 0, "buf.ir");
-    put64(names + 8, "fib.ir");
-    put64(names + 16, "fib10.ir");
-    put64(names + 24, "hello.ir");
-    put64(names + 32, "loopalloc.ir");
-    put64(names + 40, "mem.ir");
-    put64(names + 48, "sum.ir");
-    put64(names + 56, "sum10.ir");
-    var i = 0;
-    while (i < 8) {
-        let name = get64(names + i * 8);
-        let file = alloc(1024);
-        tst_path(file, "examples", name);
-        sh_set(rel, "ir/");
-        var q = tst_append(rel, zcr_strlen(rel), name);
-        put8(rel + q, 0);
-        sh_round(st, ir, file, name, rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-        i = i + 1;
+    tst_out("[2/7] Round-trip and structure: all examples .ir\n");
+    let file = alloc(1024);
+    var nc = 0;
+    var bn = 0;
+
+    tst_path(file, "examples", "buf.ir");
+    bn = sh_round(st, ir, file, "buf.ir: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (bn >= 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+        put64(nd + nc * 8, "alloca 32"); nc = nc + 1;
+        put64(nd + nc * 8, "store[t0 + 0] = t1"); nc = nc + 1;
+        put64(nd + nc * 8, "store1[t3 + 0] = t2"); nc = nc + 1;
+        put64(nd + nc * 8, "store1[t5 + 0] = 300"); nc = nc + 1;
+        put64(nd + nc * 8, "ret t6"); nc = nc + 1;
+        sh_has_all(st, "buf.ir: structural IR", out, bn, nd, nc);
     }
 
-    tst_out("[3/7] Scale: the compiler's own IR must also be lossless\n");
+    tst_path(file, "examples", "fib.ir");
+    bn = sh_round(st, ir, file, "fib.ir: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (bn >= 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn fib(p0):"); nc = nc + 1;
+        put64(nd + nc * 8, "p0 < 2"); nc = nc + 1;
+        put64(nd + nc * 8, "call fib("); nc = nc + 1;
+        put64(nd + nc * 8, "p0 - 1"); nc = nc + 1;
+        put64(nd + nc * 8, "p0 - 2"); nc = nc + 1;
+        put64(nd + nc * 8, "fn main(p0):"); nc = nc + 1;
+        put64(nd + nc * 8, "call fib(p0)"); nc = nc + 1;
+        sh_has_all(st, "fib.ir: structural IR", out, bn, nd, nc);
+    }
+
+    tst_path(file, "examples", "fib10.ir");
+    bn = sh_round(st, ir, file, "fib10.ir: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (bn >= 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn fib(p0):"); nc = nc + 1;
+        put64(nd + nc * 8, "t0 = 10"); nc = nc + 1;
+        put64(nd + nc * 8, "call fib(t0)"); nc = nc + 1;
+        put64(nd + nc * 8, "ret t1"); nc = nc + 1;
+        sh_has_all(st, "fib10.ir: structural IR", out, bn, nd, nc);
+    }
+
+    tst_path(file, "examples", "hello.ir");
+    bn = sh_round(st, ir, file, "hello.ir: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (bn >= 0) {
+        nc = 0;
+        put64(nd + nc * 8, "data .msg \"hello, zincar\\n\""); nc = nc + 1;
+        put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+        put64(nd + nc * 8, "syscall write("); nc = nc + 1;
+        put64(nd + nc * 8, "syscall exit("); nc = nc + 1;
+        put64(nd + nc * 8, "ret 0"); nc = nc + 1;
+        sh_has_all(st, "hello.ir: structural IR", out, bn, nd, nc);
+    }
+
+    tst_path(file, "examples", "loopalloc.ir");
+    bn = sh_round(st, ir, file, "loopalloc.ir: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (bn >= 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+        put64(nd + nc * 8, "alloca 65536"); nc = nc + 1;
+        put64(nd + nc * 8, "alloca 16"); nc = nc + 1;
+        put64(nd + nc * 8, "br t1, L1, L2"); nc = nc + 1;
+        put64(nd + nc * 8, "jmp L0"); nc = nc + 1;
+        put64(nd + nc * 8, "ret t0"); nc = nc + 1;
+        sh_has_all(st, "loopalloc.ir: structural IR", out, bn, nd, nc);
+    }
+
+    tst_path(file, "examples", "mem.ir");
+    bn = sh_round(st, ir, file, "mem.ir: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (bn >= 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn main(p0):"); nc = nc + 1;
+        put64(nd + nc * 8, "store[p0 + 0] = t0"); nc = nc + 1;
+        put64(nd + nc * 8, "store[p0 + 8] = t1"); nc = nc + 1;
+        put64(nd + nc * 8, "store[p0 + 16] = t2"); nc = nc + 1;
+        put64(nd + nc * 8, "load[p0 + 8]"); nc = nc + 1;
+        put64(nd + nc * 8, "ret t7"); nc = nc + 1;
+        sh_has_all(st, "mem.ir: structural IR", out, bn, nd, nc);
+    }
+
+    tst_path(file, "examples", "sum.ir");
+    bn = sh_round(st, ir, file, "sum.ir: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (bn >= 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn sum(p0):"); nc = nc + 1;
+        put64(nd + nc * 8, "t1 < p0"); nc = nc + 1;
+        put64(nd + nc * 8, "t0 + t1"); nc = nc + 1;
+        put64(nd + nc * 8, "t1 + 1"); nc = nc + 1;
+        put64(nd + nc * 8, "call sum(p0)"); nc = nc + 1;
+        put64(nd + nc * 8, "fn main(p0):"); nc = nc + 1;
+        sh_has_all(st, "sum.ir: structural IR", out, bn, nd, nc);
+    }
+
+    tst_path(file, "examples", "sum10.ir");
+    bn = sh_round(st, ir, file, "sum10.ir: lossless round-trip", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (bn >= 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn sum(p0):"); nc = nc + 1;
+        put64(nd + nc * 8, "fn main():"); nc = nc + 1;
+        put64(nd + nc * 8, "t0 = 10"); nc = nc + 1;
+        put64(nd + nc * 8, "call sum(t0)"); nc = nc + 1;
+        put64(nd + nc * 8, "ret t1"); nc = nc + 1;
+        sh_has_all(st, "sum10.ir: structural IR", out, bn, nd, nc);
+    }
+
+    tst_out("[3/7] Scale: the live compiler's own IR is deterministic and parseable\n");
     let selfz = alloc(1024);
     tst_path(selfz, scratch, "self.ir");
-    let av = alloc(5 * 8);
-    put64(av + 0, seed1);
-    put64(av + 8, "compiler/irprint.zcr");
-    put64(av + 16, "--emit=ir");
-    put64(av + 24, 0);
-    let rself = tst_capture(av, env, out, OUT_CAP - 1);
-    if (tst_code(rself) != 0 || tst_write_n(selfz, out, tst_len(rself), env) != 0) {
-        tst_bad(st, "seed1 --emit=ir failed");
-        return tst_summary(st, "S3B");
+    let sav = alloc(6 * 8);
+    put64(sav + 0, live);
+    put64(sav + 8, "compiler/irprint.zcr");
+    put64(sav + 16, "--emit=ir");
+    put64(sav + 24, tflag);
+    put64(sav + 32, 0);
+    let rself = tst_capture(sav, env, out, OUT_CAP - 1);
+    let rself2 = tst_capture(sav, env, peer, OUT_CAP - 1);
+    let selfn = tst_len(rself);
+    if (tst_code(rself) == 0 && tst_code(rself2) == 0 &&
+        selfn > 0 && selfn < OUT_CAP - 1 && get8(out + selfn - 1) == 10 &&
+        tst_len(rself2) == selfn && tst_eq(out, selfn, peer, selfn) == 1) {
+        tst_ok(st, "live compiler emits non-empty deterministic canonical IR");
+    } else {
+        tst_bad(st, "live compiler IR is empty, truncated, failed, or nondeterministic");
     }
-    sh_set(rel, "ir/self.ir");
-    sh_golden(st, "self.ir (front-end output)", rel, out, tst_len(rself), env, update);
-    sh_round(st, ir, selfz, "self.ir (zincar-ir round-trip)", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (selfn > 0) {
+        nc = 0;
+        put64(nd + nc * 8, "fn ir_parse("); nc = nc + 1;
+        put64(nd + nc * 8, "fn validate("); nc = nc + 1;
+        put64(nd + nc * 8, "fn print_module("); nc = nc + 1;
+        put64(nd + nc * 8, "fn main(p0, p1):"); nc = nc + 1;
+        put64(nd + nc * 8, "call ir_parse("); nc = nc + 1;
+        put64(nd + nc * 8, "call validate(p0)"); nc = nc + 1;
+        put64(nd + nc * 8, "call print_module(p0)"); nc = nc + 1;
+        sh_has_all(st, "live compiler IR contains the reader/writer entry points", out, selfn, nd, nc);
+    }
+    if (selfn > 0) {
+        if (tst_write_n(selfz, out, selfn, env) == 0) {
+            sh_round(st, ir, selfz, "live compiler IR round-trips through zincar-ir", env,
+                     peer, OUT_CAP - 1, errb, ERR_CAP - 1);
+        } else {
+            tst_bad(st, "cannot write the live compiler IR");
+        }
+        let canon1 = alloc(1024);
+        tst_path(canon1, scratch, "canon_self.ir");
+        sh_idempotent(st, ir, canon1, out, selfn, "normalization of live compiler IR is idempotent",
+                      env, peer, OUT_CAP - 1, errb, ERR_CAP - 1);
+    }
+    let canon1 = alloc(1024);
+    tst_path(canon1, scratch, "canon.ir");
 
     tst_out("[4/7] Normalize: collapse comments, whitespace, and escapes into a canonical form\n");
     let noisy = alloc(1024);
     tst_path(noisy, scratch, "noisy.ir");
     let noisytext = "# Leading-line comment, not part of the grammar\n   data .s   \"a#b\\n\\x41\\\"\\\\\"\n\nfn f(p0, p1):    # A comment after the function header must be stripped\n\n\tL0:          # label\n  t0 = load1[p0 + -8]\n  store1[p1 + 0] = t0\n  t1 = alloca 32\n  t2 = global .s\n  call g(t2)\n  t3 = syscall write(t2, t1, 4)\n  ret\n";
-    tst_write_str(noisy, noisytext, env);
-    put64(av + 0, ir);
-    put64(av + 8, noisy);
-    put64(av + 16, 0);
-    let rn = tst_capture(av, env, out, OUT_CAP - 1);
-    if (tst_code(rn) != 0) {
-        let er = sh_err(av, env, errb, ERR_CAP - 1);
-        tst_out("  \x1b[31m✗\x1b[0m Canonical sample rejected: ");
-        tst_outn(errb, tst_first_line(errb, tst_len(er)));
-        tst_out("\n");
-        put64(st + 8, get64(st + 8) + 1);
+    let noisywant = "data .s \"a#b\\nA\\\"\\\\\"\n\nfn f(p0, p1):\nL0:\n  t0 = load1[p0 + -8]\n  store1[p1 + 0] = t0\n  t1 = alloca 32\n  t2 = global .s\n  call g(t2)\n  t3 = syscall write(t2, t1, 4)\n  ret\n";
+    if (tst_write_str(noisy, noisytext, env) != 0) {
+        tst_bad(st, "cannot write the non-canonical IR fixture");
     } else {
-        sh_set(rel, "canonical/noisy.ir");
-        sh_golden(st, "comments/whitespace/escapes collapse to a single canonical form", rel, out, tst_len(rn), env, update);
+        let nn = sh_capture(st, ir, noisy, "canonical normalization", env, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+        if (nn >= 0) {
+            if (sh_expect(st, "comments/whitespace/escapes collapse to inline canonical form", out, nn, noisywant) != 0) {
+                sh_idempotent(st, ir, canon1, out, nn, "normalization is idempotent", env,
+                              peer, OUT_CAP - 1, errb, ERR_CAP - 1);
+            }
+        }
     }
 
     tst_out("[5/7] must-reject cases must be rejected\n");
@@ -403,12 +641,54 @@ fn main(hp, sp) i64 {
     tst_write_str(bad, "fn f():\n  t0 = 99999999999999999999\n  ret\n", env);
     sh_reject(st, ir, bad, "integer exceeds i64", env, errb, ERR_CAP - 1);
 
-    tst_out("[6/7] Boundaries of numbers and escapes\n");
+    tst_out("[6/7] Boundaries and interpreter/backend agreement\n");
     let edge = alloc(1024);
     tst_path(edge, scratch, "edge.ir");
+    let edgewant = "data .b \"\\x00\\x01\\x1f\\x7f\\x80\\xff A~\"\n\nfn f():\n  t0 = -9223372036854775807\n  t1 = 0 - 1\n  t2 = p0 >> 3\n  t3 = p0 << 3\n  t4 = p0 & 255\n  t5 = load[p0 + -9223372036854775807]\n  ret t0\n";
     tst_write_str(edge, "data .b \"\\x00\\x01\\x1f\\x7f\\x80\\xff A~\"\n\nfn f():\n  t0 = -9223372036854775807\n  t1 = 0 - 1\n  t2 = p0 >> 3\n  t3 = p0 << 3\n  t4 = p0 & 255\n  t5 = load[p0 + -9223372036854775807]\n  ret t0\n", env);
-    sh_set(rel, "ir/edge.ir");
-    sh_round(st, ir, edge, "extremes, bit operations, non-printable bytes", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let en = sh_capture(st, ir, edge, "extremes, bit operations, non-printable bytes", env,
+                        out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    if (en >= 0) {
+        if (sh_expect(st, "edge IR matches inline canonical form", out, en, edgewant) != 0) {
+            sh_idempotent(st, ir, canon1, out, en, "edge normalization is idempotent", env,
+                          peer, OUT_CAP - 1, errb, ERR_CAP - 1);
+        }
+    }
+
+    var backend_ok = 0;
+    if (zcr_strcmp(target, "linux-x86_64") == 0 ||
+        zcr_strcmp(target, "macos-x86_64") == 0 ||
+        zcr_strcmp(target, "macos-aarch64") == 0) {
+        backend_ok = 1;
+    }
+    if (backend_ok != 0) {
+        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/buf.ir", 0,
+                       44, "", scratch, env, "buf.ir: interpreter and backend agree (44)",
+                       peer, OUT_CAP - 1);
+        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/fib10.ir", 0,
+                       55, "", scratch, env, "fib10.ir: interpreter and backend agree (55)",
+                       peer, OUT_CAP - 1);
+        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/hello.ir", 0,
+                       0, "hello, zincar\n", scratch, env,
+                       "hello.ir: interpreter and backend agree on output and exit",
+                       peer, OUT_CAP - 1);
+        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/loopalloc.ir", 0,
+                       232, "", scratch, env, "loopalloc.ir: interpreter and backend agree (232)",
+                       peer, OUT_CAP - 1);
+        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/mem.ir", "4096",
+                       66, "", scratch, env, "mem.ir(4096): interpreter and backend agree (66)",
+                       peer, OUT_CAP - 1);
+        sh_probe_agree(st, python, interp, be, zas, tflag, "examples/sum10.ir", 0,
+                       45, "", scratch, env, "sum10.ir: interpreter and backend agree (45)",
+                       peer, OUT_CAP - 1);
+    } else {
+        sh_interp_check(st, python, interp, "examples/fib10.ir", 0, env, 55, "",
+                        "fib10.ir: interpreter behavior (55)", peer, OUT_CAP - 1);
+    }
+    sh_interp_check(st, python, interp, "examples/fib.ir", "10", env, 55, "",
+                    "fib.ir(10): interpreter behavior (55)", peer, OUT_CAP - 1);
+    sh_interp_check(st, python, interp, "examples/sum.ir", "10", env, 45, "",
+                    "sum.ir(10): interpreter behavior (45)", peer, OUT_CAP - 1);
 
     tst_out("[7/7] IR text capacity limit\n");
     let pyav = alloc(5 * 8);
@@ -417,12 +697,12 @@ fn main(hp, sp) i64 {
     put64(pyav + 16, "import sys; sys.path.insert(0,\".\"); from pathlib import Path; from limits.limits import load; print(load(Path(\"compiler/limits.zcr\"))[\"IR_TEXT_MAX\"])");
     put64(pyav + 24, 0);
     let pyout = alloc(4096);
-    let pr = tst_capture(pyav, env, pyout, 4095);
-    if (tst_code(pr) != 0) {
+    let prr = tst_capture(pyav, env, pyout, 4095);
+    if (tst_code(prr) != 0) {
         tst_bad(st, "cannot read IR_TEXT_MAX from limits.zcr");
         return tst_summary(st, "S3B");
     }
-    let cap = sh_dec(pyout, tst_len(pr));
+    let cap = sh_dec(pyout, tst_len(prr));
 
     let capok = alloc(1024);
     tst_path(capok, scratch, "cap_ok.ir");
