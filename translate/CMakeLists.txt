@@ -36,6 +36,21 @@ if (NOT ZTR_RESOURCE_DIR)
 endif()
 message(STATUS "Pinned Clang ${ZTR_CLANG_VERSION}; resource dir: ${ZTR_RESOURCE_DIR}")
 
+add_executable(zincar-cdump
+    src/cdump.cpp
+)
+target_include_directories(zincar-cdump PRIVATE include "${ZTR_LLVM_INCLUDE_DIR}")
+target_link_libraries(zincar-cdump PRIVATE clang-cpp LLVM)
+target_compile_definitions(zincar-cdump PRIVATE
+    ZTR_VERSION="0.1.0"
+    ZTR_CLANG_VERSION="${ZTR_CLANG_VERSION}"
+    ZTR_RESOURCE_DIR="${ZTR_RESOURCE_DIR}"
+    ZTR_CLANG_EXE="${ZTR_CLANG_EXE}"
+)
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(zincar-cdump PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
 add_executable(zincartr
     src/main.cpp
     src/options.cpp

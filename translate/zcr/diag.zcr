@@ -1,0 +1,71 @@
+use std.io;
+
+// diag.zcr — deterministic single-line diagnostics printed to stderr.
+// Format: <file>:<line>:<col>: error: <message> or <input>: error: <message>.
+
+fn diag_write_str(s: str) {
+    let r = io::write_text(io::STDERR, s);
+}
+
+fn diag_msg(ctx: i64, prefix: str, h: i64) i64 {
+    var b = buf_new(ctx);
+    buf_add(ctx, mut b, prefix);
+    buf_add_handle(ctx, mut b, h);
+    return buf_finish(ctx, mut b);
+}
+
+fn diag_msg3(ctx: i64, a: str, h: i64, b: str) i64 {
+    var out = buf_new(ctx);
+    buf_add(ctx, mut out, a);
+    buf_add_handle(ctx, mut out, h);
+    buf_add(ctx, mut out, b);
+    return buf_finish(ctx, mut out);
+}
+
+fn diag_head(ctx: i64, file: i64, line: i64, col: i64) {
+    let fh = file_name(ctx, file);
+    if (file >= 0 && fh != 0) {
+        let fs = ar_str(fh);
+        let r = io::write_text(io::STDERR, f"{fs}:{line}:{col}: error: ");
+    } else {
+        let r = io::write_text(io::STDERR, "<input>: error: ");
+    }
+}
+
+fn err_lit(ctx: i64, file: i64, line: i64, col: i64, msg: str) {
+    mem_w64(ctx + H_ERR * 8, 1);
+    diag_head(ctx, file, line, col);
+    diag_write_str(msg);
+    diag_write_str("\n");
+}
+
+fn err_h(ctx: i64, file: i64, line: i64, col: i64, msg_h: i64) {
+    mem_w64(ctx + H_ERR * 8, 1);
+    diag_head(ctx, file, line, col);
+    let ms = ar_str(msg_h);
+    let r = io::write_text(io::STDERR, f"{ms}\n");
+}
+
+fn err_noloc_lit(ctx: i64, msg: str) {
+    err_lit(ctx, -1, 0, 0, msg);
+}
+
+fn err_noloc_h(ctx: i64, msg_h: i64) {
+    err_h(ctx, -1, 0, 0, msg_h);
+}
+
+fn err_node_lit(ctx: i64, nid: i64, msg: str) {
+    err_lit(ctx, nd_file(ctx, nid), nd_line(ctx, nid), nd_col(ctx, nid), msg);
+}
+
+fn err_node_h(ctx: i64, nid: i64, msg_h: i64) {
+    err_h(ctx, nd_file(ctx, nid), nd_line(ctx, nid), nd_col(ctx, nid), msg_h);
+}
+
+fn err_decl_lit(ctx: i64, file: i64, line: i64, col: i64, msg: str) {
+    err_lit(ctx, file, line, col, msg);
+}
+
+fn tr_failed(ctx: i64) i64 {
+    return mem_r64(ctx + H_ERR * 8) != 0;
+}
