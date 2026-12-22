@@ -39,13 +39,39 @@ try {
         @(Get-ChildItem -LiteralPath (Join-Path $checkout '.build') -Force).Count -ne 1) {
         throw 'Source bootstrap modified the existing cache'
     }
+    $expectedNames = @('zincar1.exe','zincar-as.exe','SOURCE_SHA256SUMS')
+    $seenNames = @()
     foreach ($line in [IO.File]::ReadAllLines((Join-Path $verified 'SHA256SUMS'))) {
         if ($line -notmatch '^([0-9a-f]{64})  (zincar1\.exe|zincar-as\.exe|SOURCE_SHA256SUMS)$') { throw 'Invalid checksum manifest' }
-        if ((Get-FileHash -LiteralPath (Join-Path $verified $Matches[2])).Hash.ToLowerInvariant() -ne $Matches[1]) {
+        $name = $Matches[2]
+        $hash = $Matches[1]
+        if ($name -cin $seenNames) { throw 'Repeated checksum manifest entry' }
+        $seenNames += $name
+        if ((Get-FileHash -LiteralPath (Join-Path $verified $name)).Hash.ToLowerInvariant() -cne $hash) {
             throw 'Export checksum mismatch'
         }
     }
-    if (-not (Test-Path -LiteralPath (Join-Path $verified 'SOURCE_SHA256SUMS') -PathType Leaf)) { throw 'Missing staged source manifest' }
+    if ($seenNames.Count -ne $expectedNames.Count -or
+        @($expectedNames | Where-Object { $_ -cnotin $seenNames }).Count -ne 0) {
+        throw 'Incomplete checksum manifest'
+    }
+    $sourceManifest = Join-Path $verified 'SOURCE_SHA256SUMS'
+    if (-not (Test-Path -LiteralPath $sourceManifest -PathType Leaf)) { throw 'Missing staged source manifest' }
+    $sourceLines = [IO.File]::ReadAllLines($sourceManifest)
+    if (-not ($sourceLines -cmatch '  compiler/main\.zcr$') -or ($sourceLines -cmatch '  \.build/')) {
+        throw 'Incorrect staged source manifest'
+    }
+    $checksumBefore = (Get-FileHash -LiteralPath (Join-Path $verified 'SHA256SUMS')).Hash
+    try {
+        & (Join-Path $checkout 'tools/bootstrap.ps1') -Toolchain $verified
+        throw 'Expected existing output rejection'
+    }
+    catch {
+        if (-not $_.Exception.Message.Contains('Output already exists.')) { throw }
+    }
+    if ((Get-FileHash -LiteralPath (Join-Path $verified 'SHA256SUMS')).Hash -cne $checksumBefore) {
+        throw 'Existing export was modified'
+    }
     $cas = Join-Path $work 'fib.cas'
     $exe = Join-Path $work 'fib.exe'
     $compiler = Start-Process -FilePath (Join-Path $verified 'zincar1.exe') -WorkingDirectory $checkout -ArgumentList @('examples/fib.zcr','--target=windows-x86_64') -RedirectStandardOutput $cas -Wait -PassThru
