@@ -564,7 +564,15 @@ unsafe fn walk_dir(dir, targets, dirbuf, statbuf, err) i64 {
                         if (sys_stat(child, statbuf) >= 0) {
                             let mode = get64(statbuf) & S_IFMT;
                             if (mode == S_IFDIR) {
-                                let rc = walk_dir(child, targets, dirbuf, statbuf, err);
+                                // Each active directory must retain its own getdents
+                                // batch while a child directory is traversed.
+                                let nested = sys_mem_alloc(65536);
+                                if (nested <= 0) {
+                                    sys_close(fd);
+                                    return -12;
+                                }
+                                let rc = walk_dir(child, targets, nested, statbuf, err);
+                                sys_mem_free(nested, 65536);
                                 if (rc < 0) {
                                     sys_close(fd);
                                     return rc;
