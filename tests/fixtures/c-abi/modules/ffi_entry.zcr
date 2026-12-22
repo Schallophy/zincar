@@ -1,0 +1,27 @@
+use ffi_shared
+use ffi_peer
+
+extern "C" fn c_mod_add(a: i64, b: i64) i64;
+extern "C" fn c_mod_invoke(v: i64) i64;
+
+export "C" fn modules_value(x: i64) i64 {
+    return ffi_shared::use_import(x) + ffi_peer::use_import(x);
+}
+
+export "C" fn modules_direct(x: i64) i64 {
+    var v: i64 = 0;
+    unsafe { v = c_mod_add(x, 5); }
+    return v;
+}
+
+export "C" fn modules_invoke(v: i64) i64 {
+    let ok = ffi_shared::register_cb();
+    if (ok != 1) { return -1; }
+    var r: i64 = 0;
+    unsafe { r = c_mod_invoke(v); }
+    return r;
+}
+
+export "C" fn modules_forward(v: i64) i64 {
+    return ffi_peer::call_exported(v, 3);
+}

@@ -42,6 +42,7 @@ def check(work, clang, emit_only):
                 ("float_bridge", "_z_split", "_c_split"),
                 ("darwin_packed", "_z_packed", "_c_packed"),
                 ("ffi_smoke", "_z_handle_identity", "_c_open"),
+                ("ffi_out", "_z_out_i32", "_c_out_i32"),
             ):
                 asm = work / (stem + (".s" if backend == "native" else ".ll"))
                 obj = work / (stem + ".o")
@@ -72,21 +73,34 @@ def check(work, clang, emit_only):
     for backend in ("native", "llvm"):
         for opt in (False, True):
             level = "-O2" if opt else "-O0"
-            emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "named.zcr",
-                                 backend, opt, "--target=macos-aarch64")
-            src = work / ("modules.s" if backend == "native" else "modules.ll")
-            obj = work / "modules.o"
-            src.write_bytes(emitted)
-            run(work, [clang, *target, level, "-c", src, "-o", obj])
-            exports = macho_external_symbols(obj)
-            assert exports == {"_" + name: True for name in EXPECTED_EXPORTS}, exports
-            if not emit_only:
-                exe = work / ("modules-" + backend + ("-opt" if opt else "-plain"))
-                run(work, [clang, *target, "-std=c11", "-Wall", "-Wextra", "-Werror",
-                           "-O2", MODULES / "modules.c", obj, "-o", exe])
-                run(work, [exe])
-            print(f"Darwin arm64 named module C ABI {backend} {level}: " +
-                  ("Mach-O cross-object PASS" if emit_only else "transitive/same-name link+call PASS"))
+            for entry, expected, missing, host in (
+                ("named.zcr", EXPECTED_EXPORTS, (),
+                 MODULES / "modules.c"),
+                ("ffi_entry.zcr",
+                 ("module_callback", "modules_direct", "modules_forward",
+                  "modules_invoke", "modules_value"),
+                 ("c_mod_add", "c_mod_invoke", "c_mod_register"),
+                 MODULES / "ffi_modules.c"),
+            ):
+                emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / entry,
+                                     backend, opt, "--target=macos-aarch64")
+                src = work / (entry[:-4] + ".s" if backend == "native"
+                              else entry[:-4] + ".ll")
+                obj = work / (entry[:-4] + ".o")
+                src.write_bytes(emitted)
+                run(work, [clang, *target, level, "-c", src, "-o", obj])
+                exports = macho_external_symbols(obj)
+                expected_symbols = {("_" + name): True for name in expected}
+                expected_symbols.update({("_" + name): False for name in missing})
+                assert exports == expected_symbols, exports
+                if not emit_only:
+                    exe = work / (entry[:-4] + "-" + backend +
+                                  ("-opt" if opt else "-plain"))
+                    run(work, [clang, *target, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                               "-O2", host, obj, "-o", exe])
+                    run(work, [exe])
+                print(f"Darwin arm64 named module C ABI {entry} {backend} {level}: " +
+                      ("Mach-O cross-object PASS" if emit_only else "link+call PASS"))
     if not emit_only:
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
                                   target_flag="--target=macos-aarch64")

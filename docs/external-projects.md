@@ -190,10 +190,13 @@ Zincar export. Ordinary `bin/zincar build`/`run` programs stay standalone and
 do not gain libc dependencies.
 
 Opaque handles (`extern "C" opaque Window;`), `str`/`cbytes`/`cstr` string
-and byte-pointer parameters, and `extern "C" fn(...)` function pointers with
-`export "C"` callbacks cover the first GUI/GPU binding milestone. C structs by
-pointer/value, dynamic-loader typed casts and hosted ordinary float arithmetic
-remain documented future extensions in the same specification.
+and byte-pointer parameters, writable `mut cbytes` buffers, `out` handle slots,
+`cstrs` string-pointer arrays and `extern "C" fn(...)` function pointers with
+`export "C"` callbacks cover the GUI/GPU binding surface; named-module
+`extern "C"`/`export "C"` declarations keep their exact C symbol names. C
+structs by pointer/value, general scalar pointer-to-pointer arrays, typed
+dynamic-loader casts, variadics/Objective-C and hosted ordinary float
+arithmetic remain documented future extensions in the same specification.
 
 ### Experimental standalone startup arguments
 

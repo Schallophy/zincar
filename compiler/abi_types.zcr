@@ -8,22 +8,44 @@ const C_F64 = 2062;
 // C string/byte borrowed pointer handles and function-pointer handles live in
 // the base-13 family with tags above the descriptor ids. Named opaque types
 // use base 12 with id+1 in bits 12+ (code 12 alone is the generic TYPE_PARAM).
+const C_CSTRS_TAG = 2044;
+const C_BYTES_MUT_TAG = 2045;
 const C_CSTR_TAG = 2046;
 const C_CBYTES_TAG = 2047;
+const C_CSTRS = 13 | (C_CSTRS_TAG << 12);
+const C_BYTES_MUT = 13 | (C_BYTES_MUT_TAG << 12);
 const C_CSTR = 13 | (C_CSTR_TAG << 12);
 const C_CBYTES = 13 | (C_CBYTES_TAG << 12);
+// Bit 11 marks an explicit `out T` parameter: a pointer to one handle slot.
+// Handle value codes leave this bit clear and bits 4..7 zero.
+const C_SLOT_FLAG = 2048;
 fn c_float(tc) { return tc == C_F32 || tc == C_F64; }
 fn c_int(tc) { return tc >= 1 && tc <= 8; }
 // One pointer level to an exact integer type (borrowed scalar pointers).
 fn c_ptr(tc) { return tc >= 17 && tc <= 24; }
-fn c_opaque(tc) { return (tc & 15) == 12 && tc != 12; }
-fn c_fnptr(tc) { return (tc & 15) == 13 && (tc >> 12) >= 1 && (tc >> 12) < C_CSTR_TAG; }
+fn c_opaque(tc) { return (tc & 15) == 12 && tc != 12 && (tc & C_SLOT_FLAG) == 0; }
+fn c_fnptr(tc) {
+    return (tc & 15) == 13 && (tc & C_SLOT_FLAG) == 0 &&
+        (tc >> 12) >= 1 && (tc >> 12) < C_CSTRS_TAG;
+}
 fn c_cstr(tc) { return tc == C_CSTR; }
 fn c_cbytes(tc) { return tc == C_CBYTES; }
-fn c_handle(tc) { return c_opaque(tc) || c_fnptr(tc) || c_cstr(tc) || c_cbytes(tc); }
+fn c_bytes_mut(tc) { return tc == C_BYTES_MUT; }
+fn c_cstrs(tc) { return tc == C_CSTRS; }
+fn c_handle(tc) {
+    return c_opaque(tc) || c_fnptr(tc) || c_cstr(tc) || c_cbytes(tc) ||
+        c_bytes_mut(tc) || c_cstrs(tc);
+}
+fn c_out_handle(tc) {
+    if ((tc & C_SLOT_FLAG) == 0) { return 0; }
+    return c_handle(tc & (0 - 1 - C_SLOT_FLAG));
+}
 // Pointer-shaped C ABI values: borrowed integer pointers, str (NUL-terminated
-// byte address), opaque handles, C string/byte handles and function pointers.
-fn c_ptrlike(tc) { return c_ptr(tc) || c_handle(tc) || tc == 15; }
+// byte address), opaque handles, C string/byte handles, out handle slots and
+// function pointers.
+fn c_ptrlike(tc) {
+    return c_ptr(tc) || c_handle(tc) || c_out_handle(tc) || tc == 15;
+}
 fn c_opaque_id(tc) { return (tc >> 12) - 1; }
 fn c_fnptr_id(tc) { return (tc >> 12) - 1; }
 // IR Global symbols with this prefix name a C ABI function whose address is

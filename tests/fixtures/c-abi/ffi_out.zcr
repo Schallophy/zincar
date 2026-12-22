@@ -1,0 +1,220 @@
+// Hosted C FFI: writable scalar/array addresses, mutable byte buffers,
+// out-handle slots and const string-pointer arrays. The C host owns main.
+extern "C" opaque ErrBox;
+
+extern "C" unsafe fn c_out_i8(p: *i8) void;
+extern "C" unsafe fn c_out_u8(p: *u8) void;
+extern "C" unsafe fn c_out_i16(p: *i16) void;
+extern "C" unsafe fn c_out_u16(p: *u16) void;
+extern "C" unsafe fn c_out_i32(p: *i32) void;
+extern "C" unsafe fn c_out_u32(p: *u32) void;
+extern "C" unsafe fn c_out_i64(p: *i64) void;
+extern "C" unsafe fn c_out_u64(p: *u64) void;
+extern "C" unsafe fn c_out_pair(p: *u32) void;
+
+extern "C" unsafe fn c_fill(p: mut cbytes, n: i64, seed: i32) void;
+extern "C" unsafe fn c_sum_bytes(p: cbytes, n: i64) i64;
+
+extern "C" unsafe fn c_err_try(out_err: out ErrBox, fail: i32) i32;
+extern "C" unsafe fn c_err_replace(out_err: out ErrBox, value: ErrBox) i32;
+extern "C" fn c_err_peek() ErrBox;
+extern "C" unsafe fn c_err_value(value: ErrBox) i64;
+extern "C" unsafe fn c_err_free(value: ErrBox) void;
+extern "C" fn c_err_freed() i64;
+
+extern "C" unsafe fn c_out_bytes(out_p: out cbytes, which: i32) i32;
+extern "C" unsafe fn c_out_str(out_s: out cstr, which: i32) i32;
+extern "C" unsafe fn c_out_fp(out_f: out extern "C" fn(i64) i64, which: i32) i32;
+extern "C" unsafe fn c_call_fp(f: extern "C" fn(i64) i64, x: i64) i64;
+extern "C" unsafe fn c_check_msg(s: cstr) i64;
+extern "C" unsafe fn c_sources(count: i64, srcs: cstrs, lens: *i64) i64;
+extern "C" fn c_get_msg() cstr;
+
+// ---------------------------------------------------------------------------
+// Writable scalar and fixed-array addresses.
+// ---------------------------------------------------------------------------
+export "C" fn z_out_i8() i64 {
+    var x: i8 = 7;
+    unsafe { c_out_i8(&x); }
+    return x;
+}
+export "C" fn z_out_u8() u64 {
+    var x: u8 = 7;
+    unsafe { c_out_u8(&x); }
+    return x;
+}
+export "C" fn z_out_i16() i64 {
+    var x: i16 = 7;
+    unsafe { c_out_i16(&x); }
+    return x;
+}
+export "C" fn z_out_u16() u64 {
+    var x: u16 = 7;
+    unsafe { c_out_u16(&x); }
+    return x;
+}
+export "C" fn z_out_i32() i64 {
+    var x: i32 = 7;
+    unsafe { c_out_i32(&x); }
+    return x;
+}
+export "C" fn z_out_u32() u64 {
+    var x: u32 = 7;
+    unsafe { c_out_u32(&x); }
+    return x;
+}
+export "C" fn z_out_i64() i64 {
+    var x: i64 = 7;
+    unsafe { c_out_i64(&x); }
+    return x;
+}
+export "C" fn z_out_u64() u64 {
+    var x: u64 = 7;
+    unsafe { c_out_u64(&x); }
+    return x;
+}
+export "C" fn z_out_array() i64 {
+    var pair: [2]u32 = [0, 0];
+    unsafe { c_out_pair(&pair); }
+    return pair[0] + pair[1];
+}
+export "C" unsafe fn z_set_ptr(p: *i32) void {
+    if (p == 0) { return; }
+    p[0] = -77;
+}
+export "C" fn z_call_export_out() i64 {
+    var x: i32 = 9;
+    unsafe { z_set_ptr(&x); }
+    return x;
+}
+
+// ---------------------------------------------------------------------------
+// Mutable byte buffers (cbytes stays read-only).
+// ---------------------------------------------------------------------------
+export "C" fn z_fill_array() i64 {
+    var buf: [4]u8 = [0, 0, 0, 0];
+    unsafe { c_fill(buf, len(buf), 10); }
+    return buf[0] + buf[1] * 10 + buf[2] * 100 + buf[3] * 1000;
+}
+export "C" fn z_fill_view() i64 {
+    var buf: [4]u8 = [0, 0, 0, 0];
+    let view: []mut u8 = view_mut(buf);
+    unsafe { c_fill(view, len(view), 20); }
+    return buf[0] + buf[1] * 10 + buf[2] * 100 + buf[3] * 1000;
+}
+export "C" fn z_fill_ptr() i64 {
+    var buf: [4]u8 = [0, 0, 0, 0];
+    unsafe { c_fill(ptr(buf), 4, 30); }
+    return buf[0] + buf[1] * 10 + buf[2] * 100 + buf[3] * 1000;
+}
+export "C" fn z_fill_null() i64 {
+    unsafe { c_fill(0, 0, 1); }
+    return 1;
+}
+export "C" unsafe fn z_write_buf(p: mut cbytes, n: i64) i64 {
+    if (p == 0) { return -1; }
+    var i: i64 = 0;
+    while (i < n) {
+        p[i] = (i + 65).trunc_u8();
+        i = i + 1;
+    }
+    return n;
+}
+export "C" unsafe fn z_forward_buf(dst: mut cbytes, n: i64) i64 {
+    let wrote: i64 = z_write_buf(dst, n);
+    if (wrote != n) { return -1; }
+    return c_sum_bytes(dst, n);
+}
+
+// ---------------------------------------------------------------------------
+// Out handles, out pointers and out function pointers.
+// ---------------------------------------------------------------------------
+export "C" unsafe fn z_out_err(fail: i32) i64 {
+    var err: ErrBox = 0;
+    let rc: i32 = c_err_try(&err, fail);
+    if (rc != 0) {
+        if (err != 0) { return -100; }
+        return -1;
+    }
+    if (err == 0) { return -2; }
+    let v: i64 = c_err_value(err);
+    c_err_free(err);
+    return v;
+}
+export "C" unsafe fn z_out_err_forward(fail: i32) i64 {
+    var err: ErrBox = 0;
+    if (c_err_try(&err, fail) != 0 || err == 0) { return -1; }
+    var copy: ErrBox = 0;
+    if (c_err_replace(&copy, err) != 0 || copy == 0) { return -2; }
+    let v: i64 = c_err_value(copy);
+    c_err_free(copy);
+    return v;
+}
+export "C" unsafe fn z_out_optional() i64 {
+    let a: i32 = c_err_try(0, 1);
+    let b: i32 = c_err_try(0, 0);
+    if (a != 0 || b != 0) { return -1; }
+    return 1;
+}
+export "C" unsafe fn z_out_bytes(which: i32) i64 {
+    var p: cbytes = 0;
+    if (c_out_bytes(&p, which) != 0) { return -1; }
+    if (p == 0) { return -2; }
+    return c_sum_bytes(p, 4);
+}
+export "C" unsafe fn z_out_str(which: i32) i64 {
+    var s: cstr = 0;
+    if (c_out_str(&s, which) != 0) { return -1; }
+    if (s == 0) { return -2; }
+    return c_check_msg(s);
+}
+export "C" unsafe fn z_out_fp(which: i32, x: i64) i64 {
+    var f: extern "C" fn(i64) i64 = 0;
+    if (c_out_fp(&f, which) != 0) { return -1; }
+    if (f == 0) { return -2; }
+    return c_call_fp(f, x);
+}
+export "C" unsafe fn z_make_err(out_err: out ErrBox, fail: i32) i32 {
+    if (out_err == 0) { return -1; }
+    if (fail != 0) {
+        out_err[0] = 0;
+        return -2;
+    }
+    out_err[0] = c_err_peek();
+    return 0;
+}
+export "C" unsafe fn z_forward_out(out_err: out ErrBox, fail: i32) i32 {
+    return c_err_try(out_err, fail);
+}
+
+// ---------------------------------------------------------------------------
+// Const string-pointer arrays and address of a local string pointer.
+// ---------------------------------------------------------------------------
+export "C" unsafe fn z_sources_values() i64 {
+    let names: [2]str = ["alpha", "beta"];
+    var lens: [2]i64 = [5, 4];
+    return c_sources(2, names, ptr(lens));
+}
+export "C" unsafe fn z_sources_one() i64 {
+    var one: str = "solo";
+    var lens: [1]i64 = [4];
+    return c_sources(1, &one, ptr(lens));
+}
+export "C" unsafe fn z_sources_cstr() i64 {
+    var msg: cstr = c_get_msg();
+    var lens: [1]i64 = [3];
+    return c_sources(1, &msg, ptr(lens));
+}
+export "C" unsafe fn z_sources_null() i64 {
+    var lens: [1]i64 = [0];
+    return c_sources(0, 0, ptr(lens));
+}
+export "C" unsafe fn z_check_sources(count: i64, srcs: cstrs) i64 {
+    if (count <= 0 || srcs == 0) { return -1; }
+    let s: cstr = srcs[0];
+    if (s == 0) { return -2; }
+    return c_check_msg(s);
+}
+export "C" unsafe fn z_forward_sources(count: i64, srcs: cstrs, lens: *i64) i64 {
+    return c_sources(count, srcs, lens);
+}

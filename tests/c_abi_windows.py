@@ -93,7 +93,8 @@ def verify(repo, fixtures, cmd, env):
                 assert p.returncode == 1 and not p.stdout and b"unsafe" in p.stderr, p
         finally:
             unsafe.unlink()
-        for name in ("windows_positions", "pointers", "float_bridge", "ffi_smoke"):
+        for name in ("windows_positions", "pointers", "float_bridge", "ffi_smoke",
+                     "ffi_out"):
             for backend in ("native", "llvm"):
                 for opt in (False, True):
                     flags = ["--opt"] if opt else []
@@ -129,30 +130,33 @@ def verify(repo, fixtures, cmd, env):
         if module_dir.exists():
             shutil.rmtree(module_dir)
         shutil.copytree(fixtures / "modules", module_dir)
-        module_flags = [arg for name in ("left.zcr", "right.zcr", "leaf.zcr")
+        module_flags = [arg for name in ("left.zcr", "right.zcr", "leaf.zcr",
+                                         "ffi_shared.zcr", "ffi_peer.zcr")
                         for arg in ("--module-source", "cabi-test-modules/" + name)]
         try:
             for backend in ("native", "llvm"):
                 for opt in (False, True):
                     flags = ["--opt"] if opt else []
-                    tag = "modules-" + backend + "-" + str(int(opt))
-                    src = work / (tag + (".s" if backend == "native" else ".ll"))
-                    obj = work / (tag + ".obj")
-                    exe = work / (tag + ".exe")
-                    out = invoke([*cmd, "cabi-test-modules/named.zcr", "--safe",
-                                  *module_flags, "--backend", backend, *flags], repo, env)
-                    assert b"__imp_ExitProcess" not in out
-                    if backend == "native":
-                        assert b".seh_proc" in out and b".note.GNU-stack" not in out
-                    else:
-                        assert b'x86_64-pc-windows-msvc' in out and b" uwtable" in out
-                    src.write_bytes(out)
-                    c_flags = ["-O2" if opt else "-O0"]
-                    invoke([clang, target, *c_flags, "-c", src, "-o", obj], work)
-                    invoke([clang, target, "-O2", "-fuse-ld=lld",
-                            fixtures / "modules" / "modules.c", obj, "-o", exe], work)
-                    assert invoke([exe], work) == b""
-                    print("Windows hosted C ABI:", tag, "named module PASS", flush=True)
+                    for entry, host in (("named.zcr", "modules.c"),
+                                        ("ffi_entry.zcr", "ffi_modules.c")):
+                        tag = entry[:-4] + "-" + backend + "-" + str(int(opt))
+                        src = work / (tag + (".s" if backend == "native" else ".ll"))
+                        obj = work / (tag + ".obj")
+                        exe = work / (tag + ".exe")
+                        out = invoke([*cmd, "cabi-test-modules/" + entry, "--safe",
+                                      *module_flags, "--backend", backend, *flags], repo, env)
+                        assert b"__imp_ExitProcess" not in out
+                        if backend == "native":
+                            assert b".seh_proc" in out and b".note.GNU-stack" not in out
+                        else:
+                            assert b'x86_64-pc-windows-msvc' in out and b" uwtable" in out
+                        src.write_bytes(out)
+                        c_flags = ["-O2" if opt else "-O0"]
+                        invoke([clang, target, *c_flags, "-c", src, "-o", obj], work)
+                        invoke([clang, target, "-O2", "-fuse-ld=lld",
+                                fixtures / "modules" / host, obj, "-o", exe], work)
+                        assert invoke([exe], work) == b""
+                        print("Windows hosted C ABI:", tag, "named module PASS", flush=True)
             for source, message in (
                 ("transitive_cabi.zcr", b"module is not imported by this file"),
                 ("private_cabi.zcr", b"module symbol is private"),
