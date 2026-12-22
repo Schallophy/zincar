@@ -137,8 +137,11 @@ base.
 
 The cold proof runs the existing phases on all four platforms:
 
-- Linux x86-64: the Python 3.9 floor plus the Python 3.12 cold bootstrap and
-  zscan smoke (concurrently), clean source install and installed JIT/core
+- Linux x86-64: the full historical source proof on the Python 3.9 floor,
+  concurrent independent native source export (without a Python bootstrap)
+  and Python 3.12 zscan smoke. Compare the resulting current compiler and
+  assembler bytes before accepting either lane. Keep the clean source install
+  and installed JIT/core
   acceptance, full `bin/zincar test -j 4 --trust --strict`, and extra tests.
 - macOS arm64: source-only cold bootstrap, clean source install with installed
   JIT/core acceptance, full `--trust --strict`, and extra tests.
