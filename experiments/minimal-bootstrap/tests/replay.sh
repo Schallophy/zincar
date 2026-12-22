@@ -68,7 +68,7 @@ replay() (
     cmp self-driver rebuilt-driver
     # Cross-generated scalar bodies must match between the initial source
     # compiler and both independently self-built generations.
-    for fixture in literal scalar control runtime; do
+    for fixture in literal scalar control runtime primitives large_frame; do
         frame_target A "$c1/a64_${fixture}_fixture.zcr" > a64-set
         native ./compile1 < a64-set > "$fixture.raw"
         native ./compile2 < a64-set > a64-rebuilt.raw
@@ -103,7 +103,7 @@ replay() (
     tail -c 536 seed0.raw > seed-runtime.raw
     tail -c 536 compiler-a64.raw > compiler-runtime.raw
     cmp seed-runtime.raw compiler-runtime.raw
-    printf 'fn main() i64 { return 4 / 2 }\n' > unsupported.zcr
+    printf 'fn main() i64 { return get64(0) }\n' > unsupported.zcr
     frame_target A unsupported.zcr > a64-set
     rc=0; native ./compile1 < a64-set > rejected-a64 || rc=$?
     test "$rc" -ne 0 && test ! -s rejected-a64
@@ -119,11 +119,11 @@ replay() (
 )
 replay first
 replay second
-for f in hex0 hex1 as0 as1 compile0 compile1 compile2 compile3 compile4 self-driver literal.raw scalar.raw control.raw runtime.raw compiler-a64.raw seed0.raw seed0-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
+for f in hex0 hex1 as0 as1 compile0 compile1 compile2 compile3 compile4 self-driver literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw compiler-a64.raw seed0.raw seed0-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
     cmp "$work/first/$f" "$work/second/$f"
 done
 if [ -n "${ZINCAR_BOOTSTRAP_A64_OUTPUT:-}" ]; then
     mkdir -p "$ZINCAR_BOOTSTRAP_A64_OUTPUT"
-    cp "$work/first/literal.raw" "$work/first/scalar.raw" "$work/first/control.raw" "$work/first/runtime.raw" "$work/first/compiler-a64.raw" "$ZINCAR_BOOTSTRAP_A64_OUTPUT/"
+    cp "$work/first/literal.raw" "$work/first/scalar.raw" "$work/first/control.raw" "$work/first/runtime.raw" "$work/first/primitives.raw" "$work/first/large_frame.raw" "$work/first/compiler-a64.raw" "$ZINCAR_BOOTSTRAP_A64_OUTPUT/"
 fi
 echo 'PASS: two independent cold replays, no historical source anchors'

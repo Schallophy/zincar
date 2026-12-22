@@ -29,9 +29,8 @@ experimental Darwin AArch64 raw payloads. It shares source parsing, module
 resolution, lexical scopes, binding analysis and two-pass code layout with
 the Linux x86-64 path. The architecture seam selects scalar encodings,
 frame layout, call and branch relocation and the raw Darwin exit stub.
-The audited `image0` separately packages the payload. The compiler does
-not claim an independent native Darwin cold root yet: raw OS primitives,
-allocations, strings and division are rejected before writing an image. The three
+The audited `image0` separately packages the payload. The independent Darwin cold replay now also uses checked native primitives
+to construct the production compiler from the live source. The three
 source fixtures are built by the initial compiler and self-built generations,
 compared between two independent Linux replays and executed on native
 Apple Silicon. Their machine code is not a tracked anchor.
@@ -44,3 +43,9 @@ Native Apple Silicon then rebuilds that same source twice and compares
 the entire emitted body, plus a source-generated control fixture.
 This proves a native fixed point but not a cold chain starting from
 the macOS hex root alone.
+
+The Darwin bridge includes explicit unsafe memory/OS operations, relocatable
+string addresses and signed division with invalid-divisor traps. Large
+internal allocation ranges are dynamically mapped per activation, with
+cleanup before every return, rather than depending on the OS's actual stack
+limit. Smaller allocations and scalar locals retain the stack path.

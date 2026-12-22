@@ -698,7 +698,7 @@ fn generate_function(first: i64, registry: i64, pos: i64, active: i64, runtime: 
 fn finish_function(body: i64, tail: i64, first: i64, rec: i64, registry: i64) i64 {
     let status: i64 = self::generate_locals(body, tail, first, rec, registry)
     if status != 0 { return status }
-    if self::frame_leave() < 0 { return 3 }
+    if self::frame_leave_record(rec) < 0 { return 3 }
     return 0
 }
 
@@ -2240,7 +2240,7 @@ fn emit_multiply() i64 {
 }
 
 fn emit_division(op: i64) i64 {
-    if self::a64_mode() == 1 { return -1 }
+    if self::a64_mode() == 1 { return self::a64_division(op) }
     // mov rcx,rdi; pop rax; cqo; idiv rcx
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(137) < 0 { return -2 }
@@ -3486,7 +3486,7 @@ fn frame_reserve(rec: i64) i64 {
     let size: i64 = self::word_at(slot)
     if size < 0 { return -1 }
     if size == 0 { return 0 }
-    if self::a64_mode() == 1 { return self::a64_reserve_frame(size) }
+    if self::a64_mode() == 1 { return self::a64_reserve_record(rec, size) }
     // sub rsp,imm32
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(129) < 0 { return -2 }
@@ -3524,7 +3524,7 @@ fn block_return(first: i64, limit: i64, rec: i64) i64 {
     let next: i64 = self::statement_boundary(last, limit)
     if last < 0 { return last }
     if next < 0 { return -1 }
-    if self::frame_leave() < 0 { return -2 }
+    if self::frame_leave_record(rec) < 0 { return -2 }
     return next
 }
 
@@ -3721,7 +3721,7 @@ fn raw_arity(kind: i64) i64 {
 
 fn finish_raw_emit(pos: i64, target: i64, count: i64) i64 {
     let kind: i64 = 0 - target - 100
-    if self::a64_mode() == 1 { return -1 }
+    if self::a64_mode() == 1 { return self::a64_finish_raw(pos, kind, count) }
     if self::raw_args(count) < 0 { return -2 }
     if self::emit_raw(kind) < 0 { return -2 }
     return pos + 1
@@ -4017,12 +4017,12 @@ fn alloc_term(site: i64, first: i64, limit: i64, rec: i64, op: i64) i64 {
     if offset < 0 { return -1 }
     if close < 0 { return -1 }
     if self::save_operand(op) < 0 { return -2 }
-    if self::emit_alloc_address(disp) < 0 { return -2 }
+    if self::emit_alloc_address(disp, rec) < 0 { return -2 }
     return self::finish_primary(close, op)
 }
 
-fn emit_alloc_address(disp: i64) i64 {
-    if self::a64_mode() == 1 { return -1 }
+fn emit_alloc_address(disp: i64, rec: i64) i64 {
+    if self::a64_mode() == 1 { return self::a64_alloc_address(disp, rec) }
     // lea rdi,[rbp+disp32]; add rdi,15; and rdi,-16
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(141) < 0 { return -2 }
@@ -4576,7 +4576,7 @@ fn emit_string_address(rec: i64, entry: i64) i64 {
     let site: i64 = bootstrap_io::buffer_size()
     let distance: i64 = base + runtime + 644 + offset - site - 7
     let field: i64 = site + 3
-    if self::a64_mode() == 1 { return -1 }
+    if self::a64_mode() == 1 { return self::a64_string_address(base, runtime, offset, site) }
     // lea rdi,[rip+disp32]
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(141) < 0 { return -2 }
@@ -4601,7 +4601,6 @@ fn patch_displacement(field: i64, distance: i64) i64 {
 fn entry_arity_ok(rec: i64) i64 {
     let count: i64 = self::record_arity(rec)
     if count == 0 { return 1 }
-    if self::a64_mode() == 1 { return 0 }
     if self::unsafe_function_flag(rec) == 0 { return 0 }
     if count >= 1 && count <= 2 { return 1 }
     return 0
@@ -4624,6 +4623,7 @@ fn entry_call(entry: i64, code: i64) i64 {
 
 fn entry_arguments(count: i64) i64 {
     if count == 0 { return 0 }
+    if self::a64_mode() == 1 { return self::a64_entry_args(count) }
     // mov r12,rsp (save original process stack before any pushes)
     if bootstrap_io::append_byte(73) < 0 { return -2 }
     if bootstrap_io::append_byte(137) < 0 { return -2 }
@@ -5387,4 +5387,317 @@ fn audit_qualifier(name: i64, end: i64) i64 {
 fn audit_record(rec: i64) i64 {
     if self::record_arity(rec) < 0 { return 0 }
     return self::audit_row(rec)
+}
+
+// The scalar predecessor uses signed arithmetic. ARM64 SDIV would
+// silently produce a value for invalid division; explicitly trap the
+// zero and signed minimum / -1 cases instead.
+fn a64_division(op: i64) i64 {
+    if self::append_u32(4165011425) < 0 { return -2 } // pop x1
+    if self::append_u32(3019899168) < 0 { return -2 } // cbz x0,trap
+    if self::append_u32(2969568287) < 0 { return -2 } // cmn x0,#1
+    if self::append_u32(1409286273) < 0 { return -2 } // b.ne divide
+    if self::append_u32(3538944009) < 0 { return -2 } // mov x9,#INT64_MIN
+    if self::append_u32(3943235647) < 0 { return -2 } // cmp x1,x9
+    if self::append_u32(1409286272) < 0 { return -2 } // b.eq trap
+    if self::append_u32(2596277289) < 0 { return -2 } // sdiv x9,x1,x0
+    if self::a64_division_result(op) < 0 { return -2 }
+    if self::append_u32(335544322) < 0 { return -2 } // b done
+    return self::append_u32(3558866944) // trap: brk #0
+}
+
+fn a64_division_result(op: i64) i64 {
+    if op == 37 { return self::append_u32(2600502560) } // msub x0,x9,x0,x1
+    return self::append_u32(2852717536) // mov x0,x9
+}
+
+fn a64_raw_args(count: i64) i64 {
+    if count == 3 { return self::a64_raw_args_three() }
+    return self::a64_runtime_args(count)
+}
+
+fn a64_raw_args_three() i64 {
+    if self::append_u32(4165011426) < 0 { return -2 }
+    return self::a64_runtime_args(2)
+}
+
+fn a64_finish_raw(pos: i64, kind: i64, count: i64) i64 {
+    if self::a64_raw_args(count) < 0 { return -2 }
+    if self::a64_emit_raw(kind) < 0 { return -2 }
+    return pos + 1
+}
+
+fn a64_emit_raw(kind: i64) i64 {
+    if kind == 1 { return self::append_u32(960495616) } // ldrb w0,[x0]
+    if kind == 2 { return self::append_u32(4181721088) } // ldr x0,[x0]
+    if kind == 3 { return self::a64_store_raw(956301313) }
+    if kind == 4 { return self::a64_store_raw(4177526785) }
+    if kind == 5 { return self::a64_syscall(3) }
+    if kind == 6 { return self::a64_syscall(4) }
+    if kind == 7 { return self::a64_open() }
+    if kind == 8 { return self::a64_syscall(6) }
+    if kind == 9 { return self::a64_mem_alloc() }
+    if kind == 10 { return self::a64_syscall(73) }
+    if kind == 11 { return self::a64_syscall(1) }
+    if kind == 12 { return self::a64_stat() }
+    if kind == 13 { return self::a64_create() }
+    if kind == 14 { return self::a64_syscall(10) }
+    return -1
+}
+
+fn a64_store_raw(word: i64) i64 {
+    if self::append_u32(word) < 0 { return -2 }
+    return self::append_u32(3531603968) // mov x0,#0
+}
+
+// Match the existing allocation ledger: align the bottom of the reserved
+// stack range upwards, leaving enough space for every declared byte.
+fn a64_alloc_address(disp: i64, rec: i64) i64 {
+    let offset: i64 = disp - 4294967296
+    let mapped: i64 = self::a64_mapped_size(rec)
+    if mapped > 0 { return self::a64_mapped_address(offset, rec) }
+    if self::a64_frame_address(offset) < 0 { return -2 }
+    if self::append_u32(2432711968) < 0 { return -2 } // add x0,x9,#15
+    return self::a64_align_alloc()
+}
+
+fn a64_align_alloc() i64 {
+    if self::append_u32(3544513536) < 0 { return -2 } // lsr x0,x0,#4
+    return self::append_u32(3548179456) // lsl x0,x0,#4
+}
+
+// Relocatable address relative to ADR's own instruction. The literal
+// relocation always occupies four instructions in both layout passes,
+// unlike ordinary source literals whose values are known during layout.
+// This avoids ADR/ADRP distance and OS page-boundary assumptions.
+fn a64_string_address(base: i64, runtime: i64, offset: i64, site: i64) i64 {
+    let bytes: i64 = self::runtime_size()
+    let distance: i64 = base + runtime + bytes + offset - site
+    if self::append_u32(268435456) < 0 { return -2 } // adr x0,.
+    if self::a64_fixed_literal(distance, 9) < 0 { return -2 }
+    return self::append_u32(2332622848) // add x0,x0,x9
+}
+
+fn a64_fixed_literal(value: i64, reg: i64) i64 {
+    let complement: i64 = -1 - value
+    if value < 0 { return self::a64_fixed_literal_parts(complement, reg, 1) }
+    return self::a64_fixed_literal_parts(value, reg, 0)
+}
+
+fn a64_fixed_literal_parts(value: i64, reg: i64, negative: i64) i64 {
+    let h3: i64 = self::a64_quotient(value, 281474976710656)
+    let r3: i64 = self::a64_remainder(value, 281474976710656)
+    let h2: i64 = self::a64_quotient(r3, 4294967296)
+    let r2: i64 = self::a64_remainder(r3, 4294967296)
+    let h1: i64 = self::a64_quotient(r2, 65536)
+    let h0: i64 = self::a64_remainder(r2, 65536)
+    if self::a64_literal_first(h0, reg, negative) < 0 { return -2 }
+    if self::a64_fixed_part(h1, reg, 4070572032, negative) < 0 { return -2 }
+    if self::a64_fixed_part(h2, reg, 4072669184, negative) < 0 { return -2 }
+    return self::a64_fixed_part(h3, reg, 4074766336, negative)
+}
+
+fn a64_fixed_part(value: i64, reg: i64, base: i64, negative: i64) i64 {
+    let complemented: i64 = 65535 - value
+    let bits: i64 = self::a64_times32(value)
+    let inverted: i64 = self::a64_times32(complemented)
+    let direct: i64 = base + bits + reg
+    let inverse: i64 = base + inverted + reg
+    if negative == 1 { return self::append_u32(inverse) }
+    return self::append_u32(direct)
+}
+
+// Darwin syscall errors set carry and return a positive errno. Normalize
+// to the language's existing negative errno contract. Raw operations
+// remain available only inside the explicit unsafe source boundary.
+fn a64_syscall(number: i64) i64 {
+    if self::a64_literal(number, 16) < 0 { return -2 }
+    if self::append_u32(3556773889) < 0 { return -2 } // svc #0x80
+    return self::append_u32(3665835008) // cneg x0,x0,cs
+}
+
+fn a64_entry_args(count: i64) i64 {
+    if self::a64_entry_prepare() < 0 { return -2 }
+    if count == 1 { return self::a64_entry_one() }
+    if count == 2 { return self::a64_entry_two() }
+    return -1
+}
+
+// Normalized stat record: mode, size, mtime seconds and nanoseconds.
+// Keep the caller record untouched on error. The target's kernel layout
+// has mode u16 @4, mtime @48/@56, size @96. Heap maps are read/write.
+fn a64_mem_alloc() i64 {
+    if self::append_u32(2852127713) < 0 { return -2 } // mov x1, x0
+    if self::append_u32(3531603968) < 0 { return -2 } // mov x0, #0x0
+    if self::append_u32(3531604066) < 0 { return -2 } // mov x2, #0x3
+    if self::append_u32(3531735107) < 0 { return -2 } // mov x3, #0x1002
+    if self::append_u32(2457862148) < 0 { return -2 } // mov x4, #-0x1
+    if self::append_u32(3531603973) < 0 { return -2 } // mov x5, #0x0
+    if self::append_u32(3531610288) < 0 { return -2 } // mov x16, #0xc5
+    if self::append_u32(3556773889) < 0 { return -2 } // svc #0x80
+    if self::append_u32(3665835008) < 0 { return -2 } // cneg x0, x0, hs
+    return 0
+}
+
+fn a64_open() i64 {
+    if self::append_u32(3531603970) < 0 { return -2 } // mov x2, #0x0
+    if self::append_u32(3531604144) < 0 { return -2 } // mov x16, #0x5
+    if self::append_u32(3556773889) < 0 { return -2 } // svc #0x80
+    if self::append_u32(3665835008) < 0 { return -2 } // cneg x0, x0, hs
+    return 0
+}
+
+fn a64_create() i64 {
+    if self::append_u32(2852193250) < 0 { return -2 } // mov x2, x1
+    if self::append_u32(3531653153) < 0 { return -2 } // mov x1, #0x601
+    if self::append_u32(3531604144) < 0 { return -2 } // mov x16, #0x5
+    if self::append_u32(3556773889) < 0 { return -2 } // svc #0x80
+    if self::append_u32(3665835008) < 0 { return -2 } // cneg x0, x0, hs
+    return 0
+}
+
+fn a64_stat() i64 {
+    if self::append_u32(4162785249) < 0 { return -2 } // str x1, [sp, #-0x10]!
+    if self::append_u32(3506603007) < 0 { return -2 } // sub sp, sp, #0xa0
+    if self::append_u32(2432697313) < 0 { return -2 } // mov x1, sp
+    if self::append_u32(3531614800) < 0 { return -2 } // mov x16, #0x152
+    if self::append_u32(3556773889) < 0 { return -2 } // svc #0x80
+    if self::append_u32(3665835008) < 0 { return -2 } // cneg x0, x0, hs
+    if self::append_u32(3036676416) < 0 { return -2 } // cbnz x0, 0x90
+    if self::append_u32(4181742569) < 0 { return -2 } // ldr x9, [sp, #0xa0]
+    if self::append_u32(2034240482) < 0 { return -2 } // ldrh w2, [sp, #0x4]
+    if self::append_u32(4177527074) < 0 { return -2 } // str x2, [x9]
+    if self::append_u32(4181734370) < 0 { return -2 } // ldr x2, [sp, #0x60]
+    if self::append_u32(4177528098) < 0 { return -2 } // str x2, [x9, #0x8]
+    if self::append_u32(4181728226) < 0 { return -2 } // ldr x2, [sp, #0x30]
+    if self::append_u32(4177529122) < 0 { return -2 } // str x2, [x9, #0x10]
+    if self::append_u32(4181729250) < 0 { return -2 } // ldr x2, [sp, #0x38]
+    if self::append_u32(4177530146) < 0 { return -2 } // str x2, [x9, #0x18]
+    if self::append_u32(2432877567) < 0 { return -2 } // add sp, sp, #0xb0
+    return 0
+}
+
+fn a64_entry_prepare() i64 {
+    if self::append_u32(2852127736) < 0 { return -2 } // mov x24, x0
+    if self::append_u32(2852193273) < 0 { return -2 } // mov x25, x1
+    if self::append_u32(3533701153) < 0 { return -2 } // mov x1, #0x10000
+    if self::append_u32(3531603968) < 0 { return -2 } // mov x0, #0x0
+    if self::append_u32(3531604066) < 0 { return -2 } // mov x2, #0x3
+    if self::append_u32(3531735107) < 0 { return -2 } // mov x3, #0x1002
+    if self::append_u32(2457862148) < 0 { return -2 } // mov x4, #-0x1
+    if self::append_u32(3531603973) < 0 { return -2 } // mov x5, #0x0
+    if self::append_u32(3531610288) < 0 { return -2 } // mov x16, #0xc5
+    if self::append_u32(3556773889) < 0 { return -2 } // svc #0x80
+    if self::append_u32(1409286275) < 0 { return -2 } // b.lo 0xcc
+    if self::append_u32(3531604000) < 0 { return -2 } // mov x0, #0x1
+    if self::append_u32(3531604016) < 0 { return -2 } // mov x16, #0x1
+    if self::append_u32(3556773889) < 0 { return -2 } // svc #0x80
+    if self::append_u32(2852127739) < 0 { return -2 } // mov x27, x0
+    return 0
+}
+
+fn a64_entry_one() i64 {
+    if self::append_u32(4162785275) < 0 { return -2 } // str x27, [sp, #-0x10]!
+    return 0
+}
+
+fn a64_entry_two() i64 {
+    if self::append_u32(2969569033) < 0 { return -2 } // adds x9, x24, #0x1
+    if self::append_u32(1409286786) < 0 { return -2 } // b.hs 0x128
+    if self::append_u32(3548183850) < 0 { return -2 } // lsr x10, x9, #60
+    if self::append_u32(3036676682) < 0 { return -2 } // cbnz x10, 0x128
+    if self::append_u32(3548246313) < 0 { return -2 } // lsl x9, x9, #3
+    if self::append_u32(2432711977) < 0 { return -2 } // add x9, x9, #0xf
+    if self::append_u32(2457660713) < 0 { return -2 } // and x9, x9, #0xfffffffffffffff0
+    if self::append_u32(3408487423) < 0 { return -2 } // sub sp, sp, x9
+    if self::append_u32(2432697338) < 0 { return -2 } // mov x26, sp
+    if self::append_u32(4177527640) < 0 { return -2 } // str x24, [x26]
+    if self::append_u32(3531603977) < 0 { return -2 } // mov x9, #0x0
+    if self::append_u32(2432705355) < 0 { return -2 } // add x11, x26, #0x8
+    if self::append_u32(3944218943) < 0 { return -2 } // cmp x9, x24
+    if self::append_u32(1409286306) < 0 { return -2 } // b.hs 0x11c
+    if self::append_u32(4167662378) < 0 { return -2 } // ldr x10, [x25, x9, lsl #3]
+    if self::append_u32(4163467626) < 0 { return -2 } // str x10, [x11, x9, lsl #3]
+    if self::append_u32(2432697641) < 0 { return -2 } // add x9, x9, #0x1
+    if self::append_u32(402653179) < 0 { return -2 } // b 0x104
+    if self::append_u32(4162785275) < 0 { return -2 } // str x27, [sp, #-0x10]!
+    if self::append_u32(4162785274) < 0 { return -2 } // str x26, [sp, #-0x10]!
+    if self::append_u32(335544324) < 0 { return -2 } // b _entry_two_end
+    if self::append_u32(3531604000) < 0 { return -2 } // mov x0, #0x1
+    if self::append_u32(3531604016) < 0 { return -2 } // mov x16, #0x1
+    if self::append_u32(3556773889) < 0 { return -2 } // svc #0x80
+    return 0
+}
+
+// macOS has a real per-thread stack limit below the combined arenas of
+// the current production compiler. Keep scalar locals and small allocs
+// on the stack; move large explicit allocation ranges to read/write
+// mappings owned by the corresponding function activation. The threshold
+// selects storage, not a rejection limit. It is private to the seed
+// backend and does not change the production language allocation model.
+fn a64_mapped_size(rec: i64) i64 {
+    let locals: i64 = self::frame_bytes(rec)
+    let slot: i64 = rec + 144
+    let total: i64 = self::word_at(slot)
+    let bytes: i64 = total - locals
+    if bytes > 65536 { return bytes }
+    return 0
+}
+
+fn a64_reserve_record(rec: i64, size: i64) i64 {
+    let mapped: i64 = self::a64_mapped_size(rec)
+    let locals: i64 = self::frame_bytes(rec)
+    if mapped > 0 { return self::a64_reserve_mapped(locals, mapped) }
+    return self::a64_reserve_frame(size)
+}
+
+fn a64_reserve_mapped(locals: i64, bytes: i64) i64 {
+    let hidden: i64 = locals + 8
+    if self::a64_reserve_frame(hidden) < 0 { return -2 }
+    if self::a64_literal(bytes, 0) < 0 { return -2 }
+    if self::a64_mem_alloc() < 0 { return -2 }
+    if self::a64_require_nonnegative() < 0 { return -2 }
+    return self::a64_store_local(hidden)
+}
+
+fn a64_require_nonnegative() i64 {
+    if self::append_u32(4043309087) < 0 { return -2 } // cmp x0,#0
+    if self::append_u32(1409286218) < 0 { return -2 } // b.ge +8
+    return self::append_u32(3558866944) // brk #0
+}
+
+fn a64_mapped_address(offset: i64, rec: i64) i64 {
+    let locals: i64 = self::frame_bytes(rec)
+    let hidden: i64 = 0 - locals - 8
+    let slot: i64 = rec + 144
+    let total: i64 = self::word_at(slot)
+    let delta: i64 = total + offset
+    if self::a64_load_offset(hidden, 0) < 0 { return -2 }
+    if self::a64_literal(delta, 9) < 0 { return -2 }
+    if self::append_u32(2332622848) < 0 { return -2 } // add x0,x0,x9
+    if self::append_u32(2432711680) < 0 { return -2 } // add x0,x0,#15
+    return self::a64_align_alloc()
+}
+
+fn frame_leave_record(rec: i64) i64 {
+    if self::a64_mode() == 1 { return self::a64_leave_record(rec) }
+    return self::frame_leave()
+}
+
+fn a64_leave_record(rec: i64) i64 {
+    if self::a64_release_record(rec) < 0 { return -2 }
+    return self::frame_leave()
+}
+
+fn a64_release_record(rec: i64) i64 {
+    let bytes: i64 = self::a64_mapped_size(rec)
+    let locals: i64 = self::frame_bytes(rec)
+    let hidden: i64 = 0 - locals - 8
+    if bytes == 0 { return 0 }
+    if self::push_value() < 0 { return -2 }
+    if self::a64_load_offset(hidden, 0) < 0 { return -2 }
+    if self::a64_literal(bytes, 1) < 0 { return -2 }
+    if self::a64_syscall(73) < 0 { return -2 }
+    if self::a64_require_nonnegative() < 0 { return -2 }
+    return self::append_u32(4165011424) // pop original x0
 }

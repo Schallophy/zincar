@@ -81,7 +81,7 @@ replay() (
 
     # Exercise native compiler output from all three ordinary fixtures
     # and the checked workspace fixture, without any cross-built inputs.
-    for fixture in literal scalar control runtime; do
+    for fixture in literal scalar control runtime primitives large_frame; do
         frame A "$c1/a64_${fixture}_fixture.zcr" > fixture-source
         native ./compiler2 < fixture-source > "$fixture.raw"
         native ./image0 "$fixture.raw" "$fixture.pre"
@@ -124,10 +124,11 @@ fn main() i64 { return sample::hidden() }'; do
     sign visible.pre visible
     rc=0; native ./visible || rc=$?
     test "$rc" -eq 42
+    sh "$root/tests/production_macos_arm64.sh" "$(pwd)/compiler2" "$(pwd)/image0" "$root/../.." "$(pwd)/production"
 )
 replay first
 replay second
-for f in hex0.pre hex1.pre image0.pre seed0.raw seed0.pre compiler1.raw compiler1.pre compiler2.raw compiler2.pre compiler3.raw seed0-rebuilt.raw seed0-map.tsv literal.raw scalar.raw control.raw runtime.raw; do
+for f in hex0.pre hex1.pre image0.pre seed0.raw seed0.pre compiler1.raw compiler1.pre compiler2.raw compiler2.pre compiler3.raw seed0-rebuilt.raw seed0-map.tsv literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw production/fixed/main1.pre production/fixed/as1.pre; do
     cmp "$work/first/$f" "$work/second/$f"
 done
 # Optional independent-route consistency comparison. The entire native
@@ -135,7 +136,7 @@ done
 if [ "$#" -gt 0 ]; then
     payloads=$(CDPATH= cd -- "$1" && pwd -P)
     cmp "$work/first/compiler2.raw" "$payloads/compiler-a64.raw"
-    for fixture in literal scalar control runtime; do
+    for fixture in literal scalar control runtime primitives large_frame; do
         cmp "$work/first/$fixture.raw" "$payloads/$fixture.raw"
     done
     echo 'PASS: independent Linux and macOS compiler output matches'
