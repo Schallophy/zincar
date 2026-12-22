@@ -1,0 +1,30 @@
+unsafe fn main(h: i64, sp: i64) i64 {
+    if get64(h) != 0 || get64(sp) != 2 { return 1 }
+    let path: i64 = get64(sp + 16)
+    let fd: i64 = sys_create(path, 384)
+    if fd < 0 { return 2 }
+    let buf: i64 = alloc(16)
+    put8(buf, 65)
+    put8(buf + 1, 0)
+    put8(buf + 2, 255)
+    if sys_write(fd, buf, 3) != 3 || sys_close(fd) != 0 { return 3 }
+    let stat: i64 = alloc(32)
+    if sys_stat(path, stat) != 0 { return 4 }
+    if get64(stat + 8) != 3 || get64(stat + 24) < 0 || get64(stat + 24) >= 1000000000 { return 5 }
+    let readfd: i64 = sys_open(path, 0)
+    if readfd < 0 { return 6 }
+    if sys_read(readfd, buf, 16) != 3 { return 7 }
+    if get8(buf) != 65 || get8(buf + 1) != 0 || get8(buf + 2) != 255 { return 8 }
+    if sys_read(readfd, buf, 1) != 0 || sys_close(readfd) != 0 { return 9 }
+    if sys_unlink(path) != 0 || sys_stat(path, stat) != -2 { return 11 }
+    if get64(stat + 8) != 3 { return 12 }
+    let memory: i64 = sys_mem_alloc(131072)
+    if memory <= 0 { return 13 }
+    put64(memory, 123456789)
+    put8(memory + 131071, 99)
+    if get64(memory) != 123456789 || get8(memory + 131071) != 99 { return 14 }
+    if sys_mem_free(memory, 131072) != 0 { return 15 }
+    if sys_mem_alloc(0) != -22 { return 16 }
+    if sys_read(-1, buf, 1) != -9 { return 17 }
+    return 42
+}

@@ -162,7 +162,10 @@ write_range:
     jz write_done
 write_loop:
     mov edi,1
+    # Darwin writes the second syscall result to rdx. Preserve length.
+    push rdx
     darwin 4
+    pop rdx
     cmp rax,-4
     je write_loop
     test rax,rax

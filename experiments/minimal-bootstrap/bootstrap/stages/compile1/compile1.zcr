@@ -664,7 +664,7 @@ fn finish_named(entry_rec: i64, code: i64) i64 {
     let site: i64 = code + offset
     let address: i64 = code + target
     if self::patch_call(site, address) < 0 { return 1 }
-    if self::windows_finish_entry(entry_rec, code) < 0 { return 1 }
+    if self::x64_finish_entry(entry_rec, code) < 0 { return 1 }
     if self::audit_mode() == 1 { return self::audit_map(entry_rec) }
     return self::header_and_body(code)
 }
@@ -1819,7 +1819,8 @@ fn runtime_kind(name: i64, end: i64) i64 {
 // replay reassembles that annotated instruction source and compares
 // every emitted byte. Internal relative branches remain unchanged.
 fn runtime_size() i64 {
-    if self::intel_mode() == 1 { return 482 }
+    if self::intel_extended() == 1 { return 824 }
+    if self::intel_mode() == 1 { return 484 }
     if self::windows_extended() == 1 { return 2317 }
     if self::windows_mode() == 1 { return 637 }
     if self::a64_mode() == 1 { return 536 }
@@ -3505,7 +3506,7 @@ fn frame_reserve(rec: i64) i64 {
     if size < 0 { return -1 }
     if size == 0 { return 0 }
     if self::a64_mode() == 1 { return self::a64_reserve_record(rec, size) }
-    if self::windows_extended() == 1 { return self::windows_reserve_record(rec, size) }
+    if self::x64_extended() == 1 { return self::x64_reserve_record(rec, size) }
     // sub rsp,imm32
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(129) < 0 { return -2 }
@@ -3722,7 +3723,7 @@ fn unsafe_body(first: i64, limit: i64, rec: i64, slot: i64, depth: i64) i64 {
 }
 
 fn raw_target(kind: i64, rec: i64) i64 {
-    if self::intel_mode() == 1 && kind > 4 { return -1 }
+    if self::intel_mode() == 1 && kind > 4 && self::intel_extended() == 0 { return -1 }
     if self::windows_mode() == 1 && kind > 4 && self::windows_extended() == 0 { return -1 }
     if self::unsafe_depth(rec) == 0 { return -1 }
     return 0 - kind - 100
@@ -3745,7 +3746,7 @@ fn finish_raw_emit(pos: i64, target: i64, count: i64, rec: i64) i64 {
     let runtime_kind: i64 = kind + 10
     if self::a64_mode() == 1 { return self::a64_finish_raw(pos, kind, count) }
     if self::raw_args(count) < 0 { return -2 }
-    if self::windows_extended() == 1 && kind > 4 { return self::finish_runtime_call(pos, rec, runtime_kind) }
+    if self::x64_extended() == 1 && kind > 4 { return self::finish_runtime_call(pos, rec, runtime_kind) }
     if self::emit_raw(kind) < 0 { return -2 }
     return pos + 1
 }
@@ -4046,7 +4047,7 @@ fn alloc_term(site: i64, first: i64, limit: i64, rec: i64, op: i64) i64 {
 
 fn emit_alloc_address(disp: i64, rec: i64) i64 {
     if self::a64_mode() == 1 { return self::a64_alloc_address(disp, rec) }
-    if self::windows_extended() == 1 && self::windows_mapped_size(rec) > 0 { return self::windows_mapped_address(disp, rec) }
+    if self::x64_extended() == 1 && self::x64_mapped_size(rec) > 0 { return self::x64_mapped_address(disp, rec) }
     // lea rdi,[rbp+disp32]; add rdi,15; and rdi,-16
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(141) < 0 { return -2 }
@@ -4630,7 +4631,7 @@ fn patch_displacement(field: i64, distance: i64) i64 {
 fn entry_arity_ok(rec: i64) i64 {
     let count: i64 = self::record_arity(rec)
     if count == 0 { return 1 }
-    if self::intel_mode() == 1 { return 0 }
+    if self::intel_mode() == 1 && self::intel_extended() == 0 { return 0 }
     if self::windows_mode() == 1 && self::windows_extended() == 0 { return 0 }
     if self::unsafe_function_flag(rec) == 0 { return 0 }
     if count >= 1 && count <= 2 { return 1 }
@@ -4655,7 +4656,7 @@ fn entry_call(entry: i64, code: i64) i64 {
 
 fn entry_arguments(count: i64) i64 {
     if count == 0 { return 0 }
-    if self::windows_extended() == 1 { return self::windows_entry_arguments(count) }
+    if self::x64_extended() == 1 { return self::x64_extended_entry_arguments(count) }
     if self::a64_mode() == 1 { return self::a64_entry_args(count) }
     // mov r12,rsp (save original process stack before any pushes)
     if bootstrap_io::append_byte(73) < 0 { return -2 }
@@ -5716,7 +5717,7 @@ fn a64_mapped_address(offset: i64, rec: i64) i64 {
 
 fn frame_leave_record(rec: i64) i64 {
     if self::a64_mode() == 1 { return self::a64_leave_record(rec) }
-    if self::windows_extended() == 1 { return self::windows_leave_record(rec) }
+    if self::x64_extended() == 1 { return self::x64_leave_record(rec) }
     return self::frame_leave()
 }
 
@@ -5975,7 +5976,7 @@ fn windows_production_offset(kind: i64) i64 {
     return -1
 }
 
-fn windows_entry_arguments(count: i64) i64 {
+fn x64_extended_entry_arguments(count: i64) i64 {
     // The startup adapter returns the state block in rax and argv block
     // in rdx. The call is patched after the second layout pass.
     if self::call_placeholder() < 0 { return -2 }
@@ -5984,17 +5985,21 @@ fn windows_entry_arguments(count: i64) i64 {
     return bootstrap_io::append_byte(82)
 }
 
-fn windows_finish_entry(rec: i64, code: i64) i64 {
+fn x64_finish_entry(rec: i64, code: i64) i64 {
     let count: i64 = self::record_arity(rec)
     let slot: i64 = rec + 64
     let runtime: i64 = self::word_at(slot)
-    let offset: i64 = self::windows_production_offset(25)
-    // PE startup initializes r12..r15 with a fixed 16-byte prefix.
-    let site: i64 = code + 16
+    let offset: i64 = self::runtime_offset(25)
+    let site: i64 = self::x64_entry_site(code)
     let address: i64 = code + runtime + offset
-    if self::windows_extended() == 0 { return 0 }
+    if self::x64_extended() == 0 { return 0 }
     if count == 0 { return 0 }
     return self::patch_call(site, address)
+}
+
+fn x64_entry_site(code: i64) i64 {
+    if self::intel_extended() == 1 { return code + 9 }
+    return code + 16
 }
 
 // A source-audited ordinary Win32 adapter appended after workspace.s.
@@ -6425,7 +6430,7 @@ fn windows_emit_production() i64 {
 // Probe demand-grown Windows stack guard pages, but put large explicit
 // activation-owned arenas in ordinary read/write maps. The threshold
 // chooses a storage strategy, not a maximum input or allocation size.
-fn windows_mapped_size(rec: i64) i64 {
+fn x64_mapped_size(rec: i64) i64 {
     let locals: i64 = self::frame_bytes(rec)
     let slot: i64 = rec + 144
     let total: i64 = self::word_at(slot)
@@ -6434,24 +6439,24 @@ fn windows_mapped_size(rec: i64) i64 {
     return 0
 }
 
-fn windows_reserve_record(rec: i64, size: i64) i64 {
-    let mapped: i64 = self::windows_mapped_size(rec)
+fn x64_reserve_record(rec: i64, size: i64) i64 {
+    let mapped: i64 = self::x64_mapped_size(rec)
     let locals: i64 = self::frame_bytes(rec)
-    if mapped == 0 { return self::windows_reserve_stack(size) }
-    return self::windows_reserve_mapped(rec, mapped, locals)
+    if mapped == 0 { return self::x64_reserve_stack(size) }
+    return self::x64_reserve_mapped(rec, mapped, locals)
 }
 
-fn windows_reserve_mapped(rec: i64, mapped: i64, locals: i64) i64 {
+fn x64_reserve_mapped(rec: i64, mapped: i64, locals: i64) i64 {
     let hidden: i64 = self::a64_quotient(locals, 8)
     let stack: i64 = locals + 8
-    if self::windows_reserve_stack(stack) < 0 { return -2 }
+    if self::x64_reserve_stack(stack) < 0 { return -2 }
     if self::operand(mapped, 0) < 0 { return -2 }
     if self::finish_runtime_call(0, rec, 19) < 0 { return -2 }
-    if self::windows_require_success() < 0 { return -2 }
+    if self::x64_require_success() < 0 { return -2 }
     return self::store_local(hidden)
 }
 
-fn windows_reserve_stack(size: i64) i64 {
+fn x64_reserve_stack(size: i64) i64 {
     if size < 0 { return -1 }
     if size > 2147483647 { return -1 }
     if size == 0 { return 0 }
@@ -6471,7 +6476,7 @@ fn windows_reserve_stack(size: i64) i64 {
     return bootstrap_io::append_byte(0)
 }
 
-fn windows_require_success() i64 {
+fn x64_require_success() i64 {
     // test rdi,rdi; jns skip; ud2 on allocation/release failure.
     if self::append_u32(2046788936) < 0 { return -2 }
     if bootstrap_io::append_byte(2) < 0 { return -2 }
@@ -6479,7 +6484,7 @@ fn windows_require_success() i64 {
     return bootstrap_io::append_byte(11)
 }
 
-fn windows_mapped_address(disp: i64, rec: i64) i64 {
+fn x64_mapped_address(disp: i64, rec: i64) i64 {
     let locals: i64 = self::frame_bytes(rec)
     let hidden: i64 = 4294967296 - locals - 8
     let slot: i64 = rec + 144
@@ -6496,8 +6501,8 @@ fn windows_mapped_address(disp: i64, rec: i64) i64 {
     return self::x64_align_alloc()
 }
 
-fn windows_leave_record(rec: i64) i64 {
-    let mapped: i64 = self::windows_mapped_size(rec)
+fn x64_leave_record(rec: i64) i64 {
+    let mapped: i64 = self::x64_mapped_size(rec)
     let locals: i64 = self::frame_bytes(rec)
     let hidden: i64 = 4294967296 - locals - 8
     if mapped == 0 { return self::frame_leave() }
@@ -6508,7 +6513,7 @@ fn windows_leave_record(rec: i64) i64 {
     if bootstrap_io::append_byte(190) < 0 { return -2 }
     if bootstrap_io::append_word(mapped) < 0 { return -2 }
     if self::finish_runtime_call(0, rec, 20) < 0 { return -2 }
-    if self::windows_require_success() < 0 { return -2 }
+    if self::x64_require_success() < 0 { return -2 }
     if bootstrap_io::append_byte(95) < 0 { return -2 }
     return self::frame_leave()
 }
@@ -6519,9 +6524,17 @@ fn intel_mode() i64 {
     if bootstrap_io::buffer_at(0) != 90 { return 0 }
     if bootstrap_io::buffer_at(1) != 67 { return 0 }
     if bootstrap_io::buffer_at(2) != 82 { return 0 }
-    if bootstrap_io::buffer_at(3) != 73 && bootstrap_io::buffer_at(3) != 74 { return 0 }
+    if bootstrap_io::buffer_at(3) != 73 && bootstrap_io::buffer_at(3) != 74 && bootstrap_io::buffer_at(3) != 84 { return 0 }
     if bootstrap_io::buffer_at(4) != 10 { return 0 }
     return 1
+}
+fn intel_extended() i64 {
+    if self::intel_mode() == 0 { return 0 }
+    return bootstrap_io::buffer_at(3) == 84
+}
+fn x64_extended() i64 {
+    if self::windows_extended() == 1 { return 1 }
+    return self::intel_extended()
 }
 fn intel_exit() i64 {
     // Darwin Intel exit consumes the same private result in rdi.
@@ -6531,6 +6544,7 @@ fn intel_exit() i64 {
     return bootstrap_io::append_byte(5)
 }
 fn intel_runtime_offset(kind: i64) i64 {
+    if kind > 10 { return self::intel_production_offset(kind) }
     if kind == 1 { return 0 }
     if kind == 2 { return 70 }
     if kind == 3 { return 90 }
@@ -6655,18 +6669,123 @@ fn intel_emit_runtime() i64 {
     if self::append_u32(3234285576) < 0 { return -2 } // +424
     if self::append_u32(4294967294) < 0 { return -2 } // +428
     if self::append_u32(3531950275) < 0 { return -2 } // +432
-    if self::append_u32(29305204) < 0 { return -2 } // +436
-    if self::append_u32(3087007744) < 0 { return -2 } // +440
-    if self::append_u32(33554436) < 0 { return -2 } // +444
-    if self::append_u32(57869583) < 0 { return -2 } // +448
-    if self::append_u32(1222178632) < 0 { return -2 } // +452
-    if self::append_u32(1962735747) < 0 { return -2 } // +456
-    if self::append_u32(3229960425) < 0 { return -2 } // +460
-    if self::append_u32(961075070) < 0 { return -2 } // +464
-    if self::append_u32(1221752784) < 0 { return -2 } // +468
-    if self::append_u32(692635137) < 0 { return -2 } // +472
-    if self::append_u32(836203970) < 0 { return -2 } // +476
-    if bootstrap_io::append_byte(192) < 0 { return -2 }
-    if bootstrap_io::append_byte(195) < 0 { return -2 }
+    if self::append_u32(29305716) < 0 { return -2 } // +436
+    if self::append_u32(1375731712) < 0 { return -2 } // +440
+    if self::append_u32(1208) < 0 { return -2 } // +444
+    if self::append_u32(1929711362) < 0 { return -2 } // +448
+    if self::append_u32(3640084483) < 0 { return -2 } // +452
+    if self::append_u32(4169353306) < 0 { return -2 } // +456
+    if self::append_u32(1223128316) < 0 { return -2 } // +460
+    if self::append_u32(3581853829) < 0 { return -2 } // +464
+    if self::append_u32(2010134856) < 0 { return -2 } // +468
+    if self::append_u32(3321972944) < 0 { return -2 } // +472
+    if self::append_u32(1975658824) < 0 { return -2 } // +476
+    if self::append_u32(3284152789) < 0 { return -2 } // +480
+    if self::intel_extended() == 1 { return self::intel_emit_production() }
+    return 0
+}
+
+fn intel_production_offset(kind: i64) i64 {
+    if kind == 15 { return 484 }
+    if kind == 16 { return 497 }
+    if kind == 17 { return 510 }
+    if kind == 18 { return 525 }
+    if kind == 19 { return 538 }
+    if kind == 20 { return 577 }
+    if kind == 21 { return 590 }
+    if kind == 22 { return 604 }
+    if kind == 23 { return 683 }
+    if kind == 24 { return 703 }
+    if kind == 25 { return 716 }
+    return -1
+}
+
+// Exact bytes of production_io.s, independently checked by listing audit.
+fn intel_emit_production() i64 {
+    if self::append_u32(952) < 0 { return -2 } // +0
+    if self::append_u32(1929711362) < 0 { return -2 } // +4
+    if self::append_u32(3640084483) < 0 { return -2 } // +8
+    if self::append_u32(309443) < 0 { return -2 } // +12
+    if self::append_u32(84869632) < 0 { return -2 } // +16
+    if self::append_u32(4148691827) < 0 { return -2 } // +20
+    if self::append_u32(3526476760) < 0 { return -2 } // +24
+    if self::append_u32(1464) < 0 { return -2 } // +28
+    if self::append_u32(1929711362) < 0 { return -2 } // +32
+    if self::append_u32(3640084483) < 0 { return -2 } // +36
+    if self::append_u32(440515) < 0 { return -2 } // +40
+    if self::append_u32(84869632) < 0 { return -2 } // +44
+    if self::append_u32(4148691827) < 0 { return -2 } // +48
+    if self::append_u32(2303247320) < 0 { return -2 } // +52
+    if self::append_u32(3137286654) < 0 { return -2 } // +56
+    if self::append_u32(3) < 0 { return -2 } // +60
+    if self::append_u32(268614209) < 0 { return -2 } // +64
+    if self::append_u32(3343450112) < 0 { return -2 } // +68
+    if self::append_u32(4294967232) < 0 { return -2 } // +72
+    if self::append_u32(3375449599) < 0 { return -2 } // +76
+    if self::append_u32(50616) < 0 { return -2 } // +80
+    if self::append_u32(1929711362) < 0 { return -2 } // +84
+    if self::append_u32(3640084483) < 0 { return -2 } // +88
+    if self::append_u32(4831427) < 0 { return -2 } // +92
+    if self::append_u32(84869632) < 0 { return -2 } // +96
+    if self::append_u32(4148691827) < 0 { return -2 } // +100
+    if self::append_u32(28885976) < 0 { return -2 } // +104
+    if self::append_u32(251789312) < 0 { return -2 } // +108
+    if self::append_u32(1208185605) < 0 { return -2 } // +112
+    if self::append_u32(185587959) < 0 { return -2 } // +116
+    if self::append_u32(3967895638) < 0 { return -2 } // +120
+    if self::append_u32(160) < 0 { return -2 } // +124
+    if self::append_u32(3102116168) < 0 { return -2 } // +128
+    if self::append_u32(33554770) < 0 { return -2 } // +132
+    if self::append_u32(57869583) < 0 { return -2 } // +136
+    if self::append_u32(1222178632) < 0 { return -2 } // +140
+    if self::append_u32(729137285) < 0 { return -2 } // +144
+    if self::append_u32(612666188) < 0 { return -2 } // +148
+    if self::append_u32(160) < 0 { return -2 } // +152
+    if self::append_u32(609531663) < 0 { return -2 } // +156
+    if self::append_u32(277432580) < 0 { return -2 } // +160
+    if self::append_u32(609520456) < 0 { return -2 } // +164
+    if self::append_u32(1351174496) < 0 { return -2 } // +168
+    if self::append_u32(1418414088) < 0 { return -2 } // +172
+    if self::append_u32(2303275044) < 0 { return -2 } // +176
+    if self::append_u32(2336755792) < 0 { return -2 } // +180
+    if self::append_u32(1228416084) < 0 { return -2 } // +184
+    if self::append_u32(1209553033) < 0 { return -2 } // +188
+    if self::append_u32(11060353) < 0 { return -2 } // +192
+    if self::append_u32(2311258112) < 0 { return -2 } // +196
+    if self::append_u32(100777714) < 0 { return -2 } // +200
+    if self::append_u32(95944704) < 0 { return -2 } // +204
+    if self::append_u32(251789312) < 0 { return -2 } // +208
+    if self::append_u32(1208185605) < 0 { return -2 } // +212
+    if self::append_u32(3099842807) < 0 { return -2 } // +216
+    if self::append_u32(33554442) < 0 { return -2 } // +220
+    if self::append_u32(57869583) < 0 { return -2 } // +224
+    if self::append_u32(3285776200) < 0 { return -2 } // +228
+    if self::append_u32(3850979413) < 0 { return -2 } // +232
+    if self::append_u32(552371016) < 0 { return -2 } // +236
+    if self::append_u32(1450770309) < 0 { return -2 } // +240
+    if self::append_u32(2303260809) < 0 { return -2 } // +244
+    if self::append_u32(2303260741) < 0 { return -2 } // +248
+    if self::append_u32(12578933) < 0 { return -2 } // +252
+    if self::append_u32(3892314368) < 0 { return -2 } // +256
+    if self::append_u32(4294967086) < 0 { return -2 } // +260
+    if self::append_u32(2025882952) < 0 { return -2 } // +264
+    if self::append_u32(1166624829) < 0 { return -2 } // +268
+    if self::append_u32(2106280168) < 0 { return -2 } // +272
+    if self::append_u32(3347269880) < 0 { return -2 } // +276
+    if self::append_u32(3888203778) < 0 { return -2 } // +280
+    if self::append_u32(4279560195) < 0 { return -2 } // +284
+    if self::append_u32(2236153855) < 0 { return -2 } // +288
+    if self::append_u32(1210284224) < 0 { return -2 } // +292
+    if self::append_u32(1224232331) < 0 { return -2 } // +296
+    if self::append_u32(2336753801) < 0 { return -2 } // +300
+    if self::append_u32(2370367605) < 0 { return -2 } // +304
+    if self::append_u32(4093380728) < 0 { return -2 } // +308
+    if self::append_u32(3343426888) < 0 { return -2 } // +312
+    if self::append_u32(7) < 0 { return -2 } // +316
+    if self::append_u32(3263776768) < 0 { return -2 } // +320
+    if self::append_u32(3896871752) < 0 { return -2 } // +324
+    if self::append_u32(29344713) < 0 { return -2 } // +328
+    if self::append_u32(3909091328) < 0 { return -2 } // +332
+    if self::append_u32(4294967062) < 0 { return -2 } // +336
     return 0
 }

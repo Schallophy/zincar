@@ -56,11 +56,11 @@ the full Linux production compiler and assembler fixed points.
 Reproducibility is evidence of consistency, not a proof of freedom
 from malicious compiler behavior.
 
-The Apple Silicon and Windows cold replay scripts also build the shared source
+The Apple Silicon, Intel Mac and Windows cold replay scripts also build the shared source
 adapters and live production compiler and assembler, verify three
 production generations, and run ordinary sample programs. The experimental
 paths do not replace the default installation path.
 
-The Intel Mac scalar replay closes the restricted seed/compiler/image
-writer source fixed points; the full Intel production OS adapter and
-source bridge are separate milestones.
+The Intel Mac extended production transport is compiled from the same
+restricted seed and shared compiler source as its scalar transport.
+No additional frozen predecessor is required.

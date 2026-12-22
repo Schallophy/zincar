@@ -48,17 +48,21 @@ replay() (
             print pack("H2", $_);
         }
     ' "$root/bootstrap/root/macos-x86_64/hex0.hex" > hex0.pre
-    check hex0.pre e925d877b2c362d85623310a182caed45c9979c06cf8069ab14fa12edec69c1d
+    check hex0.pre f01a8bb984265485737054db947cd41edf02ad53b6a2d4856dc739b3753429c4
     sign hex0.pre hex0
+    printf "%s\n" "  Audited Intel root signed; replaying literal"
     native ./hex0 < "$root/bootstrap/root/macos-x86_64/hex0.hex" > hex0-rebuilt.pre
     cmp hex0.pre hex0-rebuilt.pre
+    printf "%s\n" "  Hex decoder self-reproduction passed"
     native ./hex0 < "$seed/macos-x64.hex0" > seed.pre
-    check seed.pre 39e9f4a1fc810b9e520b64a6f344dd9ecf62f0ec332d5e2d2fd91b62ca568af6
+    check seed.pre 6d57487d8a8cffd411227176b3169ba5dfba4e16dc1aa8f7723ae3860b09412b
     sign seed.pre seed0
+    printf "%s\n" "  Restricted Intel seed decoded; compiling shared compiler"
     # A single source-based seed builds the shared compiler directly.
     frame I "$c1/compile1.zcr" "$c1/main.zcr" > self.frame
     native ./seed0 < self.frame > compiler1.pre
     sign compiler1.pre compiler1
+    printf "%s\n" "  Shared compiler built; checking fixed points"
     cc=./compiler1
     for gen in 2 3 4; do
         native "$cc" < self.frame > "compiler$gen.raw"
@@ -75,6 +79,7 @@ replay() (
     native "$cc" < seed.frame > seed-rebuilt.raw
     package ./seed0 seed-rebuilt.raw seed-rebuilt.pre
     cmp seed.pre seed-rebuilt.pre
+    printf "%s\n" "  Restricted seed reproduced from shared sources"
     frame J "$seed/platform_darwin_x86.zcr" "$seed/backend_x86.zcr" "$seed/seed0.zcr" "$image/macho_image.zcr" "$seed/main_darwin_x86.zcr" > seed-map.frame
     native "$cc" < seed-map.frame > seed-map.tsv
     awk '/^# region / && $3 > 696 && $4 != "$strings" && $4 != "$padding" && $4 != "$metadata" { print $3-696 "\t" $4 }' "$seed/macos-x64.hex0" > seed-map-literal.tsv
@@ -106,10 +111,11 @@ replay() (
     rc=0; native ./hex0 < malformed.hex > rejected || rc=$?
     test "$rc" -eq 1 && test ! -s rejected
     echo 'PASS: native Intel Mac single-seed compiler and image writer fixed points'
+    sh "$root/tests/production_macos.sh" "$(pwd)/compiler2" "$(pwd)/image0" "$root/../.." "$(pwd)/production"
 )
 replay first
 replay second
-for f in hex0.pre seed.pre compiler1.pre compiler2.raw compiler2.pre compiler3.raw compiler4.raw seed-rebuilt.pre seed-map.tsv image.pre control.pre runtime.out; do
+for f in hex0.pre seed.pre compiler1.pre compiler2.raw compiler2.pre compiler3.raw compiler4.raw seed-rebuilt.pre seed-map.tsv image.pre control.pre runtime.out production/fixed/main1.pre production/fixed/as1.pre; do
     cmp "$work/first/$f" "$work/second/$f"
 done
 if [ "$#" -gt 0 ]; then
@@ -118,6 +124,8 @@ if [ "$#" -gt 0 ]; then
     cmp "$work/first/seed.pre" "$cross/seed.pre"
     cmp "$work/first/image.pre" "$cross/image.pre"
     cmp "$work/first/control.raw" "$cross/control.raw"
+    cmp "$work/first/production/fixed/main1.pre" "$cross/production/main.pre"
+    cmp "$work/first/production/fixed/as1.pre" "$cross/production/as.pre"
     echo 'PASS: independent Intel native and Linux-cross scalar output matches'
 fi
-echo 'PASS: two independent native Intel Mac scalar cold replays, zero historical anchors'
+echo 'PASS: two independent native Intel Mac complete cold replays, zero historical anchors'

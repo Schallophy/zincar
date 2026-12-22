@@ -119,7 +119,8 @@ replay() (
     chmod 755 valid
     rc=0; native ./valid || rc=$?; test "$rc" -eq 42
     bash "$root/tests/production.sh" "$(pwd)/self-driver" "$production" "$(pwd)/production"
-    sh "$root/tests/windows_production_cross.sh" "$(pwd)/production/main/main" "$(pwd)/production/main/as" "$production" "$(pwd)/win-production"
+    sh "$root/tests/production_cross.sh" "$(pwd)/production/main/main" "$(pwd)/production/main/as" "$production" "$(pwd)/win-production" --target=windows-x86_64 exe
+    sh "$root/tests/production_cross.sh" "$(pwd)/production/main/main" "$(pwd)/production/main/as" "$production" "$(pwd)/intel-production" --target=macos-x86_64 pre
 )
 replay first
 replay second
@@ -139,9 +140,14 @@ done
 for file in "$work/first/intel-cross/"*; do
     cmp "$file" "$work/second/intel-cross/${file##*/}"
 done
+for file in "$work/first/intel-production/"*; do
+    cmp "$file" "$work/second/intel-production/${file##*/}"
+done
 if [ -n "${ZINCAR_BOOTSTRAP_INTEL_OUTPUT:-}" ]; then
     mkdir -p "$ZINCAR_BOOTSTRAP_INTEL_OUTPUT"
     cp "$work/first/intel-cross/"*.pre "$work/first/intel-cross/"*.raw "$ZINCAR_BOOTSTRAP_INTEL_OUTPUT/"
+    mkdir -p "$ZINCAR_BOOTSTRAP_INTEL_OUTPUT/production"
+    cp "$work/first/intel-production/"* "$ZINCAR_BOOTSTRAP_INTEL_OUTPUT/production/"
 fi
 if [ -n "${ZINCAR_BOOTSTRAP_WIN_OUTPUT:-}" ]; then
     mkdir -p "$ZINCAR_BOOTSTRAP_WIN_OUTPUT"

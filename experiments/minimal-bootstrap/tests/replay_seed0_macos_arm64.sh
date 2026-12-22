@@ -132,7 +132,7 @@ fn main() i64 { return sample::hidden() }'; do
     sign visible.pre visible
     rc=0; native ./visible || rc=$?
     test "$rc" -eq 42
-    sh "$root/tests/production_macos_arm64.sh" "$(pwd)/compiler2" "$(pwd)/image0" "$root/../.." "$(pwd)/production"
+    sh "$root/tests/production_macos.sh" "$(pwd)/compiler2" "$(pwd)/image0" "$root/../.." "$(pwd)/production"
 )
 replay first
 replay second
