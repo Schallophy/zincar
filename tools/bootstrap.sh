@@ -72,8 +72,8 @@ if [ "$mode" = --verify-sources ]; then
     (
         cd "$root"
         case "$target" in
-            linux-*) sha256sum -c --status "$manifest" ;;
-            *) shasum -a 256 -c --status "$manifest" ;;
+            linux-*) sha256sum -c --status --strict "$manifest" ;;
+            *) shasum -a 256 -c --status --strict "$manifest" ;;
         esac
     )
     exit
