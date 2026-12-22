@@ -33,7 +33,7 @@ python_command=${PYTHON:-python3}
 # Cold builds initiated from an unrelated project must resolve tool
 # sources relative to the checkout, while compiling the caller's file.
 mkdir "$work/project"
-printf '%s\n' 'fn main() i64 { return 42 }' > "$work/project/main.zcr"
+printf '%s\n' 'fn main() i64 { return 42; }' > "$work/project/main.zcr"
 (cd "$work/project"; "$python_command" -I -B "$work/source/bin/zincar" build main.zcr --raw -o probe)
 rc=0; "$work/project/probe" || rc=$?
 test "$rc" = 42
