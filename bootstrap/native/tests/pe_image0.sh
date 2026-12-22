@@ -5,7 +5,7 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 one=$1; two=$2; work=$3
 mkdir -p "$work"
 cd "$work"
-p="$root/bootstrap/stages/windows-x86_64/image0"
+p="$root/stages/windows-x86_64/image0"
 frame() {
     printf 'ZCR1\n'
     for s in "$@"; do

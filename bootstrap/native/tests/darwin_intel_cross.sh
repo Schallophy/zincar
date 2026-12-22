@@ -7,9 +7,9 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 one=$1; two=$2; work=$3
 mkdir -p "$work"
 cd "$work"
-c1="$root/bootstrap/stages/compile1"
-seed="$root/bootstrap/stages/seed0"
-image="$root/bootstrap/stages/darwin/image0"
+c1="$root/stages/compile1"
+seed="$root/stages/seed0"
+image="$root/stages/darwin/image0"
 native() { env -i PATH= "$@"; }
 frame() (
     printf 'ZCR%s\n' "$1"

@@ -156,6 +156,13 @@ Still alive after deletion = a real boundary; dead after deletion = this is the 
 
 ### Trust Anchor
 
+> The native source bootstrap is now an independent four-host cold
+> verification path. Its trusted boundary is the annotated byte root,
+> declared host loader and OS execution/signing policy, not a historical
+> production compiler. See [bootstrap and source provenance](spec/bootstrap.md).
+> The historical trust model below remains relevant to the legacy installer
+> and its independent tests during migration.
+
 > **The bootstrap chain does not create trust, it only passes it on.** Every link only guarantees "faithful translation", not "translated correctly". So one link must be off the chain.
 
 The ground is `cc/` + `asm0/` + `seed/`: a reference implementation run directly by host Python,

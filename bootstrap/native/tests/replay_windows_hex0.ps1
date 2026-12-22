@@ -4,7 +4,7 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64
     -not $IsWindows) {
     throw 'Requires a native Windows x64 host and process'
 }
-$root = Join-Path $PSScriptRoot '../bootstrap/root/windows-x86_64/hex0.hex'
+$root = Join-Path $PSScriptRoot '../root/windows-x86_64/hex0.hex'
 $root = (Resolve-Path -LiteralPath $root).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) ('zincar-hex0-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null

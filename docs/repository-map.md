@@ -8,6 +8,7 @@ where a change belongs and what should stay reproducible.
 | Live compiler and assembler | [`compiler/`](../compiler/), [`limits/`](../limits/) | Fix language, lowering and target behavior here, with spec and tests. |
 | Live libraries and runtime | [`lib/`](../lib/), [`rt/`](../rt/) | Public APIs and implementation code. Check callers and platform contracts before changing either. |
 | Toolchain entry points | [`bin/`](../bin/), [`tools/`](../tools/), [`ir/`](../ir/) | The user launcher selects tools; the verifier and interpreter also have live responsibilities. A file is not historical just because it is Python. |
+| Native source bootstrap | [`bootstrap/native/`](../bootstrap/native/), [`tools/bootstrap.sh`](../tools/bootstrap.sh), [`tools/bootstrap.ps1`](../tools/bootstrap.ps1) | Shared source-only seed and production verification, with native platform-specific roots. |
 | Frozen verification inputs | [`seed/`](../seed/), [`cc/`](../cc/), [`asm0/`](../asm0/), [`zincarc`](../zincarc), [`bootstrap/`](../bootstrap/), [`bootstrap.lock`](../bootstrap.lock) | The old Python compiler/assembler build the frozen seed. Pinned source snapshots connect that seed to the live compiler. Do not copy live language changes back to the seed or rewrite existing anchors. |
 | Standalone historical exhibit | [`seed0/`](../seed0/) | The hand-written ELF hello demonstrates an earlier starting point. It is not a compiler bootstrap input, but its own demonstration and tests are intentional. |
 | Tests and deterministic fixtures | [`tests/`](../tests/), [`tests/fixtures/`](../tests/fixtures/) | These encode observable behavior and regressions through structural, behavioral and inline assertions; generated golden snapshots are intentionally not maintained. |
@@ -18,8 +19,10 @@ where a change belongs and what should stay reproducible.
 ## Verify a change
 
 The source cycle verifies that the compiler can be rebuilt with **no saved
-Zincar tools**. It uses the frozen Python entry, then follows
-[`bootstrap.lock`](../bootstrap.lock) and rebuilds the live sources.
+Zincar tools**. The native source-only entry decodes a restricted seed from
+the auditable native root and rebuilds the live compiler and assembler.
+The legacy Python entry and [`bootstrap.lock`](../bootstrap.lock) remain
+available for the installation migration.
 Generation convergence is evidence of reproducibility, not proof that
 generated programs are correct. Keep semantic expectations, IR-interpreter
 comparisons and target-native tests as independent evidence. See
@@ -29,22 +32,22 @@ From a checkout of the intended commit:
 
 ```sh
 # Linux/macOS: clean source provenance, then the independent test suite.
-python3 tools/bootstrap.py --cold
+sh tools/bootstrap.sh --cold
 ./bin/zincar test -j 4 --strict --trust
 ```
 
-On Windows, run `python tools/bootstrap.py --cold` and
-`python -I -B tests/windows_install.py`. Use `--install` if you want
-checkout-local tools for ordinary work; `--cold` verifies but does not keep
+On Windows, run `pwsh -File tools/bootstrap.ps1 -Cold` and
+`python -I -B tests/windows_install.py`. Use the existing `tools/bootstrap.py --install` if you want
+checkout-local tools for ordinary work; the native `--cold` verifies but does not keep
 the binaries. For comparisons, use two fresh checkouts or worktrees pinned
 to exact commits. The [test guide](../tests/README.md) lists suite names and
 local quick, cached and full testing options.
 
 Ordinary caches and pinned input trees are different. A stale installed
-tool pair can be rebuilt; the original seed and earlier anchors are what
-make an independent rebuild possible. If a frozen predecessor cannot
-compile the next version, design a bounded intermediate anchor rather
-than editing history or giving the seed new application-language features.
+tool pair can be rebuilt; the auditable native roots, restricted seed sources and verified source
+bridge make an independent rebuild possible. Keep the restricted
+compiler small and regenerate its seed through the native audit when
+needed. Do not add historical production anchors to the native route.
 
 ## Inspect a large AST dump
 

@@ -5,15 +5,15 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 cross=$(CDPATH= cd -- "$1" && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-i="$root/bootstrap/root/macos-x86_64"
-runtime="$root/bootstrap/stages/darwin/x86_64-runtime/workspace.s"
+i="$root/root/macos-x86_64"
+runtime="$root/stages/darwin/x86_64-runtime/workspace.s"
 as --64 -o "$work/runtime.o" "$runtime"
 objcopy -O binary -j .text "$work/runtime.o" "$work/runtime.raw"
 cmp "$work/runtime.raw" "$cross/runtime-bytes.raw"
-as --64 -o "$work/production.o" "$root/bootstrap/stages/darwin/x86_64-runtime/production_io.s"
+as --64 -o "$work/production.o" "$root/stages/darwin/x86_64-runtime/production_io.s"
 objcopy -O binary -j .text "$work/production.o" "$work/production.raw"
 cmp "$work/production.raw" "$cross/production-runtime.raw"
-cat "$i/hex0.s" "$root/bootstrap/root/x86_64_common/hex0_core.s" "$i/exit.s" > "$work/hex0.s"
+cat "$i/hex0.s" "$root/root/x86_64_common/hex0_core.s" "$i/exit.s" > "$work/hex0.s"
 sed '/^\.global /d' "$runtime" >> "$work/hex0.s"
 as --64 -o "$work/root.o" "$work/hex0.s"
 objcopy -O binary -j .text "$work/root.o" "$work/root.raw"

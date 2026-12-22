@@ -84,7 +84,7 @@ your host. The Windows implementation has its own
 
 ## Verify or recover the toolchain
 
-The new native source-only bootstrap entry is available for verification
+The native source bootstrap is the verification entry
 on Linux x86-64 and both native Mac architectures:
 
 ```sh
@@ -105,7 +105,7 @@ two-independent-root audit, or `--toolchain NEW_DIRECTORY` (Windows:
 The exported checksum manifest covers both tools and the hash list of the
 exact staged text inputs.
 Add `--verbose` (Windows: `-VerboseOutput`) for detailed output. The
-experimental native entry does not yet install the multi-command CLI or JIT.
+native entry does not yet install the multi-command CLI or JIT.
 
 The existing historical-anchor verification remains available during
 migration. Run `python3 tools/bootstrap.py --cold` on Linux/macOS or

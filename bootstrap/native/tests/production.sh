@@ -10,13 +10,13 @@ d=$(realpath "$3")
 mkdir -p "$d"
 target=--target=linux-x86_64
 native() { timeout 120s env -i PATH= "$@"; }
-bridge="$root/bootstrap/stages/production_bridge"
+bridge="$root/stages/production_bridge"
     # Source-only conversion into the scalar bootstrap subset, performed
     # by two Zincar programs compiled by the freshly bootstrapped driver.
     # The production checkout contributes source files only.
     native "$driver" "$bridge/source_units.zcr" \
-        --module-source "$root/bootstrap/stages/production_bridge/bootstrap_support.zcr" \
-        --module-source "$root/bootstrap/stages/compile1/asm_input.zcr" > "$d/source-units"
+        --module-source "$root/stages/production_bridge/bootstrap_support.zcr" \
+        --module-source "$root/stages/compile1/asm_input.zcr" > "$d/source-units"
     native "$driver" "$bridge/normalize_body.zcr" > "$d/normalize-body"
     chmod 755 "$d/source-units" "$d/normalize-body"
     # The manifest resolves an arbitrary declared module name, not its

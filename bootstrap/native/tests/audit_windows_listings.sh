@@ -6,15 +6,15 @@ root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 shared=$(CDPATH= cd -- "$1" && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-runtime="$root/bootstrap/stages/windows-x86_64/runtime/workspace.s"
-seed="$root/bootstrap/root/windows-x86_64"
+runtime="$root/stages/windows-x86_64/runtime/workspace.s"
+seed="$root/root/windows-x86_64"
 as --64 -o "$work/runtime.o" "$runtime"
 objcopy -O binary -j .text "$work/runtime.o" "$work/runtime.raw"
 cmp "$work/runtime.raw" "$shared/runtime-bytes.raw"
-as --64 -o "$work/production.o" "$root/bootstrap/stages/windows-x86_64/runtime/production_io.s"
+as --64 -o "$work/production.o" "$root/stages/windows-x86_64/runtime/production_io.s"
 objcopy -O binary -j .text "$work/production.o" "$work/production.raw"
 cmp "$work/production.raw" "$shared/production-io-bytes.raw"
-cat "$seed/hex0.s" "$root/bootstrap/root/x86_64_common/hex0_core.s" "$seed/exit.s" > "$work/hex0.s"
+cat "$seed/hex0.s" "$root/root/x86_64_common/hex0_core.s" "$seed/exit.s" > "$work/hex0.s"
 sed '/^\.global /d' "$runtime" >> "$work/hex0.s"
 as --64 -o "$work/hex0.o" "$work/hex0.s"
 objcopy -O binary -j .text "$work/hex0.o" "$work/hex0.raw"

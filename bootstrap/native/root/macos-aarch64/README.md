@@ -13,7 +13,7 @@ Replay uses normal system ad-hoc code signing and verifies deterministic
 bytes before signing. The CPU, kernel, dyld and system signing implementation
 remain trusted. From the repository root:
 
-    sh experiments/minimal-bootstrap/tests/replay_seed0_macos_arm64.sh
+    sh bootstrap/native/tests/replay_seed0_macos_arm64.sh
 
 Two independent native cold roots verify the seed source, shared compiler,
 page-boundary and large image handling, and live production compiler and

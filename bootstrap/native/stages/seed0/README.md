@@ -34,15 +34,15 @@ and include separately identified headers, imports, entry and data.
 
 On Apple Silicon:
 
-    sh experiments/minimal-bootstrap/tests/replay_seed0_macos_arm64.sh
+    sh bootstrap/native/tests/replay_seed0_macos_arm64.sh
 
 On native Intel Mac:
 
-    sh experiments/minimal-bootstrap/tests/replay_seed0_macos_x86_64.sh
+    sh bootstrap/native/tests/replay_seed0_macos_x86_64.sh
 
 On native Windows x64:
 
-    pwsh -File experiments/minimal-bootstrap/tests/replay_seed0_windows_x64.ps1
+    pwsh -File bootstrap/native/tests/replay_seed0_windows_x64.ps1
 
 Each script starts twice from its native literal hex0 root, decodes its
 seed, compiles the actual shared scalar compiler and rebuilds it, then
@@ -55,7 +55,7 @@ consistency alone does not establish native execution.
 
 On Linux x86-64:
 
-    sh experiments/minimal-bootstrap/tests/replay.sh
+    sh bootstrap/native/tests/replay.sh
 
 The independent Linux root reconstructs all four seeds from the same shared
 frontend with independent generations of the scalar compiler. It
@@ -77,11 +77,11 @@ No additional frozen predecessor is required.
 
 On Linux x86-64 or native macOS, from a clean checkout:
 
-    sh experiments/minimal-bootstrap/build-native.sh /path/to/new/toolchain-directory
+    sh bootstrap/native/build-native.sh /path/to/new/toolchain-directory
 
 On Windows x64:
 
-    pwsh -File experiments/minimal-bootstrap/build-native.ps1 -OutputDirectory C:\path\to\new\toolchain-directory
+    pwsh -File bootstrap/native/build-native.ps1 -OutputDirectory C:\path\to\new\toolchain-directory
 
 This runs one native root replay, verifies the shared compiler fixed
 points and production compiler/assembler rebuilds, and publishes the
