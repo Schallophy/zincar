@@ -108,9 +108,17 @@ replay() (
     native ./compile3 < packed-arm-map-set > seed0-arm-map.tsv
     awk '/^# region / && $3 > 696 && $4 != "$strings" && $4 != "$padding" && $4 != "$metadata" { print $3-696 "\t" $4 }' "$seed/macos-arm64.hex0" > seed0-arm-comment-map.tsv
     cmp seed0-arm-map.tsv seed0-arm-comment-map.tsv
-    # Both generated raw bodies end in the identical checked runtime.
-    tail -c 536 seed0-arm.raw > seed-runtime.raw
-    tail -c 536 compiler-a64.raw > compiler-runtime.raw
+    # The packed seed has strings after its runtime. Locate each runtime
+    # through the independently generated region map, not a file suffix.
+    frame_target D "$c1/compile1.zcr" "$c1/main.zcr" > compiler-a64-map-set
+    native ./compile3 < compiler-a64-map-set > compiler-a64-map.tsv
+    seed_rt=$(awk '$2 == "$rt" { print $1 }' seed0-arm-map.tsv)
+    compiler_rt=$(awk '$2 == "$rt" { print $1 }' compiler-a64-map.tsv)
+    runtime_size=$(awk '/^# region / && $4 == "$rt" { start=$3 } /^# region / && $4 == "$strings" { print $3-start }' "$seed/macos-arm64.hex0")
+    test -n "$seed_rt" && test -n "$compiler_rt" && test "$runtime_size" -eq 536
+    dd if=seed0-arm.raw bs=1 skip="$seed_rt" count="$runtime_size" 2>/dev/null > seed-runtime.raw
+    dd if=compiler-a64.raw bs=1 skip="$compiler_rt" count="$runtime_size" 2>/dev/null > compiler-runtime.raw
+    test "$(wc -c < seed-runtime.raw | tr -d ' ')" -eq "$runtime_size"
     cmp seed-runtime.raw compiler-runtime.raw
     printf 'fn main() i64 { return get64(0) }\n' > unsupported.zcr
     frame_target A unsupported.zcr > a64-set
