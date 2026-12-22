@@ -661,6 +661,7 @@ fn finish_named(entry_rec: i64, code: i64) i64 {
     let site: i64 = code + offset
     let address: i64 = code + target
     if self::patch_call(site, address) < 0 { return 1 }
+    if self::audit_mode() == 1 { return self::audit_map(entry_rec) }
     return self::header_and_body(code)
 }
 
@@ -4689,7 +4690,7 @@ fn a64_mode() i64 {
     if bootstrap_io::buffer_at(0) != 90 { return 0 }
     if bootstrap_io::buffer_at(1) != 67 { return 0 }
     if bootstrap_io::buffer_at(2) != 82 { return 0 }
-    if bootstrap_io::buffer_at(3) != 65 { return 0 }
+    if bootstrap_io::buffer_at(3) != 65 && bootstrap_io::buffer_at(3) != 68 { return 0 }
     if bootstrap_io::buffer_at(4) != 10 { return 0 }
     return 1
 }
@@ -4743,27 +4744,41 @@ fn a64_times32(value: i64) i64 {
 }
 
 fn a64_literal(value: i64, reg: i64) i64 {
-    let shifted: i64 = value + 9223372036854775807 + 1
-    if value < 0 { return self::a64_literal_parts(shifted, reg, 32768) }
+    let complemented: i64 = -1 - value
+    if value < 0 { return self::a64_literal_parts(complemented, reg, 1) }
     return self::a64_literal_parts(value, reg, 0)
 }
 
-fn a64_literal_parts(value: i64, reg: i64, sign: i64) i64 {
+fn a64_literal_parts(value: i64, reg: i64, negative: i64) i64 {
     let h3: i64 = self::a64_quotient(value, 281474976710656)
     let r3: i64 = self::a64_remainder(value, 281474976710656)
     let h2: i64 = self::a64_quotient(r3, 4294967296)
     let r2: i64 = self::a64_remainder(r3, 4294967296)
     let h1: i64 = self::a64_quotient(r2, 65536)
     let h0: i64 = self::a64_remainder(r2, 65536)
-    let hi: i64 = h3 + sign
-    let w0: i64 = 3531603968 + self::a64_times32(h0) + reg
-    let w1: i64 = 4070572032 + self::a64_times32(h1) + reg
-    let w2: i64 = 4072669184 + self::a64_times32(h2) + reg
-    let w3: i64 = 4074766336 + self::a64_times32(hi) + reg
-    if self::append_u32(w0) < 0 { return -2 }
-    if self::append_u32(w1) < 0 { return -2 }
-    if self::append_u32(w2) < 0 { return -2 }
-    return self::append_u32(w3)
+    if self::a64_literal_first(h0, reg, negative) < 0 { return -2 }
+    if self::a64_literal_part(h1, reg, 4070572032, negative) < 0 { return -2 }
+    if self::a64_literal_part(h2, reg, 4072669184, negative) < 0 { return -2 }
+    return self::a64_literal_part(h3, reg, 4074766336, negative)
+}
+
+fn a64_literal_first(value: i64, reg: i64, negative: i64) i64 {
+    let bits: i64 = self::a64_times32(value)
+    let movz: i64 = 3531603968 + bits + reg
+    let movn: i64 = 2457862144 + bits + reg
+    if negative == 1 { return self::append_u32(movn) }
+    return self::append_u32(movz)
+}
+
+fn a64_literal_part(value: i64, reg: i64, base: i64, negative: i64) i64 {
+    let complemented: i64 = 65535 - value
+    let bits: i64 = self::a64_times32(value)
+    let inverted: i64 = self::a64_times32(complemented)
+    let direct: i64 = base + bits + reg
+    let inverse: i64 = base + inverted + reg
+    if value == 0 { return 0 }
+    if negative == 1 { return self::append_u32(inverse) }
+    return self::append_u32(direct)
 }
 
 fn a64_operand(value: i64, op: i64) i64 {
@@ -4841,10 +4856,28 @@ fn a64_frame_address(offset: i64) i64 {
 
 fn a64_load_offset(offset: i64, op: i64) i64 {
     if self::save_operand(op) < 0 { return -2 }
-    if self::a64_frame_address(offset) < 0 { return -2 }
-    if self::append_u32(4181721376) < 0 { return -2 }
+    if self::a64_frame_access(offset, 4164944800, 4181721376) < 0 { return -2 }
     if op == 0 { return 0 }
     return self::a64_binary(op)
+}
+
+fn a64_frame_access(offset: i64, base: i64, indirect: i64) i64 {
+    if offset >= -256 && offset <= 255 { return self::a64_frame_imm9(offset, base) }
+    if self::a64_frame_address(offset) < 0 { return -2 }
+    return self::append_u32(indirect)
+}
+
+fn a64_frame_imm9(offset: i64, base: i64) i64 {
+    let wrapped: i64 = offset + 512
+    if offset < 0 { return self::a64_frame_imm9_unsigned(wrapped, base) }
+    return self::a64_frame_imm9_unsigned(offset, base)
+}
+
+fn a64_frame_imm9_unsigned(field: i64, base: i64) i64 {
+    let bytes: i64 = self::times_256(field)
+    let bits: i64 = self::times_sixteen(bytes)
+    let word: i64 = base + bits
+    return self::append_u32(word)
 }
 
 fn a64_load_argument(index: i64, argc: i64, op: i64) i64 {
@@ -4860,23 +4893,32 @@ fn a64_load_local(wrapped: i64, op: i64) i64 {
 
 fn a64_store_local(distance: i64) i64 {
     let offset: i64 = 0 - distance
-    if self::a64_frame_address(offset) < 0 { return -2 }
-    return self::append_u32(4177527072) // str x0,[x9]
+    return self::a64_frame_access(offset, 4160750496, 4177527072)
 }
 
 fn a64_reserve_frame(size: i64) i64 {
     let rounded: i64 = size + 15
     let rem: i64 = self::a64_remainder(rounded, 16)
     let aligned: i64 = rounded - rem
+    if aligned <= 4095 { return self::a64_stack_imm(aligned, 3506439167) }
     if self::a64_literal(aligned, 9) < 0 { return -2 }
     return self::append_u32(3408487423)
 }
 
 fn a64_discard_args(size: i64) i64 {
     let aligned: i64 = size + size
+    if aligned <= 4095 { return self::a64_stack_imm(aligned, 2432697343) }
     if self::a64_literal(aligned, 9) < 0 { return 3 }
     if self::append_u32(2334745599) < 0 { return 3 }
     return 0
+}
+
+fn a64_stack_imm(size: i64, base: i64) i64 {
+    let bytes: i64 = self::times_256(size)
+    let two: i64 = bytes + bytes
+    let bits: i64 = two + two
+    let word: i64 = base + bits
+    return self::append_u32(word)
 }
 
 fn a64_conditional_site() i64 {
@@ -5268,4 +5310,81 @@ fn a64_emit_runtime() i64 {
     // +214: ret
     if self::append_u32(3596551104) < 0 { return -2 }
     return 0
+}
+
+// ZCRD uses the same ARM64 layout/resolution as ZCRA and writes its
+// function map instead of the body. This is a review aid, not an input
+// to either cold chain. Offsets are relative to the raw image entry.
+fn audit_mode() i64 {
+    if self::a64_mode() == 0 { return 0 }
+    if bootstrap_io::buffer_at(3) == 68 { return 1 }
+    return 0
+}
+
+fn audit_decimal(value: i64) i64 {
+    let q: i64 = self::a64_quotient(value, 10)
+    let r: i64 = self::a64_remainder(value, 10)
+    let byte: i64 = r + 48
+    if q == 0 { return bootstrap_io::write_byte(byte) }
+    if self::audit_decimal(q) < 0 { return -1 }
+    return bootstrap_io::write_byte(byte)
+}
+
+fn audit_span(start: i64, end: i64) i64 {
+    var pos: i64 = start
+    var byte: i64 = 0
+    while pos < end {
+        byte = bootstrap_io::buffer_at(pos)
+        if bootstrap_io::write_byte(byte) < 0 { return -1 }
+        pos = pos + 1
+    }
+    return 0
+}
+
+fn audit_row(rec: i64) i64 {
+    let name: i64 = self::word_at(rec)
+    let name_slot: i64 = rec + 8
+    let end: i64 = self::word_at(name_slot)
+    let code_slot: i64 = rec + 32
+    let offset: i64 = self::word_at(code_slot)
+    let unit: i64 = self::record_unit(rec)
+    let limit: i64 = self::record_unit_end(rec)
+    let mname: i64 = self::module_name(unit, limit)
+    let module_end: i64 = self::identifier(mname, limit)
+    if self::audit_decimal(offset) < 0 { return -1 }
+    if bootstrap_io::write_byte(9) < 0 { return -1 }
+    if self::audit_qualifier(mname, module_end) < 0 { return -1 }
+    if self::audit_span(name, end) < 0 { return -1 }
+    return bootstrap_io::write_byte(10)
+}
+
+fn audit_map(entry: i64) i64 {
+    let end_slot: i64 = entry + 56
+    let end: i64 = self::word_at(end_slot)
+    let runtime_slot: i64 = entry + 64
+    let runtime: i64 = self::word_at(runtime_slot)
+    var rec: i64 = self::record_source_end(entry)
+    while rec < end {
+        if self::audit_record(rec) < 0 { return 3 }
+        rec = rec + 208
+    }
+    if self::audit_decimal(runtime) < 0 { return 3 }
+    if bootstrap_io::write_byte(9) < 0 { return 3 }
+    if bootstrap_io::write_byte(36) < 0 { return 3 }
+    if bootstrap_io::write_byte(114) < 0 { return 3 }
+    if bootstrap_io::write_byte(116) < 0 { return 3 }
+    if bootstrap_io::write_byte(10) < 0 { return 3 }
+    return 0
+}
+
+fn audit_qualifier(name: i64, end: i64) i64 {
+    if name < 0 { return 0 }
+    if self::audit_span(name, end) < 0 { return -1 }
+    if bootstrap_io::write_byte(58) < 0 { return -1 }
+    return bootstrap_io::write_byte(58)
+}
+
+fn audit_record(rec: i64) i64 {
+    if self::record_arity(rec) < 0 { return 0 }
+    return self::audit_row(rec)
 }
