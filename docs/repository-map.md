@@ -9,7 +9,7 @@ where a change belongs and what should stay reproducible.
 | Live libraries and runtime | [`lib/`](../lib/), [`rt/`](../rt/) | Public APIs and implementation code. Check callers and platform contracts before changing either. |
 | Toolchain entry points | [`bin/`](../bin/), [`tools/`](../tools/), [`ir/`](../ir/) | The user launcher selects tools; the verifier and interpreter also have live responsibilities. A file is not historical just because it is Python. |
 | Native source bootstrap | [`bootstrap/native/`](../bootstrap/native/), [`tools/bootstrap.sh`](../tools/bootstrap.sh), [`tools/bootstrap.ps1`](../tools/bootstrap.ps1) | Shared source-only seed and production verification, with native platform-specific roots. |
-| Frozen verification inputs | [`seed/`](../seed/), [`cc/`](../cc/), [`asm0/`](../asm0/), [`zincarc`](../zincarc), [`bootstrap/`](../bootstrap/), [`bootstrap.lock`](../bootstrap.lock) | The old Python compiler/assembler build the frozen seed. Pinned source snapshots connect that seed to the live compiler. Do not copy live language changes back to the seed or rewrite existing anchors. |
+| Independent historical references | [`seed/`](../seed/), [`cc/`](../cc/), [`asm0/`](../asm0/), [`zincarc`](../zincarc) | The old Python compiler/assembler and frozen seed remain independent test inputs. The native root is the production bootstrap; frozen production snapshots have been retired. |
 | Standalone historical exhibit | [`seed0/`](../seed0/) | The hand-written ELF hello demonstrates an earlier starting point. It is not a compiler bootstrap input, but its own demonstration and tests are intentional. |
 | Tests and deterministic fixtures | [`tests/`](../tests/), [`tests/fixtures/`](../tests/fixtures/) | These encode observable behavior and regressions through structural, behavioral and inline assertions; generated golden snapshots are intentionally not maintained. |
 | Examples and experiments | [`examples/`](../examples/), [`experiments/`](../experiments/), [`bench/`](../bench/) | Check dependencies and reproduce before retiring anything. Some files double as native acceptance fixtures or performance baselines. |
@@ -21,8 +21,8 @@ where a change belongs and what should stay reproducible.
 The source cycle verifies that the compiler can be rebuilt with **no saved
 Zincar tools**. The native source-only entry decodes a restricted seed from
 the auditable native root and rebuilds the live compiler and assembler.
-The legacy Python entry and [`bootstrap.lock`](../bootstrap.lock) remain
-available for the installation migration.
+The transitional Python installer and checkout launcher use the native root.
+There is no historical production lock or chain in the current checkout.
 Generation convergence is evidence of reproducibility, not proof that
 generated programs are correct. Keep semantic expectations, IR-interpreter
 comparisons and target-native tests as independent evidence. See
@@ -57,16 +57,13 @@ These commands rebuild the current test, base and optimized tools from the
 verified native pair, without preparing or using historical seed binaries
 or production anchors. The checkout launcher itself still uses Python.
 The explicit native mode forces a source rebuild per invocation. On a POSIX
-checkout without the historical lock, ordinary builds and named live suites
-select the native root automatically. Subsequent development invocations
+checkout ordinary builds and named live suites select the native root automatically. Subsequent development invocations
 check the exact source inventory and content digests and all six cached tools
 and origin files before reuse; a mismatch triggers a fresh native build.
-This local cache is not a cold-audit proof. With the historical lock present,
-the legacy automatic, self and anchor routes are unchanged during migration.
-The legacy build/seed/trust test suites remain separate until their
-replacement paths have equivalent coverage. On a checkout without the
-historical lock, the transitional source installer also builds the current
-tools via the same native export before publishing its existing host layout.
+This local cache is not a cold-audit proof. The build and trust suites use
+the native root and retain their independent reference tests. The source
+installer builds the current tools via the same native export before
+publishing its existing host layout.
 
 Ordinary caches and pinned input trees are different. A stale installed
 tool pair can be rebuilt; the auditable native roots, restricted seed sources and verified source
