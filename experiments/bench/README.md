@@ -40,14 +40,14 @@ bin/zincar run experiments/bench/run.zcr --raw -- --rounds=15 --with-no-regalloc
 What `run.py` does:
 
 1. Compile each `.zcr` with `.build/bootstrap/<target>/zincar1` + `zincar-as`, producing the default path
-   and `--opt` (Phase 1a constant propagation + Phase 2a arm64 leaf-function regalloc); it also compiles an
+   and `--opt` (intra-block constant propagation/DCE constant propagation + leaf-function register allocation arm64 leaf-function regalloc); it also compiles an
    `--opt --no-regalloc` build for behavior comparison (the zincar side only uses zincar's own tools; clang takes
    part in none of the `.zcr` steps);
 2. Compile each `.c` with `clang -O0/-O1/-O2 -fwrapv -std=c11`;
 3. **Verify that every product's stdout bytes and exit codes match exactly**, exiting nonzero when they differ;
 4. Warm up once, then interleave N rounds in rotation order and take the median. The default timing is
    `zincar / zincar-opt / clang-O0 / clang-O2`; `--with-no-regalloc` adds `zincar-opt-norg` to the same
-   round, separating the Phase 1a and Phase 2a contributions in one run.
+   round, separating the intra-block constant propagation/DCE and leaf-function register allocation contributions in one run.
 
 The ms in the tables is the child process's **user+sys CPU time**, not wall. The reason is in
 `RESULTS.txt`: the machine running the tests often has other builds, and wall counts in the
@@ -69,9 +69,9 @@ In one line:
 
 The `--opt` comparison is in [`RESULTS-opt-2026-12-13.txt`](RESULTS-opt-2026-12-13.txt):
 the leaf hot loops `list` / `strscan` / `matrix` are about 60% / 39% / 35% faster respectively,
-mostly from Phase 2a (`matrix` has another about 7% from Phase 1a). In cases whose hot region is the
+mostly from leaf-function register allocation (`matrix` has another about 7% from intra-block constant propagation/DCE). In cases whose hot region is the
 non-leaf `main`, `main` itself gets no registers (the `bits`/`branch`/`calls` gains come from the
-leaf functions they call each round); `calls` is still the biggest O2 gap (about 10.6×, waiting on Phase 3 inlining).
+leaf functions they call each round); `calls` is still the biggest O2 gap (about 10.6×, waiting on inlining inlining).
 
 ## Adding a case
 

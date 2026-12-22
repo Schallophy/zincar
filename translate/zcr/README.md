@@ -1,4 +1,4 @@
-# Neutral-dump C → Zincar translator (Phase 1)
+# Neutral-dump C → Zincar translator (initial rewrite)
 
 This directory contains the experimental, additive rewrite of the C → Zincar
 translator in Zincar itself. The legacy C++ translator (`zincartr`) and all of
@@ -266,7 +266,7 @@ by canonical `Type*` plus top-level volatile and emitted in id order.
 The Zincar translator sizes its arena from the dump length (16× plus 16 MiB)
 and reports failure rather than truncating when exhausted.
 
-## Coverage matrix (Phase 1)
+## Coverage matrix (initial rewrite)
 
 `translate/tests/ztr.sh` verifies semantic equivalence against the C reference
 (compile with `clang-18 -std=c99 --target=x86_64-unknown-linux-gnu -O0`, run
@@ -417,7 +417,7 @@ compiler code was modified in this PR.
 
 ## LOC comparison
 
-Measured with `wc -l` at the Phase 1 implementation:
+Measured with `wc -l` at the initial implementation:
 
 | Component | Files | Lines |
 | --- | --- | ---: |
@@ -426,7 +426,7 @@ Measured with `wc -l` at the Phase 1 implementation:
 | New thin Clang adapter | `translate/src/cdump.cpp` | 1,629 |
 | New Zincar translator | `translate/zcr/*.zcr` | 6,728 |
 
-The new total is intentionally reported honestly: Phase 1 is larger than the
+The new total is intentionally reported honestly: The initial rewrite is larger than the
 legacy translator because it carries its own arena/tables/dump parser and
 hand-rolled string/number building (items 1–5 above), while adding the
 versioned adapter boundary and a full non-float subset. The policy-bearing

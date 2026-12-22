@@ -1,8 +1,8 @@
-# Pure-Zincar GUI (Phase 1 headless core + Phase 2 GPU instance core)
+# Pure-Zincar GUI (headless UI core + GPU instance encoder core)
 
-Status: **experimental Phase 1/Phase 2 foundation**. Phase 1 is a portable
+Status: **experimental headless core and GPU encoder foundation**. The headless core is a portable
 retained-UI core and deterministic software renderer written entirely in
-checked-safe Zincar with no OS, window, GPU or allocator calls. Phase 2 adds a
+checked-safe Zincar with no OS, window, GPU or allocator calls. The GPU encoder adds a
 backend-neutral, checked-safe GPU instance encoder (`gui_gpu.zcr`, 48-byte
 instances, scissor-aware batches, a 128x48 R8 glyph atlas and damage handling)
 plus an **optional Linux GLFW + OpenGL 3.3 prototype** (`gui_gl_app.zcr` with a
@@ -29,8 +29,8 @@ is made.
 | `gui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, shaders, pipeline, uploads, draw loop and `hosted_entry` in pure Zincar. |
 | `gui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers plus a fixed input event queue; no UI or renderer logic. |
 | `run_gl_linux.sh` | Optional gated Linux GL host smoke; prints `SKIP` when libraries or a display are missing. |
-| `tests/gui.zcr` | Phase 1 suite registered in `tests/runner.zcr` as `gui` (441 items). |
-| `tests/gpu.zcr` | Phase 2 encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
+| `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (441 items). |
+| `tests/gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
 | `../../tests/fixtures/c-abi/gui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, uploads, draws and callback bridge without a GPU. |
 
 All modules are local (`use gui_core` etc.) and must be listed explicitly when
@@ -285,7 +285,7 @@ the core library.
 fixture (exit status 42) wired into `tests/core_acceptance.py`; it exercises
 both the software renderer and the GPU encoder.
 
-`tests/gpu.zcr` is the Phase 2 suite:
+`tests/gpu.zcr` is the GPU encoder suite:
 
 1. GPU arena/instance sizing, handle validation, viewport resize and error
    reset behavior;
@@ -306,8 +306,8 @@ both the software renderer and the GPU encoder.
 Run the suites with:
 
 ```sh
-./bin/zincar test gui --strict --trust   # 441 Phase 1 items
-./bin/zincar test gpu --strict --trust   # 110 Phase 2 encoder items
+./bin/zincar test gui --strict --trust   # 441 headless UI items
+./bin/zincar test gpu --strict --trust   # 110 GPU encoder items
 python3 -I -B tests/c_abi_linux.py       # C ABI suite; also emits, links and
                                          # host-stub-executes the Linux GL app
 ```
@@ -315,7 +315,7 @@ python3 -I -B tests/c_abi_linux.py       # C ABI suite; also emits, links and
 ## Memory budget and the 50 MB target
 
 The headless core and GPU encoder allocate nothing themselves: every byte
-comes from caller buffers. The Phase 1 demo uses a 1472-word arena (11,776
+comes from caller buffers. The headless demo uses a 1472-word arena (11,776
 bytes), a 256-byte text arena and a 160x80 RGBA framebuffer (51,200 bytes) —
 63,232 bytes of explicit state in total. On Linux x86-64 the `--safe --opt`
 demo measured **392 KB maximum RSS** with `/usr/bin/time -v` (local
@@ -368,9 +368,9 @@ The plan to stay inside the budget once real backends run:
   default and optimized builds, and publish per-subsystem buffer sizes next to
   the measurement. Only a real backend run can close the 50 MB budget item.
 
-## Phase 2 GPU encoder core (`gui_gpu`)
+## GPU encoder core (`gui_gpu`)
 
-`gui_gpu` consumes the unchanged Phase 1 draw list (`[]i64`, 8-word commands)
+`gui_gpu` consumes the unchanged headless-core draw list (`[]i64`, 8-word commands)
 and `[]u8` text arena and converts them into GPU-oriented batches and
 fixed-stride instance bytes. It is checked-safe (no `unsafe`, no OS/GPU calls,
 no allocator) and caller-owned:
@@ -739,7 +739,7 @@ No wasm/WebGPU code is implemented or tested here.
 
 ## Current scope limits and next steps
 
-Phase 1/2 deliberately still omit: real macOS Metal implementation, Windows
+These foundations deliberately still omit: real macOS Metal implementation, Windows
 backend, WebGPU/wasm backend, real-GPU RSS measurement, true offscreen group
 layers, text shaping/wrapping/scroll containers, cross-axis alignment,
 absolute positioning, rounded clip masks, image/texture draw commands, IME/

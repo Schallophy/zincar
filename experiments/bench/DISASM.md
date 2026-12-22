@@ -5,7 +5,7 @@
 > Inputs: `experiments/bench/*.zcr` (8 files)
 > Reproduce: see §5 at the end; the tables are generated directly by `experiments/bench/disasm.py`.
 
-This is a **static** profile: it only counts the `.s` text zincar itself emits. It answers "which instructions can Phase 2
+This is a **static** profile: it only counts the `.s` text zincar itself emits. It answers "which instructions can register allocation
 stack-slot promotion / regalloc shave off each iteration", not why wall time moves. Runtime numbers are in
 `RESULTS.txt`; for the methodology see `spec/optimizer.md §3`.
 
@@ -17,7 +17,7 @@ stack-slot promotion / regalloc shave off each iteration", not why wall time mov
 slot address setup), while loop-carried scalars are usually only 3–5 values. Promoting loop variables, accumulators and base
 addresses from stack slots to registers is the widest-reach, simplest cut available. Address scaling, by contrast, is **all**
 `mul`: across the 8 cases there are only 2 `lsl` in bits, both data shifts, not one of them used
-for addressing — that is the target for Phase 4 strength reduction.
+for addressing — that is the target for planned optimization work strength reduction.
 
 ---
 
@@ -83,12 +83,12 @@ comparable on branch/calls/fib; those rows are marked.
 Takeaways:
 
 - **O2's wins are highly consistent**: loop-carried scalars into registers → zero stack accesses per element; address
-  induction replacing the `i*N+k` multiply-add; small functions inlined. The first two map exactly onto Phase 2 + Phase 4.
+  induction replacing the `i*N+k` multiply-add; small functions inlined. The first two map exactly onto register allocation + planned optimization work.
 - **matrix is the worst on mul**: zincar has 5 `mul` per element (4 of them addressing), O2 has zero addressing
   `mul` per 2 elements (its 2 `madd` are multiply-accumulate, not addressing).
 - **The popcount correction for bits**: `spec/optimizer.md §1.2` claims "O2 turns pop16 into a single
   `cnt`", but measured Apple clang 21 does not do that pattern match and still emits the `and/add/cmp/lsr/b.hi`
-  bit-by-bit loop. bits' gap comes from inlining + registers, not `cnt`; the Phase 5 popcount
+  bit-by-bit loop. bits' gap comes from inlining + registers, not `cnt`; the aliasing/escape analysis/popcount popcount
   pattern match should not be treated as bits' "main cause".
 - The static ratios for branch/calls/fib are unusable: zincar's work is spread over several functions while O2 inlines
   everything and merges the branch tails. For those three cases the gap is more
@@ -110,57 +110,57 @@ Takeaways:
 | strscan | 4 | 0 | lib `zcr_argv` + `fill`'s `i*37` + `main`'s `words*3`, `lines*7` |
 
 **Not one `lsl` is used for address scaling.** Every `a[i]` is `mov #8; mul`, every
-`a[i*N]` is `mul #256; add i; mul #8`. Phase 4's "power-of-two multiply becomes a shift / induction
+`a[i*N]` is `mul #256; add i; mul #8`. planned optimization work's "power-of-two multiply becomes a shift / induction
 variable recurrence" has direct, countable payoff here, especially in matrix.
 
 ---
 
-## 5. Top targets for Phase 2 (stack slot promotion / regalloc)
+## 5. Top targets for register allocation (stack slot promotion / regalloc)
 
 Ranking basis: stack share × executions per iteration × current gap to O0/O2. All three fit the
-Phase 2 acceptance shape in `spec/optimizer.md §3` (list/strscan median ≥15–20%).
+register allocation acceptance shape in `spec/optimizer.md §3` (list/strscan median ≥15–20%).
 
 ### ① `list.walk` (50 instructions → estimated 32–35)
 
 - **Current state**: 19/50 are stack operations, 8 are data accesses. Per node only `p`, `v` and `sum/max/count`
   are live; `p = p.next` additionally goes through `ldur p; mov #8; add; ldr`.
-- **Phase 2 mechanism**: promote `p`, `v`, the `out` pointer and the temps to callee-saved
+- **register allocation mechanism**: promote `p`, `v`, the `out` pointer and the temps to callee-saved
   (`x19`–`x28`), spilling at call/label boundaries. `out.sum/max/count` are memory fields, so per
-  `spec/optimizer.md §5.4` they still load/store every iteration conservatively (left to the Phase 5 escape/alias
+  `spec/optimizer.md §5.4` they still load/store every iteration conservatively (left to the aliasing/escape analysis/popcount escape/alias
   work), but the other 15–17 stack instructions can go.
 - **Expected**: about −30% static; wall pushed down 15%+ from 1.52×O0 / 6.89×O2.
   O2's 3 inner instructions are the ceiling (alias information is needed to move max/count out of the repeated loop).
 
-### ② `strscan.scan` (113 instructions → estimated 78–85, then Phase 4 on top gets to ~50)
+### ② `strscan.scan` (113 instructions → estimated 78–85, then planned optimization work on top gets to ~50)
 
 - **Current state**: 36/113 stack (32%), plus 22 `mov` and a lot of repeated address construction: `buf+i`
   recomputed per byte, each `out.bytes/lines/words` field address recomputed twice per byte.
-- **Phase 2 mechanism**: promote `i`, `buf`, `n`, `out` and `inword` to registers; the `out` base needed for
+- **register allocation mechanism**: promote `i`, `buf`, `n`, `out` and `inword` to registers; the `out` base needed for
   struct field addresses is loaded once. About 30 of the 36 stack instructions can go.
 - **Expected**: −25%–30% static; what disappears is exactly what RESULTS calls out, "the loop variable/buffer pointer
   reloaded for every IR instruction". Wall target ≥15% (currently 1.54×O0 / 3.73×O2). After that,
-  Phase 4's `buf+i` induction + `||` chain simplification can cut another 25–30.
+  planned optimization work's `buf+i` induction + `||` chain simplification can cut another 25–30.
 
-### ③ the innermost k loop of `matrix.mul` (39 instructions → estimated 24–26, ~12 after Phase 4)
+### ③ the innermost k loop of `matrix.mul` (39 instructions → estimated 24–26, ~12 after planned optimization work)
 
 - **Current state**: 15/39 stack, 5 `mul` (4 addressing), 2 data; executed once per element,
   16.7M iterations, the largest absolute static instruction count.
-- **Phase 2 mechanism**: `i/j/k/s/a/b/c` are all loop-carried scalars; promotion removes 13–15
+- **register allocation mechanism**: `i/j/k/s/a/b/c` are all loop-carried scalars; promotion removes 13–15
   stack instructions; `k` (loaded 2× per iteration), `i` and `j` are loaded once.
-- **Expected**: 39 → ~25 per element; Phase 4 turns `i*256` and `k*256` into recurrences and `*8` into
+- **Expected**: 39 → ~25 per element; planned optimization work turns `i*256` and `k*256` into recurrences and `*8` into
   `lsl #3`, reaching ~12–15. Today zincar is only 14% slower than O0 but 1.9× slower than O2, and
   its instructions per element are 8.7× O2's — this is the loop with the largest combined payoff from
   "stack promotion + strength reduction" across both phases.
 
-### Secondary (not the first Phase 2 cut, but the same batch)
+### Secondary (not the first register allocation cut, but the same batch)
 
 - **arith main**: 13 of the 34 are stack, 7 are constant movs. It is the case with the largest wall
-  (182 ms). regalloc can cut about 10 for `s`/`i`; but the `sdiv/msub` for `/3` and `%13` has to wait for Phase 4,
+  (182 ms). regalloc can cut about 10 for `s`/`i`; but the `sdiv/msub` for `/3` and `%13` has to wait for planned optimization work,
   so stack promotion alone only gets ~10–15%.
 - **bits main / branch main**: stack share is not low (44% / 35%), but each iteration still makes 2 calls;
-  the payoff waits for Phase 3 inlining, otherwise only the load/store in the driver goes away.
-- **calls**: 15 of the 38 driver instructions are stack, but the 10.6×O2 is mainly inlining (Phase 3),
-  so Phase 2's argument-movement payoff is limited. **Do not put calls in the first Phase 2 batch**.
+  the payoff waits for inlining inlining, otherwise only the load/store in the driver goes away.
+- **calls**: 15 of the 38 driver instructions are stack, but the 10.6×O2 is mainly inlining (inlining),
+  so register allocation's argument-movement payoff is limited. **Do not put calls in the first register allocation batch**.
 
 ---
 

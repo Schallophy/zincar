@@ -130,7 +130,7 @@ They must agree with `spec/`. Off by one, and bootstrapping blows up in some cor
 - `global` points at bytes in the `data` section; string literals carry their own trailing 0
 - `syscall` uses **names**, not numbers: the number is a platform detail (Linux x86-64 `write` is 1,
   AArch64 is 64); looking up the table is the backend's business
-- reading an unassigned value: **error**, not UB — this will save you during S3 bootstrapping
+- reading an unassigned value: **error**, not UB — this will save you during self-host bootstrapping
 
 ## 6. Why not SSA
 

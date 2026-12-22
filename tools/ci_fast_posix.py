@@ -177,7 +177,7 @@ def strict(root, target, payload, jobs):
     before = snapshot(root, target)
     # verify-current above already proved exact-HEAD convergence, token/function
     # witnesses and native policy gates without replaying frozen anchors. The
-    # S10 seed/anchor chain is the layered cold proof on main, nightly, manual
+    # bootstrap seed/anchor chain is the layered cold proof on main, nightly, manual
     # runs and bootstrap-critical PRs, so the fast functional suite omits only
     # that redundant --trust replay.
     subprocess.run([*PY, str(root / "bin/zincar"), "test",
@@ -271,7 +271,7 @@ def main():
         # prepared. Bound both concurrent lanes: the strict pool is halved and
         # the installed lane runs its real CLI/JIT/core checks alongside it.
         strict_jobs = max(1, args.jobs // 2)
-        print("note: S10 trust chain skipped on the fast path; verify-current proved "
+        print("note: bootstrap trust chain skipped on the fast path; verify-current proved "
               "exact-HEAD convergence and policy gates, and the cold layer keeps --trust",
               flush=True)
         lanes_start = perf_counter()
