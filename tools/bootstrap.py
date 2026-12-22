@@ -85,6 +85,7 @@ def source_inputs(root, windows=False):
         "tools/anchor_audit.py", "tools/bootstrap_anchors.json", "tools/bootstrap_seed.json", "tests/bootstrap_token_anchor.py",
         "tools/mkexe.zcr", "tools/sha256.zcr", "tools/stack_gate.py", "tools/frame_gate.py", "tools/guard_gate.py", "tests/bootstrap.zcr",
         "tools/native_driver_host.c", "tools/native_driver_cabi.zcr", "tools/native_driver_core.zcr",
+        "tools/fmt_cli.zcr", "tools/fmt_core.zcr",
     )]
     for folder in ("asm0", "cc", "ir", "limits"):
         files.extend((root / folder).rglob("*.py"))

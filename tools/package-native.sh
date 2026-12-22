@@ -570,6 +570,20 @@ run_driver() {
     fi
 }
 
+if [ "$m_target" != windows-x86_64 ]; then
+    run_driver --help > "$work/out" || fail 'clean help failed'
+    grep -F 'zincar fmt ' "$work/out" >/dev/null || fail 'clean help did not list fmt'
+    printf 'fn f(){return 1;}\n' > "$work/work/format me.zcr"
+    status=0
+    run_driver fmt --check 'format me.zcr' > "$work/out" 2> "$work/err" || status=$?
+    [ "$status" = 1 ] && [ "$(cat "$work/out")" = 'format me.zcr' ] &&
+        [ ! -s "$work/err" ] || fail 'clean fmt --check did not report an unformatted file'
+    run_driver fmt --write 'format me.zcr' || fail 'clean fmt --write failed'
+    printf 'fn f() {\n    return 1;\n}\n' > "$work/expected"
+    cmp -s "$work/expected" "$work/work/format me.zcr" || fail 'clean fmt output mismatch'
+    run_driver fmt --check 'format me.zcr' || fail 'clean fmt --check rejected formatted output'
+fi
+
 status=0
 run_driver check trivial.zcr > "$work/out" 2> "$work/err" || status=$?
 [ "$status" = 0 ] || fail 'clean check failed'

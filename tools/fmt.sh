@@ -2,7 +2,7 @@
 # Build (when needed) and run the Zincar source formatter.
 #
 # The executable is cached under .build/zincar-fmt and rebuilt when either
-# tools/fmt.zcr or tools/fmt_core.zcr is newer. Arguments are passed through;
+# the formatter sources are newer. Arguments are passed through;
 # relative paths keep the caller's working directory.
 set -eu
 
@@ -11,7 +11,9 @@ exe="$root/.build/zincar-fmt"
 need=0
 if test ! -x "$exe"; then
     need=1
-elif test "$root/tools/fmt.zcr" -nt "$exe" || test "$root/tools/fmt_core.zcr" -nt "$exe"; then
+elif test "$root/tools/fmt.zcr" -nt "$exe" ||
+     test "$root/tools/fmt_cli.zcr" -nt "$exe" ||
+     test "$root/tools/fmt_core.zcr" -nt "$exe"; then
     need=1
 fi
 
