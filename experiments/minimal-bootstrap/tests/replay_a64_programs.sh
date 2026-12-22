@@ -31,3 +31,39 @@ for fixture in literal scalar control; do
     test "$status" -eq 42
 done
 echo 'PASS: native macOS arm64 execution of three source-generated scalar programs'
+
+# Native checked workspace semantics, including growth through two
+# allocation boundaries, EOF and invalid offsets/values.
+native ./image0 "$payloads/runtime.raw" runtime.pre
+sign runtime.pre runtime
+status=0
+printf 'A' | native ./runtime > runtime.out || status=$?
+test "$status" -eq 42
+printf 'B87654321abcdefghiC' | cmp - runtime.out
+
+# Rebuild the actual shared compiler twice on Apple Silicon using the
+# exact source units from this checkout. The Linux-produced first body is
+# only a temporary cross-seed for this test, not the native cold root.
+c1="$root/bootstrap/stages/compile1"
+frame() {
+    printf 'ZCRA\n'
+    for src in "$@"; do
+        wc -c < "$src" | tr -d ' '
+        cat "$src"
+    done
+}
+frame "$c1/compile1.zcr" "$c1/main.zcr" > self-source
+native ./image0 "$payloads/compiler-a64.raw" compiler1.pre
+sign compiler1.pre compiler1
+native ./compiler1 < self-source > compiler2.raw
+cmp "$payloads/compiler-a64.raw" compiler2.raw
+native ./image0 compiler2.raw compiler2.pre
+sign compiler2.pre compiler2
+native ./compiler2 < self-source > compiler3.raw
+cmp compiler2.raw compiler3.raw
+# The native compiler must also produce the exact scalar fixture emitted
+# by the independent Linux root.
+frame "$c1/a64_control_fixture.zcr" > control-source
+native ./compiler2 < control-source > native-control.raw
+cmp "$payloads/control.raw" native-control.raw
+echo 'PASS: native macOS arm64 compiler two-generation fixed point and runtime contract'

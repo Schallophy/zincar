@@ -30,8 +30,17 @@ resolution, lexical scopes, binding analysis and two-pass code layout with
 the Linux x86-64 path. The architecture seam selects scalar encodings,
 frame layout, call and branch relocation and the raw Darwin exit stub.
 The audited `image0` separately packages the payload. The compiler does
-not claim a native Darwin runtime yet: raw runtime calls, allocations,
-strings and division are rejected before writing an image. The three
+not claim an independent native Darwin cold root yet: raw OS primitives,
+allocations, strings and division are rejected before writing an image. The three
 source fixtures are built by the initial compiler and self-built generations,
 compared between two independent Linux replays and executed on native
 Apple Silicon. Their machine code is not a tracked anchor.
+
+The Darwin workspace implementation provides all ten checked
+`bootstrap_io` functions with dynamic read/write storage, normal process
+I/O and no executable-memory allocation. The Linux root builds the
+actual shared compiler source for ARM64 as a temporary cross-seed.
+Native Apple Silicon then rebuilds that same source twice and compares
+the entire emitted body, plus a source-generated control fixture.
+This proves a native fixed point but not a cold chain starting from
+the macOS hex root alone.
