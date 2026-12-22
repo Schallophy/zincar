@@ -219,6 +219,7 @@ class ProducerContextTests(unittest.TestCase):
 
 
 class WindowsBootstrapRoutingTests(unittest.TestCase):
+    @unittest.skipUnless((ROOT / "bootstrap.lock").exists(), "historical snapshot stage is not a native input")
     def test_windows_artifact_stage_passes_validated_live_module_registry(self):
         with tempfile.TemporaryDirectory(prefix="zincar-cold-") as tmp:
             work = Path(tmp).resolve()
@@ -258,6 +259,7 @@ class WindowsBootstrapRoutingTests(unittest.TestCase):
     def test_public_install_without_artifact_result_publishes_all_tools(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
+            (root / "bootstrap.lock").write_text("legacy route fixture")
             payload = {"zincar1.exe": b"compiler", "zincar-as.exe": b"assembler",
                        "zincar-jit.exe": b"runner"}
 
@@ -279,6 +281,40 @@ class WindowsBootstrapRoutingTests(unittest.TestCase):
             }), mock.patch.dict(os.environ, {"SystemRoot": str(root)}):
                 self.assertEqual(main(["--install"]), 0)
             build_runner.assert_called_once()
+            cache = root / ".build/windows-x86_64"
+            release = cache / (cache / "current").read_text().strip()
+            self.assertEqual({p.name: p.read_bytes() for p in release.iterdir()}, payload)
+
+    def test_native_source_install_uses_verified_export_and_publishes_complete_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            payload = {"zincar1.exe": b"compiler", "zincar-as.exe": b"assembler",
+                       "zincar-jit.exe": b"runner"}
+
+            def build(args, *, cwd, check):
+                self.assertEqual(args[:4], ["pwsh", "-NoProfile", "-File",
+                                            str(root / "tools/bootstrap.ps1")])
+                self.assertEqual(args[4], "-Toolchain")
+                self.assertEqual(cwd, root)
+                self.assertTrue(check)
+                pair = Path(args[5])
+                pair.mkdir()
+                for name in ("zincar1.exe", "zincar-as.exe"):
+                    (pair / name).write_bytes(payload[name])
+
+            runner = mock.Mock(return_value=payload["zincar-jit.exe"])
+            main = BOOTSTRAP["main"]
+            with mock.patch.dict(main.__globals__, {
+                "ROOT": root, "host_target": lambda: "windows-x86_64",
+                "audit_anchors": mock.Mock(side_effect=AssertionError("native install used old audit")),
+                "stage_sources": mock.Mock(side_effect=AssertionError("native install staged old inputs")),
+                "subprocess": mock.Mock(run=mock.Mock(side_effect=build),
+                                        CalledProcessError=subprocess.CalledProcessError),
+                "build_windows_jit": runner,
+            }):
+                self.assertEqual(main(["--install"]), 0)
+            runner.assert_called_once()
+            self.assertEqual(runner.call_args.kwargs["source_root"], root)
             cache = root / ".build/windows-x86_64"
             release = cache / (cache / "current").read_text().strip()
             self.assertEqual({p.name: p.read_bytes() for p in release.iterdir()}, payload)
