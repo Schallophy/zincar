@@ -36,11 +36,7 @@ run_image() {
     fi
 }
 build_raw() {
-    if [ "$transport" = A ]; then
-        native "$image" "$1.raw" "$1.pre"
-    else
-        native "$image" < "$1.raw" > "$1.pre"
-    fi
+    native "$image" < "$1.raw" > "$1.pre"
     run_image "$1.pre" "$1"
 }
 frame "$support" "$c1/asm_input.zcr" "$bridge/source_units.zcr" > "$d/source-units.frame"

@@ -1,0 +1,41 @@
+use seed0
+
+// Single PT_LOAD ELF64 image. All bytes are derived from the checked
+// scalar code body. No host linker or external runtime is required.
+unsafe fn emit(start: i64, bytes: i64) i64 {
+    if start < 0 || bytes <= 0 || bytes > bootstrap_io::buffer_size() - start { return 1 }
+    let size: i64 = bytes + 120
+    if size < bytes { return 1 }
+    // ELF magic, class, byte order, ABI; ET_EXEC, EM_X86_64, EV_CURRENT.
+    if bootstrap_io::write_word(282584257676671) < 0 { return 3 }
+    if bootstrap_io::write_word(0) < 0 { return 3 }
+    if bootstrap_io::write_word(4299030530) < 0 { return 3 }
+    // Entry address, program header offset, no section header table.
+    if bootstrap_io::write_word(4194424) < 0 { return 3 }
+    if bootstrap_io::write_word(64) < 0 { return 3 }
+    if bootstrap_io::write_word(0) < 0 { return 3 }
+    // ELF header / program header sizes and count (one).
+    if bootstrap_io::write_word(15762873573703680) < 0 { return 3 }
+    if bootstrap_io::write_word(1) < 0 { return 3 }
+    // PT_LOAD, PF_R | PF_X; offset 0, virtual and physical address.
+    if bootstrap_io::write_word(21474836481) < 0 { return 3 }
+    if bootstrap_io::write_word(0) < 0 { return 3 }
+    if bootstrap_io::write_word(4194304) < 0 { return 3 }
+    if bootstrap_io::write_word(4194304) < 0 { return 3 }
+    // File and memory sizes, segment alignment.
+    if bootstrap_io::write_word(size) < 0 { return 3 }
+    if bootstrap_io::write_word(size) < 0 { return 3 }
+    if bootstrap_io::write_word(4096) < 0 { return 3 }
+    if bootstrap_io::flush_range(start, bytes) < 0 { return 3 }
+    return 0
+}
+
+unsafe fn main() i64 {
+    let end: i64 = seed0::read_source()
+    if end < 0 { return 1 }
+    let pack: i64 = seed0::pack_start(end)
+    if pack >= 0 { return emit(pack, end - pack) }
+    let code: i64 = seed0::compile_input(end)
+    if code < 0 { return 0 - code }
+    return emit(code, bootstrap_io::buffer_size() - code)
+}

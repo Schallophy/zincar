@@ -34,6 +34,31 @@ replay() (
     ' "$root/bootstrap/root/x86_64-linux/hex0.hex" > hex0
     chmod 755 hex0
     check hex0 a551939f52835132d03f8424a6ad75d9196d7328ebe1c7c02f07910a1869c798
+    seed="$root/bootstrap/stages/seed0"
+    c1="$root/bootstrap/stages/compile1"
+    support="$root/bootstrap/stages/compile0/fixtures/bootstrap_support.zcr"
+    # The current route has one restricted seed, not a chain of older tools.
+    native ./hex0 "$seed/linux-x64.hex0" seed0-linux
+    check seed0-linux 3cdd871f55cfe1208dda1869aabb5a14f212f99415c2e98725da4097c354fa9b
+    frame "$c1/compile1.zcr" "$c1/main.zcr" > self-set
+    native ./seed0-linux < self-set > compile1
+    chmod 755 compile1
+    native ./compile1 < self-set > compile2
+    chmod 755 compile2
+    native ./compile2 < self-set > compile3
+    chmod 755 compile3
+    native ./compile3 < self-set > compile4
+    cmp compile2 compile3; cmp compile3 compile4
+    frame "$seed/platform_linux_x86.zcr" "$seed/backend_x86.zcr" "$seed/seed0.zcr" "$seed/main_linux_x86.zcr" > seed0-linux-set
+    native ./compile2 < seed0-linux-set > seed0-linux-rebuilt
+    cmp seed0-linux seed0-linux-rebuilt
+    frame_target L "$seed/platform_linux_x86.zcr" "$seed/backend_x86.zcr" "$seed/seed0.zcr" "$seed/main_linux_x86.zcr" > seed0-linux-map-set
+    native ./compile3 < seed0-linux-map-set > seed0-linux-map.tsv
+    awk '/^# region / && $3 > 120 { print $3-120 "\t" $4 }' "$seed/linux-x64.hex0" > seed0-linux-comment-map.tsv
+    cmp seed0-linux-map.tsv seed0-linux-comment-map.tsv
+    echo 'PASS: Linux single restricted seed source and compiler fixed points'
+    if [ -z "${ZINCAR_NATIVE_EXPORT:-}" ]; then
+    # Transitional independent reference: never input to the single-seed path.
     native ./hex0 "$root/bootstrap/stages/hex1/hex1.hex" hex1
     check hex1 02aedd8acbd305eb04fb904c3b11e34b272128d2c6e5c243a82f6004e4cef241
     native ./hex1 "$root/bootstrap/stages/as1/as1.hex1" as1
@@ -48,20 +73,14 @@ replay() (
     native ./as1 example.cas as1-example
     cmp as0-example as1-example
     rc=0; native ./as0-example || rc=$?; test "$rc" -eq 42
-    c1="$root/bootstrap/stages/compile1"
-    support="$root/bootstrap/stages/compile0/fixtures/bootstrap_support.zcr"
-    native ./compile0 "$c1/compile1.zcr" < "$c1/main.zcr" > compile1
-    chmod 755 compile1
-    frame "$c1/compile1.zcr" "$c1/main.zcr" > self-set
-    native ./compile1 < self-set > compile2
-    chmod 755 compile2
-    native ./compile2 < self-set > compile3
-    chmod 755 compile3
-    native ./compile3 < self-set > compile4
-    cmp compile2 compile3; cmp compile3 compile4
+    native ./compile0 "$c1/compile1.zcr" < "$c1/main.zcr" > reference-compile1
+    chmod 755 reference-compile1
+    native ./reference-compile1 < self-set > reference-compile2
+    cmp compile2 reference-compile2
     sh "$root/tests/pe_image0.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/pe-image"
     sh "$root/tests/windows_cross.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/pe-image/writer1" "$(pwd)/win-cross"
     sh "$root/tests/darwin_intel_cross.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/intel-cross"
+    fi
     frame "$support" "$c1/asm_input.zcr" "$c1/compile1.zcr" "$c1/source_driver.zcr" > driver-set
     native ./compile2 < driver-set > self-driver
     chmod 755 self-driver
@@ -69,6 +88,10 @@ replay() (
     cmp compile2 rebuilt-compiler
     native ./self-driver "$c1/source_driver.zcr" --module-source "$support" --module-source "$c1/asm_input.zcr" --module-source "$c1/compile1.zcr" > rebuilt-driver
     cmp self-driver rebuilt-driver
+    if [ -n "${ZINCAR_NATIVE_EXPORT:-}" ]; then
+        bash "$root/tests/production.sh" "$(pwd)/self-driver" "$production" "$(pwd)/production"
+        return 0
+    fi
     # Cross-generated scalar bodies must match between the initial source
     # compiler and both independently self-built generations.
     for fixture in literal scalar control runtime primitives large_frame; do
@@ -95,6 +118,22 @@ replay() (
     native ./compile3 < seed-set > seed0-rebuilt.raw
     cmp seed0.raw seed0-rebuilt.raw
     check seed0.raw ec179683e6bc30fa8948972d4fc21f9b79196e90dbd45bd99a3b768ae8af1e36
+    # Direct Apple Silicon seed includes the ordinary Mach-O packer.
+    image="$root/bootstrap/stages/darwin/image0"
+    frame_target A "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$image/macho_image.zcr" "$seed/main_darwin_arm64.zcr" > packed-arm-set
+    native ./compile2 < packed-arm-set > seed0-arm.raw
+    native ./compile3 < packed-arm-set > seed0-arm-rebuilt.raw
+    cmp seed0-arm.raw seed0-arm-rebuilt.raw
+    frame "$image/macho_image.zcr" "$image/main_arm.zcr" > image-arm-set
+    native ./compile2 < image-arm-set > image-arm-linux
+    chmod 755 image-arm-linux
+    native ./image-arm-linux < seed0-arm.raw > seed0-arm.pre
+    native ./hex0 "$seed/macos-arm64.hex0" seed0-arm-literal.pre
+    cmp seed0-arm.pre seed0-arm-literal.pre
+    frame_target D "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$image/macho_image.zcr" "$seed/main_darwin_arm64.zcr" > packed-arm-map-set
+    native ./compile3 < packed-arm-map-set > seed0-arm-map.tsv
+    awk '/^# region / && $3 > 696 && $4 != "$strings" && $4 != "$padding" && $4 != "$metadata" { print $3-696 "\t" $4 }' "$seed/macos-arm64.hex0" > seed0-arm-comment-map.tsv
+    cmp seed0-arm-map.tsv seed0-arm-comment-map.tsv
     # Both native hex decoders accept the literal seed bytes.
     native ./hex0 "$seed/arm64-darwin.hex1" seed0-from-hex.raw
     cmp seed0.raw seed0-from-hex.raw
@@ -123,13 +162,18 @@ replay() (
     sh "$root/tests/production_cross.sh" "$(pwd)/production/main/main" "$(pwd)/production/main/as" "$production" "$(pwd)/intel-production" --target=macos-x86_64 pre
 )
 replay first
+if [ -n "${ZINCAR_NATIVE_EXPORT:-}" ]; then
+    cp "$work/first/production/main/main" "$ZINCAR_NATIVE_EXPORT/zincar1"
+    cp "$work/first/production/main/as" "$ZINCAR_NATIVE_EXPORT/zincar-as"
+    exit 0
+fi
 replay second
-for f in hex0 hex1 as0 as1 compile0 compile1 compile2 compile3 compile4 pe-image/writer1 pe-image/small.exe pe-image/large.exe self-driver literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw compiler-a64.raw seed0.raw seed0-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
+for f in hex0 hex1 as0 as1 compile0 seed0-linux seed0-linux-rebuilt seed0-linux-map.tsv reference-compile2 compile1 compile2 compile3 compile4 pe-image/writer1 pe-image/small.exe pe-image/large.exe self-driver literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw compiler-a64.raw seed0.raw seed0-map.tsv seed0-arm.pre seed0-arm-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
     cmp "$work/first/$f" "$work/second/$f"
 done
 if [ -n "${ZINCAR_BOOTSTRAP_A64_OUTPUT:-}" ]; then
     mkdir -p "$ZINCAR_BOOTSTRAP_A64_OUTPUT"
-    cp "$work/first/literal.raw" "$work/first/scalar.raw" "$work/first/control.raw" "$work/first/runtime.raw" "$work/first/primitives.raw" "$work/first/large_frame.raw" "$work/first/compiler-a64.raw" "$ZINCAR_BOOTSTRAP_A64_OUTPUT/"
+    cp "$work/first/literal.raw" "$work/first/scalar.raw" "$work/first/control.raw" "$work/first/runtime.raw" "$work/first/primitives.raw" "$work/first/large_frame.raw" "$work/first/compiler-a64.raw" "$work/first/seed0-arm.pre" "$ZINCAR_BOOTSTRAP_A64_OUTPUT/"
 fi
 for file in "$work/first/win-cross/"*; do
     cmp "$file" "$work/second/win-cross/${file##*/}"
