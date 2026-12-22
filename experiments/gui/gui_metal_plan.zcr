@@ -7,7 +7,7 @@ module gui_metal_plan;
 use gui_gpu
 use gui_core
 
-// Host event kinds shared with gui_metal_host.m.
+// Host event kinds shared with gui_metal_host.c.
 pub const EV_MOVE = 1;
 pub const EV_BUTTON = 2;
 pub const EV_KEY = 3;
@@ -15,6 +15,9 @@ pub const EV_CHAR = 4;
 pub const EV_SCROLL = 5;
 pub const EV_RESIZE = 6;
 pub const EV_CLOSE = 7;
+pub const EV_IME_PREEDIT = 8;
+pub const EV_IME_COMMIT = 9;
+pub const EV_IME_CANCEL = 10;
 
 // macOS hardware key codes for the keys gui_core understands.
 pub const KEYCODE_ESCAPE = 53;
@@ -35,13 +38,8 @@ pub const KEYCODE_A = 0;
 pub const KEYCODE_X = 7;
 pub const KEYCODE_C = 8;
 pub const KEYCODE_V = 9;
-
-// Editing commands handled by the app for an editable focused node.
-pub const EDIT_NONE = 0;
-pub const EDIT_SELECT_ALL = 1;
-pub const EDIT_COPY = 2;
-pub const EDIT_CUT = 3;
-pub const EDIT_PASTE = 4;
+pub const KEYCODE_Z = 6;
+pub const KEYCODE_Y = 16;
 
 // Cursor shape requests passed to zc_metal_set_cursor.
 pub const CURSOR_ARROW = 0;
@@ -89,15 +87,15 @@ pub fn map_key(keycode: i64) i64 {
     return -1;
 }
 
-// Map a Command-modified key code to an editing command (0 when none). The
-// app consumes these keys instead of forwarding them to gui_core.
-pub fn edit_action(keycode: i64, mods: i64) i64 {
-    if ((mods & self::MOD_CMD) == 0) { return self::EDIT_NONE; }
-    if (keycode == self::KEYCODE_A) { return self::EDIT_SELECT_ALL; }
-    if (keycode == self::KEYCODE_C) { return self::EDIT_COPY; }
-    if (keycode == self::KEYCODE_X) { return self::EDIT_CUT; }
-    if (keycode == self::KEYCODE_V) { return self::EDIT_PASTE; }
-    return self::EDIT_NONE;
+// Map a macOS hardware key code to the shared gui_core editing key.
+pub fn command_key(keycode: i64) i64 {
+    if (keycode == self::KEYCODE_A) { return gui_core::KEY_A; }
+    if (keycode == self::KEYCODE_C) { return gui_core::KEY_C; }
+    if (keycode == self::KEYCODE_X) { return gui_core::KEY_X; }
+    if (keycode == self::KEYCODE_V) { return gui_core::KEY_V; }
+    if (keycode == self::KEYCODE_Z) { return gui_core::KEY_Z; }
+    if (keycode == self::KEYCODE_Y) { return gui_core::KEY_Y; }
+    return -1;
 }
 
 // Cursor shape policy for a hovered node (0/1/2). Editable fields take

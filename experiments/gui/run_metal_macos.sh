@@ -3,8 +3,9 @@
 # (working name Zinui): AppKit + CAMetalLayer + Metal, no GLFW and no OpenGL.
 #
 # Builds the pure-Zincar hosted translation unit with emit-c-abi --c-entry,
-# compiles gui_metal_host.m with the system clang and links Foundation, Cocoa,
-# QuartzCore and Metal only. Then runs:
+# compiles the C-only runtime host gui_metal_host.c (no Objective-C source or
+# compiler flag) with the system clang and links Foundation, Cocoa, QuartzCore
+# and Metal only. Then runs:
 #   1. the inline self-test (offscreen Metal pixel readback for rect, rounded
 #      corner, border, clip/scissor, layer opacity, glyph pixels; partial
 #      damage; real AppKit mouse/key/text/wheel events; resize; close),
@@ -39,7 +40,7 @@ cd "$root"
     --module-source experiments/gui/gui_metal_plan.zcr \
     --module-source experiments/gui/gui_metal_shaders.zcr > "$tmp/gui_metal.s"
 
-"$cc" -fobjc-arc -O2 -Wall -Wextra -c experiments/gui/gui_metal_host.m \
+"$cc" -std=c11 -O2 -Wall -Wextra -c experiments/gui/gui_metal_host.c \
     -o "$tmp/gui_metal_host.o"
 "$cc" "$tmp/gui_metal.s" "$tmp/gui_metal_host.o" \
     -framework Foundation -framework Cocoa -framework QuartzCore -framework Metal \
