@@ -88,6 +88,8 @@ def native_identity(root, target, revision, source_manifest):
         raise ValueError("invalid native predecessor target or revision")
     if os.path.lexists(root / "bootstrap.lock"):
         raise ValueError("native predecessor requires the native source-root checkout")
+    if not isinstance(source_manifest, bytes) or not 0 < len(source_manifest) <= MAX_MANIFEST:
+        raise ValueError("invalid native source manifest size")
     # Never use the source manifest to choose commands or paths. The root's
     # own inventory verifier enumerates the allowed files before checking hashes.
     with tempfile.TemporaryDirectory(prefix="zincar-native-recipe-") as directory:
