@@ -769,7 +769,7 @@ fn parse_type(p) {
 		w_tok(p);
 		perr_end();
 	}
-	if (tk_is_text(t, "cstr") || tk_is_text(t, "cbytes")) {
+	if (tk_is_text(t, "cstr") || tk_is_text(t, "cbytes") || tk_is_text(t, "cstrs")) {
 		if (!get64(p + 152)) {
 			perr_begin(p, tk_line(t), tk_col(t));
 			w("C declarations require emit-c-abi");
@@ -778,6 +778,7 @@ fn parse_type(p) {
 		if (depth) { param_error(p, t, "C pointer handles do not take *"); }
 		adv(p);
 		if (tk_is_text(t, "cstr")) { return C_CSTR; }
+		if (tk_is_text(t, "cstrs")) { return C_CSTRS; }
 		return C_CBYTES;
 	}
 	if (!depth && tk_is_text(t, "f32") && !type_base_here(p, t)) {
@@ -1879,6 +1880,31 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
 		}
 		adv(p);
 	}
+	if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) &&
+		tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "out")) {
+		let outtok = adv(p);
+		if (uns != 1) {
+			param_error(p, pt, "C out parameter declaration requires unsafe fn");
+		}
+		let inner = c_signature_type(p, binder, decl_kind);
+		if (!c_handle(inner)) {
+			param_error(p, outtok, "C out parameter requires a C handle type (opaque, cstr, cbytes, mut cbytes, cstrs or function pointer)");
+		}
+		let code = inner | C_SLOT_FLAG;
+		put64(pn + 48, code);
+		return code;
+	}
+	if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) &&
+		tk_kind(tk(p, 0)) == 3 && tk_is_text(tk(p, 0), "mut") &&
+		tk_kind(tk(p, 1)) == 3 && tk_is_text(tk(p, 1), "cbytes")) {
+		if (uns != 1) {
+			param_error(p, pt, "C mutable byte buffer declaration requires unsafe fn");
+		}
+		adv(p);
+		adv(p);
+		put64(pn + 48, C_BYTES_MUT);
+		return C_BYTES_MUT;
+	}
 	var borrow_mut = 0;
 	if (tk_is_text(tk(p, 0), "mut") &&
 		(tk_kind(tk(p, 1)) == 3 || at_op1(p, "*") || at_op1(p, "["))) {
@@ -1920,7 +1946,8 @@ fn parse_param_type(p, pn, pt, nt, binder, decl_kind, uns) {
 	if ((decl_kind == AST_C_IMPORT || decl_kind == AST_C_EXPORT) && c_ptr(code) && uns != 1) {
 		param_error(p, pt, "C borrowed pointer declaration requires unsafe fn");
 	}
-	if (decl_kind == AST_C_EXPORT && (code == 15 || c_cbytes(code) || c_cstr(code)) && uns != 1) {
+	if (decl_kind == AST_C_EXPORT &&
+		(code == 15 || c_cbytes(code) || c_cstr(code) || c_cstrs(code) || c_bytes_mut(code)) && uns != 1) {
 		param_error(p, pt, "C string/byte pointer export parameter requires unsafe fn");
 	}
 	if (borrow_mut) {

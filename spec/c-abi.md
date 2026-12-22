@@ -95,9 +95,18 @@ syscalls unless this explicit driver mode is selected. See
   output with Clang, then link it with the C host normally (no custom
   startup). Ordinary mode and AST/IR text tools do not support these
   declarations. Named module imports resolve before parsing in a C ABI entry
-  just as in ordinary builds; imported module symbols keep their module
-  namespaces and internal symbols stay private to the object. Stack analysis,
-  guards and reservation flags don't apply to a C-owned stack.
+  just as in ordinary builds. Ordinary module symbols keep their module
+  namespaces and internal symbols stay private to the object. `extern "C"` and
+  `export "C"` function declarations inside a named module use the exact C
+  symbol name without any `mod.<module>.` prefix on every target and backend;
+  an optional `pub` exposes the same exact symbol for qualified module
+  references such as `module::callback` while non-public C declarations remain
+  usable inside their module. Matching duplicate `extern "C"` declarations
+  across modules (and a matching import of a module's `export "C"` symbol) unify
+  to one declaration and one linker symbol; conflicting signatures are
+  rejected. `extern "C" opaque` inside a module still declares a nominal
+  module type (`self::Name` / `module::Name`) rather than a linker symbol.
+  Stack analysis, guards and reservation flags don't apply to a C-owned stack.
 * `extern "C" fn name(arg: i64, ...) i64;` declares a function with no
   Zincar body. `export "C" fn name(...) i64 { ... }` defines one with external
   linkage. The ellipses here denote a fixed list, possibly empty, **not**
@@ -173,13 +182,49 @@ An original, unchanged C export parameter can be compared with literal zero
 or indexed with literal `[0]`. The parameter can also be forwarded unchanged to
 a C declaration with the same pointer type. Another accepted argument form is
 `ptr(a)` directly on a `var` binding of an explicitly initialized,
-nonempty fixed array with exactly matching elements. The array owner cannot be
-rebound; its elements are writable. A read-only `let` array cannot supply this borrow. Raw pointers from integer casts, aliases,
-pointer arithmetic, strings, slices, and pointers to pointers are outside
-this interface. Literal zero is not a C pointer argument; C may
-pass null into Zincar and Zincar may forward that original parameter. These
-restrictions govern the pointer interface, not arbitrary raw arithmetic in
-unrelated `unsafe` code.
+nonempty fixed array with exactly matching elements, or the direct-argument
+form `&a` on such a writable fixed array. For a named writable scalar local
+(`var x: iN/uN`), `&x` is also accepted as a direct C-call argument for the
+matching `*iN`/`*uN` parameter; see below. The array owner cannot be
+rebound; its elements are writable. A read-only `let` array cannot supply this
+borrow. Raw pointers from integer casts, aliases, pointer arithmetic, strings
+and slices are outside this interface; general scalar pointer-to-pointer and
+address-of pointer expressions remain outside it. Literal zero is not a C
+pointer argument; C may pass null into Zincar and Zincar may forward that
+original parameter. These restrictions govern the pointer interface, not
+arbitrary raw arithmetic in unrelated `unsafe` code.
+
+### Writable local scalar addresses
+
+The only Zincar-side address-of form for a scalar is `&name`, accepted directly
+as a `*iN`/`*uN` C argument when `name` is a writable `var` local of exactly the
+same fixed-width integer type:
+
+```zincar
+extern "C" unsafe fn c_get_size(out: *i32) void;
+
+export "C" fn read_size() i64 {
+    var size: i32 = 0;
+    unsafe { c_get_size(&size); }
+    return size;
+}
+```
+
+The compiler stages the current value in a naturally aligned, call-scoped frame
+slot, passes its address, and copies the written value back immediately after
+the call returns. Width and signedness follow the declared integer type (C
+writes through a matching `intN_t *`/`uintN_t *`), and the written low bits are
+sign- or zero-extended according to the type on read. `&name` is not a general
+address expression: it cannot be bound, stored, returned, passed to an ordinary
+Zincar function, or used outside a direct C-call argument. The target must be a
+`var` local scalar; `let`, parameters, globals, mismatched widths and `&` on a
+non-scalar are rejected. The same call cannot pass `&name` more than once,
+preventing ambiguous aliasing between two out slots. The pointer and staged
+storage are only valid for that synchronous call; C must not retain or free
+them. Calls to `export "C"` functions with `*iN` parameters accept the same form,
+and a C export body can take `&x` of its own local scalar when calling a C
+import. Float pointers (`double *`/`float *`) remain unsupported because hosted
+floats are transport-only.
 
 
 ### Borrowed results from C exports
@@ -239,8 +284,10 @@ C string and byte-pointer parameters use explicit contextual types:
 ```zincar
 extern "C" fn puts(s: str) i32;                 // const char *
 extern "C" fn hash(p: cbytes, n: i64) u64;      // const uint8_t *, length
+extern "C" unsafe fn fill(p: mut cbytes, n: i64) void; // uint8_t *, length
 extern "C" fn version() cstr;                   // returned const char *
 extern "C" fn read_buf() cbytes;                // returned const uint8_t *
+extern "C" unsafe fn sources(n: i64, p: cstrs) i64; // const char *const *
 
 export "C" unsafe fn digest(buf: cbytes, n: i64) u64 {
     return hash(buf, n);
@@ -260,7 +307,39 @@ export "C" unsafe fn digest(buf: cbytes, n: i64) u64 {
   `*u8` borrowed pointers or `ptr(...)` forms, and literal `0`. Length is
   never implicit: pass a separate integer argument such as `len(buf)` or
   `len(s)`. Scoped views still cannot escape to C. C must not retain, write
-  through or free the pointer.
+  through or free the pointer. Writing through a `cbytes` export parameter
+  (`p[i] = ...`) is rejected; use `mut cbytes` for writable storage.
+* `mut cbytes` as a C parameter is a writable `uint8_t *` borrowed only for
+  the synchronous call. Both imports and exports must be declared `unsafe fn`.
+  A call argument accepts a writable `[]mut u8` view, a writable `var [N]u8`
+  fixed array, an allowed writable `ptr(...)`/`*u8` pointer form, a forwarded
+  original `mut cbytes` export parameter, or literal `0`. Read-only `[]u8`
+  views, `let` arrays, `str`, `cstr` and `cbytes` are rejected, so a writable
+  buffer cannot silently alias read-only storage. Length is never implicit:
+  pass a separate integer argument; the C callee must not write beyond the
+  supplied region and must not retain, free or alias the pointer after return.
+  Inside an `unsafe` C export, `p[i]` may be read or written as `u8`; outside
+  its synchronous call/export body the pointer has no storage lifetime.
+  `mut cbytes` is parameter-only syntax (it cannot annotate a local, record
+  field, array element or return type), and `cbytes` stays read-only.
+* `cstrs` as a C parameter is a read-only `const char *const *` borrow for
+  the synchronous call. It accepts a `[N]str` fixed array, a `[]str` slice
+  view, a forwarded `cstrs` handle, `&name` where `name` is a `str` or `cstr`
+  binding (the compiler stages that one pointer slot for the call), or literal `0`.
+  Length or count is never implicit; pass a separate integer argument such as
+  `glShaderSource(shader, 1, &source, lengths)`. C must not retain or write
+  through the pointer array or any string pointer. A C export with a `cstrs`
+  parameter must be `unsafe fn`. Inside an `unsafe` C export,
+  `p[i]` reads a `cstr` handle and a null comparison is allowed; storing
+  through `p` is rejected. Forwarding an original `cstrs` export parameter to
+  a `cstrs` import is allowed. The array slots and staged pointer are borrowed
+  only for that call; no pointer slot can escape to a local or return value.
+  `&local` for `cstrs` is the read-only pointer-array form, not a general
+  address-of expression.
+* `out T` handles (`NSError **`, `void **` and similar) are described in the
+  next section. C exports cannot return `out`, `cstrs` or `mut cbytes`; the
+  existing borrowed-pointer result rules apply only to `*T borrows(p)` and
+  `str`.
 * `cstr` is a returned borrowed C string handle (`const char *`). `cbytes`
   is the corresponding borrowed byte-pointer handle (`const uint8_t *`).
   Both are nullable, copyable, comparable with `0` or the same handle type,
@@ -274,13 +353,66 @@ export "C" unsafe fn digest(buf: cbytes, n: i64) u64 {
   may return `str` from a literal, a `str` parameter or another proven static
   or caller-owned `str`.
 
+## Out handle and pointer slots
+
+`out T` is an explicit contextual C parameter type for a pointer to one
+pointer-sized handle slot, where `T` is a C handle value type (`extern "C"
+opaque Name`, `cstr`, `cbytes`, `mut cbytes`, `cstrs` or an `extern "C" fn(...)`
+function pointer). In C this is one pointer level deeper than the handle's
+normal spelling: `out ErrBox` matches `ErrBox *` (`struct ErrBox **`) for an
+opaque `ErrBox`, `out cbytes` matches `uint8_t **`/`void **` by representation,
+and `out cstr` matches `char **`. Declarations with `out` parameters require
+explicit `unsafe fn` on both imports and exports. `out` is not a general type:
+it is accepted only in C ABI parameter position and cannot be returned, stored,
+or used as a local annotation.
+
+```zincar
+extern "C" opaque ErrBox;
+extern "C" unsafe fn try_open(out_err: out ErrBox, fail: i32) i32;
+extern "C" fn box_value(err: ErrBox) i64;
+extern "C" unsafe fn box_free(err: ErrBox) void;
+
+export "C" unsafe fn open_value(fail: i32) i64 {
+    var err: ErrBox = 0;
+    if (try_open(&err, fail) != 0) { return -1; }
+    if (err == 0) { return -2; }
+    let value: i64 = box_value(err);
+    box_free(err);
+    return value;
+}
+```
+
+* For a C import call, `out T` accepts `&local` where `local` is a writable
+  `var` local handle of exactly `T` (for example `var err: ErrBox = 0`),
+  literal `0` for a null optional out-pointer slot, or a forwarded original
+  `out T` export parameter of the same type. The compiler stages the current
+  handle in a call-scoped aligned slot and writes the returned slot value back
+  immediately after the call, so the local then holds the C-produced handle.
+  The caller may check it against `0`, read through handle APIs, free it, or
+  forward it to another C call. A read-only `let`, parameter, wrong handle type
+  or mismatched local is rejected, and the same local cannot be passed by
+  address twice in one call. The pointer and slot are valid only for that
+  synchronous call; C must not retain the slot address or free it.
+* For a C export, `p: out T` is a borrowed pointer to the caller's handle slot.
+  The body may compare `p == 0`/`p != 0`, read `p[0]` as `T`, write
+  `p[0] = value` with the matching handle or `0`, or forward `p` unchanged to
+  a C import with the same `out T` parameter. Indexing other than literal
+  `[0]`, comparing the pointer to a non-zero value, reading it as a plain
+  handle, binding it to a local or returning it is rejected. The C caller owns
+  the slot; Zincar must not retain `p` or assume the written handle's ownership.
+* `out` slots have the same pointer representation on all three hosted targets
+  and both backends; no hidden width conversion is performed. General
+  `int **` scalar slots, arrays of out pointers, and pointer-to-pointer values
+  outside this explicit handle-slot form remain unsupported.
+
 ## C function pointers and callbacks
 
 A C function-pointer type is spelled `extern "C" fn(T1, ..., Tn) R` (empty
 `()` or `(void)` for no parameters, and `void` as the result). Parameter and
 result types may be fixed-width integers, `f32`/`f64`, `str` parameters,
 `cstr`, `cbytes`, opaque handles and nested C function pointers; borrowed
-`*T` pointers, records, arrays and `str` results are rejected for now. A
+`*T` pointers, `mut cbytes`, `cstrs`, `out` slots, records, arrays and `str`
+results are rejected for now. A
 function-pointer value is a nullable pointer-sized handle: it may be copied,
 stored in locals, parameters, returns and fixed record fields, compared with
 literal `0` or the same type, and passed to or returned from C.
@@ -431,23 +563,23 @@ Internal data layout is **not** a C ABI. The current frontend rounds field
 positions to their storage width (at most eight-byte alignment), rounds a
 struct's total size up to eight bytes, passes a slice as two words and uses
 a hidden result address for slices and enums. None of those representations
-crosses this boundary. Opaque handles, borrowed `str`/`cbytes`/`cstr` views
-and C function pointers cross as single pointer-sized words under the
-contracts above; C structs/unions/enums/arrays by value or pointer, general
-pointer-to-pointer borrows, variadics and ordinary float arithmetic in hosted
-modules still do not cross.
+crosses this boundary. Opaque handles, borrowed `str`/`cbytes`/`mut cbytes`/
+`cstr`/`cstrs` views, `out` handle slots and C function pointers cross as
+single pointer-sized words under the contracts above; C structs/unions/enums/arrays
+by value or pointer, general pointer-to-pointer scalar borrows, variadics and
+ordinary float arithmetic in hosted modules still do not cross.
 
 Future FFI extensions needed for a full GPU/windowing stack, in suggested
 order: C struct/union/enum layout and pointer parameters (with `sizeof`,
-`_Alignof` and `offsetof` probes on every target), explicit mutable
-`cbytes`/array pointers, typed function-pointer casts for dynamic GPU loaders,
-ordinary `f32`/`f64` arithmetic in hosted modules for vertex/color math,
-owned/allocator and threading contracts, and WebGPU/wasm linear-memory or
-host-import bindings. A pure-Zincar GLFW/OpenGL or SDL3/WebGPU prototype can
-already be built on the current milestone by linking system libraries and
-using opaque handles, string/buffer parameters, exported callbacks and
-indirect function-pointer calls; the remaining gap for dynamic loaders is
-the typed cast from a looked-up address.
+`_Alignof` and `offsetof` probes on every target), typed function-pointer casts
+for dynamic GPU loaders, ordinary `f32`/`f64` arithmetic in hosted modules for
+vertex/color math, owned/allocator and threading contracts, and WebGPU/wasm
+linear-memory or host-import bindings. A pure-Zincar GLFW/OpenGL or SDL3/WebGPU
+prototype can already be built on the current milestone by linking system
+libraries and using opaque handles, string/buffer parameters (including mutable
+`cbytes` output buffers and `cstrs` shader-source pointer arrays), `out` handle
+slots, exported callbacks and indirect function-pointer calls; the remaining
+gap for dynamic loaders is the typed cast from a looked-up address.
 
 Current native word-call conventions are implementation facts, not evidence
 of C interoperability on untested targets:

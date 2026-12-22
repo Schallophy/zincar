@@ -149,7 +149,7 @@ fn tc_arr_len(c) {
 // sign/zero-extension widths. str[i] is a byte, but e.g. []str stores addresses.
 fn tc_elem_width(c) {
     let et = tc_elem_type(c);
-    if (tc_depth(et) >= 1 || tc_base(et) == 10) { return 8; }
+    if (tc_depth(et) >= 1 || tc_base(et) == 10 || c_handle(et)) { return 8; }
     return sizeof_base(tc_base(et));
 }
 // Assignability: lossless scalar conversions at every destination; unsafe is the
@@ -301,10 +301,16 @@ fn g_type_base(b) {
 fn g_type(c) {
     if (c == LANG_F32) { zcr_eprint("f32"); return 0; }
     if (c == LANG_F64) { zcr_eprint("f64"); return 0; }
+    if (c_out_handle(c)) {
+        zcr_eprint("out ");
+        return g_type(c & (0 - 1 - C_SLOT_FLAG));
+    }
     if (c_opaque(c)) { zcr_eprint("opaque handle"); return 0; }
     if (c_fnptr(c)) { zcr_eprint("C function pointer"); return 0; }
     if (c_cstr(c)) { zcr_eprint("cstr"); return 0; }
     if (c_cbytes(c)) { zcr_eprint("cbytes"); return 0; }
+    if (c_bytes_mut(c)) { zcr_eprint("mut cbytes"); return 0; }
+    if (c_cstrs(c)) { zcr_eprint("cstrs"); return 0; }
     if (tc_is_slice(c) != 0) {
         zcr_eprint("[]");
         if (tc_rw_view(c)) { zcr_eprint("mut "); }
@@ -371,6 +377,13 @@ fn tc_reject_str_store(g, line, base) i64 {
     }
     return 0;
 }
+fn tc_reject_readonly_store(g, line, base) i64 {
+    tc_reject_str_store(g, line, base);
+    if (c_cstr(base) || c_cbytes(base) || c_cstrs(base)) {
+        g_fail(g, line, "cannot write through read-only C pointer (use mut cbytes for writable byte buffers)");
+    }
+    return 0;
+}
 // Field and element stores go through the same rule. Slice stores stay with
 // gen_slice_operand, which already validates []T / [N]T / string / alloc.
 fn tc_check_store(g, line, dst, val) i64 {
@@ -406,7 +419,9 @@ fn tc_fail_arg(g, line, p, n, idx, dst, src) i64 {
 // Drop one level of pointer/array to get the element type. Returns 0 when it cannot be derived.
 fn tc_elem_type(c) {
     if (c == 0) { return 0; }
-    if (c == C_CSTR || c == C_CBYTES) { return 5; }
+    if (c_out_handle(c)) { return c & (0 - 1 - C_SLOT_FLAG); }
+    if (c == C_CSTR || c == C_CBYTES || c == C_BYTES_MUT) { return 5; }
+    if (c == C_CSTRS) { return C_CSTR; }
     if (tc_is_string(c)) { return 5; }   // str[i] is u8
     let k = c & 15;
     if (tc_is_arr(c)) {
@@ -654,9 +669,11 @@ fn expr_type(g, e) {
         let ta = expr_type(g, n_kid(e, 0));
         let tb = expr_type(g, n_kid(e, 1));
         if (c_abi(GH(g)) && (c_handle(ta) || c_handle(tb))) {
-            if ((op == 1 || op == 2) && (ta == C_CSTR || ta == C_CBYTES || tb == C_CSTR || tb == C_CBYTES)) {
+            if ((op == 1 || op == 2) && (ta == C_CSTR || ta == C_CBYTES || ta == C_BYTES_MUT ||
+                                          tb == C_CSTR || tb == C_CBYTES || tb == C_BYTES_MUT)) {
                 if (ta == C_CSTR) { return ta; }
                 if (ta == C_CBYTES) { return ta; }
+                if (ta == C_BYTES_MUT) { return ta; }
                 return tb;
             }
             return 4;
@@ -1326,9 +1343,11 @@ fn c_return_float(g, e, rt, line) {
         g_fail(g, line, "C float result requires an unsafe same-type C tail call");
     }
     let n = get64(sig + 24);
+    c_check_out_alias(g, e, f);
     let args = gen_args_fn(g, e, f, n, -1);
     let dst = new_tmp(g);
     emit_call(g, dst, get64(sig + 32), args, n);
+    c_sync_out_args(g, e, f, args);
     return emit_ret(g, vnew(g, 1, dst));
 }
 fn c_return_import(g, e, line) {
@@ -1349,9 +1368,11 @@ fn c_return_import(g, e, line) {
     }
     let origin = vnew(g, get64(b + 16), get64(b + 24));
     let n = get64(sig + 24);
+    c_check_out_alias(g, e, f);
     let args = gen_args_fn(g, e, f, n, -1);
     let out = new_tmp(g);
     emit_call(g, out, get64(sig + 32), args, n);
+    c_sync_out_args(g, e, f, args);
     let eq = new_tmp(g);
     emit_binop(g, eq, 15, vnew(g, 1, out), origin);
     let same = new_lab(g);
@@ -1379,6 +1400,85 @@ fn c_named_binding(g, e) {
     if (n_kind(e) != 15) { return 0; }
     return find_var(g, n_name(e), n_namelen(e));
 }
+// Address-of argument for a C call: &name where name is a writable local
+// scalar/handle. The value is staged in a call-scoped frame slot; the C call
+// only borrows it and writeback happens immediately after the call returns.
+fn c_addr_binding(g, e) {
+    if (n_kind(e) != 17 || n_kids(e) != 1 ||
+        !name_is(n_name(e), n_namelen(e), "&", 1)) { return 0; }
+    let id = n_kid(e, 0);
+    if (!id || n_kind(id) != 15) { return 0; }
+    return find_var(g, n_name(id), n_namelen(id));
+}
+fn c_stage_value(g, b, width) {
+    let t = new_tmp(g);
+    emit_alloca(g, t, width);
+    let base = vnew(g, 1, t);
+    emit_store(g, base, 0, vnew(g, get64(b + 16), get64(b + 24)), width);
+    return base;
+}
+fn c_writeback_param(pt) {
+    return c_ptr(pt) || c_out_handle(pt);
+}
+fn c_alias_prev(g, e, fnode, a, b) {
+    var q = n_child(e);
+    var qp = n_child(fnode);
+    while (q != 0 && q != a && qp != 0) {
+        if (c_writeback_param(n_extra(qp)) && c_addr_binding(g, q) == b) {
+            let id = n_kid(a, 0);
+            g_fail_name(g, n_line(a), "C call cannot pass the address of ",
+                n_name(id), n_namelen(id), " more than once");
+        }
+        q = n_sib(q);
+        qp = n_sib(qp);
+    }
+    return 0;
+}
+fn c_check_out_alias(g, e, fnode) {
+    if (!fnode || (n_kind(fnode) != AST_C_IMPORT && n_kind(fnode) != AST_C_EXPORT)) { return 0; }
+    var a = n_child(e);
+    var pn = n_child(fnode);
+    while (a != 0 && pn != 0) {
+        if (c_writeback_param(n_extra(pn))) {
+            let b = c_addr_binding(g, a);
+            if (b != 0 && get64(b + 32) > 0) {
+                c_alias_prev(g, e, fnode, a, b);
+            }
+        }
+        a = n_sib(a);
+        pn = n_sib(pn);
+    }
+    return 0;
+}
+fn c_sync_target(g, pt, argv, i, b) {
+    let bt = get64(b + 40);
+    if (c_ptr(pt) && c_int(bt) && (pt & 15) == bt && get64(b + 32) > 0) {
+        let v = get64(argv + i * 8);
+        let val = typed_load(g, bt, v, 0, sizeof_base(bt));
+        emit_copy(g, get64(b + 24), val);
+    } else if (c_out_handle(pt) &&
+               bt == (pt & (0 - 1 - C_SLOT_FLAG)) && c_handle(bt) &&
+               get64(b + 32) > 0) {
+        let v = get64(argv + i * 8);
+        let val = typed_load(g, bt, v, 0, 8);
+        emit_copy(g, get64(b + 24), val);
+    }
+    return 0;
+}
+fn c_sync_out_args(g, e, fnode, argv) {
+    if (!fnode || (n_kind(fnode) != AST_C_IMPORT && n_kind(fnode) != AST_C_EXPORT)) { return 0; }
+    var a = n_child(e);
+    var pn = n_child(fnode);
+    var i = 0;
+    while (a != 0 && pn != 0) {
+        let b = c_addr_binding(g, a);
+        if (b != 0) { c_sync_target(g, n_extra(pn), argv, i, b); }
+        i = i + 1;
+        a = n_sib(a);
+        pn = n_sib(pn);
+    }
+    return 0;
+}
 fn c_pointer_arg(g, a, pt) {
     let line = n_line(a);
     if (!get64(g + 232)) { g_fail(g, line, "C borrowed pointer calls require unsafe"); }
@@ -1392,8 +1492,36 @@ fn c_pointer_arg(g, a, pt) {
         if (b && get64(b + 48) == C_BORROW_ARRAY && expr_type(g, a) == pt) {
             return gen_ptr(g, a, line);
         }
+    } else if (n_kind(a) == 17) {
+        let b = c_addr_binding(g, a);
+        if (b != 0 && get64(b + 32) > 0) {
+            let bt = get64(b + 40);
+            if (c_int(bt) && pt == ((1 << 4) | bt)) {
+                return c_stage_value(g, b, sizeof_base(bt));
+            }
+            if (tc_arr_len(bt) != 0 && c_int(tc_elem_type(bt)) &&
+                pt == ((1 << 4) | tc_elem_type(bt))) {
+                return gen_ptr(g, a, line);
+            }
+        }
     }
     g_fail(g, line, "C pointer requires an original same-type parameter or ptr of an initialized fixed array");
+    return 0;
+}
+fn c_out_handle_arg(g, a, pt, line) {
+    if (!get64(g + 232)) { g_fail(g, line, "C out handle calls require unsafe"); }
+    if (is_null_lit(a)) { return vnew(g, 0, 0); }
+    let inner = pt & (0 - 1 - C_SLOT_FLAG);
+    if (n_kind(a) == 15) {
+        let b = c_named_binding(g, a);
+        if (b && get64(b + 40) == pt) { return vnew(g, get64(b + 16), get64(b + 24)); }
+    } else if (n_kind(a) == 17) {
+        let b = c_addr_binding(g, a);
+        if (b != 0 && get64(b + 32) > 0 && get64(b + 40) == inner && c_handle(inner)) {
+            return c_stage_value(g, b, 8);
+        }
+    }
+    g_fail(g, line, "C out handle argument requires & of a writable local handle, 0, or an original same-type out parameter");
     return 0;
 }
 // Borrowed C pointers can only be compared directly to null.
@@ -1432,7 +1560,7 @@ fn c_str_arg(g, a, line) {
 fn c_bytes_arg(g, a, line) {
     if (is_null_lit(a)) { return vnew(g, 0, 0); }
     let at = expr_type(g, a);
-    if (at == STR_TYPE || c_cstr(at) || c_cbytes(at)) { return gen_expr(g, a); }
+    if (at == STR_TYPE || c_cstr(at) || c_cbytes(at) || c_bytes_mut(at)) { return gen_expr(g, a); }
     if (at == 21) { return c_pointer_arg(g, a, 21); }
     if (tc_is_slice(at) && tc_elem_type(at) == 5) {
         let pr = gen_slice_operand(g, a, line, 1);
@@ -1443,6 +1571,85 @@ fn c_bytes_arg(g, a, line) {
         return vp_a(pr);
     }
     g_fail(g, line, "C byte buffer argument requires []u8, [N]u8, str, cstr, cbytes or 0");
+    return 0;
+}
+// Mutable byte buffers are a call-scoped writable borrow; C must not retain
+// the pointer, and only writable views/arrays (or an original mut cbytes)
+// are accepted.
+fn c_mutable_bytes_arg(g, a, line) {
+    if (is_null_lit(a)) { return vnew(g, 0, 0); }
+    let at = expr_type(g, a);
+    if (c_bytes_mut(at)) { return gen_expr(g, a); }
+    if (tc_is_slice(at) && tc_elem_type(at) == 5) {
+        if (!tc_rw_view(at)) {
+            g_fail(g, line, "C mutable byte buffer argument requires writable []mut u8, writable [N]u8, mut cbytes or 0");
+        }
+        let pr = gen_slice_operand(g, a, line, 1);
+        return vp_a(pr);
+    }
+    if (tc_arr_len(at) != 0 && tc_elem_type(at) == 5) {
+        if (!place_writable(g, a)) {
+            g_fail(g, line, "C mutable byte buffer argument requires writable []mut u8, writable [N]u8, mut cbytes or 0");
+        }
+        let pr = gen_read_slice(g, a, line, 1);
+        return vp_a(pr);
+    }
+    if (at == 21 && n_kind(a) != 17) { return c_pointer_arg(g, a, 21); }
+    g_fail(g, line, "C mutable byte buffer argument requires writable []mut u8, writable [N]u8, mut cbytes or 0");
+    return 0;
+}
+// const char *const *: either a pointer array ([N]str/[]str), cstrs handle,
+// or the address of one local string pointer. Storage is only read by C.
+fn c_out_compare(g, e) {
+    let hta = expr_type(g, n_kid(e, 0));
+    let htb = expr_type(g, n_kid(e, 1));
+    let hop = op_of(n_name(e), n_namelen(e));
+    if (hop != 15 && hop != 16) {
+        g_fail(g, n_line(e), "C out pointer only supports null comparison");
+    }
+    let l = n_kid(e, 0);
+    let r = n_kid(e, 1);
+    var side = 0;
+    if (c_out_handle(hta) && is_null_lit(r)) { side = l; }
+    else if (c_out_handle(htb) && is_null_lit(l)) { side = r; }
+    if (side == 0) {
+        g_fail(g, n_line(e), "C out pointer can only be compared with 0");
+    }
+    let b = c_named_binding(g, side);
+    if (!b) {
+        g_fail(g, n_line(e), "C out pointer can only be compared with 0");
+    }
+    let t = new_tmp(g);
+    emit_binop(g, t, hop, vnew(g, get64(b + 16), get64(b + 24)), vnew(g, 0, 0));
+    return vnew(g, 1, t);
+}
+fn c_extra_arg(g, a, pt, line) {
+    if (c_bytes_mut(pt)) { return c_mutable_bytes_arg(g, a, line); }
+    if (c_cstrs(pt)) { return c_cstrs_arg(g, a, line); }
+    return c_out_handle_arg(g, a, pt, line);
+}
+fn c_cstrs_arg(g, a, line) {
+    if (is_null_lit(a)) { return vnew(g, 0, 0); }
+    if (n_kind(a) == 17) {
+        let b = c_addr_binding(g, a);
+        if (b != 0) {
+            let bt = get64(b + 40);
+            if (bt == STR_TYPE || c_cstr(bt)) {
+                return c_stage_value(g, b, 8);
+            }
+        }
+    }
+    let at = expr_type(g, a);
+    if (c_cstrs(at)) { return gen_expr(g, a); }
+    if (tc_is_slice(at) && (at & 15) == 15) {
+        let pr = gen_slice_operand(g, a, line, 8);
+        return vp_a(pr);
+    }
+    if (tc_arr_len(at) != 0 && tc_elem_type(at) == 15) {
+        let pr = gen_read_slice(g, a, line, 8);
+        return vp_a(pr);
+    }
+    g_fail(g, line, "C string pointer-array argument requires [N]str, []str, & of a local str/cstr, cstrs or 0");
     return 0;
 }
 fn c_fnaddr_type(g, e) {
@@ -2504,6 +2711,8 @@ fn gen_args_fn(g, e, fnode, nslots, slot) {
                 put64(base + i * 8, as_temp(g, c_str_arg(g, a, n_line(a))));
             } else if (foreign && c_cbytes(pt)) {
                 put64(base + i * 8, as_temp(g, c_bytes_arg(g, a, n_line(a))));
+            } else if (foreign && (c_bytes_mut(pt) || c_cstrs(pt) || c_out_handle(pt))) {
+                put64(base + i * 8, as_temp(g, c_extra_arg(g, a, pt, n_line(a))));
             } else if (foreign && (c_opaque(pt) || c_fnptr(pt))) {
                 put64(base + i * 8, as_temp(g, c_handle_arg(g, a, pt, n_line(a))));
             } else if (foreign && c_ptr(pt)) {
@@ -2558,8 +2767,11 @@ fn gen_call_sret_at(g, e, line, slot) {
     }
     let fnode = get64(sig + 48);
     let nslots = get64(sig + 24);
+    c_check_out_alias(g, e, fnode);
     let argv = gen_args_fn(g, e, fnode, nslots, slot);
-    return emit_call(g, 0 - 1, get64(sig + 32), argv, nslots);
+    emit_call(g, 0 - 1, get64(sig + 32), argv, nslots);
+    c_sync_out_args(g, e, fnode, argv);
+    return 0;
 }
 fn gen_call_slice(g, e, line) {
     let sp = gen_call_sret(g, e, line, 16);
@@ -3741,6 +3953,7 @@ fn gen_call(g, e, want_dst) {
 		(n_kind(fnode) == AST_C_EXPORT || n_kind(fnode) == AST_C_IMPORT)) {
 		g_fail(g, line, "C borrowed results are only available through checked tail forwarding");
 	}
+	c_check_out_alias(g, e, fnode);
 	let argv = gen_args_fn(g, e, fnode, nslots, -1);
 	var dst = 0 - 1;
 	if (want_dst != 0) {
@@ -3748,6 +3961,7 @@ fn gen_call(g, e, want_dst) {
 		dst = new_tmp(g);
 	}
 	emit_call(g, dst, get64(sig + 32), argv, nslots);
+	c_sync_out_args(g, e, fnode, argv);
 	if (want_dst != 0) {
 		let v = vnew(g, 1, dst);
 		if (n_kind(fnode) == AST_C_IMPORT) { return narrow_int(g, rt, v); }
@@ -3931,7 +4145,8 @@ fn checked_index_width(g, c, line) {
 fn index_width(g, e) {
     let b = lookup(g, n_name(e), n_namelen(e), n_line(e));
     let c = get64(b + 40);
-    if (tc_addr_like(c) == 0 && !c_cstr(c) && !c_cbytes(c)) {
+    if (tc_addr_like(c) == 0 && !c_cstr(c) && !c_cbytes(c) && !c_bytes_mut(c) &&
+        !c_cstrs(c) && !c_out_handle(c)) {
         g_fail_name(g, n_line(e), "", n_name(e), n_namelen(e),
                     " Not a pointer or array, cannot use [i] (write a type annotation first, e.g. buf: *u8)");
     }
@@ -3944,6 +4159,12 @@ fn gen_index_addr_var(g, b, idxnode, w, line) {
     if (c_borrow_param(b)) {
         if (!is_null_lit(idxnode)) {
             g_fail(g, line, "C borrowed pointer only supports the literal subscript [0]");
+        }
+        return base;
+    }
+    if (c_out_handle(c)) {
+        if (!is_null_lit(idxnode)) {
+            g_fail(g, line, "C out pointer only supports the literal subscript [0]");
         }
         return base;
     }
@@ -3991,7 +4212,8 @@ fn index_width_e(g, e) {
         let n = n_namelen(base);
         if (!find_var(g, p, n) && !gv_find(g, p, n)) { undefined_var(g, base); }
     }
-    if (tc_addr_like(c) == 0 && !c_cstr(c) && !c_cbytes(c)) {
+    if (tc_addr_like(c) == 0 && !c_cstr(c) && !c_cbytes(c) && !c_bytes_mut(c) &&
+        !c_cstrs(c) && !c_out_handle(c)) {
         g_fail(g, n_line(e), "Subscript base address is not a pointer/array (write a type annotation first)");
     }
     return checked_index_width(g, c, n_line(e));
@@ -4023,7 +4245,8 @@ fn gen_index_addr_e(g, e, w) {
         return vnew(g, 1, a);
     }
     let b = c_named_binding(g, n_kid(e, 0));
-    if (c_borrow_param(b) || (b != 0 && tc_arr_len(get64(b + 40)) != 0)) {
+    if (c_borrow_param(b) || (b != 0 &&
+        (tc_arr_len(get64(b + 40)) != 0 || c_out_handle(get64(b + 40))))) {
         return gen_index_addr_var(g, b, n_kid(e, 1), w, n_line(e));
     }
     let base = gen_expr(g, n_kid(e, 0));
@@ -4147,6 +4370,9 @@ fn gen_expr(g, e) {
 			if (c_borrow_param(b)) {
 				g_fail(g, n_line(e), "C borrowed pointer cannot escape its original binding");
 			}
+			if (c_out_handle(get64(b + 40))) {
+				g_fail(g, n_line(e), "C out pointer cannot escape its caller slot; use p[0] or forward it directly");
+			}
 			if (is_enum(get64(b + 40))) { g_fail(g, n_line(e), "enum is not a scalar; use match"); }
 			if (is_record(get64(b + 40))) { g_fail(g, n_line(e), "record is not a scalar; use a field"); }
 			if (tc_arr_len(get64(b + 40)) != 0) {
@@ -4205,6 +4431,9 @@ fn gen_expr(g, e) {
 		if (c_abi(GH(g))) {
 			let hta = expr_type(g, n_kid(e, 0));
 			let htb = expr_type(g, n_kid(e, 1));
+			if (c_out_handle(hta) || c_out_handle(htb)) {
+				return c_out_compare(g, e);
+			}
 			if (c_handle(hta) || c_handle(htb)) {
 				let hop = op_of(n_name(e), n_namelen(e));
 				if (hop == 15 || hop == 16) {
@@ -4215,9 +4444,11 @@ fn gen_expr(g, e) {
 					else if (is_null_lit(r) && c_handle(hta)) { ok = 1; }
 					else if (c_handle(hta) && c_handle(htb) && hta == htb) { ok = 1; }
 					if (!ok) { g_fail(g, n_line(e), "C handle comparison requires the same handle type or 0"); }
-				} else if ((hop == 1 || hop == 2) && (hta == C_CSTR || hta == C_CBYTES || htb == C_CSTR || htb == C_CBYTES)) {
+				} else if ((hop == 1 || hop == 2) &&
+					(hta == C_CSTR || hta == C_CBYTES || hta == C_BYTES_MUT ||
+					 htb == C_CSTR || htb == C_CBYTES || htb == C_BYTES_MUT)) {
 					var other = hta;
-					if (hta == C_CSTR || hta == C_CBYTES) { other = htb; }
+					if (hta == C_CSTR || hta == C_CBYTES || hta == C_BYTES_MUT) { other = htb; }
 					else if (hop == 2) { g_fail(g, n_line(e), "C byte pointer subtraction requires the pointer on the left"); }
 					if (!c_int(other) || other == 9) { g_fail(g, n_line(e), "C byte pointer arithmetic requires an integer offset"); }
 					require_unsafe(g, n_line(e), "C pointer arithmetic");
@@ -5253,7 +5484,7 @@ fn gen_index_store(g, lhs, rhs, line) {
         }
         et = tc_elem_type(ty);
     }
-    tc_reject_str_store(g, line, ty);
+    tc_reject_readonly_store(g, line, ty);
     tc_check_store(g, line, et, rhs);
     if (direct) {
         w = index_width(g, lhs);
@@ -5365,7 +5596,7 @@ fn comp_dest_type(g, lhs, line) i64 {
                 g_fail(g, line, "cannot write to read-only array or view");
             }
         }
-        tc_reject_str_store(g, line, bt);
+        tc_reject_readonly_store(g, line, bt);
         ty = tc_elem_type(bt);
         if (ty < 1 || ty > 8) { comp_dest_fail(g, line, ty); }
         return ty;
@@ -5878,6 +6109,9 @@ fn c_check_decl(g, f) {
     if (!c_int(rt) && rt != C_VOID && !c_float(rt) && !c_ptr(rt) && !c_handle(rt) && rt != 15) {
         g_fail(g, n_line(f), "C ABI requires an explicit fixed-width integer or void result");
     }
+    if (c_out_handle(rt) || c_bytes_mut(rt) || c_cstrs(rt)) {
+        g_fail(g, n_line(f), "C ABI cannot return an out slot, cstrs or mut cbytes result");
+    }
     if (n_kind(f) == AST_C_IMPORT && rt == 15) {
         g_fail(g, n_line(f), "C import string result requires cstr");
     }
@@ -5887,7 +6121,7 @@ fn c_check_decl(g, f) {
     var param = n_child(f);
     while (param != 0) {
         let pt = n_extra(param);
-        if (!c_int(pt) && !c_ptr(pt) && !c_float(pt) && !c_handle(pt) && pt != 15) {
+        if (!c_int(pt) && !c_ptr(pt) && !c_float(pt) && !c_handle(pt) && !c_out_handle(pt) && pt != 15) {
             g_fail(g, n_line(param), "C ABI requires explicit fixed-width integer or borrowed pointer parameters");
         }
         param = n_sib(param);
@@ -5961,6 +6195,30 @@ fn resolve_methods(g, n) {
     }
     return 0;
 }
+fn c_same_decl(a, b) {
+    if (!a || !b) { return 0; }
+    if (fn_ret(a) != fn_ret(b) || n_kids(a) != n_kids(b)) { return 0; }
+    var pa = n_child(a);
+    var pb = n_child(b);
+    while (pa != 0 && pb != 0) {
+        if (n_extra(pa) != n_extra(pb)) { return 0; }
+        pa = n_sib(pa);
+        pb = n_sib(pb);
+    }
+    return pa == 0 && pb == 0;
+}
+fn c_same_import(a, b) {
+    return n_kind(a) == AST_C_IMPORT && n_kind(b) == AST_C_IMPORT && c_same_decl(a, b);
+}
+fn c_export_with_name(prog, name, len) {
+    var f = n_child(prog);
+    while (f != 0) {
+        if (n_kind(f) == AST_C_EXPORT && n_namelen(f) == len &&
+            zcr_strncmp(n_name(f), name, len) == 0) { return f; }
+        f = n_sib(f);
+    }
+    return 0;
+}
 fn gen_program(g, prog) {
     var signatures = 0;
     var decl = n_child(prog);
@@ -6011,8 +6269,33 @@ fn gen_program(g, prog) {
             }
             borrow_check_decl(g, f);
             safe_check_params(g, f);
-            sig_add(g, f);
-            if (kind == AST_C_IMPORT || kind == AST_C_EXPORT) { c_check_decl(g, f); }
+            var duplicate_import = 0;
+            if (kind == AST_C_IMPORT) {
+                let slot = sig_index(g, n_name(f), n_namelen(f));
+                if (get64(slot) != 0) {
+                    let olddecl = get64(get64(slot) + 48);
+                    if (c_same_decl(olddecl, f)) {
+                        duplicate_import = 1;
+                    } else if (n_kind(olddecl) == AST_C_IMPORT || n_kind(olddecl) == AST_C_EXPORT) {
+                        g_fail_name(g, n_line(f), "conflicting C declaration for ",
+                            n_name(f), n_namelen(f), "");
+                    }
+                } else {
+                    let export_decl = c_export_with_name(prog, n_name(f), n_namelen(f));
+                    if (export_decl != 0) {
+                        if (c_same_decl(export_decl, f)) {
+                            duplicate_import = 1;
+                        } else {
+                            g_fail_name(g, n_line(f), "conflicting C declaration for ",
+                                n_name(f), n_namelen(f), "");
+                        }
+                    }
+                }
+            }
+            if (duplicate_import == 0) {
+                sig_add(g, f);
+                if (kind == AST_C_IMPORT || kind == AST_C_EXPORT) { c_check_decl(g, f); }
+            }
         }
         f = n_sib(f);
     }

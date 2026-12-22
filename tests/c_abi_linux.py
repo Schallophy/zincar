@@ -312,7 +312,8 @@ def float_errors(work):
 
 def module_flags(source_dir):
     source_dir = str(source_dir).rstrip("/") + "/"
-    return [arg for name in ("left.zcr", "right.zcr", "leaf.zcr")
+    return [arg for name in ("left.zcr", "right.zcr", "leaf.zcr",
+                             "ffi_shared.zcr", "ffi_peer.zcr")
             for arg in ("--module-source", source_dir + name)]
 
 
@@ -449,6 +450,172 @@ def ffi_smoke_linked(work, backend, opt):
         run(work, [exe])
     print("C opaque handles, strings/buffers, callbacks and function-pointer calls:",
           backend, "opt" if opt else "plain", "PASS")
+
+
+def ffi_out_emit(work, backend, opt):
+    flags = ["--opt"] if opt else []
+    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "ffi_out.zcr", "--safe",
+                         "--backend=" + backend, *flags])
+    if backend == "llvm":
+        for want in (b'@"c_out_i32"', b'@"c_fill"', b'@"c_err_try"',
+                     b'@"c_out_fp"', b'@"c_sources"', b'define i32 @"z_make_err"',
+                     b'define i64 @"z_out_i32"', b'define i64 @"z_sources_one"',
+                     b'inttoptr i64', b'ptrtoint ptr'):
+            assert want in emitted, want
+    else:
+        for want in (b".extern c_out_i32", b".extern c_fill", b".extern c_err_try",
+                     b".extern c_sources", b".globl z_make_err", b".globl z_out_i32"):
+            assert want in emitted, want
+    return emitted
+
+
+def ffi_out_linked(work, backend, opt):
+    emitted = ffi_out_emit(work, backend, opt)
+    path = work / ("ffi_out.s" if backend == "native" else "ffi_out.ll")
+    obj = work / "ffi_out.o"
+    path.write_bytes(emitted)
+    if backend == "native":
+        run(work, ["as", "--64", path, "-o", obj])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", obj])
+    for cc in (CC, CLANG):
+        exe = work / ("ffi_out-" + backend + ("-opt" if opt else "-plain") +
+                      ("-clang" if cc == CLANG else "-cc"))
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   SRC / "ffi_out.c", obj, "-o", exe])
+        run(work, [exe])
+    print("C writable addresses, mutable buffers, out handles and cstrs:",
+          backend, "opt" if opt else "plain", "PASS")
+
+
+def ffi_out_errors(work):
+    f = work / "bad-ffi-out.zcr"
+    imp = 'extern "C" unsafe fn c_set(p: *i32) void; '
+    cases = [
+        ('extern "C" fn c_fill(p: mut cbytes, n: i64) void; export "C" fn z() i64 { return 0; }',
+         b"C mutable byte buffer declaration requires unsafe fn"),
+        ('export "C" fn z(p: mut cbytes, n: i64) i64 { return 0; }',
+         b"C mutable byte buffer declaration requires unsafe fn"),
+        ('extern "C" fn c_w(p: cstrs) void; export "C" fn z(p: cstrs) i64 { return 0; }',
+         b"C string/byte pointer export parameter requires unsafe fn"),
+        ('extern "C" unsafe fn c_out(p: out i32) void; export "C" fn z() i64 { return 0; }',
+         b"C out parameter requires a C handle type"),
+        ('extern "C" fn c_out(p: out cstr) void; export "C" fn z() i64 { return 0; }',
+         b"C out parameter declaration requires unsafe fn"),
+        ('export "C" fn z(p: out cstr) i64 { return 0; }',
+         b"C out parameter declaration requires unsafe fn"),
+        ('extern "C" unsafe fn c_out(p: out *u32) void; export "C" fn z() i64 { return 0; }',
+         b"C out parameter requires a C handle type"),
+        (imp + 'export "C" fn z() i64 { let x: i32 = 1; unsafe { c_set(&x); } return x; }',
+         b"C pointer requires an original same-type parameter"),
+        (imp + 'export "C" fn z(x: i32) i64 { unsafe { c_set(&x); } return x; }',
+         b"C pointer requires an original same-type parameter"),
+        (imp + 'export "C" fn z() i64 { var x: u32 = 1; unsafe { c_set(&x); } return 0; }',
+         b"C pointer requires an original same-type parameter"),
+        (imp + 'extern "C" unsafe fn c_two(a: *i32, b: *i32) void; '
+         'export "C" fn z() i64 { var x: i32 = 1; unsafe { c_two(&x, &x); } return x; }',
+         b"C call cannot pass the address of x more than once"),
+        (imp + 'export "C" fn z() i64 { var x: i32 = 1; let p = &x; unsafe { c_set(p); } return x; }',
+         b"address-of requires a C ABI function declaration"),
+        ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
+         'export "C" fn z() i64 { let a: [4]u8 = [0, 0, 0, 0]; unsafe { c_fill(a, 4); } return 0; }',
+         b"C mutable byte buffer argument requires writable"),
+        ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
+         'export "C" fn z() i64 { let a: [2]u8 = [1, 2]; let v: []u8 = a; '
+         'unsafe { c_fill(v, len(v)); } return 0; }',
+         b"C mutable byte buffer argument requires writable"),
+        ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
+         'export "C" fn z() i64 { unsafe { c_fill("hi", 2); } return 0; }',
+         b"C mutable byte buffer argument requires writable"),
+        ('extern "C" unsafe fn c_fill(p: mut cbytes, n: i64) void; '
+         'export "C" unsafe fn z(p: cbytes, n: i64) void { c_fill(p, n); }',
+         b"C mutable byte buffer argument requires writable"),
+        ('export "C" unsafe fn z(p: cbytes) void { p[0] = 1; }',
+         b"cannot write through read-only C pointer"),
+        ('export "C" unsafe fn z(p: cstrs) void { p[0] = 0; }',
+         b"cannot write through read-only C pointer"),
+        ('extern "C" opaque H; extern "C" unsafe fn c_make(p: out H) void; '
+         'export "C" fn z() i64 { var h: H = 0; unsafe { c_make(h); } return 0; }',
+         b"C out handle argument requires"),
+        ('extern "C" opaque H; extern "C" unsafe fn c_make(p: out H) void; '
+         'export "C" fn z() i64 { let h: H = 0; unsafe { c_make(&h); } return 0; }',
+         b"C out handle argument requires"),
+        ('extern "C" opaque H; extern "C" unsafe fn c_make(p: out H, q: out H) void; '
+         'export "C" fn z() i64 { var h: H = 0; unsafe { c_make(&h, &h); } return 0; }',
+         b"C call cannot pass the address of h more than once"),
+        ('extern "C" opaque H; export "C" unsafe fn z(p: out H) i32 { '
+         'if (p == 1) { return 1; } if (p[1] == 0) { return 2; } let q = p; return 0; }',
+         b"C out pointer can only be compared with 0"),
+        ('extern "C" opaque H; export "C" unsafe fn z(p: out H) i32 { '
+         'if (p[1] == 0) { return 2; } return 0; }',
+         b"C out pointer only supports the literal subscript [0]"),
+        ('extern "C" opaque H; export "C" unsafe fn z(p: out H) i32 { let q = p; return 0; }',
+         b"C out pointer cannot escape"),
+        ('extern "C" unsafe fn c_s(n: i64, p: cstrs) void; '
+         'export "C" fn z() i64 { unsafe { c_s(1, "hi"); } return 0; }',
+         b"C string pointer-array argument requires"),
+        ('extern "C" unsafe fn c_s(n: i64, p: cstrs) void; '
+         'export "C" fn z() i64 { var x: i64 = 0; unsafe { c_s(1, &x); } return 0; }',
+         b"C string pointer-array argument requires"),
+        ('export "C" unsafe fn z(p: cstrs) void { p[1] = 0; }',
+         b"cannot write through read-only C pointer"),
+    ]
+    for source, message in cases:
+        f.write_text(source)
+        for backend in ("native", "llvm"):
+            run(work, [DRIVER, "emit-c-abi", f, "--raw", "--backend=" + backend],
+                reject=True, message=message)
+    print("C mutable buffer, out pointer and cstrs misuse rejection: PASS")
+
+
+def ffi_modules_linked(work, backend, opt):
+    emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "ffi_entry.zcr",
+                         backend, opt, "--target=linux-x86_64")
+    for prefix in (b"mod.ffi_shared.c_mod_add", b"mod.ffi_peer.c_mod_add",
+                   b"mod.ffi_shared.module_callback"):
+        assert prefix not in emitted, prefix
+    src = work / ("ffi_modules.s" if backend == "native" else "ffi_modules.ll")
+    obj = work / "ffi_modules.o"
+    src.write_bytes(emitted)
+    if backend == "native":
+        run(work, ["as", "--64", src, "-o", obj])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", src, "-o", obj])
+    names = run(work, ["nm", "-g", obj]).decode().splitlines()
+    defined = {line.split()[-1] for line in names if line.split()[-2] != "U"}
+    missing = {line.split()[-1] for line in names if line.split()[-2] == "U"}
+    assert defined == {"module_callback", "modules_direct", "modules_forward",
+                       "modules_invoke", "modules_value"}, names
+    assert missing == {"c_mod_add", "c_mod_invoke", "c_mod_register"}, names
+    for cc in (CC, CLANG):
+        exe = work / ("ffi_modules-" + backend + ("-opt" if opt else "-plain") +
+                      ("-clang" if cc == CLANG else "-cc"))
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   MODULES / "ffi_modules.c", obj, "-o", exe])
+        run(work, [exe])
+    print("Named module C ABI imports, exact exports, callbacks and duplicate declarations:",
+          backend, "opt" if opt else "plain", "PASS")
+
+
+def ffi_module_errors(work):
+    d = work / "module-conflict"
+    d.mkdir()
+    (d / "a.zcr").write_text(
+        'module a;\nextern "C" fn c_conflict(x: i64) i64;\n'
+        'pub fn fa(x: i64) i64 { unsafe { return c_conflict(x); } }\n')
+    (d / "b.zcr").write_text(
+        'module b;\nextern "C" fn c_conflict(x: i32) i64;\n'
+        'pub fn fb(x: i32) i64 { unsafe { return c_conflict(x); } }\n')
+    (d / "main.zcr").write_text(
+        'use a\nuse b\nexport "C" fn entry(x: i64) i64 { return a::fa(x) + b::fb(1); }\n')
+    flags = []
+    for name in ("a.zcr", "b.zcr"):
+        flags += ["--module-source", str(d / name)]
+    for backend in ("native", "llvm"):
+        run(work, [DRIVER, "emit-c-abi", d / "main.zcr", "--safe",
+                   "--backend=" + backend, *flags],
+            reject=True, message=b"conflicting C declaration for c_conflict")
+    print("Named module conflicting C declarations: PASS")
 
 
 def ffi_errors(work):
@@ -660,6 +827,8 @@ if __name__ == "__main__":
         if args.emit_only:
             pointer_emit(work, "native", False)
             pointer_emit(work, "llvm", False)
+            ffi_out_emit(work, "native", False)
+            ffi_out_emit(work, "llvm", False)
             float_bridge(work, False, True)
             for backend in ("native", "llvm"):
                 emitted = run(work, [DRIVER, "emit-c-abi", SRC / "ffi_smoke.zcr", "--safe",
@@ -669,6 +838,9 @@ if __name__ == "__main__":
                 emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "named.zcr",
                                      backend, False, "--target=linux-x86_64")
                 assert b"mod.left.value" in emitted and b"mod.right.value" in emitted, backend
+                emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "ffi_entry.zcr",
+                                     backend, False, "--target=linux-x86_64")
+                assert b"mod.ffi_shared.c_mod_add" not in emitted and b"c_mod_add" in emitted, backend
             gui_gpu_backend(work, True)
             raise SystemExit(0)
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
@@ -684,10 +856,14 @@ if __name__ == "__main__":
                 scalar_linked(work, backend, opt)
                 pointer_linked(work, backend, opt)
                 named_imports_linked(work, backend, opt)
+                ffi_modules_linked(work, backend, opt)
                 ffi_smoke_linked(work, backend, opt)
+                ffi_out_linked(work, backend, opt)
         errors(work)
         pointer_errors(work)
         ffi_errors(work)
+        ffi_out_errors(work)
+        ffi_module_errors(work)
         hosted_app_linked(work)
         gui_gpu_backend(work, False)
         float_bridge(work, False)
