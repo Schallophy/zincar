@@ -19,9 +19,21 @@ def main():
     with tempfile.TemporaryDirectory(prefix="build-tree-", dir=scratch) as directory:
         fixture = Path(directory)
         ignore = shutil.ignore_patterns("__pycache__")
+        historical = (root / "bootstrap.lock").exists()
         for name in SOURCE_DIRS:
-            shutil.copytree(root / name, fixture / name, ignore=ignore)
-        shutil.copy2(root / "bootstrap.lock", fixture / "bootstrap.lock")
+            if not historical and name in ("seed", "cc", "asm0"):
+                continue
+            if not historical and name == "bootstrap":
+                shutil.copytree(root / "bootstrap/native", fixture / "bootstrap/native")
+            else:
+                shutil.copytree(root / name, fixture / name, ignore=ignore)
+        if historical:
+            shutil.copy2(root / "bootstrap.lock", fixture / "bootstrap.lock")
+        else:
+            # The independent IR printer uses this frozen capacity oracle,
+            # not the retired seed compiler or production snapshots.
+            (fixture / "seed").mkdir()
+            shutil.copy2(root / "seed/limits.zcr", fixture / "seed/limits.zcr")
         return subprocess.run(
             [executable, tools, scratch, *suite_args], cwd=fixture
         ).returncode

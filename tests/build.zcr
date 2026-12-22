@@ -205,37 +205,6 @@ fn bz_find_empty(dir, pattern, env, buf, cap) i64 {
     return tst_len(r) == 0;
 }
 
-// Copy /tmp/<new basename> to out (NUL-terminated) for the first entry name in
-// after that is not in before.
-fn bz_new_line(before, bn, after, an, out) i64 {
-    var i = 0;
-    while (i < an) {
-        var e = i;
-        while (e < an && get8(after + e) != 10) { e = e + 1; }
-        let len = e - i;
-        if (len > 0) {
-            var found = 0;
-            var j = 0;
-            while (j < bn) {
-                var je = j;
-                while (je < bn && get8(before + je) != 10) { je = je + 1; }
-                if (je - j == len && tst_eq(before + j, je - j, after + i, len) != 0) {
-                    found = 1;
-                }
-                j = je + 1;
-            }
-            if (found == 0 && len < 507) {
-                zcr_memcpy(out, "/tmp/", 5);
-                zcr_memcpy(out + 5, after + i, len);
-                put8(out + 5 + len, 0);
-                return len + 5;
-            }
-        }
-        i = e + 1;
-    }
-    return 0;
-}
-
 fn bz_make_fake_tools(dir, env) i64 {
     let rc = sys_mkdir(dir, 511);
     if (rc != 0 && rc != 0 - 17) { return 1; }
@@ -366,24 +335,27 @@ fn main(hp, sp) i64 {
 
     tst_out("[1/8] Cold start: when .build/zincar1 is missing, one command produces an executable\n");
     sys_mkdir(".build", 511);
-    // Preload seed1 / seed-as from the test cache: the full Python -> seed chain is
-    // bootstrap's job, this suite proves the wrapper's own "from seed to zincar1/as".
-    let seed1src = alloc(1024);
-    tst_path(seed1src, tools, "seed1");
-    let seedassrc = alloc(1024);
-    tst_path(seedassrc, tools, "seed-as");
-    let seed1dst = alloc(1024);
-    var seedpos = tst_append(seed1dst, 0, ".build/seed1.");
-    seedpos = tst_append(seed1dst, seedpos, target);
-    put8(seed1dst + seedpos, 0);
-    let seedasdst = alloc(1024);
-    seedpos = tst_append(seedasdst, 0, ".build/seed-as.");
-    seedpos = tst_append(seedasdst, seedpos, target);
-    put8(seedasdst + seedpos, 0);
-    if (bz_copy_exe(seed1src, seed1dst, env, obuf, CAP - 1) != 0 ||
-        bz_copy_exe(seedassrc, seedasdst, env, obuf, CAP - 1) != 0) {
-        tst_bad(st, "cannot preload seed1 / seed-as");
-        return tst_summary(st, "build");
+    let historical = sys_access("bootstrap.lock", 0) == 0;
+    if (historical != 0) {
+        // Preload seed1 / seed-as from the test cache: the full Python -> seed chain is
+        // bootstrap's job, this suite proves the wrapper's own "from seed to zincar1/as".
+        let seed1src = alloc(1024);
+        tst_path(seed1src, tools, "seed1");
+        let seedassrc = alloc(1024);
+        tst_path(seedassrc, tools, "seed-as");
+        let seed1dst = alloc(1024);
+        var seedpos = tst_append(seed1dst, 0, ".build/seed1.");
+        seedpos = tst_append(seed1dst, seedpos, target);
+        put8(seed1dst + seedpos, 0);
+        let seedasdst = alloc(1024);
+        seedpos = tst_append(seedasdst, 0, ".build/seed-as.");
+        seedpos = tst_append(seedasdst, seedpos, target);
+        put8(seedasdst + seedpos, 0);
+        if (bz_copy_exe(seed1src, seed1dst, env, obuf, CAP - 1) != 0 ||
+            bz_copy_exe(seedassrc, seedasdst, env, obuf, CAP - 1) != 0) {
+            tst_bad(st, "cannot preload seed1 / seed-as");
+            return tst_summary(st, "build");
+        }
     }
 
     let h1 = alloc(1024);
@@ -436,7 +408,11 @@ fn main(hp, sp) i64 {
     var r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     var en = get64(stats);
     if (tst_code(r) == 0) {
-        tst_ok(st, "Cold build succeeded (seed reuses the test cache; Python -> seed is bootstrap's job)");
+        if (historical != 0) {
+            tst_ok(st, "Cold build succeeded (legacy seed reuses the test cache)");
+        } else {
+            tst_ok(st, "Cold build succeeded directly from the native source root");
+        }
     } else {
         bz_baddiag(st, "cold build failed", ebuf, en);
     }
@@ -522,6 +498,19 @@ fn main(hp, sp) i64 {
     put64(av + 8, "compiler/lex.zcr");
     put64(av + 16, 0);
     tst_run_quiet(av, env);
+    if (historical == 0) {
+        // The native receipt hashes source bytes, not modification times.
+        // Change actual bytes without changing the program's behavior.
+        let lex_n = tst_read("compiler/lex.zcr", obuf2, CAP - 2);
+        if (lex_n <= 0 || lex_n >= CAP - 2) {
+            tst_bad(st, "cannot read compiler source for content invalidation");
+        } else {
+            put8(obuf2 + lex_n, 10);
+            if (tst_write_n("compiler/lex.zcr", obuf2, lex_n + 1, env) != 0) {
+                tst_bad(st, "cannot edit compiler source for content invalidation");
+            }
+        }
+    }
     before = after;
     put64(av + 0, build);
     put64(av + 8, "examples/hello.zcr");
@@ -531,7 +520,7 @@ fn main(hp, sp) i64 {
     put64(av + 40, 0);
     r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     after = bz_mtime(py, mtimepy, c1, env);
-    if (after > before) {
+    if (tst_code(r) == 0 && after > before) {
         tst_ok(st, "Rebuilt zincar1 after modifying source");
     } else {
         tst_bad(st, "source is newer but zincar1 was not rebuilt");
@@ -798,12 +787,14 @@ fn main(hp, sp) i64 {
     put64(av + 8, "test");
     put64(av + 16, "ir");
     put64(av + 24, 0);
-    let ir_rc = tst_run_quiet(av, env);
+    let ir_result = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+    let ir_rc = tst_code(ir_result);
     let ir_after = bz_tmp_count("zcr-run-", env, obuf2, CAP - 1);
     if (ir_rc == 0) {
         tst_ok(st, "zincar test ir (run existing suite)");
     } else {
-        tst_bad(st, "zincar test ir failed");
+        bz_baddiag(st, "zincar test ir failed", ebuf, get64(stats));
+        tst_out(obuf);
     }
     if (ir_before >= 0 && ir_after == ir_before) {
         tst_ok(st, "zincar test ir leaves no new /tmp/zcr-run-* directory");
@@ -927,7 +918,8 @@ fn main(hp, sp) i64 {
     }
 
     // Kill a real runner mid-run; the next `zincar test` must sweep the stale dir.
-    let kill_before_n = bz_tmp_list(env, obuf2, CAP - 1);
+    // Launch the actual runner directly so its PID is known and no launcher
+    // bootstrap or unrelated scratch directory can race the observation.
     let test_child = zcr_fork();
     if (test_child == 0) {
         let dn = sys_open("/dev/null", 1);
@@ -936,44 +928,38 @@ fn main(hp, sp) i64 {
             sys_dup2(dn, 2);
             if (dn != 1 && dn != 2) { sys_close(dn); }
         }
-        let cav = alloc(6 * 8);
-        put64(cav + 0, build);
-        put64(cav + 8, "test");
-        put64(cav + 16, "ir");
-        put64(cav + 24, "-j");
-        put64(cav + 32, "1");
-        put64(cav + 40, 0);
-        sys_execve(build, cav, env);
+        let cav = alloc(9 * 8);
+        put64(cav + 0, ".build/runner");
+        put64(cav + 8, ".");
+        put64(cav + 16, tools);
+        put64(cav + 24, target);
+        put64(cav + 32, path);
+        put64(cav + 40, py);
+        put64(cav + 48, "1");
+        put64(cav + 56, "ir");
+        put64(cav + 64, 0);
+        sys_execve(".build/runner", cav, env);
         sys_exit(127);
     }
     let killed_path = alloc(512);
+    var kp = tst_append(killed_path, 0, "/tmp/zcr-run-");
+    kp = tst_append_dec(killed_path, kp, test_child);
+    put8(killed_path + kp, 0);
     var kill_found = 0;
     var polls = 0;
-    while (polls < 500 && kill_found == 0) {
-        let poll_n = bz_tmp_list(env, obuf, CAP - 1);
-        if (poll_n >= 0 &&
-            bz_new_line(obuf2, kill_before_n, obuf, poll_n, killed_path) > 0) {
-            kill_found = 1;
-        } else {
-            unsafe { sys_sleep_ms(10); }
-            polls = polls + 1;
+    while (test_child > 0 && polls < 5000 && kill_found == 0) {
+        if (sys_access(killed_path, 0) == 0) {
+            if (bz_kill(test_child, env) == 0) { kill_found = 1; }
+            break;
         }
+        unsafe { sys_sleep_ms(1); }
+        polls = polls + 1;
     }
-    var killed_pid = 0;
-    if (kill_found != 0) {
-        var kp = zcr_strlen("/tmp/zcr-run-");
-        while (get8(killed_path + kp) >= 48 && get8(killed_path + kp) <= 57) {
-            killed_pid = killed_pid * 10 + (get8(killed_path + kp) - 48);
-            kp = kp + 1;
-        }
-        if (killed_pid > 0) { bz_kill(killed_pid, env); }
-    } else {
-        bz_kill(test_child, env);
-    }
+    if (test_child > 0 && kill_found == 0) { bz_kill(test_child, env); }
     let wst = alloc(8);
     put64(wst, 0);
-    sys_wait4(test_child, wst, 0, 0);
-    if (kill_found != 0 && killed_pid > 0 && sys_access(killed_path, 0) == 0) {
+    if (test_child > 0) { sys_wait4(test_child, wst, 0, 0); }
+    if (kill_found != 0 && test_child > 0 && sys_access(killed_path, 0) == 0) {
         tst_ok(st, "killing a runner mid-run leaves its scratch directory stale");
     } else {
         tst_bad(st, "could not leave a stale runner scratch directory");
@@ -1057,51 +1043,98 @@ fn main(hp, sp) i64 {
     tst_rm(link_path);
     tst_rm(file_path);
 
-    // tests/bootstrap.zcr error exit removes its /tmp/zincar-bootstrap-<pid> dir.
-    let bootbin = alloc(1024);
-    tst_path(bootbin, scratch, "sc-bootstrap");
-    put64(av + 0, build);
-    put64(av + 8, "tests/bootstrap.zcr");
-    put64(av + 16, "--raw");
-    put64(av + 24, tflag);
-    put64(av + 32, "--stack=compiler");
-    put64(av + 40, "-o");
-    put64(av + 48, bootbin);
-    put64(av + 56, 0);
-    r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
-    if (tst_code(r) == 0) {
-        let boot_pid = zcr_fork();
-        if (boot_pid == 0) {
-            let dn = sys_open("/dev/null", 1);
-            if (dn >= 0) {
-                sys_dup2(dn, 1);
-                sys_dup2(dn, 2);
-                if (dn != 1 && dn != 2) { sys_close(dn); }
+    if (historical != 0) {
+        // tests/bootstrap.zcr error exit removes its /tmp/zincar-bootstrap-<pid> dir.
+        let bootbin = alloc(1024);
+        tst_path(bootbin, scratch, "sc-bootstrap");
+        put64(av + 0, build);
+        put64(av + 8, "tests/bootstrap.zcr");
+        put64(av + 16, "--raw");
+        put64(av + 24, tflag);
+        put64(av + 32, "--stack=compiler");
+        put64(av + 40, "-o");
+        put64(av + 48, bootbin);
+        put64(av + 56, 0);
+        r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+        if (tst_code(r) == 0) {
+            let boot_pid = zcr_fork();
+            if (boot_pid == 0) {
+                let dn = sys_open("/dev/null", 1);
+                if (dn >= 0) {
+                    sys_dup2(dn, 1);
+                    sys_dup2(dn, 2);
+                    if (dn != 1 && dn != 2) { sys_close(dn); }
+                }
+                let bav = alloc(6 * 8);
+                put64(bav + 0, bootbin);
+                put64(bav + 8, "/usr/bin/false");
+                put64(bav + 16, path);
+                put64(bav + 24, target);
+                put64(bav + 32, 0);
+                sys_execve(bootbin, bav, env);
+                sys_exit(127);
             }
-            let bav = alloc(6 * 8);
-            put64(bav + 0, bootbin);
-            put64(bav + 8, "/usr/bin/false");
-            put64(bav + 16, path);
-            put64(bav + 24, target);
-            put64(bav + 32, 0);
-            sys_execve(bootbin, bav, env);
-            sys_exit(127);
-        }
-        let bst = alloc(8);
-        put64(bst, 0);
-        sys_wait4(boot_pid, bst, 0, 0);
-        let bcode = zcr_wait_code(get64(bst));
-        let bscratch = alloc(256);
-        var bq = tst_append(bscratch, 0, "/tmp/zincar-bootstrap-");
-        bq = tst_append_dec(bscratch, bq, boot_pid);
-        put8(bscratch + bq, 0);
-        if (bcode == 1 && sys_access(bscratch, 0) != 0) {
-            tst_ok(st, "bootstrap error exit removes its scratch directory");
+            let bst = alloc(8);
+            put64(bst, 0);
+            sys_wait4(boot_pid, bst, 0, 0);
+            let bcode = zcr_wait_code(get64(bst));
+            let bscratch = alloc(256);
+            var bq = tst_append(bscratch, 0, "/tmp/zincar-bootstrap-");
+            bq = tst_append_dec(bscratch, bq, boot_pid);
+            put8(bscratch + bq, 0);
+            if (bcode == 1 && sys_access(bscratch, 0) != 0) {
+                tst_ok(st, "bootstrap error exit removes its scratch directory");
+            } else {
+                tst_bad(st, "bootstrap error exit left its scratch directory");
+            }
         } else {
-            tst_bad(st, "bootstrap error exit left its scratch directory");
+            tst_bad(st, "cannot build tests/bootstrap.zcr for scratch cleanup test");
         }
     } else {
-        tst_bad(st, "cannot build tests/bootstrap.zcr for scratch cleanup test");
+        // Exercise the actual native cold entry's error cleanup in a private
+        // TMPDIR. This source fixture is disposable; the original root is restored.
+        let native_tmp = alloc(1024);
+        tst_path(native_tmp, scratch, "native-cold-failure-tmp");
+        let hexfile = alloc(1024);
+        if (tst_eq(target, zcr_strlen(target), "linux-x86_64", 12) != 0) {
+            tst_cat(hexfile, "bootstrap/native/root/x86_64-linux/", "hex0.hex");
+        } else {
+            tst_cat(hexfile, "bootstrap/native/root/", target);
+            let q = tst_append(hexfile, zcr_strlen(hexfile), "/hex0.hex");
+            put8(hexfile + q, 0);
+        }
+        let original = alloc(CAP);
+        let original_n = tst_read(hexfile, original, CAP - 1);
+        if (original_n <= 0 || sys_mkdir(native_tmp, 448) != 0 ||
+            tst_write_str(hexfile, "invalid root image\n", env) != 0) {
+            tst_bad(st, "cannot prepare native bootstrap failure fixture");
+        } else {
+            let tenv = alloc(24);
+            let tbuf = alloc(2048);
+            tst_cat(tbuf, "TMPDIR=", native_tmp);
+            put64(tenv + 0, get64(env));
+            put64(tenv + 8, tbuf);
+            put64(tenv + 16, 0);
+            put64(av + 0, "/bin/sh");
+            put64(av + 8, "tools/bootstrap.sh");
+            put64(av + 16, "--cold");
+            put64(av + 24, 0);
+            r = bz_run(av, tenv, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
+            let restored = tst_write_n(hexfile, original, original_n, env);
+            let find_av = alloc(6 * 8);
+            put64(find_av + 0, "/usr/bin/find");
+            put64(find_av + 8, native_tmp);
+            put64(find_av + 16, "-mindepth");
+            put64(find_av + 24, "1");
+            put64(find_av + 32, 0);
+            let cleanup = tst_capture(find_av, env, obuf2, CAP - 1);
+            if (restored == 0 && tst_code(r) != 0 &&
+                tst_code(cleanup) == 0 && tst_len(cleanup) == 0) {
+                tst_ok(st, "native bootstrap error exit removes staging and restores root fixture");
+            } else {
+                tst_bad(st, "native bootstrap error exit left a staging directory or accepted invalid root");
+            }
+        }
     }
 
     tst_out("[8/8] LLVM backend driver (optional)\n");
