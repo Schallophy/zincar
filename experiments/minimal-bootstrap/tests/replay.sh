@@ -59,6 +59,7 @@ replay() (
     chmod 755 compile3
     native ./compile3 < self-set > compile4
     cmp compile2 compile3; cmp compile3 compile4
+    sh "$root/tests/pe_image0.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/pe-image"
     frame "$support" "$c1/asm_input.zcr" "$c1/compile1.zcr" "$c1/source_driver.zcr" > driver-set
     native ./compile2 < driver-set > self-driver
     chmod 755 self-driver
@@ -119,11 +120,15 @@ replay() (
 )
 replay first
 replay second
-for f in hex0 hex1 as0 as1 compile0 compile1 compile2 compile3 compile4 self-driver literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw compiler-a64.raw seed0.raw seed0-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
+for f in hex0 hex1 as0 as1 compile0 compile1 compile2 compile3 compile4 pe-image/writer1 pe-image/small.exe pe-image/large.exe self-driver literal.raw scalar.raw control.raw runtime.raw primitives.raw large_frame.raw compiler-a64.raw seed0.raw seed0-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
     cmp "$work/first/$f" "$work/second/$f"
 done
 if [ -n "${ZINCAR_BOOTSTRAP_A64_OUTPUT:-}" ]; then
     mkdir -p "$ZINCAR_BOOTSTRAP_A64_OUTPUT"
     cp "$work/first/literal.raw" "$work/first/scalar.raw" "$work/first/control.raw" "$work/first/runtime.raw" "$work/first/primitives.raw" "$work/first/large_frame.raw" "$work/first/compiler-a64.raw" "$ZINCAR_BOOTSTRAP_A64_OUTPUT/"
+fi
+if [ -n "${ZINCAR_BOOTSTRAP_WIN_OUTPUT:-}" ]; then
+    mkdir -p "$ZINCAR_BOOTSTRAP_WIN_OUTPUT"
+    cp "$work/first/pe-image/small.exe" "$work/first/pe-image/large.exe" "$ZINCAR_BOOTSTRAP_WIN_OUTPUT/"
 fi
 echo 'PASS: two independent cold replays, no historical source anchors'
