@@ -1,0 +1,91 @@
+#!/bin/sh
+# Transitional POSIX checkout-tool proof: no historical seed source or anchors.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d)
+cleanup() {
+    rc=$?
+    if [ "$rc" != 0 ]; then
+        for log in "$work/warm.log" "$work/recovered.log"; do
+            if [ -f "$log" ]; then cat "$log" >&2; fi
+        done
+    fi
+    rm -rf -- "$work"
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+case "$(uname -s):$(uname -m)" in
+    Linux:x86_64) target=linux-x86_64; suffix= ;;
+    Darwin:arm64) target=macos-aarch64; suffix=.aarch64 ;;
+    Darwin:x86_64) target=macos-x86_64; suffix=.macos ;;
+    *) echo 'Requires a native POSIX bootstrap host.' >&2; exit 2 ;;
+esac
+mkdir "$work/source"
+(cd "$root"; git archive HEAD) | tar -x -C "$work/source" \
+    --exclude='bootstrap/20*' --exclude=bootstrap.lock \
+    --exclude=seed --exclude=cc --exclude=asm0 --exclude=zincarc
+cd "$work/source"
+test ! -e bootstrap.lock && test ! -e seed && test ! -e cc && test ! -e asm0 && test ! -e zincarc
+test -d bootstrap/native
+test "$(find bootstrap -maxdepth 1 -type d -name '20*' | wc -l | tr -d ' ')" = 0
+python_command=${PYTHON:-python3}
+# Cold builds initiated from an unrelated project must resolve tool
+# sources relative to the checkout, while compiling the caller's file.
+mkdir "$work/project"
+printf '%s\n' 'fn main() i64 { return 42; }' > "$work/project/main.zcr"
+(cd "$work/project"; "$python_command" -I -B "$work/source/bin/zincar" build main.zcr --raw -o probe)
+rc=0; "$work/project/probe" || rc=$?
+test "$rc" = 42
+"$python_command" -I -B bin/zincar test -j 2 math
+test ! -e .build/anchor
+test -z "$(find .build -name 'seed1*' -o -name 'seed-as*')"
+grep -F 'native-source:' ".build/zincar1$suffix.origin"
+grep -F 'native-source:' ".build/zincar1.base$suffix.origin"
+grep -F 'native-source:' ".build/zincar-as$suffix.origin"
+.build/zincar1$suffix examples/fib.zcr --target="$target" > "$work/fib.cas"
+.build/zincar-as$suffix "$work/fib.cas" --target="$target" > "$work/fib"
+chmod 755 "$work/fib"
+rc=0; "$work/fib" || rc=$?
+test "$rc" = 55
+# Warm ordinary builds use the content-checked current checkout cache.
+cp ".build/native-checkout.$target.sha256" "$work/receipt"
+"$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/warm" > "$work/warm.log" 2>&1
+cmp "$work/receipt" ".build/native-checkout.$target.sha256"
+if grep -F 'Zincar native bootstrap' "$work/warm.log"; then
+    echo 'Warm build unexpectedly performed a cold bootstrap.' >&2
+    exit 1
+fi
+rc=0; "$work/warm" || rc=$?
+test "$rc" = 55
+# Source contents and exact membership are both cache inputs.
+cp -p examples/fib.zcr "$work/source-copy"
+printf '\n' >> examples/fib.zcr
+touch -r "$work/source-copy" examples/fib.zcr
+if sh tools/checkout-bootstrap-cache.sh check; then
+    echo 'Invalidated cache unexpectedly accepted.' >&2
+    exit 1
+fi
+cp -p "$work/source-copy" examples/fib.zcr
+cp examples/fib.zcr examples/checkout-cache-probe.zcr
+if sh tools/checkout-bootstrap-cache.sh check; then
+    echo 'Invalidated cache unexpectedly accepted.' >&2
+    exit 1
+fi
+rm examples/checkout-cache-probe.zcr
+sh tools/checkout-bootstrap-cache.sh check
+# An altered cached compiler must not be executed; the normal path rebuilds.
+printf 'invalidated' >> ".build/zincar1$suffix"
+if sh tools/checkout-bootstrap-cache.sh check; then
+    echo 'Invalidated cache unexpectedly accepted.' >&2
+    exit 1
+fi
+"$python_command" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/recovered" > "$work/recovered.log" 2>&1
+grep -F 'Zincar native bootstrap' "$work/recovered.log"
+sh tools/checkout-bootstrap-cache.sh check
+cmp "$work/warm" "$work/recovered"
+rc=0; "$work/recovered" || rc=$?
+test "$rc" = 55
+test ! -e .build/anchor
+test -z "$(find .build -name 'seed1*' -o -name 'seed-as*')"
+echo 'PASS: automatic checkout build, warm reuse and recovery without historical anchors'

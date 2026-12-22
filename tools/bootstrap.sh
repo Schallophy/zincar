@@ -6,14 +6,18 @@ export LC_ALL=C
 # verification or publication destinations.
 unset ZINCAR_NATIVE_EXPORT ZINCAR_NATIVE_INPUT_MANIFEST ZINCAR_BOOTSTRAP_A64_OUTPUT ZINCAR_BOOTSTRAP_INTEL_OUTPUT ZINCAR_BOOTSTRAP_WIN_OUTPUT
 usage() {
-    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY] [--verbose]' >&2
+    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST] [--verbose]' >&2
     exit 2
 }
 mode=${1:---cold}
 verbose=0
 case "$mode" in
-    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY] [--verbose]'; exit 0 ;;
+    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST] [--verbose]'; exit 0 ;;
     --cold|--audit) if [ "$#" -gt 0 ]; then shift; fi ;;
+    --verify-sources)
+        [ "$#" -eq 2 ] || usage
+        manifest="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
+        shift 2 ;;
     --toolchain)
         [ "$#" -ge 2 ] || usage
         dest="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
@@ -35,10 +39,7 @@ trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 start=$(date +%s)
 staged="$work/source"
-mkdir "$staged"
-printf 'Zincar native bootstrap (%s)\n' "$target"
-printf '%s\n' '  Checking and staging text sources...'
-(
+inventory() (
     cd "$root"
     # A fixed set of source directories, not a recursive checkout copy.
     # Refuse redirected input directories and symlinks; no installed tools,
@@ -55,8 +56,33 @@ printf '%s\n' '  Checking and staging text sources...'
     find compiler lib rt examples -type f \( -name '*.zcr' -o -name '*.modules' \) -print > "$work/inputs"
     find bootstrap/native -type f \( -name '*.zcr' -o -name '*.modules' -o -name '*.hex' -o -name '*.hex0' -o -name '*.hex1' -o -name '*.s' -o -name '*.as1' -o -name '*.sh' -o -name '*.ps1' -o -name '*.md' \) -print >> "$work/inputs"
     # Record both orchestrators as source inputs on every native host.
-    printf '%s\n' tools/bootstrap.sh tools/bootstrap.ps1 >> "$work/inputs"
+    for file in tools/bootstrap.sh tools/bootstrap.ps1; do
+        [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }
+        printf '%s\n' "$file" >> "$work/inputs"
+    done
     sort "$work/inputs" > "$work/sorted"
+)
+inventory
+if [ "$mode" = --verify-sources ]; then
+    [ -f "$manifest" ] && [ ! -L "$manifest" ] || exit 1
+    # Compare the inventory as well as every digest. Additions and removals
+    # must invalidate the cache, even when modification times are preserved.
+    cut -c 67- "$manifest" > "$work/recorded"
+    cmp -s "$work/sorted" "$work/recorded" || exit 1
+    (
+        cd "$root"
+        case "$target" in
+            linux-*) sha256sum -c --status --strict "$manifest" ;;
+            *) shasum -a 256 -c --status --strict "$manifest" ;;
+        esac
+    )
+    exit
+fi
+mkdir "$staged"
+printf 'Zincar native bootstrap (%s)\n' "$target"
+printf '%s\n' '  Checking and staging text sources...'
+(
+    cd "$root"
     while IFS= read -r file; do
         [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }
         mkdir -p "$staged/$(dirname -- "$file")"
