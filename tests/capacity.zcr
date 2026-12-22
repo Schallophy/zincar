@@ -92,9 +92,9 @@ fn ca_run(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
 }
 
 // Compile and assemble with the supplied tool pair. 0 = ok, 1 = failed.
-fn ca_build(seed1, seedas, tflag, src, cas, out, env, obuf, ocap, ebuf, ecap, stats) i64 {
+fn ca_build(compiler, assembler, tflag, src, cas, out, env, obuf, ocap, ebuf, ecap, stats) i64 {
     let av = alloc(5 * 8);
-    put64(av + 0, seed1);
+    put64(av + 0, compiler);
     put64(av + 8, src);
     put64(av + 16, tflag);
     put64(av + 24, "--stack=compiler");
@@ -102,7 +102,7 @@ fn ca_build(seed1, seedas, tflag, src, cas, out, env, obuf, ocap, ebuf, ecap, st
     var r = ca_run(av, env, obuf, ocap, ebuf, ecap, stats);
     if (tst_code(r) != 0) { return 1; }
     if (tst_write_n(cas, obuf, tst_len(r), env) != 0) { return 1; }
-    put64(av + 0, seedas);
+    put64(av + 0, assembler);
     put64(av + 8, cas);
     put64(av + 24, 0);
     r = ca_run(av, env, obuf, ocap, ebuf, ecap, stats);
@@ -151,10 +151,6 @@ fn main(hp, sp) i64 {
 
     let z1 = alloc(1024);
     tst_path(z1, tools, "zincar1");
-    let seed1 = alloc(1024);
-    tst_path(seed1, tools, "seed1");
-    let seedas = alloc(1024);
-    tst_path(seedas, tools, "seed-as");
     let tflag = alloc(256);
     tst_cat(tflag, "--target=", target);
 
@@ -200,7 +196,7 @@ fn main(hp, sp) i64 {
     let liveas = alloc(1024);
     tst_path(liveas, tools, "zincar-as");
     var ok = 1;
-    if (sys_access(z1, 0) != 0 || sys_access(seed1, 0) != 0 || sys_access(seedas, 0) != 0) { ok = 0; }
+    if (sys_access(z1, 0) != 0 || sys_access(liveas, 0) != 0) { ok = 0; }
     if (ok != 0) {
         if (ca_build(z1, liveas, tflag, "compiler/astdump.zcr", astcas, ast, env,
                      obuf, CAP - 1, ebuf, ER_CAP - 1, stats) != 0) { ok = 0; }
@@ -210,7 +206,7 @@ fn main(hp, sp) i64 {
                      obuf, CAP - 1, ebuf, ER_CAP - 1, stats) != 0) { ok = 0; }
     }
     if (ok != 0) {
-        tst_ok(st, "zincar1, zincar-ast and dumpast ready (Python compiles only the seed)");
+        tst_ok(st, "live compiler, assembler, zincar-ast and dumpast ready");
     } else {
         tst_bad(st, "zincar1 / zincar-ast / dumpast build failed");
         ca_diag(ebuf, get64(stats));

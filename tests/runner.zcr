@@ -526,6 +526,7 @@ fn main(hp, sp) i64 {
     }
 
     var skipped_trust = 0;
+    var legacy_build_selected = 0;
     i = 0;
     while (i < count) {
         var take = 1;
@@ -548,6 +549,7 @@ fn main(hp, sp) i64 {
             }
             take = named;
         }
+        if (take != 0 && eq_str(nbuf + i * 64, "build")) { legacy_build_selected = 1; }
         put64(selected + i * 8, take);
         i = i + 1;
     }
@@ -601,8 +603,14 @@ fn main(hp, sp) i64 {
     tst_path(xza, toolsdir, "zincar-as");
     let xbe = alloc(256);
     tst_path(xbe, toolsdir, "zincar-be");
-    if (copy_file(xs1, ts1, env) != 0 || copy_file(xsa, tsa, env) != 0 ||
-        copy_file(xz1, tz1, env) != 0 || copy_file(xza, tzas, env) != 0 ||
+    // Only the transitional checkout-build suite preloads the historical seed pair.
+    // The seed and trust suites each build their own historical inputs independently.
+    if (legacy_build_selected != 0 &&
+        (copy_file(xs1, ts1, env) != 0 || copy_file(xsa, tsa, env) != 0)) {
+        tst_out("runner: build suite requires the legacy seed pair\n");
+        return runner_finish(2, scratch, env, keep_scratch);
+    }
+    if (copy_file(xz1, tz1, env) != 0 || copy_file(xza, tzas, env) != 0 ||
         copy_file(xbe, tbe, env) != 0) {
         tst_out("runner: cannot copy the toolchain\n");
         return runner_finish(2, scratch, env, keep_scratch);
