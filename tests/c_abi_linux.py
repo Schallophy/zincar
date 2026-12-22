@@ -836,7 +836,9 @@ def gui_gpu_backend(work, emit_only):
                  b".extern glDrawArraysInstanced", b".extern glBufferSubData",
                  b".extern glTexImage2D", b".extern glReadPixels",
                  b".extern glVertexAttribDivisor",
-                 b".extern glfwSetWindowSize", b".extern zc_gl_shader_source",
+                 b".extern glfwSetWindowSize", b".extern glfwSetClipboardString",
+                 b".extern glfwGetClipboardString", b".extern glfwSetCursor",
+                 b".extern glfwCreateStandardCursor", b".extern zc_gl_shader_source",
                  b".extern zc_host_push_key", b".extern zc_host_push_move_px",
                  b".extern zc_host_next_event", b".extern getenv"):
         assert want in native, want
@@ -847,6 +849,8 @@ def gui_gpu_backend(work, emit_only):
                  b'@"glDrawArraysInstanced"', b'@"glBufferSubData"',
                  b'@"glTexImage2D"', b'@"glReadPixels"',
                  b'@"glVertexAttribDivisor"', b'@"glfwSetWindowSize"',
+                 b'@"glfwSetClipboardString"', b'@"glfwGetClipboardString"',
+                 b'@"glfwSetCursor"', b'@"glfwCreateStandardCursor"',
                  b'@"zc_gl_shader_source"',
                  b'@"zc_host_push_button"', b'@"zc_host_push_move_px"',
                  b'@"zc_host_next_event"', b'@"getenv"'):

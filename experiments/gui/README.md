@@ -23,8 +23,10 @@ CI requirement. **macOS now has its own native backend: Cocoa/AppKit + CAMetalLa
 (`gui_metal_app.zcr` + `gui_metal_host.m`, no GLFW and no OpenGL), built with
 `emit-c-abi --c-entry`, linked against Foundation/Cocoa/QuartzCore/Metal only, and executed on
 macOS arm64 with offscreen pixel readback assertions, real window/input/resize/close checks and
-measured memory. The shared editing/polish APIs have not yet been wired into the macOS ObjC or
-Linux GL host loops; see the handoff notes below. Windows, WebGPU/wasm, hardware-GPU Linux RSS
+measured memory. The Linux GLFW/OpenGL host now wires the shared history arena, clipboard
+shortcuts, cursor policy, readonly suppression, multiline/scrollbar demo nodes and rendered
+validation for those paths; the macOS ObjC host still needs the corresponding wiring. Windows,
+WebGPU/wasm, hardware-GPU Linux RSS
 and the **50 MB GPU RSS target remain unimplemented or unverified**; the software-Mesa/Xvfb RSS
 baseline and the macOS Metal measurements are recorded below, and neither is a claim that the
 50 MB target is met. On the macOS test machine the minimal AppKit + CAMetalLayer floor is
@@ -365,8 +367,9 @@ commands. There are no per-frame allocations, timers or OS calls.
 - Not implemented yet: wrapped editable lines (wrapping applies to labels/buttons),
   horizontal scrolling inside multiline fields, shaped glyphs/rich text, and
   per-byte Unicode text measurement beyond the ASCII bitmap font. IME/clipboard/
-  undo are provided as host-callable shared APIs (see below), not yet wired
-  into the macOS ObjC or Linux GL host event loops.
+  undo are provided as host-callable shared APIs (see below); the Linux GL host
+  wires clipboard/undo/cursor/readonly, while IME and macOS host wiring remain
+  deferred.
 
 ### Button, toggle and slider controls
 
@@ -527,11 +530,13 @@ pass byte buffers; the core never calls the OS.
   still to be written). `gui_metal_plan::edit_action` intentionally keeps its
   old contract (Cmd+Z still reports `EDIT_NONE` in its existing tests); the app
   can switch to `gui_core::edit_command` or extend it in a follow-up.
-- **Linux GL handoff (no GL app changes in this change):** same `frame_ext` +
-  history arena + clipboard buffer wiring around GLFW key/char callbacks;
-  `gui_gl_app.zcr` currently maps only navigation/edit keys and forwards chars
-  as `text_event`; add clipboard/IME callbacks and use `cursor_at` with
-  `glfwSetCursor` (cursor objects not yet implemented in the GL host).
+- **Linux GL host integration:** `gui_gl_app.zcr` allocates a bounded history
+  arena, uses `frame_ext`, maps A/C/V/X/Y/Z with Ctrl/Super mods, intercepts
+  copy/cut/paste for the GLFW clipboard, and uses `cursor_at` with standard
+  GLFW cursor objects. Validation exercises Ctrl+A/C/X/V, undo/redo, readonly
+  suppression and hand/I-beam/arrow cursor state. IME preedit callbacks and
+  accessibility export are not yet wired into the GL host; the demo scene
+  includes a multiline text area and a scrollbar container.
 
 ## Draw-list format
 
@@ -932,8 +937,9 @@ Shaders are compiled from pure-Zincar `str` sources in `gui_gl_app.zcr`:
   from the R8 atlas with `texelFetch(u_atlas, cell + gp, 0).r`.
 
 The loop polls GLFW, drains the callback event ring, maps keys/pointer/wheel/
-char/resize/close events into `gui_core` input events, calls
-`gui_core::frame`, and when dirty calls `gui_gpu::encode` followed by GL
+char/resize/close events into `gui_core` input events, intercepts clipboard
+shortcuts, calls `gui_core::frame_ext` with a bounded history arena, updates
+the GLFW cursor from `cursor_at`, and when dirty calls `gui_gpu::encode` followed by GL
 viewport/scissor/clear/pipeline/uniform/buffer/draw calls and `glfwSwapBuffers`.
 Idle frames block in `glfwWaitEvents`. Clear color conversion is done in the
 shim from packed RGBA8; clipping, offset and layer opacity are resolved by
@@ -1002,8 +1008,9 @@ or display are absent it prints `SKIP` and exits 0. Wired-in validation
 4. Synthetic interaction through the real callback bridge/shim event ring:
    pointer move hover-over-button pixel blend, button press/release focus and
    click, TAB focus transfer, character callback appending `B` to the editable
-   field with rendered `B` pixels checked, wheel event target/delta, and hover
-   clearing on move-away.
+   field with rendered `B` pixels checked, Ctrl+A/C/X/V clipboard commands,
+   undo/redo history, readonly suppression, wheel event target/delta, cursor
+   state (hand/I-beam/arrow), and hover clearing on move-away.
 5. Real `glfwSetWindowSize` 640x360 -> 400x240: framebuffer-size callback
    through the shim ring updates `gui_core`/`gui_gpu` viewports, redraws at the
    new size and re-checks clear, rect, rounded corner, border fill, clip,
@@ -1051,8 +1058,10 @@ Everything except these narrow gaps is pure Zincar:
    callbacks (`key`, `char`, `mouse_button`, `framebuffer_size`, `close`) are
    invoked directly as exported Zincar functions in validation mode.
 
-`glReadPixels` itself is declared directly in `gui_gl_app.zcr` and called with
-`ptr()` of a fixed `[N]u8` array; no shim readback wrapper was needed. The
+`glfwGetClipboardString`/`glfwSetClipboardString` and the standard cursor
+APIs are declared directly in `gui_gl_app.zcr`; no clipboard or cursor shim
+wrapper was needed. `glReadPixels` is likewise declared directly and called with
+`ptr()` of a fixed `[N]u8` array. The
 remaining FFI friction observed for readback is the lack of a general mutable
 byte-buffer borrow (`cbytes` is read-only and `*u8` borrows a fixed array with
 no explicit length), so validation reads in a bounded fixed-size strip.
