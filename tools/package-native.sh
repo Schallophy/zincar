@@ -3,6 +3,7 @@
 #
 #   sh tools/package-native.sh build [--from-source] [OUT_DIR]
 #   sh tools/package-native.sh verify PACKAGE_DIR
+#   sh tools/package-native.sh install PACKAGE_DIR BIN_DIRECTORY
 #
 # `build` emits the host C-ABI driver object from the live compiler, links it
 # with the platform C host through Clang (build-time only), and writes a
@@ -26,6 +27,7 @@ set -eu
 usage() {
     echo 'Usage: sh tools/package-native.sh build [--from-source] [OUT_DIR]' >&2
     echo '       sh tools/package-native.sh verify PACKAGE_DIR' >&2
+    echo '       sh tools/package-native.sh install PACKAGE_DIR BIN_DIRECTORY' >&2
     exit 2
 }
 
@@ -35,7 +37,7 @@ fail() {
 }
 
 case "${1-}" in
-    build|verify) ;;
+    build|verify|install) ;;
     -h|--help|'') usage ;;
     *) usage ;;
 esac
@@ -51,6 +53,11 @@ case "$mode" in
     verify)
         if [ "$#" -ne 1 ]; then usage; fi
         package_arg=$1
+        ;;
+    install)
+        if [ "$#" -ne 2 ]; then usage; fi
+        package_arg=$1
+        install_arg=$2
         ;;
 esac
 
@@ -437,15 +444,31 @@ echo "Verified package: $pkg"
 echo "  version=$m_version target=$m_target commit=$m_commit anchor=$m_anchor"
 echo "  sha256=$actual_sha ($m_exec)"
 if [ "$m_target" != "$target" ]; then
+    [ "$mode" != install ] || fail "package target $m_target does not match host $target"
     echo "Checksum verification only: package target $m_target does not match host $target"
     exit 0
 fi
 
+installed=
+install_stage=
+if [ "$mode" = install ]; then
+    [ -d "$install_arg" ] && [ ! -L "$install_arg" ] || fail 'installation directory must already exist and must not be a symbolic link'
+    install_dir=$(CDPATH= cd -- "$install_arg" && pwd -P)
+    installed="$install_dir/${m_exec##*/}"
+    if [ -e "$installed" ] || [ -L "$installed" ]; then
+        [ -f "$installed" ] && [ ! -L "$installed" ] && [ -x "$installed" ] &&
+            [ "$(sha256_file "$installed")" = "$actual_sha" ] ||
+            fail "installation would replace a different file: $installed"
+    fi
+fi
+
 work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-native-verify.XXXXXX")
 cleanup_verify() {
-    rm -rf "$work"
+    rm -rf -- "$work"
+    if [ -n "$install_stage" ]; then rm -f -- "$install_stage"; fi
 }
-trap cleanup_verify EXIT HUP INT TERM
+trap cleanup_verify EXIT
+trap 'exit 1' HUP INT TERM
 mkdir -p "$work/bin" "$work/work" "$work/tmp"
 exe_name=${m_exec##*/}
 clean_exe="$work/bin/$exe_name"
@@ -543,7 +566,36 @@ run_driver run trivial.zcr > "$work/out" 2> "$work/err" || status=$?
 [ "$before_dir" = "$(ls -A "$work/work" | sort)" ] || fail 'run created files in the working directory'
 [ "$before_tmp" = "$(ls -A "$work/tmp" | sort)" ] || fail 'run created files in the temporary directory'
 [ "$before_bin" = "$(ls -A "$work/bin" | sort)" ] || fail 'run modified the clean bin directory'
-trap - EXIT HUP INT TERM
-rm -rf "$work"
 echo 'Clean-environment verification passed (check/build/run, embedded stdlib, argv, diagnostics, no runtime files).'
+if [ "$mode" = install ]; then
+    # Publish only the exact executable that passed the isolated tests.
+    # Refuse to replace unknown files, including links, on an install.
+    if [ -e "$installed" ] || [ -L "$installed" ]; then
+        [ -f "$installed" ] && [ ! -L "$installed" ] && [ -x "$installed" ] &&
+            [ "$(sha256_file "$installed")" = "$actual_sha" ] ||
+            fail "installation would replace a different file: $installed"
+    else
+        install_stage=$(mktemp "$install_dir/.zincar-install.XXXXXX")
+        cp "$clean_exe" "$install_stage"
+        chmod 755 "$install_stage"
+        [ "$(sha256_file "$install_stage")" = "$actual_sha" ] ||
+            fail 'installed executable fingerprint mismatch'
+        # Link a complete same-volume temporary file without overwriting.
+        # A system without this filesystem operation fails closed.
+        if [ "$(uname -s)" = Darwin ]; then
+            /bin/link "$install_stage" "$installed" || fail 'could not publish installed executable'
+        else
+            ln -T "$install_stage" "$installed" || fail 'could not publish installed executable'
+        fi
+        [ -f "$installed" ] && [ ! -L "$installed" ] &&
+            [ "$(sha256_file "$installed")" = "$actual_sha" ] ||
+            fail 'could not verify installed executable'
+        rm -f -- "$install_stage"
+        install_stage=
+    fi
+    echo "Installed verified binary: $installed"
+    echo 'No PATH or system configuration was changed.'
+fi
+cleanup_verify
+trap - EXIT HUP INT TERM
 exit 0

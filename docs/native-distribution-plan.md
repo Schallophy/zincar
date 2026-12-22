@@ -63,7 +63,12 @@ historical anchor:
 ```sh
 sh tools/package-native.sh build --from-source dist
 sh tools/package-native.sh verify dist/zincar-native-<version>-<target>
+sh tools/package-native.sh install dist/zincar-native-<version>-<target> <existing-PATH-directory>
 ```
+
+Installation publishes only the verified standalone executable into the
+chosen directory, refuses to replace a different file, and does not change
+PATH or system files.
 
 On Windows, use Git Bash with PowerShell 7 available. The native bootstrap
 rebuilds and checks the compiler and assembler in an isolated directory,

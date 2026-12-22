@@ -28,7 +28,29 @@ grep -F '"bootstrap_kind": "native-source"' "$pkg/native-manifest.json"
 grep -F '"compiler_anchor": "native-source-' "$pkg/native-manifest.json"
 test -s "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS"
 grep -F '  compiler/main.zcr' "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS" >/dev/null
-sh tools/package-native.sh verify "$pkg"
+mkdir -p "$work/install/bin" "$work/conflict/bin" "$work/installed-run"
+sh tools/package-native.sh install "$pkg" "$work/install/bin"
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) name=zincar.exe ;;
+    *) name=zincar ;;
+esac
+cmp "$pkg/bin/$name" "$work/install/bin/$name"
+test "$(ls -A "$work/install/bin")" = "$name"
+printf 'fn main() i64 { return 42; }\n' > "$work/installed-run/probe.zcr"
+(
+    cd "$work/installed-run"
+    rc=0; PATH="$work/install/bin" "$name" run probe.zcr || rc=$?
+    test "$rc" -eq 42
+)
+sh tools/package-native.sh install "$pkg" "$work/install/bin"
+test "$(ls -A "$work/install/bin")" = "$name"
+printf '%s\n' 'existing unrelated file' > "$work/conflict/bin/$name"
+if sh tools/package-native.sh install "$pkg" "$work/conflict/bin" > "$work/conflict.log" 2>&1; then
+    echo 'Unexpected install over an unrelated file' >&2
+    exit 1
+fi
+grep -F 'installation would replace a different file' "$work/conflict.log"
+grep -Fx 'existing unrelated file' "$work/conflict/bin/$name"
 test ! -e .build && test ! -e bootstrap.lock
 # Even a newly recomputed outer checksum must not hide a mismatch against
 # the source manifest fingerprint recorded by the package builder.
