@@ -76,8 +76,7 @@ def materialize(root, target, payload):
 
 def stage_native_checkout(source, work):
     """Copy exact tracked regular inputs, never the caller's cache."""
-    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=source).split(b"def baseline_inputs(args, target):
-")
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=source).split(b"\0")
     for raw in files:
         if not raw:
             continue
