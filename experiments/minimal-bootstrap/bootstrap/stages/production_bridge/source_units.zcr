@@ -1,0 +1,436 @@
+// Temporary source authoring bridge: assemble the current production
+// scalar implementation from its actual named modules and textual source
+// units. No code generation is performed here. The native minimal
+// compiler consumes the emitted modern-syntax source.
+use asm_input
+use bootstrap_support
+
+unsafe fn length(s: i64) i64 {
+    var n = 0
+    while get8(s + n) != 0 { n = n + 1 }
+    return n
+}
+unsafe fn copy_mem(dst: i64, src: i64, n: i64) i64 {
+    var i = 0
+    while i < n { put8(dst + i, get8(src + i)); i = i + 1 }
+    return 0
+}
+unsafe fn equal(a: i64, b: i64) i64 {
+    var i = 0
+    while get8(a + i) == get8(b + i) {
+        if get8(a + i) == 0 { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+unsafe fn span_equal(a: i64, end: i64, text: i64) i64 {
+    var i = 0
+    while a + i < end {
+        if get8(text + i) == 0 || get8(a + i) != get8(text + i) { return 0 }
+        i = i + 1
+    }
+    return get8(text + i) == 0
+}
+unsafe fn match(p: i64, end: i64, text: i64) i64 {
+    var q = p
+    var k = text
+    while get8(k) != 0 {
+        if q >= end || get8(q) != get8(k) { return -1 }
+        q = q + 1
+        k = k + 1
+    }
+    return q
+}
+fn whitespace(c: i64) i64 { return c == 32 || (c >= 9 && c <= 13) }
+fn ident_start(c: i64) i64 { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 }
+fn ident_part(c: i64) i64 { return ident_start(c) || (c >= 48 && c <= 57) }
+unsafe fn skip(p: i64, end: i64) i64 {
+    var q = p
+    while q < end && whitespace(get8(q)) != 0 { q = q + 1 }
+    return q
+}
+unsafe fn ident(p: i64, end: i64) i64 {
+    var q = p
+    while q < end && ident_part(get8(q)) != 0 { q = q + 1 }
+    return q
+}
+unsafe fn line_end(p: i64, end: i64) i64 {
+    var q = p
+    while q < end && get8(q) != 10 { q = q + 1 }
+    if q < end { return q + 1 }
+    return q
+}
+unsafe fn string_end(p: i64, end: i64) i64 {
+    var q = p + 1
+    while q < end {
+        let c = get8(q)
+        if c == 34 { return q + 1 }
+        if c == 92 { q = q + 2 }
+        else { q = q + 1 }
+    }
+    return -1
+}
+unsafe fn emit(p: i64, end: i64) i64 {
+    var q = p
+    while q < end {
+        if bootstrap_io::append_byte(get8(q)) < 0 { return -1 }
+        q = q + 1
+    }
+    return 0
+}
+unsafe fn text(s: i64) i64 { return emit(s, s + length(s)) }
+unsafe fn clone_span(p: i64, end: i64) i64 {
+    let n = end - p
+    let out = sys_mem_alloc(n + 1)
+    if out < 0 { return 0 }
+    copy_mem(out, p, n)
+    put8(out + n, 0)
+    return out
+}
+unsafe fn unclone(p: i64) i64 {
+    if p == 0 { return 0 }
+    return sys_mem_free(p, length(p) + 1)
+}
+unsafe fn basename(path: i64) i64 {
+    var p = path
+    var last = path
+    while get8(p) != 0 {
+        if get8(p) == 47 { last = p + 1 }
+        p = p + 1
+    }
+    return last
+}
+
+// Normalize relative source paths in a checked temporary buffer. Never
+// follow a textual include outside the supplied production checkout.
+unsafe fn relative(parent: i64, target: i64) i64 {
+    if equal(target, "$RT") != 0 { return clone_span("rt/zcr.zcr", "rt/zcr.zcr" + 10) }
+    if get8(target) == 47 { return 0 }
+    let dir = basename(parent) - parent
+    let n = length(target)
+    if dir > 9223372036854775806 - n { return 0 }
+    let size = dir + n + 1
+    let buf = sys_mem_alloc(size)
+    if buf < 0 { return 0 }
+    copy_mem(buf, parent, dir)
+    copy_mem(buf + dir, target, n)
+    put8(buf + dir + n, 0)
+    var r = 0
+    var w = 0
+    while r < size - 1 {
+        var q = r
+        while q < size - 1 && get8(buf + q) != 47 { q = q + 1 }
+        let count = q - r
+        if count == 2 && get8(buf + r) == 46 && get8(buf + r + 1) == 46 {
+            if w == 0 { sys_mem_free(buf, size); return 0 }
+            w = w - 1
+            while w > 0 && get8(buf + w - 1) != 47 { w = w - 1 }
+        }
+        else if count > 0 && !(count == 1 && get8(buf + r) == 46) {
+            if w > 0 && get8(buf + w - 1) != 47 { put8(buf + w, 47); w = w + 1 }
+            copy_mem(buf + w, buf + r, count)
+            w = w + count
+        }
+        r = q + 1
+    }
+    let result = clone_span(buf, buf + w)
+    sys_mem_free(buf, size)
+    return result
+}
+
+// The visited set owns normalized paths, with no predetermined count.
+// The compiler and assembler each have their own source traversal.
+unsafe fn mark(state: i64, path: i64) i64 {
+    var node = get64(state)
+    while node != 0 {
+        if equal(node + 16, path) != 0 { return 0 }
+        node = get64(node)
+    }
+    let n = length(path) + 1
+    let fresh = sys_mem_alloc(n + 16)
+    if fresh < 0 { return -1 }
+    put64(fresh, get64(state))
+    put64(fresh + 8, n + 16)
+    copy_mem(fresh + 16, path, n)
+    put64(state, fresh)
+    return 1
+}
+unsafe fn free_seen(state: i64) i64 {
+    var node = get64(state)
+    while node != 0 {
+        let next = get64(node)
+        if sys_mem_free(node, get64(node + 8)) != 0 { return 3 }
+        node = next
+    }
+    return 0
+}
+unsafe fn module_id(p: i64, end: i64) i64 {
+    if span_equal(p, end, "as_span") { return 1 }
+    if span_equal(p, end, "as_branch") { return 2 }
+    if span_equal(p, end, "as_arm64") { return 3 }
+    if span_equal(p, end, "as_symbol_sizes") { return 4 }
+    if span_equal(p, end, "stack_model") { return 5 }
+    if span_equal(p, end, "stack_options") { return 6 }
+    return 0
+}
+// The production module manifest is read from the entry's sibling
+// .modules file. Module names are taken from source declarations rather
+// than inferred from filenames or duplicated in a bootstrap map.
+unsafe fn registered(state: i64, p: i64, end: i64) i64 {
+    var node = get64(state + 8)
+    while node != 0 {
+        if span_equal(p, end, node + 24) { return node + 24 + get64(node + 16) }
+        node = get64(node)
+    }
+    return 0
+}
+
+unsafe fn add_module(state: i64, path: i64, name: i64, end: i64) i64 {
+    if registered(state, name, end) != 0 { return 1 }
+    let namesz = end - name + 1
+    let pathsz = length(path) + 1
+    let size = 24 + namesz + pathsz
+    let node = sys_mem_alloc(size)
+    if node < 0 { return 3 }
+    put64(node, get64(state + 8))
+    put64(node + 8, size)
+    put64(node + 16, namesz)
+    copy_mem(node + 24, name, namesz - 1)
+    put8(node + 24 + namesz - 1, 0)
+    copy_mem(node + 24 + namesz, path, pathsz)
+    put64(state + 8, node)
+    return 0
+}
+
+unsafe fn register_module(state: i64, path: i64) i64 {
+    let input = alloc(24)
+    bootstrap_support::memset(input, 0, 24)
+    let rc = asm_input::asm_input_file(input, path, 0)
+    if rc != 0 { return rc }
+    let end = get64(input) + get64(input + 8)
+    var p = get64(input)
+    var result = 1
+    while p < end {
+        let stop = line_end(p, end)
+        let kw = match(skip(p, stop), stop, "module ")
+        if kw >= 0 {
+            let name = skip(kw, stop)
+            let last = ident(name, stop)
+            if last > name { result = add_module(state, path, name, last) }
+            p = end
+        }
+        else { p = stop }
+    }
+    if asm_input::asm_input_release(input) != 0 { return 3 }
+    return result
+}
+
+unsafe fn read_manifest(state: i64, entry: i64) i64 {
+    let n = length(entry)
+    if n < 4 || span_equal(entry + n - 4, entry + n, ".zcr") == 0 { return 1 }
+    let size = n + 5
+    let manifest = sys_mem_alloc(size)
+    if manifest < 0 { return 3 }
+    copy_mem(manifest, entry, n - 4)
+    copy_mem(manifest + n - 4, ".modules", 9)
+    let input = alloc(24)
+    bootstrap_support::memset(input, 0, 24)
+    let rc = asm_input::asm_input_file(input, manifest, 0)
+    sys_mem_free(manifest, size)
+    if rc != 0 { return rc }
+    let end = get64(input) + get64(input + 8)
+    var p = get64(input)
+    var result = 0
+    while p < end && result == 0 {
+        let stop = line_end(p, end)
+        let start = skip(p, stop)
+        var tail = stop
+        while tail > start && whitespace(get8(tail - 1)) { tail = tail - 1 }
+        if tail > start {
+            let path = clone_span(start, tail)
+            if path == 0 { result = 3 }
+            else {
+                result = register_module(state, path)
+                unclone(path)
+            }
+        }
+        p = stop
+    }
+    if asm_input::asm_input_release(input) != 0 { return 3 }
+    return result
+}
+
+unsafe fn free_modules(state: i64) i64 {
+    var node = get64(state + 8)
+    while node != 0 {
+        let next = get64(node)
+        if sys_mem_free(node, get64(node + 8)) != 0 { return 3 }
+        node = next
+    }
+    return 0
+}
+unsafe fn named(p: i64, end: i64, id: i64) i64 {
+    if id == 1 && (span_equal(p, end, "fits") || span_equal(p, end, "end")) {
+        if text("as_span_") < 0 { return -1 }
+    }
+    if id == 2 && span_equal(p, end, "fits") {
+        if text("as_branch_") < 0 { return -1 }
+    }
+    return emit(p, end)
+}
+
+// Module definitions and qualified references enter the same temporary
+// scalar scope. Only known colliding names get a namespace prefix.
+unsafe fn emit_line(state: i64, first: i64, end: i64, module: i64) i64 {
+    var p = first
+    while p < end {
+        let c = get8(p)
+        if c == 34 {
+            let q = string_end(p, end)
+            if q < 0 || emit(p, q) < 0 { return -1 }
+            p = q
+        }
+        else if c == 47 && p + 1 < end && get8(p + 1) == 47 { return emit(p, end) }
+        else if ident_start(c) {
+            let q = ident(p, end)
+            let id = module_id(p, q)
+            if q + 2 < end && get8(q) == 58 && get8(q + 1) == 58 && registered(state, p, q) != 0 {
+                let name = q + 2
+                let stop = ident(name, end)
+                if named(name, stop, id) < 0 { return -1 }
+                p = stop
+            }
+            else {
+                let next = skip(q, end)
+                if next < end && get8(next) == 40 {
+                    if named(p, q, module) < 0 { return -1 }
+                }
+                else if emit(p, q) < 0 { return -1 }
+                p = q
+            }
+        }
+        else {
+            if bootstrap_io::append_byte(c) < 0 { return -1 }
+            p = p + 1
+        }
+    }
+    return 0
+}
+
+unsafe fn emit_parameters(first: i64, end: i64) i64 {
+    var p = first
+    while p < end {
+        var q = p
+        var typed = 0
+        while q < end && get8(q) != 44 {
+            if get8(q) == 58 { typed = 1 }
+            q = q + 1
+        }
+        var tail = q
+        if q < end {
+            while tail > p && whitespace(get8(tail - 1)) { tail = tail - 1 }
+        }
+        if emit(p, tail) < 0 { return -1 }
+        if typed == 0 && text(": i64") < 0 { return -1 }
+        if q < end {
+            if text(", ") < 0 { return -1 }
+            p = skip(q + 1, end)
+        }
+        else { p = end }
+    }
+    return 0
+}
+
+unsafe fn emit_fn(state: i64, first: i64, end: i64, module: i64) i64 {
+    var p = first
+    let pub_end = match(p, end, "pub ")
+    if pub_end >= 0 { p = skip(pub_end, end) }
+    let unsafe_end = match(p, end, "unsafe ")
+    if unsafe_end >= 0 { p = skip(unsafe_end, end) }
+    let kw = match(p, end, "fn ")
+    if kw < 0 { return emit_line(state, first, end, module) }
+    let name = skip(kw, end)
+    let name_end = ident(name, end)
+    if name_end >= end || get8(name_end) != 40 { return emit_line(state, first, end, module) }
+    var close = name_end + 1
+    while close < end && get8(close) != 41 { close = close + 1 }
+    if close >= end { return emit_line(state, first, end, module) }
+    var brace = skip(close + 1, end)
+    let typed = match(brace, end, "i64")
+    if typed >= 0 { brace = skip(typed, end) }
+    if brace >= end || get8(brace) != 123 { return emit_line(state, first, end, module) }
+    if pub_end >= 0 && text("pub ") < 0 { return -1 }
+    if text("unsafe fn ") < 0 || named(name, name_end, module) < 0 || text("(") < 0 { return -1 }
+    if emit_parameters(name_end + 1, close) < 0 || text(") i64 {") < 0 { return -1 }
+    return emit_line(state, brace + 1, end, module)
+}
+
+unsafe fn visit_lines(state: i64, path: i64, start: i64, end: i64) i64 {
+    var p = start
+    var module = 0
+    while p < end {
+        let stop = line_end(p, end)
+        let line = skip(p, stop)
+        let inc = match(line, stop, "include ")
+        let mod = match(line, stop, "module ")
+        let use_kw = match(line, stop, "use ")
+        if inc >= 0 {
+            let quote = skip(inc, stop)
+            if quote >= stop || get8(quote) != 34 { return 1 }
+            let last = string_end(quote, stop)
+            if last < 0 { return 1 }
+            let target = clone_span(quote + 1, last - 1)
+            if target == 0 { return 3 }
+            let next = relative(path, target)
+            unclone(target)
+            if next == 0 { return 3 }
+            let rc = visit(state, next)
+            unclone(next)
+            if rc != 0 { return rc }
+        }
+        else if mod >= 0 {
+            let name = skip(mod, stop)
+            module = module_id(name, ident(name, stop))
+            if registered(state, name, ident(name, stop)) == 0 { return 1 }
+        }
+        else if use_kw >= 0 {
+            let name = skip(use_kw, stop)
+            let next = registered(state, name, ident(name, stop))
+            if next == 0 { return 1 }
+            let rc = visit(state, next)
+            if rc != 0 { return rc }
+        }
+        else if emit_fn(state, p, stop, module) < 0 { return 3 }
+        p = stop
+    }
+    return 0
+}
+
+unsafe fn visit(state: i64, path: i64) i64 {
+    let seen = mark(state, path)
+    if seen < 0 { return 3 }
+    if seen == 0 { return 0 }
+    let input = alloc(24)
+    bootstrap_support::memset(input, 0, 24)
+    let rc = asm_input::asm_input_file(input, path, 0)
+    if rc != 0 { bootstrap_support::eprintln(path); return rc }
+    if text("\n// Source unit: ") < 0 || text(basename(path)) < 0 || text("\n") < 0 { return 3 }
+    let base = get64(input)
+    let result = visit_lines(state, path, base, base + get64(input + 8))
+    if asm_input::asm_input_release(input) != 0 { return 3 }
+    return result
+}
+
+unsafe fn main(h: i64, sp: i64) i64 {
+    if get64(sp) != 2 { return 1 }
+    let state = alloc(16)
+    bootstrap_support::memset(state, 0, 16)
+    let path = get64(sp + 16)
+    if read_manifest(state, path) != 0 { return 1 }
+    let result = visit(state, path)
+    if free_seen(state) != 0 { return 3 }
+    if free_modules(state) != 0 { return 3 }
+    if result != 0 { return result }
+    if bootstrap_io::flush_range(0, bootstrap_io::buffer_size()) < 0 { return 3 }
+    return 0
+}

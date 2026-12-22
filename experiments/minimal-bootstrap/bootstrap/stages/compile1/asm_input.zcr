@@ -1,0 +1,122 @@
+module asm_input;
+use bootstrap_support;
+// Contiguous native assembler input: [base, used, capacity including trailing NUL].
+// Until reading finishes, no assembler offsets or symbol references are live.
+const ASM_INPUT_CHUNK = 65536;
+const ASM_INPUT_MAX = 9223372036854775807;
+const ASM_INPUT_READ = 1;
+const ASM_INPUT_OOM = 2;
+const ASM_INPUT_OVERFLOW = 3;
+const ASM_INPUT_UNMAP = 4;
+
+pub fn asm_input_next(cap: i64) i64 {
+    if (cap == 0) { return ASM_INPUT_CHUNK; }
+    if (cap == ASM_INPUT_MAX) { return 0; }
+    if (cap > ASM_INPUT_MAX / 2) { return ASM_INPUT_MAX; }
+    return cap * 2;
+}
+
+pub unsafe fn asm_input_release(input: i64) i64 {
+    let base = get64(input);
+    if (base != 0 && sys_mem_free(base, get64(input + 16)) != 0) { return ASM_INPUT_UNMAP; }
+    bootstrap_support::memset(input, 0, 24);
+    return 0;
+}
+
+unsafe fn asm_memcpy(dst: i64, src: i64, n: i64) i64 {
+    var d = dst;
+    var s = src;
+    var rem = n;
+    while (rem >= 8) {
+        put64(d, get64(s));
+        d = d + 8;
+        s = s + 8;
+        rem = rem - 8;
+    }
+    while (rem > 0) {
+        put8(d, get8(s));
+        d = d + 1;
+        s = s + 1;
+        rem = rem - 1;
+    }
+    return 0;
+}
+
+unsafe fn asm_input_grow(input: i64) i64 {
+    let cap = get64(input + 16);
+    let new_cap = asm_input_next(cap);
+    if (new_cap == 0) { return ASM_INPUT_OVERFLOW; }
+    let fresh = sys_mem_alloc(new_cap);
+    if (fresh <= 0) { return ASM_INPUT_OOM; }
+    let base = get64(input);
+    if (base != 0) {
+        asm_memcpy(fresh, base, get64(input + 8));
+        if (sys_mem_free(base, cap) != 0) {
+            sys_mem_free(fresh, new_cap);
+            return ASM_INPUT_UNMAP;
+        }
+    }
+    put64(input, fresh);
+    put64(input + 16, new_cap);
+    return 0;
+}
+
+unsafe fn asm_input_put(input: i64, byte: i64) i64 {
+    let n = get64(input + 8);
+    if (n >= get64(input + 16) - 1) {
+        let rc = asm_input_grow(input);
+        if (rc != 0) { return rc; }
+    }
+    put8(get64(input) + n, byte);
+    put64(input + 8, n + 1);
+    return 0;
+}
+
+pub unsafe fn asm_input_read(input: i64, fd: i64) i64 {
+    let probe = alloc(8);
+    if (get64(input) == 0) {
+        let rc = asm_input_grow(input);
+        if (rc != 0) { return rc; }
+    }
+    while (1) {
+        let n = get64(input + 8);
+        let room = get64(input + 16) - 1 - n;
+        let dst = get64(input) + n;
+        if (room == 0) {
+            // At an exact boundary, probe for EOF before growing.
+            let got = sys_read(fd, probe, 1);
+            if (got == 0) { return 0; }
+            if (got > 0) {
+                let rc = asm_input_put(input, get8(probe));
+                if (rc != 0) { return rc; }
+            } else if (got != -4) { return ASM_INPUT_READ; }
+        } else {
+            var count = room;
+            if (count > ASM_INPUT_CHUNK) { count = ASM_INPUT_CHUNK; }
+            let got = sys_read(fd, dst, count);
+            if (got == 0) { return 0; }
+            if (got > 0) { put64(input + 8, n + got); }
+            else if (got != -4) { return ASM_INPUT_READ; }
+        }
+    }
+    return ASM_INPUT_READ;
+}
+
+pub unsafe fn asm_input_file(input: i64, file: i64, stdin: i64) i64 {
+    if (stdin) { return asm_input_read(input, 0); }
+    let fd = sys_open(file, 0);
+    if (fd < 0) { return ASM_INPUT_READ; }
+    let rc = asm_input_read(input, fd);
+    sys_close(fd);
+    return rc;
+}
+
+pub unsafe fn asm_input_error(input: i64, code: i64, companion: i64) i64 {
+    asm_input_release(input);
+    if (code == ASM_INPUT_OOM) { bootstrap_support::eprintln("zincar-as: cannot allocate assembly input"); }
+    else if (code == ASM_INPUT_OVERFLOW) { bootstrap_support::eprintln("zincar-as: assembly input size overflow"); }
+    else if (code == ASM_INPUT_UNMAP) { bootstrap_support::eprintln("zincar-as: cannot release assembly input"); }
+    else if (companion) { bootstrap_support::eprintln("zincaras: line 0: cannot read companion assembly"); }
+    else { bootstrap_support::eprintln("zincar-as: cannot read file"); }
+    return 1;
+}

@@ -1,0 +1,4605 @@
+module compile1;
+
+// Parse and validate the entire input before writing an image.
+pub fn compile() i64 {
+    let status: i64 = self::load_source()
+    if status != 0 { return status }
+    return self::parse_source()
+}
+
+fn load_source() i64 {
+    var byte: i64 = bootstrap_io::read_byte()
+    while byte >= 0 {
+        if bootstrap_io::append_byte(byte) < 0 { return 3 }
+        byte = bootstrap_io::read_byte()
+    }
+    if byte != -1 { return 2 }
+    return 0
+}
+
+fn parse_source() i64 {
+    let limit: i64 = bootstrap_io::buffer_size()
+    let start: i64 = self::prefix(limit)
+    if self::bundle_magic(limit) == 1 { return self::bundle_program(limit) }
+    if self::single_main(start, limit) == 1 { return self::expression(start, limit) }
+    return self::named_program(limit)
+}
+
+fn source_byte(pos: i64, limit: i64) i64 {
+    if pos < 0 { return -1 }
+    if pos >= limit { return -1 }
+    return bootstrap_io::buffer_at(pos)
+}
+
+// Each token is validated at its own boundary. This recognizer currently
+// parses the literal main signature, but tolerates whitespace and comments
+// between tokens rather than depending on one exact source spelling.
+fn prefix(limit: i64) i64 {
+    let p0: i64 = self::skip_trivia(0, limit)
+    let p1: i64 = self::keyword_fn(p0, limit)
+    let p2: i64 = self::skip_trivia(p1, limit)
+    let p3: i64 = self::keyword_main(p2, limit)
+    let p4: i64 = self::punct(p3, limit, 40)
+    let p5: i64 = self::punct(p4, limit, 41)
+    let p6: i64 = self::skip_trivia(p5, limit)
+    let p7: i64 = self::keyword_i64(p6, limit)
+    let p8: i64 = self::punct(p7, limit, 123)
+    let p9: i64 = self::skip_trivia(p8, limit)
+    return self::keyword_return(p9, limit)
+}
+
+fn expect(pos: i64, limit: i64, expected: i64) i64 {
+    if pos < 0 { return -1 }
+    if self::source_byte(pos, limit) != expected { return -1 }
+    return pos + 1
+}
+
+fn punct(pos: i64, limit: i64, expected: i64) i64 {
+    let p: i64 = self::skip_trivia(pos, limit)
+    return self::expect(p, limit, expected)
+}
+
+fn keyword_fn(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 102)
+    let p2: i64 = self::expect(p1, limit, 110)
+    return self::word_end(p2, limit)
+}
+
+fn keyword_main(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 109)
+    let p2: i64 = self::expect(p1, limit, 97)
+    let p3: i64 = self::expect(p2, limit, 105)
+    let p4: i64 = self::expect(p3, limit, 110)
+    return self::word_end(p4, limit)
+}
+
+fn keyword_i64(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 105)
+    let p2: i64 = self::expect(p1, limit, 54)
+    let p3: i64 = self::expect(p2, limit, 52)
+    return self::word_end(p3, limit)
+}
+
+fn keyword_return(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 114)
+    let p2: i64 = self::expect(p1, limit, 101)
+    let p3: i64 = self::expect(p2, limit, 116)
+    let p4: i64 = self::expect(p3, limit, 117)
+    let p5: i64 = self::expect(p4, limit, 114)
+    let p6: i64 = self::expect(p5, limit, 110)
+    return self::word_end(p6, limit)
+}
+
+fn word_end(pos: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(pos, limit)
+    if byte >= 65 && byte <= 90 { return -1 }
+    if byte >= 97 && byte <= 122 { return -1 }
+    if byte >= 48 && byte <= 57 { return -1 }
+    if byte == 95 { return -1 }
+    return pos
+}
+
+fn skip_trivia(first: i64, limit: i64) i64 {
+    var pos: i64 = first
+    var next: i64 = first
+    while pos >= 0 && pos < limit {
+        next = self::trivia_step(pos, limit)
+        if next <= pos { return pos }
+        pos = next
+    }
+    return pos
+}
+
+fn trivia_step(pos: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(pos, limit)
+    if self::space(byte) == 1 { return pos + 1 }
+    if byte == 47 { return self::skip_comment(pos, limit) }
+    return pos
+}
+
+fn skip_comment(pos: i64, limit: i64) i64 {
+    let next: i64 = pos + 1
+    if self::source_byte(next, limit) != 47 { return pos }
+    return self::line_end(next, limit)
+}
+
+fn line_end(first: i64, limit: i64) i64 {
+    var pos: i64 = first
+    while pos < limit && self::source_byte(pos, limit) != 10 {
+        pos = pos + 1
+    }
+    return pos
+}
+
+// The parser carries one byte of state at a time, without recursion.
+// 0 term start, 1 unary minus, 2 positive digits, 3 negative digits,
+// 4 after a term, 5 after a semicolon, 6 after the closing brace.
+fn expression(start: i64, limit: i64) i64 {
+    let end: i64 = self::expression_body(start, limit)
+    if end == -2 { return 3 }
+    if end < 0 { return 1 }
+    if self::skip_trivia(end, limit) != limit { return 1 }
+    return self::emit_image(limit)
+}
+
+fn expression_body(start: i64, limit: i64) i64 {
+    var pos: i64 = start
+    var following: i64 = start
+    var byte: i64 = 0
+    var state: i64 = 0
+    var next: i64 = 0
+    var value: i64 = 0
+    var op: i64 = 0
+    while pos < limit {
+        following = self::skip_trivia(pos, limit)
+        byte = self::expression_byte(pos, following, limit)
+        next = self::transition(state, byte)
+        if next < 0 { return -1 }
+        if self::in_range(next, byte, value) == 0 { return -1 }
+        if self::commit_term(state, byte, value, op) < 0 { return -2 }
+        if next == 6 { return self::advance_pos(pos, following) }
+        value = self::accumulate(next, byte, value)
+        op = self::new_op(state, byte, op)
+        state = next
+        pos = self::advance_pos(pos, following)
+    }
+    return -1
+}
+
+fn expression_byte(pos: i64, following: i64, limit: i64) i64 {
+    if following > pos { return 32 }
+    return self::source_byte(pos, limit)
+}
+
+fn advance_pos(pos: i64, following: i64) i64 {
+    if following > pos { return following }
+    return pos + 1
+}
+
+fn transition(state: i64, byte: i64) i64 {
+    if state == 0 { return self::start_term(byte) }
+    if state == 1 { return self::negative_first(byte) }
+    if state == 2 { return self::positive_next(byte) }
+    if state == 3 { return self::negative_next(byte) }
+    if state == 4 { return self::after_term(byte) }
+    if state == 5 { return self::after_semi(byte) }
+    if self::space(byte) == 1 { return 6 }
+    return -1
+}
+
+fn start_term(byte: i64) i64 {
+    if self::space(byte) == 1 { return 0 }
+    if byte == 45 { return 1 }
+    if byte >= 48 && byte <= 57 { return 2 }
+    return -1
+}
+
+fn negative_first(byte: i64) i64 {
+    if byte >= 48 && byte <= 57 { return 3 }
+    return -1
+}
+
+fn positive_next(byte: i64) i64 {
+    if byte >= 48 && byte <= 57 { return 2 }
+    return self::after_term(byte)
+}
+
+fn negative_next(byte: i64) i64 {
+    if byte >= 48 && byte <= 57 { return 3 }
+    return self::after_term(byte)
+}
+
+fn after_term(byte: i64) i64 {
+    if self::space(byte) == 1 { return 4 }
+    if byte == 43 { return 0 }
+    if byte == 45 { return 0 }
+    if byte == 59 { return 5 }
+    if byte == 125 { return 6 }
+    return -1
+}
+
+fn after_semi(byte: i64) i64 {
+    if self::space(byte) == 1 { return 5 }
+    if byte == 125 { return 6 }
+    return -1
+}
+
+fn in_range(next: i64, byte: i64, value: i64) i64 {
+    if next < 2 { return 1 }
+    if next > 3 { return 1 }
+    if value < -922337203685477580 { return 0 }
+    if value > -922337203685477580 { return 1 }
+    if next == 2 && byte > 55 { return 0 }
+    if byte > 56 { return 0 }
+    return 1
+}
+
+fn accumulate(next: i64, byte: i64, value: i64) i64 {
+    if next < 2 { return 0 }
+    if next > 3 { return 0 }
+    return self::times_ten(value) - byte + 48
+}
+
+fn new_op(state: i64, byte: i64, old: i64) i64 {
+    if state < 2 { return old }
+    if state > 4 { return old }
+    if byte == 43 { return byte }
+    if byte == 45 { return byte }
+    return old
+}
+
+fn commit_term(state: i64, byte: i64, value: i64, op: i64) i64 {
+    if state < 2 { return 0 }
+    if state > 3 { return 0 }
+    if byte >= 48 && byte <= 57 { return 0 }
+    if state == 3 { return self::operand(value, op) }
+    return self::positive_operand(value, op)
+}
+
+fn positive_operand(negative: i64, op: i64) i64 {
+    let value: i64 = 0 - negative
+    return self::operand(value, op)
+}
+
+fn operand(value: i64, op: i64) i64 {
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if op == 0 { return self::initial(value) }
+    if bootstrap_io::append_byte(184) < 0 { return -2 }
+    if bootstrap_io::append_word(value) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if op == 43 { return self::combine(1) }
+    return self::combine(41)
+}
+
+fn initial(value: i64) i64 {
+    if bootstrap_io::append_byte(191) < 0 { return -2 }
+    return bootstrap_io::append_word(value)
+}
+
+fn combine(opcode: i64) i64 {
+    if bootstrap_io::append_byte(opcode) < 0 { return -2 }
+    return bootstrap_io::append_byte(199)
+}
+
+fn times_ten(x: i64) i64 {
+    return x + x + x + x + x + x + x + x + x + x
+}
+
+fn space(byte: i64) i64 {
+    if byte == 32 { return 1 }
+    if byte == 9 { return 1 }
+    if byte == 10 { return 1 }
+    if byte == 13 { return 1 }
+    return 0
+}
+
+// Write the 120-byte ELF64 header directly, followed by:
+//
+//   movabs rdi, value
+//   mov eax, 60
+//   syscall
+//
+// The compiler, not the native write routine, chooses every image byte.
+fn emit_image(start: i64) i64 {
+    if self::exit_code() < 0 { return 3 }
+    return self::header_and_body(start)
+}
+
+fn header_and_body(start: i64) i64 {
+    let bytes: i64 = bootstrap_io::buffer_size() - start
+    let size: i64 = bytes + 120
+    // ELF magic, class, byte order, ABI; ET_EXEC, EM_X86_64, EV_CURRENT.
+    if bootstrap_io::write_word(282584257676671) < 0 { return 3 }
+    if bootstrap_io::write_word(0) < 0 { return 3 }
+    if bootstrap_io::write_word(4299030530) < 0 { return 3 }
+    // Entry address, program header offset, no section header table.
+    if bootstrap_io::write_word(4194424) < 0 { return 3 }
+    if bootstrap_io::write_word(64) < 0 { return 3 }
+    if bootstrap_io::write_word(0) < 0 { return 3 }
+    // ELF header / program header sizes and count (one).
+    if bootstrap_io::write_word(15762873573703680) < 0 { return 3 }
+    if bootstrap_io::write_word(1) < 0 { return 3 }
+    // PT_LOAD, PF_R | PF_X; offset 0, virtual and physical address.
+    if bootstrap_io::write_word(21474836481) < 0 { return 3 }
+    if bootstrap_io::write_word(0) < 0 { return 3 }
+    if bootstrap_io::write_word(4194304) < 0 { return 3 }
+    if bootstrap_io::write_word(4194304) < 0 { return 3 }
+    // File and memory sizes, segment alignment.
+    if bootstrap_io::write_word(size) < 0 { return 3 }
+    if bootstrap_io::write_word(size) < 0 { return 3 }
+    if bootstrap_io::write_word(4096) < 0 { return 3 }
+    if bootstrap_io::flush_range(start, bytes) < 0 { return 3 }
+    return 0
+}
+
+fn exit_code() i64 {
+    if bootstrap_io::append_byte(184) < 0 { return -2 }
+    if bootstrap_io::append_byte(60) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    return bootstrap_io::append_byte(5)
+}
+
+// A single numeric entry retains its original byte-for-byte layout.
+fn single_main(start: i64, limit: i64) i64 {
+    let first: i64 = self::skip_trivia(start, limit)
+    let byte: i64 = self::source_byte(first, limit)
+    let end: i64 = self::body_end(start, limit)
+    if start < 0 { return 0 }
+    if self::ident_start(byte) == 1 { return 0 }
+    if end < 0 { return 1 }
+    if self::has_general_token(first, end) == 1 { return 0 }
+    if self::skip_trivia(end, limit) == limit { return 1 }
+    return 0
+}
+
+fn ident_start(byte: i64) i64 {
+    if byte >= 65 && byte <= 90 { return 1 }
+    if byte >= 97 && byte <= 122 { return 1 }
+    if byte == 95 { return 1 }
+    return 0
+}
+
+fn ident_continue(byte: i64) i64 {
+    if self::ident_start(byte) == 1 { return 1 }
+    if byte >= 48 && byte <= 57 { return 1 }
+    return 0
+}
+
+fn identifier(first: i64, limit: i64) i64 {
+    let initial: i64 = self::source_byte(first, limit)
+    var pos: i64 = first + 1
+    var byte: i64 = self::source_byte(pos, limit)
+    if self::ident_start(initial) == 0 { return -1 }
+    while self::ident_continue(byte) == 1 {
+        pos = pos + 1
+        byte = self::source_byte(pos, limit)
+    }
+    return pos
+}
+
+fn keyword_module(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 109)
+    let p2: i64 = self::expect(p1, limit, 111)
+    let p3: i64 = self::expect(p2, limit, 100)
+    let p4: i64 = self::expect(p3, limit, 117)
+    let p5: i64 = self::expect(p4, limit, 108)
+    let p6: i64 = self::expect(p5, limit, 101)
+    return self::word_end(p6, limit)
+}
+
+fn keyword_pub(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 112)
+    let p2: i64 = self::expect(p1, limit, 117)
+    let p3: i64 = self::expect(p2, limit, 98)
+    return self::word_end(p3, limit)
+}
+
+fn after_module(limit: i64) i64 {
+    let first: i64 = self::skip_trivia(0, limit)
+    let mod: i64 = self::keyword_module(first, limit)
+    let name: i64 = self::skip_trivia(mod, limit)
+    let end: i64 = self::identifier(name, limit)
+    if mod < 0 { return first }
+    return self::local_boundary(end, limit)
+}
+
+fn after_pub(pos: i64, limit: i64) i64 {
+    let end: i64 = self::keyword_pub(pos, limit)
+    if end < 0 { return pos }
+    return self::skip_trivia(end, limit)
+}
+
+fn function_name(pos: i64, limit: i64) i64 {
+    let start: i64 = self::after_pub(pos, limit)
+    let actual: i64 = self::after_unsafe(start, limit)
+    let end: i64 = self::keyword_fn(actual, limit)
+    return self::skip_trivia(end, limit)
+}
+
+fn function_body(name_end: i64, limit: i64) i64 {
+    let p1: i64 = self::punct(name_end, limit, 40)
+    let p2: i64 = self::parameters_end(p1, limit)
+    let p3: i64 = self::skip_trivia(p2, limit)
+    let p4: i64 = self::keyword_i64(p3, limit)
+    let p5: i64 = self::punct(p4, limit, 123)
+    return self::skip_trivia(p5, limit)
+}
+
+fn body_end(first: i64, limit: i64) i64 {
+    var pos: i64 = first
+    var byte: i64 = 0
+    var depth: i64 = 1
+    while pos >= 0 && pos < limit {
+        pos = self::skip_trivia(pos, limit)
+        byte = self::source_byte(pos, limit)
+        pos = self::structural_byte(pos, byte, limit)
+        if pos < 0 { return -1 }
+        depth = self::brace_depth(depth, byte)
+        if depth == 0 { return pos + 1 }
+        pos = pos + 1
+    }
+    return -1
+}
+
+fn brace_depth(depth: i64, byte: i64) i64 {
+    if byte == 123 { return depth + 1 }
+    if byte == 125 { return depth - 1 }
+    return depth
+}
+
+// Registry entry: source name start/end, body start/end, code offset,
+// parameter count, active image base (zero in layout pass), registry end,
+// native runtime offset, unit start/end, public flag, source extent,
+// local binding registry start/end, allocation registry start/end,
+// explicit unsafe depth, total native frame bytes, unsafe function flag,
+// global string table start/end and emitted data size (first record),
+// and entry stub call offset (entry record).
+// All source offsets are i64; only native rel32 displacements have a
+// representational limit. The registry precedes the emitted image.
+fn record(name: i64, end: i64, body: i64, tail: i64, argc: i64) i64 {
+    if bootstrap_io::append_word(name) < 0 { return -2 }
+    if bootstrap_io::append_word(end) < 0 { return -2 }
+    if bootstrap_io::append_word(body) < 0 { return -2 }
+    if bootstrap_io::append_word(tail) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(argc) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    return bootstrap_io::append_word(0)
+}
+
+fn times_256(value: i64) i64 {
+    let a: i64 = value + value
+    let b: i64 = a + a
+    let c: i64 = b + b
+    let d: i64 = c + c
+    let e: i64 = d + d
+    let f: i64 = e + e
+    let g: i64 = f + f
+    return g + g
+}
+
+fn word_at(offset: i64) i64 {
+    var pos: i64 = offset + 7
+    var value: i64 = 0
+    var byte: i64 = 0
+    while pos >= offset {
+        byte = bootstrap_io::buffer_at(pos)
+        value = self::times_256(value) + byte
+        pos = pos - 1
+    }
+    return value
+}
+
+fn same_name(a: i64, ae: i64, b: i64, be: i64) i64 {
+    var p: i64 = a
+    var q: i64 = b
+    var byte: i64 = 0
+    if ae - a != be - b { return 0 }
+    while p < ae {
+        byte = bootstrap_io::buffer_at(p)
+        if bootstrap_io::buffer_at(q) != byte { return 0 }
+        p = p + 1
+        q = q + 1
+    }
+    return 1
+}
+
+
+fn collect(first: i64, limit: i64) i64 {
+    let start: i64 = self::after_uses(first, limit)
+    return self::collect_unit(start, 0, limit, limit)
+}
+
+fn collect_unit(first: i64, unit: i64, limit: i64, source: i64) i64 {
+    var pos: i64 = self::skip_trivia(first, limit)
+    var entry_rec: i64 = -3
+    var last: i64 = 0
+    while pos >= 0 && pos < limit {
+        last = bootstrap_io::buffer_size()
+        pos = self::collect_record(pos, limit, last, unit, source)
+        if pos < 0 { return pos }
+        entry_rec = self::record_main(last, entry_rec)
+        pos = self::skip_trivia(pos, limit)
+    }
+    if pos != limit { return -1 }
+    return entry_rec
+}
+
+fn collect_record(pos: i64, limit: i64, last: i64, unit: i64, source: i64) i64 {
+    let start: i64 = self::after_pub(pos, limit)
+    let kw: i64 = self::keyword_const(start, limit)
+    let visibility: i64 = self::public_flag(pos, limit)
+    let tail: i64 = self::collect_decl(pos, limit, last, unit, source, kw)
+    if tail < 0 { return tail }
+    if self::record_context(last, unit, limit, source, visibility) < 0 { return -2 }
+    if self::record_unsafe_function(last, pos, limit) < 0 { return -2 }
+    if self::record_arity(last) < 0 { return self::evaluate_constant(last, limit) }
+    return tail
+}
+
+fn collect_decl(pos: i64, limit: i64, last: i64, unit: i64, source: i64, kw: i64) i64 {
+    if kw >= 0 { return self::collect_constant(kw, limit, last, unit, source) }
+    return self::collect_function(pos, limit, last, unit, source)
+}
+
+fn collect_function(pos: i64, limit: i64, last: i64, unit: i64, source: i64) i64 {
+    let name: i64 = self::function_name(pos, limit)
+    let end: i64 = self::identifier(name, limit)
+    let params: i64 = self::punct(end, limit, 40)
+    let argc: i64 = self::parameter_count(params, limit)
+    let body: i64 = self::function_body(end, limit)
+    let tail: i64 = self::body_end(body, limit)
+    if end < 0 { return -1 }
+    if argc < 0 { return -1 }
+    if body < 0 { return -1 }
+    if tail < 0 { return -1 }
+    if self::find_local_name(name, end, source, last, unit) >= 0 { return -1 }
+    if self::record(name, end, body, tail, argc) < 0 { return -2 }
+    return tail
+}
+
+fn record_main(rec: i64, old: i64) i64 {
+    let slot: i64 = rec + 8
+    let name: i64 = self::word_at(rec)
+    let end: i64 = self::word_at(slot)
+    if self::record_arity(rec) < 0 { return old }
+    return self::main_record(name, end, rec, old)
+}
+
+fn main_record(name: i64, end: i64, rec: i64, old: i64) i64 {
+    if self::keyword_main(name, end) == end { return rec }
+    return old
+}
+
+// Every generated function leaves its result in rdi, a private ABI.
+// The private scalar ABI passes arguments left-to-right on the stack.
+// A frame pointer keeps input slots stable during nested calls.
+fn named_program(limit: i64) i64 {
+    let start: i64 = self::after_module(limit)
+    if start < 0 { return 1 }
+    return self::collect_program(start, limit)
+}
+
+fn collect_program(start: i64, limit: i64) i64 {
+    let entry_rec: i64 = self::collect(start, limit)
+    let code: i64 = bootstrap_io::buffer_size()
+    if entry_rec == -2 { return 3 }
+    if entry_rec < 0 { return 1 }
+    return self::validate_program(limit, entry_rec, code)
+}
+
+fn generate_program(limit: i64, entry_rec: i64, registry: i64) i64 {
+    let code: i64 = bootstrap_io::buffer_size()
+    if self::begin_image(entry_rec, code) < 0 { return 3 }
+    return self::generate_layout(limit, entry_rec, registry, code)
+}
+
+fn generate_layout(limit: i64, entry_rec: i64, registry: i64, first_code: i64) i64 {
+    let status: i64 = self::generate(limit, registry, first_code, 0, 0)
+    if status != 0 { return status }
+    if self::emit_runtime() < 0 { return 3 }
+    if self::emit_string_data(limit) < 0 { return 3 }
+    return self::finish_layout(limit, entry_rec, registry, first_code)
+}
+
+fn finish_layout(limit: i64, entry_rec: i64, registry: i64, first_code: i64) i64 {
+    let code: i64 = bootstrap_io::buffer_size()
+    return self::generate_resolved(limit, entry_rec, registry, code, first_code)
+}
+
+fn generate_resolved(limit: i64, entry_rec: i64, registry: i64, code: i64, first_code: i64) i64 {
+    if self::begin_image(entry_rec, code) < 0 { return 3 }
+    return self::resolve_all(limit, entry_rec, registry, code, first_code)
+}
+
+fn resolve_all(limit: i64, entry_rec: i64, registry: i64, code: i64, first_code: i64) i64 {
+    let data_bytes: i64 = self::string_data_size(limit)
+    let runtime: i64 = code - first_code - 644 - data_bytes
+    let status: i64 = self::generate(limit, registry, code, code, runtime)
+    if status != 0 { return status }
+    if self::emit_runtime() < 0 { return 3 }
+    if self::emit_string_data(limit) < 0 { return 3 }
+    return self::verify_layout(entry_rec, first_code, code)
+}
+
+fn verify_layout(entry_rec: i64, registry: i64, code: i64) i64 {
+    let bytes: i64 = bootstrap_io::buffer_size() - code
+    if bytes != code - registry { return 1 }
+    return self::finish_named(entry_rec, code)
+}
+
+fn finish_named(entry_rec: i64, code: i64) i64 {
+    let slot: i64 = entry_rec + 32
+    let target: i64 = self::word_at(slot)
+    let offset_slot: i64 = entry_rec + 184
+    let offset: i64 = self::word_at(offset_slot)
+    let distance: i64 = target - offset - 5
+    let site: i64 = code + offset
+    if self::patch_call(site, distance) < 0 { return 1 }
+    return self::header_and_body(code)
+}
+
+fn generate(first: i64, registry: i64, code: i64, active: i64, runtime: i64) i64 {
+    var rec: i64 = first
+    var status: i64 = 0
+    while rec < registry {
+        status = self::generate_record(first, registry, code, active, runtime, rec)
+        if status != 0 { return status }
+        rec = rec + 208
+    }
+    return 0
+}
+
+fn generate_record(first: i64, registry: i64, code: i64, active: i64, runtime: i64, rec: i64) i64 {
+    let pos: i64 = bootstrap_io::buffer_size() - code
+    let unit_limit: i64 = self::record_unit_end(rec)
+    if self::record_arity(rec) < 0 { return 0 }
+    return self::generate_function(unit_limit, registry, pos, active, runtime, rec)
+}
+
+fn generate_function(first: i64, registry: i64, pos: i64, active: i64, runtime: i64, rec: i64) i64 {
+    let status: i64 = self::layout_record(rec, pos, registry, active, runtime)
+    let body_slot: i64 = rec + 16
+    let tail_slot: i64 = rec + 24
+    let body: i64 = self::word_at(body_slot)
+    let tail: i64 = self::word_at(tail_slot)
+    if status != 0 { return status }
+    if self::frame_enter() < 0 { return 3 }
+    if self::frame_reserve(rec) < 0 { return 3 }
+    return self::finish_function(body, tail, first, rec, registry)
+}
+
+fn finish_function(body: i64, tail: i64, first: i64, rec: i64, registry: i64) i64 {
+    let status: i64 = self::generate_locals(body, tail, first, rec, registry)
+    if status != 0 { return status }
+    if self::frame_leave() < 0 { return 3 }
+    return 0
+}
+
+fn layout_record(rec: i64, pos: i64, registry: i64, active: i64, runtime: i64) i64 {
+    let location: i64 = rec + 32
+    let base_slot: i64 = rec + 48
+    let registry_slot: i64 = rec + 56
+    let runtime_slot: i64 = rec + 64
+    let unsafe_slot: i64 = rec + 136
+    let flag_slot: i64 = rec + 152
+    let flag: i64 = self::word_at(flag_slot)
+    if active != 0 && self::word_at(location) != pos { return 1 }
+    if self::set_offset(location, pos) < 0 { return 3 }
+    if self::set_offset(base_slot, active) < 0 { return 3 }
+    if self::set_offset(registry_slot, registry) < 0 { return 3 }
+    if self::set_offset(runtime_slot, runtime) < 0 { return 3 }
+    if self::set_offset(unsafe_slot, flag) < 0 { return 3 }
+    return 0
+}
+
+fn generate_body(body: i64, tail: i64, limit: i64, rec: i64, code: i64) i64 {
+    let start: i64 = self::skip_trivia(body, limit)
+    return self::generate_arithmetic(start, tail, limit, rec)
+}
+
+
+fn call_name(start: i64, limit: i64) i64 {
+    let end: i64 = self::identifier(start, limit)
+    let col: i64 = self::punct(end, limit, 58)
+    let next: i64 = self::expect(col, limit, 58)
+    if col < 0 { return start }
+    return self::skip_trivia(next, limit)
+}
+
+
+fn optional_semi(pos: i64, limit: i64) i64 {
+    if self::source_byte(pos, limit) == 59 { return pos + 1 }
+    return pos
+}
+
+fn call_placeholder() i64 {
+    if bootstrap_io::append_byte(232) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    return bootstrap_io::append_byte(0)
+}
+
+
+
+
+
+fn patch_call(pos: i64, distance: i64) i64 {
+    let at: i64 = pos + 1
+    let wrapped: i64 = distance + 4294967296
+    if distance > 2147483647 { return -1 }
+    if distance < -2147483648 { return -1 }
+    if distance < 0 { return self::set_u32(at, wrapped) }
+    return self::set_u32(at, distance)
+}
+
+// Byte extraction uses bounded repeated subtraction (at most 255 times
+// per byte) so this stage does not need division or bitwise operations.
+fn digit(value: i64, place: i64) i64 {
+    var rest: i64 = value
+    var count: i64 = 0
+    while rest >= place {
+        rest = rest - place
+        count = count + 1
+    }
+    return count
+}
+
+fn remainder(value: i64, place: i64) i64 {
+    var rest: i64 = value
+    while rest >= place {
+        rest = rest - place
+    }
+    return rest
+}
+
+fn set_u32(pos: i64, value: i64) i64 {
+    if value < 0 { return -1 }
+    if value > 4294967295 { return -1 }
+    return self::set_u32_bytes(pos, value)
+}
+
+fn set_u32_bytes(pos: i64, value: i64) i64 {
+    let hi: i64 = self::digit(value, 16777216)
+    let r1: i64 = self::remainder(value, 16777216)
+    let m2: i64 = self::digit(r1, 65536)
+    let r2: i64 = self::remainder(r1, 65536)
+    let m1: i64 = self::digit(r2, 256)
+    let lo: i64 = self::remainder(r2, 256)
+    let p1: i64 = pos + 1
+    let p2: i64 = pos + 2
+    let p3: i64 = pos + 3
+    if bootstrap_io::buffer_set(pos, lo) < 0 { return -2 }
+    if bootstrap_io::buffer_set(p1, m1) < 0 { return -2 }
+    if bootstrap_io::buffer_set(p2, m2) < 0 { return -2 }
+    return bootstrap_io::buffer_set(p3, hi)
+}
+
+// The nonnegative i64 workspace offset is independent of rel32. Limit
+// relative displacements only at actual call sites, not registry offsets.
+fn set_offset(pos: i64, value: i64) i64 {
+    let b7: i64 = self::digit(value, 72057594037927936)
+    let r7: i64 = self::remainder(value, 72057594037927936)
+    let b6: i64 = self::digit(r7, 281474976710656)
+    let r6: i64 = self::remainder(r7, 281474976710656)
+    let b5: i64 = self::digit(r6, 1099511627776)
+    let r5: i64 = self::remainder(r6, 1099511627776)
+    let b4: i64 = self::digit(r5, 4294967296)
+    let r4: i64 = self::remainder(r5, 4294967296)
+    let p7: i64 = pos + 7
+    let p6: i64 = pos + 6
+    let p5: i64 = pos + 5
+    let p4: i64 = pos + 4
+    if value < 0 { return -1 }
+    if bootstrap_io::buffer_set(p7, b7) < 0 { return -2 }
+    if bootstrap_io::buffer_set(p6, b6) < 0 { return -2 }
+    if bootstrap_io::buffer_set(p5, b5) < 0 { return -2 }
+    if bootstrap_io::buffer_set(p4, b4) < 0 { return -2 }
+    return self::set_u32(pos, r4)
+}
+
+// Parse parameter tokens before compiling any body. Names are looked up
+// by their source spans; no independently maintained symbol strings.
+fn parameter_next(pos: i64, limit: i64) i64 {
+    let name: i64 = self::skip_trivia(pos, limit)
+    let end: i64 = self::identifier(name, limit)
+    let colon: i64 = self::punct(end, limit, 58)
+    let typ: i64 = self::skip_trivia(colon, limit)
+    let after: i64 = self::keyword_i64(typ, limit)
+    return self::skip_trivia(after, limit)
+}
+
+fn parameters_end(first: i64, limit: i64) i64 {
+    var pos: i64 = self::skip_trivia(first, limit)
+    var next: i64 = 0
+    if pos < 0 { return -1 }
+    if self::source_byte(pos, limit) == 41 { return pos + 1 }
+    while pos >= 0 && pos < limit {
+        next = self::parameter_next(pos, limit)
+        if next < 0 { return -1 }
+        if self::source_byte(next, limit) == 41 { return next + 1 }
+        if self::source_byte(next, limit) != 44 { return -1 }
+        pos = next + 1
+    }
+    return -1
+}
+
+fn parameter_count(first: i64, limit: i64) i64 {
+    var pos: i64 = self::skip_trivia(first, limit)
+    var name: i64 = 0
+    var end: i64 = 0
+    var next: i64 = 0
+    var count: i64 = 0
+    if pos < 0 { return -1 }
+    if self::source_byte(pos, limit) == 41 { return 0 }
+    while pos >= 0 && pos < limit {
+        name = self::skip_trivia(pos, limit)
+        end = self::identifier(name, limit)
+        if end < 0 { return -1 }
+        if self::parameter_index(name, end, first, name) >= 0 { return -1 }
+        next = self::parameter_next(pos, limit)
+        if next < 0 { return -1 }
+        count = count + 1
+        if self::source_byte(next, limit) == 41 { return count }
+        if self::source_byte(next, limit) != 44 { return -1 }
+        pos = next + 1
+    }
+    return -1
+}
+
+fn parameter_index(name: i64, end: i64, first: i64, limit: i64) i64 {
+    var pos: i64 = self::skip_trivia(first, limit)
+    var a: i64 = 0
+    var b: i64 = 0
+    var count: i64 = 0
+    while pos >= 0 && pos < limit {
+        a = self::skip_trivia(pos, limit)
+        b = self::identifier(a, limit)
+        if b < 0 { return -1 }
+        if self::same_name(name, end, a, b) == 1 { return count }
+        pos = self::parameter_next(pos, limit)
+        if self::source_byte(pos, limit) != 44 { return -1 }
+        pos = pos + 1
+        count = count + 1
+    }
+    return -1
+}
+
+fn record_arity(rec: i64) i64 {
+    let slot: i64 = rec + 40
+    return self::word_at(slot)
+}
+
+fn frame_enter() i64 {
+    // push rbp; mov rbp,rsp
+    if bootstrap_io::append_byte(85) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    return bootstrap_io::append_byte(229)
+}
+
+fn frame_leave() i64 {
+    if bootstrap_io::append_byte(201) < 0 { return -2 }
+    return bootstrap_io::append_byte(195)
+}
+
+fn times_eight(n: i64) i64 {
+    let a: i64 = n + n
+    let b: i64 = a + a
+    return b + b
+}
+
+fn record_parameter(name: i64, end: i64, rec: i64, limit: i64) i64 {
+    let slot: i64 = rec + 8
+    let fn_end: i64 = self::word_at(slot)
+    let first: i64 = self::punct(fn_end, limit, 40)
+    return self::parameter_index(name, end, first, limit)
+}
+
+fn frame_value(index: i64, rec: i64, op: i64) i64 {
+    let argc: i64 = self::record_arity(rec)
+    let distance: i64 = argc - index + 1
+    let disp: i64 = self::times_eight(distance)
+    if index < 0 { return -1 }
+    if index >= argc { return -1 }
+    if distance > 268435455 { return -1 }
+    return self::load_frame(disp, op)
+}
+
+fn append_u32(value: i64) i64 {
+    let hi: i64 = self::digit(value, 16777216)
+    let r1: i64 = self::remainder(value, 16777216)
+    let m2: i64 = self::digit(r1, 65536)
+    let r2: i64 = self::remainder(r1, 65536)
+    let m1: i64 = self::digit(r2, 256)
+    let lo: i64 = self::remainder(r2, 256)
+    if bootstrap_io::append_byte(lo) < 0 { return -2 }
+    if bootstrap_io::append_byte(m1) < 0 { return -2 }
+    if bootstrap_io::append_byte(m2) < 0 { return -2 }
+    return bootstrap_io::append_byte(hi)
+}
+
+fn load_frame(disp: i64, op: i64) i64 {
+    // mov rax,[rbp+disp32]
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(139) < 0 { return -2 }
+    if bootstrap_io::append_byte(133) < 0 { return -2 }
+    if self::append_u32(disp) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if op == 0 { return self::combine(137) }
+    if op == 43 { return self::combine(1) }
+    return self::combine(41)
+}
+
+fn is_call(start: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(start, limit)
+    let name: i64 = self::call_name(start, limit)
+    let end: i64 = self::identifier(name, limit)
+    let p: i64 = self::punct(end, limit, 40)
+    if self::ident_start(byte) == 0 { return 0 }
+    if p >= 0 { return 1 }
+    return 0
+}
+
+// Parse parameter references and decimal literals using the same
+// arithmetic semantics as the single-entry predecessor.
+fn arithmetic(start: i64, limit: i64, rec: i64, visible: i64) i64 {
+    var end: i64 = self::multiplicative(start, limit, rec, visible)
+    var pos: i64 = 0
+    var sep: i64 = 0
+    while end >= 0 && end < limit {
+        pos = self::skip_trivia(end, limit)
+        sep = self::source_byte(pos, limit)
+        if sep != 43 && sep != 45 { return end }
+        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        pos = pos + 1
+        end = self::additive_rhs(pos, limit, rec, visible, sep)
+    }
+    return end
+}
+
+fn additive_rhs(pos: i64, limit: i64, rec: i64, visible: i64, op: i64) i64 {
+    let end: i64 = self::multiplicative(pos, limit, rec, visible)
+    if end < 0 { return end }
+    if self::merge_call_value(op) < 0 { return -2 }
+    return end
+}
+
+fn arithmetic_term(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
+    let byte: i64 = self::source_byte(first, limit)
+    if byte == 34 { return self::string_term(first, limit, rec, op) }
+    if byte == 126 { return self::prefix_bitnot(first, limit, rec, op, visible) }
+    if self::general_minus(first, limit) == 1 { return self::prefix_negate(first, limit, rec, op, visible) }
+    if byte == 33 { return self::unary_value(first, limit, rec, op, visible) }
+    if byte == 40 { return self::parenthesized_value(first, limit, rec, op, visible) }
+    if self::is_call(first, limit) == 1 { return self::call_term(first, limit, rec, op, visible) }
+    if self::ident_start(byte) == 1 { return self::binding_term(first, limit, rec, op, visible) }
+    return self::number_term(first, limit, op)
+}
+
+fn binding_term(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
+    let name: i64 = self::call_name(first, limit)
+    let end: i64 = self::identifier(name, limit)
+    let local: i64 = self::local_index(name, end, rec, visible, limit)
+    let param: i64 = self::record_parameter(name, end, rec, limit)
+    if end < 0 { return -1 }
+    if name != first { return self::constant_term(first, name, end, limit, rec, op) }
+    if local >= 0 { return self::local_term(end, local, op) }
+    if param >= 0 { return self::parameter_term(first, end, limit, rec, op) }
+    return self::constant_term(first, name, end, limit, rec, op)
+}
+
+fn parameter_term(first: i64, end: i64, limit: i64, rec: i64, op: i64) i64 {
+    let index: i64 = self::record_parameter(first, end, rec, limit)
+    let status: i64 = self::frame_value(index, rec, op)
+    if status < 0 { return status }
+    return end
+}
+
+fn number_term(first: i64, limit: i64, op: i64) i64 {
+    let byte: i64 = self::source_byte(first, limit)
+    let next: i64 = first + 1
+    if self::hex_start(first, limit) >= 0 { return self::hex_term(first, limit, op, 0) }
+    if byte == 45 && self::hex_start(next, limit) >= 0 { return self::hex_term(next, limit, op, 1) }
+    if byte == 45 { return self::digits_term(next, limit, op, 3) }
+    return self::digits_term(first, limit, op, 2)
+}
+
+fn digits_term(first: i64, limit: i64, op: i64, state: i64) i64 {
+    var pos: i64 = first
+    var byte: i64 = self::source_byte(pos, limit)
+    var value: i64 = 0
+    if byte < 48 { return -1 }
+    if byte > 57 { return -1 }
+    while byte >= 48 && byte <= 57 {
+        if self::in_range(state, byte, value) == 0 { return -1 }
+        value = self::accumulate(state, byte, value)
+        pos = pos + 1
+        byte = self::source_byte(pos, limit)
+    }
+    return self::finish_number(pos, value, op, state)
+}
+
+fn finish_number(pos: i64, value: i64, op: i64, state: i64) i64 {
+    if self::commit_term(state, 32, value, op) < 0 { return -2 }
+    return pos
+}
+
+fn generate_arithmetic(start: i64, tail: i64, limit: i64, rec: i64) i64 {
+    let end: i64 = self::value_expression(start, limit, rec, start)
+    let after: i64 = self::skip_trivia(end, limit)
+    let semi: i64 = self::optional_semi(after, limit)
+    if end == -2 { return 3 }
+    if end < 0 { return 1 }
+    if self::punct(semi, limit, 125) != tail { return 1 }
+    return 0
+}
+
+fn call_arguments(first: i64, limit: i64, rec: i64, target: i64, visible: i64) i64 {
+    let count: i64 = self::call_arity(target)
+    var pos: i64 = self::skip_trivia(first, limit)
+    var narg: i64 = 0
+    var sep: i64 = 0
+    if self::source_byte(pos, limit) == 41 { return self::end_arguments(pos, rec, target, count, narg) }
+    while pos >= 0 && pos < limit {
+        if narg >= count { return -1 }
+        pos = self::value_expression(pos, limit, rec, visible)
+        if pos < 0 { return pos }
+        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        pos = self::skip_trivia(pos, limit)
+        narg = narg + 1
+        sep = self::source_byte(pos, limit)
+        if sep == 41 { return self::end_arguments(pos, rec, target, count, narg) }
+        if sep != 44 { return -1 }
+        pos = pos + 1
+        pos = self::skip_trivia(pos, limit)
+    }
+    return -1
+}
+
+
+fn end_arguments(pos: i64, rec: i64, target: i64, count: i64, narg: i64) i64 {
+    let size: i64 = self::times_eight(count)
+    if count != narg { return -1 }
+    if count > 268435454 { return -1 }
+    if target < -100 { return self::finish_raw_emit(pos, target, count) }
+    if target < 0 { return self::finish_runtime_emit(pos, rec, target, count) }
+    return self::finish_call_emit(pos, rec, target, size)
+}
+
+fn finish_call_emit(pos: i64, rec: i64, target: i64, size: i64) i64 {
+    let status: i64 = self::emit_named_call(rec, target)
+    if status < 0 { return status }
+    if size == 0 { return pos + 1 }
+    if self::discard_args(size) != 0 { return -2 }
+    return pos + 1
+}
+
+fn emit_named_call(rec: i64, target: i64) i64 {
+    let slot: i64 = rec + 48
+    let base: i64 = self::word_at(slot)
+    let target_slot: i64 = target + 32
+    let dest: i64 = self::word_at(target_slot)
+    let pos: i64 = bootstrap_io::buffer_size()
+    let distance: i64 = dest - pos + base - 5
+    if self::call_placeholder() < 0 { return -2 }
+    if base == 0 { return 0 }
+    return self::patch_call(pos, distance)
+}
+
+fn discard_args(size: i64) i64 {
+    // add rsp,imm32. Width is constrained by the actual instruction.
+    if bootstrap_io::append_byte(72) < 0 { return 3 }
+    if bootstrap_io::append_byte(129) < 0 { return 3 }
+    if bootstrap_io::append_byte(196) < 0 { return 3 }
+    if self::append_u32(size) < 0 { return 3 }
+    return 0
+}
+
+fn keyword_let(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 108)
+    let p2: i64 = self::expect(p1, limit, 101)
+    let p3: i64 = self::expect(p2, limit, 116)
+    return self::word_end(p3, limit)
+}
+
+fn keyword_var(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 118)
+    let p2: i64 = self::expect(p1, limit, 97)
+    let p3: i64 = self::expect(p2, limit, 114)
+    return self::word_end(p3, limit)
+}
+
+fn local_keyword(pos: i64, limit: i64) i64 {
+    let imm: i64 = self::keyword_let(pos, limit)
+    if imm >= 0 { return imm }
+    return self::keyword_var(pos, limit)
+}
+
+fn local_initializer(name_end: i64, limit: i64) i64 {
+    let direct: i64 = self::punct(name_end, limit, 61)
+    let p1: i64 = self::punct(name_end, limit, 58)
+    let p2: i64 = self::skip_trivia(p1, limit)
+    let p3: i64 = self::keyword_i64(p2, limit)
+    let p4: i64 = self::punct(p3, limit, 61)
+    if direct >= 0 { return self::skip_trivia(direct, limit) }
+    return self::skip_trivia(p4, limit)
+}
+
+// A binding ends at a semicolon or a physical newline (possibly after
+// a line comment). Whitespace alone does not separate two statements.
+fn local_boundary(first: i64, limit: i64) i64 {
+    var pos: i64 = first
+    var byte: i64 = 0
+    var next: i64 = 0
+    while pos >= 0 && pos < limit {
+        byte = self::source_byte(pos, limit)
+        if byte == 59 { return pos + 1 }
+        if byte == 10 { return pos + 1 }
+        if byte == 13 { return pos + 1 }
+        next = self::trivia_step(pos, limit)
+        if next <= pos { return -1 }
+        pos = next
+    }
+    return -1
+}
+
+// Non-emitting scan over an already validated scalar initializer.
+// The generation pass performs the actual type/name/literal checks.
+fn scan_term(first: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(first, limit)
+    let next: i64 = first + 1
+    if byte == 34 { return self::string_end(first, limit) }
+    if byte == 126 { return self::scan_unary(next, limit) }
+    if self::general_minus(first, limit) == 1 { return self::scan_unary(next, limit) }
+    if self::hex_start(first, limit) >= 0 { return self::hex_end(first, limit) }
+    if byte == 45 && self::hex_start(next, limit) >= 0 { return self::hex_end(next, limit) }
+    if byte == 33 { return self::scan_unary(next, limit) }
+    if byte == 40 { return self::scan_parens(next, limit) }
+    if self::is_call(first, limit) == 1 { return self::scan_call(first, limit) }
+    if self::ident_start(byte) == 1 { return self::scan_binding_end(first, limit) }
+    if byte == 45 { return self::scan_digits(next, limit) }
+    return self::scan_digits(first, limit)
+}
+
+fn scan_digits(first: i64, limit: i64) i64 {
+    var pos: i64 = first
+    var byte: i64 = self::source_byte(pos, limit)
+    if byte < 48 { return -1 }
+    if byte > 57 { return -1 }
+    while byte >= 48 && byte <= 57 {
+        pos = pos + 1
+        byte = self::source_byte(pos, limit)
+    }
+    return pos
+}
+
+fn scan_arithmetic(first: i64, limit: i64) i64 {
+    var pos: i64 = self::skip_trivia(first, limit)
+    var end: i64 = 0
+    var byte: i64 = 0
+    var next: i64 = 0
+    while pos >= 0 && pos < limit {
+        end = self::scan_term(pos, limit)
+        if end < 0 { return -1 }
+        pos = self::skip_trivia(end, limit)
+        byte = self::source_byte(pos, limit)
+        next = self::scan_operator(pos, limit)
+        if next < 0 { return end }
+        pos = self::skip_trivia(next, limit)
+    }
+    return -1
+}
+
+
+fn local_index(name: i64, end: i64, rec: i64, visible: i64, limit: i64) i64 {
+    let first: i64 = self::binding_start(rec)
+    let last: i64 = self::binding_end(rec)
+    var pos: i64 = first
+    var count: i64 = 0
+    var found: i64 = -1
+    while pos < last {
+        found = self::visible_binding(name, end, pos, visible, count, found)
+        pos = pos + 40
+        count = count + 1
+    }
+    return found
+}
+
+fn local_term(end: i64, local: i64, op: i64) i64 {
+    let slot: i64 = local + 1
+    let distance: i64 = self::times_eight(slot)
+    let disp: i64 = 4294967296 - distance
+    if slot > 268435456 { return -1 }
+    if self::load_frame(disp, op) < 0 { return -2 }
+    return end
+}
+
+// Every initializer is generated in source order. The allocated slot
+// becomes visible only after its declaration, not in its initializer.
+fn generate_locals(body: i64, tail: i64, limit: i64, rec: i64, code: i64) i64 {
+    var pos: i64 = self::skip_trivia(body, limit)
+    var kw: i64 = 0
+    while pos >= 0 && pos < limit {
+        kw = self::keyword_return(pos, limit)
+        if kw >= 0 { return self::generate_return_tail(kw, tail, limit, rec) }
+        pos = self::body_step(pos, limit, rec)
+        if pos == -2 { return 3 }
+        if pos < 0 { return 1 }
+        pos = self::skip_trivia(pos, limit)
+    }
+    return 1
+}
+
+fn generate_return_tail(first: i64, tail: i64, limit: i64, rec: i64) i64 {
+    let next: i64 = self::block_return(first, limit, rec)
+    if next == -2 { return 3 }
+    if next < 0 { return 1 }
+    return self::validate_return_tail(next, tail, limit, rec)
+}
+
+fn validate_return_tail(first: i64, tail: i64, limit: i64, rec: i64) i64 {
+    let end: i64 = self::generate_block(first, limit, rec)
+    if end == -2 { return 3 }
+    if end != tail { return 1 }
+    return 0
+}
+
+// The same expression parser handles nested calls and binding initializers.
+// For a noninitial arithmetic term, spill the left operand before evaluating
+// arguments and restore it only after the callee and caller cleanup finish.
+fn call_term(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
+    let name: i64 = self::call_name(first, limit)
+    let end: i64 = self::identifier(name, limit)
+    let p1: i64 = self::punct(end, limit, 40)
+    let slot: i64 = rec + 56
+    let registry: i64 = self::word_at(slot)
+    let target: i64 = self::call_target(first, name, end, limit, rec, registry)
+    if first == name && self::keyword_alloc(first, limit) == end { return self::alloc_term(first, p1, limit, rec, op) }
+    if target == -1 { return -1 }
+    if self::save_operand(op) < 0 { return -2 }
+    return self::call_value(p1, limit, rec, op, visible, target)
+}
+
+fn save_operand(op: i64) i64 {
+    if op == 0 { return 0 }
+    return bootstrap_io::append_byte(87)
+}
+
+fn call_value(first: i64, limit: i64, rec: i64, op: i64, visible: i64, target: i64) i64 {
+    let end: i64 = self::call_arguments(first, limit, rec, target, visible)
+    if end < 0 { return end }
+    if op == 0 { return end }
+    if self::merge_call_value(op) < 0 { return -2 }
+    return end
+}
+
+fn merge_call_value(op: i64) i64 {
+    // mov rax,rdi; pop rdi; add/sub rdi,rax
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(248) < 0 { return -2 }
+    if bootstrap_io::append_byte(95) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if op == 43 { return self::combine(1) }
+    return self::combine(41)
+}
+
+// Non-emitting scan of a call in an already validated local initializer.
+fn scan_call(first: i64, limit: i64) i64 {
+    let name: i64 = self::call_name(first, limit)
+    let end: i64 = self::identifier(name, limit)
+    let open: i64 = self::punct(end, limit, 40)
+    return self::scan_parens(open, limit)
+}
+
+fn scan_parens(first: i64, limit: i64) i64 {
+    var pos: i64 = first
+    var byte: i64 = 0
+    var depth: i64 = 1
+    while pos >= 0 && pos < limit {
+        pos = self::skip_trivia(pos, limit)
+        byte = self::source_byte(pos, limit)
+        pos = self::structural_byte(pos, byte, limit)
+        if pos < 0 { return -1 }
+        depth = self::paren_depth(depth, byte)
+        if depth == 0 { return pos + 1 }
+        pos = pos + 1
+    }
+    return -1
+}
+
+fn paren_depth(depth: i64, byte: i64) i64 {
+    if byte == 40 { return depth + 1 }
+    if byte == 41 { return depth - 1 }
+    return depth
+}
+
+fn has_general_token(first: i64, limit: i64) i64 {
+    var pos: i64 = first
+    var byte: i64 = 0
+    while pos >= 0 && pos < limit {
+        pos = self::skip_trivia(pos, limit)
+        byte = self::source_byte(pos, limit)
+        if self::plain_expression_byte(byte) == 0 { return 1 }
+        pos = pos + 1
+    }
+    return 0
+}
+
+fn keyword_if(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 105)
+    let p2: i64 = self::expect(p1, limit, 102)
+    return self::word_end(p2, limit)
+}
+
+
+// A guarded early return branches over its return body when any
+// comparison is false. Each && clause has its own forward site;
+// recursively resolving the sites avoids a fixed-size fixup array.
+fn guard_clause(first: i64, limit: i64, rec: i64) i64 {
+    let after: i64 = self::compare_emit(first, limit, rec)
+    let site: i64 = bootstrap_io::buffer_size() - 6
+    let brace: i64 = self::expect(after, limit, 123)
+    if after < 0 { return after }
+    if brace < 0 { return -1 }
+    return self::if_body(brace, limit, rec, site)
+}
+
+fn compare_emit(first: i64, limit: i64, rec: i64) i64 {
+    let end: i64 = self::value_expression(first, limit, rec, first)
+    if end < 0 { return end }
+    if self::emit_false_jump() < 0 { return -2 }
+    return self::skip_trivia(end, limit)
+}
+
+fn inverse_comparison(pos: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(pos, limit)
+    let next: i64 = pos + 1
+    let following: i64 = self::source_byte(next, limit)
+    if byte == 61 && following == 61 { return 133 }
+    if byte == 33 && following == 61 { return 132 }
+    if byte == 60 && following == 61 { return 143 }
+    if byte == 62 && following == 61 { return 140 }
+    if byte == 60 { return 141 }
+    if byte == 62 { return 142 }
+    return -1
+}
+
+fn comparison_end(pos: i64, limit: i64) i64 {
+    let next: i64 = pos + 1
+    if self::source_byte(next, limit) == 61 { return next + 1 }
+    return next
+}
+
+
+
+
+
+
+fn keyword_while(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 119)
+    let p2: i64 = self::expect(p1, limit, 104)
+    let p3: i64 = self::expect(p2, limit, 105)
+    let p4: i64 = self::expect(p3, limit, 108)
+    let p5: i64 = self::expect(p4, limit, 101)
+    return self::word_end(p5, limit)
+}
+
+fn statement_step(pos: i64, limit: i64, rec: i64) i64 {
+    let guard: i64 = self::keyword_if(pos, limit)
+    let loop: i64 = self::keyword_while(pos, limit)
+    let stop: i64 = self::keyword_break(pos, limit)
+    let advance: i64 = self::keyword_continue(pos, limit)
+    if stop >= 0 { return self::break_loop(stop, limit, rec) }
+    if advance >= 0 { return self::continue_loop(advance, limit, rec) }
+    if guard >= 0 { return self::guard_clause(guard, limit, rec) }
+    if loop >= 0 { return self::loop_start(loop, limit, rec) }
+    if self::is_call(pos, limit) == 1 { return self::call_statement(pos, limit, rec) }
+    return self::assignment(pos, limit, rec)
+}
+
+fn loop_start(first: i64, limit: i64, rec: i64) i64 {
+    let head: i64 = bootstrap_io::buffer_size()
+    return self::loop_clause(first, limit, rec, head)
+}
+
+fn loop_clause(first: i64, limit: i64, rec: i64, head: i64) i64 {
+    let after: i64 = self::compare_emit(first, limit, rec)
+    let site: i64 = bootstrap_io::buffer_size() - 6
+    let brace: i64 = self::expect(after, limit, 123)
+    if after < 0 { return after }
+    if brace < 0 { return -1 }
+    return self::loop_block(brace, limit, rec, head, site)
+}
+
+
+
+
+
+fn loop_back(pos: i64, head: i64) i64 {
+    let site: i64 = bootstrap_io::buffer_size()
+    let distance: i64 = head - site - 5
+    let encoded: i64 = distance + 4294967296
+    if distance < -2147483648 { return -1 }
+    if distance >= 0 { return -1 }
+    if bootstrap_io::append_byte(233) < 0 { return -2 }
+    if self::append_u32(encoded) < 0 { return -2 }
+    return pos + 1
+}
+
+// Locate the existing initialized mutable binding. Parameters and let
+// bindings cannot be assigned. No assignment creates a new stack slot.
+fn writable_local(name: i64, end: i64, rec: i64, visible: i64, limit: i64) i64 {
+    let local: i64 = self::local_index(name, end, rec, visible, limit)
+    let slot: i64 = self::binding_record_at(rec, local)
+    if local < 0 { return -1 }
+    if self::binding_mutable(slot) == 0 { return -1 }
+    return local
+}
+
+
+fn assignment(pos: i64, limit: i64, rec: i64) i64 {
+    let end: i64 = self::identifier(pos, limit)
+    let eq: i64 = self::punct(end, limit, 61)
+    let local: i64 = self::writable_local(pos, end, rec, pos, limit)
+    if eq < 0 { return -1 }
+    if local < 0 { return -1 }
+    return self::assignment_value(eq, limit, rec, pos, local)
+}
+
+fn assignment_value(first: i64, limit: i64, rec: i64, visible: i64, local: i64) i64 {
+    let end: i64 = self::value_expression(first, limit, rec, visible)
+    let after: i64 = self::skip_trivia(end, limit)
+    let tail: i64 = self::local_boundary(end, limit)
+    if end < 0 { return end }
+    if self::store_local(local) < 0 { return -2 }
+    if self::source_byte(after, limit) == 125 { return after }
+    return tail
+}
+
+fn store_local(local: i64) i64 {
+    let slot: i64 = local + 1
+    let distance: i64 = self::times_eight(slot)
+    let disp: i64 = 4294967296 - distance
+    if slot > 268435456 { return -1 }
+    // mov [rbp+disp32],rdi
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(189) < 0 { return -2 }
+    return self::append_u32(disp)
+}
+
+// The native runtime keeps its checked workspace state in r13-r15,
+// which generated scalar code never uses. Initialize once at entry.
+fn runtime_init() i64 {
+    if bootstrap_io::append_byte(69) < 0 { return -2 }
+    if bootstrap_io::append_byte(49) < 0 { return -2 }
+    if bootstrap_io::append_byte(237) < 0 { return -2 }
+    if bootstrap_io::append_byte(69) < 0 { return -2 }
+    if bootstrap_io::append_byte(49) < 0 { return -2 }
+    if bootstrap_io::append_byte(246) < 0 { return -2 }
+    if bootstrap_io::append_byte(69) < 0 { return -2 }
+    if bootstrap_io::append_byte(49) < 0 { return -2 }
+    return bootstrap_io::append_byte(255)
+}
+
+fn call_target(first: i64, name: i64, end: i64, limit: i64, rec: i64, registry: i64) i64 {
+    let io: i64 = self::keyword_bootstrap_io(first, limit)
+    let kind: i64 = self::raw_kind(first, end)
+    if first == name && kind > 0 { return self::raw_target(kind, rec) }
+    if io >= 0 && name > io { return self::runtime_target(name, end) }
+    return self::function_target(first, name, end, rec, registry)
+}
+
+fn runtime_target(name: i64, end: i64) i64 {
+    let kind: i64 = self::runtime_kind(name, end)
+    if kind < 0 { return -1 }
+    return 0 - kind - 10
+}
+
+fn call_arity(target: i64) i64 {
+    let kind: i64 = 0 - target - 10
+    let raw: i64 = 0 - target - 100
+    if target < -100 { return self::raw_arity(raw) }
+    if target < 0 { return self::runtime_arity(kind) }
+    return self::record_arity(target)
+}
+
+fn runtime_arity(kind: i64) i64 {
+    if kind == 1 { return 0 }
+    if kind == 6 { return 0 }
+    if kind == 7 { return 0 }
+    if kind == 9 { return 2 }
+    if kind == 10 { return 2 }
+    return 1
+}
+
+fn runtime_offset(kind: i64) i64 {
+    if kind == 1 { return 0 }
+    if kind == 2 { return 73 }
+    if kind == 3 { return 147 }
+    if kind == 4 { return 229 }
+    if kind == 5 { return 257 }
+    if kind == 6 { return 460 }
+    if kind == 7 { return 572 }
+    if kind == 8 { return 464 }
+    if kind == 9 { return 485 }
+    if kind == 10 { return 525 }
+    return -1
+}
+
+fn finish_runtime_emit(pos: i64, rec: i64, target: i64, count: i64) i64 {
+    let kind: i64 = 0 - target - 10
+    if self::runtime_args(count) < 0 { return -2 }
+    return self::finish_runtime_call(pos, rec, kind)
+}
+
+// Adapt the private stack ABI to the same scalar SysV helper ABI used
+// by the predecessor: pop arguments in reverse order, result rax->rdi.
+fn runtime_args(count: i64) i64 {
+    if count == 0 { return 0 }
+    if count == 1 { return bootstrap_io::append_byte(95) }
+    if bootstrap_io::append_byte(94) < 0 { return -2 }
+    return bootstrap_io::append_byte(95)
+}
+
+fn finish_runtime_call(pos: i64, rec: i64, kind: i64) i64 {
+    let status: i64 = self::emit_runtime_call(rec, kind)
+    if status < 0 { return status }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(199) < 0 { return -2 }
+    return pos + 1
+}
+
+fn emit_runtime_call(rec: i64, kind: i64) i64 {
+    let slot: i64 = rec + 48
+    let base: i64 = self::word_at(slot)
+    let rslot: i64 = rec + 64
+    let runtime: i64 = self::word_at(rslot)
+    let offset: i64 = self::runtime_offset(kind)
+    let site: i64 = bootstrap_io::buffer_size()
+    let distance: i64 = base + runtime + offset - site - 5
+    if offset < 0 { return -1 }
+    if self::call_placeholder() < 0 { return -2 }
+    if base == 0 { return 0 }
+    return self::patch_call(site, distance)
+}
+
+fn keyword_bootstrap_io(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 98)
+    let p2: i64 = self::expect(p1, limit, 111)
+    let p3: i64 = self::expect(p2, limit, 111)
+    let p4: i64 = self::expect(p3, limit, 116)
+    let p5: i64 = self::expect(p4, limit, 115)
+    let p6: i64 = self::expect(p5, limit, 116)
+    let p7: i64 = self::expect(p6, limit, 114)
+    let p8: i64 = self::expect(p7, limit, 97)
+    let p9: i64 = self::expect(p8, limit, 112)
+    let p10: i64 = self::expect(p9, limit, 95)
+    let p11: i64 = self::expect(p10, limit, 105)
+    let p12: i64 = self::expect(p11, limit, 111)
+    return self::word_end(p12, limit)
+}
+
+fn keyword_read_byte(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 114)
+    let p2: i64 = self::expect(p1, limit, 101)
+    let p3: i64 = self::expect(p2, limit, 97)
+    let p4: i64 = self::expect(p3, limit, 100)
+    let p5: i64 = self::expect(p4, limit, 95)
+    let p6: i64 = self::expect(p5, limit, 98)
+    let p7: i64 = self::expect(p6, limit, 121)
+    let p8: i64 = self::expect(p7, limit, 116)
+    let p9: i64 = self::expect(p8, limit, 101)
+    return self::word_end(p9, limit)
+}
+
+fn keyword_write_byte(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 119)
+    let p2: i64 = self::expect(p1, limit, 114)
+    let p3: i64 = self::expect(p2, limit, 105)
+    let p4: i64 = self::expect(p3, limit, 116)
+    let p5: i64 = self::expect(p4, limit, 101)
+    let p6: i64 = self::expect(p5, limit, 95)
+    let p7: i64 = self::expect(p6, limit, 98)
+    let p8: i64 = self::expect(p7, limit, 121)
+    let p9: i64 = self::expect(p8, limit, 116)
+    let p10: i64 = self::expect(p9, limit, 101)
+    return self::word_end(p10, limit)
+}
+
+fn keyword_write_word(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 119)
+    let p2: i64 = self::expect(p1, limit, 114)
+    let p3: i64 = self::expect(p2, limit, 105)
+    let p4: i64 = self::expect(p3, limit, 116)
+    let p5: i64 = self::expect(p4, limit, 101)
+    let p6: i64 = self::expect(p5, limit, 95)
+    let p7: i64 = self::expect(p6, limit, 119)
+    let p8: i64 = self::expect(p7, limit, 111)
+    let p9: i64 = self::expect(p8, limit, 114)
+    let p10: i64 = self::expect(p9, limit, 100)
+    return self::word_end(p10, limit)
+}
+
+fn keyword_append_byte(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 97)
+    let p2: i64 = self::expect(p1, limit, 112)
+    let p3: i64 = self::expect(p2, limit, 112)
+    let p4: i64 = self::expect(p3, limit, 101)
+    let p5: i64 = self::expect(p4, limit, 110)
+    let p6: i64 = self::expect(p5, limit, 100)
+    let p7: i64 = self::expect(p6, limit, 95)
+    let p8: i64 = self::expect(p7, limit, 98)
+    let p9: i64 = self::expect(p8, limit, 121)
+    let p10: i64 = self::expect(p9, limit, 116)
+    let p11: i64 = self::expect(p10, limit, 101)
+    return self::word_end(p11, limit)
+}
+
+fn keyword_append_word(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 97)
+    let p2: i64 = self::expect(p1, limit, 112)
+    let p3: i64 = self::expect(p2, limit, 112)
+    let p4: i64 = self::expect(p3, limit, 101)
+    let p5: i64 = self::expect(p4, limit, 110)
+    let p6: i64 = self::expect(p5, limit, 100)
+    let p7: i64 = self::expect(p6, limit, 95)
+    let p8: i64 = self::expect(p7, limit, 119)
+    let p9: i64 = self::expect(p8, limit, 111)
+    let p10: i64 = self::expect(p9, limit, 114)
+    let p11: i64 = self::expect(p10, limit, 100)
+    return self::word_end(p11, limit)
+}
+
+fn keyword_buffer_size(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 98)
+    let p2: i64 = self::expect(p1, limit, 117)
+    let p3: i64 = self::expect(p2, limit, 102)
+    let p4: i64 = self::expect(p3, limit, 102)
+    let p5: i64 = self::expect(p4, limit, 101)
+    let p6: i64 = self::expect(p5, limit, 114)
+    let p7: i64 = self::expect(p6, limit, 95)
+    let p8: i64 = self::expect(p7, limit, 115)
+    let p9: i64 = self::expect(p8, limit, 105)
+    let p10: i64 = self::expect(p9, limit, 122)
+    let p11: i64 = self::expect(p10, limit, 101)
+    return self::word_end(p11, limit)
+}
+
+fn keyword_flush_buffer(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 102)
+    let p2: i64 = self::expect(p1, limit, 108)
+    let p3: i64 = self::expect(p2, limit, 117)
+    let p4: i64 = self::expect(p3, limit, 115)
+    let p5: i64 = self::expect(p4, limit, 104)
+    let p6: i64 = self::expect(p5, limit, 95)
+    let p7: i64 = self::expect(p6, limit, 98)
+    let p8: i64 = self::expect(p7, limit, 117)
+    let p9: i64 = self::expect(p8, limit, 102)
+    let p10: i64 = self::expect(p9, limit, 102)
+    let p11: i64 = self::expect(p10, limit, 101)
+    let p12: i64 = self::expect(p11, limit, 114)
+    return self::word_end(p12, limit)
+}
+
+fn keyword_buffer_at(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 98)
+    let p2: i64 = self::expect(p1, limit, 117)
+    let p3: i64 = self::expect(p2, limit, 102)
+    let p4: i64 = self::expect(p3, limit, 102)
+    let p5: i64 = self::expect(p4, limit, 101)
+    let p6: i64 = self::expect(p5, limit, 114)
+    let p7: i64 = self::expect(p6, limit, 95)
+    let p8: i64 = self::expect(p7, limit, 97)
+    let p9: i64 = self::expect(p8, limit, 116)
+    return self::word_end(p9, limit)
+}
+
+fn keyword_buffer_set(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 98)
+    let p2: i64 = self::expect(p1, limit, 117)
+    let p3: i64 = self::expect(p2, limit, 102)
+    let p4: i64 = self::expect(p3, limit, 102)
+    let p5: i64 = self::expect(p4, limit, 101)
+    let p6: i64 = self::expect(p5, limit, 114)
+    let p7: i64 = self::expect(p6, limit, 95)
+    let p8: i64 = self::expect(p7, limit, 115)
+    let p9: i64 = self::expect(p8, limit, 101)
+    let p10: i64 = self::expect(p9, limit, 116)
+    return self::word_end(p10, limit)
+}
+
+fn keyword_flush_range(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 102)
+    let p2: i64 = self::expect(p1, limit, 108)
+    let p3: i64 = self::expect(p2, limit, 117)
+    let p4: i64 = self::expect(p3, limit, 115)
+    let p5: i64 = self::expect(p4, limit, 104)
+    let p6: i64 = self::expect(p5, limit, 95)
+    let p7: i64 = self::expect(p6, limit, 114)
+    let p8: i64 = self::expect(p7, limit, 97)
+    let p9: i64 = self::expect(p8, limit, 110)
+    let p10: i64 = self::expect(p9, limit, 103)
+    let p11: i64 = self::expect(p10, limit, 101)
+    return self::word_end(p11, limit)
+}
+
+fn runtime_kind(name: i64, end: i64) i64 {
+    if self::keyword_read_byte(name, end) == end { return 1 }
+    if self::keyword_write_byte(name, end) == end { return 2 }
+    if self::keyword_write_word(name, end) == end { return 3 }
+    if self::keyword_append_byte(name, end) == end { return 4 }
+    if self::keyword_append_word(name, end) == end { return 5 }
+    if self::keyword_buffer_size(name, end) == end { return 6 }
+    if self::keyword_flush_buffer(name, end) == end { return 7 }
+    if self::keyword_buffer_at(name, end) == end { return 8 }
+    if self::keyword_buffer_set(name, end) == end { return 9 }
+    if self::keyword_flush_range(name, end) == end { return 10 }
+    return -1
+}
+
+// Exact native helper bytes from compile0.as1 native_read..buf_end,
+// excluding the predecessor-specific buf_start entry stub. The cold
+// replay reassembles that annotated instruction source and compares
+// every emitted byte. Internal relative branches remain unchanged.
+fn emit_runtime() i64 {
+    // +000: 4883ec0831c031ff
+    if bootstrap_io::append_word(-58054003343457464) < 0 { return -2 }
+    // +008: 4889e6ba01000000
+    if bootstrap_io::append_word(7430637896) < 0 { return -2 }
+    // +016: 0f054883f8fc0f84
+    if bootstrap_io::append_word(-8930641391767780081) < 0 { return -2 }
+    // +024: e8ffffff4883f801
+    if bootstrap_io::append_word(142007737818021864) < 0 { return -2 }
+    // +032: 0f84180000004885
+    if bootstrap_io::append_word(-8842817868340362225) < 0 { return -2 }
+    // +040: c0b8feffffff0f85
+    if bootstrap_io::append_word(-8858580467037849408) < 0 { return -2 }
+    // +048: 0e000000b8ffffff
+    if bootstrap_io::append_word(-309237645298) < 0 { return -2 }
+    // +056: ffe9040000000fb6
+    if bootstrap_io::append_word(-5328039834155685377) < 0 { return -2 }
+    // +064: 042448984883c408
+    if bootstrap_io::append_word(631774195554460676) < 0 { return -2 }
+    // +072: c34881ffff000000
+    if bootstrap_io::append_word(1099503323331) < 0 { return -2 }
+    // +080: 0f97c084c00f8530
+    if bootstrap_io::append_word(3496218005258409743) < 0 { return -2 }
+    // +088: 00000057b8010000
+    if bootstrap_io::append_word(1891245228032) < 0 { return -2 }
+    // +096: 00bf010000004889
+    if bootstrap_io::append_word(-8554587492190142720) < 0 { return -2 }
+    // +104: e6ba010000000f05
+    if bootstrap_io::append_word(364510094840412902) < 0 { return -2 }
+    // +112: 4883f8fc0f84e2ff
+    if bootstrap_io::append_word(-8299045097798840) < 0 { return -2 }
+    // +120: ffff4883c4084883
+    if bootstrap_io::append_word(-8986923416308613121) < 0 { return -2 }
+    // +128: f8010f8503000000
+    if bootstrap_io::append_word(15117255160) < 0 { return -2 }
+    // +136: 31c0c348c7c0feff
+    if bootstrap_io::append_word(-350987801608143) < 0 { return -2 }
+    // +144: ffffc3574889e6ba
+    if bootstrap_io::append_word(-4979141394208391169) < 0 { return -2 }
+    // +152: 08000000b8010000
+    if bootstrap_io::append_word(1889785610248) < 0 { return -2 }
+    // +160: 00bf010000000f05
+    if bootstrap_io::append_word(364510094840413952) < 0 { return -2 }
+    // +168: 4883f8fc0f84eaff
+    if bootstrap_io::append_word(-6047245284113592) < 0 { return -2 }
+    // +176: ffff4885c00f841e
+    if bootstrap_io::append_word(2198899837607935999) < 0 { return -2 }
+    // +184: 0000000f98c184c9
+    if bootstrap_io::append_word(-3925800116329381888) < 0 { return -2 }
+    // +192: 0f85130000004801
+    if bootstrap_io::append_word(92323792362374415) < 0 { return -2 }
+    // +200: c64829c20f85caff
+    if bootstrap_io::append_word(-15053346013886266) < 0 { return -2 }
+    // +208: ffff4883c40831c0
+    if bootstrap_io::append_word(-4597884104459354113) < 0 { return -2 }
+    // +216: c34883c40848c7c0
+    if bootstrap_io::append_word(-4555593295568090941) < 0 { return -2 }
+    // +224: feffffffc34881ff
+    if bootstrap_io::append_word(-35667315391463426) < 0 { return -2 }
+    // +232: ff0000000f97c084
+    if bootstrap_io::append_word(-8880932374494314241) < 0 { return -2 }
+    // +240: c00f85cd000000ba
+    if bootstrap_io::append_word(-5044031579206905920) < 0 { return -2 }
+    // +248: 01000000e9050000
+    if bootstrap_io::append_word(6498285518849) < 0 { return -2 }
+    // +256: 00ba080000005752
+    if bootstrap_io::append_word(5933211034084489728) < 0 { return -2 }
+    // +264: 4c89f84c29f04839
+    if bootstrap_io::append_word(4127813118660741452) < 0 { return -2 }
+    // +272: d00f93c084c00f85
+    if bootstrap_io::append_word(-8858650265615396912) < 0 { return -2 }
+    // +280: 810000004d85ff0f
+    if bootstrap_io::append_word(1152786595389112449) < 0 { return -2 }
+    // +288: 853f000000b80900
+    if bootstrap_io::append_word(2735584929922949) < 0 { return -2 }
+    // +296: 000031ffbe001000
+    if bootstrap_io::append_word(4504419952558080) < 0 { return -2 }
+    // +304: 00ba0300000041ba
+    if bootstrap_io::append_word(-5025735709168518656) < 0 { return -2 }
+    // +312: 2200000049c7c0ff
+    if bootstrap_io::append_word(-17795282162941918) < 0 { return -2 }
+    // +320: ffffff4531c90f05
+    if bootstrap_io::append_word(364731308305285119) < 0 { return -2 }
+    // +328: 4885c00f98c184c9
+    if bootstrap_io::append_word(-3925800116316764856) < 0 { return -2 }
+    // +336: 0f856a0000004989
+    if bootstrap_io::append_word(-8554306017206565617) < 0 { return -2 }
+    // +344: c541bf00100000e9
+    if bootstrap_io::append_word(-1657324594140331579) < 0 { return -2 }
+    // +352: 390000004b8d143f
+    if bootstrap_io::append_word(4545413277185736761) < 0 { return -2 }
+    // +360: 4885d20f98c184c9
+    if bootstrap_io::append_word(-3925800116315585208) < 0 { return -2 }
+    // +368: 0f854a0000004c89
+    if bootstrap_io::append_word(-8553461592278530801) < 0 { return -2 }
+    // +376: ef4c89fe41ba0100
+    if bootstrap_io::append_word(486267582762223) < 0 { return -2 }
+    // +384: 0000b8190000000f
+    if bootstrap_io::append_word(1080863911000408064) < 0 { return -2 }
+    // +392: 054885c00f98c184
+    if bootstrap_io::append_word(-8880649796776015867) < 0 { return -2 }
+    // +400: c90f852900000049
+    if bootstrap_io::append_word(5260204365465325513) < 0 { return -2 }
+    // +408: 89c54989d7595848
+    if bootstrap_io::append_word(5213015350937503113) < 0 { return -2 }
+    // +416: 83f9010f840c0000
+    if bootstrap_io::append_word(13761327004035) < 0 { return -2 }
+    // +424: 004b894435004983
+    if bootstrap_io::append_word(-8986651352657999104) < 0 { return -2 }
+    // +432: c60831c0c3438844
+    if bootstrap_io::append_word(4938271499433871558) < 0 { return -2 }
+    // +440: 350049ffc631c0c3
+    if bootstrap_io::append_word(-4341415310028898251) < 0 { return -2 }
+    // +448: 4883c41048c7c0fe
+    if bootstrap_io::append_word(-89852880214523064) < 0 { return -2 }
+    // +456: ffffffc34c89f0c3
+    if bootstrap_io::append_word(-4327808279104192513) < 0 { return -2 }
+    // +464: 4c39f70f93c084c0
+    if bootstrap_io::append_word(-4574319583640995508) < 0 { return -2 }
+    // +472: 0f85e6ffffff410f
+    if bootstrap_io::append_word(1099441259030152463) < 0 { return -2 }
+    // +480: b6443d00c34c39f7
+    if bootstrap_io::append_word(-632389872262495050) < 0 { return -2 }
+    // +488: 0f93c084c00f85d1
+    if bootstrap_io::append_word(-3349253428344745201) < 0 { return -2 }
+    // +496: ffffff4881feff00
+    if bootstrap_io::append_word(72055950290190335) < 0 { return -2 }
+    // +504: 00000f97c084c00f
+    if bootstrap_io::append_word(1135053068800294912) < 0 { return -2 }
+    // +512: 85bfffffff418874
+    if bootstrap_io::append_word(8397034072999706501) < 0 { return -2 }
+    // +520: 3d0031c0c34c39f7
+    if bootstrap_io::append_word(-632389869042073539) < 0 { return -2 }
+    // +528: 0f97c084c00f85a9
+    if bootstrap_io::append_word(-6231557189861861617) < 0 { return -2 }
+    // +536: ffffff4c89f04829
+    if bootstrap_io::append_word(2974892026371244031) < 0 { return -2 }
+    // +544: f84839c60f97c084
+    if bootstrap_io::append_word(-8880932371168671496) < 0 { return -2 }
+    // +552: c00f8595ffffff48
+    if bootstrap_io::append_word(5260204362982297536) < 0 { return -2 }
+    // +560: 89f2498d743d00e9
+    if bootstrap_io::append_word(-1657257092076408183) < 0 { return -2 }
+    // +568: 060000004c89ee4c
+    if bootstrap_io::append_word(5543519150850179078) < 0 { return -2 }
+    // +576: 89f24885d20f8436
+    if bootstrap_io::append_word(3928282171827614345) < 0 { return -2 }
+    // +584: 000000b801000000
+    if bootstrap_io::append_word(7381975040) < 0 { return -2 }
+    // +592: bf010000000f0548
+    if bootstrap_io::append_word(5189570638288781759) < 0 { return -2 }
+    // +600: 83f8fc0f84eaffff
+    if bootstrap_io::append_word(-23622051891069) < 0 { return -2 }
+    // +608: ff4885c00f845aff
+    if bootstrap_io::append_word(-46579642944632577) < 0 { return -2 }
+    // +616: ffff0f98c184c90f
+    if bootstrap_io::append_word(1137586347902500863) < 0 { return -2 }
+    // +624: 854fffffff4801c6
+    if bootstrap_io::append_word(-4178978714874327163) < 0 { return -2 }
+    // +632: 4829c20f85caffff
+    if bootstrap_io::append_word(-58802132866744) < 0 { return -2 }
+    if bootstrap_io::append_byte(255) < 0 { return -2 }
+    if bootstrap_io::append_byte(49) < 0 { return -2 }
+    if bootstrap_io::append_byte(192) < 0 { return -2 }
+    if bootstrap_io::append_byte(195) < 0 { return -2 }
+    return 0
+}
+
+// Scalar expression grammar: conjunction over comparisons over additive
+// operands. Values are canonical 0/1, and the right side of && is skipped
+// on a false left side, even if it contains native calls.
+fn value_expression(first: i64, limit: i64, rec: i64, visible: i64) i64 {
+    let end: i64 = self::logical_and(first, limit, rec, visible)
+    let pos: i64 = self::skip_trivia(end, limit)
+    let or1: i64 = self::expect(pos, limit, 124)
+    let or2: i64 = self::expect(or1, limit, 124)
+    if end < 0 { return end }
+    if or2 < 0 { return end }
+    return self::or_value(or2, limit, rec, visible)
+}
+
+fn logical_and(first: i64, limit: i64, rec: i64, visible: i64) i64 {
+    let end: i64 = self::bitwise_value(first, limit, rec, visible, 0)
+    let pos: i64 = self::skip_trivia(end, limit)
+    let and1: i64 = self::expect(pos, limit, 38)
+    let and2: i64 = self::expect(and1, limit, 38)
+    if end < 0 { return end }
+    if and2 < 0 { return end }
+    return self::and_value(and2, limit, rec, visible)
+}
+
+fn and_value(first: i64, limit: i64, rec: i64, visible: i64) i64 {
+    if self::emit_false_jump() < 0 { return -2 }
+    return self::and_rhs(first, limit, rec, visible)
+}
+
+fn and_rhs(first: i64, limit: i64, rec: i64, visible: i64) i64 {
+    let site: i64 = bootstrap_io::buffer_size() - 6
+    let end: i64 = self::logical_and(first, limit, rec, visible)
+    if end < 0 { return end }
+    if self::normalize_value(149) < 0 { return -2 }
+    return self::finish_and(end, site)
+}
+
+fn finish_and(end: i64, site: i64) i64 {
+    let distance: i64 = bootstrap_io::buffer_size() - site - 6
+    let field: i64 = site + 2
+    if distance > 2147483647 { return -1 }
+    if self::set_u32(field, distance) < 0 { return -2 }
+    return end
+}
+
+fn comparison_value(first: i64, limit: i64, rec: i64, visible: i64) i64 {
+    let end: i64 = self::shift_expression(first, limit, rec, visible)
+    let pos: i64 = self::skip_trivia(end, limit)
+    let inverse: i64 = self::inverse_comparison(pos, limit)
+    let next: i64 = self::comparison_end(pos, limit)
+    if end < 0 { return end }
+    if inverse < 0 { return end }
+    if bootstrap_io::append_byte(87) < 0 { return -2 }
+    return self::comparison_rhs(next, limit, rec, visible, inverse)
+}
+
+fn comparison_rhs(first: i64, limit: i64, rec: i64, visible: i64, inverse: i64) i64 {
+    let end: i64 = self::shift_expression(first, limit, rec, visible)
+    let cc: i64 = self::positive_condition(inverse)
+    if end < 0 { return end }
+    if self::compare_operands() < 0 { return -2 }
+    if self::set_bool(cc) < 0 { return -2 }
+    return end
+}
+
+fn positive_condition(inverse: i64) i64 {
+    if inverse == 132 { return 149 }
+    if inverse == 133 { return 148 }
+    if inverse == 140 { return 157 }
+    if inverse == 141 { return 156 }
+    if inverse == 142 { return 159 }
+    return 158
+}
+
+fn compare_operands() i64 {
+    // mov rax,rdi; pop rdi; cmp rdi,rax
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(248) < 0 { return -2 }
+    if bootstrap_io::append_byte(95) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(57) < 0 { return -2 }
+    return bootstrap_io::append_byte(199)
+}
+
+fn set_bool(cc: i64) i64 {
+    // setcc dil; movzx edi,dil
+    if bootstrap_io::append_byte(64) < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(cc) < 0 { return -2 }
+    if bootstrap_io::append_byte(199) < 0 { return -2 }
+    if bootstrap_io::append_byte(64) < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(182) < 0 { return -2 }
+    return bootstrap_io::append_byte(255)
+}
+
+fn test_value() i64 {
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(133) < 0 { return -2 }
+    return bootstrap_io::append_byte(255)
+}
+
+fn normalize_value(cc: i64) i64 {
+    if self::test_value() < 0 { return -2 }
+    return self::set_bool(cc)
+}
+
+fn emit_false_jump() i64 {
+    if self::test_value() < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(132) < 0 { return -2 }
+    return self::append_u32(0)
+}
+
+fn unary_value(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
+    let next: i64 = first + 1
+    let pos: i64 = self::skip_trivia(next, limit)
+    if self::save_operand(op) < 0 { return -2 }
+    return self::unary_rhs(pos, limit, rec, op, visible)
+}
+
+fn unary_rhs(pos: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
+    let end: i64 = self::arithmetic_term(pos, limit, rec, 0, visible)
+    if end < 0 { return end }
+    if self::normalize_value(148) < 0 { return -2 }
+    return self::finish_primary(end, op)
+}
+
+fn parenthesized_value(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
+    let next: i64 = first + 1
+    if self::save_operand(op) < 0 { return -2 }
+    return self::parenthesized_rhs(next, limit, rec, op, visible)
+}
+
+fn parenthesized_rhs(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
+    let end: i64 = self::value_expression(first, limit, rec, visible)
+    let close: i64 = self::punct(end, limit, 41)
+    if end < 0 { return end }
+    if close < 0 { return -1 }
+    return self::finish_primary(close, op)
+}
+
+fn finish_primary(end: i64, op: i64) i64 {
+    if op == 0 { return end }
+    if self::merge_call_value(op) < 0 { return -2 }
+    return end
+}
+
+fn scan_operator(pos: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(pos, limit)
+    let and1: i64 = self::expect(pos, limit, 38)
+    let and2: i64 = self::expect(and1, limit, 38)
+    let or1: i64 = self::expect(pos, limit, 124)
+    let or2: i64 = self::expect(or1, limit, 124)
+    let shift: i64 = self::shift_op(pos, limit)
+    if shift >= 0 { return pos + 2 }
+    if or2 >= 0 { return or2 }
+    if and2 >= 0 { return and2 }
+    if byte == 124 { return pos + 1 }
+    if byte == 94 { return pos + 1 }
+    if byte == 38 { return pos + 1 }
+    if byte == 42 { return pos + 1 }
+    if byte == 47 { return pos + 1 }
+    if byte == 37 { return pos + 1 }
+    if byte == 43 { return pos + 1 }
+    if byte == 45 { return pos + 1 }
+    if self::inverse_comparison(pos, limit) >= 0 { return self::comparison_end(pos, limit) }
+    return -1
+}
+
+fn plain_expression_byte(byte: i64) i64 {
+    if byte < 0 { return 1 }
+    if byte >= 48 && byte <= 57 { return 1 }
+    if byte == 43 { return 1 }
+    if byte == 45 { return 1 }
+    if byte == 59 { return 1 }
+    if byte == 125 { return 1 }
+    return 0
+}
+
+fn scan_unary(first: i64, limit: i64) i64 {
+    let pos: i64 = self::skip_trivia(first, limit)
+    return self::scan_term(pos, limit)
+}
+
+// Multiplication and signed division/remainder precede + and -. Spill
+// the left operand before evaluating the right; native idiv follows
+// the language's existing x86-64 division overflow/zero trap behavior.
+fn multiplicative(first: i64, limit: i64, rec: i64, visible: i64) i64 {
+    let start: i64 = self::skip_trivia(first, limit)
+    var end: i64 = self::arithmetic_term(start, limit, rec, 0, visible)
+    var pos: i64 = 0
+    var op: i64 = 0
+    while end >= 0 && end < limit {
+        pos = self::skip_trivia(end, limit)
+        op = self::source_byte(pos, limit)
+        if op != 42 && op != 47 && op != 37 { return end }
+        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        pos = pos + 1
+        pos = self::skip_trivia(pos, limit)
+        end = self::multiplicative_rhs(pos, limit, rec, visible, op)
+    }
+    return end
+}
+
+fn multiplicative_rhs(pos: i64, limit: i64, rec: i64, visible: i64, op: i64) i64 {
+    let end: i64 = self::arithmetic_term(pos, limit, rec, 0, visible)
+    if end < 0 { return end }
+    if self::emit_multiplicative(op) < 0 { return -2 }
+    return end
+}
+
+fn emit_multiplicative(op: i64) i64 {
+    if op == 42 { return self::emit_multiply() }
+    return self::emit_division(op)
+}
+
+fn emit_multiply() i64 {
+    // mov rax,rdi; pop rdi; imul rdi,rax
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(248) < 0 { return -2 }
+    if bootstrap_io::append_byte(95) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(175) < 0 { return -2 }
+    return bootstrap_io::append_byte(248)
+}
+
+fn emit_division(op: i64) i64 {
+    // mov rcx,rdi; pop rax; cqo; idiv rcx
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(249) < 0 { return -2 }
+    if bootstrap_io::append_byte(88) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(153) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(247) < 0 { return -2 }
+    if bootstrap_io::append_byte(249) < 0 { return -2 }
+    // mov rdi,rax (quotient) or mov rdi,rdx (remainder)
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if op == 37 { return bootstrap_io::append_byte(215) }
+    return bootstrap_io::append_byte(199)
+}
+
+fn shift_op(pos: i64, limit: i64) i64 {
+    let a: i64 = self::source_byte(pos, limit)
+    let next: i64 = pos + 1
+    let b: i64 = self::source_byte(next, limit)
+    if a == 60 && b == 60 { return 60 }
+    if a == 62 && b == 62 { return 62 }
+    return -1
+}
+
+fn shift_expression(first: i64, limit: i64, rec: i64, visible: i64) i64 {
+    var end: i64 = self::arithmetic(first, limit, rec, visible)
+    var pos: i64 = 0
+    var op: i64 = 0
+    while end >= 0 && end < limit {
+        pos = self::skip_trivia(end, limit)
+        op = self::shift_op(pos, limit)
+        if op < 0 { return end }
+        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        pos = pos + 2
+        end = self::shift_rhs(pos, limit, rec, visible, op)
+    }
+    return end
+}
+
+fn shift_rhs(pos: i64, limit: i64, rec: i64, visible: i64, op: i64) i64 {
+    let end: i64 = self::arithmetic(pos, limit, rec, visible)
+    if end < 0 { return end }
+    if self::emit_shift(op) < 0 { return -2 }
+    return end
+}
+
+fn emit_shift(op: i64) i64 {
+    // mov rcx,rdi; pop rdi; shl/sar rdi,cl
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(249) < 0 { return -2 }
+    if bootstrap_io::append_byte(95) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(211) < 0 { return -2 }
+    if op == 60 { return bootstrap_io::append_byte(231) }
+    return bootstrap_io::append_byte(255)
+}
+
+fn or_value(first: i64, limit: i64, rec: i64, visible: i64) i64 {
+    if self::normalize_value(149) < 0 { return -2 }
+    if self::emit_true_jump() < 0 { return -2 }
+    return self::or_rhs(first, limit, rec, visible)
+}
+
+fn emit_true_jump() i64 {
+    if self::test_value() < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(133) < 0 { return -2 }
+    return self::append_u32(0)
+}
+
+fn or_rhs(first: i64, limit: i64, rec: i64, visible: i64) i64 {
+    let site: i64 = bootstrap_io::buffer_size() - 6
+    let end: i64 = self::value_expression(first, limit, rec, visible)
+    if end < 0 { return end }
+    if self::normalize_value(149) < 0 { return -2 }
+    return self::finish_and(end, site)
+}
+
+// Constants use the same declaration name registry, with arity -1.
+// They are resolved into scalar immediates, never executable functions.
+fn keyword_const(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 99)
+    let p2: i64 = self::expect(p1, limit, 111)
+    let p3: i64 = self::expect(p2, limit, 110)
+    let p4: i64 = self::expect(p3, limit, 115)
+    let p5: i64 = self::expect(p4, limit, 116)
+    return self::word_end(p5, limit)
+}
+
+fn collect_constant(kw: i64, limit: i64, last: i64, unit: i64, source: i64) i64 {
+    let name: i64 = self::skip_trivia(kw, limit)
+    let end: i64 = self::identifier(name, limit)
+    let eq: i64 = self::punct(end, limit, 61)
+    let start: i64 = self::skip_trivia(eq, limit)
+    if end < 0 { return -1 }
+    if start < 0 { return -1 }
+    if self::find_local_name(name, end, source, last, unit) >= 0 { return -1 }
+    if self::record(name, end, 0, start, -1) < 0 { return -2 }
+    return start
+}
+
+
+
+
+fn const_shl(value: i64, count: i64) i64 {
+    var result: i64 = value
+    var n: i64 = count
+    while n > 0 {
+        result = result + result
+        n = n - 1
+    }
+    return result
+}
+
+
+fn validate_decimal(start: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(start, limit)
+    let next: i64 = start + 1
+    if byte == 45 { return self::validate_digits(next, limit, 3) }
+    return self::validate_digits(start, limit, 2)
+}
+
+fn validate_digits(start: i64, limit: i64, state: i64) i64 {
+    var pos: i64 = start
+    var byte: i64 = self::source_byte(pos, limit)
+    var value: i64 = 0
+    if byte < 48 { return -1 }
+    if byte > 57 { return -1 }
+    while byte >= 48 && byte <= 57 {
+        if self::in_range(state, byte, value) == 0 { return -1 }
+        value = self::accumulate(state, byte, value)
+        pos = pos + 1
+        byte = self::source_byte(pos, limit)
+    }
+    return pos
+}
+
+fn decimal_value(start: i64, end: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(start, limit)
+    let next: i64 = start + 1
+    if end < 0 { return 0 }
+    if byte == 45 { return self::negative_decimal(next, end, limit) }
+    return self::positive_decimal(start, end, limit)
+}
+
+fn positive_decimal(start: i64, end: i64, limit: i64) i64 {
+    let value: i64 = self::negative_decimal(start, end, limit)
+    return 0 - value
+}
+
+fn negative_decimal(start: i64, end: i64, limit: i64) i64 {
+    var pos: i64 = start
+    var value: i64 = 0
+    var byte: i64 = 0
+    while pos >= 0 && pos < end {
+        byte = self::source_byte(pos, limit)
+        value = self::accumulate(3, byte, value)
+        pos = pos + 1
+    }
+    return value
+}
+
+fn constant_term(first: i64, name: i64, end: i64, limit: i64, rec: i64, op: i64) i64 {
+    let slot: i64 = rec + 56
+    let registry: i64 = self::word_at(slot)
+    let target: i64 = self::resolve_symbol(first, name, end, rec, registry)
+    if target < 0 { return -1 }
+    if self::record_arity(target) >= 0 { return -1 }
+    return self::constant_operand(target, end, op)
+}
+
+fn constant_operand(target: i64, end: i64, op: i64) i64 {
+    let slot: i64 = target + 16
+    let value: i64 = self::word_at(slot)
+    if self::operand(value, op) < 0 { return -2 }
+    return end
+}
+
+fn function_target(first: i64, name: i64, end: i64, rec: i64, registry: i64) i64 {
+    let target: i64 = self::resolve_symbol(first, name, end, rec, registry)
+    if target < 0 { return -1 }
+    if self::record_arity(target) < 0 { return -1 }
+    if self::unsafe_function_flag(target) == 1 && self::unsafe_depth(rec) == 0 { return -1 }
+    return target
+}
+
+fn scan_binding_end(first: i64, limit: i64) i64 {
+    let name: i64 = self::call_name(first, limit)
+    return self::identifier(name, limit)
+}
+
+// A statement can be a scoped binding, nested block, or control operation.
+fn body_step(pos: i64, limit: i64, rec: i64) i64 {
+    let kw: i64 = self::local_keyword(pos, limit)
+    let open: i64 = self::expect(pos, limit, 123)
+    let raw: i64 = self::keyword_unsafe(pos, limit)
+    if raw >= 0 { return self::unsafe_block(raw, limit, rec) }
+    if open >= 0 { return self::generate_block(open, limit, rec) }
+    if kw >= 0 { return self::binding_statement(kw, pos, limit, rec) }
+    return self::statement_step(pos, limit, rec)
+}
+
+fn binding_statement(kw: i64, pos: i64, limit: i64, rec: i64) i64 {
+    let name: i64 = self::skip_trivia(kw, limit)
+    let end: i64 = self::identifier(name, limit)
+    let first: i64 = self::local_initializer(end, limit)
+    let local: i64 = self::binding_slot(rec, pos)
+    if end < 0 { return -1 }
+    if first < 0 { return -1 }
+    if local < 0 { return -1 }
+    return self::binding_init(first, pos, limit, rec, local)
+}
+
+fn binding_init(first: i64, pos: i64, limit: i64, rec: i64, local: i64) i64 {
+    let last: i64 = self::value_expression(first, limit, rec, pos)
+    if last < 0 { return last }
+    if self::store_local(local) < 0 { return -2 }
+    return self::statement_boundary(last, limit)
+}
+
+// Non-emitting scan over validated outer statements. The source boundary
+// prevents a binding after a guard from becoming visible inside that guard.
+
+
+
+
+
+// During constant evaluation the just-created registry record owns a
+// private cursor (+24) and error byte (+48). Earlier constants are visible;
+// the current record and later declarations are not. A full i64 value is
+// returned separately from success, including signed minimum and -1.
+fn evaluate_constant(rec: i64, limit: i64) i64 {
+    let value: i64 = self::eval_bits(rec, limit, 0)
+    let pos: i64 = self::const_cursor(rec)
+    let tail: i64 = self::local_boundary(pos, limit)
+    let slot: i64 = rec + 16
+    if self::const_bad(rec) != 0 { return -1 }
+    if tail < 0 { return -1 }
+    if self::set_signed_word(slot, value) < 0 { return -2 }
+    if self::const_move(rec, tail) < 0 { return -2 }
+    return tail
+}
+
+fn set_signed_word(pos: i64, value: i64) i64 {
+    let low: i64 = value + 9223372036854775807 + 1
+    if value >= 0 { return self::set_offset(pos, value) }
+    return self::set_negative_word(pos, low)
+}
+
+fn set_negative_word(pos: i64, low: i64) i64 {
+    let high: i64 = pos + 7
+    if self::set_offset(pos, low) < 0 { return -2 }
+    return self::set_high_bit(high)
+}
+
+fn set_high_bit(pos: i64) i64 {
+    let byte: i64 = bootstrap_io::buffer_at(pos) + 128
+    return bootstrap_io::buffer_set(pos, byte)
+}
+
+fn const_cursor(rec: i64) i64 {
+    let slot: i64 = rec + 24
+    return self::word_at(slot)
+}
+
+fn const_move(rec: i64, pos: i64) i64 {
+    let slot: i64 = rec + 24
+    return self::set_offset(slot, pos)
+}
+
+fn const_bad(rec: i64) i64 {
+    let slot: i64 = rec + 48
+    return bootstrap_io::buffer_at(slot)
+}
+
+fn const_error(rec: i64) i64 {
+    let slot: i64 = rec + 48
+    if bootstrap_io::buffer_set(slot, 1) < 0 { return 0 }
+    return 0
+}
+
+fn const_position(rec: i64, limit: i64) i64 {
+    let current: i64 = self::const_cursor(rec)
+    return self::skip_trivia(current, limit)
+}
+
+fn eval_shift(rec: i64, limit: i64) i64 {
+    var value: i64 = self::eval_add(rec, limit)
+    var pos: i64 = 0
+    var op: i64 = 0
+    var rhs: i64 = 0
+    while self::const_bad(rec) == 0 {
+        pos = self::const_position(rec, limit)
+        op = self::shift_op(pos, limit)
+        if op < 0 { return value }
+        pos = pos + 2
+        if self::const_move(rec, pos) < 0 { return self::const_error(rec) }
+        rhs = self::eval_add(rec, limit)
+        if rhs < 0 { return self::const_error(rec) }
+        if rhs > 63 { return self::const_error(rec) }
+        value = self::const_shift_op(value, rhs, op)
+    }
+    return 0
+}
+
+fn const_shift_op(value: i64, count: i64, op: i64) i64 {
+    if op == 60 { return self::const_shl(value, count) }
+    return self::const_sar(value, count)
+}
+
+fn eval_add(rec: i64, limit: i64) i64 {
+    var value: i64 = self::eval_mul(rec, limit)
+    var pos: i64 = 0
+    var op: i64 = 0
+    var rhs: i64 = 0
+    while self::const_bad(rec) == 0 {
+        pos = self::const_position(rec, limit)
+        op = self::source_byte(pos, limit)
+        if op != 43 && op != 45 { return value }
+        pos = pos + 1
+        if self::const_move(rec, pos) < 0 { return self::const_error(rec) }
+        rhs = self::eval_mul(rec, limit)
+        value = self::const_add_op(value, rhs, op)
+    }
+    return 0
+}
+
+fn const_add_op(a: i64, b: i64, op: i64) i64 {
+    if op == 43 { return a + b }
+    return a - b
+}
+
+fn eval_mul(rec: i64, limit: i64) i64 {
+    var value: i64 = self::eval_atom(rec, limit)
+    var pos: i64 = 0
+    var op: i64 = 0
+    var rhs: i64 = 0
+    while self::const_bad(rec) == 0 {
+        pos = self::const_position(rec, limit)
+        op = self::source_byte(pos, limit)
+        if op != 42 && op != 47 && op != 37 { return value }
+        pos = pos + 1
+        if self::const_move(rec, pos) < 0 { return self::const_error(rec) }
+        rhs = self::eval_atom(rec, limit)
+        value = self::const_mul_op(value, rhs, op, rec)
+    }
+    return 0
+}
+
+fn const_mul_op(a: i64, b: i64, op: i64, rec: i64) i64 {
+    if op == 42 { return self::const_multiply(a, b) }
+    if b == 0 { return self::const_error(rec) }
+    if a == -9223372036854775808 && b == -1 { return self::const_error(rec) }
+    return self::const_divide(a, b, op)
+}
+
+fn eval_atom(rec: i64, limit: i64) i64 {
+    let pos: i64 = self::const_position(rec, limit)
+    let byte: i64 = self::source_byte(pos, limit)
+    let next: i64 = pos + 1
+    if byte == 126 { return self::eval_prefix(rec, limit, next, 126) }
+    if self::general_minus(pos, limit) == 1 { return self::eval_prefix(rec, limit, next, 45) }
+    if self::hex_start(pos, limit) >= 0 { return self::eval_hex(rec, limit, pos, 0) }
+    if byte == 45 && self::hex_start(next, limit) >= 0 { return self::eval_hex(rec, limit, next, 1) }
+    if byte == 40 { return self::eval_parenthesized(rec, limit, next) }
+    if self::ident_start(byte) == 1 { return self::eval_name(rec, limit, pos) }
+    return self::eval_number(rec, limit, pos)
+}
+
+fn eval_parenthesized(rec: i64, limit: i64, pos: i64) i64 {
+    if self::const_move(rec, pos) < 0 { return self::const_error(rec) }
+    return self::eval_paren_body(rec, limit)
+}
+
+fn eval_paren_body(rec: i64, limit: i64) i64 {
+    let value: i64 = self::eval_bits(rec, limit, 0)
+    let pos: i64 = self::const_position(rec, limit)
+    let next: i64 = self::expect(pos, limit, 41)
+    if next < 0 { return self::const_error(rec) }
+    if self::const_move(rec, next) < 0 { return self::const_error(rec) }
+    return value
+}
+
+fn eval_name(rec: i64, limit: i64, pos: i64) i64 {
+    let name: i64 = self::call_name(pos, limit)
+    let end: i64 = self::identifier(name, limit)
+    let target: i64 = self::resolve_symbol(pos, name, end, rec, rec)
+    let slot: i64 = target + 16
+    if end < 0 { return self::const_error(rec) }
+    if target < 0 { return self::const_error(rec) }
+    if self::record_arity(target) >= 0 { return self::const_error(rec) }
+    if self::const_move(rec, end) < 0 { return self::const_error(rec) }
+    return self::word_at(slot)
+}
+
+fn eval_number(rec: i64, limit: i64, pos: i64) i64 {
+    let end: i64 = self::validate_decimal(pos, limit)
+    let value: i64 = self::decimal_value(pos, end, limit)
+    if end < 0 { return self::const_error(rec) }
+    if self::const_move(rec, end) < 0 { return self::const_error(rec) }
+    return value
+}
+
+// Arithmetic on negative magnitudes represents the entire signed range,
+// including -2^63, without requiring multiplication/division in compile0.
+fn negative_magnitude(value: i64) i64 {
+    if value <= 0 { return value }
+    return 0 - value
+}
+
+fn largest_factor(dividend: i64, divisor: i64) i64 {
+    var chunk: i64 = divisor
+    var factor: i64 = -1
+    while chunk >= -4611686018427387904 && chunk + chunk >= dividend {
+        chunk = chunk + chunk
+        factor = factor + factor
+    }
+    return factor
+}
+
+fn scaled_factor(value: i64, factor: i64) i64 {
+    var result: i64 = value
+    var n: i64 = -1
+    while n != factor {
+        result = result + result
+        n = n + n
+    }
+    return result
+}
+
+fn const_multiply(a: i64, b: i64) i64 {
+    var remaining: i64 = self::negative_magnitude(b)
+    var factor: i64 = 0
+    var result: i64 = 0
+    while remaining < 0 {
+        factor = self::largest_factor(remaining, -1)
+        result = result + self::scaled_factor(a, factor)
+        remaining = remaining - factor
+    }
+    if b < 0 { return 0 - result }
+    return result
+}
+
+fn const_divide(a: i64, b: i64, op: i64) i64 {
+    let divisor: i64 = self::negative_magnitude(b)
+    var remaining: i64 = self::negative_magnitude(a)
+    var quot: i64 = 0
+    var factor: i64 = 0
+    var chunk: i64 = 0
+    while remaining <= divisor {
+        factor = self::largest_factor(remaining, divisor)
+        chunk = self::scaled_factor(divisor, factor)
+        remaining = remaining - chunk
+        quot = quot + factor
+    }
+    if op == 37 { return self::remainder_sign(a, remaining) }
+    if a >= 0 && b >= 0 { return 0 - quot }
+    if a < 0 && b < 0 { return 0 - quot }
+    return quot
+}
+
+fn remainder_sign(a: i64, remaining: i64) i64 {
+    if a < 0 { return remaining }
+    return 0 - remaining
+}
+
+fn const_sar(value: i64, count: i64) i64 {
+    var result: i64 = value
+    var n: i64 = count
+    while n > 0 {
+        result = self::const_half(result)
+        n = n - 1
+    }
+    return result
+}
+
+fn const_half(value: i64) i64 {
+    let half: i64 = self::const_divide(value, 2, 47)
+    let rem: i64 = self::const_divide(value, 2, 37)
+    if rem < 0 { return half - 1 }
+    return half
+}
+
+// A record names an exact source unit, not a concatenated text namespace.
+fn record_context(rec: i64, unit: i64, limit: i64, source: i64, visibility: i64) i64 {
+    let a: i64 = rec + 72
+    let b: i64 = rec + 80
+    let c: i64 = rec + 88
+    let d: i64 = rec + 96
+    if self::set_offset(a, unit) < 0 { return -2 }
+    if self::set_offset(b, limit) < 0 { return -2 }
+    if self::set_offset(c, visibility) < 0 { return -2 }
+    return self::set_offset(d, source)
+}
+
+fn record_unit(rec: i64) i64 {
+    let slot: i64 = rec + 72
+    return self::word_at(slot)
+}
+
+fn record_unit_end(rec: i64) i64 {
+    let slot: i64 = rec + 80
+    return self::word_at(slot)
+}
+
+fn record_public(rec: i64) i64 {
+    let slot: i64 = rec + 88
+    return self::word_at(slot)
+}
+
+fn record_source_end(rec: i64) i64 {
+    let slot: i64 = rec + 96
+    return self::word_at(slot)
+}
+
+fn public_flag(pos: i64, limit: i64) i64 {
+    if self::keyword_pub(pos, limit) >= 0 { return 1 }
+    return 0
+}
+
+fn find_local_name(name: i64, end: i64, first: i64, last: i64, unit: i64) i64 {
+    var rec: i64 = first
+    var a: i64 = 0
+    var b: i64 = 0
+    var slot: i64 = 0
+    while rec < last {
+        a = self::word_at(rec)
+        slot = rec + 8
+        b = self::word_at(slot)
+        if self::record_unit(rec) == unit && self::same_name(name, end, a, b) == 1 { return rec }
+        rec = rec + 208
+    }
+    return -1
+}
+
+fn module_name(unit: i64, limit: i64) i64 {
+    let first: i64 = self::skip_trivia(unit, limit)
+    let kw: i64 = self::keyword_module(first, limit)
+    return self::skip_trivia(kw, limit)
+}
+
+fn unit_header(unit: i64, limit: i64) i64 {
+    let first: i64 = self::skip_trivia(unit, limit)
+    let name: i64 = self::module_name(unit, limit)
+    let end: i64 = self::identifier(name, limit)
+    if name < 0 { return first }
+    return self::local_boundary(end, limit)
+}
+
+fn keyword_use(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 117)
+    let p2: i64 = self::expect(p1, limit, 115)
+    let p3: i64 = self::expect(p2, limit, 101)
+    return self::word_end(p3, limit)
+}
+
+fn use_name(pos: i64, limit: i64) i64 {
+    let kw: i64 = self::keyword_use(pos, limit)
+    return self::skip_trivia(kw, limit)
+}
+
+fn after_uses(first: i64, limit: i64) i64 {
+    var pos: i64 = self::skip_trivia(first, limit)
+    var name: i64 = 0
+    var end: i64 = 0
+    while pos >= 0 && pos < limit {
+        name = self::use_name(pos, limit)
+        if name < 0 { return pos }
+        end = self::identifier(name, limit)
+        pos = self::local_boundary(end, limit)
+        if pos < 0 { return -1 }
+        pos = self::skip_trivia(pos, limit)
+    }
+    return pos
+}
+
+fn find_module_unit(name: i64, end: i64, first: i64, last: i64) i64 {
+    var rec: i64 = first
+    var unit: i64 = 0
+    var limit: i64 = 0
+    var a: i64 = 0
+    var b: i64 = 0
+    while rec < last {
+        unit = self::record_unit(rec)
+        limit = self::record_unit_end(rec)
+        a = self::module_name(unit, limit)
+        b = self::identifier(a, limit)
+        if a >= 0 && self::same_name(name, end, a, b) == 1 { return unit }
+        rec = rec + 208
+    }
+    return -1
+}
+
+fn imported(name: i64, end: i64, unit: i64, limit: i64) i64 {
+    let first: i64 = self::unit_header(unit, limit)
+    var pos: i64 = self::skip_trivia(first, limit)
+    var a: i64 = 0
+    var b: i64 = 0
+    while pos >= 0 && pos < limit {
+        a = self::use_name(pos, limit)
+        if a < 0 { return 0 }
+        b = self::identifier(a, limit)
+        if self::same_name(name, end, a, b) == 1 { return 1 }
+        pos = self::local_boundary(b, limit)
+        pos = self::skip_trivia(pos, limit)
+    }
+    return 0
+}
+
+fn keyword_self(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 101)
+    let p3: i64 = self::expect(p2, limit, 108)
+    let p4: i64 = self::expect(p3, limit, 102)
+    return self::word_end(p4, limit)
+}
+
+// Bare and self-qualified names are confined to their own unit.
+// A foreign name requires an explicit use and public declaration.
+fn resolve_symbol(first: i64, name: i64, end: i64, rec: i64, stop: i64) i64 {
+    let unit: i64 = self::record_unit(rec)
+    let limit: i64 = self::record_unit_end(rec)
+    let source: i64 = self::record_source_end(rec)
+    let qualifier_end: i64 = self::identifier(first, limit)
+    if first == name { return self::find_local_name(name, end, source, stop, unit) }
+    if self::keyword_self(first, limit) == qualifier_end { return self::find_local_name(name, end, source, stop, unit) }
+    if self::imported(first, qualifier_end, unit, limit) == 0 { return -1 }
+    return self::resolve_import(first, qualifier_end, name, end, source, stop)
+}
+
+fn resolve_import(first: i64, qualifier_end: i64, name: i64, end: i64, source: i64, stop: i64) i64 {
+    let unit: i64 = self::find_module_unit(first, qualifier_end, source, stop)
+    let target: i64 = self::find_local_name(name, end, source, stop, unit)
+    if unit < 0 { return -1 }
+    if target < 0 { return -1 }
+    if self::record_public(target) != 1 { return -1 }
+    return target
+}
+
+fn validate_program(source: i64, entry_rec: i64, registry: i64) i64 {
+    if self::entry_arity_ok(entry_rec) == 0 { return 1 }
+    if self::validate_imports(source, registry) < 0 { return 1 }
+    return self::prepare_program(source, entry_rec, registry)
+}
+
+fn prepare_program(source: i64, entry_rec: i64, registry: i64) i64 {
+    let status: i64 = self::prepare_bindings(source, registry)
+    if status == -2 { return 3 }
+    if status < 0 { return 1 }
+    return self::prepare_data(source, entry_rec, registry)
+}
+
+fn prepare_data(source: i64, entry_rec: i64, registry: i64) i64 {
+    let status: i64 = self::prepare_strings(source, registry)
+    if status == -2 { return 3 }
+    if status < 0 { return 1 }
+    return self::generate_program(source, entry_rec, registry)
+}
+
+fn validate_imports(source: i64, registry: i64) i64 {
+    var rec: i64 = source
+    var unit: i64 = 0
+    var limit: i64 = 0
+    var previous: i64 = -1
+    while rec < registry {
+        unit = self::record_unit(rec)
+        limit = self::record_unit_end(rec)
+        if self::validate_unit_imports(unit, limit, source, registry, previous) < 0 { return -1 }
+        previous = unit
+        rec = rec + 208
+    }
+    return 0
+}
+
+fn validate_unit_imports(unit: i64, limit: i64, source: i64, registry: i64, previous: i64) i64 {
+    if unit == previous { return 0 }
+    return self::visit_unit(unit, limit, source, registry)
+}
+
+// Transport only: ZCR1 LF, then decimal byte count LF and exact source
+// bytes for each unit, repeated to EOF. Dependencies precede the final
+// executable unit for constant evaluation. No source bytes are rewritten.
+fn bundle_magic(limit: i64) i64 {
+    let p1: i64 = self::expect(0, limit, 90)
+    let p2: i64 = self::expect(p1, limit, 67)
+    let p3: i64 = self::expect(p2, limit, 82)
+    let p4: i64 = self::expect(p3, limit, 49)
+    let p5: i64 = self::expect(p4, limit, 10)
+    if p5 == 5 { return 1 }
+    return 0
+}
+
+fn bundle_program(source: i64) i64 {
+    let entry: i64 = self::collect_bundle(source)
+    let registry: i64 = bootstrap_io::buffer_size()
+    if entry == -2 { return 3 }
+    if entry < 0 { return 1 }
+    return self::validate_program(source, entry, registry)
+}
+
+fn collect_bundle(source: i64) i64 {
+    var pos: i64 = 5
+    var start: i64 = 0
+    var limit: i64 = 0
+    var entry: i64 = -1
+    while pos < source {
+        start = self::frame_start(pos, source)
+        if start < 0 { return -1 }
+        limit = self::frame_end(pos, start, source)
+        if limit < 0 { return -1 }
+        entry = self::collect_frame(start, limit, source)
+        if entry == -2 { return -2 }
+        if entry == -1 { return -1 }
+        pos = limit
+    }
+    if pos != source { return -1 }
+    return entry
+}
+
+fn frame_start(pos: i64, source: i64) i64 {
+    let end: i64 = self::validate_digits(pos, source, 2)
+    return self::expect(end, source, 10)
+}
+
+fn frame_end(pos: i64, start: i64, source: i64) i64 {
+    let end: i64 = start - 1
+    let size: i64 = self::decimal_value(pos, end, source)
+    if size <= 0 { return -1 }
+    if size > source - start { return -1 }
+    return start + size
+}
+
+fn collect_frame(unit: i64, limit: i64, source: i64) i64 {
+    let name: i64 = self::module_name(unit, limit)
+    let end: i64 = self::identifier(name, limit)
+    let last: i64 = bootstrap_io::buffer_size()
+    let header: i64 = self::unit_header(unit, limit)
+    let first: i64 = self::after_uses(header, limit)
+    if first < 0 { return -1 }
+    if first >= limit { return -1 }
+    if name < 0 && limit != source { return -1 }
+    if name >= 0 && self::find_module_unit(name, end, source, last) >= 0 { return -1 }
+    return self::collect_unit(first, unit, limit, source)
+}
+
+fn reserved_module(unit: i64, limit: i64) i64 {
+    let name: i64 = self::module_name(unit, limit)
+    let end: i64 = self::identifier(name, limit)
+    if name < 0 { return 0 }
+    if self::keyword_self(name, limit) == end { return 1 }
+    if self::keyword_std(name, limit) == end { return 1 }
+    if self::keyword_bootstrap_io(name, limit) == end { return 1 }
+    return 0
+}
+
+
+fn keyword_std(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 116)
+    let p3: i64 = self::expect(p2, limit, 100)
+    return self::word_end(p3, limit)
+}
+
+// Before layout, the first declaration's code-offset field is available
+// as a three-state DFS mark. No separate fixed-size graph buffer is needed.
+// Mark 1 is an active dependency; 2 is a completely visited module.
+fn first_unit_record(unit: i64, source: i64, registry: i64) i64 {
+    var rec: i64 = source
+    while rec < registry {
+        if self::record_unit(rec) == unit { return rec }
+        rec = rec + 208
+    }
+    return -1
+}
+
+fn visit_unit(unit: i64, limit: i64, source: i64, registry: i64) i64 {
+    let rec: i64 = self::first_unit_record(unit, source, registry)
+    let mark: i64 = rec + 32
+    let state: i64 = self::word_at(mark)
+    if rec < 0 { return -1 }
+    if self::reserved_module(unit, limit) == 1 { return -1 }
+    if state == 1 { return -1 }
+    if state == 2 { return 0 }
+    if self::set_offset(mark, 1) < 0 { return -2 }
+    return self::visit_imports(unit, limit, source, registry, mark)
+}
+
+fn visit_imports(unit: i64, limit: i64, source: i64, registry: i64, mark: i64) i64 {
+    let first: i64 = self::unit_header(unit, limit)
+    var pos: i64 = self::skip_trivia(first, limit)
+    var name: i64 = 0
+    var end: i64 = 0
+    var target: i64 = 0
+    while pos >= 0 && pos < limit {
+        name = self::use_name(pos, limit)
+        if name < 0 { return self::set_offset(mark, 2) }
+        end = self::identifier(name, limit)
+        target = self::find_module_unit(name, end, source, registry)
+        if target < 0 { return -1 }
+        if self::visit_dependency(target, source, registry) < 0 { return -1 }
+        pos = self::local_boundary(end, limit)
+        pos = self::skip_trivia(pos, limit)
+    }
+    return self::set_offset(mark, 2)
+}
+
+fn visit_dependency(unit: i64, source: i64, registry: i64) i64 {
+    let rec: i64 = self::first_unit_record(unit, source, registry)
+    let limit: i64 = self::record_unit_end(rec)
+    if rec < 0 { return -1 }
+    return self::visit_unit(unit, limit, source, registry)
+}
+
+// Integer bitwise precedence: | below ^ below &, each above logical
+// conjunction and below comparisons. Double tokens remain short-circuit.
+fn bitop_at(pos: i64, limit: i64, level: i64) i64 {
+    let byte: i64 = self::source_byte(pos, limit)
+    let next: i64 = pos + 1
+    let following: i64 = self::source_byte(next, limit)
+    if level == 0 && byte == 124 && following != 124 { return 124 }
+    if level == 1 && byte == 94 { return 94 }
+    if level == 2 && byte == 38 && following != 38 { return 38 }
+    return -1
+}
+
+fn bitwise_value(first: i64, limit: i64, rec: i64, visible: i64, level: i64) i64 {
+    if level == 3 { return self::comparison_value(first, limit, rec, visible) }
+    return self::bitwise_chain(first, limit, rec, visible, level)
+}
+
+fn bitwise_chain(first: i64, limit: i64, rec: i64, visible: i64, level: i64) i64 {
+    let higher: i64 = level + 1
+    var end: i64 = self::bitwise_value(first, limit, rec, visible, higher)
+    var pos: i64 = 0
+    var op: i64 = 0
+    while end >= 0 && end < limit {
+        pos = self::skip_trivia(end, limit)
+        op = self::bitop_at(pos, limit, level)
+        if op < 0 { return end }
+        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        pos = pos + 1
+        end = self::bitwise_rhs(pos, limit, rec, visible, higher, op)
+    }
+    return end
+}
+
+fn bitwise_rhs(pos: i64, limit: i64, rec: i64, visible: i64, level: i64, op: i64) i64 {
+    let end: i64 = self::bitwise_value(pos, limit, rec, visible, level)
+    if end < 0 { return end }
+    if self::emit_bitop(op) < 0 { return -2 }
+    return end
+}
+
+fn emit_bitop(op: i64) i64 {
+    // mov rax,rdi; pop rdi; or/xor/and rdi,rax
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(248) < 0 { return -2 }
+    if bootstrap_io::append_byte(95) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if op == 124 { return self::combine(9) }
+    if op == 94 { return self::combine(49) }
+    return self::combine(33)
+}
+
+fn general_minus(first: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(first, limit)
+    let next: i64 = first + 1
+    let following: i64 = self::source_byte(next, limit)
+    if byte != 45 { return 0 }
+    if following >= 48 && following <= 57 { return 0 }
+    return 1
+}
+
+fn prefix_bitnot(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
+    let next: i64 = first + 1
+    let pos: i64 = self::skip_trivia(next, limit)
+    if self::save_operand(op) < 0 { return -2 }
+    return self::prefix_operand(pos, limit, rec, op, visible, 215)
+}
+
+fn prefix_negate(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
+    let next: i64 = first + 1
+    let pos: i64 = self::skip_trivia(next, limit)
+    if self::save_operand(op) < 0 { return -2 }
+    return self::prefix_operand(pos, limit, rec, op, visible, 223)
+}
+
+fn prefix_operand(pos: i64, limit: i64, rec: i64, op: i64, visible: i64, modrm: i64) i64 {
+    let end: i64 = self::arithmetic_term(pos, limit, rec, 0, visible)
+    if end < 0 { return end }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(247) < 0 { return -2 }
+    if bootstrap_io::append_byte(modrm) < 0 { return -2 }
+    return self::finish_primary(end, op)
+}
+
+fn hex_start(first: i64, limit: i64) i64 {
+    let next: i64 = self::expect(first, limit, 48)
+    return self::expect(next, limit, 120)
+}
+
+fn hex_digit(byte: i64) i64 {
+    if byte >= 48 && byte <= 57 { return byte - 48 }
+    if byte >= 65 && byte <= 70 { return byte - 55 }
+    if byte >= 97 && byte <= 102 { return byte - 87 }
+    return -1
+}
+
+fn times_sixteen(value: i64) i64 {
+    let a: i64 = value + value
+    let b: i64 = a + a
+    let c: i64 = b + b
+    return c + c
+}
+
+// Unsuffixed hexadecimal literals are signed nonnegative i64, as in
+// the live language spec. Leading zeroes do not create a width cap.
+fn hex_end(first: i64, limit: i64) i64 {
+    var pos: i64 = self::hex_start(first, limit)
+    var digit: i64 = self::hex_at(pos, limit)
+    var value: i64 = 0
+    if digit < 0 { return -1 }
+    while digit >= 0 {
+        if value > 576460752303423487 { return -1 }
+        value = self::times_sixteen(value) + digit
+        if value < 0 { return -1 }
+        pos = pos + 1
+        digit = self::hex_at(pos, limit)
+    }
+    return pos
+}
+
+fn hex_at(pos: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(pos, limit)
+    return self::hex_digit(byte)
+}
+
+fn hex_value(first: i64, end: i64, limit: i64) i64 {
+    var pos: i64 = self::hex_start(first, limit)
+    var value: i64 = 0
+    var digit: i64 = 0
+    while pos >= 0 && pos < end {
+        digit = self::hex_at(pos, limit)
+        value = self::times_sixteen(value) + digit
+        pos = pos + 1
+    }
+    return value
+}
+
+fn hex_term(first: i64, limit: i64, op: i64, negative: i64) i64 {
+    let end: i64 = self::hex_end(first, limit)
+    let value: i64 = self::hex_value(first, end, limit)
+    if end < 0 { return -1 }
+    if self::literal_sign_emit(value, negative, op) < 0 { return -2 }
+    return end
+}
+
+fn literal_sign_emit(value: i64, negative: i64, op: i64) i64 {
+    let neg: i64 = 0 - value
+    if negative == 1 { return self::operand(neg, op) }
+    return self::operand(value, op)
+}
+
+fn eval_bits(rec: i64, limit: i64, level: i64) i64 {
+    if level == 3 { return self::eval_shift(rec, limit) }
+    return self::eval_bitwise_chain(rec, limit, level)
+}
+
+fn eval_bitwise_chain(rec: i64, limit: i64, level: i64) i64 {
+    let higher: i64 = level + 1
+    var value: i64 = self::eval_bits(rec, limit, higher)
+    var pos: i64 = 0
+    var op: i64 = 0
+    var rhs: i64 = 0
+    while self::const_bad(rec) == 0 {
+        pos = self::const_position(rec, limit)
+        op = self::bitop_at(pos, limit, level)
+        if op < 0 { return value }
+        pos = pos + 1
+        if self::const_move(rec, pos) < 0 { return self::const_error(rec) }
+        rhs = self::eval_bits(rec, limit, higher)
+        value = self::const_bitwise(value, rhs, op)
+    }
+    return 0
+}
+
+// The predecessor lacks bitwise instructions. Extract one binary digit
+// at a time with signed floor-halves, then accumulate the 64-bit pattern.
+fn const_bitwise(left: i64, right: i64, op: i64) i64 {
+    var a: i64 = left
+    var b: i64 = right
+    var ha: i64 = 0
+    var hb: i64 = 0
+    var da: i64 = 0
+    var db: i64 = 0
+    var bit: i64 = 1
+    var result: i64 = 0
+    var n: i64 = 0
+    while n < 64 {
+        ha = self::const_half(a)
+        hb = self::const_half(b)
+        da = a - ha - ha
+        db = b - hb - hb
+        result = result + self::bit_contribution(da, db, bit, op)
+        a = ha
+        b = hb
+        bit = bit + bit
+        n = n + 1
+    }
+    return result
+}
+
+fn bit_contribution(a: i64, b: i64, bit: i64, op: i64) i64 {
+    let sum: i64 = a + b
+    if op == 124 && sum > 0 { return bit }
+    if op == 94 && sum == 1 { return bit }
+    if op == 38 && sum == 2 { return bit }
+    return 0
+}
+
+fn eval_prefix(rec: i64, limit: i64, next: i64, op: i64) i64 {
+    if self::const_move(rec, next) < 0 { return self::const_error(rec) }
+    return self::eval_prefix_value(rec, limit, op)
+}
+
+fn eval_prefix_value(rec: i64, limit: i64, op: i64) i64 {
+    let value: i64 = self::eval_atom(rec, limit)
+    if op == 126 { return -1 - value }
+    return 0 - value
+}
+
+fn eval_hex(rec: i64, limit: i64, first: i64, negative: i64) i64 {
+    let end: i64 = self::hex_end(first, limit)
+    let value: i64 = self::hex_value(first, end, limit)
+    if end < 0 { return self::const_error(rec) }
+    if self::const_move(rec, end) < 0 { return self::const_error(rec) }
+    if negative == 1 { return 0 - value }
+    return value
+}
+
+// First register every lexical binding in source order. A record contains
+// name start/end, declaration position, enclosing scope end, mutability.
+// Separate fixed frame slots prevent a loop from growing the stack on
+// each execution of an initializer. The registry itself grows on demand.
+fn binding_start(rec: i64) i64 {
+    let slot: i64 = rec + 104
+    return self::word_at(slot)
+}
+
+fn binding_end(rec: i64) i64 {
+    let slot: i64 = rec + 112
+    return self::word_at(slot)
+}
+
+fn binding_record_at(rec: i64, local: i64) i64 {
+    let first: i64 = self::binding_start(rec)
+    let a: i64 = self::times_eight(local)
+    let b: i64 = a + a + a + a + a
+    return first + b
+}
+
+fn binding_mutable(pos: i64) i64 {
+    let slot: i64 = pos + 32
+    return self::word_at(slot)
+}
+
+fn prepare_bindings(source: i64, registry: i64) i64 {
+    var rec: i64 = source
+    var status: i64 = 0
+    while rec < registry {
+        status = self::prepare_function_bindings(rec)
+        if status < 0 { return status }
+        rec = rec + 208
+    }
+    return 0
+}
+
+fn prepare_function_bindings(rec: i64) i64 {
+    let first: i64 = bootstrap_io::buffer_size()
+    let slot: i64 = rec + 104
+    let body_slot: i64 = rec + 16
+    let tail_slot: i64 = rec + 24
+    let body: i64 = self::word_at(body_slot)
+    let tail: i64 = self::word_at(tail_slot)
+    if self::record_arity(rec) < 0 { return 0 }
+    if self::set_offset(slot, first) < 0 { return -2 }
+    return self::prepare_function_body(rec, body, tail)
+}
+
+fn prepare_function_body(rec: i64, body: i64, tail: i64) i64 {
+    let limit: i64 = self::record_unit_end(rec)
+    let result: i64 = self::scan_binding_block(body, tail, rec, limit)
+    let slot: i64 = rec + 112
+    let end: i64 = bootstrap_io::buffer_size()
+    if result < 0 { return result }
+    if result != tail { return -1 }
+    if self::set_offset(slot, end) < 0 { return -2 }
+    return self::prepare_allocations(rec, body, tail, limit)
+}
+
+fn scan_binding_block(first: i64, tail: i64, rec: i64, limit: i64) i64 {
+    var pos: i64 = self::skip_trivia(first, limit)
+    while pos >= 0 && pos < tail {
+        if self::source_byte(pos, limit) == 125 { return pos + 1 }
+        pos = self::scan_binding_step(pos, tail, rec, limit)
+        if pos < 0 { return pos }
+        pos = self::skip_trivia(pos, limit)
+    }
+    return -1
+}
+
+fn scan_binding_step(pos: i64, tail: i64, rec: i64, limit: i64) i64 {
+    let kw: i64 = self::local_keyword(pos, limit)
+    let byte: i64 = self::source_byte(pos, limit)
+    let next: i64 = pos + 1
+    if byte == 34 { return self::string_end(pos, limit) }
+    if kw >= 0 { return self::scan_declaration(kw, pos, tail, rec, limit) }
+    if byte == 123 { return self::scan_nested_bindings(next, rec, limit) }
+    if self::ident_start(byte) == 1 { return self::identifier(pos, limit) }
+    return next
+}
+
+fn scan_nested_bindings(first: i64, rec: i64, limit: i64) i64 {
+    let tail: i64 = self::body_end(first, limit)
+    if tail < 0 { return -1 }
+    return self::scan_binding_block(first, tail, rec, limit)
+}
+
+fn scan_declaration(kw: i64, pos: i64, scope: i64, rec: i64, limit: i64) i64 {
+    let name: i64 = self::skip_trivia(kw, limit)
+    let end: i64 = self::identifier(name, limit)
+    let first: i64 = self::local_initializer(end, limit)
+    let tail: i64 = self::scan_arithmetic(first, limit)
+    let next: i64 = self::statement_boundary(tail, limit)
+    if end < 0 { return -1 }
+    if first < 0 { return -1 }
+    if tail < 0 { return -1 }
+    if next < 0 { return -1 }
+    return self::register_scanned_binding(name, end, pos, scope, rec, next)
+}
+
+fn register_scanned_binding(name: i64, end: i64, pos: i64, scope: i64, rec: i64, next: i64) i64 {
+    let limit: i64 = self::record_unit_end(rec)
+    let status: i64 = self::register_binding(name, end, pos, scope, rec, limit)
+    if status < 0 { return status }
+    return next
+}
+
+fn register_binding(name: i64, end: i64, decl: i64, scope: i64, rec: i64, limit: i64) i64 {
+    let slot: i64 = rec + 24
+    let outer: i64 = self::word_at(slot)
+    let first: i64 = self::binding_start(rec)
+    let last: i64 = bootstrap_io::buffer_size()
+    let mutability: i64 = self::binding_flag(decl, limit)
+    if outer == scope && self::record_parameter(name, end, rec, limit) >= 0 { return -1 }
+    if self::same_scope_binding(name, end, first, last, scope) == 1 { return -1 }
+    return self::append_binding(name, end, decl, scope, mutability)
+}
+
+fn binding_flag(pos: i64, limit: i64) i64 {
+    if self::keyword_var(pos, limit) >= 0 { return 1 }
+    return 0
+}
+
+fn same_scope_binding(name: i64, end: i64, first: i64, last: i64, scope: i64) i64 {
+    var pos: i64 = first
+    var a: i64 = 0
+    var b: i64 = 0
+    var slot: i64 = 0
+    var enclosing: i64 = 0
+    while pos < last {
+        a = self::word_at(pos)
+        slot = pos + 8
+        b = self::word_at(slot)
+        slot = pos + 24
+        enclosing = self::word_at(slot)
+        if enclosing == scope && self::same_name(name, end, a, b) == 1 { return 1 }
+        pos = pos + 40
+    }
+    return 0
+}
+
+fn append_binding(name: i64, end: i64, decl: i64, scope: i64, mutability: i64) i64 {
+    if bootstrap_io::append_word(name) < 0 { return -2 }
+    if bootstrap_io::append_word(end) < 0 { return -2 }
+    if bootstrap_io::append_word(decl) < 0 { return -2 }
+    if bootstrap_io::append_word(scope) < 0 { return -2 }
+    return bootstrap_io::append_word(mutability)
+}
+
+fn visible_binding(name: i64, end: i64, pos: i64, visible: i64, count: i64, found: i64) i64 {
+    let a: i64 = self::word_at(pos)
+    let bslot: i64 = pos + 8
+    let b: i64 = self::word_at(bslot)
+    let dslot: i64 = pos + 16
+    let decl: i64 = self::word_at(dslot)
+    let sslot: i64 = pos + 24
+    let scope: i64 = self::word_at(sslot)
+    if decl >= visible { return found }
+    if scope <= visible { return found }
+    if self::same_name(name, end, a, b) == 1 { return count }
+    return found
+}
+
+fn binding_slot(rec: i64, decl: i64) i64 {
+    let first: i64 = self::binding_start(rec)
+    let last: i64 = self::binding_end(rec)
+    var pos: i64 = first
+    var count: i64 = 0
+    var slot: i64 = 0
+    while pos < last {
+        slot = pos + 16
+        if self::word_at(slot) == decl { return count }
+        pos = pos + 40
+        count = count + 1
+    }
+    return -1
+}
+
+fn frame_bytes(rec: i64) i64 {
+    var pos: i64 = self::binding_start(rec)
+    let last: i64 = self::binding_end(rec)
+    var size: i64 = 0
+    while pos < last {
+        size = size + 8
+        if size > 2147483647 { return -1 }
+        pos = pos + 40
+    }
+    return size
+}
+
+fn frame_reserve(rec: i64) i64 {
+    let slot: i64 = rec + 144
+    let size: i64 = self::word_at(slot)
+    if size < 0 { return -1 }
+    if size == 0 { return 0 }
+    // sub rsp,imm32
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(129) < 0 { return -2 }
+    if bootstrap_io::append_byte(236) < 0 { return -2 }
+    return self::append_u32(size)
+}
+
+fn statement_boundary(last: i64, limit: i64) i64 {
+    let next: i64 = self::skip_trivia(last, limit)
+    if self::source_byte(next, limit) == 125 { return next }
+    return self::local_boundary(last, limit)
+}
+
+fn generate_block(first: i64, limit: i64, rec: i64) i64 {
+    var pos: i64 = self::skip_trivia(first, limit)
+    while pos >= 0 && pos < limit {
+        if self::source_byte(pos, limit) == 125 { return pos + 1 }
+        pos = self::block_step(pos, limit, rec)
+        if pos < 0 { return pos }
+        pos = self::skip_trivia(pos, limit)
+    }
+    return -1
+}
+
+fn block_step(pos: i64, limit: i64, rec: i64) i64 {
+    let kw: i64 = self::keyword_return(pos, limit)
+    let open: i64 = self::expect(pos, limit, 123)
+    if kw >= 0 { return self::block_return(kw, limit, rec) }
+    if open >= 0 { return self::generate_block(open, limit, rec) }
+    return self::body_step(pos, limit, rec)
+}
+
+fn block_return(first: i64, limit: i64, rec: i64) i64 {
+    let last: i64 = self::value_expression(first, limit, rec, first)
+    let next: i64 = self::statement_boundary(last, limit)
+    if last < 0 { return last }
+    if next < 0 { return -1 }
+    if self::frame_leave() < 0 { return -2 }
+    return next
+}
+
+fn call_statement(first: i64, limit: i64, rec: i64) i64 {
+    let last: i64 = self::value_expression(first, limit, rec, first)
+    if last < 0 { return last }
+    return self::statement_boundary(last, limit)
+}
+
+fn keyword_else(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 101)
+    let p2: i64 = self::expect(p1, limit, 108)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 101)
+    return self::word_end(p4, limit)
+}
+
+fn if_body(brace: i64, limit: i64, rec: i64, site: i64) i64 {
+    let end: i64 = self::generate_block(brace, limit, rec)
+    let next: i64 = self::skip_trivia(end, limit)
+    let otherwise: i64 = self::keyword_else(next, limit)
+    if end < 0 { return end }
+    if otherwise >= 0 { return self::else_body(otherwise, limit, rec, site) }
+    return self::finish_and(end, site)
+}
+
+fn else_body(first: i64, limit: i64, rec: i64, site: i64) i64 {
+    let jump: i64 = bootstrap_io::buffer_size()
+    if bootstrap_io::append_byte(233) < 0 { return -2 }
+    if self::append_u32(0) < 0 { return -2 }
+    if self::finish_and(first, site) < 0 { return -1 }
+    return self::else_tail(first, limit, rec, jump)
+}
+
+fn else_tail(first: i64, limit: i64, rec: i64, jump: i64) i64 {
+    let end: i64 = self::else_next(first, limit, rec)
+    let distance: i64 = bootstrap_io::buffer_size() - jump - 5
+    let field: i64 = jump + 1
+    if end < 0 { return end }
+    if distance > 2147483647 { return -1 }
+    if self::set_u32(field, distance) < 0 { return -2 }
+    return end
+}
+
+fn else_next(first: i64, limit: i64, rec: i64) i64 {
+    let pos: i64 = self::skip_trivia(first, limit)
+    let kw: i64 = self::keyword_if(pos, limit)
+    let brace: i64 = self::expect(pos, limit, 123)
+    if kw >= 0 { return self::guard_clause(kw, limit, rec) }
+    if brace < 0 { return -1 }
+    return self::generate_block(brace, limit, rec)
+}
+
+fn loop_block(brace: i64, limit: i64, rec: i64, head: i64, site: i64) i64 {
+    let head_slot: i64 = rec + 192
+    let break_slot: i64 = rec + 200
+    let old_head: i64 = self::word_at(head_slot)
+    let old_break: i64 = self::word_at(break_slot)
+    if self::set_offset(head_slot, head) < 0 { return -2 }
+    if self::set_offset(break_slot, 0) < 0 { return -2 }
+    return self::loop_inner(brace, limit, rec, site, old_head, old_break)
+}
+
+fn loop_inner(brace: i64, limit: i64, rec: i64, site: i64, old_head: i64, old_break: i64) i64 {
+    let close: i64 = self::generate_block(brace, limit, rec)
+    let head_slot: i64 = rec + 192
+    let break_slot: i64 = rec + 200
+    let head: i64 = self::word_at(head_slot)
+    let chain: i64 = self::word_at(break_slot)
+    let pos: i64 = close - 1
+    if self::set_offset(head_slot, old_head) < 0 { return -2 }
+    if self::set_offset(break_slot, old_break) < 0 { return -2 }
+    if close < 0 { return close }
+    return self::finish_loop(pos, head, site, chain)
+}
+
+fn finish_loop(pos: i64, head: i64, site: i64, chain: i64) i64 {
+    let end: i64 = self::loop_back(pos, head)
+    let target: i64 = bootstrap_io::buffer_size()
+    if end < 0 { return end }
+    if self::patch_breaks(chain, target) < 0 { return -1 }
+    return self::finish_and(end, site)
+}
+
+// A break's temporary displacement links to the previous break in the
+// innermost loop. Patch the chain only after its final exit is known.
+fn break_loop(first: i64, limit: i64, rec: i64) i64 {
+    let end: i64 = self::statement_boundary(first, limit)
+    let head_slot: i64 = rec + 192
+    let break_slot: i64 = rec + 200
+    let head: i64 = self::word_at(head_slot)
+    let previous: i64 = self::word_at(break_slot)
+    let site: i64 = bootstrap_io::buffer_size()
+    if end < 0 { return -1 }
+    if head == 0 { return -1 }
+    return self::link_break(end, site, previous, break_slot)
+}
+
+fn link_break(end: i64, site: i64, previous: i64, slot: i64) i64 {
+    let link: i64 = self::break_link(site, previous)
+    if link > 2147483647 { return -1 }
+    if bootstrap_io::append_byte(233) < 0 { return -2 }
+    if self::append_u32(link) < 0 { return -2 }
+    if self::set_offset(slot, site) < 0 { return -2 }
+    return end
+}
+
+fn read_link(site: i64) i64 {
+    let a: i64 = site + 1
+    let b: i64 = site + 2
+    let c: i64 = site + 3
+    let d: i64 = site + 4
+    let lo: i64 = bootstrap_io::buffer_at(a)
+    let m1: i64 = bootstrap_io::buffer_at(b)
+    let m2: i64 = bootstrap_io::buffer_at(c)
+    let hi: i64 = bootstrap_io::buffer_at(d)
+    let x0: i64 = self::times_256(hi)
+    let x: i64 = x0 + m2
+    let y0: i64 = self::times_256(x)
+    let y: i64 = y0 + m1
+    let z: i64 = self::times_256(y)
+    return z + lo
+}
+
+fn patch_breaks(chain: i64, target: i64) i64 {
+    var site: i64 = chain
+    var link: i64 = 0
+    var distance: i64 = 0
+    var field: i64 = 0
+    while site > 0 {
+        link = self::read_link(site)
+        distance = target - site - 5
+        field = site + 1
+        if distance < 0 { return -1 }
+        if distance > 2147483647 { return -1 }
+        if self::set_u32(field, distance) < 0 { return -2 }
+        if link == 0 { return 0 }
+        site = site - link
+    }
+    return 0
+}
+
+fn continue_loop(first: i64, limit: i64, rec: i64) i64 {
+    let end: i64 = self::statement_boundary(first, limit)
+    let head_slot: i64 = rec + 192
+    let head: i64 = self::word_at(head_slot)
+    let pos: i64 = end - 1
+    if end < 0 { return -1 }
+    if head == 0 { return -1 }
+    return self::loop_back(pos, head)
+}
+
+// The minimal compiler has a deliberately explicit unsafe context for
+// raw native memory and OS calls. No safety guarantee is made inside it.
+fn keyword_unsafe(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 117)
+    let p2: i64 = self::expect(p1, limit, 110)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 97)
+    let p5: i64 = self::expect(p4, limit, 102)
+    let p6: i64 = self::expect(p5, limit, 101)
+    return self::word_end(p6, limit)
+}
+
+fn unsafe_depth(rec: i64) i64 {
+    let slot: i64 = rec + 136
+    return self::word_at(slot)
+}
+
+fn unsafe_block(first: i64, limit: i64, rec: i64) i64 {
+    let brace: i64 = self::punct(first, limit, 123)
+    let slot: i64 = rec + 136
+    let depth: i64 = self::word_at(slot)
+    let next: i64 = depth + 1
+    if brace < 0 { return -1 }
+    if self::set_offset(slot, next) < 0 { return -2 }
+    return self::unsafe_body(brace, limit, rec, slot, depth)
+}
+
+fn unsafe_body(first: i64, limit: i64, rec: i64, slot: i64, depth: i64) i64 {
+    let end: i64 = self::generate_block(first, limit, rec)
+    if self::set_offset(slot, depth) < 0 { return -2 }
+    return end
+}
+
+fn raw_target(kind: i64, rec: i64) i64 {
+    if self::unsafe_depth(rec) == 0 { return -1 }
+    return 0 - kind - 100
+}
+
+fn raw_arity(kind: i64) i64 {
+    if kind == 3 { return 2 }
+    if kind == 4 { return 2 }
+    if kind == 5 { return 3 }
+    if kind == 6 { return 3 }
+    if kind == 7 { return 2 }
+    if kind == 10 { return 2 }
+    if kind == 12 { return 2 }
+    if kind == 13 { return 2 }
+    return 1
+}
+
+fn finish_raw_emit(pos: i64, target: i64, count: i64) i64 {
+    let kind: i64 = 0 - target - 100
+    if self::raw_args(count) < 0 { return -2 }
+    if self::emit_raw(kind) < 0 { return -2 }
+    return pos + 1
+}
+
+fn raw_args(count: i64) i64 {
+    if count == 1 { return bootstrap_io::append_byte(95) }
+    if count == 2 { return self::runtime_args(count) }
+    if bootstrap_io::append_byte(90) < 0 { return -2 }
+    return self::runtime_args(2)
+}
+
+fn emit_raw(kind: i64) i64 {
+    if kind == 1 { return self::emit_get8() }
+    if kind == 2 { return self::emit_get64() }
+    if kind == 3 { return self::emit_put8() }
+    if kind == 4 { return self::emit_put64() }
+    if kind == 5 { return self::emit_syscall(0) }
+    if kind == 6 { return self::emit_syscall(1) }
+    if kind == 7 { return self::emit_open() }
+    if kind == 8 { return self::emit_syscall(3) }
+    if kind == 9 { return self::emit_mem_alloc() }
+    if kind == 10 { return self::emit_syscall(11) }
+    if kind == 11 { return self::emit_syscall(60) }
+    if kind == 12 { return self::emit_stat() }
+    if kind == 13 { return self::emit_syscall(85) }
+    if kind == 14 { return self::emit_syscall(87) }
+    return -1
+}
+
+// Linux x86-64 stat writes its kernel ABI record only into temporary stack
+// storage; expose the four normalized fields to the 32-byte caller record.
+// On failure, leave the caller's record untouched.
+fn emit_stat() i64 {
+    // mov r8,rsi; sub rsp,160; mov rsi,rsp
+    if bootstrap_io::append_byte(73) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(240) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(129) < 0 { return -2 }
+    if bootstrap_io::append_byte(236) < 0 { return -2 }
+    if bootstrap_io::append_byte(160) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(230) < 0 { return -2 }
+    // stat; keep result in rdi; skip copy on failure
+    if bootstrap_io::append_byte(184) < 0 { return -2 }
+    if bootstrap_io::append_byte(4) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(5) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(199) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(133) < 0 { return -2 }
+    if bootstrap_io::append_byte(192) < 0 { return -2 }
+    if bootstrap_io::append_byte(117) < 0 { return -2 }
+    if bootstrap_io::append_byte(34) < 0 { return -2 }
+    // mode (u32), size, mtime seconds/nanoseconds
+    if bootstrap_io::append_byte(139) < 0 { return -2 }
+    if bootstrap_io::append_byte(68) < 0 { return -2 }
+    if bootstrap_io::append_byte(36) < 0 { return -2 }
+    if bootstrap_io::append_byte(24) < 0 { return -2 }
+    if bootstrap_io::append_byte(73) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(139) < 0 { return -2 }
+    if bootstrap_io::append_byte(68) < 0 { return -2 }
+    if bootstrap_io::append_byte(36) < 0 { return -2 }
+    if bootstrap_io::append_byte(48) < 0 { return -2 }
+    if bootstrap_io::append_byte(73) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(64) < 0 { return -2 }
+    if bootstrap_io::append_byte(8) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(139) < 0 { return -2 }
+    if bootstrap_io::append_byte(68) < 0 { return -2 }
+    if bootstrap_io::append_byte(36) < 0 { return -2 }
+    if bootstrap_io::append_byte(88) < 0 { return -2 }
+    if bootstrap_io::append_byte(73) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(64) < 0 { return -2 }
+    if bootstrap_io::append_byte(16) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(139) < 0 { return -2 }
+    if bootstrap_io::append_byte(68) < 0 { return -2 }
+    if bootstrap_io::append_byte(36) < 0 { return -2 }
+    if bootstrap_io::append_byte(96) < 0 { return -2 }
+    if bootstrap_io::append_byte(73) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(64) < 0 { return -2 }
+    if bootstrap_io::append_byte(24) < 0 { return -2 }
+    // restore scratch stack
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(129) < 0 { return -2 }
+    if bootstrap_io::append_byte(196) < 0 { return -2 }
+    if bootstrap_io::append_byte(160) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    if bootstrap_io::append_byte(0) < 0 { return -2 }
+    return bootstrap_io::append_byte(0)
+}
+
+fn emit_get8() i64 {
+    // movzx edi, byte ptr [rdi]
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(182) < 0 { return -2 }
+    return bootstrap_io::append_byte(63)
+}
+
+fn emit_get64() i64 {
+    // mov rdi, qword ptr [rdi]
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(139) < 0 { return -2 }
+    return bootstrap_io::append_byte(63)
+}
+
+fn emit_put8() i64 {
+    // mov byte ptr [rdi],sil
+    if bootstrap_io::append_byte(64) < 0 { return -2 }
+    if bootstrap_io::append_byte(136) < 0 { return -2 }
+    if bootstrap_io::append_byte(55) < 0 { return -2 }
+    return self::zero_result()
+}
+
+fn emit_put64() i64 {
+    // mov qword ptr [rdi],rsi
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(55) < 0 { return -2 }
+    return self::zero_result()
+}
+
+fn zero_result() i64 {
+    if bootstrap_io::append_byte(49) < 0 { return -2 }
+    return bootstrap_io::append_byte(255)
+}
+
+fn emit_syscall(number: i64) i64 {
+    // mov eax,number; syscall; mov rdi,rax
+    if bootstrap_io::append_byte(184) < 0 { return -2 }
+    if self::append_u32(number) < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(5) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    return bootstrap_io::append_byte(199)
+}
+
+fn emit_open() i64 {
+    // The two-argument legacy system-open primitive has no mode operand.
+    // Zero the unused third argument instead of passing uninitialized bits.
+    if bootstrap_io::append_byte(49) < 0 { return -2 }
+    if bootstrap_io::append_byte(210) < 0 { return -2 }
+    return self::emit_syscall(2)
+}
+
+fn emit_mem_alloc() i64 {
+    // Linux mmap(NULL, size, PROT_READ|PROT_WRITE,
+    // MAP_PRIVATE|MAP_ANONYMOUS, -1, 0); result retains negative errno.
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(254) < 0 { return -2 }
+    if bootstrap_io::append_byte(49) < 0 { return -2 }
+    if bootstrap_io::append_byte(255) < 0 { return -2 }
+    if bootstrap_io::append_byte(186) < 0 { return -2 }
+    if self::append_u32(3) < 0 { return -2 }
+    if bootstrap_io::append_byte(65) < 0 { return -2 }
+    if bootstrap_io::append_byte(186) < 0 { return -2 }
+    if self::append_u32(34) < 0 { return -2 }
+    if bootstrap_io::append_byte(73) < 0 { return -2 }
+    if bootstrap_io::append_byte(199) < 0 { return -2 }
+    if bootstrap_io::append_byte(192) < 0 { return -2 }
+    if self::append_u32(4294967295) < 0 { return -2 }
+    if bootstrap_io::append_byte(69) < 0 { return -2 }
+    if bootstrap_io::append_byte(49) < 0 { return -2 }
+    if bootstrap_io::append_byte(201) < 0 { return -2 }
+    return self::emit_syscall(9)
+}
+
+// Allocation-site registry stores source position and cumulative fixed
+// frame offset. Reserving fifteen extra bytes permits 16-byte alignment
+// even when a private-ABI caller has only eight-byte stack alignment.
+fn prepare_allocations(rec: i64, body: i64, tail: i64, limit: i64) i64 {
+    let first: i64 = bootstrap_io::buffer_size()
+    let slot: i64 = rec + 120
+    let size: i64 = self::frame_bytes(rec)
+    if size < 0 { return -1 }
+    if self::set_offset(slot, first) < 0 { return -2 }
+    return self::scan_allocations(rec, body, tail, limit, size)
+}
+
+fn scan_allocations(rec: i64, body: i64, tail: i64, limit: i64, size: i64) i64 {
+    var pos: i64 = self::skip_trivia(body, limit)
+    var total: i64 = size
+    var count: i64 = 0
+    while pos >= 0 && pos < tail {
+        count = self::alloc_site_size(pos, limit, rec)
+        if count < 0 { return -1 }
+        total = self::register_alloc_if(pos, count, total)
+        if total < 0 { return total }
+        pos = self::scan_token(pos, limit)
+        pos = self::skip_trivia(pos, limit)
+    }
+    return self::finish_allocations(rec, total)
+}
+
+fn scan_token(pos: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(pos, limit)
+    if byte == 34 { return self::string_end(pos, limit) }
+    if self::ident_start(byte) == 1 { return self::scan_qualified_token(pos, limit) }
+    return pos + 1
+}
+
+fn alloc_site_size(pos: i64, limit: i64, rec: i64) i64 {
+    let kw: i64 = self::keyword_alloc(pos, limit)
+    let open: i64 = self::punct(kw, limit, 40)
+    let first: i64 = self::skip_trivia(open, limit)
+    if kw < 0 { return 0 }
+    if open < 0 { return 0 }
+    return self::alloc_constant(first, limit, rec)
+}
+
+// During allocation discovery the function's image-base field is still
+// unused. Borrow the constant evaluator cursor and error flag, then restore
+// both before any layout or binding operation can observe the record.
+fn alloc_constant(first: i64, limit: i64, rec: i64) i64 {
+    let old: i64 = self::const_cursor(rec)
+    let flag: i64 = rec + 48
+    if self::const_move(rec, first) < 0 { return -2 }
+    return self::alloc_constant_value(limit, rec, old, flag)
+}
+
+fn alloc_constant_value(limit: i64, rec: i64, old: i64, flag: i64) i64 {
+    let size: i64 = self::eval_bits(rec, limit, 0)
+    let pos: i64 = self::const_cursor(rec)
+    let close: i64 = self::punct(pos, limit, 41)
+    let bad: i64 = self::const_bad(rec)
+    if self::const_move(rec, old) < 0 { return -2 }
+    if bootstrap_io::buffer_set(flag, 0) < 0 { return -2 }
+    if bad != 0 { return -1 }
+    if close < 0 { return -1 }
+    if size <= 0 { return -1 }
+    return size
+}
+
+fn register_alloc_if(pos: i64, size: i64, total: i64) i64 {
+    if size == 0 { return total }
+    if size > 2147483632 - total { return -1 }
+    return self::register_alloc(pos, size, total)
+}
+
+fn register_alloc(pos: i64, size: i64, total: i64) i64 {
+    let next: i64 = total + size + 15
+    if bootstrap_io::append_word(pos) < 0 { return -2 }
+    if bootstrap_io::append_word(next) < 0 { return -2 }
+    return next
+}
+
+fn finish_allocations(rec: i64, total: i64) i64 {
+    let end: i64 = bootstrap_io::buffer_size()
+    let slot: i64 = rec + 128
+    let frame: i64 = rec + 144
+    if self::set_offset(slot, end) < 0 { return -2 }
+    return self::set_offset(frame, total)
+}
+
+fn alloc_offset(rec: i64, site: i64) i64 {
+    let a: i64 = rec + 120
+    let b: i64 = rec + 128
+    var pos: i64 = self::word_at(a)
+    let last: i64 = self::word_at(b)
+    var slot: i64 = 0
+    while pos < last {
+        slot = pos + 8
+        if self::word_at(pos) == site { return self::word_at(slot) }
+        pos = pos + 16
+    }
+    return -1
+}
+
+fn alloc_term(site: i64, first: i64, limit: i64, rec: i64, op: i64) i64 {
+    let close: i64 = self::scan_parens(first, limit)
+    let offset: i64 = self::alloc_offset(rec, site)
+    let disp: i64 = 4294967296 - offset
+    if self::unsafe_depth(rec) == 0 { return -1 }
+    if offset < 0 { return -1 }
+    if close < 0 { return -1 }
+    if self::save_operand(op) < 0 { return -2 }
+    if self::emit_alloc_address(disp) < 0 { return -2 }
+    return self::finish_primary(close, op)
+}
+
+fn emit_alloc_address(disp: i64) i64 {
+    // lea rdi,[rbp+disp32]; add rdi,15; and rdi,-16
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(141) < 0 { return -2 }
+    if bootstrap_io::append_byte(189) < 0 { return -2 }
+    if self::append_u32(disp) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(131) < 0 { return -2 }
+    if bootstrap_io::append_byte(199) < 0 { return -2 }
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(131) < 0 { return -2 }
+    if bootstrap_io::append_byte(231) < 0 { return -2 }
+    return bootstrap_io::append_byte(240)
+}
+
+fn keyword_alloc(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 97)
+    let p2: i64 = self::expect(p1, limit, 108)
+    let p3: i64 = self::expect(p2, limit, 108)
+    let p4: i64 = self::expect(p3, limit, 111)
+    let p5: i64 = self::expect(p4, limit, 99)
+    return self::word_end(p5, limit)
+}
+
+fn keyword_get8(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 103)
+    let p2: i64 = self::expect(p1, limit, 101)
+    let p3: i64 = self::expect(p2, limit, 116)
+    let p4: i64 = self::expect(p3, limit, 56)
+    return self::word_end(p4, limit)
+}
+
+fn keyword_get64(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 103)
+    let p2: i64 = self::expect(p1, limit, 101)
+    let p3: i64 = self::expect(p2, limit, 116)
+    let p4: i64 = self::expect(p3, limit, 54)
+    let p5: i64 = self::expect(p4, limit, 52)
+    return self::word_end(p5, limit)
+}
+
+fn keyword_put8(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 112)
+    let p2: i64 = self::expect(p1, limit, 117)
+    let p3: i64 = self::expect(p2, limit, 116)
+    let p4: i64 = self::expect(p3, limit, 56)
+    return self::word_end(p4, limit)
+}
+
+fn keyword_put64(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 112)
+    let p2: i64 = self::expect(p1, limit, 117)
+    let p3: i64 = self::expect(p2, limit, 116)
+    let p4: i64 = self::expect(p3, limit, 54)
+    let p5: i64 = self::expect(p4, limit, 52)
+    return self::word_end(p5, limit)
+}
+
+fn keyword_sys_read(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 114)
+    let p6: i64 = self::expect(p5, limit, 101)
+    let p7: i64 = self::expect(p6, limit, 97)
+    let p8: i64 = self::expect(p7, limit, 100)
+    return self::word_end(p8, limit)
+}
+
+fn keyword_sys_write(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 119)
+    let p6: i64 = self::expect(p5, limit, 114)
+    let p7: i64 = self::expect(p6, limit, 105)
+    let p8: i64 = self::expect(p7, limit, 116)
+    let p9: i64 = self::expect(p8, limit, 101)
+    return self::word_end(p9, limit)
+}
+
+fn keyword_sys_open(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 111)
+    let p6: i64 = self::expect(p5, limit, 112)
+    let p7: i64 = self::expect(p6, limit, 101)
+    let p8: i64 = self::expect(p7, limit, 110)
+    return self::word_end(p8, limit)
+}
+
+fn keyword_sys_close(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 99)
+    let p6: i64 = self::expect(p5, limit, 108)
+    let p7: i64 = self::expect(p6, limit, 111)
+    let p8: i64 = self::expect(p7, limit, 115)
+    let p9: i64 = self::expect(p8, limit, 101)
+    return self::word_end(p9, limit)
+}
+
+fn keyword_sys_mem_alloc(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 109)
+    let p6: i64 = self::expect(p5, limit, 101)
+    let p7: i64 = self::expect(p6, limit, 109)
+    let p8: i64 = self::expect(p7, limit, 95)
+    let p9: i64 = self::expect(p8, limit, 97)
+    let p10: i64 = self::expect(p9, limit, 108)
+    let p11: i64 = self::expect(p10, limit, 108)
+    let p12: i64 = self::expect(p11, limit, 111)
+    let p13: i64 = self::expect(p12, limit, 99)
+    return self::word_end(p13, limit)
+}
+
+fn keyword_sys_mem_free(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 109)
+    let p6: i64 = self::expect(p5, limit, 101)
+    let p7: i64 = self::expect(p6, limit, 109)
+    let p8: i64 = self::expect(p7, limit, 95)
+    let p9: i64 = self::expect(p8, limit, 102)
+    let p10: i64 = self::expect(p9, limit, 114)
+    let p11: i64 = self::expect(p10, limit, 101)
+    let p12: i64 = self::expect(p11, limit, 101)
+    return self::word_end(p12, limit)
+}
+
+fn keyword_sys_exit(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 101)
+    let p6: i64 = self::expect(p5, limit, 120)
+    let p7: i64 = self::expect(p6, limit, 105)
+    let p8: i64 = self::expect(p7, limit, 116)
+    return self::word_end(p8, limit)
+}
+
+
+fn keyword_sys_stat(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 115)
+    let p6: i64 = self::expect(p5, limit, 116)
+    let p7: i64 = self::expect(p6, limit, 97)
+    let p8: i64 = self::expect(p7, limit, 116)
+    return self::word_end(p8, limit)
+}
+
+fn keyword_sys_create(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 99)
+    let p6: i64 = self::expect(p5, limit, 114)
+    let p7: i64 = self::expect(p6, limit, 101)
+    let p8: i64 = self::expect(p7, limit, 97)
+    let p9: i64 = self::expect(p8, limit, 116)
+    let p10: i64 = self::expect(p9, limit, 101)
+    return self::word_end(p10, limit)
+}
+
+fn keyword_sys_unlink(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 115)
+    let p2: i64 = self::expect(p1, limit, 121)
+    let p3: i64 = self::expect(p2, limit, 115)
+    let p4: i64 = self::expect(p3, limit, 95)
+    let p5: i64 = self::expect(p4, limit, 117)
+    let p6: i64 = self::expect(p5, limit, 110)
+    let p7: i64 = self::expect(p6, limit, 108)
+    let p8: i64 = self::expect(p7, limit, 105)
+    let p9: i64 = self::expect(p8, limit, 110)
+    let p10: i64 = self::expect(p9, limit, 107)
+    return self::word_end(p10, limit)
+}
+fn raw_kind(name: i64, end: i64) i64 {
+    if self::keyword_get8(name, end) == end { return 1 }
+    if self::keyword_get64(name, end) == end { return 2 }
+    if self::keyword_put8(name, end) == end { return 3 }
+    if self::keyword_put64(name, end) == end { return 4 }
+    if self::keyword_sys_read(name, end) == end { return 5 }
+    if self::keyword_sys_write(name, end) == end { return 6 }
+    if self::keyword_sys_open(name, end) == end { return 7 }
+    if self::keyword_sys_close(name, end) == end { return 8 }
+    if self::keyword_sys_mem_alloc(name, end) == end { return 9 }
+    if self::keyword_sys_mem_free(name, end) == end { return 10 }
+    if self::keyword_sys_exit(name, end) == end { return 11 }
+    if self::keyword_sys_stat(name, end) == end { return 12 }
+    if self::keyword_sys_create(name, end) == end { return 13 }
+    if self::keyword_sys_unlink(name, end) == end { return 14 }
+    return 0
+}
+
+fn scan_qualified_token(pos: i64, limit: i64) i64 {
+    let end: i64 = self::identifier(pos, limit)
+    let col: i64 = self::punct(end, limit, 58)
+    let next: i64 = self::expect(col, limit, 58)
+    let name: i64 = self::skip_trivia(next, limit)
+    if next < 0 { return end }
+    return self::identifier(name, limit)
+}
+
+fn after_unsafe(pos: i64, limit: i64) i64 {
+    let kw: i64 = self::keyword_unsafe(pos, limit)
+    if kw < 0 { return pos }
+    return self::skip_trivia(kw, limit)
+}
+
+fn record_unsafe_function(rec: i64, pos: i64, limit: i64) i64 {
+    let start: i64 = self::after_pub(pos, limit)
+    let kw: i64 = self::keyword_unsafe(start, limit)
+    let slot: i64 = rec + 152
+    if kw >= 0 { return self::set_offset(slot, 1) }
+    return 0
+}
+
+fn unsafe_function_flag(rec: i64) i64 {
+    let slot: i64 = rec + 152
+    return self::word_at(slot)
+}
+
+// String token parsing is byte-based. Escapes are validated before any
+// native output; source-unit boundaries are not crossed by a string.
+fn string_end(first: i64, limit: i64) i64 {
+    var pos: i64 = self::expect(first, limit, 34)
+    var byte: i64 = 0
+    while pos >= 0 && pos < limit {
+        byte = self::source_byte(pos, limit)
+        if byte == 34 { return pos + 1 }
+        pos = self::string_step(pos, limit, byte)
+    }
+    return -1
+}
+
+fn string_step(pos: i64, limit: i64, byte: i64) i64 {
+    if byte == 10 { return -1 }
+    if byte == 13 { return -1 }
+    if byte == 0 { return -1 }
+    if byte == 92 { return self::escape_end(pos, limit) }
+    return pos + 1
+}
+
+fn escape_end(pos: i64, limit: i64) i64 {
+    let next: i64 = pos + 1
+    let code: i64 = self::source_byte(next, limit)
+    let value: i64 = self::escaped_byte(pos, limit)
+    if value < 0 { return -1 }
+    if code == 120 { return pos + 4 }
+    return pos + 2
+}
+
+fn escaped_byte(pos: i64, limit: i64) i64 {
+    let next: i64 = pos + 1
+    let code: i64 = self::source_byte(next, limit)
+    let hex: i64 = pos + 2
+    if code == 110 { return 10 }
+    if code == 114 { return 13 }
+    if code == 116 { return 9 }
+    if code == 48 { return 0 }
+    if code == 92 { return 92 }
+    if code == 34 { return 34 }
+    if code == 120 { return self::escape_hex(hex, limit) }
+    return -1
+}
+
+fn escape_hex(first: i64, limit: i64) i64 {
+    let next: i64 = first + 1
+    let a: i64 = self::hex_at(first, limit)
+    let b: i64 = self::hex_at(next, limit)
+    if a < 0 { return -1 }
+    if b < 0 { return -1 }
+    return self::times_sixteen(a) + b
+}
+
+// Structural scans see the opening quote as one opaque byte and resume
+// at its closing quote; braces, parentheses and // inside are inert.
+fn structural_byte(pos: i64, byte: i64, limit: i64) i64 {
+    if byte == 34 { return self::string_last(pos, limit) }
+    return pos
+}
+
+fn string_last(pos: i64, limit: i64) i64 {
+    let end: i64 = self::string_end(pos, limit)
+    if end < 0 { return -1 }
+    return end - 1
+}
+
+// The global literal registry is distinct from function, binding and
+// allocation records. Each entry holds site/end, decoded location and
+// length (including NUL), native data offset, and unique-data emission flag.
+fn prepare_strings(source: i64, registry: i64) i64 {
+    let first: i64 = bootstrap_io::buffer_size()
+    let status: i64 = self::collect_string_sites(source, registry)
+    let last: i64 = bootstrap_io::buffer_size()
+    if status < 0 { return status }
+    return self::prepare_decoded_strings(source, first, last)
+}
+
+fn collect_string_sites(source: i64, registry: i64) i64 {
+    var rec: i64 = source
+    var status: i64 = 0
+    while rec < registry {
+        status = self::collect_function_strings(rec)
+        if status < 0 { return status }
+        rec = rec + 208
+    }
+    return 0
+}
+
+fn collect_function_strings(rec: i64) i64 {
+    let b: i64 = rec + 16
+    let t: i64 = rec + 24
+    let body: i64 = self::word_at(b)
+    let tail: i64 = self::word_at(t)
+    if self::record_arity(rec) < 0 { return 0 }
+    return self::collect_body_strings(body, tail)
+}
+
+fn collect_body_strings(first: i64, tail: i64) i64 {
+    var pos: i64 = self::skip_trivia(first, tail)
+    while pos >= 0 && pos < tail {
+        pos = self::collect_string_step(pos, tail)
+        if pos < 0 { return pos }
+        pos = self::skip_trivia(pos, tail)
+    }
+    return 0
+}
+
+fn collect_string_step(pos: i64, tail: i64) i64 {
+    if self::source_byte(pos, tail) == 34 { return self::record_string_site(pos, tail) }
+    return self::scan_token(pos, tail)
+}
+
+fn record_string_site(pos: i64, limit: i64) i64 {
+    let end: i64 = self::string_end(pos, limit)
+    if end < 0 { return -1 }
+    if bootstrap_io::append_word(pos) < 0 { return -2 }
+    if bootstrap_io::append_word(end) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    if bootstrap_io::append_word(0) < 0 { return -2 }
+    return end
+}
+
+fn prepare_decoded_strings(source: i64, first: i64, last: i64) i64 {
+    let size: i64 = self::decode_strings(first, last)
+    let a: i64 = source + 160
+    let b: i64 = source + 168
+    let c: i64 = source + 176
+    if size < 0 { return size }
+    if self::set_offset(a, first) < 0 { return -2 }
+    if self::set_offset(b, last) < 0 { return -2 }
+    return self::set_offset(c, size)
+}
+
+fn decode_strings(first: i64, last: i64) i64 {
+    var pos: i64 = first
+    var size: i64 = 0
+    while pos < last {
+        size = self::decode_one(first, pos, size)
+        if size < 0 { return size }
+        pos = pos + 48
+    }
+    return size
+}
+
+fn decode_one(first: i64, entry: i64, size: i64) i64 {
+    let a: i64 = self::word_at(entry)
+    let slot: i64 = entry + 8
+    let b: i64 = self::word_at(slot)
+    let start: i64 = bootstrap_io::buffer_size()
+    let status: i64 = self::decode_string(a, b)
+    let length: i64 = bootstrap_io::buffer_size() - start
+    if status < 0 { return status }
+    return self::dedup_string(first, entry, size, start, length)
+}
+
+fn decode_string(first: i64, end: i64) i64 {
+    var pos: i64 = first + 1
+    let tail: i64 = end - 1
+    var byte: i64 = 0
+    var raw: i64 = 0
+    while pos < tail {
+        byte = self::decoded_byte(pos, end)
+        if byte < 0 { return -1 }
+        if bootstrap_io::append_byte(byte) < 0 { return -2 }
+        raw = self::source_byte(pos, end)
+        pos = self::string_step(pos, end, raw)
+    }
+    if pos != tail { return -1 }
+    return bootstrap_io::append_byte(0)
+}
+
+fn decoded_byte(pos: i64, limit: i64) i64 {
+    let byte: i64 = self::source_byte(pos, limit)
+    if byte == 92 { return self::escaped_byte(pos, limit) }
+    return byte
+}
+
+fn decoded_same(left: i64, ll: i64, right: i64, rl: i64) i64 {
+    let le: i64 = left + ll
+    let re: i64 = right + rl
+    return self::same_name(left, le, right, re)
+}
+
+fn prior_string(first: i64, last: i64, start: i64, length: i64) i64 {
+    var pos: i64 = first
+    var slot: i64 = 0
+    var a: i64 = 0
+    var n: i64 = 0
+    while pos < last {
+        slot = pos + 16
+        a = self::word_at(slot)
+        slot = pos + 24
+        n = self::word_at(slot)
+        if self::decoded_same(start, length, a, n) == 1 { return pos }
+        pos = pos + 48
+    }
+    return -1
+}
+
+fn dedup_string(first: i64, entry: i64, size: i64, start: i64, length: i64) i64 {
+    let prior: i64 = self::prior_string(first, entry, start, length)
+    if prior >= 0 { return self::reuse_string(entry, prior, size, length) }
+    return self::new_string(entry, size, start, length)
+}
+
+fn reuse_string(entry: i64, prior: i64, size: i64, length: i64) i64 {
+    let aslot: i64 = prior + 16
+    let oslot: i64 = prior + 32
+    let start: i64 = self::word_at(aslot)
+    let offset: i64 = self::word_at(oslot)
+    if self::set_string_record(entry, start, length, offset, 0) < 0 { return -2 }
+    return size
+}
+
+fn new_string(entry: i64, size: i64, start: i64, length: i64) i64 {
+    if self::set_string_record(entry, start, length, size, 1) < 0 { return -2 }
+    return size + length
+}
+
+fn set_string_record(entry: i64, start: i64, length: i64, offset: i64, unique: i64) i64 {
+    let a: i64 = entry + 16
+    let b: i64 = entry + 24
+    let c: i64 = entry + 32
+    let d: i64 = entry + 40
+    if self::set_offset(a, start) < 0 { return -2 }
+    if self::set_offset(b, length) < 0 { return -2 }
+    if self::set_offset(c, offset) < 0 { return -2 }
+    return self::set_offset(d, unique)
+}
+
+fn string_table_start(source: i64) i64 {
+    let slot: i64 = source + 160
+    return self::word_at(slot)
+}
+
+fn string_table_end(source: i64) i64 {
+    let slot: i64 = source + 168
+    return self::word_at(slot)
+}
+
+fn string_data_size(source: i64) i64 {
+    let slot: i64 = source + 176
+    return self::word_at(slot)
+}
+
+fn emit_string_data(source: i64) i64 {
+    var pos: i64 = self::string_table_start(source)
+    let last: i64 = self::string_table_end(source)
+    while pos < last {
+        if self::emit_unique_string(pos) < 0 { return -2 }
+        pos = pos + 48
+    }
+    return 0
+}
+
+fn emit_unique_string(entry: i64) i64 {
+    let uslot: i64 = entry + 40
+    let aslot: i64 = entry + 16
+    let nslot: i64 = entry + 24
+    let start: i64 = self::word_at(aslot)
+    let length: i64 = self::word_at(nslot)
+    if self::word_at(uslot) == 0 { return 0 }
+    return self::append_string_bytes(start, length)
+}
+
+fn append_string_bytes(first: i64, length: i64) i64 {
+    var pos: i64 = first
+    let end: i64 = first + length
+    var byte: i64 = 0
+    while pos < end {
+        byte = bootstrap_io::buffer_at(pos)
+        if bootstrap_io::append_byte(byte) < 0 { return -2 }
+        pos = pos + 1
+    }
+    return 0
+}
+
+fn find_string(rec: i64, site: i64) i64 {
+    let source: i64 = self::record_source_end(rec)
+    var pos: i64 = self::string_table_start(source)
+    let last: i64 = self::string_table_end(source)
+    while pos < last {
+        if self::word_at(pos) == site { return pos }
+        pos = pos + 48
+    }
+    return -1
+}
+
+// In the current bootstrap subset, a literal address is available only
+// in explicit unsafe context. The published ELF mapping is read-only
+// (RX for the combined image); no writable string alias is provided.
+fn string_term(first: i64, limit: i64, rec: i64, op: i64) i64 {
+    let entry: i64 = self::find_string(rec, first)
+    let eslot: i64 = entry + 8
+    let end: i64 = self::word_at(eslot)
+    if entry < 0 { return -1 }
+    if self::unsafe_depth(rec) == 0 { return -1 }
+    if self::save_operand(op) < 0 { return -2 }
+    if self::emit_string_address(rec, entry) < 0 { return -2 }
+    return self::finish_primary(end, op)
+}
+
+fn emit_string_address(rec: i64, entry: i64) i64 {
+    let bslot: i64 = rec + 48
+    let base: i64 = self::word_at(bslot)
+    let rslot: i64 = rec + 64
+    let runtime: i64 = self::word_at(rslot)
+    let oslot: i64 = entry + 32
+    let offset: i64 = self::word_at(oslot)
+    let site: i64 = bootstrap_io::buffer_size()
+    let distance: i64 = base + runtime + 644 + offset - site - 7
+    let field: i64 = site + 3
+    // lea rdi,[rip+disp32]
+    if bootstrap_io::append_byte(72) < 0 { return -2 }
+    if bootstrap_io::append_byte(141) < 0 { return -2 }
+    if bootstrap_io::append_byte(61) < 0 { return -2 }
+    if self::append_u32(0) < 0 { return -2 }
+    if base == 0 { return 0 }
+    return self::patch_displacement(field, distance)
+}
+
+fn patch_displacement(field: i64, distance: i64) i64 {
+    let wrapped: i64 = distance + 4294967296
+    if distance < -2147483648 { return -1 }
+    if distance > 2147483647 { return -1 }
+    if distance < 0 { return self::set_u32(field, wrapped) }
+    return self::set_u32(field, distance)
+}
+
+// Ordinary entry functions take no arguments. The production native
+// compiler uses an explicit unsafe entry convention: the first i64
+// argument is a zero-filled 64 KiB state block, the second (if present)
+// is the original Linux process stack pointer containing argc/argv.
+fn entry_arity_ok(rec: i64) i64 {
+    let count: i64 = self::record_arity(rec)
+    if count == 0 { return 1 }
+    if self::unsafe_function_flag(rec) == 0 { return 0 }
+    if count >= 1 && count <= 2 { return 1 }
+    return 0
+}
+
+fn begin_image(entry: i64, code: i64) i64 {
+    let count: i64 = self::record_arity(entry)
+    if self::runtime_init() < 0 { return -2 }
+    if self::entry_arguments(count) < 0 { return -2 }
+    return self::entry_call(entry, code)
+}
+
+fn entry_call(entry: i64, code: i64) i64 {
+    let offset: i64 = bootstrap_io::buffer_size() - code
+    let slot: i64 = entry + 184
+    if self::set_offset(slot, offset) < 0 { return -2 }
+    if self::call_placeholder() < 0 { return -2 }
+    return self::exit_code()
+}
+
+fn entry_arguments(count: i64) i64 {
+    if count == 0 { return 0 }
+    // mov r12,rsp (save original process stack before any pushes)
+    if bootstrap_io::append_byte(73) < 0 { return -2 }
+    if bootstrap_io::append_byte(137) < 0 { return -2 }
+    if bootstrap_io::append_byte(228) < 0 { return -2 }
+    if self::entry_heap() < 0 { return -2 }
+    if bootstrap_io::append_byte(87) < 0 { return -2 }
+    if count == 1 { return 0 }
+    // push r12
+    if bootstrap_io::append_byte(65) < 0 { return -2 }
+    return bootstrap_io::append_byte(84)
+}
+
+fn entry_heap() i64 {
+    // mmap 65536 bytes, preserving original stack in r12.
+    if bootstrap_io::append_byte(191) < 0 { return -2 }
+    if self::append_u32(65536) < 0 { return -2 }
+    if self::emit_mem_alloc() < 0 { return -2 }
+    if self::test_value() < 0 { return -2 }
+    // jg past the 12-byte failure exit.
+    if bootstrap_io::append_byte(15) < 0 { return -2 }
+    if bootstrap_io::append_byte(143) < 0 { return -2 }
+    if self::append_u32(12) < 0 { return -2 }
+    if bootstrap_io::append_byte(191) < 0 { return -2 }
+    if self::append_u32(1) < 0 { return -2 }
+    return self::exit_code()
+}
+
+// The native source-set driver supplies exact framed bytes using the
+// checked workspace interface. Parsing is identical to the stdin route.
+pub fn compile_buffer() i64 {
+    return self::parse_source()
+}
+
+fn keyword_break(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 98)
+    let p2: i64 = self::expect(p1, limit, 114)
+    let p3: i64 = self::expect(p2, limit, 101)
+    let p4: i64 = self::expect(p3, limit, 97)
+    let p5: i64 = self::expect(p4, limit, 107)
+    return self::word_end(p5, limit)
+}
+
+fn keyword_continue(pos: i64, limit: i64) i64 {
+    let p1: i64 = self::expect(pos, limit, 99)
+    let p2: i64 = self::expect(p1, limit, 111)
+    let p3: i64 = self::expect(p2, limit, 110)
+    let p4: i64 = self::expect(p3, limit, 116)
+    let p5: i64 = self::expect(p4, limit, 105)
+    let p6: i64 = self::expect(p5, limit, 110)
+    let p7: i64 = self::expect(p6, limit, 117)
+    let p8: i64 = self::expect(p7, limit, 101)
+    return self::word_end(p8, limit)
+}
+fn break_link(site: i64, previous: i64) i64 {
+    if previous == 0 { return 0 }
+    return site - previous
+}
