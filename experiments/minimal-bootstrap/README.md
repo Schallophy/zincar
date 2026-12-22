@@ -31,3 +31,18 @@ existing 64-bit layout. Production assembly is still an internal stage.
 The experiment does not change the normal installation or cold-bootstrap
 commands. Other native platform roots and replacement of the source adapter
 with directly bootstrap-compatible live sources remain separate work.
+
+## Apple Silicon root and target image writer
+
+The native macOS arm64 root has its own platform-specific hex image and
+dynamic AArch64 fixup decoder. A streaming Mach-O image writer removes
+the original one-page output limit. Two cold replays verify pinned
+pre-sign bytes, relocation execution, page-boundary behavior, large
+source and image acceptance, and normal ad-hoc code-signing verification.
+
+```sh
+sh experiments/minimal-bootstrap/tests/replay_macos_arm64.sh
+```
+
+This is a root and target-image milestone, not yet complete macOS
+compiler self-hosting. The Linux direct compiler proof remains unchanged.
