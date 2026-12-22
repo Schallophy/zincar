@@ -1,12 +1,12 @@
-param([switch]$Cold, [switch]$Audit, [string]$Toolchain = '', [switch]$VerboseOutput)
+param([switch]$Cold, [switch]$Audit, [string]$Toolchain = '', [switch]$VerboseOutput, [string]$VerifySources = '')
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or
     [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
     [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
     throw 'This host does not have a native source bootstrap.'
 }
-if (([int]$Cold.IsPresent + [int]$Audit.IsPresent + [int]($Toolchain -ne '')) -gt 1) {
-    throw 'Choose one of -Cold, -Audit or -Toolchain NEW_DIRECTORY.'
+if (([int]$Cold.IsPresent + [int]$Audit.IsPresent + [int]($Toolchain -ne '') + [int]($VerifySources -ne '')) -gt 1) {
+    throw 'Choose one of -Cold, -Audit, -Toolchain NEW_DIRECTORY or -VerifySources MANIFEST.'
 }
 $dest = if ($Toolchain -ne '') { [IO.Path]::GetFullPath($Toolchain) } else { '' }
 if ($dest -ne '' -and (Test-Path -LiteralPath $dest)) { throw 'Output already exists.' }
@@ -86,6 +86,21 @@ try {
         "$((Get-FileHash -LiteralPath (Join-Path $staged $path) -Algorithm SHA256).Hash.ToLowerInvariant())  $path"
     }
     [IO.File]::WriteAllText($sourceManifest, ($sourceLines -join "`n") + "`n", $utf8)
+    if ($VerifySources -ne '') {
+        # The generated inventory and every source digest must match the
+        # candidate byte for byte. This mode never runs a compiler.
+        $candidate = Get-Item -LiteralPath ([IO.Path]::GetFullPath($VerifySources)) -Force
+        if ($candidate.PSIsContainer -or ($candidate.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Expected a regular source manifest.'
+        }
+        if ($candidate.Length -ne (Get-Item -LiteralPath $sourceManifest).Length -or
+            (Get-FileHash -LiteralPath $candidate.FullName -Algorithm SHA256).Hash -ne
+            (Get-FileHash -LiteralPath $sourceManifest -Algorithm SHA256).Hash) {
+            throw 'Source manifest does not match the exact checkout.'
+        }
+        Write-Output 'Verified exact source inventory and content.'
+        return
+    }
     if ($VerboseOutput) {
         Write-Output "  Staged source manifest fingerprint: $((Get-FileHash -LiteralPath $sourceManifest).Hash.ToLowerInvariant())"
     }

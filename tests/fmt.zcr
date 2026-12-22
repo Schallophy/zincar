@@ -1063,6 +1063,26 @@ fn main(hp, sp) i64 {
         fon == zcr_strlen("fn ok() {}\n") &&
         tst_eq(get64(ctx + 40), fon, "fn ok() {}\n", zcr_strlen("fn ok() {}\n")) == 1);
 
+    // The native source root has no historical lock.
+    tst_rm(fl);
+    let native_tools = malloc_path(fake, "tools");
+    fm_mkdir(native_tools);
+    let native_entry = malloc_path(native_tools, "bootstrap.sh");
+    tst_write_str(native_entry, "#!/bin/sh\n", env);
+    tst_write_str(fok, "fn ok(){}\n", env);
+    put64(av + 16, fake);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let native_fsn = tst_read(fsfile, get64(ctx + 32), BUF - 1);
+    let native_fon = tst_read(fok, get64(ctx + 40), BUF - 1);
+    fm_ok(st, "native root without a lock preserves frozen seed and formats live files",
+        tst_code(r) == 0 && native_fsn == zcr_strlen("fn s(){}\n") &&
+        tst_eq(get64(ctx + 32), native_fsn, "fn s(){}\n", native_fsn) == 1 &&
+        native_fon == zcr_strlen("fn ok() {}\n") &&
+        tst_eq(get64(ctx + 40), native_fon, "fn ok() {}\n", native_fon) == 1);
+    put64(av + 16, fsfile);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "explicit absolute seed path is refused in native root", tst_code(r) == 2);
+
     // A symlinked parent and a symlinked leaf must not reach frozen files.
     let alias = malloc_path(fake, "alias");
     let linkfile = malloc_path(fake, "linked.zcr");
