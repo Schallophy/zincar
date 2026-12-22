@@ -62,7 +62,20 @@ def source_state(root, cache, target=DEFAULT_TARGET):
     names += _zcr_names(os.path.join(root, "compiler"))
     names += _zcr_names(os.path.join(root, "rt"))
     if target == ARM_TARGET:
-        names += ["tools/mkexe.zcr", "bootstrap.lock"]
+        names += ["tools/mkexe.zcr"]
+        if os.path.isfile(os.path.join(root, "bootstrap.lock")):
+            names.append("bootstrap.lock")
+        else:
+            names += ["tools/bootstrap.sh", "tools/bootstrap.ps1"]
+            native = os.path.join(root, "bootstrap", "native")
+            for folder, dirs, files in os.walk(native):
+                dirs.sort()
+                for name in sorted(files):
+                    if name.endswith((".zcr", ".modules", ".hex", ".hex0", ".hex1",
+                                      ".s", ".as1", ".sh", ".ps1", ".md")):
+                        names.append(os.path.relpath(os.path.join(folder, name), root).replace(os.sep, "/"))
+            if not os.path.isdir(native):
+                raise ValueError("missing native source root")
         names += [name for name in _zcr_names(os.path.join(root, "lib"))
                   if name not in names]
     h = hashlib.sha256()

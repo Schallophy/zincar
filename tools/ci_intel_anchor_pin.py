@@ -252,7 +252,14 @@ def decode_archive(raw, archive_pin, manifest_pin, target):
     with tempfile.TemporaryDirectory(prefix="zincar-predecessor-") as directory:
         path = Path(directory) / "anchor.zip"
         path.write_bytes(raw)
-        entries = bundle()["read_archive"](path, archive_pin, frozen()["tool_names"](target))
+        # The authoritative archive digest has already been checked. Accept
+        # exactly one of the two known inventories, never arbitrary ZIP entries.
+        try:
+            entries = bundle()["read_archive"](path, archive_pin, frozen()["tool_names"](target))
+        except ValueError as exc:
+            if str(exc) != "unexpected anchor archive inventory":
+                raise
+            entries = bundle()["read_archive"](path, archive_pin, frozen()["native_names"](target))
     manifest_raw = entries.get("manifest.json")
     if not isinstance(manifest_raw, bytes):
         raise ValueError("predecessor archive has no manifest")
@@ -278,12 +285,30 @@ def verify_checkout(root, expected):
         raise ValueError(f"source checkout already has build products: {root}")
 
 
-def check_recipe(entries, manifest_raw, target, source_root):
+def check_recipe(entries, manifest_raw, target, source_root, base=None):
     """Match the manifest recipe against trusted staging of the exact HEAD source."""
     proof = frozen()
     manifest = read_summary(manifest_raw)
     if not isinstance(manifest, dict):
         raise ValueError("predecessor manifest is not an object")
+    if manifest.get("format") == proof["NATIVE_ARTIFACT_FORMAT"]:
+        if manifest.get("target") != target or manifest.get("revision") != base:
+            raise ValueError("native predecessor target or exact base revision mismatch")
+        if os.path.lexists(source_root / "bootstrap.lock") or os.path.lexists(ROOT / "bootstrap.lock"):
+            raise Unavailable("native predecessor requires the native source-root route")
+        # We validate the trusted base recipe, not a self-asserted PR manifest.
+        # A change to bootstrap/provenance/policy sources is always a cold proof.
+        changes = subprocess.check_output(
+            ["git", "-C", source_root, "diff", "--name-only", "-z", base, "HEAD"])
+        if any(ROUTE["cold_path"](path) for path in changes.split(bytes([0])) if path):
+            raise Unavailable("native predecessor is not eligible for bootstrap-critical changes")
+        source_manifest = entries.get("source.manifest")
+        recipe = proof["native_identity"](ROOT, target, base, source_manifest)
+        with tempfile.TemporaryDirectory(prefix="zincar-native-predecessor-") as directory:
+            folder = Path(directory).resolve() / "verified"
+            bundle()["stage"](entries, folder)
+            proof["metadata"](folder, target, recipe, manifest_raw_pin(manifest_raw))
+        return recipe
     if manifest.get("format") == "zincar-frozen-anchor-v2":
         raise Unavailable("trusted predecessor uses obsolete v2 format")
     if manifest.get("format") != proof["ARTIFACT_FORMAT"]:
@@ -444,7 +469,7 @@ def prepare(pin_text, base, target, source_root, archive_out,
     if len(raw) != artifact["size_in_bytes"]:
         raise ValueError("downloaded predecessor size does not match GitHub metadata")
     entries, manifest_raw = decode_archive(raw, pin["archive"], pin["manifest"], target)
-    check_recipe(entries, manifest_raw, target, source_root)
+    check_recipe(entries, manifest_raw, target, source_root, base)
     if os.path.lexists(archive_out):
         raise ValueError("predecessor archive destination must be new")
     if not archive_out.parent.is_dir() or archive_out.parent.resolve(strict=True) != archive_out.parent:
@@ -478,7 +503,7 @@ def fetch_main(args):
     write_pair_outputs({
         "ready": "true",
         "reason": "verified exact-base trusted predecessor and matching source recipe",
-        "archive_path": Path(args.archive_out).as_posix(),
+        "archive_path": Path(args.archive_out).resolve().as_posix(),
         "archive_sha256": pin["archive"],
         "manifest_sha256": pin["manifest"],
         "revision": pin["revision"],

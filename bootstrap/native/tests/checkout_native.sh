@@ -58,6 +58,17 @@ if grep -F 'Zincar native bootstrap' "$work/warm.log"; then
 fi
 rc=0; "$work/warm" || rc=$?
 test "$rc" = 55
+# A warm checkout build must not discover a shell, interpreter or tool
+# through the caller's PATH. Use an absolute interpreter solely for the launcher.
+python_absolute=$(command -v "$python_command")
+mkdir "$work/no-path"
+PATH="$work/no-path" PY= "$python_absolute" -I -B bin/zincar build examples/fib.zcr --raw -o "$work/warm-no-path" > "$work/warm.log" 2>&1
+cmp "$work/receipt" ".build/native-checkout.$target.sha256"
+cmp "$work/warm" "$work/warm-no-path"
+if grep -F 'Zincar native bootstrap' "$work/warm.log"; then
+    echo 'Warm build without PATH unexpectedly performed a cold bootstrap.' >&2
+    exit 1
+fi
 # Source contents and exact membership are both cache inputs.
 cp -p examples/fib.zcr "$work/source-copy"
 printf '\n' >> examples/fib.zcr

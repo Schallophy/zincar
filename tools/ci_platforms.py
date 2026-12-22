@@ -62,6 +62,7 @@ COLD_PATHS = frozenset({
     b"tools/windows_cold.py", b"tools/windows_bridge.cas",
     b"tools/capacity_gate.py", b"tools/stack_gate.py", b"tools/frame_gate.py",
     b"tools/guard_gate.py", b"tools/ci-intel-anchor.json",
+    b"tools/native-trust-gates.sh", b"tools/checkout-bootstrap-cache.sh",
     b"tests/windows-native.cmd",
 })
 

@@ -1712,9 +1712,10 @@ unsafe fn tokens_preserved(src, ts, out, err, eol) i64 {
     return ok;
 }
 
-// Format src[0..n) into out (a 24-byte hb header). Returns 1 on success, 0 on
-// malformed input (err holds code/line/col). On failure out is left empty.
-unsafe fn format_source(src, n, out, err) i64 {
+// Format src[0..n) into out (a 24-byte hb header). forced_eol is 0 for
+// auto-detection or EOL_LF/EOL_CRLF. Returns 1 on success, 0 on malformed
+// input (err holds code/line/col). On failure out is left empty.
+unsafe fn format_source_eol(src, n, out, err, forced_eol) i64 {
     hb_init(out);
     put64(err + 0, 0);
     let ts = sys_mem_alloc(24);
@@ -1731,6 +1732,9 @@ unsafe fn format_source(src, n, out, err) i64 {
     }
     put64(eol, EOL_LF);
     var ok = scan_tokens(src, n, ts, err, eol);
+    if (ok != 0 && forced_eol != 0) {
+        put64(eol, forced_eol);
+    }
     if (ok != 0) {
         ok = validate_delims(src, ts, err);
     }
@@ -1751,4 +1755,8 @@ unsafe fn format_source(src, n, out, err) i64 {
         return 0;
     }
     return 1;
+}
+
+unsafe fn format_source(src, n, out, err) i64 {
+    return format_source_eol(src, n, out, err, 0);
 }
