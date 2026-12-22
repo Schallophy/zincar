@@ -84,6 +84,13 @@ try {
     if ($assembler.ExitCode -ne 0) { throw 'Exported assembler failed' }
     $program = Start-Process -FilePath $exe -Wait -PassThru
     if ($program.ExitCode -ne 55) { throw 'Exported toolchain produced incorrect program' }
+    if ($env:ZINCAR_ENTRY_EXPECTED_MANIFEST) {
+        $expected = (Get-FileHash -LiteralPath $env:ZINCAR_ENTRY_EXPECTED_MANIFEST).Hash
+        if ((Get-FileHash -LiteralPath $sourceManifest).Hash -cne $expected) {
+            throw 'Native source manifest differs from independent Linux input inventory'
+        }
+        Write-Output 'PASS: native source manifest matches independent Linux input inventory'
+    }
     Write-Output 'PASS: Windows text-only entry and actual exported compiler'
 }
 finally { Remove-Item -Recurse -Force -LiteralPath $work }

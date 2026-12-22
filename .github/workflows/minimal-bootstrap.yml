@@ -27,8 +27,14 @@ jobs:
         run: sh bootstrap/native/tests/replay.sh
       - name: Independently audit Linux workspace listing
         run: sh bootstrap/native/tests/audit_linux_workspace.sh
-      - name: Verify isolated native source entry
-        run: sh bootstrap/native/tests/bootstrap_native_entry.sh
+      - name: Verify isolated native source entry and publish source identity
+        env:
+          ZINCAR_ENTRY_MANIFEST_OUT: ${{ runner.temp }}/zincar-native-source-manifest
+        run: |
+          sh bootstrap/native/tests/bootstrap_native_entry.sh
+          for artifact in zincar-a64-payloads zincar-intel-payloads zincar-win-images; do
+            cp "$ZINCAR_ENTRY_MANIFEST_OUT" "$RUNNER_TEMP/$artifact/SOURCE_SHA256SUMS"
+          done
       - name: Independently audit Intel Mac listings
         run: sh bootstrap/native/tests/audit_darwin_intel_listings.sh "${{ runner.temp }}/zincar-intel-payloads"
       - name: Independently audit Windows reference listings
@@ -64,7 +70,9 @@ jobs:
           path: ${{ runner.temp }}/zincar-intel-payloads
       - name: Replay independent Intel Mac root through live production compiler
         run: sh bootstrap/native/tests/replay_seed0_macos_x86_64.sh "${{ runner.temp }}/zincar-intel-payloads"
-      - name: Verify isolated native source entry
+      - name: Verify isolated native source entry and source identity
+        env:
+          ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-intel-payloads/SOURCE_SHA256SUMS
         run: sh bootstrap/native/tests/bootstrap_native_entry.sh
   native-macos-cross:
     name: Auditable production root / macOS arm64
@@ -79,7 +87,9 @@ jobs:
           path: ${{ runner.temp }}/zincar-a64-payloads
       - name: Replay independent Apple Silicon root through live production compiler
         run: sh bootstrap/native/tests/replay_seed0_macos_arm64.sh "${{ runner.temp }}/zincar-a64-payloads"
-      - name: Verify isolated native source entry
+      - name: Verify isolated native source entry and source identity
+        env:
+          ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-a64-payloads/SOURCE_SHA256SUMS
         run: sh bootstrap/native/tests/bootstrap_native_entry.sh
   native-windows-image:
     name: Auditable production root / Windows x64
@@ -104,6 +114,8 @@ jobs:
       - name: Replay independent Windows root through live production compiler
         shell: pwsh
         run: ./bootstrap/native/tests/replay_seed0_windows_x64.ps1 -Images '${{ runner.temp }}/zincar-win-images/shared'
-      - name: Verify isolated native source entry
+      - name: Verify isolated native source entry and source identity
+        env:
+          ZINCAR_ENTRY_EXPECTED_MANIFEST: ${{ runner.temp }}/zincar-win-images/SOURCE_SHA256SUMS
         shell: pwsh
         run: ./bootstrap/native/tests/bootstrap_native_entry.ps1

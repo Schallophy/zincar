@@ -61,4 +61,12 @@ rc=0; "$work/fib" || rc=$?
 test "$rc" -eq 55
 rc=0; sh "$checkout/tools/bootstrap.sh" --toolchain "$work/verified" > "$work/existing.log" 2>&1 || rc=$?
 test "$rc" -eq 2
+if [ -n "${ZINCAR_ENTRY_EXPECTED_MANIFEST:-}" ]; then
+    cmp "$work/verified/SOURCE_SHA256SUMS" "$ZINCAR_ENTRY_EXPECTED_MANIFEST"
+    echo 'PASS: native source manifest matches independent Linux input inventory'
+fi
+if [ -n "${ZINCAR_ENTRY_MANIFEST_OUT:-}" ]; then
+    test ! -e "$ZINCAR_ENTRY_MANIFEST_OUT"
+    cp "$work/verified/SOURCE_SHA256SUMS" "$ZINCAR_ENTRY_MANIFEST_OUT"
+fi
 echo 'PASS: text-only native entry, existing output protection and actual exported compiler'
