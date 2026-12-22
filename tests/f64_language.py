@@ -21,6 +21,7 @@ F32_FSTRING_OUT = (
     b"-1.28031695e-36 -0.000106920765\n"
     b"{x}=1\n"
     b"ABorder=1:1:0.5\n"
+    b"0.33333334 0.5\n"
 )
 F32_TRAPS = tuple(ROOT / "tests/fixtures/f32" / name for name in (
     "trap_nan.zcr", "trap_pos_overflow.zcr", "trap_neg_overflow.zcr", "trap_inf.zcr"))
