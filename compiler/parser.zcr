@@ -30,6 +30,7 @@ const AST_C_FARRAY = 59;
 const AST_C_ALIGNOF = 60;
 const AST_C_OFFSETOF = 61;
 const AST_C_FNCAST = 62;
+const AST_C_PTRCAST = 63;
 const C_FNTYPE_MAX = 64;
 // C aggregate declaration node flags live in the upper half of the struct
 // node's blob word; the low 32 bits remain the struct-table id.
@@ -1689,6 +1690,23 @@ fn parse_primary(p, bare_cond) {
 		}
 		need_op(p, ")", "(end of c_fncast)");
 		let n = nd_new(p, AST_C_FNCAST);
+		put64(n + 8, tk_line(t));
+		put64(n + 56, target_type);
+		nd_child(n, target_expr);
+		base = n;
+	} else if (k == 3 && tk_is_text(t, "c_ptrcast") && at_op1(p, "(")) {
+		if (!get64(p + 152)) {
+			perr_begin(p, tk_line(t), tk_col(t));
+			w("C pointer casts require emit-c-abi");
+			perr_end();
+		}
+		adv(p);
+		need_op(p, "(", "(C pointer cast arguments)");
+		let target_expr = parse_bin(p, 1, 0);
+		need_op(p, ",", "(C pointer cast type)");
+		let target_type = parse_type(p);
+		need_op(p, ")", "(end of c_ptrcast)");
+		let n = nd_new(p, AST_C_PTRCAST);
 		put64(n + 8, tk_line(t));
 		put64(n + 56, target_type);
 		nd_child(n, target_expr);

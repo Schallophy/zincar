@@ -594,6 +594,14 @@ calling it or forwarding it to C. A non-function-pointer target, a non-pointer
 source expression (including a plain integer), or a declaration outside
 `emit-c-abi` mode is rejected.
 
+`c_ptrcast(expr, Type)` is the corresponding explicit reinterpretation for
+pointer, handle and 64-bit integer values (for example storing a C pointer in
+an integer cell or recovering a `*Struct`/opaque handle from such a cell). It
+is hosted-only, performs no conversion or null check, and requires an `unsafe`
+context in safe mode. Plain integer-width changes belong to the ordinary
+`.trunc_*`/`.checked_*` conversions; `c_ptrcast` is only for explicit C
+pointer/handle reinterpretation.
+
 On macOS arm64, taking `&name` of an imported C function loads its address
 through the Mach-O GOT (`@GOTPAGE`/`@GOTPAGEOFF`), so dylib functions such as
 `objc_msgSend` or libc symbols can be invoked through a typed function pointer.
