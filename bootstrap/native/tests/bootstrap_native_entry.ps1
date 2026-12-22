@@ -22,7 +22,9 @@ try {
         Copy-Item -Recurse -LiteralPath (Join-Path $root $dir) -Destination $checkout
     }
     Copy-Item -Recurse -LiteralPath (Join-Path $root 'bootstrap/native') -Destination (Join-Path $checkout 'bootstrap')
-    Copy-Item -LiteralPath (Join-Path $root 'tools/bootstrap.ps1') -Destination (Join-Path $checkout 'tools')
+    foreach ($name in @('bootstrap.sh','bootstrap.ps1')) {
+        Copy-Item -LiteralPath (Join-Path $root "tools/$name") -Destination (Join-Path $checkout 'tools')
+    }
     $marker = Join-Path $checkout '.build/zincar1.exe'
     [IO.File]::WriteAllText($marker, 'cached tool must not be consumed or changed')
     $bad = Join-Path $checkout 'compiler/invalid.zcr'
@@ -58,7 +60,9 @@ try {
     $sourceManifest = Join-Path $verified 'SOURCE_SHA256SUMS'
     if (-not (Test-Path -LiteralPath $sourceManifest -PathType Leaf)) { throw 'Missing staged source manifest' }
     $sourceLines = [IO.File]::ReadAllLines($sourceManifest)
-    if (-not ($sourceLines -cmatch '  compiler/main\.zcr$') -or ($sourceLines -cmatch '  \.build/')) {
+    if (-not ($sourceLines -cmatch '  compiler/main\.zcr$') -or
+        -not ($sourceLines -cmatch '  tools/bootstrap\.sh$') -or
+        -not ($sourceLines -cmatch '  tools/bootstrap\.ps1$') -or ($sourceLines -cmatch '  \.build/')) {
         throw 'Incorrect staged source manifest'
     }
     $checksumBefore = (Get-FileHash -LiteralPath (Join-Path $verified 'SHA256SUMS')).Hash

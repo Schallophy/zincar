@@ -43,7 +43,7 @@ printf '%s\n' '  Checking and staging text sources...'
     # A fixed set of source directories, not a recursive checkout copy.
     # Refuse redirected input directories and symlinks; no installed tools,
     # caches, historical production anchors or generated artifacts enter.
-    for dir in compiler lib rt examples bootstrap bootstrap/native; do
+    for dir in compiler lib rt examples bootstrap bootstrap/native tools; do
         [ -d "$dir" ] && [ ! -L "$dir" ] || { echo "Expected a source directory: $dir" >&2; exit 1; }
     done
     find compiler lib rt examples bootstrap/native -type l -print > "$work/symlinks"
@@ -54,6 +54,8 @@ printf '%s\n' '  Checking and staging text sources...'
     fi
     find compiler lib rt examples -type f \( -name '*.zcr' -o -name '*.modules' \) -print > "$work/inputs"
     find bootstrap/native -type f \( -name '*.zcr' -o -name '*.modules' -o -name '*.hex' -o -name '*.hex0' -o -name '*.hex1' -o -name '*.s' -o -name '*.as1' -o -name '*.sh' -o -name '*.ps1' -o -name '*.md' \) -print >> "$work/inputs"
+    # Record both orchestrators as source inputs on every native host.
+    printf '%s\n' tools/bootstrap.sh tools/bootstrap.ps1 >> "$work/inputs"
     sort "$work/inputs" > "$work/sorted"
     while IFS= read -r file; do
         [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }

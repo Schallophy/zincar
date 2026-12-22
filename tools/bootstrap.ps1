@@ -16,6 +16,19 @@ $staged = Join-Path $work 'source'
 [void][IO.Directory]::CreateDirectory($staged)
 $clock = [Diagnostics.Stopwatch]::StartNew()
 $utf8 = [Text.UTF8Encoding]::new($false, $true)
+function Copy-TextFile($file) {
+    if ($file.PSIsContainer -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a regular source file: $($file.FullName)"
+    }
+    $rel = [IO.Path]::GetRelativePath($root, $file.FullName)
+    $bytes = [IO.File]::ReadAllBytes($file.FullName)
+    if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { throw "Expected UTF-8 text: $rel" }
+    try { [void]$utf8.GetString($bytes) }
+    catch { throw "Expected UTF-8 text: $rel" }
+    $target = Join-Path $staged $rel
+    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+    [IO.File]::WriteAllBytes($target, $bytes)
+}
 function Copy-TextTree([string]$Relative, [string[]]$Extensions) {
     $dir = Join-Path $root $Relative
     $item = Get-Item -LiteralPath $dir -Force
@@ -29,14 +42,7 @@ function Copy-TextTree([string]$Relative, [string[]]$Extensions) {
             throw "Source trees must not contain redirected entries: $($file.FullName)"
         }
         if ($file.PSIsContainer -or $file.Extension -notin $Extensions) { continue }
-        $rel = [IO.Path]::GetRelativePath($root, $file.FullName)
-        $bytes = [IO.File]::ReadAllBytes($file.FullName)
-        if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { throw "Expected UTF-8 text: $rel" }
-        try { [void]$utf8.GetString($bytes) }
-        catch { throw "Expected UTF-8 text: $rel" }
-        $target = Join-Path $staged $rel
-        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-        [IO.File]::WriteAllBytes($target, $bytes)
+        Copy-TextFile $file
         $count++
     }
     $count
@@ -44,15 +50,22 @@ function Copy-TextTree([string]$Relative, [string[]]$Extensions) {
 try {
     Write-Output 'Zincar native bootstrap (windows-x86_64)'
     Write-Output '  Checking and staging text sources...'
-    $exp = Get-Item -LiteralPath (Join-Path $root 'bootstrap') -Force
-    if (-not $exp.PSIsContainer -or ($exp.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        throw 'Expected a normal bootstrap directory.'
+    foreach ($parent in @('bootstrap','tools')) {
+        $item = Get-Item -LiteralPath (Join-Path $root $parent) -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Expected a normal $parent directory."
+        }
     }
     $count = 0
     foreach ($dir in @('compiler','lib','rt','examples')) {
         $count += Copy-TextTree $dir @('.zcr','.modules')
     }
     $count += Copy-TextTree 'bootstrap/native' @('.zcr','.modules','.hex','.hex0','.hex1','.s','.as1','.sh','.ps1','.md')
+    # Record both orchestrators as source inputs on every native host.
+    foreach ($name in @('tools/bootstrap.sh', 'tools/bootstrap.ps1')) {
+        Copy-TextFile (Get-Item -LiteralPath (Join-Path $root $name) -Force)
+        $count++
+    }
     foreach ($manifest in Get-ChildItem -LiteralPath $staged -Recurse -Filter '*.modules' -File) {
         foreach ($line in [IO.File]::ReadAllLines($manifest.FullName)) {
             $module = $line.Trim()
