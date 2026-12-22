@@ -16,7 +16,7 @@ d=$4
 mkdir -p "$d"
 c1="$root/bootstrap/stages/compile1"
 bridge="$root/bootstrap/stages/production_bridge"
-support="$root/bootstrap/stages/compile0/fixtures/bootstrap_support.zcr"
+support="$root/bootstrap/stages/production_bridge/bootstrap_support.zcr"
 native() { /usr/bin/env -i PATH= "$@"; }
 frame() {
     printf 'ZCR%s\n' "$transport"

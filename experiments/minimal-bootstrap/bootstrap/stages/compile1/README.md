@@ -1,6 +1,6 @@
 # Zincar-authored scalar bootstrap compiler
 
-The small predecessor compile0 builds `compile1.zcr` and its entry wrapper
+The restricted native seed builds `compile1.zcr` and its entry wrapper
 `main.zcr`. Compile1 processes the same sources as separate framed modules
 to produce compile2, which recompiles itself twice with byte-identical
 results. The native source driver then reads explicit source files using
@@ -29,20 +29,11 @@ experimental Darwin AArch64 raw payloads. It shares source parsing, module
 resolution, lexical scopes, binding analysis and two-pass code layout with
 the Linux x86-64 path. The architecture seam selects scalar encodings,
 frame layout, call and branch relocation and the raw Darwin exit stub.
-The audited `image0` separately packages the payload. The independent Darwin cold replay now also uses checked native primitives
-to construct the production compiler from the live source. The three
-source fixtures are built by the initial compiler and self-built generations,
-compared between two independent Linux replays and executed on native
-Apple Silicon. Their machine code is not a tracked anchor.
+The source-built shared Mach-O writer packages the payload. Independent Linux and native Darwin cold replays compare the compiler and source fixture output; generated machine code is not a tracked anchor.
 
 The Darwin workspace implementation provides all ten checked
 `bootstrap_io` functions with dynamic read/write storage, normal process
-I/O and no executable-memory allocation. The Linux root builds the
-actual shared compiler source for ARM64 as a temporary cross-seed.
-Native Apple Silicon then rebuilds that same source twice and compares
-the entire emitted body, plus a source-generated control fixture.
-This proves a native fixed point but not a cold chain starting from
-the macOS hex root alone.
+I/O and no executable-memory allocation. The independently cold-built Linux and native Darwin compilers generate byte-identical scalar compiler bodies and fixtures. The native Darwin chain also verifies the live production compiler and assembler.
 
 The Darwin bridge includes explicit unsafe memory/OS operations, relocatable
 string addresses and signed division with invalid-divisor traps. Large

@@ -128,6 +128,30 @@ replay() (
             fi
             test "$rc" -eq 42 || { echo "$fixture exited $rc" >&2; exit 1; }
         done
+        # Exercise exact page boundaries and a large image using the new
+        # source-built image writer, not any historical packaging executable.
+        page=4096
+        [ "$arch" != arm64 ] || page=16384
+        size=$(wc -c < literal.raw | tr -d ' ')
+        boundary=$(( ((696 + size + page - 1) / page) * page ))
+        remaining=$((boundary - 696 - size))
+        for n in "$remaining" "$((remaining + 1))" 1048576; do
+            cp literal.raw padded.raw
+            if [ "$n" -gt 0 ]; then head -c "$n" /dev/zero >> padded.raw; fi
+            native ./image0 < padded.raw > "page-$n.pre"
+            sign "page-$n.pre" page-program
+            rc=0; native ./page-program || rc=$?
+            test "$rc" -eq 42
+            expected=$(( ((696 + size + n + page - 1) / page) * page + 64 ))
+            test "$(wc -c < "page-$n.pre" | tr -d ' ')" -eq "$expected"
+        done
+        if [ "$arch" = arm64 ]; then
+            rc=0; native ./hex0 || rc=$?
+            test "$rc" -eq 2
+            printf '00 0\n' > malformed.hex
+            rc=0; decode malformed.hex rejected || rc=$?
+            test "$rc" -eq 1
+        fi
         reject 'fn main() i64 { let x: i64 = 1 x = 2 return x }'
         reject 'fn main() i64 { var x: i64 = 1 }'
         reject 'fn main() i64 { if 1 { let x: i64 = 2 } return x }'
@@ -173,6 +197,7 @@ for f in hex0.pre seed.pre compiler1.pre compiler2.raw compiler2.pre compiler3.r
     cmp "$work/first/$f" "$work/second/$f"
 done
 for fixture in $fixtures; do cmp "$work/first/$fixture.raw" "$work/second/$fixture.raw"; done
+for image in "$work/first"/page-*.pre; do cmp "$image" "$work/second/${image##*/}"; done
 if [ "$#" -gt 0 ]; then
     cross=$(CDPATH= cd -- "$1" && pwd -P)
     if [ "$arch" = arm64 ]; then
