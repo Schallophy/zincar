@@ -553,7 +553,7 @@ Zincar configurations. Thus a compiler syntax/semantic change is caught whether
 it breaks compiled output or leaves committed vendored source stale relative
 to the current translator. When a language change alters generated syntax or
 compiler rules, update the translator, its tests, the vendored baseline/src and
-affected goldens in the same change; never pin generated output to an older
+affected test expectations in the same change; never pin generated output to an older
 compiler.
 
 ## Tests and CI
@@ -1128,7 +1128,7 @@ bootstrapping honest: `compiler/as.zcr`, the byte-identical cold-start
 reference `asm0/zincaras.py`, and the frozen `seed/as.zcr` all gained the
 `REX.W 69 /r imm32` decoder. The seed assembler only needs to *decode* the new
 form — the seed compiler never emits it — so its generated code is unchanged
-and the three-generation bootstrap stays consistent. The `mix` assembler golden
+and the three-generation bootstrap stays consistent. The `mix` assembler test
 pins the encoding (positive and negative immediates) and the Python reference
 is byte-checked against the Zsh assembler.
 

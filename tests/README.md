@@ -20,7 +20,7 @@ The reason is in `ARCHITECTURE.md` §2 M3: if tests depend on internal functions
 
 `fast` does not verify the Python→seed trust chain, three-generation hashes, cold build, arm64 or
 regalloc/capacity; it is only for day-to-day work. The `cached` pass stamp is accounted by the content hashes of source + tests +
-golden + tool scripts, and any change falls back to the full run; to force a rerun,
+fixtures + tool scripts, and any change falls back to the full run; to force a rerun,
 drop `--cached`.
 
 Test and tool scratch directories use fixed `/tmp` prefixes with a PID suffix (`zcr-run-`, `zincar-bootstrap-`,
@@ -91,7 +91,7 @@ The Python side (`cc/` + `asm0/`) only builds `seed/` and no longer syncs with `
 - the "Python vs zincar byte-identical" tests in the table are **pre-freeze historical referees**, no longer
   the acceptance criterion for current zincar; zincar may diverge from Python.
 - optimisations/changes in current zincar use four kinds of referee:
-  1. **golden**: `.ir`/`.cas`/artifact hashes for fixed inputs, updated explicitly on change;
+  1. **structural, behavioral and inline assertions**: properties, execution results, round-trips and normalized diagnostics for fixed inputs (golden snapshot files are not maintained);
   2. **`ir/interp.py` behaviour comparison**: for the same IR, interpreter vs machine code stdout/exit code;
   3. **old `zincar1` A/B**: previous-generation compiler vs new compiler, results must agree;
   4. **three-generation hashes**: only prove determinism, not correctness.
@@ -99,7 +99,7 @@ The Python side (`cc/` + `asm0/`) only builds `seed/` and no longer syncs with `
   and reset; do not just self-compile with the suspected `zincar1`.
 - each script's referee type and migration action is in [`MIGRATION.md`](MIGRATION.md).
 - any "Python vs zincar byte-identical" assertion in the table below will go red the first time zincar
-  behaviour changes after the freeze; the fix is golden / old-compiler A/B, not feeding back into Python.
+  behaviour changes after the freeze; the fix is structural/inline expectations or old-compiler A/B, not feeding back into Python.
 
 ## Currently included
 
@@ -111,22 +111,22 @@ The Python side (`cc/` + `asm0/`) only builds `seed/` and no longer syncs with `
 | `tests/asm0.zcr` | S1 | assembler output **byte-identical** to the hand-written seed |
 | `ir.zcr` | S2a | IR text round-trips losslessly + interpreter semantics correct (including 4 errors that must be rejected) |
 | `backend.zcr` | S2c | the same IR, interpreter and zincar machine code agree, 10 items |
-| `front.zcr` | S2b | hand-written IR golden + interpreter vs machine code + golden diagnostics |
+| `front.zcr` | S2b | hand-written reference IR + interpreter vs machine code + inline diagnostic assertions |
 | `rt.zcr` | S3 | data sections / stack allocation / syscalls: interpreter and bare-metal program output agree, 11 items |
-| `selfhost.zcr` | S3b | IR text layer: golden IR / normalisation / zincar-ir round trip + capacity bounds |
-| `lex.zcr` | S3c | lexing layer: golden tokens / golden diagnostics + determinism |
-| `parse.zcr` | S3d | parsing layer: golden AST / golden diagnostics + zincar-flat expansion |
+| `selfhost.zcr` | S3b | IR text layer: structural and inline IR checks / normalisation / zincar-ir round trip + capacity bounds |
+| `lex.zcr` | S3c | lexing layer: structural token validation / inline diagnostics + determinism |
+| `parse.zcr` | S3d | parsing layer: structural AST checks / inline diagnostics + zincar-flat expansion |
 | `semantics.zcr` | S3e | semantic contract: expected values hand-written; zincar machine code and the interpreter must both equal them, 6 items |
-| `codegen.zcr` | S3f | lowering layer: fixed IR and diagnostic goldens; live compiler IR structure, determinism and round-trip |
-| `asm.zcr` | S3g | backend layer: golden assembly + interpreter/machine code + 10 kinds of out-of-range rejected alike + backend compiling itself + end to end + shell capacity |
-| `loader.zcr` | S3h | loading layer: golden expansion / golden diagnostics + 7 kinds of shape + cycle/missing |
-| `driver.zcr` | S3i | driver layer: golden asm/IR/diagnostics + line number restoration + **three-generation sha256 identical** |
+| `codegen.zcr` | S3f | lowering layer: structural IR and inline diagnostics; live compiler IR structure, determinism and round-trip |
+| `asm.zcr` | S3g | backend layer: structural/behavioral assembly checks + interpreter/machine code + 10 kinds of out-of-range rejected alike + backend compiling itself + end to end + shell capacity |
+| `loader.zcr` | S3h | loading layer: structural expansion and inline diagnostics + 7 kinds of shape + cycle/missing |
+| `driver.zcr` | S3i | driver layer: behavioral/structural asm/IR checks and inline diagnostics + line number restoration + **three-generation sha256 identical** |
 | `stdlib.zcr` | S5a | standard library layering: rt has no orphan functions + the compiler does not depend on lib in reverse + 256 KiB short write |
-| `syscalls.zcr` | S5c | allowlist closed set: golden five-name/sixth-name diagnostics; spec/zincar tables agree; three-argument `sys_open` rejection golden |
-| `zincaras.zcr` | S6 | fixed ELF/diagnostic goldens; complete live ELF, native smoke and exact self-assembly |
+| `syscalls.zcr` | S5c | allowlist closed set: structural five-name/sixth-name checks and inline diagnostics; spec/zincar tables agree; three-argument `sys_open` rejection check |
+| `zincaras.zcr` | S6 | structural ELF and inline diagnostic checks; complete live ELF, native smoke and exact self-assembly |
 | `native_driver.zcr` | Linux x86-64 and Apple Silicon | single native binary built from the shared C-ABI driver core plus the platform host; clean-dir/PATH proof for AOT `build`/`check` with embedded `std.io`/`std.time`/portable float modules and single-file `run` with exact argv/stdin/stdout/stderr/exit/signal, option diagnostics, no runtime files, opt-in `--cache` hit/miss/source/flags/corruption/concurrency/no-write behavior and Linux W^X memfd checks; versioned package layout, manifest/checksum verification and reproducible rebuild |
 | `build.zcr` | S6b | build entry: host default target / equivalent to the two-stage build / cache does not lie / error codes / intermediate file cleanup |
-| `target.zcr` | S8a | target abstraction: user entry detects the host / low-level zincar1 stays linux / golden diagnostics / arm64 behaviour |
+| `target.zcr` | S8a | target abstraction: user entry detects the host / low-level zincar1 stays linux / inline diagnostics / arm64 behaviour |
 | `capacity.zcr` | S9 | capacity guardrails: zincar1/zincar-ast diagnostics do not crash / stack derived from `AST_MAX` / Python reference accounting |
 | `arm64.zcr` | S8b | native macOS arm64: dynamic Mach-O / execution and `open` normalisation / Python only builds seed / zincar-as compared with `asm0/arm64asm.py` / zincar1→zincar2→zincar3 |
 | `regalloc.zcr` | S10b | leaf-function register allocation: `ra_eligible` / `ra_plan` run over 8 bench cases and the compiler's own IR; `--opt` wired into the emitter, leaf behaviour matches default/`--no-regalloc` |
@@ -140,7 +140,7 @@ In addition the runner runs two static checks directly; they are not stage tests
 
 | Referee | Compared against | Finds | Blind spot |
 |---|---|---|---|
-| golden | yesterday's self | regressions | things wrong from day one |
+| inline/structural assertion | hand-written expectations and properties | regressions, wrong wording/position | unasserted behavior |
 | comparison | another implementation | divergence, ambiguity | **both wrong together** |
 | hand calculation | arithmetic/the spec itself | being wrong together | places it does not cover (so it only picks boundaries) |
 
@@ -154,7 +154,7 @@ The codegen scale check uses the expanded live `compiler/astdump.zcr` and
 the entry's role-specific call, compares full IR from two separate
 `zincar-gen` processes, and requires a byte-identical `zincar-ir` round-trip.
 No expected bytes from an earlier revision are stored for these two inputs.
-Small fixed instruction/diagnostic fixtures still use deliberate goldens.
+Small fixed instruction/diagnostic fixtures use deliberate inline assertions and structural properties; no generated golden snapshot files are maintained.
 The Linux backend scale check repeats the actual backend on each complete
 live-tool IR input, compares the full assembly in memory, and assembles it
 to an x86-64 ELF with a file-backed executable entry. A separate direct
@@ -295,7 +295,7 @@ The trusted-base Git classifier separates platform scheduling from Intel
 installer admission. A verified PR merge tree against `main` can select
 live rebuild for regular staged compiler, library, runtime and example
 `.zcr` edits/additions, and narrowly categorized downstream docs, fixtures,
-goldens and named acceptance drivers. This does not skip any platform.
+fixtures and named acceptance drivers. This does not skip any platform.
 Installer, launcher, Python seed/support, CI, provenance, boot chain, loader
 authority and capacity-gate changes, unknown paths, deleted/renamed/linked
 inputs and uncertain comparisons use real from-empty source install. Main,

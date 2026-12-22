@@ -1,7 +1,7 @@
 # regalloc_proto — register allocation spike on non-SSA IR
 
 > Status: feasibility prototype, **not on the product path**. It only reads `.ir` text, does not modify `compiler/`,
-> `seed/` or `tests/golden`, and does not emit an assemblable `.s`.
+> `seed/` or the test suites, and does not emit an assemblable `.s`.
 > Related decision doc: `spec/regalloc.md`.
 
 This spike answers one question: zincar's IR is not SSA (`tN` can be defined repeatedly), so

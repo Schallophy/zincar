@@ -300,11 +300,13 @@ fails, treat it as a semantic bug and do not merge.
 
 ### 5.1 golden / hash churn
 
-- Zero churn when off by default: the existing `tests/golden/`, `tests/golden/asm` and the driver's three-generation
+> Historical planning note: generated golden snapshot files were later retired in favor of
+> structural, behavioral and inline assertions; the text below records the original plan.
+
+- Zero churn when off by default: the existing tests and the driver's three-generation
   hashes are all preserved. This is the most important item -- the optimization must not replace every historical baseline at once.
-- The optimization path gets its own goldens: `tests/golden/opt/ir`, `tests/golden/opt/asm`,
-  plus a file recording the opt three-generation hash. They are separate from the default goldens, so that "one
-  optimization bug" is never permanently written into a baseline by `UPDATE=1`.
+- The optimization path gets its own structural/inline checks and a recorded opt three-generation hash,
+  separate from the default checks, so that "one optimization bug" is never silently written into a baseline.
 - The three-generation hash proves only **determinism**, not that the optimization is correct (`ARCHITECTURE.md` M6).
   Turning the optimization on necessarily changes the hash; the new hash is just a new baseline, not "cleaner".
   Correctness still rests on `ir/interp.py`, an A/B against the old zincar1 and hand-computed expectations.
@@ -374,9 +376,9 @@ a more complex pass just to smooth out a 1% fluctuation of some case.
 
 **Later** (once Phase 2/3 are stable):
 
-- Do one deliberate edition/rebaseline: write "on by default" into the spec change, update the goldens
+- Do one deliberate edition/rebaseline: write "on by default" into the spec change, update the test expectations
   and record the new three-generation hash;
-- change `tools/bootstrap.py` and `tests/golden/` in the same commit, so that "default"
+- change `tools/bootstrap.py` and the affected tests in the same commit, so that "default"
   and "optimization" diverge only once;
 - do not change the default and the optimization algorithm at the same time -- then no golden diff can say where the change came from.
 
