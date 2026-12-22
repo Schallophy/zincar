@@ -16,6 +16,10 @@
  *      storage, so callbacks forward primitive events into this fixed ring.
  *      Cursor/scroll callbacks deliver f64 values; this file rounds the cursor
  *      to integer pixels and remembers the last cursor for button events.
+ *   5. Hosted Zincar has f64 transport only (no float literals or locals), so
+ *      the validation path cannot pass synthetic f64 coordinates to the
+ *      cursor/scroll callbacks. Two tiny integer push helpers inject the same
+ *      MOVE/SCROLL ring entries for synthetic pointer checks.
  *
  * All UI state, batching, shader sources, pipeline setup, GPU upload, draw
  * calls, scissor math and event-to-gui_core translation stay in Zincar.
@@ -101,6 +105,17 @@ void zc_host_push_cursor(double x, double y) {
     zc_cursor_x = zc_round_coord(x);
     zc_cursor_y = zc_round_coord(y);
     zc_push(ZC_EV_MOVE, zc_cursor_x, zc_cursor_y, 0, 0);
+}
+
+/* Validation-only integer equivalents of the f64 cursor/scroll callbacks. */
+void zc_host_push_move_px(int32_t x, int32_t y) {
+    zc_cursor_x = x;
+    zc_cursor_y = y;
+    zc_push(ZC_EV_MOVE, x, y, 0, 0);
+}
+
+void zc_host_push_scroll_px(int32_t x, int32_t y) {
+    zc_push(ZC_EV_SCROLL, x, y, 0, 0);
 }
 
 void zc_host_push_button(int32_t button, int32_t action) {

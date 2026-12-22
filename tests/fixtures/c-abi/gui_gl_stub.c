@@ -140,6 +140,11 @@ void glfwGetFramebufferSize(void *window, int32_t *width, int32_t *height) {
     *width = fb_w;
     *height = fb_h;
 }
+void glfwSetWindowSize(void *window, int32_t width, int32_t height) {
+    if (window != &window_token || width <= 0 || height <= 0) fail(109);
+    fb_w = width;
+    fb_h = height;
+}
 void glfwDestroyWindow(void *window) {
     if (window != &window_token || !current_window_ok) fail(23);
     destroyed = 1;
@@ -165,6 +170,7 @@ static int gl_viewport_calls;
 static int gl_blend_set;
 static int gl_uniform1i_calls;
 static int gl_uniform2i_calls;
+static uint32_t gl_attrib_divisors;
 static int gl_pixel_store_ok;
 static int gl_tex_image_ok;
 static int gl_tex_params;
@@ -343,6 +349,10 @@ void glBindVertexArray(uint32_t array) {
 void glEnableVertexAttribArray(uint32_t index) {
     if (index > 2) fail(71);
 }
+void glVertexAttribDivisor(uint32_t index, uint32_t divisor) {
+    if (index > 2 || divisor != 1) fail(111);
+    gl_attrib_divisors |= (1u << index);
+}
 void glDeleteVertexArrays(int32_t count, uint32_t *arrays) {
     if (count != 1 || arrays == NULL || arrays[0] < 401u) fail(72);
 }
@@ -399,6 +409,14 @@ void glDeleteBuffers(int32_t count, uint32_t *buffers) {
     if (count != 1 || buffers == NULL || buffers[0] < 501u) fail(85);
 }
 uint32_t glGetError(void) { return 0; }
+void glReadPixels(int32_t x, int32_t y, int32_t width, int32_t height,
+                  uint32_t format, uint32_t kind, uint8_t *pixels) {
+    /* The fake host has no rasterizer; real readback assertions run only in
+     * the gated Linux GLFW/OpenGL check (experiments/gui/run_gl_linux.sh). */
+    (void)x; (void)y; (void)width; (void)height; (void)format; (void)kind;
+    (void)pixels;
+    fail(110);
+}
 
 void glVertexAttribIPointer(uint32_t index, int32_t size, uint32_t type,
                             int32_t stride, const void *pointer) {
@@ -420,6 +438,7 @@ static void validate_and_exit(void) {
     if (textures != 1 || vaos != 1 || vbos != 1) fail(95);
     if (gl_buffer_data_calls != 1) fail(96);
     if (!gl_pixel_store_ok || !gl_tex_image_ok || gl_tex_params != 4) fail(97);
+    if (gl_attrib_divisors != 7u) fail(112);
     if (!active_texture_ok || !gl_blend_set) fail(98);
     if (gl_uniform1i_calls != 2) fail(99);
     if (!saw_viewport_640 || !saw_viewport_800) fail(100);

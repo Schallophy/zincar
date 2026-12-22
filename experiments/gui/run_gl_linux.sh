@@ -1,7 +1,10 @@
 #!/bin/sh
 # Optional Linux GLFW + OpenGL 3.3 host smoke for the pure-Zincar GL prototype.
-# Prints SKIP and exits 0 when link libraries or a display are unavailable, so
-# it is safe to invoke on minimal CI images without adding GUI packages.
+# Runs the deterministic rendered-output/interaction validation and a bounded
+# 3-frame present smoke against the real GLFW/OpenGL stack (via xvfb-run when
+# no display is set). Prints SKIP and exits 0 when link libraries or a display
+# are unavailable, so it is safe to invoke on minimal CI images without GUI
+# packages; never a CI requirement.
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -33,9 +36,24 @@ cd "$root"
 "$cc" -std=c11 -c experiments/gui/gui_host_shim.c -o "$tmp/gui_shim.o"
 "$cc" -std=c11 -no-pie "$tmp/gui_gl.s" "$tmp/gui_shim.o" \
     -lglfw -lGL -lpthread -ldl -lm -o "$tmp/gui_gl"
-if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
-    ZC_GUI_SMOKE_FRAMES=3 xvfb-run -a timeout 20 "$tmp/gui_gl"
+run_display() {
+    if [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+        xvfb-run -a timeout 20 "$@"
+    else
+        timeout 20 "$@"
+    fi
+}
+if run_display env ZC_GUI_VALIDATE=1 "$tmp/gui_gl"; then
+    echo "PASS: Linux GL rendered-output validation (pixels, clipping, glyphs, layer alpha, repeated frame, input, resize, close)"
 else
-    ZC_GUI_SMOKE_FRAMES=3 timeout 20 "$tmp/gui_gl"
+    rc=$?
+    echo "FAIL: Linux GL rendered-output validation exited $rc"
+    exit "$rc"
 fi
-echo "PASS: Linux GLFW + OpenGL 3.3 host smoke (bounded 3-frame run)"
+if run_display env ZC_GUI_SMOKE_FRAMES=3 "$tmp/gui_gl"; then
+    echo "PASS: Linux GLFW + OpenGL 3.3 host smoke (bounded 3-frame run)"
+else
+    rc=$?
+    echo "FAIL: Linux GLFW + OpenGL 3.3 host smoke exited $rc"
+    exit "$rc"
+fi
