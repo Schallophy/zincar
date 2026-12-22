@@ -58,7 +58,16 @@ sh tools/package-native.sh verify dist/zincar-native-<version>-<target>
 
 For hosts with standalone packaging support, the native source bootstrap
 can build the package without installing any predecessor or using a
-historical anchor:
+historical anchor. For direct source installation into an existing directory
+on PATH, use:
+
+```sh
+sh tools/package-native.sh install --from-source <existing-PATH-directory>
+```
+
+The command builds and verifies the same native source package in a private
+temporary directory, publishes only the executable, and discards that package.
+To retain a reproducibility package instead, use the separate commands:
 
 ```sh
 sh tools/package-native.sh build --from-source dist

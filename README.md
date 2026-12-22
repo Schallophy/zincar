@@ -3,9 +3,36 @@
 **Native, checked, reproducible.** Zincar is a small, self-hosting systems
 language. Its current compiler and assembler are written in Zincar and
 emit native code. Programs compiled by Zincar do not require Python to
-run; Python is used for source bootstrapping and supporting tools.
+run. The native source bootstrap requires no Python; the historical checkout
+installer and some development tools still use it.
 
 ## Install from source
+
+For Linux x86-64, Apple Silicon and Windows x64 (Git Bash with PowerShell 7),
+build and install the standalone executable directly from the auditable native
+source root. Clang is required only to build and link the hosted driver at
+build time; Windows also needs lld and the Windows SDK. Neither Python nor
+a prior Zincar compiler is required. Choose an existing directory on PATH,
+or create one for the executable:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+sh tools/package-native.sh install --from-source "$HOME/.local/bin"
+```
+
+The command verifies the native cold toolchain and package, installs only
+`zincar` (`zincar.exe` on Windows), and discards the temporary package. It
+never changes PATH or replaces a different file. Run `zincar check`,
+`zincar build` or `zincar run` if the chosen directory is on PATH; otherwise
+invoke the installed executable by its full path. See the
+[native distribution prerequisites](docs/native-distribution-plan.md) for
+packaging and supported commands.
+
+### Checkout installation (development and other command coverage)
+
+Intel Mac standalone packaging is not yet supported. The following historical
+checkout installer also supplies contributor tools, the full development
+launcher and recovery tests on the supported hosts.
 
 Work from the root of a full source checkout, not a staged test kit.
 You need Python 3.9 or later, with no
@@ -29,14 +56,14 @@ python tools/bootstrap.py --install
 .\hello.exe
 ```
 
-Installation is local to this checkout: it installs matching tools under
-`.build/`, not a system command or a PATH entry. This is a source
-distribution, not a standalone one-binary installer.
+This checkout installation installs matching tools under `.build/`, not a
+system command or a PATH entry. It is separate from the standalone installer
+above.
 
 ## Build a program or run a script
 
 - **Build a reusable executable:** use `zincar build FILE -o PROGRAM`. The
-  POSIX driver is `./bin/zincar`; the Windows driver is `.\bin\zincar.cmd`.
+  checkout launchers are `./bin/zincar` on POSIX and `.\bin\zincar.cmd` on Windows.
 - **Run a single file:** use `zincar run FILE -- ARG...` after installation
   on Linux x86-64, Apple Silicon macOS, or Windows x64. By default the toolchain
   creates no temporary executable or build cache during this execution. On Linux
@@ -50,7 +77,7 @@ distribution, not a standalone one-binary installer.
   when Clang is available (skipping it gracefully otherwise), and
   `./bin/zincar` validates and dispatches `check`, `build` and single-file
   `run` to it by default, with automatic fallback to the Python/source
-  launcher. On Windows x64, `sh tools/package-native.sh build` packages the
+  launcher. On Windows x64, `sh tools/package-native.sh build --from-source` packages the
   standalone `zincar.exe` candidate; the native executable handles those
   commands with embedded standard-library sources. See
   [native distribution prerequisites](docs/native-distribution-plan.md#build-and-publish-the-native-single-binary-driver)
