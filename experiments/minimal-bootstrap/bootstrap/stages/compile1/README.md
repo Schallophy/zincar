@@ -21,3 +21,17 @@ migration of the production source at
 `c0c41e4afc20a714a422f7d9bd31fa8dc88a31e8`
 (blob `6f95a5b3ec6cbcdf0e4eb747e7375c55669c14d3`). Its growth, read,
 release, and error handling algorithms are retained.
+
+## Shared arm64 scalar emission
+
+The same compiler accepts an explicit `ZCRA` framed-source transport for
+experimental Darwin AArch64 raw payloads. It shares source parsing, module
+resolution, lexical scopes, binding analysis and two-pass code layout with
+the Linux x86-64 path. The architecture seam selects scalar encodings,
+frame layout, call and branch relocation and the raw Darwin exit stub.
+The audited `image0` separately packages the payload. The compiler does
+not claim a native Darwin runtime yet: raw runtime calls, allocations,
+strings and division are rejected before writing an image. The three
+source fixtures are built by the initial compiler and self-built generations,
+compared between two independent Linux replays and executed on native
+Apple Silicon. Their machine code is not a tracked anchor.

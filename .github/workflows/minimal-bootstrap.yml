@@ -18,4 +18,25 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Replay without historical anchors
+        env:
+          ZINCAR_BOOTSTRAP_A64_OUTPUT: ${{ runner.temp }}/zincar-a64-payloads
         run: sh experiments/minimal-bootstrap/tests/replay.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zincar-a64-scalar-payloads
+          path: ${{ runner.temp }}/zincar-a64-payloads
+          if-no-files-found: error
+          retention-days: 1
+  native-macos-cross:
+    name: Shared scalar output / macOS arm64
+    needs: native-linux
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zincar-a64-scalar-payloads
+          path: ${{ runner.temp }}/zincar-a64-payloads
+      - name: Execute source-generated scalar programs
+        run: sh experiments/minimal-bootstrap/tests/replay_a64_programs.sh "${{ runner.temp }}/zincar-a64-payloads"
