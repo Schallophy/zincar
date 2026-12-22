@@ -90,5 +90,28 @@ class PhaseHarnessTest(unittest.TestCase):
         self.assertNotIn("BOOTSTRAP_DIR", env)
 
 
+class PairComparisonTest(unittest.TestCase):
+    def test_requires_both_identical_nonempty_regular_tools(self):
+        with tempfile.TemporaryDirectory() as td:
+            historical, native = Path(td) / "historical", Path(td) / "native"
+            historical.mkdir()
+            native.mkdir()
+            compare = HARNESS["compare_pairs"]
+            (historical / "compiler").write_bytes(b"compiler")
+            (native / "zincar1").write_bytes(b"compiler")
+            with self.assertRaisesRegex(ValueError, "missing regular cold comparison tool: assembler"):
+                compare(historical, native)
+            (historical / "assembler").write_bytes(b"assembler")
+            (native / "zincar-as").write_bytes(b"assembler")
+            compare(historical, native)
+            (native / "zincar-as").write_bytes(b"different")
+            with self.assertRaisesRegex(ValueError, "historical/native cold assembler mismatch"):
+                compare(historical, native)
+            (historical / "compiler").write_bytes(b"")
+            (native / "zincar1").write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "historical/native cold compiler mismatch"):
+                compare(historical, native)
+
+
 if __name__ == "__main__":
     unittest.main()
