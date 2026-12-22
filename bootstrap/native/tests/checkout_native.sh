@@ -30,6 +30,13 @@ test ! -e bootstrap.lock && test ! -e seed && test ! -e cc && test ! -e asm0 && 
 test -d bootstrap/native
 test "$(find bootstrap -maxdepth 1 -type d -name '20*' | wc -l | tr -d ' ')" = 0
 python_command=${PYTHON:-python3}
+# Cold builds initiated from an unrelated project must resolve tool
+# sources relative to the checkout, while compiling the caller's file.
+mkdir "$work/project"
+printf '%s\n' 'fn main() i64 { return 42 }' > "$work/project/main.zcr"
+(cd "$work/project"; "$python_command" -I -B "$work/source/bin/zincar" build main.zcr --raw -o probe)
+rc=0; "$work/project/probe" || rc=$?
+test "$rc" = 42
 "$python_command" -I -B bin/zincar test -j 2 math
 test ! -e .build/anchor
 test -z "$(find .build -name 'seed1*' -o -name 'seed-as*')"
