@@ -1,0 +1,1058 @@
+// tools/fmt.zcr — zincar source formatter command line.
+//
+//   zincar-fmt [--check|--write] [PATH...]
+//
+// With no paths, stdin is formatted to stdout. With one path and no mode,
+// the formatted source is written to stdout. --check reports files that
+// differ and exits 1; --write replaces changed files atomically while
+// preserving permission bits. Directories recurse over .zcr files.
+//
+// Frozen bootstrap inputs (seed/, seed0/, cc/, asm0/, bootstrap/** and
+// bootstrap.lock) are never formatted: explicit paths are refused and
+// recursive walks skip those directories.
+include "fmt_core.zcr";
+
+const S_IFMT = 61440;
+const S_IFDIR = 16384;
+const S_IFREG = 32768;
+
+// ---------------------------------------------------------------------------
+// Byte and path helpers.
+
+unsafe fn slen(p) i64 {
+    var n = 0;
+    while (get8(p + n) != 0) {
+        n = n + 1;
+    }
+    return n;
+}
+
+unsafe fn streq(a, b) i64 {
+    var i = 0;
+    while (1) {
+        let x = get8(a + i);
+        let y = get8(b + i);
+        if (x != y) {
+            return 0;
+        }
+        if (x == 0) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+unsafe fn strcmp_bytes(a, b) i64 {
+    var i = 0;
+    while (1) {
+        let x = get8(a + i);
+        let y = get8(b + i);
+        if (x < y) {
+            return -1;
+        }
+        if (x > y) {
+            return 1;
+        }
+        if (x == 0) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+unsafe fn append_bytes(dst, pos, p, n) i64 {
+    zcr_memcpy(dst + pos, p, n);
+    return pos + n;
+}
+
+unsafe fn append_num(dst, pos, v) i64 {
+    var x = v;
+    var q = pos;
+    if (x == 0) {
+        put8(dst + q, 48);
+        return q + 1;
+    }
+    let tmp = alloc(32);
+    var k = 0;
+    while (x > 0) {
+        put8(tmp + k, 48 + x % 10);
+        x = x / 10;
+        k = k + 1;
+    }
+    while (k > 0) {
+        k = k - 1;
+        put8(dst + q, get8(tmp + k));
+        q = q + 1;
+    }
+    return q;
+}
+
+unsafe fn ends_with_zcr(path) i64 {
+    let n = slen(path);
+    if (n < 4) {
+        return 0;
+    }
+    if (get8(path + n - 4) != 46) {
+        return 0;
+    }
+    if (get8(path + n - 3) != 122) {
+        return 0;
+    }
+    if (get8(path + n - 2) != 99) {
+        return 0;
+    }
+    if (get8(path + n - 1) != 114) {
+        return 0;
+    }
+    return 1;
+}
+
+unsafe fn name_is(p, n, lit: str) i64 {
+    let m = zcr_strlen(lit);
+    if (n != m) {
+        return 0;
+    }
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) != get8(lit + i)) {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Path list: +0 base, +8 count, +16 cap (i64 pointers).
+
+unsafe fn pl_init(pl) i64 {
+    put64(pl + 0, 0);
+    put64(pl + 8, 0);
+    put64(pl + 16, 0);
+    return 0;
+}
+
+unsafe fn pl_free(pl) i64 {
+    let n = get64(pl + 8);
+    let base = get64(pl + 0);
+    var i = 0;
+    while (i < n) {
+        sys_mem_free(get64(base + i * 8), slen(get64(base + i * 8)) + 1);
+        i = i + 1;
+    }
+    if (base != 0) {
+        sys_mem_free(base, get64(pl + 16) * 8);
+    }
+    pl_init(pl);
+    return 0;
+}
+
+unsafe fn pl_reserve(pl, need) i64 {
+    let cap = get64(pl + 16);
+    if (need <= cap) {
+        return 0;
+    }
+    var next = cap;
+    if (next < 16) {
+        next = 16;
+    }
+    while (next < need) {
+        next = next * 2;
+    }
+    let fresh = sys_mem_alloc(next * 8);
+    if (fresh <= 0) {
+        return -1;
+    }
+    if (cap != 0) {
+        zcr_memcpy(fresh, get64(pl + 0), get64(pl + 8) * 8);
+        sys_mem_free(get64(pl + 0), cap * 8);
+    }
+    put64(pl + 0, fresh);
+    put64(pl + 16, next);
+    return 0;
+}
+
+unsafe fn pl_add(pl, path) i64 {
+    let n = slen(path);
+    let copy = sys_mem_alloc(n + 1);
+    if (copy <= 0) {
+        return -1;
+    }
+    zcr_memcpy(copy, path, n + 1);
+    let count = get64(pl + 8);
+    if (pl_reserve(pl, count + 1) != 0) {
+        sys_mem_free(copy, n + 1);
+        return -1;
+    }
+    put64(get64(pl + 0) + count * 8, copy);
+    put64(pl + 8, count + 1);
+    return 0;
+}
+
+unsafe fn pl_sort(pl) i64 {
+    let n = get64(pl + 8);
+    let base = get64(pl + 0);
+    var i = 1;
+    while (i < n) {
+        let key = get64(base + i * 8);
+        var j = i - 1;
+        while (j >= 0 && strcmp_bytes(get64(base + j * 8), key) > 0) {
+            put64(base + (j + 1) * 8, get64(base + j * 8));
+            j = j - 1;
+        }
+        put64(base + (j + 1) * 8, key);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Whole-file and pipe I/O.
+
+unsafe fn write_fd_all(fd, p, n) i64 {
+    var done = 0;
+    while (done < n) {
+        var w = sys_write(fd, p + done, n - done);
+        if (w == -4) {
+            continue;
+        }
+        if (w <= 0) {
+            return -1;
+        }
+        done = done + w;
+    }
+    return 0;
+}
+
+unsafe fn read_fd_all(fd, hb) i64 {
+    let tmp = sys_mem_alloc(65536);
+    if (tmp <= 0) {
+        return -12;
+    }
+    while (1) {
+        var n = sys_read(fd, tmp, 65536);
+        if (n == -4) {
+            continue;
+        }
+        if (n < 0) {
+            sys_mem_free(tmp, 65536);
+            return n;
+        }
+        if (n == 0) {
+            sys_mem_free(tmp, 65536);
+            return 0;
+        }
+        if (hb_append(hb, tmp, n) != 0) {
+            sys_mem_free(tmp, 65536);
+            return -12;
+        }
+    }
+    return 0;
+}
+
+unsafe fn read_path(path, hb) i64 {
+    hb_init(hb);
+    var fd = sys_open(path, 0);
+    if (fd < 0) {
+        return fd;
+    }
+    let r = read_fd_all(fd, hb);
+    sys_close(fd);
+    if (r < 0) {
+        hb_free(hb);
+        return r;
+    }
+    return 0;
+}
+
+// Atomic replace with a sibling temporary; mode bits are restored with
+// chmod before rename so a successful publish has the original permissions.
+unsafe fn write_atomic(path, mode, data, n) i64 {
+    let plen = slen(path);
+    if (plen + 64 >= 4096) {
+        return -36;
+    }
+    let temp = sys_mem_alloc(plen + 64);
+    if (temp <= 0) {
+        return -12;
+    }
+    let pid = sys_getpid();
+    var attempt = 0;
+    while (attempt < 32) {
+        var q = 0;
+        q = append_bytes(temp, q, path, plen);
+        q = append_bytes(temp, q, ".zincar-fmt.", 12);
+        q = append_num(temp, q, pid);
+        q = append_bytes(temp, q, ".", 1);
+        q = append_num(temp, q, attempt);
+        put8(temp + q, 0);
+        var fd = sys_create_exclusive(temp, mode & 511);
+        if (fd == -17) {
+            attempt = attempt + 1;
+            continue;
+        }
+        if (fd < 0) {
+            sys_mem_free(temp, plen + 64);
+            return fd;
+        }
+        let wr = write_fd_all(fd, data, n);
+        let cr = sys_close(fd);
+        if (wr != 0 || cr != 0) {
+            sys_unlink(temp);
+            sys_mem_free(temp, plen + 64);
+            if (wr != 0) {
+                return -5;
+            }
+            return cr;
+        }
+        let ch = sys_chmod(temp, mode & 4095);
+        if (ch != 0) {
+            sys_unlink(temp);
+            sys_mem_free(temp, plen + 64);
+            return ch;
+        }
+        let rn = sys_rename(temp, path);
+        if (rn != 0) {
+            sys_unlink(temp);
+            sys_mem_free(temp, plen + 64);
+            return rn;
+        }
+        sys_mem_free(temp, plen + 64);
+        return 0;
+    }
+    sys_mem_free(temp, plen + 64);
+    return -17;
+}
+
+// ---------------------------------------------------------------------------
+// Frozen-path policy. A path under a directory containing bootstrap.lock is
+// compared relative to that repository root; relative paths outside a
+// recognised checkout fall back to their first lexical component.
+
+unsafe fn normalize_abs(path, dst, cap) i64 {
+    let p = sys_mem_alloc(4096);
+    if (p <= 0) {
+        return -12;
+    }
+    var plen = 0;
+    let abs_in = get8(path) == 47 || get8(path) == 92 ||
+    (get8(path + 1) == 58 && (get8(path + 2) == 47 || get8(path + 2) == 92));
+    if (abs_in != 0) {
+        plen = slen(path);
+        if (plen >= 4096) {
+            sys_mem_free(p, 4096);
+            return -36;
+        }
+        zcr_memcpy(p, path, plen + 1);
+    } else {
+        if (sys_getcwd(p, 4096) < 0) {
+            sys_mem_free(p, 4096);
+            return -1;
+        }
+        plen = slen(p);
+        if (plen + 1 + slen(path) >= 4096) {
+            sys_mem_free(p, 4096);
+            return -36;
+        }
+        put8(p + plen, 47);
+        plen = plen + 1;
+        let sn = slen(path);
+        zcr_memcpy(p + plen, path, sn);
+        plen = plen + sn;
+        put8(p + plen, 0);
+    }
+    let starts = sys_mem_alloc(4096);
+    if (starts <= 0) {
+        sys_mem_free(p, 4096);
+        return -12;
+    }
+    var outlen = 0;
+    var count = 0;
+    let rooted = get8(p) == 47 || get8(p) == 92;
+    if (rooted != 0) {
+        put8(dst, 47);
+        outlen = 1;
+    }
+    var i = 0;
+    if (rooted != 0) {
+        i = 1;
+    }
+    while (i <= plen) {
+        while (i < plen && (get8(p + i) == 47 || get8(p + i) == 92)) {
+            i = i + 1;
+        }
+        if (i >= plen) {
+            break;
+        }
+        let cs = i;
+        while (i < plen && get8(p + i) != 47 && get8(p + i) != 92) {
+            i = i + 1;
+        }
+        let cl = i - cs;
+        if (cl == 1 && get8(p + cs) == 46) {
+            // "."
+        } else if (cl == 2 && get8(p + cs) == 46 && get8(p + cs + 1) == 46) {
+            if (count > 0) {
+                count = count - 1;
+                outlen = get64(starts + count * 8) - 1;
+                if (rooted != 0 && outlen < 1) {
+                    outlen = 1;
+                }
+                if (rooted == 0 && outlen < 0) {
+                    outlen = 0;
+                }
+            }
+        } else {
+            if (count >= 512 || outlen + cl + 2 >= cap) {
+                sys_mem_free(starts, 4096);
+                sys_mem_free(p, 4096);
+                return -36;
+            }
+            if (outlen > 0 && get8(dst + outlen - 1) != 47) {
+                put8(dst + outlen, 47);
+                outlen = outlen + 1;
+            }
+            put64(starts + count * 8, outlen);
+            zcr_memcpy(dst + outlen, p + cs, cl);
+            outlen = outlen + cl;
+            count = count + 1;
+        }
+    }
+    put8(dst + outlen, 0);
+    sys_mem_free(starts, 4096);
+    sys_mem_free(p, 4096);
+    return outlen;
+}
+
+unsafe fn first_component_frozen(p, plen) i64 {
+    var i = 0;
+    while (i < plen) {
+        while (i < plen && (get8(p + i) == 47 || get8(p + i) == 92)) {
+            i = i + 1;
+        }
+        var s = i;
+        while (i < plen && get8(p + i) != 47 && get8(p + i) != 92) {
+            i = i + 1;
+        }
+        let n = i - s;
+        if (n == 1 && get8(p + s) == 46) {
+            continue;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (name_is(p + s, n, "seed") != 0 || name_is(p + s, n, "seed0") != 0 ||
+            name_is(p + s, n, "cc") != 0 || name_is(p + s, n, "asm0") != 0 ||
+            name_is(p + s, n, "bootstrap") != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+unsafe fn is_frozen_path(path) i64 {
+    let plen = slen(path);
+    if (streq(path, "bootstrap.lock") != 0) {
+        return 1;
+    }
+    let abs = sys_mem_alloc(4096);
+    if (abs <= 0) {
+        return 0;
+    }
+    let alen = normalize_abs(path, abs, 4096);
+    if (alen < 0) {
+        sys_mem_free(abs, 4096);
+        return first_component_frozen(path, plen);
+    }
+    let probe = sys_mem_alloc(4096);
+    if (probe <= 0) {
+        sys_mem_free(abs, 4096);
+        return first_component_frozen(path, plen);
+    }
+    var root = -1;
+    var cut = alen;
+    while (cut > 0) {
+        var slash = cut;
+        while (slash > 0 && get8(abs + slash - 1) != 47) {
+            slash = slash - 1;
+        }
+        let prefix = slash - 1;
+        if (prefix < 0) {
+            break;
+        }
+        zcr_memcpy(probe, abs, prefix);
+        zcr_memcpy(probe + prefix, "/bootstrap.lock", 16);
+        if (sys_access(probe, 0) == 0) {
+            root = prefix;
+            break;
+        }
+        if (prefix == 0) {
+            break;
+        }
+        cut = prefix;
+    }
+    if (root >= 0) {
+        let rel = abs + root + 1;
+        let rlen = alen - root - 1;
+        if (name_is(rel, rlen, "bootstrap.lock") != 0) {
+            sys_mem_free(probe, 4096);
+            sys_mem_free(abs, 4096);
+            return 1;
+        }
+        let frozen = first_component_frozen(rel, rlen);
+        sys_mem_free(probe, 4096);
+        sys_mem_free(abs, 4096);
+        return frozen;
+    }
+    sys_mem_free(probe, 4096);
+    sys_mem_free(abs, 4096);
+    if (get8(path) != 47 && get8(path) != 92) {
+        return first_component_frozen(path, plen);
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Directory recursion: .zcr files only, hidden entries and frozen subtrees
+// skipped, symlinks not followed.
+
+unsafe fn build_child(dst, cap, dir, name, nlen) i64 {
+    let dl = slen(dir);
+    if (dl + 1 + nlen + 1 > cap) {
+        return -1;
+    }
+    var q = append_bytes(dst, 0, dir, dl);
+    put8(dst + q, 47);
+    q = q + 1;
+    q = append_bytes(dst, q, name, nlen);
+    put8(dst + q, 0);
+    return q;
+}
+
+unsafe fn walk_dir(dir, targets, dirbuf, statbuf, err) i64 {
+    let fd = sys_open_dir(dir);
+    if (fd < 0) {
+        return fd;
+    }
+    let child = alloc(4096);
+    while (1) {
+        var n = sys_getdents(fd, dirbuf, 65536);
+        if (n == -4) {
+            continue;
+        }
+        if (n < 0) {
+            sys_close(fd);
+            return n;
+        }
+        if (n == 0) {
+            break;
+        }
+        var off = 0;
+        while (off + 3 <= n) {
+            let nl = get8(dirbuf + off);
+            let namep = dirbuf + off + 2;
+            let nextoff = off + 3 + nl;
+            if (nextoff > n) {
+                break;
+            }
+            if (nl > 0 && get8(namep) != 46) {
+                if (build_child(child, 4096, dir, namep, nl) >= 0) {
+                    if (is_frozen_path(child) == 0) {
+                        if (sys_stat(child, statbuf) >= 0) {
+                            let mode = get64(statbuf) & S_IFMT;
+                            if (mode == S_IFDIR) {
+                                let rc = walk_dir(child, targets, dirbuf, statbuf, err);
+                                if (rc < 0) {
+                                    sys_close(fd);
+                                    return rc;
+                                }
+                            } else if (mode == S_IFREG) {
+                                if (ends_with_zcr(child) != 0) {
+                                    if (pl_add(targets, child) != 0) {
+                                        sys_close(fd);
+                                        return -12;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            off = nextoff;
+        }
+    }
+    sys_close(fd);
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics.
+
+unsafe fn report_read(path, code) i64 {
+    zcr_eprint("fmt: ");
+    zcr_eprint(path);
+    zcr_eprint(": cannot read file (errno ");
+    if (code < 0) {
+        zcr_eputn(0 - code);
+    } else {
+        zcr_eputn(code);
+    }
+    zcr_eprintln(")");
+    return 0;
+}
+
+unsafe fn report_write(path, code) i64 {
+    zcr_eprint("fmt: ");
+    zcr_eprint(path);
+    zcr_eprint(": cannot write file (errno ");
+    if (code < 0) {
+        zcr_eputn(0 - code);
+    } else {
+        zcr_eputn(code);
+    }
+    zcr_eprintln(")");
+    return 0;
+}
+
+unsafe fn report_format(path, err) i64 {
+    zcr_eprint("fmt: ");
+    zcr_eprint(path);
+    zcr_eprint(":");
+    zcr_eputn(get64(err + 8));
+    zcr_eprint(":");
+    zcr_eputn(get64(err + 16));
+    zcr_eprint(": format error: ");
+    zcr_eprint(err_message(get64(err + 0)));
+    zcr_eprint("\n");
+    return 0;
+}
+
+unsafe fn report_frozen(path) i64 {
+    zcr_eprint("fmt: refusing frozen path: ");
+    zcr_eprint(path);
+    zcr_eprint("\n");
+    return 0;
+}
+
+unsafe fn print_line(fd, s: str) i64 {
+    if (write_fd_all(fd, s, zcr_strlen(s)) != 0) {
+        return -1;
+    }
+    return write_fd_all(fd, "\n", 1);
+}
+
+unsafe fn print_usage(fd) i64 {
+    print_line(fd, "usage: zincar-fmt [--check|--write] [PATH...]");
+    print_line(fd, "");
+    print_line(fd, "  (no paths)   format standard input to standard output");
+    print_line(fd, "  PATH         format one file to standard output (or '-' for stdin)");
+    print_line(fd, "  --check      report differing files; exit 1 if any need formatting");
+    print_line(fd, "  --write      format files in place atomically, preserving permissions");
+    print_line(fd, "  directories  recurse over .zcr files (explicit files are always read)");
+    print_line(fd, "");
+    print_line(fd, "Frozen inputs (seed/, seed0/, cc/, asm0/, bootstrap/**, bootstrap.lock) are refused/skipped.");
+    print_line(fd, "Exit: 0 success, 1 --check differences, 2 usage/IO/format error.");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Modes.
+
+unsafe fn run_stdin(check) i64 {
+    let src = alloc(24);
+    let out = alloc(24);
+    let err = alloc(64);
+    hb_init(src);
+    hb_init(out);
+    let rr = read_fd_all(0, src);
+    if (rr < 0) {
+        report_read("stdin", rr);
+        hb_free(src);
+        return 2;
+    }
+    if (format_source(get64(src), get64(src + 8), out, err) == 0) {
+        report_format("stdin", err);
+        hb_free(src);
+        hb_free(out);
+        return 2;
+    }
+    let changed = bytes_equal(get64(src), get64(src + 8), get64(out), get64(out + 8)) == 0;
+    if (check != 0) {
+        if (changed != 0) {
+            write_fd_all(1, "stdin\n", 6);
+        }
+        hb_free(src);
+        hb_free(out);
+        if (changed != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (get64(out + 8) > 0) {
+        if (write_fd_all(1, get64(out), get64(out + 8)) != 0) {
+            report_write("stdout", -5);
+            hb_free(src);
+            hb_free(out);
+            return 2;
+        }
+    }
+    hb_free(src);
+    hb_free(out);
+    return 0;
+}
+
+unsafe fn run_one_stdout(path) i64 {
+    let src = alloc(24);
+    let out = alloc(24);
+    let err = alloc(64);
+    let rr = read_path(path, src);
+    if (rr < 0) {
+        report_read(path, rr);
+        return 2;
+    }
+    if (format_source(get64(src), get64(src + 8), out, err) == 0) {
+        report_format(path, err);
+        hb_free(src);
+        return 2;
+    }
+    if (get64(out + 8) > 0) {
+        if (write_fd_all(1, get64(out), get64(out + 8)) != 0) {
+            report_write("stdout", -5);
+            hb_free(src);
+            hb_free(out);
+            return 2;
+        }
+    }
+    hb_free(src);
+    hb_free(out);
+    return 0;
+}
+
+unsafe fn run_check(targets) i64 {
+    let count = get64(targets + 8);
+    let base = get64(targets + 0);
+    let src = sys_mem_alloc(24);
+    let out = sys_mem_alloc(24);
+    let err = sys_mem_alloc(64);
+    if (src <= 0 || out <= 0 || err <= 0) {
+        sys_mem_free(src, 24);
+        sys_mem_free(out, 24);
+        sys_mem_free(err, 64);
+        report_read("memory", -12);
+        return 2;
+    }
+    var any = 0;
+    var i = 0;
+    while (i < count) {
+        let path = get64(base + i * 8);
+        let rr = read_path(path, src);
+        if (rr < 0) {
+            report_read(path, rr);
+            sys_mem_free(src, 24);
+            sys_mem_free(out, 24);
+            sys_mem_free(err, 64);
+            return 2;
+        }
+        if (format_source(get64(src), get64(src + 8), out, err) == 0) {
+            report_format(path, err);
+            hb_free(src);
+            hb_free(out);
+            sys_mem_free(src, 24);
+            sys_mem_free(out, 24);
+            sys_mem_free(err, 64);
+            return 2;
+        }
+        if (bytes_equal(get64(src), get64(src + 8), get64(out), get64(out + 8)) == 0) {
+            any = 1;
+            write_fd_all(1, path, slen(path));
+            write_fd_all(1, "\n", 1);
+        }
+        hb_free(src);
+        hb_free(out);
+        i = i + 1;
+    }
+    sys_mem_free(src, 24);
+    sys_mem_free(out, 24);
+    sys_mem_free(err, 64);
+    if (any != 0) {
+        return 1;
+    }
+    return 0;
+}
+
+unsafe fn run_write(targets, statbuf) i64 {
+    let count = get64(targets + 8);
+    let base = get64(targets + 0);
+    let outs = sys_mem_alloc(count * 24);
+    let meta = sys_mem_alloc(count * 32);
+    let src = sys_mem_alloc(24);
+    let err = sys_mem_alloc(64);
+    if (outs <= 0 || meta <= 0 || src <= 0 || err <= 0) {
+        sys_mem_free(outs, count * 24);
+        sys_mem_free(meta, count * 32);
+        sys_mem_free(src, 24);
+        sys_mem_free(err, 64);
+        report_write("memory", -12);
+        return 2;
+    }
+    var i = 0;
+    while (i < count) {
+        hb_init(outs + i * 24);
+        put64(meta + i * 32, 0);
+        put64(meta + i * 32 + 8, 0);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < count) {
+        let path = get64(base + i * 8);
+        let st = sys_stat(path, statbuf);
+        if (st < 0) {
+            report_read(path, st);
+            var k = 0;
+            while (k < count) {
+                hb_free(outs + k * 24);
+                k = k + 1;
+            }
+            sys_mem_free(outs, count * 24);
+            sys_mem_free(meta, count * 32);
+            sys_mem_free(src, 24);
+            sys_mem_free(err, 64);
+            return 2;
+        }
+        let mode = get64(statbuf) & 4095;
+        let rr = read_path(path, src);
+        if (rr < 0) {
+            report_read(path, rr);
+            var k = 0;
+            while (k < count) {
+                hb_free(outs + k * 24);
+                k = k + 1;
+            }
+            sys_mem_free(outs, count * 24);
+            sys_mem_free(meta, count * 32);
+            sys_mem_free(src, 24);
+            sys_mem_free(err, 64);
+            return 2;
+        }
+        let out = outs + i * 24;
+        if (format_source(get64(src), get64(src + 8), out, err) == 0) {
+            report_format(path, err);
+            hb_free(src);
+            var k = 0;
+            while (k < count) {
+                hb_free(outs + k * 24);
+                k = k + 1;
+            }
+            sys_mem_free(outs, count * 24);
+            sys_mem_free(meta, count * 32);
+            sys_mem_free(src, 24);
+            sys_mem_free(err, 64);
+            return 2;
+        }
+        put64(meta + i * 32, mode);
+        if (bytes_equal(get64(src), get64(src + 8), get64(out), get64(out + 8)) == 0) {
+            put64(meta + i * 32 + 8, 1);
+        }
+        hb_free(src);
+        i = i + 1;
+    }
+    i = 0;
+    while (i < count) {
+        if (get64(meta + i * 32 + 8) != 0) {
+            let path = get64(base + i * 8);
+            let out = outs + i * 24;
+            let wr = write_atomic(path, get64(meta + i * 32), get64(out), get64(out + 8));
+            if (wr < 0) {
+                report_write(path, wr);
+                var k = 0;
+                while (k < count) {
+                    hb_free(outs + k * 24);
+                    k = k + 1;
+                }
+                sys_mem_free(outs, count * 24);
+                sys_mem_free(meta, count * 32);
+                sys_mem_free(src, 24);
+                sys_mem_free(err, 64);
+                return 2;
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while (i < count) {
+        hb_free(outs + i * 24);
+        i = i + 1;
+    }
+    sys_mem_free(outs, count * 24);
+    sys_mem_free(meta, count * 32);
+    sys_mem_free(src, 24);
+    sys_mem_free(err, 64);
+    return 0;
+}
+
+unsafe fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    var check = 0;
+    var write = 0;
+    var help = 0;
+    var literal = 0;
+    let inargs = alloc(24);
+    pl_init(inargs);
+    var i = 1;
+    while (i < argc) {
+        let a = zcr_argv(sp, i);
+        if (literal == 0 && streq(a, "--") != 0) {
+            literal = 1;
+        } else if (literal == 0 && streq(a, "--check") != 0) {
+            check = 1;
+        } else if (literal == 0 && streq(a, "--write") != 0) {
+            write = 1;
+        } else if (literal == 0 && (streq(a, "--help") != 0 || streq(a, "-h") != 0)) {
+            help = 1;
+        } else if (literal == 0 && get8(a) == 45 && streq(a, "-") == 0) {
+            zcr_eprint("fmt: unknown option: ");
+            zcr_eprint(a);
+            zcr_eprint("\n");
+            print_usage(2);
+            pl_free(inargs);
+            return 2;
+        } else {
+            if (pl_add(inargs, a) != 0) {
+                zcr_eprintln("fmt: out of memory");
+                pl_free(inargs);
+                return 2;
+            }
+        }
+        i = i + 1;
+    }
+    if (help != 0) {
+        print_usage(1);
+        pl_free(inargs);
+        return 0;
+    }
+    if (check != 0 && write != 0) {
+        zcr_eprintln("fmt: --check and --write are mutually exclusive");
+        pl_free(inargs);
+        return 2;
+    }
+    if (get64(inargs + 8) == 0) {
+        if (write != 0) {
+            zcr_eprintln("fmt: --write cannot be used with standard input");
+            pl_free(inargs);
+            return 2;
+        }
+        let rc = run_stdin(check);
+        pl_free(inargs);
+        return rc;
+    }
+    let nic = get64(inargs + 8);
+    var si = 0;
+    while (si < nic) {
+        let a = get64(get64(inargs + 0) + si * 8);
+        if (streq(a, "-") != 0) {
+            if (nic != 1) {
+                zcr_eprintln("fmt: '-' cannot be combined with other paths");
+                pl_free(inargs);
+                return 2;
+            }
+            if (write != 0) {
+                zcr_eprintln("fmt: --write cannot be used with standard input");
+                pl_free(inargs);
+                return 2;
+            }
+            let rc = run_stdin(check);
+            pl_free(inargs);
+            return rc;
+        }
+        si = si + 1;
+    }
+
+    let targets = alloc(24);
+    pl_init(targets);
+    let statbuf = sys_mem_alloc(32);
+    let dirbuf = sys_mem_alloc(65536);
+    if (statbuf <= 0 || dirbuf <= 0) {
+        sys_mem_free(statbuf, 32);
+        sys_mem_free(dirbuf, 65536);
+        zcr_eprintln("fmt: out of memory");
+        pl_free(inargs);
+        return 2;
+    }
+    i = 0;
+    while (i < nic) {
+        let path = get64(get64(inargs + 0) + i * 8);
+        if (is_frozen_path(path) != 0) {
+            report_frozen(path);
+            pl_free(targets);
+            pl_free(inargs);
+            sys_mem_free(statbuf, 32);
+            sys_mem_free(dirbuf, 65536);
+            return 2;
+        }
+        let sr = sys_stat(path, statbuf);
+        if (sr < 0) {
+            report_read(path, sr);
+            pl_free(targets);
+            pl_free(inargs);
+            sys_mem_free(statbuf, 32);
+            sys_mem_free(dirbuf, 65536);
+            return 2;
+        }
+        let mode = get64(statbuf) & S_IFMT;
+        if (mode == S_IFDIR) {
+            if (check == 0 && write == 0) {
+                zcr_eprintln("fmt: directory inputs require --check or --write");
+                pl_free(targets);
+                pl_free(inargs);
+                sys_mem_free(statbuf, 32);
+                sys_mem_free(dirbuf, 65536);
+                return 2;
+            }
+            let werr = sys_mem_alloc(16);
+            let wr = walk_dir(path, targets, dirbuf, statbuf, werr);
+            sys_mem_free(werr, 16);
+            if (wr < 0) {
+                report_read(path, wr);
+                pl_free(targets);
+                pl_free(inargs);
+                sys_mem_free(statbuf, 32);
+                sys_mem_free(dirbuf, 65536);
+                return 2;
+            }
+        } else {
+            if (pl_add(targets, path) != 0) {
+                zcr_eprintln("fmt: out of memory");
+                pl_free(targets);
+                pl_free(inargs);
+                sys_mem_free(statbuf, 32);
+                sys_mem_free(dirbuf, 65536);
+                return 2;
+            }
+        }
+        i = i + 1;
+    }
+    pl_sort(targets);
+    var rc = 0;
+    if (get64(targets + 8) == 0) {
+        rc = 0;
+    } else if (check == 0 && write == 0) {
+        if (get64(targets + 8) != 1) {
+            zcr_eprintln("fmt: multiple inputs require --check or --write");
+            rc = 2;
+        } else {
+            rc = run_one_stdout(get64(get64(targets + 0)));
+        }
+    } else if (check != 0) {
+        rc = run_check(targets);
+    } else {
+        rc = run_write(targets, statbuf);
+    }
+    pl_free(targets);
+    pl_free(inargs);
+    sys_mem_free(statbuf, 32);
+    sys_mem_free(dirbuf, 65536);
+    return rc;
+}

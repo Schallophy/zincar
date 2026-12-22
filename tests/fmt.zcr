@@ -1,0 +1,1006 @@
+// fmt.zcr — source formatter contract tests.
+//
+// Everything here is through the formatter CLI: inline formatting fixtures,
+// idempotence, whitespace-insensitive token/comment preservation, stdin/check/
+// write behavior, malformed input (with no write), frozen-path refusal, and a
+// corpus including compressed compiler sources and active files copied to
+// scratch before --write.
+
+include "lib/suite.zcr";
+include "../lib/stat.zcr";
+
+const BUF = 1048576;
+const CAS_CAP = 2097152;
+const TINY = 65536;
+
+fn fm_env(envb, env, path) i64 {
+    var q = tst_append(envb, 0, "PATH=");
+    q = tst_append(envb, q, path);
+    put8(envb + q, 0);
+    put64(env, envb);
+    put64(env + 8, 0);
+    return q + 1;
+}
+
+// Capture stdout and stderr on separate pipes. Returns (code << 32) | outlen;
+// stderr length is stored at stat+0.
+fn fm_cap(argv, env, ob, oc, eb, ec, stat) i64 {
+    put64(stat, 0);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ofds) != 0 || sys_pipe(efds) != 0) {
+        return (127 << 32);
+    }
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(orfd);
+        sys_close(erfd);
+        let dn = sys_open("/dev/null", 0);
+        if (dn >= 0) {
+            sys_dup2(dn, 0);
+            if (dn != 0) {
+                sys_close(dn);
+            }
+        }
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(argv), argv, env);
+        sys_exit(127);
+    }
+    sys_close(owfd);
+    sys_close(ewfd);
+    var total = 0;
+    while (total < oc) {
+        let r = sys_read(orfd, ob + total, oc - total);
+        if (r == 0) {
+            break;
+        }
+        if (r < 0) {
+            if (r == 0 - 4) {
+                continue;
+            }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ec) {
+        let r = sys_read(erfd, eb + et, ec - et);
+        if (r == 0) {
+            break;
+        }
+        if (r < 0) {
+            if (r == 0 - 4) {
+                continue;
+            }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stat, et);
+    return (code << 32) | total;
+}
+
+// Like fm_cap, with input bytes fed through stdin. Only used for small fixtures.
+fn fm_cap_in(argv, env, inp, inn, ob, oc, eb, ec, stat) i64 {
+    put64(stat, 0);
+    let ifds = alloc(8);
+    let ofds = alloc(8);
+    let efds = alloc(8);
+    if (sys_pipe(ifds) != 0 || sys_pipe(ofds) != 0 || sys_pipe(efds) != 0) {
+        return (127 << 32);
+    }
+    let irfd = get64(ifds) & 4294967295;
+    let iwfd = (get64(ifds) >> 32) & 4294967295;
+    let orfd = get64(ofds) & 4294967295;
+    let owfd = (get64(ofds) >> 32) & 4294967295;
+    let erfd = get64(efds) & 4294967295;
+    let ewfd = (get64(efds) >> 32) & 4294967295;
+    let pid = zcr_fork();
+    if (pid == 0) {
+        sys_close(iwfd);
+        sys_close(orfd);
+        sys_close(erfd);
+        sys_dup2(irfd, 0);
+        sys_dup2(owfd, 1);
+        sys_dup2(ewfd, 2);
+        sys_close(irfd);
+        sys_close(owfd);
+        sys_close(ewfd);
+        sys_execve(get64(argv), argv, env);
+        sys_exit(127);
+    }
+    sys_close(irfd);
+    sys_close(owfd);
+    sys_close(ewfd);
+    var written = 0;
+    while (written < inn) {
+        let w = sys_write(iwfd, inp + written, inn - written);
+        if (w == 0 - 4) {
+            continue;
+        }
+        if (w <= 0) {
+            break;
+        }
+        written = written + w;
+    }
+    sys_close(iwfd);
+    var total = 0;
+    while (total < oc) {
+        let r = sys_read(orfd, ob + total, oc - total);
+        if (r == 0) {
+            break;
+        }
+        if (r < 0) {
+            if (r == 0 - 4) {
+                continue;
+            }
+            break;
+        }
+        total = total + r;
+    }
+    sys_close(orfd);
+    var et = 0;
+    while (et < ec) {
+        let r = sys_read(erfd, eb + et, ec - et);
+        if (r == 0) {
+            break;
+        }
+        if (r < 0) {
+            if (r == 0 - 4) {
+                continue;
+            }
+            break;
+        }
+        et = et + r;
+    }
+    sys_close(erfd);
+    let code = tst_wait(pid);
+    put64(stat, et);
+    return (code << 32) | total;
+}
+
+fn fm_build(st, tools, scratch, target, env, out, tflag) i64 {
+    let z1 = alloc(1024);
+    tst_path(z1, tools, "zincar1");
+    let zas = alloc(1024);
+    tst_path(zas, tools, "zincar-as");
+    let cas = alloc(1024);
+    tst_path(cas, scratch, "fmt.cas");
+    let av = alloc(6 * 8);
+    put64(av + 0, z1);
+    put64(av + 8, "tools/fmt.zcr");
+    put64(av + 16, tflag);
+    put64(av + 24, "--stack=compiler");
+    put64(av + 32, 0);
+    let buf = alloc(CAS_CAP);
+    var r = tst_capture_all(av, env, buf, CAS_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "build formatter tool");
+        tst_indent(buf, tst_len(r));
+        return 0;
+    }
+    if (tst_write_n(cas, buf, tst_len(r), env) != 0) {
+        tst_bad(st, "write formatter assembly");
+        return 0;
+    }
+    let aav = alloc(4 * 8);
+    put64(aav + 0, zas);
+    put64(aav + 8, cas);
+    put64(aav + 16, tflag);
+    put64(aav + 24, 0);
+    r = tst_capture_all(aav, env, buf, CAS_CAP - 1);
+    if (tst_code(r) != 0) {
+        tst_bad(st, "assemble formatter tool");
+        tst_indent(buf, tst_len(r));
+        return 0;
+    }
+    if (tst_write_n(out, buf, tst_len(r), env) != 0 || tst_chmod_x(out) != 0) {
+        tst_bad(st, "write formatter binary");
+        return 0;
+    }
+    tst_ok(st, "build tools/fmt.zcr");
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Whitespace-insensitive token/comment skeleton: removes only whitespace
+// outside strings, f-strings and comments; bytes inside those constructs are
+// kept verbatim (including spaces and internal newlines).
+
+fn fm_slen(p) i64 {
+    var n = 0;
+    while (get8(p + n) != 0) {
+        n = n + 1;
+    }
+    return n;
+}
+
+fn fm_is_space(b) i64 {
+    return b == 32 || b == 9 || b == 10 || b == 13;
+}
+
+fn fm_scan_plain(src, n, i) i64 {
+    var j = i + 1;
+    while (j < n) {
+        let b = get8(src + j);
+        if (b == 34) {
+            return j + 1;
+        }
+        if (b == 92) {
+            if (j + 1 >= n) {
+                return -1;
+            }
+            j = j + 2;
+            continue;
+        }
+        j = j + 1;
+    }
+    return -1;
+}
+
+fn fm_scan_fexpr(src, n, pos) i64 {
+    var j = pos;
+    var depth = 0;
+    while (j < n) {
+        let b = get8(src + j);
+        if (b == 34) {
+            let q = fm_scan_plain(src, n, j);
+            if (q < 0) {
+                return -1;
+            }
+            j = q;
+            continue;
+        }
+        if (b == 102 && j + 1 < n && get8(src + j + 1) == 34) {
+            return -1;
+        }
+        if (b == 123) {
+            depth = depth + 1;
+        } else if (b == 125) {
+            if (depth == 0) {
+                return j + 1;
+            }
+            depth = depth - 1;
+        }
+        j = j + 1;
+    }
+    return -1;
+}
+
+fn fm_scan_fstring(src, n, i) i64 {
+    var j = i + 2;
+    while (j < n) {
+        let b = get8(src + j);
+        if (b == 34) {
+            return j + 1;
+        }
+        if (b == 92) {
+            if (j + 1 >= n) {
+                return -1;
+            }
+            j = j + 2;
+            continue;
+        }
+        if (b == 123) {
+            if (j + 1 < n && get8(src + j + 1) == 123) {
+                j = j + 2;
+                continue;
+            }
+            let q = fm_scan_fexpr(src, n, j + 1);
+            if (q < 0) {
+                return -1;
+            }
+            j = q;
+            continue;
+        }
+        if (b == 125) {
+            if (j + 1 < n && get8(src + j + 1) == 125) {
+                j = j + 2;
+                continue;
+            }
+            return -1;
+        }
+        j = j + 1;
+    }
+    return -1;
+}
+
+fn fm_skeleton(src, n, dst) i64 {
+    var i = 0;
+    var o = 0;
+    while (i < n) {
+        let b = get8(src + i);
+        if (fm_is_space(b) != 0) {
+            i = i + 1;
+            continue;
+        }
+        if (b == 47 && i + 1 < n && get8(src + i + 1) == 47) {
+            put8(dst + o, 47);
+            put8(dst + o + 1, 47);
+            o = o + 2;
+            i = i + 2;
+            while (i < n) {
+                let c = get8(src + i);
+                if (c == 10 || c == 13) {
+                    break;
+                }
+                put8(dst + o, c);
+                o = o + 1;
+                i = i + 1;
+            }
+            continue;
+        }
+        if (b == 47 && i + 1 < n && get8(src + i + 1) == 42) {
+            put8(dst + o, 47);
+            put8(dst + o + 1, 42);
+            o = o + 2;
+            i = i + 2;
+            while (i < n) {
+                let c = get8(src + i);
+                put8(dst + o, c);
+                o = o + 1;
+                i = i + 1;
+                if (c == 42 && i < n && get8(src + i) == 47) {
+                    put8(dst + o, 47);
+                    o = o + 1;
+                    i = i + 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        if (b == 34) {
+            var e = fm_scan_plain(src, n, i);
+            if (e < 0) {
+                e = n;
+            }
+            while (i < e) {
+                put8(dst + o, get8(src + i));
+                o = o + 1;
+                i = i + 1;
+            }
+            continue;
+        }
+        if (b == 102 && i + 1 < n && get8(src + i + 1) == 34) {
+            var e = fm_scan_fstring(src, n, i);
+            if (e < 0) {
+                e = n;
+            }
+            while (i < e) {
+                put8(dst + o, get8(src + i));
+                o = o + 1;
+                i = i + 1;
+            }
+            continue;
+        }
+        put8(dst + o, b);
+        o = o + 1;
+        i = i + 1;
+    }
+    return o;
+}
+
+// ---------------------------------------------------------------------------
+// Test context: +0 fm, +8 env, +16 scratch, +24 src, +32 out1, +40 out2,
+// +48 out3, +56 sk1, +64 sk2, +72 err, +80 stat, +88 tmpav, +96 aux.
+
+fn fm_run_file(ctx, arg, outbuf, outcap, code_out) i64 {
+    let fm = get64(ctx + 0);
+    let env = get64(ctx + 8);
+    let av = get64(ctx + 88);
+    let eb = get64(ctx + 72);
+    let st = get64(ctx + 80);
+    put64(av + 0, fm);
+    put64(av + 8, arg);
+    put64(av + 16, 0);
+    let r = fm_cap(av, env, outbuf, outcap, eb, TINY - 1, st);
+    put64(code_out + 0, tst_code(r));
+    put64(code_out + 8, get64(st));
+    return tst_len(r);
+}
+
+fn fm_ok(st, desc, cond) i64 {
+    if (cond != 0) {
+        tst_ok(st, desc);
+    } else {
+        tst_bad(st, desc);
+    }
+    return 0;
+}
+
+// Format a small inline fixture, assert exact bytes, idempotence, and skeleton
+// preservation.
+fn fm_expect_text(st, ctx, name, input, want) i64 {
+    let scratch = get64(ctx + 16);
+    let env = get64(ctx + 8);
+    let path = get64(ctx + 96);
+    tst_path(path, scratch, name);
+    if (tst_write_str(path, input, env) != 0) {
+        tst_bad(st, name);
+        return 0;
+    }
+    let code = alloc(16);
+    let on = fm_run_file(ctx, path, get64(ctx + 32), BUF - 1, code);
+    let errn = get64(code + 8);
+    let wantn = zcr_strlen(want);
+    if (get64(code) != 0 || errn != 0 || on != wantn ||
+        tst_eq(get64(ctx + 32), on, want, wantn) != 1) {
+        tst_bad(st, name);
+        tst_out("      exit ");
+        tst_putn(get64(code));
+        tst_out(" stderr=[");
+        tst_outn(get64(ctx + 72), errn);
+        tst_out("] got [");
+        tst_outn(get64(ctx + 32), on);
+        tst_out("]\n");
+        return 0;
+    }
+    // Idempotence: format the output again.
+    let outpath = alloc(1024);
+    tst_cat(outpath, path, ".out");
+    if (tst_write_n(outpath, get64(ctx + 32), on, env) != 0) {
+        tst_bad(st, name);
+        return 0;
+    }
+    let on2 = fm_run_file(ctx, outpath, get64(ctx + 40), BUF - 1, code);
+    var idem = get64(code) == 0 && get64(code + 8) == 0 && on2 == on &&
+    tst_eq(get64(ctx + 32), on, get64(ctx + 40), on2) == 1;
+    // Skeleton preservation: original non-whitespace bytes equal output's.
+    let sk1n = fm_skeleton(input, zcr_strlen(input), get64(ctx + 56));
+    let sk2n = fm_skeleton(get64(ctx + 32), on, get64(ctx + 64));
+    let same_sk = sk1n == sk2n &&
+    tst_eq(get64(ctx + 56), sk1n, get64(ctx + 64), sk2n) == 1;
+    if (idem != 0 && same_sk != 0) {
+        tst_ok(st, name);
+    } else {
+        tst_bad(st, name);
+        if (idem == 0) {
+            tst_out("      not idempotent\n");
+        }
+        if (same_sk == 0) {
+            tst_out("      token/comment skeleton changed\n");
+        }
+    }
+    return 0;
+}
+
+fn fm_expect_error(st, ctx, name, input) i64 {
+    let scratch = get64(ctx + 16);
+    let env = get64(ctx + 8);
+    let path = get64(ctx + 96);
+    tst_path(path, scratch, name);
+    if (tst_write_str(path, input, env) != 0) {
+        tst_bad(st, name);
+        return 0;
+    }
+    let code = alloc(16);
+    let on = fm_run_file(ctx, path, get64(ctx + 32), BUF - 1, code);
+    let errn = get64(code + 8);
+    let has = tst_find(get64(ctx + 72), errn, "format error") >= 0;
+    if (get64(code) == 2 && on == 0 && errn > 0 && has != 0) {
+        tst_ok(st, name);
+    } else {
+        tst_bad(st, name);
+        tst_out("      exit ");
+        tst_putn(get64(code));
+        tst_out(" stdout_len ");
+        tst_putn(on);
+        tst_out(" stderr=[");
+        tst_outn(get64(ctx + 72), errn);
+        tst_out("]\n");
+    }
+    return 0;
+}
+
+// Format a file through stdout, verify idempotence and skeleton preservation,
+// and also exercise --check on the formatted copy.
+fn fm_corpus_one(st, ctx, path) i64 {
+    let env = get64(ctx + 8);
+    let scratch = get64(ctx + 16);
+    let src = get64(ctx + 24);
+    let n = tst_read(path, src, BUF - 1);
+    let code = alloc(16);
+    let tag = alloc(256);
+    var q = tst_append(tag, 0, "format corpus ");
+    q = tst_append(tag, q, path);
+    put8(tag + q, 0);
+    if (n < 0) {
+        tst_bad(st, tag);
+        return 0;
+    }
+    let on = fm_run_file(ctx, path, get64(ctx + 32), BUF - 1, code);
+    if (get64(code) != 0 || get64(code + 8) != 0) {
+        tst_bad(st, tag);
+        tst_out("      formatter failed\n");
+        return 0;
+    }
+    let outpath = malloc_path(scratch, "corpus.tmp.zcr");
+    if (tst_write_n(outpath, get64(ctx + 32), on, env) != 0) {
+        tst_bad(st, tag);
+        return 0;
+    }
+    let on2 = fm_run_file(ctx, outpath, get64(ctx + 40), BUF - 1, code);
+    var idem = get64(code) == 0 && get64(code + 8) == 0 && on2 == on &&
+    tst_eq(get64(ctx + 32), on, get64(ctx + 40), on2) == 1;
+    let sk1 = fm_skeleton(src, n, get64(ctx + 56));
+    let sk2 = fm_skeleton(get64(ctx + 32), on, get64(ctx + 64));
+    var same_sk = sk1 == sk2 &&
+    tst_eq(get64(ctx + 56), sk1, get64(ctx + 64), sk2) == 1;
+    // Formatted copy passes --check.
+    let av = get64(ctx + 88);
+    let fm = get64(ctx + 0);
+    let eb = get64(ctx + 72);
+    let stq = get64(ctx + 80);
+    put64(av + 0, fm);
+    put64(av + 8, "--check");
+    put64(av + 16, outpath);
+    put64(av + 24, 0);
+    let cr = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    var checked = tst_code(cr) == 0 && tst_len(cr) == 0;
+    if (idem != 0 && same_sk != 0 && checked != 0) {
+        tst_ok(st, tag);
+    } else {
+        tst_bad(st, tag);
+        if (idem == 0) {
+            tst_out("      not idempotent\n");
+        }
+        if (same_sk == 0) {
+            tst_out("      skeleton changed\n");
+        }
+        if (checked == 0) {
+            tst_out("      formatted copy failed --check\n");
+        }
+    }
+    return 0;
+}
+
+fn malloc_path(dir, name) i64 {
+    let p = sys_mem_alloc(1024);
+    tst_path(p, dir, name);
+    return p;
+}
+
+// Copy src to dst and check --write keeps token skeleton and is idempotent.
+fn fm_write_copy(st, ctx, srcpath, name) i64 {
+    let env = get64(ctx + 8);
+    let scratch = get64(ctx + 16);
+    let src = get64(ctx + 24);
+    let n = tst_read(srcpath, src, BUF - 1);
+    let tag = alloc(256);
+    var q = tst_append(tag, 0, "write copy ");
+    q = tst_append(tag, q, srcpath);
+    put8(tag + q, 0);
+    if (n < 0) {
+        tst_bad(st, tag);
+        return 0;
+    }
+    let copy = malloc_path(scratch, name);
+    if (tst_write_n(copy, src, n, env) != 0 || sys_chmod(copy, 384) != 0) {
+        tst_bad(st, tag);
+        return 0;
+    }
+    let code = alloc(16);
+    let av = get64(ctx + 88);
+    let fm = get64(ctx + 0);
+    let eb = get64(ctx + 72);
+    let stq = get64(ctx + 80);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, copy);
+    put64(av + 24, 0);
+    let r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    var ok = tst_code(r) == 0 && tst_len(r) == 0;
+    let m = tst_read(copy, get64(ctx + 32), BUF - 1);
+    if (m < 0) {
+        ok = 0;
+    }
+    let sk1 = fm_skeleton(src, n, get64(ctx + 56));
+    let sk2 = fm_skeleton(get64(ctx + 32), m, get64(ctx + 64));
+    if (sk1 != sk2 || tst_eq(get64(ctx + 56), sk1, get64(ctx + 64), sk2) != 1) {
+        ok = 0;
+    }
+    if (fm_mode(copy) != 384) {
+        ok = 0;
+    }
+    // Second --write must not change bytes; --check must be clean.
+    if (ok != 0) {
+        let r2 = fm_run_file(ctx, copy, get64(ctx + 40), BUF - 1, code);
+        if (get64(code) != 0 || r2 != m || tst_eq(get64(ctx + 32), m, get64(ctx + 40), r2) != 1) {
+            ok = 0;
+        }
+    }
+    if (ok != 0) {
+        put64(av + 0, fm);
+        put64(av + 8, "--check");
+        put64(av + 16, copy);
+        put64(av + 24, 0);
+        let cr = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+        if (tst_code(cr) != 0 || tst_len(cr) != 0) {
+            ok = 0;
+        }
+    }
+    if (ok != 0) {
+        tst_ok(st, tag);
+    } else {
+        tst_bad(st, tag);
+    }
+    return 0;
+}
+
+fn fm_mode(path) i64 {
+    var sp: str = 0;
+    unsafe {
+        sp = path;
+    }
+    return st_mode(sp) & 4095;
+}
+
+fn fm_mkdir(path) i64 {
+    let rc = sys_mkdir(path, 511);
+    if (rc == 0 || rc == -17) {
+        return 0;
+    }
+    return rc;
+}
+
+fn main(hp, sp) i64 {
+    let argc = zcr_argc(sp);
+    if (argc < 6) {
+        tst_out("usage: fmt.zcr <tools> <scratch> <target> <PATH> <python>\n");
+        return 2;
+    }
+    let tools = zcr_argv(sp, 1);
+    let scratch = zcr_argv(sp, 2);
+    let target = zcr_argv(sp, 3);
+    let path = zcr_argv(sp, 4);
+    let st = alloc(16);
+    tst_reset(st);
+    let envb = alloc(4096);
+    let env = alloc(16);
+    fm_env(envb, env, path);
+    let tflag = alloc(256);
+    tst_cat(tflag, "--target=", target);
+
+    let fm = malloc_path(scratch, "zincar-fmt");
+    if (fm_build(st, tools, scratch, target, env, fm, tflag) == 0) {
+        return tst_summary(st, "fmt");
+    }
+
+    let ctx = alloc(128);
+    put64(ctx + 0, fm);
+    put64(ctx + 8, env);
+    put64(ctx + 16, scratch);
+    put64(ctx + 24, alloc(BUF));
+    put64(ctx + 32, alloc(BUF));
+    put64(ctx + 40, alloc(BUF));
+    put64(ctx + 48, alloc(BUF));
+    put64(ctx + 56, alloc(BUF));
+    put64(ctx + 64, alloc(BUF));
+    put64(ctx + 72, alloc(TINY));
+    put64(ctx + 80, alloc(16));
+    let av = alloc(8 * 8);
+    put64(ctx + 88, av);
+    put64(ctx + 96, alloc(1024));
+
+    tst_out("[1/7] inline fixtures, spacing, braces and comments\n");
+    fm_expect_text(st, ctx, "compressed.zcr",
+        "fn main() i64{let x=1;if(x>0){x=x+1;}else{x=x-1;}return x;}\n",
+        "fn main() i64 {\n    let x = 1;\n    if (x > 0) {\n        x = x + 1;\n    } else {\n        x = x - 1;\n    }\n    return x;\n}\n");
+    fm_expect_text(st, ctx, "control.zcr",
+        "include \"lib/suite.zcr\";\nfn f(a,b) i64{var r=0;while(a<b){a=a+1;r=r+a;}for(var i=0;i<3;i=i+1){r+=i;}for i in 0..3{r=r+i;}return r;}\n",
+        "include \"lib/suite.zcr\";\nfn f(a, b) i64 {\n    var r = 0;\n    while (a < b) {\n        a = a + 1;\n        r = r + a;\n    }\n    for (var i = 0; i < 3; i = i + 1) {\n        r += i;\n    }\n    for i in 0..3 {\n        r = r + i;\n    }\n    return r;\n}\n");
+    fm_expect_text(st, ctx, "switch.zcr",
+        "fn f(x) i64{switch(x){case 1,2{return 10;}default{return -1;}}}\n",
+        "fn f(x) i64 {\n    switch (x) {\n        case 1, 2 {\n            return 10;\n        }\n        default {\n            return -1;\n        }\n    }\n}\n");
+    fm_expect_text(st, ctx, "match.zcr",
+        "enum E{A,B(i64, i64)}\nfn f(e) i64{match(e){case A(){return 0;}case B(x,y){return x+y;}}}\n",
+        "enum E {\n    A,\n    B(i64, i64)\n}\nfn f(e) i64 {\n    match (e) {\n        case A() {\n            return 0;\n        }\n        case B(x, y) {\n            return x + y;\n        }\n    }\n}\n");
+    fm_expect_text(st, ctx, "structs.zcr",
+        "pub struct P{x:i64,y:i64}\nfn f(x:i64) P{return P{x:-x,y:1};}\n",
+        "pub struct P {\n    x: i64,\n    y: i64\n}\nfn f(x: i64) P {\n    return P { x: -x, y: 1 };\n}\n");
+
+    tst_out("[2/7] strings, f-strings, comments, operators and layouts\n");
+    fm_expect_text(st, ctx, "comments.zcr",
+        "// license line\n// second line\n\nfn f() i64{// own line\nvar s=\"a\\n\\\"b\";let t=f\"x={s} {{ok}}\";/* block\ncomment */return 7; // trailing\n}\n",
+        "// license line\n// second line\n\nfn f() i64 { // own line\n    var s = \"a\\n\\\"b\";\n    let t = f\"x={s} {{ok}}\"; /* block\ncomment */\n    return 7; // trailing\n}\n");
+    fm_expect_text(st, ctx, "operators.zcr",
+        "fn f(a,b) i64{let p:*i64=0;let x=-1;let y=!x&&a!=b||a<=b;let z=a<<2&b;return -x+y+z;}\n",
+        "fn f(a, b) i64 {\n    let p: *i64 = 0;\n    let x = -1;\n    let y = !x && a != b || a <= b;\n    let z = a << 2 & b;\n    return -x + y + z;\n}\n");
+    fm_expect_text(st, ctx, "generic.zcr",
+        "fn choose<T>(v:T) Option<T>{return Option<T>.Some(v);}\nfn f() i64{let o=choose(3);return 0;}\n",
+        "fn choose<T>(v: T) Option<T> {\n    return Option<T>.Some(v);\n}\nfn f() i64 {\n    let o = choose(3);\n    return 0;\n}\n");
+    fm_expect_text(st, ctx, "multiline.zcr",
+        "fn f() i64 {\n\tlet a = [\n\t1, 2,\n\t3];\n\tfoo(\n\t\ta,\n\t\t2);\n\treturn a[0]; // end\n}\n",
+        "fn f() i64 {\n    let a = [\n        1, 2,\n        3];\n    foo(\n        a,\n        2);\n    return a[0]; // end\n}\n");
+    fm_expect_text(st, ctx, "crlf.zcr",
+        "fn f(){\r\n\tlet x=1; // c\r\n}\r\n",
+        "fn f() {\r\n    let x = 1; // c\r\n}\r\n");
+    fm_expect_text(st, ctx, "empty.zcr", "  \n\t\n", "");
+    fm_expect_text(st, ctx, "no_semi.zcr",
+        "use std.args\nuse std.io\n\nfn main() i64\n{\n    let x = 1\n    if (x == 1) {\n        x = 2\n    }\n    return x\n}\n",
+        "use std.args\nuse std.io\n\nfn main() i64\n{\n    let x = 1\n    if (x == 1) {\n        x = 2\n    }\n    return x\n}\n");
+
+    tst_out("[3/7] stdin/stdout and --check\n");
+    let code = alloc(16);
+    let eb = get64(ctx + 72);
+    let stq = get64(ctx + 80);
+    put64(av + 0, fm);
+    put64(av + 8, 0);
+    var r = fm_cap_in(av, env, "fn f(){return 1;}\n", 18,
+        get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let want_stdin = "fn f() {\n    return 1;\n}\n";
+    fm_ok(st, "stdin formats to stdout",
+        tst_code(r) == 0 && tst_len(r) == zcr_strlen(want_stdin) &&
+        tst_eq(get64(ctx + 32), tst_len(r), want_stdin, zcr_strlen(want_stdin)) == 1 &&
+        get64(stq) == 0);
+    put64(av + 0, fm);
+    put64(av + 8, "--check");
+    put64(av + 16, 0);
+    r = fm_cap_in(av, env, want_stdin, zcr_strlen(want_stdin),
+        get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "stdin --check returns 0 when formatted", tst_code(r) == 0 && tst_len(r) == 0);
+    put64(av + 0, fm);
+    put64(av + 8, "--check");
+    put64(av + 16, 0);
+    r = fm_cap_in(av, env, "fn f(){return 1;}\n", 18,
+        get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "stdin --check returns 1 and reports stdin when changed",
+        tst_code(r) == 1 && tst_len(r) == 6 &&
+        tst_eq(get64(ctx + 32), 6, "stdin\n", 6) == 1);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, 0);
+    r = fm_cap_in(av, env, "fn f(){}\n", 9, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "--write rejects standard input", tst_code(r) == 2);
+
+    put64(av + 0, fm);
+    put64(av + 8, "-");
+    put64(av + 16, 0);
+    r = fm_cap_in(av, env, "fn f(){return 1;}\n", 18,
+        get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "explicit '-' reads stdin",
+        tst_code(r) == 0 && tst_len(r) == zcr_strlen(want_stdin) &&
+        tst_eq(get64(ctx + 32), tst_len(r), want_stdin, zcr_strlen(want_stdin)) == 1);
+
+    put64(av + 0, fm);
+    put64(av + 8, "--help");
+    put64(av + 16, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "--help prints usage and exits 0",
+        tst_code(r) == 0 && tst_find(get64(ctx + 32), tst_len(r), "usage: zincar-fmt") >= 0);
+
+    put64(av + 0, fm);
+    put64(av + 8, "--not-an-option");
+    put64(av + 16, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "unknown option exits 2", tst_code(r) == 2);
+
+    let checkpath = malloc_path(scratch, "check.zcr");
+    tst_write_str(checkpath, "fn f(){return 1;}\n", env);
+    put64(av + 0, fm);
+    put64(av + 8, "--check");
+    put64(av + 16, checkpath);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let clen = fm_slen(checkpath);
+    fm_ok(st, "--check reports a file that needs formatting",
+        tst_code(r) == 1 && tst_len(r) == clen + 1 &&
+        tst_eq(get64(ctx + 32), clen, checkpath, clen) == 1 &&
+        get8(get64(ctx + 32) + clen) == 10);
+
+    tst_out("[4/7] --write, permissions, recursion and no partial rewrites\n");
+    let wpath = malloc_path(scratch, "write.zcr");
+    tst_write_str(wpath, "fn f(){let x=1;return x;}\n", env);
+    sys_chmod(wpath, 416);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, wpath);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let wantw = "fn f() {\n    let x = 1;\n    return x;\n}\n";
+    let wn = tst_read(wpath, get64(ctx + 32), BUF - 1);
+    fm_ok(st, "--write formats in place",
+        tst_code(r) == 0 && wn == zcr_strlen(wantw) &&
+        tst_eq(get64(ctx + 32), wn, wantw, zcr_strlen(wantw)) == 1);
+    fm_ok(st, "--write preserves permissions", fm_mode(wpath) == 416);
+    put64(av + 0, fm);
+    put64(av + 8, "--check");
+    put64(av + 16, wpath);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "written file passes --check", tst_code(r) == 0 && tst_len(r) == 0);
+
+    let crlw = malloc_path(scratch, "write_crlf.zcr");
+    tst_write_str(crlw, "fn f(){\r\n\tlet x=1;\r\n}\r\n", env);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, crlw);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let crln = tst_read(crlw, get64(ctx + 32), BUF - 1);
+    let crlw_want = "fn f() {\r\n    let x = 1;\r\n}\r\n";
+    fm_ok(st, "--write preserves CRLF line endings",
+        tst_code(r) == 0 && crln == zcr_strlen(crlw_want) &&
+        tst_eq(get64(ctx + 32), crln, crlw_want, zcr_strlen(crlw_want)) == 1);
+
+    let multi1 = malloc_path(scratch, "multi1.zcr");
+    let multi2 = malloc_path(scratch, "multi2.zcr");
+    tst_write_str(multi1, "fn a(){}\n", env);
+    tst_write_str(multi2, "fn b(){}\n", env);
+    put64(av + 0, fm);
+    put64(av + 8, multi1);
+    put64(av + 16, multi2);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "multiple stdout inputs require --check or --write", tst_code(r) == 2);
+
+    // Directory recursion: only .zcr files, hidden entries skipped.
+    let rdir = alloc(1024);
+    tst_path(rdir, scratch, "tree");
+    fm_mkdir(rdir);
+    let rsub = alloc(1024);
+    tst_path(rsub, rdir, "sub");
+    fm_mkdir(rsub);
+    let rhid = alloc(1024);
+    tst_path(rhid, rdir, ".hid");
+    fm_mkdir(rhid);
+    let ra = alloc(1024);
+    tst_path(ra, rdir, "a.zcr");
+    tst_write_str(ra, "fn a(){}\n", env);
+    let rb = alloc(1024);
+    tst_path(rb, rsub, "b.zcr");
+    tst_write_str(rb, "fn b(){}\n", env);
+    let rt = alloc(1024);
+    tst_path(rt, rdir, "keep.txt");
+    tst_write_str(rt, "fn keep(){}\n", env);
+    let rcfile = alloc(1024);
+    tst_path(rcfile, rhid, "hidden.zcr");
+    tst_write_str(rcfile, "fn hidden(){}\n", env);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, rdir);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let an = tst_read(ra, get64(ctx + 32), BUF - 1);
+    let bn = tst_read(rb, get64(ctx + 40), BUF - 1);
+    let tn = tst_read(rt, get64(ctx + 48), BUF - 1);
+    let hn = tst_read(rcfile, get64(ctx + 56), BUF - 1);
+    fm_ok(st, "directory recursion formats .zcr files only",
+        tst_code(r) == 0 &&
+        an == zcr_strlen("fn a() {}\n") &&
+        tst_eq(get64(ctx + 32), an, "fn a() {}\n", zcr_strlen("fn a() {}\n")) == 1 &&
+        bn == zcr_strlen("fn b() {}\n") &&
+        tst_eq(get64(ctx + 40), bn, "fn b() {}\n", zcr_strlen("fn b() {}\n")) == 1 &&
+        tn == zcr_strlen("fn keep(){}\n") &&
+        tst_eq(get64(ctx + 48), tn, "fn keep(){}\n", zcr_strlen("fn keep(){}\n")) == 1 &&
+        hn == zcr_strlen("fn hidden(){}\n") &&
+        tst_eq(get64(ctx + 56), hn, "fn hidden(){}\n", zcr_strlen("fn hidden(){}\n")) == 1);
+    // Explicit non-.zcr file still formats.
+    put64(av + 0, fm);
+    put64(av + 8, rt);
+    put64(av + 16, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let wantt = "fn keep() {}\n";
+    fm_ok(st, "explicit non-.zcr file formats to stdout",
+        tst_code(r) == 0 && tst_len(r) == zcr_strlen(wantt) &&
+        tst_eq(get64(ctx + 32), tst_len(r), wantt, zcr_strlen(wantt)) == 1);
+
+    // A later format error must leave all --write targets untouched.
+    let good = malloc_path(scratch, "good_before.zcr");
+    let bad = malloc_path(scratch, "bad_after.zcr");
+    let goodorig = "fn good(){let x=1;}\n";
+    let badorig = "fn bad(){let s=\"unterminated;}\n";
+    tst_write_str(good, goodorig, env);
+    tst_write_str(bad, badorig, env);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, good);
+    put64(av + 24, bad);
+    put64(av + 32, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let gn = tst_read(good, get64(ctx + 32), BUF - 1);
+    let bn2 = tst_read(bad, get64(ctx + 40), BUF - 1);
+    fm_ok(st, "--write does not partially rewrite on a format error",
+        tst_code(r) == 2 &&
+        gn == zcr_strlen(goodorig) &&
+        tst_eq(get64(ctx + 32), gn, goodorig, zcr_strlen(goodorig)) == 1 &&
+        bn2 == zcr_strlen(badorig) &&
+        tst_eq(get64(ctx + 40), bn2, badorig, zcr_strlen(badorig)) == 1);
+
+    tst_out("[5/7] malformed input errors\n");
+    fm_expect_error(st, ctx, "bad_string.zcr", "fn f(){let s=\"oops;}\n");
+    fm_expect_error(st, ctx, "bad_escape.zcr", "fn f(){let s=\"\\q\";}\n");
+    fm_expect_error(st, ctx, "bad_comment.zcr", "fn f(){}\n/* unterminated\n");
+    fm_expect_error(st, ctx, "bad_open.zcr", "fn f() {\n");
+    fm_expect_error(st, ctx, "bad_close.zcr", "fn f() { return 0; }}\n");
+    fm_expect_error(st, ctx, "bad_char.zcr", "fn f() { # }\n");
+    fm_expect_error(st, ctx, "bad_fstr.zcr", "fn f(){let s=f\"bad}\";}\n");
+    fm_expect_error(st, ctx, "bad_number.zcr", "fn f(){return 12abc;}\n");
+
+    tst_out("[6/7] frozen-path guard\n");
+    put64(av + 0, fm);
+    put64(av + 8, "--check");
+    put64(av + 16, "seed/main.zcr");
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "explicit frozen seed path is refused",
+        tst_code(r) == 2 && tst_len(r) == 0 &&
+        tst_find(eb, get64(stq), "refusing frozen path") >= 0);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, "bootstrap.lock");
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "explicit bootstrap.lock is refused",
+        tst_code(r) == 2 && tst_find(eb, get64(stq), "refusing frozen path") >= 0);
+    put64(av + 0, fm);
+    put64(av + 8, "--check");
+    put64(av + 16, "seed");
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "explicit frozen seed directory is refused", tst_code(r) == 2);
+    put64(av + 0, fm);
+    put64(av + 8, "--check");
+    put64(av + 16, "./seed/main.zcr");
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    fm_ok(st, "relative ./seed path is refused", tst_code(r) == 2);
+    // A replica checkout: bootstrap.lock marks the root, so seed/ is skipped
+    // during recursion while normal files are formatted.
+    let fake = alloc(1024);
+    tst_path(fake, scratch, "fake_repo");
+    fm_mkdir(fake);
+    let fseed = alloc(1024);
+    tst_path(fseed, fake, "seed");
+    fm_mkdir(fseed);
+    let fl = alloc(1024);
+    tst_path(fl, fake, "bootstrap.lock");
+    tst_write_str(fl, "chain=test\n", env);
+    let fsfile = alloc(1024);
+    tst_path(fsfile, fseed, "x.zcr");
+    tst_write_str(fsfile, "fn s(){}\n", env);
+    let fok = alloc(1024);
+    tst_path(fok, fake, "ok.zcr");
+    tst_write_str(fok, "fn ok(){}\n", env);
+    put64(av + 0, fm);
+    put64(av + 8, "--write");
+    put64(av + 16, fake);
+    put64(av + 24, 0);
+    r = fm_cap(av, env, get64(ctx + 32), BUF - 1, eb, TINY - 1, stq);
+    let fsn = tst_read(fsfile, get64(ctx + 32), BUF - 1);
+    let fon = tst_read(fok, get64(ctx + 40), BUF - 1);
+    fm_ok(st, "recursive --write skips frozen seed subtree",
+        tst_code(r) == 0 &&
+        fsn == zcr_strlen("fn s(){}\n") &&
+        tst_eq(get64(ctx + 32), fsn, "fn s(){}\n", zcr_strlen("fn s(){}\n")) == 1 &&
+        fon == zcr_strlen("fn ok() {}\n") &&
+        tst_eq(get64(ctx + 40), fon, "fn ok() {}\n", zcr_strlen("fn ok() {}\n")) == 1);
+
+    tst_out("[7/7] corpus idempotence and token preservation\n");
+    fm_corpus_one(st, ctx, "compiler/owned_file.zcr");
+    fm_corpus_one(st, ctx, "compiler/propagate.zcr");
+    fm_corpus_one(st, ctx, "compiler/owned_bytes.zcr");
+    fm_corpus_one(st, ctx, "compiler/generics.zcr");
+    fm_corpus_one(st, ctx, "compiler/parser.zcr");
+    fm_corpus_one(st, ctx, "compiler/backend_arm64.zcr");
+    fm_corpus_one(st, ctx, "lib/utf8.zcr");
+    fm_corpus_one(st, ctx, "lib/json.zcr");
+    fm_corpus_one(st, ctx, "tools/render-source.zcr");
+    fm_corpus_one(st, ctx, "examples/jsonl-active.zcr");
+    fm_write_copy(st, ctx, "compiler/owned_file.zcr", "copy_owned_file.zcr");
+    fm_write_copy(st, ctx, "compiler/propagate.zcr", "copy_propagate.zcr");
+    fm_write_copy(st, ctx, "lib/utf8.zcr", "copy_utf8.zcr");
+    fm_write_copy(st, ctx, "tools/render-source.zcr", "copy_render_source.zcr");
+
+    return tst_summary(st, "fmt");
+}

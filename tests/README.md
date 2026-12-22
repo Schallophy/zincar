@@ -35,6 +35,8 @@ The runner (`tests/runner.zcr`) owns the suite table and a task pool. Each compl
 `python3 -I -B tests/anchor_audit.py` and `tests/anchor_artifact.py` check frozen anchor inventory,
 snapshot-local `compiler/*.modules` manifests, pins, and artifact recipes without running builds.
 The build suite runs from a temporary source copy so its cold build and source timestamp changes stay isolated.
+The `fmt` suite checks `tools/fmt.zcr` (formatting fixtures, CLI modes, idempotence,
+token preservation and frozen-path guards); see the [formatting guide](../docs/formatting.md).
 The static checks and the Python->seed trust chain run serially first.
 `front.zcr` runs as four shards (an optional suite argument; without it every shard runs), because macOS does a ~0.3s scan on the first
 **exec of an executable with a new inode**; splitting into four processes lets those waits overlap. Each section's slice cases
@@ -130,6 +132,7 @@ The Python side (`cc/` + `asm0/`) only builds `seed/` and no longer syncs with `
 | `capacity.zcr` | capacity guardrails: zincar1/zincar-ast diagnostics do not crash / stack derived from `AST_MAX` / Python reference accounting |
 | `arm64.zcr` | native macOS arm64: dynamic Mach-O / execution and `open` normalisation / Python only builds seed / zincar-as compared with `asm0/arm64asm.py` / zincar1->zincar2->zincar3 |
 | `regalloc.zcr` | leaf-function register allocation: `ra_eligible` / `ra_plan` run over 8 bench cases and the compiler's own IR; `--opt` wired into the emitter, leaf behaviour matches default/`--no-regalloc` |
+| `fmt.zcr` | source formatter: inline formatting fixtures, idempotence, whitespace-insensitive token/comment preservation on a corpus including compressed compiler sources, stdin/stdout/check/write modes, permissions/CRLF, malformed input without rewrites, directory recursion and frozen-path refusal/skip |
 
 All suites use only the CLI, and all can be rerun unchanged after rewriting any layer.
 
