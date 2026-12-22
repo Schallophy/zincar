@@ -93,8 +93,8 @@ def verify(repo, fixtures, cmd, env):
                 assert p.returncode == 1 and not p.stdout and b"unsafe" in p.stderr, p
         finally:
             unsafe.unlink()
-        for name in ("windows_positions", "pointers", "cstructs", "float_bridge", "ffi_smoke",
-                     "ffi_out"):
+        for name in ("windows_positions", "pointers", "fncast", "cstructs", "float_bridge",
+                     "ffi_smoke", "ffi_out"):
             for backend in ("native", "llvm"):
                 for opt in (False, True):
                     flags = ["--opt"] if opt else []

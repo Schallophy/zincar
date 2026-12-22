@@ -174,6 +174,26 @@ def pointer_linked(work, backend, opt):
           backend, "opt" if opt else "plain", "PASS")
 
 
+def fncast_linked(work, backend, opt):
+    flags = ["--opt"] if opt else []
+    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "fncast.zcr", "--safe",
+                         "--backend=" + backend, *flags])
+    path = work / ("fncast.s" if backend == "native" else "fncast.ll")
+    path.write_bytes(emitted)
+    obj = work / "fncast.o"
+    if backend == "native":
+        run(work, ["as", "--64", path, "-o", obj])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", path, "-o", obj])
+    for cc in (CC, CLANG):
+        exe = work / ("fncast-" + backend + ("-opt" if opt else "-plain") +
+                      ("-clang" if cc == CLANG else "-cc"))
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   SRC / "fncast.c", obj, "-o", exe])
+        run(work, [exe])
+    print("C typed function-pointer casts:", backend, "opt" if opt else "plain", "PASS")
+
+
 def cstruct_linked(work, backend, opt):
     flags = ["--opt"] if opt else []
     emitted = run(work, [DRIVER, "emit-c-abi", SRC / "cstructs.zcr", "--safe",
@@ -975,6 +995,7 @@ if __name__ == "__main__":
                 linked(work, backend, opt)
                 scalar_linked(work, backend, opt)
                 pointer_linked(work, backend, opt)
+                fncast_linked(work, backend, opt)
                 cstruct_linked(work, backend, opt)
                 named_imports_linked(work, backend, opt)
                 ffi_modules_linked(work, backend, opt)

@@ -580,6 +580,20 @@ export "C" fn install(w: Window) void {
 }
 ```
 
+### Typed function-pointer casts
+
+`c_fncast(expr, Type)` is a hosted-only expression that reinterprets a C
+function-pointer, pointer or handle value as the explicit `extern "C"
+fn(...)` result type `Type`. It performs no ABI conversion or null check; the
+source value must already have pointer-sized C representation (or literal `0`
+for a null function pointer). The expression requires an `unsafe` context in
+safe mode, just like taking a C function address or calling an indirect C
+function pointer. This lets a caller give an untyped symbol such as a dynamic
+loader result or a variadic runtime entry point its exact call signature before
+calling it or forwarding it to C. A non-function-pointer target, a non-pointer
+source expression (including a plain integer), or a declaration outside
+`emit-c-abi` mode is rejected.
+
 A local variable or parameter of function-pointer type is called directly as
 `f(args...)`. The call requires an `unsafe` context even in `--raw` mode,
 checks arity and argument types, and supports integer, handle, string/buffer
@@ -683,12 +697,10 @@ flags (`-l...`/`-framework ...`/`*.lib`); no GUI package is needed by the
 Zincar compiler's own tests.
 
 Dynamic library lookup (`dlopen`/`dlsym`, `LoadLibrary`/`GetProcAddress`) is
-not wired into this milestone: opaque library handles and C strings can be
-declared, and function pointers can be passed, returned and called, but
-converting an arbitrary `void *` lookup result into a typed
-`extern "C" fn` needs an explicit typed pointer-cast facility. Until that
-landing, link import libraries directly or expose typed functions from the
-minimal C host stub.
+not wired into this milestone, but `c_fncast(handle, extern "C" fn(...) R)`
+provides the explicit typed function-pointer cast for a pointer/handle lookup
+result. Link import libraries directly or expose typed functions from a host
+stub when a varargs or OS-specific loader helper is still required.
 
 ## Why the scope is this small
 

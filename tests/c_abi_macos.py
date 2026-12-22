@@ -39,6 +39,7 @@ def check(work, clang, emit_only):
                 emit.append("--opt")
             for stem, public, external in (
                 ("pointers", "_z_forward", "_c_choose"),
+                ("fncast", "_z_fncast_call", "_c_fn_symbol"),
                 ("cstructs", "_z_size_complex", "_c_fill_complex"),
                 ("float_bridge", "_z_split", "_c_split"),
                 ("darwin_packed", "_z_packed", "_c_packed"),

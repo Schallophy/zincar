@@ -29,6 +29,7 @@ const AST_C_FNTYPE = 58;
 const AST_C_FARRAY = 59;
 const AST_C_ALIGNOF = 60;
 const AST_C_OFFSETOF = 61;
+const AST_C_FNCAST = 62;
 const C_FNTYPE_MAX = 64;
 // C aggregate declaration node flags live in the upper half of the struct
 // node's blob word; the low 32 bits remain the struct-table id.
@@ -1671,6 +1672,26 @@ fn parse_primary(p, bare_cond) {
 			if (eat_op(p, ".") == 0) { break; }
 		}
 		need_op(p, ")", "(end of offsetof)");
+		base = n;
+	} else if (k == 3 && tk_is_text(t, "c_fncast") && at_op1(p, "(")) {
+		if (!get64(p + 152)) {
+			perr_begin(p, tk_line(t), tk_col(t));
+			w("C function-pointer casts require emit-c-abi");
+			perr_end();
+		}
+		adv(p);
+		need_op(p, "(", "(C function-pointer cast arguments)");
+		let target_expr = parse_bin(p, 1, 0);
+		need_op(p, ",", "(C function-pointer cast type)");
+		let target_type = parse_type(p);
+		if (!c_fnptr(target_type)) {
+			param_error(p, t, "c_fncast target must be an extern \"C\" function pointer type");
+		}
+		need_op(p, ")", "(end of c_fncast)");
+		let n = nd_new(p, AST_C_FNCAST);
+		put64(n + 8, tk_line(t));
+		put64(n + 56, target_type);
+		nd_child(n, target_expr);
 		base = n;
 	} else if (k == 3 && tk_is_text(t, "mut") && tk_kind(tk(p, 1)) == 3) {
 		let mt = adv(p);

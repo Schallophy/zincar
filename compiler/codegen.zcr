@@ -901,6 +901,7 @@ fn expr_type(g, e) {
     if (k == AST_RECORD_VALUE) { return n_extra(e); }
     if (k == 39) { return concrete_type(n_extra(e), get64(g + 288)); }
     if (k == 13) { if (lit_flavor(e) >= 2) { return lit_flavor(e) - 1; } return 4; }
+    if (k == AST_C_FNCAST) { return resolve_bound(g, n_blob(e)); }
     if (k == 33 || k == AST_C_ALIGNOF || k == AST_C_OFFSETOF) { return 4; }
     if (k == 14) { return STR_TYPE; }        // string literal marker
     if (k == 15) {
@@ -1977,6 +1978,21 @@ fn c_fnaddr_type(g, e) {
     let f = get64(sig + 48);
     if (n_kind(f) != AST_C_IMPORT && n_kind(f) != AST_C_EXPORT) { return 0; }
     return cfn_from_fn(get64(g + 208), f);
+}
+fn gen_c_fncast(g, e) {
+    let src = n_kid(e, 0);
+    let to = resolve_bound(g, n_blob(e));
+    if (!c_fnptr(to)) {
+        g_fail(g, n_line(e), "c_fncast target must be an extern \"C\" function pointer type");
+    }
+    let from = expr_type(g, src);
+    if (!(is_null_lit(src) != 0 || c_fnptr(from) || c_handle(from) ||
+          (from != 0 && tc_depth(from) >= 1 && tc_is_arr(from) == 0 &&
+           tc_is_slice(from) == 0))) {
+        g_fail(g, n_line(e), "c_fncast source must be a C function pointer, pointer or handle");
+    }
+    require_unsafe(g, n_line(e), "reinterpret C function pointer");
+    return gen_expr(g, src);
 }
 fn c_local_fnptr(g, p, n) {
     let b = find_var_raw(g, p, n);
@@ -4684,6 +4700,7 @@ fn gen_expr(g, e) {
 		emit_const(g, t, offsetof_value(g, e, n_line(e)));
 		return vnew(g, 1, t);
 	}
+	if (k == AST_C_FNCAST) { return gen_c_fncast(g, e); }
 	if (k == 14) {                       // string
 		let t = new_tmp(g);
 		let sym = intern(g, n_blob(e), n_extra(e));
