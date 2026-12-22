@@ -418,7 +418,7 @@ class Publication(unittest.TestCase):
                 (root / source).parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(ROOT / source, root / source)
             generation = cache / current.read_text().strip()
-            core["run_core"](root, cmd[:-1], env=env, compiler=generation / "zincar1.exe")
+            core["run_core"](root, cmd[:-1], env=env, compiler=generation / "zincar1.exe", workers=2)
 
             return
 
