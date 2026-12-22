@@ -41,6 +41,7 @@ def check(work, clang, emit_only):
                 ("pointers", "_z_forward", "_c_choose"),
                 ("float_bridge", "_z_split", "_c_split"),
                 ("darwin_packed", "_z_packed", "_c_packed"),
+                ("ffi_smoke", "_z_handle_identity", "_c_open"),
             ):
                 asm = work / (stem + (".s" if backend == "native" else ".ll"))
                 obj = work / (stem + ".o")

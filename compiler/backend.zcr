@@ -113,6 +113,18 @@ fn bo_sym(g,p){
   bo_raw(g,sdata(p),slen(p));
   return 0;
 }
+// Global operands carrying the function-address marker denote an external or
+// exported C symbol; strip the marker so the real symbol is referenced.
+fn e_global_sym(g,sym){
+  let pfx=c_fnaddr_pfx();
+  let pl=zcr_strlen(pfx);
+  if(slen(sym)>pl&&zcr_strncmp(sdata(sym),pfx,pl)==0){
+    bo_raw(g,sdata(sym)+pl,slen(sym)-pl);
+  }else{
+    bo_sym(g,sym);
+  }
+  return 0;
+}
 fn bo_beg(g){bo(g,"    ");}
 fn bo_end(g){bo(g,"\n");}
 fn bol(g,s){bo_beg(g);bo(g,s);bo_end(g);return 0;}
@@ -1864,11 +1876,12 @@ fn e_inst_rg(g,f,x){
     return 0;
   }
   if(k==12){// Global
+    let gsym=i_f1(x);
     bo_beg(g);
     if(elf_text(g)||e_win_c(get64(g))){bo(g,"movabs rax, OFFSET ");}
     else if(macho_intel_text(g)){bo(g,"lea rax, [rip + ");}
     else{bo(g,"mov rax, ");}
-    bo_sym(g,i_f1(x));
+    e_global_sym(g,gsym);
     if(macho_intel_text(g)){bo(g,"]");}
     bo_end(g);
     e_rg_put_rax(g,i_dst(x));
@@ -1994,11 +2007,12 @@ fn e_inst(g,f,x){
     return 0;
   }
   if(k==12){// Global
+    let gsym=i_f1(x);
     bo_beg(g);
     if(elf_text(g)||e_win_c(get64(g))){bo(g,"movabs rax, OFFSET ");}
     else if(macho_intel_text(g)){bo(g,"lea rax, [rip + ");}
     else{bo(g,"mov rax, ");}
-    bo_sym(g,i_f1(x));
+    e_global_sym(g,gsym);
     if(macho_intel_text(g)){bo(g,"]");}
     bo_end(g);
     e_svd(g,i_dst(x),"rax");
@@ -2386,6 +2400,7 @@ include "backend_windows.zcr";
 // string first and writes the file at the end, so a failure leaves no half-written file; here the same property comes from checking first and writing later.
 fn be_c_float_sig(d){
   if(!d){return 0;}
+  if(c_indirect(d)){return 0;}
   if(c_float(c_ret(d))){return 1;}
   for(var i=0;i<get64(d+16);i=i+1){
     if(c_float(c_param(d,i))){return 1;}
@@ -2498,6 +2513,69 @@ fn e_c_shims(g,first,imported){
     }
     d=get64(d);
   }
+}
+// Indirect C calls lower to per-signature thunks with the internal word
+// convention: word 0 is the target address, words 1..n are the C arguments.
+// The thunk stages the words, loads the C ABI argument banks, calls the target
+// register and converts a floating result back to a word.
+fn e_c_word_locs(h,n,table){
+  for(var j=0;j<n;j=j+1){
+    var loc=j;
+    if(is_windows(h)){if(j>=4){loc=16+(j-4);}}
+    else{if(j>=NREG_ARGS){loc=16+(j-NREG_ARGS);}}
+    put64(table+8*j,loc);
+  }
+  return 0;
+}
+fn e_c_icall_shims(g,first){
+  var d=first;
+  while(d){
+    let h=get64(g);
+    let name=get64(d+8);
+    let n=get64(d+16);
+    let nword=n+1;
+    let before=alloc(8*IR_ARGS_MAX);
+    let after=alloc(8*IR_ARGS_MAX);
+    e_c_word_locs(h,nword,before);
+    let stack=e_c_locations(h,d,after,0);
+    let home=32*is_windows(h);
+    if(home){
+      bo(g,".seh_proc ");bo_sym(g,name);bo(g,"\n");
+    }
+    bo_sym(g,name);
+    e_c_prolog(g,align16(8*(nword+stack)+home));
+    for(var j=0;j<nword;j=j+1){
+      let loc=get64(before+8*j);
+      if(loc<8){
+        bo_beg(g);bo(g,"mov rax, ");bo(g,argreg(h,loc));bo_end(g);
+      }else if(loc<16){
+        e_c_lane(g,4,loc-8,0);
+      }else{
+        bo_beg(g);bo_num(g,"mov rax, [rbp+",16+home+8*(loc-16));bo(g,"]");bo_end(g);
+      }
+      bo_beg(g);bo_num(g,"mov [rbp-",8*(j+1));bo(g,"], rax");bo_end(g);
+    }
+    for(var i=0;i<n;i=i+1){
+      let loc=get64(after+8*i);
+      let tc=c_param(d,i);
+      bo_beg(g);bo_num(g,"mov rax, [rbp-",8*(i+2));bo(g,"]");bo_end(g);
+      if(loc<8){
+        bo_beg(g);bo(g,"mov ");bo(g,argreg(h,loc));bo(g,", rax");bo_end(g);
+      }else if(loc<16){
+        e_c_lane(g,tc,loc-8,1);
+      }else{
+        bo_beg(g);bo_num(g,"mov [rsp+",home+8*(loc-16));
+        bo(g,tsel(tc==C_F32,"], eax","], rax"));bo_end(g);
+      }
+    }
+    bo_beg(g);bo(g,"mov rax, [rbp-8]");bo_end(g);
+    bo_beg(g);bo(g,"call rax");bo_end(g);
+    if(c_float(c_ret(d))){e_c_lane(g,c_ret(d),0,0);}
+    e_epi(g);
+    if(home){bo(g,".seh_endproc\n");}
+    d=get64(d);
+  }
+  return 0;
 }
 fn startup_args_check(h){
   if(startup_args_data(h)&&c_abi(h)&& !c_entry(h)){
@@ -2959,6 +3037,7 @@ fn be_run(h,mainf,stack,model,guard,sink){
       }
       e_c_shims(g,c_exports(h),0);
       e_c_shims(g,c_imports(h),1);
+      e_c_icall_shims(g,c_icalls(h));
     }
     else{e_start(g,mainf,stack);}
     // Account the Win64 wrappers before any user edges in layout mode;

@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 import os
+import platform
 import subprocess
 import tempfile
 
@@ -422,6 +423,120 @@ def hosted_aliases(work):
     print("Hosted source emission: relative and absolute include aliases: PASS")
 
 
+def ffi_smoke_linked(work, backend, opt):
+    flags = ["--opt"] if opt else []
+    emitted = run(work, [DRIVER, "emit-c-abi", SRC / "ffi_smoke.zcr", "--safe",
+                         "--backend=" + backend, *flags])
+    if backend == "llvm":
+        for want in (b'@"cabi..Lzcr.cabi.icall.', b"define internal i64", b"inttoptr i64",
+                     b"ptrtoint ptr", b"define ptr @\"z_greeting\""):
+            assert want in emitted, want
+    else:
+        for want in (b".Lzcr.cabi.icall.", b"call rax", b"movabs rax, OFFSET .str"):
+            assert want in emitted, want
+    src = work / ("ffi_smoke.s" if backend == "native" else "ffi_smoke.ll")
+    obj = work / "ffi_smoke.o"
+    src.write_bytes(emitted)
+    if backend == "native":
+        run(work, ["as", "--64", src, "-o", obj])
+    else:
+        run(work, [CLANG, "-c", "-O2" if opt else "-O0", src, "-o", obj])
+    for cc in (CC, CLANG):
+        exe = work / ("ffi_smoke-" + backend + ("-opt" if opt else "-plain") +
+                      ("-clang" if cc == CLANG else "-cc"))
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-no-pie",
+                   SRC / "ffi_smoke.c", obj, "-o", exe])
+        run(work, [exe])
+    print("C opaque handles, strings/buffers, callbacks and function-pointer calls:",
+          backend, "opt" if opt else "plain", "PASS")
+
+
+def ffi_errors(work):
+    f = work / "bad-ffi.zcr"
+    imp = 'extern "C" opaque W; '
+    cb = 'export "C" fn cb(v: i64, w: W) i64 { return v; } '
+    cases = [
+        ('export "C" opaque W;', b"opaque C types are declared with extern, not export"),
+        ('extern "C" opaque W; extern "C" opaque W; export "C" fn f() i64 { return 0; }',
+         b"duplicate definition"),
+        ('extern "C" opaque W; extern "C" fn c(w: *W) void; ' + 'export "C" fn f() i64 { return 0; }',
+         b"already has pointer representation"),
+        (imp + 'export "C" fn f(w: W) i64 { if (w == 5) { return 1; } return 0; }',
+         b"C handle comparison requires the same handle type or 0"),
+        (imp + 'export "C" fn f(w: W) i64 { let x = w + 1; return x; }',
+         b"C handle values only support"),
+        (imp + 'export "C" unsafe fn f(w: W) i64 { let x = w[0]; return x; }',
+         b"not a pointer/array"),
+        (imp + 'export "C" unsafe fn f(w: W) i64 { let x = get64(w); return x; }',
+         b"cannot be dereferenced"),
+        (imp + 'export "C" fn f(w: W) i64 { let x: i64 = w; return x; }',
+         b"cannot initialize i64 with opaque handle"),
+        (imp + 'export "C" fn f() i64 { let w: W = 42; return 0; }',
+         b"cannot initialize opaque handle with i64"),
+        (imp + 'extern "C" fn c(w: W) i64; export "C" unsafe fn f() i64 { return c(7); }',
+         b"C argument expects opaque handle"),
+        (imp + 'export "C" fn f() i64 { let a: [2]W = []; return 0; }',
+         b"C handle types are not supported as array elements"),
+        (imp + 'export "C" fn f() i64 { let a: []W = 0; return 0; }',
+         b"C handle types are not supported as array elements"),
+        (imp + cb + 'export "C" fn f(v: i64) i64 { let g = &cb; return g(v, 0); }',
+         b"C function pointer calls require unsafe"),
+        ('extern "C" opaque W; fn h(v: i64) i64 { return v; } export "C" fn f() i64 { let g = &h; return 0; }',
+         b'address-of requires an export "C" function'),
+        ('extern "C" fn use(cb: extern "C" fn(*u32) void) void; export "C" fn z() i64 { return 0; }',
+         b"C function pointer parameters require"),
+        ('extern "C" fn c() str; export "C" fn z() i64 { return 0; }',
+         b"C import string result requires cstr"),
+        ('extern "C" fn c(s: str) u64; export "C" fn z(s: str) u64 { return c(s); }',
+         b"C string/byte pointer export parameter requires unsafe fn"),
+        ('extern "C" fn c(s: cstr) i64; export "C" fn z(s: cstr) i64 { return 0; }',
+         b"C string/byte pointer export parameter requires unsafe fn"),
+        ('extern "C" fn c(p: cbytes, n: i64) u64; export "C" fn z(p: cbytes, n: i64) u64 { return 0; }',
+         b"C string/byte pointer export parameter requires unsafe fn"),
+        ('extern "C" fn c() cstr; export "C" unsafe fn z() cstr { return c(); }',
+         b"C export cannot return borrowed C pointer"),
+        ('extern "C" fn c(p: cbytes, n: i64) u64; export "C" unsafe fn z() u64 { let x: i64 = 3; return c(x, 1); }',
+         b"C byte buffer argument requires"),
+        ('extern "C" fn c() cstr; export "C" unsafe fn z() i64 { let s: str = c(); return 0; }',
+         b"cannot initialize str with cstr"),
+        ('export "C" fn z() i64 { let s: cstr = "hi"; return 0; }',
+         b"cannot initialize cstr with str"),
+        (imp + cb + 'export "C" unsafe fn f(v: i64) i64 { let g = &cb; return g(v); }',
+         b"C function pointer requires 2 arguments"),
+        (imp + cb + 'export "C" unsafe fn f() i64 { let g = &cb; return g(1, 2); }',
+         b"C argument expects opaque handle, got i64"),
+    ]
+    for source, message in cases:
+        f.write_text(source)
+        for backend in ("native", "llvm"):
+            run(work, [DRIVER, "emit-c-abi", f, "--raw", "--backend=" + backend],
+                reject=True, message=message)
+    f.write_text('export "C" fn z(a: cstr) i64 { return 0; }')
+    for verb in ("check", "emit-elf-asm"):
+        run(work, [DRIVER, verb, f], reject=True, message=b"require emit-c-abi")
+    print("C handle, function-pointer and buffer misuse rejection: PASS")
+
+
+def hosted_app_linked(work):
+    if platform.machine() not in ("x86_64", "amd64") or platform.system() != "Linux":
+        return
+    run(work, [DRIVER, "emit-c-abi", SRC / "ffi_app.zcr", "--c-entry", "--backend=llvm"],
+        reject=True, message=b"--c-entry needs native Linux x86-64 or macOS arm64")
+    asm = work / "ffi_app.s"
+    asm.write_bytes(run(work, [DRIVER, "emit-c-abi", SRC / "ffi_app.zcr", "--safe", "--opt", "--c-entry"]))
+    run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-c", SRC / "ffi_app_lib.c",
+               "-o", "ffi_app_lib.o"])
+    run(work, ["ar", "rcs", "libffi_app.a", "ffi_app_lib.o"])
+    for cc in (CC, CLANG):
+        exe = work / ("ffi_app-" + ("clang" if cc == CLANG else "cc"))
+        run(work, [cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-no-pie", asm,
+                   "-L" + str(work), "-lffi_app", "-o", exe])
+        p = subprocess.run([exe], cwd=work, capture_output=True, timeout=30)
+        if p.returncode != 42 or p.stdout or p.stderr:
+            raise AssertionError((cc, p.returncode, p.stdout[:200], p.stderr[:200]))
+    print("Hosted --c-entry pure-Zincar app linking a static C fixture library: PASS")
+
+
 def errors(work):
     f = work / "bad.zcr"
     decl = 'extern "C" fn imp(x: i64) i64; '
@@ -487,6 +602,10 @@ if __name__ == "__main__":
             pointer_emit(work, "llvm", False)
             float_bridge(work, False, True)
             for backend in ("native", "llvm"):
+                emitted = run(work, [DRIVER, "emit-c-abi", SRC / "ffi_smoke.zcr", "--safe",
+                                     "--backend=" + backend])
+                assert b"icall" in emitted and b"z_greeting" in emitted, backend
+            for backend in ("native", "llvm"):
                 emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "named.zcr",
                                      backend, False, "--target=linux-x86_64")
                 assert b"mod.left.value" in emitted and b"mod.right.value" in emitted, backend
@@ -504,8 +623,11 @@ if __name__ == "__main__":
                 scalar_linked(work, backend, opt)
                 pointer_linked(work, backend, opt)
                 named_imports_linked(work, backend, opt)
+                ffi_smoke_linked(work, backend, opt)
         errors(work)
         pointer_errors(work)
+        ffi_errors(work)
+        hosted_app_linked(work)
         float_bridge(work, False)
         float_bridge(work, True)
         native_float_symbol(work)

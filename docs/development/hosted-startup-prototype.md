@@ -1,10 +1,12 @@
 # Hosted startup prototype
 
 For native macOS arm64 assembly and Linux x86-64 ELF assembly, the direct
-compiler option `--c-entry` emits a platform CRT entry point (`main`).
-The source must export `export "C" fn hosted_entry() i32` with no parameters.
+compiler option `--c-entry` emits a platform CRT entry point (`main`), and
+the public launcher exposes it as `bin/zincar emit-c-abi --c-entry` (native
+Linux x86-64/macOS arm64 only). The source must export
+`export "C" fn hosted_entry() i32` with no parameters.
 Compile and link the emitted assembly using the platform C driver; no C
-translation unit needs to be written. Normal `--c-abi` library mode remains
+translation unit needs to be written. Normal library-mode output remains
 unable to access startup arguments or the hosted environment.
 
 The generated entry captures the CRT's original argc, argv and envp before
@@ -30,7 +32,6 @@ host. The test compiles linked fixtures in ordinary and optimized mode and
 spawns a fresh image with the original environment using an explicit
 absolute executable path; it does not invoke a shell.
 
-This prototype is not wired into public build/run commands. CI runs the
-linked smoke on Linux x86-64 and macOS arm64. Windows,
-macOS Intel, ARM Linux, LLVM-hosted and embedded C library entry points are
-not in its scope.
+This prototype uses the public `emit-c-abi --c-entry` option on native Linux
+x86-64 and macOS arm64. Windows, macOS Intel, ARM Linux, LLVM-hosted and
+embedded C library entry points are not in its scope.
