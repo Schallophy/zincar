@@ -1,0 +1,460 @@
+// gpu.zcr — structural tests for the pure-Zincar GPU instance encoder.
+//
+// Runs headless without a display or GPU. Covers batch/instance layout,
+// clip/offset/layer transitions, glyph atlas cells, damage rectangles,
+// capacity errors and large-frame bounds without golden snapshot files.
+use gui_draw
+use gui_font
+use gui_core
+use gui_gpu
+include "lib/suite.zcr";
+
+fn g_chk(st, ok, desc) {
+    if (ok != 0) {
+        tst_ok(st, desc);
+    } else {
+        tst_bad(st, desc);
+    }
+    return 0;
+}
+
+fn g_cmd_put(buf: []mut i64, idx: i64, op: i64, p1: i64, p2: i64, p3: i64,
+             p4: i64, p5: i64, p6: i64, p7: i64) {
+    let b = idx * gui_draw::CMD_WORDS;
+    buf[b] = op;
+    buf[b + 1] = p1;
+    buf[b + 2] = p2;
+    buf[b + 3] = p3;
+    buf[b + 4] = p4;
+    buf[b + 5] = p5;
+    buf[b + 6] = p6;
+    buf[b + 7] = p7;
+}
+
+fn g_fb_same(a: []u8, b: []u8) i64 {
+    if (len(a) != len(b)) { return 0; }
+    var i = 0;
+    while (i < len(a)) {
+        if (a[i] != b[i]) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn g_fb_fill(fb: []mut u8, value: u8) {
+    var i = 0;
+    while (i < len(fb)) {
+        fb[i] = value;
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+
+fn gpu_test(st) {
+    tst_out("GPU encoder: instances, batches, atlas, damage and bounds\n");
+    let red = gui_draw::rgba(255, 0, 0, 255);
+    let green = gui_draw::rgba(0, 255, 0, 255);
+    let blue = gui_draw::rgba(0, 0, 255, 255);
+    let white = gui_draw::rgba(255, 255, 255, 255);
+
+    // Arena sizing, initialization and validation.
+    g_chk(st, gui_gpu::arena_words(4) == 32 + 4 * 16, "gpu arena_words sizes header and batch table");
+    g_chk(st, gui_gpu::arena_words(0) == -1 && gui_gpu::arena_words(1000001) == -1, "gpu arena_words rejects invalid capacities");
+    g_chk(st, gui_gpu::instance_bytes(8) == 8 * 48 && gui_gpu::instance_bytes(0) == -1, "gpu instance_bytes sizes fixed stride");
+    var gm: [512]i64 = [];
+    var gi: [16 * 48]u8 = [];
+    g_fb_fill(view_mut(gi), 170);
+    let gs = gui_gpu::init(view_mut(gm), view_mut(gi), 100, 60, 8);
+    g_chk(st, len(gs) == gui_gpu::arena_words(8), "gpu init returns the used state subrange");
+    g_chk(st, gui_gpu::valid(gs) == 1 && gui_gpu::batch_count(gs) == 0 && gui_gpu::instance_count(gs) == 0, "gpu init starts empty");
+    g_chk(st, gui_gpu::last_error(gs) == 0 && gui_gpu::has_clear(gs) == 0 && gui_gpu::damage_flags(gs) == gui_gpu::DAMAGE_NONE, "gpu init resets clear, error and damage");
+    g_chk(st, gui_gpu::viewport_w(gs) == 100 && gui_gpu::viewport_h(gs) == 60, "gpu init stores the viewport");
+    g_chk(st, len(gui_gpu::init(view_mut(gm), view_mut(gi), -1, 60, 8)) == 0, "gpu init rejects a negative viewport");
+    g_chk(st, len(gui_gpu::init(view_mut(gm), view_mut(gi), 1000001, 60, 8)) == 0, "gpu init rejects an oversized viewport");
+    g_chk(st, len(gui_gpu::init(view_mut(gm)[0..100], view_mut(gi), 100, 60, 8)) == 0, "gpu init rejects undersized state");
+    var tiny: [47]u8 = [];
+    g_chk(st, len(gui_gpu::init(view_mut(gm), view_mut(tiny), 100, 60, 8)) == 0, "gpu init rejects an instance buffer below one stride");
+    let none_gpu: []mut i64 = 0;
+    let gempty: [8]i64 = [];
+    var gtext: [16]u8 = [];
+    g_chk(st, gui_gpu::encode(none_gpu, view_mut(gi), gempty[0..0], view_mut(gtext)[0..0], 0, 0, 0, 0) == gui_gpu::ERR_INVALID, "gpu encode rejects an empty state handle");
+    g_chk(st, gui_gpu::valid(none_gpu) == 0 && gui_gpu::batch_count(none_gpu) == 0 && gui_gpu::damage(none_gpu).w == 0, "gpu accessors tolerate empty handles");
+    g_chk(st, gui_gpu::instance_i32(view_mut(gi), -1, 0) == 0 && gui_gpu::instance_i32(view_mut(gi), 0, 99) == 0, "gpu instance decode rejects bad indices");
+    g_chk(st, gui_gpu::resize(gs, 120, 80) == 0 && gui_gpu::viewport_w(gs) == 120 && gui_gpu::viewport_h(gs) == 80, "gpu resize updates the viewport");
+    g_chk(st, gui_gpu::resize(gs, -1, 80) == gui_gpu::ERR_RANGE && gui_gpu::viewport_w(gs) == 120, "gpu resize rejects invalid dimensions");
+    g_chk(st, gui_gpu::resize(gs, 100, 60) == 0, "gpu resize restores the test viewport");
+    g_chk(st, gi[0] == 170 && gi[47] == 170, "gpu init does not touch instance bytes");
+
+    // Glyph atlas: deterministic, zero padded and matches gui_font bits.
+    var atlas: [gui_gpu::ATLAS_BYTES]u8 = [];
+    var atlas2: [gui_gpu::ATLAS_BYTES]u8 = [];
+    g_chk(st, gui_gpu::build_atlas(view_mut(atlas)[0..gui_gpu::ATLAS_BYTES - 1]) == gui_gpu::ERR_INVALID, "atlas rejects a short buffer");
+    g_fb_fill(view_mut(atlas), 85);
+    g_chk(st, gui_gpu::build_atlas(view_mut(atlas)) == 0, "atlas builds into the caller buffer");
+    g_chk(st, gui_gpu::build_atlas(view_mut(atlas2)) == 0, "atlas builds deterministically into a second buffer");
+    let atlas_ro: []u8 = atlas;
+    let atlas2_ro: []u8 = atlas2;
+    g_chk(st, g_fb_same(atlas_ro, atlas2_ro) == 1, "atlas bytes are deterministic");
+    g_chk(st, atlas[0] == 0 && atlas[7] == 0 && atlas[7 * gui_gpu::ATLAS_W + 7] == 0, "atlas padding stays zero");
+    g_chk(st, atlas[10] == 255, "atlas holds the '!' glyph at its 8x8 cell");
+    var acount = 0;
+    var ai = 0;
+    while (ai < gui_gpu::ATLAS_BYTES) {
+        if (atlas[ai] != 0) { acount = acount + 1; }
+        ai = ai + 1;
+    }
+    g_chk(st, acount > 200 && acount < 3000, "atlas has a bounded set of lit glyph pixels");
+    var glyph_ok = 1;
+    var sample = 0;
+    while (sample < 5) {
+        var code = 32;
+        if (sample == 1) { code = 33; }
+        else if (sample == 2) { code = 63; }
+        else if (sample == 3) { code = 65; }
+        else if (sample == 4) { code = 126; }
+        if (sample == 0) { code = 32; }
+        let gidx = code - gui_font::FIRST;
+        let cx = (gidx % gui_gpu::ATLAS_COLS) * gui_gpu::ATLAS_CELL;
+        let cy = (gidx / gui_gpu::ATLAS_COLS) * gui_gpu::ATLAS_CELL;
+        var col = 0;
+        while (col < 5) {
+            let bits = gui_font::glyph_col(code, col);
+            var row = 0;
+            while (row < 7) {
+                let px = atlas[(cy + row) * gui_gpu::ATLAS_W + cx + col];
+                let want = (bits >> row) & 1;
+                if ((want == 1 && px != 255) || (want == 0 && px != 0)) { glyph_ok = 0; }
+                row = row + 1;
+            }
+            col = col + 1;
+        }
+        sample = sample + 1;
+    }
+    g_chk(st, glyph_ok == 1, "atlas pixels match gui_font columns and rows for sample glyphs");
+
+    // Full scene encode: clear, clip, offset, SDF shapes, layer, text, damage.
+    var lcmds: [24 * 8]i64 = [];
+    let gc = view_mut(lcmds);
+    g_cmd_put(gc, 0, gui_draw::OP_CLEAR, gui_draw::rgba(10, 20, 30, 255), 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 1, gui_draw::OP_CLIP_PUSH, 0, 0, 100, 60, 0, 0, 0);
+    g_cmd_put(gc, 2, gui_draw::OP_OFFSET_PUSH, 10, 5, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 3, gui_draw::OP_RECT, 0, 0, 20, 10, red, 0, 0);
+    g_cmd_put(gc, 4, gui_draw::OP_ROUNDED_RECT, 30, 0, 20, 10, 99, green, 0);
+    g_cmd_put(gc, 5, gui_draw::OP_BORDER, 0, 20, 20, 10, 3, 2, blue);
+    g_cmd_put(gc, 6, gui_draw::OP_LAYER_PUSH, 7, 0, 0, 60, 40, 128, 0);
+    g_cmd_put(gc, 7, gui_draw::OP_TEXT, 0, 0, white, 0, 2, 2, 0);
+    g_cmd_put(gc, 8, gui_draw::OP_LAYER_POP, 7, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 9, gui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 10, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+    gtext[0] = 65;
+    gtext[1] = 33;
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..11 * 8], view_mut(gtext), 10, 10, 20, 20) == 0, "gpu encodes the full scene");
+    g_chk(st, gui_gpu::batch_count(gs) == 2 && gui_gpu::instance_count(gs) == 5 && gui_gpu::instance_bytes_used(gs) == 5 * 48, "gpu scene emits two batches and five instances");
+    g_chk(st, gui_gpu::has_clear(gs) == 1 && gui_gpu::clear_color(gs) == gui_draw::rgba(10, 20, 30, 255), "gpu records the clear color");
+    g_chk(st, gui_gpu::cmd_count(gs) == 11 && gui_gpu::last_error(gs) == 0, "gpu records processed commands and no error");
+    g_chk(st, gui_gpu::batch_word(gs, 0, gui_gpu::B_KIND) == gui_gpu::BATCH_SDF &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_X0) == 0 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_Y0) == 0 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_X1) == 100 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_Y1) == 60, "first batch is SDF with root clip");
+    g_chk(st, gui_gpu::batch_word(gs, 0, gui_gpu::B_LAYER_ID) == -1 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_LAYER_DEPTH) == 0 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_OPACITY) == 255 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_FIRST_INST) == 0 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_INST_COUNT) == 3 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_FIRST_CMD) == 3, "first batch metadata matches the shapes");
+    g_chk(st, gui_gpu::batch_word(gs, 1, gui_gpu::B_KIND) == gui_gpu::BATCH_GLYPH &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_X0) == 10 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_Y0) == 5 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_X1) == 70 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_Y1) == 45, "layer batch starts with intersected bounds and glyph kind");
+    g_chk(st, gui_gpu::batch_word(gs, 1, gui_gpu::B_LAYER_ID) == 7 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_LAYER_DEPTH) == 1 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_OPACITY) == 128 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_FIRST_INST) == 3 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_INST_COUNT) == 2 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_FIRST_CMD) == 7, "glyph batch records layer id, depth, opacity and range");
+    let gi_ro: []u8 = gi;
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_X) == 10 &&
+              gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_Y) == 5 &&
+              gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_W) == 20 &&
+              gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_H) == 10, "rect instance folds the offset into absolute coordinates");
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_SHAPE) == gui_gpu::SHAPE_RECT &&
+              gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_RADIUS) == 0 &&
+              (gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_COLOR) & 4294967295) == red &&
+              gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_OPACITY) == 255, "rect instance fields");
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 1, gui_gpu::I_X) == 40 &&
+              gui_gpu::instance_i32(gi_ro, 1, gui_gpu::I_SHAPE) == gui_gpu::SHAPE_ROUNDED &&
+              gui_gpu::instance_i32(gi_ro, 1, gui_gpu::I_RADIUS) == 5, "rounded rect clamps radius to half the shorter side");
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 2, gui_gpu::I_Y) == 25 &&
+              gui_gpu::instance_i32(gi_ro, 2, gui_gpu::I_SHAPE) == gui_gpu::SHAPE_BORDER &&
+              gui_gpu::instance_i32(gi_ro, 2, gui_gpu::I_RADIUS) == 3 &&
+              gui_gpu::instance_i32(gi_ro, 2, gui_gpu::I_THICKNESS) == 2 &&
+              (gui_gpu::instance_i32(gi_ro, 2, gui_gpu::I_COLOR) & 4294967295) == blue, "border keeps SDF radius and thickness");
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 3, gui_gpu::I_X) == 10 &&
+              gui_gpu::instance_i32(gi_ro, 3, gui_gpu::I_Y) == 5 &&
+              gui_gpu::instance_i32(gi_ro, 3, gui_gpu::I_W) == 10 &&
+              gui_gpu::instance_i32(gi_ro, 3, gui_gpu::I_H) == 14 &&
+              gui_gpu::instance_i32(gi_ro, 3, gui_gpu::I_SHAPE) == gui_gpu::SHAPE_GLYPH &&
+              gui_gpu::instance_i32(gi_ro, 3, gui_gpu::I_GLYPH) == 33 &&
+              gui_gpu::instance_i32(gi_ro, 3, gui_gpu::I_SCALE) == 2 &&
+              gui_gpu::instance_i32(gi_ro, 3, gui_gpu::I_OPACITY) == 128, "first glyph instance carries atlas index, scale and layer opacity");
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 4, gui_gpu::I_X) == 22 &&
+              gui_gpu::instance_i32(gi_ro, 4, gui_gpu::I_GLYPH) == 1 &&
+              (gui_gpu::instance_i32(gi_ro, 4, gui_gpu::I_COLOR) & 4294967295) == white, "second glyph advances by 6 * scale pixels");
+    let d = gui_gpu::damage(gs);
+    g_chk(st, d.x == 10 && d.y == 10 && d.w == 20 && d.h == 20 && gui_gpu::damage_flags(gs) == gui_gpu::DAMAGE_PARTIAL, "partial damage is stored clamped");
+    g_chk(st, gi[5 * gui_gpu::INST_BYTES] == 170 && gi[15 * gui_gpu::INST_BYTES + 47] == 170, "encoder never writes past the used instance bytes");
+
+    // Layer transitions, nested opacity truncation, clip intersection and culling.
+    g_cmd_put(gc, 0, gui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 1, gui_draw::OP_LAYER_PUSH, 1, 0, 0, 80, 50, 200, 0);
+    g_cmd_put(gc, 2, gui_draw::OP_RECT, 2, 2, 10, 10, red, 0, 0);
+    g_cmd_put(gc, 3, gui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 4, gui_draw::OP_RECT, 20, 2, 10, 10, green, 0, 0);
+    g_cmd_put(gc, 5, gui_draw::OP_LAYER_PUSH, 2, 0, 0, 80, 50, 128, 0);
+    g_cmd_put(gc, 6, gui_draw::OP_RECT, 30, 2, 10, 10, blue, 0, 0);
+    g_cmd_put(gc, 7, gui_draw::OP_LAYER_POP, 2, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 8, gui_draw::OP_RECT, 120, 0, 5, 5, red, 0, 0);
+    g_cmd_put(gc, 9, gui_draw::OP_LAYER_PUSH, 3, 40, 0, 10, 10, 100, 0);
+    g_cmd_put(gc, 10, gui_draw::OP_LAYER_POP, 3, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..11 * 8], view_mut(gtext), 0, 0, 100, 60) == 0, "layer transition list encodes");
+    g_chk(st, gui_gpu::batch_count(gs) == 3 && gui_gpu::instance_count(gs) == 3, "layer changes split batches; culled and empty layers add nothing");
+    g_chk(st, gui_gpu::batch_word(gs, 0, gui_gpu::B_LAYER_ID) == 1 && gui_gpu::batch_word(gs, 0, gui_gpu::B_OPACITY) == 200 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_X1) == 80 && gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_Y1) == 50, "first layer batch scissor and opacity");
+    g_chk(st, gui_gpu::batch_word(gs, 1, gui_gpu::B_LAYER_ID) == -1 && gui_gpu::batch_word(gs, 1, gui_gpu::B_OPACITY) == 255 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_X1) == 100 && gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_Y1) == 60, "popping a layer starts a root-state batch");
+    g_chk(st, gui_gpu::batch_word(gs, 2, gui_gpu::B_LAYER_ID) == 2 && gui_gpu::batch_word(gs, 2, gui_gpu::B_OPACITY) == 128, "re-entering a layer starts a new batch");
+    g_chk(st, gui_gpu::damage_flags(gs) == gui_gpu::DAMAGE_FULL && gui_gpu::damage(gs).w == 100 && gui_gpu::damage(gs).h == 60, "full-viewport damage is classified");
+
+    g_cmd_put(gc, 0, gui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 1, gui_draw::OP_LAYER_PUSH, 1, 0, 0, 90, 50, 200, 0);
+    g_cmd_put(gc, 2, gui_draw::OP_LAYER_PUSH, 2, 5, 5, 40, 30, 128, 0);
+    g_cmd_put(gc, 3, gui_draw::OP_RECT, 0, 0, 30, 30, red, 0, 0);
+    g_cmd_put(gc, 4, gui_draw::OP_LAYER_POP, 2, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 5, gui_draw::OP_RECT, 40, 40, 10, 10, blue, 0, 0);
+    g_cmd_put(gc, 6, gui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..7 * 8], view_mut(gtext), 0, 0, 100, 60) == 0, "nested layer list encodes");
+    g_chk(st, gui_gpu::batch_count(gs) == 2 && gui_gpu::instance_count(gs) == 2, "nested layers produce two batches");
+    g_chk(st, gui_gpu::batch_word(gs, 0, gui_gpu::B_LAYER_ID) == 2 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_LAYER_DEPTH) == 2 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_OPACITY) == 100 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_X0) == 5 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_Y0) == 5 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_X1) == 45 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_Y1) == 35, "nested layer alpha truncates and clips intersect");
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_OPACITY) == 100, "instance opacity mirrors nested layer alpha");
+    g_chk(st, gui_gpu::batch_word(gs, 1, gui_gpu::B_LAYER_ID) == 1 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_LAYER_DEPTH) == 1 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_OPACITY) == 200 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_X1) == 90 &&
+              gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_Y1) == 50, "inner layer pop restores outer layer state");
+
+    g_cmd_put(gc, 0, gui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 1, gui_draw::OP_OFFSET_PUSH, 5, 7, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 2, gui_draw::OP_CLIP_PUSH, 10, 10, 30, 20, 0, 0, 0);
+    g_cmd_put(gc, 3, gui_draw::OP_CLIP_PUSH, 20, 0, 100, 100, 0, 0, 0);
+    g_cmd_put(gc, 4, gui_draw::OP_RECT, 25, 10, 10, 10, red, 0, 0);
+    g_cmd_put(gc, 5, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 6, gui_draw::OP_RECT, 0, 0, 20, 20, red, 0, 0);
+    g_cmd_put(gc, 7, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 8, gui_draw::OP_RECT, 0, 0, 10, 10, red, 0, 0);
+    g_cmd_put(gc, 9, gui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..10 * 8], view_mut(gtext), 0, 0, 0, 0) == 0, "offset and clip stack list encodes");
+    g_chk(st, gui_gpu::batch_count(gs) == 3 && gui_gpu::instance_count(gs) == 3, "clip changes split batches without adding state commands");
+    g_chk(st, gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_X0) == 25 && gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_Y0) == 17 &&
+              gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_X1) == 45 && gui_gpu::batch_word(gs, 0, gui_gpu::B_CLIP_Y1) == 37, "nested clips intersect in absolute coordinates");
+    g_chk(st, gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_X0) == 15 && gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_Y0) == 17 &&
+              gui_gpu::batch_word(gs, 2, gui_gpu::B_CLIP_X0) == 0 && gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_X) == 30 &&
+              gui_gpu::instance_i32(gi_ro, 1, gui_gpu::I_X) == 5 && gui_gpu::instance_i32(gi_ro, 2, gui_gpu::I_X) == 5, "clip pops restore outer clips and offsets apply to shapes");
+
+    // Culling, zero alpha and glyph clipping.
+    g_cmd_put(gc, 0, gui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 1, gui_draw::OP_CLIP_PUSH, 0, 0, 50, 50, 0, 0, 0);
+    g_cmd_put(gc, 2, gui_draw::OP_RECT, 0, 0, 0, 10, red, 0, 0);
+    g_cmd_put(gc, 3, gui_draw::OP_RECT, 0, 0, 10, -2, red, 0, 0);
+    g_cmd_put(gc, 4, gui_draw::OP_RECT, 0, 0, 10, 10, gui_draw::rgba(1, 2, 3, 0), 0, 0);
+    g_cmd_put(gc, 5, gui_draw::OP_RECT, 100, 0, 10, 10, red, 0, 0);
+    g_cmd_put(gc, 6, gui_draw::OP_LAYER_PUSH, 5, 0, 0, 50, 50, 0, 0);
+    g_cmd_put(gc, 7, gui_draw::OP_RECT, 0, 0, 10, 10, red, 0, 0);
+    g_cmd_put(gc, 8, gui_draw::OP_LAYER_POP, 5, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 9, gui_draw::OP_LAYER_PUSH, 6, 0, 0, 10, 10, 100, 0);
+    g_cmd_put(gc, 10, gui_draw::OP_RECT, 0, 0, 10, 10, red, 0, 0);
+    g_cmd_put(gc, 11, gui_draw::OP_LAYER_POP, 6, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 12, gui_draw::OP_TEXT, -100, 0, white, 0, 2, 1, 0);
+    g_cmd_put(gc, 13, gui_draw::OP_TEXT, -2, 0, white, 0, 1, 1, 0);
+    g_cmd_put(gc, 14, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..15 * 8], view_mut(gtext), 0, 0, 0, 0) == 0, "culling list encodes");
+    g_chk(st, gui_gpu::batch_count(gs) == 2 && gui_gpu::instance_count(gs) == 2, "degenerate, transparent, out-of-clip and zero-opacity shapes emit nothing");
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_X) == 0 && gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_W) == 10, "layer-clipped rect emitted");
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 1, gui_gpu::I_X) == -2 && gui_gpu::instance_i32(gi_ro, 1, gui_gpu::I_GLYPH) == 33 &&
+              gui_gpu::instance_i32(gi_ro, 1, gui_gpu::I_W) == 5 && gui_gpu::instance_i32(gi_ro, 1, gui_gpu::I_H) == 7, "fully clipped glyphs skip but partially clipped glyph keeps full quad");
+    g_chk(st, gui_gpu::batch_word(gs, 1, gui_gpu::B_CLIP_X1) == 50 && gui_gpu::batch_word(gs, 1, gui_gpu::B_LAYER_ID) == -1, "glyph batch restored root clip after layer pop");
+
+    // Damage variants.
+    g_cmd_put(gc, 0, gui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    gui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), -10, -10, 20, 20);
+    let d2 = gui_gpu::damage(gs);
+    g_chk(st, d2.x == 0 && d2.y == 0 && d2.w == 10 && d2.h == 10 && gui_gpu::damage_flags(gs) == gui_gpu::DAMAGE_PARTIAL, "damage clamps against the viewport origin");
+    gui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), 200, 200, 10, 10);
+    g_chk(st, gui_gpu::damage_flags(gs) == gui_gpu::DAMAGE_NONE && gui_gpu::damage(gs).w == 0 && gui_gpu::damage(gs).h == 0, "disjoint damage becomes empty");
+    gui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), 10, 10, -5, 10);
+    g_chk(st, gui_gpu::damage_flags(gs) == gui_gpu::DAMAGE_NONE, "non-positive damage becomes empty");
+    gui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), -10, -10, 500, 500);
+    g_chk(st, gui_gpu::damage_flags(gs) == gui_gpu::DAMAGE_FULL && gui_gpu::damage(gs).w == 100 && gui_gpu::damage(gs).h == 60, "oversized damage clamps to full viewport");
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..0], view_mut(gtext), 0, 0, 10, 10) == 0 && gui_gpu::has_clear(gs) == 0 && gui_gpu::clear_color(gs) == 0, "empty list encodes without clear");
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..7], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_INVALID, "partial command word rejected");
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), 0, 0, 0, 0) == 0 && gui_gpu::last_error(gs) == 0, "next encode clears a previous error");
+
+    // Large viewport, saturating bounds and i32 instance range.
+    g_chk(st, gui_gpu::resize(gs, 1000000, 1000000) == 0, "large viewport accepted");
+    g_cmd_put(gc, 0, gui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 1, gui_draw::OP_RECT, 999000, 999000, 100, 100, red, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..2 * 8], view_mut(gtext), 999000, 999000, 100, 100) == 0, "large frame encodes");
+    g_chk(st, gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_X) == 999000 && gui_gpu::instance_i32(gi_ro, 0, gui_gpu::I_Y) == 999000, "large-frame instance coordinates survive");
+    let d3 = gui_gpu::damage(gs);
+    g_chk(st, d3.x == 999000 && d3.y == 999000 && d3.w == 100 && d3.h == 100, "large-frame damage clamps correctly");
+    g_chk(st, gui_gpu::resize(gs, 100, 60) == 0, "viewport restored after large frame");
+    g_cmd_put(gc, 0, gui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 1, gui_draw::OP_OFFSET_PUSH, 9223372036854775807, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 2, gui_draw::OP_RECT, 0, 0, 10, 10, red, 0, 0);
+    g_cmd_put(gc, 3, gui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 4, gui_draw::OP_OFFSET_PUSH, -9223372036854775807, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gc, 5, gui_draw::OP_RECT, 0, 0, 10, 10, red, 0, 0);
+    g_cmd_put(gc, 6, gui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..7 * 8], view_mut(gtext), 0, 0, 0, 0) == 0 &&
+              gui_gpu::batch_count(gs) == 0 && gui_gpu::instance_count(gs) == 0, "saturating offsets cull instead of overflowing");
+    g_cmd_put(gc, 0, gui_draw::OP_RECT, 0, 0, 3000000000, 10, red, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gc[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_RANGE, "instance fields outside i32 are rejected");
+
+    // Stack depth, malformed streams and ranges.
+    var deep: [80 * 8]i64 = [];
+    let gd = view_mut(deep);
+    var di = 0;
+    while (di < 33) {
+        g_cmd_put(gd, di, gui_draw::OP_CLIP_PUSH, 0, 0, 4, 4, 0, 0, 0);
+        di = di + 1;
+    }
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..33 * 8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_DEPTH, "gpu clip depth limit enforced");
+    di = 0;
+    while (di < 33) {
+        g_cmd_put(gd, di, gui_draw::OP_OFFSET_PUSH, 1, 1, 0, 0, 0, 0, 0);
+        di = di + 1;
+    }
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..33 * 8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_DEPTH, "gpu offset depth limit enforced");
+    di = 0;
+    while (di < 17) {
+        g_cmd_put(gd, di, gui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 4, 255, 0);
+        di = di + 1;
+    }
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..17 * 8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_DEPTH, "gpu layer depth limit enforced");
+    g_cmd_put(gd, 0, gui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 4, 256, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_RANGE, "gpu layer opacity over 255 rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_TEXT, 0, 0, white, 0, 1, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_RANGE, "gpu text scale zero rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_TEXT, 0, 0, white, 0, 1, 17, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_RANGE, "gpu text scale above 16 rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_TEXT, 0, 0, white, 15, 2, 1, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_RANGE, "gpu text range past text buffer rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gd, 1, gui_draw::OP_RECT, 0, 0, 4, 4, red, 0, 0);
+    g_cmd_put(gd, 2, gui_draw::OP_CLEAR, white, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..3 * 8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_SEQUENCE, "clear after geometry rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_CLIP_POP, 0, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_STACK, "gpu clip pop underflow rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_OFFSET_POP, 0, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_STACK, "gpu offset pop underflow rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_STACK, "gpu layer pop underflow rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_CLIP_PUSH, 0, 0, 4, 4, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_STACK, "gpu unclosed clip rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_OFFSET_PUSH, 1, 1, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_STACK, "gpu unclosed offset rejected");
+    g_cmd_put(gd, 0, gui_draw::OP_LAYER_PUSH, 1, 0, 0, 4, 4, 255, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_STACK, "gpu unclosed layer rejected");
+    g_cmd_put(gd, 0, 99, 0, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_INVALID && gui_gpu::last_error(gs) == gui_gpu::ERR_INVALID, "gpu unknown opcode rejected and stored");
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi)[0..47], gd[0..0], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_INVALID, "gpu shortened instance buffer rejected");
+    g_chk(st, gui_gpu::encode(gs, view_mut(gi), gd[0..0], view_mut(gtext), 0, 0, 0, 0) == 0, "gpu state recovers after errors");
+
+    // Capacity limits: instance and batch overflow stop deterministically.
+    var sm_mem: [64]i64 = [];
+    var sm_inst: [4 * 48]u8 = [];
+    let sgs = gui_gpu::init(view_mut(sm_mem), view_mut(sm_inst), 100, 60, 2);
+    di = 0;
+    while (di < 5) {
+        g_cmd_put(gd, di, gui_draw::OP_RECT, 0, di, 10, 4, red, 0, 0);
+        di = di + 1;
+    }
+    g_chk(st, gui_gpu::encode(sgs, view_mut(sm_inst), gd[0..5 * 8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_FULL, "gpu instance capacity enforced");
+    g_chk(st, gui_gpu::instance_count(sgs) == 4 && gui_gpu::batch_count(sgs) == 1 && gui_gpu::last_error(sgs) == gui_gpu::ERR_FULL, "instance overflow keeps full prefix and records error");
+    g_chk(st, gui_gpu::encode(sgs, view_mut(sm_inst), gd[0..4 * 8], view_mut(gtext), 0, 0, 0, 0) == 0 && gui_gpu::instance_count(sgs) == 4, "instance capacity accepts an exact fit after reset");
+    g_cmd_put(gd, 0, gui_draw::OP_LAYER_PUSH, 1, 0, 0, 50, 50, 255, 0);
+    g_cmd_put(gd, 1, gui_draw::OP_RECT, 0, 0, 5, 5, red, 0, 0);
+    g_cmd_put(gd, 2, gui_draw::OP_LAYER_POP, 1, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gd, 3, gui_draw::OP_LAYER_PUSH, 2, 0, 0, 50, 50, 255, 0);
+    g_cmd_put(gd, 4, gui_draw::OP_RECT, 0, 0, 5, 5, red, 0, 0);
+    g_cmd_put(gd, 5, gui_draw::OP_LAYER_POP, 2, 0, 0, 0, 0, 0, 0);
+    g_cmd_put(gd, 6, gui_draw::OP_LAYER_PUSH, 3, 0, 0, 50, 50, 255, 0);
+    g_cmd_put(gd, 7, gui_draw::OP_RECT, 0, 0, 5, 5, red, 0, 0);
+    g_cmd_put(gd, 8, gui_draw::OP_LAYER_POP, 3, 0, 0, 0, 0, 0, 0);
+    g_chk(st, gui_gpu::encode(sgs, view_mut(sm_inst), gd[0..9 * 8], view_mut(gtext), 0, 0, 0, 0) == gui_gpu::ERR_FULL, "gpu batch capacity enforced");
+    g_chk(st, gui_gpu::batch_count(sgs) == 2 && gui_gpu::instance_count(sgs) == 2, "batch overflow leaves the completed batches intact");
+
+    // Encoder integration with the retained core: structural equality and no growth.
+    var imem: [1500]i64 = [];
+    var itext: [128]u8 = [];
+    var im_mem: [512]i64 = [];
+    var im_inst: [128 * 48]u8 = [];
+    let iui = gui_core::init(view_mut(imem), view_mut(itext), 160, 96, 8, 64, 8);
+    gui_core::node_set_pad_gap(iui, 0, 4, 3);
+    let ibtn = gui_core::node_add(iui, 0, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 48, gui_core::SIZE_FIXED, 22);
+    gui_core::node_set_style(iui, ibtn, gui_draw::rgba(40, 80, 130, 255), white, white, 1, 4);
+    gui_core::node_set_flags(iui, ibtn, gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE | gui_core::FLAG_LAYER);
+    gui_core::node_set_opacity(iui, ibtn, 180);
+    gui_core::node_set_text(iui, view_mut(itext), ibtn, "Go");
+    g_chk(st, gui_core::frame(iui, view_mut(itext)) == 1, "core scene frame builds");
+    let igs = gui_gpu::init(view_mut(im_mem), view_mut(im_inst), 160, 96, 16);
+    g_chk(st, len(igs) == gui_gpu::arena_words(16) && gui_core::draw_count(iui) > 0, "gpu integration arena sized");
+    let idmg = gui_core::last_damage(iui);
+    g_chk(st, gui_gpu::encode(igs, view_mut(im_inst), gui_core::draw_cmds(iui), view_mut(itext), idmg.x, idmg.y, idmg.w, idmg.h) == 0, "core draw list encodes to GPU instances");
+    let ibatches = gui_gpu::batch_count(igs);
+    let iinst = gui_gpu::instance_count(igs);
+    g_chk(st, ibatches >= 2 && iinst >= 2 && gui_gpu::instance_bytes_used(igs) <= len(im_inst), "core scene produces bounded batches and instances");
+    g_chk(st, gui_gpu::has_clear(igs) == 1 && gui_gpu::clear_color(igs) == gui_core::COLOR_BG, "core clear color reaches GPU state");
+    g_chk(st, gui_gpu::damage_flags(igs) == gui_gpu::DAMAGE_FULL && gui_gpu::damage(igs).w == 160 && gui_gpu::damage(igs).h == 96, "initial core damage encodes as full viewport");
+    let im_ro: []u8 = im_inst;
+    let used_bytes = gui_gpu::instance_bytes_used(igs);
+    let h1 = gui_draw::fnv1a64(im_ro[0..used_bytes]);
+    var saw_sdf = 0;
+    var saw_glyph = 0;
+    var ii = 0;
+    while (ii < iinst) {
+        let shape = gui_gpu::instance_i32(im_ro, ii, gui_gpu::I_SHAPE);
+        if (shape == gui_gpu::SHAPE_GLYPH) { saw_glyph = 1; }
+        else if (shape >= 0 && shape <= 2) { saw_sdf = 1; }
+        ii = ii + 1;
+    }
+    g_chk(st, saw_sdf == 1 && saw_glyph == 1, "core scene emits both SDF shapes and glyph quads");
+    g_chk(st, gui_gpu::encode(igs, view_mut(im_inst), gui_core::draw_cmds(iui), view_mut(itext), idmg.x, idmg.y, idmg.w, idmg.h) == 0 &&
+              gui_gpu::batch_count(igs) == ibatches && gui_gpu::instance_count(igs) == iinst &&
+              gui_draw::fnv1a64(im_ro[0..used_bytes]) == h1, "repeated encoding is byte-identical without golden files");
+    gui_core::pointer_move(iui, 10, 10);
+    g_chk(st, gui_core::frame(iui, view_mut(itext)) == 1, "core hover frame rebuilds");
+    let hdmg = gui_core::last_damage(iui);
+    g_chk(st, gui_gpu::encode(igs, view_mut(im_inst), gui_core::draw_cmds(iui), view_mut(itext), hdmg.x, hdmg.y, hdmg.w, hdmg.h) == 0, "hover frame encodes");
+    g_chk(st, gui_gpu::damage_flags(igs) == gui_gpu::DAMAGE_PARTIAL &&
+              gui_gpu::damage(igs).x == hdmg.x && gui_gpu::damage(igs).y == hdmg.y &&
+              gui_gpu::damage(igs).w == hdmg.w && gui_gpu::damage(igs).h == hdmg.h, "hover damage matrix matches core damage");
+    g_chk(st, gui_gpu::instance_count(igs) > iinst, "hover overlay adds an SDF instance");
+    return 0;
+}
+
+fn main(hp, sp) i64 {
+    let st = alloc(16);
+    tst_reset(st);
+    gpu_test(st);
+    return tst_summary(st, "GPU");
+}

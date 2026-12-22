@@ -537,6 +537,62 @@ def hosted_app_linked(work):
     print("Hosted --c-entry pure-Zincar app linking a static C fixture library: PASS")
 
 
+GUI_GPU_MODULES = ("gui_draw.zcr", "gui_font.zcr", "gui_core.zcr", "gui_gpu.zcr")
+
+
+def gui_gpu_backend(work, emit_only):
+    """Compile-only emission and host-stub link/run for the pure-Zincar GL app."""
+    args = [DRIVER, "emit-c-abi", ROOT / "experiments/gui/gui_gl_app.zcr",
+            "--safe", "--opt"]
+    for name in GUI_GPU_MODULES:
+        args += ["--module-source", ROOT / "experiments/gui" / name]
+    native = run(work, [*args, "--c-entry"])
+    for want in (b".globl hosted_entry", b".globl main", b".globl zc_on_key",
+                 b".globl zc_on_cursor", b".globl zc_on_framebuffer_size",
+                 b".extern glfwCreateWindow", b".extern glfwSetCursorPosCallback",
+                 b".extern glDrawArraysInstanced", b".extern glBufferSubData",
+                 b".extern glTexImage2D", b".extern zc_gl_shader_source",
+                 b".extern zc_host_push_key", b".extern zc_host_next_event",
+                 b".extern getenv"):
+        assert want in native, want
+    assert b".extern glShaderSource" not in native, "shader pointer-to-pointer stays in the shim"
+    llvm = run(work, [*args, "--backend=llvm"])
+    for want in (b'@"hosted_entry"', b'@"zc_on_key"', b'@"zc_on_close"',
+                 b'@"glfwCreateWindow"', b'@"glfwSetKeyCallback"',
+                 b'@"glDrawArraysInstanced"', b'@"glBufferSubData"',
+                 b'@"glTexImage2D"', b'@"zc_gl_shader_source"',
+                 b'@"zc_host_push_button"', b'@"zc_host_next_event"',
+                 b'@"getenv"'):
+        assert want in llvm, want
+    if emit_only:
+        print("GUI GPU GLFW/OpenGL FFI emission: PASS")
+        return
+    asm = work / "gui_gl.s"
+    ll = work / "gui_gl.ll"
+    asm.write_bytes(native)
+    ll.write_bytes(llvm)
+    run(work, ["as", "--64", asm, "-o", "gui_gl.o"])
+    run(work, [CLANG, "-c", "-O2", ll, "-o", "gui_gl_llvm.o"])
+    shim = ROOT / "experiments/gui/gui_host_shim.c"
+    stub = SRC / "gui_gl_stub.c"
+    run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+               "-c", shim, "-o", "gui_shim.o"])
+    run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+               "-c", stub, "-o", "gui_stub.o"])
+    run(work, [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+               "-DZC_STUB_HOST_MAIN", "-c", stub, "-o", "gui_stub_host.o"])
+    for backend, obj, stub_obj in (
+        ("native", "gui_gl.o", "gui_stub.o"),
+        ("llvm", "gui_gl_llvm.o", "gui_stub_host.o"),
+    ):
+        exe = work / ("gui_gl_" + backend)
+        run(work, [CC, "-no-pie", obj, "gui_shim.o", stub_obj, "-o", exe])
+        p = subprocess.run([exe], cwd=work, capture_output=True, timeout=30)
+        if p.returncode != 0 or p.stdout or p.stderr:
+            raise AssertionError((backend, p.returncode, p.stdout[:200], p.stderr[:200]))
+    print("GUI GPU GLFW/OpenGL pure-Zincar app host-stub link/run:", "PASS")
+
+
 def errors(work):
     f = work / "bad.zcr"
     decl = 'extern "C" fn imp(x: i64) i64; '
@@ -609,6 +665,7 @@ if __name__ == "__main__":
                 emitted = emit_named(work, [DRIVER, "emit-c-abi"], MODULES / "named.zcr",
                                      backend, False, "--target=linux-x86_64")
                 assert b"mod.left.value" in emitted and b"mod.right.value" in emitted, backend
+            gui_gpu_backend(work, True)
             raise SystemExit(0)
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
                                   target_flag="--target=linux-x86_64")
@@ -628,6 +685,7 @@ if __name__ == "__main__":
         pointer_errors(work)
         ffi_errors(work)
         hosted_app_linked(work)
+        gui_gpu_backend(work, False)
         float_bridge(work, False)
         float_bridge(work, True)
         native_float_symbol(work)

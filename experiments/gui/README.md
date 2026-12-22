@@ -1,16 +1,19 @@
-# Pure-Zincar GUI headless core (Phase 1)
+# Pure-Zincar GUI (Phase 1 headless core + Phase 2 GPU instance core)
 
-Status: **experimental Phase 1 foundation**. This is a portable retained-UI
-core and deterministic software renderer written entirely in checked-safe
-Zincar. It makes no OS, window, GPU or allocator calls and has no platform
-dependencies. A GPU backend, C ABI/FFI bridge, wasm target integration and the
-50 MB GPU application budget are **not implemented here**; see
-[Future GPU backend](#future-gpu-backend-not-implemented) for the planned
-boundary and requirements.
-
-The library modules contain **zero `unsafe` blocks**. All state lives in
-caller-owned `[]i64` / `[]u8` storage, so the same code runs on every Zincar
-target and in CI without a display.
+Status: **experimental Phase 1/Phase 2 foundation**. Phase 1 is a portable
+retained-UI core and deterministic software renderer written entirely in
+checked-safe Zincar with no OS, window, GPU or allocator calls. Phase 2 adds a
+backend-neutral, checked-safe GPU instance encoder (`gui_gpu.zcr`, 48-byte
+instances, scissor-aware batches, a 128x48 R8 glyph atlas and damage handling)
+plus an **optional Linux GLFW + OpenGL 3.3 prototype** (`gui_gl_app.zcr` with a
+small C shim). The Linux prototype is compile-tested with the native and LLVM
+C ABI backends and executed against a deterministic host stub in CI; a real
+window/GPU smoke is optional and gated on installed GLFW/OpenGL libraries and
+a display. **macOS's final path is native Cocoa/AppKit + CAMetalLayer/Metal,
+not GLFW/OpenGL**; that host boundary is documented below but is not
+implemented or executed in this change. Windows, WebGPU/wasm and the **50 MB
+GPU RSS target are not implemented or measured**; no GPU memory-budget claim
+is made.
 
 ## Files
 
@@ -20,9 +23,15 @@ target and in CI without a display.
 | `gui_font.zcr` | Built-in 5x7 bitmap font for printable ASCII 32..126 (column-major, bit 0 = top row). |
 | `gui_core.zcr` | Arena header, retained tree, flex layout, style, hit testing, focus, input queue, frame/damage state and draw-list emission. |
 | `gui_sw.zcr` | Integer-only software rasterizer for `gui_draw` command lists into an RGBA8888 framebuffer. |
-| `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance. |
+| `gui_gpu.zcr` | Checked-safe backend-neutral GPU encoder: draw-list to batches/instances, clip/offset/layer scissor and alpha, glyph atlas, damage flags and bounded capacities. |
+| `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance; covers core, software renderer and GPU encoder. |
 | `demo.zcr` | Runnable frame-stepping example with deterministic log, checksum and optional binary PPM output. |
-| `tests/gui.zcr` | Suite registered in `tests/runner.zcr` as `gui`. |
+| `gui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, shaders, pipeline, uploads, draw loop and `hosted_entry` in pure Zincar. |
+| `gui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers plus a fixed input event queue; no UI or renderer logic. |
+| `run_gl_linux.sh` | Optional gated Linux GL host smoke; prints `SKIP` when libraries or a display are missing. |
+| `tests/gui.zcr` | Phase 1 suite registered in `tests/runner.zcr` as `gui` (441 items). |
+| `tests/gpu.zcr` | Phase 2 encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
+| `../../tests/fixtures/c-abi/gui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, uploads, draws and callback bridge without a GPU. |
 
 All modules are local (`use gui_core` etc.) and must be listed explicitly when
 building:
@@ -273,94 +282,480 @@ the core library.
    and untouched arena sentinels constant.
 
 `experiments/gui/smoke.zcr` is the checked-safe, silent native acceptance
-fixture (exit status 42) wired into `tests/core_acceptance.py`.
+fixture (exit status 42) wired into `tests/core_acceptance.py`; it exercises
+both the software renderer and the GPU encoder.
+
+`tests/gpu.zcr` is the Phase 2 suite:
+
+1. GPU arena/instance sizing, handle validation, viewport resize and error
+   reset behavior;
+2. deterministic atlas construction, zero padding and per-glyph bit checks
+   against `gui_font` for sample characters;
+3. full scene encoding: clear, clip, offset, rect/rounded/border SDF fields,
+   layer opacity, glyph atlas indices/scale/advance and batch metadata;
+4. batch transitions on clip/layer/opacity changes, nested layer alpha
+   truncation, clip intersection, culling of degenerate/transparent/offscreen
+   geometry and partially clipped glyph quads;
+5. damage clamping (partial, empty, full, oversized), malformed streams,
+   stack depth limits, text scale/range checks, capacity overflow (`ERR_FULL`)
+   and deterministic recovery;
+6. large viewport bounds, saturating offset arithmetic, i32 instance range
+   rejection, and core-draw-list integration checked structurally by repeated
+   byte-identical re-encoding (no golden snapshots).
+
+Run the suites with:
+
+```sh
+./bin/zincar test gui --strict --trust   # 441 Phase 1 items
+./bin/zincar test gpu --strict --trust   # 110 Phase 2 encoder items
+python3 -I -B tests/c_abi_linux.py       # C ABI suite; also emits, links and
+                                         # host-stub-executes the Linux GL app
+```
 
 ## Memory budget and the 50 MB target
 
-The headless core allocates nothing itself: every byte comes from caller
-buffers. The demo uses a 1472-word arena (11,776 bytes), a 256-byte text arena
-and a 160x80 RGBA framebuffer (51,200 bytes) — 63,232 bytes of explicit state
-in total. On Linux x86-64 the `--safe --opt` demo measured **392 KB maximum
-RSS** with `/usr/bin/time -v` (local observation, not a CI guarantee; most of
-it is the process image and runtime stack).
+The headless core and GPU encoder allocate nothing themselves: every byte
+comes from caller buffers. The Phase 1 demo uses a 1472-word arena (11,776
+bytes), a 256-byte text arena and a 160x80 RGBA framebuffer (51,200 bytes) —
+63,232 bytes of explicit state in total. On Linux x86-64 the `--safe --opt`
+demo measured **392 KB maximum RSS** with `/usr/bin/time -v` (local
+observation, not a CI guarantee; most of it is the process image and runtime
+stack).
 
-The **50 MB RSS target is for a future native GPU application**, not this
-headless core, and is not claimed as achieved here. The plan to stay inside it:
+The Linux GL prototype fixes all storage at startup in `hosted_entry`:
 
-- Keep one caller-owned arena sized at startup for UI state, commands and
-  events; never allocate in the frame/event/draw path. Use the dirty flag and
-  damage rectangles to skip idle redraws and, once a GPU backend exists, to
-  scissor or partially render only damaged regions.
-- Bound text storage and the event ring; reuse glyph atlas textures and GPU
-  buffers across frames; preallocate vertex/instance capacity and pipelines at
-  startup.
-- Avoid full-viewport offscreen layers by default; use layers only where
-  opacity/grouping requires them, and release transient targets immediately.
-- Account for the platform GPU/display driver baseline separately from the
-  UI arena, text, framebuffer/swapchain and backend buffers. Measure peak RSS
-  on a fixed scene + input script with `/usr/bin/time -v` on Linux,
-  `/usr/bin/time -l` on macOS and Job Object/`GetProcessMemoryInfo`
-  `PeakWorkingSetSize` on Windows, in both default and optimized builds, and
-  publish per-subsystem buffer sizes alongside it.
+| Buffer | Size |
+| --- | --- |
+| UI arena (`[4096]i64`, 2880 used) | 32,768 bytes (23,040 used) |
+| Text arena (`[512]u8`) | 512 bytes |
+| GPU state (`[1024]i64`, 544 used) | 8,192 bytes (4,352 used) |
+| Instance buffer (2048 × 48 B) | 98,304 bytes |
+| Glyph atlas (128 × 48 R8) | 6,144 bytes |
+| GL context words (`[32]i64`) | 256 bytes |
+| GPU instance VBO capacity | 98,304 bytes |
+| Glyph texture | 6,144 bytes |
 
-## Future GPU backend (not implemented)
+That is about 146 KB of explicit CPU state plus ~104 KB of GPU resources before
+the platform/GL/driver baseline; no hidden per-frame allocations occur. The
+host-stub executable (pure-Zincar app + C shim + test stub, **not a GPU or
+window system**) measured **2,076 KB maximum RSS** locally with
+`/usr/bin/time -v`. The **50 MB RSS target for a real native GPU application is
+not claimed as achieved**: the real Linux GL path has not been run with
+GLFW/OpenGL/display here, and the macOS Metal path is not implemented yet.
 
-The draw list is the backend contract. A GPU backend should consume the same
-fixed-stride `[]i64` commands plus the `[]u8` text arena without changing the
-core:
+The plan to stay inside the budget once real backends run:
 
-- `CLEAR` → clear pass; `RECT`/`ROUNDED_RECT` → instanced quad batch
-  (rounded shapes via a signed-distance shader); `BORDER` → inset/ring SDF
-  batch; `TEXT` → glyph quads sampled from a 5x7 atlas built from
-  `gui_font` (or a later dynamic atlas); `CLIP_PUSH/POP` → scissor stack;
-  `OFFSET_PUSH/POP` → per-instance origin or a small transform uniform;
-  `LAYER_PUSH/POP` → render pass/offscreen group with opacity uniform (bounds
-  double as scissor); damage rectangles → partial viewport/scissor updates.
-- A backend-neutral interface (implemented later per platform) needs:
-  `create/destroy(width, height)`, `begin_frame`, `submit(cmds, text)`,
-  `present`, `resize`, and error/status returns. Surface/window creation and
-  event polling stay outside the core; the host feeds the existing event queue.
+- Keep one caller-owned UI arena, text arena, GPU state arena, instance buffer
+  and glyph atlas sized at startup; reuse them across frames and never
+  allocate in the frame/event/draw path. Use the dirty flag and damage rects
+  to skip idle redraws and, where the backend can preserve buffers, to scissor
+  partial updates.
+- Use fixed instance capacity and a single reusable GPU buffer (or a small
+  ring of 2–3 buffers) matching `gui_gpu::instance_bytes`; upload each batch
+  with a buffer offset rather than growing storage.
+- Keep the glyph atlas as a 128×48 R8 texture (6,144 bytes) and prefer no MSAA
+  and no full-viewport offscreen layers. Layers currently match `gui_sw`
+  semantics with per-instance alpha plus scissor; true group opacity would
+  need a bounded offscreen target, enabled only when required.
+- Limit platform resources explicitly: Linux GLFW/OpenGL context baseline;
+  macOS `CAMetalLayer.maximumDrawableCount = 2`, shared `MTLBuffer`s, one
+  pipeline pair, no per-frame Objective-C allocations beyond the frame encoder
+  and drawable, and an `@autoreleasepool` per frame.
+- Account for the GPU/display driver baseline separately from UI/GPU buffers.
+  Measure peak RSS on a fixed scene and input script with `/usr/bin/time -v`
+  on Linux, `/usr/bin/time -l` plus `task_vm_info.phys_footprint` on macOS and
+  Job Object/`GetProcessMemoryInfo` `PeakWorkingSetSize` on Windows, in both
+  default and optimized builds, and publish per-subsystem buffer sizes next to
+  the measurement. Only a real backend run can close the 50 MB budget item.
 
-### Needs from the C ABI / FFI
+## Phase 2 GPU encoder core (`gui_gpu`)
 
-Zincar's C ABI currently accepts scalar arguments and raw pointers, not record
-values or slices. A future FFI module should therefore:
+`gui_gpu` consumes the unchanged Phase 1 draw list (`[]i64`, 8-word commands)
+and `[]u8` text arena and converts them into GPU-oriented batches and
+fixed-stride instance bytes. It is checked-safe (no `unsafe`, no OS/GPU calls,
+no allocator) and caller-owned:
 
-- expose flat pointer + length pairs (`cmds: *u8/i64`, `cmd_words: i64`,
-  `text: *u8`, `text_len: i64`) and scalar handles (opaque context/surface
-  ids as `i64`) rather than structs by value;
-- define explicit status codes and ownership rules for context, surface,
-  pipeline and buffer handles, including who frees them and what happens on
-  device-lost/resize;
-- keep callbacks minimal and allocation-free, or use a polled model
-  (`begin_frame`/`submit`/`present`) matching the deterministic frame loop;
-- place all `unsafe`/FFI declarations in one audited module so `gui_core`,
-  `gui_draw`, `gui_font` and `gui_sw` remain checked-safe. The planned C ABI
-  entry points are only the narrow submission surface; see
-  [`spec/c-abi.md`](../../spec/c-abi.md) for the current ABI boundary.
+```
+gui_core draw list + text
+        |
+        v
+gui_gpu::encode(state, inst, cmds, text, damage_x, damage_y, damage_w, damage_h)
+        |
+        +--> state header: clear color, viewport, damage rect/flags, counts, error
+        +--> batch table: kind, scissor clip, layer id/depth, opacity, instance range
+        +--> instance bytes: 48-byte records uploaded verbatim by a backend
+```
 
-### WebGPU / wasm path
+Public API highlights: `arena_words(max_batches)`, `instance_bytes(n)`,
+`init(mem, inst, width, height, max_batches)`, `resize(state, w, h)`,
+`build_atlas(atlas)`, `encode(...)`, plus read-only accessors (`valid`,
+`batch_count`, `instance_count`, `batch_word`, `instance_i32`, `damage`,
+`damage_flags`, `has_clear`, `clear_color`, `last_error`, `viewport_w/h`).
+Errors: `ERR_INVALID = -1`, `ERR_FULL = -2`, `ERR_RANGE = -3`,
+`ERR_DEPTH = -4`, `ERR_STACK = -5`, `ERR_SEQUENCE = -6`.
 
-The core and software renderer use only integers, slices and fixed arrays, so
-they are suitable for a future wasm target. The same command stream maps
-naturally onto WebGPU: render passes for layers, scissor rects for clips,
-offsets folded into instance data or a viewport uniform, an atlas texture for
-glyphs, and damage rects for partial passes. A wasm build will need a bounded
-linear-memory arena (the existing `arena_words` accounting makes the budget
-explicit), 32-bit pointer/`usize` awareness at the FFI boundary, and a thin
-JS or WASI bridge for surface creation, input events and `requestAnimationFrame`
-pacing. Because the command list is deterministic, the software renderer stays
-the reference oracle for GPU golden tests on every target.
+### Instance layout (48 bytes, 12 little-endian i32 words)
+
+| Word | Byte offset | Field |
+| --- | --- | --- |
+| 0 | 0 | `x` (absolute pixel, offset already folded in) |
+| 1 | 4 | `y` |
+| 2 | 8 | `w` |
+| 3 | 12 | `h` |
+| 4 | 16 | `radius` (clamped rounded radius, 0 for rect/glyph) |
+| 5 | 20 | `thickness` (border thickness, 0 otherwise) |
+| 6 | 24 | `color` packed `0xRRGGBBAA` |
+| 7 | 28 | `opacity` (accumulated layer alpha 0..255) |
+| 8 | 32 | `shape`: 0 rect, 1 rounded, 2 border, 3 glyph |
+| 9 | 36 | `glyph` atlas cell 0..94 (shapes: 0) |
+| 10 | 40 | `scale` 1..16 for glyphs (shapes: 0) |
+| 11 | 44 | reserved 0 |
+
+The data stays integral so the encoder never needs hosted float arithmetic:
+backends convert coordinates/colors to floats in the vertex/fragment shader or
+maps these exact i32 fields to Metal/Vulkan/D3D12/WebGPU integer attributes.
+
+### Batch layout (16 i64 words)
+
+| Word | Field |
+| --- | --- |
+| 0 | `kind`: 0 SDF (rect/rounded/border), 1 glyph |
+| 1–4 | scissor clip `x0, y0, x1, y1` (half-open viewport pixels) |
+| 5 | innermost layer id (`-1` outside layers) |
+| 6 | layer depth |
+| 7 | accumulated opacity 0..255 |
+| 8 | first instance index |
+| 9 | instance count |
+| 10 | first draw-list command index that created an instance |
+| 11–15 | reserved 0 |
+
+A new batch starts when kind, clip, layer id, layer depth or opacity changes.
+Stack pushes/pops that emit no visible instance never create empty batches.
+`CLIP_PUSH`/`LAYER_PUSH` intersect the active clip; `OFFSET_PUSH` folds into
+instance coordinates; layer opacity multiplies with truncating integer
+division (`(alpha * opacity) / 255`) matching `gui_sw`; text uses the 5x7 font,
+maps non-printable bytes to `?`, advances `6 * scale` per byte and skips fully
+clipped glyphs without skipping the pen advance. Degenerate/transparent/fully
+clipped shapes are culled. Encoding is bounded by caller batch/instance
+capacities (`ERR_FULL` leaves the completed prefix and records the error), and
+coordinates outside i32 return `ERR_RANGE`. `CLEAR` is recorded in the header
+and must precede geometry (`ERR_SEQUENCE` otherwise), which matches the core's
+draw-list contract. Damage rectangles are clamped to the viewport and
+classified as `DAMAGE_NONE`, `DAMAGE_PARTIAL` or `DAMAGE_FULL`; they do not
+alter batching.
+
+### Glyph atlas
+
+`gui_gpu::build_atlas(out)` fills a deterministic `128x48` single-channel
+image: 16 columns × 6 rows of 8×8 cells, each holding one 5×7 `gui_font` glyph
+in its top-left corner (non-printable bytes map to the `?` cell index 31).
+Padding bytes are zero; the caller uploads the 6,144-byte buffer as an R8
+texture and samples it with `texelFetch`.
+
+## Optional Linux GLFW + OpenGL 3.3 prototype
+
+`gui_gl_app.zcr` is a hosted pure-Zincar translation unit (entry file, so C
+import names stay exact; see the module-mangling FFI gap below). It declares
+GLFW and OpenGL 3.3 core functions through the current C ABI and owns all
+window setup, scene construction, shader sources, pipeline compilation/linking
+logic, texture/VBO setup, event translation, batch decoding, scissor math,
+draw calls and `hosted_entry`. `gui_host_shim.c` is a tiny, header-free C
+boundary (see below) with no UI or renderer logic.
+
+Shaders are compiled from pure-Zincar `str` sources in `gui_gl_app.zcr`:
+
+- **Vertex shader** (`#version 330 core`): integer attributes
+  `ivec4 a_rect` (x,y,w,h), `ivec4 a_params` (radius,thickness,color,opacity),
+  `ivec4 a_shape` (shape,glyph,scale,flags), stride 48 bytes. There is no
+  vertex buffer: six vertices per instance are generated from `gl_VertexID`
+  and a `ivec2 u_viewport` integer uniform. Coordinates/colors become floats
+  on the GPU.
+- **SDF fragment shader**: computes rounded-box signed distance from `v_local`,
+  `radius` and `half_size`; smoothstep coverage (`-0.5..0.5`) gives anti-aliased
+  edges; border mode subtracts an inset rounded-box SDF. Output alpha is
+  `color.a * opacity * coverage` with standard `GL_SRC_ALPHA` /
+  `GL_ONE_MINUS_SRC_ALPHA` blending (GPU anti-aliasing/blending differs from
+  the byte-exact software oracle, which remains the reference for deterministic
+  pixels).
+- **Glyph fragment shader**: converts local pixels to glyph pixels by `scale`,
+  computes the 8×8 cell origin with integer arithmetic and fetches coverage
+  from the R8 atlas with `texelFetch(u_atlas, cell + gp, 0).r`.
+
+The loop polls GLFW, drains the callback event ring, maps keys/pointer/wheel/
+char/resize/close events into `gui_core` input events, calls
+`gui_core::frame`, and when dirty calls `gui_gpu::encode` followed by GL
+viewport/scissor/clear/pipeline/uniform/buffer/draw calls and `glfwSwapBuffers`.
+Idle frames block in `glfwWaitEvents`. Clear color conversion is done in the
+shim from packed RGBA8; clipping, offset and layer opacity are resolved by
+`gui_gpu` and encoded in scissor/opacity values. The app currently requests
+full redraws (`partial = 0`) for swapchain correctness; `gl_render` also
+supports partial-damage scissoring when the caller guarantees the drawable is
+preserved.
+
+Build and run on Linux x86-64 (requires GLFW/OpenGL development libraries and
+a display; not a CI requirement):
+
+```sh
+./bin/zincar emit-c-abi --c-entry --safe --opt experiments/gui/gui_gl_app.zcr \
+    --module-source experiments/gui/gui_draw.zcr \
+    --module-source experiments/gui/gui_font.zcr \
+    --module-source experiments/gui/gui_core.zcr \
+    --module-source experiments/gui/gui_gpu.zcr > /tmp/gui_gl.s
+cc -std=c11 -c experiments/gui/gui_host_shim.c -o /tmp/gui_shim.o
+cc -std=c11 -no-pie /tmp/gui_gl.s /tmp/gui_shim.o \
+    -lglfw -lGL -lpthread -ldl -lm -o /tmp/gui_gl
+/tmp/gui_gl                              # interactive: close the window
+ZC_GUI_SMOKE_FRAMES=3 /tmp/gui_gl        # bounded startup/present smoke
+experiments/gui/run_gl_linux.sh          # optional gated check; SKIP if no deps/display
+```
+
+For the LLVM backend, emit a library translation unit (no `--c-entry`), compile
+with `clang -O2 -c`, and link it with a tiny C host that forwards `main` to
+`int32_t hosted_entry(void)` plus the shim and GL libraries.
+
+**What is actually executed in this change:** `tests/c_abi_linux.py` emits the
+app for native (`--c-entry`) and LLVM, checks required symbols and absence of
+direct `glShaderSource` in Zincar, assembles/compiles objects, and links/runs
+both against `tests/fixtures/c-abi/gui_gl_stub.c`. The stub records shader
+sources, program links, atlas upload, VBO allocation/instance uploads, scissor
+and draw calls and injects cursor/button/key/char/scroll/resize/close callback
+events. **No real GLFW/OpenGL window, display or GPU is used or claimed** in
+this environment (the link libraries are absent); `run_gl_linux.sh` reports
+`SKIP`. The test stub is test-only and never used by the app build.
+
+### Linux host/FFI shim boundary (`gui_host_shim.c`)
+
+Everything except these four narrow gaps is pure Zincar:
+
+1. `zc_gl_shader_source(shader, src)` — GLSL source parameters are
+   `const GLchar *const *`, a pointer-to-pointer; the current C ABI cannot take
+   the address of a local string pointer or form pointer arrays.
+2. `zc_gl_clear_color_rgba(rgba)` — `glClearColor` takes floats; hosted Zincar
+   has f32/f64 transport only (no literals/arithmetic/conversions). The shim
+   turns the packed RGBA8 integer into four floats.
+3. `zc_gl_vertex_attrib_ip_offset(index, size, type, stride, offset)` —
+   `glVertexAttribIPointer` takes an integer byte offset as `const void *`;
+   the ABI cannot cast an integer offset to a pointer.
+4. `zc_host_push_*` / `zc_host_next_event` — a 128-entry integer event ring.
+   GLFW callbacks need shared callback state, but hosted Zincar callbacks have
+   no closures, module globals are scalar-only, and opaque handles cannot be
+   created from pointers to caller storage. Pure-Zincar `export "C"` callbacks
+   forward primitive events (the cursor/scroll f64 arguments are passed
+   unchanged to the shim, which rounds cursor coordinates to pixels and
+   remembers the last cursor for button events). Event-to-`gui_core`
+   translation remains in Zincar.
+
+The shim declares only the three GL prototypes it needs and has no GLFW/OpenGL
+headers, so it compiles on systems without development headers; linking still
+requires the GL library (`-lGL`).
+
+## macOS plan: native AppKit + CAMetalLayer + Metal host boundary
+
+macOS is **not** built on GLFW + OpenGL in this design: earlier experiments
+measured high memory with that stack. The final macOS backend targets native
+Cocoa/AppKit views and `CAMetalLayer`/Metal through a deliberately minimal
+Objective-C/C host shim (planned file `gui_metal_host.m`, not implemented or
+executed here). `gui_core`, `gui_gpu`, the 48-byte instance stream, batch
+table, atlas and shader/batch/scissor logic remain pure Zincar and portable.
+No macOS GLFW support or macOS GPU RSS is claimed.
+
+### Responsibility split
+
+**Pure Zincar (reused/extended for macOS):**
+
+- `gui_core` tree/layout/input/damage and `gui_gpu` batching, transforms,
+  scissor stack, layer alpha, culling, damage and capacity bounds.
+- The app loop (`hosted_entry` with `--c-entry` is already supported on macOS
+  arm64), event mapping into `gui_core`, idle redraw decisions and buffer
+  reuse policy.
+- Metal Shading Language source strings and pipeline configuration parameters
+  (vertex/fragment function names, blend flag, atlas/texture format constants,
+  instance layout constants). The MSL shaders mirror the GLSL pipeline:
+  `[[vertex_id]]` generates the six-vertex quad, `[[instance_id]]` selects one
+  48-byte instance record, colors/coords are converted in-shader, two fragment
+  functions implement SDF shapes and R8 atlas glyph coverage with
+  `texelFetch`-style vs `texture2d::read`, and standard source-alpha blending.
+- All batch iteration, scissor intersection, viewport/damage decisions,
+  pipeline selection and `draw_instances` calls.
+
+**Minimal Objective-C/C host shim (`gui_metal_host.m`):**
+
+- AppKit startup and window lifecycle: `NSApplication` activation policy,
+  `NSWindow` + layer-backed content view, `CAMetalLayer` configuration
+  (`BGRA8Unorm`, `maximumDrawableCount = 2`, drawable size), resize and close.
+- Event pump: `NSEvent` queue polling/blocking converted into the same integer
+  event ring shape used on Linux (cursor `double` rounded to pixels inside the
+  shim, key/char/button/scroll/resize/close as integers). No Objective-C event
+  objects cross the FFI boundary. Where callback delivery fits better (for
+  example close/resize/frame notifications), pure-Zincar `export "C"`
+  callbacks receive only the opaque window handle and scalar parameters and
+  forward them into that bounded ring; callbacks cannot capture Zincar state
+  or take Objective-C objects/records, so the shim stays the single owner of
+  callback registration and de-duplication.
+- Metal object creation from scalar/handle/string arguments supplied by
+  Zincar: `MTLCreateSystemDefaultDevice`, command queue, Metal library compiled
+  from MSL source passed as a `str` (the `NSError **` is a local variable in
+  the shim and is never exposed), `MTLRenderPipelineState` from scalar
+  pipeline options, R8 atlas texture upload from `cbytes`, shared `MTLBuffer`
+  allocation/write from `cbytes`.
+- Per-frame Metal plumbing inside an `@autoreleasepool`: acquire
+  `CAMetalLayer` drawable, create command buffer/render pass descriptor
+  (`MTLClearColor` constructed from packed RGBA8; `MTLScissorRect` and
+  `MTLViewport` constructed from integers), set pipeline/texture/buffer,
+  `drawPrimitives:vertexStart:vertexCount:instanceCount:`, present/commit, and
+  release temporary objects. No UI state, batching, shader parameters, text
+  layout or event translation live here.
+
+### Proposed FFI boundary (scalars, opaque handles and borrows only)
+
+Opaque types: `MApp`, `MWindow`, `MDevice`, `MQueue`, `MLibrary`, `MPipeline`,
+`MTexture`, `MBuffer`, `MFrame`. Functions take only opaque handles, fixed
+integers, `str`/`cbytes` borrowed buffers and call-scoped single-element
+integer out pointers, matching the current C ABI:
+
+| Area | Representative shim entry points |
+| --- | --- |
+| App/window | `zc_metal_app_create() MApp`, `zc_metal_window_create(app, w:i32, h:i32, title:str) MWindow`, `zc_metal_window_width/height(window) i32`, `zc_metal_window_should_close`, `zc_metal_window_destroy`, `zc_metal_app_destroy` |
+| Events | `zc_metal_pump_events(app)`, `zc_metal_wait_events(app)`, `zc_metal_next_event(kind:*i32, a:*i32, b:*i32, c:*i32, d:*i32) i32` |
+| Metal setup | `zc_metal_device_create() MDevice`, `zc_metal_queue_create(device) MQueue`, `zc_metal_library_create(device, msl:str) MLibrary`, `zc_metal_pipeline_create(device, library, vs:str, fs:str, blend:i32) MPipeline`, `zc_metal_last_status() i64` |
+| Resources | `zc_metal_texture_create_r8(device, w:i32, h:i32, pixels:cbytes) MTexture`, `zc_metal_buffer_create(device, capacity:i64) MBuffer`, `zc_metal_buffer_write(buffer, offset:i64, data:cbytes, length:i64) i32` |
+| Frame | `zc_metal_frame_begin(device, queue, window, clear_rgba:u32, has_clear:i32) MFrame`, `zc_metal_frame_set_scissor(frame, x:i32, y:i32, w:i32, h:i32)`, `zc_metal_frame_bind_pipeline(frame, pipeline)`, `zc_metal_frame_bind_atlas(frame, texture)`, `zc_metal_frame_draw_instances(frame, buffer, offset:i64, instance_count:i32)`, `zc_metal_frame_present(frame) i32` |
+
+All shim calls are synchronous scalar/handle operations; `cbytes`/`str` are
+copied into Metal/AppKit storage before return, never retained. Opaque handles
+are created and owned by the shim; status codes are explicit integers and nil
+drawables return a scalar failure so Zincar can skip the frame. Pipeline and
+resource creation happen once at startup; per-frame calls are limited to
+encoder operations and one buffer write.
+
+To minimize the host: use a plain `NSWindow` with a layer-backed root view and
+`+layerClass = CAMetalLayer` (no xib/storyboard, no custom widget hierarchy, no
+GLFW/OpenGL), keep every API one-to-one with a Metal/AppKit scalar operation,
+compile MSL from Zincar-provided strings once, store descriptors/errors in
+stack locals, reuse pipeline/texture/buffer handles, and keep the loop,
+scene, event translation, batching, scissor/opacity/damage logic, shader
+sources and parameters in Zincar.
+
+### Memory-conscious Metal choices
+
+- Preallocate one/two shared `MTLBuffer`s sized from
+  `gui_gpu::instance_bytes(max_instances)` (e.g. 98,304 bytes for 2048
+  instances) and update them in place; draw each batch with a buffer offset
+  (`first_instance * 48`), so Metal's `[[instance_id]]` needs no base-instance
+  emulation and no per-batch copies are required.
+- One 128×48 `R8Unorm` atlas texture (6,144 bytes), two render pipelines (SDF
+  and glyph) created once, `BGRA8Unorm` drawable, no MSAA, `maximumDrawableCount
+  = 2`, no offscreen layer targets by default (layers remain scissor +
+  per-instance alpha until a bounded offscreen path is justified).
+- Reuse command/encoder objects per frame only inside the necessary
+  `@autoreleasepool`; avoid ObjC autoreleased temporaries in per-batch loops by
+  batching scalar calls. Prefer on-demand rendering (wait for events when
+  clean) over a continuous 60 Hz loop.
+- Measure real peak RSS with `/usr/bin/time -l` and
+  `task_vm_info.phys_footprint` on a fixed scene/input script, publishing
+  driver/window-server baseline separately. Until that measurement exists the
+  50 MB target stays open.
+
+### FFI and language gaps exposed by Metal/AppKit
+
+The current hosted C ABI intentionally exposes C scalars, opaque handles,
+borrowed const strings/buffers, single-element integer pointer borrows,
+callbacks and `--c-entry` (Linux/macOS native). The following gaps keep the
+Objective-C/Metal boundary in a shim:
+
+1. **No Objective-C runtime/message dispatch**: `objc_msgSend` is variadic,
+   requires typed casts and often ABI-dependent struct returns; there is no
+   class/selector/IMP or block syntax. Objective-C objects must stay behind
+   opaque handles in the shim.
+2. **No C structs/unions/enums/arrays, `sizeof`, `_Alignof` or `offsetof`**:
+   AppKit/Metal APIs take structs by value or pointer (`NSRect`, `NSPoint`,
+   `NSRange`, `MTLClearColor`, `MTLScissorRect`, `MTLViewport`, `NSError **`),
+   and Metal/WebGPU descriptor APIs are struct-heavy. The shim converts
+   integers/scalars to these structs.
+3. **Out parameters are limited to single, synchronous borrowed `*iN`**:
+   no `NSError **` (pointer-to-pointer), no `double *`/float pointers, no
+   general mutable buffers or multi-element arrays; `cbytes` is const. The
+   shim owns `NSError *` locals and copies results into scalars.
+4. **No pointer-to-pointer or address-of local pointer**: blocks
+   `glShaderSource`-style `const char *const *`, arrays of pointers and
+   `NSError **`; `dlsym`/`GetProcAddress` results also lack a typed
+   function-pointer cast for dynamic loaders (relevant to Windows WGL/GLAD).
+5. **Hosted floats are transport-only**: no literals, locals, arithmetic,
+   comparisons, casts or float pointers; the shim converts RGBA8 clear colors
+   and cursor/scroll `double`s, while vertex/color math runs in shaders.
+6. **No variadic C declarations/calls**: prevents `objc_msgSend`, `printf`
+   style helpers and variadic descriptor APIs from being expressed directly.
+7. **Callbacks have no closures/capture and module globals are scalar-only**;
+   opaque userdata cannot be constructed from a pointer to caller-owned state.
+   Callbacks take no pointer/record/array parameters. The fixed integer event
+   ring remains the practical bridge until a typed context pointer/userdata
+   contract exists.
+8. **No aggregate globals or heap/local escape across hosted calls**:
+   `alloc` is function-frame scoped; caller state stays in the entry frame or
+   is owned by the shim.
+9. **C ABI declarations inside named modules are renamed**:
+   `extern "C"` imports in a module are lowered to `mod.<module>.<name>`
+   symbols, so the linker cannot resolve the exact C symbol (we observed
+   `.extern mod.glmod4.c_push`). Keep hosted FFI declarations in the entry
+   translation unit for now, or fix module lowering to preserve exact C names.
+10. **`--c-entry` is native Linux x86-64/macOS arm64 only**: LLVM and Windows
+    need a tiny C host forwarding to `hosted_entry`; Windows also needs a
+    dynamic loader or host shim for OpenGL beyond 1.1.
+11. **No wasm/WebGPU host imports or linear-memory bindings**: a WebGPU path
+    still needs wasm-target ABI work and a thin JS/WASI surface/input bridge.
+12. **No allocator/threading/ownership protocol**: the shim must copy borrowed
+    buffers synchronously and document which handles own GPU objects.
+
+## Portable shader/batch mapping across backends
+
+The GPU contract is the batch table + 48-byte instance stream + R8 atlas, not
+GLFW/GL specifically:
+
+| Concept | OpenGL 3.3 (Linux prototype) | Metal (macOS plan) | Vulkan / D3D12 / WebGPU |
+| --- | --- | --- | --- |
+| Instance stream | 3 `ivec4` attributes, stride 48 | `device const int32_t*` indexed by `[[instance_id]]`, buffer offset per batch | storage/vertex buffer with `int4` loads, `instance_index`, or wasm linear-memory slice |
+| Quad | `gl_VertexID` 6 vertices, `glDrawArraysInstanced` | `[[vertex_id]]` 6 vertices, instanced draw | `vertex_index` 6 vertices, instanced draw |
+| Viewport | `ivec2` uniform | `constant int2` buffer/argument | uniform/storage buffer integer viewport |
+| SDF shapes | rounded-box SDF smoothstep coverage; border inset | same algorithm in MSL fragment function | same shader math in SPIR-V/HLSL/WGSL |
+| Glyphs | R8 atlas + `texelFetch` | R8Unorm texture + `read`/nearest sample | R8 texture + integer texel fetch/nearest sample |
+| Clip/layer | per-batch scissor + opacity in instance | `setScissorRect` + opacity in instance | scissor rect per batch, opacity attribute |
+| Clear/damage | clear color + optional scissor | clear color from RGBA8 + optional damage rect | clear value + scissor/partial pass |
+| Layer opacity | per-instance alpha (matches `gui_sw`) | per-instance alpha; optional bounded offscreen later | same |
+
+The software renderer remains the deterministic reference oracle; GPU
+rendering intentionally differs by anti-aliased coverage and normalized
+blending.
+
+## WebGPU / wasm path (planned)
+
+`gui_core`, `gui_sw` and `gui_gpu` use only integers, slices and fixed arrays,
+so they remain suitable for a wasm target. WebGPU maps the same stream to
+render passes/pipelines, scissor rects, instance data with integer attributes,
+an R8 atlas texture and damage rects; wasm needs bounded linear-memory arenas
+(`arena_words` already makes sizing explicit), 32-bit pointer/usize awareness
+at the FFI boundary, host imports for surface/device/queue/pipeline creation,
+and a thin JS/WASI bridge for input events and `requestAnimationFrame` pacing.
+No wasm/WebGPU code is implemented or tested here.
 
 ## Current scope limits and next steps
 
-Phase 1 deliberately omits: GPU/FFI/wasm implementations, windowing and OS
-input backends, the 50 MB GPU-app measurement, text shaping/wrapping/scroll
-containers, cross-axis alignment/distribution, absolute positioning, rounded
-clip masks (clips are rectangles), anti-aliasing, image/texture draw commands,
-IME/multi-touch and accessibility. Next steps: (1) add the backend-neutral
-interface and a C ABI/FFI module plus a WebGPU backend prototype; (2) expand
-widgets with scroll offsets and rounded clipping; (3) add text measurement and
-a reusable glyph atlas; (4) add a release RSS measurement harness that tracks
-arena, text, framebuffer and backend memory against the 50 MB budget; (5)
-validate the wasm/WebGPU path once a wasm code-generation target is available.
+Phase 1/2 deliberately still omit: real macOS Metal implementation, Windows
+backend, WebGPU/wasm backend, real-GPU RSS measurement, true offscreen group
+layers, text shaping/wrapping/scroll containers, cross-axis alignment,
+absolute positioning, rounded clip masks, image/texture draw commands, IME/
+multi-touch and accessibility. Concrete next steps:
+
+1. Implement `gui_metal_host.m` + pure-Zincar macOS entry against the boundary
+   above, port the two shaders to MSL, and run it on macOS arm64 with a fixed
+   scene/input script and RSS measurement.
+2. Run the Linux GL prototype on a real GLFW/OpenGL/display machine and record
+   GPU/driver RSS alongside the explicit buffer accounting; wire
+   `run_gl_linux.sh` into optional/manual checks only (never required CI).
+3. Extend FFI for structs/out parameters/pointer-to-pointer, typed function
+   pointer casts/dynamic loaders, callback userdata/state, hosted floats and
+   fix named-module C symbol mangling; then shrink shims and enable Windows.
+4. Expand widgets with scroll offsets, rounded clipping masks, text
+   measurement/dynamic atlas and true offscreen layers when needed.
+5. Validate WebGPU/wasm once a wasm C ABI/host-import target is available,
+   keeping `gui_sw` as the pixel oracle and `tests/gpu.zcr` as the structural
+   contract.
