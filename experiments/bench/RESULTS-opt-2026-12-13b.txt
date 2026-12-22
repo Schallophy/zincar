@@ -1,8 +1,8 @@
-zincar runtime benchmark — --opt (Phase 1a + Phase 2b register allocation for all functions)
+zincar runtime benchmark — --opt (intra-block constant propagation/DCE + full-function register allocation register allocation for all functions)
 2026-12-13 (b)
 
-Re-measured the same 8 cases after Phase 2b landed. The earlier entry from the same day,
-RESULTS-opt-2026-12-13.txt (Phase 1a + Phase 2a leaf-function regalloc), is not changed, and the historical
+Re-measured the same 8 cases after full-function register allocation landed. The earlier entry from the same day,
+RESULTS-opt-2026-12-13.txt (intra-block constant propagation/DCE + leaf-function register allocation leaf-function regalloc), is not changed, and the historical
 default baseline RESULTS.txt (2026-12-12) is not changed either; this document answers only one thing: after extending regalloc from
 "leaf functions only" to "all functions", where does --opt stand
 relative to the default path and clang -O0/-O2.
@@ -25,8 +25,8 @@ Method
 ------
 6 artifacts are built for each case:
   zincar           = zincar1 <case>.zcr --target=macos-aarch64
-  zincar-opt       = same as above + --opt (Phase 1a constant propagation + Phase 2b arm64 regalloc for all functions)
-  zincar-opt-norg  = same as above + --opt --no-regalloc (Phase 1a only)
+  zincar-opt       = same as above + --opt (intra-block constant propagation/DCE constant propagation + full-function register allocation arm64 regalloc for all functions)
+  zincar-opt-norg  = same as above + --opt --no-regalloc (intra-block constant propagation/DCE only)
   clang-O0/O1/O2 = clang -O0/-O1/-O2 -fwrapv -std=c11 <case>.c
 
 All 6 artifacts produce identical stdout bytes and exit codes (run.py verifies and prints
@@ -53,7 +53,7 @@ arith is 41% faster, list 37%; in the previous record this range was 0.62–1.08
 
 Per-phase attribution (another 15-round run: run.py --rounds=15 --with-no-regalloc)
 -----------------------------------------------------------------------------------
-norg/def = Phase 1a only relative to default; opt/norg = turning Phase 2b back on relative to norg.
+norg/def = intra-block constant propagation/DCE only relative to default; opt/norg = turning full-function register allocation back on relative to norg.
 This time load = 2.45, absolute numbers are in the same tier as the main table (0–4% apart).
 case        norg/def  opt/norg
 ---------- --------- ---------
@@ -66,12 +66,12 @@ list          +0.9%     -60.0%
 matrix        -5.4%     -29.1%
 strscan       -2.2%     -35.6%
 
-Phase 1a on its own contributes almost nothing (±2%, and matrix's -5.4% is its only existing gain),
-so the -32% / -23% / -27% in the main table was produced by Phase 2b, not by constant propagation.
+intra-block constant propagation/DCE on its own contributes almost nothing (±2%, and matrix's -5.4% is its only existing gain),
+so the -32% / -23% / -27% in the main table was produced by full-function register allocation, not by constant propagation.
 
 Differences from the previous record (opt/def percentages, 2026-12-13a → b)
 ---------------------------------------------------------------------------
-case        a (Phase 2a)  b (Phase 2b)   change
+case        a (leaf-function register allocation)  b (full-function register allocation)   change
 ---------- -------------- -------------- ------
 arith           -0.4%         -32.4%      -32.0
 bits           -17.1%         -15.1%      +2.0
@@ -83,7 +83,7 @@ matrix         -35.2%         -32.2%      +3.0
 strscan        -38.9%         -36.3%      +2.6
 
 Only the three cases with non-leaf hot regions really moved: arith, branch, calls. The leaf-function hot regions of
-list/strscan/matrix were already maxed out by Phase 2a, and the b column differs from the a column by 0.3–3.0
+list/strscan/matrix were already maxed out by leaf-function register allocation, and the b column differs from the a column by 0.3–3.0
 percentage points, which is run-to-run noise (15-round median, load 2.43 → 3.31), not a regression.
 fib is also non-leaf, but it barely moved; the reason is below.
 
@@ -102,7 +102,7 @@ list          307     58
 matrix        333     66
 strscan       335     56
 
-In Phase 2a the stack slots of non-leaf functions were left completely untouched; now the whole artifact has only the callee-saved
+In leaf-function register allocation the stack slots of non-leaf functions were left completely untouched; now the whole artifact has only the callee-saved
 accesses of the prologue/epilogue (plus a few spills in the x29 frame). arith's `main` is the most direct
 sample (non-leaf, contains `bl`):
 
@@ -116,7 +116,7 @@ x20), and so is branch's driver.
 
 Leaf vs non-leaf functions: what is covered now
 -----------------------------------------------
-| case | hot function | leaf? | does Phase 2a cover the hot region | Phase 2b |
+| case | hot function | leaf? | does leaf-function register allocation cover the hot region | full-function register allocation |
 |---|---|---|---|---|
 | list | `walk` | yes | yes (-59.9%) | still -59.6% (already maxed out) |
 | strscan | `scan` | yes | yes (-38.9%) | still -36.3% (already maxed out) |
@@ -140,30 +140,30 @@ The biggest gap left
 --------------------
 By zincar-opt/O2 (the lower this column the better):
 
-1. **calls 7.78×, still the biggest gap, and it is an inlining gap.** Phase 2b moved the driver's
+1. **calls 7.78×, still the biggest gap, and it is an inlining gap.** full-function register allocation moved the driver's
    `acc`/`i` into registers (-27%), but clang -O2 inlines all of `g1/g2/g3/mix4` and
    reduces the even/odd mutual recursion to a parity test, further constant-folding the whole computation under fixed inputs —
    4.34 ms is already hugging the ~1.9 ms process startup floor. Subtract the floor and pure compute is still about 13×.
-   This needs Phase 3 inlining; neither regalloc nor constant propagation can make up for it.
+   This needs inlining inlining; neither regalloc nor constant propagation can make up for it.
 2. **list 2.88×.** Down from the default 6.9×O2; what remains is the three memory
    fields `out.sum/max/count`: `walk` still does `ldr/str [x10]/[x10,#8]` per node, while O2 keeps sum in a register and
-   moves max/count out of the repeated loop entirely. This is the target for alias/escape information (Phase 5);
+   moves max/count out of the repeated loop entirely. This is the target for alias/escape information (aliasing/escape analysis/popcount);
    under the current conservative rules, a field cannot be cached whenever the pointer might alias.
 3. **strscan 2.45×.** `buf`/`i`/`out`/`inword` are already in x8/x12/x11/x13,
-   and everything left is Phase 4: the `||` short-circuit chain is lowered to `cset` + `mov #0; cmp; cset ne`
+   and everything left is planned optimization work: the `||` short-circuit chain is lowered to `cset` + `mov #0; cmp; cset ne`
    (3 extra instructions per `==`), `buf+i` is recomputed per byte, and each of `out.bytes/lines/words`
    is loaded/added/stored once per byte. Address recurrence + short-circuit simplification can cut both classes at once.
 4. **matrix 1.30×.** Already the case closest to O2 after --opt, but each element still has 4
    addressing `mul` (`i*256`, `k*256`, `*8`), and `i` and `j` are still in x29 slots
    (`ldur x0,[x29,#-32]`, `ldur x1,[x29,#-48]` are still inside the k loop) — that is register
-   pressure + no induction variable recurrence, a direct target for Phase 4.
+   pressure + no induction variable recurrence, a direct target for planned optimization work.
 5. **arith 1.43×, fib 1.83×, bits 1.72×.** arith's hot region is fully in registers now,
-   what remains is the `sdiv`/`msub` of `/3`, `%13` (Phase 4 constant division); fib is recursion overhead
-   (Phase 3 tail call/inlining, or cost modeling for callee-saved); bits is `pop16`'s
+   what remains is the `sdiv`/`msub` of `/3`, `%13` (planned optimization work constant division); fib is recursion overhead
+   (inlining tail call/inlining, or cost modeling for callee-saved); bits is `pop16`'s
    bit-by-bit loop plus two calls per round (inlining).
 
-One-line ranking: **calls → inlining (Phase 3); list → alias/escape (Phase 5);
-strscan/matrix → address recurrence and strength reduction (Phase 4); arith/bits/fib → constant division,
+One-line ranking: **calls → inlining (inlining); list → alias/escape (aliasing/escape analysis/popcount);
+strscan/matrix → address recurrence and strength reduction (planned optimization work); arith/bits/fib → constant division,
 inlining, call overhead.**
 
 Honest limits
@@ -176,12 +176,12 @@ Honest limits
 - All inputs are fixed. clang -O2 can constant-propagate/inline fixed inputs over the whole program, and a real program reading
   data from stdin/files does not get that information; calls/arith's O2 ratios are therefore skewed high.
   calls' 4.34 ms is already close to the startup floor, and the 13× after subtracting the floor is the real pure compute difference.
-- Only macos-aarch64. The x86-64 backend has no Phase 2b, so the opt numbers here do not apply.
+- Only macos-aarch64. The x86-64 backend has no full-function register allocation, so the opt numbers here do not apply.
 - `--opt` is still off by default; default IR / assembly / third-generation hash are unchanged (04518a41b263bc4e…),
   and this document only measures gains.
 - Process startup (dyld + loading) of about 1.9 ms is included in every number, and part of the opt/O2 of small programs
   is that shared floor.
-- The static profile in `DISASM.md` is still on the 2026-12-12 (pre-Phase 2a) basis, while the
+- The static profile in `DISASM.md` is still on the 2026-12-12 (pre-leaf-function register allocation) basis, while the
   ldur/stur counts here are compiled and counted now (whole .s, including rt/lib); the two cannot be compared directly.
 
 Reproduce

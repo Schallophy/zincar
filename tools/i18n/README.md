@@ -56,5 +56,5 @@ After the text stabilises, rebuild and update the hashes quoted in
 
     bin/zincar run tools/baseline_hashes.zcr --raw -- "$PATH"
 
-Update only values described as *current*; hashes marked "at Phase 2a/2b"
+Update only values described as *current*; hashes marked "at the early optimization milestones"
 are historical records and must stay.

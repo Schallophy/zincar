@@ -2,7 +2,7 @@
 
 **No Python file in this directory may import a project module.**
 
-The reason is in `ARCHITECTURE.md` §2 M3: if tests depend on internal functions, every layer rewrite means rewriting the tests. The result is that nobody dares rewrite.
+The reason is in `ARCHITECTURE.md` §2 CLI-Only Contract Tests: if tests depend on internal functions, every layer rewrite means rewriting the tests. The result is that nobody dares rewrite.
 
 ## Running the tests
 

@@ -68,7 +68,7 @@ ok $? "malformed dump rejected without output"
 ok $? "missing -o exits 2"
 
 # --- covered positive cases -------------------------------------------------
-# These are the Phase 1 integer/pointer/array/struct/control-flow cases.
+# These are the initial integer/pointer/array/struct/control-flow cases.
 # Float cases and future unsupported features remain outside this subset.
 COVERED="array_initializers control_flow conversion_polish for_moving_bound for_preserve functions_globals int_arith loop_sequencing loop_writer loops_do memops multifile native_compound parameter_names pointers_arrays promotion_boundaries readable scalar_compound_values semantics_edges sequenced_assignments source_names source_polish strings_misc structs_enums switch_labels uint64_ops"
 
