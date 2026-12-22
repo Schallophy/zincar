@@ -1,0 +1,810 @@
+// Portable restricted seed frontend. All offsets refer to a checked
+// bootstrap_io workspace. Source, tokens and declarations have disjoint
+// ranges. This is not a second full-language parser.
+module seed0
+use seed_backend
+
+const CURSOR = 0
+const TOKEN_BASE = 8
+const TOKEN_COUNT = 16
+const RECORD_BASE = 24
+const RECORD_COUNT = 32
+const ENTRY = 40
+const HEADER = 128
+const TOKEN_BYTES = 24
+const RECORD_BYTES = 64
+
+const IDENT = 256
+const NUMBER = 257
+const UNIT_END = 258
+const SCOPE = 259
+const EQUAL = 260
+const NOT_EQUAL = 261
+const LESS_EQUAL = 262
+const GREATER_EQUAL = 263
+const AND = 264
+const OR = 265
+const LEFT_SHIFT = 266
+const RIGHT_SHIFT = 267
+
+const KW_MODULE = 111516500389741
+const KW_USE = 6648693
+const KW_PUB = 6452592
+const KW_FN = 28262
+const KW_I64 = 3421801
+const KW_MAIN = 1852399981
+
+fn read_word(at: i64) i64 {
+    if at < 0 || at > bootstrap_io::buffer_size() - 8 { return -1 }
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < 8 {
+        n = n | (bootstrap_io::buffer_at(at + i) << (i << 3))
+        i = i + 1
+    }
+    return n
+}
+
+fn set_word(at: i64, n: i64) i64 {
+    if at < 0 || at > bootstrap_io::buffer_size() - 8 { return -1 }
+    var i: i64 = 0
+    while i < 8 {
+        if bootstrap_io::buffer_set(at + i, (n >> (i << 3)) & 255) < 0 { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn at(pos: i64, end: i64) i64 {
+    if pos < HEADER || pos >= end { return -1 }
+    return bootstrap_io::buffer_at(pos)
+}
+
+pub fn read_source() i64 {
+    var pos: i64 = 0
+    while pos < HEADER {
+        if bootstrap_io::append_word(0) < 0 { return -1 }
+        pos = pos + 8
+    }
+    var byte: i64 = bootstrap_io::read_byte()
+    while byte >= 0 {
+        if bootstrap_io::append_byte(byte) < 0 { return -1 }
+        byte = bootstrap_io::read_byte()
+    }
+    if byte != -1 { return -1 }
+    return bootstrap_io::buffer_size()
+}
+
+fn is_digit(c: i64) i64 {
+    return c >= 48 && c <= 57
+}
+
+fn is_ident(c: i64) i64 {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+fn skip_space(pos: i64, end: i64) i64 {
+    var p: i64 = pos
+    while p < end {
+        let c: i64 = at(p, end)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            p = p + 1
+        } else if c == 47 && at(p + 1, end) == 47 {
+            p = p + 2
+            while p < end && at(p, end) != 10 { p = p + 1 }
+        } else {
+            return p
+        }
+    }
+    return p
+}
+
+fn token(kind: i64, pos: i64, end: i64) i64 {
+    if bootstrap_io::append_word(kind) < 0 { return -1 }
+    if bootstrap_io::append_word(pos) < 0 { return -1 }
+    if bootstrap_io::append_word(end - pos) < 0 { return -1 }
+    return set_word(TOKEN_COUNT, read_word(TOKEN_COUNT) + 1)
+}
+
+fn pair_kind(first: i64, second: i64) i64 {
+    if first == 58 && second == 58 { return SCOPE }
+    if first == 61 && second == 61 { return EQUAL }
+    if first == 33 && second == 61 { return NOT_EQUAL }
+    if first == 60 && second == 61 { return LESS_EQUAL }
+    if first == 62 && second == 61 { return GREATER_EQUAL }
+    if first == 38 && second == 38 { return AND }
+    if first == 124 && second == 124 { return OR }
+    if first == 60 && second == 60 { return LEFT_SHIFT }
+    if first == 62 && second == 62 { return RIGHT_SHIFT }
+    return -1
+}
+
+fn punct(c: i64) i64 {
+    if c == 40 || c == 41 || c == 123 || c == 125 || c == 58 || c == 59 || c == 44 { return 1 }
+    if c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 61 { return 1 }
+    if c == 33 || c == 60 || c == 62 || c == 38 || c == 124 || c == 94 || c == 126 { return 1 }
+    return 0
+}
+
+fn lex_unit(start: i64, end: i64) i64 {
+    var pos: i64 = start
+    while pos < end {
+        pos = skip_space(pos, end)
+        if pos == end { return token(UNIT_END, end, end) }
+        let c: i64 = at(pos, end)
+        var next: i64 = pos + 1
+        var kind: i64 = pair_kind(c, at(next, end))
+        if is_ident(c) {
+            kind = IDENT
+            while is_ident(at(next, end)) || is_digit(at(next, end)) { next = next + 1 }
+        } else if is_digit(c) {
+            kind = NUMBER
+            while is_digit(at(next, end)) { next = next + 1 }
+            if is_ident(at(next, end)) { return -1 }
+        } else if kind >= 0 {
+            next = next + 1
+        } else {
+            if punct(c) == 0 { return -1 }
+            kind = c
+        }
+        if token(kind, pos, next) < 0 { return -1 }
+        pos = next
+    }
+    return token(UNIT_END, end, end)
+}
+
+// Same length-framed source transport used by the shared compiler. No
+// source preprocessing, file name heuristic or unchecked fixed capacity.
+fn lex_all(end: i64) i64 {
+    if end < HEADER + 5 { return -1 }
+    if at(HEADER, end) != 90 || at(HEADER + 1, end) != 67 || at(HEADER + 2, end) != 82 { return -1 }
+    if at(HEADER + 3, end) != seed_backend::transport() || at(HEADER + 4, end) != 10 { return -1 }
+    if set_word(TOKEN_BASE, end) < 0 { return -1 }
+    var pos: i64 = HEADER + 5
+    while pos < end {
+        if is_digit(at(pos, end)) == 0 { return -1 }
+        var size: i64 = 0
+        while is_digit(at(pos, end)) {
+            let digit: i64 = at(pos, end) - 48
+            if size > 922337203685477580 || (size == 922337203685477580 && digit > 7) { return -1 }
+            size = size * 10 + digit
+            pos = pos + 1
+        }
+        if at(pos, end) != 10 || size <= 0 { return -1 }
+        pos = pos + 1
+        if size > end - pos { return -1 }
+        if lex_unit(pos, pos + size) < 0 { return -1 }
+        pos = pos + size
+    }
+    return 0
+}
+
+fn token_at(index: i64) i64 {
+    if index < 0 || index >= read_word(TOKEN_COUNT) { return -1 }
+    return read_word(TOKEN_BASE) + index * TOKEN_BYTES
+}
+
+fn kind(index: i64) i64 {
+    let off: i64 = token_at(index)
+    if off < 0 { return -1 }
+    return read_word(off)
+}
+
+// Packed spelling is only used for short fixed grammar keywords.
+// User-defined identifiers remain exact source spans.
+fn tag(index: i64) i64 {
+    let off: i64 = token_at(index)
+    if off < 0 || read_word(off) != IDENT { return -1 }
+    let pos: i64 = read_word(off + 8)
+    let len: i64 = read_word(off + 16)
+    if len <= 0 || len > 8 { return -1 }
+    var n: i64 = 0
+    var i: i64 = 0
+    while i < len {
+        n = n | (bootstrap_io::buffer_at(pos + i) << (i << 3))
+        i = i + 1
+    }
+    return n
+}
+
+fn cursor() i64 { return read_word(CURSOR) }
+
+fn take(expected: i64) i64 {
+    let i: i64 = cursor()
+    if kind(i) != expected { return -1 }
+    if set_word(CURSOR, i + 1) < 0 { return -1 }
+    return i
+}
+
+fn take_kw(expected: i64) i64 {
+    let i: i64 = cursor()
+    if tag(i) != expected { return -1 }
+    if set_word(CURSOR, i + 1) < 0 { return -1 }
+    return i
+}
+
+fn optional_semicolon() i64 {
+    if kind(cursor()) == 59 {
+        if take(59) < 0 { return -1 }
+    }
+    return 0
+}
+
+fn params() i64 {
+    var count: i64 = 0
+    if take(40) < 0 { return -1 }
+    if kind(cursor()) == 41 {
+        if take(41) < 0 { return -1 }
+        return 0
+    }
+    while 1 {
+        if take_name() < 0 || take(58) < 0 || take_kw(KW_I64) < 0 { return -1 }
+        count = count + 1
+        if kind(cursor()) == 41 {
+            if take(41) < 0 { return -1 }
+            return count
+        }
+        if take(44) < 0 { return -1 }
+    }
+    return -1
+}
+
+fn skip_body() i64 {
+    if take(123) < 0 { return -1 }
+    var depth: i64 = 1
+    while depth > 0 {
+        let i: i64 = cursor()
+        let k: i64 = kind(i)
+        if k < 0 || k == UNIT_END { return -1 }
+        if k == 123 { depth = depth + 1 }
+        if k == 125 { depth = depth - 1 }
+        if take(k) < 0 { return -1 }
+    }
+    return cursor()
+}
+
+fn register_fn(module_token: i64, name: i64, par: i64, argc: i64, body: i64, end: i64, exported: i64) i64 {
+    let record: i64 = read_word(RECORD_COUNT)
+    var existing: i64 = 0
+    while existing < record {
+        let old: i64 = record_at(existing)
+        if same_module(module_token, read_word(old)) && same_name(name, read_word(old + 8)) { return -1 }
+        existing = existing + 1
+    }
+    if bootstrap_io::append_word(module_token) < 0 { return -1 }
+    if bootstrap_io::append_word(name) < 0 { return -1 }
+    if bootstrap_io::append_word(par) < 0 { return -1 }
+    if bootstrap_io::append_word(argc) < 0 { return -1 }
+    if bootstrap_io::append_word(body) < 0 { return -1 }
+    if bootstrap_io::append_word(end) < 0 { return -1 }
+    if bootstrap_io::append_word(0) < 0 { return -1 }
+    if bootstrap_io::append_word(exported) < 0 { return -1 }
+    if set_word(RECORD_COUNT, record + 1) < 0 { return -1 }
+    if module_token == -1 && tag(name) == KW_MAIN {
+        if read_word(ENTRY) != -1 || argc != 0 { return -1 }
+        if set_word(ENTRY, record) < 0 { return -1 }
+    }
+    return 0
+}
+
+fn declaration(module_token: i64) i64 {
+    var exported: i64 = 0
+    if tag(cursor()) == KW_PUB {
+        if take_kw(KW_PUB) < 0 { return -1 }
+        exported = 1
+    }
+    if take_kw(KW_FN) < 0 { return -1 }
+    let name: i64 = take_name()
+    let par: i64 = cursor()
+    let argc: i64 = params()
+    if name < 0 || argc < 0 || take_kw(KW_I64) < 0 { return -1 }
+    let body: i64 = cursor()
+    let end: i64 = skip_body()
+    if end < 0 { return -1 }
+    return register_fn(module_token, name, par, argc, body, end, exported)
+}
+
+fn unit() i64 {
+    var module_token: i64 = -1
+    if tag(cursor()) == KW_MODULE {
+        if take_kw(KW_MODULE) < 0 { return -1 }
+        module_token = take_name()
+        if module_token < 0 || optional_semicolon() < 0 { return -1 }
+    }
+    var old: i64 = 0
+    while old < read_word(RECORD_COUNT) {
+        if same_module(module_token, read_word(record_at(old))) { return -1 }
+        old = old + 1
+    }
+    while tag(cursor()) == KW_USE {
+        if take_kw(KW_USE) < 0 || take(IDENT) < 0 || optional_semicolon() < 0 { return -1 }
+    }
+    while kind(cursor()) != UNIT_END {
+        if declaration(module_token) < 0 { return -1 }
+    }
+    if take(UNIT_END) < 0 { return -1 }
+    return 0
+}
+
+fn declarations() i64 {
+    if set_word(RECORD_BASE, bootstrap_io::buffer_size()) < 0 || set_word(ENTRY, -1) < 0 { return -1 }
+    while cursor() < read_word(TOKEN_COUNT) {
+        if unit() < 0 { return -1 }
+    }
+    if read_word(ENTRY) < 0 { return -1 }
+    return validate_imports()
+}
+
+// Body generation uses a single reusable local table sized by the input's
+// token count; no local can be registered without a corresponding token.
+const CODE_BASE = 48
+const PASS = 56
+const CURRENT = 64
+const LOCAL_BASE = 72
+const LOCAL_COUNT = 80
+const FRAME_COUNT = 88
+const RUNTIME_BASE = 96
+const NUM_ERROR = 104
+const LOCAL_BYTES = 24
+
+const KW_LET = 7628140
+const KW_VAR = 7496054
+const KW_RETURN = 121437875889522
+const KW_IF = 26217
+const KW_WHILE = 435610544247
+const KW_ELSE = 1702063205
+const KW_SELF = 1718379891
+
+fn record_at(index: i64) i64 {
+    if index < 0 || index >= read_word(RECORD_COUNT) { return -1 }
+    return read_word(RECORD_BASE) + index * RECORD_BYTES
+}
+
+fn same_name(a: i64, b: i64) i64 {
+    let aa: i64 = token_at(a)
+    let bb: i64 = token_at(b)
+    if aa < 0 || bb < 0 { return 0 }
+    let len: i64 = read_word(aa + 16)
+    if len != read_word(bb + 16) { return 0 }
+    let ap: i64 = read_word(aa + 8)
+    let bp: i64 = read_word(bb + 8)
+    var i: i64 = 0
+    while i < len {
+        if bootstrap_io::buffer_at(ap + i) != bootstrap_io::buffer_at(bp + i) { return 0 }
+        i = i + 1
+    }
+    return 1
+}
+
+fn same_module(a: i64, b: i64) i64 {
+    if a == -1 || b == -1 { return a == b }
+    return same_name(a, b)
+}
+
+fn named_target(qualifier: i64, name: i64) i64 {
+    let current: i64 = record_at(read_word(CURRENT))
+    var unit_name: i64 = qualifier
+    if qualifier == -1 || tag(qualifier) == KW_SELF { unit_name = read_word(current) }
+    if qualifier != -1 && tag(qualifier) != KW_SELF && imported_module(current, qualifier) == 0 { return -1 }
+    var n: i64 = 0
+    while n < read_word(RECORD_COUNT) {
+        let rec: i64 = record_at(n)
+        if same_module(unit_name, read_word(rec)) && same_name(name, read_word(rec + 8)) {
+            if same_module(read_word(current), unit_name) == 0 && read_word(rec + 56) != 1 { return -1 }
+            return n
+        }
+        n = n + 1
+    }
+    return -1
+}
+
+fn name_is(index: i64, len: i64, first: i64, second: i64) i64 {
+    let rec: i64 = token_at(index)
+    if rec < 0 || read_word(rec) != IDENT || read_word(rec + 16) != len { return 0 }
+    let pos: i64 = read_word(rec + 8)
+    var a: i64 = 0
+    var b: i64 = 0
+    var i: i64 = 0
+    while i < len && i < 8 {
+        a = a | (bootstrap_io::buffer_at(pos + i) << (i << 3))
+        i = i + 1
+    }
+    while i < len {
+        b = b | (bootstrap_io::buffer_at(pos + i) << ((i - 8) << 3))
+        i = i + 1
+    }
+    return a == first && b == second
+}
+
+fn io_kind(name: i64) i64 {
+    if name_is(name, 9, 8392847542427149682, 101) { return 1 }
+    if name_is(name, 10, 8746658315656327799, 25972) { return 2 }
+    if name_is(name, 10, 8031993349787972215, 25714) { return 3 }
+    if name_is(name, 11, 7088494763815497825, 6648953) { return 4 }
+    if name_is(name, 11, 8601704238611984481, 6582895) { return 5 }
+    if name_is(name, 11, 8313489216984479074, 6650473) { return 6 }
+    if name_is(name, 12, 8458427952373525606, 1919247974) { return 7 }
+    if name_is(name, 9, 7016452524301776226, 116) { return 8 }
+    if name_is(name, 10, 8313489216984479074, 29797) { return 9 }
+    if name_is(name, 11, 7021779671242337382, 6645614) { return 10 }
+    return -1
+}
+
+fn io_arity(k: i64) i64 {
+    if k == 1 || k == 6 || k == 7 { return 0 }
+    if k == 9 || k == 10 { return 2 }
+    return 1
+}
+
+fn local_at(index: i64) i64 {
+    return read_word(LOCAL_BASE) + index * LOCAL_BYTES
+}
+
+fn find_local(name: i64) i64 {
+    var i: i64 = read_word(LOCAL_COUNT) - 1
+    while i >= 0 {
+        if same_name(name, read_word(local_at(i))) { return i }
+        i = i - 1
+    }
+    return -1
+}
+
+fn add_local(name: i64, offset: i64, writable: i64) i64 {
+    let i: i64 = read_word(LOCAL_COUNT)
+    if i >= read_word(TOKEN_COUNT) || find_local(name) >= 0 { return -1 }
+    let p: i64 = local_at(i)
+    if set_word(p, name) < 0 || set_word(p + 8, offset) < 0 || set_word(p + 16, writable) < 0 { return -1 }
+    return set_word(LOCAL_COUNT, i + 1)
+}
+
+fn load_local(index: i64) i64 {
+    if index < 0 { return -1 }
+    return seed_backend::load_local(read_word(local_at(index) + 8))
+}
+fn store_local(index: i64) i64 {
+    if index < 0 { return -1 }
+    return seed_backend::store_local(read_word(local_at(index) + 8))
+}
+fn patch_branch(site: i64, dest: i64, kind: i64) i64 {
+    return seed_backend::patch_branch(read_word(CODE_BASE), site, dest, kind)
+}
+
+fn precedence(op: i64) i64 {
+    if op == OR { return 1 }
+    if op == AND { return 2 }
+    if op == 124 { return 3 }
+    if op == 94 { return 4 }
+    if op == 38 { return 5 }
+    if op == EQUAL || op == NOT_EQUAL { return 6 }
+    if op == 60 || op == 62 || op == LESS_EQUAL || op == GREATER_EQUAL { return 7 }
+    if op == LEFT_SHIFT || op == RIGHT_SHIFT { return 8 }
+    if op == 43 || op == 45 { return 9 }
+    if op == 42 { return 10 }
+    return 0
+}
+
+// Parse decimal literals as a negative accumulator to represent INT64_MIN
+// without overflowing. The error flag is separate from the value.
+fn number(index: i64, negative: i64) i64 {
+    let off: i64 = token_at(index)
+    let start: i64 = read_word(off + 8)
+    let len: i64 = read_word(off + 16)
+    var i: i64 = 0
+    var v: i64 = 0
+    let last: i64 = 7 + negative
+    while i < len {
+        let d: i64 = bootstrap_io::buffer_at(start + i) - 48
+        if v < -922337203685477580 || (v == -922337203685477580 && d > last) {
+            if set_word(NUM_ERROR, 1) < 0 { return 0 }
+            return 0
+        }
+        v = v * 10 - d
+        i = i + 1
+    }
+    if negative == 1 { return v }
+    return 0 - v
+}
+
+fn literal_token(negative: i64) i64 {
+    let i: i64 = take(NUMBER)
+    if i < 0 || set_word(NUM_ERROR, 0) < 0 { return -1 }
+    let value: i64 = number(i, negative)
+    if read_word(NUM_ERROR) != 0 { return -1 }
+    return seed_backend::literal_value(value)
+}
+
+fn call_args() i64 {
+    if take(40) < 0 { return -1 }
+    if kind(cursor()) == 41 {
+        if take(41) < 0 { return -1 }
+        return 0
+    }
+    var count: i64 = 0
+    while 1 {
+        if expression(1) < 0 || seed_backend::push() < 0 { return -1 }
+        count = count + 1
+        if kind(cursor()) == 41 {
+            if take(41) < 0 { return -1 }
+            return count
+        }
+        if take(44) < 0 { return -1 }
+    }
+    return -1
+}
+
+fn emit_call(target: i64, count: i64) i64 {
+    let rec: i64 = record_at(target)
+    if rec < 0 || count != read_word(rec + 24) { return -1 }
+    let site: i64 = seed_backend::emit_branch(1)
+    if site < 0 { return -1 }
+    if read_word(PASS) != 0 {
+        if patch_branch(site, read_word(CODE_BASE) + read_word(rec + 48), 1) < 0 { return -1 }
+    }
+    return seed_backend::discard_args(count)
+}
+
+fn emit_io_call(k: i64, count: i64) i64 {
+    if k < 0 || count != io_arity(k) { return -1 }
+    if seed_backend::io_args(count) < 0 { return -1 }
+    let site: i64 = seed_backend::emit_branch(1)
+    if site < 0 { return -1 }
+    if read_word(PASS) != 0 {
+        if patch_branch(site, read_word(CODE_BASE) + read_word(RUNTIME_BASE) + seed_backend::io_offset(k), 1) < 0 { return -1 }
+    }
+    return seed_backend::io_result()
+}
+
+fn primary() i64 {
+    let k: i64 = kind(cursor())
+    if k == NUMBER { return literal_token(0) }
+    if k == 45 {
+        if take(45) < 0 { return -1 }
+        if kind(cursor()) == NUMBER { return literal_token(1) }
+        if primary() < 0 { return -1 }
+        return seed_backend::negate()
+    }
+    if k == 40 {
+        if take(40) < 0 || expression(1) < 0 || take(41) < 0 { return -1 }
+        return 0
+    }
+    let first: i64 = take(IDENT)
+    if first < 0 { return -1 }
+    var qualifier: i64 = -1
+    var name: i64 = first
+    if kind(cursor()) == SCOPE {
+        if take(SCOPE) < 0 { return -1 }
+        qualifier = first
+        name = take(IDENT)
+        if name < 0 { return -1 }
+    }
+    if kind(cursor()) == 40 {
+        let count: i64 = call_args()
+        if count < 0 { return -1 }
+        if name_is(qualifier, 12, 7021802808247545698, 1869176688) {
+            return emit_io_call(io_kind(name), count)
+        }
+        return emit_call(named_target(qualifier, name), count)
+    }
+    if qualifier != -1 { return -1 }
+    return load_local(find_local(name))
+}
+
+fn logical(op: i64, rank: i64) i64 {
+    if seed_backend::truth() < 0 { return -1 }
+    var branch: i64 = 3
+    if op == OR { branch = 4 }
+    let site: i64 = seed_backend::emit_branch(branch)
+    if site < 0 || expression(rank + 1) < 0 || seed_backend::truth() < 0 { return -1 }
+    return patch_branch(site, bootstrap_io::buffer_size(), branch)
+}
+
+fn expression(minimum: i64) i64 {
+    if primary() < 0 { return -1 }
+    while 1 {
+        let op: i64 = kind(cursor())
+        let rank: i64 = precedence(op)
+        if rank < minimum { return 0 }
+        if take(op) < 0 { return -1 }
+        if op == AND || op == OR {
+            if logical(op, rank) < 0 { return -1 }
+        } else {
+            if seed_backend::push() < 0 || expression(rank + 1) < 0 || seed_backend::binary(op) < 0 { return -1 }
+        }
+    }
+    return -1
+}
+
+fn block() i64 {
+    if take(123) < 0 { return -1 }
+    let saved: i64 = read_word(LOCAL_COUNT)
+    var last: i64 = 0
+    while kind(cursor()) != 125 {
+        last = statement()
+        if last < 0 { return -1 }
+    }
+    if take(125) < 0 || set_word(LOCAL_COUNT, saved) < 0 { return -1 }
+    return last
+}
+
+fn local_decl(keyword: i64) i64 {
+    if take_kw(keyword) < 0 { return -1 }
+    let name: i64 = take_name()
+    if name < 0 || take(58) < 0 || take_kw(KW_I64) < 0 || take(61) < 0 { return -1 }
+    if expression(1) < 0 { return -1 }
+    let count: i64 = read_word(FRAME_COUNT) + 1
+    if set_word(FRAME_COUNT, count) < 0 { return -1 }
+    let index: i64 = read_word(LOCAL_COUNT)
+    if add_local(name, 0 - (count << 3), keyword == KW_VAR) < 0 { return -1 }
+    return store_local(index)
+}
+
+fn guarded() i64 {
+    if take_kw(KW_IF) < 0 || expression(1) < 0 { return -1 }
+    let site: i64 = seed_backend::emit_branch(3)
+    if site < 0 || block() < 0 { return -1 }
+    if tag(cursor()) != KW_ELSE { return patch_branch(site, bootstrap_io::buffer_size(), 3) }
+    let end: i64 = seed_backend::emit_branch(2)
+    if end < 0 || patch_branch(site, bootstrap_io::buffer_size(), 3) < 0 || take_kw(KW_ELSE) < 0 { return -1 }
+    if tag(cursor()) == KW_IF {
+        if guarded() < 0 { return -1 }
+    } else {
+        if block() < 0 { return -1 }
+    }
+    return patch_branch(end, bootstrap_io::buffer_size(), 2)
+}
+
+fn loop() i64 {
+    if take_kw(KW_WHILE) < 0 { return -1 }
+    let head: i64 = bootstrap_io::buffer_size()
+    if expression(1) < 0 { return -1 }
+    let exit_site: i64 = seed_backend::emit_branch(3)
+    if exit_site < 0 || block() < 0 { return -1 }
+    let back: i64 = seed_backend::emit_branch(2)
+    if back < 0 || patch_branch(back, head, 2) < 0 { return -1 }
+    return patch_branch(exit_site, bootstrap_io::buffer_size(), 3)
+}
+
+fn statement() i64 {
+    let kw: i64 = tag(cursor())
+    if kw == KW_LET || kw == KW_VAR { return local_decl(kw) }
+    if kw == KW_RETURN {
+        if take_kw(KW_RETURN) < 0 || expression(1) < 0 { return -1 }
+        if seed_backend::frame_leave() < 0 { return -1 }
+        return 1
+    }
+    if kw == KW_IF { return guarded() }
+    if kw == KW_WHILE { return loop() }
+    if kind(cursor()) == 123 { return block() }
+    if kind(cursor()) == 59 {
+        if take(59) < 0 { return -1 }
+        return 0
+    }
+    let name: i64 = take(IDENT)
+    if name < 0 || take(61) < 0 { return -1 }
+    let index: i64 = find_local(name)
+    if index < 0 || read_word(local_at(index) + 16) != 1 || expression(1) < 0 { return -1 }
+    return store_local(index)
+}
+
+fn emit_function(index: i64) i64 {
+    let rec: i64 = record_at(index)
+    let pos: i64 = bootstrap_io::buffer_size() - read_word(CODE_BASE)
+    if read_word(PASS) != 0 && read_word(rec + 48) != pos { return -1 }
+    if set_word(rec + 48, pos) < 0 || set_word(CURRENT, index) < 0 || set_word(LOCAL_COUNT, 0) < 0 || set_word(FRAME_COUNT, 0) < 0 { return -1 }
+    let argc: i64 = read_word(rec + 24)
+    var param: i64 = read_word(rec + 16) + 1
+    var i: i64 = 0
+    while i < argc {
+        if add_local(param, seed_backend::param_offset(argc, i), 0) < 0 { return -1 }
+        param = param + 4
+        i = i + 1
+    }
+    let body: i64 = read_word(rec + 32)
+    let end: i64 = read_word(rec + 40)
+    var t: i64 = body
+    var locals: i64 = 0
+    while t < end {
+        let kw: i64 = tag(t)
+        if kw == KW_LET || kw == KW_VAR { locals = locals + 1 }
+        t = t + 1
+    }
+    if seed_backend::frame_enter(locals) < 0 { return -1 }
+    if set_word(CURSOR, body) < 0 || block() != 1 || cursor() != end { return -1 }
+    return seed_backend::frame_leave()
+}
+
+fn reserve_locals() i64 {
+    if set_word(LOCAL_BASE, bootstrap_io::buffer_size()) < 0 { return -1 }
+    var i: i64 = 0
+    while i < read_word(TOKEN_COUNT) {
+        if bootstrap_io::append_word(0) < 0 || bootstrap_io::append_word(0) < 0 || bootstrap_io::append_word(0) < 0 { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn emit_pass() i64 {
+    let start: i64 = bootstrap_io::buffer_size()
+    if set_word(CODE_BASE, start) < 0 { return -1 }
+    if seed_backend::entry_init() < 0 { return -1 }
+    let entry_site: i64 = seed_backend::emit_branch(1)
+    if entry_site < 0 || seed_backend::entry_exit() < 0 { return -1 }
+    var i: i64 = 0
+    while i < read_word(RECORD_COUNT) {
+        if emit_function(i) < 0 { return -1 }
+        i = i + 1
+    }
+    let rt: i64 = bootstrap_io::buffer_size() - start
+    if read_word(PASS) != 0 && rt != read_word(RUNTIME_BASE) { return -1 }
+    if set_word(RUNTIME_BASE, rt) < 0 || seed_backend::emit_runtime() < 0 { return -1 }
+    return patch_branch(entry_site, start + read_word(record_at(read_word(ENTRY)) + 48), 1)
+}
+
+pub fn compile_input(end: i64) i64 {
+    if end < 0 || lex_all(end) < 0 || declarations() < 0 || reserve_locals() < 0 { return -1 }
+    if emit_pass() < 0 || set_word(PASS, 1) < 0 || emit_pass() < 0 { return -2 }
+    return read_word(CODE_BASE)
+}
+
+pub fn compile() i64 {
+    let end: i64 = read_source()
+    let start: i64 = compile_input(end)
+    if start < 0 { return 0 - start }
+    let size: i64 = bootstrap_io::buffer_size() - start
+    if bootstrap_io::flush_range(start, size) < 0 { return 3 }
+    return 0
+}
+// Only explicit imports can qualify a foreign module, and only public
+// declarations can cross that boundary. The restricted seed shares this
+// rule with the full scalar frontend.
+fn imported_module(record: i64, qualifier: i64) i64 {
+    var start: i64 = read_word(record + 8)
+    while start > 0 && kind(start - 1) != UNIT_END { start = start - 1 }
+    while tag(start) != KW_FN && tag(start) != KW_PUB {
+        if kind(start) == UNIT_END || kind(start) < 0 { return 0 }
+        if tag(start) == KW_USE && same_name(start + 1, qualifier) { return 1 }
+        start = start + 1
+    }
+    return 0
+}
+
+fn module_exists(name: i64) i64 {
+    var i: i64 = 0
+    while i < read_word(RECORD_COUNT) {
+        let module_token: i64 = read_word(record_at(i))
+        if module_token >= 0 && same_name(module_token, name) { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn validate_imports() i64 {
+    var i: i64 = 0
+    var header: i64 = 1
+    while i < read_word(TOKEN_COUNT) {
+        if kind(i) == UNIT_END { header = 1 }
+        if header == 1 {
+            if tag(i) == KW_FN || tag(i) == KW_PUB { header = 0 }
+            if tag(i) == KW_USE && module_exists(i + 1) == 0 { return -1 }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+fn take_name() i64 {
+    let i: i64 = cursor()
+    let key: i64 = tag(i)
+    if key == KW_MODULE || key == KW_USE || key == KW_PUB || key == KW_FN || key == KW_I64 { return -1 }
+    if key == KW_LET || key == KW_VAR || key == KW_RETURN || key == KW_IF || key == KW_WHILE || key == KW_ELSE || key == KW_SELF { return -1 }
+    return take(IDENT)
+}
+
+// A Windows seed can also package an already-emitted raw body, using
+// the same checked source buffer and the shared PE image module.
+pub fn pack_start(end: i64) i64 {
+    if end < HEADER + 5 { return -1 }
+    if at(HEADER, end) != 90 || at(HEADER + 1, end) != 67 || at(HEADER + 2, end) != 82 { return -1 }
+    if at(HEADER + 3, end) != 80 || at(HEADER + 4, end) != 10 { return -1 }
+    return HEADER + 5
+}
