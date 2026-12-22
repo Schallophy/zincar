@@ -179,11 +179,11 @@ class Routing(unittest.TestCase):
         self.route(merge, head)  # not a real ordered merge relative to base
 
     def test_install_admission_covers_source_lib_and_post_publish_cases(self):
-        # Representative compiler and library changes plus the golden,
+        # Representative compiler and library changes plus the fixture,
         # acceptance and documentation edits that accompany them.
         for path in ("compiler/backend_windows.zcr", "compiler/owned_file.zcr", "lib/stdio.zcr",
                      "examples/file-copy.zcr", "tests/owned_file.py", "tests/core_acceptance.py",
-                     "tests/golden/lex/tokens/codegen.zcr.tokens", "spec/owned-file.md"):
+                     "tests/fixtures/local-tcp.zcr", "spec/owned-file.md"):
             self.write(path, "updated/current source or downstream check")
         self.assertEqual(self.route(*self.merge(), install="receipt")[0], ALL)
 

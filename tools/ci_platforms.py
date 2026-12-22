@@ -86,8 +86,7 @@ def intel_dependency_class(path):
     if (path.startswith((b"docs/", b"spec/")) and path.endswith(b".md")
             or path.startswith((b"experiments/line-reader/", b"experiments/real-project/"))
                and path.endswith((b".md", b".zcr"))
-            or path.startswith(b"tests/fixtures/") and path.endswith((b".zcr", b".ir", b".s", b".txt", b".json"))
-            or path.startswith(b"tests/golden/") and path.endswith((b".sha256", b".tokens", b".txt"))):
+            or path.startswith(b"tests/fixtures/") and path.endswith((b".zcr", b".ir", b".s", b".txt", b".json"))):
         return "downstream"
     return None
 

@@ -688,8 +688,9 @@ the spill path, parameter landing) is still a hand-written-machine-code-level ri
 * Off by default: without `--opt` the IR/assembly is byte-identical to the old path; a change to the compiler source
   still moves its own hash (the current default arm64 three-generation hash `670eb727910c29ca…`).
 * With `--opt` on: the Phase 1a opt baseline moves; this is a **deliberate rebaseline**.
-  Record the new `--opt` three-generation hash in the same commit, add `tests/golden/opt/asm`,
-  and **do not** use `UPDATE=1` to "bless" an allocation bug.
+  Record the new `--opt` three-generation hash in the same commit, add structural/behavioral
+  `--opt` assembly checks to the tests (generated golden snapshots were later retired), and
+  **do not** silently bless an allocation bug.
 * Every order inside the allocator is written as a total-order key; do not rely on any container iteration order
   (zincar has no hash table, so it just misses this pit; the Python prototype must not use `set` iteration
   order to make decisions either).

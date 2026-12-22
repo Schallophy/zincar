@@ -4,6 +4,8 @@ After freezing the Python side in 2026-12, the "Python vs zincar byte-identical"
 longer represent the current contract. This file marks each script's **referee type**, so the next round of optimisation
 does not mix "historical comparison" with "current acceptance".
 
+> Historical note: the generated golden snapshot directories described below were later retired; current suites use structural, behavioral and inline assertions instead. The table records the migration history.
+
 Classification:
 
 | Marker | Meaning | What happens after the freeze |
@@ -13,7 +15,7 @@ Classification:
 | `TOOL` | uses `./zincarc` (the current Python implementation) as the compiler | move to the `zincar1` / seed chain; this is not an assertion type but a **toolchain migration** |
 | `DUAL` | Python and zincar implementations byte-identical | migrate: golden / old-compiler A/B |
 | `MIXED` | one script contains both DUAL and SEED/SEM/TOOL | split, migrate only the DUAL part |
-| `GOLDEN` | post-freeze expected output / hashes, updated explicitly on change | already migrated, keep |
+| `GOLDEN` | post-freeze expected output / hashes (historical; now structural/behavioral/inline assertions) | retired snapshot files; checks remain inline |
 
 ## List
 
@@ -30,7 +32,7 @@ Classification:
 | `lex.zcr` | golden tokens / golden diagnostics | `GOLDEN` | migrated; random differential disabled |
 | `parse.zcr` | golden AST / golden diagnostics | `GOLDEN` | migrated; switched to zincar-flat expansion |
 | `codegen.zcr` | golden IR / golden diagnostics | `GOLDEN` | migrated; zincar-ir round trip |
-| `asm.zcr` | `tests/golden/asm/x86_64` + interpreter/machine code | `GOLDEN` | migrated; no longer compared byte-for-byte with the Python backend |
+| `asm.zcr` | structural assembly checks + interpreter/machine code | `GOLDEN` | migrated; no longer compared byte-for-byte with the Python backend |
 | `loader.zcr` | golden expansion / golden diagnostics | `GOLDEN` | migrated |
 | `driver.zcr` | golden asm/IR/diagnostics + three-generation hash | `GOLDEN` | migrated; bootstrap and line numbers kept |
 | `zincaras.zcr` | golden ELF / diagnostics + execution | `GOLDEN` | migrated; no longer compared byte-for-byte with `asm0` |
@@ -51,23 +53,12 @@ Classification:
 
 ## Where the new referees live
 
-### golden
+### Structural, behavioral and inline assertions
 
-Suggested directory:
-
-```text
-tests/golden/
-  lex/<name>.tokens
-  parse/<name>.ast
-  codegen/<name>.ir
-  asm/<name>.<target>.cas
-  loader/<name>.flat
-  sha256sums
-```
-
-- **text** only; ELF/Mach-O record hashes in `sha256sums`, binaries are not committed.
-- `UPDATE=1 tests/<layer>.sh` updates golden explicitly; by default it only compares.
-- golden changes must show up in the diff and cannot be generated silently.
+The former generated snapshot directory was retired. Suites assert token/AST/IR
+structure, deterministic output, execution behavior, round-trips and normalized
+diagnostics inline in the test programs. Do not add whole-source token, AST, IR,
+assembly or binary hash snapshots as regression files.
 
 ### Old-compiler A/B
 

@@ -20,30 +20,25 @@ same rebaseline can be repeated after a merge brings in new Chinese text.
 ## Re-running after a merge
 
     uv run --python 3.12 python tools/i18n/apply_string_map.py
-    rg -n --pcre2 '\p{Han}' -g '!tests/golden/**' .
+    rg -n --pcre2 '\p{Han}' .
 
 The second command lists what the map did not cover. Translate the remaining
 items by hand (new Linux-only diagnostics, new comments), keeping:
 
 - control flow, exit codes, identifiers, flags, IR/syscall names and paths
   unchanged;
-- one physical line per original line where possible — the lexer/parser
-  goldens embed source line numbers;
+- one physical line per original line where possible — inline token, AST and
+  diagnostic assertions may embed source line numbers;
 - identical wording in `cc/`, `seed/` and `compiler/` for the same diagnostic.
 
-Then regenerate goldens and re-run the suite:
+Diagnostics and output expectations are inline in the test suites; there are no
+generated golden snapshot files to regenerate. Update the expected assertions in
+the affected test program when wording or positions intentionally change, then
+run the affected suites and the full strict suite:
 
-    ./bin/zincar test lex parse loader codegen selfhost driver front asm macho target --update -j 1
+    ./bin/zincar test lex parse loader codegen selfhost driver front asm macho target syscalls zincaras -j 1
     ./bin/zincar test
     ./bin/zincar test --cached
-
-Some goldens are compared without an `UPDATE` branch and must be refreshed by
-hand from the tool's actual output:
-
-- `tests/golden/front/err/inc.err`, `outer.err`
-- `tests/golden/macho/x86_64/err/unknown_target.err`
-- `tests/golden/syscalls/{open3,sixth-ir,sixth-be}.err`
-- `tests/golden/zincaras/*/err/*.err` (only on a Linux host, where that suite runs)
 
 ## Verifying a batch of edits
 

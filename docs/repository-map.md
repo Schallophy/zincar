@@ -10,7 +10,7 @@ where a change belongs and what should stay reproducible.
 | Toolchain entry points | [`bin/`](../bin/), [`tools/`](../tools/), [`ir/`](../ir/) | The user launcher selects tools; the verifier and interpreter also have live responsibilities. A file is not historical just because it is Python. |
 | Frozen verification inputs | [`seed/`](../seed/), [`cc/`](../cc/), [`asm0/`](../asm0/), [`zincarc`](../zincarc), [`bootstrap/`](../bootstrap/), [`bootstrap.lock`](../bootstrap.lock) | The old Python compiler/assembler build the frozen seed. Pinned source snapshots connect that seed to the live compiler. Do not copy live language changes back to the seed or rewrite existing anchors. |
 | Standalone historical exhibit | [`seed0/`](../seed0/) | The hand-written ELF hello demonstrates an earlier starting point. It is not a compiler bootstrap input, but its own demonstration and tests are intentional. |
-| Tests and deterministic fixtures | [`tests/`](../tests/), [`tests/fixtures/`](../tests/fixtures/), [`tests/golden/`](../tests/golden/) | These encode observable behavior and regressions. A digest can be a reproducibility check; it is not a disposable build output. |
+| Tests and deterministic fixtures | [`tests/`](../tests/), [`tests/fixtures/`](../tests/fixtures/) | These encode observable behavior and regressions through structural, behavioral and inline assertions; generated golden snapshots are intentionally not maintained. |
 | Examples and experiments | [`examples/`](../examples/), [`experiments/`](../experiments/), [`bench/`](../bench/) | Check dependencies and reproduce before retiring anything. Some files double as native acceptance fixtures or performance baselines. |
 | Optional C translation and vendored upstreams | [`translate/`](../translate/), [`vendor/`](../vendor/) | The converter uses pinned Clang LibTooling; the generated sources build with Zincar alone. See [translation](translation.md). |
 | Generated outputs | `.build/`, `.cache/zincar-tests/`, adjacent `*.mkexe` stamps | Local artifacts and receipts, not source replacements or the toolchain provenance. Keep them out of tracked changes. |
@@ -46,14 +46,13 @@ make an independent rebuild possible. If a frozen predecessor cannot
 compile the next version, design a bounded intermediate anchor rather
 than editing history or giving the seed new application-language features.
 
-## Inspect a large AST snapshot
+## Inspect a large AST dump
 
-Small or hand-authored cases keep readable expected output. Some large
-compiler ASTs store only a lowercase SHA-256 plus a trailing LF in
-[`tests/golden/parse/ast/`](../tests/golden/parse/ast/). Fixed examples and diagnostics retain exact baselines. Live compiler sources are
-expanded and parsed on every run; the suites check output structure and compare
-repeated large dumps of the same source rather than pinning a changing digest.
-A failing AST dump stays in the test scratch directory.
+Small or hand-authored cases use structural checks and inline assertions.
+Live compiler sources are expanded and parsed on every run; the suites validate
+output structure and compare repeated dumps of the same source rather than
+pinning a fixed output file. A failing AST dump stays in the test scratch
+directory.
 
 To inspect the complete output on Linux/macOS:
 
@@ -65,9 +64,10 @@ work=$(mktemp -d)
 "$work/zincar-ast" "$work/main.flat.zcr" --expanded > "$work/main.zcr.ast"
 ```
 
-Use the base and candidate checkouts for a full diff. For an intentional change
-to a fixed fixture, use `./bin/zincar test --update parse`. Frozen-source
-provenance, binary fixtures and multi-generation convergence are separate.
+Use the base and candidate checkouts for a full diff. Do not add whole-AST,
+whole-IR or token snapshot files as regression fixtures; extend structural,
+behavioral or inline checks instead. Frozen-source provenance, binary fixtures
+and multi-generation convergence are separate.
 
 ## Notes from the entrance audit
 
