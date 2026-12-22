@@ -15,7 +15,7 @@ bridge="$root/bootstrap/stages/production_bridge"
     # by two Zincar programs compiled by the freshly bootstrapped driver.
     # The production checkout contributes source files only.
     native "$driver" "$bridge/source_units.zcr" \
-        --module-source "$root/bootstrap/stages/compile0/fixtures/bootstrap_support.zcr" \
+        --module-source "$root/bootstrap/stages/production_bridge/bootstrap_support.zcr" \
         --module-source "$root/bootstrap/stages/compile1/asm_input.zcr" > "$d/source-units"
     native "$driver" "$bridge/normalize_body.zcr" > "$d/normalize-body"
     chmod 755 "$d/source-units" "$d/normalize-body"
