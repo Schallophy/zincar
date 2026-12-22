@@ -11,7 +11,11 @@ trap 'exit 1' HUP INT TERM
 native() { timeout 120s env -i PATH= "$@"; }
 check() { printf '%s  %s\n' "$2" "$1" | sha256sum -c --status; }
 frame() {
-    printf 'ZCR1\n'
+    frame_target 1 "$@"
+}
+frame_target() {
+    printf 'ZCR%s\n' "$1"
+    shift
     for src in "$@"; do
         wc -c < "$src" | tr -d ' '
         cat "$src"
@@ -62,6 +66,21 @@ replay() (
     cmp compile2 rebuilt-compiler
     native ./self-driver "$c1/source_driver.zcr" --module-source "$support" --module-source "$c1/asm_input.zcr" --module-source "$c1/compile1.zcr" > rebuilt-driver
     cmp self-driver rebuilt-driver
+    # Cross-generated scalar bodies must match between the initial source
+    # compiler and both independently self-built generations.
+    for fixture in literal scalar control; do
+        frame_target A "$c1/a64_${fixture}_fixture.zcr" > a64-set
+        native ./compile1 < a64-set > "$fixture.raw"
+        native ./compile2 < a64-set > a64-rebuilt.raw
+        cmp "$fixture.raw" a64-rebuilt.raw
+        native ./compile3 < a64-set > a64-rebuilt.raw
+        cmp "$fixture.raw" a64-rebuilt.raw
+        test -s "$fixture.raw"
+    done
+    printf 'fn main() i64 { return 4 / 2 }\n' > unsupported.zcr
+    frame_target A unsupported.zcr > a64-set
+    rc=0; native ./compile1 < a64-set > rejected-a64 || rc=$?
+    test "$rc" -ne 0 && test ! -s rejected-a64
     # Negative source acceptance and an actual executable from the self-host.
     printf '%s\n' 'fn main() { return 42 }' > invalid.zcr
     rc=0; native ./self-driver invalid.zcr > rejected || rc=$?
@@ -74,7 +93,11 @@ replay() (
 )
 replay first
 replay second
-for f in hex0 hex1 as0 as1 compile0 compile1 compile2 compile3 compile4 self-driver production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
+for f in hex0 hex1 as0 as1 compile0 compile1 compile2 compile3 compile4 self-driver literal.raw scalar.raw control.raw production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
     cmp "$work/first/$f" "$work/second/$f"
 done
+if [ -n "${ZINCAR_BOOTSTRAP_A64_OUTPUT:-}" ]; then
+    mkdir -p "$ZINCAR_BOOTSTRAP_A64_OUTPUT"
+    cp "$work/first/literal.raw" "$work/first/scalar.raw" "$work/first/control.raw" "$ZINCAR_BOOTSTRAP_A64_OUTPUT/"
+fi
 echo 'PASS: two independent cold replays, no historical source anchors'

@@ -262,6 +262,7 @@ fn positive_operand(negative: i64, op: i64) i64 {
 }
 
 fn operand(value: i64, op: i64) i64 {
+    if self::a64_mode() == 1 { return self::a64_operand(value, op) }
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if op == 0 { return self::initial(value) }
     if bootstrap_io::append_byte(184) < 0 { return -2 }
@@ -308,6 +309,7 @@ fn emit_image(start: i64) i64 {
 fn header_and_body(start: i64) i64 {
     let bytes: i64 = bootstrap_io::buffer_size() - start
     let size: i64 = bytes + 120
+    if self::a64_mode() == 1 { return self::a64_flush(start, bytes) }
     // ELF magic, class, byte order, ABI; ET_EXEC, EM_X86_64, EV_CURRENT.
     if bootstrap_io::write_word(282584257676671) < 0 { return 3 }
     if bootstrap_io::write_word(0) < 0 { return 3 }
@@ -333,6 +335,7 @@ fn header_and_body(start: i64) i64 {
 }
 
 fn exit_code() i64 {
+    if self::a64_mode() == 1 { return self::a64_darwin_exit() }
     if bootstrap_io::append_byte(184) < 0 { return -2 }
     if bootstrap_io::append_byte(60) < 0 { return -2 }
     if bootstrap_io::append_byte(0) < 0 { return -2 }
@@ -635,7 +638,8 @@ fn generate_resolved(limit: i64, entry_rec: i64, registry: i64, code: i64, first
 
 fn resolve_all(limit: i64, entry_rec: i64, registry: i64, code: i64, first_code: i64) i64 {
     let data_bytes: i64 = self::string_data_size(limit)
-    let runtime: i64 = code - first_code - 644 - data_bytes
+    let runtime_bytes: i64 = self::runtime_size()
+    let runtime: i64 = code - first_code - runtime_bytes - data_bytes
     let status: i64 = self::generate(limit, registry, code, code, runtime)
     if status != 0 { return status }
     if self::emit_runtime() < 0 { return 3 }
@@ -654,9 +658,9 @@ fn finish_named(entry_rec: i64, code: i64) i64 {
     let target: i64 = self::word_at(slot)
     let offset_slot: i64 = entry_rec + 184
     let offset: i64 = self::word_at(offset_slot)
-    let distance: i64 = target - offset - 5
     let site: i64 = code + offset
-    if self::patch_call(site, distance) < 0 { return 1 }
+    let address: i64 = code + target
+    if self::patch_call(site, address) < 0 { return 1 }
     return self::header_and_body(code)
 }
 
@@ -735,6 +739,7 @@ fn optional_semi(pos: i64, limit: i64) i64 {
 }
 
 fn call_placeholder() i64 {
+    if self::a64_mode() == 1 { return self::append_u32(2483027968) }
     if bootstrap_io::append_byte(232) < 0 { return -2 }
     if bootstrap_io::append_byte(0) < 0 { return -2 }
     if bootstrap_io::append_byte(0) < 0 { return -2 }
@@ -746,9 +751,11 @@ fn call_placeholder() i64 {
 
 
 
-fn patch_call(pos: i64, distance: i64) i64 {
+fn patch_call(pos: i64, target: i64) i64 {
+    let distance: i64 = target - pos - 5
     let at: i64 = pos + 1
     let wrapped: i64 = distance + 4294967296
+    if self::a64_mode() == 1 { return self::a64_patch_branch(pos, target, 2483027968, 0) }
     if distance > 2147483647 { return -1 }
     if distance < -2147483648 { return -1 }
     if distance < 0 { return self::set_u32(at, wrapped) }
@@ -893,6 +900,7 @@ fn record_arity(rec: i64) i64 {
 }
 
 fn frame_enter() i64 {
+    if self::a64_mode() == 1 { return self::a64_frame_enter() }
     // push rbp; mov rbp,rsp
     if bootstrap_io::append_byte(85) < 0 { return -2 }
     if bootstrap_io::append_byte(72) < 0 { return -2 }
@@ -901,6 +909,7 @@ fn frame_enter() i64 {
 }
 
 fn frame_leave() i64 {
+    if self::a64_mode() == 1 { return self::a64_frame_leave() }
     if bootstrap_io::append_byte(201) < 0 { return -2 }
     return bootstrap_io::append_byte(195)
 }
@@ -924,6 +933,7 @@ fn frame_value(index: i64, rec: i64, op: i64) i64 {
     let disp: i64 = self::times_eight(distance)
     if index < 0 { return -1 }
     if index >= argc { return -1 }
+    if self::a64_mode() == 1 { return self::a64_load_argument(index, argc, op) }
     if distance > 268435455 { return -1 }
     return self::load_frame(disp, op)
 }
@@ -942,6 +952,7 @@ fn append_u32(value: i64) i64 {
 }
 
 fn load_frame(disp: i64, op: i64) i64 {
+    if self::a64_mode() == 1 { return self::a64_load_local(disp, op) }
     // mov rax,[rbp+disp32]
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(139) < 0 { return -2 }
@@ -973,7 +984,7 @@ fn arithmetic(start: i64, limit: i64, rec: i64, visible: i64) i64 {
         pos = self::skip_trivia(end, limit)
         sep = self::source_byte(pos, limit)
         if sep != 43 && sep != 45 { return end }
-        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        if self::push_value() < 0 { return -2 }
         pos = pos + 1
         end = self::additive_rhs(pos, limit, rec, visible, sep)
     }
@@ -1067,7 +1078,7 @@ fn call_arguments(first: i64, limit: i64, rec: i64, target: i64, visible: i64) i
         if narg >= count { return -1 }
         pos = self::value_expression(pos, limit, rec, visible)
         if pos < 0 { return pos }
-        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        if self::push_value() < 0 { return -2 }
         pos = self::skip_trivia(pos, limit)
         narg = narg + 1
         sep = self::source_byte(pos, limit)
@@ -1103,13 +1114,14 @@ fn emit_named_call(rec: i64, target: i64) i64 {
     let target_slot: i64 = target + 32
     let dest: i64 = self::word_at(target_slot)
     let pos: i64 = bootstrap_io::buffer_size()
-    let distance: i64 = dest - pos + base - 5
+    let address: i64 = base + dest
     if self::call_placeholder() < 0 { return -2 }
     if base == 0 { return 0 }
-    return self::patch_call(pos, distance)
+    return self::patch_call(pos, address)
 }
 
 fn discard_args(size: i64) i64 {
+    if self::a64_mode() == 1 { return self::a64_discard_args(size) }
     // add rsp,imm32. Width is constrained by the actual instruction.
     if bootstrap_io::append_byte(72) < 0 { return 3 }
     if bootstrap_io::append_byte(129) < 0 { return 3 }
@@ -1283,9 +1295,15 @@ fn call_term(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
     return self::call_value(p1, limit, rec, op, visible, target)
 }
 
+// Backend stack-value operation: the parser never selects a register or opcode.
+fn push_value() i64 {
+    if self::a64_mode() == 1 { return self::append_u32(4162785248) }
+    return bootstrap_io::append_byte(87)
+}
+
 fn save_operand(op: i64) i64 {
     if op == 0 { return 0 }
-    return bootstrap_io::append_byte(87)
+    return self::push_value()
 }
 
 fn call_value(first: i64, limit: i64, rec: i64, op: i64, visible: i64, target: i64) i64 {
@@ -1297,6 +1315,7 @@ fn call_value(first: i64, limit: i64, rec: i64, op: i64, visible: i64, target: i
 }
 
 fn merge_call_value(op: i64) i64 {
+    if self::a64_mode() == 1 { return self::a64_binary(op) }
     // mov rax,rdi; pop rdi; add/sub rdi,rax
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(137) < 0 { return -2 }
@@ -1361,7 +1380,7 @@ fn keyword_if(pos: i64, limit: i64) i64 {
 // recursively resolving the sites avoids a fixed-size fixup array.
 fn guard_clause(first: i64, limit: i64, rec: i64) i64 {
     let after: i64 = self::compare_emit(first, limit, rec)
-    let site: i64 = bootstrap_io::buffer_size() - 6
+    let site: i64 = self::conditional_site()
     let brace: i64 = self::expect(after, limit, 123)
     if after < 0 { return after }
     if brace < 0 { return -1 }
@@ -1375,16 +1394,18 @@ fn compare_emit(first: i64, limit: i64, rec: i64) i64 {
     return self::skip_trivia(end, limit)
 }
 
-fn inverse_comparison(pos: i64, limit: i64) i64 {
+// Semantic comparison kind: equal, not equal, less-equal, greater-equal,
+// less, greater. Backend condition encodings do not escape this boundary.
+fn comparison_kind(pos: i64, limit: i64) i64 {
     let byte: i64 = self::source_byte(pos, limit)
     let next: i64 = pos + 1
     let following: i64 = self::source_byte(next, limit)
-    if byte == 61 && following == 61 { return 133 }
-    if byte == 33 && following == 61 { return 132 }
-    if byte == 60 && following == 61 { return 143 }
-    if byte == 62 && following == 61 { return 140 }
-    if byte == 60 { return 141 }
-    if byte == 62 { return 142 }
+    if byte == 61 && following == 61 { return 1 }
+    if byte == 33 && following == 61 { return 2 }
+    if byte == 60 && following == 61 { return 3 }
+    if byte == 62 && following == 61 { return 4 }
+    if byte == 60 { return 5 }
+    if byte == 62 { return 6 }
     return -1
 }
 
@@ -1428,7 +1449,7 @@ fn loop_start(first: i64, limit: i64, rec: i64) i64 {
 
 fn loop_clause(first: i64, limit: i64, rec: i64, head: i64) i64 {
     let after: i64 = self::compare_emit(first, limit, rec)
-    let site: i64 = bootstrap_io::buffer_size() - 6
+    let site: i64 = self::conditional_site()
     let brace: i64 = self::expect(after, limit, 123)
     if after < 0 { return after }
     if brace < 0 { return -1 }
@@ -1439,14 +1460,27 @@ fn loop_clause(first: i64, limit: i64, rec: i64, head: i64) i64 {
 
 
 
+// Emit the target's unconditional branch placeholder or resolved field.
+fn emit_jump_field(value: i64) i64 {
+    if self::a64_mode() == 1 { return self::append_u32(value) }
+    if bootstrap_io::append_byte(233) < 0 { return -2 }
+    return self::append_u32(value)
+}
+
+fn patch_jump(site: i64, target: i64) i64 {
+    let distance: i64 = target - site - 5
+    let field: i64 = site + 1
+    if self::a64_mode() == 1 { return self::a64_patch_branch(site, target, 335544320, 0) }
+    if distance < -2147483648 { return -1 }
+    if distance > 2147483647 { return -1 }
+    return self::patch_displacement(field, distance)
+}
+
 fn loop_back(pos: i64, head: i64) i64 {
     let site: i64 = bootstrap_io::buffer_size()
-    let distance: i64 = head - site - 5
-    let encoded: i64 = distance + 4294967296
-    if distance < -2147483648 { return -1 }
-    if distance >= 0 { return -1 }
-    if bootstrap_io::append_byte(233) < 0 { return -2 }
-    if self::append_u32(encoded) < 0 { return -2 }
+    if head > site { return -1 }
+    if self::emit_jump_field(0) < 0 { return -2 }
+    if self::patch_jump(site, head) < 0 { return -1 }
     return pos + 1
 }
 
@@ -1485,6 +1519,7 @@ fn store_local(local: i64) i64 {
     let distance: i64 = self::times_eight(slot)
     let disp: i64 = 4294967296 - distance
     if slot > 268435456 { return -1 }
+    if self::a64_mode() == 1 { return self::a64_store_local(distance) }
     // mov [rbp+disp32],rdi
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(137) < 0 { return -2 }
@@ -1495,6 +1530,7 @@ fn store_local(local: i64) i64 {
 // The native runtime keeps its checked workspace state in r13-r15,
 // which generated scalar code never uses. Initialize once at entry.
 fn runtime_init() i64 {
+    if self::a64_mode() == 1 { return 0 }
     if bootstrap_io::append_byte(69) < 0 { return -2 }
     if bootstrap_io::append_byte(49) < 0 { return -2 }
     if bootstrap_io::append_byte(237) < 0 { return -2 }
@@ -1582,11 +1618,12 @@ fn emit_runtime_call(rec: i64, kind: i64) i64 {
     let runtime: i64 = self::word_at(rslot)
     let offset: i64 = self::runtime_offset(kind)
     let site: i64 = bootstrap_io::buffer_size()
-    let distance: i64 = base + runtime + offset - site - 5
+    let address: i64 = base + runtime + offset
+    if self::a64_mode() == 1 { return -1 }
     if offset < 0 { return -1 }
     if self::call_placeholder() < 0 { return -2 }
     if base == 0 { return 0 }
-    return self::patch_call(site, distance)
+    return self::patch_call(site, address)
 }
 
 fn keyword_bootstrap_io(pos: i64, limit: i64) i64 {
@@ -1767,7 +1804,13 @@ fn runtime_kind(name: i64, end: i64) i64 {
 // excluding the predecessor-specific buf_start entry stub. The cold
 // replay reassembles that annotated instruction source and compares
 // every emitted byte. Internal relative branches remain unchanged.
+fn runtime_size() i64 {
+    if self::a64_mode() == 1 { return 0 }
+    return 644
+}
+
 fn emit_runtime() i64 {
+    if self::a64_mode() == 1 { return 0 }
     // +000: 4883ec0831c031ff
     if bootstrap_io::append_word(-58054003343457464) < 0 { return -2 }
     // +008: 4889e6ba01000000
@@ -1964,48 +2007,65 @@ fn and_value(first: i64, limit: i64, rec: i64, visible: i64) i64 {
 }
 
 fn and_rhs(first: i64, limit: i64, rec: i64, visible: i64) i64 {
-    let site: i64 = bootstrap_io::buffer_size() - 6
+    let site: i64 = self::conditional_site()
     let end: i64 = self::logical_and(first, limit, rec, visible)
     if end < 0 { return end }
-    if self::normalize_value(149) < 0 { return -2 }
+    if self::emit_truth() < 0 { return -2 }
     return self::finish_and(end, site)
 }
 
+fn conditional_site() i64 {
+    if self::a64_mode() == 1 { return self::a64_conditional_site() }
+    return bootstrap_io::buffer_size() - 6
+}
+
 fn finish_and(end: i64, site: i64) i64 {
-    let distance: i64 = bootstrap_io::buffer_size() - site - 6
-    let field: i64 = site + 2
-    if distance > 2147483647 { return -1 }
-    if self::set_u32(field, distance) < 0 { return -2 }
+    let target: i64 = bootstrap_io::buffer_size()
+    if self::patch_conditional(site, target) < 0 { return -2 }
     return end
+}
+
+fn patch_conditional(site: i64, target: i64) i64 {
+    let distance: i64 = target - site - 6
+    let field: i64 = site + 2
+    if self::a64_mode() == 1 { return self::a64_patch_conditional(site, target) }
+    if distance < 0 { return -1 }
+    if distance > 2147483647 { return -1 }
+    return self::set_u32(field, distance)
 }
 
 fn comparison_value(first: i64, limit: i64, rec: i64, visible: i64) i64 {
     let end: i64 = self::shift_expression(first, limit, rec, visible)
     let pos: i64 = self::skip_trivia(end, limit)
-    let inverse: i64 = self::inverse_comparison(pos, limit)
+    let kind: i64 = self::comparison_kind(pos, limit)
     let next: i64 = self::comparison_end(pos, limit)
     if end < 0 { return end }
-    if inverse < 0 { return end }
-    if bootstrap_io::append_byte(87) < 0 { return -2 }
-    return self::comparison_rhs(next, limit, rec, visible, inverse)
+    if kind < 0 { return end }
+    if self::push_value() < 0 { return -2 }
+    return self::comparison_rhs(next, limit, rec, visible, kind)
 }
 
-fn comparison_rhs(first: i64, limit: i64, rec: i64, visible: i64, inverse: i64) i64 {
+fn comparison_rhs(first: i64, limit: i64, rec: i64, visible: i64, kind: i64) i64 {
     let end: i64 = self::shift_expression(first, limit, rec, visible)
-    let cc: i64 = self::positive_condition(inverse)
     if end < 0 { return end }
-    if self::compare_operands() < 0 { return -2 }
-    if self::set_bool(cc) < 0 { return -2 }
+    if self::emit_comparison(kind) < 0 { return -2 }
     return end
 }
 
-fn positive_condition(inverse: i64) i64 {
-    if inverse == 132 { return 149 }
-    if inverse == 133 { return 148 }
-    if inverse == 140 { return 157 }
-    if inverse == 141 { return 156 }
-    if inverse == 142 { return 159 }
-    return 158
+fn emit_comparison(kind: i64) i64 {
+    let cc: i64 = self::comparison_condition(kind)
+    if self::a64_mode() == 1 { return self::a64_compare(kind) }
+    if self::compare_operands() < 0 { return -2 }
+    return self::set_bool(cc)
+}
+
+fn comparison_condition(kind: i64) i64 {
+    if kind == 1 { return 148 }
+    if kind == 2 { return 149 }
+    if kind == 3 { return 158 }
+    if kind == 4 { return 157 }
+    if kind == 5 { return 156 }
+    return 159
 }
 
 fn compare_operands() i64 {
@@ -2037,12 +2097,23 @@ fn test_value() i64 {
     return bootstrap_io::append_byte(255)
 }
 
+fn emit_truth() i64 {
+    if self::a64_mode() == 1 { return self::a64_truth(1) }
+    return self::normalize_value(149)
+}
+
+fn emit_not() i64 {
+    if self::a64_mode() == 1 { return self::a64_truth(0) }
+    return self::normalize_value(148)
+}
+
 fn normalize_value(cc: i64) i64 {
     if self::test_value() < 0 { return -2 }
     return self::set_bool(cc)
 }
 
 fn emit_false_jump() i64 {
+    if self::a64_mode() == 1 { return self::append_u32(3019898880) }
     if self::test_value() < 0 { return -2 }
     if bootstrap_io::append_byte(15) < 0 { return -2 }
     if bootstrap_io::append_byte(132) < 0 { return -2 }
@@ -2059,7 +2130,7 @@ fn unary_value(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
 fn unary_rhs(pos: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
     let end: i64 = self::arithmetic_term(pos, limit, rec, 0, visible)
     if end < 0 { return end }
-    if self::normalize_value(148) < 0 { return -2 }
+    if self::emit_not() < 0 { return -2 }
     return self::finish_primary(end, op)
 }
 
@@ -2101,7 +2172,7 @@ fn scan_operator(pos: i64, limit: i64) i64 {
     if byte == 37 { return pos + 1 }
     if byte == 43 { return pos + 1 }
     if byte == 45 { return pos + 1 }
-    if self::inverse_comparison(pos, limit) >= 0 { return self::comparison_end(pos, limit) }
+    if self::comparison_kind(pos, limit) >= 0 { return self::comparison_end(pos, limit) }
     return -1
 }
 
@@ -2132,7 +2203,7 @@ fn multiplicative(first: i64, limit: i64, rec: i64, visible: i64) i64 {
         pos = self::skip_trivia(end, limit)
         op = self::source_byte(pos, limit)
         if op != 42 && op != 47 && op != 37 { return end }
-        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        if self::push_value() < 0 { return -2 }
         pos = pos + 1
         pos = self::skip_trivia(pos, limit)
         end = self::multiplicative_rhs(pos, limit, rec, visible, op)
@@ -2153,6 +2224,7 @@ fn emit_multiplicative(op: i64) i64 {
 }
 
 fn emit_multiply() i64 {
+    if self::a64_mode() == 1 { return self::a64_binary(42) }
     // mov rax,rdi; pop rdi; imul rdi,rax
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(137) < 0 { return -2 }
@@ -2165,6 +2237,7 @@ fn emit_multiply() i64 {
 }
 
 fn emit_division(op: i64) i64 {
+    if self::a64_mode() == 1 { return -1 }
     // mov rcx,rdi; pop rax; cqo; idiv rcx
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(137) < 0 { return -2 }
@@ -2199,7 +2272,7 @@ fn shift_expression(first: i64, limit: i64, rec: i64, visible: i64) i64 {
         pos = self::skip_trivia(end, limit)
         op = self::shift_op(pos, limit)
         if op < 0 { return end }
-        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        if self::push_value() < 0 { return -2 }
         pos = pos + 2
         end = self::shift_rhs(pos, limit, rec, visible, op)
     }
@@ -2214,6 +2287,7 @@ fn shift_rhs(pos: i64, limit: i64, rec: i64, visible: i64, op: i64) i64 {
 }
 
 fn emit_shift(op: i64) i64 {
+    if self::a64_mode() == 1 { return self::a64_shift(op) }
     // mov rcx,rdi; pop rdi; shl/sar rdi,cl
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(137) < 0 { return -2 }
@@ -2226,12 +2300,13 @@ fn emit_shift(op: i64) i64 {
 }
 
 fn or_value(first: i64, limit: i64, rec: i64, visible: i64) i64 {
-    if self::normalize_value(149) < 0 { return -2 }
+    if self::emit_truth() < 0 { return -2 }
     if self::emit_true_jump() < 0 { return -2 }
     return self::or_rhs(first, limit, rec, visible)
 }
 
 fn emit_true_jump() i64 {
+    if self::a64_mode() == 1 { return self::append_u32(3036676096) }
     if self::test_value() < 0 { return -2 }
     if bootstrap_io::append_byte(15) < 0 { return -2 }
     if bootstrap_io::append_byte(133) < 0 { return -2 }
@@ -2239,10 +2314,10 @@ fn emit_true_jump() i64 {
 }
 
 fn or_rhs(first: i64, limit: i64, rec: i64, visible: i64) i64 {
-    let site: i64 = bootstrap_io::buffer_size() - 6
+    let site: i64 = self::conditional_site()
     let end: i64 = self::value_expression(first, limit, rec, visible)
     if end < 0 { return end }
-    if self::normalize_value(149) < 0 { return -2 }
+    if self::emit_truth() < 0 { return -2 }
     return self::finish_and(end, site)
 }
 
@@ -2856,6 +2931,7 @@ fn bundle_magic(limit: i64) i64 {
     let p3: i64 = self::expect(p2, limit, 82)
     let p4: i64 = self::expect(p3, limit, 49)
     let p5: i64 = self::expect(p4, limit, 10)
+    if self::a64_mode() == 1 { return 1 }
     if p5 == 5 { return 1 }
     return 0
 }
@@ -3007,7 +3083,7 @@ fn bitwise_chain(first: i64, limit: i64, rec: i64, visible: i64, level: i64) i64
         pos = self::skip_trivia(end, limit)
         op = self::bitop_at(pos, limit, level)
         if op < 0 { return end }
-        if bootstrap_io::append_byte(87) < 0 { return -2 }
+        if self::push_value() < 0 { return -2 }
         pos = pos + 1
         end = self::bitwise_rhs(pos, limit, rec, visible, higher, op)
     }
@@ -3022,6 +3098,7 @@ fn bitwise_rhs(pos: i64, limit: i64, rec: i64, visible: i64, level: i64, op: i64
 }
 
 fn emit_bitop(op: i64) i64 {
+    if self::a64_mode() == 1 { return self::a64_binary(op) }
     // mov rax,rdi; pop rdi; or/xor/and rdi,rax
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(137) < 0 { return -2 }
@@ -3059,6 +3136,7 @@ fn prefix_negate(first: i64, limit: i64, rec: i64, op: i64, visible: i64) i64 {
 fn prefix_operand(pos: i64, limit: i64, rec: i64, op: i64, visible: i64, modrm: i64) i64 {
     let end: i64 = self::arithmetic_term(pos, limit, rec, 0, visible)
     if end < 0 { return end }
+    if self::a64_mode() == 1 { return self::a64_prefix(end, op, modrm) }
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(247) < 0 { return -2 }
     if bootstrap_io::append_byte(modrm) < 0 { return -2 }
@@ -3405,6 +3483,7 @@ fn frame_reserve(rec: i64) i64 {
     let size: i64 = self::word_at(slot)
     if size < 0 { return -1 }
     if size == 0 { return 0 }
+    if self::a64_mode() == 1 { return self::a64_reserve_frame(size) }
     // sub rsp,imm32
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(129) < 0 { return -2 }
@@ -3471,19 +3550,16 @@ fn if_body(brace: i64, limit: i64, rec: i64, site: i64) i64 {
 
 fn else_body(first: i64, limit: i64, rec: i64, site: i64) i64 {
     let jump: i64 = bootstrap_io::buffer_size()
-    if bootstrap_io::append_byte(233) < 0 { return -2 }
-    if self::append_u32(0) < 0 { return -2 }
+    if self::emit_jump_field(0) < 0 { return -2 }
     if self::finish_and(first, site) < 0 { return -1 }
     return self::else_tail(first, limit, rec, jump)
 }
 
 fn else_tail(first: i64, limit: i64, rec: i64, jump: i64) i64 {
     let end: i64 = self::else_next(first, limit, rec)
-    let distance: i64 = bootstrap_io::buffer_size() - jump - 5
-    let field: i64 = jump + 1
+    let target: i64 = bootstrap_io::buffer_size()
     if end < 0 { return end }
-    if distance > 2147483647 { return -1 }
-    if self::set_u32(field, distance) < 0 { return -2 }
+    if self::patch_jump(jump, target) < 0 { return -2 }
     return end
 }
 
@@ -3544,8 +3620,7 @@ fn break_loop(first: i64, limit: i64, rec: i64) i64 {
 fn link_break(end: i64, site: i64, previous: i64, slot: i64) i64 {
     let link: i64 = self::break_link(site, previous)
     if link > 2147483647 { return -1 }
-    if bootstrap_io::append_byte(233) < 0 { return -2 }
-    if self::append_u32(link) < 0 { return -2 }
+    if self::emit_jump_field(link) < 0 { return -2 }
     if self::set_offset(slot, site) < 0 { return -2 }
     return end
 }
@@ -3564,21 +3639,17 @@ fn read_link(site: i64) i64 {
     let y0: i64 = self::times_256(x)
     let y: i64 = y0 + m1
     let z: i64 = self::times_256(y)
+    if self::a64_mode() == 1 { return self::a64_read_link(site) }
     return z + lo
 }
 
 fn patch_breaks(chain: i64, target: i64) i64 {
     var site: i64 = chain
     var link: i64 = 0
-    var distance: i64 = 0
-    var field: i64 = 0
     while site > 0 {
         link = self::read_link(site)
-        distance = target - site - 5
-        field = site + 1
-        if distance < 0 { return -1 }
-        if distance > 2147483647 { return -1 }
-        if self::set_u32(field, distance) < 0 { return -2 }
+        if target < site { return -1 }
+        if self::patch_jump(site, target) < 0 { return -2 }
         if link == 0 { return 0 }
         site = site - link
     }
@@ -3647,6 +3718,7 @@ fn raw_arity(kind: i64) i64 {
 
 fn finish_raw_emit(pos: i64, target: i64, count: i64) i64 {
     let kind: i64 = 0 - target - 100
+    if self::a64_mode() == 1 { return -1 }
     if self::raw_args(count) < 0 { return -2 }
     if self::emit_raw(kind) < 0 { return -2 }
     return pos + 1
@@ -3947,6 +4019,7 @@ fn alloc_term(site: i64, first: i64, limit: i64, rec: i64, op: i64) i64 {
 }
 
 fn emit_alloc_address(disp: i64) i64 {
+    if self::a64_mode() == 1 { return -1 }
     // lea rdi,[rbp+disp32]; add rdi,15; and rdi,-16
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(141) < 0 { return -2 }
@@ -4500,6 +4573,7 @@ fn emit_string_address(rec: i64, entry: i64) i64 {
     let site: i64 = bootstrap_io::buffer_size()
     let distance: i64 = base + runtime + 644 + offset - site - 7
     let field: i64 = site + 3
+    if self::a64_mode() == 1 { return -1 }
     // lea rdi,[rip+disp32]
     if bootstrap_io::append_byte(72) < 0 { return -2 }
     if bootstrap_io::append_byte(141) < 0 { return -2 }
@@ -4524,6 +4598,7 @@ fn patch_displacement(field: i64, distance: i64) i64 {
 fn entry_arity_ok(rec: i64) i64 {
     let count: i64 = self::record_arity(rec)
     if count == 0 { return 1 }
+    if self::a64_mode() == 1 { return 0 }
     if self::unsafe_function_flag(rec) == 0 { return 0 }
     if count >= 1 && count <= 2 { return 1 }
     return 0
@@ -4551,7 +4626,7 @@ fn entry_arguments(count: i64) i64 {
     if bootstrap_io::append_byte(137) < 0 { return -2 }
     if bootstrap_io::append_byte(228) < 0 { return -2 }
     if self::entry_heap() < 0 { return -2 }
-    if bootstrap_io::append_byte(87) < 0 { return -2 }
+    if self::push_value() < 0 { return -2 }
     if count == 1 { return 0 }
     // push r12
     if bootstrap_io::append_byte(65) < 0 { return -2 }
@@ -4602,4 +4677,286 @@ fn keyword_continue(pos: i64, limit: i64) i64 {
 fn break_link(site: i64, previous: i64) i64 {
     if previous == 0 { return 0 }
     return site - previous
+}
+
+// The same scalar parser accepts the ZCRA transport for Darwin arm64
+// output. The transport header is outside the source units. The first
+// predecessor understands only this single module, so backend primitives
+// stay in it until multi-module seed loading is available.
+fn a64_mode() i64 {
+    if bootstrap_io::buffer_at(0) != 90 { return 0 }
+    if bootstrap_io::buffer_at(1) != 67 { return 0 }
+    if bootstrap_io::buffer_at(2) != 82 { return 0 }
+    if bootstrap_io::buffer_at(3) != 65 { return 0 }
+    if bootstrap_io::buffer_at(4) != 10 { return 0 }
+    return 1
+}
+
+// Unsigned quotient by a positive divisor, without requiring the
+// predecessor's emitter to implement division. Each chunk doubles
+// only while it still fits in the remaining nonnegative dividend.
+fn a64_chunk(rest: i64, chunk: i64) i64 {
+    let bound: i64 = rest - chunk
+    let next: i64 = chunk + chunk
+    if chunk > bound { return chunk }
+    return self::a64_chunk(rest, next)
+}
+
+fn a64_weight(rest: i64, chunk: i64, weight: i64) i64 {
+    let bound: i64 = rest - chunk
+    let next: i64 = chunk + chunk
+    let more: i64 = weight + weight
+    if chunk > bound { return weight }
+    return self::a64_weight(rest, next, more)
+}
+
+fn a64_quotient(value: i64, divisor: i64) i64 {
+    var rest: i64 = value
+    var count: i64 = 0
+    var chunk: i64 = divisor
+    var weight: i64 = 1
+    while rest >= divisor {
+        chunk = self::a64_chunk(rest, divisor)
+        weight = self::a64_weight(rest, divisor, 1)
+        rest = rest - chunk
+        count = count + weight
+    }
+    return count
+}
+
+fn a64_remainder(value: i64, divisor: i64) i64 {
+    var rest: i64 = value
+    var chunk: i64 = divisor
+    while rest >= divisor {
+        chunk = self::a64_chunk(rest, divisor)
+        rest = rest - chunk
+    }
+    return rest
+}
+
+fn a64_times32(value: i64) i64 {
+    let a: i64 = self::times_eight(value)
+    let b: i64 = a + a
+    return b + b
+}
+
+fn a64_literal(value: i64, reg: i64) i64 {
+    let shifted: i64 = value + 9223372036854775807 + 1
+    if value < 0 { return self::a64_literal_parts(shifted, reg, 32768) }
+    return self::a64_literal_parts(value, reg, 0)
+}
+
+fn a64_literal_parts(value: i64, reg: i64, sign: i64) i64 {
+    let h3: i64 = self::a64_quotient(value, 281474976710656)
+    let r3: i64 = self::a64_remainder(value, 281474976710656)
+    let h2: i64 = self::a64_quotient(r3, 4294967296)
+    let r2: i64 = self::a64_remainder(r3, 4294967296)
+    let h1: i64 = self::a64_quotient(r2, 65536)
+    let h0: i64 = self::a64_remainder(r2, 65536)
+    let hi: i64 = h3 + sign
+    let w0: i64 = 3531603968 + self::a64_times32(h0) + reg
+    let w1: i64 = 4070572032 + self::a64_times32(h1) + reg
+    let w2: i64 = 4072669184 + self::a64_times32(h2) + reg
+    let w3: i64 = 4074766336 + self::a64_times32(hi) + reg
+    if self::append_u32(w0) < 0 { return -2 }
+    if self::append_u32(w1) < 0 { return -2 }
+    if self::append_u32(w2) < 0 { return -2 }
+    return self::append_u32(w3)
+}
+
+fn a64_operand(value: i64, op: i64) i64 {
+    if self::save_operand(op) < 0 { return -2 }
+    if self::a64_literal(value, 0) < 0 { return -2 }
+    if op == 0 { return 0 }
+    return self::a64_binary(op)
+}
+
+fn a64_binary(op: i64) i64 {
+    if self::append_u32(4165011425) < 0 { return -2 } // ldr x1,[sp],#16
+    if op == 43 { return self::append_u32(2332033056) }
+    if op == 45 { return self::append_u32(3405774880) }
+    if op == 42 { return self::append_u32(2600500256) }
+    if op == 38 { return self::append_u32(2315255840) }
+    if op == 124 { return self::append_u32(2852126752) }
+    if op == 94 { return self::append_u32(3388997664) }
+    return -1
+}
+
+fn a64_shift(op: i64) i64 {
+    if self::append_u32(4165011425) < 0 { return -2 }
+    if op == 60 { return self::append_u32(2596282400) }
+    return self::append_u32(2596284448)
+}
+
+fn a64_prefix(end: i64, op: i64, modrm: i64) i64 {
+    if modrm == 215 { return self::a64_prefix_finish(end, op, 2854224864) }
+    return self::a64_prefix_finish(end, op, 3405775840)
+}
+
+fn a64_prefix_finish(end: i64, op: i64, word: i64) i64 {
+    if self::append_u32(word) < 0 { return -2 }
+    return self::finish_primary(end, op)
+}
+
+fn a64_compare(kind: i64) i64 {
+    if self::append_u32(4165011425) < 0 { return -2 }
+    if self::append_u32(3942645823) < 0 { return -2 } // cmp x1,x0
+    return self::a64_set_bool(kind)
+}
+
+fn a64_set_bool(kind: i64) i64 {
+    // CSET selects the inverse condition in CSINC.
+    if kind == 1 { return self::append_u32(2594117600) }
+    if kind == 2 { return self::append_u32(2594113504) }
+    if kind == 3 { return self::append_u32(2594162656) }
+    if kind == 4 { return self::append_u32(2594158560) }
+    if kind == 5 { return self::append_u32(2594154464) }
+    if kind == 6 { return self::append_u32(2594166752) }
+    return -1
+}
+
+fn a64_truth(nonzero: i64) i64 {
+    if self::append_u32(4043309087) < 0 { return -2 } // cmp x0,#0
+    if nonzero == 1 { return self::a64_set_bool(2) }
+    return self::a64_set_bool(1)
+}
+
+fn a64_frame_enter() i64 {
+    if self::append_u32(2847898621) < 0 { return -2 }
+    return self::append_u32(2432697341)
+}
+
+fn a64_frame_leave() i64 {
+    if self::append_u32(2432697279) < 0 { return -2 }
+    if self::append_u32(2831252477) < 0 { return -2 }
+    return self::append_u32(3596551104)
+}
+
+fn a64_frame_address(offset: i64) i64 {
+    if self::a64_literal(offset, 9) < 0 { return -2 }
+    return self::append_u32(2332623785) // add x9,x29,x9
+}
+
+fn a64_load_offset(offset: i64, op: i64) i64 {
+    if self::save_operand(op) < 0 { return -2 }
+    if self::a64_frame_address(offset) < 0 { return -2 }
+    if self::append_u32(4181721376) < 0 { return -2 }
+    if op == 0 { return 0 }
+    return self::a64_binary(op)
+}
+
+fn a64_load_argument(index: i64, argc: i64, op: i64) i64 {
+    let slots: i64 = argc - index
+    let bytes: i64 = self::times_sixteen(slots)
+    return self::a64_load_offset(bytes, op)
+}
+
+fn a64_load_local(wrapped: i64, op: i64) i64 {
+    let offset: i64 = wrapped - 4294967296
+    return self::a64_load_offset(offset, op)
+}
+
+fn a64_store_local(distance: i64) i64 {
+    let offset: i64 = 0 - distance
+    if self::a64_frame_address(offset) < 0 { return -2 }
+    return self::append_u32(4177527072) // str x0,[x9]
+}
+
+fn a64_reserve_frame(size: i64) i64 {
+    let rounded: i64 = size + 15
+    let rem: i64 = self::a64_remainder(rounded, 16)
+    let aligned: i64 = rounded - rem
+    if self::a64_literal(aligned, 9) < 0 { return -2 }
+    return self::append_u32(3408487423)
+}
+
+fn a64_discard_args(size: i64) i64 {
+    let aligned: i64 = size + size
+    if self::a64_literal(aligned, 9) < 0 { return 3 }
+    if self::append_u32(2334745599) < 0 { return 3 }
+    return 0
+}
+
+fn a64_conditional_site() i64 {
+    let end: i64 = bootstrap_io::buffer_size()
+    return end - 4
+}
+
+fn a64_patch_conditional(site: i64, target: i64) i64 {
+    let last: i64 = site + 3
+    let opcode: i64 = bootstrap_io::buffer_at(last)
+    if opcode == 180 { return self::a64_patch_branch(site, target, 3019898880, 1) }
+    if opcode == 181 { return self::a64_patch_branch(site, target, 3036676096, 1) }
+    return -1
+}
+
+fn a64_patch_branch(site: i64, target: i64, base: i64, conditional: i64) i64 {
+    let delta: i64 = target - site
+    let magnitude: i64 = 0 - delta
+    if delta < 0 { return self::a64_patch_distance(site, magnitude, base, conditional, 1) }
+    return self::a64_patch_distance(site, delta, base, conditional, 0)
+}
+
+fn a64_patch_distance(site: i64, distance: i64, base: i64, conditional: i64, negative: i64) i64 {
+    let remainder: i64 = self::a64_remainder(distance, 4)
+    let words: i64 = self::a64_quotient(distance, 4)
+    if remainder != 0 { return -1 }
+    if conditional == 1 { return self::a64_patch_conditional_words(site, words, base, negative) }
+    return self::a64_patch_unconditional_words(site, words, base, negative)
+}
+
+fn a64_patch_conditional_words(site: i64, words: i64, base: i64, negative: i64) i64 {
+    let flipped: i64 = 524288 - words
+    if negative == 1 { return self::a64_patch_signed(site, words, flipped, base, 262144) }
+    if words >= 262144 { return -1 }
+    return self::a64_patch_conditional_field(site, words, base)
+}
+
+fn a64_patch_signed(site: i64, words: i64, flipped: i64, base: i64, limit: i64) i64 {
+    if words > limit { return -1 }
+    return self::a64_patch_conditional_field(site, flipped, base)
+}
+
+fn a64_patch_conditional_field(site: i64, field: i64, base: i64) i64 {
+    let bits: i64 = self::a64_times32(field)
+    let word: i64 = base + bits
+    return self::set_u32(site, word)
+}
+
+fn a64_patch_unconditional_words(site: i64, words: i64, base: i64, negative: i64) i64 {
+    let flipped: i64 = base + 67108864 - words
+    let positive: i64 = base + words
+    if negative == 1 { return self::a64_patch_negative(site, words, flipped) }
+    if words >= 33554432 { return -1 }
+    return self::set_u32(site, positive)
+}
+
+fn a64_patch_negative(site: i64, words: i64, field: i64) i64 {
+    if words > 33554432 { return -1 }
+    return self::set_u32(site, field)
+}
+
+fn a64_read_link(site: i64) i64 {
+    let p1: i64 = site + 1
+    let p2: i64 = site + 2
+    let p3: i64 = site + 3
+    let lo: i64 = bootstrap_io::buffer_at(site)
+    let m1: i64 = bootstrap_io::buffer_at(p1)
+    let m2: i64 = bootstrap_io::buffer_at(p2)
+    let hi: i64 = bootstrap_io::buffer_at(p3)
+    let t0: i64 = self::times_256(hi) + m2
+    let t1: i64 = self::times_256(t0) + m1
+    return self::times_256(t1) + lo
+}
+
+// Darwin belongs to the image/entry layer, not the instruction emitter.
+// The caller packages this raw body with image0 and signs normally.
+fn a64_darwin_exit() i64 {
+    if self::append_u32(3531604016) < 0 { return -2 }
+    return self::append_u32(3556773889)
+}
+
+fn a64_flush(start: i64, bytes: i64) i64 {
+    if bootstrap_io::flush_range(start, bytes) < 0 { return 3 }
+    return 0
 }
