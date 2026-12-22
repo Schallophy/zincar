@@ -13,6 +13,10 @@ on:
         description: Compare native source tools with the independently verified historical pair
         type: boolean
         default: false
+      checkout_native:
+        description: Verify the checkout launcher without historical seed sources or anchors
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -80,6 +84,11 @@ jobs:
         env:
           PYTHON: python
         run: sh bootstrap/native/tests/compare_legacy_pair.sh
+      - &checkout_native
+        name: Verify native checkout development tools (migration only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.checkout_native }}
+        shell: bash
+        run: sh bootstrap/native/tests/checkout_native.sh
   native-macos-intel:
     name: Auditable production root / macOS x86-64
     needs: native-linux
@@ -99,6 +108,7 @@ jobs:
         run: sh bootstrap/native/tests/bootstrap_native_entry.sh
       - *legacy_setup
       - *legacy_compare
+      - *checkout_native
   native-macos-cross:
     name: Auditable production root / macOS arm64
     needs: native-linux
@@ -122,6 +132,7 @@ jobs:
         run: sh bootstrap/native/tests/package_from_source.sh
       - *legacy_setup
       - *legacy_compare
+      - *checkout_native
   native-windows-image:
     name: Auditable production root / Windows x64
     needs: native-linux
