@@ -306,8 +306,8 @@ bin/zincar test windows
 sh tools/prepare-windows.sh ../zincar-kit
 ```
 
-The bootstrap rebuilds the frozen compiler and assembler from source, follows
-`bootstrap.lock` in order, then builds the current tools. The kit uses the normal
+The bootstrap reconstructs the current compiler and assembler from the
+native source root on the supported POSIX host. The kit uses the normal
 `bin/zincar build --target=windows-x86_64` path, checks every PE with a disposable host-native Zincar checker, and carries the
 current sources alongside the Windows executables. To check an individual
 artifact with an installed launcher, use
