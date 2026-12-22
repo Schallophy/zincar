@@ -51,6 +51,8 @@ Classification:
 | `global.zcr` | top-level `var` reads/writes/across functions/static initial values; the writable section is split only with globals, checked on x86/ELF too | `SEM` | globals + writable data section; without globals the old layout is byte-identical |
 | `dce.zcr` | reachability from main along Call; --opt removes unreachable functions, --no-dce keeps them | `SEM` | function-level dead code elimination; callees left after inlining are removed too |
 
+| `bootstrap_native_entry.sh` | isolated source-only native bootstrap, verified manifests and executed sample | `SEM` | keep; dedicated four-host bootstrap audit (Windows companion: `bootstrap_native_entry.ps1`) |
+
 ## Where the new referees live
 
 ### Structural, behavioral and inline assertions
