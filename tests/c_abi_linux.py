@@ -551,18 +551,22 @@ def gui_gpu_backend(work, emit_only):
                  b".globl zc_on_cursor", b".globl zc_on_framebuffer_size",
                  b".extern glfwCreateWindow", b".extern glfwSetCursorPosCallback",
                  b".extern glDrawArraysInstanced", b".extern glBufferSubData",
-                 b".extern glTexImage2D", b".extern zc_gl_shader_source",
-                 b".extern zc_host_push_key", b".extern zc_host_next_event",
-                 b".extern getenv"):
+                 b".extern glTexImage2D", b".extern glReadPixels",
+                 b".extern glVertexAttribDivisor",
+                 b".extern glfwSetWindowSize", b".extern zc_gl_shader_source",
+                 b".extern zc_host_push_key", b".extern zc_host_push_move_px",
+                 b".extern zc_host_next_event", b".extern getenv"):
         assert want in native, want
     assert b".extern glShaderSource" not in native, "shader pointer-to-pointer stays in the shim"
     llvm = run(work, [*args, "--backend=llvm"])
     for want in (b'@"hosted_entry"', b'@"zc_on_key"', b'@"zc_on_close"',
                  b'@"glfwCreateWindow"', b'@"glfwSetKeyCallback"',
                  b'@"glDrawArraysInstanced"', b'@"glBufferSubData"',
-                 b'@"glTexImage2D"', b'@"zc_gl_shader_source"',
-                 b'@"zc_host_push_button"', b'@"zc_host_next_event"',
-                 b'@"getenv"'):
+                 b'@"glTexImage2D"', b'@"glReadPixels"',
+                 b'@"glVertexAttribDivisor"', b'@"glfwSetWindowSize"',
+                 b'@"zc_gl_shader_source"',
+                 b'@"zc_host_push_button"', b'@"zc_host_push_move_px"',
+                 b'@"zc_host_next_event"', b'@"getenv"'):
         assert want in llvm, want
     if emit_only:
         print("GUI GPU GLFW/OpenGL FFI emission: PASS")

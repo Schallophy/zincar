@@ -7,13 +7,17 @@ backend-neutral, checked-safe GPU instance encoder (`gui_gpu.zcr`, 48-byte
 instances, scissor-aware batches, a 128x48 R8 glyph atlas and damage handling)
 plus an **optional Linux GLFW + OpenGL 3.3 prototype** (`gui_gl_app.zcr` with a
 small C shim). The Linux prototype is compile-tested with the native and LLVM
-C ABI backends and executed against a deterministic host stub in CI; a real
-window/GPU smoke is optional and gated on installed GLFW/OpenGL libraries and
-a display. **macOS's final path is native Cocoa/AppKit + CAMetalLayer/Metal,
-not GLFW/OpenGL**; that host boundary is documented below but is not
-implemented or executed in this change. Windows, WebGPU/wasm and the **50 MB
-GPU RSS target are not implemented or measured**; no GPU memory-budget claim
-is made.
+C ABI backends and executed against a deterministic host stub in CI. On Linux
+with GLFW/OpenGL and a display (or `xvfb-run`), `run_gl_linux.sh` also runs a
+real GLFW/OpenGL 3.3 rendered-output and interaction validation plus a bounded
+3-frame present smoke; this optional local check has been verified under
+Xvfb + Mesa llvmpipe (software rendering) and prints `SKIP` where the
+libraries or display are unavailable, so it is never a CI requirement.
+**macOS's final path is native Cocoa/AppKit + CAMetalLayer/Metal, not
+GLFW/OpenGL**; that host boundary is documented below but is not implemented
+or executed. Windows, WebGPU/wasm, hardware-GPU Linux RSS and the **50 MB GPU
+RSS target remain unimplemented or unverified**; the software-Mesa/Xvfb RSS
+baseline is recorded below and is not a GPU memory-budget claim.
 
 ## Files
 
@@ -26,9 +30,9 @@ is made.
 | `gui_gpu.zcr` | Checked-safe backend-neutral GPU encoder: draw-list to batches/instances, clip/offset/layer scissor and alpha, glyph atlas, damage flags and bounded capacities. |
 | `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance; covers core, software renderer and GPU encoder. |
 | `demo.zcr` | Runnable frame-stepping example with deterministic log, checksum and optional binary PPM output. |
-| `gui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, shaders, pipeline, uploads, draw loop and `hosted_entry` in pure Zincar. |
-| `gui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers plus a fixed input event queue; no UI or renderer logic. |
-| `run_gl_linux.sh` | Optional gated Linux GL host smoke; prints `SKIP` when libraries or a display are missing. |
+| `gui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, shaders, pipeline, uploads, draw loop, `glReadPixels` validation (with inline pixel/region checks and synthetic events) and `hosted_entry` in pure Zincar. |
+| `gui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers, a fixed input event queue and two integer validation push helpers; no UI or renderer logic. |
+| `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
 | `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (441 items). |
 | `tests/gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
 | `../../tests/fixtures/c-abi/gui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, uploads, draws and callback bridge without a GPU. |
@@ -310,6 +314,8 @@ Run the suites with:
 ./bin/zincar test gpu --strict --trust   # 110 GPU encoder items
 python3 -I -B tests/c_abi_linux.py       # C ABI suite; also emits, links and
                                          # host-stub-executes the Linux GL app
+sh experiments/gui/run_gl_linux.sh       # optional real GL check under
+                                         # display/xvfb-run; SKIP if unavailable
 ```
 
 ## Memory budget and the 50 MB target
@@ -334,14 +340,44 @@ The Linux GL prototype fixes all storage at startup in `hosted_entry`:
 | GL context words (`[32]i64`) | 256 bytes |
 | GPU instance VBO capacity | 98,304 bytes |
 | Glyph texture | 6,144 bytes |
+| Validation readback strip (`[8 * 640 * 4]u8`, only with `ZC_GUI_VALIDATE=1`) | 20,480 bytes on stack |
 
 That is about 146 KB of explicit CPU state plus ~104 KB of GPU resources before
 the platform/GL/driver baseline; no hidden per-frame allocations occur. The
 host-stub executable (pure-Zincar app + C shim + test stub, **not a GPU or
 window system**) measured **2,076 KB maximum RSS** locally with
-`/usr/bin/time -v`. The **50 MB RSS target for a real native GPU application is
-not claimed as achieved**: the real Linux GL path has not been run with
-GLFW/OpenGL/display here, and the macOS Metal path is not implemented yet.
+`/usr/bin/time -v`.
+
+**Real Linux GL baseline (software Mesa llvmpipe under Xvfb, local
+observation, not CI):** measured on Ubuntu 26.04.1 LTS, Linux
+7.0.0-48-generic x86_64, Intel Xeon E5-2650L v4 (4 vCPU), Xvfb
+2:21.1.22-1ubuntu1.3, Mesa 26.2.4-1ubuntu1~26.04.1 `llvmpipe` (LLVM 22.1.2,
+256 bits; requested OpenGL 3.3 core, driver reports 4.6 core), GLFW 3.4-4,
+with `/usr/bin/time -v` run inside `xvfb-run -a`:
+
+| Binary (`--safe`, native x86-64) | Mode | Maximum RSS (`time -v`) |
+| --- | --- | --- |
+| default | `ZC_GUI_VALIDATE=1` | 108,028 KB (~105.5 MiB) |
+| default | `ZC_GUI_SMOKE_FRAMES=3` | 107,656 KB (~105.1 MiB) |
+| `--opt` | `ZC_GUI_VALIDATE=1` | 107,680 KB (~105.2 MiB) |
+| `--opt` | `ZC_GUI_SMOKE_FRAMES=3` | 107,440 KB (~104.9 MiB) |
+
+Example command (binaries built with the documented `emit-c-abi` + `cc`
+recipe into a temp directory):
+
+```sh
+xvfb-run -a /usr/bin/time -v env ZC_GUI_VALIDATE=1 ./gui_gl_opt
+xvfb-run -a /usr/bin/time -v env ZC_GUI_SMOKE_FRAMES=3 ./gui_gl_opt
+```
+
+The Xvfb server process is separate and is not included in these per-client
+values; the ~105 MiB is dominated by the software Mesa/llvmpipe/GLX/GLFW stack
+(shader JIT, driver allocations and shared libraries), not the ~146 KB of
+explicit application buffers. The **50 MB RSS target for a real native GPU
+application is not claimed as achieved** by this software-rendering baseline:
+hardware-GPU Linux drivers, macOS Metal and Windows/WGPU remain unverified or
+unimplemented. Only a measurement on the target native backend can close the
+50 MB budget item.
 
 The plan to stay inside the budget once real backends run:
 
@@ -505,27 +541,76 @@ cc -std=c11 -c experiments/gui/gui_host_shim.c -o /tmp/gui_shim.o
 cc -std=c11 -no-pie /tmp/gui_gl.s /tmp/gui_shim.o \
     -lglfw -lGL -lpthread -ldl -lm -o /tmp/gui_gl
 /tmp/gui_gl                              # interactive: close the window
+ZC_GUI_VALIDATE=1 timeout 20 /tmp/gui_gl # rendered-output + interaction checks
 ZC_GUI_SMOKE_FRAMES=3 /tmp/gui_gl        # bounded startup/present smoke
-experiments/gui/run_gl_linux.sh          # optional gated check; SKIP if no deps/display
+sh experiments/gui/run_gl_linux.sh       # optional gated check; SKIP if no deps/display
 ```
+
+Without a display but with `xvfb-run`, wrap the two checks as
+`xvfb-run -a timeout 20 env ZC_GUI_VALIDATE=1 /tmp/gui_gl` and
+`xvfb-run -a timeout 20 env ZC_GUI_SMOKE_FRAMES=3 /tmp/gui_gl`.
+`run_gl_linux.sh` does exactly this gating and runs both checks.
 
 For the LLVM backend, emit a library translation unit (no `--c-entry`), compile
 with `clang -O2 -c`, and link it with a tiny C host that forwards `main` to
 `int32_t hosted_entry(void)` plus the shim and GL libraries.
 
-**What is actually executed in this change:** `tests/c_abi_linux.py` emits the
-app for native (`--c-entry`) and LLVM, checks required symbols and absence of
-direct `glShaderSource` in Zincar, assembles/compiles objects, and links/runs
-both against `tests/fixtures/c-abi/gui_gl_stub.c`. The stub records shader
-sources, program links, atlas upload, VBO allocation/instance uploads, scissor
-and draw calls and injects cursor/button/key/char/scroll/resize/close callback
-events. **No real GLFW/OpenGL window, display or GPU is used or claimed** in
-this environment (the link libraries are absent); `run_gl_linux.sh` reports
-`SKIP`. The test stub is test-only and never used by the app build.
+**What is actually executed:** `tests/c_abi_linux.py` emits the app for native
+(`--c-entry`) and LLVM, checks required symbols and absence of direct
+`glShaderSource` in Zincar, assembles/compiles objects, and links/runs both
+against `tests/fixtures/c-abi/gui_gl_stub.c`. The stub records shader sources,
+program links, `glVertexAttribDivisor` instancing setup, atlas upload, VBO
+allocation/instance uploads, scissor and draw calls and injects
+cursor/button/key/char/scroll/resize/close callback events. This fake-host
+path needs no GLFW/OpenGL development packages and stays in CI.
+
+`sh experiments/gui/run_gl_linux.sh` is the optional real Linux path. It builds
+with `--safe --opt`, runs `ZC_GUI_VALIDATE=1` and then the bounded 3-frame
+smoke against real GLFW + OpenGL 3.3 core, under `xvfb-run -a` when no display
+is set, with a 20-second timeout per check. On the environment listed in the
+RSS baseline above both checks pass locally; when the compiler, link libraries
+or display are absent it prints `SKIP` and exits 0. Wired-in validation
+(`ZC_GUI_VALIDATE=1`) covers:
+
+1. A deterministic 640x360 `gui_core` scene with clear color, opaque rect,
+   rounded rect, border rect, 128/255 layer opacity, a clipped overflowing
+   child and bitmap text (`Hi`, `Aa`, `Go`). Layout rectangles are asserted
+   before pixel checks.
+2. Inline `glReadPixels` checks (declared directly in Zincar with a `*u8`
+   pointer to a fixed array; no shim readback helper) for exact clear/fill/
+   glyph colors, all four rounded corners staying clear, border ring vs inner
+   fill vs outer corner, layer alpha blended over clear, scissor/clip edges,
+   and per-pixel comparison of `H`, `i`, `A`/`B` glyph cells against
+   `gui_font` bitmaps. No golden or whole-frame snapshot files are stored.
+3. A repeated full-frame render after `gui_core::invalidate` compared by
+   FNV-1a hash read back in bounded strips (self-consistency, not a committed
+   hash), plus a clean-frame check that no redraw/encode/draw occurs.
+4. Synthetic interaction through the real callback bridge/shim event ring:
+   pointer move hover-over-button pixel blend, button press/release focus and
+   click, TAB focus transfer, character callback appending `B` to the editable
+   field with rendered `B` pixels checked, wheel event target/delta, and hover
+   clearing on move-away.
+5. Real `glfwSetWindowSize` 640x360 -> 400x240: framebuffer-size callback
+   through the shim ring updates `gui_core`/`gui_gpu` viewports, redraws at the
+   new size and re-checks clear, rect, rounded corner, border fill, clip,
+   layer and field glyph pixels.
+6. Synthetic close callback consumed from the ring, close flag set, no
+   redraw, then normal GL/window teardown.
+
+Real readback caught one pipeline bug the fake GL stub could not see: the
+instanced attributes were never given `glVertexAttribDivisor(..., 1)`, so the
+quad geometry was scrambled; the Shader/GL setup now sets divisor 1 for all
+three instance attributes and the host stub checks for it. `gui_host_shim.c`
+also gained two validation-only integer push helpers (`zc_host_push_move_px`,
+`zc_host_push_scroll_px`) because hosted Zincar has no f64 literals/locals and
+therefore cannot synthesize the f64 cursor/scroll callback arguments; see the
+shim boundary below. **The validation still does not prove hardware-GPU
+behavior, macOS/Metal, Windows or the 50 MB target**; see the memory baseline
+caveats above.
 
 ### Linux host/FFI shim boundary (`gui_host_shim.c`)
 
-Everything except these four narrow gaps is pure Zincar:
+Everything except these narrow gaps is pure Zincar:
 
 1. `zc_gl_shader_source(shader, src)` — GLSL source parameters are
    `const GLchar *const *`, a pointer-to-pointer; the current C ABI cannot take
@@ -544,6 +629,19 @@ Everything except these four narrow gaps is pure Zincar:
    unchanged to the shim, which rounds cursor coordinates to pixels and
    remembers the last cursor for button events). Event-to-`gui_core`
    translation remains in Zincar.
+5. `zc_host_push_move_px(x, y)` / `zc_host_push_scroll_px(x, y)` —
+   validation-only integer ring pushes for synthetic pointer/wheel checks.
+   Hosted Zincar has no f64 literals/locals, so it cannot call the f64
+   cursor/scroll callbacks or push f64 values itself; these helpers inject the
+   same MOVE/SCROLL entries that the real callbacks would produce. Other input
+   callbacks (`key`, `char`, `mouse_button`, `framebuffer_size`, `close`) are
+   invoked directly as exported Zincar functions in validation mode.
+
+`glReadPixels` itself is declared directly in `gui_gl_app.zcr` and called with
+`ptr()` of a fixed `[N]u8` array; no shim readback wrapper was needed. The
+remaining FFI friction observed for readback is the lack of a general mutable
+byte-buffer borrow (`cbytes` is read-only and `*u8` borrows a fixed array with
+no explicit length), so validation reads in a bounded fixed-size strip.
 
 The shim declares only the three GL prototypes it needs and has no GLFW/OpenGL
 headers, so it compiles on systems without development headers; linking still
@@ -740,7 +838,7 @@ No wasm/WebGPU code is implemented or tested here.
 ## Current scope limits and next steps
 
 These foundations deliberately still omit: real macOS Metal implementation, Windows
-backend, WebGPU/wasm backend, real-GPU RSS measurement, true offscreen group
+backend, WebGPU/wasm backend, hardware-GPU RSS measurement, true offscreen group
 layers, text shaping/wrapping/scroll containers, cross-axis alignment,
 absolute positioning, rounded clip masks, image/texture draw commands, IME/
 multi-touch and accessibility. Concrete next steps:
@@ -748,9 +846,12 @@ multi-touch and accessibility. Concrete next steps:
 1. Implement `gui_metal_host.m` + pure-Zincar macOS entry against the boundary
    above, port the two shaders to MSL, and run it on macOS arm64 with a fixed
    scene/input script and RSS measurement.
-2. Run the Linux GL prototype on a real GLFW/OpenGL/display machine and record
-   GPU/driver RSS alongside the explicit buffer accounting; wire
-   `run_gl_linux.sh` into optional/manual checks only (never required CI).
+2. Run the Linux GL prototype and its `ZC_GUI_VALIDATE=1` checks on real
+   hardware GPU drivers (not only Xvfb/Mesa llvmpipe) and record the
+   driver/hardware max RSS alongside the explicit buffer accounting; keep
+   `run_gl_linux.sh` optional/manual only (never required CI). macOS Metal,
+   Windows and the 50 MB target remain open until measured on their native
+   backends.
 3. Extend FFI for structs/out parameters/pointer-to-pointer, typed function
    pointer casts/dynamic loaders, callback userdata/state, hosted floats and
    fix named-module C symbol mangling; then shrink shims and enable Windows.
