@@ -1,4 +1,4 @@
-// build.zcr — S6b: the build entry point, one command from .zcr to an executable.
+// build.zcr — the build entry point, one command from .zcr to an executable.
 //
 // Replaces tests/build.sh.
 //
@@ -84,10 +84,10 @@ fn bz_run(av, env, obuf, ocap, ebuf, ecap, stats) i64 {
     return r;
 }
 
-// "✗ msg: <first line of stderr>"
+// "FAIL msg: <first line of stderr>"
 fn bz_baddiag(st, msg, ebuf, en) i64 {
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(msg);
     if (en > 0) {
         tst_out(": ");
@@ -340,7 +340,7 @@ fn main(hp, sp) i64 {
     if (tst_write_str(runinpy, "import os, sys\nd = sys.argv[1]\ncmd = sys.argv[2]\nif not os.path.isabs(cmd):\n    cmd = os.path.abspath(cmd)\nos.chdir(d)\nos.execv(cmd, [cmd] + sys.argv[3:])\n", env) != 0 ||
         tst_write_str(mtimepy, "import os, sys\nprint(int(os.path.getmtime(sys.argv[1])))\n", env) != 0) {
         tst_bad(st, "cannot write the helpers");
-        return tst_summary(st, "S6B");
+        return tst_summary(st, "build");
     }
 
     // The repository root, for the cases that change directory.
@@ -353,7 +353,7 @@ fn main(hp, sp) i64 {
     let rr = tst_capture(av, env, root, 1023);
     if (tst_code(rr) != 0) {
         tst_bad(st, "cannot determine the repository root");
-        return tst_summary(st, "S6B");
+        return tst_summary(st, "build");
     }
     let rn = tst_trim_nl(root, tst_len(rr));
     put8(root + rn, 0);
@@ -383,7 +383,7 @@ fn main(hp, sp) i64 {
     if (bz_copy_exe(seed1src, seed1dst, env, obuf, CAP - 1) != 0 ||
         bz_copy_exe(seedassrc, seedasdst, env, obuf, CAP - 1) != 0) {
         tst_bad(st, "cannot preload seed1 / seed-as");
-        return tst_summary(st, "S6B");
+        return tst_summary(st, "build");
     }
 
     let h1 = alloc(1024);
@@ -447,7 +447,7 @@ fn main(hp, sp) i64 {
     }
     let h1n = tst_read(h1, obuf, CAP - 1);
     if (h1n <= 0) {
-        tst_out("\nS6B FAIL  (cold build produced no output, subsequent steps skipped)\n");
+        tst_out("\nbuild FAIL (cold build produced no output, subsequent steps skipped)\n");
         return 1;
     }
 
@@ -466,7 +466,7 @@ fn main(hp, sp) i64 {
             let m1 = tst_read(h1, obuf, CAP - 1);
             let m2 = tst_read(h2, obuf2, CAP - 1);
             if (m1 == m2 && m2 == h1n && tst_eq(obuf, m1, obuf2, m2) != 0) {
-                tst_out("  \x1b[32m✓\x1b[0m same byte count (");
+                tst_out("  PASS same byte count (");
                 tst_putn(h1n);
                 tst_out(" bytes)\n");
                 put64(st, get64(st) + 1);
@@ -610,7 +610,7 @@ fn main(hp, sp) i64 {
 
     if (tst_write_str(badp, "fn main() { return }\n", env) != 0) {
         tst_bad(st, "cannot write the syntax-error fixture");
-        return tst_summary(st, "S6B");
+        return tst_summary(st, "build");
     }
     put64(av + 0, build);
     put64(av + 8, badp);
@@ -643,7 +643,7 @@ fn main(hp, sp) i64 {
     let hellon = tst_read("examples/hello.zcr", obuf, CAP - 1);
     if (hellon < 0 || tst_write_n(self, obuf, hellon, env) != 0) {
         tst_bad(st, "cannot copy the hello fixture");
-        return tst_summary(st, "S6B");
+        return tst_summary(st, "build");
     }
     before = bz_mtime(py, mtimepy, self, env);
     put64(av + 0, build);
@@ -681,7 +681,7 @@ fn main(hp, sp) i64 {
     if (tst_write_str(pkg, "name  = demo\nentry = src/main.zcr\nopt   = true\n", env) != 0 ||
         tst_write_str(projmain, "fn main() i64 { return 42; }\n", env) != 0) {
         tst_bad(st, "cannot write the manifest fixture");
-        return tst_summary(st, "S6B");
+        return tst_summary(st, "build");
     }
 
     put64(av + 0, py);
@@ -728,7 +728,7 @@ fn main(hp, sp) i64 {
         "fn main(hp, sp) i64 { if (get64(sp) != 4) { return 1; } let a = get64(sp + 16); let b = get64(sp + 24); let c = get64(sp + 32); if (get8(a + 1) != 32 || get8(a + 3) != 0 || get8(b) != 0 || get8(c + 12) != 115 || get8(c + 16) != 0) { return 2; } return 37; }\n",
         env) != 0) {
         tst_bad(st, "cannot write the run argument fixture");
-        return tst_summary(st, "S6B");
+        return tst_summary(st, "build");
     }
     put64(av + 40, "--native");
     put64(av + 48, "--raw");
@@ -753,7 +753,7 @@ fn main(hp, sp) i64 {
 
     if (tst_write_str(projmain, "fn main() { return }\n", env) != 0) {
         tst_bad(st, "cannot break the run fixture after a successful build");
-        return tst_summary(st, "S6B");
+        return tst_summary(st, "build");
     }
     r = bz_run(av, env, obuf, CAP - 1, ebuf, ER_CAP - 1, stats);
     if (tst_code(r) == 1 && tst_find(ebuf, get64(stats), "syntax error") >= 0) {
@@ -764,7 +764,7 @@ fn main(hp, sp) i64 {
 
     if (tst_write_str(projbad, "fn main() { return }\n", env) != 0) {
         tst_bad(st, "cannot write the bad manifest source");
-        return tst_summary(st, "S6B");
+        return tst_summary(st, "build");
     }
     put64(av + 0, py);
     put64(av + 8, runinpy);
@@ -1160,5 +1160,5 @@ fn main(hp, sp) i64 {
         tst_ok(st, "LLVM driver skipped (requires host clang + a supported LLVM target)");
     }
 
-    return tst_summary(st, "S6B");
+    return tst_summary(st, "build");
 }

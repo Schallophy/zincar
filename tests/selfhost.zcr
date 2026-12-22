@@ -1,4 +1,4 @@
-// selfhost.zcr — S3b: the IR text layer.
+// selfhost.zcr — the IR text layer.
 //
 // Replaces tests/selfhost.sh. After the freeze Python's ir/printer.py is no
 // longer the reference. The judges are: structural canonical text for
@@ -102,7 +102,7 @@ fn sh_capture(st, ir, file, label, env, out, cap, errb, errcap) i64 {
     if (tst_code(r) != 0) {
         let er = sh_err(av, env, errb, errcap);
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": rejected: ");
         tst_outn(errb, tst_first_line(errb, tst_len(er)));
@@ -118,7 +118,7 @@ fn sh_expect_n(st, label, got, n, want, m) i64 {
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": differs from inline canonical form\n");
     sh_diff(got, n, want, m);
@@ -149,7 +149,7 @@ fn sh_has_all(st, label, buf, n, needles, count) i64 {
         let s = get64(needles + i * 8);
         if (tst_find(buf, n, s) < 0) {
             put64(st + 8, get64(st + 8) + 1);
-            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out("  FAIL ");
             tst_out(label);
             tst_out(": missing ");
             tst_out(s);
@@ -258,7 +258,7 @@ fn sh_interp_check(st, py, script, file, arg, env, want, want_out, label, buf, c
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": interpreter exit ");
     tst_putn(tst_code(rr));
@@ -296,7 +296,7 @@ fn sh_probe_agree(st, py, script, be, zas, tflag, file, arg, want, want_out,
     let br = tst_capture_all(bav, env, buf, cap);
     if (tst_code(br) != 0) {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": backend failed: ");
         tst_outn(buf, tst_first_line(buf, tst_len(br)));
@@ -317,7 +317,7 @@ fn sh_probe_agree(st, py, script, be, zas, tflag, file, arg, want, want_out,
     let ar = tst_capture_all(aav, env, buf, cap);
     if (tst_code(ar) != 0) {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": backend assembly failed: ");
         tst_outn(buf, tst_first_line(buf, tst_len(ar)));
@@ -339,7 +339,7 @@ fn sh_probe_agree(st, py, script, be, zas, tflag, file, arg, want, want_out,
         return 1;
     }
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": interpreter exit ");
     tst_putn(irc);
@@ -429,7 +429,7 @@ fn main(hp, sp) i64 {
 
     tst_out("[1/7] Build: seed1 / seed-as -> zincar-ir\n");
     if (sh_shell(st, tools, scratch, "compiler/irprint.zcr", ir, env, tflag) == 0) {
-        return tst_summary(st, "S3B");
+        return tst_summary(st, "selfhost");
     }
     tst_ok(st, "compiler/irprint.zcr compiles successfully");
 
@@ -700,7 +700,7 @@ fn main(hp, sp) i64 {
     let prr = tst_capture(pyav, env, pyout, 4095);
     if (tst_code(prr) != 0) {
         tst_bad(st, "cannot read IR_TEXT_MAX from limits.zcr");
-        return tst_summary(st, "S3B");
+        return tst_summary(st, "selfhost");
     }
     let cap = sh_dec(pyout, tst_len(prr));
 
@@ -710,7 +710,7 @@ fn main(hp, sp) i64 {
     tst_path(capover, scratch, "cap_over.ir");
     if (sh_capfile(capok, cap, env) != 0 || sh_capfile(capover, cap + 1, env) != 0) {
         tst_bad(st, "cannot write the capacity fixtures");
-        return tst_summary(st, "S3B");
+        return tst_summary(st, "selfhost");
     }
 
     let cav = alloc(4 * 8);
@@ -758,7 +758,7 @@ fn main(hp, sp) i64 {
     wo = tst_append(wbuf, wo, "\"\n\nfn main():\n  ret\n");
     if (tst_write_n(wide, wbuf, wo, env) != 0) {
         tst_bad(st, "cannot write the wide fixture");
-        return tst_summary(st, "S3B");
+        return tst_summary(st, "selfhost");
     }
     let wav = alloc(4 * 8);
     put64(wav + 0, ir);
@@ -767,7 +767,7 @@ fn main(hp, sp) i64 {
     let wr = tst_capture(wav, env, out, OUT_CAP - 1);
     if (tst_code(wr) != 0) {
         let er = sh_err(wav, env, errb, ERR_CAP - 1);
-        tst_out("  \x1b[31m✗\x1b[0m wide IR cannot be read back: ");
+        tst_out("  FAIL wide IR cannot be read back: ");
         tst_outn(errb, tst_first_line(errb, tst_len(er)));
         tst_out("\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -782,5 +782,5 @@ fn main(hp, sp) i64 {
         tst_bad(st, "wide IR read back, but the round trip differs");
     }
 
-    return tst_summary(st, "S3B");
+    return tst_summary(st, "selfhost");
 }

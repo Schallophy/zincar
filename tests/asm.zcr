@@ -1,4 +1,4 @@
-// asm.zcr — S3g: the backend (IR -> x86-64 assembly).
+// asm.zcr — the backend (IR -> x86-64 assembly).
 //
 // Replaces tests/asm.sh. After the freeze the Python backend is no longer the
 // reference. Three layers: structural/behavioural backend checks, interpreter/
@@ -90,7 +90,7 @@ fn as_require(st, label, buf, n, marks, count) i64 {
     }
     let miss = as_missing(buf, n, marks, count);
     if (miss != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": missing ");
         tst_out(miss);
@@ -143,7 +143,7 @@ fn as_run_exit(st, scratch, base, img, n, env, want, label) i64 {
     if (rc == want) {
         tst_ok(st, label);
     } else {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": exit code ");
         tst_putn(rc);
@@ -312,7 +312,7 @@ fn as_front_case(st, seed1, be, zas, scratch, name, env, out, outcap, img, imgca
     let ir = tst_capture(av, env, out, outcap);
     let in_ = tst_len(ir);
     if (tst_code(ir) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(base);
         tst_out(".zcr: frontend rejected\n");
         put64(st + 8, get64(st + 8) + 1);
@@ -799,7 +799,7 @@ fn as_reject(st, be, ir, label, needle, env, errb, errcap) i64 {
     if (tst_code(r) == 0) {
         tst_bad(st, label);
     } else if (needle != 0 && tst_find(errb, n, needle) < 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": unexpected diagnostic: ");
         tst_outn(errb, tst_first_line(errb, n));
@@ -821,7 +821,7 @@ fn as_accept(st, be, zas, scratch, base, ir, label, marks, mcount, want, env, ou
     let r = tst_capture(av, env, out, cap);
     if (tst_code(r) != 0) {
         let er = as_err(av, env, errb, errcap);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": backend rejected: ");
         tst_outn(errb, tst_first_line(errb, tst_len(er)));
@@ -1082,7 +1082,7 @@ fn main(hp, sp) i64 {
     }
     let target = zcr_argv(sp, 3);
     if (zcr_strncmp(target, "linux-", 6) != 0) {
-        tst_out("ASM SKIP: requires a Linux host to execute x86-64 ELF\n");
+        tst_out("asm SKIP: requires a Linux host to execute x86-64 ELF\n");
         return 0;
     }
 
@@ -1116,14 +1116,14 @@ fn main(hp, sp) i64 {
     tst_path(sa, tools, "seed-as");
     if (sys_access(s1, 0) != 0 || sys_access(sa, 0) != 0) {
         tst_bad(st, "seed tool build failed");
-        return tst_summary(st, "S3G");
+        return tst_summary(st, "asm");
     }
     tst_ok(st, "seed1 / seed-as ready");
     // Current backend metadata uses normalized runtime mapping, available
     // from the native source chain, not from the immutable Python seed.
     if (as_tool(st, tools, scratch, "compiler/asmprint.zcr", be, env, tflag) == 0 ||
         as_tool(st, tools, scratch, "compiler/as.zcr", zas, env, tflag) == 0) {
-        return tst_summary(st, "S3G");
+        return tst_summary(st, "asm");
     }
     tst_ok(st, "zincar-be / zincar-as compiled successfully");
 
@@ -1152,7 +1152,7 @@ fn main(hp, sp) i64 {
         let n = tst_len(r);
         if (tst_code(r) != 0) {
             let er = as_err(av, env, errb, ERR_CAP - 1);
-            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out("  FAIL ");
             tst_out(name);
             tst_out(": backend rejected: ");
             tst_outn(errb, tst_first_line(errb, tst_len(er)));
@@ -1562,7 +1562,7 @@ fn main(hp, sp) i64 {
     tst_path(capover, scratch, "cap_over.ir");
     if (as_capfile(capok, irmax, env) != 0 || as_capfile(capover, irmax + 1, env) != 0) {
         tst_bad(st, "cannot write the IR capacity fixtures");
-        return tst_summary(st, "S3G");
+        return tst_summary(st, "asm");
     }
     let cav = alloc(5 * 8);
     put64(cav + 0, be);
@@ -1608,5 +1608,5 @@ fn main(hp, sp) i64 {
         tst_bad(st, "The same input generates different results in two runs");
     }
 
-    return tst_summary(st, "S3G");
+    return tst_summary(st, "asm");
 }

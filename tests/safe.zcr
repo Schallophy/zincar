@@ -1,10 +1,10 @@
-// safe.zcr — S11: the safe subset; under --safe a raw operation must sit in an unsafe context.
+// safe.zcr — the safe subset; under --safe a raw operation must sit in an unsafe context.
 //
 // Replaces tests/safe.sh. What this judge guards is not "it can compile something" but
 // **that the safety boundary really is enforced**:
 //   - safe code may use slices, indexing, len, ranges, pure arithmetic;
 //   - alloc / get* / put* / ptr / sys_read/write/open / *T indexing /
-//     struct member access / integer→pointer must all appear in an unsafe { ... } or an unsafe fn;
+//     struct member access / integer->pointer must all appear in an unsafe { ... } or an unsafe fn;
 //   - calling an unsafe function (including the zcr_* runtime) must also be in an unsafe block;
 //   - the parameters of a safe function may not be *T/[N]T (bare addresses); declare an unsafe fn to get a bare pointer;
 //   - the default mode (without --safe) keeps the old raw behaviour, the compiler acts as before.
@@ -91,7 +91,7 @@ fn sf_argv(z1, src, x1, x2, tflag, av) i64 {
     return k;
 }
 
-// Zincar → .cas into caspath; stderr into eb. Returns the exit code.
+// Zincar -> .cas into caspath; stderr into eb. Returns the exit code.
 fn sf_cc(z1, env, tflag, src, x1, x2, cas, eb, ec, stat) i64 {
     let ob = alloc(CC_CAP);
     let av = alloc(8 * 8);
@@ -104,7 +104,7 @@ fn sf_cc(z1, env, tflag, src, x1, x2, cas, eb, ec, stat) i64 {
     return code;
 }
 
-// .cas → executable at bin. Returns the exit code.
+// .cas -> executable at bin. Returns the exit code.
 fn sf_asm(zas, env, tflag, cas, bin, eb, ec, stat) i64 {
     let ob = alloc(AS_CAP);
     let av = alloc(5 * 8);
@@ -129,11 +129,11 @@ fn sf_path(dst, scratch, name, suffix) i64 {
     return p;
 }
 
-// "name → exit N".
+// "name -> exit N".
 fn sf_ok_exit(st, name, got) i64 {
     let d = alloc(512);
     var p = tst_append(d, 0, name);
-    p = tst_append(d, p, " → exit ");
+    p = tst_append(d, p, " -> exit ");
     p = tst_append_dec(d, p, got);
     put8(d + p, 0);
     tst_ok(st, d);
@@ -515,7 +515,7 @@ fn main(hp, sp) i64 {
         tst_ok(st, "zincar1 / zincar-as ready");
     } else {
         tst_bad(st, "Tool build failed");
-        return tst_summary(st, "S11");
+        return tst_summary(st, "safe");
     }
 
     // --- [2/4] safe programs compile and run ---------------------------------
@@ -843,7 +843,7 @@ fn main(hp, sp) i64 {
     let wlib = alloc(8192);
     if (sys_getcwd(wcwd, 4096) != 0) {
         tst_bad(st, "cannot find working directory for while-let checks");
-        return tst_summary(st, "S11");
+        return tst_summary(st, "safe");
     }
     var wp = tst_append(wlib, 0, "--stdlib-root=");
     wp = tst_append(wlib, wp, wcwd);
@@ -879,5 +879,5 @@ fn main(hp, sp) i64 {
     sf_mut_value_cases(st, z1, env, tflag, scratch);
     sf_mut_value_abi(st, z1, env, tflag);
 
-    return tst_summary(st, "S11");
+    return tst_summary(st, "safe");
 }

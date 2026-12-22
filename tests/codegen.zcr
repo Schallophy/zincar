@@ -1,4 +1,4 @@
-// codegen.zcr — S3f: the lowering layer (AST -> IR).
+// codegen.zcr — the lowering layer (AST -> IR).
 //
 // Replaces tests/codegen.sh. After the freeze the Python codegen is no longer
 // the reference. The judges are: structural, deterministic canonical IR for
@@ -121,7 +121,7 @@ fn cg_pre(st, flat, src, dst, env, errb, errcap) i64 {
     let r = tst_capture(av, env, sbuf, OUT_CAP - 1);
     if (tst_code(r) != 0) {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(tst_basename(src));
         tst_out(": expansion failed\n");
         return 0;
@@ -144,7 +144,7 @@ fn cg_lower_checked(st, gen, ir, src, label, env, out, cap, peer, errb, errcap, 
     if (tst_code(r1) != 0) {
         let er = cg_err(av, env, errb, errcap);
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": lowering failed (exit ");
         tst_putn(tst_code(r1));
@@ -156,7 +156,7 @@ fn cg_lower_checked(st, gen, ir, src, label, env, out, cap, peer, errb, errcap, 
     let n = tst_len(r1);
     if (n <= 0 || n >= cap || get8(out + n - 1) != 10) {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": empty, truncated, or unterminated IR\n");
         return 0;
@@ -164,7 +164,7 @@ fn cg_lower_checked(st, gen, ir, src, label, env, out, cap, peer, errb, errcap, 
     let r2 = tst_capture(av, env, peer, cap);
     if (tst_code(r2) != 0 || tst_len(r2) != n || tst_eq(out, n, peer, n) == 0) {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": repeated lowering differs\n");
         return 0;
@@ -180,7 +180,7 @@ fn cg_lower_checked(st, gen, ir, src, label, env, out, cap, peer, errb, errcap, 
     let r3 = tst_capture(iav, env, peer, cap);
     if (tst_code(r3) != 0 || tst_len(r3) != n || tst_eq(out, n, peer, n) == 0) {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": IR reader/writer round-trip differs\n");
         return 0;
@@ -197,7 +197,7 @@ fn cg_expect_ir(st, label, out, n, needles, count) i64 {
         let s = get64(needles + i * 8);
         if (tst_find(out, n, s) < 0) {
             put64(st + 8, get64(st + 8) + 1);
-            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out("  FAIL ");
             tst_out(label);
             tst_out(": missing ");
             tst_out(s);
@@ -231,7 +231,7 @@ fn cg_interp(st, py, script, irfile, arg, dir, env, want_code, want_out, label, 
         tst_ok(st, label);
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": interpreter exit ");
         tst_putn(tst_code(r));
@@ -280,7 +280,7 @@ fn cg_reject(st, gen, src, label, want, scratch, env, errb, errcap) i64 {
     }
     if (tst_code(r) != 1) {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(label);
         tst_out(": expected diagnostic exit 1; got ");
         tst_putn(tst_code(r));
@@ -295,7 +295,7 @@ fn cg_reject(st, gen, src, label, want, scratch, env, errb, errcap) i64 {
         tst_ok(st, d);
     } else {
         put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out("  FAIL ");
         tst_out(d);
         tst_out(": got [");
         tst_outn(errb, tst_first_line(errb, n));
@@ -405,7 +405,7 @@ fn main(hp, sp) i64 {
     if (cg_shell(st, tools, scratch, "compiler/flat.zcr", flat, "zincar flat/gen/ir or seed tool build failed", env, tflag) == 0 ||
         cg_shell(st, tools, scratch, "compiler/gen.zcr", gen, "zincar flat/gen/ir or seed tool build failed", env, tflag) == 0 ||
         cg_shell(st, tools, scratch, "compiler/irprint.zcr", ir, "zincar flat/gen/ir or seed tool build failed", env, tflag) == 0) {
-        return tst_summary(st, "S3F");
+        return tst_summary(st, "codegen");
     }
     tst_ok(st, "Fallback layer tool ready");
 
@@ -772,5 +772,5 @@ fn main(hp, sp) i64 {
         tst_bad(st, "Generated results differ between the two runs");
     }
 
-    return tst_summary(st, "S3F");
+    return tst_summary(st, "codegen");
 }

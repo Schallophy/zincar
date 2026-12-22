@@ -1,4 +1,4 @@
-// ind.zcr — S15: Phase 4c, address induction (affine address strength reduction).
+// ind.zcr — address induction (affine address strength reduction).
 //
 // Replaces tests/ind.sh. Pins down three things:
 //   1. --opt hoists the `i*8 + base` chain of `a[i]` into the preheader, the loop tail becomes `p += 8`;
@@ -139,10 +139,10 @@ fn ind_upd_line(p, s, e, k, last) i64 {
     return found;
 }
 
-// "  ✗ desc (a, b)" -- line numbers are what you need on failure.
+// "  FAIL desc (a, b)" -- line numbers are what you need on failure.
 fn ind_bad_pair(st, desc, a, b) {
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(desc);
     tst_out(" (");
     tst_putn(a);
@@ -181,7 +181,7 @@ fn main(hp, sp) i64 {
         tst_ok(st, "Tools ready");
     } else {
         tst_bad(st, "Tool build failed");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
 
     let loop = alloc(1024);
@@ -196,14 +196,14 @@ fn main(hp, sp) i64 {
     let loop_src = "fn fill(a: *i64, n) i64 {\n    var i = 0;\n    while (i < n) {\n        a[i] = i * 3;\n        i = i + 1;\n    }\n    return i;\n}\nfn sum(a: *i64, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 {\n    let buf = alloc(32);\n    fill(buf, 4);\n    return sum(buf, 4);\n}\n";
     if (tst_write_str(loop, loop_src, env) != 0) {
         tst_bad(st, "cannot write loop.zcr");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
 
     let ir = alloc(IR_CAP);
     var r = ind_ir(z1, loop, tflag, env, "--opt", "", 1, ir, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "loop: --opt --emit=ir failed");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
     let n_opt = tst_len(r);
     let fs = tst_find(ir, n_opt, "fn sum(");
@@ -211,7 +211,7 @@ fn main(hp, sp) i64 {
     let ffill = tst_find(ir, n_opt, "fn fill(");
     if (fs < 0 || fe <= fs || ffill < 0) {
         tst_bad(st, "opt: fn sum / fn fill not found in the IR");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
 
     tst_out("[2/3] --opt hoists the address chain out of the loop, leaving only p += 8 at the end of the loop\n");
@@ -236,14 +236,14 @@ fn main(hp, sp) i64 {
     r = ind_ir(z1, loop, tflag, env, "--opt", "--no-ind", 2, ir_nol, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "loop: --opt --no-ind --emit=ir failed");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
     let n_nol = tst_len(r);
     let ns = tst_find(ir_nol, n_nol, "fn sum(");
     let ne = tst_find_from(ir_nol, ns + 1, n_nol, "fn main(");
     if (ns < 0 || ne <= ns) {
         tst_bad(st, "no-ind: fn sum not found in the IR");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
     if (ind_line_of(ir_nol, ns, ne, "<< 3") > 0 && ind_upd_line(ir_nol, ns, ne, 8, 0) < 0) {
         tst_ok(st, "no-ind: retains the original address chain, with no +8 update");
@@ -269,7 +269,7 @@ fn main(hp, sp) i64 {
     let cheap_src = "fn sum(a: *u8, n) i64 { var s = 0; var i = 0; while (i < n) { s = s + a[i]; i = i + 1; } return s; }\nfn main() i64 { let b = alloc(16); put8(b, 42); return sum(b, 1); }\n";
     if (tst_write_str(cheap, cheap_src, env) != 0) {
         tst_bad(st, "cannot write cheap.zcr");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
     let cheap_opt = ind_ir(z1, cheap, "--target=linux-x86_64", env, "--opt", "", 1, ir, IR_CAP - 1);
     let cheap_off = ind_ir(z1, cheap, "--target=linux-x86_64", env, "--opt", "--no-ind", 2, ir_nol, IR_CAP - 1);
@@ -291,20 +291,20 @@ fn main(hp, sp) i64 {
     let multi_src = "fn oddsum(a: *i64, n) i64 {\n    var s = 0;\n    var i = 0;\n    while (i < n) {\n        if (i % 2 == 0) { i = i + 1; continue; }\n        s = s + a[i];\n        i = i + 1;\n    }\n    return s;\n}\nfn main() i64 {\n    let b = alloc(32);\n    put64(b + 0, 1);\n    put64(b + 8, 2);\n    put64(b + 16, 3);\n    put64(b + 24, 4);\n    return oddsum(b, 4);\n}\n";
     if (tst_write_str(multi, multi_src, env) != 0) {
         tst_bad(st, "cannot write multi.zcr");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
     let ir_multi = alloc(IR_CAP);
     r = ind_ir(z1, multi, tflag, env, "--opt", "", 1, ir_multi, IR_CAP - 1);
     if (tst_code(r) != 0) {
         tst_bad(st, "multi: --opt --emit=ir failed");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
     let n_multi = tst_len(r);
     let os = tst_find(ir_multi, n_multi, "fn oddsum(");
     let oe = tst_find_from(ir_multi, os + 1, n_multi, "fn main(");
     if (os < 0 || oe <= os) {
         tst_bad(st, "multi: fn oddsum not found in the IR");
-        return tst_summary(st, "S15");
+        return tst_summary(st, "ind");
     }
     if (ind_upd_line(ir_multi, os, oe, 8, 0) < 0) {
         tst_ok(st, "multiple latches: address induction abandoned, original chain retained");
@@ -336,5 +336,5 @@ fn main(hp, sp) i64 {
     tst_rm(multi);
     tst_rm(cas);
     tst_rm(bin);
-    return tst_summary(st, "S15");
+    return tst_summary(st, "ind");
 }

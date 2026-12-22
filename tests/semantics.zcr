@@ -1,4 +1,4 @@
-// semantics.zcr — S3e: the semantic contract.
+// semantics.zcr — the semantic contract.
 //
 // Replaces tests/semantics.sh. The expected values are hand-written, not produced by
 // any implementation. The machine-code path goes through zincar1 / zincar-as; the
@@ -19,7 +19,7 @@ fn sem_case_name(nm, stem, suffix) i64 {
 
 fn sem_fail(st, label, what) i64 {
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(what);
     tst_out("\n");
@@ -28,9 +28,9 @@ fn sem_fail(st, label, what) i64 {
 
 fn sem_ok_case(st, label, want) i64 {
     put64(st, get64(st) + 1);
-    tst_out("  \x1b[32m✓\x1b[0m ");
+    tst_out("  PASS ");
     tst_out(label);
-    tst_out(" → ");
+    tst_out(" -> ");
     tst_out(want);
     tst_out("\n");
     return 0;
@@ -38,7 +38,7 @@ fn sem_ok_case(st, label, want) i64 {
 
 fn sem_bad_case(st, label, want, outb, n1, rc1, out2b, n2, rc2) i64 {
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(label);
     tst_out(": machine code [");
     tst_outn(outb, n1);
@@ -203,7 +203,7 @@ fn main(hp, sp) i64 {
         tst_ok(st, "Semantic test tool ready (Python only compiles the seed)");
     } else {
         tst_bad(st, "Tool build failed");
-        return tst_summary(st, "S3E");
+        return tst_summary(st, "semantics");
     }
 
     let bounds = "fn main() {\n    zcr_putn(0 - 9223372036854775807 - 1);\n    zcr_print(\" \");\n    zcr_putn(9223372036854775807);\n    zcr_print(\" \");\n    zcr_putn(9223372036854775807 + 1);\n    zcr_print(\" \");\n    zcr_putn(0 - 9223372036854775807 - 2);\n    zcr_print(\" \");\n    zcr_putn(0);\n    return 0;\n}";
@@ -242,5 +242,5 @@ fn main(hp, sp) i64 {
     let method = "var trace: i64 = 0;\nfn mark(v: i64) i64 { trace = trace * 10 + v; return v; }\nfn combine(a: i64, b: i64, c: i64) i64 { return a * 100 + b * 10 + c + trace * 1000; }\nfn main() {\n    let direct = combine(mark(1), mark(2), mark(3));\n    let dt = trace;\n    trace = 0;\n    let method = mark(1).combine(mark(2), mark(3));\n    zcr_putn(direct);\n    zcr_print(\" \");\n    zcr_putn(method);\n    zcr_print(\" \");\n    zcr_putn(dt);\n    zcr_print(\" \");\n    zcr_putn(trace);\n    return 0;\n}\n";
     sem_run_case(st, tc, scratch, "Static method call matches direct call and receiver side effects", method, "123123 123123 123 123", paths, name, srcbuf, irbuf, outb, out2b, env);
 
-    return tst_summary(st, "S3E");
+    return tst_summary(st, "semantics");
 }

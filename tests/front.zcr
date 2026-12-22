@@ -1,4 +1,4 @@
-// front.zcr — S2b: frontend .zcr → IR.
+// front.zcr — frontend .zcr -> IR.
 //
 // Replaces tests/front.sh. After the freeze the Python frontend is no longer the
 // reference. The judges are:
@@ -22,7 +22,7 @@ include "lib/suite.zcr";
 const CC_CAP = 4194304;      // compiler / assembler stdout (.cas or IR text)
 const ER_CAP = 65536;        // one process's stderr
 const OUT_CAP = 4096;        // a test program's stdout
-const GOLD_CAP = 1048576;    // a golden file or a previously written IR
+const GOLD_CAP = 1048576;    // a reference IR file or a previously written IR
 const MAXC = 48;             // cases in one merged batch
 const CASE_CAP = 4096;       // captured stderr for one case in a batch
 
@@ -144,10 +144,10 @@ fn fv_dec_msg(dst, a, v, b) i64 {
 // ---------------------------------------------------------------------------
 // Reporting.
 
-// ✗ desc, followed by ": detail" when detail is non-empty.
+// FAIL desc, followed by ": detail" when detail is non-empty.
 fn fv_bad(st, desc, det, detn) i64 {
     put64(st + 8, get64(st + 8) + 1);
-    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out("  FAIL ");
     tst_out(desc);
     if (det != 0) {
         let n = tst_trim_nl(det, detn);
@@ -198,7 +198,7 @@ fn fv_diff(gold, gn, got, gn2) i64 {
 }
 
 fn fv_warn(eb, el) i64 {
-    tst_out("  \x1b[33m!\x1b[0m merged test case failed, falling back to per-case execution (");
+    tst_out("  WARN merged test case failed, falling back to per-case execution (");
     tst_outn(eb, tst_first_line(eb, tst_trim_nl(eb, el)));
     tst_out(")\n");
     return 0;
@@ -416,7 +416,7 @@ fn fv_case_result(st, name, got, want) i64 {
     let d = alloc(1024);
     if (got == want) {
         var p = tst_append(d, 0, name);
-        p = tst_append(d, p, " → exit ");
+        p = tst_append(d, p, " -> exit ");
         p = tst_append_dec(d, p, got);
         put8(d + p, 0);
         tst_ok(st, d);
@@ -557,7 +557,7 @@ fn fv_flush(st, tc, env, bufs) i64 {
         } else {
             let d = alloc(CASE_CAP + 512);
             var q = tst_append(d, 0, lab);
-            q = tst_append(d, q, "：stderr=");
+            q = tst_append(d, q, ": stderr=");
             q = tst_appendn(d, q, e, tst_trim_nl(e, el));
             put8(d + q, 0);
             tst_bad(st, d);
@@ -600,11 +600,11 @@ fn fv_golden(st, tc, env, bufs, name, gold) i64 {
     }
     if (tst_eq(get64(bufs + B_CBUF), on, get64(bufs + B_GBUF), gn) != 0) {
         var p = tst_append(d, 0, name);
-        p = tst_append(d, p, ".zcr ≡ ");
+        p = tst_append(d, p, ".zcr == ");
         p = tst_append(d, p, gold);
-        p = tst_append(d, p, ".ir（");
+        p = tst_append(d, p, ".ir (");
         p = tst_append_dec(d, p, on);
-        p = tst_append(d, p, " bytes）");
+        p = tst_append(d, p, " bytes)");
         put8(d + p, 0);
         tst_ok(st, d);
     } else {
@@ -841,7 +841,7 @@ fn fv_expect_error(st, tc, env, bufs, scratch, negp, name, src, spec) i64 {
     let xn = fv_build_diag(exp, tst_basename(negp), spec);
     if (xn > 0 && nn == xn && tst_eq(norm, nn, exp, xn) == 1) {
         var p = tst_append(d, 0, name);
-        p = tst_append(d, p, " → ");
+        p = tst_append(d, p, " -> ");
         p = tst_appendn(d, p, norm, tst_first_line(norm, nn));
         put8(d + p, 0);
         tst_ok(st, d);
@@ -983,7 +983,7 @@ fn main(hp, sp) i64 {
     let run3 = fv_in(shard, 3);
     let run4 = fv_in(shard, 4);
 
-    tst_out("[1/6] Building: seed1 / seed-as → zincar1 / zincar-as / zincar-ir\n");
+    tst_out("[1/6] Building: seed1 / seed-as -> zincar1 / zincar-as / zincar-ir\n");
     if (sys_access(z1, 0) != 0 || sys_access(zas, 0) != 0) {
         tst_bad(st, "zincar tool or seed build failed");
         return 1;
@@ -1000,11 +1000,11 @@ fn main(hp, sp) i64 {
         tst_ok(st, "frontend tooling ready (Python compiles seed only)");
     } else {
         tst_bad(st, "zincar tool or seed build failed");
-        return tst_summary(st, "S2b");
+        return tst_summary(st, "front");
     }
 
     if (run1 != 0) {
-        tst_out("[2/6] golden comparison: fib/sum byte-for-byte identical to hand-written IR\n");
+        tst_out("[2/6] reference comparison: fib/sum byte-for-byte identical to hand-written IR\n");
         let pairs = alloc(16);
         put64(pairs, "fib");
         put64(pairs + 8, "sum");
@@ -1020,7 +1020,7 @@ fn main(hp, sp) i64 {
     }
 
     if (run1 != 0) {
-        tst_out("[2b] Type annotation does not change the lowered output (S5-a)\n");
+        tst_out("[2b] Type annotation does not change the lowered output\n");
         let typed = "fn fib(n: i64) i64 { if (n < 2) { return n; } return fib(n - 1) + fib(n - 2); } fn main() i64 { return fib(10); }\n";
         if (tst_write_str(p_src, typed, env) != 0) {
             tst_bad(st, "cannot write the typed fib fixture");
@@ -1032,7 +1032,7 @@ fn main(hp, sp) i64 {
                 let on = get64(stats + 8);
                 let gn = tst_read("examples/fib10.ir", gbuf, GOLD_CAP - 1);
                 if (gn >= 0 && tst_eq(cbuf, on, gbuf, gn) != 0) {
-                    tst_ok(st, "typed fib ≡ fib10.ir (annotations do not affect IR)");
+                    tst_ok(st, "typed fib == fib10.ir (annotations do not affect IR)");
                 } else {
                     fv_bad(st, "typed fib does not match fib10.ir", 0, 0);
                     fv_diff(gbuf, gn, cbuf, on);
@@ -1586,7 +1586,7 @@ fn main(hp, sp) i64 {
                 let on = tst_trim_nl(obuf, get64(stats + 8));
                 let d = alloc(1024);
                 if (tst_eq(obuf, on, "1", 1) != 0) {
-                    tst_ok(st, "let st = i; i = 7;  →  st = 1");
+                    tst_ok(st, "let st = i; i = 7;  ->  st = 1");
                 } else {
                     var p = tst_append(d, 0, "st = ");
                     p = tst_appendn(d, p, obuf, on);
@@ -1744,12 +1744,12 @@ fn main(hp, sp) i64 {
         } else {
             fv_path_diag(st, tc, env, bufs, scratch, outerp, 1, "outer", "lib.zcr",
             "2:16|syntax error|Expected expression, actually read ';'",
-            "Subfile error → points to lib.zcr:2", "Subfile positioning differs",
+            "Subfile error -> points to lib.zcr:2", "Subfile positioning differs",
             "Subfile positioning differs");
         }
         fv_flush(st, tc, env, bufs);
     }
 
     tst_out("\n");
-    return tst_summary(st, "S2b");
+    return tst_summary(st, "front");
 }
