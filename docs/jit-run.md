@@ -14,12 +14,17 @@ On Windows x64, install with `python tools/bootstrap.py --install` and run
 [Windows installation and usage](jit-windows.md) for Clang/SDK requirements.
 
 The same single-file `run` contract is also available from the standalone native
-single-binary driver on Linux x86-64 and Apple Silicon macOS. It embeds the compiler,
-assembler and standard-library table (no runtime Python, Clang or checkout), uses
-anonymous sealed `memfd` execution on Linux and `MAP_JIT` in-memory execution on
-macOS arm64, and writes no cache or temporary files. Build it with the commands in
-[native distribution prerequisites](native-distribution-plan.md#build-and-use-the-native-single-binary-driver);
-`bin/zincar` remains the Python/source launcher and development fallback. On that
+single-binary driver on Linux x86-64 and Apple Silicon macOS. The source installer
+builds and publishes it automatically when Clang is found (and skips it gracefully
+otherwise); `bin/zincar` validates its manifest/source hash and dispatches `run`,
+`build` and `check` to it by default, falling back to the Python/source launcher
+when it is absent, stale or unsupported. The binary embeds the compiler, assembler
+and standard-library table (no runtime Python, Clang or checkout), uses anonymous
+sealed `memfd` execution on Linux and `MAP_JIT` in-memory execution on macOS arm64,
+and writes no cache or temporary files without `--cache`. Build commands are in
+[native distribution prerequisites](native-distribution-plan.md#build-and-use-the-native-single-binary-driver).
+A corrupt installed native driver or manifest fails closed with reinstall guidance;
+set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the Python/source launcher. On that
 binary, `run` rejects non-host targets, external LLVM, `--stack=auto`,
 `--stack-guard`, `--module-source`, and the legacy `run --native` path (use
 `zincar build` and execute the artifact).
@@ -37,11 +42,52 @@ binary, `run` rejects non-host targets, external LLVM, `--stack=auto`,
   optimization and assembly, so short scripts pay little compile-time overhead while
   compute-heavy scripts avoid unoptimized code generation. `--opt` is still accepted
   explicitly; `--safe` and `--stack=NMiB|compiler` are accepted as compiler flags.
-- Every invocation is stateless: there is no tiering JIT, warm worker, runtime cache, or disk
-  artifact. No cross-run cache or warm-worker mode is part of `zincar run`; any future
-  repeat-run cache or daemon would be an explicit opt-in mode and would not change this default
-  stateless path.
+- By default every invocation is stateless: there is no tiering JIT, warm worker, runtime
+  cache, or disk artifact, and `run` does not touch `.build/` or the working directory.
+  The explicit opt-in `--cache` mode below is the only exception and writes only under
+  the selected cache directory. No warm compiler daemon is part of `zincar run`.
 - There is no LLVM path and no shebang handling in this command.
+
+### Opt-in repeat-run cache
+
+On Linux x86-64 and Apple Silicon macOS, the standalone native driver supports
+`zincar run --cache [--cache-dir=DIR] FILE -- ARGS...` for repeated runs of the
+same script. Without `--cache`, the cache is never read or created.
+
+- **Location and permissions:** `--cache-dir=DIR`, else `ZINCAR_CACHE_DIR`, else
+  `$XDG_CACHE_HOME/zincar/run` (or `$HOME/.cache/zincar/run` on Linux and
+  `$HOME/Library/Caches/zincar/run` on macOS). Newly created directories are
+  private (`0700`) and entries/locks are `0600`, owned by the current user and
+  never executable. Directories that are group/world writable or not owned by the
+  user are rejected, and cache use falls back to an in-memory compile. The cache
+  is safe to delete at any time (`rm -rf` the directory); entries are not evicted
+  automatically, and changing source/arguments produces new content keys.
+- **Content-addressed entries:** the key hashes the running driver executable
+  (toolchain identity), the canonical safety/stack/target/standard-root options,
+  the normalized source path and the main source bytes. Program arguments after
+  `--` are not part
+  of the key, so different argument lists reuse the same compiled image. Each entry
+  stores the compiler's consumed-source receipt (all local `include` files, with
+  SHA-256 digests), the process working directory, and the executable image with
+  its own SHA-256. Embedded standard-library sources are covered by the toolchain
+  hash instead of filesystem reads.
+- **Validation and corruption handling:** every hit re-checks the execution image
+  hash and platform ELF/Mach-O layout, the receipt digest, and the current SHA-256
+  of every consumed local source file (including included files). Any mismatch,
+  unreadable file, truncated/corrupt header or byte change is a miss: the driver
+  recompiles in memory, atomically replaces the entry, and executes the fresh image.
+- **Publication and concurrency:** misses take an advisory exclusive `flock` on a
+  per-key lock file, re-check the entry, compile, write the complete entry to a
+  private temporary file in the cache directory and atomically `rename` it into
+  place. Other writers either wait and hit the published entry or publish an
+  identical generation; temporary files are removed on all failure paths.
+- **Safety scope:** the cache stores native code derived from your Zincar source and
+  executes it only after the validations above; it is not a sandbox, and the script
+  still has the user's normal filesystem access when it runs. `--cache` requires
+  the standalone native driver (not the legacy `run --native` path). The debug
+  `--stdlib-root` override is supported and participates in the key; every
+  filesystem standard-library source it reads is also covered by the receipt. Set
+  `ZINCAR_CACHE_DEBUG=1` to print `run cache hit`/`miss` diagnostics on stderr.
 
 A bare `zincar run` (no file) is reserved for a future **project mode**. It is not implemented in
 this stage and is rejected rather than guessing from `zincar.pkg` or `src/main.zcr`. Project
@@ -73,9 +119,9 @@ The old development-only switches `--jit`, `--no-write` and `prepare-jit` are re
 
 ## Installation layout and tool lookup
 
-`python3 tools/bootstrap.py --install` is the only place that builds and publishes JIT tools. On
-macOS arm64 it installs alongside the compiler and assembler under the checkout-local install
-directory `.build/`:
+`python3 tools/bootstrap.py --install` is the only place that builds and publishes JIT tools and
+the standalone native driver. On macOS arm64 it installs alongside the compiler and assembler
+under the checkout-local install directory `.build/`:
 
 ```text
 .build/
@@ -84,19 +130,29 @@ directory `.build/`:
   jitc.macos-aarch64
   jit_runner.macos-aarch64
   jit-tools.json
+  zincar-native
+  native-driver.json
 ```
 
 `jit-tools.json` records the target, a content hash of all source/protocol inputs that determine
-the tools, and the size/SHA-256 of both binaries. The launcher reads these installed files from the
-installation directory relative to itself, validates the manifest version and binary hashes, and
-never builds, repairs, or writes them at script execution time. It works with read-only checkout,
-working-directory and cache permissions. The whole installed tree can be moved to a new path;
-keep the checkout sources and installed tools together because validation
-reads those sources. A stripped binary-only distribution is not implemented.
+the tools, and the size/SHA-256 of both binaries. `native-driver.json` records the standalone
+driver target, a content hash of its compiler/assembler/stdlib/host inputs, and the size/SHA-256
+of `zincar-native`; it is written when Clang is available to build the driver. The launcher reads
+these installed files from the installation directory relative to itself, validates the manifest
+versions and binary hashes, and never builds, repairs, or writes them at script execution time.
+`bin/zincar` dispatches supported `run`/`build`/`check` commands to a valid `zincar-native`;
+otherwise it continues to the Python JIT or source path, which validates the installed JIT files
+independently. It works with read-only checkout, working-directory and cache permissions. The
+whole installed tree can be moved to a new path; keep the checkout sources and installed tools
+together because validation reads those sources. A stripped binary-only distribution is not
+implemented.
 
 If the platform is unsupported, the tools are missing, a binary is corrupt, or the launcher and
-installed tools come from different source versions, `run` exits with a clear error and the
-command to reinstall (`python3 tools/bootstrap.py --install`). No write or fallback occurs.
+installed tools come from different source versions, the Python JIT path exits with a clear error
+and the command to reinstall (`python3 tools/bootstrap.py --install`). No write or fallback occurs.
+For native dispatch specifically, an absent/stale/unsupported native driver falls back to that
+source path; a corrupt native manifest or binary fails closed with the same reinstall command.
+Set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the source path.
 
 ## Intel macOS implementation
 
@@ -124,16 +180,20 @@ local smoke test only and does not satisfy that native gate.
 ## Linux x86-64 implementation
 
 The POSIX `bin/zincar` is still a Python driver. On Linux, the source
-installer publishes the native pair and compatibility manifest:
+installer publishes the native pair, compatibility manifest, and (with Clang)
+the standalone single-binary driver and its manifest:
 
 ```text
 .build/
   zincar1
   zincar-as
   jit-linux-tools.json
+  zincar-native
+  native-driver.json
 ```
 
-The driver checks the installed manifest and hashes before running either
+A valid installed standalone driver is dispatched by default; the driver below is the
+fallback and recovery path. The driver checks the installed manifest and hashes before running either
 tool. The compiler streams native ELF assembly into anonymous memory and
 the installed assembler reads stdin to make an ELF image in a separate
 anonymous `memfd`. The driver checks the ELF layout, seals the image against
@@ -141,11 +201,11 @@ modification, and executes it by file descriptor in a child process. It
 does not write an ELF file to disk, invoke clang or install another tool on
 first use. This is in-memory native compilation, not a hot-code tiering
 engine. For this source-launcher path the installed checkout, Python, tools and
-source/manifest metadata remain part of the distribution. The separate standalone
+source/manifest metadata remain part of the distribution. The standalone
 native single-binary driver on Linux x86-64 removes that runtime dependency for
 `build`, `check` and `run`; see
 [native distribution prerequisites](native-distribution-plan.md). Measured
-single-file run costs for the Python launcher, standalone driver, Node.js and
+single-file run costs for the installed launcher, standalone driver, Node.js and
 Bun on Linux x86-64 are in the [single-file JIT benchmark](../bench/jit.md).
 
 The Linux host must permit executable `memfd` and descriptor execution.
@@ -203,7 +263,10 @@ The existing native-run tests and gates now select the legacy path explicitly:
 - `tests/jit_linux.py` exercises native Linux source installs and proves actual
   kernel filesystem write denial using Landlock or bubblewrap. The shared CI
   install phase calls it with the already installed root. The expanded standalone
-  fixture also checks relocated install and missing tools.
+  fixture also checks relocated install, missing tools, default `bin/zincar`
+  dispatch with source tools hidden, native manifest validation/fallback, and the
+  opt-in run cache including corruption recovery, concurrent writers and the
+  no-write default.
 - `tests/jit_windows.py` runs the shared argv and binary I/O contract against
   the native runner and verifies the public installed CMD driver, access
   violation handling, and unchanged source/install and working trees.

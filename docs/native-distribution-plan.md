@@ -6,17 +6,40 @@ user's PATH.
 
 | Platform | What is available today |
 | --- | --- |
-| Linux x86-64 | The source installer provisions checkout-local tools under `.build/` and the installed JIT pair. A **single native executable** can also be built from the current compiler/assembler core and `tools/native_driver_host.c`; it handles `build`, `check` and single-file `run` with the embedded standard-library table and no runtime checkout, Python, Clang or helper files. `bin/zincar` remains a Python launcher for the source workflow. |
-| macOS arm64 | The same single native executable proof is available on Apple Silicon. The Mach-O uses macOS's system libSystem (no bundled helper) and in-memory `MAP_JIT` execution for `run`. Source installation still uses Clang for its installed JIT helper. |
+| Linux x86-64 | The source installer provisions checkout-local tools under `.build/`, the installed JIT pair, and (when Clang is available) a **single native executable** built from the current compiler/assembler core and `tools/native_driver_host.c`. It handles `build`, `check` and single-file `run` with the embedded standard-library table and no runtime checkout, Python, Clang or helper files. `bin/zincar` validates and dispatches to it by default, falling back to the Python/source launcher when it is absent, stale or unsupported. |
+| macOS arm64 | The same single native executable proof is available on Apple Silicon and is installed by the source installer. The Mach-O uses macOS's system libSystem (no bundled helper) and in-memory `MAP_JIT` execution for `run`; `bin/zincar` validates and dispatches to it by default with the same fallback rules. |
 | Windows x64 | Source installation uses native Python and the documented Clang/lld/SDK toolchain, then publishes a local tool generation. `bin/zincar.cmd` locates the compiler, assembler, JIT helper and `lib` relative to the batch file or current checkout-local generation. There is no single-binary native entry point yet. |
 | Intel macOS, Linux AArch64, experimental targets | Source installation and/or the cross-installed tool pair remain the supported paths. A cross-emission or a test runner does not count as a native, installed release. Only claim a release on hosts with an actual build-and-run acceptance test. |
 
 ## Build and use the native single-binary driver
 
-The driver is built from the current checkout with the source-installed compiler.
-Clang is required **at build time** to link the C-ABI driver object with the small
+`python3 tools/bootstrap.py --install` builds and publishes the standalone driver
+automatically on Linux x86-64 and Apple Silicon macOS when Clang is found on
+`PATH`. Without Clang the source installation still succeeds and prints a skip
+notice; `bin/zincar` then uses the installed Python/source JIT path. Clang is
+required only **at build time** to link the C-ABI driver object with the small
 platform host; the resulting binary has no runtime Clang, Python or checkout
-dependency. On Linux x86-64:
+dependency. The installer publishes:
+
+```text
+.build/
+  zincar-native
+  native-driver.json
+```
+
+`native-driver.json` records the schema, host target, a content hash of every
+source/tool input compiled into the driver, and the SHA-256 and size of
+`zincar-native`. `bin/zincar` validates this manifest, executable mode and
+binary hash (plus the checkout source hash) on every invocation and never
+builds, repairs or writes these files at execution time. Valid installations
+dispatch `run`, `build` and `check` to the standalone binary; absence, a stale
+source version, or an unsupported host/option falls back to the Python/source
+launcher, whose installed JIT manifest and tool hashes remain independently
+checked. A corrupt native manifest or binary fails closed with the reinstall
+command. Set `ZINCAR_NO_NATIVE_DISPATCH=1` to force the source launcher.
+
+The same build can be performed manually from the current checkout with the
+source-installed compiler. The manual flow on Linux x86-64 is:
 
 ```sh
 python3 tools/bootstrap.py --install
@@ -60,15 +83,19 @@ The native binary enables the read-only embedded standard-library table by defau
 listed modules plus their internal include fragments); `--stdlib-root` remains a
 debug override for filesystem standard sources. `build` and `check` still accept
 `--module-source`; single-file `run` uses ordinary relative `include` files and
-rejects an explicit source set, matching the installed JIT contract. Measured
-Linux x86-64 single-file run costs for this driver, the Python launcher, Node.js
-and Bun are in the [single-file JIT benchmark](../bench/jit.md).
+rejects an explicit source set, matching the installed JIT contract. Single-file
+`run` also accepts the explicit opt-in `--cache` mode described in the
+[installed JIT contract](jit-run.md#opt-in-repeat-run-cache). Measured
+Linux x86-64 single-file run costs for the installed launcher, direct standalone
+driver, Node.js and Bun are in the [single-file JIT benchmark](../bench/jit.md).
 
-`bin/zincar` is intentionally still the Python/source launcher and recovery entry;
-the build does not replace or automatically dispatch to `.build/zincar-native`.
-The source bootstrap, frozen anchors, `seed/`, `cc/` and `asm0/` remain unchanged as
-the cold-recovery path. The native binary is the beginning of a single-file release
-path, not a replacement installer.
+`bin/zincar` remains the Python/source launcher and recovery entry; when a valid
+installed driver exists it execs the driver for supported `run`, `build` and
+`check` commands, otherwise it keeps the installed JIT or source-build behavior.
+The source bootstrap, frozen anchors, `seed/`, `cc/` and `asm0/` remain unchanged
+as the cold-recovery path. The dispatched `build`/`check` commands write only
+the requested output (no `.mkexe` sidecar cache); the Python source path keeps
+its incremental build cache.
 
 ## Runtime model and script contract
 
@@ -94,7 +121,9 @@ memory in forked children and executes it without touching the filesystem:
 - **Single-file `run` options:** optimized by default (`--opt` is accepted),
   `--safe`/`--raw` select checking mode, `--stack=NMiB|compiler` selects the script
   stack reserve, `--backend=native` and the explicit host `--target` are accepted,
-  and arguments after `--` are forwarded verbatim. Unsupported options fail before
+  and arguments after `--` are forwarded verbatim. `--cache` (with optional
+  `--cache-dir=DIR` or `ZINCAR_CACHE_DIR`) enables the explicit repeat-run cache;
+  without it no cache directory is created or read. Unsupported options fail before
   compilation with exit 2: non-host targets, `--backend=llvm` (LLVM remains opt-in
   with an external Clang), `--stack=auto`, `--stack-guard`, `--module-source`,
   `-o`/`--llvm-O`/`--bootstrap`, removed JIT switches, and bare `run` (reserved for
@@ -126,7 +155,11 @@ libSystem and no bundled helper.
 
 The Python source installer, frozen anchors and full strict suite remain the
 developer and recovery path; CI runs the native proof on Linux x86-64 and macOS arm64
-and the installed JIT proof on all supported source hosts.
+and the installed JIT proof on all supported source hosts. The Linux installed-JIT
+acceptance additionally checks default `bin/zincar` dispatch with the source JIT
+tools hidden, manifest validation/fallback, and the opt-in run cache (hit/miss,
+source/include and flag changes, corruption recovery, concurrent writers and the
+no-write default).
 
 ## Remaining work
 
@@ -137,9 +170,8 @@ and the installed JIT proof on all supported source hosts.
   only a local smoke test, not an acceptance gate. Linux AArch64 also needs a native
   host build/run path rather than only a cross-installed tool pair.
 - **Release artifacts and layout:** versioned artifact names, a documented install
-  directory/archive layout, checksums/provenance, and opt-in source-installer
-  publication or PATH guidance. `bin/zincar` can keep its Python launcher until
-  packaging decides whether to dispatch to an installed native binary.
+  directory/archive layout, checksums/provenance, and broader PATH/release
+  packaging guidance beyond the checkout-local installer publication and dispatch.
 - **Code signing:** macOS Developer ID signing/notarization and hardened-runtime JIT
   entitlements if packaged as a hardened app, Windows Authenticode signing, and
   reproducible release builds.

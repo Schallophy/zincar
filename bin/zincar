@@ -4,6 +4,7 @@
 #     zincar <file.zcr> [-o out]
 #     zincar build [file] [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=llvm]
 #     zincar run   [file] [--opt] [--safe|--raw] -- [args...]   (single-file JIT, optimized by default)
+#     zincar run --cache [--cache-dir=DIR] [file] [--opt] [--safe|--raw] -- [args...]  (opt-in repeat-run cache)
 #     zincar run --native [file] [--target=T] [--opt] [--safe|--raw] -- [args...]  (legacy native build+exec)
 #     zincar check [file] [--target=T] [--safe|--raw]
 #     zincar test  [suite...] [-j N] [--update] [--fast|--cached] [--list] [--strict] [--trust] [--keep-scratch]
@@ -26,6 +27,154 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 CACHE = os.path.join(ROOT, ".build")
 _TOOL_POLICY = None
 _JIT_TOOLS = None
+
+NATIVE_DRIVER = "zincar-native"
+NATIVE_MANIFEST = "native-driver.json"
+NATIVE_SCHEMA = 1
+NATIVE_TARGETS = ("linux-x86_64", "macos-aarch64")
+NATIVE_INSTALL = "python3 tools/bootstrap.py --install"
+
+
+def _native_sha256(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def native_source_version(root):
+    """Content hash of every source/tool input compiled into the native driver."""
+    import hashlib
+    root = os.fspath(root)
+    rels = [
+        "bin/zincar", "zincarc", "bootstrap.lock",
+        "tools/bootstrap.py", "tools/tool_policy.py",
+        "tools/native_driver_host.c", "tools/native_driver_cabi.zcr",
+        "tools/native_driver_core.zcr",
+    ]
+    for folder in ("compiler", "rt", "lib"):
+        base = os.path.join(root, folder)
+        for dirpath, dirnames, filenames in os.walk(base):
+            dirnames.sort()
+            for name in sorted(filenames):
+                if name.endswith((".zcr", ".modules")):
+                    full = os.path.join(dirpath, name)
+                    rels.append(os.path.relpath(full, root).replace(os.sep, "/"))
+    h = hashlib.sha256()
+    for rel in sorted(set(rels)):
+        data = open(os.path.join(root, rel), "rb").read()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(len(data).to_bytes(8, "little"))
+        h.update(data)
+    return h.hexdigest()
+
+
+def write_native_manifest(root, cache, target, binary_name=NATIVE_DRIVER, version=None):
+    """Atomically write the standalone native driver install manifest."""
+    import json
+    import tempfile
+    root = os.fspath(root)
+    cache = os.fspath(cache)
+    binary = os.path.join(cache, binary_name)
+    if version is None:
+        version = native_source_version(root)
+    manifest = {
+        "schema": NATIVE_SCHEMA,
+        "target": target,
+        "version": version,
+        "tool": {
+            "file": binary_name,
+            "sha256": _native_sha256(binary),
+            "size": os.path.getsize(binary),
+        },
+    }
+    fd, tmp = tempfile.mkstemp(prefix=".native-driver-", suffix=".tmp", dir=cache)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(manifest, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, os.path.join(cache, NATIVE_MANIFEST))
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+    return manifest
+
+
+def validate_native_driver(root, cache, target):
+    """Return (path, status, detail). status: ok / absent / stale / unsupported / corrupt.
+
+    Read-only: never builds, repairs or writes an installed binary.
+    """
+    import json
+    root = os.fspath(root)
+    cache = os.fspath(cache)
+    manifest_path = os.path.join(cache, NATIVE_MANIFEST)
+    if not os.path.isfile(manifest_path):
+        return None, "absent", None
+    try:
+        with open(manifest_path, "r", encoding="utf-8") as fh:
+            manifest = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return None, "corrupt", "manifest cannot be read (%s)" % exc
+    if not isinstance(manifest, dict) or manifest.get("schema") != NATIVE_SCHEMA:
+        return None, "corrupt", "manifest has an unsupported schema"
+    if manifest.get("target") != target:
+        return None, "unsupported", "target %r is not %s" % (manifest.get("target"), target)
+    try:
+        expected = native_source_version(root)
+    except OSError as exc:
+        return None, "stale", "cannot hash the checkout sources (%s)" % exc
+    if manifest.get("version") != expected:
+        return None, "stale", "checkout sources changed since installation"
+    tool = manifest.get("tool")
+    if not isinstance(tool, dict) or tool.get("file") != NATIVE_DRIVER:
+        return None, "corrupt", "manifest does not describe %s" % NATIVE_DRIVER
+    path = os.path.join(cache, NATIVE_DRIVER)
+    if not os.path.isfile(path):
+        return None, "absent", "missing .build/%s" % NATIVE_DRIVER
+    if not os.access(path, os.X_OK):
+        return None, "corrupt", "%s is not executable" % NATIVE_DRIVER
+    try:
+        size = os.path.getsize(path)
+        digest = _native_sha256(path)
+    except OSError as exc:
+        return None, "corrupt", "%s cannot be read (%s)" % (NATIVE_DRIVER, exc)
+    if size != tool.get("size") or digest != tool.get("sha256"):
+        return None, "corrupt", "%s does not match the install manifest" % NATIVE_DRIVER
+    return path, "ok", None
+
+
+def native_dispatch_target(target):
+    """Choose the standalone driver for a host target, with safe fallback."""
+    if os.environ.get("ZINCAR_NO_NATIVE_DISPATCH") == "1":
+        return None, "fallback", "disabled"
+    if target not in NATIVE_TARGETS:
+        return None, "fallback", "unsupported host"
+    path, status, detail = validate_native_driver(ROOT, CACHE, target)
+    if status == "ok":
+        return path, "dispatch", None
+    if status == "corrupt":
+        return None, "error", detail
+    return None, "fallback", detail or status
+
+
+def report_corrupt_native_driver(detail):
+    sys.stderr.write("zincar: installed native driver %s; reinstall with '%s' from the source checkout\n"
+                     % (detail, NATIVE_INSTALL))
+    return 1
+
 
 def jit_tools():
     global _JIT_TOOLS
@@ -52,6 +201,7 @@ def usage(success=False):
         "usage: zincar <file.zcr> [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=native|llvm] [--llvm-O=0|1|2|3|s|z]\n"
         "       zincar build [file] [-o out] [--target=T] [--opt] [--safe|--raw] [--backend=native|llvm]\n"
         "       zincar run <file.zcr> [--opt] [--safe|--raw] [--stack=N] -- [args...]  (single-file JIT on Linux x86-64/AArch64 or macOS arm64/x86-64; optimized by default, writes no cache)\n"
+        "       zincar run --cache [--cache-dir=DIR] <file.zcr> [...] -- [args...]         (opt-in repeat-run cache; standalone native driver only)\n"
         "       zincar run --native [file] [--target=T] [--opt] [--safe|--raw] -- [args...]     (legacy native build + exec)\n"
         "       zincar check [file] [--target=T] [--safe|--raw]\n"
         "       zincar emit-macho-asm [file] [--target=macos-aarch64] [--opt] > file.s\n"
@@ -64,6 +214,7 @@ def usage(success=False):
         "       --stack=NMiB|compiler|auto  native stack reserve (default 32MiB; auto requires a POSIX proof)\n"
         "       --stack-guard  bound native build/run stack use at runtime\n"
         "       --module-source PATH  register a named local source (repeat for native build/check of an explicit entry)\n"
+        "       --cache [--cache-dir=DIR]  opt-in repeat-run image cache (default: XDG_CACHE_HOME/zincar/run or ~/.cache/zincar/run)\n"
         "       out defaults to <file without .zcr>; -o - writes to stdout\n"
         "       T defaults to the host: linux-x86_64 / linux-aarch64 / macos-x86_64 / macos-aarch64\n"
         "       emit-c-abi defaults to linux-x86_64, regardless of the host or manifest\n"
@@ -1074,7 +1225,8 @@ def run_rebootstrap():
     sys.exit(0)
 
 
-def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, stack_guard, prog_args):
+def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, stack_guard, prog_args,
+                        cache=False, cache_dir=None):
     if not explicit_src:
         sys.stderr.write("zincar: bare 'zincar run' is reserved for future project mode and is not implemented; "
                          "run a single file: zincar run ./script.zcr -- args, or use 'zincar run --native' "
@@ -1100,6 +1252,49 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
         sys.stderr.write("zincar: single-file JIT run does not support --stack-guard; "
                          "use 'zincar run --native --stack-guard ...' for the legacy native path\n")
         return 2
+    if stack == "auto":
+        sys.stderr.write("zincar: single-file JIT run does not support --stack=auto; "
+                         "use zincar run --native --stack=auto for automatic stack sizing\n")
+        return 2
+
+    native, action, detail = native_dispatch_target(host)
+    if action == "error":
+        return report_corrupt_native_driver(detail)
+    if action == "dispatch":
+        argv = [native, "run"]
+        if cache:
+            argv.append("--cache")
+            if cache_dir:
+                argv.append("--cache-dir=" + cache_dir)
+        if not safe:
+            argv.append("--raw")
+        if stack is not None:
+            argv.append("--stack=" + stack)
+        if target:
+            argv.append("--target=" + target)
+        argv.append(stdlib_arg())
+        argv.append(src)
+        if prog_args:
+            argv.append("--")
+            argv.extend(prog_args)
+        try:
+            os.execv(native, argv)
+        except OSError as exc:
+            if cache:
+                sys.stderr.write("zincar: cannot execute installed native driver (%s); reinstall with '%s'\n"
+                                 % (exc, NATIVE_INSTALL))
+                return 1
+            # A raced or unusable dispatch falls back to the source launcher path.
+    if cache:
+        if host not in NATIVE_TARGETS:
+            sys.stderr.write("zincar: run --cache is only supported by the standalone native driver on "
+                             "Linux x86-64 and macOS arm64\n")
+        else:
+            sys.stderr.write("zincar: run --cache requires a current installed standalone native driver "
+                             "(%s); reinstall with '%s' from the source checkout\n"
+                             % (detail or action, NATIVE_INSTALL))
+        return 1
+
     flags = []
     if opt:
         flags.append("--opt")
@@ -1108,10 +1303,6 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
     if stack is not None:
         flags.append("--stack=" + stack)
     if host in ("linux-x86_64", "linux-aarch64"):
-        if stack == "auto":
-            sys.stderr.write("zincar: single-file JIT run does not support --stack=auto; "
-                             "use zincar run --native --stack=auto for automatic stack sizing\n")
-            return 2
         tool = os.path.join(ROOT, "tools/jit_linux.py")
         with open(tool, "r", encoding="utf-8") as fh:
             code = compile(fh.read(), tool, "exec")
@@ -1122,10 +1313,6 @@ def run_jit_single_file(src, explicit_src, target, backend, opt, safe, stack, st
     import subprocess
     jt = jit_tools()
     if host == "macos-x86_64":
-        if stack == "auto":
-            sys.stderr.write("zincar: Intel single-file JIT run does not support --stack=auto; "
-                             "use zincar run --native --stack=auto for automatic stack sizing\n")
-            return 2
         import runpy
         intel = runpy.run_path(os.path.join(ROOT, "tools/jit_macos_intel.py"))
         return intel["run_single_file"](jt, ROOT, CACHE, src, stdlib_arg(),
@@ -1253,6 +1440,8 @@ def main(argv):
     stack = None
     stack_guard = False
     native_run = False
+    cache = False
+    cache_dir = None
     module_sources = []
     prog_args = []
 
@@ -1281,6 +1470,16 @@ def main(argv):
             stack_guard = True
         elif a == "--native":
             native_run = True
+        elif a == "--cache":
+            cache = True
+        elif a.startswith("--cache-dir="):
+            if not a[12:]:
+                usage()
+            cache_dir = a[12:]
+        elif a == "--cache-dir":
+            if not argv or not argv[0]:
+                usage()
+            cache_dir = argv.pop(0)
         elif a.startswith("--stack="):
             if stack is not None:
                 sys.stderr.write("zincar: --stack may be specified only once\n")
@@ -1322,8 +1521,17 @@ def main(argv):
     # Default at the public boundary only. Frozen compilers and the build
     # driver still accept --safe and do not know the --raw spelling.
     safe = safety_mode != "--raw"
+    if cache_dir is not None and not cache:
+        sys.stderr.write("zincar: --cache-dir requires --cache\n")
+        sys.exit(2)
+    if cache and cmd != "run":
+        sys.stderr.write("zincar: --cache requires the run command\n")
+        sys.exit(2)
     if native_run and cmd != "run":
         sys.stderr.write("zincar: --native requires the run command\n")
+        sys.exit(2)
+    if cache and native_run:
+        sys.stderr.write("zincar: --cache is not supported by run --native; use the default single-file run\n")
         sys.exit(2)
     if module_sources and (cmd not in ("build", "check", "emit-c-abi") and not (cmd == "run" and native_run)):
         sys.stderr.write("zincar: --module-source requires build, check, emit-c-abi or run --native of an explicit entry (not Windows ARM64)\n")
@@ -1336,7 +1544,7 @@ def main(argv):
                              "supported by single-file JIT run; use zincar build or run --native\n")
             sys.exit(2)
         sys.exit(run_jit_single_file(src, explicit_src, target, backend, opt, safe,
-                                     stack, stack_guard, prog_args))
+                                     stack, stack_guard, prog_args, cache, cache_dir))
 
     mf = manifest_path()
     if mf:
@@ -1459,6 +1667,36 @@ def main(argv):
         flags.append("--stack=" + stack)
     if stack_guard:
         flags.append("--stack-guard")
+
+    if cmd in ("build", "check") and not bootstrap_explicit and backend == "native" and not llvm_o:
+        host = host_target()
+        if target in NATIVE_TARGETS and target == host:
+            native, action, detail = native_dispatch_target(target)
+            if action == "error":
+                sys.exit(report_corrupt_native_driver(detail))
+            if action == "dispatch":
+                nav = [native, cmd]
+                if cmd == "build" and out:
+                    nav.extend(["-o", out])
+                if safety_mode == "--raw":
+                    nav.append("--raw")
+                elif safety_mode == "--safe":
+                    nav.append("--safe")
+                if opt:
+                    nav.append("--opt")
+                if stack is not None:
+                    nav.append("--stack=" + stack)
+                if stack_guard:
+                    nav.append("--stack-guard")
+                if target:
+                    nav.append("--target=" + target)
+                nav.append(stdlib_arg())
+                nav.extend(module_sources)
+                nav.append(src)
+                try:
+                    os.execv(native, nav)
+                except OSError:
+                    pass
 
     if cmd == "emit-macho-asm":
         tools.ensure_tools()

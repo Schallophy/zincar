@@ -81,9 +81,9 @@ def install_once(work, index):
     return copy, elapsed, max_rss_from(r.stderr)
 
 
-def run_timing(argv, cwd, data):
+def run_timing(argv, cwd, data, env=None):
     t0 = time.perf_counter_ns()
-    p = subprocess.Popen(argv, cwd=cwd,
+    p = subprocess.Popen(argv, cwd=cwd, env=env,
                          stdin=subprocess.DEVNULL if data is None else subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if data is None:
@@ -106,8 +106,8 @@ def run_timing(argv, cwd, data):
     return first_ms, total
 
 
-def run_rss(argv, cwd, data):
-    r = subprocess.run(["/usr/bin/time", "-l", *argv], cwd=cwd,
+def run_rss(argv, cwd, data, env=None):
+    r = subprocess.run(["/usr/bin/time", "-l", *argv], cwd=cwd, env=env,
                        input=data if data is not None else b"",
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
     if data is None:
@@ -159,6 +159,10 @@ def main():
             ],
             "native-built": lambda name: [str(native_dir / name[:-4])],
         }
+        mode_env = {
+            "installed-jit": {**os.environ, "ZINCAR_NO_NATIVE_DISPATCH": "1"},
+            "native-built": None,
+        }
         results = {}
         for mode in modes:
             for case_name, _, _ in cases:
@@ -171,7 +175,7 @@ def main():
             for mode in order:
                 for case_name, name, case_data in (cases if rnd % 2 == 0 else list(reversed(cases))):
                     argv = modes[mode](name)
-                    first, total = run_timing(argv, exec_dir, case_data)
+                    first, total = run_timing(argv, exec_dir, case_data, env=mode_env[mode])
                     if first is not None:
                         results[(mode, case_name)]["first"].append(first)
                     results[(mode, case_name)]["total"].append(total)
@@ -182,7 +186,8 @@ def main():
                 order.reverse()
             for mode in order:
                 for case_name, name, case_data in (cases if rnd % 2 == 0 else list(reversed(cases))):
-                    results[(mode, case_name)]["rss"].append(run_rss(modes[mode](name), exec_dir, case_data))
+                    results[(mode, case_name)]["rss"].append(
+                        run_rss(modes[mode](name), exec_dir, case_data, env=mode_env[mode]))
 
     print("RSS = /usr/bin/time -l maximum resident set size: single-process maximum across the"
           " process tree, not the sum of simultaneously live processes.")

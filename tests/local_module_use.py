@@ -1,4 +1,5 @@
 """Explicit local source sets do not bind module names to paths."""
+import os
 from pathlib import Path
 import subprocess
 
@@ -43,7 +44,9 @@ fn hidden() i64 { return 0; }
         )
 
     def driver(*args):
-        return subprocess.run([*cli, *args], cwd=root, env=env, capture_output=True, timeout=90)
+        source_env = dict(os.environ if env is None else env)
+        source_env["ZINCAR_NO_NATIVE_DISPATCH"] = "1"
+        return subprocess.run([*cli, *args], cwd=root, env=source_env, capture_output=True, timeout=90)
 
     windows = target == "windows-x86_64"
     exe = work / ("app.exe" if windows else "app")
