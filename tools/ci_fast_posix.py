@@ -12,6 +12,8 @@ import os
 from pathlib import Path
 import runpy
 import signal
+import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,24 +38,28 @@ def check_checkout(root, expected):
         raise ValueError("fast CI requires clean staged source")
 
 
-def names(target):
+def names(target, native=False):
     tail = SUFFIX[target]
     seed = (f"seed1.{target}", f"seed-as.{target}")
     live = ("zincar1" + tail, "zincar1.base" + tail, "zincar-as" + tail)
     strict = ("test/zincar1", "test/zincar-as", "test/zincar-be")
-    return seed + live + strict, tuple(name + ".origin" for name in live + strict)
+    return (() if native else seed) + live + strict, tuple(name + ".origin" for name in live + strict)
 
 
-def read_prepared(cache, target):
-    binaries, origins = names(target)
+def read_prepared(cache, target, native=False):
+    binaries, origins = names(target, native)
     data = {name: FROZEN["read_regular"](cache / name, FROZEN["MAX_TOOL"])
             for name in binaries}
     data.update({name: FROZEN["read_regular"](cache / name, 256) for name in origins})
+    if native:
+        for ext in ("sources", "sha256"):
+            name = f"native-checkout.{target}.{ext}"
+            data[name] = FROZEN["read_regular"](cache / name, FROZEN["MAX_MANIFEST"])
     return data
 
 
 def materialize(root, target, payload):
-    binaries, _ = names(target)
+    binaries, _ = names(target, not os.path.lexists(root / "bootstrap.lock"))
     dest = root / ".build"
     if os.path.lexists(dest):
         raise ValueError("fast CI destination is not clean")
@@ -68,7 +74,76 @@ def materialize(root, target, payload):
         stage.rename(dest)
 
 
+def stage_native_checkout(source, work):
+    """Copy exact tracked regular inputs, never the caller's cache."""
+    files = subprocess.check_output(["git", "ls-files", "-z"], cwd=source).split(b"def baseline_inputs(args, target):
+")
+    for raw in files:
+        if not raw:
+            continue
+        rel = Path(os.fsdecode(raw))
+        path = source / rel
+        if (rel.is_absolute() or ".." in rel.parts or path.resolve() != path
+                or not path.is_file()):
+            raise ValueError(f"unexpected tracked source entry: {rel}")
+        FROZEN["normal_entry"](path, stat.S_ISREG)
+        dest = work / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(path, dest)
+    if os.path.lexists(work / "bootstrap.lock"):
+        raise ValueError("native predecessor cannot reconstruct a historical checkout")
+
+
+def native_baseline_inputs(args, target):
+    if not args.base_sha or revision(ROOT) != args.base_sha:
+        raise ValueError("native fast proof requires the exact trusted Git base")
+    names = FROZEN["native_names"](target)
+    entries = BUNDLE["read_archive"](args.archive, args.archive_sha256, names)
+    identity = FROZEN["native_identity"](ROOT, target, args.base_sha,
+                                         entries["source.manifest"])
+    with tempfile.TemporaryDirectory(prefix="zincar-native-fast-") as tmp:
+        parent = Path(tmp).resolve()
+        folder = parent / "verified"
+        BUNDLE["stage"](entries, folder)
+        verified = FROZEN["metadata"](folder, target, identity, args.manifest_sha256)
+        pair = tuple(folder / role for role in names[:2])
+        for path in pair:
+            path.write_bytes(verified[path.name])
+            path.chmod(0o700)
+        work = parent / "source"
+        work.mkdir()
+        stage_native_checkout(args.source_root, work)
+        with FROZEN["isolated_process"](work, target):
+            if target == WINDOWS:
+                win = runpy.run_path(str(work / "tools/windows_cold.py"))
+                win["native"](pair, False)
+                current = tuple(work / "bin" / name for name in ("zincar1.exe", "zincar-as.exe"))
+                result = tuple(FROZEN["read_regular"](path, FROZEN["MAX_TOOL"]) for path in current)
+                FROZEN["BOOT"]["publish_windows"](work / ".build/windows-x86_64", *result)
+                for gate in FROZEN["GATES"]:
+                    subprocess.run([*PY, "tools/" + gate, target, *current], cwd=work, check=True)
+            else:
+                manifest = parent / "current.sources"
+                with manifest.open("wb") as output:
+                    subprocess.run(["sh", "tools/bootstrap.sh", "--manifest-only"],
+                                   stdout=output, cwd=work, check=True)
+                tools = runpy.run_path(str(work / "bin/zincar"))["Tools"](target, "native-auto")
+                current = FROZEN["verify_posix"](work, target, tools, pair, native_manifest=manifest)
+                result = read_prepared(work / ".build", target, native=True)
+                for name, path in zip(("test/zincar1", "test/zincar-as"), current):
+                    if result[name] != path.read_bytes():
+                        raise ValueError("native fast proof and prepared pair disagree")
+            if (work / ".build/anchor").exists():
+                raise ValueError("native fast proof replayed historical anchors")
+        return result
+
+
 def baseline_inputs(args, target):
+    native = not os.path.lexists(ROOT / "bootstrap.lock")
+    if native != (not os.path.lexists(args.source_root / "bootstrap.lock")):
+        raise ValueError("trusted predecessor and current checkout use different bootstrap roots")
+    if native:
+        return native_baseline_inputs(args, target)
     tool_names = FROZEN["tool_names"](target)
     entries = BUNDLE["read_archive"](args.archive, args.archive_sha256, tool_names)
     with tempfile.TemporaryDirectory(prefix="zincar-frozen-fetch-") as t:
@@ -109,14 +184,17 @@ def snapshot(root, target):
     d = root / ".build"
     if (d / "anchor").exists():
         raise ValueError("fast native test unexpectedly replayed frozen anchors")
-    return {k: hashlib.sha256(v).hexdigest() for k, v in read_prepared(d, target).items()}
+    return {k: hashlib.sha256(v).hexdigest() for k, v in read_prepared(d, target, not os.path.lexists(root / "bootstrap.lock")).items()}
 
 
 def prepare_installed(root, target, payload):
     materialize(root, target, payload)
     stage = root / ".build"
-    FROZEN["BOOT"]["publish_posix_install"](root, target, stage / "test/zincar1",
-                                           stage / "test/zincar-as")
+    if os.path.lexists(root / "bootstrap.lock"):
+        compiler, assembler = stage / "test/zincar1", stage / "test/zincar-as"
+    else:
+        compiler, assembler = (stage / (name + SUFFIX[target]) for name in ("zincar1", "zincar-as"))
+    FROZEN["BOOT"]["publish_posix_install"](root, target, compiler, assembler)
 
 
 def check_unchanged(before, root, target, message):

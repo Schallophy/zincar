@@ -247,13 +247,16 @@ def worker(work, mode, target):
         raise ValueError("unknown staged worker phase")
 
 
-def verify_posix(work, target, tools, frozen, token_previous, token_pair, function_pair):
+def verify_posix(work, target, tools, frozen, token_previous=None, token_pair=None,
+                 function_pair=None, *, native_manifest=None):
     compiler, assembler = frozen
     start = perf_counter()
     tag = "--target=" + target
     test = work / ".build/test"
     test.mkdir(parents=True)
-    if tools.build_test_tools(str(compiler), str(assembler), tools.anchor_label()) != 0:
+    label = (tools.anchor_label() if native_manifest is None else
+             "native-predecessor:" + sha(native_manifest.read_bytes()))
+    if tools.build_test_tools(str(compiler), str(assembler), label) != 0:
         raise ValueError("could not reconstruct PR compiler and assembler")
     compiler1, assembler1 = test / "zincar1", test / "zincar-as"
 
@@ -263,11 +266,11 @@ def verify_posix(work, target, tools, frozen, token_previous, token_pair, functi
             raise ValueError(f"{argv}: expected exit {status}; got {p.returncode}: {p.stderr[-1200:]!r}")
         return p.stdout
 
-    def compile_file(build_with, source, output, flags=()):
+    def compile_file(build_with, source, output, flags=(), assemble_with=assembler1):
         cas = output.with_suffix(".s")
         code = run([build_with, source, tag, *flags])
         cas.write_bytes(code)
-        data = run([assembler1, cas, tag])
+        data = run([assemble_with, cas, tag])
         output.write_bytes(data)
         output.chmod(0o700)
         return code, data
@@ -279,6 +282,14 @@ def verify_posix(work, target, tools, frozen, token_previous, token_pair, functi
     b, third = compile_file(compiler2, "compiler/main.zcr", compiler3, main_flags)
     if not second or second != third or second != compiler1.read_bytes() or a != b:
         raise ValueError("current-tool generations do not converge")
+    if native_manifest is not None:
+        _, assembler2 = compile_file(compiler1, "compiler/as.zcr", test / "as2",
+                                     [policy["COMPILER_STACK"], *policy["live_as_module_args"]()])
+        _, assembler3 = compile_file(compiler3, "compiler/as.zcr", test / "as3",
+                                     [policy["COMPILER_STACK"], *policy["live_as_module_args"]()],
+                                     assemble_with=test / "as2")
+        if not assembler2 or assembler2 != assembler3 or assembler2 != assembler1.read_bytes():
+            raise ValueError("current assembler generations do not converge")
     for source, want in (("examples/fib.zcr", 55), ("examples/samples.zcr", 42),
                          ("examples/result.zcr", 42)):
         probe = test / "probe"
@@ -286,21 +297,40 @@ def verify_posix(work, target, tools, frozen, token_previous, token_pair, functi
         run([probe], status=want)
     print(f"Fast current reconstruction and convergence: {perf_counter() - start:.3f} s", flush=True)
 
-    # Some policy gates call the public launcher. Give it its normal live
-    # optimized tool pair, built only in this private PR stage. Otherwise
-    # its own cold-start path silently replays all historical anchors.
-    start = perf_counter()
-    if tools.build_asm(str(compiler), str(assembler), tools.anchor_label()) != 0:
-        raise ValueError("could not reconstruct the public launcher assembler")
-    shutil.copy2(compiler1, tools.base)
-    tools.set_live_main_origin(tools.base, tools.anchor_label(), tools.live_main_args())
-    tools.ensure_tools()  # still builds the small seed to preserve launcher behavior
-    print(f"Fast public-tool setup (including original seed): {perf_counter() - start:.3f} s", flush=True)
+    if native_manifest is not None:
+        start = perf_counter()
+        if tools.build_asm(str(compiler3), str(assembler1), label) != 0:
+            raise ValueError("could not reconstruct current optimized assembler")
+        if tools.build_base(str(compiler3), label) != 0:
+            raise ValueError("could not reconstruct current base compiler")
+        if Path(tools.base).read_bytes() != compiler3.read_bytes():
+            raise ValueError("current base compiler differs from verified pair")
+        modules = tools.live_main_args()
+        argv = [tools.base, str(work / "compiler/main.zcr"), "--opt", tag,
+                policy["COMPILER_STACK"], *modules]
+        if tools.compile_then_assemble(argv, tools.asm, tools.c1, cwd=str(work)):
+            raise ValueError("could not reconstruct current optimized compiler")
+        tools.set_live_main_origin(tools.c1, "opt:" + label, modules)
+        subprocess.run(["sh", "tools/checkout-bootstrap-cache.sh", "record",
+                        native_manifest], cwd=work, check=True)
+        print(f"Fast native checkout tool setup: {perf_counter() - start:.3f} s", flush=True)
+        start = perf_counter()
+    else:
+        # Some policy gates call the public launcher. Give it its normal live
+        # optimized tool pair, built only in this private PR stage. Otherwise
+        # its own cold-start path silently replays all historical anchors.
+        start = perf_counter()
+        if tools.build_asm(str(compiler), str(assembler), tools.anchor_label()) != 0:
+            raise ValueError("could not reconstruct the public launcher assembler")
+        shutil.copy2(compiler1, tools.base)
+        tools.set_live_main_origin(tools.base, tools.anchor_label(), tools.live_main_args())
+        tools.ensure_tools()  # still builds the small seed to preserve launcher behavior
+        print(f"Fast public-tool setup (including original seed): {perf_counter() - start:.3f} s", flush=True)
 
-    start = perf_counter()
-    token = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
-    token["verify"](work, target, token_previous, *token_pair)
-    token["verify_functions"](work, target, token_pair[0], *function_pair)
+        start = perf_counter()
+        token = runpy.run_path(str(work / "tests/bootstrap_token_anchor.py"))
+        token["verify"](work, target, token_previous, *token_pair)
+        token["verify_functions"](work, target, token_pair[0], *function_pair)
     for gate in GATES:
         subprocess.run([*PY, "tools/" + gate, target, compiler3, assembler1],
                        cwd=work, check=True)
