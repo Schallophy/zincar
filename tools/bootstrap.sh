@@ -6,14 +6,14 @@ export LC_ALL=C
 # verification or publication destinations.
 unset ZINCAR_NATIVE_EXPORT ZINCAR_NATIVE_INPUT_MANIFEST ZINCAR_BOOTSTRAP_A64_OUTPUT ZINCAR_BOOTSTRAP_INTEL_OUTPUT ZINCAR_BOOTSTRAP_WIN_OUTPUT
 usage() {
-    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST] [--verbose]' >&2
+    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]' >&2
     exit 2
 }
 mode=${1:---cold}
 verbose=0
 case "$mode" in
-    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST] [--verbose]'; exit 0 ;;
-    --cold|--audit) if [ "$#" -gt 0 ]; then shift; fi ;;
+    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY | --verify-sources MANIFEST | --manifest-only] [--verbose]'; exit 0 ;;
+    --cold|--audit|--manifest-only) if [ "$#" -gt 0 ]; then shift; fi ;;
     --verify-sources)
         [ "$#" -eq 2 ] || usage
         manifest="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
@@ -63,6 +63,18 @@ inventory() (
     sort "$work/inputs" > "$work/sorted"
 )
 inventory
+if [ "$mode" = --manifest-only ]; then
+    (
+        cd "$root"
+        while IFS= read -r file; do
+            case "$target" in
+                linux-*) sha256sum "$file" ;;
+                *) shasum -a 256 "$file" ;;
+            esac
+        done < "$work/sorted"
+    )
+    exit
+fi
 if [ "$mode" = --verify-sources ]; then
     [ -f "$manifest" ] && [ ! -L "$manifest" ] || exit 1
     # Compare the inventory as well as every digest. Additions and removals

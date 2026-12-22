@@ -19,6 +19,18 @@ FROZEN = runpy.run_path(str(ROOT / "tools/anchor_artifact.py"))
 BASE = "a" * 40
 TARGET = "linux-x86_64"
 
+# Exercise the old authorization protocol even after its production snapshots
+# are removed. Its recipe fixture is then synthetic, while native receipt
+# tests below exercise the new exact-base/source verification contract.
+if not (ROOT / "bootstrap.lock").exists():
+    def historical_recipe(work, target, source):
+        return {"format": FROZEN["ARTIFACT_FORMAT"], "target": target,
+                "chain": [{"name": "historical-fixture"}],
+                "recipe": {"fixture": "a" * 64}}
+
+    FROZEN["stage"] = historical_recipe
+    TRIAL["frozen"].__globals__["_FROZEN"] = FROZEN
+
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
@@ -101,6 +113,45 @@ class Fixtures:
         })
         cls.entries = {"manifest.json": cls.manifest, **tools}
         cls.archive = make_archive(cls.entries)
+
+
+class NativeReceiptTests(unittest.TestCase):
+    def test_native_exact_inventory_and_base_and_source_gate(self):
+        names = FROZEN["native_names"](TARGET)
+        source = b"verified source fixture\n"
+        identity = {"format": FROZEN["NATIVE_ARTIFACT_FORMAT"], "target": TARGET,
+                    "revision": BASE, "source_manifest_sha256": sha(source)}
+        tools = {names[0]: b"cc", names[1]: b"as", "source.manifest": source}
+        raw = FROZEN["json_bytes"]({**identity, "tools": {
+            name: sha(data) for name, data in tools.items()}})
+        entries = {"manifest.json": raw, **tools}
+        archive = make_archive(entries)
+        decoded, verified = TRIAL["decode_archive"](archive, sha(archive), sha(raw), TARGET)
+        self.assertEqual(decoded, entries)
+        self.assertEqual(verified, raw)
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            candidate = base / "pr"
+            candidate.mkdir()
+            recipe = mock.Mock(return_value=identity)
+            proof = {**FROZEN, "native_identity": recipe}
+            check = TRIAL["check_recipe"]
+            with mock.patch.dict(check.__globals__, {"ROOT": base, "frozen": lambda: proof}), \
+                    mock.patch.object(subprocess, "check_output", return_value=b"lib/math.zcr\0"):
+                self.assertEqual(check(decoded, raw, TARGET, candidate, BASE), identity)
+                recipe.assert_called_once_with(base, TARGET, BASE, source)
+                with self.assertRaisesRegex(ValueError, "exact base revision"):
+                    check(decoded, raw, TARGET, candidate, "b" * 40)
+                with mock.patch.object(subprocess, "check_output",
+                                       return_value=b"tools/bootstrap.sh\0"):
+                    with self.assertRaisesRegex(TRIAL["Unavailable"], "bootstrap-critical"):
+                        check(decoded, raw, TARGET, candidate, BASE)
+                altered = {**decoded, names[0]: b"wrong compiler"}
+                with self.assertRaisesRegex(ValueError, "tool digest mismatch"):
+                    check(altered, raw, TARGET, candidate, BASE)
+                (candidate / "bootstrap.lock").write_bytes(b"")
+                with self.assertRaisesRegex(TRIAL["Unavailable"], "native source-root"):
+                    check(decoded, raw, TARGET, candidate, BASE)
 
 
 class PinTests(unittest.TestCase):

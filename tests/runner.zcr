@@ -605,7 +605,7 @@ fn main(hp, sp) i64 {
     tst_path(xbe, toolsdir, "zincar-be");
     // Only the transitional checkout-build suite preloads the historical seed pair.
     // The seed and trust suites each build their own historical inputs independently.
-    if (legacy_build_selected != 0 &&
+    if (legacy_build_selected != 0 && sys_access("bootstrap.lock", 0) == 0 &&
         (copy_file(xs1, ts1, env) != 0 || copy_file(xsa, tsa, env) != 0)) {
         tst_out("runner: build suite requires the legacy seed pair\n");
         return runner_finish(2, scratch, env, keep_scratch);
@@ -752,7 +752,31 @@ fn main(hp, sp) i64 {
     // Bootstrap self-host is independent of the suite pool: it builds the anchor chain in its own temp
     // directory. It is the trust chain, so it runs only with --trust (CI); a local full run
     // uses the already built tools. Start it in the background when it does run.
-    if (trust != 0) {
+    if (trust != 0 && sys_access("bootstrap.lock", 0) != 0) {
+        // Native trust independently reconstructs the current pair and
+        // runs the same live policy gates, without historical predecessors.
+        boot_log = alloc(256);
+        tst_path(boot_log, scratch, "bootstrap.log");
+        if (tst_write_str(boot_log, "", env) != 0) {
+            tst_out("native bootstrap: cannot create log\n");
+            failures = failures + 1;
+        } else {
+            let bav = alloc(7 * 8);
+            put64(bav + 0, "/bin/sh");
+            put64(bav + 8, "tools/native-trust-gates.sh");
+            put64(bav + 16, target);
+            put64(bav + 24, tz1);
+            put64(bav + 32, tzas);
+            put64(bav + 40, python);
+            put64(bav + 48, 0);
+            boot_pid = spawn_logged(bav, env, boot_log);
+            if (boot_pid < 0) {
+                tst_out("native bootstrap: spawn failed\n");
+                failures = failures + 1;
+                boot_pid = 0;
+            }
+        }
+    } else if (trust != 0) {
     let boot_bin = alloc(256);
     tst_path(boot_bin, scratch, "bootstrap");
     if (build_program(tz1, tzas, "tests/bootstrap.zcr", tflag, boot_bin, env) != 0) {

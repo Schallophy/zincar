@@ -66,13 +66,31 @@ class TestPhases(unittest.TestCase):
             return PHASES["exercise"](self.roots, parallel=parallel, job_factory=self.job, **kw)
 
     def compare(self, parallel):
+        # Use an explicit cross-process handshake: macOS Python 3.9
+        # monotonic timestamps are only comparable within one process.
+        sync = """
+cold_done = t.parent / 'cold-done'
+installed_started = t.parent / 'installed-started'
+if phase == 'installed':
+    assert cold_done.exists() != PARALLEL
+    installed_started.touch()
+elif PARALLEL:
+    deadline = time.monotonic() + 5
+    while not installed_started.exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert installed_started.exists(), 'installed phase did not overlap cold'
+"""
         for role in self.roots:
-            self.write(PHASE_CODE.replace("SLEEP", "0.6").replace("EXIT", "0"), role)
+            code = PHASE_CODE.replace("start = time.monotonic()", sync.replace("PARALLEL", repr(parallel)) +
+                                      "\nstart = time.monotonic()")
+            code = code.replace("ending = time.monotonic()",
+                                "ending = time.monotonic()\nif phase == 'cold': cold_done.touch()")
+            self.write(code.replace("SLEEP", "0.6").replace("EXIT", "0"), role)
         self.invoke(parallel)
         records = [json.loads((root / "envelope.json").read_text()) for root in self.roots.values()]
         self.assertEqual([r[0] for r in records], ["cold", "installed"])
         self.assertNotEqual(records[0][1], records[1][1])
-        self.assertEqual(records[1][2] < records[0][3], parallel)
+        self.assertTrue(all(r[3] >= r[2] for r in records))
         self.assertFalse(any(Path(r[1]).exists() for r in records))
         self.assertIn("fixture phase cold", self.output.getvalue())
         self.assertIn("fixture phase installed", self.output.getvalue())
