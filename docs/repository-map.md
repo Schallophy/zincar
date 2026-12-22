@@ -43,6 +43,29 @@ the binaries. For comparisons, use two fresh checkouts or worktrees pinned
 to exact commits. The [test guide](../tests/README.md) lists suite names and
 local quick, cached and full testing options.
 
+On Linux x86-64 and either native macOS architecture, the transitional
+checkout launcher can explicitly use the native source root to prepare its
+development tools:
+
+```sh
+./bin/zincar --bootstrap=native rebootstrap
+./bin/zincar --bootstrap=native build examples/fib.zcr -o /tmp/fib
+./bin/zincar --bootstrap=native test math
+```
+
+These commands rebuild the current test, base and optimized tools from the
+verified native pair, without preparing or using historical seed binaries
+or production anchors. The checkout launcher itself still uses Python.
+The explicit native mode forces a source rebuild per invocation. On a POSIX
+checkout without the historical lock, ordinary builds and named live suites
+select the native root automatically. Subsequent development invocations
+check the exact source inventory and content digests and all six cached tools
+and origin files before reuse; a mismatch triggers a fresh native build.
+This local cache is not a cold-audit proof. With the historical lock present,
+the legacy automatic, self and anchor routes are unchanged during migration.
+The legacy build/seed/trust test suites and installed single-file JIT
+remain separate until their replacement paths have equivalent coverage.
+
 Ordinary caches and pinned input trees are different. A stale installed
 tool pair can be rebuilt; the auditable native roots, restricted seed sources and verified source
 bridge make an independent rebuild possible. Keep the restricted
