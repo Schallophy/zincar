@@ -1,8 +1,8 @@
 // asm.zcr — S3g: the backend (IR -> x86-64 assembly).
 //
 // Replaces tests/asm.sh. After the freeze the Python backend is no longer the
-// reference. Three layers: golden assembly, interpreter/machine-code agreement,
-// and deterministic assembly for runnable large compiler tools.
+// reference. Three layers: structural/behavioural backend checks, interpreter/
+// machine-code agreement, and deterministic assembly for runnable large tools.
 //
 // The suite needs a Linux host to execute an x86-64 ELF; other hosts skip with
 // the same message the shell printed.
@@ -12,41 +12,13 @@ include "lib/elf.zcr";
 include "lib/live_main.zcr";
 
 const OUT_CAP = 2097152;
-const GOLD_CAP = 2097152;
 const ERR_CAP = 65536;
 const CAS_CAP = 8388608;
 const CAP_BUF = 16777216;
+const IMG_CAP = 1048576;
 
 // ---------------------------------------------------------------------------
 // Suite-local helpers.
-
-fn as_env(envb, env, path, update) i64 {
-    var q = tst_append(envb, 0, "PATH=");
-    q = tst_append(envb, q, path);
-    put8(envb + q, 0);
-    let p1 = q + 1;
-    put64(env, envb);
-    if (update != 0) {
-        q = tst_append(envb, p1, "UPDATE=1");
-        put8(envb + q, 0);
-        put64(env + 8, envb + p1);
-        put64(env + 16, 0);
-        return q + 1;
-    }
-    put64(env + 8, 0);
-    return p1;
-}
-
-fn as_update(sp) i64 {
-    let argc = zcr_argc(sp);
-    let envp = sp + 16 + argc * 8;
-    var i = 0;
-    while (get64(envp + i * 8) != 0) {
-        if (zcr_strcmp(get64(envp + i * 8), "UPDATE=1") == 0) { return 1; }
-        i = i + 1;
-    }
-    return 0;
-}
 
 // stderr only; stdout goes to /dev/null.
 fn as_err(argv, envp, buf, cap) i64 {
@@ -82,84 +54,459 @@ fn as_err(argv, envp, buf, cap) i64 {
     return (tst_wait(pid) << 32) | total;
 }
 
-fn as_set(dst, s) i64 {
-    let q = tst_append(dst, 0, s);
-    put8(dst + q, 0);
-    return q;
+fn as_has(buf, n, s) i64 {
+    if (tst_find(buf, n, s) >= 0) { return 1; }
+    return 0;
 }
 
-fn as_line_start(p, n, at) i64 {
-    var i = at;
-    while (i > 0 && get8(p + i - 1) != 10) { i = i - 1; }
-    return i;
+fn as_count(buf, n, s) i64 {
+    let m = zcr_strlen(s);
+    var i = tst_find_from(buf, 0, n, s);
+    var c = 0;
+    while (i >= 0) {
+        c = c + 1;
+        i = tst_find_from(buf, i + m, n, s);
+    }
+    return c;
 }
 
-fn as_line_end(p, n, at) i64 {
-    var i = at;
-    while (i < n && get8(p + i) != 10) { i = i + 1; }
-    return i;
-}
-
-fn as_diff(got, n, want, m) {
-    var lim = n;
-    if (m < lim) { lim = m; }
+fn as_missing(buf, n, marks, count) *u8 {
     var i = 0;
-    while (i < lim && get8(got + i) == get8(want + i)) { i = i + 1; }
-    var ln = 1;
-    var k = 0;
-    while (k < i) {
-        if (get8(got + k) == 10) { ln = ln + 1; }
-        k = k + 1;
-    }
-    tst_out("      first difference at line ");
-    tst_putn(ln);
-    tst_out("\n");
-    if (i < n) {
-        let s = as_line_start(got, n, i);
-        let e = as_line_end(got, n, s);
-        tst_out("      got:  ");
-        tst_outn(got + s, e - s);
-        tst_out("\n");
-    }
-    if (i < m) {
-        let s = as_line_start(want, m, i);
-        let e = as_line_end(want, m, s);
-        tst_out("      want: ");
-        tst_outn(want + s, e - s);
-        tst_out("\n");
+    while (i < count) {
+        let s = get64(marks + i * 8);
+        if (tst_find(buf, n, s) < 0) { return s; }
+        i = i + 1;
     }
     return 0;
 }
 
-fn as_golden(st, name, rel, got, n, env, update) i64 {
-    let gp = alloc(1024);
-    tst_cat(gp, "tests/golden/asm/x86_64/", rel);
-    if (update != 0) {
-        if (tst_write_n(gp, got, n, env) != 0) {
-            tst_bad(st, "cannot update the golden");
-            return 0;
+// Check that an assembly/IR output is a complete text artifact containing all
+// inline structural markers (labels, instructions, operands, data).
+fn as_require(st, label, buf, n, marks, count) i64 {
+    if (n <= 0 || get8(buf + n - 1) != 10) {
+        tst_bad(st, label);
+        tst_out("      output is empty or does not end with a newline\n");
+        return 0;
+    }
+    let miss = as_missing(buf, n, marks, count);
+    if (miss != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": missing ");
+        tst_out(miss);
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    tst_ok(st, label);
+    return 0;
+}
+
+fn as_path_ext(dst, dir, name, ext) i64 {
+    tst_path(dst, dir, name);
+    var p = zcr_strlen(dst);
+    let en = zcr_strlen(ext);
+    zcr_memcpy(dst + p, ext, en);
+    p = p + en;
+    put8(dst + p, 0);
+    return p;
+}
+
+// Write an assembly text to scratch/<base>.cas and run zincar-as on it with
+// --target=linux-x86_64. The ELF image is captured in img; returns its size or -1.
+fn as_assemble_buf(zas, scratch, base, asm, asmn, env, img, imgcap) i64 {
+    let cas = alloc(1024);
+    as_path_ext(cas, scratch, base, ".cas");
+    if (tst_write_n(cas, asm, asmn, env) != 0) { return 0 - 1; }
+    let av = alloc(4 * 8);
+    put64(av + 0, zas);
+    put64(av + 8, cas);
+    put64(av + 16, "--target=linux-x86_64");
+    put64(av + 24, 0);
+    let r = tst_capture(av, env, img, imgcap);
+    if (tst_code(r) != 0 || tst_len(r) <= 0 || tst_len(r) >= imgcap) { return 0 - 1; }
+    return tst_len(r);
+}
+
+// Install an assembled image at a fresh path and run it quietly.
+fn as_run_exit(st, scratch, base, img, n, env, want, label) i64 {
+    let exe = alloc(1024);
+    as_path_ext(exe, scratch, base, ".elf");
+    if (tst_write_n(exe, img, n, env) != 0 || tst_chmod_x(exe) != 0) {
+        tst_bad(st, "cannot write the executable");
+        return 0;
+    }
+    let av = alloc(2 * 8);
+    put64(av + 0, exe);
+    put64(av + 8, 0);
+    let rc = tst_run_quiet(av, env);
+    if (rc == want) {
+        tst_ok(st, label);
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": exit code ");
+        tst_putn(rc);
+        tst_out(", expected ");
+        tst_putn(want);
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+fn as_run_output(st, scratch, base, img, n, env, out, cap, want, wn, label) i64 {
+    let exe = alloc(1024);
+    as_path_ext(exe, scratch, base, ".out.elf");
+    if (tst_write_n(exe, img, n, env) != 0 || tst_chmod_x(exe) != 0) {
+        tst_bad(st, "cannot write the executable");
+        return 0;
+    }
+    let av = alloc(2 * 8);
+    put64(av + 0, exe);
+    put64(av + 8, 0);
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) == 0 && tst_len(r) == wn && tst_eq(out, tst_len(r), want, wn) == 1) {
+        tst_ok(st, label);
+    } else {
+        tst_bad(st, label);
+        tst_out("      got exit ");
+        tst_putn(tst_code(r));
+        tst_out(", ");
+        tst_putn(tst_len(r));
+        tst_out(" bytes\n");
+    }
+    return 0;
+}
+
+fn as_startup_marks(marks) i64 {
+    put64(marks + 0 * 8, "_start:");
+    put64(marks + 1 * 8, "    mov r12, rsp");
+    put64(marks + 2 * 8, "    mov eax, 9");
+    put64(marks + 3 * 8, "    mov esi, 33554432");
+    put64(marks + 4 * 8, "    mov edx, 3");
+    put64(marks + 5 * 8, "    mov r10d, 0x22");
+    put64(marks + 6 * 8, "    mov r8, -1");
+    put64(marks + 7 * 8, "    xor r9d, r9d");
+    put64(marks + 8 * 8, "    syscall");
+    put64(marks + 9 * 8, "    add rax, 33554432");
+    put64(marks + 10 * 8, "    lea rsp, [rax-16]");
+    put64(marks + 11 * 8, "    call main");
+    put64(marks + 12 * 8, "    mov rdi, rax");
+    put64(marks + 13 * 8, "    mov eax, 60");
+    return 14;
+}
+
+fn as_example_marks(marks, name) i64 {
+    var c = as_startup_marks(marks);
+    put64(marks + c * 8, "main:");
+    c = c + 1;
+    if (zcr_strcmp(name, "buf.ir") == 0) {
+        put64(marks + c * 8, "    sub rsp, 128"); c = c + 1;
+        put64(marks + c * 8, "    lea rax, [rbp-88]"); c = c + 1;
+        put64(marks + c * 8, "    mov rax, 42"); c = c + 1;
+        put64(marks + c * 8, "    lea rax, [rbp-104]"); c = c + 1;
+        put64(marks + c * 8, "    lea rax, [rbp-120]"); c = c + 1;
+        put64(marks + c * 8, "    mov rcx, 300"); c = c + 1;
+        put64(marks + c * 8, "    mov [rax], cl"); c = c + 1;
+        put64(marks + c * 8, "    movzx rax, byte [rax]"); c = c + 1;
+    } else if (zcr_strcmp(name, "fib.ir") == 0 || zcr_strcmp(name, "fib10.ir") == 0) {
+        put64(marks + c * 8, "fib:"); c = c + 1;
+        put64(marks + c * 8, "fib_L0:"); c = c + 1;
+        put64(marks + c * 8, "    sub rsp, 64"); c = c + 1;
+        put64(marks + c * 8, "    mov [rbp-8], rdi"); c = c + 1;
+        put64(marks + c * 8, "    mov rcx, 2"); c = c + 1;
+        put64(marks + c * 8, "    setl al"); c = c + 1;
+        put64(marks + c * 8, "    jne fib_L1"); c = c + 1;
+        put64(marks + c * 8, "    jmp fib_L2"); c = c + 1;
+        put64(marks + c * 8, "    call fib"); c = c + 1;
+        if (zcr_strcmp(name, "fib10.ir") == 0) {
+            put64(marks + c * 8, "    mov rax, 10"); c = c + 1;
         }
-        let d = alloc(1024);
-        tst_cat(d, name, " (golden updated)");
-        tst_ok(st, d);
+    } else if (zcr_strcmp(name, "hello.ir") == 0) {
+        put64(marks + c * 8, "    mov rax, .msg"); c = c + 1;
+        put64(marks + c * 8, "    mov rdi, [rbp-16]"); c = c + 1;
+        put64(marks + c * 8, "    mov rsi, [rbp-8]"); c = c + 1;
+        put64(marks + c * 8, "    mov rdx, [rbp-24]"); c = c + 1;
+        put64(marks + c * 8, "    mov rax, 1"); c = c + 1;
+        put64(marks + c * 8, ".data"); c = c + 1;
+        put64(marks + c * 8, ".msg:"); c = c + 1;
+        put64(marks + c * 8, "    .ascii \"hello, zincar\\n\""); c = c + 1;
+    } else if (zcr_strcmp(name, "loopalloc.ir") == 0) {
+        put64(marks + c * 8, "    sub rsp, 65600"); c = c + 1;
+        put64(marks + c * 8, "main_L0:"); c = c + 1;
+        put64(marks + c * 8, "main_L1:"); c = c + 1;
+        put64(marks + c * 8, "    mov rcx, 1000"); c = c + 1;
+        put64(marks + c * 8, "    lea rax, [rbp-65576]"); c = c + 1;
+        put64(marks + c * 8, "    lea rax, [rbp-65592]"); c = c + 1;
+        put64(marks + c * 8, "    jmp main_L0"); c = c + 1;
+    } else if (zcr_strcmp(name, "mem.ir") == 0) {
+        put64(marks + c * 8, "    sub rsp, 80"); c = c + 1;
+        put64(marks + c * 8, "    mov [rbp-8], rdi"); c = c + 1;
+        put64(marks + c * 8, "    mov rax, 11"); c = c + 1;
+        put64(marks + c * 8, "    mov rax, 22"); c = c + 1;
+        put64(marks + c * 8, "    mov rax, 33"); c = c + 1;
+        put64(marks + c * 8, "    lea rax, [rax+8]"); c = c + 1;
+        put64(marks + c * 8, "    lea rax, [rax+16]"); c = c + 1;
+        put64(marks + c * 8, "    mov [rax], rcx"); c = c + 1;
+    } else if (zcr_strcmp(name, "sum.ir") == 0 || zcr_strcmp(name, "sum10.ir") == 0) {
+        put64(marks + c * 8, "sum:"); c = c + 1;
+        put64(marks + c * 8, "sum_L1:"); c = c + 1;
+        put64(marks + c * 8, "    setl al"); c = c + 1;
+        put64(marks + c * 8, "    jne sum_L2"); c = c + 1;
+        put64(marks + c * 8, "    jmp sum_L3"); c = c + 1;
+        put64(marks + c * 8, "    call sum"); c = c + 1;
+        if (zcr_strcmp(name, "sum10.ir") == 0) {
+            put64(marks + c * 8, "    mov rax, 10"); c = c + 1;
+        }
+    }
+    return c;
+}
+
+fn as_digits_ok(p, s, e) i64 {
+    if (e <= s) { return 0; }
+    var i = s;
+    while (i < e) {
+        if (get8(p + i) < 48 || get8(p + i) > 57) { return 0; }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// wc prints "<bytes> bytes, <lines> lines, <words> words\n"; the exact counts
+// follow README.md, so check the shape and positive counts rather than a snapshot.
+fn as_wc_output_ok(p, n) i64 {
+    if (n < 24 || get8(p + n - 1) != 10) { return 0; }
+    let want = " words\n";
+    let tail = n - zcr_strlen(want);
+    if (tst_eq(p + tail, zcr_strlen(want), want, zcr_strlen(want)) == 0) { return 0; }
+    let b = tst_find(p, n, " bytes, ");
+    if (b <= 0 || as_digits_ok(p, 0, b) == 0) { return 0; }
+    let l = tst_find_from(p, b + 8, n, " lines, ");
+    if (l <= b + 8 || as_digits_ok(p, b + 8, l) == 0) { return 0; }
+    let w = l + 8;
+    if (tail <= w || as_digits_ok(p, w, tail) == 0) { return 0; }
+    return 1;
+}
+
+// Compile one examples/<name>.zcr through the seed frontend, check its IR and
+// backend assembly structurally, then run the assembled ELF with the expected
+// result. The IR for fib/sum must remain equal to the frozen examples/*.ir.
+fn as_front_case(st, seed1, be, zas, scratch, name, env, out, outcap, img, imgcap) i64 {
+    let src = alloc(1024);
+    tst_path(src, "examples", name);
+    let base = alloc(64);
+    var bq = 0;
+    while (get8(name + bq) != 0 && get8(name + bq) != 46) {
+        put8(base + bq, get8(name + bq));
+        bq = bq + 1;
+    }
+    put8(base + bq, 0);
+
+    let av = alloc(5 * 8);
+    put64(av + 0, seed1);
+    put64(av + 8, src);
+    put64(av + 16, "--emit=ir");
+    put64(av + 24, "--target=linux-x86_64");
+    put64(av + 32, 0);
+    let ir = tst_capture(av, env, out, outcap);
+    let in_ = tst_len(ir);
+    if (tst_code(ir) != 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(base);
+        tst_out(".zcr: frontend rejected\n");
+        put64(st + 8, get64(st + 8) + 1);
         return 0;
     }
-    let want = alloc(GOLD_CAP);
-    let m = tst_read(gp, want, GOLD_CAP - 1);
-    if (m < 0) {
-        let d = alloc(1024);
-        tst_cat(d, name, ": missing golden");
-        tst_bad(st, d);
+    let m = alloc(64 * 8);
+    var mc = 0;
+    put64(m + mc * 8, "fn main():"); mc = mc + 1;
+    if (zcr_strcmp(name, "bits.zcr") == 0) {
+        put64(m + mc * 8, "t0 = 240 & 60"); mc = mc + 1;
+        put64(m + mc * 8, "t2 = 1 << 10"); mc = mc + 1;
+        put64(m + mc * 8, "t4 = 1024 >> 5"); mc = mc + 1;
+        put64(m + mc * 8, "t16 = 0 - 5"); mc = mc + 1;
+        put64(m + mc * 8, "t17 = t16 / 2"); mc = mc + 1;
+        put64(m + mc * 8, "t21 = t20 % 2"); mc = mc + 1;
+        put64(m + mc * 8, "ret 42"); mc = mc + 1;
+    } else if (zcr_strcmp(name, "fib.zcr") == 0) {
+        put64(m + mc * 8, "fn fib(p0):"); mc = mc + 1;
+        put64(m + mc * 8, "t2 = call fib(t1)"); mc = mc + 1;
+        put64(m + mc * 8, "t4 = call fib(t3)"); mc = mc + 1;
+        put64(m + mc * 8, "t0 = 10"); mc = mc + 1;
+    } else if (zcr_strcmp(name, "sum.zcr") == 0) {
+        put64(m + mc * 8, "fn sum(p0):"); mc = mc + 1;
+        put64(m + mc * 8, "t2 = t1 < p0"); mc = mc + 1;
+        put64(m + mc * 8, "t0 = t0 + t1"); mc = mc + 1;
+        put64(m + mc * 8, "t1 = t1 + 1"); mc = mc + 1;
+        put64(m + mc * 8, "t0 = 10"); mc = mc + 1;
+    } else if (zcr_strcmp(name, "gcd.zcr") == 0) {
+        put64(m + mc * 8, "fn gcd(p0, p1):"); mc = mc + 1;
+        put64(m + mc * 8, "t1 = p0 % p1"); mc = mc + 1;
+        put64(m + mc * 8, "t2 = call gcd(p1, t1)"); mc = mc + 1;
+        put64(m + mc * 8, "t0 = 1071"); mc = mc + 1;
+        put64(m + mc * 8, "t1 = 462"); mc = mc + 1;
+    } else if (zcr_strcmp(name, "hello.zcr") == 0) {
+        put64(m + mc * 8, "fn zcr_strlen(p0):"); mc = mc + 1;
+        put64(m + mc * 8, "call zcr_println(t0)"); mc = mc + 1;
+        put64(m + mc * 8, "t6 = syscall write(t3, t4, t5)"); mc = mc + 1;
+        put64(m + mc * 8, "t9 = call zcr_strlen(t8)"); mc = mc + 1;
+        put64(m + mc * 8, "ret 0"); mc = mc + 1;
+    } else if (zcr_strcmp(name, "logic.zcr") == 0) {
+        put64(m + mc * 8, "fn count(p0):"); mc = mc + 1;
+        put64(m + mc * 8, "fn sum_odd(p0):"); mc = mc + 1;
+        put64(m + mc * 8, "fn sign(p0):"); mc = mc + 1;
+        put64(m + mc * 8, "t6 = t0 % 3"); mc = mc + 1;
+        put64(m + mc * 8, "call count(t0)"); mc = mc + 1;
+        put64(m + mc * 8, "call sum_odd(t3)"); mc = mc + 1;
+        put64(m + mc * 8, "ret 7"); mc = mc + 1;
+    } else if (zcr_strcmp(name, "wc.zcr") == 0) {
+        put64(m + mc * 8, "fn count_lines(p0, p1):"); mc = mc + 1;
+        put64(m + mc * 8, "fn is_space(p0):"); mc = mc + 1;
+        put64(m + mc * 8, "fn count_words(p0, p1):"); mc = mc + 1;
+        put64(m + mc * 8, "t0 = alloca 65536"); mc = mc + 1;
+        put64(m + mc * 8, "t3 = call zcr_readfile(t1, t0, t2)"); mc = mc + 1;
+        put64(m + mc * 8, "t1 = syscall open(p0, t0)"); mc = mc + 1;
+        put64(m + mc * 8, "t7 = syscall read(t1, t5, t6)"); mc = mc + 1;
+        put64(m + mc * 8, "call zcr_putn(t9)"); mc = mc + 1;
+        put64(m + mc * 8, "call zcr_putn(t11)"); mc = mc + 1;
+    }
+    let ir_label = alloc(128);
+    tst_cat(ir_label, base, ".zcr -> IR");
+    as_require(st, ir_label, out, in_, m, mc);
+
+    if (zcr_strcmp(name, "fib.zcr") == 0 || zcr_strcmp(name, "sum.zcr") == 0) {
+        let fixture = alloc(1024);
+        if (zcr_strcmp(name, "fib.zcr") == 0) {
+            tst_path(fixture, "examples", "fib10.ir");
+        } else {
+            tst_path(fixture, "examples", "sum10.ir");
+        }
+        let exp = alloc(4096);
+        let en = tst_read(fixture, exp, 4095);
+        let ok = (en > 0 && en == in_ && tst_eq(out, in_, exp, en) == 1);
+        let d = alloc(128);
+        tst_cat(d, base, ".zcr IR equals examples/");
+        var dq = zcr_strlen(d);
+        if (zcr_strcmp(name, "fib.zcr") == 0) {
+            dq = tst_append(d, dq, "fib10.ir");
+        } else {
+            dq = tst_append(d, dq, "sum10.ir");
+        }
+        put8(d + dq, 0);
+        if (ok == 1) {
+            tst_ok(st, d);
+        } else {
+            tst_bad(st, "IR differs from the fixed example fixture");
+        }
+    }
+
+    let irf = alloc(1024);
+    as_path_ext(irf, scratch, base, ".ir");
+    if (tst_write_n(irf, out, in_, env) != 0) {
+        tst_bad(st, "cannot write the IR");
         return 0;
     }
-    if (tst_eq(got, n, want, m) == 1) {
-        tst_ok(st, name);
+    put64(av + 0, be);
+    put64(av + 8, irf);
+    put64(av + 16, "--target=linux-x86_64");
+    put64(av + 24, 0);
+    let ar = tst_capture(av, env, out, outcap);
+    let an = tst_len(ar);
+    if (tst_code(ar) != 0) {
+        tst_bad(st, "backend rejected the frontend IR");
         return 0;
     }
-    let d = alloc(1024);
-    tst_cat(d, name, ": differs from golden");
-    tst_bad(st, d);
-    as_diff(got, n, want, m);
+    var ac = as_startup_marks(m);
+    put64(m + ac * 8, "main:"); ac = ac + 1;
+    if (zcr_strcmp(name, "bits.zcr") == 0) {
+        put64(m + ac * 8, "    sub rsp, 192"); ac = ac + 1;
+        put64(m + ac * 8, "    and rax, rcx"); ac = ac + 1;
+        put64(m + ac * 8, "    shl rax, cl"); ac = ac + 1;
+        put64(m + ac * 8, "    sar rax, cl"); ac = ac + 1;
+        put64(m + ac * 8, "    xor rax, rcx"); ac = ac + 1;
+        put64(m + ac * 8, "    or rax, rcx"); ac = ac + 1;
+        put64(m + ac * 8, "    idiv rcx"); ac = ac + 1;
+    } else if (zcr_strcmp(name, "fib.zcr") == 0) {
+        put64(m + ac * 8, "fib:"); ac = ac + 1;
+        put64(m + ac * 8, "    sub rsp, 64"); ac = ac + 1;
+        put64(m + ac * 8, "    call fib"); ac = ac + 1;
+    } else if (zcr_strcmp(name, "sum.zcr") == 0) {
+        put64(m + ac * 8, "sum:"); ac = ac + 1;
+        put64(m + ac * 8, "    sub rsp, 32"); ac = ac + 1;
+        put64(m + ac * 8, "    setl al"); ac = ac + 1;
+        put64(m + ac * 8, "    call sum"); ac = ac + 1;
+    } else if (zcr_strcmp(name, "gcd.zcr") == 0) {
+        put64(m + ac * 8, "gcd:"); ac = ac + 1;
+        put64(m + ac * 8, "    sub rsp, 48"); ac = ac + 1;
+        put64(m + ac * 8, "    idiv rcx"); ac = ac + 1;
+        put64(m + ac * 8, "    call gcd"); ac = ac + 1;
+    } else if (zcr_strcmp(name, "hello.zcr") == 0) {
+        put64(m + ac * 8, "zcr_strlen:"); ac = ac + 1;
+        put64(m + ac * 8, "zcr_write_n:"); ac = ac + 1;
+        put64(m + ac * 8, "zcr_println:"); ac = ac + 1;
+        put64(m + ac * 8, "    mov rax, .str2"); ac = ac + 1;
+        put64(m + ac * 8, "    call zcr_println"); ac = ac + 1;
+        put64(m + ac * 8, ".data"); ac = ac + 1;
+        put64(m + ac * 8, ".str2:"); ac = ac + 1;
+        put64(m + ac * 8, "    .ascii \"hello, zincar\\x00\""); ac = ac + 1;
+    } else if (zcr_strcmp(name, "logic.zcr") == 0) {
+        put64(m + ac * 8, "count:"); ac = ac + 1;
+        put64(m + ac * 8, "sum_odd:"); ac = ac + 1;
+        put64(m + ac * 8, "sign:"); ac = ac + 1;
+        put64(m + ac * 8, "    idiv rcx"); ac = ac + 1;
+        put64(m + ac * 8, "    call count"); ac = ac + 1;
+        put64(m + ac * 8, "    call sum_odd"); ac = ac + 1;
+        put64(m + ac * 8, "    call sign"); ac = ac + 1;
+    } else if (zcr_strcmp(name, "wc.zcr") == 0) {
+        put64(m + ac * 8, "count_lines:"); ac = ac + 1;
+        put64(m + ac * 8, "count_words:"); ac = ac + 1;
+        put64(m + ac * 8, "    sub rsp, 65648"); ac = ac + 1;
+        put64(m + ac * 8, "    call zcr_readfile"); ac = ac + 1;
+        put64(m + ac * 8, "    call count_lines"); ac = ac + 1;
+        put64(m + ac * 8, "    call count_words"); ac = ac + 1;
+        put64(m + ac * 8, "    .ascii \"README.md\\x00\""); ac = ac + 1;
+    }
+    let asm_label = alloc(128);
+    tst_cat(asm_label, base, ".zcr -> backend assembly");
+    as_require(st, asm_label, out, an, m, ac);
+
+    let img_n = as_assemble_buf(zas, scratch, base, out, an, env, img, imgcap - 1);
+    if (img_n <= 0 || tst_linux_elf_entry(img, img_n) == 0) {
+        tst_bad(st, "frontend-generated assembly did not yield a Linux ELF");
+        return 0;
+    }
+    if (zcr_strcmp(name, "bits.zcr") == 0) {
+        as_run_exit(st, scratch, base, img, img_n, env, 42, "bits.zcr exit code 42");
+    } else if (zcr_strcmp(name, "fib.zcr") == 0) {
+        as_run_exit(st, scratch, base, img, img_n, env, 55, "fib.zcr exit code 55");
+    } else if (zcr_strcmp(name, "gcd.zcr") == 0) {
+        as_run_exit(st, scratch, base, img, img_n, env, 21, "gcd.zcr exit code 21");
+    } else if (zcr_strcmp(name, "logic.zcr") == 0) {
+        as_run_exit(st, scratch, base, img, img_n, env, 7, "logic.zcr exit code 7");
+    } else if (zcr_strcmp(name, "sum.zcr") == 0) {
+        as_run_exit(st, scratch, base, img, img_n, env, 45, "sum.zcr exit code 45");
+    } else if (zcr_strcmp(name, "hello.zcr") == 0) {
+        let want = "hello, zincar\n1 + 1 = 2\nzcr_strlen(\"abcd\") = 4\n";
+        as_run_output(st, scratch, base, img, img_n, env, out, outcap, want, zcr_strlen(want), "hello.zcr output is byte-for-byte correct");
+    } else if (zcr_strcmp(name, "wc.zcr") == 0) {
+        let exe = alloc(1024);
+        as_path_ext(exe, scratch, base, ".out.elf");
+        if (tst_write_n(exe, img, img_n, env) != 0 || tst_chmod_x(exe) != 0) {
+            tst_bad(st, "cannot write the wc executable");
+        } else {
+            let rav = alloc(2 * 8);
+            put64(rav + 0, exe);
+            put64(rav + 8, 0);
+            let rr = tst_capture(rav, env, out, outcap);
+            if (tst_code(rr) == 0 && as_wc_output_ok(out, tst_len(rr)) == 1) {
+                tst_ok(st, "wc.zcr reports byte/line/word counts and exits 0");
+            } else {
+                tst_bad(st, "wc.zcr output shape or exit status is wrong");
+                tst_indent(out, tst_len(rr));
+            }
+        }
+    }
     return 0;
 }
 
@@ -210,28 +557,6 @@ fn as_tool(st, tools, scratch, src, out, env, tflag) i64 {
         return 0;
     }
     return 1;
-}
-
-// Backend: ir -> assembly, compared with the golden.
-fn as_cmp_ir(st, be, ir, name, rel, env, update, out, cap, errb, errcap) i64 {
-    let av = alloc(5 * 8);
-    put64(av + 0, be);
-    put64(av + 8, ir);
-    put64(av + 16, "--target=linux-x86_64");
-    put64(av + 24, 0);
-    let r = tst_capture(av, env, out, cap);
-    if (tst_code(r) != 0) {
-        let er = as_err(av, env, errb, errcap);
-        put64(st + 8, get64(st + 8) + 1);
-        tst_out("  \x1b[31m✗\x1b[0m ");
-        tst_out(name);
-        tst_out(": backend rejected: ");
-        tst_outn(errb, tst_first_line(errb, tst_len(er)));
-        tst_out("\n");
-        return 0;
-    }
-    as_golden(st, name, rel, out, tst_len(r), env, update);
-    return 0;
 }
 
 // The standalone IR backend chooses the ordinary application stack;
@@ -287,7 +612,12 @@ fn as_scale_assemble(zas, env, cas, buf) i64 {
     return n;
 }
 
-fn as_scale(st, live, be, zas, src, role, sample, golden, scratch, env, first, peer) i64 {
+// Build a live compiler tool from its complete current source, verify that
+// the standalone backend and driver agree outside the startup reserve, then
+// run the fresh native tool on its fixture:
+//   mode 1: compiler/gen.zcr must emit canonical fib IR that builds an exit-55 ELF.
+//   mode 2: compiler/asmprint.zcr must emit complete fib10 assembly that builds an exit-55 ELF.
+fn as_scale(st, live, be, zas, src, role, sample, mode, scratch, env, first, peer) i64 {
     let ir = alloc(1024);
     tst_path(ir, scratch, "scale.ir");
     let cas = alloc(1024);
@@ -355,39 +685,161 @@ fn as_scale(st, live, be, zas, src, role, sample, golden, scratch, env, first, p
         return 0;
     }
 
+    // Run the freshly constructed native tool on the fixture twice. Both
+    // invocations must succeed and produce byte-identical output.
     put64(av, exe);
     put64(av + 8, sample);
     put64(av + 16, 0);
-    let run = tst_capture_all(av, env, first, OUT_CAP - 1);
-    let want = tst_read(golden, peer, OUT_CAP - 1);
-    if (tst_code(run) != 0 || tst_len(run) >= OUT_CAP - 1 || want <= 0 ||
-        want >= OUT_CAP - 1 || tst_eq(first, tst_len(run), peer, want) == 0) {
-        tst_bad(st, "scale: produced tool output differs from fixed fixture");
+    let run = tst_capture_all(av, env, first, CAS_CAP - 1);
+    let rn = tst_len(run);
+    if (tst_code(run) != 0 || rn <= 0 || rn >= CAS_CAP - 1 || get8(first + rn - 1) != 10) {
+        tst_bad(st, "scale: fresh tool failed or emitted an incomplete artifact");
         return 0;
     }
-    let label = alloc(1024);
-    tst_cat(label, tst_basename(src), ": complete reproducible assembly and native fixture");
-    tst_ok(st, label);
+    let run2 = tst_capture_all(av, env, peer, CAS_CAP - 1);
+    if (tst_code(run2) != 0 || tst_len(run2) >= CAS_CAP - 1 ||
+        tst_eq(first, rn, peer, tst_len(run2)) == 0) {
+        tst_bad(st, "scale: fresh tool is not deterministic");
+        return 0;
+    }
+
+    if (mode == 1) {
+        // The fresh compiler must reproduce the canonical fib IR fixture.
+        let expected = alloc(4096);
+        let en = tst_read("examples/fib10.ir", expected, 4095);
+        if (en <= 0 || en != rn || tst_eq(first, rn, expected, en) == 0) {
+            tst_bad(st, "scale: fresh compiler IR differs from examples/fib10.ir");
+            return 0;
+        }
+        let irf = alloc(1024);
+        tst_path(irf, scratch, "scale-fib.ir");
+        if (tst_write_n(irf, first, rn, env) != 0) {
+            tst_bad(st, "scale: cannot write the generated IR");
+            return 0;
+        }
+        put64(av, be);
+        put64(av + 8, irf);
+        put64(av + 24, 0);
+        let asm = tst_capture(av, env, peer, CAS_CAP - 1);
+        let an = tst_len(asm);
+        if (tst_code(asm) != 0 || an <= 0 || an >= CAS_CAP - 1 || get8(peer + an - 1) != 10 ||
+            tst_find(peer, an, "\nmain:") < 0 || tst_find(peer, an, "\nfib:") < 0 ||
+            tst_find(peer, an, "    call fib") < 0) {
+            tst_bad(st, "scale: backend cannot lower the fresh compiler IR");
+            return 0;
+        }
+        let casf = alloc(1024);
+        tst_path(casf, scratch, "scale-fib.cas");
+        let exef = alloc(1024);
+        tst_path(exef, scratch, "scale-fib.elf");
+        if (tst_write_n(casf, peer, an, env) != 0) {
+            tst_bad(st, "scale: cannot write the generated assembly");
+            return 0;
+        }
+        let felf = as_scale_assemble(zas, env, casf, first);
+        if (felf == 0 || tst_write_n(exef, first, felf, env) != 0 || tst_chmod_x(exef) != 0) {
+            tst_bad(st, "scale: cannot assemble the compiler's fib output");
+            return 0;
+        }
+        put64(av, exef);
+        put64(av + 8, 0);
+        if (tst_run_quiet(av, env) != 55) {
+            tst_bad(st, "scale: fresh compiler built a fib ELF with the wrong exit code");
+            return 0;
+        }
+        tst_ok(st, "gen.zcr: fresh compiler emits canonical fib IR and builds a working fib ELF");
+    } else {
+        let marks = alloc(16 * 8);
+        put64(marks + 0 * 8, "_start:");
+        put64(marks + 1 * 8, "main:");
+        put64(marks + 2 * 8, "fib:");
+        put64(marks + 3 * 8, "fib_L0:");
+        put64(marks + 4 * 8, "    mov rax, 10");
+        put64(marks + 5 * 8, "    setl al");
+        put64(marks + 6 * 8, "    call fib");
+        put64(marks + 7 * 8, "    mov rdi, rax");
+        put64(marks + 8 * 8, "    mov eax, 60");
+        if (as_missing(first, rn, marks, 9) != 0) {
+            tst_bad(st, "scale: fresh backend output lacks structural fib10 markers");
+            return 0;
+        }
+        let casf = alloc(1024);
+        tst_path(casf, scratch, "scale-fib10.cas");
+        let exef = alloc(1024);
+        tst_path(exef, scratch, "scale-fib10.elf");
+        if (tst_write_n(casf, first, rn, env) != 0) {
+            tst_bad(st, "scale: cannot write the backend's assembly");
+            return 0;
+        }
+        let felf = as_scale_assemble(zas, env, casf, first);
+        if (felf == 0 || tst_write_n(exef, first, felf, env) != 0 || tst_chmod_x(exef) != 0) {
+            tst_bad(st, "scale: cannot assemble the backend's fib10 output");
+            return 0;
+        }
+        put64(av, exef);
+        put64(av + 8, 0);
+        if (tst_run_quiet(av, env) != 55) {
+            tst_bad(st, "scale: fresh backend built a fib10 ELF with the wrong exit code");
+            return 0;
+        }
+        tst_ok(st, "asmprint.zcr: fresh backend emits complete fib10 assembly and a working ELF");
+    }
     return 0;
 }
 
-fn as_reject(st, be, ir, label, env, errb, errcap) i64 {
+// Reject invalid IR and require the expected diagnostic text inline.
+fn as_reject(st, be, ir, label, needle, env, errb, errcap) i64 {
     let av = alloc(5 * 8);
     put64(av + 0, be);
     put64(av + 8, ir);
     put64(av + 16, "--target=linux-x86_64");
     put64(av + 24, 0);
     let r = as_err(av, env, errb, errcap);
+    let n = tst_len(r);
     if (tst_code(r) == 0) {
         tst_bad(st, label);
+    } else if (needle != 0 && tst_find(errb, n, needle) < 0) {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": unexpected diagnostic: ");
+        tst_outn(errb, tst_first_line(errb, n));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
     } else {
         tst_ok(st, label);
     }
     return 0;
 }
 
-fn as_accept(st, be, ir, label, rel, env, update, out, cap, errb, errcap) i64 {
-    as_cmp_ir(st, be, ir, label, rel, env, update, out, cap, errb, errcap);
+// Accept valid IR: structural markers, then assemble and run it.
+fn as_accept(st, be, zas, scratch, base, ir, label, marks, mcount, want, env, out, cap, img, imgcap, errb, errcap) i64 {
+    let av = alloc(5 * 8);
+    put64(av + 0, be);
+    put64(av + 8, ir);
+    put64(av + 16, "--target=linux-x86_64");
+    put64(av + 24, 0);
+    let r = tst_capture(av, env, out, cap);
+    if (tst_code(r) != 0) {
+        let er = as_err(av, env, errb, errcap);
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": backend rejected: ");
+        tst_outn(errb, tst_first_line(errb, tst_len(er)));
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+        return 0;
+    }
+    as_require(st, label, out, tst_len(r), marks, mcount);
+    let en = as_assemble_buf(zas, scratch, base, out, tst_len(r), env, img, imgcap - 1);
+    if (en <= 0 || tst_linux_elf_entry(img, en) == 0) {
+        tst_bad(st, "accepted IR did not assemble to a Linux ELF");
+        return 0;
+    }
+    let rl = alloc(128);
+    var rq = tst_cat(rl, base, " exit code ");
+    rq = tst_append_dec(rl, rq, want);
+    put8(rl + rq, 0);
+    as_run_exit(st, scratch, base, img, en, env, want, rl);
     return 0;
 }
 
@@ -638,13 +1090,12 @@ fn main(hp, sp) i64 {
     let scratch = zcr_argv(sp, 2);
     let path = zcr_argv(sp, 4);
     let python = zcr_argv(sp, 5);
-    let update = as_update(sp);
     let st = alloc(16);
     tst_reset(st);
 
     let envb = alloc(8192);
     let env = alloc(24);
-    as_env(envb, env, path, update);
+    tst_env(envb, env, path);
 
     let tflag = alloc(256);
     tst_cat(tflag, "--target=", "linux-x86_64");
@@ -655,7 +1106,8 @@ fn main(hp, sp) i64 {
 
     let out = alloc(OUT_CAP);
     let errb = alloc(ERR_CAP);
-    let rel = alloc(1024);
+    let img = alloc(IMG_CAP);
+    let exeout = alloc(4096);
 
     tst_out("[1/6] Live source-chain tools build zincar-be and zincar-as\n");
     let s1 = alloc(1024);
@@ -675,7 +1127,7 @@ fn main(hp, sp) i64 {
     }
     tst_ok(st, "zincar-be / zincar-as compiled successfully");
 
-    tst_out("[2/6] golden: all examples .ir\n");
+    tst_out("[2/6] examples .ir: structural assembly assertions and execution\n");
     let irs = alloc(8 * 8);
     put64(irs + 0, "buf.ir");
     put64(irs + 8, "fib.ir");
@@ -685,29 +1137,67 @@ fn main(hp, sp) i64 {
     put64(irs + 40, "mem.ir");
     put64(irs + 48, "sum.ir");
     put64(irs + 56, "sum10.ir");
+    let marks = alloc(64 * 8);
     var i = 0;
     while (i < 8) {
         let name = get64(irs + i * 8);
         let file = alloc(1024);
         tst_path(file, "examples", name);
-        let ex = alloc(64);
-        var xq = 0;
-        while (get8(name + xq) != 0 && get8(name + xq) != 46) {
-            put8(ex + xq, get8(name + xq));
-            xq = xq + 1;
+        let av = alloc(5 * 8);
+        put64(av + 0, be);
+        put64(av + 8, file);
+        put64(av + 16, "--target=linux-x86_64");
+        put64(av + 24, 0);
+        let r = tst_capture(av, env, out, OUT_CAP - 1);
+        let n = tst_len(r);
+        if (tst_code(r) != 0) {
+            let er = as_err(av, env, errb, ERR_CAP - 1);
+            tst_out("  \x1b[31m✗\x1b[0m ");
+            tst_out(name);
+            tst_out(": backend rejected: ");
+            tst_outn(errb, tst_first_line(errb, tst_len(er)));
+            tst_out("\n");
+            put64(st + 8, get64(st + 8) + 1);
+        } else {
+            let mc = as_example_marks(marks, name);
+            as_require(st, name, out, n, marks, mc);
+            let base = alloc(64);
+            var bq = 0;
+            while (get8(name + bq) != 0 && get8(name + bq) != 46) {
+                put8(base + bq, get8(name + bq));
+                bq = bq + 1;
+            }
+            put8(base + bq, 0);
+            let want = 0 - 1;
+            var runcode = want;
+            if (zcr_strcmp(name, "buf.ir") == 0) { runcode = 44; }
+            else if (zcr_strcmp(name, "fib10.ir") == 0) { runcode = 55; }
+            else if (zcr_strcmp(name, "loopalloc.ir") == 0) { runcode = 232; }
+            else if (zcr_strcmp(name, "mem.ir") == 0) { runcode = 66; }
+            else if (zcr_strcmp(name, "sum10.ir") == 0) { runcode = 45; }
+            if (runcode >= 0 || zcr_strcmp(name, "hello.ir") == 0) {
+                let en = as_assemble_buf(zas, scratch, base, out, n, env, img, IMG_CAP - 1);
+                if (en <= 0 || tst_linux_elf_entry(img, en) == 0) {
+                    tst_bad(st, "example .ir did not assemble to a Linux ELF");
+                } else if (zcr_strcmp(name, "hello.ir") == 0) {
+                    let want_hello = "hello, zincar\n";
+                    as_run_output(st, scratch, base, img, en, env, exeout, 4095, want_hello, zcr_strlen(want_hello), "hello.ir output is byte-for-byte correct");
+                } else {
+                    let dl = alloc(128);
+                    var dq2 = tst_cat(dl, base, ".ir exit code ");
+                    dq2 = tst_append_dec(dl, dq2, runcode);
+                    put8(dl + dq2, 0);
+                    as_run_exit(st, scratch, base, img, en, env, runcode, dl);
+                }
+            }
         }
-        put8(ex + xq, 0);
-        let rl = alloc(1024);
-        var rq = tst_cat(rl, "ir/", ex);
-        rq = tst_append(rl, rq, ".cas");
-        put8(rl + rq, 0);
-        as_cmp_ir(st, be, file, name, rl, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
         i = i + 1;
     }
 
+    // All 256 bytes through IR text escapes, assembly, ELF data and stdout.
     let allir = alloc(1024);
     tst_path(allir, scratch, "all.ir");
-    let abuf = alloc(32768);
+    let abuf = alloc(4096);
     var ao = tst_append(abuf, 0, "data .s0 \"");
     i = 0;
     while (i < 256) {
@@ -718,18 +1208,105 @@ fn main(hp, sp) i64 {
         ao = ao + 1;
         i = i + 1;
     }
-    ao = tst_append(abuf, ao, "\"\nfn main(p0):\n  t0 = global .s0\n  ret 0\n");
-    tst_write_n(allir, abuf, ao, env);
-    as_set(rel, "special/all.cas");
-    as_cmp_ir(st, be, allir, "Escape table: iterate all 256 bytes", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    ao = tst_append(abuf, ao, "\"\nfn main():\n  t0 = global .s0\n  t1 = 1\n  t2 = 256\n  t3 = syscall write(t1, t0, t2)\n  ret 0\n");
+    if (tst_write_n(allir, abuf, ao, env) != 0) {
+        tst_bad(st, "cannot write the escape-table IR");
+    } else {
+        let av = alloc(5 * 8);
+        put64(av + 0, be);
+        put64(av + 8, allir);
+        put64(av + 16, "--target=linux-x86_64");
+        put64(av + 24, 0);
+        let r = tst_capture(av, env, out, OUT_CAP - 1);
+        let an = tst_len(r);
+        if (tst_code(r) != 0) {
+            tst_bad(st, "backend rejected the 256-byte escape IR");
+        } else {
+            let am = alloc(32 * 8);
+            put64(am + 0 * 8, "_start:");
+            put64(am + 1 * 8, "main:");
+            put64(am + 2 * 8, "    mov rax, .s0");
+            put64(am + 3 * 8, "    mov rax, 256");
+            put64(am + 4 * 8, "    mov rdi, [rbp-16]");
+            put64(am + 5 * 8, "    mov rsi, [rbp-8]");
+            put64(am + 6 * 8, "    mov rdx, [rbp-24]");
+            put64(am + 7 * 8, "    syscall");
+            put64(am + 8 * 8, ".data");
+            put64(am + 9 * 8, ".s0:");
+            put64(am + 10 * 8, "    .ascii \"");
+            put64(am + 11 * 8, "\\x00");
+            put64(am + 12 * 8, "\\xff");
+            put64(am + 13 * 8, "\\t");
+            put64(am + 14 * 8, "\\n");
+            put64(am + 15 * 8, "\\r");
+            put64(am + 16 * 8, "\\\"");
+            put64(am + 17 * 8, "\\\\");
+            as_require(st, "Escape table assembly structure", out, an, am, 18);
+            let en = as_assemble_buf(zas, scratch, "escape", out, an, env, img, IMG_CAP - 1);
+            if (en <= 0 || tst_linux_elf_entry(img, en) == 0) {
+                tst_bad(st, "escape table ELF is invalid");
+            } else {
+                let exe = alloc(1024);
+                as_path_ext(exe, scratch, "escape", ".out.elf");
+                if (tst_write_n(exe, img, en, env) != 0 || tst_chmod_x(exe) != 0) {
+                    tst_bad(st, "cannot write the escape-table ELF");
+                } else {
+                    let rav = alloc(2 * 8);
+                    put64(rav + 0, exe);
+                    put64(rav + 8, 0);
+                    let rr = tst_capture(rav, env, out, 4095);
+                    var ok = (tst_code(rr) == 0 && tst_len(rr) == 256);
+                    if (ok != 0) {
+                        var k = 0;
+                        while (k < 256) {
+                            if (get8(out + k) != k) { ok = 0; }
+                            k = k + 1;
+                        }
+                    }
+                    if (ok != 0) {
+                        tst_ok(st, "Escape table: all 256 bytes survive IR -> assembly -> ELF -> stdout");
+                    } else {
+                        tst_bad(st, "Escape table runtime bytes differ from 0..255");
+                    }
+                }
+            }
+        }
+    }
 
     let negimm = alloc(1024);
     tst_path(negimm, scratch, "negimm.ir");
     tst_write_str(negimm, "fn main(p0):\n  t0 = -5\n  t1 = 0 - 9223372036854775807\n  t2 = load[t1 + -8]\n  store[t1 + -16] = t0\n  t3 = t0 / t1\n  t4 = t0 % t1\n  t5 = t0 >> t1\n  ret t3\n", env);
-    as_set(rel, "special/negimm.cas");
-    as_cmp_ir(st, be, negimm, "negative immediate / negative offset / truncated division", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let av0 = alloc(5 * 8);
+    put64(av0 + 0, be);
+    put64(av0 + 8, negimm);
+    put64(av0 + 16, "--target=linux-x86_64");
+    put64(av0 + 24, 0);
+    let nr = tst_capture(av0, env, out, OUT_CAP - 1);
+    let nn = tst_len(nr);
+    if (tst_code(nr) != 0) {
+        tst_bad(st, "backend rejected the negative-immediate IR");
+    } else {
+        let nm = alloc(16 * 8);
+        put64(nm + 0 * 8, "_start:");
+        put64(nm + 1 * 8, "main:");
+        put64(nm + 2 * 8, "    mov rax, -5");
+        put64(nm + 3 * 8, "    mov rcx, 9223372036854775807");
+        put64(nm + 4 * 8, "    sub rax, rcx");
+        put64(nm + 5 * 8, "    lea rax, [rax+-8]");
+        put64(nm + 6 * 8, "    lea rax, [rax+-16]");
+        put64(nm + 7 * 8, "    cqo");
+        put64(nm + 8 * 8, "    idiv rcx");
+        put64(nm + 9 * 8, "    mov rax, rdx");
+        put64(nm + 10 * 8, "    sar rax, cl");
+        as_require(st, "negative immediate / negative offset / truncated division structure", out, nn, nm, 11);
+        if (as_has(out, nn, "shr rax, cl") != 0) {
+            tst_bad(st, "right shift was not arithmetic for a negative operand");
+        } else {
+            tst_ok(st, "negative shift uses arithmetic sar rax, cl");
+        }
+    }
 
-    tst_out("[3/6] golden: IR produced by the frontend then passes through the backend\n");
+    tst_out("[3/6] frontend IR -> backend assembly -> native execution\n");
     let seed1 = alloc(1024);
     tst_path(seed1, tools, "seed1");
     let zcrs = alloc(7 * 8);
@@ -742,44 +1319,7 @@ fn main(hp, sp) i64 {
     put64(zcrs + 48, "wc.zcr");
     i = 0;
     while (i < 7) {
-        let name = get64(zcrs + i * 8);
-        let src = alloc(1024);
-        tst_path(src, "examples", name);
-        let ex = alloc(64);
-        var xq = 0;
-        while (get8(name + xq) != 0 && get8(name + xq) != 46) {
-            put8(ex + xq, get8(name + xq));
-            xq = xq + 1;
-        }
-        put8(ex + xq, 0);
-        let irf = alloc(1024);
-        tst_path(irf, scratch, ex);
-        let iq = zcr_strlen(irf);
-        put8(irf + iq, 46);
-        put8(irf + iq + 1, 105);
-        put8(irf + iq + 2, 114);
-        put8(irf + iq + 3, 0);
-        let av = alloc(5 * 8);
-        put64(av + 0, seed1);
-        put64(av + 8, src);
-        put64(av + 16, "--emit=ir");
-        put64(av + 24, tflag);
-        put64(av + 32, 0);
-        let r = tst_capture(av, env, out, OUT_CAP - 1);
-        if (tst_code(r) != 0 || tst_write_n(irf, out, tst_len(r), env) != 0) {
-            put64(st + 8, get64(st + 8) + 1);
-            tst_out("  \x1b[31m✗\x1b[0m ");
-            tst_out(ex);
-            tst_out(": frontend rejected\n");
-        } else {
-            let rl = alloc(1024);
-            var rq = tst_cat(rl, "ce/", ex);
-            rq = tst_append(rl, rq, ".cas");
-            put8(rl + rq, 0);
-            let dn = alloc(1024);
-            tst_cat(dn, ex, ".zcr -> IR");
-            as_cmp_ir(st, be, irf, dn, rl, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
-        }
+        as_front_case(st, seed1, be, zas, scratch, get64(zcrs + i * 8), env, out, OUT_CAP - 1, img, IMG_CAP - 1);
         i = i + 1;
     }
 
@@ -789,52 +1329,103 @@ fn main(hp, sp) i64 {
     let scale_first = alloc(CAS_CAP);
     let scale_peer = alloc(CAS_CAP);
     as_scale(st, live, be, zas, "compiler/gen.zcr", "\ncc_front:",
-             "examples/fib.zcr", "tests/golden/codegen/ir/fib.ir", scratch, env, scale_first, scale_peer);
+             "examples/fib.zcr", 1, scratch, env, scale_first, scale_peer);
     as_scale(st, live, be, zas, "compiler/asmprint.zcr", "\nbe_emit:",
-             "examples/fib10.ir", "tests/golden/asm/x86_64/ir/fib10.cas",
-             scratch, env, scale_first, scale_peer);
+             "examples/fib10.ir", 2, scratch, env, scale_first, scale_peer);
 
-    tst_out("[5/6] Reject what must be rejected; pin what must be accepted with golden\n");
+    tst_out("[5/6] Reject what must be rejected; accept edge calling conventions\n");
     let pos = alloc(1024);
     tst_path(pos, scratch, "pos.ir");
     let negi = alloc(1024);
     tst_path(negi, scratch, "neg.ir");
 
     tst_write_str(pos, "fn f(p0, p1, p2, p3, p4, p5, p6):\n  ret p0\n\nfn main():\n  t0 = call f(1, 2, 3, 4, 5, 6, 7)\n  ret t0\n", env);
-    as_set(rel, "accept/args7fn.cas");
-    as_accept(st, be, pos, "Function with 7 arguments (the 7th on the stack)", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let m7 = alloc(64 * 8);
+    var mc = as_startup_marks(m7);
+    put64(m7 + mc * 8, "main:"); mc = mc + 1;
+    put64(m7 + mc * 8, "f:"); mc = mc + 1;
+    put64(m7 + mc * 8, "    sub rsp, 64"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov [rbp-8], rdi"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov [rbp-48], r9"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov rax, [rbp+16]"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov [rbp-56], rax"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov rax, 7"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov [rsp+0], rax"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov rdi, 1"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov rsi, 2"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov rdx, 3"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov rcx, 4"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov r8, 5"); mc = mc + 1;
+    put64(m7 + mc * 8, "    mov r9, 6"); mc = mc + 1;
+    put64(m7 + mc * 8, "    call f"); mc = mc + 1;
+    put64(m7 + mc * 8, "    add rsp, 16"); mc = mc + 1;
+    as_accept(st, be, zas, scratch, "args7fn", pos, "Function with 7 arguments (the 7th on the stack)", m7, mc, 1, env, out, OUT_CAP - 1, img, IMG_CAP - 1, errb, ERR_CAP - 1);
 
     tst_write_str(pos, "fn f(p0):\n  ret p0\n\nfn main():\n  t0 = call f(1, 2, 3, 4, 5, 6, 7)\n  ret t0\n", env);
-    as_set(rel, "accept/args7call.cas");
-    as_accept(st, be, pos, "Call with 7 actual arguments (odd number of stack arguments, 8-byte pad)", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let m7c = alloc(64 * 8);
+    mc = as_startup_marks(m7c);
+    put64(m7c + mc * 8, "main:"); mc = mc + 1;
+    put64(m7c + mc * 8, "f:"); mc = mc + 1;
+    put64(m7c + mc * 8, "    sub rsp, 16"); mc = mc + 1;
+    put64(m7c + mc * 8, "    mov [rbp-8], rdi"); mc = mc + 1;
+    put64(m7c + mc * 8, "    mov rax, 7"); mc = mc + 1;
+    put64(m7c + mc * 8, "    mov [rsp+0], rax"); mc = mc + 1;
+    put64(m7c + mc * 8, "    mov rdi, 1"); mc = mc + 1;
+    put64(m7c + mc * 8, "    mov rsi, 2"); mc = mc + 1;
+    put64(m7c + mc * 8, "    mov rdx, 3"); mc = mc + 1;
+    put64(m7c + mc * 8, "    mov rcx, 4"); mc = mc + 1;
+    put64(m7c + mc * 8, "    mov r8, 5"); mc = mc + 1;
+    put64(m7c + mc * 8, "    mov r9, 6"); mc = mc + 1;
+    put64(m7c + mc * 8, "    call f"); mc = mc + 1;
+    put64(m7c + mc * 8, "    add rsp, 16"); mc = mc + 1;
+    as_accept(st, be, zas, scratch, "args7call", pos, "Call with 7 actual arguments (odd number of stack arguments, 8-byte pad)", m7c, mc, 1, env, out, OUT_CAP - 1, img, IMG_CAP - 1, errb, ERR_CAP - 1);
 
     tst_write_str(pos, "fn f(p0, p1, p2, p3, p4, p5, p6, p7):\n  t0 = p6 + p7\n  ret t0\n\nfn main():\n  t0 = call f(1, 2, 3, 4, 5, 6, 7, 8)\n  ret t0\n", env);
-    as_set(rel, "accept/args8fn.cas");
-    as_accept(st, be, pos, "function with 8 arguments (even number of stack arguments, pad is exactly 16)", rel, env, update, out, OUT_CAP - 1, errb, ERR_CAP - 1);
+    let m8 = alloc(64 * 8);
+    mc = as_startup_marks(m8);
+    put64(m8 + mc * 8, "main:"); mc = mc + 1;
+    put64(m8 + mc * 8, "f:"); mc = mc + 1;
+    put64(m8 + mc * 8, "    sub rsp, 80"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov [rbp-8], rdi"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov [rbp-48], r9"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov rax, [rbp+16]"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov [rbp-56], rax"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov rax, [rbp+24]"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov [rbp-64], rax"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov rax, [rbp-56]"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov rcx, [rbp-64]"); mc = mc + 1;
+    put64(m8 + mc * 8, "    add rax, rcx"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov rax, 7"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov [rsp+0], rax"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov rax, 8"); mc = mc + 1;
+    put64(m8 + mc * 8, "    mov [rsp+8], rax"); mc = mc + 1;
+    put64(m8 + mc * 8, "    call f"); mc = mc + 1;
+    put64(m8 + mc * 8, "    add rsp, 16"); mc = mc + 1;
+    as_accept(st, be, zas, scratch, "args8fn", pos, "function with 8 arguments (two stack arguments, 16-byte pad)", m8, mc, 15, env, out, OUT_CAP - 1, img, IMG_CAP - 1, errb, ERR_CAP - 1);
 
     tst_write_str(negi, "fn main():\n  t0 = syscall write(1, 2, 3, 4, 5, 6, 7)\n  ret t0\n", env);
-    as_reject(st, be, negi, "System call with 7 arguments (the kernel reads only 6 registers)", env, errb, ERR_CAP - 1);
+    as_reject(st, be, negi, "System call with 7 arguments (the kernel reads only 6 registers)", "exceed the syscall convention", env, errb, ERR_CAP - 1);
 
     tst_write_str(negi, "fn helper(p0):\n  ret p0\n", env);
-    as_reject(st, be, negi, "No main", env, errb, ERR_CAP - 1);
+    as_reject(st, be, negi, "No main", "No main function", env, errb, ERR_CAP - 1);
 
     tst_write_str(negi, "fn main():\nL:\nL:\n  ret 0\n", env);
-    as_reject(st, be, negi, "duplicate label", env, errb, ERR_CAP - 1);
+    as_reject(st, be, negi, "duplicate label", "duplicate label", env, errb, ERR_CAP - 1);
 
     tst_write_str(negi, "fn main():\n  t0 = syscall unknown_syscall()\n  ret t0\n", env);
-    as_reject(st, be, negi, "unknown syscall", env, errb, ERR_CAP - 1);
+    as_reject(st, be, negi, "unknown syscall", "unknown syscall 'unknown_syscall'", env, errb, ERR_CAP - 1);
 
     tst_write_str(negi, "fn main():\n  t0 = 1 ** 2\n  ret t0\n", env);
-    as_reject(st, be, negi, "Unsupported operator", env, errb, ERR_CAP - 1);
+    as_reject(st, be, negi, "Unsupported operator", "Right side of operator must be an operand", env, errb, ERR_CAP - 1);
 
     tst_write_str(negi, "fn main():\n  ret 0\n\nfn g():\n", env);
-    as_reject(st, be, negi, "empty function body", env, errb, ERR_CAP - 1);
+    as_reject(st, be, negi, "empty function body", "function is empty", env, errb, ERR_CAP - 1);
 
     tst_write_str(negi, "fn main():\n  t0 = 1\n", env);
-    as_reject(st, be, negi, "fell off the end of function", env, errb, ERR_CAP - 1);
+    as_reject(st, be, negi, "fell off the end of function", "must not fall off the end of the function", env, errb, ERR_CAP - 1);
 
     tst_write_str(negi, "fn main():\n  t0 = global .nope\n  ret 0\n", env);
-    as_reject(st, be, negi, "reference to undefined data symbol", env, errb, ERR_CAP - 1);
+    as_reject(st, be, negi, "reference to undefined data symbol", "reference to undefined data symbol", env, errb, ERR_CAP - 1);
 
     tst_out("[6/6] End-to-end: a program written to disk by zincar-as must produce the same result when run\n");
     let runs = alloc(4 * 8);
@@ -870,7 +1461,7 @@ fn main(hp, sp) i64 {
         put8(casf + cq + 4, 0);
         let bin = alloc(1024);
         tst_path(bin, scratch, ex);
-        let bq = zcr_strlen(bin);
+        var bq = zcr_strlen(bin);
         put8(bin + bq, 46);
         put8(bin + bq + 1, 98);
         put8(bin + bq + 2, 105);

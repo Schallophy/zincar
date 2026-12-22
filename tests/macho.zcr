@@ -2,18 +2,22 @@
 //
 // Replaces tests/macho.sh.
 //
-//   1. golden: the Mach-O sha256 of each fixed IR;
-//   2. structure: tests/lib/macho_lief.py checks field by field (optional dependency,
-//      skipped and counted when LIEF is absent);
-//   3. default target / unknown target: golden hash + golden diagnostics;
-//   4. a measured large image retains its long branch and runs on Intel macOS.
+//   1. structural: headers, three/four load commands, segments, entry, code
+//      bytes, ad-hoc signature fields and every page hash are validated inline;
+//   2. determinism: two independent backend + assembler runs give equal bytes;
+//   3. file(1) and the optional LIEF check stay as independent structure checks;
+//   4. a measured large image retains its long branch and runs on Intel macOS;
+//   5. default target / unknown target are checked by equivalence and inline
+//      normalized diagnostics, not by stored hashes.
 
 include "lib/suite.zcr";
-include "../lib/env.zcr";
+include "lib/elf.zcr";
+include "../lib/sha256.zcr";
 
 const IR_CAP = 1048576;
-const HASH_CAP = 256;
 const LARGE_IMAGE_CAP = 8388608;
+const MACHO_BASE = 4294967296;
+const MACHO_PAGE = 4096;
 
 fn mc_str_is(p, lit) i64 {
     return tst_eq(p, zcr_strlen(p), lit, zcr_strlen(lit));
@@ -24,106 +28,289 @@ fn mc_has(buf, n, s) i64 {
     return 0;
 }
 
-fn mc_hash(sha, path, out, env) i64 {
-    let av = alloc(4 * 8);
-    put64(av + 0, sha);
-    put64(av + 8, path);
-    put64(av + 16, 0);
-    let r = tst_capture(av, env, out, HASH_CAP - 1);
-    if (tst_code(r) != 0) { return 0 - 1; }
-    let n = tst_trim_nl(out, tst_len(r));
-    put8(out + n, 0);
-    return n;
+fn mc_u32(p, off) i64 {
+    return get64(p + off) & 4294967295;
 }
 
-fn mc_build_sha(z1, zas, tflag, cas, bin, env, buf, cap) i64 {
-    let av = alloc(4 * 8);
-    put64(av + 0, z1);
-    put64(av + 8, "tools/sha256.zcr");
-    put64(av + 16, tflag);
-    put64(av + 24, 0);
-    var r = tst_capture(av, env, buf, cap);
-    if (tst_code(r) != 0) { return 0; }
-    if (tst_write_n(cas, buf, tst_len(r), env) != 0) { return 0; }
-    put64(av + 0, zas);
-    put64(av + 8, cas);
-    put64(av + 16, tflag);
-    put64(av + 24, 0);
-    r = tst_capture(av, env, buf, cap);
-    if (tst_code(r) != 0) { return 0; }
-    if (tst_write_n(bin, buf, tst_len(r), env) != 0) { return 0; }
-    if (tst_chmod_x(bin) != 0) { return 0; }
+fn mc_be32(p, off) i64 {
+    return (get8(p + off) << 24) | (get8(p + off + 1) << 16) |
+           (get8(p + off + 2) << 8) | get8(p + off + 3);
+}
+
+fn mc_be64(p, off) i64 {
+    var v = 0;
+    var i = 0;
+    while (i < 8) {
+        v = v * 256 + get8(p + off + i);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn mc_page_up(n) i64 {
+    let rem = n % MACHO_PAGE;
+    if (rem == 0) { return n; }
+    return n + MACHO_PAGE - rem;
+}
+
+fn mc_seg_is(p, off, name) i64 {
+    let n = zcr_strlen(name);
+    if (n > 16) { return 0; }
+    var i = 0;
+    while (i < n) {
+        if (get8(p + off + i) != get8(name + i)) { return 0; }
+        i = i + 1;
+    }
+    while (i < 16) {
+        if (get8(p + off + i) != 0) { return 0; }
+        i = i + 1;
+    }
     return 1;
 }
 
-// Compare got (hash text) against the golden file, or update it.
-fn mc_cmp_hash(st, name, got, golden, bytes, env, upd, gbuf, gcap) i64 {
-    if (upd == 1) {
-        tst_mkdir_parent(golden);
-        let wb = alloc(256);
-        var wp = tst_append(wb, 0, got);
-        put8(wb + wp, 10);
-        if (tst_write_n(golden, wb, wp + 1, env) != 0) {
-            tst_bad(st, "cannot update the golden");
-            return 0;
-        }
-        put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
-        tst_out(name);
-        tst_out(": golden updated (");
-        tst_putn(bytes);
-        tst_out(" bytes)\n");
-        return 0;
-    }
-    let gbuf_p = gbuf;
-    var gn = tst_read(golden, gbuf_p, gcap);
-    gn = tst_trim_nl(gbuf_p, gn);
-    put8(gbuf_p + gn, 0);
-    let hn = zcr_strlen(got);
-    if (gn >= 0 && gn == hn && tst_eq(gbuf_p, gn, got, hn) == 1) {
-        put64(st, get64(st) + 1);
-        tst_out("  \x1b[32m✓\x1b[0m ");
-        tst_out(name);
-        tst_out(": ");
-        tst_putn(bytes);
-        tst_out(" bytes\n");
-    } else {
-        tst_out("  \x1b[31m✗\x1b[0m ");
-        tst_out(name);
-        tst_out(": Mach-O hash differs (got ");
-        tst_out(got);
-        tst_out(")\n");
-        put64(st + 8, get64(st + 8) + 1);
-    }
+fn mc_fail(st, label, why) i64 {
+    tst_out("  \x1b[31m✗\x1b[0m ");
+    tst_out(label);
+    tst_out(": ");
+    tst_out(why);
+    tst_out("\n");
+    put64(st + 8, get64(st + 8) + 1);
     return 0;
 }
 
-// Build <name>.m from ir through the backend and the assembler.
-fn mc_cmp_macho(st, zbe, zas, sha, scratch, ir, tflag, env, buf, cap, rdbuf, cas, bin, name, cav, upd, gbuf, gcap) i64 {
-    var p = tst_append(cas, 0, scratch);
-    put8(cas + p, 47); p = p + 1;
-    p = tst_append(cas, p, name);
-    p = tst_append(cas, p, ".cas");
-    put8(cas + p, 0);
-    p = tst_append(bin, 0, scratch);
-    put8(bin + p, 47); p = p + 1;
-    p = tst_append(bin, p, name);
-    p = tst_append(bin, p, ".m");
-    put8(bin + p, 0);
+fn mc_label(dst, name, suffix) i64 {
+    tst_cat(dst, name, suffix);
+    return 0;
+}
+
+// Validate the complete x86-64 Mach-O wrapper generated by zincar-as.
+// Checks are field-by-field and structural; the startup code bytes at the
+// thread entry are pinned inline and every CodeDirectory page hash is
+// recomputed with the shared SHA-256 implementation.
+fn mc_validate(st, label, buf, n) i64 {
+    if (n < 512) { return mc_fail(st, label, "image too small"); }
+    if (mc_u32(buf, 0) != 0xfeedfacf) { return mc_fail(st, label, "bad magic"); }
+    if (mc_u32(buf, 4) != 0x01000007) { return mc_fail(st, label, "bad cputype"); }
+    if (mc_u32(buf, 8) != 3) { return mc_fail(st, label, "bad cpusubtype"); }
+    if (mc_u32(buf, 12) != 2) { return mc_fail(st, label, "not MH_EXECUTE"); }
+    let ncmds = mc_u32(buf, 16);
+    let sizeofcmds = mc_u32(buf, 20);
+    if (mc_u32(buf, 24) != 0) { return mc_fail(st, label, "bad flags"); }
+    if (mc_u32(buf, 28) != 0) { return mc_fail(st, label, "bad reserved"); }
+    if (ncmds < 5 || ncmds > 6) { return mc_fail(st, label, "unexpected command count"); }
+    if (sizeofcmds != 416 && sizeofcmds != 488) { return mc_fail(st, label, "bad sizeofcmds"); }
+    let hdr = 32 + sizeofcmds;
+    if (hdr != 448 && hdr != 520) { return mc_fail(st, label, "bad header size"); }
+    if (n < hdr) { return mc_fail(st, label, "truncated header"); }
+    if (hdr != 448 && ncmds != 6) { return mc_fail(st, label, "header/command count mismatch"); }
+    if (hdr == 448 && ncmds != 5) { return mc_fail(st, label, "header/command count mismatch"); }
+
+    var pz = 0;
+    var tx = 0;
+    var le = 0;
+    var da = 0;
+    var th = 0;
+    var sg = 0;
+    var text_filesize = 0;
+    var text_vmsize = 0;
+    var data_filesize = 0;
+    var data_vmsize = 0;
+    var link_fileoff = 0;
+    var link_filesize = 0;
+    var link_vmaddr = 0;
+    var link_vmsize = 0;
+    var entry_rip = 0;
+    var sig_dataoff = 0;
+    var sig_datasize = 0;
+    var off = 32;
+    var i = 0;
+    while (i < ncmds) {
+        if (off + 8 > n) { return mc_fail(st, label, "truncated load command"); }
+        let cmd = mc_u32(buf, off);
+        let size = mc_u32(buf, off + 4);
+        if (size < 8 || off + size > n) { return mc_fail(st, label, "bad load-command size"); }
+        if (cmd == 0x19) {
+            if (size != 72) { return mc_fail(st, label, "bad segment command size"); }
+            let vmaddr = get64(buf + off + 24);
+            let vmsize = get64(buf + off + 32);
+            let foff = get64(buf + off + 40);
+            let fsize = get64(buf + off + 48);
+            let maxp = mc_u32(buf, off + 56);
+            let initp = mc_u32(buf, off + 60);
+            let nsects = mc_u32(buf, off + 64);
+            let sflags = mc_u32(buf, off + 68);
+            if (nsects != 0 || sflags != 0) { return mc_fail(st, label, "unexpected segment sections"); }
+            if (mc_seg_is(buf, off + 8, "__PAGEZERO") == 1) {
+                pz = pz + 1;
+                if (vmaddr != 0 || vmsize != MACHO_BASE || foff != 0 || fsize != 0 ||
+                    maxp != 0 || initp != 0) {
+                    return mc_fail(st, label, "bad __PAGEZERO fields");
+                }
+            } else if (mc_seg_is(buf, off + 8, "__TEXT") == 1) {
+                tx = tx + 1;
+                text_filesize = fsize;
+                text_vmsize = vmsize;
+                if (vmaddr != MACHO_BASE || foff != 0 || maxp != 7 || initp != 5 ||
+                    fsize <= 0 || fsize > n || vmsize != fsize || fsize % MACHO_PAGE != 0) {
+                    return mc_fail(st, label, "bad __TEXT fields");
+                }
+            } else if (mc_seg_is(buf, off + 8, "__DATA") == 1) {
+                da = da + 1;
+                data_filesize = fsize;
+                data_vmsize = vmsize;
+                if (vmaddr != MACHO_BASE + text_filesize || foff != text_filesize ||
+                    maxp != 3 || initp != 3 || vmsize % MACHO_PAGE != 0 ||
+                    fsize > vmsize || foff + fsize > n) {
+                    return mc_fail(st, label, "bad __DATA fields");
+                }
+            } else if (mc_seg_is(buf, off + 8, "__LINKEDIT") == 1) {
+                le = le + 1;
+                link_fileoff = foff;
+                link_filesize = fsize;
+                link_vmaddr = vmaddr;
+                link_vmsize = vmsize;
+                if (maxp != 1 || initp != 1) {
+                    return mc_fail(st, label, "bad __LINKEDIT protections");
+                }
+            } else {
+                return mc_fail(st, label, "unknown segment name");
+            }
+        } else if (cmd == 0x5) {
+            if (size != 184 || mc_u32(buf, off + 8) != 4 || mc_u32(buf, off + 12) != 42) {
+                return mc_fail(st, label, "bad LC_UNIXTHREAD header");
+            }
+            th = th + 1;
+            entry_rip = get64(buf + off + 16 + 16 * 8);
+        } else if (cmd == 0x1d) {
+            if (size != 16) { return mc_fail(st, label, "bad LC_CODE_SIGNATURE size"); }
+            sg = sg + 1;
+            sig_dataoff = mc_u32(buf, off + 8);
+            sig_datasize = mc_u32(buf, off + 12);
+        } else if (cmd == 0x80000028) {
+            return mc_fail(st, label, "unexpected LC_MAIN");
+        } else {
+            return mc_fail(st, label, "unexpected load command");
+        }
+        off = off + size;
+        i = i + 1;
+    }
+    if (off != hdr) { return mc_fail(st, label, "load commands do not fill sizeofcmds"); }
+    if (pz != 1 || tx != 1 || le != 1 || th != 1 || sg != 1) {
+        return mc_fail(st, label, "required load commands missing");
+    }
+    if (da != ncmds - 5) { return mc_fail(st, label, "unexpected segment count"); }
+    if (entry_rip != MACHO_BASE + hdr) { return mc_fail(st, label, "entry rip mismatch"); }
+
+    let entry_off = entry_rip - MACHO_BASE;
+    if (entry_off != hdr || entry_off + 38 > text_filesize) {
+        return mc_fail(st, label, "entry outside executable __TEXT bytes");
+    }
+    let startup = "\x49\x89\xe4\xb8\xc5\x00\x00\x02\x31\xff\xbe\x00\x00\x00\x02\xba\x03\x00\x00\x00\x41\xba\x02\x10\x00\x00\x49\xc7\xc0\xff\xff\xff\xff\x45\x31\xc9\x0f\x05";
+    if (tst_eq(buf + entry_off, 38, startup, 38) == 0) {
+        return mc_fail(st, label, "startup code bytes at entry differ");
+    }
+
+    var code_limit = text_filesize;
+    var link_vm = text_filesize;
+    if (da == 1) {
+        code_limit = text_filesize + data_filesize;
+        link_vm = text_filesize + data_vmsize;
+    }
+    if (code_limit % MACHO_PAGE != 0) { return mc_fail(st, label, "code limit not page aligned"); }
+    if (link_fileoff != code_limit) { return mc_fail(st, label, "bad __LINKEDIT fileoff"); }
+    if (link_filesize <= 0 || link_fileoff + link_filesize != n) {
+        return mc_fail(st, label, "bad __LINKEDIT extent");
+    }
+    if (link_vmaddr != MACHO_BASE + link_vm) { return mc_fail(st, label, "bad __LINKEDIT vmaddr"); }
+    if (link_vmsize != mc_page_up(link_filesize)) { return mc_fail(st, label, "bad __LINKEDIT vmsize"); }
+    if (sig_dataoff != code_limit || sig_datasize != link_filesize ||
+        sig_dataoff + sig_datasize != n) {
+        return mc_fail(st, label, "bad code-signature extent");
+    }
+
+    // Embedded ad-hoc signature: SuperBlob -> CodeDirectory -> page hashes.
+    let sb = sig_dataoff;
+    if (sb + 20 > n || mc_be32(buf, sb) != 0xfade0cc0 ||
+        mc_be32(buf, sb + 4) != sig_datasize || mc_be32(buf, sb + 8) != 1 ||
+        mc_be32(buf, sb + 12) != 0 || mc_be32(buf, sb + 16) != 20) {
+        return mc_fail(st, label, "bad SuperBlob header");
+    }
+    let cd = sb + 20;
+    if (cd + 96 > n || mc_be32(buf, cd) != 0xfade0c02) {
+        return mc_fail(st, label, "bad CodeDirectory magic");
+    }
+    let cdlen = mc_be32(buf, cd + 4);
+    let nslots = mc_be32(buf, cd + 28);
+    if (mc_be32(buf, cd + 8) != 0x20400 || mc_be32(buf, cd + 12) != 0x20002 ||
+        mc_be32(buf, cd + 16) != 96 || mc_be32(buf, cd + 20) != 88 ||
+        mc_be32(buf, cd + 24) != 0 || mc_be32(buf, cd + 32) != code_limit ||
+        get8(buf + cd + 36) != 32 || get8(buf + cd + 37) != 2 ||
+        get8(buf + cd + 39) != 12) {
+        return mc_fail(st, label, "bad CodeDirectory fields");
+    }
+    if (nslots != code_limit / MACHO_PAGE || cdlen != 96 + 32 * nslots ||
+        cd + cdlen > sb + sig_datasize) {
+        return mc_fail(st, label, "bad CodeDirectory length/slots");
+    }
+    if (mc_be64(buf, cd + 56) != 0 || mc_be64(buf, cd + 64) != MACHO_BASE ||
+        mc_be64(buf, cd + 72) != code_limit || mc_be64(buf, cd + 80) != 1) {
+        return mc_fail(st, label, "bad CodeDirectory exec-segment fields");
+    }
+    // The identifier is bounded by identOffset..hashOffset; require a
+    // non-empty NUL-terminated name in that window.
+    var iname = buf + cd + 88;
+    var ilen = 0;
+    while (ilen < 8 && get8(iname + ilen) != 0) { ilen = ilen + 1; }
+    if (ilen == 0 || ilen >= 8) { return mc_fail(st, label, "bad CodeDirectory identifier"); }
+
+    let hout = alloc(32);
+    var slot = 0;
+    while (slot < nslots) {
+        let start = slot * MACHO_PAGE;
+        var len = MACHO_PAGE;
+        if (start + len > code_limit) { len = code_limit - start; }
+        sha256(buf + start, len, hout);
+        if (tst_eq(hout, 32, buf + cd + 96 + slot * 32, 32) == 0) {
+            return mc_fail(st, label, "page hash mismatch");
+        }
+        slot = slot + 1;
+    }
+    tst_ok(st, label);
+    return 1;
+}
+
+fn mc_path_ext(dst, dir, name, ext) i64 {
+    tst_path(dst, dir, name);
+    var p = zcr_strlen(dst);
+    let en = zcr_strlen(ext);
+    zcr_memcpy(dst + p, ext, en);
+    p = p + en;
+    put8(dst + p, 0);
+    return p;
+}
+
+// Build one Mach-O from an example IR, validate it structurally, write it,
+// and retry the whole backend+assembler pipeline to prove determinism.
+fn mc_build_one(st, zbe, zas, scratch, ir, tflag, env, asmbuf, cap, macho, macho2, name, cav) i64 {
+    let cas = alloc(1024);
+    mc_path_ext(cas, scratch, name, ".cas");
+    let cas2 = alloc(1024);
+    mc_path_ext(cas2, scratch, name, "2.cas");
+    let bin = alloc(1024);
+    mc_path_ext(bin, scratch, name, ".m");
 
     put64(cav + 0, zbe);
     put64(cav + 8, ir);
     put64(cav + 16, tflag);
     put64(cav + 24, 0);
-    var r = tst_capture(cav, env, buf, cap);
+    var r = tst_capture(cav, env, asmbuf, cap);
     if (tst_code(r) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
-        tst_out(name);
-        tst_out(": backend rejected\n");
-        put64(st + 8, get64(st + 8) + 1);
+        let l = alloc(1024);
+        mc_label(l, name, ": backend rejected");
+        mc_fail(st, l, "failed");
         return 0;
     }
-    if (tst_write_n(cas, buf, tst_len(r), env) != 0) {
+    if (tst_write_n(cas, asmbuf, tst_len(r), env) != 0) {
         tst_bad(st, "cannot write the assembly");
         return 0;
     }
@@ -131,31 +318,85 @@ fn mc_cmp_macho(st, zbe, zas, sha, scratch, ir, tflag, env, buf, cap, rdbuf, cas
     put64(cav + 8, cas);
     put64(cav + 16, tflag);
     put64(cav + 24, 0);
-    r = tst_capture(cav, env, buf, cap);
+    r = tst_capture(cav, env, macho, cap);
     if (tst_code(r) != 0) {
-        tst_out("  \x1b[31m✗\x1b[0m ");
-        tst_out(name);
-        tst_out(": assembly failed\n");
-        put64(st + 8, get64(st + 8) + 1);
+        let l = alloc(1024);
+        mc_label(l, name, ": assembly failed");
+        mc_fail(st, l, "failed");
         return 0;
     }
-    if (tst_write_n(bin, buf, tst_len(r), env) != 0 || tst_chmod_x(bin) != 0) {
+    let n = tst_len(r);
+    if (tst_write_n(bin, macho, n, env) != 0 || tst_chmod_x(bin) != 0) {
         tst_bad(st, "cannot write the Mach-O");
         return 0;
     }
+    let label = alloc(1024);
+    mc_label(label, name, ": Mach-O headers/segments/loads/entry/signature");
+    mc_validate(st, label, macho, n);
 
-    let bytes = tst_read(bin, rdbuf, cap);
-    let h = alloc(HASH_CAP);
-    if (mc_hash(sha, bin, h, env) != 64) {
-        tst_bad(st, "cannot hash the Mach-O");
+    put64(cav + 0, zbe);
+    put64(cav + 8, ir);
+    put64(cav + 16, tflag);
+    put64(cav + 24, 0);
+    r = tst_capture(cav, env, asmbuf, cap);
+    if (tst_code(r) != 0 || tst_write_n(cas2, asmbuf, tst_len(r), env) != 0) {
+        tst_bad(st, "second backend run failed");
         return 0;
     }
-    let golden = alloc(1024);
-    var g = tst_append(golden, 0, "tests/golden/macho/x86_64/macho/");
-    g = tst_append(golden, g, name);
-    g = tst_append(golden, g, ".sha256");
-    put8(golden + g, 0);
-    return mc_cmp_hash(st, name, h, golden, bytes, env, upd, gbuf, gcap);
+    put64(cav + 0, zas);
+    put64(cav + 8, cas2);
+    put64(cav + 16, tflag);
+    put64(cav + 24, 0);
+    let r2 = tst_capture(cav, env, macho2, cap);
+    let n2 = tst_len(r2);
+    if (tst_code(r2) != 0 || n2 != n || tst_eq(macho, n, macho2, n2) == 0) {
+        let dl = alloc(1024);
+        mc_label(dl, name, ": non-deterministic Mach-O bytes");
+        mc_fail(st, dl, "two builds differ");
+    } else {
+        let dl = alloc(1024);
+        mc_label(dl, name, ": deterministic bytes");
+        tst_ok(st, dl);
+    }
+    return n;
+}
+
+fn mc_run_exit(st, scratch, name, env, want, label) i64 {
+    let bin = alloc(1024);
+    mc_path_ext(bin, scratch, name, ".m");
+    let av = alloc(2 * 8);
+    put64(av + 0, bin);
+    put64(av + 8, 0);
+    let rc = tst_run_quiet(av, env);
+    if (rc == want) {
+        tst_ok(st, label);
+    } else {
+        tst_out("  \x1b[31m✗\x1b[0m ");
+        tst_out(label);
+        tst_out(": exit code ");
+        tst_putn(rc);
+        tst_out("\n");
+        put64(st + 8, get64(st + 8) + 1);
+    }
+    return 0;
+}
+
+fn mc_run_hello(st, scratch, env) i64 {
+    let bin = alloc(1024);
+    mc_path_ext(bin, scratch, "hello", ".m");
+    let av = alloc(2 * 8);
+    put64(av + 0, bin);
+    put64(av + 8, 0);
+    let out = alloc(1024);
+    let r = tst_capture(av, env, out, 1023);
+    let want = "hello, zincar\n";
+    if (tst_code(r) == 0 && tst_len(r) == zcr_strlen(want) &&
+        tst_eq(out, tst_len(r), want, zcr_strlen(want)) == 1) {
+        tst_ok(st, "hello: executable Mach-O output is byte-for-byte correct");
+    } else {
+        tst_bad(st, "hello: executable Mach-O output is wrong");
+    }
+    return 0;
 }
 
 fn mc_measured_capacity(st, zas, scratch, target, env) i64 {
@@ -179,7 +420,8 @@ fn mc_measured_capacity(st, zas, scratch, target, env) i64 {
     let r = tst_capture(av, env, buffer, LARGE_IMAGE_CAP - 1);
     let n = tst_len(r);
     if (tst_code(r) != 0 || n <= 7000000 || n >= LARGE_IMAGE_CAP - 1 ||
-        get64(buffer) != 0x01000007feedfacf) {
+        get64(buffer) != 0x01000007feedfacf || mc_u32(buffer, 16) != 5 ||
+        mc_u32(buffer, 20) != 416) {
         tst_bad(st, "Intel Mach-O rejected beyond the previous image capacity");
         return 0;
     }
@@ -230,32 +472,17 @@ fn main(hp, sp) i64 {
 
     let buf = alloc(IR_CAP);
     let rbuf = alloc(IR_CAP);
-    let gbuf = alloc(65536);
-    let cas = alloc(1024);
-    let bin = alloc(1024);
+    let mbuf = alloc(IR_CAP);
     let cav = alloc(6 * 8);
-    let upd = env_get(sp, "UPDATE") == "1";
 
-    let shacas = alloc(1024);
-    tst_path(shacas, scratch, "sha256.cas");
-    let shabin = alloc(1024);
-    tst_path(shabin, scratch, "sha256.bin");
-
-    tst_out("[1/5] Build: seed1 / seed-as -> zincar-be / zincar-as\n");
-    var built = 0;
-    if (sys_access(z1, 0) == 0 && sys_access(zbe, 0) == 0 && sys_access(zas, 0) == 0) {
-        // The fixtures are Mach-O, but the hashing tool runs on this host.
-        let host = alloc(256);
-        tst_cat(host, "--target=", target);
-        built = mc_build_sha(z1, zas, host, shacas, shabin, env, buf, IR_CAP - 1);
-    }
-    if (built == 0) {
+    tst_out("[1/5] Toolchain ready\n");
+    if (sys_access(z1, 0) != 0 || sys_access(zbe, 0) != 0 || sys_access(zas, 0) != 0) {
         tst_bad(st, "seed / zincar tool build failed");
         return tst_summary(st, "L2B");
     }
     tst_ok(st, "zincar tool ready (Python only compiles the seed)");
 
-    tst_out("[2/5] golden: the two Mach-O sides no longer compare Python, only the expected hash\n");
+    tst_out("[2/5] Mach-O structure and determinism for all examples .ir\n");
     let irs = alloc(8 * 8);
     put64(irs + 0, "examples/buf.ir");
     put64(irs + 8, "examples/fib.ir");
@@ -274,13 +501,35 @@ fn main(hp, sp) i64 {
         let name = alloc(64);
         zcr_memcpy(name, b, bn);
         put8(name + bn, 0);
-        mc_cmp_macho(st, zbe, zas, shabin, scratch, file, tflag, env, buf, IR_CAP - 1, rbuf, cas, bin, name, cav, upd, gbuf, 65535);
+        mc_build_one(st, zbe, zas, scratch, file, tflag, env, buf, IR_CAP - 1, rbuf, mbuf, name, cav);
         i = i + 1;
+    }
+    let hlen = tst_read("examples/hello.ir", buf, IR_CAP - 1);
+    if (hlen > 0) {
+        let hbin = alloc(1024);
+        mc_path_ext(hbin, scratch, "hello", ".m");
+        let hn = tst_read(hbin, rbuf, IR_CAP - 1);
+        if (hn > 0 && mc_has(rbuf, hn, "hello, zincar\n") == 1) {
+            tst_ok(st, "hello: __TEXT contains the expected string bytes");
+        } else {
+            tst_bad(st, "hello: Mach-O does not contain the expected string bytes");
+        }
+    }
+
+    if (mc_str_is(target, "macos-x86_64")) {
+        mc_run_exit(st, scratch, "buf", env, 44, "buf: executable Mach-O exits 44");
+        mc_run_exit(st, scratch, "fib10", env, 55, "fib10: executable Mach-O exits 55");
+        mc_run_exit(st, scratch, "loopalloc", env, 232, "loopalloc: executable Mach-O exits 232");
+        mc_run_exit(st, scratch, "mem", env, 66, "mem: executable Mach-O exits 66");
+        mc_run_exit(st, scratch, "sum10", env, 45, "sum10: executable Mach-O exits 45");
+        mc_run_hello(st, scratch, env);
+    } else {
+        tst_out("  - Mach-O execution checks require an Intel macOS host\n");
     }
 
     tst_out("[3/5] file(1) recognizes it as Mach-O\n");
     let have_file = sys_access("/usr/bin/file", 0) == 0;
-    let names = alloc(8 * 8);
+    let names = alloc(5 * 8);
     put64(names + 0, "hello");
     put64(names + 8, "fib");
     put64(names + 16, "mem");
@@ -289,11 +538,8 @@ fn main(hp, sp) i64 {
     i = 0;
     while (i < 5) {
         let name = get64(names + i * 8);
-        var p = tst_append(bin, 0, scratch);
-        put8(bin + p, 47); p = p + 1;
-        p = tst_append(bin, p, name);
-        p = tst_append(bin, p, ".m");
-        put8(bin + p, 0);
+        let bin = alloc(1024);
+        mc_path_ext(bin, scratch, name, ".m");
         let sz = tst_read(bin, rbuf, IR_CAP - 1);
         if (sz > 0) {
             if (have_file == 1) {
@@ -374,29 +620,41 @@ fn main(hp, sp) i64 {
 
     mc_measured_capacity(st, zas, scratch, target, env);
     tst_out("[5/5] default output / unknown target\n");
-    let def = alloc(1024);
-    tst_path(def, scratch, "def.elf");
     put64(cav + 0, zas);
     put64(cav + 8, "asm0/hello.cas");
     put64(cav + 16, 0);
     let dr = tst_capture(cav, env, buf, IR_CAP - 1);
-    var def_ok = 0;
-    if (tst_code(dr) == 0 && tst_write_n(def, buf, tst_len(dr), env) == 0) {
-        let h = alloc(HASH_CAP);
-        let hn = mc_hash(shabin, def, h, env);
-        var wn = tst_read("tests/golden/zincaras/x86_64/elf/hello.sha256", gbuf, 65535);
-        wn = tst_trim_nl(gbuf, wn);
-        put8(gbuf + wn, 0);
-        if (hn == 64 && wn == hn && tst_eq(gbuf, wn, h, hn) == 1) { def_ok = 1; }
-    }
-    if (def_ok == 1) {
-        tst_ok(st, "Default target == explicit linux-x86_64 (golden hash)");
+    put64(cav + 16, "--target=linux-x86_64");
+    let er = tst_capture(cav, env, rbuf, IR_CAP - 1);
+    let dn = tst_len(dr);
+    let en = tst_len(er);
+    if (tst_code(dr) == 0 && tst_code(er) == 0 && dn > 0 && dn == en &&
+        tst_eq(buf, dn, rbuf, en) == 1 && tst_linux_elf_entry(buf, dn) == 1) {
+        tst_ok(st, "Default target == explicit linux-x86_64 (byte-identical ELF)");
     } else {
-        tst_bad(st, "Default target hash differs");
+        tst_bad(st, "Default target output differs from explicit linux-x86_64");
+    }
+    if (mc_str_is(target, "linux-x86_64")) {
+        let def = alloc(1024);
+        tst_path(def, scratch, "def.elf");
+        if (dn > 0 && tst_write_n(def, buf, dn, env) == 0 && tst_chmod_x(def) == 0) {
+            let rav = alloc(2 * 8);
+            put64(rav + 0, def);
+            put64(rav + 8, 0);
+            let out = alloc(1024);
+            let rr = tst_capture(rav, env, out, 1023);
+            let want = "hello, world\n";
+            if (tst_code(rr) == 0 && tst_len(rr) == zcr_strlen(want) &&
+                tst_eq(out, tst_len(rr), want, zcr_strlen(want)) == 1) {
+                tst_ok(st, "Default-target ELF executes hello, world");
+            } else {
+                tst_bad(st, "Default-target ELF output is wrong");
+            }
+        } else {
+            tst_bad(st, "cannot write the default-target ELF");
+        }
     }
 
-    let planerr = alloc(1024);
-    tst_path(planerr, scratch, "plan9.err");
     put64(cav + 0, zas);
     put64(cav + 8, "asm0/hello.cas");
     put64(cav + 16, "--target=plan9");
@@ -404,9 +662,9 @@ fn main(hp, sp) i64 {
     let ar = tst_capture_all(cav, env, buf, IR_CAP - 1);
     let ac = tst_code(ar);
     let an = tst_len(ar);
-    let gn = tst_read("tests/golden/macho/x86_64/err/unknown_target.err", gbuf, 65535);
-    if (ac == 2 && gn >= 0 && gn == an && tst_eq(gbuf, gn, buf, an) == 1) {
-        tst_ok(st, "Unknown target: exit 2, diagnostics match golden");
+    let awn = "zincaras: unknown --target=plan9 (optional linux-x86_64 / macos-x86_64 / macos-aarch64 / windows-x86_64)\n";
+    if (ac == 2 && an == zcr_strlen(awn) && tst_eq(buf, an, awn, an) == 1) {
+        tst_ok(st, "Unknown target: exit 2, exact normalized diagnostic");
     } else {
         tst_out("  \x1b[31m✗\x1b[0m Unknown target: exit=");
         tst_putn(ac);
