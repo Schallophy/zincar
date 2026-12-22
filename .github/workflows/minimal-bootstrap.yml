@@ -9,11 +9,12 @@ on:
       - '.github/workflows/minimal-bootstrap.yml'
       - 'tools/bootstrap.sh'
       - 'tools/bootstrap.ps1'
-      - 'tests/bootstrap_native_entry.sh'
-      - 'tests/bootstrap_native_entry.ps1'
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: native-bootstrap-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 jobs:
   native-linux:
     name: Auditable root / Linux x86-64
@@ -30,7 +31,7 @@ jobs:
       - name: Independently audit Linux workspace listing
         run: sh experiments/minimal-bootstrap/tests/audit_linux_workspace.sh
       - name: Verify isolated native source entry
-        run: sh tests/bootstrap_native_entry.sh
+        run: sh experiments/minimal-bootstrap/tests/bootstrap_native_entry.sh
       - name: Independently audit Intel Mac listings
         run: sh experiments/minimal-bootstrap/tests/audit_darwin_intel_listings.sh "${{ runner.temp }}/zincar-intel-payloads"
       - name: Independently audit Windows reference listings
@@ -69,7 +70,7 @@ jobs:
       - name: Export verified Intel Mac toolchain
         run: sh experiments/minimal-bootstrap/build-native.sh "${{ runner.temp }}/zincar-intel-export"
       - name: Verify isolated native source entry
-        run: sh tests/bootstrap_native_entry.sh
+        run: sh experiments/minimal-bootstrap/tests/bootstrap_native_entry.sh
   native-macos-cross:
     name: Auditable production root / macOS arm64
     needs: native-linux
@@ -84,7 +85,7 @@ jobs:
       - name: Execute source-generated scalar programs
         run: sh experiments/minimal-bootstrap/tests/replay_a64_programs.sh "${{ runner.temp }}/zincar-a64-payloads"
       - name: Verify isolated native source entry
-        run: sh tests/bootstrap_native_entry.sh
+        run: sh experiments/minimal-bootstrap/tests/bootstrap_native_entry.sh
   native-windows-image:
     name: Auditable production root / Windows x64
     needs: native-linux
@@ -113,4 +114,4 @@ jobs:
         run: ./experiments/minimal-bootstrap/build-native.ps1 -OutputDirectory '${{ runner.temp }}/zincar-win-export'
       - name: Verify isolated native source entry
         shell: pwsh
-        run: ./tests/bootstrap_native_entry.ps1
+        run: ./experiments/minimal-bootstrap/tests/bootstrap_native_entry.ps1

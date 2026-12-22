@@ -4,7 +4,7 @@ if (-not $IsWindows -or
     [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
     throw 'Requires native Windows x64'
 }
-$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../../..')).Path
 $work = Join-Path ([IO.Path]::GetTempPath()) ('zincar-entry-test-' + [Guid]::NewGuid().ToString('N'))
 $checkout = Join-Path $work 'checkout'
 [void][IO.Directory]::CreateDirectory((Join-Path $checkout 'tools'))

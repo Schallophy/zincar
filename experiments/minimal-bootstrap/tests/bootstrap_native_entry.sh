@@ -8,7 +8,7 @@ case "$(uname -s):$(uname -m)" in
     Darwin:x86_64) target=macos-x86_64 ;;
     *) echo 'Requires a supported native POSIX host' >&2; exit 2 ;;
 esac
-root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
