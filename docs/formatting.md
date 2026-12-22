@@ -49,7 +49,7 @@ and layout.
 ## Command line
 
 ```
-zincar-fmt [--check|--write] [PATH...]
+zincar-fmt [--check|--write|--diff] [--eol=auto|lf|crlf] [PATH...]
 ```
 
 | Invocation | Behavior |
@@ -57,18 +57,20 @@ zincar-fmt [--check|--write] [PATH...]
 | no paths | read standard input, write formatted source to standard output |
 | `PATH` | format one explicit file to standard output (or `-` for standard input) |
 | `--check` | do not write; print one path per file that would change (sorted, one per line); exit 1 if any differ |
+| `--diff` | do not write; print a `---`/`+++`/`@@` preview with `-`/`+` lines and up to three context lines; exit 1 if any differ |
 | `--write` | format files in place; unchanged files are not rewritten; requires paths |
-| directory path | with `--check` or `--write`, recurse over regular `.zcr` files in deterministic sorted order; hidden entries (names starting `.`) and symlinks are skipped |
+| `--eol=MODE` | force output line endings outside comments to `lf` or `crlf`; `auto` (default) detects per file. `--eol MODE` is also accepted |
+| directory path | with `--check`, `--write` or `--diff`, recurse over regular `.zcr` files in deterministic sorted order; hidden entries (names starting `.`) and symlinks are skipped |
 | explicit non-`.zcr` file | formatted as an explicit file argument; directory walks only select `.zcr` |
 
-`--check` and `--write` are mutually exclusive. `--write` cannot be used with
-standard input (`-` or no paths). Multiple inputs without `--check` or
-`--write` are rejected. `--help` prints usage and exits 0.
+`--check`, `--write` and `--diff` are mutually exclusive. `--write` cannot be
+used with standard input (`-` or no paths). Multiple inputs without one of
+those modes are rejected. `--help` prints usage and exits 0.
 
 Exit status:
 
-- `0`: success, or `--check` found no differences
-- `1`: `--check` found at least one file that needs formatting
+- `0`: success, or `--check`/`--diff` found no differences
+- `1`: `--check` or `--diff` found at least one file that needs formatting
 - `2`: usage error, refused frozen path, I/O error, or malformed input
 
 ## Frozen paths
@@ -141,10 +143,11 @@ automatically and expressions are not reordered.
   sibling temporary, closed, `chmod`'d to the original permission bits
   (`0777` plus special bits from `stat`), and published by atomic rename.
   Unchanged files are not rewritten.
-- **Line endings.** The formatter detects CRLF versus LF from existing
-  whitespace line endings (CRLF when CRLF gaps outnumber LF gaps; otherwise LF,
-  which is also the default for single-line files) and emits that ending
-  outside comments. Multiline block comment bytes are preserved as written.
+- **Line endings.** By default the formatter detects CRLF versus LF from
+  existing whitespace line endings (CRLF when CRLF gaps outnumber LF gaps;
+  otherwise LF, which is also the default for single-line files). `--eol=lf`
+  or `--eol=crlf` overrides that choice and emits the selected ending outside
+  comments. Multiline block comment bytes are preserved as written.
 - **Idempotence.** Formatting already-formatted output produces byte-identical
   output. The test suite checks this for all inline fixtures, the compressed
   compiler-source corpus and copied active files.

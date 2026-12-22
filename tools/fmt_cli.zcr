@@ -1,11 +1,12 @@
 // tools/fmt.zcr — zincar source formatter command line.
 //
-//   zincar-fmt [--check|--write] [PATH...]
+//   zincar-fmt [--check|--write|--diff] [--eol=auto|lf|crlf] [PATH...]
 //
 // With no paths, stdin is formatted to stdout. With one path and no mode,
 // the formatted source is written to stdout. --check reports files that
-// differ and exits 1; --write replaces changed files atomically while
-// preserving permission bits. Directories recurse over .zcr files.
+// differ, --diff previews line changes, and --write replaces changed files
+// atomically while preserving permission bits. --eol overrides line endings.
+// Directories recurse over .zcr files.
 //
 // Frozen bootstrap inputs (seed/, seed0/, cc/, asm0/, bootstrap/** and
 // bootstrap.lock) are never formatted: explicit paths are refused and
@@ -743,23 +744,169 @@ unsafe fn print_line(fd, s: str) i64 {
 }
 
 unsafe fn print_usage(fd) i64 {
-    print_line(fd, "usage: zincar-fmt [--check|--write] [PATH...]");
+    print_line(fd, "usage: zincar-fmt [--check|--write|--diff] [--eol=auto|lf|crlf] [PATH...]");
     print_line(fd, "");
     print_line(fd, "  (no paths)   format standard input to standard output");
     print_line(fd, "  PATH         format one file to standard output (or '-' for stdin)");
     print_line(fd, "  --check      report differing files; exit 1 if any need formatting");
+    print_line(fd, "  --diff       print a line preview of changes; exit 1 if any");
     print_line(fd, "  --write      format files in place atomically, preserving permissions");
+    print_line(fd, "  --eol=MODE   line ending used outside comments: auto (default), lf, crlf");
     print_line(fd, "  directories  recurse over .zcr files (explicit files are always read)");
     print_line(fd, "");
     print_line(fd, "Frozen inputs (seed/, seed0/, cc/, asm0/, bootstrap/**, bootstrap.lock) are refused/skipped.");
-    print_line(fd, "Exit: 0 success, 1 --check differences, 2 usage/IO/format error.");
+    print_line(fd, "Exit: 0 success, 1 --check/--diff differences, 2 usage/IO/format error.");
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Line preview for --diff.
+
+unsafe fn count_lines(p, n) i64 {
+    if (n == 0) { return 0; }
+    var count = 0;
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) == 10) { count = count + 1; }
+        i = i + 1;
+    }
+    if (get8(p + n - 1) != 10) { count = count + 1; }
+    return count;
+}
+
+unsafe fn split_lines(p, n, recs) i64 {
+    var count = 0;
+    var start = 0;
+    var i = 0;
+    while (i < n) {
+        if (get8(p + i) == 10) {
+            put64(recs + count * 16, start);
+            put64(recs + count * 16 + 8, i - start);
+            count = count + 1;
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if (start < n) {
+        put64(recs + count * 16, start);
+        put64(recs + count * 16 + 8, n - start);
+        count = count + 1;
+    }
+    return count;
+}
+
+unsafe fn line_equal(a, ar, b, br) i64 {
+    let an = get64(ar + 8);
+    let bn = get64(br + 8);
+    if (an != bn) { return 0; }
+    return bytes_equal(a + get64(ar), an, b + get64(br), bn);
+}
+
+unsafe fn diff_line(buf, prefix, p, rec) i64 {
+    let n = get64(rec + 8);
+    let s = get64(rec);
+    if (hb_putc(buf, prefix) != 0) { return -1; }
+    var show = n;
+    if (show > 0 && get8(p + s + show - 1) == 13) { show = show - 1; }
+    if (hb_append(buf, p + s, show) != 0) { return -1; }
+    return hb_putc(buf, 10);
+}
+
+unsafe fn emit_diff(path, oldp, oldn, newp, newn) i64 {
+    if (bytes_equal(oldp, oldn, newp, newn) != 0) { return 0; }
+    let oc = count_lines(oldp, oldn);
+    let nc = count_lines(newp, newn);
+    let orec = sys_mem_alloc((oc + 1) * 16);
+    let nrec = sys_mem_alloc((nc + 1) * 16);
+    if (orec <= 0 || nrec <= 0) {
+        if (orec > 0) { sys_mem_free(orec, (oc + 1) * 16); }
+        if (nrec > 0) { sys_mem_free(nrec, (nc + 1) * 16); }
+        return -1;
+    }
+    split_lines(oldp, oldn, orec);
+    split_lines(newp, newn, nrec);
+    var pfx = 0;
+    var lim = nc;
+    if (oc < nc) { lim = oc; }
+    while (pfx < lim && line_equal(oldp, orec + pfx * 16, newp, nrec + pfx * 16) != 0) {
+        pfx = pfx + 1;
+    }
+    var sfx = 0;
+    while (pfx + sfx < lim &&
+           line_equal(oldp, orec + (oc - 1 - sfx) * 16,
+                      newp, nrec + (nc - 1 - sfx) * 16) != 0) {
+        sfx = sfx + 1;
+    }
+    var before = 3;
+    if (pfx < 3) { before = pfx; }
+    var after = 3;
+    if (sfx < 3) { after = sfx; }
+    let old_start = pfx - before;
+    let new_start = pfx - before;
+    let old_del_end = oc - sfx;
+    let new_add_end = nc - sfx;
+    let old_count = before + (old_del_end - pfx) + after;
+    let new_count = before + (new_add_end - pfx) + after;
+    let out = sys_mem_alloc(24);
+    hb_init(out);
+    if (hb_append(out, "--- ", 4) != 0 ||
+        hb_append(out, path, fmt_path_len(path)) != 0 ||
+        hb_append(out, "\n+++ ", 5) != 0 ||
+        hb_append(out, path, fmt_path_len(path)) != 0 ||
+        hb_putc(out, 10) != 0) {
+        hb_free(out);
+        return -1;
+    }
+    let hb = alloc(256);
+    var q = append_bytes(hb, 0, "@@ -", 4);
+    var old_line = old_start + 1;
+    if (old_count == 0) { old_line = old_start; }
+    var new_line = new_start + 1;
+    if (new_count == 0) { new_line = new_start; }
+    q = append_num(hb, q, old_line);
+    q = append_bytes(hb, q, ",", 1);
+    q = append_num(hb, q, old_count);
+    q = append_bytes(hb, q, " +", 2);
+    q = append_num(hb, q, new_line);
+    q = append_bytes(hb, q, ",", 1);
+    q = append_num(hb, q, new_count);
+    q = append_bytes(hb, q, " @@\n", 4);
+    if (hb_append(out, hb, q) != 0) {
+        hb_free(out);
+        return -1;
+    }
+    var i = old_start;
+    while (i < pfx) {
+        if (diff_line(out, 32, oldp, orec + i * 16) != 0) { hb_free(out); return -1; }
+        i = i + 1;
+    }
+    i = pfx;
+    while (i < old_del_end) {
+        if (diff_line(out, 45, oldp, orec + i * 16) != 0) { hb_free(out); return -1; }
+        i = i + 1;
+    }
+    i = pfx;
+    while (i < new_add_end) {
+        if (diff_line(out, 43, newp, nrec + i * 16) != 0) { hb_free(out); return -1; }
+        i = i + 1;
+    }
+    i = old_del_end;
+    while (i < old_del_end + after) {
+        if (diff_line(out, 32, oldp, orec + i * 16) != 0) { hb_free(out); return -1; }
+        i = i + 1;
+    }
+    let wr = write_fd_all(1, get64(out + 0), get64(out + 8));
+    hb_free(out);
+    sys_mem_free(orec, (oc + 1) * 16);
+    sys_mem_free(nrec, (nc + 1) * 16);
+    if (wr != 0) { return -1; }
     return 0;
 }
 
 // ---------------------------------------------------------------------------
 // Modes.
 
-unsafe fn run_stdin(check) i64 {
+unsafe fn run_stdin(mode, eol) i64 {
     let src = alloc(24);
     let out = alloc(24);
     let err = alloc(64);
@@ -771,16 +918,33 @@ unsafe fn run_stdin(check) i64 {
         hb_free(src);
         return 2;
     }
-    if (format_source(get64(src), get64(src + 8), out, err) == 0) {
+    if (format_source_eol(get64(src), get64(src + 8), out, err, eol) == 0) {
         report_format("stdin", err);
         hb_free(src);
         hb_free(out);
         return 2;
     }
     let changed = bytes_equal(get64(src), get64(src + 8), get64(out), get64(out + 8)) == 0;
-    if (check != 0) {
+    if (mode == 1) {
         if (changed != 0) {
             write_fd_all(1, "stdin\n", 6);
+        }
+        hb_free(src);
+        hb_free(out);
+        if (changed != 0) {
+            return 1;
+        }
+        return 0;
+    }
+    if (mode == 2) {
+        if (changed != 0) {
+            if (emit_diff("stdin", get64(src), get64(src + 8),
+                          get64(out), get64(out + 8)) != 0) {
+                report_write("stdout", -5);
+                hb_free(src);
+                hb_free(out);
+                return 2;
+            }
         }
         hb_free(src);
         hb_free(out);
@@ -802,7 +966,7 @@ unsafe fn run_stdin(check) i64 {
     return 0;
 }
 
-unsafe fn run_one_stdout(path) i64 {
+unsafe fn run_one_stdout(path, eol) i64 {
     let src = alloc(24);
     let out = alloc(24);
     let err = alloc(64);
@@ -811,7 +975,7 @@ unsafe fn run_one_stdout(path) i64 {
         report_read(path, rr);
         return 2;
     }
-    if (format_source(get64(src), get64(src + 8), out, err) == 0) {
+    if (format_source_eol(get64(src), get64(src + 8), out, err, eol) == 0) {
         report_format(path, err);
         hb_free(src);
         return 2;
@@ -829,7 +993,7 @@ unsafe fn run_one_stdout(path) i64 {
     return 0;
 }
 
-unsafe fn run_check(targets) i64 {
+unsafe fn run_check(targets, diff, eol) i64 {
     let count = get64(targets + 8);
     let base = get64(targets + 0);
     let src = sys_mem_alloc(24);
@@ -854,7 +1018,7 @@ unsafe fn run_check(targets) i64 {
             sys_mem_free(err, 64);
             return 2;
         }
-        if (format_source(get64(src), get64(src + 8), out, err) == 0) {
+        if (format_source_eol(get64(src), get64(src + 8), out, err, eol) == 0) {
             report_format(path, err);
             hb_free(src);
             hb_free(out);
@@ -865,8 +1029,21 @@ unsafe fn run_check(targets) i64 {
         }
         if (bytes_equal(get64(src), get64(src + 8), get64(out), get64(out + 8)) == 0) {
             any = 1;
-            write_fd_all(1, path, fmt_path_len(path));
-            write_fd_all(1, "\n", 1);
+            if (diff != 0) {
+                if (emit_diff(path, get64(src), get64(src + 8),
+                              get64(out), get64(out + 8)) != 0) {
+                    report_write("stdout", -5);
+                    hb_free(src);
+                    hb_free(out);
+                    sys_mem_free(src, 24);
+                    sys_mem_free(out, 24);
+                    sys_mem_free(err, 64);
+                    return 2;
+                }
+            } else {
+                write_fd_all(1, path, fmt_path_len(path));
+                write_fd_all(1, "\n", 1);
+            }
         }
         hb_free(src);
         hb_free(out);
@@ -881,7 +1058,7 @@ unsafe fn run_check(targets) i64 {
     return 0;
 }
 
-unsafe fn run_write(targets, statbuf) i64 {
+unsafe fn run_write(targets, statbuf, eol) i64 {
     let count = get64(targets + 8);
     let base = get64(targets + 0);
     let outs = sys_mem_alloc(count * 24);
@@ -936,7 +1113,7 @@ unsafe fn run_write(targets, statbuf) i64 {
             return 2;
         }
         let out = outs + i * 24;
-        if (format_source(get64(src), get64(src + 8), out, err) == 0) {
+        if (format_source_eol(get64(src), get64(src + 8), out, err, eol) == 0) {
             report_format(path, err);
             hb_free(src);
             var k = 0;
@@ -991,10 +1168,19 @@ unsafe fn run_write(targets, statbuf) i64 {
     return 0;
 }
 
+unsafe fn parse_eol_mode(a) i64 {
+    if (streq(a, "auto") != 0) { return 0; }
+    if (streq(a, "lf") != 0) { return EOL_LF; }
+    if (streq(a, "crlf") != 0) { return EOL_CRLF; }
+    return -1;
+}
+
 unsafe fn fmt_main(sp) i64 {
     let argc = zcr_argc(sp);
     var check = 0;
     var write = 0;
+    var diff = 0;
+    var eol = 0;
     var help = 0;
     var literal = 0;
     let inargs = alloc(24);
@@ -1008,6 +1194,28 @@ unsafe fn fmt_main(sp) i64 {
             check = 1;
         } else if (literal == 0 && streq(a, "--write") != 0) {
             write = 1;
+        } else if (literal == 0 && streq(a, "--diff") != 0) {
+            diff = 1;
+        } else if (literal == 0 && streq(a, "--eol") != 0) {
+            if (i + 1 >= argc) {
+                zcr_eprintln("fmt: --eol requires auto, lf or crlf");
+                pl_free(inargs);
+                return 2;
+            }
+            i = i + 1;
+            eol = parse_eol_mode(zcr_argv(sp, i));
+            if (eol < 0) {
+                zcr_eprintln("fmt: --eol requires auto, lf or crlf");
+                pl_free(inargs);
+                return 2;
+            }
+        } else if (literal == 0 && zcr_strncmp(a, "--eol=", 6) == 0) {
+            eol = parse_eol_mode(a + 6);
+            if (eol < 0) {
+                zcr_eprintln("fmt: --eol requires auto, lf or crlf");
+                pl_free(inargs);
+                return 2;
+            }
         } else if (literal == 0 && (streq(a, "--help") != 0 || streq(a, "-h") != 0)) {
             help = 1;
         } else if (literal == 0 && get8(a) == 45 && streq(a, "-") == 0) {
@@ -1031,18 +1239,25 @@ unsafe fn fmt_main(sp) i64 {
         pl_free(inargs);
         return 0;
     }
-    if (check != 0 && write != 0) {
-        zcr_eprintln("fmt: --check and --write are mutually exclusive");
+    var modes = 0;
+    if (check != 0) { modes = modes + 1; }
+    if (write != 0) { modes = modes + 1; }
+    if (diff != 0) { modes = modes + 1; }
+    if (modes > 1) {
+        zcr_eprintln("fmt: --check, --write and --diff are mutually exclusive");
         pl_free(inargs);
         return 2;
     }
+    var mode = 0;
+    if (check != 0) { mode = 1; }
+    if (diff != 0) { mode = 2; }
     if (get64(inargs + 8) == 0) {
         if (write != 0) {
             zcr_eprintln("fmt: --write cannot be used with standard input");
             pl_free(inargs);
             return 2;
         }
-        let rc = run_stdin(check);
+        let rc = run_stdin(mode, eol);
         pl_free(inargs);
         return rc;
     }
@@ -1061,7 +1276,7 @@ unsafe fn fmt_main(sp) i64 {
                 pl_free(inargs);
                 return 2;
             }
-            let rc = run_stdin(check);
+            let rc = run_stdin(mode, eol);
             pl_free(inargs);
             return rc;
         }
@@ -1101,8 +1316,8 @@ unsafe fn fmt_main(sp) i64 {
         }
         let mode = get64(statbuf) & S_IFMT;
         if (mode == S_IFDIR) {
-            if (check == 0 && write == 0) {
-                zcr_eprintln("fmt: directory inputs require --check or --write");
+            if (check == 0 && write == 0 && diff == 0) {
+                zcr_eprintln("fmt: directory inputs require --check, --write or --diff");
                 pl_free(targets);
                 pl_free(inargs);
                 sys_mem_free(statbuf, 32);
@@ -1136,17 +1351,17 @@ unsafe fn fmt_main(sp) i64 {
     var rc = 0;
     if (get64(targets + 8) == 0) {
         rc = 0;
-    } else if (check == 0 && write == 0) {
+    } else if (check == 0 && write == 0 && diff == 0) {
         if (get64(targets + 8) != 1) {
-            zcr_eprintln("fmt: multiple inputs require --check or --write");
+            zcr_eprintln("fmt: multiple inputs require --check, --write or --diff");
             rc = 2;
         } else {
-            rc = run_one_stdout(get64(get64(targets + 0)));
+            rc = run_one_stdout(get64(get64(targets + 0)), eol);
         }
-    } else if (check != 0) {
-        rc = run_check(targets);
+    } else if (check != 0 || diff != 0) {
+        rc = run_check(targets, diff, eol);
     } else {
-        rc = run_write(targets, statbuf);
+        rc = run_write(targets, statbuf, eol);
     }
     pl_free(targets);
     pl_free(inargs);

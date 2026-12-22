@@ -578,6 +578,10 @@ if [ "$m_target" != windows-x86_64 ]; then
     run_driver fmt --check 'format me.zcr' > "$work/out" 2> "$work/err" || status=$?
     [ "$status" = 1 ] && [ "$(cat "$work/out")" = 'format me.zcr' ] &&
         [ ! -s "$work/err" ] || fail 'clean fmt --check did not report an unformatted file'
+    status=0
+    run_driver fmt --diff 'format me.zcr' > "$work/out" 2> "$work/err" || status=$?
+    [ "$status" = 1 ] && grep -F -- '+    return 1;' "$work/out" >/dev/null &&
+        [ ! -s "$work/err" ] || fail 'clean fmt --diff did not preview changes'
     run_driver fmt --write 'format me.zcr' || fail 'clean fmt --write failed'
     printf 'fn f() {\n    return 1;\n}\n' > "$work/expected"
     cmp -s "$work/expected" "$work/work/format me.zcr" || fail 'clean fmt output mismatch'
