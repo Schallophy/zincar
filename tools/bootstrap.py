@@ -183,7 +183,7 @@ def publish_windows(cache, compiler, assembler, jit_runner=None):
     return release
 
 
-def build_windows_jit(work):
+def build_windows_jit(work, source_root=None):
     """Source installation only; the installed runner needs neither Clang nor Python."""
     clang = shutil.which("clang.exe")
     if clang is None and "ProgramFiles" in os.environ:
@@ -196,7 +196,7 @@ def build_windows_jit(work):
     subprocess.run([clang, "--target=x86_64-pc-windows-msvc", "-fuse-ld=lld", "-O2", "-Wall",
                     "-Wextra", "-Werror", "-Xlinker", "/entry:wmainCRTStartup",
                     "-Xlinker", "/Brepro",
-                    str(work / "tools/jit_windows.c"), "-o", str(out)],
+                    str(Path(source_root or work) / "tools/jit_windows.c"), "-o", str(out)],
                    cwd=work, check=True)
     return out.read_bytes()
 
@@ -500,6 +500,28 @@ def publish_posix_install(root, target, compiler, assembler):
             print("Installed standalone native driver:", native)
 
 
+def install_from_native_root(target):
+    """Adapt the verified native source export to the existing install layouts."""
+    root = Path(ROOT).resolve()
+    with tempfile.TemporaryDirectory(prefix="zincar-native-install-") as tmp:
+        work = Path(tmp).resolve()
+        pair = work / "verified"
+        if target == "windows-x86_64":
+            subprocess.run(["pwsh", "-NoProfile", "-File", str(root / "tools/bootstrap.ps1"),
+                            "-Toolchain", str(pair)], cwd=root, check=True)
+            (work / "bin").mkdir()
+            runner = build_windows_jit(work, source_root=root)
+            cache = root / ".build/windows-x86_64"
+            release = publish_windows(cache, (pair / "zincar1.exe").read_bytes(),
+                                      (pair / "zincar-as.exe").read_bytes(), runner)
+            print(f"Installed verified Windows tools in {release}")
+        else:
+            subprocess.run(["sh", str(root / "tools/bootstrap.sh"), "--toolchain", str(pair)],
+                           cwd=root, check=True)
+            publish_posix_install(root, target, pair / "zincar1", pair / "zincar-as")
+    return 0
+
+
 def main(argv):
     usage = "usage: tools/bootstrap.py [--install | --cold [--verbose]]"
     if argv in (["-h"], ["--help"]):
@@ -519,6 +541,29 @@ def main(argv):
     if not target:
         sys.stderr.write("Unsupported host: %s/%s\n" % (platform.system(), platform.machine()))
         return 2
+
+    # The source-only entry owns cold proof. Keep the historical oracle
+    # available while the lock is present; do not fall back on invalid locks.
+    if not os.path.lexists(os.path.join(ROOT, "bootstrap.lock")):
+        try:
+            if install:
+                return install_from_native_root(target)
+            if cold:
+                if target == "windows-x86_64":
+                    command = ["pwsh", "-NoProfile", "-File",
+                               os.path.join(ROOT, "tools/bootstrap.ps1"), "-Cold"]
+                    if "--verbose" in argv:
+                        command.append("-VerboseOutput")
+                else:
+                    command = ["sh", os.path.join(ROOT, "tools/bootstrap.sh"), "--cold"]
+                    if "--verbose" in argv:
+                        command.append("--verbose")
+                return subprocess.run(command, cwd=ROOT).returncode
+            sys.stderr.write("Use --cold to verify or --install to install native source tools.\n")
+            return 2
+        except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
+            sys.stderr.write(f"bootstrap {argv[0]} failed: {exc}\n")
+            return 1
 
     if not argv and target == "windows-x86_64":
         sys.stderr.write("Windows: use --cold to verify or --install to install for bin/zincar.cmd.\n")
