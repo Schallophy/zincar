@@ -273,9 +273,16 @@ def bench(args, revision, work):
     launcher_python = command([python3, "--version"], checkout, timeout=args.timeout)
     compiler_identity = {"sha256": artifact(compiler)["sha256"],
                          "assembler_sha256": artifact(assembler)["sha256"],
-                         "bootstrap_lock_sha256": artifact(checkout / "bootstrap.lock")["sha256"],
                          "jit_receipt": jit_receipt,
                          "launcher_python_version": (launcher_python.stdout + launcher_python.stderr).decode().strip()}
+    if (checkout / "bootstrap.lock").is_file():
+        compiler_identity["bootstrap_lock_sha256"] = artifact(checkout / "bootstrap.lock")["sha256"]
+    else:
+        manifest = command(["sh", "tools/bootstrap.sh", "--manifest-only"], checkout,
+                           timeout=args.timeout).stdout
+        if not manifest:
+            raise RuntimeError("empty native source manifest")
+        compiler_identity["bootstrap_source_manifest_sha256"] = digest(manifest)
     if args.backend == "llvm":
         compiler_identity["clang_version"] = command(["clang", "--version"], checkout,
                                                       timeout=args.timeout).stdout.decode().strip()
