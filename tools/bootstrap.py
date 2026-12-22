@@ -484,9 +484,11 @@ def publish_posix_install(root, target, compiler, assembler):
               "macos-aarch64": ".aarch64"}[target]
     c1, asm = (cache / ("zincar1" + suffix), cache / ("zincar-as" + suffix))
     cache.mkdir(parents=True, exist_ok=True)
-    shutil.copy(compiler, c1)
+    if Path(compiler).resolve() != c1.resolve():
+        shutil.copy(compiler, c1)
     c1.chmod(0o755)
-    shutil.copy(assembler, asm)
+    if Path(assembler).resolve() != asm.resolve():
+        shutil.copy(assembler, asm)
     asm.chmod(0o755)
     print("Installed to %s / %s" % (c1, asm))
     if target == "linux-x86_64":
@@ -503,22 +505,26 @@ def publish_posix_install(root, target, compiler, assembler):
 def install_from_native_root(target):
     """Adapt the verified native source export to the existing install layouts."""
     root = Path(ROOT).resolve()
+    if target != "windows-x86_64":
+        # Publish the same verified current development tools used by AOT.
+        # A later ordinary build must not replace an installed pair behind
+        # the JIT manifest. The unoptimized test pair remains separately
+        # checked against the auditable root by the checkout builder.
+        tools = runpy.run_path(str(root / "bin/zincar"))["Tools"](target, "native")
+        tools.ensure_native_tools()
+        publish_posix_install(root, target, tools.c1, tools.asm)
+        return 0
     with tempfile.TemporaryDirectory(prefix="zincar-native-install-") as tmp:
         work = Path(tmp).resolve()
         pair = work / "verified"
-        if target == "windows-x86_64":
-            subprocess.run(["pwsh", "-NoProfile", "-File", str(root / "tools/bootstrap.ps1"),
-                            "-Toolchain", str(pair)], cwd=root, check=True)
-            (work / "bin").mkdir()
-            runner = build_windows_jit(work, source_root=root)
-            cache = root / ".build/windows-x86_64"
-            release = publish_windows(cache, (pair / "zincar1.exe").read_bytes(),
-                                      (pair / "zincar-as.exe").read_bytes(), runner)
-            print(f"Installed verified Windows tools in {release}")
-        else:
-            subprocess.run(["sh", str(root / "tools/bootstrap.sh"), "--toolchain", str(pair)],
-                           cwd=root, check=True)
-            publish_posix_install(root, target, pair / "zincar1", pair / "zincar-as")
+        subprocess.run(["pwsh", "-NoProfile", "-File", str(root / "tools/bootstrap.ps1"),
+                        "-Toolchain", str(pair)], cwd=root, check=True)
+        (work / "bin").mkdir()
+        runner = build_windows_jit(work, source_root=root)
+        cache = root / ".build/windows-x86_64"
+        release = publish_windows(cache, (pair / "zincar1.exe").read_bytes(),
+                                  (pair / "zincar-as.exe").read_bytes(), runner)
+        print(f"Installed verified Windows tools in {release}")
     return 0
 
 
