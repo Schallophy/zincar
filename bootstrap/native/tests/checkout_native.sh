@@ -1,0 +1,34 @@
+#!/bin/sh
+# Transitional POSIX checkout-tool proof: no historical seed source or anchors.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+case "$(uname -s):$(uname -m)" in
+    Linux:x86_64) target=linux-x86_64; suffix= ;;
+    Darwin:arm64) target=macos-aarch64; suffix=.aarch64 ;;
+    Darwin:x86_64) target=macos-x86_64; suffix=.macos ;;
+    *) echo 'Requires a native POSIX bootstrap host.' >&2; exit 2 ;;
+esac
+mkdir "$work/source"
+(cd "$root"; git archive HEAD) | tar -x -C "$work/source" \
+    --exclude='bootstrap/20*' --exclude=bootstrap.lock \
+    --exclude=seed --exclude=cc --exclude=asm0 --exclude=zincarc
+cd "$work/source"
+test ! -e bootstrap.lock && test ! -e seed && test ! -e cc && test ! -e asm0 && test ! -e zincarc
+test -d bootstrap/native
+test "$(find bootstrap -maxdepth 1 -type d -name '20*' | wc -l | tr -d ' ')" = 0
+python_command=${PYTHON:-python3}
+"$python_command" -I -B bin/zincar --bootstrap=native test -j 2 math
+test ! -e .build/anchor
+test -z "$(find .build -name 'seed1*' -o -name 'seed-as*')"
+grep -F 'native-source:' ".build/zincar1$suffix.origin"
+grep -F 'native-source:' ".build/zincar1.base$suffix.origin"
+grep -F 'native-source:' ".build/zincar-as$suffix.origin"
+.build/zincar1$suffix examples/fib.zcr --target="$target" > "$work/fib.cas"
+.build/zincar-as$suffix "$work/fib.cas" --target="$target" > "$work/fib"
+chmod 755 "$work/fib"
+rc=0; "$work/fib" || rc=$?
+test "$rc" = 55
+echo 'PASS: current checkout tools and named test from the native root alone'

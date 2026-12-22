@@ -219,7 +219,7 @@ def usage(success=False):
         "       T defaults to the host: linux-x86_64 / linux-aarch64 / macos-x86_64 / macos-aarch64\n"
         "       emit-c-abi defaults to linux-x86_64, regardless of the host or manifest\n"
         "       Windows targets are PE32+ output targets; not probed as Unix-launcher hosts\n"
-        "       --bootstrap=auto|self|anchor  auto: previous build, anchor only for cold start/failure\n"
+        "       --bootstrap=auto|self|anchor|native  native: source-root development tools\n"
         "       --keep-scratch  retain zincar test's /tmp/zcr-run-<pid> scratch directory and print its path\n"
         "                       (ZINCAR_KEEP_SCRATCH=1 is equivalent)\n"
         "       -h, --help                 show this help without building\n"
@@ -345,6 +345,7 @@ class Tools:
         self.target = target
         self.bootstrap = bootstrap
         self.chain = anchor_chain()
+        self._native_ready = False
         self._stack_policy = {}
         self._py = None
         self.zincarc = os.path.join(ROOT, "zincarc")
@@ -693,7 +694,49 @@ class Tools:
         if self.build_base(prev1, self.anchor_label()) != 0:
             sys.exit(1)
 
+    def ensure_native_tools(self):
+        """Transitional checkout adapter: build from the cold native source root."""
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        if self._native_ready:
+            return
+        if self.target not in ("linux-x86_64", "macos-aarch64", "macos-x86_64"):
+            sys.stderr.write("zincar: native checkout bootstrap is not supported on this host\n")
+            sys.exit(2)
+        os.makedirs(os.path.join(CACHE, "test"), exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="zincar-native-dev-") as tmp:
+            pair = Path(tmp) / "verified"
+            result = subprocess.run(["sh", os.path.join(ROOT, "tools/bootstrap.sh"),
+                                     "--toolchain", str(pair)], cwd=ROOT, stdout=sys.stderr)
+            if result.returncode != 0:
+                sys.exit(1)
+            c1, asm = str(pair / "zincar1"), str(pair / "zincar-as")
+            label = "native-source:" + _native_sha256(pair / "SOURCE_SHA256SUMS")
+            if self.build_test_tools(c1, asm, label) != 0:
+                sys.exit(1)
+            for name in ("zincar1", "zincar-as"):
+                if _native_sha256(Path(CACHE) / "test" / name) != _native_sha256(pair / name):
+                    sys.stderr.write("zincar: native test tool fixed point differs: %s\n" % name)
+                    sys.exit(1)
+            if self.build_asm(c1, asm, label) != 0 or self.build_base(c1, label) != 0:
+                sys.exit(1)
+            if _native_sha256(self.base) != _native_sha256(pair / "zincar1"):
+                sys.stderr.write("zincar: native base compiler fixed point differs\n")
+                sys.exit(1)
+            module_args = self.live_main_args()
+            argv = [self.base, os.path.join(ROOT, "compiler/main.zcr"), "--opt",
+                    "--target=" + self.target, tool_policy()["COMPILER_STACK"]] + module_args
+            if self.compile_then_assemble(argv, self.asm, self.c1) != 0:
+                sys.exit(1)
+            self.set_live_main_origin(self.c1, "opt:" + label, module_args)
+        self._native_ready = True
+
     def ensure_tools(self):
+        if self.bootstrap == "native":
+            self.ensure_native_tools()
+            return
         if self.target == "linux-aarch64":
             if self.bootstrap != "auto":
                 sys.stderr.write("zincar: Linux AArch64 uses verified cross-installed tools; "
@@ -751,6 +794,9 @@ class Tools:
         """The suites are calibrated against an unoptimized zincar1/zincar-as, the same
         pair the experiment helper builds. The release tools are --opt self-builds."""
         d = os.path.join(CACHE, "test")
+        if self.bootstrap == "native":
+            self.ensure_native_tools()
+            return d
         os.makedirs(d, exist_ok=True)
         z1 = os.path.join(d, "zincar1")
         za = os.path.join(d, "zincar-as")
@@ -1043,6 +1089,9 @@ def run_test(args, bootstrap="auto"):
                          % (os.uname().sysname, os.uname().machine))
         sys.exit(2)
     jobs_arg, update, strict, mode, names, trust, keep = parse_test_args(list(args))
+    if bootstrap == "native" and (trust or "build" in names or "seed" in names or (not names and (mode not in ("fast", "list") or (mode == "fast" and strict)))):
+        sys.stderr.write("zincar: native checkout tests require explicit live suite names or --fast; legacy build/seed/trust tests still use the historical route\n")
+        sys.exit(2)
     sweep_stale_test_scratch()
     if os.environ.get("ZINCAR_KEEP_SCRATCH") == "1":
         keep = True
@@ -1060,7 +1109,8 @@ def run_test(args, bootstrap="auto"):
     tools = Tools(tgt, bootstrap)
     tools.ensure_tools()
     test_dir = tools.ensure_test_tools()
-    tools.link_test_seeds()
+    if bootstrap != "native":
+        tools.link_test_seeds()
     tools.ensure_loader()
     runner = tools.ensure_runner()
 
@@ -1189,16 +1239,19 @@ def llvm_run(tools, src, out, target, opt, llvm_o, flags, prog_args):
     return status
 
 
-def run_rebootstrap():
+def run_rebootstrap(bootstrap="anchor"):
     tgt = host_target()
     if not tgt:
         sys.stderr.write("zincar: cannot detect the host target for rebootstrap\n")
         sys.exit(2)
-    tools = Tools(tgt, "anchor")
+    tools = Tools(tgt, "native" if bootstrap == "native" else "anchor")
     tools.ensure_tools()
     tools.ensure_test_tools()
-    tools.link_test_seeds()
-    print("rebootstrap: zincar-as / zincar1 / test tools rebuilt from the anchor chain (%s)" % tgt)
+    if bootstrap == "native":
+        print("rebootstrap: zincar-as / zincar1 / test tools rebuilt from the native source root (%s)" % tgt)
+    else:
+        tools.link_test_seeds()
+        print("rebootstrap: zincar-as / zincar1 / test tools rebuilt from the anchor chain (%s)" % tgt)
     sys.exit(0)
 
 
@@ -1378,8 +1431,8 @@ def main(argv):
             break
         if a.startswith("--bootstrap="):
             v = a.split("=", 1)[1]
-            if v not in ("auto", "self", "anchor"):
-                sys.stderr.write("zincar: unknown --bootstrap=%s (expected auto / self / anchor)\n" % v)
+            if v not in ("auto", "self", "anchor", "native"):
+                sys.stderr.write("zincar: unknown --bootstrap=%s (expected auto / self / anchor / native)\n" % v)
                 sys.exit(2)
             bootstrap = v
             bootstrap_explicit = True
@@ -1402,7 +1455,7 @@ def main(argv):
     if cmd == "rebootstrap":
         if argv:
             usage()
-        run_rebootstrap()
+        run_rebootstrap(bootstrap)
 
     if cmd == "test":
         run_test(argv, bootstrap)
