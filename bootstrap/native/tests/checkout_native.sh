@@ -3,7 +3,17 @@
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd -P)
 work=$(mktemp -d)
-trap 'rm -rf -- "$work"' EXIT
+cleanup() {
+    rc=$?
+    if [ "$rc" != 0 ]; then
+        for log in "$work/warm.log" "$work/recovered.log"; do
+            if [ -f "$log" ]; then cat "$log" >&2; fi
+        done
+    fi
+    rm -rf -- "$work"
+    exit "$rc"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 case "$(uname -s):$(uname -m)" in
     Linux:x86_64) target=linux-x86_64; suffix= ;;
