@@ -2,10 +2,10 @@
 # Native macOS Metal host smoke and self-test for the pure-Zincar GUI backend
 # (working name Zinui): AppKit + CAMetalLayer + Metal, no GLFW and no OpenGL.
 #
-# Builds the pure-Zincar hosted translation unit with emit-c-abi --c-entry,
-# compiles the C-only runtime host gui_metal_host.c (no Objective-C source or
-# compiler flag) with the system clang and links Foundation, Cocoa, QuartzCore
-# and Metal only. Then runs:
+# Builds the pure-Zincar hosted translation unit with emit-c-abi --c-entry and
+# links Foundation, Cocoa, QuartzCore and Metal directly. The AppKit/Metal
+# host is written in Zincar using the C ABI; no C/Objective-C host source is
+# compiled or linked. Then runs:
 #   1. the inline self-test (offscreen Metal pixel readback for rect, rounded
 #      corner, border, clip/scissor, layer opacity, glyph pixels; partial
 #      damage; real AppKit mouse/key/text/wheel events; resize; close),
@@ -40,9 +40,7 @@ cd "$root"
     --module-source experiments/gui/gui_metal_plan.zcr \
     --module-source experiments/gui/gui_metal_shaders.zcr > "$tmp/gui_metal.s"
 
-"$cc" -std=c11 -O2 -Wall -Wextra -c experiments/gui/gui_metal_host.c \
-    -o "$tmp/gui_metal_host.o"
-"$cc" "$tmp/gui_metal.s" "$tmp/gui_metal_host.o" \
+"$cc" "$tmp/gui_metal.s" \
     -framework Foundation -framework Cocoa -framework QuartzCore -framework Metal \
     -o "$tmp/gui_metal"
 

@@ -20,17 +20,19 @@ GLFW/OpenGL 3.3 rendered-output and interaction validation plus a bounded 3-fram
 smoke; this optional local check has been verified under Xvfb + Mesa llvmpipe (software
 rendering) and prints `SKIP` where the libraries or display are unavailable, so it is never a
 CI requirement. **macOS now has its own native backend: Cocoa/AppKit + CAMetalLayer + Metal**
-(`gui_metal_app.zcr` + `gui_metal_host.c`, no GLFW, no OpenGL and no Objective-C source), built
-with `emit-c-abi --c-entry`, linked against Foundation/Cocoa/QuartzCore/Metal only, and executed
-on macOS arm64 with offscreen pixel readback assertions, real window/input/resize/close checks
-and measured memory. The macOS Metal host wires the shared editing/polish APIs (history arena,
-undo/redo, clipboard, IME preedit/commit/cancel, `cursor_at` and text-input caret sync); the
-Linux GL host still uses its earlier input path. Windows, WebGPU/wasm, hardware-GPU Linux RSS
-and the **50 MB GPU RSS target remain unimplemented or unverified**; the software-Mesa/Xvfb RSS
-baseline and the macOS Metal measurements are recorded below, and neither is a claim that the
-50 MB target is met. On the macOS test machine the minimal AppKit + CAMetalLayer floor is
-already about 53.6 MB peak footprint / 75.6 MB max RSS, and the C-hosted full app measures about
-57.8-58.2 MB footprint / 84.8-85.1 MB max RSS.
+(`gui_metal_app.zcr`, no GLFW, no OpenGL and **no C or Objective-C host source**), built with
+`emit-c-abi --c-entry`, linked directly against Foundation/Cocoa/QuartzCore/Metal and executed
+on macOS arm64 with offscreen pixel readback assertions, window/input/resize/close checks and
+measured memory. The entire AppKit/Metal host is written in Zincar using the hosted C ABI
+(`c_fncast`, opaque handles, `extern "C"` struct pointers and Objective-C runtime C entry
+points). The Metal host wires the shared editing/polish APIs (history arena, undo/redo,
+clipboard, IME event handling, `cursor_at` and text-input caret sync); the Linux GL host still
+uses its earlier input path and its existing C shim. Windows, WebGPU/wasm, hardware-GPU Linux
+RSS and the **50 MB GPU RSS target remain unimplemented or unverified**; the software-Mesa/Xvfb
+RSS baseline and the macOS Metal measurements are recorded below, and neither is a claim that
+the 50 MB target is met. On the macOS test machine the minimal AppKit + CAMetalLayer floor is
+already about 53.6 MB peak footprint / 75.6 MB max RSS, and the pure-Zincar-hosted app measures
+about 59.6-63.4 MB footprint / 86.9-89.1 MB max RSS across runs.
 
 ## Files
 
@@ -48,8 +50,7 @@ already about 53.6 MB peak footprint / 75.6 MB max RSS, and the C-hosted full ap
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
 | `gui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
 | `gui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`) and entry-point names. |
-| `gui_metal_app.zcr` | Pure-Zincar Metal entry (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad upload, event translation, demo scene, inline self-test and frame loop. |
-| `gui_metal_host.c` | C-only AppKit/CAMetalLayer/Metal host boundary using the Objective-C runtime C API: window, dynamic view/delegate classes, event ring, IME input state, Metal object creation, per-frame encoder/present and one-pixel target readback. |
+| `gui_metal_app.zcr` | Pure-Zincar Metal entry and host (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad upload, event translation, pure-Zincar AppKit/Metal runtime host (window, event ring, NSInvocation struct helpers, Metal objects, encoder/present, readback), demo scene, inline self-test and frame loop. |
 | `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
 | `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
 | `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
@@ -519,11 +520,11 @@ pass byte buffers; the core never calls the OS.
 - **macOS Metal host (wired):** `gui_metal_app.zcr` now uses
   `gui_core::frame_ext` with a caller-owned history arena, `edit_command` and
   `edit_copy`/`edit_cut`/`edit_paste` for clipboard shortcuts, and
-  `gui_core::cursor_at` for cursor policy. The dynamic `NSTextInputClient`
-  view forwards preedit/commit/cancel into `ime_update_preedit`/`ime_commit`/
-  `ime_cancel`, and each frame syncs focused text/caret/caret rect back to the
-  C host. `gui_metal_plan::command_key` maps macOS key codes to shared keys;
-  native NSAccessibility export from `a11y_*` remains to be written.
+  `gui_core::cursor_at` for cursor policy. The pure-Zincar host imports NSEvent
+  key/mouse/scroll events and consumes IME preedit/commit/cancel ring events
+  into `ime_update_preedit`/`ime_commit`/`ime_cancel`; each frame syncs focused
+  text/caret/caret rect into host state. Native NSTextInputClient composition
+  and NSAccessibility export from `a11y_*` remain to be written.
 - **Linux GL handoff (not wired yet):** same `frame_ext` + history arena +
   clipboard buffer wiring around GLFW key/char callbacks;
   `gui_gl_app.zcr` currently maps only navigation/edit keys and forwards chars
@@ -1060,14 +1061,15 @@ requires the GL library (`-lGL`).
 
 ## macOS backend: native AppKit + CAMetalLayer + Metal
 
-Status: **native macOS backend implemented and executed on macOS arm64**. It uses native
-Cocoa/AppKit views and `CAMetalLayer`/Metal through a C-only host boundary (`gui_metal_host.c`)
-that reaches framework classes with the Objective-C runtime C API and typed `objc_msgSend`
-calls. There is no Objective-C source (`.m`), no `-fobjc-arc`, no GLFW and no OpenGL on this path
-(the binary links only Foundation, Cocoa, QuartzCore and Metal; `run_metal_macos.sh` checks that
-with `otool -L`). `gui_core`, `gui_gpu`, the 48-byte instance stream, batch table, atlas and
-shader/batch/scissor logic remain pure Zincar and portable; the Linux prototype files are
-untouched.
+Status: **native macOS backend implemented and executed on macOS arm64 entirely in Zincar**.
+The AppKit/CAMetalLayer/Metal host lives in `gui_metal_app.zcr`: it imports Objective-C runtime
+C entry points, calls `objc_msgSend` through `c_fncast` typed function pointers, uses
+`NSInvocation` with raw struct slots for AppKit/Metal struct/double APIs and builds all state in
+Zincar. There is no C host source, no Objective-C source (`.m`), no `-fobjc-arc`, no GLFW and no
+OpenGL on this path (the binary links only Foundation, Cocoa, QuartzCore and Metal;
+`run_metal_macos.sh` checks that with `otool -L`). `gui_core`, `gui_gpu`, the 48-byte instance
+stream, batch table, atlas, shader/batch/scissor logic and event/host loop are pure Zincar and
+portable; the Linux prototype files are untouched.
 
 ### Files
 
@@ -1076,7 +1078,7 @@ untouched.
 | `gui_metal_plan.zcr` | Checked-safe planning: full vs partial clear mode, damage clear quad, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
 | `gui_metal_shaders.zcr` | MSL source: `vs_main` (six-vertex quad from `[[vertex_id]]`, 12-word instance load by `[[instance_id]]`, logical viewport uniform), `fs_sdf` (rounded-box SDF, smoothstep AA, border inset), `fs_glyph` (`texture2d<float, access::read>` R8 atlas). |
 | `gui_metal_app.zcr` | Pure-Zincar entry: FFI declarations, resource setup, `metal_render` (plan -> frame begin -> buffer upload -> clear quad -> per-batch scissor/pipeline/draw -> present), event translation, scenes, inline self-test and `hosted_entry`. |
-| `gui_metal_host.c` | C-only runtime host: dynamic `NSView`/`NSTextInputClient` and window-delegate classes, `NSApplication`/`NSWindow`, flipped `CAMetalLayer` view, Retina `drawableSize`, event ring, Metal object creation, frame encoder/present and one-pixel target readback. |
+| `gui_metal_app.zcr` (host section) | Pure-Zincar runtime host: `NSApplication`/`NSWindow`, layer-backed `CAMetalLayer` view, Retina `drawableSize`, event pump/ring, NSInvocation struct helpers, Metal object creation, frame encoder/present and one-pixel target readback. |
 | `run_metal_macos.sh` | Build (clang + frameworks), no-OpenGL/GLFW link check, inline self-test, 3- and 60-frame smoke with `/usr/bin/time -l` memory output. |
 
 ### Build and run
@@ -1097,8 +1099,7 @@ or manually:
     --module-source experiments/gui/gui_sw.zcr \
     --module-source experiments/gui/gui_metal_plan.zcr \
     --module-source experiments/gui/gui_metal_shaders.zcr > /tmp/gui_metal.s
-clang -std=c11 -O2 -Wall -Wextra -c experiments/gui/gui_metal_host.c -o /tmp/gui_metal_host.o
-clang /tmp/gui_metal.s /tmp/gui_metal_host.o \
+clang /tmp/gui_metal.s \
     -framework Foundation -framework Cocoa -framework QuartzCore -framework Metal -o /tmp/gui_metal
 ZC_ZINUI_SELFTEST=1 /tmp/gui_metal         # inline assertions; exit 0 on pass
 ZC_ZINUI_SMOKE_FRAMES=3 /tmp/gui_metal     # bounded window/present smoke
@@ -1128,21 +1129,24 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
   `zc_metal_wait_events`. Window frames use full redraws (`partial = 0`); partial damage is used on
   persistent offscreen targets.
 
-**C-only runtime host (`gui_metal_host.c`):**
+**Pure-Zincar runtime host (`gui_metal_app.zcr` host section):**
 
-- No Objective-C source or compiler flag: classes, selectors, dynamic `NSView` and window
-  delegate classes, message sends, autorelease pools and manual retain/release use the
-  Objective-C runtime C API. The view dynamically conforms to `NSTextInputClient` and exposes
-  the same flipped `CAMetalLayer` backing view, `setFrameSize:`, mouse/key/scroll responders and
-  IME methods through `class_addMethod` IMP callbacks.
+- No C or Objective-C host source and no host compiler step: the link line contains only the
+  emitted Zincar object and the four frameworks. Objective-C runtime calls (`sel_registerName`,
+  `objc_getClass`, `objc_msgSend` via typed `c_fncast`, `objc_retain`/`objc_release`,
+  autorelease pools) are declared directly in Zincar.
 - `NSApplication` (regular activation policy, Quit menu, `finishLaunching`), `NSWindow`
-  (`releasedWhenClosed = NO`, resizable/titled/closable), `CAMetalLayer` (`BGRA8Unorm`,
-  `framebufferOnly`, `maximumDrawableCount = 2`), Retina `contentsScale`/`drawableSize`,
-  tracking area and close delegate.
-- AppKit responders push fixed-size integer events into a 256-entry ring (cursor coordinates
-  rounded to logical points, scroll deltas rounded, key code + modifier bits, resize from
-  `setFrameSize:`, close from `windowWillClose:`); text/IME payloads travel in the same ring as
-  UTF-8 bytes (up to 64 bytes) and are read by Zincar from the current-event text helpers.
+  (`releasedWhenClosed = NO`, resizable/titled/closable), layer-backed `NSView` with a
+  `CAMetalLayer` (`BGRA8Unorm`, `framebufferOnly`, `maximumDrawableCount = 2`), Retina
+  `contentsScale`/`drawableSize` and `NSInvocation` helpers for struct/double-valued AppKit
+  calls (`NSRect`, `NSPoint`, `NSSize`, `NSRange`, `MTLViewport`, `MTLScissorRect`,
+  `MTLClearColor`, `MTLRegion`, `NSEvent` creation).
+- The event loop polls `NSApplication` events directly, translating key, mouse, scroll,
+  resize and close state into the 256-entry ring (cursor coordinates rounded to logical points,
+  scroll deltas rounded, key code + modifier bits, resize from view bounds polling, close from
+  window visibility polling); text/IME payloads travel as UTF-8 bytes (up to 64 bytes) and are
+  read by Zincar from current-event text helpers. Real window events are sent back to AppKit
+  for non-key events so titlebar/window controls keep working.
 - Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string, two
   pipelines from scalar options (`BGRA8Unorm`, source-alpha blending), R8 atlas `replaceRegion`,
   shared `MTLBuffer` create/write, offscreen `BGRA8Unorm` target, render pass descriptor,
@@ -1151,17 +1155,17 @@ ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stabili
   `setVertexBytes` viewport uniform, instanced `drawPrimitives`, `presentDrawable`/
   `commit`/`waitUntilCompleted`, and `zc_metal_target_read_pixel` (`getBytes` of one pixel
   converted to 0xRRGGBBAA).
-- Test hooks (`zc_metal_test_*`) synthesize real `NSEvent` objects and deliver them to the view
-  responders (so tests remain deterministic even when the unbundled process is not frontmost),
-  resize/close/miniaturize the real window, or inject one ring event for kinds AppKit cannot
-  easily synthesize (scroll). Production delivery is still
-  `[NSApp nextEventMatchingMask:...]` + `[NSApp sendEvent:]` into the view responders.
+- Test hooks (`zc_metal_test_*`) synthesize real `NSEvent` objects through `NSInvocation` and
+  feed them through the same event translator (deterministic even when the unbundled process is
+  not frontmost), resize/close/miniaturize the real window, or inject one ring event for kinds
+  AppKit cannot easily synthesize (scroll/IME). `phys_footprint` diagnostics are currently 0
+  in the pure-Zincar host; memory is measured with `/usr/bin/time -l`.
 
 ### Verified on real hardware
 
 Environment: macOS 27.2.1 (26B131), Apple A18 Pro (arm64, Metal 4, built-in Retina display,
 `backingScaleFactor` 2), Apple clang 21.0.0, `MTLCreateSystemDefaultDevice` name "Apple A18 Pro".
-Run on 2026-12-22 with `experiments/gui/run_metal_macos.sh`:
+Run on 2026-12-22/23 with `experiments/gui/run_metal_macos.sh`:
 
 - **Offscreen pixel readback** (220x80 target, full frame, 0xRRGGBBAA values): clear color at (1,1);
   solid rect interior = exact RGBA; rounded-rect center = exact RGBA and corner pixel = clear;
@@ -1189,7 +1193,7 @@ Run on 2026-12-22 with `experiments/gui/run_metal_macos.sh`:
   (selection/copy/cut/paste cycles through NSPasteboard including UTF-8), Cmd+Z/Shift+Cmd+Z through
   the caller-owned history arena and `frame_ext`, cursor policy via `gui_core::cursor_at` (hand over
   button, I-beam over field, arrow away), IME preedit/commit/cancel through the dynamic
-  `NSTextInputClient` view into `gui_core::ime_*`, and programmatic miniaturize/deminiaturize with
+  IME ring events into `gui_core::ime_*`, and programmatic miniaturize/deminiaturize with
   visibility flip, skipped frame and recovered render — PASS.
 
 **Memory (measured, 50 MB target NOT claimed):** `/usr/bin/time -l` on the smoke binary unless
@@ -1197,20 +1201,21 @@ noted:
 
 | Run | Maximum RSS | Peak memory footprint |
 | --- | --- | --- |
-| 3 frames (640x360 window, C-only host) | 84.9-85.1 MB (84,918,272-85,098,496 B) | 57.8-58.2 MB (57,934,808-58,180,544 B) |
-| 60 frames (640x360 window, C-only host) | 84.8-85.0 MB (84,836,352-85,032,960 B) | 57.8-58.0 MB (57,836,480-58,000,320 B) |
-| Earlier Objective-C-host run (3/60 frames) | 86.2-88.8 MB | 59.3-63.4 MB |
-| Inline self-test (`phys_footprint` after setup ~14.1-14.5 MB, after frames ~54.9-55.1 MB) | - | - |
+| 3 frames (640x360 window, pure-Zincar host) | 86.9-87.1 MB | 59.6-59.8 MB |
+| 60 frames (640x360 window, pure-Zincar host) | 89.0-89.1 MB | 59.7-63.4 MB |
+| Earlier C-hosted run (3/60 frames) | 84.8-85.1 MB | 57.8-58.2 MB |
+| Inline self-test (`phys_footprint` prints 0 in the pure-Zincar host) | - | - |
 | Optional baseline: minimal NSWindow + CAMetalLayer + device + 3 clear presents (no Zincar, no shaders) | 75.6 MB (75,612,160 B) | 53.6 MB (53,560,208 B) |
 
 Reading: the floor is the platform — a minimal AppKit window with a CAMetalLayer and three cleared
-drawables already costs ~53.6 MB peak footprint / ~75.6 MB max RSS here. The full C-hosted app sits
-~4 MB footprint above that floor (runtime-compiled MSL library, two pipelines, atlas texture, 98 KB
-instance buffer, Zincar code + C host) and is flat from 3 to 60 frames (57.9 -> 58.0 MB, within
-run-to-run noise; no per-frame growth observed). **The 50 MB footprint target is not met**; on this
-machine it is below the minimal AppKit + CAMetalLayer floor. Zincar-side buffers are small (window
-scene: 32 KB UI arena, 512 B text, 98 KB instance buffer, 6 KB atlas, 8 KB GPU arena; self-test adds
-one 70 KB software framebuffer and a 12.8 KB pixel-scene arena).
+drawables already costs ~53.6 MB peak footprint / ~75.6 MB max RSS here. The pure-Zincar app sits
+~6 MB footprint above that floor (runtime-compiled MSL library, two pipelines, atlas texture, 98 KB
+instance buffer, Zincar code and pure-Zincar host); 3- and 60-frame runs measured 59.6-63.4 MB
+footprint (drawable/driver allocation variation; the 3-frame footprint stayed at 59.6-59.8 MB
+across runs). **The 50 MB footprint target is not met**; on this machine it is below the minimal
+AppKit + CAMetalLayer floor. Zincar-side buffers are small
+(window scene: 32 KB UI arena, 512 B text, 98 KB instance buffer, 6 KB atlas, 8 KB GPU arena;
+self-test adds one 70 KB software framebuffer and a 12.8 KB pixel-scene arena).
 
 ### Desktop integration (second cut)
 
@@ -1224,19 +1229,18 @@ Building on the window/event path above:
   events; the app consumes all Command keys and implements copy/cut/paste with
   `gui_core::edit_copy`/`edit_cut`/`edit_paste`. Clipboard bytes cross as
   explicit UTF-8 buffers through `zc_metal_pasteboard_set` and
-  `zc_metal_pasteboard_copy` (`mut cbytes` output buffer); cut records one
-  undo snapshot and paste is an atomic bounded edit.
+  `zc_metal_pasteboard_copy` (writable byte view); cut records one undo snapshot
+  and paste is an atomic bounded edit.
 - **Cursor shapes.** After each frame the app calls `gui_core::cursor_at(ui, x,
   y)`, so disabled/readonly nodes and scrollbar hits share the same policy as
-  the Linux/headless core; the C host applies `NSCursor` arrow/I-beam/hand and
-  records the requested kind for the self-test.
-- **IME and text-input state.** The dynamically created `NSView` conforms to
-  `NSTextInputClient` without Objective-C source; its IMP callbacks push
-  preedit/commit/cancel events (with UTF-8 payload bytes) into the host ring.
-  Zincar drains them into `gui_core::ime_update_preedit`/`ime_commit`/`ime_cancel`
-  and pushes focused field text, caret UTF-16 offset and caret rectangle back
-  each frame via `zc_metal_set_input_state` so AppKit can query ranges and
-  position candidates.
+  the Linux/headless core; the pure-Zincar host applies `NSCursor`
+  arrow/I-beam/hand and records the requested kind for the self-test.
+- **IME and text-input state.** The host ring carries preedit/commit/cancel
+  events with UTF-8 payload bytes; Zincar drains them into
+  `gui_core::ime_update_preedit`/`ime_commit`/`ime_cancel` and stores focused
+  field text, caret UTF-16 offset and caret rectangle in host state each frame.
+  Native AppKit `NSTextInputClient` protocol conformance is not yet attached
+  (the selftest injects ring events through the shared IME path).
 - **Minimize / occlusion recovery.** `zc_metal_window_visible` reports
   visible, non-miniaturized and (when the app is active) occlusion-visible;
   `zc_metal_wait_events_for` waits up to a bounded time. When the layer
@@ -1245,10 +1249,10 @@ Building on the window/event path above:
   retries with an invalidated UI until a drawable is available again.
 - Verification in `ZC_ZINUI_SELFTEST=1`: Cmd+A/C/X/V plus shared Cmd+Z and
   Shift+Cmd+Z over synthetic Command-key events (selection/copy/cut/paste
-  cycles through NSPasteboard), IME preedit/commit/cancel through the
-  `NSTextInputClient` view, cursor kind over button/field/background, and
-  programmatic miniaturize/deminiaturize with visibility flip, skipped frame
-  and recovered render.
+  cycles through NSPasteboard), IME ring preedit/commit/cancel into
+  `gui_core::ime_*`, cursor kind over button/field/background, and programmatic
+  miniaturize/deminiaturize with visibility flip, skipped frame and recovered
+  render.
 
 ### Limits of this first cut
 
@@ -1260,48 +1264,52 @@ Building on the window/event path above:
   rounded/border boundaries. Interiors, flat areas, opaque glyph pixels and clear regions are exact
   and asserted against `gui_sw`/constants.
 - The 5x7 bitmap atlas is the only font path; no shaping, rich text or proportional metrics. The
-  Metal host now wires single-line editing/history and IME preedit/commit/cancel, but has no
-  native macOS accessibility bridge, drag-and-drop/multi-touch, or multi-line widget scene; text
-  rendering in the host scene is still the 5x7 bitmap path. Cursor policy is verified by the
-  requested host cursor kind, not by a screen capture of the system cursor.
+  Metal host wires single-line editing/history and the shared IME event path, but has no native
+  macOS `NSTextInputClient`/composition bridge, no accessibility bridge,
+  drag-and-drop/multi-touch, or multi-line widget scene; text rendering in the host scene is
+  still the 5x7 bitmap path. Cursor policy is verified by the requested host cursor kind, not by
+  a screen capture of the system cursor.
 - Retina is verified at scale 2; non-integer scales round logical scissor rectangles to drawable
   pixels. Live-resize flooding is not stress-tested.
 - Only macOS arm64 is built and linked (`emit-c-abi --c-entry` native support); macOS x86-64 has no
   hosted C ABI target and is not supported.
-- Verification delivers synthetic NSEvent objects to the dynamic view responders plus real window
-  resize/close/miniaturize; production mode uses the NSApplication queue and `sendEvent:`. This
-  keeps tests deterministic when an unbundled process is not the frontmost app. No human
-  interactive driving session or screen-capture baseline was recorded. Clipboard reads use
-  `mut cbytes` output buffers; no host-owned string buffer is returned.
+- Verification synthesizes real NSEvent objects through `NSInvocation` and feeds them through
+  the same event translator plus real window resize/close/miniaturize; production mode polls the
+  NSApplication queue directly. This keeps tests deterministic when an unbundled process is not
+  the frontmost app. No human interactive driving session or screen-capture baseline was
+  recorded. Clipboard reads use writable Zincar byte views; no host-owned string buffer is
+  returned. `phys_footprint` diagnostics print 0 in the pure-Zincar host; `/usr/bin/time -l`
+  provides the memory numbers.
 
 ### FFI and language gaps exposed by Metal/AppKit
 
 The hosted C ABI now covers C scalars, opaque handles, borrowed strings/byte
 buffers, `mut cbytes` output buffers, `out` handle slots, extern C struct/union
-pointer access with `sizeof`/`alignof`/`offsetof`, callbacks and typed
-function-pointer casts (`c_fncast` in `spec/c-abi.md`). The remaining gaps keep
-the macOS host at a small C boundary instead of pure Zincar:
+pointer access with `sizeof`/`alignof`/`offsetof`, callbacks, typed
+function-pointer casts (`c_fncast` in `spec/c-abi.md`) and Mach-O arm64 GOT
+loads for taking addresses of imported C functions. The whole macOS AppKit/Metal
+host is now Zincar; remaining gaps are:
 
-1. **No Objective-C message/class language support in Zincar**: the runtime C
-   API is reachable through opaque handles and `c_fncast`, but classes,
-   selectors and dynamic protocols still use C runtime helpers in
-   `gui_metal_host.c`. There is no Objective-C source file.
-2. **No by-value C aggregate ABI**: extern C structs are usable through
-   pointers, field access and layout queries; AppKit/Metal struct-valued calls
-   (`NSRect`, `NSPoint`, `NSRange`, `MTLClearColor`, `MTLScissorRect`,
-   `MTLViewport`) still pass through the C host.
+1. **No Objective-C language-level class/protocol syntax**: selectors, classes,
+   `objc_msgSend` signatures and struct-valued calls use the runtime C API and
+   `NSInvocation` helpers inside Zincar; native `NSTextInputClient`/delegate
+   protocol classes still need callback/userdata or by-value aggregate support.
+2. **No by-value C aggregate ABI**: extern C structs are used through raw
+   `RawSlot`/`HostState` pointer layout and `NSInvocation` setArgument/
+   getReturnValue; direct by-value struct params/returns remain deferred.
 3. **No C variadic declarations/calls / hosted formatting**: `objc_msgSend` is
-   called through typed C function pointers (`c_fncast`), while printf-style
+   called through typed function pointers (`c_fncast`), while printf-style
    helpers are unavailable; diagnostics write through libc `write`/`puts`.
 4. **Hosted floats are transport-only**: no float literals/locals/arithmetic;
-   the C host converts RGBA8 clear colors, cursor/scroll doubles and Metal
-   viewport structs, while shader math stays in MSL/GLSL.
+   the host encodes/decodes IEEE-754 bits in Zincar integer helpers for NSRect,
+   viewport, clear-color and event/timestamp slots, while shader math stays in
+   MSL/GLSL.
 5. **Callbacks have no closures/capture and module globals are scalar-only**;
-   caller-owned context crosses through the fixed integer event ring and the C
-   host's state structs.
+   caller-owned state is passed explicitly through Zincar helper parameters and
+   `alloc`-backed extern C structs, not closures.
 6. **No aggregate globals/heap escape across hosted calls**: `alloc` is
-   function-frame scoped and host-side object lifetimes need manual
-   retain/release (autorelease pools wrap host calls).
+   function-frame scoped and Objective-C object lifetimes use explicit
+   retain/release with autorelease pools around host calls.
 7. **`--c-entry` is native Linux x86-64/macOS arm64 only**: macOS x86-64
    hosted C ABI is explicitly rejected; LLVM and Windows need a small host
    forwarding `hosted_entry`.
@@ -1352,21 +1360,22 @@ tested in `gui_editing`; the macOS Metal host wires editing history, clipboard,
 IME, cursor policy and text-input state, while the Linux GL host still uses its
 older input path. Concrete next steps:
 
-1. **Done in this cut:** C-only `gui_metal_host.c` (no Objective-C source) +
-   pure-Zincar macOS entry, MSL shaders, offscreen pixel assertions, synthetic
-   responder input/resize/close/minimize checks, shared clipboard/history/IME/
-   cursor integration and measured memory on macOS arm64. Next for macOS:
-   persistent drawable damage (if the layer allows preservation), offline
-   metallib, live-resize pacing, native accessibility protocol bridge and
-   further IME/candidate geometry polish.
+1. **Done in this cut:** the entire macOS AppKit/Metal host lives in pure
+   Zincar (no C or Objective-C host source), with `c_fncast` and Mach-O GOT
+   function-address support in the C ABI, MSL shaders, offscreen pixel
+   assertions, synthetic NSEvent input/resize/close/minimize checks, shared
+   clipboard/history/IME-event/cursor integration and measured memory on macOS
+   arm64. Next for macOS: native NSTextInputClient/delegate callbacks, native
+   NSAccessibility bridge, persistent drawable damage, offline metallib and
+   live-resize pacing.
 2. Run the Linux GL prototype and its `ZC_GUI_VALIDATE=1` checks on real
    hardware GPU drivers (not only Xvfb/Mesa llvmpipe) and record the
    driver/hardware max RSS alongside the explicit buffer accounting; keep
    `run_gl_linux.sh` optional/manual only (never required CI). Windows and the
    50 MB target remain open until measured on their native backends.
 3. Extend C ABI for by-value aggregates, variadic calls and callback userdata;
-   wire the shared editing/IME/cursor APIs into the Linux GL host and move more
-   of the C-only macOS boundary into Zincar as those features land.
+   wire the shared editing/IME/cursor APIs into the Linux GL host and replace
+   the remaining Linux GL C shim where practical.
 4. Expand the widget subset with text measurement/dynamic atlas,
    images/textures, rounded clipping masks and true offscreen layers when
    needed.

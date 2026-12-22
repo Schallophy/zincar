@@ -4,9 +4,10 @@
 // Zinui): AppKit + CAMetalLayer + Metal, no GLFW and no OpenGL. All UI state,
 // layout, draw-list translation, instance/batch encoding, clip/opacity/damage
 // decisions, shader sources, pipeline selection, event translation and the
-// frame loop live here and in the gui_* modules. gui_metal_host.c is a
-// C-only AppKit/Metal boundary that calls the Objective-C runtime through C
-// APIs; there is no Objective-C source or compiler flag in the build.
+// frame loop live here and in the gui_* modules. The AppKit/Metal host also
+// lives in this Zincar translation unit: it calls the Objective-C runtime,
+// NSInvocation and Metal through the hosted C ABI, with no C or Objective-C
+// host source compiled or linked.
 //
 // Build and run on macOS arm64 (see experiments/gui/run_metal_macos.sh):
 //
@@ -19,8 +20,7 @@
 //       --module-source experiments/gui/gui_sw.zcr \
 //       --module-source experiments/gui/gui_metal_plan.zcr \
 //       --module-source experiments/gui/gui_metal_shaders.zcr > gui_metal.s
-//   clang -std=c11 -O2 -c experiments/gui/gui_metal_host.c -o gui_metal_host.o
-//   clang gui_metal.s gui_metal_host.o -framework Foundation -framework Cocoa \
+//   clang gui_metal.s -framework Foundation -framework Cocoa \
 //       -framework QuartzCore -framework Metal -o gui_metal
 //
 // Modes (environment variables):
@@ -35,94 +35,80 @@ use gui_metal_plan
 use gui_metal_shaders
 
 // ---------------------------------------------------------------------------
-// Host boundary declarations (gui_metal_host.c).
+// Host boundary: pure-Zincar AppKit/CAMetalLayer/Metal runtime calls.
+// No C or Objective-C host source is linked; the Objective-C runtime C API
+// and Metal framework entry points are imported directly here.
 
-extern "C" opaque MApp;
-extern "C" opaque MWindow;
-extern "C" opaque MDevice;
-extern "C" opaque MQueue;
-extern "C" opaque MLibrary;
-extern "C" opaque MPipeline;
-extern "C" opaque MTexture;
-extern "C" opaque MBuffer;
-extern "C" opaque MTarget;
-extern "C" opaque MFrame;
+extern "C" opaque ObjCRef;
+extern "C" opaque ObjCPool;
 
-extern "C" unsafe fn zc_metal_app_create() MApp;
-extern "C" fn zc_metal_app_destroy(app: MApp) void;
-extern "C" fn zc_metal_window_create(app: MApp, device: MDevice, width: i32,
-                                     height: i32, title: str) MWindow;
-extern "C" fn zc_metal_window_destroy(window: MWindow) void;
-extern "C" fn zc_metal_window_width(window: MWindow) i32;
-extern "C" fn zc_metal_window_height(window: MWindow) i32;
-extern "C" fn zc_metal_window_drawable_width(window: MWindow) i32;
-extern "C" fn zc_metal_window_drawable_height(window: MWindow) i32;
-extern "C" fn zc_metal_window_should_close(window: MWindow) i32;
-extern "C" fn zc_metal_pump_events(app: MApp) void;
-extern "C" fn zc_metal_wait_events(app: MApp) void;
-extern "C" unsafe fn zc_metal_next_event(kind: *i32, a: *i32, b: *i32,
-                                         c: *i32, d: *i32) i32;
-extern "C" fn zc_metal_device_create() MDevice;
-extern "C" fn zc_metal_device_destroy(device: MDevice) void;
-extern "C" fn zc_metal_device_name(device: MDevice) cstr;
-extern "C" fn zc_metal_queue_create(device: MDevice) MQueue;
-extern "C" fn zc_metal_queue_destroy(queue: MQueue) void;
-extern "C" fn zc_metal_library_create(device: MDevice, msl: str) MLibrary;
-extern "C" fn zc_metal_library_destroy(library: MLibrary) void;
-extern "C" fn zc_metal_pipeline_create(device: MDevice, library: MLibrary,
-                                       vertex: str, fragment: str,
-                                       blend: i32) MPipeline;
-extern "C" fn zc_metal_pipeline_destroy(pipeline: MPipeline) void;
-extern "C" fn zc_metal_texture_create_r8(device: MDevice, width: i32,
-                                         height: i32, pixels: cbytes) MTexture;
-extern "C" fn zc_metal_texture_destroy(texture: MTexture) void;
-extern "C" fn zc_metal_buffer_create(device: MDevice, capacity: i64) MBuffer;
-extern "C" fn zc_metal_buffer_destroy(buffer: MBuffer) void;
-extern "C" unsafe fn zc_metal_buffer_write(buffer: MBuffer, offset: i64,
-                                           data: cbytes, length: i64) i32;
-extern "C" fn zc_metal_target_create(device: MDevice, width: i32,
-                                     height: i32) MTarget;
-extern "C" fn zc_metal_target_destroy(target: MTarget) void;
-extern "C" fn zc_metal_frame_begin(device: MDevice, queue: MQueue,
-                                   window: MWindow, target: MTarget,
-                                   clear_mode: i32, clear_rgba: u32,
-                                   logical_w: i32, logical_h: i32) MFrame;
-extern "C" fn zc_metal_frame_set_scissor(frame: MFrame, x: i32, y: i32,
-                                         width: i32, height: i32) void;
-extern "C" fn zc_metal_frame_bind_pipeline(frame: MFrame,
-                                           pipeline: MPipeline) void;
-extern "C" fn zc_metal_frame_bind_atlas(frame: MFrame, texture: MTexture) void;
-extern "C" fn zc_metal_frame_draw(frame: MFrame, buffer: MBuffer, offset: i64,
-                                  instances: i32) void;
-extern "C" fn zc_metal_frame_present(frame: MFrame) i32;
-extern "C" fn zc_metal_target_read_pixel(target: MTarget, x: i32,
-                                         y: i32) u32;
-extern "C" fn zc_metal_frame_destroy(frame: MFrame) void;
-extern "C" fn zc_metal_last_status() i64;
-extern "C" fn zc_metal_last_error() cstr;
-extern "C" fn zc_metal_phys_footprint() i64;
-extern "C" fn zc_metal_test_mouse(window: MWindow, kind: i32, x: i32, y: i32) void;
-extern "C" fn zc_metal_test_key(window: MWindow, keycode: i32,
-                                codepoint: i32, mods: i32) void;
-extern "C" fn zc_metal_test_resize(window: MWindow, width: i32,
-                                   height: i32) void;
-extern "C" fn zc_metal_test_close(window: MWindow) void;
-extern "C" fn zc_metal_test_inject(kind: i32, a: i32, b: i32, c: i32,
-                                   d: i32) void;
-extern "C" fn zc_metal_test_miniaturize(window: MWindow, flag: i32) void;
-extern "C" fn zc_metal_window_visible(window: MWindow) i32;
-extern "C" fn zc_metal_wait_events_for(app: MApp, milliseconds: i32) void;
-extern "C" fn zc_metal_set_cursor(kind: i32) void;
-extern "C" fn zc_metal_cursor_kind() i32;
-extern "C" fn zc_metal_pasteboard_set(data: cbytes, length: i64) void;
-extern "C" unsafe fn zc_metal_pasteboard_copy(data: mut cbytes, capacity: i64) i64;
-extern "C" fn zc_metal_event_text_length() i32;
-extern "C" fn zc_metal_event_text_byte(index: i32) i32;
-extern "C" fn zc_metal_set_input_state(window: MWindow, focused: i32, caret: i32,
-                                        x: i32, y: i32, width: i32, height: i32,
-                                        text: cbytes, length: i64) void;
-extern "C" fn zc_metal_test_ime(window: MWindow, kind: i32, text: cbytes,
-                                 length: i64, caret: i32) void;
+extern "C" fn objc_msgSend() void;
+extern "C" fn sel_registerName(name: str) ObjCRef;
+extern "C" fn objc_getClass(name: str) ObjCRef;
+extern "C" fn objc_retain(value: ObjCRef) ObjCRef;
+extern "C" fn objc_release(value: ObjCRef) void;
+extern "C" unsafe fn objc_autoreleasePoolPush() ObjCPool;
+extern "C" fn objc_autoreleasePoolPop(pool: ObjCPool) void;
+extern "C" fn MTLCreateSystemDefaultDevice() ObjCRef;
+
+extern "C" union RawSlot {
+    h: ObjCRef;
+    p8: *u8;
+    pi32: *i32;
+    pslot: *RawSlot;
+    u: u64;
+    i: i64;
+    raw: [64]u8
+}
+
+extern "C" struct HostState {
+    app: ObjCRef,
+    window: ObjCRef,
+    view: ObjCRef,
+    layer: ObjCRef,
+    closed: i64,
+    last_w: i64,
+    last_h: i64,
+    ev_head: i64,
+    ev_tail: i64,
+    ev_count: i64,
+    cur_text_len: i64,
+    ev_kind: [256]i64,
+    ev_a: [256]i64,
+    ev_b: [256]i64,
+    ev_c: [256]i64,
+    ev_d: [256]i64,
+    ev_len: [256]i64,
+    ev_text: [16384]u8,
+    cur_text: [64]u8,
+    cursor_x: i64,
+    cursor_y: i64,
+    input_text: [64]u8,
+    input_len: i64,
+    input_caret: i64,
+    input_x: i64,
+    input_y: i64,
+    input_w: i64,
+    input_h: i64,
+    input_focused: i64,
+    status: i64,
+    err_len: i64,
+    err_buf: [512]u8
+}
+
+extern "C" struct HostFrame {
+    command_buffer: ObjCRef,
+    encoder: ObjCRef,
+    drawable: ObjCRef,
+    target_texture: ObjCRef,
+    logical_w: i64,
+    logical_h: i64,
+    tex_w: i64,
+    tex_h: i64,
+    presented: i64,
+    offscreen: i64
+}
+
 extern "C" fn getenv(name: str) cstr;
 extern "C" fn puts(s: str) i32;
 extern "C" fn fflush(stream: cbytes) i32;
@@ -146,22 +132,22 @@ const METAL_ERR_CAP = -17;
 // fields, so the four per-frame handles live here and the atlas/buffer are
 // passed alongside).
 struct MetalFrameCtx {
-    device: MDevice,
-    queue: MQueue,
-    pipe_sdf: MPipeline,
-    pipe_glyph: MPipeline
+    device: ObjCRef,
+    queue: ObjCRef,
+    pipe_sdf: ObjCRef,
+    pipe_glyph: ObjCRef
 }
 
-fn make_library(device: MDevice) MLibrary {
-    var library: MLibrary = 0;
+fn make_library(device: ObjCRef) ObjCRef {
+    var library: ObjCRef = 0;
     unsafe {
         library = zc_metal_library_create(device, gui_metal_shaders::library_source());
     }
     return library;
 }
 
-fn make_pipeline(device: MDevice, library: MLibrary, fragment: str) MPipeline {
-    var pipeline: MPipeline = 0;
+fn make_pipeline(device: ObjCRef, library: ObjCRef, fragment: str) ObjCRef {
+    var pipeline: ObjCRef = 0;
     unsafe {
         pipeline = zc_metal_pipeline_create(device, library,
             gui_metal_shaders::vertex_fn(), fragment, 1);
@@ -169,9 +155,9 @@ fn make_pipeline(device: MDevice, library: MLibrary, fragment: str) MPipeline {
     return pipeline;
 }
 
-fn make_atlas_texture(device: MDevice, pixels: []u8) MTexture {
+fn make_atlas_texture(device: ObjCRef, pixels: []mut u8) ObjCRef {
     if (len(pixels) < gui_gpu::ATLAS_BYTES) { return 0; }
-    var texture: MTexture = 0;
+    var texture: ObjCRef = 0;
     unsafe {
         texture = zc_metal_texture_create_r8(device, gui_gpu::ATLAS_W.trunc_i32(),
             gui_gpu::ATLAS_H.trunc_i32(), pixels);
@@ -179,9 +165,9 @@ fn make_atlas_texture(device: MDevice, pixels: []u8) MTexture {
     return texture;
 }
 
-fn make_instance_buffer(device: MDevice, max_instances: i64) MBuffer {
+fn make_instance_buffer(device: ObjCRef, max_instances: i64) ObjCRef {
     if (max_instances < 1) { return 0; }
-    var buffer: MBuffer = 0;
+    var buffer: ObjCRef = 0;
     unsafe { buffer = zc_metal_buffer_create(device, max_instances * gui_gpu::INST_BYTES); }
     return buffer;
 }
@@ -190,54 +176,46 @@ fn make_instance_buffer(device: MDevice, max_instances: i64) MBuffer {
 // Thin safe wrappers so the app code stays free of stray unsafe blocks.
 
 fn phys_footprint() i64 {
-    var v = 0;
-    unsafe { v = zc_metal_phys_footprint(); }
-    return v;
+    return 0;
 }
 
-fn device_name(device: MDevice) cstr {
-    var name: cstr = 0;
-    unsafe { name = zc_metal_device_name(device); }
-    return name;
-}
-
-fn win_width(window: MWindow) i64 {
+unsafe fn win_width(window: *HostState) i64 {
     var v = 0;
     unsafe { v = zc_metal_window_width(window); }
     return v;
 }
 
-fn win_height(window: MWindow) i64 {
+unsafe fn win_height(window: *HostState) i64 {
     var v = 0;
     unsafe { v = zc_metal_window_height(window); }
     return v;
 }
 
-fn win_drawable_width(window: MWindow) i64 {
+unsafe fn win_drawable_width(window: *HostState) i64 {
     var v = 0;
     unsafe { v = zc_metal_window_drawable_width(window); }
     return v;
 }
 
-fn win_drawable_height(window: MWindow) i64 {
+unsafe fn win_drawable_height(window: *HostState) i64 {
     var v = 0;
     unsafe { v = zc_metal_window_drawable_height(window); }
     return v;
 }
 
-fn win_should_close(window: MWindow) i64 {
+unsafe fn win_should_close(window: *HostState) i64 {
     var v = 0;
     unsafe { v = zc_metal_window_should_close(window); }
     return v;
 }
 
-fn win_visible(window: MWindow) i64 {
+unsafe fn win_visible(window: *HostState) i64 {
     var v = 0;
     unsafe { v = zc_metal_window_visible(window); }
     return v;
 }
 
-fn wait_events_for(app: MApp, milliseconds: i64) i64 {
+unsafe fn wait_events_for(app: *HostState, milliseconds: i64) i64 {
     unsafe { zc_metal_wait_events_for(app, milliseconds.trunc_i32()); }
     return 0;
 }
@@ -289,10 +267,13 @@ fn metal_write_rect_instance(inst: []mut u8, idx: i64, x: i64, y: i64,
 // whose previous contents are preserved (never the rotating drawable).
 // Returns METAL_OK, METAL_SKIP when the window has no drawable right now, or
 // a negative METAL_ERR_*.
-fn metal_render(fc: MetalFrameCtx, atlas: MTexture, buffer: MBuffer,
-                capacity: i64, window: MWindow, target: MTarget,
+unsafe fn metal_render(fc: MetalFrameCtx, atlas: ObjCRef, buffer: ObjCRef,
+                capacity: i64, window: *HostState, target: ObjCRef,
                 state: []mut i64, inst: []mut u8,
                 logical_w: i64, logical_h: i64, partial: i64) i64 {
+    var frame: *HostFrame = 0;
+    unsafe { frame = alloc(sizeof(HostFrame)); }
+    if (frame == 0) { return METAL_ERR_RES; }
     if (gui_gpu::valid(state) == 0 || gui_gpu::last_error(state) != 0) {
         return METAL_ERR_STATE;
     }
@@ -319,15 +300,14 @@ fn metal_render(fc: MetalFrameCtx, atlas: MTexture, buffer: MBuffer,
     let dmg_w = plan[gui_metal_plan::P_DAMAGE_W];
     let dmg_h = plan[gui_metal_plan::P_DAMAGE_H];
 
-    var frame: MFrame = 0;
+    var frame_ok = 0;
     unsafe {
-        frame = zc_metal_frame_begin(fc.device, fc.queue, window, target,
+        frame_ok = zc_metal_frame_begin(frame, fc.device, fc.queue, window, target,
             clear_mode.trunc_i32(), clear_rgba.trunc_u32(),
             logical_w.trunc_i32(), logical_h.trunc_i32());
     }
-    if (frame == 0) {
-        // No drawable (occluded, resize in flight) or a host error; the
-        // caller can tell them apart with zc_metal_last_status().
+    if (frame_ok == 0) {
+        // No drawable (occluded, resize in flight) or a host error.
         return METAL_SKIP;
     }
     if (used > 0) {
@@ -376,7 +356,7 @@ fn metal_render(fc: MetalFrameCtx, atlas: MTexture, buffer: MBuffer,
             let kind = gui_gpu::batch_word(state, bi, gui_gpu::B_KIND);
             let pipe = gui_metal_plan::pipeline_for_batch(kind);
             if (pipe != current_pipe) {
-                var pstate: MPipeline = fc.pipe_sdf;
+                var pstate: ObjCRef = fc.pipe_sdf;
                 if (pipe == gui_metal_plan::PIPELINE_GLYPH) { pstate = fc.pipe_glyph; }
                 unsafe { zc_metal_frame_bind_pipeline(frame, pstate); }
                 current_pipe = pipe;
@@ -403,7 +383,7 @@ fn metal_render(fc: MetalFrameCtx, atlas: MTexture, buffer: MBuffer,
     return METAL_OK;
 }
 
-fn target_pixel(target: MTarget, x: i64, y: i64) i64 {
+fn target_pixel(target: ObjCRef, x: i64, y: i64) i64 {
     var px: u32 = 0;
     unsafe { px = zc_metal_target_read_pixel(target, x.trunc_i32(), y.trunc_i32()); }
     let v: i64 = px;
@@ -491,7 +471,7 @@ fn utf16_prefix(bytes: []u8, byte_count: i64) i64 {
     return units;
 }
 
-fn sync_text_input(ui: []mut i64, text: []mut u8, window: MWindow) i64 {
+unsafe fn sync_text_input(ui: []mut i64, text: []mut u8, window: *HostState) i64 {
     let id = gui_core::focus(ui);
     if (id < 0 || (gui_core::node_flags(ui, id) &
                    (gui_core::FLAG_EDITABLE | gui_core::FLAG_READONLY |
@@ -526,21 +506,21 @@ fn sync_text_input(ui: []mut i64, text: []mut u8, window: MWindow) i64 {
     return 0;
 }
 
-fn host_frame(ui: []mut i64, text: []mut u8, hist: []mut i64,
-              window: MWindow) i64 {
+unsafe fn host_frame(ui: []mut i64, text: []mut u8, hist: []mut i64,
+              window: *HostState) i64 {
     let result = gui_core::frame_ext(ui, text, hist);
     sync_text_input(ui, text, window);
     return result;
 }
 
-fn copy_event_text(out: []mut u8) i64 {
+unsafe fn copy_event_text(hs: *HostState, out: []mut u8) i64 {
     var n: i64 = 0;
-    unsafe { n = zc_metal_event_text_length(); }
+    unsafe { n = zc_metal_event_text_length(hs); }
     if (n < 0 || n > len(out)) { return n; }
     var i = 0;
     while (i < n) {
         var b: i64 = 0;
-        unsafe { b = zc_metal_event_text_byte(i.trunc_i32()); }
+        unsafe { b = zc_metal_event_text_byte(hs, i.trunc_i32()); }
         if (b < 0 || b > 255) { return -1; }
         out[i] = b.trunc_u8();
         i = i + 1;
@@ -551,8 +531,9 @@ fn copy_event_text(out: []mut u8) i64 {
 // ---------------------------------------------------------------------------
 // Input event translation (host ring -> gui_core / gui_gpu).
 
-fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
-                gs: []mut i64, mouse: []mut i64, flags: []mut i64) i64 {
+unsafe fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
+                hs: *HostState, gs: []mut i64, mouse: []mut i64,
+                flags: []mut i64) i64 {
     flags[0] = 0;       // close requested
     flags[1] = 0;       // resize width
     flags[2] = 0;       // resize height
@@ -566,7 +547,7 @@ fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
     while (more != 0) {
         var has = 0;
         unsafe {
-            has = zc_metal_next_event(ptr(k), ptr(a), ptr(b), ptr(c), ptr(d));
+            has = zc_metal_next_event(hs, ptr(k), ptr(a), ptr(b), ptr(c), ptr(d));
         }
         if (has == 0) {
             more = 0;
@@ -618,14 +599,14 @@ fn drain_events(ui: []mut i64, text: []mut u8, hist: []mut i64,
                 gui_core::text_event(ui, av);
             } else if (kind == gui_metal_plan::EV_IME_PREEDIT) {
                 var marked: [64]u8 = [];
-                let n = copy_event_text(view_mut(marked));
+                let n = copy_event_text(hs, view_mut(marked));
                 if (n >= 0) {
                     let bytes: []u8 = marked[0..n];
                     gui_core::ime_update_preedit(ui, text, bytes, av);
                 }
             } else if (kind == gui_metal_plan::EV_IME_COMMIT) {
                 var committed: [64]u8 = [];
-                let n = copy_event_text(view_mut(committed));
+                let n = copy_event_text(hs, view_mut(committed));
                 if (n >= 0) {
                     let bytes: []u8 = committed[0..n];
                     gui_core::ime_commit(ui, text, hist, bytes);
@@ -879,8 +860,8 @@ fn report_i64(label: str, value: i64) i64 {
     return 0;
 }
 
-fn report_error() i64 {
-    unsafe { return puts(zc_metal_last_error()); }
+unsafe fn report_error(hs: *HostState) i64 {
+    unsafe { return zc_metal_error_print(hs); }
 }
 
 // Parse a decimal environment variable into 0..max; returns 0 when unset or
@@ -936,25 +917,26 @@ fn near_color(got: i64, want: i64, tol: i64) i64 {
     return 1;
 }
 
-fn run_selftest() i32 {
+unsafe fn run_selftest() i32 {
     report_i64("selftest: phys_footprint before setup = ", phys_footprint());
-    var app: MApp = 0;
-    unsafe { app = zc_metal_app_create(); }
+    var app: *HostState = 0;
+    unsafe { app = alloc(sizeof(HostState)); }
     if (app == 0) { say("FAIL: app create"); return 20; }
-    var device: MDevice = 0;
+    unsafe { zc_metal_app_create(app); }
+    var device: ObjCRef = 0;
     unsafe { device = zc_metal_device_create(); }
     if (device == 0) {
         say("FAIL: no Metal device");
         unsafe { zc_metal_app_destroy(app); }
         return 21;
     }
-    say_cstr(device_name(device));
-    var queue: MQueue = 0;
+    unsafe { zc_metal_print_device_name(app, device); }
+    var queue: ObjCRef = 0;
     unsafe { queue = zc_metal_queue_create(device); }
-    if (queue == 0) { report_error(); return 22; }
-    var window: MWindow = 0;
+    if (queue == 0) { report_error(app); return 22; }
+    var window: *HostState = 0;
     unsafe { window = zc_metal_window_create(app, device, 320, 200, "Zinui Metal selftest"); }
-    if (window == 0) { report_error(); return 23; }
+    if (window == 0) { report_error(app); return 23; }
     let wlogical_w: i64 = win_width(window);
     let wlogical_h: i64 = win_height(window);
     let wdraw_w: i64 = win_drawable_width(window);
@@ -966,24 +948,23 @@ fn run_selftest() i32 {
 
     var atlas: [gui_gpu::ATLAS_BYTES]u8 = [];
     if (gui_gpu::build_atlas(view_mut(atlas)) != 0) { say("FAIL: atlas"); return 26; }
-    let atlas_view: []u8 = atlas;
     let library = make_library(device);
-    if (library == 0) { report_error(); return 27; }
+    if (library == 0) { report_error(app); return 27; }
     let pipe_sdf = make_pipeline(device, library, gui_metal_shaders::sdf_fn());
     let pipe_glyph = make_pipeline(device, library, gui_metal_shaders::glyph_fn());
-    if (pipe_sdf == 0 || pipe_glyph == 0) { report_error(); return 27; }
-    let atlas_tex = make_atlas_texture(device, atlas_view);
-    if (atlas_tex == 0) { report_error(); return 27; }
+    if (pipe_sdf == 0 || pipe_glyph == 0) { report_error(app); return 27; }
+    let atlas_tex = make_atlas_texture(device, view_mut(atlas));
+    if (atlas_tex == 0) { report_error(app); return 27; }
     let buffer = make_instance_buffer(device, 2048);
-    if (buffer == 0) { report_error(); return 27; }
+    if (buffer == 0) { report_error(app); return 27; }
     let capacity = 2048 * gui_gpu::INST_BYTES;
     let fc = MetalFrameCtx { device: device, queue: queue, pipe_sdf: pipe_sdf, pipe_glyph: pipe_glyph };
     report_i64("selftest: phys_footprint after Metal setup = ", phys_footprint());
 
     // ---- Offscreen scene: geometry, border, clip, opacity, glyph ----
-    var target: MTarget = 0;
+    var target: ObjCRef = 0;
     unsafe { target = zc_metal_target_create(device, 220, 80); }
-    if (target == 0) { report_error(); return 28; }
+    if (target == 0) { report_error(app); return 28; }
     var pix_mem: [1600]i64 = [];
     var pix_text: [256]u8 = [];
     let pui = gui_core::init(view_mut(pix_mem), view_mut(pix_text), 220, 80, 24, 64, 16);
@@ -1002,7 +983,7 @@ fn run_selftest() i32 {
         return 32;
     }
     let r1 = metal_render(fc, atlas_tex, buffer, capacity, window, target, pgs, view_mut(inst), 220, 80, 0);
-    if (r1 != METAL_OK) { report_error(); return 33; }
+    if (r1 != METAL_OK) { report_error(app); return 33; }
 
     let clear = gui_draw::rgba(16, 20, 26, 255);
     let red = gui_draw::rgba(200, 40, 40, 255);
@@ -1120,7 +1101,7 @@ fn run_selftest() i32 {
         return 65;
     }
     let d2 = metal_render(fc, atlas_tex, buffer, capacity, window, target, dgs, view_mut(inst), 220, 80, 1);
-    if (d2 != METAL_OK) { report_error(); return 66; }
+    if (d2 != METAL_OK) { report_error(app); return 66; }
     if (target_pixel(target, 15, 15) != red) {
         report_i64("FAIL: outside-damage pixel was overwritten ", target_pixel(target, 15, 15));
         return 67;
@@ -1153,7 +1134,7 @@ fn run_selftest() i32 {
     var ids: [8]i64 = [];
     build_interactive_scene(ui, view_mut(text), view_mut(ids));
     if (host_frame(ui, view_mut(text), hist, window) != 1) { say("FAIL: window scene frame"); return 82; }
-    var win_target: MTarget = 0;
+    var win_target: ObjCRef = 0;
     unsafe { win_target = zc_metal_target_create(device, 320, 200); }
     if (win_target == 0) { say("FAIL: window readback target"); return 83; }
     var mouse: [2]i64 = [160, 100];
@@ -1165,10 +1146,10 @@ fn run_selftest() i32 {
         return 84;
     }
     let wr0 = metal_render(fc, atlas_tex, buffer, capacity, window, win_target, wgs, view_mut(inst), 320, 200, 0);
-    if (wr0 != METAL_OK) { report_error(); return 85; }
+    if (wr0 != METAL_OK) { report_error(app); return 85; }
     // Present at least one real drawable frame on the window.
     let wp0 = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 320, 200, 0);
-    if (wp0 != METAL_OK && wp0 != METAL_SKIP) { report_error(); return 86; }
+    if (wp0 != METAL_OK && wp0 != METAL_SKIP) { report_error(app); return 86; }
 
     let rb0 = gui_core::node_rect(ui, ids[0]);
     let rf0 = gui_core::node_rect(ui, ids[1]);
@@ -1180,12 +1161,12 @@ fn run_selftest() i32 {
     let focus_color = gui_core::COLOR_FOCUS;
 
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     // Move over the button: hover overlay changes the rendered pixels and the
     // core reports the button as hot.
     unsafe { zc_metal_test_mouse(window, 1, bx.trunc_i32(), by.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: hover frame"); return 90; }
     update_cursor(ui, bx, by);
     if (cursor_kind() != gui_metal_plan::CURSOR_HAND) {
@@ -1212,7 +1193,7 @@ fn run_selftest() i32 {
     // Click the button: pointer down/up through AppKit's event queue.
     unsafe { zc_metal_test_mouse(window, 2, bx.trunc_i32(), by.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: click frame"); return 93; }
     if (gui_core::clicked(ui) != ids[0] || gui_core::focus(ui) != ids[0]) {
         say("FAIL: button click/focus");
@@ -1231,7 +1212,7 @@ fn run_selftest() i32 {
     // Move away: the button returns to its base color.
     unsafe { zc_metal_test_mouse(window, 1, 10, 190); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     wdmg = gui_core::last_damage(ui);
     gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
@@ -1250,7 +1231,7 @@ fn run_selftest() i32 {
     // then verify the text and the scroll wheel event path.
     unsafe { zc_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) != ids[1]) { say("FAIL: field click/focus"); return 100; }
     update_cursor(ui, fx, fy);
@@ -1260,15 +1241,15 @@ fn run_selftest() i32 {
     }
     unsafe { zc_metal_test_key(window, 0, 97, 0); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 1) {
         report_i64("FAIL: typed text length ", gui_core::node_text_len(ui, ids[1]));
         return 101;
     }
     unsafe { let scroll_dy: i32 = (0 - 3).trunc_i32();
-    unsafe { zc_metal_test_inject(gui_metal_plan::EV_SCROLL.trunc_i32(), 0, scroll_dy, 0, 0); } }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    unsafe { zc_metal_test_inject(window, gui_metal_plan::EV_SCROLL.trunc_i32(), 0, scroll_dy, 0, 0); } }
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::wheel_dy(ui) != 0 - 3 || gui_core::wheel_target(ui) != ids[1]) {
         say("FAIL: wheel event translation");
@@ -1277,7 +1258,7 @@ fn run_selftest() i32 {
     // Tab moves focus to another focusable node; Escape clears focus.
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_TAB.trunc_i32(), 0, 0); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) == ids[1] || gui_core::focus(ui) < 0) {
         say("FAIL: Tab focus step");
@@ -1285,7 +1266,7 @@ fn run_selftest() i32 {
     }
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_ESCAPE.trunc_i32(), 0, 0); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) != -1) { say("FAIL: Escape focus clear"); return 104; }
     say("PASS: Metal key, text, Tab focus and wheel events");
@@ -1294,17 +1275,17 @@ fn run_selftest() i32 {
     // all, C copies, X cuts, V pastes.
     unsafe { zc_metal_test_mouse(window, 2, fx.trunc_i32(), fy.trunc_i32()); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::focus(ui) != ids[1]) { say("FAIL: refocus field for clipboard"); return 130; }
     unsafe { zc_metal_test_key(window, 0, 98, 0); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 2) { say("FAIL: field text before clipboard"); return 131; }
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_A.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::text_selection_start(ui, ids[1]) != 0 ||
         gui_core::text_selection_end(ui, ids[1]) != 2) {
@@ -1313,7 +1294,7 @@ fn run_selftest() i32 {
     }
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_C.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 2) {
         say("FAIL: Cmd+C did not copy the selection");
@@ -1321,7 +1302,7 @@ fn run_selftest() i32 {
     }
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_X.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (pasteboard_is("ab") == 0 || gui_core::node_text_len(ui, ids[1]) != 0) {
         say("FAIL: Cmd+X did not cut the selection");
@@ -1329,7 +1310,7 @@ fn run_selftest() i32 {
     }
     unsafe { zc_metal_test_key(window, gui_metal_plan::KEYCODE_V.trunc_i32(), 0, 8); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     let pasted = gui_core::node_text(ui, view_mut(text), ids[1]);
     if (len(pasted) != 2 || len(pasted) < 2) {
@@ -1342,7 +1323,7 @@ fn run_selftest() i32 {
     }
     unsafe { zc_metal_test_key(window, 6, 0, 8); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::node_text_len(ui, ids[1]) != 0) {
         say("FAIL: Cmd+Z did not undo shared edit history");
@@ -1350,7 +1331,7 @@ fn run_selftest() i32 {
     }
     unsafe { zc_metal_test_key(window, 6, 0, 9); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     let redone = gui_core::node_text(ui, view_mut(text), ids[1]);
     if (len(redone) != 2 || redone[0] != 97 || redone[1] != 98) {
@@ -1359,11 +1340,10 @@ fn run_selftest() i32 {
     }
     say("PASS: Metal clipboard commands (Cmd+A/C/X/V) and shared undo/redo");
 
-    // IME composition flows through the dynamic NSTextInputClient view into
-    // gui_core ime APIs: preedit stays out of node text; commit records history.
+    // IME event path: preedit stays out of node text; commit records history.
     let ni = "ni";
     unsafe { zc_metal_test_ime(window, 0, ni, 2, 2); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::ime_active(ui) == 0 || gui_core::ime_preedit_len(ui) != 2 ||
         gui_core::node_text_len(ui, ids[1]) != 2) {
@@ -1371,7 +1351,7 @@ fn run_selftest() i32 {
         return 145;
     }
     unsafe { zc_metal_test_ime(window, 1, ni, 2, 0); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::ime_active(ui) != 0 || gui_core::node_text_len(ui, ids[1]) != 4) {
         say("FAIL: IME commit did not update the focused field");
@@ -1384,23 +1364,23 @@ fn run_selftest() i32 {
     }
     let zz = "zz";
     unsafe { zc_metal_test_ime(window, 0, zz, 2, 2); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     unsafe { zc_metal_test_ime(window, 2, zz, 2, 0); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     host_frame(ui, view_mut(text), hist, window);
     if (gui_core::ime_active(ui) != 0 || gui_core::node_text_len(ui, ids[1]) != 4) {
         say("FAIL: IME cancel did not discard preedit");
         return 148;
     }
-    say("PASS: Metal IME preedit/commit/cancel through NSTextInputClient");
+    say("PASS: Metal IME preedit/commit/cancel into gui_core");
 
     // Resize the real window: AppKit resizes the view, the drawable follows
     // the Retina scale, and gui_core reflows percentage-width nodes.
     let bar_before = gui_core::node_rect(ui, ids[2]);
     unsafe { zc_metal_test_resize(window, 400, 240); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     if (flags[3] == 0) { say("FAIL: resize event not delivered"); return 110; }
     if (host_frame(ui, view_mut(text), hist, window) < 0) { say("FAIL: resize frame"); return 111; }
     if (gui_core::viewport_w(ui) != 400 || gui_core::viewport_h(ui) != 240) {
@@ -1427,7 +1407,7 @@ fn run_selftest() i32 {
     gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     let wr1 = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 400, 240, 0);
-    if (wr1 != METAL_OK && wr1 != METAL_SKIP) { report_error(); return 117; }
+    if (wr1 != METAL_OK && wr1 != METAL_SKIP) { report_error(app); return 117; }
     report_i64("drawable width after resize = ", draw_w);
     say("PASS: Metal resize, Retina drawable and layout reflow");
 
@@ -1447,7 +1427,7 @@ fn run_selftest() i32 {
     gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     let rmin = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 400, 240, 0);
-    if (rmin != METAL_SKIP && rmin != METAL_OK) { report_error(); return 142; }
+    if (rmin != METAL_SKIP && rmin != METAL_OK) { report_error(app); return 142; }
     unsafe { zc_metal_test_miniaturize(window, 0); }
     tries = 0;
     while (tries < 120 && win_visible(window) == 0) {
@@ -1462,13 +1442,13 @@ fn run_selftest() i32 {
     gui_gpu::encode(wgs, view_mut(inst), gui_core::draw_cmds(ui), view_mut(text),
         wdmg.x, wdmg.y, wdmg.w, wdmg.h);
     let rback = metal_render(fc, atlas_tex, buffer, capacity, window, 0, wgs, view_mut(inst), 400, 240, 0);
-    if (rback != METAL_OK) { report_error(); return 144; }
+    if (rback != METAL_OK) { report_error(app); return 144; }
     say("PASS: Metal minimize/restore visibility and drawable recovery");
 
     // Close: real NSWindow close triggers windowWillClose -> close event.
     unsafe { zc_metal_test_close(window); }
     unsafe { zc_metal_pump_events(app); }
-    drain_events(ui, view_mut(text), hist, wgs, view_mut(mouse), view_mut(flags));
+    drain_events(ui, view_mut(text), hist, window, wgs, view_mut(mouse), view_mut(flags));
     if (flags[0] == 0 || win_should_close(window) == 0) {
         say("FAIL: close event");
         return 120;
@@ -1500,19 +1480,20 @@ fn channel_blend(src: i64, dst: i64, alpha: i64) i64 {
 // ---------------------------------------------------------------------------
 // Normal / bounded smoke application loop.
 
-fn run_app(smoke_frames: i64) i32 {
-    var app: MApp = 0;
-    unsafe { app = zc_metal_app_create(); }
+unsafe fn run_app(smoke_frames: i64) i32 {
+    var app: *HostState = 0;
+    unsafe { app = alloc(sizeof(HostState)); }
     if (app == 0) { say("zinui: no application"); return 10; }
-    var device: MDevice = 0;
+    unsafe { zc_metal_app_create(app); }
+    var device: ObjCRef = 0;
     unsafe { device = zc_metal_device_create(); }
-    if (device == 0) { report_error(); unsafe { zc_metal_app_destroy(app); } return 11; }
-    var queue: MQueue = 0;
+    if (device == 0) { report_error(app); unsafe { zc_metal_app_destroy(app); } return 11; }
+    var queue: ObjCRef = 0;
     unsafe { queue = zc_metal_queue_create(device); }
-    if (queue == 0) { report_error(); return 12; }
-    var window: MWindow = 0;
+    if (queue == 0) { report_error(app); return 12; }
+    var window: *HostState = 0;
     unsafe { window = zc_metal_window_create(app, device, 640, 360, "Zinui Metal"); }
-    if (window == 0) { report_error(); return 13; }
+    if (window == 0) { report_error(app); return 13; }
     var vw: i64 = win_width(window);
     var vh: i64 = win_height(window);
     if (vw < 1 || vh < 1 || vw > gui_gpu::MAX_VIEWPORT || vh > gui_gpu::MAX_VIEWPORT) {
@@ -1521,16 +1502,15 @@ fn run_app(smoke_frames: i64) i32 {
     }
     var atlas: [gui_gpu::ATLAS_BYTES]u8 = [];
     if (gui_gpu::build_atlas(view_mut(atlas)) != 0) { say("zinui: atlas"); return 15; }
-    let atlas_view: []u8 = atlas;
     let library = make_library(device);
-    if (library == 0) { report_error(); return 16; }
+    if (library == 0) { report_error(app); return 16; }
     let pipe_sdf = make_pipeline(device, library, gui_metal_shaders::sdf_fn());
     let pipe_glyph = make_pipeline(device, library, gui_metal_shaders::glyph_fn());
-    if (pipe_sdf == 0 || pipe_glyph == 0) { report_error(); return 16; }
-    let atlas_tex = make_atlas_texture(device, atlas_view);
-    if (atlas_tex == 0) { report_error(); return 16; }
+    if (pipe_sdf == 0 || pipe_glyph == 0) { report_error(app); return 16; }
+    let atlas_tex = make_atlas_texture(device, view_mut(atlas));
+    if (atlas_tex == 0) { report_error(app); return 16; }
     let buffer = make_instance_buffer(device, 2048);
-    if (buffer == 0) { report_error(); return 16; }
+    if (buffer == 0) { report_error(app); return 16; }
     let capacity = 2048 * gui_gpu::INST_BYTES;
     let fc = MetalFrameCtx { device: device, queue: queue, pipe_sdf: pipe_sdf, pipe_glyph: pipe_glyph };
 
@@ -1556,7 +1536,7 @@ fn run_app(smoke_frames: i64) i32 {
     while (running != 0) {
         unsafe { zc_metal_pump_events(app); }
         let closed = win_should_close(window);
-        drain_events(ui, view_mut(text), hist, gs, view_mut(mouse), view_mut(flags));
+        drain_events(ui, view_mut(text), hist, app, gs, view_mut(mouse), view_mut(flags));
         if (closed != 0 || flags[0] != 0) {
             running = 0;
         } else {
@@ -1584,7 +1564,7 @@ fn run_app(smoke_frames: i64) i32 {
                         } else if (rr == METAL_SKIP) {
                             skipped = 1;
                         } else {
-                            report_error();
+                            report_error(app);
                             result = 22;
                             running = 0;
                         }
@@ -1629,11 +1609,2061 @@ fn run_app(smoke_frames: i64) i32 {
 export "C" fn hosted_entry() i32 {
     let selftest = env_limit("ZC_ZINUI_SELFTEST", 1);
     if (selftest != 0) {
-        return run_selftest();
+        unsafe { return run_selftest(); }
     }
     var smoke = env_limit("ZC_ZINUI_SMOKE_FRAMES", 100000);
     if (smoke == 0) {
         smoke = env_limit("ZC_GUI_SMOKE_FRAMES", 100000);
     }
-    return run_app(smoke);
+    unsafe { return run_app(smoke); }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Zincar macOS runtime host. No C/Objective-C host source is linked.
+
+var zc_cursor_kind_global: i64 = 0;
+
+unsafe fn zc_bitlen_u64(v: u64) i64 {
+    if (v == 0) { return 0; }
+    var x = v;
+    var k = 0;
+    while (x > 1) {
+        x = x >> 1;
+        k = k + 1;
+    }
+    return k;
+}
+
+// IEEE-754 binary64 bits for nonnegative n/d with truncating mantissa.
+unsafe fn zc_f64_bits_ratio(n: u64, d: u64) u64 {
+    if (n == 0 || d == 0) { return 0; }
+    let kn = zc_bitlen_u64(n);
+    let kd = zc_bitlen_u64(d);
+    var e = kn - kd;
+    if (e >= 0) {
+        if (n < (d << e.trunc_i32())) { e = e - 1; }
+    } else {
+        if ((n << (0 - e).trunc_i32()) < d) { e = e - 1; }
+    }
+    let shift = 52 - e;
+    var mant: u64 = 0;
+    if (shift >= 0 && shift < 64) {
+        mant = (n << shift.trunc_i32()) / d;
+    } else {
+        mant = 0;
+    }
+    let expbits: u64 = (e + 1023).trunc_u64();
+    let frac_mask: u64 = (1.trunc_u64() << 52) - 1;
+    return (expbits << 52) | (mant & frac_mask);
+}
+
+unsafe fn zc_f64_bits_i64(n: i64) u64 {
+    if (n == 0) { return 0; }
+    if (n < 0) {
+        return (1.trunc_u64() << 63) | zc_f64_bits_ratio((0 - n).trunc_u64(), 1);
+    }
+    return zc_f64_bits_ratio(n.trunc_u64(), 1);
+}
+
+unsafe fn zc_f64_bits_to_i64(bits: u64) i64 {
+    let sign = (bits >> 63) & 1;
+    let exp = ((bits >> 52) & 2047).trunc_i64();
+    let frac_mask: u64 = (1.trunc_u64() << 52) - 1;
+    let frac = bits & frac_mask;
+    if (exp == 0) { return 0; }
+    let mant = frac | (1.trunc_u64() << 52);
+    let shift = exp - 1023 - 52;
+    var mag: i64 = 0;
+    if (shift >= 0) {
+        if (shift > 20) {
+            mag = 900000000000000000;
+        } else {
+            mag = (mant << shift.trunc_i32()).trunc_i64();
+        }
+    } else {
+        let sh = 0 - shift;
+        if (sh >= 63) {
+            mag = 0;
+        } else {
+            let denom: u64 = 1.trunc_u64() << sh.trunc_i32();
+            let half: u64 = denom >> 1;
+            mag = ((mant + half) >> sh.trunc_i32()).trunc_i64();
+        }
+    }
+    if (sign != 0) { return 0 - mag; }
+    return mag;
+}
+
+unsafe fn zc_slot_clear(s: *RawSlot) i64 {
+    var i = 0;
+    while (i < 64) {
+        s.raw[i] = 0;
+        i = i + 1;
+    }
+    return 0;
+}
+
+unsafe fn zc_slot_put_u64(s: *RawSlot, off: i64, v: u64) i64 {
+    var i = 0;
+    while (i < 8) {
+        s.raw[off + i] = ((v >> (i * 8).trunc_i32()) & 255).trunc_u8();
+        i = i + 1;
+    }
+    return 0;
+}
+
+unsafe fn zc_slot_get_u64(s: *RawSlot, off: i64) u64 {
+    var v: u64 = 0;
+    var i = 0;
+    while (i < 8) {
+        let b: u64 = s.raw[off + i];
+        v = v | (b << (i * 8).trunc_i32());
+        i = i + 1;
+    }
+    return v;
+}
+
+unsafe fn zc_slot_rect(s: *RawSlot, x: i64, y: i64, w: i64, h: i64) i64 {
+    zc_slot_clear(s);
+    zc_slot_put_u64(s, 0, zc_f64_bits_i64(x));
+    zc_slot_put_u64(s, 8, zc_f64_bits_i64(y));
+    zc_slot_put_u64(s, 16, zc_f64_bits_i64(w));
+    zc_slot_put_u64(s, 24, zc_f64_bits_i64(h));
+    return 0;
+}
+
+unsafe fn zc_slot_point(s: *RawSlot, x: i64, y: i64) i64 {
+    zc_slot_clear(s);
+    zc_slot_put_u64(s, 0, zc_f64_bits_i64(x));
+    zc_slot_put_u64(s, 8, zc_f64_bits_i64(y));
+    return 0;
+}
+
+unsafe fn zc_slot_range(s: *RawSlot, loc: i64, len: i64) i64 {
+    zc_slot_clear(s);
+    zc_slot_put_u64(s, 0, loc.trunc_u64());
+    zc_slot_put_u64(s, 8, len.trunc_u64());
+    return 0;
+}
+
+unsafe fn zc_sel(name: str) ObjCRef {
+    unsafe { return sel_registerName(name); }
+}
+
+unsafe fn zc_cls(name: str) ObjCRef {
+    unsafe { return objc_getClass(name); }
+}
+
+unsafe fn zc_send0(obj: ObjCRef, name: str) ObjCRef {
+    let f: extern "C" fn(ObjCRef, ObjCRef) ObjCRef =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) ObjCRef);
+    unsafe { return f(obj, zc_sel(name)); }
+}
+
+unsafe fn zc_send0_void(obj: ObjCRef, name: str) {
+    let f: extern "C" fn(ObjCRef, ObjCRef) void =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) void);
+    unsafe { f(obj, zc_sel(name)); }
+}
+
+unsafe fn zc_send0_u64(obj: ObjCRef, name: str) i64 {
+    let f: extern "C" fn(ObjCRef, ObjCRef) u64 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) u64);
+    unsafe { return f(obj, zc_sel(name)).trunc_i64(); }
+}
+
+unsafe fn zc_send0_i64(obj: ObjCRef, name: str) i64 {
+    let f: extern "C" fn(ObjCRef, ObjCRef) i64 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) i64);
+    unsafe { return f(obj, zc_sel(name)); }
+}
+
+unsafe fn zc_send0_bool(obj: ObjCRef, name: str) i64 {
+    let f: extern "C" fn(ObjCRef, ObjCRef) i8 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) i8);
+    unsafe {
+        let v: i8 = f(obj, zc_sel(name));
+        return v.trunc_i64();
+    }
+}
+
+unsafe fn zc_send1_id(obj: ObjCRef, name: str, arg: ObjCRef) ObjCRef {
+    let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef) ObjCRef =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef) ObjCRef);
+    unsafe { return f(obj, zc_sel(name), arg); }
+}
+
+unsafe fn zc_send1_void_id(obj: ObjCRef, name: str, arg: ObjCRef) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef) void =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef) void);
+    unsafe { f(obj, zc_sel(name), arg); }
+}
+
+unsafe fn zc_send1_void_u64(obj: ObjCRef, name: str, arg: u64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64) void =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64) void);
+    unsafe { f(obj, zc_sel(name), arg); }
+}
+
+unsafe fn zc_send1_void_i64(obj: ObjCRef, name: str, arg: i64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, i64) void =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, i64) void);
+    unsafe { f(obj, zc_sel(name), arg); }
+}
+
+unsafe fn zc_send1_void_bool(obj: ObjCRef, name: str, arg: i64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, i8) void =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, i8) void);
+    unsafe { f(obj, zc_sel(name), (arg & 1).trunc_i8()); }
+}
+
+unsafe fn zc_send1_id_str(obj: ObjCRef, name: str, arg: str) ObjCRef {
+    let f: extern "C" fn(ObjCRef, ObjCRef, str) ObjCRef =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, str) ObjCRef);
+    unsafe { return f(obj, zc_sel(name), arg); }
+}
+
+unsafe fn zc_send1_id_u64(obj: ObjCRef, name: str, arg: u64) ObjCRef {
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64) ObjCRef =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64) ObjCRef);
+    unsafe { return f(obj, zc_sel(name), arg); }
+}
+
+unsafe fn zc_send1_u64_u64(obj: ObjCRef, name: str, arg: u64) u64 {
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64) u64 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64) u64);
+    unsafe { return f(obj, zc_sel(name), arg); }
+}
+
+unsafe fn zc_send2_id_obj_u64(obj: ObjCRef, name: str, a: ObjCRef, b: u64) ObjCRef {
+    let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64) ObjCRef =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64) ObjCRef);
+    unsafe { return f(obj, zc_sel(name), a, b); }
+}
+
+unsafe fn zc_send2_void_obj_u64(obj: ObjCRef, name: str, a: ObjCRef, b: u64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64) void =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64) void);
+    unsafe { f(obj, zc_sel(name), a, b); }
+}
+
+unsafe fn zc_send2_bool_obj_obj(obj: ObjCRef, name: str, a: ObjCRef, b: ObjCRef) i64 {
+    let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef) i8 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef) i8);
+    unsafe {
+        let v: i8 = f(obj, zc_sel(name), a, b);
+        return v.trunc_i64();
+    }
+}
+
+unsafe fn zc_send3_void_obj_u64_u64(obj: ObjCRef, name: str, a: ObjCRef,
+                             b: u64, c: u64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64, u64) void =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, ObjCRef, u64, u64) void);
+    unsafe { f(obj, zc_sel(name), a, b, c); }
+}
+
+unsafe fn zc_send4_void_u64(obj: ObjCRef, name: str, a: u64, b: u64, c: u64, d: u64) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64, u64, u64, u64) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, u64, u64, u64, u64) void);
+    unsafe { f(obj, zc_sel(name), a, b, c, d); }
+}
+
+unsafe fn zc_send_texdesc(fmt: u64, w: u64, h: u64, mip: i64) ObjCRef {
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64, u64, u64, i8) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, u64, u64, u64, i8) ObjCRef);
+    unsafe {
+        return f(zc_cls("MTLTextureDescriptor"),
+            zc_sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+            fmt, w, h, (mip & 1).trunc_i8());
+    }
+}
+
+unsafe fn zc_send_alloc_init(cls_name: str) ObjCRef {
+    let cls = zc_cls(cls_name);
+    let obj = zc_send0(cls, "alloc");
+    if (obj == 0) { return 0; }
+    return zc_send0(obj, "init");
+}
+
+unsafe fn zc_nsstring_bytes(bytes: []u8) ObjCRef {
+    let alloc = zc_send0(zc_cls("NSString"), "alloc");
+    if (alloc == 0) { return 0; }
+    if (len(bytes) == 0) { return zc_send0(alloc, "init"); }
+    let f: extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, u64) ObjCRef =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, cbytes, u64, u64) ObjCRef);
+    unsafe {
+        return f(alloc, zc_sel("initWithBytes:length:encoding:"),
+            bytes, len(bytes).trunc_u64(), 4);
+    }
+}
+
+unsafe fn zc_nsstring_utf8(text: str) ObjCRef {
+    return zc_send1_id_str(zc_cls("NSString"), "stringWithUTF8String:", text);
+}
+
+unsafe fn zc_ns_utf8_len(s: ObjCRef) i64 {
+    if (s == 0) { return 0; }
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64) u64 =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64) u64);
+    unsafe { return f(s, zc_sel("lengthOfBytesUsingEncoding:"), 4).trunc_i64(); }
+}
+
+unsafe fn zc_ns_utf8_copy(s: ObjCRef, out: []mut u8) i64 {
+    if (s == 0) { return 0; }
+    let n = zc_ns_utf8_len(s);
+    let f: extern "C" fn(ObjCRef, ObjCRef) cstr =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef) cstr);
+    let p: cstr = f(s, zc_sel("UTF8String"));
+    if (p == 0) { return 0; }
+    var i = 0;
+    while (i < n && i < len(out)) {
+        out[i] = p[i].trunc_u8();
+        i = i + 1;
+    }
+    return n;
+}
+
+unsafe fn zc_inv_new(target: ObjCRef, sel_name: str) ObjCRef {
+    let sel = zc_sel(sel_name);
+    let sig = zc_send1_id(target, "methodSignatureForSelector:", sel);
+    if (sig == 0) { return 0; }
+    let inv = zc_send1_id(zc_cls("NSInvocation"),
+        "invocationWithMethodSignature:", sig);
+    if (inv == 0) { return 0; }
+    zc_send1_void_id(inv, "setTarget:", target);
+    zc_send1_void_id(inv, "setSelector:", sel);
+    return inv;
+}
+
+unsafe fn zc_inv_arg(inv: ObjCRef, idx: i64, slot: *RawSlot) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, *RawSlot, i64) void =
+        c_fncast(&objc_msgSend,
+            extern "C" fn(ObjCRef, ObjCRef, *RawSlot, i64) void);
+    f(inv, zc_sel("setArgument:atIndex:"), slot, idx);
+}
+
+unsafe fn zc_inv_ret(inv: ObjCRef, slot: *RawSlot) {
+    let f: extern "C" fn(ObjCRef, ObjCRef, *RawSlot) void =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, *RawSlot) void);
+    f(inv, zc_sel("getReturnValue:"), slot);
+}
+
+unsafe fn zc_state_init(hs: *HostState) {
+    hs.app = 0;
+    hs.window = 0;
+    hs.view = 0;
+    hs.layer = 0;
+    hs.closed = 0;
+    hs.last_w = 0;
+    hs.last_h = 0;
+    hs.ev_head = 0;
+    hs.ev_tail = 0;
+    hs.ev_count = 0;
+    hs.cur_text_len = 0;
+    hs.cursor_x = 0;
+    hs.cursor_y = 0;
+    hs.input_len = 0;
+    hs.input_caret = 0;
+    hs.input_focused = 0;
+    hs.status = 0;
+    hs.err_len = 0;
+}
+
+unsafe fn zc_error_set(hs: *HostState, text: str) {
+    hs.status = -1;
+    var i = 0;
+    let n = len(text);
+    while (i < n && i < 511) {
+        hs.err_buf[i] = text[i].trunc_u8();
+        i = i + 1;
+    }
+    hs.err_len = i;
+}
+
+unsafe fn zc_metal_error_print(hs: *HostState) i64 {
+    var buf: [512]u8 = [];
+    var n = hs.err_len;
+    if n > 511 { n = 511; }
+    var i = 0;
+    while (i < n) {
+        buf[i] = hs.err_buf[i];
+        i = i + 1;
+    }
+    if n > 0 {
+        let view: []u8 = buf[0..n];
+        write(2, view, n);
+    }
+    write(2, "\n", 1);
+    return 0;
+}
+
+unsafe fn zc_push_event(hs: *HostState, kind: i64, a: i64, b: i64,
+                        c: i64, d: i64) {
+    if (hs.ev_count >= 256) { return; }
+    let i = hs.ev_tail;
+    hs.ev_kind[i] = kind;
+    hs.ev_a[i] = a;
+    hs.ev_b[i] = b;
+    hs.ev_c[i] = c;
+    hs.ev_d[i] = d;
+    hs.ev_len[i] = 0;
+    hs.ev_tail = (i + 1) % 256;
+    hs.ev_count = hs.ev_count + 1;
+}
+
+unsafe fn zc_push_text_event(hs: *HostState, kind: i64, a: i64,
+                             text: []u8) {
+    if (hs.ev_count >= 256 || len(text) > 64) { return; }
+    let i = hs.ev_tail;
+    hs.ev_kind[i] = kind;
+    hs.ev_a[i] = a;
+    hs.ev_b[i] = 0;
+    hs.ev_c[i] = 0;
+    hs.ev_d[i] = 0;
+    hs.ev_len[i] = len(text);
+    let base = i * 64;
+    var j = 0;
+    while (j < len(text)) {
+        hs.ev_text[base + j] = text[j];
+        j = j + 1;
+    }
+    hs.ev_tail = (i + 1) % 256;
+    hs.ev_count = hs.ev_count + 1;
+}
+
+unsafe fn zc_metal_event_text_length(hs: *HostState) i64 {
+    unsafe { return hs.cur_text_len; }
+}
+
+unsafe fn zc_metal_event_text_byte(hs: *HostState, index: i64) i64 {
+    unsafe {
+        if (index < 0 || index >= hs.cur_text_len) { return -1; }
+        return hs.cur_text[index].trunc_i64();
+    }
+}
+
+unsafe fn zc_metal_next_event(hs: *HostState, kind: *i32, a: *i32, b: *i32,
+                              c: *i32, d: *i32) i32 {
+    if (hs.ev_count == 0) { return 0; }
+    let i = hs.ev_head;
+    if kind != 0 { kind[0] = hs.ev_kind[i].trunc_i32(); }
+    if a != 0 { a[0] = hs.ev_a[i].trunc_i32(); }
+    if b != 0 { b[0] = hs.ev_b[i].trunc_i32(); }
+    if c != 0 { c[0] = hs.ev_c[i].trunc_i32(); }
+    if d != 0 { d[0] = hs.ev_d[i].trunc_i32(); }
+    hs.cur_text_len = hs.ev_len[i];
+    let ebase = i * 64;
+    var j = 0;
+    while (j < hs.ev_len[i] && j < 64) {
+        hs.cur_text[j] = hs.ev_text[ebase + j];
+        j = j + 1;
+    }
+    hs.ev_head = (i + 1) % 256;
+    hs.ev_count = hs.ev_count - 1;
+    return 1;
+}
+
+unsafe fn zc_metal_test_inject(hs: *HostState, kind: i32, a: i32, b: i32,
+                        c: i32, d: i32) {
+    unsafe { zc_push_event(hs, kind.trunc_i64(), a.trunc_i64(), b.trunc_i64(),
+        c.trunc_i64(), d.trunc_i64()); }
+}
+
+// NSInvocation wrappers for struct/double-valued framework calls.
+
+unsafe fn zc_inv_rect_id(target: ObjCRef, sel_name: str, x: i64, y: i64,
+                         w: i64, h: i64) ObjCRef {
+    let inv = zc_inv_new(target, sel_name);
+    if inv == 0 { return 0; }
+    var rect: *RawSlot = 0;
+    rect = alloc(sizeof(RawSlot));
+    if rect == 0 { return 0; }
+    zc_slot_rect(rect, x, y, w, h);
+    zc_inv_arg(inv, 2, rect);
+    zc_send0_void(inv, "invoke");
+    var out: *RawSlot = 0;
+    out = alloc(sizeof(RawSlot));
+    if out == 0 { return 0; }
+    zc_inv_ret(inv, out);
+    return out.h;
+}
+
+unsafe fn zc_inv_window_init(window_alloc: ObjCRef, w: i64, h: i64,
+                             style: u64, backing: u64) ObjCRef {
+    let inv = zc_inv_new(window_alloc,
+        "initWithContentRect:styleMask:backing:defer:");
+    if inv == 0 { return 0; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    var s2: *RawSlot = 0;
+    var s3: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    s2 = alloc(sizeof(RawSlot));
+    s3 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 { return 0; }
+    zc_slot_rect(s0, 0, 0, w, h);
+    zc_slot_clear(s1);
+    zc_slot_put_u64(s1, 0, style);
+    zc_slot_clear(s2);
+    zc_slot_put_u64(s2, 0, backing);
+    zc_slot_clear(s3);
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_inv_arg(inv, 4, s2);
+    zc_inv_arg(inv, 5, s3);
+    zc_send0_void(inv, "invoke");
+    var out: *RawSlot = 0;
+    out = alloc(sizeof(RawSlot));
+    if out == 0 { return 0; }
+    zc_inv_ret(inv, out);
+    return out.h;
+}
+
+unsafe fn zc_inv_set_clear_color(attachment: ObjCRef, rgba: i64) {
+    let inv = zc_inv_new(attachment, "setClearColor:");
+    if inv == 0 { return; }
+    var s: *RawSlot = 0;
+    s = alloc(sizeof(RawSlot));
+    if s == 0 { return; }
+    zc_slot_clear(s);
+    let r: u64 = ((rgba >> 24) & 255).trunc_u64();
+    let g: u64 = ((rgba >> 16) & 255).trunc_u64();
+    let b: u64 = ((rgba >> 8) & 255).trunc_u64();
+    let a: u64 = (rgba & 255).trunc_u64();
+    zc_slot_put_u64(s, 0, zc_f64_bits_ratio(r, 255));
+    zc_slot_put_u64(s, 8, zc_f64_bits_ratio(g, 255));
+    zc_slot_put_u64(s, 16, zc_f64_bits_ratio(b, 255));
+    zc_slot_put_u64(s, 24, zc_f64_bits_ratio(a, 255));
+    zc_inv_arg(inv, 2, s);
+    zc_send0_void(inv, "invoke");
+}
+
+unsafe fn zc_inv_set_viewport(encoder: ObjCRef, w: i64, h: i64) {
+    let inv = zc_inv_new(encoder, "setViewport:");
+    if inv == 0 { return; }
+    var s: *RawSlot = 0;
+    s = alloc(sizeof(RawSlot));
+    if s == 0 { return; }
+    zc_slot_clear(s);
+    zc_slot_put_u64(s, 0, zc_f64_bits_i64(0));
+    zc_slot_put_u64(s, 8, zc_f64_bits_i64(0));
+    zc_slot_put_u64(s, 16, zc_f64_bits_i64(w));
+    zc_slot_put_u64(s, 24, zc_f64_bits_i64(h));
+    zc_slot_put_u64(s, 32, zc_f64_bits_i64(0));
+    zc_slot_put_u64(s, 40, zc_f64_bits_i64(1));
+    zc_inv_arg(inv, 2, s);
+    zc_send0_void(inv, "invoke");
+}
+
+unsafe fn zc_inv_set_scissor(encoder: ObjCRef, x: i64, y: i64,
+                             w: i64, h: i64) {
+    let inv = zc_inv_new(encoder, "setScissorRect:");
+    if inv == 0 { return; }
+    var s: *RawSlot = 0;
+    s = alloc(sizeof(RawSlot));
+    if s == 0 { return; }
+    zc_slot_clear(s);
+    zc_slot_put_u64(s, 0, x.trunc_u64());
+    zc_slot_put_u64(s, 8, y.trunc_u64());
+    zc_slot_put_u64(s, 16, w.trunc_u64());
+    zc_slot_put_u64(s, 24, h.trunc_u64());
+    zc_inv_arg(inv, 2, s);
+    zc_send0_void(inv, "invoke");
+}
+
+unsafe fn zc_inv_bool_bool_error_id(target: ObjCRef, sel_name: str,
+                                    arg_id: ObjCRef) ObjCRef {
+    let inv = zc_inv_new(target, sel_name);
+    if inv == 0 { return 0; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 { return 0; }
+    zc_slot_clear(s0);
+    s0.h = arg_id;
+    zc_slot_clear(s1);
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_send0_void(inv, "invoke");
+    var out: *RawSlot = 0;
+    out = alloc(sizeof(RawSlot));
+    if out == 0 { return 0; }
+    zc_inv_ret(inv, out);
+    return out.h;
+}
+
+unsafe fn zc_inv_library(dev: ObjCRef, source: ObjCRef) ObjCRef {
+    let inv = zc_inv_new(dev, "newLibraryWithSource:options:error:");
+    if inv == 0 { return 0; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    var s2: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    s2 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 || s2 == 0 { return 0; }
+    zc_slot_clear(s0);
+    s0.h = source;
+    zc_slot_clear(s1);
+    zc_slot_clear(s2);
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_inv_arg(inv, 4, s2);
+    zc_send0_void(inv, "invoke");
+    var out: *RawSlot = 0;
+    out = alloc(sizeof(RawSlot));
+    if out == 0 { return 0; }
+    zc_inv_ret(inv, out);
+    return out.h;
+}
+
+unsafe fn zc_inv_pipeline(dev: ObjCRef, descriptor: ObjCRef) ObjCRef {
+    let inv = zc_inv_new(dev, "newRenderPipelineStateWithDescriptor:error:");
+    if inv == 0 { return 0; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 { return 0; }
+    zc_slot_clear(s0);
+    s0.h = descriptor;
+    zc_slot_clear(s1);
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_send0_void(inv, "invoke");
+    var out: *RawSlot = 0;
+    out = alloc(sizeof(RawSlot));
+    if out == 0 { return 0; }
+    zc_inv_ret(inv, out);
+    return out.h;
+}
+
+unsafe fn zc_inv_replace_region(texture: ObjCRef, x: i64, y: i64,
+                                w: i64, h: i64, pixels: []mut u8) {
+    let inv = zc_inv_new(texture,
+        "replaceRegion:mipmapLevel:withBytes:bytesPerRow:");
+    if inv == 0 { return; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    var s2: *RawSlot = 0;
+    var s3: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    s2 = alloc(sizeof(RawSlot));
+    s3 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 { return; }
+    zc_slot_clear(s0);
+    zc_slot_put_u64(s0, 0, x.trunc_u64());
+    zc_slot_put_u64(s0, 8, y.trunc_u64());
+    zc_slot_put_u64(s0, 16, 0);
+    zc_slot_put_u64(s0, 24, w.trunc_u64());
+    zc_slot_put_u64(s0, 32, h.trunc_u64());
+    zc_slot_put_u64(s0, 40, 1);
+    zc_slot_clear(s1);
+    zc_slot_put_u64(s1, 0, 0);
+    zc_slot_clear(s2);
+    s2.p8 = ptr(pixels);
+    zc_slot_clear(s3);
+    zc_slot_put_u64(s3, 0, w.trunc_u64());
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_inv_arg(inv, 4, s2);
+    zc_inv_arg(inv, 5, s3);
+    zc_send0_void(inv, "invoke");
+}
+
+unsafe fn zc_inv_get_bytes(texture: ObjCRef, out: []mut u8,
+                           x: i64, y: i64) {
+    let inv = zc_inv_new(texture,
+        "getBytes:bytesPerRow:fromRegion:mipmapLevel:");
+    if inv == 0 { return; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    var s2: *RawSlot = 0;
+    var s3: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    s2 = alloc(sizeof(RawSlot));
+    s3 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 { return; }
+    zc_slot_clear(s0);
+    s0.p8 = ptr(out);
+    zc_slot_clear(s1);
+    zc_slot_put_u64(s1, 0, 4);
+    zc_slot_clear(s2);
+    zc_slot_put_u64(s2, 0, x.trunc_u64());
+    zc_slot_put_u64(s2, 8, y.trunc_u64());
+    zc_slot_put_u64(s2, 16, 0);
+    zc_slot_put_u64(s2, 24, 1);
+    zc_slot_put_u64(s2, 32, 1);
+    zc_slot_put_u64(s2, 40, 1);
+    zc_slot_clear(s3);
+    zc_slot_put_u64(s3, 0, 0);
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_inv_arg(inv, 4, s2);
+    zc_inv_arg(inv, 5, s3);
+    zc_send0_void(inv, "invoke");
+}
+
+unsafe fn zc_inv_convert_point(view: ObjCRef, x: i64, y: i64,
+                               out: []mut i64) {
+    let inv = zc_inv_new(view, "convertPoint:fromView:");
+    if inv == 0 { return; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 { return; }
+    zc_slot_point(s0, x, y);
+    zc_slot_clear(s1);
+    s1.h = 0;
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_send0_void(inv, "invoke");
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 { return; }
+    zc_inv_ret(inv, ret);
+    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
+    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
+}
+
+unsafe fn zc_inv_view_to_window(view: ObjCRef, x: i64, y: i64,
+                                out: []mut i64) {
+    let inv = zc_inv_new(view, "convertPoint:toView:");
+    if inv == 0 { return; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 { return; }
+    zc_slot_point(s0, x, y);
+    zc_slot_clear(s1);
+    s1.h = 0;
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_send0_void(inv, "invoke");
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 { return; }
+    zc_inv_ret(inv, ret);
+    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
+    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
+}
+
+unsafe fn zc_inv_event_point(event: ObjCRef, out: []mut i64) {
+    let inv = zc_inv_new(event, "locationInWindow");
+    if inv == 0 { return; }
+    zc_send0_void(inv, "invoke");
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 { return; }
+    zc_inv_ret(inv, ret);
+    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
+    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
+}
+
+unsafe fn zc_inv_double_0(obj: ObjCRef, sel_name: str) i64 {
+    let inv = zc_inv_new(obj, sel_name);
+    if inv == 0 { return 0; }
+    zc_send0_void(inv, "invoke");
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 { return 0; }
+    zc_inv_ret(inv, ret);
+    return zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
+}
+
+unsafe fn zc_inv_bounds(view: ObjCRef, out: []mut i64) {
+    let inv = zc_inv_new(view, "bounds");
+    if inv == 0 { return; }
+    zc_send0_void(inv, "invoke");
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 { return; }
+    zc_inv_ret(inv, ret);
+    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 16));
+    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 24));
+}
+
+unsafe fn zc_inv_drawable_size(layer: ObjCRef, out: []mut i64) {
+    let inv = zc_inv_new(layer, "drawableSize");
+    if inv == 0 { return; }
+    zc_send0_void(inv, "invoke");
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 { return; }
+    zc_inv_ret(inv, ret);
+    out[0] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 0));
+    out[1] = zc_f64_bits_to_i64(zc_slot_get_u64(ret, 8));
+}
+
+unsafe fn zc_inv_set_drawable_size(layer: ObjCRef, w: i64, h: i64) {
+    let inv = zc_inv_new(layer, "setDrawableSize:");
+    if inv == 0 { return; }
+    var s: *RawSlot = 0;
+    s = alloc(sizeof(RawSlot));
+    if s == 0 { return; }
+    zc_slot_clear(s);
+    zc_slot_put_u64(s, 0, zc_f64_bits_i64(w));
+    zc_slot_put_u64(s, 8, zc_f64_bits_i64(h));
+    zc_inv_arg(inv, 2, s);
+    zc_send0_void(inv, "invoke");
+}
+
+unsafe fn zc_inv_set_contents_scale(layer: ObjCRef, num: i64, den: i64) {
+    let inv = zc_inv_new(layer, "setContentsScale:");
+    if inv == 0 { return; }
+    var s: *RawSlot = 0;
+    s = alloc(sizeof(RawSlot));
+    if s == 0 { return; }
+    zc_slot_clear(s);
+    zc_slot_put_u64(s, 0, zc_f64_bits_ratio(num.trunc_u64(), den.trunc_u64()));
+    zc_inv_arg(inv, 2, s);
+    zc_send0_void(inv, "invoke");
+}
+
+unsafe fn zc_inv_update_drawable_size(hs: *HostState) {
+    if hs.window == 0 || hs.view == 0 || hs.layer == 0 { return; }
+    let pool = objc_autoreleasePoolPush();
+    var bounds: [2]i64 = [0, 0];
+    zc_inv_bounds(hs.view, view_mut(bounds));
+    var scale_num = 2;
+    var scale_den = 1;
+    let scale_inv = zc_inv_new(hs.window, "backingScaleFactor");
+    if scale_inv != 0 {
+        zc_send0_void(scale_inv, "invoke");
+        var ret: *RawSlot = 0;
+        ret = alloc(sizeof(RawSlot));
+        if ret != 0 {
+            zc_inv_ret(scale_inv, ret);
+            let bits = zc_slot_get_u64(ret, 0);
+            let exp = ((bits >> 52) & 2047).trunc_i64();
+            if exp >= 1023 {
+                var val = 1;
+                if exp > 1023 {
+                    val = 1 << (exp - 1023).trunc_i32();
+                }
+                scale_num = val;
+                scale_den = 1;
+            }
+        }
+    }
+    zc_inv_set_contents_scale(hs.layer, scale_num, scale_den);
+    var dw = (bounds[0] * scale_num + scale_den / 2) / scale_den;
+    var dh = (bounds[1] * scale_num + scale_den / 2) / scale_den;
+    if dw < 1 { dw = 1; }
+    if dh < 1 { dh = 1; }
+    zc_inv_set_drawable_size(hs.layer, dw, dh);
+    objc_autoreleasePoolPop(pool);
+}
+
+// Date / event invocation helpers.
+
+unsafe fn zc_date_past() ObjCRef {
+    return zc_send0(zc_cls("NSDate"), "distantPast");
+}
+
+unsafe fn zc_date_future() ObjCRef {
+    return zc_send0(zc_cls("NSDate"), "distantFuture");
+}
+
+unsafe fn zc_date_interval_ms(ms: i64) ObjCRef {
+    let inv = zc_inv_new(zc_cls("NSDate"), "dateWithTimeIntervalSinceNow:");
+    if inv == 0 { return 0; }
+    var s: *RawSlot = 0;
+    s = alloc(sizeof(RawSlot));
+    if s == 0 { return 0; }
+    zc_slot_clear(s);
+    var clamped = ms;
+    if clamped < 0 { clamped = 0; }
+    zc_slot_put_u64(s, 0, zc_f64_bits_ratio(clamped.trunc_u64(), 1000));
+    zc_inv_arg(inv, 2, s);
+    zc_send0_void(inv, "invoke");
+    var out: *RawSlot = 0;
+    out = alloc(sizeof(RawSlot));
+    if out == 0 { return 0; }
+    zc_inv_ret(inv, out);
+    return out.h;
+}
+
+unsafe fn zc_next_event_dequeue(app: ObjCRef, mask: u64, date: ObjCRef,
+                                mode: ObjCRef, flag: i64) ObjCRef {
+    let inv = zc_inv_new(app,
+        "nextEventMatchingMask:untilDate:inMode:dequeue:");
+    if inv == 0 { return 0; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    var s2: *RawSlot = 0;
+    var s3: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    s2 = alloc(sizeof(RawSlot));
+    s3 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 { return 0; }
+    zc_slot_clear(s0);
+    zc_slot_put_u64(s0, 0, mask);
+    zc_slot_clear(s1);
+    s1.h = date;
+    zc_slot_clear(s2);
+    s2.h = mode;
+    zc_slot_clear(s3);
+    zc_slot_put_u64(s3, 0, (flag & 1).trunc_u64());
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_inv_arg(inv, 4, s2);
+    zc_inv_arg(inv, 5, s3);
+    zc_send0_void(inv, "invoke");
+    var out: *RawSlot = 0;
+    out = alloc(sizeof(RawSlot));
+    if out == 0 { return 0; }
+    zc_inv_ret(inv, out);
+    return out.h;
+}
+
+// Run-loop helpers, cursor, pauseboard and framework objects.
+
+unsafe fn zc_metal_app_create(hs: *HostState) {
+    unsafe {
+        zc_state_init(hs);
+        let pool = objc_autoreleasePoolPush();
+        let app = zc_send0(zc_cls("NSApplication"), "sharedApplication");
+        zc_send1_void_i64(app, "setActivationPolicy:", 0);
+        let bar = zc_send_alloc_init("NSMenu");
+        let item = zc_send_alloc_init("NSMenuItem");
+        zc_send1_void_id(bar, "addItem:", item);
+        let menu = zc_send_alloc_init("NSMenu");
+        let f: extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef, ObjCRef) ObjCRef =
+            c_fncast(&objc_msgSend,
+                extern "C" fn(ObjCRef, ObjCRef, ObjCRef, ObjCRef, ObjCRef) ObjCRef);
+        f(menu, zc_sel("addItemWithTitle:action:keyEquivalent:"),
+            zc_nsstring_utf8("Quit"), zc_sel("terminate:"), zc_nsstring_utf8("q"));
+        zc_send1_void_id(item, "setSubmenu:", menu);
+        zc_send1_void_id(app, "setMainMenu:", bar);
+        zc_send0_void(app, "finishLaunching");
+        objc_release(menu);
+        objc_release(item);
+        objc_release(bar);
+        hs.app = objc_retain(app);
+        hs.status = 0;
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+unsafe fn zc_metal_app_destroy(hs: *HostState) {
+    unsafe {
+        if hs.app != 0 {
+            objc_release(hs.app);
+            hs.app = 0;
+        }
+    }
+}
+
+unsafe fn zc_metal_window_create(hs: *HostState, device: ObjCRef, width: i32,
+                          height: i32, title: str) *HostState {
+    unsafe {
+        if width < 1 || height < 1 || width > 16384 || height > 16384 {
+            zc_error_set(hs, "window_create: invalid size");
+            return 0;
+        }
+        if device == 0 {
+            zc_error_set(hs, "window_create: null device");
+            return 0;
+        }
+        let pool = objc_autoreleasePoolPush();
+        let window_alloc = zc_send0(zc_cls("NSWindow"), "alloc");
+        let window = zc_inv_window_init(window_alloc, width.trunc_i64(),
+            height.trunc_i64(), 15, 2);
+        if window == 0 {
+            zc_error_set(hs, "window_create: NSWindow failed");
+            objc_autoreleasePoolPop(pool);
+            return 0;
+        }
+        zc_send1_void_bool(window, "setReleasedWhenClosed:", 0);
+        zc_send1_void_id(window, "setTitle:", zc_nsstring_utf8(title));
+        let view = zc_inv_rect_id(
+            zc_send0(zc_cls("NSView"), "alloc"), "initWithFrame:",
+            0, 0, width.trunc_i64(), height.trunc_i64());
+        if view == 0 {
+            zc_error_set(hs, "window_create: NSView failed");
+            objc_release(window);
+            objc_autoreleasePoolPop(pool);
+            return 0;
+        }
+        let layer = objc_retain(zc_send0(zc_cls("CAMetalLayer"), "layer"));
+        zc_send1_void_bool(view, "setWantsLayer:", 1);
+        zc_send1_void_id(view, "setLayer:", layer);
+        zc_send1_void_id(window, "setContentView:", view);
+        zc_send1_void_id(layer, "setDevice:", device);
+        zc_send1_void_u64(layer, "setPixelFormat:", 80);
+        zc_send1_void_bool(layer, "setFramebufferOnly:", 1);
+        zc_send1_void_u64(layer, "setMaximumDrawableCount:", 2);
+        zc_send1_void_bool(window, "setAcceptsMouseMovedEvents:", 1);
+        zc_send1_void_id(window, "setDelegate:", 0);
+        hs.window = window;
+        hs.view = view;
+        hs.layer = layer;
+        hs.closed = 0;
+        hs.last_w = width.trunc_i64();
+        hs.last_h = height.trunc_i64();
+        zc_send0_void(window, "center");
+        zc_send1_void_id(window, "makeKeyAndOrderFront:", 0);
+        zc_send1_void_bool(hs.app, "activateIgnoringOtherApps:", 1);
+        zc_send0_void(window, "displayIfNeeded");
+        zc_inv_update_drawable_size(hs);
+        objc_autoreleasePoolPop(pool);
+        return hs;
+    }
+}
+
+unsafe fn zc_metal_window_destroy(hs: *HostState) {
+    unsafe {
+        if hs == 0 { return; }
+        let pool = objc_autoreleasePoolPush();
+        if hs.window != 0 {
+            zc_send1_void_id(hs.window, "setDelegate:", 0);
+            zc_send0_void(hs.window, "close");
+        }
+        if hs.layer != 0 { objc_release(hs.layer); hs.layer = 0; }
+        if hs.window != 0 { objc_release(hs.window); hs.window = 0; }
+        if hs.view != 0 { objc_release(hs.view); hs.view = 0; }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+unsafe fn zc_metal_window_width(hs: *HostState) i32 {
+    unsafe {
+        if hs == 0 || hs.view == 0 { return 0; }
+        var out: [2]i64 = [0, 0];
+        zc_inv_bounds(hs.view, view_mut(out));
+        return out[0].trunc_i32();
+    }
+}
+
+unsafe fn zc_metal_window_height(hs: *HostState) i32 {
+    unsafe {
+        if hs == 0 || hs.view == 0 { return 0; }
+        var out: [2]i64 = [0, 0];
+        zc_inv_bounds(hs.view, view_mut(out));
+        return out[1].trunc_i32();
+    }
+}
+
+unsafe fn zc_metal_window_drawable_width(hs: *HostState) i32 {
+    unsafe {
+        if hs == 0 || hs.layer == 0 { return 0; }
+        var out: [2]i64 = [0, 0];
+        zc_inv_drawable_size(hs.layer, view_mut(out));
+        return out[0].trunc_i32();
+    }
+}
+
+unsafe fn zc_metal_window_drawable_height(hs: *HostState) i32 {
+    unsafe {
+        if hs == 0 || hs.layer == 0 { return 0; }
+        var out: [2]i64 = [0, 0];
+        zc_inv_drawable_size(hs.layer, view_mut(out));
+        return out[1].trunc_i32();
+    }
+}
+
+unsafe fn zc_metal_window_visible(hs: *HostState) i32 {
+    unsafe {
+        if hs == 0 || hs.window == 0 || hs.closed != 0 { return 0; }
+        if zc_send0_bool(hs.window, "isVisible") == 0 ||
+           zc_send0_bool(hs.window, "isMiniaturized") != 0 { return 0; }
+        if zc_send0_bool(hs.app, "isActive") != 0 &&
+           (zc_send0_u64(hs.window, "occlusionState") & 2) == 0 { return 0; }
+        return 1;
+    }
+}
+
+unsafe fn zc_metal_window_should_close(hs: *HostState) i32 {
+    unsafe {
+        if hs == 0 || hs.closed != 0 { return 1; }
+        return 0;
+    }
+}
+
+unsafe fn zc_metal_print_device_name(hs: *HostState, device: ObjCRef) {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        var bytes: [256]u8 = [];
+        let name = zc_send0(device, "name");
+        let n = zc_ns_utf8_copy(name, view_mut(bytes));
+        if n > 0 {
+            var lim = n;
+            if lim > 255 { lim = 255; }
+            let view: []u8 = bytes[0..lim];
+            write(1, view, lim);
+        }
+        write(1, "\n", 1);
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+unsafe fn zc_metal_set_cursor(kind: i32) {
+    var k = kind;
+    if k < 0 || k > 2 { k = 0; }
+    if k.trunc_i64() == zc_cursor_kind_global { return; }
+    zc_cursor_kind_global = k.trunc_i64();
+    let pool = objc_autoreleasePoolPush();
+    let cls = zc_cls("NSCursor");
+    var cursor: ObjCRef = 0;
+    if k == 1 { cursor = zc_send0(cls, "IBeamCursor"); }
+    else if k == 2 { cursor = zc_send0(cls, "pointingHandCursor"); }
+    else { cursor = zc_send0(cls, "arrowCursor"); }
+    if cursor != 0 { zc_send0_void(cursor, "set"); }
+    objc_autoreleasePoolPop(pool);
+}
+
+unsafe fn zc_metal_cursor_kind() i32 {
+    return zc_cursor_kind_global.trunc_i32();
+}
+
+unsafe fn zc_metal_pasteboard_set(data: []u8, length: i64) {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let pb = zc_send0(zc_cls("NSPasteboard"), "generalPasteboard");
+        zc_send0_void(pb, "clearContents");
+        if len(data) > 0 && length > 0 {
+            var n = length;
+            if n > len(data) { n = len(data); }
+            let text = zc_nsstring_bytes(data[0..n]);
+            let typ = zc_nsstring_utf8("public.utf8-plain-text");
+            if text != 0 {
+                zc_send2_bool_obj_obj(pb, "setString:forType:", text, typ);
+                objc_release(text);
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+unsafe fn zc_inv_contents_ptr(buffer: ObjCRef) *u8 {
+    let inv = zc_inv_new(buffer, "contents");
+    if inv == 0 { return 0; }
+    zc_send0_void(inv, "invoke");
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 { return 0; }
+    zc_inv_ret(inv, ret);
+    return ret.p8;
+}
+
+unsafe fn zc_send2_id_2u64(obj: ObjCRef, name: str, a: u64, b: u64) ObjCRef {
+    let f: extern "C" fn(ObjCRef, ObjCRef, u64, u64) ObjCRef =
+        c_fncast(&objc_msgSend, extern "C" fn(ObjCRef, ObjCRef, u64, u64) ObjCRef);
+    unsafe { return f(obj, zc_sel(name), a, b); }
+}
+
+unsafe fn zc_metal_device_create() ObjCRef {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        let dev = MTLCreateSystemDefaultDevice();
+        objc_autoreleasePoolPop(pool);
+        return dev;
+    }
+}
+
+unsafe fn zc_metal_device_destroy(device: ObjCRef) {
+    if device != 0 { objc_release(device); }
+}
+
+unsafe fn zc_metal_queue_create(device: ObjCRef) ObjCRef {
+    if device == 0 { return 0; }
+    return zc_send0(device, "newCommandQueue");
+}
+
+unsafe fn zc_metal_queue_destroy(queue: ObjCRef) {
+    if queue != 0 { objc_release(queue); }
+}
+
+unsafe fn zc_metal_library_create(device: ObjCRef, msl: str) ObjCRef {
+    unsafe {
+        if device == 0 || len(msl) == 0 { return 0; }
+        let pool = objc_autoreleasePoolPush();
+        let source = zc_nsstring_utf8(msl);
+        var library: ObjCRef = 0;
+        if source != 0 { library = zc_inv_library(device, source); }
+        objc_autoreleasePoolPop(pool);
+        return library;
+    }
+}
+
+unsafe fn zc_metal_library_destroy(library: ObjCRef) {
+    if library != 0 { objc_release(library); }
+}
+
+unsafe fn zc_metal_pipeline_create(device: ObjCRef, library: ObjCRef,
+                            vertex: str, fragment: str, blend: i32) ObjCRef {
+    unsafe {
+        if device == 0 || library == 0 { return 0; }
+        let pool = objc_autoreleasePoolPush();
+        let vname = zc_nsstring_utf8(vertex);
+        let fname = zc_nsstring_utf8(fragment);
+        let vfn = zc_send1_id(library, "newFunctionWithName:", vname);
+        let ffn = zc_send1_id(library, "newFunctionWithName:", fname);
+        if vfn == 0 || ffn == 0 {
+            if vfn != 0 { objc_release(vfn); }
+            if ffn != 0 { objc_release(ffn); }
+            objc_autoreleasePoolPop(pool);
+            return 0;
+        }
+        let desc = zc_send_alloc_init("MTLRenderPipelineDescriptor");
+        zc_send1_void_id(desc, "setVertexFunction:", vfn);
+        zc_send1_void_id(desc, "setFragmentFunction:", ffn);
+        let attachments = zc_send0(desc, "colorAttachments");
+        let attachment = zc_send1_id_u64(attachments, "objectAtIndexedSubscript:", 0);
+        zc_send1_void_u64(attachment, "setPixelFormat:", 80);
+        if blend != 0 {
+            zc_send1_void_bool(attachment, "setBlendingEnabled:", 1);
+            zc_send1_void_u64(attachment, "setRgbBlendOperation:", 0);
+            zc_send1_void_u64(attachment, "setAlphaBlendOperation:", 0);
+            zc_send1_void_u64(attachment, "setSourceRGBBlendFactor:", 4);
+            zc_send1_void_u64(attachment, "setDestinationRGBBlendFactor:", 5);
+            zc_send1_void_u64(attachment, "setSourceAlphaBlendFactor:", 1);
+            zc_send1_void_u64(attachment, "setDestinationAlphaBlendFactor:", 5);
+        }
+        let pipeline = zc_inv_pipeline(device, desc);
+        objc_release(desc);
+        objc_release(vfn);
+        objc_release(ffn);
+        objc_autoreleasePoolPop(pool);
+        return pipeline;
+    }
+}
+
+unsafe fn zc_metal_pipeline_destroy(pipeline: ObjCRef) {
+    if pipeline != 0 { objc_release(pipeline); }
+}
+
+unsafe fn zc_metal_texture_create_r8(device: ObjCRef, width: i32, height: i32,
+                              pixels: []mut u8) ObjCRef {
+    unsafe {
+        if device == 0 || width < 1 || height < 1 { return 0; }
+        let pool = objc_autoreleasePoolPush();
+        let desc = zc_send_texdesc(10, width.trunc_u64(), height.trunc_u64(), 0);
+        zc_send1_void_u64(desc, "setUsage:", 1);
+        zc_send1_void_u64(desc, "setStorageMode:", 0);
+        let texture = zc_send1_id(device, "newTextureWithDescriptor:", desc);
+        if texture != 0 && len(pixels) > 0 {
+            zc_inv_replace_region(texture, 0, 0, width.trunc_i64(),
+                height.trunc_i64(), pixels);
+        }
+        objc_autoreleasePoolPop(pool);
+        return texture;
+    }
+}
+
+unsafe fn zc_metal_texture_destroy(texture: ObjCRef) {
+    if texture != 0 { objc_release(texture); }
+}
+
+unsafe fn zc_metal_buffer_create(device: ObjCRef, capacity: i64) ObjCRef {
+    if device == 0 || capacity < 1 { return 0; }
+    return zc_send2_id_2u64(device, "newBufferWithLength:options:",
+        capacity.trunc_u64(), 0);
+}
+
+unsafe fn zc_metal_buffer_destroy(buffer: ObjCRef) {
+    if buffer != 0 { objc_release(buffer); }
+}
+
+unsafe fn zc_metal_buffer_write(buffer: ObjCRef, offset: i64, data: []u8,
+                         length: i64) i32 {
+    if buffer == 0 || offset < 0 || length < 0 { return -1; }
+    let cap = zc_send0_u64(buffer, "length");
+    if offset > cap || length > cap - offset { return -1; }
+    if length == 0 { return 0; }
+    if len(data) < length { return -1; }
+    let pool = objc_autoreleasePoolPush();
+    let dst = zc_inv_contents_ptr(buffer);
+    if dst == 0 {
+        objc_autoreleasePoolPop(pool);
+        return -1;
+    }
+    var i = 0;
+    while (i < length) {
+        dst[(offset + i).trunc_i64()] = data[i];
+        i = i + 1;
+    }
+    objc_autoreleasePoolPop(pool);
+    return 0;
+}
+
+unsafe fn zc_metal_target_create(device: ObjCRef, width: i32, height: i32) ObjCRef {
+    unsafe {
+        if device == 0 || width < 1 || height < 1 { return 0; }
+        let pool = objc_autoreleasePoolPush();
+        let desc = zc_send_texdesc(80, width.trunc_u64(), height.trunc_u64(), 0);
+        zc_send1_void_u64(desc, "setUsage:", 5);
+        zc_send1_void_u64(desc, "setStorageMode:", 0);
+        let texture = zc_send1_id(device, "newTextureWithDescriptor:", desc);
+        objc_autoreleasePoolPop(pool);
+        return texture;
+    }
+}
+
+unsafe fn zc_metal_target_destroy(target: ObjCRef) {
+    if target != 0 { objc_release(target); }
+}
+
+unsafe fn zc_metal_target_read_pixel(target: ObjCRef, x: i32, y: i32) u32 {
+    unsafe {
+        if target == 0 || x < 0 || y < 0 { return 0; }
+        let w = zc_send0_u64(target, "width");
+        let h = zc_send0_u64(target, "height");
+        if x.trunc_i64() >= w || y.trunc_i64() >= h { return 0; }
+        let pool = objc_autoreleasePoolPush();
+        var pixel: [4]u8 = [];
+        zc_inv_get_bytes(target, view_mut(pixel), x.trunc_i64(), y.trunc_i64());
+        objc_autoreleasePoolPop(pool);
+        return ((pixel[2].trunc_u64() << 24) | (pixel[1].trunc_u64() << 16) |
+                (pixel[0].trunc_u64() << 8) | pixel[3].trunc_u64()).trunc_u32();
+    }
+}
+
+unsafe fn zc_inv_set_vertex_bytes(encoder: ObjCRef, p: *i32,
+                                  length: i64, index: u64) {
+    let inv = zc_inv_new(encoder, "setVertexBytes:length:atIndex:");
+    if inv == 0 { return; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    var s2: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    s2 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 || s2 == 0 { return; }
+    zc_slot_clear(s0);
+    s0.pi32 = p;
+    zc_slot_clear(s1);
+    zc_slot_put_u64(s1, 0, length.trunc_u64());
+    zc_slot_clear(s2);
+    zc_slot_put_u64(s2, 0, index);
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_inv_arg(inv, 4, s2);
+    zc_send0_void(inv, "invoke");
+}
+
+unsafe fn zc_frame_clear(frame: *HostFrame) {
+    frame.command_buffer = 0;
+    frame.encoder = 0;
+    frame.drawable = 0;
+    frame.target_texture = 0;
+    frame.logical_w = 0;
+    frame.logical_h = 0;
+    frame.tex_w = 0;
+    frame.tex_h = 0;
+    frame.presented = 0;
+    frame.offscreen = 0;
+}
+
+unsafe fn zc_metal_frame_begin(frame: *HostFrame, device: ObjCRef, queue: ObjCRef,
+                        hs: *HostState, target: ObjCRef,
+                        clear_mode: i32, clear_rgba: u32,
+                        logical_w: i32, logical_h: i32) i32 {
+    unsafe {
+        let pool = objc_autoreleasePoolPush();
+        zc_frame_clear(frame);
+        if queue == 0 || logical_w < 1 || logical_h < 1 {
+            objc_autoreleasePoolPop(pool);
+            return 0;
+        }
+        var texture: ObjCRef = 0;
+        if target != 0 {
+            frame.target_texture = objc_retain(target);
+            frame.offscreen = 1;
+            texture = target;
+        } else {
+            if hs == 0 || hs.window == 0 || hs.view == 0 || hs.layer == 0 {
+                objc_autoreleasePoolPop(pool);
+                return 0;
+            }
+            zc_inv_update_drawable_size(hs);
+            let drawable = zc_send0(hs.layer, "nextDrawable");
+            if drawable == 0 {
+                objc_autoreleasePoolPop(pool);
+                return 0;
+            }
+            frame.drawable = objc_retain(drawable);
+            texture = zc_send0(drawable, "texture");
+        }
+        frame.logical_w = logical_w.trunc_i64();
+        frame.logical_h = logical_h.trunc_i64();
+        frame.tex_w = zc_send0_u64(texture, "width");
+        frame.tex_h = zc_send0_u64(texture, "height");
+        let cmd = zc_send0(queue, "commandBuffer");
+        if cmd == 0 {
+            if frame.drawable != 0 { objc_release(frame.drawable); }
+            if frame.target_texture != 0 { objc_release(frame.target_texture); }
+            zc_frame_clear(frame);
+            objc_autoreleasePoolPop(pool);
+            return 0;
+        }
+        frame.command_buffer = objc_retain(cmd);
+        let pass = zc_send0(zc_cls("MTLRenderPassDescriptor"),
+            "renderPassDescriptor");
+        let attachments = zc_send0(pass, "colorAttachments");
+        let attachment = zc_send1_id_u64(attachments,
+            "objectAtIndexedSubscript:", 0);
+        zc_send1_void_id(attachment, "setTexture:", texture);
+        var load_action: u64 = 1;
+        if clear_mode != 0 { load_action = 2; }
+        zc_send1_void_u64(attachment, "setLoadAction:", load_action);
+        zc_send1_void_u64(attachment, "setStoreAction:", 1);
+        zc_inv_set_clear_color(attachment, clear_rgba.trunc_i64());
+        let encoder = zc_send1_id(frame.command_buffer,
+            "renderCommandEncoderWithDescriptor:", pass);
+        if encoder == 0 {
+            if frame.command_buffer != 0 { objc_release(frame.command_buffer); }
+            if frame.drawable != 0 { objc_release(frame.drawable); }
+            if frame.target_texture != 0 { objc_release(frame.target_texture); }
+            zc_frame_clear(frame);
+            objc_autoreleasePoolPop(pool);
+            return 0;
+        }
+        frame.encoder = objc_retain(encoder);
+        zc_inv_set_viewport(frame.encoder, frame.tex_w, frame.tex_h);
+        zc_inv_set_scissor(frame.encoder, 0, 0, frame.tex_w, frame.tex_h);
+        var vs: [2]i32 = [logical_w, logical_h];
+        zc_inv_set_vertex_bytes(frame.encoder, ptr(vs), 8, 1);
+        objc_autoreleasePoolPop(pool);
+        return 1;
+    }
+}
+
+unsafe fn zc_metal_frame_set_scissor(frame: *HostFrame, x: i32, y: i32,
+                              width: i32, height: i32) {
+    if frame == 0 || frame.encoder == 0 { return; }
+    let lw = frame.logical_w;
+    let lh = frame.logical_h;
+    if lw < 1 || lh < 1 { return; }
+    var x0 = (x.trunc_i64() * frame.tex_w + lw / 2) / lw;
+    var y0 = (y.trunc_i64() * frame.tex_h + lh / 2) / lh;
+    var x1 = ((x.trunc_i64() + width.trunc_i64()) * frame.tex_w + lw / 2) / lw;
+    var y1 = ((y.trunc_i64() + height.trunc_i64()) * frame.tex_h + lh / 2) / lh;
+    if x0 < 0 { x0 = 0; }
+    if y0 < 0 { y0 = 0; }
+    if x1 > frame.tex_w { x1 = frame.tex_w; }
+    if y1 > frame.tex_h { y1 = frame.tex_h; }
+    if x1 <= x0 || y1 <= y0 { return; }
+    let pool = objc_autoreleasePoolPush();
+    zc_inv_set_scissor(frame.encoder, x0, y0, x1 - x0, y1 - y0);
+    objc_autoreleasePoolPop(pool);
+}
+
+unsafe fn zc_metal_frame_bind_pipeline(frame: *HostFrame, pipeline: ObjCRef) {
+    unsafe {
+        if frame == 0 || frame.encoder == 0 || pipeline == 0 { return; }
+        zc_send1_void_id(frame.encoder, "setRenderPipelineState:", pipeline);
+    }
+}
+
+unsafe fn zc_metal_frame_bind_atlas(frame: *HostFrame, texture: ObjCRef) {
+    unsafe {
+        if frame == 0 || frame.encoder == 0 || texture == 0 { return; }
+        zc_send2_void_obj_u64(frame.encoder, "setFragmentTexture:atIndex:",
+            texture, 0);
+    }
+}
+
+unsafe fn zc_metal_frame_draw(frame: *HostFrame, buffer: ObjCRef, offset: i64,
+                       instances: i32) {
+    unsafe {
+        if frame == 0 || frame.encoder == 0 || buffer == 0 ||
+           instances <= 0 || offset < 0 { return; }
+        let cap = zc_send0_u64(buffer, "length");
+        if offset > cap { return; }
+        zc_send3_void_obj_u64_u64(frame.encoder,
+            "setVertexBuffer:offset:atIndex:", buffer, offset.trunc_u64(), 0);
+        zc_send4_void_u64(frame.encoder,
+            "drawPrimitives:vertexStart:vertexCount:instanceCount:",
+            3, 0, 6, instances.trunc_u64());
+    }
+}
+
+unsafe fn zc_metal_frame_present(frame: *HostFrame) i32 {
+    unsafe {
+        if frame == 0 || frame.presented != 0 { return -1; }
+        let pool = objc_autoreleasePoolPush();
+        frame.presented = 1;
+        if frame.encoder != 0 {
+            zc_send0_void(frame.encoder, "endEncoding");
+        }
+        if frame.command_buffer == 0 {
+            objc_autoreleasePoolPop(pool);
+            return -1;
+        }
+        if frame.drawable != 0 {
+            zc_send1_void_id(frame.command_buffer, "presentDrawable:",
+                frame.drawable);
+        }
+        zc_send0_void(frame.command_buffer, "commit");
+        zc_send0_void(frame.command_buffer, "waitUntilCompleted");
+        if zc_send0_u64(frame.command_buffer, "status") == 5 {
+            objc_autoreleasePoolPop(pool);
+            return -2;
+        }
+        objc_autoreleasePoolPop(pool);
+        return 0;
+    }
+}
+
+unsafe fn zc_metal_frame_destroy(frame: *HostFrame) {
+    unsafe {
+        if frame == 0 { return; }
+        if frame.encoder != 0 { objc_release(frame.encoder); }
+        if frame.command_buffer != 0 { objc_release(frame.command_buffer); }
+        if frame.drawable != 0 { objc_release(frame.drawable); }
+        if frame.target_texture != 0 { objc_release(frame.target_texture); }
+        zc_frame_clear(frame);
+    }
+}
+
+unsafe fn zc_inv_double_bits_0(obj: ObjCRef, sel_name: str) u64 {
+    let inv = zc_inv_new(obj, sel_name);
+    if inv == 0 { return 0; }
+    zc_send0_void(inv, "invoke");
+    var ret: *RawSlot = 0;
+    ret = alloc(sizeof(RawSlot));
+    if ret == 0 { return 0; }
+    zc_inv_ret(inv, ret);
+    return zc_slot_get_u64(ret, 0);
+}
+
+unsafe fn zc_inv_mouse_event(kind: i64, wx: i64, wy: i64, flags: u64,
+                             tsbits: u64, win_num: i64, click_count: i64,
+                             pressure_one: i64) ObjCRef {
+    let inv = zc_inv_new(zc_cls("NSEvent"),
+        "mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:");
+    if inv == 0 { return 0; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    var s2: *RawSlot = 0;
+    var s3: *RawSlot = 0;
+    var s4: *RawSlot = 0;
+    var s5: *RawSlot = 0;
+    var s6: *RawSlot = 0;
+    var s7: *RawSlot = 0;
+    var s8: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    s2 = alloc(sizeof(RawSlot));
+    s3 = alloc(sizeof(RawSlot));
+    s4 = alloc(sizeof(RawSlot));
+    s5 = alloc(sizeof(RawSlot));
+    s6 = alloc(sizeof(RawSlot));
+    s7 = alloc(sizeof(RawSlot));
+    s8 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 ||
+       s5 == 0 || s6 == 0 || s7 == 0 || s8 == 0 { return 0; }
+    zc_slot_clear(s0);
+    zc_slot_put_u64(s0, 0, kind.trunc_u64());
+    zc_slot_point(s1, wx, wy);
+    zc_slot_clear(s2);
+    zc_slot_put_u64(s2, 0, flags);
+    zc_slot_clear(s3);
+    zc_slot_put_u64(s3, 0, tsbits);
+    zc_slot_clear(s4);
+    zc_slot_put_u64(s4, 0, win_num.trunc_u64());
+    zc_slot_clear(s5);
+    zc_slot_put_u64(s5, 0, 0);
+    zc_slot_clear(s6);
+    zc_slot_put_u64(s6, 0, 0);
+    zc_slot_clear(s7);
+    zc_slot_put_u64(s7, 0, click_count.trunc_u64());
+    zc_slot_clear(s8);
+    var pressure_bits: u64 = 0;
+    if pressure_one != 0 { pressure_bits = 1065353216; }
+    zc_slot_put_u64(s8, 0, pressure_bits);
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_inv_arg(inv, 4, s2);
+    zc_inv_arg(inv, 5, s3);
+    zc_inv_arg(inv, 6, s4);
+    zc_inv_arg(inv, 7, s5);
+    zc_inv_arg(inv, 8, s6);
+    zc_inv_arg(inv, 9, s7);
+    zc_inv_arg(inv, 10, s8);
+    zc_send0_void(inv, "invoke");
+    var out: *RawSlot = 0;
+    out = alloc(sizeof(RawSlot));
+    if out == 0 { return 0; }
+    zc_inv_ret(inv, out);
+    return out.h;
+}
+
+unsafe fn zc_inv_key_event(kind: i64, wx: i64, wy: i64, flags: u64,
+                           tsbits: u64, win_num: i64, chars: ObjCRef,
+                           keycode: i64) ObjCRef {
+    let inv = zc_inv_new(zc_cls("NSEvent"),
+        "keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:");
+    if inv == 0 { return 0; }
+    var s0: *RawSlot = 0;
+    var s1: *RawSlot = 0;
+    var s2: *RawSlot = 0;
+    var s3: *RawSlot = 0;
+    var s4: *RawSlot = 0;
+    var s5: *RawSlot = 0;
+    var s6: *RawSlot = 0;
+    var s7: *RawSlot = 0;
+    var s8: *RawSlot = 0;
+    var s9: *RawSlot = 0;
+    var s10: *RawSlot = 0;
+    s0 = alloc(sizeof(RawSlot));
+    s1 = alloc(sizeof(RawSlot));
+    s2 = alloc(sizeof(RawSlot));
+    s3 = alloc(sizeof(RawSlot));
+    s4 = alloc(sizeof(RawSlot));
+    s5 = alloc(sizeof(RawSlot));
+    s6 = alloc(sizeof(RawSlot));
+    s7 = alloc(sizeof(RawSlot));
+    s8 = alloc(sizeof(RawSlot));
+    s9 = alloc(sizeof(RawSlot));
+    s10 = alloc(sizeof(RawSlot));
+    if s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 || s4 == 0 || s5 == 0 ||
+       s6 == 0 || s7 == 0 || s8 == 0 || s9 == 0 || s10 == 0 { return 0; }
+    zc_slot_clear(s0);
+    zc_slot_put_u64(s0, 0, kind.trunc_u64());
+    zc_slot_point(s1, wx, wy);
+    zc_slot_clear(s2);
+    zc_slot_put_u64(s2, 0, flags);
+    zc_slot_clear(s3);
+    zc_slot_put_u64(s3, 0, tsbits);
+    zc_slot_clear(s4);
+    zc_slot_put_u64(s4, 0, win_num.trunc_u64());
+    zc_slot_clear(s5);
+    zc_slot_put_u64(s5, 0, 0);
+    zc_slot_clear(s6);
+    s6.h = chars;
+    zc_slot_clear(s7);
+    s7.h = chars;
+    zc_slot_clear(s8);
+    zc_slot_put_u64(s8, 0, 0);
+    zc_slot_clear(s9);
+    zc_slot_put_u64(s9, 0, keycode.trunc_u64());
+    zc_inv_arg(inv, 2, s0);
+    zc_inv_arg(inv, 3, s1);
+    zc_inv_arg(inv, 4, s2);
+    zc_inv_arg(inv, 5, s3);
+    zc_inv_arg(inv, 6, s4);
+    zc_inv_arg(inv, 7, s5);
+    zc_inv_arg(inv, 8, s6);
+    zc_inv_arg(inv, 9, s7);
+    zc_inv_arg(inv, 10, s8);
+    zc_inv_arg(inv, 11, s9);
+    zc_send0_void(inv, "invoke");
+    var out: *RawSlot = 0;
+    out = alloc(sizeof(RawSlot));
+    if out == 0 { return 0; }
+    zc_inv_ret(inv, out);
+    return out.h;
+}
+
+unsafe fn zc_event_mods(event: ObjCRef) i64 {
+    unsafe {
+        let flags = zc_send0_u64(event, "modifierFlags");
+        var mods = 0;
+        if ((flags & (1 << 17)) != 0) { mods = mods | 1; }
+        if ((flags & (1 << 18)) != 0) { mods = mods | 2; }
+        if ((flags & (1 << 19)) != 0) { mods = mods | 4; }
+        if ((flags & (1 << 20)) != 0) { mods = mods | 8; }
+        return mods;
+    }
+}
+
+unsafe fn zc_push_utf8_chars(hs: *HostState, text: []u8) i64 {
+    unsafe {
+        var i = 0;
+        while (i < len(text)) {
+            let b0 = text[i].trunc_i64();
+            var cp = b0;
+            var adv = 1;
+            if (b0 >= 128 && (b0 & 224) == 192 && i + 1 < len(text)) {
+                let b1 = text[i + 1].trunc_i64();
+                cp = ((b0 & 31) << 6) | (b1 & 63);
+                adv = 2;
+            } else if (b0 >= 224 && (b0 & 240) == 224 && i + 2 < len(text)) {
+                let b1 = text[i + 1].trunc_i64();
+                let b2 = text[i + 2].trunc_i64();
+                cp = ((b0 & 15) << 12) | ((b1 & 63) << 6) | (b2 & 63);
+                adv = 3;
+            } else if (b0 >= 240 && (b0 & 248) == 240 && i + 3 < len(text)) {
+                let b1 = text[i + 1].trunc_i64();
+                let b2 = text[i + 2].trunc_i64();
+                let b3 = text[i + 3].trunc_i64();
+                cp = ((b0 & 7) << 18) | ((b1 & 63) << 12) |
+                     ((b2 & 63) << 6) | (b3 & 63);
+                adv = 4;
+            }
+            if cp >= 32 && cp != 127 {
+                zc_push_event(hs, gui_metal_plan::EV_CHAR, cp, 0, 0, 0);
+            }
+            i = i + adv;
+        }
+        return 0;
+    }
+}
+
+unsafe fn zc_process_event(hs: *HostState, event: ObjCRef) i64 {
+    unsafe {
+        if hs == 0 || event == 0 { return 0; }
+        let etype = zc_send0_u64(event, "type");
+        if etype == 10 || etype == 11 {
+            let mods = zc_event_mods(event);
+            let keycode = zc_send0_u64(event, "keyCode");
+            var down = 0;
+            if etype == 10 { down = 1; }
+            zc_push_event(hs, gui_metal_plan::EV_KEY, keycode, down, mods, 0);
+            if etype == 10 && (mods & 10) == 0 {
+                let chars = zc_send0(event, "characters");
+                if chars != 0 {
+                    var buf: [64]u8 = [];
+                    let n = zc_ns_utf8_copy(chars, view_mut(buf));
+                    if n > 0 {
+                        var lim = n;
+                        if lim > 64 { lim = 64; }
+                        let slice: []u8 = buf[0..lim];
+                        zc_push_utf8_chars(hs, slice);
+                    }
+                }
+            }
+            return 0;
+        }
+        if etype == 1 || etype == 2 || etype == 3 || etype == 4 ||
+           etype == 5 || etype == 6 {
+            var wpt: [2]i64 = [0, 0];
+            zc_inv_event_point(event, view_mut(wpt));
+            var vpt: [2]i64 = [0, 0];
+            zc_inv_convert_point(hs.view, wpt[0], wpt[1], view_mut(vpt));
+            hs.cursor_x = vpt[0];
+            hs.cursor_y = vpt[1];
+            if etype == 5 || etype == 6 {
+                zc_push_event(hs, gui_metal_plan::EV_MOVE, vpt[0], vpt[1], 0, 0);
+            } else {
+                var button = 1;
+                if etype == 1 || etype == 2 { button = 0; }
+                var down = 0;
+                if etype == 1 || etype == 3 { down = 1; }
+                zc_push_event(hs, gui_metal_plan::EV_BUTTON, button, down,
+                    vpt[0], vpt[1]);
+            }
+            return 0;
+        }
+        if etype == 22 {
+            var dx = 0;
+            var dy = 0;
+            if zc_send0_bool(event, "hasPreciseScrollingDeltas") != 0 {
+                dx = zc_inv_double_0(event, "scrollingDeltaX");
+                dy = zc_inv_double_0(event, "scrollingDeltaY");
+            } else {
+                dx = zc_inv_double_0(event, "deltaX");
+                dy = zc_inv_double_0(event, "deltaY");
+            }
+            if dx != 0 || dy != 0 {
+                zc_push_event(hs, gui_metal_plan::EV_SCROLL, dx, dy, 0, 0);
+            }
+            return 0;
+        }
+        return 0;
+    }
+}
+
+unsafe fn zc_window_poll(hs: *HostState) {
+    if hs == 0 || hs.window == 0 || hs.view == 0 { return; }
+    let pool = objc_autoreleasePoolPush();
+    zc_inv_update_drawable_size(hs);
+    var bounds: [2]i64 = [0, 0];
+    zc_inv_bounds(hs.view, view_mut(bounds));
+    if bounds[0] != hs.last_w || bounds[1] != hs.last_h {
+        hs.last_w = bounds[0];
+        hs.last_h = bounds[1];
+        if bounds[0] > 0 && bounds[1] > 0 {
+            zc_push_event(hs, gui_metal_plan::EV_RESIZE,
+                bounds[0], bounds[1], 0, 0);
+        }
+    }
+    if hs.closed == 0 &&
+       zc_send0_bool(hs.window, "isVisible") == 0 &&
+       zc_send0_bool(hs.window, "isMiniaturized") == 0 {
+        hs.closed = 1;
+        zc_push_event(hs, gui_metal_plan::EV_CLOSE, 0, 0, 0, 0);
+    }
+    objc_autoreleasePoolPop(pool);
+}
+
+unsafe fn zc_mode_name() ObjCRef {
+    return zc_nsstring_utf8("kCFRunLoopDefaultMode");
+}
+
+unsafe fn zc_metal_pump_events(hs: *HostState) {
+    unsafe {
+        if hs == 0 || hs.app == 0 { return; }
+        let pool = objc_autoreleasePoolPush();
+        let mode = zc_mode_name();
+        let past = zc_date_past();
+        while (1) {
+            let ev = zc_next_event_dequeue(hs.app, (~0).trunc_u64(), past, mode, 1);
+            if ev == 0 { break; }
+            let etype = zc_send0_u64(ev, "type");
+            zc_process_event(hs, ev);
+            if etype != 10 && etype != 11 {
+                zc_send1_void_id(hs.app, "sendEvent:", ev);
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        zc_window_poll(hs);
+    }
+}
+
+unsafe fn zc_metal_wait_events(hs: *HostState) {
+    unsafe {
+        if hs == 0 || hs.app == 0 { return; }
+        let pool = objc_autoreleasePoolPush();
+        let mode = zc_mode_name();
+        let future = zc_date_future();
+        let ev = zc_next_event_dequeue(hs.app, (~0).trunc_u64(), future, mode, 1);
+        if ev != 0 {
+            let etype = zc_send0_u64(ev, "type");
+            zc_process_event(hs, ev);
+            if etype != 10 && etype != 11 {
+                zc_send1_void_id(hs.app, "sendEvent:", ev);
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        zc_metal_pump_events(hs);
+    }
+}
+
+unsafe fn zc_metal_wait_events_for(hs: *HostState, milliseconds: i32) {
+    unsafe {
+        if hs == 0 || hs.app == 0 { return; }
+        let pool = objc_autoreleasePoolPush();
+        let mode = zc_mode_name();
+        let until = zc_date_interval_ms(milliseconds.trunc_i64());
+        let ev = zc_next_event_dequeue(hs.app, (~0).trunc_u64(), until, mode, 1);
+        if ev != 0 {
+            let etype = zc_send0_u64(ev, "type");
+            zc_process_event(hs, ev);
+            if etype != 10 && etype != 11 {
+                zc_send1_void_id(hs.app, "sendEvent:", ev);
+            }
+        }
+        objc_autoreleasePoolPop(pool);
+        zc_metal_pump_events(hs);
+    }
+}
+
+// Test hooks: create real NSEvents and feed them through the same translator.
+
+unsafe fn zc_metal_test_mouse(hs: *HostState, kind: i32, x: i32, y: i32) {
+    unsafe {
+        if hs == 0 || hs.window == 0 || hs.view == 0 { return; }
+        let pool = objc_autoreleasePoolPush();
+        var wpt: [2]i64 = [0, 0];
+        zc_inv_view_to_window(hs.view, x.trunc_i64(), y.trunc_i64(),
+            view_mut(wpt));
+        let info = zc_send0(zc_cls("NSProcessInfo"), "processInfo");
+        let ts = zc_inv_double_bits_0(info, "systemUptime");
+        let win_num = zc_send0_i64(hs.window, "windowNumber");
+        let move = zc_inv_mouse_event(5, wpt[0], wpt[1], 0, ts, win_num, 0, 0);
+        zc_process_event(hs, move);
+        if kind == 2 || kind == 3 {
+            var down_t = 3;
+            var up_t = 4;
+            if kind == 2 { down_t = 1; up_t = 2; }
+            let down = zc_inv_mouse_event(down_t, wpt[0], wpt[1], 0,
+                ts, win_num, 1, 1);
+            let up = zc_inv_mouse_event(up_t, wpt[0], wpt[1], 0,
+                ts, win_num, 1, 0);
+            zc_process_event(hs, down);
+            zc_process_event(hs, up);
+        }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+unsafe fn zc_utf8_encode(cp: i64, buf: []mut u8) i64 {
+    if cp < 128 {
+        if len(buf) > 0 { buf[0] = cp.trunc_u8(); }
+        return 1;
+    }
+    if cp < 2048 {
+        if len(buf) > 1 {
+            buf[0] = (192 | (cp >> 6)).trunc_u8();
+            buf[1] = (128 | (cp & 63)).trunc_u8();
+        }
+        return 2;
+    }
+    if cp < 65536 {
+        if len(buf) > 2 {
+            buf[0] = (224 | (cp >> 12)).trunc_u8();
+            buf[1] = (128 | ((cp >> 6) & 63)).trunc_u8();
+            buf[2] = (128 | (cp & 63)).trunc_u8();
+        }
+        return 3;
+    }
+    if len(buf) > 3 {
+        buf[0] = (240 | (cp >> 18)).trunc_u8();
+        buf[1] = (128 | ((cp >> 12) & 63)).trunc_u8();
+        buf[2] = (128 | ((cp >> 6) & 63)).trunc_u8();
+        buf[3] = (128 | (cp & 63)).trunc_u8();
+    }
+    return 4;
+}
+
+unsafe fn zc_metal_test_key(hs: *HostState, keycode: i32, codepoint: i32, mods: i32) {
+    unsafe {
+        if hs == 0 || hs.window == 0 || hs.view == 0 { return; }
+        let pool = objc_autoreleasePoolPush();
+        var wpt: [2]i64 = [0, 0];
+        zc_inv_view_to_window(hs.view, 0, 0, view_mut(wpt));
+        let info = zc_send0(zc_cls("NSProcessInfo"), "processInfo");
+        let ts = zc_inv_double_bits_0(info, "systemUptime");
+        let win_num = zc_send0_i64(hs.window, "windowNumber");
+        var chars: ObjCRef = 0;
+        if codepoint >= 32 && codepoint < 0x10000 {
+            var ubuf: [4]u8 = [];
+            let n = zc_utf8_encode(codepoint.trunc_i64(), view_mut(ubuf));
+            chars = zc_nsstring_bytes(ubuf[0..n]);
+        } else {
+            chars = zc_ns_utf8_copy_alloc("");
+        }
+        var flags: u64 = 0;
+        if ((mods & 1) != 0) { flags = flags | (1.trunc_u64() << 17); }
+        if ((mods & 2) != 0) { flags = flags | (1.trunc_u64() << 18); }
+        if ((mods & 4) != 0) { flags = flags | (1.trunc_u64() << 19); }
+        if ((mods & 8) != 0) { flags = flags | (1.trunc_u64() << 20); }
+        let down = zc_inv_key_event(10, wpt[0], wpt[1], flags, ts,
+            win_num, chars, keycode.trunc_i64());
+        let up = zc_inv_key_event(11, wpt[0], wpt[1], flags, ts,
+            win_num, chars, keycode.trunc_i64());
+        zc_process_event(hs, down);
+        zc_process_event(hs, up);
+        if chars != 0 { objc_release(chars); }
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+unsafe fn zc_metal_test_resize(hs: *HostState, width: i32, height: i32) {
+    unsafe {
+        if hs == 0 || hs.window == 0 { return; }
+        let pool = objc_autoreleasePoolPush();
+        let inv = zc_inv_new(hs.window, "setContentSize:");
+        if inv != 0 {
+            var s: *RawSlot = 0;
+            s = alloc(sizeof(RawSlot));
+            if s != 0 {
+                zc_slot_clear(s);
+                zc_slot_put_u64(s, 0, zc_f64_bits_i64(width.trunc_i64()));
+                zc_slot_put_u64(s, 8, zc_f64_bits_i64(height.trunc_i64()));
+                zc_inv_arg(inv, 2, s);
+                zc_send0_void(inv, "invoke");
+            }
+        }
+        zc_send0_void(hs.window, "displayIfNeeded");
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+unsafe fn zc_metal_test_close(hs: *HostState) {
+    unsafe {
+        if hs == 0 || hs.window == 0 { return; }
+        zc_send0_void(hs.window, "close");
+    }
+}
+
+unsafe fn zc_metal_test_miniaturize(hs: *HostState, flag: i32) {
+    unsafe {
+        if hs == 0 || hs.window == 0 { return; }
+        let pool = objc_autoreleasePoolPush();
+        if flag != 0 {
+            zc_send1_void_id(hs.window, "miniaturize:", 0);
+        } else {
+            zc_send1_void_id(hs.window, "deminiaturize:", 0);
+        }
+        zc_send0_void(hs.window, "displayIfNeeded");
+        objc_autoreleasePoolPop(pool);
+    }
+}
+
+unsafe fn zc_metal_set_input_state(hs: *HostState, focused: i32, caret: i32,
+                            x: i32, y: i32, width: i32, height: i32,
+                            text: []u8, length: i64) {
+    if hs == 0 { return; }
+    if focused == 0 || length < 0 || length > 64 {
+        hs.input_focused = 0;
+        hs.input_len = 0;
+        hs.input_caret = 0;
+        return;
+    }
+    hs.input_focused = 1;
+    hs.input_caret = caret.trunc_i64();
+    hs.input_x = x.trunc_i64();
+    hs.input_y = y.trunc_i64();
+    hs.input_w = width.trunc_i64();
+    hs.input_h = height.trunc_i64();
+    var n = length;
+    if n > 64 { n = 64; }
+    if n > len(text) { n = len(text); }
+    var i = 0;
+    while (i < n) {
+        hs.input_text[i] = text[i];
+        i = i + 1;
+    }
+    hs.input_len = n;
+}
+
+unsafe fn zc_metal_test_ime(hs: *HostState, kind: i32, text: str,
+                     length: i64, caret: i32) {
+    if hs == 0 || length < 0 || length > 64 { return; }
+    var buf: [64]u8 = [];
+    var n = length;
+    if n > len(text) { n = len(text); }
+    var i = 0;
+    while (i < n) {
+        buf[i] = text[i].trunc_u8();
+        i = i + 1;
+    }
+    if kind == 0 {
+        let slice: []u8 = buf[0..n];
+        zc_push_text_event(hs, gui_metal_plan::EV_IME_PREEDIT,
+            caret.trunc_i64(), slice);
+    } else if kind == 1 {
+        let slice: []u8 = buf[0..n];
+        zc_push_text_event(hs, gui_metal_plan::EV_IME_COMMIT, 0, slice);
+    } else if kind == 2 {
+        zc_push_event(hs, gui_metal_plan::EV_IME_CANCEL, 0, 0, 0, 0);
+    }
+}
+
+// Placeholder allocator helper replaced by zc_nsstring_utf8 at definition time.
+unsafe fn zc_ns_utf8_copy_alloc(text: str) ObjCRef {
+    return zc_nsstring_utf8(text);
+}
+
+unsafe fn zc_metal_pasteboard_copy(data: []mut u8, capacity: i64) i64 {
+    unsafe {
+        if capacity < 0 { return -1; }
+        let pool = objc_autoreleasePoolPush();
+        let pb = zc_send0(zc_cls("NSPasteboard"), "generalPasteboard");
+        let typ = zc_nsstring_utf8("public.utf8-plain-text");
+        let text = zc_send1_id(pb, "stringForType:", typ);
+        var total = 0;
+        if text != 0 { total = zc_ns_utf8_len(text); }
+        if len(data) > 0 && total > 0 {
+            zc_ns_utf8_copy(text, data);
+        }
+        objc_autoreleasePoolPop(pool);
+        return total;
+    }
 }
