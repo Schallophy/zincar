@@ -55,6 +55,9 @@ static int saw_swap_interval;
 static int swap_count;
 static int destroyed;
 static int tick;
+static char clipboard[256];
+static int32_t cursor_shape;
+static int cursor_objects;
 
 int32_t glfwInit(void) { return 1; }
 void glfwWindowHint(int32_t hint, int32_t value) {
@@ -148,6 +151,28 @@ void glfwSetWindowSize(void *window, int32_t width, int32_t height) {
 void glfwDestroyWindow(void *window) {
     if (window != &window_token || !current_window_ok) fail(23);
     destroyed = 1;
+}
+void *glfwCreateStandardCursor(int32_t shape) {
+    if (shape != 0x00036001 && shape != 0x00036002 && shape != 0x00036004) fail(120);
+    cursor_objects++;
+    return (void *)(intptr_t)(shape & 0xffff);
+}
+void glfwDestroyCursor(void *cursor) {
+    if (!cursor || cursor_objects <= 0) fail(121);
+    cursor_objects--;
+}
+void glfwSetCursor(void *window, void *cursor) {
+    if (window != &window_token || !cursor) fail(122);
+    cursor_shape = (int32_t)(intptr_t)cursor;
+}
+void glfwSetClipboardString(void *window, const char *text) {
+    if (window != &window_token || !text) fail(123);
+    strncpy(clipboard, text, sizeof(clipboard) - 1);
+    clipboard[sizeof(clipboard) - 1] = 0;
+}
+const char *glfwGetClipboardString(void *window) {
+    if (window != &window_token) fail(124);
+    return clipboard;
 }
 
 /* ---- Fake OpenGL state and validation --------------------------------- */
@@ -451,6 +476,7 @@ static void validate_and_exit(void) {
     if (swap_count < 2) fail(107);
     if (!saw_cursor || !saw_button || !saw_key || !saw_char ||
         !saw_scroll || !saw_resize || !saw_close) fail(108);
+    if (cursor_objects != 0 || cursor_shape == 0) fail(125);
     exit(0);
 }
 
