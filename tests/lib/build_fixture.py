@@ -29,6 +29,11 @@ def main():
                 shutil.copytree(root / name, fixture / name, ignore=ignore)
         if historical:
             shutil.copy2(root / "bootstrap.lock", fixture / "bootstrap.lock")
+        else:
+            # The independent IR printer uses this frozen capacity oracle,
+            # not the retired seed compiler or production snapshots.
+            (fixture / "seed").mkdir()
+            shutil.copy2(root / "seed/limits.zcr", fixture / "seed/limits.zcr")
         return subprocess.run(
             [executable, tools, scratch, *suite_args], cwd=fixture
         ).returncode
