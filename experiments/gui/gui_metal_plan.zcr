@@ -1,0 +1,158 @@
+// gui_metal_plan — frame/batch planning and host-event mapping for the macOS
+// Metal backend. Checked-safe and OS-free: it reads the gui_gpu arena and
+// produces pure integer decisions that gui_metal_app.zcr turns into Metal
+// calls. tests/metal.zcr exercises every branch headlessly on all platforms.
+module gui_metal_plan;
+
+use gui_gpu
+use gui_core
+
+// Host event kinds shared with gui_metal_host.m.
+pub const EV_MOVE = 1;
+pub const EV_BUTTON = 2;
+pub const EV_KEY = 3;
+pub const EV_CHAR = 4;
+pub const EV_SCROLL = 5;
+pub const EV_RESIZE = 6;
+pub const EV_CLOSE = 7;
+
+// macOS hardware key codes for the keys gui_core understands.
+pub const KEYCODE_ESCAPE = 53;
+pub const KEYCODE_RETURN = 36;
+pub const KEYCODE_KEYPAD_ENTER = 76;
+pub const KEYCODE_TAB = 48;
+pub const KEYCODE_DELETE = 51;
+pub const KEYCODE_SPACE = 49;
+
+// Pipeline selection.
+pub const PIPELINE_SDF = 0;
+pub const PIPELINE_GLYPH = 1;
+
+// Clear modes passed to zc_metal_frame_begin.
+pub const CLEAR_LOAD = 0;
+pub const CLEAR_FULL = 1;
+
+// Plan flags.
+pub const FLAG_PARTIAL = 1;     // scissor rectangles are intersected with damage
+pub const FLAG_CLEAR_QUAD = 2;  // draw a clear-colored quad at CLEAR_INDEX first
+
+// Plan output words (out is a []mut i64 of PLAN_WORDS words).
+pub const PLAN_WORDS = 16;
+pub const P_CLEAR_MODE = 0;
+pub const P_FLAGS = 1;
+pub const P_CLEAR_INDEX = 2;
+pub const P_CLEAR_X = 3;
+pub const P_CLEAR_Y = 4;
+pub const P_CLEAR_W = 5;
+pub const P_CLEAR_H = 6;
+pub const P_DAMAGE_X = 7;
+pub const P_DAMAGE_Y = 8;
+pub const P_DAMAGE_W = 9;
+pub const P_DAMAGE_H = 10;
+pub const P_CLEAR_RGBA = 11;
+pub const P_VIEW_W = 12;
+pub const P_VIEW_H = 13;
+
+// Map a macOS hardware key code to a gui_core KEY_* constant, or -1.
+pub fn map_key(keycode: i64) i64 {
+    if (keycode == self::KEYCODE_ESCAPE) { return gui_core::KEY_ESCAPE; }
+    if (keycode == self::KEYCODE_RETURN || keycode == self::KEYCODE_KEYPAD_ENTER) {
+        return gui_core::KEY_ENTER;
+    }
+    if (keycode == self::KEYCODE_TAB) { return gui_core::KEY_TAB; }
+    if (keycode == self::KEYCODE_DELETE) { return gui_core::KEY_BACKSPACE; }
+    if (keycode == self::KEYCODE_SPACE) { return gui_core::KEY_SPACE; }
+    return -1;
+}
+
+// Which pipeline a gui_gpu batch kind draws with.
+pub fn pipeline_for_batch(kind: i64) i64 {
+    if (kind == gui_gpu::BATCH_GLYPH) { return self::PIPELINE_GLYPH; }
+    return self::PIPELINE_SDF;
+}
+
+// Decide how a frame starts. partial != 0 allows damage scissoring when
+// gui_gpu classified the damage as PARTIAL. Writes PLAN_WORDS words to out.
+// Returns 0, or gui_gpu::ERR_INVALID for an invalid state or short buffer.
+pub fn frame_plan(state: []mut i64, partial: i64, instance_capacity: i64,
+                  out: []mut i64) i64 {
+    if (gui_gpu::valid(state) == 0 || len(out) < self::PLAN_WORDS) {
+        return gui_gpu::ERR_INVALID;
+    }
+    let vw = gui_gpu::viewport_w(state);
+    let vh = gui_gpu::viewport_h(state);
+    let d = gui_gpu::damage(state);
+    let df = gui_gpu::damage_flags(state);
+    let has_clear = gui_gpu::has_clear(state) != 0;
+    let clear_rgba = gui_gpu::clear_color(state);
+    var mode = self::CLEAR_LOAD;
+    var flags = 0;
+    var use_partial = false;
+    if (partial != 0 && df == gui_gpu::DAMAGE_PARTIAL && d.w > 0 && d.h > 0) {
+        use_partial = true;
+    }
+    if (use_partial) {
+        flags = flags | self::FLAG_PARTIAL;
+        if (has_clear) {
+            let need = (gui_gpu::instance_count(state) + 1) * gui_gpu::INST_BYTES;
+            if (need <= instance_capacity) {
+                flags = flags | self::FLAG_CLEAR_QUAD;
+            } else {
+                // No room for the clear quad: fall back to a full redraw so
+                // the frame stays correct.
+                mode = self::CLEAR_FULL;
+                flags = 0;
+            }
+        }
+    } else if (has_clear) {
+        mode = self::CLEAR_FULL;
+    }
+    var i = 0;
+    while (i < self::PLAN_WORDS) {
+        out[i] = 0;
+        i = i + 1;
+    }
+    out[self::P_CLEAR_MODE] = mode;
+    out[self::P_FLAGS] = flags;
+    out[self::P_CLEAR_INDEX] = gui_gpu::instance_count(state);
+    out[self::P_CLEAR_X] = d.x;
+    out[self::P_CLEAR_Y] = d.y;
+    out[self::P_CLEAR_W] = d.w;
+    out[self::P_CLEAR_H] = d.h;
+    out[self::P_DAMAGE_X] = d.x;
+    out[self::P_DAMAGE_Y] = d.y;
+    out[self::P_DAMAGE_W] = d.w;
+    out[self::P_DAMAGE_H] = d.h;
+    out[self::P_CLEAR_RGBA] = clear_rgba;
+    out[self::P_VIEW_W] = vw;
+    out[self::P_VIEW_H] = vh;
+    return 0;
+}
+
+// Compute the logical-pixel scissor rectangle for batch idx. When plan_flags
+// has FLAG_PARTIAL the batch clip is intersected with the damage rectangle.
+// Returns 1 and writes x0,y0,x1,y1 to out[0..4] when non-empty; returns 0 when
+// the batch is empty or fully clipped away.
+pub fn batch_scissor(state: []mut i64, idx: i64, plan_flags: i64,
+                     damage_x: i64, damage_y: i64, damage_w: i64, damage_h: i64,
+                     out: []mut i64) i64 {
+    if (len(out) < 4 || gui_gpu::valid(state) == 0) { return 0; }
+    let count = gui_gpu::batch_word(state, idx, gui_gpu::B_INST_COUNT);
+    if (count <= 0) { return 0; }
+    var x0 = gui_gpu::batch_word(state, idx, gui_gpu::B_CLIP_X0);
+    var y0 = gui_gpu::batch_word(state, idx, gui_gpu::B_CLIP_Y0);
+    var x1 = gui_gpu::batch_word(state, idx, gui_gpu::B_CLIP_X1);
+    var y1 = gui_gpu::batch_word(state, idx, gui_gpu::B_CLIP_Y1);
+    if ((plan_flags & self::FLAG_PARTIAL) != 0) {
+        if (x0 < damage_x) { x0 = damage_x; }
+        if (y0 < damage_y) { y0 = damage_y; }
+        if (x1 > damage_x + damage_w) { x1 = damage_x + damage_w; }
+        if (y1 > damage_y + damage_h) { y1 = damage_y + damage_h; }
+    }
+    if (x1 <= x0 || y1 <= y0) { return 0; }
+    out[0] = x0;
+    out[1] = y0;
+    out[2] = x1;
+    out[3] = y1;
+    return 1;
+}

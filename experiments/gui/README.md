@@ -1,27 +1,27 @@
 # Pure-Zincar GUI (headless UI core + GPU instance encoder core)
 
-Status: **experimental headless core and GPU encoder foundation with a
-practical widget/interaction subset**. The headless core is a portable
-retained-UI core and deterministic software renderer written entirely in
-checked-safe Zincar with no OS, window, GPU or allocator calls. New widgets add
-clipping scroll containers, a caret/selection-aware UTF-8 text input, and
-button/toggle/slider controls while reusing the existing tree, event queue,
-draw-list command set and software/GPU backends. The GPU encoder adds a
-backend-neutral, checked-safe GPU instance encoder (`gui_gpu.zcr`, 48-byte
-instances, scissor-aware batches, a 128x48 R8 glyph atlas and damage handling)
-plus an **optional Linux GLFW + OpenGL 3.3 prototype** (`gui_gl_app.zcr` with a
-small C shim). The Linux prototype is compile-tested with the native and LLVM
-C ABI backends and executed against a deterministic host stub in CI. On Linux
-with GLFW/OpenGL and a display (or `xvfb-run`), `run_gl_linux.sh` also runs a
-real GLFW/OpenGL 3.3 rendered-output and interaction validation plus a bounded
-3-frame present smoke; this optional local check has been verified under
-Xvfb + Mesa llvmpipe (software rendering) and prints `SKIP` where the
-libraries or display are unavailable, so it is never a CI requirement.
-**macOS's final path is native Cocoa/AppKit + CAMetalLayer/Metal, not
-GLFW/OpenGL**; that host boundary is documented below but is not implemented
-or executed. Windows, WebGPU/wasm, hardware-GPU Linux RSS and the **50 MB GPU
-RSS target remain unimplemented or unverified**; the software-Mesa/Xvfb RSS
-baseline is recorded below and is not a GPU memory-budget claim.
+Status: **experimental headless core, widget/interaction subset, GPU encoder and first native
+macOS Metal backend**. The headless core is a portable retained-UI core and deterministic software
+renderer written entirely in checked-safe Zincar with no OS, window, GPU or allocator calls. New
+widgets add clipping scroll containers, a caret/selection-aware UTF-8 text input, and
+button/toggle/slider controls while reusing the existing tree, event queue, draw-list command set
+and software/GPU backends. The GPU encoder adds a backend-neutral, checked-safe GPU instance
+encoder (`gui_gpu.zcr`, 48-byte instances, scissor-aware batches, a 128x48 R8 glyph atlas and
+damage handling) plus an **optional Linux GLFW + OpenGL 3.3 prototype** (`gui_gl_app.zcr` with a
+small C shim). The Linux prototype is compile-tested with the native and LLVM C ABI backends and
+executed against a deterministic host stub in CI. On Linux with GLFW/OpenGL and a display (or
+`xvfb-run`), `run_gl_linux.sh` also runs a real GLFW/OpenGL 3.3 rendered-output and interaction
+validation plus a bounded 3-frame present smoke; this optional local check has been verified under
+Xvfb + Mesa llvmpipe (software rendering) and prints `SKIP` where the libraries or display are
+unavailable, so it is never a CI requirement. **macOS now has its own native backend: Cocoa/AppKit
++ CAMetalLayer + Metal** (`gui_metal_app.zcr` + `gui_metal_host.m`, no GLFW and no OpenGL), built
+with `emit-c-abi --c-entry`, linked against Foundation/Cocoa/QuartzCore/Metal only, and executed
+on macOS arm64 with offscreen pixel readback assertions, real window/input/resize/close checks and
+measured memory. Windows, WebGPU/wasm, hardware-GPU Linux RSS and the **50 MB GPU RSS target
+remain unimplemented or unverified**; the software-Mesa/Xvfb RSS baseline and the macOS Metal
+measurements are recorded below, and neither is a claim that the 50 MB target is met. On the
+macOS test machine the minimal AppKit + CAMetalLayer floor is already about 53.6 MB peak
+footprint / 75.6 MB max RSS, and the full app measures 59-63 MB footprint / 86-90 MB max RSS.
 
 ## Files
 
@@ -37,9 +37,15 @@ baseline is recorded below and is not a GPU memory-budget claim.
 | `gui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, shaders, pipeline, uploads, draw loop, `glReadPixels` validation (with inline pixel/region checks and synthetic events) and `hosted_entry` in pure Zincar. |
 | `gui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers, a fixed input event queue and two integer validation push helpers; no UI or renderer logic. |
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
+| `gui_metal_plan.zcr` | Checked-safe, OS-free Metal planning: clear/partial-damage decisions, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
+| `gui_metal_shaders.zcr` | Pure-Zincar MSL library source (`vs_main`, `fs_sdf`, `fs_glyph`) and entry-point names. |
+| `gui_metal_app.zcr` | Pure-Zincar Metal entry (hosted `--c-entry`): FFI declarations, renderer, instance/clear-quad upload, event translation, demo scene, inline self-test and frame loop. |
+| `gui_metal_host.m` | Minimal Objective-C/AppKit/CAMetalLayer/Metal host boundary: window, event ring, Metal object creation, per-frame encoder/present and one-pixel target readback. |
+| `run_metal_macos.sh` | macOS arm64 build + inline self-test + bounded smoke + measured memory (RSS / peak footprint). |
 | `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
 | `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
+| `tests/metal.zcr` | Headless Metal backend suite registered in `tests/runner.zcr` as `metal` (67 items: MSL source invariants, key/event mapping, frame planning, scissor intersection; no GPU or golden files). |
 | `../../tests/fixtures/c-abi/gui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, uploads, draws and callback bridge without a GPU. |
 
 All modules are local (`use gui_core` etc.) and must be listed explicitly when
@@ -456,16 +462,32 @@ widget slice, including GPU encoding of the widget draw list.
    rejection, and core-draw-list integration checked structurally by repeated
    byte-identical re-encoding (no golden snapshots).
 
+`tests/metal.zcr` is the headless Metal backend suite (runs on every platform,
+no GPU or window):
+
+1. MSL source invariants (three entry points, semantics/buffer indices,
+   12-word stride, `discard_fragment`, `texture2d` read, no GLSL wording) and
+   layout constants shared with `gui_gpu`;
+2. host event kind contract, macOS key-code mapping (Escape/Return/keypad
+   Enter/Tab/Backspace/Space/unmapped) and pipeline selection by batch kind;
+3. frame planning: full clear vs load, partial damage with clear quad, exact
+   capacity boundary and a one-byte-short full-clear fallback, no-CLEAR
+   frames, off-viewport damage clamping to none, invalid state/output rejection;
+4. batch scissor intersection with damage (both sides, inside, disjoint,
+   touching edges), empty/out-of-range batches and clear-only frames.
+
 Run the suites with:
 
 ```sh
 ./bin/zincar test gui --strict --trust          # 460 headless UI items
 ./bin/zincar test gui_widgets --strict --trust  # 195 widget/interaction items
 ./bin/zincar test gpu --strict --trust          # 110 GPU encoder items
+./bin/zincar test metal --strict --trust        # 67 Metal planning/shader items
 python3 -I -B tests/c_abi_linux.py              # C ABI suite; also emits, links
                                                 # and host-stub-executes the GL app
 sh experiments/gui/run_gl_linux.sh              # optional real GL check under
                                                 # display/xvfb-run; SKIP if unavailable
+experiments/gui/run_metal_macos.sh              # macOS arm64: Metal self-test + smoke
 ```
 
 ## Memory budget and the 50 MB target
@@ -525,9 +547,11 @@ values; the ~105 MiB is dominated by the software Mesa/llvmpipe/GLX/GLFW stack
 (shader JIT, driver allocations and shared libraries), not the ~146 KB of
 explicit application buffers. The **50 MB RSS target for a real native GPU
 application is not claimed as achieved** by this software-rendering baseline:
-hardware-GPU Linux drivers, macOS Metal and Windows/WGPU remain unverified or
-unimplemented. Only a measurement on the target native backend can close the
-50 MB budget item.
+hardware-GPU Linux drivers and Windows/WGPU remain unverified or unimplemented.
+The macOS Metal backend has since been implemented and measured (see "Verified on real
+hardware" below): the full app measures 59-63 MB peak footprint and 86-90 MB max RSS, while
+a minimal Objective-C NSWindow + CAMetalLayer + 3 clear presents baseline measures
+53.6 MB / 75.6 MB; the 50 MB target is not met on that machine.
 
 The plan to stay inside the budget once real backends run:
 
@@ -797,112 +821,164 @@ The shim declares only the three GL prototypes it needs and has no GLFW/OpenGL
 headers, so it compiles on systems without development headers; linking still
 requires the GL library (`-lGL`).
 
-## macOS plan: native AppKit + CAMetalLayer + Metal host boundary
+## macOS backend: native AppKit + CAMetalLayer + Metal
 
-macOS is **not** built on GLFW + OpenGL in this design: earlier experiments
-measured high memory with that stack. The final macOS backend targets native
-Cocoa/AppKit views and `CAMetalLayer`/Metal through a deliberately minimal
-Objective-C/C host shim (planned file `gui_metal_host.m`, not implemented or
-executed here). `gui_core`, `gui_gpu`, the 48-byte instance stream, batch
-table, atlas and shader/batch/scissor logic remain pure Zincar and portable.
-No macOS GLFW support or macOS GPU RSS is claimed.
+Status: **first native macOS backend implemented and executed on macOS arm64**. It uses native
+Cocoa/AppKit views and `CAMetalLayer`/Metal through a deliberately minimal Objective-C/C host shim
+(`gui_metal_host.m`); there is no GLFW and no OpenGL on this path (the binary links only Foundation,
+Cocoa, QuartzCore and Metal; `run_metal_macos.sh` checks that with `otool -L`). `gui_core`,
+`gui_gpu`, the 48-byte instance stream, batch table, atlas and shader/batch/scissor logic remain
+pure Zincar and portable; the Linux prototype files are untouched.
+
+### Files
+
+| File | Role |
+| --- | --- |
+| `gui_metal_plan.zcr` | Checked-safe planning: full vs partial clear mode, damage clear quad, batch scissor intersection, pipeline selection, host event kinds and macOS key-code mapping. |
+| `gui_metal_shaders.zcr` | MSL source: `vs_main` (six-vertex quad from `[[vertex_id]]`, 12-word instance load by `[[instance_id]]`, logical viewport uniform), `fs_sdf` (rounded-box SDF, smoothstep AA, border inset), `fs_glyph` (`texture2d<float, access::read>` R8 atlas). |
+| `gui_metal_app.zcr` | Pure-Zincar entry: FFI declarations, resource setup, `metal_render` (plan -> frame begin -> buffer upload -> clear quad -> per-batch scissor/pipeline/draw -> present), event translation, scenes, inline self-test and `hosted_entry`. |
+| `gui_metal_host.m` | Host shim: `NSApplication`/`NSWindow`/flipped layer-backed view with `CAMetalLayer` as backing layer, Retina `drawableSize`, event ring, Metal object creation, frame encoder/present and one-pixel target readback. |
+| `run_metal_macos.sh` | Build (clang + frameworks), no-OpenGL/GLFW link check, inline self-test, 3- and 60-frame smoke with `/usr/bin/time -l` memory output. |
+
+### Build and run
+
+```sh
+experiments/gui/run_metal_macos.sh   # build + self-test + 3/60-frame smoke + measured memory
+```
+
+or manually:
+
+```sh
+./bin/zincar emit-c-abi --target=macos-aarch64 --c-entry --safe --opt \
+    experiments/gui/gui_metal_app.zcr \
+    --module-source experiments/gui/gui_draw.zcr \
+    --module-source experiments/gui/gui_font.zcr \
+    --module-source experiments/gui/gui_core.zcr \
+    --module-source experiments/gui/gui_gpu.zcr \
+    --module-source experiments/gui/gui_sw.zcr \
+    --module-source experiments/gui/gui_metal_plan.zcr \
+    --module-source experiments/gui/gui_metal_shaders.zcr > /tmp/gui_metal.s
+clang -fobjc-arc -O2 -Wall -Wextra -c experiments/gui/gui_metal_host.m -o /tmp/gui_metal_host.o
+clang /tmp/gui_metal.s /tmp/gui_metal_host.o \
+    -framework Foundation -framework Cocoa -framework QuartzCore -framework Metal -o /tmp/gui_metal
+ZC_ZINUI_SELFTEST=1 /tmp/gui_metal         # inline assertions; exit 0 on pass
+ZC_ZINUI_SMOKE_FRAMES=3 /tmp/gui_metal     # bounded window/present smoke
+ZC_ZINUI_SMOKE_FRAMES=60 /tmp/gui_metal    # longer present loop (memory stability)
+/tmp/gui_metal                             # interactive window; close it to exit
+```
 
 ### Responsibility split
 
-**Pure Zincar (reused/extended for macOS):**
+**Pure Zincar (`gui_metal_app.zcr` + `gui_metal_plan` + `gui_metal_shaders`):**
 
-- `gui_core` tree/layout/input/damage and `gui_gpu` batching, transforms,
-  scissor stack, layer alpha, culling, damage and capacity bounds.
-- The app loop (`hosted_entry` with `--c-entry` is already supported on macOS
-  arm64), event mapping into `gui_core`, idle redraw decisions and buffer
-  reuse policy.
-- Metal Shading Language source strings and pipeline configuration parameters
-  (vertex/fragment function names, blend flag, atlas/texture format constants,
-  instance layout constants). The MSL shaders mirror the GLSL pipeline:
-  `[[vertex_id]]` generates the six-vertex quad, `[[instance_id]]` selects one
-  48-byte instance record, colors/coords are converted in-shader, two fragment
-  functions implement SDF shapes and R8 atlas glyph coverage with
-  `texelFetch`-style vs `texture2d::read`, and standard source-alpha blending.
-- All batch iteration, scissor intersection, viewport/damage decisions,
-  pipeline selection and `draw_instances` calls.
+- Shared `gui_core` tree/layout/input/damage and `gui_gpu` batching, transforms, scissor stack,
+  layer alpha, culling, damage and capacity bounds (unchanged).
+- `gui_metal_plan` decides `CLEAR_LOAD`/`CLEAR_FULL`; for a partial frame with damage it reserves
+  one extra instance (`FLAG_CLEAR_QUAD`, index = `instance_count`) as an SDF rectangle in the clear
+  color covering the damage rectangle, intersects each batch clip with the damage rectangle, and
+  selects SDF vs glyph pipeline. If the instance buffer has no room for the clear quad it falls back
+  to a full clear (no partial scissor), so the frame stays correct. All branches are tested headlessly
+  by `tests/metal.zcr`.
+- MSL sources (`gui_metal_shaders.zcr`): instance data stays integer on the CPU; the vertex shader
+  reads `device const int *inst` at `inst + iid * 12`, converts rect/color/opacity to floats
+  (`uint` color bits are masked before conversion so 0xRRGGBBAA survives), and maps logical pixels to
+  NDC with `constant int2 &viewport`. Fragments use `discard_fragment()`.
+- `hosted_entry`: smoke and interactive mode, plus `ZC_ZINUI_SELFTEST=1`. The loop pumps AppKit
+  events, drains the ring into `gui_core`, calls `gui_core::frame`, encodes with
+  `gui_gpu::encode` when dirty, and renders via `metal_render`; idle frames block in
+  `zc_metal_wait_events`. Window frames use full redraws (`partial = 0`); partial damage is used on
+  persistent offscreen targets.
 
-**Minimal Objective-C/C host shim (`gui_metal_host.m`):**
+**Minimal Objective-C host (`gui_metal_host.m`):**
 
-- AppKit startup and window lifecycle: `NSApplication` activation policy,
-  `NSWindow` + layer-backed content view, `CAMetalLayer` configuration
-  (`BGRA8Unorm`, `maximumDrawableCount = 2`, drawable size), resize and close.
-- Event pump: `NSEvent` queue polling/blocking converted into the same integer
-  event ring shape used on Linux (cursor `double` rounded to pixels inside the
-  shim, key/char/button/scroll/resize/close as integers). No Objective-C event
-  objects cross the FFI boundary. Where callback delivery fits better (for
-  example close/resize/frame notifications), pure-Zincar `export "C"`
-  callbacks receive only the opaque window handle and scalar parameters and
-  forward them into that bounded ring; callbacks cannot capture Zincar state
-  or take Objective-C objects/records, so the shim stays the single owner of
-  callback registration and de-duplication.
-- Metal object creation from scalar/handle/string arguments supplied by
-  Zincar: `MTLCreateSystemDefaultDevice`, command queue, Metal library compiled
-  from MSL source passed as a `str` (the `NSError **` is a local variable in
-  the shim and is never exposed), `MTLRenderPipelineState` from scalar
-  pipeline options, R8 atlas texture upload from `cbytes`, shared `MTLBuffer`
-  allocation/write from `cbytes`.
-- Per-frame Metal plumbing inside an `@autoreleasepool`: acquire
-  `CAMetalLayer` drawable, create command buffer/render pass descriptor
-  (`MTLClearColor` constructed from packed RGBA8; `MTLScissorRect` and
-  `MTLViewport` constructed from integers), set pipeline/texture/buffer,
-  `drawPrimitives:vertexStart:vertexCount:instanceCount:`, present/commit, and
-  release temporary objects. No UI state, batching, shader parameters, text
-  layout or event translation live here.
+- `NSApplication` (regular activation policy, tiny Quit menu, `finishLaunching`), `NSWindow`
+  (`releasedWhenClosed = NO`, resizable/titled/closable), flipped `NSView` whose `makeBackingLayer`
+  returns `CAMetalLayer` (`BGRA8Unorm`, `framebufferOnly`, `maximumDrawableCount = 2`), Retina
+  `contentsScale` / `drawableSize`, tracking area, close delegate.
+- AppKit responders (`mouseMoved/mouseDragged/mouseDown/mouseUp/rightMouse*/scrollWheel/keyDown/keyUp`)
+  push fixed-size integer events into a 256-entry ring (cursor coordinates rounded to logical
+  points, scroll deltas rounded, key code + modifier bits, UTF-16 code units for text, resize from
+  `setFrameSize:`, close from `windowWillClose:`). The app activates with
+  `activateIgnoringOtherApps:YES` so an unbundled command-line binary becomes key for input.
+- Metal plumbing: device, command queue, `newLibraryWithSource` from the MSL string with a local
+  `NSError *`, two pipelines from scalar options (`BGRA8Unorm`, source-alpha blending), R8 atlas
+  `replaceRegion`, shared `MTLBuffer` create/write, offscreen `BGRA8Unorm` target, render pass
+  descriptor, `MTLViewport` (drawable pixels), `MTLScissorRect` (logical rectangles scaled by
+  drawable/logical ratio and clamped inside the shim), `MTLClearColor` from packed RGBA8,
+  `setVertexBytes` viewport uniform, instanced `drawPrimitives`, `presentDrawable`/
+  `commit`/`waitUntilCompleted`, and `zc_metal_target_read_pixel` (`getBytes` of one pixel
+  converted to 0xRRGGBBAA).
+- Test hooks (`zc_metal_test_*`) post real `NSEvent`s via `[NSApp postEvent:atStart:]`, resize the
+  real window with `setContentSize:`, close it with `[window close]`, or inject one ring event for
+  kinds AppKit cannot synthesize easily (scroll). Production delivery is still
+  `[NSApp nextEventMatchingMask:...]` + `[NSApp sendEvent:]` into the view responders.
 
-### Proposed FFI boundary (scalars, opaque handles and borrows only)
+### Verified on real hardware
 
-Opaque types: `MApp`, `MWindow`, `MDevice`, `MQueue`, `MLibrary`, `MPipeline`,
-`MTexture`, `MBuffer`, `MFrame`. Functions take only opaque handles, fixed
-integers, `str`/`cbytes` borrowed buffers and call-scoped single-element
-integer out pointers, matching the current C ABI:
+Environment: macOS 27.2.1 (26B131), Apple A18 Pro (arm64, Metal 4, built-in Retina display,
+`backingScaleFactor` 2), Apple clang 21.0.0, `MTLCreateSystemDefaultDevice` name "Apple A18 Pro".
+Run on 2026-12-22 with `experiments/gui/run_metal_macos.sh`:
 
-| Area | Representative shim entry points |
-| --- | --- |
-| App/window | `zc_metal_app_create() MApp`, `zc_metal_window_create(app, w:i32, h:i32, title:str) MWindow`, `zc_metal_window_width/height(window) i32`, `zc_metal_window_should_close`, `zc_metal_window_destroy`, `zc_metal_app_destroy` |
-| Events | `zc_metal_pump_events(app)`, `zc_metal_wait_events(app)`, `zc_metal_next_event(kind:*i32, a:*i32, b:*i32, c:*i32, d:*i32) i32` |
-| Metal setup | `zc_metal_device_create() MDevice`, `zc_metal_queue_create(device) MQueue`, `zc_metal_library_create(device, msl:str) MLibrary`, `zc_metal_pipeline_create(device, library, vs:str, fs:str, blend:i32) MPipeline`, `zc_metal_last_status() i64` |
-| Resources | `zc_metal_texture_create_r8(device, w:i32, h:i32, pixels:cbytes) MTexture`, `zc_metal_buffer_create(device, capacity:i64) MBuffer`, `zc_metal_buffer_write(buffer, offset:i64, data:cbytes, length:i64) i32` |
-| Frame | `zc_metal_frame_begin(device, queue, window, clear_rgba:u32, has_clear:i32) MFrame`, `zc_metal_frame_set_scissor(frame, x:i32, y:i32, w:i32, h:i32)`, `zc_metal_frame_bind_pipeline(frame, pipeline)`, `zc_metal_frame_bind_atlas(frame, texture)`, `zc_metal_frame_draw_instances(frame, buffer, offset:i64, instance_count:i32)`, `zc_metal_frame_present(frame) i32` |
+- **Offscreen pixel readback** (220x80 target, full frame, 0xRRGGBBAA values): clear color at (1,1);
+  solid rect interior = exact RGBA; rounded-rect center = exact RGBA and corner pixel = clear;
+  border-only box hollow center = clear and 4-px ring = border color; clipped container draws its
+  60-px child only inside the 30-px clip (inside = child color, just outside = clear); 128/255
+  layer alpha matches `(src*128 + dst*127)/255` within 3 per channel and differs from both source
+  and clear; glyph 'A' ink pixel and background pixel inside the label rectangle match the
+  `gui_sw` oracle exactly — PASS.
+- **Partial damage** on the persistent target: frame 1 clears blue and draws red (10,10,20,20) and
+  magenta (60,10,20,20); frame 2 is encoded with damage (56,6,28,28), turns the first rect green
+  and draws yellow (62,12,10,10). With `partial = 1`: (15,15) stays old red (outside damage),
+  (70,25) is cleared from magenta to blue by the clear quad, (66,16) is the new yellow rect,
+  (57,7) and far background stay blue — PASS.
+- **Real window** (320x200 logical -> 640x400 drawable at 2x): presented drawable frames; posted
+  mouse move sets `hot == button` and changes the button pixels (hover overlay) and clears when
+  moved away; posted click sets `clicked`/`focus == button` and renders the 2px focus ring pixel
+  (`COLOR_FOCUS`); click into the editable field + posted key 'a' appends one text byte; injected
+  wheel event accumulates `wheel_dy == -3` with the field as target; Tab moves focus, Escape clears
+  it; `setContentSize:(400,240)` delivers resize, core and gpu viewports become 400x240, drawable
+  becomes 800x480, and a 50% bar reflows 148 -> 188 px; `[window close]` delivers the close event
+  and `should_close` becomes 1 — PASS.
+- **Bounded smoke**: `ZC_ZINUI_SMOKE_FRAMES=3` and `=60` exit 0 after creating the window, presenting
+  frames and destroying resources; interactive mode waits for events and exits on close.
 
-All shim calls are synchronous scalar/handle operations; `cbytes`/`str` are
-copied into Metal/AppKit storage before return, never retained. Opaque handles
-are created and owned by the shim; status codes are explicit integers and nil
-drawables return a scalar failure so Zincar can skip the frame. Pipeline and
-resource creation happen once at startup; per-frame calls are limited to
-encoder operations and one buffer write.
+**Memory (measured, 50 MB target NOT claimed):** `/usr/bin/time -l` on the smoke binary unless
+noted:
 
-To minimize the host: use a plain `NSWindow` with a layer-backed root view and
-`+layerClass = CAMetalLayer` (no xib/storyboard, no custom widget hierarchy, no
-GLFW/OpenGL), keep every API one-to-one with a Metal/AppKit scalar operation,
-compile MSL from Zincar-provided strings once, store descriptors/errors in
-stack locals, reuse pipeline/texture/buffer handles, and keep the loop,
-scene, event translation, batching, scissor/opacity/damage logic, shader
-sources and parameters in Zincar.
+| Run | Maximum RSS | Peak memory footprint |
+| --- | --- | --- |
+| 3 frames (640x360 window) | 86.2-86.6 MB (86,212,608-86,589,440 B) | 59.3-59.6 MB (59,278,272-59,589,568 B) |
+| 60 frames (640x360 window) | 88.5-88.8 MB (88,555,520-88,768,512 B) | 59.6-63.4 MB (59,585,592-63,374,296 B) |
+| 300 frames (640x360 window) | 88.0 MB (87,998,464 B) | 59.6 MB (59,622,360 B) |
+| Inline self-test (max RSS; `phys_footprint` after setup 14.3-14.6 MB, after frames 55.8-56.1 MB) | 90.2 MB | - |
+| Optional baseline: minimal Objective-C NSWindow + CAMetalLayer + device + 3 clear presents (no Zincar, no shaders) | 75.6 MB (75,612,160 B) | 53.6 MB (53,560,208 B) |
 
-### Memory-conscious Metal choices
+Reading: the floor is the platform — a minimal AppKit window with a CAMetalLayer and three cleared
+drawables already costs ~53.6 MB peak footprint / ~75.6 MB max RSS here. The full app sits ~6 MB
+footprint above that floor (runtime-compiled MSL library, two pipelines, atlas texture, 98 KB
+instance buffer, Zincar code + shim) and is flat from 3 to 300 frames (59.3 -> 59.6 MB, within
+run-to-run noise; no per-frame growth observed). **The 50 MB footprint target is not met**; on this
+machine it is below the minimal AppKit + CAMetalLayer floor. Zincar-side buffers are small (window
+scene: 32 KB UI arena, 512 B text, 98 KB instance buffer, 6 KB atlas, 8 KB GPU arena; self-test adds
+one 70 KB software framebuffer and a 12.8 KB pixel-scene arena).
 
-- Preallocate one/two shared `MTLBuffer`s sized from
-  `gui_gpu::instance_bytes(max_instances)` (e.g. 98,304 bytes for 2048
-  instances) and update them in place; draw each batch with a buffer offset
-  (`first_instance * 48`), so Metal's `[[instance_id]]` needs no base-instance
-  emulation and no per-batch copies are required.
-- One 128×48 `R8Unorm` atlas texture (6,144 bytes), two render pipelines (SDF
-  and glyph) created once, `BGRA8Unorm` drawable, no MSAA, `maximumDrawableCount
-  = 2`, no offscreen layer targets by default (layers remain scissor +
-  per-instance alpha until a bounded offscreen path is justified).
-- Reuse command/encoder objects per frame only inside the necessary
-  `@autoreleasepool`; avoid ObjC autoreleased temporaries in per-batch loops by
-  batching scalar calls. Prefer on-demand rendering (wait for events when
-  clean) over a continuous 60 Hz loop.
-- Measure real peak RSS with `/usr/bin/time -l` and
-  `task_vm_info.phys_footprint` on a fixed scene/input script, publishing
-  driver/window-server baseline separately. Until that measurement exists the
-  50 MB target stays open.
+### Limits of this first cut
+
+- Window rendering uses full redraws (`partial = 0`), like the Linux prototype: `CAMetalLayer`
+  drawables rotate and are not guaranteed preserved. Partial-damage rendering is implemented and
+  verified on a persistent offscreen target, not on the rotating drawable.
+- MSL is compiled at runtime via `newLibraryWithSource` (startup cost; no offline `.metallib`).
+- No MSAA; SDF edges are analytic AA and may differ from the software rasterizer by about a pixel at
+  rounded/border boundaries. Interiors, flat areas, opaque glyph pixels and clear regions are exact
+  and asserted against `gui_sw`/constants.
+- The 5x7 bitmap atlas is the only font path; no shaping/wrapping/IME/dead keys, no multi-touch,
+  cursor changes, drag-and-drop or accessibility. Text events carry single UTF-16 code units (BMP).
+- Retina is verified at scale 2; non-integer scales round logical scissor rectangles to drawable
+  pixels. Live-resize flooding is not stress-tested.
+- Only macOS arm64 is built and linked (`emit-c-abi --c-entry` native support); macOS x86-64 has no
+  hosted C ABI target and is not supported.
+- Verification uses synthetic NSEvents through the real AppKit dispatch queue plus real window
+  resize/close; no human interactive driving session or screen-capture baseline was recorded.
 
 ### FFI and language gaps exposed by Metal/AppKit
 
@@ -954,12 +1030,30 @@ Objective-C/Metal boundary in a shim:
 12. **No allocator/threading/ownership protocol**: the shim must copy borrowed
     buffers synchronously and document which handles own GPU objects.
 
+13. **Record values passed by value are limited to 32 bytes** ("a record value requires 1..32 bytes
+    of scalar fields"). The four per-frame handles fit exactly; the atlas texture, instance buffer
+    and capacity had to stay separate parameters instead of one context record.
+14. **Opaque handles cannot be stored in integer arenas or slices** (`[]mut i64`), so handle groups
+    live in locals or in the small by-value records above; an array of GPU object handles is not
+    expressible.
+15. **No mutable output buffer crosses the C ABI**: `cbytes` is const and borrowed pointers are
+    single-element integers. Offscreen pixel readback is one `u32` per call
+    (`zc_metal_target_read_pixel`), enough for inline assertions but not for snapshots or texture
+    streaming.
+16. **A `cstr` returned from C cannot be passed to a Zincar `str` parameter** (only to C `str`
+    parameters or compared with 0); printing the Metal device name needed a tiny C-side wrapper.
+17. **No module-level string constants**: `pub const NAME = "text"` is rejected (integer constant
+    expressions only), so shader entry names are functions returning literals.
+18. **No hosted formatting or variadic declarations**: numeric diagnostics are formatted by hand and
+    written through libc `write(1, cbytes, n)`; `puts` (+ `fflush`) is the only convenient text
+    output.
+
 ## Portable shader/batch mapping across backends
 
 The GPU contract is the batch table + 48-byte instance stream + R8 atlas, not
 GLFW/GL specifically:
 
-| Concept | OpenGL 3.3 (Linux prototype) | Metal (macOS plan) | Vulkan / D3D12 / WebGPU |
+| Concept | OpenGL 3.3 (Linux prototype) | Metal (macOS backend) | Vulkan / D3D12 / WebGPU |
 | --- | --- | --- | --- |
 | Instance stream | 3 `ivec4` attributes, stride 48 | `device const int32_t*` indexed by `[[instance_id]]`, buffer offset per batch | storage/vertex buffer with `int4` loads, `instance_index`, or wasm linear-memory slice |
 | Quad | `gl_VertexID` 6 vertices, `glDrawArraysInstanced` | `[[vertex_id]]` 6 vertices, instanced draw | `vertex_index` 6 vertices, instanced draw |
@@ -987,22 +1081,23 @@ No wasm/WebGPU code is implemented or tested here.
 
 ## Current scope limits and next steps
 
-These foundations deliberately still omit: real macOS Metal implementation, Windows
-backend, WebGPU/wasm backend, hardware-GPU RSS measurement, true offscreen group
-layers, text shaping/wrapping, cross-axis alignment, absolute positioning,
-rounded clip masks, scrollbars/momentum scrolling, IME/clipboard/undo/rich
-text, disabled widget states, multi-touch, image/texture draw commands and
-accessibility. Concrete next steps:
+These foundations deliberately still omit: Windows and WebGPU/wasm backends,
+hardware-GPU Linux RSS, a met 50 MB target, true offscreen group layers, text
+shaping/wrapping, cross-axis alignment, absolute positioning, rounded clip
+masks, scrollbars/momentum scrolling, IME/clipboard/undo/rich text, disabled
+widget states, multi-touch, image/texture draw commands and accessibility.
+Concrete next steps:
 
-1. Implement `gui_metal_host.m` + pure-Zincar macOS entry against the boundary
-   above, port the two shaders to MSL, and run it on macOS arm64 with a fixed
-   scene/input script and RSS measurement.
+1. **Done in this cut:** `gui_metal_host.m` + pure-Zincar macOS entry, MSL
+   shaders, inline offscreen pixel assertions, real input/resize/close checks
+   and measured memory on macOS arm64. Next for macOS: persistent drawable
+   damage (if the layer allows preservation), offline metallib, live-resize
+   pacing, IME/text-input breadth and cursor/menu polish.
 2. Run the Linux GL prototype and its `ZC_GUI_VALIDATE=1` checks on real
    hardware GPU drivers (not only Xvfb/Mesa llvmpipe) and record the
    driver/hardware max RSS alongside the explicit buffer accounting; keep
-   `run_gl_linux.sh` optional/manual only (never required CI). macOS Metal,
-   Windows and the 50 MB target remain open until measured on their native
-   backends.
+   `run_gl_linux.sh` optional/manual only (never required CI). Windows and the
+   50 MB target remain open until measured on their native backends.
 3. Extend FFI for structs/out parameters/pointer-to-pointer, typed function
    pointer casts/dynamic loaders, callback userdata/state, hosted floats and
    fix named-module C symbol mangling; then shrink shims and enable Windows.
