@@ -49,3 +49,20 @@ string addresses and signed division with invalid-divisor traps. Large
 internal allocation ranges are dynamically mapped per activation, with
 cleanup before every return, rather than depending on the OS's actual stack
 limit. Smaller allocations and scalar locals retain the stack path.
+
+## Shared x86-64 Windows scalar emission
+
+ZCRW selects the same private x86-64 scalar ABI and existing parser with
+a checked Windows workspace and PE-specific process entry. ZCRM selects
+the same layout and emits an auditable offset map. The source-written PE
+image adapter wraps raw output; the portable Windows seed bundles that
+adapter rather than requiring a second frozen executable. Native scalar
+fixed points and the production source bridge are distinct milestones.
+
+ZCRX is the Windows production transport; it adds the audit-listed native
+file/argument/memory adapter needed by the shared source conversion tools
+and live compiler. Windows uses activation-owned mappings for large
+explicit allocations and a stack probe for remaining frame storage.
+The smaller scalar transport is unchanged. The native Windows
+production replay compares three compiler generations and an assembler
+rebuild and independently generated Linux-cross PE bytes.

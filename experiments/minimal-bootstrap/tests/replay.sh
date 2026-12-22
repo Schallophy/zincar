@@ -60,6 +60,7 @@ replay() (
     native ./compile3 < self-set > compile4
     cmp compile2 compile3; cmp compile3 compile4
     sh "$root/tests/pe_image0.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/pe-image"
+    sh "$root/tests/windows_cross.sh" "$(pwd)/compile2" "$(pwd)/compile3" "$(pwd)/pe-image/writer1" "$(pwd)/win-cross"
     frame "$support" "$c1/asm_input.zcr" "$c1/compile1.zcr" "$c1/source_driver.zcr" > driver-set
     native ./compile2 < driver-set > self-driver
     chmod 755 self-driver
@@ -86,17 +87,17 @@ replay() (
     cmp compiler-a64.raw compiler-a64-rebuilt.raw
     # Rebuild the literal native seed from its restricted portable source.
     seed="$root/bootstrap/stages/seed0"
-    frame_target A "$seed/seed0.zcr" "$seed/main.zcr" > seed-set
+    frame_target A "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$seed/main.zcr" > seed-set
     native ./compile1 < seed-set > seed0.raw
     native ./compile2 < seed-set > seed0-rebuilt.raw
     cmp seed0.raw seed0-rebuilt.raw
     native ./compile3 < seed-set > seed0-rebuilt.raw
     cmp seed0.raw seed0-rebuilt.raw
-    check seed0.raw 71808738931ef5c29e48cb421ded77a9586ef18e7c658c4d952cef27d8d7162a
+    check seed0.raw ec179683e6bc30fa8948972d4fc21f9b79196e90dbd45bd99a3b768ae8af1e36
     # Both native hex decoders accept the literal seed bytes.
     native ./hex0 "$seed/arm64-darwin.hex1" seed0-from-hex.raw
     cmp seed0.raw seed0-from-hex.raw
-    frame_target D "$seed/seed0.zcr" "$seed/main.zcr" > seed-map-set
+    frame_target D "$seed/backend_a64.zcr" "$seed/seed0.zcr" "$seed/main.zcr" > seed-map-set
     native ./compile3 < seed-map-set > seed0-map.tsv
     awk '/^# region / && $3 != 0 { print $3 "\t" $4 }' "$seed/arm64-darwin.hex1" > seed0-comment-map.tsv
     cmp seed0-map.tsv seed0-comment-map.tsv
@@ -117,6 +118,7 @@ replay() (
     chmod 755 valid
     rc=0; native ./valid || rc=$?; test "$rc" -eq 42
     bash "$root/tests/production.sh" "$(pwd)/self-driver" "$production" "$(pwd)/production"
+    sh "$root/tests/windows_production_cross.sh" "$(pwd)/production/main/main" "$(pwd)/production/main/as" "$production" "$(pwd)/win-production"
 )
 replay first
 replay second
@@ -127,8 +129,18 @@ if [ -n "${ZINCAR_BOOTSTRAP_A64_OUTPUT:-}" ]; then
     mkdir -p "$ZINCAR_BOOTSTRAP_A64_OUTPUT"
     cp "$work/first/literal.raw" "$work/first/scalar.raw" "$work/first/control.raw" "$work/first/runtime.raw" "$work/first/primitives.raw" "$work/first/large_frame.raw" "$work/first/compiler-a64.raw" "$ZINCAR_BOOTSTRAP_A64_OUTPUT/"
 fi
+for file in "$work/first/win-cross/"*; do
+    cmp "$file" "$work/second/win-cross/${file##*/}"
+done
+for file in "$work/first/win-production/"*; do
+    cmp "$file" "$work/second/win-production/${file##*/}"
+done
 if [ -n "${ZINCAR_BOOTSTRAP_WIN_OUTPUT:-}" ]; then
     mkdir -p "$ZINCAR_BOOTSTRAP_WIN_OUTPUT"
     cp "$work/first/pe-image/small.exe" "$work/first/pe-image/large.exe" "$ZINCAR_BOOTSTRAP_WIN_OUTPUT/"
+    mkdir -p "$ZINCAR_BOOTSTRAP_WIN_OUTPUT/shared"
+    cp "$work/first/win-cross/"*.exe "$work/first/win-cross/"*.raw "$work/first/win-cross/"*.frame "$ZINCAR_BOOTSTRAP_WIN_OUTPUT/shared/"
+    mkdir -p "$ZINCAR_BOOTSTRAP_WIN_OUTPUT/shared/production"
+    cp "$work/first/win-production/"*.exe "$work/first/win-production/"*.cas "$ZINCAR_BOOTSTRAP_WIN_OUTPUT/shared/production/"
 fi
 echo 'PASS: two independent cold replays, no historical source anchors'
