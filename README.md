@@ -83,7 +83,29 @@ your host. The Windows implementation has its own
 
 ## Verify or recover the toolchain
 
-Run `python3 tools/bootstrap.py --cold` on Linux/macOS or
+The new native source-only bootstrap entry is available for verification
+on Linux x86-64 and both native Mac architectures:
+
+```sh
+sh tools/bootstrap.sh --cold
+```
+
+On Windows x64:
+
+```powershell
+pwsh -File tools/bootstrap.ps1 -Cold
+```
+
+It stages only UTF-8 source inputs, decodes the restricted seed from the
+auditable hex root, and verifies compiler and assembler rebuilds without
+Python or preinstalled Zincar. Use `--audit` (Windows: `-Audit`) for the
+two-independent-root audit, or `--toolchain NEW_DIRECTORY` (Windows:
+`-Toolchain NEW_DIRECTORY`) to export the verified compiler/assembler pair.
+Add `--verbose` (Windows: `-VerboseOutput`) for detailed output. The
+experimental native entry does not yet install the multi-command CLI or JIT.
+
+The existing historical-anchor verification remains available during
+migration. Run `python3 tools/bootstrap.py --cold` on Linux/macOS or
 `python tools/bootstrap.py --cold` on Windows. This starts with only
 sources, verifies the frozen chain and discards the temporary outputs.
 It shows progress and total elapsed time; add `--verbose` for anchor timings,

@@ -1,0 +1,90 @@
+param([switch]$Cold, [switch]$Audit, [string]$Toolchain = '', [switch]$VerboseOutput)
+$ErrorActionPreference = 'Stop'
+if (-not $IsWindows -or
+    [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
+    [System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
+    throw 'This host does not have a native source bootstrap.'
+}
+if (([int]$Cold.IsPresent + [int]$Audit.IsPresent + [int]($Toolchain -ne '')) -gt 1) {
+    throw 'Choose one of -Cold, -Audit or -Toolchain NEW_DIRECTORY.'
+}
+$dest = if ($Toolchain -ne '') { [IO.Path]::GetFullPath($Toolchain) } else { '' }
+if ($dest -ne '' -and (Test-Path -LiteralPath $dest)) { throw 'Output already exists.' }
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$work = Join-Path ([IO.Path]::GetTempPath()) ('zincar-cold-' + [Guid]::NewGuid().ToString('N'))
+$staged = Join-Path $work 'source'
+[void][IO.Directory]::CreateDirectory($staged)
+$clock = [Diagnostics.Stopwatch]::StartNew()
+$utf8 = [Text.UTF8Encoding]::new($false, $true)
+function Copy-TextTree([string]$Relative, [string[]]$Extensions) {
+    $dir = Join-Path $root $Relative
+    $item = Get-Item -LiteralPath $dir -Force
+    if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected a source directory: $Relative"
+    }
+    $count = 0
+    $items = Get-ChildItem -LiteralPath $dir -Recurse -Force
+    foreach ($file in $items) {
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "Source trees must not contain redirected entries: $($file.FullName)"
+        }
+        if ($file.PSIsContainer -or $file.Extension -notin $Extensions) { continue }
+        $rel = [IO.Path]::GetRelativePath($root, $file.FullName)
+        $bytes = [IO.File]::ReadAllBytes($file.FullName)
+        if ([Array]::IndexOf($bytes, [byte]0) -ge 0) { throw "Expected UTF-8 text: $rel" }
+        try { [void]$utf8.GetString($bytes) }
+        catch { throw "Expected UTF-8 text: $rel" }
+        $target = Join-Path $staged $rel
+        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
+        [IO.File]::WriteAllBytes($target, $bytes)
+        $count++
+    }
+    $count
+}
+try {
+    Write-Output 'Zincar native bootstrap (windows-x86_64)'
+    Write-Output '  Checking and staging text sources...'
+    $exp = Get-Item -LiteralPath (Join-Path $root 'experiments') -Force
+    if (-not $exp.PSIsContainer -or ($exp.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw 'Expected a normal experiments directory.'
+    }
+    $count = 0
+    foreach ($dir in @('compiler','lib','rt','examples')) {
+        $count += Copy-TextTree $dir @('.zcr','.modules')
+    }
+    $count += Copy-TextTree 'experiments/minimal-bootstrap' @('.zcr','.modules','.hex','.hex0','.hex1','.s','.as1','.sh','.ps1','.md')
+    foreach ($manifest in Get-ChildItem -LiteralPath $staged -Recurse -Filter '*.modules' -File) {
+        foreach ($line in [IO.File]::ReadAllLines($manifest.FullName)) {
+            $module = $line.Trim()
+            if ($module -eq '') { continue }
+            if ($module -match '^/|(^|/)\.\.(/|$)|[:\\]' -or -not $module.EndsWith('.zcr') -or
+                -not (Test-Path -LiteralPath (Join-Path $staged $module) -PathType Leaf)) {
+                throw "Module not in staged sources: $module"
+            }
+        }
+    }
+    Write-Output "  Staged $count text inputs; no cached tools."
+    $native = Join-Path $staged 'experiments/minimal-bootstrap'
+    $log = Join-Path $work 'build.log'
+    try {
+        if ($Audit) {
+            Write-Output '  Replaying two independent cold roots...'
+            & (Join-Path $native 'tests/replay_seed0_windows_x64.ps1') *> $log
+        } else {
+            Write-Output '  Rebuilding and checking the native compiler and assembler...'
+            if ($dest -eq '') { $dest = Join-Path $work 'verified' }
+            & (Join-Path $native 'build-native.ps1') -OutputDirectory $dest *> $log
+        }
+    }
+    catch {
+        if (Test-Path -LiteralPath $log) { Get-Content -LiteralPath $log | Write-Output }
+        throw
+    }
+    if ($VerboseOutput) { Get-Content -LiteralPath $log | Write-Output }
+    if ($Toolchain -ne '') { Write-Output "  Verified tools: $dest" }
+    else { Write-Output '  Compiler and assembler fixed points verified; no tools installed.' }
+    Write-Output "  Finished in $([Math]::Round($clock.Elapsed.TotalSeconds,2))s."
+}
+finally {
+    Remove-Item -Recurse -Force -LiteralPath $work
+}
