@@ -17,7 +17,8 @@
 #     SHA256SUMS
 #
 # The manifest records the target, source commit, compiler anchor, build
-# toolchain line and the SHA-256/size of each payload file. `verify` checks the
+# toolchain line and the SHA-256/size of each payload file. Supplied tools are
+# fingerprinted rather than attributed to historical source. `verify` checks the
 # checksums and manifest. --from-source builds a fresh native toolchain and
 # records its source and actual tool fingerprints instead of a legacy anchor.
 # verify then (on the matching host) copies only the executable
@@ -80,9 +81,6 @@ fi
 if [ "$mode" = build ] && [ ! -f compiler/main_core.zcr ]; then
     fail 'run from a Zincar source checkout root'
 fi
-if [ "$mode" = build ] && [ "$from_source" -eq 0 ] && [ ! -f bootstrap.lock ]; then
-    fail 'legacy package build requires bootstrap.lock; use build --from-source'
-fi
 
 host_target() {
     system=$(uname -s)
@@ -108,6 +106,16 @@ sha256_file() {
         sha256sum "$1" | awk '{print $1}' | tr -d '\r'
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | awk '{print $1}' | tr -d '\r'
+    else
+        fail 'need sha256sum or shasum'
+    fi
+}
+
+pair_fingerprint() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        printf '%s\n%s\n' "$1" "$2" | sha256sum | awk '{print $1}' | tr -d '\r'
+    elif command -v shasum >/dev/null 2>&1; then
+        printf '%s\n%s\n' "$1" "$2" | shasum -a 256 | awk '{print $1}' | tr -d '\r'
     else
         fail 'need sha256sum or shasum'
     fi
@@ -152,6 +160,8 @@ version_label() {
         version=$anchor
         if [ "$from_source" -eq 1 ]; then
             version="native-source-$(printf '%s' "$source_digest" | cut -c1-16)"
+        else
+            version="supplied-pair-$(printf '%s' "$pair_digest" | cut -c1-16)"
         fi
         if [ "$commit" != unknown ]; then
             short=$(printf '%s' "$commit" | cut -c1-12)
@@ -274,8 +284,21 @@ if [ "$mode" = build ]; then
     if [ "$from_source" -eq 1 ]; then
         anchor="native-source-$source_digest"
     else
-        anchor=$(awk '/^chain = / { last = $NF } END { print last }' bootstrap.lock)
-        [ -n "$anchor" ] || anchor=unknown
+        # The supplied or installed pair is not evidence of a fresh cold build.
+        # Record the exact private copies used for packaging, without consulting
+        # a historical anchor lock or relying on mutable checkout-cache files.
+        source_work=$(mktemp -d "${TMPDIR:-/tmp}/zincar-package-pair.XXXXXX")
+        trap 'rm -rf -- "$source_work"' EXIT
+        trap 'exit 1' HUP INT TERM
+        cp "$c1" "$source_work/zincar1$suffix"
+        cp "$asm" "$source_work/zincar-as$suffix"
+        chmod 755 "$source_work/zincar1$suffix" "$source_work/zincar-as$suffix"
+        c1="$source_work/zincar1$suffix"
+        asm="$source_work/zincar-as$suffix"
+        source_c1=$(sha256_file "$c1")
+        source_as=$(sha256_file "$asm")
+        pair_digest=$(pair_fingerprint "$source_c1" "$source_as")
+        anchor="supplied-pair-$pair_digest"
     fi
     commit=$(repo_commit)
     version_label
@@ -378,9 +401,11 @@ if [ "$mode" = build ]; then
         if [ "$from_source" -eq 1 ]; then
             printf '  "bootstrap_kind": "native-source",\n'
             printf '  "bootstrap_source_sha256": "%s",\n' "$source_digest"
-            printf '  "bootstrap_compiler_sha256": "%s",\n' "$source_c1"
-            printf '  "bootstrap_assembler_sha256": "%s",\n' "$source_as"
+        else
+            printf '  "bootstrap_kind": "supplied-pair",\n'
         fi
+        printf '  "bootstrap_compiler_sha256": "%s",\n' "$source_c1"
+        printf '  "bootstrap_assembler_sha256": "%s",\n' "$source_as"
         printf '  "toolchain": "%s",\n' "$(escape_json "$toolchain")"
         printf '  "executable": "%s",\n' "$exe_rel"
         printf '  "files": [\n'
@@ -426,17 +451,27 @@ m_version=$(manifest_field "$manifest" version)
 m_commit=$(manifest_field "$manifest" commit)
 m_anchor=$(manifest_field "$manifest" compiler_anchor)
 m_kind=$(manifest_field "$manifest" bootstrap_kind)
-if [ "$m_kind" = native-source ]; then
-    source_digest=$(manifest_field "$manifest" bootstrap_source_sha256)
+valid_digest() {
+    case "$1" in *[!0-9a-f]*) fail 'invalid bootstrap fingerprint' ;; esac
+    [ "${#1}" -eq 64 ] || fail 'invalid bootstrap fingerprint'
+}
+if [ "$m_kind" = native-source ] || [ "$m_kind" = supplied-pair ]; then
     source_c1=$(manifest_field "$manifest" bootstrap_compiler_sha256)
     source_as=$(manifest_field "$manifest" bootstrap_assembler_sha256)
-    for digest in "$source_digest" "$source_c1" "$source_as"; do
-        case "$digest" in *[!0-9a-f]*) fail 'invalid bootstrap fingerprint' ;; esac
-        [ "${#digest}" -eq 64 ] || fail 'invalid bootstrap fingerprint'
-    done
+    valid_digest "$source_c1"
+    valid_digest "$source_as"
+fi
+if [ "$m_kind" = native-source ]; then
+    source_digest=$(manifest_field "$manifest" bootstrap_source_sha256)
+    valid_digest "$source_digest"
     [ "$m_anchor" = "native-source-$source_digest" ] || fail 'inconsistent native source provenance'
     [ -f "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS" ] || fail 'missing bootstrap source manifest'
     [ "$(sha256_file "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS")" = "$source_digest" ] || fail 'bootstrap source manifest fingerprint mismatch'
+elif [ "$m_kind" = supplied-pair ]; then
+    [ "$m_anchor" = "supplied-pair-$(pair_fingerprint "$source_c1" "$source_as")" ] || fail 'inconsistent supplied pair provenance'
+    [ -z "$(manifest_field "$manifest" bootstrap_source_sha256)" ] &&
+        [ ! -e "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS" ] &&
+        [ ! -L "$pkg/BOOTSTRAP_SOURCE_SHA256SUMS" ] || fail 'supplied pair must not claim native source provenance'
 elif [ -n "$m_kind" ]; then
     fail 'unknown bootstrap provenance kind'
 fi
