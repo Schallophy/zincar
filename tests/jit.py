@@ -66,11 +66,18 @@ def snapshot_tree(root):
 
 def stage_checkout(dest):
     dest.mkdir(parents=True, exist_ok=False)
+    historical = (ROOT / "bootstrap.lock").exists()
     for name in STAGE_DIRS:
-        shutil.copytree(ROOT / name, dest / name,
-                        ignore=shutil.ignore_patterns("__pycache__"))
-    for name in STAGE_FILES:
-        shutil.copy2(ROOT / name, dest / name)
+        if not historical and name in ("seed", "cc", "asm0"):
+            continue
+        if not historical and name == "bootstrap":
+            shutil.copytree(ROOT / "bootstrap/native", dest / "bootstrap/native")
+        else:
+            shutil.copytree(ROOT / name, dest / name,
+                            ignore=shutil.ignore_patterns("__pycache__"))
+    if historical:
+        for name in STAGE_FILES:
+            shutil.copy2(ROOT / name, dest / name)
     (dest / "tests").mkdir()
     shutil.copytree(ROOT / "tests/lib", dest / "tests/lib",
                     ignore=shutil.ignore_patterns("__pycache__"))
