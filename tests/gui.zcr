@@ -59,6 +59,35 @@ fn g_has_cmd(cmds: []i64, op: i64, word: i64, value: i64) i64 {
     return 0;
 }
 
+fn g_has_clip_at(cmds: []i64, x: i64, y: i64, w: i64, h: i64) i64 {
+    let n = len(cmds) / gui_draw::CMD_WORDS;
+    var i = 0;
+    while (i < n) {
+        let b = i * gui_draw::CMD_WORDS;
+        if (cmds[b] == gui_draw::OP_CLIP_PUSH && cmds[b + 1] == x &&
+            cmds[b + 2] == y && cmds[b + 3] == w && cmds[b + 4] == h) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn g_has_rect(cmds: []i64, x: i64, y: i64, w: i64, h: i64, color: i64) i64 {
+    let n = len(cmds) / gui_draw::CMD_WORDS;
+    var i = 0;
+    while (i < n) {
+        let b = i * gui_draw::CMD_WORDS;
+        if (cmds[b] == gui_draw::OP_RECT && cmds[b + 1] == x &&
+            cmds[b + 2] == y && cmds[b + 3] == w && cmds[b + 4] == h &&
+            cmds[b + 5] == color) {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
 fn g_balanced(cmds: []i64) i64 {
     if (len(cmds) % gui_draw::CMD_WORDS != 0) { return 0; }
     let n = len(cmds) / gui_draw::CMD_WORDS;
@@ -924,6 +953,84 @@ fn g_test_integration(st) i64 {
     return 0;
 }
 
+// ---------------------------------------------------------------------------
+
+fn g_test_widget_smoke(st) {
+    tst_out("[7/7] widget integration smoke\n");
+    var mem: [1200]i64 = [];
+    var text: [128]u8 = [];
+    let ui = gui_core::init(view_mut(mem), view_mut(text), 100, 60, 12, 64, 16);
+    let sc = gui_core::scroll_add(ui, 0, 1, 60, 40);
+    gui_core::node_set_pad_gap(ui, sc, 0, 2);
+    let c1 = gui_core::node_add(ui, sc, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 50, gui_core::SIZE_FIXED, 30);
+    let c2 = gui_core::node_add(ui, sc, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 50, gui_core::SIZE_FIXED, 30);
+    let c3 = gui_core::node_add(ui, sc, gui_core::KIND_BOX, gui_core::SIZE_FIXED, 50, gui_core::SIZE_FIXED, 30);
+    let field = gui_core::text_input_add(ui, 0, 80, 20);
+    g_chk(st, gui_core::node_set_text(ui, view_mut(text), field, "ab") == 0 &&
+              gui_core::frame(ui, view_mut(text)) == 1, "widget smoke scene builds");
+    g_chk(st, gui_core::scroll_max(ui, sc) == 54 && gui_core::hit_test(ui, 10, 10) == -1 &&
+              gui_core::hit_test(ui, 10, 50) == field, "scroll range, misses and field hit-test");
+    g_chk(st, g_has_clip_at(gui_core::draw_cmds(ui), 0, 0, 60, 40) == 1 &&
+              g_balanced(gui_core::draw_cmds(ui)) == 1, "scroll clip emitted in balanced list");
+    gui_core::pointer_wheel(ui, 10, 20, 0, 20);
+    g_chk(st, gui_core::frame(ui, view_mut(text)) == 1 && gui_core::node_scroll(ui, sc) == 20 &&
+              gui_core::wheel_scroll_target(ui) == sc, "wheel scrolls nested scroll container");
+    g_chk(st, g_rect_is(gui_core::last_damage(ui), 0, 0, 60, 40) == 1 &&
+              g_rect_is(gui_core::node_rect(ui, c2), 0, 12, 50, 30) == 1, "scroll damage and shifted child layout");
+    gui_core::pointer_down(ui, 10, 50, 0);
+    gui_core::pointer_up(ui, 10, 50, 0);
+    g_chk(st, gui_core::frame(ui, view_mut(text)) == 1 && gui_core::focus(ui) == field &&
+              gui_core::text_caret(ui, field) == 1, "field click focuses and places caret");
+    gui_core::text_event(ui, 90);
+    g_chk(st, gui_core::frame(ui, view_mut(text)) == 1 && gui_core::frame(ui, view_mut(text)) == 0, "field edit rebuilds once");
+    let tv = gui_core::node_text(ui, view_mut(text), field);
+    g_chk(st, len(tv) == 3 && tv[0] == 97 && tv[1] == 90 && tv[2] == 98 &&
+              gui_core::text_caret(ui, field) == 2, "field insertion happens at caret");
+    gui_core::key_event(ui, gui_core::KEY_LEFT, gui_core::MOD_SHIFT, 1);
+    g_chk(st, gui_core::frame(ui, view_mut(text)) == 1 &&
+              gui_core::text_selection_start(ui, field) == 1 &&
+              gui_core::text_selection_end(ui, field) == 2, "Shift+Left selects previous byte");
+    g_chk(st, g_has_rect(gui_core::draw_cmds(ui), 9, 3, 6, 7, gui_core::COLOR_SELECTION) == 1,
+          "selection highlight command emitted");
+
+    var mem2: [1200]i64 = [];
+    var text2: [128]u8 = [];
+    let u2 = gui_core::init(view_mut(mem2), view_mut(text2), 120, 60, 12, 64, 16);
+    let btn = gui_core::button_add(u2, 0, 60, 20);
+    let tg = gui_core::toggle_add(u2, 0, 80, 20);
+    let sl = gui_core::slider_add(u2, 0, 100, 16, 10);
+    g_chk(st, btn == 1 && tg == 2 && sl == 3 && gui_core::frame(u2, view_mut(text2)) == 1, "control smoke scene builds");
+    gui_core::pointer_down(u2, 10, 28, 0);
+    gui_core::pointer_up(u2, 10, 28, 0);
+    g_chk(st, gui_core::frame(u2, view_mut(text2)) == 1 && gui_core::node_value(u2, tg) == 1 &&
+              gui_core::clicked(u2) == tg, "toggle click flips value");
+    gui_core::pointer_down(u2, 50, 44, 0);
+    gui_core::pointer_up(u2, 50, 44, 0);
+    g_chk(st, gui_core::frame(u2, view_mut(text2)) == 1 && gui_core::node_value(u2, sl) == 5 &&
+              gui_core::clicked(u2) == sl, "slider click selects midpoint");
+    gui_core::pointer_down(u2, 20, 10, 0);
+    gui_core::pointer_up(u2, 20, 10, 0);
+    g_chk(st, gui_core::frame(u2, view_mut(text2)) == 1 && gui_core::clicked(u2) == btn &&
+              gui_core::active(u2) == -1, "button click reports clicked");
+    let dl = gui_core::draw_cmds(u2);
+    g_chk(st, g_has_rect(dl, 2, 2, 48, 12, gui_core::COLOR_ACCENT) == 1 &&
+              g_has_rect(dl, 5, 7, 6, 6, gui_core::COLOR_ACCENT) == 1, "control draw commands carry fill and marker");
+    var fb: [120 * 60 * 4]u8 = [];
+    g_chk(st, gui_sw::render(dl, view_mut(text2), view_mut(fb), 120, 60) == 0 &&
+              gui_sw::pixel(view_mut(fb), 120, 60, 10, 44) == gui_core::COLOR_ACCENT &&
+              gui_sw::pixel(view_mut(fb), 120, 60, 5, 27) == gui_core::COLOR_ACCENT &&
+              gui_sw::pixel(view_mut(fb), 120, 60, 80, 44) == gui_core::COLOR_TRACK,
+          "software renderer paints slider fill and checked marker");
+    g_chk(st, gui_core::text_measure(ui, field) == 18 && gui_core::node_text_len(ui, field) == 3,
+          "text measurement tracks bytes");
+    g_chk(st, gui_core::scroll_set(ui, sc, -1) == 0 &&
+              gui_core::frame(ui, view_mut(text)) == 1 && gui_core::node_scroll(ui, sc) == 0 &&
+              gui_core::scroll_set(ui, c1, 1) == gui_core::ERR_ARG, "scroll clamping and validation");
+    g_chk(st, gui_core::node_set_value(u2, sl, 99) == 0 && gui_core::node_value(u2, sl) == 10 &&
+              gui_core::node_set_value(u2, btn, 1) == gui_core::ERR_ARG, "slider clamping and button validation");
+    return 0;
+}
+
 fn main(hp, sp) i64 {
     let st = alloc(16);
     tst_reset(st);
@@ -933,5 +1040,6 @@ fn main(hp, sp) i64 {
     g_test_text(st);
     g_test_raster(st);
     g_test_integration(st);
+    g_test_widget_smoke(st);
     return tst_summary(st, "gui");
 }

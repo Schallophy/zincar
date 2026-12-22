@@ -1,8 +1,12 @@
 # Pure-Zincar GUI (headless UI core + GPU instance encoder core)
 
-Status: **experimental headless core and GPU encoder foundation**. The headless core is a portable
+Status: **experimental headless core and GPU encoder foundation with a
+practical widget/interaction subset**. The headless core is a portable
 retained-UI core and deterministic software renderer written entirely in
-checked-safe Zincar with no OS, window, GPU or allocator calls. The GPU encoder adds a
+checked-safe Zincar with no OS, window, GPU or allocator calls. New widgets add
+clipping scroll containers, a caret/selection-aware UTF-8 text input, and
+button/toggle/slider controls while reusing the existing tree, event queue,
+draw-list command set and software/GPU backends. The GPU encoder adds a
 backend-neutral, checked-safe GPU instance encoder (`gui_gpu.zcr`, 48-byte
 instances, scissor-aware batches, a 128x48 R8 glyph atlas and damage handling)
 plus an **optional Linux GLFW + OpenGL 3.3 prototype** (`gui_gl_app.zcr` with a
@@ -25,15 +29,16 @@ baseline is recorded below and is not a GPU memory-budget claim.
 | --- | --- |
 | `gui_draw.zcr` | Draw-list format constants, packed RGBA helpers and FNV-1a 64-bit hashing. |
 | `gui_font.zcr` | Built-in 5x7 bitmap font for printable ASCII 32..126 (column-major, bit 0 = top row). |
-| `gui_core.zcr` | Arena header, retained tree, flex layout, style, hit testing, focus, input queue, frame/damage state and draw-list emission. |
+| `gui_core.zcr` | Arena header, retained tree, flex layout, style, hit testing, focus, input queue, frame/damage state, scroll/input/control widgets and draw-list emission. |
 | `gui_sw.zcr` | Integer-only software rasterizer for `gui_draw` command lists into an RGBA8888 framebuffer. |
 | `gui_gpu.zcr` | Checked-safe backend-neutral GPU encoder: draw-list to batches/instances, clip/offset/layer scissor and alpha, glyph atlas, damage flags and bounded capacities. |
-| `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance; covers core, software renderer and GPU encoder. |
+| `smoke.zcr` | Silent checked-safe smoke fixture (exit 42) used by native core acceptance; covers core, widgets, software renderer and GPU encoder. |
 | `demo.zcr` | Runnable frame-stepping example with deterministic log, checksum and optional binary PPM output. |
 | `gui_gl_app.zcr` | Optional Linux-only hosted GLFW + OpenGL 3.3 prototype: FFI declarations, callbacks, shaders, pipeline, uploads, draw loop, `glReadPixels` validation (with inline pixel/region checks and synthetic events) and `hosted_entry` in pure Zincar. |
 | `gui_host_shim.c` | Minimal unavoidable C glue for the Linux GL prototype: three GL wrappers, a fixed input event queue and two integer validation push helpers; no UI or renderer logic. |
 | `run_gl_linux.sh` | Optional gated Linux GL check: compiles, runs rendered-output/interaction validation and a bounded 3-frame smoke; prints `SKIP` when libraries or a display are missing. Never a CI dependency. |
-| `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (441 items). |
+| `tests/gui.zcr` | headless UI suite registered in `tests/runner.zcr` as `gui` (460 items). |
+| `tests/gui_widgets.zcr` | widget/interaction companion suite registered as `gui_widgets` (195 items; separate so each compiled suite stays inside the runner capture budget). |
 | `tests/gpu.zcr` | GPU encoder suite registered in `tests/runner.zcr` as `gpu` (110 structural/behavioral items, no golden files). |
 | `../../tests/fixtures/c-abi/gui_gl_stub.c` | Test-only fake GLFW/OpenGL host used by `tests/c_abi_linux.py` to validate the emitted shaders, pipeline calls, uploads, draws and callback bridge without a GPU. |
 
@@ -51,7 +56,7 @@ building:
 ```
 
 The demo prints one line per frame, ends with
-`render_status=0 commands=27 checksum=60327779171493597 sentinel=-555` and
+`render_status=0 commands=30 checksum=1244657001703896849 sentinel=-555` and
 returns 0; the checksum is FNV-1a over the final RGBA framebuffer.
 
 Run the suite with `./bin/zincar test gui` (or `./bin/zincar test docs`, etc.
@@ -92,7 +97,12 @@ no per-frame bookkeeping.
 
 The header holds viewport size, capacities/offsets/counts, hot/active/focus/
 clicked ids, dirty flag, frame counter, pending and last damage rectangles,
-text capacity/used bytes, clear color, wheel snapshot and dropped-event count.
+text capacity/used bytes, clear color, wheel hit/delta/scroll snapshots and
+dropped-event count. The last three node words (previously reserved) are shared
+by disjoint widget roles: scroll offset (scroll containers), control value
+(toggle/slider), slider maximum, text caret byte offset and selection anchor.
+No new arenas, text slots or draw-list commands are required by the widget
+subset.
 
 Error codes: `ERR_INVALID = -1` (bad handle), `ERR_FULL = -2` (capacity), and
 `ERR_ARG = -3` (bad argument). Node-add and query functions that cannot return
@@ -100,9 +110,11 @@ a negative status return `-1` / zero `Rect` / an empty slice instead.
 
 ## Retained tree, layout and style
 
-Node kinds: `KIND_BOX = 0` (leaf), `KIND_ROW = 1`, `KIND_COLUMN = 2`,
-`KIND_LABEL = 3` (leaf). Only `ROW`/`COLUMN` nodes accept children; the root is
-always a clipping `COLUMN` filling the viewport.
+Node kinds are unchanged: `KIND_BOX = 0` (leaf), `KIND_ROW = 1`,
+`KIND_COLUMN = 2`, `KIND_LABEL = 3` (leaf). Only `ROW`/`COLUMN` nodes accept
+children; the root is always a clipping `COLUMN` filling the viewport. Widgets
+are configured through flags and constructors rather than new node kinds, so
+all existing tree/layout/rendering behavior is preserved.
 
 Size specs are `(mode, value)` pairs for width and height:
 
@@ -126,6 +138,16 @@ content rect to zero width/height.
 
 Layout runs inside `gui_core::frame`. `node_rect` / `node_content_rect` return
 the last laid-out rectangles (zero before the first frame or for hidden nodes).
+A `FLAG_SCROLL` container computes its main-axis content extent from visible
+children and clamps its stored offset to `0..scroll_max` during layout. Fixed
+and percent children overflow naturally; auto children still share remaining
+space (and collapse to zero on overflow), so scroll content should normally use
+fixed sizes. Children are positioned shifted by `-scroll` on the main axis
+(column vertical, row horizontal); content-rect clipping and ancestor
+visibility apply to drawing and hit testing. `scroll_max` is derived from the
+last laid-out geometry, so run a frame before programmatic scrolling, and
+`scroll_ensure_visible` / Tab focus traversal adjusts enclosing scroll offsets
+so the focused node fits its content rect.
 
 Style fields per node: background `bg`, foreground/text `fg`, border color,
 `border_w`, corner `radius`, `pad`, `gap`, flags, `opacity` (0..255) and text
@@ -134,7 +156,10 @@ bytes. Colors are packed RGBA in the low 32 bits: `0xRRGGBBAA`, built with
 rect), `FLAG_INTERACTIVE` (pointer hit target and state overlays),
 `FLAG_FOCUSABLE` (Tab order, focus ring), `FLAG_EDITABLE` (text input on the
 focused node), `FLAG_HIDDEN`, `FLAG_LAYER` (wrap node and children in a layer
-command with its bounds and opacity).
+command with its bounds and opacity), `FLAG_SCROLL` (scroll container on a
+ROW/COLUMN; implies content-rect clipping), `FLAG_TOGGLE` (0/1 toggle leaf) and
+`FLAG_SLIDER` (integer slider leaf). Widget flags are mutually exclusive on one
+node; helper constructors set the matching defaults.
 
 The framework draws default state feedback on interactive nodes: hover adds
 `COLOR_HOVER` (`0xFFFFFF40`), active adds `COLOR_ACTIVE` (`0x00000040`), and
@@ -152,28 +177,42 @@ leaves existing events intact. Pushing does not modify UI state; the next
 
 Event semantics (primary button is `BUTTON_LEFT = 0`):
 
-- `pointer_move(x, y)`: hit test; update `hot`; damage old/new node rects if it changed.
+- `pointer_move(x, y)`: hit test; update `hot`; damage old/new node rects if it
+  changed. If a slider is currently `active`, pointer x also drags its value
+  (clamped to `0..max`).
 - `pointer_down(x, y, button)`: hit test; left button sets `focus` to the hit
   focusable node (or clears it) and `active` to the hit interactive node (or
-  clears it). Non-left buttons only update `hot`.
+  clears it). Clicking a focused/editable node places the caret at the nearest
+  UTF-8 byte boundary from the pointer x and collapses any selection; pressing
+  a slider sets its value from pointer x. Non-left buttons only update `hot`.
 - `pointer_up(x, y, button)`: hit test; left button clicks if `active` equals
   the hit node, then clears `active`. Releasing elsewhere cancels the click.
+  A completed click on a `FLAG_TOGGLE` node flips its 0/1 value.
 - `pointer_wheel(x, y, dx, dy)`: records `wheel_target` (hit node or -1) and
-  accumulates `wheel_dx`/`wheel_dy` for this frame. It does not dirty the frame;
-  call `invalidate` if the application reacts visually. The snapshot resets at
-  the start of each frame.
+  accumulates `wheel_dx`/`wheel_dy` for this frame. It also routes the wheel to
+  the deepest scroll container under the pointer: `dy` scrolls a vertical
+  column and `dx` scrolls a horizontal row, clamped to `0..max` with saturating
+  arithmetic. If that container cannot move, the next scroll ancestor is tried.
+  A successful scroll sets `wheel_scroll_target` (else -1), dirties the frame
+  and damages the scroll container rect. With no scroll container the frame is
+  not dirtied. The snapshot resets at the start of each frame.
 - `key_event(key, mods, down)`: on key down, `KEY_TAB` moves focus to the
   next focusable visible node in pre-order (wrapping; `MOD_SHIFT` moves
-  backwards), `KEY_ESCAPE` clears focus, `KEY_BACKSPACE` deletes one UTF-8
-  scalar from a focused editable node, and `KEY_ENTER`/`KEY_SPACE` activates
-  the focused interactive non-editable node (sets `active` and `clicked`).
-  Key up for Enter/Space clears `active`. Editable nodes ignore Space/Enter
-  activation; text arrives through `text_event`.
+  backwards and scrolls the newly focused node into view), `KEY_ESCAPE`
+  clears focus, and focused controls receive keys. Editable nodes: `BACKSPACE`
+  and `DELETE` remove one UTF-8 scalar (or the selection), `LEFT`/`RIGHT` move
+  by scalar, `HOME`/`END` jump to text edges, `MOD_SHIFT` extends a selection
+  from the anchor, and `ENTER` commits (reports `clicked` for the frame and
+  blurs). Sliders: `LEFT`/`DOWN` and `RIGHT`/`UP` nudge by 1 (10 with Shift),
+  `HOME`/`END` jump to 0/max. Toggle and other interactive non-editable nodes
+  activate on `ENTER`/`SPACE` (setting `active`/`clicked`; toggles also flip
+  their value). Key up for Enter/Space clears `active`.
 - `text_event(codepoint)`: validates a Unicode scalar value (control codes,
-  surrogates and values above `0x10FFFF` are ignored) and appends its UTF-8
-  encoding to the focused editable node while its 64-byte slot has room.
-- `resize_event(width, height)`: updates the viewport, relayouts and damages
-  the full new viewport.
+  surrogates and values above `0x10FFFF` are ignored) and inserts its UTF-8
+  encoding at the focused editable node's caret, replacing any selection while
+  the 64-byte slot has room. A full slot rejects the edit without dirtying.
+- `resize_event(width, height)`: updates the viewport, relayouts, clamps scroll
+  offsets and damages the full new viewport.
 
 Hit testing walks the tree front-to-back (last child subtree first, then the
 node itself), skips hidden subtrees, intersects clip rectangles against
@@ -202,7 +241,92 @@ Text edits are bounded: `node_set_text` / `node_append_text` copy up to 64
 bytes into a lazily allocated slot in the caller's text arena (one slot per
 node, reused on replacement). `node_text` returns a read-only view into the
 caller's `text` slice. Caller must pass a text arena at least as long as the
-capacity measured by `init`.
+capacity measured by `init`. Programmatic text replacement via
+`node_set_text`/`node_append_text` and inspection via `node_text` keep the
+caret and selection anchor at the new byte length.
+
+## Widgets and interaction subset
+
+All widget logic is pure checked-safe Zincar in `gui_core`; widgets reuse
+existing node kinds, fixed-size state words, the event queue and existing draw
+commands. There are no per-frame allocations, timers or OS calls.
+
+### Scrolling containers
+
+- `scroll_add(ui, parent, vertical, w, h)` creates a fixed-size `COLUMN`
+  (`vertical != 0`) or `ROW` scroll container with `FLAG_SCROLL | FLAG_CLIP`
+  and a default border. Any `ROW`/`COLUMN` with `FLAG_SCROLL` gets the same
+  behavior (clipping is implied even without `FLAG_CLIP`).
+- APIs: `node_scroll(ui, id)`, `scroll_max(ui, id)`, `scroll_set(ui, id, off)`
+  (clamps to `0..max`, no-op when unchanged), `scroll_by(ui, id, delta)`
+  (saturating add then clamp), `scroll_ensure_visible(ui, id)` and
+  `wheel_scroll_target(ui)`. Invalid/non-scroll nodes return `ERR_ARG` from
+  mutators and 0 from inspection helpers.
+- Wheel routing, clipped hit testing, clipped draw-list `OP_CLIP_PUSH`/`POP`,
+  content layout offset, conservative scroll damage and Tab focus
+  auto-scrolling are described in the layout/input sections above. Scroll
+  arithmetic uses saturating add/sub/multiply helpers.
+- Not implemented yet: scrollbar rendering/dragging, momentum/inertia,
+  programmatic scroll before the first layout frame, scroll-to-node for pointer
+  selection beyond focus traversal, and horizontal/vertical mixed-axis wheel
+  translation.
+
+### Editable text input
+
+- `text_input_add(ui, parent, w, h)` creates a fixed-size interactive,
+  focusable, editable leaf with four-sided padding and a default field style.
+  Existing nodes can enable the same behavior with
+  `FLAG_INTERACTIVE | FLAG_FOCUSABLE | FLAG_EDITABLE`.
+- Storage is one caller-owned 64-byte UTF-8 byte slot in the text arena
+  (bounded capacity; no heap). Editing is codepoint-aware: insert UTF-8 text
+  events at the caret, replace the selection, Backspace/Delete remove one
+  UTF-8 scalar or the selected byte range, and Left/Right/Home/End snap caret
+  and selection endpoints to UTF-8 scalar boundaries. Shift+Left/Right/Home/
+  End extend selection from the anchor. Clicking places the caret by nearest
+  byte boundary and collapses selection; blur (Escape, focus change, Enter
+  commit) collapses selection. Enter on an editable node sets `clicked` for
+  that frame and blurs.
+- Inspection/mutation APIs: `text_caret(ui, id)`,
+  `text_selection_start(ui, id)`, `text_selection_end(ui, id)` (byte offsets;
+  equal when there is no selection), `text_set_caret(ui, text, id, pos)`,
+  `text_select(ui, text, id, anchor, caret)`, `text_measure(ui, id)` and
+  `text_caret_x(ui, id)`. Measurement and caret x use the built-in 5x7 font's
+  fixed 6-pixel byte advance, so non-ASCII bytes count once per byte and render
+  with the existing fallback glyph.
+- Draw-list behavior: editable nodes push a content clip, draw the selection
+  highlight (`OP_RECT` with `COLOR_SELECTION`) before text, draw text with
+  `OP_TEXT`, draw the 1-pixel focused caret (`OP_RECT` with `COLOR_CARET`) and
+  pop the clip. No new opcodes are needed, so `gui_gpu` consumes widget draw
+  lists unchanged.
+- Not implemented yet: IME/composition, clipboard, undo/redo, horizontal
+  scrolling inside long fields (content is clipped), multi-line editing,
+  shaped glyphs/wrapping, rich text, and per-byte Unicode text measurement
+  beyond the ASCII bitmap font.
+
+### Button, toggle and slider controls
+
+- `button_add(ui, parent, w, h)` creates an interactive, focusable `KIND_BOX`
+  leaf with default control background/border/radius/padding. It uses the
+  existing state machine: hover (`COLOR_HOVER`), pressed (`COLOR_ACTIVE`),
+  focus ring (`COLOR_FOCUS`), pointer press/release-inside click, drag-out
+  cancel and Enter/Space keyboard activation. Set a label with
+  `node_set_text`; labels draw at the content origin (no centering yet).
+- `toggle_add(ui, parent, w, h)` creates a 0/1 toggle (`FLAG_TOGGLE`). Click
+  release inside, or Enter/Space while focused, flips the value; press-and-drag
+  out cancels. Draw: default node background/border plus a 12-pixel indicator
+  border at the content origin (clamped to content height) and a 6-pixel inset
+  accent square when checked; optional text is shifted 16 pixels right.
+- `slider_add(ui, parent, w, h, max_value)` creates an integer slider
+  (`FLAG_SLIDER`) with `max_value` in `0..MAX_SLIDER` (`1,000,000`). Value is
+  stored in 0..max and clamped by `node_set_value` / `node_value` /
+  `slider_max`. Pointer press selects the proportional value; dragging while
+  active updates it; release inside reports `clicked`. Keyboard Left/Down and
+  Right/Up nudge by 1 (10 with Shift); Home/End jump to 0/max. Draw: default
+  track background/border, accent fill proportional to value and a 4-pixel
+  foreground thumb positioned at the value (with overflow-safe rounding).
+- Not implemented yet: disabled states, checkbox checkmark glyph, centered
+  button labels, slider labels/ticks, pointer-cancel revert for sliders, and
+  hover-only vs pressed color theming beyond the existing overlays.
 
 ## Draw-list format
 
@@ -283,11 +407,36 @@ the core library.
    asserted pixels, deterministic repeated renders, recorded FNV-1a frame
    checksum snapshots (idle, hover, active, focus, focused-unhover), 60 idle
    frames and 10 hover toggles that keep node count, text usage, draw count
-   and untouched arena sentinels constant.
+   and untouched arena sentinels constant;
+7. a compact widget integration smoke covering a scroll container with wheel
+   scrolling/damage/clipping, text field click/caret/insertion/selection
+   highlight plus toggle/slider/button values, draw commands and rendered
+   pixels.
+
+`tests/gui_widgets.zcr` is the companion headless widget suite (kept separate
+so each compiled suite remains within the runner's 2 MiB capture budget):
+
+1. scroll containers: vertical and horizontal content extents, scroll max and
+   padding, fixed/percent/auto layout interaction, content-rect clipping in
+   draw lists and hit testing, wheel routing/clamping, burst-event and nested
+   ancestor propagation, programmatic `scroll_set`/`scroll_by` clamps and
+   damage, focus traversal auto-scroll, draw-list clip/offset checks and
+   software-rendered clipped pixels;
+2. editable text input: click caret placement, insertion at caret, UTF-8
+   scalar encoding/stepping/snapping, Backspace/Delete, Home/End, Shift
+   selection and highlight commands, replacing selection, 64-byte slot
+   capacity/overflow rejection, Enter commit/blur, Escape blur, selection/caret
+   software pixels, and inspection/measurement APIs;
+3. controls: button default style/hover/active/focus/click/cancel/keyboard
+   activation and rendered pixels; toggle click/keyboard/value clamping and
+   indicator draw/pixels; slider pointer select/drag, value clamping,
+   keyboard nudges with Shift, Home/End and bounds, draw-list fill/thumb
+   geometry and rendered pixels.
 
 `experiments/gui/smoke.zcr` is the checked-safe, silent native acceptance
 fixture (exit status 42) wired into `tests/core_acceptance.py`; it exercises
-both the software renderer and the GPU encoder.
+the original core/software/GPU scene plus the scroll/text-input/toggle/slider
+widget slice, including GPU encoding of the widget draw list.
 
 `tests/gpu.zcr` is the GPU encoder suite:
 
@@ -310,12 +459,13 @@ both the software renderer and the GPU encoder.
 Run the suites with:
 
 ```sh
-./bin/zincar test gui --strict --trust   # 441 headless UI items
-./bin/zincar test gpu --strict --trust   # 110 GPU encoder items
-python3 -I -B tests/c_abi_linux.py       # C ABI suite; also emits, links and
-                                         # host-stub-executes the Linux GL app
-sh experiments/gui/run_gl_linux.sh       # optional real GL check under
-                                         # display/xvfb-run; SKIP if unavailable
+./bin/zincar test gui --strict --trust          # 460 headless UI items
+./bin/zincar test gui_widgets --strict --trust  # 195 widget/interaction items
+./bin/zincar test gpu --strict --trust          # 110 GPU encoder items
+python3 -I -B tests/c_abi_linux.py              # C ABI suite; also emits, links
+                                                # and host-stub-executes the GL app
+sh experiments/gui/run_gl_linux.sh              # optional real GL check under
+                                                # display/xvfb-run; SKIP if unavailable
 ```
 
 ## Memory budget and the 50 MB target
@@ -839,9 +989,10 @@ No wasm/WebGPU code is implemented or tested here.
 
 These foundations deliberately still omit: real macOS Metal implementation, Windows
 backend, WebGPU/wasm backend, hardware-GPU RSS measurement, true offscreen group
-layers, text shaping/wrapping/scroll containers, cross-axis alignment,
-absolute positioning, rounded clip masks, image/texture draw commands, IME/
-multi-touch and accessibility. Concrete next steps:
+layers, text shaping/wrapping, cross-axis alignment, absolute positioning,
+rounded clip masks, scrollbars/momentum scrolling, IME/clipboard/undo/rich
+text, disabled widget states, multi-touch, image/texture draw commands and
+accessibility. Concrete next steps:
 
 1. Implement `gui_metal_host.m` + pure-Zincar macOS entry against the boundary
    above, port the two shaders to MSL, and run it on macOS arm64 with a fixed
@@ -855,8 +1006,9 @@ multi-touch and accessibility. Concrete next steps:
 3. Extend FFI for structs/out parameters/pointer-to-pointer, typed function
    pointer casts/dynamic loaders, callback userdata/state, hosted floats and
    fix named-module C symbol mangling; then shrink shims and enable Windows.
-4. Expand widgets with scroll offsets, rounded clipping masks, text
-   measurement/dynamic atlas and true offscreen layers when needed.
+4. Expand the widget subset with IME/clipboard/undo, scrollbars, disabled
+   states, text measurement/dynamic atlas, images/textures, rounded clipping
+   masks and true offscreen layers when needed.
 5. Validate WebGPU/wasm once a wasm C ABI/host-import target is available,
    keeping `gui_sw` as the pixel oracle and `tests/gpu.zcr` as the structural
    contract.
