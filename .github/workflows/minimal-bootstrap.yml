@@ -17,8 +17,12 @@ on:
         description: Verify the checkout launcher without historical seed sources or anchors
         type: boolean
         default: false
+      checkout_install:
+        description: Exercise installed checkout CLI and JIT without historical anchors
+        type: boolean
+        default: false
       checkout_trust:
-        description: Run native checkout build and independent trust gates without production anchors
+        description: Verify the checkout build suite and independent live trust without historical anchors
         type: boolean
         default: false
 permissions:
@@ -30,7 +34,7 @@ jobs:
   native-linux:
     name: Auditable root / Linux x86-64
     runs-on: ubuntu-24.04
-    timeout-minutes: ${{ inputs.checkout_trust && 40 || 10 }}
+    timeout-minutes: ${{ inputs.checkout_trust && 40 || inputs.checkout_install && 25 || 10 }}
     steps:
       - uses: actions/checkout@v4
       - name: Replay without historical anchors
@@ -77,7 +81,7 @@ jobs:
           retention-days: 1
       - &legacy_setup
         name: Set up transitional acceptance interpreter (migration only)
-        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.compare_legacy || inputs.checkout_trust) }}
+        if: ${{ github.event_name == 'workflow_dispatch' && (inputs.compare_legacy || inputs.checkout_install || inputs.checkout_trust) }}
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -93,6 +97,13 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.checkout_native }}
         shell: bash
         run: sh bootstrap/native/tests/checkout_native.sh
+      - &checkout_install
+        name: Verify native checkout installation (migration only)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.checkout_install }}
+        shell: bash
+        env:
+          PYTHON: python
+        run: sh bootstrap/native/tests/checkout_install.sh
       - &checkout_trust
         name: Verify checkout build and independent native trust (migration only)
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.checkout_trust }}
@@ -104,7 +115,7 @@ jobs:
     name: Auditable production root / macOS x86-64
     needs: native-linux
     runs-on: macos-15-intel
-    timeout-minutes: ${{ inputs.checkout_trust && 40 || 15 }}
+    timeout-minutes: ${{ inputs.checkout_trust && 40 || inputs.checkout_install && 25 || 15 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -120,12 +131,13 @@ jobs:
       - *legacy_setup
       - *legacy_compare
       - *checkout_native
+      - *checkout_install
       - *checkout_trust
   native-macos-cross:
     name: Auditable production root / macOS arm64
     needs: native-linux
     runs-on: macos-15
-    timeout-minutes: ${{ inputs.checkout_trust && 40 || 10 }}
+    timeout-minutes: ${{ inputs.checkout_trust && 40 || inputs.checkout_install && 25 || 10 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -145,12 +157,13 @@ jobs:
       - *legacy_setup
       - *legacy_compare
       - *checkout_native
+      - *checkout_install
       - *checkout_trust
   native-windows-image:
     name: Auditable production root / Windows x64
     needs: native-linux
     runs-on: windows-2025
-    timeout-minutes: ${{ inputs.checkout_trust && 40 || 15 }}
+    timeout-minutes: ${{ inputs.checkout_trust && 40 || inputs.checkout_install && 25 || 15 }}
     steps:
       - name: Preserve source line endings
         shell: pwsh
@@ -181,3 +194,4 @@ jobs:
         run: sh bootstrap/native/tests/package_from_source.sh
       - *legacy_setup
       - *legacy_compare
+      - *checkout_install
