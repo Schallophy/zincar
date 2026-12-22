@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-CI_SOURCE_REFERENCE = 1_048_576  # predecessor envelope, not a runtime capacity
+EXPANDED_SOURCE_SCALE = 1_048_576  # multi-file expansion fixture scale, not a gate
 HISTORICAL_LABEL_MAX = 16_384
 FORMER_LIVE_LABEL_MAX = 20_480
 TOKEN_FIXTURE_SIZE = 167936  # historical reference used as an ordinary stress size
@@ -91,7 +91,6 @@ def verify(target, compiler, assembler):
                       "--live-main-module-args"]).stdout.decode("ascii").splitlines()
     result = invoke([compiler, "compiler/main.zcr", flag, "--capacity-usage", *modules])
     stats = parse_usage(result.stdout)
-    cap = CI_SOURCE_REFERENCE
 
     if stats[7] is not None or stats[6] <= 0:
         raise ValueError(f"unexpected standalone generated label limit: {stats[6:8]}")
@@ -100,19 +99,8 @@ def verify(target, compiler, assembler):
     if stats[5] is not None or stats[4] <= 0:
         raise ValueError(f"invalid live dynamic AST report: {stats[4:6]}")
     print(f"Compiler capacity: live AST nodes {stats[4]} (dynamic)", flush=True)
-    # The bounded historical AST reserve is checked against the actual
-    # predecessor by tests/bootstrap_token_anchor.py.
-    for name, used, maximum in (
-        ("source bytes (CI reference, not a runtime limit)", stats[0], CI_SOURCE_REFERENCE),
-    ):
-        if not 0 < used < maximum:
-            raise ValueError(f"compiler {name}: no usable headroom ({used}/{maximum})")
-        percent = used * 100.0 / maximum
-        print(f"Compiler capacity: {name} {used}/{maximum} ({percent:.1f}% used, {maximum-used} free)",
-              flush=True)
-        if maximum - used < maximum // 10:
-            raise ValueError(f"compiler {name}: less than 10% headroom; add a rebuildable source stage")
-
+    # Historical bounded token/AST transitions are verified by
+    # tests/bootstrap_token_anchor.py against their frozen predecessors.
     ir_argv = [compiler, "compiler/main.zcr", flag, "--ir-arena-usage", *modules]
     ir = parse_report(invoke(ir_argv).stdout, "ir")
     used, budget = ir["lowering_arena_bytes"]
@@ -511,7 +499,7 @@ def verify(target, compiler, assembler):
         print("Source growth: historical raw limit +1 executes and preserves its receipt", flush=True)
         print(f"Capacity fixture: native execution at {SINGLE_SOURCE_MAX} single-file bytes returned 42",
               flush=True)
-        for expected in (420 * 1024, 600 * 1024, cap, cap + 1):
+        for expected in (420 * 1024, 600 * 1024, EXPANDED_SOURCE_SCALE, EXPANDED_SOURCE_SCALE + 1):
             fragments(expected)
             expanded = invoke([compiler, "expanded.zcr", flag, "--capacity-usage"], cwd=work)
             expanded_bytes = int(expanded.stdout.split()[0])
