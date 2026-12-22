@@ -129,7 +129,8 @@ fn mod_c_abi_end(p, i) {
     if (j < count && mod_kw(mod_token(p, j), "unsafe")) { j = j + 1; }
     if (j + 1 >= count) { return 0; }
     let head = mod_token(p, j);
-    if (!mod_kw(head, "fn") && !mod_word(head, "opaque")) { return 0; }
+    if (!mod_kw(head, "fn") && !mod_word(head, "opaque") &&
+        !mod_kw(head, "struct") && !mod_word(head, "union")) { return 0; }
     if (tk_kind(mod_token(p, j + 1)) != 3) { return 0; }
     return j + 2;
 }
@@ -258,8 +259,9 @@ fn mod_declarations(h, p, map, count, head) {
         if (cend != 0) {
             let name = mod_token(p, cend - 1);
             let head_tok = mod_token(p, cend - 2);
-            if (mod_word(head_tok, "opaque")) {
-                // Opaque type names are nominal module types, not linker symbols.
+            if (mod_word(head_tok, "opaque") || mod_kw(head_tok, "struct") ||
+                mod_word(head_tok, "union")) {
+                // Opaque and extern aggregate type names are nominal module types, not linker symbols.
                 mod_add(h, p, m, name, public);
                 i = cend - 1;
             } else {

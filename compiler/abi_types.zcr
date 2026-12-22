@@ -19,10 +19,17 @@ const C_CBYTES = 13 | (C_CBYTES_TAG << 12);
 // Bit 11 marks an explicit `out T` parameter: a pointer to one handle slot.
 // Handle value codes leave this bit clear and bits 4..7 zero.
 const C_SLOT_FLAG = 2048;
+// Descriptor-backed C fixed-array field types. The tag range is disjoint from
+// function pointers (1..2043) and the four exact string/byte handles.
+const C_CFT_TAG = 3000;
+const C_CFT_MAX = 256;
+const C_TYPE_MAX_BYTES = 1073741824;
 fn c_float(tc) { return tc == C_F32 || tc == C_F64; }
 fn c_int(tc) { return tc >= 1 && tc <= 8; }
 // One pointer level to an exact integer type (borrowed scalar pointers).
 fn c_ptr(tc) { return tc >= 17 && tc <= 24; }
+// One pointer level to a named C struct/union (the layout is checked in codegen).
+fn c_struct_ptr(tc) { return (tc & 15) == 10 && ((tc >> 4) & 15) == 1; }
 fn c_opaque(tc) { return (tc & 15) == 12 && tc != 12 && (tc & C_SLOT_FLAG) == 0; }
 fn c_fnptr(tc) {
     return (tc & 15) == 13 && (tc & C_SLOT_FLAG) == 0 &&
@@ -32,6 +39,11 @@ fn c_cstr(tc) { return tc == C_CSTR; }
 fn c_cbytes(tc) { return tc == C_CBYTES; }
 fn c_bytes_mut(tc) { return tc == C_BYTES_MUT; }
 fn c_cstrs(tc) { return tc == C_CSTRS; }
+fn c_cft(tc) {
+    return (tc & 15) == 13 && (tc & C_SLOT_FLAG) == 0 &&
+        (tc >> 12) >= C_CFT_TAG;
+}
+fn c_cft_id(tc) { return (tc >> 12) - C_CFT_TAG; }
 fn c_handle(tc) {
     return c_opaque(tc) || c_fnptr(tc) || c_cstr(tc) || c_cbytes(tc) ||
         c_bytes_mut(tc) || c_cstrs(tc);
@@ -44,7 +56,7 @@ fn c_out_handle(tc) {
 // byte address), opaque handles, C string/byte handles, out handle slots and
 // function pointers.
 fn c_ptrlike(tc) {
-    return c_ptr(tc) || c_handle(tc) || c_out_handle(tc) || tc == 15;
+    return c_ptr(tc) || c_struct_ptr(tc) || c_handle(tc) || c_out_handle(tc) || tc == 15;
 }
 fn c_opaque_id(tc) { return (tc >> 12) - 1; }
 fn c_fnptr_id(tc) { return (tc >> 12) - 1; }
