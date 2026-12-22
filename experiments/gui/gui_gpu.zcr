@@ -1,0 +1,783 @@
+// gui_gpu — backend-neutral GPU instance encoder for gui_draw command lists.
+//
+// This module consumes the same flat 8-word draw list as gui_sw plus the
+// caller's text arena and converts it into GPU-oriented, scissor-aware batch
+// records and fixed-stride instance bytes. It is written in checked-safe
+// Zincar with no OS, window, GPU or allocator calls:
+//
+//   state []mut i64  arena: header + fixed-stride batch records
+//   inst  []mut u8   instance byte buffer (little-endian i32 fields)
+//
+// All CPU-side geometry stays integral so the encoder never needs hosted
+// f32/f64 arithmetic: coordinates and colors cross to the GPU as integer
+// instance attributes and the shader converts them to floats. OFFSET_PUSH/POP
+// is folded into absolute instance coordinates; CLIP_PUSH/POP and
+// LAYER_PUSH/POP update the active scissor/opacity; layer opacity multiplies
+// into per-instance opacity exactly like gui_sw. A CLEAR command is recorded
+// once in the header (draw lists from gui_core always begin with CLEAR).
+//
+// Instance layout (48 bytes, 12 little-endian i32 words):
+//
+//     0 x          1 y          2 w          3 h
+//     4 radius     5 thickness  6 color      7 opacity
+//     8 shape      9 glyph     10 scale     11 flags
+//
+// shape is SHAPE_RECT (0), SHAPE_ROUNDED (1), SHAPE_BORDER (2) or
+// SHAPE_GLYPH (3). color is packed 0xRRGGBBAA; opacity is the accumulated
+// layer alpha in 0..255; glyph is a 0..94 atlas cell index and scale is
+// 1..16. Radius is clamped to min(w,h)/2 before upload so the SDF shader
+// receives canonical parameters.
+//
+// Batch layout (16 i64 words):
+//
+//     0 kind (BATCH_SDF / BATCH_GLYPH)
+//     1..4 clip x0, y0, x1, y1 (half-open viewport pixels)
+//     5 layer id (-1 outside layers)    6 layer depth
+//     7 opacity (0..255)                8 first instance
+//     9 instance count                 10 first draw-list command index
+//    11..15 reserved (0)
+//
+// A new batch is started whenever the batch kind, clip rectangle, layer id,
+// layer depth or opacity changes. Stack changes that do not draw (or draw
+// only culled geometry) never create empty batches.
+//
+// The glyph atlas is a deterministic 128x48 single-channel R8 image:
+// 16 columns x 6 rows of 8x8 cells, each holding one 5x7 gui_font glyph in
+// its top-left corner. The caller owns the 6144-byte atlas buffer and uploads
+// it as a texture; gui_gpu::build_atlas fills it from gui_font.
+module gui_gpu;
+
+use gui_draw
+use gui_font
+
+pub const VERSION = 1;
+pub const MAGIC = 0x5A475550;
+
+pub const ERR_INVALID = -1;
+pub const ERR_FULL = -2;
+pub const ERR_RANGE = -3;
+pub const ERR_DEPTH = -4;
+pub const ERR_STACK = -5;
+pub const ERR_SEQUENCE = -6;
+
+pub const HDR_WORDS = 32;
+pub const BATCH_WORDS = 16;
+pub const INST_WORDS = 12;
+pub const INST_BYTES = 48;
+
+pub const MAX_STACK = 32;
+pub const MAX_LAYERS = 16;
+pub const MAX_SCALE = 16;
+pub const MAX_VIEWPORT = 1000000;
+pub const MAX_BATCHES = 1000000;
+pub const MAX_INSTANCES = 1000000;
+
+pub const BATCH_SDF = 0;
+pub const BATCH_GLYPH = 1;
+
+pub const SHAPE_RECT = 0;
+pub const SHAPE_ROUNDED = 1;
+pub const SHAPE_BORDER = 2;
+pub const SHAPE_GLYPH = 3;
+
+pub const LAYER_NONE = -1;
+
+pub const DAMAGE_NONE = 0;
+pub const DAMAGE_PARTIAL = 1;
+pub const DAMAGE_FULL = 2;
+
+pub const ATLAS_COLS = 16;
+pub const ATLAS_ROWS = 6;
+pub const ATLAS_CELL = 8;
+pub const ATLAS_W = 128;
+pub const ATLAS_H = 48;
+pub const ATLAS_BYTES = 6144;
+
+// Batch word offsets.
+pub const B_KIND = 0;
+pub const B_CLIP_X0 = 1;
+pub const B_CLIP_Y0 = 2;
+pub const B_CLIP_X1 = 3;
+pub const B_CLIP_Y1 = 4;
+pub const B_LAYER_ID = 5;
+pub const B_LAYER_DEPTH = 6;
+pub const B_OPACITY = 7;
+pub const B_FIRST_INST = 8;
+pub const B_INST_COUNT = 9;
+pub const B_FIRST_CMD = 10;
+
+// Instance word offsets.
+pub const I_X = 0;
+pub const I_Y = 1;
+pub const I_W = 2;
+pub const I_H = 3;
+pub const I_RADIUS = 4;
+pub const I_THICKNESS = 5;
+pub const I_COLOR = 6;
+pub const I_OPACITY = 7;
+pub const I_SHAPE = 8;
+pub const I_GLYPH = 9;
+pub const I_SCALE = 10;
+pub const I_FLAGS = 11;
+
+// Header word offsets.
+const H_MAGIC = 0;
+const H_VERSION = 1;
+const H_WORDS = 2;
+const H_VIEW_W = 3;
+const H_VIEW_H = 4;
+const H_BATCH_CAP = 5;
+const H_BATCH_OFF = 6;
+const H_BATCH_COUNT = 7;
+const H_INST_CAP = 8;
+const H_INST_COUNT = 9;
+const H_CLEAR = 10;
+const H_HAS_CLEAR = 11;
+const H_ERROR = 12;
+const H_CMD_COUNT = 13;
+const H_DAMAGE_X = 14;
+const H_DAMAGE_Y = 15;
+const H_DAMAGE_W = 16;
+const H_DAMAGE_H = 17;
+const H_DAMAGE_FLAGS = 18;
+
+// Transient encoder cursor words. They live in the caller arena so helper
+// functions can share state without hidden allocation; hdr_ok ignores them.
+const H_CUR_X0 = 19;
+const H_CUR_Y0 = 20;
+const H_CUR_X1 = 21;
+const H_CUR_Y1 = 22;
+const H_OFF_X = 23;
+const H_OFF_Y = 24;
+const H_ALPHA = 25;
+const H_LAYER_ID = 26;
+const H_LAYER_DEPTH = 27;
+const H_CLIP_DEPTH = 28;
+const H_OFF_DEPTH = 29;
+const H_CMD_INDEX = 30;
+
+pub struct Rect {
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64
+}
+
+// ---------------------------------------------------------------------------
+// Bounds and validation helpers.
+
+fn sat_add(a: i64, b: i64) i64 {
+    if (b > 0 && a > 9223372036854775807 - b) { return 9223372036854775807; }
+    if (b < 0 && a < -9223372036854775807 - 1 - b) { return -9223372036854775807 - 1; }
+    return a + b;
+}
+
+fn in_i32(v: i64) bool {
+    return v >= -2147483648 && v <= 2147483647;
+}
+
+fn min_i64(a: i64, b: i64) i64 {
+    if (a < b) { return a; }
+    return b;
+}
+
+fn max_i64(a: i64, b: i64) i64 {
+    if (a > b) { return a; }
+    return b;
+}
+
+fn hdr_ok(state: []mut i64) i64 {
+    if (len(state) < self::HDR_WORDS) { return 0; }
+    if (state[self::H_MAGIC] != self::MAGIC) { return 0; }
+    if (state[self::H_VERSION] != self::VERSION) { return 0; }
+    let vw = state[self::H_VIEW_W];
+    let vh = state[self::H_VIEW_H];
+    if (vw < 0 || vh < 0 || vw > self::MAX_VIEWPORT || vh > self::MAX_VIEWPORT) { return 0; }
+    let cap = state[self::H_BATCH_CAP];
+    if (cap < 1 || cap > self::MAX_BATCHES) { return 0; }
+    if (state[self::H_BATCH_OFF] != self::HDR_WORDS) { return 0; }
+    let total = self::HDR_WORDS + cap * self::BATCH_WORDS;
+    if (state[self::H_WORDS] != total || total > len(state)) { return 0; }
+    let bc = state[self::H_BATCH_COUNT];
+    if (bc < 0 || bc > cap) { return 0; }
+    let icap = state[self::H_INST_CAP];
+    if (icap < 1 || icap > self::MAX_INSTANCES) { return 0; }
+    let ic = state[self::H_INST_COUNT];
+    if (ic < 0 || ic > icap) { return 0; }
+    let df = state[self::H_DAMAGE_FLAGS];
+    if (df < self::DAMAGE_NONE || df > self::DAMAGE_FULL) { return 0; }
+    return 1;
+}
+
+fn batch_base(state: []mut i64, idx: i64) i64 {
+    return state[self::H_BATCH_OFF] + idx * self::BATCH_WORDS;
+}
+
+fn write_i32(inst: []mut u8, base: i64, value: i64) {
+    let u = value & 4294967295;
+    inst[base] = (u & 255).trunc_u8();
+    inst[base + 1] = ((u >> 8) & 255).trunc_u8();
+    inst[base + 2] = ((u >> 16) & 255).trunc_u8();
+    inst[base + 3] = ((u >> 24) & 255).trunc_u8();
+}
+
+// ---------------------------------------------------------------------------
+// Arena sizing and initialization.
+
+pub fn arena_words(max_batches: i64) i64 {
+    if (max_batches < 1 || max_batches > self::MAX_BATCHES) { return -1; }
+    return self::HDR_WORDS + max_batches * self::BATCH_WORDS;
+}
+
+pub fn instance_bytes(max_instances: i64) i64 {
+    if (max_instances < 1 || max_instances > self::MAX_INSTANCES) { return -1; }
+    return max_instances * self::INST_BYTES;
+}
+
+// Initialize caller-owned state and instance buffers. The instance capacity
+// is floor(len(inst) / INST_BYTES) and must be at least one. Returns the used
+// state subrange, or an empty slice when the arguments cannot work.
+pub fn init(mem: []mut i64, inst: []mut u8, width: i64, height: i64,
+            max_batches: i64) []mut i64 {
+    let none: []mut i64 = 0;
+    if (width < 0 || height < 0 || width > self::MAX_VIEWPORT || height > self::MAX_VIEWPORT) {
+        return none;
+    }
+    let need = self::arena_words(max_batches);
+    if (need < 0 || need > len(mem)) { return none; }
+    let icap = len(inst) / self::INST_BYTES;
+    if (icap < 1 || icap > self::MAX_INSTANCES) { return none; }
+    var i = 0;
+    while (i < need) {
+        mem[i] = 0;
+        i = i + 1;
+    }
+    mem[self::H_MAGIC] = self::MAGIC;
+    mem[self::H_VERSION] = self::VERSION;
+    mem[self::H_WORDS] = need;
+    mem[self::H_VIEW_W] = width;
+    mem[self::H_VIEW_H] = height;
+    mem[self::H_BATCH_CAP] = max_batches;
+    mem[self::H_BATCH_OFF] = self::HDR_WORDS;
+    mem[self::H_BATCH_COUNT] = 0;
+    mem[self::H_INST_CAP] = icap;
+    mem[self::H_INST_COUNT] = 0;
+    mem[self::H_CLEAR] = 0;
+    mem[self::H_HAS_CLEAR] = 0;
+    mem[self::H_ERROR] = 0;
+    mem[self::H_CMD_COUNT] = 0;
+    mem[self::H_DAMAGE_X] = 0;
+    mem[self::H_DAMAGE_Y] = 0;
+    mem[self::H_DAMAGE_W] = 0;
+    mem[self::H_DAMAGE_H] = 0;
+    mem[self::H_DAMAGE_FLAGS] = self::DAMAGE_NONE;
+    return mem[0..need];
+}
+
+// Change the logical viewport without rebuilding caller buffers.
+pub fn resize(state: []mut i64, width: i64, height: i64) i64 {
+    if (self::hdr_ok(state) == 0) { return self::ERR_INVALID; }
+    if (width < 0 || height < 0 || width > self::MAX_VIEWPORT || height > self::MAX_VIEWPORT) {
+        return self::ERR_RANGE;
+    }
+    state[self::H_VIEW_W] = width;
+    state[self::H_VIEW_H] = height;
+    return 0;
+}
+
+// Fill the deterministic R8 glyph atlas from gui_font. Unused cell padding is
+// zero. Returns 0 on success or ERR_INVALID when out is too small.
+pub fn build_atlas(out: []mut u8) i64 {
+    if (len(out) < self::ATLAS_BYTES) { return self::ERR_INVALID; }
+    var i = 0;
+    while (i < self::ATLAS_BYTES) {
+        out[i] = 0;
+        i = i + 1;
+    }
+    let on: u8 = 255;
+    var g = 0;
+    while (g < gui_font::COUNT) {
+        let code = g + gui_font::FIRST;
+        let cx = (g % self::ATLAS_COLS) * self::ATLAS_CELL;
+        let cy = (g / self::ATLAS_COLS) * self::ATLAS_CELL;
+        var col = 0;
+        while (col < gui_font::GLYPH_WIDTH) {
+            let bits = gui_font::glyph_col(code, col);
+            var row = 0;
+            while (row < gui_font::GLYPH_HEIGHT) {
+                if (((bits >> row) & 1) != 0) {
+                    out[(cy + row) * self::ATLAS_W + cx + col] = on;
+                }
+                row = row + 1;
+            }
+            col = col + 1;
+        }
+        g = g + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Read-only inspection API.
+
+pub fn valid(state: []mut i64) i64 {
+    return self::hdr_ok(state);
+}
+
+pub fn batch_count(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return 0; }
+    return state[self::H_BATCH_COUNT];
+}
+
+pub fn instance_count(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return 0; }
+    return state[self::H_INST_COUNT];
+}
+
+pub fn instance_bytes_used(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return 0; }
+    return state[self::H_INST_COUNT] * self::INST_BYTES;
+}
+
+pub fn clear_color(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return 0; }
+    return state[self::H_CLEAR];
+}
+
+pub fn has_clear(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return 0; }
+    return state[self::H_HAS_CLEAR];
+}
+
+pub fn last_error(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return self::ERR_INVALID; }
+    return state[self::H_ERROR];
+}
+
+pub fn cmd_count(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return 0; }
+    return state[self::H_CMD_COUNT];
+}
+
+pub fn damage_flags(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return self::DAMAGE_NONE; }
+    return state[self::H_DAMAGE_FLAGS];
+}
+
+pub fn damage(state: []mut i64) self::Rect {
+    var r = self::Rect { x: 0, y: 0, w: 0, h: 0 };
+    if (self::hdr_ok(state) == 0) { return r; }
+    r.x = state[self::H_DAMAGE_X];
+    r.y = state[self::H_DAMAGE_Y];
+    r.w = state[self::H_DAMAGE_W];
+    r.h = state[self::H_DAMAGE_H];
+    return r;
+}
+
+pub fn viewport_w(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return 0; }
+    return state[self::H_VIEW_W];
+}
+
+pub fn viewport_h(state: []mut i64) i64 {
+    if (self::hdr_ok(state) == 0) { return 0; }
+    return state[self::H_VIEW_H];
+}
+
+pub fn batch_word(state: []mut i64, idx: i64, word: i64) i64 {
+    if (self::hdr_ok(state) == 0) { return 0; }
+    if (idx < 0 || idx >= state[self::H_BATCH_COUNT]) { return 0; }
+    if (word < 0 || word >= self::BATCH_WORDS) { return 0; }
+    return state[self::batch_base(state, idx) + word];
+}
+
+// Decode one little-endian i32 word from the caller's instance byte buffer.
+// Out-of-range indices return 0.
+pub fn instance_i32(inst: []u8, idx: i64, word: i64) i64 {
+    if (idx < 0 || word < 0 || word >= self::INST_WORDS) { return 0; }
+    let base = idx * self::INST_BYTES + word * 4;
+    if (base < 0 || base + 3 >= len(inst)) { return 0; }
+    let b0: i64 = inst[base];
+    let b1: i64 = inst[base + 1];
+    let b2: i64 = inst[base + 2];
+    let b3: i64 = inst[base + 3];
+    var v = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+    if ((v & 0x80000000) != 0) { v = v - 4294967296; }
+    return v;
+}
+
+// ---------------------------------------------------------------------------
+// Batch and instance emission.
+
+fn batch_matches(state: []mut i64, kind: i64) bool {
+    if (state[self::H_BATCH_COUNT] <= 0) { return false; }
+    let idx = state[self::H_BATCH_COUNT] - 1;
+    let base = self::batch_base(state, idx);
+    if (state[base + self::B_KIND] != kind) { return false; }
+    if (state[base + self::B_CLIP_X0] != state[self::H_CUR_X0]) { return false; }
+    if (state[base + self::B_CLIP_Y0] != state[self::H_CUR_Y0]) { return false; }
+    if (state[base + self::B_CLIP_X1] != state[self::H_CUR_X1]) { return false; }
+    if (state[base + self::B_CLIP_Y1] != state[self::H_CUR_Y1]) { return false; }
+    if (state[base + self::B_LAYER_ID] != state[self::H_LAYER_ID]) { return false; }
+    if (state[base + self::B_LAYER_DEPTH] != state[self::H_LAYER_DEPTH]) { return false; }
+    if (state[base + self::B_OPACITY] != state[self::H_ALPHA]) { return false; }
+    return true;
+}
+
+fn fail(state: []mut i64, code: i64) i64 {
+    state[self::H_ERROR] = code;
+    return code;
+}
+
+fn emit_instance(state: []mut i64, inst: []mut u8, kind: i64,
+                 x: i64, y: i64, w: i64, h: i64,
+                 radius: i64, thickness: i64, color: i64, opacity: i64,
+                 shape: i64, glyph: i64, scale: i64) i64 {
+    if (state[self::H_ERROR] != 0) { return 0; }
+    if (!self::in_i32(x) || !self::in_i32(y) || !self::in_i32(w) || !self::in_i32(h)) {
+        return self::fail(state, self::ERR_RANGE);
+    }
+    if (!self::in_i32(radius) || !self::in_i32(thickness)) {
+        return self::fail(state, self::ERR_RANGE);
+    }
+    let ic = state[self::H_INST_COUNT];
+    if (ic >= state[self::H_INST_CAP]) { return self::fail(state, self::ERR_FULL); }
+    let new_batch = !self::batch_matches(state, kind);
+    if (new_batch && state[self::H_BATCH_COUNT] >= state[self::H_BATCH_CAP]) {
+        return self::fail(state, self::ERR_FULL);
+    }
+    if (new_batch) {
+        let bi = state[self::H_BATCH_COUNT];
+        let base = self::batch_base(state, bi);
+        var z = 0;
+        while (z < self::BATCH_WORDS) {
+            state[base + z] = 0;
+            z = z + 1;
+        }
+        state[base + self::B_KIND] = kind;
+        state[base + self::B_CLIP_X0] = state[self::H_CUR_X0];
+        state[base + self::B_CLIP_Y0] = state[self::H_CUR_Y0];
+        state[base + self::B_CLIP_X1] = state[self::H_CUR_X1];
+        state[base + self::B_CLIP_Y1] = state[self::H_CUR_Y1];
+        state[base + self::B_LAYER_ID] = state[self::H_LAYER_ID];
+        state[base + self::B_LAYER_DEPTH] = state[self::H_LAYER_DEPTH];
+        state[base + self::B_OPACITY] = opacity;
+        state[base + self::B_FIRST_INST] = ic;
+        state[base + self::B_INST_COUNT] = 0;
+        state[base + self::B_FIRST_CMD] = state[self::H_CMD_INDEX];
+        state[self::H_BATCH_COUNT] = bi + 1;
+    }
+    let ib = ic * self::INST_BYTES;
+    self::write_i32(inst, ib, x);
+    self::write_i32(inst, ib + 4, y);
+    self::write_i32(inst, ib + 8, w);
+    self::write_i32(inst, ib + 12, h);
+    self::write_i32(inst, ib + 16, radius);
+    self::write_i32(inst, ib + 20, thickness);
+    self::write_i32(inst, ib + 24, color & 4294967295);
+    self::write_i32(inst, ib + 28, opacity);
+    self::write_i32(inst, ib + 32, shape);
+    self::write_i32(inst, ib + 36, glyph);
+    self::write_i32(inst, ib + 40, scale);
+    self::write_i32(inst, ib + 44, 0);
+    state[self::H_INST_COUNT] = ic + 1;
+    let last = state[self::H_BATCH_COUNT] - 1;
+    let lb = self::batch_base(state, last);
+    state[lb + self::B_INST_COUNT] = state[lb + self::B_INST_COUNT] + 1;
+    return 1;
+}
+
+// Emit a rect/rounded-rect/border SDF instance, culling degenerate and
+// fully clipped shapes before touching the instance buffer.
+fn emit_sdf(state: []mut i64, inst: []mut u8, x: i64, y: i64, w: i64, h: i64,
+            radius: i64, thickness: i64, color: i64, shape: i64) i64 {
+    if (state[self::H_ERROR] != 0) { return 0; }
+    if (w <= 0 || h <= 0) { return 0; }
+    let cx0 = state[self::H_CUR_X0];
+    let cy0 = state[self::H_CUR_Y0];
+    let cx1 = state[self::H_CUR_X1];
+    let cy1 = state[self::H_CUR_Y1];
+    if (cx1 <= cx0 || cy1 <= cy0) { return 0; }
+    let x1 = self::sat_add(x, w);
+    let y1 = self::sat_add(y, h);
+    if (x >= cx1 || x1 <= cx0 || y >= cy1 || y1 <= cy0) { return 0; }
+    let alpha = state[self::H_ALPHA];
+    let ca = ((color & 255) * alpha) / 255;
+    if (ca <= 0) { return 0; }
+    var r = radius;
+    var t = thickness;
+    if (shape == self::SHAPE_RECT) { r = 0; t = 0; }
+    else {
+        let lim = self::min_i64(w, h) / 2;
+        if (r < 0) { r = 0; }
+        if (r > lim) { r = lim; }
+        if (shape == self::SHAPE_ROUNDED) { t = 0; }
+        else if (t <= 0) { return 0; }
+    }
+    return self::emit_instance(state, inst, self::BATCH_SDF, x, y, w, h,
+                               r, t, color, alpha, shape, 0, 0);
+}
+
+// Decode one text run into glyph quad instances. Pen advance matches gui_sw
+// (6 * scale pixels per byte); fully clipped glyphs are skipped but still
+// advance the pen. Bytes outside printable ASCII map to the '?' cell.
+fn emit_text(state: []mut i64, inst: []mut u8, text: []u8,
+             tx: i64, ty: i64, color: i64, off: i64, tlen: i64, scale: i64) i64 {
+    if (state[self::H_ERROR] != 0) { return 0; }
+    let alpha = state[self::H_ALPHA];
+    if (((color & 255) * alpha) / 255 <= 0) { return 0; }
+    let cx0 = state[self::H_CUR_X0];
+    let cy0 = state[self::H_CUR_Y0];
+    let cx1 = state[self::H_CUR_X1];
+    let cy1 = state[self::H_CUR_Y1];
+    let gw = gui_font::GLYPH_WIDTH * scale;
+    let gh = gui_font::GLYPH_HEIGHT * scale;
+    let advance = gui_font::ADVANCE * scale;
+    var pen = tx;
+    var i = 0;
+    while (i < tlen) {
+        let code: i64 = text[off + i];
+        var gidx = 31;
+        if (code >= gui_font::FIRST && code <= gui_font::LAST) {
+            gidx = code - gui_font::FIRST;
+        }
+        if (cx1 > cx0 && cy1 > cy0) {
+            let x1 = self::sat_add(pen, gw);
+            let y1 = self::sat_add(ty, gh);
+            if (pen < cx1 && x1 > cx0 && ty < cy1 && y1 > cy0) {
+                let rc = self::emit_instance(state, inst, self::BATCH_GLYPH,
+                                             pen, ty, gw, gh, 0, 0, color, alpha,
+                                             self::SHAPE_GLYPH, gidx, scale);
+                if (rc < 0) { return rc; }
+            }
+        }
+        pen = self::sat_add(pen, advance);
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Frame encoding.
+
+fn clamp_damage(state: []mut i64, dx: i64, dy: i64, dw: i64, dh: i64) {
+    state[self::H_DAMAGE_X] = 0;
+    state[self::H_DAMAGE_Y] = 0;
+    state[self::H_DAMAGE_W] = 0;
+    state[self::H_DAMAGE_H] = 0;
+    state[self::H_DAMAGE_FLAGS] = self::DAMAGE_NONE;
+    if (dw <= 0 || dh <= 0) { return; }
+    let vw = state[self::H_VIEW_W];
+    let vh = state[self::H_VIEW_H];
+    if (vw <= 0 || vh <= 0) { return; }
+    let x1 = self::sat_add(dx, dw);
+    let y1 = self::sat_add(dy, dh);
+    let x0 = self::max_i64(0, self::min_i64(dx, vw));
+    let y0 = self::max_i64(0, self::min_i64(dy, vh));
+    let cx1 = self::max_i64(0, self::min_i64(x1, vw));
+    let cy1 = self::max_i64(0, self::min_i64(y1, vh));
+    if (cx1 <= x0 || cy1 <= y0) { return; }
+    let w = cx1 - x0;
+    let h = cy1 - y0;
+    state[self::H_DAMAGE_X] = x0;
+    state[self::H_DAMAGE_Y] = y0;
+    state[self::H_DAMAGE_W] = w;
+    state[self::H_DAMAGE_H] = h;
+    if (x0 == 0 && y0 == 0 && w == vw && h == vh) {
+        state[self::H_DAMAGE_FLAGS] = self::DAMAGE_FULL;
+    } else {
+        state[self::H_DAMAGE_FLAGS] = self::DAMAGE_PARTIAL;
+    }
+}
+
+fn intersect_clip(state: []mut i64, rx: i64, ry: i64, rw: i64, rh: i64) {
+    let sx = self::sat_add(rx, state[self::H_OFF_X]);
+    let sy = self::sat_add(ry, state[self::H_OFF_Y]);
+    let ex = self::sat_add(sx, rw);
+    let ey = self::sat_add(sy, rh);
+    var nx0 = state[self::H_CUR_X0];
+    if (sx > nx0) { nx0 = sx; }
+    var ny0 = state[self::H_CUR_Y0];
+    if (sy > ny0) { ny0 = sy; }
+    var nx1 = state[self::H_CUR_X1];
+    if (ex < nx1) { nx1 = ex; }
+    var ny1 = state[self::H_CUR_Y1];
+    if (ey < ny1) { ny1 = ey; }
+    if (nx1 < nx0) { nx1 = nx0; }
+    if (ny1 < ny0) { ny1 = ny0; }
+    state[self::H_CUR_X0] = nx0;
+    state[self::H_CUR_Y0] = ny0;
+    state[self::H_CUR_X1] = nx1;
+    state[self::H_CUR_Y1] = ny1;
+}
+
+// Encode one draw-list frame. damage_* is the conservative damaged rectangle
+// from gui_core::last_damage() (or the full viewport). Returns OK (0) or a
+// negative error; errors stop the scan and are stored in state.
+pub fn encode(state: []mut i64, inst: []mut u8, cmds: []i64, text: []u8,
+              damage_x: i64, damage_y: i64, damage_w: i64, damage_h: i64) i64 {
+    if (self::hdr_ok(state) == 0) { return self::ERR_INVALID; }
+    if (len(inst) < state[self::H_INST_CAP] * self::INST_BYTES) {
+        state[self::H_ERROR] = self::ERR_INVALID;
+        return self::ERR_INVALID;
+    }
+    if (len(cmds) % gui_draw::CMD_WORDS != 0) {
+        state[self::H_ERROR] = self::ERR_INVALID;
+        return self::ERR_INVALID;
+    }
+    state[self::H_BATCH_COUNT] = 0;
+    state[self::H_INST_COUNT] = 0;
+    state[self::H_CLEAR] = 0;
+    state[self::H_HAS_CLEAR] = 0;
+    state[self::H_ERROR] = 0;
+    state[self::H_CMD_COUNT] = 0;
+    state[self::H_CMD_INDEX] = 0;
+    state[self::H_CUR_X0] = 0;
+    state[self::H_CUR_Y0] = 0;
+    state[self::H_CUR_X1] = state[self::H_VIEW_W];
+    state[self::H_CUR_Y1] = state[self::H_VIEW_H];
+    state[self::H_OFF_X] = 0;
+    state[self::H_OFF_Y] = 0;
+    state[self::H_ALPHA] = 255;
+    state[self::H_LAYER_ID] = self::LAYER_NONE;
+    state[self::H_LAYER_DEPTH] = 0;
+    state[self::H_CLIP_DEPTH] = 0;
+    state[self::H_OFF_DEPTH] = 0;
+    self::clamp_damage(state, damage_x, damage_y, damage_w, damage_h);
+
+    var clip_stack: [128]i64 = [];
+    var off_stack: [64]i64 = [];
+    var layer_clip: [64]i64 = [];
+    var layer_alpha: [16]i64 = [];
+    var layer_ids: [16]i64 = [];
+
+    let count = len(cmds) / gui_draw::CMD_WORDS;
+    var i = 0;
+    while (i < count) {
+        let b = i * gui_draw::CMD_WORDS;
+        let op = cmds[b];
+        state[self::H_CMD_INDEX] = i;
+        if (op == gui_draw::OP_CLEAR) {
+            if (state[self::H_BATCH_COUNT] != 0 || state[self::H_INST_COUNT] != 0) {
+                self::fail(state, self::ERR_SEQUENCE);
+                i = count;
+                break;
+            }
+            state[self::H_CLEAR] = cmds[b + 1] & 4294967295;
+            state[self::H_HAS_CLEAR] = 1;
+        } else if (op == gui_draw::OP_RECT || op == gui_draw::OP_ROUNDED_RECT ||
+                   op == gui_draw::OP_BORDER) {
+            let x = self::sat_add(cmds[b + 1], state[self::H_OFF_X]);
+            let y = self::sat_add(cmds[b + 2], state[self::H_OFF_Y]);
+            let w = cmds[b + 3];
+            let h = cmds[b + 4];
+            if (op == gui_draw::OP_RECT) {
+                let rc = self::emit_sdf(state, inst, x, y, w, h, 0, 0,
+                                        cmds[b + 5], self::SHAPE_RECT);
+                if (rc < 0) { break; }
+            } else if (op == gui_draw::OP_ROUNDED_RECT) {
+                let rc = self::emit_sdf(state, inst, x, y, w, h, cmds[b + 5], 0,
+                                        cmds[b + 6], self::SHAPE_ROUNDED);
+                if (rc < 0) { break; }
+            } else {
+                let rc = self::emit_sdf(state, inst, x, y, w, h, cmds[b + 5],
+                                        cmds[b + 6], cmds[b + 7], self::SHAPE_BORDER);
+                if (rc < 0) { break; }
+            }
+        } else if (op == gui_draw::OP_CLIP_PUSH) {
+            let depth = state[self::H_CLIP_DEPTH];
+            if (depth >= self::MAX_STACK) { self::fail(state, self::ERR_DEPTH); break; }
+            let sb = depth * 4;
+            clip_stack[sb] = state[self::H_CUR_X0];
+            clip_stack[sb + 1] = state[self::H_CUR_Y0];
+            clip_stack[sb + 2] = state[self::H_CUR_X1];
+            clip_stack[sb + 3] = state[self::H_CUR_Y1];
+            state[self::H_CLIP_DEPTH] = depth + 1;
+            self::intersect_clip(state, cmds[b + 1], cmds[b + 2], cmds[b + 3], cmds[b + 4]);
+        } else if (op == gui_draw::OP_CLIP_POP) {
+            let depth = state[self::H_CLIP_DEPTH];
+            if (depth == 0) { self::fail(state, self::ERR_STACK); break; }
+            let nd = depth - 1;
+            state[self::H_CLIP_DEPTH] = nd;
+            let sb = nd * 4;
+            state[self::H_CUR_X0] = clip_stack[sb];
+            state[self::H_CUR_Y0] = clip_stack[sb + 1];
+            state[self::H_CUR_X1] = clip_stack[sb + 2];
+            state[self::H_CUR_Y1] = clip_stack[sb + 3];
+        } else if (op == gui_draw::OP_OFFSET_PUSH) {
+            let depth = state[self::H_OFF_DEPTH];
+            if (depth >= self::MAX_STACK) { self::fail(state, self::ERR_DEPTH); break; }
+            let sb = depth * 2;
+            off_stack[sb] = state[self::H_OFF_X];
+            off_stack[sb + 1] = state[self::H_OFF_Y];
+            state[self::H_OFF_DEPTH] = depth + 1;
+            state[self::H_OFF_X] = self::sat_add(state[self::H_OFF_X], cmds[b + 1]);
+            state[self::H_OFF_Y] = self::sat_add(state[self::H_OFF_Y], cmds[b + 2]);
+        } else if (op == gui_draw::OP_OFFSET_POP) {
+            let depth = state[self::H_OFF_DEPTH];
+            if (depth == 0) { self::fail(state, self::ERR_STACK); break; }
+            let nd = depth - 1;
+            state[self::H_OFF_DEPTH] = nd;
+            let sb = nd * 2;
+            state[self::H_OFF_X] = off_stack[sb];
+            state[self::H_OFF_Y] = off_stack[sb + 1];
+        } else if (op == gui_draw::OP_LAYER_PUSH) {
+            let depth = state[self::H_LAYER_DEPTH];
+            if (depth >= self::MAX_LAYERS) { self::fail(state, self::ERR_DEPTH); break; }
+            let opacity = cmds[b + 6];
+            if (opacity < 0 || opacity > 255) { self::fail(state, self::ERR_RANGE); break; }
+            let sb = depth * 4;
+            layer_clip[sb] = state[self::H_CUR_X0];
+            layer_clip[sb + 1] = state[self::H_CUR_Y0];
+            layer_clip[sb + 2] = state[self::H_CUR_X1];
+            layer_clip[sb + 3] = state[self::H_CUR_Y1];
+            layer_alpha[depth] = state[self::H_ALPHA];
+            layer_ids[depth] = state[self::H_LAYER_ID];
+            state[self::H_LAYER_DEPTH] = depth + 1;
+            state[self::H_LAYER_ID] = cmds[b + 1];
+            state[self::H_ALPHA] = (state[self::H_ALPHA] * opacity) / 255;
+            self::intersect_clip(state, cmds[b + 2], cmds[b + 3], cmds[b + 4], cmds[b + 5]);
+        } else if (op == gui_draw::OP_LAYER_POP) {
+            let depth = state[self::H_LAYER_DEPTH];
+            if (depth == 0) { self::fail(state, self::ERR_STACK); break; }
+            let nd = depth - 1;
+            state[self::H_LAYER_DEPTH] = nd;
+            let sb = nd * 4;
+            state[self::H_CUR_X0] = layer_clip[sb];
+            state[self::H_CUR_Y0] = layer_clip[sb + 1];
+            state[self::H_CUR_X1] = layer_clip[sb + 2];
+            state[self::H_CUR_Y1] = layer_clip[sb + 3];
+            state[self::H_ALPHA] = layer_alpha[nd];
+            state[self::H_LAYER_ID] = layer_ids[nd];
+        } else if (op == gui_draw::OP_TEXT) {
+            let x = self::sat_add(cmds[b + 1], state[self::H_OFF_X]);
+            let y = self::sat_add(cmds[b + 2], state[self::H_OFF_Y]);
+            let color = cmds[b + 3];
+            let off = cmds[b + 4];
+            let tlen = cmds[b + 5];
+            let scale = cmds[b + 6];
+            if (scale < 1 || scale > self::MAX_SCALE) {
+                self::fail(state, self::ERR_RANGE);
+                break;
+            }
+            if (off < 0 || tlen < 0 || off > len(text) || tlen > len(text) - off) {
+                self::fail(state, self::ERR_RANGE);
+                break;
+            }
+            let rc = self::emit_text(state, inst, text, x, y, color, off, tlen, scale);
+            if (rc < 0) { break; }
+        } else {
+            self::fail(state, self::ERR_INVALID);
+            break;
+        }
+        state[self::H_CMD_COUNT] = i + 1;
+        i = i + 1;
+    }
+    if (state[self::H_ERROR] == 0) {
+        if (state[self::H_CLIP_DEPTH] != 0 || state[self::H_OFF_DEPTH] != 0 ||
+            state[self::H_LAYER_DEPTH] != 0) {
+            self::fail(state, self::ERR_STACK);
+        }
+    }
+    return state[self::H_ERROR];
+}

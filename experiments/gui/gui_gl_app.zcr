@@ -1,0 +1,897 @@
+// gui_gl_app — optional Linux GLFW + OpenGL 3.3 core prototype and entry.
+//
+// This is a Linux validation path for the pure-Zincar renderer boundary. It
+// is NOT the final macOS backend: macOS targets AppKit/CAMetalLayer/Metal
+// through a separate minimal Objective-C shim (see experiments/gui/README.md).
+//
+// Build (Linux x86-64; see experiments/gui/README.md):
+//
+//   ./bin/zincar emit-c-abi --c-entry --safe --opt experiments/gui/gui_gl_app.zcr \
+//       --module-source experiments/gui/gui_draw.zcr \
+//       --module-source experiments/gui/gui_font.zcr \
+//       --module-source experiments/gui/gui_core.zcr \
+//       --module-source experiments/gui/gui_gpu.zcr > /tmp/gui_gl.s
+//   cc -std=c11 -c experiments/gui/gui_host_shim.c -o /tmp/gui_path_shim.o
+//   cc -std=c11 -no-pie /tmp/gui_gl.s /tmp/gui_path_shim.o \
+//       -lglfw -lGL -lpthread -ldl -lm -o /tmp/gui_gl
+//   ZC_GUI_SMOKE_FRAMES=3 /tmp/gui_gl   # bounded startup/present smoke
+//
+// All window setup, input translation, scene construction, batching, shader
+// sources, pipeline setup, instance upload, scissor/draw calls and hosted
+// entry live in this pure-Zincar translation unit plus the pure gui_gpu
+// encoder. gui_host_shim.c contains only the minimal operations listed at the
+// top of that file.
+use gui_draw
+use gui_font
+use gui_core
+use gui_gpu
+
+// ---------------------------------------------------------------------------
+// FFI declarations (current hosted C ABI: opaque handles, scalar/float
+// transport, str/cbytes, borrowed single-element out pointers, callbacks).
+
+extern "C" opaque Monitor;
+extern "C" opaque Window;
+
+extern "C" fn glfwInit() i32;
+extern "C" fn glfwTerminate() void;
+extern "C" fn glfwWindowHint(hint: i32, value: i32) void;
+extern "C" fn glfwCreateWindow(width: i32, height: i32, title: str,
+                               monitor: Monitor, share: Window) Window;
+extern "C" fn glfwDestroyWindow(window: Window) void;
+extern "C" fn glfwMakeContextCurrent(window: Window) void;
+extern "C" fn glfwSwapInterval(interval: i32) void;
+extern "C" fn glfwWindowShouldClose(window: Window) i32;
+extern "C" fn glfwPollEvents() void;
+extern "C" fn glfwWaitEvents() void;
+extern "C" fn glfwSwapBuffers(window: Window) void;
+extern "C" unsafe fn glfwGetFramebufferSize(window: Window, width: *i32,
+                                             height: *i32) void;
+extern "C" fn glfwSetKeyCallback(window: Window,
+    cb: extern "C" fn(Window, i32, i32, i32, i32) void) void;
+extern "C" fn glfwSetCharCallback(window: Window,
+    cb: extern "C" fn(Window, u32) void) void;
+extern "C" fn glfwSetCursorPosCallback(window: Window,
+    cb: extern "C" fn(Window, f64, f64) void) void;
+extern "C" fn glfwSetMouseButtonCallback(window: Window,
+    cb: extern "C" fn(Window, i32, i32, i32) void) void;
+extern "C" fn glfwSetScrollCallback(window: Window,
+    cb: extern "C" fn(Window, f64, f64) void) void;
+extern "C" fn glfwSetFramebufferSizeCallback(window: Window,
+    cb: extern "C" fn(Window, i32, i32) void) void;
+extern "C" fn glfwSetWindowCloseCallback(window: Window,
+    cb: extern "C" fn(Window) void) void;
+
+extern "C" fn glGetError() u32;
+extern "C" fn glViewport(x: i32, y: i32, width: i32, height: i32) void;
+extern "C" fn glEnable(cap: u32) void;
+extern "C" fn glDisable(cap: u32) void;
+extern "C" fn glBlendFunc(src: u32, dst: u32) void;
+extern "C" fn glScissor(x: i32, y: i32, width: i32, height: i32) void;
+extern "C" fn glClear(mask: u32) void;
+extern "C" fn glPixelStorei(pname: u32, param: i32) void;
+extern "C" fn glActiveTexture(texture: u32) void;
+extern "C" unsafe fn glGenTextures(count: i32, textures: *u32) void;
+extern "C" fn glBindTexture(target: u32, texture: u32) void;
+extern "C" fn glTexParameteri(target: u32, pname: u32, param: i32) void;
+extern "C" fn glTexImage2D(target: u32, level: i32, internal: i32,
+                           width: i32, height: i32, border: i32,
+                           format: u32, kind: u32, pixels: cbytes) void;
+extern "C" fn glCreateShader(kind: u32) u32;
+extern "C" fn glCompileShader(shader: u32) void;
+extern "C" unsafe fn glGetShaderiv(shader: u32, pname: u32, params: *i32) void;
+extern "C" fn glDeleteShader(shader: u32) void;
+extern "C" fn glCreateProgram() u32;
+extern "C" fn glAttachShader(program: u32, shader: u32) void;
+extern "C" fn glLinkProgram(program: u32) void;
+extern "C" unsafe fn glGetProgramiv(program: u32, pname: u32, params: *i32) void;
+extern "C" fn glUseProgram(program: u32) void;
+extern "C" fn glDeleteProgram(program: u32) void;
+extern "C" fn glGetUniformLocation(program: u32, name: str) i32;
+extern "C" fn glUniform1i(location: i32, value: i32) void;
+extern "C" fn glUniform2i(location: i32, x: i32, y: i32) void;
+extern "C" unsafe fn glGenVertexArrays(count: i32, arrays: *u32) void;
+extern "C" fn glBindVertexArray(array: u32) void;
+extern "C" fn glEnableVertexAttribArray(index: u32) void;
+extern "C" unsafe fn glDeleteVertexArrays(count: i32, arrays: *u32) void;
+extern "C" unsafe fn glGenBuffers(count: i32, buffers: *u32) void;
+extern "C" fn glBindBuffer(target: u32, buffer: u32) void;
+extern "C" fn glBufferData(target: u32, size: i64, data: cbytes, usage: u32) void;
+extern "C" fn glBufferSubData(target: u32, offset: i64, size: i64,
+                              data: cbytes) void;
+extern "C" unsafe fn glDeleteBuffers(count: i32, buffers: *u32) void;
+extern "C" fn glDrawArraysInstanced(mode: u32, first: i32, count: i32,
+                                    instances: i32) void;
+
+// Minimal C shim boundaries (see gui_host_shim.c).
+extern "C" fn zc_gl_shader_source(shader: u32, src: str) void;
+extern "C" fn zc_gl_clear_color_rgba(color: u32) void;
+extern "C" fn zc_gl_vertex_attrib_ip_offset(index: u32, size: i32, kind: u32,
+                                             stride: i32, offset: i64) void;
+extern "C" fn zc_host_push_cursor(x: f64, y: f64) void;
+extern "C" fn zc_host_push_button(button: i32, action: i32) void;
+extern "C" fn zc_host_push_key(key: i32, action: i32, mods: i32) void;
+extern "C" fn zc_host_push_char(codepoint: u32) void;
+extern "C" fn zc_host_push_scroll(x: f64, y: f64) void;
+extern "C" fn zc_host_push_resize(width: i32, height: i32) void;
+extern "C" fn zc_host_push_close() void;
+extern "C" unsafe fn zc_host_next_event(kind: *i32, a: *i32, b: *i32,
+                                        c: *i32, d: *i32) i32;
+
+extern "C" fn getenv(name: str) cstr;
+
+// ---------------------------------------------------------------------------
+// Constants (GLFW 3.x, OpenGL 3.3 core).
+
+const GLFW_CONTEXT_VERSION_MAJOR = 0x00022002;
+const GLFW_CONTEXT_VERSION_MINOR = 0x00022003;
+const GLFW_OPENGL_PROFILE = 0x00022008;
+const GLFW_OPENGL_CORE_PROFILE = 0x00032001;
+const GLFW_OPENGL_FORWARD_COMPAT = 0x00022006;
+
+const GLFW_KEY_ESCAPE = 256;
+const GLFW_KEY_ENTER = 257;
+const GLFW_KEY_TAB = 258;
+const GLFW_KEY_BACKSPACE = 259;
+const GLFW_KEY_SPACE = 32;
+const GLFW_PRESS = 1;
+const GLFW_RELEASE = 0;
+
+const GL_COLOR_BUFFER_BIT = 0x00004000;
+const GL_TRIANGLES = 0x0004;
+const GL_BLEND = 0x0BE2;
+const GL_SCISSOR_TEST = 0x0C11;
+const GL_SRC_ALPHA = 0x0302;
+const GL_ONE_MINUS_SRC_ALPHA = 0x0303;
+const GL_ARRAY_BUFFER = 0x8892;
+const GL_DYNAMIC_DRAW = 0x88E8;
+const GL_INT = 0x1404;
+const GL_VERTEX_SHADER = 0x8B31;
+const GL_FRAGMENT_SHADER = 0x8B30;
+const GL_COMPILE_STATUS = 0x8B81;
+const GL_LINK_STATUS = 0x8B82;
+const GL_TEXTURE_2D = 0x0DE1;
+const GL_TEXTURE0 = 0x84C0;
+const GL_TEXTURE_MIN_FILTER = 0x2801;
+const GL_TEXTURE_MAG_FILTER = 0x2800;
+const GL_TEXTURE_WRAP_S = 0x2802;
+const GL_TEXTURE_WRAP_T = 0x2803;
+const GL_NEAREST = 0x2600;
+const GL_CLAMP_TO_EDGE = 0x812F;
+const GL_UNPACK_ALIGNMENT = 0x0CF5;
+const GL_RED = 0x1903;
+const GL_R8 = 0x8229;
+const GL_UNSIGNED_BYTE = 0x1401;
+
+// Shim event kinds (mirrors enum in gui_host_shim.c).
+const EV_MOVE = 1;
+const EV_BUTTON = 2;
+const EV_KEY = 3;
+const EV_CHAR = 4;
+const EV_SCROLL = 5;
+const EV_RESIZE = 6;
+const EV_CLOSE = 7;
+
+// Backend status codes.
+const GL_OK = 0;
+const GL_ERR_STATE = -10;
+const GL_ERR_ARG = -11;
+const GL_ERR_SHADER = -12;
+const GL_ERR_LINK = -13;
+const GL_ERR_GL = -14;
+const GL_ERR_FULL = -15;
+
+// Backend context word offsets (caller-owned []mut i64 of CTX_WORDS).
+const CTX_WORDS = 32;
+const C_MAGIC = 0;
+const C_VERSION = 1;
+const C_PROG_SDF = 2;
+const C_PROG_GLYPH = 3;
+const C_VAO = 4;
+const C_VBO = 5;
+const C_ATLAS = 6;
+const C_U_VIEW_SDF = 7;
+const C_U_VIEW_GLYPH = 8;
+const C_U_ATLAS_SDF = 9;
+const C_U_ATLAS_GLYPH = 10;
+const C_CAP_BYTES = 11;
+const C_ERROR = 12;
+const C_FRAMES = 13;
+const CTX_MAGIC = 0x5A474C33;
+
+// ---------------------------------------------------------------------------
+// Pure-Zincar shader sources. All geometry and color data is integer; the
+// shaders convert pixels/bytes to floats on the GPU, so the hosted Zincar
+// module never needs float literals or arithmetic.
+
+fn shader_vertex() str {
+    let s: str = "#version 330 core\nlayout(location = 0) in ivec4 a_rect;\nlayout(location = 1) in ivec4 a_params;\nlayout(location = 2) in ivec4 a_shape;\nuniform ivec2 u_viewport;\nout vec2 v_local;\nflat out ivec4 v_rect;\nflat out ivec4 v_params;\nflat out ivec4 v_shape;\nvoid main() {\n    vec2 corners[6] = vec2[6](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, 1.0), vec2(1.0, 0.0), vec2(1.0, 1.0));\n    vec2 c = corners[gl_VertexID];\n    vec2 size = vec2(float(a_rect.z), float(a_rect.w));\n    vec2 pos = vec2(float(a_rect.x), float(a_rect.y)) + c * size;\n    vec2 ndc = vec2((pos.x / float(u_viewport.x)) * 2.0 - 1.0, 1.0 - (pos.y / float(u_viewport.y)) * 2.0);\n    gl_Position = vec4(ndc, 0.0, 1.0);\n    v_local = c * size;\n    v_rect = a_rect;\n    v_params = a_params;\n    v_shape = a_shape;\n}\n";
+    return s;
+}
+
+fn shader_sdf_fragment() str {
+    let s: str = "#version 330 core\nin vec2 v_local;\nflat in ivec4 v_rect;\nflat in ivec4 v_params;\nflat in ivec4 v_shape;\nout vec4 frag_color;\nfloat sd_round_box(vec2 p, vec2 b, float r) {\n    vec2 q = abs(p) - b + vec2(r);\n    return length(max(q, vec2(0.0))) + min(max(q.x, q.y), 0.0) - r;\n}\nvoid main() {\n    int kind = v_shape.x;\n    uint c = uint(v_params.z);\n    float alpha = (float(c & 255u) / 255.0) * (float(v_params.w) / 255.0);\n    vec2 half_size = vec2(float(v_rect.z), float(v_rect.w)) * 0.5;\n    vec2 p = v_local - half_size;\n    float radius = float(v_params.x);\n    float d = sd_round_box(p, half_size, radius);\n    float cov = 1.0 - smoothstep(-0.5, 0.5, d);\n    if (kind == 2) {\n        float t = float(v_params.y);\n        vec2 inner_half = half_size - vec2(t);\n        if (inner_half.x > 0.0 && inner_half.y > 0.0) {\n            float ir = max(radius - t, 0.0);\n            ir = min(ir, min(inner_half.x, inner_half.y));\n            float di = sd_round_box(p, inner_half, ir);\n            float inner = 1.0 - smoothstep(-0.5, 0.5, di);\n            cov = cov * (1.0 - inner);\n        }\n    }\n    if (cov <= 0.0) { discard; }\n    alpha = alpha * cov;\n    if (alpha <= 0.0) { discard; }\n    vec3 rgb = vec3(float((c >> 24) & 255u), float((c >> 16) & 255u), float((c >> 8) & 255u)) / 255.0;\n    frag_color = vec4(rgb, alpha);\n}\n";
+    return s;
+}
+
+fn shader_glyph_fragment() str {
+    let s: str = "#version 330 core\nin vec2 v_local;\nflat in ivec4 v_params;\nflat in ivec4 v_shape;\nuniform sampler2D u_atlas;\nout vec4 frag_color;\nvoid main() {\n    int glyph = v_shape.y;\n    int scale = v_shape.z;\n    ivec2 gp = ivec2(floor(v_local / float(scale)));\n    if (gp.x < 0 || gp.x >= 5 || gp.y < 0 || gp.y >= 7) { discard; }\n    ivec2 cell = ivec2((glyph % 16) * 8, (glyph / 16) * 8);\n    float cov = texelFetch(u_atlas, cell + gp, 0).r;\n    if (cov <= 0.0) { discard; }\n    uint c = uint(v_params.z);\n    float alpha = (float(c & 255u) / 255.0) * (float(v_params.w) / 255.0) * cov;\n    vec3 rgb = vec3(float((c >> 24) & 255u), float((c >> 16) & 255u), float((c >> 8) & 255u)) / 255.0;\n    frag_color = vec4(rgb, alpha);\n}\n";
+    return s;
+}
+
+// ---------------------------------------------------------------------------
+// Callback bridge: pure-Zincar C exports forward GLFW events to the shim's
+// fixed event ring; the main loop translates them into gui_core input events.
+
+export "C" fn zc_on_key(window: Window, key: i32, scancode: i32,
+                        action: i32, mods: i32) void {
+    if (window == 0) { return; }
+    unsafe { zc_host_push_key(key, action, mods); }
+}
+
+export "C" fn zc_on_char(window: Window, codepoint: u32) void {
+    if (window == 0) { return; }
+    unsafe { zc_host_push_char(codepoint); }
+}
+
+export "C" fn zc_on_cursor(window: Window, x: f64, y: f64) void {
+    if (window == 0) { return; }
+    unsafe { zc_host_push_cursor(x, y); }
+}
+
+export "C" fn zc_on_mouse_button(window: Window, button: i32,
+                                  action: i32, mods: i32) void {
+    if (window == 0) { return; }
+    unsafe { zc_host_push_button(button, action); }
+}
+
+export "C" fn zc_on_scroll(window: Window, x: f64, y: f64) void {
+    if (window == 0) { return; }
+    unsafe { zc_host_push_scroll(x, y); }
+}
+
+export "C" fn zc_on_framebuffer_size(window: Window, width: i32,
+                                     height: i32) void {
+    if (window == 0) { return; }
+    unsafe { zc_host_push_resize(width, height); }
+}
+
+export "C" fn zc_on_close(window: Window) void {
+    if (window == 0) { return; }
+    unsafe { zc_host_push_close(); }
+}
+
+// ---------------------------------------------------------------------------
+// Window and GLFW lifecycle.
+
+fn install_callbacks(window: Window) {
+    unsafe {
+        glfwSetKeyCallback(window, &zc_on_key);
+        glfwSetCharCallback(window, &zc_on_char);
+        glfwSetCursorPosCallback(window, &zc_on_cursor);
+        glfwSetMouseButtonCallback(window, &zc_on_mouse_button);
+        glfwSetScrollCallback(window, &zc_on_scroll);
+        glfwSetFramebufferSizeCallback(window, &zc_on_framebuffer_size);
+        glfwSetWindowCloseCallback(window, &zc_on_close);
+    }
+}
+
+fn window_create(width: i32, height: i32, title: str) Window {
+    var window: Window = 0;
+    unsafe {
+        if (glfwInit() == 0) { return 0; }
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR.trunc_i32(), 3);
+        glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR.trunc_i32(), 3);
+        glfwWindowHint(GLFW_OPENGL_PROFILE.trunc_i32(), GLFW_OPENGL_CORE_PROFILE.trunc_i32());
+        glfwWindowHint(GLFW_OPENGL_FORWARD_COMPAT.trunc_i32(), 1);
+        window = glfwCreateWindow(width, height, title, 0, 0);
+        if (window == 0) {
+            glfwTerminate();
+            return 0;
+        }
+        glfwMakeContextCurrent(window);
+        glfwSwapInterval(1);
+        install_callbacks(window);
+    }
+    return window;
+}
+
+fn window_framebuffer_size(window: Window, out: []mut i64) i64 {
+    if (window == 0 || len(out) < 2) { return -1; }
+    var vw: [1]i32 = [];
+    var vh: [1]i32 = [];
+    unsafe { glfwGetFramebufferSize(window, ptr(vw), ptr(vh)); }
+    out[0] = vw[0];
+    out[1] = vh[0];
+    return 0;
+}
+
+fn window_should_close(window: Window) i64 {
+    if (window == 0) { return 1; }
+    var closed = 0;
+    unsafe { closed = glfwWindowShouldClose(window); }
+    return closed;
+}
+
+fn window_poll(window: Window) {
+    if (window == 0) { return; }
+    unsafe { glfwPollEvents(); }
+}
+
+fn window_wait(window: Window) {
+    if (window == 0) { return; }
+    unsafe { glfwWaitEvents(); }
+}
+
+fn window_swap(window: Window) {
+    if (window == 0) { return; }
+    unsafe { glfwSwapBuffers(window); }
+}
+
+fn window_destroy(window: Window) {
+    if (window == 0) { return; }
+    unsafe {
+        glfwDestroyWindow(window);
+        glfwTerminate();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GL pipeline, upload and draw.
+
+fn ctx_ok(ctx: []mut i64) i64 {
+    if (len(ctx) < CTX_WORDS) { return 0; }
+    if (ctx[C_MAGIC] != CTX_MAGIC) { return 0; }
+    if (ctx[C_VERSION] != 1) { return 0; }
+    return 1;
+}
+
+fn compile_shader(kind: i64, src: str) u32 {
+    var shader: u32 = 0;
+    unsafe {
+        shader = glCreateShader(kind.trunc_u32());
+        if (shader == 0) { return 0; }
+        zc_gl_shader_source(shader, src);
+        glCompileShader(shader);
+        var ok: [1]i32 = [];
+        glGetShaderiv(shader, GL_COMPILE_STATUS.trunc_u32(), ptr(ok));
+        if (ok[0] == 0) {
+            glDeleteShader(shader);
+            return 0;
+        }
+    }
+    return shader;
+}
+
+fn link_program(vertex: u32, fragment: u32) u32 {
+    var program: u32 = 0;
+    unsafe {
+        program = glCreateProgram();
+        if (program == 0) { return 0; }
+        glAttachShader(program, vertex);
+        glAttachShader(program, fragment);
+        glLinkProgram(program);
+        var ok: [1]i32 = [];
+        glGetProgramiv(program, GL_LINK_STATUS.trunc_u32(), ptr(ok));
+        if (ok[0] == 0) {
+            glDeleteProgram(program);
+            return 0;
+        }
+    }
+    return program;
+}
+
+fn gl_init(ctx: []mut i64, atlas: []mut u8, max_instance_bytes: i64) i64 {
+    if (len(ctx) < CTX_WORDS) { return GL_ERR_ARG; }
+    if (len(atlas) < gui_gpu::ATLAS_BYTES) { return GL_ERR_ARG; }
+    if (max_instance_bytes < gui_gpu::INST_BYTES || max_instance_bytes > 67108864) {
+        return GL_ERR_ARG;
+    }
+    var i = 0;
+    while (i < CTX_WORDS) {
+        ctx[i] = 0;
+        i = i + 1;
+    }
+    var vs: u32 = 0;
+    var fs_sdf: u32 = 0;
+    var fs_glyph: u32 = 0;
+    var prog_sdf: u32 = 0;
+    var prog_glyph: u32 = 0;
+    unsafe {
+        vs = compile_shader(GL_VERTEX_SHADER, shader_vertex());
+        if (vs == 0) { return GL_ERR_SHADER; }
+        fs_sdf = compile_shader(GL_FRAGMENT_SHADER, shader_sdf_fragment());
+        if (fs_sdf == 0) { glDeleteShader(vs); return GL_ERR_SHADER; }
+        fs_glyph = compile_shader(GL_FRAGMENT_SHADER, shader_glyph_fragment());
+        if (fs_glyph == 0) {
+            glDeleteShader(vs);
+            glDeleteShader(fs_sdf);
+            return GL_ERR_SHADER;
+        }
+        prog_sdf = link_program(vs, fs_sdf);
+        prog_glyph = link_program(vs, fs_glyph);
+        glDeleteShader(vs);
+        glDeleteShader(fs_sdf);
+        glDeleteShader(fs_glyph);
+        if (prog_sdf == 0 || prog_glyph == 0) {
+            if (prog_sdf != 0) { glDeleteProgram(prog_sdf); }
+            if (prog_glyph != 0) { glDeleteProgram(prog_glyph); }
+            return GL_ERR_LINK;
+        }
+        var tex_ids: [1]u32 = [];
+        glGenTextures(1, ptr(tex_ids));
+        if (tex_ids[0] == 0) {
+            glDeleteProgram(prog_sdf);
+            glDeleteProgram(prog_glyph);
+            return GL_ERR_GL;
+        }
+        let atlas_tex = tex_ids[0];
+        glActiveTexture(GL_TEXTURE0.trunc_u32());
+        glBindTexture(GL_TEXTURE_2D.trunc_u32(), atlas_tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT.trunc_u32(), 1);
+        glTexImage2D(GL_TEXTURE_2D.trunc_u32(), 0, GL_R8.trunc_i32(),
+                     gui_gpu::ATLAS_W.trunc_i32(), gui_gpu::ATLAS_H.trunc_i32(),
+                     0, GL_RED.trunc_u32(), GL_UNSIGNED_BYTE.trunc_u32(),
+                     atlas[0..gui_gpu::ATLAS_BYTES]);
+        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_MIN_FILTER.trunc_u32(), GL_NEAREST.trunc_i32());
+        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_MAG_FILTER.trunc_u32(), GL_NEAREST.trunc_i32());
+        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_S.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
+        glTexParameteri(GL_TEXTURE_2D.trunc_u32(), GL_TEXTURE_WRAP_T.trunc_u32(), GL_CLAMP_TO_EDGE.trunc_i32());
+
+        let u_view_sdf: i32 = glGetUniformLocation(prog_sdf, "u_viewport");
+        let u_atlas_sdf: i32 = glGetUniformLocation(prog_sdf, "u_atlas");
+        let u_view_glyph: i32 = glGetUniformLocation(prog_glyph, "u_viewport");
+        let u_atlas_glyph: i32 = glGetUniformLocation(prog_glyph, "u_atlas");
+        glUseProgram(prog_sdf);
+        if (u_atlas_sdf >= 0) { glUniform1i(u_atlas_sdf, 0); }
+        glUseProgram(prog_glyph);
+        if (u_atlas_glyph >= 0) { glUniform1i(u_atlas_glyph, 0); }
+
+        var vao_ids: [1]u32 = [];
+        glGenVertexArrays(1, ptr(vao_ids));
+        if (vao_ids[0] == 0) {
+            glDeleteProgram(prog_sdf);
+            glDeleteProgram(prog_glyph);
+            return GL_ERR_GL;
+        }
+        glBindVertexArray(vao_ids[0]);
+        var vbo_ids: [1]u32 = [];
+        glGenBuffers(1, ptr(vbo_ids));
+        if (vbo_ids[0] == 0) {
+            var del_vao: [1]u32 = [vao_ids[0]];
+            glDeleteVertexArrays(1, ptr(del_vao));
+            glDeleteProgram(prog_sdf);
+            glDeleteProgram(prog_glyph);
+            return GL_ERR_GL;
+        }
+        glBindBuffer(GL_ARRAY_BUFFER.trunc_u32(), vbo_ids[0]);
+        glBufferData(GL_ARRAY_BUFFER.trunc_u32(), max_instance_bytes, 0, GL_DYNAMIC_DRAW.trunc_u32());
+        zc_gl_vertex_attrib_ip_offset(0, 4, GL_INT.trunc_u32(),
+                                      gui_gpu::INST_BYTES.trunc_i32(), 0);
+        zc_gl_vertex_attrib_ip_offset(1, 4, GL_INT.trunc_u32(),
+                                      gui_gpu::INST_BYTES.trunc_i32(), 16);
+        zc_gl_vertex_attrib_ip_offset(2, 4, GL_INT.trunc_u32(),
+                                      gui_gpu::INST_BYTES.trunc_i32(), 32);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+        glEnableVertexAttribArray(2);
+
+        ctx[C_MAGIC] = CTX_MAGIC;
+        ctx[C_VERSION] = 1;
+        ctx[C_PROG_SDF] = prog_sdf;
+        ctx[C_PROG_GLYPH] = prog_glyph;
+        ctx[C_VAO] = vao_ids[0];
+        ctx[C_VBO] = vbo_ids[0];
+        ctx[C_ATLAS] = atlas_tex;
+        ctx[C_U_VIEW_SDF] = u_view_sdf;
+        ctx[C_U_VIEW_GLYPH] = u_view_glyph;
+        ctx[C_U_ATLAS_SDF] = u_atlas_sdf;
+        ctx[C_U_ATLAS_GLYPH] = u_atlas_glyph;
+        ctx[C_CAP_BYTES] = max_instance_bytes;
+        ctx[C_ERROR] = 0;
+        ctx[C_FRAMES] = 0;
+    }
+    return GL_OK;
+}
+
+fn gl_destroy(ctx: []mut i64) {
+    if (ctx_ok(ctx) == 0) { return; }
+    unsafe {
+        let prog_sdf = ctx[C_PROG_SDF];
+        let prog_glyph = ctx[C_PROG_GLYPH];
+        if (prog_sdf != 0) { glDeleteProgram(prog_sdf.trunc_u32()); }
+        if (prog_glyph != 0) { glDeleteProgram(prog_glyph.trunc_u32()); }
+        let vao = ctx[C_VAO];
+        if (vao != 0) {
+            var ids: [1]u32 = [vao.trunc_u32()];
+            glDeleteVertexArrays(1, ptr(ids));
+        }
+        let vbo = ctx[C_VBO];
+        if (vbo != 0) {
+            var ids: [1]u32 = [vbo.trunc_u32()];
+            glDeleteBuffers(1, ptr(ids));
+        }
+    }
+    ctx[C_MAGIC] = 0;
+}
+
+fn gl_render(ctx: []mut i64, state: []mut i64, inst: []mut u8, partial: i64) i64 {
+    if (ctx_ok(ctx) == 0) { return GL_ERR_STATE; }
+    if (gui_gpu::valid(state) == 0 || gui_gpu::last_error(state) != 0) {
+        return GL_ERR_STATE;
+    }
+    let vw = gui_gpu::viewport_w(state);
+    let vh = gui_gpu::viewport_h(state);
+    if (vw < 0 || vh < 0 || vw > gui_gpu::MAX_VIEWPORT || vh > gui_gpu::MAX_VIEWPORT) {
+        return GL_ERR_STATE;
+    }
+    if (vw == 0 || vh == 0) { return GL_OK; }
+    let inst_count = gui_gpu::instance_count(state);
+    let used = inst_count * gui_gpu::INST_BYTES;
+    if (len(inst) < used) { return GL_ERR_STATE; }
+    if (used > ctx[C_CAP_BYTES]) { return GL_ERR_FULL; }
+    let use_partial = partial != 0 && gui_gpu::damage_flags(state) == gui_gpu::DAMAGE_PARTIAL;
+    let damage = gui_gpu::damage(state);
+    let vw32 = vw.trunc_i32();
+    let vh32 = vh.trunc_i32();
+    var rc = GL_OK;
+    unsafe {
+        glViewport(0, 0, vw32, vh32);
+        glEnable(GL_BLEND.trunc_u32());
+        glBlendFunc(GL_SRC_ALPHA.trunc_u32(), GL_ONE_MINUS_SRC_ALPHA.trunc_u32());
+        glActiveTexture(GL_TEXTURE0.trunc_u32());
+        glBindTexture(GL_TEXTURE_2D.trunc_u32(), ctx[C_ATLAS].trunc_u32());
+        glBindVertexArray(ctx[C_VAO].trunc_u32());
+        glBindBuffer(GL_ARRAY_BUFFER.trunc_u32(), ctx[C_VBO].trunc_u32());
+        if (gui_gpu::has_clear(state) != 0) {
+            if (use_partial) {
+                glEnable(GL_SCISSOR_TEST.trunc_u32());
+                glScissor(damage.x.trunc_i32(),
+                          (vh - damage.y - damage.h).trunc_i32(),
+                          damage.w.trunc_i32(), damage.h.trunc_i32());
+            } else {
+                glDisable(GL_SCISSOR_TEST.trunc_u32());
+            }
+            let rgba = (gui_gpu::clear_color(state) & 4294967295).trunc_u32();
+            zc_gl_clear_color_rgba(rgba);
+            glClear(GL_COLOR_BUFFER_BIT.trunc_u32());
+        }
+        let batch_total = gui_gpu::batch_count(state);
+        var current_program: i64 = 0;
+        var bi = 0;
+        while (bi < batch_total) {
+            let kind = gui_gpu::batch_word(state, bi, gui_gpu::B_KIND);
+            let count = gui_gpu::batch_word(state, bi, gui_gpu::B_INST_COUNT);
+            let first = gui_gpu::batch_word(state, bi, gui_gpu::B_FIRST_INST);
+            if (count > 0) {
+                var x0 = gui_gpu::batch_word(state, bi, gui_gpu::B_CLIP_X0);
+                var y0 = gui_gpu::batch_word(state, bi, gui_gpu::B_CLIP_Y0);
+                var x1 = gui_gpu::batch_word(state, bi, gui_gpu::B_CLIP_X1);
+                var y1 = gui_gpu::batch_word(state, bi, gui_gpu::B_CLIP_Y1);
+                if (use_partial) {
+                    if (x0 < damage.x) { x0 = damage.x; }
+                    if (y0 < damage.y) { y0 = damage.y; }
+                    if (x1 > damage.x + damage.w) { x1 = damage.x + damage.w; }
+                    if (y1 > damage.y + damage.h) { y1 = damage.y + damage.h; }
+                }
+                if (x1 > x0 && y1 > y0) {
+                    glEnable(GL_SCISSOR_TEST.trunc_u32());
+                    glScissor(x0.trunc_i32(), (vh - y1).trunc_i32(),
+                              (x1 - x0).trunc_i32(), (y1 - y0).trunc_i32());
+                    var prog = ctx[C_PROG_SDF];
+                    var loc = ctx[C_U_VIEW_SDF];
+                    if (kind == gui_gpu::BATCH_GLYPH) {
+                        prog = ctx[C_PROG_GLYPH];
+                        loc = ctx[C_U_VIEW_GLYPH];
+                    }
+                    if (prog != current_program) {
+                        glUseProgram(prog.trunc_u32());
+                        current_program = prog;
+                    }
+                    if (loc >= 0) {
+                        glUniform2i(loc.trunc_i32(), vw32, vh32);
+                    }
+                    let offset = first * gui_gpu::INST_BYTES;
+                    let nbytes = count * gui_gpu::INST_BYTES;
+                    glBufferSubData(GL_ARRAY_BUFFER.trunc_u32(), 0, nbytes,
+                                    inst[offset..offset + nbytes]);
+                    glDrawArraysInstanced(GL_TRIANGLES.trunc_u32(), 0, 6, count.trunc_i32());
+                }
+            }
+            bi = bi + 1;
+        }
+        let err = glGetError();
+        if (err != 0) {
+            ctx[C_ERROR] = GL_ERR_GL;
+            rc = GL_ERR_GL;
+        } else {
+            ctx[C_FRAMES] = ctx[C_FRAMES] + 1;
+        }
+    }
+    return rc;
+}
+
+// ---------------------------------------------------------------------------
+// Input event translation.
+
+fn map_key(key: i32) i64 {
+    if (key == GLFW_KEY_ESCAPE) { return gui_core::KEY_ESCAPE; }
+    if (key == GLFW_KEY_ENTER) { return gui_core::KEY_ENTER; }
+    if (key == GLFW_KEY_TAB) { return gui_core::KEY_TAB; }
+    if (key == GLFW_KEY_BACKSPACE) { return gui_core::KEY_BACKSPACE; }
+    if (key == GLFW_KEY_SPACE) { return gui_core::KEY_SPACE; }
+    return -1;
+}
+
+fn drain_events(ui: []mut i64, gs: []mut i64, mouse: []mut i64,
+                flags: []mut i64) i64 {
+    flags[0] = 0;
+    flags[1] = 0;
+    flags[2] = 0;
+    flags[3] = 0;
+    var k: [1]i32 = [];
+    var a: [1]i32 = [];
+    var b: [1]i32 = [];
+    var c: [1]i32 = [];
+    var d: [1]i32 = [];
+    var more = 1;
+    while (more != 0) {
+        var has = 0;
+        unsafe {
+            has = zc_host_next_event(ptr(k), ptr(a), ptr(b), ptr(c), ptr(d));
+        }
+        if (has == 0) {
+            more = 0;
+        } else {
+            let kind: i64 = k[0];
+            let av: i64 = a[0];
+            let bv: i64 = b[0];
+            let cv: i64 = c[0];
+            let dv: i64 = d[0];
+            if (kind == EV_MOVE) {
+                mouse[0] = av;
+                mouse[1] = bv;
+                gui_core::pointer_move(ui, av, bv);
+            } else if (kind == EV_BUTTON) {
+                mouse[0] = cv;
+                mouse[1] = dv;
+                if (bv == GLFW_PRESS) {
+                    gui_core::pointer_down(ui, cv, dv, av);
+                } else if (bv == GLFW_RELEASE) {
+                    gui_core::pointer_up(ui, cv, dv, av);
+                }
+            } else if (kind == EV_KEY) {
+                let mapped = map_key(av.trunc_i32());
+                if (mapped >= 0) {
+                    let mods = cv & 7;
+                    if (bv == GLFW_PRESS) {
+                        gui_core::key_event(ui, mapped, mods, 1);
+                    } else if (bv == GLFW_RELEASE) {
+                        gui_core::key_event(ui, mapped, mods, 0);
+                    }
+                }
+            } else if (kind == EV_CHAR) {
+                gui_core::text_event(ui, av);
+            } else if (kind == EV_SCROLL) {
+                if (av != 0 || bv != 0) {
+                    gui_core::pointer_wheel(ui, mouse[0], mouse[1], av, bv);
+                }
+            } else if (kind == EV_RESIZE) {
+                if (av > 0 && bv > 0 && av <= gui_gpu::MAX_VIEWPORT &&
+                    bv <= gui_gpu::MAX_VIEWPORT) {
+                    gui_core::resize_event(ui, av, bv);
+                    gui_gpu::resize(gs, av, bv);
+                    flags[1] = av;
+                    flags[2] = bv;
+                    flags[3] = 1;
+                }
+            } else if (kind == EV_CLOSE) {
+                flags[0] = 1;
+            }
+        }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Demo scene.
+
+fn build_scene(ui: []mut i64, text: []mut u8) {
+    let clear = gui_draw::rgba(16, 20, 26, 255);
+    let ink = gui_draw::rgba(232, 236, 240, 255);
+    let accent = gui_draw::rgba(64, 120, 190, 255);
+    let field_bg = gui_draw::rgba(34, 40, 50, 255);
+    let panel_bg = gui_draw::rgba(28, 34, 44, 255);
+    gui_core::set_clear(ui, clear);
+    gui_core::node_set_pad_gap(ui, 0, 12, 8);
+
+    let header = gui_core::node_add(ui, 0, gui_core::KIND_LABEL,
+                                    gui_core::SIZE_AUTO, 0,
+                                    gui_core::SIZE_FIXED, 12);
+    gui_core::node_set_style(ui, header, 0, ink, 0, 0, 0);
+    gui_core::node_set_text(ui, text, header, "Zincar GPU");
+
+    let row = gui_core::node_add(ui, 0, gui_core::KIND_ROW,
+                                 gui_core::SIZE_AUTO, 0,
+                                 gui_core::SIZE_FIXED, 32);
+    gui_core::node_set_pad_gap(ui, row, 0, 8);
+
+    let button = gui_core::node_add(ui, row, gui_core::KIND_BOX,
+                                    gui_core::SIZE_FIXED, 110,
+                                    gui_core::SIZE_FIXED, 32);
+    gui_core::node_set_style(ui, button, accent, ink, ink, 1, 4);
+    gui_core::node_set_flags(ui, button,
+        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE);
+    gui_core::node_set_text(ui, text, button, "Press");
+
+    let field = gui_core::node_add(ui, row, gui_core::KIND_BOX,
+                                   gui_core::SIZE_FIXED, 180,
+                                   gui_core::SIZE_FIXED, 32);
+    gui_core::node_set_style(ui, field, field_bg, ink, ink, 1, 3);
+    gui_core::node_set_pad_gap(ui, field, 6, 0);
+    gui_core::node_set_flags(ui, field,
+        gui_core::FLAG_INTERACTIVE | gui_core::FLAG_FOCUSABLE |
+        gui_core::FLAG_EDITABLE);
+    gui_core::node_set_text(ui, text, field, "Type here");
+
+    let panel = gui_core::node_add(ui, 0, gui_core::KIND_COLUMN,
+                                   gui_core::SIZE_FIXED, 320,
+                                   gui_core::SIZE_FIXED, 120);
+    gui_core::node_set_pad_gap(ui, panel, 8, 4);
+    gui_core::node_set_style(ui, panel, panel_bg, ink, ink, 1, 6);
+    gui_core::node_set_flags(ui, panel, gui_core::FLAG_CLIP | gui_core::FLAG_LAYER);
+    gui_core::node_set_opacity(ui, panel, 220);
+
+    let title = gui_core::node_add(ui, panel, gui_core::KIND_LABEL,
+                                   gui_core::SIZE_AUTO, 0,
+                                   gui_core::SIZE_FIXED, 10);
+    gui_core::node_set_style(ui, title, 0, ink, 0, 0, 0);
+    gui_core::node_set_text(ui, text, title, "Layer alpha + scissor");
+
+    let inner = gui_core::node_add(ui, panel, gui_core::KIND_ROW,
+                                   gui_core::SIZE_AUTO, 0,
+                                   gui_core::SIZE_FIXED, 24);
+    gui_core::node_set_pad_gap(ui, inner, 0, 6);
+    let chip_a = gui_core::node_add(ui, inner, gui_core::KIND_BOX,
+                                    gui_core::SIZE_FIXED, 40,
+                                    gui_core::SIZE_FIXED, 20);
+    gui_core::node_set_style(ui, chip_a, gui_draw::rgba(64, 160, 110, 255),
+                             ink, ink, 1, 5);
+    let chip_b = gui_core::node_add(ui, inner, gui_core::KIND_BOX,
+                                    gui_core::SIZE_FIXED, 40,
+                                    gui_core::SIZE_FIXED, 20);
+    gui_core::node_set_style(ui, chip_b, gui_draw::rgba(190, 90, 70, 255),
+                             ink, ink, 1, 5);
+    gui_core::node_set_text(ui, text, chip_b, "SDF");
+
+    let footer = gui_core::node_add(ui, 0, gui_core::KIND_LABEL,
+                                    gui_core::SIZE_AUTO, 0,
+                                    gui_core::SIZE_FIXED, 10);
+    gui_core::node_set_style(ui, footer, 0, ink, 0, 0, 0);
+    gui_core::node_set_text(ui, text, footer, "gui_core -> gui_gpu -> OpenGL 3.3");
+    return 0;
+}
+
+fn smoke_limit() i64 {
+    var p: cstr = 0;
+    unsafe { p = getenv("ZC_GUI_SMOKE_FRAMES"); }
+    if (p == 0) { return 0; }
+    var n = 0;
+    var i = 0;
+    var done = 0;
+    unsafe {
+        while (i < 8 && done == 0) {
+            let b: i64 = p[i];
+            if (b == 0) {
+                done = 1;
+            } else if (b >= 48 && b <= 57) {
+                n = n * 10 + (b - 48);
+                i = i + 1;
+            } else {
+                return 0;
+            }
+        }
+    }
+    if (n < 1 || n > 100000) { return 0; }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Hosted entry: CRT main calls this. Returns 0 on normal window close.
+
+export "C" fn hosted_entry() i32 {
+    let smoke_frames = smoke_limit();
+    let window = window_create(640, 360, "Zincar GUI GPU");
+    if (window == 0) { return 10; }
+
+    var size: [2]i64 = [640, 360];
+    if (window_framebuffer_size(window, view_mut(size)) != 0) {
+        window_destroy(window);
+        return 11;
+    }
+    var vw = size[0];
+    var vh = size[1];
+    if (vw < 1 || vh < 1 || vw > gui_gpu::MAX_VIEWPORT || vh > gui_gpu::MAX_VIEWPORT) {
+        window_destroy(window);
+        return 12;
+    }
+
+    var ui_mem: [4096]i64 = [];
+    var text: [512]u8 = [];
+    var gpu_mem: [1024]i64 = [];
+    var inst: [2048 * gui_gpu::INST_BYTES]u8 = [];
+    var atlas: [gui_gpu::ATLAS_BYTES]u8 = [];
+    var gctx: [32]i64 = [];
+    if (len(gctx) < CTX_WORDS) { window_destroy(window); return 13; }
+
+    let ui = gui_core::init(view_mut(ui_mem), view_mut(text), vw, vh, 16, 256, 32);
+    if (len(ui) == 0) { window_destroy(window); return 14; }
+    let gs = gui_gpu::init(view_mut(gpu_mem), view_mut(inst), vw, vh, 32);
+    if (len(gs) == 0) { window_destroy(window); return 15; }
+    if (gui_gpu::build_atlas(view_mut(atlas)) != 0) {
+        window_destroy(window);
+        return 16;
+    }
+    if (gl_init(view_mut(gctx), view_mut(atlas), len(inst)) != 0) {
+        window_destroy(window);
+        return 17;
+    }
+    build_scene(ui, view_mut(text));
+
+    var mouse: [2]i64 = [vw / 2, vh / 2];
+    var flags: [4]i64 = [];
+    var iterations = 0;
+    var rendered = 0;
+    var running = 1;
+    var result: i32 = 0;
+    while (running != 0) {
+        window_poll(window);
+        let closed = window_should_close(window);
+        drain_events(ui, gs, view_mut(mouse), view_mut(flags));
+        if (closed != 0 || flags[0] != 0) {
+            running = 0;
+        } else {
+            let redraw = gui_core::frame(ui, view_mut(text));
+            if (redraw < 0) {
+                result = 20;
+                running = 0;
+            } else {
+                if (redraw != 0) {
+                    let dmg = gui_core::last_damage(ui);
+                    let rc = gui_gpu::encode(gs, view_mut(inst),
+                                             gui_core::draw_cmds(ui),
+                                             view_mut(text),
+                                             dmg.x, dmg.y, dmg.w, dmg.h);
+                    if (rc != 0) {
+                        result = 21;
+                        running = 0;
+                    } else {
+                        let rr = gl_render(view_mut(gctx), gs, view_mut(inst), 0);
+                        if (rr != 0) {
+                            result = 22;
+                            running = 0;
+                        } else {
+                            window_swap(window);
+                            rendered = rendered + 1;
+                        }
+                    }
+                }
+                if (running != 0) {
+                    iterations = iterations + 1;
+                    if (smoke_frames > 0 && iterations >= smoke_frames) {
+                        running = 0;
+                    } else if (smoke_frames > 0 && redraw == 0) {
+                        // Bounded smoke still exercises another encode/draw.
+                        gui_core::invalidate(ui);
+                    } else if (redraw == 0) {
+                        window_wait(window);
+                    }
+                }
+            }
+        }
+    }
+    gl_destroy(view_mut(gctx));
+    window_destroy(window);
+    if (result == 0 && rendered < 1) { return 23; }
+    return result;
+}

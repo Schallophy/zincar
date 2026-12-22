@@ -111,7 +111,8 @@ SOURCE_MODULES = {
     "vendor/fastlz/tests/portable.zcr": ("vendor/fastlz/src/fastlz.zcr",),
     "experiments/gui/smoke.zcr": (
         "experiments/gui/gui_draw.zcr", "experiments/gui/gui_font.zcr",
-        "experiments/gui/gui_core.zcr", "experiments/gui/gui_sw.zcr"),
+        "experiments/gui/gui_core.zcr", "experiments/gui/gui_sw.zcr",
+        "experiments/gui/gui_gpu.zcr"),
 }
 
 
@@ -142,7 +143,8 @@ def windows_sources():
             Path("vendor/xxhash/src/xxhash.zcr"), Path("vendor/xxhash/tests/portable.zcr"),
             Path("vendor/fastlz/src/fastlz.zcr"), Path("vendor/fastlz/tests/portable.zcr"),
             Path("experiments/gui/gui_draw.zcr"), Path("experiments/gui/gui_font.zcr"),
-            Path("experiments/gui/gui_core.zcr"), Path("experiments/gui/gui_sw.zcr"))
+            Path("experiments/gui/gui_core.zcr"), Path("experiments/gui/gui_sw.zcr"),
+            Path("experiments/gui/gui_gpu.zcr"))
 
 
 def checkout_output(root, output):

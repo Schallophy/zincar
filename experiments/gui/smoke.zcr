@@ -6,6 +6,7 @@
 use gui_draw
 use gui_core
 use gui_sw
+use gui_gpu
 
 fn main() i64 {
     let need = gui_core::arena_words(8, 48, 8);
@@ -49,6 +50,20 @@ fn main() i64 {
     if (gui_sw::pixel(view_mut(fb), 80, 48, 50, 30) != gui_draw::rgba(26, 50, 74, 255)) { return 10; }
     if (gui_sw::pixel(view_mut(fb), 80, 48, 0, 0) != clear) { return 11; }
 
+    var gpu_mem: [512]i64 = [];
+    var gpu_inst: [64 * 48]u8 = [];
+    var gpu_atlas: [6144]u8 = [];
+    let gs = gui_gpu::init(view_mut(gpu_mem), view_mut(gpu_inst), 80, 48, 16);
+    if (len(gs) == 0) { return 23; }
+    if (gui_gpu::build_atlas(view_mut(gpu_atlas)) != 0) { return 24; }
+    if (gpu_atlas[10] != 255 || gpu_atlas[0] != 0) { return 25; }
+    let dmg0 = gui_core::last_damage(ui);
+    if (gui_gpu::encode(gs, view_mut(gpu_inst), gui_core::draw_cmds(ui), view_mut(text),
+                        dmg0.x, dmg0.y, dmg0.w, dmg0.h) != 0) { return 26; }
+    if (gui_gpu::batch_count(gs) < 2 || gui_gpu::instance_count(gs) < 2) { return 27; }
+    if (gui_gpu::has_clear(gs) != 1 || gui_gpu::clear_color(gs) != clear) { return 28; }
+    if (gui_gpu::damage_flags(gs) != gui_gpu::DAMAGE_FULL) { return 29; }
+
     gui_core::pointer_move(ui, 12, 10);
     gui_core::pointer_down(ui, 12, 10, 0);
     gui_core::pointer_up(ui, 12, 10, 0);
@@ -72,6 +87,12 @@ fn main() i64 {
     if (gui_core::frame(ui, view_mut(text)) != 1) { return 19; }
     let pr2 = gui_core::node_rect(ui, panel);
     if (pr2.w != 88 || pr2.h != 48) { return 20; }
+    if (gui_gpu::resize(gs, 96, 56) != 0) { return 30; }
+    let dmg1 = gui_core::last_damage(ui);
+    if (gui_gpu::encode(gs, view_mut(gpu_inst), gui_core::draw_cmds(ui), view_mut(text),
+                        dmg1.x, dmg1.y, dmg1.w, dmg1.h) != 0) { return 31; }
+    if (gui_gpu::viewport_w(gs) != 96 || gui_gpu::viewport_h(gs) != 56) { return 32; }
+    if (gui_gpu::damage_flags(gs) != gui_gpu::DAMAGE_FULL) { return 33; }
     if (mem[need] != -555 || mem[899] != -555) { return 21; }
     if (gui_core::text_used(ui) != gui_core::TEXT_SLOT) { return 22; }
     return 42;
