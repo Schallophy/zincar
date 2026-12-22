@@ -1,0 +1,429 @@
+module seed_backend
+
+// AArch64 scalar encoding for the shared restricted seed frontend.
+const EQUAL = 260
+const NOT_EQUAL = 261
+const LESS_EQUAL = 262
+const GREATER_EQUAL = 263
+const AND = 264
+const OR = 265
+const LEFT_SHIFT = 266
+const RIGHT_SHIFT = 267
+
+pub fn transport() i64 { return 65 }
+
+pub fn io_offset(k: i64) i64 {
+    if k == 1 { return 0 }
+    if k == 2 { return 84 }
+    if k == 3 { return 100 }
+    if k == 4 { return 132 }
+    if k == 5 { return 148 }
+    if k == 6 { return 364 }
+    if k == 7 { return 448 }
+    if k == 8 { return 372 }
+    if k == 9 { return 388 }
+    if k == 10 { return 416 }
+    return -1
+}
+fn emit32(word: i64) i64 {
+    var i: i64 = 0
+    while i < 4 {
+        if bootstrap_io::append_byte((word >> (i << 3)) & 255) < 0 { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn patch32(base: i64, site: i64, word: i64) i64 {
+    if site < base || site > bootstrap_io::buffer_size() - 4 { return -1 }
+    var i: i64 = 0
+    while i < 4 {
+        if bootstrap_io::buffer_set(site + i, (word >> (i << 3)) & 255) < 0 { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+
+fn literal(value: i64, reg: i64) i64 {
+    if emit32(0xd2800000 | ((value & 65535) << 5) | reg) < 0 { return -1 }
+    if emit32(0xf2a00000 | (((value >> 16) & 65535) << 5) | reg) < 0 { return -1 }
+    if emit32(0xf2c00000 | (((value >> 32) & 65535) << 5) | reg) < 0 { return -1 }
+    return emit32(0xf2e00000 | (((value >> 48) & 65535) << 5) | reg)
+}
+
+fn frame_addr(offset: i64) i64 {
+    if literal(offset, 9) < 0 { return -1 }
+    return emit32(0x8b0903a9)
+}
+pub fn load_local(offset: i64) i64 {
+    if frame_addr(offset) < 0 { return -1 }
+    return emit32(0xf9400120)
+}
+pub fn store_local(offset: i64) i64 {
+    if frame_addr(offset) < 0 { return -1 }
+    return emit32(0xf9000120)
+}
+pub fn push() i64 { return emit32(0xf81f0fe0) }
+fn pop_left() i64 { return emit32(0xf84107e1) }
+
+pub fn emit_branch(kind: i64) i64 {
+    let op: i64 = branch_opcode(kind)
+    if op < 0 { return -1 }
+    let site: i64 = bootstrap_io::buffer_size()
+    if emit32(op) < 0 { return -1 }
+    return site
+}
+
+pub fn patch_branch(base: i64, site: i64, dest: i64, kind: i64) i64 {
+    let op: i64 = branch_opcode(kind)
+    if op < 0 { return -1 }
+    if site < 0 || dest < 0 { return -1 }
+    let delta: i64 = dest - site
+    if (delta & 3) != 0 { return -1 }
+    let words: i64 = delta >> 2
+    if op == 0xb4000000 || op == 0xb5000000 {
+        if words < -262144 || words > 262143 { return -1 }
+        return patch32(base, site, op | ((words & 524287) << 5))
+    }
+    if words < -33554432 || words > 33554431 { return -1 }
+    return patch32(base, site, op | (words & 67108863))
+}
+
+pub fn truth() i64 {
+    if emit32(0xf100001f) < 0 { return -1 }
+    return emit32(0x9a9f07e0)
+}
+
+pub fn binary(op: i64) i64 {
+    if pop_left() < 0 { return -1 }
+    if op == 43 { return emit32(0x8b000020) }
+    if op == 45 { return emit32(0xcb000020) }
+    if op == 42 { return emit32(0x9b007c20) }
+    if op == 38 { return emit32(0x8a000020) }
+    if op == 124 { return emit32(0xaa000020) }
+    if op == 94 { return emit32(0xca000020) }
+    if op == LEFT_SHIFT { return emit32(0x9ac02020) }
+    if op == RIGHT_SHIFT { return emit32(0x9ac02820) }
+    if emit32(0xeb00003f) < 0 { return -1 }
+    if op == EQUAL { return emit32(0x9a9f17e0) }
+    if op == NOT_EQUAL { return emit32(0x9a9f07e0) }
+    if op == 60 { return emit32(0x9a9fa7e0) }
+    if op == 62 { return emit32(0x9a9fd7e0) }
+    if op == LESS_EQUAL { return emit32(0x9a9fc7e0) }
+    if op == GREATER_EQUAL { return emit32(0x9a9fb7e0) }
+    return -1
+}
+
+pub fn frame_leave() i64 {
+    if emit32(0x910003bf) < 0 || emit32(0xa8c17bfd) < 0 { return -1 }
+    return emit32(0xd65f03c0)
+}
+pub fn emit_runtime() i64 {
+    // +000: sub sp, sp, #0x10
+    if emit32(3506455551) < 0 { return -2 }
+    // +004: mov x0, #0x0
+    if emit32(3531603968) < 0 { return -2 }
+    // +008: mov x1, sp
+    if emit32(2432697313) < 0 { return -2 }
+    // +00c: mov x2, #0x1
+    if emit32(3531604002) < 0 { return -2 }
+    // +010: mov x16, #0x3
+    if emit32(3531604080) < 0 { return -2 }
+    // +014: svc #0x80
+    if emit32(3556773889) < 0 { return -2 }
+    // +018: b.lo 0x2c
+    if emit32(1409286307) < 0 { return -2 }
+    // +01c: cmp x0, #0x4
+    if emit32(4043313183) < 0 { return -2 }
+    // +020: b.eq 0x4
+    if emit32(1426063136) < 0 { return -2 }
+    // +024: mov x0, #-0x2
+    if emit32(2457862176) < 0 { return -2 }
+    // +028: b 0x4c
+    if emit32(335544329) < 0 { return -2 }
+    // +02c: cbz x0, 0x40
+    if emit32(3019899040) < 0 { return -2 }
+    // +030: cmp x0, #0x1
+    if emit32(4043310111) < 0 { return -2 }
+    // +034: b.ne 0x48
+    if emit32(1409286305) < 0 { return -2 }
+    // +038: ldrb w0, [sp]
+    if emit32(960496608) < 0 { return -2 }
+    // +03c: b 0x4c
+    if emit32(335544324) < 0 { return -2 }
+    // +040: mov x0, #-0x1
+    if emit32(2457862144) < 0 { return -2 }
+    // +044: b 0x4c
+    if emit32(335544322) < 0 { return -2 }
+    // +048: mov x0, #-0x2
+    if emit32(2457862176) < 0 { return -2 }
+    // +04c: add sp, sp, #0x10
+    if emit32(2432713727) < 0 { return -2 }
+    // +050: ret
+    if emit32(3596551104) < 0 { return -2 }
+    // +054: cmp x0, #0xff
+    if emit32(4043570207) < 0 { return -2 }
+    // +058: b.hi 0x164
+    if emit32(1409288296) < 0 { return -2 }
+    // +05c: mov x2, #0x1
+    if emit32(3531604002) < 0 { return -2 }
+    // +060: b 0x68
+    if emit32(335544322) < 0 { return -2 }
+    // +064: mov x2, #0x8
+    if emit32(3531604226) < 0 { return -2 }
+    // +068: str x0, [sp, #-0x10]!
+    if emit32(4162785248) < 0 { return -2 }
+    // +06c: mov x1, sp
+    if emit32(2432697313) < 0 { return -2 }
+    // +070: stp x29, x30, [sp, #-0x10]!
+    if emit32(2847898621) < 0 { return -2 }
+    // +074: bl 0x1c8
+    if emit32(2483028053) < 0 { return -2 }
+    // +078: ldp x29, x30, [sp], #0x10
+    if emit32(2831252477) < 0 { return -2 }
+    // +07c: add sp, sp, #0x10
+    if emit32(2432713727) < 0 { return -2 }
+    // +080: ret
+    if emit32(3596551104) < 0 { return -2 }
+    // +084: cmp x0, #0xff
+    if emit32(4043570207) < 0 { return -2 }
+    // +088: b.hi 0x164
+    if emit32(1409287912) < 0 { return -2 }
+    // +08c: mov x2, #0x1
+    if emit32(3531604002) < 0 { return -2 }
+    // +090: b 0x98
+    if emit32(335544322) < 0 { return -2 }
+    // +094: mov x2, #0x8
+    if emit32(3531604226) < 0 { return -2 }
+    // +098: sub x9, x21, x20
+    if emit32(3407086249) < 0 { return -2 }
+    // +09c: cmp x9, x2
+    if emit32(3942777151) < 0 { return -2 }
+    // +0a0: b.hs 0x138
+    if emit32(1409287362) < 0 { return -2 }
+    // +0a4: stp x0, x2, [sp, #-0x10]!
+    if emit32(2847869920) < 0 { return -2 }
+    // +0a8: cbnz x21, 0xb4
+    if emit32(3036676213) < 0 { return -2 }
+    // +0ac: mov x22, #0x4000
+    if emit32(3532128278) < 0 { return -2 }
+    // +0b0: b 0xbc
+    if emit32(335544323) < 0 { return -2 }
+    // +0b4: adds x22, x21, x21
+    if emit32(2870280886) < 0 { return -2 }
+    // +0b8: b.mi 0x160
+    if emit32(1409287492) < 0 { return -2 }
+    // +0bc: mov x0, #0x0
+    if emit32(3531603968) < 0 { return -2 }
+    // +0c0: mov x1, x22
+    if emit32(2853569505) < 0 { return -2 }
+    // +0c4: mov x2, #0x3
+    if emit32(3531604066) < 0 { return -2 }
+    // +0c8: mov x3, #0x1002
+    if emit32(3531735107) < 0 { return -2 }
+    // +0cc: mov x4, #-0x1
+    if emit32(2457862148) < 0 { return -2 }
+    // +0d0: mov x5, #0x0
+    if emit32(3531603973) < 0 { return -2 }
+    // +0d4: mov x16, #0xc5
+    if emit32(3531610288) < 0 { return -2 }
+    // +0d8: svc #0x80
+    if emit32(3556773889) < 0 { return -2 }
+    // +0dc: b.hs 0x160
+    if emit32(1409287202) < 0 { return -2 }
+    // +0e0: mov x23, x0
+    if emit32(2852127735) < 0 { return -2 }
+    // +0e4: cbz x21, 0x12c
+    if emit32(3019899477) < 0 { return -2 }
+    // +0e8: mov x9, #0x0
+    if emit32(3531603977) < 0 { return -2 }
+    // +0ec: cmp x9, x20
+    if emit32(3943956799) < 0 { return -2 }
+    // +0f0: b.hs 0x104
+    if emit32(1409286306) < 0 { return -2 }
+    // +0f4: ldrb w10, [x19, x9]
+    if emit32(946432618) < 0 { return -2 }
+    // +0f8: strb w10, [x23, x9]
+    if emit32(942238442) < 0 { return -2 }
+    // +0fc: add x9, x9, #0x1
+    if emit32(2432697641) < 0 { return -2 }
+    // +100: b 0xec
+    if emit32(402653179) < 0 { return -2 }
+    // +104: mov x0, x19
+    if emit32(2853372896) < 0 { return -2 }
+    // +108: mov x1, x21
+    if emit32(2853503969) < 0 { return -2 }
+    // +10c: mov x16, #0x49
+    if emit32(3531606320) < 0 { return -2 }
+    // +110: svc #0x80
+    if emit32(3556773889) < 0 { return -2 }
+    // +114: b.lo 0x12c
+    if emit32(1409286339) < 0 { return -2 }
+    // +118: mov x0, x23
+    if emit32(2853635040) < 0 { return -2 }
+    // +11c: mov x1, x22
+    if emit32(2853569505) < 0 { return -2 }
+    // +120: mov x16, #0x49
+    if emit32(3531606320) < 0 { return -2 }
+    // +124: svc #0x80
+    if emit32(3556773889) < 0 { return -2 }
+    // +128: b 0x160
+    if emit32(335544334) < 0 { return -2 }
+    // +12c: mov x19, x23
+    if emit32(2853635059) < 0 { return -2 }
+    // +130: mov x21, x22
+    if emit32(2853569525) < 0 { return -2 }
+    // +134: ldp x0, x2, [sp], #0x10
+    if emit32(2831223776) < 0 { return -2 }
+    // +138: cmp x2, #0x1
+    if emit32(4043310175) < 0 { return -2 }
+    // +13c: b.eq 0x150
+    if emit32(1409286304) < 0 { return -2 }
+    // +140: str x0, [x19, x20]
+    if emit32(4164184672) < 0 { return -2 }
+    // +144: add x20, x20, #0x8
+    if emit32(2432705172) < 0 { return -2 }
+    // +148: mov x0, #0x0
+    if emit32(3531603968) < 0 { return -2 }
+    // +14c: ret
+    if emit32(3596551104) < 0 { return -2 }
+    // +150: strb w0, [x19, x20]
+    if emit32(942959200) < 0 { return -2 }
+    // +154: add x20, x20, #0x1
+    if emit32(2432698004) < 0 { return -2 }
+    // +158: mov x0, #0x0
+    if emit32(3531603968) < 0 { return -2 }
+    // +15c: ret
+    if emit32(3596551104) < 0 { return -2 }
+    // +160: add sp, sp, #0x10
+    if emit32(2432713727) < 0 { return -2 }
+    // +164: mov x0, #-0x2
+    if emit32(2457862176) < 0 { return -2 }
+    // +168: ret
+    if emit32(3596551104) < 0 { return -2 }
+    // +16c: mov x0, x20
+    if emit32(2853438432) < 0 { return -2 }
+    // +170: ret
+    if emit32(3596551104) < 0 { return -2 }
+    // +174: cmp x0, x20
+    if emit32(3943956511) < 0 { return -2 }
+    // +178: b.hs 0x164
+    if emit32(1426063202) < 0 { return -2 }
+    // +17c: ldrb w0, [x19, x0]
+    if emit32(945842784) < 0 { return -2 }
+    // +180: ret
+    if emit32(3596551104) < 0 { return -2 }
+    // +184: cmp x0, x20
+    if emit32(3943956511) < 0 { return -2 }
+    // +188: b.hs 0x164
+    if emit32(1426063074) < 0 { return -2 }
+    // +18c: cmp x1, #0xff
+    if emit32(4043570239) < 0 { return -2 }
+    // +190: b.hi 0x164
+    if emit32(1426063016) < 0 { return -2 }
+    // +194: strb w1, [x19, x0]
+    if emit32(941648481) < 0 { return -2 }
+    // +198: mov x0, #0x0
+    if emit32(3531603968) < 0 { return -2 }
+    // +19c: ret
+    if emit32(3596551104) < 0 { return -2 }
+    // +1a0: cmp x0, x20
+    if emit32(3943956511) < 0 { return -2 }
+    // +1a4: b.hi 0x164
+    if emit32(1426062856) < 0 { return -2 }
+    // +1a8: sub x9, x20, x0
+    if emit32(3405775497) < 0 { return -2 }
+    // +1ac: cmp x1, x9
+    if emit32(3943235647) < 0 { return -2 }
+    // +1b0: b.hi 0x164
+    if emit32(1426062760) < 0 { return -2 }
+    // +1b4: mov x2, x1
+    if emit32(2852193250) < 0 { return -2 }
+    // +1b8: add x1, x19, x0
+    if emit32(2332033633) < 0 { return -2 }
+    // +1bc: b 0x1c8
+    if emit32(335544323) < 0 { return -2 }
+    // +1c0: mov x1, x19
+    if emit32(2853372897) < 0 { return -2 }
+    // +1c4: mov x2, x20
+    if emit32(2853438434) < 0 { return -2 }
+    // +1c8: cbz x2, 0x210
+    if emit32(3019899458) < 0 { return -2 }
+    // +1cc: mov x22, x1
+    if emit32(2852193270) < 0 { return -2 }
+    // +1d0: mov x23, x2
+    if emit32(2852258807) < 0 { return -2 }
+    // +1d4: mov x0, #0x1
+    if emit32(3531604000) < 0 { return -2 }
+    // +1d8: mov x1, x22
+    if emit32(2853569505) < 0 { return -2 }
+    // +1dc: mov x2, x23
+    if emit32(2853635042) < 0 { return -2 }
+    // +1e0: mov x16, #0x4
+    if emit32(3531604112) < 0 { return -2 }
+    // +1e4: svc #0x80
+    if emit32(3556773889) < 0 { return -2 }
+    // +1e8: b.lo 0x1f8
+    if emit32(1409286275) < 0 { return -2 }
+    // +1ec: cmp x0, #0x4
+    if emit32(4043313183) < 0 { return -2 }
+    // +1f0: b.eq 0x1d4
+    if emit32(1426063136) < 0 { return -2 }
+    // +1f4: b 0x164
+    if emit32(402653148) < 0 { return -2 }
+    // +1f8: cbz x0, 0x164
+    if emit32(3036674912) < 0 { return -2 }
+    // +1fc: cmp x0, x23
+    if emit32(3944153119) < 0 { return -2 }
+    // +200: b.hi 0x164
+    if emit32(1426062120) < 0 { return -2 }
+    // +204: add x22, x22, x0
+    if emit32(2332033750) < 0 { return -2 }
+    // +208: subs x23, x23, x0
+    if emit32(3942646519) < 0 { return -2 }
+    // +20c: b.ne 0x1d4
+    if emit32(1426062913) < 0 { return -2 }
+    // +210: mov x0, #0x0
+    if emit32(3531603968) < 0 { return -2 }
+    // +214: ret
+    if emit32(3596551104) < 0 { return -2 }
+    return 0
+}
+
+fn branch_opcode(kind: i64) i64 {
+    if kind == 1 { return 0x94000000 }
+    if kind == 2 { return 0x14000000 }
+    if kind == 3 { return 0xb4000000 }
+    if kind == 4 { return 0xb5000000 }
+    return -1
+}
+
+pub fn literal_value(value: i64) i64 { return literal(value, 0) }
+pub fn negate() i64 { return emit32(0xcb0003e0) }
+pub fn discard_args(count: i64) i64 {
+    if count == 0 { return 0 }
+    if literal(count << 4, 9) < 0 { return -1 }
+    return emit32(0x8b2963ff)
+}
+pub fn io_args(count: i64) i64 {
+    if count == 2 && emit32(0xf84107e1) < 0 { return -1 }
+    if count > 0 && emit32(0xf84107e0) < 0 { return -1 }
+    return 0
+}
+pub fn io_result() i64 { return 0 }
+pub fn param_offset(argc: i64, index: i64) i64 { return (argc - index) << 4 }
+pub fn frame_enter(locals: i64) i64 {
+    if emit32(0xa9bf7bfd) < 0 || emit32(0x910003fd) < 0 { return -1 }
+    if locals > 0 {
+        if literal(((locals << 3) + 15) & -16, 9) < 0 || emit32(0xcb2963ff) < 0 { return -1 }
+    }
+    return 0
+}
+pub fn entry_init() i64 {
+    if emit32(0xd2800013) < 0 || emit32(0xd2800014) < 0 || emit32(0xd2800015) < 0 { return -1 }
+    return 0
+}
+pub fn entry_exit() i64 {
+    if emit32(0xd2800030) < 0 { return -1 }
+    return emit32(0xd4001001)
+}

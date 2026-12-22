@@ -1,0 +1,174 @@
+// A source-only PE32+ image writer for the bootstrap's position-independent
+// x86-64 payload. The compiler emits instructions; this module only lays out
+// ordinary Windows loader sections and the fixed runtime import contract.
+module image0
+
+const FILE_ALIGN = 512
+const SECTION_ALIGN = 4096
+const IMPORT_RVA = 4096
+const TEXT_RVA = 8192
+const IMPORT_RAW_SIZE = 1024
+const TEXT_RAW_OFFSET = 1536
+
+fn byte(n: i64) i64 {
+    return bootstrap_io::write_byte(n & 255)
+}
+
+fn u16(n: i64) i64 {
+    if byte(n) < 0 { return -1 }
+    return byte(n >> 8)
+}
+
+fn u32(n: i64) i64 {
+    if u16(n) < 0 { return -1 }
+    return u16(n >> 16)
+}
+
+fn u64(n: i64) i64 {
+    return bootstrap_io::write_word(n)
+}
+
+fn zeros(n: i64) i64 {
+    var i = 0
+    while i < n {
+        if byte(0) < 0 { return -1 }
+        i = i + 1
+    }
+    return 0
+}
+
+unsafe fn text(p: i64, width: i64) i64 {
+    var i = 0
+    while i < width && get8(p + i) != 0 {
+        if byte(get8(p + i)) < 0 { return -1 }
+        i = i + 1
+    }
+    return zeros(width - i)
+}
+
+fn align(n: i64, quantum: i64) i64 {
+    return ((n + quantum - 1) / quantum) * quantum
+}
+
+fn directory(rva: i64, size: i64) i64 {
+    if u32(rva) < 0 { return -1 }
+    return u32(size)
+}
+
+fn descriptors() i64 {
+    if directory(IMPORT_RVA + 64, 0) < 0 { return -1 }
+    if u32(0) < 0 { return -1 }
+    if directory(IMPORT_RVA + 416, IMPORT_RVA + 224) < 0 { return -1 }
+    if directory(IMPORT_RVA + 384, 0) < 0 { return -1 }
+    if u32(0) < 0 { return -1 }
+    if directory(IMPORT_RVA + 432, IMPORT_RVA + 400) < 0 { return -1 }
+    return zeros(24)
+}
+
+fn thunk_table() i64 {
+    var i = 0
+    while i < 15 {
+        if u64(IMPORT_RVA + 448 + i * 32) < 0 { return -1 }
+        i = i + 1
+    }
+    return zeros(40)
+}
+
+unsafe fn hint(p: i64) i64 {
+    if u16(0) < 0 { return -1 }
+    return text(p, 30)
+}
+
+unsafe fn import_names() i64 {
+    if hint("GetStdHandle") < 0 { return -1 }
+    if hint("ReadFile") < 0 { return -1 }
+    if hint("WriteFile") < 0 { return -1 }
+    if hint("ExitProcess") < 0 { return -1 }
+    if hint("GetLastError") < 0 { return -1 }
+    if hint("VirtualAlloc") < 0 { return -1 }
+    if hint("VirtualFree") < 0 { return -1 }
+    if hint("CreateFileW") < 0 { return -1 }
+    if hint("CloseHandle") < 0 { return -1 }
+    if hint("GetFileAttributesExW") < 0 { return -1 }
+    if hint("DeleteFileW") < 0 { return -1 }
+    if hint("MultiByteToWideChar") < 0 { return -1 }
+    if hint("WideCharToMultiByte") < 0 { return -1 }
+    if hint("GetCommandLineW") < 0 { return -1 }
+    if hint("LocalFree") < 0 { return -1 }
+    return hint("CommandLineToArgvW")
+}
+
+unsafe fn imports() i64 {
+    if descriptors() < 0 { return -1 }
+    if thunk_table() < 0 { return -1 }
+    if thunk_table() < 0 { return -1 }
+    if u64(IMPORT_RVA + 448 + 15 * 32) < 0 { return -1 }
+    if u64(0) < 0 { return -1 }
+    if u64(IMPORT_RVA + 448 + 15 * 32) < 0 { return -1 }
+    if u64(0) < 0 { return -1 }
+    if text("KERNEL32.dll", 16) < 0 { return -1 }
+    if text("SHELL32.dll", 16) < 0 { return -1 }
+    if import_names() < 0 { return -1 }
+    // The raw import section includes conventional ABSOLUTE padding entries:
+    // a position-independent image requires no base address patch.
+    if u32(TEXT_RVA) < 0 || u32(12) < 0 || u32(0) < 0 { return -1 }
+    return zeros(52)
+}
+
+fn optional(raw: i64, image: i64) i64 {
+    if u16(523) < 0 || u16(0) < 0 { return -1 }
+    if u32(raw) < 0 || u32(IMPORT_RAW_SIZE) < 0 || u32(0) < 0 { return -1 }
+    if u32(TEXT_RVA) < 0 || u32(TEXT_RVA) < 0 { return -1 }
+    if u64(5368709120) < 0 { return -1 }
+    if u32(SECTION_ALIGN) < 0 || u32(FILE_ALIGN) < 0 { return -1 }
+    if u16(6) < 0 || u16(0) < 0 || u32(0) < 0 { return -1 }
+    if u16(6) < 0 || u16(0) < 0 || u32(0) < 0 { return -1 }
+    if u32(image) < 0 || u32(FILE_ALIGN) < 0 || u32(0) < 0 { return -1 }
+    if u16(3) < 0 || u16(352) < 0 { return -1 }
+    if u64(1048576) < 0 || u64(4096) < 0 || u64(1048576) < 0 || u64(4096) < 0 { return -1 }
+    if u32(0) < 0 || u32(16) < 0 { return -1 }
+    if directory(0, 0) < 0 || directory(IMPORT_RVA, 60) < 0 { return -1 }
+    if zeros(24) < 0 || directory(IMPORT_RVA + 960, 12) < 0 { return -1 }
+    if zeros(48) < 0 || directory(IMPORT_RVA + 224, 192) < 0 { return -1 }
+    return zeros(24)
+}
+
+unsafe fn section(name: i64, size: i64, rva: i64, raw: i64, offset: i64, flags: i64) i64 {
+    if text(name, 8) < 0 { return -1 }
+    if u32(size) < 0 || u32(rva) < 0 || u32(raw) < 0 || u32(offset) < 0 { return -1 }
+    if zeros(12) < 0 { return -1 }
+    return u32(flags)
+}
+
+unsafe fn header(n: i64, raw: i64, image: i64) i64 {
+    if u16(23117) < 0 || zeros(58) < 0 || u32(64) < 0 { return -1 }
+    if u32(17744) < 0 || u16(34404) < 0 || u16(2) < 0 { return -1 }
+    if zeros(12) < 0 || u16(240) < 0 || u16(34) < 0 { return -1 }
+    if optional(raw, image) < 0 { return -1 }
+    if section(".idata", IMPORT_RAW_SIZE, IMPORT_RVA, IMPORT_RAW_SIZE, FILE_ALIGN, 3221225536) < 0 { return -1 }
+    if section(".text", n, TEXT_RVA, raw, TEXT_RAW_OFFSET, 1610612768) < 0 { return -1 }
+    return zeros(104)
+}
+
+pub unsafe fn build() i64 {
+    var c = bootstrap_io::read_byte()
+    while c >= 0 {
+        if bootstrap_io::append_byte(c) < 0 { return 2 }
+        c = bootstrap_io::read_byte()
+    }
+    if c != -1 { return 2 }
+    return emit(0, bootstrap_io::buffer_size())
+}
+
+pub unsafe fn emit(start: i64, n: i64) i64 {
+    let used: i64 = bootstrap_io::buffer_size()
+    if start < 0 || start > used || n > used - start { return 1 }
+    // PE section offsets, file lengths and SizeOfImage are 32-bit fields.
+    if n <= 0 || n > 4294967295 - TEXT_RVA - SECTION_ALIGN { return 1 }
+    let raw = align(n, FILE_ALIGN)
+    let image = TEXT_RVA + align(n, SECTION_ALIGN)
+    if header(n, raw, image) < 0 || imports() < 0 { return 2 }
+    if bootstrap_io::flush_range(start, n) < 0 { return 2 }
+    if zeros(raw - n) < 0 { return 2 }
+    return 0
+}

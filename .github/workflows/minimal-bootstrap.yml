@@ -18,4 +18,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Replay without historical anchors
+        env:
+          ZINCAR_BOOTSTRAP_A64_OUTPUT: ${{ runner.temp }}/zincar-a64-payloads
+          ZINCAR_BOOTSTRAP_WIN_OUTPUT: ${{ runner.temp }}/zincar-win-images
         run: sh experiments/minimal-bootstrap/tests/replay.sh
+      - name: Independently audit Windows reference listings
+        run: sh experiments/minimal-bootstrap/tests/audit_windows_listings.sh "${{ runner.temp }}/zincar-win-images/shared"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zincar-a64-scalar-payloads
+          path: ${{ runner.temp }}/zincar-a64-payloads
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zincar-win-pe-images
+          path: ${{ runner.temp }}/zincar-win-images
+          if-no-files-found: error
+          retention-days: 1
+  native-macos-cross:
+    name: Shared scalar output / macOS arm64
+    needs: native-linux
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zincar-a64-scalar-payloads
+          path: ${{ runner.temp }}/zincar-a64-payloads
+      - name: Execute source-generated scalar programs
+        run: sh experiments/minimal-bootstrap/tests/replay_a64_programs.sh "${{ runner.temp }}/zincar-a64-payloads"
+  native-windows-image:
+    name: Auditable production root / Windows x64
+    needs: native-linux
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Preserve source line endings
+        shell: pwsh
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: zincar-win-pe-images
+          path: ${{ runner.temp }}/zincar-win-images
+      - name: Execute source-generated PE images natively
+        shell: pwsh
+        run: ./experiments/minimal-bootstrap/tests/replay_pe_native.ps1 -Images '${{ runner.temp }}/zincar-win-images'
+      - name: Replay the independent native Windows hex root
+        shell: pwsh
+        run: ./experiments/minimal-bootstrap/tests/replay_windows_hex0.ps1
+      - name: Replay independent Windows root through live production compiler
+        shell: pwsh
+        run: ./experiments/minimal-bootstrap/tests/replay_seed0_windows_x64.ps1 -Images '${{ runner.temp }}/zincar-win-images/shared'
