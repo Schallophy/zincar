@@ -83,6 +83,26 @@ replay() (
     cmp compiler-a64.raw compiler-a64-rebuilt.raw
     native ./compile3 < a64-self-set > compiler-a64-rebuilt.raw
     cmp compiler-a64.raw compiler-a64-rebuilt.raw
+    # Rebuild the literal native seed from its restricted portable source.
+    seed="$root/bootstrap/stages/seed0"
+    frame_target A "$seed/seed0.zcr" "$seed/main.zcr" > seed-set
+    native ./compile1 < seed-set > seed0.raw
+    native ./compile2 < seed-set > seed0-rebuilt.raw
+    cmp seed0.raw seed0-rebuilt.raw
+    native ./compile3 < seed-set > seed0-rebuilt.raw
+    cmp seed0.raw seed0-rebuilt.raw
+    check seed0.raw 71808738931ef5c29e48cb421ded77a9586ef18e7c658c4d952cef27d8d7162a
+    # Both native hex decoders accept the literal seed bytes.
+    native ./hex0 "$seed/arm64-darwin.hex1" seed0-from-hex.raw
+    cmp seed0.raw seed0-from-hex.raw
+    frame_target D "$seed/seed0.zcr" "$seed/main.zcr" > seed-map-set
+    native ./compile3 < seed-map-set > seed0-map.tsv
+    awk '/^# region / && $3 != 0 { print $3 "\t" $4 }' "$seed/arm64-darwin.hex1" > seed0-comment-map.tsv
+    cmp seed0-map.tsv seed0-comment-map.tsv
+    # Both generated raw bodies end in the identical checked runtime.
+    tail -c 536 seed0.raw > seed-runtime.raw
+    tail -c 536 compiler-a64.raw > compiler-runtime.raw
+    cmp seed-runtime.raw compiler-runtime.raw
     printf 'fn main() i64 { return 4 / 2 }\n' > unsupported.zcr
     frame_target A unsupported.zcr > a64-set
     rc=0; native ./compile1 < a64-set > rejected-a64 || rc=$?
@@ -99,7 +119,7 @@ replay() (
 )
 replay first
 replay second
-for f in hex0 hex1 as0 as1 compile0 compile1 compile2 compile3 compile4 self-driver literal.raw scalar.raw control.raw runtime.raw compiler-a64.raw production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
+for f in hex0 hex1 as0 as1 compile0 compile1 compile2 compile3 compile4 self-driver literal.raw scalar.raw control.raw runtime.raw compiler-a64.raw seed0.raw seed0-map.tsv production/source-units production/normalize-body production/main-modern.zcr production/as-modern.zcr production/compiler production/assembler production/main/main production/main/as; do
     cmp "$work/first/$f" "$work/second/$f"
 done
 if [ -n "${ZINCAR_BOOTSTRAP_A64_OUTPUT:-}" ]; then

@@ -67,3 +67,7 @@ frame "$c1/a64_control_fixture.zcr" > control-source
 native ./compiler2 < control-source > native-control.raw
 cmp "$payloads/control.raw" native-control.raw
 echo 'PASS: native macOS arm64 compiler two-generation fixed point and runtime contract'
+
+# Also prove the independent native cold route before comparing its
+# output with the temporary Linux artifact.
+sh "$root/tests/replay_seed0_macos_arm64.sh" "$payloads"
