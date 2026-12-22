@@ -183,7 +183,7 @@ def run_installed_core_shards(root, cli, *, env, compiler, growing_ir_workers,
         if tuple((staged / rel).read_bytes() for rel in pair_paths) != pair_bytes:
             raise AssertionError("installed core shard changed the verified pair")
     with TemporaryDirectory(prefix="zincar-core-shards-") as directory:
-        base = Path(directory)
+        base = Path(directory).resolve()
         jobs = []
         for section in CORE_SECTIONS:
             staged = base / section
@@ -767,7 +767,7 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--installed-shard"]:
         if len(sys.argv) < 8 or sys.argv[4] not in CORE_SECTIONS:
             raise SystemExit("invalid installed core shard invocation")
-        run_core(Path(sys.argv[2]), sys.argv[7:], compiler=Path(sys.argv[3]),
+        run_core(Path(sys.argv[2]).resolve(), sys.argv[7:], compiler=Path(sys.argv[3]).resolve(),
                  section=sys.argv[4], growing_ir_workers=int(sys.argv[5]),
                  native_fixture_driver=sys.argv[6] == "1")
         raise SystemExit(0)
