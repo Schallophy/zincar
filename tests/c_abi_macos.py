@@ -39,6 +39,7 @@ def check(work, clang, emit_only):
                 emit.append("--opt")
             for stem, public, external in (
                 ("pointers", "_z_forward", "_c_choose"),
+                ("cstructs", "_z_size_complex", "_c_fill_complex"),
                 ("float_bridge", "_z_split", "_c_split"),
                 ("darwin_packed", "_z_packed", "_c_packed"),
                 ("ffi_smoke", "_z_handle_identity", "_c_open"),
@@ -101,6 +102,12 @@ def check(work, clang, emit_only):
                     run(work, [exe])
                 print(f"Darwin arm64 named module C ABI {entry} {backend} {level}: " +
                       ("Mach-O cross-object PASS" if emit_only else "link+call PASS"))
+    # The C probes carry static assertions for the same four-target layout
+    # table; cross-compile them for Intel macOS as well (hosted emit-c-abi
+    # still rejects --target=macos-x86_64 by contract).
+    run(work, [clang, "-target", "x86_64-apple-macos14", "-std=c11",
+               "-Wall", "-Wextra", "-Werror", "-ffreestanding", "-O2", "-c",
+               SRC / "cstructs.c", "-o", work / "cstructs-macx.o"])
     if not emit_only:
         check_ordinary_and_errors(work, [DRIVER, "build"], [DRIVER, "emit-c-abi"], MODULES,
                                   target_flag="--target=macos-aarch64")

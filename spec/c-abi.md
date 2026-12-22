@@ -277,6 +277,149 @@ non-zero integer initialization and arrays/slices of handles are rejected.
 A handle transfers no ownership; `0` is null, and the C library owns the
 underlying object and its lifetime.
 
+## External C aggregate types and layout queries
+
+A hosted module can declare named C structs and unions with explicit field
+types; their layout is the target C ABI layout, not Zincar's internal record
+layout:
+
+```zincar
+extern "C" opaque Handle;
+
+extern "C" struct Inner {
+    a: u8;
+    b: i32;
+}
+
+extern "C" union Value {
+    i: i64;
+    d: f64;
+    bytes: [8]u8;
+}
+
+extern "C" struct Descriptor {
+    inner: Inner;       // nested by-value C aggregate
+    values: [2]Inner;   // fixed array with C stride
+    ptr: *i32;          // one pointer level
+    name: str;          // const char *
+    data: cbytes;       // const uint8_t *
+    handle: Handle;     // opaque handle (pointer-sized)
+    f: f32;
+    g: f64;
+}
+
+extern "C" unsafe fn fill(p: *Descriptor) void;
+```
+
+Field types may be `i8/i16/i32/i64`, `u8/u16/u32/u64`, `bool` (`_Bool`),
+`f32`, `f64`, `str`, `cstr`, `cbytes`, `cstrs`, an `extern "C" opaque`
+handle, an `extern "C" fn(...) R` function pointer, one pointer level (`*T`)
+to a fixed-width integer or an earlier complete C struct/union, an earlier
+named C struct/union by value, or a fixed `[N]T` array of any accepted field
+type. Nested by-value types must refer to an earlier complete declaration;
+pointer fields may refer to the current type (self-referential links). Field
+separators are `,` or `;`; the trailing `;` after `}` is optional. C aggregate
+declarations use `extern "C"` only (`export "C" struct` is rejected), share
+the nominal type namespace with ordinary records/enums/opaque handles, and
+work inside named modules like opaque handles (`self::Name` /
+`module::Name`).
+
+Unsupported C constructs are rejected with diagnostics: bitfields,
+flexible or zero-length arrays (`[]T`, `[0]T`), anonymous nested
+struct/union/enum fields, pointers deeper than one level, pointers to `bool`
+or floats, ordinary Zincar record fields inside extern aggregates, extern
+aggregates by value inside ordinary records, packed/aligned/`__declspec`
+attributes, and layout cycles. `extern "C" enum` declarations are not
+implemented yet and are rejected explicitly.
+
+### Layout and compile-time queries
+
+All four supported ABI families use the same natural-alignment rules for
+this supported subset: `i8/u8/bool` size/align 1, `i16/u16` 2, `i32/u32/f32`
+4, `i64/u64/f64` 8, pointers/`str`/handles/function pointers 8; an array has
+element stride `sizeof(T)` and element alignment; a struct places each field
+at the next multiple of its alignment, then rounds the total size up to the
+struct alignment (tail padding); a union places every field at offset 0 and
+has the largest field size rounded up to the largest field alignment. There
+are no hidden Rust/Zincar niche optimizations, no trailing header words and
+no packing.
+
+| Target | ABI | Supported layout |
+|---|---|---|
+| `linux-x86_64` | SysV x86-64 | this experiment, native and LLVM |
+| `macos-aarch64` | AAPCS64 Darwin | this experiment, native and LLVM |
+| `macos-x86_64` | SysV x86-64 (Mach-O) | same layout rules; hosted `emit-c-abi` CLI remains unsupported |
+| `windows-x86_64` | Win64 MSVC | this experiment, native and LLVM |
+
+The following expressions are compile-time `i64` constants and may be used in
+`const` initializers, fixed array bounds, `alloc(...)`, and ordinary
+expressions:
+
+```zincar
+const N = sizeof(Descriptor);
+export "C" fn alignment() i64 { return alignof(Descriptor); }
+export "C" fn offset() i64 { return offsetof(Descriptor, inner.b); }
+```
+
+`sizeof(T)` is the existing query, extended to external C aggregates and
+their fields. `alignof(T)` and `_Alignof(T)` are spelling aliases for the
+C alignment of a C layout type (external C aggregate/union, fixed array of
+such a type, scalar, float or pointer). `offsetof(Type, field)` accepts a
+named external C struct or union and a dotted path of fields; union field
+offsets are 0. `alignof`/`offsetof` reject ordinary Zincar records and enums
+because those do not have a C layout. `sizeof`/`alignof`/`offsetof` are
+available only in hosted C ABI compilation (`emit-c-abi`), except existing
+`sizeof` behavior for ordinary types.
+
+### Borrowed C aggregate pointers and field access
+
+A pointer `*Name` to an external C struct/union is a **nullable, synchronous
+borrow** with the same C-call lifetime rules as `*uN` pointer parameters:
+declarations of imports and exports with `*Name` parameters require
+`unsafe fn`, and C calls require an unsafe context. A C export may return
+`*Name borrows(param)` (the original same-type parameter or `null`), and a C
+import may declare `*Name borrows(param)` for the same checked tail
+forwarding rule as scalar pointer borrows. The C pointer is a single word on
+all targets and both backends.
+
+In an unsafe context (including the body of an `unsafe fn` C export)
+`p.field` reads a scalar/float/pointer/string/handle field with the correct
+width and signed/unsigned extension; assignment to a field stores the
+declared width. Nested access `p.inner.x` and array fields `p.arr[i]` use the
+computed offsets and C strides, with bounds checks against the compile-time
+array length. An aggregate-valued field expression is an lvalue address of
+type `*Inner` (not a by-value value), so it can be used as the base of `.`
+or `[i]` or passed directly as a matching `*Name` C argument; assigning an
+aggregate field or array as a whole is rejected. Pointer field reads load the
+pointer value and pointer field writes store it; a pointer field read may be
+passed to a matching C pointer parameter. A borrowed pointer parameter cannot
+escape as a local alias or return value; writing a borrowed pointer into a C
+aggregate pointer field is an explicit unsafe store, transfers no ownership
+and relies on the caller's lifetime contract. In `--safe` mode, field access
+and field writes through a raw pointer require an unsafe context; `--raw`
+permits them without the extra unsafe mark, while C import calls still
+require their existing unsafe call-site rule. Addresses from the current
+Zincar function's own `alloc`/local arrays cannot be stored into C aggregate
+fields in safe mode.
+
+For C import calls, `*Name` parameters accept a forwarded original
+same-type parameter, a same-type pointer field/lvalue expression or local
+pointer value, or literal `0` (null); a non-null pointer must be naturally
+aligned and point to a live initialized C object of that exact type. For C exports, `p: *Name` may be
+`0`; the body must check for null before dereferencing. The callee must not
+retain or free the pointer after the call; no ownership, length, aliasing or
+lifetime guarantee is added, and the compiler cannot verify C's storage or
+retention. Function-pointer types `extern "C" fn(T1, ...) R` accept `*Name`
+parameters for callbacks and indirect calls; pointer results in function
+pointer types remain rejected.
+
+**By-value aggregate ABI is deliberately deferred.** Passing or returning an
+external C struct/union by value is rejected with a clear diagnostic; C ABI
+classification (SysV eightbytes, AAPCS64 HFA/register classes, Win64) is a
+separate milestone. Use `*Name` pointer parameters/returns and field access.
+C enum declarations and constant types are also deferred (see the last
+sections for the remaining FFI gaps).
+
 ## C strings and byte buffers
 
 C string and byte-pointer parameters use explicit contextual types:
@@ -564,22 +707,28 @@ positions to their storage width (at most eight-byte alignment), rounds a
 struct's total size up to eight bytes, passes a slice as two words and uses
 a hidden result address for slices and enums. None of those representations
 crosses this boundary. Opaque handles, borrowed `str`/`cbytes`/`mut cbytes`/
-`cstr`/`cstrs` views, `out` handle slots and C function pointers cross as
-single pointer-sized words under the contracts above; C structs/unions/enums/arrays
-by value or pointer, general pointer-to-pointer scalar borrows, variadics and
+`cstr`/`cstrs` views, `out` handle slots, C function pointers and pointers
+to explicit `extern "C"` structs/unions cross as single pointer-sized words
+under the contracts above. Explicit C aggregates and their `sizeof`/
+`alignof`/`offsetof` layout queries are hosted-only and never affect ordinary
+Zincar records. C structs/unions/enums/arrays by value, `extern "C" enum`
+declarations, general pointer-to-pointer scalar borrows, variadics and
 ordinary float arithmetic in hosted modules still do not cross.
 
 Future FFI extensions needed for a full GPU/windowing stack, in suggested
-order: C struct/union/enum layout and pointer parameters (with `sizeof`,
-`_Alignof` and `offsetof` probes on every target), typed function-pointer casts
-for dynamic GPU loaders, ordinary `f32`/`f64` arithmetic in hosted modules for
-vertex/color math, owned/allocator and threading contracts, and WebGPU/wasm
-linear-memory or host-import bindings. A pure-Zincar GLFW/OpenGL or SDL3/WebGPU
-prototype can already be built on the current milestone by linking system
-libraries and using opaque handles, string/buffer parameters (including mutable
-`cbytes` output buffers and `cstrs` shader-source pointer arrays), `out` handle
-slots, exported callbacks and indirect function-pointer calls; the remaining
-gap for dynamic loaders is the typed cast from a looked-up address.
+order: C union/struct/enum layout by-value argument and return classification
+(SysV eightbytes, AAPCS64 HFA, Win64) with C probes on every target, typed
+function-pointer casts for dynamic GPU loaders, ordinary `f32`/`f64` arithmetic
+in hosted modules for vertex/color math, owned/allocator and threading
+contracts, and WebGPU/wasm linear-memory or host-import bindings. A
+pure-Zincar GLFW/OpenGL or SDL3/WebGPU prototype can already be built on the
+current milestone by linking system libraries and using opaque handles,
+extern C struct/union pointers with field access and layout queries,
+string/buffer parameters (including mutable `cbytes` output buffers and
+`cstrs` shader-source pointer arrays), `out` handle slots, exported callbacks
+and indirect function-pointer calls; the remaining gap for dynamic loaders is
+the typed cast from a looked-up address, and by-value descriptor APIs still
+need the next aggregate ABI milestone.
 
 Current native word-call conventions are implementation facts, not evidence
 of C interoperability on untested targets:
@@ -593,10 +742,10 @@ of C interoperability on untested targets:
 
 Before enabling another target, repeat the bidirectional host/object tests
 on that platform with its actual linker and calling convention. Introduce
-explicit C-layout aggregates only
-after C `sizeof`, `_Alignof` and `offsetof` probes agree on every supported
-target; test by-value argument and return classification separately.
-More general pointer APIs need separate lifetime and ownership contracts.
+new C layout constructs only with C `sizeof`, `_Alignof` and `offsetof`
+probes that agree on every supported target; test by-value argument and
+return classification separately. More general pointer APIs need separate
+lifetime and ownership contracts.
 
 References: [System V x86-64 psABI](https://gitlab.com/x86-psABIs/x86-64-ABI),
 [LLVM calling conventions](https://llvm.org/docs/LangRef.html#calling-conventions).
