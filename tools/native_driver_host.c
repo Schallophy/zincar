@@ -1725,6 +1725,9 @@ static int nd_run_command(int argc, char **argv) {
 /* ---------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
+    if (argc == 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+        return nd_usage(1);
+    }
     if (argc >= 2 && strcmp(argv[1], "run") == 0) {
         return nd_run_command(argc, argv);
     }

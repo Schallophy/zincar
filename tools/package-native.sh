@@ -522,6 +522,8 @@ run_driver() {
 }
 
 if [ "$m_target" != windows-x86_64 ]; then
+    run_driver --help > "$work/out" || fail 'clean help failed'
+    grep -F 'zincar fmt ' "$work/out" >/dev/null || fail 'clean help did not list fmt'
     printf 'fn f(){return 1;}\n' > "$work/work/format me.zcr"
     status=0
     run_driver fmt --check 'format me.zcr' > "$work/out" 2> "$work/err" || status=$?
