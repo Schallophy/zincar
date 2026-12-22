@@ -1,0 +1,124 @@
+#!/bin/sh
+# Source-only bootstrap entry. Full distribution packaging is separate.
+set -eu
+export LC_ALL=C
+# Do not let developer replay overrides change the source-only entry's
+# verification or publication destinations.
+unset ZINCAR_NATIVE_EXPORT ZINCAR_NATIVE_INPUT_MANIFEST ZINCAR_BOOTSTRAP_A64_OUTPUT ZINCAR_BOOTSTRAP_INTEL_OUTPUT ZINCAR_BOOTSTRAP_WIN_OUTPUT
+usage() {
+    printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY] [--verbose]' >&2
+    exit 2
+}
+mode=${1:---cold}
+verbose=0
+case "$mode" in
+    -h|--help) printf '%s\n' 'Usage: sh tools/bootstrap.sh [--cold | --audit | --toolchain NEW_DIRECTORY] [--verbose]'; exit 0 ;;
+    --cold|--audit) if [ "$#" -gt 0 ]; then shift; fi ;;
+    --toolchain)
+        [ "$#" -ge 2 ] || usage
+        dest="$(CDPATH= cd -- "$(dirname -- "$2")" && pwd -P)/$(basename -- "$2")"
+        [ ! -e "$dest" ] && [ ! -L "$dest" ] || { echo 'Output already exists.' >&2; exit 2; }
+        shift 2 ;;
+    *) usage ;;
+esac
+if [ "${1:-}" = --verbose ]; then verbose=1; shift; fi
+[ "$#" -eq 0 ] || usage
+case "$(uname -s):$(uname -m)" in
+    Linux:x86_64) audit_script=tests/replay.sh; target=linux-x86_64 ;;
+    Darwin:arm64) audit_script=tests/replay_seed0_macos_arm64.sh; target=macos-aarch64 ;;
+    Darwin:x86_64) audit_script=tests/replay_seed0_macos_x86_64.sh; target=macos-x86_64 ;;
+    *) printf '%s\n' 'This host does not have a native source bootstrap.' >&2; exit 2 ;;
+esac
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+start=$(date +%s)
+staged="$work/source"
+mkdir "$staged"
+printf 'Zincar native bootstrap (%s)\n' "$target"
+printf '%s\n' '  Checking and staging text sources...'
+(
+    cd "$root"
+    # A fixed set of source directories, not a recursive checkout copy.
+    # Refuse redirected input directories and symlinks; no installed tools,
+    # caches, historical production anchors or generated artifacts enter.
+    for dir in compiler lib rt examples experiments experiments/minimal-bootstrap; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || { echo "Expected a source directory: $dir" >&2; exit 1; }
+    done
+    find compiler lib rt examples experiments/minimal-bootstrap -type l -print > "$work/symlinks"
+    if [ -s "$work/symlinks" ]; then
+        echo 'Source trees must not contain symbolic links:' >&2
+        cat "$work/symlinks" >&2
+        exit 1
+    fi
+    find compiler lib rt examples -type f \( -name '*.zcr' -o -name '*.modules' \) -print > "$work/inputs"
+    find experiments/minimal-bootstrap -type f \( -name '*.zcr' -o -name '*.modules' -o -name '*.hex' -o -name '*.hex0' -o -name '*.hex1' -o -name '*.s' -o -name '*.as1' -o -name '*.sh' -o -name '*.ps1' -o -name '*.md' \) -print >> "$work/inputs"
+    sort "$work/inputs" > "$work/sorted"
+    while IFS= read -r file; do
+        [ -f "$file" ] && [ ! -L "$file" ] || { echo "Invalid source: $file" >&2; exit 1; }
+        mkdir -p "$staged/$(dirname -- "$file")"
+        cp "$file" "$staged/$file"
+        if ! iconv -f UTF-8 -t UTF-8 "$staged/$file" >/dev/null 2>&1 ||
+           ! tr -d '\000' < "$staged/$file" | cmp -s - "$staged/$file"; then
+            echo "Expected UTF-8 text: $file" >&2
+            exit 1
+        fi
+    done < "$work/sorted"
+    # The native source bridge resolves manifest entries from its source
+    # root. Ensure declared inputs are themselves in this isolated tree.
+    while IFS= read -r file; do
+        case "$file" in *.modules) ;; *) continue ;; esac
+        while IFS= read -r line || [ -n "$line" ]; do
+            module=$(printf '%s' "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            [ -n "$module" ] || continue
+            case "$module" in
+                /*|..|../*|*/../*|*/..|*\\*|*:*) echo "Invalid module path in $file" >&2; exit 1 ;;
+                *.zcr) ;;
+                *) echo "Expected a source module in $file" >&2; exit 1 ;;
+            esac
+            [ -f "$staged/$module" ] || { echo "Module not in staged sources: $module" >&2; exit 1; }
+        done < "$staged/$file"
+    done < "$work/sorted"
+)
+printf '  Staged %s text inputs; no cached tools.\n' "$(wc -l < "$work/sorted" | tr -d ' ')"
+(
+    cd "$staged"
+    while IFS= read -r file; do
+        case "$target" in
+            linux-*) sha256sum "$file" ;;
+            *) shasum -a 256 "$file" ;;
+        esac
+    done < "$work/sorted"
+) > "$work/SOURCE_SHA256SUMS"
+if [ "$verbose" = 1 ]; then
+    printf '%s\n' '  Staged source manifest fingerprint:'
+    case "$target" in
+        linux-*) sha256sum "$work/SOURCE_SHA256SUMS" | cut -d' ' -f1 ;;
+        *) shasum -a 256 "$work/SOURCE_SHA256SUMS" | cut -d' ' -f1 ;;
+    esac
+fi
+native="$staged/experiments/minimal-bootstrap"
+if [ "$mode" = --audit ]; then
+    printf '%s\n' '  Replaying two independent cold roots...'
+    if ! sh "$native/$audit_script" > "$work/build.log" 2>&1; then
+        cat "$work/build.log" >&2
+        echo '  Cold audit failed.' >&2
+        exit 1
+    fi
+else
+    printf '%s\n' '  Rebuilding and checking the native compiler and assembler...'
+    if [ "$mode" = --cold ]; then dest="$work/verified"; fi
+    if ! ZINCAR_NATIVE_INPUT_MANIFEST="$work/SOURCE_SHA256SUMS" sh "$native/build-native.sh" "$dest" > "$work/build.log" 2>&1; then
+        cat "$work/build.log" >&2
+        echo '  Native bootstrap failed.' >&2
+        exit 1
+    fi
+fi
+if [ "$verbose" = 1 ]; then cat "$work/build.log"; fi
+if [ "$mode" = --toolchain ]; then
+    printf '  Verified tools: %s\n' "$dest"
+else
+    printf '%s\n' '  Compiler and assembler fixed points verified; no tools installed.'
+fi
+printf '  Finished in %ss.\n' "$(($(date +%s) - start))"

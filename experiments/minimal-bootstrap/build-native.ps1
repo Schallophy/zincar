@@ -1,4 +1,4 @@
-param([Parameter(Mandatory=$true)][string]$OutputDirectory)
+param([Parameter(Mandatory=$true)][string]$OutputDirectory, [string]$InputManifest = '')
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or
     [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
@@ -18,7 +18,12 @@ try {
     Write-Output 'Zincar source bootstrap'
     Write-Output '  Building and verifying the native toolchain...'
     & (Join-Path $PSScriptRoot 'tests/replay_seed0_windows_x64.ps1') -ExportDirectory $stage
-    $lines = foreach ($name in @('zincar1.exe','zincar-as.exe')) {
+    $names = @('zincar1.exe','zincar-as.exe')
+    if ($InputManifest -ne '') {
+        Copy-Item -LiteralPath $InputManifest -Destination (Join-Path $stage 'SOURCE_SHA256SUMS')
+        $names += 'SOURCE_SHA256SUMS'
+    }
+    $lines = foreach ($name in $names) {
         $file = Join-Path $stage $name
         if ((Get-Item -LiteralPath $file).Length -le 0) { throw "Missing verified $name" }
         "$((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant())  $name"
